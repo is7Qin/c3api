@@ -176,6 +176,27 @@ type DownResult struct {
 	Rolled []AppliedMigration
 	// SQL 是每一步执行的 down 文件内容（供 CLI 打印后 WARN）。
 	SQL []string
+	// Head 是回滚后库里剩下的最高已应用版本（0 = 账本已空）。
+	//
+	// 它与 Rolled 不是冗余：调用方要回答的问题是「这次回滚把这个库留在哪一版」，
+	// 而答案不需要再查一次库——同一把锁内刚读过的账本减去 Rolled 就是它。
+	Head int64
+}
+
+// NeedsReadonlyWarning 报告回滚后的库是否低于本二进制**真正依赖**的版本水位
+// （RequiredVersion，spec §2.13）。为 true 时，随后的启动门会把这个库判成
+// ModeReadonly：进程活着、业务写面全拒。
+//
+// 为什么这个判断留在**这个包**里：判据 `head < RequiredVersion` 的唯一定义就在
+// Decide（同一个文件、同一个常量）。放到 CLI 里重述一次，就多出一处会在提水位时
+// 忘记同步的真相；而放进 DownResult 让调用方只负责"怎么说"，不负责"是不是"。
+func (r DownResult) NeedsReadonlyWarning() bool {
+	return r.Head < RequiredVersion
+}
+
+// ReadonlyReason 是人话版本的水位陈述（CLI 直接打印，不重述判据）。
+func (r DownResult) ReadonlyReason() string {
+	return fmt.Sprintf("schema head %d is behind this binary's required version %d", r.Head, RequiredVersion)
 }
 
 // LedgerStatus 是账本视图（Status 函数返回它）。
