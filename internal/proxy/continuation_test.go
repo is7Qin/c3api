@@ -99,7 +99,7 @@ func contRouteID(t *testing.T, format domain.RequestFormat, model string, op dom
 // contAcc builds a responses-capable account fixture (fingerprint-stable).
 func contAcc(id int64, tpl *domain.Template, key, baseURL string) *domain.Account {
 	bu := baseURL
-	return &domain.Account{ID: id, TemplateID: tpl.ID, Template: tpl, BaseURL: &bu, UpstreamKey: key, Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 4}
+	return &domain.Account{ID: id, TemplateID: tpl.ID, Template: tpl, BaseURL: &bu, UpstreamKey: key, Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4}
 }
 
 // contProxy builds a Responses (or resp-ws) proxy over the given accounts with

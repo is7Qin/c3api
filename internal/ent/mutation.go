@@ -103,6 +103,8 @@ type AccountMutation struct {
 	last_used_at                   *time.Time
 	failed_at                      *time.Time
 	failure_source                 *string
+	failure_epoch                  *int64
+	addfailure_epoch               *int64
 	enabled                        *bool
 	lifecycle_revision             *int64
 	addlifecycle_revision          *int64
@@ -643,6 +645,62 @@ func (m *AccountMutation) FailureSourceCleared() bool {
 func (m *AccountMutation) ResetFailureSource() {
 	m.failure_source = nil
 	delete(m.clearedFields, account.FieldFailureSource)
+}
+
+// SetFailureEpoch sets the "failure_epoch" field.
+func (m *AccountMutation) SetFailureEpoch(i int64) {
+	m.failure_epoch = &i
+	m.addfailure_epoch = nil
+}
+
+// FailureEpoch returns the value of the "failure_epoch" field in the mutation.
+func (m *AccountMutation) FailureEpoch() (r int64, exists bool) {
+	v := m.failure_epoch
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldFailureEpoch returns the old "failure_epoch" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldFailureEpoch(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldFailureEpoch is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldFailureEpoch requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldFailureEpoch: %w", err)
+	}
+	return oldValue.FailureEpoch, nil
+}
+
+// AddFailureEpoch adds i to the "failure_epoch" field.
+func (m *AccountMutation) AddFailureEpoch(i int64) {
+	if m.addfailure_epoch != nil {
+		*m.addfailure_epoch += i
+	} else {
+		m.addfailure_epoch = &i
+	}
+}
+
+// AddedFailureEpoch returns the value that was added to the "failure_epoch" field in this mutation.
+func (m *AccountMutation) AddedFailureEpoch() (r int64, exists bool) {
+	v := m.addfailure_epoch
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetFailureEpoch resets all changes to the "failure_epoch" field.
+func (m *AccountMutation) ResetFailureEpoch() {
+	m.failure_epoch = nil
+	m.addfailure_epoch = nil
 }
 
 // SetEnabled sets the "enabled" field.
@@ -1328,7 +1386,7 @@ func (m *AccountMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *AccountMutation) Fields() []string {
-	fields := make([]string, 0, 19)
+	fields := make([]string, 0, 20)
 	if m.name != nil {
 		fields = append(fields, account.FieldName)
 	}
@@ -1355,6 +1413,9 @@ func (m *AccountMutation) Fields() []string {
 	}
 	if m.failure_source != nil {
 		fields = append(fields, account.FieldFailureSource)
+	}
+	if m.failure_epoch != nil {
+		fields = append(fields, account.FieldFailureEpoch)
 	}
 	if m.enabled != nil {
 		fields = append(fields, account.FieldEnabled)
@@ -1412,6 +1473,8 @@ func (m *AccountMutation) Field(name string) (ent.Value, bool) {
 		return m.FailedAt()
 	case account.FieldFailureSource:
 		return m.FailureSource()
+	case account.FieldFailureEpoch:
+		return m.FailureEpoch()
 	case account.FieldEnabled:
 		return m.Enabled()
 	case account.FieldLifecycleRevision:
@@ -1459,6 +1522,8 @@ func (m *AccountMutation) OldField(ctx context.Context, name string) (ent.Value,
 		return m.OldFailedAt(ctx)
 	case account.FieldFailureSource:
 		return m.OldFailureSource(ctx)
+	case account.FieldFailureEpoch:
+		return m.OldFailureEpoch(ctx)
 	case account.FieldEnabled:
 		return m.OldEnabled(ctx)
 	case account.FieldLifecycleRevision:
@@ -1551,6 +1616,13 @@ func (m *AccountMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetFailureSource(v)
 		return nil
+	case account.FieldFailureEpoch:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetFailureEpoch(v)
+		return nil
 	case account.FieldEnabled:
 		v, ok := value.(bool)
 		if !ok {
@@ -1632,6 +1704,9 @@ func (m *AccountMutation) AddedFields() []string {
 	if m.addmax_concurrency != nil {
 		fields = append(fields, account.FieldMaxConcurrency)
 	}
+	if m.addfailure_epoch != nil {
+		fields = append(fields, account.FieldFailureEpoch)
+	}
 	if m.addlifecycle_revision != nil {
 		fields = append(fields, account.FieldLifecycleRevision)
 	}
@@ -1657,6 +1732,8 @@ func (m *AccountMutation) AddedField(name string) (ent.Value, bool) {
 	switch name {
 	case account.FieldMaxConcurrency:
 		return m.AddedMaxConcurrency()
+	case account.FieldFailureEpoch:
+		return m.AddedFailureEpoch()
 	case account.FieldLifecycleRevision:
 		return m.AddedLifecycleRevision()
 	case account.FieldIdentityRevision:
@@ -1682,6 +1759,13 @@ func (m *AccountMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddMaxConcurrency(v)
+		return nil
+	case account.FieldFailureEpoch:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddFailureEpoch(v)
 		return nil
 	case account.FieldLifecycleRevision:
 		v, ok := value.(int64)
@@ -1828,6 +1912,9 @@ func (m *AccountMutation) ResetField(name string) error {
 		return nil
 	case account.FieldFailureSource:
 		m.ResetFailureSource()
+		return nil
+	case account.FieldFailureEpoch:
+		m.ResetFailureEpoch()
 		return nil
 	case account.FieldEnabled:
 		m.ResetEnabled()

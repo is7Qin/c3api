@@ -54,9 +54,12 @@ func TestRulePersistRejectsStaleOrMismatchedFailureIdentity(t *testing.T) {
 		event rule.Event
 		want  error
 	}{
-		{name: "missing identity", event: rule.Event{AccountID: 1, ExpectedIdentityRevision: 1}, want: identityfence.ErrMissingCandidateFingerprint},
-		{name: "mismatched identity", event: rule.Event{AccountID: 1, ExpectedIdentityRevision: 1, CandidateFingerprint: fp + "x"}, want: identityfence.ErrCandidateFingerprintMismatch},
-		{name: "missing expected identity revision", event: rule.Event{AccountID: 1, CandidateFingerprint: fp}, want: identityfence.ErrMissingExpectedRevision},
+		// 每条事件都带 E（= 2）：缺 E 的那一档单列在下面，否则本表会被 E 的预检提前吞掉。
+		{name: "missing identity", event: rule.Event{AccountID: 1, ExpectedIdentityRevision: 1, ExpectedFailureEpoch: 2}, want: identityfence.ErrMissingCandidateFingerprint},
+		{name: "mismatched identity", event: rule.Event{AccountID: 1, ExpectedIdentityRevision: 1, ExpectedFailureEpoch: 2, CandidateFingerprint: fp + "x"}, want: identityfence.ErrCandidateFingerprintMismatch},
+		{name: "missing expected identity revision", event: rule.Event{AccountID: 1, ExpectedFailureEpoch: 2, CandidateFingerprint: fp}, want: identityfence.ErrMissingExpectedRevision},
+		// E 与 K 同级 fail-closed（spec 2026-11-28 §4.7）：缺 E ⇒ 分类同"缺 K"。
+		{name: "missing expected failure epoch", event: rule.Event{AccountID: 1, ExpectedIdentityRevision: 1, CandidateFingerprint: fp}, want: identityfence.ErrMissingExpectedRevision},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := persist(context.Background(), rule.PersistItem{Event: tc.event, Then: domain.RuleThen{FailAccount: true}})
@@ -81,7 +84,7 @@ func TestRulePersistPropagatesStaleIdentityFromCAS(t *testing.T) {
 
 	persist := rulepersist.NewRulePersistFunc(store, ls, nil, nil)
 	err = persist(context.Background(), rule.PersistItem{
-		Event: rule.Event{AccountID: 1, ExpectedIdentityRevision: 1, CandidateFingerprint: fp, ErrorMessage: "boom"},
+		Event: rule.Event{AccountID: 1, ExpectedIdentityRevision: 1, ExpectedFailureEpoch: 2, CandidateFingerprint: fp, ErrorMessage: "boom"},
 		Then:  domain.RuleThen{FailAccount: true},
 	})
 	require.Error(t, err)
@@ -102,7 +105,7 @@ func (s *failurePersistStore) GetAccount(context.Context, int64) (*domain.Accoun
 func (s *failurePersistStore) GetAccountGroups(context.Context, int64) ([]int64, error) {
 	return nil, nil
 }
-func (s *failurePersistStore) FailAccountCAS(context.Context, int64, int64, string, time.Time, string) error {
+func (s *failurePersistStore) FailAccountCAS(context.Context, int64, int64, int64, string, time.Time, string) error {
 	s.failCalls++
 	return s.casErr
 }

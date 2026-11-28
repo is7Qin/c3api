@@ -42,6 +42,10 @@ type AccountCredential struct {
 	// 0 = 来源未知（装配缺陷）：拿不到来源版本的事件不得退化去读"当前"——那正是
 	// "旧凭据的判决禁用新凭据"的来源。消费方（sdkbridge）对 0 拒绝账号级动作。
 	IdentityRevision int64
+	// FailureEpoch **来源判决代际 E**（account.failure_epoch 的投影），与 IdentityRevision
+	// **同一次快照读**。凭据事件必须与 K 一起带上它：失效链以 (K, E) 围栏，E 缺失会让
+	// guard 恒假（该失效的账号永远失效不了）。0 = 来源未知（无快照调用面），消费方拒绝。
+	FailureEpoch int64
 }
 
 // CredentialFromExt 从账号扩展行派生每次调用必传的凭据（投影语义：按类型取

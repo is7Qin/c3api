@@ -222,7 +222,7 @@ func newTestCodexRespProxyAccs(t *testing.T, credType credential.Type, accounts 
 	for id, ext := range accounts {
 		acc := &domain.Account{
 			ID: id, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "",
-			Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 4, Ext: ext,
+			Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4, Ext: ext,
 		}
 		for _, opt := range opts {
 			opt(tpl, acc, &schedCfg)

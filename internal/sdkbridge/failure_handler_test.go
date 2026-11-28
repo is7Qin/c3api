@@ -49,7 +49,7 @@ func (f *retryFakeStore) GetAccount(_ context.Context, id int64) (*domain.Accoun
 	}
 	return &cp, nil
 }
-func (f *retryFakeStore) FailAccountCAS(_ context.Context, id int64, expected int64, _ string, _ time.Time, _ string) error {
+func (f *retryFakeStore) FailAccountCAS(_ context.Context, id int64, expected, expectedFailureEpoch int64, _ string, _ time.Time, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.callCount < len(f.failSeq) {

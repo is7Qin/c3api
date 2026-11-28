@@ -26,12 +26,14 @@ import (
 func oauthCredWithRev(accountID int64, at, rt string, revision int64) *domain.AccountCredential {
 	c := oauthCred(accountID, at, rt)
 	c.IdentityRevision = revision
+	// E 与 K 同源（同一份快照读）：测试夹具里新账号的 E 就是列默认 1。
+	c.FailureEpoch = 1
 	return c
 }
 
 // patCredWithRev 带来源 K 的 PAT 凭据。
 func patCredWithRev(accountID int64, pat string, revision int64) *domain.AccountCredential {
-	return &domain.AccountCredential{AccountID: accountID, PATKey: pat, IdentityRevision: revision}
+	return &domain.AccountCredential{AccountID: accountID, PATKey: pat, IdentityRevision: revision, FailureEpoch: 1}
 }
 
 // TestCodexFatalAfterIdentitySwapDoesNotDisableAccount **C-M1 的屏障用例**：旧条目
@@ -104,7 +106,7 @@ func TestCodexStaleMalformedPreparePreservesCurrent(t *testing.T) {
 	require.NoError(t, err)
 
 	// 旧快照：同账号、同来源 K、缺 refresh_token（构造不出 Auth）。
-	stale := &domain.AccountCredential{AccountID: 7, OAuthToken: "at-old", IdentityRevision: 1}
+	stale := &domain.AccountCredential{AccountID: 7, OAuthToken: "at-old", IdentityRevision: 1, FailureEpoch: 1}
 	_, err = a.Prepare(stale)
 	require.ErrorIs(t, err, errCredentialIncomplete, "错误照常上抛（该请求自身失败）")
 
@@ -122,7 +124,7 @@ func TestCodexCurrentMalformedPrepareReportsAndDropsOlder(t *testing.T) {
 	require.NoError(t, err)
 
 	// 管理员换上的新配置是坏的（K=2、缺 RT），来源比表里的条目更新。
-	broken := &domain.AccountCredential{AccountID: 7, OAuthToken: "at-2", IdentityRevision: 2}
+	broken := &domain.AccountCredential{AccountID: 7, OAuthToken: "at-2", IdentityRevision: 2, FailureEpoch: 1}
 	_, err = a.Prepare(broken)
 	require.ErrorIs(t, err, errCredentialIncomplete)
 
@@ -139,11 +141,11 @@ func TestCodexMalformedPrepareWithSameRevisionKeepsEntry(t *testing.T) {
 	handler := &recordingHandler{}
 	a := NewCodex(handler.add, testEgressPool(nil), nil, RotationDeps{})
 
-	valid, err := a.Prepare(&domain.AccountCredential{AccountID: 9, PATKey: "pat-good", IdentityRevision: 4})
+	valid, err := a.Prepare(&domain.AccountCredential{AccountID: 9, PATKey: "pat-good", IdentityRevision: 4, FailureEpoch: 1})
 	require.NoError(t, err)
 
 	// 同 K、不同内容：PAT / OAuth 混搭的坏快照。
-	_, err = a.Prepare(&domain.AccountCredential{AccountID: 9, OAuthToken: "at", IdentityRevision: 4})
+	_, err = a.Prepare(&domain.AccountCredential{AccountID: 9, OAuthToken: "at", IdentityRevision: 4, FailureEpoch: 1})
 	require.ErrorIs(t, err, errCredentialIncomplete)
 	require.Empty(t, handler.snapshot())
 	require.Same(t, valid.entry, a.clients.Get(9))

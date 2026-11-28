@@ -125,10 +125,10 @@ func TestPGAdminCredentialWriteVoidsOldIdentityVerdict(t *testing.T) {
 	require.Equal(t, int64(2), fresh.IdentityRevision)
 
 	// 旧 K（1）下的判决必须陈旧被拒。
-	err = repos.Accounts.FailAccountCAS(ctx, acc.ID, 1, "sdk", time.Now(), "old verdict")
+	err = repos.Accounts.FailAccountCAS(ctx, acc.ID, 1, acc.FailureEpoch, "sdk", time.Now(), "old verdict")
 	require.ErrorIs(t, err, repository.ErrStaleIdentityRevision, "verdict captured before the credential replacement must be voided")
 	// 新 K 下的判决正常落库。
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, 2, "sdk", time.Now(), "fresh verdict"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, 2, acc.FailureEpoch, "sdk", time.Now(), "fresh verdict"))
 	after, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
 	require.NotNil(t, after.FailedAt)

@@ -122,11 +122,15 @@ func (s *LatchSink) Throttle(ev rule.Event, th domain.ThrottleAction) error {
 	return nil
 }
 
-// FailAccount typed 失效动作：revision/指纹缺失 fail-closed（先于 persist 的
-// 第一道门——引擎内 sink 调用先于 enqueuePersist）；锁存后经 Hub 同步扇出，
-// fence（revision/指纹双检查）与内存摘除在 Scheduler.onRuleFailure 内执行。
+// FailAccount typed 失效动作：revision/**判决代际 E**/指纹缺失一律 fail-closed
+// （先于 persist 的第一道门——引擎内 sink 调用先于 enqueuePersist）；锁存后经 Hub
+// 同步扇出，fence（revision/指纹双检查）与内存摘除在 Scheduler.onRuleFailure 内执行。
+//
+// E 与 K 同级：缺 E 会让 rulepersist 的 FailAccountCAS 收到 expectedEpoch=0 ⇒ E guard
+// 恒假 ⇒ 该失效的账号永远失效不了（spec 2026-11-28 §4.7 的漏判方向）。这里就在门口
+// 拒，不留到存储层去发现。
 func (s *LatchSink) FailAccount(ev rule.Event) error {
-	if ev.ExpectedIdentityRevision <= 0 {
+	if ev.ExpectedIdentityRevision <= 0 || ev.ExpectedFailureEpoch <= 0 {
 		return identityfence.ErrMissingExpectedRevision
 	}
 	fp := ev.CandidateFingerprint

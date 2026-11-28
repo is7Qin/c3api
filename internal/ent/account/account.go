@@ -32,6 +32,8 @@ const (
 	FieldFailedAt = "failed_at"
 	// FieldFailureSource holds the string denoting the failure_source field in the database.
 	FieldFailureSource = "failure_source"
+	// FieldFailureEpoch holds the string denoting the failure_epoch field in the database.
+	FieldFailureEpoch = "failure_epoch"
 	// FieldEnabled holds the string denoting the enabled field in the database.
 	FieldEnabled = "enabled"
 	// FieldLifecycleRevision holds the string denoting the lifecycle_revision field in the database.
@@ -93,6 +95,7 @@ var Columns = []string{
 	FieldLastUsedAt,
 	FieldFailedAt,
 	FieldFailureSource,
+	FieldFailureEpoch,
 	FieldEnabled,
 	FieldLifecycleRevision,
 	FieldIdentityRevision,
@@ -124,6 +127,8 @@ func ValidColumn(column string) bool {
 var (
 	// DefaultMaxConcurrency holds the default value on creation for the "max_concurrency" field.
 	DefaultMaxConcurrency int
+	// DefaultFailureEpoch holds the default value on creation for the "failure_epoch" field.
+	DefaultFailureEpoch int64
 	// DefaultEnabled holds the default value on creation for the "enabled" field.
 	DefaultEnabled bool
 	// DefaultLifecycleRevision holds the default value on creation for the "lifecycle_revision" field.
@@ -191,6 +196,11 @@ func ByFailedAt(opts ...sql.OrderTermOption) OrderOption {
 // ByFailureSource orders the results by the failure_source field.
 func ByFailureSource(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldFailureSource, opts...).ToFunc()
+}
+
+// ByFailureEpoch orders the results by the failure_epoch field.
+func ByFailureEpoch(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldFailureEpoch, opts...).ToFunc()
 }
 
 // ByEnabled orders the results by the enabled field.

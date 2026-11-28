@@ -115,8 +115,8 @@ func TestRequestPatchFailoverRecomputesAPIKey(t *testing.T) {
 	tpl := customPatchTpl(t, 1, up.URL, []domain.RequestFormat{domain.FormatOpenAIChat},
 		`{"headers":{"Authorization":"Bearer {api_key}","X-Vendor-Key":"{api_key}"}}`)
 	accs := map[int64][]*domain.Account{10: {
-		{ID: 1, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-first", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 8},
-		{ID: 2, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-second", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 8},
+		{ID: 1, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-first", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 8},
+		{ID: 2, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-second", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 8},
 	}}
 	p := newPatchProxy(t, tpl, accs, nil, &captureLogStore{}, "", nil)
 	rec := postViaRouter(p, "/v1/chat/completions", map[string]string{"Authorization": "Bearer ck-1"},
@@ -513,8 +513,8 @@ func TestRequestPatchDualKeyFailoverRedaction(t *testing.T) {
 	tpl := customPatchTpl(t, 1, up.URL, []domain.RequestFormat{domain.FormatOpenAIChat},
 		`{"headers":{"Authorization":"Bearer {api_key}","X-Vendor-Key":"{api_key}"}}`)
 	accs := map[int64][]*domain.Account{10: {
-		{ID: 1, TemplateID: tpl.ID, Template: tpl, UpstreamKey: firstKey, Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 8},
-		{ID: 2, TemplateID: tpl.ID, Template: tpl, UpstreamKey: secondKey, Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 8},
+		{ID: 1, TemplateID: tpl.ID, Template: tpl, UpstreamKey: firstKey, Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 8},
+		{ID: 2, TemplateID: tpl.ID, Template: tpl, UpstreamKey: secondKey, Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 8},
 	}}
 	store := &captureLogStore{}
 	sink := &captureAttemptSink{}

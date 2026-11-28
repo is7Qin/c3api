@@ -99,6 +99,11 @@ func Head() (version int64, phase string) {
 //     多一条 expand 迁移本身并不提高水位（旧代码照样能跑新 schema），这里提高
 //     是因为本二进制真的开始依赖它。
 //   - 4 = `0004_custom_request_patch`（template_exts.request_patch）。
+//   - 5 = `0005_failure_epoch`（accounts.failure_epoch）。判据同上：ent client 恒带
+//     failure_epoch 列（FailAccountCAS 的 guard/自增与全部账号 SELECT），head=4 的库
+//     一旦触达 accounts 就 42703。缺它必须 fail-fast 成 ModeReadonly。注意 0001 冻结：
+//     本列不进 baseline（见 repository.PostBaselineColumns），只能靠本迁移补。
+//     4 = `0004_custom_request_patch`（template_exts.request_patch）。
 //     理由与 3 同一判据：ent client 恒带 request_patch 列（P1 起读写该列；
 //     即使 P0 阶段只读其它列，ent 的 SELECT 也展开全部 schema 列），head=3 的库
 //     一旦触达 template_ext 就 42703。缺它必须 fail-fast 成 ModeReadonly，而不是
@@ -112,7 +117,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 4
+const RequiredVersion int64 = 5
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -122,7 +127,8 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0001" 是 0001 单独建出来的老库基线（legacy 收养用）；
 //   - "0002" 是 0002 跑到 head 的形状（0001 + 身份组索引拆分，用户那条独立迁移）；
 //   - "0003" 是 0003 跑完时的历史冻结 shape（0001 + 0002 + 0003）；
-//   - "0004" 是当前 head 的完整 shape（0001 + 0002 + 0003 + 0004）。
+//   - "0004" 是 0004 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004）；
+//   - "0005" 是当前 head 的完整 shape（0001 + 0002 + 0003 + 0004 + 0005）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {

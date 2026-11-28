@@ -46,7 +46,7 @@ func TestFailureRetryWorkerLifecycle(t *testing.T) {
 
 	// post-shutdown enqueue must be a safe no-op
 	require.NotPanics(t, func() {
-		enqueueFailureRetry(FailureDeps{}, 1, "fp", 1, "reason")
+		enqueueFailureRetry(FailureDeps{}, 1, "fp", 1, 1, "reason")
 	})
 }
 

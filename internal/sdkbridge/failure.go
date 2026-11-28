@@ -49,7 +49,15 @@ type CredentialFailure struct {
 	// 0 = 来源未知（无 Selection 调用面，如管理面额度快照）：失效链拒绝账号级动作
 	// （ErrMissingExpectedRevision），**绝不**退化成"读当前 K"。
 	SourceRevision int64
-	Cause          error
+	// SourceFailureEpoch 事件来源的**判决代际 E**（account.failure_epoch），与
+	// SourceRevision **同源冻结**：产生这条事件的那一版快照（Prepared 句柄 / 凭据
+	// 快照 / 条目）读到的 E。失效链以它作 FailAccountCAS 的 E guard，绝不现读——
+	// 现读会让"同一事件的 E"随到达时刻漂移，围栏等于没有。
+	//
+	// 0 = 来源未知（装配缺陷）：失效链 fail-closed 拒绝（ErrMissingExpectedRevision），
+	// 不退化成"读当前 E"（那会放行被 recover 作废的旧判决）。
+	SourceFailureEpoch int64
+	Cause              error
 }
 
 // FailureStore 失效字段落库面（repository.AccountRepo 满足；接口化供测试注入
@@ -63,7 +71,7 @@ type FailureStore interface {
 }
 
 type casStore interface {
-	FailAccountCAS(ctx context.Context, id int64, expectedRevision int64, source string, failedAt time.Time, reason string) error
+	FailAccountCAS(ctx context.Context, id int64, expectedRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error
 	GetAccount(ctx context.Context, id int64) (*domain.Account, error)
 }
 
@@ -128,11 +136,12 @@ type FailureDeps struct {
 //     读当前账号只用于这一步校验与"是否已失效"的判定，**不得覆盖来源 K**
 //  2. DB 写 failed_at + last_error（失效原因文本，复用既有 last_error——用户
 //     裁决 2026-08-13：两原因字段并存会漂移；幂等：重复上报不重复写，首次
-//     失效时刻保持），**以来源 K 作 CAS guard**
+//     失效时刻保持），**以来源 (K, E) 作 CAS guard**——E 是判决代际，recover 会
+//     推进它 ⇒ recover 之后到达的旧事件必然被拒
 //  3. **CAS 成功之后**才做内存/锁存动作：Latch.TryAcquire（事件登记）→
 //     Failer.FailAccount（快照置 StatusDisabled）。顺序不可颠倒：CAS 被拒（K 已
-//     推进 = 身份已授权变更）时不得先摘掉内存状态，否则旧判决要靠下一轮 reload
-//     才自愈
+//     推进 = 身份已授权变更 / E 已推进 = 判决环境已换）时不得先摘掉内存状态，否则
+//     旧判决要靠下一轮 reload 才自愈
 //  4. 调度器状态置 StatusDisabled（快照运行时摘除）——持久化事实 = failed_at
 //     （第 2 步/CAS 步落库；重启快照重载经 failed_at 仍摘除）；复用既有选号
 //     disabled 过滤器与 MarkResult 防复活守卫（置位后在途请求结果短路）
@@ -189,6 +198,12 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 	}
 	accountID := event.AccountID
 	reason := domain.TruncateErrMsg(event.Cause.Error())
+	// 来源版本 fail-closed：没有 K 或没有 E 就没有可施加的账号级事实。E 缺失会让
+	// CAS 的 E guard 恒假——该失效的账号永远失效不了（比误判更危险），故与 K 同级
+	// 在最前面拒绝，不留到 CAS 层去发现。
+	if event.SourceRevision <= 0 || event.SourceFailureEpoch <= 0 {
+		return ErrMissingExpectedRevision
+	}
 	// Unified path with latch+revision+NOTIFY when store supports CAS and latch present.
 	if deps.Latch != nil {
 		if cs, ok := deps.Store.(casStore); ok {
@@ -196,11 +211,15 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 			if err != nil {
 				return err
 			}
-			// 幂等 no-op：账号已失效（failed_at 置位）→ 不再重复摘除/上报/推 C。
-			// 失效是终态（恢复唯一入口 /recover）；重复上报（如失效账号的在途
-			// 请求又收到 token revoked）不得再推进生命周期代际。
-			// 跳过 FailAccount/组发布是安全的：首次失效的胜者已执行两者（本分支
-			// 正常只在竞态下被重复上报命中）；多实例下对端经 NOTIFY/周期兜底收敛。
+			// **性能短路，不是新鲜度围栏**：已失效就不再获取模板/指纹/上报。失效是
+			// 终态（恢复唯一入口 /recover）；重复上报（如失效账号的在途请求又收到
+			// token revoked）不得再推进生命周期代际。跳过 FailAccount/组发布是安全的：
+			// 首次失效的胜者已执行两者（本分支正常只在竞态下被重复上报命中）；多实例
+			// 下对端经 NOTIFY/周期兜底收敛。
+			//
+			// 竞态场景里 failed_at 恰为 nil（recover 刚清空），本早退不命中——唯一的
+			// 新鲜度围栏在 FailAccountCAS 的 (K, E, failed_at IS NULL)。两处轴不同，
+			// 不得以为这条早退挡住了「recover 之后到达的旧事件」。
 			if acct != nil && acct.FailedAt != nil {
 				return nil
 			}
@@ -219,19 +238,18 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 			if ferr != nil {
 				return ferr
 			}
-			// 围栏维度是 K（身份代际），且期望值**只能来自事件**：SDK 上报的失效只
-			// 在"产生它的那一版身份仍是当前身份"时成立。此处读到的 acct 只用于
-			// 校验——用它覆盖来源 K 会把"管理面已换凭据、旧条目还没重建"这段窗口
-			// 的旧判决放行（C-M1 的成因）。
+			// 围栏维度是 K（身份代际）**与 E（判决代际）**，且两个期望值**只能来自
+			// 事件**：SDK 上报的失效只在"产生它的那一版身份与判决环境仍是当前那一版"
+			// 时成立。此处读到的 acct 只用于校验——用它覆盖来源 K/E 会把"管理面已换
+			// 凭据、旧条目还没重建"或"recover 刚作废全部旧判决"这两段窗口的旧判决
+			// 放行（C-M1 与本单 bug 的共同成因）。
 			expectedRev := event.SourceRevision
-			if expectedRev <= 0 {
-				return ErrMissingExpectedRevision
-			}
+			expectedEpoch := event.SourceFailureEpoch
 			if acct != nil && acct.IdentityRevision != expectedRev {
 				return fmt.Errorf("%w: account_id=%d source=%d current=%d",
 					ErrStaleFailureRevision, accountID, expectedRev, acct.IdentityRevision)
 			}
-			err = cs.FailAccountCAS(ctx, accountID, expectedRev, domain.FailureSourceSDK, time.Now(), reason)
+			err = cs.FailAccountCAS(ctx, accountID, expectedRev, expectedEpoch, domain.FailureSourceSDK, time.Now(), reason)
 			if err != nil {
 				if errors.Is(err, storeerr.ErrStaleIdentityRevision) {
 					// CAS 被拒 = 身份已授权变更（旧判决作废）。此时**什么都没做**：
@@ -242,7 +260,7 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 				// fencing for fingerprint mismatch is handled via ErrCandidateFingerprintMismatch at retry time;
 				// transient errors -> enqueue retry for process lifetime, nonblocking.
 				if isTransientFailure(err) {
-					enqueueFailureRetry(deps, accountID, fp, expectedRev, reason)
+					enqueueFailureRetry(deps, accountID, fp, expectedRev, expectedEpoch, reason)
 				}
 				return err
 			}
@@ -267,6 +285,12 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 			}
 			return nil
 		}
+	}
+	// 降级装配：走到这里意味着没有「Latch + CAS 存储」中的至少一项。本链因此没有
+	// 新鲜度围栏（SetAccountFailed 不 guard K/E），recover 之后到达的旧事件会**静默
+	// 撤销恢复**。不得静默——记一条 Warn 让装配缺陷可见。
+	if deps.Log != nil {
+		deps.Log.Warn("降级装配：本次失效无围栏保护", logx.Int64("account_id", accountID))
 	}
 	err := deps.Store.SetAccountFailed(ctx, accountID, time.Now(), reason)
 	// 无围栏能力的存储：保持 fail-closed——DB 故障时内存摘除先生效（持久化事实 =

@@ -70,7 +70,7 @@ func newEgressFailingProxy(t *testing.T, upstream, proxyAddr string, captured *c
 	proxyID := int64(7)
 	acc := &domain.Account{
 		ID: 1, TemplateID: 1, Template: tpl, UpstreamKey: "sk-upstream",
-		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 4,
+		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4,
 		ProxyID: &proxyID,
 		Proxy: &domain.Proxy{
 			ID: proxyID, Name: "dead-px", Scheme: domain.ProxySchemeHTTP,
