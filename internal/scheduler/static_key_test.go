@@ -85,12 +85,17 @@ func TestStaticKeyHasNoPointerSliceOrMapFields(t *testing.T) {
 		// 编码段（static_facts.go），这张表不动。
 		declaredPlanKeyFields = []string{
 			"accountID", "name", "templateID", "baseURL",
-			"maxConcurrency", "enabled", "cacheDomain", "upstreamCostMultiplierBp",
-			"identityRevision", "supplierUserID", "proxyDigest",
-			// routable 可用性决策位（spec-proxy-pool §4.1/§4.7）：代理 enabled 翻转
-			// 不碰任何账号字段，没有这一位键就判等 ⇒ 旧叶子继续带着"可派发"结论入场。
-			"routable",
-			"credentialType", "stripImageTools", "modelsDigest", "formatModelsKey",
+			"maxConcurrency", "cacheDomain", "upstreamCostMultiplierBp",
+			// K 与 E 相邻：两枚都是判决环境的代际，且都必须进键。E 的理由见
+			// static_key.go 的字段注释（不进键 ⇒ 只改 E 的重载复用旧叶 ⇒ 快照
+			// 生产陈旧判决）与 static_read_closure_test.go 的读点登记。
+			"identityRevision", "failureEpoch",
+			"supplierUserID", "proxyDigest",
+			// 三枚 bool 必须相邻摆放：共享同一个 8B 字，这是 snapshotStatic 守住
+			// 768 分配类（实际 760）的前提，散开即 776 ⇒ 掉进 896 档。stripImageTools
+			// 语义上属模板侧，但**摆放**归这一组。
+			"enabled", "routable", "stripImageTools",
+			"credentialType", "modelsDigest", "formatModelsKey",
 			"supportedFormats", "modelMappingKey",
 			"upstreamPathsKey", // custom 路径进 planKey：改路径必须换新计划
 			// codex responses 出站传输进 planKey：改模板开关必须换新叶子，否则

@@ -289,8 +289,16 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 	// 降级装配：走到这里意味着没有「Latch + CAS 存储」中的至少一项。本链因此没有
 	// 新鲜度围栏（SetAccountFailed 不 guard K/E），recover 之后到达的旧事件会**静默
 	// 撤销恢复**。不得静默——记一条 Warn 让装配缺陷可见。
+	//
+	// 两个来源代际都要打：K 与 E 合起来才是这条判决的身份（"哪一代身份、哪一代判决
+	// 环境"）。只打 account_id 时，运维无法判断这次无围栏落库是否本来就是陈旧判决
+	// ——而"判断它是不是旧的"正是本 Warn 存在的理由。字段名与事件侧
+	// `source_identity_revision` / `source_failure_epoch` 对齐，便于跨日志串联。
 	if deps.Log != nil {
-		deps.Log.Warn("降级装配：本次失效无围栏保护", logx.Int64("account_id", accountID))
+		deps.Log.Warn("降级装配：本次失效无围栏保护",
+			logx.Int64("account_id", accountID),
+			logx.Int64("source_identity_revision", event.SourceRevision),
+			logx.Int64("source_failure_epoch", event.SourceFailureEpoch))
 	}
 	err := deps.Store.SetAccountFailed(ctx, accountID, time.Now(), reason)
 	// 无围栏能力的存储：保持 fail-closed——DB 故障时内存摘除先生效（持久化事实 =

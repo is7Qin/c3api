@@ -195,13 +195,23 @@ func hex32(v [32]byte) string {
 	return string(out)
 }
 
-// TestPlanKeySizeStays392 钉住 P2 前后 planKey 尺寸不变（spec §6/§19 既有数字档）：
-// request_patch 折叠进既有 32B 摘要槽，没有新增键字段（22 项字段集另由
-// static_key_test.go 的 declaredPlanKeyFields 钉住）——尺寸不动的机械证据。
+// TestPlanKeySizeStays392 钉住 planKey 的**精确**尺寸（spec §6/§19 既有数字档）。
+//
+// 历史：P2 前后为 392（request_patch 折叠进既有 32B 摘要槽，没新增键字段）；本次
+// 392 → **384**（−8B）。两笔改动同时发生，净减 8：
+//   - failure_epoch（spec 2026-11-28 §4.7）新增一枚 int64：**+8B**。E 必须进键、与 K
+//     同构，理由见 static_key.go 的字段注释（不进键 ⇒ 只改 E 的重载复用旧叶 ⇒ 快照
+//     生产陈旧判决）；
+//   - 三枚 bool（enabled / routable / stripImageTools）改为相邻摆放：**−16B**。散开时
+//     每枚各吃 `size=1 + 7 pad`，相邻后共享同一个 8B 字。
+//
+// 所以这条门禁同时是"E 进键了吗"与"bool 还聚在一起吗"的机械证据。后者不是审美：
+// snapshotStatic 按值内嵌 planKey，而 768 分配类只剩 8B 余量（见 payload_key_test.go
+// 的两条尺寸门禁）——bool 一散开就把叶子推进 896 档、每叶 B/op 翻倍。
 func TestPlanKeySizeStays392(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("64 位布局门禁")
 	}
-	require.Equal(t, uintptr(392), unsafe.Sizeof(planKey{}),
-		"P2 不得改变 planKey 尺寸：request_patch 必须折叠进 upstreamPathsKey，不新增字段")
+	require.Equal(t, uintptr(384), unsafe.Sizeof(planKey{}),
+		"planKey 尺寸 384 = 392 + 8（E 进键）− 16（三枚 bool 聚簇）；改这个数必须同时交代这两笔")
 }

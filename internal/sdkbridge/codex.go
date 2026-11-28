@@ -160,9 +160,27 @@ type codexEntry struct {
 	// K——故复用时**单调抬升**、从不回退（atomic：事件路径无表锁读它）。
 	srcRev atomic.Int64
 	// failureEpoch 构造**本条目**那版凭据时的判决代际 E（`AccountCredential.FailureEpoch`，
-	// 与凭据列同一次快照读）。**普通字段而非 atomic**：E 只在**重建**时定型——条目按
-	// 签名复用（内容不变），E 的改变不会触发重建，但也不该改写既有条目：判死回调要拿
-	// 「这条活条目此刻的判决环境」（与 srcRev 同一取法：凭据自身的证据用当前值）。
+	// 与凭据列同一次快照读）。
+	//
+	// **普通字段而非 atomic**（与紧邻的 srcRev 不同），理由是两者的并发形态不同：
+	//   - srcRev 会在**复用**路径上被后来的同签名请求单调抬升（clients.go 的
+	//     `old.srcRev.Store`）——那是对已发布条目的原地写，读者（事件回调、请求路径）
+	//     可能同时读，所以必须是 atomic。
+	//   - E 只有**一个写入点**：`ClientTable.Entry` 里新条目构造期一行
+	//     （`e.failureEpoch = sourceFailureEpoch`），发生在 `t.entries[accountID] = e`
+	//     之前、持表锁期间。条目一旦发布，E 就**只读**——复用路径刻意不更新它
+	//     （见下），也没有任何其它赋值。
+	//
+	// 因此单写 + 发布前完成 + 发布后只读，构成普通的 happens-before（表锁是发布
+	// 屏障），不需要 atomic。若将来有人让复用路径也更新 E，必须先把它改成 atomic，
+	// 否则就是数据竞争。
+	//
+	// **复用时为什么不更新 E**：判死回调要的是「这条活条目**此刻**的判决环境」。E 推进
+	// 只由 fail/recover 发生，而 recover 之后账号需重新选中、经由新的
+	// `ClientTable.Entry` 走新快照——那时若凭据内容没变（同签名）确实会复用旧条目并
+	// 保留旧 E。这条路的正确性由**持久化围栏**兜住：旧的 E 交给 FailAccountCAS 会
+	// 判 stale（fail-closed 的"该失效却没失效"方向被拒），而不会被误接受。快照侧
+	// 的 E 由 planKey 的 failureEpoch 维度保证会跟随推进（见 scheduler/static_key.go）。
 	failureEpoch int64
 	// owner 构造**本条目**那版凭据的稳定 owner（§3.2「凭据替换」的 ts 清空判据）。
 	// 它是条目的稳定字段：请求准备阶段（Prepare）从这里读，不再对请求里的凭据快照

@@ -46,10 +46,26 @@ type planKey struct {
 	// 改前它是独立的 string 字段，U39 把它与 pat 原文一起折叠为凭据 pair 摘要，
 	// U40 再把那枚摘要并入 factsDigest。
 	maxConcurrency           int
-	enabled                  bool
 	cacheDomain              string // 规范化：nil 与 "" 对消费者等价（cacheDomainForAccount）
 	upstreamCostMultiplierBp int
 	identityRevision         int64 // K（spec §5.5 注：K 会进编译事实/候选/wire）
+	// failureEpoch 判决代际 E（spec 2026-11-28 §4.7）。**与 K 同构地进键**：
+	// leaseToken 在预留认领时从当前叶读它（attempt_plan_reservation.go 的
+	// `failureEpoch: curAv.acc.FailureEpoch`），而本节开头的字段集定义就是
+	// 「Selection 装配从当前叶读到的每个静态事实都落在这里」——E 是静态输入，
+	// 就必须进键，没有第二种读法。
+	//
+	// 为什么不能只靠 FailAccountCAS 的 E guard：E 推进**不碰**任何原本在键里的字段
+	// （fail/recover 只写 failed_at / failure_source / lifecycle_revision 与 E；而
+	// C 从不在键内）。若 E 不入键，则"只改 E"的两次重载 key 判等 ⇒ 复用旧叶 ⇒
+	// 快照带着**旧 E** 进调度 ⇒ 事件的 ExpectedFailureEpoch 停在旧值 ⇒ 该账号此后
+	// 所有真实判死都会被自己那张过期快照判成 stale（"该失效却没失效"），直到某个
+	// 进键字段偶然变化为止。guard 挡得住陈旧判决**落库**，挡不住快照**生产**陈旧
+	// 判决——后者只能由键来挡。
+	//
+	// 代价与 K 同一笔账：每次 E 推进（每次 fail/recover 成功）换一枚新叶，与 K 每次
+	// 身份写入换叶同构，既有机制已接受。
+	failureEpoch int64
 	// supplierUserID 供应商归属（spec 2026-10-09 §2.5/§4.6）：**非身份类**
 	// （归属变更不推进 K），但它是**供给准入门**的静态判据——带归属账号在财务
 	// 快照未就绪时不得入选调度。落在键内使归属变更换新叶子 ⇒ 预留谓词读到的是
@@ -67,7 +83,15 @@ type planKey struct {
 	// account 的 K/C 都不动）。若只有 proxyDigest 而没有这一位，"同一个 spec、可用性
 	// 从 true 变 false"的两次重载会键判等 ⇒ 复用旧叶子 ⇒ 旧叶子仍带着"可派发"的
 	// 结论继续入选。它是 K 与 proxyDigest 之外的**第三个变化源**，必须独立入键。
-	routable bool
+	//
+	// 摆放（why here）：三枚 bool（enabled / routable / stripImageTools）**必须相邻**，
+	// 这样它们共享同一个 8B 字，只留尾部一处对齐填充。散开摆时每枚各自吃一份
+	// `size=1 + 7 pad`（18B 的实占变 24B），而 snapshotStatic 的 768 分配类上界
+	// 只剩几字节余量——散开的代价会直接把叶子推进 896 档（B/op 翻倍）。
+	// 该不变量由 payload_key_test.go 的两条尺寸门禁（精确 768 + ≤768 分配类）钉住。
+	enabled         bool
+	routable        bool
+	stripImageTools bool
 
 	// --- 凭据面消费子集（决策输入部分） ---
 	//
@@ -79,7 +103,6 @@ type planKey struct {
 
 	// --- §5.5b(1) 模板侧源字段（I 不覆盖的那些） ---
 	credentialType   credential.Type
-	stripImageTools  bool
 	modelsDigest     [32]byte
 	formatModelsKey  [32]byte
 	supportedFormats [32]byte
@@ -308,6 +331,7 @@ func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int6
 	k.cacheDomain = normalizeCacheDomain(av.acc.CacheDomain)
 	k.upstreamCostMultiplierBp = domain.MultBp(av.acc.UpstreamCostMultiplierBp)
 	k.identityRevision = av.acc.IdentityRevision
+	k.failureEpoch = av.acc.FailureEpoch
 	k.supplierUserID = av.acc.SupplierUserID
 	k.proxyDigest = specOfDomain(av.acc.Proxy).Key()
 	k.routable = av.routable

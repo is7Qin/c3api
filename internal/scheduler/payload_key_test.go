@@ -195,9 +195,15 @@ func TestStaticKeyDetectsInPlaceRotationOnRebuild(t *testing.T) {
 // 768 与 896 之间没有分配类 ⇒ **≤768B 的结构体都落在同一档**，故 `B/op` 对这次
 // 32B 的膨胀不敏感。
 //
-// failure_epoch（spec 2026-11-28 §4.1）把 domain.Account 从 240B 推到 248B（它唯一
-// 的空隙在 Enabled 之后，已被 int64 对齐吃掉），snapshotStatic 因此 760 → **768B**：
-// 恰好踩在 768 分配类的**上界**上，仍在同一档（这是本次唯一没变的尺寸断言）。
+// failure_epoch（spec 2026-11-28 §4.7）带来两笔相互抵消的改动：
+//   - domain.Account 从 240B → 248B（它唯一的空隙在 Enabled 之后，已被 int64 对齐
+//     吃掉），snapshotStatic 因此 +8B；
+//   - planKey 里三枚 bool（enabled / routable / stripImageTools）改为相邻摆放，
+//     392 → 384（−16B，见 static_key.go 的摆放注释）。
+//
+// 净结果 760 → **760B**：尺寸回到 P2 收口时的原值（−8 +8 抵消），**没有**踩到 768
+// 上界，也离 896 档很远。（中间曾出现 776B——E 进键 +8 而 bool 仍散开——那会直接
+// 把叶子推进 896 分配类，本条与下一条门禁正是拦住它的那道闸。）
 //
 // 为什么判据是"≤768"而不是 spec 字面的"≤728"：728 是**改前**的尺寸，而任何实现
 // 只要真的加了一枚 32B 的缓存字段就不可能仍是 728——那条数字在算术上不可达。真正
@@ -220,9 +226,12 @@ func TestSnapshotStaticStaysInItsAllocationClass(t *testing.T) {
 // TestSnapshotStaticSizeStays768 钉住 snapshotStatic 的**精确**尺寸（P2 收口
 // Minor-1）：上一条用例只判 768 分配类上界，任何抖动都能溜过去。
 //
-// 760 → 768 的唯一原因：domain.Account 因 failure_epoch（spec 2026-11-28）从 240B
-// 长到 248B，而 snapshotStatic 按值内嵌它。768 是 768 分配类的**上界**，所以这笔
-// 8B 没有把叶子推进下一档——`Select` 的 `B/op` 变动（328 → 336）来自 leaseToken，
+// 760 → 760：failure_epoch（spec 2026-11-28 §4.7）的两笔改动在此抵消——domain.Account
+// 240B → 248B（+8，snapshotStatic 按值内嵌它）与 planKey 三枚 bool 聚簇 392 → 384
+// （−16）。所以本条断言**回到 760**，不是放宽到 768。（未聚簇时是 776B，越过 768 的
+// 分配类上界 ⇒ 叶子进 896 档，B/op 翻倍——这正是本条要拦的。）
+//
+// `Select` 的 `B/op` 变动（328 → 336）不来自叶子，而来自 leaseToken 冻结 E 的 +8B，
 // 见 selection_contract_test.go 的说明。
 func TestSnapshotStaticSizeStays768(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
@@ -231,6 +240,6 @@ func TestSnapshotStaticSizeStays768(t *testing.T) {
 	// 用零值变量而非复合字面量：snapshot_static_ctor_gate_test.go 把任何
 	// snapshotStatic{...} 字面量都当绕过构造门禁（含测试探针）。
 	var leaf snapshotStatic
-	require.Equal(t, uintptr(768), unsafe.Sizeof(leaf),
-		"snapshotStatic 必须仍在 768 分配类的上界：E 只许经 domain.Account 长 8B，不许另加字段")
+	require.Equal(t, uintptr(760), unsafe.Sizeof(leaf),
+		"snapshotStatic 必须回到 760：E 经 domain.Account 长 8B，由 planKey bool 聚簇的 −16B 覆盖；越过 768 就掉进 896 档")
 }
