@@ -34,12 +34,13 @@ import (
 // `==` 仍可比较（uint8）。
 //
 // 为什么三位挤在**一个**字段而不是拆成「账号侧 flags + 模板侧 flags」两个 uint8：
-// 结构体布局决定，不是偏好。`proxyDigest [16]byte` 之后紧跟一个 8B 对齐的标量
-// （maxConcurrency int），那一处没有 8B「空洞」可塞第二枚一个字节的字段；实测把
-// 三个布尔拆成两枚 uint8（语义分组）后 planKey 仍是 **384**——第二个 uint8 会再吃掉
-// 一整个字。位集合留在一个字段里，两边的**语义归属**由声明表与读路径登记表表达
-// （static_key_test.go 的 declaredPlanKeyFields、static_read_closure_test.go 的
-// `$S.tpl.StripImageTools` 行），不靠字段位置表达。
+// 结构体布局决定，不是偏好。`proxyDigest [16]byte` 结束于 off=120，它尾部因 8B 对齐
+// 只留下**一个** 1B 槽，恰好够一枚 planKeyFlags（现占 off=120，下一个字段在 128）；
+// 第二枚字节塞不进去，只能把 credentialType 挤到 off=136 或吃掉结构体尾部的 padding。
+// 实测（HEAD 与基线 75380e98 各试一次）：拆成两枚 uint8 后 planKey 分别从 384 / 392
+// 涨到 **392 / 400**，各多付一个整字。位集合留在一个字段里，两边的**语义归属**由
+// 声明表与读路径登记表表达（static_key_test.go 的 declaredPlanKeyFields、
+// static_read_closure_test.go 的 `$S.tpl.StripImageTools` 行），不靠字段位置表达。
 type planKeyFlags uint8
 
 // planKey 的位定义。值即 planKey 里的比较单位：一位一变 ⇒ 键不等 ⇒ 换新叶。

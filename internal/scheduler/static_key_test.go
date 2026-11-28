@@ -239,6 +239,22 @@ func TestStaticKeyGuardDetectsPointerField(t *testing.T) {
 //   - **置位**：三枚事实各自单独翻转都必须让 planKey 不等（合并成一位就会红）；
 //   - **位不串**：`has` 对各枚位互不误判，两枚同时置位与各自独置位的结果不同。
 func TestPlanKeyFlagsOpsAreSemanticNotPositional(t *testing.T) {
+	// 位定义本身：三枚必须两两不等且非零，且合起来正好占低三位。
+	// 用**字面量**比较而非 with/has 自比——否则 planKeyEnabled 若被写成 0，
+	// 「两位合并 == routable」这类断言会在恒等关系上通过，写不出它想写的话。
+	for _, c := range []struct {
+		name string
+		bit  planKeyFlags
+	}{{"enabled", planKeyEnabled}, {"routable", planKeyRoutable}, {"stripImageTools", planKeyStripImageTools}} {
+		require.NotZero(t, c.bit, "%s 必须是可置位的一位（0 会让它永远「未置位」）", c.name)
+	}
+	require.NotEqual(t, planKeyEnabled, planKeyRoutable, "三条事实必须各占一位，不得合并")
+	require.NotEqual(t, planKeyEnabled, planKeyStripImageTools, "三条事实必须各占一位，不得合并")
+	require.NotEqual(t, planKeyRoutable, planKeyStripImageTools, "三条事实必须各占一位，不得合并")
+	require.Equal(t, planKeyFlags(0b111),
+		planKeyEnabled|planKeyRoutable|planKeyStripImageTools,
+		"三枚必须恰好占低三位、合起来 == 0b111")
+
 	// 位运算本身：has 只认自己那一位，三位互不串。
 	var f planKeyFlags
 	require.False(t, f.has(planKeyEnabled))
@@ -248,7 +264,9 @@ func TestPlanKeyFlagsOpsAreSemanticNotPositional(t *testing.T) {
 	require.False(t, f.has(planKeyEnabled), "置 routable 不得让 enabled 看起来置位")
 	require.True(t, f.has(planKeyRoutable))
 	require.False(t, f.has(planKeyStripImageTools), "置 routable 不得让 stripImageTools 看起来置位")
-	require.Equal(t, planKeyFlags(planKeyEnabled|planKeyRoutable), f.with(planKeyEnabled).with(planKeyEnabled),
+	// with 幂等：重复置同一位不改变值。RHS 用字面量 0b011（enabled|routable），
+	// 这样 enabled 被误写成 0 时这里也会红。
+	require.Equal(t, planKeyFlags(0b011), f.with(planKeyEnabled).with(planKeyEnabled),
 		"with 必须幂等（同一位重复置位不改变值）")
 
 	// 键侧：三枚事实**各自**翻转都必须让键不等。
