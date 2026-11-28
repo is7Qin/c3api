@@ -397,3 +397,57 @@ func TestPGFailMissingAccountIsStale(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, errors.Is(err, repository.ErrStaleIdentityRevision), "缺行必须 stale，不得误判幂等")
 }
+
+// TestPGFailureEpochCrossHopSameSourceIsStale 填补评审 M3 空洞：**同来源跨格**。
+//
+// 为什么需要它：其余用例里两条竞争判决都来自不同来源，回读判据的 `source` 一项
+// 先兜住了它们；把 `FailureEpoch == expectedEpoch+1` 删掉（变异 M3）仍然全绿——
+// E 这一维在**同来源跨格**场景之前没有独立证据。
+//
+// 构造（必须让 failed_at 最终**非空**，否则回读第一项就先挡住了）：
+//
+//	t0    A(sdk) 冻结 (K, E)
+//	t1    B(sdk, 同来源) 落库   → E+1，failed_at 置位
+//	t2    recover               → E+2，failed_at 清空
+//	t3    C(sdk, 同来源) 落库   → E+3，failed_at 再次置位
+//	t4    A 到达（expectedEpoch=E）
+//
+// t4 时 failed_at 非空、K 同、source 同 —— 唯一能拉开判据差别的就是 E：
+// 带 E 判据 ⇒ E+3 != E+1 ⇒ stale（正确）；去掉 E 判据 ⇒ 三条全中 ⇒ 误判**幂等**，
+// 把一次真实陈旧判决谎报成"已生效"。
+func TestPGFailureEpochCrossHopSameSourceIsStale(t *testing.T) {
+	repos, acc := epochAccount(t, "epoch-m3-gap")
+	ctx := context.Background()
+	frozenK, frozenE := acc.IdentityRevision, acc.FailureEpoch
+
+	// t1: B 同来源落库 → E+1
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, frozenK, frozenE,
+		domain.FailureSourceSDK, epochT0.Add(time.Minute), "B reason"))
+	bVer := reread(t, repos, acc.ID)
+	require.Equal(t, frozenE+1, bVer.FailureEpoch)
+
+	// t2: recover → E+2，清空失效字段
+	require.NoError(t, repos.Accounts.RecoverAccountCAS(ctx, acc.ID, bVer.LifecycleRevision))
+	afterRecover := reread(t, repos, acc.ID)
+	require.Nil(t, afterRecover.FailedAt)
+	require.Equal(t, frozenE+2, afterRecover.FailureEpoch)
+
+	// t3: C 同来源再次落库 → E+3，failed_at 重新置位
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, frozenK, afterRecover.FailureEpoch,
+		domain.FailureSourceSDK, epochT0.Add(2*time.Minute), "C reason"))
+	cVer := reread(t, repos, acc.ID)
+	require.NotNil(t, cVer.FailedAt, "前提：t3 之后 failed_at 必须非空")
+	require.Equal(t, frozenE+3, cVer.FailureEpoch, "前提：E 已跨越三格")
+
+	// t4: A 的陈旧判决到达（同来源，expectedEpoch 仍是 frozenE）
+	err := repos.Accounts.FailAccountCAS(ctx, acc.ID, frozenK, frozenE,
+		domain.FailureSourceSDK, epochT0, "A reason")
+	require.ErrorIs(t, err, repository.ErrStaleIdentityRevision,
+		"同来源跨格必须 stale：去掉 E 判据会把 failed_at/K/source 三条都命中，"+
+			"误判成功 no-op，把真实陈旧判决谎报成已生效")
+
+	final := reread(t, repos, acc.ID)
+	require.Equal(t, "C reason", *final.LastError, "陈旧判决不得改写 last_error")
+	require.True(t, final.FailedAt.Equal(*cVer.FailedAt), "陈旧判决不得改写 failed_at")
+	require.Equal(t, cVer.FailureEpoch, final.FailureEpoch, "陈旧判决不得推进 E")
+}
