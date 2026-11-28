@@ -451,3 +451,91 @@ func TestPGFailureEpochCrossHopSameSourceIsStale(t *testing.T) {
 	require.True(t, final.FailedAt.Equal(*cVer.FailedAt), "陈旧判决不得改写 failed_at")
 	require.Equal(t, cVer.FailureEpoch, final.FailureEpoch, "陈旧判决不得推进 E")
 }
+
+// TestPGFailureEpochNotYetFailedIsStale 给回读判据里的 **`failed_at != nil`** 一项
+// 独立证据（评审 R2 §二.1 / momus 第 1 条）。
+//
+// 为什么需要它：V13 只证明"E 是唯一区分项"——它让其余三项全都成立、只剩 E 能拉开
+// 差别。于是 `failed_at != nil` 这一项**在 V13 里从未成为关键**，删掉它（变异 M8）
+// V13 仍绿。本用例把关键项换成人：让 `failed_at` 成为**唯一**能拉开差别的那一项。
+//
+// 构造（关键是造出 `failure_source != nil` 而 `failed_at == nil` 的行）：
+//
+//	全仓库只有 CreateAccount 能落出这个形状——它 SetFailureSource 但**不** SetFailedAt。
+//	其余两条写面都把两者绑在一起（FailAccountCAS 同时置、RecoverAccountCAS 同时清），
+//	SetAccountFailed 只置 failed_at 不置 source。所以这是唯一可达的组合。
+//
+//	v0 CreateAccount(source=sdk, E=5)  → K=1, E=5, source=sdk, failed_at=NULL
+//	v1 FailAccountCAS(K=1, E=4, source=sdk)  → guard E=4 ≠ 5 ⇒ 0 行
+//
+// v1 的回读四条件里：K ✓（1）、E ✓（4+1==5）、source ✓（sdk）——**只有 `failed_at`
+// 不成立**（NULL）。带该条件 ⇒ stale（正确）；去掉（M8）⇒ 三条全中 ⇒ 误判**幂等**，
+// 把一条从未落库的判决谎报成"已生效"，调用方于是认为该账号已判死而实际仍可选。
+//
+// E 用 5 而不是 0/1：expectedEpoch=0 会被 HandleFailure 的 fail-closed 拒绝（生产
+// 不可达），而 5 是普通代际，"expected=4 而实际=5"正是最平常的陈旧事件形状。
+func TestPGFailureEpochNotYetFailedIsStale(t *testing.T) {
+	repos := newPGRepos(t)
+	tpl := seedPGTemplate(t, repos)
+	ctx := context.Background()
+
+	src := domain.FailureSourceSDK
+	created, err := repos.Accounts.CreateAccount(ctx, &domain.Account{
+		Name: "epoch-v14", TemplateID: tpl.ID, UpstreamKey: "sk-epoch",
+		MaxConcurrency: 8, Enabled: true,
+		FailureSource: &src, FailureEpoch: 5,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(5), created.FailureEpoch, "前提：显式 E 必须落 5（不是列默认 1）")
+	require.Nil(t, created.FailedAt, "前提：CreateAccount 只落 source，不落 failed_at")
+
+	// v1：expectedEpoch = 4，实际 5 ⇒ guard 不成立 ⇒ 0 行。
+	err = repos.Accounts.FailAccountCAS(ctx, created.ID, created.IdentityRevision, 4,
+		domain.FailureSourceSDK, epochT0, "never landed")
+	require.ErrorIs(t, err, repository.ErrStaleIdentityRevision,
+		"未失效的账号收到陈旧判决必须 stale：回读四条件里 K/E/source 三项都成立，"+
+			"唯一拦住它的是 failed_at != nil——去掉那一项会把它误判成幂等")
+
+	// 纯 no-op：什么都没写。
+	final := reread(t, repos, created.ID)
+	require.Nil(t, final.FailedAt, "stale 判决不得写入 failed_at")
+	require.Equal(t, int64(5), final.FailureEpoch, "stale 判决不得推进 E")
+	require.Equal(t, created.IdentityRevision, final.IdentityRevision, "K 不变")
+}
+
+// TestPGSetAccountFailedIsOwnerScoped 是 R2 的安全回归：`SetAccountFailed` 是**写面**
+// （写 failed_at / last_error / E），必须与同文件的 `FailAccountCAS`、
+// `RecoverAccountCAS` 一样带 `accountOwnerPred`。
+//
+// 缺这一条时，注入供应商作用域的调用方只要知道 id 就能改写**别人**账号的失效状态
+// ——那是跨租户写漏洞，而不是"少一层新鲜度检查"（本方法本来就不加 K/E guard，
+// 那是它的降级语义；但作用域与围栏是两件事）。
+//
+// 判据用**回读**而不是返回值：本方法 0 行不报错（与"账号不存在"同款审计性语义），
+// 所以"有没有被改写"只能看行。
+func TestPGSetAccountFailedIsOwnerScoped(t *testing.T) {
+	repos := newPGRepos(t)
+	tpl := seedPGTemplate(t, repos)
+	owner := seedSupplierUser(t, repos, "setfailed-owner@example.com")
+	stranger := seedSupplierUser(t, repos, "setfailed-stranger@example.com")
+
+	victim := seedOwnedAccount(t, repos, tpl.ID, owner.ID, "setfailed-victim")
+	// 归属被钉在 owner 名下，且此刻未失效。
+	require.Nil(t, victim.FailedAt)
+	e0 := victim.FailureEpoch
+
+	// 陌生供应商越域写：必须 0 行（不报错——审计性语义），且**不改任何字段**。
+	require.NoError(t, repos.Accounts.SetAccountFailed(scopeCtx(stranger.ID), victim.ID, epochT0, "cross tenant"),
+		"越域调用不报错（0 行 = 账号不存在 同款语义）")
+
+	afterStranger := reread(t, repos, victim.ID)
+	require.Nil(t, afterStranger.FailedAt, "越域写不得置 failed_at（跨租户写漏洞）")
+	require.Equal(t, e0, afterStranger.FailureEpoch, "越域写不得推进 E")
+	require.Nil(t, afterStranger.LastError, "越域写不得写 last_error")
+
+	// 正向对照：属主自己写成功——证明上面 0 行是作用域挡的，不是方法坏了。
+	require.NoError(t, repos.Accounts.SetAccountFailed(scopeCtx(owner.ID), victim.ID, epochT0, "owner write"))
+	afterOwner := reread(t, repos, victim.ID)
+	require.NotNil(t, afterOwner.FailedAt, "属主写必须生效")
+	require.Equal(t, e0+1, afterOwner.FailureEpoch, "属主写推进 E（绝对差 == +1）")
+}

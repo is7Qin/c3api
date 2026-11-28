@@ -56,6 +56,9 @@ func frozenPlanKey(acc domain.Account, tpl *domain.Template, gids []int64) (plan
 	k.cacheDomain = normalizeCacheDomain(acc.CacheDomain)
 	k.upstreamCostMultiplierBp = domain.MultBp(acc.UpstreamCostMultiplierBp)
 	k.identityRevision = acc.IdentityRevision
+	// E（failure_epoch）与 K 同构：oracle 也必须**独立陈述**这一维，否则"E 进键"
+	// 这件事在比对里会被静默抹平（两边都读同一个零值 ⇒ 断言退化成自证）。
+	k.failureEpoch = acc.FailureEpoch
 	k.supplierUserID = acc.SupplierUserID
 	// 出口规格摘要：编码由 pkg/egress 的 TestEgressSpecOf 单独冻结；这里只断言
 	// 构造函数与冻结推导同源。

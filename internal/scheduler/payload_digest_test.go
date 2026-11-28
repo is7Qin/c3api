@@ -395,11 +395,13 @@ func TestStaticDigestBuildCodexOAuthShapeCost(t *testing.T) {
 		t.Logf("race 模式：跳过精确 B/op 判据（插桩改变分配字节数，实测 920→944）")
 		return
 	}
-	// 920 → 1048：snapshotStatic 760 → 768B（domain.Account 因 failure_epoch 从
-	// 240 长到 248，E 只在那一个结构里長，未另加字段）。768 是 768 分配类的上界，
-	// 这 128B 的台阶来自 raw allocator 对该尺寸的取整，不是新分配档。
-	require.Equal(t, int64(1048), got.bytesPerOp,
-		"B/op 只许反映 domain.Account 因 E 长的 8B（snapshotStatic 仍 768B）：再涨说明另加了字段")
+	// 920 → 920：failure_epoch（spec 2026-11-28）的两笔改动在此**完全抵消**。
+	// 中间曾出现 1048——E 进 planKey +8B 而三枚 bool 仍散开 ⇒ snapshotStatic 760 → 776B，
+	// 越过 768 分配类上界，raw allocator 按 896 档取整 ⇒ 每叶白付 128B。把 enabled /
+	// routable / stripImageTools 聚进同一个 8B 字后 planKey 392 → 384、snapshotStatic
+	// 回到 **760B**，B/op 因此回到本条用例的原始基线 920。
+	require.Equal(t, int64(920), got.bytesPerOp,
+		"B/op 必须仍是 920：snapshotStatic 已回到 760B；再涨说明叶子又越过 768 分配类或另加了字段")
 
 	// 对照：空载荷夹具与真实形状**逐项相同** ⇒ "真实形状补测"不是空谈，它证明的是
 	// 摘要成本与令牌长度无关（只与是否跨过 inlineCap 有关）。

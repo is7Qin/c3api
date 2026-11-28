@@ -123,18 +123,18 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.acc.UpstreamCostMultiplierBp": {staticPathField, "upstreamCostMultiplierBp"},
 	"$S.acc.IdentityRevision":         {staticPathField, "identityRevision"},
 	// 判决代际 E（spec 2026-11-28 §4.7）：租借认领时与 K 同批冻结，由 fail 事件带进
-	// CAS。它**不进键**——E 就住在 `domain.Account` 里（`snapshotStatic.acc` 按值内嵌），
-	// 而叶子是否被复用由 key 决定：E 变了而 key 不变时旧叶子会被复用，但 `reserveOnView`
-	// 从 `curAv.acc`（**当前**叶子，只在复用命中时指向旧叶子）读…… 所以这里必须如实
-	// 说明：E 与 K 在键里**同进退**（`identityRevision` 在键里，E 不在）会造成
-	// "K 相同、E 不同"的复用命中，届时旧叶子带着旧 E 进调度。
+	// CAS。它**进键**，与 K 完全同构——`leaseToken` 从当前叶读它
+	// （attempt_plan_reservation.go 的 `failureEpoch: curAv.acc.FailureEpoch`），
+	// 按本表开头的定义，从当前叶读到的静态事实就必须落进某个键字段。
 	//
-	// 判据不是键，而是 **FailAccountCAS 的 E guard**：旧 E 的判决落在库里时
-	// `failure_epoch = expectedEpoch` 谓词不成立 ⇒ 判 stale，账号不会被判死（fail-closed
-	// 的"该失效没失效"方向）。K 那时仍在键里，是因为 K 的陈旧会**放行**不该落库的判决
-	// （write 方向），两者代价不对称。见 spec §4.7 的冻结要求：E 必须与 K **同源**取
-	// （同一份快照读），而不是同源入键。
-	"$S.acc.FailureEpoch":   {staticPathDerived, "随租借与 K 同批冻结；不进键，围栏由 FailAccountCAS 的 E guard 承担（见上方说明）"},
+	// 曾经登记成 `derived`（"不进键，围栏由 FailAccountCAS 的 E guard 承担"）是**错的**：
+	// E 推进不碰任何原本在键里的字段（fail/recover 只写 failed_at / failure_source /
+	// C 与 E；C 从不在键内）⇒ "只改 E"的两次重载 key 判等 ⇒ 复用旧叶 ⇒ 快照带着旧 E
+	// 进调度 ⇒ 事件 ExpectedFailureEpoch 停在旧值 ⇒ 该账号此后所有真实判死都被自己那张
+	// 过期快照判成 stale（该失效却没失效）。guard 挡得住陈旧判决**落库**，挡不住快照
+	// **生产**陈旧判决，后者只能由键来挡。回归用例见
+	// TestSnapshotFailureEpochFollowsAnEpochOnlyReload。
+	"$S.acc.FailureEpoch":   {staticPathField, "failureEpoch"},
 	"$S.acc.SupplierUserID": {staticPathField, "supplierUserID"},
 
 	// --- 账号凭据面（决策输入子集）：五条读点全部落到同一枚 factsDigest ---

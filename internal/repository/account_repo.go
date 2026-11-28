@@ -138,10 +138,16 @@ func (r *AccountRepo) CreateAccount(ctx context.Context, a *domain.Account) (*do
 		if a.IdentityRevision != 0 {
 			b = b.SetIdentityRevision(a.IdentityRevision)
 		}
-		// 判决代际（E）同款存在性写：缺省（0）= 不写 → 落 DB 默认 1（新行初值恒 1）。
-		if a.FailureEpoch != 0 {
-			b = b.SetFailureEpoch(a.FailureEpoch)
+		// 判决代际（E）**显式落 1**（不用存在性写）：新行初值恒 1 是本单的语义
+		// 前提（"从未判决"），靠列默认只是巧合——默认值一改、或某次迁移把
+		// DEFAULT 写成别的数，V5/V11 就会静默漂移而没有任何门禁红。
+		// 0 值入参（绝大多数调用方）同样落 1：E 是**系统生成**的只读事实，不是
+		// 可写声明表里的字段（domain.AccountFieldSpecs 没有它），调用方无权指定。
+		epoch := a.FailureEpoch
+		if epoch == 0 {
+			epoch = 1
 		}
+		b = b.SetFailureEpoch(epoch)
 		// Explicit enabled 落库：创建收口恒给出显式值（默认 true、显式 false
 		// 生效），零值不再静默转默认。
 		row, err = b.Save(ctx)
@@ -413,9 +419,16 @@ func (r *AccountRepo) GetAccountGroups(ctx context.Context, accountID int64) ([]
 // 降级装配里的唯一持久化出口，加围栏会改变降级语义。但"凡能让 failed_at 变化的写面
 // 都必须推进 E"是闭环不变量——漏掉它会让 failed_at 与 E 失配，围栏静默失效。
 // 幂等由 failed_at IS NULL 守卫：0 行不推进 E（没落判决就没有新代际）。
+//
+// **owner 谓词与同文件的 FailAccountCAS / RecoverAccountCAS 一致**：本方法虽无
+// K/E 围栏，但它是一个**写面**（写 failed_at/last_error/E）——作用域注入时越域 id
+// 必须 0 行，否则供应商面能改写不属于自己的账号。缺这一条不是"少一层新鲜度检查"，
+// 而是跨租户写漏洞（§2.5：禁止先取行再应用层比归属）。0 行仍不报错（与"账号不存在"
+// 同款审计性语义），只是不落任何字段。
 func (r *AccountRepo) SetAccountFailed(ctx context.Context, id int64, failedAt time.Time, reason string) error {
 	u := r.client.Account.Update().
 		Where(account.IDEQ(id), account.FailedAtIsNil()).
+		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
 		AddFailureEpoch(1).
 		SetFailedAt(failedAt)
 	if reason != "" {
