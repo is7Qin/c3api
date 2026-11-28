@@ -157,8 +157,8 @@ func TestProxyPlanKeySensitivity(t *testing.T) {
 	disabledKey := keyOf(proxyAcc(t, 1, tplA, &pxADisabled))
 	require.NotEqual(t, boundA, disabledKey, "② 代理 enabled 翻转必须换计划（routable 位）")
 	require.Equal(t, boundA.proxyDigest, disabledKey.proxyDigest, "规格摘要本身没变——变的只有可用性")
-	require.True(t, boundA.routable)
-	require.False(t, disabledKey.routable)
+	require.True(t, boundA.flags.has(planKeyRoutable))
+	require.False(t, disabledKey.flags.has(planKeyRoutable))
 
 	// ③ 反向：不碰代理、不碰账号的两次派生必须键相等（否则上面的敏感性是噪声）。
 	require.Equal(t, boundA, keyOf(proxyAcc(t, 1, tplA, &domain.Proxy{
