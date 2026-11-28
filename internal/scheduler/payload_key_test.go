@@ -198,18 +198,18 @@ func TestStaticKeyDetectsInPlaceRotationOnRebuild(t *testing.T) {
 // failure_epoch（spec 2026-11-28 §4.7）的两笔改动：
 //   - domain.Account 从 240B → 248B（它唯一的空隙在 Enabled 之后，已被 int64 对齐
 //     吃掉），snapshotStatic 因此 **+8B**；
-//   - 三枚决策布尔（enabled / routable / stripImageTools）收进一个一字节的
-//     `planKeyFlags`，planKey 392 → 384（**−16B**）：散开时每枚各付一份
-//     `size=1 + 7 pad`，打包后三位共用一字节。见 static_key.go 的 planKeyFlags 注释。
+//   - E 进键让 planKey **+8B**（392 → 400）；三枚决策布尔（enabled / routable /
+//     stripImageTools）收进一个一字节的 `planKeyFlags`，又把那 8B 收回并额外省下
+//     尾部 padding ⇒ planKey **400 → 384**。见 static_key.go 的 planKeyFlags 注释。
 //
 // 净结果 760 → **760B**，**没有**踩到 768 上界，也离 896 档很远。
 //
-// 关于 776：它**不是**「E 进键 +8 而 bool 仍散开」的产物——776 在 E 进键之前并不
-// 存在。回滚到冻结基线 75380e98 实测：`snapshotStatic` = **760**、`planKey` = **392**
-// （三枚布尔在那里本来就散开）。E 的必需项只是「把 776 压回 ≤768」这件事根本不会
-// 发生：planKey 392 + 8（E）= 400 会让 snapshotStatic 变 768，仍在档内。真正让 768
-// 这个上界变得**只剩 8B 余量**的是 planKey 已经贴着档位，所以本单顺手把三枚布尔
-// 的占用做成类型（`planKeyFlags`）——省下的 16B 是余量，不是 E 的购买力。
+// 关于 776：它**从未在冻结的基线上出现过**，也不是「E 进键 +8 而 bool 仍散开」的
+// 产物。回滚到 75380e98 实测：`snapshotStatic` = **760**、`planKey` = **392**
+// （三枚布尔在那里本来就散开，各付一份 `size=1 + 7 pad`）。E 的代价并没有把叶子
+// 推出档位（392 + 8 = 400 ⇒ 768，仍在档内），所以「E 的必需项是把 776 压回 ≤768」
+// 这个说法不成立——那件事根本没有发生。真正让 768 上界**只剩 8B 余量**的是 planKey
+// 本来就贴着档位；本单顺手把三枚布尔的占用做成类型，省下的是余量，不是 E 的购买力。
 //
 // 为什么判据是"≤768"而不是 spec 字面的"≤728"：728 是**改前**的尺寸，而任何实现
 // 只要真的加了一枚 32B 的缓存字段就不可能仍是 728——那条数字在算术上不可达。真正
