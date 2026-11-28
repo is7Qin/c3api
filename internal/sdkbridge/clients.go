@@ -98,11 +98,15 @@ func (t *ClientTable) Get(accountID int64) *codexEntry {
 // K（`Prepared.srcRev`），Auth 内部回调用构造那份 Auth 的凭据版本。0 = 来源未知
 // （无 Selection 调用面）。
 //
+// sourceFailureEpoch 是同一份快照里的判决代际 E（`AccountCredential.FailureEpoch`）：
+// 与 K **同批**落到条目上，凭据自身的事件以它作判决围栏（否则 recover 之后到达的
+// 判死帧围不住）。只在重建时定型——E 改变不触发重建（凭据内容没变）。
+//
 // 重建即整条目弃用旧资源：旧条目的 client 桶全部摘除并在**锁外**关闭——它们载着旧
 // auth，留着就是"新凭据的请求被旧 client 送出去"。旧桶随死条目一起变得不可达，
 // 所以即使在飞请求随后往旧句柄里写，也进不了任何活路径。构造失败时旧条目保留
 // （不覆盖），错误由调用方锁外上报。
-func (t *ClientTable) Entry(accountID int64, sig credKey, sourceRevision int64, build func(*codexEntry) (codexsdk.Auth, error)) (*codexEntry, error) {
+func (t *ClientTable) Entry(accountID int64, sig credKey, sourceRevision, sourceFailureEpoch int64, build func(*codexEntry) (codexsdk.Auth, error)) (*codexEntry, error) {
 	t.mu.Lock()
 	// 复用条件只有**凭据签名**（同一份凭据内容 ⇒ 同一个 Auth/连接池）；来源 K 随之
 	// **单调抬升**而不是触发重建：
@@ -124,6 +128,7 @@ func (t *ClientTable) Entry(accountID int64, sig credKey, sourceRevision int64, 
 	}
 	e := &codexEntry{accountID: accountID, sig: sig, clients: make(map[clientKey]*codexsdk.HTTPClient)}
 	e.srcRev.Store(sourceRevision)
+	e.failureEpoch = sourceFailureEpoch
 	auth, err := build(e)
 	var dropped []*codexsdk.HTTPClient
 	if err == nil {

@@ -26,7 +26,7 @@ func persistClassified(kind rule.PersistErrorKind, err error) error {
 
 type rulePersistStore interface {
 	GetAccount(ctx context.Context, id int64) (*domain.Account, error)
-	FailAccountCAS(ctx context.Context, id int64, expectedRevision int64, source string, failedAt time.Time, reason string) error
+	FailAccountCAS(ctx context.Context, id int64, expectedRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error
 	GetAccountGroups(ctx context.Context, accountID int64) ([]int64, error)
 }
 
@@ -41,7 +41,9 @@ func NewRulePersistFunc(store rulePersistStore, latchStore *latch.LatchStore, pu
 		if !item.Then.FailAccount {
 			return nil
 		}
-		if item.Event.ExpectedIdentityRevision <= 0 {
+		// K 与 E 同级 fail-closed：缺 E 会让 CAS 的 E guard 恒假（该失效的账号永远
+		// 失效不了），分类与缺 K 相同——都是"判决无法与判决环境绑定"。
+		if item.Event.ExpectedIdentityRevision <= 0 || item.Event.ExpectedFailureEpoch <= 0 {
 			return persistClassified(rule.PersistErrMissingRevision, identityfence.ErrMissingExpectedRevision)
 		}
 		acct, err := store.GetAccount(ctx, item.Event.AccountID)
@@ -72,7 +74,7 @@ func NewRulePersistFunc(store rulePersistStore, latchStore *latch.LatchStore, pu
 		if reason == "" {
 			reason = "rule fail_account"
 		}
-		err = store.FailAccountCAS(ctx, item.Event.AccountID, item.Event.ExpectedIdentityRevision, domain.FailureSourceRule, time.Now(), reason)
+		err = store.FailAccountCAS(ctx, item.Event.AccountID, item.Event.ExpectedIdentityRevision, item.Event.ExpectedFailureEpoch, domain.FailureSourceRule, time.Now(), reason)
 		if err != nil {
 			if errors.Is(err, repository.ErrStaleIdentityRevision) {
 				if fresh, ferr := store.GetAccount(ctx, item.Event.AccountID); ferr == nil && fresh.IdentityRevision > item.Event.ExpectedIdentityRevision && latchStore != nil {

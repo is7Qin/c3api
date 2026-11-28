@@ -102,7 +102,7 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.acc.Ext":     {staticPathContainer, "凭据扩展指针：nil 检查 + 装配到 Selection.Ext 的穿透把手（收窄属计划 fence 消费面收口的范围）"},
 	"$S.acc.Proxy":   {staticPathContainer, "出口代理展开指针：**只有构造/判据期**读它（newSnapshotStatic 定型 routable、staticKeyOf 重算出口摘要），整交给 specOfDomain；消费期不得下钻（摘要入键后由 proxyDigest 承载）"},
 	"$S.acc.ProxyID": {staticPathField, "proxyDigest"}, // 绑定关系（nil = 直连）与 $S.acc.Proxy 同源承载：绑定变化 ⇒ 摘要变；可用性位另见 $S.routable
-	"$S.routable":    {staticPathField, "routable"},    // 唯一可用性决策位（**快照事实**，不是领域字段）：构造期一次定型（enabled ∧（未绑定 ∨ 绑定可用）），候选过滤只读它
+	"$S.routable":    {staticPathField, "flags"},       // 唯一可用性决策位（**快照事实**，不是领域字段）：构造期一次定型（enabled ∧（未绑定 ∨ 绑定可用）），候选过滤只读它；承载位 = planKeyFlags 里的一位
 	"$S.cacheDomain": {staticPathField, "cacheDomain"}, // 生效缓存域（构造期由 $S.acc.ID + $S.acc.CacheDomain 定型）：预留只拷进 Selection.CacheDomain
 	// installationID：构造期由 installationIDOf 定型（**仅 codex 通道**），此后有两个
 	// 读者——预留拷进 Selection.InstallationID，构造器把同一个值送进 factsDigest 的
@@ -118,11 +118,24 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.acc.BaseURL":                  {staticPathField, "baseURL"},
 	"$S.acc.UpstreamKey":              {staticPathField, "factsDigest"}, // 上游鉴权键：factsDigest 的 upstreamKey 段（消费面另有 Selection.UpstreamKey 的数据面透传，同源于本路径）
 	"$S.acc.MaxConcurrency":           {staticPathField, "maxConcurrency"},
-	"$S.acc.Enabled":                  {staticPathField, "enabled"},
+	"$S.acc.Enabled":                  {staticPathField, "flags"}, // 承载位 = planKeyFlags 里的一位（与 $S.routable 同一枚字段的两个位，见该类型注释）
 	"$S.acc.CacheDomain":              {staticPathField, "cacheDomain"},
 	"$S.acc.UpstreamCostMultiplierBp": {staticPathField, "upstreamCostMultiplierBp"},
 	"$S.acc.IdentityRevision":         {staticPathField, "identityRevision"},
-	"$S.acc.SupplierUserID":           {staticPathField, "supplierUserID"},
+	// 判决代际 E（spec 2026-11-28 §4.7）：租借认领时与 K 同批冻结，由 fail 事件带进
+	// CAS。它**进键**，与 K 完全同构——`leaseToken` 从当前叶读它
+	// （attempt_plan_reservation.go 的 `failureEpoch: curAv.acc.FailureEpoch`），
+	// 按本表开头的定义，从当前叶读到的静态事实就必须落进某个键字段。
+	//
+	// 曾经登记成 `derived`（"不进键，围栏由 FailAccountCAS 的 E guard 承担"）是**错的**：
+	// E 推进不碰任何原本在键里的字段（fail/recover 只写 failed_at / failure_source /
+	// C 与 E；C 从不在键内）⇒ "只改 E"的两次重载 key 判等 ⇒ 复用旧叶 ⇒ 快照带着旧 E
+	// 进调度 ⇒ 事件 ExpectedFailureEpoch 停在旧值 ⇒ 该账号此后所有真实判死都被自己那张
+	// 过期快照判成 stale（该失效却没失效）。guard 挡得住陈旧判决**落库**，挡不住快照
+	// **生产**陈旧判决，后者只能由键来挡。回归用例见
+	// TestSnapshotFailureEpochFollowsAnEpochOnlyReload。
+	"$S.acc.FailureEpoch":   {staticPathField, "failureEpoch"},
+	"$S.acc.SupplierUserID": {staticPathField, "supplierUserID"},
 
 	// --- 账号凭据面（决策输入子集）：五条读点全部落到同一枚 factsDigest ---
 	//
@@ -156,10 +169,13 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.acc.Ext.CodexOAuthExpiresAt":    {staticPathField, "payloadDigest"},
 
 	// --- 模板侧源字段（候选指纹 I 不覆盖的那些） ---
-	"$S.tpl.ID":               {staticPathField, "templateID"}, // 与 $S.acc.TemplateID 同源：加载器按 template_id 联结，键用账号侧拼写覆盖同一事实
-	"$S.tpl.BaseURL":          {staticPathField, "baseURL"},
-	"$S.tpl.CredentialType":   {staticPathField, "credentialType"},
-	"$S.tpl.StripImageTools":  {staticPathField, "stripImageTools"},
+	"$S.tpl.ID":             {staticPathField, "templateID"}, // 与 $S.acc.TemplateID 同源：加载器按 template_id 联结，键用账号侧拼写覆盖同一事实
+	"$S.tpl.BaseURL":        {staticPathField, "baseURL"},
+	"$S.tpl.CredentialType": {staticPathField, "credentialType"},
+	// stripImageTools 的**语义归属**是模板侧（与 credentialType / *Digest 同源），
+	// 所以读路径登记在这一组；它的**承载位**是 planKey.flags 里的一位——打包是表示层
+	// 的决定，不改变事实来自哪个源（见 static_key.go 的 planKeyFlags 注释）。
+	"$S.tpl.StripImageTools":  {staticPathField, "flags"},
 	"$S.tpl.Models":           {staticPathField, "modelsDigest"},
 	"$S.tpl.FormatModels":     {staticPathField, "formatModelsKey"},
 	"$S.tpl.SupportedFormats": {staticPathField, "supportedFormats"},

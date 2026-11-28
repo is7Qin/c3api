@@ -169,10 +169,11 @@ func (r *GroupRepo) LoadGroupsAccountsFull(ctx context.Context) (map[int64][]*do
 //     与旧 eager-load 语义一致，调度器 Select 区分"组不存在"与"组无账号"）。
 //  3. `SELECT account_id, group_id FROM account_groups`——成员关系全表扫描，
 //     零参数。
-//  4. `SELECT <ext 投影列>, a.identity_revision FROM account_exts e JOIN accounts a`
-//     ——账号 ext 全表扫描 + 父行 K 的**同一次**读 + 内存 join（此后 codex 路由按
-//     Account.Ext 派生 AccountCredential）。K 与凭据内容必须同一条语句带出：分两次
-//     读会得到"旧内容 + 新 K"的错配（那条凭据的事件能通过新身份的围栏）。不
+//  4. `SELECT <ext 投影列>, a.identity_revision, a.failure_epoch FROM account_exts e
+//     JOIN accounts a`——账号 ext 全表扫描 + 父行 (K, E) 的**同一次**读 + 内存 join
+//     （此后 codex 路由按 Account.Ext 派生 AccountCredential）。(K, E) 与凭据内容必须
+//     同一条语句带出：分两次读会得到"旧内容 + 新 K/E"的错配（那条凭据的事件能通过
+//     新身份/新判决环境的围栏）。不
 //     eager-load 的原因同成员关系：ext 的 FK 是 account_id，eager-load 生成
 //     `WHERE account_id IN (全部账号 id)`——参数数 = 账号实体数，>65,535 触顶；
 //     全表扫描零参数，与账号全表扫描同一量级带宽。
@@ -380,15 +381,15 @@ func (r *GroupRepo) LoadAssignmentMultipliers(ctx context.Context) (map[domain.A
 }
 
 // accountExtSnapshot 快照装载面的 ext 读（**一条**语句）：凭据内容（ext 列）与
-// 来源身份代际 K（父账号行的 identity_revision）来自同一次读，因此快照里的一对
-// "凭据 + K"永远属于同一个版本——分两次读会读出"旧内容 + 新 K"，那条凭据的事件
-// 就能通过新身份的围栏。
+// 来源代际 (K, E)（父账号行的 identity_revision / failure_epoch）来自同一次读，
+// 因此快照里的一组"凭据 + K + E"永远属于同一个版本——分两次读会读出"旧内容 +
+// 新 K/E"，那条凭据的事件就能通过新身份/新判决环境的围栏。
 //
 // groupID = 0 读全量（与旧的全表扫描同义）；非 0 只读该组的账号（组级定向重载，
 // 不做全表扫描）。两种情形都是零 IN 参数：参数数不随账号规模增长（PG 65,535 上限
 // 约束见 loadGroupsAccounts 顶部）。
 func (r *GroupRepo) accountExtSnapshot(ctx context.Context, groupID int64) (map[int64]accountExtSnapshotRow, error) {
-	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision
+	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, a.failure_epoch
 FROM account_exts e JOIN accounts a ON a.id = e.account_id`
 	args := []any{}
 	if groupID != 0 {
@@ -415,14 +416,15 @@ FROM account_exts e JOIN accounts a ON a.id = e.account_id`
 	return out, nil
 }
 
-// accountExtSnapshotRow 一行 ext 投影与和它同一次读出的父行 K，外加投影所需的
-// 两个原料：ext 行自己的凭据类型（身份投影分支的兜底输入）与已解码的 identity
+// accountExtSnapshotRow 一行 ext 投影与和它同一次读出的父行 (K, E)，外加投影所需
+// 的两个原料：ext 行自己的凭据类型（身份投影分支的兜底输入）与已解码的 identity
 // envelope（投影推迟到合并点，见 mergeExtSnapshotRow）。
 type accountExtSnapshotRow struct {
 	ext               *domain.AccountExt
 	extCredentialType credential.Type
 	env               *domain.IdentityEnvelope
 	identityRevision  int64
+	failureEpoch      int64
 }
 
 // mergeExtSnapshotRow 把一行 ext 快照合并进 domain 账号——两个合并点
@@ -441,10 +443,11 @@ func mergeExtSnapshotRow(d *domain.Account, row accountExtSnapshotRow) (mismatch
 		}
 		return false, err
 	}
-	// 凭据内容与 K 成对赋值：不得一半用账号扫描的 K、一半用 ext 扫描的内容
-	// （"旧内容 + 新 K"）。
+	// 凭据内容与 (K, E) 成对赋值：不得一半用账号扫描的代际、一半用 ext 扫描的内容
+	// （"旧内容 + 新 K/E"）。
 	d.Ext = row.ext
 	d.IdentityRevision = row.identityRevision
+	d.FailureEpoch = row.failureEpoch
 	return false, nil
 }
 

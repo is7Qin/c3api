@@ -640,15 +640,16 @@ func nullStrPtr(v sql.NullString) *string {
 }
 
 // scanAccountExtRevision 按 accountExtProjectionColumns 的列序读一行 ext 投影，
-// 并读出紧随其后的 `a.identity_revision`（两条使用方都按"投影列 + 父行 K"选列）。
+// 并读出紧随其后的 `a.identity_revision, a.failure_epoch`（两条使用方都按
+// "投影列 + 父行 K + 父行 E"选列——事件以 (K, E) 围栏，必须与凭据内容同一次读）。
 // codex_identity 是 jsonb：NULL → nil，坏 json → 报错原样上抛（与 ent 生成层扫描器
 // 同语义）。
 //
 // **不做身份投影**：投影分支要模板类型（spec J1），扫描器手上只有 ext 列值；投影
 // 统一由 projectExtIdentity 在拿到模板上下文后完成。
 //
-// extra 是投影列与父行 K **之后**的额外扫描目标（额度面用它同一条语句读出模板
-// 类型）。快照路径不传 extra ⇒ 直接传 10 个目标（零分配），不走 dest 切片。
+// extra 是投影列与父行 (K, E) **之后**的额外扫描目标（额度面用它同一条语句读出
+// 模板类型）。快照路径不传 extra ⇒ 直接传 11 个目标（零分配），不走 dest 切片。
 func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapshotRow, error) {
 	var (
 		ext              domain.AccountExt
@@ -661,16 +662,17 @@ func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapsho
 		email            sql.NullString
 		codexAccountID   sql.NullString
 		identityRevision int64
+		failureEpoch     int64
 	)
 	if len(extra) == 0 {
 		if err := rows.Scan(&ext.AccountID, &credentialType, &identity, &oauthToken, &oauthRefresh,
-			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision); err != nil {
+			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch); err != nil {
 			return nil, err
 		}
 	} else {
-		dest := make([]any, 0, 10+len(extra))
+		dest := make([]any, 0, 11+len(extra))
 		dest = append(dest, &ext.AccountID, &credentialType, &identity, &oauthToken, &oauthRefresh,
-			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision)
+			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch)
 		dest = append(dest, extra...)
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
@@ -702,6 +704,7 @@ func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapsho
 		extCredentialType: credential.Type(credentialType),
 		env:               env,
 		identityRevision:  identityRevision,
+		failureEpoch:      failureEpoch,
 	}, nil
 }
 
@@ -721,7 +724,7 @@ func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapsho
 // 决定，不许拿 ext 列冒充。模板行缺失（外键保证不会发生）⇒ 显式错误，不用
 // INNER JOIN 把它静默变成 ErrNotFound。
 func (r *AccountExtRepo) GetOwnedAccountCredential(ctx context.Context, accountID int64) (*domain.AccountCredential, error) {
-	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, t.credential_type
+	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, a.failure_epoch, t.credential_type
 FROM account_exts e JOIN accounts a ON a.id = e.account_id
 LEFT JOIN templates t ON t.id = a.template_id
 WHERE e.account_id = $1`
@@ -753,9 +756,10 @@ WHERE e.account_id = $1`
 	if err := projectExtIdentity(row.ext, row.env, &tplType); err != nil {
 		return nil, err
 	}
-	// 凭据组装与类型分发只有一处（CredentialFromExt）；这里补上同一次读出的 K。
+	// 凭据组装与类型分发只有一处（CredentialFromExt）；这里补上同一次读出的 (K, E)。
 	cred := domain.CredentialFromExt(row.ext)
 	cred.IdentityRevision = row.identityRevision
+	cred.FailureEpoch = row.failureEpoch
 	return &cred, nil
 }
 

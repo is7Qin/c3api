@@ -59,8 +59,13 @@ func TestSelectAllocationBudget(t *testing.T) {
 	if racetest.Enabled {
 		t.Logf("race 模式：跳过精确 B/op 判据（实测 %d B/op），尺寸档仍由 TestSelectionWrapperSize 的 Sizeof 门禁兜住", cost.bytesPerOp)
 	} else {
-		require.Equal(t, int64(328), cost.bytesPerOp,
-			"B/op 是尺寸档的读数：288(selection 包装) + 40(既有残留)；越过 328 ⇒ 尺寸档已上移")
+		// 328 → 336：leaseToken 因冻结判决代际 E（spec 2026-11-28 §4.7，与 K 同批
+		// 冻结）从 24B 长到 32B——它没有可用的对齐空洞（acc 8 + released 4 + pad 4 +
+		// K 8 已用满 24B）。selection 包装仍是 288B（Selection 264 + 三个指针），
+		// 分配次数与 Selection 的尺寸档都没变；多出的 8B 正是"每个在途请求多带一个
+		// int64"的直接价格，换来 recover 之后到达的旧判决能被围栏拒绝。
+		require.Equal(t, int64(336), cost.bytesPerOp,
+			"B/op 是尺寸档的读数：328 基线 + 8（leaseToken 冻结 E）；再涨说明又多了字段")
 	}
 	require.Empty(t, usageModel)
 	require.Empty(t, responseModel)

@@ -84,13 +84,20 @@ func TestStaticKeyHasNoPointerSliceOrMapFields(t *testing.T) {
 		// **没有**按 provider 命名的字段：加 provider 只改 ProviderFacts 的槽位与
 		// 编码段（static_facts.go），这张表不动。
 		declaredPlanKeyFields = []string{
+			// 本表是**语义**表：它是"哪些事实使计划不同"，不是内存摆放。
+			// 三枚决策布尔（enabled / routable / stripImageTools）打包成一个
+			// 一字节的位集合，故只占一项——占用是类型的事，见 planKeyFlags。
 			"accountID", "name", "templateID", "baseURL",
-			"maxConcurrency", "enabled", "cacheDomain", "upstreamCostMultiplierBp",
-			"identityRevision", "supplierUserID", "proxyDigest",
-			// routable 可用性决策位（spec-proxy-pool §4.1/§4.7）：代理 enabled 翻转
-			// 不碰任何账号字段，没有这一位键就判等 ⇒ 旧叶子继续带着"可派发"结论入场。
-			"routable",
-			"credentialType", "stripImageTools", "modelsDigest", "formatModelsKey",
+			"maxConcurrency", "cacheDomain", "upstreamCostMultiplierBp",
+			// K 与 E 相邻：两枚都是判决环境的代际，且都必须进键。E 的理由见
+			// static_key.go 的字段注释（不进键 ⇒ 只改 E 的重载复用旧叶 ⇒ 快照
+			// 生产陈旧判决）与 static_read_closure_test.go 的读点登记。
+			"identityRevision", "failureEpoch",
+			"supplierUserID", "proxyDigest",
+			// flags 承载账号侧两枚布尔（enabled / routable）与模板侧那一枚
+			// （stripImageTools）的位。分组按**语义**排，摆在哪里不影响占用。
+			"flags",
+			"credentialType", "modelsDigest", "formatModelsKey",
 			"supportedFormats", "modelMappingKey",
 			"upstreamPathsKey", // custom 路径进 planKey：改路径必须换新计划
 			// codex responses 出站传输进 planKey：改模板开关必须换新叶子，否则
@@ -135,13 +142,15 @@ func TestStaticKeyCoversEveryDeclaredAccountField(t *testing.T) {
 	// （上游键轮转 ⇒ 换计划）。U39 把上游键与 pat 原文折叠成一枚摘要，U40 再把那枚
 	// 摘要并入 factsDigest，故声明行落到同一枚字段上。
 	carrier := map[domain.AccountField]string{
-		domain.FieldName:                   "name",
-		domain.FieldTemplateID:             "templateID",
-		domain.FieldBaseURL:                "baseURL",
-		domain.FieldUpstreamKey:            "factsDigest",
-		domain.FieldMaxConcurrency:         "maxConcurrency",
-		domain.FieldGroupIDs:               "groupIDsDigest",
-		domain.FieldEnabled:                "enabled",
+		domain.FieldName:           "name",
+		domain.FieldTemplateID:     "templateID",
+		domain.FieldBaseURL:        "baseURL",
+		domain.FieldUpstreamKey:    "factsDigest",
+		domain.FieldMaxConcurrency: "maxConcurrency",
+		domain.FieldGroupIDs:       "groupIDsDigest",
+		// enabled 的承载者是 planKey.flags 里的一位（planKeyFlags）。三枚布尔共用
+		// 一字节，故"承载字段名"指向那个位集合，而不是某个 bool 字段。
+		domain.FieldEnabled:                "flags",
 		domain.FieldCacheDomain:            "cacheDomain",
 		domain.FieldUpstreamCostMultiplier: "upstreamCostMultiplierBp",
 		domain.FieldSupplierUserID:         "supplierUserID",
@@ -219,6 +228,81 @@ func TestStaticKeyGuardDetectsPointerField(t *testing.T) {
 		name string
 	}
 	require.False(t, guardPasses(reflect.TypeFor[outerPoison]()), "guard must REJECT a struct with a pointer field hidden inside an embedded struct")
+}
+
+// TestPlanKeyFlagsOpsAreSemanticNotPositional 是 N2 的核心断言：打包成位集合之后，
+// 三枚布尔的**语义**（谁置位 ⇒ 键不等）与它们**摆在哪里**彻底无关。
+//
+// 为什么这条必须有：改前「三枚 bool 必须相邻」是编译器对齐规则的副产品——那条约束
+// 写在声明表的摆放说明里，谁按语义去挪字段就会红。打包之后，正确性只依赖两件事：
+// 读取该位置位、以及位集合进键。本条把两个方向都钉住：
+//   - **置位**：三枚事实各自单独翻转都必须让 planKey 不等（合并成一位就会红）；
+//   - **位不串**：`has` 对各枚位互不误判，两枚同时置位与各自独置位的结果不同。
+func TestPlanKeyFlagsOpsAreSemanticNotPositional(t *testing.T) {
+	// 位定义本身：三枚必须两两不等且非零，且合起来正好占低三位。
+	// 用**字面量**比较而非 with/has 自比——否则 planKeyEnabled 若被写成 0，
+	// 「两位合并 == routable」这类断言会在恒等关系上通过，写不出它想写的话。
+	for _, c := range []struct {
+		name string
+		bit  planKeyFlags
+	}{{"enabled", planKeyEnabled}, {"routable", planKeyRoutable}, {"stripImageTools", planKeyStripImageTools}} {
+		require.NotZero(t, c.bit, "%s 必须是可置位的一位（0 会让它永远「未置位」）", c.name)
+	}
+	require.NotEqual(t, planKeyEnabled, planKeyRoutable, "三条事实必须各占一位，不得合并")
+	require.NotEqual(t, planKeyEnabled, planKeyStripImageTools, "三条事实必须各占一位，不得合并")
+	require.NotEqual(t, planKeyRoutable, planKeyStripImageTools, "三条事实必须各占一位，不得合并")
+	require.Equal(t, planKeyFlags(0b111),
+		planKeyEnabled|planKeyRoutable|planKeyStripImageTools,
+		"三枚必须恰好占低三位、合起来 == 0b111")
+
+	// 位运算本身：has 只认自己那一位，三位互不串。
+	var f planKeyFlags
+	require.False(t, f.has(planKeyEnabled))
+	require.False(t, f.has(planKeyRoutable))
+	require.False(t, f.has(planKeyStripImageTools))
+	f = f.with(planKeyRoutable)
+	require.False(t, f.has(planKeyEnabled), "置 routable 不得让 enabled 看起来置位")
+	require.True(t, f.has(planKeyRoutable))
+	require.False(t, f.has(planKeyStripImageTools), "置 routable 不得让 stripImageTools 看起来置位")
+	// with 幂等：重复置同一位不改变值。RHS 用字面量 0b011（enabled|routable），
+	// 这样 enabled 被误写成 0 时这里也会红。
+	require.Equal(t, planKeyFlags(0b011), f.with(planKeyEnabled).with(planKeyEnabled),
+		"with 必须幂等（同一位重复置位不改变值）")
+
+	// 键侧：三枚事实**各自**翻转都必须让键不等。
+	tp := tplWith(domain.FormatOpenAIChat, []string{"m-a"})
+	a := *acc(7, tp, 4)
+	a.Enabled = true
+	base := planKeyOf(newSnapshotStatic(a, tp, nil, directEgress(), nil))
+	require.True(t, base.flags.has(planKeyEnabled), "enabled=true 必须置位")
+	require.True(t, base.flags.has(planKeyRoutable), "enabled ∧ 未绑定 ⇒ routable 必须置位")
+	require.False(t, base.flags.has(planKeyStripImageTools))
+
+	t.Run("enabled", func(t *testing.T) {
+		off := a
+		off.Enabled = false
+		require.NotEqual(t, base, planKeyOf(newSnapshotStatic(off, tp, nil, directEgress(), nil)),
+			"enabled 翻转必须换键")
+	})
+	t.Run("routable（代理禁用，enabled 不变）", func(t *testing.T) {
+		// 绑定一个被禁用的代理：账号字段一个不动，只有 routable 位该翻。
+		bound := a
+		bound.ProxyID = new(int64(1))
+		bound.Proxy = &domain.Proxy{ID: 1, Scheme: domain.ProxySchemeSOCKS5, Host: "127.0.0.1", Port: 1080, Enabled: false}
+		got := planKeyOf(newSnapshotStatic(bound, tp, nil, directEgress(), nil))
+		require.True(t, got.flags.has(planKeyEnabled), "依据前提：enabled 仍然置位")
+		require.False(t, got.flags.has(planKeyRoutable), "绑定不可用代理 ⇒ routable 位必须清")
+		require.NotEqual(t, base, got, "只有 routable 位变化也必须换键")
+	})
+	t.Run("stripImageTools（模板侧，与账号侧两位互不干扰）", func(t *testing.T) {
+		strip := *tp
+		strip.StripImageTools = true
+		got := planKeyOf(newSnapshotStatic(a, &strip, nil, directEgress(), nil))
+		require.True(t, got.flags.has(planKeyStripImageTools), "模板开关必须置位")
+		require.True(t, got.flags.has(planKeyEnabled), "模板开关不得清掉账号侧的位")
+		require.True(t, got.flags.has(planKeyRoutable), "模板开关不得清掉账号侧的位")
+		require.NotEqual(t, base, got, "stripImageTools 翻转必须换键")
+	})
 }
 
 // TestStaticKeyEqualAcrossDistinctSnapshotsWithIdenticalFacts 是 required demo ii：

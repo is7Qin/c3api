@@ -159,6 +159,29 @@ type codexEntry struct {
 	// 的身份写入（base_url/template_id/installation），内容既相同，资源归属就该按新
 	// K——故复用时**单调抬升**、从不回退（atomic：事件路径无表锁读它）。
 	srcRev atomic.Int64
+	// failureEpoch 构造**本条目**那版凭据时的判决代际 E（`AccountCredential.FailureEpoch`，
+	// 与凭据列同一次快照读）。
+	//
+	// **普通字段而非 atomic**（与紧邻的 srcRev 不同），理由是两者的并发形态不同：
+	//   - srcRev 会在**复用**路径上被后来的同签名请求单调抬升（clients.go 的
+	//     `old.srcRev.Store`）——那是对已发布条目的原地写，读者（事件回调、请求路径）
+	//     可能同时读，所以必须是 atomic。
+	//   - E 只有**一个写入点**：`ClientTable.Entry` 里新条目构造期一行
+	//     （`e.failureEpoch = sourceFailureEpoch`），发生在 `t.entries[accountID] = e`
+	//     之前、持表锁期间。条目一旦发布，E 就**只读**——复用路径刻意不更新它
+	//     （见下），也没有任何其它赋值。
+	//
+	// 因此单写 + 发布前完成 + 发布后只读，构成普通的 happens-before（表锁是发布
+	// 屏障），不需要 atomic。若将来有人让复用路径也更新 E，必须先把它改成 atomic，
+	// 否则就是数据竞争。
+	//
+	// **复用时为什么不更新 E**：判死回调要的是「这条活条目**此刻**的判决环境」。E 推进
+	// 只由 fail/recover 发生，而 recover 之后账号需重新选中、经由新的
+	// `ClientTable.Entry` 走新快照——那时若凭据内容没变（同签名）确实会复用旧条目并
+	// 保留旧 E。这条路的正确性由**持久化围栏**兜住：旧的 E 交给 FailAccountCAS 会
+	// 判 stale（fail-closed 的"该失效却没失效"方向被拒），而不会被误接受。快照侧
+	// 的 E 由 planKey 的 failureEpoch 维度保证会跟随推进（见 scheduler/static_key.go）。
+	failureEpoch int64
 	// owner 构造**本条目**那版凭据的稳定 owner（§3.2「凭据替换」的 ts 清空判据）。
 	// 它是条目的稳定字段：请求准备阶段（Prepare）从这里读，不再对请求里的凭据快照
 	// 重新散列——否则条目还没重建时，散列给出的是"更新的 owner + 旧的 auth"，owner
@@ -294,7 +317,7 @@ func (a *Codex) GenerateImage(ctx context.Context, cred *domain.AccountCredentia
 	}
 	resp, err := client.GenerateImage(ctx, toSDKParams(p))
 	if err != nil {
-		return nil, a.translateError(e, cred.IdentityRevision, err)
+		return nil, a.translateError(e, cred.IdentityRevision, cred.FailureEpoch, err)
 	}
 	return fromSDKResponse(resp), nil
 }
@@ -339,7 +362,7 @@ func (a *Codex) GenerateImageStream(ctx context.Context, cred *domain.AccountCre
 		// 透传、SSE error 帧 message 取上游文案）；fatal 五类统一回调单次上报
 		// + 原样透传。fn 回调错误（网关写入失败/客户端断开）非 SDK 错误 →
 		// translateError 原样透传（不过滤）。
-		return a.translateError(e, cred.IdentityRevision, err)
+		return a.translateError(e, cred.IdentityRevision, cred.FailureEpoch, err)
 	}
 	return nil
 }
@@ -368,7 +391,7 @@ func (a *Codex) ResponsesPrepared(ctx context.Context, p Prepared, eg *egress.Cl
 	}
 	resp, err := client.Responses(ctx, payload, id)
 	if err != nil {
-		return nil, a.translateError(p.entry, p.srcRev, err)
+		return nil, a.translateError(p.entry, p.srcRev, p.failureEpoch, err)
 	}
 	return resp, nil
 }
@@ -388,7 +411,7 @@ func (a *Codex) Search(ctx context.Context, cred *domain.AccountCredential, eg *
 	}
 	resp, err := client.Search(ctx, payload)
 	if err != nil {
-		return nil, a.translateError(e, cred.IdentityRevision, err)
+		return nil, a.translateError(e, cred.IdentityRevision, cred.FailureEpoch, err)
 	}
 	return resp, nil
 }
@@ -413,7 +436,7 @@ func (a *Codex) StreamBodyPrepared(ctx context.Context, p Prepared, eg *egress.C
 	}
 	resp, err := client.StreamBody(ctx, payload, id)
 	if err != nil {
-		return nil, a.translateError(p.entry, p.srcRev, err)
+		return nil, a.translateError(p.entry, p.srcRev, p.failureEpoch, err)
 	}
 	return resp, nil
 }
@@ -434,7 +457,7 @@ func (a *Codex) StreamBodyPrepared(ctx context.Context, p Prepared, eg *egress.C
 // 条目承载 Auth（HTTP 面 GenerateImage/Stream 与 WS 面 Dial 共享——连接
 // per-请求不缓存，Auth 账号级状态跨面复用；HTTPClient 由 clientFor 懒构造）。
 func (a *Codex) entryFor(cred *domain.AccountCredential) (*codexEntry, error) {
-	e, err := a.clients.Entry(cred.AccountID, credSig(cred), cred.IdentityRevision, func(e *codexEntry) (codexsdk.Auth, error) {
+	e, err := a.clients.Entry(cred.AccountID, credSig(cred), cred.IdentityRevision, cred.FailureEpoch, func(e *codexEntry) (codexsdk.Auth, error) {
 		// owner 随条目一起定型（同一版凭据）：重建/复用都保持 owner 与 auth 同版，
 		// 请求准备只需读这个字段（见 Prepared）。
 		e.owner = CredOwner(cred)
@@ -468,6 +491,10 @@ type Prepared struct {
 	//
 	// 值类型字段：随句柄在栈上传递，不引入分配。
 	srcRev int64
+	// failureEpoch 与 srcRev **同源冻结**的判决代际 E：这条请求产生的判决只对
+	// "这次准备时那一代判决环境"成立。recover 会推进 E ⇒ recover 之后到达的在途
+	// 判死帧带着旧 E，必被 FailAccountCAS 的 E guard 拒绝。0 = 来源未知。
+	failureEpoch int64
 }
 
 // errUnprepared 空句柄的使用错误（调用方忽略了 Prepare 的错误）。装配错误必须显形，
@@ -484,7 +511,7 @@ func (a *Codex) Prepare(cred *domain.AccountCredential) (Prepared, error) {
 	if err != nil {
 		return Prepared{}, err
 	}
-	return Prepared{entry: e, srcRev: cred.IdentityRevision}, nil
+	return Prepared{entry: e, srcRev: cred.IdentityRevision, failureEpoch: cred.FailureEpoch}, nil
 }
 
 // Owner 本句柄的凭据 owner（条目构造时定型的稳定字段；零值 = 空句柄）。
@@ -1169,7 +1196,7 @@ func (a *Codex) DialPrepared(ctx context.Context, p Prepared, eg *egress.Client,
 	opts = append(opts, codexsdk.WithTransport(egressCodexTransport(eg)))
 	c, err := codexsdk.Dial(ctx, e.auth, id, opts...)
 	if err != nil {
-		return nil, a.translateDialError(e, p.srcRev, err)
+		return nil, a.translateDialError(e, p, err)
 	}
 	return c, nil
 }
@@ -1177,13 +1204,13 @@ func (a *Codex) DialPrepared(ctx context.Context, p Prepared, eg *egress.Client,
 // translateDialError Dial 错误翻译（§5 错误契约）：*DialError → 信封
 // （Refreshed 保留）；其余（refresh 失败裸错误）复用 translateError 双分支
 // （fatal → 统一回调 + 原样；RefreshError/网络 → 原样 → 网关 failover 分类）。
-func (a *Codex) translateDialError(e *codexEntry, srcRev int64, err error) error {
+func (a *Codex) translateDialError(e *codexEntry, p Prepared, err error) error {
 	if de, ok := errors.AsType[*codexsdk.DialError](err); ok {
 		env := NewEnvelopeError(de.StatusCode, "", de)
 		env.Refreshed = de.Refreshed
 		return env
 	}
-	return a.translateError(e, srcRev, err)
+	return a.translateError(e, p.srcRev, p.failureEpoch, err)
 }
 
 // buildAuth 按 cred 构造 SDK Auth（构造前校验）：
@@ -1217,7 +1244,7 @@ func (a *Codex) buildAuth(cred *domain.AccountCredential, e *codexEntry) (codexs
 		return codexsdk.PAT(cred.PATKey,
 			// 统一回调装配（与 OAuth 同源）：SDK 判死（PAT 401 致命体分类）→
 			// reportFatal 上报禁用（双源去重单次）
-			codexsdk.WithPATOnAuthFatal(func(fatal error) { a.reportFatal(e, e.srcRev.Load(), fatal) }),
+			codexsdk.WithPATOnAuthFatal(func(fatal error) { a.reportFatal(e, e.srcRev.Load(), e.failureEpoch, fatal) }),
 			// 账号标识（DB 显式值——SDK 不派生；空 = 不发头，向后兼容）
 			codexsdk.WithPATAccountID(cred.CodexAccountID),
 		), nil
@@ -1229,7 +1256,7 @@ func (a *Codex) buildAuth(cred *domain.AccountCredential, e *codexEntry) (codexs
 	opts := []codexsdk.OAuthOption{
 		// 统一回调装配（§3）：SDK 判死（RT 判死码 / token 端点 401 / 账号
 		// 禁用 / AT 401 判死 / 回调连续失败）→ 双源去重单次上报
-		codexsdk.WithOnAuthFatal(func(fatal error) { a.reportFatal(e, e.srcRev.Load(), fatal) }),
+		codexsdk.WithOnAuthFatal(func(fatal error) { a.reportFatal(e, e.srcRev.Load(), e.failureEpoch, fatal) }),
 		codexsdk.WithOnTokenRotated(func(at, rt string) { a.rotateWriteback(e, at, rt) }),
 	}
 	if atUsable(cred) {
@@ -1348,8 +1375,8 @@ func CredOwner(cred *domain.AccountCredential) [16]byte {
 // 关键约束（§3.3b-2）：事件在产生时绑定了**来源条目**与**来源 K**。两道门：
 //  1. 本地门 `isCurrent(e)`（表锁内指针比较）——条目已被换掉 ⇒ 这条事件属于旧
 //     版本，不发账号级动作也不回收资源；
-//  2. 持久化门：上报携带 `SourceRevision = srcRev`（来源 K，由调用方按句柄/构造版本
-//     传入），由 failure 链以它作 expectedRevision（存储侧 CAS）。第 1 道门挡不住
+//  2. 持久化门：上报携带 `SourceRevision = srcRev` 与 `SourceFailureEpoch = failureEpoch`
+//     （来源 (K, E)，由调用方按句柄/构造版本传入），由 failure 链以它们作 CAS guard。第 1 道门挡不住
 //     "管理面已换凭据、还没有任何请求重建条目"这段窗口——指针仍是旧的，只有 K 才能
 //     揭穿；而"同签名身份写入把条目 K 抬到更大"的窗口里，指针也仍是旧的，所以 K
 //     只能来自事件自己的来源，**不能回读条目当前值**。
@@ -1358,7 +1385,7 @@ func CredOwner(cred *domain.AccountCredential) [16]byte {
 //
 // 账号级禁用与单凭据撤销是两种事件：本函数处理后者（且只在来源版本仍当前时升级
 // 为账号级动作）；整账号不可用走 reportConfigFailure（同样带来源版本）。
-func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev int64, fatal error, evict bool) {
+func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev, failureEpoch int64, fatal error, evict bool) {
 	if e == nil || fatal == nil {
 		return
 	}
@@ -1366,7 +1393,7 @@ func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev int64, fatal error, 
 		return
 	}
 	if a.clients.isCurrent(e) && a.failure != nil {
-		a.failure(CredentialFailure{AccountID: e.accountID, SourceRevision: srcRev, Cause: fatal})
+		a.failure(CredentialFailure{AccountID: e.accountID, SourceRevision: srcRev, SourceFailureEpoch: failureEpoch, Cause: fatal})
 	}
 	if evict {
 		a.clients.evictIfCurrent(e)
@@ -1380,7 +1407,7 @@ func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev int64, fatal error, 
 // 判定用同一套来源门：表里已有属于**更新身份**的条目（K 更大），或同一代身份下
 // 已有另一份**构造成功**的凭据（签名不同 ⇒ 迟到的这份不是当前内容）⇒ 这条错误
 // 只上抛，不做账号级动作、不动现有资源。否则：
-//   - 上报带来源 K（failure 链据此围栏：K 已被推进则拒）；
+//   - 上报带来源 (K, E)（failure 链据此围栏：K 已被推进或判决环境已换代则拒）；
 //   - 资源动作走 invalidateOlder（仅当表里条目属于更旧的身份才摘），绝不做
 //     无版本的"按 id 删当前"。
 func (a *Codex) reportConfigFailure(cred *domain.AccountCredential, fatal error) {
@@ -1392,7 +1419,7 @@ func (a *Codex) reportConfigFailure(cred *domain.AccountCredential, fatal error)
 		return // 陈旧凭据快照的构造失败：当前条目保留，错误照常上抛给调用方
 	}
 	if a.failure != nil {
-		a.failure(CredentialFailure{AccountID: cred.AccountID, SourceRevision: cred.IdentityRevision, Cause: fatal})
+		a.failure(CredentialFailure{AccountID: cred.AccountID, SourceRevision: cred.IdentityRevision, SourceFailureEpoch: cred.FailureEpoch, Cause: fatal})
 	}
 	a.clients.invalidateOlder(cred.AccountID, cred.IdentityRevision)
 }
@@ -1406,16 +1433,16 @@ func (a *Codex) reportConfigFailure(cred *domain.AccountCredential, fatal error)
 //   - SDK 判死回调（凭据自身的证据）取**条目当前** K——见 buildAuth；
 //   - errors.As 补报（请求级证据）取**请求句柄冻结**的 K（`Prepared.srcRev` 或凭据
 //     快照的版本），请求可能被旧出口/旧配置污染，不得升格成新身份的判决。
-func (a *Codex) reportFatal(e *codexEntry, srcRev int64, fatal error) {
-	a.reportCredentialEvent(e, srcRev, fatal, true)
+func (a *Codex) reportFatal(e *codexEntry, srcRev, failureEpoch int64, fatal error) {
+	a.reportCredentialEvent(e, srcRev, failureEpoch, fatal, true)
 }
 
 // FatalPrepared 显式终止 + 单次上报（§3——WS 业务判死事件帧接线，relay 解析
 // 帧后调用；唯一跨边界点）：
 //   - 来源版本门：只对**本连接 Prepare 得到的条目**生效。条目已被替换（管理面换
 //     凭据）⇒ 这条帧属于旧凭据，直接 no-op——旧连接的错误不得毒化新凭据的 Auth。
-//   - 上报走 reportCredentialEvent(e, p.srcRev, fatal, false)：来源 K 来自**这个
-//     句柄**（准备时冻结），与 errors.As 路径共享 CAS 双源去重。
+//   - 上报走 reportCredentialEvent(e, p.srcRev, p.failureEpoch, fatal, false)：来源 (K, E)
+//     来自**这个句柄**（准备时冻结），与 errors.As 路径共享 CAS 双源去重。
 //   - **判据拆成两句**：**是否毒化**看"有没有请求观测到新代"（`e.srcRev`）；
 //     **是否保留条目不看它**——两条分支都摘条目。
 //   - `e.srcRev.Load() == p.srcRev`（观测上同代）：毒化 `e.auth` + 上报。毒化是在飞
@@ -1448,7 +1475,7 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 	// 但**不毒化**共享 Auth——它是条目级动作，只属于当前那一代。随后摘掉这条条目，
 	// 让下一条请求按当前代重建并重新得出结论。
 	if e.srcRev.Load() != p.srcRev {
-		a.reportCredentialEvent(e, p.srcRev, fatal, false)
+		a.reportCredentialEvent(e, p.srcRev, p.failureEpoch, fatal, false)
 		a.clients.evictIfCurrent(e)
 		return
 	}
@@ -1456,7 +1483,7 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 	// "观测同代"证明不了"库里同代"，留着毒化态就是一个判决落不了库、又没人会再判的
 	// 黑洞（见函数注释）。
 	e.auth.Fatal(fatal)
-	a.reportCredentialEvent(e, p.srcRev, fatal, false)
+	a.reportCredentialEvent(e, p.srcRev, p.failureEpoch, fatal, false)
 	a.clients.evictIfCurrent(e)
 }
 
@@ -1537,8 +1564,8 @@ const rotateWritebackTimeout = 3 * time.Second
 //   - fatal 五类（errors.As——RefreshOAuthError / AuthPermanentlyRevokedError /
 //     AccountDisabledError / CallbackDeliveryError）→ 双源去重单次上报（回调
 //     路径 CAS 已胜出则此处跳过；PAT/无回调路径此处补报）——原样透传不包装
-//     （SDK 已保证 errors.As 可命中）。srcRev 是这条错误的**来源 K**（调用面带
-//     请求句柄或凭据快照的版本），与回调路径共享去重但不共享"当前值"。
+//     （SDK 已保证 errors.As 可命中）。srcRev/failureEpoch 是这条错误的**来源 (K, E)**
+//     （调用面带请求句柄或凭据快照的版本），与回调路径共享去重但不共享"当前值"。
 //   - RefreshError → 不上报（可重试——对齐 SDK 语义 auth_errors.go:53-58，
 //     网关按既有 failover 分类处理）
 //   - *HTTPError → 信封包装（EnvelopeError：StatusCode()/RawJSON()/Unwrap 链；
@@ -1551,14 +1578,14 @@ const rotateWritebackTimeout = 3 * time.Second
 // `errors.Is(mapped, codexsdk.ErrWSBackpressure)` 同时为真，调用方既能按网关
 // 语义分类（不误判成网络失败/鉴权失败去重试与冷却账号），又能回溯 SDK 原始面。
 // 包装风格与 repository/usage_repo.go:86 的 ErrPartitionUnavailable 一致。
-func (a *Codex) translateError(e *codexEntry, srcRev int64, err error) error {
+func (a *Codex) translateError(e *codexEntry, srcRev, failureEpoch int64, err error) error {
 	if errors.Is(err, codexsdk.ErrWSBackpressure) {
 		return fmt.Errorf("%w: %w", domain.ErrUpstreamBackpressure, err)
 	}
 	if f := asFatal(err); f != nil {
 		// 双源去重（与 reportFatal 同语义，直接复用）：
 		// CAS 在回调路径已胜出则此处跳过（单次上报）；PAT/无回调路径此处补报
-		a.reportFatal(e, srcRev, f)
+		a.reportFatal(e, srcRev, failureEpoch, f)
 		return err
 	}
 	if he, ok := errors.AsType[*codexsdk.HTTPError](err); ok {

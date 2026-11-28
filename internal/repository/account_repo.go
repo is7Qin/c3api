@@ -138,6 +138,16 @@ func (r *AccountRepo) CreateAccount(ctx context.Context, a *domain.Account) (*do
 		if a.IdentityRevision != 0 {
 			b = b.SetIdentityRevision(a.IdentityRevision)
 		}
+		// 判决代际（E）**显式落 1**（不用存在性写）：新行初值恒 1 是本单的语义
+		// 前提（"从未判决"），靠列默认只是巧合——默认值一改、或某次迁移把
+		// DEFAULT 写成别的数，V5/V11 就会静默漂移而没有任何门禁红。
+		// 0 值入参（绝大多数调用方）同样落 1：E 是**系统生成**的只读事实，不是
+		// 可写声明表里的字段（domain.AccountFieldSpecs 没有它），调用方无权指定。
+		epoch := a.FailureEpoch
+		if epoch == 0 {
+			epoch = 1
+		}
+		b = b.SetFailureEpoch(epoch)
 		// Explicit enabled 落库：创建收口恒给出显式值（默认 true、显式 false
 		// 生效），零值不再静默转默认。
 		row, err = b.Save(ctx)
@@ -404,9 +414,22 @@ func (r *AccountRepo) GetAccountGroups(ctx context.Context, accountID int64) ([]
 // 即摘除的持久化事实：调度器快照装载经 runtimeStatusFor 置运行时 disabled；
 // 管理面手动禁用 = enabled=false（语义分离，两者可并存）。
 // 账号不存在 → 0 行不报错（审计性写入，无对象可写；调度摘除亦会因快照外账号 no-op）。
+//
+// **推进判决代际 E（+1），但不加 E/K guard**（spec §4.1 表）：本方法是无围栏能力的
+// 降级装配里的唯一持久化出口，加围栏会改变降级语义。但"凡能让 failed_at 变化的写面
+// 都必须推进 E"是闭环不变量——漏掉它会让 failed_at 与 E 失配，围栏静默失效。
+// 幂等由 failed_at IS NULL 守卫：0 行不推进 E（没落判决就没有新代际）。
+//
+// **owner 谓词与同文件的 FailAccountCAS / RecoverAccountCAS 一致**：本方法虽无
+// K/E 围栏，但它是一个**写面**（写 failed_at/last_error/E）——作用域注入时越域 id
+// 必须 0 行，否则供应商面能改写不属于自己的账号。缺这一条不是"少一层新鲜度检查"，
+// 而是跨租户写漏洞（§2.5：禁止先取行再应用层比归属）。0 行仍不报错（与"账号不存在"
+// 同款审计性语义），只是不落任何字段。
 func (r *AccountRepo) SetAccountFailed(ctx context.Context, id int64, failedAt time.Time, reason string) error {
 	u := r.client.Account.Update().
 		Where(account.IDEQ(id), account.FailedAtIsNil()).
+		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
+		AddFailureEpoch(1).
 		SetFailedAt(failedAt)
 	if reason != "" {
 		u = u.SetLastError(reason)
@@ -428,29 +451,38 @@ var ErrStaleRevision = storeerr.ErrStaleRevision
 // 分支靠它区分 K 陈旧与 C 陈旧）。
 var ErrStaleIdentityRevision = storeerr.ErrStaleIdentityRevision
 
-// FailAccountCAS 生命周期 fenced 失效：guard K（expectedIdentityRevision）
-// 并原子 +1 C，设置 failed_at/last_error/failure_source。
+// FailAccountCAS 判决 fenced 失效：guard 判决身份 (K, E) 并原子推进 C 与 E，
+// 设置 failed_at/last_error/failure_source。
 //
-// **幂等**：guard 另有 failed_at IS NULL——已失效账号重复上报不再推进 C、
-// 不二次改写失败字段（返回 nil no-op）。失效是终态（恢复唯一入口
-// /recover），重复上报（如失效账号在途请求又收 token revoked）不得再推代际。
+// **围栏有三个条件，职责不同**：
+//   - identity_revision = expectedIdentityRevision（K）：身份变了吗。只覆盖"换凭据"
+//     这一种作废；
+//   - failure_epoch = expectedFailureEpoch（E）：判决环境第几代。recover 成功会 +1，
+//     故"recover 之后到达的旧事件"在这里被拒——这是本方法存在的**唯一**新鲜度围栏；
+//   - failed_at IS NULL：**幂等**，不是新鲜度判据。已失效账号重复上报不再推进代际、
+//     不二次改写失败字段（返回 nil no-op）。它单独成立时无法区分"从未失效"与
+//     "失效过但被恢复了"——后者正是必须判 stale 的场景，所以不能只靠它。
 //
-// 非对称更新（必须 pin 住）：guard 的是 K，被推进的是 C。C 必须用相对自增
-// AddLifecycleRevision(1)：guard 不再钉住 C，SetLifecycleRevision(
+// 非对称更新（必须 pin 住）：guard 的是 K/E，被推进的是 C/E。C 必须用相对自增
+// AddLifecycleRevision(1)：guard 不钉住 C，SetLifecycleRevision(
 // expectedRevision+1) 会把 expected（一个 K 值）写进 C——C 同时是客户端
-// CAS 令牌与重编译水位，回退/错写会同时破坏两者。
+// CAS 令牌与重编译水位，回退/错写会同时破坏两者。E 同款：AddFailureEpoch(1)。
 //
 // K 本身在此不推进：失效是运行时观测写入，不是管理面身份写入（§2.1）；
-// 身份未变 ⇒ 在途工件的 (I,K) 身份延续，C+1 只提供"被改过"的水位信号。
+// 身份未变 ⇒ 在途工件的 (I,K) 身份延续，C/E+1 只提供"被改过"的水位信号。
 //
-// 0 行命中回读区分（一次 PK 读，冷面）：K 仍当前且已失效 → 幂等 no-op（nil）；
-// 其余（K 陈旧 / 缺行 / 回读故障——保守按 stale 处理）→ ErrStaleIdentityRevision
-// （旧判决作废，语义不变）。
-func (r *AccountRepo) FailAccountCAS(ctx context.Context, id int64, expectedIdentityRevision int64, source string, failedAt time.Time, reason string) error {
+// 0 行命中回读区分（一次 PK 读，冷面）：**四条件同时**成立才判幂等——已失效、
+// K 仍是同一代、E 恰好是我这条落下的那一格（expectedEpoch+1）、来源相同。
+// E 在每次成功时 +1，故"落库前的 E"就是这条判决的序号，回读 E == expectedEpoch+1
+// 即在问"我这条是不是刚落的那一格"。缺任一条（K 陈旧 / E 已被 recover 或后来的
+// 判决推过 / 跨来源顶替 / 缺行 / 回读故障——保守按 stale 处理）→ ErrStaleIdentityRevision。
+func (r *AccountRepo) FailAccountCAS(ctx context.Context, id int64, expectedIdentityRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error {
 	u := r.client.Account.Update().
-		Where(account.IDEQ(id), account.IdentityRevisionEQ(expectedIdentityRevision), account.FailedAtIsNil()).
+		Where(account.IDEQ(id), account.IdentityRevisionEQ(expectedIdentityRevision),
+			account.FailureEpochEQ(expectedFailureEpoch), account.FailedAtIsNil()).
 		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
 		AddLifecycleRevision(1).
+		AddFailureEpoch(1).
 		SetFailedAt(failedAt).
 		SetFailureSource(source)
 	if reason != "" {
@@ -461,23 +493,36 @@ func (r *AccountRepo) FailAccountCAS(ctx context.Context, id int64, expectedIden
 		return err
 	}
 	if n == 0 {
-		// 幂等守卫命中（已失效且身份未变）→ 视为成功 no-op：不推 C、不改写。
+		// 幂等守卫命中（同 K、同 E 落下的一格、同来源、已失效）→ 成功 no-op：
+		// 不推 C/E、不改写。其余一律 stale。
 		if fresh, gerr := r.GetAccount(ctx, id); gerr == nil && fresh != nil &&
-			fresh.FailedAt != nil && fresh.IdentityRevision == expectedIdentityRevision {
+			fresh.FailedAt != nil &&
+			fresh.IdentityRevision == expectedIdentityRevision &&
+			fresh.FailureEpoch == expectedFailureEpoch+1 &&
+			fresh.FailureSource != nil && *fresh.FailureSource == source {
 			return nil
 		}
-		return fmt.Errorf("%w: id=%d expected identity revision %d stale", ErrStaleIdentityRevision, id, expectedIdentityRevision)
+		return fmt.Errorf("%w: id=%d expected identity revision %d failure epoch %d stale",
+			ErrStaleIdentityRevision, id, expectedIdentityRevision, expectedFailureEpoch)
 	}
 	return nil
 }
 
 // RecoverAccountCAS 生命周期 fenced 恢复：CAS expectedRevision 并 +1，清除
-// failed_at/last_error/failure_source。0 行 → stale 或未失效（no-op 视为 stale）。
+// failed_at/last_error/failure_source，**并推进判决代际 E（+1）**——恢复的语义是
+// "以前所有判决作废"，E+1 就是这句话的持久化表达：recover 之后到达的旧事件带着
+// 恢复前的 E，FailAccountCAS 的 E guard 因此必然拒绝它。
+//
+// E 不进 guard：C 已是客户端 CAS 令牌（两个并发 recover 后者必然 stale）；E 是这里
+// **被推进**的量，把被写的量放进 guard 只会让语义更难读，没有额外保护。
+//
+// 0 行 → stale 或未失效（no-op 视为 stale）。
 func (r *AccountRepo) RecoverAccountCAS(ctx context.Context, id int64, expectedRevision int64) error {
 	n, err := r.client.Account.Update().
 		Where(account.IDEQ(id), account.LifecycleRevisionEQ(expectedRevision)).
 		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
 		SetLifecycleRevision(expectedRevision + 1).
+		AddFailureEpoch(1).
 		ClearFailedAt().ClearLastError().ClearFailureSource().
 		Save(ctx)
 	if err != nil {

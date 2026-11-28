@@ -15,6 +15,51 @@ import (
 	"github.com/is7qin/c3api/pkg/egressapi"
 )
 
+// planKeyFlags 是 planKey 里三枚决策布尔**显式打包**的位集合。
+//
+// 为什么打包，而不是让三枚 bool「恰好相邻」：snapshotStatic 每叶一次堆分配、整块
+// 一次（state.go:138 的 atomic.Pointer[snapshotStatic]），尺寸只通过**分配类**起作用，
+// 而 Go 在 768 与 896 之间没有档位（760→768 档、776→896 档）⇒ planKey 多 8B 就多付
+// 128B/叶。要求是「多枚布尔只占一个 8B 字」。
+//
+// 若靠「三枚 bool 相邻」，那条要求是**编译器对齐规则的副产品**而不是类型设计：
+//   - 把 bool 换成语义等价的 uint8 两状态枚举——内存一字不差——就会红；
+//   - 而任意一次字段重排（例如 failureEpoch int64 缩成 int32 塞进 4B 洞）尺寸门禁
+//     全绿，它只钉结果数字，锁不住「为什么是这个数字」。
+//
+// 把占用做成**类型**之后，这条要求才是可写的、可被一条门禁证明的
+// （unsafe.Sizeof(planKeyFlags(0)) == 1），且与字段的**语义顺序**彻底解耦：读点
+// `k.flags = k.flags.with(...)` 各自留在**产生该事实的那一段代码里**（enabled /
+// routable 在账号段，stripImageTools 在模板分支），谁也不为凑字搬家。零值 = 全清；
+// `==` 仍可比较（uint8）。
+//
+// 为什么三位挤在**一个**字段而不是拆成「账号侧 flags + 模板侧 flags」两个 uint8：
+// 结构体布局决定，不是偏好。`proxyDigest [16]byte` 结束于 off=120，它尾部因 8B 对齐
+// 只留下**一个** 1B 槽，恰好够一枚 planKeyFlags（现占 off=120，下一个字段在 128）；
+// 第二枚字节塞不进去，只能把 credentialType 挤到 off=136 或吃掉结构体尾部的 padding。
+// 实测（HEAD 与基线 75380e98 各试一次）：拆成两枚 uint8 后 planKey 分别从 384 / 392
+// 涨到 **392 / 400**，各多付一个整字。位集合留在一个字段里，两边的**语义归属**由
+// 声明表与读路径登记表表达（static_key_test.go 的 declaredPlanKeyFields、
+// static_read_closure_test.go 的 `$S.tpl.StripImageTools` 行），不靠字段位置表达。
+type planKeyFlags uint8
+
+// planKey 的位定义。值即 planKey 里的比较单位：一位一变 ⇒ 键不等 ⇒ 换新叶。
+const (
+	// planKeyEnabled 账号 enabled（§5.5 的 enabled 行）。
+	planKeyEnabled planKeyFlags = 1 << iota
+	// planKeyRoutable 唯一可用性决策位（spec §3.4/§4.1/§4.7）：enabled ∧（未绑定 ∨
+	// 绑定可用），由 newSnapshotStatic 一次定型。
+	planKeyRoutable
+	// planKeyStripImageTools 模板侧的图片工具剥离开关（§5.5b 的 StripImageTools 行）。
+	planKeyStripImageTools
+)
+
+// has 报告 f 是否置位（零分配、可内联）。
+func (f planKeyFlags) has(bit planKeyFlags) bool { return f&bit != 0 }
+
+// with 返回置上 bit 后的位集合（值语义：不改接收者，可内联）。
+func (f planKeyFlags) with(bit planKeyFlags) planKeyFlags { return f | bit }
+
 // planKey 是编译计划/决策的有效性判据（值语义）：已编译候选在预留与复用
 // 检查中比较的是它，不是叶子指针。字段集 = 计划的全部静态输入——门禁与
 // Selection 装配从当前叶读到的每个静态事实都落在这里；反之，落在 payloadKey
@@ -24,6 +69,7 @@ import (
 // 它按值覆盖 accountID/templateID/credential_type/生效 baseURL/stripImageTools/
 // 上游鉴权键/凭据摘要/installation_id/codexAccountID，这些事实**均已逐项**落在
 // 下列字段里（provider 身份事实与凭据原文折叠为 factsDigest：FactsDigest），
+
 // 故覆盖面无缺口。
 //
 // **provider 事实不再逐项命名**（U40）：`codexAccountID` / `codexInstallation` /
@@ -33,8 +79,9 @@ import (
 // `codexEmail` 顺手删掉：它不是决策输入（domain.CandidateFingerprint 的 hashFields
 // 实参清单里从来没有它），此前唯一的作用是「改 email 白重建一枚叶子」。
 //
-// 两枚 struct 都只含值语义字段（标量 / `[32]byte` 摘要），`==` 仍是唯一算子
-// （沿用 static_key_test.go 的反射守卫）。
+// 两枚 struct 都只含值语义字段（标量 / `[32]byte` 摘要 / `planKeyFlags`），`==`
+// 仍是唯一算子（沿用 static_key_test.go 的反射守卫）。三枚决策布尔不是三个独立
+// 字段，而是 `planKeyFlags` 里的一位——理由见该类型的注释。
 type planKey struct {
 	// --- §5.5 账号侧（静态快照消费 = 是） ---
 	accountID  int64
@@ -46,10 +93,26 @@ type planKey struct {
 	// 改前它是独立的 string 字段，U39 把它与 pat 原文一起折叠为凭据 pair 摘要，
 	// U40 再把那枚摘要并入 factsDigest。
 	maxConcurrency           int
-	enabled                  bool
 	cacheDomain              string // 规范化：nil 与 "" 对消费者等价（cacheDomainForAccount）
 	upstreamCostMultiplierBp int
 	identityRevision         int64 // K（spec §5.5 注：K 会进编译事实/候选/wire）
+	// failureEpoch 判决代际 E（spec 2026-11-28 §4.7）。**与 K 同构地进键**：
+	// leaseToken 在预留认领时从当前叶读它（attempt_plan_reservation.go 的
+	// `failureEpoch: curAv.acc.FailureEpoch`），而本节开头的字段集定义就是
+	// 「Selection 装配从当前叶读到的每个静态事实都落在这里」——E 是静态输入，
+	// 就必须进键，没有第二种读法。
+	//
+	// 为什么不能只靠 FailAccountCAS 的 E guard：E 推进**不碰**任何原本在键里的字段
+	// （fail/recover 只写 failed_at / failure_source / lifecycle_revision 与 E；而
+	// C 从不在键内）。若 E 不入键，则"只改 E"的两次重载 key 判等 ⇒ 复用旧叶 ⇒
+	// 快照带着**旧 E** 进调度 ⇒ 事件的 ExpectedFailureEpoch 停在旧值 ⇒ 该账号此后
+	// 所有真实判死都会被自己那张过期快照判成 stale（"该失效却没失效"），直到某个
+	// 进键字段偶然变化为止。guard 挡得住陈旧判决**落库**，挡不住快照**生产**陈旧
+	// 判决——后者只能由键来挡。
+	//
+	// 代价与 K 同一笔账：每次 E 推进（每次 fail/recover 成功）换一枚新叶，与 K 每次
+	// 身份写入换叶同构，既有机制已接受。
+	failureEpoch int64
 	// supplierUserID 供应商归属（spec 2026-10-09 §2.5/§4.6）：**非身份类**
 	// （归属变更不推进 K），但它是**供给准入门**的静态判据——带归属账号在财务
 	// 快照未就绪时不得入选调度。落在键内使归属变更换新叶子 ⇒ 预留谓词读到的是
@@ -60,14 +123,22 @@ type planKey struct {
 	// 第三维 ⇒ 本来就会推 K），但摘要仍独立进键：K 只证「变过」，计划还需要
 	// 「现在走哪条线」这一事实；未绑定 = 零值 Spec 的摘要（与任何真实代理不同）。
 	proxyDigest [16]byte
-	// routable 账号当前**能不能被派发**（唯一决策位，spec §3.4/§4.1/§4.7）。
-	// 派生规则：enabled ∧（未绑定 ∨ 绑定可用），由 newSnapshotStatic 一次定型。
+	// flags 账号侧的两枚决策布尔 + 模板侧的 stripImageTools，**显式打包**成位集合
+	// （1 字节；理由见 planKeyFlags 的注释）。
 	//
-	// 为什么它必须进键：代理 `enabled` 翻转**不碰任何账号字段**（proxy 行自己变了，
-	// account 的 K/C 都不动）。若只有 proxyDigest 而没有这一位，"同一个 spec、可用性
-	// 从 true 变 false"的两次重载会键判等 ⇒ 复用旧叶子 ⇒ 旧叶子仍带着"可派发"的
-	// 结论继续入选。它是 K 与 proxyDigest 之外的**第三个变化源**，必须独立入键。
-	routable bool
+	// 为什么 routable 必须进键：代理 `enabled` 翻转**不碰任何账号字段**（proxy 行
+	// 自己变了，account 的 K/C 都不动）。若只有 proxyDigest 而没有这一位，「同一个
+	// spec、可用性从 true 变 false」的两次重载会键判等 ⇒ 复用旧叶子 ⇒ 旧叶子仍带着
+	// 「可派发」的结论继续入选。它是 K 与 proxyDigest 之外的**第三个变化源**，必须
+	// 独立入键。派生规则：enabled ∧（未绑定 ∨ 绑定可用），由 newSnapshotStatic 一次定型。
+	//
+	// 为什么 stripImageTools 的位**也**落在这一个字段里、而它的语义归属仍是模板侧：
+	// 打包是**表示**层的决定（省一个 8B 字），归属是**语义**层的决定（它来自
+	// `tpl.StripImageTools`，与 credentialType / *Digest 那一组同源）。两件事互不
+	// 约束——这正是 planKeyFlags 存在的意义：不必为了凑字而把字段搬离它该在的分组。
+	// static_key_test.go 的声明表按**语义**分组，本字段出现在账号侧是因为账号侧
+	// 有两枚布尔；模板侧那一位的读点与归属见 newSnapshotStatic 的模板分支。
+	flags planKeyFlags
 
 	// --- 凭据面消费子集（决策输入部分） ---
 	//
@@ -79,7 +150,6 @@ type planKey struct {
 
 	// --- §5.5b(1) 模板侧源字段（I 不覆盖的那些） ---
 	credentialType   credential.Type
-	stripImageTools  bool
 	modelsDigest     [32]byte
 	formatModelsKey  [32]byte
 	supportedFormats [32]byte
@@ -258,7 +328,7 @@ func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int6
 	av := &snapshotStatic{acc: acc, tpl: tpl, groupIDs: append([]int64(nil), groupIDs...), egress: eg}
 	// 唯一决策位在**构造期一次定型**（不是装载器的活儿，也不是热路径的判断）：
 	// 之后候选过滤与计划 fence 都只读这一个 bool。放在 key 派生之前，使
-	// `k.routable = av.routable` 与字段派生同源、不可能失配。
+	// `k.flags` 的 planKeyRoutable 位与字段派生同源、不可能失配。
 	av.routable = routableFor(av.acc.Enabled, av.acc.ProxyID, av.acc.Proxy)
 	// 会话路径的两项账号级事实同样构造期定型（预留只拷字段，零分配）。仅 Codex
 	// 凭据填：非 Codex 面不走会话簿，零值即"无会话路径事实"。
@@ -304,13 +374,18 @@ func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int6
 	// 与 `$S.acc.Ext.CodexPATKey` 都登记到 factsDigest 上）：provider 身份事实与
 	// 凭据原文在下面合成一枚摘要，不再各占一枚字段。
 	k.maxConcurrency = av.acc.MaxConcurrency
-	k.enabled = av.acc.Enabled
+	if av.acc.Enabled {
+		k.flags = k.flags.with(planKeyEnabled)
+	}
 	k.cacheDomain = normalizeCacheDomain(av.acc.CacheDomain)
 	k.upstreamCostMultiplierBp = domain.MultBp(av.acc.UpstreamCostMultiplierBp)
 	k.identityRevision = av.acc.IdentityRevision
+	k.failureEpoch = av.acc.FailureEpoch
 	k.supplierUserID = av.acc.SupplierUserID
 	k.proxyDigest = specOfDomain(av.acc.Proxy).Key()
-	k.routable = av.routable
+	if av.routable {
+		k.flags = k.flags.with(planKeyRoutable)
+	}
 	// provider 事实：**读点全部在这里**（编码器只吃已读好的值，见 static_facts.go）。
 	// 三个来源各有归属，没有一个是从已删字段里"顺手拿"的：
 	//   - channel：模板凭据类型的通道投影（tpl == nil ⇒ 零值 ChannelStaticKey，
@@ -338,7 +413,9 @@ func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int6
 	k.factsDigest = FactsDigest(facts, av.acc.UpstreamKey, credentialPAT)
 	if tpl := av.tpl; tpl != nil {
 		k.credentialType = tpl.CredentialType
-		k.stripImageTools = tpl.StripImageTools
+		if tpl.StripImageTools {
+			k.flags = k.flags.with(planKeyStripImageTools)
+		}
 		// 模板侧 5 项摘要：作用域内每枚模板只算一次。命中路径必须与逐次计算
 		// **逐字节**相同；miss 分支就是 nil 语义本身（同一份代码，不另写一份）。
 		d, hit := tplDigests{}, false

@@ -134,6 +134,14 @@ const (
 	// wantUnchanged 写路径：越域 ⇒ 返回错误**且**目标整行与操作前快照整结构相同
 	// （不写他人行的任何一列，含 updated_at）。
 	wantUnchanged wantKind = "unchanged"
+	// wantUnchangedNoErr **审计性写路径**：越域 ⇒ 0 行、**不报错**（与"账号不存在"
+	// 同款语义——这类写入没有可写的对象时保持静默，调用方不需要区分"越域"与"不存在"），
+	// **且**目标整行与操作前快照整结构相同。
+	//
+	// 与 wantUnchanged 分开是必要的：把两者混为一谈只有两个出路——要么为了迁就
+	// 断言给生产代码凭空造一个错误返回（改语义），要么给这条路径记一个假红。
+	// 语义上的公共部分（"不写他人行"）由 got.unchanged 承担，两者都断言它。
+	wantUnchangedNoErr wantKind = "unchangedNoErr"
 )
 
 // ownerSite 是一个谓词站点：源码位置 × 判别形态 × 结论契约。
@@ -203,6 +211,13 @@ var ownerSites = []ownerSite{
 	{
 		id: "account_repo.RecoverAccountCAS/ent", file: "account_repo.go", method: "RecoverAccountCAS",
 		kind: kindEntHelper, witness: "accountOwnerPred(", entry: "RecoverAccountCAS", want: wantUnchanged, singleRow: true,
+	},
+	{
+		// 降级装配的唯一持久化出口：**无 K/E guard**（那是它的语义），但它仍是**写面**
+		// （写 failed_at / last_error / E）。作用域与围栏是两件事——越域 id 必须 0 行，
+		// 否则供应商面能改写不属于自己的账号（R2 补的正是这个缺口）。
+		id: "account_repo.SetAccountFailed/ent", file: "account_repo.go", method: "SetAccountFailed",
+		kind: kindEntHelper, witness: "accountOwnerPred(", entry: "SetAccountFailed", want: wantUnchangedNoErr, singleRow: true,
 	},
 
 	// --- batch.go / codex_write.go：批量面（存在性检查 + 加锁读） ---
@@ -373,6 +388,12 @@ func requireWant(t *testing.T, want wantKind, got fenceOutcome) {
 		require.False(t, got.attached, "越域代理不得装配回显")
 	case wantUnchanged:
 		require.Error(t, got.err, "越域写必须报错")
+		require.NotNil(t, got.unchanged, "写站点必须提供整行快照比较")
+	case wantUnchangedNoErr:
+		// 审计性写：0 行即"没写成"，不报错。判据只剩"整行没被改"（由
+		// fenceRequireUntouched 核对），这里额外钉住"确实没报错"——若有人日后给它
+		// 加了错误返回，这条会红，提示同步改契约与本注释。
+		require.NoError(t, got.err, "审计性写越域不报错（与「账号不存在」同款语义）")
 		require.NotNil(t, got.unchanged, "写站点必须提供整行快照比较")
 	default:
 		t.Fatalf("未定义的 wantKind：%q", want)
@@ -820,7 +841,7 @@ func fenceSiteTableViolations(sites []ownerSite) []string {
 		}
 		switch s.want {
 		case wantVisible, wantNotFound, wantEmptyList, wantExcluded, wantZeroCount,
-			wantMissingID, wantUnassembled, wantUnchanged:
+			wantMissingID, wantUnassembled, wantUnchanged, wantUnchangedNoErr:
 		default:
 			out = append(out, fmt.Sprintf("站点 %s 的 want 未定义：%q", s.id, s.want))
 		}
@@ -959,6 +980,7 @@ type fenceAccountState struct {
 	failed    bool
 	lifecycle int64
 	identity  int64
+	epoch     int64
 	proxyID   int64
 }
 
@@ -973,6 +995,7 @@ func (f *fenceFixture) accountState(t *testing.T, id int64) fenceAccountState {
 	st := fenceAccountState{
 		deleted: a.DeletedAt != nil, enabled: a.Enabled, failed: a.FailedAt != nil,
 		lifecycle: a.LifecycleRevision, identity: a.IdentityRevision,
+		epoch: a.FailureEpoch,
 	}
 	if a.ProxyID != nil {
 		st.proxyID = *a.ProxyID
@@ -1511,7 +1534,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, 0, nil, "fail-admin")
 				st := f.accountState(t, acc.ID)
-				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, "fence", now, "boom")
+				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, st.epoch, "fence", now, "boom")
 				return fenceOutcome{err: err, present: err == nil && f.accountState(t, acc.ID).failed}
 			},
 		},
@@ -1520,7 +1543,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, f.owner.ID, nil, "fail-owner")
 				st := f.accountState(t, acc.ID)
-				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, "fence", now, "boom")
+				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, st.epoch, "fence", now, "boom")
 				return fenceOutcome{err: err, present: err == nil && f.accountState(t, acc.ID).failed}
 			},
 		},
@@ -1530,7 +1553,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, f.other.ID, nil, "fail-foreign")
 				before := f.accountRow(t, acc.ID)
-				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, before.IdentityRevision, "fence", now, "boom")
+				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, before.IdentityRevision, before.FailureEpoch, "fence", now, "boom")
 				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, acc.ID))}
 			},
 		},
@@ -1539,7 +1562,7 @@ func fenceRows() []fenceRow {
 			wantErr: repository.ErrStaleIdentityRevision, compare: "foreign",
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				before := f.accountRow(t, fenceAbsentID)
-				err := f.repos.Accounts.FailAccountCAS(ctx, fenceAbsentID, 1, "fence", now, "boom")
+				err := f.repos.Accounts.FailAccountCAS(ctx, fenceAbsentID, 1, 1, "fence", now, "boom")
 				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, fenceAbsentID))}
 			},
 		},
@@ -1550,7 +1573,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, 0, nil, "recover-admin")
 				st := f.accountState(t, acc.ID)
-				require.NoError(t, f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, "fence", now, "boom"))
+				require.NoError(t, f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, st.epoch, "fence", now, "boom"))
 				st = f.accountState(t, acc.ID)
 				err := f.repos.Accounts.RecoverAccountCAS(ctx, acc.ID, st.lifecycle)
 				return fenceOutcome{err: err, present: err == nil && !f.accountState(t, acc.ID).failed}
@@ -1561,7 +1584,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, f.owner.ID, nil, "recover-owner")
 				st := f.accountState(t, acc.ID)
-				require.NoError(t, f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, "fence", now, "boom"))
+				require.NoError(t, f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, st.epoch, "fence", now, "boom"))
 				st = f.accountState(t, acc.ID)
 				err := f.repos.Accounts.RecoverAccountCAS(ctx, acc.ID, st.lifecycle)
 				return fenceOutcome{err: err, present: err == nil && !f.accountState(t, acc.ID).failed}
@@ -1573,7 +1596,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, f.other.ID, nil, "recover-foreign")
 				seeded := f.accountRow(t, acc.ID)
-				require.NoError(t, f.repos.Accounts.FailAccountCAS(context.Background(), acc.ID, seeded.IdentityRevision, "fence", now, "boom"))
+				require.NoError(t, f.repos.Accounts.FailAccountCAS(context.Background(), acc.ID, seeded.IdentityRevision, seeded.FailureEpoch, "fence", now, "boom"))
 				before := f.accountRow(t, acc.ID)
 				err := f.repos.Accounts.RecoverAccountCAS(ctx, acc.ID, before.LifecycleRevision)
 				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, acc.ID))}
@@ -1585,6 +1608,46 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				before := f.accountRow(t, fenceAbsentID)
 				err := f.repos.Accounts.RecoverAccountCAS(ctx, fenceAbsentID, 1)
+				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, fenceAbsentID))}
+			},
+		},
+
+		// ---------- SetAccountFailed：越域 ⇒ 0 行（不写他人行、不推他人代际） ----------
+		//
+		// 注意与上面两条 CAS 的差异：本方法**无 guard**，所以越域时也**不报错**
+		// （0 行 = "账号不存在"同款审计性语义）。判据因此只能看行是否被改写，
+		// 不能看 err——这正是 `want: wantUnchanged` + `unchanged:` 的用处。
+		{
+			label: "admin", site: "account_repo.SetAccountFailed/ent", scope: asAdmin, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				acc := f.account(t, 0, nil, "setfailed-admin")
+				err := f.repos.Accounts.SetAccountFailed(ctx, acc.ID, now, "boom")
+				return fenceOutcome{err: err, present: err == nil && f.accountState(t, acc.ID).failed}
+			},
+		},
+		{
+			label: "owner", site: "account_repo.SetAccountFailed/ent", scope: asOwner, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				acc := f.account(t, f.owner.ID, nil, "setfailed-owner")
+				err := f.repos.Accounts.SetAccountFailed(ctx, acc.ID, now, "boom")
+				return fenceOutcome{err: err, present: err == nil && f.accountState(t, acc.ID).failed}
+			},
+		},
+		{
+			label: "foreign", site: "account_repo.SetAccountFailed/ent", scope: asForeign, want: wantUnchangedNoErr,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				acc := f.account(t, f.other.ID, nil, "setfailed-foreign")
+				before := f.accountRow(t, acc.ID)
+				err := f.repos.Accounts.SetAccountFailed(ctx, acc.ID, now, "boom")
+				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, acc.ID))}
+			},
+		},
+		{
+			label: "nonexistent", site: "account_repo.SetAccountFailed/ent", scope: asForeign, want: wantUnchangedNoErr,
+			compare: "foreign",
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				before := f.accountRow(t, fenceAbsentID)
+				err := f.repos.Accounts.SetAccountFailed(ctx, fenceAbsentID, now, "boom")
 				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, fenceAbsentID))}
 			},
 		},

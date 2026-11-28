@@ -111,7 +111,7 @@ func newInbandChatProxy(t *testing.T, upstream string, extraAccounts int, logs *
 	}
 	accs := map[int64][]*domain.Account{10: {{
 		ID: 1, TemplateID: 1, Template: tpl, UpstreamKey: "sk-upstream",
-		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 4,
+		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4,
 	}}}
 	primary := []scheduler.CompiledCandidate{{AccountID: 1}}
 	for id := int64(2); id <= int64(1+extraAccounts); id++ {
@@ -122,7 +122,7 @@ func newInbandChatProxy(t *testing.T, upstream string, extraAccounts int, logs *
 		}
 		accs[10] = append(accs[10], &domain.Account{
 			ID: id, TemplateID: id, Template: tplx, UpstreamKey: "sk-upstream",
-			Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 4,
+			Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4,
 		})
 		primary = append(primary, scheduler.CompiledCandidate{AccountID: id})
 	}
@@ -512,7 +512,7 @@ func wsHealthProxy(t *testing.T, upstream string, logs *captureLogStore) (*Proxy
 	}
 	accs := map[int64][]*domain.Account{10: {{
 		ID: 1, TemplateID: 1, Template: tpl, UpstreamKey: "sk-upstream",
-		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 4,
+		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4,
 	}}}
 	cfg := Config{
 		MaxBodySize: 1 << 20, FailoverAttempts: 2,

@@ -328,6 +328,7 @@ type Account struct {
 	FailedAt      *time.Time
 	FailureSource *string
 	Enabled       bool
+	FailureEpoch  int64
 	// LifecycleRevision 账号生命周期代际（CAS fencing：每次生命周期变化及管理员
 	// 凭据替换必须 CAS expectedRevision 并 +1；SDK 内部 OAuth 刷新不增）。
 	LifecycleRevision int64

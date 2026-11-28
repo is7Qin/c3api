@@ -372,6 +372,7 @@ func toDomainAccountWithTemplateScope(a *ent.Account, scope *TemplateLoadScope) 
 		LastError:      a.LastError, LastUsedAt: a.LastUsedAt,
 		FailedAt:                 a.FailedAt,
 		FailureSource:            a.FailureSource,
+		FailureEpoch:             a.FailureEpoch,
 		Enabled:                  a.Enabled,
 		LifecycleRevision:        a.LifecycleRevision,
 		IdentityRevision:         a.IdentityRevision,

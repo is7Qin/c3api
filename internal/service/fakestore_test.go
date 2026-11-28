@@ -374,7 +374,7 @@ func (f *fakeStore) ListAccounts(ctx context.Context, q repository.ListQuery) ([
 	return out, int64(len(out)), nil
 }
 
-func (f *fakeStore) FailAccountCAS(ctx context.Context, id int64, expectedRevision int64, source string, failedAt time.Time, reason string) error {
+func (f *fakeStore) FailAccountCAS(ctx context.Context, id int64, expectedRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	cur, ok := f.accs[id]

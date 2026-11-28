@@ -269,6 +269,15 @@ func runMigrateDown(ctx context.Context, db *sql.DB, opt migrateOptions) int {
 	for _, stmt := range res.SQL {
 		fmt.Printf("WARN: the following rollback SQL has already run (data it dropped is gone):\n%s\n", stmt)
 	}
+	// 回滚把库降到本二进制要求的水位之下时，**必须**当场说清楚：随后启动这个
+	// 二进制会进 ModeReadonly（进程活着、业务写面全拒），而这不是"回滚成功了，
+	// 一切照旧"。判据本身在 DownResult 里（与 Decide 共用同一个常量与方向），
+	// 本层只负责把结论说成人话、给出正确的升级顺序。
+	if res.NeedsReadonlyWarning() {
+		fmt.Printf("WARN: %s; starting this binary against it will come up READONLY (process alive, business writes refused). "+
+			"Migration order is: upgrade schema first (%s), then switch the binary — never the reverse\n",
+			res.ReadonlyReason(), "-migrate up")
+	}
 	return 0
 }
 

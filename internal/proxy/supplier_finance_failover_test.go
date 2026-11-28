@@ -39,7 +39,7 @@ func TestSupplierFinanceTerminalAttemptOwner(t *testing.T) {
 	loader := sched.Loader().(noopLoader)
 
 	loader.accs[10][0].SupplierUserID = 100
-	accB := &domain.Account{ID: 2, TemplateID: 2, Template: tplB, UpstreamKey: "sk-upstream", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 4, SupplierUserID: 200}
+	accB := &domain.Account{ID: 2, TemplateID: 2, Template: tplB, UpstreamKey: "sk-upstream", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4, SupplierUserID: 200}
 	loader.accs[10] = append(loader.accs[10], accB)
 	require.NoError(t, sched.InvalidateAllSync())
 	publishTestRoutes(t, sched)

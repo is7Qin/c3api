@@ -83,17 +83,18 @@ func (s *selection) StepIdentity() {
 	}
 }
 
-// Credential 本次请求的凭据投影：`CredentialFromExt` 的各列 + **来源 K**。
+// Credential 本次请求的凭据投影：`CredentialFromExt` 的各列 + **来源 (K, E)**。
 //
-// 调用方一律用它而不是 `domain.CredentialFromExt(sel.Ext)`：凭据内容与 K 必须
-// 同一次快照读，否则"内容属于某一版、K 属于另一版"会让 SDK 侧的事件围栏失准。
-// K 冻结在租借上（不是再读快照）——请求准备路径因此没有第二次静态读。
+// 调用方一律用它而不是 `domain.CredentialFromExt(sel.Ext)`：凭据内容与代际必须
+// 同一次快照读，否则"内容属于某一版、代际属于另一版"会让 SDK 侧的事件围栏失准。
+// K 与 E 一起冻结在租借上（不是再读快照）——请求准备路径因此没有第二次静态读。
 //
 // nil Ext ⇒ 零值 Credential（早退语义与 P3b 前逐字一致：CredentialFromExt(nil)
-// 返回零值，identityRevision 也为 0）。
+// 返回零值，identityRevision / failureEpoch 也为 0）。
 func (s *selection) Credential() domain.AccountCredential {
 	cred := domain.CredentialFromExt(s.Ext)
 	cred.IdentityRevision = s.identityRevision()
+	cred.FailureEpoch = s.failureEpoch()
 	return cred
 }
 
@@ -104,6 +105,14 @@ func (s *selection) identityRevision() int64 {
 		return 0
 	}
 	return s.lease.identityRevision
+}
+
+// failureEpoch 本次请求所用凭据的**来源判决代际 E**（与 K 同批冻结）。0 = 无租借。
+func (s *selection) failureEpoch() int64 {
+	if s == nil || s.lease == nil {
+		return 0
+	}
+	return s.lease.failureEpoch
 }
 
 // leaseAccountForTest 暴露租借账号（测试断言租借归属用）。

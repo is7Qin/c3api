@@ -7,6 +7,7 @@ import (
 
 	"entgo.io/ent/dialect/sql/schema"
 
+	"github.com/is7qin/c3api/internal/ent/account"
 	"github.com/is7qin/c3api/internal/ent/templateext"
 )
 
@@ -20,7 +21,7 @@ type PostBaselineColumn struct {
 }
 
 // PostBaselineColumns 是 baseline 生成器的**显式**删列清单（spec §4.2 的唯一清单，
-// 当前只有 template_exts.request_patch）。规则：
+// 当前：template_exts.request_patch、accounts.failure_epoch）。规则：
 //
 //   - 0001_baseline 一旦发布即不可变（checksum 漂移 ⇒ 启动门 ModeReadonly）。ent schema
 //     继续加列时，不能让 gen 重写 0001；把「baseline 之后的列」显式登记在这里，
@@ -37,6 +38,9 @@ type PostBaselineColumn struct {
 func PostBaselineColumns() []PostBaselineColumn {
 	return []PostBaselineColumn{
 		{Table: templateext.Table, Column: "request_patch"},
+		// accounts.failure_epoch（spec 2026-11-28 §4.1）：物理列由
+		// 0005_failure_epoch ADD COLUMN 建立。
+		{Table: account.Table, Column: "failure_epoch"},
 	}
 }
 

@@ -327,7 +327,7 @@ func (a *BPS) reportFatal(cacheKey string, cred domain.AccountCredential, err er
 	a.fatal[key] = true
 	a.fatalMu.Unlock()
 	if a.failure != nil {
-		a.failure(CredentialFailure{AccountID: cred.AccountID, SourceRevision: cred.IdentityRevision, Cause: err})
+		a.failure(CredentialFailure{AccountID: cred.AccountID, SourceRevision: cred.IdentityRevision, SourceFailureEpoch: cred.FailureEpoch, Cause: err})
 	}
 }
 

@@ -120,7 +120,7 @@ func seedLifecycleAccount(t *testing.T, fs *fakeStore) *domain.Account {
 	acc, err := fs.CreateAccount(ctx, &domain.Account{
 		Name: "a", TemplateID: 1, UpstreamKey: "sk-a",
 		Enabled: true, FailedAt: &failed, FailureSource: &src, LastError: &reason,
-		LifecycleRevision: 5, IdentityRevision: 3, UpstreamCostMultiplierBp: new(25000), CacheDomain: &dom,
+		LifecycleRevision: 5, IdentityRevision: 3, FailureEpoch: 1, UpstreamCostMultiplierBp: new(25000), CacheDomain: &dom,
 	})
 	require.NoError(t, err)
 	return acc
@@ -209,7 +209,7 @@ func TestRecoverAccountClearsHealthWithoutFailure(t *testing.T) {
 	require.NoError(t, err)
 	acc, err := fs.CreateAccount(ctx, &domain.Account{
 		Name: "cooling", TemplateID: 1, UpstreamKey: "sk-a", Enabled: true,
-		LifecycleRevision: 5, IdentityRevision: 3, UpstreamCostMultiplierBp: new(10000),
+		LifecycleRevision: 5, IdentityRevision: 3, FailureEpoch: 1, UpstreamCostMultiplierBp: new(10000),
 	})
 	require.NoError(t, err)
 	require.Nil(t, acc.FailedAt, "前提：只在运行时冷却、没有终态失效")

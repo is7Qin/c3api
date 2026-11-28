@@ -405,7 +405,7 @@ func TestPatchAccountRejectsBPSBoundarySwitch(t *testing.T) {
 	// BPS → 非 BPS：同样 400。BPS 账号不能走通用创建，直接放进 fake store。
 	bpsAcc := &domain.Account{
 		ID: 9001, Name: "acc-bps-boundary", TemplateID: bpsTpl.ID, Enabled: true,
-		MaxConcurrency: 1, LifecycleRevision: 1, IdentityRevision: 1,
+		MaxConcurrency: 1, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1,
 	}
 	store.accs[bpsAcc.ID] = bpsAcc
 	_, err = svc.PatchAccount(ctx, bpsAcc.ID, repository.AccountPatch{TemplateID: &plainTpl.ID}, nil)

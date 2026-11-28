@@ -193,7 +193,23 @@ func TestStaticKeyDetectsInPlaceRotationOnRebuild(t *testing.T) {
 //	760B 改后   = 同上 + payloadKey 32（摘要的构造期缓存位点，接在 key 之后）
 //
 // 768 与 896 之间没有分配类 ⇒ **≤768B 的结构体都落在同一档**，故 `B/op` 对这次
-// 32B 的膨胀不敏感（H7 的 920 B/op 因此逐字节不变）。
+// 32B 的膨胀不敏感。
+//
+// failure_epoch（spec 2026-11-28 §4.7）的两笔改动：
+//   - domain.Account 从 240B → 248B（它唯一的空隙在 Enabled 之后，已被 int64 对齐
+//     吃掉），snapshotStatic 因此 **+8B**；
+//   - E 进键让 planKey **+8B**（392 → 400）；三枚决策布尔（enabled / routable /
+//     stripImageTools）收进一个一字节的 `planKeyFlags`，又把那 8B 收回并额外省下
+//     尾部 padding ⇒ planKey **400 → 384**。见 static_key.go 的 planKeyFlags 注释。
+//
+// 净结果 760 → **760B**，**没有**踩到 768 上界，也离 896 档很远。
+//
+// 关于 776：它**从未在冻结的基线上出现过**，也不是「E 进键 +8 而 bool 仍散开」的
+// 产物。回滚到 75380e98 实测：`snapshotStatic` = **760**、`planKey` = **392**
+// （三枚布尔在那里本来就散开，各付一份 `size=1 + 7 pad`）。E 的代价并没有把叶子
+// 推出档位（392 + 8 = 400 ⇒ 768，仍在档内），所以「E 的必需项是把 776 压回 ≤768」
+// 这个说法不成立——那件事根本没有发生。真正让 768 上界**只剩 8B 余量**的是 planKey
+// 本来就贴着档位；本单顺手把三枚布尔的占用做成类型，省下的是余量，不是 E 的购买力。
 //
 // 为什么判据是"≤768"而不是 spec 字面的"≤728"：728 是**改前**的尺寸，而任何实现
 // 只要真的加了一枚 32B 的缓存字段就不可能仍是 728——那条数字在算术上不可达。真正
@@ -206,19 +222,31 @@ func TestSnapshotStaticStaysInItsAllocationClass(t *testing.T) {
 	// 而这里要的只是"这类值的尺寸"，用零值变量表达最直接、也不触碰那条门禁。
 	var leaf snapshotStatic
 	got := unsafe.Sizeof(leaf)
-	t.Logf("unsafe.Sizeof(snapshotStatic{}) = %d B（改前 728 B，768 分配类上界 %d B）", got, class)
+	t.Logf("unsafe.Sizeof(snapshotStatic{}) = %d B（768 分配类上界 %d B）", got, class)
 	require.LessOrEqual(t, got, uintptr(class),
 		"snapshotStatic 越过 768 的分配类会直接抬 B/op（每叶多一档）：缓存字段必须塞进既有档位")
 	require.Greater(t, got, uintptr(class/2),
 		"尺寸掉了一半说明字段被删（本用例要防的是膨胀，但静默缩水同样是键掉了维度）")
 }
 
-// TestSnapshotStaticSizeStays760 钉住 snapshotStatic 的**精确**尺寸（P2 收口
-// Minor-1）：上一条用例只判 768 分配类上界，任何 728–760 之间的抖动都能溜过去；
-// request_patch 折叠进既有 32B 摘要槽（oracle N2）的机械证据是「760 一个字节都
-// 不动」，与 TestPlanKeySizeStays392 同风格。BASE 实测已是 760 B（P2 合并报告
-// 的历史文案「改前 728」是 payload_key_test.go 的旧静态日志，不是 P2 增长）。
-func TestSnapshotStaticSizeStays760(t *testing.T) {
+// TestSnapshotStaticSizeStays768 钉住 snapshotStatic 的**精确**尺寸（P2 收口
+// Minor-1）：上一条用例只判 768 分配类上界，任何抖动都能溜过去。
+//
+// 760 的构成（改前 75380e98 也是 760，只是加数不同——见下方账目）：domain.Account
+// 248B（failure_epoch 让 240 → 248，snapshotStatic 按值内嵌它）+ 其余叶子字段
+// + planKey 384B。**776 在冻结的基线上从未出现过**：75380e98 实测是 760 / planKey 392
+// （三枚布尔在那里本来就散开，各吃一份 size=1 + 7 pad）。E 进键把 planKey 抬到 400，
+// 三枚布尔收进一个 planKeyFlags 字节后又少付两份 padding，落回 384 ⇒ 总数仍是 760。
+// 也就是说：**打包不是 E 的必需项**，它只是顺路把余量捡了回来；而 E 也从来不是
+// "从 776 变成 760"的原因。
+//
+// 「越过 768 就掉进 896 档」才是本条要拦的东西（760→776 多付 128B/叶）；那件事由
+// 分配类门禁（<=768）承担，本条只是把当前值钉死，让下一次膨胀在**离上界还有 8B**
+// 的时候就被看见，而不是等到 776 才红。
+//
+// `Select` 的 `B/op` 变动（328 → 336）不来自叶子，而来自 leaseToken 冻结 E 的 +8B，
+// 见 selection_contract_test.go 的说明。
+func TestSnapshotStaticSizeStays768(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("64 位布局门禁")
 	}
@@ -226,5 +254,23 @@ func TestSnapshotStaticSizeStays760(t *testing.T) {
 	// snapshotStatic{...} 字面量都当绕过构造门禁（含测试探针）。
 	var leaf snapshotStatic
 	require.Equal(t, uintptr(760), unsafe.Sizeof(leaf),
-		"P2 不得改变 snapshotStatic 尺寸：request_patch 折叠进 upstreamPathsKey 槽位，不新增字段")
+		"snapshotStatic 必须仍是 760（768 档只剩 8B 余量）：越过 768 就掉进 896 档，每叶多付 128B")
+}
+
+// TestPlanKeyFlagsCostsOneByte 是 N2 的**那条**不变量：planKeyFlags 是一字节的位集合。
+//
+// 为什么判据落在这里而不是「三枚 bool 必须相邻」：相邻是编译器对齐规则的副产品
+// （把 bool 换成语义等价的 uint8 枚举就会红；而任意一次字段重排又可能让尺寸门禁
+// 全绿，它只钉结果数字）。把占用做成**类型**之后，本断言就是全部要说的话：
+// 只要这个类型是一字节，三枚布尔在 planKey 里就只占一个字——无论谁把它们摆在哪里。
+func TestPlanKeyFlagsCostsOneByte(t *testing.T) {
+	require.Equal(t, uintptr(1), unsafe.Sizeof(planKeyFlags(0)),
+		"planKeyFlags 必须是一字节的位集合：它承载三位布尔，宽度一涨就等于凭空多占一个字，而 planKey 的 768 分配类余量只有 8B")
+	// 三位互不相同且都在一字节内：否则打包只是换了种写法，不变量本身是空的。
+	for _, bit := range []planKeyFlags{planKeyEnabled, planKeyRoutable, planKeyStripImageTools} {
+		require.NotZero(t, bit)
+		require.Zero(t, bit&(bit-1), "每一位必须是单个 1-bit（实际 %b）", bit)
+	}
+	require.Equal(t, uint8(0b111), uint8(planKeyEnabled|planKeyRoutable|planKeyStripImageTools),
+		"三枚布尔必须恰好占低三位（16 位宽的类型就不会在这个等式里撞车）")
 }

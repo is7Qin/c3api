@@ -36,6 +36,8 @@ type Account struct {
 	FailedAt *time.Time `json:"failed_at,omitempty"`
 	// FailureSource holds the value of the "failure_source" field.
 	FailureSource *string `json:"failure_source,omitempty"`
+	// FailureEpoch holds the value of the "failure_epoch" field.
+	FailureEpoch int64 `json:"failure_epoch,omitempty"`
 	// Enabled holds the value of the "enabled" field.
 	Enabled bool `json:"enabled,omitempty"`
 	// LifecycleRevision holds the value of the "lifecycle_revision" field.
@@ -111,7 +113,7 @@ func (*Account) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case account.FieldEnabled:
 			values[i] = new(sql.NullBool)
-		case account.FieldID, account.FieldTemplateID, account.FieldMaxConcurrency, account.FieldLifecycleRevision, account.FieldIdentityRevision, account.FieldUpstreamCostMultiplierBp, account.FieldSupplierUserID, account.FieldProxyID:
+		case account.FieldID, account.FieldTemplateID, account.FieldMaxConcurrency, account.FieldFailureEpoch, account.FieldLifecycleRevision, account.FieldIdentityRevision, account.FieldUpstreamCostMultiplierBp, account.FieldSupplierUserID, account.FieldProxyID:
 			values[i] = new(sql.NullInt64)
 		case account.FieldName, account.FieldBaseURL, account.FieldUpstreamKey, account.FieldLastError, account.FieldFailureSource, account.FieldCacheDomain:
 			values[i] = new(sql.NullString)
@@ -196,6 +198,12 @@ func (_m *Account) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.FailureSource = new(string)
 				*_m.FailureSource = value.String
+			}
+		case account.FieldFailureEpoch:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field failure_epoch", values[i])
+			} else if value.Valid {
+				_m.FailureEpoch = value.Int64
 			}
 		case account.FieldEnabled:
 			if value, ok := values[i].(*sql.NullBool); !ok {
@@ -348,6 +356,9 @@ func (_m *Account) String() string {
 		builder.WriteString("failure_source=")
 		builder.WriteString(*v)
 	}
+	builder.WriteString(", ")
+	builder.WriteString("failure_epoch=")
+	builder.WriteString(fmt.Sprintf("%v", _m.FailureEpoch))
 	builder.WriteString(", ")
 	builder.WriteString("enabled=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Enabled))

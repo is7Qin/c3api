@@ -395,8 +395,15 @@ func TestStaticDigestBuildCodexOAuthShapeCost(t *testing.T) {
 		t.Logf("race 模式：跳过精确 B/op 判据（插桩改变分配字节数，实测 920→944）")
 		return
 	}
+	// 920 → 920：snapshotStatic 始终在 768 分配类里（实测 760B，见 payload_key_test.go
+	// 的两条尺寸门禁），故这一列对本单的改动不敏感。
+	//
+	// 这里**没有**「E 进键 +8B 而 bool 仍散开 ⇒ 776B ⇒ 896 档 ⇒ 1048」这回事：776 在
+	// E 进键之前并不存在。冻结基线 75380e98 实测 snapshotStatic = 760B / planKey = 392B
+	// （三枚布尔在那里本来就散开），加 E 是 400，叶子仍在 768 档内。三枚布尔收进一个
+	// 一字节的 planKeyFlags 是**顺路捡到的 16B 余量**，不是 E 的必需项。
 	require.Equal(t, int64(920), got.bytesPerOp,
-		"B/op 不得变：snapshotStatic 仍在 768 分配类（缓存位点 32B 不换档）")
+		"B/op 必须仍是 920：这是可观测的性能本体；它一涨就说明叶子越过 768 分配类或另加了字段")
 
 	// 对照：空载荷夹具与真实形状**逐项相同** ⇒ "真实形状补测"不是空谈，它证明的是
 	// 摘要成本与令牌长度无关（只与是否跨过 inlineCap 有关）。

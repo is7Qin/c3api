@@ -124,10 +124,10 @@ func TestPGAccountLifecycleRevision(t *testing.T) {
 	rev1 := a.LifecycleRevision
 	require.Equal(t, int64(1), rev1)
 
-	// Fail CAS：围栏在 K（身份代际），推进 C（配置代际）。失效不是身份写入
+	// Fail CAS：围栏在 (K, E)，推进 C（配置代际）与 E（判决代际）。失效不是身份写入
 	// ⇒ K 不变；配置写入 ⇒ C 无条件 +1。
 	failedAt := time.Date(2026, 8, 28, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision, "rule", failedAt, "boom"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision, a.FailureEpoch, "rule", failedAt, "boom"))
 	got, _ := repos.Accounts.GetAccount(ctx, a.ID)
 	require.Equal(t, a.IdentityRevision, got.IdentityRevision, "失效路径不改 K")
 	require.Equal(t, int64(2), got.LifecycleRevision)
@@ -145,7 +145,7 @@ func TestPGAccountLifecycleRevision(t *testing.T) {
 
 	// Enable CAS increments and does not clear failure (enable must not silently clear)
 	// first fail again
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, got2.IdentityRevision, "sdk", failedAt, "again"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, got2.IdentityRevision, got2.FailureEpoch, "sdk", failedAt, "again"))
 	got3, _ := repos.Accounts.GetAccount(ctx, a.ID)
 	require.NotNil(t, got3.FailedAt)
 	revBeforeEnable := got3.LifecycleRevision
@@ -167,7 +167,7 @@ func TestPGAccountRevisionStaleReject(t *testing.T) {
 	k0 := a.IdentityRevision
 	c0 := a.LifecycleRevision
 	failedAt := time.Date(2026, 8, 28, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, k0, "rule", failedAt, "first"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, k0, a.FailureEpoch, "rule", failedAt, "first"))
 	got, _ := repos.Accounts.GetAccount(ctx, a.ID)
 	require.Equal(t, k0, got.IdentityRevision, "失效路径不改 K")
 	require.Equal(t, c0+1, got.LifecycleRevision, "失效路径推进 C")
@@ -180,7 +180,7 @@ func TestPGAccountRevisionStaleReject(t *testing.T) {
 	gotK, _ := repos.Accounts.GetAccount(ctx, a.ID)
 	require.Equal(t, k0+1, gotK.IdentityRevision, "身份写入推进 K")
 
-	err = repos.Accounts.FailAccountCAS(ctx, a.ID, k0, "rule", failedAt, "stale")
+	err = repos.Accounts.FailAccountCAS(ctx, a.ID, k0, a.FailureEpoch, "rule", failedAt, "stale")
 	require.Error(t, err)
 	require.ErrorIs(t, err, repository.ErrConflict, "旧 K 的失效判决必须作废")
 
@@ -207,15 +207,19 @@ func TestPGFailAccountCASIdempotent(t *testing.T) {
 	require.NoError(t, err)
 
 	first := time.Date(2026, 8, 28, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision, "rule", first, "first"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision, a.FailureEpoch, "rule", first, "first"))
 	got, _ := repos.Accounts.GetAccount(ctx, a.ID)
 	require.NotNil(t, got.FailedAt)
 	require.Equal(t, int64(2), got.LifecycleRevision)
 	require.Equal(t, "rule", *got.FailureSource)
 
 	// 第二次同 K 判死 → 幂等 no-op：nil、C 不变、失败字段保持首次。
+	//
+	// 幂等判据是 (K, E) 四条件，所以第二次必须带**首次落库前的那一格 E**（= a.FailureEpoch）。
+	// 若带当下读回的 E（= 首次 +1），E guard 会先拒——那是 stale 而不是幂等，与"重复上报"
+	// 的真实场景不符：重复上报的是**同一条判决的两个载体**，它们冻结的是同一个 E。
 	second := first.Add(time.Hour)
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision, "sdk", second, "second"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision, a.FailureEpoch, "rule", second, "second"))
 	got2, _ := repos.Accounts.GetAccount(ctx, a.ID)
 	require.Equal(t, int64(2), got2.LifecycleRevision, "重复上报不推 C")
 	require.NotNil(t, got2.FailedAt)
@@ -224,7 +228,7 @@ func TestPGFailAccountCASIdempotent(t *testing.T) {
 	require.Equal(t, "first", *got2.LastError, "失败原因保持首次")
 
 	// K 陈旧 → 仍拒绝（旧判决作废语义不变），即便账号已失效。
-	err = repos.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision+99, "sdk", second, "stale")
+	err = repos.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision+99, a.FailureEpoch, "sdk", second, "stale")
 	require.ErrorIs(t, err, repository.ErrConflict)
 	got3, _ := repos.Accounts.GetAccount(ctx, a.ID)
 	require.Equal(t, int64(2), got3.LifecycleRevision, "陈旧 K 拒绝且不推 C")

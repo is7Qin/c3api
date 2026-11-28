@@ -80,7 +80,7 @@ func TestLatchFailClosedAndRevisionFence(t *testing.T) {
 	s, ls, sink := newSchedWithLatch(t, m)
 	fp, err := candidateFingerprint(m.byGroup[10][0])
 	require.NoError(t, err)
-	ev := rule.Event{AccountID: 1, ExpectedIdentityRevision: 1, CandidateFingerprint: fp, RouteClassID: "r1", QualityClassID: "q1", ErrorMessage: "boom"}
+	ev := rule.Event{AccountID: 1, ExpectedIdentityRevision: 1, ExpectedFailureEpoch: 1, CandidateFingerprint: fp, RouteClassID: "r1", QualityClassID: "q1", ErrorMessage: "boom"}
 	require.NoError(t, sink.FailAccount(ev))
 	require.True(t, ls.IsLatched(1, fp, 1))
 	s.compileOnce() // v5-§5.1A: 锁存账号保留在编译计划内 → reserve 门跳过 → api.ErrAttemptsExhausted（旧“路由空 → api.ErrNoAvailable”已废止）
@@ -114,7 +114,7 @@ func TestLatchFingerprintAndRemoveReaddFence(t *testing.T) {
 	s, ls, sink := newSchedWithLatch(t, m)
 	fp1, err := candidateFingerprint(m.byGroup[10][0])
 	require.NoError(t, err)
-	ev := rule.Event{AccountID: 1, ExpectedIdentityRevision: 1, CandidateFingerprint: fp1, ErrorMessage: "boom"}
+	ev := rule.Event{AccountID: 1, ExpectedIdentityRevision: 1, ExpectedFailureEpoch: 1, CandidateFingerprint: fp1, ErrorMessage: "boom"}
 	require.NoError(t, sink.FailAccount(ev))
 	require.True(t, ls.IsLatched(1, fp1, 1))
 	// fingerprint change clears old latch
@@ -125,7 +125,7 @@ func TestLatchFingerprintAndRemoveReaddFence(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ls.IsLatched(1, fpNew, 1))
 	// re-latch with new fingerprint
-	ev2 := rule.Event{AccountID: 1, ExpectedIdentityRevision: 2, ErrorMessage: "boom2"}
+	ev2 := rule.Event{AccountID: 1, ExpectedIdentityRevision: 2, ExpectedFailureEpoch: 1, ErrorMessage: "boom2"}
 	m.byGroup[10][0].LifecycleRevision = 2
 	m.byGroup[10][0].IdentityRevision = 2
 	require.NoError(t, s.reload(context.Background()))

@@ -360,7 +360,7 @@ func TestCodexFatalPreparedPoisonAndDedup(t *testing.T) {
 
 	// 双源去重：同一请求随后把同一 fatal 交给 translateError（errors.As 补报）
 	// ⇒ 该条目的去重位已置，仍单次上报。
-	require.Error(t, a.translateError(prep.entry, prep.srcRev, fatal))
+	require.Error(t, a.translateError(prep.entry, prep.srcRev, prep.failureEpoch, fatal))
 	require.Len(t, handler.snapshot(), 1, "双源去重：errors.As 二次命中同一 fatal → 仍单次上报")
 }
 
@@ -425,7 +425,7 @@ func TestCodexStaleEntryFatalDoesNotDisableAccount(t *testing.T) {
 	require.NotSame(t, oldPrep.entry, newPrep.entry)
 
 	fatal := &codexsdk.AuthPermanentlyRevokedError{Code: "token_invalidated"}
-	out := a.translateError(oldPrep.entry, oldPrep.srcRev, fatal)
+	out := a.translateError(oldPrep.entry, oldPrep.srcRev, oldPrep.failureEpoch, fatal)
 	require.ErrorIs(t, out, fatal, "错误本身原样透传（不影响该请求的失败分类）")
 	require.Empty(t, handler.snapshot(), "旧版本的 fatal 不得禁用账号")
 	require.Same(t, newPrep.entry, a.clients.Get(7), "新凭据条目不被摘除")

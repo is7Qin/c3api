@@ -101,7 +101,7 @@ func (c *usageUpstreamCapture) path(i int) string {
 
 // usageCred 构造 usage 测试凭据（PAT——零 refresh 机制，纯 usage 面）。
 func usageCred(accountID int64, baseURL string) *domain.AccountCredential {
-	return &domain.AccountCredential{AccountID: accountID, PATKey: "pat-usage"}
+	return &domain.AccountCredential{AccountID: accountID, PATKey: "pat-usage", FailureEpoch: 1}
 }
 
 // usageOKBody 标准 usage 成功响应（全形态——含契约外 approx_*/瞬时布尔/派生

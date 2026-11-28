@@ -29,6 +29,14 @@ func (Account) Fields() []ent.Field {
 		// 未失效；与 enabled=false（管理面手动禁用）语义分离，两者可并存。
 		field.Time("failed_at").Optional().Nillable(),
 		field.String("failure_source").Optional().Nillable(),
+		// failure_epoch 判决环境代际（E，spec 2026-11-28 §4.1）：凡能让 failed_at
+		// 变化的写面（FailAccountCAS / RecoverAccountCAS / SetAccountFailed）成功时
+		// +1；配置写入、SDK token 刷新、健康写入、启用/禁用都不推进。它是失效判决的
+		// **新鲜度围栏**：recover 清空 failed_at 后无法区分"从未失效"与"失效过但已
+		// 恢复"，E 是唯一能表达"以前所有判决作废"的量。
+		// Default(1) 必需：非空列在 schema 创建/ADD COLUMN 时需要默认值；旧行取 1
+		// 表示"带外代际"（本列引入之前的判决），不表示"从未有过判决"。
+		field.Int64("failure_epoch").Default(1),
 		field.Bool("enabled").Default(true),
 		field.Int64("lifecycle_revision").Default(1),
 		// identity_revision 身份纪元（K，spec §5.2）：仅管理面身份类字段写入

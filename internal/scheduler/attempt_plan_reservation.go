@@ -305,9 +305,10 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 			// （c3api 不做 body 工作）。
 			SkipContinuation: skipContinuationFor(curAv.tpl.CredentialType),
 		},
-		// 租借同时冻结账号身份代际 K：本次请求的凭据投影（Handle.Credential）与
-		// 由此产生的一切凭据事件都以它作来源版本（§3.3b-2），不再回读"当前"。
-		lease: &leaseToken{acc: cur, identityRevision: curAv.acc.IdentityRevision},
+		// 租借同时冻结账号的身份代际 K 与判决代际 E：本次请求的凭据投影
+		// （Handle.Credential）与由此产生的一切凭据事件都以它们作来源版本（§3.3b-2 /
+		// spec 2026-11-28 §4.7），不再回读"当前"。
+		lease: &leaseToken{acc: cur, identityRevision: curAv.acc.IdentityRevision, failureEpoch: curAv.acc.FailureEpoch},
 	}
 	// 认领会话（reserve 并发 CAS 已通过、Selection 装配点——**不在 predicate
 	// 内**，避免后置校验异常路径泄漏会话）。仅 codex 凭据认领（claimCodexSession

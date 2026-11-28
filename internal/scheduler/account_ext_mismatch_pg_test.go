@@ -196,6 +196,7 @@ func TestRulePersistLandsVerdictWhenExtProjectionFails(t *testing.T) {
 			ErrorMessage:             "upstream said no",
 			CandidateFingerprint:     fp,
 			ExpectedIdentityRevision: loaded.IdentityRevision,
+			ExpectedFailureEpoch:     loaded.FailureEpoch,
 		},
 		Then: domain.RuleThen{FailAccount: true},
 	}))
