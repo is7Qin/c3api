@@ -129,7 +129,10 @@ func acc(id int64, t *domain.Template, maxConc int) *domain.Account {
 	// 测试若构造 K=0，验证的就是一个**生产不可能存在**的状态——而 K=0 恰是
 	// Attempt.Validate() 明确拒绝的值（identity_revision <= 0 报错），fixture
 	// 于是与不变量打架，谁先断言决定成败。镜像 DB 默认值。
-	return &domain.Account{ID: id, TemplateID: t.ID, Template: t, UpstreamKey: "k", Enabled: true, MaxConcurrency: maxConc, LifecycleRevision: 1, IdentityRevision: 1}
+	// FailureEpoch 同 C/K 一起给 1：与 schema 的列默认一致（account.go 的 Default(1)）。
+	// 漏掉它会让本夹具的 E=0，与真实读回值不符——调度器事件投影会带 E=0，
+	// rulepersist 与 LatchSink 两侧都 fail-closed 拒绝，用例静默变成"什么都没发生"。
+	return &domain.Account{ID: id, TemplateID: t.ID, Template: t, UpstreamKey: "k", Enabled: true, MaxConcurrency: maxConc, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1}
 }
 
 // newSched 构造已加载快照且已武装编译道的调度器：reload 产出静态视图，

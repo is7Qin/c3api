@@ -30,7 +30,7 @@ func (s *errGetAccountStore) GetAccount(_ context.Context, id int64) (*domain.Ac
 	}
 	return a, nil
 }
-func (s *errGetAccountStore) FailAccountCAS(_ context.Context, id int64, expected int64, _ string, _ time.Time, _ string) error {
+func (s *errGetAccountStore) FailAccountCAS(_ context.Context, id int64, expected, _ int64, _ string, _ time.Time, _ string) error {
 	s.casCalls++
 	return nil
 }

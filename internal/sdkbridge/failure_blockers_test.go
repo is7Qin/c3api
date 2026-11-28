@@ -42,7 +42,7 @@ func TestCredentialDiscriminatorMatchesScheduler_TemplateAuthority(t *testing.T)
 	// Scheduler uses Template.CredentialType only; Ext mismatched must be ignored.
 	// Case A: Template api_key but Ext codex_oauth => should NOT self-fail via SDK (non-Codex)
 	tplA := &domain.Template{ID: 10, BaseURL: "https://api.openai.com", CredentialType: credential.TypeAPIKey}
-	acctA := &domain.Account{ID: 1, TemplateID: 10, Template: tplA, UpstreamKey: "k1", LifecycleRevision: 1, IdentityRevision: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeCodexOAuth, CodexIdentity: &domain.CodexIdentity{InstallationID: "i"}}}
+	acctA := &domain.Account{ID: 1, TemplateID: 10, Template: tplA, UpstreamKey: "k1", LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeCodexOAuth, CodexIdentity: &domain.CodexIdentity{InstallationID: "i"}}}
 	storeA := &fakeCASStore2{accounts: map[int64]*domain.Account{1: acctA}}
 	latchA := newFakeLatch2()
 	failerA := &fakeFailer2{}
@@ -53,7 +53,7 @@ func TestCredentialDiscriminatorMatchesScheduler_TemplateAuthority(t *testing.T)
 
 	// Case B: Template codex_oauth but Ext api_key => should self-fail (scheduler authority is Template)
 	tplB := &domain.Template{ID: 10, BaseURL: "https://api.openai.com", CredentialType: credential.TypeCodexOAuth}
-	acctB := &domain.Account{ID: 2, TemplateID: 10, Template: tplB, UpstreamKey: "", LifecycleRevision: 1, IdentityRevision: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeAPIKey}}
+	acctB := &domain.Account{ID: 2, TemplateID: 10, Template: tplB, UpstreamKey: "", LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeAPIKey}}
 	storeB := &fakeCASStore2{accounts: map[int64]*domain.Account{2: acctB}}
 	latchB := newFakeLatch2()
 	failerB := &fakeFailer2{}
@@ -112,7 +112,7 @@ func (f *holStore) GetAccount(_ context.Context, id int64) (*domain.Account, err
 	}
 	return &cp, nil
 }
-func (f *holStore) FailAccountCAS(_ context.Context, id int64, expected int64, _ string, _ time.Time, _ string) error {
+func (f *holStore) FailAccountCAS(_ context.Context, id int64, expected, expectedFailureEpoch int64, _ string, _ time.Time, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.calls == nil {
@@ -132,7 +132,14 @@ func (f *holStore) FailAccountCAS(_ context.Context, id int64, expected int64, _
 	if a.IdentityRevision != expected {
 		return fmt.Errorf("%w: stale", storeerr.ErrStaleIdentityRevision)
 	}
+	// E 维与 repository.FailAccountCAS 同语义（同样四条件幂等）：判据在存储层，替身必须
+	// 也判——否则"漏冻结 E ⇒ expectedEpoch=0 ⇒ guard 恒假"这条（spec §4.7）在替身上
+	// 永远看不见，V9 就没有证据。
+	if a.FailureEpoch != expectedFailureEpoch {
+		return fmt.Errorf("%w: stale", storeerr.ErrStaleIdentityRevision)
+	}
 	a.LifecycleRevision++
+	a.FailureEpoch++
 	return nil
 }
 func (f *holStore) SetAccountFailed(_ context.Context, _ int64, _ time.Time, _ string) error {
@@ -172,8 +179,8 @@ func TestRetryHOLFairness_SecondTaskNotStarved(t *testing.T) {
 
 	tplA := &domain.Template{ID: 10, BaseURL: "https://api.openai.com", CredentialType: credential.TypeCodexOAuth}
 	tplB := &domain.Template{ID: 10, BaseURL: "https://api.openai.com", CredentialType: credential.TypeCodexOAuth}
-	acct7 := &domain.Account{ID: 7, TemplateID: 10, Template: tplA, UpstreamKey: "sk", LifecycleRevision: 1, IdentityRevision: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeCodexOAuth}}
-	acct8 := &domain.Account{ID: 8, TemplateID: 10, Template: tplB, UpstreamKey: "sk2", LifecycleRevision: 1, IdentityRevision: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeCodexOAuth}}
+	acct7 := &domain.Account{ID: 7, TemplateID: 10, Template: tplA, UpstreamKey: "sk", LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeCodexOAuth}}
+	acct8 := &domain.Account{ID: 8, TemplateID: 10, Template: tplB, UpstreamKey: "sk2", LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeCodexOAuth}}
 
 	store := &holStore{
 		accounts: map[int64]*domain.Account{7: acct7, 8: acct8},
@@ -249,7 +256,7 @@ func TestRetryHOLFairness_SecondTaskNotStarved(t *testing.T) {
 func TestRetryStaleFencedAfterReAdd_MustNotDisableReadded(t *testing.T) {
 	tpl := &domain.Template{ID: 10, BaseURL: "https://api.openai.com", CredentialType: credential.TypeCodexOAuth}
 	origURL := "https://api.openai.com"
-	acct := &domain.Account{ID: 7, TemplateID: 10, Template: tpl, UpstreamKey: "sk", BaseURL: &origURL, LifecycleRevision: 1, IdentityRevision: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeCodexOAuth}}
+	acct := &domain.Account{ID: 7, TemplateID: 10, Template: tpl, UpstreamKey: "sk", BaseURL: &origURL, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeCodexOAuth}}
 	store := &holStore{
 		accounts: map[int64]*domain.Account{7: acct},
 		groups:   map[int64][]int64{7: {10}},
@@ -294,7 +301,7 @@ func TestRetryStaleFencedAfterReAdd_MustNotDisableReadded(t *testing.T) {
 func TestRetryStaleFencedWhenDeleted_MustNotDisableReaddedSameID(t *testing.T) {
 	tpl := &domain.Template{ID: 10, BaseURL: "https://api.openai.com", CredentialType: credential.TypeCodexOAuth}
 	origURL := "https://api.openai.com"
-	acct := &domain.Account{ID: 7, TemplateID: 10, Template: tpl, UpstreamKey: "sk", BaseURL: &origURL, LifecycleRevision: 1, IdentityRevision: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeCodexOAuth}}
+	acct := &domain.Account{ID: 7, TemplateID: 10, Template: tpl, UpstreamKey: "sk", BaseURL: &origURL, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, Ext: &domain.AccountExt{CredentialType: credential.TypeCodexOAuth}}
 	store := &holStore{accounts: map[int64]*domain.Account{7: acct}, groups: map[int64][]int64{7: {10}}}
 	staleFP, err := canonicalFingerprint(acct)
 	require.NoError(t, err)

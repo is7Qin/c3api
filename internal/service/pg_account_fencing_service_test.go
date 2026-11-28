@@ -152,7 +152,7 @@ func TestServiceRecoveryFencing(t *testing.T) {
 		MaxConcurrency: new(8),
 	})
 	// fail via CAS
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, 1, "rule", getFixedTime(), "boom"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, 1, acc.FailureEpoch, "rule", getFixedTime(), "boom"))
 	afterFail, _ := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NotNil(t, afterFail.FailedAt)
 	// recover via fenced endpoint（恢复唯一入口）
@@ -248,7 +248,7 @@ func TestServiceCombinedSingleIncrement(t *testing.T) {
 		UpstreamKey:    new("sk-old"),
 		MaxConcurrency: new(8),
 	})
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, 1, "rule", getFixedTime(), "boom"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, 1, acc.FailureEpoch, "rule", getFixedTime(), "boom"))
 	afterFail, _ := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.Equal(t, int64(2), afterFail.LifecycleRevision)
 	// Credential PUT on a failed account: increments exactly once (2->3) and

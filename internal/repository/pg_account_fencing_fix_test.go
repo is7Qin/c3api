@@ -80,7 +80,7 @@ func TestRecoverFencing(t *testing.T) {
 	tpl := seedPGTemplate(t, repos)
 	acc, _ := repos.Accounts.CreateAccount(ctx, &domain.Account{Name: "recover-fence", TemplateID: tpl.ID, UpstreamKey: "sk-x", MaxConcurrency: 8, Enabled: true})
 	// fail via CAS
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, 1, "rule", time.Now(), "boom"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, 1, acc.FailureEpoch, "rule", time.Now(), "boom"))
 	afterFail, _ := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NotNil(t, afterFail.FailedAt)
 	require.Equal(t, int64(2), afterFail.LifecycleRevision)
@@ -100,7 +100,7 @@ func TestFencedEnableNotClear(t *testing.T) {
 	ctx := context.Background()
 	tpl := seedPGTemplate(t, repos)
 	acc, _ := repos.Accounts.CreateAccount(ctx, &domain.Account{Name: "enable-fence", TemplateID: tpl.ID, UpstreamKey: "sk-x", MaxConcurrency: 8, Enabled: true})
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, 1, "sdk", time.Now(), "err"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, acc.ID, 1, acc.FailureEpoch, "sdk", time.Now(), "err"))
 	afterFail, _ := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.Equal(t, int64(2), afterFail.LifecycleRevision)
 	off := false

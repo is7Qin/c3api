@@ -20,6 +20,7 @@ var (
 		{Name: "last_used_at", Type: field.TypeTime, Nullable: true},
 		{Name: "failed_at", Type: field.TypeTime, Nullable: true},
 		{Name: "failure_source", Type: field.TypeString, Nullable: true},
+		{Name: "failure_epoch", Type: field.TypeInt64, Default: 1},
 		{Name: "enabled", Type: field.TypeBool, Default: true},
 		{Name: "lifecycle_revision", Type: field.TypeInt64, Default: 1},
 		{Name: "identity_revision", Type: field.TypeInt64, Default: 1},
@@ -40,7 +41,7 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "accounts_templates_accounts",
-				Columns:    []*schema.Column{AccountsColumns[19]},
+				Columns:    []*schema.Column{AccountsColumns[20]},
 				RefColumns: []*schema.Column{TemplatesColumns[0]},
 				OnDelete:   schema.NoAction,
 			},

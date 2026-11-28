@@ -95,7 +95,7 @@ func TestAccountDomainContractFieldSet(t *testing.T) {
 	// 没有窗口、没有锁态，也没有"读路径不计算所以含义依赖来历"的字段。
 	require.Equal(t, []string{
 		"BaseURL", "CacheDomain", "CreatedAt", "DeletedAt", "Enabled", "Ext",
-		"FailedAt", "FailureSource", "GroupIDs", "ID", "IdentityRevision", "LastError",
+		"FailedAt", "FailureEpoch", "FailureSource", "GroupIDs", "ID", "IdentityRevision", "LastError",
 		"LastUsedAt", "LifecycleRevision", "MaxConcurrency", "Name",
 		"Proxy", "ProxyID", "SupplierUserID",
 		"Template", "TemplateID", "UpdatedAt", "UpstreamCostMultiplierBp", "UpstreamKey",

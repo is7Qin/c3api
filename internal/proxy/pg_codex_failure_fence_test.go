@@ -181,6 +181,9 @@ func TestCodexFatalChainUsesFencedPathPG(t *testing.T) {
 	// 拒绝任何账号级动作（failed_at 因此永不落库）。CredentialFromExt 只投影 ext 的
 	// 列，K 在账号行上，故按同一次快照补齐——缺这一步，用例根本没走到围栏路径。
 	cred.IdentityRevision = before.IdentityRevision
+	// 同源补齐 E（与 K 同一次快照读）：缺它 HandleFailure 直接 ErrMissingExpectedRevision，
+	// 围栏路径根本没被走到——本用例的断言会变成"什么都没发生"的假红。
+	cred.FailureEpoch = before.FailureEpoch
 	_, err = adapter.GenerateImage(ctx, &cred, adapter.DirectEgress(), &domain.ImageGenParams{Model: "gpt-image-2", Prompt: "cat"})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "refresh 被拒绝")

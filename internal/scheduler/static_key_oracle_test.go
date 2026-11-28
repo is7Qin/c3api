@@ -52,17 +52,24 @@ func frozenPlanKey(acc domain.Account, tpl *domain.Template, gids []int64) (plan
 	}
 	pair.upstream = acc.UpstreamKey
 	k.maxConcurrency = acc.MaxConcurrency
-	k.enabled = acc.Enabled
+	if acc.Enabled {
+		k.flags = k.flags.with(planKeyEnabled)
+	}
 	k.cacheDomain = normalizeCacheDomain(acc.CacheDomain)
 	k.upstreamCostMultiplierBp = domain.MultBp(acc.UpstreamCostMultiplierBp)
 	k.identityRevision = acc.IdentityRevision
+	// E（failure_epoch）与 K 同构：oracle 也必须**独立陈述**这一维，否则"E 进键"
+	// 这件事在比对里会被静默抹平（两边都读同一个零值 ⇒ 断言退化成自证）。
+	k.failureEpoch = acc.FailureEpoch
 	k.supplierUserID = acc.SupplierUserID
 	// 出口规格摘要：编码由 pkg/egress 的 TestEgressSpecOf 单独冻结；这里只断言
 	// 构造函数与冻结推导同源。
 	k.proxyDigest = specOfDomain(acc.Proxy).Key()
 	// 可用性决策位：独立重述（不调用 routableFor——oracle 必须是**另一份**推导，
 	// 否则构造函数与 oracle 同源，比对就退化成自证）。
-	k.routable = acc.Enabled && (acc.ProxyID == nil || (acc.Proxy != nil && acc.Proxy.Enabled))
+	if acc.Enabled && (acc.ProxyID == nil || (acc.Proxy != nil && acc.Proxy.Enabled)) {
+		k.flags = k.flags.with(planKeyRoutable)
+	}
 	// provider 事实（U40）：按改前的三条分支冻结「进 factsDigest 的那六段」。
 	// 编码不在 oracle 里重写（那是把实现抄一遍）——KAT 钉字节，这里只钉**事实选择**：
 	// BPS 不吃 Codex installation/PAT，installation 只在 codex 通道成型（$S.installationID
@@ -82,7 +89,9 @@ func frozenPlanKey(acc domain.Account, tpl *domain.Template, gids []int64) (plan
 	}
 	if tpl != nil {
 		k.credentialType = tpl.CredentialType
-		k.stripImageTools = tpl.StripImageTools
+		if tpl.StripImageTools {
+			k.flags = k.flags.with(planKeyStripImageTools)
+		}
 		k.modelsDigest = digestStrings(tpl.Models)
 		k.formatModelsKey = digestFormatModels(tpl.FormatModels)
 		k.supportedFormats = digestFormats(tpl.SupportedFormats)

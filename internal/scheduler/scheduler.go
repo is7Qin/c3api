@@ -122,6 +122,10 @@ type leaseToken struct {
 	// identityRevision 本租借认领时该账号的身份代际 K。与 acc 同一次快照读、同时
 	// 冻结：请求侧此后拿到的凭据投影与事件都以此为**来源版本**（§3.3b-2）。
 	identityRevision int64
+	// failureEpoch 本租借认领时该账号的判决代际 E（spec 2026-11-28 §4.7），与 K
+	// **同批冻结**：事件的 E 必须与 K 同源，任何写面都不得现读——现读会让"同一事件的
+	// E"随到达时刻漂移，recover 的作废就围不住在途判决。
+	failureEpoch int64
 }
 
 // RuntimeInfo 账号运行时视图（管理端展示 + overview 聚合）。Status = 运行时
@@ -1140,6 +1144,7 @@ func (s *Scheduler) MarkResult(accountID int64, kind rule.Kind, resetAt *time.Ti
 		TemplateID:               av.acc.TemplateID,
 		GroupID:                  groupIDPtr(av.eventGID()),
 		ExpectedIdentityRevision: av.acc.IdentityRevision,
+		ExpectedFailureEpoch:     av.acc.FailureEpoch,
 		Kind:                     kind,
 		HTTPStatus:               hp,
 		Model:                    model,
@@ -1212,7 +1217,7 @@ func (s *Scheduler) failureEvent(accountID int64, kind rule.Kind, errMsg string)
 		s.fingerprintSkips.Add(1)
 		return rule.Event{AccountID: accountID, Kind: kind, ErrorMessage: errMsg}
 	}
-	return rule.Event{AccountID: accountID, TemplateID: av.acc.TemplateID, GroupID: groupIDPtr(av.eventGID()), Kind: kind, ErrorMessage: errMsg, CandidateFingerprint: fp, ExpectedIdentityRevision: av.acc.IdentityRevision}
+	return rule.Event{AccountID: accountID, TemplateID: av.acc.TemplateID, GroupID: groupIDPtr(av.eventGID()), Kind: kind, ErrorMessage: errMsg, CandidateFingerprint: fp, ExpectedIdentityRevision: av.acc.IdentityRevision, ExpectedFailureEpoch: av.acc.FailureEpoch}
 }
 
 // RuleKindOf 连接级/5xx 事件分流（单点 helper，分流外移到调用点——9 处

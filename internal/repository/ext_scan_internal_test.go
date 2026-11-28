@@ -120,20 +120,20 @@ func accountExtProjectionColumnNames(t *testing.T) []string {
 }
 
 // accountExtProjectionRow 按**清单声明顺序**把"列名 → 值"摊平成一行，并在末尾
-// 追加父行 identity_revision。这行的列序就是调用方承诺的 SQL 列序。
-func accountExtProjectionRow(t *testing.T, values map[string]any, identityRevision int64) *singleRowScanner {
+// 追加父行 identity_revision 与 failure_epoch。这行的列序就是调用方承诺的 SQL 列序。
+func accountExtProjectionRow(t *testing.T, values map[string]any, identityRevision, failureEpoch int64) *singleRowScanner {
 	t.Helper()
 	columns := accountExtProjectionColumnNames(t)
-	row := make([]any, 0, len(columns)+1)
+	row := make([]any, 0, len(columns)+2)
 	for _, column := range columns {
 		value, ok := values[column]
 		require.Truef(t, ok, "投影列 %q 没有测试值（清单新增了列，用例需同步）", column)
 		row = append(row, value)
 	}
-	row = append(row, identityRevision)
-	cols := make([]string, 0, len(columns)+1)
+	row = append(row, identityRevision, failureEpoch)
+	cols := make([]string, 0, len(columns)+2)
 	cols = append(cols, columns...)
-	cols = append(cols, "identity_revision")
+	cols = append(cols, "identity_revision", "failure_epoch")
 	return &singleRowScanner{cols: cols, row: row}
 }
 
@@ -151,7 +151,7 @@ func accountExtScanFixture(t *testing.T, identity any) *singleRowScanner {
 		"codex_pat_key":             sql.NullString{},
 		"codex_email":               sql.NullString{},
 		"codex_account_id":          sql.NullString{},
-	}, 29)
+	}, 29, 7)
 }
 
 // TestScanAccountExtRevisionJSONNullIsNil codex_identity 是 jsonb：**SQL NULL**
@@ -181,6 +181,7 @@ func TestScanAccountExtRevisionJSONNullIsNil(t *testing.T) {
 				&entsql.Rows{ColumnScanner: accountExtScanFixture(t, tc.identity)})
 			require.NoError(t, err)
 			require.Equal(t, int64(29), row.identityRevision, "父行 K 紧随投影列")
+			require.Equal(t, int64(7), row.failureEpoch, "父行 E 紧随父行 K（事件以 (K, E) 围栏）")
 			require.Equal(t, int64(7), row.ext.AccountID)
 			require.Equal(t, credential.TypeCodexOAuth, row.extCredentialType, "ext 行类型原值随行带出")
 			if tc.wantNil {
@@ -237,7 +238,7 @@ func TestAccountExtProjectionOrderMatchesScanner(t *testing.T) {
 		"codex_pat_key":             sql.NullString{String: "pat-sentinel", Valid: true},
 		"codex_email":               sql.NullString{String: "email-sentinel", Valid: true},
 		"codex_account_id":          sql.NullString{String: "account-sentinel", Valid: true},
-	}, 29)
+	}, 29, 7)
 	row, err := scanAccountExtRevision(&entsql.Rows{ColumnScanner: rows})
 	require.NoError(t, err)
 	ext := row.ext

@@ -24,7 +24,7 @@ func (f *failCASStoreErr) SetAccountFailed(_ context.Context, _ int64, _ time.Ti
 func (f *failCASStoreErr) GetAccount(_ context.Context, _ int64) (*domain.Account, error) {
 	return nil, f.err
 }
-func (f *failCASStoreErr) FailAccountCAS(_ context.Context, _ int64, _ int64, _ string, _ time.Time, _ string) error {
+func (f *failCASStoreErr) FailAccountCAS(_ context.Context, _ int64, _ int64, _ int64, _ string, _ time.Time, _ string) error {
 	return nil
 }
 

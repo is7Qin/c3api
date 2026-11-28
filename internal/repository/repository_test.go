@@ -204,11 +204,11 @@ func accountRow() *pgxmock.Rows {
 	// （"unexpected type <nil>"）。
 	return pgxmock.NewRows([]string{"id", "name", "template_id", "base_url", "upstream_key",
 		"max_concurrency", "last_error", "last_used_at", "failed_at", "failure_source",
-		"enabled", "lifecycle_revision", "identity_revision", "upstream_cost_multiplier_bp", "cache_domain",
+		"failure_epoch", "enabled", "lifecycle_revision", "identity_revision", "upstream_cost_multiplier_bp", "cache_domain",
 		"updated_at", "deleted_at", "created_at"}).
 		AddRow(int64(2), "acc1", int64(1), sql.NullString{}, "sk-x",
 			int64(4), sql.NullString{}, sql.NullTime{}, sql.NullTime{}, sql.NullString{},
-			true, int64(1), int64(1), int64(10000), sql.NullString{},
+			int64(1), true, int64(1), int64(1), int64(10000), sql.NullString{},
 			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), sql.NullTime{}, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 }
 
@@ -299,7 +299,8 @@ func TestAccountAndGroup(t *testing.T) {
 	tr.pool.ExpectQuery(q(`FROM "templates" WHERE`)).WithArgs(int64(1)).WillReturnRows(templateRow())
 	tr.pool.ExpectQuery(q(`INSERT INTO "accounts"`)).
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-			pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+			pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+			pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(2)))
 	tr.pool.ExpectCommit()
 
@@ -352,13 +353,13 @@ func TestAccountAndGroup(t *testing.T) {
 		WithArgs(int64(1)).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "template_id", "credential_type", "strip_image_tools"}))
 	// 账号侧 ext 不 eager-load（FK=account_id 的 IN 参数数受账号规模驱动——
-	// >65,535 触顶）→ 全表扫描 + 父行 K 的**同一次**读 + 内存 join（零参数，与成员
-	// 关系扫描同构）；api_key 账号无 ext 行 → 空结果 → Ext 保持 nil（语义与真实
+	// >65,535 触顶）→ 全表扫描 + 父行 (K, E) 的**同一次**读 + 内存 join（零参数，与
+	// 成员关系扫描同构）；api_key 账号无 ext 行 → 空结果 → Ext 保持 nil（语义与真实
 	// 导入路径一致）
 	tr.pool.ExpectQuery(q(`FROM account_exts e JOIN accounts a`)).
 		WillReturnRows(pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
 			"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-			"codex_pat_key", "codex_email", "codex_account_id", "identity_revision"}))
+			"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch"}))
 	// 出口代理全表扫描（spec-proxy-pool §4.1：`Account.ProxyID` → `Account.Proxy`
 	// 展开）。代理是小表，零参数全扫描；空结果 ⇒ 全部直连（Proxy 留 nil）。
 	tr.pool.ExpectQuery(q(`FROM "proxies"`)).
@@ -402,15 +403,15 @@ func TestAccountAndGroup(t *testing.T) {
 	tr.expectDone(t)
 }
 
-// accountExtRowFixture ext 投影行（列序 = accountExtProjectionColumns + 父行 K）。
-// revision 刻意与 accounts 行的 identity_revision 取不同值：快照里"凭据 + K"必须
-// 成对来自同一条语句。
-func accountExtRowFixture(accountID, revision int64) *pgxmock.Rows {
+// accountExtRowFixture ext 投影行（列序 = accountExtProjectionColumns + 父行 K + 父行 E）。
+// revision / epoch 刻意与 accounts 行的 identity_revision / failure_epoch 取不同值：
+// 快照里"凭据 + (K, E)"必须成对来自同一条语句。
+func accountExtRowFixture(accountID, revision, epoch int64) *pgxmock.Rows {
 	return pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
 		"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-		"codex_pat_key", "codex_email", "codex_account_id", "identity_revision"}).
+		"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch"}).
 		AddRow(accountID, "codex-oauth", []byte(`{"installation_id":"inst-1"}`),
-			"at-1", "rt-1", sql.NullTime{}, sql.NullString{}, sql.NullString{}, "codex-up-1", revision)
+			"at-1", "rt-1", sql.NullTime{}, sql.NullString{}, sql.NullString{}, "codex-up-1", revision, epoch)
 }
 
 // TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision 快照装载的凭据内容与 K
@@ -428,7 +429,7 @@ func TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision(t *testing.T) {
 	tr.pool.ExpectQuery(q(`FROM "template_exts"`)).WithArgs(int64(1)).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "template_id", "credential_type", "strip_image_tools"}))
 	tr.pool.ExpectQuery(q(`FROM account_exts e JOIN accounts a`)).
-		WillReturnRows(accountExtRowFixture(2, 9)) // 与 accounts 行的 K 不同 ⇒ 只有成对读才取到 9
+		WillReturnRows(accountExtRowFixture(2, 9, 11)) // 与 accounts 行的 K/E 不同 ⇒ 只有成对读才取到 9/11
 	tr.pool.ExpectQuery(q(`FROM "proxies"`)).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "scheme", "host", "port",
 			"username", "password", "enabled", "remark", "last_probe_at", "last_probe_ok",
@@ -447,6 +448,8 @@ func TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision(t *testing.T) {
 	require.Equal(t, "rt-1", *got[0].Ext.CodexOAuthRefreshToken, "凭据内容来自 ext 投影")
 	require.Equal(t, int64(9), got[0].IdentityRevision,
 		"K 必须与凭据内容同一次读出（分两次读会拿到 accounts 行的 1 = 旧内容+新 K 的反向错配）")
+	require.Equal(t, int64(11), got[0].FailureEpoch,
+		"E 与 K 同一处成对赋值：事件以 (K, E) 围栏，读出旧 E 会让 recover 作废的判决继续生效")
 	tr.expectDone(t)
 }
 

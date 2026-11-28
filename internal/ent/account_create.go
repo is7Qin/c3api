@@ -127,6 +127,20 @@ func (_c *AccountCreate) SetNillableFailureSource(v *string) *AccountCreate {
 	return _c
 }
 
+// SetFailureEpoch sets the "failure_epoch" field.
+func (_c *AccountCreate) SetFailureEpoch(v int64) *AccountCreate {
+	_c.mutation.SetFailureEpoch(v)
+	return _c
+}
+
+// SetNillableFailureEpoch sets the "failure_epoch" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableFailureEpoch(v *int64) *AccountCreate {
+	if v != nil {
+		_c.SetFailureEpoch(*v)
+	}
+	return _c
+}
+
 // SetEnabled sets the "enabled" field.
 func (_c *AccountCreate) SetEnabled(v bool) *AccountCreate {
 	_c.mutation.SetEnabled(v)
@@ -347,6 +361,10 @@ func (_c *AccountCreate) defaults() {
 		v := account.DefaultMaxConcurrency
 		_c.mutation.SetMaxConcurrency(v)
 	}
+	if _, ok := _c.mutation.FailureEpoch(); !ok {
+		v := account.DefaultFailureEpoch
+		_c.mutation.SetFailureEpoch(v)
+	}
 	if _, ok := _c.mutation.Enabled(); !ok {
 		v := account.DefaultEnabled
 		_c.mutation.SetEnabled(v)
@@ -386,6 +404,9 @@ func (_c *AccountCreate) check() error {
 	}
 	if _, ok := _c.mutation.MaxConcurrency(); !ok {
 		return &ValidationError{Name: "max_concurrency", err: errors.New(`ent: missing required field "Account.max_concurrency"`)}
+	}
+	if _, ok := _c.mutation.FailureEpoch(); !ok {
+		return &ValidationError{Name: "failure_epoch", err: errors.New(`ent: missing required field "Account.failure_epoch"`)}
 	}
 	if _, ok := _c.mutation.Enabled(); !ok {
 		return &ValidationError{Name: "enabled", err: errors.New(`ent: missing required field "Account.enabled"`)}
@@ -472,6 +493,10 @@ func (_c *AccountCreate) createSpec() (*Account, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.FailureSource(); ok {
 		_spec.SetField(account.FieldFailureSource, field.TypeString, value)
 		_node.FailureSource = &value
+	}
+	if value, ok := _c.mutation.FailureEpoch(); ok {
+		_spec.SetField(account.FieldFailureEpoch, field.TypeInt64, value)
+		_node.FailureEpoch = value
 	}
 	if value, ok := _c.mutation.Enabled(); ok {
 		_spec.SetField(account.FieldEnabled, field.TypeBool, value)
@@ -755,6 +780,24 @@ func (u *AccountUpsert) UpdateFailureSource() *AccountUpsert {
 // ClearFailureSource clears the value of the "failure_source" field.
 func (u *AccountUpsert) ClearFailureSource() *AccountUpsert {
 	u.SetNull(account.FieldFailureSource)
+	return u
+}
+
+// SetFailureEpoch sets the "failure_epoch" field.
+func (u *AccountUpsert) SetFailureEpoch(v int64) *AccountUpsert {
+	u.Set(account.FieldFailureEpoch, v)
+	return u
+}
+
+// UpdateFailureEpoch sets the "failure_epoch" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateFailureEpoch() *AccountUpsert {
+	u.SetExcluded(account.FieldFailureEpoch)
+	return u
+}
+
+// AddFailureEpoch adds v to the "failure_epoch" field.
+func (u *AccountUpsert) AddFailureEpoch(v int64) *AccountUpsert {
+	u.Add(account.FieldFailureEpoch, v)
 	return u
 }
 
@@ -1145,6 +1188,27 @@ func (u *AccountUpsertOne) UpdateFailureSource() *AccountUpsertOne {
 func (u *AccountUpsertOne) ClearFailureSource() *AccountUpsertOne {
 	return u.Update(func(s *AccountUpsert) {
 		s.ClearFailureSource()
+	})
+}
+
+// SetFailureEpoch sets the "failure_epoch" field.
+func (u *AccountUpsertOne) SetFailureEpoch(v int64) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetFailureEpoch(v)
+	})
+}
+
+// AddFailureEpoch adds v to the "failure_epoch" field.
+func (u *AccountUpsertOne) AddFailureEpoch(v int64) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.AddFailureEpoch(v)
+	})
+}
+
+// UpdateFailureEpoch sets the "failure_epoch" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateFailureEpoch() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateFailureEpoch()
 	})
 }
 
@@ -1730,6 +1794,27 @@ func (u *AccountUpsertBulk) UpdateFailureSource() *AccountUpsertBulk {
 func (u *AccountUpsertBulk) ClearFailureSource() *AccountUpsertBulk {
 	return u.Update(func(s *AccountUpsert) {
 		s.ClearFailureSource()
+	})
+}
+
+// SetFailureEpoch sets the "failure_epoch" field.
+func (u *AccountUpsertBulk) SetFailureEpoch(v int64) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetFailureEpoch(v)
+	})
+}
+
+// AddFailureEpoch adds v to the "failure_epoch" field.
+func (u *AccountUpsertBulk) AddFailureEpoch(v int64) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.AddFailureEpoch(v)
+	})
+}
+
+// UpdateFailureEpoch sets the "failure_epoch" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateFailureEpoch() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateFailureEpoch()
 	})
 }
 

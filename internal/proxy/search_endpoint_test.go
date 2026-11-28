@@ -184,7 +184,7 @@ func newTestSearchProxy(t *testing.T, accts []searchTestAcct, upstream string, b
 		}
 		accs[10] = append(accs[10], &domain.Account{
 			ID: a.id, TemplateID: tpl.ID, Template: tpl, UpstreamKey: a.key,
-			Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 4, Ext: a.ext,
+			Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4, Ext: a.ext,
 		})
 	}
 	rec := usage.New(usage.UsageConfig{

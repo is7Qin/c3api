@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
-	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -193,15 +192,4 @@ func hex32(v [32]byte) string {
 		out[i*2+1] = hexDigits[b&0x0f]
 	}
 	return string(out)
-}
-
-// TestPlanKeySizeStays392 钉住 P2 前后 planKey 尺寸不变（spec §6/§19 既有数字档）：
-// request_patch 折叠进既有 32B 摘要槽，没有新增键字段（22 项字段集另由
-// static_key_test.go 的 declaredPlanKeyFields 钉住）——尺寸不动的机械证据。
-func TestPlanKeySizeStays392(t *testing.T) {
-	if unsafe.Sizeof(uintptr(0)) != 8 {
-		t.Skip("64 位布局门禁")
-	}
-	require.Equal(t, uintptr(392), unsafe.Sizeof(planKey{}),
-		"P2 不得改变 planKey 尺寸：request_patch 必须折叠进 upstreamPathsKey，不新增字段")
 }

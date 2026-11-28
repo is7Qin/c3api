@@ -14,9 +14,15 @@ import (
 )
 
 type failureRetryTask struct {
-	accountID        int64
-	fingerprint      string
+	accountID   int64
+	fingerprint string
+	// identityRevision / failureEpoch 是这条判决**产生时刻**冻结的 (K, E)：重试执行
+	// 会重读账号行（handleRetryOnce），现读拿到的是"当下"的代际，而判决属于产生
+	// 时刻的判决环境——现读会让围栏随时间漂移，等于没有围栏。E 必须与 K **同批**
+	// 冻结：漏冻结会让 FailAccountCAS 收到 expectedEpoch=0 ⇒ E guard 恒假 ⇒ 该失效的
+	// 账号永远失效不了（漏判，比误判更危险）。
 	identityRevision int64
+	failureEpoch     int64
 	reason           string
 	deps             FailureDeps
 	attempts         int
@@ -72,11 +78,11 @@ func (w *FailureRetryWorker) ensure() {
 }
 
 // enqueueFailureRetry 把瞬时失败入队到进程唯一重试实例（HandleFailure 调用）。
-func enqueueFailureRetry(deps FailureDeps, accountID int64, fp string, identityRev int64, reason string) {
-	defaultRetryWorker.enqueue(deps, accountID, fp, identityRev, reason)
+func enqueueFailureRetry(deps FailureDeps, accountID int64, fp string, identityRev, failureEpoch int64, reason string) {
+	defaultRetryWorker.enqueue(deps, accountID, fp, identityRev, failureEpoch, reason)
 }
 
-func (w *FailureRetryWorker) enqueue(deps FailureDeps, accountID int64, fp string, identityRev int64, reason string) {
+func (w *FailureRetryWorker) enqueue(deps FailureDeps, accountID int64, fp string, identityRev, failureEpoch int64, reason string) {
 	w.mu.Lock()
 	if w.shutdown {
 		w.mu.Unlock()
@@ -102,7 +108,7 @@ func (w *FailureRetryWorker) enqueue(deps FailureDeps, accountID int64, fp strin
 	if q == nil {
 		return
 	}
-	task := failureRetryTask{accountID: accountID, fingerprint: fp, identityRevision: identityRev, reason: reason, deps: deps, attempts: 0}
+	task := failureRetryTask{accountID: accountID, fingerprint: fp, identityRevision: identityRev, failureEpoch: failureEpoch, reason: reason, deps: deps, attempts: 0}
 	select {
 	case q <- task:
 	default:
@@ -241,14 +247,15 @@ func handleRetryOnce(ctx context.Context, task failureRetryTask) bool {
 		}
 		return false
 	}
-	// 围栏维度是 K（身份代际）：失效判决只在"身份未被授权变更"时仍有效。
+	// 围栏维度是 K（身份代际）：失效判决只在"身份未被授权变更"时仍有效。这里只是
+	// 早退优化——E 维度的权威判据在 FailAccountCAS 的 guard 里，且必须用**冻结**值。
 	if acct.IdentityRevision != task.identityRevision {
 		if acct.IdentityRevision > task.identityRevision && task.deps.Latch != nil {
 			task.deps.Latch.Clear(task.accountID)
 		}
 		return false
 	}
-	err = cs.FailAccountCAS(ctx, task.accountID, task.identityRevision, domain.FailureSourceSDK, time.Now(), task.reason)
+	err = cs.FailAccountCAS(ctx, task.accountID, task.identityRevision, task.failureEpoch, domain.FailureSourceSDK, time.Now(), task.reason)
 	if err == nil {
 		// 内存摘除与持久化同序：主链（HandleFailure）把 FailAccount 移到 CAS 成功
 		// 之后，瞬时失败的重试就必须在这里补这一次——否则重试成功只落了库，快照
