@@ -202,17 +202,20 @@ func (r *runner) up(ctx context.Context, opts UpOptions) (Result, error) {
 			return err
 		}
 		res.From = headOf(applied)
-		// 账本空 + 已有 schema ⇒ 拒绝并指向 adopt（spec §2.8：自动收养会把一次
-		// 误操作变成一次**静默**误操作）。这里不判断「像不像 baseline」——那是
-		// adopt 的逐对象比对职责。
+		// 账本空 + 已有 schema ⇒ 拒绝（spec §2.8：自动收养会把一次误操作变成一次
+		// **静默**误操作）。这里不判断「像不像 baseline」——那是 adopt 的逐对象比对
+		// 职责，而这条错误信息**无法**替它下结论。
 		if res.From == 0 {
 			existing, err := existingBusinessObjects(ctx, r.db)
 			if err != nil {
 				return err
 			}
 			if existing > 0 {
-				return fmt.Errorf("migrate: database already has %d business relations but %s is empty; run -migrate adopt instead of up",
-					existing, catalog.ControlTable)
+				return fmt.Errorf("migrate: %s is empty but the database already has %d business relations. "+
+					"This binary cannot tell which schema shape that is: -migrate adopt -snapshot <v> applies only "+
+					"if the database matches that snapshot object by object. If you just ran -migrate down, the shape "+
+					"already matches no snapshot and adopt will fail; reconcile the ledger by hand from the catalog diff",
+					catalog.ControlTable, existing)
 			}
 		}
 		if !opts.AllowContract {
@@ -348,6 +351,13 @@ func (r *runner) down(ctx context.Context, opts DownOptions) (DownResult, error)
 		}
 		res.Rolled = append(res.Rolled, row)
 		res.SQL = append(res.SQL, m.DownSQL)
+		// 回滚后的水位：同一把锁内刚读到的账本（applied 已按版本降序排好，row 是
+		// 首元素）减去刚删掉的那一行。不重查库——中间没有窗口，重查只会引入一次
+		// 可能失败的往返。
+		res.Head = 0
+		if len(applied) > 1 {
+			res.Head = applied[1].Version
+		}
 		return nil
 	})
 	if err != nil {

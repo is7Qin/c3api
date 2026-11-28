@@ -485,9 +485,55 @@ func TestUpRefusesExistingSchemaWithoutLedger(t *testing.T) {
 
 	_, err = Up(ctx, db, UpOptions{})
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "run -migrate adopt")
-	require.Contains(t, err.Error(), "1 business relations")
+	msg := err.Error()
+	require.Contains(t, msg, "1 business relations")
+	// (1) 陈述「本二进制判断不了形状」，而不是替 adopt 下结论。
+	require.Contains(t, msg, "cannot tell which schema shape", "文案必须承认自己判断不了库形状")
+	// (2) adopt 必须以条件句出现（只在逐对象相符时可用）。
+	require.Contains(t, msg, "-migrate adopt -snapshot <v>")
+	require.Contains(t, msg, "object by object")
+	require.NotContains(t, msg, "instead of up", "不得再把 adopt 陈述成 up 的替代动作")
+	// (3) 必须点名回滚这一最常见成因。
+	require.Contains(t, msg, "-migrate down")
+	require.Contains(t, msg, "by hand")
 	require.True(t, relationExists(t, db, "legacy_payments"), "a refused up must not touch the schema")
+}
+
+// TestDownReportsWatermarkBelowRequiredVersion 钉住 N1 的第二半：回滚把库降到
+// RequiredVersion 之下时，DownResult 必须让调用方**无需重查库**就知道本二进制
+// 随后会 readonly（进程活着、业务写面全拒）。
+//
+// 判据与 Decide 同向：这里用 Decide(Verdict{DBHead: res.Head}) 交叉验证，而不是把
+// `head < RequiredVersion` 再抄一遍——两处判据一旦分叉（提水位时漏改一处），本用例
+// 会红在交叉验证上，而不是继续打印一句错的安慰话。
+func TestDownReportsWatermarkBelowRequiredVersion(t *testing.T) {
+	ctx := context.Background()
+	db := newEmptyDB(t)
+
+	// 造一个 head = RequiredVersion 的迁移集：回滚一步正好跌破水位。
+	fsys := fstest.MapFS{}
+	for v := int64(1); v <= RequiredVersion; v++ {
+		fsys[fmt.Sprintf("migrations/%04d_probe.up.sql", v)] = &fstest.MapFile{Data: []byte(
+			fmt.Sprintf("CREATE TABLE public.probe_%04d (id bigint PRIMARY KEY);\n", v))}
+		fsys[fmt.Sprintf("migrations/%04d_probe.down.sql", v)] = &fstest.MapFile{Data: []byte(
+			fmt.Sprintf("-- ROLLBACK DROPS: probe_%04d\nDROP TABLE IF EXISTS public.probe_%04d;\n", v, v))}
+	}
+	r := newRunner(db, fsys, LockOptions{})
+	_, err := r.up(ctx, UpOptions{})
+	require.NoError(t, err)
+
+	res, err := r.down(ctx, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Equal(t, RequiredVersion-1, res.Head, "回滚一步后水位降一")
+	require.True(t, res.NeedsReadonlyWarning(),
+		"head %d < required %d ⇒ 本二进制随后会 readonly，必须当场告知", res.Head, RequiredVersion)
+	require.Contains(t, res.ReadonlyReason(), fmt.Sprintf("head %d", res.Head))
+	require.Contains(t, res.ReadonlyReason(), fmt.Sprintf("required version %d", RequiredVersion))
+
+	// 交叉验证：同一枚水位喂给启动门必须得到 readonly。
+	d := Decide(Verdict{DBHead: res.Head, BinaryHead: RequiredVersion})
+	require.Equal(t, ModeReadonly, d.Mode,
+		"DownResult 的 readonly 提示必须与启动门判定同向（两处判据不得分叉）")
 }
 
 // T8：两条连接验证 try-lock 语义（A 真 / B 假且错误带 classid/objid/等待时长）。
@@ -583,11 +629,17 @@ func TestDownIsSingleStep(t *testing.T) {
 	require.Equal(t, 1, openCount(t, db, catalog.ControlTable))
 
 	// 再来一次回滚掉 0001；账本空了之后的 down 是 no-op，不是错误。
-	_, err = r.down(ctx, DownOptions{AllowDestructive: true})
+	require.Equal(t, int64(1), res.Head,
+		"DownResult.Head 必须是回滚后剩下的最高版本（调用方靠它判断 readonly）")
+
+	// 再来一次回滚掉 0001；账本空了之后的 down 是 no-op，不是错误。
+	second, err := r.down(ctx, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
+	require.Equal(t, int64(0), second.Head, "账本已空 ⇒ 水位 0")
 	require.False(t, relationExists(t, db, "probe_one"))
-	_, err = r.down(ctx, DownOptions{AllowDestructive: true})
+	noop, err := r.down(ctx, DownOptions{AllowDestructive: true})
 	require.NoError(t, err, "an empty ledger is a no-op, not an error")
+	require.Equal(t, int64(0), noop.Head, "no-op 的水位仍是当前（空）账本")
 	require.Equal(t, 0, openCount(t, db, catalog.ControlTable))
 }
 
@@ -705,7 +757,9 @@ func TestUpRefusesPartitionParentWithoutLedger(t *testing.T) {
 
 	_, err := Up(ctx, db, UpOptions{})
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "-migrate adopt")
+	// 分区父表同样**只**陈述事实：adopt 是条件句，不是 up 的替代动作（见上一条用例）。
+	require.Contains(t, err.Error(), "cannot tell which schema shape")
+	require.Contains(t, err.Error(), "-migrate adopt -snapshot <v>")
 	require.Contains(t, err.Error(), "1 business relations", "a partition parent must be counted as an existing business relation")
 	require.True(t, relationExists(t, db, "probe_parent"), "the refusal must happen before 0001 touches the schema")
 	require.False(t, relationExists(t, db, catalog.ControlTable), "a refused up must not write the ledger table")
