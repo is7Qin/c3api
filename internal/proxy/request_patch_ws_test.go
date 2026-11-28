@@ -576,8 +576,8 @@ func TestRequestPatchWSFailoverRecomputesAPIKey(t *testing.T) {
 	up := newPatchWSUpstream(t, hooks)
 	tpl := wsPatchTpl(t, up.URL, `{"headers":{"X-Vendor-Key":"{api_key}","Authorization":"Bearer {api_key}"}}`)
 	accs := map[int64][]*domain.Account{10: {
-		{ID: 1, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-first", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 8},
-		{ID: 2, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-second", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 8},
+		{ID: 1, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-first", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 8},
+		{ID: 2, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-second", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 8},
 	}}
 	p := newPatchProxy(t, tpl, accs, nil, &captureLogStore{}, "", nil)
 	gw := httptest.NewServer(http.HandlerFunc(p.HandleResponsesWS))

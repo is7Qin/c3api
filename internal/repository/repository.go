@@ -465,8 +465,8 @@ func (r *Repository) FindMissingOwnedAccountID(ctx context.Context, ids []int64)
 	return r.Accounts.FindMissingOwnedAccountID(ctx, ids)
 }
 
-func (r *Repository) FailAccountCAS(ctx context.Context, id int64, expectedRevision int64, source string, failedAt time.Time, reason string) error {
-	return r.Accounts.FailAccountCAS(ctx, id, expectedRevision, source, failedAt, reason)
+func (r *Repository) FailAccountCAS(ctx context.Context, id int64, expectedRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error {
+	return r.Accounts.FailAccountCAS(ctx, id, expectedRevision, expectedFailureEpoch, source, failedAt, reason)
 }
 
 func (r *Repository) RecoverAccountCAS(ctx context.Context, id int64, expectedRevision int64) error {

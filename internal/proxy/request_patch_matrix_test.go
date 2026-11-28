@@ -129,7 +129,7 @@ func newPatchProxy(t *testing.T, tpl *domain.Template, accs map[int64][]*domain.
 	if accs == nil {
 		accs = map[int64][]*domain.Account{10: {{
 			ID: 1, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-upstream",
-			Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 8,
+			Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 8,
 		}}}
 	}
 	cfg := Config{

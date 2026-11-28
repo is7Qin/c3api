@@ -194,6 +194,27 @@ func (_u *AccountUpdate) ClearFailureSource() *AccountUpdate {
 	return _u
 }
 
+// SetFailureEpoch sets the "failure_epoch" field.
+func (_u *AccountUpdate) SetFailureEpoch(v int64) *AccountUpdate {
+	_u.mutation.ResetFailureEpoch()
+	_u.mutation.SetFailureEpoch(v)
+	return _u
+}
+
+// SetNillableFailureEpoch sets the "failure_epoch" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableFailureEpoch(v *int64) *AccountUpdate {
+	if v != nil {
+		_u.SetFailureEpoch(*v)
+	}
+	return _u
+}
+
+// AddFailureEpoch adds value to the "failure_epoch" field.
+func (_u *AccountUpdate) AddFailureEpoch(v int64) *AccountUpdate {
+	_u.mutation.AddFailureEpoch(v)
+	return _u
+}
+
 // SetEnabled sets the "enabled" field.
 func (_u *AccountUpdate) SetEnabled(v bool) *AccountUpdate {
 	_u.mutation.SetEnabled(v)
@@ -571,6 +592,12 @@ func (_u *AccountUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.FailureSourceCleared() {
 		_spec.ClearField(account.FieldFailureSource, field.TypeString)
 	}
+	if value, ok := _u.mutation.FailureEpoch(); ok {
+		_spec.SetField(account.FieldFailureEpoch, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedFailureEpoch(); ok {
+		_spec.AddField(account.FieldFailureEpoch, field.TypeInt64, value)
+	}
 	if value, ok := _u.mutation.Enabled(); ok {
 		_spec.SetField(account.FieldEnabled, field.TypeBool, value)
 	}
@@ -927,6 +954,27 @@ func (_u *AccountUpdateOne) SetNillableFailureSource(v *string) *AccountUpdateOn
 // ClearFailureSource clears the value of the "failure_source" field.
 func (_u *AccountUpdateOne) ClearFailureSource() *AccountUpdateOne {
 	_u.mutation.ClearFailureSource()
+	return _u
+}
+
+// SetFailureEpoch sets the "failure_epoch" field.
+func (_u *AccountUpdateOne) SetFailureEpoch(v int64) *AccountUpdateOne {
+	_u.mutation.ResetFailureEpoch()
+	_u.mutation.SetFailureEpoch(v)
+	return _u
+}
+
+// SetNillableFailureEpoch sets the "failure_epoch" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableFailureEpoch(v *int64) *AccountUpdateOne {
+	if v != nil {
+		_u.SetFailureEpoch(*v)
+	}
+	return _u
+}
+
+// AddFailureEpoch adds value to the "failure_epoch" field.
+func (_u *AccountUpdateOne) AddFailureEpoch(v int64) *AccountUpdateOne {
+	_u.mutation.AddFailureEpoch(v)
 	return _u
 }
 
@@ -1336,6 +1384,12 @@ func (_u *AccountUpdateOne) sqlSave(ctx context.Context) (_node *Account, err er
 	}
 	if _u.mutation.FailureSourceCleared() {
 		_spec.ClearField(account.FieldFailureSource, field.TypeString)
+	}
+	if value, ok := _u.mutation.FailureEpoch(); ok {
+		_spec.SetField(account.FieldFailureEpoch, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedFailureEpoch(); ok {
+		_spec.AddField(account.FieldFailureEpoch, field.TypeInt64, value)
 	}
 	if value, ok := _u.mutation.Enabled(); ok {
 		_spec.SetField(account.FieldEnabled, field.TypeBool, value)

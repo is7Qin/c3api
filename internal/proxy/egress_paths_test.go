@@ -143,7 +143,7 @@ func newEgressPathProxy(t *testing.T, upstream string, formats []domain.RequestF
 	}
 	acc := &domain.Account{
 		ID: 1, TemplateID: 1, Template: tpl, UpstreamKey: "sk-upstream",
-		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 4,
+		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4,
 	}
 	pool := egress.NewPool(&http.Client{Transport: http.DefaultTransport})
 	if bound {

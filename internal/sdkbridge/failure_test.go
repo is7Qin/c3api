@@ -85,10 +85,13 @@ func newDeps(store *fakeStore, failer *fakeFailer) FailureDeps {
 	return FailureDeps{Store: store, Failer: failer}
 }
 
-// failEvent 构造一次凭据版本事件。**来源 K 必须由用例显式给出**——这正是修复
+// failEvent 构造一次凭据版本事件。**来源 K/E 必须由用例显式给出**——这正是修复
 // 的形状：来源版本不再是"调用时再读一次当前账号"补出来的。
+//
+// E 固定取 1：这些用例关心的是 K 维的围栏与链路顺序，E 只需"合法且等于库里初值"
+// 就能让 E guard 放行；需要 E 维行为的用例（E 已被推进 / E 缺失）各自显式构造。
 func failEvent(accountID, sourceRevision int64, cause error) CredentialFailure {
-	return CredentialFailure{AccountID: accountID, SourceRevision: sourceRevision, Cause: cause}
+	return CredentialFailure{AccountID: accountID, SourceRevision: sourceRevision, SourceFailureEpoch: 1, Cause: cause}
 }
 
 type bpsCASFailureStore struct {
@@ -105,7 +108,7 @@ func (s *bpsCASFailureStore) GetAccount(context.Context, int64) (*domain.Account
 func (s *bpsCASFailureStore) GetAccountWithTemplate(context.Context, int64) (*domain.Account, error) {
 	return s.full, nil
 }
-func (s *bpsCASFailureStore) FailAccountCAS(context.Context, int64, int64, string, time.Time, string) error {
+func (s *bpsCASFailureStore) FailAccountCAS(context.Context, int64, int64, int64, string, time.Time, string) error {
 	s.cas++
 	return nil
 }
@@ -128,7 +131,7 @@ func TestHandleFailureBPSLoadsProfileBeforeCandidateFence(t *testing.T) {
 		},
 	}
 	store, failer := &bpsCASFailureStore{full: full}, &bpsCASFailureFailer{}
-	err := HandleFailure(context.Background(), FailureDeps{Store: store, Failer: failer, Latch: newRetryFakeLatch()}, CredentialFailure{AccountID: 7, SourceRevision: 3, Cause: errors.New("bps auth fatal")})
+	err := HandleFailure(context.Background(), FailureDeps{Store: store, Failer: failer, Latch: newRetryFakeLatch()}, CredentialFailure{AccountID: 7, SourceRevision: 3, SourceFailureEpoch: 1, Cause: errors.New("bps auth fatal")})
 	require.NoError(t, err)
 	require.Equal(t, 1, store.cas)
 	require.Equal(t, 1, failer.calls)

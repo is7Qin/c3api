@@ -58,7 +58,7 @@ func (f *fakeCASStore2) GetAccount(_ context.Context, id int64) (*domain.Account
 	}
 	return a, nil
 }
-func (f *fakeCASStore2) FailAccountCAS(_ context.Context, id int64, expected int64, source string, _ time.Time, _ string) error {
+func (f *fakeCASStore2) FailAccountCAS(_ context.Context, id int64, expected, expectedFailureEpoch int64, source string, _ time.Time, _ string) error {
 	if f.casErr != nil {
 		return f.casErr
 	}

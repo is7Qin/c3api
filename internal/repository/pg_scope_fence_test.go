@@ -959,6 +959,7 @@ type fenceAccountState struct {
 	failed    bool
 	lifecycle int64
 	identity  int64
+	epoch     int64
 	proxyID   int64
 }
 
@@ -973,6 +974,7 @@ func (f *fenceFixture) accountState(t *testing.T, id int64) fenceAccountState {
 	st := fenceAccountState{
 		deleted: a.DeletedAt != nil, enabled: a.Enabled, failed: a.FailedAt != nil,
 		lifecycle: a.LifecycleRevision, identity: a.IdentityRevision,
+		epoch: a.FailureEpoch,
 	}
 	if a.ProxyID != nil {
 		st.proxyID = *a.ProxyID
@@ -1511,7 +1513,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, 0, nil, "fail-admin")
 				st := f.accountState(t, acc.ID)
-				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, "fence", now, "boom")
+				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, st.epoch, "fence", now, "boom")
 				return fenceOutcome{err: err, present: err == nil && f.accountState(t, acc.ID).failed}
 			},
 		},
@@ -1520,7 +1522,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, f.owner.ID, nil, "fail-owner")
 				st := f.accountState(t, acc.ID)
-				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, "fence", now, "boom")
+				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, st.epoch, "fence", now, "boom")
 				return fenceOutcome{err: err, present: err == nil && f.accountState(t, acc.ID).failed}
 			},
 		},
@@ -1530,7 +1532,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, f.other.ID, nil, "fail-foreign")
 				before := f.accountRow(t, acc.ID)
-				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, before.IdentityRevision, "fence", now, "boom")
+				err := f.repos.Accounts.FailAccountCAS(ctx, acc.ID, before.IdentityRevision, before.FailureEpoch, "fence", now, "boom")
 				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, acc.ID))}
 			},
 		},
@@ -1539,7 +1541,7 @@ func fenceRows() []fenceRow {
 			wantErr: repository.ErrStaleIdentityRevision, compare: "foreign",
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				before := f.accountRow(t, fenceAbsentID)
-				err := f.repos.Accounts.FailAccountCAS(ctx, fenceAbsentID, 1, "fence", now, "boom")
+				err := f.repos.Accounts.FailAccountCAS(ctx, fenceAbsentID, 1, 1, "fence", now, "boom")
 				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, fenceAbsentID))}
 			},
 		},
@@ -1550,7 +1552,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, 0, nil, "recover-admin")
 				st := f.accountState(t, acc.ID)
-				require.NoError(t, f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, "fence", now, "boom"))
+				require.NoError(t, f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, st.epoch, "fence", now, "boom"))
 				st = f.accountState(t, acc.ID)
 				err := f.repos.Accounts.RecoverAccountCAS(ctx, acc.ID, st.lifecycle)
 				return fenceOutcome{err: err, present: err == nil && !f.accountState(t, acc.ID).failed}
@@ -1561,7 +1563,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, f.owner.ID, nil, "recover-owner")
 				st := f.accountState(t, acc.ID)
-				require.NoError(t, f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, "fence", now, "boom"))
+				require.NoError(t, f.repos.Accounts.FailAccountCAS(ctx, acc.ID, st.identity, st.epoch, "fence", now, "boom"))
 				st = f.accountState(t, acc.ID)
 				err := f.repos.Accounts.RecoverAccountCAS(ctx, acc.ID, st.lifecycle)
 				return fenceOutcome{err: err, present: err == nil && !f.accountState(t, acc.ID).failed}
@@ -1573,7 +1575,7 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				acc := f.account(t, f.other.ID, nil, "recover-foreign")
 				seeded := f.accountRow(t, acc.ID)
-				require.NoError(t, f.repos.Accounts.FailAccountCAS(context.Background(), acc.ID, seeded.IdentityRevision, "fence", now, "boom"))
+				require.NoError(t, f.repos.Accounts.FailAccountCAS(context.Background(), acc.ID, seeded.IdentityRevision, seeded.FailureEpoch, "fence", now, "boom"))
 				before := f.accountRow(t, acc.ID)
 				err := f.repos.Accounts.RecoverAccountCAS(ctx, acc.ID, before.LifecycleRevision)
 				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, acc.ID))}

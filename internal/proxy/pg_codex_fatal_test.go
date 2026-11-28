@@ -98,6 +98,13 @@ func TestCodexFatalChainPG(t *testing.T) {
 	ext, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
 	require.NoError(t, err)
 	cred := domain.CredentialFromExt(ext)
+	// 来源 (K, E) 与凭据同源补齐（生产等价物 = Selection.Credential()）：CredentialFromExt
+	// 只投影 ext 的列，K/E 在账号行上。缺 E ⇒ HandleFailure fail-closed 拒绝，用例就
+	// 根本没走到围栏路径（failed_at 永远不落库）。
+	loaded, err := repos.Accounts.GetAccount(ctx, acc.ID)
+	require.NoError(t, err)
+	cred.IdentityRevision = loaded.IdentityRevision
+	cred.FailureEpoch = loaded.FailureEpoch
 	_, err = adapter.GenerateImage(ctx, &cred, adapter.DirectEgress(), &domain.ImageGenParams{Model: "gpt-image-2", Prompt: "cat"})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "refresh 被拒绝", "RefreshOAuthError 透传")

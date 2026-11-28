@@ -100,6 +100,11 @@ func FailureSource(v string) predicate.Account {
 	return predicate.Account(sql.FieldEQ(FieldFailureSource, v))
 }
 
+// FailureEpoch applies equality check predicate on the "failure_epoch" field. It's identical to FailureEpochEQ.
+func FailureEpoch(v int64) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldFailureEpoch, v))
+}
+
 // Enabled applies equality check predicate on the "enabled" field. It's identical to EnabledEQ.
 func Enabled(v bool) predicate.Account {
 	return predicate.Account(sql.FieldEQ(FieldEnabled, v))
@@ -663,6 +668,46 @@ func FailureSourceEqualFold(v string) predicate.Account {
 // FailureSourceContainsFold applies the ContainsFold predicate on the "failure_source" field.
 func FailureSourceContainsFold(v string) predicate.Account {
 	return predicate.Account(sql.FieldContainsFold(FieldFailureSource, v))
+}
+
+// FailureEpochEQ applies the EQ predicate on the "failure_epoch" field.
+func FailureEpochEQ(v int64) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldFailureEpoch, v))
+}
+
+// FailureEpochNEQ applies the NEQ predicate on the "failure_epoch" field.
+func FailureEpochNEQ(v int64) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldFailureEpoch, v))
+}
+
+// FailureEpochIn applies the In predicate on the "failure_epoch" field.
+func FailureEpochIn(vs ...int64) predicate.Account {
+	return predicate.Account(sql.FieldIn(FieldFailureEpoch, vs...))
+}
+
+// FailureEpochNotIn applies the NotIn predicate on the "failure_epoch" field.
+func FailureEpochNotIn(vs ...int64) predicate.Account {
+	return predicate.Account(sql.FieldNotIn(FieldFailureEpoch, vs...))
+}
+
+// FailureEpochGT applies the GT predicate on the "failure_epoch" field.
+func FailureEpochGT(v int64) predicate.Account {
+	return predicate.Account(sql.FieldGT(FieldFailureEpoch, v))
+}
+
+// FailureEpochGTE applies the GTE predicate on the "failure_epoch" field.
+func FailureEpochGTE(v int64) predicate.Account {
+	return predicate.Account(sql.FieldGTE(FieldFailureEpoch, v))
+}
+
+// FailureEpochLT applies the LT predicate on the "failure_epoch" field.
+func FailureEpochLT(v int64) predicate.Account {
+	return predicate.Account(sql.FieldLT(FieldFailureEpoch, v))
+}
+
+// FailureEpochLTE applies the LTE predicate on the "failure_epoch" field.
+func FailureEpochLTE(v int64) predicate.Account {
+	return predicate.Account(sql.FieldLTE(FieldFailureEpoch, v))
 }
 
 // EnabledEQ applies the EQ predicate on the "enabled" field.

@@ -122,7 +122,20 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.acc.CacheDomain":              {staticPathField, "cacheDomain"},
 	"$S.acc.UpstreamCostMultiplierBp": {staticPathField, "upstreamCostMultiplierBp"},
 	"$S.acc.IdentityRevision":         {staticPathField, "identityRevision"},
-	"$S.acc.SupplierUserID":           {staticPathField, "supplierUserID"},
+	// 判决代际 E（spec 2026-11-28 §4.7）：租借认领时与 K 同批冻结，由 fail 事件带进
+	// CAS。它**不进键**——E 就住在 `domain.Account` 里（`snapshotStatic.acc` 按值内嵌），
+	// 而叶子是否被复用由 key 决定：E 变了而 key 不变时旧叶子会被复用，但 `reserveOnView`
+	// 从 `curAv.acc`（**当前**叶子，只在复用命中时指向旧叶子）读…… 所以这里必须如实
+	// 说明：E 与 K 在键里**同进退**（`identityRevision` 在键里，E 不在）会造成
+	// "K 相同、E 不同"的复用命中，届时旧叶子带着旧 E 进调度。
+	//
+	// 判据不是键，而是 **FailAccountCAS 的 E guard**：旧 E 的判决落在库里时
+	// `failure_epoch = expectedEpoch` 谓词不成立 ⇒ 判 stale，账号不会被判死（fail-closed
+	// 的"该失效没失效"方向）。K 那时仍在键里，是因为 K 的陈旧会**放行**不该落库的判决
+	// （write 方向），两者代价不对称。见 spec §4.7 的冻结要求：E 必须与 K **同源**取
+	// （同一份快照读），而不是同源入键。
+	"$S.acc.FailureEpoch":   {staticPathDerived, "随租借与 K 同批冻结；不进键，围栏由 FailAccountCAS 的 E guard 承担（见上方说明）"},
+	"$S.acc.SupplierUserID": {staticPathField, "supplierUserID"},
 
 	// --- 账号凭据面（决策输入子集）：五条读点全部落到同一枚 factsDigest ---
 	//

@@ -42,7 +42,7 @@ func BenchmarkPlanKeyEquality(b *testing.B) {
 		}
 		acc := domain.Account{
 			ID: 7, Name: "acct-7", TemplateID: tpl.ID, UpstreamKey: upstream,
-			MaxConcurrency: 4, Enabled: true, IdentityRevision: 5,
+			MaxConcurrency: 4, Enabled: true, IdentityRevision: 5, FailureEpoch: 1,
 			Ext: &domain.AccountExt{CodexAccountID: new("acct-up"), CodexPATKey: new(pat)},
 		}
 		return planKeyOf(newSnapshotStatic(acc, tpl, gids, directEgress(), nil))

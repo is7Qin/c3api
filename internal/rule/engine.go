@@ -91,6 +91,11 @@ type Event struct {
 	// FailAccountCAS）一律按 K 解释。命名显式带 Identity，防止被误读为
 	// lifecycle_revision（客户端 CAS 令牌）。
 	ExpectedIdentityRevision int64
+	// ExpectedFailureEpoch 携带判决代际 E（account.failure_epoch）：事件被计算时所见
+	// 的判决环境代际。下游（rulepersist）把它喂进 E-guarded 的 FailAccountCAS。
+	// 与 ExpectedIdentityRevision **同源冻结**（同一份快照里的两个字段）：现读会让
+	// "同一事件的 E"随到达时刻漂移，围栏等于没有。0 = 未携带 ⇒ 落库侧 fail-closed。
+	ExpectedFailureEpoch int64
 }
 
 // HealthSink typed health action sink.

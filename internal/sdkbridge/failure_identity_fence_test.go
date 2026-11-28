@@ -44,7 +44,7 @@ func (s *configRevisionStore) SetAccountFailed(context.Context, int64, time.Time
 	return nil
 }
 
-func (s *configRevisionStore) FailAccountCAS(_ context.Context, _ int64, expected int64, _ string, failedAt time.Time, _ string) error {
+func (s *configRevisionStore) FailAccountCAS(_ context.Context, _ int64, expected, expectedFailureEpoch int64, _ string, failedAt time.Time, _ string) error {
 	s.gotExpect = append(s.gotExpect, expected)
 	if s.raceIdentityAdvance {
 		s.acct.IdentityRevision++

@@ -33,6 +33,54 @@ const (
 	customRequestPatchDownFile = "0004_custom_request_patch.down.sql"
 )
 
+// 0005 同样逐字冻结（同 0004 的理由：已发布迁移不可变，改错只能新增迁移）。
+const (
+	failureEpochUpFile   = "0005_failure_epoch.up.sql"
+	failureEpochDownFile = "0005_failure_epoch.down.sql"
+)
+
+const failureEpochUpSQL = `-- 0005_failure_epoch.up.sql — 手写迁移（**非生成物**）。
+--
+-- 为什么手写、为什么不重生成 0001：accounts.failure_epoch 是失效判决的新鲜度围栏
+-- （spec 2026-11-28-failure-epoch-fence §4.1）。0001_baseline 一旦发布即不可变
+-- （checksum 漂移 ⇒ 启动门 NotReady），所以 ent schema 新增的列**不重生成 0001**，
+-- 而是登记到 repository.PostBaselineColumns()（baseline 生成器据此裁列），物理列
+-- 由本迁移 ADD COLUMN 建立。
+--
+-- 为什么 NOT NULL DEFAULT 1 而不是可空：E 是"判决环境第几代"，0 不是合法值——
+-- 事件侧 0 表示"来源未知"（fail-closed 拒绝），库里的 0 会让 guard 恒假。默认 1 同时
+-- 定义"旧行的语义 = 带外代际"（本列引入之前的判决），不得解读为"从未有过判决"。
+-- PG 11+ 的 ADD COLUMN 带常量默认是元数据操作，不重写表。
+--
+-- 为什么是 expand：只加带默认的非空列，旧二进制不读新列（回退无需 down）；回滚走
+-- CLI 的 -allow-destructive（DROP COLUMN 是破坏性动作）。
+SET search_path = public;
+
+ALTER TABLE public.accounts ADD COLUMN failure_epoch bigint NOT NULL DEFAULT 1;
+`
+
+const failureEpochDownSQL = `-- 0005_failure_epoch.down.sql — 回滚 0005。
+-- ROLLBACK DROPS: accounts.failure_epoch 的全部判决代际。丢列即围栏失效（旧事件
+-- 不再有 E 可比对），只允许在「新版本 pod 已全部退出」后执行。
+SET search_path = public;
+
+ALTER TABLE public.accounts DROP COLUMN IF EXISTS failure_epoch;
+`
+
+// TestFailureEpochMigrationTextIsPinned 钉住 0005 up/down 的逐字文本 + LF-only / 无 BOM。
+func TestFailureEpochMigrationTextIsPinned(t *testing.T) {
+	up := readMigration(t, failureEpochUpFile)
+	down := readMigration(t, failureEpochDownFile)
+	require.Equal(t, failureEpochUpSQL, up,
+		"0005 up 文本是冻结的：列/注释的任何改动都必须新增迁移，不能就地漂移")
+	require.Equal(t, failureEpochDownSQL, down,
+		"0005 down 文本是冻结的")
+	for name, body := range map[string]string{failureEpochUpFile: up, failureEpochDownFile: down} {
+		require.NotContains(t, body, "\r", "%s 必须是 LF-only", name)
+		require.False(t, strings.HasPrefix(body, "\ufeff"), "%s 不得带 UTF-8 BOM", name)
+	}
+}
+
 // customRequestPatchUpSQL / customRequestPatchDownSQL 是 0004 两个迁移文件的逐字
 // 内容（含注释与空行）。只允许按「新增迁移」的方式演进，禁止就地改。
 const customRequestPatchUpSQL = `-- 0004_custom_request_patch.up.sql — 手写迁移（**非生成物**）。
@@ -97,17 +145,25 @@ var addColumnRE = regexp.MustCompile(`(?m)^ALTER TABLE public\.([a-z0-9_]+) ADD 
 // 不能 import migrate 的内部正则，故就地声明——差异由本文件的两向断言兜底）。
 var sqlCommentLineRE = regexp.MustCompile(`(?m)^\s*--.*$`)
 
-// TestCustomRequestPatchMigrationMatchesPostBaselineColumns 是反向互锁：0004 up 的
-// ADD COLUMN 集与 repository.PostBaselineColumns() **双向**相等。
-func TestCustomRequestPatchMigrationMatchesPostBaselineColumns(t *testing.T) {
-	up := readMigration(t, customRequestPatchUpFile)
-	body := sqlCommentLineRE.ReplaceAllString(up, "")
+// postBaselineUpFiles 是**全部** baseline 之后的手写 up 迁移（按版本序）。互锁必须
+// 覆盖整批而不是只覆盖最新一条：清单里每一列都必须有某条迁移真的 ADD COLUMN 出来，
+// 反过来每条迁移加的列也必须在清单里——否则 gen 会把它们写进冻结的 0001。
+var postBaselineUpFiles = []string{
+	customRequestPatchUpFile,
+	failureEpochUpFile,
+}
 
+// TestPostBaselineMigrationsMatchDeclaredColumns 是反向互锁：**全部** baseline 之后
+// 的 up 迁移的 ADD COLUMN 集与 repository.PostBaselineColumns() **双向**相等。
+func TestPostBaselineMigrationsMatchDeclaredColumns(t *testing.T) {
 	fromMigration := make(map[string]struct{})
-	for _, match := range addColumnRE.FindAllStringSubmatch(body, -1) {
-		key := match[1] + "." + match[2]
-		require.NotContains(t, fromMigration, key, "0004 对同一列重复 ADD COLUMN（%s）", key)
-		fromMigration[key] = struct{}{}
+	for _, name := range postBaselineUpFiles {
+		body := sqlCommentLineRE.ReplaceAllString(readMigration(t, name), "")
+		for _, match := range addColumnRE.FindAllStringSubmatch(body, -1) {
+			key := match[1] + "." + match[2]
+			require.NotContains(t, fromMigration, key, "%s 对同一列重复 ADD COLUMN（%s）", name, key)
+			fromMigration[key] = struct{}{}
+		}
 	}
 
 	declared := make(map[string]struct{})
@@ -121,12 +177,12 @@ func TestCustomRequestPatchMigrationMatchesPostBaselineColumns(t *testing.T) {
 	// 逐项点名（require.Equal 的 map diff 对「哪一列多了/少了」不够可归因）。
 	for key := range fromMigration {
 		require.Contains(t, declared, key,
-			"0004 加了 %s，但 repository.PostBaselineColumns 没声明 ⇒ gen 会把它写进冻结的 0001", key)
+			"baseline 之后的迁移加了 %s，但 repository.PostBaselineColumns 没声明 ⇒ gen 会把它写进冻结的 0001", key)
 	}
 	for key := range declared {
 		require.Contains(t, fromMigration, key,
-			"repository.PostBaselineColumns 声明了 %s，但 0004 没有 ADD COLUMN ⇒ 运行期 42703", key)
+			"repository.PostBaselineColumns 声明了 %s，但 baseline 之后没有迁移 ADD COLUMN 它 ⇒ 运行期 42703", key)
 	}
 	require.Equal(t, declared, fromMigration,
-		"0004 up 的 ADD COLUMN 集必须与 repository.PostBaselineColumns() 双向相等")
+		"baseline 之后的全部 up 迁移的 ADD COLUMN 集必须与 repository.PostBaselineColumns() 双向相等")
 }

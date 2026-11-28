@@ -36,7 +36,7 @@ func TestPGListAccountsEnabledFilter(t *testing.T) {
 
 	// 运行时失效但管理面仍启用：enabled 过滤不得把它当成 disabled。
 	failedAt := time.Now()
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, enabledB.ID, enabledB.IdentityRevision, "rule", failedAt, "boom"))
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, enabledB.ID, enabledB.IdentityRevision, enabledB.FailureEpoch, "rule", failedAt, "boom"))
 
 	names := func(q repository.ListQuery) []string {
 		rows, _, err := repos.Accounts.ListAccounts(ctx, q)

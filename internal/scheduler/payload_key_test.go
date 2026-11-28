@@ -193,7 +193,11 @@ func TestStaticKeyDetectsInPlaceRotationOnRebuild(t *testing.T) {
 //	760B 改后   = 同上 + payloadKey 32（摘要的构造期缓存位点，接在 key 之后）
 //
 // 768 与 896 之间没有分配类 ⇒ **≤768B 的结构体都落在同一档**，故 `B/op` 对这次
-// 32B 的膨胀不敏感（H7 的 920 B/op 因此逐字节不变）。
+// 32B 的膨胀不敏感。
+//
+// failure_epoch（spec 2026-11-28 §4.1）把 domain.Account 从 240B 推到 248B（它唯一
+// 的空隙在 Enabled 之后，已被 int64 对齐吃掉），snapshotStatic 因此 760 → **768B**：
+// 恰好踩在 768 分配类的**上界**上，仍在同一档（这是本次唯一没变的尺寸断言）。
 //
 // 为什么判据是"≤768"而不是 spec 字面的"≤728"：728 是**改前**的尺寸，而任何实现
 // 只要真的加了一枚 32B 的缓存字段就不可能仍是 728——那条数字在算术上不可达。真正
@@ -206,25 +210,27 @@ func TestSnapshotStaticStaysInItsAllocationClass(t *testing.T) {
 	// 而这里要的只是"这类值的尺寸"，用零值变量表达最直接、也不触碰那条门禁。
 	var leaf snapshotStatic
 	got := unsafe.Sizeof(leaf)
-	t.Logf("unsafe.Sizeof(snapshotStatic{}) = %d B（改前 728 B，768 分配类上界 %d B）", got, class)
+	t.Logf("unsafe.Sizeof(snapshotStatic{}) = %d B（768 分配类上界 %d B）", got, class)
 	require.LessOrEqual(t, got, uintptr(class),
 		"snapshotStatic 越过 768 的分配类会直接抬 B/op（每叶多一档）：缓存字段必须塞进既有档位")
 	require.Greater(t, got, uintptr(class/2),
 		"尺寸掉了一半说明字段被删（本用例要防的是膨胀，但静默缩水同样是键掉了维度）")
 }
 
-// TestSnapshotStaticSizeStays760 钉住 snapshotStatic 的**精确**尺寸（P2 收口
-// Minor-1）：上一条用例只判 768 分配类上界，任何 728–760 之间的抖动都能溜过去；
-// request_patch 折叠进既有 32B 摘要槽（oracle N2）的机械证据是「760 一个字节都
-// 不动」，与 TestPlanKeySizeStays392 同风格。BASE 实测已是 760 B（P2 合并报告
-// 的历史文案「改前 728」是 payload_key_test.go 的旧静态日志，不是 P2 增长）。
-func TestSnapshotStaticSizeStays760(t *testing.T) {
+// TestSnapshotStaticSizeStays768 钉住 snapshotStatic 的**精确**尺寸（P2 收口
+// Minor-1）：上一条用例只判 768 分配类上界，任何抖动都能溜过去。
+//
+// 760 → 768 的唯一原因：domain.Account 因 failure_epoch（spec 2026-11-28）从 240B
+// 长到 248B，而 snapshotStatic 按值内嵌它。768 是 768 分配类的**上界**，所以这笔
+// 8B 没有把叶子推进下一档——`Select` 的 `B/op` 变动（328 → 336）来自 leaseToken，
+// 见 selection_contract_test.go 的说明。
+func TestSnapshotStaticSizeStays768(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("64 位布局门禁")
 	}
 	// 用零值变量而非复合字面量：snapshot_static_ctor_gate_test.go 把任何
 	// snapshotStatic{...} 字面量都当绕过构造门禁（含测试探针）。
 	var leaf snapshotStatic
-	require.Equal(t, uintptr(760), unsafe.Sizeof(leaf),
-		"P2 不得改变 snapshotStatic 尺寸：request_patch 折叠进 upstreamPathsKey 槽位，不新增字段")
+	require.Equal(t, uintptr(768), unsafe.Sizeof(leaf),
+		"snapshotStatic 必须仍在 768 分配类的上界：E 只许经 domain.Account 长 8B，不许另加字段")
 }

@@ -46,30 +46,34 @@ func init() {
 	accountDescMaxConcurrency := accountFields[5].Descriptor()
 	// account.DefaultMaxConcurrency holds the default value on creation for the max_concurrency field.
 	account.DefaultMaxConcurrency = accountDescMaxConcurrency.Default.(int)
+	// accountDescFailureEpoch is the schema descriptor for failure_epoch field.
+	accountDescFailureEpoch := accountFields[10].Descriptor()
+	// account.DefaultFailureEpoch holds the default value on creation for the failure_epoch field.
+	account.DefaultFailureEpoch = accountDescFailureEpoch.Default.(int64)
 	// accountDescEnabled is the schema descriptor for enabled field.
-	accountDescEnabled := accountFields[10].Descriptor()
+	accountDescEnabled := accountFields[11].Descriptor()
 	// account.DefaultEnabled holds the default value on creation for the enabled field.
 	account.DefaultEnabled = accountDescEnabled.Default.(bool)
 	// accountDescLifecycleRevision is the schema descriptor for lifecycle_revision field.
-	accountDescLifecycleRevision := accountFields[11].Descriptor()
+	accountDescLifecycleRevision := accountFields[12].Descriptor()
 	// account.DefaultLifecycleRevision holds the default value on creation for the lifecycle_revision field.
 	account.DefaultLifecycleRevision = accountDescLifecycleRevision.Default.(int64)
 	// accountDescIdentityRevision is the schema descriptor for identity_revision field.
-	accountDescIdentityRevision := accountFields[12].Descriptor()
+	accountDescIdentityRevision := accountFields[13].Descriptor()
 	// account.DefaultIdentityRevision holds the default value on creation for the identity_revision field.
 	account.DefaultIdentityRevision = accountDescIdentityRevision.Default.(int64)
 	// accountDescUpstreamCostMultiplierBp is the schema descriptor for upstream_cost_multiplier_bp field.
-	accountDescUpstreamCostMultiplierBp := accountFields[13].Descriptor()
+	accountDescUpstreamCostMultiplierBp := accountFields[14].Descriptor()
 	// account.DefaultUpstreamCostMultiplierBp holds the default value on creation for the upstream_cost_multiplier_bp field.
 	account.DefaultUpstreamCostMultiplierBp = accountDescUpstreamCostMultiplierBp.Default.(int)
 	// accountDescUpdatedAt is the schema descriptor for updated_at field.
-	accountDescUpdatedAt := accountFields[17].Descriptor()
+	accountDescUpdatedAt := accountFields[18].Descriptor()
 	// account.DefaultUpdatedAt holds the default value on creation for the updated_at field.
 	account.DefaultUpdatedAt = accountDescUpdatedAt.Default.(func() time.Time)
 	// account.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
 	account.UpdateDefaultUpdatedAt = accountDescUpdatedAt.UpdateDefault.(func() time.Time)
 	// accountDescCreatedAt is the schema descriptor for created_at field.
-	accountDescCreatedAt := accountFields[19].Descriptor()
+	accountDescCreatedAt := accountFields[20].Descriptor()
 	// account.DefaultCreatedAt holds the default value on creation for the created_at field.
 	account.DefaultCreatedAt = accountDescCreatedAt.Default.(func() time.Time)
 	balancelogFields := schema.BalanceLog{}.Fields()
