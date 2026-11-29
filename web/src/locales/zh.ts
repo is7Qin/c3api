@@ -2916,6 +2916,7 @@ export default {
     "unavailable": "人机验证暂不可用",
     "retry": "点此重试",
     "widgetScript": "人机验证组件加载失败：请检查网络，或关闭广告拦截/代理后刷新页面",
+    "widgetScriptLink": "打开脚本地址自测",
     "widgetChallenge": "人机验证暂时失败，请点重试",
     "widgetConfig": "人机验证配置有误，请联系管理员（下方为错误码）",
     "widgetBlocked": "人机验证组件不可用，请按上方提示处理后重试"

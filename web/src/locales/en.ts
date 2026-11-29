@@ -2916,6 +2916,7 @@ export default {
     "unavailable": "Human verification is temporarily unavailable",
     "retry": "Retry",
     "widgetScript": "Human verification failed to load: check your network, or disable ad blockers/proxies and reload",
+    "widgetScriptLink": "Open the script URL to test it",
     "widgetChallenge": "Human verification failed temporarily; please retry",
     "widgetConfig": "Human verification is misconfigured; contact your administrator (error code below)",
     "widgetBlocked": "Human verification is unavailable; follow the message above and retry"

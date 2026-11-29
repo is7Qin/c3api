@@ -34,9 +34,16 @@ export const TURNSTILE_SCRIPT = 'https://challenges.cloudflare.com/turnstile/v0/
 const NON_RETRYABLE = new Set(['110100', '110110', '110200', '200100', '400020', '400021', '400070'])
 const isRetryable = (code: string) => !NON_RETRYABLE.has(code)
 
+// 就绪看门狗：脚本 load 事件已触发但 window.turnstile 迟迟不就绪/不 render 时，
+// 不能无限等（否则页面既不报错也永远没有 token，submit 门只会说"请先完成"）。
+const SCRIPT_TIMEOUT_MS = 10_000
+
 type WidgetError =
-  // api.js 根本没加载出来（网络被拦/广告拦截/代理/CSP）。不是"验证未通过"。
-  | { kind: 'script' }
+  // api.js 不可用。reason 让用户和排障者**一眼看出是哪一段断了**：
+  //   load-error   脚本自身的 error 事件（被扩展/代理/CSP 拦，或浏览器拿不到）
+  //   no-global    load 成功了但 window.turnstile 不存在（脚本执行后被丢弃）
+  //   ready-timeout 有全局对象但十秒内没就绪（时钟错乱/中间层缓存 api.js）
+  | { kind: 'script'; reason: 'load-error' | 'no-global' | 'ready-timeout' }
   // error-callback 给的错误码。
   | { kind: 'challenge'; code: string }
 
@@ -60,7 +67,6 @@ interface TurnstileApi {
   render: (container: HTMLElement, options: TurnstileOptions) => string | undefined
   remove: (widgetId: string) => void
   reset: (widgetId: string) => void
-  ready: (callback: () => void) => void
 }
 
 declare global {
@@ -74,7 +80,7 @@ declare global {
 let scriptPromise: Promise<void> | null = null
 
 function loadTurnstileScript(): Promise<void> {
-  if (window.turnstile) return Promise.resolve()
+  if (apiReady()) return Promise.resolve()
   if (scriptPromise) return scriptPromise
   scriptPromise = new Promise<void>((resolve, reject) => {
     const script = document.createElement('script')
@@ -90,6 +96,16 @@ function loadTurnstileScript(): Promise<void> {
     document.head.appendChild(script)
   })
   return scriptPromise
+}
+
+// api.js 在**执行开头**就装了一个占位 `window.turnstile`（只有 ready 队列），所以
+// 「window.turnstile 存在」不等于「API 可用」。官方为此专门警告：
+//   [Cloudflare Turnstile] turnstile.ready() would break if called *before* the
+//   Turnstile api.js script is loaded by visitors.
+// 判据只能是 render 是函数——否则会拿到占位对象、调 ready() 后回调永远不来，widget
+// 静默不渲染（2026-11-30 线上实测：请求 200、控制台只有这条 warning、容器空白）。
+function apiReady(): boolean {
+  return typeof window.turnstile?.render === 'function'
 }
 
 export interface TurnstileWidgetProps {
@@ -146,48 +162,58 @@ export function TurnstileWidget({
     const container = containerRef.current
     if (!container) return
     let disposed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
     setError(null)
     void loadTurnstileScript()
       .then(() => {
         if (disposed) return
+        // 脚本 load 事件之后 API 即可调用，**不需要** turnstile.ready()：那是给无法
+        // 确知加载时序的嵌入式用法准备的。用错时机会让回调永远不来（见 apiReady 注释），
+        // 显式渲染（?render=explicit）的正确序列就是 load → render。
         const ts = window.turnstile
-        if (!ts) {
-          setError({ kind: 'script' })
+        if (!ts || typeof ts.render !== 'function') {
+          setError({ kind: 'script', reason: 'no-global' })
           return
         }
-        ts.ready(() => {
-          if (disposed) return
-          if (widgetIdRef.current) {
-            ts.remove(widgetIdRef.current)
-            widgetIdRef.current = null
+        // 同一容器二次 render 不受支持：先 remove 旧的。
+        if (widgetIdRef.current) {
+          ts.remove(widgetIdRef.current)
+          widgetIdRef.current = null
+        }
+        widgetIdRef.current = ts.render(container, {
+          sitekey,
+          action: purpose,
+          theme: widgetTheme,
+          language: lang,
+          size: 'flexible',
+          appearance: 'always',
+          execution: 'render',
+          'response-field': false,
+          callback: token => onTokenRef.current(token, purpose),
+          // 过期/超时 = 该次挑战作废：清空 token，门在 submit() 里会拦住提交。
+          'expired-callback': () => onTokenRef.current('', purpose),
+          'timeout-callback': () => onTokenRef.current('', purpose),
+          // R-7：**必填**。错误码分类后交给文案层（见文件头 NON_RETRYABLE）。
+          'error-callback': code => {
+            setError({ kind: 'challenge', code })
+            onTokenRef.current('', purpose)
+          },
+        }) ?? null
+        // 看门狗：render 返回了 id 但 iframe 迟迟起不来时兜底（否则页面既不报错、
+        // 也永远没有 token）。
+        timer = setTimeout(() => {
+          if (!disposed && widgetIdRef.current === null) {
+            setError({ kind: 'script', reason: 'ready-timeout' })
           }
-          widgetIdRef.current = ts.render(container, {
-            sitekey,
-            action: purpose,
-            theme: widgetTheme,
-            language: lang,
-            size: 'flexible',
-            appearance: 'always',
-            execution: 'render',
-            'response-field': false,
-            callback: token => onTokenRef.current(token, purpose),
-            // 过期/超时 = 该次挑战作废：清空 token，门在 submit() 里会拦住提交。
-            'expired-callback': () => onTokenRef.current('', purpose),
-            'timeout-callback': () => onTokenRef.current('', purpose),
-            // R-7：**必填**。错误码分类后交给文案层（见文件头 NON_RETRYABLE）。
-            'error-callback': code => {
-              setError({ kind: 'challenge', code })
-              onTokenRef.current('', purpose)
-            },
-          }) ?? null
-        })
+        }, SCRIPT_TIMEOUT_MS)
       })
       .catch(() => {
-        // 脚本不可达，或 render 本身抛错：**不是**"验证未通过"，是组件没起来。
-        if (!disposed) setError({ kind: 'script' })
+        // 脚本自身的 error 事件：**不是**"验证未通过"，是组件没起来。
+        if (!disposed) setError({ kind: 'script', reason: 'load-error' })
       })
     return () => {
       disposed = true
+      clearTimeout(timer)
       if (widgetIdRef.current && window.turnstile) {
         window.turnstile.remove(widgetIdRef.current)
         widgetIdRef.current = null
@@ -206,16 +232,12 @@ export function TurnstileWidget({
     if (widgetIdRef.current && window.turnstile) window.turnstile.reset(widgetIdRef.current)
   }, [resetKey, purpose])
 
-  // 用户点「重试」：脚本类错误重来一遍加载；挑战类错误用官方 reset()（110620 的官方
-  // 处置就是 reset）。
+  // 用户点「重试」：让渲染 effect 重跑一遍即可——API 可用就重画 widget（effect 会先
+  // remove 旧的），不可用就丢掉缓存的脚本 promise 重新注入。
   const retry = useCallback(() => {
     setError(null)
     onTokenRef.current('', purpose)
-    if (window.turnstile && widgetIdRef.current) {
-      window.turnstile.reset(widgetIdRef.current)
-      return
-    }
-    scriptPromise = null
+    if (!apiReady()) scriptPromise = null
     setAttempt(a => a + 1)
   }, [purpose])
 
@@ -235,10 +257,23 @@ export function TurnstileWidget({
       {message !== null && (
         <div className="space-y-1" data-turnstile-error={errorKind(error)}>
           <p className="text-xs text-destructive">{message}</p>
-          <p className="flex items-center gap-2 text-xs text-muted-foreground">
-            {/* 错误码原样给出：官方排障第一步就是看码（110200 = 域名未授权，去 Cloudflare
-                后台加 Hostname；200500 = challenges.cloudflare.com 被拦）。 */}
+          <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            {/* 错误码/原因原样给出：官方排障第一步就是看码；脚本类给出具体断点，
+                避免"到底是被拦还是没执行"靠猜。 */}
             {error?.kind === 'challenge' && <span>error code: {error.code}</span>}
+            {error?.kind === 'script' && <span>reason: {error.reason}</span>}
+            {/* 在同一浏览器里直接打开脚本地址：能下载 = 浏览器可达（问题在我方代码/扩展），
+                打不开 = 浏览器侧被拦（代理/扩展/DNS），与 curl 可达不矛盾。 */}
+            {error?.kind === 'script' && (
+              <a
+                href={TURNSTILE_SCRIPT}
+                target="_blank"
+                rel="noreferrer"
+                className="underline underline-offset-2 hover:text-foreground"
+              >
+                {t('captcha.widgetScriptLink')}
+              </a>
+            )}
             <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={retry}>
               {t('captcha.retry')}
             </button>
@@ -249,8 +284,8 @@ export function TurnstileWidget({
   )
 }
 
-// data-turnstile-error：脚本类统一记 'script'，挑战类记原始码（技术支持据此定位）。
+// data-turnstile-error：脚本类记 `script:<reason>`，挑战类记原始码（技术支持据此定位）。
 function errorKind(error: WidgetError | null): string {
   if (!error) return ''
-  return error.kind === 'script' ? 'script' : error.code
+  return error.kind === 'script' ? `script:${error.reason}` : error.code
 }
