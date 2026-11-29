@@ -1,6 +1,6 @@
 module github.com/is7qin/c3api
 
-go 1.27.3
+go 1.27.4
 
 require (
 	entgo.io/ent v0.14.6
@@ -11,10 +11,11 @@ require (
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/google/uuid v1.6.0
 	github.com/is7Qin/bps-sdk v0.0.0-20261119124833-91c0da6ff1ae
-	github.com/is7Qin/codex-sdk v0.0.0-20261116134023-3f82416a265d
+	github.com/is7Qin/codex-sdk v0.0.0-20261129170447-c5fbc90a600c
 	github.com/jackc/pgx/v5 v5.11.0
-	github.com/klauspost/compress v1.20.4
+	github.com/klauspost/compress v1.20.5
 	github.com/knadh/koanf/parsers/toml/v2 v2.2.2
 	github.com/knadh/koanf/providers/env/v2 v2.0.2
 	github.com/knadh/koanf/providers/file v1.2.1
@@ -50,7 +51,6 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-openapi/inflect v0.19.0 // indirect
 	github.com/google/go-cmp v0.6.0 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/hashicorp/hcl/v2 v2.18.1 // indirect
 	github.com/invopop/jsonschema v0.14.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
