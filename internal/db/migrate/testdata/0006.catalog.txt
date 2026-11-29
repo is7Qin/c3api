@@ -494,6 +494,7 @@ constraint|probe_rule_state|name=probe_rule_state_failures_non_negative|type=c|v
 constraint|probe_rule_state|name=probe_rule_state_outcome_chk|type=c|validated=true|def=CHECK (((outcome)::text = ANY ((ARRAY['pass'::character varying, 'fail'::character varying])::text[])))
 constraint|probe_rule_state|name=probe_rule_state_pkey|type=p|validated=true|def=PRIMARY KEY (rule_id, account_id)
 constraint|probe_rule_state|name=probe_rule_state_rule_fk|type=f|validated=true|def=FOREIGN KEY (rule_id) REFERENCES probe_rules(id) ON DELETE CASCADE
+constraint|probe_rules|name=probe_rules_group_fk|type=f|validated=true|def=FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE SET NULL
 constraint|probe_rules|name=probe_rules_interval_s_min|type=c|validated=true|def=CHECK ((interval_s >= 60))
 constraint|probe_rules|name=probe_rules_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|proxies|name=proxies_pkey|type=p|validated=true|def=PRIMARY KEY (id)

@@ -45,7 +45,13 @@ CREATE TABLE public.probe_rules (
 	created_at timestamptz NOT NULL DEFAULT now(),
 	updated_at timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (id),
-	CONSTRAINT probe_rules_interval_s_min CHECK (interval_s >= 60)
+	CONSTRAINT probe_rules_interval_s_min CHECK (interval_s >= 60),
+	-- 上面 group_id 的 ON DELETE SET NULL 语义靠这条外键兑现（spec §1.1）。
+	-- 缺了它，分组被硬删后 group_id 留悬空值：规则既不报错也不退化为「全部账号」，
+	-- 而是静默命中零个账号 ⇒ 探测永不发生，且现场没有任何信号。
+	-- 命名与 baseline 的 account_groups_group_id / group_assignments_groups_assignments 同风格。
+	CONSTRAINT probe_rules_group_fk
+		FOREIGN KEY (group_id) REFERENCES public."groups" ("id") ON DELETE SET NULL
 );
 -- 同一 owner 下规则名唯一（管理面与供应商面各自的作用域内唯一）。
 CREATE UNIQUE INDEX probe_rules_owner_name ON public.probe_rules (owner_uid, name);
