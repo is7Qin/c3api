@@ -257,6 +257,42 @@ func TestSnapshotStaticSizeStays768(t *testing.T) {
 		"snapshotStatic 必须仍是 760（768 档只剩 8B 余量）：越过 768 就掉进 896 档，每叶多付 128B")
 }
 
+// TestPlanKeyStaysWithinItsLeafBudget 钉住 planKey 的**内存预算**。
+//
+// 为什么必须有这一条（终审 NIT-1）：planKey 按值内嵌在**每一片** snapshotStatic
+// 叶子里，所以它的真实成本是 `Sizeof(planKey) × 叶子数`。但首要风险不是"膨胀得很大"，
+// 而是"加了个字段，它恰好填进结构体既有的对齐 padding"。
+//
+// 实测（detached clone）：往 planKey 加一枚 `int32` **并同步更新声明表**（即一个
+// 尽职开发者会做的全部动作）⇒ `Sizeof(planKey)` 仍是 384、`Sizeof(leaf)` 仍是 760、
+// `B/op` 仍是 920，**既有五条门禁全绿**。新的静态事实就这样无声地进了键并开始计费
+// （每次 `==` 多比较一位、每叶多占字节），没有任何信号。
+//
+// 为什么判据是"≤ 预算"而不是"== 某个历史值"：精确值只钉结果，任何人合法地加/删
+// 字段都得改这个数字，而"改数字"这个动作会把危险信号磨平成例行公事。预算是**约束**：
+// 它说明"这个结构体属于哪一档"，超出时必须有人回答"这枚事实该不该进键"。
+//
+// **本门禁的已知盲区（诚实记录）**：`flags`(off=120) 与 `credentialType`(off=128)
+// 之间有 3 字节对齐 padding，故 ≤3 字节的新字段会被吞掉、尺寸不变、本条**不响**。
+// 实测：加一枚 `int32` ⇒ `Sizeof(planKey)` 仍 384。这一类「悄悄塞进 padding」只能由
+// 「键字段集是双向相等的闭集」那条门禁兜住（`static_read_closure_test.go` 的
+// `TestStaticReadClosureCoversEveryConsumerPath` 会因字段集多一项而红）。
+// 本条负责的是它兜不住的另一半：**不能被 padding 吞掉**的膨胀（≥4B 且落在无洞处，
+// 或任何把 planKey 推过 384 的改动），失败信息指向"该不该进键"而不是"改预算数字"。
+func TestPlanKeyStaysWithinItsLeafBudget(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64 位布局门禁")
+	}
+	const budget = 384
+	var k planKey
+	got := unsafe.Sizeof(k)
+	t.Logf("unsafe.Sizeof(planKey{}) = %d B（预算 %d B；每叶按值内嵌，5000 账号 ≈ %d KB 常驻）",
+		got, budget, got*5000/1024)
+	require.LessOrEqual(t, got, uintptr(budget),
+		"planKey 越过预算：它按值内嵌在每片叶子里（5000 账号 ≈ 预算×5000 B 常驻）。"+
+			"加静态事实前先回答「它该不该进键」（见 static_key.go 的字段集定义），不要靠吃 padding 悄悄塞进去")
+}
+
 // TestPlanKeyFlagsCostsOneByte 是 N2 的**那条**不变量：planKeyFlags 是一字节的位集合。
 //
 // 为什么判据落在这里而不是「三枚 bool 必须相邻」：相邻是编译器对齐规则的副产品
