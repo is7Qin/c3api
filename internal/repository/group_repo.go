@@ -55,6 +55,11 @@ func (r *GroupRepo) CreateGroup(ctx context.Context, g *domain.Group) (*domain.G
 		// protocol_convert 恒写入（service 层把缺省归一为空数组；JSON 列自动
 		// 序列化 []string，空数组 = off = 不转换）。
 		SetProtocolConvert(protocolConvertStrings(g.ProtocolConverts))
+	// service_tier_force：可空列，零值不调用 Set（列缺省 ⇒ SQL NULL；ent 的
+	// JSON 写入对 nil map 会写 JSON null 而不是 SQL NULL，所以必须分设置/清除）。
+	if !g.ServiceTierForce.IsZero() {
+		q = q.SetServiceTierForce(map[string][]string(g.ServiceTierForce))
+	}
 	row, err := q.Save(ctx)
 	if err != nil {
 		if sqlgraph.IsUniqueConstraintError(err) {
@@ -107,13 +112,20 @@ func (r *GroupRepo) ListGroups(ctx context.Context, q ListQuery) ([]*domain.Grou
 func (r *GroupRepo) UpdateGroup(ctx context.Context, g *domain.Group) (*domain.Group, error) {
 	// price_multiplier 恒写入（PUT 全量替换语义；管理面 PUT 读改写——fetch →
 	// 改 name/visibility → 写回，未触及倍率时携带原值自然保留；显式 0 = 免费组）。
-	row, err := r.client.Group.UpdateOneID(g.ID).
+	u := r.client.Group.UpdateOneID(g.ID).
 		SetName(g.Name).
 		SetDescription(g.Description).
 		SetVisibility(group.Visibility(g.Visibility)).
 		SetPriceMultiplier(g.PriceMultiplier).
-		SetProtocolConvert(protocolConvertStrings(g.ProtocolConverts)).
-		Save(ctx)
+		SetProtocolConvert(protocolConvertStrings(g.ProtocolConverts))
+	// service_tier_force：非空 → Set 覆盖；空 → Clear（SQL NULL；ent 的 JSON
+	// 写入对 nil map 会写 JSON null，所以清空必须走 Clear）。
+	if g.ServiceTierForce.IsZero() {
+		u = u.ClearServiceTierForce()
+	} else {
+		u = u.SetServiceTierForce(map[string][]string(g.ServiceTierForce))
+	}
+	row, err := u.Save(ctx)
 	if err != nil {
 		if sqlgraph.IsUniqueConstraintError(err) {
 			return nil, fmt.Errorf("%w: name=%q", ErrConflict, g.Name)

@@ -57,8 +57,29 @@ func toDomainGroup(g *ent.Group) *domain.Group {
 		Visibility:       domain.GroupVisibility(g.Visibility),
 		PriceMultiplier:  g.PriceMultiplier,
 		ProtocolConverts: toDomainProtocolConverts(g.ProtocolConvert),
+		ServiceTierForce: toDomainServiceTierForce(g.ServiceTierForce),
 		CreatedAt:        g.CreatedAt, UpdatedAt: g.UpdatedAt, DeletedAt: g.DeletedAt,
 	}
+}
+
+// toDomainServiceTierForce ent JSON 对象（map[string][]string）→ domain 强制
+// service_tier 配置：nil 保持 nil（无配置只有一种形态）；值按 map 拷贝
+// （档位 → 模型名切片原样保留，不 trim、不改大小写）。
+func toDomainServiceTierForce(v map[string][]string) domain.ServiceTierForce {
+	if len(v) == 0 {
+		return nil
+	}
+	out := make(domain.ServiceTierForce, len(v))
+	for tier, models := range v {
+		if len(models) == 0 {
+			continue // 空列表档位不算配置（服务层不落这种形态，DB 直改防御）
+		}
+		out[tier] = append([]string(nil), models...)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // toDomainProtocolConverts ent JSON 数组（[]string）→ domain 协议转换方向集合

@@ -298,6 +298,9 @@ func (r *KeyRepo) LoadKeys(ctx context.Context) (map[string]domain.KeyMeta, erro
 		return nil, fmt.Errorf("load keys (scan ids): %w", err)
 	}
 	out := make(map[string]domain.KeyMeta, len(keyIDs))
+	// 组级强制 service_tier 的 matcher 按组缓存：chunks 循环外建、同一组只编译
+	// 一次（组配置在鉴权快照里共享同一枚只读 matcher，热路径按模型一次查找）。
+	matchers := make(map[int64]*domain.ServiceTierForceMatcher)
 	chunks := chunkIDs(keyIDs, inChunkSize)
 	for i, chunk := range chunks {
 		rows, err := r.client.Key.Query().
@@ -323,10 +326,14 @@ func (r *KeyRepo) LoadKeys(ctx context.Context) (map[string]domain.KeyMeta, erro
 				meta.UserStatus = domain.UserStatus(row.Edges.User.Status)
 				meta.UserMaxConc = row.Edges.User.MaxConcurrency
 			}
-			// 组级 protocol_convert 快照（热路径分支数据源；组软删窗口内
-			// 行仍在 → 值照旧，快照一致性由 Reload 收敛）。
-			if row.Edges.Group != nil {
-				meta.ProtocolConverts = toDomainProtocolConverts(row.Edges.Group.ProtocolConvert)
+			// 组级 protocol_convert / service_tier_force 快照（热路径分支数据源；
+			// 组软删窗口内行仍在 → 值照旧，快照一致性由 Reload 收敛）。
+			if g := row.Edges.Group; g != nil {
+				meta.ProtocolConverts = toDomainProtocolConverts(g.ProtocolConvert)
+				if _, ok := matchers[g.ID]; !ok {
+					matchers[g.ID] = toDomainServiceTierForce(g.ServiceTierForce).Compile()
+				}
+				meta.ServiceTierForce = matchers[g.ID]
 			}
 			out[row.KeyRaw] = meta
 		}
