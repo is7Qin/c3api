@@ -3851,6 +3851,12 @@ export interface components {
             key: string;
             value: string;
         };
+        /** @description 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。跨档位唯一、总数 ≤1000；未知键/别名/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。 */
+        ServiceTierForce: {
+            priority?: string[];
+            ultrafast?: string[];
+            flex?: string[];
+        };
         GroupCreate: {
             name: string;
             /** @description 分组描述（可选）。POST：缺省/null = 空；PUT：缺省/null = 保持原值，显式空串 = 清空 */
@@ -3863,6 +3869,8 @@ export interface components {
             price_multiplier?: number | null;
             /** @description 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向 */
             protocol_convert?: components["schemas"]["GroupProtocolConvert"][];
+            /** @description 分组级强制 service tier 配置。POST：缺省/null 与 {} 同义（无配置）；显式对象 = 落库。PUT：缺省/null = 保持原值，显式 {} = 清空，非空对象 = 全量替换。 */
+            service_tier_force?: components["schemas"]["ServiceTierForce"];
         };
         RuleCreate: {
             name: string;
@@ -3999,6 +4007,7 @@ export interface components {
             PriceMultiplier?: number;
             /** @description 协议转换方向集合（空数组 = off = 不转换；多方向按客户端格式命中） */
             ProtocolConvert?: components["schemas"]["GroupProtocolConvert"][];
+            ServiceTierForce?: components["schemas"]["ServiceTierForce"];
             /** Format: date-time */
             CreatedAt?: string;
             /** Format: date-time */
