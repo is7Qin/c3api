@@ -17,6 +17,73 @@ export default {
     "back": "Back",
     "close": "Close"
   },
+  "probeRules": {
+    "title": "Probe rules",
+    "subtitle": "Ask every account one question on a schedule and flag accounts whose answers look wrong (never affects routing or scheduling)",
+    "newRule": "New rule",
+    "editRule": "Edit rule",
+    "dialogDescription": "The backend runs this rule periodically: every matching account receives this prompt, and its answer is compared against the expected pattern to fill one grid cell.",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "run": "Test now",
+    "runFailed": "Test failed",
+    "runVerdict": "Test result",
+    "runSkipped": "Not probed this round",
+    "runSkippedDetail": "The system is busy (memory budget or a probe already in flight for this account), so no request was sent. This is not a failure — try again shortly.",
+    "deleteDescription": "Deleting the rule “{{name}}” also removes all of its grid cells.",
+    "summary": {
+      "rules": "Rules",
+      "degraded": "Degraded cells",
+      "truncated": "Truncated output share"
+    },
+    "list": {
+      "title": "Rules",
+      "subtitle": "Disabled rules are not polled but keep their configuration and historical cells",
+      "empty": "No probe rules yet"
+    },
+    "columns": {
+      "name": "Name",
+      "model": "Model",
+      "interval": "Interval",
+      "scope": "Account scope",
+      "enabled": "Status",
+      "actions": "Actions"
+    },
+    "scope": {
+      "all": "All accounts",
+      "ungrouped": "Ungrouped only",
+      "group": "Group #{{id}}"
+    },
+    "fields": {
+      "prompt": "Question",
+      "promptHint": "The model sees only this text. Ask for a bare number: the preview channel redacts URLs, so a correct answer containing a link would be judged wrong.",
+      "expectRegex": "Expected answer (regex, optional)",
+      "expectRegexHint": "Leave empty to accept any answer. Anchor it (^...$): a regex cannot tell an answer apart from the model repeating the question.",
+      "interval": "Interval (seconds)",
+      "intervalHint": "At least 60 seconds. A shorter interval burns tokens continuously and stresses the upstream account."
+    },
+    "grid": {
+      "title": "Grid",
+      "subtitle": "Rows are accounts, columns are rules. Red = the model answered but was wrong (three in a row marks it degraded); amber = no answer (credentials/rate limit/timeout), so model quality is unknown; grey = output was truncated; “not probed” = never ran.",
+      "account": "Account",
+      "empty": "No cells yet",
+      "noState": "not probed",
+      "pass": "pass",
+      "answerFail": "wrong answer",
+      "truncated": "truncated",
+      "noAnswer": "no answer"
+    },
+    "verdict": {
+      "outcome": "Verdict",
+      "reason": "Reason",
+      "emptyReason": "(empty: the model answered but was wrong)",
+      "failures": "Consecutive failures",
+      "answerFailures": "Consecutive wrong answers",
+      "httpStatus": "HTTP status",
+      "latency": "Latency",
+      "body": "Upstream response"
+    }
+  },
   "nav": {
     "overview": "Overview",
     "templates": "Templates",
@@ -27,6 +94,7 @@ export default {
     "logs": "Logs",
     "stats": "Stats",
     "rules": "Rules",
+    "probeRules": "Probe rules",
     "redemptions": "Redemption codes",
     "orders": "Payment orders",
     "paymentAccounts": "Payment accounts",

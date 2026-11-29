@@ -17,6 +17,73 @@ export default {
     "back": "返回",
     "close": "关闭"
   },
+  "probeRules": {
+    "title": "探测规则",
+    "subtitle": "定期用一条 prompt 探每个账号，把内容质量不对劲的账号标出来（不影响路由与调度）",
+    "newRule": "新建规则",
+    "editRule": "编辑规则",
+    "dialogDescription": "规则由后端定期执行：命中的每个账号都会收到这条 prompt，答案与期望正则比对后落一个状态格。",
+    "enabled": "已启用",
+    "disabled": "已停用",
+    "run": "立即测试",
+    "runFailed": "测试失败",
+    "runVerdict": "测试结果",
+    "runSkipped": "本轮未探测",
+    "runSkippedDetail": "系统正忙（内存预算或该账号已有探测在飞），本次没有真正发出请求。这不是失败——过一会儿再试即可。",
+    "deleteDescription": "删除规则「{{name}}」后，它的全部状态格会一起消失。",
+    "summary": {
+      "rules": "规则数",
+      "degraded": "降智账号格",
+      "truncated": "输出被截断占比"
+    },
+    "list": {
+      "title": "规则列表",
+      "subtitle": "停用的规则不参与巡检，但保留配置与历史状态格",
+      "empty": "还没有探测规则"
+    },
+    "columns": {
+      "name": "名称",
+      "model": "模型",
+      "interval": "间隔",
+      "scope": "账号范围",
+      "enabled": "状态",
+      "actions": "操作"
+    },
+    "scope": {
+      "all": "全部账号",
+      "ungrouped": "仅未分组",
+      "group": "分组 #{{id}}"
+    },
+    "fields": {
+      "prompt": "提问内容",
+      "promptHint": "模型只会看到这一段。建议要求它「只输出数字」——预览通道会脱敏 URL，含链接的正确答案会被判错。",
+      "expectRegex": "期望答案（正则，可留空）",
+      "expectRegexHint": "留空 = 只要模型答上来就算通过。请使用锚定（^...$）：正则无法区分「模型答了」和「模型复读了题目」。",
+      "interval": "探测间隔（秒）",
+      "intervalHint": "最少 60 秒。间隔太短会持续消耗 token 并给上游账号制造压力。"
+    },
+    "grid": {
+      "title": "状态格",
+      "subtitle": "行 = 账号，列 = 规则。红色格 = 模型答了但答错（连续 3 次即标降智）；琥珀色 = 没拿到答案（凭据/限流/超时），模型质量未知；灰色 = 输出被截断；「未探测」= 还没有跑过。",
+      "account": "账号",
+      "empty": "还没有状态格",
+      "noState": "未探测",
+      "pass": "通过",
+      "answerFail": "答错",
+      "truncated": "截断",
+      "noAnswer": "未答"
+    },
+    "verdict": {
+      "outcome": "判定",
+      "reason": "原因",
+      "emptyReason": "（空：模型答了但答错）",
+      "failures": "连续失败",
+      "answerFailures": "连续答错",
+      "httpStatus": "HTTP 状态",
+      "latency": "耗时",
+      "body": "上游响应"
+    }
+  },
   "nav": {
     "overview": "总览",
     "templates": "模板",
@@ -27,6 +94,7 @@ export default {
     "logs": "日志",
     "stats": "统计",
     "rules": "规则",
+    "probeRules": "探测规则",
     "redemptions": "兑换码",
     "orders": "支付订单",
     "paymentAccounts": "支付账户",

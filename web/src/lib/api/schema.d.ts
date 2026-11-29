@@ -1642,6 +1642,81 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/probe-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 探测规则列表（作用域内全部，含已停用） */
+        get: operations["GetProbeRules"];
+        put?: never;
+        /** 创建探测规则（owner 由作用域决定，请求体不携带） */
+        post: operations["PostProbeRules"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/probe-rules/states": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 账号×规则状态格（分页；可按规则/账号/结论/降智筛选） */
+        get: operations["GetProbeRuleStates"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/probe-rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 单条探测规则 */
+        get: operations["GetProbeRulesId"];
+        put?: never;
+        post?: never;
+        /** 删除探测规则（状态格随外键级联消失） */
+        delete: operations["DeleteProbeRulesId"];
+        options?: never;
+        head?: never;
+        /** 更新探测规则（全字段；任何写操作推进 revision ⇒ 旧状态结论作废） */
+        patch: operations["PatchProbeRulesId"];
+        trace?: never;
+    };
+    "/probe-rules/{id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 规则测试（原样回执 + 判定旁注；**不落库、不推进状态机**） */
+        post: operations["PostProbeRulesIdRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/usage_logs": {
         parameters: {
             query?: never;
@@ -2644,6 +2719,81 @@ export interface paths {
         post?: never;
         /** 删除管理 key（仅本人；软删 + 本实例快照即时移除） */
         delete: operations["DeleteUserManagementKeysId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/supplier/probe-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 探测规则列表（仅本人归属，含已停用） */
+        get: operations["GetSupplierProbeRules"];
+        put?: never;
+        /** 创建探测规则（归属恒为 JWT 本人） */
+        post: operations["PostSupplierProbeRules"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/supplier/probe-rules/states": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 状态格（仅本人规则的格子） */
+        get: operations["GetSupplierProbeRuleStates"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/supplier/probe-rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 单条探测规则（越域 ⇒ 404） */
+        get: operations["GetSupplierProbeRulesId"];
+        put?: never;
+        post?: never;
+        /** 删除探测规则 */
+        delete: operations["DeleteSupplierProbeRulesId"];
+        options?: never;
+        head?: never;
+        /** 更新探测规则 */
+        patch: operations["PatchSupplierProbeRulesId"];
+        trace?: never;
+    };
+    "/api/user/supplier/probe-rules/{id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 规则测试（原样回执 + 判定旁注；不落库） */
+        post: operations["PostSupplierProbeRulesIdRun"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -5868,6 +6018,121 @@ export interface components {
             resolved: boolean;
             order: components["schemas"]["OrderDetail"];
         };
+        ProbeRule: {
+            /** Format: int64 */
+            id: number;
+            /**
+             * Format: int64
+             * @description 0 = 平台规则；>0 = 该供应商。**只读**——由创建时的调用方作用域决定，请求体不携带
+             */
+            owner_uid: number;
+            name: string;
+            /**
+             * Format: int64
+             * @description null = 该 owner 名下全部账号；非 null = 仅该分组内账号。分组被删时退化为全部账号
+             */
+            group_id?: number | null;
+            model: string;
+            /** @description 发给上游的输入。**绝不进日志、绝不进 err_logs** */
+            prompt: string;
+            /** @description 空串 = 只要求 probe 成功；非空 = RE2 匹配 outout_preview。规则作者应使用锚定（正则无法区分「模型答了」与「模型复读了题目」） */
+            expect_regex: string;
+            /** @description 两次探测的最小间隔（秒）。下限 60 与 DB CHECK 同值：更小的值会让抖动计算退化 */
+            interval_s: number;
+            enabled: boolean;
+            /**
+             * Format: int64
+             * @description 任何写操作 +1。状态格按它 fencing：旧 revision 的结论视为无记录（重新从第一轮计数）
+             */
+            revision: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description 建/改规则的请求体。**不含 owner_uid / revision / 时间戳** */
+        ProbeRuleInput: {
+            name: string;
+            /**
+             * Format: int64
+             * @description null/缺省 = 全部账号；0 = 仅未分组账号；n>0 = 该分组
+             */
+            group_id?: number | null;
+            model: string;
+            prompt: string;
+            /** @description 空串/缺省 = 只要求 probe 成功。非空必须是可编译的 RE2（坏正则在写入时拒绝） */
+            expect_regex?: string;
+            /** @description 缺省 300 */
+            interval_s?: number;
+            /** @description 缺省 true */
+            enabled?: boolean;
+        };
+        ProbeRuleListResponse: {
+            items: components["schemas"]["ProbeRule"][];
+        };
+        /** @description 一个「账号 × 规则」状态格。**只存最新结论**，不存历史。 它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。 */
+        ProbeRuleState: {
+            /** Format: int64 */
+            rule_id: number;
+            /** Format: int64 */
+            account_id: number;
+            /**
+             * @description pass = probe 成功且正则匹配（或无正则）；fail = 没拿到预期答案（**含 probe 未成功、含 preview 被截断**）
+             * @enum {string}
+             */
+            outcome: "pass" | "fail";
+            /** @description outcome=fail 时的原因。空串 = probe 成功但正则不匹配（**唯一驱动降智的情形**）； 否则是 domain.ProbeError* 固定文案（probe timed out / upstream rate limited / upstream response missing usable output / codex access token expired …）或 'preview truncated'。**不筛选、不归类、原样返回**——由运维判断这是账号问题 还是我们的问题。 */
+            reason?: string;
+            /** @description **所有** fail 的连续次数（含凭据/限流等未拿到答案的情形） */
+            consecutive_failures: number;
+            /** @description 只统计「模型答了但答错」的连续次数（reason 为空串的 fail）。 凭据过期、限流、超时等**不计入**——那些情况下模型质量未知，标降智是 报告一个没测过的结论。 */
+            consecutive_answer_failures: number;
+            /** @description **派生字段**：outcome==fail 且 consecutive_answer_failures >= 3。不参与路由/调度，不摘账号 */
+            degraded: boolean;
+            /** Format: int64 */
+            rule_revision?: number;
+            /** Format: int64 */
+            identity_revision?: number;
+            /** Format: date-time */
+            observed_at: string;
+            /**
+             * Format: date-time
+             * @description 下一次到期时刻。**持久化**：跳过（抢不到预算/单飞）时也会推进，否则形成饥饿环
+             */
+            next_due_at: string;
+        };
+        ProbeRuleStateListResponse: {
+            items: components["schemas"]["ProbeRuleState"][];
+            /** Format: int64 */
+            total: number;
+        };
+        /** @description 规则测试的可选覆盖（缺省 = 用规则自身字段；用于「改之前先试」） */
+        ProbeRuleRunRequest: {
+            model?: string;
+            prompt?: string;
+            expect_regex?: string;
+            /**
+             * Format: int64
+             * @description 指定单个账号（缺省 = 该规则命中集里的第一个候选账号）
+             */
+            account_id?: number;
+        };
+        /** @description 规则测试的回执：`test` 与账号测试**同结构**（上游原文原样交出）， `verdict` 是**旁注**（若本轮真的探了）。**不落库、不推进状态机**。 */
+        ProbeRuleRunResult: {
+            /** @description true = 本轮**没有探测**（字节预算或账号单飞抢不到）。这不是 fail： 我们没探它，凭什么说它降智。此时 verdict 为 null 且 test 为 null。 */
+            skipped: boolean;
+            verdict?: components["schemas"]["ProbeRuleVerdict"] | null;
+            test: components["schemas"]["AccountTestResult"] | null;
+        };
+        /** @description 判定旁注（**不落库**：规则测试不推进状态机） */
+        ProbeRuleVerdict: {
+            /** @enum {string} */
+            outcome: "pass" | "fail";
+            reason?: string;
+            consecutive_failures: number;
+            consecutive_answer_failures: number;
+            degraded: boolean;
+        };
     };
     responses: {
         /** @description 错误响应 */
@@ -9051,6 +9316,178 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    GetProbeRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 规则列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRuleListResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostProbeRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProbeRuleInput"];
+            };
+        };
+        responses: {
+            /** @description 创建后的规则 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRule"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetProbeRuleStates: {
+        parameters: {
+            query?: {
+                rule_id?: number;
+                account_id?: number;
+                outcome?: "pass" | "fail";
+                degraded?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 状态格 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRuleStateListResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetProbeRulesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 规则 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRule"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    DeleteProbeRulesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 删除成功 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PatchProbeRulesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProbeRuleInput"];
+            };
+        };
+        responses: {
+            /** @description 更新后的规则 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRule"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostProbeRulesIdRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ProbeRuleRunRequest"];
+            };
+        };
+        responses: {
+            /** @description 原样回执（与账号测试同结构）+ verdict 旁注（若本轮真的探了）。 被跳过（忙/预算）时 skipped=true 且 verdict 为 null——**这不是 fail**。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRuleRunResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     GetUsageLogs: {
         parameters: {
             query: {
@@ -10738,6 +11175,178 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeletedResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetSupplierProbeRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 规则列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRuleListResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostSupplierProbeRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProbeRuleInput"];
+            };
+        };
+        responses: {
+            /** @description 创建后的规则 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRule"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetSupplierProbeRuleStates: {
+        parameters: {
+            query?: {
+                rule_id?: number;
+                account_id?: number;
+                outcome?: "pass" | "fail";
+                degraded?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 状态格 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRuleStateListResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetSupplierProbeRulesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 规则 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRule"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    DeleteSupplierProbeRulesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 删除成功 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PatchSupplierProbeRulesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProbeRuleInput"];
+            };
+        };
+        responses: {
+            /** @description 更新后的规则 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRule"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostSupplierProbeRulesIdRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ProbeRuleRunRequest"];
+            };
+        };
+        responses: {
+            /** @description 原样回执 + 判定旁注（被跳过时 skipped=true） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeRuleRunResult"];
                 };
             };
             default: components["responses"]["Error"];

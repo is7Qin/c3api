@@ -4,7 +4,7 @@
 
 import { Link, Outlet, useLocation } from 'react-router-dom'
 import { motion } from 'framer-motion'
-import { LayoutDashboard, Boxes, Users, UserCog, FolderOpen, FileText, BarChart3, ScrollText, Ticket, Coins, Settings, KeyRound, Cpu, Menu, Wallet, HandCoins, Network, CreditCard, Receipt, Landmark } from 'lucide-react'
+import { LayoutDashboard, Boxes, Users, UserCog, FolderOpen, FileText, BarChart3, ScrollText, Ticket, Coins, Settings, KeyRound, Cpu, Menu, Wallet, HandCoins, Network, CreditCard, Receipt, Landmark, Target } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { userApi } from '@/lib/api/client'
@@ -63,6 +63,9 @@ const adminNav: readonly StaticNavItem[] = [
   // 紧跟账号而非跟模板——代理是账号级绑定。
   { to: '/app/proxies', key: 'nav.proxies', icon: Network },
   { to: '/app/rules', key: 'nav.rules', icon: ScrollText },
+  // 探测规则（spec-probe-rules）：紧邻规则——同为「自动化巡检」域，但语义不同
+  // （规则处置故障、探测规则看内容质量）。
+  { to: '/app/probe-rules', key: 'nav.probeRules', icon: Target },
   { to: '/app/users', key: 'nav.users', icon: UserCog },
   { to: '/app/groups', key: 'nav.groups', icon: FolderOpen },
   { to: '/app/logs', key: 'nav.logs', icon: FileText },
