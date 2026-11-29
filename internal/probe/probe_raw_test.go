@@ -157,6 +157,43 @@ func TestProbeWithRawEncodingByContent(t *testing.T) {
 	})
 }
 
+// TestProbeWithRawCodexUsesResponseHeaders codex 族的原文也必须按**真实响应头**
+// 判定 encoding，不能因为「它总是 SSE 文本」就把 header 丢掉。
+//
+// 为什么这条单独存在：codex 走 StreamBodyOnce 这个 seam，响应头不在 probe 包
+// 手里。上一版把它写成 rawBody(scan.body, , )——参数位是空的，于是
+// Content-Encoding 判据对 codex 整条失效。而 codex 恰恰是唯一会用
+// Content-Encoding: gzip 回 SSE 的族，漏掉它就是漏掉最该防的那一类。
+// TestProbeWithRawCodexUsesResponseHeaders codex 族的原文也必须按**真实响应头**
+// 判定 encoding，不能因为「它总是 SSE 文本」就把 header 丢掉。
+//
+// 为什么这条单独存在：codex 走 StreamBodyOnce 这个 seam，响应头不在 probe 包
+// 手里。上一版把它写成 rawBody(scan.body, "", "")——参数位是空的，于是
+// Content-Encoding/Content-Type 判据对 codex 整条失效。
+// Content-Type 透传是最低可观测证据：拿不到它，说明 seam 的 header 根本没接出来。
+//
+// 注：不在这里伪造 Content-Encoding: gzip——Go 的 Transport 会透明解压，造出来
+// 的响应体已经不是压缩字节，测的东西跑到别处去了。压缩判定由
+// TestProbeWithRawEncodingByContent 直接对 rawEncodingFor 钉住。
+func TestProbeWithRawCodexUsesResponseHeaders(t *testing.T) {
+	const terminal = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"}]}}\n\n"
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(terminal))
+	}))
+	defer up.Close()
+
+	spec := staticSpec("")
+	spec.CredentialType = credential.TypeCodexPAT
+	spec.Format = domain.FormatOpenAIResponses
+	spec.Credential = "pat-test"
+	_, raw := newTestProber(t, &rewriteTransport{target: up.URL}).ProbeWithRaw(context.Background(), spec)
+	require.Equal(t, "text/event-stream", raw.ContentType,
+		"codex 原文必须透传真实 Content-Type——拿不到它说明 seam 的 header 没接出来")
+	require.Equal(t, domain.ProbeRawEncodingUTF8, raw.Encoding, "SSE 文本按 utf8")
+	require.NotEmpty(t, raw.Bytes)
+}
+
 // TestProbeWithRawCodexSSEIsToTerminal codex 族：原文是「到终态事件为止的 SSE
 // 文本」，必须含 event: 行、以终态为界，且**不是**完整连接字节流。
 func TestProbeWithRawCodexSSEIsToTerminal(t *testing.T) {

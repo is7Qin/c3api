@@ -870,7 +870,7 @@ func TestProbeCodexNon200CappedWiring(t *testing.T) {
 			p := newTestProber(t, &countCloseTransport{next: &rewriteTransport{target: up.URL}, closes: &closes})
 			transport, err := p.guardedCodexTransport(spec)
 			require.NoError(t, err)
-			gotStatus, body, callErr := sdkbridge.StreamBodyOnce(
+			gotStatus, body, _, callErr := sdkbridge.StreamBodyOnce(
 				context.Background(), spec.Credential, spec.CodexAccountID, transport,
 				codexProbePayload(spec.UpstreamModel, domain.ProbeDefaultInputText),
 				func(rc io.ReadCloser) ([]byte, error) { return io.ReadAll(rc) },

@@ -36,18 +36,20 @@ type BodyReader func(io.ReadCloser) ([]byte, error)
 //   - 200 body 由本函数在 readBody 返回后**恰好关闭一次**；readBody 不得关闭。
 //   - 不带 timeout 参数：期限只由 ctx 决定，不叠加 SDK http.Client.Timeout。
 //   - 不构造 payload、不识别 SSE 终态、不写日志。
+//   - header 是响应头快照（仅需要 Content-Type / Content-Encoding；不暴露 body）。
+//     拿不到响应时返回 nil。
 func StreamBodyOnce(
 	ctx context.Context,
 	token, accountID string,
 	transport http.RoundTripper,
 	payload []byte,
 	readBody BodyReader,
-) (status int, body []byte, err error) {
+) (status int, body []byte, header http.Header, err error) {
 	if transport == nil {
-		return 0, nil, errors.New("sdkbridge: stream body transport is nil")
+		return 0, nil, nil, errors.New("sdkbridge: stream body transport is nil")
 	}
 	if readBody == nil {
-		return 0, nil, errors.New("sdkbridge: stream body reader is nil")
+		return 0, nil, nil, errors.New("sdkbridge: stream body reader is nil")
 	}
 	client := codexsdk.NewHTTPClient(
 		codexsdk.PAT(token, codexsdk.WithPATAccountID(accountID)),
@@ -59,22 +61,22 @@ func StreamBodyOnce(
 		// AuthPermanentlyRevokedError。两者都是 HTTP 响应，按真实状态返回。
 		var revoked *codexsdk.AuthPermanentlyRevokedError
 		if errors.As(callErr, &revoked) {
-			return http.StatusUnauthorized, revoked.Raw, nil
+			return http.StatusUnauthorized, revoked.Raw, nil, nil
 		}
 		var httpErr *codexsdk.HTTPError
 		if errors.As(callErr, &httpErr) {
-			return httpErr.StatusCode, httpErr.Raw, nil
+			return httpErr.StatusCode, httpErr.Raw, nil, nil
 		}
-		return 0, nil, callErr
+		return 0, nil, nil, callErr
 	}
 	if resp == nil {
-		return 0, nil, fmt.Errorf("sdkbridge: stream body got nil response")
+		return 0, nil, nil, fmt.Errorf("sdkbridge: stream body got nil response")
 	}
 	// 200 分支：SDK 返回未关闭的 body，归本函数恰好关闭一次（含 readBody 错误）。
 	defer func() { _ = resp.Body.Close() }()
 	body, readErr := readBody(resp.Body)
 	if readErr != nil {
-		return 0, body, readErr
+		return 0, body, resp.Header, readErr
 	}
-	return resp.StatusCode, body, nil
+	return resp.StatusCode, body, resp.Header, nil
 }
