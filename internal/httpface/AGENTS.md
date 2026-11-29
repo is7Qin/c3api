@@ -6,8 +6,10 @@
 ## 职责 / 入口
 
 - `WriteJSON` / `WriteErr` / `WriteServiceErr`：响应书写与 service 哨兵→HTTP
-  状态的 **唯一映射表**（404/400/409/412/403/401/503/502/500）。400 额外携带
-  统计窗口的机读字段（`errors.As`，禁止字符串嗅探）。
+  状态的 **唯一映射表**（404/400/409/412/403/401/429/500/503/502/500）。400 额外携带
+  统计窗口的机读字段（`errors.As`，禁止字符串嗅探）。captcha 的两个哨兵各占一条：
+  `ErrCaptchaRejected` → 400（普通信封，无 `reason` 等机读字段）、
+  `ErrCaptchaUnavailable` → 503。
 - `Decode(r, v)`：严格 JSON 解码（`DisallowUnknownFields` + trailing-data 检查），
   **1 MiB** 请求体上限。
 - `DecodeLimit(r, v, limit)`：同一实现的**可配置上限**版本；探测端点用

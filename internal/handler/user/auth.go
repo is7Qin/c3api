@@ -5,13 +5,24 @@
 package user
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/is7qin/c3api/internal/auth"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/httpface"
+	"github.com/is7qin/c3api/internal/service"
 	"github.com/is7qin/c3api/pkg/logx"
 )
+
+// captchaToken 可选字段 captcha_token 的投影：缺席/null 与空串同义（= 未提交），
+// 判定权全在 service（面关闭时忽略、开启时 400）。
+func captchaToken(in *string) domain.CaptchaToken {
+	if in == nil {
+		return ""
+	}
+	return domain.CaptchaToken(*in)
+}
 
 // PostUserAuthRegister 注册（signup_enabled 开关检查在 service；注册即登录：
 // 直接签发 JWT 返回，ServerInterface）。code 可选：verif=on 时必填（缺→400 sentinel），verif=off 时忽略。
@@ -25,7 +36,7 @@ func (h *UserAPI) PostUserAuthRegister(w http.ResponseWriter, r *http.Request) {
 	if in.Code != nil {
 		code = *in.Code
 	}
-	u, err := h.svc.RegisterUserWithCode(r.Context(), in.Email, in.Password, code)
+	u, err := h.svc.RegisterUserWithCode(r.Context(), in.Email, in.Password, code, captchaToken(in.CaptchaToken))
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -40,7 +51,7 @@ func (h *UserAPI) PostUserAuthRegisterCode(w http.ResponseWriter, r *http.Reques
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	if err := h.svc.SendRegisterCode(r.Context(), in.Email); err != nil {
+	if err := h.svc.SendRegisterCode(r.Context(), in.Email, captchaToken(in.CaptchaToken)); err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
 	}
@@ -49,13 +60,21 @@ func (h *UserAPI) PostUserAuthRegisterCode(w http.ResponseWriter, r *http.Reques
 
 // PostUserAuthForgotPassword 忘记密码发码（恒 200 反枚举）。发送失败不再静默
 // 吞：记 Warn 后仍返回 200（反枚举语义不变——响应码/体不泄露邮箱是否存在）。
+//
+// **唯一特例**（spec captcha-provider §2.5）：CAPTCHA 判定不参与反枚举——它说的
+// 是"这台客户端没通过人机验证"，与邮箱是否存在无关。被吞掉的话，面开启时该端点
+// 会变成"永远 200 的静默黑洞"（用户看不出要重试、我方零日志）。
 func (h *UserAPI) PostUserAuthForgotPassword(w http.ResponseWriter, r *http.Request) {
 	var in ForgotPasswordRequest
 	if err := httpface.Decode(r, &in); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	if err := h.svc.SendForgotPasswordCode(r.Context(), in.Email); err != nil {
+	if err := h.svc.SendForgotPasswordCode(r.Context(), in.Email, captchaToken(in.CaptchaToken)); err != nil {
+		if errors.Is(err, service.ErrCaptchaRejected) || errors.Is(err, service.ErrCaptchaUnavailable) {
+			httpface.WriteServiceErr(w, err)
+			return
+		}
 		h.log.Warn("user forgot-password: send code failed", logx.Error(err))
 	}
 	httpface.WriteJSON(w, http.StatusOK, SentResponse{Sent: true})
@@ -69,7 +88,7 @@ func (h *UserAPI) PostUserAuthResetPassword(w http.ResponseWriter, r *http.Reque
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	if err := h.svc.ResetPassword(r.Context(), in.Email, in.Code, in.NewPassword); err != nil {
+	if err := h.svc.ResetPassword(r.Context(), in.Email, in.Code, in.NewPassword, captchaToken(in.CaptchaToken)); err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
 	}
@@ -83,7 +102,7 @@ func (h *UserAPI) PostUserAuthLogin(w http.ResponseWriter, r *http.Request) {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	u, err := h.svc.LoginUser(r.Context(), in.Email, in.Password)
+	u, err := h.svc.LoginUser(r.Context(), in.Email, in.Password, captchaToken(in.CaptchaToken))
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return

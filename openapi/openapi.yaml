@@ -4587,12 +4587,14 @@ components:
         email: { type: string }
         password: { type: string }
         code: { type: string, description: "可选：邮箱验证码（mail.register_verification 开启时必填，否则 400 email verification required）" }
+        captcha_token: { type: string, maxLength: 2048, description: "该面启用 CAPTCHA 时必填" }
     UserAuthLogin:
       type: object
       required: [email, password]
       properties:
         email: { type: string }
         password: { type: string }
+        captcha_token: { type: string, maxLength: 2048, description: "该面启用 CAPTCHA 时必填" }
     UserAuthChangePassword:
       type: object
       required: [old_password, new_password]
@@ -4604,11 +4606,13 @@ components:
       required: [email]
       properties:
         email: { type: string }
+        captcha_token: { type: string, maxLength: 2048, description: "该面启用 CAPTCHA 时必填" }
     ForgotPasswordRequest:
       type: object
       required: [email]
       properties:
         email: { type: string }
+        captcha_token: { type: string, maxLength: 2048, description: "该面启用 CAPTCHA 时必填" }
     ResetPasswordRequest:
       type: object
       required: [email, code, new_password]
@@ -4616,6 +4620,7 @@ components:
         email: { type: string }
         code: { type: string }
         new_password: { type: string }
+        captcha_token: { type: string, maxLength: 2048, description: "该面启用 CAPTCHA 时必填" }
     SentResponse:
       type: object
       required: [sent]
