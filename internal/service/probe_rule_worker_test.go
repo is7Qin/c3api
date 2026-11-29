@@ -421,12 +421,14 @@ func TestDueAndMissingCarriesRuleOwnerScope(t *testing.T) {
 //	存活分组    ⇒ 收到 &id（仍然只探该组）
 //	已软删分组  ⇒ 收到 nil（退化为全部账号，与硬删一致）
 //	分组不存在  ⇒ 收到 nil（同上）
-//	group_id=0  ⇒ 收到 nil 且**照常调用**（「未分组」不是「全部」，不能跳过）
+//	group_id=0  ⇒ 收到 nil 且**照常调用**（防御性分支：0 无法入库——
+//	              probe_rules.group_id 是 groups(id) 外键，groups.id 从 1 起；
+//	              写入面也把 0 归一成 NULL）
 //	GetGroup 报错 ⇒ **根本没调用** DueAndMissing（跳过，不扩大探测范围）
 //
-// 变异判别力：把 resolveRuleGroupID 换回裸传 rule.GroupID ⇒ 「已软删」「不存在」
-// 两条子用例红（收到 &id 而不是 nil），「未分组」那条保持绿（它本就传 &0）——
-// 这正是「三态不能合并」的证据。
+// 变异判别力：把 resolveProbeRuleGroupID 换回裸传 rule.GroupID ⇒ 「已软删」「不存在」
+// 两条子用例红（收到 &id 而不是 nil），「group_id=0」那条保持绿（它本就传 &0 ⇒
+// 归一后仍是 nil）——这正是「三态不能合并」的证据。
 func TestWorkerResolvesRuleGroupLiveness(t *testing.T) {
 	liveID := int64(42)
 	goneID := int64(43)
@@ -483,7 +485,7 @@ func TestWorkerResolvesRuleGroupLiveness(t *testing.T) {
 		require.Equal(t, 1, dueCalls, "同上：退化是照常探测")
 	})
 
-	t.Run("group_id=0（未分组）⇒ 传 nil 且照常调用", func(t *testing.T) {
+	t.Run("group_id=0（不可能入库，防御性分支）⇒ 传 nil 且照常调用", func(t *testing.T) {
 		store := newStore(&zeroID, nil, nil)
 		w := newProbeRuleWorker(store, &fakeRuleProber{})
 		w.Tick(context.Background())
@@ -493,8 +495,11 @@ func TestWorkerResolvesRuleGroupLiveness(t *testing.T) {
 			"「未分组」必须**照常探测**：DueAndMissing 的 =0 分支是 NOT EXISTS（不在任何组里），"+
 				"把 0 当成「跳过」会让这条规则永远不探测")
 		require.Nil(t, got,
-			"传的是解析结果；0 必须原样交给 DueAndMissing 的 =0 分支（「不在任何组里」），"+
-				"不能被这里改写成别的语义")
+			"传的是解析结果：0 在这里被归一成 nil（= 该 owner 名下全部账号）。"+
+				"注意 0 在**存储面不可能存在**（probe_rules.group_id 是 groups(id) 外键，"+
+				"groups.id 从 1 起；写入面也把 0 归一成 NULL），所以本用例钉的是防御性分支，"+
+				"不是一条真实的规则形态；把它改成 return rule.GroupID 会让 0 落到"+
+				"NOT EXISTS 分支 = 探 0 个账号 = 静默停摆")
 		require.Empty(t, store.snapGroupCalls(),
 			"**不得**对 0 调 GetGroup：GetGroup(0) 必然 ErrNotFound，"+
 				"会把它误判成「分组读失败」而跳过整条规则")

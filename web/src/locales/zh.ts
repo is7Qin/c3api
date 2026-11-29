@@ -51,7 +51,8 @@ export default {
     },
     "scope": {
       "all": "全部账号",
-      "group": "分组 #{{id}}"
+      "group": "分组 #{{id}}",
+      "groupDeleted": "分组 #{{id}}（已删除）"
     },
     "fields": {
       "prompt": "提问内容",

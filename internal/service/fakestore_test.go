@@ -446,6 +446,11 @@ func (f *fakeStore) CreateGroup(ctx context.Context, g *domain.Group) (*domain.G
 func (f *fakeStore) GetGroup(ctx context.Context, id int64) (*domain.Group, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// probeRuleGroupErr 注入 DB 故障（非 ErrNotFound）：分组存活状态「读不出来」
+	// 是唯一不得退化为「全部账号」的情形，必须能从这条路径注入。
+	if f.probeRuleGroupErr != nil {
+		return nil, f.probeRuleGroupErr
+	}
 	g, ok := f.groups[id]
 	if !ok {
 		return nil, missingErr(id)
