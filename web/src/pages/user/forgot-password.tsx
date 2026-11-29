@@ -24,6 +24,9 @@ export default function ForgotPassword() {
   const [loading, setLoading] = useState(false)
   const [token, setToken] = useState('')
   const [resetKey, setResetKey] = useState(0)
+  // widget 自身故障（脚本被拦/配置错误）：绝不提交——否则服务端只会回 400，在真正的
+  // 故障上再盖一层「人机验证未通过」的误导文案。
+  const [widgetFailed, setWidgetFailed] = useState(false)
   // 两个 step = 两个面（forgot_password / reset_password）：widget 的 action 随 step 切
   // （组件内部 remove(oldWidgetId) → 重新 render，同容器二次 render 不受支持）。
   const purpose: CaptchaPurpose = step === 'email' ? 'forgot_password' : 'reset_password'
@@ -51,6 +54,7 @@ export default function ForgotPassword() {
           resetKey={resetKey}
           // 只收本 action 的 token：切 step 的那一帧旧 widget 仍可能回调。
           onToken={(value, from) => { if (from === purpose) setToken(value) }}
+          onStateChange={s => setWidgetFailed(s === 'failed')}
         />
       )}
       {gate === 'misconfigured' && (
@@ -66,6 +70,7 @@ export default function ForgotPassword() {
   const requestCode = async () => {
     if (!email.trim()) { setErr(t('user.forgot.emailRequired')); return }
     // 门在 action 函数**里面**（不能只靠 disabled 按钮：Enter 直提会绕过它）。
+    if (gate === 'on' && widgetFailed) { setErr(t('captcha.widgetBlocked')); return }
     if (gate === 'on' && !token) { setErr(t('captcha.pending')); return }
     setLoading(true); setErr(''); setMsg('')
     try {
@@ -76,6 +81,7 @@ export default function ForgotPassword() {
   }
   const reset = async () => {
     if (!code.trim() || !newPassword) { setErr(t('user.forgot.required')); return }
+    if (gate === 'on' && widgetFailed) { setErr(t('captcha.widgetBlocked')); return }
     if (gate === 'on' && !token) { setErr(t('captcha.pending')); return }
     setLoading(true); setErr('')
     try {

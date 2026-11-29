@@ -2912,6 +2912,10 @@ export default {
     "failed": "Human verification failed; please try again",
     "busy": "Too many attempts; please try again later",
     "unavailable": "Human verification is temporarily unavailable",
-    "retry": "Retry"
+    "retry": "Retry",
+    "widgetScript": "Human verification failed to load: check your network, or disable ad blockers/proxies and reload",
+    "widgetChallenge": "Human verification failed temporarily; please retry",
+    "widgetConfig": "Human verification is misconfigured; contact your administrator (error code below)",
+    "widgetBlocked": "Human verification is unavailable; follow the message above and retry"
   }
 } as const;
