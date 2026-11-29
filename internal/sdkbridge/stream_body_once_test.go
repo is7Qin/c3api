@@ -43,7 +43,7 @@ func TestStreamBodyOnceSuccessClosesOnce(t *testing.T) {
 	tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body}, nil
 	})
-	status, got, err := sdkbridge.StreamBodyOnce(
+	status, got, _, err := sdkbridge.StreamBodyOnce(
 		context.Background(), "pat", "acct", tr, testPayload(), readAllBody,
 	)
 	require.NoError(t, err)
@@ -57,7 +57,7 @@ func TestStreamBodyOnceReadErrorClosesOnce(t *testing.T) {
 	tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body}, nil
 	})
-	status, _, err := sdkbridge.StreamBodyOnce(
+	status, _, _, err := sdkbridge.StreamBodyOnce(
 		context.Background(), "pat", "acct", tr, testPayload(),
 		func(rc io.ReadCloser) ([]byte, error) {
 			_, _ = io.Copy(io.Discard, rc)
@@ -77,7 +77,7 @@ func TestStreamBodyOnceNon200ReturnsStatusAndRaw(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: body}, nil
 			})
 			readCalled := false
-			gotStatus, raw, err := sdkbridge.StreamBodyOnce(
+			gotStatus, raw, _, err := sdkbridge.StreamBodyOnce(
 				context.Background(), "pat", "acct", tr, testPayload(),
 				func(io.ReadCloser) ([]byte, error) {
 					readCalled = true
@@ -97,7 +97,7 @@ func TestStreamBodyOnceTransportErrors(t *testing.T) {
 	base := roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("dial failed")
 	})
-	status, body, err := sdkbridge.StreamBodyOnce(
+	status, body, _, err := sdkbridge.StreamBodyOnce(
 		context.Background(), "pat", "acct", base, testPayload(), readAllBody,
 	)
 	require.Error(t, err)
@@ -105,12 +105,12 @@ func TestStreamBodyOnceTransportErrors(t *testing.T) {
 	require.Nil(t, body)
 
 	// nil transport / nil reader 是装配错误，不 panic。
-	status, body, err = sdkbridge.StreamBodyOnce(context.Background(), "pat", "acct", nil, testPayload(), readAllBody)
+	status, body, _, err = sdkbridge.StreamBodyOnce(context.Background(), "pat", "acct", nil, testPayload(), readAllBody)
 	require.Error(t, err)
 	require.Zero(t, status)
 	require.Nil(t, body)
 
-	status, body, err = sdkbridge.StreamBodyOnce(context.Background(), "pat", "acct", base, testPayload(), nil)
+	status, body, _, err = sdkbridge.StreamBodyOnce(context.Background(), "pat", "acct", base, testPayload(), nil)
 	require.Error(t, err)
 	require.Zero(t, status)
 	require.Nil(t, body)
@@ -121,7 +121,7 @@ func TestStreamBodyOnceRevoked401(t *testing.T) {
 	tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: body}, nil
 	})
-	status, raw, err := sdkbridge.StreamBodyOnce(
+	status, raw, _, err := sdkbridge.StreamBodyOnce(
 		context.Background(), "pat-bad", "acct", tr, testPayload(), readAllBody,
 	)
 	require.NoError(t, err)
@@ -137,7 +137,7 @@ func TestStreamBodyOnceCanceledPrefersTransportError(t *testing.T) {
 		<-req.Context().Done()
 		return nil, req.Context().Err()
 	})
-	status, body, err := sdkbridge.StreamBodyOnce(ctx, "pat", "acct", tr, testPayload(), readAllBody)
+	status, body, _, err := sdkbridge.StreamBodyOnce(ctx, "pat", "acct", tr, testPayload(), readAllBody)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, status)
 	require.Nil(t, body)

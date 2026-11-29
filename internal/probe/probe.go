@@ -268,7 +268,7 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	var scan codexBodyScan
-	status, body, callErr := sdkbridge.StreamBodyOnce(
+	status, body, hdr, callErr := sdkbridge.StreamBodyOnce(
 		ctx, spec.Credential, spec.CodexAccountID, transport,
 		codexProbePayload(spec.UpstreamModel, spec.Input),
 		func(rc io.ReadCloser) ([]byte, error) {
@@ -290,7 +290,7 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 					Error:      classifyUpstreamStatus(status),
 					Detail:     errorCodeDetail(body),
 				},
-				rawBody(scan.body, "", "")
+				rawBody(scan.body, hdr.Get("Content-Type"), hdr.Get("Content-Encoding"))
 		}
 		return domain.ProbeResult{Error: classifyTransportError(callErr)}, domain.ProbeRawBody{}
 	}
@@ -299,7 +299,7 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 	if status != http.StatusOK {
 		res.Error = classifyUpstreamStatus(status)
 		res.Detail = errorCodeDetail(body)
-		return res, rawBody(scan.body, "", "")
+		return res, rawBody(scan.body, hdr.Get("Content-Type"), hdr.Get("Content-Encoding"))
 	}
 	if scan.overflow {
 		res.Error = domain.ProbeErrorBodyTooLarge
@@ -308,11 +308,11 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 	if scan.success {
 		res.Success = true
 		res.OutputPreview = scan.preview
-		return res, rawBody(scan.body, "", "")
+		return res, rawBody(scan.body, hdr.Get("Content-Type"), hdr.Get("Content-Encoding"))
 	}
 	res.Error = scan.errMsg
 	res.Detail = scan.detail
-	return res, rawBody(scan.body, "", "")
+	return res, rawBody(scan.body, hdr.Get("Content-Type"), hdr.Get("Content-Encoding"))
 }
 
 // codexProbePayload 是 codex 探测的生产请求体：`input` 必须实际存在且非空
