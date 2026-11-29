@@ -55,7 +55,7 @@ type probeRuleStore interface {
 	DueAndMissing(ctx context.Context, ruleID, ruleRevision int64, groupID *int64,
 		ownerScope domain.AccountScope, now time.Time, limit int) ([]repository.DueRow, error)
 	SaveState(ctx context.Context, state domain.ProbeRuleState) error
-	AdvanceDueBulk(ctx context.Context, rows []repository.AdvanceDue) error
+	AdvanceDueBulk(ctx context.Context, rows []repository.AdvanceDue) (int64, error)
 	AcquireRuleTickLock(ctx context.Context, ruleID int64) (release func(), ok bool, err error)
 }
 
@@ -207,7 +207,10 @@ func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRul
 	if len(skipped) > 0 {
 		// **一次批量 UPDATE，不是 N 次。** 每个 AdvanceDue 都必须带**自己那行的**
 		// rule_revision 与 identity_revision（B2：identity_revision 是账号级的）。
-		_ = w.store.AdvanceDueBulk(ctx, skipped)
+		// 返回值是观测面（命中行数），驱动不了控制流：命中 0 行与写失败对 worker 的
+		// 后果相同——下一 tick 重新入选，都是「没有假装探过」。不记日志是因为这里
+		// 没有可以据以行动的决策（spec §7：worker 不新增日志字段）。
+		_, _ = w.store.AdvanceDueBulk(ctx, skipped)
 	}
 }
 

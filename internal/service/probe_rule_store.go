@@ -38,8 +38,8 @@ type ProbeRuleStore interface {
 		ownerScope domain.AccountScope, now time.Time, limit int) ([]repository.DueRow, error)
 	// SaveState 覆盖写一个状态格。
 	SaveState(ctx context.Context, state domain.ProbeRuleState) error
-	// AdvanceDueBulk 一次推进整批被跳过的账号（B2）。
-	AdvanceDueBulk(ctx context.Context, rows []repository.AdvanceDue) error
+	// AdvanceDueBulk 一次推进整批被跳过的账号（B2），返回命中行数。
+	AdvanceDueBulk(ctx context.Context, rows []repository.AdvanceDue) (int64, error)
 	// ListProbeRuleStates 分页列出状态格 + 总数。
 	ListProbeRuleStates(ctx context.Context, q repository.ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error)
 	// AcquireRuleTickLock 跨实例互斥（按规则）。

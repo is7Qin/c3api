@@ -123,12 +123,12 @@ func (f *fakeProbeRuleStore) SaveState(_ context.Context, s domain.ProbeRuleStat
 	return nil
 }
 
-func (f *fakeProbeRuleStore) AdvanceDueBulk(_ context.Context, rows []repository.AdvanceDue) error {
+func (f *fakeProbeRuleStore) AdvanceDueBulk(_ context.Context, rows []repository.AdvanceDue) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.advanceCalls++
 	f.advanced = append(f.advanced, rows)
-	return nil
+	return int64(len(rows)), nil
 }
 
 func (f *fakeProbeRuleStore) AcquireRuleTickLock(context.Context, int64) (func(), bool, error) {
