@@ -22,7 +22,7 @@ import (
 // 这里钉「跑起来是什么结果」。只红一条说明错在结构或错在接线，两条都红才说明
 // 实现真的错了。
 //
-// 全部用例在未配置 TEST_DATABASE_URL 时由 pgtest 自行 skip。
+// 全部用例在未配置测试库时由 pgtest 自行 skip（它统一守护 DSN 的读取面）。
 
 // seedProbeRule 建一条平台规则（owner_uid=0）。
 func seedProbeRule(t *testing.T, repos *repository.Repository, name string, groupID *int64) domain.ProbeRule {
