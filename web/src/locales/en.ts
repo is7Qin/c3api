@@ -896,6 +896,7 @@ export default {
     },
     "protocolConvertHint": "Multiple directions can be selected at once; none selected = off (no conversion)",
     "serviceTierForceLabel": "Forced service tier",
+    "serviceTierForceToggle": "More settings",
     "serviceTierForceHint": "Only requests whose final upstream format is Responses are affected; takes precedence over the global service tier policy. Exact model names, case-sensitive, and each model may appear in one tier only.",
     "serviceTierForceEditHint": "Leave untouched to keep the current config; clearing every tier turns the forced tier off (explicit clear).",
     "serviceTierForcePlaceholder": "gpt-6.2-sol, gpt-6.2-astra",

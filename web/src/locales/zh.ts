@@ -896,6 +896,7 @@ export default {
     },
     "protocolConvertHint": "多方向可同时勾选；全不勾 = 关闭（不转换）",
     "serviceTierForceLabel": "强制 service tier",
+    "serviceTierForceToggle": "更多设置",
     "serviceTierForceHint": "仅对最终上行格式为 Responses 的请求生效；优先于全局 service tier 策略。模型名精确匹配、区分大小写，且同一模型只能出现在一个档位。",
     "serviceTierForceEditHint": "不改动则保持原配置；清空全部档位 = 关闭强制（显式清空）。",
     "serviceTierForcePlaceholder": "gpt-6.2-sol, gpt-6.2-astra",
