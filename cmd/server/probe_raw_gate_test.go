@@ -30,37 +30,39 @@ var rulesCallers = []string{
 	"internal/service",
 }
 
-// TestRulesPathNeverCallsProbeWithRaw 门禁：规则 / 巡检 / 批量路径的调用点是
-// `Probe`（或 `AccountProber`），**绝不**是 `ProbeWithRaw`。
+// rawCallRe 匹配**调用点**而不是裸符号名。
 //
-// 唯一允许出现 ProbeWithRaw 的非测试文件是两处定义/接线：
-//   - internal/probe/probe.go（方法定义本身）
-//   - internal/service/probe.go（ProbeAccountRaw 绑定 exec）
-//   - internal/handler/account_probe.go（/test 端点经 service.ProbeAccountRaw）
+// 为什么必须是调用点：`func (p *Prober) ProbeWithRaw` 是定义，它本身就含裸符号。
+// 按裸符号匹配的话 internal/probe 与 internal/service 永远命中自己的定义行，
+// 只能被 continue 掉——那正是本门上一版半空转的原因（真正被检查的包所剩无几）。
 //
-// 任何其它非测试 Go 文件出现 ProbeWithRaw 都让本门失败。
+// 判据取「.)ProbeWithRaw(」与「.)ProbeAccountRaw(」：接收者可以是任意表达式，
+// 这样 p.ProbeWithRaw(...)、s.rawProber.ProbeWithRaw(...)、getProber().ProbeWithRaw(...)
+// 都命中，而方法定义（`func (p *Prober) ProbeWithRaw(`）里符号后紧跟的是参数表、
+// 前面不是 `.`，不命中。
+var rawCallRe = regexp.MustCompile(`\.(ProbeWithRaw|ProbeAccountRaw)\s*\(`)
+
+// TestRulesPathNeverCallsProbeWithRaw 门禁：规则 / 巡检 / 批量路径的**调用点**
+// 绝不出现原文通道。
 func TestRulesPathNeverCallsProbeWithRaw(t *testing.T) {
 	root := repoRootForGate(t)
+
+	// 允许出现调用点的文件：唯一的人工入口及其绑定点。
 	allowed := map[string]bool{
-		filepath.Join("internal", "probe", "probe.go"):           true, // 定义
-		filepath.Join("internal", "service", "probe.go"):         true, // ProbeAccountRaw → exec
-		filepath.Join("internal", "handler", "account_probe.go"): true, // /test 端点（唯一人工入口）
-		filepath.Join("internal", "service", "service.go"):       true, // Deps/字段声明
-		// 只有**注释**提到符号（ProbeResult 的文档指向原文通道），没有任何调用点。
-		filepath.Join("internal", "domain", "probe.go"): true,
-		// 只有**注释**提到符号（ProbeResult 的文档指向原文通道），没有任何调用点。
-		filepath.Join("internal", "domain", "probe.go"):     true,
-		filepath.Join("cmd", "server", "wiring_billing.go"): true, // 装配点
+		// ProbeAccountRaw 绑定 s.rawProber.ProbeWithRaw（原文通道的唯一绑定点）。
+		filepath.Join("internal", "service", "probe.go"): true,
+		// /test 端点调 service.ProbeAccountRaw。
+		filepath.Join("internal", "handler", "account_probe.go"): true,
 	}
+
 	var offenders []string
 	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
 		if info.IsDir() {
-			// 第三方/生成物/前端不属本门作用域。
-			base := info.Name()
-			if base == ".git" || base == "node_modules" || base == "web" || base == "vendor" || base == ".tmpwork" {
+			switch info.Name() {
+			case ".git", "node_modules", "web", "vendor", ".tmpwork", ".omo":
 				return filepath.SkipDir
 			}
 			return nil
@@ -76,7 +78,7 @@ func TestRulesPathNeverCallsProbeWithRaw(t *testing.T) {
 		if rerr != nil {
 			return rerr
 		}
-		if !strings.Contains(string(data), "ProbeWithRaw") {
+		if !rawCallRe.Match(data) {
 			return nil
 		}
 		if !allowed[rel] {
@@ -85,28 +87,28 @@ func TestRulesPathNeverCallsProbeWithRaw(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
-	require.Empty(t, offenders, "ProbeWithRaw 只允许出现在定义/接线/唯一人工入口；以下文件越界：%v", offenders)
+	require.Empty(t, offenders,
+		"原文通道的调用点只允许出现在唯一人工入口及其绑定点；以下文件越界：%v", offenders)
 
-	// 作用域内的规则/巡检包必须完全不出现这个符号（比上面的白名单更严）。
+	// 规则/巡检/批量包**逐个**检查，缺目录即失败（不再静默 continue）。
+	// 这些包里连调用点都不许有——它们是 2/8 MiB 常驻的真正风险面。
 	for _, pkg := range rulesCallers {
-		entries, derr := os.ReadDir(filepath.Join(root, pkg))
-		if derr != nil {
-			continue
-		}
+		dir := filepath.Join(root, pkg)
+		entries, derr := os.ReadDir(dir)
+		require.NoError(t, derr, "规则/批量包目录必须存在：%s（本门不得因路径不存在而空转）", pkg)
+
+		checked := 0
 		for _, e := range entries {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
 				continue
 			}
-			if pkg == "internal/probe" || pkg == "internal/service" {
-				continue // 定义与唯一绑定点（上面已按文件白名单钉过）
-			}
-			data, rerr := os.ReadFile(filepath.Join(root, pkg, e.Name()))
+			data, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
 			require.NoError(t, rerr)
-			require.NotContains(t, string(data), "ProbeWithRaw",
-				"%s/%s 属规则/批量路径，不得消费原文通道（2/8 MiB 不进批量循环）", pkg, e.Name())
-			require.NotContains(t, string(data), "ProbeAccountRaw",
-				"%s/%s 属规则/批量路径，不得调用 ProbeAccountRaw", pkg, e.Name())
+			checked++
+			require.NotRegexp(t, rawCallRe, string(data),
+				"%s/%s 属规则/批量路径，不得调用原文通道（2/8 MiB 不进批量循环）", pkg, e.Name())
 		}
+		require.NotZero(t, checked, "%s 未检查到任何非测试 Go 文件：本门在该包上空转", pkg)
 	}
 }
 
@@ -128,12 +130,12 @@ func TestRawProberWiringSingleInstance(t *testing.T) {
 	require.NotNil(t, proberMatch, "wiring_billing.go 必须显式装配 Deps.Prober")
 	require.NotNil(t, rawMatch, "wiring_billing.go 必须显式装配 Deps.RawProber（否则 /test 恒 500）")
 	require.Equal(t, proberMatch[1], rawMatch[1],
-		"Prober 与 RawProber 必须指向同一个探测执行器实例（%s vs %s）", proberMatch[1], rawMatch[1])
+		"Prober 与 RawProber 必须指向同一个执行器实例（%q vs %q）——两个实例＝两套连接池与两套缓存", proberMatch[1], rawMatch[1])
 
-	name := proberMatch[1]
-	assignRe := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(name) + `\s*:?=\s*accountprobe\.New\(`)
-	require.Len(t, assignRe.FindAllString(src, -1), 1,
-		"%s 必须恰好由一次 accountprobe.New(...) 赋值（两次构造 = 两个实例）", name)
+	// 该标识符在本文件里只准出现一次 accountprobe.New(...) 构造。
+	ctorRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(proberMatch[1]) + `\s*:?=\s*accountprobe\.New\(`)
+	require.Equal(t, 1, len(ctorRe.FindAllString(src, -1)),
+		"执行器标识符 %q 必须恰好构造一次（accountprobe.New）", proberMatch[1])
 
 	// 编译期孪生断言：同一个 *probe.Prober 同时满足两个并列接口。
 	var p *accountprobe.Prober

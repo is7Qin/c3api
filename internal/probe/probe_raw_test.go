@@ -93,23 +93,56 @@ func TestProbeWithRawTransportFailureHasNoBody(t *testing.T) {
 	require.False(t, raw.Truncated)
 }
 
-// TestProbeWithRawImageEncodingBase64 images 族：原文按 base64 标记（二进制可能
-// 不是合法 UTF-8），内容仍是上游字节原样。
-func TestProbeWithRawImageEncodingBase64(t *testing.T) {
-	const upstream = `{"data":[{"b64_json":"aGVsbG8="}]}`
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(upstream))
-	}))
-	defer up.Close()
+// TestProbeWithRawEncodingByContent 原文的 encoding 按**响应体实际字节**判定，
+// 不按调用方（族）假定：合法 UTF-8 一律 utf8，非 UTF-8 一律 base64。
+//
+// 为什么这是判据而不是细节：回执承诺「逐字」。非 UTF-8 字节进 Go string 再
+// JSON 编码会被替换成 U+FFFD，原文不可逆地毁掉。所以只要字节不是合法 UTF-8，
+// 就必须用 base64 承载——与它来自哪个端点无关（网关错误页、误配上游都可能）。
+func TestProbeWithRawEncodingByContent(t *testing.T) {
+	t.Run("合法 UTF-8 JSON ⇒ utf8", func(t *testing.T) {
+		const upstream = `{"data":[{"b64_json":"aGVsbG8="}]}`
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(upstream))
+		}))
+		defer up.Close()
 
-	// contentImageSpec 的 base_url 是占位；换成真实上游地址。
-	spec := contentImageSpec(domain.ProbeImageModeGenerations, "")
-	spec.BaseURL = up.URL
-	res, raw := newTestProber(t, nil).ProbeWithRaw(context.Background(), spec)
-	require.True(t, res.Success, res.Error)
-	require.Equal(t, domain.ProbeRawEncodingBase64, raw.Encoding, "图片族原文必须标记 base64（不是 UTF-8 文本）")
-	require.Equal(t, upstream, string(raw.Bytes), "标记归标记，内容仍是上游字节原样（编码在呈现层做）")
+		spec := contentImageSpec(domain.ProbeImageModeGenerations, "")
+		spec.BaseURL = up.URL
+		res, raw := newTestProber(t, nil).ProbeWithRaw(context.Background(), spec)
+		require.True(t, res.Success, res.Error)
+		require.Equal(t, domain.ProbeRawEncodingUTF8, raw.Encoding, "合法 UTF-8 必须按 utf8 回执（不需要 base64 膨胀）")
+		require.Equal(t, upstream, string(raw.Bytes), "内容永远是上游字节原样")
+	})
+
+	t.Run("非 UTF-8 二进制 ⇒ base64", func(t *testing.T) {
+		bin := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00}
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(bin)
+		}))
+		defer up.Close()
+
+		spec := contentImageSpec(domain.ProbeImageModeGenerations, "")
+		spec.BaseURL = up.URL
+		_, raw := newTestProber(t, nil).ProbeWithRaw(context.Background(), spec)
+		require.Equal(t, domain.ProbeRawEncodingBase64, raw.Encoding, "非 UTF-8 字节必须 base64，否则原文被 U+FFFD 毁掉")
+		require.Equal(t, bin, raw.Bytes, "字节必须逐字保留")
+	})
+
+	t.Run("声明 image/* 但字节碰巧是合法 UTF-8 ⇒ 仍 base64", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("plain ascii"))
+		}))
+		defer up.Close()
+
+		spec := contentImageSpec(domain.ProbeImageModeGenerations, "")
+		spec.BaseURL = up.URL
+		_, raw := newTestProber(t, nil).ProbeWithRaw(context.Background(), spec)
+		require.Equal(t, domain.ProbeRawEncodingBase64, raw.Encoding, "Content-Type 明确是二进制类时必须 base64")
+	})
 }
 
 // TestProbeWithRawCodexSSEIsToTerminal codex 族：原文是「到终态事件为止的 SSE
@@ -159,13 +192,16 @@ func TestProbeNilProberWithRawDoesNotPanic(t *testing.T) {
 	})
 }
 
-// TestProbeWithRawBodyTooLargeHasNoTruncatedBody 超过 2 MiB：结论走固定文案
-// `response exceeds 2 MiB`，body 为空——没有「截断的前缀」被当成原文回执。
+// TestProbeWithRawBodyTooLargeKeepsPrefixAndFlagsTruncated 超过 2 MiB：结论走
+// 固定文案 `response exceeds 2 MiB`，但回执**仍给出读到的前缀**并置 truncated。
 //
-// 语义澄清：本实现**不保留**超限前缀（readLimitedBody 在溢出时直接丢弃 body），
-// 因此 response.truncated 恒 false 而 error 非空；契约保留 truncated 字段是为
-// 了给「截断」一个不与 64 KiB preview 位混淆的落点。
-func TestProbeWithRawBodyTooLargeHasNoTruncatedBody(t *testing.T) {
+// 为什么不能只回空 body：排障时「前面这些是好的、后面被截掉了」与「什么都没拿到」
+// 是两个完全不同的诊断结论。截断前缀加上 error 文案足以定位问题，而空 body 只剩
+// 一个错误码。
+//
+// truncated 是 body 上限位（2/8 MiB），与 ProbeResult.PreviewTruncated（64 KiB）
+// 是两个不同的位。
+func TestProbeWithRawBodyTooLargeKeepsPrefixAndFlagsTruncated(t *testing.T) {
 	big := strings.Repeat("a", domain.ProbeMaxBodyBytes+1024)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -175,6 +211,7 @@ func TestProbeWithRawBodyTooLargeHasNoTruncatedBody(t *testing.T) {
 
 	res, raw := newTestProber(t, nil).ProbeWithRaw(context.Background(), staticSpec(up.URL))
 	require.Equal(t, domain.ProbeErrorBodyTooLarge, res.Error)
-	require.Empty(t, raw.Bytes, "溢出上限时不得回执截断前缀（它不是完整原文）")
-	require.False(t, raw.Truncated, "truncated 是 body 上限位；本实现溢出即走 error，不置位")
+	require.NotEmpty(t, raw.Bytes, "超限也必须回执读到的前缀——「拿到一部分」与「什么都没拿到」是不同的诊断结论")
+	require.LessOrEqual(t, len(raw.Bytes), domain.ProbeMaxBodyBytes, "前缀不得超过上限")
+	require.True(t, raw.Truncated, "body 确实被上限截断，必须置位")
 }
