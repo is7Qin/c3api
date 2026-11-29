@@ -214,6 +214,19 @@ func fnv1a64(a, b int64) uint64 {
 //
 // span 用显式比较赋值而非 max() 内建：本包不假设 go.mod 的 go 行够高（实际上
 // 够高，但显式写法在阅读时不需要去查版本）。
+//
+// ⚠ 两道闸**都不许删**，且它们保护的东西不同（变异测试实测，见报告 M3）：
+//
+//	① intervalS < minIntervalS ⇒ 兜底成 minIntervalS
+//	   保护「抖动基准」：没有它，interval=4 的规则会以 4s 为基准抖 ±30s，负抖动把
+//	   下一次探测排到**过去**。今天 tickSeconds 那道闸恰好也把 span 抬到 30，于是
+//	   两者在当前常量下**重叠**——但重叠是巧合，不是设计：`tickSeconds=30` 与
+//	   `minIntervalS/5=12` 随时可能被分别调整。
+//	② span ≤ tick 下限
+//	   保护「抖动不被 tick 粒度吃掉」，并且是 `2*span+1` 恒为正的**直接**原因。
+//
+// 只留②时本函数仍不除零（模数奇数次幂恒 ≠ 0），所以「不 panic」这条测试对①是
+// 盲的——这正是必须把①写成显式兜底 + 显式注释、而不指望测试兜住的原因。
 func jitterSeconds(ruleID, accountID int64, intervalS int) int {
 	if intervalS < minIntervalS {
 		intervalS = minIntervalS // 兜底：绝不除零

@@ -243,23 +243,45 @@ func TestJitterSpanAtLeastTick(t *testing.T) {
 	require.GreaterOrEqual(t, big, -120)
 }
 
-// TestJitterNoDivideByZero 是**上一版 panic 的回归锚点**：
-// jitterSeconds(1,1,4) 与 (1,1,0) 都不 panic 且返回有界值。
+// TestJitterNoDivideByZero 是**除零 panic 的回归锚点**，同时钉住「小于下限的
+// interval 必须被兜底成 minIntervalS」这条真正的不变量。
 //
-// 上一版是 `x % (interval_s/5)`：interval_s=4 ⇒ 4/5=0 ⇒ `integer divide by zero`
-// ⇒ 落在 worker goroutine 里没人 recover ⇒ **整个进程崩**。
+// 历史形态是 `x % (interval_s/5)`：interval_s=4 ⇒ 4/5=0 ⇒ `integer divide by
+// zero` ⇒ 落在 worker goroutine 里没人 recover ⇒ **整个进程崩**。
+//
+// ⚠ 现在的实现**结构上**已经不可能除零（模数是 `2*span+1`，它奇数次幂恒 ≠ 0），
+// 所以「不 panic」这一条单独已经不构成证据——去掉 minIntervalS 兜底时它仍然绿
+// （变异实测，见报告 M3 第一轮）。因此本用例必须同时钉住**兜底真的发生了**：
+//
+//	interval < minIntervalS ⇒ 结果与 interval==minIntervalS 逐值相同
+//
+// 这条才是兜底的观测面。没有它，jitter 会以 interval=4s 为基准抖动 ±30s ⇒
+// 负抖动把下一次探测排到**过去**（立即重新到期），正是饥饿环的入口。
 func TestJitterNoDivideByZero(t *testing.T) {
 	for _, interval := range []int{0, 1, 4, 5, 59, -1, -100} {
-		// 不 panic 就是第一层证据（panic 会让整个测试进程崩，测试变红）。
+		// 不 panic 是第一层证据（panic 会让整个测试进程崩，测试变红）。
 		j := jitterSeconds(1, 1, interval)
-		// 兜底成 minIntervalS=60 ⇒ span=max(60/5, 30)=30。
 		require.LessOrEqual(t, j, tickSeconds, "interval=%d 时必须被兜底成有界值", interval)
 		require.GreaterOrEqual(t, j, -tickSeconds)
 	}
+
+	// → **兜底发生**的证据：多个 (rule, account) 采样下，低于下限的 interval 与
+	// interval==minIntervalS 的结果必须完全一致（同一个 span、同一个哈希取模）。
+	// 去掉 minIntervalS 兜底（span 直接取 interval/5）时这条红。
+	for _, interval := range []int{0, 1, 4, 5, 59, -1, -100} {
+		for _, ruleID := range []int64{1, 2, 77} {
+			for _, accountID := range []int64{1, 13, 500} {
+				require.Equal(t,
+					jitterSeconds(ruleID, accountID, minIntervalS),
+					jitterSeconds(ruleID, accountID, interval),
+					"interval=%d 必须兜底成 minIntervalS=%d（rule=%d account=%d）",
+					interval, minIntervalS, ruleID, accountID)
+			}
+		}
+	}
+
 	// 特别是 5 这个「阴险」值：5/5=1 ⇒ 上一版 x%2 虽不崩但 jitter 几乎恒 0。
-	// 现在它同样被兜底成 minIntervalS。
-	require.Equal(t, jitterSeconds(1, 1, 60), jitterSeconds(1, 1, 5),
-		"interval<minIntervalS 一律兜底成 minIntervalS")
+	require.Equal(t, jitterSeconds(1, 1, minIntervalS), jitterSeconds(1, 1, 5))
 }
 
 // TestJitterIsDeterministic：同一 (rule, account, interval) 恒返回同一值
