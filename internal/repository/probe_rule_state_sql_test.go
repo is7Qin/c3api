@@ -180,36 +180,10 @@ func TestAdvanceDueBulkPerRowIdentityRevision(t *testing.T) {
 	require.NotContains(t, sql, "CONSECUTIVE_")
 }
 
-// TestAdvanceDueBulkArraysMustBeEqualLength：不等长 ⇒ 显式错误，**不执行 SQL**。
-//
-// 不等长时 unnest 多 SRF 的位置配对行为依赖 PG 版本；必须显式拒绝，不能靠巧合。
-func TestAdvanceDueBulkArraysMustBeEqualLength(t *testing.T) {
-	// 直接测断言函数本身（打包路径由 advanceDueChunk 调用它；那里六者同源，
-	// 长度必然相等，但断言是防将来有人改成按需构造）。
-	require.NoError(t, assertEqualLen(3, 3, 3, 3, 3, 3, 3))
-	require.NoError(t, assertEqualLen(0))
-
-	err := assertEqualLen(3, 3, 3, 3, 2, 3, 3)
-	require.Error(t, err, "不等长必须显式报错")
-	require.Contains(t, err.Error(), "equal length")
-	require.Contains(t, err.Error(), "array 3 has 2, want 3", "错误必须点出是哪个数组、差多少")
-}
-
-// TestAdvanceDueBulkDoesNotExecuteOnMismatch：走真实打包路径，断言不等长时
-// 没有任何 SQL 被执行。
-//
-// 用 nil 载体：若实现先执行再检查，它会先撞上「载体未配置」的错误——本测试
-// 要求先撞上**等长断言**的错误，这就证明了「不执行 SQL」。
-func TestAdvanceDueBulkDoesNotExecuteOnMismatch(t *testing.T) {
-	repo := &ProbeRuleStateRepo{} // 无 pool 无 driver：任何 SQL 都会返回载体错误
-	err := repo.AdvanceDueBulk(nil, nil)
-	require.NoError(t, err, "空批不执行任何 SQL，也不报错")
-
-	// 六数组由同一个 n 分配，因此打包路径**不可能**产生不等长——这里只钉住
-	// 「断言在打包之后、执行之前」的顺序：用一个超批大小的批只能验证分片，所以
-	// 断言顺序靠上面的单测 + 包装函数的分片循环共同保证。
-	require.Error(t, assertEqualLen(1, 1, 2))
-}
+// （原 TestAdvanceDueBulkArraysMustBeEqualLength / ...DoesNotExecuteOnMismatch 已删除：
+// 它们只测 assertEqualLen 自身，而该断言在真实打包路径上**恒真**——六个切片由同一个
+// n 分配、同一个循环填充。删掉断言后所有 AdvanceDueBulk 用例仍然全绿，说明它是
+// 空转的锚点，给的是假信心。等长现在由结构保证，见 advanceDueChunk 的注释。）
 
 // TestProbeRuleTickLockKeyDistinctPerRule：键随 ruleID 变化且落在独立命名空间
 // （不与既有三个 advisory lock 键撞）。

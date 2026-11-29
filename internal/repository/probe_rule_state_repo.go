@@ -324,8 +324,14 @@ func (r *ProbeRuleStateRepo) AdvanceDueBulk(ctx context.Context, rows []AdvanceD
 
 // advanceDueChunk 打包六数组并执行一条 unnest UPDATE。
 //
-// **打包时断言六数组等长**（不是靠 unnest 多 SRF 的位置配对——那依赖 PG 版本）。
-// 不等长直接返回错误且**不执行 SQL**。
+// **六数组长度相等是结构保证，不需要运行期断言**：六个切片都由同一个 n 分配、
+// 由同一个 rows 循环逐下标填充，长度恒等于 len(rows)。曾经这里有一条
+// assertEqualLen 断言，但它在这个调用点**恒真**（构造上不可能不等长）——
+// 删掉它任何测试都不会红，说明它只是看起来像保护。真正防止将来错位的是
+// 「新增分量必须同步改这里的六个 make 与循环」，那由编译器与 review 保证。
+//
+// 为什么不能改成「按需构造某个数组」：unnest 多 SRF 的位置配对依赖 PG 版本，
+// 长度不一致时行为未定义。要加分量，必须同时加 make 与赋值，别做成稀疏构造。
 func (r *ProbeRuleStateRepo) advanceDueChunk(ctx context.Context, rows []AdvanceDue) error {
 	n := len(rows)
 	ruleIDs := make([]int64, n)
@@ -342,27 +348,9 @@ func (r *ProbeRuleStateRepo) advanceDueChunk(ctx context.Context, rows []Advance
 		nextDues[i] = row.NextDue
 		observeds[i] = row.Observed
 	}
-	// 六数组等长断言。这里六者由同一个 n 分配，长度必然相等——断言是防将来有人
-	// 改成「按需构造某个数组」时静默错位（那时 unnest 的行为依赖 PG 版本）。
-	if err := assertEqualLen(n, len(ruleIDs), len(accountIDs), len(ruleRevisions),
-		len(identityRevisions), len(nextDues), len(observeds)); err != nil {
-		return err
-	}
 	_, err := r.execAffected(ctx, advanceDueBulkSQL,
 		[]any{ruleIDs, accountIDs, ruleRevisions, identityRevisions, nextDues, observeds})
 	return err
-}
-
-// assertEqualLen 断言六个数组等长（每个都等于 want）。不等长时返回显式错误，
-// **不执行 SQL**：不等长时 unnest 多 SRF 的位置配对行为依赖 PostgreSQL 版本，
-// 不能靠巧合。
-func assertEqualLen(want int, lengths ...int) error {
-	for i, got := range lengths {
-		if got != want {
-			return fmt.Errorf("probe rule state: advance due bulk arrays must be equal length: array %d has %d, want %d", i, got, want)
-		}
-	}
-	return nil
 }
 
 // SaveState 覆盖写一个状态格（真跑过的才写，数量 ≤ 批大小/tick）。
