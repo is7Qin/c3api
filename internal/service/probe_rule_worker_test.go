@@ -47,6 +47,10 @@ type fakeProbeRuleStore struct {
 	capturedScope domain.AccountScope
 	capturedLimit int
 	capturedRev   int64
+
+	// lockCh 在每次 AcquireRuleTickLock 被调用时**非阻塞**投递一次（容量 1，
+	// 只关心「至少发生过一次」）。用 channel 屏障替代 sleep 轮询（仓库红线 9）。
+	lockCh chan struct{}
 }
 
 func (f *fakeProbeRuleStore) ListEnabledProbeRules(context.Context) ([]domain.ProbeRule, error) {
@@ -85,6 +89,12 @@ func (f *fakeProbeRuleStore) AcquireRuleTickLock(context.Context, int64) (func()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lockCalls++
+	if f.lockCh != nil {
+		select {
+		case f.lockCh <- struct{}{}:
+		default: // 已投递过，非阻塞
+		}
+	}
 	if f.lockErr != nil {
 		return nil, false, f.lockErr
 	}
@@ -379,7 +389,44 @@ func TestWorkerNilSafe(t *testing.T) {
 	empty.Run(ctx) // 已取消的 ctx ⇒ 立即返回
 }
 
-// TestRunStopsOnContextCancel：Run 必须在 ctx 取消后返回（不泄漏 goroutine）。
+// TestProbeRuleRunnerStartActuallyTicks 是 C1 的**行为锚点**。
+//
+// 背景：实现阶段 worker 从未被组合根构造（只被本文件的测试直接 new），
+// 结果规则巡检永不运行且无任何报错。结构断言能抓住"漏接线"，
+// 但如果 ProbeRuleRunner.Start 只是返回 nil 而不起协程，结构断言仍然会绿。
+// 所以这里钉住真实行为：Start 之后**必须**有 tick 发生。
+//
+// 用 channel/轮询替代 sleep：lockCalls 是 store 上的计数，等到它 > 0 即证 tick 跑过。
+// 用 channel 屏障替代 sleep 轮询（仓库红线 9）：store 在每次 AcquireRuleTickLock
+// 非阻塞投递一次，测试阻塞等它 —— 「等到」即证 tick 真的跑过。
+func TestProbeRuleRunnerStartActuallyTicks(t *testing.T) {
+	store := &fakeProbeRuleStore{
+		lockOK: true,
+		lockCh: make(chan struct{}, 1),
+		// Tick 会先列规则；**没有规则就不会走到加锁**，所以必须给一条。
+		// （这次失败恰好证明屏障是真的在看行为，而不是恒绿。）
+		rules: []domain.ProbeRule{testRule()},
+	}
+	r := NewProbeRuleRunner(store, &fakeRuleProber{})
+	require.NotNil(t, r)
+
+	// 把 tick 调快，避免测试等 30s（首 tick 仍需等满一个周期）。
+	r.w.tick = time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	require.NoError(t, r.Start(ctx), "Start 不得报错")
+
+	select {
+	case <-store.lockCh: // tick 真的发生了一次
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start 之后没有任何 tick（AcquireRuleTickLock 从未被调用）——巡检不会运行")
+	}
+
+	require.NoError(t, r.Close(ctx), "Close 必须成功（不排空）")
+	require.Equal(t, "probeRules", r.Name(), "管理面名字必须稳定（注册序与 /ops/workers 依赖）")
+}
 func TestRunStopsOnContextCancel(t *testing.T) {
 	store := &fakeProbeRuleStore{lockOK: true}
 	w := newProbeRuleWorker(store, &fakeRuleProber{})
