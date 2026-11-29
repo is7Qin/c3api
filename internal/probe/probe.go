@@ -611,15 +611,18 @@ func rawEncodingFor(body []byte, contentType, contentEncoding string) string {
 	// 判错方向也是安全的——多标 base64 只是让客户端多解一层，标错 utf8 却会毁原文。
 	ct := strings.ToLower(strings.TrimSpace(contentType))
 	if ct == "" {
-		// 没有声明就没有依据走文本白名单：按字节判。
-		if utf8.Valid(body) {
-			return domain.ProbeRawEncodingUTF8
-		}
+		// 没有声明 ⇒ 默认二进制。
+		//
+		// 这里**不能**按 utf8.Valid 推断文本：无 Content-Type 时没有任何证据
+		// 说明 body 是文本，而「合法 UTF-8 的二进制」是真实存在的（tar 头部、
+		// 某些压缩包）。按字节猜正是本函数要避免的那类判断——猜错就毁原文，
+		// 而多标 base64 只让客户端多解一层。
 		return domain.ProbeRawEncodingBase64
 	}
 	if strings.HasPrefix(ct, "text/") ||
 		strings.Contains(ct, "json") ||
 		strings.Contains(ct, "xml") ||
+		strings.Contains(ct, "yaml") ||
 		strings.Contains(ct, "event-stream") ||
 		strings.Contains(ct, "javascript") ||
 		strings.Contains(ct, "x-www-form-urlencoded") {
