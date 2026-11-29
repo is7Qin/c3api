@@ -482,7 +482,11 @@ func responsesOutputText(r gjson.Result) string {
 			if block.Get("type").String() != "output_text" {
 				return true
 			}
-			if text := block.Get("text"); text.Type == gjson.String && text.String() != "" {
+			// 上面的 type 过滤已经排除 text 缺失/null（gjson 对二者都返回 Null，
+			// Type 不是 String），所以这里只剩「已确信是字符串」的情形；再判非空
+			// 是为了挡住 text:"" —— 它是 String，会把空串 append 进去，几个空块
+			// join 出换行，于是 Success=true 而 preview 无可读内容。
+			if text := block.Get("text"); text.String() != "" {
 				parts = append(parts, text.String())
 			}
 			return true
@@ -503,7 +507,8 @@ func extractAnthropicPreview(r gjson.Result) string {
 		if block.Get("type").String() != "text" {
 			return true
 		}
-		if text := block.Get("text"); text.Type == gjson.String && text.String() != "" {
+		// 同上：type 过滤已排除空/null 的块，这里只防 text:""。
+		if text := block.Get("text"); text.String() != "" {
 			parts = append(parts, text.String())
 		}
 		return true
