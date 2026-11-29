@@ -62,11 +62,11 @@ func TestAdoptSnapshotThenUpAddsRequestPatch(t *testing.T) {
 			require.Equal(t, ModeReadonly, Decide(verdict).Mode,
 				"head %d < RequiredVersion %d 必须 readonly（不是运行期 42703）", tc.upTo, RequiredVersion)
 
-			// 升到 head：0004/0005 落地（0001 收养还顺带补 0002/0003）。
+			// 升到 head：0004/0005/0006 落地（0001 收养还顺带补 0002/0003）。
 			res, err := Up(ctx, db, UpOptions{})
 			require.NoError(t, err)
-			require.Equal(t, int64(5), res.To)
-			require.Equal(t, versionRange(1, 5), appliedVersions(t, db))
+			require.Equal(t, int64(6), res.To)
+			require.Equal(t, versionRange(1, 6), appliedVersions(t, db))
 
 			verdict, err = Verify(ctx, db)
 			require.NoError(t, err)
