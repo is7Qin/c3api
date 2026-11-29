@@ -383,11 +383,26 @@ func TestProbeDeepJSON(t *testing.T) {
 	// 守卫在 gjson 之前返回 ⇒ 几乎不分配；真解析 2 MiB 深层括号会分配数 MiB。
 	searchBytes := heapBytesOf(t, func() { _ = extractSearchPreview(deep) })
 	staticBytes := heapBytesOf(t, func() { _ = extractStaticPreview(domain.FormatOpenAIChat, deep) })
-	const deepBodyAllocFloor = 512 << 10 // 512 KiB：远低于「真的解析了 2 MiB」
+	// 门限取 64 KiB。实测三个 fixture 在守卫到位时的分配：非法 2 MiB=0、合法超深=0、
+	// 正常小 body=16 字节；而「只留 ValidBytes、丢掉 ShallowJSON」的半守卫变异下
+	// 合法超深 body 会分配 401 KB ⇒ 64 KiB 能抓住它，同时给正常路径留 4000× 余量。
+	const deepBodyAllocFloor = 64 << 10 // 64 KiB
 	require.Less(t, searchBytes, int64(deepBodyAllocFloor),
 		"search 抽取面必须在 gjson 之前拒绝超深 body（实测解析会分配数 MiB）")
 	require.Less(t, staticBytes, int64(deepBodyAllocFloor),
 		"静态族抽取面同一条守卫（回归保护）")
+
+	// 上一条 fixture 是**非法** JSON（纯 `[`）：它只能抓住「整段守卫缺失」，
+	// 抓不到「只留 ValidBytes、丢掉 ShallowJSON」这种半守卫变异（ValidBytes 会
+	// 先拒掉纯括号）。合法但超深的 body 才是真正威胁面——它 ValidBytes=true，
+	// 唯一能拦住的是 ShallowJSON。两个入口都要钉。
+	legalDeep := []byte(`{"output":` + strings.Repeat("[", 200000) + strings.Repeat("]", 200000) + `}`)
+	require.True(t, gjson.ValidBytes(legalDeep), "fixture 必须是合法 JSON，否则抓不到半守卫变异")
+	require.False(t, domain.ShallowJSON(legalDeep, domain.ProbeMaxJSONDepth), "fixture 必须超深")
+	require.Less(t, heapBytesOf(t, func() { _ = extractSearchPreview(legalDeep) }), int64(deepBodyAllocFloor),
+		"合法但超深的 search body 必须被 ShallowJSON 拦住")
+	require.Less(t, heapBytesOf(t, func() { _ = extractStaticPreview(domain.FormatOpenAIChat, legalDeep) }), int64(deepBodyAllocFloor),
+		"合法但超深的 chat body 必须被 ShallowJSON 拦住")
 	require.Empty(t, extractSearchPreview(nil), "空 search body")
 	require.Empty(t, extractSearchPreview([]byte("not json")), "非法 search body")
 	// 守卫不得误伤正常 body：浅层合法 search 响应仍要抽出内容。
