@@ -44,7 +44,8 @@ var credentialPredicateNames = map[string]bool{
 }
 
 // credentialTypeLiterals 是凭据类型的线上字面量：写死字符串比较等于把类型分支搬回
-// 调用点（今天 proxy 非测试代码里 0 处）。
+// 调用点（今天 proxy 非测试代码里 0 处）。值集合与 internal/credential 常量值的
+// 同源一致性由 TestCredentialTypeVocabularyMatchesGate 双向钉住（不手抄信用）。
 var credentialTypeLiterals = map[string]bool{
 	"api_key":           true,
 	"responses-special": true,
@@ -56,7 +57,14 @@ var credentialTypeLiterals = map[string]bool{
 
 // credentialTypeConstNames 是凭据类型常量：**任何非测试源都不许引用**
 // （quality M-7：原 respImageDetectOn 白名单窗口已删除）。
+//
+// 六个类型全部在列（含 TypeAPIKey/TypeCustom——quality Minor-1：缺这两个时把被删的
+// 「api_key 不计」策略用 TypeAPIKey 写回，本门禁照旧绿）。名称集合与
+// internal/credential 的同源一致性由 TestCredentialTypeVocabularyMatchesGate 双向钉住：
+// 凭据包新增类型常量而此处漏登记 → 红。
 var credentialTypeConstNames = map[string]bool{
+	"TypeAPIKey":           true,
+	"TypeCustom":           true,
 	"TypeCodexOAuth":       true,
 	"TypeCodexPAT":         true,
 	"TypeBPS":              true,
@@ -112,6 +120,106 @@ func TestProxyHasNoCredentialBranch(t *testing.T) {
 			return true
 		})
 	}
+}
+
+// TestCredentialTypeVocabularyMatchesGate internal/credential 的 `Type*` 字符串常量是
+// 凭据类型词表的**唯一来源**；上面两个门禁集合必须与它同源（quality Minor-1）：
+//
+//   - 常量名集合 ⇔ credentialTypeConstNames（AST 门禁按 SelectorExpr 判名字）；
+//   - 常量值集合 ⇔ credentialTypeLiterals（AST 门禁按字符串字面量判值）。
+//
+// 为什么在这里解析凭据包而不手抄：手抄集合会漏，而漏了**没有任何信号**——Minor-1 的
+// 真身就是 6 个常量只登记 4 个，用 TypeAPIKey 把被删的「api_key 不计」分支写回
+// respImageDetectOn 时门禁照旧绿。改为结构枚举后：凭据包新增 `TypeXxx` 常量而门禁
+// 漏登记 → 红；反向登记了凭据包已删/改名的幽灵名或幽灵值 → 同样红。
+func TestCredentialTypeVocabularyMatchesGate(t *testing.T) {
+	names, values := credentialTypeConsts(t)
+
+	require.NotEmpty(t, names, "internal/credential 中 Type* 字符串常量为 0：门禁在空转")
+	// 正向：凭据包每个 Type 常量（名与值）都必须被门禁登记。
+	for name, val := range names {
+		require.True(t, credentialTypeConstNames[name],
+			"internal/credential 的常量 %s 未登记进 credentialTypeConstNames——AST 门禁会放过按该类型写回的分支", name)
+		require.True(t, credentialTypeLiterals[val],
+			"internal/credential 的常量 %s 值 %q 未登记进 credentialTypeLiterals——按该字面量分支不会被发现", name, val)
+	}
+	// 反向：门禁集合里不许有凭据包中已不存在的名字/值（类型改名/删除后的幽灵条目）。
+	require.Len(t, credentialTypeConstNames, len(names),
+		"credentialTypeConstNames 与 internal/credential 的 Type* 常量集合大小不一致（多出幽灵名）")
+	for name := range credentialTypeConstNames {
+		_, ok := names[name]
+		require.True(t, ok, "credentialTypeConstNames 的 %q 在 internal/credential 中不存在（幽灵名）", name)
+	}
+	require.Len(t, credentialTypeLiterals, len(values),
+		"credentialTypeLiterals 与 internal/credential 的 Type* 常量值集合大小不一致（多出幽灵值）")
+	for lit := range credentialTypeLiterals {
+		_, ok := values[lit]
+		require.True(t, ok, "credentialTypeLiterals 的 %q 不在 internal/credential 常量值集合中（幽灵值）", lit)
+	}
+}
+
+// credentialTypeConsts 解析 internal/credential 包的**非测试源**，收集全部
+// `const TypeXxx Type = "…"` 的（名字 → 值）映射与值集合。
+//
+// 用 go/parser 枚举而非 import 后的运行时反射：门禁要与词表同源，导入该包也拿不到
+// 「所有导出常量名」的机器可读清单；解析源码才能把「新增类型常量」变成结构性红。
+// 只认显式字符串字面量的 Type* 常量——凭据类型值恒为字符串，隐式/iota 形态一律
+// 视为词表违规（否则本门禁的枚举会静默跳过）。
+func credentialTypeConsts(t *testing.T) (map[string]string, map[string]struct{}) {
+	t.Helper()
+	_, self, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	dir := filepath.Join(filepath.Dir(self), "..", "credential")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err, "读取 internal/credential 目录")
+
+	names := make(map[string]string)
+	values := make(map[string]struct{})
+	sources := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		sources++
+		path := filepath.Join(dir, name)
+		fset := token.NewFileSet()
+		af, err := parser.ParseFile(fset, path, nil, 0)
+		require.NoError(t, err, "解析 %s", path)
+		ast.Inspect(af, func(node ast.Node) bool {
+			gd, isConst := node.(*ast.GenDecl)
+			if !isConst || gd.Tok != token.CONST {
+				return true
+			}
+			for _, spec := range gd.Specs {
+				vs, isValue := spec.(*ast.ValueSpec)
+				if !isValue {
+					continue
+				}
+				for i, id := range vs.Names {
+					if id.Name == "Type" || !strings.HasPrefix(id.Name, "Type") {
+						continue
+					}
+					require.Less(t, i, len(vs.Values),
+						"%s：Type* 常量 %s 必须是显式字符串字面量（门禁按常量枚举类型词表）",
+						fset.Position(id.Pos()), id.Name)
+					bl, isLit := vs.Values[i].(*ast.BasicLit)
+					require.True(t, isLit && bl.Kind == token.STRING,
+						"%s：Type* 常量 %s 必须是字符串字面量（门禁按字符串枚举类型词表）",
+						fset.Position(id.Pos()), id.Name)
+					val, unqErr := strconv.Unquote(bl.Value)
+					require.NoError(t, unqErr, "%s：解析 %s 的字符串字面量", fset.Position(bl.Pos()), id.Name)
+					_, dup := names[id.Name]
+					require.False(t, dup, "%s：Type* 常量 %s 重复声明", fset.Position(id.Pos()), id.Name)
+					names[id.Name] = val
+					values[val] = struct{}{}
+				}
+			}
+			return true
+		})
+	}
+	require.Positive(t, sources, "internal/credential 非测试源文件为 0：门禁在空转")
+	return names, values
 }
 
 // dotImportsCredential 判断文件是否点导入 internal/credential。

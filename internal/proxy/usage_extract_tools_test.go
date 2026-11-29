@@ -253,9 +253,9 @@ func TestAnthropicServerToolUseCounts(t *testing.T) {
 	require.Equal(t, int64(3), got.WebFetch)
 }
 
-// TestAnthropicServerToolUseNonNumericKeepsPrevious quality M-2：presence 必须是
-// **JSON 数字**。子键存在但 null/true/对象 ⇒ 与「缺失」同路（保留旧值），不得把
-// 已累计计数覆盖为 0；显式 `0` 仍是数字 ⇒ 覆盖为 0（递减按最后值）。
+// TestAnthropicServerToolUseNonNumericKeepsPrevious quality M-2 + Minor-3：presence
+// 必须是**完整 JSON 整数 token**。子键存在但形态非法 ⇒ 与「缺失」同路（保留旧值），
+// 不得把已累计计数覆盖成错值；显式 `0` 是合法整数 token ⇒ 覆盖为 0（递减按最后值）。
 func TestAnthropicServerToolUseNonNumericKeepsPrevious(t *testing.T) {
 	var got domain.ToolCallCounts
 	apply := func(frame string) {
@@ -267,18 +267,40 @@ func TestAnthropicServerToolUseNonNumericKeepsPrevious(t *testing.T) {
 	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":2}}}`)
 	require.Equal(t, int64(2), got.WebSearch)
 
+	// 非数字形态：null/true/对象/字符串数字（首字节不是 '-' 或数字）。
 	for _, frame := range []string{
 		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":null}}}`,
 		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":true}}}`,
 		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":{"n":1}}}}`,
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":"2"}}}`,
 	} {
 		apply(frame)
 		require.Equal(t, int64(2), got.WebSearch, "非数字值保留旧值：%s", frame)
 	}
 
-	// 显式 0 = 数字 presence → 覆盖为 0。
+	// 首字节是数字/负号但**不是完整整数 token**：旧实现只验首字节，会被
+	// scanIntValue 截成 1/12/2 且 presence=true（覆盖成错值）；严格 token 判定
+	// 必须按「缺失」保留旧值（quality Minor-3 的真身）。
+	for _, frame := range []string{
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":1e3}}}`,
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":12.5}}}`,
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":2x}}}`,
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":-1e3}}}`,
+	} {
+		apply(frame)
+		require.Equal(t, int64(2), got.WebSearch, "非完整整数 token 保留旧值：%s", frame)
+	}
+
+	// 合法整数 token 的覆盖语义：显式 0、正数、负数、空白包围（scanKeyValue 已裁
+	// 前后空白，值区间仍是裸整数 token）。
 	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":0}}}`)
 	require.Zero(t, got.WebSearch, "显式 0 覆盖旧值")
+	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":2}}}`)
+	require.Equal(t, int64(2), got.WebSearch, "正整数 token 覆盖")
+	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":-3}}}`)
+	require.Equal(t, int64(-3), got.WebSearch, "负整数 token 覆盖")
+	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests": 7 }}}`)
+	require.Equal(t, int64(7), got.WebSearch, "空白包围的整数 token 覆盖")
 }
 
 // --- A7 跨包类型集合一致（quality M-6）：domain.HostedToolItemTypes ↔ proxy 计费分类 ---
