@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package repository
+
+// probe_rule_state_repo.go 是 probe_rule_state 的覆盖写面 + 批量到期查询
+// （spec-probe-rules §1.2 / §3.7 / §5.2）。
+//
+// 本文件是本规格「做错就静默失效」的两个点（评审 B1 / B2）的唯一实现：
+//
+//	B1  候选集由**账号集合**驱动（DueAndMissing 的驱动表是 accounts，状态表只
+//	    LEFT JOIN）—— 否则「规则刚建好、命中 1000 个账号」时一个探测都不发生，
+//	    而且没有任何报错。
+//	B2  AdvanceDueBulk 的 identity_revision 必须**逐行**（六数组等长 unnest）——
+//	    否则一批 256 个账号里只有一个命中，其余 next_due_at 不推进 ⇒ 饥饿环。
+//
+// 池依赖：AcquireRuleTickLock 需要**专用连接**持有会话级 advisory lock（池连接
+// 复用即丢锁，形态逐字对齐 billing_cursor.go 的 AcquireBillingLock）。其余方法
+// 双载体（pool 优先，nil 回落 ent driver），与 BillingRepo 同款纪律。
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/is7qin/c3api/internal/domain"
+)
+
+// probeRuleLockNamespace 是探测规则锁的独立命名空间（高 32 位）。
+//
+// 高 32 位固定为 "prbl"，低 32 位放 ruleID。与既有三个键不相交的**真实理由**
+// （实测过，不是「既有键高位都是 0」这种假话）：
+//
+//	statsAggLockKey        = 0x00000000_53746174  （高 32 位 = 0）
+//	billingCursorLockKey   = 0x00000000_62696c63  （高 32 位 = 0）
+//	supplierCreditLockKey  = 0x73757070_63726564  （高 32 位 = 0x73757070）
+//	本键范围 = [0x7072626c_00000000, 0x7072626c_ffffffff]
+//
+// 三个既有键都**不在**这个区间内（前两个高 32 位是 0；第三个高 32 位是
+// 0x73757070 ≠ 0x7072626c）。⇒ 区间不相交，且本键恒 >= 0x7072626c00000000 > 0，
+// 不会退化成 0。
+//
+// ⚠ 禁用 XOR 取键（即 `base ^ ruleID`）：ruleID 是自增 id，`^ 0x7072626c` 不是到
+// 安全区间的双射——ruleID == 0x7072626c 时键退化成 0，而 0 是
+// pg_advisory_lock(0) 的合法键，可能与任何东西撞；ruleID 为负数时也可能落进上面
+// 三个既有键的值。
+const probeRuleLockNamespace int64 = 0x7072626c << 32 // "prbl" 在命名空间位
+
+// ProbeRuleTickLockKey 是该规则的会话级 advisory lock 键（纯函数：同一条规则在
+// 所有实例上算出同一键，否则互斥失效）。
+//
+// id 只占低 32 位且强制非负 ⇒ 键恒 >= probeRuleLockNamespace。
+//
+// 低 32 位的 id 上界 = 4294967295。probe_rules 是人类手建的配置（量级几十~几百），
+// 这个上界实际不可能触发；真超过了也只是两条规则共享一把锁——性能退化成串行，
+// **不会产生错误结论**（锁的作用是省资源，不是正确性前提）。
+func ProbeRuleTickLockKey(ruleID int64) int64 {
+	if ruleID < 0 {
+		// 自增 id 理论上非负；真出现负数说明数据坏了，用其绝对值把负数折回非负
+		// 低 32 位，仍然稳定。
+		ruleID = -ruleID
+	}
+	return probeRuleLockNamespace | (ruleID & 0xffffffff)
+}
+
+// maxAdvanceDueBulkRows 是单条 AdvanceDueBulk 语句的行数上限；超了分片。
+//
+// 6 个数组 × N 行 = 6 个绑定参数（数组本身是一个参数），所以参数个数与行数无关，
+// 这里限的是单语句的 UPDATE 规模（写放大/锁持有期），与 §3.3 的批大小同源。
+const maxAdvanceDueBulkRows = 1000
+
+// ProbeRuleStateRepo 是 probe_rule_state 的覆盖写面 + 批量到期查询。
+//
+// 方法面必须**批量**而不是逐行：DueAndMissing 一次查询同时给出候选与上次结论
+// （消灭「先查账号再查状态」的两段式与 N+1），AdvanceDueBulk 一次 unnest 批量
+// UPDATE（不在循环里逐条写）。
+type ProbeRuleStateRepo struct {
+	driver dialect.Driver
+	// pool pgx 连接池：advisory lock 的专用连接需要它；nil = 无池装配
+	// （AcquireRuleTickLock 返回显式错误——跨实例互斥不可静默缺失）。
+	pool *pgxpool.Pool
+}
+
+// dueAndMissingOwnerSQL / dueAndMissingAdminSQL 是**两条独立 SQL**（不是一条带
+// 条件阀）。owner 谓词「拼」还是「不拼」是结构差异，不是参数取值差异：
+//
+//	情形 A（供应商面 scope.Set=true）：拼 `AND a.supplier_user_id = $3`，
+//	  参数 $4=groupID、$5=now、$6=limit。
+//	情形 B（管理面 scope.Set=false）：**整行删掉**，参数序号整体前移
+//	  （$3=groupID、$4=now、$5=limit）。
+//
+// ⚠ **不能传 `$N = 0` 代替省略**：`supplier_user_id = 0` 不匹配任何行（NULL 也不
+// 匹配 `=`），会把平台账号与所有供应商账号一起静默丢光。这是本条唯一想防的错误。
+// 因为参数序号会变，实现必须是「先选模板再 bind」，不能「先 bind 再拼串」——后者
+// 会绑定多余参数导致参数错位（静默取错值）。
+//
+// 共同部分的三个要点：
+//
+//  1. 驱动表是 **accounts**，状态表只 LEFT JOIN。反过来（状态表驱动）必然漏掉
+//     没有状态行的账号 ⇒ 首次探测永远不发生（B1）。
+//  2. revision 谓词写在 **ON** 里（读侧挡）。写在 UPDATE 的 WHERE（写侧挡）只能防
+//     「别推进」，防不了「该探测却没探测」。
+//  3. COALESCE(st.next_due_at,'-infinity')：无状态行天然 due，且 ORDER BY 时排最前
+//     ——新账号不被已经到期的老账号挤出 LIMIT 之外。
+const dueAndMissingSelect = `SELECT a.id                  AS account_id,
+       a.identity_revision  AS identity_revision,
+       a.name               AS account_name,
+       st.outcome           AS outcome,
+       st.reason            AS reason,
+       st.consecutive_failures          AS consecutive_failures,
+       st.consecutive_answer_failures   AS consecutive_answer_failures,
+       NULLIF(COALESCE(st.next_due_at, '-infinity'::timestamptz), '-infinity'::timestamptz) AS next_due_at,
+       COALESCE(st.rule_revision, 0)    AS rule_revision
+FROM public.accounts a
+LEFT JOIN public.probe_rule_state st
+       ON st.account_id = a.id
+      AND st.rule_id    = $1
+      AND st.rule_revision     = $2
+      AND st.identity_revision = a.identity_revision
+WHERE a.enabled
+  AND a.deleted_at IS NULL
+  %s
+  AND ($%d::bigint IS NULL
+       OR ($%d = 0 AND NOT EXISTS (
+             SELECT 1 FROM public.account_groups g WHERE g.account_id = a.id))
+       OR ($%d > 0 AND EXISTS (
+             SELECT 1 FROM public.account_groups g
+              WHERE g.account_id = a.id AND g.group_id = $%d)))
+  AND COALESCE(st.next_due_at, '-infinity'::timestamptz) <= $%d
+ORDER BY COALESCE(st.next_due_at, '-infinity'::timestamptz) ASC,
+         a.id ASC
+LIMIT $%d`
+
+// DueRow 是 DueAndMissing 的一行：候选账号 + 它**上次的结论**。
+//
+// 把两者放在一起返回是刻意的：分成「先 ListAccounts 再逐账号查状态」既漏首次探测
+// （B1），又是 N+1。一次查询同时给出候选与上次结论，消灭了这个两段式。
+type DueRow struct {
+	AccountID int64
+	// IdentityRevision 是**账号当前**的 identity_revision（来自 accounts，不是来自
+	// 状态表）。AdvanceDueBulk 用它做逐行 fencing。
+	IdentityRevision int64
+	AccountName      string
+	// Outcome 空串 = 该账号在这条规则下**没有有效状态行**（首次探测，或 revision
+	// 已变导致旧行被 LEFT JOIN 挡掉）。
+	Outcome                   string
+	Reason                    string
+	ConsecutiveFailures       int
+	ConsecutiveAnswerFailures int
+	// NextDueAt 无状态行时为零值：SQL 侧用 NULLIF 把 COALESCE 出来的
+	// '-infinity' 换回 NULL（Go 的 time.Time 装不下 -Infinity），排序仍用
+	// '-infinity' 那个表达式，因此「无行排最前」的语义不受影响。
+	NextDueAt    time.Time
+	RuleRevision int64
+}
+
+// HasState 报告这一行是否带着一条**有效**的状态结论。
+//
+// 判据是 Outcome 非空（LEFT JOIN 未命中 ⇒ NULL ⇒ 空串）。不用 NextDueAt 判：
+// 那是 '-infinity'，靠时间值猜「有没有状态」是一个模糊判据。
+func (r DueRow) HasState() bool { return r.Outcome != "" }
+
+// PrevState 把上次结论投影成 domain.ProbeRuleState（喂给 domain.Judge）。
+//
+// 无状态行时返回零值 ⇒ judge 按「首次探测」处理（两个计数从 0 起）。
+func (r DueRow) PrevState(ruleID int64) domain.ProbeRuleState {
+	return domain.ProbeRuleState{
+		RuleID:                    ruleID,
+		AccountID:                 r.AccountID,
+		IdentityRevision:          r.IdentityRevision,
+		RuleRevision:              r.RuleRevision,
+		Outcome:                   r.Outcome,
+		Reason:                    r.Reason,
+		ConsecutiveFailures:       r.ConsecutiveFailures,
+		ConsecutiveAnswerFailures: r.ConsecutiveAnswerFailures,
+		NextDueAt:                 r.NextDueAt,
+	}
+}
+
+// DueAndMissing 一次取回本 tick 该规则的全部候选（**含从未探测过的账号**）。
+//
+// ownerScope.Set 决定用情形 A 还是 B——两条 SQL 常量，不是一条带条件阀（见上）。
+func (r *ProbeRuleStateRepo) DueAndMissing(
+	ctx context.Context,
+	ruleID, ruleRevision int64,
+	groupID *int64,
+	ownerScope domain.AccountScope,
+	now time.Time,
+	limit int,
+) ([]DueRow, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	query, args := dueAndMissingQuery(ruleID, ruleRevision, groupID, ownerScope, now, limit)
+	rows, err := r.queryRows(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]DueRow, 0, 32)
+	for rows.Next() {
+		var row DueRow
+		// LEFT JOIN 未命中时**所有**状态列都是 NULL（不只是 outcome/reason）：
+		// 计数列与 next_due_at 也必须按可空接收再归一成零值，否则首次探测会在这里
+		// scan 失败——而「首次探测」正是 B1 要保证能跑的那条路径（这条在实现第二轮
+		// 被真库测试当场抓住）。
+		//
+		// 用 database/sql 的 Null* 而不是指针：entsql.Rows 的行扫描面只认
+		// driver.Valuer/sql.Scanner（仓库既有代码同一个取向，见 ext_codex_repo.go
+		// 的 sql.NullTime）。
+		var outcome, reason sql.NullString
+		var failures, answerFailures sql.NullInt32
+		var nextDue sql.NullTime
+		if err := rows.Scan(
+			&row.AccountID, &row.IdentityRevision, &row.AccountName,
+			&outcome, &reason,
+			&failures, &answerFailures,
+			&nextDue, &row.RuleRevision,
+		); err != nil {
+			return nil, err
+		}
+		row.Outcome = outcome.String
+		row.Reason = reason.String
+		row.ConsecutiveFailures = int(failures.Int32)
+		row.ConsecutiveAnswerFailures = int(answerFailures.Int32)
+		if nextDue.Valid {
+			row.NextDueAt = nextDue.Time
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// dueAndMissingQuery 是 DueAndMissing 的 SQL/参数构造（独立成函数以便用**不连云**
+// 的单元测试钉住两条模板与参数序号——B1 的锚点测试不必依赖 PG）。
+func dueAndMissingQuery(
+	ruleID, ruleRevision int64,
+	groupID *int64,
+	ownerScope domain.AccountScope,
+	now time.Time,
+	limit int,
+) (string, []any) {
+	var groupArg, nowArg, limitArg int
+	if ownerScope.Set {
+		// 情形 A：供应商面。$1=ruleID $2=ruleRevision $3=owner $4=group $5=now $6=limit
+		groupArg, nowArg, limitArg = 4, 5, 6
+		query := fmt.Sprintf(dueAndMissingSelect,
+			"AND a.supplier_user_id = $3", groupArg, groupArg, groupArg, groupArg, nowArg, limitArg)
+		return query, []any{ruleID, ruleRevision, ownerScope.OwnerUID, groupID, now, limit}
+	}
+	// 情形 B：管理面。owner 谓词**整行删掉**，参数序号整体前移。
+	// $1=ruleID $2=ruleRevision $3=group $4=now $5=limit
+	groupArg, nowArg, limitArg = 3, 4, 5
+	query := fmt.Sprintf(dueAndMissingSelect,
+		"", groupArg, groupArg, groupArg, groupArg, nowArg, limitArg)
+	return query, []any{ruleID, ruleRevision, groupID, now, limit}
+}
+
+// advanceDueBulkSQL 是「跳过推进」的批量 UPDATE：只推进 next_due_at / observed_at，
+// **不动判定列**（outcome/reason/计数）。
+//
+// ⚠ revision 谓词必须是**逐行数组**，不是单值 $5/$6（评审 B2）。上一版用单个
+// $5(rule_revision)/$6(identity_revision) 过滤整批，这是错的：
+//
+//   - rule_revision 在同一批里确实相同（一批就是一条规则）——单值可以；
+//   - identity_revision 是**账号级**的，同一批里 256 个账号可能各不相同。用单值
+//     过滤 ⇒ 除一个账号外**全部不命中** ⇒ 那些账号的 next_due_at 不被推进 ⇒ 它们
+//     下一 tick 立即又到期 ⇒ 重新掉进饥饿环（只是换了个触发原因）。
+//
+// 修法：把两个 revision 都作为与 rule_id/account_id 等长的数组塞进 unnest，在 v 里
+// 逐行比较。参数等长也顺便堵死了「双 SRF 位置配对」的对齐陷阱。
+//
+// 「跳过未探测的账号」不会因为该账号没有状态行而失败：它们本来就没有行要推进
+// （下一次 DueAndMissing 会因为 LEFT JOIN 未命中而重新选中它）。
+const advanceDueBulkSQL = `UPDATE public.probe_rule_state AS s
+SET next_due_at = v.next_due, observed_at = v.observed
+FROM (SELECT * FROM unnest(
+              $1::bigint[], $2::bigint[],
+              $3::bigint[], $4::bigint[],
+              $5::timestamptz[], $6::timestamptz[])
+          AS t(rule_id, account_id, rule_revision, identity_revision, next_due, observed)) v
+WHERE s.rule_id           = v.rule_id
+  AND s.account_id        = v.account_id
+  AND s.rule_revision     = v.rule_revision
+  AND s.identity_revision = v.identity_revision`
+
+// AdvanceDue 是一行「被跳过」的事实：只推进到期时刻，不改判定列。
+//
+// 每个字段都必须来自**这一行自己**（`DueRow`），尤其是两个 revision——用一个
+// 标量填满整批就是 B2 的错误。
+type AdvanceDue struct {
+	RuleID           int64
+	AccountID        int64
+	RuleRevision     int64
+	IdentityRevision int64
+	NextDue          time.Time
+	Observed         time.Time
+}
+
+// AdvanceDueBulk 一次推进整批被跳过的 (rule, account)。
+//
+// **一个 tick 一次批量写，不是 N 次。** 上限是该 tick 被跳过的账号数；
+// 超过 maxAdvanceDueBulkRows 时按该值分片（每片仍是一条语句，不是逐行）。
+func (r *ProbeRuleStateRepo) AdvanceDueBulk(ctx context.Context, rows []AdvanceDue) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	for start := 0; start < len(rows); start += maxAdvanceDueBulkRows {
+		end := min(start+maxAdvanceDueBulkRows, len(rows))
+		if err := r.advanceDueChunk(ctx, rows[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// advanceDueChunk 打包六数组并执行一条 unnest UPDATE。
+//
+// **打包时断言六数组等长**（不是靠 unnest 多 SRF 的位置配对——那依赖 PG 版本）。
+// 不等长直接返回错误且**不执行 SQL**。
+func (r *ProbeRuleStateRepo) advanceDueChunk(ctx context.Context, rows []AdvanceDue) error {
+	n := len(rows)
+	ruleIDs := make([]int64, n)
+	accountIDs := make([]int64, n)
+	ruleRevisions := make([]int64, n)
+	identityRevisions := make([]int64, n)
+	nextDues := make([]time.Time, n)
+	observeds := make([]time.Time, n)
+	for i, row := range rows {
+		ruleIDs[i] = row.RuleID
+		accountIDs[i] = row.AccountID
+		ruleRevisions[i] = row.RuleRevision
+		identityRevisions[i] = row.IdentityRevision
+		nextDues[i] = row.NextDue
+		observeds[i] = row.Observed
+	}
+	// 六数组等长断言。这里六者由同一个 n 分配，长度必然相等——断言是防将来有人
+	// 改成「按需构造某个数组」时静默错位（那时 unnest 的行为依赖 PG 版本）。
+	if err := assertEqualLen(n, len(ruleIDs), len(accountIDs), len(ruleRevisions),
+		len(identityRevisions), len(nextDues), len(observeds)); err != nil {
+		return err
+	}
+	_, err := r.execAffected(ctx, advanceDueBulkSQL,
+		[]any{ruleIDs, accountIDs, ruleRevisions, identityRevisions, nextDues, observeds})
+	return err
+}
+
+// assertEqualLen 断言六个数组等长（每个都等于 want）。不等长时返回显式错误，
+// **不执行 SQL**：不等长时 unnest 多 SRF 的位置配对行为依赖 PostgreSQL 版本，
+// 不能靠巧合。
+func assertEqualLen(want int, lengths ...int) error {
+	for i, got := range lengths {
+		if got != want {
+			return fmt.Errorf("probe rule state: advance due bulk arrays must be equal length: array %d has %d, want %d", i, got, want)
+		}
+	}
+	return nil
+}
+
+// SaveState 覆盖写一个状态格（真跑过的才写，数量 ≤ 批大小/tick）。
+//
+// 单行 UPSERT：主键 (rule_id, account_id)。identity_revision/rule_revision 每次都
+// 写**当前值**——这既是写入，也是 fencing 的刷新（旧 revision 的行被本次覆盖）。
+func (r *ProbeRuleStateRepo) SaveState(ctx context.Context, state domain.ProbeRuleState) error {
+	const query = `INSERT INTO public.probe_rule_state
+	(rule_id, account_id, identity_revision, rule_revision, outcome, reason,
+	 consecutive_failures, consecutive_answer_failures, next_due_at, observed_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (rule_id, account_id) DO UPDATE SET
+	identity_revision = EXCLUDED.identity_revision,
+	rule_revision = EXCLUDED.rule_revision,
+	outcome = EXCLUDED.outcome,
+	reason = EXCLUDED.reason,
+	consecutive_failures = EXCLUDED.consecutive_failures,
+	consecutive_answer_failures = EXCLUDED.consecutive_answer_failures,
+	next_due_at = EXCLUDED.next_due_at,
+	observed_at = EXCLUDED.observed_at`
+	_, err := r.execAffected(ctx, query, []any{
+		state.RuleID, state.AccountID, state.IdentityRevision, state.RuleRevision,
+		state.Outcome, state.Reason,
+		state.ConsecutiveFailures, state.ConsecutiveAnswerFailures,
+		state.NextDueAt, state.ObservedAt,
+	})
+	return err
+}
+
+// ProbeRuleStateQuery 是状态格列表的过滤条件（分页 + 可选筛选）。
+type ProbeRuleStateQuery struct {
+	// RuleID >0 只看该规则；0 = 全部规则。
+	RuleID int64
+	// AccountID >0 只看该账号；0 = 全部账号。
+	AccountID int64
+	// Outcome 非空只取该结论（pass/fail）。
+	Outcome string
+	// DegradedOnly 只取降智格（outcome=fail 且 answer_failures >= 阈值）。
+	DegradedOnly bool
+	Limit        int
+	Offset       int
+}
+
+// ListProbeRuleStates 分页列出状态格，返回本页行与**总行数**（供分页 UI）。
+//
+// owner 谓词拼在 **probe_rules** 上（状态表自己没有 owner 列——归属是规则的）：
+// 供应商面只能看到自己规则的格子。这一条忘拼就是一个跨租户泄露面，因此 SQL 里
+// 写成显式片段而不是靠调用方传对参数。
+func (r *ProbeRuleStateRepo) ListProbeRuleStates(ctx context.Context, q ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error) {
+	scope := domain.AccountScopeFrom(ctx)
+	where, whereArgs := probeRuleStateWhere(q, scope)
+
+	// 总数与页行走同一段 WHERE（否则分页器与列表不一致）。
+	countQuery := `SELECT count(*)
+FROM public.probe_rule_state s
+JOIN public.probe_rules r ON r.id = s.rule_id` + where
+	countRows, err := r.queryRows(ctx, countQuery, whereArgs)
+	if err != nil {
+		return nil, 0, err
+	}
+	var total int64
+	if countRows.Next() {
+		if err := countRows.Scan(&total); err != nil {
+			countRows.Close()
+			return nil, 0, err
+		}
+	}
+	err = countRows.Err()
+	countRows.Close()
+	if err != nil {
+		return nil, 0, err
+	}
+
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args := append(append([]any{}, whereArgs...), limit, offset)
+	query := `SELECT s.rule_id, s.account_id, s.identity_revision, s.rule_revision,
+	s.outcome, s.reason, s.consecutive_failures, s.consecutive_answer_failures,
+	s.next_due_at, s.observed_at
+FROM public.probe_rule_state s
+JOIN public.probe_rules r ON r.id = s.rule_id` + where + `
+ORDER BY s.rule_id, s.account_id
+LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs)+2)
+
+	rows, err := r.queryRows(ctx, query, args)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]domain.ProbeRuleState, 0, 32)
+	for rows.Next() {
+		var s domain.ProbeRuleState
+		if err := rows.Scan(&s.RuleID, &s.AccountID, &s.IdentityRevision, &s.RuleRevision,
+			&s.Outcome, &s.Reason, &s.ConsecutiveFailures, &s.ConsecutiveAnswerFailures,
+			&s.NextDueAt, &s.ObservedAt); err != nil {
+			return nil, 0, err
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// probeRuleStateWhere 构造 ListProbeRuleStates 的 WHERE 片段与参数。
+//
+// owner 谓词只在供应商面出现（scope.Set）；管理面不拼 —— 与 DueAndMissing 的
+// 「两套完整 SQL」同一立场：拼与不拼是结构差异，不是参数取值差异。
+func probeRuleStateWhere(q ProbeRuleStateQuery, scope domain.AccountScope) (string, []any) {
+	clauses := make([]string, 0, 5)
+	var args []any
+	add := func(format string, value any) {
+		args = append(args, value)
+		clauses = append(clauses, fmt.Sprintf(format, len(args)))
+	}
+	if scope.Set {
+		add("r.owner_uid = $%d", scope.OwnerUID)
+	}
+	if q.RuleID > 0 {
+		add("s.rule_id = $%d", q.RuleID)
+	}
+	if q.AccountID > 0 {
+		add("s.account_id = $%d", q.AccountID)
+	}
+	if q.Outcome != "" {
+		add("s.outcome = $%d", q.Outcome)
+	}
+	if q.DegradedOnly {
+		clauses = append(clauses, fmt.Sprintf("s.outcome = 'fail' AND s.consecutive_answer_failures >= %d",
+			domain.ProbeDegradedThreshold()))
+	}
+	if len(clauses) == 0 {
+		return "", args
+	}
+	where := " WHERE " + clauses[0]
+	for _, c := range clauses[1:] {
+		where += " AND " + c
+	}
+	return where, args
+}
+
+// AcquireRuleTickLock 抢占该规则的会话级 advisory lock（pg_try_advisory_lock）。
+//
+// **专用连接持有到 release**——池连接复用即丢锁，形态逐字对齐
+// billing_cursor.go 的 AcquireBillingLock。ok=false ⇒ 另一实例正在跑这条规则，
+// 本实例本 tick 跳过（**不是错误**）。
+//
+// release 必须恰好调用一次；解锁失败静默（连接归还后会话级锁随连接生命周期消失，
+// 无泄漏）。
+//
+// pool 未注入 ⇒ 显式错误：跨实例互斥不可静默缺失。这条比「静默退化成
+// 每实例各跑一遍」重要——后者会让两个实例同时写同一行状态，两个
+// consecutive_failures 计数互相覆盖，降智标记时有时无。
+func (r *ProbeRuleStateRepo) AcquireRuleTickLock(ctx context.Context, ruleID int64) (release func(), ok bool, err error) {
+	if r.pool == nil {
+		return nil, false, fmt.Errorf("probe rule state repo: pgx pool not configured; cannot acquire rule tick lock")
+	}
+	conn, err := r.pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	key := ProbeRuleTickLockKey(ruleID)
+	var acquired bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&acquired); err != nil {
+		conn.Release()
+		return nil, false, err
+	}
+	if !acquired {
+		conn.Release()
+		return nil, false, nil
+	}
+	return func() {
+		// 解锁用 Background：ctx 可能已取消，而归还一条仍持锁的连接会把锁带进
+		// 下一个使用者（会话级锁跟连接走）。
+		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, key)
+		conn.Release()
+	}, true, nil
+}
+
+// queryRows 双载体查询（pool 优先，nil 回落 ent driver）。
+func (r *ProbeRuleStateRepo) queryRows(ctx context.Context, query string, args []any) (*probeRuleRows, error) {
+	if r.pool != nil {
+		rows, err := r.pool.Query(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		return &probeRuleRows{rowScanner: rows, closeFunc: func() { rows.Close() }}, nil
+	}
+	if r.driver == nil {
+		return nil, errors.New("probe rule state repo: neither pgx pool nor ent driver is configured")
+	}
+	rows := &entsql.Rows{}
+	if err := r.driver.Query(ctx, query, args, rows); err != nil {
+		return nil, err
+	}
+	return &probeRuleRows{rowScanner: rows, closeFunc: func() { _ = rows.Close() }}, nil
+}
+
+// execAffected 双载体执行（pool 优先，nil 回落 ent driver），返回影响行数。
+func (r *ProbeRuleStateRepo) execAffected(ctx context.Context, query string, args []any) (int64, error) {
+	if r.pool != nil {
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return 0, err
+		}
+		return tag.RowsAffected(), nil
+	}
+	if r.driver == nil {
+		return 0, errors.New("probe rule state repo: neither pgx pool nor ent driver is configured")
+	}
+	exe := &entSettleTx{drv: r.driver}
+	return exe.ExecAffected(ctx, query, args)
+}
