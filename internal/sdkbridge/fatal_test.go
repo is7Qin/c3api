@@ -33,4 +33,12 @@ func TestFatalPredicates(t *testing.T) {
 	require.True(t, IsWSIdleTimeout(fmt.Errorf("recv: %w", codexsdk.ErrWSIdleTimeout)))
 	require.False(t, IsWSIdleTimeout(nil))
 	require.False(t, IsWSIdleTimeout(context.DeadlineExceeded))
+
+	// IsWSMessageTooLarge：请求级 400（发送前拦截 / 首 text 前 1009），
+	// 不是账号死亡或读空闲；穿透 SDK 错误链。
+	require.True(t, IsWSMessageTooLarge(fmt.Errorf("recv: %w", codexsdk.ErrWSMessageTooLarge)))
+	require.True(t, IsWSMessageTooLarge(codexsdk.ErrWSMessageTooLarge))
+	require.False(t, IsWSMessageTooLarge(nil))
+	require.False(t, IsWSMessageTooLarge(codexsdk.ErrInvalidRequestBody))
+	require.False(t, IsWSMessageTooLarge(context.Canceled))
 }

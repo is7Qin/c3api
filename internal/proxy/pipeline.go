@@ -394,6 +394,15 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 		// （terminate=true 时这个返回值以前是空的，没有人读过它）。
 		return msg, true
 	}
+	// SDK WS 单帧上限拒绝（发送前拦截 / 首 text 前 close 1009）：上游给的是
+	// 请求级确定性错误，不是账号/网络故障（换号、重试必然同结果）。映射为 400
+	// 走下方 4xx 分支：不冷却、不换号；客户端收到 400 语义错误。上游没有 HTTP
+	// 状态码，这里的 400 是请求级分类而不是上游响应码原样透传。
+	if sdkbridge.IsWSMessageTooLarge(callErr) {
+		code = http.StatusBadRequest
+		respBody = []byte("request too large")
+		callErr = nil
+	}
 	// 账号级终止（凭据永久失效 / 账号停用 / 工作区停用）：SDK 已在错误边界上判死，
 	// 并通过统一回调把账号摘除（failed_at + failure_source + 快照 disabled）。
 	//
