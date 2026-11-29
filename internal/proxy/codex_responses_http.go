@@ -365,12 +365,15 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// （§6-9 本轮不接）。
 		FailOnErrorPayload: plan.mapper == nil,
 		OnEvent: func(ev sserelay.Event) {
-			// 宿主工具/图片计数（与 usage 嗅探解耦：每帧都过）。
-			counts.onEvent(ev)
+			// 帧分类唯一一次（spec §4.10）：计数/终态/usage 嗅探三消费者共享同
+			// 一事实（旧实现每帧 counters 2 次 + 终态 1 次 + usage 嗅探 1 次全扫）。
+			info := classifyResponsesFrame(ev)
+			// 宿主工具/图片计数（与 usage 嗅探解耦：每帧都过，计数入口只吃分类）。
+			counts.onFrame(info.Kind, ev.Data)
 			// 终态观察（F1，仅直连）：转换车道的客户端终态由 plan.finish /
 			// mapper 自产，上游帧协议的终态嗅探在那里不适用。
-			if plan.mapper == nil && !terminalSeen {
-				terminalSeen = isResponsesTerminal(ev)
+			if plan.mapper == nil && !terminalSeen && info.Terminal {
+				terminalSeen = true
 			}
 			// 唯一写出前采样 seam（含 drop 帧）：TTFT 仅对**真实 payload** 计时
 			// （旧 SDK 只对真实 data 行回调——纯注释/控制帧、仅 [DONE] 不计；
@@ -380,9 +383,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				ms := time.Since(start).Milliseconds()
 				ttft = &ms
 			}
-			// 热路径：字节扫描 type 精确判定（防正文含子串帧冻结）+
-			// response.usage（零分配）；首个命中后跳过（终态事件唯一）。
-			if !usageTaken {
+			// usage 只在 completed 帧上取（Completed 口径 = data.type 或 event 名，
+			// **不**吃空行门：截断末帧 token 照计，见 classifyResponsesFrame）；
+			// 首个命中后跳过（终态事件唯一）。非 completed 帧零扫描。
+			if !usageTaken && info.Completed {
 				if hit, ok := sniffResponsesCompletedUsage(ev.Data); ok {
 					it, ot, tt, cr, cc = hit.it, hit.ot, hit.tt, hit.cr, hit.cc
 					usageTaken = true

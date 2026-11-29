@@ -13,7 +13,6 @@ import (
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
-	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
 // 用量提取：缓存读取/写入 token 的跨协议归一化（仿 sub2api 的
@@ -678,18 +677,15 @@ func (c *respStreamCounts) reset() {
 	c.hasCompleted = false
 }
 
-// onEvent HTTP 全车道唯一帧入口（R7.1：字节谓词，**不调 ev.EventName()**——
-// data-only 帧回退解码会分配；R7.3：EOF 残帧不计 calls）。
-func (c *respStreamCounts) onEvent(ev sserelay.Event) {
-	if !endsWithBlankLine(ev.Raw) {
-		return // 截断末帧：calls 不计（token 路径不加门 → token 照计）
-	}
-	if isResponsesItemDone(ev.Data) {
-		c.observeItemDone(ev.Data)
-		return
-	}
-	if isResponsesCompleted(ev.Data) {
-		c.observeCompleted(ev.Data)
+// onFrame HTTP 全车道唯一计数入口（spec §4.10）：入参是**已分类**的帧种类
+// （classifyResponsesFrame 一次解析，四车道共用唯一实现）——本函数不再自行扫
+// type/JSON 键。空行门（截断末帧不计 calls）已在分类器内完成（R7.3）。
+func (c *respStreamCounts) onFrame(kind respFrameKind, data []byte) {
+	switch kind {
+	case respFrameItemDone:
+		c.observeItemDone(data)
+	case respFrameCompleted:
+		c.observeCompleted(data)
 	}
 }
 

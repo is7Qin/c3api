@@ -49,7 +49,10 @@ const (
 	// prepareWSFirstFrame 新增 1 个 api.Selection 形参位点（93 → 94）；延迟 policy
 	// 的 reject 落点新增 1 处 HandleOrDetached().Release()（句柄调用 50 → 51、
 	// Release 38 → 39）。
-	datapathScanFiles     = 56
+	// 宿主工具计费性能精化（spec 2026-11-29 §4.10）：新增非测试源
+	// responses_frame.go（帧分类器唯一实现，纯字节判据、不碰 api.Selection/句柄）
+	// ⇒ 文件 56 → 57；契约/句柄位点不变。
+	datapathScanFiles     = 57
 	datapathContractSites = 94
 	datapathReleaseSites  = 39
 	datapathHandleCalls   = 51

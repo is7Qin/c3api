@@ -5,7 +5,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -164,9 +163,12 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				// EventName：缺 event: 名帧按 data.type 推断（非规范上游）。
 				switch target {
 				case domain.FormatOpenAIResponses:
-					// 宿主工具/图片计数：上游是 Responses，帧语义与原生车道同构。
-					counts.onEvent(ev)
-					if bytes.Equal(ev.EventName(), []byte("response.completed")) {
+					// 宿主工具/图片计数 + usage：上游是 Responses，帧语义与原生
+					// 车道同构。帧分类唯一一次（spec §4.10）——禁止在本分支复制
+					// type 判据。
+					info := classifyResponsesFrame(ev)
+					counts.onFrame(info.Kind, ev.Data)
+					if info.Completed {
 						if t, ok := responsesCompletedUsage(ev.Data); ok {
 							it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
 						}
