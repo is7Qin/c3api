@@ -582,8 +582,14 @@ func rawBody(body []byte, contentType, contentEncoding string) domain.ProbeRawBo
 }
 
 // rawEncodingFor 决定该响应体用哪种承载。判定顺序固定：
-//  1. 声明的 Content-Type 明确是二进制类 ⇒ base64（不管字节长什么样）
-//  2. 其余情况看字节：严格合法 UTF-8 ⇒ utf8，否则 base64
+//  1. Content-Encoding 非 identity ⇒ base64。此时 body 是**压缩后的字节**，
+//     不是文本——放进 JSON 当 UTF-8 只是乱码。
+//  2. Content-Type 明确是二进制类 ⇒ base64（不管字节长什么样）。
+//  3. 其余情况看字节：严格合法 UTF-8 ⇒ utf8，否则 base64。
+//
+// 为什么顺序不能颠倒：前两条是**声明**，第 3 条是**字节**。声明说它是二进制时
+// 不该因为「这段二进制碰巧是合法 UTF-8」就改判文本（控制字符会破坏 JSON 契约）；
+// 声明说它是文本时也不该因为字节非法就硬塞——所以第 3 条是兜底而非首选。
 //
 // utf8.Valid 是全字节严格校验（含超长编码、代理对、截断序列）。
 func rawEncodingFor(body []byte, contentType, contentEncoding string) string {
@@ -602,12 +608,6 @@ func rawEncodingFor(body []byte, contentType, contentEncoding string) string {
 	}
 	return domain.ProbeRawEncodingBase64
 }
-
-// rawBase64Body 与 rawTextBody 同义，只把 encoding 标成 base64：图片族响应体是
-// 二进制或超大 JSON，不能当 UTF-8 文本塞进 JSON 契约（非法 UTF-8 会被编码成
-// U+FFFD，原文就毁了）。编码在呈现层做，这里只标记。
-// rawBase64Body 已由 rawBody 取代：图片族与文本族走同一条判定，
-// 不再有「按调用方假定编码」的分叉（那样一旦上游在文本端点回二进制就毁原文）。
 
 // ---- 请求载荷（spec §5.1 最小形态；字段顺序稳定） ----
 
