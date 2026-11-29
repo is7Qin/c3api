@@ -87,6 +87,18 @@ func imagesBody(b64Values ...string) string {
 	return `{"data":[` + strings.Join(items, ",") + `]}`
 }
 
+// readMultipartForm 解析出站 multipart body（contentType 含 boundary），
+// 供 edits 载荷的字段/文件断言复用。
+func readMultipartForm(t *testing.T, contentType string, body []byte) *multipart.Form {
+	t.Helper()
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	require.NoError(t, err)
+	require.Equal(t, "multipart/form-data", mediaType)
+	form, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).ReadForm(1 << 20)
+	require.NoError(t, err)
+	return form
+}
+
 func codexCompletedSSE(response string) string {
 	return "event: response.completed\n" +
 		"data: {\"type\":\"response.completed\",\"response\":" + response + "}\n\n"
@@ -218,8 +230,8 @@ func TestProbeOutputPreviewExtraction(t *testing.T) {
 	})
 }
 
-// TestProbeImagesGenerationsStatic 静态族 generations：JSON prompt +
-// response_format=b64_json；200 成功与安全图片预览。
+// TestProbeImagesGenerationsStatic 静态族 generations：JSON prompt（未知模型族不
+// 携带 response_format）；200 成功与安全图片预览。
 func TestProbeImagesGenerationsStatic(t *testing.T) {
 	png := pngBytes(64)
 	var capturedPath string
@@ -235,7 +247,8 @@ func TestProbeImagesGenerationsStatic(t *testing.T) {
 	require.Equal(t, "/v1/images/generations", capturedPath)
 	require.Equal(t, "up-model", gjson.GetBytes(capturedBody, "model").String())
 	require.Equal(t, domain.ProbeDefaultInputImages, gjson.GetBytes(capturedBody, "prompt").String())
-	require.Equal(t, "b64_json", gjson.GetBytes(capturedBody, "response_format").String())
+	require.False(t, gjson.GetBytes(capturedBody, "response_format").Exists(),
+		"未知模型族不发 response_format")
 	require.Empty(t, res.OutputPreview, "images 格式 output_preview 恒为空")
 	require.Len(t, res.ImagePreviews, 1)
 	require.True(t, strings.HasPrefix(res.ImagePreviews[0], "data:image/png;base64,"))
@@ -244,10 +257,112 @@ func TestProbeImagesGenerationsStatic(t *testing.T) {
 	require.Equal(t, png, decoded)
 }
 
+// captureProbeImagesWire 发一次 images 探测并返回捕获的出站 body/Content-Type。
+// 假上游回 200 + 单张 png，同时钉住成功路径与 image_previews 投影不变。
+func captureProbeImagesWire(t *testing.T, spec domain.ProbeSpec, png []byte) (body []byte, contentType string) {
+	t.Helper()
+	rt := contentRT(func(req *http.Request) (*http.Response, error) {
+		contentType = req.Header.Get("Content-Type")
+		body, _ = io.ReadAll(req.Body)
+		return contentResponse(http.StatusOK, imagesBody(b64(png))), nil
+	})
+	res := newTestProber(t, rt).Probe(context.Background(), spec)
+	require.True(t, res.Success, res.Error)
+	require.Len(t, res.ImagePreviews, 1)
+	require.True(t, strings.HasPrefix(res.ImagePreviews[0], "data:image/png;base64,"))
+	return body, contentType
+}
+
+// assertProbeImageResponseFormat 用给定 RequestedModel/UpstreamModel 分别走
+// generations JSON 与 edits multipart 两条出站路径，断言 wire model 与
+// response_format（wantFormat 为空 = 字段/键不存在）。判定只认映射后的
+// UpstreamModel。
+func assertProbeImageResponseFormat(t *testing.T, requestedModel, upstreamModel, wantFormat string, png []byte) {
+	t.Helper()
+	spec := func(mode, imageURL string) domain.ProbeSpec {
+		s := contentImageSpec(mode, imageURL)
+		s.RequestedModel = requestedModel
+		s.UpstreamModel = upstreamModel
+		return s
+	}
+
+	genBody, _ := captureProbeImagesWire(t, spec(domain.ProbeImageModeGenerations, ""), png)
+	require.Equal(t, upstreamModel, gjson.GetBytes(genBody, "model").String(), "wire model 恒为映射后的 UpstreamModel")
+	genFormat := gjson.GetBytes(genBody, "response_format")
+	if wantFormat == "" {
+		require.False(t, genFormat.Exists(), "generations 不得携带 response_format")
+	} else {
+		require.Equal(t, wantFormat, genFormat.String(), "generations 必须携带 response_format")
+	}
+
+	editsBody, editsCT := captureProbeImagesWire(t, spec(domain.ProbeImageModeEdits, "data:image/png;base64,"+b64(png)), png)
+	form := readMultipartForm(t, editsCT, editsBody)
+	defer form.RemoveAll()
+	require.Equal(t, []string{upstreamModel}, form.Value["model"], "multipart model 恒为映射后的 UpstreamModel")
+	if wantFormat == "" {
+		require.NotContains(t, form.Value, "response_format", "edits 不得携带 response_format")
+	} else {
+		require.Equal(t, []string{wantFormat}, form.Value["response_format"])
+	}
+	require.Len(t, form.File["image"], 1)
+}
+
+// TestProbeImageResponseFormatByModel 只有 dall-e-* 携带
+// response_format=b64_json：dall-e-* 默认返回 url，探测预览需要 b64；
+// gpt-image-* / chatgpt-image-* 不接受该参数（部分上游返回 HTTP 400
+// Unknown parameter）且恒返回 b64_json；未知模型沿用上游默认。generations JSON
+// 与 edits multipart 同判据（模型名 trim+lower 归一后判定，wire 上不改写）。
+func TestProbeImageResponseFormatByModel(t *testing.T) {
+	png := pngBytes(16)
+	cases := []struct {
+		name      string
+		model     string
+		wantValue string // 空 = 字段不存在
+	}{
+		{"dall-e-2", "dall-e-2", "b64_json"},
+		{"dall-e-3", "dall-e-3", "b64_json"},
+		{"dall-e-3-uppercase", "DALL-E-3", "b64_json"},
+		{"dall-e-3-trimmed-uppercase", " DALL-E-3 ", "b64_json"},
+		{"gpt-image-2", "gpt-image-2", ""},
+		{"gpt-image-1.5", "gpt-image-1.5", ""},
+		{"gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst", ""},
+		{"chatgpt-image-latest", "chatgpt-image-latest", ""},
+		{"gpt-image-2-trimmed-uppercase", " GPT-Image-2 ", ""},
+		{"unknown-up-model", "up-model", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertProbeImageResponseFormat(t, "client-model", tc.model, tc.wantValue, png)
+		})
+	}
+}
+
+// TestProbeImageResponseFormatFollowsUpstreamModel 判定按映射后的 wire 模型
+// （spec.UpstreamModel），不按客户端 RequestedModel；wire 上的 model 恒为
+// UpstreamModel 原值。按 RequestedModel 判定会让模型映射模板下的报障复发。
+func TestProbeImageResponseFormatFollowsUpstreamModel(t *testing.T) {
+	png := pngBytes(16)
+	cases := []struct {
+		name           string
+		requestedModel string
+		upstreamModel  string
+		wantValue      string
+	}{
+		{"requested-dall-e3-upstream-gpt-image2", "dall-e-3", "gpt-image-2", ""},
+		{"requested-gpt-image2-upstream-dall-e3", "gpt-image-2", "dall-e-3", "b64_json"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertProbeImageResponseFormat(t, tc.requestedModel, tc.upstreamModel, tc.wantValue, png)
+		})
+	}
+}
+
 // TestProbeImagesStatusMatrix 新 images 格式只接受 HTTP 200；201/204/206/错误
 // 状态保留真实 status_code 且不投影任何 body。
-// TestProbeImagesResponseCaps 生图请求固定 b64_json，正常响应会超过旧的 2 MiB
-// 文本/SSE 上限；images 必须使用独立的 8 MiB 上限，且超过后仍返回固定文案。
+// TestProbeImagesResponseCaps 生图响应是 base64 图片（dall-e-* 显式请求
+// b64_json，gpt-image-* 默认返回 b64_json），正常响应会超过旧的 2 MiB 文本/SSE
+// 上限；images 必须使用独立的 8 MiB 上限，且超过后仍返回固定文案。
 func TestProbeImagesResponseCaps(t *testing.T) {
 	t.Run("large-b64-json-passes-text-cap", func(t *testing.T) {
 		raw := pngBytes(domain.ProbeMaxBodyBytes) // base64 后约 2.8 MiB，超过文本上限
@@ -351,7 +466,8 @@ func TestProbeImageMIMERejectsHeaderInjection(t *testing.T) {
 }
 
 // TestProbeImagesEditsStaticDataURL 静态族 edits：data URL 本地解码 → multipart
-// （model/prompt/response_format/image + 图片 Content-Type），命中 images/edits。
+// （model/prompt/image + 图片 Content-Type；未知模型族不携带 response_format），
+// 命中 images/edits。
 func TestProbeImagesEditsStaticDataURL(t *testing.T) {
 	image := append([]byte{}, pngBytes(32)...)
 	image = append(image, []byte("payload")...)
@@ -369,16 +485,11 @@ func TestProbeImagesEditsStaticDataURL(t *testing.T) {
 	require.True(t, res.Success, res.Error)
 	require.Equal(t, "/v1/images/edits", capturedPath)
 
-	mediaType, params, err := mime.ParseMediaType(capturedCT)
-	require.NoError(t, err)
-	require.Equal(t, "multipart/form-data", mediaType)
-	reader := multipart.NewReader(bytes.NewReader(capturedBody), params["boundary"])
-	form, err := reader.ReadForm(1 << 20)
-	require.NoError(t, err)
+	form := readMultipartForm(t, capturedCT, capturedBody)
 	defer form.RemoveAll()
 	require.Equal(t, "up-model", form.Value["model"][0])
 	require.Equal(t, domain.ProbeDefaultInputEdits, form.Value["prompt"][0])
-	require.Equal(t, "b64_json", form.Value["response_format"][0])
+	require.NotContains(t, form.Value, "response_format", "未知模型族不发 response_format")
 	require.Len(t, form.File["image"], 1)
 	file, err := form.File["image"][0].Open()
 	require.NoError(t, err)
