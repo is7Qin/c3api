@@ -98,6 +98,10 @@ var cmdServerInternalImports = []string{
 	wiringModulePath + "/internal/sdkbridge",
 	wiringModulePath + "/internal/server",
 	wiringModulePath + "/internal/service",
+	// captcha provider（spec captcha-provider §2.9）：装配根是**唯一**构造点
+	// （`turnstile.New(captchaHTTP)`），provider 自己只依赖 domain。这条 import
+	// 让"能选到哪个 provider"在装配面可见，而不是藏在 settings 的字符串里。
+	wiringModulePath + "/internal/service/turnstile",
 	wiringModulePath + "/internal/settingssnap",
 	wiringModulePath + "/internal/snapshot",
 	wiringModulePath + "/internal/supplier",

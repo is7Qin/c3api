@@ -163,6 +163,26 @@ type BalanceWarningThresholdUpdate struct {
 	BalanceWarningThreshold float64 `json:"balance_warning_threshold"`
 }
 
+// CaptchaChallenge 未登录页渲染 widget 所需的最小公开契约。**没有 script_url**：脚本地址属于前端 provider 组件自己的常量（前端按 provider 选组件与地址），不是服务端契约。
+type CaptchaChallenge struct {
+	// Available AnyPage() && provider 已注册 && 凭据非空
+	Available bool         `json:"available"`
+	Pages     CaptchaPages `json:"pages"`
+
+	// Provider 空 = 不可用
+	Provider string `json:"provider"`
+	Sitekey  string `json:"sitekey"`
+}
+
+// CaptchaPages defines model for CaptchaPages.
+type CaptchaPages struct {
+	ForgotPassword bool `json:"forgot_password"`
+	Login          bool `json:"login"`
+	Register       bool `json:"register"`
+	RegisterCode   bool `json:"register_code"`
+	ResetPassword  bool `json:"reset_password"`
+}
+
 // CatalogGroup defines model for CatalogGroup.
 type CatalogGroup struct {
 	Group  UserGroup      `json:"Group"`
@@ -1048,25 +1068,28 @@ type PostUserRedemptionsJSONRequestBody = RedeemRequest
 
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
+	// 人机验证公开配置（未登录可达；只暴露公开量——是否可用/provider/sitekey/五面开关，不含 secret）
+	// (GET /api/user/auth/captcha)
+	GetUserAuthCaptcha(w http.ResponseWriter, r *http.Request)
 	// 修改密码（旧密码校验复用登录语义——失败 401 同登录文案防枚举；新密码非空且 ≤72 字节，非法 400；不撤销既有 JWT，新密码下次登录生效）
 	// (POST /api/user/auth/change-password)
 	PostUserAuthChangePassword(w http.ResponseWriter, r *http.Request)
-	// 忘记密码发码（恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用）
+	// 忘记密码发码（**除 CAPTCHA 判定外**恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用；CAPTCHA 的 400/503 不会被反枚举吞掉）
 	// (POST /api/user/auth/forgot-password)
 	PostUserAuthForgotPassword(w http.ResponseWriter, r *http.Request)
-	// 登录（bcrypt 校验 → JWT）
+	// 登录（bcrypt 校验 → JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 	// (POST /api/user/auth/login)
 	PostUserAuthLogin(w http.ResponseWriter, r *http.Request)
 	// 当前用户信息（JWT）
 	// (GET /api/user/auth/me)
 	GetUserAuthMe(w http.ResponseWriter, r *http.Request)
-	// 注册（signup_enabled 开关检查；注册即登录返回 JWT）
+	// 注册（signup_enabled 开关检查；注册即登录返回 JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 	// (POST /api/user/auth/register)
 	PostUserAuthRegister(w http.ResponseWriter, r *http.Request)
-	// 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429）
+	// 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 	// (POST /api/user/auth/register-code)
 	PostUserAuthRegisterCode(w http.ResponseWriter, r *http.Request)
-	// 重置密码（验证码校验→更新密码；不撤销既有 JWT）
+	// 重置密码（验证码校验→更新密码；**改密即撤销既有 JWT**（token_version 递增）；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 	// (POST /api/user/auth/reset-password)
 	PostUserAuthResetPassword(w http.ResponseWriter, r *http.Request)
 	// 获取余额预警阈值（当前用户；0 = 关闭）
@@ -1159,19 +1182,25 @@ type ServerInterface interface {
 
 type Unimplemented struct{}
 
+// 人机验证公开配置（未登录可达；只暴露公开量——是否可用/provider/sitekey/五面开关，不含 secret）
+// (GET /api/user/auth/captcha)
+func (_ Unimplemented) GetUserAuthCaptcha(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // 修改密码（旧密码校验复用登录语义——失败 401 同登录文案防枚举；新密码非空且 ≤72 字节，非法 400；不撤销既有 JWT，新密码下次登录生效）
 // (POST /api/user/auth/change-password)
 func (_ Unimplemented) PostUserAuthChangePassword(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 忘记密码发码（恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用）
+// 忘记密码发码（**除 CAPTCHA 判定外**恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用；CAPTCHA 的 400/503 不会被反枚举吞掉）
 // (POST /api/user/auth/forgot-password)
 func (_ Unimplemented) PostUserAuthForgotPassword(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 登录（bcrypt 校验 → JWT）
+// 登录（bcrypt 校验 → JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 // (POST /api/user/auth/login)
 func (_ Unimplemented) PostUserAuthLogin(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -1183,19 +1212,19 @@ func (_ Unimplemented) GetUserAuthMe(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 注册（signup_enabled 开关检查；注册即登录返回 JWT）
+// 注册（signup_enabled 开关检查；注册即登录返回 JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 // (POST /api/user/auth/register)
 func (_ Unimplemented) PostUserAuthRegister(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429）
+// 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 // (POST /api/user/auth/register-code)
 func (_ Unimplemented) PostUserAuthRegisterCode(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 重置密码（验证码校验→更新密码；不撤销既有 JWT）
+// 重置密码（验证码校验→更新密码；**改密即撤销既有 JWT**（token_version 递增）；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 // (POST /api/user/auth/reset-password)
 func (_ Unimplemented) PostUserAuthResetPassword(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -1377,6 +1406,20 @@ type ServerInterfaceWrapper struct {
 }
 
 type MiddlewareFunc func(http.Handler) http.Handler
+
+// GetUserAuthCaptcha operation middleware
+func (siw *ServerInterfaceWrapper) GetUserAuthCaptcha(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserAuthCaptcha(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
 
 // PostUserAuthChangePassword operation middleware
 func (siw *ServerInterfaceWrapper) PostUserAuthChangePassword(w http.ResponseWriter, r *http.Request) {
@@ -2457,6 +2500,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		ErrorHandlerFunc:   options.ErrorHandlerFunc,
 	}
 
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/auth/captcha", wrapper.GetUserAuthCaptcha)
+	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/user/auth/change-password", wrapper.PostUserAuthChangePassword)
 	})

@@ -1517,7 +1517,7 @@ paths:
     post:
       operationId: PostUserAuthRegister
       tags: [user]
-      summary: 注册（signup_enabled 开关检查；注册即登录返回 JWT）
+      summary: 注册（signup_enabled 开关检查；注册即登录返回 JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
       requestBody:
         required: true
         content:
@@ -1535,7 +1535,7 @@ paths:
     post:
       operationId: PostUserAuthLogin
       tags: [user]
-      summary: 登录（bcrypt 校验 → JWT）
+      summary: 登录（bcrypt 校验 → JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
       requestBody:
         required: true
         content:
@@ -1547,6 +1547,19 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/UserAuthResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/auth/captcha:
+    get:
+      operationId: GetUserAuthCaptcha
+      tags: [user]
+      summary: 人机验证公开配置（未登录可达；只暴露公开量——是否可用/provider/sitekey/五面开关，不含 secret）
+      responses:
+        '200':
+          description: 挑战描述（available=false 时 provider/sitekey 为空串）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptchaChallenge' }
         default:
           $ref: '#/components/responses/Error'
   /api/user/auth/me:
@@ -1614,7 +1627,7 @@ paths:
     post:
       operationId: PostUserAuthRegisterCode
       tags: [user]
-      summary: 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429）
+      summary: 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
       requestBody:
         required: true
         content:
@@ -1632,7 +1645,7 @@ paths:
     post:
       operationId: PostUserAuthForgotPassword
       tags: [user]
-      summary: 忘记密码发码（恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用）
+      summary: 忘记密码发码（**除 CAPTCHA 判定外**恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用；CAPTCHA 的 400/503 不会被反枚举吞掉）
       requestBody:
         required: true
         content:
@@ -1650,7 +1663,7 @@ paths:
     post:
       operationId: PostUserAuthResetPassword
       tags: [user]
-      summary: 重置密码（验证码校验→更新密码；不撤销既有 JWT）
+      summary: 重置密码（验证码校验→更新密码；**改密即撤销既有 JWT**（token_version 递增）；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
       requestBody:
         required: true
         content:
@@ -4626,6 +4639,26 @@ components:
       required: [sent]
       properties:
         sent: { type: boolean }
+    CaptchaPages:
+      type: object
+      required: [register, register_code, login, forgot_password, reset_password]
+      properties:
+        register: { type: boolean }
+        register_code: { type: boolean }
+        login: { type: boolean }
+        forgot_password: { type: boolean }
+        reset_password: { type: boolean }
+    CaptchaChallenge:
+      type: object
+      required: [available, provider, sitekey, pages]
+      description: >-
+        未登录页渲染 widget 所需的最小公开契约。**没有 script_url**：脚本地址属于前端
+        provider 组件自己的常量（前端按 provider 选组件与地址），不是服务端契约。
+      properties:
+        available: { type: boolean, description: "AnyPage() && provider 已注册 && 凭据非空" }
+        provider: { type: string, description: "空 = 不可用" }
+        sitekey: { type: string }
+        pages: { $ref: '#/components/schemas/CaptchaPages' }
     MailTemplate:
       type: object
       required: [purpose, subject, body_text]
