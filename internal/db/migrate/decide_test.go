@@ -90,10 +90,11 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 5 的二进制同时需要 2、3、4、5。
-	require.Equal(t, int64(5), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 6 的二进制同时需要 2、3、4、5、6。
+	require.Equal(t, int64(6), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
-			"0005 = accounts.failure_epoch（FailAccountCAS 的 guard/自增，head<5 的库读 accounts 会 42703）")
+			"0005 = accounts.failure_epoch（FailAccountCAS 的 guard/自增，head<5 的库读 accounts 会 42703）；"+
+			"0006 = groups.service_tier_force（ent client 恒带该列，head<6 的库读 groups 会 42703）")
 }

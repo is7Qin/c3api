@@ -39,6 +39,12 @@ const (
 	failureEpochDownFile = "0005_failure_epoch.down.sql"
 )
 
+// 0006 同样逐字冻结（同 0004 的理由：已发布迁移不可变，改错只能新增迁移）。
+const (
+	groupServiceTierForceUpFile   = "0006_group_service_tier_force.up.sql"
+	groupServiceTierForceDownFile = "0006_group_service_tier_force.down.sql"
+)
+
 const failureEpochUpSQL = `-- 0005_failure_epoch.up.sql — 手写迁移（**非生成物**）。
 --
 -- 为什么手写、为什么不重生成 0001：accounts.failure_epoch 是失效判决的新鲜度围栏
@@ -67,6 +73,34 @@ SET search_path = public;
 ALTER TABLE public.accounts DROP COLUMN IF EXISTS failure_epoch;
 `
 
+// groupServiceTierForceUpSQL / groupServiceTierForceDownSQL 是 0006 两个迁移文件的
+// 逐字内容（含注释与空行）。只允许按「新增迁移」的方式演进，禁止就地改。
+const groupServiceTierForceUpSQL = `-- 0006_group_service_tier_force.up.sql — 手写迁移（**非生成物**）。
+--
+-- 为什么手写、为什么不重生成 0001：groups.service_tier_force 是分组级
+-- service_tier 强制覆盖（档位 → 精确模型名 allowlist）的持久化列。0001_baseline
+-- 一旦发布即不可变（checksum 漂移 ⇒ 启动门 NotReady），所以 ent schema 新增的列
+-- **不重生成 0001**，而是登记到 repository.PostBaselineColumns()（baseline 生成器
+-- 据此裁列），物理列由本迁移 ADD COLUMN 建立。
+--
+-- 为什么是 expand：只加可空列，旧二进制不读新列（回退无需 down）；回滚走 CLI 的
+-- -allow-destructive（DROP COLUMN 是破坏性动作）。
+--
+-- 本列上层承载的 JSON 形状与校验属控制面（domain/service），迁移只管物理列。
+SET search_path = public;
+
+ALTER TABLE public.groups ADD COLUMN service_tier_force jsonb NULL;
+`
+
+const groupServiceTierForceDownSQL = `-- 0006_group_service_tier_force.down.sql — 回滚 0006。
+-- ROLLBACK DROPS: groups.service_tier_force 的全部强制档位配置。丢列即强制覆盖
+-- 失效（所有组回落到客户端/全局 policy 档位），只允许在「新版本 pod 已全部退出」
+-- 后执行。
+SET search_path = public;
+
+ALTER TABLE public.groups DROP COLUMN IF EXISTS service_tier_force;
+`
+
 // TestFailureEpochMigrationTextIsPinned 钉住 0005 up/down 的逐字文本 + LF-only / 无 BOM。
 func TestFailureEpochMigrationTextIsPinned(t *testing.T) {
 	up := readMigration(t, failureEpochUpFile)
@@ -76,6 +110,21 @@ func TestFailureEpochMigrationTextIsPinned(t *testing.T) {
 	require.Equal(t, failureEpochDownSQL, down,
 		"0005 down 文本是冻结的")
 	for name, body := range map[string]string{failureEpochUpFile: up, failureEpochDownFile: down} {
+		require.NotContains(t, body, "\r", "%s 必须是 LF-only", name)
+		require.False(t, strings.HasPrefix(body, "\ufeff"), "%s 不得带 UTF-8 BOM", name)
+	}
+}
+
+// TestGroupServiceTierForceMigrationTextIsPinned 钉住 0006 up/down 的逐字文本 +
+// LF-only / 无 BOM。
+func TestGroupServiceTierForceMigrationTextIsPinned(t *testing.T) {
+	up := readMigration(t, groupServiceTierForceUpFile)
+	down := readMigration(t, groupServiceTierForceDownFile)
+	require.Equal(t, groupServiceTierForceUpSQL, up,
+		"0006 up 文本是冻结的：列/注释的任何改动都必须新增迁移，不能就地漂移")
+	require.Equal(t, groupServiceTierForceDownSQL, down,
+		"0006 down 文本是冻结的")
+	for name, body := range map[string]string{groupServiceTierForceUpFile: up, groupServiceTierForceDownFile: down} {
 		require.NotContains(t, body, "\r", "%s 必须是 LF-only", name)
 		require.False(t, strings.HasPrefix(body, "\ufeff"), "%s 不得带 UTF-8 BOM", name)
 	}
@@ -151,6 +200,7 @@ var sqlCommentLineRE = regexp.MustCompile(`(?m)^\s*--.*$`)
 var postBaselineUpFiles = []string{
 	customRequestPatchUpFile,
 	failureEpochUpFile,
+	groupServiceTierForceUpFile,
 }
 
 // TestPostBaselineMigrationsMatchDeclaredColumns 是反向互锁：**全部** baseline 之后

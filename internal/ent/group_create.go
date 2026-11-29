@@ -79,6 +79,12 @@ func (_c *GroupCreate) SetProtocolConvert(v []string) *GroupCreate {
 	return _c
 }
 
+// SetServiceTierForce sets the "service_tier_force" field.
+func (_c *GroupCreate) SetServiceTierForce(v map[string][]string) *GroupCreate {
+	_c.mutation.SetServiceTierForce(v)
+	return _c
+}
+
 // SetUpdatedAt sets the "updated_at" field.
 func (_c *GroupCreate) SetUpdatedAt(v time.Time) *GroupCreate {
 	_c.mutation.SetUpdatedAt(v)
@@ -314,6 +320,10 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 		_spec.SetField(group.FieldProtocolConvert, field.TypeJSON, value)
 		_node.ProtocolConvert = value
 	}
+	if value, ok := _c.mutation.ServiceTierForce(); ok {
+		_spec.SetField(group.FieldServiceTierForce, field.TypeJSON, value)
+		_node.ServiceTierForce = value
+	}
 	if value, ok := _c.mutation.UpdatedAt(); ok {
 		_spec.SetField(group.FieldUpdatedAt, field.TypeTime, value)
 		_node.UpdatedAt = value
@@ -492,6 +502,24 @@ func (u *GroupUpsert) UpdateProtocolConvert() *GroupUpsert {
 	return u
 }
 
+// SetServiceTierForce sets the "service_tier_force" field.
+func (u *GroupUpsert) SetServiceTierForce(v map[string][]string) *GroupUpsert {
+	u.Set(group.FieldServiceTierForce, v)
+	return u
+}
+
+// UpdateServiceTierForce sets the "service_tier_force" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateServiceTierForce() *GroupUpsert {
+	u.SetExcluded(group.FieldServiceTierForce)
+	return u
+}
+
+// ClearServiceTierForce clears the value of the "service_tier_force" field.
+func (u *GroupUpsert) ClearServiceTierForce() *GroupUpsert {
+	u.SetNull(group.FieldServiceTierForce)
+	return u
+}
+
 // SetUpdatedAt sets the "updated_at" field.
 func (u *GroupUpsert) SetUpdatedAt(v time.Time) *GroupUpsert {
 	u.Set(group.FieldUpdatedAt, v)
@@ -656,6 +684,27 @@ func (u *GroupUpsertOne) SetProtocolConvert(v []string) *GroupUpsertOne {
 func (u *GroupUpsertOne) UpdateProtocolConvert() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateProtocolConvert()
+	})
+}
+
+// SetServiceTierForce sets the "service_tier_force" field.
+func (u *GroupUpsertOne) SetServiceTierForce(v map[string][]string) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetServiceTierForce(v)
+	})
+}
+
+// UpdateServiceTierForce sets the "service_tier_force" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateServiceTierForce() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateServiceTierForce()
+	})
+}
+
+// ClearServiceTierForce clears the value of the "service_tier_force" field.
+func (u *GroupUpsertOne) ClearServiceTierForce() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearServiceTierForce()
 	})
 }
 
@@ -996,6 +1045,27 @@ func (u *GroupUpsertBulk) SetProtocolConvert(v []string) *GroupUpsertBulk {
 func (u *GroupUpsertBulk) UpdateProtocolConvert() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateProtocolConvert()
+	})
+}
+
+// SetServiceTierForce sets the "service_tier_force" field.
+func (u *GroupUpsertBulk) SetServiceTierForce(v map[string][]string) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetServiceTierForce(v)
+	})
+}
+
+// UpdateServiceTierForce sets the "service_tier_force" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateServiceTierForce() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateServiceTierForce()
+	})
+}
+
+// ClearServiceTierForce clears the value of the "service_tier_force" field.
+func (u *GroupUpsertBulk) ClearServiceTierForce() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearServiceTierForce()
 	})
 }
 
