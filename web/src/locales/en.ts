@@ -51,7 +51,6 @@ export default {
     },
     "scope": {
       "all": "All accounts",
-      "ungrouped": "Ungrouped only",
       "group": "Group #{{id}}"
     },
     "fields": {

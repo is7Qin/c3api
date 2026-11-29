@@ -51,7 +51,6 @@ export default {
     },
     "scope": {
       "all": "全部账号",
-      "ungrouped": "仅未分组",
       "group": "分组 #{{id}}"
     },
     "fields": {
