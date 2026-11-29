@@ -557,7 +557,17 @@ type Service struct {
 	bpsProbe BPSAccountProbe
 	// probeGate 在**仓储读取之前**给探测总入口准入：4 执行槽 + 16 等待位，
 	// 防止大量请求在 DB 池前排长队并各自保留请求串；队列满立即 probe busy。
+	//
+	// ⚠ 它服务**人工测试**路径。规则巡检走 probeBytes + probeFlight 那套准入
+	// （见 ProbeAccountForRule）：后台任务不能排队等，抢不到就 skip。
 	probeGate *probeLimiter
+	// probeBytes 是规则巡检的进程级**字节**预算（C2，512 MiB）。按字节而不是按
+	// 槽位：文本探测 4 MiB、带图 16 MiB，用同一个「槽位」计量必然要么浪费要么
+	// OOM。自然并发因此是形状的函数（文本 128 / 图片 32），不是常量。
+	probeBytes *byteBudget
+	// probeFlight 是规则巡检的**账号**单飞表（C1）。map 键是 accountID：上游按
+	// 账号限流，同一账号并发没有意义。
+	probeFlight *accountFlight
 	// retention 统计面 coverage 步的保留期来源（usage_logs/err_logs/usage_stats
 	// 三表天数；New 经 Deps.Retention 一次性注入）。判定唯一入口
 	// domain.Admit 以**参数**接收它（纯函数：不读配置、不读全局）。Days(t) <= 0
@@ -824,6 +834,8 @@ func New(deps Deps) *Service {
 		rawProber:                   deps.RawProber,
 		bpsProbe:                    deps.BPSProbe,
 		probeGate:                   newProbeLimiter(),
+		probeBytes:                  newByteBudget(probeByteCap),
+		probeFlight:                 newAccountFlight(),
 		probeEgress:                 probeProxyEgressIP,
 		paymentRegistry:             deps.PaymentRegistry,
 		retention:                   deps.Retention}
