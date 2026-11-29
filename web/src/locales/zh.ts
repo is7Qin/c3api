@@ -979,7 +979,8 @@ export default {
       "reset": "重置",
       "searching": "搜索中…",
       "noMatch": "无匹配结果",
-      "searchHint": "输入关键字搜索"
+      "searchHint": "搜索名称，或直接输入 ID 后回车",
+      "useId": "使用 ID {{id}}"
     },
     "table": {
       "requestId": "请求 ID",
