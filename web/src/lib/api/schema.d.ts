@@ -6076,6 +6076,10 @@ export interface components {
             rule_id: number;
             /** Format: int64 */
             account_id: number;
+            /** @description 规则名（展示冗余，来自 JOIN；不参与判定） */
+            rule_name: string;
+            /** @description 账号名（展示冗余，来自 LEFT JOIN accounts）。状态格的行标要能直接 读出「哪个账号」——只给 account_id 等于把查找成本转给运维。 账号被硬删时状态行随 FK 级联消失；软删账号仍显示名字。 */
+            account_name: string;
             /**
              * @description pass = probe 成功且正则匹配（或无正则）；fail = 没拿到预期答案（**含 probe 未成功、含 preview 被截断**）
              * @enum {string}

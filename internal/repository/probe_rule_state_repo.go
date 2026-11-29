@@ -445,11 +445,16 @@ JOIN public.probe_rules r ON r.id = s.rule_id` + where
 		offset = 0
 	}
 	args := append(append([]any{}, whereArgs...), limit, offset)
+	// r.name / a.name 是展示冗余：状态格要能直接读出「哪个账号」，只给 id 等于
+	// 把查找成本转给用户。LEFT JOIN accounts 而不是 INNER：账号被硬删时状态行
+	// 会级联消失（FK ON DELETE CASCADE），但软删的账号仍在 accounts 里，
+	// 保持能显示名字而非整行消失。
 	query := `SELECT s.rule_id, s.account_id, s.identity_revision, s.rule_revision,
 	s.outcome, s.reason, s.consecutive_failures, s.consecutive_answer_failures,
-	s.next_due_at, s.observed_at
+	s.next_due_at, s.observed_at, r.name, COALESCE(a.name, '')
 FROM public.probe_rule_state s
-JOIN public.probe_rules r ON r.id = s.rule_id` + where + `
+JOIN public.probe_rules r ON r.id = s.rule_id
+LEFT JOIN public.accounts a ON a.id = s.account_id` + where + `
 ORDER BY s.rule_id, s.account_id
 LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs)+2)
 
@@ -463,7 +468,7 @@ LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs
 		var s domain.ProbeRuleState
 		if err := rows.Scan(&s.RuleID, &s.AccountID, &s.IdentityRevision, &s.RuleRevision,
 			&s.Outcome, &s.Reason, &s.ConsecutiveFailures, &s.ConsecutiveAnswerFailures,
-			&s.NextDueAt, &s.ObservedAt); err != nil {
+			&s.NextDueAt, &s.ObservedAt, &s.RuleName, &s.AccountName); err != nil {
 			return nil, 0, err
 		}
 		out = append(out, s)
