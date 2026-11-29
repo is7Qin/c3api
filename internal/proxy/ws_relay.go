@@ -583,6 +583,23 @@ func wsFirstFrameForSel(first []byte, sel *api.Selection, reqModel string) []byt
 	return first
 }
 
+// prepareWSFirstFrame 是 WS 首帧唯一预处理点：模型改写 →（车道允许且策略要求时）
+// stripTier →（命中分组强制覆盖时）定档。applyStrip 保留各车道现状：codex 面当前
+// 无 strip 执行点（false）；BPS/typed 为 true。命中强制时 stripTier 恒 false（策略
+// 被强制覆盖），两步顺序对结果无影响；未命中未改写未 strip 时返回原字节。
+func prepareWSFirstFrame(st attemptState, sel *api.Selection, reqModel string, applyStrip bool) []byte {
+	frame := wsFirstFrameForSel(st.first, sel, reqModel)
+	if applyStrip && st.stripTier {
+		if nf, err := sjson.DeleteBytes(frame, "service_tier"); err == nil {
+			frame = nf
+		}
+	}
+	if st.forcedTier != "" {
+		frame = forceServiceTier(frame, st.forcedTier)
+	}
+	return frame
+}
+
 // relayWSFirstFrame 首帧转发（relayWS 提取）：first 已由调用方预处理（模型改写
 // 见 wsFirstFrameForSel，非 Codex 分支另有 stripTier），这里原样写出；写失败 →
 // CloseNow 并返回原始错误（调用方按连接级错误转移，保留可重试语义；Codex 分支先
