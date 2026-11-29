@@ -1685,7 +1685,8 @@ export default {
       "mail": "邮件",
       "balanceWarning": "余额预警",
       "payment": "支付",
-      "customPages": "内嵌页面"
+      "customPages": "内嵌页面",
+      "captcha": "人机验证"
     },
     "labels": {
       "signup_enabled": "开放注册",
@@ -1831,6 +1832,31 @@ export default {
       "invalidBanner": "已保存的配置存在问题，保存前请先修正（不阻塞继续编辑）：",
       "reset": "清空重置",
       "resetConfirm": "将删除全部内嵌页面条目并保存空配置，此操作不可撤销。"
+    },
+    "captcha": {
+      "title": "人机验证",
+      "desc": "公开认证页面上的 Cloudflare Turnstile。五个面各自独立开关，服务端是唯一权威：该面开启时，不带有效 token 的请求一律被拒。凭据与 SMTP 密码同口径——明文回显给 platform_admin。",
+      "enableAll": "全部开启",
+      "disableAll": "全部关闭",
+      "state": {
+        "all": "五个面全部开启",
+        "some": "部分面已开启",
+        "none": "五个面全部关闭"
+      },
+      "pages": {
+        "register": "注册",
+        "register_code": "注册验证码",
+        "login": "登录",
+        "forgot_password": "忘记密码",
+        "reset_password": "重置密码"
+      },
+      "provider": "服务提供方",
+      "providerHint": "只列出本构建已实现的 provider。",
+      "sitekey": "Site key",
+      "secretKey": "Secret key",
+      "secretHint": "仅在校验 token 时发给 Cloudflare，不写任何日志；此处明文仅管理员可见（与 SMTP 密码同口径）。",
+      "save": "保存",
+      "saving": "保存中…"
     }
   },
   "customPage": {
@@ -2864,5 +2890,12 @@ export default {
     "deleting": "停用中…",
     "deleted": "账户已停用",
     "deleteFailed": "操作失败"
+  },
+  "captcha": {
+    "pending": "请先完成人机验证",
+    "failed": "人机验证未通过，请重试",
+    "busy": "请求过于频繁，请稍后再试",
+    "unavailable": "人机验证暂不可用",
+    "retry": "点此重试"
   }
 } as const;

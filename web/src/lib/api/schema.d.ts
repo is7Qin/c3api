@@ -1098,7 +1098,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 注册（signup_enabled 开关检查；注册即登录返回 JWT） */
+        /** 注册（signup_enabled 开关检查；注册即登录返回 JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503） */
         post: operations["PostUserAuthRegister"];
         delete?: never;
         options?: never;
@@ -1115,8 +1115,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 登录（bcrypt 校验 → JWT） */
+        /** 登录（bcrypt 校验 → JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503） */
         post: operations["PostUserAuthLogin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/auth/captcha": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 人机验证公开配置（未登录可达；只暴露公开量——是否可用/provider/sitekey/五面开关，不含 secret） */
+        get: operations["GetUserAuthCaptcha"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1184,7 +1201,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429） */
+        /** 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503） */
         post: operations["PostUserAuthRegisterCode"];
         delete?: never;
         options?: never;
@@ -1201,7 +1218,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 忘记密码发码（恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用） */
+        /** 忘记密码发码（**除 CAPTCHA 判定外**恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用；CAPTCHA 的 400/503 不会被反枚举吞掉） */
         post: operations["PostUserAuthForgotPassword"];
         delete?: never;
         options?: never;
@@ -1218,7 +1235,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 重置密码（验证码校验→更新密码；不撤销既有 JWT） */
+        /** 重置密码（验证码校验→更新密码；**改密即撤销既有 JWT**（token_version 递增）；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503） */
         post: operations["PostUserAuthResetPassword"];
         delete?: never;
         options?: never;
@@ -3703,10 +3720,14 @@ export interface components {
             password: string;
             /** @description 可选：邮箱验证码（mail.register_verification 开启时必填，否则 400 email verification required） */
             code?: string;
+            /** @description 该面启用 CAPTCHA 时必填 */
+            captcha_token?: string;
         };
         UserAuthLogin: {
             email: string;
             password: string;
+            /** @description 该面启用 CAPTCHA 时必填 */
+            captcha_token?: string;
         };
         UserAuthChangePassword: {
             old_password: string;
@@ -3715,17 +3736,39 @@ export interface components {
         };
         RegisterCodeRequest: {
             email: string;
+            /** @description 该面启用 CAPTCHA 时必填 */
+            captcha_token?: string;
         };
         ForgotPasswordRequest: {
             email: string;
+            /** @description 该面启用 CAPTCHA 时必填 */
+            captcha_token?: string;
         };
         ResetPasswordRequest: {
             email: string;
             code: string;
             new_password: string;
+            /** @description 该面启用 CAPTCHA 时必填 */
+            captcha_token?: string;
         };
         SentResponse: {
             sent: boolean;
+        };
+        CaptchaPages: {
+            register: boolean;
+            register_code: boolean;
+            login: boolean;
+            forgot_password: boolean;
+            reset_password: boolean;
+        };
+        /** @description 未登录页渲染 widget 所需的最小公开契约。**没有 script_url**：脚本地址属于前端 provider 组件自己的常量（前端按 provider 选组件与地址），不是服务端契约。 */
+        CaptchaChallenge: {
+            /** @description AnyPage() && provider 已注册 && 凭据非空 */
+            available: boolean;
+            /** @description 空 = 不可用 */
+            provider: string;
+            sitekey: string;
+            pages: components["schemas"]["CaptchaPages"];
         };
         MailTemplate: {
             /** @enum {string} */
@@ -8085,6 +8128,27 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserAuthResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserAuthCaptcha: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 挑战描述（available=false 时 provider/sitekey 为空串） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CaptchaChallenge"];
                 };
             };
             default: components["responses"]["Error"];

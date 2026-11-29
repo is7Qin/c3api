@@ -21,6 +21,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { MailChannelTestCard } from '@/components/mail-channel-test-card'
 import { CustomPagesEditor } from '@/components/custom-pages-editor'
+import { CaptchaEditor } from '@/components/captcha-editor'
 import { toast } from '@/components/ui/toast'
 import type { components } from '@/lib/api/schema'
 
@@ -58,6 +59,10 @@ const GROUPS = [
   // 即被 GROUPED_KEYS 自动排除在「其他」卡片之外——否则它会落到 SettingRow 的单行
   // Input 上，把结构吃掉（本仓刚因单行控件吃掉 PEM 换行踩过）。
   { id: 'customPages', keys: ['custom_pages'] },
+  // 人机验证：值同样是一整条 JSON（provider + 两个凭据 + 五面开关），必须走专用编辑器。
+  // 只放这里（GROUPED_KEYS 自动把它排除在「其他」卡片之外），否则它会落到 SettingRow 的
+  // 单行 Input 上把结构吃掉。
+  { id: 'captcha', keys: ['captcha'] },
 ] as const
 const GROUPED_KEYS = new Set<string>(GROUPS.flatMap(g => g.keys))
 // 支付网关总开关：也是 GET /api/user/features 的 payment。保存后让开关缓存失效，
@@ -263,6 +268,8 @@ export default function SettingsPage() {
                   </div>
                 ) : g.id === 'customPages' ? (
                   <CustomPagesEditor value={byKey.get('custom_pages')?.Value ?? ''} />
+                ) : g.id === 'captcha' ? (
+                  <CaptchaEditor value={byKey.get('captcha')?.Value ?? ''} />
                 ) : smtpCard}
               </TabsContent>
             )
