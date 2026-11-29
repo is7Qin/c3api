@@ -190,7 +190,7 @@ func parsePriceEntry(model string, raw json.RawMessage, log *logx.Logger) (*doma
 	var vars []*domain.PriceVariant
 	seq := 1
 	// priority/flex 的 cache 键与 above_* cache 键不映射（缓存走基础价）；
-	// ultrafast 映射其基础 cache 键；两档存量差异待独立裁决。
+	// ultrafast 映射其基础 cache 键；两档 cache 差异为存量计费口径。
 	if v := tierVariant(model, seq, "priority", e.InputCostPerTokenPriority, e.OutputCostPerTokenPriority, nil, nil); v != nil {
 		vars = append(vars, v)
 		seq++

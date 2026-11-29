@@ -61,7 +61,7 @@ func (ErrLog) Fields() []ent.Field {
 		// 500 字符（domain.TruncateErrMsg）；NULL = 无错误文本。
 		field.String("error_message").Optional().Nillable(),
 		field.Int64("latency_ms").Default(0),
-		// 计费档位审计（评审 I-3）：service_tier 归一化值（priority/flex/fast/ultrafast/auto）
+		// 计费档位审计：service_tier 归一化值（priority/flex/fast/ultrafast/auto）
 		// ——tier reject 的 tier 维度审计保留；NULL = 未计费路径。
 		field.String("billing_tier").Optional().Nillable(),
 		field.Time("created_at").Default(time.Now),
