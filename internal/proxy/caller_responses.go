@@ -5,7 +5,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"net/http"
@@ -88,9 +87,10 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
 		var it, ot, tt, cr, cc int64
-		// 宿主工具/图片计数（spec 2026-11-29 §4.3）：单一帧入口 counts.onEvent
-		// （字节谓词 + 空行门），BPS 与 rawJSON 共用同一闭包；HTTP 车道**不重置**
-		// ——done 累加、completed 定位成功才整体取代（R2.2/R5.2）。
+		// 宿主工具/图片计数（spec 2026-11-29 §4.3）：帧入口 counts.onFrame 只用
+		// **已分类**的帧种类（classifyResponsesFrame 一帧一次解析），BPS 与 rawJSON
+		// 共用同一闭包；HTTP 车道**不重置**——done 累加、completed 定位成功才整体
+		// 取代（R2.2/R5.2）。
 		counts := respStreamCounts{imgOn: respImageDetectOn(sel)}
 		// TTFT 首帧语义：首个 SSE 事件（写出前 seam）记录毫秒，已提交流无帧则保持 nil
 		var ttft *int64
@@ -98,9 +98,9 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 一次。未装配（store/worker nil）不加逻辑，保持零行为变化。
 		var contEnqueued bool
 		// 终态观察（F1）：本车道是**透传**，终态帧由上游产生、网关只观察不伪造。
-		// 客户端判据只认 completed/failed/incomplete 三事件，故这里只做精确 type
-		// 判定，外加确认帧已完整收齐（ev.Raw 帧尾空行，见 endsWithBlankLine）：
-		// EOF 残帧即便 type 已完整也不算终态（见 isResponsesTerminal）。
+		// 客户端判据只认 completed/failed/incomplete 三事件；分类器同时确认帧已
+		// 完整收齐（ev.Raw 帧尾空行）——EOF 残帧即便 type 已完整也不算终态
+		// （见 classifyResponsesFrame 的空行门）。
 		var terminalSeen bool
 		mapper := newResponseModelSSEMapper(sel.ClientResponseModel(reqModel))
 		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
@@ -109,18 +109,23 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			FailOnErrorPayload: true,
 			Mapper:             mapper,
 			OnEvent: func(ev sserelay.Event) {
+				// 帧分类唯一一次（spec §4.10）：计数/终态/usage 三消费者共享同一
+				// 事实，不再逐消费者各扫一遍 type 键。
+				info := classifyResponsesFrame(ev)
 				// 宿主工具/图片计数先于一切（行为与 usage 嗅探无关）。
-				counts.onEvent(ev)
-				if !terminalSeen {
-					terminalSeen = isResponsesTerminal(ev)
+				counts.onFrame(info.Kind, ev.Data)
+				if !terminalSeen && info.Terminal {
+					terminalSeen = true
 				}
 				// 统一写出前采样 seam：TTFT/usage/图像计数 + 续接入队同点。
 				if ttft == nil {
 					ms := time.Since(start).Milliseconds()
 					ttft = &ms
 				}
-				// 协议用量：仅 response.completed 事件携带 usage，缺 event 名时按 data.type 推断
-				if bytes.Equal(ev.EventName(), []byte("response.completed")) {
+				// 协议用量：仅 response.completed 帧携带 usage（Completed 口径 =
+				// data.type 或 event 名；空行门**不**作用于 token——#35 截断末帧
+				// token 照计，故 Completed 在分类器的空行门之前计算）。
+				if info.Completed {
 					if t, ok := responsesCompletedUsage(ev.Data); ok {
 						it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
 					}

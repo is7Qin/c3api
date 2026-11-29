@@ -43,9 +43,16 @@ func respToolCreatedFrame() []byte {
 	return []byte(`{"type":"response.created","response":{"id":"rsp_1","model":"gpt-4o"}}`)
 }
 
-// sseEvent 构造完整帧事件（Raw 必须含结尾空行——onEvent 的空行门）。
+// sseEvent 构造完整帧事件（Raw 必须含结尾空行——分类器的空行门）。
 func sseEvent(data []byte) sserelay.Event {
 	return sserelay.Event{Raw: []byte("event: x\ndata: " + string(data) + "\n\n"), Data: data}
+}
+
+// classifyAndCount 测试用薄适配（生产四车道同款两步）：先一次分类，再把类别交给
+// 计数入口。响应侧所有「帧入口」测试都必须走这条路径——onEvent 已删除（spec §4.10）。
+func classifyAndCount(c *respStreamCounts, ev sserelay.Event) {
+	info := classifyResponsesFrame(ev)
+	c.onFrame(info.Kind, ev.Data)
 }
 
 // toolTestProxy 只装计费钩子的 Proxy（applyBilling/buildLog 纯单测用；不跑请求）。
@@ -344,9 +351,9 @@ func TestOutputCountsZeroAllocs(t *testing.T) {
 	}
 }
 
-// --- #10 onEvent 入口级零分配（需带 Raw 含空行的完整帧） ---
+// --- #10 classify+onFrame 入口级零分配（需带 Raw 含空行的完整帧） ---
 
-func TestStreamCountsOnEventZeroAlloc(t *testing.T) {
+func TestStreamCountsOnFrameZeroAlloc(t *testing.T) {
 	done := sseEvent(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
 	completed := sseEvent(respToolCompletedFrame(respToolItemsOutput))
 	created := sseEvent(respToolCreatedFrame())
@@ -370,21 +377,21 @@ func TestStreamCountsOnEventZeroAlloc(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var c respStreamCounts
 			c.imgOn = true
-			require.Zero(t, testing.AllocsPerRun(100, func() { c.onEvent(tc.ev) }),
-				"onEvent 必须零分配（R7.1/R7.2）")
+			require.Zero(t, testing.AllocsPerRun(100, func() { classifyAndCount(&c, tc.ev) }),
+				"classify+onFrame 必须零分配（R7.1/R7.2）")
 		})
 	}
 }
 
-// --- #11 onEvent 帧序列（created / done / completed） ---
+// --- #11 classify+onFrame 帧序列（created / done / completed） ---
 
-func TestStreamCountsOnEventFrames(t *testing.T) {
+func TestStreamCountsOnFrameFrames(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
-	c.onEvent(sseEvent(respToolCreatedFrame()))
+	classifyAndCount(&c, sseEvent(respToolCreatedFrame()))
 	require.Zero(t, c.toolCounts().Total(), "created 不计")
-	c.onEvent(sseEvent(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`)))
+	classifyAndCount(&c, sseEvent(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`)))
 	require.Equal(t, int64(1), c.toolCounts().WebSearch, "done 累加")
-	c.onEvent(sseEvent(respToolCompletedFrame(
+	classifyAndCount(&c, sseEvent(respToolCompletedFrame(
 		`[{"type":"web_search_call","id":"w1","status":"completed"},{"type":"file_search_call","id":"f1","status":"completed"}]`)))
 	require.Equal(t, int64(1), c.toolCounts().WebSearch, "completed 整体取代 done（不是相加）")
 	require.Equal(t, int64(1), c.toolCounts().FileSearch)
@@ -486,7 +493,7 @@ func TestCompletedNonArrayOutputDoesNotReplace(t *testing.T) {
 
 func TestRespStreamCountsIgnoresCreated(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
-	c.onEvent(sseEvent(respToolCreatedFrame()))
+	classifyAndCount(&c, sseEvent(respToolCreatedFrame()))
 	c.observeItemDone(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
 	require.Equal(t, int64(1), c.toolCounts().Total(), "created 不开新计数、不清零")
 }

@@ -18,8 +18,9 @@
   （`caller_converted.go`，协议转换车道）、`codex_responses_ws.go`（WS）、
   `caller_images_codex.go`；SDK 适配在 `internal/sdkbridge`。
   **分发只许经 `credential.ChannelOf`**：proxy 内直接调 `IsCodex`/`IsBPS`/`IsResponsesProvider`
-  （含方法值形式）、按凭据类型字符串分支、或引用凭据类型常量（白名单 `respImageDetectOn`
-  除外）都由 `credential_channel_gate_test.go` 的 AST 门禁禁止。
+  （含方法值形式）、按凭据类型字符串分支、或引用凭据类型常量都由
+  `credential_channel_gate_test.go` 的 AST 门禁禁止（**无白名单函数**——原
+  `respImageDetectOn` 豁免窗口已删除，写回凭据分支即红）。
 - Codex 会话路径：`codexRequestPrep` / `conversationRequest`（HTTP）与 `dialCodexWS`（WS）；
   会话簿 `proxy.Deps.Conversations`（`*codexsdk.ConversationBook`，main 恒构造）。
 - SDK 本地拒绝：`codex_local_reject.go`（`isCodexInvalidBody`、`finishCodexInvalidBody`、
@@ -103,8 +104,17 @@
     `tools` 合并进落库行。
   - **每个 `usageTuple` 字面量必须同时带 `calls:` 与 `tools:`**——13 个构造点由
     `usage_tuple_gate_test.go` 的 AST 门禁钉死（新增构造点要同步 `usageTupleLiteralCount`）。
-  - 提取函数与 `onEvent` 必须 `AllocsPerRun==0`（`TestOutputCountsZeroAllocs` /
-    `TestStreamCountsOnEventZeroAlloc`；`BenchmarkRespOutputCounts` 是验收基准）。
+  - 提取函数与帧入口必须 `AllocsPerRun==0`（`TestOutputCountsZeroAllocs` /
+    `TestStreamCountsOnFrameZeroAlloc` / `TestClassifyResponsesFrameZeroAlloc`；
+    `BenchmarkRespOutputCounts` / `BenchmarkClassifyResponsesFrame` 是验收基准）。
+  - **一帧只解析一次 type**（spec §4.10）：`responses_frame.go` 的
+    `classifyResponsesFrame`/`classifyResponsesData` 是帧分类**唯一实现**（wire 前缀
+    快路 + `scanKeyValue` 回退 + 空行门 + event 名终态回退，零分配）；四个车道
+    （`caller_responses` / `codex_responses_http` / `caller_converted` / `ws_relay`）
+    只许接 `info.Kind` / `info.Completed` / `info.Terminal` 与
+    `respStreamCounts.onFrame`，**禁止**再写 `isResponses*` 逐谓词调用（旧谓词只留作
+    等价性 oracle；`isResponsesItemDone` 已删除）。空行门作用于计数与终态，**不**作用
+    于 usage 的 Completed（截断末帧 token 照计，#35）。
     每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
   - `applyBilling` 的工具分量只在模型解析成功之后查（无价早退不再查表），单类工具靠
     该行价格指针、多类取均值快照；行缺失/错 mode 一律"免费 + NULL 快照"，**不做运行时兜底**。

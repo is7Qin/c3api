@@ -281,20 +281,21 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			if frameErr != nil {
 				upPayloadErr = frameErr
 			}
-			if upPayloadErr != nil && isResponsesCompleted(f) {
+			// 帧分类唯一一次（spec §4.10）：upPayloadErr 轮级清零 / 轮状态机 /
+			// 宿主工具计数三个消费者共享同一事实（旧实现每帧 3 次 scanKeyValue：
+			// isResponsesCompleted + isResponsesCreated + isResponsesItemDone）。
+			kind := classifyResponsesData(f)
+			if upPayloadErr != nil && kind == respFrameCompleted {
 				upPayloadErr = nil
 			}
-			// 终态帧事实（§6.1 轮状态机）：**只做精确 type 判定**（isResponsesCompleted
-			// 的 scanKeyValue——字节扫描、零分配、不反序列化）。
+			// 终态帧事实（§6.1 轮状态机）：只认分类器给出的精确类别。
 			//
 			// 曾经在这里加过一层 `bytes.Contains(f, completedTypeBytes)` 子串预筛，那是
 			// gjson 时代的产物（当年精确判定要一次完整 gjson 解析）。现在精确判定是
-			// scanKeyValue：`type` 通常为首键 ⇒ 24 ns 恒定、与帧长无关，而 memmem 预筛是
+			// 一次分类快路：`type` 通常为首键 ⇒ 与帧长无关的常数成本，而 memmem 预筛是
 			// **全帧**成本（4 KiB 52.9 ns / 64 KiB 703 ns / 1 MiB 11.6 µs）。所以预筛纯是
-			// 净亏。删掉它不改变判定：`isResponsesCompleted` 要求顶层 type 的**裸字节**
-			// 等于 response.completed，成立即意味着这 18 字节在帧内出现 ⇒ 预筛恒真 ⇒
-			// `A && B ≡ B`。病态帧（type 不靠前）也从"memmem + 一次结构走"降为"一次结构走"，
-			// 最坏不变差。
+			// 净亏。删掉它不改变判定：分类器要求顶层 type 的**裸字节**等于
+			// response.completed，成立即意味着这 18 字节在帧内出现 ⇒ 预筛恒真。
 			//
 			// 轮边界 = **当前轮已 completed 且收到 response.created**——每轮真正的
 			// 开始必然伴随上游的 created 帧（带新 response id），不是任意帧：
@@ -313,18 +314,18 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			// 杂帧照旧 1:1 透传，只是记账仍归本轮。
 			// 只在 up-loop 内写，编排在 `<-upLoopDone` 之后读（close 建
 			// happens-before），与 upPayloadErr 同款纪律。
-			completed := isResponsesCompleted(f)
+			completed := kind == respFrameCompleted
 			if completed {
 				if cur.observeCompleted(p, f, sel) {
 					p.settleRound(relayCtx, cur, sel, reqModel, groupID)
 				}
-			} else if cur.completed() && isResponsesCreated(f) {
+			} else if cur.completed() && kind == respFrameCreated {
 				cur.roll(time.Now())
 			}
 			// 宿主工具/图片计数（spec 2026-11-29 §4.3）：done 帧**逐帧累加**
-			// （completed 帧的取代在 observeCompleted 内完成）。判据是顶层 type
-			// 字节相等（不调 EventName、不反序列化）。
-			if isResponsesItemDone(f) {
+			// （completed 帧的取代在 observeCompleted 内完成）。类别来自分类器，
+			// 本循环不再自行扫 type。
+			if kind == respFrameItemDone {
 				cur.counts.observeItemDone(f)
 			}
 			if cur.ttft == nil {
@@ -483,11 +484,14 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 // isResponsesCompleted 判定一帧是否是 response.completed（spec-inband-error-truth
 // 轮级清零用，6 行、零分配）。
 //
+// 生产热路径已改由 classifyResponsesData/classifyResponsesFrame 一次分类给出
+// （spec §4.10；本函数不再被生产代码调用），保留为**等价性 oracle** 与既有调用
+// 点/测试的判据（responses_frame_test.go 逐项对照）。
+//
 // 不复用 sniffResponsesCompletedUsage：它的 ok 是"是 completed 帧**且**解析到
 // usage"（usage_extract.go:111-126）——无 usage 的 completed 会返 false，挂它
 // 等于把清零条件收窄成"带 usage 的 completed"。这里照抄它 :117-119 的两道守卫
 // （ok/越界/首字节必须是引号），否则非字符串值时 data[start+1:end-1] 会越界。
-// 只在 upPayloadErr != nil 时才调（常态零成本，不新增每帧全扫）。
 func isResponsesCompleted(data []byte) bool {
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
 	if !ok || start >= len(data) || data[start] != '"' {
@@ -504,6 +508,9 @@ func isResponsesCompleted(data []byte) bool {
 // 空轮，收尾时落一条 none/200 的假成功行（虚增 request_count + 白扣一条零价账）。
 // 实现照抄 isResponsesCompleted：scanKeyValue 精确取 type 后 bytes.Equal（不反序列化、
 // 不分配）；同样的两道守卫（ok/越界/首字节必须是引号）保证 data[start+1:end-1] 不越界。
+//
+// 生产热路径同样已改由 classifyResponsesData 一次分类（spec §4.10）；本函数保留
+// 为等价性 oracle。
 func isResponsesCreated(data []byte) bool {
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
 	if !ok || start >= len(data) || data[start] != '"' {
@@ -512,22 +519,16 @@ func isResponsesCreated(data []byte) bool {
 	return bytes.Equal(data[start+1:end-1], createdTypeBytes)
 }
 
-// isResponsesItemDone 判定一帧是否是 response.output_item.done（宿主工具计费
-// 的 done 帧判据，spec 2026-11-29 hosted-tool-call-billing R7.1）。
-//
-// 与 isResponsesCompleted/isResponsesCreated 同款：scanKeyValue 精确取顶层 type
-// 后 bytes.Equal（**不调 ev.EventName()**——data-only 帧回退解码会分配）；
-// 同样的两道守卫（ok/越界/首字节必须是引号）保证 data[start+1:end-1] 不越界。
-func isResponsesItemDone(data []byte) bool {
-	start, end, ok := scanKeyValue(data, typeKeyBytes)
-	if !ok || start >= len(data) || data[start] != '"' {
-		return false
-	}
-	return bytes.Equal(data[start+1:end-1], outputItemDoneTypeBytes)
-}
+// isResponsesItemDone **已删除**（spec §4.10）：它唯一的调用点（WS 宿主工具
+// done 帧计数）改由 classifyResponsesData 一次分类提供；生产热路径不得再引入
+// 逐谓词 type 扫描。等价性 oracle 保留在 responses_frame_test.go。
 
 // isResponsesTerminal 判定一帧是否是 Responses 终态事件（completed / failed /
-// incomplete）——「客户端已收到终态」的唯一判据（HTTP 透传车道用）。
+// incomplete）——「客户端已收到终态」的口径定义（BASE 语义）。
+//
+// 生产热路径已改由 classifyResponsesFrame 一次分类给出 Terminal（不再逐帧调
+// 本函数）；本函数保留为**等价性 oracle**（responses_frame_test.go 逐项对照）
+// 与既有边界测试的判据。
 //
 // 客户端判据（pi-ai `processResponsesStream`）只认这三个事件之一：`event: error`
 // 与无 type 的裸错误载荷都不算终态，故「上游干净收流但没发终态」必须由本函数
