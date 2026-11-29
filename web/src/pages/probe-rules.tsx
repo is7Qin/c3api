@@ -296,11 +296,32 @@ export default function ProbeRules() {
                     <TableCell className="font-mono text-xs">{rule.model}</TableCell>
                     <TableCell>{rule.interval_s}s</TableCell>
                     <TableCell className="text-muted-foreground">
-                      {/* 两态即可：外键保证 group_id 只可能是 NULL 或 >0（0 在 service 层已归一成
-                          NULL），因此没有「未分组」这一档。 */}
-                      {rule.group_id == null
-                        ? t('probeRules.scope.all')
-                        : t('probeRules.scope.group', { id: rule.group_id })}
+                      {/* 作用域完全由后端的 `scope_effective` 决定（C1）。**不要**在这里
+                          判「分组是否存活」或 `group_id == null`：分组被软删后 group_id
+                          仍指着那个 id，而巡检会探该 owner 名下**全部**账号——前端一旦
+                          自行推断就造出第二份真相，列表会写「分组 #N」而实际探全部账号。
+
+                          三态渲染：
+                            group                   ⇒「分组 #N」
+                            all 且 group_id == null ⇒「全部账号」（本来就不分组）
+                            all 且 group_id != null ⇒「分组 #N（已删除 → 当前探全部账号）」
+
+                          第三态**不是**错误：后端已合法退化（与硬删同语义），文案只需
+                          如实说明「你选的组没了，现在探得更宽」，并给出改绑提示。 */}
+                      {/* 判据顺序是**结构性的**，不是风格问题：
+                          `scope_effective` 先判，`group_id == null` 只在 all 分支里
+                          用来区分「本来就不分组」与「分组没了」。反过来写就成了
+                          「先看列值、再看判定」——软删分组在列上仍是 >0，于是会落进
+                          「分组 #N」分支，正好复现 C1。 */}
+                      {rule.scope_effective === 'group' && rule.group_id != null
+                        ? t('probeRules.scope.group', { id: rule.group_id })
+                        : rule.group_id != null
+                          ? (
+                              <span title={t('probeRules.scope.deletedHint')}>
+                                {t('probeRules.scope.groupDeletedNowAll', { id: rule.group_id })}
+                              </span>
+                            )
+                          : t('probeRules.scope.all')}
                     </TableCell>
                     <TableCell>
                       <span className={cn('text-xs', rule.enabled ? 'text-emerald-600' : 'text-muted-foreground')}>
@@ -436,8 +457,22 @@ export default function ProbeRules() {
                   <span className="font-mono">{runResult.test?.latency_ms ?? 0}ms</span>
                 </div>
                 <div className="break-all">
+                  {/* 这里的 body **确实是**上游原文：规则测试端点走原文通道
+                      （ProbeWithRaw），与账号测试同一条实现——这一点由 handler 的
+                      TestProbeRulesIdRunCarriesRawBody 与 cmd/server 的
+                      TestRulesPathNeverCallsProbeWithRaw 两个方向钉住（测试路径必须
+                      带原文，**巡检**路径绝不许带）。
+                      只展示前 800 字符：原文可能是 2 MiB（图片族 8 MiB），把它整个
+                      塞进 DOM 会让页面卡死，而排障需要的只是开头那段。
+                      编码为 base64 时（图片族）展示的是编码后的串，没有可读性——那
+                      类响应看 HTTP 状态与 error 就够，因此不做额外解码。 */}
                   {t('probeRules.verdict.body')}:{' '}
-                  <span className="font-mono">{(runResult.test?.response.body ?? '').slice(0, 800)}</span>
+                  <span className="font-mono">
+                    {(runResult.test?.response.body ?? '').slice(0, 800) || t('probeRules.verdict.emptyBody')}
+                  </span>
+                  {(runResult.test?.response.body?.length ?? 0) > 800 && (
+                    <span className="text-muted-foreground"> …</span>
+                  )}
                 </div>
               </div>
             )}

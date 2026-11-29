@@ -52,7 +52,9 @@ export default {
     "scope": {
       "all": "All accounts",
       "group": "Group #{{id}}",
-      "groupDeleted": "Group #{{id}} (deleted)"
+      "groupDeleted": "Group #{{id}} (deleted)",
+      "groupDeletedNowAll": "Group #{{id}} (deleted → probing all accounts)",
+      "deletedHint": "This group has been deleted, so the rule now probes every account owned by the same owner — wider than before. Rebind it to a live group, or switch it to \"All accounts\", to clear this notice."
     },
     "fields": {
       "prompt": "Question",
@@ -81,7 +83,8 @@ export default {
       "answerFailures": "Consecutive wrong answers",
       "httpStatus": "HTTP status",
       "latency": "Latency",
-      "body": "Upstream response"
+      "body": "Upstream response",
+      "emptyBody": "(empty response body)"
     }
   },
   "nav": {

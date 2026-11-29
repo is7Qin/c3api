@@ -28,19 +28,22 @@ import (
 type fakeStore struct {
 	mu sync.Mutex
 	// 探测规则子面（spec-probe-rules；方法见 fakestore_probe_rule_test.go）。
-	probeRules           []domain.ProbeRule
-	probeRulesByID       map[int64]domain.ProbeRule
-	probeRuleCreated     *domain.ProbeRule
-	probeRuleCreateErr   error
-	probeRuleDeleted     int64
-	probeRuleStates      []domain.ProbeRuleState
-	probeRuleDue         []repository.DueRow
-	probeRuleSavedStates []domain.ProbeRuleState
-	probeRuleAdvanced    [][]repository.AdvanceDue
-	tpls                 map[int64]*domain.Template
-	accs                 map[int64]*domain.Account
-	groups               map[int64]*domain.Group
-	accGroups            map[int64][]int64 // accountID → groupIDs（账号侧绑定，Set/GetAccountGroups）
+	probeRules         []domain.ProbeRule
+	probeRulesByID     map[int64]domain.ProbeRule
+	probeRuleCreated   *domain.ProbeRule
+	probeRuleCreateErr error
+	probeRuleDeleted   int64
+	probeRuleStates    []domain.ProbeRuleState
+	// probeRuleStateQueries 记录每次 ListProbeRuleStates 收到的 query（handler 层
+	// 「query 参数有没有被丢掉」的唯一断言面；见 fakestore_probe_rule_test.go）。
+	probeRuleStateQueries []repository.ProbeRuleStateQuery
+	probeRuleDue          []repository.DueRow
+	probeRuleSavedStates  []domain.ProbeRuleState
+	probeRuleAdvanced     [][]repository.AdvanceDue
+	tpls                  map[int64]*domain.Template
+	accs                  map[int64]*domain.Account
+	groups                map[int64]*domain.Group
+	accGroups             map[int64][]int64 // accountID → groupIDs（账号侧绑定，Set/GetAccountGroups）
 	// proxies 出口代理条目（spec-proxy-pool M1b）：软删只置 deletedAt，读面过滤。
 	proxies map[int64]*fakeProxyRow
 	// proxyCreateErr/proxyUpdateErr 注入代理写面的仓储错误：owner 内唯一索引冲突的

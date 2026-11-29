@@ -74,8 +74,15 @@ type ProbeRuleRunResult struct {
 const defaultProbeRuleIntervalS = 300
 
 // ListProbeRules 列出作用域内全部规则（含已停用）。
+//
+// 每条都带上**有效作用域**（ScopeEffective）：判据与巡检完全同源
+// （resolveProbeRuleGroupID），界面因此只渲染、不判断（C1，见 probe_rule_scope.go）。
 func (s *Service) ListProbeRules(ctx context.Context) ([]domain.ProbeRule, error) {
-	return s.store.ListProbeRules(ctx)
+	rules, err := s.store.ListProbeRules(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.annotateProbeRuleScopes(ctx, rules)
 }
 
 // GetProbeRule 取单条（越域/缺失都是 ErrNotFound）。
@@ -83,6 +90,9 @@ func (s *Service) GetProbeRule(ctx context.Context, id int64) (*domain.ProbeRule
 	rule, err := s.store.GetProbeRule(ctx, id)
 	if err != nil {
 		return nil, mapRepoErr(err)
+	}
+	if err := s.annotateProbeRuleScope(ctx, &rule); err != nil {
+		return nil, err
 	}
 	return &rule, nil
 }
@@ -97,6 +107,11 @@ func (s *Service) CreateProbeRule(ctx context.Context, in ProbeRuleInput) (*doma
 	rule, err := s.store.CreateProbeRule(ctx, normalized)
 	if err != nil {
 		return nil, mapProbeRuleRepoErr(err)
+	}
+	// 写入的响应同样带作用域：建/改之后界面立刻拿它渲染新行，若这里留空，
+	// 前端就必须自己猜一次——那正是 C1 要消灭的第二份判断。
+	if err := s.annotateProbeRuleScope(ctx, &rule); err != nil {
+		return nil, err
 	}
 	return &rule, nil
 }
@@ -117,6 +132,9 @@ func (s *Service) UpdateProbeRule(ctx context.Context, id int64, in ProbeRuleInp
 	rule, err := s.store.UpdateProbeRule(ctx, id, normalized)
 	if err != nil {
 		return nil, mapProbeRuleRepoErr(err)
+	}
+	if err := s.annotateProbeRuleScope(ctx, &rule); err != nil {
+		return nil, err
 	}
 	return &rule, nil
 }

@@ -54,8 +54,42 @@ describe('probe-rules.tsx tripwire：没有 group_id === 0 死分支', () => {
     assert.equal(/scope\.ungrouped/.test(page), false, '对应的死 i18n key 也已删除')
   })
 
-  it('列表作用域渲染是两态', () => {
-    assert.match(page, /rule\.group_id == null\s*\?\s*t\('probeRules\.scope\.all'\)/)
+  it('列表作用域渲染是**三态**（C1）：group / all 且无组 / all 且组已删', () => {
     assert.match(page, /t\('probeRules\.scope\.group',\s*\{\s*id:\s*rule\.group_id\s*\}\)/)
+    assert.match(page, /t\('probeRules\.scope\.all'\)/)
+    assert.match(
+      page,
+      /t\('probeRules\.scope\.groupDeletedNowAll',\s*\{\s*id:\s*rule\.group_id\s*\}\)/,
+      '「分组已删除 → 当前探全部账号」这一态必须存在：只说「分组 #N」就是 C1 的缺陷',
+    )
+  })
+})
+
+describe('probe-rules.tsx tripwire：作用域判据只在后端（C1）', () => {
+  // C1 的整个要点是「列表作用域与巡检同源」。判据一旦在前端重算，就必然与
+  // worker 的分组解析分叉——那正是缺陷本身，所以这里把它机械地钉死。
+  it('渲染必须以 scope_effective 为首要判据', () => {
+    assert.match(
+      page,
+      /rule\.scope_effective === 'group'/,
+      '必须按后端算好的 scope_effective 分支，不能只看 group_id',
+    )
+  })
+
+  it('不得自行推断分组存活（不查 groups 是否含该 id、不读 deleted_at 字段）', () => {
+    // 前端拿不到 deleted_at：groups 响应只有存活分组。任何想「查一下这个 id 在不在
+    // groups 里」的写法都是在用「列表缺项」冒充「已删除」，与 worker 的
+    // GetGroup+DeletedAt 判据不是同一件事（分页/权限都能让它缺项）。
+    assert.equal(
+      /groups\.(some|find|filter)\([^)]*group_id/.test(page),
+      false,
+      '前端不得用「groups 里有没有这个 id」推断存活——那是第二份真相',
+    )
+    // 判**字段访问**而不是裸词：注释里提到 deleted_at（解释为什么不许读它）是合法的。
+    assert.equal(
+      /\.deleted_at\b/.test(page),
+      false,
+      '前端不得访问 deleted_at 字段（它根本不在 Group 契约里）',
+    )
   })
 })
