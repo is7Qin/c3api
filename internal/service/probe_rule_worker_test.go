@@ -427,8 +427,14 @@ func TestProbeRuleRunnerStartActuallyTicks(t *testing.T) {
 	require.NoError(t, r.Close(ctx), "Close 必须成功（不排空）")
 	require.Equal(t, "probeRules", r.Name(), "管理面名字必须稳定（注册序与 /ops/workers 依赖）")
 }
+
+// TestRunStopsOnContextCancel：Run 必须在 ctx 取消后返回（不泄漏 goroutine）。
 func TestRunStopsOnContextCancel(t *testing.T) {
-	store := &fakeProbeRuleStore{lockOK: true}
+	store := &fakeProbeRuleStore{
+		lockOK: true,
+		lockCh: make(chan struct{}, 1),
+		rules:  []domain.ProbeRule{testRule()}, // 无规则则 Tick 不会走到加锁
+	}
 	w := newProbeRuleWorker(store, &fakeRuleProber{})
 	w.tick = time.Millisecond
 
@@ -436,7 +442,16 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); w.Run(ctx) }()
 
-	time.Sleep(10 * time.Millisecond)
+	// 屏障替代 sleep（仓库红线 9）：等「至少一个 tick 真的跑过」证明 Run 已进入
+	// 循环并阻塞在 select 上，再取消。原来的 sleep(10ms) 是把「调度器是否已经跑到
+	// 那行」赌在时钟上——本来就该用事件等。
+	// 注意 fake 必须带一条 rule，否则 Tick 不会走到加锁（见上面那条用例的教训）。
+	select {
+	case <-store.lockCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run 未跑出任何 tick")
+	}
+
 	cancel()
 	select {
 	case <-done:

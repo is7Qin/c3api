@@ -77,7 +77,10 @@ func TestProbeRuleGroupSentinelZeroNormalizedToNull(t *testing.T) {
 			Name: "r", GroupID: &zero, Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,
 		})
 		require.NoError(t, err)
-		require.Nil(t, fs.probeRuleCreated.GroupID,
+		// 断言必须读 **update** 收到的 payload：probeRuleCreated 还是上一次 create
+		// 的值（本子用例没 create），拿它断言恒真 —— 那正是 momus I4 抓到的空断言。
+		require.Equal(t, int64(7), fs.probeRuleUpdateID, "前提：确实走了 update 路径")
+		require.Nil(t, fs.probeRuleUpdated.GroupID,
 			"更新路径同样要归一（两条写路径共用一个 validateProbeRuleInput，这里钉住不会分叉）")
 	})
 }

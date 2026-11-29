@@ -203,34 +203,34 @@ func fnv1a64(a, b int64) uint64 {
 
 // jitterSeconds 返回该 (rule, account) 的确定性抖动偏移，范围 [-span, +span]。
 //
-// span 取 interval 的 20% 与 tick 周期的较大者，保证抖动不会被 tick 粒度吃掉。
+// span = max(interval/5, tickSeconds)：抖动不小于一个 tick，否则会被 tick 粒度吃掉。
 //
-// **两条纪律**：
-//  1. intervalS < minIntervalS ⇒ 兜底成 minIntervalS，**绝不除零**。上一版是
-//     `x % (interval_s/5)`，interval_s=4 时直接 `integer divide by zero` panic
-//     ——落在 worker goroutine 里没人 recover ⇒ 整个进程崩。
-//  2. 抖动**有符号**。只加不减会让所有账号的下次到期落在同一个 tick 窗口内
-//     （§3.7 缺陷 3 的饥饿环第一步）。
+// **抖动必须有符号**：只加不减会让所有账号的下次到期挤进同一个 tick 窗口
+// （§3.7 缺陷 3 的饥饿环第一步）。
 //
-// span 用显式比较赋值而非 max() 内建：本包不假设 go.mod 的 go 行够高（实际上
-// 够高，但显式写法在阅读时不需要去查版本）。
+// span 用显式比较赋值而非 max() 内建：本包不假设 go.mod 的 go 行够高
+// （实际上够高，但显式写法在阅读时不需要去查版本）。
 //
-// ⚠ 两道闸**都不许删**，且它们保护的东西不同（变异测试实测，见报告 M3）：
+// **本函数不会 panic**：模数是 `2*span+1`，而 span 被钳到 ≥ tickSeconds(=30)，
+// 所以模数恒 ≥ 61，与 intervalS 取值无关（含 0 与负数）。
 //
-//	① intervalS < minIntervalS ⇒ 兜底成 minIntervalS
-//	   保护「抖动基准」：没有它，interval=4 的规则会以 4s 为基准抖 ±30s，负抖动把
-//	   下一次探测排到**过去**。今天 tickSeconds 那道闸恰好也把 span 抬到 30，于是
-//	   两者在当前常量下**重叠**——但重叠是巧合，不是设计：`tickSeconds=30` 与
-//	   `minIntervalS/5=12` 随时可能被分别调整。
-//	② span ≤ tick 下限
-//	   保护「抖动不被 tick 粒度吃掉」，并且是 `2*span+1` 恒为正的**直接**原因。
+// ⚠ 历史上这里还有第二道闸 `if intervalS < minIntervalS { intervalS = minIntervalS }`，
+// 注释曾写「两道闸都不许删」。**那一行已删除**，因为它在本函数内不可观测：
+// span 两步钳位后，interval ≤ 149 的输入一律得到 span=30，钳与不钳逐位相同
+// （负值同样被 `span < tickSeconds` 接住）。实测 interval ∈ {-100,-1,0,1,4,5,59,
+// 60,149,150,151,600} 全部 differ=false。当初「重叠是巧合」的判断与实测不符。
 //
-// 只留②时本函数仍不除零（模数奇数次幂恒 ≠ 0），所以「不 panic」这条测试对①是
-// 盲的——这正是必须把①写成显式兜底 + 显式注释、而不指望测试兜住的原因。
+// 非法区间由**别处**真正拦下（这才是可观测的保护面）：
+// `validateProbeRuleFields` 拒绝 interval_s < ProbeRuleMinIntervalS，
+// 迁移里还有 CHECK (interval_s >= 60) ⇒ 小于 60 的规则根本建不出来。
 func jitterSeconds(ruleID, accountID int64, intervalS int) int {
-	if intervalS < minIntervalS {
-		intervalS = minIntervalS // 兜底：绝不除零
-	}
+	// 这里**不**再钳 intervalS：span 两步钳位后，interval ≤ 149 的输入一律得到
+	// span=30，钳与不钳逐位相同（含负值——负 span 也被 `span < tickSeconds` 接住）。
+	// 已实测 interval ∈ {-100,-1,0,1,4,5,59,60,149,150,151,600} 全部 differ=false，
+	// 所以那行兜底在本函数里不可观测，删掉不影响任何输出（momus I3）。
+	//
+	// 真正的闸在别处：validateProbeRuleFields 拒绝 interval_s < ProbeRuleMinIntervalS，
+	// 迁移还有 CHECK (interval_s >= 60) ⇒ 非法区间到不了这里。
 	span := intervalS / 5
 	if span < tickSeconds {
 		span = tickSeconds // 至少一个 tick，否则被 tick 粒度吃掉

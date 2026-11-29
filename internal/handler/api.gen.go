@@ -1885,7 +1885,7 @@ type ProbeRuleInput struct {
 	// ExpectRegex 空串/缺省 = 只要求 probe 成功。非空必须是可编译的 RE2（坏正则在写入时拒绝）
 	ExpectRegex *string `json:"expect_regex,omitempty"`
 
-	// GroupId null/缺省 = 全部账号；0 = 仅未分组账号；n>0 = 该分组
+	// GroupId null/缺省/0 = 该 owner 名下全部账号；n>0 = 该分组。注意：group_id 是 groups 表的外键，0 不是合法分组 id —— 存储面只有 NULL/>0 两态，传 0 会被归一成 NULL（= 全部账号）。「仅未分组」不是规则的合法作用域：若确实只想探测未分组账号，用 GET 的 group_id=0 查询筛选，不要写在规则上。
 	GroupId *int64 `json:"group_id"`
 
 	// IntervalS 缺省 300

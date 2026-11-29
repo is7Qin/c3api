@@ -35,6 +35,10 @@ type fakeStoreProbeRules struct {
 	capturedRuleScope   domain.AccountScope
 	capturedRuleLatest  int64
 	probeRuleCreated    domain.ProbeRule
+	// probeRuleUpdated 记录 UpdateProbeRule 收到的 in（含归一后的 GroupID）。
+	// 没有它，「update 路径也把 0 归一成 NULL」只能去读 probeRuleCreated——
+	// 那还是上一次 create 的值，断言恒真，等于没测。
+	probeRuleUpdated    domain.ProbeRule
 	probeRuleUpdateID   int64
 	probeRuleDeleteID   int64
 	probeRuleLastNextAt time.Time
@@ -78,6 +82,7 @@ func (f *fakeStore) UpdateProbeRule(_ context.Context, id int64, in domain.Probe
 	f.probeRuleUpdateID = id
 	in.ID = id
 	in.Revision = 2
+	f.probeRuleUpdated = in
 	return in, nil
 }
 
