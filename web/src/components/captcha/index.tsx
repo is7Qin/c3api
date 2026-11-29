@@ -19,6 +19,8 @@ export interface CaptchaProps {
   resetKey?: number
   /** token 与产出它的 action 一起回传（切 action 的那一帧可能收到旧 widget 的回调）。 */
   onToken: (token: string, purpose: CaptchaPurpose) => void
+  /** 组件是否可用；`failed` ⇒ 页面不得提交（否则服务端只回 400，在故障上盖一层误导文案）。 */
+  onStateChange?: (state: 'ready' | 'failed') => void
   className?: string
 }
 

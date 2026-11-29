@@ -44,6 +44,9 @@ export default function UserRegister() {
   const [action, setAction] = useState<CaptchaPurpose>('register')
   const [solved, setSolved] = useState<{ purpose: CaptchaPurpose; token: string } | null>(null)
   const [resetKey, setResetKey] = useState(0)
+  // widget 自身故障（脚本被拦/配置错误）：绝不提交——否则服务端只会回 400，在真正的
+  // 故障上再盖一层「人机验证未通过」的误导文案。
+  const [widgetFailed, setWidgetFailed] = useState(false)
   // 发码的"一次性延迟动作"：点了发码但缺 token ⇒ 解出后自动发这一封，标记一用即清。
   // 两条发码路径（注册转 code 步 / resend 按钮）共用它，故交互一致。
   const pendingSend = useRef(false)
@@ -107,6 +110,7 @@ export default function UserRegister() {
     if (password !== confirm) { setErr(t('user.register.passwordMismatch')); return }
     if (step === 'code' && !code.trim()) { setErr(t('user.register.codeRequired')); return }
     // 门在 submit() **里面**（不能只靠 disabled 按钮：Enter 直提会绕过它）。
+    if (gateOf('register') === 'on' && widgetFailed) { setErr(t('captcha.widgetBlocked')); return }
     if (needToken('register')) { setErr(t('captcha.pending')); return }
     setErr(''); setLoading(true)
     try {
@@ -133,6 +137,7 @@ export default function UserRegister() {
     if (countdown > 0) return
     // 发送验证码是 register_code 这个面：需要 token 时把 widget 切到它（旧 action 的 token 作废），
     // 并挂上一次性延迟动作 —— 解出后自动发这一封，用户不必再点第二次。
+    if (gateOf('register_code') === 'on' && widgetFailed) { setErr(t('captcha.widgetBlocked')); return }
     if (needToken('register_code')) { pendingSend.current = true; setErr(t('captcha.pending')); return }
     setErr('')
     await sendCode(gateOf('register_code') === 'on' ? tokenFor('register_code') : '')
@@ -149,7 +154,7 @@ export default function UserRegister() {
             <Input type="email" placeholder={t('user.auth.email')} value={email} onChange={e => { setEmail(e.target.value); setErr('') }} disabled={step==='code'} />
             <Input type="password" placeholder={t('user.auth.password')} value={password} onChange={e => { setPassword(e.target.value); setErr('') }} disabled={step==='code'} />
             <Input type="password" placeholder={t('user.auth.confirmPassword')} value={confirm} onChange={e => { setConfirm(e.target.value); setErr('') }} disabled={step==='code'} />
-            {captcha && <Captcha provider={captcha.provider} sitekey={captcha.sitekey} purpose={action} resetKey={resetKey} onToken={onWidgetToken} />}
+            {captcha && <Captcha provider={captcha.provider} sitekey={captcha.sitekey} purpose={action} resetKey={resetKey} onToken={onWidgetToken} onStateChange={s => setWidgetFailed(s === 'failed')} />}
             {widgetGate === 'misconfigured' && (
               <p className="text-xs text-muted-foreground">
                 {t('captcha.unavailable')}{' '}

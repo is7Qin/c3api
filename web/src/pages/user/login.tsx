@@ -36,6 +36,9 @@ export default function UserLogin() {
   const [loading, setLoading] = useState(false)
   const [token, setToken] = useState('')
   const [resetKey, setResetKey] = useState(0)
+  // widget 自身故障（脚本被拦/配置错误）：绝不提交——否则服务端只会回 400
+  // 「人机验证未通过」，在真正的故障上再盖一层误导文案。
+  const [widgetFailed, setWidgetFailed] = useState(false)
   const nav = useNavigate()
   // captcha 配置由公开端点提供（未登录可达）。gate 四态：loading / off / on / misconfigured。
   const { challenge, failed: configFailed, retry: retryCaptcha } = useCaptchaConfig()
@@ -46,6 +49,7 @@ export default function UserLogin() {
     if (!email.trim() || !password) { setErr(t('user.auth.errorGeneric')); return }
     // 门必须在 submit() **里面**：password 输入框的 onKeyDown Enter 直提会绕过 disabled
     // 按钮（brief §3-3）。'off' 面（服务端不要求 token）不受影响。
+    if (gate === 'on' && widgetFailed) { setErr(t('captcha.widgetBlocked')); return }
     if (gate === 'on' && !token) { setErr(t('captcha.pending')); return }
     setErr('')
     setLoading(true)
@@ -98,7 +102,14 @@ export default function UserLogin() {
             <Input type="email" placeholder={t('user.auth.email')} value={email} onChange={e => { setEmail(e.target.value); setErr('') }} />
             <Input type="password" placeholder={t('user.auth.password')} value={password} onChange={e => { setPassword(e.target.value); setErr('') }} onKeyDown={e => { if (e.key === 'Enter') submit() }} />
             {captcha && (
-              <Captcha provider={captcha.provider} sitekey={captcha.sitekey} purpose="login" resetKey={resetKey} onToken={setToken} />
+              <Captcha
+          provider={captcha.provider}
+          sitekey={captcha.sitekey}
+          purpose="login"
+          resetKey={resetKey}
+          onToken={setToken}
+          onStateChange={s => setWidgetFailed(s === 'failed')}
+        />
             )}
             {gate === 'misconfigured' && (
               <p className="text-xs text-muted-foreground">
