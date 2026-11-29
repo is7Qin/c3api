@@ -146,6 +146,21 @@ func TestProbeWithRawEncodingByContent(t *testing.T) {
 		}
 	})
 
+	t.Run("没有 Content-Type ⇒ 默认 base64（不靠字节猜文本）", func(t *testing.T) {
+		// 合法 UTF-8 的二进制是真实存在的（tar 头部）。没有声明时没有任何证据
+		// 说明 body 是文本，按字节猜就是本函数要避免的判断。
+		require.Equal(t, domain.ProbeRawEncodingBase64, rawEncodingFor([]byte("plain ascii"), "", ""),
+			"无 Content-Type 时必须 base64——合法 UTF-8 的二进制不能靠字节猜成文本")
+		require.Equal(t, domain.ProbeRawEncodingBase64, rawEncodingFor([]byte("plain ascii"), "   ", ""),
+			"空白 Content-Type 等同于没有声明")
+	})
+
+	t.Run("yaml 属文本族", func(t *testing.T) {
+		for _, ct := range []string{"application/yaml", "application/x-yaml", "text/yaml"} {
+			require.Equal(t, domain.ProbeRawEncodingUTF8, rawEncodingFor([]byte("a: 1"), ct, ""), "%s 是文本格式", ct)
+		}
+	})
+
 	t.Run("文本类声明 + 合法字节 ⇒ utf8", func(t *testing.T) {
 		for _, ct := range []string{"text/plain", "application/json", "text/event-stream", "application/xml"} {
 			require.Equal(t, domain.ProbeRawEncodingUTF8, rawEncodingFor([]byte("hello"), ct, ""), "%s 属文本族", ct)
