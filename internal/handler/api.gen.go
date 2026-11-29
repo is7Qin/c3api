@@ -178,6 +178,12 @@ const (
 	PricingSourceManual  PricingSource = "manual"
 )
 
+// Defines values for ProbeRuleScopeEffective.
+const (
+	ProbeRuleScopeEffectiveAll   ProbeRuleScopeEffective = "all"
+	ProbeRuleScopeEffectiveGroup ProbeRuleScopeEffective = "group"
+)
+
 // Defines values for ProbeRuleStateOutcome.
 const (
 	ProbeRuleStateOutcomeFail ProbeRuleStateOutcome = "fail"
@@ -1873,9 +1879,15 @@ type ProbeRule struct {
 	Prompt string `json:"prompt"`
 
 	// Revision 任何写操作 +1。状态格按它 fencing：旧 revision 的结论视为无记录（重新从第一轮计数）
-	Revision  int64     `json:"revision"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Revision int64 `json:"revision"`
+
+	// ScopeEffective **派生字段（只读）**：这条规则**实际会探哪些账号**，由后端用与巡检完全 相同的分组存活解析（resolveProbeRuleGroupID）算出。 `all` = 该 owner 名下全部账号（含 `group_id` 非 null 但那个分组已被软删 / 已不存在的情形——此时 `group_id` 仍指着旧 id，界面必须提示「已删除 → 当前探全部账号」）；`group` = 仅 `group_id` 指向的那个存活分组。 **界面必须渲染这个值，不得用 `group_id == null` 自行推断作用域**： 软删之后两者分叉，自行推断会让列表写「分组 #N」而实际探全部账号。 写入面不接收该字段（`ProbeRuleInput` 里没有它）。
+	ScopeEffective ProbeRuleScopeEffective `json:"scope_effective"`
+	UpdatedAt      time.Time               `json:"updated_at"`
 }
+
+// ProbeRuleScopeEffective **派生字段（只读）**：这条规则**实际会探哪些账号**，由后端用与巡检完全 相同的分组存活解析（resolveProbeRuleGroupID）算出。 `all` = 该 owner 名下全部账号（含 `group_id` 非 null 但那个分组已被软删 / 已不存在的情形——此时 `group_id` 仍指着旧 id，界面必须提示「已删除 → 当前探全部账号」）；`group` = 仅 `group_id` 指向的那个存活分组。 **界面必须渲染这个值，不得用 `group_id == null` 自行推断作用域**： 软删之后两者分叉，自行推断会让列表写「分组 #N」而实际探全部账号。 写入面不接收该字段（`ProbeRuleInput` 里没有它）。
+type ProbeRuleScopeEffective string
 
 // ProbeRuleInput 建/改规则的请求体。**不含 owner_uid / revision / 时间戳**
 type ProbeRuleInput struct {
@@ -1909,7 +1921,7 @@ type ProbeRuleRunRequest struct {
 	Prompt      *string `json:"prompt,omitempty"`
 }
 
-// ProbeRuleRunResult 规则测试的回执：`test` 与账号测试**同结构**（上游原文原样交出）， `verdict` 是**旁注**（若本轮真的探了）。**不落库、不推进状态机**。
+// ProbeRuleRunResult 规则测试的回执：`test` 与账号测试**同结构**（`AccountTestResult`）， 且**确实携带上游原文**——本端点走原文通道（`ProbeWithRaw`），与账号测试 同一条实现。它与**巡检**是两条不同路径：巡检（`ProbeAccountForRule`） 只消费白名单结论、绝不携带 2/8 MiB 原文；本端点是人按按钮触发的一次性 调用，原文只回到发起者、**不落库、不写日志**。 `verdict` 是**旁注**（若本轮真的探了）。**不落库、不推进状态机**。
 type ProbeRuleRunResult struct {
 	// Skipped true = 本轮**没有探测**（字节预算或账号单飞抢不到）。这不是 fail： 我们没探它，凭什么说它降智。此时 verdict 为 null 且 test 为 null。
 	Skipped bool               `json:"skipped"`

@@ -55,6 +55,20 @@ const (
 	// ProbeRuleMinIntervalS 与迁移的 CHECK (interval_s >= 60) 同值。它不只是数据
 	// 卫生：jitterSeconds 用 intervalS/5 计算抖动跨度，更小的值会让抖动退化为 0。
 	ProbeRuleMinIntervalS = 60
+
+	// ProbeScopeAll / ProbeScopeGroup 是**有效作用域**（scope_effective）的词表。
+	//
+	// 它回答的是「这条规则实际会探哪些账号」，而不是「group_id 列里存了什么」：
+	// 分组被软删（或行已缺失）时 probe_rules.group_id 仍然指着那个 id，但巡检
+	// 会探该 owner 名下**全部**账号（service.resolveProbeRuleGroupID 的唯一判据）。
+	// 两者在软删之后分叉，而界面原先只按 `group_id == null` 渲染 ⇒ 列表说
+	// 「分组 #N」，实际探全部账号（C1：静默扩大探测范围 + 成本放大，且永久）。
+	//
+	// **判据只有一处**：service 用与 worker 完全相同的 resolveProbeRuleGroupID
+	// 算出这个值，前端只渲染。任何在前端重算「分组是否存活」的写法都会造出第二份
+	// 真相——那正是本字段要消灭的东西。
+	ProbeScopeAll   = "all"
+	ProbeScopeGroup = "group"
 )
 
 // ProbeRule 是一条探测规则：一个 prompt × 一个 model × 一组账号。
@@ -82,6 +96,31 @@ type ProbeRule struct {
 	Revision  int64
 	CreatedAt time.Time
 	UpdatedAt time.Time
+
+	// ScopeEffective 是**派生**的有效作用域（ProbeScopeAll / ProbeScopeGroup），
+	// 由 service 用 resolveProbeRuleGroupID 算出后随规则一起返回给界面。
+	//
+	// **不落库、不是列**：它是「现在这一刻分组还存活吗」的函数，存下来就立刻会
+	// 与事实分叉（分组随时可被软删）。零值（空串）表示「不得渲染作用域」——
+	// 读取路径必须显式填它（service.ListProbeRules / GetProbeRule /
+	// Create / Update 四处都填），否则前端拿不到判据，只能退回去自己猜。
+	//
+	// 为什么放在 domain 而不是 handler：worker 与人工测试用的也是这条规则，
+	// 判据在 service 层是「同一份代码」，界面才有资格说「我看到的与巡检一致」。
+	ScopeEffective string
+}
+
+// ProbeOutcomeValid 报告 v 是否是 outcome 词表里的值（pass / fail）。
+//
+// 为什么需要它：契约里 ProbeRuleState.outcome 与 GET /probe-rule-states 的
+// outcome query 参数都是 enum [pass, fail]，但 oapi-codegen 只把 enum 生成成
+// string 的别名，**不校验值域**。写入面由 DB CHECK 兜住（TestProbeRuleOutcomeCHECK），
+// 读面的 query 参数却没有任何一道闸——非法值会一路走到 SQL 的 `s.outcome = $n`，
+// 命中 0 行后返回 200 + 空列表，调用方无法区分「没有这种结论」与「你拼错了词」。
+//
+// 词表与 ProbeOutcomePass/ProbeOutcomeFail 同源，不新增第三份字面量。
+func ProbeOutcomeValid(v string) bool {
+	return v == ProbeOutcomePass || v == ProbeOutcomeFail
 }
 
 // ProbeRegexValid 报告 expectRegex 是否是可编译的 RE2。空串合法（= 不做匹配）。

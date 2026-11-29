@@ -93,6 +93,17 @@ func (h *AdminAPI) GetProbeRuleStates(w http.ResponseWriter, r *http.Request, pa
 		query.AccountID = *params.AccountId
 	}
 	if params.Outcome != nil {
+		// 契约里 outcome 是 enum [pass, fail]，而生成的 params 类型只是 string 的
+		// 别名——生成层**不校验值域**。原实现把任意值原样传下去，于是
+		// `outcome=bogus` 返回 200 + 空列表：调用方无法区分「这个结论没有格子」
+		// 与「你拼错了一个枚举值」，而后者应该是一个立刻可见的 400。
+		//
+		// 判据只认契约的两个值（domain 的 outcome 词表），不在这里重列字面量。
+		if !domain.ProbeOutcomeValid(string(*params.Outcome)) {
+			httpface.WriteErr(w, http.StatusBadRequest,
+				"invalid outcome: must be one of pass, fail")
+			return
+		}
 		query.Outcome = string(*params.Outcome)
 	}
 	if params.Limit != nil {
@@ -166,7 +177,24 @@ func probeRuleView(rule domain.ProbeRule) ProbeRule {
 		Revision:    rule.Revision,
 		CreatedAt:   rule.CreatedAt,
 		UpdatedAt:   rule.UpdatedAt,
+		// ScopeEffective 原样透传**后端算好的**有效作用域：界面只渲染，不判断
+		// （C1）。这里刻意不做任何 fallback（例如 `if GroupId == nil`）——那会在
+		// handler 里再造一份「作用域是什么」的判断，而 handler 拿不到分组行。
+		ScopeEffective: probeRuleScopeView(rule.ScopeEffective),
 	}
+}
+
+// probeRuleScopeView 把 domain 的作用域词翻成契约枚举。
+//
+// 空串（service 未标注）落到 **all**：那不是「碰巧安全」，而是唯一说得通的方向
+// ——「全部账号」是退化态（分组被软删后巡检就是这么做的），报 all 只会让界面
+// 提示「作用域可能比你预期的宽」；报 group 则会让界面继续写「分组 #N」，那正是
+// C1 的缺陷本身。因此未知值一律保守地报 all。
+func probeRuleScopeView(scope string) ProbeRuleScopeEffective {
+	if scope == domain.ProbeScopeGroup {
+		return ProbeRuleScopeEffectiveGroup
+	}
+	return ProbeRuleScopeEffectiveAll
 }
 
 // probeRuleInputFrom 把契约入参投影成 service 入参。

@@ -52,7 +52,9 @@ export default {
     "scope": {
       "all": "全部账号",
       "group": "分组 #{{id}}",
-      "groupDeleted": "分组 #{{id}}（已删除）"
+      "groupDeleted": "分组 #{{id}}（已删除）",
+      "groupDeletedNowAll": "分组 #{{id}}（已删除 → 当前探全部账号）",
+      "deletedHint": "这个分组已被删除，规则现在会探该属主名下全部账号（比原来更宽）。重新绑定一个存活分组或改成「全部账号」即可消除这条提示。"
     },
     "fields": {
       "prompt": "提问内容",
@@ -81,7 +83,8 @@ export default {
       "answerFailures": "连续答错",
       "httpStatus": "HTTP 状态",
       "latency": "耗时",
-      "body": "上游响应"
+      "body": "上游响应",
+      "emptyBody": "（空响应体）"
     }
   },
   "nav": {
