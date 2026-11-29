@@ -73,6 +73,10 @@ type Store interface {
 	// PaymentStore 支付订单持久化（spec 支付网关 §4-1）：建单/读单/列表/失败记录/
 	// 关单/处置标记。完成订单的唯一入账路径另走 WithTx + repository.TxStore。
 	PaymentStore
+	// ProbeRuleStore 探测规则与账号×规则状态格（spec-probe-rules）：raw SQL 面，
+	// 与账号/模板无关的独立表集合。不进 TxStore 的面没有意义——规则的写面是
+	// 单行 UPSERT/UPDATE，不需要跨表事务。
+	ProbeRuleStore
 	// EmailCodeStore 不在复合面：验证码已迁 Redis（spec 2026-08-25-emailcode-
 	// redis-migration §2.2/§2.3），经 New 的 Deps.EmailCodeStore 独立注入，
 	// repository 实现已随 PG 验证码表卸载。

@@ -28,6 +28,20 @@ import (
 // probeRuleWorkerFiles 是规则巡检的实现文件（新增 worker 文件必须登记到这里，
 // 否则门禁扫不到它——见 TestProbeRuleWorkerGateCoversEveryWorkerFile）。
 var probeRuleWorkerFiles = []string{
+	"probe_rule.go",
+	"probe_rule_admission.go",
+	"probe_rule_exec.go",
+	"probe_rule_store.go",
+	"probe_rule_worker.go",
+}
+
+// probeRuleScheduledFiles 是**无人值守**的规则巡检文件（worker + 它的探测入口 +
+// 准入原语）。它们连原文通道的调用点都不许有。
+//
+// probe_rule.go（人工「规则测试」按钮的服务面）**不在**这里：它刻意走
+// ProbeAccountRaw —— 管理员按测试按钮就该看到上游原文（与账号测试同一理由）。
+// 把两者混一张表会让这条门禁要么放过巡检、要么误伤人工面。
+var probeRuleScheduledFiles = []string{
 	"probe_rule_admission.go",
 	"probe_rule_exec.go",
 	"probe_rule_worker.go",
@@ -157,7 +171,7 @@ func TestProbeRuleWorkerGateCoversEveryWorkerFile(t *testing.T) {
 // ProbeAccountForRule」这种误接也钉住）。
 func TestRulesPathUsesOnlyWhitelistProbe(t *testing.T) {
 	dir := probeRuleWorkerDir(t)
-	for _, name := range probeRuleWorkerFiles {
+	for _, name := range probeRuleScheduledFiles {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		require.NoError(t, err)
 		code := stripGoComments(string(data))

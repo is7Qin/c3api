@@ -178,6 +178,18 @@ const (
 	PricingSourceManual  PricingSource = "manual"
 )
 
+// Defines values for ProbeRuleStateOutcome.
+const (
+	ProbeRuleStateOutcomeFail ProbeRuleStateOutcome = "fail"
+	ProbeRuleStateOutcomePass ProbeRuleStateOutcome = "pass"
+)
+
+// Defines values for ProbeRuleVerdictOutcome.
+const (
+	ProbeRuleVerdictOutcomeFail ProbeRuleVerdictOutcome = "fail"
+	ProbeRuleVerdictOutcomePass ProbeRuleVerdictOutcome = "pass"
+)
+
 // Defines values for Provider.
 const (
 	ProviderAlibaba     Provider = "alibaba"
@@ -412,6 +424,12 @@ const (
 const (
 	GetPricesParamsOrderAsc  GetPricesParamsOrder = "asc"
 	GetPricesParamsOrderDesc GetPricesParamsOrder = "desc"
+)
+
+// Defines values for GetProbeRuleStatesParamsOutcome.
+const (
+	Fail GetProbeRuleStatesParamsOutcome = "fail"
+	Pass GetProbeRuleStatesParamsOutcome = "pass"
 )
 
 // Defines values for GetRedemptionCodesParamsType.
@@ -1831,6 +1849,122 @@ type PricingSyncResponse struct {
 	Updated int `json:"updated"`
 }
 
+// ProbeRule defines model for ProbeRule.
+type ProbeRule struct {
+	CreatedAt time.Time `json:"created_at"`
+	Enabled   bool      `json:"enabled"`
+
+	// ExpectRegex 空串 = 只要求 probe 成功；非空 = RE2 匹配 outout_preview。规则作者应使用锚定（正则无法区分「模型答了」与「模型复读了题目」）
+	ExpectRegex string `json:"expect_regex"`
+
+	// GroupId null = 该 owner 名下全部账号；非 null = 仅该分组内账号。分组被删时退化为全部账号
+	GroupId *int64 `json:"group_id"`
+	Id      int64  `json:"id"`
+
+	// IntervalS 两次探测的最小间隔（秒）。下限 60 与 DB CHECK 同值：更小的值会让抖动计算退化
+	IntervalS int    `json:"interval_s"`
+	Model     string `json:"model"`
+	Name      string `json:"name"`
+
+	// OwnerUid 0 = 平台规则；>0 = 该供应商。**只读**——由创建时的调用方作用域决定，请求体不携带
+	OwnerUid int64 `json:"owner_uid"`
+
+	// Prompt 发给上游的输入。**绝不进日志、绝不进 err_logs**
+	Prompt string `json:"prompt"`
+
+	// Revision 任何写操作 +1。状态格按它 fencing：旧 revision 的结论视为无记录（重新从第一轮计数）
+	Revision  int64     `json:"revision"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// ProbeRuleInput 建/改规则的请求体。**不含 owner_uid / revision / 时间戳**
+type ProbeRuleInput struct {
+	// Enabled 缺省 true
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// ExpectRegex 空串/缺省 = 只要求 probe 成功。非空必须是可编译的 RE2（坏正则在写入时拒绝）
+	ExpectRegex *string `json:"expect_regex,omitempty"`
+
+	// GroupId null/缺省 = 全部账号；0 = 仅未分组账号；n>0 = 该分组
+	GroupId *int64 `json:"group_id"`
+
+	// IntervalS 缺省 300
+	IntervalS *int   `json:"interval_s,omitempty"`
+	Model     string `json:"model"`
+	Name      string `json:"name"`
+	Prompt    string `json:"prompt"`
+}
+
+// ProbeRuleListResponse defines model for ProbeRuleListResponse.
+type ProbeRuleListResponse struct {
+	Items []ProbeRule `json:"items"`
+}
+
+// ProbeRuleRunRequest 规则测试的可选覆盖（缺省 = 用规则自身字段；用于「改之前先试」）
+type ProbeRuleRunRequest struct {
+	// AccountId 指定单个账号（缺省 = 该规则命中集里的第一个候选账号）
+	AccountId   *int64  `json:"account_id,omitempty"`
+	ExpectRegex *string `json:"expect_regex,omitempty"`
+	Model       *string `json:"model,omitempty"`
+	Prompt      *string `json:"prompt,omitempty"`
+}
+
+// ProbeRuleRunResult 规则测试的回执：`test` 与账号测试**同结构**（上游原文原样交出）， `verdict` 是**旁注**（若本轮真的探了）。**不落库、不推进状态机**。
+type ProbeRuleRunResult struct {
+	// Skipped true = 本轮**没有探测**（字节预算或账号单飞抢不到）。这不是 fail： 我们没探它，凭什么说它降智。此时 verdict 为 null 且 test 为 null。
+	Skipped bool               `json:"skipped"`
+	Test    *AccountTestResult `json:"test"`
+	Verdict *ProbeRuleVerdict  `json:"verdict"`
+}
+
+// ProbeRuleState 一个「账号 × 规则」状态格。**只存最新结论**，不存历史。 它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。
+type ProbeRuleState struct {
+	AccountId int64 `json:"account_id"`
+
+	// ConsecutiveAnswerFailures 只统计「模型答了但答错」的连续次数（reason 为空串的 fail）。 凭据过期、限流、超时等**不计入**——那些情况下模型质量未知，标降智是 报告一个没测过的结论。
+	ConsecutiveAnswerFailures int `json:"consecutive_answer_failures"`
+
+	// ConsecutiveFailures **所有** fail 的连续次数（含凭据/限流等未拿到答案的情形）
+	ConsecutiveFailures int `json:"consecutive_failures"`
+
+	// Degraded **派生字段**：outcome==fail 且 consecutive_answer_failures >= 3。不参与路由/调度，不摘账号
+	Degraded         bool   `json:"degraded"`
+	IdentityRevision *int64 `json:"identity_revision,omitempty"`
+
+	// NextDueAt 下一次到期时刻。**持久化**：跳过（抢不到预算/单飞）时也会推进，否则形成饥饿环
+	NextDueAt  time.Time `json:"next_due_at"`
+	ObservedAt time.Time `json:"observed_at"`
+
+	// Outcome pass = probe 成功且正则匹配（或无正则）；fail = 没拿到预期答案（**含 probe 未成功、含 preview 被截断**）
+	Outcome ProbeRuleStateOutcome `json:"outcome"`
+
+	// Reason outcome=fail 时的原因。空串 = probe 成功但正则不匹配（**唯一驱动降智的情形**）； 否则是 domain.ProbeError* 固定文案（probe timed out / upstream rate limited / upstream response missing usable output / codex access token expired …）或 'preview truncated'。**不筛选、不归类、原样返回**——由运维判断这是账号问题 还是我们的问题。
+	Reason       *string `json:"reason,omitempty"`
+	RuleId       int64   `json:"rule_id"`
+	RuleRevision *int64  `json:"rule_revision,omitempty"`
+}
+
+// ProbeRuleStateOutcome pass = probe 成功且正则匹配（或无正则）；fail = 没拿到预期答案（**含 probe 未成功、含 preview 被截断**）
+type ProbeRuleStateOutcome string
+
+// ProbeRuleStateListResponse defines model for ProbeRuleStateListResponse.
+type ProbeRuleStateListResponse struct {
+	Items []ProbeRuleState `json:"items"`
+	Total int64            `json:"total"`
+}
+
+// ProbeRuleVerdict 判定旁注（**不落库**：规则测试不推进状态机）
+type ProbeRuleVerdict struct {
+	ConsecutiveAnswerFailures int                     `json:"consecutive_answer_failures"`
+	ConsecutiveFailures       int                     `json:"consecutive_failures"`
+	Degraded                  bool                    `json:"degraded"`
+	Outcome                   ProbeRuleVerdictOutcome `json:"outcome"`
+	Reason                    *string                 `json:"reason,omitempty"`
+}
+
+// ProbeRuleVerdictOutcome defines model for ProbeRuleVerdict.Outcome.
+type ProbeRuleVerdictOutcome string
+
 // Provider 主流厂商枚举（litellm_provider 实际字符串，服务前端下拉框）。**litellm_provider 动态**——litellm 更新会加新厂商，此 enum 为主流集合；新厂商出现时扩 enum（DB 筛选不受限——自由字符串等值）
 type Provider string
 
@@ -3211,6 +3345,19 @@ type PutPriceVariantsParams struct {
 	Model string `form:"model" json:"model"`
 }
 
+// GetProbeRuleStatesParams defines parameters for GetProbeRuleStates.
+type GetProbeRuleStatesParams struct {
+	RuleId    *int64                           `form:"rule_id,omitempty" json:"rule_id,omitempty"`
+	AccountId *int64                           `form:"account_id,omitempty" json:"account_id,omitempty"`
+	Outcome   *GetProbeRuleStatesParamsOutcome `form:"outcome,omitempty" json:"outcome,omitempty"`
+	Degraded  *bool                            `form:"degraded,omitempty" json:"degraded,omitempty"`
+	Limit     *int                             `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset    *int                             `form:"offset,omitempty" json:"offset,omitempty"`
+}
+
+// GetProbeRuleStatesParamsOutcome defines parameters for GetProbeRuleStates.
+type GetProbeRuleStatesParamsOutcome string
+
 // GetRedemptionCodesParams defines parameters for GetRedemptionCodes.
 type GetRedemptionCodesParams struct {
 	Page     *int                            `form:"page,omitempty" json:"page,omitempty"`
@@ -3583,6 +3730,15 @@ type PutPriceEntryJSONRequestBody = PriceEntryUpsert
 // PutPriceVariantsJSONRequestBody defines body for PutPriceVariants for application/json ContentType.
 type PutPriceVariantsJSONRequestBody = PriceVariantListRequest
 
+// PostProbeRulesJSONRequestBody defines body for PostProbeRules for application/json ContentType.
+type PostProbeRulesJSONRequestBody = ProbeRuleInput
+
+// PatchProbeRulesIdJSONRequestBody defines body for PatchProbeRulesId for application/json ContentType.
+type PatchProbeRulesIdJSONRequestBody = ProbeRuleInput
+
+// PostProbeRulesIdRunJSONRequestBody defines body for PostProbeRulesIdRun for application/json ContentType.
+type PostProbeRulesIdRunJSONRequestBody = ProbeRuleRunRequest
+
 // PostProxiesJSONRequestBody defines body for PostProxies for application/json ContentType.
 type PostProxiesJSONRequestBody = ProxyConfig
 
@@ -3804,6 +3960,27 @@ type ServerInterface interface {
 	// 预览价格同步（零写库 diff 报告）
 	// (POST /pricing/sync/preview)
 	PostPricingSyncPreview(w http.ResponseWriter, r *http.Request)
+	// 探测规则列表（作用域内全部，含已停用）
+	// (GET /probe-rules)
+	GetProbeRules(w http.ResponseWriter, r *http.Request)
+	// 创建探测规则（owner 由作用域决定，请求体不携带）
+	// (POST /probe-rules)
+	PostProbeRules(w http.ResponseWriter, r *http.Request)
+	// 账号×规则状态格（分页；可按规则/账号/结论/降智筛选）
+	// (GET /probe-rules/states)
+	GetProbeRuleStates(w http.ResponseWriter, r *http.Request, params GetProbeRuleStatesParams)
+	// 删除探测规则（状态格随外键级联消失）
+	// (DELETE /probe-rules/{id})
+	DeleteProbeRulesId(w http.ResponseWriter, r *http.Request, id int64)
+	// 单条探测规则
+	// (GET /probe-rules/{id})
+	GetProbeRulesId(w http.ResponseWriter, r *http.Request, id int64)
+	// 更新探测规则（全字段；任何写操作推进 revision ⇒ 旧状态结论作废）
+	// (PATCH /probe-rules/{id})
+	PatchProbeRulesId(w http.ResponseWriter, r *http.Request, id int64)
+	// 规则测试（原样回执 + 判定旁注；**不落库、不推进状态机**）
+	// (POST /probe-rules/{id}/run)
+	PostProbeRulesIdRun(w http.ResponseWriter, r *http.Request, id int64)
 	// 代理条目列表（无分页，id 升序稳定序）
 	// (GET /proxies)
 	GetProxies(w http.ResponseWriter, r *http.Request)
@@ -4254,6 +4431,48 @@ func (_ Unimplemented) PostPricingSync(w http.ResponseWriter, r *http.Request) {
 // 预览价格同步（零写库 diff 报告）
 // (POST /pricing/sync/preview)
 func (_ Unimplemented) PostPricingSyncPreview(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 探测规则列表（作用域内全部，含已停用）
+// (GET /probe-rules)
+func (_ Unimplemented) GetProbeRules(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 创建探测规则（owner 由作用域决定，请求体不携带）
+// (POST /probe-rules)
+func (_ Unimplemented) PostProbeRules(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 账号×规则状态格（分页；可按规则/账号/结论/降智筛选）
+// (GET /probe-rules/states)
+func (_ Unimplemented) GetProbeRuleStates(w http.ResponseWriter, r *http.Request, params GetProbeRuleStatesParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 删除探测规则（状态格随外键级联消失）
+// (DELETE /probe-rules/{id})
+func (_ Unimplemented) DeleteProbeRulesId(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 单条探测规则
+// (GET /probe-rules/{id})
+func (_ Unimplemented) GetProbeRulesId(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 更新探测规则（全字段；任何写操作推进 revision ⇒ 旧状态结论作废）
+// (PATCH /probe-rules/{id})
+func (_ Unimplemented) PatchProbeRulesId(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 规则测试（原样回执 + 判定旁注；**不落库、不推进状态机**）
+// (POST /probe-rules/{id}/run)
+func (_ Unimplemented) PostProbeRulesIdRun(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -6129,6 +6348,201 @@ func (siw *ServerInterfaceWrapper) PostPricingSyncPreview(w http.ResponseWriter,
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PostPricingSyncPreview(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetProbeRules operation middleware
+func (siw *ServerInterfaceWrapper) GetProbeRules(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetProbeRules(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostProbeRules operation middleware
+func (siw *ServerInterfaceWrapper) PostProbeRules(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostProbeRules(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetProbeRuleStates operation middleware
+func (siw *ServerInterfaceWrapper) GetProbeRuleStates(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetProbeRuleStatesParams
+
+	// ------------- Optional query parameter "rule_id" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "rule_id", r.URL.Query(), &params.RuleId)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "rule_id", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "account_id" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "account_id", r.URL.Query(), &params.AccountId)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "account_id", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "outcome" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "outcome", r.URL.Query(), &params.Outcome)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "outcome", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "degraded" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "degraded", r.URL.Query(), &params.Degraded)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "degraded", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetProbeRuleStates(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// DeleteProbeRulesId operation middleware
+func (siw *ServerInterfaceWrapper) DeleteProbeRulesId(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DeleteProbeRulesId(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetProbeRulesId operation middleware
+func (siw *ServerInterfaceWrapper) GetProbeRulesId(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetProbeRulesId(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PatchProbeRulesId operation middleware
+func (siw *ServerInterfaceWrapper) PatchProbeRulesId(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PatchProbeRulesId(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostProbeRulesIdRun operation middleware
+func (siw *ServerInterfaceWrapper) PostProbeRulesIdRun(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostProbeRulesIdRun(w, r, id)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -8406,6 +8820,27 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/pricing/sync/preview", wrapper.PostPricingSyncPreview)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/probe-rules", wrapper.GetProbeRules)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/probe-rules", wrapper.PostProbeRules)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/probe-rules/states", wrapper.GetProbeRuleStates)
+	})
+	r.Group(func(r chi.Router) {
+		r.Delete(options.BaseURL+"/probe-rules/{id}", wrapper.DeleteProbeRulesId)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/probe-rules/{id}", wrapper.GetProbeRulesId)
+	})
+	r.Group(func(r chi.Router) {
+		r.Patch(options.BaseURL+"/probe-rules/{id}", wrapper.PatchProbeRulesId)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/probe-rules/{id}/run", wrapper.PostProbeRulesIdRun)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/proxies", wrapper.GetProxies)

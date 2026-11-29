@@ -303,3 +303,51 @@ func NewSupplierSurface(api *AdminAPI, iss *auth.Issuer, p auth.SnapshotProvider
 	h = auth.RequireIdentity(iss, p)(h)
 	return h
 }
+
+// ---- 探测规则（spec-probe-rules）：类型化直调管理面实现，作用域仍由中间件注入。----
+//
+// 五个面（list/create/get/patch/delete/states/run）与管理面**同一实现**：差别只在
+// ctx 里的 AccountScope——repository 的 owner 谓词因此自动收窄。没有第二份代码，
+// 也就没有「供应商面忘了加 scope」这条路径。
+
+// GetSupplierProbeRules GET /api/user/supplier/probe-rules。
+func (s supplierSurface) GetSupplierProbeRules(w http.ResponseWriter, r *http.Request) {
+	s.api.GetProbeRules(w, r)
+}
+
+// PostSupplierProbeRules POST /api/user/supplier/probe-rules（owner 恒为 JWT 本人）。
+func (s supplierSurface) PostSupplierProbeRules(w http.ResponseWriter, r *http.Request) {
+	s.api.PostProbeRules(w, r)
+}
+
+// GetSupplierProbeRulesId GET /api/user/supplier/probe-rules/{id}。
+func (s supplierSurface) GetSupplierProbeRulesId(w http.ResponseWriter, r *http.Request, id int64) {
+	s.api.GetProbeRulesId(w, r, id)
+}
+
+// PatchSupplierProbeRulesId PATCH /api/user/supplier/probe-rules/{id}。
+func (s supplierSurface) PatchSupplierProbeRulesId(w http.ResponseWriter, r *http.Request, id int64) {
+	s.api.PatchProbeRulesId(w, r, id)
+}
+
+// DeleteSupplierProbeRulesId DELETE /api/user/supplier/probe-rules/{id}。
+func (s supplierSurface) DeleteSupplierProbeRulesId(w http.ResponseWriter, r *http.Request, id int64) {
+	s.api.DeleteProbeRulesId(w, r, id)
+}
+
+// GetSupplierProbeRuleStates GET /api/user/supplier/probe-rules/states。
+func (s supplierSurface) GetSupplierProbeRuleStates(w http.ResponseWriter, r *http.Request, params supplier.GetSupplierProbeRuleStatesParams) {
+	s.api.GetProbeRuleStates(w, r, GetProbeRuleStatesParams{
+		RuleId:    params.RuleId,
+		AccountId: params.AccountId,
+		Outcome:   (*GetProbeRuleStatesParamsOutcome)(params.Outcome),
+		Degraded:  params.Degraded,
+		Limit:     params.Limit,
+		Offset:    params.Offset,
+	})
+}
+
+// PostSupplierProbeRulesIdRun POST /api/user/supplier/probe-rules/{id}/run。
+func (s supplierSurface) PostSupplierProbeRulesIdRun(w http.ResponseWriter, r *http.Request, id int64) {
+	s.api.PostProbeRulesIdRun(w, r, id)
+}

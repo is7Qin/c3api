@@ -26,7 +26,17 @@ import (
 // （评审发现：测试必然失败或退化为恒真断言）。
 // 实现 service.Store 接口，供 handler 测试使用。
 type fakeStore struct {
-	mu        sync.Mutex
+	mu sync.Mutex
+	// 探测规则子面（spec-probe-rules；方法见 fakestore_probe_rule_test.go）。
+	probeRules         []domain.ProbeRule
+	probeRulesByID     map[int64]domain.ProbeRule
+	probeRuleCreated   *domain.ProbeRule
+	probeRuleCreateErr error
+	probeRuleDeleted   int64
+	probeRuleStates    []domain.ProbeRuleState
+	probeRuleDue       []repository.DueRow
+	probeRuleSavedStates []domain.ProbeRuleState
+	probeRuleAdvanced  [][]repository.AdvanceDue
 	tpls      map[int64]*domain.Template
 	accs      map[int64]*domain.Account
 	groups    map[int64]*domain.Group

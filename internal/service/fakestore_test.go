@@ -32,6 +32,10 @@ type fakeTempBalance struct {
 }
 
 type fakeStore struct {
+	// 探测规则子面（字段定义在 fakestore_probe_rule_test.go，与其余子面同用
+	// 一个 fakeStore——service.Store 是复合接口，fake 只能有一个）。
+	fakeStoreProbeRules
+
 	mu     sync.Mutex
 	tpls   map[int64]*domain.Template
 	accs   map[int64]*domain.Account
