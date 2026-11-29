@@ -339,7 +339,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 对单个账号发起一次单模型探测（不落库、不计费、不改账号状态） */
+        /** 对单个账号发起一次单模型探测并原样回执上游响应（不落库、不计费、不改账号状态） */
         post: operations["PostAccountsIdTest"];
         delete?: never;
         options?: never;
@@ -2270,7 +2270,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 对本人归属的单个账号发起一次单模型探测（不落库、不计费；越域 ⇒ 404） */
+        /** 对本人归属的单个账号发起一次单模型探测并原样回执上游响应（不落库、不计费；越域 ⇒ 404） */
         post: operations["PostSupplierAccountsIdTest"];
         delete?: never;
         options?: never;
@@ -3137,31 +3137,53 @@ export interface components {
             /** @description 仅 openai-images edits 必填：http(s) URL 或 data:image/<mime>;base64,<data> （其他 scheme → 400；UTF-8 字节上限 6 MiB）。静态 key 族由探测端取图/解码后 组 multipart；codex 族把 URL/data URL 直接交给 SDK。generations 出现非空值 → 400；其他格式出现任何非 null 值（含空串）→ 400。请求字段绝不回显到结果/日志。 */
             image_url?: string | null;
         };
-        /** @description 探测结论（HTTP 200 恒返回本对象；success=false 不是 4xx/5xx）。**窄例外**： 仅当上游响应是 200 且成功判定通过时，output_preview 为按格式抽取、按已知 URL/token/ID 形态脱敏并截断到 64 KiB 的模型可见输出；image_previews 为通过 base64+魔数校验的 b64 图片（data URL 形态）。成功文本是 best-effort redacted model output，**不是 formal secret boundary**，只返回给管理员/账号 owner， 绝不写日志/usage/err/rule。**保留禁止项**：status != 200（含 201/204/206）的 响应体、error envelope、原始 JSON/SSE、search envelope、图片取图失败详情、 URL、内部 ID、key/签名与凭据一律不回显；错误路径 output_preview 为空、 image_previews 为空数组，status_code=0 表示传输/取图失败（含超时/取消）。 error 只含固定分类文案，detail 只含内置有限公开错误码表内的 code=<value>； 两者均不回显上游自由文本并分别截断到 1024/2048 字节。 */
+        /** @description 一次账号测试的**原样回执**。**不做判定**：ok 只表示「拿到了上游响应」， 没有 success/fail 语义——内容判定由探测规则负责（见 probe rules）， 测试路径只负责把上游到底回了什么原样交出来。 response.body 是上游响应体原文（可能是 JSON、SSE 文本或图片族 JSON）， 未脱敏、未投影、未做语义转换——它是排障用的诊断视图，只返回给管理员/ 账号 owner，**绝不写日志**（也绝不落库；请求原文不随任何记录留存）。 */
         AccountTestResult: {
-            /** @description 上游返回了该格式可用的输出（images/search 要求 HTTP 200） */
-            success: boolean;
+            /** @description 是否拿到了上游响应。false = 传输/拨号/超时/取消失败，此时 http_status=0 且 error 非空 */
+            ok: boolean;
             /**
              * Format: int64
-             * @description 仅上游调用耗时（毫秒；images edits 含取图耗时）
+             * @description 上游调用耗时（毫秒；images edits 含取图耗时）
              */
             latency_ms: number;
-            /** @description 上游 HTTP 状态；传输/取图失败 = 0 */
-            status_code: number;
+            /** @description 上游 HTTP 状态；0 = 未拿到响应 */
+            http_status: number;
+            /** @description 仅**传输层**失败时非空，取 domain.ProbeError* 固定分类文案 （probe timed out / probe canceled / probe request failed / probe blocked cross-origin redirect / response exceeds 2 MiB / response exceeds 8 MiB / probe image fetch failed / probe image invalid 等；≤1024 字节）。`http_status != 200` 时**不填**——真实 状态已经在 http_status，把「上游拒绝」伪装成错误只会误导。 */
+            error?: string | null;
+            request: components["schemas"]["AccountTestRequestEcho"];
+            response: components["schemas"]["AccountTestResponse"];
+        };
+        /** @description 回显实际发出的请求参数（排障用；不含凭据、不含 URL/host/路径） */
+        AccountTestRequestEcho: {
+            /** @description 客户端模型名 */
+            model: string;
+            /** @description 映射后的上游模型名 */
+            upstream_model?: string;
             /** @description 原样回显请求格式 */
             format: string;
-            /** @description 客户端模型名 */
-            requested_model: string;
-            /** @description 映射后的上游模型名 */
-            upstream_model: string;
-            /** @description 固定分类文案（probe timed out / probe canceled / probe blocked cross-origin redirect / probe request failed / upstream rejected credentials / upstream endpoint or model not found / upstream rate limited / upstream rejected request / upstream redirect rejected / upstream error / upstream response missing usable output / upstream stream failed / response exceeds 2 MiB / response exceeds 8 MiB / probe image fetch failed / probe image invalid / probe image exceeds 4 MiB；≤1024 字节，不回显上游文本） */
-            error: string;
-            /** @description 内置有限公开错误码表内的 code=<value>（如 invalid_api_key / model_not_found / rate_limit_exceeded）；表外值（含上游任意 error.code/error.type、其他租户 key、内部请求 id）一律为空（≤2048 字节） */
-            detail: string;
-            /** @description 仅 200 成功响应的文本安全投影（chat/responses/anthropic/search 抽取；codex SSE 取终态 response；已按 URL/Bearer/key/ID/UUID 形态脱敏并截断到 64 KiB）。错误路径/非 200/图片格式为空串；原始 JSON/SSE/envelope 绝不回显 */
-            output_preview: string;
-            /** @description 仅图片格式 200 成功响应中通过 base64+魔数（PNG/JPEG/WebP）校验的图片预览（data:image/<mime>;base64,...；单张解码 ≤2 MiB、合计 ≤4 MiB、最多 4 张）。恒非 null（空为 []）；不经过文本脱敏器 */
-            image_previews: string[];
+            /** @description 实际发送的输入（缺省值已按格式填好） */
+            input?: string;
+            /** @description 仅 openai-images 有效；其他格式为 null */
+            image_mode?: string | null;
+        };
+        /** @description 上游响应原文。空响应体时 `body=""`（**不是 null**）。 ⚠ codex 族（codex-pat / codex-oauth）的「原文」是**到终态事件为止的 SSE 文本**，不是完整连接字节流：探测在首个终态事件（response.completed / response.failed / error）处即停止读入，之后的字节不会被呈现。 */
+        AccountTestResponse: {
+            /**
+             * @description utf8 = 文本/JSON/SSE 原文；base64 = 二进制或图片族响应体（body 需先解码）
+             * @enum {string}
+             */
+            encoding: "utf8" | "base64";
+            /** @description 原文（encoding=utf8 时为 UTF-8 文本；encoding=base64 时为 base64 编码，解码后等于上游字节）；空响应体为 "" */
+            body: string;
+            /**
+             * Format: int64
+             * @description 编码前的原始字节数
+             */
+            bytes: number;
+            /** @description body 是否因上限被丢弃（文本 2 MiB / 图片 8 MiB）。截断位就此为止： 与规则引擎消费的 64 KiB preview 截断位（ProbeResult.PreviewTruncated） 是两个不同的位，不得混用。当前实现里超限即走 error（response exceeds N MiB）且 body 为空，本字段因此恒为 false——保留它是为了让「截断」 在契约上有一个不会与 preview 语义混淆的落点。 */
+            truncated: boolean;
+            /** @description 上游 Content-Type 原样回显（未拿到响应时为 null） */
+            content_type?: string | null;
         };
         /** @description 账号 codex 额度快照（sdkbridge；每块可选——上游没返回就不出字段；金额为字符串不解析保精度） */
         CodexUsageSnapshot: {
@@ -6607,7 +6629,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 探测结论（success=false 仍是 200；status_code=0 表示未拿到上游 HTTP 响应） */
+            /** @description 原样回执（HTTP 200 恒返回本对象，未拿到响应也是 200）。 ok=false ⇒ http_status=0 且 error 非空；http_status != 200 时 error 为空（真实状态已在 http_status）。response.body 是上游原文。 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -10080,7 +10102,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 探测结论（success=false 仍是 200） */
+            /** @description 原样回执（HTTP 200 恒返回本对象，未拿到响应也是 200）。 ok=false ⇒ http_status=0 且 error 非空；response.body 是上游原文。 */
             200: {
                 headers: {
                     [name: string]: unknown;

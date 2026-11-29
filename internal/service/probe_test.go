@@ -116,10 +116,28 @@ func (s *probeReadOnlyStore) GetOwnedAccountCredential(ctx context.Context, _ in
 type fakeAccountProber struct {
 	mu               sync.Mutex
 	calls            int
+	rawCalls         int
 	spec             domain.ProbeSpec
 	result           domain.ProbeResult
+	raw              domain.ProbeRawBody
 	probeDeadline    time.Time
 	probeHasDeadline bool
+}
+
+// ProbeWithRaw 让 fake 同时满足 service.RawAccountProber（生产上两者是同一个
+// *probe.Prober）。两条通道各自计数：门禁要能断言「规则路径没走原文通道」。
+func (f *fakeAccountProber) ProbeWithRaw(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
+	f.mu.Lock()
+	f.rawCalls++
+	f.mu.Unlock()
+	res := f.Probe(ctx, spec)
+	f.mu.Lock()
+	f.calls-- // Probe 内部的计数归属原文通道，不让它污染 Probe 计数
+	f.mu.Unlock()
+	f.mu.Lock()
+	raw := f.raw
+	f.mu.Unlock()
+	return res, raw
 }
 
 func (f *fakeAccountProber) Probe(ctx context.Context, spec domain.ProbeSpec) domain.ProbeResult {
@@ -139,6 +157,12 @@ func (f *fakeAccountProber) Probe(ctx context.Context, spec domain.ProbeSpec) do
 	return res
 }
 
+// rawOf 把 AccountProber 投影成 RawAccountProber（同一实例；不支持则 nil）。
+func rawOf(p AccountProber) RawAccountProber {
+	raw, _ := p.(RawAccountProber)
+	return raw
+}
+
 type recordingPublisher struct{ calls int }
 
 func (p *recordingPublisher) Publish(context.Context, notify.Change) error {
@@ -147,7 +171,12 @@ func (p *recordingPublisher) Publish(context.Context, notify.Change) error {
 }
 
 func newProbeSvc(store Store, prober AccountProber, pub Publisher) *Service {
-	return New(Deps{Store: store, Invalidate: NopInvalidator{}, Publisher: pub, EmailCodeStore: testEmailCodes, Prober: prober})
+	return New(Deps{
+		Store: store, Invalidate: NopInvalidator{}, Publisher: pub, EmailCodeStore: testEmailCodes,
+		// 装配点把两个字段指向同一个实例（与 cmd/server 同款）：规则路径走
+		// Probe，人工测试路径走 ProbeWithRaw。
+		Prober: prober, RawProber: rawOf(prober),
+	})
 }
 
 func staticProbeTemplate() *domain.Template {

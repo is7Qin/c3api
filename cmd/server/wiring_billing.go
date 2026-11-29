@@ -265,9 +265,14 @@ func newBillingFace(d billingDeps) *billingFace {
 	deps := service.Deps{Store: repos, Scheduler: sched, Invalidate: inv, Publisher: pub, RuleReload: ruleEngine, Auth: auth, Log: log, EmailCodeStore: verification.New(rdb),
 		// codex 设备码登录：无服务端会话（发起返回凭据、完成时一次性轮询落库），
 		// 因此只需协议面装配，无 Redis 依赖。
-		CodexLogin:         sdkbridge.NewCodexLogin(),
-		BPSLogin:           sdkbridge.NewBPSLogin(hc),
+		CodexLogin: sdkbridge.NewCodexLogin(),
+		BPSLogin:   sdkbridge.NewBPSLogin(hc),
+		// 探测执行器只有**一个**实例：服务面两个字段（Prober / RawProber）指向
+		// 同一个 *probe.Prober。若各自构造一次执行器就会造出两个实例，
+		// 各自的 aiclient URL 缓存与出口 client 都不共享（两套连接池 + 两套缓存
+		// 失效链路），且原文通道与判定通道会看到不同上游视角。
 		Prober:             accountProber,
+		RawProber:          accountProber,
 		BPSProbe:           bpsProbe,
 		SupplierViewReload: supplierViewReloader(f.supplierViewLoader),
 		TimeLocation:       svcLoc,

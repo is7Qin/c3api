@@ -2,7 +2,7 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { Check, Copy, LoaderCircle } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -34,6 +34,55 @@ import { Textarea } from '@/components/ui/textarea'
 
 type AccountView = components['schemas']['AccountView']
 type AccountTestResult = components['schemas']['AccountTestResult']
+
+// RawBodyView 是把 AccountTestResponse 解成「可展示字节」的结果：
+// bytes 是解码后的原始字节，text 是按 UTF-8 解出的文本（解码失败时为空串），
+// mime 取自 content_type（缺省按 text/plain 处理）。
+type RawBodyView = { bytes: Uint8Array<ArrayBuffer>; text: string; mime: string }
+
+// decodedRawBody 把契约的 response 还原成原始字节。
+// encoding=utf8 时 body 已是文本（TextEncoder 取回字节等价于原文）；
+// encoding=base64 时先解码（服务端编码的是上游字节，解码后必须逐字节还原）。
+function decodedRawBody(response: AccountTestResult['response']): RawBodyView {
+  const mime = response.content_type ?? 'text/plain'
+  const bytes = response.encoding === 'base64'
+    ? decodeBase64Bytes(response.body)
+    : new TextEncoder().encode(response.body)
+  let text = ''
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    text = ''
+  }
+  return { bytes, text, mime }
+}
+
+// useObjectURL 把二进制原文变成 <img> 可用的 Blob URL。
+// 每次 bytes 变化都重建并在清理时 revoke：原文是 MiB 级，泄漏一个 URL 就是
+// 一整份响应体驻留在内存里。
+function useObjectURL(bytes: Uint8Array<ArrayBuffer> | null, mime: string): string {
+  const [url, setURL] = useState('')
+  useEffect(() => {
+    if (!bytes || bytes.length === 0 || !mime.startsWith('image/')) {
+      setURL('')
+      return
+    }
+    const next = URL.createObjectURL(new Blob([bytes], { type: mime }))
+    setURL(next)
+    return () => URL.revokeObjectURL(next)
+  }, [bytes, mime])
+  return url
+}
+
+// decodeBase64Bytes 解 base64（atob 可容忍空白与 URL-safe 变体差异）。
+function decodeBase64Bytes(value: string): Uint8Array<ArrayBuffer> {
+  if (value === '') return new Uint8Array(0)
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
+  const binary = atob(normalized)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
+  return out
+}
 
 export type AccountTestDialogProps = {
   account: AccountView | null
@@ -161,6 +210,32 @@ function AccountTestDialogContent({ account }: { account: AccountView }) {
         ? t('accounts.test.modelRequired')
         : null
 
+  // 原文呈现（契约 AccountTestResponse）：
+  // - encoding=utf8：body 就是文本，原样展示；
+  // - encoding=base64：body 是服务端编码后的字节，客户端解码成 Blob URL 再展示/下载
+  //   （直接当文本渲染会得到一坨 base64，既看不出内容也可能不是 UTF-8）。
+  // 解码结果按 content_type 决定是 <img> 还是 <pre>；解码失败退回 base64 文本。
+  const rawBody = result ? decodedRawBody(result.response) : null
+  // 二进制原文（图片族）解码成 Blob URL，才能「直显」而不是把 base64 当文本渲染。
+  const imagePreviewSrc = useObjectURL(
+    rawBody && rawBody.mime.startsWith('image/') && rawBody.bytes.length > 0 ? rawBody.bytes : null,
+    rawBody?.mime ?? '',
+  )
+  // 可复制/可下载的「原文」：UTF-8 可解时用文本；否则退回服务端给的 base64 承载
+  // （二进制原文不能塞进 <pre>，base64 至少是可逐字核对的无损形态）。
+  const bodyText = rawBody ? (rawBody.text !== '' ? rawBody.text : (result?.response.body ?? '')) : ''
+  const codexTarget = account.Template?.CredentialType === 'codex-oauth' || account.Template?.CredentialType === 'codex-pat'
+  const downloadRawBody = (value: AccountTestResult) => {
+    const body = decodedRawBody(value.response)
+    const blob = new Blob([body.bytes], { type: body.mime })
+    const url = URL.createObjectURL(blob)
+    const anchorEl = document.createElement('a')
+    anchorEl.href = url
+    anchorEl.download = 'account-test-response.bin'
+    anchorEl.click()
+    URL.revokeObjectURL(url)
+  }
+
   return (
     <DialogContent className="sm:max-w-xl">
       <DialogHeader>
@@ -275,61 +350,79 @@ function AccountTestDialogContent({ account }: { account: AccountView }) {
         {result && (
           <div className="max-h-[55vh] space-y-3 overflow-y-auto rounded-lg border bg-background/40 p-3" role="status">
             <div className="flex items-center justify-between gap-2">
-              <Badge variant={result.success ? 'default' : 'destructive'} className={result.success ? 'bg-emerald-600 text-white hover:bg-emerald-600' : undefined}>
-                {result.success ? t('accounts.test.success') : t('accounts.test.failure')}
+              {/* ok 只表示「拿到了上游响应」，没有 success/fail 语义：内容判定属于探测规则。 */}
+              <Badge
+                variant={result.ok ? 'default' : 'destructive'}
+                className={result.ok ? 'bg-emerald-600 text-white hover:bg-emerald-600' : undefined}
+              >
+                {result.ok ? t('accounts.test.gotResponse') : t('accounts.test.noResponse')}
               </Badge>
               <span className="text-xs text-muted-foreground">{t('accounts.test.latency')}: {result.latency_ms} ms</span>
             </div>
+            <p className="text-xs text-muted-foreground">{t('accounts.test.notJudged')}</p>
             <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-              <span className="text-muted-foreground">{t('accounts.test.statusCode')}</span>
-              <span className="font-mono">{result.status_code}</span>
-              <span className="text-muted-foreground">{t('accounts.test.error')}</span>
-              <span className="break-all">{result.error || '—'}</span>
+              <span className="text-muted-foreground">{t('accounts.test.httpStatus')}</span>
+              <span className="font-mono">{result.http_status}</span>
+              <span className="text-muted-foreground">{t('accounts.test.model')}</span>
+              <span className="font-mono">{result.request.model}</span>
+              <span className="text-muted-foreground">{t('accounts.test.upstreamModel')}</span>
+              <span className="font-mono">{result.request.upstream_model || '—'}</span>
+              <span className="text-muted-foreground">{t('accounts.test.format')}</span>
+              <span className="font-mono">{result.request.format}</span>
+              {/* error 只在传输层失败时非空；status != 200 时不填（真实状态已在上面）。 */}
+              {result.error && (
+                <>
+                  <span className="text-muted-foreground">{t('accounts.test.error')}</span>
+                  <span className="break-all">{result.error}</span>
+                </>
+              )}
+              <span className="text-muted-foreground">{t('accounts.test.contentType')}</span>
+              <span className="break-all font-mono">{result.response.content_type || '—'}</span>
             </div>
+            {codexTarget && <p className="text-xs text-muted-foreground">{t('accounts.test.codexTerminalHint')}</p>}
             <div className="space-y-1.5">
-              <Label htmlFor="account-test-upstream-model">{t('accounts.test.upstreamModel')}</Label>
-              <Input id="account-test-upstream-model" value={result.upstream_model} readOnly className="font-mono text-xs" />
-            </div>
-            {result.success && result.output_preview && (
-              <div className="space-y-1.5">
-                <Label>{t('accounts.test.outputPreview')}</Label>
-                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">{result.output_preview}</pre>
-              </div>
-            )}
-            {result.success && (result.image_previews?.length ?? 0) > 0 && (
-              <div className="space-y-1.5">
-                <Label>{t('accounts.test.imagePreviews')}</Label>
-                <div className="grid grid-cols-2 gap-2">
-                  {result.image_previews.map((src, index) => (
-                    <img
-                      key={index}
-                      src={src}
-                      alt={t('accounts.test.imagePreviewAlt', { index: index + 1 })}
-                      className="max-h-48 w-full rounded-md border object-contain"
-                    />
-                  ))}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Label>{t('accounts.test.responseBody')}</Label>
+                  <Badge variant="outline">
+                    {result.response.encoding === 'base64' ? t('accounts.test.encodingBase64') : t('accounts.test.encodingUtf8')}
+                  </Badge>
+                  <Badge variant="outline">{t('accounts.test.bytes')}: {result.response.bytes}</Badge>
+                  {result.response.truncated && <Badge variant="destructive">{t('accounts.test.truncated')}</Badge>}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={bodyText === ''}
+                    onClick={async () => {
+                      if (await copyText(bodyText)) setCopied(true)
+                    }}
+                  >
+                    {copied ? <Check /> : <Copy />}
+                    {copied ? t('accounts.test.copied') : t('accounts.test.copyBody')}
+                  </Button>
+                  <Button size="xs" variant="outline" disabled={bodyText === ''} onClick={() => downloadRawBody(result)}>
+                    {t('accounts.test.downloadBody')}
+                  </Button>
                 </div>
               </div>
-            )}
-            {result.success && !result.output_preview && (result.image_previews?.length ?? 0) === 0 && (
-              <p className="text-xs text-muted-foreground">{t('accounts.test.noPreview')}</p>
-            )}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <Label>{t('accounts.test.detail')}</Label>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={!result.detail}
-                  onClick={async () => {
-                    if (await copyText(result.detail)) setCopied(true)
-                  }}
-                >
-                  {copied ? <Check /> : <Copy />}
-                  {copied ? t('accounts.test.copied') : t('accounts.test.copy')}
-                </Button>
-              </div>
-              <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted/60 p-2 font-mono text-xs">{result.detail || '—'}</pre>
+              {result.response.truncated && <p className="text-xs text-destructive">{t('accounts.test.truncatedHint')}</p>}
+              {imagePreviewSrc ? (
+                <div className="space-y-1.5">
+                  <img
+                    src={imagePreviewSrc}
+                    alt={t('accounts.test.responseBody')}
+                    className="max-h-48 max-w-full rounded-md border object-contain"
+                  />
+                  <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">{bodyText}</pre>
+                </div>
+              ) : (
+                <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">
+                  {bodyText === '' ? t('accounts.test.responseBodyEmpty') : bodyText}
+                </pre>
+              )}
+              <p className="text-xs text-muted-foreground">{t('accounts.test.rawBodyNotice')}</p>
             </div>
           </div>
         )}

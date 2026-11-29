@@ -149,9 +149,9 @@ func searchProbeID() string {
 
 // ---- 静态 key 族：images generations/edits ----
 
-func (p *Prober) probeStaticImages(ctx context.Context, spec domain.ProbeSpec) domain.ProbeResult {
+func (p *Prober) probeStaticImages(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
 	if p == nil || p.factory == nil {
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	key := domain.UpstreamPathImagesGen
 	if spec.ImageMode == domain.ProbeImageModeEdits {
@@ -161,7 +161,7 @@ func (p *Prober) probeStaticImages(ctx context.Context, spec domain.ProbeSpec) d
 	// 新 images 格式：只有 200 允许 2 MiB+1（溢出探测），其他 2xx 恰好 2 MiB。
 	hc, err := p.guardedHTTPClient200Only(spec)
 	if err != nil {
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 
 	payload := imagesGenerationsPayload(spec.UpstreamModel, spec.Input)
@@ -169,12 +169,12 @@ func (p *Prober) probeStaticImages(ctx context.Context, spec domain.ProbeSpec) d
 	if spec.ImageMode == domain.ProbeImageModeEdits {
 		image, imageMIME, fetchErr := p.fetchProbeImage(ctx, spec)
 		if fetchErr != "" {
-			return domain.ProbeResult{Error: fetchErr}
+			return domain.ProbeResult{Error: fetchErr}, domain.ProbeRawBody{}
 		}
 		var buildErr error
 		payload, contentType, buildErr = imagesEditsMultipart(spec.UpstreamModel, spec.Input, imageMIME, image)
 		if buildErr != nil {
-			return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+			return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 		}
 	}
 
@@ -189,9 +189,12 @@ func (p *Prober) probeStaticImages(ctx context.Context, spec domain.ProbeSpec) d
 
 // imagesRawResult 统一 images 静态族响应处理：200 成功 = JSON 深度守卫 +
 // data 为非空数组且首元素是对象；预览只取 b64_json。
-func imagesRawResult(ctx context.Context, resp *http.Response, callErr error) domain.ProbeResult {
+//
+// 第二个返回值是原文（readLimitedBody 的既有结果）。图片响应体是二进制/大 JSON，
+// 按 base64 交给调用方（不是「响应本身是 b64」——decoding 由呈现层做）。
+func imagesRawResult(ctx context.Context, resp *http.Response, callErr error) (domain.ProbeResult, domain.ProbeRawBody) {
 	if callErr != nil {
-		return domain.ProbeResult{Error: classifyTransportError(callErr)}
+		return domain.ProbeResult{Error: classifyTransportError(callErr)}, domain.ProbeRawBody{}
 	}
 	res := domain.ProbeResult{StatusCode: resp.StatusCode}
 	bodyLimit := domain.ProbeMaxImageResponseBytes
@@ -202,40 +205,41 @@ func imagesRawResult(ctx context.Context, resp *http.Response, callErr error) do
 	_ = resp.Body.Close() // 恰好一次（body 归本函数）
 	if readErr != nil {
 		if ctx.Err() != nil {
-			return domain.ProbeResult{Error: classifyTransportError(ctx.Err())}
+			return domain.ProbeResult{Error: classifyTransportError(ctx.Err())}, domain.ProbeRawBody{}
 		}
-		return domain.ProbeResult{Error: classifyTransportError(readErr)}
+		return domain.ProbeResult{Error: classifyTransportError(readErr)}, domain.ProbeRawBody{}
 	}
 	if overflow {
 		res.Error = domain.ProbeErrorImageBodyTooLarge
-		return res
+		return res, domain.ProbeRawBody{}
 	}
+	raw := rawBase64Body(body, resp.Header.Get("Content-Type"))
 	if resp.StatusCode != http.StatusOK {
 		res.Error = classifyUpstreamStatus(resp.StatusCode)
 		res.Detail = errorCodeDetail(body)
-		return res
+		return res, raw
 	}
 	if !validateImages(body) {
 		res.Error = domain.ProbeErrorNoUsableOutput
 		res.Detail = errorCodeDetail(body)
-		return res
+		return res, raw
 	}
 	res.Success = true
 	res.ImagePreviews = imagePreviews(body)
-	return res
+	return res, raw
 }
 
 // ---- 静态 key 族：search ----
 
-func (p *Prober) probeStaticSearch(ctx context.Context, spec domain.ProbeSpec) domain.ProbeResult {
+func (p *Prober) probeStaticSearch(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
 	if p == nil || p.factory == nil {
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	key := domain.UpstreamPathSearch
 	path := domain.ResolveUpstreamPath(spec.CredentialType, spec.Upstream, key, domain.UpstreamDefaultTail(key))
 	hc, err := p.guardedHTTPClient200Only(spec)
 	if err != nil {
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	// request_patch（spec §7.3）：search 的合成 JSON 体照常应用 body patch；
 	// key 与 URL 路径同源（openai-search）。
@@ -248,43 +252,44 @@ func (p *Prober) probeStaticSearch(ctx context.Context, spec domain.ProbeSpec) d
 
 // searchRawResult 统一 search 静态族响应处理：200 成功 = 抽到了非空可展示输出
 // （validateSearch 就是 extractSearchPreview != ""，校验面与抽取面同一个元素）。
-func searchRawResult(ctx context.Context, resp *http.Response, callErr error) domain.ProbeResult {
+func searchRawResult(ctx context.Context, resp *http.Response, callErr error) (domain.ProbeResult, domain.ProbeRawBody) {
 	if callErr != nil {
-		return domain.ProbeResult{Error: classifyTransportError(callErr)}
+		return domain.ProbeResult{Error: classifyTransportError(callErr)}, domain.ProbeRawBody{}
 	}
 	res := domain.ProbeResult{StatusCode: resp.StatusCode}
 	body, overflow, readErr := readLimitedBody(resp.Body, domain.ProbeMaxBodyBytes)
 	_ = resp.Body.Close()
 	if readErr != nil {
 		if ctx.Err() != nil {
-			return domain.ProbeResult{Error: classifyTransportError(ctx.Err())}
+			return domain.ProbeResult{Error: classifyTransportError(ctx.Err())}, domain.ProbeRawBody{}
 		}
-		return domain.ProbeResult{Error: classifyTransportError(readErr)}
+		return domain.ProbeResult{Error: classifyTransportError(readErr)}, domain.ProbeRawBody{}
 	}
 	if overflow {
 		res.Error = domain.ProbeErrorBodyTooLarge
-		return res
+		return res, domain.ProbeRawBody{}
 	}
+	raw := rawTextBody(body, resp.Header.Get("Content-Type"))
 	if resp.StatusCode != http.StatusOK {
 		res.Error = classifyUpstreamStatus(resp.StatusCode)
 		res.Detail = errorCodeDetail(body)
-		return res
+		return res, raw
 	}
 	if res.OutputPreview = extractSearchPreview(body); res.OutputPreview != "" {
 		res.Success = true
-		return res
+		return res, raw
 	}
 	res.Error = domain.ProbeErrorNoUsableOutput
 	res.Detail = errorCodeDetail(body)
-	return res
+	return res, raw
 }
 
 // ---- codex 族：images / search（one-shot seam） ----
 
-func (p *Prober) probeCodexImages(ctx context.Context, spec domain.ProbeSpec) domain.ProbeResult {
+func (p *Prober) probeCodexImages(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
 	transport, err := p.guardedCodexTransport(spec)
 	if err != nil {
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	params := &domain.ImageGenParams{Model: spec.UpstreamModel, Prompt: spec.Input}
 	if spec.ImageMode == domain.ProbeImageModeEdits {
@@ -295,10 +300,10 @@ func (p *Prober) probeCodexImages(ctx context.Context, spec domain.ProbeSpec) do
 	return codexFormatResult(ctx, status, body, callErr, true)
 }
 
-func (p *Prober) probeCodexSearch(ctx context.Context, spec domain.ProbeSpec) domain.ProbeResult {
+func (p *Prober) probeCodexSearch(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
 	transport, err := p.guardedCodexTransport(spec)
 	if err != nil {
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	status, body, callErr := sdkbridge.SearchOnce(ctx, spec.Credential, spec.CodexAccountID, transport,
 		searchProbePayload(spec.UpstreamModel, spec.Input))
@@ -308,56 +313,66 @@ func (p *Prober) probeCodexSearch(ctx context.Context, spec domain.ProbeSpec) do
 // codexFormatResult 统一 codex images/search 结论：ctx 取消/到期优先于 body
 // 超限与状态分类；ErrBodyTooLarge 按 images 选择 8 MiB/2 MiB 固定文案；其余 err 在 status != 0 时按
 // 真实 HTTP 状态分类（201/204/206 → upstream error），status=0 才走传输分类。
-func codexFormatResult(ctx context.Context, status int, body []byte, callErr error, images bool) domain.ProbeResult {
+//
+// 第二个返回值：seam 已把完整 raw body 交给本包（GenerateImageOnce/SearchOnce）
+// ⇒ 有响应就带出原文；传输失败 / 溢出上限时为零值。images 原文按 base64 标记
+// （二进制可能不是合法 UTF-8），search 按 utf8。
+func codexFormatResult(ctx context.Context, status int, body []byte, callErr error, images bool) (domain.ProbeResult, domain.ProbeRawBody) {
+	raw := func() domain.ProbeRawBody {
+		if images {
+			return rawBase64Body(body, "")
+		}
+		return rawTextBody(body, "")
+	}
 	if ctx.Err() != nil {
-		return domain.ProbeResult{Error: classifyTransportError(ctx.Err())}
+		return domain.ProbeResult{Error: classifyTransportError(ctx.Err())}, domain.ProbeRawBody{}
 	}
 	if errors.Is(callErr, sdkbridge.ErrBodyTooLarge) {
 		errMsg := domain.ProbeErrorBodyTooLarge
 		if images {
 			errMsg = domain.ProbeErrorImageBodyTooLarge
 		}
-		return domain.ProbeResult{StatusCode: status, Error: errMsg}
+		return domain.ProbeResult{StatusCode: status, Error: errMsg}, domain.ProbeRawBody{}
 	}
 	if callErr != nil {
 		// status 200 + err 只可能来自“200 body 不可用”（SDK 解析失败/读取失败）：
 		// 固定判 missing usable output，而不是把它当成 upstream error。
 		if status == http.StatusOK {
-			return domain.ProbeResult{StatusCode: status, Error: domain.ProbeErrorNoUsableOutput}
+			return domain.ProbeResult{StatusCode: status, Error: domain.ProbeErrorNoUsableOutput}, domain.ProbeRawBody{}
 		}
 		if status != 0 {
 			return domain.ProbeResult{
 				StatusCode: status,
 				Error:      classifyUpstreamStatus(status),
 				Detail:     errorCodeDetail(body),
-			}
+			}, raw()
 		}
-		return domain.ProbeResult{Error: classifyTransportError(callErr)}
+		return domain.ProbeResult{Error: classifyTransportError(callErr)}, domain.ProbeRawBody{}
 	}
 	res := domain.ProbeResult{StatusCode: status}
 	if status != http.StatusOK {
 		res.Error = classifyUpstreamStatus(status)
 		res.Detail = errorCodeDetail(body)
-		return res
+		return res, raw()
 	}
 	if images {
 		if !validateImages(body) {
 			res.Error = domain.ProbeErrorNoUsableOutput
 			res.Detail = errorCodeDetail(body)
-			return res
+			return res, raw()
 		}
 		res.Success = true
 		res.ImagePreviews = imagePreviews(body)
-		return res
+		return res, raw()
 	}
 	if !validateSearch(body) {
 		res.Error = domain.ProbeErrorNoUsableOutput
 		res.Detail = errorCodeDetail(body)
-		return res
+		return res, raw()
 	}
 	res.Success = true
 	res.OutputPreview = extractSearchPreview(body)
-	return res
+	return res, raw()
 }
 
 // ---- 成功判定（200-only；JSON 深度守卫先于 gjson） ----

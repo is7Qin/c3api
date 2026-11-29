@@ -168,6 +168,9 @@ var allowedServiceMethods = []string{
 	"PriceSourceURL",
 	"PriceSyncCron",
 	"ProbeAccount",
+	// ProbeAccountRaw 是**同一前处理的并列出口**（probeAccountWith 的 exec 分叉）：
+	// 只返回原文，不落库/不计费/不推进代际——与 ProbeAccount 同属只读诊断面。
+	"ProbeAccountRaw",
 	"ProbePaymentAccount",
 	"ProbeProxy",
 	"QueryAttemptChain",

@@ -181,6 +181,11 @@ type ProbeSpec struct {
 
 // ProbeResult 是探测结论（HTTP 200 恒返回本对象；success=false 不映射为
 // 4xx/5xx）。Error/Detail 只含固定分类文案与有限公开错误码，并已截断。
+//
+// 它是规则引擎消费的**白名单**对象：绝不含原始 JSON/SSE/envelope。上游响应
+// 原文由并列的 ProbeRawBody 承载（见 probe.Prober.ProbeWithRaw），**不进本
+// 结构体**——原文是 2/8 MiB 级，放进每次探测的常驻结果会把并发内存从 64 KiB
+// 级放大到 MiB 级，而且它是排障视图而非判定输入。
 type ProbeResult struct {
 	Success    bool
 	LatencyMS  int64
@@ -205,6 +210,43 @@ type ProbeResult struct {
 	// data:image/<mime>;base64,... 列表（最多 4 张，恒非 nil 返回给 handler）。
 	ImagePreviews []string
 }
+
+// ProbeRawBody 是一次探测的原始响应体，只用于人工诊断回执（账号测试端点）。
+//
+// 它**不进入 ProbeResult**：ProbeResult 是规则引擎的输入，必须保持白名单契约
+// （不落库、不写日志、不含上游自由文本）。本对象只由 probe.Prober.ProbeWithRaw
+// 返回，调用方限人工测试路径，**绝不写日志、不落库**。
+//
+// Bytes 是未脱敏、未投影的上游响应体原文（codex 族为「到终态事件为止的 SSE
+// 文本」，不是完整连接字节流——扫描在终态即停止读，见 spec-probe-dataplane §11）。
+// Truncated 是本字段的**body 上限截断位**（文本 2 MiB / 图片 8 MiB），与
+// ProbeResult.PreviewTruncated（64 KiB preview 截断）是两个不同的位，不得混用。
+// Encoding 标记 Bytes 的承载形态（"utf8" | "base64"），由调用方决定如何呈现。
+type ProbeRawBody struct {
+	Bytes       []byte
+	Encoding    string
+	Truncated   bool
+	ContentType string
+}
+
+// ProbeEcho 是原样回执里 request 段的来源：service 前处理**已经算好**的实际
+// 出站参数（input 已按缺省填好、image_mode 已按三态归一）。它单独返回而不是
+// 塞进 ProbeResult：后者是规则引擎的白名单对象，多一个字段就等于多一条规则
+// 可见面；回显只服务人工排障。
+type ProbeEcho struct {
+	Model         string
+	UpstreamModel string
+	Format        RequestFormat
+	Input         string
+	ImageMode     string
+}
+
+// 原始响应体的编码标记（ProbeRawBody.Encoding；契约 AccountTestResponse.encoding
+// 的 enum 唯一词表）。
+const (
+	ProbeRawEncodingUTF8   = "utf8"
+	ProbeRawEncodingBase64 = "base64"
+)
 
 // ShallowJSON 线性、零分配地判断 b 的 `{`/`[` 嵌套深度是否不超过 maxDepth。
 // 它正确跳过字符串字面量与转义（`"..."` 内的括号不计数），且不校验 JSON 是否

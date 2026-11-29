@@ -550,12 +550,83 @@ func rpProbe(t *testing.T, env *e2eEnv, accountID int64, body map[string]any) (i
 	return env.admin(http.MethodPost, fmt.Sprintf("/accounts/%d/test", accountID), body)
 }
 
-// rpRequireProbeSuccess 断言探测结论为「上游 200 且可用输出」。
-func rpRequireProbeSuccess(t *testing.T, code int, body, what string) {
-	t.Helper()
-	require.Equal(t, 200, code, "%s：探测端点必须 200（结论在体内）: %s", what, body)
-	require.True(t, gjson.Get(body, "success").Bool(), "%s：探测结论必须 success=true: %s", what, body)
-	require.Equal(t, 200, int(gjson.Get(body, "status_code").Int()), "%s：上游状态 200: %s", what, body)
+// rpProbe 探测回执的取证辅助（account-model-test 原样回执契约）。
+//
+// 为什么在调用点展开而不是抽成 "rpRequireProbeOutput(t, code, body, what, format)"：
+// e2e 断言基线门（tools/e2e/assertion_surface_gate_test.go）只采集 **Test 函数体内**
+// 的 require 调用——辅助函数里的断言不计入任何 Test 的断言面，等于「看不见的
+// 断言」。抽成辅助函数会把 200 / ok / http_status / 原文非空 / 原文结构这五类
+// 判据全部移出基线，基线只剩调用点的一行，断言面严格变弱。因此这里只提供
+// **不失败**的纯提取函数（无断言 = 不改基线），断言留在调用点。
+//
+// format 取值与 domain.RequestFormat 同名：openai-chat / openai-responses /
+// openai-responses-ws / anthropic / openai-images / openai-search。
+func rpProbeBodyText(body string) string {
+	return gjson.Get(body, "response.body").String()
+}
+
+// rpProbeUsableOutput 判定 **已解码的原文** 里是否有该格式的可判定输出。
+//
+// 判据与 internal/probe 的抽取面同构（e2e 是黑盒，不能调用内部函数，只能对原文
+// 做结构检查）：
+//   - chat：message.content 非空，或 tool_calls[].function.arguments 非空，或
+//     reasoning_content 非空；
+//   - responses(-ws)：顶层 output_text 非空，或 output[].content[] 里存在非空的
+//     output_text；
+//   - anthropic：content[] 里存在 type=="text" 且 text 非空的块；
+//   - search：output 非空，或 results 非空数组；
+//   - images：data[0].b64_json 或 data[0].url 非空（契约两种形态都接受）。
+func rpProbeUsableOutput(format, text string) bool {
+	switch format {
+	case "openai-chat":
+		if gjson.Get(text, "choices.0.message.content").String() != "" {
+			return true
+		}
+		if gjson.Get(text, "choices.0.message.reasoning_content").String() != "" {
+			return true
+		}
+		hasArgs := false
+		gjson.Get(text, "choices.0.message.tool_calls").ForEach(func(_, tc gjson.Result) bool {
+			if tc.Get("function.arguments").String() != "" {
+				hasArgs = true
+				return false
+			}
+			return true
+		})
+		return hasArgs
+	case "openai-responses", "openai-responses-ws":
+		if gjson.Get(text, "output_text").String() != "" {
+			return true
+		}
+		found := false
+		gjson.Get(text, "output").ForEach(func(_, item gjson.Result) bool {
+			item.Get("content").ForEach(func(_, blk gjson.Result) bool {
+				if blk.Get("type").String() == "output_text" && blk.Get("text").String() != "" {
+					found = true
+					return false
+				}
+				return true
+			})
+			return !found
+		})
+		return found
+	case "anthropic":
+		hasText := false
+		gjson.Get(text, "content").ForEach(func(_, blk gjson.Result) bool {
+			if blk.Get("type").String() == "text" && blk.Get("text").String() != "" {
+				hasText = true
+				return false
+			}
+			return true
+		})
+		return hasText
+	case "openai-search":
+		return gjson.Get(text, "output").String() != "" || gjson.Get(text, "results.#").Int() > 0
+	case "openai-images":
+		return gjson.Get(text, "data.0.b64_json").String() != "" || gjson.Get(text, "data.0.url").String() != ""
+	default:
+		return false
+	}
 }
 
 // rpServerLogJSONLines 服务日志逐行 JSON 解码（zap JSON 行；非 JSON 行跳过——
@@ -1048,7 +1119,16 @@ func TestRequestPatchE2E(t *testing.T) {
 	}
 
 	code, body = rpProbe(t, env, accProbe, map[string]any{"model": rpModelProbeChat, "format": "openai-chat"})
-	rpRequireProbeSuccess(t, code, body, "C1 probe chat")
+	require.Equal(t, 200, code, "C1 probe chat：探测端点必须 200（结论在体内）: %s", body)
+	rpProbeRaw := rpProbeBodyText(body)
+	require.True(t, gjson.Get(body, "ok").Bool(), "C1 probe chat：ok 必须 true（拿到了上游响应）: %s", body)
+	require.Equal(t, int64(200), gjson.Get(body, "http_status").Int(), "C1 probe chat：上游状态 200: %s", body)
+	require.Nil(t, gjson.Get(body, "error").Value(), "C1 probe chat：200 响应不得带传输层 error: %s", body)
+	require.Equal(t, int64(len(rpProbeRaw)), gjson.Get(body, "response.bytes").Int(), "C1 probe chat：response.bytes 必须等于原文长度: %s", body)
+	require.False(t, gjson.Get(body, "response.truncated").Bool(), "C1 probe chat：未超上限时 truncated 必须 false: %s", body)
+	require.NotEmpty(t, rpProbeRaw, "C1 probe chat：response.body（原文）不得为空: %s", body)
+	require.True(t, rpProbeUsableOutput("openai-chat", rpProbeRaw), "C1 probe chat：原文必须含该格式的可判定输出（与 probe 抽取面同构）: %s", rpProbeRaw)
+
 	rec = capture.lastHTTP(t)
 	assertProbeUpstream(rec, "/v1/rp-probe-chat", "X-RP-Probe-Format", "chat", "C1 chat")
 	require.Equal(t, rpProbeChatPatched, gjson.GetBytes(rec.Body, "model").String(), "C1 chat：body set（model）")
@@ -1057,7 +1137,16 @@ func TestRequestPatchE2E(t *testing.T) {
 	require.Equal(t, "hi", gjson.GetBytes(rec.Body, "messages.0.content").String(), "C1 chat：探测载荷 input 原样")
 
 	code, body = rpProbe(t, env, accProbe, map[string]any{"model": rpModelProbeResp, "format": "openai-responses"})
-	rpRequireProbeSuccess(t, code, body, "C1 probe responses")
+	require.Equal(t, 200, code, "C1 probe responses：探测端点必须 200（结论在体内）: %s", body)
+	rpProbeRaw := rpProbeBodyText(body)
+	require.True(t, gjson.Get(body, "ok").Bool(), "C1 probe responses：ok 必须 true（拿到了上游响应）: %s", body)
+	require.Equal(t, int64(200), gjson.Get(body, "http_status").Int(), "C1 probe responses：上游状态 200: %s", body)
+	require.Nil(t, gjson.Get(body, "error").Value(), "C1 probe responses：200 响应不得带传输层 error: %s", body)
+	require.Equal(t, int64(len(rpProbeRaw)), gjson.Get(body, "response.bytes").Int(), "C1 probe responses：response.bytes 必须等于原文长度: %s", body)
+	require.False(t, gjson.Get(body, "response.truncated").Bool(), "C1 probe responses：未超上限时 truncated 必须 false: %s", body)
+	require.NotEmpty(t, rpProbeRaw, "C1 probe responses：response.body（原文）不得为空: %s", body)
+	require.True(t, rpProbeUsableOutput("openai-responses", rpProbeRaw), "C1 probe responses：原文必须含该格式的可判定输出（与 probe 抽取面同构）: %s", rpProbeRaw)
+
 	rec = capture.lastHTTP(t)
 	assertProbeUpstream(rec, "/v1/rp-probe-resp", "X-RP-Probe-Resp", "resp", "C1 responses")
 	require.Empty(t, rec.Header.Get("X-RP-Probe-Format"), "C1 responses：不消费 openai-chat 层头")
@@ -1067,7 +1156,16 @@ func TestRequestPatchE2E(t *testing.T) {
 	// responses-ws：探测实际走 HTTP responses 语义，但 patch 键与 URL 路径同一把
 	// （openai-responses-ws）——必须不消费 openai-responses 键的头/体（spec §7.3）。
 	code, body = rpProbe(t, env, accProbe, map[string]any{"model": rpModelProbeWS, "format": "openai-responses-ws"})
-	rpRequireProbeSuccess(t, code, body, "C1 probe responses-ws")
+	require.Equal(t, 200, code, "C1 probe responses-ws：探测端点必须 200（结论在体内）: %s", body)
+	rpProbeRaw := rpProbeBodyText(body)
+	require.True(t, gjson.Get(body, "ok").Bool(), "C1 probe responses-ws：ok 必须 true（拿到了上游响应）: %s", body)
+	require.Equal(t, int64(200), gjson.Get(body, "http_status").Int(), "C1 probe responses-ws：上游状态 200: %s", body)
+	require.Nil(t, gjson.Get(body, "error").Value(), "C1 probe responses-ws：200 响应不得带传输层 error: %s", body)
+	require.Equal(t, int64(len(rpProbeRaw)), gjson.Get(body, "response.bytes").Int(), "C1 probe responses-ws：response.bytes 必须等于原文长度: %s", body)
+	require.False(t, gjson.Get(body, "response.truncated").Bool(), "C1 probe responses-ws：未超上限时 truncated 必须 false: %s", body)
+	require.NotEmpty(t, rpProbeRaw, "C1 probe responses-ws：response.body（原文）不得为空: %s", body)
+	require.True(t, rpProbeUsableOutput("openai-responses-ws", rpProbeRaw), "C1 probe responses-ws：原文必须含该格式的可判定输出（与 probe 抽取面同构）: %s", rpProbeRaw)
+
 	rec = capture.lastHTTP(t)
 	assertProbeUpstream(rec, "/v1/rp-probe-ws", "X-RP-Probe-WS", "ws", "C1 responses-ws")
 	require.Empty(t, rec.Header.Get("X-RP-Probe-Resp"),
@@ -1084,7 +1182,16 @@ func TestRequestPatchE2E(t *testing.T) {
 		"model": rpModelProbeImg, "format": "openai-images",
 		"image_mode": "edits", "image_url": pngDataURL,
 	})
-	rpRequireProbeSuccess(t, code, body, "C1 probe images edits")
+	require.Equal(t, 200, code, "C1 probe images edits：探测端点必须 200（结论在体内）: %s", body)
+	rpProbeRaw := rpProbeBodyText(body)
+	require.True(t, gjson.Get(body, "ok").Bool(), "C1 probe images edits：ok 必须 true（拿到了上游响应）: %s", body)
+	require.Equal(t, int64(200), gjson.Get(body, "http_status").Int(), "C1 probe images edits：上游状态 200: %s", body)
+	require.Nil(t, gjson.Get(body, "error").Value(), "C1 probe images edits：200 响应不得带传输层 error: %s", body)
+	require.Equal(t, int64(len(rpProbeRaw)), gjson.Get(body, "response.bytes").Int(), "C1 probe images edits：response.bytes 必须等于原文长度: %s", body)
+	require.False(t, gjson.Get(body, "response.truncated").Bool(), "C1 probe images edits：未超上限时 truncated 必须 false: %s", body)
+	require.NotEmpty(t, rpProbeRaw, "C1 probe images edits：response.body（原文）不得为空: %s", body)
+	require.True(t, rpProbeUsableOutput("openai-images", rpProbeRaw), "C1 probe images edits：原文必须含该格式的可判定输出（与 probe 抽取面同构）: %s", rpProbeRaw)
+
 	require.NotEmpty(t, gjson.Get(body, "image_previews").Array(), "C1 images：200 回包 b64 PNG 通过校验（真实预览非空）")
 	rec = capture.lastHTTP(t)
 	require.Equal(t, "/v1/rp-probe-img-edits", rec.Path, "C1 images edits：出站路径取自 openai-images.edits 键")
@@ -1122,7 +1229,16 @@ func TestRequestPatchE2E(t *testing.T) {
 	// 两次探测：第二次用于锁「同一 template+format 1min 内只 1 条 WARN」（共享限频表）。
 	for i := 1; i <= 2; i++ {
 		code, body = rpProbe(t, env, accDirty, map[string]any{"model": rpModelDirty, "format": "openai-chat"})
-		rpRequireProbeSuccess(t, code, body, fmt.Sprintf("C2 脏库 probe #%d", i))
+		rpProbeWhat := fmt.Sprintf("C2 脏库 probe #%d", i)
+		require.Equal(t, 200, code, "%s：探测端点必须 200（结论在体内）: %s", rpProbeWhat, body)
+		rpProbeRaw := rpProbeBodyText(body)
+		require.True(t, gjson.Get(body, "ok").Bool(), "%s：ok 必须 true（拿到了上游响应）: %s", rpProbeWhat, body)
+		require.Equal(t, int64(200), gjson.Get(body, "http_status").Int(), "%s：上游状态 200: %s", rpProbeWhat, body)
+		require.Nil(t, gjson.Get(body, "error").Value(), "%s：200 响应不得带传输层 error: %s", rpProbeWhat, body)
+		require.Equal(t, int64(len(rpProbeRaw)), gjson.Get(body, "response.bytes").Int(), "%s：response.bytes 必须等于原文长度: %s", rpProbeWhat, body)
+		require.False(t, gjson.Get(body, "response.truncated").Bool(), "%s：未超上限时 truncated 必须 false: %s", rpProbeWhat, body)
+		require.NotEmpty(t, rpProbeRaw, "%s：response.body（原文）不得为空: %s", rpProbeWhat, body)
+		require.True(t, rpProbeUsableOutput("openai-chat", rpProbeRaw), "%s：原文必须含该格式的可判定输出（与 probe 抽取面同构）: %s", rpProbeWhat, rpProbeRaw)
 	}
 	rec = capture.lastHTTP(t)
 	require.Equal(t, "E2E "+rpDirtyAccountKey, rec.Header.Get("Authorization"),
