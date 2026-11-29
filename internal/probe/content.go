@@ -213,7 +213,7 @@ func imagesRawResult(ctx context.Context, resp *http.Response, callErr error) (d
 		res.Error = domain.ProbeErrorImageBodyTooLarge
 		return res, domain.ProbeRawBody{}
 	}
-	raw := rawBase64Body(body, resp.Header.Get("Content-Type"))
+	raw := rawBody(body, resp.Header.Get("Content-Type"))
 	if resp.StatusCode != http.StatusOK {
 		res.Error = classifyUpstreamStatus(resp.StatusCode)
 		res.Detail = errorCodeDetail(body)
@@ -269,7 +269,7 @@ func searchRawResult(ctx context.Context, resp *http.Response, callErr error) (d
 		res.Error = domain.ProbeErrorBodyTooLarge
 		return res, domain.ProbeRawBody{}
 	}
-	raw := rawTextBody(body, resp.Header.Get("Content-Type"))
+	raw := rawBody(body, resp.Header.Get("Content-Type"))
 	if resp.StatusCode != http.StatusOK {
 		res.Error = classifyUpstreamStatus(resp.StatusCode)
 		res.Detail = errorCodeDetail(body)
@@ -320,9 +320,9 @@ func (p *Prober) probeCodexSearch(ctx context.Context, spec domain.ProbeSpec) (d
 func codexFormatResult(ctx context.Context, status int, body []byte, callErr error, images bool) (domain.ProbeResult, domain.ProbeRawBody) {
 	raw := func() domain.ProbeRawBody {
 		if images {
-			return rawBase64Body(body, "")
+			return rawBody(body, "")
 		}
-		return rawTextBody(body, "")
+		return rawBody(body, "")
 	}
 	if ctx.Err() != nil {
 		return domain.ProbeResult{Error: classifyTransportError(ctx.Err())}, domain.ProbeRawBody{}

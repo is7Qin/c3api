@@ -1138,7 +1138,7 @@ func TestRequestPatchE2E(t *testing.T) {
 
 	code, body = rpProbe(t, env, accProbe, map[string]any{"model": rpModelProbeResp, "format": "openai-responses"})
 	require.Equal(t, 200, code, "C1 probe responses：探测端点必须 200（结论在体内）: %s", body)
-	rpProbeRaw := rpProbeBodyText(body)
+	rpProbeRaw = rpProbeBodyText(body)
 	require.True(t, gjson.Get(body, "ok").Bool(), "C1 probe responses：ok 必须 true（拿到了上游响应）: %s", body)
 	require.Equal(t, int64(200), gjson.Get(body, "http_status").Int(), "C1 probe responses：上游状态 200: %s", body)
 	require.Nil(t, gjson.Get(body, "error").Value(), "C1 probe responses：200 响应不得带传输层 error: %s", body)
@@ -1157,7 +1157,7 @@ func TestRequestPatchE2E(t *testing.T) {
 	// （openai-responses-ws）——必须不消费 openai-responses 键的头/体（spec §7.3）。
 	code, body = rpProbe(t, env, accProbe, map[string]any{"model": rpModelProbeWS, "format": "openai-responses-ws"})
 	require.Equal(t, 200, code, "C1 probe responses-ws：探测端点必须 200（结论在体内）: %s", body)
-	rpProbeRaw := rpProbeBodyText(body)
+	rpProbeRaw = rpProbeBodyText(body)
 	require.True(t, gjson.Get(body, "ok").Bool(), "C1 probe responses-ws：ok 必须 true（拿到了上游响应）: %s", body)
 	require.Equal(t, int64(200), gjson.Get(body, "http_status").Int(), "C1 probe responses-ws：上游状态 200: %s", body)
 	require.Nil(t, gjson.Get(body, "error").Value(), "C1 probe responses-ws：200 响应不得带传输层 error: %s", body)
@@ -1183,7 +1183,7 @@ func TestRequestPatchE2E(t *testing.T) {
 		"image_mode": "edits", "image_url": pngDataURL,
 	})
 	require.Equal(t, 200, code, "C1 probe images edits：探测端点必须 200（结论在体内）: %s", body)
-	rpProbeRaw := rpProbeBodyText(body)
+	rpProbeRaw = rpProbeBodyText(body)
 	require.True(t, gjson.Get(body, "ok").Bool(), "C1 probe images edits：ok 必须 true（拿到了上游响应）: %s", body)
 	require.Equal(t, int64(200), gjson.Get(body, "http_status").Int(), "C1 probe images edits：上游状态 200: %s", body)
 	require.Nil(t, gjson.Get(body, "error").Value(), "C1 probe images edits：200 响应不得带传输层 error: %s", body)
@@ -1192,7 +1192,8 @@ func TestRequestPatchE2E(t *testing.T) {
 	require.NotEmpty(t, rpProbeRaw, "C1 probe images edits：response.body（原文）不得为空: %s", body)
 	require.True(t, rpProbeUsableOutput("openai-images", rpProbeRaw), "C1 probe images edits：原文必须含该格式的可判定输出（与 probe 抽取面同构）: %s", rpProbeRaw)
 
-	require.NotEmpty(t, gjson.Get(body, "image_previews").Array(), "C1 images：200 回包 b64 PNG 通过校验（真实预览非空）")
+	// image_previews 已随旧契约删除：images 族的「可判定输出」由上一行的
+	// rpProbeUsableOutput("openai-images", rpProbeRaw) 覆盖（它检查原文里的 b64 图）。
 	rec = capture.lastHTTP(t)
 	require.Equal(t, "/v1/rp-probe-img-edits", rec.Path, "C1 images edits：出站路径取自 openai-images.edits 键")
 	require.Equal(t, "E2E rp-key-probe", rec.Header.Get("Authorization"), "C1 images edits：头装饰生效")

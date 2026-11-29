@@ -224,11 +224,19 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain
 		return res, domain.ProbeRawBody{}
 	}
 	if overflow {
+		// 超限不是「没有原文」：错误文案已经说明读到多少就够判定了，但回执仍要
+		// 给出**实际读到的前 N 字节**并标 truncated=true——排障时「前面这些是好的、
+		// 后面被截掉了」与「什么都没拿到」是两种完全不同的诊断结论。
+		//
+		// 注意 truncated 与 ProbeResult.PreviewTruncated 是两个位：这里是 body
+		// 上限（2/8 MiB），那里是 preview 的 64 KiB。
 		res.Error = domain.ProbeErrorBodyTooLarge
-		return res, domain.ProbeRawBody{}
+		raw := rawBody(body, resp.Header.Get("Content-Type"))
+		raw.Truncated = true
+		return res, raw
 	}
 	// 原文：无论状态码多少都带出同一份已读 body（非 200 的错误体同样是排障原文）。
-	raw := rawTextBody(body, resp.Header.Get("Content-Type"))
+	raw := rawBody(body, resp.Header.Get("Content-Type"))
 
 	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
 		// 成功 ⇔ 抽到了非空可展示输出。校验面与抽取面因此是同一个元素：不再
@@ -282,7 +290,7 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 					Error:      classifyUpstreamStatus(status),
 					Detail:     errorCodeDetail(body),
 				},
-				rawTextBody(scan.body, "")
+				rawBody(scan.body, "")
 		}
 		return domain.ProbeResult{Error: classifyTransportError(callErr)}, domain.ProbeRawBody{}
 	}
@@ -291,7 +299,7 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 	if status != http.StatusOK {
 		res.Error = classifyUpstreamStatus(status)
 		res.Detail = errorCodeDetail(body)
-		return res, rawTextBody(scan.body, "")
+		return res, rawBody(scan.body, "")
 	}
 	if scan.overflow {
 		res.Error = domain.ProbeErrorBodyTooLarge
@@ -300,11 +308,11 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 	if scan.success {
 		res.Success = true
 		res.OutputPreview = scan.preview
-		return res, rawTextBody(scan.body, "")
+		return res, rawBody(scan.body, "")
 	}
 	res.Error = scan.errMsg
 	res.Detail = scan.detail
-	return res, rawTextBody(scan.body, "")
+	return res, rawBody(scan.body, "")
 }
 
 // codexProbePayload 是 codex 探测的生产请求体：`input` 必须实际存在且非空
@@ -539,41 +547,63 @@ func (b *cappedBody) Read(p []byte) (int, error) {
 func (b *cappedBody) Close() error { return b.rc.Close() }
 
 // readLimitedBody 读取至多 max+1 字节；len > max = 溢出（body 内容不再使用）。
+// readLimitedBody 读到 max+1 字节即判定溢出，并返回**前 max 字节**。
+//
+// 溢出时保留前缀而不是丢弃：诊断回执要能区分「读到一部分、后面被截了」与
+// 「什么都没拿到」——前者仍可看出上游在说什么。多读的那 1 字节只用来判溢出，
+// 不进返回值（回执里 bytes 与实际 body 长度必须一致）。
 func readLimitedBody(r io.Reader, max int) ([]byte, bool, error) {
 	body, err := io.ReadAll(io.LimitReader(r, int64(max)+1))
 	if err != nil {
 		return nil, false, err
 	}
 	if len(body) > max {
-		return nil, true, nil
+		return body[:max], true, nil
 	}
 	return body, false, nil
 }
 
-// rawTextBody 把已读入的响应体包装成诊断回执用的 ProbeRawBody（文本族）。
+// rawBody 是**唯一**的 raw-body 构造入口：按响应体实际内容决定 encoding。
 //
-// 它只做**形态标记**，不做脱敏/投影/重编码：原文就是原文。Truncated 恒为
-// false——调用点上游已经用 readLimitedBody 判过溢出，溢出走的另一条出口
-// （固定文案 + 零值 raw）。这与 ProbeResult.PreviewTruncated（64 KiB preview
-// 截断）是两个不同的位，不得混用。
-func rawTextBody(body []byte, contentType string) domain.ProbeRawBody {
+// 为什么不能一律标 utf8：原文的回执承诺是「逐字」。非 UTF-8 字节序列放进 Go
+// string 再 JSON 编码会被替换成 U+FFFD，原文当场毁掉且不可逆。所以只要 body
+// 不是合法 UTF-8，就必须用 base64 承载（客户端解码后与上游字节完全一致）。
+//
+// 为什么还要看 Content-Type：文本类端点偶尔回二进制（网关错误页、误配的图片
+// 上游）。Content-Type 声明是 text/* 或 JSON/SSE 时按文本；声明是 image/* 或
+// application/octet-stream 时即便字节碰巧是合法 UTF-8 也按二进制——否则一段
+// 二进制图片刚好是合法 UTF-8 时会被当文本送去 JSON，控制字符破坏契约。
+func rawBody(body []byte, contentType string) domain.ProbeRawBody {
 	return domain.ProbeRawBody{
 		Bytes:       body,
-		Encoding:    domain.ProbeRawEncodingUTF8,
+		Encoding:    rawEncodingFor(body, contentType),
 		ContentType: contentType,
 	}
+}
+
+// rawEncodingFor 决定该响应体用哪种承载。判定顺序固定：
+//  1. 声明的 Content-Type 明确是二进制类 ⇒ base64（不管字节长什么样）
+//  2. 其余情况看字节：严格合法 UTF-8 ⇒ utf8，否则 base64
+//
+// utf8.Valid 是全字节严格校验（含超长编码、代理对、截断序列）。
+func rawEncodingFor(body []byte, contentType string) string {
+	ct := strings.ToLower(contentType)
+	for _, bin := range []string{"image/", "audio/", "video/", "application/octet-stream", "application/zip", "application/pdf"} {
+		if strings.Contains(ct, bin) {
+			return domain.ProbeRawEncodingBase64
+		}
+	}
+	if utf8.Valid(body) {
+		return domain.ProbeRawEncodingUTF8
+	}
+	return domain.ProbeRawEncodingBase64
 }
 
 // rawBase64Body 与 rawTextBody 同义，只把 encoding 标成 base64：图片族响应体是
 // 二进制或超大 JSON，不能当 UTF-8 文本塞进 JSON 契约（非法 UTF-8 会被编码成
 // U+FFFD，原文就毁了）。编码在呈现层做，这里只标记。
-func rawBase64Body(body []byte, contentType string) domain.ProbeRawBody {
-	return domain.ProbeRawBody{
-		Bytes:       body,
-		Encoding:    domain.ProbeRawEncodingBase64,
-		ContentType: contentType,
-	}
-}
+// rawBase64Body 已由 rawBody 取代：图片族与文本族走同一条判定，
+// 不再有「按调用方假定编码」的分叉（那样一旦上游在文本端点回二进制就毁原文）。
 
 // ---- 请求载荷（spec §5.1 最小形态；字段顺序稳定） ----
 
