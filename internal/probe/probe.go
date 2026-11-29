@@ -231,12 +231,12 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain
 		// 注意 truncated 与 ProbeResult.PreviewTruncated 是两个位：这里是 body
 		// 上限（2/8 MiB），那里是 preview 的 64 KiB。
 		res.Error = domain.ProbeErrorBodyTooLarge
-		raw := rawBody(body, resp.Header.Get("Content-Type"))
+		raw := rawBody(body, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))
 		raw.Truncated = true
 		return res, raw
 	}
 	// 原文：无论状态码多少都带出同一份已读 body（非 200 的错误体同样是排障原文）。
-	raw := rawBody(body, resp.Header.Get("Content-Type"))
+	raw := rawBody(body, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))
 
 	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
 		// 成功 ⇔ 抽到了非空可展示输出。校验面与抽取面因此是同一个元素：不再
@@ -290,7 +290,7 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 					Error:      classifyUpstreamStatus(status),
 					Detail:     errorCodeDetail(body),
 				},
-				rawBody(scan.body, "")
+				rawBody(scan.body, "", "")
 		}
 		return domain.ProbeResult{Error: classifyTransportError(callErr)}, domain.ProbeRawBody{}
 	}
@@ -299,7 +299,7 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 	if status != http.StatusOK {
 		res.Error = classifyUpstreamStatus(status)
 		res.Detail = errorCodeDetail(body)
-		return res, rawBody(scan.body, "")
+		return res, rawBody(scan.body, "", "")
 	}
 	if scan.overflow {
 		res.Error = domain.ProbeErrorBodyTooLarge
@@ -308,11 +308,11 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 	if scan.success {
 		res.Success = true
 		res.OutputPreview = scan.preview
-		return res, rawBody(scan.body, "")
+		return res, rawBody(scan.body, "", "")
 	}
 	res.Error = scan.errMsg
 	res.Detail = scan.detail
-	return res, rawBody(scan.body, "")
+	return res, rawBody(scan.body, "", "")
 }
 
 // codexProbePayload 是 codex 探测的生产请求体：`input` 必须实际存在且非空
@@ -573,10 +573,10 @@ func readLimitedBody(r io.Reader, max int) ([]byte, bool, error) {
 // 上游）。Content-Type 声明是 text/* 或 JSON/SSE 时按文本；声明是 image/* 或
 // application/octet-stream 时即便字节碰巧是合法 UTF-8 也按二进制——否则一段
 // 二进制图片刚好是合法 UTF-8 时会被当文本送去 JSON，控制字符破坏契约。
-func rawBody(body []byte, contentType string) domain.ProbeRawBody {
+func rawBody(body []byte, contentType, contentEncoding string) domain.ProbeRawBody {
 	return domain.ProbeRawBody{
 		Bytes:       body,
-		Encoding:    rawEncodingFor(body, contentType),
+		Encoding:    rawEncodingFor(body, contentType, contentEncoding),
 		ContentType: contentType,
 	}
 }
@@ -586,9 +586,13 @@ func rawBody(body []byte, contentType string) domain.ProbeRawBody {
 //  2. 其余情况看字节：严格合法 UTF-8 ⇒ utf8，否则 base64
 //
 // utf8.Valid 是全字节严格校验（含超长编码、代理对、截断序列）。
-func rawEncodingFor(body []byte, contentType string) string {
+func rawEncodingFor(body []byte, contentType, contentEncoding string) string {
+	// 传输层做过内容编码 ⇒ body 是压缩后的字节，不是文本。当 UTF-8 放 JSON 只是乱码。
+	if enc := strings.ToLower(strings.TrimSpace(contentEncoding)); enc != "" && enc != "identity" {
+		return domain.ProbeRawEncodingBase64
+	}
 	ct := strings.ToLower(contentType)
-	for _, bin := range []string{"image/", "audio/", "video/", "application/octet-stream", "application/zip", "application/pdf"} {
+	for _, bin := range []string{"image/", "audio/", "video/", "application/octet-stream", "application/zip", "application/gzip", "application/pdf"} {
 		if strings.Contains(ct, bin) {
 			return domain.ProbeRawEncodingBase64
 		}

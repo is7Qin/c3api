@@ -131,6 +131,18 @@ func TestProbeWithRawEncodingByContent(t *testing.T) {
 		require.Equal(t, bin, raw.Bytes, "字节必须逐字保留")
 	})
 
+	// Content-Encoding 的判据在 rawEncodingFor 里，直接对它断言比构造一条
+	// 「真的返回压缩帧」的上游更稳：Go 的 http.Transport 默认会自动解压 gzip，
+	// 端到端造这条路径需要关掉透明解压，测的东西就跑到别处去了。
+	t.Run("Content-Encoding 非 identity ⇒ base64（body 是压缩字节）", func(t *testing.T) {
+		require.Equal(t, domain.ProbeRawEncodingBase64, rawEncodingFor([]byte("plain ascii"), "application/json", "gzip"),
+			"声明压缩时 body 是压缩字节，即便碰巧是合法 UTF-8 也不能当文本")
+		require.Equal(t, domain.ProbeRawEncodingUTF8, rawEncodingFor([]byte("plain ascii"), "application/json", ""),
+			"没有 Content-Encoding 时按字节判定")
+		require.Equal(t, domain.ProbeRawEncodingUTF8, rawEncodingFor([]byte("plain ascii"), "application/json", "identity"),
+			"identity 等于不压缩")
+	})
+
 	t.Run("声明 image/* 但字节碰巧是合法 UTF-8 ⇒ 仍 base64", func(t *testing.T) {
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "image/png")
