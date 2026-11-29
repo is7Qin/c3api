@@ -979,7 +979,8 @@ export default {
       "reset": "Reset",
       "searching": "Searching…",
       "noMatch": "No matches",
-      "searchHint": "Type to search"
+      "searchHint": "Search name, or type an ID and press Enter",
+      "useId": "Use ID {{id}}"
     },
     "table": {
       "requestId": "Request ID",
