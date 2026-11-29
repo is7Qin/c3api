@@ -140,6 +140,9 @@ type attemptState struct {
 	firstTyp  websocket.MessageType
 	first     []byte
 	stripTier bool
+	// forcedTier 命中分组级 service_tier 强制覆盖时的线上（wire）值（空 = 无）：
+	// 首帧预处理点（prepareWSFirstFrame）统一注入，拨号与 relay 用同一份字节。
+	forcedTier string
 	// hardContinuation（Responses REST/WS）：previous_response_id 钉选派生——
 	// 类型化重试矩阵对 hard 尝试恒不迁移（绑定账号失败即终态）。
 	hardContinuation bool

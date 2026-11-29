@@ -44,10 +44,15 @@ const (
 	// request_patch.go 的 patchOf / formatPatchFor 两个纯投影 helper 随之删除、
 	// 换成 1 个 upstreamOf（Selection → *domain.TemplateUpstream）⇒ 94 → 93。
 	// 文件数不变（probe 的新 helper 在 internal/probe，不属本包扫描面）。
-	datapathScanFiles     = 55
-	datapathContractSites = 93
-	datapathReleaseSites  = 38
-	datapathHandleCalls   = 50
+	// 分组级 service_tier 强制覆盖（数据面）：新增非测试源 service_tier_force.go
+	// （唯一决议函数 + 延迟判据）⇒ 文件 55 → 56；首帧唯一预处理点
+	// prepareWSFirstFrame 新增 1 个 api.Selection 形参位点（93 → 94）；延迟 policy
+	// 的 reject 落点新增 1 处 HandleOrDetached().Release()（句柄调用 50 → 51、
+	// Release 38 → 39）。
+	datapathScanFiles     = 56
+	datapathContractSites = 94
+	datapathReleaseSites  = 39
+	datapathHandleCalls   = 51
 	datapathContractFloor = 84 // V0 下限
 	datapathReleaseFloor  = 33 // V0 下限
 )

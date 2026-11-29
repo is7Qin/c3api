@@ -14,7 +14,6 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/billing"
@@ -157,6 +156,10 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 补入已入 ctx 的 reqMeta（HTTP 同机制——logWithCtx 消费链四 buildLog 调用
 	// 点 + 首帧失败路径全自动覆盖）→ BillingTier 恒非空（无显式 tier 落
 	// "auto"）；非计费路径 hasTier=false → 恒空。
+	//
+	// 分组级强制覆盖决议在计费块之外（billing 关闭也注入）：命中时跳过全局
+	// strip/reject 并以强制档位记录计费；首帧定档由 prepareWSFirstFrame 执行。
+	rm.forceTier, rm.forceWire, rm.forceHit = resolveForcedTier(rm.meta.ServiceTierForce, reqModel)
 	var stripTier bool
 	if p.bill != nil {
 		tier, err := extractTier(first)
@@ -166,7 +169,9 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		}
 		rm.tier = tier
 		rm.hasTier = true
-		if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast || tier == billing.TierUltrafast) && p.bill.TierPolicy != nil {
+		if rm.forceHit {
+			rm.tier = rm.forceTier
+		} else if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast || tier == billing.TierUltrafast) && p.bill.TierPolicy != nil {
 			switch p.bill.TierPolicy(tier) {
 			case billing.TierPolicyStrip:
 				stripTier = true // 标记：调用方预处理点（wsAttempt）删除该字段
@@ -226,7 +231,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	//（handleCodexDialError 的 stop 分支——501/fatal/4xx 已收尾）留在
 	// wsAttempt 内（不统一 codex 4xx 收尾差异：分类代码位置 + 错误文本来源）。
 	p.failoverLoopWithPlan(w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, sel, plan, attempt,
-		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, hardContinuation: contBinding != nil},
+		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forceWire, hardContinuation: contBinding != nil},
 		p.wsAttempt, p.wsSink, true)
 }
 
@@ -260,7 +265,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		// 该面**不递任何客户端头**（spec §12：只发 SDK 自己写的头），故不存在"头部族剥离清单"这种东西。
 		// 首帧按**当次** sel 改写模型（故障转移换号时映射可能不同）；同一份字节
 		// 既给拨号（握手头与 Turn.First 的依据）又给 relay 写出——二者必须逐字节相同。
-		frame := wsFirstFrameForSel(st.first, sel, reqModel)
+		frame := prepareWSFirstFrame(st, sel, reqModel, false)
 		up, prep, dialErr := p.dialCodexWS(r, sel, frame)
 		if dialErr == nil {
 			// frameHook：每帧判死嗅探（唯一跨边界点——读帧成功后、usage
@@ -336,12 +341,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 			return p.bpsWSError(reqID, sel, reqModel, err)
 		}
 		defer prepared.Close()
-		frame := wsFirstFrameForSel(st.first, sel, reqModel)
-		if st.stripTier {
-			if nf, err := sjson.DeleteBytes(frame, "service_tier"); err == nil {
-				frame = nf
-			}
-		}
+		frame := prepareWSFirstFrame(st, sel, reqModel, true)
 		dialCtx, cancel := context.WithTimeout(r.Context(), wsDialTimeout)
 		up, dialErr := prepared.DialFrame(dialCtx, frame)
 		cancel()
@@ -380,19 +380,12 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 	up, resp, dialErr := p.clients.ResponsesWSDial(ctx, sel.TemplateID, sel.BaseURL, targetPath(sel, pathKeyResponsesWS, defaultPathResponsesWS), cred, aiclient.RelayHeaders(r.Header), sel.Egress.HTTP(), wsHeaderDecorator(sel, patchKeyResponsesWS, cred))
 	cancel()
 	if dialErr == nil {
-		// 首帧模型改写与 stripTier 删除都在调用方预处理（relayWS 原样写出）：
-		// sjson 单字段 splice 可交换、行为等价；字段存在性由 extractTier 非 auto
-		// 档保证（缺失/类型错已在前拒绝）。读限在 aiclientTransport 构造器内应用
-		// （现状首行语义）。
-		first := wsFirstFrameForSel(st.first, sel, reqModel)
-		if st.stripTier {
-			if nf, err := sjson.DeleteBytes(first, "service_tier"); err == nil {
-				first = nf
-			}
-		}
-		// 首帧 body patch（spec §7.2/§10 P4）：严格在既有变换（模型改写 / stripTier）
-		// **之后**、出网之前执行一次；静态车道首帧不参与 dial，这里改好的字节只由
-		// relayWS(first) 写出（不得双写/双 patch）。
+		// 首帧模型改写、stripTier 删除与强制档位注入都在调用方预处理
+		// （prepareWSFirstFrame，relayWS 原样写出）。
+		first := prepareWSFirstFrame(st, sel, reqModel, true)
+		// 首帧 body patch（spec §7.2/§10 P4）：严格在既有变换（模型改写 / stripTier /
+		// 强制档位注入）**之后**、出网之前执行一次；静态车道首帧不参与 dial，这里改好
+		// 的字节只由 relayWS(first) 写出（不得双写/双 patch）。
 		first = p.bodyPatch(sel, patchKeyResponsesWS, first)
 		// clientFrameHook：仅后续客户端帧里的 response.create 才 body patch，
 		// response.cancel 等控制帧原样（nil = 无配置快路径）；frameHook（上游帧观测）

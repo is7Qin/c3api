@@ -603,6 +603,14 @@ type reqMeta struct {
 	AffinityHash uint64
 	HasAffinity  bool
 	clientIP     string // 客户端 IP（guardPipeline 入口鉴权前提取；401 及全部拒绝路径带）
+	// 分组级 service_tier 强制覆盖决议（读请求阶段记录，与计费装配无关）：
+	// forceTier/forceWire = 命中后的计费档位与线上值；forceHit = 是否命中；
+	// forceDefer = 命中且最终可能落在 responses 且全局策略非空 —— policy 延迟到
+	// 路由定稿后执行（零值 = 未命中/非延迟，语义与现状一致）。
+	forceTier  billing.Tier
+	forceWire  string
+	forceHit   bool
+	forceDefer bool
 	// 对话标识（设计 §2，spec §5.1）：入口按六个来源取第一个非空并只记录来源——
 	// convHeader 是头值（本身是 string，零复制），convBody 是体/首帧中原始字符串值
 	// 的切片（含引号；引用请求体或 WS 首帧，二者在请求期间存活且不是池化缓冲）。
