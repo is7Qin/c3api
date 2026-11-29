@@ -14,8 +14,11 @@ package service
 // 两条路径共用一个 validateProbeRuleInput，但**必须都测**：UpdateProbeRule 在
 // 校验之前还有一道 GetProbeRule 前置，任何一处顺序变化都会让某一条路径静默放开。
 //
-// 变异判别力：把 `s.getGroupLive` 换回 `s.store.GetGroup` ⇒ 两个子用例都红
-// （软删分组在 fakeStore 里仍然「存在」，于是校验通过、落到写库）。
+// 变异判别力：把 `s.getGroupLive` 换回 `s.store.GetGroup` ⇒ 两个「已软删分组 ⇒
+// 400」子用例红（软删分组在 fakeStore 里仍然「存在」，于是校验通过、落到写库）。
+//
+// 注意：这里测的是「分组**变化**时仍然拒绝」，与「未变化则豁免」不对立——后者是
+// probe_rule_group_change_test.go 的职责，两条纪律各自有一个锚点。
 
 import (
 	"context"
@@ -63,6 +66,7 @@ func TestProbeRuleRejectsSoftDeletedGroup(t *testing.T) {
 	t.Run("update: 已软删分组 ⇒ ErrInvalidInput", func(t *testing.T) {
 		svc, fs := newProbeRuleSvc(t)
 		seedSoftDeletedGroup(t, fs, goneID)
+		// 现有规则**不在**这个分组里 ⇒ 本次是一次真实的改绑（未变化的豁免不适用于此）。
 		fs.probeRuleByID = map[int64]domain.ProbeRule{
 			7: {ID: 7, Revision: 1, Name: "r", Model: "m", Prompt: "p", IntervalS: 60, Enabled: true},
 		}

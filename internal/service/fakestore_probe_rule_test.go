@@ -29,12 +29,20 @@ type fakeStoreProbeRules struct {
 	probeRuleSavedState []domain.ProbeRuleState
 	probeRuleDueRows    []repository.DueRow
 	probeRuleDueErr     error
-	probeRuleLockOK     bool
-	probeRuleLockErr    error
-	probeRuleAdvanced   [][]repository.AdvanceDue
-	capturedRuleScope   domain.AccountScope
-	capturedRuleLatest  int64
-	probeRuleCreated    domain.ProbeRule
+	// probeRuleDueGroup / probeRuleDueCalls 记录 DueAndMissing 收到的分组与调用
+	// 次数（nil = 调用方要「全部账号」）。命中集判定的唯一断言面就在这里。
+	probeRuleDueGroup *int64
+	probeRuleDueCalls int
+	// probeRuleGroupErr 注入 GetGroup 的失败（nil = 按 groups 表查找）。
+	// 分组存活状态「读不出来」是**唯一**不得退化为全部账号的情形，必须能注入。
+	// GetGroup 的实现在 fakestore_test.go（fakeStore 的组面就在那里）。
+	probeRuleGroupErr  error
+	probeRuleLockOK    bool
+	probeRuleLockErr   error
+	probeRuleAdvanced  [][]repository.AdvanceDue
+	capturedRuleScope  domain.AccountScope
+	capturedRuleLatest int64
+	probeRuleCreated   domain.ProbeRule
 	// probeRuleUpdated 记录 UpdateProbeRule 收到的 in（含归一后的 GroupID）。
 	// 没有它，「update 路径也把 0 归一成 NULL」只能去读 probeRuleCreated——
 	// 那还是上一次 create 的值，断言恒真，等于没测。
@@ -110,10 +118,19 @@ func (f *fakeStore) ListEnabledProbeRules(context.Context) ([]domain.ProbeRule, 
 }
 
 // DueAndMissing 见 ProbeRuleStore。
-func (f *fakeStore) DueAndMissing(_ context.Context, _ int64, ruleRevision int64, _ *int64,
+//
+// 分组三态必须被记下来（软删 ⇒ nil 与「仍然过滤该组」只能靠它区分）。拷贝值而
+// 不是保存调用方的指针：调用方（Service）手里那个指针可能被后续代码改写。
+func (f *fakeStore) DueAndMissing(_ context.Context, _ int64, ruleRevision int64, groupID *int64,
 	ownerScope domain.AccountScope, _ time.Time, _ int) ([]repository.DueRow, error) {
 	f.capturedRuleScope = ownerScope
 	f.capturedRuleLatest = ruleRevision
+	f.probeRuleDueCalls++
+	f.probeRuleDueGroup = nil
+	if groupID != nil {
+		v := *groupID
+		f.probeRuleDueGroup = &v
+	}
 	return f.probeRuleDueRows, f.probeRuleDueErr
 }
 

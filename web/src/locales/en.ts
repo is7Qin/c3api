@@ -51,7 +51,8 @@ export default {
     },
     "scope": {
       "all": "All accounts",
-      "group": "Group #{{id}}"
+      "group": "Group #{{id}}",
+      "groupDeleted": "Group #{{id}} (deleted)"
     },
     "fields": {
       "prompt": "Question",

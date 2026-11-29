@@ -13,10 +13,17 @@ package service
 // groups 里不可能有 id=0，所以把查询面的哨兵 0 原样落库会被 PG 拒绝（23503），
 // 对外表现为 500 而不是 400 —— 用户只是选了「未分组」，却拿到一个服务器错误。
 //
+// 推论（读面同样依赖它）：**规则路径永远看不到 group_id = 0**。resolveProbeRuleGroupID
+// 里 `*GroupID == 0 ⇒ nil` 是防御性分支，不是「未分组」的正确表达方式；把它改成
+// `return rule.GroupID` 会让 0 落到 DueAndMissing 的 `NOT EXISTS` 分支（= 不在任何
+// 组里 = 探 0 个账号），规则静默停摆。见 probe_rule_worker.go 同款警告。
+//
 // 变异判别力：
 //   - 删掉 validateProbeRuleInput 里 `== 0 ⇒ nil` 的归一 ⇒ 本用例红
 //     （fakeStore 会看到 GroupID 指向 0）。
 //   - 改成「拒绝 0」⇒ 本用例红（拿到 ErrInvalidInput 而不是成功）。
+//   - 把归一挪到「分组未变化」比对**之前**也无害（0 与 NULL 在存储面同义），
+//     但搬走归一本身一定红。
 
 import (
 	"context"

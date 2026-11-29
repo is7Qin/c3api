@@ -151,6 +151,19 @@ export default function ProbeRules() {
   const [runResult, setRunResult] = useState<ProbeRuleRunResult | null>(null)
   const [runError, setRunError] = useState<string | null>(null)
 
+  // 编辑一条绑着**已软删分组**的规则时，那个 id 不在 groups 里（listGroups 过滤
+  // deleted_at）。不补进映射，Select 的 trigger 会拿不到文案而显示成空——用户会以为
+  // 分组被清空了，于是「保存」悄悄变成一次改绑（或直接看不懂发生了什么）。
+  // 后端只在分组**确实变化**时才要求存活，所以这里保持原值即可直接保存。
+  const staleGroupID =
+    editing?.group_id != null && groupItems[String(editing.group_id)] === undefined
+      ? editing.group_id
+      : null
+  // 就地补一条映射（不新建对象：groupItems 只在本 render 内使用）。
+  if (staleGroupID !== null) {
+    groupItems[String(staleGroupID)] = t('probeRules.scope.groupDeleted', { id: staleGroupID })
+  }
+
   const openCreate = () => {
     setEditing(null)
     setForm(emptyForm())
@@ -520,6 +533,13 @@ export default function ProbeRules() {
                   <SelectItem value={SCOPE_ALL} label={t('probeRules.scope.all')}>
                     {t('probeRules.scope.all')}
                   </SelectItem>
+                  {staleGroupID !== null && (
+                    // 已软删的分组：仍然列出当前取值（否则 trigger 没有文案），
+                    // 但它只是一个「保持原样」的占位，不是可选项。
+                    <SelectItem value={String(staleGroupID)} label={groupItems[String(staleGroupID)]}>
+                      {groupItems[String(staleGroupID)]}
+                    </SelectItem>
+                  )}
                   {groups.map((g) => (
                     <SelectItem key={g.ID} value={String(g.ID)} label={g.Name ?? `#${g.ID}`}>
                       {g.Name ?? `#${g.ID}`}

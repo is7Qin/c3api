@@ -136,8 +136,8 @@ func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRul
 	//
 	// 规则的 owner_uid 决定作用域：0 = 平台规则（管理面全量），>0 = 供应商面。
 	scope := ruleAccountScope(rule.OwnerUID)
-	groupID, skip := w.resolveRuleGroupID(ctx, rule)
-	if skip {
+	groupID, gerr := resolveProbeRuleGroupID(ctx, w.store, rule)
+	if gerr != nil {
 		// 分组存活状态读不出来（DB 故障）：本 tick 跳过这条规则（不探测、不推进）。
 		//
 		// **不**退化为全部账号：一次读库抖动就让「只探某分组」的规则去探该 owner
@@ -211,58 +211,78 @@ func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRul
 	}
 }
 
-// resolveRuleGroupID 解析规则的**有效**分组（spec §9.1，I-1）。
+// resolveProbeRuleGroupID 解析规则的**有效**分组（spec §9.1，I-1）。
 //
 // 硬删与软删是同一个业务事件（「这个分组不再存在」）的两种表达，语义必须一致：
 // 分组不再存活时，规则作用于该 owner 名下**全部**账号。硬删由 FK
 // `ON DELETE SET NULL` 自动把 group_id 置 NULL；软删不触发外键，因此在这里把
 // 「指向已软删分组的 id」解析成 nil。
 //
-// 三态返回值对应 DueAndMissing 的三态谓词（NULL = 不过滤、0 = 未分组、>0 = 该组）：
+// 返回值对应 DueAndMissing 的三态谓词（NULL = 不过滤、0 = 未分组、>0 = 该组）：
 //
-//	rule.GroupID == nil      ⇒ (nil, false)   本来就不分组
-//	*rule.GroupID == 0       ⇒ (nil, false)   「未分组」语义，**不查库**
-//	GetGroup ⇒ ErrNotFound   ⇒ (nil, false)   分组已不存在 ⇒ 退化为全部账号
-//	g.DeletedAt != nil       ⇒ (nil, false)   已软删 ⇒ 退化为全部账号
-//	GetGroup 其它错误        ⇒ (nil, true)    DB 故障：本 tick 跳过该规则
-//	否则                     ⇒ (rule.GroupID, false)
+//	rule.GroupID == nil      ⇒ nil        本来就不分组
+//	*rule.GroupID == 0       ⇒ nil        「未分组」语义，**不查库**
+//	GetGroup ⇒ ErrNotFound   ⇒ nil        分组已不存在 ⇒ 退化为全部账号
+//	g.DeletedAt != nil       ⇒ nil        已软删 ⇒ 退化为全部账号
+//	其它错误                 ⇒ 返回错误   DB 故障：**不猜**「全部账号」
+//	否则                     ⇒ rule.GroupID
 //
 // 为什么 ErrNotFound 与 DB 故障必须**分开**：spec §9.1 把「分组不存在」与「已软删」
-// 并列为同一条退化规则（传 nil），只对「读失败（DB 故障）」裁定跳过。把缺失也当成
-// 跳过，会让一条指向已被清理分组的规则永久静默停摆——那正是硬删路径（FK
+// 并列为同一条退化规则（传 nil），只对「读失败（DB 故障）」裁定中止。把缺失也当成
+// 中止，会让一条指向已被清理分组的规则永久静默停摆——那正是硬删路径（FK
 // ON DELETE SET NULL）**不会**发生的事，等于让两种删除语义再次分叉。
 //
-// 为什么 group_id=0 不查库：DueAndMissing 的 `=0` 分支是
-// `NOT EXISTS (group_id=...)`，即「不在任何组里」，不是「全部账号」。GetGroup(0)
-// 必然 ErrNotFound，若让它走到「退化为 nil」就把「未分组」偷换成了「全部账号」
-// ——两个语义在 DueAndMissing 里走的是不同分支。
+// 这是**唯一**一份「软删 ⇒ nil」的判断。巡检（worker）与人工测试
+// （RunProbeRuleOnce → probeRuleAccountInScope / firstProbeRuleAccount）都走这里：
+// 同一个分组在「测试」与「实际巡检」下命中集不同，是 I-1 在读面的另一半。两边只在
+// **错误处理**上分叉——worker 是后台 tick，读不出存活状态就跳过该规则、下个 tick
+// 重试；人工路径把错误返回给调用方。
 //
 // 为什么**不能**改 DueAndMissing 在 EXISTS 里加 `groups.deleted_at IS NULL`：
 // 那会让软删后命中 0 个账号 —— 探测静默停摆，与硬删的「退化为全部」直接矛盾。
 // 三态语义必须在 DueAndMissing 之外保持，它拿到 *int64 无法自行区分「调用方要
 // 全部」与「调用方要某组」。
-func (w *probeRuleWorker) resolveRuleGroupID(ctx context.Context, rule domain.ProbeRule) (groupID *int64, skip bool) {
+//
+// 为什么提成自由函数而不是 Service 方法：唯一依赖是 `GetGroup`，它恰好同时在
+// probeRuleStore（worker 的窄接口）与 Service 的复合 Store 上，因此接收该接口即可
+// 让两条路径共享同一份实现——不给 Service 加方法、不新增间接层、不复制判断。
+func resolveProbeRuleGroupID(ctx context.Context, store interface {
+	GetGroup(ctx context.Context, id int64) (*domain.Group, error)
+}, rule domain.ProbeRule) (*int64, error) {
 	if rule.GroupID == nil {
-		return nil, false
+		return nil, nil
 	}
+	// *rule.GroupID == 0 在**存储面不可能存在**：probe_rules.group_id 是
+	// `REFERENCES groups(id)`，groups.id 自增从 1 起 ⇒ 0 会被 23503 拒绝；写入面
+	// validateProbeRuleInput 也已把 0 归一成 NULL。因此规则路径永远看不到 &0，
+	// 这个分支是**防御性**的：万一有路径构造出 &0，传 nil 比让 0 落到 DueAndMissing
+	// 的 `NOT EXISTS` 分支（= 不在任何一个组里 = 探 0 个账号）安全得多。
+	//
+	// ⚠ **不要**把它改成 `return rule.GroupID`。DueAndMissing 的 `=0` 分支是
+	// `NOT EXISTS (group_id = ...)`（「不在任何组里」），不是「全部账号」；把 0
+	// 原样传下去会让这条规则静默停摆（探 0 个账号，看起来像「没到期」）。
+	//
+	// 为什么 0 不查库：GetGroup(0) 必然 ErrNotFound，若让它走到「退化为 nil」就把
+	// 「未分组」偷换成了「全部账号」——两个语义在 DueAndMissing 里走不同分支。
 	if *rule.GroupID == 0 {
-		return nil, false
+		return nil, nil
 	}
-	g, err := w.store.GetGroup(ctx, *rule.GroupID)
+	g, err := store.GetGroup(ctx, *rule.GroupID)
 	if err != nil {
 		if errors.Is(err, storeerr.ErrNotFound) {
 			// 分组行已不存在：与软删同一个业务事件（「这个分组不再存在」）⇒
-			// 退化为全部账号。跳过会在这里与硬删路径分叉。
-			return nil, false
+			// 退化为全部账号。中止会在这里与硬删路径分叉。
+			return nil, nil
 		}
 		// DB 故障：我们**不知道**这个分组是否还存活，因此不能猜它是「全部账号」。
-		// 本 tick 跳过，下个 tick 重试（范围与成本都不变）。
-		return nil, true
+		// 由调用方处置：worker 跳过本 tick（下个 tick 重试，范围与成本不变），
+		// 人工测试把错误返回给用户。
+		return nil, mapRepoErr(err)
 	}
 	if g == nil || g.DeletedAt != nil {
-		return nil, false
+		return nil, nil
 	}
-	return rule.GroupID, false
+	return rule.GroupID, nil
 }
 
 // skipRow 构造一条「本轮跳过」的推进事实。

@@ -17,6 +17,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -102,14 +103,16 @@ func (s *Service) CreateProbeRule(ctx context.Context, in ProbeRuleInput) (*doma
 
 // UpdateProbeRule 更新规则（全字段）。任何写操作推进 revision ⇒ 旧状态结论作废。
 func (s *Service) UpdateProbeRule(ctx context.Context, id int64, in ProbeRuleInput) (*domain.ProbeRule, error) {
-	normalized, err := s.validateProbeRuleInput(ctx, in, &id)
+	// 先确认它存在且在作用域内：分组存活校验只在「分组确实变化」时才做，而那需要
+	// 库里的现有值（current），所以这一读必须在校验**之前**。
+	// 复用同一行做存在性检查，不为此新增第二次读。
+	current, err := s.store.GetProbeRule(ctx, id)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	normalized, err := s.validateProbeRuleInput(ctx, in, &current)
 	if err != nil {
 		return nil, err
-	}
-	// 先确认它存在且在作用域内（否则 UPDATE 命中 0 行也会被映射成 404，但
-	// 校验阶段的分组存在性检查需要一个「这条规则属于我」的前提）。
-	if _, gerr := s.store.GetProbeRule(ctx, id); gerr != nil {
-		return nil, mapRepoErr(gerr)
 	}
 	rule, err := s.store.UpdateProbeRule(ctx, id, normalized)
 	if err != nil {
@@ -249,9 +252,13 @@ func (s *Service) probeAccountForRuleRaw(ctx context.Context, rule domain.ProbeR
 // 判据复用 DueAndMissing（它已经实现了 owner + group + enabled + 软删四道谓词），
 // 不再手写第二份「账号是否属于这条规则」的判定——两份判定必然分叉。
 func (s *Service) probeRuleAccountInScope(ctx context.Context, rule domain.ProbeRule, accountID int64) (bool, error) {
+	groupID, err := resolveProbeRuleGroupID(ctx, s.store, rule)
+	if err != nil {
+		return false, err
+	}
 	// 用一个很远的 since 让「未到期」的账号也出现：测试按钮不该因为「刚好没到期」
 	// 而报 404。（next_due_at 是调度事实；hit set 是配置事实。）
-	due, err := s.store.DueAndMissing(ctx, rule.ID, rule.Revision, rule.GroupID,
+	due, err := s.store.DueAndMissing(ctx, rule.ID, rule.Revision, groupID,
 		ruleAccountScope(rule.OwnerUID), farFutureNow(), 1_000_000)
 	if err != nil {
 		return false, mapRepoErr(err)
@@ -266,7 +273,11 @@ func (s *Service) probeRuleAccountInScope(ctx context.Context, rule domain.Probe
 
 // firstProbeRuleAccount 取该规则命中集里**最先到期**的账号（0 = 命中集为空）。
 func (s *Service) firstProbeRuleAccount(ctx context.Context, rule domain.ProbeRule) (int64, error) {
-	due, err := s.store.DueAndMissing(ctx, rule.ID, rule.Revision, rule.GroupID,
+	groupID, err := resolveProbeRuleGroupID(ctx, s.store, rule)
+	if err != nil {
+		return 0, err
+	}
+	due, err := s.store.DueAndMissing(ctx, rule.ID, rule.Revision, groupID,
 		ruleAccountScope(rule.OwnerUID), farFutureNow(), 1)
 	if err != nil {
 		return 0, mapRepoErr(err)
@@ -279,8 +290,11 @@ func (s *Service) firstProbeRuleAccount(ctx context.Context, rule domain.ProbeRu
 
 // validateProbeRuleInput 归一 + 校验入参，产出待落库的 domain.ProbeRule。
 //
-// 全部校验在**任何存储读写之前**完成（除分组存在性：它必须查库）。
-func (s *Service) validateProbeRuleInput(ctx context.Context, in ProbeRuleInput, id *int64) (domain.ProbeRule, error) {
+// current 是更新路径上**已经从库里读到**的现有规则（创建路径为 nil）。它存在只为
+// 一件事：判断分组到底有没有变（见 probeRuleGroupUnchanged）。
+//
+// 全部校验在**任何存储写之前**完成（除分组存活：它必须查库）。
+func (s *Service) validateProbeRuleInput(ctx context.Context, in ProbeRuleInput, current *domain.ProbeRule) (domain.ProbeRule, error) {
 	rule := domain.ProbeRule{
 		Name:        strings.TrimSpace(in.Name),
 		GroupID:     in.GroupID,
@@ -296,19 +310,26 @@ func (s *Service) validateProbeRuleInput(ctx context.Context, in ProbeRuleInput,
 	if err := validateProbeRuleFields(rule); err != nil {
 		return domain.ProbeRule{}, err
 	}
-	// 分组**存活**性：非 nil 且 >0 时必须真的存在且未软删。判据复用 getGroupLive
-	// （与建 key / 授 assignment 同一 helper，软删 ⇒ ErrNotFound）。
-	//
-	// 为什么只判「行还在」不够：ListGroups 过滤 deleted_at ⇒ 下拉里根本看不到已软删
-	// 的分组。若写入面接受它，用户能把规则绑到一个界面上不存在的分组——同一类
-	// 「界面说的与行为不符」（spec §9.1）。
-	if rule.GroupID != nil && *rule.GroupID > 0 {
-		if _, err := s.getGroupLive(ctx, *rule.GroupID); err != nil {
-			return domain.ProbeRule{}, fmt.Errorf("%w: probe rule group %d does not exist", ErrInvalidInput, *rule.GroupID)
-		}
-	}
 	if rule.GroupID != nil && *rule.GroupID < 0 {
 		return domain.ProbeRule{}, fmt.Errorf("%w: probe rule group_id must be >= 0", ErrInvalidInput)
+	}
+	// 分组**存活**性：只有「分组确实发生变化」时才要求存活。
+	//
+	// 为什么豁免「未变化」：规则绑定的分组被软删后，probe_rules.group_id 仍是那个
+	// id（FK 只管硬删），而 ListGroups 过滤 deleted_at ⇒ 下拉框里根本没有这个分组。
+	// 若一律要求存活，用户只想把 interval 从 60 改成 120 也会 400，且**没有任何
+	// 出路**（改不掉、也选不回来）——比 I-1 本身更糟。规则保持不变不是一次
+	// 「绑定到界面上不存在的分组」的新动作，界面本来也这么显示（见前端
+	// formFromRule 的「#id」兜底），两个面于是重新一致。
+	//
+	// 为什么仍要拦「变化」：把规则**新绑**到一个软删分组同样是「界面说的与行为
+	// 不符」（spec §9.1）——那个分组在下拉里不可选。
+	if !probeRuleGroupUnchanged(rule.GroupID, current) {
+		if rule.GroupID != nil && *rule.GroupID > 0 {
+			if _, err := s.getGroupLive(ctx, *rule.GroupID); err != nil {
+				return domain.ProbeRule{}, s.mapProbeRuleGroupErr(ctx, *rule.GroupID, err)
+			}
+		}
 	}
 	// group_id = 0 是**查询面**的「未分组」哨兵（spec §3.7），不是可存储的分组 id：
 	// probe_rules.group_id 是 groups(id) 的外键（spec §1.1，ON DELETE SET NULL），
@@ -317,10 +338,58 @@ func (s *Service) validateProbeRuleInput(ctx context.Context, in ProbeRuleInput,
 	//
 	// 为什么不拒绝 0：前端「未分组」选项与状态格的 0 语义（spec §3.7）都依赖它，
 	// 拒绝会让一条合法请求 400。归一既保住查询面语义，又让存储面只有两种合法形态。
+	//
+	// 归一**必须**在上面的「未变化」比对之后：比对的是存储面的形态（NULL / >0），
+	// 而 0 在存储面就是 NULL。
 	if rule.GroupID != nil && *rule.GroupID == 0 {
 		rule.GroupID = nil
 	}
 	return rule, nil
+}
+
+// probeRuleGroupUnchanged 报告「这次提交的分组与库里现有的一致」（分组没被动过）。
+//
+// 三态全在**存储面**比较（NULL = 全部账号，>0 = 该分组）：0 在存储面就是 NULL
+// （见上面的归一），因此 `0` 与 `NULL` 视为未变化——那不是一次改绑，只是前端把
+// 「全部账号」编码成了 0。
+//
+// 创建路径（current == nil）恒为 false：任何非 NULL 且 >0 的 GroupID 都必须存活。
+//
+// 为什么比对指针而不是解引用：GroupID == nil 是「全部账号」，非 nil 是「某组」，
+// 两个非 nil 之间才比较值。
+func probeRuleGroupUnchanged(next *int64, current *domain.ProbeRule) bool {
+	if current == nil {
+		return false
+	}
+	nextID := int64(0) // 0 = 存储面的 NULL
+	if next != nil {
+		nextID = *next
+	}
+	curID := int64(0)
+	if current.GroupID != nil {
+		curID = *current.GroupID
+	}
+	return nextID == curID
+}
+
+// mapProbeRuleGroupErr 把「分组不能绑」的两种事实翻成两种文案（都是 400）。
+//
+// 为什么必须分开：分组行还在、只是 deleted_at 有值时，说它「does not exist」与
+// 事实不符——用户会去找一个在分组管理页明明看得见的分组。getGroupLive 把「行缺失」
+// 与「已软删」都归成 ErrNotFound（它对调用方只承诺「不可用」），所以这里再读一次
+// 只为分清是哪一种；这条路径是**错误路径**（正常保存不会走到），多读一次换来的是
+// 一句不骗人的话。
+//
+// 为什么不改 getGroupLive 的签名：建 key / 授 assignment 三个调用点要的正是
+// 「可用/不可用」两态，为一句文案给它们全部加返回值是反向的改动面。
+func (s *Service) mapProbeRuleGroupErr(ctx context.Context, groupID int64, err error) error {
+	if !errors.Is(err, ErrNotFound) {
+		return mapRepoErr(err)
+	}
+	if g, gerr := s.store.GetGroup(ctx, groupID); gerr == nil && g != nil && g.DeletedAt != nil {
+		return fmt.Errorf("%w: probe rule group %d has been deleted", ErrInvalidInput, groupID)
+	}
+	return fmt.Errorf("%w: probe rule group %d does not exist", ErrInvalidInput, groupID)
 }
 
 // validateProbeRuleFields 是纯字段校验（不查库），供建/改/测试三处共用。
