@@ -641,7 +641,7 @@ func TestGroupProtocolConvert(t *testing.T) {
 
 	// 多方向 roundtrip（off 元素归一剔除）
 	g, err := svc.CreateGroup(ctx, "g-multi", "", domain.GroupVisibilityPublic, nil,
-		[]domain.ProtocolConvert{domain.ProtocolConvertChatToResp, domain.ProtocolConvertMessToResp, domain.ProtocolConvertOff})
+		[]domain.ProtocolConvert{domain.ProtocolConvertChatToResp, domain.ProtocolConvertMessToResp, domain.ProtocolConvertOff}, nil)
 	require.NoError(t, err)
 	got, err := svc.GetGroup(ctx, g.ID)
 	require.NoError(t, err)
@@ -657,7 +657,7 @@ func TestGroupProtocolConvert(t *testing.T) {
 		case "g-empty":
 			pcs = []domain.ProtocolConvert{}
 		}
-		g0, err := svc.CreateGroup(ctx, name, "", domain.GroupVisibilityPublic, nil, pcs)
+		g0, err := svc.CreateGroup(ctx, name, "", domain.GroupVisibilityPublic, nil, pcs, nil)
 		require.NoError(t, err)
 		got0, err := svc.GetGroup(ctx, g0.ID)
 		require.NoError(t, err)
@@ -666,28 +666,28 @@ func TestGroupProtocolConvert(t *testing.T) {
 
 	// 非法值 → 400
 	_, err = svc.CreateGroup(ctx, "bad", "", domain.GroupVisibilityPublic, nil,
-		[]domain.ProtocolConvert{domain.ProtocolConvert("chat-to-resp")})
+		[]domain.ProtocolConvert{domain.ProtocolConvert("chat-to-resp")}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "连字符命名（chat-to-resp）非法，枚举用下划线")
 	_, err = svc.CreateGroup(ctx, "bad2", "", domain.GroupVisibilityPublic, nil,
-		[]domain.ProtocolConvert{domain.ProtocolConvert("bogus")})
+		[]domain.ProtocolConvert{domain.ProtocolConvert("bogus")}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput)
 
 	// 重复方向 → 400
 	_, err = svc.CreateGroup(ctx, "dup", "", domain.GroupVisibilityPublic, nil,
-		[]domain.ProtocolConvert{domain.ProtocolConvertChatToResp, domain.ProtocolConvertChatToResp})
+		[]domain.ProtocolConvert{domain.ProtocolConvertChatToResp, domain.ProtocolConvertChatToResp}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "重复方向 → 400")
 
 	// 同客户端格式多方向（chat_to_resp + chat_to_mess）→ 400（语义歧义）
 	_, err = svc.CreateGroup(ctx, "clash", "", domain.GroupVisibilityPublic, nil,
-		[]domain.ProtocolConvert{domain.ProtocolConvertChatToResp, domain.ProtocolConvertChatToMess})
+		[]domain.ProtocolConvert{domain.ProtocolConvertChatToResp, domain.ProtocolConvertChatToMess}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "同客户端格式多方向 → 400")
 	// 不同客户端格式多方向可并存
 	_, err = svc.CreateGroup(ctx, "ok-mix", "", domain.GroupVisibilityPublic, nil,
-		[]domain.ProtocolConvert{domain.ProtocolConvertRespToMess, domain.ProtocolConvertChatToResp})
+		[]domain.ProtocolConvert{domain.ProtocolConvertRespToMess, domain.ProtocolConvertChatToResp}, nil)
 	require.NoError(t, err, "不同客户端格式多方向合法")
 
 	// Update 非法值 → 400
-	g2, err := svc.CreateGroup(ctx, "g-upd", "", domain.GroupVisibilityPublic, nil, nil)
+	g2, err := svc.CreateGroup(ctx, "g-upd", "", domain.GroupVisibilityPublic, nil, nil, nil)
 	require.NoError(t, err)
 	g2.ProtocolConverts = []domain.ProtocolConvert{domain.ProtocolConvert("bogus")}
 	_, err = svc.UpdateGroup(ctx, g2)

@@ -383,8 +383,11 @@ type Group struct {
 
 	// ProtocolConvert 协议转换方向集合（空数组 = off = 不转换；多方向按客户端格式命中）
 	ProtocolConvert *[]GroupProtocolConvert `json:"ProtocolConvert,omitempty"`
-	UpdatedAt       *time.Time              `json:"UpdatedAt,omitempty"`
-	Visibility      *GroupVisibility        `json:"Visibility,omitempty"`
+
+	// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。跨档位唯一、总数 ≤1000；未知键/别名/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
+	ServiceTierForce *ServiceTierForce `json:"ServiceTierForce,omitempty"`
+	UpdatedAt        *time.Time        `json:"UpdatedAt,omitempty"`
+	Visibility       *GroupVisibility  `json:"Visibility,omitempty"`
 }
 
 // GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
@@ -575,6 +578,13 @@ type ResetPasswordRequest struct {
 // SentResponse defines model for SentResponse.
 type SentResponse struct {
 	Sent bool `json:"sent"`
+}
+
+// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。跨档位唯一、总数 ≤1000；未知键/别名/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
+type ServiceTierForce struct {
+	Flex      *[]string `json:"flex,omitempty"`
+	Priority  *[]string `json:"priority,omitempty"`
+	Ultrafast *[]string `json:"ultrafast,omitempty"`
 }
 
 // StatTTFTSummary defines model for StatTTFTSummary.
@@ -771,8 +781,11 @@ type UserGroup struct {
 
 	// ProtocolConvert 协议转换方向集合（空数组 = off = 不转换；多方向按客户端格式命中）
 	ProtocolConvert *[]GroupProtocolConvert `json:"ProtocolConvert,omitempty"`
-	UpdatedAt       *time.Time              `json:"UpdatedAt,omitempty"`
-	Visibility      *GroupVisibility        `json:"Visibility,omitempty"`
+
+	// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。跨档位唯一、总数 ≤1000；未知键/别名/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
+	ServiceTierForce *ServiceTierForce `json:"ServiceTierForce,omitempty"`
+	UpdatedAt        *time.Time        `json:"UpdatedAt,omitempty"`
+	Visibility       *GroupVisibility  `json:"Visibility,omitempty"`
 }
 
 // UserLogsResponse defines model for UserLogsResponse.
