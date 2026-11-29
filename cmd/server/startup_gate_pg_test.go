@@ -84,7 +84,10 @@ func TestStartupGateFourStatesPG(t *testing.T) {
 		require.True(t, gate.ready())
 		require.Empty(t, gate.decision.Warnings)
 
-		assertReady(t, gate, migrate.RequiredVersion)
+		// db 水位应等于**本二进制内嵌迁移的 head**（刚刚跑到 head）。写成
+		// RequiredVersion 只在两者相等时成立——0006 之后不再相等。
+		head, _ := migrate.Head()
+		assertReady(t, gate, head)
 	})
 }
 
@@ -174,7 +177,15 @@ func assertNotReady(t *testing.T, baseURL string, wantDB, wantContract int64) {
 	schema := schemaObject(t, readyBody)
 	require.Equal(t, float64(wantDB), schema["db"])
 	require.Equal(t, float64(wantContract), schema["db_contract"])
-	require.Equal(t, float64(migrate.RequiredVersion), schema["binary"])
+	// `binary` 是**本二进制内嵌迁移的 head**（Verdict.BinaryHead），不是
+	// RequiredVersion——两者只在「head 恰好等于最低依赖版本」时相等，0006 之后
+	// 就不再相等（0006 是 expand，旧代码照样能跑，因此不抬高 RequiredVersion）。
+	// 用 head 断言，把「报告的是二进制自己的版本」这个事实真正钉住。
+	head, _ := migrate.Head()
+	require.Equal(t, float64(head), schema["binary"],
+		"binary 必须是本二进制内嵌迁移的 head")
+	// 同时钉住 RequiredVersion <= head 这条恒真关系（水位不可能高于 head）。
+	require.LessOrEqual(t, migrate.RequiredVersion, head)
 	require.Equal(t, migrate.ModeReadonly, schema["mode"])
 
 	for _, path := range []string{"/api/admin/ping", "/api/user/keys", "/api/payment/notify", "/v1/chat/completions"} {
