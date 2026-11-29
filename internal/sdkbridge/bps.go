@@ -428,11 +428,18 @@ func bpsProbeResult(err error, res BPSResult, req BPSProbeRequest) domain.ProbeR
 	return out
 }
 
-// bpsOutputText extracts output[].content[].text where both the item and the
-// part are output_text-bearing; reasoning/encrypted parts are ignored.
+// bpsOutputText projects the readable assistant text of one Responses result.
+// It mirrors the static-responses probe lane: a top-level output_text string
+// wins outright, otherwise output[].content[] parts whose type is output_text
+// are joined. Reasoning/encrypted parts are ignored. The two lanes must agree
+// on the same JSON, otherwise one account shows two different previews
+// depending on which adapter happened to serve the probe.
 func bpsOutputText(resp *bpssdk.Response) string {
 	if resp == nil {
 		return ""
+	}
+	if top := bpsTopLevelOutputText(resp); top != "" {
+		return top
 	}
 	var parts []string
 	for _, item := range resp.Output {
@@ -453,6 +460,39 @@ func bpsOutputText(resp *bpssdk.Response) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// bpsTopLevelOutputText reads the top-level output_text convenience field of one
+// Responses object.
+//
+// It prefers resp.Raw (the wire object when the SDK was built with
+// WithRawResponse) and falls back to re-marshalling the typed response, which can
+// only see the field when the typed value still carries it (direct JSON decode).
+// A field the SDK did not keep is simply absent — that yields "".
+func bpsTopLevelOutputText(resp *bpssdk.Response) string {
+	if len(resp.Raw) > 0 {
+		if out := decodeTopLevelOutputText(resp.Raw); out != "" {
+			return out
+		}
+	}
+	out, err := json.Marshal(resp)
+	if err != nil {
+		return ""
+	}
+	return decodeTopLevelOutputText(out)
+}
+
+func decodeTopLevelOutputText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var envelope struct {
+		OutputText string `json:"output_text"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return ""
+	}
+	return envelope.OutputText
 }
 
 func bpsErrorCode(err error) string {

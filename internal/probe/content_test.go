@@ -140,7 +140,8 @@ func TestProbeCustomInput(t *testing.T) {
 	})
 }
 
-// TestProbeOutputPreviewExtraction 各格式的确定性抽取规则与「仅 200」边界。
+// TestProbeOutputPreviewExtraction 各格式的确定性抽取规则与「成功 ⇔ 非空 preview」
+// 边界（200-only 门槛已删：201/206 与 200 走同一套抽取）。
 func TestProbeOutputPreviewExtraction(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -171,19 +172,25 @@ func TestProbeOutputPreviewExtraction(t *testing.T) {
 			want: "a\nb", wantOK: true,
 		},
 		{
+			// 旧期望是 wantOK=true（finish_reason 本身被认可）。finish_reason 只说明
+			// 「模型停下来了」，不携带任何可展示内容；Success 等价于「抽到了非空
+			// 可展示输出」后它必须判失败，否则 Success=true 而 preview 为空，规则
+			// 的正则比对必然失败。
 			name: "chat-empty-content-but-finish-reason", format: domain.FormatOpenAIChat, status: 200,
 			body: `{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}`,
-			want: "", wantOK: true,
+			want: "", wantOK: false,
 		},
 		{
-			name: "static-201-no-preview", format: domain.FormatOpenAIChat, status: 201,
+			// 旧期望是 want=""（201 只判成功不抽取）。200-only 抽取门槛删除后，
+			// 任何 2xx 都走同一套抽取，成功与 preview 同源。
+			name: "static-201-has-preview", format: domain.FormatOpenAIChat, status: 201,
 			body: `{"choices":[{"message":{"content":"ok"}}]}`,
-			want: "", wantOK: true,
+			want: "ok", wantOK: true,
 		},
 		{
-			name: "static-206-no-preview", format: domain.FormatOpenAIChat, status: 206,
+			name: "static-206-has-preview", format: domain.FormatOpenAIChat, status: 206,
 			body: `{"choices":[{"message":{"content":"ok"}}]}`,
-			want: "", wantOK: true,
+			want: "ok", wantOK: true,
 		},
 	}
 	for _, tc := range cases {

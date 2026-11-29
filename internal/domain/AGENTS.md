@@ -16,12 +16,16 @@
   会超过 2 MiB）、`ProbeMaxRequestBytes`（8 MiB 探测请求体）、`ProbeMaxInputLen`（8192 字节）、
   `ProbeMaxImageSourceBytes`（6 MiB image_url 字符串）、`ProbeMaxImageBytes`
   （4 MiB 取图/预览合计；单张预览复用 2 MiB 的 `ProbeMaxBodyBytes`）、`ProbePreviewMaxLen`（64 KiB）、`ProbeMaxImagePreviews`
-  （4 张）、`ProbeTimeout/ProbeMaxConcurrency/ProbeMaxWaiters/ProbeMaxModelLen/
+  （4 张）、`ProbeDefaultOutputTokens`（32000：静态文本三格式的输出上限；codex 族
+  无法设该值）、`ProbeTimeout`（120s：单次探测总期限，32000 输出 token 需要更长
+  窗口）`/ProbeMaxConcurrency/ProbeMaxWaiters/ProbeMaxModelLen/
   ProbeMaxJSONDepth`。
 - `ProbeImageModeGenerations/Edits` 与 `ProbeDefaultInput*` 是 image mode 与输入
   默认值的唯一常量来源（service 读取，prober 不复制）。
 - `ProbeSpec` 携带已校验的 `Input/ImageMode/ImageURL`；`ProbeResult` 携带
-  `OutputPreview`（≤64 KiB 脱敏文本）与 `ImagePreviews`（校验后的 data URL 列表）。
+  `OutputPreview`（≤64 KiB 脱敏文本）、`PreviewTruncated`（该 64 KiB 截断是否真的
+  发生：规则据此降级为「不可判定」，与「body 溢出 2/8 MiB」无关）与
+  `ImagePreviews`（校验后的 data URL 列表）。
 - `template_upstream.go` / `request_patch.go` / `request_patch_apply.go` / `request_patch_headers.go`：custom 模板出站请求修饰器的**值类型与唯一实现**——`TemplateUpstream{Paths, Patch}`（`NewTemplateUpstream` 是唯一装配/归一入口；custom 门内一次构造，非 custom ⇒ nil）、`RequestPatch` / `FormatPatch`、`ParseRequestPatch`（wire 唯一解析入口：头名规范形/同层歧义/`Accept-Encoding` 硬拒/七键/path 文法/三态归一并保留大整数）、`CanonicalBytes`（写库与 scheduler digest 共用的确定性字节；digest 必须用**读回/解析后**的值）、`ApplyRequestBodyPatch`（纯函数执行器：delete 排序 → set 排序、非 JSON 结构性跳过、失败原 body 返回）。**数据面执行核心**（`request_patch_headers.go`，P5 起 HTTP/WS/probe 三面唯一实现）：`RequestPatchHeaderLayers`（层选择）、`ApplyRequestPatchHeaderLayers`（两层 Set/Del + Host 三态 + 运行期跳 `Accept-Encoding` + `{api_key}` 展开）、`RequestPatchHeaderDecorator`（HTTP 装饰器唯一构造，proxy 与 probe 共用）、`RequestPatchFormat`（值拷贝取格式层）、`ApplyRequestPatch`（body 选择+执行唯一入口；返回 err 由调用面处理）。本包只做保存期校验与纯数据变换（不写日志/不做 IO）：残余失败的固定文案限频 WARN 是 `internal/proxy` 的实现，HTTP/WS 直接调用、probe 由组合根注入 `proxy.PatchWarnFunc`——**domain 不 import logx、不认识「日志」**；头 wire 判据在 `pkg/headervalid`（全仓单源）。
 
 ## 不变量

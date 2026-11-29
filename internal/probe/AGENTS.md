@@ -10,7 +10,7 @@
 组装好的账号/模板事实发一条最小上游请求，返回 `domain.ProbeResult`（success /
 latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 detail，均按
 1024/2048 字节截断；文本四格式另有 `output_preview`，图片格式另有 `image_previews`）。
-准入（4 执行 + 16 等待）与 30s 总期限由 service 拥有；本包不 `context.WithTimeout`、
+准入（4 执行 + 16 等待）与 120s 总期限由 service 拥有；本包不 `context.WithTimeout`、
 不持有 sem/waiters，也不写日志。
 
 - 静态 key 族（`api_key` / `responses-special` / `custom`）：`pkg/aiclient.Factory` 的
@@ -104,23 +104,47 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
 10. **新 images/search 成功 = HTTP 200 + 可解析可用输出**：status != 200（含
     201/204/206）保留真实 `status_code`、`error=classifyUpstreamStatus(status)`、
     `detail` 只从该 body 提取白名单 code，预览为空；status 200 但不可用 →
-    `upstream response missing usable output`。文本四格式保持既有静态族 2xx /
-    codex 200 成功语义。
-11. **安全预览（唯一窄例外）**：仅在 HTTP 200 且成功判定通过后抽取。文本四格式
-    按确定性字段路径（chat choices/message.content、responses output_text→
-    output[].content[].output_text、anthropic content[]text、codex SSE 终态
-    `response.completed` 的 `data.response`）；search 只取 `output` 字符串，为空
+    `upstream response missing usable output`。
+11. **文本四格式：成功 ⇔ 抽到了非空可展示输出**（唯一判据，没有第二份字段判据）：
+    静态族 **2xx 一律同一套抽取**（200-only 门槛已删），codex 走 200 + SSE 终态。
+    `validateStatic` 就是 `extractStaticPreview(...) != ""`，`validateSearch` 就是
+    `extractSearchPreview(...) != ""`：校验面与抽取面是同一个元素，因此不存在
+    「`Success=true` 而 `output_preview` 为空」（唯一例外是 `sanitizePreview` 把内容
+    清空——实测它永远留占位符）。**已删除的成功语义**：仅 `finish_reason` 非空、
+    仅 `output[].type` 非空、仅 `status:"completed"`、`results` 非空但
+    title/content 皆空——它们都不携带可展示内容，此后判
+    `upstream response missing usable output`。chat 的
+    `message.tool_calls[].function.arguments`（非空才计）与
+    `message.reasoning_content`（正文为空时）都进入 preview。
+12. **codex `response.incomplete` 是终态**：被 `max_output_tokens` 截断是「有输出但
+    不完整」，分类为失败但 `error=ProbeErrorNoUsableOutput`（**不是**
+    `ProbeErrorStreamFailed`——那会把健康账号误判成故障账号）。`event:` 名与
+    `data.type` 两个入口都认；`detail` 仍只取白名单 code。
+13. **安全预览（唯一窄例外）**：成功判定通过后抽取（与不变量 11 同一元素）。文本四
+    格式按确定性字段路径（chat choices/message.content + tool_calls.arguments +
+    reasoning_content；responses output_text→output[].content[].output_text；
+    anthropic content[]text；codex SSE 终态 `response.completed` 的
+    `data.response`）；search 只取 `output` 字符串，为空
     时按顺序取 `results[].web_search.title/content`（**url 永不投影**）；images
     的 `output_preview` 恒为空，`image_previews` 只取 `data[].b64_json`。先抽取、
     再脱敏（`sanitizePreview`：任意 scheme://、mailto:、data:、www.、Bearer、
     sk/pk/mk/pat/rk/ak token、req/resp/msg/chatcmpl/call/fc/toolu/run/thread/
     asst/file/img/igc ID、UUID，大小写不敏感），最后按
-    `domain.ProbePreviewMaxLen`（64 KiB）UTF-8 边界截断。脱敏只作用于
+    `domain.ProbePreviewMaxLen`（64 KiB）UTF-8 边界截断，并把「真的截断了」写入
+    `domain.ProbeResult.PreviewTruncated`（置位点只有 `finalizeResult`；BPS lane 由
+    `FinalizePreview` 返回的 bool 经 service 消费）。规则引擎据此把判定降级为
+    「不可判定」——截断是我们主动丢数据，不得据此判账号失败。它**不**表示上游 body
+    溢出 2/8 MiB（那种情况 Success 恒为 false）。脱敏只作用于
     `output_preview`；`image_previews` 是经 base64+PNG/JPEG/WebP 魔数校验后重编码
     的 `data:image/<mime>;base64,...`（单张解码 ≤2 MiB、合计 ≤4 MiB、最多 4 张，
     不合格图片丢弃）。成功文本是 best-effort redacted model output，**不是
     formal secret boundary**；只返回给管理员/账号 owner，**绝不写日志**，不进入
     usage/err/rule，也不得用于错误分类。原始 JSON/SSE/envelope 绝不回显。
+14. **输出 token 上限 = `domain.ProbeDefaultOutputTokens`（32000）**：静态文本三格式
+    （chat/responses/anthropic）都请求该值；16 会让任何需要推理的问题在推理阶段就被
+    截断，健康账号因此被判失败。search 的 `max_output_tokens: 256` 是自己的 wire
+    形状，不改。codex 族**无法**设该值（SDK 白名单不含 `max_output_tokens`，非白名单
+    键被丢弃）：**codex 单次探测的输出成本只受 `ProbeTimeout` 约束**。
 12. **图片取图（静态族 edits）**：`image_url` 由 service 校验为 http(s) 或
     `data:image/<mime>;base64,...`。data URL 本地解码（坏 base64 → `probe image
     invalid`，解码 >4 MiB → `probe image exceeds 4 MiB`）；http(s) 用账号出口但

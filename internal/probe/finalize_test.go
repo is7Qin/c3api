@@ -11,11 +11,18 @@ import (
 )
 
 func TestFinalizePreview(t *testing.T) {
-	require.Empty(t, FinalizePreview(""))
-	require.Equal(t, "see [url]", FinalizePreview("see https://example.com/x"))
-	out := FinalizePreview(strings.Repeat("y", domain.ProbePreviewMaxLen+10))
+	out, truncated := FinalizePreview("")
+	require.Empty(t, out)
+	require.False(t, truncated, "空预览不可能是被截断的")
+
+	out, truncated = FinalizePreview("see https://example.com/x")
+	require.Equal(t, "see [url]", out)
+	require.False(t, truncated)
+
+	out, truncated = FinalizePreview(strings.Repeat("y", domain.ProbePreviewMaxLen+10))
 	require.LessOrEqual(t, len(out), domain.ProbePreviewMaxLen)
 	require.Equal(t, domain.ProbePreviewMaxLen, len(out))
+	require.True(t, truncated, "超过 64 KiB 必须报告截断（BPS lane 的规则降级依赖它）")
 }
 
 func TestErrorCodeDetail(t *testing.T) {

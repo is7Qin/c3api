@@ -28,8 +28,9 @@ const (
 	// 包装，同时仍为并发探测保留硬上限。
 	ProbeMaxImageResponseBytes = 8 << 20
 	// ProbeTimeout 单次探测总期限（常量，不开配置键）。只由 service 在探测入口
-	// 创建，prober 不再自行包一层。
-	ProbeTimeout = 30 * time.Second
+	// 创建，prober 不再自行包一层。32000 输出 token 的推理模型可能远超 30s；
+	// 期限的作用是给一次探测封顶，而不是衡量模型快慢。
+	ProbeTimeout = 120 * time.Second
 	// ProbeMaxConcurrency 进程内探测执行槽上限（service 准入；多实例不协调）。
 	ProbeMaxConcurrency = 4
 	// ProbeMaxWaiters 等待执行槽的请求上限：超出立即返回 probe busy，避免
@@ -59,6 +60,11 @@ const (
 	ProbePreviewMaxLen = 64 << 10
 	// ProbeMaxImagePreviews image_previews 最多张数（4）。
 	ProbeMaxImagePreviews = 4
+	// ProbeDefaultOutputTokens 探测请求的输出 token 上限。探测用于「问一个问题、
+	// 看模型答什么」：16 个 token 会让任何需要推理的问题在推理阶段就被截断，
+	// 健康账号因此被判失败。codex 族无法设该值（SDK 白名单不含
+	// max_output_tokens）——codex 单次探测的输出成本只受 ProbeTimeout 约束。
+	ProbeDefaultOutputTokens = 32000
 )
 
 // 探测 image mode（openai-images 的 wire 取值）。service 校验后写入 ProbeSpec；
@@ -185,9 +191,16 @@ type ProbeResult struct {
 	UpstreamModel  string
 	Error          string
 	Detail         string
-	// OutputPreview 仅 200 成功响应按格式抽取的文本投影（已脱敏、≤64 KiB）；
-	// 错误路径、非 200、图片格式恒为空。绝不含原始 JSON/SSE/envelope。
+	// OutputPreview 成功响应按格式抽取的文本投影（已脱敏、≤64 KiB）；错误路径与
+	// 图片格式恒为空。绝不含原始 JSON/SSE/envelope。
 	OutputPreview string
+	// PreviewTruncated 为 true 表示 OutputPreview 被 ProbePreviewMaxLen（64 KiB）
+	// 截断。规则判定据此降级为「不可判定」——截断是我们主动丢数据，不得据此
+	// 判账号失败。
+	//
+	// 它**不**表示上游响应体溢出 2/8 MiB：那种情况 Success 恒为 false，规则在
+	// 第一步就判失败（reason 为该错误文案），根本读不到本字段。
+	PreviewTruncated bool
 	// ImagePreviews 仅图片格式 200 成功响应中通过 base64+魔数校验的
 	// data:image/<mime>;base64,... 列表（最多 4 张，恒非 nil 返回给 handler）。
 	ImagePreviews []string
