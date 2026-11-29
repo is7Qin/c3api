@@ -482,7 +482,7 @@ func responsesOutputText(r gjson.Result) string {
 			if block.Get("type").String() != "output_text" {
 				return true
 			}
-			if text := block.Get("text"); text.Type == gjson.String {
+			if text := block.Get("text"); text.Type == gjson.String && text.String() != "" {
 				parts = append(parts, text.String())
 			}
 			return true
@@ -503,7 +503,7 @@ func extractAnthropicPreview(r gjson.Result) string {
 		if block.Get("type").String() != "text" {
 			return true
 		}
-		if text := block.Get("text"); text.Type == gjson.String {
+		if text := block.Get("text"); text.Type == gjson.String && text.String() != "" {
 			parts = append(parts, text.String())
 		}
 		return true
