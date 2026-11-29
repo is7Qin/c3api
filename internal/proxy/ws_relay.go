@@ -127,6 +127,8 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	// `<-upLoopDone` 之后读快照（close 建 happens-before）——与旧 businessN/
 	// roundCompleted 同款，故 billingSettled 用普通 bool（无跨 goroutine 结算者）。
 	cur := newRound(reqID, start)
+	// 图片检测门是**连接级**不变量（R5.2）：赋值一次，roll 只 reset 计数不清它。
+	cur.counts.imgOn = respImageDetectOn(sel)
 	// setErr 记录单侧退出错误（首写生效；取消副作用不记录）。dst 指针即
 	// 变量地址，单 goroutine 之外只有并发写 upErr 的可能——同语义（上游侧），
 	// 首写即可。
@@ -319,6 +321,12 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			} else if cur.completed() && isResponsesCreated(f) {
 				cur.roll(time.Now())
 			}
+			// 宿主工具/图片计数（spec 2026-11-29 §4.3）：done 帧**逐帧累加**
+			// （completed 帧的取代在 observeCompleted 内完成）。判据是顶层 type
+			// 字节相等（不调 EventName、不反序列化）。
+			if isResponsesItemDone(f) {
+				cur.counts.observeItemDone(f)
+			}
 			if cur.ttft == nil {
 				ms := time.Since(cur.StartedAt).Milliseconds()
 				cur.ttft = &ms
@@ -504,6 +512,20 @@ func isResponsesCreated(data []byte) bool {
 	return bytes.Equal(data[start+1:end-1], createdTypeBytes)
 }
 
+// isResponsesItemDone 判定一帧是否是 response.output_item.done（宿主工具计费
+// 的 done 帧判据，spec 2026-11-29 hosted-tool-call-billing R7.1）。
+//
+// 与 isResponsesCompleted/isResponsesCreated 同款：scanKeyValue 精确取顶层 type
+// 后 bytes.Equal（**不调 ev.EventName()**——data-only 帧回退解码会分配）；
+// 同样的两道守卫（ok/越界/首字节必须是引号）保证 data[start+1:end-1] 不越界。
+func isResponsesItemDone(data []byte) bool {
+	start, end, ok := scanKeyValue(data, typeKeyBytes)
+	if !ok || start >= len(data) || data[start] != '"' {
+		return false
+	}
+	return bytes.Equal(data[start+1:end-1], outputItemDoneTypeBytes)
+}
+
 // isResponsesTerminal 判定一帧是否是 Responses 终态事件（completed / failed /
 // incomplete）——「客户端已收到终态」的唯一判据（HTTP 透传车道用）。
 //
@@ -653,7 +675,7 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 	//   - ACK 后（帧已可见）：与流中止同轨的派生归因——**不得再默认 abort**。
 	var f streamFailure
 	if contAcked {
-		out = wsOutcomeForUpstreamError(base, rd.usage, rd.ttft)
+		out = wsOutcomeForUpstreamError(base, rd.usageSnapshot(), rd.ttft)
 		f = classifyStreamFailure(contFail)
 	} else {
 		out.Result = ResultFailed
@@ -664,7 +686,7 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 		// 换号既取不到 previous_response_id，也会让客户端看到两段语义。这里
 		// 无法用「零字节」判定换号权——正确判据是续接绑定本身。
 		out.Terminal = true
-		out.Usage = wsUsageFromTuple(rd.usage)
+		out.Usage = wsUsageFromTuple(rd.usageSnapshot())
 		out.Timing.TTFTMS = rd.ttft
 		f = streamFailure{
 			Status:  contFail.status,
@@ -707,7 +729,7 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 	case relayEndUpstreamClosed:
 		_ = up.Close(websocket.StatusNormalClosure, "") // 上游已发关闭帧，完成握手
 		// 先记录后关：业务帧已见，成功落盘后再向客户端发关闭帧
-		_ = p.reportWSOutcome(logCtx, wsOutcomeForSuccess(base, rd.ttft, rd.usage), sel, rd, groupID, reqModel, true, false, nil)
+		_ = p.reportWSOutcome(logCtx, wsOutcomeForSuccess(base, rd.ttft, rd.usageSnapshot()), sel, rd, groupID, reqModel, true, false, nil)
 		_ = client.Close(websocket.StatusNormalClosure, "")
 	case relayEndClientAbort:
 		_ = client.CloseNow() // 客户端已断开，免握手等待
@@ -716,7 +738,7 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 			code = wsCloseStatus(endErr)
 		}
 		// 客户端 abort：业务帧已见但不计冷却，向上游传播关闭
-		_ = p.reportWSOutcome(logCtx, wsOutcomeForClientAbort(base, rd.businessN > 0, rd.usage, rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr)
+		_ = p.reportWSOutcome(logCtx, wsOutcomeForClientAbort(base, rd.businessN > 0, rd.usageSnapshot(), rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr)
 		_ = up.Close(code, "")
 	case relayEndUpstreamError:
 		// 上游错误/心跳超时：业务帧已见但连接异常，需冷却。sent/writeFailed 都是
@@ -724,7 +746,7 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 		// 失败）；reportWSOutcome 先落盘，随后才写关闭帧，故取值不随补写漂移。
 		// 真实计数只进持久化（reportWSOutcome 的 sent 形参），不进 outcome 的
 		// 类型层编码（见 typeLayerTerminalFailure）。
-		_ = p.reportWSOutcome(logCtx, wsOutcomeForUpstreamError(base, rd.usage, rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr)
+		_ = p.reportWSOutcome(logCtx, wsOutcomeForUpstreamError(base, rd.usageSnapshot(), rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr)
 		code := wsCloseStatus(endErr)
 		// 流内错误载荷（spec-inband-error-truth §3-3）：上游**确实**是正常关闭
 		// （发完错误帧后 1000），客户端观感不得变——关闭码保持 1000，不虚构 1011。

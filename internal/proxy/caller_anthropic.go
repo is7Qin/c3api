@@ -51,6 +51,9 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
 		var it, ot, tt, cr, cc int64
+		// 宿主工具调用计数（spec 2026-11-29 R2.3）：三源按键 presence 覆盖——
+		// message_start 的 message.usage、message_delta 的顶层 usage。
+		var tools domain.ToolCallCounts
 		// TTFT 首帧语义：首个 SSE 事件（写出前 seam）记录毫秒，已提交流无帧则 nil
 		var ttft *int64
 		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
@@ -69,8 +72,16 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					if t, ok := anthropicStartUsage(ev.Data); ok {
 						it, cr, cc = t.it, t.cr, t.cc
 					}
+					// 宿主工具：message.usage.server_tool_use（两键各自 presence）
+					if u, ok := anthropicUsageInterval(ev.Data, true); ok {
+						applyServerToolUse(&tools, u)
+					}
 				case "message_delta":
 					ot = anthropicDeltaOutput(ev.Data)
+					// 宿主工具：顶层 usage.server_tool_use（累计语义：递减按最后值）
+					if u, ok := anthropicUsageInterval(ev.Data, false); ok {
+						applyServerToolUse(&tools, u)
+					}
 				}
 			},
 		})
@@ -115,7 +126,7 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				}
 			}
 			p.observeDispatchOutcome(ctx, oc, timeoutHealth(f, framesSent))
-			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, tt: it + ot, cr: cr, cc: cc}, start))
+			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, tt: it + ot, cr: cr, cc: cc, calls: 0, tools: tools}, start))
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
@@ -136,7 +147,7 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		oc.Usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, oc, health)
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc}, start)), CommitResponseStarted))
+		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: 0, tools: tools}, start)), CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 	reqModel := gjson.GetBytes(body, "model").String()
@@ -173,6 +184,11 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 	it, ot, tt, cr, cc := anthropicUsageFromResponse(data)
+	// 宿主工具计数（非流式：顶层 usage.server_tool_use，按键 presence）。
+	var tools domain.ToolCallCounts
+	if u, ok := anthropicUsageInterval(data, false); ok {
+		applyServerToolUse(&tools, u)
+	}
 	base := mergeDispatchBase(ctx, anthropicBaseOutcome(reqID, groupID, sel, reqModel, start, nil, it, ot, cr, cc))
 	out := base
 	out.Result = ResultSuccess
@@ -183,7 +199,7 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	out.Usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}
 	health := &AttemptHealthEvent{Kind: rule.KindOK}
 	p.observeDispatchOutcome(ctx, out, health)
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc}, start)), CommitResponseStarted))
+	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: 0, tools: tools}, start)), CommitResponseStarted))
 	return 200, nil, true, nil
 }
 

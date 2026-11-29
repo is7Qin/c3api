@@ -1111,6 +1111,13 @@ func (r *Repository) EnsureCodexSearchSeed(ctx context.Context) error {
 	return r.Partitions.EnsureCodexSearchSeed(ctx)
 }
 
+// EnsureToolCallPriceSeeds 幂等种子宿主工具按次价三行（web_search/file_search/
+// web_fetch）+ 读回校验（spec 2026-11-29 hosted-tool-call-billing §4.7）。
+// warnings 是给组合根的固定文案 + 键名（不 fatal）；error 只来自 DDL/读回失败。
+func (r *Repository) EnsureToolCallPriceSeeds(ctx context.Context) ([]string, error) {
+	return r.Partitions.EnsureToolCallPriceSeeds(ctx)
+}
+
 // EnsureUsageEntityStatsPartitions usage_entity_stats 预建 [trunc(now), trunc(until)] 每日
 // 分区（retention worker 防日界竞态；分区键 bucket_time，幂等；与 usage_stats
 // 共用 StatsRetentionDays 180d 同一循环 DROP+预建）。

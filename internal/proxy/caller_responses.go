@@ -88,7 +88,10 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
 		var it, ot, tt, cr, cc int64
-		var img int64 // 图像调用计数旁路，仅 completed 帧最终覆盖
+		// 宿主工具/图片计数（spec 2026-11-29 §4.3）：单一帧入口 counts.onEvent
+		// （字节谓词 + 空行门），BPS 与 rawJSON 共用同一闭包；HTTP 车道**不重置**
+		// ——done 累加、completed 定位成功才整体取代（R2.2/R5.2）。
+		counts := respStreamCounts{imgOn: respImageDetectOn(sel)}
 		// TTFT 首帧语义：首个 SSE 事件（写出前 seam）记录毫秒，已提交流无帧则保持 nil
 		var ttft *int64
 		// 异步续接（§3.1：统一写出前 seam）：首个有效响应 id 帧在写出前快照入队
@@ -106,6 +109,8 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			FailOnErrorPayload: true,
 			Mapper:             mapper,
 			OnEvent: func(ev sserelay.Event) {
+				// 宿主工具/图片计数先于一切（行为与 usage 嗅探无关）。
+				counts.onEvent(ev)
 				if !terminalSeen {
 					terminalSeen = isResponsesTerminal(ev)
 				}
@@ -119,10 +124,6 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					if t, ok := responsesCompletedUsage(ev.Data); ok {
 						it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
 					}
-					// 图像检测旁路：completed 帧恒在流末，最终计数覆盖
-					if respImageDetectOn(sel) {
-						img = respImageCountCompleted(ev.Data)
-					}
 				}
 				// 续接入队（W1）：Codex 凭据在函数入口已分流，此处只有 API key
 				// 账号；Codex 不绑定续接。
@@ -135,6 +136,10 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			},
 		})
 		resp.Body.Close()
+		// 计数快照（单帧累计已完成）：img = 图片张数（AttemptUsage 口径不变，
+		// R6.2），tools = 宿主工具拆分（只进 UsageLog，不进 AttemptUsage）。
+		img := counts.imageCount()
+		tools := counts.toolCounts()
 		// 上游在终态之后尾块读错/多垃圾（§3.3）：客户端已经拿到终态 ⇒ 不翻失败、
 		// 不追加第二条终态，按成功收口（err 清空走下方成功出口；写失败是客户端侧
 		// 事实，仍走失败出口）。
@@ -184,7 +189,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				}
 			}
 			p.observeDispatchOutcome(ctx, oc, timeoutHealth(f, framesSent))
-			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img}, start))
+			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start))
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
@@ -199,7 +204,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		oc.BusinessFrameSent = true
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, oc, health)
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img}, start)), CommitResponseStarted))
+		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 	reqModel := gjson.GetBytes(body, "model").String()
@@ -240,10 +245,9 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		data = rewriteResponseModelJSON(data, m)
 	}
 	it, ot, tt, cr, cc := responsesUsageFromResponse(data)
-	var img int64 // 图像调用计数旁路
-	if respImageDetectOn(sel) {
-		img = respImageCountBody(data)
-	}
+	// 宿主工具/图片计数（非流式：output 顶层直定位，同一 imgOn 门）。
+	oc := respOutputCountsBody(data, respImageDetectOn(sel))
+	img, tools := oc.Img, oc.toolCounts()
 	base := mergeDispatchBase(ctx, responsesBaseOutcome(reqID, groupID, sel, string(reqModel), start, nil, it, ot, tt, cr, cc, img))
 	// ACK-before-visible：响应 id 在 Redis 绑定确认前不得写出（store 未装配
 	// 零开销）。W2：Codex 凭据在函数入口已分流，Codex 不绑定续接。绑定失败/冲突 → fail-closed：响应弃置，客户端只见归一错误。
@@ -260,7 +264,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				out.Terminal = true
 				p.observeDispatchOutcome(ctx, out, nil)
 				writeErr(w, ferr)
-				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img}, start)), out.Commit))
+				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), out.Commit))
 				return ferr.status, nil, true, nil
 			}
 		}
@@ -276,7 +280,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	out.BusinessFrameSent = true
 	health := &AttemptHealthEvent{Kind: rule.KindOK}
 	p.observeDispatchOutcome(ctx, out, health)
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img}, start)), CommitResponseStarted))
+	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
 	return 200, nil, true, nil
 }
 

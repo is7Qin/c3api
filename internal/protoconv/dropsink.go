@@ -86,6 +86,34 @@ func noteRespDrop(dir domain.ProtocolConvert, field string) {
 	noteDropAt(DropEvent{Dir: dir, Face: DropFaceResp, Field: field})
 }
 
+// toolItemDropFields 宿主（hosted）工具 item 类型 → 归因字段名
+// （spec 2026-11-29 hosted-tool-call-billing §4.8）。**只登记三类**：这三类是
+// 网关按次计费的对象，客户端协议（chat/mess）没有承载它们的形状 ⇒ 转换必然
+// 丢掉一个已经产生费用的 item，运营必须能看见。其余 item 类型
+// （message/function_call/reasoning…）保持既有 no-op，不产生归因噪声。
+//
+// 用可比较的事件值（常量字符串）而不是拼接——转换是逐块热路径。
+var toolItemDropFields = map[string]string{
+	"web_search_call":       "tool_item_web_search_call",
+	"file_search_call":      "tool_item_file_search_call",
+	"image_generation_call": "tool_item_image_generation_call",
+}
+
+// noteToolItemDrop 三类宿主工具 item 无载体时的响应面归因。返回是否命中。
+//
+// dir 必须由调用方传**转换器实际的 domain.ProtocolConvert 值**（`m.dir` 或
+// 调用点常量）——禁止按函数名推导：`ProtocolConvert` 的方向命名是
+// **客户端协议 → 上游协议**（`respToChatResponse` 属 `chat_to_resp`），与转换
+// 函数的数据流命名相反（internal/protoconv/AGENTS.md「方向命名双轨」）。
+func noteToolItemDrop(dir domain.ProtocolConvert, itemType string) bool {
+	f, ok := toolItemDropFields[itemType]
+	if !ok {
+		return false
+	}
+	noteRespDrop(dir, f)
+	return true
+}
+
 // noteDropAt 记一次丢弃。热路径调用：命中已有键时只做一次 map 读 + 原子加
 // （**零分配**——所以先 Load 再 LoadOrStore：写成 LoadOrStore(k, new(...)) 会让
 // 每次调用都多分配一个立刻被丢弃的计数器，基准门禁按 allocs/op 卡死）。

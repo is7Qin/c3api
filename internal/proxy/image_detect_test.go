@@ -69,23 +69,29 @@ func TestRespImageCount(t *testing.T) {
 	completed := func(output string) []byte {
 		return []byte(`{"type":"response.completed","response":{"id":"rsp_1","status":"completed","model":"m","output":` + output + `}}`)
 	}
+	// spec 2026-11-29 §4.2 迁移：计数入口从 respImageCountCompleted/Body 改为
+	// respOutputCountsCompleted/Body（.Img 分量），图片门走 **imgOn 形参**
+	// （respImageDetectOn = !StripImageTools）。断言口径不变。
+	countCompleted := func(output string) int64 {
+		return respOutputCountsCompleted(completed(output), true).Img
+	}
 
 	t.Run("type+result 非空计数（status 不参与）", func(t *testing.T) {
 		// 2 个 image_generation_call（status=generating 终态照常计数）+ function_call
 		// 的 result 不误计 → 2
-		require.Equal(t, int64(2), respImageCountCompleted(completed(respImagesOutput)))
+		require.Equal(t, int64(2), countCompleted(respImagesOutput))
 	})
 
 	t.Run("id 去重：同 id 重复只计 1", func(t *testing.T) {
 		out := `[{"type":"image_generation_call","id":"igc_1","status":"completed","result":"aaa"},
 		         {"type":"image_generation_call","id":"igc_1","status":"completed","result":"bbb"}]`
-		require.Equal(t, int64(1), respImageCountCompleted(completed(out)))
+		require.Equal(t, int64(1), countCompleted(out))
 	})
 
 	t.Run("id 缺失：按出现顺序全数计入", func(t *testing.T) {
 		out := `[{"type":"image_generation_call","status":"generating","result":"aaa"},
 		         {"type":"image_generation_call","status":"generating","result":"bbb"}]`
-		require.Equal(t, int64(2), respImageCountCompleted(completed(out)))
+		require.Equal(t, int64(2), countCompleted(out))
 	})
 
 	t.Run("result 缺失/null/空串/空数组 → 不计", func(t *testing.T) {
@@ -102,30 +108,35 @@ func TestRespImageCount(t *testing.T) {
 		}
 		for name, tc := range cases {
 			t.Run(name, func(t *testing.T) {
-				require.Equal(t, tc.want, respImageCountCompleted(completed(tc.out)))
+				require.Equal(t, tc.want, countCompleted(tc.out))
 			})
 		}
 	})
 
 	t.Run("result 数组形态（image_url 对象数组）→ 计数", func(t *testing.T) {
 		out := `[{"type":"image_generation_call","id":"a","status":"completed","result":[{"type":"image","image_url":"https://x/y.png"}]}]`
-		require.Equal(t, int64(1), respImageCountCompleted(completed(out)))
+		require.Equal(t, int64(1), countCompleted(out))
 	})
 
 	t.Run("无 image item / 无 output → 0", func(t *testing.T) {
-		require.Zero(t, respImageCountCompleted(completed(`[]`)))
-		require.Zero(t, respImageCountCompleted(completed(`[{"type":"function_call","id":"f","name":"web_search","arguments":"{}","result":"x"}]`)))
-		require.Zero(t, respImageCountCompleted([]byte(`{"type":"response.completed","response":{"id":"r"}}`)))
-		require.Zero(t, respImageCountCompleted([]byte(`{"type":"response.output_text.delta","delta":"hi"}`)))
+		require.Zero(t, countCompleted(`[]`))
+		require.Zero(t, countCompleted(`[{"type":"function_call","id":"f","name":"web_search","arguments":"{}","result":"x"}]`))
+		require.Zero(t, countCompleted(`{"type":"response.completed","response":{"id":"r"}}`))
+		require.Zero(t, countCompleted(`{"type":"response.output_text.delta","delta":"hi"}`))
 		// 形态错配（信封路径缺失）：completed 入口对裸响应体 → 0（调用方按形态直选）
-		require.Zero(t, respImageCountCompleted([]byte(`{"id":"rsp_1","output":[]}`)))
+		require.Zero(t, countCompleted(`{"id":"rsp_1","output":[]}`))
 	})
 
 	t.Run("非流式响应体（无 response 信封，output 顶层）", func(t *testing.T) {
 		raw := `{"id":"rsp_1","object":"response","status":"completed","model":"m","output":` + respImagesOutput + `}`
-		require.Equal(t, int64(2), respImageCountBody([]byte(raw)))
+		require.Equal(t, int64(2), respOutputCountsBody([]byte(raw), true).Img)
 		// 形态错配：body 入口对 completed 帧 → 0
-		require.Zero(t, respImageCountBody(completed(respImagesOutput)))
+		require.Zero(t, respOutputCountsBody(completed(respImagesOutput), true).Img)
+	})
+
+	t.Run("imgOn=false：图片门关闭 → 0（工具计数不受影响另行断言）", func(t *testing.T) {
+		require.Zero(t, respOutputCountsCompleted(completed(respImagesOutput), false).Img)
+		require.Zero(t, respOutputCountsBody([]byte(`{"output":`+respImagesOutput+`}`), false).Img)
 	})
 }
 
@@ -135,8 +146,9 @@ func TestRespImageDetectOn(t *testing.T) {
 	sel := func(typ credential.Type, strip bool) *api.Selection {
 		return &api.Selection{CredentialType: typ, StripImageTools: strip}
 	}
-	// api_key 永不检测（strip 开/关均关）
-	require.False(t, respImageDetectOn(sel(credential.TypeAPIKey, false)))
+	// spec 2026-11-29 R5.1：唯一门 = StripImageTools——BASE 的凭据 switch 已删，
+	// api_key 同样检测（**1 条翻转**：原先 api_key 恒 false）。
+	require.True(t, respImageDetectOn(sel(credential.TypeAPIKey, false)))
 	require.False(t, respImageDetectOn(sel(credential.TypeAPIKey, true)))
 	// responses-special / codex-oauth / codex-pat：strip 关 = 检测；开 = 不检测
 	require.True(t, respImageDetectOn(sel(credential.TypeResponsesSpecial, false)))
@@ -147,38 +159,8 @@ func TestRespImageDetectOn(t *testing.T) {
 	require.False(t, respImageDetectOn(sel(credential.TypeCodexPAT, true)))
 }
 
-// TestRespImageCountZeroAlloc 热路径零分配断言（评审修复钉住）：
-// 检测开启时每 completed 帧 AllocsPerRun==0——含图帧、无图帧、空数组帧、
-// output 缺失帧四形态全覆盖（gjson GetBytes 数组值物化 Raw 的 1 alloc 已随
-// 字节扫描重写消除；断言回归即失败）。
-func TestRespImageCountZeroAlloc(t *testing.T) {
-	completed := func(output string) []byte {
-		return []byte(`{"type":"response.completed","response":{"id":"rsp_1","status":"completed","model":"m","output":` + output + `}}`)
-	}
-	withImg := completed(respImagesOutput)
-	noImg := completed(`[{"type":"function_call","id":"fc_1","name":"web_search","arguments":"{}","result":"x"},{"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]`)
-	empty := completed(`[]`)
-	miss := []byte(`{"type":"response.completed","response":{"id":"r"}}`)
-	raw := []byte(`{"id":"rsp_1","object":"response","status":"completed","model":"m","output":` + respImagesOutput + `}`)
-
-	checks := []struct {
-		name string
-		f    func() int64
-	}{
-		{"含图帧（completed 信封）", func() int64 { return respImageCountCompleted(withImg) }},
-		{"无图帧", func() int64 { return respImageCountCompleted(noImg) }},
-		{"空数组帧", func() int64 { return respImageCountCompleted(empty) }},
-		{"output 缺失帧", func() int64 { return respImageCountCompleted(miss) }},
-		{"非流式响应体", func() int64 { return respImageCountBody(raw) }},
-	}
-	for _, tc := range checks {
-		t.Run(tc.name, func(t *testing.T) {
-			if allocs := testing.AllocsPerRun(200, func() { tc.f() }); allocs != 0 {
-				t.Errorf("AllocsPerRun = %v，要求 0（热路径零分配红线）", allocs)
-			}
-		})
-	}
-}
+// TestRespImageCountZeroAlloc 已并入 spec 2026-11-29 §6.1 #9
+// （TestOutputCountsZeroAllocs，四入口 × 命中/未命中；零分配红线不变）。
 
 // --- e2e：resp 非流式（SDK 路径）检测 + 计费 ---
 
@@ -236,9 +218,9 @@ func runRespDetectRequest(t *testing.T, srv *httptest.Server) *httptest.Response
 }
 
 // TestProxyResponsesImageDetectNonStream 非流式 resp 检测 + ImageCost 计费落账
-// 全矩阵：有价聚合 / 缺图价 no_price / per-image nil → 0 / api_key 永不
-// 检测 / strip 开不检测。断言以 usage_logs（captureLogStore）为准——检测计数
-// 经 buildLog → applyBilling 落既有 Cost 通道。
+// 全矩阵：有价聚合 / 缺图价 no_price / per-image nil → 0 / **api_key 同样检测**
+// （spec 2026-11-29 R5.1 翻转）/ strip 开不检测。断言以 usage_logs
+// （captureLogStore）为准——检测计数经 buildLog → applyBilling 落既有 Cost 通道。
 func TestProxyResponsesImageDetectNonStream(t *testing.T) {
 	i64p := func(v int64) *int64 { return &v }
 	up := fakeResponsesImages(t, respImagesOutput)
@@ -261,7 +243,7 @@ func TestProxyResponsesImageDetectNonStream(t *testing.T) {
 		{"有价：ImageCost 聚合（2 张 × 5400 + chat 130）", credential.TypeResponsesSpecial, false, withPerImage, 2, 10930, i64p(5400), ""},
 		{"缺图价：no_price 整单不计费", credential.TypeResponsesSpecial, false, nil, 2, 0, nil, "no_price"},
 		{"per-image nil → 图分量 0（chat 照常）", credential.TypeResponsesSpecial, false, tokenOnly, 2, 130, nil, ""},
-		{"api_key 永不检测", credential.TypeAPIKey, false, withPerImage, 0, 130, nil, ""},
+		{"api_key 同样检测（R5.1 翻转）", credential.TypeAPIKey, false, withPerImage, 2, 10930, i64p(5400), ""},
 		{"strip 开 → 不检测", credential.TypeResponsesSpecial, true, withPerImage, 0, 130, nil, ""},
 	}
 	for _, tt := range tests {
@@ -366,7 +348,7 @@ func TestProxyResponsesImageDetectStream(t *testing.T) {
 		wantCost  int64
 	}{
 		{"responses-special 检测计费", credential.TypeResponsesSpecial, 2, 10930},
-		{"api_key 永不检测", credential.TypeAPIKey, 0, 130},
+		{"api_key 同样检测（R5.1 翻转）", credential.TypeAPIKey, 2, 10930},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			store := &captureLogStore{}
@@ -441,7 +423,7 @@ func fakeResponsesWSImages(t *testing.T, output string) *httptest.Server {
 }
 
 // TestResponsesWSImageDetect resp-ws 检测 + 计费：completed 帧图片 item 计数
-// （relay sniff 旁路）→ ImageCost 落账；api_key 永不检测对照。
+// （relay sniff 旁路）→ ImageCost 落账；**api_key 同样检测**（R5.1 翻转）。
 func TestResponsesWSImageDetect(t *testing.T) {
 	up := fakeResponsesWSImages(t, respImagesOutput)
 	defer up.Close()
@@ -453,7 +435,7 @@ func TestResponsesWSImageDetect(t *testing.T) {
 		wantCost  int64
 	}{
 		{"responses-special 检测计费", credential.TypeResponsesSpecial, 2, 10930},
-		{"api_key 永不检测", credential.TypeAPIKey, 0, 130},
+		{"api_key 同样检测（R5.1 翻转）", credential.TypeAPIKey, 2, 10930},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			store := &captureLogStore{}
@@ -490,10 +472,11 @@ func TestResponsesWSImageDetect(t *testing.T) {
 	}
 }
 
-// codex 类型恒 0 计数分层标注（实证：chatgpt.com 上游图片生成 = 客户端
-// 本地执行——响应无图片 item → 检测计数 0；旁路无效但无害）。 起 codex 类
-// 型走 SDK Dial 路径（credentialFor + 静态 provider 方法已随
-// codexKeyProvider 移除——快照派生 cred 直供适配层）。
+// codex 类型图片检测（spec 2026-11-29 R5.1 之后门 = !StripImageTools，codex 类型
+// 同样检测）：实证 chatgpt.com 上游图片生成 = 客户端本地执行 → 响应**没有**图片
+// item ⇒ 计数 0 是"上游没给"而不是"门关了"。起 codex 类型走 SDK Dial 路径
+// （credentialFor + 静态 provider 方法已随 codexKeyProvider 移除——快照派生 cred
+// 直供适配层）。
 func TestResponsesWSCodexTypeZeroCount(t *testing.T) {
 	// SDK 路径 mock 上游（Accept-only）：fakeResponsesWSImages 校验
 	// "Bearer sk-upstream"（aiclient 形态）——SDK Dial 注入的是账号 PAT，需

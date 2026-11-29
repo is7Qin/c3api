@@ -4612,12 +4612,12 @@ export interface components {
             PriceCacheCreationMillis?: number | null;
             /**
              * Format: int64
-             * @description 按次调用计数（图片生成 = 张数、search = 1；不入 TotalTokens）；0 = 无按次分量
+             * @description 按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量
              */
             CallCount?: number;
             /**
              * Format: int64
-             * @description 按单元价快照（毫分/单元——search 每次 / 图片每张；per-call 计费不走 /1e6 除法）；null = 无按单元分量
+             * @description 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
              */
             PricePerCallMillis?: number | null;
             /**
@@ -4703,12 +4703,12 @@ export interface components {
             PriceCacheCreationMillis?: number | null;
             /**
              * Format: int64
-             * @description 按次调用计数（图片生成 = 张数、search = 1；不入 TotalTokens）；0 = 无按次分量
+             * @description 按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量
              */
             CallCount?: number;
             /**
              * Format: int64
-             * @description 按单元价快照（毫分/单元——search 每次 / 图片每张；per-call 计费不走 /1e6 除法）；null = 无按单元分量
+             * @description 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
              */
             PricePerCallMillis?: number | null;
             /**
@@ -5368,7 +5368,7 @@ export interface components {
             cache_read_tokens: number;
             /**
              * Format: int64
-             * @description 按次调用（图片生成 = 张数、search = 1；usage_logs call_count 离线聚合 sum）
+             * @description 按次调用（图片张数 + 宿主工具调用次数、search = 1；usage_logs call_count 离线聚合 sum）
              */
             call_count: number;
             /**
@@ -5421,7 +5421,7 @@ export interface components {
             tokens: number;
             /**
              * Format: int64
-             * @description 按次调用（图片生成 = 张数、search = 1）
+             * @description 按次调用（图片张数 + 宿主工具调用次数、search = 1）
              */
             call_count: number;
             /**

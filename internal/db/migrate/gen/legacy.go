@@ -54,6 +54,12 @@ type LegacyArtifacts struct {
 //	EnsureRoutingPartitions                        // 分区 bootstrap（wiring_infra.go:132-146）
 //	EnsurePriceVariantsEffectCheck                  // price_variants 效果字段约束（DO $$）
 //	EnsureCodexSearchSeed                           // codex-search 种子行（数据，不影响结构）
+//	EnsureToolCallPriceSeeds                        // 宿主工具按次价三行（数据，不影响结构）
+//
+// 注：`EnsureToolCallPriceSeeds` **刻意不登记**为下方 steps 的一步——本生成器
+// 已过期（见下），夹具冻结于 P0 之前；它返回 ([]string, error)，登记也需要
+// 闭包两返回值写法。工具种子行是数据，不影响结构指纹（spec 2026-11-29
+// hosted-tool-call-billing R8）。
 //
 // 这就是 cmd/server/wiring_infra.go:119-152 的那一串。它只在 M0b 拆掉老路径之前
 // 可生成——之后这个函数会编译失败（老方法不存在），**这正是它的过期标记**。

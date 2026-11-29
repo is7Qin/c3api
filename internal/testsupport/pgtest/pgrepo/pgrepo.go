@@ -68,8 +68,9 @@ func openRepo(ctx context.Context, dsn string) (*repository.Repository, func(), 
 //     not be on any test path either);
 //  2. the partition single entry, which refuses to create parent tables: a
 //     template whose parents are missing means the migrations did not run;
-//  3. the price-variant effect CHECK and the codex-search seed — still startup
-//     bootstrap (spec §3 defers them to a later batch).
+//  3. the price-variant effect CHECK, the codex-search seed and the three hosted
+//     tool-call price seeds — still startup bootstrap (spec §3 defers them to a
+//     later batch; spec 2026-11-29 hosted-tool-call-billing R8).
 //
 // It owns and closes its connection before returning.
 func migrateTemplate(ctx context.Context, dsn string) error {
@@ -92,7 +93,16 @@ func migrateTemplate(ctx context.Context, dsn string) error {
 	if err := repo.EnsurePriceVariantsEffectCheck(ctx); err != nil {
 		return err
 	}
-	return repo.EnsureCodexSearchSeed(ctx)
+	if err := repo.EnsureCodexSearchSeed(ctx); err != nil {
+		return err
+	}
+	// 宿主工具按次价三行（spec 2026-11-29 hosted-tool-call-billing R8）：模板库
+	// 预置 ⇒ 所有 PG 测试库初始价表多 3 行。warnings 直接弃置——模板只想建
+	// 「结构 + 种子」，读写回校验的告警归生产组合根。
+	if _, err := repo.EnsureToolCallPriceSeeds(ctx); err != nil {
+		return err
+	}
+	return nil
 }
 
 // ensureCloneDaily tops up a clone's day partitions for "now". A template built
