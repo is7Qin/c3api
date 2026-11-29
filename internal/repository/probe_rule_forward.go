@@ -64,7 +64,7 @@ func (r *Repository) SaveState(ctx context.Context, state domain.ProbeRuleState)
 }
 
 // AdvanceDueBulk 见 ProbeRuleStateRepo.AdvanceDueBulk。
-func (r *Repository) AdvanceDueBulk(ctx context.Context, rows []AdvanceDue) error {
+func (r *Repository) AdvanceDueBulk(ctx context.Context, rows []AdvanceDue) (int64, error) {
 	return r.ProbeRuleStates.AdvanceDueBulk(ctx, rows)
 }
 

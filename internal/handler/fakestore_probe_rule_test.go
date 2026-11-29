@@ -21,18 +21,37 @@ import (
 )
 
 // ListProbeRules 见 service.ProbeRuleStore。
-func (f *fakeStore) ListProbeRules(context.Context) ([]domain.ProbeRule, error) {
+//
+// **必须镜像真实 repo 的 owner 谓词**（probe_rule_repo.go 的 ListProbeRules：
+// `WHERE owner_uid = $1`，管理面不拼）。替身若一律返回全量，供应商面作用域的
+// handler 用例就恒绿——它测不到任何东西，而真实仓库里忘了拼谓词就是跨租户泄露。
+// 这条替换成一个恒返回全量的实现会让 TestProbeRuleSupplierScopeSeesOnlyOwnRules 红。
+func (f *fakeStore) ListProbeRules(ctx context.Context) ([]domain.ProbeRule, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]domain.ProbeRule(nil), f.probeRules...), nil
+	scope := domain.AccountScopeFrom(ctx)
+	out := make([]domain.ProbeRule, 0, len(f.probeRules))
+	for _, rule := range f.probeRules {
+		if scope.Set && rule.OwnerUID != scope.OwnerUID {
+			continue
+		}
+		out = append(out, rule)
+	}
+	return out, nil
 }
 
 // GetProbeRule 见 service.ProbeRuleStore。
-func (f *fakeStore) GetProbeRule(_ context.Context, id int64) (domain.ProbeRule, error) {
+//
+// 与 ListProbeRules 同一立场：越域与缺失都是 repository.ErrNotFound（真实 repo
+// 就是「你看不到这条规则」，两者不该可区分——那是存在性泄漏面）。
+func (f *fakeStore) GetProbeRule(ctx context.Context, id int64) (domain.ProbeRule, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rule, ok := f.probeRulesByID[id]
 	if !ok {
+		return domain.ProbeRule{}, repository.ErrNotFound
+	}
+	if scope := domain.AccountScopeFrom(ctx); scope.Set && rule.OwnerUID != scope.OwnerUID {
 		return domain.ProbeRule{}, repository.ErrNotFound
 	}
 	return rule, nil
@@ -98,17 +117,23 @@ func (f *fakeStore) SaveState(_ context.Context, s domain.ProbeRuleState) error 
 }
 
 // AdvanceDueBulk 见 service.ProbeRuleStore。
-func (f *fakeStore) AdvanceDueBulk(_ context.Context, rows []repository.AdvanceDue) error {
+func (f *fakeStore) AdvanceDueBulk(_ context.Context, rows []repository.AdvanceDue) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.probeRuleAdvanced = append(f.probeRuleAdvanced, rows)
-	return nil
+	return int64(len(rows)), nil
 }
 
 // ListProbeRuleStates 见 service.ProbeRuleStore。
-func (f *fakeStore) ListProbeRuleStates(context.Context, repository.ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error) {
+//
+// 记录最近一次收到的 query（**追加**而不是只留最后一次：同一用例会连打「缺席 /
+// 非法 / 合法」多次，只看最后一次就分不清哪一次丢了态）。这是 handler 层
+// 「query 参数到底有没有传到 service」的唯一断言面——不记录的话，「rule_id 被
+// 丢掉了」与「筛选恰好没命中任何行」在响应上完全一样。
+func (f *fakeStore) ListProbeRuleStates(_ context.Context, q repository.ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.probeRuleStateQueries = append(f.probeRuleStateQueries, q)
 	return append([]domain.ProbeRuleState(nil), f.probeRuleStates...), int64(len(f.probeRuleStates)), nil
 }
 

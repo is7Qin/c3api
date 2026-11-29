@@ -309,20 +309,32 @@ type AdvanceDue struct {
 //
 // **一个 tick 一次批量写，不是 N 次。** 上限是该 tick 被跳过的账号数；
 // 超过 maxAdvanceDueBulkRows 时按该值分片（每片仍是一条语句，不是逐行）。
-func (r *ProbeRuleStateRepo) AdvanceDueBulk(ctx context.Context, rows []AdvanceDue) error {
+//
+// 返回**命中行数**（各分片之和）。这不是入参行数：fencing 谓词会把「revision 已经
+// 变了」的行挡掉，那是正确行为，但「一整批 0 命中」与「一整批全命中」在调度面上是
+// 两件不同的事——前者说明状态行的 revision 已全部过期，后者说明饥饿环解药生效。
+// 丢掉这个数字，这两种情况在测试里都无法区分，只剩下「next_due_at 变了没」这一条
+// 间接证据。
+//
+// 调用方（worker）**不看**返回值：命中 0 行与写入失败对它的后果相同（下一 tick
+// 重新入选，都是「没有假装探过」），所以它不是控制流。能被断言才是它存在的理由。
+func (r *ProbeRuleStateRepo) AdvanceDueBulk(ctx context.Context, rows []AdvanceDue) (int64, error) {
 	if len(rows) == 0 {
-		return nil
+		return 0, nil
 	}
+	var affected int64
 	for start := 0; start < len(rows); start += maxAdvanceDueBulkRows {
 		end := min(start+maxAdvanceDueBulkRows, len(rows))
-		if err := r.advanceDueChunk(ctx, rows[start:end]); err != nil {
-			return err
+		n, err := r.advanceDueChunk(ctx, rows[start:end])
+		affected += n
+		if err != nil {
+			return affected, err
 		}
 	}
-	return nil
+	return affected, nil
 }
 
-// advanceDueChunk 打包六数组并执行一条 unnest UPDATE。
+// advanceDueChunk 打包六数组并执行一条 unnest UPDATE，返回影响行数。
 //
 // **六数组长度相等是结构保证，不需要运行期断言**：六个切片都由同一个 n 分配、
 // 由同一个 rows 循环逐下标填充，长度恒等于 len(rows)。曾经这里有一条
@@ -332,7 +344,7 @@ func (r *ProbeRuleStateRepo) AdvanceDueBulk(ctx context.Context, rows []AdvanceD
 //
 // 为什么不能改成「按需构造某个数组」：unnest 多 SRF 的位置配对依赖 PG 版本，
 // 长度不一致时行为未定义。要加分量，必须同时加 make 与赋值，别做成稀疏构造。
-func (r *ProbeRuleStateRepo) advanceDueChunk(ctx context.Context, rows []AdvanceDue) error {
+func (r *ProbeRuleStateRepo) advanceDueChunk(ctx context.Context, rows []AdvanceDue) (int64, error) {
 	n := len(rows)
 	ruleIDs := make([]int64, n)
 	accountIDs := make([]int64, n)
@@ -348,9 +360,8 @@ func (r *ProbeRuleStateRepo) advanceDueChunk(ctx context.Context, rows []Advance
 		nextDues[i] = row.NextDue
 		observeds[i] = row.Observed
 	}
-	_, err := r.execAffected(ctx, advanceDueBulkSQL,
+	return r.execAffected(ctx, advanceDueBulkSQL,
 		[]any{ruleIDs, accountIDs, ruleRevisions, identityRevisions, nextDues, observeds})
-	return err
 }
 
 // SaveState 覆盖写一个状态格（真跑过的才写，数量 ≤ 批大小/tick）。

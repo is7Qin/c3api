@@ -195,7 +195,8 @@ func TestProbeRuleAdvanceDueBulkPerRowIdentityRevision(t *testing.T) {
 			NextDue:          newDue, Observed: now,
 		})
 	}
-	require.NoError(t, repos.ProbeRuleStates.AdvanceDueBulk(ctx, rows))
+	_, err := repos.ProbeRuleStates.AdvanceDueBulk(ctx, rows)
+	require.NoError(t, err)
 
 	// 三行都必须被推进——单值过滤只会命中其中一行。
 	for _, id := range ids {
@@ -211,11 +212,12 @@ func TestProbeRuleAdvanceDueBulkPerRowIdentityRevision(t *testing.T) {
 		Outcome: domain.ProbeOutcomePass, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
 	}))
 	secondDue := now.Add(9 * time.Minute)
-	require.NoError(t, repos.ProbeRuleStates.AdvanceDueBulk(ctx, []repository.AdvanceDue{{
+	_, err = repos.ProbeRuleStates.AdvanceDueBulk(ctx, []repository.AdvanceDue{{
 		RuleID: rule.ID, AccountID: ids[1],
 		RuleRevision: rule.Revision, IdentityRevision: 1, // 与状态行的 99 不符
 		NextDue: secondDue, Observed: now,
-	}}))
+	}})
+	require.NoError(t, err)
 	got := loadState(t, repos, rule.ID, ids[1])
 	require.WithinDuration(t, oldDue, got.NextDueAt, time.Second,
 		"identity_revision 不匹配 ⇒ **不得**推进（逐行谓词生效）")
@@ -223,6 +225,144 @@ func TestProbeRuleAdvanceDueBulkPerRowIdentityRevision(t *testing.T) {
 	// 而匹配的那两行照常推进。
 	for _, id := range []int64{ids[0], ids[2]} {
 		require.WithinDuration(t, newDue, loadState(t, repos, rule.ID, id).NextDueAt, time.Second)
+	}
+}
+
+// TestProbeRuleAdvanceDueBulkPerRowRevisionReallyDiffers 是 **B2 的判别力锚点**
+// （momus I5）：同一批里各行的 identity_revision **互不相同**。
+//
+// 为什么上面那条用例不够（已实测，不是推测）：它的三行 IdentityRevision 全是 1，
+// 于是「逐行比较 v.identity_revision」与任何「先聚合成一个标量再比较」的形态
+// （max / min / 首元素）在**输入上同值** ⇒ 输出逐位相同。实测把
+// `s.identity_revision = v.identity_revision` 换成
+// `s.identity_revision = (SELECT max(x) FROM unnest($4::bigint[]) x)` 后，
+// 现有两条 AdvanceDueBulk 用例仍然全绿（报告「变异 D」）。
+//
+// momus 说的机制（「标量形态会先被参数个数检查挡住」）**不成立**：把数组本身当
+// 标量用（`= $4::bigint[]`）确实会撞 SQLSTATE 42883，但 `(SELECT max(...))` 是
+// 类型正确的标量，编译得过、也跑得起来，只是把逐行谓词悄悄退化成「整批共用一个
+// revision」。
+//
+// 判别形状：三行 revision 互不相同（11/22/33），每条批只传**其中一行**的值。
+//
+//	逐行实现    ⇒ 恰好命中该行
+//	标量实现    ⇒ 若标量取自别的行则命中 0 行；若聚合则可能命中错的那一行
+//
+// 因此断言必须同时钉住「该行被推进」与「另外两行没被推进」。只断言前者会被
+// 「整批都推」的实现蒙对（identity_revision 全等时），只断言后者会被「什么都不推」
+// 的实现蒙对。
+func TestProbeRuleAdvanceDueBulkPerRowRevisionReallyDiffers(t *testing.T) {
+	repos := newPGRepos(t)
+	tpl := seedPGTemplate(t, repos)
+	ctx := context.Background()
+	now := time.Now()
+
+	var ids []int64
+	for _, name := range []string{"dist-a", "dist-b", "dist-c"} {
+		a := seedPGAccount(t, repos, tpl.ID, name)
+		ids = append(ids, a.ID)
+	}
+	rule := seedProbeRule(t, repos, "r-dist", nil)
+
+	// 三行状态格 revision 互不相同（11/22/33），都已到期。
+	oldDue := now.Add(-time.Minute)
+	for i, id := range ids {
+		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
+			RuleID: rule.ID, AccountID: id,
+			IdentityRevision: int64((i + 1) * 11), RuleRevision: rule.Revision,
+			Outcome: domain.ProbeOutcomePass, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
+		}))
+	}
+
+	// 整批三行，每行传**自己**的 revision，且 next_due 各不相同——「推进了哪一行」
+	// 因此能从值本身读出来。
+	newDue := [3]time.Time{now.Add(5 * time.Minute), now.Add(6 * time.Minute), now.Add(7 * time.Minute)}
+	rows := make([]repository.AdvanceDue, 0, 3)
+	for i, id := range ids {
+		rows = append(rows, repository.AdvanceDue{
+			RuleID: rule.ID, AccountID: id, RuleRevision: rule.Revision,
+			IdentityRevision: int64((i + 1) * 11),
+			NextDue:          newDue[i], Observed: now,
+		})
+	}
+	affected, err := repos.ProbeRuleStates.AdvanceDueBulk(ctx, rows)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), affected, "三行各用自己的 revision 命中 ⇒ 影响行数恰为 3")
+	for i, id := range ids {
+		require.WithinDuration(t, newDue[i], loadState(t, repos, rule.ID, id).NextDueAt, time.Second,
+			"revision 各不相同的三行，每行都必须用自己的值命中（account %d）", id)
+	}
+
+	// 只给中间那行发一条批（传它自己的 22）：只有它被推进。
+	onlyDue := now.Add(9 * time.Minute)
+	affected, err = repos.ProbeRuleStates.AdvanceDueBulk(ctx, []repository.AdvanceDue{{
+		RuleID: rule.ID, AccountID: ids[1], RuleRevision: rule.Revision,
+		IdentityRevision: 22,
+		NextDue:          onlyDue, Observed: now,
+	}})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), affected, "只有 acc2 的状态行是 22 ⇒ 影响行数恰为 1（不是 3）")
+	require.WithinDuration(t, onlyDue, loadState(t, repos, rule.ID, ids[1]).NextDueAt, time.Second,
+		"传入 22 与 acc2 的状态行相同 ⇒ 必须命中")
+	for _, i := range []int{0, 2} {
+		require.WithinDuration(t, newDue[i], loadState(t, repos, rule.ID, ids[i]).NextDueAt, time.Second,
+			"account %d 的状态行 revision 不是 22 ⇒ **不得**被这条批命中", ids[i])
+	}
+
+	// 反向：传一个**任何行都没有**的 revision ⇒ 命中 0 行。这是标量聚合实现最可能
+	// 蒙对的地方（max 取到 33、min 取到 11），必须有一条「谁都不匹配」钉住它。
+	affected, err = repos.ProbeRuleStates.AdvanceDueBulk(ctx, []repository.AdvanceDue{{
+		RuleID: rule.ID, AccountID: ids[0], RuleRevision: rule.Revision,
+		IdentityRevision: 99,
+		NextDue:          now.Add(30 * time.Minute), Observed: now,
+	}})
+	require.NoError(t, err)
+	require.Zero(t, affected, "revision 与状态行不符 ⇒ 影响行数必须为 0（fencing 的本职）")
+	require.WithinDuration(t, newDue[0], loadState(t, repos, rule.ID, ids[0]).NextDueAt, time.Second,
+		"命中 0 行 ⇒ 到期时刻不变")
+}
+
+// TestProbeRuleAdvanceDueBulkSameRevisionHitsAll 是上一条的**对照组**：
+// 三行 identity_revision **全相同**时整批都要命中。
+//
+// 两条合起来才夹住「逐行」：全相同 ⇒ 全命中（排除「只推一行」的实现）；
+// 各不相同 ⇒ 各按自己的值命中（排除「整批共用一个标量」的实现）。单独任何一条
+// 都会被某种错误实现蒙对，这就是原来那条用例判别力为零的原因。
+func TestProbeRuleAdvanceDueBulkSameRevisionHitsAll(t *testing.T) {
+	repos := newPGRepos(t)
+	tpl := seedPGTemplate(t, repos)
+	ctx := context.Background()
+	now := time.Now()
+
+	var ids []int64
+	for _, name := range []string{"same-a", "same-b", "same-c"} {
+		a := seedPGAccount(t, repos, tpl.ID, name)
+		ids = append(ids, a.ID)
+	}
+	rule := seedProbeRule(t, repos, "r-same", nil)
+
+	oldDue := now.Add(-time.Minute)
+	for _, id := range ids {
+		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
+			RuleID: rule.ID, AccountID: id, IdentityRevision: 5, RuleRevision: rule.Revision,
+			Outcome: domain.ProbeOutcomePass, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
+		}))
+	}
+
+	newDue := now.Add(4 * time.Minute)
+	rows := make([]repository.AdvanceDue, 0, 3)
+	for _, id := range ids {
+		rows = append(rows, repository.AdvanceDue{
+			RuleID: rule.ID, AccountID: id, RuleRevision: rule.Revision,
+			IdentityRevision: 5, NextDue: newDue, Observed: now,
+		})
+	}
+	affected, err := repos.ProbeRuleStates.AdvanceDueBulk(ctx, rows)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), affected, "三行 revision 全相同 ⇒ 影响行数恰为 3（不是 1）")
+	for _, id := range ids {
+		require.WithinDuration(t, newDue, loadState(t, repos, rule.ID, id).NextDueAt, time.Second,
+			"三行 revision 全相同 ⇒ 三行都必须命中（account %d）", id)
 	}
 }
 
@@ -243,10 +383,12 @@ func TestProbeRuleAdvanceDueBulkOnlyTouchesSchedule(t *testing.T) {
 	}))
 
 	newDue := now.Add(10 * time.Minute)
-	require.NoError(t, repos.ProbeRuleStates.AdvanceDueBulk(ctx, []repository.AdvanceDue{{
+	affected, err := repos.ProbeRuleStates.AdvanceDueBulk(ctx, []repository.AdvanceDue{{
 		RuleID: rule.ID, AccountID: a.ID, RuleRevision: rule.Revision, IdentityRevision: 1,
 		NextDue: newDue, Observed: now,
-	}}))
+	}})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), affected, "单行批命中 ⇒ 影响行数 1")
 
 	got := loadState(t, repos, rule.ID, a.ID)
 	require.WithinDuration(t, newDue, got.NextDueAt, time.Second)
@@ -276,10 +418,12 @@ func TestProbeRuleSkipAdvancesNextDue(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, before, 1, "到期 ⇒ 入选")
 
-	require.NoError(t, repos.ProbeRuleStates.AdvanceDueBulk(ctx, []repository.AdvanceDue{{
+	affected, err := repos.ProbeRuleStates.AdvanceDueBulk(ctx, []repository.AdvanceDue{{
 		RuleID: rule.ID, AccountID: a.ID, RuleRevision: rule.Revision, IdentityRevision: 1,
 		NextDue: now.Add(30 * time.Second), Observed: now,
-	}}))
+	}})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), affected, "前提：推进真的命中了一行（不是靠「什么都没发生」凑出下面的空集）")
 
 	after, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, nil,
 		domain.PlatformAccountScope(), now, 256)

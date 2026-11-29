@@ -142,12 +142,15 @@ func (f *fakeStore) SaveState(_ context.Context, state domain.ProbeRuleState) er
 }
 
 // AdvanceDueBulk 见 ProbeRuleStore。
-func (f *fakeStore) AdvanceDueBulk(_ context.Context, rows []repository.AdvanceDue) error {
+func (f *fakeStore) AdvanceDueBulk(_ context.Context, rows []repository.AdvanceDue) (int64, error) {
 	f.probeRuleAdvanced = append(f.probeRuleAdvanced, rows)
 	if len(rows) > 0 {
 		f.probeRuleLastNextAt = rows[0].NextDue
 	}
-	return nil
+	// 替身按「全部命中」回报：它不模拟 revision fencing（那是真库的职责，见
+	// probe_rule_state_pg_test.go）。返回真实行数而不是恒 0，否则任何依赖它的
+	// 断言都会在这个替身上恒假。
+	return int64(len(rows)), nil
 }
 
 // ListProbeRuleStates 见 ProbeRuleStore。
