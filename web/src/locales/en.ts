@@ -1685,7 +1685,8 @@ export default {
       "mail": "Mail",
       "balanceWarning": "Balance warning",
       "payment": "Payment",
-      "customPages": "Embedded pages"
+      "customPages": "Embedded pages",
+      "captcha": "Human verification"
     },
     "labels": {
       "signup_enabled": "Open signup",
@@ -1831,6 +1832,31 @@ export default {
       "invalidBanner": "The saved configuration has problems — fix them before saving (editing is not blocked):",
       "reset": "Clear and reset",
       "resetConfirm": "This deletes every embedded page entry and saves an empty configuration. It cannot be undone."
+    },
+    "captcha": {
+      "title": "Human verification",
+      "desc": "Cloudflare Turnstile on the public auth pages. The five pages switch independently and the server is the only authority: a page with captcha on rejects requests that carry no valid token. Credentials are echoed back to platform admins in plain text, the same policy as the SMTP password.",
+      "enableAll": "Enable all",
+      "disableAll": "Disable all",
+      "state": {
+        "all": "All five pages enabled",
+        "some": "Some pages enabled",
+        "none": "All five pages disabled"
+      },
+      "pages": {
+        "register": "Register",
+        "register_code": "Register code",
+        "login": "Login",
+        "forgot_password": "Forgot password",
+        "reset_password": "Reset password"
+      },
+      "provider": "Provider",
+      "providerHint": "Only providers implemented by this build are listed.",
+      "sitekey": "Site key",
+      "secretKey": "Secret key",
+      "secretHint": "Sent to Cloudflare only while verifying a token and never logged; plain text here is admin-only, same as the SMTP password.",
+      "save": "Save",
+      "saving": "Saving…"
     }
   },
   "customPage": {
@@ -2864,5 +2890,12 @@ export default {
     "deleting": "Stopping…",
     "deleted": "Account stopped",
     "deleteFailed": "Operation failed"
+  },
+  "captcha": {
+    "pending": "Please complete the human verification first",
+    "failed": "Human verification failed; please try again",
+    "busy": "Too many attempts; please try again later",
+    "unavailable": "Human verification is temporarily unavailable",
+    "retry": "Retry"
   }
 } as const;
