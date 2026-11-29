@@ -277,9 +277,10 @@ func anthropicUsageFromResponse(data []byte) (it, ot, tt, cr, cc int64) {
 // spec 2026-11-29 R5.1：删除 BASE 的凭据 switch（api_key 恒 false）。理由：
 // api_key 模板同样可能收到 hosted image_generation_call（上游自带 hosted 工具），
 // 「按凭据类型猜」是缺口的根因之一；唯一门就是配置意图 StripImageTools。
-// **保函数名/文件/位置**——credential_channel_gate_test.go 的 AST 白名单按
-// (文件, 函数) 锚定本函数（它曾经是 proxy 内唯一允许看凭据类型的点，现在
-// 函数体不再引用 credential，白名单注释已同步）。
+// **保函数名/文件/位置**（spec 与测试的引用锚点），但**没有 AST 白名单**：
+// credential_channel_gate_test.go 的凭据门禁全量扫描 proxy 非测试源、无豁免函数——
+// 在本函数体写回 `sel.CredentialType == credential.TypeAPIKey`（被删的「api_key
+// 不计」策略真身）或任何凭据类型常量/谓词/字面量分支都会红。
 func respImageDetectOn(sel *api.Selection) bool {
 	return !sel.StripImageTools
 }
@@ -625,20 +626,46 @@ func anthropicServerToolUse(usage []byte) serverToolUse {
 // scanFieldInt64Present 同 scanFieldInt64，但区分「缺失」与「显式 0」
 // （presence 覆盖语义的判据；usage 计数字段专用）。
 //
-// JSON 数字判据（quality M-2）：命中键后值区间首个非空白字节必须 ∈ `-`/`0`..`9`，
-// 否则返回 (0,false) —— 与「缺失」同路、保留旧值。scanKeyValue 对 null/true/{…}
-// /"…" 同样返回 ok，若不校验，畸形 server_tool_use 子键会把此前累计的计数**清零**
-// （少计）；serverToolUse 结构体注释（「缺失/非数字 → 保留」）即本判据。
+// presence 判据（quality M-2 + Minor-3）：命中键后，值区间必须**完整是一个 JSON
+// 整数 token**——可选 '-' + ≥1 位十进制数字，数字后仅允许空白到区间末。任一位置
+// 出现 `.`/`e`/`E`/其它字符（`1e3`、`12.5`、`2x`、`"2"`、`null`、`true`、`{}`…）
+// 一律 (0,false)，与「缺失」同路、保留旧值。只验首字节数字不够：`1e3`/`12.5`/`2x`
+// 会被 scanIntValue 解析成 1/12/2 且 presence=true，把此前累计的 server_tool_use
+// 计数**覆盖成错值**；超 int64 的整数 token（不可表示）同样按缺失保留——绝不能用
+// 解析失败的 0 覆盖旧计数。scanKeyValue 对 null/true/{…}/"…" 同样返回 ok，本判据
+// 也是 serverToolUse 结构体注释（「缺失/非数字 → 保留」）的唯一实现。
 func scanFieldInt64Present(raw []byte, key []byte) (int64, bool) {
 	s, e, ok := scanKeyValue(raw, key)
 	if !ok {
 		return 0, false
 	}
 	v := raw[s:e]
-	if len(v) == 0 || v[0] != '-' && (v[0] < '0' || v[0] > '9') {
-		return 0, false
+	// 完整整数 token：可选负号 + 至少一位数字。
+	i := 0
+	if i < len(v) && v[i] == '-' {
+		i++
 	}
-	return scanIntValue(v), true
+	digitsAt := i
+	for i < len(v) && v[i] >= '0' && v[i] <= '9' {
+		i++
+	}
+	if i == digitsAt {
+		return 0, false // 无数字：空值 / 只有负号 / 非数字首字节
+	}
+	tokenEnd := i
+	// 数字后只允许空白到区间末（scanKeyValue 的正常区间不含尾随空白，这里防御性
+	// 兜底；任何其它字符 —— 小数点/指数/字母/JSON 垃圾 —— 都判非整数）。
+	for i < len(v) {
+		if !isWS(v[i]) {
+			return 0, false
+		}
+		i++
+	}
+	n, err := strconv.ParseInt(string(v[:tokenEnd]), 10, 64)
+	if err != nil {
+		return 0, false // 超 int64 等不可表示形态：按缺失处理（保留旧值）
+	}
+	return n, true
 }
 
 // applyServerToolUse 按键 presence 覆盖宿主工具计数（R2.3 唯一实现，六个
