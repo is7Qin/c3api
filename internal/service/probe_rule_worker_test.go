@@ -47,6 +47,15 @@ type fakeProbeRuleStore struct {
 	capturedScope domain.AccountScope
 	capturedLimit int
 	capturedRev   int64
+	// capturedGroup 记录 DueAndMissing 收到的分组（§9.1 三态：nil = 不过滤）。
+	// dueCalls 计数它被调用的次数：跳过语义只能靠「根本没调用」区分。
+	capturedGroup *int64
+	dueCalls      int
+	// groupCalls 记录 GetGroup 收到的 id（nil = 一次都没调）；groupErrs 按 id
+	// 注入错误（nil = 该 id 不存在，返回 repository.ErrNotFound）。
+	groupCalls []int64
+	groups     map[int64]domain.Group
+	groupErr   error
 
 	// lockCh 在每次 AcquireRuleTickLock 被调用时**非阻塞**投递一次（容量 1，
 	// 只关心「至少发生过一次」）。用 channel 屏障替代 sleep 轮询（仓库红线 9）。
@@ -57,14 +66,51 @@ func (f *fakeProbeRuleStore) ListEnabledProbeRules(context.Context) ([]domain.Pr
 	return f.rules, f.listErr
 }
 
-func (f *fakeProbeRuleStore) DueAndMissing(_ context.Context, _ int64, ruleRevision int64, _ *int64,
+// GetGroup 只认 groups 里显式登记的 id；其余一律 repository.ErrNotFound
+// （与真 repo 的 errMissingID 同形）。groupErr 用于注入 DB 故障。
+func (f *fakeProbeRuleStore) GetGroup(_ context.Context, id int64) (*domain.Group, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.groupCalls = append(f.groupCalls, id)
+	if f.groupErr != nil {
+		return nil, f.groupErr
+	}
+	g, ok := f.groups[id]
+	if !ok {
+		return nil, repository.ErrNotFound
+	}
+	return &g, nil
+}
+
+func (f *fakeProbeRuleStore) DueAndMissing(_ context.Context, _ int64, ruleRevision int64, groupID *int64,
 	ownerScope domain.AccountScope, _ time.Time, limit int) ([]repository.DueRow, error) {
 	f.mu.Lock()
 	f.capturedScope = ownerScope
 	f.capturedLimit = limit
 	f.capturedRev = ruleRevision
+	f.capturedGroup = groupID
+	f.dueCalls++
 	f.mu.Unlock()
 	return f.due, f.dueErr
+}
+
+// snapGroup 返回 DueAndMissing 收到的分组（非 nil 时拷贝值）与调用次数。
+func (f *fakeProbeRuleStore) snapGroup() (*int64, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var g *int64
+	if f.capturedGroup != nil {
+		v := *f.capturedGroup
+		g = &v
+	}
+	return g, f.dueCalls
+}
+
+// snapGroupCalls 返回 GetGroup 收到的 id 序列。
+func (f *fakeProbeRuleStore) snapGroupCalls() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.groupCalls...)
 }
 
 func (f *fakeProbeRuleStore) SaveState(_ context.Context, s domain.ProbeRuleState) error {
@@ -361,6 +407,116 @@ func TestDueAndMissingCarriesRuleOwnerScope(t *testing.T) {
 				"revision 必须是规则的当前 revision（fencing）")
 		})
 	}
+}
+
+// TestWorkerResolvesRuleGroupLiveness 是 **I-1 的行为锚点**（spec §9.1）。
+//
+// 缺陷：规则绑定的分组被**软删**后，界面显示「全部账号」（ListGroups 过滤
+// deleted_at ⇒ 下拉里没有这个组），实际却只探该组账号（probe_rules.group_id
+// 仍指着它）。硬删由 FK ON DELETE SET NULL 退化为全部账号，软删不触发外键 ⇒
+// 同一个业务事件（「这个分组不再存在」）在两条路径上语义不一致。
+//
+// 判据全部落在 DueAndMissing **实际收到什么**：
+//
+//	存活分组    ⇒ 收到 &id（仍然只探该组）
+//	已软删分组  ⇒ 收到 nil（退化为全部账号，与硬删一致）
+//	分组不存在  ⇒ 收到 nil（同上）
+//	group_id=0  ⇒ 收到 nil 且**照常调用**（「未分组」不是「全部」，不能跳过）
+//	GetGroup 报错 ⇒ **根本没调用** DueAndMissing（跳过，不扩大探测范围）
+//
+// 变异判别力：把 resolveRuleGroupID 换回裸传 rule.GroupID ⇒ 「已软删」「不存在」
+// 两条子用例红（收到 &id 而不是 nil），「未分组」那条保持绿（它本就传 &0）——
+// 这正是「三态不能合并」的证据。
+func TestWorkerResolvesRuleGroupLiveness(t *testing.T) {
+	liveID := int64(42)
+	goneID := int64(43)
+	zeroID := int64(0)
+	brokenID := int64(44)
+	deletedAt := time.Now()
+
+	// newStore 造一个「锁能抢到 + 有一个候选账号」的 store，规则绑定 groupID。
+	newStore := func(groupID *int64, groups map[int64]domain.Group, groupErr error) *fakeProbeRuleStore {
+		rule := testRule()
+		rule.GroupID = groupID
+		return &fakeProbeRuleStore{
+			rules:    []domain.ProbeRule{rule},
+			lockOK:   true,
+			due:      []repository.DueRow{dueRow(1, false)},
+			groups:   groups,
+			groupErr: groupErr,
+		}
+	}
+
+	t.Run("存活分组 ⇒ 仍传该组 id", func(t *testing.T) {
+		store := newStore(&liveID, map[int64]domain.Group{liveID: {ID: liveID}}, nil)
+		w := newProbeRuleWorker(store, &fakeRuleProber{})
+		w.Tick(context.Background())
+
+		got, _ := store.snapGroup()
+		require.NotNil(t, got, "存活分组必须仍然过滤——否则规则会悄悄扩大到全部账号")
+		require.Equal(t, liveID, *got)
+		require.Equal(t, []int64{liveID}, store.snapGroupCalls(), "存活与否必须查库确认")
+	})
+
+	t.Run("已软删分组 ⇒ 退化为全部账号（传 nil）", func(t *testing.T) {
+		store := newStore(&goneID, map[int64]domain.Group{
+			goneID: {ID: goneID, DeletedAt: &deletedAt},
+		}, nil)
+		w := newProbeRuleWorker(store, &fakeRuleProber{})
+		w.Tick(context.Background())
+
+		got, dueCalls := store.snapGroup()
+		require.Nil(t, got,
+			"软删与硬删是同一业务事件：分组不再存活 ⇒ 规则作用于该 owner 名下全部账号"+
+				"（spec §9.1）。拿到 &id 意味着界面说「全部账号」而实际只探该组")
+		require.Equal(t, 1, dueCalls, "退化是**照常探测**（范围变宽），不是跳过")
+	})
+
+	t.Run("分组不存在 ⇒ 退化为全部账号（传 nil）", func(t *testing.T) {
+		// groups 为空 ⇒ GetGroup 返回 repository.ErrNotFound（真 repo 同形）。
+		store := newStore(&goneID, nil, nil)
+		w := newProbeRuleWorker(store, &fakeRuleProber{})
+		w.Tick(context.Background())
+
+		got, dueCalls := store.snapGroup()
+		require.Nil(t, got, "分组行已不存在（硬删未及/数据损坏）⇒ 与软删同语义：全部账号")
+		require.Equal(t, 1, dueCalls, "同上：退化是照常探测")
+	})
+
+	t.Run("group_id=0（未分组）⇒ 传 nil 且照常调用", func(t *testing.T) {
+		store := newStore(&zeroID, nil, nil)
+		w := newProbeRuleWorker(store, &fakeRuleProber{})
+		w.Tick(context.Background())
+
+		got, dueCalls := store.snapGroup()
+		require.Equal(t, 1, dueCalls,
+			"「未分组」必须**照常探测**：DueAndMissing 的 =0 分支是 NOT EXISTS（不在任何组里），"+
+				"把 0 当成「跳过」会让这条规则永远不探测")
+		require.Nil(t, got,
+			"传的是解析结果；0 必须原样交给 DueAndMissing 的 =0 分支（「不在任何组里」），"+
+				"不能被这里改写成别的语义")
+		require.Empty(t, store.snapGroupCalls(),
+			"**不得**对 0 调 GetGroup：GetGroup(0) 必然 ErrNotFound，"+
+				"会把它误判成「分组读失败」而跳过整条规则")
+	})
+
+	t.Run("GetGroup 读失败 ⇒ 本 tick 跳过该规则", func(t *testing.T) {
+		store := newStore(&brokenID, nil, errors.New("db down"))
+		w := newProbeRuleWorker(store, &fakeRuleProber{})
+		w.Tick(context.Background())
+
+		require.Equal(t, []int64{brokenID}, store.snapGroupCalls(),
+			"必须真的查过分组才谈得上「读失败」——否则跳过可能是锁/C1 等其它分支造成的假绿")
+
+		_, dueCalls := store.snapGroup()
+		require.Zero(t, dueCalls,
+			"分组存活状态读不出来 ⇒ **不能**猜它是「全部账号」：一次读库抖动就把只探某分组的"+
+				"规则扩大到该 owner 名下全部账号（越权探测 + 成本放大）。本 tick 跳过，下个 tick 重试")
+
+		saved, advanceCalls, _ := store.snap()
+		require.Empty(t, saved, "跳过 ⇒ 零状态行写入（我们不探测就不下结论）")
+		require.Zero(t, advanceCalls, "跳过 ⇒ 不推进 next_due_at（不假装探过）")
+	})
 }
 
 // TestListErrorDoesNothing：规则列表读不出来 ⇒ 本 tick 什么都不做（不推进、
