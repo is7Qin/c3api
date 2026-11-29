@@ -206,6 +206,14 @@ var revisionVocabulary = map[string]string{
 	"PersistFailuresMissingRevision": "K：观测字段 persist_failures_missing_revision（缺 K 的失败计数）",
 	"PersistFailuresStaleRevision":   "K：观测字段 persist_failures_stale_revision（K 已陈旧的失败计数）",
 	"Revision":                       "泛化名：healthEntry 的 Redis 记录槽位（值 = K）",
+	// probe_rules.revision 是**第三类代际**（spec-probe-rules §1.1）：既不是 C（账号
+	// 生命周期）也不是 K（账号身份），而是「探测规则的内容版本」——prompt/model/
+	// expect_regex/interval 任一变更即 +1，用于作废绑定旧规则内容的状态格结论。
+	// 它与 C/K 正交（改规则不影响账号，改账号不影响规则内容），因此必须具名而不是
+	// 复用泛化的 `Revision`。
+	"RuleRevision": "R：探测规则的内容代际（spec-probe-rules；既非 C 也非 K）",
+	"ruleRevision": "R：参数/字段名（探测规则的当前内容代际；DueRow.RuleRevision 的扫描视图与 SQL 绑定值）",
+	"ruleRevisions": "R：数组名（AdvanceDueBulk 的逐行 revision 数组——B2 要求逐行而非单值）",
 	"SetConfigRevision":              "配置代际：ent 写入（payment_accounts.config_revision 创建即落 1，配置缓存键起点；spec 支付网关 v2 §3-1）",
 	"SetIdentityRevision":            "K：ent 写入",
 	"SetLifecycleRevision":           "C：ent 写入",
@@ -215,6 +223,7 @@ var revisionVocabulary = map[string]string{
 	"sourceRevision":                 "K：字段/参数名（来源纪元；条目冻结的那一版）",
 	"expectedRevision":               "可重载：管理面前置条件指 C，运行时失效动词指 K",
 	"identityRevision":               "K：参数/字段名（latch、continuation、失效重试）",
+	"identityRevisions":              "K：数组名（AdvanceDueBulk 的逐行 K 数组；与 ruleRevisions 同批等长）",
 	"persistMissingRevision":         "K：RuleEngine 原子计数（缺乏期望 K 的 persist 失败）",
 	"persistStaleRevision":           "K：RuleEngine 原子计数（K 已陈旧的 persist 失败）",
 	"revision":                       "泛化名：编译器事实的候选内容代际（值 = K）、健康键的 K 参数",
