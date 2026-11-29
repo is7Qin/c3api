@@ -480,7 +480,7 @@ func TestProxyForceServiceTierDeferredPolicy(t *testing.T) {
 	}{
 		{
 			name:       "passthrough",
-			policy:     nil,
+			policy:     func(billing.Tier) billing.TierPolicyMode { return billing.TierPolicyPassthrough },
 			wantStatus: http.StatusOK, wantHits: 1, wantWire: "priority", wantCost: 210,
 		},
 		{
@@ -523,6 +523,7 @@ func TestProxyForceServiceTierDeferredPolicy(t *testing.T) {
 			}
 			path, raw := up.last()
 			require.Equal(t, "/v1/chat/completions", path, "chat 直连成功 → 最终非 responses")
+			require.Zero(t, p.errlog.Queued(), "成功路径无 err_logs")
 			if c.wantWire == "" {
 				require.False(t, gjson.GetBytes(raw, "service_tier").Exists(), "延迟 strip 生效")
 			} else {
@@ -569,6 +570,8 @@ func TestProxyForceServiceTierRejectAfterConversion(t *testing.T) {
 	require.Equal(t, domain.ErrBilling, rows[0].ErrorType)
 	require.Equal(t, http.StatusBadRequest, rows[0].StatusCode)
 	require.Equal(t, "priority", rows[0].BillingTier, "延迟 reject 记客户端档位")
+	require.Equal(t, domain.FormatOpenAIResponses, rows[0].Format,
+		"err_logs.Format 记客户端格式（responses），不是转换后的 route.format（chat）")
 
 	// 二次 liveness：无客户端档位（auto）→ 无 policy → 转换车道正常成功。
 	rec2 := forcePost(t, p.HandleResponses, "/v1/responses", `{"model":"gpt-4o","input":"hi"}`)

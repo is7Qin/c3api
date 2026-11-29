@@ -9,8 +9,19 @@ package domain
 // 层归一为 nil（无配置只有一种形态）。模型名区分大小写、不做通配。
 type ServiceTierForce map[string][]string
 
-// IsZero 报告配置是否为空（nil 或 len == 0 ⇒ 无强制档）。
-func (f ServiceTierForce) IsZero() bool { return len(f) == 0 }
+// IsZero 报告配置是否为空：nil、len == 0、或所有档位的 allowlist 都为空
+// ⇒ 无强制档。
+func (f ServiceTierForce) IsZero() bool {
+	if len(f) == 0 {
+		return true
+	}
+	for _, models := range f {
+		if len(models) > 0 {
+			return false
+		}
+	}
+	return true
+}
 
 // serviceTierForceOrder 是 Compile 的固定遍历顺序：与允许档位枚举一致，
 // DB 手改出跨档重复模型时按此顺序确定性首中（priority → ultrafast → flex）。
