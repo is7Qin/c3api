@@ -199,8 +199,12 @@ func probeRuleStateView(state domain.ProbeRuleState) ProbeRuleState {
 	ruleRevision := state.RuleRevision
 	identityRevision := state.IdentityRevision
 	return ProbeRuleState{
-		RuleId:                    state.RuleID,
-		AccountId:                 state.AccountID,
+		RuleId:    state.RuleID,
+		AccountId: state.AccountID,
+		// 名字是展示冗余：状态格的行标要能直接读出「哪个账号」，
+		// 只给 id 等于把查找成本转给运维。
+		RuleName:                  state.RuleName,
+		AccountName:               state.AccountName,
 		Outcome:                   ProbeRuleStateOutcome(state.Outcome),
 		Reason:                    &reason,
 		ConsecutiveFailures:       state.ConsecutiveFailures,

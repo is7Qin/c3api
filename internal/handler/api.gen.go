@@ -1921,6 +1921,9 @@ type ProbeRuleRunResult struct {
 type ProbeRuleState struct {
 	AccountId int64 `json:"account_id"`
 
+	// AccountName 账号名（展示冗余，来自 LEFT JOIN accounts）。状态格的行标要能直接 读出「哪个账号」——只给 account_id 等于把查找成本转给运维。 账号被硬删时状态行随 FK 级联消失；软删账号仍显示名字。
+	AccountName string `json:"account_name"`
+
 	// ConsecutiveAnswerFailures 只统计「模型答了但答错」的连续次数（reason 为空串的 fail）。 凭据过期、限流、超时等**不计入**——那些情况下模型质量未知，标降智是 报告一个没测过的结论。
 	ConsecutiveAnswerFailures int `json:"consecutive_answer_failures"`
 
@@ -1939,9 +1942,12 @@ type ProbeRuleState struct {
 	Outcome ProbeRuleStateOutcome `json:"outcome"`
 
 	// Reason outcome=fail 时的原因。空串 = probe 成功但正则不匹配（**唯一驱动降智的情形**）； 否则是 domain.ProbeError* 固定文案（probe timed out / upstream rate limited / upstream response missing usable output / codex access token expired …）或 'preview truncated'。**不筛选、不归类、原样返回**——由运维判断这是账号问题 还是我们的问题。
-	Reason       *string `json:"reason,omitempty"`
-	RuleId       int64   `json:"rule_id"`
-	RuleRevision *int64  `json:"rule_revision,omitempty"`
+	Reason *string `json:"reason,omitempty"`
+	RuleId int64   `json:"rule_id"`
+
+	// RuleName 规则名（展示冗余，来自 JOIN；不参与判定）
+	RuleName     string `json:"rule_name"`
+	RuleRevision *int64 `json:"rule_revision,omitempty"`
 }
 
 // ProbeRuleStateOutcome pass = probe 成功且正则匹配（或无正则）；fail = 没拿到预期答案（**含 probe 未成功、含 preview 被截断**）

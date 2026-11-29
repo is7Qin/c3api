@@ -383,6 +383,34 @@ func TestProbeRuleDeletesCascade(t *testing.T) {
 	require.Empty(t, rows, "删规则后状态行必须级联消失")
 }
 
+// TestProbeRuleStateListProjectsNames：状态格必须带回规则名与账号名。
+//
+// 为什么这条不是「顺手加个字段」：状态格的用途是「一眼看出哪个账号降智」。
+// 行标只有 #accountID 时，管理员还得记 id 再去账号页查——那层摩擦正是这张表
+// 要消掉的东西。名字靠 JOIN 取得，JOIN 写错（或在投影里漏扫）会让它静默为空串，
+// 界面照常渲染、只是每行都显示空白，没有任何报错。
+func TestProbeRuleStateListProjectsNames(t *testing.T) {
+	repos := newPGRepos(t)
+	tpl := seedPGTemplate(t, repos)
+	ctx := context.Background()
+	now := time.Now()
+
+	a := seedPGAccount(t, repos, tpl.ID, "named-acc")
+	rule := seedProbeRule(t, repos, "named-rule", nil)
+	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
+		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
+		Outcome: domain.ProbeOutcomePass, NextDueAt: now, ObservedAt: now,
+	}))
+
+	rows, _, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
+		repository.ProbeRuleStateQuery{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "named-rule", rows[0].RuleName, "状态格必须带回规则名（JOIN probe_rules）")
+	require.Equal(t, a.Name, rows[0].AccountName, "状态格必须带回账号名（LEFT JOIN accounts）")
+	require.NotEmpty(t, rows[0].AccountName, "账号名不得为空串——为空时界面每行都是空白且不报错")
+}
+
 // TestProbeRuleGroupFilter：group_id 三态（nil = 全部、&0 = 未分组、&n = 该分组）。
 func TestProbeRuleGroupFilter(t *testing.T) {
 	repos := newPGRepos(t)

@@ -119,6 +119,14 @@ type ProbeRuleState struct {
 	// 推进它，否则形成饥饿环（spec §3.7 缺陷 3）。
 	NextDueAt  time.Time
 	ObservedAt time.Time
+
+	// RuleName / AccountName 是**展示用**的冗余投影，不参与任何判定。
+	//
+	// 为什么放在这里而不是让前端二次查询：状态格是「一眼看出哪个账号降智」的
+	// 界面，行标只有 #accountID 时管理员还得记 id 再跳去账号页——那层摩擦正是
+	// 这张表要消掉的东西。名字来自 JOIN，不落库、不参与 fencing。
+	RuleName    string
+	AccountName string
 }
 
 // IsDegraded 是**派生**标记，不单独存列（避免与 outcome/计数不一致的第二真值源）。

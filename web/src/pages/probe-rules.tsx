@@ -332,7 +332,11 @@ export default function ProbeRules() {
                 <TableBody>
                   {[...gridRows.entries()].map(([accountID, cells]) => (
                     <TableRow key={accountID}>
-                      <TableCell className="font-mono text-xs">#{accountID}</TableCell>
+                      <TableCell className="text-xs">
+                        {/* 账号名来自状态行的冗余投影（JOIN accounts）。为空时退回 #id：
+                            账号被软删或状态行早于该字段时仍要能定位，而不是留白。 */}
+                        {cells[0]?.account_name || <span className="font-mono">#{accountID}</span>}
+                      </TableCell>
                       {rules.map((rule) => {
                         const cell = cells.find((c) => c.rule_id === rule.id)
                         if (!cell) {

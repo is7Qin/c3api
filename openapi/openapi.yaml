@@ -6894,13 +6894,22 @@ components:
           items: { $ref: '#/components/schemas/ProbeRule' }
     ProbeRuleState:
       type: object
-      required: [rule_id, account_id, outcome, consecutive_failures, consecutive_answer_failures, degraded, observed_at, next_due_at]
+      required: [rule_id, account_id, rule_name, account_name, outcome, consecutive_failures, consecutive_answer_failures, degraded, observed_at, next_due_at]
       description: >-
         一个「账号 × 规则」状态格。**只存最新结论**，不存历史。
         它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。
       properties:
         rule_id: { type: integer, format: int64 }
         account_id: { type: integer, format: int64 }
+        rule_name:
+          type: string
+          description: 规则名（展示冗余，来自 JOIN；不参与判定）
+        account_name:
+          type: string
+          description: >-
+            账号名（展示冗余，来自 LEFT JOIN accounts）。状态格的行标要能直接
+            读出「哪个账号」——只给 account_id 等于把查找成本转给运维。
+            账号被硬删时状态行随 FK 级联消失；软删账号仍显示名字。
         outcome:
           type: string
           enum: [pass, fail]
