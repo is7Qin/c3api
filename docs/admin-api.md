@@ -963,7 +963,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 | `RawCost` | int64 | 原始成本（**毫分**，乘倍率前——免费组 `Cost`=0 但 `RawCost` 有值，"实际消耗"口径）；bill 未装配/无价防御路径恒 0 |
 | `CallCount` | int64 | 按次分量计数：图片生成 = 张数、search = 1；**不入** `TotalTokens`；0 = 无按次分量 |
 | `PricePerCallMillis` | int64 (null) | 按单元价快照（**毫分/单元**——search 每次 / 图片每张，**不按**每 M token 口径除 1e6）；null = 无按单元分量 |
-| `BillingTier` | string | 请求 `service_tier` 归一化值：`priority` / `flex` / `fast` / `auto`（未知/空值归一 auto）；空 = 未计费路径（billing 关闭或未鉴权） |
+| `BillingTier` | string | 请求 `service_tier` 归一化值：`priority` / `flex` / `fast` / `ultrafast` / `auto`（未知/空值归一 auto）；空 = 未计费路径（billing 关闭或未鉴权） |
 | `AboveHit` | bool | 任一分量超 `above_threshold` 命中分段计价 |
 | `Overdraft` | bool | 本次扣费透支（余额不足扣为负余额；`[billing]` 开启且允许透支时可能为 true） |
 
@@ -1443,7 +1443,7 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 
 价格来源分两路，**行级互斥**：
 
-- `litellm`：从 litellm 官方价格表拉取（`price_source_url` 配置的 JSON，默认 GitHub raw `model_prices_and_context_window.json`）。启动时异步拉取一次 + `price_sync_cron` 定时（默认 `0 3 * * *`）。批量 upsert，**永不覆盖已存在的手动价**（`ON CONFLICT (model) DO UPDATE ... WHERE source != 'manual'`；变体同步同理跳过手动模型的变体）。
+- `litellm`：从 litellm 官方价格表拉取（`price_source_url` 配置的 JSON，默认 GitHub raw `model_prices_and_context_window.json`）。启动时异步拉取一次 + `price_sync_cron` 定时（默认 `0 3 * * *`）。批量 upsert，**永不覆盖已存在的手动价**（`ON CONFLICT (model) DO UPDATE ... WHERE source != 'manual'`）；**变体同步会整体替换该模型变体（含手工变体），仅管理端手动 `POST /pricing/sync` 对 manual 定价模型跳过其 litellm 变体**。
 - `manual`：管理端手动设价（PUT），**优先级最高**——upsert 强制 `source=manual`，可直接接管已存在的 litellm 行；手动变体由管理端全量替换（PUT variants）。
 
 **mode 与分量校验（PUT /prices/entry）**：`mode=token` ⇒ `input_per_m` + `output_per_m` 必填；`mode=call` ⇒ `price_per_call` 必填；`mode=image` ⇒ image 三分量至少其一；其余分量可选配。`max_input_tokens` / `max_output_tokens` / `supports_prompt_caching` 为 litellm 元数据（仅 litellm 行携带，manual 行 `nil`；查询与计费无关，信息保留在 `raw` JSONB）。
@@ -1500,8 +1500,9 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 | `service_tier_policy_priority` | `passthrough` | 请求 `service_tier=priority` 的**转发策略**：`passthrough` / `strip` / `reject` |
 | `service_tier_policy_flex` | `passthrough` | 同上，作用于 `service_tier=flex` 请求 |
 | `service_tier_policy_fast` | `passthrough` | 同上，作用于 `service_tier=fast` 请求（Anthropic Fast Mode） |
+| `service_tier_policy_ultrafast` | `passthrough` | 同上，作用于 `service_tier=ultrafast` 请求（OpenAI Ultrafast） |
 
-> 策略仅影响**转发体**；计费读取不受影响（剥离/拒绝路径照常按 priority/flex/fast 档计价）。`auto`/空/未知 tier 恒透传。非法值（非三值）→ `400`。
+> 策略仅影响**转发体**；计费读取不受影响（剥离/拒绝路径照常按 priority/flex/fast/ultrafast 档计价）。`auto`/空/未知 tier 恒透传。非法值（非 passthrough/strip/reject）→ `400`。
 
 
 ---

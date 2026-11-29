@@ -81,7 +81,8 @@ func (UsageLog) Fields() []ent.Field {
 		field.Int64("call_count").Default(0),
 		field.Int64("price_per_call_millis").Optional().Nillable(),
 		// 计费列（Phase 5）：cost 毫分（1 USD = 100,000 毫分）；billing_tier
-		// 请求 service_tier 归一化值（priority/flex/fast/auto；nil = 未计费路径）；
+		// 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto；
+		// nil = 未计费路径）；
 		// above_hit 任一分量超 above_threshold 命中分段；overdraft 本次扣费透支
 		// （负余额）。错误请求（402/4xx）cost = 0。
 		// raw_cost（spec 2026-08-18）：乘倍率前的原始成本（毫分）——免费组

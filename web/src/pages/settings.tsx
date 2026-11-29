@@ -29,7 +29,7 @@ type MailTemplate = components['schemas']['MailTemplate']
 
 const MILLI_PER_USD = 100_000
 const USD_KEYS = new Set(['default_user_balance', 'default_user_temp_balance'])
-const TIER_KEYS = new Set(['service_tier_policy_priority', 'service_tier_policy_flex', 'service_tier_policy_fast'])
+const TIER_KEYS = new Set(['service_tier_policy_priority', 'service_tier_policy_flex', 'service_tier_policy_fast', 'service_tier_policy_ultrafast'])
 const TIER_VALUES = ['passthrough', 'strip', 'reject'] as const
 const TLS_KEY = 'mail.tls'
 const TLS_VALUES = ['starttls', 'implicit', 'none'] as const
@@ -41,7 +41,7 @@ const GROUPS = [
   { id: 'signup', keys: ['signup_enabled'] },
   { id: 'defaults', keys: ['default_user_max_concurrency', 'default_user_balance', 'default_user_temp_balance', 'default_user_temp_balance_ttl_days'] },
   { id: 'pricingSync', keys: ['price_source_url', 'price_sync_cron'] },
-  { id: 'tierPolicy', keys: ['service_tier_policy_priority', 'service_tier_policy_flex', 'service_tier_policy_fast'] },
+  { id: 'tierPolicy', keys: ['service_tier_policy_priority', 'service_tier_policy_flex', 'service_tier_policy_fast', 'service_tier_policy_ultrafast'] },
   { id: 'mail', keys: ['mail.enabled', 'mail.register_verification', 'mail.smtp_host', 'mail.smtp_port', 'mail.smtp_username', 'mail.smtp_password', 'mail.from_address', 'mail.tls'] },
   { id: 'balanceWarning', keys: ['balance_warning.enabled'] },
   // 支付网关：v2 只剩 **4 键**（spec §5-1b / §15-7）——总开关 + 两个基址 + TTL。

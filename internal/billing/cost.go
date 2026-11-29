@@ -15,7 +15,7 @@ import (
 
 // Tier service_tier 归一化档位。与 sub2api 的 fast→priority 归一不同：fast
 // 为独立档位（Anthropic Fast Mode 整单倍率，Anthropic 官方语义，
-// 见计划）。
+// 见计划）；ultrafast 同为独立档（OpenAI Ultrafast，不 alias priority/fast）。
 type Tier int
 
 const (
@@ -23,6 +23,7 @@ const (
 	TierFast             // Anthropic Fast Mode（fast_multiplier 整单倍率）
 	TierPriority
 	TierFlex
+	TierUltrafast // OpenAI Ultrafast 档（独立单价档）
 )
 
 // String 归一化字符串（UsageLog.BillingTier 落库值）。
@@ -34,13 +35,15 @@ func (t Tier) String() string {
 		return "priority"
 	case TierFlex:
 		return "flex"
+	case TierUltrafast:
+		return "ultrafast"
 	default:
 		return "auto"
 	}
 }
 
-// NormalizeTier 归一化请求 service_tier：小写去空格；fast/priority/flex 精确
-// 匹配；空/auto/default/scale/未知 → TierAuto（默认档）。
+// NormalizeTier 归一化请求 service_tier：小写去空格；fast/priority/flex/
+// ultrafast 精确匹配；空/auto/default/scale/未知 → TierAuto（默认档）。
 func NormalizeTier(raw string) Tier {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "fast":
@@ -49,14 +52,17 @@ func NormalizeTier(raw string) Tier {
 		return TierPriority
 	case "flex":
 		return TierFlex
+	case "ultrafast":
+		return TierUltrafast
 	default:
 		return TierAuto
 	}
 }
 
 // TierPolicyMode service_tier 转发策略（settings 键 service_tier_policy_priority
-// / service_tier_policy_flex / service_tier_policy_fast；缺失/未知值 →
-// passthrough 默认）。auto/空恒透传（proxy 侧短路，不查策略）。
+// / service_tier_policy_flex / service_tier_policy_fast /
+// service_tier_policy_ultrafast；缺失/未知值 → passthrough 默认）。auto/空恒
+// 透传（proxy 侧短路，不查策略）。
 type TierPolicyMode string
 
 const (

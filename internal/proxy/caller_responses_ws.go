@@ -166,7 +166,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		}
 		rm.tier = tier
 		rm.hasTier = true
-		if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast) && p.bill.TierPolicy != nil {
+		if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast || tier == billing.TierUltrafast) && p.bill.TierPolicy != nil {
 			switch p.bill.TierPolicy(tier) {
 			case billing.TierPolicyStrip:
 				stripTier = true // 标记：调用方预处理点（wsAttempt）删除该字段

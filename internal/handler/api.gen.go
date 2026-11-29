@@ -1225,7 +1225,7 @@ type DeviceLoginStartBody struct {
 type ErrLog struct {
 	AccountID *int64 `json:"AccountID,omitempty"`
 
-	// BillingTier 计费档位（service_tier 归一化：priority/flex/fast/auto）；null = 未计费路径
+	// BillingTier 计费档位（service_tier 归一化：priority/flex/fast/ultrafast/auto）；null = 未计费路径
 	BillingTier *string `json:"BillingTier"`
 
 	// ClientIP 客户端 IP（CF-Connecting-IP / True-Client-IP / X-Real-IP 按序识别；无则 RemoteAddr 剥端口）；空 = 无
@@ -2813,7 +2813,7 @@ type UsageLog struct {
 	AboveHit  *bool  `json:"AboveHit,omitempty"`
 	AccountID *int64 `json:"AccountID,omitempty"`
 
-	// BillingTier 请求 service_tier 归一化值（priority/flex/fast/auto）；空 = 未计费路径
+	// BillingTier 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径
 	BillingTier         *string `json:"BillingTier,omitempty"`
 	CacheCreationTokens *int64  `json:"CacheCreationTokens,omitempty"`
 	CacheReadTokens     *int64  `json:"CacheReadTokens,omitempty"`

@@ -487,13 +487,14 @@ function VariantsDialog({
                   <div className="grid grid-cols-1 gap-3">
                     <div className="space-y-1.5">
                       <Label>{t('pricing.variants.tierLabel')}</Label>
-                      <Select value={serviceTier || '__any'} items={{ __any: t('pricing.variants.tierWildcard'), priority: t('pricing.variants.tierPriority'), flex: t('pricing.variants.tierFlex'), fast: t('pricing.variants.tierFast') }} onValueChange={v => { setServiceTier(v === '__any' ? '' : v); setRowErr(null) }}>
+                      <Select value={serviceTier || '__any'} items={{ __any: t('pricing.variants.tierWildcard'), priority: t('pricing.variants.tierPriority'), flex: t('pricing.variants.tierFlex'), fast: t('pricing.variants.tierFast'), ultrafast: t('pricing.variants.tierUltrafast') }} onValueChange={v => { setServiceTier(v === '__any' ? '' : v); setRowErr(null) }}>
                         <SelectTrigger><SelectValue placeholder={t('pricing.variants.tierWildcard')} /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="__any" label={t('pricing.variants.tierWildcard')}>{t('pricing.variants.tierWildcard')}</SelectItem>
                           <SelectItem value="priority" label={t('pricing.variants.tierPriority')}>{t('pricing.variants.tierPriority')}</SelectItem>
                           <SelectItem value="flex" label={t('pricing.variants.tierFlex')}>{t('pricing.variants.tierFlex')}</SelectItem>
                           <SelectItem value="fast" label={t('pricing.variants.tierFast')}>{t('pricing.variants.tierFast')}</SelectItem>
+                          <SelectItem value="ultrafast" label={t('pricing.variants.tierUltrafast')}>{t('pricing.variants.tierUltrafast')}</SelectItem>
                         </SelectContent>
                       </Select>
                     </div>

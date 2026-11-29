@@ -796,7 +796,7 @@ type KeyMeta struct {
 
 // UsageLog 用量日志：user_id/key_id 为鉴权归属（context 传递，0 = 无）。
 // 计费列：Cost 毫分（1 USD = 100,000 毫分）；BillingTier 请求
-// service_tier 归一化值（priority/flex/fast/auto，空 = 未计费路径）；AboveHit
+// service_tier 归一化值（priority/flex/fast/ultrafast/auto，空 = 未计费路径）；AboveHit
 // 任一分量超 above 阈值命中分段；Overdraft 本次扣费透支（负余额）。
 // ErrorMessage 错误文本（部署故障修复）：连接级 err.Error() / 4xx+ 上游 body，
 // 域内截断 500 字符（TruncateErrMsg）；nil = 无错误文本（成功路径恒空）。
@@ -866,7 +866,7 @@ type UsageLog struct {
 	// 只有 raw 能看）。回显面投影（本字段无 json tag，对齐 domain 全
 	// 结构惯例）。
 	RawCost     int64  // 毫分；bill 未装配/无价防御路径恒 0
-	BillingTier string // priority/flex/fast/auto；空 = 未计费路径
+	BillingTier string // priority/flex/fast/ultrafast/auto；空 = 未计费路径
 	AboveHit    bool
 	Overdraft   bool
 	// Billed 扣费收敛标记（ledger-cursor，spec 2026-08-23）：false=待对账
@@ -893,7 +893,7 @@ type LedgerRow struct {
 	UserID      int64
 	Cost        int64
 	Model       string
-	BillingTier string
+	BillingTier string // priority/flex/fast/ultrafast/auto；空 = 未计费路径
 	CallCount   int64
 	Format      string
 }

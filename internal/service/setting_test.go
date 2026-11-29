@@ -58,9 +58,10 @@ func TestUpdateSettingNumberNoMax(t *testing.T) {
 // 一一对应（无残留手写 key）。
 func TestServiceTierPolicyKeysDerived(t *testing.T) {
 	want := map[string][]string{
-		"service_tier_policy_priority": []string{"passthrough", "strip", "reject"},
-		"service_tier_policy_flex":     []string{"passthrough", "strip", "reject"},
-		"service_tier_policy_fast":     []string{"passthrough", "strip", "reject"},
+		"service_tier_policy_priority":  []string{"passthrough", "strip", "reject"},
+		"service_tier_policy_flex":      []string{"passthrough", "strip", "reject"},
+		"service_tier_policy_fast":      []string{"passthrough", "strip", "reject"},
+		"service_tier_policy_ultrafast": []string{"passthrough", "strip", "reject"},
 	}
 
 	for key, vals := range want {
