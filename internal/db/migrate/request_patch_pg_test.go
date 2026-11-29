@@ -12,8 +12,8 @@ package migrate
 //
 // adopt 是运维在账本丢失时唯一的出路，所以「收养出来的旧库仍能继续升级」必须是真 PG
 // 证据，而不是注释：0004 是 expand，旧二进制不读新列；收养的库在 up 之前 head<4，
-// RequiredVersion=4 的启动门必须先把它判成 readonly（fail-fast），而不是等第一次
-// 读 template_ext 时 42703。
+// RequiredVersion（当前 6）的启动门必须先把它判成 readonly（fail-fast），而不是等
+// 第一次读 template_ext 时 42703。
 
 import (
 	"context"
@@ -62,11 +62,11 @@ func TestAdoptSnapshotThenUpAddsRequestPatch(t *testing.T) {
 			require.Equal(t, ModeReadonly, Decide(verdict).Mode,
 				"head %d < RequiredVersion %d 必须 readonly（不是运行期 42703）", tc.upTo, RequiredVersion)
 
-			// 升到 head：0004/0005 落地（0001 收养还顺带补 0002/0003）。
+			// 升到 head：0004/0005/0006 落地（0001 收养还顺带补 0002/0003）。
 			res, err := Up(ctx, db, UpOptions{})
 			require.NoError(t, err)
-			require.Equal(t, int64(5), res.To)
-			require.Equal(t, versionRange(1, 5), appliedVersions(t, db))
+			require.Equal(t, int64(6), res.To)
+			require.Equal(t, versionRange(1, 6), appliedVersions(t, db))
 
 			verdict, err = Verify(ctx, db)
 			require.NoError(t, err)

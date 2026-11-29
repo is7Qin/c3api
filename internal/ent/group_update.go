@@ -107,6 +107,18 @@ func (_u *GroupUpdate) AppendProtocolConvert(v []string) *GroupUpdate {
 	return _u
 }
 
+// SetServiceTierForce sets the "service_tier_force" field.
+func (_u *GroupUpdate) SetServiceTierForce(v map[string][]string) *GroupUpdate {
+	_u.mutation.SetServiceTierForce(v)
+	return _u
+}
+
+// ClearServiceTierForce clears the value of the "service_tier_force" field.
+func (_u *GroupUpdate) ClearServiceTierForce() *GroupUpdate {
+	_u.mutation.ClearServiceTierForce()
+	return _u
+}
+
 // SetUpdatedAt sets the "updated_at" field.
 func (_u *GroupUpdate) SetUpdatedAt(v time.Time) *GroupUpdate {
 	_u.mutation.SetUpdatedAt(v)
@@ -340,6 +352,12 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 		_spec.AddModifier(func(u *sql.UpdateBuilder) {
 			sqljson.Append(u, group.FieldProtocolConvert, value)
 		})
+	}
+	if value, ok := _u.mutation.ServiceTierForce(); ok {
+		_spec.SetField(group.FieldServiceTierForce, field.TypeJSON, value)
+	}
+	if _u.mutation.ServiceTierForceCleared() {
+		_spec.ClearField(group.FieldServiceTierForce, field.TypeJSON)
 	}
 	if value, ok := _u.mutation.UpdatedAt(); ok {
 		_spec.SetField(group.FieldUpdatedAt, field.TypeTime, value)
@@ -580,6 +598,18 @@ func (_u *GroupUpdateOne) SetProtocolConvert(v []string) *GroupUpdateOne {
 // AppendProtocolConvert appends value to the "protocol_convert" field.
 func (_u *GroupUpdateOne) AppendProtocolConvert(v []string) *GroupUpdateOne {
 	_u.mutation.AppendProtocolConvert(v)
+	return _u
+}
+
+// SetServiceTierForce sets the "service_tier_force" field.
+func (_u *GroupUpdateOne) SetServiceTierForce(v map[string][]string) *GroupUpdateOne {
+	_u.mutation.SetServiceTierForce(v)
+	return _u
+}
+
+// ClearServiceTierForce clears the value of the "service_tier_force" field.
+func (_u *GroupUpdateOne) ClearServiceTierForce() *GroupUpdateOne {
+	_u.mutation.ClearServiceTierForce()
 	return _u
 }
 
@@ -846,6 +876,12 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 		_spec.AddModifier(func(u *sql.UpdateBuilder) {
 			sqljson.Append(u, group.FieldProtocolConvert, value)
 		})
+	}
+	if value, ok := _u.mutation.ServiceTierForce(); ok {
+		_spec.SetField(group.FieldServiceTierForce, field.TypeJSON, value)
+	}
+	if _u.mutation.ServiceTierForceCleared() {
+		_spec.ClearField(group.FieldServiceTierForce, field.TypeJSON)
 	}
 	if value, ok := _u.mutation.UpdatedAt(); ok {
 		_spec.SetField(group.FieldUpdatedAt, field.TypeTime, value)

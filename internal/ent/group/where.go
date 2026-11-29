@@ -275,6 +275,16 @@ func PriceMultiplierLTE(v int) predicate.Group {
 	return predicate.Group(sql.FieldLTE(FieldPriceMultiplier, v))
 }
 
+// ServiceTierForceIsNil applies the IsNil predicate on the "service_tier_force" field.
+func ServiceTierForceIsNil() predicate.Group {
+	return predicate.Group(sql.FieldIsNull(FieldServiceTierForce))
+}
+
+// ServiceTierForceNotNil applies the NotNil predicate on the "service_tier_force" field.
+func ServiceTierForceNotNil() predicate.Group {
+	return predicate.Group(sql.FieldNotNull(FieldServiceTierForce))
+}
+
 // UpdatedAtEQ applies the EQ predicate on the "updated_at" field.
 func UpdatedAtEQ(v time.Time) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldUpdatedAt, v))

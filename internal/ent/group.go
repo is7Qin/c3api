@@ -28,6 +28,8 @@ type Group struct {
 	PriceMultiplier int `json:"price_multiplier,omitempty"`
 	// ProtocolConvert holds the value of the "protocol_convert" field.
 	ProtocolConvert []string `json:"protocol_convert,omitempty"`
+	// ServiceTierForce holds the value of the "service_tier_force" field.
+	ServiceTierForce map[string][]string `json:"service_tier_force,omitempty"`
 	// UpdatedAt holds the value of the "updated_at" field.
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 	// DeletedAt holds the value of the "deleted_at" field.
@@ -85,7 +87,7 @@ func (*Group) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case group.FieldProtocolConvert:
+		case group.FieldProtocolConvert, group.FieldServiceTierForce:
 			values[i] = new([]byte)
 		case group.FieldID, group.FieldPriceMultiplier:
 			values[i] = new(sql.NullInt64)
@@ -144,6 +146,14 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 			} else if value != nil && len(*value) > 0 {
 				if err := json.Unmarshal(*value, &_m.ProtocolConvert); err != nil {
 					return fmt.Errorf("unmarshal field protocol_convert: %w", err)
+				}
+			}
+		case group.FieldServiceTierForce:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field service_tier_force", values[i])
+			} else if value != nil && len(*value) > 0 {
+				if err := json.Unmarshal(*value, &_m.ServiceTierForce); err != nil {
+					return fmt.Errorf("unmarshal field service_tier_force: %w", err)
 				}
 			}
 		case group.FieldUpdatedAt:
@@ -230,6 +240,9 @@ func (_m *Group) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("protocol_convert=")
 	builder.WriteString(fmt.Sprintf("%v", _m.ProtocolConvert))
+	builder.WriteString(", ")
+	builder.WriteString("service_tier_force=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ServiceTierForce))
 	builder.WriteString(", ")
 	builder.WriteString("updated_at=")
 	builder.WriteString(_m.UpdatedAt.Format(time.ANSIC))

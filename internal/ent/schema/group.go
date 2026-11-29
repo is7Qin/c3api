@@ -30,6 +30,12 @@ func (Group) Fields() []ent.Field {
 		// 直连 ent 建组的调用方恒有值）。beta 期无迁移：旧单值 string 数据不兼容
 		// （README 已声明升级 = 全新建），不迁移接受。
 		field.JSON("protocol_convert", []string{}).Default([]string{}),
+		// service_tier_force 分组级 service_tier 强制覆盖（档位 → 精确模型名
+		// allowlist）：JSON 对象，NULL/{} = 无配置（service 层归一；读取路径
+		// 编译成 matcher 进鉴权快照）。键集 priority/ultrafast/flex，值不 trim、
+		// 区分大小写；合法性校验在 service 层。可空列 + 写路径分设置/清除
+		// （ent JSON 写入 nil map 是 JSON null 而非 SQL NULL）。
+		field.JSON("service_tier_force", map[string][]string{}).Optional(),
 		field.Time("updated_at").Default(time.Now).UpdateDefault(time.Now),
 		field.Time("deleted_at").Optional().Nillable(), // 软删除时间戳（nil = 存活）；null 语义 = 未删除
 		field.Time("created_at").Default(time.Now),
