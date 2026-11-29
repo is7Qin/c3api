@@ -142,8 +142,7 @@ func TestProbeChat(t *testing.T) {
 	require.Equal(t, "Bearer sk-test", c.auth)
 	require.Equal(t, "upstream-model", gjson.GetBytes(c.body, "model").String())
 	require.False(t, gjson.GetBytes(c.body, "stream").Bool())
-	require.Equal(t, int64(16), gjson.GetBytes(c.body, "max_tokens").Int())
-	require.Equal(t, "user", gjson.GetBytes(c.body, "messages.0.role").String())
+	require.Equal(t, int64(domain.ProbeDefaultOutputTokens), gjson.GetBytes(c.body, "max_tokens").Int(), "输出上限从 16 提到 ProbeDefaultOutputTokens：16 会在推理阶段截断")
 	require.Equal(t, "hi", gjson.GetBytes(c.body, "messages.0.content").String())
 }
 
@@ -173,7 +172,7 @@ func TestProbeResponses(t *testing.T) {
 			require.Equal(t, "upstream-model", gjson.GetBytes(c.body, "model").String())
 			require.Equal(t, "input_text", gjson.GetBytes(c.body, "input.0.content.0.type").String())
 			require.Equal(t, "hi", gjson.GetBytes(c.body, "input.0.content.0.text").String())
-			require.Equal(t, int64(16), gjson.GetBytes(c.body, "max_output_tokens").Int())
+			require.Equal(t, int64(domain.ProbeDefaultOutputTokens), gjson.GetBytes(c.body, "max_output_tokens").Int())
 			require.False(t, gjson.GetBytes(c.body, "stream").Bool())
 		})
 	}
@@ -201,7 +200,7 @@ func TestProbeAnthropic(t *testing.T) {
 	require.Equal(t, "sk-test", c.apiKey)
 	require.Empty(t, c.auth, "anthropic 只发 x-api-key")
 	require.Equal(t, "upstream-model", gjson.GetBytes(c.body, "model").String())
-	require.Equal(t, int64(16), gjson.GetBytes(c.body, "max_tokens").Int())
+	require.Equal(t, int64(domain.ProbeDefaultOutputTokens), gjson.GetBytes(c.body, "max_tokens").Int())
 	require.Equal(t, "hi", gjson.GetBytes(c.body, "messages.0.content").String())
 }
 
@@ -255,17 +254,22 @@ func TestProbePayloadValidation(t *testing.T) {
 		{"chat-empty-content-array", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"content":[]}}]}`, "", false, "upstream response missing usable output", ""},
 		{"chat-null-content-array", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"content":[null]}}]}`, "", false, "upstream response missing usable output", ""},
 		{"chat-scalar-content-array", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"content":[1]}}]}`, "", false, "upstream response missing usable output", ""},
-		{"chat-string-content-array", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"content":["hi"]}}]}`, "", true, "", ""},
+		{"chat-bare-string-content-array", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"content":["hi"]}}]}`, "", false, "upstream response missing usable output", ""},
 		{"chat-empty-content-string", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"content":""}}]}`, "", false, "upstream response missing usable output", ""},
 		{"chat-empty-tool-calls", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"tool_calls":[]}}]}`, "", false, "upstream response missing usable output", ""},
 		{"chat-null-tool-calls", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"tool_calls":[null]}}]}`, "", false, "upstream response missing usable output", ""},
 		{"chat-tool-calls-object-parent", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"tool_calls":{"0":{"id":"c1"}}}}]}`, "", false, "upstream response missing usable output", ""},
 		{"chat-content", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"content":"hi"}}]}`, "", true, "", ""},
 		{"chat-content-array", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"content":[{"type":"text","text":"hi"}]}}]}`, "", true, "", ""},
-		{"chat-tool-calls", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"tool_calls":[{"id":"c1"}]}}]}`, "", true, "", ""},
+		{"chat-tool-calls-with-args", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"f","arguments":"{\"answer\":21}"}}]}}]}`, "", true, "", ""},
+		// fix: 旧期望是 tool_calls[0] 是对象就成功（preview 恒空）。现在 tool_calls
+		// 只在带非空 arguments 时才算可展示内容，所以没有 args 的调用判失败。
+		{"chat-tool-calls", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"tool_calls":[{"id":"c1"}]}}]}`, "", false, "upstream response missing usable output", ""},
 		{"chat-reasoning", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"reasoning_content":"think"}}]}`, "", true, "", ""},
 		{"chat-reasoning-array", domain.FormatOpenAIChat, 200, `{"choices":[{"message":{"reasoning_content":[]}}]}`, "", false, "upstream response missing usable output", ""},
-		{"chat-finish-reason", domain.FormatOpenAIChat, 200, `{"choices":[{"finish_reason":"stop"}]}`, "", true, "", ""},
+		// fix: 旧期望是 finish_reason 非空即成功（preview 恒空）。finish_reason 不
+		// 携带可展示内容，已从成功判定删除，所以只剩它时判失败。
+		{"chat-finish-reason", domain.FormatOpenAIChat, 200, `{"choices":[{"finish_reason":"stop"}]}`, "", false, "upstream response missing usable output", ""},
 		{"chat-finish-reason-array", domain.FormatOpenAIChat, 200, `{"choices":[{"finish_reason":[]}]}`, "", false, "upstream response missing usable output", ""},
 		{"chat-error-only", domain.FormatOpenAIChat, 200, `{"error":{"message":"boom sk-other-tenant req_abc123"}}`, "", false, "upstream response missing usable output", ""},
 		{"responses-empty", domain.FormatOpenAIResponses, 200, `{}`, "", false, "upstream response missing usable output", ""},
@@ -275,7 +279,11 @@ func TestProbePayloadValidation(t *testing.T) {
 		{"responses-output-type-number", domain.FormatOpenAIResponses, 200, `{"output":[{"type":1}]}`, "", false, "upstream response missing usable output", ""},
 		{"responses-output-null", domain.FormatOpenAIResponses, 200, `{"output":[null]}`, "", false, "upstream response missing usable output", ""},
 		{"responses-output-text-array", domain.FormatOpenAIResponses, 200, `{"output_text":[]}`, "", false, "upstream response missing usable output", ""},
-		{"responses-output", domain.FormatOpenAIResponses, 200, `{"output":[{"type":"message"}]}`, "", true, "", ""},
+		// fix: 旧期望是 output[0].type 非空即成功（preview 恒空，抽取看的是
+		// content[].type=="output_text"）。两边指向不同元素，现在统一到抽取面，
+		// 所以「有 type、无 output_text」判失败。
+		{"responses-output", domain.FormatOpenAIResponses, 200, `{"output":[{"type":"message"}]}`, "", false, "upstream response missing usable output", ""},
+		{"responses-output-item-text", domain.FormatOpenAIResponses, 200, `{"output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]}`, "", true, "", ""},
 		{"responses-output-text", domain.FormatOpenAIResponses, 200, `{"output_text":"hi"}`, "", true, "", ""},
 		{"anthropic-empty", domain.FormatAnthropic, 200, `{"content":[]}`, "", false, "upstream response missing usable output", ""},
 		{"anthropic-content-object-parent", domain.FormatAnthropic, 200, `{"content":{"0":{"type":"text"}}}`, "", false, "upstream response missing usable output", ""},
@@ -569,7 +577,10 @@ func TestProbeRedirectBlocked(t *testing.T) {
 // 不用 sleep）；DeadlineExceeded 的固定文案由 TestClassifyTransportError 覆盖。
 // 两个阶段：① 响应头未到；② 响应头已到但 body 一直不结束。
 func TestProbeTimeout(t *testing.T) {
-	require.Equal(t, 30*time.Second, domain.ProbeTimeout, "单次探测总期限必须是 30s 常量（不开配置键）")
+	// 期限从 30s 提到 120s：32000 输出 token 的推理模型远超 30s，旧值会让健康
+	// 账号在推理阶段就被判超时。断言仍然写死字面量（而不是引用常量），这样常量
+	// 被改回任何值都必须显式改测试。
+	require.Equal(t, 120*time.Second, domain.ProbeTimeout, "单次探测总期限（32000 输出 token 需要更长窗口；不开配置键）")
 	require.Equal(t, 4, domain.ProbeMaxConcurrency)
 
 	t.Run("request-hangs-before-headers", func(t *testing.T) {

@@ -264,7 +264,10 @@ func (s *Service) ProbeAccount(ctx context.Context, id int64, req AccountProbeRe
 			return nil, perr
 		}
 		res.Format, res.RequestedModel, res.UpstreamModel = format, model, upstreamModel
-		res.OutputPreview = probe.FinalizePreview(res.OutputPreview)
+		// Only this lane needs the in-process preview pipeline: the static and
+		// codex lanes already ran it inside internal/probe (finalizeResult), so
+		// re-running it here would drop their truncation bit.
+		res.OutputPreview, res.PreviewTruncated = probe.FinalizePreview(res.OutputPreview)
 		res.Detail = probe.ErrorCodeDetail(res.Detail)
 		s.logProbe(id, res)
 		return &res, nil

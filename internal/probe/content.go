@@ -246,8 +246,8 @@ func (p *Prober) probeStaticSearch(ctx context.Context, spec domain.ProbeSpec) d
 	return searchRawResult(ctx, resp, callErr)
 }
 
-// searchRawResult 统一 search 静态族响应处理：200 成功 = JSON 深度守卫 +
-// （status=="completed" 或 output 非空字符串 或 results 非空数组）。
+// searchRawResult 统一 search 静态族响应处理：200 成功 = 抽到了非空可展示输出
+// （validateSearch 就是 extractSearchPreview != ""，校验面与抽取面同一个元素）。
 func searchRawResult(ctx context.Context, resp *http.Response, callErr error) domain.ProbeResult {
 	if callErr != nil {
 		return domain.ProbeResult{Error: classifyTransportError(callErr)}
@@ -270,13 +270,12 @@ func searchRawResult(ctx context.Context, resp *http.Response, callErr error) do
 		res.Detail = errorCodeDetail(body)
 		return res
 	}
-	if !validateSearch(body) {
-		res.Error = domain.ProbeErrorNoUsableOutput
-		res.Detail = errorCodeDetail(body)
+	if res.OutputPreview = extractSearchPreview(body); res.OutputPreview != "" {
+		res.Success = true
 		return res
 	}
-	res.Success = true
-	res.OutputPreview = extractSearchPreview(body)
+	res.Error = domain.ProbeErrorNoUsableOutput
+	res.Detail = errorCodeDetail(body)
 	return res
 }
 
@@ -376,24 +375,22 @@ func validateImages(body []byte) bool {
 	return data.Get("#").Int() > 0 && data.Get("0").IsObject()
 }
 
+// validateSearch 是 search 的成功判定：与 extractSearchPreview 同一个谓词。
+// 不再接受 status=="completed"（完成了不等于有可读文本）或「results 非空但
+// title/content 皆空」——没有可读文本就不是可判定输出。
 func validateSearch(body []byte) bool {
-	if len(body) == 0 || !domain.ShallowJSON(body, domain.ProbeMaxJSONDepth) || !gjson.ValidBytes(body) {
-		return false
-	}
-	r := gjson.ParseBytes(body)
-	if status := r.Get("status"); status.Type == gjson.String && status.String() == "completed" {
-		return true
-	}
-	if out := r.Get("output"); out.Type == gjson.String && out.String() != "" {
-		return true
-	}
-	results := r.Get("results")
-	return results.IsArray() && results.Get("#").Int() > 0
+	return extractSearchPreview(body) != ""
 }
 
-// ---- 安全预览抽取（仅 200 成功体；确定性字段路径） ----
+// ---- 安全预览抽取（成功体；确定性字段路径） ----
 
+// extractStaticPreview 是文本三格式唯一的抽取入口，同时充当成功判定（见
+// validateStatic）：空 body、超深 JSON、非法 JSON 都先被线性深度守卫拒绝，
+// 任何递归 gjson 解析之前就排除了上游可控的深层嵌套。
 func extractStaticPreview(format domain.RequestFormat, body []byte) string {
+	if len(body) == 0 || !domain.ShallowJSON(body, domain.ProbeMaxJSONDepth) || !gjson.ValidBytes(body) {
+		return ""
+	}
 	r := gjson.ParseBytes(body)
 	switch format {
 	case domain.FormatOpenAIChat:
@@ -408,7 +405,13 @@ func extractStaticPreview(format domain.RequestFormat, body []byte) string {
 }
 
 // extractChatPreview：按 choices 顺序取 message.content（字符串，或数组内
-// type=="text" 的 text），多个值用 "\n" 连接。
+// type=="text" 的 text）；choice 没有可用正文时退回 message.reasoning_content
+// （推理模型常把可读结论留在那里而 content 为空）；每个 tool_call 的
+// function.arguments 按序追加（args 为空串的调用跳过——发起了调用却没给参数，
+// 不是可判定内容）。多个值用 "\n" 连接。
+//
+// 这里是 chat 的**唯一**字段判据：成功判定也走它，因此凡是被认可的输出形态
+// 都必然产生非空 preview。
 func extractChatPreview(r gjson.Result) string {
 	choices := r.Get("choices")
 	if !choices.IsArray() {
@@ -416,21 +419,40 @@ func extractChatPreview(r gjson.Result) string {
 	}
 	var parts []string
 	choices.ForEach(func(_, choice gjson.Result) bool {
+		before := len(parts)
 		content := choice.Get("message.content")
+		// 先判数组：gjson 把 JSON 空串也报告为 IsArray()，所以字符串分支必须
+		// 排除空串，否则空 content 会落进数组分支并什么都不产出。
 		switch {
-		case content.Type == gjson.String:
-			parts = append(parts, content.String())
 		case content.IsArray():
 			content.ForEach(func(_, item gjson.Result) bool {
 				if item.Get("type").String() != "text" {
 					return true
 				}
-				if text := item.Get("text"); text.Type == gjson.String {
+				if text := item.Get("text"); text.Type == gjson.String && text.String() != "" {
 					parts = append(parts, text.String())
 				}
 				return true
 			})
+		case content.Type == gjson.String && content.String() != "":
+			parts = append(parts, content.String())
 		}
+		if len(parts) == before {
+			// content 缺失、空串或没有 text 块时，reasoning_content 是唯一可读输出。
+			if reasoning := choice.Get("message.reasoning_content"); reasoning.Type == gjson.String && reasoning.String() != "" {
+				parts = append(parts, reasoning.String())
+			}
+		}
+		toolCalls := choice.Get("message.tool_calls")
+		if !toolCalls.IsArray() {
+			return true
+		}
+		toolCalls.ForEach(func(_, call gjson.Result) bool {
+			if args := call.Get("function.arguments"); args.Type == gjson.String && args.String() != "" {
+				parts = append(parts, args.String())
+			}
+			return true
+		})
 		return true
 	})
 	return strings.Join(parts, "\n")
@@ -514,12 +536,6 @@ func searchPreviewFromResult(r gjson.Result) string {
 		return true
 	})
 	return strings.Join(parts, "\n")
-}
-
-// codexResponsePreview 从终态 response.completed 事件的 data.response 复用
-// responses 抽取（原始 SSE 不进入结果）。
-func codexResponsePreview(response gjson.Result) string {
-	return extractResponsesPreview(response)
 }
 
 // ---- 图片预览（base64 + 魔数校验；单张/合计/张数上限） ----

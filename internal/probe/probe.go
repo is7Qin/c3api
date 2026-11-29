@@ -131,10 +131,13 @@ func finalizeResult(spec domain.ProbeSpec, res domain.ProbeResult) domain.ProbeR
 	res.Format = spec.Format
 	res.RequestedModel = spec.RequestedModel
 	res.UpstreamModel = spec.UpstreamModel
-	res.Error = truncateBytes(res.Error, domain.ProbeErrorMaxLen)
-	res.Detail = truncateBytes(res.Detail, domain.ProbeDetailMaxLen)
+	// 丢弃截断位：上限（1024/2048）远大于固定文案与白名单错误码，截断不构成信号。
+	res.Error, _ = truncateBytes(res.Error, domain.ProbeErrorMaxLen)
+	res.Detail, _ = truncateBytes(res.Detail, domain.ProbeDetailMaxLen)
 	if res.OutputPreview != "" {
-		res.OutputPreview = truncateBytes(sanitizePreview(res.OutputPreview), domain.ProbePreviewMaxLen)
+		// 预览是规则引擎的输入：只有它被 64 KiB 截断这件事有观测价值（截断是
+		// 我们主动丢数据，规则据此降级为不可判定）。
+		res.OutputPreview, res.PreviewTruncated = truncateBytes(sanitizePreview(res.OutputPreview), domain.ProbePreviewMaxLen)
 	}
 	return res
 }
@@ -194,13 +197,11 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) domain.
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
-		if validateStatic(spec.Format, body) {
+		// 成功 ⇔ 抽到了非空可展示输出。校验面与抽取面因此是同一个元素：不再
+		// 分「先 validate 再按 200 决定是否抽取」，也不再认可任何不携带可展示
+		// 内容的形态（finish_reason、status:"completed"、output.type 非空）。
+		if res.OutputPreview = extractStaticPreview(spec.Format, body); res.OutputPreview != "" {
 			res.Success = true
-			// 文本四格式保持既有 2xx 成功语义，但 output_preview 仅在 HTTP 200
-			// 且成功判定通过后抽取（spec §4 预览抽取）。
-			if resp.StatusCode == http.StatusOK {
-				res.OutputPreview = extractStaticPreview(spec.Format, body)
-			}
 			return res
 		}
 		res.Error = domain.ProbeErrorNoUsableOutput
@@ -553,7 +554,7 @@ func staticPayload(format domain.RequestFormat, model, input string) []byte {
 		b, _ := json.Marshal(chatProbePayload{
 			Model:     model,
 			Messages:  []probeMessage{{Role: "user", Content: input}},
-			MaxTokens: 16,
+			MaxTokens: domain.ProbeDefaultOutputTokens,
 		})
 		return b
 	case domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS:
@@ -563,13 +564,13 @@ func staticPayload(format domain.RequestFormat, model, input string) []byte {
 				Role:    "user",
 				Content: []probeInputText{{Type: "input_text", Text: input}},
 			}},
-			MaxOutputTokens: 16,
+			MaxOutputTokens: domain.ProbeDefaultOutputTokens,
 		})
 		return b
 	case domain.FormatAnthropic:
 		b, _ := json.Marshal(anthProbePayload{
 			Model:     model,
-			MaxTokens: 16,
+			MaxTokens: domain.ProbeDefaultOutputTokens,
 			Messages:  []probeMessage{{Role: "user", Content: input}},
 		})
 		return b
@@ -578,66 +579,16 @@ func staticPayload(format domain.RequestFormat, model, input string) []byte {
 	}
 }
 
-// ---- 成功判定（spec §5.2；只查首元素路径，不物化上游数组） ----
+// ---- 成功判定（spec §5.2；与抽取面同一份判据） ----
 
+// validateStatic 是文本四格式（chat/responses/anthropic）的成功判定，定义只有
+// 一条：**抽到了非空可展示输出**。它直接复用抽取面（extractStaticPreview），
+// 不再另写一遍字段判据——校验面与抽取面必须是同一个元素，否则「Success=true 但
+// output_preview 为空」会让规则的 expect_regex 必然失败。
+//
+// 空 body / 超深 JSON / 非法 JSON 的拒绝也只在抽取面保留一份（那里返回空串）。
 func validateStatic(format domain.RequestFormat, body []byte) bool {
-	// 深度守卫必须先于递归的 gjson 解析：超深上游 body 直接判不可用。
-	if len(body) == 0 || !domain.ShallowJSON(body, domain.ProbeMaxJSONDepth) || !gjson.ValidBytes(body) {
-		return false
-	}
-	r := gjson.ParseBytes(body)
-	switch format {
-	case domain.FormatOpenAIChat:
-		// 父级必须是数组：`{"choices":{"0":...}}` 不是数组。
-		choices := r.Get("choices")
-		if !choices.IsArray() {
-			return false
-		}
-		first := choices.Get("0")
-		if !first.IsObject() {
-			return false
-		}
-		content := first.Get("message.content")
-		if content.Type == gjson.String && content.String() != "" {
-			return true
-		}
-		if content.IsArray() {
-			// 数组首元素必须是对象，或 chat content 允许的非空字符串；null/
-			// 标量不算可用输出（spec §5.2 / A13）。
-			item := content.Get("0")
-			if item.IsObject() || (item.Type == gjson.String && item.String() != "") {
-				return true
-			}
-		}
-		toolCalls := first.Get("message.tool_calls")
-		if toolCalls.IsArray() && toolCalls.Get("0").IsObject() {
-			return true
-		}
-		reasoning := first.Get("message.reasoning_content")
-		if reasoning.Type == gjson.String && reasoning.String() != "" {
-			return true
-		}
-		finish := first.Get("finish_reason")
-		return finish.Type == gjson.String && finish.String() != ""
-	case domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS:
-		output := r.Get("output")
-		if output.IsArray() {
-			typ := output.Get("0.type")
-			if typ.Type == gjson.String && typ.String() != "" {
-				return true
-			}
-		}
-		outputText := r.Get("output_text")
-		return outputText.Type == gjson.String && outputText.String() != ""
-	case domain.FormatAnthropic:
-		content := r.Get("content")
-		if !content.IsArray() {
-			return false
-		}
-		typ := content.Get("0.type")
-		return typ.Type == gjson.String && typ.String() != ""
-	}
-	return false
+	return extractStaticPreview(format, body) != ""
 }
 
 // ---- SSE 事件块解析（spec §5.1/§5.2） ----
@@ -825,6 +776,16 @@ func evaluateSSEBlock(block []byte) (bool, bool, string, string, string) {
 		}
 		return true, false, domain.ProbeErrorStreamFailed, detail, ""
 	}
+	if name == "response.incomplete" {
+		// 事件名同样是终态信号（与 type 分支同源）：data 可解析时只取白名单错误码，
+		// 不回显任何上游文本。
+		detail := ""
+		if len(data) > 0 && !bytes.Equal(data, sseDone) &&
+			domain.ShallowJSON(data, domain.ProbeMaxJSONDepth) && gjson.ValidBytes(data) {
+			detail = errorCodeDetail(data)
+		}
+		return true, false, domain.ProbeErrorNoUsableOutput, detail, ""
+	}
 	if len(data) == 0 || bytes.Equal(data, sseDone) {
 		return false, false, "", "", ""
 	}
@@ -839,11 +800,20 @@ func evaluateSSEBlock(block []byte) (bool, bool, string, string, string) {
 	if typ == "response.failed" || typ == "error" {
 		return true, false, domain.ProbeErrorStreamFailed, errorCodeDetail(data), ""
 	}
+	if typ == "response.incomplete" {
+		// 上游按 max_output_tokens 截断：这是「有输出但不完整」，不是传输故障。
+		// 归为 NoUsableOutput，而不是 StreamFailed——它既不是流断了，也不是账号
+		// 有问题。少了这条分支，incomplete 会落进 return false 读到 EOF，错误
+		// 文案被固定成 stream failed，健康账号因此被误判。
+		return true, false, domain.ProbeErrorNoUsableOutput, errorCodeDetail(data), ""
+	}
 	if typ == "response.completed" {
 		response := gjson.GetBytes(data, "response")
 		output := response.Get("output")
 		if output.IsArray() && output.Get("0").IsObject() {
-			return true, true, "", "", codexResponsePreview(response)
+			// 成功与预览同源：extractResponsesPreview 对 output_text 优先、
+			// output[].content[].output_text 兜底，与静态 responses 面一致。
+			return true, true, "", "", extractResponsesPreview(response)
 		}
 		return true, false, domain.ProbeErrorNoUsableOutput, "", ""
 	}
@@ -915,10 +885,12 @@ var probeErrorCodes = map[string]struct{}{
 }
 
 // FinalizePreview applies the shared preview pipeline (sanitize + 64 KiB UTF-8
-// truncation) so callers outside this package cannot forget the cap.
-func FinalizePreview(s string) string {
+// truncation) so callers outside this package cannot forget the cap. The bool
+// reports whether the 64 KiB cap actually cut the preview, so a caller can
+// surface it as domain.ProbeResult.PreviewTruncated.
+func FinalizePreview(s string) (string, bool) {
 	if s == "" {
-		return ""
+		return "", false
 	}
 	return truncateBytes(sanitizePreview(s), domain.ProbePreviewMaxLen)
 }
@@ -993,13 +965,18 @@ func classifyTransportError(err error) string {
 
 // ---- 截断（spec §5.2/§6） ----
 
-func truncateBytes(s string, max int) string {
+// truncateBytes 按 max 字节截断到 UTF-8 边界。第二个返回值表示是否真的截断：
+// 预览消费者需要它（截断是主动丢数据，规则据此降级为不可判定），而 error/detail
+// 的调用点丢弃它——它们的上限远大于固定文案，截断不构成信号。
+//
+// 返回的字符串与入参共享底层数组（不回退到 `s[:max]` 就复制），因此不引入新拷贝。
+func truncateBytes(s string, max int) (string, bool) {
 	if len(s) <= max {
-		return s
+		return s, false
 	}
 	s = s[:max]
 	for len(s) > 0 && !utf8.ValidString(s) {
 		s = s[:len(s)-1]
 	}
-	return s
+	return s, true
 }

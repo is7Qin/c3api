@@ -111,7 +111,9 @@ func probeRequestPatchSuccessBody(format domain.RequestFormat) string {
 	case domain.FormatOpenAIChat:
 		return "{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}"
 	case domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS:
-		return "{\"output\":[{\"type\":\"message\"}]}"
+		// 成功判定已收紧为「抽到非空可展示输出」：只有 output[].type 而无
+		// output_text 的响应不再算成功，这里必须给出真实可抽取文本。
+		return "{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}"
 	case domain.FormatAnthropic:
 		return "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}"
 	case domain.FormatOpenAISearch:
