@@ -246,16 +246,74 @@ func TestAnthropicServerToolUseCounts(t *testing.T) {
 	require.Equal(t, int64(3), got.WebFetch)
 }
 
+// TestAnthropicServerToolUseNonNumericKeepsPrevious quality M-2：presence 必须是
+// **JSON 数字**。子键存在但 null/true/对象 ⇒ 与「缺失」同路（保留旧值），不得把
+// 已累计计数覆盖为 0；显式 `0` 仍是数字 ⇒ 覆盖为 0（递减按最后值）。
+func TestAnthropicServerToolUseNonNumericKeepsPrevious(t *testing.T) {
+	var got domain.ToolCallCounts
+	apply := func(frame string) {
+		u, ok := anthropicUsageInterval([]byte(frame), false)
+		require.True(t, ok, "夹具必须能定位 usage：%s", frame)
+		applyServerToolUse(&got, u)
+	}
+
+	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":2}}}`)
+	require.Equal(t, int64(2), got.WebSearch)
+
+	for _, frame := range []string{
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":null}}}`,
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":true}}}`,
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":{"n":1}}}}`,
+	} {
+		apply(frame)
+		require.Equal(t, int64(2), got.WebSearch, "非数字值保留旧值：%s", frame)
+	}
+
+	// 显式 0 = 数字 presence → 覆盖为 0。
+	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":0}}}`)
+	require.Zero(t, got.WebSearch, "显式 0 覆盖旧值")
+}
+
+// --- A7 跨包类型集合一致（quality M-6）：domain.HostedToolItemTypes ↔ proxy 计费分类 ---
+
+// TestHostedToolItemTypesMatchClassifier domain 的跨包唯一来源逐项命中 proxy 侧
+// 计费分类；proxy 的零分配 []byte 常量与 domain 字面量逐字一致。新增第四类时
+// 漏改 proxy 会红。
+func TestHostedToolItemTypesMatchClassifier(t *testing.T) {
+	// proxy 侧零分配快路径常量（顺序 = domain 切片顺序：web → file → image）。
+	proxyBytes := [][]byte{webSearchCallBytes, fileSearchCallBytes, imageGenCallBytes}
+	require.Len(t, domain.HostedToolItemTypes, 3)
+	require.Len(t, proxyBytes, len(domain.HostedToolItemTypes))
+
+	// image 类走 result 非空判据；工具类无 status ⇒ 计。结果 = 三类各计 1。
+	item := outputItem{Result: []byte("x")}
+	for i, typ := range domain.HostedToolItemTypes {
+		require.Equal(t, typ, string(proxyBytes[i]),
+			"proxy 侧第 %d 个类型字面量与 domain.HostedToolItemTypes 不一致", i)
+		item.Type = proxyBytes[i]
+		class, counted := classifyOutputItem(item)
+		require.True(t, counted, "domain 类型 %q 必须被计费分类计入", typ)
+		require.Equal(t, []uint8{outputClassWeb, outputClassFile, outputClassImg}[i], class,
+			"domain 类型 %q 的类别映射", typ)
+	}
+	// 集合外类型不计数（防止 domain 来源被就地扩宽成"什么 type 都计"）。
+	_, counted := classifyOutputItem(outputItem{Type: []byte("function_call")})
+	require.False(t, counted)
+}
+
 // --- #9 四个提取入口零分配（命中/未命中两态） ---
 
 func TestOutputCountsZeroAllocs(t *testing.T) {
-	completedHit := respToolCompletedFrame(respToolItemsOutput + `,{"type":"image_generation_call","id":"i","result":"x"}`)
-	// 上面拼接会破坏 JSON（output 数组已在里面闭合）——用合法形态重建。
-	completedHit = respToolCompletedFrame(
+	completedHit := respToolCompletedFrame(
 		`[{"type":"web_search_call","id":"w","status":"completed"},` +
 			`{"type":"image_generation_call","id":"i","result":"x"}]`)
 	completedMiss := []byte(`{"type":"response.completed","response":{"id":"rsp_1"}}`)
+	// 空数组 output：定位成功但无元素（BASE `TestRespImageCountZeroAlloc` 的形态，
+	// M-3 并入）。
+	completedEmptyArray := respToolCompletedFrame(`[]`)
 	bodyHit := []byte(`{"id":"rsp_1","output":` + respToolItemsOutput + `}`)
+	// body 入口含图（result 提取路径；BASE 零分配用例形态之一）。
+	bodyImageHit := []byte(`{"id":"rsp_1","output":[{"type":"image_generation_call","id":"i1","result":"aGk="}]}`)
 	bodyMiss := []byte(`{"id":"rsp_1","object":"response"}`)
 	itemHit := respToolItemDoneFrame(`{"type":"file_search_call","id":"f","status":"completed"}`)
 	itemMiss := []byte(`{"type":"response.output_item.done","output_index":0}`)
@@ -268,7 +326,9 @@ func TestOutputCountsZeroAllocs(t *testing.T) {
 	}{
 		{"respOutputCountsCompleted 命中", func() { respOutputCountsCompleted(completedHit, true) }},
 		{"respOutputCountsCompleted 未命中", func() { respOutputCountsCompleted(completedMiss, true) }},
+		{"respOutputCountsCompleted 空数组 output", func() { respOutputCountsCompleted(completedEmptyArray, true) }},
 		{"respOutputCountsBody 命中", func() { respOutputCountsBody(bodyHit, true) }},
+		{"respOutputCountsBody 含图命中", func() { respOutputCountsBody(bodyImageHit, true) }},
 		{"respOutputCountsBody 未命中", func() { respOutputCountsBody(bodyMiss, true) }},
 		{"respItemDoneCounts 命中", func() { respItemDoneCounts(itemHit, true) }},
 		{"respItemDoneCounts 未命中", func() { respItemDoneCounts(itemMiss, true) }},
@@ -347,10 +407,16 @@ func TestRespStreamCountsDoneThenCompleted(t *testing.T) {
 
 // --- #13 只有 completed / 只有 done ---
 
+// TestRespStreamCountsCompletedOnly spec #13：只发 completed（2 个工具 item）→ 2。
+// 夹具只含工具：图片的 completed 取代语义由 #12/#55 覆盖。
 func TestRespStreamCountsCompletedOnly(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
-	c.observeCompleted(respToolCompletedFrame(respToolItemsOutput))
-	require.Equal(t, int64(3), c.toolCounts().Total(), "只发 completed（含 2 tool）→ 计 2+1")
+	c.observeCompleted(respToolCompletedFrame(
+		`[{"type":"web_search_call","id":"w1","status":"completed"},` +
+			`{"type":"file_search_call","id":"f1","status":"completed"}]`))
+	require.Equal(t, int64(2), c.toolCounts().Total(), "只发 completed（2 个工具）→ 2")
+	require.Equal(t, int64(1), c.toolCounts().WebSearch)
+	require.Equal(t, int64(1), c.toolCounts().FileSearch)
 }
 
 func TestRespStreamCountsDoneOnly(t *testing.T) {
@@ -369,12 +435,51 @@ func TestRespStreamCountsCompletedWithoutOutputKeepsDone(t *testing.T) {
 	require.Equal(t, int64(1), c.toolCounts().WebSearch, "output 缺失 → 不取代")
 	require.False(t, c.hasCompleted, "hasCompleted 仅当 response.output 定位成功")
 
-	// output 显式 null 也算「定位成功」→ 取代为 0（协议说本轮没有 output）
+	// output 显式 null **不是数组** ⇒ 与「缺失」同路：不取代、不置 hasCompleted
+	// （R2.2；旧实现把非数组当定位成功，会把 done 计数清零——少计方向）。
 	c2 := respStreamCounts{imgOn: true}
 	c2.observeItemDone(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
 	c2.observeCompleted([]byte(`{"type":"response.completed","response":{"id":"rsp_1","output":null}}`))
-	require.Zero(t, c2.toolCounts().WebSearch)
-	require.True(t, c2.hasCompleted)
+	require.Equal(t, int64(1), c2.toolCounts().WebSearch, "output:null → 不取代（保留 done 的 1）")
+	require.False(t, c2.hasCompleted)
+}
+
+// TestCompletedNonArrayOutputDoesNotReplace R2.2：response.output 存在但非数组
+// （null / 对象 / 字符串）一律不得取代 done 累加值。HTTP 车道（respStreamCounts.
+// observeCompleted）与 WS 轮（同函数）共用本判据；completed 提取入口同时受影响。
+func TestCompletedNonArrayOutputDoesNotReplace(t *testing.T) {
+	doneItem := respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`)
+	for _, tc := range []struct {
+		name   string
+		output string
+	}{
+		{"null", `null`},
+		{"object", `{"type":"message"}`},
+		{"string", `"x"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := []byte(`{"type":"response.completed","response":{"id":"rsp_1","output":` + tc.output + `}}`)
+
+			// HTTP/WS 共用入口：done 已计 1，completed 非数组 → 仍为 1。
+			c := respStreamCounts{imgOn: true}
+			c.observeItemDone(doneItem)
+			c.observeCompleted(frame)
+			require.Equal(t, int64(1), c.toolCounts().WebSearch, "非数组 output 不得取代 done")
+			require.Zero(t, c.toolCounts().FileSearch)
+			require.Equal(t, int64(0), c.imageCount())
+			require.False(t, c.hasCompleted, "hasCompleted 仅当 output 是数组")
+
+			// 静态提取入口（completed 帧形态）同样零值。
+			require.Zero(t, respOutputCountsCompleted(frame, true).Web)
+		})
+	}
+
+	// 空数组是数组：定位成功 → 取代为 0、hasCompleted=true（与 null 区分）。
+	c := respStreamCounts{imgOn: true}
+	c.observeItemDone(doneItem)
+	c.observeCompleted([]byte(`{"type":"response.completed","response":{"id":"rsp_1","output":[]}}`))
+	require.Zero(t, c.toolCounts().Total(), "空数组 = 定位成功 → 取代为 0")
+	require.True(t, c.hasCompleted)
 }
 
 // --- #15 created 不参与计数 ---
@@ -508,7 +613,7 @@ func BenchmarkRespOutputCounts(b *testing.B) {
 			imgOn: true,
 		},
 		{
-			name:  "hit_three_classes",
+			name: "hit_three_classes",
 			frame: respToolCompletedFrame(`[{"type":"web_search_call","id":"w1","status":"completed"},` +
 				`{"type":"file_search_call","id":"fs1","status":"completed"},` +
 				`{"type":"image_generation_call","id":"i1","result":"aGk="}]`),

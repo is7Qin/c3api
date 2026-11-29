@@ -36,8 +36,8 @@ func toolBillingLog(calls int64, tools domain.ToolCallCounts) *domain.UsageLog {
 func toolBillingPrices(t *testing.T) map[string]*domain.PriceEntry {
 	t.Helper()
 	return map[string]*domain.PriceEntry{
-		"gpt-4o":     proxyPricingEntry(),
-		"web_search": toolPriceRow(domain.ToolPriceKeyWebSearch, domain.DefaultWebSearchToolCallPriceMillis),
+		"gpt-4o":      proxyPricingEntry(),
+		"web_search":  toolPriceRow(domain.ToolPriceKeyWebSearch, domain.DefaultWebSearchToolCallPriceMillis),
 		"file_search": toolPriceRow(domain.ToolPriceKeyFileSearch, domain.DefaultFileSearchToolCallPriceMillis),
 		"web_fetch":   toolPriceRow(domain.ToolPriceKeyWebFetch, domain.DefaultWebFetchToolCallPriceMillis),
 	}
