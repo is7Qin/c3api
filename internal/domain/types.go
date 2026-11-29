@@ -803,6 +803,26 @@ type KeyMeta struct {
 	ServiceTierForce *ServiceTierForceMatcher
 }
 
+// HostedToolItemTypes 宿主（hosted）工具 item 的类型字面量（Responses
+// `output[].type` / `output_item.done.item.type`）——**跨包唯一来源**（spec
+// 2026-11-29 hosted-tool-call-billing §4.8/R4.8）。
+//
+// 消费方两处、判据不同，但类型集合必须一致：
+//   - `internal/proxy` 计费分类（classifyOutputItem：web/file 看 status、image 看
+//     result）；
+//   - `internal/protoconv` 转换丢弃归因（toolItemDropFields：chat/mess 目标无载体
+//     ⇒ `tool_item_<type>` 响应面计数）。
+//
+// 两包各自保留**零分配 []byte 快路径常量**（热路径不能为此引入 string 转换），
+// 一致性由两侧测试对本切片逐项钉住——新增第四类必须同时改两侧，漏改任一侧会红。
+//
+// 只读：调用方不得修改；顺序固定（web → file → image）。
+var HostedToolItemTypes = []string{
+	"web_search_call",
+	"file_search_call",
+	"image_generation_call",
+}
+
 // ToolCallCounts 宿主（hosted）工具调用拆分计数（spec 2026-11-29
 // hosted-tool-call-billing §4.1）：三类按次计费工具的**单次尝试**调用次数。
 //
@@ -895,7 +915,7 @@ type UsageLog struct {
 	// ImageCalls 图片张数（计费中间态，**不落库**；= usageTuple.calls）。
 	// 与 ToolCalls 一起把 CallCount 的组成拆成两个可独立计价的单元。
 	ImageCalls int64
-	Cost                     int64  // 毫分；错误请求（402/4xx）为 0
+	Cost       int64 // 毫分；错误请求（402/4xx）为 0
 	// RawCost 乘倍率前的原始成本（毫分；免费组 cost=0 但 raw 有值——"实际消耗"
 	// 只有 raw 能看）。回显面投影（本字段无 json tag，对齐 domain 全
 	// 结构惯例）。

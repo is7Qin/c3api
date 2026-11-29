@@ -53,6 +53,11 @@ func requireToolItemDrop(t *testing.T, dir domain.ProtocolConvert, field string)
 // TestConvertedStreamDropNoteCountsToolItems 流式落点（#56）：两个方向各一例，
 // 走 `StreamMapper` 的 `response.output_item.done`（流式只在该帧归因；completed
 // 不逐 item 计，否则同一 item 会被计多次）。
+//
+// 每例发**同一 item 的 added + done 两帧**：added 分支必须仍是 no-op、只由 done
+// 归因一次（spec Minor-3：钉住"added 分支不得改动"；若 added 也归因就是双计，本
+// 用例的"恰好 1"断言会红）。两方向的 item 类型与键前缀一致（web_search_call →
+// tool_item_web_search_call；spec §6.1 #56 的 messages 方向即 web_search）。
 func TestConvertedStreamDropNoteCountsToolItems(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -61,16 +66,21 @@ func TestConvertedStreamDropNoteCountsToolItems(t *testing.T) {
 		field string
 	}{
 		{"chat_to_resp", domain.ProtocolConvertChatToResp, "web_search_call", "tool_item_web_search_call"},
-		{"mess_to_resp", domain.ProtocolConvertMessToResp, "file_search_call", "tool_item_file_search_call"},
+		{"mess_to_resp", domain.ProtocolConvertMessToResp, "web_search_call", "tool_item_web_search_call"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ResetDropCounts()
+			item := respToolItem(tc.typ)
 			m := NewStreamMapper(tc.dir)
+			m.Map("response.output_item.added",
+				[]byte(`{"type":"response.output_item.added","output_index":0,"item":`+item+`}`))
+			require.Zero(t, DropCounts()[dropKey(tc.dir, tc.field)],
+				"output_item.added 不得归因（added 分支必须 no-op，否则 added+done 双计）")
 			m.Map("response.output_item.done",
-				[]byte(`{"type":"response.output_item.done","output_index":0,"item":`+respToolItem(tc.typ)+`}`))
+				[]byte(`{"type":"response.output_item.done","output_index":0,"item":`+item+`}`))
 			m.Finish()
-			requireToolItemDrop(t, tc.dir, tc.field)
+			requireToolItemDrop(t, tc.dir, tc.field) // 恰好 1；反方向键恒 0
 			ResetDropCounts()
 		})
 	}
@@ -140,4 +150,21 @@ func TestToolItemDropFieldsOnlyThree(t *testing.T) {
 	require.False(t, noteToolItemDrop(domain.ProtocolConvertChatToResp, "function_call"))
 	require.False(t, noteToolItemDrop(domain.ProtocolConvertChatToResp, ""))
 	ResetDropCounts()
+}
+
+// TestToolItemDropFieldsMatchDomainTypes A7 跨包类型集合一致（quality M-6）：
+// 归因表键集合必须与 domain.HostedToolItemTypes **相等** —— 新增第四类时漏改
+// 任一侧（proxy 计费分类 / 本归因表）都会红。
+func TestToolItemDropFieldsMatchDomainTypes(t *testing.T) {
+	require.Len(t, toolItemDropFields, len(domain.HostedToolItemTypes),
+		"归因表键数必须等于 domain.HostedToolItemTypes（双向相等，不是包含）")
+	for _, typ := range domain.HostedToolItemTypes {
+		field, ok := toolItemDropFields[typ]
+		require.True(t, ok, "归因表漏登记 domain 类型 %q", typ)
+		require.Equal(t, "tool_item_"+typ, field)
+	}
+	for typ := range toolItemDropFields {
+		require.Contains(t, domain.HostedToolItemTypes, typ,
+			"归因表多出 domain 未登记的类型 %q", typ)
+	}
 }

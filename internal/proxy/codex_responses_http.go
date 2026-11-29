@@ -347,9 +347,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		it, ot, tt, cr, cc int64
 		// counts 宿主工具/图片计数（spec 2026-11-29 §4.3）：单一帧入口，**采集在
 		// `if !usageTaken` 之外**——usage 只读一次，但工具/图片计数要逐帧累计。
-		counts             respStreamCounts
-		usageTaken         bool // 首个 completed 帧已取（usage 只读一次）
-		ttft               *int64
+		counts     respStreamCounts
+		usageTaken bool // 首个 completed 帧已取（usage 只读一次）
+		ttft       *int64
 		// terminalSeen 直连车道的客户端终态观察（透传：终态帧由上游产生，网关只
 		// 观察不伪造）；转换车道用 plan.terminalDone（mapper.Done）。
 		terminalSeen bool

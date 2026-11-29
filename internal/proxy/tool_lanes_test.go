@@ -120,7 +120,7 @@ func fakeAnthropicTool(t *testing.T, web, fetch int64) *httptest.Server {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
-			"content": []any{map[string]any{"type": "text", "text": "hi"}},
+			"content":     []any{map[string]any{"type": "text", "text": "hi"}},
 			"stop_reason": "end_turn", "stop_sequence": nil,
 			"usage": map[string]any{
 				"input_tokens": 3, "output_tokens": 5,
@@ -257,7 +257,10 @@ func readSSEFrames(t *testing.T, r io.Reader, n int) []string {
 
 // --- #32 流式 done + completed：取代而非相加 ---
 
-func TestProxyResponsesToolCallsStreamDedup(t *testing.T) {
+// TestProxyResponsesToolCallsCompletedReplacesDone 用例名对齐所测行为（quality
+// M-9）：done(1) + completed（同一 item）⇒ 1，测的是 **completed 整体取代 done**；
+// 真正的单帧同 id 去重由 TestImageSingleFrameIDDedup 覆盖。
+func TestProxyResponsesToolCallsCompletedReplacesDone(t *testing.T) {
 	web := `{"type":"web_search_call","id":"ws_1","status":"completed"}`
 	completed := `{"type":"response.completed","response":{"id":"rsp_1","status":"completed","output":[` + web + `],` +
 		`"usage":{"input_tokens":3,"output_tokens":5,"total_tokens":8}}}`
@@ -307,7 +310,7 @@ func TestProxyResponsesToolCallsStreamCutBeforeCompleted(t *testing.T) {
 	frames := readSSEFrames(t, resp.Body, 2)
 	require.Contains(t, frames[1], "output_item.done")
 	_ = resp.Body.Close() // 客户端切断
-	<-done                 // handler 收尾屏障：行写入发生在返回之前
+	<-done                // handler 收尾屏障：行写入发生在返回之前
 
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1, "已交付 attempt 的中止行必须落账")
@@ -512,7 +515,9 @@ func TestProxyConvertedCountsUpstreamTools(t *testing.T) {
 
 // --- #41 转换车道：Anthropic server_tool_use ---
 
-func TestProxyConvertedServerToolUse(t *testing.T) {
+// TestProxyConvertedCountsUpstreamServerToolUse 用例名对齐 spec §6.1 #41
+// （quality/spec Minor-1：旧名 TestProxyConvertedServerToolUse 少一个词）。
+func TestProxyConvertedCountsUpstreamServerToolUse(t *testing.T) {
 	up := fakeAnthropicTool(t, 2, 0)
 	store := &captureLogStore{}
 	p := toolConvertedProxy(t, up.URL, []domain.RequestFormat{domain.FormatAnthropic},
@@ -774,8 +779,6 @@ func TestProxyWSCompletedFrameOnlyCountsTools(t *testing.T) {
 // --- #45 done 帧后 RoundAborted：2 工具 + 1 图 → 3 ---
 
 func TestProxyWSRoundCountsDoneFrames(t *testing.T) {
-	img := `{"type":"image_generation_called_placeholder"}` // 占位防误用
-	_ = img
 	ft := &fakeTransport{readQueue: []fakeRead{
 		roundText(roundWireCreated("rsp_1")),
 		roundText(wsItemDone(`{"type":"web_search_call","id":"w1","status":"completed"}`)),
@@ -794,6 +797,16 @@ func TestProxyWSRoundCountsDoneFrames(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(3), rows[0].CallCount, "2 工具 + 1 图（图片门默认开）")
 	require.Equal(t, int64(7400), rows[0].Cost, "2×1000 + 5400（无 token）")
+	// 用例名声称的「done 后 RoundAborted」必须有**直接断言**，不能只靠 Cost 反推
+	// （quality M-5）。注意：RoundAborted 是**轮状态机**（rd.state，无终态帧），
+	// 不是 error_type——上游以正常关闭码（1000）收尾时 relayClassify 判
+	// relayEndUpstreamClosed，落盘行为成功行（error_type=none / 200 /
+	// commit_state=response_started）。这里钉的是该归因（若日后误记成 abort/
+	// network 会红），而非 reviewer 推测的 ErrAbort（实际不可达，见报告偏差）。
+	require.Equal(t, domain.ErrNone, rows[0].ErrorType, "上游正常关闭 → 成功行归因")
+	require.Equal(t, 200, rows[0].StatusCode)
+	require.NotNil(t, rows[0].CommitState)
+	require.Equal(t, CommitResponseStarted.String(), *rows[0].CommitState)
 }
 
 // --- #46 completed 无 usage：仍计图片（done 保留） ---
@@ -951,7 +964,7 @@ func TestProxyFailoverFirstHopNoFramesSecondHopCounts(t *testing.T) {
 
 // TestProxySearchEndpointUnchanged search 端点仍走 applyFunctionBilling：恒 1 次、
 // 单价来自 codex-search（内置兜底 1000），**不读** ToolCalls（按次端点不是宿主
-// 工具计费的对象）。
+// 工具计费的对象）。行经 buildLog 构造（生产唯一落值点）⇒ ToolCalls 恒 0。
 func TestProxySearchEndpointUnchanged(t *testing.T) {
 	bal := billing.NewBalances(fakeBalanceLoader{m: map[int64]int64{}}, nil)
 	require.NoError(t, bal.Reload(context.Background()))
@@ -961,11 +974,12 @@ func TestProxySearchEndpointUnchanged(t *testing.T) {
 		}},
 		Balances: bal,
 	}}
-	l := &domain.UsageLog{
-		RequestID: "r1", Format: domain.FormatOpenAISearch, StatusCode: 200,
-		CallCount: 1, ImageCalls: 0,
-		ToolCalls: domain.ToolCallCounts{WebSearch: 5}, // 不该被读
-	}
+	// search 车道的生产构造：buildLog(..., usageTuple{calls: 1})，无 tools 分量。
+	l := p.buildLog("r1", 0, 0, "gpt-4o", "", domain.FormatOpenAISearch, 200, domain.ErrNone,
+		usageTuple{calls: 1}, time.Now())
+	require.Equal(t, int64(1), l.CallCount, "按次端点本义：1 次")
+	require.Zero(t, l.ToolCalls.Total(), "search 行 ToolCalls 恒 0（无工具车道）")
+	require.Equal(t, int64(1), l.ImageCalls, "buildLog 唯一落值：ImageCalls = usageTuple.calls")
 	p.applyBilling(l)
 	require.Equal(t, int64(1000), l.Cost, "search 恒 1 次 × 1000")
 	require.NotNil(t, l.PricePerCallMillis)
@@ -974,6 +988,11 @@ func TestProxySearchEndpointUnchanged(t *testing.T) {
 
 // TestProxyImagesFormatUnchanged /v1/images/* 仍走 applyImageBilling：只有图片
 // 张数，工具分量不参与（N5）。
+//
+// 两段：① 生产形态（经 buildLog，ImageCalls = 张数、ToolCalls 恒 0）；
+// ② 防御形态（手搓 CallCount 已扩义 = ImageCalls + ToolCalls.Total() 的行）——
+// applyImageBilling 读**显式 ImageCalls**，不按扩义后的 CallCount 给工具计时
+// （quality M-8 的 latent 陷阱；applyImageBilling 已改读 ImageCalls）。
 func TestProxyImagesFormatUnchanged(t *testing.T) {
 	bal := billing.NewBalances(fakeBalanceLoader{m: map[int64]int64{}}, nil)
 	require.NoError(t, bal.Reload(context.Background()))
@@ -981,14 +1000,24 @@ func TestProxyImagesFormatUnchanged(t *testing.T) {
 	entry := proxyPricingEntry()
 	entry.PricePerImage = &v
 	p := &Proxy{bill: &BillingHooks{Resolver: &fakePriceLookup{entries: map[string]*domain.PriceEntry{"gpt-4o": entry}}, Balances: bal}}
-	l := &domain.UsageLog{
-		RequestID: "r1", Model: "gpt-4o", Format: domain.FormatOpenAIImages, StatusCode: 200,
-		CallCount: 2, ImageCalls: 2,
-		ToolCalls: domain.ToolCallCounts{WebSearch: 5}, // 不该被读
-	}
+
+	l := p.buildLog("r1", 0, 0, "gpt-4o", "", domain.FormatOpenAIImages, 200, domain.ErrNone,
+		usageTuple{calls: 2}, time.Now())
+	require.Equal(t, int64(2), l.ImageCalls)
+	require.Equal(t, int64(2), l.CallCount)
+	require.Zero(t, l.ToolCalls.Total(), "images 行 ToolCalls 恒 0（无工具车道）")
 	p.applyBilling(l)
 	require.Equal(t, int64(10800), l.Cost, "2 张 × 5400（工具分量不参与）")
 	require.Equal(t, int64(5400), *l.PricePerCallMillis)
+
+	// ② CallCount 含工具（违反 buildLog 不变量的手搓行）：图片分量只认 ImageCalls。
+	expanded := &domain.UsageLog{
+		RequestID: "r2", Model: "gpt-4o", Format: domain.FormatOpenAIImages, StatusCode: 200,
+		CallCount: 2 + 5, ImageCalls: 2, ToolCalls: domain.ToolCallCounts{WebSearch: 5},
+	}
+	p.applyBilling(expanded)
+	require.Equal(t, int64(10800), expanded.Cost, "工具 5 次不得按图片单价计时")
+	require.Equal(t, int64(5400), *expanded.PricePerCallMillis)
 }
 
 // --- #53 api_key 模板同样计数图片（非流式 / 流式 / WS） ---

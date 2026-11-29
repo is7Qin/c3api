@@ -417,6 +417,12 @@ func (p *Proxy) applyMultiplierLog(l *domain.UsageLog, raw int64) {
 }
 
 // applyImageBilling 生图计费（统一 PriceEntry image 分量）。
+//
+// 读**显式分量** `l.ImageCalls` 而不是 `l.CallCount`（quality M-8）：后者已扩义为
+// `ImageCalls + ToolCalls.Total()`（spec R6.1），在 images 行上两者今天恒等
+// （buildLog 是唯一落值点，`/v1/images` 车道无工具计数），但读显式分量后
+// "CallCount 扩义"不再隐式耦合本分支——将来若有人在 images 行带 ToolCalls，
+// 这里也不会按图片单价给工具计时。
 func (p *Proxy) applyImageBilling(l *domain.UsageLog) {
 	if p.bill == nil || p.bill.Resolver == nil {
 		return
@@ -434,13 +440,20 @@ func (p *Proxy) applyImageBilling(l *domain.UsageLog) {
 		l.BillingTier = "no_price"
 		return
 	}
-	if l.CallCount > 0 && rp.PricePerImage != nil {
+	if l.ImageCalls > 0 && rp.PricePerImage != nil {
 		l.PricePerCallMillis = rp.PricePerImage
 	}
-	cost := billing.ImageCostFromResolved(rp, l.InputTokens, l.OutputTokens, l.CallCount)
+	cost := billing.ImageCostFromResolved(rp, l.InputTokens, l.OutputTokens, l.ImageCalls)
 	p.applyMultiplierLog(l, cost)
 }
 
+// applyFunctionBilling 按次端点（/v1/alpha/search）计费：`l.CallCount` 在这里是
+// **按次端点的本义**（每次 1），不是扩义后的「图片+工具」聚合值。
+//
+// 该 format 行 ToolCalls 恒 0：唯一落值点 buildLog 的 CallCount =
+// usageTuple.calls + tools.Total()，而 search 车道只传 `usageTuple{calls: 1}`
+// （forward_search.go），无工具车道、也不读 ToolCalls——扩义不改变本分支语义。
+// （quality M-8 的另一半即此注释：保持读 CallCount，但不让它变成隐式耦合。）
 func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 	if p.bill == nil || p.bill.Resolver == nil {
 		return

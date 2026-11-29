@@ -531,7 +531,12 @@ func outputItemDupID(ids *[16][]byte, n *int, id []byte) bool {
 
 // completedOutputInterval 定位 completed 帧的 response.output 值区间
 // （completed 帧形态：先定位 "response" 对象，再定位其内 "output"——嵌套同名键
-// 不误定位）。ok=false ⇒ output 缺失（R2.2：不取代已有 done 计数）。
+// 不误定位）。ok=false ⇒ output 缺失**或非数组**（R2.2：不取代已有 done 计数）。
+//
+// 「定位成功」= 键存在**且值是 JSON 数组**：scanKeyValue 对 null/标量/对象同样
+// 返回 ok（skipValue 接受全部 JSON 值），若不校验首字节，`"output":null` /
+// `"output":{…}` / `"output":"…"` 会把已观测的 done 累加值清零（少计少收）。
+// scanKeyValue 的值区间已跳过前导空白；这里再取首非空白字节是防御性兜底。
 func completedOutputInterval(data []byte) ([]byte, bool) {
 	respStart, respEnd, ok := scanKeyValue(data, responseKeyBytes)
 	if !ok {
@@ -542,7 +547,11 @@ func completedOutputInterval(data []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	return sub[outStart:outEnd], true
+	raw := sub[outStart:outEnd]
+	if i := skipSpace(raw, 0); i >= len(raw) || raw[i] != '[' {
+		return nil, false
+	}
+	return raw, true
 }
 
 // respOutputCountsCompleted completed 帧/事件（response.output 信封——流式
@@ -616,12 +625,21 @@ func anthropicServerToolUse(usage []byte) serverToolUse {
 
 // scanFieldInt64Present 同 scanFieldInt64，但区分「缺失」与「显式 0」
 // （presence 覆盖语义的判据；usage 计数字段专用）。
+//
+// JSON 数字判据（quality M-2）：命中键后值区间首个非空白字节必须 ∈ `-`/`0`..`9`，
+// 否则返回 (0,false) —— 与「缺失」同路、保留旧值。scanKeyValue 对 null/true/{…}
+// /"…" 同样返回 ok，若不校验，畸形 server_tool_use 子键会把此前累计的计数**清零**
+// （少计）；serverToolUse 结构体注释（「缺失/非数字 → 保留」）即本判据。
 func scanFieldInt64Present(raw []byte, key []byte) (int64, bool) {
 	s, e, ok := scanKeyValue(raw, key)
 	if !ok {
 		return 0, false
 	}
-	return scanIntValue(raw[s:e]), true
+	v := raw[s:e]
+	if len(v) == 0 || v[0] != '-' && (v[0] < '0' || v[0] > '9') {
+		return 0, false
+	}
+	return scanIntValue(v), true
 }
 
 // applyServerToolUse 按键 presence 覆盖宿主工具计数（R2.3 唯一实现，六个

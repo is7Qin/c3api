@@ -115,7 +115,8 @@ func TestLiteLLMSyncKeepsToolSeeds(t *testing.T) {
 		require.Equal(t, domain.PricingSourceManual, pe.Source, "%s 种子行不得被 litellm 覆盖", want.model)
 		require.Equal(t, domain.PriceModeCall, pe.Mode, "%s 必须仍是 mode=call", want.model)
 		require.NotNil(t, pe.PricePerCall)
-		require.Equal(t, want.price, *pe.PricePerCall, "%s 价不得被同步改写", want.model)	}
+		require.Equal(t, want.price, *pe.PricePerCall, "%s 价不得被同步改写", want.model)
+	}
 	// 普通模型照常入库（守卫只保护 manual 行）。
 	pe, err := repos.PriceEntries.GetPriceEntry(ctx, "pg-litellm-ordinary-model")
 	require.NoError(t, err)
