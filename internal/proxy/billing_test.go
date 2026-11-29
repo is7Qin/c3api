@@ -46,6 +46,22 @@ func proxyPricingVariants() []*domain.PriceVariant {
 	}
 }
 
+// proxyPricingUltrafastVariant ultrafast 档测试变体（HTTP/WS 用例共用；seq 3
+// 顺延既有夹具）：四分量齐全，3/5 tokens → 780 毫分；WS 带缓存读数见
+// caller_responses_ws_test.go（722 毫分）。测试夹具的 Seq 字面量属固定数据。
+func proxyPricingUltrafastVariant() *domain.PriceVariant {
+	return &domain.PriceVariant{
+		Seq: 3, ServiceTier: new("ultrafast"),
+		SetInputPerM: new(int64(6e7)), SetOutputPerM: new(int64(1.2e8)),
+		SetCacheReadPerM: new(int64(30000)), SetCacheCreationPerM: new(int64(750000)),
+	}
+}
+
+// proxyPricingVariantsWithUltrafast 既有 priority/fast 夹具 + ultrafast 变体。
+func proxyPricingVariantsWithUltrafast() []*domain.PriceVariant {
+	return append(proxyPricingVariants(), proxyPricingUltrafastVariant())
+}
+
 //go:fix inline
 func strPtr(s string) *string { return new(s) }
 
@@ -821,6 +837,145 @@ func TestProxyBillingTierFastPolicyPassthrough(t *testing.T) {
 	require.Equal(t, int64(260), store.logs[0].Cost, "passthrough 按 fast 档计费：130×2.0 = 260")
 }
 
+// ultrafastChatUpstream 假上游：记录收到的 service_tier 原值（nil = 字段缺失）
+// 并返回非流式 usage 3/5——ultrafast 透传/剥离用例共用。
+func ultrafastChatUpstream(t *testing.T) (*httptest.Server, <-chan any) {
+	t.Helper()
+	got := make(chan any, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		got <- body["service_tier"]
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "c1", "object": "chat.completion", "model": body["model"],
+			"usage": map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, got
+}
+
+// TestProxyBillingTierUltrafast service_tier=ultrafast（passthrough 默认）：
+// 独立档计费（3×6e7 + 5×1.2e8 = 780 毫分 ≠ auto 130 / priority 210 / fast 260）；
+// BillingTier 落 ultrafast；上游收到原字段。
+func TestProxyBillingTierUltrafast(t *testing.T) {
+	up, gotTier := ultrafastChatUpstream(t)
+	store := &captureLogStore{}
+	p := newTestProxyBillingLogs(t, up.URL, &fakePriceLookup{
+		entries:  map[string]*domain.PriceEntry{"gpt-4o": proxyPricingEntry()},
+		variants: map[string][]*domain.PriceVariant{"gpt-4o": proxyPricingVariantsWithUltrafast()},
+	}, nil, store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-4o","service_tier":"ultrafast","messages":[]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+	require.Equal(t, 200, rec.Code, "body=%s", rec.Body.String())
+	require.Equal(t, "ultrafast", <-gotTier, "passthrough（默认）：上游收到原字段")
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1)
+	require.Equal(t, "ultrafast", store.logs[0].BillingTier, "service_tier=ultrafast → BillingTier=ultrafast 落库")
+	require.Equal(t, int64(780), store.logs[0].Cost, "ultrafast 单价档：3×6e7+5×1.2e8 → 780 毫分")
+}
+
+// TestProxyBillingTierUltrafastFallback 模型无 ultrafast 变体（litellm 缺
+// *_ultrafast 键的同义形态）：仍识别为 ultrafast 档、回落基础价 130——证明
+// tier 未被误 alias 成 priority/fast。
+func TestProxyBillingTierUltrafastFallback(t *testing.T) {
+	up := fakeOpenAI(t, "")
+	defer up.Close()
+	store := &captureLogStore{}
+	p := newTestProxyBillingLogs(t, up.URL, &fakePriceLookup{
+		entries:  map[string]*domain.PriceEntry{"gpt-4o": proxyPricingEntry()},
+		variants: map[string][]*domain.PriceVariant{"gpt-4o": proxyPricingVariants()}, // priority+fast 在、ultrafast 缺
+	}, nil, store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-4o","service_tier":"ultrafast","messages":[]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+	require.Equal(t, 200, rec.Code, "body=%s", rec.Body.String())
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1)
+	require.Equal(t, "ultrafast", store.logs[0].BillingTier, "无变体也仍落 ultrafast 档")
+	require.Equal(t, int64(130), store.logs[0].Cost, "无 ultrafast 变体 → 回落基础价 130（非 priority 210 / fast 260）")
+}
+
+// TestProxyBillingTierUltrafastPolicyStrip ultrafast 档 strip 策略：转发体删
+// service_tier；剥离路径计费照常（tier 已提取 → ultrafast 单价 780）。
+func TestProxyBillingTierUltrafastPolicyStrip(t *testing.T) {
+	up, gotTier := ultrafastChatUpstream(t)
+	store := &captureLogStore{}
+	p := newTestProxyBillingLogs(t, up.URL, &fakePriceLookup{
+		entries:  map[string]*domain.PriceEntry{"gpt-4o": proxyPricingEntry()},
+		variants: map[string][]*domain.PriceVariant{"gpt-4o": proxyPricingVariantsWithUltrafast()},
+	}, func(billing.Tier) billing.TierPolicyMode { return billing.TierPolicyStrip }, store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-4o","service_tier":"ultrafast","messages":[]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+	require.Equal(t, 200, rec.Code, "body=%s", rec.Body.String())
+	require.Nil(t, <-gotTier, "strip 策略：上游不得收到 service_tier 字段")
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1)
+	require.Equal(t, "ultrafast", store.logs[0].BillingTier, "剥离路径计费照常（tier 已提取）")
+	require.Equal(t, int64(780), store.logs[0].Cost, "剥离路径按 ultrafast 单价计费")
+}
+
+// TestProxyBillingTierUltrafastPolicyReject ultrafast 档 reject 策略：直接 400，
+// 不转发上游、不占槽、无 usage_logs 明细；err_logs.billing_tier 落 ultrafast。
+func TestProxyBillingTierUltrafastPolicyReject(t *testing.T) {
+	var hits atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(500)
+	}))
+	defer up.Close()
+	store := &captureLogStore{}
+	p := newTestProxyBillingLogs(t, up.URL, &fakePriceLookup{
+		entries:  map[string]*domain.PriceEntry{"gpt-4o": proxyPricingEntry()},
+		variants: map[string][]*domain.PriceVariant{"gpt-4o": proxyPricingVariantsWithUltrafast()},
+	}, func(billing.Tier) billing.TierPolicyMode { return billing.TierPolicyReject }, store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-4o","service_tier":"ultrafast","messages":[]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code, "body=%s", rec.Body.String())
+	require.Zero(t, hits.Load(), "reject 不得转发上游")
+	ri, ok := p.sched.Runtime(1)
+	require.True(t, ok)
+	require.Zero(t, ri.Concurrency, "reject 路径并发槽必须释放（acquire defer）")
+	require.Zero(t, p.rec.Pending(), "预用量拒绝不产生明细 pending")
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	require.NoError(t, p.errlog.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1, "拒绝行走 err_logs（usage_logs 无明细）")
+	require.Equal(t, domain.ErrBilling, store.logs[0].ErrorType)
+	require.Equal(t, http.StatusBadRequest, store.logs[0].StatusCode)
+	require.Equal(t, "ultrafast", store.logs[0].BillingTier, "拒绝记录带 tier（rm 已注入 ctx）")
+}
+
 // TestProxyBillingNoPriceDefenseAtFinish 运行时防御：预检通过后快照被删（竞态）→
 // applyBilling Warn + BillingTier="no_price" + cost 0（不按 0 计价也不炸）。
 func TestProxyBillingNoPriceDefenseAtFinish(t *testing.T) {
@@ -1016,7 +1171,7 @@ func TestProxyBillingDisabledPassthrough(t *testing.T) {
 
 // TestExtractTier extractTier 纯函数单测（HTTP 与 resp-ws 共用）：auto 兜底
 // （缺失/空/未知值/null）、类型错误（非 string/null → error）、priority/flex/
-// fast 归一化（大小写不敏感、去空格）。
+// fast/ultrafast 四档归一化（大小写不敏感、去空格）。
 func TestExtractTier(t *testing.T) {
 	cases := []struct {
 		name string
@@ -1032,8 +1187,10 @@ func TestExtractTier(t *testing.T) {
 		{"fast", `{"service_tier":"fast"}`, billing.TierFast, false},
 		{"priority", `{"service_tier":"priority"}`, billing.TierPriority, false},
 		{"flex", `{"service_tier":"flex"}`, billing.TierFlex, false},
+		{"ultrafast", `{"service_tier":"ultrafast"}`, billing.TierUltrafast, false},
 		{"大小写不敏感", `{"service_tier":"FAST"}`, billing.TierFast, false},
 		{"去空格", `{"service_tier":" flex "}`, billing.TierFlex, false},
+		{"ultrafast 大小写+空格", `{"service_tier":" ULTRAFAST "}`, billing.TierUltrafast, false},
 		{"数字 → 类型错误", `{"service_tier":123}`, billing.TierAuto, true},
 		{"布尔 → 类型错误", `{"service_tier":true}`, billing.TierAuto, true},
 	}

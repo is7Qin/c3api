@@ -25,7 +25,7 @@ func (s *Service) GetSettings(ctx context.Context) ([]*domain.Setting, error) {
 // PolicyValues 枚举域派生，消双处同步——注册表是唯一事实源，新增策略 key 只改
 // 注册表一处，此处随派生自动跟随；非法值 → 400，见 UpdateSetting）。
 var serviceTierPolicyKeys = func() map[string][]string {
-	m := make(map[string][]string, 3)
+	m := make(map[string][]string, 5) // 4 个 service_tier 策略键 + mail.tls
 	for _, d := range domain.DefaultSettings {
 		if len(d.PolicyValues) > 0 {
 			m[d.Key] = d.PolicyValues

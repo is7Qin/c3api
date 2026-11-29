@@ -248,13 +248,21 @@ func (s *Service) ReplacePriceVariants(ctx context.Context, model string, varian
 	return out, nil
 }
 
+// ServiceTierPolicy service_tier 转发策略：四个明确档位各取自己的 settings
+// 键；TierAuto/未知档 → passthrough（proxy 侧对 auto 短路不查策略）。
 func (s *Service) ServiceTierPolicy(tier billing.Tier) billing.TierPolicyMode {
-	key := "service_tier_policy_priority"
-	if tier == billing.TierFlex {
+	var key string
+	switch tier {
+	case billing.TierPriority:
+		key = "service_tier_policy_priority"
+	case billing.TierFlex:
 		key = "service_tier_policy_flex"
-	}
-	if tier == billing.TierFast {
+	case billing.TierFast:
 		key = "service_tier_policy_fast"
+	case billing.TierUltrafast:
+		key = "service_tier_policy_ultrafast"
+	default:
+		return billing.TierPolicyPassthrough
 	}
 	switch s.settingValue(key) {
 	case "strip":

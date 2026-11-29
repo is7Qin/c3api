@@ -94,8 +94,8 @@ type UpstreamCaller interface {
 // 由 handleFormat 的 scanKeys 单遍提取直接判定——同语义不同入口）：gjson 顶层
 // 读取零分配；类型错误（非 string/null）→ error（WS 错误帧语义，调用方决定
 // 写出与拒绝记录）；空/未知 → TierAuto（auto 兜底，无 hasTier 返回——
-// TierPolicy 只对 priority/flex/fast 生效，auto 恒透传不策略，hasTier 无独立
-// 信息量）。
+// TierPolicy 只对 priority/flex/fast/ultrafast 四档生效，auto 恒透传不策略，
+// hasTier 无独立信息量）。
 func extractTier(body []byte) (billing.Tier, error) {
 	tierVal := gjson.GetBytes(body, "service_tier")
 	if tierVal.Type != gjson.String && tierVal.Type != gjson.Null {
@@ -320,7 +320,7 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, w http.Respo
 		if p.bill != nil {
 			rm.tier = tier
 			rm.hasTier = true
-			if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast) && p.bill.TierPolicy != nil {
+			if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast || tier == billing.TierUltrafast) && p.bill.TierPolicy != nil {
 				switch p.bill.TierPolicy(tier) {
 				case billing.TierPolicyStrip:
 					if body, err = stripServiceTier(body); err != nil {

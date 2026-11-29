@@ -53,6 +53,46 @@ func TestResolveEntryPrices_CacheOverrides(t *testing.T) {
 	require.Equal(t, int64(1000), *rp.InputPerM)
 }
 
+// TestResolveEntryPricesUltrafastTier ultrafast 独立档解析：tier="ultrafast"
+// 命中 ultrafast 变体（不落 priority/flex/above）；tier="auto" 长上下文命中
+// 无条件 above 变体（tier 变体不得误命中 auto）。
+func TestResolveEntryPricesUltrafastTier(t *testing.T) {
+	entry := &PriceEntry{
+		Model: "gpt-6.2-sol", Mode: PriceModeToken,
+		InputPerM: new(int64(200000)), OutputPerM: new(int64(1000000)),
+	}
+	priIn := int64(400000)
+	flexIn := int64(100000)
+	ultraIn, ultraOut := int64(600000), int64(3000000)
+	ultraRead, ultraCreation := int64(30000), int64(750000)
+	aboveMin := int64(272000)
+	aboveIn, aboveOut := int64(400000), int64(1500000)
+	variants := []*PriceVariant{
+		{Model: "gpt-6.2-sol", Seq: 1, ServiceTier: new("priority"), SetInputPerM: &priIn},
+		{Model: "gpt-6.2-sol", Seq: 2, ServiceTier: new("flex"), SetInputPerM: &flexIn},
+		{Model: "gpt-6.2-sol", Seq: 3, ServiceTier: new("ultrafast"), SetInputPerM: &ultraIn, SetOutputPerM: &ultraOut, SetCacheReadPerM: &ultraRead, SetCacheCreationPerM: &ultraCreation},
+		{Model: "gpt-6.2-sol", Seq: 4, CtxMin: &aboveMin, SetInputPerM: &aboveIn, SetOutputPerM: &aboveOut},
+	}
+
+	// tier=ultrafast：命中自己的变体（值 = 该变体 set 值，不落 priority/flex/above）
+	rp, ok := ResolveEntryPrices(entry, variants, "ultrafast", 1000, time.Now())
+	require.True(t, ok)
+	require.NotNil(t, rp.VariantSeq)
+	require.Equal(t, 3, *rp.VariantSeq, "ultrafast 变体（seq 3）")
+	require.Equal(t, ultraIn, *rp.InputPerM)
+	require.Equal(t, ultraOut, *rp.OutputPerM)
+	require.Equal(t, ultraRead, *rp.CacheReadPerM)
+	require.Equal(t, ultraCreation, *rp.CacheWritePerM)
+
+	// tier=auto 且 promptTokens ≥ above 阈值：命中无条件 above 变体
+	rp, ok = ResolveEntryPrices(entry, variants, "auto", 300000, time.Now())
+	require.True(t, ok)
+	require.NotNil(t, rp.VariantSeq)
+	require.Equal(t, 4, *rp.VariantSeq, "auto 不命中任何 tier 变体，落 above")
+	require.Equal(t, aboveIn, *rp.InputPerM)
+	require.Equal(t, aboveOut, *rp.OutputPerM)
+}
+
 func TestResolveEntryPrices_MultBPClamp(t *testing.T) {
 	base := int64(1000000)
 	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: new(base), OutputPerM: new(base)}

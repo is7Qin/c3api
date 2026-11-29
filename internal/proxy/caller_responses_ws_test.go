@@ -1116,6 +1116,128 @@ func TestResponsesWSBillingTierReject(t *testing.T) {
 	require.Equal(t, "fast", store.logs[0].BillingTier, "拒绝记录带 tier（rm 已注入 ctx）")
 }
 
+// TestResponsesWSBillingTierUltrafast ultrafast 档（passthrough 默认）：首帧原样
+// 透传；BillingTier=ultrafast 落库；Cost 722 = 2×6e7 + 5×1.2e8 + 1×30000 +
+// 3×750000（(722,280,000+5e5)/1e6 = 722）；缓存单价快照 30000/750000 端到端。
+func TestResponsesWSBillingTierUltrafast(t *testing.T) {
+	hooks := &fakeWSHooks{frameLimit: 1}
+	up := fakeResponsesWS(t, hooks)
+	defer up.Close()
+	store := &captureLogStore{}
+	p, srv := wsTestProxyBilling(t, up.URL, &fakePriceLookup{
+		entries:  map[string]*domain.PriceEntry{"gpt-4o": proxyPricingEntry()},
+		variants: map[string][]*domain.PriceVariant{"gpt-4o": proxyPricingVariantsWithUltrafast()},
+	}, nil, store)
+
+	c := dialResponsesWS(t, srv)
+	defer c.CloseNow()
+	require.NoError(t, c.Write(context.Background(), websocket.MessageText,
+		[]byte(`{"type":"response.create","model":"gpt-4o","service_tier":"ultrafast","input":"hi"}`)))
+	for range 4 { // created/delta/completed/echo → 关闭
+		_ = readResponsesWSFrame(t, c)
+	}
+	readResponsesWSClose(t, c, websocket.StatusNormalClosure)
+
+	hooks.mu.Lock()
+	require.Len(t, hooks.frames, 1)
+	require.Contains(t, hooks.frames[0], `"service_tier":"ultrafast"`, "passthrough（默认）：首帧原样透传")
+	hooks.mu.Unlock()
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1)
+	lg := store.logs[0]
+	require.Equal(t, "ultrafast", lg.BillingTier, "WS service_tier=ultrafast → BillingTier=ultrafast 落库")
+	require.Equal(t, int64(722), lg.Cost, "2×6e7 + 5×1.2e8 + 1×30000 + 3×750000 → 722 毫分")
+	require.Equal(t, int64(30000), *lg.PriceCacheReadMillis, "缓存读单价快照（ultrafast 变体端到端）")
+	require.Equal(t, int64(750000), *lg.PriceCacheCreationMillis, "缓存写单价快照（ultrafast 变体端到端）")
+}
+
+// TestResponsesWSBillingTierUltrafastPolicyStrip ultrafast 档 strip 策略：首帧
+// 改写点删 service_tier 字段——上游帧不含该字段；剥离路径计费照常 722。
+func TestResponsesWSBillingTierUltrafastPolicyStrip(t *testing.T) {
+	hooks := &fakeWSHooks{frameLimit: 1}
+	up := fakeResponsesWS(t, hooks)
+	defer up.Close()
+	store := &captureLogStore{}
+	p, srv := wsTestProxyBilling(t, up.URL, &fakePriceLookup{
+		entries:  map[string]*domain.PriceEntry{"gpt-4o": proxyPricingEntry()},
+		variants: map[string][]*domain.PriceVariant{"gpt-4o": proxyPricingVariantsWithUltrafast()},
+	}, func(billing.Tier) billing.TierPolicyMode { return billing.TierPolicyStrip }, store)
+
+	c := dialResponsesWS(t, srv)
+	defer c.CloseNow()
+	require.NoError(t, c.Write(context.Background(), websocket.MessageText,
+		[]byte(`{"type":"response.create","model":"gpt-4o","service_tier":"ultrafast","input":"hi"}`)))
+	for range 4 {
+		_ = readResponsesWSFrame(t, c)
+	}
+	readResponsesWSClose(t, c, websocket.StatusNormalClosure)
+
+	hooks.mu.Lock()
+	require.Len(t, hooks.frames, 1)
+	require.NotContains(t, hooks.frames[0], "service_tier", "strip 策略：上游帧不得含 service_tier 字段")
+	hooks.mu.Unlock()
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1)
+	lg := store.logs[0]
+	require.Equal(t, "ultrafast", lg.BillingTier, "剥离路径计费照常（tier 已提取）")
+	require.Equal(t, int64(722), lg.Cost, "strip 路径同 ultrafast 单价：722 毫分")
+}
+
+// TestResponsesWSBillingTierUltrafastPolicyReject ultrafast 档 reject 策略：
+// Select 前拒绝——客户端收到 error 事件帧 + 1000 关闭，上游零命中；ErrBilling
+// 走 err_logs（usage_logs 无明细），拒绝记录 tier=ultrafast。
+func TestResponsesWSBillingTierUltrafastPolicyReject(t *testing.T) {
+	hooks := &fakeWSHooks{}
+	up := fakeResponsesWS(t, hooks)
+	defer up.Close()
+	store := &captureLogStore{}
+	p, srv := wsTestProxyBilling(t, up.URL, &fakePriceLookup{
+		entries:  map[string]*domain.PriceEntry{"gpt-4o": proxyPricingEntry()},
+		variants: map[string][]*domain.PriceVariant{"gpt-4o": proxyPricingVariantsWithUltrafast()},
+	}, func(billing.Tier) billing.TierPolicyMode { return billing.TierPolicyReject }, store)
+
+	c := dialResponsesWS(t, srv)
+	defer c.CloseNow()
+	require.NoError(t, c.Write(context.Background(), websocket.MessageText,
+		[]byte(`{"type":"response.create","model":"gpt-4o","service_tier":"ultrafast","input":"hi"}`)))
+	frame := readResponsesWSFrame(t, c)
+	var ev struct {
+		Type  string `json:"type"`
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(frame, &ev))
+	require.Equal(t, "error", ev.Type)
+	require.Equal(t, "service_tier rejected by gateway policy", ev.Error.Message)
+	readResponsesWSClose(t, c, websocket.StatusNormalClosure)
+
+	hooks.mu.Lock()
+	require.Empty(t, hooks.frames, "reject 在 Select 前：不得拨号上游")
+	hooks.mu.Unlock()
+	require.Zero(t, p.rec.Pending(), "预用量拒绝不产生明细 pending")
+
+	// 记录投递与错误帧写出并发：等 enqueue 落地（或已入队）再排空。
+	require.Eventually(t, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return len(store.logs) >= 1 || p.errlog.Queued() > 0
+	}, 3*time.Second, 10*time.Millisecond, "reject 必须投递 err_logs")
+	require.NoError(t, p.errlog.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1, "拒绝行走 err_logs（usage_logs 无明细）")
+	require.Equal(t, domain.ErrBilling, store.logs[0].ErrorType)
+	require.Equal(t, http.StatusBadRequest, store.logs[0].StatusCode)
+	require.Equal(t, "ultrafast", store.logs[0].BillingTier, "拒绝记录带 tier（rm 已注入 ctx）")
+}
+
 // TestResponsesWSBillingTierTypeError 类型错误（非 string/null）：400 错误帧 +
 // 无记录（同 HTTP caller.go 类型错误 400 无记录语义；ErrBilling 只用于 reject
 // 路径），不升级。

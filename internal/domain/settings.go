@@ -21,15 +21,17 @@ var DefaultSettings = []Setting{
 	{Key: "price_source_url", Type: SettingTypeString,
 		Value: "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"},
 	{Key: "price_sync_cron", Type: SettingTypeString, Value: "0 3 * * *"}, // cron 表达式（gronx 解析）
-	// service_tier 转发策略（计费）：priority/flex/fast 请求分别按对应 key
-	// 处理转发体——passthrough（默认，原样转发）/ strip（删除该字段）/ reject
-	// （400 拒绝，不转发）；auto/空恒透传。PolicyValues 枚举域是值域单一事实源
-	// （service.UpdateSetting 校验从注册表派生，见 setting.go）。
+	// service_tier 转发策略（计费）：priority/flex/fast/ultrafast 请求分别按
+	// 对应 key 处理转发体——passthrough（默认，原样转发）/ strip（删除该字段）
+	// / reject（400 拒绝，不转发）；auto/空恒透传。PolicyValues 枚举域是值域
+	// 单一事实源（service.UpdateSetting 校验从注册表派生，见 setting.go）。
 	{Key: "service_tier_policy_priority", Type: SettingTypeString, Value: "passthrough",
 		PolicyValues: []string{"passthrough", "strip", "reject"}},
 	{Key: "service_tier_policy_flex", Type: SettingTypeString, Value: "passthrough",
 		PolicyValues: []string{"passthrough", "strip", "reject"}},
 	{Key: "service_tier_policy_fast", Type: SettingTypeString, Value: "passthrough",
+		PolicyValues: []string{"passthrough", "strip", "reject"}},
+	{Key: "service_tier_policy_ultrafast", Type: SettingTypeString, Value: "passthrough",
 		PolicyValues: []string{"passthrough", "strip", "reject"}},
 	// 邮件服务（email service）：全部走运行时设置，非 config.toml。
 	{Key: "mail.enabled", Type: SettingTypeSwitch, Value: "false"},
