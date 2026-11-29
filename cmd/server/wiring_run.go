@@ -34,6 +34,7 @@ import (
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/server"
+	"github.com/is7qin/c3api/internal/service"
 	"github.com/is7qin/c3api/internal/snapshot"
 	"github.com/is7qin/c3api/internal/supplier"
 	"github.com/is7qin/c3api/internal/usage"
@@ -87,6 +88,11 @@ var workerOrder = []workerSlot{
 	{name: "statsAgg"},
 	{name: "qualityFlowOwner"},
 	{name: "qualitySync"},
+	// probeRules 是探测规则巡检（spec-probe-rules §3.8）。放在 quality 之后、
+	// 与其它"周期扫表"类 worker 同段：它每 tick 读一次启用的规则并逐条加锁跑批。
+	// 它**不可缺席**——规则表与状态表是 0006 建的，RequiredVersion 也已抬到 6，
+	// 缺席只会是漏装配（assembleWorkers 会 panic，正是我们要的）。
+	{name: "probeRules"},
 	{name: "supplierViewLoader", skipWhen: func(c *config.Config) bool { return !c.Supplier.Enabled }},
 	{name: "concSync"},
 	{name: "accConcSync"},
@@ -376,6 +382,14 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	if supplierViewLoader != nil {
 		byName["supplierViewLoader"] = supplierViewLoader
 	}
+	// 探测规则巡检（spec-probe-rules §3.8）：store 是 repos，prober 是 svc。
+	// 构造返回 nil 只可能是参数缺失（装配 bug），不是配置选择 ⇒ 直接炸，
+	// 不要靠 assembleWorkers 的"缺席"分支——那条消息会把人引向配置。
+	probeRules := service.NewProbeRuleRunner(repos, bl.svc)
+	if probeRules == nil {
+		panic("probeRules worker: repos/svc 缺失（装配 bug，不是配置问题）")
+	}
+	byName["probeRules"] = probeRules
 	plan := assembleWorkers(workerSet{
 		byName: byName,
 		groups: map[string][]worker.Worker{"supplierWorkers": supplierWorkers},
