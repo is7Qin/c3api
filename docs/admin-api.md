@@ -560,7 +560,7 @@
 |---|---|---|---|
 | `name` | string | ✅ | 分组名（唯一） |
 | `price_multiplier` | number / null | 否 | **价格倍率**（正常值：`1` = ×1、`0` = 免费、上限 `10` = ×10；API 边界与万分数换算——内部存储恒万分数）。缺省/`null` = 不设置（×1）；**显式 `0` = 免费组（创建路径即可设置）**。超界 → `400` |
-| `service_tier_force` | object / null | 否 | **分组级强制 service tier**：`{ultrafast?: string[], priority?: string[], flex?: string[]}`，值为精确模型名 allowlist。创建：缺省/`null`/`{}` = 无配置；非空对象落库。更新（PUT）：缺省/`null` = 保持原值、非空对象 = 全量替换、显式 `{}` = 清空。未知档位键/非数组值/空白或控制字节的模型名/跨档重复/总数超 1000 → `400`（见「强制 service tier（组级）」） |
+| `service_tier_force` | object / null | 否 | **分组级强制 service tier**：`{ultrafast?: string[], priority?: string[], flex?: string[]}`，值为精确模型名 allowlist。创建：缺省/`null`/`{}` = 无配置；非空对象落库。更新（PUT）：缺省/`null` = 保持原值、非空对象 = 全量替换、显式 `{}` = 清空。档位键的大小写变体按 JSON 字段名折叠等价接受（如 `Priority`）；未知键/别名/含空白键、非数组值、空白或控制字节的模型名、跨档重复、总数超 1000 → `400`（见「强制 service tier（组级）」） |
 
 响应 `200`：创建后的分组对象：
 
@@ -672,7 +672,7 @@
 | chat → `chat_to_resp`、anthropic → `mess_to_resp` 转换回退成功 | ✅（作用于转换后的 Responses 请求体） |
 | chat 直连 / anthropic 直连 / responses 经 `resp_to_chat`、`resp_to_mess` 转换 / images / search | ❌ |
 
-**优先级**：命中 allowlist 的请求，强制值覆盖客户端 `service_tier`（客户端缺失也补写），并**优先于**全局 `service_tier_policy_priority` / `service_tier_policy_ultrafast` / `service_tier_policy_flex` 的 `strip` / `reject` —— 命中请求不执行这两种策略。未命中的请求照旧走全局策略。
+**优先级**：命中 allowlist 的请求，强制值覆盖客户端 `service_tier`（客户端缺失也补写），并**优先于**全局 `service_tier_policy_priority` / `service_tier_policy_ultrafast` / `service_tier_policy_flex` 的 `strip` / `reject` —— 最终上行 Responses 的命中请求不执行 strip/reject；最终非 responses 时按客户端档位延迟执行（随后端路由决定）。未命中的请求照旧走全局策略。
 
 **计费口径**：`BillingTier` 与选价档位取强制后的档位（价格变体按该档匹配）；该档价格变体缺失时回落基础价（不阻断、不 `402`）。allowlist 按**客户端请求模型名**匹配，计价按模板映射后的模型。
 

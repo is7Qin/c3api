@@ -906,7 +906,6 @@ export default {
       "flex": "弹性档（flex）"
     },
     "serviceTierForceShort": {
-      "off": "off",
       "ultrafast": "ultrafast",
       "priority": "priority",
       "flex": "flex"

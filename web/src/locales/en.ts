@@ -906,7 +906,6 @@ export default {
       "flex": "flex"
     },
     "serviceTierForceShort": {
-      "off": "off",
       "ultrafast": "ultrafast",
       "priority": "priority",
       "flex": "flex"

@@ -237,7 +237,7 @@ func (p *Proxy) handleFormat(format domain.RequestFormat, w http.ResponseWriter,
 				// 此处尚未注册 defer leaseGuard(sel)：手工释放唯一持有的一次租约。
 				sel.HandleOrDetached().Release()
 				writeErr(w, errServiceTierRejected)
-				p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", route.format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
+				p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
 				return
 			}
 		}

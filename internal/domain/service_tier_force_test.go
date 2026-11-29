@@ -28,6 +28,23 @@ func TestServiceTierForceCompile(t *testing.T) {
 		require.Nil(t, f.Compile())
 	})
 
+	t.Run("all-empty list tiers are zero", func(t *testing.T) {
+		// 空列表档位 = 缺省（service 层归一为 nil；DB 直改/契约外调用面防御）：
+		// 全空仍视为无配置，Compile 不得产出 matcher。
+		for name, f := range map[string]ServiceTierForce{
+			"single empty list":     {"priority": {}},
+			"empty and nil list":    {"priority": {}, "ultrafast": nil},
+			"all three empty lists": {"priority": {}, "ultrafast": {}, "flex": {}},
+		} {
+			require.True(t, f.IsZero(), name)
+			require.Nil(t, f.Compile(), name)
+		}
+		// 任一档非空 ⇒ 非零（仍编译出 matcher）。
+		mixed := ServiceTierForce{"priority": {}, "flex": {"gpt-6-luna"}}
+		require.False(t, mixed.IsZero())
+		require.NotNil(t, mixed.Compile())
+	})
+
 	t.Run("three tiers", func(t *testing.T) {
 		f := ServiceTierForce{
 			"priority":  {"gpt-6-astra", "gpt-6.1-sol"},
