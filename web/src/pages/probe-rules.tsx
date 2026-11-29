@@ -14,6 +14,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
@@ -30,6 +31,11 @@ import {
 type ProbeRule = components['schemas']['ProbeRule']
 type ProbeRuleInput = components['schemas']['ProbeRuleInput']
 type ProbeRuleRunResult = components['schemas']['ProbeRuleRunResult']
+type Group = components['schemas']['Group']
+
+// 「全部账号」在分组下拉里的 sentinel：空串（不是 '0'，也不是 Base UI 的 null）。
+// 与 `RuleForm.groupID` 的约定同源：空串 = null = 该 owner 名下全部账号。
+const SCOPE_ALL = ''
 
 // 格子的 i18n key 用**字面量联合**而不是拼接字符串：`t()` 的 key 参数是生成的
 // 字面量类型，模板拼接会退化成 string 并被类型系统拒绝（这也顺带保证四档都有词）。
@@ -57,7 +63,9 @@ interface RuleForm {
   expectRegex: string
   intervalS: string
   enabled: boolean
-  allAccounts: boolean
+  // 账号范围三态（spec-probe-rules §1.1）：'' = 全部账号；否则是分组 id 的十进制串。
+  // 用 string 而不是 number|null：控件是字符串下拉，且空串与「还没选」天然同义。
+  groupID: string
 }
 
 // 默认间隔（秒）：与后端 defaultProbeRuleIntervalS 同值，但这里只是**表单缺省**，
@@ -72,7 +80,7 @@ function emptyForm(): RuleForm {
     expectRegex: '',
     intervalS: String(DEFAULT_INTERVAL_S),
     enabled: true,
-    allAccounts: true,
+    groupID: SCOPE_ALL,
   }
 }
 
@@ -84,12 +92,14 @@ function formFromRule(rule: ProbeRule): RuleForm {
     expectRegex: rule.expect_regex ?? '',
     intervalS: String(rule.interval_s),
     enabled: rule.enabled,
-    allAccounts: rule.group_id === null || rule.group_id === undefined,
+    groupID: rule.group_id == null ? SCOPE_ALL : String(rule.group_id),
   }
 }
 
 // toBody 只把**非空**覆盖项发给后端：group_id 是三态（null = 全部账号），因此
 // 用显式的 null 而不是省略。
+// 空串必须走 `=== ''` 而不是 `Number('')`——后者是 0，会把「全部账号」发成
+// 「未分组」（后端 service 再把 0 归一成 NULL，表面上一样，但语义已经绕了一圈）。
 function toBody(form: RuleForm): ProbeRuleInput {
   const interval = Number.parseInt(form.intervalS, 10)
   return {
@@ -99,7 +109,7 @@ function toBody(form: RuleForm): ProbeRuleInput {
     expect_regex: form.expectRegex,
     interval_s: Number.isFinite(interval) ? interval : undefined,
     enabled: form.enabled,
-    group_id: form.allAccounts ? null : 0,
+    group_id: form.groupID === '' ? null : Number(form.groupID),
   }
 }
 
@@ -117,9 +127,16 @@ export default function ProbeRules() {
     queryFn: () => api.listProbeRuleStates({ limit: 500 }),
     refetchInterval: 15_000,
   })
+  // 分组下拉的数据源：与账号页**同一个 query key**，因此共享缓存、不新增请求。
+  const groupsQ = useQuery({ queryKey: ['groups'], queryFn: () => api.listGroups({ limit: 100 }) })
   const rules = rulesQuery.data?.items ?? []
   const states = statesQuery.data?.items ?? []
-
+  const groups: Group[] = groupsQ.data?.rows ?? []
+  // Base UI 的 Select 需要一个 value→label 的全集映射（否则 trigger 拿不到当前项的文案）。
+  const groupItems: Record<string, string> = {
+    [SCOPE_ALL]: t('probeRules.scope.all'),
+    ...Object.fromEntries(groups.map((g) => [String(g.ID), g.Name ?? `#${g.ID}`])),
+  }
   const gridRows = useMemo(() => groupStatesByAccount(states), [states])
   const degradedCount = countDegraded(states)
   // 截断占比是**规则健康度**指标（不是账号健康度）：持续偏高说明 prompt 让模型
@@ -266,11 +283,11 @@ export default function ProbeRules() {
                     <TableCell className="font-mono text-xs">{rule.model}</TableCell>
                     <TableCell>{rule.interval_s}s</TableCell>
                     <TableCell className="text-muted-foreground">
-                      {rule.group_id === null || rule.group_id === undefined
+                      {/* 两态即可：外键保证 group_id 只可能是 NULL 或 >0（0 在 service 层已归一成
+                          NULL），因此没有「未分组」这一档。 */}
+                      {rule.group_id == null
                         ? t('probeRules.scope.all')
-                        : rule.group_id === 0
-                          ? t('probeRules.scope.ungrouped')
-                          : t('probeRules.scope.group', { id: rule.group_id })}
+                        : t('probeRules.scope.group', { id: rule.group_id })}
                     </TableCell>
                     <TableCell>
                       <span className={cn('text-xs', rule.enabled ? 'text-emerald-600' : 'text-muted-foreground')}>
@@ -485,14 +502,31 @@ export default function ProbeRules() {
                   />
                   {t('probeRules.columns.enabled')}
                 </label>
-                <label className="flex items-center gap-2 text-sm">
-                  <Checkbox
-                    checked={form.allAccounts}
-                    onCheckedChange={(v) => setForm((f) => ({ ...f, allAccounts: v === true }))}
-                  />
-                  {t('probeRules.scope.all')}
-                </label>
               </div>
+            </div>
+            {/* 账号范围：'' = 全部账号（默认），否则 = 该分组。选项文案直接用分组名，
+                不走 i18n（与 accounts 页的分组筛选同一惯例）。 */}
+            <div className="space-y-1">
+              <Label htmlFor="probe-group">{t('probeRules.columns.scope')}</Label>
+              <Select
+                items={groupItems}
+                value={form.groupID}
+                onValueChange={(v) => setForm((f) => ({ ...f, groupID: v }))}
+              >
+                <SelectTrigger id="probe-group" className="w-full">
+                  <SelectValue placeholder={t('probeRules.scope.all')} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={SCOPE_ALL} label={t('probeRules.scope.all')}>
+                    {t('probeRules.scope.all')}
+                  </SelectItem>
+                  {groups.map((g) => (
+                    <SelectItem key={g.ID} value={String(g.ID)} label={g.Name ?? `#${g.ID}`}>
+                      {g.Name ?? `#${g.ID}`}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
             {save.isError && (
               <Alert variant="destructive">
