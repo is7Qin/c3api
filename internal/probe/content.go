@@ -513,7 +513,15 @@ func extractAnthropicPreview(r gjson.Result) string {
 
 // extractSearchPreview：只取 output 字符串；为空时按顺序取
 // results[].web_search.title 与 content；url 永不投影。
+//
+// 深度守卫与合法性检查必须在这里，不能只在 validateSearch 里：validateSearch
+// 现在就是本函数的一行包装，守卫若留在调用方一侧会随着那次折叠蒸发掉，而上游
+// 可控的超深 body 一旦直接进 gjson.ParseBytes 就是数百 MB 的分配（AGENTS.md
+// 不变量 6）。静态三格式在 extractStaticPreview 里是同一条判据，两边保持同形。
 func extractSearchPreview(body []byte) string {
+	if len(body) == 0 || !domain.ShallowJSON(body, domain.ProbeMaxJSONDepth) || !gjson.ValidBytes(body) {
+		return ""
+	}
 	return searchPreviewFromResult(gjson.ParseBytes(body))
 }
 

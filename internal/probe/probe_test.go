@@ -143,6 +143,9 @@ func TestProbeChat(t *testing.T) {
 	require.Equal(t, "upstream-model", gjson.GetBytes(c.body, "model").String())
 	require.False(t, gjson.GetBytes(c.body, "stream").Bool())
 	require.Equal(t, int64(domain.ProbeDefaultOutputTokens), gjson.GetBytes(c.body, "max_tokens").Int(), "输出上限从 16 提到 ProbeDefaultOutputTokens：16 会在推理阶段截断")
+	// role 断言与 max_tokens 无关，曾被同一 hunk 顺手删掉：删掉后 probeMessage.Role
+	// 在整个 probe 包内再无覆盖，chat 请求体的角色字段可以静默写错。
+	require.Equal(t, "user", gjson.GetBytes(c.body, "messages.0.role").String())
 	require.Equal(t, "hi", gjson.GetBytes(c.body, "messages.0.content").String())
 }
 
@@ -369,6 +372,39 @@ func TestProbeDeepJSON(t *testing.T) {
 	require.False(t, success)
 	require.Equal(t, "upstream stream failed", errMsg)
 	require.Empty(t, detail)
+
+	// search 抽取面必须有同一条守卫。这一条曾经漏掉：validateSearch 被折成
+	// extractSearchPreview 的一行包装后，守卫没有跟着搬进抽取面，超深 search
+	// body 会直接进 gjson（实测同一 body 静态 lane 0 分配、search lane 真实解析）。
+	// 该分支只跑静态族时抓不到，所以必须在这里单独钉。
+	// 只断言「返回空」不够：gjson.ParseBytes 对非法/超深输入也返回空结果，
+	// 少了守卫照样「通过」（实测：守卫在位时 AllocsPerRun=0，去掉守卫后=1，
+	// 但 0 vs 1 的差距太脆，何况它计的是次数不是字节）。所以直接量**字节**：
+	// 守卫在 gjson 之前返回 ⇒ 几乎不分配；真解析 2 MiB 深层括号会分配数 MiB。
+	searchBytes := heapBytesOf(t, func() { _ = extractSearchPreview(deep) })
+	staticBytes := heapBytesOf(t, func() { _ = extractStaticPreview(domain.FormatOpenAIChat, deep) })
+	const deepBodyAllocFloor = 512 << 10 // 512 KiB：远低于「真的解析了 2 MiB」
+	require.Less(t, searchBytes, int64(deepBodyAllocFloor),
+		"search 抽取面必须在 gjson 之前拒绝超深 body（实测解析会分配数 MiB）")
+	require.Less(t, staticBytes, int64(deepBodyAllocFloor),
+		"静态族抽取面同一条守卫（回归保护）")
+	require.Empty(t, extractSearchPreview(nil), "空 search body")
+	require.Empty(t, extractSearchPreview([]byte("not json")), "非法 search body")
+	// 守卫不得误伤正常 body：浅层合法 search 响应仍要抽出内容。
+	require.Equal(t, "ok", extractSearchPreview([]byte(`{"output":"ok"}`)), "守卫不得拒绝正常 body")
+}
+
+// heapBytesOf 报告 fn 一次执行期间累计分配的**字节数**（gcxt）。
+// 用来区分「在 gjson 之前就返回」与「真的把 2 MiB 深层括号喂给 gjson」——
+// 两者的返回值都是空串，只有分配量能证明守卫在位。
+func heapBytesOf(t *testing.T, fn func()) int64 {
+	t.Helper()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return int64(after.TotalAlloc - before.TotalAlloc)
 }
 
 // TestProbeCodexNewlineFlood A20：2 MiB 纯换行 body 经单遍扫描必须被索引消费，

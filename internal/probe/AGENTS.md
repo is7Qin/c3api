@@ -88,6 +88,17 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    依赖 data.type 的 SSE 事件被忽略且不是终态；禁止把 2 MiB 的 `[` 交给
    `gjson.ValidBytes`。**例外**：失败事件名 `response.failed` / `error` 是无条件
    终态，不解析 data、也不受深度守卫影响。
+
+   **守卫必须长在「调 gjson 的那个函数」里，不在调用方**。校验面折叠进抽取面
+   （成功 ⇔ 抽到非空可展示输出）之后，`validateStatic`/`validateSearch` 都只是
+   一行包装，守卫若留在调用方一侧会随折叠蒸发。当前各入口的守卫位置：
+   `extractStaticPreview`（覆盖 chat/responses/anthropic 三格式）与
+   `extractSearchPreview`（search）各自在首行守卫；`errorCodeDetail`、`validateCodexSSE`
+   在切片前自行守卫。
+   ⚠ 这条曾经漏过：`validateSearch` 被折成一行后守卫没跟着搬进
+   `extractSearchPreview`，超深 search body 直接进了 `gjson`（实测分配 2 MiB）。
+   现在由 `TestProbeDeepJSON` 用**分配字节数**钉住两条 lane——只断言「返回空」
+   抓不到它，因为 gjson 对非法/超深输入同样返回空。
 7. **固定文案单一来源**：`domain.ProbeError*` 常量是唯一词表；本包不重复字面量。
    结果字段只有分类白名单 + 有限错误码，没有动态上游文本；不做逐 secret 替换。
 8. **失败文案受控（根 AGENTS.md 反模式 7）**：错误路径（status != 200，含
