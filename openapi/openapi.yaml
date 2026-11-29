@@ -22,6 +22,8 @@ tags:
   - name: pricing
   - name: ops
   - name: routing
+  # 探测规则（spec-probe-rules）：账号×规则状态格是**观测面**，不影响路由/调度。
+  - name: probe-rules
   - name: admin-supplier
   # 支付网关（spec-payment-gateway v2 2026-11-12 r4）：公开回调面 tag payment 挂载
   # /api/payment/{account}/*（网关无 JWT，故不进鉴权组；access log 只记 path 不记
@@ -2185,6 +2187,128 @@ paths:
           description: 删除成功
         default:
           $ref: '#/components/responses/Error'
+  # ---- 探测规则（probe rules，spec-probe-rules）----
+  #
+  # 「定期用一条 prompt 探每个账号、看模型答得对不对、把不对劲的账号标出来」。
+  # **不影响路由、不影响调度、不摘账号**：状态格只是观测面上的一个格子。
+  #
+  # 请求体**不含 owner_uid**：归属由调用方作用域决定（管理面恒 0 = 平台规则，
+  # 供应商面恒本人）。暴露该字段就是一个越权写面。
+  #
+  # interval_s 下限 60（DB CHECK 同值）：更小的值会让抖动计算退化。
+  /probe-rules:
+    get:
+      operationId: GetProbeRules
+      tags: [probe-rules]
+      summary: 探测规则列表（作用域内全部，含已停用）
+      responses:
+        '200':
+          description: 规则列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRuleListResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: PostProbeRules
+      tags: [probe-rules]
+      summary: 创建探测规则（owner 由作用域决定，请求体不携带）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProbeRuleInput' }
+      responses:
+        '200':
+          description: 创建后的规则
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRule' }
+        default:
+          $ref: '#/components/responses/Error'
+  /probe-rules/states:
+    get:
+      operationId: GetProbeRuleStates
+      tags: [probe-rules]
+      summary: 账号×规则状态格（分页；可按规则/账号/结论/降智筛选）
+      parameters:
+        - { name: rule_id, in: query, schema: { type: integer, format: int64 } }
+        - { name: account_id, in: query, schema: { type: integer, format: int64 } }
+        - { name: outcome, in: query, schema: { type: string, enum: [pass, fail] } }
+        - { name: degraded, in: query, schema: { type: boolean, description: "true = 只看降智格（outcome=fail 且连续答错 >= 阈值）" } }
+        - { name: limit, in: query, schema: { type: integer, default: 100 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        '200':
+          description: 状态格
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRuleStateListResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  /probe-rules/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: GetProbeRulesId
+      tags: [probe-rules]
+      summary: 单条探测规则
+      responses:
+        '200':
+          description: 规则
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRule' }
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: PatchProbeRulesId
+      tags: [probe-rules]
+      summary: 更新探测规则（全字段；任何写操作推进 revision ⇒ 旧状态结论作废）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProbeRuleInput' }
+      responses:
+        '200':
+          description: 更新后的规则
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRule' }
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: DeleteProbeRulesId
+      tags: [probe-rules]
+      summary: 删除探测规则（状态格随外键级联消失）
+      responses:
+        '204':
+          description: 删除成功
+        default:
+          $ref: '#/components/responses/Error'
+  /probe-rules/{id}/run:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostProbeRulesIdRun
+      tags: [probe-rules]
+      summary: 规则测试（原样回执 + 判定旁注；**不落库、不推进状态机**）
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProbeRuleRunRequest' }
+      responses:
+        '200':
+          description: >-
+            原样回执（与账号测试同结构）+ verdict 旁注（若本轮真的探了）。
+            被跳过（忙/预算）时 skipped=true 且 verdict 为 null——**这不是 fail**。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRuleRunResult' }
+        default:
+          $ref: '#/components/responses/Error'
   /usage_logs:
     get:
       operationId: GetUsageLogs
@@ -3420,6 +3544,121 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/DeletedResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  # ---- 探测规则（供应商面；owner 恒为 JWT 本人，作用域由 SupplierScopeInject 注入）----
+  #
+  # 与 /probe-rules 同一实现（薄适配），差别只在作用域：列表/读写/状态格都只看得到
+  # 自己规则的格子。请求体同样**不含 owner_uid**。
+  /api/user/supplier/probe-rules:
+    get:
+      operationId: GetSupplierProbeRules
+      tags: [supplier]
+      summary: 探测规则列表（仅本人归属，含已停用）
+      responses:
+        '200':
+          description: 规则列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRuleListResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: PostSupplierProbeRules
+      tags: [supplier]
+      summary: 创建探测规则（归属恒为 JWT 本人）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProbeRuleInput' }
+      responses:
+        '200':
+          description: 创建后的规则
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRule' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/supplier/probe-rules/states:
+    get:
+      operationId: GetSupplierProbeRuleStates
+      tags: [supplier]
+      summary: 状态格（仅本人规则的格子）
+      parameters:
+        - { name: rule_id, in: query, schema: { type: integer, format: int64 } }
+        - { name: account_id, in: query, schema: { type: integer, format: int64 } }
+        - { name: outcome, in: query, schema: { type: string, enum: [pass, fail] } }
+        - { name: degraded, in: query, schema: { type: boolean } }
+        - { name: limit, in: query, schema: { type: integer, default: 100 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        '200':
+          description: 状态格
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRuleStateListResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/supplier/probe-rules/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: GetSupplierProbeRulesId
+      tags: [supplier]
+      summary: 单条探测规则（越域 ⇒ 404）
+      responses:
+        '200':
+          description: 规则
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRule' }
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: PatchSupplierProbeRulesId
+      tags: [supplier]
+      summary: 更新探测规则
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProbeRuleInput' }
+      responses:
+        '200':
+          description: 更新后的规则
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRule' }
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: DeleteSupplierProbeRulesId
+      tags: [supplier]
+      summary: 删除探测规则
+      responses:
+        '204':
+          description: 删除成功
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/supplier/probe-rules/{id}/run:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostSupplierProbeRulesIdRun
+      tags: [supplier]
+      summary: 规则测试（原样回执 + 判定旁注；不落库）
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProbeRuleRunRequest' }
+      responses:
+        '200':
+          description: 原样回执 + 判定旁注（被跳过时 skipped=true）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeRuleRunResult' }
         default:
           $ref: '#/components/responses/Error'
 components:
@@ -6582,3 +6821,161 @@ components:
       properties:
         resolved: { type: boolean, description: 恒为 true（已标记过 → 409） }
         order: { $ref: '#/components/schemas/OrderDetail' }
+    # ---- 探测规则（probe rules，spec-probe-rules）----
+    #
+    # **outcome 只有两值** pass/fail：没有 no_output、没有 probe_error、没有
+    # inconclusive（初稿的四态被两次评审逐个砍掉——它们是不可达或会抹掉前值的
+    # 死格）。「为什么 fail」由 reason 承载。
+    ProbeRule:
+      type: object
+      required: [id, owner_uid, name, model, prompt, expect_regex, interval_s, enabled, revision, created_at, updated_at]
+      properties:
+        id: { type: integer, format: int64 }
+        owner_uid:
+          type: integer
+          format: int64
+          description: "0 = 平台规则；>0 = 该供应商。**只读**——由创建时的调用方作用域决定，请求体不携带"
+        name: { type: string, maxLength: 64 }
+        group_id:
+          type: integer
+          format: int64
+          nullable: true
+          description: "null = 该 owner 名下全部账号；非 null = 仅该分组内账号。分组被删时退化为全部账号"
+        model: { type: string, maxLength: 128 }
+        prompt:
+          type: string
+          maxLength: 8192
+          description: "发给上游的输入。**绝不进日志、绝不进 err_logs**"
+        expect_regex:
+          type: string
+          maxLength: 1024
+          description: "空串 = 只要求 probe 成功；非空 = RE2 匹配 outout_preview。规则作者应使用锚定（正则无法区分「模型答了」与「模型复读了题目」）"
+        interval_s:
+          type: integer
+          minimum: 60
+          description: "两次探测的最小间隔（秒）。下限 60 与 DB CHECK 同值：更小的值会让抖动计算退化"
+        enabled: { type: boolean }
+        revision:
+          type: integer
+          format: int64
+          description: "任何写操作 +1。状态格按它 fencing：旧 revision 的结论视为无记录（重新从第一轮计数）"
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ProbeRuleInput:
+      type: object
+      required: [name, model, prompt]
+      description: 建/改规则的请求体。**不含 owner_uid / revision / 时间戳**
+      properties:
+        name: { type: string, minLength: 1, maxLength: 64 }
+        group_id:
+          type: integer
+          format: int64
+          nullable: true
+          description: "null/缺省 = 全部账号；0 = 仅未分组账号；n>0 = 该分组"
+        model: { type: string, minLength: 1, maxLength: 128 }
+        prompt: { type: string, minLength: 1, maxLength: 8192 }
+        expect_regex:
+          type: string
+          maxLength: 1024
+          description: "空串/缺省 = 只要求 probe 成功。非空必须是可编译的 RE2（坏正则在写入时拒绝）"
+        interval_s:
+          type: integer
+          minimum: 60
+          description: "缺省 300"
+        enabled:
+          type: boolean
+          description: "缺省 true"
+    ProbeRuleListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ProbeRule' }
+    ProbeRuleState:
+      type: object
+      required: [rule_id, account_id, outcome, consecutive_failures, consecutive_answer_failures, degraded, observed_at, next_due_at]
+      description: >-
+        一个「账号 × 规则」状态格。**只存最新结论**，不存历史。
+        它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。
+      properties:
+        rule_id: { type: integer, format: int64 }
+        account_id: { type: integer, format: int64 }
+        outcome:
+          type: string
+          enum: [pass, fail]
+          description: "pass = probe 成功且正则匹配（或无正则）；fail = 没拿到预期答案（**含 probe 未成功、含 preview 被截断**）"
+        reason:
+          type: string
+          description: >-
+            outcome=fail 时的原因。空串 = probe 成功但正则不匹配（**唯一驱动降智的情形**）；
+            否则是 domain.ProbeError* 固定文案（probe timed out / upstream rate limited /
+            upstream response missing usable output / codex access token expired …）或
+            'preview truncated'。**不筛选、不归类、原样返回**——由运维判断这是账号问题
+            还是我们的问题。
+        consecutive_failures:
+          type: integer
+          description: "**所有** fail 的连续次数（含凭据/限流等未拿到答案的情形）"
+        consecutive_answer_failures:
+          type: integer
+          description: >-
+            只统计「模型答了但答错」的连续次数（reason 为空串的 fail）。
+            凭据过期、限流、超时等**不计入**——那些情况下模型质量未知，标降智是
+            报告一个没测过的结论。
+        degraded:
+          type: boolean
+          description: "**派生字段**：outcome==fail 且 consecutive_answer_failures >= 3。不参与路由/调度，不摘账号"
+        rule_revision: { type: integer, format: int64 }
+        identity_revision: { type: integer, format: int64 }
+        observed_at: { type: string, format: date-time }
+        next_due_at:
+          type: string
+          format: date-time
+          description: "下一次到期时刻。**持久化**：跳过（抢不到预算/单飞）时也会推进，否则形成饥饿环"
+    ProbeRuleStateListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ProbeRuleState' }
+        total: { type: integer, format: int64 }
+    ProbeRuleRunRequest:
+      type: object
+      description: 规则测试的可选覆盖（缺省 = 用规则自身字段；用于「改之前先试」）
+      properties:
+        model: { type: string, maxLength: 128 }
+        prompt: { type: string, maxLength: 8192 }
+        expect_regex: { type: string, maxLength: 1024 }
+        account_id:
+          type: integer
+          format: int64
+          description: "指定单个账号（缺省 = 该规则命中集里的第一个候选账号）"
+    ProbeRuleRunResult:
+      type: object
+      required: [skipped, test]
+      description: >-
+        规则测试的回执：`test` 与账号测试**同结构**（上游原文原样交出），
+        `verdict` 是**旁注**（若本轮真的探了）。**不落库、不推进状态机**。
+      properties:
+        skipped:
+          type: boolean
+          description: >-
+            true = 本轮**没有探测**（字节预算或账号单飞抢不到）。这不是 fail：
+            我们没探它，凭什么说它降智。此时 verdict 为 null 且 test 为 null。
+        verdict:
+          allOf: [{ $ref: '#/components/schemas/ProbeRuleVerdict' }]
+          nullable: true
+        test:
+          allOf: [{ $ref: '#/components/schemas/AccountTestResult' }]
+          nullable: true
+    ProbeRuleVerdict:
+      type: object
+      required: [outcome, consecutive_failures, consecutive_answer_failures, degraded]
+      description: 判定旁注（**不落库**：规则测试不推进状态机）
+      properties:
+        outcome: { type: string, enum: [pass, fail] }
+        reason: { type: string }
+        consecutive_failures: { type: integer }
+        consecutive_answer_failures: { type: integer }
+        degraded: { type: boolean }

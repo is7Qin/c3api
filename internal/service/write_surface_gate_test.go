@@ -77,6 +77,7 @@ var allowedServiceMethods = []string{
 	"CreateManagementKey",
 	"CreateOrder",
 	"CreatePaymentAccount",
+	"CreateProbeRule",
 	"CreateProxy",
 	"CreateRule",
 	"CreateTemplate",
@@ -95,6 +96,7 @@ var allowedServiceMethods = []string{
 	"DeleteManagementKey",
 	"DeletePaymentChannel",
 	"DeletePriceEntry",
+	"DeleteProbeRule",
 	"DeleteProxy",
 	"DeleteRule",
 	"DeleteRulesBatch",
@@ -117,6 +119,7 @@ var allowedServiceMethods = []string{
 	"GetPaymentAccount",
 	"GetPaymentAccountConfig",
 	"GetPriceEntry",
+	"GetProbeRule",
 	"GetProxy",
 	"GetSettings",
 	"GetTemplate",
@@ -145,6 +148,8 @@ var allowedServiceMethods = []string{
 	"ListPaymentProviders",
 	"ListPriceEntries",
 	"ListPriceVariants",
+	"ListProbeRuleStates",
+	"ListProbeRules",
 	"ListProxies",
 	"ListRules",
 	"ListTempBalances",
@@ -170,6 +175,11 @@ var allowedServiceMethods = []string{
 	"ProbeAccount",
 	// ProbeAccountRaw 是**同一前处理的并列出口**（probeAccountWith 的 exec 分叉）：
 	// 只返回原文，不落库/不计费/不推进代际——与 ProbeAccount 同属只读诊断面。
+	// ProbeAccountForRule 是规则巡检的探测入口（spec-probe-rules §2.1b）：
+	// 与 ProbeAccount 同一份前处理，多两道进程内准入（字节预算 + 账号单飞），
+	// 忙时返回 errProbeSkip 而**不是** probe busy 结论。只读诊断面，不落库、
+	// 不计费、不推进代际。
+	"ProbeAccountForRule",
 	"ProbeAccountRaw",
 	"ProbePaymentAccount",
 	"ProbeProxy",
@@ -202,6 +212,7 @@ var allowedServiceMethods = []string{
 	"RotateKey",
 	"RouteModels",
 	"RoutingPlanExplanation",
+	"RunProbeRuleOnce",
 	"SendForgotPasswordCode",
 	"SendMailChannelTest",
 	"SendRegisterCode",
@@ -224,6 +235,7 @@ var allowedServiceMethods = []string{
 	"UpdateMailTemplate",
 	"UpdateManagementKey",
 	"UpdatePaymentAccount",
+	"UpdateProbeRule",
 	"UpdateProxy",
 	"UpdateRule",
 	"UpdateSetting",
