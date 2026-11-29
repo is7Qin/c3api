@@ -588,6 +588,12 @@ type Group struct {
 	// （service 校验集合——非法方向/重复方向/同客户端格式多方向 400；显式
 	// 空数组 = 清空）。
 	ProtocolConverts []ProtocolConvert
+	// ServiceTierForce 分组级 service_tier 强制覆盖配置（档位 → 精确模型名
+	// allowlist）：nil = 无配置（不强制任何档位）；非 nil = 命中模型时上行
+	// service_tier 改写为配置档位。校验/归一在 service 层（非法档位/重复模型
+	// 等 400；空列表档位与全空配置归一为 nil）。
+	// 写路径语义：Create 缺省（nil）= 不写入；Update 非空写入、nil 清空。
+	ServiceTierForce ServiceTierForce
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
 	DeletedAt        *time.Time // 软删除时间戳；nil = 存活（列表/消费路径过滤；GET 单个可查已删）
@@ -792,6 +798,9 @@ type KeyMeta struct {
 	// internal/protoconv；多方向按客户端格式命中，同客户端格式多方向已被
 	// 创建/更新校验拒绝）。
 	ProtocolConverts []ProtocolConvert
+	// ServiceTierForce 组级 service_tier 强制覆盖的编译产物（只读共享，nil =
+	// 该组无配置）；数据面按客户端请求模型精确匹配，命中时改写上行档位。
+	ServiceTierForce *ServiceTierForceMatcher
 }
 
 // UsageLog 用量日志：user_id/key_id 为鉴权归属（context 传递，0 = 无）。
