@@ -23,10 +23,12 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/storeerr"
 )
 
 // maxAccountsPerTickPerRule 是**单 tick 单规则的批大小上限**（不是并发限制）。
@@ -47,6 +49,9 @@ const maxAccountsPerTickPerRule = 256
 // 是精确的。
 type probeRuleStore interface {
 	ListEnabledProbeRules(ctx context.Context) ([]domain.ProbeRule, error)
+	// GetGroup 只用于解析规则的**有效**分组（spec §9.1：软删的分组视同不存在，
+	// 规则退化为「全部账号」）。它是读面方法——worker 因此仍然无法改分组。
+	GetGroup(ctx context.Context, id int64) (*domain.Group, error)
 	DueAndMissing(ctx context.Context, ruleID, ruleRevision int64, groupID *int64,
 		ownerScope domain.AccountScope, now time.Time, limit int) ([]repository.DueRow, error)
 	SaveState(ctx context.Context, state domain.ProbeRuleState) error
@@ -131,7 +136,17 @@ func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRul
 	//
 	// 规则的 owner_uid 决定作用域：0 = 平台规则（管理面全量），>0 = 供应商面。
 	scope := ruleAccountScope(rule.OwnerUID)
-	due, err := w.store.DueAndMissing(ctx, rule.ID, rule.Revision, rule.GroupID,
+	groupID, skip := w.resolveRuleGroupID(ctx, rule)
+	if skip {
+		// 分组存活状态读不出来（DB 故障）：本 tick 跳过这条规则（不探测、不推进）。
+		//
+		// **不**退化为全部账号：一次读库抖动就让「只探某分组」的规则去探该 owner
+		// 名下全部账号，是**扩大**了实际探测范围（越权探测 + 成本放大），比
+		// I-1 本身的「范围比界面窄」（只是漏探）更危险。跳过则范围与成本都不变，
+		// 且下个 tick 会重试——与 ListErrorDoesNothing 同一条纪律。
+		return
+	}
+	due, err := w.store.DueAndMissing(ctx, rule.ID, rule.Revision, groupID,
 		scope, now, maxAccountsPerTickPerRule)
 	if err != nil {
 		return
@@ -194,6 +209,60 @@ func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRul
 		// rule_revision 与 identity_revision（B2：identity_revision 是账号级的）。
 		_ = w.store.AdvanceDueBulk(ctx, skipped)
 	}
+}
+
+// resolveRuleGroupID 解析规则的**有效**分组（spec §9.1，I-1）。
+//
+// 硬删与软删是同一个业务事件（「这个分组不再存在」）的两种表达，语义必须一致：
+// 分组不再存活时，规则作用于该 owner 名下**全部**账号。硬删由 FK
+// `ON DELETE SET NULL` 自动把 group_id 置 NULL；软删不触发外键，因此在这里把
+// 「指向已软删分组的 id」解析成 nil。
+//
+// 三态返回值对应 DueAndMissing 的三态谓词（NULL = 不过滤、0 = 未分组、>0 = 该组）：
+//
+//	rule.GroupID == nil      ⇒ (nil, false)   本来就不分组
+//	*rule.GroupID == 0       ⇒ (nil, false)   「未分组」语义，**不查库**
+//	GetGroup ⇒ ErrNotFound   ⇒ (nil, false)   分组已不存在 ⇒ 退化为全部账号
+//	g.DeletedAt != nil       ⇒ (nil, false)   已软删 ⇒ 退化为全部账号
+//	GetGroup 其它错误        ⇒ (nil, true)    DB 故障：本 tick 跳过该规则
+//	否则                     ⇒ (rule.GroupID, false)
+//
+// 为什么 ErrNotFound 与 DB 故障必须**分开**：spec §9.1 把「分组不存在」与「已软删」
+// 并列为同一条退化规则（传 nil），只对「读失败（DB 故障）」裁定跳过。把缺失也当成
+// 跳过，会让一条指向已被清理分组的规则永久静默停摆——那正是硬删路径（FK
+// ON DELETE SET NULL）**不会**发生的事，等于让两种删除语义再次分叉。
+//
+// 为什么 group_id=0 不查库：DueAndMissing 的 `=0` 分支是
+// `NOT EXISTS (group_id=...)`，即「不在任何组里」，不是「全部账号」。GetGroup(0)
+// 必然 ErrNotFound，若让它走到「退化为 nil」就把「未分组」偷换成了「全部账号」
+// ——两个语义在 DueAndMissing 里走的是不同分支。
+//
+// 为什么**不能**改 DueAndMissing 在 EXISTS 里加 `groups.deleted_at IS NULL`：
+// 那会让软删后命中 0 个账号 —— 探测静默停摆，与硬删的「退化为全部」直接矛盾。
+// 三态语义必须在 DueAndMissing 之外保持，它拿到 *int64 无法自行区分「调用方要
+// 全部」与「调用方要某组」。
+func (w *probeRuleWorker) resolveRuleGroupID(ctx context.Context, rule domain.ProbeRule) (groupID *int64, skip bool) {
+	if rule.GroupID == nil {
+		return nil, false
+	}
+	if *rule.GroupID == 0 {
+		return nil, false
+	}
+	g, err := w.store.GetGroup(ctx, *rule.GroupID)
+	if err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			// 分组行已不存在：与软删同一个业务事件（「这个分组不再存在」）⇒
+			// 退化为全部账号。跳过会在这里与硬删路径分叉。
+			return nil, false
+		}
+		// DB 故障：我们**不知道**这个分组是否还存活，因此不能猜它是「全部账号」。
+		// 本 tick 跳过，下个 tick 重试（范围与成本都不变）。
+		return nil, true
+	}
+	if g == nil || g.DeletedAt != nil {
+		return nil, false
+	}
+	return rule.GroupID, false
 }
 
 // skipRow 构造一条「本轮跳过」的推进事实。

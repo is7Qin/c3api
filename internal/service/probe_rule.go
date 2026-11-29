@@ -296,9 +296,14 @@ func (s *Service) validateProbeRuleInput(ctx context.Context, in ProbeRuleInput,
 	if err := validateProbeRuleFields(rule); err != nil {
 		return domain.ProbeRule{}, err
 	}
-	// 分组存在性：非 nil 且 >0 时必须真的存在（且在同作用域内可见）。
+	// 分组**存活**性：非 nil 且 >0 时必须真的存在且未软删。判据复用 getGroupLive
+	// （与建 key / 授 assignment 同一 helper，软删 ⇒ ErrNotFound）。
+	//
+	// 为什么只判「行还在」不够：ListGroups 过滤 deleted_at ⇒ 下拉里根本看不到已软删
+	// 的分组。若写入面接受它，用户能把规则绑到一个界面上不存在的分组——同一类
+	// 「界面说的与行为不符」（spec §9.1）。
 	if rule.GroupID != nil && *rule.GroupID > 0 {
-		if _, err := s.store.GetGroup(ctx, *rule.GroupID); err != nil {
+		if _, err := s.getGroupLive(ctx, *rule.GroupID); err != nil {
 			return domain.ProbeRule{}, fmt.Errorf("%w: probe rule group %d does not exist", ErrInvalidInput, *rule.GroupID)
 		}
 	}
