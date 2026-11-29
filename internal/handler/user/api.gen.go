@@ -341,7 +341,9 @@ type Features struct {
 
 // ForgotPasswordRequest defines model for ForgotPasswordRequest.
 type ForgotPasswordRequest struct {
-	Email string `json:"email"`
+	// CaptchaToken 该面启用 CAPTCHA 时必填
+	CaptchaToken *string `json:"captcha_token,omitempty"`
+	Email        string  `json:"email"`
 }
 
 // Group defines model for Group.
@@ -533,7 +535,9 @@ type RedemptionType string
 
 // RegisterCodeRequest defines model for RegisterCodeRequest.
 type RegisterCodeRequest struct {
-	Email string `json:"email"`
+	// CaptchaToken 该面启用 CAPTCHA 时必填
+	CaptchaToken *string `json:"captcha_token,omitempty"`
+	Email        string  `json:"email"`
 }
 
 // RequestFormat defines model for RequestFormat.
@@ -541,9 +545,11 @@ type RequestFormat string
 
 // ResetPasswordRequest defines model for ResetPasswordRequest.
 type ResetPasswordRequest struct {
-	Code        string `json:"code"`
-	Email       string `json:"email"`
-	NewPassword string `json:"new_password"`
+	// CaptchaToken 该面启用 CAPTCHA 时必填
+	CaptchaToken *string `json:"captcha_token,omitempty"`
+	Code         string  `json:"code"`
+	Email        string  `json:"email"`
+	NewPassword  string  `json:"new_password"`
 }
 
 // SentResponse defines model for SentResponse.
@@ -663,12 +669,17 @@ type UserAuthChangePassword struct {
 
 // UserAuthLogin defines model for UserAuthLogin.
 type UserAuthLogin struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
+	// CaptchaToken 该面启用 CAPTCHA 时必填
+	CaptchaToken *string `json:"captcha_token,omitempty"`
+	Email        string  `json:"email"`
+	Password     string  `json:"password"`
 }
 
 // UserAuthRegister defines model for UserAuthRegister.
 type UserAuthRegister struct {
+	// CaptchaToken 该面启用 CAPTCHA 时必填
+	CaptchaToken *string `json:"captcha_token,omitempty"`
+
 	// Code 可选：邮箱验证码（mail.register_verification 开启时必填，否则 400 email verification required）
 	Code     *string `json:"code,omitempty"`
 	Email    string  `json:"email"`

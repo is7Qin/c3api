@@ -100,6 +100,14 @@ func WriteServiceErr(w http.ResponseWriter, err error) {
 		WriteErr(w, http.StatusInternalServerError, err.Error())
 	case errors.Is(err, serviceerr.ErrMailChannelTestFailed):
 		WriteErr(w, http.StatusInternalServerError, err.Error())
+	// 人机验证（spec captcha-provider §2.4）：两个哨兵各是一个面——用户侧 token
+	// 问题 400（body 逐字 "service: captcha verification failed"，AC-2 断言它），
+	// 我方不可判定 503（所有不可用路径 body 字节相同）。400 走普通信封而非
+	// writeInvalidInput：captcha 拒绝没有统计窗口的机读字段。
+	case errors.Is(err, serviceerr.ErrCaptchaRejected):
+		WriteErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, serviceerr.ErrCaptchaUnavailable):
+		WriteErr(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, serviceerr.ErrUnavailable):
 		WriteErr(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, serviceerr.ErrUpstream):

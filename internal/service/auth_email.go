@@ -14,8 +14,9 @@ import (
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
-// SendRegisterCode 注册验证码发送（public endpoint）：
-func (s *Service) SendRegisterCode(ctx context.Context, email string) error {
+// SendRegisterCode 注册验证码发送（public endpoint）：captcha 面开启时先过闸门
+// （位置：validEmail 之后、GetUserByEmail 之前——既有顺序一律不动，R4）。
+func (s *Service) SendRegisterCode(ctx context.Context, email string, captcha domain.CaptchaToken) error {
 	if s.settingValue("signup_enabled") != "true" {
 		return ErrSignupDisabled
 	}
@@ -24,6 +25,9 @@ func (s *Service) SendRegisterCode(ctx context.Context, email string) error {
 	}
 	if !validEmail(email) {
 		return ErrInvalidInput
+	}
+	if err := s.requireCaptcha(ctx, domain.CaptchaPurposeRegisterCode, captcha); err != nil {
+		return err
 	}
 	// 查重：已注册 → 静默抑制发送仍视为成功（不泄露存在性恶化，本就 409 泄露，此处不恶化）
 	existing, err := s.store.GetUserByEmail(ctx, email)
@@ -67,11 +71,16 @@ func (s *Service) SendRegisterCode(ctx context.Context, email string) error {
 	return nil
 }
 
-// SendForgotPasswordCode 忘记密码发码：恒 200 空转，实际发送仅当 enabled && 账号存在 && 未限频。
-func (s *Service) SendForgotPasswordCode(ctx context.Context, email string) error {
+// SendForgotPasswordCode 忘记密码发码：恒 200 空转，实际发送仅当 enabled && 账号
+// 存在 && 未限频。**captcha 判定是唯一例外**：它返回 400/503，由 handler 特判
+// 透传（反枚举只吞"发信失败"，不吞"人机验证没通过"）。
+func (s *Service) SendForgotPasswordCode(ctx context.Context, email string, captcha domain.CaptchaToken) error {
 	// 反枚举：无论何种情况调用方都返回 200，内部静默
 	if !validEmail(email) {
 		return nil
+	}
+	if err := s.requireCaptcha(ctx, domain.CaptchaPurposeForgotPassword, captcha); err != nil {
+		return err
 	}
 	if !s.mailEnabled() {
 		return nil
@@ -142,8 +151,9 @@ func (s *Service) verifyAndConsume(ctx context.Context, email, purpose, plain st
 	return nil
 }
 
-// RegisterUserWithCode 带验证码校验的注册入口（handler 侧根据 verif 开关分发）。
-func (s *Service) RegisterUserWithCode(ctx context.Context, email, password, code string) (*domain.User, error) {
+// RegisterUserWithCode 带验证码校验的注册入口（handler 侧根据 verif 开关分发）：
+// captcha 闸门位置 = validEmail + 密码长度之后、verifOn 之前。
+func (s *Service) RegisterUserWithCode(ctx context.Context, email, password, code string, captcha domain.CaptchaToken) (*domain.User, error) {
 	// 评审补充（2026-08-26 Oracle）：email 先行校验再入验证码存储键材料；无效邮箱
 	// 终态不变（同一 ErrInvalidInput 哨兵），仅报错文案更早收敛。
 	if !validEmail(email) {
@@ -151,6 +161,9 @@ func (s *Service) RegisterUserWithCode(ctx context.Context, email, password, cod
 	}
 	if password == "" || auth.ValidatePasswordLen(password) != nil {
 		return nil, ErrInvalidInput
+	}
+	if err := s.requireCaptcha(ctx, domain.CaptchaPurposeRegister, captcha); err != nil {
+		return nil, err
 	}
 	verifOn := s.settingValue("mail.register_verification") == "true"
 	if verifOn {
@@ -170,12 +183,16 @@ func (s *Service) RegisterUserWithCode(ctx context.Context, email, password, cod
 // ResetPassword 验证码校验后更新密码。**重置即撤销**（spec 2026-08-25-jwt-
 // password-revocation）：repo 单语句原子递增 token_version，成功后 inv+publish
 // 配对刷新全部实例快照 → 该用户既有 JWT 全部 401，需重新登录。
-func (s *Service) ResetPassword(ctx context.Context, email, code, newPassword string) error {
+// captcha 闸门位置：email/密码校验之后、verifyAndConsume 之前。
+func (s *Service) ResetPassword(ctx context.Context, email, code, newPassword string, captcha domain.CaptchaToken) error {
 	if !validEmail(email) {
 		return ErrInvalidInput
 	}
 	if newPassword == "" || auth.ValidatePasswordLen(newPassword) != nil {
 		return ErrInvalidInput
+	}
+	if err := s.requireCaptcha(ctx, domain.CaptchaPurposeResetPassword, captcha); err != nil {
+		return err
 	}
 	if err := s.verifyAndConsume(ctx, email, string(domain.EmailCodeReset), code); err != nil {
 		return err

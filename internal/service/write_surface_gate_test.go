@@ -65,6 +65,10 @@ var allowedServiceMethods = []string{
 	"AdminRequestSettlement",
 	"ApplySupplierSettlement",
 	"BalanceWarningEnabled",
+	// CaptchaChallenge 是未登录页的公开挑战视图（spec captcha-provider §2.4）：
+	// 读 settings 快照 → 组装 available/provider/sitekey/pages，不落库、不触达上游、
+	// 不推进任何代际——登记为读面（与 CustomPages 同口径）。
+	"CaptchaChallenge",
 	"ChangePassword",
 	"CloseOrder",
 	// 设备码登录（发起/完成）：完成时**复用**导入核心（单行 upsert），不新增落库
