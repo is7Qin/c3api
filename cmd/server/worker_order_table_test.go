@@ -51,12 +51,16 @@ func TestWorkerOrderSingleOwner(t *testing.T) {
 //
 // 改这张表 = 改生命周期语义：注册反序即排空反序，停机时先关谁后关谁全靠它。
 // 所以它必须是**字面量**，不得由生产符号生成（否则改代码即改契约）。
+//
+// 2026-11-29：新增 `probeRules`（spec-probe-rules §3.8 的规则巡检），位置在
+// `qualitySync` 之后、`supplierViewLoader` 之前——与其它"周期扫表"类 worker 同段，
+// 且晚于各业务 worker 注册 ⇒ 停机时先于它们停（巡检不是终态写者，先停无害）。
 var frozenWorkerOrder = []string{
 	"mailW", "warningWorker", "billingWorker", "inv", "schedW", "ruleEngine",
 	"retryWorker", "healthW", "supplierWorkers", "rec", "errlogW", "attemptlogW",
 	"contBindW", "convW", "quotaW", "pricingSync", "retention", "statsAgg",
-	"qualityFlowOwner", "qualitySync", "supplierViewLoader", "concSync", "accConcSync",
-	"disco", "listener", "authSync",
+	"qualityFlowOwner", "qualitySync", "probeRules", "supplierViewLoader", "concSync",
+	"accConcSync", "disco", "listener", "authSync",
 }
 
 // TestWorkerOrderTable 钉住表本身：名字序列、可缺席槽恰好 4 个、可展开槽只有一个。

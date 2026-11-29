@@ -223,6 +223,41 @@ func ruleAccountScope(ownerUID int64) domain.AccountScope {
 	return domain.PlatformAccountScope()
 }
 
+// ProbeRuleRunner 是规则巡检的后台执行体，满足组合根的 worker.Worker 三件套。
+//
+// 为什么需要这个导出壳：probeRuleWorker 是包内私有类型，而组合根（cmd/server）
+// 只能拿到 worker.Worker 接口。**没有这层壳，worker 永远不会被 Start** ——
+// 用户建了规则、接口全部通过，但巡检一次都不会跑，且没有任何报错。
+// 这不是理论风险：本单的实现阶段就漏了接线，评审才抓到（Critical）。
+type ProbeRuleRunner struct {
+	w *probeRuleWorker
+}
+
+// Name 是 worker 的管理面名字（注册序与 /ops/workers 用它）。
+func (r *ProbeRuleRunner) Name() string { return "probeRules" }
+
+// Start 起后台循环。ctx 来自 worker.Manager，取消即退出（Run 内部 select ctx.Done）。
+func (r *ProbeRuleRunner) Start(ctx context.Context) error {
+	go r.w.Run(ctx)
+	return nil
+}
+
+// Close 无需排空：每 tick 的工作都是有界且幂等的（未推进 next_due_at 的账号
+// 下一 tick 会被重新选中），停机时丢掉半个 tick 不会留下不一致的状态。
+func (r *ProbeRuleRunner) Close(context.Context) error { return nil }
+
+// NewProbeRuleRunner 是组合根唯一入口（store 由 *repository.Repository 满足，
+// prober 由 *Service 满足）。
+//
+// 返回 nil 当且仅当参数缺失。调用方必须把 nil 当成"不要注册"，
+// 而不是注册一个空壳 —— 后者会让 /ops/workers 显示一个永不工作的 worker。
+func NewProbeRuleRunner(store probeRuleStore, prober ruleProber) *ProbeRuleRunner {
+	if store == nil || prober == nil {
+		return nil
+	}
+	return &ProbeRuleRunner{w: newProbeRuleWorker(store, prober)}
+}
+
 // Run 是 worker 的主循环（阻塞直到 ctx 取消）。
 //
 // 每 tick 一次；tick 内有界（最多 规则数 × maxAccountsPerTickPerRule 次探测）。
