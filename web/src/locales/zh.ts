@@ -868,12 +868,13 @@ export default {
       "visibility": "可见性",
       "priceMultiplier": "价格倍率",
       "protocolConvert": "协议转换",
+      "serviceTierForce": "强制 service tier",
       "createdAt": "创建时间",
       "actions": "操作"
     },
     "createdSuccess": "分组已创建",
     "newTitle": "新建分组",
-    "newDesc": "设置名称、描述、可见性与协议转换；价格倍率留空 = ×1",
+    "newDesc": "设置名称、描述、可见性、协议转换与强制 service tier；价格倍率留空 = ×1",
     "protocolConvertLabel": "协议转换",
     "protocolConvert": {
       "off": "关闭",
@@ -894,6 +895,22 @@ export default {
       "resp_to_chat": "resp→chat"
     },
     "protocolConvertHint": "多方向可同时勾选；全不勾 = 关闭（不转换）",
+    "serviceTierForceLabel": "强制 service tier",
+    "serviceTierForceHint": "仅对最终上行格式为 Responses 的请求生效；优先于全局 service tier 策略。模型名精确匹配、区分大小写，且同一模型只能出现在一个档位。",
+    "serviceTierForceEditHint": "不改动则保持原配置；清空全部档位 = 关闭强制（显式清空）。",
+    "serviceTierForcePlaceholder": "gpt-6.2-sol, gpt-6.2-astra",
+    "serviceTierForce": {
+      "off": "off",
+      "ultrafast": "超快档（ultrafast）",
+      "priority": "优先档（priority）",
+      "flex": "弹性档（flex）"
+    },
+    "serviceTierForceShort": {
+      "off": "off",
+      "ultrafast": "ultrafast",
+      "priority": "priority",
+      "flex": "flex"
+    },
     "nameLabel": "名称",
     "namePlaceholder": "如 prod-web",
     "descriptionLabel": "描述",

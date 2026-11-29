@@ -868,12 +868,13 @@ export default {
       "visibility": "Visibility",
       "priceMultiplier": "Price multiplier",
       "protocolConvert": "Protocol conversion",
+      "serviceTierForce": "Forced service tier",
       "createdAt": "Created at",
       "actions": "Actions"
     },
     "createdSuccess": "Group created",
     "newTitle": "New group",
-    "newDesc": "Set name, description, visibility and protocol conversion; leave the price multiplier empty for ×1",
+    "newDesc": "Set name, description, visibility, protocol conversion and forced service tiers; leave the price multiplier empty for ×1",
     "protocolConvertLabel": "Protocol conversion",
     "protocolConvert": {
       "off": "Off",
@@ -894,6 +895,22 @@ export default {
       "resp_to_chat": "resp→chat"
     },
     "protocolConvertHint": "Multiple directions can be selected at once; none selected = off (no conversion)",
+    "serviceTierForceLabel": "Forced service tier",
+    "serviceTierForceHint": "Only requests whose final upstream format is Responses are affected; takes precedence over the global service tier policy. Exact model names, case-sensitive, and each model may appear in one tier only.",
+    "serviceTierForceEditHint": "Leave untouched to keep the current config; clearing every tier turns the forced tier off (explicit clear).",
+    "serviceTierForcePlaceholder": "gpt-6.2-sol, gpt-6.2-astra",
+    "serviceTierForce": {
+      "off": "off",
+      "ultrafast": "ultrafast",
+      "priority": "priority",
+      "flex": "flex"
+    },
+    "serviceTierForceShort": {
+      "off": "off",
+      "ultrafast": "ultrafast",
+      "priority": "priority",
+      "flex": "flex"
+    },
     "nameLabel": "Name",
     "namePlaceholder": "e.g. prod-web",
     "descriptionLabel": "Description",

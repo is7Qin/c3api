@@ -36,10 +36,62 @@ type Group = components['schemas']['Group']
 type GroupVisibility = components['schemas']['GroupVisibility']
 type GroupProtocolConvert = components['schemas']['GroupProtocolConvert']
 type GroupAssignmentsBody = components['schemas']['GroupAssignmentsBody']
+type ServiceTierForce = components['schemas']['ServiceTierForce']
 
 // 协议转换方向（网关 internal/protoconv 消费）：4 方向可多选，全不勾 = off =
 // 不转换（off 不进数组，空勾选表达）
 const PROTOCOL_CONVERTS: GroupProtocolConvert[] = ['chat_to_resp', 'mess_to_resp', 'resp_to_mess', 'chat_to_mess', 'mess_to_chat', 'resp_to_chat']
+
+// 强制 service tier 档位（与后端契约同序）：每档一份精确模型名 allowlist。
+const SERVICE_TIER_FORCE_TIERS = ['ultrafast', 'priority', 'flex'] as const
+type ServiceTierForceTier = (typeof SERVICE_TIER_FORCE_TIERS)[number]
+
+// 表单草稿：三档各一个文本输入（逗号/空白分隔模型名）；前端只做拆分/拼接，不校验业务规则。
+type ServiceTierForceDraft = Record<ServiceTierForceTier, string>
+
+const emptyServiceTierForceDraft = (): ServiceTierForceDraft => ({ ultrafast: '', priority: '', flex: '' })
+
+// GET 值 → 草稿：模型名数组 join 回输入文本（原值无损往返）。
+const draftFromServiceTierForce = (force?: ServiceTierForce): ServiceTierForceDraft => ({
+  ultrafast: (force?.ultrafast ?? []).join(', '),
+  priority: (force?.priority ?? []).join(', '),
+  flex: (force?.flex ?? []).join(', '),
+})
+
+// 草稿 → 提交对象：逗号/空白拆分、去掉空档；全空 = {}（PUT 语义 = 显式清空）。
+const draftToServiceTierForce = (draft: ServiceTierForceDraft): ServiceTierForce => {
+  const force: ServiceTierForce = {}
+  for (const tier of SERVICE_TIER_FORCE_TIERS) {
+    const models = draft[tier].split(/[\s,]+/).filter(Boolean)
+    if (models.length > 0) force[tier] = models
+  }
+  return force
+}
+
+// 档位标签：静态字面量 key（禁止 `groups.serviceTierForce.${tier}` 模板拼接，
+// check:i18n 抽取器需看见每个 key）。
+function serviceTierForceTierLabel(t: TFunction, tier: ServiceTierForceTier): string {
+  switch (tier) {
+    case 'ultrafast':
+      return t('groups.serviceTierForce.ultrafast')
+    case 'priority':
+      return t('groups.serviceTierForce.priority')
+    case 'flex':
+      return t('groups.serviceTierForce.flex')
+  }
+}
+
+// 列表摘要短标签：同款静态字面量 key。
+function serviceTierForceTierShort(t: TFunction, tier: ServiceTierForceTier): string {
+  switch (tier) {
+    case 'ultrafast':
+      return t('groups.serviceTierForceShort.ultrafast')
+    case 'priority':
+      return t('groups.serviceTierForceShort.priority')
+    case 'flex':
+      return t('groups.serviceTierForceShort.flex')
+  }
+}
 
 // 协议转换多选切换：勾选 = 加入方向集合（同方向去重），取消 = 移除。
 const toggleConvert = (on: boolean, v: GroupProtocolConvert, cur: GroupProtocolConvert[]) =>
@@ -58,6 +110,53 @@ function ProtocolConvertCheckboxes({ value, onChange }: {
           <Checkbox checked={value.includes(v)} onCheckedChange={c => onChange(toggleConvert(c === true, v, value))} />
           {t(`groups.protocolConvert.${v}`)}
         </label>
+      ))}
+    </div>
+  )
+}
+
+// 强制 service tier 编辑区（创建/编辑共用）：三档模型名输入 + 说明。
+function ServiceTierForceInputs({ value, onChange }: {
+  value: ServiceTierForceDraft
+  onChange: (tier: ServiceTierForceTier, text: string) => void
+}) {
+  const { t } = useTranslation()
+  return (
+    <div className="space-y-1.5">
+      <Label>{t('groups.serviceTierForceLabel')}</Label>
+      <div className="space-y-1">
+        {SERVICE_TIER_FORCE_TIERS.map(tier => (
+          <div key={tier} className="space-y-1">
+            <span className="block text-xs text-muted-foreground">{serviceTierForceTierLabel(t, tier)}</span>
+            <Input
+              value={value[tier]}
+              placeholder={t('groups.serviceTierForcePlaceholder')}
+              onChange={e => onChange(tier, e.target.value)}
+              className="h-8 text-xs"
+            />
+          </div>
+        ))}
+      </div>
+      <p className="text-xs text-muted-foreground">{t('groups.serviceTierForceHint')}</p>
+    </div>
+  )
+}
+
+// 列表摘要列：只显示非空档（如 `ultrafast×2 · priority×3`）；无配置 = off。
+function ServiceTierForceSummary({ force }: { force?: ServiceTierForce }) {
+  const { t } = useTranslation()
+  const parts = SERVICE_TIER_FORCE_TIERS
+    .map(tier => ({ tier, models: force?.[tier] ?? [] }))
+    .filter(({ models }) => models.length > 0)
+  if (parts.length === 0) {
+    return <span className="text-xs text-muted-foreground">{t('groups.serviceTierForce.off')}</span>
+  }
+  return (
+    <div className="flex flex-wrap gap-1">
+      {parts.map(({ tier, models }) => (
+        <Badge key={tier} variant="secondary" className="font-mono text-xs" title={models.join(', ')}>
+          {`${serviceTierForceTierShort(t, tier)}×${models.length}`}
+        </Badge>
       ))}
     </div>
   )
@@ -388,12 +487,15 @@ export default function Groups() {
   const [createVisibility, setCreateVisibility] = useState<GroupVisibility>('public')
   const [createProtocols, setCreateProtocols] = useState<GroupProtocolConvert[]>([])
   const [createMultiplier, setCreateMultiplier] = useState('')
+  // 强制 service tier 草稿：三档文本输入；全空 = 创建时不配置（省略键）。
+  const [createForceDraft, setCreateForceDraft] = useState<ServiceTierForceDraft>(emptyServiceTierForceDraft)
   const openCreate = () => {
     setCreateName('')
     setCreateDescription('')
     setCreateVisibility('public')
     setCreateProtocols([])
     setCreateMultiplier('')
+    setCreateForceDraft(emptyServiceTierForceDraft())
     setCreateOpen(true)
   }
   const create = useMutation({
@@ -406,6 +508,8 @@ export default function Groups() {
       }
       const m = normalizeMultiplierInput(createMultiplier, t('groups.multiplierInvalid'))
       if (m !== undefined) body.price_multiplier = m // 正常值直接提交；输入为空则省略键（后端按 ×1）
+      const force = draftToServiceTierForce(createForceDraft)
+      if (Object.keys(force).length > 0) body.service_tier_force = force // 全空档 = 省略键（无配置）
       return api.createGroup(body)
     },
     onSuccess: (_g, name) => {
@@ -424,14 +528,31 @@ export default function Groups() {
   const [editDescription, setEditDescription] = useState('')
   // 倍率用字符串态：空 = 不修改（PUT 省略键，后端保持原值）
   const [editMultiplier, setEditMultiplier] = useState('')
+  // 强制 service tier：以 GET 值预填草稿；dirty = 该区块是否改动过。
+  // 未 dirty → PUT 省略 service_tier_force（保持原值）；dirty → 提交完整对象（全量替换）。
+  const [editForceDraft, setEditForceDraft] = useState<ServiceTierForceDraft>(emptyServiceTierForceDraft)
+  const [editForceDirty, setEditForceDirty] = useState(false)
   // —— 删除 ——
   const [deleting, setDeleting] = useState<Group | null>(null)
+
+  const openEdit = (g: Group) => {
+    setEditTarget(g)
+    setEditName(g.Name ?? '')
+    setEditDescription(g.Description ?? '')
+    setEditVisibility(g.Visibility ?? 'public')
+    setEditProtocols(g.ProtocolConvert ?? [])
+    setEditMultiplier(g.PriceMultiplier != null ? String(g.PriceMultiplier) : '')
+    setEditForceDraft(draftFromServiceTierForce(g.ServiceTierForce))
+    setEditForceDirty(false)
+  }
 
   const rename = useMutation({
     mutationFn: () => {
       const body: components['schemas']['GroupCreate'] = { name: editName.trim(), description: editDescription.trim(), visibility: editVisibility, protocol_convert: editProtocols }
       const m = normalizeMultiplierInput(editMultiplier, t('groups.multiplierInvalid'))
       if (m !== undefined) body.price_multiplier = m // 正常值直接提交；输入为空则省略键（后端保持原值）
+      // 未改动 = 省略键（保持原值）；改动 = 完整对象全量替换；清空全部 = {} 显式清空。
+      if (editForceDirty) body.service_tier_force = draftToServiceTierForce(editForceDraft)
       return api.updateGroup(editTarget!.ID!, body)
     },
     onSuccess: () => {
@@ -500,7 +621,7 @@ export default function Groups() {
       ) : (
         <>
           <ScrollArea data-od-id="table-scroll-groups" className="rounded-[14px] border border-[rgba(19,45,83,0.26)] bg-[color:var(--glass-card-light)] shadow-[inset_0_1px_0_rgba(255,255,255,0.5),0_10px_36px_rgba(19,45,83,0.16)] backdrop-blur-[var(--glass-blur)] dark:bg-[color:var(--glass-card-dark)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.07),0_10px_36px_rgba(2,6,14,0.5)] dark:border-[rgba(148,180,220,0.32)]" showHorizontal>
-            <Table className="min-w-[980px]" containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
+            <Table className="min-w-[1100px]" containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
               <TableHeader>
                 <TableRow>
                   <TableHead className="w-10">
@@ -516,6 +637,7 @@ export default function Groups() {
                   <TableHead>{t('groups.table.visibility')}</TableHead>
                   <TableHead>{t('groups.table.priceMultiplier')}</TableHead>
                   <TableHead>{t('groups.table.protocolConvert')}</TableHead>
+                  <TableHead>{t('groups.table.serviceTierForce')}</TableHead>
                   <SortableHeader field="created_at" label={t('groups.table.createdAt')} active={activeSort === 'created_at'} order={order} onToggle={onColumnToggle} />
                   <TableHead className="text-right">{t('groups.table.actions')}</TableHead>
                 </TableRow>
@@ -542,11 +664,14 @@ export default function Groups() {
                         <span className="text-xs text-muted-foreground">{t('groups.protocolConvertShort.off')}</span>
                       )}
                     </TableCell>
+                    <TableCell>
+                      <ServiceTierForceSummary force={g.ServiceTierForce} />
+                    </TableCell>
                     <TableCell className="text-xs text-muted-foreground">{formatDateTime(g.CreatedAt)}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-1">
                         <Button variant="ghost" size="icon-sm" title={t('groups.assignButton')} onClick={() => openAssign(g)}><UserPlus /></Button>
-                        <Button variant="ghost" size="icon-sm" title={t('common.edit')} onClick={() => { setEditTarget(g); setEditName(g.Name ?? ''); setEditDescription(g.Description ?? ''); setEditVisibility(g.Visibility ?? 'public'); setEditProtocols(g.ProtocolConvert ?? []); setEditMultiplier(g.PriceMultiplier != null ? String(g.PriceMultiplier) : '') }}><Pencil /></Button>
+                        <Button variant="ghost" size="icon-sm" title={t('common.edit')} onClick={() => openEdit(g)}><Pencil /></Button>
                         <Button variant="ghost" size="icon-sm" className="text-destructive" title={t('common.delete')} onClick={() => setDeleting(g)}><Trash2 /></Button>
                       </div>
                     </TableCell>
@@ -605,6 +730,10 @@ export default function Groups() {
               <ProtocolConvertCheckboxes value={createProtocols} onChange={setCreateProtocols} />
               <p className="text-xs text-muted-foreground">{t('groups.protocolConvertHint')}</p>
             </div>
+            <ServiceTierForceInputs
+              value={createForceDraft}
+              onChange={(tier, text) => setCreateForceDraft(d => ({ ...d, [tier]: text }))}
+            />
             <div className="space-y-1.5">
               <Label htmlFor="grp-create-multiplier">{t('groups.multiplierLabel')}</Label>
               <Input
@@ -671,6 +800,16 @@ export default function Groups() {
               <Label>{t('groups.protocolConvertLabel')}</Label>
               <ProtocolConvertCheckboxes value={editProtocols} onChange={setEditProtocols} />
               <p className="text-xs text-muted-foreground">{t('groups.protocolConvertHint')}</p>
+            </div>
+            <div className="space-y-1.5">
+              <ServiceTierForceInputs
+                value={editForceDraft}
+                onChange={(tier, text) => {
+                  setEditForceDraft(d => ({ ...d, [tier]: text }))
+                  setEditForceDirty(true)
+                }}
+              />
+              <p className="text-xs text-muted-foreground">{t('groups.serviceTierForceEditHint')}</p>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="grp-edit-multiplier">{t('groups.multiplierLabel')}</Label>
