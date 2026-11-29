@@ -412,6 +412,12 @@ func TestProbeRuleStateListProjectsNames(t *testing.T) {
 }
 
 // TestProbeRuleGroupFilter：group_id 三态（nil = 全部、&0 = 未分组、&n = 该分组）。
+//
+// ⚠ 「&0 = 未分组」是**查询参数**语义（spec §3.7，与 account_repo 的列表筛选对齐），
+// 不是可存储的列值：probe_rules.group_id 是 groups(id) 的外键（spec §1.1），
+// 0 不可能存在于 groups 里。所以本用例里规则的 group_id 存 NULL，只在**调用
+// DueAndMissing 时**传 &0 来表达「未分组」。service 层会把入参的 0 归一成 NULL
+// （见 service.validateProbeRuleInput），存储面永远只有 NULL / >0 两种形态。
 func TestProbeRuleGroupFilter(t *testing.T) {
 	repos := newPGRepos(t)
 	tpl := seedPGTemplate(t, repos)
@@ -438,9 +444,10 @@ func TestProbeRuleGroupFilter(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, inGroup.ID, rows[0].AccountID)
 
-	// group_id = &0 ⇒ 只有未分组的那个。
+	// group_id = &0（查询参数）⇒ 只有未分组的那个。
+	// 规则本身存 NULL（外键面不允许 0），0 只作为调用参数出现。
 	zero := int64(0)
-	ruleZero := seedProbeRule(t, repos, "r-zero", &zero)
+	ruleZero := seedProbeRule(t, repos, "r-zero", nil)
 	rows, err = repos.ProbeRuleStates.DueAndMissing(ctx, ruleZero.ID, ruleZero.Revision, &zero,
 		domain.PlatformAccountScope(), now, 256)
 	require.NoError(t, err)

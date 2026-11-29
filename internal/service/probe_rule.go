@@ -305,6 +305,16 @@ func (s *Service) validateProbeRuleInput(ctx context.Context, in ProbeRuleInput,
 	if rule.GroupID != nil && *rule.GroupID < 0 {
 		return domain.ProbeRule{}, fmt.Errorf("%w: probe rule group_id must be >= 0", ErrInvalidInput)
 	}
+	// group_id = 0 是**查询面**的「未分组」哨兵（spec §3.7），不是可存储的分组 id：
+	// probe_rules.group_id 是 groups(id) 的外键（spec §1.1，ON DELETE SET NULL），
+	// 0 不可能存在于 groups 里 ⇒ 原样落库会被 23503 拒绝（对外表现是 500 而不是 400）。
+	// 存储面只认 NULL（= 该 owner 名下全部账号）/ >0（= 该分组），这里把哨兵归一成 NULL。
+	//
+	// 为什么不拒绝 0：前端「未分组」选项与状态格的 0 语义（spec §3.7）都依赖它，
+	// 拒绝会让一条合法请求 400。归一既保住查询面语义，又让存储面只有两种合法形态。
+	if rule.GroupID != nil && *rule.GroupID == 0 {
+		rule.GroupID = nil
+	}
 	return rule, nil
 }
 
