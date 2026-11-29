@@ -243,20 +243,24 @@ func TestJitterSpanAtLeastTick(t *testing.T) {
 	require.GreaterOrEqual(t, big, -120)
 }
 
-// TestJitterNoDivideByZero 是**除零 panic 的回归锚点**，同时钉住「小于下限的
-// interval 必须被兜底成 minIntervalS」这条真正的不变量。
+// TestJitterNoDivideByZero 是**除零 panic 的回归锚点**：它锁住今天这个形状，
+// 让任何人重写 jitterSeconds 时不能把 `x % 0` 带回来。
 //
 // 历史形态是 `x % (interval_s/5)`：interval_s=4 ⇒ 4/5=0 ⇒ `integer divide by
-// zero` ⇒ 落在 worker goroutine 里没人 recover ⇒ **整个进程崩**。
+// zero` ⇒ 落在 worker goroutine 里没人 recover ⇒ **整个进程崩**。这是真事故。
 //
-// ⚠ 现在的实现**结构上**已经不可能除零（模数是 `2*span+1`，它奇数次幂恒 ≠ 0），
-// 所以「不 panic」这一条单独已经不构成证据——去掉 minIntervalS 兜底时它仍然绿
-// （变异实测，见报告 M3 第一轮）。因此本用例必须同时钉住**兜底真的发生了**：
+// 现在**结构上**不可能除零：模数是 `2*span+1`，而 span 被钳到 ≥ tickSeconds(=30)，
+// 所以模数恒 ≥ 61，与 intervalS 取值无关（含 0 与负数）。
 //
-//	interval < minIntervalS ⇒ 结果与 interval==minIntervalS 逐值相同
+// 本用例的等式组（下面 :271-281）证明的是：interval < minIntervalS 与
+// interval == minIntervalS 的输出**逐位相同**——两步钳位后二者都是 span=30，
+// 同一个 span、同一个哈希取模。也就是说 span 下限一行已经覆盖了整段小 interval，
+// 历史上那道 `intervalS < minIntervalS` 的钳位**已删除且不需要**（它在函数内不
+// 可观测）。这个等式是那个判断的锚，不是某个兜底的观测面。
 //
-// 这条才是兜底的观测面。没有它，jitter 会以 interval=4s 为基准抖动 ±30s ⇒
-// 负抖动把下一次探测排到**过去**（立即重新到期），正是饥饿环的入口。
+// 真正的非法区间闸在别处：validateProbeRuleFields 拒绝 interval_s <
+// ProbeRuleMinIntervalS，迁移还有 CHECK (interval_s >= 60) ⇒ 小于 60 的规则
+// 根本建不出来，到不了这里。
 func TestJitterNoDivideByZero(t *testing.T) {
 	for _, interval := range []int{0, 1, 4, 5, 59, -1, -100} {
 		// 不 panic 是第一层证据（panic 会让整个测试进程崩，测试变红）。
@@ -265,9 +269,9 @@ func TestJitterNoDivideByZero(t *testing.T) {
 		require.GreaterOrEqual(t, j, -tickSeconds)
 	}
 
-	// → **兜底发生**的证据：多个 (rule, account) 采样下，低于下限的 interval 与
-	// interval==minIntervalS 的结果必须完全一致（同一个 span、同一个哈希取模）。
-	// 去掉 minIntervalS 兜底（span 直接取 interval/5）时这条红。
+	// → **小 interval 不改变输出**的证据：多个 (rule, account) 采样下，低于下限的
+	// interval 与 interval==minIntervalS 的结果必须完全一致（同一个 span、同一个
+	// 哈希取模）。这正是「那道 minIntervalS 钳位已删除且不需要」的锚。
 	for _, interval := range []int{0, 1, 4, 5, 59, -1, -100} {
 		for _, ruleID := range []int64{1, 2, 77} {
 			for _, accountID := range []int64{1, 13, 500} {

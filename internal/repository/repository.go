@@ -49,7 +49,7 @@ type Repository struct {
 	PaymentChannels *PaymentChannelRepo
 	PriceEntries    *PriceEntryRepo
 	PriceVariants   *PriceVariantRepo
-	Billing         *BillingRepo       // 扣费落库
+	Billing         *BillingRepo // 扣费落库
 	// ProbeRules / ProbeRuleStates 探测规则与账号×规则状态格（spec-probe-rules：
 	// raw SQL，无 ent 实体——理由见 probe_rule_repo.go 文件头）。两个都在这里
 	// 构造一次；WithTx 复用 newRepository，因此事务面拿到的是同一形态。
