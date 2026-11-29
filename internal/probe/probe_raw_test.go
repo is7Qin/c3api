@@ -17,6 +17,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"unicode/utf8"
 )
 
 // TestProbeWithRawChatBodyIsExact chat 200 回执：原文逐字等于上游字节。
@@ -131,6 +132,31 @@ func TestProbeWithRawEncodingByContent(t *testing.T) {
 		require.Equal(t, bin, raw.Bytes, "字节必须逐字保留")
 	})
 
+	t.Run("合法 UTF-8 的二进制 MIME ⇒ 仍 base64", func(t *testing.T) {
+		// 这是黑名单方案的漏点：tar/压缩包这类"主要是 ASCII 和 NUL"的二进制，
+		// 字节完全可能是合法 UTF-8。按字节判就会误判成文本，控制字符破坏 JSON。
+		asciiBinary := []byte("0000644\x0000000\x0000000\x00000000000")
+		require.True(t, utf8.Valid(asciiBinary), "fixture 必须本身是合法 UTF-8（否则测不到这个漏点）")
+		for _, ct := range []string{
+			"application/x-gzip", "application/x-tar", "application/x-7z-compressed",
+			"application/x-rar-compressed", "application/octet-stream", "image/png",
+		} {
+			require.Equal(t, domain.ProbeRawEncodingBase64, rawEncodingFor(asciiBinary, ct, ""),
+				"%s 是二进制类，字节碰巧是合法 UTF-8 也必须 base64（文本白名单之外一律二进制）", ct)
+		}
+	})
+
+	t.Run("文本类声明 + 合法字节 ⇒ utf8", func(t *testing.T) {
+		for _, ct := range []string{"text/plain", "application/json", "text/event-stream", "application/xml"} {
+			require.Equal(t, domain.ProbeRawEncodingUTF8, rawEncodingFor([]byte("hello"), ct, ""), "%s 属文本族", ct)
+		}
+	})
+
+	t.Run("文本类声明但字节非法 ⇒ base64", func(t *testing.T) {
+		require.Equal(t, domain.ProbeRawEncodingBase64, rawEncodingFor([]byte{0xff, 0xfe}, "application/json", ""),
+			"声明是文本也要看字节：上游可能在文本端点回错东西")
+	})
+
 	// Content-Encoding 的判据在 rawEncodingFor 里，直接对它断言比构造一条
 	// 「真的返回压缩帧」的上游更稳：Go 的 http.Transport 默认会自动解压 gzip，
 	// 端到端造这条路径需要关掉透明解压，测的东西就跑到别处去了。
@@ -157,13 +183,6 @@ func TestProbeWithRawEncodingByContent(t *testing.T) {
 	})
 }
 
-// TestProbeWithRawCodexUsesResponseHeaders codex 族的原文也必须按**真实响应头**
-// 判定 encoding，不能因为「它总是 SSE 文本」就把 header 丢掉。
-//
-// 为什么这条单独存在：codex 走 StreamBodyOnce 这个 seam，响应头不在 probe 包
-// 手里。上一版把它写成 rawBody(scan.body, , )——参数位是空的，于是
-// Content-Encoding 判据对 codex 整条失效。而 codex 恰恰是唯一会用
-// Content-Encoding: gzip 回 SSE 的族，漏掉它就是漏掉最该防的那一类。
 // TestProbeWithRawCodexUsesResponseHeaders codex 族的原文也必须按**真实响应头**
 // 判定 encoding，不能因为「它总是 SSE 文本」就把 header 丢掉。
 //

@@ -285,6 +285,11 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 		if status != 0 {
 			// 防御性保留：seam 目前把所有 HTTP 响应都以 err=nil 返回；若未来
 			// 返回带状态码的错误，仍按 HTTP 结论分类，不丢真实状态。
+			//
+			// hdr 在这条分支上是 nil（seam 的 HTTPError 路径没有 *http.Response
+			// 可取），rawBody 对 nil header 拿到空 Content-Type/Content-Encoding，
+			// 于是按字节判定 encoding——正确的降级。若将来 seam 改为能携带
+			// *http.Response，记得让它在这里也把 header 交出来。
 			return domain.ProbeResult{
 					StatusCode: status,
 					Error:      classifyUpstreamStatus(status),
@@ -597,15 +602,34 @@ func rawEncodingFor(body []byte, contentType, contentEncoding string) string {
 	if enc := strings.ToLower(strings.TrimSpace(contentEncoding)); enc != "" && enc != "identity" {
 		return domain.ProbeRawEncodingBase64
 	}
-	ct := strings.ToLower(contentType)
-	for _, bin := range []string{"image/", "audio/", "video/", "application/octet-stream", "application/zip", "application/gzip", "application/pdf"} {
-		if strings.Contains(ct, bin) {
-			return domain.ProbeRawEncodingBase64
+	// 文本白名单 + 二进制兜底，而不是二进制黑名单。
+	//
+	// 黑名单永远补不完（application/x-gzip、x-tar、x-7z-compressed、
+	// application/vnd.android.package-archive……），漏一个就意味着某段二进制
+	// 因为「恰好是合法 UTF-8」被当文本送进 JSON。反过来，文本类型是可枚举的：
+	// 只有 text/* 与 JSON/XML/SSE 这几族有「逐字可读」的意义，其余一律 base64。
+	// 判错方向也是安全的——多标 base64 只是让客户端多解一层，标错 utf8 却会毁原文。
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if ct == "" {
+		// 没有声明就没有依据走文本白名单：按字节判。
+		if utf8.Valid(body) {
+			return domain.ProbeRawEncodingUTF8
 		}
+		return domain.ProbeRawEncodingBase64
 	}
-	if utf8.Valid(body) {
-		return domain.ProbeRawEncodingUTF8
+	if strings.HasPrefix(ct, "text/") ||
+		strings.Contains(ct, "json") ||
+		strings.Contains(ct, "xml") ||
+		strings.Contains(ct, "event-stream") ||
+		strings.Contains(ct, "javascript") ||
+		strings.Contains(ct, "x-www-form-urlencoded") {
+		// 声明是文本：仍要看字节是否真的合法 UTF-8（上游可能在文本端点回错东西）。
+		if utf8.Valid(body) {
+			return domain.ProbeRawEncodingUTF8
+		}
+		return domain.ProbeRawEncodingBase64
 	}
+	// 其余一律二进制。
 	return domain.ProbeRawEncodingBase64
 }
 
