@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+import { useMemo, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Plus, Pencil, Play, Trash2, Activity } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
+import { api } from '@/App'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Checkbox } from '@/components/ui/checkbox'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Skeleton } from '@/components/ui/skeleton'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { Textarea } from '@/components/ui/textarea'
+import { cn } from '@/lib/utils'
+import type { components } from '@/lib/api/schema'
+import {
+  cellTone,
+  cellToneClass,
+  countDegraded,
+  groupStatesByAccount,
+  truncationShare,
+} from '@/lib/probe-rule-grid'
+
+type ProbeRule = components['schemas']['ProbeRule']
+type ProbeRuleInput = components['schemas']['ProbeRuleInput']
+type ProbeRuleRunResult = components['schemas']['ProbeRuleRunResult']
+
+// 格子的 i18n key 用**字面量联合**而不是拼接字符串：`t()` 的 key 参数是生成的
+// 字面量类型，模板拼接会退化成 string 并被类型系统拒绝（这也顺带保证四档都有词）。
+const CELL_TONE_KEY = {
+  pass: 'probeRules.grid.pass',
+  'answer-fail': 'probeRules.grid.answerFail',
+  truncated: 'probeRules.grid.truncated',
+  'no-answer': 'probeRules.grid.noAnswer',
+} as const
+
+// 探测规则页（spec-probe-rules §6）：规则列表 + 状态格矩阵。
+//
+// 这一页是**观测面**：格子只显示结论，不提供「摘账号」「改路由」这类动作——
+// 规则结论不进调度、不影响路由（spec 边界表第一条）。唯一的动作是「测试」，
+// 它不落库、不推进状态机。
+//
+// 格子的颜色口径全部在 lib/probe-rule-grid.ts（纯函数 + 测试）：本组件不自己
+// 比较阈值，也不自己判 reason 的分类——那是唯一有语义的地方，放在组件里就只能
+// 靠肉眼验证。
+
+interface RuleForm {
+  name: string
+  model: string
+  prompt: string
+  expectRegex: string
+  intervalS: string
+  enabled: boolean
+  allAccounts: boolean
+}
+
+// 默认间隔（秒）：与后端 defaultProbeRuleIntervalS 同值，但这里只是**表单缺省**，
+// 不是校验边界（下限 60 由后端 + DB CHECK 保证）。
+const DEFAULT_INTERVAL_S = 300
+
+function emptyForm(): RuleForm {
+  return {
+    name: '',
+    model: '',
+    prompt: '',
+    expectRegex: '',
+    intervalS: String(DEFAULT_INTERVAL_S),
+    enabled: true,
+    allAccounts: true,
+  }
+}
+
+function formFromRule(rule: ProbeRule): RuleForm {
+  return {
+    name: rule.name,
+    model: rule.model,
+    prompt: rule.prompt,
+    expectRegex: rule.expect_regex ?? '',
+    intervalS: String(rule.interval_s),
+    enabled: rule.enabled,
+    allAccounts: rule.group_id === null || rule.group_id === undefined,
+  }
+}
+
+// toBody 只把**非空**覆盖项发给后端：group_id 是三态（null = 全部账号），因此
+// 用显式的 null 而不是省略。
+function toBody(form: RuleForm): ProbeRuleInput {
+  const interval = Number.parseInt(form.intervalS, 10)
+  return {
+    name: form.name.trim(),
+    model: form.model.trim(),
+    prompt: form.prompt,
+    expect_regex: form.expectRegex,
+    interval_s: Number.isFinite(interval) ? interval : undefined,
+    enabled: form.enabled,
+    group_id: form.allAccounts ? null : 0,
+  }
+}
+
+export default function ProbeRules() {
+  const { t } = useTranslation()
+  const qc = useQueryClient()
+
+  const rulesQuery = useQuery({
+    queryKey: ['probe-rules'],
+    queryFn: () => api.listProbeRules(),
+    refetchInterval: 15_000,
+  })
+  const statesQuery = useQuery({
+    queryKey: ['probe-rule-states'],
+    queryFn: () => api.listProbeRuleStates({ limit: 500 }),
+    refetchInterval: 15_000,
+  })
+  const rules = rulesQuery.data?.items ?? []
+  const states = statesQuery.data?.items ?? []
+
+  const gridRows = useMemo(() => groupStatesByAccount(states), [states])
+  const degradedCount = countDegraded(states)
+  // 截断占比是**规则健康度**指标（不是账号健康度）：持续偏高说明 prompt 让模型
+  // 输出过长，应改 prompt 而不是怀疑账号（spec §6）。
+  const truncatedShare = truncationShare(states)
+
+  // —— 表单 / 删除 / 测试 ——
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [editing, setEditing] = useState<ProbeRule | null>(null)
+  const [form, setForm] = useState<RuleForm>(emptyForm())
+  const [deleting, setDeleting] = useState<ProbeRule | null>(null)
+  const [runResult, setRunResult] = useState<ProbeRuleRunResult | null>(null)
+  const [runError, setRunError] = useState<string | null>(null)
+
+  const openCreate = () => {
+    setEditing(null)
+    setForm(emptyForm())
+    setDialogOpen(true)
+  }
+  const openEdit = (rule: ProbeRule) => {
+    setEditing(rule)
+    setForm(formFromRule(rule))
+    setDialogOpen(true)
+  }
+
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: ['probe-rules'] })
+    qc.invalidateQueries({ queryKey: ['probe-rule-states'] })
+  }
+
+  const save = useMutation({
+    mutationFn: (f: RuleForm) =>
+      editing ? api.updateProbeRule(editing.id, toBody(f)) : api.createProbeRule(toBody(f)),
+    onSuccess: () => {
+      invalidate()
+      setDialogOpen(false)
+    },
+  })
+  const remove = useMutation({
+    mutationFn: (id: number) => api.deleteProbeRule(id),
+    onSuccess: () => {
+      invalidate()
+      setDeleting(null)
+    },
+  })
+  const runOnce = useMutation({
+    mutationFn: (id: number) => api.runProbeRuleOnce(id),
+    onSuccess: (res) => {
+      setRunResult(res)
+      setRunError(null)
+    },
+    onError: (err: Error) => {
+      setRunResult(null)
+      setRunError(err.message)
+    },
+  })
+
+  const heading = (
+    <div className="flex items-start justify-between gap-4">
+      <div>
+        <h1 className="text-2xl font-semibold">{t('probeRules.title')}</h1>
+        <p className="text-sm text-muted-foreground">{t('probeRules.subtitle')}</p>
+      </div>
+      <Button onClick={openCreate}>
+        <Plus className="mr-1 h-4 w-4" />
+        {t('probeRules.newRule')}
+      </Button>
+    </div>
+  )
+
+  if (rulesQuery.isLoading || statesQuery.isLoading) {
+    return (
+      <div className="space-y-4">
+        {heading}
+        <Skeleton className="h-48 w-full" />
+      </div>
+    )
+  }
+
+  if (rulesQuery.isError || statesQuery.isError) {
+    const err = (rulesQuery.error ?? statesQuery.error) as Error
+    return (
+      <div className="space-y-4">
+        {heading}
+        <Alert variant="destructive">
+          <AlertTitle>{t('common.loadFailed', { message: err?.message ?? '' })}</AlertTitle>
+        </Alert>
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-6">
+      {heading}
+
+      {/* 摘要：降智格数是运维唯一需要一眼看到的数字；截断占比是规则配置健康度。 */}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription>{t('probeRules.summary.rules')}</CardDescription>
+            <CardTitle className="text-2xl">{rules.length}</CardTitle>
+          </CardHeader>
+        </Card>
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription>{t('probeRules.summary.degraded')}</CardDescription>
+            <CardTitle className={cn('text-2xl', degradedCount > 0 && 'text-rose-600 dark:text-rose-400')}>
+              {degradedCount}
+            </CardTitle>
+          </CardHeader>
+        </Card>
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription>{t('probeRules.summary.truncated')}</CardDescription>
+            <CardTitle className="text-2xl">{(truncatedShare * 100).toFixed(0)}%</CardTitle>
+          </CardHeader>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">{t('probeRules.list.title')}</CardTitle>
+          <CardDescription>{t('probeRules.list.subtitle')}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {rules.length === 0 ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">{t('probeRules.list.empty')}</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t('probeRules.columns.name')}</TableHead>
+                  <TableHead>{t('probeRules.columns.model')}</TableHead>
+                  <TableHead>{t('probeRules.columns.interval')}</TableHead>
+                  <TableHead>{t('probeRules.columns.scope')}</TableHead>
+                  <TableHead>{t('probeRules.columns.enabled')}</TableHead>
+                  <TableHead className="text-right">{t('probeRules.columns.actions')}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rules.map((rule) => (
+                  <TableRow key={rule.id}>
+                    <TableCell className="font-medium">{rule.name}</TableCell>
+                    <TableCell className="font-mono text-xs">{rule.model}</TableCell>
+                    <TableCell>{rule.interval_s}s</TableCell>
+                    <TableCell className="text-muted-foreground">
+                      {rule.group_id === null || rule.group_id === undefined
+                        ? t('probeRules.scope.all')
+                        : rule.group_id === 0
+                          ? t('probeRules.scope.ungrouped')
+                          : t('probeRules.scope.group', { id: rule.group_id })}
+                    </TableCell>
+                    <TableCell>
+                      <span className={cn('text-xs', rule.enabled ? 'text-emerald-600' : 'text-muted-foreground')}>
+                        {rule.enabled ? t('probeRules.enabled') : t('probeRules.disabled')}
+                      </span>
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="flex justify-end gap-1">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title={t('probeRules.run')}
+                          disabled={runOnce.isPending}
+                          onClick={() => runOnce.mutate(rule.id)}
+                        >
+                          <Play className="h-4 w-4" />
+                        </Button>
+                        <Button variant="ghost" size="icon" title={t('common.edit')} onClick={() => openEdit(rule)}>
+                          <Pencil className="h-4 w-4" />
+                        </Button>
+                        <Button variant="ghost" size="icon" title={t('common.delete')} onClick={() => setDeleting(rule)}>
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* —— 状态格矩阵：行 = 账号，列 = 规则 —— */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Activity className="h-4 w-4" />
+            {t('probeRules.grid.title')}
+          </CardTitle>
+          <CardDescription>{t('probeRules.grid.subtitle')}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {states.length === 0 ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">{t('probeRules.grid.empty')}</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t('probeRules.grid.account')}</TableHead>
+                    {rules.map((rule) => (
+                      <TableHead key={rule.id} className="text-center">
+                        {rule.name}
+                      </TableHead>
+                    ))}
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {[...gridRows.entries()].map(([accountID, cells]) => (
+                    <TableRow key={accountID}>
+                      <TableCell className="font-mono text-xs">#{accountID}</TableCell>
+                      {rules.map((rule) => {
+                        const cell = cells.find((c) => c.rule_id === rule.id)
+                        if (!cell) {
+                          // 没有状态行 = 还没探过（新账号/新规则）。显式画成「未探测」
+                          // 而不是留空——留空会被误读成「探过且没问题」。
+                          return (
+                            <TableCell key={rule.id} className="text-center">
+                              <span className="text-xs text-muted-foreground">{t('probeRules.grid.noState')}</span>
+                            </TableCell>
+                          )
+                        }
+                        const tone = cellTone(cell)
+                        return (
+                          <TableCell key={rule.id} className="text-center">
+                            <span
+                              className={cn('inline-block rounded px-2 py-1 text-xs', cellToneClass(tone))}
+                              title={cell.reason ?? ''}
+                            >
+                              {t(CELL_TONE_KEY[tone])}
+                            </span>
+                          </TableCell>
+                        )
+                      })}
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* 测试结果：skipped 不是失败——我们没探它。 */}
+      {runError && (
+        <Alert variant="destructive">
+          <AlertTitle>{t('probeRules.runFailed')}</AlertTitle>
+          <AlertDescription>{runError}</AlertDescription>
+        </Alert>
+      )}
+      {runResult && (
+        <Alert>
+          <AlertTitle>
+            {runResult.skipped ? t('probeRules.runSkipped') : t('probeRules.runVerdict')}
+          </AlertTitle>
+          <AlertDescription>
+            {runResult.skipped ? (
+              t('probeRules.runSkippedDetail')
+            ) : (
+              <div className="space-y-1 text-xs">
+                <div>
+                  {t('probeRules.verdict.outcome')}:{' '}
+                  <span className="font-mono">{runResult.verdict?.outcome ?? '-'}</span>
+                </div>
+                <div>
+                  {t('probeRules.verdict.reason')}:{' '}
+                  <span className="font-mono">{runResult.verdict?.reason || t('probeRules.verdict.emptyReason')}</span>
+                </div>
+                <div>
+                  {t('probeRules.verdict.failures')}: {runResult.verdict?.consecutive_failures ?? 0} (
+                  {t('probeRules.verdict.answerFailures')}: {runResult.verdict?.consecutive_answer_failures ?? 0})
+                </div>
+                <div>
+                  {t('probeRules.verdict.httpStatus')}:{' '}
+                  <span className="font-mono">{runResult.test?.http_status ?? 0}</span>
+                  {' · '}
+                  {t('probeRules.verdict.latency')}:{' '}
+                  <span className="font-mono">{runResult.test?.latency_ms ?? 0}ms</span>
+                </div>
+                <div className="break-all">
+                  {t('probeRules.verdict.body')}:{' '}
+                  <span className="font-mono">{(runResult.test?.response.body ?? '').slice(0, 800)}</span>
+                </div>
+              </div>
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {/* —— 建/改对话框 —— */}
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{editing ? t('probeRules.editRule') : t('probeRules.newRule')}</DialogTitle>
+            <DialogDescription>{t('probeRules.dialogDescription')}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <Label htmlFor="probe-name">{t('probeRules.columns.name')}</Label>
+                <Input
+                  id="probe-name"
+                  value={form.name}
+                  maxLength={64}
+                  onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="probe-model">{t('probeRules.columns.model')}</Label>
+                <Input
+                  id="probe-model"
+                  value={form.model}
+                  maxLength={128}
+                  onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
+                />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="probe-prompt">{t('probeRules.fields.prompt')}</Label>
+              <Textarea
+                id="probe-prompt"
+                value={form.prompt}
+                maxLength={8192}
+                rows={4}
+                onChange={(e) => setForm((f) => ({ ...f, prompt: e.target.value }))}
+              />
+              <p className="text-xs text-muted-foreground">{t('probeRules.fields.promptHint')}</p>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="probe-regex">{t('probeRules.fields.expectRegex')}</Label>
+              <Input
+                id="probe-regex"
+                value={form.expectRegex}
+                maxLength={1024}
+                placeholder="^\s*21\s*$"
+                onChange={(e) => setForm((f) => ({ ...f, expectRegex: e.target.value }))}
+              />
+              <p className="text-xs text-muted-foreground">{t('probeRules.fields.expectRegexHint')}</p>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <Label htmlFor="probe-interval">{t('probeRules.fields.interval')}</Label>
+                <Input
+                  id="probe-interval"
+                  type="number"
+                  min={60}
+                  value={form.intervalS}
+                  onChange={(e) => setForm((f) => ({ ...f, intervalS: e.target.value }))}
+                />
+                <p className="text-xs text-muted-foreground">{t('probeRules.fields.intervalHint')}</p>
+              </div>
+              <div className="space-y-3 pt-6">
+                <label className="flex items-center gap-2 text-sm">
+                  <Checkbox
+                    checked={form.enabled}
+                    onCheckedChange={(v) => setForm((f) => ({ ...f, enabled: v === true }))}
+                  />
+                  {t('probeRules.columns.enabled')}
+                </label>
+                <label className="flex items-center gap-2 text-sm">
+                  <Checkbox
+                    checked={form.allAccounts}
+                    onCheckedChange={(v) => setForm((f) => ({ ...f, allAccounts: v === true }))}
+                  />
+                  {t('probeRules.scope.all')}
+                </label>
+              </div>
+            </div>
+            {save.isError && (
+              <Alert variant="destructive">
+                <AlertDescription>{(save.error as Error).message}</AlertDescription>
+              </Alert>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDialogOpen(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button disabled={save.isPending} onClick={() => save.mutate(form)}>
+              {save.isPending ? t('common.saving') : t('common.save')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* —— 删除确认 —— */}
+      <Dialog open={deleting !== null} onOpenChange={(open) => !open && setDeleting(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t('common.confirmDelete')}</DialogTitle>
+            <DialogDescription>
+              {t('probeRules.deleteDescription', { name: deleting?.name ?? '' })}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleting(null)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={remove.isPending}
+              onClick={() => deleting && remove.mutate(deleting.id)}
+            >
+              {remove.isPending ? t('common.deleting') : t('common.delete')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}

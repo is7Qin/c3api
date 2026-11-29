@@ -34,6 +34,7 @@ import Groups from '@/pages/groups'
 import Logs from '@/pages/logs'
 import Stats from '@/pages/stats'
 import Rules from '@/pages/rules'
+import ProbeRules from '@/pages/probe-rules'
 import RedemptionCodes from '@/pages/redemption-codes'
 import Orders from '@/pages/orders'
 import PaymentAccounts from '@/pages/payment-accounts'
@@ -77,6 +78,9 @@ const router = createBrowserRouter([
           { path: 'logs', element: <Logs /> },
           { path: 'stats', element: <Stats /> },
           { path: 'rules', element: <Rules /> },
+          // 探测规则（spec-probe-rules）：观测面——不影响路由/调度，故与「规则」并列
+          // 而非并入：两者语义无关（一条是故障处置，一条是内容质量）。
+          { path: 'probe-rules', element: <ProbeRules /> },
           { path: 'redemption-codes', element: <RedemptionCodes /> },
           { path: 'pricing', element: <PricingPage /> },
           { path: 'settings', element: <SettingsPage /> },

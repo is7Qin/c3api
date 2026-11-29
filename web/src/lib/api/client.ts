@@ -219,6 +219,21 @@ export class ApiClient {
   updateRule = (id: number, b: components['schemas']['RulePatch']) => this.request<components['schemas']['Rule']>(`/rules/${id}`, { method: 'PUT', body: JSON.stringify(b) })
   deleteRule = (id: number) => this.request<components['schemas']['DeletedResponse']>(`/rules/${id}`, { method: 'DELETE' })
   deleteRulesBatch = (ids: number[]) => this.request<components['schemas']['BatchDeleteResponse']>('/rules/batch-delete', { method: 'POST', body: JSON.stringify({ ids }) })
+
+  // —— 探测规则（spec-probe-rules）——规则测试也走这里：它返回原样回执 + 判定旁注。
+  listProbeRules = () => this.request<components['schemas']['ProbeRuleListResponse']>('/probe-rules')
+  createProbeRule = (b: components['schemas']['ProbeRuleInput']) =>
+    this.request<components['schemas']['ProbeRule']>('/probe-rules', { method: 'POST', body: JSON.stringify(b) })
+  getProbeRule = (id: number) => this.request<components['schemas']['ProbeRule']>(`/probe-rules/${id}`)
+  updateProbeRule = (id: number, b: components['schemas']['ProbeRuleInput']) =>
+    this.request<components['schemas']['ProbeRule']>(`/probe-rules/${id}`, { method: 'PATCH', body: JSON.stringify(b) })
+  // 204 无 body：request 已按状态码返回 undefined。
+  deleteProbeRule = (id: number) => this.request<void>(`/probe-rules/${id}`, { method: 'DELETE' })
+  listProbeRuleStates = (p: { rule_id?: number; account_id?: number; outcome?: 'pass' | 'fail'; degraded?: boolean; limit?: number; offset?: number }) =>
+    this.request<components['schemas']['ProbeRuleStateListResponse']>('/probe-rules/states', { params: toQuery(p) })
+  // 规则测试：不落库、不推进状态机。skipped=true 表示本轮没探（忙），不是 fail。
+  runProbeRuleOnce = (id: number, b?: components['schemas']['ProbeRuleRunRequest']) =>
+    this.request<components['schemas']['ProbeRuleRunResult']>(`/probe-rules/${id}/run`, { method: 'POST', body: JSON.stringify(b ?? {}) })
   // —— 日志 / 统计 ——
   getUsageLogs = (p: UsageLogParams) => this.request<components['schemas']['LogsResponse']>('/usage_logs', { params: toQuery(p) })
   getErrLogs = (p: ErrLogParams) => this.request<components['schemas']['ErrLogsResponse']>('/err_logs', { params: toQuery(p) })
