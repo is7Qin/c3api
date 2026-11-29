@@ -803,6 +803,21 @@ type KeyMeta struct {
 	ServiceTierForce *ServiceTierForceMatcher
 }
 
+// ToolCallCounts 宿主（hosted）工具调用拆分计数（spec 2026-11-29
+// hosted-tool-call-billing §4.1）：三类按次计费工具的**单次尝试**调用次数。
+//
+// 只是计费中间态，纯值类型、零分配友好；**不加任何需要价格信息的 helper**
+// （解析/钳制/计价全在消费侧，见 proxy.buildLog 的 clampToolCounts 与
+// applyBilling 的 costOf）。
+type ToolCallCounts struct {
+	WebSearch  int64 // Responses web_search_call / Anthropic server_tool_use.web_search_requests
+	FileSearch int64 // Responses file_search_call
+	WebFetch   int64 // Anthropic server_tool_use.web_fetch_requests（价 0，但仍计数）
+}
+
+// Total 三类合计（CallCount 的宿主工具分量）。
+func (c ToolCallCounts) Total() int64 { return c.WebSearch + c.FileSearch + c.WebFetch }
+
 // UsageLog 用量日志：user_id/key_id 为鉴权归属（context 传递，0 = 无）。
 // 计费列：Cost 毫分（1 USD = 100,000 毫分）；BillingTier 请求
 // service_tier 归一化值（priority/flex/fast/ultrafast/auto，空 = 未计费路径）；AboveHit
@@ -819,6 +834,9 @@ type KeyMeta struct {
 // （毫分/单元——search 每次 / 图片每张）。**call_count 不入 TotalTokens**
 // （功能调用非 token——对齐原 image_count 语义；离线聚合 sum(call_count) = 功能
 // 调用量，进 StatBucket.CallCount——spec 2026-08-14 按次调用入桶与展示）。
+// 扩义（spec 2026-11-29 hosted-tool-call-billing R6.1）：call_count = **图片张数
+// + 宿主工具调用次数**；price_per_call_millis 相应改为「按单元生效均价」（图片/
+// 多类工具混合时是加权均价，失真是有意的——Cost 才是权威，见 applyBilling）。
 // 图片生成 image token 已并入 InputTokens/OutputTokens（原 image_input/output_tokens 六
 // 列删除——image token 价快照列随之删除。ImageCost 分量互斥、按张优先：
 // price_per_image 非 nil 时只按「张数 × 每张价」收，不再叠加 image token
@@ -868,8 +886,15 @@ type UsageLog struct {
 	PriceCacheReadMillis     *int64 // 缓存读单价快照；nil = 无缓存读或无缓存价
 	CacheCreationTokens      int64  // 缓存写入 token（OpenAI ephemeral 5m/1h 聚合）
 	PriceCacheCreationMillis *int64 // 缓存写单价快照；nil = 无缓存写或无缓存价
-	CallCount                int64  // 功能调用计数：图片生成 = 张数（data 长/completed 事件数）、search = 1；不入 TotalTokens（功能调用非 token）
-	PricePerCallMillis       *int64 // 按单元价快照（**毫分/单元**——search 每次 / 图片每张；例外单位，例外于上文"毫分/1M"口径——per-call 计费不走 /1e6 除法）；nil = 无按单元分量
+	CallCount                int64  // 功能调用计数：图片张数 + 宿主工具调用次数（web_search/file_search/web_fetch）、search = 1；不入 TotalTokens（功能调用非 token）
+	PricePerCallMillis       *int64 // 按单元价**生效均价**快照（**毫分/单元**——例外单位，例外于上文"毫分/1M"口径——per-call 计费不走 /1e6 除法）；nil = 无按单元分量（含多类工具全部无价）
+	// ToolCalls 宿主工具调用拆分（计费中间态，**不落库**；先例 AttemptOrdinal——
+	// usage_logs 没有对应列，只在 buildLog→applyBilling 的内存行上存在）。
+	// 唯一的落值派生点 = buildLog（CallCount = ImageCalls + ToolCalls.Total()）。
+	ToolCalls ToolCallCounts
+	// ImageCalls 图片张数（计费中间态，**不落库**；= usageTuple.calls）。
+	// 与 ToolCalls 一起把 CallCount 的组成拆成两个可独立计价的单元。
+	ImageCalls int64
 	Cost                     int64  // 毫分；错误请求（402/4xx）为 0
 	// RawCost 乘倍率前的原始成本（毫分；免费组 cost=0 但 raw 有值——"实际消耗"
 	// 只有 raw 能看）。回显面投影（本字段无 json tag，对齐 domain 全

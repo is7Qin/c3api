@@ -19,6 +19,13 @@
   `ext.CredentialType` 始终是列布局的权威（同通道内 oauth/pat 取不同的凭据列）。
   BPS 行 `upstream_key` 恒为空。
 - 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents`。
+- **价格种子只 INSERT + `ON CONFLICT (model) DO NOTHING`**（`EnsureCodexSearchSeed`、
+  `EnsureToolCallPriceSeeds`）：保留键（`codex-search` / `web_search` / `file_search` /
+  `web_fetch`）被既有行占用时**一律不覆盖**，读回报警字符串（组合根只 WARN 不 fatal）。
+  三类工具种子恒为 `mode=call` + `source=manual` + `price_per_call` 非 NULL（含 0 价
+  `web_fetch`）——"0 价"与"无价(nil)"是两种语义，不许用 NULL 表达免费。litellm 同步守卫
+  `WHERE source != 'manual'` 保护这些行不被整批覆盖；模板库（`testsupport/pgtest`）与
+  `cmd/server` 启动都会调用，**两处必须同时存在**，否则新库与既有库的价格面分叉。
 
 ## 验证
 

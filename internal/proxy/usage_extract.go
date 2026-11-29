@@ -6,12 +6,14 @@ package proxy
 
 import (
 	"bytes"
+	"iter"
 	"strconv"
 
 	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/api"
-	"github.com/is7qin/c3api/internal/credential"
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
 // 用量提取：缓存读取/写入 token 的跨协议归一化（仿 sub2api 的
@@ -267,115 +269,448 @@ func anthropicUsageFromResponse(data []byte) (it, ot, tt, cr, cc int64) {
 	return it, ot, it + ot, u.Get("cache_read_input_tokens").Int(), u.Get("cache_creation_input_tokens").Int()
 }
 
-// --- resp/resp-ws 响应侧 image 检测旁路（spec §6；检测开关判定 + 计数提取） ---
+// --- resp/resp-ws 响应侧宿主工具 + image 检测（spec 2026-11-29
+// hosted-tool-call-billing §4.2；BASE 的 image 检测旁路 spec §6） ---
 
-// respImageDetectOn 响应侧 image 检测开关判定（spec §6 检测矩阵）：
-// api_key（默认）永不检测；responses-special / codex-oauth / codex-pat 按模板
-// ext strip_image_tools 联动——开（默认）= 不检测（图像工具已剥，响应不会出
-// 图——旁路多余）；关 = 检测。
+// respImageDetectOn 响应侧 image 检测开关判定：只看模板 ext
+// strip_image_tools（开 = 图像工具已剥、响应不会出图 → 不数）。
 //
-// 分层标注（实证）：codex 类型（chatgpt.com 上游）图片生成 = 客户端
-// 本地执行（image_generation_call 由客户端本地组装、上游不产出）→ 网关 resp
-// 响应无图片 item → 检测恒 0 计数（旁路无效但无害，保留统一逻辑）；
-// responses-special（官方上游 hosted 触发）才有计数对象。故本函数对 codex
-// 类型照常返回 true——计数由上游响应内容自然归零，不在判定层特判。
+// spec 2026-11-29 R5.1：删除 BASE 的凭据 switch（api_key 恒 false）。理由：
+// api_key 模板同样可能收到 hosted image_generation_call（上游自带 hosted 工具），
+// 「按凭据类型猜」是缺口的根因之一；唯一门就是配置意图 StripImageTools。
+// **保函数名/文件/位置**——credential_channel_gate_test.go 的 AST 白名单按
+// (文件, 函数) 锚定本函数（它曾经是 proxy 内唯一允许看凭据类型的点，现在
+// 函数体不再引用 credential，白名单注释已同步）。
 func respImageDetectOn(sel *api.Selection) bool {
-	if sel.StripImageTools {
+	return !sel.StripImageTools
+}
+
+// outputItem 响应 output 数组/单 item 元素视图（只取宿主工具计费需要的顶层键）。
+//
+//   - Type：去引号（scanStringValue；**不解 \u**——含转义的 type 保守少计）
+//   - Status：去引号；缺失/非字符串（null/数字）→ nil（工具 item 的 status 过滤
+//     判据见 toolStatusCounted；图片 item 不看 status，R5.4）
+//   - Result：字符串 → 去引号内容；非字符串 → 裸区间（{} / 数字 / 布尔 / 数组）；
+//     imgOn=false 时**不提取**（省一次键扫描——图不数就没有 result 语义）
+//   - ID：id 字符串值，供单帧去重（>16 退化全计）
+//
+// 结构体只放**帧内切片**（不拷贝、不跨回调保留）：生命周期 = 一次扫描回调。
+type outputItem struct {
+	Type   []byte
+	Status []byte
+	Result []byte
+	ID     []byte
+}
+
+// outputCounts 一次扫描的宿主工具/图片计数（Img 仅在 imgOn 时累加）。
+type outputCounts struct{ Web, File, Img int64 }
+
+// toolCounts outputCounts → 计费拆分（Responses 面只产生 web_search/file_search；
+// web_fetch 仅 Anthropic 面有信号，这里恒 0）。
+func (c outputCounts) toolCounts() domain.ToolCallCounts {
+	return domain.ToolCallCounts{WebSearch: c.Web, FileSearch: c.File}
+}
+
+// serverToolUse Anthropic usage.server_tool_use 两键的解析结果。ok 是
+// **presence** 语义：键存在（含显式 0）才覆盖旧值，缺失/非数字 → 保留（R2.3）。
+type serverToolUse struct {
+	web, fetch     int64
+	webOK, fetchOK bool
+}
+
+// scanOutputItems 迭代 output 数组元素（range-over-func 标准迭代器形态）。
+//
+// **独立扫描器**：禁止复用 scanTools——后者的元素级 `image`/`\u` 预筛是请求侧
+// 剥离成本论证的一部分（该预筛让非图像 item 的 type 永不提取），用它做计费
+// 会漏掉所有 web_search_call/file_search_call。这里按需提取、无预筛。
+//
+// imgOn 即图片门（形参即门，无结构体字段双源）：false 时不提取 result。
+// 元素边界用 skipSpace/skipElement/trimWS（与 scanToolsIter 同族）。
+func scanOutputItems(raw []byte, imgOn bool) iter.Seq[outputItem] {
+	return func(yield func(outputItem) bool) {
+		scanOutputItemsIter(raw, imgOn, yield)
+	}
+}
+
+// scanOutputItemsIter output 数组元素扫描状态机（外层适配闭包体仅一次调用，
+// 可内联到调用方——热路径闭包零分配；完整状态机在这里）。
+func scanOutputItemsIter(raw []byte, imgOn bool, yield func(outputItem) bool) {
+	i := skipSpace(raw, 0)
+	if i >= len(raw) || raw[i] != '[' {
+		return // 数组守卫（调用方已判定；防御性兜底）
+	}
+	i = skipSpace(raw, i+1)
+	for {
+		i = skipSpace(raw, i)
+		if i >= len(raw) || raw[i] == ']' {
+			return
+		}
+		elemStart := i
+		j := skipElement(raw, i) // 元素末字节后一位置（指向 ',' 或 ']'）
+		if j < 0 {
+			return
+		}
+		s, e := trimWS(raw, elemStart, j)
+		if !yield(parseOutputItem(raw[s:e], imgOn)) {
+			return // break 提前终止
+		}
+		i = j
+		if i >= len(raw) || raw[i] == ']' {
+			return
+		}
+		i++ // 跳过顶层逗号
+	}
+}
+
+// parseOutputItem 提取单个 item 的顶层键（type → status/result/id，按需递增）。
+//
+// 成本：先 scanKeyValue 到命中 type 为止（type 通常靠前 ⇒ 与 item 长度无关）；
+// 只有三类宿主工具 item 才继续扫 status/result/id——普通 function_call /
+// message item 一次键扫描即返回。
+//
+// 退化登记（spec §4.2）：type/status **不解 \u**（type 保守少计——转义形态的
+// type 不会命中三类字面；status 保守多计——转义形态的 failed 不被识别为
+// failed）；非字符串 result 一律按「非空」处理（既有口径）。
+func parseOutputItem(elem []byte, imgOn bool) outputItem {
+	var it outputItem
+	typ, ok := scanStringValue(elem, typeKeyBytes)
+	if !ok {
+		return it // 无字符串 type：非宿主工具 item，零后续扫描
+	}
+	it.Type = typ
+	switch {
+	case bytes.Equal(typ, imageGenCallBytes):
+		if !imgOn {
+			return it // 门：imgOn=false 连 result 都不提取
+		}
+		if r, ok := scanResultValue(elem); ok {
+			it.Result = r
+		}
+		if id, ok := scanStringValue(elem, idKeyBytes); ok {
+			it.ID = id
+		}
+	case bytes.Equal(typ, webSearchCallBytes), bytes.Equal(typ, fileSearchCallBytes):
+		if st, ok := scanStringValue(elem, statusKeyBytes); ok {
+			it.Status = st
+		}
+		if id, ok := scanStringValue(elem, idKeyBytes); ok {
+			it.ID = id
+		}
+	}
+	return it
+}
+
+// scanStringValue 定位元素顶层键并对值区间直接剥引号（不二次解析、不解 \u）。
+// 缺失 / 非字符串（null、数字、对象、数组、布尔）→ ok=false。
+func scanStringValue(elem, key []byte) ([]byte, bool) {
+	s, e, ok := scanKeyValue(elem, key)
+	if !ok {
+		return nil, false
+	}
+	raw := elem[s:e]
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return nil, false
+	}
+	return raw[1 : len(raw)-1], true
+}
+
+// scanResultValue 取 result 值：字符串 → 去引号内容；非字符串 → 裸区间
+// （imageResultNonEmpty 统一判空语义）。缺失 → ok=false。
+func scanResultValue(elem []byte) ([]byte, bool) {
+	s, e, ok := scanKeyValue(elem, resultKeyBytes)
+	if !ok {
+		return nil, false
+	}
+	raw := elem[s:e]
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		return raw[1 : len(raw)-1], true
+	}
+	return raw, true
+}
+
+// toolStatusCounted 工具 item 的 status 过滤（R2.1）：failed / cancelled /
+// canceled / incomplete → 不计；缺失 / null / 其它 → 计。图片 item **不走本判据**
+// （R5.4：不看 status）。
+func toolStatusCounted(status []byte) bool {
+	return !bytes.Equal(status, failedStatusBytes) &&
+		!bytes.Equal(status, cancelledStatusBytes) &&
+		!bytes.Equal(status, canceledStatusBytes) &&
+		!bytes.Equal(status, incompleteStatusBytes)
+}
+
+// countOutputItems 计数核心（raw = output 数组值字节；调用方完成定位）。
+//
+// 单帧 id 去重（三类共用一张 [16][]byte 栈表；线性查找）：官方 item 数上限
+// 10 零分配兜底；>16 唯一 id 的病态帧去重退化为全计（只可能虚增不虚减）。
+// id 缺失按出现顺序全数计入（与 BASE image 计数同款 wire 语义）。
+func countOutputItems(raw []byte, imgOn bool) outputCounts {
+	var (
+		c   outputCounts
+		ids [16][]byte
+		n   int
+	)
+	for it := range scanOutputItems(raw, imgOn) {
+		class, counted := classifyOutputItem(it)
+		if !counted {
+			continue
+		}
+		if outputItemDupID(&ids, &n, it.ID) {
+			continue
+		}
+		switch class {
+		case outputClassWeb:
+			c.Web++
+		case outputClassFile:
+			c.File++
+		case outputClassImg:
+			c.Img++
+		}
+	}
+	return c
+}
+
+// countOutputElement 单个 item 的计数（output_item.done 形态：顶层 item 是对象，
+// 不是数组——一帧至多 1 个，无需帧内去重）。
+func countOutputElement(elem []byte, imgOn bool) outputCounts {
+	var c outputCounts
+	class, counted := classifyOutputItem(parseOutputItem(elem, imgOn))
+	if !counted {
+		return c
+	}
+	switch class {
+	case outputClassWeb:
+		c.Web = 1
+	case outputClassFile:
+		c.File = 1
+	case outputClassImg:
+		c.Img = 1
+	}
+	return c
+}
+
+// outputCounts 的类别（classifyOutputItem 的返回；0 = 不计数）。
+const (
+	outputClassNone uint8 = iota
+	outputClassWeb
+	outputClassFile
+	outputClassImg
+)
+
+// classifyOutputItem type + 语义过滤（工具看 status、图片看 result），返回类别
+// 与「是否计入」。type 不在三类内 → (none,false)。
+func classifyOutputItem(it outputItem) (uint8, bool) {
+	switch {
+	case bytes.Equal(it.Type, webSearchCallBytes):
+		return outputClassWeb, toolStatusCounted(it.Status)
+	case bytes.Equal(it.Type, fileSearchCallBytes):
+		return outputClassFile, toolStatusCounted(it.Status)
+	case bytes.Equal(it.Type, imageGenCallBytes):
+		// 图片口径（R5.4）：result 非空即计、**不看 status**。
+		return outputClassImg, imageResultNonEmpty(it.Result)
+	}
+	return outputClassNone, false
+}
+
+// outputItemDupID 单帧 id 去重登记：已见过 → true；首次 → 登记并返回 false。
+// id 缺失不登记也不去重（按出现顺序全数计入）。
+func outputItemDupID(ids *[16][]byte, n *int, id []byte) bool {
+	if len(id) == 0 {
 		return false
 	}
-	switch sel.CredentialType {
-	case credential.TypeResponsesSpecial, credential.TypeCodexOAuth, credential.TypeCodexPAT:
-		return true
+	for j := 0; j < *n; j++ {
+		if bytes.Equal(ids[j], id) {
+			return true
+		}
+	}
+	if *n < len(ids) {
+		ids[*n] = id
+		*n++
 	}
 	return false
 }
 
-// respImageCount 族：数 response 对象的 image_generation_call item（spec §6）。
-// 计数值 = 功能调用计数（统一计费模型 spec 2026-08-13：落 CallCount——
-// 图片生成每张一次功能调用；search 端点接入后另计）。两种输入形态（输出定位
-// 路径不同）各一个入口，共享计数核心 countImageItems——调用方按形态直选
-// （不做"先试 A 再回退 B"的双扫描）：
-//   - respImageCountCompleted：completed 帧/事件（response.output 信封——
-//     流式 Observer 与 resp-ws relay sniff 同族）
-//   - respImageCountBody：非流式响应体（output 顶层，SDK RawJSON）
-//
-// 判定规则（两形态同构）：
-//   - type == "image_generation_call" 且 result 非空——status 不参与（
-//     实证：chatgpt.com 终态 status="generating" 非 "completed"，status 枚举
-//     不可靠；result 必填非空 = 图已生成）
-//   - 其他工具 item（function_call/web_search_call 等）的 result 字段在
-//     type 过滤后不参与
-//   - 有 id 按 id 去重 / id 缺失按出现顺序全数计入（与 SDK 同一 wire 语义）
-//
-// 热路径零分配（评审修复，AllocsPerRun==0 测试钉住）：复用 strip_scan
-// 同族手写字节扫描（scanKeyValue 定位 + scanTools 元素迭代 + extractKeys 键
-// 提取）——gjson GetBytes 对数组值会物化 Raw 字符串（实测 1 alloc/帧；ForEach
-// 闭包实测 0 alloc，评审归因修正），字节扫描彻底消除。id 去重走栈数组
-// [16][]byte（子切片零拷贝；官方 n 上限 10 零分配兜底；>16 唯一 id 的病态帧
-// 去重退化为全数计数——只可能虚增不虚减，防御性接受）。无 image item 的帧
-// 短路零分配。
-func respImageCountCompleted(data []byte) int64 {
-	// completed 帧形态：response.output 信封（先定位 "response" 对象，再定位
-	// 其内 "output"——嵌套同名键不误定位）
+// completedOutputInterval 定位 completed 帧的 response.output 值区间
+// （completed 帧形态：先定位 "response" 对象，再定位其内 "output"——嵌套同名键
+// 不误定位）。ok=false ⇒ output 缺失（R2.2：不取代已有 done 计数）。
+func completedOutputInterval(data []byte) ([]byte, bool) {
 	respStart, respEnd, ok := scanKeyValue(data, responseKeyBytes)
 	if !ok {
-		return 0
+		return nil, false
 	}
 	sub := data[respStart:respEnd]
 	outStart, outEnd, ok := scanKeyValue(sub, outputKeyBytes)
 	if !ok {
-		return 0
+		return nil, false
 	}
-	return countImageItems(sub[outStart:outEnd])
+	return sub[outStart:outEnd], true
 }
 
-// respImageCountBody 非流式响应体形态（SDK RawJSON：无 response 信封，
-// output 顶层直定位）。
-func respImageCountBody(data []byte) int64 {
+// respOutputCountsCompleted completed 帧/事件（response.output 信封——流式
+// Observer 与 resp-ws relay 同族）。output 缺失 → 零值。
+func respOutputCountsCompleted(data []byte, imgOn bool) outputCounts {
+	raw, ok := completedOutputInterval(data)
+	if !ok {
+		return outputCounts{}
+	}
+	return countOutputItems(raw, imgOn)
+}
+
+// respOutputCountsBody 非流式响应体（output 顶层直定位：SDK 合成体无 response
+// 信封）。output 缺失/非数组 → 零值。
+func respOutputCountsBody(data []byte, imgOn bool) outputCounts {
 	outStart, outEnd, ok := scanKeyValue(data, outputKeyBytes)
 	if !ok {
-		return 0
+		return outputCounts{}
 	}
-	return countImageItems(data[outStart:outEnd])
+	return countOutputItems(data[outStart:outEnd], imgOn)
 }
 
-// countImageItems 计数核心（raw = output 数组值字节；调用方完成定位——两
-// 形态仅定位路径不同，拆双入口省去 fallback 双扫描）。
-func countImageItems(raw []byte) int64 {
-	if len(raw) == 0 || raw[0] != '[' {
-		return 0 // 缺失/非数组：无 item 可数
+// respItemDoneCounts response.output_item.done 帧（顶层 item 是单个对象）。
+func respItemDoneCounts(data []byte, imgOn bool) outputCounts {
+	s, e, ok := scanKeyValue(data, itemKeyBytes)
+	if !ok {
+		return outputCounts{}
 	}
-	var (
-		count int64
-		ids   [16][]byte
-		n     int
-	)
-	for tv := range scanTools(raw) {
-		if !bytes.Equal(tv.Type, imageGenCallBytes) {
-			continue // type 过滤：其他工具 item 的 result 不参与
+	return countOutputElement(data[s:e], imgOn)
+}
+
+// anthropicUsageInterval 定位 Anthropic usage 对象值区间（四调用点复用）：
+// inMessage=true → 前缀 message.usage（message_start）；false → 顶层 usage
+// （message_delta / 非流式体）。显式 null / 缺失 → ok=false。
+func anthropicUsageInterval(data []byte, inMessage bool) ([]byte, bool) {
+	if inMessage {
+		start, end, ok := scanKeyValue(data, messageKeyBytes)
+		if !ok {
+			return nil, false
 		}
-		if !imageResultNonEmpty(tv.Result) {
-			continue // result 缺失/null/空串/空数组：图未生成
-		}
-		if len(tv.ID) > 0 {
-			dup := false
-			for j := 0; j < n; j++ {
-				if bytes.Equal(ids[j], tv.ID) {
-					dup = true
-					break
-				}
-			}
-			if dup {
-				continue // 已计数（id 去重）
-			}
-			if n < len(ids) {
-				ids[n] = tv.ID
-				n++
-			}
-		} // id 缺失：按出现顺序全数计入（不走去重）
-		count++
+		return usageInterval(data[start:end], usageKeyBytes)
 	}
-	return count
+	return usageInterval(data, usageKeyBytes)
+}
+
+// anthropicServerToolUse 读 usage.server_tool_use 的两键（R2.3）：入参是**已定位
+// 的 usage 值区间**（调用点先经 anthropicUsageInterval）。两键各自 presence——
+// 显式 0 覆盖为 0，缺失/非数值保留旧值。累计语义与 anthropicDeltaOutput 同款
+// （递减按最后值）。
+func anthropicServerToolUse(usage []byte) serverToolUse {
+	var r serverToolUse
+	if len(usage) == 0 {
+		return r
+	}
+	s, e, ok := scanKeyValue(usage, serverToolUseKeyBytes)
+	if !ok {
+		return r
+	}
+	sub := usage[s:e]
+	if len(sub) == 0 || sub[0] != '{' {
+		return r // null / 非对象：两键均无 presence
+	}
+	if v, ok := scanFieldInt64Present(sub, webSearchRequestsKeyBytes); ok {
+		r.web, r.webOK = v, true
+	}
+	if v, ok := scanFieldInt64Present(sub, webFetchRequestsKeyBytes); ok {
+		r.fetch, r.fetchOK = v, true
+	}
+	return r
+}
+
+// scanFieldInt64Present 同 scanFieldInt64，但区分「缺失」与「显式 0」
+// （presence 覆盖语义的判据；usage 计数字段专用）。
+func scanFieldInt64Present(raw []byte, key []byte) (int64, bool) {
+	s, e, ok := scanKeyValue(raw, key)
+	if !ok {
+		return 0, false
+	}
+	return scanIntValue(raw[s:e]), true
+}
+
+// applyServerToolUse 按键 presence 覆盖宿主工具计数（R2.3 唯一实现，六个
+// Anthropic 调用点共用：message_start / message_delta / 非流式 × 原生/转换）。
+// usage 是**已定位的 usage 值区间**（调用点先经 anthropicUsageInterval）。
+func applyServerToolUse(dst *domain.ToolCallCounts, usage []byte) {
+	stu := anthropicServerToolUse(usage)
+	if stu.webOK {
+		dst.WebSearch = stu.web
+	}
+	if stu.fetchOK {
+		dst.WebFetch = stu.fetch
+	}
+}
+
+// respStreamCounts Responses 流式车道的宿主工具/图片计数器（HTTP 全车道 + WS 轮
+// 共用；spec §4.2）。
+//
+// 无跨帧去重环（R2.2）：done 帧**累加**，completed 帧在 response.output 定位
+// 成功时**整体取代** done（不是相加）；≥2 个 completed → 最后一次取代。
+// 单帧内 id 去重保留（见 countOutputItems）。
+//
+// imgOn 是连接/请求级不变量：reset() **不清**它（WS 翻轮后图片门仍在，
+// R5.2/R2.6）。
+type respStreamCounts struct {
+	imgOn                      bool  // 检测门（连接级，reset 不清）
+	doneWeb, doneFile, doneImg int64 // output_item.done 累加
+	cWeb, cFile, cImg          int64 // 最近一次定位成功的 completed 取代值
+	hasCompleted               bool  // 仅当 response.output 定位成功
+}
+
+// reset 清计数与取代标志（WS roll 专用）：保持 imgOn 不变。
+func (c *respStreamCounts) reset() {
+	c.doneWeb, c.doneFile, c.doneImg = 0, 0, 0
+	c.cWeb, c.cFile, c.cImg = 0, 0, 0
+	c.hasCompleted = false
+}
+
+// onEvent HTTP 全车道唯一帧入口（R7.1：字节谓词，**不调 ev.EventName()**——
+// data-only 帧回退解码会分配；R7.3：EOF 残帧不计 calls）。
+func (c *respStreamCounts) onEvent(ev sserelay.Event) {
+	if !endsWithBlankLine(ev.Raw) {
+		return // 截断末帧：calls 不计（token 路径不加门 → token 照计）
+	}
+	if isResponsesItemDone(ev.Data) {
+		c.observeItemDone(ev.Data)
+		return
+	}
+	if isResponsesCompleted(ev.Data) {
+		c.observeCompleted(ev.Data)
+	}
+}
+
+// observeItemDone output_item.done 帧累加（item 类型/status/result 语义见
+// parseOutputItem + classifyOutputItem）。
+func (c *respStreamCounts) observeItemDone(data []byte) {
+	oc := respItemDoneCounts(data, c.imgOn)
+	c.doneWeb += oc.Web
+	c.doneFile += oc.File
+	c.doneImg += oc.Img
+}
+
+// observeCompleted completed 帧取代：**仅当 response.output 定位成功**（R2.2
+// 无环退化方向②/③/④的根因守卫）。
+func (c *respStreamCounts) observeCompleted(data []byte) {
+	raw, ok := completedOutputInterval(data)
+	if !ok {
+		return // output 缺失/非数组：不取代（保留 done 累加值）
+	}
+	oc := countOutputItems(raw, c.imgOn)
+	c.cWeb, c.cFile, c.cImg = oc.Web, oc.File, oc.Img
+	c.hasCompleted = true
+}
+
+// imageCount 生效图片张数：completed 取代过就用 cImg，否则用 done 累加。
+func (c *respStreamCounts) imageCount() int64 {
+	if c.hasCompleted {
+		return c.cImg
+	}
+	return c.doneImg
+}
+
+// toolCounts 生效宿主工具计数（Responses 面只产生 web_search/file_search；
+// web_fetch 仅 Anthropic 面有信号）。
+func (c *respStreamCounts) toolCounts() domain.ToolCallCounts {
+	if c.hasCompleted {
+		return domain.ToolCallCounts{WebSearch: c.cWeb, FileSearch: c.cFile}
+	}
+	return domain.ToolCallCounts{WebSearch: c.doneWeb, FileSearch: c.doneFile}
 }
 
 // imageResultNonEmpty result 非空判定（spec §6：result 必填非空 = 图已生成）：

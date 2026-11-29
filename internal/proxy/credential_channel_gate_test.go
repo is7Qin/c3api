@@ -32,9 +32,11 @@ import (
 // 已知残余（诚实标注，不假装堵死）：
 //   - reflect.Value.MethodByName("IsCodex") 一类反射可以绕过本门；那属于故意作恶，
 //     只能靠 review。
-//   - 白名单函数 respImageDetectOn 内部仍按类型分支：它本质是 capability，日后应并入
-//     caps 表。本轮不并——那是 proxy 侧的计数策略（哪些类型计 resp 图片），不是凭据
-//     语义，硬并会让凭据表长出与鉴权无关的列。
+//   - 白名单函数 respImageDetectOn 的**函数体**仍被本门禁豁免：spec 2026-11-29
+//     hosted-tool-call-billing R5.1 已删除它内部的凭据 switch（唯一门变成
+//     `!sel.StripImageTools`），所以豁免窗口现在是空的——保留窗口是为了不再让
+//     「计 resp 图片」这类 capability 判定被迫走 ChannelOf（日后应并入 caps 表）。
+//     凭据类型常量出现在该窗口**之外**照样红。
 var credentialPredicateNames = map[string]bool{
 	"IsCodex":             true,
 	"IsBPS":               true,

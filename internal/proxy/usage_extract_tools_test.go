@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package proxy
+
+// 宿主（hosted）工具调用计数：提取器 + 流式计数状态机（spec 2026-11-29
+// hosted-tool-call-billing §6.1 #1–#19）。
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/billing"
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/pkg/sserelay"
+)
+
+// --- fixtures ---
+
+// respToolItemsOutput 三类宿主工具 item 混排（web×2 + file×1 + image×1）：
+// 每个 item 都**不含** "image" 子串以外的特判依据（web/file 完全不含 image）。
+const respToolItemsOutput = `[` +
+	`{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"a"}},` +
+	`{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"search","query":"b"}},` +
+	`{"type":"file_search_call","id":"fs_1","status":"completed","queries":["c"]}]`
+
+// respToolCompletedFrame completed 帧（usage 缺省不带；需要时用 withUsage 变体）。
+func respToolCompletedFrame(output string) []byte {
+	return []byte(`{"type":"response.completed","response":{"id":"rsp_1","status":"completed","output":` + output + `}}`)
+}
+
+func respToolItemDoneFrame(item string) []byte {
+	return []byte(`{"type":"response.output_item.done","output_index":0,"item":` + item + `}`)
+}
+
+func respToolCreatedFrame() []byte {
+	return []byte(`{"type":"response.created","response":{"id":"rsp_1","model":"gpt-4o"}}`)
+}
+
+// sseEvent 构造完整帧事件（Raw 必须含结尾空行——onEvent 的空行门）。
+func sseEvent(data []byte) sserelay.Event {
+	return sserelay.Event{Raw: []byte("event: x\ndata: " + string(data) + "\n\n"), Data: data}
+}
+
+// toolTestProxy 只装计费钩子的 Proxy（applyBilling/buildLog 纯单测用；不跑请求）。
+func toolTestProxy(t *testing.T, entries map[string]*domain.PriceEntry, gm map[int64]int) *Proxy {
+	t.Helper()
+	bal := billing.NewBalances(fakeBalanceLoader{m: map[int64]int64{}, gm: gm}, nil)
+	require.NoError(t, bal.Reload(context.Background()))
+	return &Proxy{bill: &BillingHooks{
+		Resolver: &fakePriceLookup{entries: entries},
+		Balances: bal,
+	}}
+}
+
+// toolPriceRow 按次价行（mode=call）。
+func toolPriceRow(key string, perCall int64) *domain.PriceEntry {
+	v := perCall
+	return &domain.PriceEntry{Model: key, Mode: domain.PriceModeCall, PricePerCall: &v, Source: domain.PricingSourceManual}
+}
+
+// --- #1 独立扫描器：非 image item 的 type 必须被提取 ---
+
+// TestToolCountsExtractedWithoutImageSubstring 复用 scanTools 会漏所有
+// web/file search item（元素级预筛只在命中 "image" 或 `\u` 时才提键）。
+func TestToolCountsExtractedWithoutImageSubstring(t *testing.T) {
+	require.NotContains(t, string(respToolItemsOutput), "image", "夹具必须不含 image 子串（否则测不到预筛缺口）")
+	oc := respOutputCountsCompleted(respToolCompletedFrame(respToolItemsOutput), true)
+	require.Equal(t, int64(2), oc.Web, "web_search_call ×2")
+	require.Equal(t, int64(1), oc.File, "file_search_call ×1")
+	require.Zero(t, oc.Img)
+
+	// 单 item done 帧同样必须提取（done 帧是流式主路径）。
+	one := respItemDoneCounts(respToolItemDoneFrame(`{"type":"file_search_call","id":"fs_9","status":"completed"}`), true)
+	require.Equal(t, int64(1), one.File)
+	require.Zero(t, one.Web)
+}
+
+// --- #2 status 过滤（工具）与图片不看 status ---
+
+func TestItemStatusFilter(t *testing.T) {
+	toolCases := []struct {
+		name string
+		out  string
+		want int64
+	}{
+		{"failed → 不计", `[{"type":"web_search_call","id":"w","status":"failed"}]`, 0},
+		{"cancelled → 不计", `[{"type":"web_search_call","id":"w","status":"cancelled"}]`, 0},
+		{"canceled → 不计", `[{"type":"web_search_call","id":"w","status":"canceled"}]`, 0},
+		{"incomplete → 不计", `[{"type":"web_search_call","id":"w","status":"incomplete"}]`, 0},
+		{"completed → 计", `[{"type":"web_search_call","id":"w","status":"completed"}]`, 1},
+		{"缺 status → 计", `[{"type":"web_search_call","id":"w"}]`, 1},
+		{"status null → 计", `[{"type":"web_search_call","id":"w","status":null}]`, 1},
+		{"status 非字符串 → 计", `[{"type":"web_search_call","id":"w","status":2}]`, 1},
+		{"status 大写 Failed → 计（大小写敏感）", `[{"type":"web_search_call","id":"w","status":"Failed"}]`, 1},
+		{"file_search failed → 不计", `[{"type":"file_search_call","id":"f","status":"failed"}]`, 0},
+	}
+	for _, tc := range toolCases {
+		t.Run(tc.name, func(t *testing.T) {
+			oc := respOutputCountsCompleted(respToolCompletedFrame(tc.out), true)
+			require.Equal(t, tc.want, oc.Web+oc.File)
+		})
+	}
+
+	// 图片 item **不看 status**（R5.4）：failed + result 非空照计。
+	img := respOutputCountsCompleted(respToolCompletedFrame(
+		`[{"type":"image_generation_call","id":"i1","status":"failed","result":"x"}]`), true)
+	require.Equal(t, int64(1), img.Img, "图片口径 = result 非空，status 不参与")
+	require.Zero(t, img.Web+img.File)
+}
+
+// --- #3 图片 result 空语义（既有口径） ---
+
+func TestImageResultEmptiness(t *testing.T) {
+	cases := []struct {
+		name       string
+		resultJSON string // 空 = 字段缺失
+		want       int64
+	}{
+		{"缺失", "", 0},
+		{"空串", `"result":""`, 0},
+		{"null", `"result":null`, 0},
+		{"空数组", `"result":[]`, 0},
+		{"非空串", `"result":"x"`, 1},
+		{"对象 {}", `"result":{}`, 1},
+		{"数字 0", `"result":0`, 1},
+		{"布尔 false", `"result":false`, 1},
+		{"非空数组", `"result":[{"type":"image"}]`, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			item := `{"type":"image_generation_call","id":"i1"`
+			if tc.resultJSON != "" {
+				item += "," + tc.resultJSON
+			}
+			item += "}"
+			oc := respOutputCountsCompleted(respToolCompletedFrame("["+item+"]"), true)
+			require.Equal(t, tc.want, oc.Img)
+		})
+	}
+}
+
+// --- #4/#5/#6 三个提取入口的定位形态 ---
+
+func TestRespOutputCountsBody(t *testing.T) {
+	body := []byte(`{"id":"rsp_1","object":"response","output":` + respToolItemsOutput +
+		`,"usage":{"input_tokens":3,"output_tokens":5,"total_tokens":8}}`)
+	oc := respOutputCountsBody(body, true)
+	require.Equal(t, int64(2), oc.Web)
+	require.Equal(t, int64(1), oc.File)
+
+	// output 缺失 / 非数组 → 零值
+	require.Zero(t, respOutputCountsBody([]byte(`{"id":"rsp_1"}`), true).Web)
+	require.Zero(t, respOutputCountsBody([]byte(`{"output":null}`), true).Web)
+	// 形态错配：completed 帧（output 套在 response 下）→ body 入口 0
+	require.Zero(t, respOutputCountsBody(respToolCompletedFrame(respToolItemsOutput), true).Web)
+}
+
+func TestRespOutputCountsCompleted(t *testing.T) {
+	oc := respOutputCountsCompleted(respToolCompletedFrame(respToolItemsOutput), true)
+	require.Equal(t, int64(2), oc.Web)
+	// 形态错配：裸响应体（无 response 信封）→ 0
+	require.Zero(t, respOutputCountsCompleted(
+		[]byte(`{"id":"rsp_1","output":`+respToolItemsOutput+`}`), true).Web)
+	// response 在但 output 缺失 → 0
+	require.Zero(t, respOutputCountsCompleted(
+		[]byte(`{"type":"response.completed","response":{"id":"rsp_1"}}`), true).Web)
+}
+
+func TestRespItemDoneCounts(t *testing.T) {
+	// 顶层 item 是**单个对象**（不是数组）
+	frame := respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`)
+	require.Equal(t, int64(1), respItemDoneCounts(frame, true).Web)
+	// item 缺失 / 非对象 → 0
+	require.Zero(t, respItemDoneCounts([]byte(`{"type":"response.output_item.done"}`), true).Web)
+	require.Zero(t, respItemDoneCounts([]byte(`{"item":null}`), true).Web)
+	// 数组形态错配（completed 帧的 output 不是 item）→ 0
+	require.Zero(t, respItemDoneCounts(respToolCompletedFrame(respToolItemsOutput), true).Web)
+	// 其它 item 类型不计
+	require.Equal(t, int64(0), respItemDoneCounts(respToolItemDoneFrame(
+		`{"type":"function_call","id":"f","name":"x","arguments":"{}"}`), true).Web)
+}
+
+// --- #7 单帧 id 去重 ---
+
+func TestImageSingleFrameIDDedup(t *testing.T) {
+	out := `[{"type":"image_generation_call","id":"igc_1","result":"a"},` +
+		`{"type":"image_generation_call","id":"igc_1","result":"b"},` +
+		`{"type":"image_generation_call","id":"igc_2","result":"c"}]`
+	require.Equal(t, int64(2), respOutputCountsCompleted(respToolCompletedFrame(out), true).Img,
+		"同帧同 id 只计 1，不同 id 各计 1")
+
+	// 工具同样共用同一张去重表（三类共用 [16][]byte）
+	tools := `[{"type":"web_search_call","id":"w1","status":"completed"},` +
+		`{"type":"web_search_call","id":"w1","status":"completed"}]`
+	require.Equal(t, int64(1), respOutputCountsCompleted(respToolCompletedFrame(tools), true).Web)
+
+	// id 缺失 → 按出现顺序全数计入
+	noID := `[{"type":"web_search_call","status":"completed"},{"type":"web_search_call","status":"completed"}]`
+	require.Equal(t, int64(2), respOutputCountsCompleted(respToolCompletedFrame(noID), true).Web)
+}
+
+// --- #8 Anthropic 两键（共享状态序列，presence 覆盖） ---
+
+func TestAnthropicServerToolUseCounts(t *testing.T) {
+	var got domain.ToolCallCounts
+	apply := func(inMessage bool, frame string) {
+		u, ok := anthropicUsageInterval([]byte(frame), inMessage)
+		require.True(t, ok, "夹具必须能定位 usage：%s", frame)
+		applyServerToolUse(&got, u)
+	}
+
+	// message_start（message.usage）：web=2；fetch 缺失 → 不覆盖
+	apply(true, `{"type":"message_start","message":{"usage":{"input_tokens":3,"server_tool_use":{"web_search_requests":2}}}}`)
+	require.Equal(t, int64(2), got.WebSearch)
+	require.Zero(t, got.WebFetch)
+
+	// message_delta（顶层 usage）：fetch=1；web 缺失 → 保留 2
+	apply(false, `{"type":"message_delta","usage":{"output_tokens":5,"server_tool_use":{"web_fetch_requests":1}}}`)
+	require.Equal(t, int64(2), got.WebSearch, "缺失键保留旧值")
+	require.Equal(t, int64(1), got.WebFetch)
+
+	// 显式 0 覆盖（presence 语义：递减按最后值）
+	apply(false, `{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":0}}}`)
+	require.Zero(t, got.WebSearch, "显式 0 覆盖旧值")
+	require.Equal(t, int64(1), got.WebFetch, "另一键独立不受影响")
+
+	// server_tool_use 缺失 / null / 非对象 → 两键都不覆盖
+	apply(false, `{"type":"message_delta","usage":{"output_tokens":7}}`)
+	require.Zero(t, got.WebSearch)
+	require.Equal(t, int64(1), got.WebFetch)
+	apply(false, `{"type":"message_delta","usage":{"server_tool_use":null}}`)
+	require.Equal(t, int64(1), got.WebFetch)
+	apply(false, `{"type":"message_delta","usage":{"server_tool_use":7}}`)
+	require.Equal(t, int64(1), got.WebFetch)
+
+	// 非流式体 = 顶层 usage（同一条入口）
+	apply(false, `{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":2,"server_tool_use":{"web_search_requests":4,"web_fetch_requests":3}}}`)
+	require.Equal(t, int64(4), got.WebSearch)
+	require.Equal(t, int64(3), got.WebFetch)
+}
+
+// --- #9 四个提取入口零分配（命中/未命中两态） ---
+
+func TestOutputCountsZeroAllocs(t *testing.T) {
+	completedHit := respToolCompletedFrame(respToolItemsOutput + `,{"type":"image_generation_call","id":"i","result":"x"}`)
+	// 上面拼接会破坏 JSON（output 数组已在里面闭合）——用合法形态重建。
+	completedHit = respToolCompletedFrame(
+		`[{"type":"web_search_call","id":"w","status":"completed"},` +
+			`{"type":"image_generation_call","id":"i","result":"x"}]`)
+	completedMiss := []byte(`{"type":"response.completed","response":{"id":"rsp_1"}}`)
+	bodyHit := []byte(`{"id":"rsp_1","output":` + respToolItemsOutput + `}`)
+	bodyMiss := []byte(`{"id":"rsp_1","object":"response"}`)
+	itemHit := respToolItemDoneFrame(`{"type":"file_search_call","id":"f","status":"completed"}`)
+	itemMiss := []byte(`{"type":"response.output_item.done","output_index":0}`)
+	usageHit := []byte(`{"server_tool_use":{"web_search_requests":2,"web_fetch_requests":1}}`)
+	usageMiss := []byte(`{"input_tokens":3}`)
+
+	checks := []struct {
+		name string
+		f    func()
+	}{
+		{"respOutputCountsCompleted 命中", func() { respOutputCountsCompleted(completedHit, true) }},
+		{"respOutputCountsCompleted 未命中", func() { respOutputCountsCompleted(completedMiss, true) }},
+		{"respOutputCountsBody 命中", func() { respOutputCountsBody(bodyHit, true) }},
+		{"respOutputCountsBody 未命中", func() { respOutputCountsBody(bodyMiss, true) }},
+		{"respItemDoneCounts 命中", func() { respItemDoneCounts(itemHit, true) }},
+		{"respItemDoneCounts 未命中", func() { respItemDoneCounts(itemMiss, true) }},
+		{"anthropicServerToolUse 命中", func() { anthropicServerToolUse(usageHit) }},
+		{"anthropicServerToolUse 未命中", func() { anthropicServerToolUse(usageMiss) }},
+		{"respOutputCountsCompleted imgOn=false", func() { respOutputCountsCompleted(completedHit, false) }},
+	}
+	for _, tc := range checks {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Zero(t, testing.AllocsPerRun(100, tc.f),
+				"提取入口必须零分配（R7.2 热路径红线）")
+		})
+	}
+}
+
+// --- #10 onEvent 入口级零分配（需带 Raw 含空行的完整帧） ---
+
+func TestStreamCountsOnEventZeroAlloc(t *testing.T) {
+	done := sseEvent(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
+	completed := sseEvent(respToolCompletedFrame(respToolItemsOutput))
+	created := sseEvent(respToolCreatedFrame())
+	noop := sseEvent([]byte(`{"type":"response.output_text.delta","delta":"hi"}`))
+	// 截断帧（Raw 无空行）：早退路径也必须零分配
+	truncated := sserelay.Event{
+		Raw:  []byte(`event: x\ndata: {"type":"response.completed","response":{"id":"r","output":[]}}`),
+		Data: []byte(`{"type":"response.completed","response":{"id":"r","output":[]}}`),
+	}
+
+	for _, tc := range []struct {
+		name string
+		ev   sserelay.Event
+	}{
+		{"done 命中", done},
+		{"completed 命中", completed},
+		{"created 未命中", created},
+		{"普通帧未命中", noop},
+		{"截断帧（空行门早退）", truncated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c respStreamCounts
+			c.imgOn = true
+			require.Zero(t, testing.AllocsPerRun(100, func() { c.onEvent(tc.ev) }),
+				"onEvent 必须零分配（R7.1/R7.2）")
+		})
+	}
+}
+
+// --- #11 onEvent 帧序列（created / done / completed） ---
+
+func TestStreamCountsOnEventFrames(t *testing.T) {
+	c := respStreamCounts{imgOn: true}
+	c.onEvent(sseEvent(respToolCreatedFrame()))
+	require.Zero(t, c.toolCounts().Total(), "created 不计")
+	c.onEvent(sseEvent(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`)))
+	require.Equal(t, int64(1), c.toolCounts().WebSearch, "done 累加")
+	c.onEvent(sseEvent(respToolCompletedFrame(
+		`[{"type":"web_search_call","id":"w1","status":"completed"},{"type":"file_search_call","id":"f1","status":"completed"}]`)))
+	require.Equal(t, int64(1), c.toolCounts().WebSearch, "completed 整体取代 done（不是相加）")
+	require.Equal(t, int64(1), c.toolCounts().FileSearch)
+}
+
+// --- #12 done 后 completed：取代而非相加 ---
+
+func TestRespStreamCountsDoneThenCompleted(t *testing.T) {
+	c := respStreamCounts{imgOn: true}
+	c.observeItemDone(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
+	c.observeItemDone(respToolItemDoneFrame(`{"type":"file_search_call","id":"f1","status":"completed"}`))
+	require.Equal(t, int64(2), c.toolCounts().Total(), "done 两帧累加")
+
+	c.observeCompleted(respToolCompletedFrame(
+		`[{"type":"web_search_call","id":"w1","status":"completed"},{"type":"web_search_call","id":"w2","status":"completed"}]`))
+	require.Equal(t, int64(2), c.toolCounts().Total(), "completed 定位成功 → 整体取代（2，不是 2+2）")
+	require.Equal(t, int64(2), c.toolCounts().WebSearch)
+	require.Zero(t, c.toolCounts().FileSearch)
+}
+
+// --- #13 只有 completed / 只有 done ---
+
+func TestRespStreamCountsCompletedOnly(t *testing.T) {
+	c := respStreamCounts{imgOn: true}
+	c.observeCompleted(respToolCompletedFrame(respToolItemsOutput))
+	require.Equal(t, int64(3), c.toolCounts().Total(), "只发 completed（含 2 tool）→ 计 2+1")
+}
+
+func TestRespStreamCountsDoneOnly(t *testing.T) {
+	c := respStreamCounts{imgOn: true}
+	c.observeItemDone(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
+	c.observeItemDone(respToolItemDoneFrame(`{"type":"web_search_call","id":"w2","status":"completed"}`))
+	require.Equal(t, int64(2), c.toolCounts().Total(), "只发 done → 累加")
+}
+
+// --- #14 completed 缺 output → 保留 done 累加值 ---
+
+func TestRespStreamCountsCompletedWithoutOutputKeepsDone(t *testing.T) {
+	c := respStreamCounts{imgOn: true}
+	c.observeItemDone(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
+	c.observeCompleted([]byte(`{"type":"response.completed","response":{"id":"rsp_1","status":"completed"}}`))
+	require.Equal(t, int64(1), c.toolCounts().WebSearch, "output 缺失 → 不取代")
+	require.False(t, c.hasCompleted, "hasCompleted 仅当 response.output 定位成功")
+
+	// output 显式 null 也算「定位成功」→ 取代为 0（协议说本轮没有 output）
+	c2 := respStreamCounts{imgOn: true}
+	c2.observeItemDone(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
+	c2.observeCompleted([]byte(`{"type":"response.completed","response":{"id":"rsp_1","output":null}}`))
+	require.Zero(t, c2.toolCounts().WebSearch)
+	require.True(t, c2.hasCompleted)
+}
+
+// --- #15 created 不参与计数 ---
+
+func TestRespStreamCountsIgnoresCreated(t *testing.T) {
+	c := respStreamCounts{imgOn: true}
+	c.onEvent(sseEvent(respToolCreatedFrame()))
+	c.observeItemDone(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
+	require.Equal(t, int64(1), c.toolCounts().Total(), "created 不开新计数、不清零")
+}
+
+// --- #16 两个 completed：最后一次取代 ---
+
+func TestRespStreamCountsTwoCompletedLastWins(t *testing.T) {
+	c := respStreamCounts{imgOn: true}
+	c.observeCompleted(respToolCompletedFrame(
+		`[{"type":"web_search_call","id":"w1","status":"completed"},{"type":"web_search_call","id":"w2","status":"completed"}]`))
+	require.Equal(t, int64(2), c.toolCounts().Total())
+	c.observeCompleted(respToolCompletedFrame(
+		`[{"type":"file_search_call","id":"f1","status":"completed"}]`))
+	require.Equal(t, int64(1), c.toolCounts().Total(), "最后一次 completed 取代（2 → 1）")
+	require.Equal(t, int64(1), c.toolCounts().FileSearch)
+}
+
+// --- #17 每类钳制（经 buildLog）+ 计价 ---
+
+// manyWebItems 生成 n 个 web_search_call item 的 output 数组字节。
+func manyWebItems(n int) []byte {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"type":"web_search_call","id":"w`)
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(`","status":"completed"}`)
+	}
+	b.WriteByte(']')
+	return []byte(b.String())
+}
+
+func TestToolCountClampPerAttempt(t *testing.T) {
+	entries := map[string]*domain.PriceEntry{
+		"gpt-4o":     proxyPricingEntry(),
+		"web_search": toolPriceRow(domain.ToolPriceKeyWebSearch, domain.DefaultWebSearchToolCallPriceMillis),
+	}
+	p := toolTestProxy(t, entries, nil)
+
+	cases := []struct {
+		name  string
+		tools domain.ToolCallCounts
+	}{
+		{name: "completed 10001 项", tools: func() domain.ToolCallCounts {
+			c := respStreamCounts{imgOn: true}
+			c.observeCompleted(respToolCompletedFrame(string(manyWebItems(10001))))
+			return c.toolCounts()
+		}()},
+		{name: "循环 observeItemDone 10001 次", tools: func() domain.ToolCallCounts {
+			c := respStreamCounts{imgOn: true}
+			item := respToolItemDoneFrame(`{"type":"web_search_call","id":"w","status":"completed"}`)
+			for range 10001 {
+				c.observeItemDone(item)
+			}
+			return c.toolCounts()
+		}()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Greater(t, tc.tools.WebSearch, domain.MaxToolCallCountPerAttempt,
+				"未钳值必须超过上限（否则测不到钳制）")
+			l := p.buildLog("r1", 1, 2, "gpt-4o", "", domain.FormatOpenAIResponses, 200, domain.ErrNone,
+				usageTuple{tools: tc.tools}, time.Now())
+			require.Equal(t, domain.MaxToolCallCountPerAttempt, l.CallCount, "每类钳到 10_000")
+			require.Equal(t, domain.MaxToolCallCountPerAttempt, l.ToolCalls.WebSearch)
+			p.applyBilling(l)
+			require.Equal(t, int64(1e7), l.Cost, "10_000 × 1000 毫分 = 1e7")
+		})
+	}
+}
+
+// --- #18 Anthropic 计数同样钳制 ---
+
+func TestAnthropicToolCountClamped(t *testing.T) {
+	entries := map[string]*domain.PriceEntry{
+		"gpt-4o":     proxyPricingEntry(),
+		"web_search": toolPriceRow(domain.ToolPriceKeyWebSearch, domain.DefaultWebSearchToolCallPriceMillis),
+	}
+	p := toolTestProxy(t, entries, nil)
+	l := p.buildLog("r1", 1, 2, "gpt-4o", "", domain.FormatAnthropic, 200, domain.ErrNone,
+		usageTuple{tools: domain.ToolCallCounts{WebSearch: 1e12}}, time.Now())
+	require.Equal(t, domain.MaxToolCallCountPerAttempt, l.CallCount)
+	p.applyBilling(l)
+	require.Equal(t, int64(1e7), l.Cost)
+}
+
+// --- #19 reset 保留图片门 ---
+
+func TestRoundCountResetKeepsImageGate(t *testing.T) {
+	r := newRound("req-1", time.Now())
+	r.counts.imgOn = true
+	r.counts.observeCompleted(respToolCompletedFrame(
+		`[{"type":"image_generation_call","id":"i1","result":"x"}]`))
+	require.Equal(t, int64(1), r.counts.imageCount())
+
+	r.roll(time.Now())
+	require.True(t, r.counts.imgOn, "reset 不清 imgOn（连接级不变量）")
+	require.Zero(t, r.counts.imageCount(), "轮级计数清零")
+	require.Zero(t, r.counts.toolCounts().Total())
+
+	// 翻轮后 completed 仍按门计数（门还在）
+	r.counts.observeCompleted(respToolCompletedFrame(
+		`[{"type":"image_generation_call","id":"i2","result":"x"}]`))
+	require.Equal(t, int64(1), r.counts.imageCount(), "第 2 轮门仍生效")
+}
+
+// --- R7.2 提取成本基准（验收命令 go test -bench BenchmarkRespOutputCounts） ---
+
+// BenchmarkRespOutputCounts 逐 item 提取的成本面：命中三类工具 / 未命中 /
+// id 起首 / type 在 1 MiB result 之后（扫描代价）。
+func BenchmarkRespOutputCounts(b *testing.B) {
+	big := strings.Repeat("A", 1<<20)
+	cases := []struct {
+		name  string
+		frame []byte
+		imgOn bool
+	}{
+		{
+			name:  "miss_function_call",
+			frame: respToolCompletedFrame(`[{"type":"function_call","id":"f1","call_id":"c1","name":"x","arguments":"{}"}]`),
+			imgOn: true,
+		},
+		{
+			name:  "hit_three_classes",
+			frame: respToolCompletedFrame(`[{"type":"web_search_call","id":"w1","status":"completed"},` +
+				`{"type":"file_search_call","id":"fs1","status":"completed"},` +
+				`{"type":"image_generation_call","id":"i1","result":"aGk="}]`),
+			imgOn: true,
+		},
+		{
+			name:  "image_big_result_after_id",
+			frame: respToolCompletedFrame(`[{"id":"i1","result":"` + big + `","type":"image_generation_call"}]`),
+			imgOn: true,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(tc.frame)))
+			for b.Loop() {
+				oc := respOutputCountsCompleted(tc.frame, tc.imgOn)
+				if oc.Web+oc.File+oc.Img == -1 { // 防死代码消除，恒 false
+					b.Fatal("unreachable")
+				}
+			}
+		})
+	}
+}

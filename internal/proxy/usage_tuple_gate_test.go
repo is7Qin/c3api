@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package proxy
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// 宿主工具计数构造点门禁（spec 2026-11-29 hosted-tool-call-billing §5.1 /
+// §6.1 #58）。
+//
+// 为什么需要：`usageTuple` 是「一次尝试的用量」的唯一载体，而 CallCount 的两个
+// 分量（`calls` = 图片张数、`tools` = 宿主工具拆分）**必须同时在构造点给出**。
+// 少给 `tools` 不是编译错误也不是运行错误——它只是让该车道的工具调用静默变成 0
+// 次计费（线上表现为「账单少了一笔」，没有日志、没有指标）。这正是本单要修的
+// 缺口类型，所以把它机械化：四个 tool-bearing 车道的**每个非零字面量**都必须
+// 同时携带 `calls:` 与 `tools:`。
+//
+// 白名单之外（`forward.go` 的 recordStreamAbort 透传、`round.go` 的
+// buildRoundLog 合并点、`caller_images*.go` 与 `forward_search.go` 的 `calls:`
+// 单分量）**不检查**——它们的口径是别的计费语义（图片/按次端点），见 §5.1。
+var usageTupleGateFiles = map[string]bool{
+	"caller_responses.go":     true,
+	"caller_anthropic.go":     true,
+	"caller_converted.go":     true,
+	"codex_responses_http.go": true,
+}
+
+// usageTupleLiteralCount spec §5.1 的 13 个构造点（4 + 3 + 4 + 2）。数字本身是
+// 契约的一部分：新增车道/新增终态出口都会动它，改动必须是有意识的。
+const usageTupleLiteralCount = 13
+
+// TestUsageTupleConstructorsCarryTools AST 门禁：白名单四文件的每个字段化
+// `usageTuple{...}` 字面量必须同时出现 `calls:` 与 `tools:`。
+//
+// 零值字面量 `usageTuple{}`（本地拒绝/未消费路径，spec §5.1 的「非构造点」）
+// 不受检——它语义上就是「没有任何用量」。
+func TestUsageTupleConstructorsCarryTools(t *testing.T) {
+	files := proxySourceFiles(t)
+	require.Positive(t, len(files), "internal/proxy 非测试源文件为 0：门禁在空转")
+
+	checked := 0
+	perFile := map[string]int{}
+	for _, path := range files {
+		base := filepath.Base(path)
+		if !usageTupleGateFiles[base] {
+			continue // 白名单外不检查（§5.1）
+		}
+		fset := token.NewFileSet()
+		src, err := os.ReadFile(path)
+		require.NoError(t, err)
+		af, err := parser.ParseFile(fset, path, src, 0)
+		require.NoError(t, err, "解析 %s", path)
+
+		ast.Inspect(af, func(node ast.Node) bool {
+			lit, ok := node.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			ident, ok := lit.Type.(*ast.Ident)
+			if !ok || ident.Name != "usageTuple" {
+				return true
+			}
+			if len(lit.Elts) == 0 {
+				return true // 零值字面量：无用量，不受检
+			}
+			keys := map[string]bool{}
+			for _, elt := range lit.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				if k, ok := kv.Key.(*ast.Ident); ok {
+					keys[k.Name] = true
+				}
+			}
+			require.Truef(t, keys["calls"],
+				"%s：usageTuple 构造点缺 `calls:`——图片张数分量会静默丢失（§5.1 要求两个分量同时给出）",
+				fset.Position(lit.Pos()))
+			require.Truef(t, keys["tools"],
+				"%s：usageTuple 构造点缺 `tools:`——宿主工具调用会静默变成 0 次计费（spec 2026-11-29 §5.1）",
+				fset.Position(lit.Pos()))
+			checked++
+			perFile[base]++
+			return true
+		})
+	}
+
+	require.Equal(t, usageTupleLiteralCount, checked,
+		"白名单四文件的非零 usageTuple 构造点数变了（%v）：新增/删除构造点必须同步 spec §5.1 与本断言——"+
+			"少一个构造点通常意味着某条车道漏了计数", perFile)
+	require.Equal(t, 4, len(perFile), "四个 tool-bearing 文件都必须有构造点：%v", perFile)
+	for base := range usageTupleGateFiles {
+		require.Positive(t, perFile[base], "%s 没有任何 usageTuple 构造点——门禁对该文件在空转", base)
+	}
+}

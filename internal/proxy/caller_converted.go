@@ -103,6 +103,11 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		defer out.Release()
 		mapper := protoconv.NewStreamMapper(c.dir)
 		var it, ot, tt, cr, cc int64
+		// 宿主工具/图片计数（spec 2026-11-29 §4.3「转换车道按 target」）：
+		// Responses 目标走 respStreamCounts（done 累加 / completed 取代，imgOn 门
+		// 与原生车道同源）；Anthropic 目标走 usage.server_tool_use 按键 presence。
+		counts := respStreamCounts{imgOn: respImageDetectOn(sel)}
+		var aTools domain.ToolCallCounts
 		// 首帧到达即记录 TTFT（写出前 seam）；用量仍按目标协议原始帧提取。
 		var ttft *int64
 		clientModel := sel.ClientResponseModel(reqModel)
@@ -159,6 +164,8 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				// EventName：缺 event: 名帧按 data.type 推断（非规范上游）。
 				switch target {
 				case domain.FormatOpenAIResponses:
+					// 宿主工具/图片计数：上游是 Responses，帧语义与原生车道同构。
+					counts.onEvent(ev)
 					if bytes.Equal(ev.EventName(), []byte("response.completed")) {
 						if t, ok := responsesCompletedUsage(ev.Data); ok {
 							it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
@@ -170,8 +177,14 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 						if t, ok := anthropicStartUsage(ev.Data); ok {
 							it, cr, cc = t.it, t.cr, t.cc
 						}
+						if u, ok := anthropicUsageInterval(ev.Data, true); ok {
+							applyServerToolUse(&aTools, u)
+						}
 					case "message_delta":
 						ot = anthropicDeltaOutput(ev.Data)
+						if u, ok := anthropicUsageInterval(ev.Data, false); ok {
+							applyServerToolUse(&aTools, u)
+						}
 					}
 				case domain.FormatOpenAIChat:
 					// chat 用量只在末帧（choices:[] + usage 对象）出现；中间帧的
@@ -200,7 +213,12 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		if ttft != nil {
 			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
 		}
-		u := usageTuple{it: it, ot: ot, tt: it + ot, cr: cr, cc: cc}
+		img := counts.imageCount()
+		tools := counts.toolCounts()
+		if target == domain.FormatAnthropic {
+			tools = aTools
+		}
+		u := usageTuple{it: it, ot: ot, tt: it + ot, cr: cr, cc: cc, calls: img, tools: tools}
 		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}
 		timing := AttemptTiming{LatencyMS: time.Since(start).Milliseconds(), TTFTMS: ttft}
 		if err != nil {
@@ -247,7 +265,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		outcome := mergeDispatchBase(ctx, convertedOutcome(reqID, sel, reqModel, opTag, timing, usage, ResultSuccess, 200, CommitResponseStarted, true, true, false))
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, outcome, health)
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc}, start)), CommitResponseStarted))
+		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 
@@ -311,6 +329,21 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	default:
 		it, ot, tt, cr, cc = responsesUsageFromResponse(data)
 	}
+	// 宿主工具/图片计数（非流式按 target，与流式同源）：Responses 目标过 imgOn 门；
+	// Anthropic 目标读顶层 usage.server_tool_use；chat 目标没有宿主工具信号。
+	var (
+		img   int64
+		tools domain.ToolCallCounts
+	)
+	switch target {
+	case domain.FormatOpenAIResponses:
+		oc := respOutputCountsBody(data, respImageDetectOn(sel))
+		img, tools = oc.Img, oc.toolCounts()
+	case domain.FormatAnthropic:
+		if u, ok := anthropicUsageInterval(data, false); ok {
+			applyServerToolUse(&tools, u)
+		}
+	}
 	conv, err := protoconv.ConvertResponse(data, c.dir)
 	if err != nil {
 		return http.StatusInternalServerError, nil, false, fmt.Errorf("protocol response conversion failed: %w", err)
@@ -324,7 +357,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			if ferr := p.contBind(ctx, contProtocolREST, id, groupID); ferr != nil {
 				outcome := mergeDispatchBase(ctx, convertedOutcome(reqID, sel, reqModel, opTag, AttemptTiming{LatencyMS: time.Since(start).Milliseconds()}, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}, ResultFailed, AttemptStatus(ferr.status), CommitUpstreamResponded, false, true, false))
 				p.observeDispatchOutcome(ctx, outcome, nil)
-				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc}, start)), outcome.Commit))
+				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), outcome.Commit))
 				writeErr(w, ferr)
 				return ferr.status, nil, true, nil
 			}
@@ -339,7 +372,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	health := &AttemptHealthEvent{Kind: rule.KindOK}
 	p.observeDispatchOutcome(ctx, outcome, health)
 	// 计费落账与日志由 p.finish 统一收口。
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc}, start)), CommitResponseStarted))
+	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
 	return 200, nil, true, nil
 }
 

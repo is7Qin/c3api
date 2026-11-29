@@ -17,6 +17,8 @@ import (
 	"errors"
 
 	"github.com/tidwall/gjson"
+
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 // chatToRespRequest 客户端 chat 请求体 → resp 请求体。字段映射按 Responses
@@ -655,7 +657,7 @@ func respToChatResponse(body []byte) ([]byte, error) {
 	out = append(out, finish...)
 	out = append(out, `,"index":0,"message":{"content":`...)
 	var tcs, rc []byte
-	out, rc, tcs = appendChatMessageBody(out, nil, nil, r.Get("output"))
+	out, rc, tcs = appendChatMessageBody(out, nil, nil, r.Get("output"), domain.ProtocolConvertChatToResp)
 	if len(rc) > 0 {
 		out = append(out, `,"reasoning_content":"`...)
 		out = append(out, rc...)
@@ -705,7 +707,7 @@ func chatRespOutputPartShape(part gjson.Result) shape {
 // 数组字节；reasoning item 的文本另存 rc（去引号片段，caller 负责加引号）。
 // 无文本 → content 为 JSON null（纯工具调用）；有文本时仍为字符串。
 // 返回 (out, rc, tcs)。
-func appendChatMessageBody(out, rc, tcs []byte, output gjson.Result) ([]byte, []byte, []byte) {
+func appendChatMessageBody(out, rc, tcs []byte, output gjson.Result, dir domain.ProtocolConvert) ([]byte, []byte, []byte) {
 	hasText := false
 	output.ForEach(func(_, item gjson.Result) bool {
 		if !item.IsObject() {
@@ -759,6 +761,10 @@ func appendChatMessageBody(out, rc, tcs []byte, output gjson.Result) ([]byte, []
 			tcs = append(tcs, `},"id":`...)
 			tcs = append(tcs, fcIDRaw(item)...)
 			tcs = append(tcs, `,"type":"function"}`...)
+		default:
+			// 宿主工具 item（spec 2026-11-29 §4.8）：只对三类归因，其余类型仍走
+			// 既有静默丢弃。dir 由调用点传转换器实际值（chat 客户端 / resp 上游）。
+			noteToolItemDrop(dir, item.Get("type").String())
 		}
 		return true
 	})
@@ -959,6 +965,15 @@ func (m *StreamMapper) mapRespToChat(name string, data []byte) ([]byte, bool) {
 		m.dbuf = appendInt64(m.dbuf, index)
 		m.dbuf = append(m.dbuf, `}]}`...)
 		return m.chatChunkFrame(m.dbuf, nil, nil), false
+	case "response.output_item.done":
+		// 宿主（hosted）工具 item 的收尾帧（spec 2026-11-29 §4.8）：chat 协议只有
+		// content / tool_calls 两种增量通道，web_search_call / file_search_call /
+		// image_generation_call 都没有载体 ⇒ 丢弃并**归因**（网关已按次计费，静默
+		// 丢会让运营看不到「这个方向在丢已计费的 item」）。其余 item 类型（message
+		// / function_call / reasoning）保持既有 no-op。
+		// **禁止改 added 分支**：同一 item 在 added+done 各归因一次就是双计。
+		noteToolItemDrop(m.dir, ev.Get("item.type").Str)
+		return nil, true
 	case "response.completed":
 		if m.done {
 			return nil, true

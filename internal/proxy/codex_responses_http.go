@@ -259,11 +259,9 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		// 所以此刻推进/退休看得见那条连接。仅"成功取到 usage"才推进。
 		sel.HandleOrDetached().StepIdentity()
 	}
-	var img int64 // resp 检测功能调用计数（旁路；respImageDetectOn 门控）——落 CallCount
-	if respImageDetectOn(sel) {
-		img = respImageCountBody(raw)
-	}
-	ut := usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img}
+	// 宿主工具/图片计数（非流式：合成体 output 顶层；同一 imgOn 门）。
+	oc := respOutputCountsBody(raw, respImageDetectOn(sel))
+	ut := usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: oc.Img, tools: oc.toolCounts()}
 	o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, nil))
 	o.Result = ResultSuccess
 	o.HTTPStatus = AttemptStatus(http.StatusOK)
@@ -347,13 +345,16 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	defer out.Release()
 	var (
 		it, ot, tt, cr, cc int64
-		img                int64 // resp 检测功能调用计数（旁路；respImageDetectOn 门控）——落 CallCount
-		usageTaken         bool  // 首个 completed 帧已取（usage 只读一次）
+		// counts 宿主工具/图片计数（spec 2026-11-29 §4.3）：单一帧入口，**采集在
+		// `if !usageTaken` 之外**——usage 只读一次，但工具/图片计数要逐帧累计。
+		counts             respStreamCounts
+		usageTaken         bool // 首个 completed 帧已取（usage 只读一次）
 		ttft               *int64
 		// terminalSeen 直连车道的客户端终态观察（透传：终态帧由上游产生，网关只
 		// 观察不伪造）；转换车道用 plan.terminalDone（mapper.Done）。
 		terminalSeen bool
 	)
+	counts.imgOn = respImageDetectOn(sel)
 	err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
 		Output:   out,
 		Mapper:   plan.mapper,
@@ -364,6 +365,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// （§6-9 本轮不接）。
 		FailOnErrorPayload: plan.mapper == nil,
 		OnEvent: func(ev sserelay.Event) {
+			// 宿主工具/图片计数（与 usage 嗅探解耦：每帧都过）。
+			counts.onEvent(ev)
 			// 终态观察（F1，仅直连）：转换车道的客户端终态由 plan.finish /
 			// mapper 自产，上游帧协议的终态嗅探在那里不适用。
 			if plan.mapper == nil && !terminalSeen {
@@ -382,9 +385,6 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			if !usageTaken {
 				if hit, ok := sniffResponsesCompletedUsage(ev.Data); ok {
 					it, ot, tt, cr, cc = hit.it, hit.ot, hit.tt, hit.cr, hit.cc
-					if respImageDetectOn(sel) {
-						img = respImageCountCompleted(ev.Data)
-					}
 					usageTaken = true
 				}
 			}
@@ -420,10 +420,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if ttft != nil {
 		ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
 	}
-	ut := usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img}
+	ut := usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
 		// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
-		exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
+		exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
 		switch exit {
 		case streamExitClientCancel:
 			// 0a 客户端断开：上游已消费请求（成功），仍须记录用量（成功请求丢日志

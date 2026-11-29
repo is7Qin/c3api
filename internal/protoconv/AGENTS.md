@@ -36,6 +36,15 @@
     （`dropsink_test.go` 的 `|req|` / `usageclamp_test.go` 的 `|resp|` 断言）。
   - 计数键用**可比较的事件值**而不是拼接字符串（逐块热路径，拼串每次都要分配）。
 - **有状态字段判 `polReject` 整请求 400**（如 `previous_response_id`），不许静默丢。
+- **宿主工具 item 的丢弃单独归因**（spec `hosted-tool-call-billing` R4.8）：
+  `web_search_call` / `file_search_call` / `image_generation_call` 三类 item 在目标协议
+  （chat / mess）无载体时，必须以 `tool_item_<type>` 字段名计入**响应面**丢弃
+  （`noteToolItemDrop(dir, itemType)`，`toolItemDropFields` 是唯一登记表；非这三类返回 false，
+  不计——避免把 message/function_call 的正常重组当丢弃刷屏）。方向取**转换器实际值**
+  （`ChatToResp` / `MessToResp`，即"客户端协议 → 上游协议"），**不得**按数据流函数名
+  （`respToChatResponse`）推导——那会写成反方向键，线上永为 0。四个落点：
+  `chat_resp.go` 的 `appendChatMessageBody` default + `response.output_item.done`、
+  `mess_resp.go` 的 `respOutputToMessBlocks` default + done 分支。
   内容模型判 `polDrop` 的块（document 非纯文本源、search_result、redacted_thinking、file 图片、
   input_file、加密思考）走 `note*Drop`。
 - **包级状态是串行的**：`ResetDropCounts` / `SetDropSink` 操作包级变量，测试**必须串行独占**，

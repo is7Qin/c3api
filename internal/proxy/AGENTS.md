@@ -89,6 +89,25 @@
 - **分组级 service_tier 强制覆盖**（`KeyMeta.ServiceTierForce`，spec `group-service-tier-force`）：三处唯一实现——决议 `resolveForcedTier`/`canReachResponses`（`service_tier_force.go`，REST/WS 共用；热路径 nil matcher 一次判空零分配）、注入原语 `forceServiceTier`（`billing.go`，sjson 单字段 splice、重复键只改首现）、WS 首帧唯一预处理点 `prepareWSFirstFrame`（`ws_relay.go`，先模型改写 → stripTier → 强制档位；三车道调用点由 `prepare_ws_first_frame_call_sites_gate_test.go` AST 门禁钉住 codex=false/BPS=true/typed=true）——**禁止在 caller/converted/codex 复制判定或自拼首帧**。REST 决议在路由定稿后（`handleFormat` 选号/转换回退之后、续接解析之前：`route.format == responses` 才注入 `route.body`，延迟 policy 在最终非 responses 时按 `{passthrough,strip,reject}` 落地）；命中优先于全局 `service_tier_policy_*`，计费 `BillingTier` 与 wire 同源；billing 关闭也注入（注入与计费解耦）。改接线必须同步 `reqMeta`/`attemptState` 字段、门禁与 `datapath_contract_gate_test.go` 锚点。
 - 测试：只用 require；禁 `t.Parallel`、禁 `time.Sleep`（用屏障或可确定观测，例如未 Start
   的 `ContBindWorker` 的 `Queued()`、会话簿存储替身的 SaveTurns channel）。
+- **宿主工具调用计数（spec `hosted-tool-call-billing`，v7）**：`usage_logs.call_count =
+  图片张数 + web_search/file_search/web_fetch 调用数`（`ImageCalls + ToolCalls.Total()`），
+  单价列存生效均价。提取与接线的不变量：
+  - **计数与图片门解耦**：`respImageDetectOn(sel)` 只开关图片（`StripImageTools`），
+    工具计数恒开（`TestToolCountsNotGatedByStripImageTools`）。`strip_scan.go` 的
+    `scanTools` 语义不动，工具检测必须**按 `"type"` 键锚定**扫描（不能全文搜
+    `web_search`——工具参数/引文里出现该词即虚高，`TestToolCountsExtractedWithoutImageSubstring`）。
+  - **流式优先级**：`respStreamCounts` 里 done 帧累加、completed 帧**取代**（仅当
+    `response.output` 定位成功；≥2 个 completed 取最后一个）；末帧无空行（`ev.Raw`）不计
+    calls（token 照计）。`round.roll` 调 `reset()` 只清轮级计数、**保留 `imgOn`**；
+    `usageSnapshot()` 只为 `AttemptUsage` 提供图片口径（不扩义），`buildRoundLog` 才把
+    `tools` 合并进落库行。
+  - **每个 `usageTuple` 字面量必须同时带 `calls:` 与 `tools:`**——13 个构造点由
+    `usage_tuple_gate_test.go` 的 AST 门禁钉死（新增构造点要同步 `usageTupleLiteralCount`）。
+  - 提取函数与 `onEvent` 必须 `AllocsPerRun==0`（`TestOutputCountsZeroAllocs` /
+    `TestStreamCountsOnEventZeroAlloc`；`BenchmarkRespOutputCounts` 是验收基准）。
+    每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
+  - `applyBilling` 的工具分量只在模型解析成功之后查（无价早退不再查表），单类工具靠
+    该行价格指针、多类取均值快照；行缺失/错 mode 一律"免费 + NULL 快照"，**不做运行时兜底**。
 
 ## 边界
 
