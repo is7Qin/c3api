@@ -50,6 +50,11 @@ type Repository struct {
 	PriceEntries    *PriceEntryRepo
 	PriceVariants   *PriceVariantRepo
 	Billing         *BillingRepo       // 扣费落库
+	// ProbeRules / ProbeRuleStates 探测规则与账号×规则状态格（spec-probe-rules：
+	// raw SQL，无 ent 实体——理由见 probe_rule_repo.go 文件头）。两个都在这里
+	// 构造一次；WithTx 复用 newRepository，因此事务面拿到的是同一形态。
+	ProbeRules      *ProbeRuleRepo
+	ProbeRuleStates *ProbeRuleStateRepo
 	Partitions      *PartitionRepo     // 分区表 bootstrap/retention（usage_logs + err_logs + attempt_logs + usage_stats + usage_entity_stats）
 	TemplateExts    *TemplateExtRepo   // 模板类型化扩展（template_ext 1:1； 数据层，消费接线）
 	AccountExts     *AccountExtRepo    // 账号类型化鉴权扩展（account_ext 1:1； 数据层，消费接线）
@@ -146,6 +151,8 @@ func newRepository(client *ent.Client, drv dialect.Driver, pool *pgxpool.Pool) *
 		PriceEntries:    &PriceEntryRepo{client: client, driver: drv},
 		PriceVariants:   &PriceVariantRepo{client: client},
 		Billing:         &BillingRepo{client: client, driver: drv, pool: pool},
+		ProbeRules:      &ProbeRuleRepo{driver: drv},
+		ProbeRuleStates: &ProbeRuleStateRepo{driver: drv, pool: pool},
 		Partitions:      &PartitionRepo{driver: drv},
 		TemplateExts:    &TemplateExtRepo{client: client, driver: drv},
 		AccountExts:     &AccountExtRepo{client: client, driver: drv},
