@@ -101,11 +101,14 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    抓不到它，因为 gjson 对非法/超深输入同样返回空。
 7. **固定文案单一来源**：`domain.ProbeError*` 常量是唯一词表；本包不重复字面量。
    结果字段只有分类白名单 + 有限错误码，没有动态上游文本；不做逐 secret 替换。
-8. **失败文案受控（根 AGENTS.md 反模式 7）**：错误路径（status != 200，含
-   201/204/206、取图失败）的结果与日志**不得**包含上游自由文本、原始
-   JSON/SSE/envelope、URL、内部 ID 或其他凭据。`detail` 只允许 `probeErrorCodes`
-   内置有限公开错误码表内的值（以 `code=<value>` 给出）；表外值一律为空。绝不
-   返回 `error.message` 或原始 body。
+8. **失败文案受控（根 AGENTS.md 反模式 7）**：**`ProbeResult` 与日志**不得包含
+   上游自由文本、原始 JSON/SSE/envelope、URL、内部 ID 或其他凭据。`detail` 只允许
+   `probeErrorCodes` 内置有限公开错误码表内的值（以 `code=<value>` 给出）；表外值
+   一律为空。绝不返回 `error.message`，也绝不把原始 body 放进 `ProbeResult`。
+   **唯一的 `ProbeRawBody` 通道**（`Prober.ProbeWithRaw`）原样返回响应体，只供人工
+   测试回执：不进入 `ProbeResult`、不写日志、不落库、不被规则引擎消费。
+   该通道必须在 `AGENTS.md` 与本条同时可见——删任一处即失去约束。
+   门禁：`cmd/server` 的 `TestRulesPathNeverCallsProbeWithRaw`。
 9. **codex one-shot seam**：`sdkbridge.StreamBodyOnce` / `GenerateImageOnce` /
    `SearchOnce` 只构造临时 PAT client 并搬运 HTTP 状态/raw；body 由 seam 恰好关闭
    一次。生成图片 typed success 的真实状态由 status-capture transport 取回，严禁
@@ -150,7 +153,21 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
     的 `data:image/<mime>;base64,...`（单张解码 ≤2 MiB、合计 ≤4 MiB、最多 4 张，
     不合格图片丢弃）。成功文本是 best-effort redacted model output，**不是
     formal secret boundary**；只返回给管理员/账号 owner，**绝不写日志**，不进入
-    usage/err/rule，也不得用于错误分类。原始 JSON/SSE/envelope 绝不回显。
+    usage/err/rule，也不得用于错误分类。
+
+   **`output_preview` 与 `ProbeRawBody` 是两条不同用途的通道**：前者是脱敏投影
+   （规则引擎的输入），后者是原样诊断视图（人工测试回执）。二者都只返回给管理员/
+   账号 owner，**绝不写日志**；`ProbeRawBody` 额外**绝不落库**。原始
+   JSON/SSE/envelope 只在 `ProbeRawBody` 里出现，**绝不**进入 `ProbeResult`。
+
+   **`ProbeRawBody` 的两个语义边界（不得混淆）**：
+   - `Truncated` 是 **body 上限位**（文本 2 MiB / 图片 8 MiB），与
+     `ProbeResult.PreviewTruncated`（64 KiB preview 截断）**是两个不同的位**。
+     本实现超限即判 `response exceeds N MiB` 且不保留前缀，因此该位恒 false；
+     它的存在是为了给「截断」一个不与 preview 语义混淆的落点。
+   - codex 族的「原文」是**到首个终态事件为止的 SSE 文本**，**不是完整连接字节流**：
+     扫描在终态处停止读入（spec-probe-dataplane §11 已裁决不做 drain）。
+     这一点必须在 UI 与契约注释里写清楚。
 14. **输出 token 上限 = `domain.ProbeDefaultOutputTokens`（32000）**：静态文本三格式
     （chat/responses/anthropic）都请求该值；16 会让任何需要推理的问题在推理阶段就被
     截断，健康账号因此被判失败。search 的 `max_output_tokens: 256` 是自己的 wire

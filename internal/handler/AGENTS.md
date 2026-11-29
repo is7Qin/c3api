@@ -33,9 +33,19 @@
     「必须经 `OpsOptions.AccountIDResolver` 构造注入、不许回填 setter」。
   - `AccountIDResolver` **与 `CodexUsageProber` 是两个端口，不要合并**：读额度快照 ≠
     查 account id。合并只是让注入项少一个，却迫使任何只要一边的装配方实现另一边。
-- 探测结论 `AccountTestResult` 必须包含 `output_preview`（恒 string）与
-  `image_previews`（恒数组；nil 必须写成 `[]`）。这些字段只回显给发起探测的
-  管理员/账号 owner，绝不写日志。
+- `PostAccountsIdTest` 回的是**原样回执**（`ok / latency_ms / http_status / error?
+  / request / response`），**不做判定**：`ok` 只表示「拿到了上游响应」，没有
+  success/fail 语义；内容判定属于探测规则。旧字段（`success/status_code/format/
+  requested_model/upstream_model/detail/output_preview/image_previews`）已**全部删除**，
+  不留兼容层/别名/deprecated——这是用户裁决的破坏性契约变更。
+  - `error` **只在 `ok=false`（传输层失败）时填**：`http_status != 200` 时真实状态
+    已在 `http_status`，重复报错只会误导。
+  - `response.body` 空响应体时是 `""` **不是 `null`**；`response.truncated` 是
+    **body 上限位**（2/8 MiB），与 `ProbeResult.PreviewTruncated`（64 KiB preview 位）
+    是两个不同的位，**不得混用**。
+  - 这是本包唯一调 `svc.ProbeAccountRaw` 的地方（原文通道）；`encoding=base64` 时
+    服务端完成 base64，`bytes` 是**编码前**的字节数。
+  - 原文只回显给发起探测的管理员/账号 owner，**绝不写日志、绝不落库**。
 - `pricing_port.go`：`PricingSync` 是**本包声明的消费方接口**（只有 `SyncNow` +
   `Preview` 两个方法，返回 `internal/pricingresult` 的中立结果值）。实现在
   `internal/pricing`（方法集是超集 ⇒ 自动满足），由组合根 `cmd/server` 注入到
@@ -47,7 +57,8 @@
 - 生成物 `api.gen.go` 不手改；schema/required/nullable/enum/maxLength 变更只能
   通过 `openapi/openapi.yaml` + `go generate`。
 - handler 只搬运请求/响应，不做业务校验；400 的字段语义由 service 决定。
-- 探测端点一次请求只调用一次 `svc.ProbeAccount`；不写库、不计费、不改账号状态。
+- 探测端点一次请求只调用一次 `svc.ProbeAccountRaw`（其余全部调用方只用
+  `svc.ProbeAccount`）；不写库、不计费、不改账号状态。
 - 错误响应不得包含上游 body、URL、内部 ID、key/签名或凭据（根反模式 7）。
 - **`/accounts/usage` 的用量错误分类判类型，不判哨兵**：`errors.As(err, &ce)` 取
   `*codexproto.Error` 的 `Kind`（`ErrKindAuthExpired` → `auth_expired`；

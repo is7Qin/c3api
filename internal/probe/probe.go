@@ -82,43 +82,72 @@ func New(factory *aiclient.Factory, pool *egress.Pool, opts ...Options) *Prober 
 
 // Probe 执行一次探测，直接使用调用方 ctx 的期限（不再自带超时/信号量）。
 // 延迟只统计上游调用本身（准入之后）。
+//
+// 规则引擎 / 巡检 / BPS 面**只准**调本方法：它不携带响应体，批量循环里零额外
+// 常驻内存。需要原文的人工测试路径走 ProbeWithRaw。
 func (p *Prober) Probe(ctx context.Context, spec domain.ProbeSpec) domain.ProbeResult {
+	res, _ := p.probeWithRaw(ctx, spec)
+	return res
+}
+
+// ProbeWithRaw 与 Probe 完全相同，额外返回上游响应体原文（供账号测试端点原样
+// 回执）。零重复实现：Probe 就是丢弃第二个返回值的 probeWithRaw。
+//
+// ⚠ 只有人工测试路径（service.ProbeAccountRaw → handler /test）可以调它。body 是
+// 2 MiB（图片 8 MiB）级，放进批量探测循环会把常驻内存从 64 KiB 级抬到 MiB 级。
+// 门禁：TestRulesPathNeverCallsProbeWithRaw 钉住规则/巡检路径的调用点是 Probe。
+func (p *Prober) ProbeWithRaw(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
+	return p.probeWithRaw(ctx, spec)
+}
+
+// probeWithRaw 是唯一执行实现：所有出口（含早退失败）都从这里产出
+// (ProbeResult, ProbeRawBody) 二元组。
+//
+// 原始体来源（spec §3）：静态族直接带出 probeStatic* 已有的 readLimitedBody
+// 结果（不新增读取/分配）；codex 族带出 scanCodexBody 的 scan.body，即**到首个
+// 终态事件为止**的 SSE 文本，不是完整连接字节流（扫描在终态停止读，
+// spec-probe-dataplane §11 已裁决不做 drain）。传输层失败 ⇒ raw 为零值：
+// 没有响应就没有原文。
+func (p *Prober) probeWithRaw(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
 	if p == nil {
-		return finalizeResult(spec, domain.ProbeResult{Error: domain.ProbeErrorRequestFailed})
+		return finalizeResult(spec, domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}), domain.ProbeRawBody{}
 	}
 	if err := ctx.Err(); err != nil {
-		return finalizeResult(spec, domain.ProbeResult{Error: classifyTransportError(err)})
+		return finalizeResult(spec, domain.ProbeResult{Error: classifyTransportError(err)}), domain.ProbeRawBody{}
 	}
 
 	start := time.Now()
-	var res domain.ProbeResult
+	var (
+		res domain.ProbeResult
+		raw domain.ProbeRawBody
+	)
 	codex := spec.CredentialType.IsCodex()
 	switch {
 	case codex:
 		switch spec.Format {
 		case domain.FormatOpenAIImages:
-			res = p.probeCodexImages(ctx, spec)
+			res, raw = p.probeCodexImages(ctx, spec)
 		case domain.FormatOpenAISearch:
-			res = p.probeCodexSearch(ctx, spec)
+			res, raw = p.probeCodexSearch(ctx, spec)
 		default:
-			res = p.probeCodex(ctx, spec)
+			res, raw = p.probeCodex(ctx, spec)
 		}
 	case spec.CredentialType == credential.TypeAPIKey ||
 		spec.CredentialType == credential.TypeResponsesSpecial ||
 		spec.CredentialType == credential.TypeCustom:
 		switch spec.Format {
 		case domain.FormatOpenAIImages:
-			res = p.probeStaticImages(ctx, spec)
+			res, raw = p.probeStaticImages(ctx, spec)
 		case domain.FormatOpenAISearch:
-			res = p.probeStaticSearch(ctx, spec)
+			res, raw = p.probeStaticSearch(ctx, spec)
 		default:
-			res = p.probeStatic(ctx, spec)
+			res, raw = p.probeStatic(ctx, spec)
 		}
 	default:
 		res = domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
 	}
 	res.LatencyMS = time.Since(start).Milliseconds()
-	return finalizeResult(spec, res)
+	return finalizeResult(spec, res), raw
 }
 
 // finalizeResult 统一回显字段 + 截断（所有出口都必须经过这里）。安全由分类
@@ -144,18 +173,21 @@ func finalizeResult(spec domain.ProbeSpec, res domain.ProbeResult) domain.ProbeR
 
 // probeStatic 静态 key 族（api_key / responses-special / custom）：aiclient
 // Factory 的原始方法 + 账号出口 client（克隆后替换 Transport = cap∘guard）。
-func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) domain.ProbeResult {
+//
+// 第二个返回值是上游响应体原文（readLimitedBody 的既有结果，不新增读取/分配）；
+// 传输层失败或 body 溢出上限时为零值——那两种情况下没有可呈现的完整原文。
+func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
 	if p == nil || p.factory == nil {
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	key, ok := domain.UpstreamPathKeyForFormat(spec.Format)
 	if !ok {
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	path := domain.ResolveUpstreamPath(spec.CredentialType, spec.Upstream, key, domain.UpstreamDefaultTail(key))
 	hc, err := p.guardedHTTPClient(spec)
 	if err != nil {
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	// 与 proxy 数据面同一份 request_patch 语义（spec §7.3）：body patch 在既有
 	// payload 合成之后、出网之前；头装饰器在 aiclient 网关头之后（aiclient 保证
@@ -176,10 +208,10 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) domain.
 	case domain.FormatAnthropic:
 		resp, call = p.factory.AnthMessageRaw(ctx, spec.TemplateID, spec.BaseURL, path, spec.Credential, payload, nil, hc, decorate)
 	default:
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	if call != nil {
-		return domain.ProbeResult{Error: classifyTransportError(call)}
+		return domain.ProbeResult{Error: classifyTransportError(call)}, domain.ProbeRawBody{}
 	}
 
 	res := domain.ProbeResult{StatusCode: resp.StatusCode}
@@ -189,12 +221,14 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) domain.
 		// 响应头已到达但 body 读取失败（含 ctx 超时/取消）：传输失败 = status 0。
 		res.StatusCode = 0
 		res.Error = classifyTransportError(readErr)
-		return res
+		return res, domain.ProbeRawBody{}
 	}
 	if overflow {
 		res.Error = domain.ProbeErrorBodyTooLarge
-		return res
+		return res, domain.ProbeRawBody{}
 	}
+	// 原文：无论状态码多少都带出同一份已读 body（非 200 的错误体同样是排障原文）。
+	raw := rawTextBody(body, resp.Header.Get("Content-Type"))
 
 	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
 		// 成功 ⇔ 抽到了非空可展示输出。校验面与抽取面因此是同一个元素：不再
@@ -202,24 +236,28 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) domain.
 		// 内容的形态（finish_reason、status:"completed"、output.type 非空）。
 		if res.OutputPreview = extractStaticPreview(spec.Format, body); res.OutputPreview != "" {
 			res.Success = true
-			return res
+			return res, raw
 		}
 		res.Error = domain.ProbeErrorNoUsableOutput
-		return res
+		return res, raw
 	}
 
 	res.Error = classifyUpstreamStatus(resp.StatusCode)
 	res.Detail = errorCodeDetail(body)
-	return res
+	return res, raw
 }
 
 // probeCodex codex 族（codex-pat / codex-oauth）：SDK HTTP arm（StreamBody），
 // origin 固定 https://chatgpt.com；200 体由本包扫描器读取到终态/上限。不经过
 // sdkbridge.Codex 条目/回调/轮转。准入/期限已在 service 完成。
-func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) domain.ProbeResult {
+//
+// 第二个返回值的原文是 scan.body，即**到首个终态事件为止**的 SSE 文本——不是
+// 完整连接字节流（扫描在终态处停止读入；spec-probe-dataplane §11 已裁决不做
+// drain）。UI 与契约注释必须如实说明，否则用户会以为看到了全部。
+func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
 	transport, err := p.guardedCodexTransport(spec)
 	if err != nil {
-		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}
+		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	var scan codexBodyScan
 	status, body, callErr := sdkbridge.StreamBodyOnce(
@@ -233,39 +271,40 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) domain.P
 	// SDK 对非 200 的 body 读错误可能被吞掉并只返回 HTTP 状态；只要调用方
 	// ctx 已取消/过期，传输失败优先于真实状态码，不能被 401/201 掩盖。
 	if ctx.Err() != nil {
-		return domain.ProbeResult{Error: classifyTransportError(ctx.Err())}
+		return domain.ProbeResult{Error: classifyTransportError(ctx.Err())}, domain.ProbeRawBody{}
 	}
 	if callErr != nil {
 		if status != 0 {
 			// 防御性保留：seam 目前把所有 HTTP 响应都以 err=nil 返回；若未来
 			// 返回带状态码的错误，仍按 HTTP 结论分类，不丢真实状态。
 			return domain.ProbeResult{
-				StatusCode: status,
-				Error:      classifyUpstreamStatus(status),
-				Detail:     errorCodeDetail(body),
-			}
+					StatusCode: status,
+					Error:      classifyUpstreamStatus(status),
+					Detail:     errorCodeDetail(body),
+				},
+				rawTextBody(scan.body, "")
 		}
-		return domain.ProbeResult{Error: classifyTransportError(callErr)}
+		return domain.ProbeResult{Error: classifyTransportError(callErr)}, domain.ProbeRawBody{}
 	}
 	// nil error ⇒ HTTP 响应；仅 200 走 2 MiB 溢出判定与 SSE 终态结果。
 	res := domain.ProbeResult{StatusCode: status}
 	if status != http.StatusOK {
 		res.Error = classifyUpstreamStatus(status)
 		res.Detail = errorCodeDetail(body)
-		return res
+		return res, rawTextBody(scan.body, "")
 	}
 	if scan.overflow {
 		res.Error = domain.ProbeErrorBodyTooLarge
-		return res
+		return res, domain.ProbeRawBody{}
 	}
 	if scan.success {
 		res.Success = true
 		res.OutputPreview = scan.preview
-		return res
+		return res, rawTextBody(scan.body, "")
 	}
 	res.Error = scan.errMsg
 	res.Detail = scan.detail
-	return res
+	return res, rawTextBody(scan.body, "")
 }
 
 // codexProbePayload 是 codex 探测的生产请求体：`input` 必须实际存在且非空
@@ -509,6 +548,31 @@ func readLimitedBody(r io.Reader, max int) ([]byte, bool, error) {
 		return nil, true, nil
 	}
 	return body, false, nil
+}
+
+// rawTextBody 把已读入的响应体包装成诊断回执用的 ProbeRawBody（文本族）。
+//
+// 它只做**形态标记**，不做脱敏/投影/重编码：原文就是原文。Truncated 恒为
+// false——调用点上游已经用 readLimitedBody 判过溢出，溢出走的另一条出口
+// （固定文案 + 零值 raw）。这与 ProbeResult.PreviewTruncated（64 KiB preview
+// 截断）是两个不同的位，不得混用。
+func rawTextBody(body []byte, contentType string) domain.ProbeRawBody {
+	return domain.ProbeRawBody{
+		Bytes:       body,
+		Encoding:    domain.ProbeRawEncodingUTF8,
+		ContentType: contentType,
+	}
+}
+
+// rawBase64Body 与 rawTextBody 同义，只把 encoding 标成 base64：图片族响应体是
+// 二进制或超大 JSON，不能当 UTF-8 文本塞进 JSON 契约（非法 UTF-8 会被编码成
+// U+FFFD，原文就毁了）。编码在呈现层做，这里只标记。
+func rawBase64Body(body []byte, contentType string) domain.ProbeRawBody {
+	return domain.ProbeRawBody{
+		Bytes:       body,
+		Encoding:    domain.ProbeRawEncodingBase64,
+		ContentType: contentType,
+	}
 }
 
 // ---- 请求载荷（spec §5.1 最小形态；字段顺序稳定） ----

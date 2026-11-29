@@ -118,7 +118,7 @@ func TestProbePGNoWrites(t *testing.T) {
 	beforeAcc := readSnap()
 	beforeUsage, beforeErr := count("usage_logs"), count("err_logs")
 
-	prober := &probeStub{result: domain.ProbeResult{Success: true, StatusCode: 200}}
+	prober := &probeStub{result: domain.ProbeResult{StatusCode: 200}}
 	svc := probePGService(t, repos, prober)
 	res, err := svc.ProbeAccount(ctx, acc.ID, service.AccountProbeRequest{Model: "m1", Format: domain.FormatOpenAIChat})
 	require.NoError(t, err)
@@ -140,7 +140,7 @@ func TestProbeSupplierScope(t *testing.T) {
 	ownAcc := probePGAccount(t, repos, tpl.ID, owner.ID, "probe-own")
 	foreignAcc := probePGAccount(t, repos, tpl.ID, other.ID, "probe-foreign")
 
-	prober := &probeStub{result: domain.ProbeResult{Success: true, StatusCode: 200}}
+	prober := &probeStub{result: domain.ProbeResult{StatusCode: 200}}
 	api := New(probePGService(t, repos, prober))
 	surface := supplierSurface{api: api}
 	body := `{"model":"m1","format":"openai-chat"}`
@@ -157,7 +157,7 @@ func TestProbeSupplierScope(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var got AccountTestResult
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
-	require.True(t, got.Success)
+	require.True(t, got.Ok, "供应商面回执 ok=true（拿到上游响应）")
 	require.Equal(t, 1, prober.calls)
 
 	rec = do(foreignAcc.ID)
@@ -174,7 +174,7 @@ func TestProbeDeletedAccountNotFound(t *testing.T) {
 	acc := probePGAccount(t, repos, tpl.ID, 0, "probe-deleted")
 	require.NoError(t, repos.Accounts.DeleteAccount(ctx, acc.ID))
 
-	prober := &probeStub{result: domain.ProbeResult{Success: true, StatusCode: 200}}
+	prober := &probeStub{result: domain.ProbeResult{StatusCode: 200}}
 	svc := probePGService(t, repos, prober)
 	_, err := svc.ProbeAccount(ctx, acc.ID, service.AccountProbeRequest{
 		Model: "m1", Format: domain.FormatOpenAIChat,
@@ -194,7 +194,7 @@ func TestProbeDeletedSupplierAccountScoped(t *testing.T) {
 	acc := probePGAccount(t, repos, tpl.ID, owner.ID, "probe-deleted-own")
 	require.NoError(t, repos.Accounts.DeleteAccount(ctx, acc.ID))
 
-	prober := &probeStub{result: domain.ProbeResult{Success: true, StatusCode: 200}}
+	prober := &probeStub{result: domain.ProbeResult{StatusCode: 200}}
 	svc := probePGService(t, repos, prober)
 	scoped := domain.WithAccountScope(ctx, domain.SupplierAccountScope(owner.ID))
 	_, err := svc.ProbeAccount(scoped, acc.ID, service.AccountProbeRequest{

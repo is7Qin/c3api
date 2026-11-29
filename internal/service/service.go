@@ -548,6 +548,11 @@ type Service struct {
 	// prober 单账号单模型探测执行面（internal/probe.Prober 实现；nil = 未装配，
 	// ProbeAccount 返回装配错误 → handler 500）。
 	prober AccountProber
+	// rawProber 账号测试路径的原文来源（同一个 *probe.Prober 实现的并列接口；
+	// nil = 未装配 → ProbeAccountRaw 返回装配错误）。与 prober 指向**同一个
+	// 实例**：拆成两个实例会分叉 aiclient URL 缓存与出口 client。
+	// 规则/巡检路径只用 prober（不携带 body）。
+	rawProber RawAccountProber
 	// bpsProbe BPS 探测面（cmd/server 适配器；nil = 未装配，BPS 探测 500）。
 	bpsProbe BPSAccountProbe
 	// probeGate 在**仓储读取之前**给探测总入口准入：4 执行槽 + 16 等待位，
@@ -680,6 +685,9 @@ type Deps struct {
 	// Prober 单账号单模型探测执行面（internal/probe.Prober 实现；main 构造
 	// 注入）。nil = 未装配 → ProbeAccount 返回装配错误（handler 500）。
 	Prober AccountProber
+	// RawProber 账号测试路径的原文来源（main 注入**同一个** Prober 实例）。
+	// nil = 未装配 → ProbeAccountRaw 返回装配错误（handler 500）。
+	RawProber RawAccountProber
 	// BPSProbe BPS 探测面（nil = BPS 探测 500）。
 	BPSProbe BPSAccountProbe
 	// SupplierThawGranularity 解冻粒度（main 传 cfg.Supplier.ThawGranularity）：
@@ -737,6 +745,7 @@ func (d Deps) Validate() error {
 		{"MailEnqueue", d.MailEnqueue},
 		{"CodexLogin", d.CodexLogin},
 		{"Prober", d.Prober},
+		{"RawProber", d.RawProber},
 		{"BPSProbe", d.BPSProbe},
 	} {
 		if isTypedNil(f.v) {
@@ -774,6 +783,7 @@ func (d Deps) Features() []string {
 		}
 	}
 	add("account_prober", d.Prober != nil)
+	add("account_raw_prober", d.RawProber != nil)
 	add("bps_prober", d.BPSProbe != nil)
 	add("codex_login", d.CodexLogin != nil)
 	add("compile_trigger", d.CompileNotify != nil)
@@ -811,6 +821,7 @@ func New(deps Deps) *Service {
 		codexLogin:                  deps.CodexLogin,
 		bpsLogin:                    deps.BPSLogin,
 		prober:                      deps.Prober,
+		rawProber:                   deps.RawProber,
 		bpsProbe:                    deps.BPSProbe,
 		probeGate:                   newProbeLimiter(),
 		probeEgress:                 probeProxyEgressIP,
