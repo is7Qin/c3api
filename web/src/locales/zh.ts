@@ -1034,7 +1034,6 @@ export default {
       "desc": "分组倍率 ×{{mult}} 仍会在覆盖价上生效（计费时施加）",
       "onlyOverridden": "只看已覆盖",
       "newOverride": "新增模型覆盖",
-      "loadingOverrides": "正在加载覆盖…",
       "loadOverridesFailed": "覆盖加载失败：{{message}}",
       "noOverrides": "该组暂无价格覆盖",
       "configure": "配置覆盖",
@@ -1067,7 +1066,13 @@ export default {
       "baseNoMultiplier": "无条件规则作为基底时不能带倍率",
       "incompleteBase": "无条件规则在当前计费方式下不完整",
       "saved": "分组价格覆盖已保存",
-      "cleared": "分组价格覆盖已清除"
+      "cleared": "分组价格覆盖已清除",
+      "clear": "清除覆盖",
+      "clearTitle": "清除分组价格覆盖",
+      "clearDesc": "确认清除「{{model}}」的全部分组价格覆盖规则？",
+      "emptyDescToken": "全局价表暂无 token 模型——可直接「新增模型覆盖」配置自立价。",
+      "emptyDescImage": "全局价表暂无图像模型——可直接「新增模型覆盖」配置自立价。",
+      "emptyDescFunction": "全局价表暂无按次模型——可直接「新增模型覆盖」配置自立价。",
     }
   },
   "logs": {

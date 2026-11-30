@@ -77,6 +77,10 @@ export type PriceVariantEditorDialogProps = {
   onSaved?: () => void
   savedText?: string
   clearedText?: string
+  /** 清除按钮/确认对话框文案（分组覆盖传「清除覆盖」；pricing 页不传保持原文案）。 */
+  clearLabel?: string
+  clearTitle?: string
+  clearDesc?: string
 }
 
 const TIME_RE = /^\d{2}:\d{2}$/
@@ -97,6 +101,9 @@ export function PriceVariantEditorDialog({
   onSaved,
   savedText,
   clearedText,
+  clearLabel,
+  clearTitle,
+  clearDesc,
 }: PriceVariantEditorDialogProps) {
   const { t } = useTranslation()
   const qc = useQueryClient()
@@ -132,8 +139,9 @@ export function PriceVariantEditorDialog({
   const [closeConfirm, setCloseConfirm] = useState(false)
   const [effectMode, setEffectMode] = useState<'multiplier' | 'override'>('multiplier')
   const [condOpen, setCondOpen] = useState(false)
-  // 打开时的服务端行快照：用于「未保存关闭确认」判定 dirty。
-  const initialRowsRef = useRef('')
+  // 打开时的服务端行快照：用于「未保存关闭确认」判定 dirty。初值 = 空行 JSON，
+  // 避免「首次加载中（data 未到）关闭」被误判为有未保存修改（code 审 M5）。
+  const initialRowsRef = useRef(JSON.stringify([]))
 
   const resetEditor = () => {
     setSeqStr('')
@@ -176,7 +184,7 @@ export function PriceVariantEditorDialog({
       setLocalRows([])
       setClearConfirm(false)
       setCloseConfirm(false)
-      initialRowsRef.current = ''
+      initialRowsRef.current = JSON.stringify([])
     }
   }, [open])
 
@@ -300,7 +308,12 @@ export function PriceVariantEditorDialog({
   const putMut = useMutation({
     mutationFn: () => adapter.save(localRows.map(upsertFromRow)),
     onSuccess: () => {
-      toast.add({ title: savedText ?? t('pricing.variants.saved'), type: 'success' })
+      // 空列表保存 = 删除覆盖（服务端 §4.5②）：toast 按实际动作区分（清除 vs 保存）。
+      // pricing 页不传 clearedText ⇒ 沿用既有 saved 文案（行为不变）。
+      const title = localRows.length === 0
+        ? (clearedText ?? t('pricing.variants.saved'))
+        : (savedText ?? t('pricing.variants.saved'))
+      toast.add({ title, type: 'success' })
       qc.invalidateQueries({ queryKey })
       qc.invalidateQueries({ queryKey: ['prices'] })
       onOpenChange(false)
@@ -629,11 +642,12 @@ export function PriceVariantEditorDialog({
           </ScrollArea>
 
           <DialogFooter className="gap-2">
-            <Button variant="outline" onClick={() => setClearConfirm(true)} disabled={delMut.isPending || putMut.isPending} className="mr-auto">
-              {t('pricing.variants.clear')}
+            {/* 加载失败时禁用写面：空的 localRows 不等于"没有规则"，保存会把覆盖整体删除（code 审 M10）。 */}
+            <Button variant="outline" onClick={() => setClearConfirm(true)} disabled={delMut.isPending || putMut.isPending || isError} className="mr-auto">
+              {clearLabel ?? t('pricing.variants.clear')}
             </Button>
             <Button variant="outline" onClick={requestClose} disabled={putMut.isPending || delMut.isPending}>{t('common.cancel')}</Button>
-            <Button onClick={() => putMut.mutate()} disabled={putMut.isPending}>
+            <Button onClick={() => putMut.mutate()} disabled={putMut.isPending || isError}>
               {putMut.isPending ? t('pricing.variants.saving') : t('pricing.variants.saveAll')}
             </Button>
           </DialogFooter>
@@ -644,14 +658,14 @@ export function PriceVariantEditorDialog({
       <Dialog open={clearConfirm} onOpenChange={o => { if (!o && !delMut.isPending) setClearConfirm(false) }}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
-            <DialogTitle>{t('pricing.variants.clearTitle')}</DialogTitle>
-            <DialogDescription>{t('pricing.variants.clearConfirm', { model: model ?? '' })}</DialogDescription>
+            <DialogTitle>{clearTitle ?? t('pricing.variants.clearTitle')}</DialogTitle>
+            <DialogDescription>{clearDesc ?? t('pricing.variants.clearConfirm', { model: model ?? '' })}</DialogDescription>
           </DialogHeader>
           {delMut.isError && errMsg(delMut.error) && <p className="text-sm text-destructive">{errMsg(delMut.error)}</p>}
           <DialogFooter>
             <Button variant="outline" onClick={() => setClearConfirm(false)} disabled={delMut.isPending}>{t('common.cancel')}</Button>
             <Button variant="destructive" onClick={() => delMut.mutate()} disabled={delMut.isPending}>
-              {delMut.isPending ? t('pricing.variants.clearing') : t('pricing.variants.clear')}
+              {delMut.isPending ? t('pricing.variants.clearing') : (clearLabel ?? t('pricing.variants.clear'))}
             </Button>
           </DialogFooter>
         </DialogContent>
