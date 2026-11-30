@@ -189,6 +189,13 @@ export class ApiClient {
   deleteGroup = (id: number) => this.request<components['schemas']['DeletedResponse']>(`/groups/${id}`, { method: 'DELETE' })
   deleteGroupsBatch = (ids: number[]) => this.request<components['schemas']['BatchDeleteResponse']>('/groups/batch-delete', { method: 'POST', body: JSON.stringify({ ids }) })
   updateGroupsBatch = (ids: number[], fields: components['schemas']['GroupPatch']) => this.request<components['schemas']['BatchUpdateResponse']>('/groups/batch-update', { method: 'POST', body: JSON.stringify({ ids, fields }) })
+  // —— 分组价格覆盖（spec group-price-override §9.1）：稀疏、无分页；model 走
+  //    查询参数（模型名可含 "/"，禁路径拼接）。rules: [] = 删除；mode 仅自立价发送。
+  //    Model 投影语义：全局基底存在时读面恒 Mode=null（陈旧值被忽略）。 ——
+  listGroupPriceOverrides = (id: number) => this.request<components['schemas']['GroupPriceOverrideListResponse']>(`/groups/${id}/prices`)
+  getGroupPriceOverride = (id: number, model: string) => this.request<components['schemas']['GroupPriceOverride']>(`/groups/${id}/prices/entry`, { params: toQuery({ model }) })
+  putGroupPriceOverride = (id: number, model: string, b: components['schemas']['GroupPriceOverrideUpsert']) => this.request<components['schemas']['GroupPriceOverride']>(`/groups/${id}/prices/entry`, { method: 'PUT', params: toQuery({ model }), body: JSON.stringify(b) })
+  deleteGroupPriceOverride = (id: number, model: string) => this.request<components['schemas']['DeletedResponse']>(`/groups/${id}/prices/entry`, { method: 'DELETE', params: toQuery({ model }) })
   getAccountGroups = (id: number) => this.request<components['schemas']['AccountGroupsResponse']>(`/accounts/${id}/groups`)
   getAccountExt = (id: number) => this.request<components['schemas']['AccountExt']>(`/accounts/${id}/ext`)
   putAccountExt = (id: number, b: components['schemas']['AccountExt']) => this.request<components['schemas']['AccountExt']>(`/accounts/${id}/ext`, { method: 'PUT', body: JSON.stringify(b) })

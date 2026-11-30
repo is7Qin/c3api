@@ -1027,7 +1027,48 @@ export default {
     "assignPublicSearchHint": "No configured users yet — search to add",
     "assignPublicSuccess": "Multiplier settings saved",
     "assignConfiguredClearedDesc": "All per-user multipliers cleared",
-    "assignPrivateSearchHint": "No granted users yet — search to add"
+    "assignPrivateSearchHint": "No granted users yet — search to add",
+    "pricing": {
+      "button": "Price overrides",
+      "title": "Group price overrides",
+      "desc": "Group multiplier ×{{mult}} still applies on top of override prices (applied at billing time)",
+      "onlyOverridden": "Only overridden",
+      "newOverride": "New model override",
+      "loadingOverrides": "Loading overrides…",
+      "loadOverridesFailed": "Failed to load overrides: {{message}}",
+      "noOverrides": "No overrides for this group yet",
+      "configure": "Configure override",
+      "overrideCount": "{{count}} rules",
+      "table": {
+        "override": "Override",
+        "model": "Model",
+        "mode": "Mode",
+        "rules": "Rules",
+        "actions": "Actions"
+      },
+      "mode": {
+        "token": "token",
+        "call": "per call",
+        "image": "image"
+      },
+      "modePatch": "patch (global base)",
+      "newOverrideTitle": "New model override",
+      "newOverrideDesc": "For models missing from the global price list: pick the base billing mode, then save one complete unconditional rule as the standalone base.",
+      "modelLabel": "Model",
+      "modelPlaceholder": "e.g. my-model",
+      "modeLabel": "Base billing mode",
+      "modeHint": "Only used when the model has no global price; once a global price appears the override becomes a patch and this mode is ignored.",
+      "modelRequired": "Enter a model name",
+      "openEditor": "Continue",
+      "editorTitle": "Group price override · {{model}}",
+      "baseRef": "Global base price",
+      "baseMissing": "No global price for this model — provide one complete unconditional rule as the standalone base (automatically placed at the last seq).",
+      "requiresUnconditional": "A standalone override requires exactly one unconditional rule",
+      "baseNoMultiplier": "The unconditional base rule must not use a multiplier",
+      "incompleteBase": "The unconditional base rule is incomplete for this mode",
+      "saved": "Group price override saved",
+      "cleared": "Group price override cleared"
+    }
   },
   "logs": {
     "title": "Logs",
@@ -1757,7 +1798,12 @@ export default {
       "errNonNeg": "{{field}} must be ≥0",
       "condCollapsed": "No conditions configured (optional)",
       "condConfigure": "Configure conditions",
-      "condCollapse": "Collapse"
+      "condCollapse": "Collapse",
+      "copyFromBase": "Copy from global price",
+      "unconditionalBaseTag": "standalone base",
+      "unsavedTitle": "Discard unsaved changes?",
+      "unsavedDesc": "This editor has unsaved edits. Closing it will discard them.",
+      "unsavedConfirm": "Discard and close"
     }
   },
   "settings": {

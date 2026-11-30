@@ -5,11 +5,12 @@
 import { useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
-import { Plus, Pencil, Trash2, FolderOpen, Filter, UserPlus, X, ChevronDown } from 'lucide-react'
+import { Plus, Pencil, Trash2, FolderOpen, Filter, UserPlus, X, ChevronDown, Coins } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
 import { ApiUnauthorized } from '@/lib/api/client'
 import { BatchBar } from '@/components/batch-bar'
+import { GroupPricingDialog } from '@/components/group-pricing-dialog'
 import { ListToolbar } from '@/components/list-toolbar'
 import { Pagination } from '@/components/pagination'
 import { SortableHeader, type SortOrder } from '@/components/sortable-header'
@@ -571,6 +572,8 @@ export default function Groups() {
   const [editForceOpen, setEditForceOpen] = useState(false)
   // —— 删除 ——
   const [deleting, setDeleting] = useState<Group | null>(null)
+  // —— 分组价格覆盖弹窗（spec group-price-override §9.2）——
+  const [pricingTarget, setPricingTarget] = useState<Group | null>(null)
 
   const openEdit = (g: Group) => {
     setEditTarget(g)
@@ -708,6 +711,7 @@ export default function Groups() {
                     <TableCell className="text-xs text-muted-foreground">{formatDateTime(g.CreatedAt)}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-1">
+                        <Button variant="ghost" size="icon-sm" title={t('groups.pricing.button')} onClick={() => setPricingTarget(g)}><Coins /></Button>
                         <Button variant="ghost" size="icon-sm" title={t('groups.assignButton')} onClick={() => openAssign(g)}><UserPlus /></Button>
                         <Button variant="ghost" size="icon-sm" title={t('common.edit')} onClick={() => openEdit(g)}><Pencil /></Button>
                         <Button variant="ghost" size="icon-sm" className="text-destructive" title={t('common.delete')} onClick={() => setDeleting(g)}><Trash2 /></Button>
@@ -1063,6 +1067,11 @@ export default function Groups() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <GroupPricingDialog
+        open={!!pricingTarget}
+        onOpenChange={o => { if (!o) setPricingTarget(null) }}
+        group={pricingTarget}
+      />
     </div>
   )
 }

@@ -1027,7 +1027,48 @@ export default {
     "assignPublicSearchHint": "暂无已配置用户，通过搜索添加",
     "assignPublicSuccess": "倍率配置已保存",
     "assignConfiguredClearedDesc": "已清除全部用户的专属倍率配置",
-    "assignPrivateSearchHint": "暂无已授予用户，通过搜索添加"
+    "assignPrivateSearchHint": "暂无已授予用户，通过搜索添加",
+    "pricing": {
+      "button": "价格",
+      "title": "分组价格覆盖",
+      "desc": "分组倍率 ×{{mult}} 仍会在覆盖价上生效（计费时施加）",
+      "onlyOverridden": "只看已覆盖",
+      "newOverride": "新增模型覆盖",
+      "loadingOverrides": "正在加载覆盖…",
+      "loadOverridesFailed": "覆盖加载失败：{{message}}",
+      "noOverrides": "该组暂无价格覆盖",
+      "configure": "配置覆盖",
+      "overrideCount": "{{count}} 条",
+      "table": {
+        "override": "覆盖",
+        "model": "模型",
+        "mode": "模式",
+        "rules": "规则",
+        "actions": "操作"
+      },
+      "mode": {
+        "token": "token",
+        "call": "按次",
+        "image": "图像"
+      },
+      "modePatch": "补丁（继承全局基底）",
+      "newOverrideTitle": "新增模型覆盖",
+      "newOverrideDesc": "用于全局价表没有的模型：选择基底计费方式，然后保存一条完整的无条件规则作为自立价基底。",
+      "modelLabel": "模型",
+      "modelPlaceholder": "例如 my-model",
+      "modeLabel": "基底计费方式",
+      "modeHint": "仅在全局价表没有该模型时生效；全局价出现后覆盖自动降级为补丁、该 mode 被忽略。",
+      "modelRequired": "请输入模型名",
+      "openEditor": "继续",
+      "editorTitle": "分组价格覆盖 · {{model}}",
+      "baseRef": "全局基底价",
+      "baseMissing": "全局价表没有该模型——请提供一条完整的无条件规则作为自立价基底（自动排在最后一条 seq）。",
+      "requiresUnconditional": "自立价覆盖需要恰好一条无条件规则",
+      "baseNoMultiplier": "无条件规则作为基底时不能带倍率",
+      "incompleteBase": "无条件规则在当前计费方式下不完整",
+      "saved": "分组价格覆盖已保存",
+      "cleared": "分组价格覆盖已清除"
+    }
   },
   "logs": {
     "title": "日志",
@@ -1757,7 +1798,12 @@ export default {
       "errNonNeg": "{{field}}须 ≥0",
       "condCollapsed": "未配置生效条件（可选）",
       "condConfigure": "配置条件",
-      "condCollapse": "收起"
+      "condCollapse": "收起",
+      "copyFromBase": "从全局价复制",
+      "unconditionalBaseTag": "自立价基底",
+      "unsavedTitle": "放弃未保存的修改？",
+      "unsavedDesc": "当前编辑器有未保存的编辑，关闭将丢弃这些修改。",
+      "unsavedConfirm": "放弃并关闭"
     }
   },
   "settings": {
