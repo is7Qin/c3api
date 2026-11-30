@@ -212,6 +212,10 @@ var allowedServiceMethods = []string{
 	"ResolveChannel",
 	"ResolveOrder",
 	"ResolvePrices",
+	// ResolvePricesForGroup 是售价面组感知解析入口（spec group-price-override
+	// §5.3/§7.3）：只读定价快照（0 DB/0 锁/0 分配），不落库、不推进任何代际——
+	// 与 ResolvePrices 同属读面。成本面调用方仍只用 ResolvePrices。
+	"ResolvePricesForGroup",
 	"ResolvedPricesByModel",
 	"RotateKey",
 	"RouteModels",

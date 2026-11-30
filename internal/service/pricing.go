@@ -21,9 +21,33 @@ import (
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
+// modelPrices 是 S1 快表的一行（spec §16.1）：装载期由 entries/variants 派生，
+// 与 entries 同一快照版本。resolved 只在「无全局变体」时非 nil——unconditional
+// 基底预计算值（与 tier/tokens/at 无关，故热路径可跳过 tz 归一直接返回）。
+type modelPrices struct {
+	entry    *domain.PriceEntry
+	variants []*domain.PriceVariant
+	resolved *domain.ResolvedPrices
+}
+
+// groupPriceSlot 是一个 (group, model) 覆盖的解析槽（spec §16.2）：ov 是规则层；
+// resolved 是 S2 预计算值（仅「基底无变体 + 首规则无条件」或「自立价且单条
+// 无条件规则」时非 nil），其余走条件层慢路径。
+type groupPriceSlot struct {
+	ov       *domain.GroupPriceOverride
+	resolved *domain.ResolvedPrices
+}
+
+// priceSnapshot 定价快照（spec §5.1 r4.5）：四张视图在同一次 atomic Store 原子换。
+//
+//	entries/variants  既有消费方零迁移（编译道 ResolvedPricesByModel、展示投影等）；
+//	models            S1 快表（由 entries/variants 派生；与 entries 同版本）；
+//	overrides         组覆盖视图（nil = 特性未使用；nil-map 读是 0 分配零成本标志）。
 type priceSnapshot struct {
-	entries  map[string]*domain.PriceEntry
-	variants map[string][]*domain.PriceVariant
+	entries   map[string]*domain.PriceEntry
+	variants  map[string][]*domain.PriceVariant
+	models    map[string]*modelPrices
+	overrides map[int64]map[string]*groupPriceSlot
 }
 
 const pricingReloadPage = 1000
@@ -90,6 +114,13 @@ func (s *Service) loadPricingSnapshot(ctx context.Context) (*priceSnapshot, erro
 		s.log.Warn("pricing variant snapshot reload failed", logx.Error(err))
 		return nil, err
 	}
+	// 第三路：组价格覆盖（spec §5.2）。失败 → 整次装载失败（保留旧快照；
+	// 启动期即 fail-fast 门——RequiredVersion=8 保证新二进制不会被旧库放行）。
+	overrides, err := s.store.ListAllGroupPriceOverrides(ctx)
+	if err != nil {
+		s.log.Warn("pricing group override snapshot reload failed", logx.Error(err))
+		return nil, err
+	}
 	entriesMap := make(map[string]*domain.PriceEntry, len(all))
 	for _, e := range all {
 		entriesMap[e.Model] = e
@@ -101,20 +132,159 @@ func (s *Service) loadPricingSnapshot(ctx context.Context) (*priceSnapshot, erro
 	for _, lst := range vMap {
 		slices.SortFunc(lst, func(a, b *domain.PriceVariant) int { return cmp.Compare(a.Seq, b.Seq) })
 	}
-	return &priceSnapshot{entries: entriesMap, variants: vMap}, nil
+	return buildPricingSnapshot(entriesMap, vMap, overrides, time.Now()), nil
 }
 
-// ResolvePrices 模型价格解析：快照零 DB 读 + 委托 domain 解析核
-// （entry→基底→首中变体；纯函数与测试假实现共用，防逻辑漂移）。
+// buildPricingSnapshot 由三路原始数据装配派生视图（S1 models 快表 + S2 slot.resolved，
+// spec §16.1/§16.2）。纯内存：只调 domain 纯函数、无 DB/锁；任何单条预计算失败只让
+// 该 slot 走慢路径，不得让整次装载失败。
+//
+// at 是「装载基准时刻」——预计算的值只用于无变体基底/无条件首规则形态，其结果与
+// tier/tokens/时间无关（无变体 ⇒ 无时间条件；无条件规则恒命中），故可安全跨请求复用。
+func buildPricingSnapshot(entries map[string]*domain.PriceEntry, variants map[string][]*domain.PriceVariant,
+	overrides []*domain.GroupPriceOverride, at time.Time) *priceSnapshot {
+	snap := &priceSnapshot{
+		entries:  entries,
+		variants: variants,
+		models:   make(map[string]*modelPrices, len(entries)),
+	}
+	// S1：无变体模型装载期预计算最终价（热路径 1 次 map 探测直接返回）。
+	for model, entry := range entries {
+		mp := &modelPrices{entry: entry, variants: variants[model]}
+		if len(mp.variants) == 0 {
+			if rp, ok := domain.ResolveEntryPrices(entry, nil, "", 0, at); ok {
+				mp.resolved = &rp
+			}
+		}
+		snap.models[model] = mp
+	}
+	if len(overrides) == 0 {
+		return snap // overrides 保持 nil：特性未使用 = 热路径 1 次 nil-map 读
+	}
+	snap.overrides = make(map[int64]map[string]*groupPriceSlot, len(overrides))
+	for _, ov := range overrides {
+		if ov == nil {
+			continue // 装配错误防御（装载 SQL 不会产生 nil）
+		}
+		byModel := snap.overrides[ov.GroupID]
+		if byModel == nil {
+			byModel = make(map[string]*groupPriceSlot, 1)
+			snap.overrides[ov.GroupID] = byModel
+		}
+		byModel[ov.Model] = buildGroupPriceSlot(snap, ov, at)
+	}
+	return snap
+}
+
+// buildGroupPriceSlot 构造一个覆盖槽并按 spec §16.2 判定 S2 可预计算性：
+//
+//	情形 A（有基底）：基底无变体（models[model].resolved != nil）且首规则无条件
+//	  ⇒ 首中必为首规则（无条件恒命中，后续永不生效），装载期算最终价；
+//	情形 B（自立价）：无基底 & mode 非空 & 单条无条件规则 ⇒ 同法预计算；
+//	其余（条件规则/基底有变体）：resolved=nil 走条件层。
+//
+// 首规则无条件判据用 UnconditionalRule() 指针比较：它会返回首条条件全空规则；
+// 首规则无条件时返回的必是 rules[0]（装载的 seq 序保证），比较指针零语义歧义。
+// 装载期（冷路径）多一次 O(rules) 扫描可接受。
+func buildGroupPriceSlot(snap *priceSnapshot, ov *domain.GroupPriceOverride, at time.Time) *groupPriceSlot {
+	slot := &groupPriceSlot{ov: ov}
+	rules := ov.Rules
+	if len(rules) == 0 || rules[0] == nil {
+		return slot // ghost/空规则（只可能来自 DB 手改/装配错误）：走慢路径
+	}
+	u := ov.UnconditionalRule()
+	if u == nil || u != rules[0] {
+		return slot // 首规则有条件：首中取决于运行时参数，不能预计算
+	}
+	if mp := snap.models[ov.Model]; mp != nil {
+		if mp.resolved == nil {
+			return slot // 基底有全局变体：组规则叠加在变体结果上，运行时才能定
+		}
+		if rp, ok := domain.ResolveEntryPricesForGroup(mp.entry, nil, ov, "", 0, at); ok {
+			slot.resolved = &rp
+		}
+		return slot
+	}
+	// 全局基底缺失：只有自立价（唯一一条无条件规则 = 合成基底，无条件规则不会再叠加）。
+	if ov.Mode != nil && len(rules) == 1 {
+		if rp, ok := domain.ResolveEntryPricesForGroup(nil, nil, ov, "", 0, at); ok {
+			slot.resolved = &rp
+		}
+	}
+	return slot
+}
+
+// ResolvePrices 模型价格解析（成本面：全局基底 + 全局变体；编译道/frontier/管理面
+// 成本估算的既有入口，语义与 BASE 完全一致）：快照零 DB 读 + 委托 domain 解析核。
+//
+// spec §16.1（S1）：每个入口恰好一次 atomic Load；无变体模型由装载期预计算直接
+// 返回值（免基线 2 次 map 探测 + 结构体字面量 + 空变体循环，且无需 tz 归一）。
+// 有变体模型走 BASE 原体；语义由 TestResolvePricesFastPathParity 逐字段对拍。
 func (s *Service) ResolvePrices(model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
 	snap := s.priceSnapshot.Load()
 	if snap == nil {
 		return domain.ResolvedPrices{}, false
 	}
+	return s.resolveBase(snap, model, promptTokens, tier, at)
+}
+
+// ResolvePricesForGroup 组感知售价入口（spec §5.3；只允许 proxy 售价面调用）：
+//
+//	snap.overrides[groupID] 为 nil（特性未使用）→ 1 次 nil-map 读 + 分支短路后走
+//	  resolveBase（S1 快路）——0 分配、0 DB、0 锁；
+//	本组本模型无覆盖 → 同样回落 resolveBase；
+//	有覆盖 → slot.resolved（S2 预计算）直接返回（0 分配/0 内核），否则 tz 归一后
+//	  委托 domain.ResolveEntryPricesForGroup 条件层。
+//
+// 注意与成本面隔离：组覆盖只影响本入口；ResolvePrices/ResolvedPricesByModel/
+// routing_frontier 对覆盖写入完全无感（A8）。
+func (s *Service) ResolvePricesForGroup(groupID int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
+	snap := s.priceSnapshot.Load()
+	if snap == nil {
+		return domain.ResolvedPrices{}, false
+	}
+	// nil map 读（特性未使用）是 0 分配；申明用局部变量而非外层 helper，保证
+	// 「恰好一次 Load + 1 次 overrides 探测」的形态在代码评审里一眼可见。
+	if g := snap.overrides[groupID]; g != nil {
+		if slot := g[model]; slot != nil {
+			if slot.resolved != nil {
+				return *slot.resolved, true
+			}
+			if s.tzLoc != nil {
+				at = at.In(s.tzLoc)
+			}
+			mp := snap.models[model]
+			var entry *domain.PriceEntry
+			var variants []*domain.PriceVariant
+			if mp != nil {
+				entry, variants = mp.entry, mp.variants
+			}
+			return domain.ResolveEntryPricesForGroup(entry, variants, slot.ov, tier, promptTokens, at)
+		}
+	}
+	return s.resolveBase(snap, model, promptTokens, tier, at)
+}
+
+// resolveBase S1 基底快路（成本面与售价面 base 路径共用；spec §16.1）：
+//
+//	1 次 models map 探测 → 无变体模型直接返回装载期预计算值（值拷贝，0 分配，
+//	跳过 tz 归一）；有变体模型归一 tz 后走 BASE 原体。
+//
+// nil 快照守卫在调用方（两个入口各恰好一次 Load），本函数不 Load——这是
+// TestResolvePricesForGroupReadsOneSnapshotVersion 钉住的结构不变量（一次解析
+// 只读一份快照版本，四张视图不撕裂）。
+func (s *Service) resolveBase(snap *priceSnapshot, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
+	mp := snap.models[model]
+	if mp == nil {
+		return domain.ResolvedPrices{}, false
+	}
+	if mp.resolved != nil {
+		return *mp.resolved, true
+	}
 	if s.tzLoc != nil {
 		at = at.In(s.tzLoc)
 	}
-	return domain.ResolveEntryPrices((*snap).entries[model], (*snap).variants[model], tier, promptTokens, at)
+	return domain.ResolveEntryPrices(mp.entry, mp.variants, tier, promptTokens, at)
 }
 
 // ResolvedPricesByModel 编译道价格源：整张定价快照 → 模型→生效单价映射
