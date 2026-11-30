@@ -543,12 +543,13 @@ func (a *chatAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.R
 	return code, respBody, nil, handled, callErr
 }
 
-// precheckPrice 缺价预检（统一 PriceEntry resolver，零 DB）。
-func (p *Proxy) precheckPrice(format domain.RequestFormat, model string) error {
+// precheckPrice 缺价预检（统一 PriceEntry resolver，零 DB）。groupID 与计费同源：
+// 预检命中覆盖价才放行，计费随后用同一组覆盖价结算（spec group-price-override §6）。
+func (p *Proxy) precheckPrice(format domain.RequestFormat, groupID int64, model string) error {
 	if p.bill == nil || p.bill.Resolver == nil {
 		return nil
 	}
-	rp, ok := p.bill.Resolver.ResolvePrices(model, 0, "", time.Now())
+	rp, ok := p.bill.Resolver.ResolvePricesForGroup(groupID, model, 0, "", time.Now())
 	if !ok {
 		return errNoPrice
 	}

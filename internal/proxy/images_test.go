@@ -107,7 +107,7 @@ type fakeImagePriceLookup struct {
 	variants map[string][]*domain.PriceVariant
 }
 
-func (f *fakeImagePriceLookup) ResolvePrices(model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
+func (f *fakeImagePriceLookup) ResolvePricesForGroup(_ int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	e, ok := f.entries[model]
