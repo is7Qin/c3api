@@ -6,11 +6,11 @@ package handler
 
 // fakestore_probe_rule_test.go 给 handler 侧的共享 fakeStore 补上探测规则的持久面。
 //
-// service.Store 是复合接口，新增子接口（ProbeRuleStore）必须在唯一的 fake 上实现；
+// service.Store 是复合接口，新增子接口方法必须在唯一的 fake 上实现；
 // attemptChainFakeStore 内嵌 *fakeStore，因此这一处补全覆盖两个 fake。
 //
 // 默认行为是「空集 + 不报错」：handler 测试关心的是契约搬运（状态码/JSON 形状），
-// 需要具体数据时用 probeRules/probeRuleStates 字段注入。
+// 需要具体数据时用 probeRules/probeRuleStates/probeAccountConditions 字段注入。
 
 import (
 	"context"
@@ -26,16 +26,16 @@ import (
 // `WHERE owner_uid = $1`，管理面不拼）。替身若一律返回全量，供应商面作用域的
 // handler 用例就恒绿——它测不到任何东西，而真实仓库里忘了拼谓词就是跨租户泄露。
 // 这条替换成一个恒返回全量的实现会让 TestProbeRuleSupplierScopeSeesOnlyOwnRules 红。
-func (f *fakeStore) ListProbeRules(ctx context.Context) ([]domain.ProbeRule, error) {
+func (f *fakeStore) ListProbeRules(ctx context.Context) ([]repository.ProbeRuleRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	scope := domain.AccountScopeFrom(ctx)
-	out := make([]domain.ProbeRule, 0, len(f.probeRules))
+	out := make([]repository.ProbeRuleRow, 0, len(f.probeRules))
 	for _, rule := range f.probeRules {
 		if scope.Set && rule.OwnerUID != scope.OwnerUID {
 			continue
 		}
-		out = append(out, rule)
+		out = append(out, f.probeRuleRowLocked(rule))
 	}
 	return out, nil
 }
@@ -44,18 +44,34 @@ func (f *fakeStore) ListProbeRules(ctx context.Context) ([]domain.ProbeRule, err
 //
 // 与 ListProbeRules 同一立场：越域与缺失都是 repository.ErrNotFound（真实 repo
 // 就是「你看不到这条规则」，两者不该可区分——那是存在性泄漏面）。
-func (f *fakeStore) GetProbeRule(ctx context.Context, id int64) (domain.ProbeRule, error) {
+func (f *fakeStore) GetProbeRule(ctx context.Context, id int64) (repository.ProbeRuleRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rule, ok := f.probeRulesByID[id]
 	if !ok {
-		return domain.ProbeRule{}, repository.ErrNotFound
+		return repository.ProbeRuleRow{}, repository.ErrNotFound
 	}
 	if scope := domain.AccountScopeFrom(ctx); scope.Set && rule.OwnerUID != scope.OwnerUID {
-		return domain.ProbeRule{}, repository.ErrNotFound
+		return repository.ProbeRuleRow{}, repository.ErrNotFound
 	}
-	return rule, nil
+	return f.probeRuleRowLocked(rule), nil
 }
+
+// probeRuleRowLocked 按 probeRuleCorrupt 注入 targets 解析错误（与真 repo 同点置位）。
+func (f *fakeStore) probeRuleRowLocked(rule domain.ProbeRule) repository.ProbeRuleRow {
+	row := repository.ProbeRuleRow{Rule: rule}
+	if f.probeRuleCorrupt[rule.ID] {
+		row.Rule.Targets = domain.ProbeTargets{}
+		row.Rule.TargetsCorrupt = true
+		row.TargetsErr = probeRuleCorruptErr{}
+	}
+	return row
+}
+
+// probeRuleCorruptErr 模拟 domain.ParseTargets 的错误（只用于替身）。
+type probeRuleCorruptErr struct{}
+
+func (probeRuleCorruptErr) Error() string { return "probe targets: fake corrupt value" }
 
 // CreateProbeRule 见 service.ProbeRuleStore。
 func (f *fakeStore) CreateProbeRule(_ context.Context, in domain.ProbeRule) (domain.ProbeRule, error) {
@@ -79,29 +95,32 @@ func (f *fakeStore) UpdateProbeRule(_ context.Context, id int64, in domain.Probe
 	return in, nil
 }
 
-// DeleteProbeRule 见 service.ProbeRuleStore。
+// DeleteProbeRule 见 service.ProbeRuleStore（越域/缺失 ⇒ ErrNotFound，不刷新）。
 func (f *fakeStore) DeleteProbeRule(_ context.Context, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, ok := f.probeRulesByID[id]; !ok {
+		return repository.ErrNotFound
+	}
 	f.probeRuleDeleted = id
 	return nil
 }
 
 // ListEnabledProbeRules 见 service.ProbeRuleStore。
-func (f *fakeStore) ListEnabledProbeRules(context.Context) ([]domain.ProbeRule, error) {
+func (f *fakeStore) ListEnabledProbeRules(context.Context) ([]repository.ProbeRuleRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]domain.ProbeRule, 0, len(f.probeRules))
+	out := make([]repository.ProbeRuleRow, 0, len(f.probeRules))
 	for _, rule := range f.probeRules {
 		if rule.Enabled {
-			out = append(out, rule)
+			out = append(out, f.probeRuleRowLocked(rule))
 		}
 	}
 	return out, nil
 }
 
 // DueAndMissing 见 service.ProbeRuleStore。
-func (f *fakeStore) DueAndMissing(context.Context, int64, int64, *int64, domain.AccountScope,
+func (f *fakeStore) DueAndMissing(context.Context, int64, int64, domain.ProbeTargets, domain.AccountScope,
 	time.Time, int) ([]repository.DueRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -140,4 +159,50 @@ func (f *fakeStore) ListProbeRuleStates(_ context.Context, q repository.ProbeRul
 // AcquireRuleTickLock 见 service.ProbeRuleStore（handler 面不驱动 worker，恒不抢锁）。
 func (f *fakeStore) AcquireRuleTickLock(context.Context, int64) (func(), bool, error) {
 	return nil, false, nil
+}
+
+// CountProbeTargetMatches 见 service.ProbeRuleStore。
+//
+// 缺省「每个引用命中 1」；需要 unmatched 的用例显式注入 0。
+func (f *fakeStore) CountProbeTargetMatches(_ context.Context, targets domain.ProbeTargets,
+	_ domain.AccountScope) (map[repository.ProbeTargetRef]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probeTargetMatchQueries = append(f.probeTargetMatchQueries, targets)
+	out := make(map[repository.ProbeTargetRef]int64, len(targets.Groups)+len(targets.Templates)+len(targets.Accounts))
+	for _, dim := range []struct {
+		name string
+		ids  []int64
+	}{
+		{domain.ProbeTargetDimGroups, targets.Groups},
+		{domain.ProbeTargetDimTemplates, targets.Templates},
+		{domain.ProbeTargetDimAccounts, targets.Accounts},
+	} {
+		for _, id := range dim.ids {
+			ref := repository.ProbeTargetRef{Dim: dim.name, ID: id}
+			if injected, ok := f.probeTargetMatches[ref]; ok {
+				out[ref] = injected
+				continue
+			}
+			out[ref] = 1
+		}
+	}
+	return out, nil
+}
+
+// RefreshProbeConditions 见 service.ProbeRuleStore（handler 面不会调用它：刷新在
+// service/worker 侧；这里只为满足复合接口）。
+func (f *fakeStore) RefreshProbeConditions(context.Context, []int64) (int64, error) {
+	return 0, nil
+}
+
+// ListAccountConditions 见 service.ProbeRuleStore。
+func (f *fakeStore) ListAccountConditions(_ context.Context, accountID int64) ([]domain.AccountCondition, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probeAccountConditionsIDs = append(f.probeAccountConditionsIDs, accountID)
+	if f.probeAccountConditionsErr != nil {
+		return nil, f.probeAccountConditionsErr
+	}
+	return append([]domain.AccountCondition(nil), f.probeAccountConditions...), nil
 }

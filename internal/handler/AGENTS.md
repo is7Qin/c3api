@@ -46,6 +46,20 @@
   - 这是本包唯一调 `svc.ProbeAccountRaw` 的地方（原文通道）；`encoding=base64` 时
     服务端完成 base64，`bytes` 是**编码前**的字节数。
   - 原文只回显给发起探测的管理员/账号 owner，**绝不写日志、绝不落库**。
+- `account_conditions.go`：`GET /accounts/{id}/conditions` 的唯一实现。响应里有两个
+  **不同数据源**，契约明示、handler 不做对齐/合并：`items` = `account_conditions` 的
+  批末快照（`probe.availability` / `probe.assertion`），`labels` = 由 `probe_rule_state`
+  **现算**的派生标签（当前只有 `probe.quality=degraded`，阈值取
+  `domain.ProbeDegradedThreshold()`，本层不复制数字）。两者允许在 ≤1 个探测 interval
+  窗口内不一致。越域/缺失一律 404（走既有账号读面的作用域谓词，与
+  `/accounts/{id}/ext` 同构）；条件读不出来 ⇒ 500，**绝不**返回空列表伪装「无条件」。
+  `type`/`status` 只做字符串→枚举转换；未知/空 status 归一成 `unknown`（三态里唯一
+  安全的默认）。
+- `probe_rule.go` 的视图映射是**纯搬运**：`targets` 的空维度映射成 nil 指针（生成的
+  `*[]int64` + omitempty ⇒ 省略键，与库内规范形一致）；`target_summary` 三维恒非 nil
+  （required 数组不得是 null）；`targets_corrupt` 与 `targets={}` 同帧返回；状态格的
+  七事实列原样透传、`probed_at` 可空（遗留行是 JSON null）；`ProbeRuleVerdict` 由
+  `domain.Observation` 装配（`domain.Judge` 已删除，不得复活）。
 - `pricing_port.go`：`PricingSync` 是**本包声明的消费方接口**（只有 `SyncNow` +
   `Preview` 两个方法，返回 `internal/pricingresult` 的中立结果值）。实现在
   `internal/pricing`（方法集是超集 ⇒ 自动满足），由组合根 `cmd/server` 注入到
