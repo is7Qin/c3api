@@ -375,6 +375,13 @@ type PricingStore interface {
 	ListAllPriceVariants(ctx context.Context) ([]*domain.PriceVariant, error)
 	ReplacePriceVariants(ctx context.Context, model string, variants []*domain.PriceVariant) ([]*domain.PriceVariant, error)
 	ManualEntryModels(ctx context.Context) ([]string, error)
+	// 分组级价格覆盖读面（spec group-price-override §7.1）：装载第三路（ListAll）、
+	// 管理面列表（ListGroup）、读面单查（Get，ErrNotFound = 无）、组删除清理
+	// （DeleteByGroup）。写替换/删除只走 TxStore（锁与写必须同事务）。
+	ListAllGroupPriceOverrides(ctx context.Context) ([]*domain.GroupPriceOverride, error)
+	ListGroupPriceOverrides(ctx context.Context, groupID int64) ([]*domain.GroupPriceOverride, error)
+	GetGroupPriceOverride(ctx context.Context, groupID int64, model string) (*domain.GroupPriceOverride, error)
+	DeleteGroupPriceOverridesByGroup(ctx context.Context, groupID int64) error
 }
 
 type LogStore interface {
