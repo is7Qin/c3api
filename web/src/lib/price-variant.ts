@@ -5,7 +5,16 @@
 // 价格条件变体的展示纯逻辑（自 web/src/pages/pricing.tsx 下沉，管理面与用户面
 // 「模型 / 定价」页共用——避免两份条件摘要/倍率格式漂移）。i18n 复用
 // `pricing.variants.*`（含 dowSun..Sat）。
+//
+// 另含编辑器行的 API ↔ 本地映射（pricing 页与分组价格覆盖弹窗共用的
+// price-variant-editor-dialog 适配器使用），见文件末尾。
 import type { TFunction } from 'i18next'
+import type { components } from '@/lib/api/schema'
+
+// 服务端条件变体行（GET /prices/variants 或 GET /groups/{id}/prices/entry 的
+// Rules；PascalCase）与写面行（snake_case）。
+export type PriceVariant = components['schemas']['PriceVariant']
+export type PriceVariantUpsert = components['schemas']['PriceVariantUpsert']
 
 // 星期掩码位序：bit i = 星期 i（Sun=0..Sat=6，与后端 DowMask 一致）。
 export const DOW_KEYS = ['dowSun', 'dowMon', 'dowTue', 'dowWed', 'dowThu', 'dowFri', 'dowSat'] as const
@@ -90,4 +99,93 @@ export function effectSummary(r: VariantEffect): string {
   if (r.set_img_out_tok_per_m != null) parts.push(`imgOut $${r.set_img_out_tok_per_m}/M`)
   if (r.set_price_per_image != null) parts.push(`perImg $${r.set_price_per_image}`)
   return parts.length ? parts.join(' · ') : '—'
+}
+
+// ── 编辑器行映射（服务端 PascalCase ↔ 写面 snake_case） ──
+
+// variantRowFromAPI 服务端条件变体 → 编辑器行：null → undefined（编辑器用
+// 「缺席」表达无条件/无效果，写面 undefined 即省略键）。
+export function variantRowFromAPI(v: PriceVariant): PriceVariantUpsert {
+  return {
+    seq: v.Seq,
+    service_tier: v.ServiceTier ?? undefined,
+    ctx_min: v.CtxMin ?? undefined,
+    ctx_max: v.CtxMax ?? undefined,
+    time_start: v.TimeStart ?? undefined,
+    time_end: v.TimeEnd ?? undefined,
+    dow_mask: v.DowMask ?? undefined,
+    multiplier: v.multiplier ?? undefined,
+    set_input_per_m: v.SetInputPerM ?? undefined,
+    set_output_per_m: v.SetOutputPerM ?? undefined,
+    set_cache_read_per_m: v.SetCacheReadPerM ?? undefined,
+    set_cache_creation_per_m: v.SetCacheCreationPerM ?? undefined,
+    set_price_per_call: v.SetPricePerCall ?? undefined,
+    set_img_in_tok_per_m: v.SetImgInTokPerM ?? undefined,
+    set_img_out_tok_per_m: v.SetImgOutTokPerM ?? undefined,
+    set_price_per_image: v.SetPricePerImage ?? undefined,
+  }
+}
+
+const finiteOrUndef = (v: number | null | undefined): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) ? v : undefined
+
+// upsertFromRow 编辑器行 → 写面行（保存前统一归一）：空串/非有限数字/空条件一律
+// 省略键（服务端把缺席视为无条件/无该效果），只保留编辑器实际填写的值。
+export function upsertFromRow(row: PriceVariantUpsert): PriceVariantUpsert {
+  const out: PriceVariantUpsert = {}
+  out.seq = finiteOrUndef(row.seq) ?? 0
+  if (typeof row.service_tier === 'string' && row.service_tier !== '') out.service_tier = row.service_tier
+  const ctxMin = finiteOrUndef(row.ctx_min)
+  if (ctxMin != null) out.ctx_min = ctxMin
+  const ctxMax = finiteOrUndef(row.ctx_max)
+  if (ctxMax != null) out.ctx_max = ctxMax
+  if (typeof row.time_start === 'string' && row.time_start !== '') out.time_start = row.time_start
+  if (typeof row.time_end === 'string' && row.time_end !== '') out.time_end = row.time_end
+  const dow = finiteOrUndef(row.dow_mask)
+  if (dow != null && dow !== 0) out.dow_mask = dow
+  const mult = finiteOrUndef(row.multiplier)
+  if (mult != null) out.multiplier = mult
+  const sets = [
+    'set_input_per_m',
+    'set_output_per_m',
+    'set_cache_read_per_m',
+    'set_cache_creation_per_m',
+    'set_price_per_call',
+    'set_img_in_tok_per_m',
+    'set_img_out_tok_per_m',
+    'set_price_per_image',
+  ] as const
+  for (const key of sets) {
+    const v = finiteOrUndef(row[key])
+    if (v != null) out[key] = v
+  }
+  return out
+}
+
+// isUnconditionalRow 编辑器行是否「条件全空」（= 无条件规则/通配）。与后端
+// domain.IsUnconditionalRule 同一条件字段清单（6 条件字段全空）。
+export function isUnconditionalRow(r: VariantCondition): boolean {
+  return (
+    (r.service_tier ?? '') === '' &&
+    r.ctx_min == null &&
+    r.ctx_max == null &&
+    (r.time_start ?? '') === '' &&
+    (r.time_end ?? '') === '' &&
+    r.dow_mask == null
+  )
+}
+
+// pinUnconditionalLast 自立价覆盖（全局基底缺失）的保存前归一：把唯一那条无条件
+// 规则自动排为**最后一条 seq**（spec §9.2「自动把它排为最后一条 seq」）——已是最
+// 后一条则保持原 seq，否则改为「其余规则最大 seq + 1」。非「恰一条无条件规则」的
+// 输入原样返回（由调用方校验报错，不静默改数据）。
+export function pinUnconditionalLast(rows: PriceVariantUpsert[]): PriceVariantUpsert[] {
+  const out = rows.map(r => ({ ...r }))
+  const uncond = out.filter(r => isUnconditionalRow(r))
+  if (uncond.length !== 1) return out
+  const u = uncond[0]
+  const maxOther = out.reduce((m, r) => (r === u ? m : Math.max(m, Number(r.seq) || 0)), 0)
+  const current = Number(u.seq) || 0
+  if (current <= maxOther) u.seq = maxOther + 1
+  return out.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0))
 }
