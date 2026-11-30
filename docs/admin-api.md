@@ -1517,7 +1517,48 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 
 `PUT /api/admin/prices/entry?model={model}` — 手动设价（全量替换，body 含 `mode` + 各分量 USD 正常值；`model` 走 query 参数——模型名可含 `/`，路径参数单段匹配会拆段 404）。校验见上；upsert 强制 `source=manual`。响应 `200` 为更新后的 PriceEntry。
 
-`DELETE /api/admin/prices/entry?model={model}` — 仅 `source=manual` 行可删（`200 {"deleted": true}`；litellm 行 `409`；不存在 `404`）。
+`DELETE /api/admin/prices/entry?model={model}` — 仅 `source=manual` 行可删（`200 {"deleted": true}`；litellm 行 `409`；不存在 `404`）。**删除同事务级联清除全部组对该模型的覆盖**（否则基底消失后补丁型覆盖残留 ⇒ 该组该模型 402 且写面无法清理）；级联删除的覆盖父行数记入服务端日志 `group_overrides_deleted`。删除 litellm 行触发 409 时整体回滚，覆盖零损伤。
+
+### 分组价格覆盖 Group Price Overrides
+
+在**分组**上对**单个模型**配置的稀疏、可条件化价格补丁层（`group_price_overrides` 父行 + `group_price_override_rules` 有序规则子行；migration `0008`，RequiredVersion 8）。与全局价表/变体解耦：规则效果语言与 `price_variants` 逐字段同构（`multiplier` 万分 + 8 个 `set_*` 绝对覆盖），不造第二套语义。
+
+**层序与公式**（计费/预检同源，`ResolvePricesForGroup`）：
+
+```text
+有效价 = applyEffect(组规则首中, applyEffect(全局变体首中, 全局基底))
+       → 再乘「用户-组专属倍率 ?? 组倍率 ?? ×1」（倍率语义与现状完全一致，不因覆盖改变）
+```
+
+- 全局变体**先**应用，组规则层**后**叠加（组说了算）；同层内 `seq` 升序、首中即停；未提及字段逐层继承。
+- 组规则 `multiplier` 作用于**当时已定价的全部字段**（含全局变体 set 后的值），随后本规则 `set_*` 覆盖。
+- 组规则可引用任意模型（工具按次键、`codex-search`、images 模型皆可，按次键 `mode=call` 由既有判据消费）。
+- 覆盖写只重载定价快照并发布既有 `Pricing` NOTIFY：**不触发路由编译**（`RequestCompile` 次数 = 0），不新增 NOTIFY 位；成本面（编译道/frontier/`ResolvePrices`）对覆盖完全无感。未启用（无任何覆盖行）时热路径成本 = 1 次 nil-map 读 + 分支短路（0 分配/0 DB/0 锁）。
+
+**基底存在性（mode 时间轴）**：`mode`（`token`/`call`/`image`）只在**全局 `price_entries` 无该模型**时用于合成自立价基底；全局基底存在时**一律忽略**——解析/展示走基底分支、读面 `Mode` 投影为 `null`、下次 PUT 写库把 `mode` 归一为 `NULL`。反向：基底被删时 `DELETE /prices/entry` 同事务级联删覆盖（§上）。粉色为「基底事后出现」的自动降级：旧自立价覆盖变为补丁层，未配分量继承全局价（不 400、不静默错价）。
+
+**API（4 端点，tag=pricing；响应 PascalCase / 请求 snake_case）**：
+
+| 方法 | URL | 语义 |
+|---|---|---|
+| GET | `/api/admin/groups/{id}/prices` | 该组全部覆盖（稀疏集合 `{"Rows":[...]}`，**无分页**；空数组 = 无覆盖） |
+| GET | `/api/admin/groups/{id}/prices/entry?model=` | 单模型覆盖；无覆盖 → `200 {"Model":m,"Mode":null,"Rules":[]}`（**不是 404**） |
+| PUT | `/api/admin/groups/{id}/prices/entry?model=` | 整体替换；`rules: []` = 删除覆盖（200 空结构）；响应为替换后覆盖 |
+| DELETE | `/api/admin/groups/{id}/prices/entry?model=` | 清除覆盖（幂等；不存在也 `200 {"deleted":true}`） |
+
+组不存在/已软删 → 404（4 端点一致）；`model` 为空 → 400。`rules` 为**三态**：字段缺失或 `null` → 400；`[]` → 删除覆盖；非空 → 整体替换。`seq` 组规则**必须显式 ≥1 且唯一**（与 `/prices/variants` 的「缺省 0」不同——组规则有序语义）；缺失/重复 → 400（不依赖 DB 唯一约束报 500）。
+
+**写面校验**（service 唯一权威；判定顺序固定）：
+
+1. ① 组存在/软删（404）、`model` 非空（400）；
+2. ② `rules == []` → 直接删父行并返回 200（**短路：不读基底、不做 ③④⑤**——基底缺失模型的删除同样 200）；
+3. ③ 通用规则校验：任一规则至少一个效果；`multiplier ∈ [0,10]`；`seq ≥ 1` 且唯一；每模型 `≤ 16` 条规则（内存校验）；
+4. ④ 基底相关校验（一次 `GetPriceEntry`）——④a 基底存在且带 `mode`：写库前归一 `NULL`（不报错）；④b–④h 基底缺失时：必须给合法 `mode`、**恰好一条**无条件规则（条件全空）、该规则**排最后**（seq 最大）、按 mode 完整（token: input+output；call: price_per_call；image: 任一图像分量）、**不得带 `multiplier`**（对空基底乘倍率静默无效必须拒绝）、条件规则稀疏允许；
+5. ⑤ 上限（事务内、advisory 锁后）：单组覆盖模型数 ≤ **500**、规则总数 ≤ **2000**；替换后按 after 公式（`models + (cur==nil ? 1 : 0)` / `rules - curRules + len(newRules)`）判定，超限 → 400（事务回滚）；每模型 ≤ **16** 条。
+
+**级联与组删除**：`DELETE /groups/{id}`（及批量）顺序 = 校验空组 → 删组内 key → **删该组覆盖行** → 软删组 → 重载定价快照 → 倍率/Keys NOTIFY。任一步失败即返回、重试收敛（覆盖删除失败时 key 已删、组未删——Auth 已移除 key，不提供服务，不会出现「组仍在线但覆盖已丢」）。并发写与组删除的窄竞态可能残留不可达孤儿行（无键可达、永不命中，无害）。上限硬约束的事务化保证：同组写串行于 `pg_advisory_xact_lock(namespace^groupID)`；`lock_timeout=5s` 下并发写等待超时报 500 而非无限排队。跨组基底删除与写覆盖存在良性竞态：后果是该组该模型 402，不是错价。
+
+> 管理面列表/编辑是**冷路径**，DB 查询可接受（稀疏 ≤500 行）；读面 `Mode` 投影：单查用 DB 权威、列表用单次定价快照（零 N+1，允许 ≤reload 窗口的展示陈旧）。
 
 ### 价格变体 Variants
 
