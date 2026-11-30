@@ -10,7 +10,7 @@ package service
 //	TestLockBusyDoesNotAdvanceNextDue      锁失败 ⇒ 零状态行、零 AdvanceDueBulk
 //	TestSkipAdvancesNextDue                预算/单飞跳过 ⇒ 恰好一次批量推进
 //	TestSaveStateOnRealProbe               真探过才写状态格（含七事实列 + probed_at）
-//	TestWorkerSkipsCorruptRuleAndRunsOthers 脏 targets ⇒ 只跳过那一条规则
+//	TestProbeRuleTargetsCorrupt           脏 targets ⇒ 只跳过那一条规则
 //	TestWorkerRefreshesConditionsAtBatchEnd 批末只重算本 tick 真探过的账号
 //	TestProbeRuleStatsCounters             八计数（A19）
 //
@@ -480,12 +480,12 @@ func TestDueAndMissingCarriesTargetsAndOwnerScope(t *testing.T) {
 	}
 }
 
-// TestWorkerSkipsCorruptRuleAndRunsOthers 是 A19 的第一面（worker 侧）：
+// TestProbeRuleTargetsCorrupt 是 A19 的第一面（worker 侧）：
 // 一条 targets 脏的规则**只跳过自己**，其它规则照跑，并且它的历史命中集到期被推进。
 //
 // fail-closed 的核心断言：脏规则**不得**调用 DueAndMissing——空选择器的语义是
 // 「该 owner 名下全部账号」，把脏值当空选择器求解就是 fail-open。
-func TestWorkerSkipsCorruptRuleAndRunsOthers(t *testing.T) {
+func TestProbeRuleTargetsCorrupt(t *testing.T) {
 	bad := testRule()
 	bad.ID = 1
 	good := testRule()
