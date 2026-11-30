@@ -90,8 +90,8 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 7 的二进制同时需要 2、3、4、5、6、7。
-	require.Equal(t, int64(7), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 8 的二进制同时需要 2、3、4、5、6、7、8。
+	require.Equal(t, int64(8), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
@@ -99,6 +99,9 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"0006 = groups.service_tier_force（ent client 恒带该列，head<6 的库读 groups 会 42703）；"+
 			"0007 = probe_rules/probe_rule_state（raw SQL 面、无 ent 实体 ⇒ 启动门是唯一保证；"+
 			"探测规则 HTTP 面常驻绑定，head<7 的库访问该页会 42P01）。"+
-			"版本号是 7 而不是 6：main 的 0006_group_service_tier_force 先占了 6，"+
+			"0008 = group_price_overrides/group_price_override_rules（raw SQL 面、无 ent 实体；"+
+			"定价快照装载是启动装配期的无条件第三路查询，head<8 的库 42P01 ⇒ 快照 nil ⇒ "+
+			"所有需计价模型 402，必须启动门拦成 ModeReadonly）。"+
+			"版本号是 8 而不是 7：0007 已被 probe_rules 占用，"+
 			"同一个 version 在 ledger 里只能对应一种 schema 变更")
 }

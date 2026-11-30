@@ -126,6 +126,15 @@ func Head() (version int64, phase string) {
 //     checksum 漂移或直接跳过，probe_rules 表就永不创建。所以本支让位到 0007：
 //     本二进制依赖 probe_rules 表 ⇒ 要求 head ≥ 7（不是 ≥ 6，6 在合并后的历史里
 //     是 tier-force，建不出这两张表）。
+//   - 8 = `0008_group_price_overrides`（group_price_overrides /
+//     group_price_override_rules 两张 raw SQL 表）。判据与 7 同型，而且更硬：
+//     定价快照装载是**启动装配期**的无条件第三路查询（group_price_overrides
+//     INNER JOIN group_price_override_rules，见规格 §5.2）；head=7 的库上它会
+//     42P01 ⇒ loadPricingSnapshot 失败 ⇒ 价格快照 nil ⇒ 所有需计价模型 402
+//     （不是「探测页 500」那种可绕过的功能面，而是全站收费面静默失能）。所以本特性
+//     的迁移与版本水位必须同发布序列落地：先 `-migrate up` 再上新二进制，绝不允许
+//     「起来了但价格全 402」。注意本迁移同样不建 ent 实体（raw SQL 面），水位是
+//     二进制依赖这两张表的唯一保证（与 0007 同理，ent 自动迁移看不到）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -134,7 +143,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 7
+const RequiredVersion int64 = 8
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -147,7 +156,8 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0004" 是 0004 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004）；
 //   - "0005" 是 0005 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004 + 0005）；
 //   - "0006" 是 0006 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004 + 0005 + 0006）；
-//   - "0007" 是当前 head 的完整 shape（0001 … 0007）。
+//   - "0007" 是 0007 跑完时的历史冻结 shape（0001 + … + 0007，probe_rules 两表）；
+//   - "0008" 是当前 head 的完整 shape（0001 … 0008，含 group_price_overrides 两表）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -307,7 +317,7 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003"/"0004"/"0005" 历史冻结、"0006" 当前 head）：
+	// "0003"/"0004"/"0005"/"0006"/"0007" 历史冻结、"0008" 当前 head）：
 	// 账本空 + 有 schema 时，当前 catalog 必须与该快照逐对象相等。
 	Snapshot string
 	// SchemaVersion 是 settings.schema_version 的期望值。非空且库里存了别的值

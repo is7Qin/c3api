@@ -117,7 +117,7 @@ func appliedMigrationCount(t *testing.T, head int64) int {
 	return count
 }
 
-// headSnapshotTag 是「当前全部迁移跑完」的指纹 tag（当前 = 0007）。
+// headSnapshotTag 是「当前全部迁移跑完」的指纹 tag（当前 = 0008）。
 // 0001 快照仍然存在，但它是**老库收养基线**：只描述 0001 建出来的形状，
 // 新迁移会在它之上追加对象，所以空库 Up 必须与 head 快照比。
 func headSnapshotTag(t *testing.T) string {
@@ -174,15 +174,15 @@ func TestUpMatchesHeadSnapshot(t *testing.T) {
 }
 
 // TestHeadSnapshotMatchesUpToHead 是「head 快照 == 空库跑到 head 的形状」的**显式**
-// 锚：tag 写死成当前 head 的 "0007"，而不是从 Head() 推导。
+// 锚：tag 写死成当前 head 的 "0008"，而不是从 Head() 推导。
 //
-// 为什么还要一条写死 tag 的：推导版（TestUpMatchesHeadSnapshot）在「有人加了 0008
-// 却忘了生成 0008 快照」时也红，但那时红的是 0008 的事；这一条让「0007 快照本身
-// 漂移」当场可归因——快照漂移的后果不是报错，而是 `-migrate adopt -snapshot 0007`
+// 为什么还要一条写死 tag 的：推导版（TestUpMatchesHeadSnapshot）在「有人加了 0009
+// 却忘了生成 0009 快照」时也红，但那时红的是 0009 的事；这一条让「0008 快照本身
+// 漂移」当场可归因——快照漂移的后果不是报错，而是 `-migrate adopt -snapshot 0008`
 // 悄悄收不下一个刚跑完 up 的库（adopt 是运维在账本丢失时唯一的出路）。
 //
-// 0003/0004/0005/0006 快照是**历史冻结**（各自跑完时的 shape），不再随 head 重生成；
-// 它们的可收养性由 adopt 用例覆盖，head 比对只认 0007。
+// 0003/0004/0005/0006/0007 快照是**历史冻结**（各自跑完时的 shape），不再随 head
+// 重生成；它们的可收养性由 adopt 用例覆盖，head 比对只认 0008。
 func TestHeadSnapshotMatchesUpToHead(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
@@ -190,18 +190,19 @@ func TestHeadSnapshotMatchesUpToHead(t *testing.T) {
 	res, err := Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	head, _ := Head()
-	require.Equal(t, int64(7), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(8), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 	require.Equal(t, head, res.To)
 
 	got, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	// 快照 tag 必须跟着 head 走（0007_probe_rules 让位之后 head 是 "0007"）：它比对的
-	// 是「空库跑到 head 的真实 catalog」与「提交里的 head 快照」，tag 写旧了就是拿旧快照比新库。
-	want, err := Snapshot("0007")
+	// 快照 tag 必须跟着 head 走（0008_group_price_overrides 之后 head 是 "0008"）：
+	// 它比对的是「空库跑到 head 的真实 catalog」与「提交里的 head 快照」，tag 写旧了
+	// 就是拿旧快照比新库。
+	want, err := Snapshot("0008")
 	require.NoError(t, err)
-	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0007 快照的超集")
-	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0007 快照（重跑快照生成）")
-	require.Equal(t, want.Static, got.Static, "0007 快照必须与空库跑到 head 的 Static 逐字节相等")
+	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0008 快照的超集")
+	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0008 快照（重跑快照生成）")
+	require.Equal(t, want.Static, got.Static, "0008 快照必须与空库跑到 head 的 Static 逐字节相等")
 }
 
 // T4：I3（expand-only）。同一条测试迁移写成 ADD COLUMN 必须通过，写成 DROP COLUMN
@@ -445,9 +446,10 @@ func TestChecksumMismatchOnRealBaselineOneByte(t *testing.T) {
 	require.Contains(t, err.Error(), "immutable")
 	// 拒绝发生在任何写入之前：账本仍是「升到 head 时写下的那几条」，一条不多。
 	// 0001 基线 + 0002 身份组索引 + 0003 attempt_logs + 0004 request_patch +
-	// 0005 accounts.failure_epoch + 0006 groups.service_tier_force + 0007 probe_rules；
-	// 写死是有意的——这条断言同时钉住「head 的迁移集就是这七条」。
-	require.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7}, appliedVersions(t, db))
+	// 0005 accounts.failure_epoch + 0006 groups.service_tier_force + 0007 probe_rules +
+	// 0008 group_price_overrides；写死是有意的——这条断言同时钉住「head 的迁移集就是
+	// 这八条」。
+	require.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8}, appliedVersions(t, db))
 }
 
 // T7：Down 默认拒绝（必须显式 AllowDestructive），且拒绝信息里列出会丢什么。
@@ -961,8 +963,8 @@ VALUES (2, 'bps', 'same@example.com', 'acct-1', 'at-bps');
 //   - 失败，且原因说清「这是合法并存，不是脏数据」；
 //   - 整体回滚（库仍停在 0002），两行都还在——绝不为了能回滚顺手删行。
 //
-// head 是 0007 之后，down 是单步的：先把 0007、0006、0005、0004 与 0003 依次回滚掉
-// （它们只删自己的表/列，与本用例无关），才轮到 0002 的 down 面对「两行并存」
+// head 是 0008 之后，down 是单步的：先把 0008、0007、0006、0005、0004 与 0003 依次
+// 回滚掉（它们只删自己的表/列，与本用例无关），才轮到 0002 的 down 面对「两行并存」
 // 这个合法状态。
 func TestDown0002FailsLoudlyWhenIdentitiesCoexist(t *testing.T) {
 	ctx := context.Background()
@@ -970,8 +972,8 @@ func TestDown0002FailsLoudlyWhenIdentitiesCoexist(t *testing.T) {
 	_, err := Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 
-	// 单步回滚链：0007 → 0006 → 0005 → 0004，每步都只删自己建的东西。
-	for _, want := range []int64{7, 6, 5, 4} {
+	// 单步回滚链：0008 → 0007 → 0006 → 0005 → 0004，每步都只删自己建的东西。
+	for _, want := range []int64{8, 7, 6, 5, 4} {
 		rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 		require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 		require.Len(t, rolled.Rolled, 1)
@@ -1002,17 +1004,18 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	head, _ := Head()
 	status, err := Status(ctx, db)
 	require.NoError(t, err)
-	// 已回滚掉的是 0002 之上的全部版本（0007/0006/0005/0004/0003）——数目从迁移集推，
+	// 已回滚掉的是 0002 之上的全部版本（0008/0007/0006/0005/0004/0003）——数目从迁移集推，
 	// 不写死，也**不能**用 int(head)-2：head 只是最高版本，版本号未必连续。
 	rolledAbove0002 := appliedMigrationCount(t, head) - 2 // 0001/0002 仍已应用
 	require.Len(t, status.Applied, 2,
-		"失败的 down 必须整体回滚：库停在 0002（0007/0006/0005/0004/0003 已在上面回滚）")
-	require.Len(t, status.Pending, rolledAbove0002, "0007/0006/0005/0004/0003 已回滚 ⇒ 重新待应用")
+		"失败的 down 必须整体回滚：库停在 0002（0008/0007/0006/0005/0004/0003 已在上面回滚）")
+	require.Len(t, status.Pending, rolledAbove0002, "0008/0007/0006/0005/0004/0003 已回滚 ⇒ 重新待应用")
 	require.Equal(t, attemptLogMigrationVersion, status.Pending[0].Version)
 	require.Equal(t, int64(4), status.Pending[1].Version)
 	require.Equal(t, int64(5), status.Pending[2].Version)
 	require.Equal(t, int64(6), status.Pending[3].Version)
 	require.Equal(t, int64(7), status.Pending[4].Version)
+	require.Equal(t, int64(8), status.Pending[5].Version)
 
 	var rows int
 	require.NoError(t, db.QueryRowContext(ctx,
@@ -1020,17 +1023,19 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	require.Equal(t, 2, rows, "拒绝回滚不得删掉任何一行")
 }
 
-// head（0007）的正反面证据（S2a + 后续 expand）：
+// head（0008）的正反面证据（S2a + 后续 expand）：
 //
-//	正面：升到 head ⇒ I2（catalog ⊇ **0002** 快照）+ I3（0003..0007 相对 0002 只加
+//	正面：升到 head ⇒ I2（catalog ⊇ **0002** 快照）+ I3（0003..0008 相对 0002 只加
 //	      不删）、0003 的 attempt_logs 父表与 err_logs.attempt_ordinal 在、0004 的
 //	      template_exts.request_patch 在且可空、0005 的 accounts.failure_epoch 在、
 //	      0006 的 groups.service_tier_force 在且可空、0007 的 probe_rules/
-//	      probe_rule_state 两表在、版本门放行；
-//	反面：down 一步（单步语义，回滚的是 head=0007）= probe_rules 两表消失、
-//	      catalog **逐字节**回到 0006 冻结快照；再逐步 down 0006/0005/0004/0003 =
-//	      service_tier_force / failure_epoch / request_patch / attempt_logs 对象
-//	      依次消失，catalog 逐字节回到 0005/0004/0003/0002 快照——down 文件真的能拆干净。
+//	      probe_rule_state 两表在、0008 的 group_price_overrides/
+//	      group_price_override_rules 两表在、版本门放行；
+//	反面：down 一步（单步语义，回滚的是 head=0008）= group_price_overrides 两表消失、
+//	      catalog **逐字节**回到 0007 冻结快照；再逐步 down 0007/0006/0005/0004/0003 =
+//	      probe_rules 两表 / service_tier_force / failure_epoch / request_patch /
+//	      attempt_logs 对象依次消失，catalog 逐字节回到 0006/0005/0004/0003/0002
+//	      快照——down 文件真的能拆干净。
 //
 // 为什么 before 是 0002 而不是 0001：用户那条 0002（身份组部分唯一索引）是「拆
 // 索引」——它不是只加不删，拿 0001 当 before 会让 ExpandOnly 断言变成在考别人的
@@ -1042,7 +1047,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
 	head, _ := Head()
-	require.Equal(t, int64(7), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(8), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 
 	res, err := Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
@@ -1055,9 +1060,9 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, catalog.Missing(base, atHead), "I2: head 的 catalog 必须是 0002 快照的超集")
 	added := catalog.Missing(atHead, base)
-	require.NotEmpty(t, added, "0003..0007 必须真的改变 catalog（否则本用例是空话）")
-	t.Logf("0003..0007 add %d catalog objects (attempt_logs table/columns/indexes/sequence + err_logs column + template_exts column + accounts column + groups column + probe_rules/probe_rule_state tables)", len(added))
-	require.Empty(t, catalog.ExpandOnly(base, atHead), "I3: 0003..0007 只能加对象，不能删/改类型/加 UNIQUE")
+	require.NotEmpty(t, added, "0003..0008 必须真的改变 catalog（否则本用例是空话）")
+	t.Logf("0003..0008 add %d catalog objects (attempt_logs table/columns/indexes/sequence + err_logs column + template_exts column + accounts column + groups column + probe_rules/probe_rule_state tables + group_price_overrides/group_price_override_rules tables)", len(added))
+	require.Empty(t, catalog.ExpandOnly(base, atHead), "I3: 0003..0008 只能加对象，不能删/改类型/加 UNIQUE")
 
 	// 0003 的既有证据（父表 + 可空列）。
 	require.True(t, relationExists(t, db, "attempt_logs"), "0003 必须建 attempt_logs 父表")
@@ -1115,6 +1120,16 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 			strings.HasPrefix(obj, "table|probe_rules|"),
 			strings.HasPrefix(obj, "table|probe_rule_state|"):
 			// 已认领（0007）
+		case strings.HasPrefix(obj, "column|group_price_overrides|"),
+			strings.HasPrefix(obj, "column|group_price_override_rules|"),
+			strings.HasPrefix(obj, "constraint|group_price_overrides|"),
+			strings.HasPrefix(obj, "constraint|group_price_override_rules|"),
+			strings.HasPrefix(obj, "index|group_price_overrides_"),
+			strings.HasPrefix(obj, "index|group_price_override_rules_"),
+			strings.HasPrefix(obj, "sequence|group_price_override"),
+			strings.HasPrefix(obj, "table|group_price_overrides|"),
+			strings.HasPrefix(obj, "table|group_price_override_rules|"):
+			// 已认领（0008）
 		default:
 			unclaimed = append(unclaimed, obj)
 		}
@@ -1128,6 +1143,33 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	// 0007 的正面证据：两张表真实存在且是**普通表**（不入分区父表）。
 	require.True(t, relationExists(t, db, "probe_rules"))
 	require.True(t, relationExists(t, db, "probe_rule_state"))
+	// 0008 的正面证据：两张表真实存在且是**普通表**（不入分区父表）；父行
+	// (group_id, model) 与子行 (override_id, seq) 各有一条唯一索引，FK 级联到 groups。
+	require.True(t, relationExists(t, db, "group_price_overrides"))
+	require.True(t, relationExists(t, db, "group_price_override_rules"))
+	var (
+		overridesUnique bool
+		rulesUnique     bool
+		groupCascades   bool
+	)
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM pg_indexes
+		                 WHERE schemaname = 'public' AND tablename = 'group_price_overrides'
+		                   AND indexname = 'group_price_overrides_group_model' AND indexdef LIKE 'CREATE UNIQUE INDEX%')`).
+		Scan(&overridesUnique))
+	require.True(t, overridesUnique, "0008 必须有 (group_id, model) 唯一索引")
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM pg_indexes
+		                 WHERE schemaname = 'public' AND tablename = 'group_price_override_rules'
+		                   AND indexname = 'group_price_override_rules_override_seq' AND indexdef LIKE 'CREATE UNIQUE INDEX%')`).
+		Scan(&rulesUnique))
+	require.True(t, rulesUnique, "0008 必须有 (override_id, seq) 唯一索引（首中即停依赖全序）")
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM pg_constraint
+		                 WHERE conname = 'group_price_overrides_group_fk'
+		                   AND confdeltype = 'c')`).
+		Scan(&groupCascades))
+	require.True(t, groupCascades, "0008 的 group_id 外键必须 ON DELETE CASCADE")
 
 	verdict, err := Verify(ctx, db)
 	require.NoError(t, err)
@@ -1138,7 +1180,23 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.GreaterOrEqual(t, verdict.DBHead, RequiredVersion, "升到 head 后版本门必须放行")
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
 
-	// 反面（1）：先回滚 0007（它只删自己的两张表），catalog 逐字节回到 0006 快照，
+	// 反面（1）：先回滚 0008（它只删自己的两张表），catalog 逐字节回到 0007 冻结快照，
+	// 0007/0006/0005/0004 的对象都还在。
+	rolled8, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled8.Rolled, 1, "down 是单步的")
+	require.Equal(t, int64(8), rolled8.Rolled[0].Version, "回滚的是最新版本（0008）")
+	require.False(t, relationExists(t, db, "group_price_overrides"), "0008 的 down 必须删掉 group_price_overrides")
+	require.False(t, relationExists(t, db, "group_price_override_rules"), "0008 的 down 必须删掉 group_price_override_rules")
+	require.True(t, relationExists(t, db, "probe_rules"), "0008 的 down 不得连带删 0007 的对象")
+	frozen0007, err := Snapshot("0007")
+	require.NoError(t, err)
+	after0008, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, frozen0007.Static, after0008.Static,
+		"0008 的 down 必须把 catalog 逐字节复原到 0007 冻结快照")
+
+	// 反面（2）：再回滚 0007（它只删自己的两张表），catalog 逐字节回到 0006 快照，
 	// 0006/0005/0004 的对象都还在。
 	rolled7, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -1154,7 +1212,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Equal(t, frozen0006.Static, after0007.Static,
 		"0007 的 down 必须把 catalog 逐字节复原到 0006 冻结快照")
 
-	// 反面（2）：再 down 一步回滚 head=0006，service_tier_force 列消失、0005/0004 的
+	// 反面（3）：再 down 一步回滚 0006，service_tier_force 列消失、0005/0004 的
 	// 列仍在。
 	rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -1183,7 +1241,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Equal(t, frozen0005.Static, after0006.Static,
 		"0006 的 down 必须把 catalog 逐字节复原到 0005 冻结快照")
 
-	// 反面（3）：再 down 一步回滚 0005，failure_epoch 消失、0004 的列仍在，
+	// 反面（4）：再 down 一步回滚 0005，failure_epoch 消失、0004 的列仍在，
 	// catalog 逐字节回到 0004 冻结快照。
 	rolled5, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -1208,7 +1266,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Equal(t, frozen0004.Static, after0005.Static,
 		"0005 的 down 必须把 catalog 逐字节复原到 0004 冻结快照")
 
-	// 反面（4）：再 down 一步回滚 0004，request_patch 消失，catalog 逐字节回到
+	// 反面（5）：再 down 一步回滚 0004，request_patch 消失，catalog 逐字节回到
 	// 0003 冻结快照。
 	rolled4, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -1221,7 +1279,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Equal(t, frozen0003.Static, after0004.Static,
 		"0004 的 down 必须把 catalog 逐字节复原到 0003 冻结快照")
 
-	// 反面（5）：再 down 一步回滚 0003，全对象消失，catalog 逐字节回到 0002 快照。
+	// 反面（6）：再 down 一步回滚 0003，全对象消失，catalog 逐字节回到 0002 快照。
 	rolled3, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled3.Rolled, 1, "down 是单步的")

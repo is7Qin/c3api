@@ -39,7 +39,7 @@ func TestProbeRuleWorkerIsWired(t *testing.T) {
 	}
 	require.NotNil(t, slot, "workerOrder 必须含 probeRules 槽，否则规则巡检不会被注册")
 	require.Nil(t, slot.skipWhen,
-		"probeRules 不可缺席：规则表由 0007 建、RequiredVersion 已是 7，缺席只会是漏装配")
+		"probeRules 不可缺席：规则表由 0007 建、RequiredVersion 已是 8（≥7），缺席只会是漏装配")
 
 	// 2. 装配处真的给了值。用源码形状断言，因为 byName 是 buildRuntime 的局部变量，
 	//    外部测试拿不到；而 parse 这个文件比反射更直接。
