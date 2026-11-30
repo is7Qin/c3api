@@ -149,6 +149,32 @@ ingress:
           pathType: Prefix
   tls: []
 
+# --- Gateway API (HTTPRoute) ---
+# Optional alternative to `ingress`. Requires the Gateway API CRDs and an existing
+# Gateway in the cluster; this chart installs neither.
+# `ingress` and `httpRoute` may be enabled at the same time (handy while cutting
+# over, or when they serve different hostnames), but most setups enable one.
+httpRoute:
+  enabled: false
+  annotations: {}
+  # Gateways this route attaches to; group/kind default to
+  # gateway.networking.k8s.io/Gateway, so the short form is enough.
+  parentRefs: []
+    # - name: traefik-gateway
+    #   namespace: kube-system
+    #   sectionName: websecure
+  hostnames: []
+    # - c3api.example.com
+  # Rendered verbatim, one list item per rule. When a rule omits `backendRefs`,
+  # it is filled in with this chart's Service (name = fullname, port = service.port).
+  # `filters` passes through untouched, so gateway-specific extensions work
+  # (e.g. type: ExtensionRef pointing at a Traefik Middleware).
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+
 podDisruptionBudget:
   enabled: false               # enabling with replicaCount=1 fails rendering (would block evictions)
   minAvailable: 1

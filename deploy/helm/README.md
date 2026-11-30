@@ -83,6 +83,49 @@ helm install c3api ./deploy/helm \
   `-config ""` (env-only); `C3API_SERVER_ADDR` is always injected so the process
   still listens on `app.port`.
 
+## Gateway API (HTTPRoute)
+
+The chart can expose the gateway through the Kubernetes **Gateway API** instead of
+(or next to) an `Ingress`. It does **not** install the Gateway API CRDs or a
+`Gateway` — those are cluster infrastructure. Set `httpRoute.enabled=true` and
+point `httpRoute.parentRefs` at an existing `Gateway`:
+
+```yaml
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: traefik-gateway
+      namespace: kube-system
+      sectionName: websecure
+  hostnames:
+    - c3api.example.com
+```
+
+Each entry of `httpRoute.rules` is rendered verbatim, so any Gateway API filter
+works. When a rule omits `backendRefs`, it is filled with this chart's Service
+(`name` = fullname, `port` = `service.port`). Example with two paths, where the
+first attaches a gateway-specific extension (here a Traefik `Middleware` that
+rewrites the path):
+
+```yaml
+httpRoute:
+  rules:
+    - matches:
+        - path: { type: PathPrefix, value: /responses }
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: traefik.io
+            kind: Middleware
+            name: c3api-responses-rewrite
+    - matches:
+        - path: { type: PathPrefix, value: / }
+```
+
+Rendering fails when `enabled=true` without `parentRefs` or `hostnames`: an
+HTTPRoute with neither is silently useless, and silent is the wrong failure mode
+for an ingress path.
+
 ## Values
 
 | Key | Description | Default |
@@ -134,6 +177,11 @@ helm install c3api ./deploy/helm \
 | `ingress.annotations` | Ingress annotations | `{}` |
 | `ingress.hosts` | Ingress hosts/paths | `c3api.example.com /` |
 | `ingress.tls` | Ingress TLS | `[]` |
+| `httpRoute.enabled` | Render a Gateway API `HTTPRoute` (instead of / alongside the Ingress) | `false` |
+| `httpRoute.annotations` | HTTPRoute annotations | `{}` |
+| `httpRoute.parentRefs` | Gateways to attach to; `group`/`kind` default to `gateway.networking.k8s.io/Gateway`. **Required** when enabled | `[]` |
+| `httpRoute.hostnames` | Hostnames the route serves. **Required** when enabled | `[]` |
+| `httpRoute.rules` | Rules rendered verbatim; `backendRefs` defaults to this chart's Service when omitted | one `PathPrefix /` rule |
 | `podDisruptionBudget.enabled` | Render a PDB (fails if `replicaCount=1`) | `false` |
 | `podDisruptionBudget.minAvailable` | PDB minAvailable | `1` |
 | `serviceAccount.create` | Create a ServiceAccount | `true` |

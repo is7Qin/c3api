@@ -92,6 +92,17 @@
         "tls": { "type": "array" }
       }
     },
+    "httpRoute": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "annotations": { "type": "object" },
+        "parentRefs": { "type": "array" },
+        "hostnames": { "type": "array" },
+        "rules": { "type": "array" }
+      }
+    },
     "podDisruptionBudget": {
       "type": "object",
       "additionalProperties": true,
