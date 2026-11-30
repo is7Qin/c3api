@@ -2,33 +2,31 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-import { useEffect, useState } from 'react'
-import type { ReactNode } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { motion } from 'framer-motion'
-import { Coins, Filter, Layers, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
+// 全局价格页：三 mode 价表（token/image/call）+ 手动价格 CRUD + 条件变体编辑。
+//
+// P4 组件抽取（分组价格覆盖复用，pricing 页行为零变化）：
+//   - 列表状态机 → lib/use-pricing-list.ts；列表壳 → components/pricing-list-shell.tsx
+//   - 条件变体编辑器 → components/price-variant-editor-dialog.tsx（adapter 注入端点）
+// 本文件只保留页面级状态（form / 对话框 / 失效）与价表行渲染。
+import { useMemo, useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { Layers, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
 import { ApiUnauthorized } from '@/lib/api/client'
-import { ListToolbar } from '@/components/list-toolbar'
-import { PagePagination } from '@/components/page-pagination'
-import { SortableHeader, type SortOrder } from '@/components/sortable-header'
-import { Badge } from '@/components/ui/badge'
+import { SortableHeader } from '@/components/sortable-header'
+import { PriceSourceBadge, PricingListShell, formatUsd } from '@/components/pricing-list-shell'
+import { PriceVariantEditorDialog } from '@/components/price-variant-editor-dialog'
+import type { PriceVariantEditorAdapter } from '@/components/price-variant-editor-dialog'
 import { Button } from '@/components/ui/button'
-import { Card } from '@/components/ui/card'
-import { ScrollArea } from '@/components/ui/scroll-area'
-import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Skeleton } from '@/components/ui/skeleton'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { TableCell, TableHead, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toast } from '@/components/ui/toast'
-import { cn } from '@/lib/utils'
 import { formatDateTime, formatPricePerMillion } from '@/components/fmt'
-import { DOW_KEYS, boolsToDowMask, condSummary, dowMaskToBools, effectSummary } from '@/lib/price-variant'
+import { usePricingList } from '@/lib/use-pricing-list'
 import type { components } from '@/lib/api/schema'
 
 type PriceEntry = components['schemas']['PriceEntry']
@@ -37,551 +35,7 @@ type PricingSource = components['schemas']['PricingSource']
 
 type TabKey = 'text' | 'image' | 'function'
 
-const SOURCES: PricingSource[] = ['litellm', 'manual']
-
-function SourceBadge({ source }: { source: PricingSource }) {
-  const { t } = useTranslation()
-  const manual = source === 'manual'
-  return (
-    <Badge variant="secondary" className={cn('gap-1.5', manual ? 'text-blue-700 dark:text-blue-400' : 'text-muted-foreground')}>
-      <span className={cn('size-1.5 shrink-0 rounded-full', manual ? 'bg-blue-500' : 'bg-muted-foreground/60')} />
-      {t(`pricing.source.${source}`)}
-    </Badge>
-  )
-}
-
-const formatUsd = (v: number | null | undefined): string => {
-  if (v == null) return '—'
-  if (v === 0) return '$0'
-  return Math.abs(v) >= 0.0001 ? `$${v.toFixed(4)}` : `$${v.toExponential(2)}`
-}
-
 const isNonNegNum = (v: string) => v === '' || (Number.isFinite(Number(v)) && Number(v) >= 0)
-
-// ── Variants (price tier) helpers ──
-type PriceVariant = components['schemas']['PriceVariant']
-type PriceVariantUpsert = components['schemas']['PriceVariantUpsert']
-const PROVIDERS = ['openai', 'anthropic', 'azure', 'vertex_ai', 'bedrock', 'deepseek', 'mistral', 'cohere', 'xai', 'openrouter', 'groq', 'together_ai', 'fireworks_ai', 'replicate', 'huggingface', 'moonshot', 'zhipu', 'baidu', 'alibaba', 'meta', 'nvidia', 'cerebras', 'perplexity'] as const
-const TIME_RE = /^\d{2}:\d{2}$/
-
-type VariantsTarget = {
-  model: string
-  source: PricingSource
-  mode: 'token' | 'image' | 'call'
-  inputPerM: number | null | undefined
-  outputPerM: number | null | undefined
-}
-
-function VariantsDialog({
-  model,
-  source,
-  mode,
-  inputPerM,
-  outputPerM,
-  open,
-  onOpenChange,
-}: {
-  model: string | null
-  source: PricingSource
-  mode: 'token' | 'image' | 'call'
-  inputPerM: number | null | undefined
-  outputPerM: number | null | undefined
-  open: boolean
-  onOpenChange: (o: boolean) => void
-}) {
-  const { t } = useTranslation()
-  const qc = useQueryClient()
-  const enabled = open && !!model
-  const { data, isLoading, isError, error } = useQuery({
-    queryKey: ['price-variants', model],
-    queryFn: () => api.listPriceVariants(model!),
-    enabled,
-  })
-
-  // local editable copy (whole-replace semantics)
-  const [localRows, setLocalRows] = useState<PriceVariantUpsert[]>([])
-  const [editingSeq, setEditingSeq] = useState<number | null>(null)
-  const [seqStr, setSeqStr] = useState('')
-  const [serviceTier, setServiceTier] = useState('')
-  const [ctxMinStr, setCtxMinStr] = useState('')
-  const [ctxMaxStr, setCtxMaxStr] = useState('')
-  const [timeStart, setTimeStart] = useState('')
-  const [timeEnd, setTimeEnd] = useState('')
-  const [dowBools, setDowBools] = useState<boolean[]>(Array(7).fill(false))
-  const [multiplierStr, setMultiplierStr] = useState('')
-  const [setInputStr, setSetInputStr] = useState('')
-  const [setOutputStr, setSetOutputStr] = useState('')
-  const [setCacheReadStr, setSetCacheReadStr] = useState('')
-  const [setCacheWriteStr, setSetCacheWriteStr] = useState('')
-  const [setPricePerCallStr, setSetPricePerCallStr] = useState('')
-  const [setImgInStr, setSetImgInStr] = useState('')
-  const [setImgOutStr, setSetImgOutStr] = useState('')
-  const [setPricePerImageStr, setSetPricePerImageStr] = useState('')
-  const [rowErr, setRowErr] = useState<string | null>(null)
-  const [clearConfirm, setClearConfirm] = useState(false)
-  const [effectMode, setEffectMode] = useState<'multiplier' | 'override'>('multiplier')
-  const [condOpen, setCondOpen] = useState(false)
-
-  const resetEditor = () => {
-    setSeqStr('')
-    setServiceTier('')
-    setCtxMinStr('')
-    setCtxMaxStr('')
-    setTimeStart('')
-    setTimeEnd('')
-    setDowBools(Array(7).fill(false))
-    setCondOpen(false)
-    setMultiplierStr('')
-    setSetInputStr('')
-    setSetOutputStr('')
-    setSetCacheReadStr('')
-    setSetCacheWriteStr('')
-    setSetPricePerCallStr('')
-    setSetImgInStr('')
-    setSetImgOutStr('')
-    setSetPricePerImageStr('')
-    setEditingSeq(null)
-    setRowErr(null)
-    setEffectMode('multiplier')
-  }
-
-  // sync server rows → localRows when dialog opens / data changes
-  useEffect(() => {
-    if (!open) return
-    if (!data) return
-    const sorted = [...(data.rows ?? [])]
-      .sort((a, b) => a.Seq - b.Seq)
-      .map((r: PriceVariant): PriceVariantUpsert => ({
-        seq: r.Seq,
-        service_tier: r.ServiceTier ?? undefined,
-        ctx_min: r.CtxMin ?? undefined,
-        ctx_max: r.CtxMax ?? undefined,
-        time_start: r.TimeStart ?? undefined,
-        time_end: r.TimeEnd ?? undefined,
-        dow_mask: r.DowMask ?? undefined,
-        multiplier: r.multiplier ?? undefined,
-        set_input_per_m: r.SetInputPerM ?? undefined,
-        set_output_per_m: r.SetOutputPerM ?? undefined,
-        set_cache_read_per_m: r.SetCacheReadPerM ?? undefined,
-        set_cache_creation_per_m: r.SetCacheCreationPerM ?? undefined,
-        set_price_per_call: r.SetPricePerCall ?? undefined,
-        set_img_in_tok_per_m: r.SetImgInTokPerM ?? undefined,
-        set_img_out_tok_per_m: r.SetImgOutTokPerM ?? undefined,
-        set_price_per_image: r.SetPricePerImage ?? undefined,
-      }))
-    setLocalRows(sorted)
-  }, [data, open])
-
-  // clear local state on close
-  useEffect(() => {
-    if (!open) {
-      resetEditor()
-      setLocalRows([])
-      setClearConfirm(false)
-    }
-  }, [open])
-
-  const sortedLocal = [...localRows].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
-
-  const validateDraft = (): string | null => {
-    const seqNum = Number(seqStr)
-    if (!seqStr || !Number.isInteger(seqNum) || seqNum < 1) return t('pricing.variants.errSeqMin')
-    if (localRows.some(r => r.seq === seqNum && r.seq !== editingSeq)) return t('pricing.variants.seqDup', { seq: seqNum })
-    if (ctxMinStr !== '' && (!Number.isInteger(Number(ctxMinStr)) || Number(ctxMinStr) < 0)) return t('pricing.variants.errNonNegInt', { field: t('pricing.variants.condCtxMin') })
-    if (ctxMaxStr !== '' && (!Number.isInteger(Number(ctxMaxStr)) || Number(ctxMaxStr) < 0)) return t('pricing.variants.errNonNegInt', { field: t('pricing.variants.condCtxMax') })
-    if (ctxMinStr !== '' && ctxMaxStr !== '' && Number(ctxMaxStr) <= Number(ctxMinStr)) return `${t('pricing.variants.condCtxMax')} > ${t('pricing.variants.condCtxMin')}`
-    if (timeStart !== '' && !TIME_RE.test(timeStart)) return t('pricing.variants.errTimeFmt', { field: t('pricing.variants.condTimeStart') })
-    if (timeEnd !== '' && !TIME_RE.test(timeEnd)) return t('pricing.variants.errTimeFmt', { field: t('pricing.variants.condTimeEnd') })
-    if (effectMode === 'multiplier') {
-      if (multiplierStr === '') return t('pricing.variants.effectNone')
-      const n = Number(multiplierStr)
-      if (!Number.isFinite(n) || n < 0 || n > 10) return t('pricing.variants.errMultRange', { field: t('pricing.variants.multiplierLabel') })
-    } else {
-      const isNeg = (s: string) => s !== '' && (!Number.isFinite(Number(s)) || Number(s) < 0)
-      if (isNeg(setInputStr)) return t('pricing.variants.errNonNeg', { field: t('pricing.variants.setInput') })
-      if (isNeg(setOutputStr)) return t('pricing.variants.errNonNeg', { field: t('pricing.variants.setOutput') })
-      if (isNeg(setCacheReadStr)) return t('pricing.variants.errNonNeg', { field: t('pricing.variants.setCacheReadLabel') })
-      if (isNeg(setCacheWriteStr)) return t('pricing.variants.errNonNeg', { field: t('pricing.variants.setCacheWriteLabel') })
-      if (isNeg(setPricePerCallStr)) return t('pricing.variants.errNonNeg', { field: t('pricing.variants.setPricePerCallLabel') })
-      if (isNeg(setImgInStr)) return t('pricing.variants.errNonNeg', { field: t('pricing.variants.setImgInTokLabel') })
-      if (isNeg(setImgOutStr)) return t('pricing.variants.errNonNeg', { field: t('pricing.variants.setImgOutTokLabel') })
-      if (isNeg(setPricePerImageStr)) return t('pricing.variants.errNonNeg', { field: t('pricing.variants.setPricePerImageLabel') })
-      const hasAny = [setInputStr, setOutputStr, setCacheReadStr, setCacheWriteStr, setPricePerCallStr, setImgInStr, setImgOutStr, setPricePerImageStr].some(s => s !== '')
-      if (!hasAny) return t('pricing.variants.effectNone')
-    }
-    return null
-  }
-
-  const handleSaveRow = () => {
-    const err = validateDraft()
-    if (err) { setRowErr(err); return }
-    const seqNum = Number(seqStr)
-    const dowMask = boolsToDowMask(dowBools)
-    const upsert: PriceVariantUpsert = {
-      seq: seqNum,
-      service_tier: serviceTier || undefined,
-      ctx_min: ctxMinStr !== '' ? Number(ctxMinStr) : undefined,
-      ctx_max: ctxMaxStr !== '' ? Number(ctxMaxStr) : undefined,
-      time_start: timeStart !== '' ? timeStart : undefined,
-      time_end: timeEnd !== '' ? timeEnd : undefined,
-      dow_mask: dowMask,
-      multiplier: effectMode === 'multiplier' ? Number(multiplierStr) : undefined,
-      set_input_per_m: effectMode === 'override' && setInputStr !== '' ? Number(setInputStr) : undefined,
-      set_output_per_m: effectMode === 'override' && setOutputStr !== '' ? Number(setOutputStr) : undefined,
-      set_cache_read_per_m: effectMode === 'override' && setCacheReadStr !== '' ? Number(setCacheReadStr) : undefined,
-      set_cache_creation_per_m: effectMode === 'override' && setCacheWriteStr !== '' ? Number(setCacheWriteStr) : undefined,
-      set_price_per_call: effectMode === 'override' && setPricePerCallStr !== '' ? Number(setPricePerCallStr) : undefined,
-      set_img_in_tok_per_m: effectMode === 'override' && setImgInStr !== '' ? Number(setImgInStr) : undefined,
-      set_img_out_tok_per_m: effectMode === 'override' && setImgOutStr !== '' ? Number(setImgOutStr) : undefined,
-      set_price_per_image: effectMode === 'override' && setPricePerImageStr !== '' ? Number(setPricePerImageStr) : undefined,
-    }
-    setLocalRows(prev => {
-      let next: PriceVariantUpsert[]
-      if (editingSeq != null) next = prev.map(r => (r.seq === editingSeq ? upsert : r))
-      else next = [...prev, upsert]
-      return next.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
-    })
-    resetEditor()
-  }
-
-  const collapseCond = () => {
-    setServiceTier('')
-    setCtxMinStr('')
-    setCtxMaxStr('')
-    setTimeStart('')
-    setTimeEnd('')
-    setDowBools(Array(7).fill(false))
-    setCondOpen(false)
-  }
-
-  const handleEditRow = (idx: number) => {
-    const r = sortedLocal[idx]
-    setEditingSeq(r.seq ?? null)
-    setSeqStr(String(r.seq ?? ''))
-    setServiceTier(r.service_tier ?? '')
-    setCtxMinStr(r.ctx_min != null ? String(r.ctx_min) : '')
-    setCtxMaxStr(r.ctx_max != null ? String(r.ctx_max) : '')
-    setTimeStart(r.time_start ?? '')
-    setTimeEnd(r.time_end ?? '')
-    setDowBools(dowMaskToBools(r.dow_mask))
-    const bools = dowMaskToBools(r.dow_mask)
-    const hasCond = (r.service_tier ?? '') !== '' || (r.ctx_min != null ? String(r.ctx_min) : '') !== '' || (r.ctx_max != null ? String(r.ctx_max) : '') !== '' || (r.time_start ?? '') !== '' || (r.time_end ?? '') !== '' || bools.some(Boolean)
-    setCondOpen(hasCond)
-    if (r.multiplier != null) {
-      setEffectMode('multiplier')
-      setMultiplierStr(String(r.multiplier))
-      setSetInputStr('')
-      setSetOutputStr('')
-      setSetCacheReadStr('')
-      setSetCacheWriteStr('')
-      setSetPricePerCallStr('')
-      setSetImgInStr('')
-      setSetImgOutStr('')
-      setSetPricePerImageStr('')
-    } else {
-      setEffectMode('override')
-      setMultiplierStr('')
-      setSetInputStr(r.set_input_per_m != null ? String(r.set_input_per_m) : '')
-      setSetOutputStr(r.set_output_per_m != null ? String(r.set_output_per_m) : '')
-      setSetCacheReadStr(r.set_cache_read_per_m != null ? String(r.set_cache_read_per_m) : '')
-      setSetCacheWriteStr(r.set_cache_creation_per_m != null ? String(r.set_cache_creation_per_m) : '')
-      setSetPricePerCallStr(r.set_price_per_call != null ? String(r.set_price_per_call) : '')
-      setSetImgInStr(r.set_img_in_tok_per_m != null ? String(r.set_img_in_tok_per_m) : '')
-      setSetImgOutStr(r.set_img_out_tok_per_m != null ? String(r.set_img_out_tok_per_m) : '')
-      setSetPricePerImageStr(r.set_price_per_image != null ? String(r.set_price_per_image) : '')
-    }
-    setRowErr(null)
-  }
-
-  const handleRemoveRow = (seqVal: number) => {
-    setLocalRows(prev => prev.filter(r => r.seq !== seqVal))
-    if (editingSeq === seqVal) resetEditor()
-  }
-
-  const putMut = useMutation({
-    mutationFn: () => api.putPriceVariants(model!, { variants: localRows }),
-    onSuccess: () => {
-      toast.add({ title: t('pricing.variants.saved'), type: 'success' })
-      qc.invalidateQueries({ queryKey: ['price-variants', model] })
-      qc.invalidateQueries({ queryKey: ['prices'] })
-      onOpenChange(false)
-    },
-    onError: (e: Error) => toast.add({ title: e.message, type: 'error' }),
-  })
-  const delMut = useMutation({
-    mutationFn: () => api.deletePriceVariants(model!),
-    onSuccess: () => {
-      toast.add({ title: t('pricing.variants.cleared'), type: 'success' })
-      qc.invalidateQueries({ queryKey: ['price-variants', model] })
-      qc.invalidateQueries({ queryKey: ['prices'] })
-      setLocalRows([])
-      setClearConfirm(false)
-      onOpenChange(false)
-    },
-    onError: (e: Error) => toast.add({ title: e.message, type: 'error' }),
-  })
-
-  const errMsg = (e: unknown): string | null => {
-    if (e instanceof ApiUnauthorized) return null
-    if (e instanceof Error) return e.message
-    return null
-  }
-
-  // 实时预览最终价（倍率态）
-  const previewMultVal = Number(multiplierStr)
-  const previewMultValid = multiplierStr !== '' && Number.isFinite(previewMultVal) && previewMultVal >= 0 && previewMultVal <= 10
-  const previewInput = previewMultValid && inputPerM != null ? (inputPerM * previewMultVal) : null
-  const previewOutput = previewMultValid && outputPerM != null ? (outputPerM * previewMultVal) : null
-
-  const variantsTitle = model ? t('pricing.variants.title', { model }) : t('pricing.variants.title', { model: '' })
-
-  return (
-    <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="sm:max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
-          <DialogHeader className="min-w-0 pr-8">
-            <DialogTitle className="truncate leading-normal" title={variantsTitle}>{variantsTitle}</DialogTitle>
-            <DialogDescription>{t('pricing.variants.dialogDesc')}</DialogDescription>
-          </DialogHeader>
-          <ScrollArea className="flex-1 min-h-0">
-
-          {source === 'litellm' && (
-            <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-300">
-              {t('pricing.variants.litellmWarn')}
-            </div>
-          )}
-
-          {/* list section */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-medium">{t('pricing.variants.hint')}</span>
-              <span className="text-xs text-muted-foreground">{t('pricing.variants.countLabel', { count: sortedLocal.length })}</span>
-            </div>
-            {isLoading ? (
-              <div className="space-y-2">
-                {Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-10" />)}
-              </div>
-            ) : isError ? (
-              <p className="text-sm text-destructive">{t('pricing.variants.loadFailed', { message: errMsg(error) ?? '' })}</p>
-            ) : sortedLocal.length === 0 ? (
-              <p className="text-sm text-muted-foreground py-2">{t('pricing.variants.empty')}</p>
-            ) : (
-              <Table containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>{t('pricing.variants.tableSeq')}</TableHead>
-                    <TableHead>{t('pricing.variants.tableCond')}</TableHead>
-                    <TableHead>{t('pricing.variants.tableEffect')}</TableHead>
-                    <TableHead className="text-right">{t('pricing.variants.tableActions')}</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody className="[&_td]:py-2">
-                  {sortedLocal.map(r => (
-                    <TableRow key={r.seq}>
-                      <TableCell className="font-mono text-sm">{r.seq}</TableCell>
-                      <TableCell className="text-xs max-w-64 truncate" title={condSummary(t, r)}>{condSummary(t, r)}</TableCell>
-                      <TableCell className="text-xs">{effectSummary(r)}</TableCell>
-                      <TableCell className="text-right">
-                        <div className="flex justify-end gap-1">
-                          <Button variant="ghost" size="icon-sm" title={t('pricing.variants.editAction')} onClick={() => handleEditRow(sortedLocal.indexOf(r))}><Pencil className="size-3.5" /></Button>
-                          <Button variant="ghost" size="icon-sm" className="text-destructive" title={t('pricing.variants.remove')} onClick={() => handleRemoveRow(r.seq!)}><Trash2 className="size-3.5" /></Button>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            )}
-            <p className="text-xs text-muted-foreground">{t('pricing.variants.hint')}</p>
-          </div>
-
-          {/* row editor */}
-          <div className="space-y-3 rounded-lg border p-3">
-            <p className="text-sm font-medium">{editingSeq != null ? t('pricing.variants.edit') : t('pricing.variants.add')}</p>
-            <div className="space-y-1.5">
-              <Label htmlFor="var-seq">{t('pricing.variants.seqLabel')} <span className="text-destructive">*</span></Label>
-              <Input id="var-seq" type="number" min={1} step={1} value={seqStr} onChange={e => { setSeqStr(e.target.value); setRowErr(null) }} placeholder="1" />
-            </div>
-
-            {/* 效果区 radio 二选一 */}
-            <div className="space-y-2">
-              <Label>{t('pricing.variants.effectModeLabel')}</Label>
-              <div className="flex gap-4">
-                <label className="flex items-center gap-2 text-sm cursor-pointer">
-                  <input type="radio" name="var-effect" checked={effectMode === 'multiplier'} onChange={() => setEffectMode('multiplier')} className="size-4" />
-                  {t('pricing.variants.effectMultiplier')}
-                </label>
-                <label className="flex items-center gap-2 text-sm cursor-pointer">
-                  <input type="radio" name="var-effect" checked={effectMode === 'override'} onChange={() => setEffectMode('override')} className="size-4" />
-                  {t('pricing.variants.effectOverride')}
-                </label>
-              </div>
-              {effectMode === 'multiplier' ? (
-                <div className="space-y-1.5">
-                  <Label htmlFor="var-multiplier">{t('pricing.variants.multiplierLabel')}</Label>
-                  <Input id="var-multiplier" type="number" min={0} max={10} step="any" value={multiplierStr} onChange={e => { setMultiplierStr(e.target.value); setRowErr(null) }} placeholder="1.5" />
-                  {(previewInput != null || previewOutput != null) && previewMultValid && (
-                    <p className="text-xs text-muted-foreground">
-                      {previewInput != null && t('pricing.variants.finalInput', { value: previewInput.toFixed(4) })}
-                      {previewInput != null && previewOutput != null && ' · '}
-                      {previewOutput != null && t('pricing.variants.finalOutput', { value: previewOutput.toFixed(4) })}
-                    </p>
-                  )}
-                </div>
-              ) : mode === 'call' ? (
-                <div className="space-y-1.5">
-                  <Label htmlFor="var-call">{t('pricing.variants.setPricePerCallLabel')}</Label>
-                  <Input id="var-call" type="number" min={0} step="any" value={setPricePerCallStr} onChange={e => { setSetPricePerCallStr(e.target.value); setRowErr(null) }} placeholder="0.01" />
-                </div>
-              ) : mode === 'image' ? (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="var-img-in">{t('pricing.variants.setImgInTokLabel')}</Label>
-                    <Input id="var-img-in" type="number" min={0} step="any" value={setImgInStr} onChange={e => { setSetImgInStr(e.target.value); setRowErr(null) }} placeholder="0.001" />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="var-img-out">{t('pricing.variants.setImgOutTokLabel')}</Label>
-                    <Input id="var-img-out" type="number" min={0} step="any" value={setImgOutStr} onChange={e => { setSetImgOutStr(e.target.value); setRowErr(null) }} placeholder="0.002" />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="var-per-img">{t('pricing.variants.setPricePerImageLabel')}</Label>
-                    <Input id="var-per-img" type="number" min={0} step="any" value={setPricePerImageStr} onChange={e => { setSetPricePerImageStr(e.target.value); setRowErr(null) }} placeholder="0.02" />
-                  </div>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="var-in">{t('pricing.variants.setInputLabel')}</Label>
-                    <Input id="var-in" type="number" min={0} step="any" value={setInputStr} onChange={e => { setSetInputStr(e.target.value); setRowErr(null) }} placeholder="0.001" />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="var-out">{t('pricing.variants.setOutputLabel')}</Label>
-                    <Input id="var-out" type="number" min={0} step="any" value={setOutputStr} onChange={e => { setSetOutputStr(e.target.value); setRowErr(null) }} placeholder="0.002" />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="var-cache-read">{t('pricing.variants.setCacheReadLabel')}</Label>
-                    <Input id="var-cache-read" type="number" min={0} step="any" value={setCacheReadStr} onChange={e => { setSetCacheReadStr(e.target.value); setRowErr(null) }} placeholder="0.0005" />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="var-cache-write">{t('pricing.variants.setCacheWriteLabel')}</Label>
-                    <Input id="var-cache-write" type="number" min={0} step="any" value={setCacheWriteStr} onChange={e => { setSetCacheWriteStr(e.target.value); setRowErr(null) }} placeholder="0.001" />
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* 条件区收缩 */}
-            {!condOpen ? (
-              <div className="flex items-center justify-between rounded-md border border-dashed px-3 py-2">
-                <span className="text-sm text-muted-foreground">{t('pricing.variants.condCollapsed')}</span>
-                <Button variant="ghost" size="sm" onClick={() => setCondOpen(true)}>{t('pricing.variants.condConfigure')}</Button>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <p className="text-xs text-muted-foreground">{t('pricing.variants.condRangeHint')}</p>
-                  <Button variant="ghost" size="sm" onClick={collapseCond}>{t('pricing.variants.condCollapse')}</Button>
-                </div>
-                <div className="space-y-1.5">
-                  <p className="text-xs font-medium text-muted-foreground">{t('pricing.variants.groupTier')}</p>
-                  <div className="grid grid-cols-1 gap-3">
-                    <div className="space-y-1.5">
-                      <Label>{t('pricing.variants.tierLabel')}</Label>
-                      <Select value={serviceTier || '__any'} items={{ __any: t('pricing.variants.tierWildcard'), priority: t('pricing.variants.tierPriority'), flex: t('pricing.variants.tierFlex'), fast: t('pricing.variants.tierFast'), ultrafast: t('pricing.variants.tierUltrafast') }} onValueChange={v => { setServiceTier(v === '__any' ? '' : v); setRowErr(null) }}>
-                        <SelectTrigger><SelectValue placeholder={t('pricing.variants.tierWildcard')} /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="__any" label={t('pricing.variants.tierWildcard')}>{t('pricing.variants.tierWildcard')}</SelectItem>
-                          <SelectItem value="priority" label={t('pricing.variants.tierPriority')}>{t('pricing.variants.tierPriority')}</SelectItem>
-                          <SelectItem value="flex" label={t('pricing.variants.tierFlex')}>{t('pricing.variants.tierFlex')}</SelectItem>
-                          <SelectItem value="fast" label={t('pricing.variants.tierFast')}>{t('pricing.variants.tierFast')}</SelectItem>
-                          <SelectItem value="ultrafast" label={t('pricing.variants.tierUltrafast')}>{t('pricing.variants.tierUltrafast')}</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  </div>
-                </div>
-                <div className="space-y-1.5">
-                  <p className="text-xs font-medium text-muted-foreground">{t('pricing.variants.groupTokenRange')}</p>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="var-ctx-min">{t('pricing.variants.ctxMinLabel')}</Label>
-                      <Input id="var-ctx-min" type="number" min={0} step={1} value={ctxMinStr} onChange={e => { setCtxMinStr(e.target.value); setRowErr(null) }} placeholder="0" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="var-ctx-max">{t('pricing.variants.ctxMaxLabel')}</Label>
-                      <Input id="var-ctx-max" type="number" min={0} step={1} value={ctxMaxStr} onChange={e => { setCtxMaxStr(e.target.value); setRowErr(null) }} placeholder="0" />
-                    </div>
-                  </div>
-                </div>
-                <div className="space-y-1.5">
-                  <p className="text-xs font-medium text-muted-foreground">{t('pricing.variants.groupWindow')}</p>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="var-time-start">{t('pricing.variants.timeStartLabel')}</Label>
-                      <Input id="var-time-start" value={timeStart} onChange={e => { setTimeStart(e.target.value); setRowErr(null) }} placeholder="09:00" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="var-time-end">{t('pricing.variants.timeEndLabel')}</Label>
-                      <Input id="var-time-end" value={timeEnd} onChange={e => { setTimeEnd(e.target.value); setRowErr(null) }} placeholder="18:00" />
-                    </div>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{t('pricing.variants.dowLabel')}</Label>
-                    <div className="flex flex-wrap gap-2">
-                      {DOW_KEYS.map((k, i) => (
-                        <label key={k} className="flex items-center gap-1.5 text-sm">
-                          <Checkbox checked={dowBools[i]} onCheckedChange={v => setDowBools(b => { const n = [...b]; n[i] = !!v; return n })} />
-                          {t(`pricing.variants.${k}`)}
-                        </label>
-                      ))}
-                    </div>
-                </div>
-              </div>
-              </div>
-            )}
-
-            {rowErr && <p className="text-sm text-destructive">{rowErr}</p>}
-            <div className="flex gap-2">
-              <Button variant="outline" onClick={handleSaveRow}>{editingSeq != null ? t('pricing.variants.edit') : t('pricing.variants.add')}</Button>
-              {editingSeq != null && (
-                <Button variant="ghost" onClick={resetEditor}>{t('pricing.variants.cancelEdit')}</Button>
-              )}
-            </div>
-          </div>
-
-          {putMut.isError && errMsg(putMut.error) && <p className="text-sm text-destructive">{errMsg(putMut.error)}</p>}
-          </ScrollArea>
-
-          <DialogFooter className="gap-2">
-            <Button variant="outline" onClick={() => setClearConfirm(true)} disabled={delMut.isPending || putMut.isPending} className="mr-auto">
-              {t('pricing.variants.clear')}
-            </Button>
-            <Button variant="outline" onClick={() => onOpenChange(false)}>{t('common.cancel')}</Button>
-            <Button onClick={() => putMut.mutate()} disabled={putMut.isPending}>
-              {putMut.isPending ? t('pricing.variants.saving') : t('pricing.variants.saveAll')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={clearConfirm} onOpenChange={o => { if (!o && !delMut.isPending) setClearConfirm(false) }}>
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t('pricing.variants.clearTitle')}</DialogTitle>
-            <DialogDescription>{t('pricing.variants.clearConfirm', { model: model ?? '' })}</DialogDescription>
-          </DialogHeader>
-          {delMut.isError && errMsg(delMut.error) && <p className="text-sm text-destructive">{errMsg(delMut.error)}</p>}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setClearConfirm(false)} disabled={delMut.isPending}>{t('common.cancel')}</Button>
-            <Button variant="destructive" onClick={() => delMut.mutate()} disabled={delMut.isPending}>
-              {delMut.isPending ? t('pricing.variants.clearing') : t('pricing.variants.clear')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
-  )
-}
 
 // —— token 表单（4 字段全可选）；call/image 各自对应字段
 interface TokenForm {
@@ -644,172 +98,6 @@ function imageBody(f: ImageForm): PriceEntryUpsert {
 }
 function callBody(f: CallForm): PriceEntryUpsert {
   return { mode: 'call', price_per_call: Number(f.pricePerCall) }
-}
-
-type PricingMode = 'token' | 'image' | 'call'
-
-type PricingListState = {
-  mode: PricingMode
-  page: number
-  pageSize: number
-  model: string
-  source: string
-  provider: string
-  activeSort: string | null
-  order: SortOrder
-  data: { total: number; rows: PriceEntry[] } | undefined
-  rows: PriceEntry[]
-  isLoading: boolean
-  isError: boolean
-  error: unknown
-  hasFilters: boolean
-  setPage: (n: number) => void
-  setPageSize: (n: number) => void
-  setModel: (v: string) => void
-  setSource: (v: string) => void
-  setProvider: (v: string) => void
-  toggleSort: (col: string) => void
-  clearFilters: () => void
-}
-
-function usePricingList(mode: PricingMode): PricingListState {
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(20)
-  const [model, setModel] = useState('')
-  const [source, setSource] = useState('all')
-  const [provider, setProvider] = useState('all')
-  const [activeSort, setActiveSort] = useState<string | null>(null)
-  const [order, setOrder] = useState<SortOrder>('desc')
-  const sort = activeSort ?? 'model'
-  const ord: SortOrder = activeSort ? order : 'asc'
-  const { data, isLoading, isError, error } = useQuery({
-    queryKey: ['prices', { mode, page, page_size: pageSize, source, provider, model, sort, order: ord }],
-    queryFn: () =>
-      api.listPriceEntries({
-        page,
-        page_size: pageSize,
-        mode,
-        source: source === 'all' ? undefined : source,
-        provider: provider === 'all' ? undefined : provider,
-        model: model || undefined,
-        sort,
-        order: ord,
-      }),
-  })
-  const rows = data?.rows ?? []
-  useEffect(() => {
-    if (!isLoading && !isError && rows.length === 0 && page > 1) setPage(1)
-  }, [isLoading, isError, rows.length, page])
-  const setPageSizeWrapped = (s: number) => { setPageSize(s); setPage(1) }
-  const setModelWrapped = (v: string) => { setModel(v); setPage(1) }
-  const setSourceWrapped = (v: string) => { setSource(v); setPage(1) }
-  const setProviderWrapped = (v: string) => { setProvider(v); setPage(1) }
-  const toggleSort = (col: string) => {
-    setPage(1)
-    if (activeSort !== col) { setActiveSort(col); setOrder('desc') }
-    else if (order === 'desc') setOrder('asc')
-    else { setActiveSort(null); setOrder('desc') }
-  }
-  const hasFilters = model !== '' || source !== 'all' || provider !== 'all'
-  const clearFilters = () => { setModel(''); setSource('all'); setProvider('all'); setPage(1) }
-  return {
-    mode,
-    page,
-    pageSize,
-    model,
-    source,
-    provider,
-    activeSort,
-    order,
-    data,
-    rows,
-    isLoading,
-    isError,
-    error,
-    hasFilters,
-    setPage,
-    setPageSize: setPageSizeWrapped,
-    setModel: setModelWrapped,
-    setSource: setSourceWrapped,
-    setProvider: setProviderWrapped,
-    toggleSort,
-    clearFilters,
-  }
-}
-
-type PricingListShellProps = {
-  list: PricingListState
-  header: ReactNode
-  children: ReactNode
-  empty: { filterEmpty: string; emptyTitle: string; emptyDesc: string | null; newLabel: string; onNew: () => void }
-}
-
-function PricingListShell({ list, header, children, empty }: PricingListShellProps) {
-  const { t } = useTranslation()
-  const sourceItems: Record<string, string> = { all: t('pricing.all'), ...Object.fromEntries(SOURCES.map(s => [s, t(`pricing.source.${s}`)])) }
-  const providerItems: Record<string, string> = { all: t('pricing.providerAll'), ...Object.fromEntries(PROVIDERS.map(p => [p, p])) }
-  return (
-    <>
-      <ListToolbar name={list.model} onNameChange={list.setModel} placeholder={t('pricing.searchModel')}>
-        <Select items={sourceItems} value={list.source} onValueChange={list.setSource}>
-          <SelectTrigger size="default" className="w-40" aria-label={t('pricing.all')}>
-            <SelectValue placeholder={t('pricing.all')} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all" label={t('pricing.all')}>{t('pricing.all')}</SelectItem>
-            {SOURCES.map(s => <SelectItem key={s} value={s} label={t(`pricing.source.${s}`)}>{t(`pricing.source.${s}`)}</SelectItem>)}
-          </SelectContent>
-        </Select>
-        <Select items={providerItems} value={list.provider} onValueChange={list.setProvider}>
-          <SelectTrigger size="default" className="w-40" aria-label={t('pricing.providerAll')}>
-            <SelectValue placeholder={t('pricing.providerAll')} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all" label={t('pricing.providerAll')}>{t('pricing.providerAll')}</SelectItem>
-            {PROVIDERS.map(p => <SelectItem key={p} value={p} label={p}>{p}</SelectItem>)}
-          </SelectContent>
-        </Select>
-        {(list.source !== 'all' || list.provider !== 'all') && (
-          <Button variant="ghost" size="lg" onClick={list.clearFilters}><Filter /> {t('list.reset')}</Button>
-        )}
-      </ListToolbar>
-
-      {list.isError ? (
-        <p className="text-sm text-destructive">{t('common.loadFailed', { message: list.error instanceof Error ? list.error.message : String(list.error) })}</p>
-      ) : list.isLoading ? (
-        <div className="space-y-2">
-          {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-12" />)}
-        </div>
-      ) : list.rows.length === 0 ? (
-        <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}>
-          <Card className="flex flex-col items-center gap-2 py-12 text-muted-foreground">
-            <Coins className="size-10" />
-            <p className="font-medium">{list.hasFilters ? empty.filterEmpty : empty.emptyTitle}</p>
-            {!list.hasFilters && empty.emptyDesc ? <p className="text-sm">{empty.emptyDesc}</p> : null}
-            {list.hasFilters ? (
-              <Button className="mt-2" variant="outline" onClick={list.clearFilters}><Filter /> {t('list.reset')}</Button>
-            ) : (
-              <Button className="mt-2" onClick={empty.onNew}><Plus /> {empty.newLabel}</Button>
-            )}
-          </Card>
-        </motion.div>
-      ) : (
-        <>
-          {/* 玻璃与滚动分离（同 logs.tsx:502 规范帧）：ScrollArea 承载外框与横向滚动，
-              Table 容器中性化；纵向滚动仍归 AppShell 主滚动区，故无本地 max-h */}
-          <ScrollArea data-od-id={`table-scroll-pricing-${list.mode}`} className="rounded-[14px] border border-[rgba(19,45,83,0.26)] bg-[color:var(--glass-card-light)] shadow-[inset_0_1px_0_rgba(255,255,255,0.5),0_10px_36px_rgba(19,45,83,0.16)] backdrop-blur-[var(--glass-blur)] dark:bg-[color:var(--glass-card-dark)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.07),0_10px_36px_rgba(2,6,14,0.5)] dark:border-[rgba(148,180,220,0.32)]" showHorizontal>
-            <Table className="min-w-[1400px]" containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
-              <TableHeader>
-                <TableRow>{header}</TableRow>
-              </TableHeader>
-              <TableBody className="[&_td]:py-3">{children}</TableBody>
-            </Table>
-          </ScrollArea>
-          <PagePagination total={list.data?.total ?? 0} pageSize={list.pageSize} page={list.page} onPageChange={list.setPage} onPageSizeChange={list.setPageSize} />
-        </>
-      )}
-    </>
-  )
 }
 
 export default function PricingPage() {
@@ -921,7 +209,14 @@ export default function PricingPage() {
   const delDisabledTitle = (source: PricingSource) => source === 'litellm' ? t('pricing.deleteLitellmHint') : t('pricing.deleteTitle')
 
   // —— Variants dialog (single page-level, mode-agnostic) ——
-  const [variantsTarget, setVariantsTarget] = useState<VariantsTarget | null>(null)
+  const [variantsTarget, setVariantsTarget] = useState<PriceEntry | null>(null)
+
+  // 全局 variants 适配器（抽取后端点细节经注入面进入共享编辑器；pricing 行为不变）。
+  const variantsAdapter = useMemo<PriceVariantEditorAdapter>(() => ({
+    fetch: async () => (await api.listPriceVariants(variantsTarget?.Model ?? '')).rows ?? [],
+    save: async rows => api.putPriceVariants(variantsTarget?.Model ?? '', { variants: rows }),
+    remove: async () => api.deletePriceVariants(variantsTarget?.Model ?? ''),
+  }), [variantsTarget?.Model])
 
   return (
     <div className="space-y-6">
@@ -981,12 +276,12 @@ export default function PricingPage() {
                 <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.OutputPerM)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.CacheReadPerM)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.CacheWritePerM)}</TableCell>
-                <TableCell><SourceBadge source={p.Source} /></TableCell>
+                <TableCell><PriceSourceBadge source={p.Source} /></TableCell>
                 <TableCell className="max-w-32 truncate" title={p.Provider ?? undefined}>{p.Provider || '—'}</TableCell>
                 <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{formatDateTime(p.UpdatedAt)}</TableCell>
                 <TableCell className="text-right">
                   <div className="flex justify-end gap-1">
-                    <Button variant="ghost" size="icon-sm" title={t('pricing.variants.title', { model: p.Model })} data-od-id="pricing-variants" onClick={() => setVariantsTarget({ model: p.Model, source: p.Source, mode: 'token', inputPerM: p.InputPerM, outputPerM: p.OutputPerM })}><Layers /></Button>
+                    <Button variant="ghost" size="icon-sm" title={t('pricing.variants.title', { model: p.Model })} data-od-id="pricing-variants" onClick={() => setVariantsTarget(p)}><Layers /></Button>
                     <Button variant="ghost" size="icon-sm" title={t('common.edit')} onClick={() => openEdit(p)}><Pencil /></Button>
                     <Button
                       variant="ghost"
@@ -1035,12 +330,12 @@ export default function PricingPage() {
                 <TableCell className="text-right tabular-nums">{formatUsd(p.ImgInTokPerM)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatUsd(p.ImgOutTokPerM)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatUsd(p.PricePerImage)}</TableCell>
-                <TableCell><SourceBadge source={p.Source} /></TableCell>
+                <TableCell><PriceSourceBadge source={p.Source} /></TableCell>
                 <TableCell className="max-w-32 truncate" title={p.Provider ?? undefined}>{p.Provider || '—'}</TableCell>
                 <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{formatDateTime(p.UpdatedAt)}</TableCell>
                 <TableCell className="text-right">
                   <div className="flex justify-end gap-1">
-                    <Button variant="ghost" size="icon-sm" title={t('pricing.variants.title', { model: p.Model })} data-od-id="pricing-variants" onClick={() => setVariantsTarget({ model: p.Model, source: p.Source, mode: 'image', inputPerM: p.InputPerM, outputPerM: p.OutputPerM })}><Layers /></Button>
+                    <Button variant="ghost" size="icon-sm" title={t('pricing.variants.title', { model: p.Model })} data-od-id="pricing-variants" onClick={() => setVariantsTarget(p)}><Layers /></Button>
                     <Button variant="ghost" size="icon-sm" title={t('common.edit')} onClick={() => openEdit(p)}><Pencil /></Button>
                     <Button
                       variant="ghost"
@@ -1085,12 +380,12 @@ export default function PricingPage() {
               <TableRow key={p.Model}>
                 <TableCell className="max-w-48 truncate font-mono text-sm" title={p.Model}>{p.Model}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatUsd(p.PricePerCall)}</TableCell>
-                <TableCell><SourceBadge source={p.Source} /></TableCell>
+                <TableCell><PriceSourceBadge source={p.Source} /></TableCell>
                 <TableCell className="max-w-32 truncate" title={p.Provider ?? undefined}>{p.Provider || '—'}</TableCell>
                 <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{formatDateTime(p.UpdatedAt)}</TableCell>
                 <TableCell className="text-right">
                   <div className="flex justify-end gap-1">
-                    <Button variant="ghost" size="icon-sm" title={t('pricing.variants.title', { model: p.Model })} data-od-id="pricing-variants" onClick={() => setVariantsTarget({ model: p.Model, source: p.Source, mode: 'call', inputPerM: p.InputPerM, outputPerM: p.OutputPerM })}><Layers /></Button>
+                    <Button variant="ghost" size="icon-sm" title={t('pricing.variants.title', { model: p.Model })} data-od-id="pricing-variants" onClick={() => setVariantsTarget(p)}><Layers /></Button>
                     <Button variant="ghost" size="icon-sm" title={t('common.edit')} onClick={() => openEdit(p)}><Pencil /></Button>
                     <Button
                       variant="ghost"
@@ -1306,14 +601,15 @@ export default function PricingPage() {
         </DialogContent>
       </Dialog>
 
-      <VariantsDialog
-        model={variantsTarget?.model ?? null}
-        source={variantsTarget?.source ?? 'manual'}
-        mode={variantsTarget?.mode ?? 'token'}
-        inputPerM={variantsTarget?.inputPerM}
-        outputPerM={variantsTarget?.outputPerM}
+      <PriceVariantEditorDialog
         open={!!variantsTarget}
         onOpenChange={o => { if (!o) setVariantsTarget(null) }}
+        title={variantsTarget ? t('pricing.variants.title', { model: variantsTarget.Model }) : ''}
+        model={variantsTarget?.Model ?? null}
+        mode={variantsTarget?.Mode ?? 'token'}
+        source={variantsTarget?.Source}
+        baseEntry={variantsTarget}
+        adapter={variantsAdapter}
       />
     </div>
   )
