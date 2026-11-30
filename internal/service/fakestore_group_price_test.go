@@ -24,7 +24,10 @@ import (
 
 // --- fakeStore：PricingStore 读/组删除清理面 ---
 
-func (f *fakeStore) ListAllGroupPriceOverrides(_ context.Context) ([]*domain.GroupPriceOverride, error) {
+func (f *fakeStore) ListAllGroupPriceOverrides(ctx context.Context) ([]*domain.GroupPriceOverride, error) {
+	// ctx 观测：定价写面 reload 必须用 detached（WithoutCancel+30s）ctx——已取消的
+	// 请求 ctx 下该槽位仍必须是 nil（spec §5.3 r4 reload ctx detach 用例）。
+	f.groupPriceReloadCtxErrs = append(f.groupPriceReloadCtxErrs, ctx.Err())
 	out := make([]*domain.GroupPriceOverride, 0, len(f.groupPriceOverrides))
 	for _, byModel := range f.groupPriceOverrides {
 		for _, ov := range byModel {
@@ -58,6 +61,9 @@ func (f *fakeStore) GetGroupPriceOverride(_ context.Context, groupID int64, mode
 }
 
 func (f *fakeStore) DeleteGroupPriceOverridesByGroup(_ context.Context, groupID int64) error {
+	if f.deleteGroupPriceOverridesByGroupErr != nil {
+		return f.deleteGroupPriceOverridesByGroupErr
+	}
 	delete(f.groupPriceOverrides, groupID)
 	return nil
 }
