@@ -79,6 +79,14 @@ type fakeStoreProbeRules struct {
 	probeAccountConditions    []domain.AccountCondition
 	probeAccountConditionsErr error
 	probeAccountConditionsIDs []int64
+
+	// probeFreshDegraded / probeFreshDegradedErr 是 labels 现算判据
+	// （HasFreshDegradedCondition）的返回与故障注入；probeFreshDegradedIDs 记录
+	// 每次收到的账号（「labels 走的是 fresh 判据而不是状态列表的 degraded 筛选」
+	// 只能在这个替身边界上钉住）。
+	probeFreshDegraded    bool
+	probeFreshDegradedErr error
+	probeFreshDegradedIDs []int64
 }
 
 // ListProbeRules 见 ProbeRuleStore。
@@ -285,4 +293,18 @@ func (f *fakeStore) ListAccountConditions(_ context.Context, accountID int64) ([
 		return nil, f.probeAccountConditionsErr
 	}
 	return f.probeAccountConditions, nil
+}
+
+// HasFreshDegradedCondition 见 ProbeRuleStore。
+//
+// 替身只回一个布尔：fresh 判据（probed_at + 双向 fencing）是**仓储 SQL 的事实**，
+// 由 PG 用例钉住（account_conditions_repo_test.go / probe_rule_conditions_pg_test.go）；
+// 这里要钉的是「服务面问的是哪一问」——labels 必须走本方法，不再借道
+// ListProbeRuleStates 的 degraded 筛选（P7-F1）。
+func (f *fakeStore) HasFreshDegradedCondition(_ context.Context, accountID int64) (bool, error) {
+	f.probeFreshDegradedIDs = append(f.probeFreshDegradedIDs, accountID)
+	if f.probeFreshDegradedErr != nil {
+		return false, f.probeFreshDegradedErr
+	}
+	return f.probeFreshDegraded, nil
 }

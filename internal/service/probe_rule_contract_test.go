@@ -402,16 +402,14 @@ func TestAccountConditionsView(t *testing.T) {
 		},
 	}
 
-	t.Run("items 快照 + labels 现算", func(t *testing.T) {
+	t.Run("items 快照 + labels 现算（同一 fresh 判据）", func(t *testing.T) {
 		fs := newFakeStore()
 		fs.fakeStoreProbeRules = fakeStoreProbeRules{
 			probeAccountConditions: conditions,
-			// labels 现算读的是状态格（DegradedOnly 筛选），与 items 是**不同**
-			// 数据源：这里故意让它有降智行而 items 只有一条 availability 条件。
-			probeRuleStates: []domain.ProbeRuleState{{
-				RuleID: 1, AccountID: 7, Outcome: domain.ProbeOutcomeFail,
-				ConsecutiveAnswerFailures: domain.ProbeDegradedThreshold(),
-			}},
+			// labels 现算走的是 **fresh 判据**（HasFreshDegradedCondition），与 items
+			// 是不同时点的同一份观测：这里故意让 fresh 判据为真而 items 只有一条
+			// availability 条件——「≤1 interval 的时间窗」允许这个差异。
+			probeFreshDegraded: true,
 		}
 		fs.accs[7] = &domain.Account{ID: 7, Name: "acc"}
 
@@ -421,11 +419,12 @@ func TestAccountConditionsView(t *testing.T) {
 		require.Equal(t, conditions, view.Items)
 		require.Equal(t, map[string]string{probeLabelQuality: probeLabelDegraded}, view.Labels)
 
-		// labels 的查询必须按账号 + degraded 筛选（阈值在仓储侧的 SQL 谓词里）。
-		require.Len(t, fs.probeRuleStateQueries, 1)
-		require.Equal(t, int64(7), fs.probeRuleStateQueries[0].AccountID)
-		require.True(t, fs.probeRuleStateQueries[0].DegradedOnly)
-		require.Equal(t, 1, fs.probeRuleStateQueries[0].Limit)
+		// labels 必须问**fresh 判据**（probed_at + 双向 fencing 在仓储 SQL 里），
+		// 不得借道状态列表的 degraded 筛选——那条只有 outcome/计数，规则停用或
+		// 0008 遗留格（probed_at IS NULL）会让 labels 与 items 永久错位（P7-F1）。
+		require.Equal(t, []int64{7}, fs.probeFreshDegradedIDs)
+		require.Empty(t, fs.probeRuleStateQueries,
+			"labels 不得再读状态列表（degraded 筛选没有 fresh 判据）")
 	})
 
 	t.Run("无观测 ⇒ 空 items + 空 labels（不是 null）", func(t *testing.T) {
@@ -438,6 +437,25 @@ func TestAccountConditionsView(t *testing.T) {
 		require.Empty(t, view.Labels)
 	})
 
+	t.Run("fresh 判据说没有降智 ⇒ 无 label（即使状态列表里还有旧 fail 格）", func(t *testing.T) {
+		fs := newFakeStore()
+		fs.fakeStoreProbeRules = fakeStoreProbeRules{
+			probeAccountConditions: conditions,
+			// 旧判据会在这里报 degraded；fresh 判据（规则停用/遗留格 ⇒ 非 fresh）说没有。
+			probeRuleStates: []domain.ProbeRuleState{{
+				RuleID: 1, AccountID: 7, Outcome: domain.ProbeOutcomeFail,
+				ConsecutiveAnswerFailures: domain.ProbeDegradedThreshold(),
+			}},
+			probeFreshDegraded: false,
+		}
+		fs.accs[7] = &domain.Account{ID: 7, Name: "acc"}
+		svc := newProbeRuleFakeSvc(fs)
+		view, err := svc.GetAccountConditions(context.Background(), 7)
+		require.NoError(t, err)
+		require.Empty(t, view.Labels, "labels 只认 fresh 行；旧 fail 格不得再挂 degraded")
+		require.Empty(t, fs.probeRuleStateQueries, "读面不再查询状态列表")
+	})
+
 	t.Run("越域/缺失 ⇒ 404（走账号读面）", func(t *testing.T) {
 		fs := newFakeStore()
 		fs.fakeStoreProbeRules = fakeStoreProbeRules{probeAccountConditions: conditions}
@@ -445,6 +463,7 @@ func TestAccountConditionsView(t *testing.T) {
 		_, err := svc.GetAccountConditions(context.Background(), 7)
 		require.ErrorIs(t, err, ErrNotFound, "账号读面先做作用域判断 ⇒ 越域 404（不是 200 []）")
 		require.Empty(t, fs.probeAccountConditionsIDs, "404 之后不得再读条件行")
+		require.Empty(t, fs.probeFreshDegradedIDs, "404 之后不得再算 labels")
 	})
 
 	t.Run("条件读面 DB 故障 ⇒ 500（不伪装成无条件）", func(t *testing.T) {
@@ -457,6 +476,19 @@ func TestAccountConditionsView(t *testing.T) {
 		_, err := svc.GetAccountConditions(context.Background(), 9)
 		require.Error(t, err)
 		require.NotErrorIs(t, err, ErrNotFound, "读不出来不是「没有条件」")
+	})
+
+	t.Run("labels 现算读不出来 ⇒ 500（不是空标签）", func(t *testing.T) {
+		fs := newFakeStore()
+		fs.fakeStoreProbeRules = fakeStoreProbeRules{
+			probeAccountConditions: conditions,
+			probeFreshDegradedErr:  errors.New("db down"),
+		}
+		fs.accs[7] = &domain.Account{ID: 7, Name: "acc"}
+		svc := newProbeRuleFakeSvc(fs)
+		_, err := svc.GetAccountConditions(context.Background(), 7)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrNotFound, "labels 读不出来不是「没有降智」")
 	})
 }
 

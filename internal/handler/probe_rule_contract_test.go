@@ -192,11 +192,9 @@ func TestGetAccountsIdConditions(t *testing.T) {
 			Status: domain.ProbeConditionStatusFalse, Reason: domain.ProbeErrorUpstreamAuth,
 			ObservedAt: observed, LastTransitionAt: observed.Add(-time.Hour), ObservedGeneration: 4,
 		}}
-		// labels 现算：一条降智状态格 ⇒ probe.quality=degraded。
-		store.probeRuleStates = []domain.ProbeRuleState{{
-			RuleID: 1, AccountID: accID, Outcome: domain.ProbeOutcomeFail,
-			ConsecutiveAnswerFailures: domain.ProbeDegradedThreshold(),
-		}}
+		// labels 现算：fresh 判据为真 ⇒ probe.quality=degraded。fresh（probed_at 非空 +
+		// 双向 fencing）是仓储 SQL 的事实，这里只验布尔被搬成标签。
+		store.probeFreshDegraded = true
 		store.mu.Unlock()
 
 		rec := httptest.NewRecorder()

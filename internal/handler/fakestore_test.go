@@ -49,10 +49,15 @@ type fakeStore struct {
 	probeAccountConditions    []domain.AccountCondition
 	probeAccountConditionsErr error
 	probeAccountConditionsIDs []int64
-	tpls                      map[int64]*domain.Template
-	accs                      map[int64]*domain.Account
-	groups                    map[int64]*domain.Group
-	accGroups                 map[int64][]int64 // accountID → groupIDs（账号侧绑定，Set/GetAccountGroups）
+	// probeFreshDegraded 是 labels 现算判据（HasFreshDegradedCondition）的返回：
+	// fresh 判据本身是仓储 SQL 的事实，handler 面只验它被搬成 probe.quality=degraded。
+	probeFreshDegraded    bool
+	probeFreshDegradedErr error
+	probeFreshDegradedIDs []int64
+	tpls                  map[int64]*domain.Template
+	accs                  map[int64]*domain.Account
+	groups                map[int64]*domain.Group
+	accGroups             map[int64][]int64 // accountID → groupIDs（账号侧绑定，Set/GetAccountGroups）
 	// proxies 出口代理条目（spec-proxy-pool M1b）：软删只置 deletedAt，读面过滤。
 	proxies map[int64]*fakeProxyRow
 	// proxyCreateErr/proxyUpdateErr 注入代理写面的仓储错误：owner 内唯一索引冲突的

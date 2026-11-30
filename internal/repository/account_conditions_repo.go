@@ -44,7 +44,8 @@ type AccountConditionsRepo struct {
 	pool   *pgxpool.Pool
 }
 
-// probeConditionsFreshSQL 是「fresh 观测」的**唯一**判据，被 UPSERT 与 DELETE 共用。
+// probeConditionsFreshSQL 是「fresh 观测」的**唯一**判据，被 UPSERT、DELETE 与
+// labels 的存在性判定（HasFreshDegradedCondition）三处共用。
 //
 // fresh = 满足三件事的已提交状态行：
 //  1. 属于本批账号（$1）；
@@ -53,14 +54,32 @@ type AccountConditionsRepo struct {
 //     账号当前 revision。规则被编辑（revision+1）后旧行自动掉出观测集合 ⇒ 由事件
 //     驱动的重算把条件改写成剩余观测的结果（§5.3 语义）。
 //
-// ⚠ 两条语句共用它（DELETE 也用它判「本批账号是否还有任何 fresh 行」），否则
-// 「UPSERT 认为新鲜、DELETE 认为不新鲜」会让条件行在两次刷新之间反复生灭。
+// ⚠ 三处共用它，且共用是**语义要求**不是复用洁癖：
+//   - DELETE 也用它判「本批账号是否还有任何 fresh 行」，否则「UPSERT 认为新鲜、
+//     DELETE 认为不新鲜」会让条件行在两次刷新之间反复生灭；
+//   - labels（`probe.quality=degraded`，§4.3）必须与 items **同源**，否则规则停用
+//     （revision+1）后投影删行、labels 仍读旧格 ⇒ 永久错位（P7-F1）。
+//
+// 投影里的 `outcome`/`consecutive_answer_failures` 两列是 labels 判据的输入（§4.3），
+// **不是**第二条新鲜度判据——新鲜度仍然只有上面三条。
 const probeConditionsFreshSQL = `SELECT s.account_id, s.rule_id, r.kind, s.availability_status, s.assertion_status,
-       s.error_class, s.preview_truncated, s.probed_at, a.identity_revision
+       s.error_class, s.preview_truncated, s.probed_at, a.identity_revision,
+       s.outcome, s.consecutive_answer_failures
   FROM public.probe_rule_state s
   JOIN public.probe_rules r ON r.id = s.rule_id AND s.rule_revision = r.revision
   JOIN public.accounts a    ON a.id = s.account_id AND s.identity_revision = a.identity_revision
  WHERE s.account_id = ANY($1::bigint[]) AND s.probed_at IS NOT NULL`
+
+// probeConditionsFreshDegradedSQL 是 §4.3 的 label 判据：在 fresh 片段之上**只**叠加
+// 降智谓词（`outcome='fail' AND 连续答错 >= 阈值`）。
+//
+// 参数序：$1=账号 id 数组（fresh 片段）、$2=ProbeOutcomeFail、$3=降智阈值。
+// 阈值与 outcome 取值都由 Go 传入（域的单一来源），SQL 里不写字面量——写一份字面量
+// 就是第二份阈值定义，读面与 `domain.ProbeDegradedThreshold()` 会从此各走各的
+// （与 A24「阈值锚定」同一条纪律）。
+const probeConditionsFreshDegradedSQL = `WITH fresh AS (` + probeConditionsFreshSQL + `)
+SELECT EXISTS (SELECT 1 FROM fresh f
+                WHERE f.outcome = $2::text AND f.consecutive_answer_failures >= $3::integer)`
 
 // probeConditionsUpsertSQL 是一行状态格扇出两行条件的唯一聚合语句（spec §5.3 逐字）。
 //
@@ -191,6 +210,41 @@ func (r *AccountConditionsRepo) ListAccountConditions(ctx context.Context, accou
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// HasFreshDegradedCondition 报告该账号是否存在**fresh 且降智**的状态格，是读面
+// `labels`（`probe.quality=degraded`，§4.3）的现算判据。
+//
+// 判据 = 条件投影用的**同一** fresh 片段（probeConditionsFreshSQL：probed_at 非空 +
+// 双向 fencing）+ `outcome='fail' AND 连续答错 >= 阈值`。同源是硬要求：items 与
+// labels 若各用一套判据，规则停用/编辑（revision+1）后投影删行而 labels 仍读旧格，
+// 差异就不是「≤1 interval 的时间窗」而是**无界**的（P7-F1）。
+//
+// 作用域：本方法只回一个**派生布尔**，不返回任何行数据。越域/缺失由调用方
+// （`service.GetAccountConditions`）先用既有账号读面变成 404；紧邻的
+// ListAccountConditions 另有 owner 谓词兜底。这里不再拼一条 owner 谓词——它挡不住
+// 任何新增路径，却会让 labels 与 items 的可见性判据分叉。
+func (r *AccountConditionsRepo) HasFreshDegradedCondition(ctx context.Context, accountID int64) (bool, error) {
+	rows, err := r.queryRows(ctx, probeConditionsFreshDegradedSQL, []any{
+		[]int64{accountID},
+		domain.ProbeOutcomeFail,
+		domain.ProbeDegradedThreshold(),
+	})
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	var degraded bool
+	if err := rows.Scan(&degraded); err != nil {
+		return false, err
+	}
+	return degraded, rows.Err()
 }
 
 // —— 事务载体：两条语句必须在同一事务里（§5.3「单事务两条语句」） ——
