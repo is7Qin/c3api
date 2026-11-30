@@ -84,10 +84,8 @@ func (s *Service) PriceDisplaysByGroup(groups []PriceDisplayGroup) map[int64]map
 	out := make(map[int64]map[string]PriceDisplay, len(groups))
 	for _, g := range groups {
 		byModel := make(map[string]PriceDisplay, len(g.Models))
-		var overrides map[string]*groupPriceSlot
-		if snap.overrides != nil {
-			overrides = snap.overrides[g.GroupID] // nil map 读：无覆盖组零成本
-		}
+		// nil map 读：无覆盖组零成本（Go 对 nil map 的读合法，不需要额外 guard）。
+		overrides := snap.overrides[g.GroupID]
 		for _, model := range g.Models {
 			if _, dup := byModel[model]; dup {
 				continue // 同组重复模型只算一次
@@ -119,8 +117,9 @@ func (s *Service) PriceDisplaysByGroup(groups []PriceDisplayGroup) map[int64]map
 				}
 				byModel[model] = PriceDisplay{Entry: entry, Variants: variants}
 			case ov != nil && ov.Mode != nil && u != nil:
-				// 自立价（全局基底缺失）：无条件规则 = 完整合成基底；内核同时叠加
-				// 条件规则，但展示只取合成的 Entry（条件规则以 Variants 原样展示）。
+				// 自立价（全局基底缺失）：只用无条件规则合成基底（Rules 仅 [u]，
+				// 内核不接收条件规则），展示 Entry 取合成结果；条件规则以 Variants
+				// 原样透出（不并入 Entry）。
 				rp, ok := domain.ResolveEntryPricesForGroup(nil, nil,
 					&domain.GroupPriceOverride{Mode: ov.Mode, Rules: []*domain.PriceVariant{u}}, "", 0, now)
 				if !ok {
@@ -161,8 +160,8 @@ func projectPriceEntry(base *domain.PriceEntry, rp domain.ResolvedPrices) *domai
 }
 
 // projectSynthetic 自立价合成展示 Entry：全局基底缺失时，展示价就是覆盖的无条件
-// 规则（= 合成基底）字段。Mode 取覆盖 mode；Provider 取解析核结果（内核从合成基底
-// 构造，恒 nil）。仅字段赋值。
+// 规则（= 合成基底）字段。Mode 取覆盖 mode；ID/来源/时间戳/Provider 均为零值
+// （合成基底不对应任何价格行，用户面契约不消费这些字段）。仅字段赋值。
 func projectSynthetic(mode domain.PriceMode, model string, rp domain.ResolvedPrices) *domain.PriceEntry {
 	return &domain.PriceEntry{
 		Model:          model,
@@ -175,6 +174,5 @@ func projectSynthetic(mode domain.PriceMode, model string, rp domain.ResolvedPri
 		ImgInTokPerM:   rp.ImgInTokPerM,
 		ImgOutTokPerM:  rp.ImgOutTokPerM,
 		PricePerImage:  rp.PricePerImage,
-		Provider:       rp.Provider,
 	}
 }
