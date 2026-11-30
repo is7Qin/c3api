@@ -295,6 +295,16 @@ var ownerSites = []ownerSite{
 		id: "usage_repo.ScanUsageAgg/sql", file: "usage_repo.go", method: "ScanUsageAgg",
 		kind: kindRawSQL, witness: "supplier_user_id = $", entry: "ScanUsageAgg", want: wantZeroCount,
 	},
+
+	// --- account_conditions_repo.go：条件投影的按账号读面 ---
+	{
+		// rawSQL：按 account_id 读派生条件行，供应商面用 `JOIN accounts … AND
+		// a.supplier_user_id = $n` 收窄（形态与 ext 的 owner 读同源）。
+		// 越域 ⇒ 空列表（非错误）：条件行是派生数据，账号存在但从未被探过时它天然
+		// 为空——「越域」与「没有条件」在数据面上同形，§6 因此不区分二者。
+		id: "account_conditions_repo.ListAccountConditions/sql", file: "account_conditions_repo.go", method: "ListAccountConditions",
+		kind: kindRawSQL, witness: "supplier_user_id = $", entry: "ListAccountConditions", want: wantEmptyList,
+	},
 }
 
 // --- 行为表模型 ---
@@ -2236,6 +2246,51 @@ func fenceRows() []fenceRow {
 				return fenceOutcome{err: err, present: aggs[f.theirs.ID] != nil, count: len(aggs)}
 			},
 		},
+
+		// ---------- ListAccountConditions：rawSQL ⇒ 越域空列表（非错误） ----------
+		{
+			label: "admin", site: "account_conditions_repo.ListAccountConditions/sql", scope: asAdmin, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				ensureFenceConditions(t, f.theirs.ID)
+				rows, err := f.repos.ListAccountConditions(ctx, f.theirs.ID)
+				return fenceOutcome{err: err, present: len(rows) > 0, count: len(rows)}
+			},
+		},
+		{
+			label: "owner", site: "account_conditions_repo.ListAccountConditions/sql", scope: asOwner, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				ensureFenceConditions(t, f.mine.ID)
+				rows, err := f.repos.ListAccountConditions(ctx, f.mine.ID)
+				return fenceOutcome{err: err, present: len(rows) > 0, count: len(rows)}
+			},
+		},
+		{
+			// 越域：目标账号**确实有条件行**（前提由 ensureFenceConditions 保证），
+			// 但作用域把它整片过滤掉 ⇒ 空列表、不报错（与「从未探过」同形，§6）。
+			label: "foreign", site: "account_conditions_repo.ListAccountConditions/sql", scope: asForeign, want: wantEmptyList,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				ensureFenceConditions(t, f.theirs.ID)
+				rows, err := f.repos.ListAccountConditions(ctx, f.theirs.ID)
+				return fenceOutcome{err: err, count: len(rows)}
+			},
+		},
+	}
+}
+
+// ensureFenceConditions 给某个账号插入两行条件投影（幂等）。
+//
+// 走裸 SQL 而不是 RefreshProbeConditions：这里要造的是「读面站点的目标行存在」这个
+// 前提，不涉及聚合语句本身（聚合的正确性由 account_conditions_repo_test.go 覆盖）。
+func ensureFenceConditions(t *testing.T, accountID int64) {
+	t.Helper()
+	pool := probeRuleFixturePool(t)
+	ctx := context.Background()
+	for _, condType := range []string{domain.ProbeConditionTypeAvailability, domain.ProbeConditionTypeAssertion} {
+		_, err := pool.Exec(ctx, `INSERT INTO public.account_conditions
+			(account_id, type, status, reason, observed_at, last_transition_at, observed_generation)
+			VALUES ($1, $2, 'unknown', '', now(), now(), 1)
+			ON CONFLICT (account_id, type) DO NOTHING`, accountID, condType)
+		require.NoError(t, err)
 	}
 }
 

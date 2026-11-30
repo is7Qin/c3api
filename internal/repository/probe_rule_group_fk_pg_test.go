@@ -4,24 +4,20 @@
 
 package repository_test
 
-// probe_rule_group_fk_pg_test.go 是 **B2 的行为锚点**（spec §1.1）。
+// probe_rule_group_fk_pg_test.go 验 **0007 的外键契约仍然存在**：`probe_rules.group_id`
+// 声明 `REFERENCES public."groups" ("id") ON DELETE SET NULL`，硬删分组后该列被置 NULL。
 //
-// 0007 的 `probe_rules.group_id` 声明了 `REFERENCES public."groups" ("id") ON DELETE SET NULL`。
-// 这条用例证明那不是一句注释：分组被**硬删**后，规则必须退化为「该 owner 名下全部账号」，
-// 而不是留下一个指向已不存在分组的悬空值。
+// 与 probe_rule_group_soft_delete_pg_test.go（软删 ⇒ 选择器命中 0）成对，但**判据完全
+// 不同**：本文件只验外键这一件事。0008 之后代码不再读写 group_id（既有值已回填进
+// targets.groups），所以这里用**裸 SQL 把死列设回去**，再硬删分组看外键是否仍然兑现。
 //
-// 为什么这是行为而不是结构问题（复现「探测永不发生」的现场）：
-// DueAndMissing 的 group 谓词是
+// 为什么还要留着这条：列是「expand-only 保留到后续 *_contract 迁移」的死列，谁都
+// 不会再写它；但如果外键在某个迁移里被顺手删掉，down 链与 adopt 的 catalog 断言之外
+// **没有任何东西**会告诉你——而它仍是「分组被硬删时不要留悬空引用」这条约定的唯一
+// 物理保证（后续 contract 迁移据此才敢删列）。
 //
-//	($N IS NULL OR ($N = 0 AND NOT EXISTS(...)) OR ($N > 0 AND EXISTS(
-//	     SELECT 1 FROM account_groups g WHERE g.account_id = a.id AND g.group_id = $N)))
-//
-// 缺外键时 group_id 保持旧值 ⇒ 走到 `$N > 0` 分支 ⇒ EXISTS 永远为假
-// ⇒ **0 个账号入选，且不报任何错**。规则页面上看着一切正常，探测却再也不会发生。
-// 有外键时 group_id 变 NULL ⇒ 走 `$N IS NULL` 分支 ⇒ 全部账号入选（约定的退化语义）。
-//
-// 注意必须硬删：仓库的业务动词 DeleteGroup 是**软删**（SetDeletedAt），软删不触发
-// 外键，拿它验证 SET NULL 会得到假绿。与 hardDeleteAccount 同一理由（见夹具文件）。
+// ⚠ 必须硬删：仓库的业务动词 DeleteGroup 是**软删**（SetDeletedAt），软删不触发外键，
+// 拿它验证 SET NULL 会得到假绿。与 hardDeleteAccount 同一理由（见夹具文件）。
 
 import (
 	"context"
@@ -60,66 +56,51 @@ func readRuleGroupID(t *testing.T, ruleID int64) *int64 {
 	return got
 }
 
-// TestProbeRuleGroupHardDeleteDegradesToAllAccounts 是 B2 的锚点。
+// setRuleGroupID 用**裸 SQL** 把死列 group_id 设回去（夹具写面：业务代码已不再写它）。
+func setRuleGroupID(t *testing.T, ruleID, groupID int64) {
+	t.Helper()
+	pool := probeRuleFixturePool(t)
+	_, err := pool.Exec(context.Background(),
+		`UPDATE public.probe_rules SET group_id = $2 WHERE id = $1`, ruleID, groupID)
+	require.NoError(t, err)
+}
+
+// TestProbeRuleGroupHardDeleteSetNull 是外键契约的锚点：硬删分组后 group_id 变 NULL。
 //
 // 变异判别力：
 //   - 删掉 0007 里的 probe_rules_group_fk ⇒ 硬删分组时 PG 不报错、group_id 保持旧值
-//     ⇒ readRuleGroupID 返回非 nil ⇒ 红；DueAndMissing 返回 0 行 ⇒ 红。
+//     ⇒ readRuleGroupID 返回非 nil ⇒ 红。
 //   - 把 ON DELETE SET NULL 改成默认 NO ACTION ⇒ 硬删分组本身被外键挡住（23503）
 //     ⇒ hardDeleteGroup 里 require.NoError 直接红。
-func TestProbeRuleGroupHardDeleteDegradesToAllAccounts(t *testing.T) {
+func TestProbeRuleGroupHardDeleteSetNull(t *testing.T) {
 	repos := newPGRepos(t)
 	ctx := context.Background()
 	tpl := seedPGTemplate(t, repos)
 
-	// 三个账号：两个在 g1，一个不在任何分组。
-	// 规则最初限定 g1 ⇒ 只有前两个入选；g1 被硬删后 ⇒ 三个全部入选。
-	inGroupA := seedPGAccount(t, repos, tpl.ID, "in-a")
-	inGroupB := seedPGAccount(t, repos, tpl.ID, "in-b")
-	outside := seedPGAccount(t, repos, tpl.ID, "outside")
+	inGroup := seedPGAccount(t, repos, tpl.ID, "fk-in")
+	g := seedPGGroup(t, repos, "g-fk")
+	require.NoError(t, repos.SetAccountGroups(ctx, inGroup.ID, []int64{g.ID}))
 
-	g := seedPGGroup(t, repos, "g1")
-	require.NoError(t, repos.Accounts.SetAccountGroups(ctx, inGroupA.ID, []int64{g.ID}))
-	require.NoError(t, repos.Accounts.SetAccountGroups(ctx, inGroupB.ID, []int64{g.ID}))
+	// 规则的**选择器**是空的（该 owner 全部账号）：0008 之后业务代码不再写 group_id，
+	// 所以这里只验死列的外键，不把选择器与它混在一起。
+	rule := seedProbeRule(t, repos, "r-fk", domain.ProbeTargets{})
+	require.Nil(t, readRuleGroupID(t, rule.ID), "前提：新规则不再写 group_id（代码停止读写该列）")
 
-	rule := seedProbeRule(t, repos, "r-g", &g.ID)
-	require.NotNil(t, readRuleGroupID(t, rule.ID), "前提：规则确实绑在分组上")
-
-	now := time.Now()
-	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx,
-		rule.ID, rule.Revision, &g.ID, domain.PlatformAccountScope(), now, 256)
-	require.NoError(t, err)
-	require.Len(t, rows, 2, "分组内 2 个账号入选（第三个不在分组）")
+	// 夹具：把死列设回该分组，模拟 0007 时代的存量行（0008 的回填就是从这一列来的）。
+	setRuleGroupID(t, rule.ID, g.ID)
+	require.NotNil(t, readRuleGroupID(t, rule.ID), "前提：死列确实被设成该分组")
 
 	// —— 关键动作：硬删分组 ——
 	hardDeleteGroup(t, g.ID)
 
-	got := readRuleGroupID(t, rule.ID)
-	require.Nil(t, got,
-		"B2：分组硬删后 probe_rules.group_id 必须被置 NULL（ON DELETE SET NULL）。"+
-			"若仍是非 nil，说明 0007 缺 probe_rules_group_fk —— 规则会静默命中零个账号、探测永不发生")
+	require.Nil(t, readRuleGroupID(t, rule.ID),
+		"B2 的外键契约：分组硬删后 probe_rules.group_id 必须被置 NULL（ON DELETE SET NULL）。"+
+			"若仍是非 nil，说明 0007 的 probe_rules_group_fk 被删掉了——悬空引用会静默保留下来")
 
-	// 退化语义：groupID 传 nil（=「全部账号」），三个账号都应入选。
-	rows, err = repos.ProbeRuleStates.DueAndMissing(ctx,
-		rule.ID, rule.Revision, nil, domain.PlatformAccountScope(), now, 256)
+	// 而且它不影响行为面：选择器为空 ⇒ 该 owner 全部账号照旧入选（死列不进任何判据）。
+	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx,
+		rule.ID, rule.Revision, rule.Targets, domain.PlatformAccountScope(), time.Now(), 256)
 	require.NoError(t, err)
-	require.Len(t, rows, 3,
-		"B2 退化：分组没了 ⇒ 规则退化为「该 owner 名下全部账号」（3 个），而不是零个")
-
-	seen := make(map[int64]bool, len(rows))
-	for _, row := range rows {
-		seen[row.AccountID] = true
-	}
-	for _, acc := range []*domain.Account{inGroupA, inGroupB, outside} {
-		require.True(t, seen[acc.ID], "账号 %s 必须在退化后的候选集里", acc.Name)
-	}
-
-	// 反向锚点：如果调用方仍拿着**旧** group_id 去查（模拟「没有外键、值没被置空」
-	// 的那条路径），结果必须是 0 行 —— 这正是缺外键时生产会静默发生的事。
-	// 把它钉住，是为了让「为什么必须置空」在测试里可读，而不是只靠注释。
-	staleRows, err := repos.ProbeRuleStates.DueAndMissing(ctx,
-		rule.ID, rule.Revision, &g.ID, domain.PlatformAccountScope(), now, 256)
-	require.NoError(t, err)
-	require.Empty(t, staleRows,
-		"拿着已删分组的旧 id 查询 ⇒ 0 行（这就是缺外键时的静默失败现场，必须靠 SET NULL 避免）")
+	require.Len(t, rows, 1, "死列不参与选择器：空选择器仍然命中该 owner 的全部账号")
+	require.Equal(t, inGroup.ID, rows[0].AccountID)
 }
