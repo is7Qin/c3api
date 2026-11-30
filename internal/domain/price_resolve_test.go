@@ -21,7 +21,7 @@ func TestResolveEntryPrices_SetPricePerCall(t *testing.T) {
 	entry := &PriceEntry{Model: "search-m", Mode: PriceModeCall, PricePerCall: new(int64(1000))}
 	custom := int64(9999)
 	variants := []*PriceVariant{{Model: "search-m", Seq: 1, SetPricePerCall: &custom}}
-	rp, ok := ResolveEntryPrices(entry, variants, "auto", 0, time.Now())
+	rp, ok := ResolveEntryPrices(entry, variants, nil, "auto", 0, time.Now())
 	require.True(t, ok)
 	require.NotNil(t, rp.PricePerCall)
 	require.Equal(t, custom, *rp.PricePerCall)
@@ -33,7 +33,7 @@ func TestResolveEntryPrices_ImageOverrides(t *testing.T) {
 	imgOut := int64(222)
 	perImg := int64(333)
 	variants := []*PriceVariant{{Model: "img-m", Seq: 1, SetImgInTokPerM: &imgIn, SetImgOutTokPerM: &imgOut, SetPricePerImage: &perImg}}
-	rp, ok := ResolveEntryPrices(entry, variants, "auto", 0, time.Now())
+	rp, ok := ResolveEntryPrices(entry, variants, nil, "auto", 0, time.Now())
 	require.True(t, ok)
 	require.Equal(t, imgIn, *rp.ImgInTokPerM)
 	require.Equal(t, imgOut, *rp.ImgOutTokPerM)
@@ -45,7 +45,7 @@ func TestResolveEntryPrices_CacheOverrides(t *testing.T) {
 	cr := int64(999)
 	cw := int64(888)
 	variants := []*PriceVariant{{Model: "tok-m", Seq: 1, SetCacheReadPerM: &cr, SetCacheCreationPerM: &cw}}
-	rp, ok := ResolveEntryPrices(entry, variants, "auto", 0, time.Now())
+	rp, ok := ResolveEntryPrices(entry, variants, nil, "auto", 0, time.Now())
 	require.True(t, ok)
 	require.Equal(t, cr, *rp.CacheReadPerM)
 	require.Equal(t, cw, *rp.CacheWritePerM)
@@ -75,7 +75,7 @@ func TestResolveEntryPricesUltrafastTier(t *testing.T) {
 	}
 
 	// tier=ultrafast：命中自己的变体（值 = 该变体 set 值，不落 priority/flex/above）
-	rp, ok := ResolveEntryPrices(entry, variants, "ultrafast", 1000, time.Now())
+	rp, ok := ResolveEntryPrices(entry, variants, nil, "ultrafast", 1000, time.Now())
 	require.True(t, ok)
 	require.NotNil(t, rp.VariantSeq)
 	require.Equal(t, 3, *rp.VariantSeq, "ultrafast 变体（seq 3）")
@@ -85,7 +85,7 @@ func TestResolveEntryPricesUltrafastTier(t *testing.T) {
 	require.Equal(t, ultraCreation, *rp.CacheWritePerM)
 
 	// tier=auto 且 promptTokens ≥ above 阈值：命中无条件 above 变体
-	rp, ok = ResolveEntryPrices(entry, variants, "auto", 300000, time.Now())
+	rp, ok = ResolveEntryPrices(entry, variants, nil, "auto", 300000, time.Now())
 	require.True(t, ok)
 	require.NotNil(t, rp.VariantSeq)
 	require.Equal(t, 4, *rp.VariantSeq, "auto 不命中任何 tier 变体，落 above")
@@ -100,26 +100,26 @@ func TestResolveEntryPrices_MultBPClamp(t *testing.T) {
 	large := int64(1_000_000_000)
 	entry2 := &PriceEntry{Model: "m2", Mode: PriceModeToken, InputPerM: new(large), OutputPerM: new(large)}
 	variants := []*PriceVariant{{Model: "m2", Seq: 1, MultBP: new(100000)}}
-	rp, ok := ResolveEntryPrices(entry2, variants, "auto", 0, time.Now())
+	rp, ok := ResolveEntryPrices(entry2, variants, nil, "auto", 0, time.Now())
 	require.True(t, ok)
 	require.NotNil(t, rp.InputPerM)
 	require.GreaterOrEqual(t, *rp.InputPerM, int64(0))
 	// mult negative should be clamped to 0 => price 0, not negative
 	variantsNeg := []*PriceVariant{{Model: "m", Seq: 1, MultBP: new(-5000)}}
-	rp, ok = ResolveEntryPrices(entry, variantsNeg, "auto", 0, time.Now())
+	rp, ok = ResolveEntryPrices(entry, variantsNeg, nil, "auto", 0, time.Now())
 	require.True(t, ok)
 	require.NotNil(t, rp.InputPerM)
 	require.Equal(t, int64(0), *rp.InputPerM)
 	// mult >100000 should be clamped to 100000
 	variantsHuge := []*PriceVariant{{Model: "m", Seq: 1, MultBP: new(999999)}}
-	rp, ok = ResolveEntryPrices(entry, variantsHuge, "auto", 0, time.Now())
+	rp, ok = ResolveEntryPrices(entry, variantsHuge, nil, "auto", 0, time.Now())
 	require.True(t, ok)
 	require.NotNil(t, rp.InputPerM)
 	// 100000 means ×10: 1_000_000 *10 =10_000_000
 	require.Equal(t, int64(10000000), *rp.InputPerM)
 	// mult 5000 means ×0.5 (with round): 1_000_000*5000/10000=500000
 	variantsHalf := []*PriceVariant{{Model: "m", Seq: 1, MultBP: new(5000)}}
-	rp, ok = ResolveEntryPrices(entry, variantsHalf, "auto", 0, time.Now())
+	rp, ok = ResolveEntryPrices(entry, variantsHalf, nil, "auto", 0, time.Now())
 	require.True(t, ok)
 	require.Equal(t, int64(500000), *rp.InputPerM)
 }

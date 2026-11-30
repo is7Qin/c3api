@@ -152,12 +152,12 @@ func (f *fakeFunctionPriceLookup) ResolvePrices(model string, promptTokens int64
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if e, ok := f.entries[model]; ok {
-		return domain.ResolveEntryPrices(e, f.variants[model], tier, promptTokens, at)
+		return domain.ResolveEntryPrices(e, f.variants[model], nil, tier, promptTokens, at)
 	}
 	if model == domain.CodexSearchModel {
 		v := domain.DefaultCodexSearchPricePerCall
 		e := &domain.PriceEntry{Model: model, Mode: domain.PriceModeCall, PricePerCall: &v, Source: domain.PricingSourceManual}
-		return domain.ResolveEntryPrices(e, nil, tier, promptTokens, at)
+		return domain.ResolveEntryPrices(e, nil, nil, tier, promptTokens, at)
 	}
 	return domain.ResolvedPrices{}, false
 }
