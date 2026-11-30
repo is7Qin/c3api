@@ -106,3 +106,35 @@ func BenchmarkResolvePrices(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkResolvePricesMissPath 把上面混合基准的「基底路径」单独量出来：这是绝大多数
+// 模型的形态（无变体命中），也是「特性未使用 ⇒ 热路径零变化」的主判据——P1 抽出
+// 默认/首中/效果三个 helper 并加 override 参数后，这条路径只允许多一次 nil 判断。
+func BenchmarkResolvePricesMissPath(b *testing.B) {
+	svc := newPricingBenchSvc(b)
+	at := benchmarkResolvePricesAt()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := svc.ResolvePrices("bench-base", 0, "auto", at); !ok {
+			b.Fatal("bench-base: unexpected no-price")
+		}
+	}
+}
+
+// BenchmarkResolvePricesVariantHit 是「全局变体首中」路径：P1 之后效果应用走抽出的
+// applyEffect（8 分量 mult/set 体量超出 Go 内联预算，必然是一次真实调用），本基准
+// 用于把该结构性成本与 miss 路径分开归因（报告里附 benchstat 对照）。
+func BenchmarkResolvePricesVariantHit(b *testing.B) {
+	svc := newPricingBenchSvc(b)
+	at := benchmarkResolvePricesAt()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := svc.ResolvePrices("bench-variant", 0, "auto", at); !ok {
+			b.Fatal("bench-variant: unexpected no-price")
+		}
+	}
+}
