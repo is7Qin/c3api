@@ -126,6 +126,13 @@ func Head() (version int64, phase string) {
 //     checksum 漂移或直接跳过，probe_rules 表就永不创建。所以本支让位到 0007：
 //     本二进制依赖 probe_rules 表 ⇒ 要求 head ≥ 7（不是 ≥ 6，6 在合并后的历史里
 //     是 tier-force，建不出这两张表）。
+//   - 8 = `0008_probe_observer`（probe_rules 的 targets/format/kind/latency_budget_ms、
+//     probe_rule_state 的七个观测事实列、account_conditions 表）。判据同上，且比
+//     0007 更强：这三处都是**请求路径 + worker 每 tick** 真的读写，不是可选面。
+//     raw SQL 面没有 ent 自动迁移兜底（ent 看不到这些表/列），所以水位是唯一保证：
+//     head=7 的库上跑新二进制必然 42703（探测规则列表/保存）与 42P01（条件投影），
+//     那是启动期就该拦住的事。旧二进制跑 head=8 的库仍然可用（新列/新表它不读），
+//     这正是 expand-only 的意义——水位只拦「新代码 + 旧库」这一个方向。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -134,7 +141,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 7
+const RequiredVersion int64 = 8
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -147,7 +154,8 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0004" 是 0004 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004）；
 //   - "0005" 是 0005 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004 + 0005）；
 //   - "0006" 是 0006 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004 + 0005 + 0006）；
-//   - "0007" 是当前 head 的完整 shape（0001 … 0007）。
+//   - "0007" 是 0007 跑完时的历史冻结 shape（0001 … + 0007）；
+//   - "0008" 是当前 head 的完整 shape（0001 … 0008）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
