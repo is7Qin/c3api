@@ -90,7 +90,7 @@ var workerOrder = []workerSlot{
 	{name: "qualitySync"},
 	// probeRules 是探测规则巡检（spec-probe-rules §3.8）。放在 quality 之后、
 	// 与其它"周期扫表"类 worker 同段：它每 tick 读一次启用的规则并逐条加锁跑批。
-	// 它**不可缺席**——规则表与状态表是 0006 建的，RequiredVersion 也已抬到 6，
+	// 它**不可缺席**——规则表与状态表是 0007 建的，RequiredVersion 也已抬到 7，
 	// 缺席只会是漏装配（assembleWorkers 会 panic，正是我们要的）。
 	{name: "probeRules"},
 	{name: "supplierViewLoader", skipWhen: func(c *config.Config) bool { return !c.Supplier.Enabled }},

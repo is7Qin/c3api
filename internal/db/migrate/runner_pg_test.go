@@ -101,7 +101,24 @@ func appliedVersions(t *testing.T, db *sql.DB) []int64 {
 	return out
 }
 
-// headSnapshotTag 是「当前全部迁移跑完」的指纹 tag（当前 = 0004）。
+// appliedMigrations 返回嵌入的迁移集里**除 0001 之外**有多少条。
+//
+// 它是「跑完后账本应当有几行」的判据：版本号段必须是连续的，不能写 int(head)——
+// head 只是最高版本，0006 让位给 main 的 0006_group_service_tier_force 之后版本
+// 号里有个空号，head=7 的库只有 6 条迁移。
+func appliedMigrationCount(t *testing.T, head int64) int {
+	t.Helper()
+	all, err := loadMigrations(migrationFS)
+	require.NoError(t, err)
+	count := 0
+	for _, m := range all {
+		require.LessOrEqual(t, m.Version, head, "嵌入的迁移不得高于 Head()")
+		count++
+	}
+	return count
+}
+
+// headSnapshotTag 是「当前全部迁移跑完」的指纹 tag（当前 = 0007）。
 // 0001 快照仍然存在，但它是**老库收养基线**：只描述 0001 建出来的形状，
 // 新迁移会在它之上追加对象，所以空库 Up 必须与 head 快照比。
 func headSnapshotTag(t *testing.T) string {
@@ -120,7 +137,7 @@ func TestUpMatchesHeadSnapshot(t *testing.T) {
 	require.Equal(t, int64(0), res.From)
 	head, _ := Head()
 	require.Equal(t, head, res.To)
-	require.Len(t, res.Applied, int(head))
+	require.Len(t, res.Applied, appliedMigrationCount(t, head))
 	require.Equal(t, OriginExecuted, res.Applied[0].Origin)
 	require.GreaterOrEqual(t, res.Applied[0].ExecutionMS, 0)
 
@@ -145,7 +162,7 @@ func TestUpMatchesHeadSnapshot(t *testing.T) {
 
 	ledger, err := Status(ctx, db)
 	require.NoError(t, err)
-	require.Len(t, ledger.Applied, int(head))
+	require.Len(t, ledger.Applied, appliedMigrationCount(t, head))
 	require.Empty(t, ledger.Pending)
 	require.Empty(t, ledger.Mismatches)
 
@@ -174,18 +191,18 @@ func TestHeadSnapshotMatchesUpToHead(t *testing.T) {
 	res, err := Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	head, _ := Head()
-	require.Equal(t, int64(6), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(7), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 	require.Equal(t, head, res.To)
 
 	got, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	// 快照 tag 必须跟着 head 走（0006 之后是 "0006"）：它比对的是「空库跑到 head
-	// 的真实 catalog」与「提交里的 head 快照」，tag 写旧了就是拿旧快照比新库。
-	want, err := Snapshot("0006")
+	// 快照 tag 必须跟着 head 走（0007_probe_rules 让位之后 head 是 "0007"）：它比对的
+	// 是「空库跑到 head 的真实 catalog」与「提交里的 head 快照」，tag 写旧了就是拿旧快照比新库。
+	want, err := Snapshot("0007")
 	require.NoError(t, err)
-	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0006 快照的超集")
-	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0006 快照（重跑快照生成）")
-	require.Equal(t, want.Static, got.Static, "0006 快照必须与空库跑到 head 的 Static 逐字节相等")
+	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0007 快照的超集")
+	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0007 快照（重跑快照生成）")
+	require.Equal(t, want.Static, got.Static, "0007 快照必须与空库跑到 head 的 Static 逐字节相等")
 }
 
 // T4：I3（expand-only）。同一条测试迁移写成 ADD COLUMN 必须通过，写成 DROP COLUMN
@@ -244,14 +261,25 @@ func TestBaselineRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	head, _ := Head()
+	// 版本号不连续：0006 让给了 main 的 0006_group_service_tier_force（本支没合并它，
+	// 所以跳号）。down 是单步的且仍按版本倒序，断言的是「次数 = 已应用条数」。
 	var summaries []string
-	for v := head; v >= 1; v-- {
+	var rollDesc []int64
+	for range appliedMigrationCount(t, head) {
 		down, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 		require.NoError(t, err)
-		require.Len(t, down.Rolled, 1)
-		require.Equal(t, v, down.Rolled[0].Version)
+		require.Len(t, down.Rolled, 1, "down 是单步的")
+		rollDesc = append(rollDesc, down.Rolled[0].Version)
 		summaries = append(summaries, down.SQL[0])
 	}
+	// 版本号倒序（含空号）比逐值递减精确：一次 down 漏滚、跳滚或顺序反了都会红。
+	all, err := loadMigrations(migrationFS)
+	require.NoError(t, err)
+	var wantDesc []int64
+	for i := len(all) - 1; i >= 0; i-- {
+		wantDesc = append(wantDesc, all[i].Version)
+	}
+	require.Equal(t, wantDesc, rollDesc, "回滚顺序必须是全部版本倒序")
 	require.Contains(t, strings.Join(summaries, "\n"), "ROLLBACK DROPS:")
 
 	var leftovers int
@@ -418,9 +446,9 @@ func TestChecksumMismatchOnRealBaselineOneByte(t *testing.T) {
 	require.Contains(t, err.Error(), "immutable")
 	// 拒绝发生在任何写入之前：账本仍是「升到 head 时写下的那几条」，一条不多。
 	// 0001 基线 + 0002 身份组索引 + 0003 attempt_logs + 0004 request_patch +
-	// 0005 accounts.failure_epoch + 0006 probe_rules；写死是
-	// 有意的——这条断言同时钉住「head 的迁移集就是这几条」。
-	require.Equal(t, []int64{1, 2, 3, 4, 5, 6}, appliedVersions(t, db))
+	// 0005 accounts.failure_epoch + 0007 probe_rules（0006 让给 main 的 tier-force）；
+	// 写死是有意的——这条断言同时钉住「head 的迁移集就是这几条」。
+	require.Equal(t, []int64{1, 2, 3, 4, 5, 7}, appliedVersions(t, db))
 }
 
 // T7：Down 默认拒绝（必须显式 AllowDestructive），且拒绝信息里列出会丢什么。
@@ -463,19 +491,19 @@ func TestAdoptedBaselineCannotBeRolledBack(t *testing.T) {
 	head, _ := Head()
 	adopted, err := Adopt(ctx, db, AdoptOptions{Snapshot: headSnapshotTag(t)})
 	require.NoError(t, err)
-	require.Len(t, adopted.Adopted, int(head))
+	require.Len(t, adopted.Adopted, appliedMigrationCount(t, head))
 	require.Equal(t, OriginAdopted, adopted.Adopted[0].Origin)
 
 	status, err := Status(ctx, db)
 	require.NoError(t, err)
-	require.Len(t, status.Applied, int(head))
+	require.Len(t, status.Applied, appliedMigrationCount(t, head))
 	require.Equal(t, OriginAdopted, status.Applied[0].Origin)
 
 	_, err = Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.ErrorIs(t, err, ErrAdoptedBaseline)
 
 	// 账本本身还在（拒绝发生在任何 DDL 之前）。
-	require.Equal(t, int(head), openCount(t, db, catalog.ControlTable))
+	require.Equal(t, appliedMigrationCount(t, head), openCount(t, db, catalog.ControlTable))
 }
 
 // spec §2.8：账本空 + 已有 schema 时 up 必须拒绝并把运维指向 adopt（不自动收养）。
@@ -743,7 +771,7 @@ ALTER TABLE public.settings DROP COLUMN ghost;
 	head, _ := Head()
 	adopted, err := Adopt(ctx, db, AdoptOptions{Snapshot: headSnapshotTag(t)})
 	require.NoError(t, err, "a DB that once dropped a column must still be adoptable")
-	require.Len(t, adopted.Adopted, int(head))
+	require.Len(t, adopted.Adopted, appliedMigrationCount(t, head))
 	require.Empty(t, adopted.Tolerated)
 }
 
@@ -934,7 +962,7 @@ VALUES (2, 'bps', 'same@example.com', 'acct-1', 'at-bps');
 //   - 失败，且原因说清「这是合法并存，不是脏数据」；
 //   - 整体回滚（库仍停在 0002），两行都还在——绝不为了能回滚顺手删行。
 //
-// head 是 0006 之后，down 是单步的：先把 0006、0005、0004 与 0003 依次回滚掉（它们
+// head 是 0007 之后，down 是单步的：先把 0007、0005、0004 与 0003 依次回滚掉（它们
 // 只删自己的表/列，与本用例无关），才轮到 0002 的 down 面对「两行并存」这个合法状态。
 func TestDown0002FailsLoudlyWhenIdentitiesCoexist(t *testing.T) {
 	ctx := context.Background()
@@ -942,8 +970,8 @@ func TestDown0002FailsLoudlyWhenIdentitiesCoexist(t *testing.T) {
 	_, err := Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 
-	// 单步回滚链：0006 → 0005 → 0004 → 0003，每步都只删自己建的东西。
-	for _, want := range []int64{6, 5, 4} {
+	// 单步回滚链：0007 → 0005 → 0004，每步都只删自己建的东西。
+	for _, want := range []int64{7, 5, 4} {
 		rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 		require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 		require.Len(t, rolled.Rolled, 1)
@@ -974,12 +1002,13 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	head, _ := Head()
 	status, err := Status(ctx, db)
 	require.NoError(t, err)
-	// 已回滚掉的是 head 之上的全部版本（0006/0005/0004/0003）——数目从 head 推，
-	// 不写死，否则每加一条迁移都要回来改这一行的减数。
-	rolledAbove0002 := int(head) - 2 // 0001/0002 仍已应用
+	// 已回滚掉的是 0002 之上的全部版本（0007/0005/0004/0003）——数目从迁移集推，
+	// 不写死，也**不能**用 int(head)-2：head 只是最高版本，0006 让位给 main 的
+	// tier-force 之后版本号里有个空号。
+	rolledAbove0002 := appliedMigrationCount(t, head) - 2 // 0001/0002 仍已应用
 	require.Len(t, status.Applied, 2,
-		"失败的 down 必须整体回滚：库停在 0002（0006/0005/0004/0003 已在上面回滚）")
-	require.Len(t, status.Pending, rolledAbove0002, "0006/0005/0004/0003 已回滚 ⇒ 重新待应用")
+		"失败的 down 必须整体回滚：库停在 0002（0007/0005/0004/0003 已在上面回滚）")
+	require.Len(t, status.Pending, rolledAbove0002, "0007/0005/0004/0003 已回滚 ⇒ 重新待应用")
 	require.Equal(t, attemptLogMigrationVersion, status.Pending[0].Version)
 	require.Equal(t, int64(4), status.Pending[1].Version)
 	require.Equal(t, int64(5), status.Pending[2].Version)
@@ -1009,12 +1038,12 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
 	head, _ := Head()
-	require.Equal(t, int64(6), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(7), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 
 	res, err := Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	require.Equal(t, head, res.To)
-	require.Len(t, res.Applied, int(head), "0001..head 每条迁移都真的被应用")
+	require.Len(t, res.Applied, appliedMigrationCount(t, head), "0001..head 每条迁移都真的被应用")
 
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
@@ -1048,7 +1077,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	frozen0003, err := Snapshot("0003")
 	require.NoError(t, err)
 	require.Empty(t, catalog.Missing(frozen0003, atHead), "0003 冻结快照的对象必须全部还在 head 里")
-	// 0003 之后新增的对象 = 0004/0005 各一列 + 0006 的两张表（及其列/索引/约束）。
+	// 0003 之后新增的对象 = 0004/0005 各一列 + 0007 的两张表（及其列/索引/约束）。
 	// 逐条列举而不是写死总数：新增迁移时这里会因为「多了一条没被认领的条目」而红，
 	// 提醒作者显式登记它——那正是这条断言的价值。
 	addedAfter0003 := catalog.Missing(atHead, frozen0003)
@@ -1069,7 +1098,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 			strings.HasPrefix(obj, "sequence|probe_rules_"),
 			strings.HasPrefix(obj, "table|probe_rules|"),
 			strings.HasPrefix(obj, "table|probe_rule_state|"):
-			// 已认领（0006）
+			// 已认领（0007）
 		default:
 			unclaimed = append(unclaimed, obj)
 		}
@@ -1077,7 +1106,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Empty(t, unclaimed, "0003 之后新增的对象必须被某条迁移认领: %v", unclaimed)
 	require.Contains(t, addedAfter0003, claimed[0], "0004 只加 template_exts.request_patch")
 	require.Contains(t, addedAfter0003, claimed[1], "0005 只加 accounts.failure_epoch")
-	// 0006 的正面证据：两张表真实存在且是**普通表**（不入分区父表）。
+	// 0007 的正面证据：两张表真实存在且是**普通表**（不入分区父表）。
 	require.True(t, relationExists(t, db, "probe_rules"))
 	require.True(t, relationExists(t, db, "probe_rule_state"))
 
@@ -1090,14 +1119,14 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.GreaterOrEqual(t, verdict.DBHead, RequiredVersion, "升到 head 后版本门必须放行")
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
 
-	// 反面（1）：先回滚 0006（它只删自己的两张表），再 down 一步回滚 0005，
+	// 反面（1）：先回滚 0007（它只删自己的两张表），再 down 一步回滚 0005，
 	// 0005 的列消失、0004 的列仍在。
 	rolled6, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled6.Rolled, 1, "down 是单步的")
-	require.Equal(t, int64(6), rolled6.Rolled[0].Version, "回滚的是最新版本（0006）")
-	require.False(t, relationExists(t, db, "probe_rules"), "0006 的 down 必须删掉 probe_rules")
-	require.False(t, relationExists(t, db, "probe_rule_state"), "0006 的 down 必须删掉 probe_rule_state")
+	require.Equal(t, int64(7), rolled6.Rolled[0].Version, "回滚的是最新版本（0007）")
+	require.False(t, relationExists(t, db, "probe_rules"), "0007 的 down 必须删掉 probe_rules")
+	require.False(t, relationExists(t, db, "probe_rule_state"), "0007 的 down 必须删掉 probe_rule_state")
 
 	rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)

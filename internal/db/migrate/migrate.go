@@ -109,14 +109,20 @@ func Head() (version int64, phase string) {
 //     一旦触达 template_ext 就 42703。缺它必须 fail-fast 成 ModeReadonly，而不是
 //     运行期 500。注意 0001 冻结：本列不进 baseline（见
 //     repository.PostBaselineColumns），只能靠本迁移补。
-//   - 6 = `0006_probe_rules`（probe_rules / probe_rule_state 两张表）。判据同上：
+//   - 7 = `0007_probe_rules`（probe_rules / probe_rule_state 两张表）。判据同上：
 //     探测规则的 HTTP 面是**常驻路由**（生成的路由表无条件绑定
 //     /probe-rules 与 /probe-rules/{id}/run，handler 已实现并挂在管理面与供应商面），
 //     Repository 构造期也无条件构造 ProbeRules / ProbeRuleStates 两个子仓库。
-//     head=5 的库一旦有人访问探测规则页就 42P01。这是**请求路径**真的读写新表，
+//     head=6 的库一旦有人访问探测规则页就 42P01。这是**请求路径**真的读写新表，
 //     不是「多了一条 expand 迁移」——按上面 3/4/5 的判据必须抬水位。
 //     注意本迁移不建 ent 实体（raw SQL 面），ent 自动迁移看不到这两张表，
 //     所以「二进制需要的表」与「ent 知道的表」在这里第一次分叉：水位是唯一保证。
+//     版本号取 7 而不是 6：main 的 `0006_group_service_tier_force` 先占用了 6。
+//     迁移号全局串行，同一个 version 在 ledger 里只能对应一种 schema 变更——两条
+//     互不相干的变更都叫 0006，已部署库跑过 main 那条之后再跑本支那条会被判
+//     checksum 漂移或直接跳过，probe_rules 表就永不创建。所以本支让位到 0007：
+//     本二进制依赖 probe_rules 表 ⇒ 要求 head ≥ 7（不是 ≥ 6，6 在合并后的历史里
+//     是 tier-force，建不出这两张表）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -125,7 +131,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 6
+const RequiredVersion int64 = 7
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -136,7 +142,8 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0002" 是 0002 跑到 head 的形状（0001 + 身份组索引拆分，用户那条独立迁移）；
 //   - "0003" 是 0003 跑完时的历史冻结 shape（0001 + 0002 + 0003）；
 //   - "0004" 是 0004 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004）；
-//   - "0005" 是当前 head 的完整 shape（0001 + 0002 + 0003 + 0004 + 0005）。
+//   - "0005" 是 0005 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004 + 0005）；
+//   - "0006" 是当前 head 的完整 shape（0001 … 0006）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
