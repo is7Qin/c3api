@@ -60,6 +60,14 @@ import { toast } from '@/components/ui/toast'
 import { browserTimeZone, fmtTokens, formatPercent, formatDateTime, formatRemaining, toRFC3339, truncate } from '@/components/fmt'
 import { StatsWindowNotice } from '@/components/stats-window-notice'
 import { compositeMaxSpanSeconds } from '@/lib/stats-capabilities'
+import {
+  CONDITION_STATUS_LABEL_KEY,
+  CONDITION_TYPE_LABEL_KEY,
+  RELATIVE_AGE_LABEL_KEY,
+  conditionStatusClass,
+  labelEntries,
+  relativeAge,
+} from '@/lib/probe-rule-grid'
 import { cn } from '@/lib/utils'
 import type { components } from '@/lib/api/schema'
 import { CodexImportDialog } from '@/components/codex-import/import-dialog'
@@ -499,6 +507,15 @@ export default function Accounts() {
     queryKey: ['account-stats-tail', usageDetail?.ID, activeKey, tailFrom, tailTo],
     queryFn: () => api.listAccountsUsage([usageDetail!.ID!], { from: tailFrom!, to: tailTo }),
     enabled: !!usageDetail && !!tailFrom,
+  })
+  // 探测条件投影（spec probe-conditions §4.2）：`items` 是 `account_conditions` 的
+  // **批末快照**，`labels` 由 `probe_rule_state` **现算**——两个不同数据源，允许在
+  // ≤1 个探测 interval 内不一致。因此这里只并列展示，不做前端「对账」，也不把
+  // 不一致渲染成错误。供应商面无该端点（spec §11 U7）⇒ 只在管理面作用域请求。
+  const conditionsQ = useQuery({
+    queryKey: ['account-conditions', usageDetail?.ID],
+    queryFn: () => api.getAccountConditions(usageDetail!.ID!),
+    enabled: !!usageDetail && !isSupplierScope,
   })
   // 尾窗补行：末桶被尾窗行原位替代（slice(0,-1)）；tailQ 失败 → 恢复完整 buckets
   //（末桶保留，防当前小时整行空缺）+ 错误行提示（复审 O 级裁决）；加载中/空 → 完整
@@ -1885,6 +1902,59 @@ export default function Accounts() {
           </DialogHeader>
           <ScrollArea className="min-h-0 flex-1 px-6 py-4">
             <div className="space-y-4">
+            {/* —— 探测条件投影（spec probe-conditions §4.2）：两个数据源并列展示 ——
+                `items` = 批末快照（每个 type 至多一行），`labels` = 现算派生标签。
+                两者允许在 ≤1 个 interval 内不一致，所以不在这里做对账/告警；只有
+                「降智」这条 label 用警示色（它是唯一会驱动人工处置的一条）。 */}
+            {!isSupplierScope && (
+              <div className="space-y-2 rounded-lg border p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm font-medium">{t('probeConditions.title')}</p>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {labelEntries(conditionsQ.data?.labels).map(entry => (
+                      <Badge
+                        key={entry.key}
+                        variant="secondary"
+                        className={cn(entry.degraded ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400' : 'text-muted-foreground')}
+                        title={entry.degraded ? t('probeConditions.degradedHint') : `${entry.key}=${entry.value}`}
+                      >
+                        {entry.degraded ? t('probeConditions.degraded') : `${entry.key}=${entry.value}`}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+                {conditionsQ.isError ? (
+                  <p className="text-xs text-destructive">{t('common.loadFailed', { message: (conditionsQ.error as Error).message })}</p>
+                ) : conditionsQ.isPending ? (
+                  <Skeleton className="h-10 w-full" />
+                ) : (conditionsQ.data?.items ?? []).length === 0 ? (
+                  <p className="text-xs text-muted-foreground">{t('probeConditions.empty')}</p>
+                ) : (
+                  <div className="space-y-1">
+                    {(conditionsQ.data?.items ?? []).map(item => {
+                      const observed = relativeAge(item.observed_at)
+                      const transitioned = relativeAge(item.last_transition_at)
+                      return (
+                        <div key={item.type} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                          <span className="font-medium">{t(CONDITION_TYPE_LABEL_KEY[item.type])}</span>
+                          <span className={cn('font-medium', conditionStatusClass(item.status))}>
+                            {t(CONDITION_STATUS_LABEL_KEY[item.status])}
+                          </span>
+                          {item.reason && <span className="font-mono text-muted-foreground">{item.reason}</span>}
+                          <span className="text-muted-foreground" title={formatDateTime(item.observed_at)}>
+                            {t('probeConditions.observedAt')}: {observed ? t(RELATIVE_AGE_LABEL_KEY[observed.unit], { count: observed.count }) : t('probeConditions.never')}
+                          </span>
+                          <span className="text-muted-foreground" title={formatDateTime(item.last_transition_at)}>
+                            {t('probeConditions.lastTransitionAt')}: {transitioned ? t(RELATIVE_AGE_LABEL_KEY[transitioned.unit], { count: transitioned.count }) : t('probeConditions.never')}
+                          </span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+                <p className="text-xs text-muted-foreground">{t('probeConditions.snapshotHint')}</p>
+              </div>
+            )}
             <div className="flex justify-end">
               <Select
                 items={Object.fromEntries(offeredRanges.map(r => [r.key, t(`accounts.usageDetail.range.${r.key}`)]))}
