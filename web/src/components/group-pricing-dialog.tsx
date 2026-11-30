@@ -147,6 +147,10 @@ export function GroupPricingDialog({
     return {
       fetch: async () => (await api.getGroupPriceOverride(groupID, model)).Rules ?? [],
       save: async (rows: PriceVariantUpsert[]) => {
+        if (rows.length === 0) {
+          // 空列表 = 删除覆盖（服务端 §4.5② 同语义；比在规则编辑器里点「清除」更直观）。
+          return api.putGroupPriceOverride(groupID, model, { rules: [] })
+        }
         if (baseEntry) {
           // 基底存在：不发送 mode（发送也会被写库归一为 NULL）；rules:[] = 删除。
           return api.putGroupPriceOverride(groupID, model, { rules: rows })
