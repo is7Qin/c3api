@@ -49,7 +49,11 @@ type Repository struct {
 	PaymentChannels *PaymentChannelRepo
 	PriceEntries    *PriceEntryRepo
 	PriceVariants   *PriceVariantRepo
-	Billing         *BillingRepo // 扣费落库
+	// GroupPriceOverrides 分组级价格覆盖（spec group-price-override）：raw SQL
+	// 两表（0008），读/装载走 PricingStore、写替换/删除只走 TxStore——锁与替换
+	// 必须同事务（_repo.go 文件头）。
+	GroupPriceOverrides *GroupPriceOverrideRepo
+	Billing             *BillingRepo // 扣费落库
 	// ProbeRules / ProbeRuleStates 探测规则与账号×规则状态格（spec-probe-rules：
 	// raw SQL，无 ent 实体——理由见 probe_rule_repo.go 文件头）。两个都在这里
 	// 构造一次；WithTx 复用 newRepository，因此事务面拿到的是同一形态。
@@ -148,9 +152,10 @@ func newRepository(client *ent.Client, drv dialect.Driver, pool *pgxpool.Pool) *
 		Orders:          &OrderRepo{client: client, driver: drv},
 		PaymentAccounts: &PaymentAccountRepo{client: client},
 		PaymentChannels: &PaymentChannelRepo{client: client},
-		PriceEntries:    &PriceEntryRepo{client: client, driver: drv},
-		PriceVariants:   &PriceVariantRepo{client: client},
-		Billing:         &BillingRepo{client: client, driver: drv, pool: pool},
+		PriceEntries:        &PriceEntryRepo{client: client, driver: drv},
+		PriceVariants:       &PriceVariantRepo{client: client},
+		GroupPriceOverrides: &GroupPriceOverrideRepo{driver: drv},
+		Billing:             &BillingRepo{client: client, driver: drv, pool: pool},
 		ProbeRules:      &ProbeRuleRepo{driver: drv},
 		ProbeRuleStates: &ProbeRuleStateRepo{driver: drv, pool: pool},
 		Partitions:      &PartitionRepo{driver: drv},
@@ -338,6 +343,18 @@ type TxStore interface {
 	// 守卫，litellm 行 → ErrConflict，守卫触发整体回滚变体零损伤；冒烟发现 2026-08-24）。
 	DeletePriceEntryManual(ctx context.Context, model string) error
 	DeletePriceVariantsByModel(ctx context.Context, model string) error
+	// 分组级价格覆盖写面（spec group-price-override §7.1 r4 定稿：6 个方法缺一
+	// 不可）。LockGroupPriceWrites = 单参 pg_advisory_xact_lock(namespace^groupID)；
+	// Get 是锁后读现有规则数；Count 是锁后计数（EXISTS 口径与 INNER JOIN 一致）；
+	// Replace 是 tx 版整体替换（不自开事务）；Delete 走 rules:[] 短路删除路径；
+	// DeleteByModel 供 DeletePriceEntry 同事务级联（返回删除行数供日志）。读与
+	// 组删除清理不走本面（PricingStore）。
+	LockGroupPriceWrites(ctx context.Context, groupID int64) error
+	GetGroupPriceOverride(ctx context.Context, groupID int64, model string) (*domain.GroupPriceOverride, error)
+	CountGroupPriceOverrides(ctx context.Context, groupID int64) (models, rules int64, err error)
+	ReplaceGroupPriceOverride(ctx context.Context, groupID int64, model string, mode *domain.PriceMode, rules []*domain.PriceVariant) (*domain.GroupPriceOverride, error)
+	DeleteGroupPriceOverride(ctx context.Context, groupID int64, model string) error
+	DeleteGroupPriceOverridesByModel(ctx context.Context, model string) (int64, error)
 	// 管理 API key（mk-）创建/列表/更新/删除的事务内使用（签名与 *Repository
 	// 一致，仅列入事务面白名单；创建随外层事务回滚而回滚——spec 2026-10-09）。
 	CreateManagementKey(ctx context.Context, k *domain.ManagementKey) (*domain.ManagementKey, error)
@@ -960,6 +977,47 @@ func (r *Repository) UpsertPriceVariantsFromLiteLLM(ctx context.Context, variant
 
 func (r *Repository) ReplacePriceVariants(ctx context.Context, model string, variants []*domain.PriceVariant) ([]*domain.PriceVariant, error) {
 	return r.PriceVariants.ReplaceBatch(ctx, model, variants)
+}
+
+// --- 分组级价格覆盖（spec group-price-override §7.1/§7.2） ---
+//
+// 读/组删除清理（PricingStore 4 个）+ 写面 6 个（TxStore）都落在 GroupPriceOverrides；
+// GetGroupPriceOverride 同时服务两面（读面单查与写事务内「锁后读现有规则数」是
+// 同一个查询，只是由谁的事务执行）。
+func (r *Repository) ListAllGroupPriceOverrides(ctx context.Context) ([]*domain.GroupPriceOverride, error) {
+	return r.GroupPriceOverrides.ListAll(ctx)
+}
+
+func (r *Repository) ListGroupPriceOverrides(ctx context.Context, groupID int64) ([]*domain.GroupPriceOverride, error) {
+	return r.GroupPriceOverrides.ListByGroup(ctx, groupID)
+}
+
+func (r *Repository) GetGroupPriceOverride(ctx context.Context, groupID int64, model string) (*domain.GroupPriceOverride, error) {
+	return r.GroupPriceOverrides.Get(ctx, groupID, model)
+}
+
+func (r *Repository) DeleteGroupPriceOverridesByGroup(ctx context.Context, groupID int64) error {
+	return r.GroupPriceOverrides.DeleteByGroup(ctx, groupID)
+}
+
+func (r *Repository) LockGroupPriceWrites(ctx context.Context, groupID int64) error {
+	return r.GroupPriceOverrides.LockWrites(ctx, groupID)
+}
+
+func (r *Repository) CountGroupPriceOverrides(ctx context.Context, groupID int64) (int64, int64, error) {
+	return r.GroupPriceOverrides.Count(ctx, groupID)
+}
+
+func (r *Repository) ReplaceGroupPriceOverride(ctx context.Context, groupID int64, model string, mode *domain.PriceMode, rules []*domain.PriceVariant) (*domain.GroupPriceOverride, error) {
+	return r.GroupPriceOverrides.Replace(ctx, groupID, model, mode, rules)
+}
+
+func (r *Repository) DeleteGroupPriceOverride(ctx context.Context, groupID int64, model string) error {
+	return r.GroupPriceOverrides.Delete(ctx, groupID, model)
+}
+
+func (r *Repository) DeleteGroupPriceOverridesByModel(ctx context.Context, model string) (int64, error) {
+	return r.GroupPriceOverrides.DeleteByModel(ctx, model)
 }
 
 // --- 原子资源更新（UserStore 扩展；普通 client 与 tx client 均可用） ---
