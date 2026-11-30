@@ -68,11 +68,17 @@
     其它规则照跑（见 `probe_rule_worker.go`）。
 - **条件投影刷新**（`probe_rule_conditions.go`，`refreshProbeConditions` 是唯一入口，
   **未导出**）：触发点只有两处——worker 每 tick 批末（本 tick 真探过的账号）与规则
-  编辑/删除的历史命中集（`refreshProbeRuleHistory`，读 `ListProbeRuleStates` 取历史
-  命中账号）。纪律：必须在写事务**提交后**调用、best-effort（失败只体现为计数差额，
-  不让已提交的编辑 500）、`context.WithoutCancel` + 30s 上限（编辑已提交，客户端断连
-  不该让条件停在旧值）。聚合实现与 SQL 在 `internal/repository/account_conditions_repo.go`
-  （无条件重算、新鲜度只认 `probed_at`），service 不复制判据。
+  编辑/删除的历史命中集（事件驱动）。第 ② 个触发点的两条写路径**同构**：历史命中集
+  一处读 `ListProbeRuleStates`（编辑：状态行还在），一处由删除语句回传（删除：行已
+  随 CASCADE 消失，只能由 `DeleteProbeRule` 的返回值给出），但 ctx 构造
+  （`probeConditionsRefreshContext` = `context.WithoutCancel` + 30s 上限）与计数
+  落点（`refreshProbeConditions`）是同一份 ⇒ 两条路径在 best-effort、取消免疫、
+  `conditions_refreshed`/`conditions_deleted` 覆盖三点上完全一致。纪律：必须在写
+  事务**提交后**调用、best-effort（失败只体现为计数差额，不让已提交的编辑/删除
+  500）、脱离请求取消（写已提交，客户端断连不该让条件停在旧值）。聚合实现与 SQL
+  在 `internal/repository/account_conditions_repo.go`（无条件重算、新鲜度只认
+  `probed_at`），service 不复制判据；**数据层门面不自己刷新**（
+  `Repository.DeleteProbeRule` 纯委托，只保证「删 + 取回命中集」同语句原子）。
 - **越域**：`DeleteProbeRule`/`UpdateProbeRule` 先过账号/规则读面 ⇒ 他人 id 404 且
   **不触发任何刷新**；`GetAccountConditions` 的 404 同样走既有账号读面
   （`account_conditions` 没有 owner 列，`ListAccountConditions` 对越域返回空列表

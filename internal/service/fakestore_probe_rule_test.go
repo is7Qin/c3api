@@ -45,14 +45,17 @@ type fakeStoreProbeRules struct {
 	capturedRuleScope   domain.AccountScope
 	capturedRuleLatest  int64
 
-	probeRuleLockOK    bool
-	probeRuleLockErr   error
-	probeRuleAdvanced  [][]repository.AdvanceDue
-	probeRuleCreated   domain.ProbeRule
-	probeRuleUpdated   domain.ProbeRule
-	probeRuleUpdateID  int64
-	probeRuleDeleteID  int64
-	probeRuleTargetErr map[int64]error
+	probeRuleLockOK   bool
+	probeRuleLockErr  error
+	probeRuleAdvanced [][]repository.AdvanceDue
+	probeRuleCreated  domain.ProbeRule
+	probeRuleUpdated  domain.ProbeRule
+	probeRuleUpdateID int64
+	probeRuleDeleteID int64
+	// probeRuleDeleteAccounts 是 DeleteProbeRule 回传的「删除前历史命中集」：删除后
+	// 状态行已随 CASCADE 消失，service 只能靠这个返回值刷新（与编辑路径的分工点）。
+	probeRuleDeleteAccounts []int64
+	probeRuleTargetErr      map[int64]error
 
 	// probeTargetMatches 是 CountProbeTargetMatches 的返回（缺省 = 全部命中 1）。
 	probeTargetMatches    map[repository.ProbeTargetRef]int64
@@ -66,6 +69,10 @@ type fakeStoreProbeRules struct {
 	probeConditionCalls   [][]int64
 	probeConditionDeleted int64
 	probeConditionErr     error
+	// probeConditionCtxErr / probeConditionHasDeadline 记录刷新收到 ctx 的状态：
+	// 「请求 ctx 已取消仍刷新」与「刷新有期限」两条判据只能在这个边界上钉住。
+	probeConditionCtxErr      error
+	probeConditionHasDeadline bool
 
 	// probeAccountConditions 是 ListAccountConditions 的返回；probeAccountConditionsErr
 	// 注入 DB 故障（读面必须 500，不能返回空列表伪装「无条件」）。
@@ -152,17 +159,19 @@ func (f *fakeStore) UpdateProbeRule(_ context.Context, id int64, in domain.Probe
 
 // DeleteProbeRule 见 ProbeRuleStore。
 //
-// 越域/缺失必须与真 repo 同形（repository.ErrNotFound 且**不**触发任何写活动）：
-// §6 的「他人规则 id ⇒ 404 且不刷新」只能在替身上精确断言。
-func (f *fakeStore) DeleteProbeRule(_ context.Context, id int64) error {
+// 越域/缺失必须与真 repo 同形（repository.ErrNotFound 且**不**回传任何账号）：
+// §6 的「他人规则 id ⇒ 404 且不刷新」只能在替身上精确断言。回传的命中集由
+// probeRuleDeleteAccounts 注入——删除后状态行已随 CASCADE 消失，service 拿不到
+// 别的来源（这一点与编辑路径不同，正是两个刷新入口的分工）。
+func (f *fakeStore) DeleteProbeRule(_ context.Context, id int64) ([]int64, error) {
 	if f.probeRulesErr != nil {
-		return f.probeRulesErr
+		return nil, f.probeRulesErr
 	}
 	if _, ok := f.probeRuleByID[id]; !ok {
-		return repository.ErrNotFound
+		return nil, repository.ErrNotFound
 	}
 	f.probeRuleDeleteID = id
-	return nil
+	return append([]int64(nil), f.probeRuleDeleteAccounts...), nil
 }
 
 // ListEnabledProbeRules 见 probeRuleStore（worker 面）。
@@ -256,8 +265,13 @@ func (f *fakeStore) CountProbeTargetMatches(_ context.Context, targets domain.Pr
 }
 
 // RefreshProbeConditions 见 ProbeRuleStore。
-func (f *fakeStore) RefreshProbeConditions(_ context.Context, accountIDs []int64) (int64, error) {
+//
+// 同时记下刷新 ctx 的取消状态与期限：两条写路径（编辑/删除）都必须传
+// WithTimeout(WithoutCancel(请求 ctx))，这条断言只有在替身边界上才可能。
+func (f *fakeStore) RefreshProbeConditions(ctx context.Context, accountIDs []int64) (int64, error) {
 	f.probeConditionCalls = append(f.probeConditionCalls, append([]int64(nil), accountIDs...))
+	f.probeConditionCtxErr = ctx.Err()
+	_, f.probeConditionHasDeadline = ctx.Deadline()
 	if f.probeConditionErr != nil {
 		return 0, f.probeConditionErr
 	}

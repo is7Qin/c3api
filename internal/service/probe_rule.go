@@ -224,17 +224,23 @@ func (s *Service) UpdateProbeRule(ctx context.Context, id int64, in ProbeRuleInp
 	return s.probeRuleView(ctx, repository.ProbeRuleRow{Rule: rule})
 }
 
-// DeleteProbeRule 删规则（状态格随外键级联消失），并在同一调用内重算它历史命中集的
-// 账号条件（§5.3 触发点②；删除与历史命中集的取回在同一条语句里，越域/缺失不触发
-// 任何写活动）。
+// DeleteProbeRule 删规则（状态格随外键级联消失），并在删除提交后**best-effort**
+// 重算它历史命中集的账号条件（§5.3 触发点②）。
 //
-// ⚠ 与 UpdateProbeRule 的差异：这条路径的刷新由数据层门面在提交后执行，服务层看不到
-// 它重算了哪些账号——因此 `conditions_refreshed/conditions_deleted` 两个计数不包含
-// 删除驱动的刷新（数据层能力缺口，见实现报告）。
+// 与 UpdateProbeRule **同构**：历史命中集由数据层在**删除语句里**取回（删除后状态
+// 行已随 CASCADE 消失，事后读不回来），提交之后的刷新走同一个 ctx 构造
+// （probeConditionsRefreshContext = WithoutCancel + 30s）与同一个唯一入口
+// （refreshProbeConditions），因此两条写路径在 best-effort、取消免疫、
+// conditions_refreshed/conditions_deleted 覆盖三点上完全一致。
+//
+// 越域/缺失 id ⇒ 404 且**零刷新**：repository 返回 ErrNotFound 时拿不到命中集，
+// 这里也就在 mapProbeRuleRepoErr 处直接返回，不进入刷新。
 func (s *Service) DeleteProbeRule(ctx context.Context, id int64) error {
-	if err := s.store.DeleteProbeRule(ctx, id); err != nil {
+	accounts, err := s.store.DeleteProbeRule(ctx, id)
+	if err != nil {
 		return mapProbeRuleRepoErr(err)
 	}
+	s.refreshProbeRuleDeletedAccounts(ctx, accounts)
 	return nil
 }
 
