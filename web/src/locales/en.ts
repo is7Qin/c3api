@@ -1034,11 +1034,10 @@ export default {
       "desc": "Group multiplier ×{{mult}} still applies on top of override prices (applied at billing time)",
       "onlyOverridden": "Only overridden",
       "newOverride": "New model override",
-      "loadingOverrides": "Loading overrides…",
       "loadOverridesFailed": "Failed to load overrides: {{message}}",
       "noOverrides": "No overrides for this group yet",
       "configure": "Configure override",
-      "overrideCount": "{{count}} rules",
+      "overrideCount": "{{count}} rule(s)",
       "table": {
         "override": "Override",
         "model": "Model",
@@ -1067,7 +1066,13 @@ export default {
       "baseNoMultiplier": "The unconditional base rule must not use a multiplier",
       "incompleteBase": "The unconditional base rule is incomplete for this mode",
       "saved": "Group price override saved",
-      "cleared": "Group price override cleared"
+      "cleared": "Group price override cleared",
+      "clear": "Clear override",
+      "clearTitle": "Clear group price override",
+      "clearDesc": "Clear all group price override rules for \"{{model}}\"?",
+      "emptyDescToken": "No token prices in the global list yet — use “New model override” to configure a standalone price.",
+      "emptyDescImage": "No image prices in the global list yet — use “New model override” to configure a standalone image price.",
+      "emptyDescFunction": "No per-call prices in the global list yet — use “New model override” to configure a standalone per-call price.",
     }
   },
   "logs": {

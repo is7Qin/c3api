@@ -12,7 +12,7 @@
 //
 // 合成/写面语义全部在服务端（service 是唯一校验权威）：本层只做交互、客户端预检
 // （立即提示）与服务端 400 原文 toast 映射。
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, SlidersHorizontal } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -27,6 +27,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -71,16 +72,19 @@ export function GroupPricingDialog({
   const [addErr, setAddErr] = useState<string | null>(null)
   const [editorTarget, setEditorTarget] = useState<EditorTarget | null>(null)
 
-  // 每次打开重置视图状态（只看已覆盖/新增表单/编辑器）。
+  // 每次打开/关闭/换组递增请求代际：openEditorForModel 的迟到响应按代际丢弃
+  // （spec 审 M-5 / code 审 M6：关闭父弹窗后不得把编辑器挂到别组）；打开时重置视图状态。
+  const reqIdRef = useRef(0)
   useEffect(() => {
+    reqIdRef.current += 1
+    setEditorTarget(null)
     if (!open) return
     setTab('token')
     setOnlyOverridden(false)
     setAddOpen(false)
     setAddModel('')
     setAddErr(null)
-    setEditorTarget(null)
-  }, [open])
+  }, [open, groupID])
 
   // 全量价表：三 mode 列表能力复用（仅当前 tab / 非稀疏视图时启用，避免无谓请求）。
   const tokenList = usePricingList('token', open && !onlyOverridden && tab === 'token')
@@ -106,15 +110,20 @@ export function GroupPricingDialog({
 
   const invalidateOverrides = () => qc.invalidateQueries({ queryKey: ['group-price-overrides', groupID] })
 
-  // 打开编辑器：以 DB 权威价表行判定基底是否存在（§4.4.8 基底事后出现 → 自动降级
-  // 为补丁型，编辑器按基底存在处理、不发送 mode）。
+  // 打开编辑器（新增模型覆盖 / 稀疏视图补丁行重开路径）：以 DB 权威
+  // GET /prices/entry 判定基底是否存在（§4.4.8 基底事后出现 → 自动降级为补丁型，
+  // 编辑器按基底存在处理、不发送 mode）。await 后校验请求代际，丢弃迟到响应
+  // （spec 审 M-5 / code 审 M6）。主列表行的「配置覆盖」不走 GET（见 openEditorForEntry）。
   const openEditorForModel = async (model: string, fallbackMode: PricingMode) => {
     const trimmed = model.trim()
     if (!groupID || !trimmed) return
+    const reqId = reqIdRef.current
     try {
       const entry = await api.getPriceEntry(trimmed)
+      if (reqIdRef.current !== reqId) return // 父弹窗已关闭/已换组：丢弃迟到响应
       setEditorTarget({ model: trimmed, baseEntry: entry, mode: (entry.Mode ?? fallbackMode) as PricingMode })
     } catch (e) {
+      if (reqIdRef.current !== reqId) return
       if (e instanceof ApiError && e.status === 404) {
         setEditorTarget({ model: trimmed, baseEntry: null, mode: fallbackMode })
         return
@@ -123,6 +132,8 @@ export function GroupPricingDialog({
       toastError((e as Error).message)
     }
   }
+  // 主列表行「配置覆盖」：基底 = 该列表行（同源 DB 读的价格快照投影），与 GET 权威
+  // 收敛（基底存在 ⇒ 编辑器不发送 mode）。
   const openEditorForEntry = (entry: PriceEntry) => {
     setEditorTarget({ model: entry.Model, baseEntry: entry, mode: (entry.Mode ?? 'token') as PricingMode })
   }
@@ -180,6 +191,10 @@ export function GroupPricingDialog({
 
   // 价表行（覆盖列 + 配置覆盖动作）——三 mode 共用一段渲染，列数由各 tab header 决定。
   const overrideCell = (model: string) => {
+    if (overridesQuery.isLoading) {
+      // 覆盖集合加载中：骨架占位（spec 审 M-6：§9.2 要求加载骨架而非单行文字）。
+      return <TableCell className="text-xs"><Skeleton className="h-4 w-10" /></TableCell>
+    }
     const n = overrideCount(model)
     return <TableCell className="text-xs tabular-nums">{n > 0 ? t('groups.pricing.overrideCount', { count: n }) : '—'}</TableCell>
   }
@@ -208,7 +223,6 @@ export function GroupPricingDialog({
             <Button size="sm" onClick={() => { setAddModel(''); setAddErr(null); setAddMode('token'); setAddOpen(true) }}>
               <Plus /> {t('groups.pricing.newOverride')}
             </Button>
-            {overridesQuery.isLoading && <span className="text-xs text-muted-foreground">{t('groups.pricing.loadingOverrides')}</span>}
             {overridesQuery.isError && (
               <span className="text-xs text-destructive">
                 {t('groups.pricing.loadOverridesFailed', { message: overridesQuery.error instanceof Error ? overridesQuery.error.message : String(overridesQuery.error) })}
@@ -218,7 +232,11 @@ export function GroupPricingDialog({
 
           <ScrollArea className="flex-1 min-h-0 pr-1">
             {onlyOverridden ? (
-              sparseRows.length === 0 ? (
+              overridesQuery.isLoading ? (
+                <div className="space-y-2 pt-2">
+                  {Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-10" />)}
+                </div>
+              ) : sparseRows.length === 0 ? (
                 <p className="py-10 text-center text-sm text-muted-foreground">{t('groups.pricing.noOverrides')}</p>
               ) : (
                 <Table containerClassName="overflow-x-visible">
@@ -276,7 +294,7 @@ export function GroupPricingDialog({
                     empty={{
                       filterEmpty: t('pricing.filterEmpty'),
                       emptyTitle: t('pricing.emptyTitle'),
-                      emptyDesc: t('pricing.emptyDesc'),
+                      emptyDesc: t('groups.pricing.emptyDescToken'),
                       newLabel: t('groups.pricing.newOverride'),
                       onNew: () => { setAddModel(''); setAddErr(null); setAddMode('token'); setAddOpen(true) },
                     }}
@@ -317,7 +335,7 @@ export function GroupPricingDialog({
                     empty={{
                       filterEmpty: t('pricing.image.filterEmpty'),
                       emptyTitle: t('pricing.image.emptyTitle'),
-                      emptyDesc: t('pricing.image.emptyDesc'),
+                      emptyDesc: t('groups.pricing.emptyDescImage'),
                       newLabel: t('groups.pricing.newOverride'),
                       onNew: () => { setAddModel(''); setAddErr(null); setAddMode('image'); setAddOpen(true) },
                     }}
@@ -355,7 +373,7 @@ export function GroupPricingDialog({
                     empty={{
                       filterEmpty: t('pricing.function.filterEmpty'),
                       emptyTitle: t('pricing.function.emptyTitle'),
-                      emptyDesc: t('pricing.function.emptyDesc'),
+                      emptyDesc: t('groups.pricing.emptyDescFunction'),
                       newLabel: t('groups.pricing.newOverride'),
                       onNew: () => { setAddModel(''); setAddErr(null); setAddMode('call'); setAddOpen(true) },
                     }}
@@ -471,6 +489,9 @@ export function GroupPricingDialog({
           onSaved={invalidateOverrides}
           savedText={t('groups.pricing.saved')}
           clearedText={t('groups.pricing.cleared')}
+          clearLabel={t('groups.pricing.clear')}
+          clearTitle={t('groups.pricing.clearTitle')}
+          clearDesc={t('groups.pricing.clearDesc', { model: editorTarget.model })}
         />
       )}
     </>
