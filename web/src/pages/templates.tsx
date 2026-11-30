@@ -1326,21 +1326,26 @@ export default function Templates() {
 
       {/* —— 创建/编辑对话框 —— */}
       <Dialog open={dialogOpen} onOpenChange={o => { setDialogOpen(o); if (!o) setValidationMsg(null) }}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
+        <DialogContent className="flex max-h-[85vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">
+          <DialogHeader className="shrink-0 px-6 pt-6">
             <DialogTitle>{editing ? tr('templates.editTitle', { id: editing.ID }) : tr('templates.newTitle')}</DialogTitle>
             <DialogDescription>{tr('templates.dialogDesc')}</DialogDescription>
           </DialogHeader>
-          <div className="space-y-3">
-            <FormFields form={form} setForm={setForm} error={validationMsg} />
-            {save.isError && errMsg(save.error) && (
-              <p className="text-sm text-destructive">{errMsg(save.error)}</p>
-            )}
-            {echoGateBlocked && (
-              <p className="text-sm text-destructive">{tr('templates.ext.echoRequired')}</p>
-            )}
-          </div>
-          <DialogFooter>
+          {/* 中间表单主体走自定义 ScrollArea（原生滚动隐藏、自绘 thumb）：Header/Footer 固定，
+              内容超高时只在弹窗内部滚动（ScrollArea 需显式高度约束，由父级 flex + min-h-0 flex-1 提供） */}
+          <ScrollArea className="min-h-0 flex-1 px-6 py-4">
+            <div className="space-y-3">
+              <FormFields form={form} setForm={setForm} error={validationMsg} />
+              {save.isError && errMsg(save.error) && (
+                <p className="text-sm text-destructive">{errMsg(save.error)}</p>
+              )}
+              {echoGateBlocked && (
+                <p className="text-sm text-destructive">{tr('templates.ext.echoRequired')}</p>
+              )}
+            </div>
+          </ScrollArea>
+          {/* p-0 自管内边距：页脚 mx-0 mb-0 抵消 DialogFooter 默认的 -mx-4 -mb-4 */}
+          <DialogFooter className="mx-0 mb-0 shrink-0 rounded-b-[14px] border-t bg-muted/10 px-6 py-5">
             <Button variant="outline" onClick={() => setDialogOpen(false)}>{tr('common.cancel')}</Button>
             <Button onClick={submit} disabled={save.isPending || echoGateBlocked}>
               {save.isPending ? tr('common.saving') : editing ? tr('common.saveChanges') : tr('common.create')}
