@@ -417,7 +417,17 @@ func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 	}
 	require.Equal(t, 1, counts["ResolvePrices"], "成本面入口恰好一次快照 Load")
 	require.Equal(t, 1, counts["ResolvePricesForGroup"], "售价面入口恰好一次快照 Load")
-	require.Equal(t, 0, counts["resolveBase"], "共享基底 helper 不得自行 Load（否则撕裂读）")
+	// 基底尾段内联在两个入口里（热路径零调用帧），不得为复用它抽一个自行 Load 的
+	// helper——那会让一次解析读两个版本。这里枚举所有 Service 方法，只允许两入口 +
+	// 两个冷路径 observe 方法（ResolvedPricesByModel / PriceModels）Load 快照。
+	for name, n := range counts {
+		switch name {
+		case "ResolvePrices", "ResolvePricesForGroup", "ResolvedPricesByModel", "PriceModels":
+			require.Equal(t, 1, n, "%s 恰好一次快照 Load", name)
+		default:
+			require.Zero(t, n, "%s 不得自行 Load 价格快照（一次解析只读一份版本）", name)
+		}
+	}
 
 	// --- 语义门：nil 快照两个入口都 false ---
 	bare := New(Deps{Store: newFakeStore(), Invalidate: NopInvalidator{}, EmailCodeStore: testEmailCodes})

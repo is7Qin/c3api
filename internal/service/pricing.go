@@ -220,19 +220,32 @@ func buildGroupPriceSlot(snap *priceSnapshot, ov *domain.GroupPriceOverride, at 
 // spec §16.1（S1）：每个入口恰好一次 atomic Load；无变体模型由装载期预计算直接
 // 返回值（免基线 2 次 map 探测 + 结构体字面量 + 空变体循环，且无需 tz 归一）。
 // 有变体模型走 BASE 原体；语义由 TestResolvePricesFastPathParity 逐字段对拍。
+//
+// 基底尾段**内联**（不抽 helper）：热路径调用帧本身在 A/B 里值 ~1.4ns（MissPath
+// +2.75%），抽 helper 会把「成本面零损耗」变成负数；尾段与 ResolvePricesForGroup
+// 的回落分支逐行相同，语义一致性由 parity 测试机械保证（两处同改否则红）。
 func (s *Service) ResolvePrices(model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
 	snap := s.priceSnapshot.Load()
 	if snap == nil {
 		return domain.ResolvedPrices{}, false
 	}
-	return s.resolveBase(snap, model, promptTokens, tier, at)
+	if mp := snap.models[model]; mp != nil {
+		if mp.resolved != nil {
+			return *mp.resolved, true
+		}
+		if s.tzLoc != nil {
+			at = at.In(s.tzLoc)
+		}
+		return domain.ResolveEntryPrices(mp.entry, mp.variants, tier, promptTokens, at)
+	}
+	return domain.ResolvedPrices{}, false
 }
 
 // ResolvePricesForGroup 组感知售价入口（spec §5.3；只允许 proxy 售价面调用）：
 //
 //	snap.overrides[groupID] 为 nil（特性未使用）→ 1 次 nil-map 读 + 分支短路后走
-//	  resolveBase（S1 快路）——0 分配、0 DB、0 锁；
-//	本组本模型无覆盖 → 同样回落 resolveBase；
+//	  S1 快路（末尾内联基底尾段）——0 分配、0 DB、0 锁；
+//	本组本模型无覆盖 → 同样回落 S1 快路；
 //	有覆盖 → slot.resolved（S2 预计算）直接返回（0 分配/0 内核），否则 tz 归一后
 //	  委托 domain.ResolveEntryPricesForGroup 条件层。
 //
@@ -262,29 +275,17 @@ func (s *Service) ResolvePricesForGroup(groupID int64, model string, promptToken
 			return domain.ResolveEntryPricesForGroup(entry, variants, slot.ov, tier, promptTokens, at)
 		}
 	}
-	return s.resolveBase(snap, model, promptTokens, tier, at)
-}
-
-// resolveBase S1 基底快路（成本面与售价面 base 路径共用；spec §16.1）：
-//
-//	1 次 models map 探测 → 无变体模型直接返回装载期预计算值（值拷贝，0 分配，
-//	跳过 tz 归一）；有变体模型归一 tz 后走 BASE 原体。
-//
-// nil 快照守卫在调用方（两个入口各恰好一次 Load），本函数不 Load——这是
-// TestResolvePricesForGroupReadsOneSnapshotVersion 钉住的结构不变量（一次解析
-// 只读一份快照版本，四张视图不撕裂）。
-func (s *Service) resolveBase(snap *priceSnapshot, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
-	mp := snap.models[model]
-	if mp == nil {
-		return domain.ResolvedPrices{}, false
+	// 回落 S1 基底快路——与 ResolvePrices 的尾段逐行相同（内联，理由见彼处注释）。
+	if mp := snap.models[model]; mp != nil {
+		if mp.resolved != nil {
+			return *mp.resolved, true
+		}
+		if s.tzLoc != nil {
+			at = at.In(s.tzLoc)
+		}
+		return domain.ResolveEntryPrices(mp.entry, mp.variants, tier, promptTokens, at)
 	}
-	if mp.resolved != nil {
-		return *mp.resolved, true
-	}
-	if s.tzLoc != nil {
-		at = at.In(s.tzLoc)
-	}
-	return domain.ResolveEntryPrices(mp.entry, mp.variants, tier, promptTokens, at)
+	return domain.ResolvedPrices{}, false
 }
 
 // ResolvedPricesByModel 编译道价格源：整张定价快照 → 模型→生效单价映射
