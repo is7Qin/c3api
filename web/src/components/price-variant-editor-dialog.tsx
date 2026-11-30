@@ -448,7 +448,7 @@ export function PriceVariantEditorDialog({
                       <TableCell className="text-xs max-w-64 truncate" title={condSummary(t, r)}>{condSummary(t, r)}</TableCell>
                       <TableCell className="text-xs">
                         {effectSummary(r)}
-                        {copyFromBase && baseEntry && isUnconditionalRow(r) && (
+                        {copyFromBase && !baseEntry && isUnconditionalRow(r) && (
                           <span className="ml-2 text-[11px] text-muted-foreground">{t('pricing.variants.unconditionalBaseTag')}</span>
                         )}
                       </TableCell>
