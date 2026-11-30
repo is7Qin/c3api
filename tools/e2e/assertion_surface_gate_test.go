@@ -42,7 +42,23 @@ const assertionBaselineRelPath = "tools/e2e/testdata/assertion_baseline.json"
 // 唯一事实源。此后任何删除/改写都必须单独 commit（改本切片 + 重新生成 baseline）并
 // 人工逐条核 evidence；白名单与 baseline 变更不得与「删断言」混在同一 commit
 // （committed gate 的固有极限，见 P1 报告「review 纪律」）。
-var assertionAllowedRemovals = []assertionRemoval{}
+//
+// 现有条目（逐条人工核过 evidence；均为契约变更导致的合法删除，不是能力退步）：
+//   - TestRequestPatchE2E / bdafb5668acc1cd3（require.NotEmpty image_previews）：
+//     image_previews 随 d4720a80 的「account 探测直接回上游原文」契约删除（7518ded5
+//     随之在场景里删掉该断言但漏登记）。等价且更强的覆盖改由
+//     request_patch_e2e_test.go 的 rpProbeUsableOutput("openai-images", rpProbeRaw)
+//     承担：它直接校验上游原文里含 b64 图（可判定输出），而不是只信一个已不存在的
+//     摘要字段。
+var assertionAllowedRemovals = []assertionRemoval{
+	{
+		File:           "request_patch_e2e_test.go",
+		Test:           "TestRequestPatchE2E",
+		Kind:           "require",
+		OldFingerprint: "bdafb5668acc1cd3",
+		Evidence:       "C1 images：200 回包 b64 PNG 通过校验（真实预览非空）",
+	},
+}
 
 // TestAssertionSurfaceGate 断言基线 gate 主入口。
 func TestAssertionSurfaceGate(t *testing.T) {

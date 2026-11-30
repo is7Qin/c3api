@@ -728,5 +728,13 @@
       }
     }
   },
-  "allowed_removals": []
+  "allowed_removals": [
+    {
+      "file": "request_patch_e2e_test.go",
+      "test": "TestRequestPatchE2E",
+      "kind": "require",
+      "old_fingerprint": "bdafb5668acc1cd3",
+      "evidence": "C1 images：200 回包 b64 PNG 通过校验（真实预览非空）"
+    }
+  ]
 }
