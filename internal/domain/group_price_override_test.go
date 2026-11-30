@@ -398,6 +398,48 @@ func TestResolveEntryPricesForGroupConditionalFirstMatch(t *testing.T) {
 	require.Equal(t, int64(333), *rp.InputPerM)
 }
 
+// TestResolveEntryPricesForGroupRuleMultClamp 覆盖 applyEffect 在**组规则层**的
+// mult_bp 钳制（[0,100000]）与取整分支（双审 r1 M-5 / r2 code m5）：
+// 合法写面可出现任意 0..100000 的 mult，钳制分支只服务 DB 手改（§4.5 ④f 等防御）。
+func TestResolveEntryPricesForGroupRuleMultClamp(t *testing.T) {
+	at := fixedAt()
+	cases := []struct {
+		name string
+		mult int
+		in   int64
+		want int64
+	}{
+		{name: "negative clamps to zero", mult: -5000, in: 1000, want: 0},
+		{name: "huge clamps to 100000", mult: 200000, in: 1000, want: 10000},
+		{name: "rounding half up", mult: 5000, in: 333, want: 167},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mult := tc.mult // 每子用例取址，避免共享 range 变量
+			entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(tc.in)}
+			override := &GroupPriceOverride{Model: "m", Rules: []*PriceVariant{{Seq: 1, MultBP: &mult}}}
+			rp, ok := ResolveEntryPricesForGroup(entry, nil, override, "auto", 0, at)
+			require.True(t, ok)
+			require.Equal(t, tc.want, *rp.InputPerM)
+			require.Nil(t, rp.OutputPerM, "未定价分量不被 mult 触碰")
+			require.Nil(t, rp.VariantSeq, "组规则命中不写 VariantSeq")
+			require.Equal(t, PriceModeToken, rp.Mode)
+		})
+	}
+
+	// 自立价防御：写面 ④f 禁止自立价规则带 mult_bp；若 DB 手改带上，mult 在合成
+	// 基底（尚无已定价字段）上是 no-op，set_* 值仍按原样生效、不产生错价。
+	t.Run("standalone unconditional mult is no-op defense", func(t *testing.T) {
+		override := &GroupPriceOverride{Model: "m", Mode: new(PriceModeToken), Rules: []*PriceVariant{
+			{Seq: 1, MultBP: intPtrD(5000), SetInputPerM: int64PtrD(100), SetOutputPerM: int64PtrD(200)},
+		}}
+		rp, ok := ResolveEntryPricesForGroup(nil, nil, override, "auto", 0, at)
+		require.True(t, ok)
+		require.Equal(t, int64(100), *rp.InputPerM, "自立价 mult 防御性 no-op")
+		require.Equal(t, int64(200), *rp.OutputPerM)
+	})
+}
+
 func TestResolveEntryPricesForGroupNoRuleHit(t *testing.T) {
 	at := fixedAt()
 	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(1000), OutputPerM: int64PtrD(2000)}

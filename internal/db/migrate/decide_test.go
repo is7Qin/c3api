@@ -100,8 +100,8 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"0007 = probe_rules/probe_rule_state（raw SQL 面、无 ent 实体 ⇒ 启动门是唯一保证；"+
 			"探测规则 HTTP 面常驻绑定，head<7 的库访问该页会 42P01）。"+
 			"0008 = group_price_overrides/group_price_override_rules（raw SQL 面、无 ent 实体；"+
-			"定价快照装载是启动装配期的无条件第三路查询，head<8 的库 42P01 ⇒ 快照 nil ⇒ "+
-			"所有需计价模型 402，必须启动门拦成 ModeReadonly）。"+
+			"本阶段 P1 只建表；P2 起定价快照装载会在启动装配期无条件查询这两张表，届期 head<8 的库 "+
+			"42P01 ⇒ 快照 nil ⇒ 所有需计价模型 402，必须启动门拦成 ModeReadonly）。"+
 			"版本号是 8 而不是 7：0007 已被 probe_rules 占用，"+
 			"同一个 version 在 ledger 里只能对应一种 schema 变更")
 }

@@ -28,9 +28,9 @@ import (
 //     两条都必须 <3%（含噪声）。
 //
 // A/B 方法学（§8.1 步骤 2，P1 报告贴完整命令/原始输出）：A 侧 = BASE 树
-// `97ba0569` 临时 worktree + **只前移 HEAD 的测试文件**（本文件与 `pricing_test.go`
-// 的 `testing.TB` 放宽），无生产代码差异；B 侧 = 被测 HEAD 树；交替二进制 + warmup +
-// `GOMAXPROCS=1` + n≥10 + benchstat。
+// `97ba0569`（`git archive` 解包）+ **仅前移 HEAD 的测试夹具**（本文件；
+// `pricing_test.go` 的 `testing.TB` 放宽在 97ba0569 已含，无需前移），无生产代码差异；
+// B 侧 = 被测 HEAD 树；交替二进制 + warmup + `GOMAXPROCS=1` + n≥10 + benchstat。
 //
 // 数据形态固定（不随 seed 变化）：
 //   - bench-base：token 模式基底（input/output/cache_read），全局变体条件不命中
