@@ -84,6 +84,13 @@
   （`account_conditions` 没有 owner 列，`ListAccountConditions` 对越域返回空列表
   ——它与「从未观测」同形，不能当越域判据）；条件读面 DB 故障 ⇒ 500，不返回空列表
   伪装「无条件」。
+- **条件读面的两项不同时点**：`GetAccountConditions` 的 `items` 是投影快照
+  （`ListAccountConditions`），`labels` **现算**走 `HasFreshDegradedCondition`——与聚合
+  **同一 fresh 片段**（`probed_at` 非空 + 双向 fencing）+ 同一域阈值。不得退回
+  `ListProbeRuleStates{DegradedOnly:true}`（那条查询没有 fresh 判据：规则停用/编辑后
+  投影删行而旧格仍命中、0008 遗留格 `probed_at IS NULL` 也照命中 ⇒ labels 与 items
+  永久错位，P7-F1）。因此两者的差异只来自时间窗（≤1 interval），方向恒为
+  **labels 不旧于 items**；labels 读不出来 ⇒ 500（不是空标签）。
 - **哨兵**（§5.4）：`errProbeSkipBudget` / `errProbeSkipFlight`（跳过 =
   `probeRuleSkipError`，推进到期、不写判定列）与 `errProbeLocalUnusable`（账号已删/
   模型不适用/凭据缺失；有自己的计数，**不是** skip）。`targets` 脏值不走哨兵。

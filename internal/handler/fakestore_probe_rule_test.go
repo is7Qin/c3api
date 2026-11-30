@@ -207,3 +207,17 @@ func (f *fakeStore) ListAccountConditions(_ context.Context, accountID int64) ([
 	}
 	return append([]domain.AccountCondition(nil), f.probeAccountConditions...), nil
 }
+
+// HasFreshDegradedCondition 见 service.ProbeRuleStore。
+//
+// labels 的 fresh 判据（probed_at + 双向 fencing）是**仓储 SQL 的事实**，由 PG 用例
+// 钉住；handler 面只关心这个布尔被搬成 `probe.quality=degraded`。
+func (f *fakeStore) HasFreshDegradedCondition(_ context.Context, accountID int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probeFreshDegradedIDs = append(f.probeFreshDegradedIDs, accountID)
+	if f.probeFreshDegradedErr != nil {
+		return false, f.probeFreshDegradedErr
+	}
+	return f.probeFreshDegraded, nil
+}

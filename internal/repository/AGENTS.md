@@ -31,6 +31,11 @@
   UPSERT 与 DELETE 共用同一份 fresh SQL。刷新 = **无条件重算**，不得引入单调时间戳
   守卫——`probed_at` 集合会随规则删除/编辑收缩，单调守卫会把合法的收缩重算永久跳过。
   `probe.*` 存储词表只用 `domain.ProbeConditionType*`（SQL 里不出现字面量）。
+- **`probe.quality=degraded`（labels）与投影同源**：`HasFreshDegradedCondition` 在
+  同一份 fresh 片段上**只**叠加 `outcome='fail' AND 连续答错 >= 阈值`（阈值与 outcome
+  取值由 Go 传入，SQL 不写字面量）。不得改用 `probeRuleStateWhere` 的 degraded 筛选
+  （只有 outcome/计数、没有 fresh 判据）：规则停用/编辑（revision+1）后投影删行而
+  该筛选仍命中旧格，0008 遗留格（`probed_at IS NULL`）同理 ⇒ labels 与 items 永久错位。
 - **规则删除门面是纯委托**：`Repository.DeleteProbeRule` 只返回「删规则 + 同一条语句
   取回删除前的历史命中集」（`ProbeRuleRepo.DeleteProbeRuleWithHistory`），**不**刷新
   条件投影。刷新是派生数据的 best-effort 后续（失败不影响已提交的删除、脱离请求

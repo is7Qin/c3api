@@ -113,3 +113,9 @@ func (r *Repository) RefreshProbeConditions(ctx context.Context, accountIDs []in
 func (r *Repository) ListAccountConditions(ctx context.Context, accountID int64) ([]domain.AccountCondition, error) {
 	return r.AccountConditions.ListAccountConditions(ctx, accountID)
 }
+
+// HasFreshDegradedCondition 见 AccountConditionsRepo.HasFreshDegradedCondition
+// （labels 的现算判据；与条件聚合同一 fresh 片段）。
+func (r *Repository) HasFreshDegradedCondition(ctx context.Context, accountID int64) (bool, error) {
+	return r.AccountConditions.HasFreshDegradedCondition(ctx, accountID)
+}

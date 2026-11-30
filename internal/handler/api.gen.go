@@ -643,12 +643,12 @@ type AccountCondition struct {
 // AccountConditionType condition type（`probe.availability` = 上游可用性；`probe.assertion` = 该规则断言是否成立，多规则时取 worst-of）
 type AccountConditionType string
 
-// AccountConditionsResponse `items` 来自 `account_conditions`（**批末快照**）；`labels` 由 `probe_rule_state` **现算**。两者是不同数据源，允许在 ≤1 个 interval 窗口内 不一致（调用方不得假定二者同步）。
+// AccountConditionsResponse `items` 来自 `account_conditions`（**批末快照**）；`labels` 由 `probe_rule_state` **现算**，判据与聚合**同源**（同一 fresh 片段：`probed_at` 非空 + 规则/身份代际双向 fencing）。两者是**不同时点**的同一份观测：允许在 ≤1 个探测 interval 窗口内不一致，且方向恒为 **labels 不旧于 items**（现算值 反映读时刻，items 反映最近一次刷新；现算值不可能比快照更旧）。调用方不得假定 二者同步。
 type AccountConditionsResponse struct {
 	// Items 条件行（每个 type 至多一行；无观测 = []）
 	Items []AccountCondition `json:"items"`
 
-	// Labels 现算的派生标签。当前词表：`probe.quality=degraded` ⇔ 该账号存在满足 `outcome=fail 且连续答错 ≥ 阈值` 的状态格（阈值只取 `domain.ProbeDegradedThreshold()`，前端不得复制这个数字）。空对象 = 无标签。
+	// Labels 现算的派生标签。当前词表：`probe.quality=degraded` ⇔ 该账号存在 **fresh** 状态格（`probed_at` 非空且规则/身份代际双向 fencing 通过）满足 `outcome=fail 且连续答错 ≥ 阈值`（阈值只取 `domain.ProbeDegradedThreshold()`，前端不得复制这个数字）。空对象 = 无标签。
 	Labels map[string]string `json:"labels"`
 }
 

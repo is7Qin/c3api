@@ -47,11 +47,15 @@
     服务端完成 base64，`bytes` 是**编码前**的字节数。
   - 原文只回显给发起探测的管理员/账号 owner，**绝不写日志、绝不落库**。
 - `account_conditions.go`：`GET /accounts/{id}/conditions` 的唯一实现。响应里有两个
-  **不同数据源**，契约明示、handler 不做对齐/合并：`items` = `account_conditions` 的
-  批末快照（`probe.availability` / `probe.assertion`），`labels` = 由 `probe_rule_state`
-  **现算**的派生标签（当前只有 `probe.quality=degraded`，阈值取
-  `domain.ProbeDegradedThreshold()`，本层不复制数字）。两者允许在 ≤1 个探测 interval
-  窗口内不一致。越域/缺失一律 404（走既有账号读面的作用域谓词，与
+  **不同时点**的同一份观测，契约明示、handler 不做对齐/合并：`items` = `account_conditions`
+  的批末快照（`probe.availability` / `probe.assertion`），`labels` = 由
+  `probe_rule_state` **现算**的派生标签（当前只有 `probe.quality=degraded`，阈值取
+  `domain.ProbeDegradedThreshold()`，本层不复制数字）。两者判据**同源**（labels 现算走
+  仓储的 `HasFreshDegradedCondition`，与条件聚合同一 fresh 片段：`probed_at` 非空 +
+  规则/身份代际双向 fencing），因此差异只来自时间窗：≤1 个探测 interval，且方向恒为
+  **labels 不旧于 items**（现算 vs 最近一次刷新）。两者不得改用「只有 outcome/计数的
+  degraded 筛选」——那会让停用/编辑（revision+1）后或 0008 遗留格（`probed_at IS NULL`）
+  永久挂着 `degraded`。越域/缺失一律 404（走既有账号读面的作用域谓词，与
   `/accounts/{id}/ext` 同构）；条件读不出来 ⇒ 500，**绝不**返回空列表伪装「无条件」。
   `type`/`status` 只做字符串→枚举转换；未知/空 status 归一成 `unknown`（三态里唯一
   安全的默认）。

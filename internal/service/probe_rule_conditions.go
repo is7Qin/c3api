@@ -44,8 +44,10 @@ const (
 
 // AccountConditionsView 是 GET /accounts/{id}/conditions 的读面值。
 //
-// Items 与 Labels 是**不同数据源**（前者批末快照、后者现算），允许在 ≤1 个 interval
-// 窗口内不一致——契约里明示了这一点，调用方不得假定二者同步。
+// Items 与 Labels 是**不同时点**的同一份观测：Items 是 `account_conditions` 的批末
+// 快照，Labels 按**同一 fresh 片段**现算（`HasFreshDegradedCondition`），因此差异只
+// 可能来自时间窗（≤1 个探测 interval），且方向恒为 **Labels 不旧于 Items**（现算值
+// 不可能落后于上一次刷新）。契约里明示了这一点，调用方不得假定二者同步。
 type AccountConditionsView struct {
 	Items  []domain.AccountCondition
 	Labels map[string]string
@@ -68,16 +70,17 @@ func (s *Service) GetAccountConditions(ctx context.Context, accountID int64) (Ac
 	if items == nil {
 		items = []domain.AccountCondition{}
 	}
-	// labels **现算**（不是快照）：判据复用状态列表的 degraded 筛选（同一条 SQL
-	// 谓词、同一个域阈值），只取一行作为存在性判定。
-	degraded, _, err := s.store.ListProbeRuleStates(ctx, repository.ProbeRuleStateQuery{
-		AccountID: accountID, DegradedOnly: true, Limit: 1,
-	})
+	// labels **现算**（不是快照），且判据必须与 items 的聚合**同源**：同一 fresh
+	// 片段（probed_at 非空 + 双向 fencing）+ 同一域阈值。用 `ListProbeRuleStates` 的
+	// degraded 筛选（只有 outcome/计数、没有 fresh 判据）会让两条确定性路径永久错位：
+	// ① 规则停用/编辑（revision+1）后投影删行、labels 仍读旧格；② 0008 升级后遗留
+	// 格 `probed_at IS NULL`。因此这里只问仓储一个问题：有没有 fresh 的降智格。
+	degraded, err := s.store.HasFreshDegradedCondition(ctx, accountID)
 	if err != nil {
 		return AccountConditionsView{}, mapRepoErr(err)
 	}
 	labels := make(map[string]string, 1)
-	if len(degraded) > 0 {
+	if degraded {
 		labels[probeLabelQuality] = probeLabelDegraded
 	}
 	return AccountConditionsView{Items: items, Labels: labels}, nil
