@@ -25,7 +25,9 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -392,41 +394,31 @@ func TestGroupOverridePrecomputedParity(t *testing.T) {
 
 // TestResolvePricesForGroupReadsOneSnapshotVersion 钉住「一次解析只读一份快照版本」：
 //
-//	结构门：ResolvePrices / ResolvePricesForGroup 各恰好 1 次 priceSnapshot.Load()，
-//	  共享 helper resolveBase 0 次（四张视图同版本、无撕裂读的来源保证）；
+//	结构门（**包级 AST**：扫描 internal/service 全部非测试 .go）：任何 Service 方法
+//	  体内的 priceSnapshot.Load() 调用点都必须落在白名单内，且**每个方法恰好 1 次**
+//	  （两个解析入口 + 冷路径 observe 方法；helper 一律 0 次——抽一个自行 Load 的
+//	  helper 会让一次解析读两个版本）。旧实现只扫 pricing.go，改 helper 所在文件即
+//	  可绕过；现在包级扫描无文件假设。
 //	语义门：nil 快照 → 两个入口都 false 不 panic；重载后两个入口都读到新版本。
 func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
-	// --- 结构门：AST 统计 Load() 调用次数 ---
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "pricing.go", nil, 0)
-	require.NoError(t, err)
-	counts := map[string]int{}
-	for _, decl := range f.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 {
-			continue
-		}
-		recv, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
-		if !ok {
-			continue
-		}
-		if id, ok := recv.X.(*ast.Ident); !ok || id.Name != "Service" {
-			continue
-		}
-		counts[fn.Name.Name] = countPriceSnapshotLoads(fn)
+	// --- 结构门：包级 AST 统计每方法 Load() 调用次数 ---
+	counts, files := countServicePriceSnapshotLoads(t)
+	require.Positive(t, files, "结构门必须扫到 internal/service 的非测试 .go 文件")
+	// 允许读价格快照的方法白名单（P3 读面 PriceDisplaysByGroup 落地即受同一约束；
+	// 未落地时缺席不算违规，但一旦出现就必须恰好 1 次）。
+	allowed := map[string]bool{
+		"ResolvePrices": true, "ResolvePricesForGroup": true,
+		"ResolvedPricesByModel": true, "PriceModels": true,
+		"PriceDisplayForModels": true, // 既有用户面目录读（spec §7.3：P3 删除，改 PriceDisplaysByGroup）
+		"PriceDisplaysByGroup":  true, // P3 列表投影（P2 未实现）
 	}
-	require.Equal(t, 1, counts["ResolvePrices"], "成本面入口恰好一次快照 Load")
-	require.Equal(t, 1, counts["ResolvePricesForGroup"], "售价面入口恰好一次快照 Load")
-	// 基底尾段内联在两个入口里（热路径零调用帧），不得为复用它抽一个自行 Load 的
-	// helper——那会让一次解析读两个版本。这里枚举所有 Service 方法，只允许两入口 +
-	// 两个冷路径 observe 方法（ResolvedPricesByModel / PriceModels）Load 快照。
 	for name, n := range counts {
-		switch name {
-		case "ResolvePrices", "ResolvePricesForGroup", "ResolvedPricesByModel", "PriceModels":
-			require.Equal(t, 1, n, "%s 恰好一次快照 Load", name)
-		default:
-			require.Zero(t, n, "%s 不得自行 Load 价格快照（一次解析只读一份版本）", name)
-		}
+		require.True(t, allowed[name], "%s 不得自行 Load 价格快照（一次解析只读一份版本）", name)
+		require.Equal(t, 1, n, "%s 恰好一次快照 Load（多读=可能撕裂版本，少读=未读快照）", name)
+	}
+	// 当前已知的读面 + 两个解析入口必须在包里被扫到（防扫描退化/改名后空心化）。
+	for _, name := range []string{"ResolvePrices", "ResolvePricesForGroup", "ResolvedPricesByModel", "PriceModels", "PriceDisplayForModels"} {
+		require.Contains(t, counts, name, "结构门必须覆盖 %s", name)
 	}
 
 	// --- 语义门：nil 快照两个入口都 false ---
@@ -462,6 +454,49 @@ func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 	rp, ok = svc.ResolvePricesForGroup(8, "gp-base", 0, "", at)
 	require.True(t, ok)
 	require.Equal(t, int64(111), *rp.InputPerM)
+}
+
+// countServicePriceSnapshotLoads 包级扫描 internal/service 下全部非测试 .go 文件，
+// 返回「Service 方法名 → priceSnapshot.Load() 调用次数」与扫描到的文件数。
+//
+// 之所以包级而非单文件：helper 可以放在任何文件里，单文件扫描只能守住 pricing.go
+// 由代码评审兜底——包级扫描让「新增第二个 Load 点」无论写在哪个文件都会红。
+func countServicePriceSnapshotLoads(t *testing.T) (map[string]int, int) {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	require.NoError(t, err)
+	fset := token.NewFileSet()
+	counts := map[string]int{}
+	files := 0
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		require.NoError(t, err)
+		f, err := parser.ParseFile(fset, name, src, 0)
+		require.NoError(t, err)
+		files++
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 {
+				continue
+			}
+			recv, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
+			if !ok {
+				continue
+			}
+			id, ok := recv.X.(*ast.Ident)
+			if !ok || id.Name != "Service" {
+				continue
+			}
+			if n := countPriceSnapshotLoads(fn); n > 0 {
+				counts[fn.Name.Name] += n
+			}
+		}
+	}
+	return counts, files
 }
 
 // countPriceSnapshotLoads 统计函数体内 `s.priceSnapshot.Load()` 形态的调用数。
@@ -763,11 +798,18 @@ func TestPricingSnapshotDerivedViewMemory(t *testing.T) {
 
 	s1Delta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
 	fullDelta := int64(afterFull.HeapAlloc) - int64(before.HeapAlloc)
-	t.Logf("S1 models view: models=%d heap_delta=%d bytes (%.2f B/model)", models, s1Delta,
-		float64(s1Delta)/float64(models))
-	t.Logf("S1+S2 snapshot: models=%d overrides=%d precomputed=%d heap_delta=%d bytes (%.2f B/model, %.2f B/override)",
+	s2Delta := fullDelta - s1Delta
+	// 口径说明：Delta 含 map 桶/size-class 取整的摊销，不是「单条结构体大小」。
+	// - S1 行：delta / 模型数 = models 快表 + 预计算 resolved 的**合计摊销**；
+	// - 全量行：delta / 模型数 = 含覆盖的**合计摊销**（不可当 S1 成本读）；
+	// - S2 增量行：先减 S1 再 / 覆盖数 = 覆盖槽的真实增量摊销（含嵌套 map 桶）。
+	t.Logf("S1 models view: models=%d heap_delta=%d bytes (%.2f B/model 摊销)",
+		models, s1Delta, float64(s1Delta)/float64(models))
+	t.Logf("S1+S2 total: models=%d overrides=%d precomputed=%d heap_delta=%d bytes (%.2f B/model 合计摊销，含覆盖)",
 		len(snap.models), groups*perGroup, precomputed, fullDelta,
-		float64(fullDelta)/float64(models), float64(fullDelta)/float64(groups*perGroup))
+		float64(fullDelta)/float64(models))
+	t.Logf("S2 incremental: overrides=%d heap_delta=%d bytes (%.2f B/override 真实增量摊销)",
+		groups*perGroup, s2Delta, float64(s2Delta)/float64(groups*perGroup))
 }
 
 // gpItoa 小型十进制转换（避免为测试引 strconv 的额外 import 噪声）。
