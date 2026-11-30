@@ -81,10 +81,22 @@ func probePGUser(t *testing.T, repos *repository.Repository, email string) *doma
 	return u
 }
 
+// probePGService 构造接在真仓储上的 service。
+//
+// 生产上 Probe 与 ProbeWithRaw 由**同一个** *probe.Prober 实现（见
+// cmd/server 的装配），两个注入位也必须同时接上：只接 Prober 时，供应商面与
+// 管理面的账号测试端点（PostAccountsIdTest → ProbeAccountRaw →
+// rawProber.ProbeWithRaw）会拿到 nil rawProber，返回「raw probe prober not
+// configured」并被 WriteServiceErr 折成 500 —— 那看起来像业务故障，实际只是
+// 夹具漏配了一条通道。类型断言失败直接 Fatal，让漏配在组装处就暴露。
 func probePGService(t *testing.T, repos *repository.Repository, prober service.AccountProber) *service.Service {
 	t.Helper()
+	raw, ok := prober.(service.RawAccountProber)
+	require.True(t, ok,
+		"夹具必须同时提供原文通道：%T 未实现 service.RawAccountProber ⇒ 账号测试端点会 500", prober)
 	return service.New(service.Deps{
-		Store: repos, Invalidate: service.NopInvalidator{}, EmailCodeStore: testEmailCodes, Prober: prober,
+		Store: repos, Invalidate: service.NopInvalidator{}, EmailCodeStore: testEmailCodes,
+		Prober: prober, RawProber: raw,
 	})
 }
 
@@ -122,7 +134,11 @@ func TestProbePGNoWrites(t *testing.T) {
 	svc := probePGService(t, repos, prober)
 	res, err := svc.ProbeAccount(ctx, acc.ID, service.AccountProbeRequest{Model: "m1", Format: domain.FormatOpenAIChat})
 	require.NoError(t, err)
-	require.True(t, res.Success)
+	// 断言「探测真的跑到了」，而不是 Success：d4720a80 之后账号测试路径不再产出
+	// 成功/失败结论（Ok 只表示「拿到了上游响应」= StatusCode != 0），内容判定属于
+	// 探测规则。stub 从不设 Success（它本来就不是这条路径的契约），所以这里只能
+	// 用状态码证明执行发生过；探测次数由下一行钉住。
+	require.Equal(t, 200, res.StatusCode, "探测必须真的执行到上游并拿回状态码")
 	require.Equal(t, 1, prober.calls)
 
 	require.Equal(t, beforeAcc, readSnap(), "账号行快照必须不变（revision/failed_at/updated_at/last_error）")
@@ -158,11 +174,14 @@ func TestProbeSupplierScope(t *testing.T) {
 	var got AccountTestResult
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
 	require.True(t, got.Ok, "供应商面回执 ok=true（拿到上游响应）")
-	require.Equal(t, 1, prober.calls)
+	require.Equal(t, 200, got.HttpStatus, "上游状态必须原样透出（不是 500）")
+	require.Nil(t, got.Error, "拿到响应时 error 必须为空（传输层没失败）")
+	require.Equal(t, 1, prober.rawCalls, "账号测试端点必须走原文通道")
+	require.Zero(t, prober.calls, "同一次请求不得同时走 Probe 与 ProbeWithRaw")
 
 	rec = do(foreignAcc.ID)
 	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
-	require.Equal(t, 1, prober.calls, "越域请求不得触达探测执行")
+	require.Equal(t, 1, prober.rawCalls, "越域请求不得触达探测执行")
 }
 
 // TestProbeDeletedAccountNotFound A8/PG：软删账号仍在表里（GET 单个可查），但
