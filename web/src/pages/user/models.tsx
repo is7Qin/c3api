@@ -167,8 +167,11 @@ export default function UserModels() {
                         {m.Variants.length > 0 && (
                           <div className="space-y-1 border-t pt-2">
                             <div className="text-xs font-medium text-muted-foreground">{t('user.models.variants')}</div>
-                            {m.Variants.map(v => (
-                              <div key={v.Seq} className="flex items-baseline gap-2 text-xs">
+                            {/* P4 例外（lead 裁决，spec §10.3）：组覆盖的条件规则与全局变体按
+                                「不合并去重」各自从 1 起编号，同一模型可出现重复 Seq（两层各一条
+                                seq=1）⇒ React key 不能只用 v.Seq，用「seq + 渲染序」复合键。 */}
+                            {m.Variants.map((v, i) => (
+                              <div key={`${v.Seq}-${i}`} className="flex items-baseline gap-2 text-xs">
                                 <span className="shrink-0 tabular-nums text-muted-foreground">#{v.Seq}</span>
                                 <span className="text-muted-foreground" title={condSummary(t, variantCondition(v))}>
                                   {condSummary(t, variantCondition(v))}
