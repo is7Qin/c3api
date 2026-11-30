@@ -85,6 +85,44 @@ func requireGPOEqual(t *testing.T, want, got *domain.GroupPriceOverride) {
 		require.Equal(t, w.SetImgInTokPerM, g.SetImgInTokPerM)
 		require.Equal(t, w.SetImgOutTokPerM, g.SetImgOutTokPerM)
 		require.Equal(t, w.SetPricePerImage, g.SetPricePerImage)
+		// I1 契约：Replace 同事务回读 ⇒ 回显规则带持久化时间戳（非零），与随后
+		// Get 的真值一致。这里要求读面必然非零；相等性由 echo 用例逐字段断言。
+		require.False(t, g.CreatedAt.IsZero(), "规则回显必须带持久化 created_at（I1）")
+		require.False(t, g.UpdatedAt.IsZero(), "规则回显必须带持久化 updated_at（I1）")
+	}
+}
+
+// TestPGGroupPriceOverrideReplaceEchoesPersistedTimestamps P3 审 I1：Replace 的
+// **返回对象**（管理面 PUT 响应回显源）必须携带持久化 created_at/updated_at，且与
+// 随后 GET 的持久化真值逐字段相等（Mode/Seq/规则效果/时间戳）。
+func TestPGGroupPriceOverrideReplaceEchoesPersistedTimestamps(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	g := seedPGGroup(t, repos, "gpo-echo-g")
+
+	rules := []*domain.PriceVariant{gpoRule(1, 11), gpoRule(2, 22)}
+	echo := replaceViaTx(t, repos, g.ID, "m-echo", new(domain.PriceModeCall), rules)
+	require.NotNil(t, echo)
+	require.Len(t, echo.Rules, len(rules))
+	for i := range echo.Rules {
+		require.False(t, echo.Rules[i].CreatedAt.IsZero(), "PUT 回显规则 %d created_at 不得为零值", i)
+		require.False(t, echo.Rules[i].UpdatedAt.IsZero(), "PUT 回显规则 %d updated_at 不得为零值", i)
+	}
+
+	got, err := repos.GetGroupPriceOverride(ctx, g.ID, "m-echo")
+	require.NoError(t, err)
+	require.Equal(t, echo.GroupID, got.GroupID)
+	require.Equal(t, echo.Model, got.Model)
+	require.Equal(t, echo.Mode, got.Mode)
+	require.Len(t, got.Rules, len(echo.Rules))
+	for i := range echo.Rules {
+		require.Equal(t, echo.Rules[i].Seq, got.Rules[i].Seq)
+		require.Equal(t, echo.Rules[i].SetInputPerM, got.Rules[i].SetInputPerM)
+		require.Equal(t, echo.Rules[i].SetPricePerCall, got.Rules[i].SetPricePerCall)
+		require.Equal(t, echo.Rules[i].CreatedAt, got.Rules[i].CreatedAt,
+			"PUT 回显 created_at 必须等于随后 GET 的持久化真值")
+		require.Equal(t, echo.Rules[i].UpdatedAt, got.Rules[i].UpdatedAt,
+			"PUT 回显 updated_at 必须等于随后 GET 的持久化真值")
 	}
 }
 

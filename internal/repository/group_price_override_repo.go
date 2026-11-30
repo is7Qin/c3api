@@ -143,11 +143,17 @@ func (r *GroupPriceOverrideRepo) Count(ctx context.Context, groupID int64) (int6
 }
 
 // Replace 整体替换一个 (group, model) 覆盖（tx 版，不自开事务）：ON CONFLICT
-// DO UPDATE mode/updated_at RETURNING id → 删旧子行 → 逐条 INSERT 新规则。
+// DO UPDATE mode/updated_at RETURNING id → 删旧子行 → 逐条 INSERT 新规则 →
+// **同事务回读**持久化行。
 //
 // mode 由 service 归一后传入（spec §4.5 ④a：全局基底存在 ⇒ nil），repo 不做
 // 跨表判定。整个替换在调用方事务里：任一条 INSERT 失败（seq 重复/CHECK/超长
 // model）⇒ 整体回滚，旧配置零损伤。
+//
+// 回读是契约要求（P3 审 I1）：返回对象要给管理面 PUT 响应回显，而
+// rules.created_at/updated_at 只有 DB 知道；构造零时间对象会让 PUT 回显与紧随
+// 其后的 GET 自相矛盾。INNER JOIN 口径下「零规则」父行不可见，故空规则（生产
+// 写面已短路到 Delete，不可达）保持构造回显。
 func (r *GroupPriceOverrideRepo) Replace(ctx context.Context, groupID int64, model string,
 	mode *domain.PriceMode, rules []*domain.PriceVariant) (*domain.GroupPriceOverride, error) {
 	var modeArg any
@@ -170,7 +176,14 @@ func (r *GroupPriceOverrideRepo) Replace(ctx context.Context, groupID int64, mod
 			return nil, err
 		}
 	}
-	return &domain.GroupPriceOverride{GroupID: groupID, Model: model, Mode: mode, Rules: rules}, nil
+	if len(rules) == 0 {
+		return &domain.GroupPriceOverride{GroupID: groupID, Model: model, Mode: mode}, nil
+	}
+	persisted, err := r.Get(ctx, groupID, model)
+	if err != nil {
+		return nil, fmt.Errorf("reload replaced group price override: %w", err)
+	}
+	return persisted, nil
 }
 
 // upsertOverride INSERT ... ON CONFLICT DO UPDATE RETURNING id，返回父行 id。
