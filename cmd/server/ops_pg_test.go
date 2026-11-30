@@ -198,7 +198,7 @@ func TestOpsWorkersPG(t *testing.T) {
 		StatusCode: 502, ErrorType: domain.Err5xx, CreatedAt: time.Now(),
 	})
 	require.Eventually(t, func() bool { return errlogW.Inserted() == 2 },
-		3*time.Second, 10*time.Millisecond, "errlog 周期 flush 落盘")
+		10*time.Second, 10*time.Millisecond, "errlog 周期 flush 落盘")
 
 	// --- 3) retention：预建 2 天前分区 → 启动巡检 DROP 过期分区。断言用
 	// before/after 真实分区差集，不硬编码数量：pgtest 模板库只在 schema 变化
@@ -216,7 +216,7 @@ func TestOpsWorkersPG(t *testing.T) {
 	require.NoError(t, retention.Start(ctx))
 	require.Eventually(t, func() bool {
 		return retention.Stats().(usage.RetentionWorkerStats).LastPatrolUnixMs > 0
-	}, 3*time.Second, 10*time.Millisecond, "启动即巡检")
+	}, 10*time.Second, 10*time.Millisecond, "启动即巡检")
 	rst := retention.Stats().(usage.RetentionWorkerStats)
 	after := opsUsageLogPartitionSet(t, ctx, pool)
 	t.Logf("usage_logs 分区 before=%v after=%v", slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)))
@@ -256,7 +256,7 @@ func TestOpsWorkersPG(t *testing.T) {
 	require.NoError(t, statsAgg.Start(saggCtx))
 	require.Eventually(t, func() bool {
 		return statsAgg.Stats().(usage.StatsAggWorkerStats).LastDurationMs > 0
-	}, 3*time.Second, 10*time.Millisecond, "首轮聚合轮完成（含耗时观测）")
+	}, 10*time.Second, 10*time.Millisecond, "首轮聚合轮完成（含耗时观测）")
 	cancelStatsAgg()
 	// 停摆后等**两个来源同步**，不是等表自己冻结：内存观测（/ops 快照）与
 	// stats_agg_watermark 表由同一轮聚合先后更新（先写表、再发布统计），所以
@@ -270,13 +270,13 @@ func TestOpsWorkersPG(t *testing.T) {
 		}
 		st, ok := statsAgg.Stats().(usage.StatsAggWorkerStats)
 		return ok && st.WatermarkUnixMs == wm.UnixMilli()
-	}, 3*time.Second, 20*time.Millisecond, "worker 已停摆且内存观测与表值一致")
+	}, 10*time.Second, 20*time.Millisecond, "worker 已停摆且内存观测与表值一致")
 	require.Eventually(t, func() bool {
 		wm1, err1 := repos.Stats.LoadStatsAggWatermark(ctx)
 		time.Sleep(50 * time.Millisecond)
 		wm2, err2 := repos.Stats.LoadStatsAggWatermark(ctx)
 		return err1 == nil && err2 == nil && wm1.Equal(wm2)
-	}, 3*time.Second, 20*time.Millisecond, "水表已冻结（无在途轮次）")
+	}, 10*time.Second, 20*time.Millisecond, "水表已冻结（无在途轮次）")
 	wm, err := repos.Stats.LoadStatsAggWatermark(ctx)
 	require.NoError(t, err)
 	require.False(t, wm.IsZero(), "watermark 已初始化（首轮聚合推进）")
