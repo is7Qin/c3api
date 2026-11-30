@@ -420,15 +420,34 @@ func (s *Service) ListPriceVariants(ctx context.Context, model string) ([]*domai
 	return s.store.ListPriceVariants(ctx, model)
 }
 
+// validatePriceRuleEffects 规则效果校验的**唯一实现**（全局价格变体与分组覆盖规则
+// 共用）：至少一个效果（mult_bp 或 8 个 set_*）+ multiplier 万分数范围
+// [0,100000]（= 正常值 [0,10]，溢出钳制在解析核另有防御，写面必须拒绝）。
+// kind 只用于错误文案（"variant"/"rule"），不参与判定。
+//
+// 为什么共享：效果字段清单若分叉（新增一个 set_* 只加一边），写面会拒绝解析面
+// 认可的值（或反之），属于静默契约漂移。条件字段清单同理（domain.IsUnconditionalRule）。
+func validatePriceRuleEffects(kind string, rules []*domain.PriceVariant) error {
+	for i, r := range rules {
+		if r == nil {
+			return fmt.Errorf("%w: %s %d is null", ErrInvalidInput, kind, i)
+		}
+		hasEffect := r.MultBP != nil || r.SetInputPerM != nil || r.SetOutputPerM != nil ||
+			r.SetCacheReadPerM != nil || r.SetCacheCreationPerM != nil || r.SetPricePerCall != nil ||
+			r.SetImgInTokPerM != nil || r.SetImgOutTokPerM != nil || r.SetPricePerImage != nil
+		if !hasEffect {
+			return fmt.Errorf("%w: %s seq %d requires at least one effect", ErrInvalidInput, kind, r.Seq)
+		}
+		if r.MultBP != nil && (*r.MultBP < 0 || *r.MultBP > 100000) {
+			return fmt.Errorf("%w: %s seq %d multiplier must be in [0,10]", ErrInvalidInput, kind, r.Seq)
+		}
+	}
+	return nil
+}
+
 func (s *Service) ReplacePriceVariants(ctx context.Context, model string, variants []*domain.PriceVariant) ([]*domain.PriceVariant, error) {
-	// effect at-least-one check mirrored
-	for _, v := range variants {
-		if v.MultBP == nil && v.SetInputPerM == nil && v.SetOutputPerM == nil && v.SetCacheReadPerM == nil && v.SetCacheCreationPerM == nil && v.SetPricePerCall == nil && v.SetImgInTokPerM == nil && v.SetImgOutTokPerM == nil && v.SetPricePerImage == nil {
-			return nil, fmt.Errorf("%w: variant seq %d requires at least one effect", ErrInvalidInput, v.Seq)
-		}
-		if v.MultBP != nil && (*v.MultBP < 0 || *v.MultBP > 100000) {
-			return nil, fmt.Errorf("%w: variant seq %d multiplier must be in [0,10]", ErrInvalidInput, v.Seq)
-		}
+	if err := validatePriceRuleEffects("variant", variants); err != nil {
+		return nil, err
 	}
 	// entry existence check? allow variants for non-existent model? For now allow but warn; service layer still writes.
 	out, err := s.store.ReplacePriceVariants(ctx, model, variants)

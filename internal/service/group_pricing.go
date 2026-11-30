@@ -230,28 +230,22 @@ func projectGroupOverrideMode(snap *priceSnapshot, ov *domain.GroupPriceOverride
 	}
 }
 
-// normalizeGroupPriceRules ③ 通用规则校验并返回按 Seq 升序的规则副本（副本绝不复用
-// 调用方指针：写库后 service 返回的规则与快照共享只读内存，调用方不得再改）。
+// normalizeGroupPriceRules ③ 通用规则校验并返回按 Seq 升序的规则副本。
 //
-// 口径与 ReplacePriceVariants 一致（效果至少其一、mult_bp ∈ [0,100000]），额外
-// 增加组规则新增的 ③b：seq ≥ 1 且唯一（有序语义；不依赖 repo 唯一约束→500——
-// 现状 variants 的 dup seq 就是 repo 普通 error，组规则不得照抄）。
+// 效果/match 校验与全局变体共用 validatePriceRuleEffects（唯一实现，防字段清单
+// 分叉）；本函数额外增加组规则 ③b：seq ≥ 1 且唯一（有序语义；不依赖 repo 唯一
+// 约束→500——现状 variants 的 dup seq 就是 repo 普通 error，组规则不得照抄）。
+//
+// 副本纪律：复制规则结构体（Model 回填）并按 seq 升序；但 MultBP/条件/效果**指针
+// 与调用方共享**（快照不可变契约，冷路径不深拷贝 9 个指针）。调用方（handler 等）
+// 在调用后不得再改写这些指针指向的值。
 func normalizeGroupPriceRules(model string, rules []*domain.PriceVariant) ([]*domain.PriceVariant, error) {
+	if err := validatePriceRuleEffects("rule", rules); err != nil {
+		return nil, err
+	}
 	out := make([]*domain.PriceVariant, 0, len(rules))
 	seen := make(map[int]struct{}, len(rules))
-	for i, r := range rules {
-		if r == nil {
-			return nil, fmt.Errorf("%w: rule %d is null", ErrInvalidInput, i)
-		}
-		hasEffect := r.MultBP != nil || r.SetInputPerM != nil || r.SetOutputPerM != nil ||
-			r.SetCacheReadPerM != nil || r.SetCacheCreationPerM != nil || r.SetPricePerCall != nil ||
-			r.SetImgInTokPerM != nil || r.SetImgOutTokPerM != nil || r.SetPricePerImage != nil
-		if !hasEffect {
-			return nil, fmt.Errorf("%w: rule seq %d requires at least one effect", ErrInvalidInput, r.Seq)
-		}
-		if r.MultBP != nil && (*r.MultBP < 0 || *r.MultBP > 100000) {
-			return nil, fmt.Errorf("%w: rule seq %d multiplier must be in [0,10]", ErrInvalidInput, r.Seq)
-		}
+	for _, r := range rules {
 		if r.Seq < 1 {
 			return nil, fmt.Errorf("%w: rule seq must be >= 1 (got %d)", ErrInvalidInput, r.Seq)
 		}
@@ -282,7 +276,7 @@ func validateStandaloneGroupPriceOverride(model string, mode *domain.PriceMode, 
 	uncond := 0
 	var baseRule *domain.PriceVariant
 	for _, r := range rules {
-		if groupRuleIsUnconditional(r) {
+		if domain.IsUnconditionalRule(r) {
 			uncond++
 			baseRule = r
 		}
@@ -321,11 +315,4 @@ func validateStandaloneGroupPriceOverride(model string, mode *domain.PriceMode, 
 	}
 	// ④h 条件规则稀疏（只配部分字段）允许——无需校验。
 	return nil
-}
-
-// groupRuleIsUnconditional 条件全空 = 通配（与 domain.ruleIsUnconditional 同义；
-// 判据是「全 nil」而不是「零值」，绝不能把显式 0 条件当成未配置）。
-func groupRuleIsUnconditional(r *domain.PriceVariant) bool {
-	return r.ServiceTier == nil && r.CtxMin == nil && r.CtxMax == nil &&
-		r.TimeStart == nil && r.TimeEnd == nil && r.DowMask == nil
 }
