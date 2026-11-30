@@ -24,18 +24,72 @@ import (
 //  3. 返回的 VariantSeq 只记录**全局变体** seq；组规则命中不写（同「命中哪条组
 //     规则不进 usage_logs」口径）。
 //
-// nil override 与 P1 之前的路径逐位等价，仅多一次 nil 判断；热路径零分配
-// （无 set_* 命中时只做指针复制）。
+// 热路径（entry != nil）按 **spec §4.3 r4.2** 刻意内联 BASE 的基底字面量 + 首中
+// 变体循环：P1 实测把这段抽成 helper 后 variant-hit 路径 +8.45%（applyEffect 体量
+// 606 远超 Go 内联预算 80 ⇒ 每次命中一次真实调用并迫使 rp spill），违反「特性未
+// 使用时零额外消耗」。因此 firstMatch/applyEffect 只服务 override 层与自立价路径
+// （BASE 的基底字面量/变体循环也不再抽 helper），特性未启用时解析只多一次
+// `override != nil` 判断、0 分配。行为对照基线就是内联版本（price_resolve_test.go
+// 全绿 + TestResolveEntryPricesExtractionParity 的 legacy 副本逐值对拍）。
 func ResolveEntryPrices(entry *PriceEntry, variants []*PriceVariant,
 	override *GroupPriceOverride, tier string, promptTokens int64, at time.Time) (ResolvedPrices, bool) {
 	if entry != nil {
-		rp := baseFromEntry(entry)
-		if v := firstMatch(variants, tier, promptTokens, at); v != nil {
+		// —— 与 BASE price_resolve.go:22-74 逐字一致的内联热路径（勿抽 helper）——
+		rp := ResolvedPrices{
+			Mode:           entry.Mode,
+			InputPerM:      entry.InputPerM,
+			OutputPerM:     entry.OutputPerM,
+			CacheReadPerM:  entry.CacheReadPerM,
+			CacheWritePerM: entry.CacheWritePerM,
+			PricePerCall:   entry.PricePerCall,
+			ImgInTokPerM:   entry.ImgInTokPerM,
+			ImgOutTokPerM:  entry.ImgOutTokPerM,
+			PricePerImage:  entry.PricePerImage,
+			Provider:       entry.Provider,
+		}
+		for _, v := range variants {
+			if !variantMatches(v, tier, promptTokens, at) {
+				continue
+			}
 			seq := v.Seq
 			rp.VariantSeq = &seq
-			applyEffect(&rp, v)
+			if v.MultBP != nil {
+				mult := int64(*v.MultBP)
+				if mult < 0 {
+					mult = 0
+				} else if mult > 100000 {
+					mult = 100000
+				}
+				applyMult := func(p **int64) {
+					if *p != nil {
+						val := (**p*mult + 5000) / 10000
+						if val < 0 {
+							return
+						}
+						setInt64Ptr(p, &val) // copy new pointer; never alias snapshot-owned memory
+					}
+				}
+				applyMult(&rp.InputPerM)
+				applyMult(&rp.OutputPerM)
+				applyMult(&rp.CacheReadPerM)
+				applyMult(&rp.CacheWritePerM)
+				applyMult(&rp.PricePerCall)
+				applyMult(&rp.ImgInTokPerM)
+				applyMult(&rp.ImgOutTokPerM)
+				applyMult(&rp.PricePerImage)
+			}
+			setInt64Ptr(&rp.InputPerM, v.SetInputPerM)
+			setInt64Ptr(&rp.OutputPerM, v.SetOutputPerM)
+			setInt64Ptr(&rp.CacheReadPerM, v.SetCacheReadPerM)
+			setInt64Ptr(&rp.CacheWritePerM, v.SetCacheCreationPerM)
+			setInt64Ptr(&rp.PricePerCall, v.SetPricePerCall)
+			setInt64Ptr(&rp.ImgInTokPerM, v.SetImgInTokPerM)
+			setInt64Ptr(&rp.ImgOutTokPerM, v.SetImgOutTokPerM)
+			setInt64Ptr(&rp.PricePerImage, v.SetPricePerImage)
+			break
 		}
 		if override != nil {
+			// 组规则层只在特性启用时执行：同一规则语言首中一条，叠加在全局结果上。
 			// 有 base 时无条件规则就是普通规则层（照常参与首中），不再特殊降解。
 			if r := firstMatch(override.Rules, tier, promptTokens, at); r != nil {
 				applyEffect(&rp, r)
@@ -66,26 +120,12 @@ func ResolveEntryPrices(entry *PriceEntry, variants []*PriceVariant,
 	return rp, true
 }
 
-// baseFromEntry 从全局价格条目拷出基底分量（指针共享只读快照内存；未被 set_* 覆盖
-// 的分量保持原指针，零分配）。
-func baseFromEntry(entry *PriceEntry) ResolvedPrices {
-	return ResolvedPrices{
-		Mode:           entry.Mode,
-		InputPerM:      entry.InputPerM,
-		OutputPerM:     entry.OutputPerM,
-		CacheReadPerM:  entry.CacheReadPerM,
-		CacheWritePerM: entry.CacheWritePerM,
-		PricePerCall:   entry.PricePerCall,
-		ImgInTokPerM:   entry.ImgInTokPerM,
-		ImgOutTokPerM:  entry.ImgOutTokPerM,
-		PricePerImage:  entry.PricePerImage,
-		Provider:       entry.Provider,
-	}
-}
-
 // firstMatch 返回按 seq 升序**第一条**条件全过的变体/规则；无命中 nil。
 // 首中即停是唯一匹配语义（不引入优先级算术）；nil 条目跳过（装配错误防御，
 // 生产装载不会产生 nil）。
+//
+// 只服务组覆盖层与自立价路径：未启用特性的热路径按 spec §4.3 r4.2 保持内联，
+// **不**经过本函数（抽取实测使 variant-hit 路径 +8.45%）。
 func firstMatch(list []*PriceVariant, tier string, promptTokens int64, at time.Time) *PriceVariant {
 	for _, v := range list {
 		if v != nil && variantMatches(v, tier, promptTokens, at) {
@@ -98,9 +138,9 @@ func firstMatch(list []*PriceVariant, tier string, promptTokens int64, at time.T
 // applyEffect 应用一条变体/组规则的效果：先 mult_bp（钳制 [0,100000] 后对**当前
 // 全部已定价分量**乘算并取整），再 8 个 set_* 绝对覆盖。无返回值：rp 就地更新。
 //
-// 注：本函数体量超出 Go 内联预算（8 个 mult 分量 + 8 个 set 分量），因此每次命中
-// 变体/规则是一次真实调用；这是 spec §4.3 要求抽出唯一效果实现的直接代价，P1 报告
-// 记录了它相对抽取前内联版本的基准差异（无覆盖路径 0 分配不变）。
+// 只服务组覆盖层与自立价路径（特性启用后才执行）：体量 606 超出 Go 内联预算 80，
+// 每次调用都是真实函数调用——因此 spec §4.3 r4.2 明确要求**不**把它用于未启用特性
+// 的热路径（BASE 那段实现逐字内联在 ResolveEntryPrices 里）。
 func applyEffect(rp *ResolvedPrices, v *PriceVariant) {
 	if v.MultBP != nil {
 		mult := int64(*v.MultBP)

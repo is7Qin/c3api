@@ -18,9 +18,14 @@ import (
 //
 // 本文件在解析核新增 `override *GroupPriceOverride` 参数**之前**落地（规格 §8.1
 // 基线测量流程第 1 步）：它测的就是未来「特性未使用（无覆盖）」路径的等价体——
-// 同一个 `Service.ResolvePrices`、同一份快照、同一个解析核，唯一差异是解析核里
-// 多一次 `override != nil` 判断。P2 抽出 `resolveSnap` 后必须用同一组数据复测本
-// 基准，并以这里记录的数字对照（差异 <3% 或给出数字级解释）。
+// 同一个 `Service.ResolvePrices`、同一份快照、同一个解析核，特性未启用时的唯一
+// 差异是解析核里多一次 `override != nil` 判断。
+//
+// 验收口径按 spec §8.1 r4.2：主基准 `BenchmarkResolvePrices` 之外，另用
+// `BenchmarkResolvePricesMissPath`（无变体命中）与 `BenchmarkResolvePricesVariantHit`
+// （全局变体首中）**分路径**各对 BASE 求 A/B benchstat，两条都必须 <3%（噪声级）。
+// 这正是 r4.2 裁定「热路径保持 BASE 内联」的机械判据：P1 曾把 effect 应用抽成
+// helper，实测 variant-hit +8.45%，已按 spec §4.3 r4.2 回退为内联。
 //
 // 数据形态固定（不随 seed 变化）：
 //   - bench-base：token 模式基底（input/output/cache_read），全局变体条件不命中
@@ -70,7 +75,7 @@ func newPricingBenchSvc(tb testing.TB) *Service {
 
 // TestResolvePricesNoOverrideAllocs 是「特性未使用 ⇒ 热路径 0 分配」的机器门
 // （规格 §8.1 / 验收 A5 基线部分）：无覆盖快照 + 无变体命中时，解析核只做指针
-// 复制，`AllocsPerRun` 必须是 0。改动解析核（抽 helper、加 override 参数）后这条
+// 复制，`AllocsPerRun` 必须是 0。改动解析核（热路径内联边界、加 override 参数）后
 // 一旦变红，就是新增了热路径分配。
 func TestResolvePricesNoOverrideAllocs(t *testing.T) {
 	svc := newPricingBenchSvc(t)
@@ -108,8 +113,9 @@ func BenchmarkResolvePrices(b *testing.B) {
 }
 
 // BenchmarkResolvePricesMissPath 把上面混合基准的「基底路径」单独量出来：这是绝大多数
-// 模型的形态（无变体命中），也是「特性未使用 ⇒ 热路径零变化」的主判据——P1 抽出
-// 默认/首中/效果三个 helper 并加 override 参数后，这条路径只允许多一次 nil 判断。
+// 模型的形态（无变体命中），也是「特性未使用 ⇒ 热路径零变化」的主判据——热路径按
+// spec §4.3 r4.2 保持 BASE 内联，加 override 参数后这条路径只允许多一次 nil 判断，
+// A/B 必须 <3%（噪声级、0 分配）。
 func BenchmarkResolvePricesMissPath(b *testing.B) {
 	svc := newPricingBenchSvc(b)
 	at := benchmarkResolvePricesAt()
@@ -123,9 +129,10 @@ func BenchmarkResolvePricesMissPath(b *testing.B) {
 	}
 }
 
-// BenchmarkResolvePricesVariantHit 是「全局变体首中」路径：P1 之后效果应用走抽出的
-// applyEffect（8 分量 mult/set 体量超出 Go 内联预算，必然是一次真实调用），本基准
-// 用于把该结构性成本与 miss 路径分开归因（报告里附 benchstat 对照）。
+// BenchmarkResolvePricesVariantHit 是「全局变体首中」路径：热路径的变体效果应用按
+// spec §4.3 r4.2 **逐字内联**（不经过 applyEffect），本基准用于机械验证它与 BASE
+// 的 A/B 必须 <3%——P1 曾因抽出 applyEffect（体量 606 > 内联预算 80）使本路径
+// +8.45%，r4.2 裁决回退后复测须回到噪声级。
 func BenchmarkResolvePricesVariantHit(b *testing.B) {
 	svc := newPricingBenchSvc(b)
 	at := benchmarkResolvePricesAt()
