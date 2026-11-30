@@ -13,7 +13,7 @@ package service
 // 极端等待下（lock_timeout）也允许 55P03 失败侧，但绝不允许两个都成功。
 // 终态断言 = 覆盖模型数 ≤ 上限（不允许两侧都写入造成 501）。
 //
-// 需要 TEST_DATABASE_URL（未设置由 pgtest 跳过，不得当绿：报告里记录实跑结果）。
+// 需要 PG（由 pgtest 的 require-PG 开关决定跳过/实跑；跳过不得当绿：报告里记录实跑结果）。
 
 import (
 	"context"
