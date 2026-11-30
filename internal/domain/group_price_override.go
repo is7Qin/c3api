@@ -79,7 +79,8 @@ func (o *GroupPriceOverride) ConditionalRules() []*PriceVariant {
 // 「全 nil 直接命中」同义：一处改条件字段时两边一起动。
 //
 // 导出供 service 写面复用（spec §4.5 ④c/④d/④g 的「恰好一条无条件规则 / 排最后 /
-// 条件规则稀疏」判定）——**全仓唯一实现**，写面不得再复制一份条件字段清单。
+// 条件规则稀疏」判定）——**写面/分类判据唯一实现**；匹配面 variantMatches 的
+// 快捷命中仍需同步条件字段（它做的是逐条件比较，不能调用分类谓词完成匹配）。
 // nil 安全（快照/测试夹具里可能出现 nil 规则位）。
 func IsUnconditionalRule(r *PriceVariant) bool {
 	if r == nil {

@@ -2819,7 +2819,7 @@ func (f *fakeStore) ListPriceEntries(_ context.Context, q repository.ListQuery, 
 }
 func (f *fakeStore) GetPriceEntry(_ context.Context, model string) (*domain.PriceEntry, error) {
 	if f.priceEntryErr != nil {
-		return nil, f.priceEntryErr // 注入普通存储错误（PUT ③④ 读取失败 → 500）
+		return nil, f.priceEntryErr // 注入普通存储错误（PUT 的 ④ GetPriceEntry 失败 → 500）
 	}
 	if e, ok := f.priceEntries[model]; ok {
 		return e, nil
