@@ -94,8 +94,8 @@ type UpstreamCaller interface {
 // 由 handleFormat 的 scanKeys 单遍提取直接判定——同语义不同入口）：gjson 顶层
 // 读取零分配；类型错误（非 string/null）→ error（WS 错误帧语义，调用方决定
 // 写出与拒绝记录）；空/未知 → TierAuto（auto 兜底，无 hasTier 返回——
-// TierPolicy 只对 priority/flex/fast 生效，auto 恒透传不策略，hasTier 无独立
-// 信息量）。
+// TierPolicy 只对 priority/flex/fast/ultrafast 四档生效，auto 恒透传不策略，
+// hasTier 无独立信息量）。
 func extractTier(body []byte) (billing.Tier, error) {
 	tierVal := gjson.GetBytes(body, "service_tier")
 	if tierVal.Type != gjson.String && tierVal.Type != gjson.Null {
@@ -215,6 +215,33 @@ func (p *Proxy) handleFormat(format domain.RequestFormat, w http.ResponseWriter,
 		p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, statusFor(err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(err))
 		return
 	}
+	// 分组级强制覆盖：命中请求在路由定稿后单点注入（唯一注入原语），并让计费
+	// 看到同一有效档位；强制优先于全局 policy。延迟到这里的策略（最终可能落在
+	// responses 的命中请求）在最终路由非 responses 时按客户端档位落地三态。
+	if rm.forceHit {
+		if route.format == domain.FormatOpenAIResponses {
+			route.body = forceServiceTier(route.body, rm.forceWire)
+			if p.bill != nil {
+				rm.tier = rm.forceTier
+			}
+			p.log.Debug("service_tier forced",
+				logx.Int64("group_id", groupID), logx.String("model", reqModel), logx.String("tier", rm.forceWire))
+		} else if rm.forceDefer {
+			// rm.tier 已是客户端档位（仅四档且 policy 非空才可能延迟到此处）。
+			switch p.bill.TierPolicy(rm.tier) {
+			case billing.TierPolicyStrip:
+				if b, serr := stripServiceTier(route.body); serr == nil {
+					route.body = b
+				}
+			case billing.TierPolicyReject:
+				// 此处尚未注册 defer leaseGuard(sel)：手工释放唯一持有的一次租约。
+				sel.HandleOrDetached().Release()
+				writeErr(w, errServiceTierRejected)
+				p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
+				return
+			}
+		}
+	}
 	// BPS has no server-side continuation: skip the Redis lookup. The id stays
 	// in the request and the SDK's normalize drops it (c3api does no body work).
 	if bpsSkipsContinuation(sel) {
@@ -313,24 +340,33 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, w http.Respo
 			return
 		}
 		tier := billing.NormalizeTier(string(tierVal))
+		// 分组级 service_tier 强制覆盖决议（与计费装配无关：billing 关闭也记录
+		// 命中，注入照走）。最终上游格式由路由决定 → 是否强制只在路由定稿后生效。
+		rm.forceTier, rm.forceWire, rm.forceHit = resolveForcedTier(rm.meta.ServiceTierForce, reqModel)
 		// service_tier 归一化 + 转发策略（计费启用才处理；auto/空/未知恒透传）：
 		// strip → 转发体删该字段；reject → 直接 400（记 ErrBilling，不转发）。
+		// 命中强制且最终可能落在 responses → 策略延迟到路由定稿后（阶段 B 由强制
+		// 覆盖，或最终非 responses 时按客户端档位落地三态）。
 		// 归一化 tier 补入已入 ctx 的 reqMeta（GC 削减 免第二次 WithValue+
 		// WithContext；非计费路径 hasTier=false → BillingTier 恒空）。
 		if p.bill != nil {
 			rm.tier = tier
 			rm.hasTier = true
-			if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast) && p.bill.TierPolicy != nil {
-				switch p.bill.TierPolicy(tier) {
-				case billing.TierPolicyStrip:
-					if body, err = stripServiceTier(body); err != nil {
-						writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
+			if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast || tier == billing.TierUltrafast) && p.bill.TierPolicy != nil {
+				if rm.forceHit && canReachResponses(format, rm.meta.ProtocolConverts) {
+					rm.forceDefer = true
+				} else {
+					switch p.bill.TierPolicy(tier) {
+					case billing.TierPolicyStrip:
+						if body, err = stripServiceTier(body); err != nil {
+							writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
+							return
+						}
+					case billing.TierPolicyReject:
+						writeErr(w, errServiceTierRejected)
+						p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
 						return
 					}
-				case billing.TierPolicyReject:
-					writeErr(w, errServiceTierRejected)
-					p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
-					return
 				}
 			}
 		}

@@ -18,8 +18,9 @@
   （`caller_converted.go`，协议转换车道）、`codex_responses_ws.go`（WS）、
   `caller_images_codex.go`；SDK 适配在 `internal/sdkbridge`。
   **分发只许经 `credential.ChannelOf`**：proxy 内直接调 `IsCodex`/`IsBPS`/`IsResponsesProvider`
-  （含方法值形式）、按凭据类型字符串分支、或引用凭据类型常量（白名单 `respImageDetectOn`
-  除外）都由 `credential_channel_gate_test.go` 的 AST 门禁禁止。
+  （含方法值形式）、按凭据类型字符串分支、或引用凭据类型常量都由
+  `credential_channel_gate_test.go` 的 AST 门禁禁止（**无白名单函数**——原
+  `respImageDetectOn` 豁免窗口已删除，写回凭据分支即红）。
 - Codex 会话路径：`codexRequestPrep` / `conversationRequest`（HTTP）与 `dialCodexWS`（WS）；
   会话簿 `proxy.Deps.Conversations`（`*codexsdk.ConversationBook`，main 恒构造）。
 - SDK 本地拒绝：`codex_local_reject.go`（`isCodexInvalidBody`、`finishCodexInvalidBody`、
@@ -86,8 +87,37 @@
   客户端头（握手头只来自 SDK）；客户端会话类头与体中的对话标识、`client_metadata` 不出网
   （`TestCodexClientIdentityNeverEgress`）。
 - **request_patch 接线顺序与零成本**（custom 模板出站修饰，spec `custom-request-patch`）：头装饰器在 aiclient 全部网关默认头之后执行，`bodyPatch` 严格在既有 body 变换（setModel / stripTier / 协议转换 / stripImageTools）之后、真正出网之前；WS 握手装饰在 Authorization / Responses-Websockets 之后，静态车道首帧只经 `relayWS` 写出、`clientFrameHook` 只 patch 客户端 `response.create` 帧（cancel 等控制帧字节不变）。头两层判据与 body 执行核心是 `internal/domain/request_patch_headers.go` 的五函数（HTTP/probe 共用 `RequestPatchHeaderDecorator`），本包只留 Selection 投影——**禁止把构造/判据复制回 proxy**。无配置 helper 一律返回 nil/原切片（零闭包、零解析、零分配）；failover 每 attempt 重算（`{api_key}` 换号换值）。**分配口径**：生产路径（闭包交给 aiclient，必然逃逸）有配置 **48 B/1 alloc**、无配置 0，`TestRequestPatchForcedEscapeOneAlloc` 硬断言；`BenchmarkRequestPatchConfiguredHeader` 的 112 B/5 比 BASE +1 alloc 是「闭包构造搬进 domain 跨包函数」的内联边界 artifact，**不作为回归口径**。**日志纪律**：成功零 patch 日志；body sjson 残余失败固定文案限频 WARN 只有一份实现——`emitBodyPatchWarn`（文案 + `template_id`/`format` 两字段，绝不打印 path/value/body）+ `bodyPatchWarnGate`（键 `template_id+format`，1min）+ 导出的 `PatchWarnFunc(log)`；HTTP/WS 走 `warnBodyPatchFailure`，probe 由组合根 `Options.PatchWarn = proxy.PatchWarnFunc(log)` 注入**同一张表**（三面不各自刷屏）；`{api_key}` 展开值与上游回显 key 在 err_logs/attempt_logs 落库前精确替换 `[redacted]`（客户端 4xx 原文面保持既有契约，不脱敏）。出站调用点由 `egress_call_sites_gate_test.go`（aiclient 方法枚举，扫描 proxy+probe：11 出站 + 4 rawJSON + probe 5、nil 白名单空集）与 `relayws_call_sites_gate_test.go`（生产 3 处）机械钉住，新增/删除调用点必须同步。
+- **分组级 service_tier 强制覆盖**（`KeyMeta.ServiceTierForce`，spec `group-service-tier-force`）：三处唯一实现——决议 `resolveForcedTier`/`canReachResponses`（`service_tier_force.go`，REST/WS 共用；热路径 nil matcher 一次判空零分配）、注入原语 `forceServiceTier`（`billing.go`，sjson 单字段 splice、重复键只改首现）、WS 首帧唯一预处理点 `prepareWSFirstFrame`（`ws_relay.go`，先模型改写 → stripTier → 强制档位；三车道调用点由 `prepare_ws_first_frame_call_sites_gate_test.go` AST 门禁钉住 codex=false/BPS=true/typed=true）——**禁止在 caller/converted/codex 复制判定或自拼首帧**。REST 决议在路由定稿后（`handleFormat` 选号/转换回退之后、续接解析之前：`route.format == responses` 才注入 `route.body`，延迟 policy 在最终非 responses 时按 `{passthrough,strip,reject}` 落地）；命中优先于全局 `service_tier_policy_*`，计费 `BillingTier` 与 wire 同源；billing 关闭也注入（注入与计费解耦）。改接线必须同步 `reqMeta`/`attemptState` 字段、门禁与 `datapath_contract_gate_test.go` 锚点。
 - 测试：只用 require；禁 `t.Parallel`、禁 `time.Sleep`（用屏障或可确定观测，例如未 Start
   的 `ContBindWorker` 的 `Queued()`、会话簿存储替身的 SaveTurns channel）。
+- **宿主工具调用计数（spec `hosted-tool-call-billing`，v7）**：`usage_logs.call_count =
+  图片张数 + web_search/file_search/web_fetch 调用数`（`ImageCalls + ToolCalls.Total()`），
+  单价列存生效均价。提取与接线的不变量：
+  - **计数与图片门解耦**：`respImageDetectOn(sel)` 只开关图片（`StripImageTools`），
+    工具计数恒开（`TestToolCountsNotGatedByStripImageTools`）。`strip_scan.go` 的
+    `scanTools` 语义不动，工具检测必须**按 `"type"` 键锚定**扫描（不能全文搜
+    `web_search`——工具参数/引文里出现该词即虚高，`TestToolCountsExtractedWithoutImageSubstring`）。
+  - **流式优先级**：`respStreamCounts` 里 done 帧累加、completed 帧**取代**（仅当
+    `response.output` 定位成功；≥2 个 completed 取最后一个）；末帧无空行（`ev.Raw`）不计
+    calls（token 照计）。`round.roll` 调 `reset()` 只清轮级计数、**保留 `imgOn`**；
+    `usageSnapshot()` 只为 `AttemptUsage` 提供图片口径（不扩义），`buildRoundLog` 才把
+    `tools` 合并进落库行。
+  - **每个 `usageTuple` 字面量必须同时带 `calls:` 与 `tools:`**——13 个构造点由
+    `usage_tuple_gate_test.go` 的 AST 门禁钉死（新增构造点要同步 `usageTupleLiteralCount`）。
+  - 提取函数与帧入口必须 `AllocsPerRun==0`（`TestOutputCountsZeroAllocs` /
+    `TestStreamCountsOnFrameZeroAlloc` / `TestClassifyResponsesFrameZeroAlloc`；
+    `BenchmarkRespOutputCounts` / `BenchmarkClassifyResponsesFrame` 是验收基准）。
+  - **一帧只解析一次 type**（spec §4.10）：`responses_frame.go` 的
+    `classifyResponsesFrame`/`classifyResponsesData` 是帧分类**唯一实现**（wire 前缀
+    快路 + `scanKeyValue` 回退 + 空行门 + event 名终态回退，零分配）；四个车道
+    （`caller_responses` / `codex_responses_http` / `caller_converted` / `ws_relay`）
+    只许接 `info.Kind` / `info.Completed` / `info.Terminal` 与
+    `respStreamCounts.onFrame`，**禁止**再写 `isResponses*` 逐谓词调用（旧谓词只留作
+    等价性 oracle；`isResponsesItemDone` 已删除）。空行门作用于计数与终态，**不**作用
+    于 usage 的 Completed（截断末帧 token 照计，#35）。
+    每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
+  - `applyBilling` 的工具分量只在模型解析成功之后查（无价早退不再查表），单类工具靠
+    该行价格指针、多类取均值快照；行缺失/错 mode 一律"免费 + NULL 快照"，**不做运行时兜底**。
 
 ## 边界
 

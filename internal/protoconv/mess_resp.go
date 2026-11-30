@@ -6,6 +6,8 @@ package protoconv
 
 import (
 	"encoding/json"
+
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 // messToRespRequest 客户端 anthropic messages 请求体 → resp 请求体。字段映射
@@ -38,7 +40,7 @@ func respToMessResponse(body []byte) ([]byte, error) {
 		"type":          "message",
 		"role":          "assistant",
 		"model":         model,
-		"content":       respOutputToMessBlocks(r),
+		"content":       respOutputToMessBlocks(r, domain.ProtocolConvertMessToResp),
 		"stop_reason":   respToMessStopReason(r),
 		"stop_sequence": nil,
 		"usage":         respUsageToMess(r),
@@ -51,7 +53,7 @@ func respToMessResponse(body []byte) ([]byte, error) {
 //
 // thinking 块**恒排在其余块之前**（Anthropic 要求 assistant turn 里 thinking 在
 // 最前，否则回放时被拒），多个 reasoning item 之间保持上游顺序。
-func respOutputToMessBlocks(r map[string]any) []any {
+func respOutputToMessBlocks(r map[string]any, dir domain.ProtocolConvert) []any {
 	var think, rest []any
 	if output, ok := arr(r, "output"); ok {
 		for _, item := range output {
@@ -114,6 +116,12 @@ func respOutputToMessBlocks(r map[string]any) []any {
 				rest = append(rest, map[string]any{
 					"type": "tool_use", "id": id, "name": name, "input": parseJSON(im["arguments"]),
 				})
+			default:
+				// 宿主（hosted）工具 item（spec 2026-11-29 §4.8）：只对三类归因，
+				// 其余类型仍走既有静默丢弃。dir 由调用点传转换器实际值。
+				if typ, isStr := im["type"].(string); isStr {
+					noteToolItemDrop(dir, typ)
+				}
 			}
 		}
 	}
@@ -414,6 +422,15 @@ func (m *StreamMapper) mapRespToMess(name string, data []byte) ([]byte, bool) {
 		item, ok := ev["item"].(map[string]any)
 		if !ok || item["type"] != "reasoning" {
 			// 其余项的收尾走 output_text.done / function_call_arguments.done。
+			// 宿主（hosted）工具 item 的收尾（spec 2026-11-29 §4.8）：messages 协议
+			// 只有 text / tool_use / thinking 三种块，web_search_call /
+			// file_search_call / image_generation_call 都没有载体 ⇒ 丢弃并归因
+			// （网关已按次计费）。只对三类归因，message / function_call 仍 no-op。
+			if ok {
+				if typ, isStr := item["type"].(string); isStr {
+					noteToolItemDrop(m.dir, typ)
+				}
+			}
 			return nil, true
 		}
 		oi := intOr0(ev, "output_index")

@@ -939,12 +939,13 @@ export default {
       "visibility": "Visibility",
       "priceMultiplier": "Price multiplier",
       "protocolConvert": "Protocol conversion",
+      "serviceTierForce": "Forced service tier",
       "createdAt": "Created at",
       "actions": "Actions"
     },
     "createdSuccess": "Group created",
     "newTitle": "New group",
-    "newDesc": "Set name, description, visibility and protocol conversion; leave the price multiplier empty for ×1",
+    "newDesc": "Set name, description, visibility, protocol conversion and forced service tiers; leave the price multiplier empty for ×1",
     "protocolConvertLabel": "Protocol conversion",
     "protocolConvert": {
       "off": "Off",
@@ -965,6 +966,22 @@ export default {
       "resp_to_chat": "resp→chat"
     },
     "protocolConvertHint": "Multiple directions can be selected at once; none selected = off (no conversion)",
+    "serviceTierForceLabel": "Forced service tier",
+    "serviceTierForceToggle": "More settings",
+    "serviceTierForceHint": "Only requests whose final upstream format is Responses are affected; takes precedence over the global service tier policy. Exact model names, case-sensitive, and each model may appear in one tier only.",
+    "serviceTierForceEditHint": "Leave untouched to keep the current config; clearing every tier turns the forced tier off (explicit clear).",
+    "serviceTierForcePlaceholder": "gpt-6.2-sol, gpt-6.2-astra",
+    "serviceTierForce": {
+      "off": "off",
+      "ultrafast": "ultrafast",
+      "priority": "priority",
+      "flex": "flex"
+    },
+    "serviceTierForceShort": {
+      "ultrafast": "ultrafast",
+      "priority": "priority",
+      "flex": "flex"
+    },
     "nameLabel": "Name",
     "namePlaceholder": "e.g. prod-web",
     "descriptionLabel": "Description",
@@ -1033,7 +1050,8 @@ export default {
       "reset": "Reset",
       "searching": "Searching…",
       "noMatch": "No matches",
-      "searchHint": "Type to search"
+      "searchHint": "Search name, or type an ID and press Enter",
+      "useId": "Use ID {{id}}"
     },
     "table": {
       "requestId": "Request ID",
@@ -1702,6 +1720,7 @@ export default {
       "tierPriority": "priority (OpenAI)",
       "tierFlex": "flex (OpenAI)",
       "tierFast": "fast (Anthropic)",
+      "tierUltrafast": "ultrafast (OpenAI)",
       "groupTier": "Service tier",
       "groupTokenRange": "Token range",
       "groupWindow": "Effective window",
@@ -1755,7 +1774,8 @@ export default {
       "mail": "Mail",
       "balanceWarning": "Balance warning",
       "payment": "Payment",
-      "customPages": "Embedded pages"
+      "customPages": "Embedded pages",
+      "captcha": "Human verification"
     },
     "labels": {
       "signup_enabled": "Open signup",
@@ -1768,6 +1788,7 @@ export default {
       "service_tier_policy_priority": "Priority tier field policy",
       "service_tier_policy_flex": "Flex tier field policy",
       "service_tier_policy_fast": "Fast tier field policy",
+      "service_tier_policy_ultrafast": "Ultrafast tier field policy",
       "mail.enabled": "Enable mail",
       "mail.register_verification": "Require email verification",
       "mail.smtp_host": "SMTP host",
@@ -1795,6 +1816,7 @@ export default {
       "service_tier_policy_priority": "How the priority tier field is handled when forwarding requests",
       "service_tier_policy_flex": "How the flex tier field is handled when forwarding requests",
       "service_tier_policy_fast": "How the fast tier field is handled when forwarding requests",
+      "service_tier_policy_ultrafast": "How the ultrafast tier field is handled when forwarding requests",
       "mail.enabled": "When disabled, registration passes and forgot-password no-ops",
       "mail.register_verification": "When enabled registration requires a code (requires mail enabled + host/from)",
       "mail.smtp_host": "SMTP host",
@@ -1899,6 +1921,31 @@ export default {
       "invalidBanner": "The saved configuration has problems — fix them before saving (editing is not blocked):",
       "reset": "Clear and reset",
       "resetConfirm": "This deletes every embedded page entry and saves an empty configuration. It cannot be undone."
+    },
+    "captcha": {
+      "title": "Human verification",
+      "desc": "Cloudflare Turnstile on the public auth pages. The five pages switch independently and the server is the only authority: a page with captcha on rejects requests that carry no valid token. Credentials are echoed back to platform admins in plain text, the same policy as the SMTP password.",
+      "enableAll": "Enable all",
+      "disableAll": "Disable all",
+      "state": {
+        "all": "All five pages enabled",
+        "some": "Some pages enabled",
+        "none": "All five pages disabled"
+      },
+      "pages": {
+        "register": "Register",
+        "register_code": "Register code",
+        "login": "Login",
+        "forgot_password": "Forgot password",
+        "reset_password": "Reset password"
+      },
+      "provider": "Provider",
+      "providerHint": "Only providers implemented by this build are listed.",
+      "sitekey": "Site key",
+      "secretKey": "Secret key",
+      "secretHint": "Sent to Cloudflare only while verifying a token and never logged; plain text here is admin-only, same as the SMTP password.",
+      "save": "Save",
+      "saving": "Saving…"
     }
   },
   "customPage": {
@@ -2932,5 +2979,17 @@ export default {
     "deleting": "Stopping…",
     "deleted": "Account stopped",
     "deleteFailed": "Operation failed"
+  },
+  "captcha": {
+    "pending": "Please complete the human verification first",
+    "failed": "Human verification failed; please try again",
+    "busy": "Too many attempts; please try again later",
+    "unavailable": "Human verification is temporarily unavailable",
+    "retry": "Retry",
+    "widgetScript": "Human verification failed to load: check your network, or disable ad blockers/proxies and reload",
+    "widgetScriptLink": "Open the script URL to test it",
+    "widgetChallenge": "Human verification failed temporarily; please retry",
+    "widgetConfig": "Human verification is misconfigured; contact your administrator (error code below)",
+    "widgetBlocked": "Human verification is unavailable; follow the message above and retry"
   }
 } as const;

@@ -5,7 +5,7 @@
 import { useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
-import { Plus, Pencil, Trash2, FolderOpen, Filter, UserPlus, X } from 'lucide-react'
+import { Plus, Pencil, Trash2, FolderOpen, Filter, UserPlus, X, ChevronDown } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
 import { ApiUnauthorized } from '@/lib/api/client'
@@ -36,10 +36,62 @@ type Group = components['schemas']['Group']
 type GroupVisibility = components['schemas']['GroupVisibility']
 type GroupProtocolConvert = components['schemas']['GroupProtocolConvert']
 type GroupAssignmentsBody = components['schemas']['GroupAssignmentsBody']
+type ServiceTierForce = components['schemas']['ServiceTierForce']
 
 // 协议转换方向（网关 internal/protoconv 消费）：4 方向可多选，全不勾 = off =
 // 不转换（off 不进数组，空勾选表达）
 const PROTOCOL_CONVERTS: GroupProtocolConvert[] = ['chat_to_resp', 'mess_to_resp', 'resp_to_mess', 'chat_to_mess', 'mess_to_chat', 'resp_to_chat']
+
+// 强制 service tier 档位（与后端契约同序）：每档一份精确模型名 allowlist。
+const SERVICE_TIER_FORCE_TIERS = ['ultrafast', 'priority', 'flex'] as const
+type ServiceTierForceTier = (typeof SERVICE_TIER_FORCE_TIERS)[number]
+
+// 表单草稿：三档各一个文本输入（逗号/空白分隔模型名）；前端只做拆分/拼接，不校验业务规则。
+type ServiceTierForceDraft = Record<ServiceTierForceTier, string>
+
+const emptyServiceTierForceDraft = (): ServiceTierForceDraft => ({ ultrafast: '', priority: '', flex: '' })
+
+// GET 值 → 草稿：模型名数组 join 回输入文本（原值无损往返）。
+const draftFromServiceTierForce = (force?: ServiceTierForce): ServiceTierForceDraft => ({
+  ultrafast: (force?.ultrafast ?? []).join(', '),
+  priority: (force?.priority ?? []).join(', '),
+  flex: (force?.flex ?? []).join(', '),
+})
+
+// 草稿 → 提交对象：逗号/空白拆分、去掉空档；全空 = {}（PUT 语义 = 显式清空）。
+const draftToServiceTierForce = (draft: ServiceTierForceDraft): ServiceTierForce => {
+  const force: ServiceTierForce = {}
+  for (const tier of SERVICE_TIER_FORCE_TIERS) {
+    const models = draft[tier].split(/[\s,]+/).filter(Boolean)
+    if (models.length > 0) force[tier] = models
+  }
+  return force
+}
+
+// 档位标签：静态字面量 key（禁止 `groups.serviceTierForce.${tier}` 模板拼接，
+// check:i18n 抽取器需看见每个 key）。
+function serviceTierForceTierLabel(t: TFunction, tier: ServiceTierForceTier): string {
+  switch (tier) {
+    case 'ultrafast':
+      return t('groups.serviceTierForce.ultrafast')
+    case 'priority':
+      return t('groups.serviceTierForce.priority')
+    case 'flex':
+      return t('groups.serviceTierForce.flex')
+  }
+}
+
+// 列表摘要短标签：同款静态字面量 key。
+function serviceTierForceTierShort(t: TFunction, tier: ServiceTierForceTier): string {
+  switch (tier) {
+    case 'ultrafast':
+      return t('groups.serviceTierForceShort.ultrafast')
+    case 'priority':
+      return t('groups.serviceTierForceShort.priority')
+    case 'flex':
+      return t('groups.serviceTierForceShort.flex')
+  }
+}
 
 // 协议转换多选切换：勾选 = 加入方向集合（同方向去重），取消 = 移除。
 const toggleConvert = (on: boolean, v: GroupProtocolConvert, cur: GroupProtocolConvert[]) =>
@@ -59,6 +111,85 @@ function ProtocolConvertCheckboxes({ value, onChange }: {
           {t(`groups.protocolConvert.${v}`)}
         </label>
       ))}
+    </div>
+  )
+}
+
+// 强制 service tier 编辑区（创建/编辑共用）：三档模型名输入 + 说明。
+function ServiceTierForceInputs({ value, onChange }: {
+  value: ServiceTierForceDraft
+  onChange: (tier: ServiceTierForceTier, text: string) => void
+}) {
+  const { t } = useTranslation()
+  return (
+    <div className="space-y-1.5">
+      <Label>{t('groups.serviceTierForceLabel')}</Label>
+      <div className="space-y-1">
+        {SERVICE_TIER_FORCE_TIERS.map(tier => (
+          <div key={tier} className="space-y-1">
+            <span className="block text-xs text-muted-foreground">{serviceTierForceTierLabel(t, tier)}</span>
+            <Input
+              value={value[tier]}
+              placeholder={t('groups.serviceTierForcePlaceholder')}
+              onChange={e => onChange(tier, e.target.value)}
+              className="h-8 text-xs"
+            />
+          </div>
+        ))}
+      </div>
+      <p className="text-xs text-muted-foreground">{t('groups.serviceTierForceHint')}</p>
+    </div>
+  )
+}
+
+// 列表摘要列：只显示非空档（如 `ultrafast×2 · priority×3`）；无配置 = off。
+function ServiceTierForceSummary({ force }: { force?: ServiceTierForce }) {
+  const { t } = useTranslation()
+  const parts = SERVICE_TIER_FORCE_TIERS
+    .map(tier => ({ tier, models: force?.[tier] ?? [] }))
+    .filter(({ models }) => models.length > 0)
+  if (parts.length === 0) {
+    return <span className="text-xs text-muted-foreground">{t('groups.serviceTierForce.off')}</span>
+  }
+  return (
+    <div className="flex flex-wrap gap-1">
+      {parts.map(({ tier, models }) => (
+        <Badge key={tier} variant="secondary" className="font-mono text-xs" title={models.join(', ')}>
+          {`${serviceTierForceTierShort(t, tier)}×${models.length}`}
+        </Badge>
+      ))}
+    </div>
+  )
+}
+
+// 「更多设置」折叠块（创建/编辑共用）：默认收起，折叠态只有一行切换控件
+// （编辑对话框额外显示当前配置摘要）；展开后才渲染三档输入、hint 与编辑语义说明。
+// 展开/收起不改变提交语义——dirty 只由输入内容变化置位。
+function ServiceTierForceSection({ open, onToggle, value, onChange, summary, showSummary = false, showEditHint = false }: {
+  open: boolean
+  onToggle: () => void
+  value: ServiceTierForceDraft
+  onChange: (tier: ServiceTierForceTier, text: string) => void
+  summary?: ServiceTierForce
+  showSummary?: boolean
+  showEditHint?: boolean
+}) {
+  const { t } = useTranslation()
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" variant="ghost" size="sm" className="-ml-2" aria-expanded={open} onClick={onToggle}>
+          <ChevronDown className={cn(open ? 'rotate-0' : '-rotate-90')} />
+          {t('groups.serviceTierForceToggle')}
+        </Button>
+        {showSummary && <ServiceTierForceSummary force={summary} />}
+      </div>
+      {open && (
+        <>
+          <ServiceTierForceInputs value={value} onChange={onChange} />
+          {showEditHint && <p className="text-xs text-muted-foreground">{t('groups.serviceTierForceEditHint')}</p>}
+        </>
+      )}
     </div>
   )
 }
@@ -388,12 +519,18 @@ export default function Groups() {
   const [createVisibility, setCreateVisibility] = useState<GroupVisibility>('public')
   const [createProtocols, setCreateProtocols] = useState<GroupProtocolConvert[]>([])
   const [createMultiplier, setCreateMultiplier] = useState('')
+  // 强制 service tier 草稿：三档文本输入；全空 = 创建时不配置（省略键）。
+  const [createForceDraft, setCreateForceDraft] = useState<ServiceTierForceDraft>(emptyServiceTierForceDraft)
+  // 高级/更多设置默认折叠，展开才渲染强制 service tier 输入。
+  const [createForceOpen, setCreateForceOpen] = useState(false)
   const openCreate = () => {
     setCreateName('')
     setCreateDescription('')
     setCreateVisibility('public')
     setCreateProtocols([])
     setCreateMultiplier('')
+    setCreateForceDraft(emptyServiceTierForceDraft())
+    setCreateForceOpen(false)
     setCreateOpen(true)
   }
   const create = useMutation({
@@ -406,6 +543,8 @@ export default function Groups() {
       }
       const m = normalizeMultiplierInput(createMultiplier, t('groups.multiplierInvalid'))
       if (m !== undefined) body.price_multiplier = m // 正常值直接提交；输入为空则省略键（后端按 ×1）
+      const force = draftToServiceTierForce(createForceDraft)
+      if (Object.keys(force).length > 0) body.service_tier_force = force // 全空档 = 省略键（无配置）
       return api.createGroup(body)
     },
     onSuccess: (_g, name) => {
@@ -424,14 +563,34 @@ export default function Groups() {
   const [editDescription, setEditDescription] = useState('')
   // 倍率用字符串态：空 = 不修改（PUT 省略键，后端保持原值）
   const [editMultiplier, setEditMultiplier] = useState('')
+  // 强制 service tier：以 GET 值预填草稿；dirty = 该区块是否改动过。
+  // 未 dirty → PUT 省略 service_tier_force（保持原值）；dirty → 提交完整对象（全量替换）。
+  const [editForceDraft, setEditForceDraft] = useState<ServiceTierForceDraft>(emptyServiceTierForceDraft)
+  const [editForceDirty, setEditForceDirty] = useState(false)
+  // 高级/更多设置默认折叠（每次打开编辑弹窗重新收起）。
+  const [editForceOpen, setEditForceOpen] = useState(false)
   // —— 删除 ——
   const [deleting, setDeleting] = useState<Group | null>(null)
+
+  const openEdit = (g: Group) => {
+    setEditTarget(g)
+    setEditName(g.Name ?? '')
+    setEditDescription(g.Description ?? '')
+    setEditVisibility(g.Visibility ?? 'public')
+    setEditProtocols(g.ProtocolConvert ?? [])
+    setEditMultiplier(g.PriceMultiplier != null ? String(g.PriceMultiplier) : '')
+    setEditForceDraft(draftFromServiceTierForce(g.ServiceTierForce))
+    setEditForceDirty(false)
+    setEditForceOpen(false)
+  }
 
   const rename = useMutation({
     mutationFn: () => {
       const body: components['schemas']['GroupCreate'] = { name: editName.trim(), description: editDescription.trim(), visibility: editVisibility, protocol_convert: editProtocols }
       const m = normalizeMultiplierInput(editMultiplier, t('groups.multiplierInvalid'))
       if (m !== undefined) body.price_multiplier = m // 正常值直接提交；输入为空则省略键（后端保持原值）
+      // 未改动 = 省略键（保持原值）；改动 = 完整对象全量替换；清空全部 = {} 显式清空。
+      if (editForceDirty) body.service_tier_force = draftToServiceTierForce(editForceDraft)
       return api.updateGroup(editTarget!.ID!, body)
     },
     onSuccess: () => {
@@ -500,7 +659,7 @@ export default function Groups() {
       ) : (
         <>
           <ScrollArea data-od-id="table-scroll-groups" className="rounded-[14px] border border-[rgba(19,45,83,0.26)] bg-[color:var(--glass-card-light)] shadow-[inset_0_1px_0_rgba(255,255,255,0.5),0_10px_36px_rgba(19,45,83,0.16)] backdrop-blur-[var(--glass-blur)] dark:bg-[color:var(--glass-card-dark)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.07),0_10px_36px_rgba(2,6,14,0.5)] dark:border-[rgba(148,180,220,0.32)]" showHorizontal>
-            <Table className="min-w-[980px]" containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
+            <Table className="min-w-[1100px]" containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
               <TableHeader>
                 <TableRow>
                   <TableHead className="w-10">
@@ -516,6 +675,7 @@ export default function Groups() {
                   <TableHead>{t('groups.table.visibility')}</TableHead>
                   <TableHead>{t('groups.table.priceMultiplier')}</TableHead>
                   <TableHead>{t('groups.table.protocolConvert')}</TableHead>
+                  <TableHead>{t('groups.table.serviceTierForce')}</TableHead>
                   <SortableHeader field="created_at" label={t('groups.table.createdAt')} active={activeSort === 'created_at'} order={order} onToggle={onColumnToggle} />
                   <TableHead className="text-right">{t('groups.table.actions')}</TableHead>
                 </TableRow>
@@ -542,11 +702,14 @@ export default function Groups() {
                         <span className="text-xs text-muted-foreground">{t('groups.protocolConvertShort.off')}</span>
                       )}
                     </TableCell>
+                    <TableCell>
+                      <ServiceTierForceSummary force={g.ServiceTierForce} />
+                    </TableCell>
                     <TableCell className="text-xs text-muted-foreground">{formatDateTime(g.CreatedAt)}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-1">
                         <Button variant="ghost" size="icon-sm" title={t('groups.assignButton')} onClick={() => openAssign(g)}><UserPlus /></Button>
-                        <Button variant="ghost" size="icon-sm" title={t('common.edit')} onClick={() => { setEditTarget(g); setEditName(g.Name ?? ''); setEditDescription(g.Description ?? ''); setEditVisibility(g.Visibility ?? 'public'); setEditProtocols(g.ProtocolConvert ?? []); setEditMultiplier(g.PriceMultiplier != null ? String(g.PriceMultiplier) : '') }}><Pencil /></Button>
+                        <Button variant="ghost" size="icon-sm" title={t('common.edit')} onClick={() => openEdit(g)}><Pencil /></Button>
                         <Button variant="ghost" size="icon-sm" className="text-destructive" title={t('common.delete')} onClick={() => setDeleting(g)}><Trash2 /></Button>
                       </div>
                     </TableCell>
@@ -561,70 +724,82 @@ export default function Groups() {
 
       {/* —— 创建分组：表单（name + visibility）；创建成功仅提示，不再返回 key 明文 —— */}
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
+        <DialogContent className="flex max-h-[85vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-sm">
+          <DialogHeader className="shrink-0 px-6 pt-6">
             <DialogTitle>{t('groups.newTitle')}</DialogTitle>
             <DialogDescription>{t('groups.newDesc')}</DialogDescription>
           </DialogHeader>
-          <div className="space-y-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="grp-name">{t('groups.nameLabel')}</Label>
-              <Input
-                id="grp-name"
-                value={createName}
-                placeholder={t('groups.namePlaceholder')}
-                onChange={e => setCreateName(e.target.value)}
-                onKeyDown={e => { if (e.key === 'Enter' && createName.trim() && !create.isPending) create.mutate(createName.trim()) }}
+          {/* 中间表单主体走自定义 ScrollArea（原生滚动隐藏、自绘 thumb）：Header/Footer 固定，
+              内容超高时只在弹窗内部滚动，弹窗不被内容撑爆（ScrollArea 需显式高度约束，由
+              父级 flex + min-h-0 flex-1 提供） */}
+          <ScrollArea className="min-h-0 flex-1 px-6 py-4">
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="grp-name">{t('groups.nameLabel')}</Label>
+                <Input
+                  id="grp-name"
+                  value={createName}
+                  placeholder={t('groups.namePlaceholder')}
+                  onChange={e => setCreateName(e.target.value)}
+                  onKeyDown={e => { if (e.key === 'Enter' && createName.trim() && !create.isPending) create.mutate(createName.trim()) }}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="grp-description">{t('groups.descriptionLabel')}</Label>
+                <Textarea
+                  id="grp-description"
+                  value={createDescription}
+                  placeholder={t('groups.descriptionPlaceholder')}
+                  onChange={e => setCreateDescription(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="grp-visibility">{t('groups.visibilityLabel')}</Label>
+                <Select
+                  items={Object.fromEntries([['public', t('groups.visibilityPublic')], ['private', t('groups.visibilityPrivate')]])}
+                  value={createVisibility}
+                  onValueChange={v => setCreateVisibility(v as GroupVisibility)}
+                >
+                  <SelectTrigger id="grp-visibility" className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="public" label={t('groups.visibilityPublic')}>{t('groups.visibilityPublic')}</SelectItem>
+                    <SelectItem value="private" label={t('groups.visibilityPrivate')}>{t('groups.visibilityPrivate')}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <Label>{t('groups.protocolConvertLabel')}</Label>
+                <ProtocolConvertCheckboxes value={createProtocols} onChange={setCreateProtocols} />
+                <p className="text-xs text-muted-foreground">{t('groups.protocolConvertHint')}</p>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="grp-create-multiplier">{t('groups.multiplierLabel')}</Label>
+                <Input
+                  id="grp-create-multiplier"
+                  type="number"
+                  min={0}
+                  max={10}
+                  step={0.1}
+                  value={createMultiplier}
+                  placeholder="1"
+                  onChange={e => setCreateMultiplier(e.target.value)}
+                  onKeyDown={e => { if (e.key === 'Enter' && createName.trim() && !create.isPending) create.mutate(createName.trim()) }}
+                />
+                <p className="text-xs text-muted-foreground">{t('groups.createMultiplierHint')}</p>
+              </div>
+              <ServiceTierForceSection
+                open={createForceOpen}
+                onToggle={() => setCreateForceOpen(o => !o)}
+                value={createForceDraft}
+                onChange={(tier, text) => setCreateForceDraft(d => ({ ...d, [tier]: text }))}
               />
+              {create.isError && errMsg(create.error) && (
+                <p className="text-sm text-destructive">{errMsg(create.error)}</p>
+              )}
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="grp-description">{t('groups.descriptionLabel')}</Label>
-              <Textarea
-                id="grp-description"
-                value={createDescription}
-                placeholder={t('groups.descriptionPlaceholder')}
-                onChange={e => setCreateDescription(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="grp-visibility">{t('groups.visibilityLabel')}</Label>
-              <Select
-                items={Object.fromEntries([['public', t('groups.visibilityPublic')], ['private', t('groups.visibilityPrivate')]])}
-                value={createVisibility}
-                onValueChange={v => setCreateVisibility(v as GroupVisibility)}
-              >
-                <SelectTrigger id="grp-visibility" className="w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="public" label={t('groups.visibilityPublic')}>{t('groups.visibilityPublic')}</SelectItem>
-                  <SelectItem value="private" label={t('groups.visibilityPrivate')}>{t('groups.visibilityPrivate')}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-1.5">
-              <Label>{t('groups.protocolConvertLabel')}</Label>
-              <ProtocolConvertCheckboxes value={createProtocols} onChange={setCreateProtocols} />
-              <p className="text-xs text-muted-foreground">{t('groups.protocolConvertHint')}</p>
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="grp-create-multiplier">{t('groups.multiplierLabel')}</Label>
-              <Input
-                id="grp-create-multiplier"
-                type="number"
-                min={0}
-                max={10}
-                step={0.1}
-                value={createMultiplier}
-                placeholder="1"
-                onChange={e => setCreateMultiplier(e.target.value)}
-                onKeyDown={e => { if (e.key === 'Enter' && createName.trim() && !create.isPending) create.mutate(createName.trim()) }}
-              />
-              <p className="text-xs text-muted-foreground">{t('groups.createMultiplierHint')}</p>
-            </div>
-            {create.isError && errMsg(create.error) && (
-              <p className="text-sm text-destructive">{errMsg(create.error)}</p>
-            )}
-          </div>
-          <DialogFooter>
+          </ScrollArea>
+          {/* p-0 自管内边距：页脚 mx-0 mb-0 抵消 DialogFooter 默认的 -mx-4 -mb-4 */}
+          <DialogFooter className="mx-0 mb-0 shrink-0 rounded-b-[14px] border-t bg-muted/10 px-6 py-5">
             <Button variant="outline" onClick={() => setCreateOpen(false)} disabled={create.isPending}>{t('common.cancel')}</Button>
             <Button onClick={() => create.mutate(createName.trim())} disabled={create.isPending || !createName.trim()}>
               {create.isPending ? t('common.creating') : t('common.create')}
@@ -635,62 +810,80 @@ export default function Groups() {
 
       {/* —— 编辑（name + visibility） —— */}
       <Dialog open={!!editTarget} onOpenChange={o => { if (!o && !rename.isPending) setEditTarget(null) }}>
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
+        <DialogContent className="flex max-h-[85vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-sm">
+          <DialogHeader className="shrink-0 px-6 pt-6">
             <DialogTitle>{t('groups.editTitle', { id: editTarget?.ID ?? 0 })}</DialogTitle>
           </DialogHeader>
-          <div className="space-y-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="grp-edit-name">{t('groups.nameLabel')}</Label>
-              <Input id="grp-edit-name" value={editName} onChange={e => setEditName(e.target.value)} />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="grp-edit-description">{t('groups.descriptionLabel')}</Label>
-              <Textarea
-                id="grp-edit-description"
-                value={editDescription}
-                placeholder={t('groups.descriptionPlaceholder')}
-                onChange={e => setEditDescription(e.target.value)}
+          {/* 中间表单主体走自定义 ScrollArea（原生滚动隐藏、自绘 thumb）：Header/Footer 固定，
+              内容超高时只在弹窗内部滚动，弹窗不被内容撑爆（ScrollArea 需显式高度约束，由
+              父级 flex + min-h-0 flex-1 提供） */}
+          <ScrollArea className="min-h-0 flex-1 px-6 py-4">
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="grp-edit-name">{t('groups.nameLabel')}</Label>
+                <Input id="grp-edit-name" value={editName} onChange={e => setEditName(e.target.value)} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="grp-edit-description">{t('groups.descriptionLabel')}</Label>
+                <Textarea
+                  id="grp-edit-description"
+                  value={editDescription}
+                  placeholder={t('groups.descriptionPlaceholder')}
+                  onChange={e => setEditDescription(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="grp-edit-visibility">{t('groups.visibilityLabel')}</Label>
+                <Select
+                  items={Object.fromEntries([['public', t('groups.visibilityPublic')], ['private', t('groups.visibilityPrivate')]])}
+                  value={editVisibility}
+                  onValueChange={v => setEditVisibility(v as GroupVisibility)}
+                >
+                  <SelectTrigger id="grp-edit-visibility" className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="public" label={t('groups.visibilityPublic')}>{t('groups.visibilityPublic')}</SelectItem>
+                    <SelectItem value="private" label={t('groups.visibilityPrivate')}>{t('groups.visibilityPrivate')}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <Label>{t('groups.protocolConvertLabel')}</Label>
+                <ProtocolConvertCheckboxes value={editProtocols} onChange={setEditProtocols} />
+                <p className="text-xs text-muted-foreground">{t('groups.protocolConvertHint')}</p>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="grp-edit-multiplier">{t('groups.multiplierLabel')}</Label>
+                <Input
+                  id="grp-edit-multiplier"
+                  type="number"
+                  min={0}
+                  max={10}
+                  step={0.1}
+                  value={editMultiplier}
+                  onChange={e => setEditMultiplier(e.target.value)}
+                  onKeyDown={e => { if (e.key === 'Enter' && editName.trim() && !rename.isPending) rename.mutate() }}
+                />
+                <p className="text-xs text-muted-foreground">{t('groups.multiplierHint')}</p>
+              </div>
+              <ServiceTierForceSection
+                open={editForceOpen}
+                onToggle={() => setEditForceOpen(o => !o)}
+                value={editForceDraft}
+                onChange={(tier, text) => {
+                  setEditForceDraft(d => ({ ...d, [tier]: text }))
+                  setEditForceDirty(true)
+                }}
+                summary={draftToServiceTierForce(editForceDraft)}
+                showSummary
+                showEditHint
               />
+              {rename.isError && errMsg(rename.error) && (
+                <p className="text-sm text-destructive">{errMsg(rename.error)}</p>
+              )}
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="grp-edit-visibility">{t('groups.visibilityLabel')}</Label>
-              <Select
-                items={Object.fromEntries([['public', t('groups.visibilityPublic')], ['private', t('groups.visibilityPrivate')]])}
-                value={editVisibility}
-                onValueChange={v => setEditVisibility(v as GroupVisibility)}
-              >
-                <SelectTrigger id="grp-edit-visibility" className="w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="public" label={t('groups.visibilityPublic')}>{t('groups.visibilityPublic')}</SelectItem>
-                  <SelectItem value="private" label={t('groups.visibilityPrivate')}>{t('groups.visibilityPrivate')}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-1.5">
-              <Label>{t('groups.protocolConvertLabel')}</Label>
-              <ProtocolConvertCheckboxes value={editProtocols} onChange={setEditProtocols} />
-              <p className="text-xs text-muted-foreground">{t('groups.protocolConvertHint')}</p>
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="grp-edit-multiplier">{t('groups.multiplierLabel')}</Label>
-              <Input
-                id="grp-edit-multiplier"
-                type="number"
-                min={0}
-                max={10}
-                step={0.1}
-                value={editMultiplier}
-                onChange={e => setEditMultiplier(e.target.value)}
-                onKeyDown={e => { if (e.key === 'Enter' && editName.trim() && !rename.isPending) rename.mutate() }}
-              />
-              <p className="text-xs text-muted-foreground">{t('groups.multiplierHint')}</p>
-            </div>
-            {rename.isError && errMsg(rename.error) && (
-              <p className="text-sm text-destructive">{errMsg(rename.error)}</p>
-            )}
-          </div>
-          <DialogFooter>
+          </ScrollArea>
+          {/* p-0 自管内边距：页脚 mx-0 mb-0 抵消 DialogFooter 默认的 -mx-4 -mb-4 */}
+          <DialogFooter className="mx-0 mb-0 shrink-0 rounded-b-[14px] border-t bg-muted/10 px-6 py-5">
             <Button variant="outline" onClick={() => setEditTarget(null)} disabled={rename.isPending}>{t('common.cancel')}</Button>
             <Button onClick={() => rename.mutate()} disabled={rename.isPending || !editName.trim()}>
               {rename.isPending ? t('common.saving') : t('common.save')}

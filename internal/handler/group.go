@@ -47,7 +47,7 @@ func (h *AdminAPI) PostGroups(w http.ResponseWriter, r *http.Request) {
 	if in.Description != nil {
 		desc = *in.Description
 	}
-	g, err := h.svc.CreateGroup(r.Context(), in.Name, desc, visibility, mult, pcs)
+	g, err := h.svc.CreateGroup(r.Context(), in.Name, desc, visibility, mult, pcs, apiServiceTierForce(in.ServiceTierForce))
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -57,6 +57,13 @@ func (h *AdminAPI) PostGroups(w http.ResponseWriter, r *http.Request) {
 
 // GetGroups 分组列表（分页/筛选/排序，ServerInterface）。
 func (h *AdminAPI) GetGroups(w http.ResponseWriter, r *http.Request, params GetGroupsParams) {
+	h.getGroups(w, r, params, false)
+}
+
+// getGroups 是分组列表的唯一实现。redactServiceTierForce：供应商面只读候选列表
+// 复用本实现，但 service_tier_force 只属管理面（创建/更新/读取），不向非管理面
+// 输出（置 nil → omitempty 省略键）。
+func (h *AdminAPI) getGroups(w http.ResponseWriter, r *http.Request, params GetGroupsParams, redactServiceTierForce bool) {
 	q := inputmodel.ListQuery{
 		Limit:  httpface.ClampLimit(int(httpface.Deref(params.Limit))),
 		Offset: int(httpface.Deref(params.Offset)),
@@ -71,7 +78,11 @@ func (h *AdminAPI) GetGroups(w http.ResponseWriter, r *http.Request, params GetG
 	}
 	out := make([]Group, 0, len(rows))
 	for _, g := range rows {
-		out = append(out, toAPIGroup(g))
+		row := toAPIGroup(g)
+		if redactServiceTierForce {
+			row.ServiceTierForce = nil
+		}
+		out = append(out, row)
 	}
 	httpface.WriteJSON(w, http.StatusOK, GroupListResponse{Total: total, Rows: out})
 }
@@ -122,6 +133,12 @@ func (h *AdminAPI) PutGroupsId(w http.ResponseWriter, r *http.Request, id int64)
 		for _, pc := range *in.ProtocolConvert {
 			g.ProtocolConverts = append(g.ProtocolConverts, domain.ProtocolConvert(pc))
 		}
+	}
+	// service_tier_force 缺省（null/省略）= 保持原值（读改写路径携带原值自然
+	// 保留）；显式对象（含空对象 {} = 清空）→ 全量替换。元素保真透传，校验在
+	// service 层。
+	if in.ServiceTierForce != nil {
+		g.ServiceTierForce = apiServiceTierForce(in.ServiceTierForce)
 	}
 	updated, err := h.svc.UpdateGroup(r.Context(), g)
 	if err != nil {

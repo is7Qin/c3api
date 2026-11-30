@@ -127,6 +127,8 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	// `<-upLoopDone` 之后读快照（close 建 happens-before）——与旧 businessN/
 	// roundCompleted 同款，故 billingSettled 用普通 bool（无跨 goroutine 结算者）。
 	cur := newRound(reqID, start)
+	// 图片检测门是**连接级**不变量（R5.2）：赋值一次，roll 只 reset 计数不清它。
+	cur.counts.imgOn = respImageDetectOn(sel)
 	// setErr 记录单侧退出错误（首写生效；取消副作用不记录）。dst 指针即
 	// 变量地址，单 goroutine 之外只有并发写 upErr 的可能——同语义（上游侧），
 	// 首写即可。
@@ -279,20 +281,21 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			if frameErr != nil {
 				upPayloadErr = frameErr
 			}
-			if upPayloadErr != nil && isResponsesCompleted(f) {
+			// 帧分类唯一一次（spec §4.10）：upPayloadErr 轮级清零 / 轮状态机 /
+			// 宿主工具计数三个消费者共享同一事实（旧实现每帧 3 次 scanKeyValue：
+			// isResponsesCompleted + isResponsesCreated + isResponsesItemDone）。
+			kind := classifyResponsesData(f)
+			if upPayloadErr != nil && kind == respFrameCompleted {
 				upPayloadErr = nil
 			}
-			// 终态帧事实（§6.1 轮状态机）：**只做精确 type 判定**（isResponsesCompleted
-			// 的 scanKeyValue——字节扫描、零分配、不反序列化）。
+			// 终态帧事实（§6.1 轮状态机）：只认分类器给出的精确类别。
 			//
 			// 曾经在这里加过一层 `bytes.Contains(f, completedTypeBytes)` 子串预筛，那是
 			// gjson 时代的产物（当年精确判定要一次完整 gjson 解析）。现在精确判定是
-			// scanKeyValue：`type` 通常为首键 ⇒ 24 ns 恒定、与帧长无关，而 memmem 预筛是
+			// 一次分类快路：`type` 通常为首键 ⇒ 与帧长无关的常数成本，而 memmem 预筛是
 			// **全帧**成本（4 KiB 52.9 ns / 64 KiB 703 ns / 1 MiB 11.6 µs）。所以预筛纯是
-			// 净亏。删掉它不改变判定：`isResponsesCompleted` 要求顶层 type 的**裸字节**
-			// 等于 response.completed，成立即意味着这 18 字节在帧内出现 ⇒ 预筛恒真 ⇒
-			// `A && B ≡ B`。病态帧（type 不靠前）也从"memmem + 一次结构走"降为"一次结构走"，
-			// 最坏不变差。
+			// 净亏。删掉它不改变判定：分类器要求顶层 type 的**裸字节**等于
+			// response.completed，成立即意味着这 18 字节在帧内出现 ⇒ 预筛恒真。
 			//
 			// 轮边界 = **当前轮已 completed 且收到 response.created**——每轮真正的
 			// 开始必然伴随上游的 created 帧（带新 response id），不是任意帧：
@@ -311,13 +314,19 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			// 杂帧照旧 1:1 透传，只是记账仍归本轮。
 			// 只在 up-loop 内写，编排在 `<-upLoopDone` 之后读（close 建
 			// happens-before），与 upPayloadErr 同款纪律。
-			completed := isResponsesCompleted(f)
+			completed := kind == respFrameCompleted
 			if completed {
 				if cur.observeCompleted(p, f, sel) {
 					p.settleRound(relayCtx, cur, sel, reqModel, groupID)
 				}
-			} else if cur.completed() && isResponsesCreated(f) {
+			} else if cur.completed() && kind == respFrameCreated {
 				cur.roll(time.Now())
+			}
+			// 宿主工具/图片计数（spec 2026-11-29 §4.3）：done 帧**逐帧累加**
+			// （completed 帧的取代在 observeCompleted 内完成）。类别来自分类器，
+			// 本循环不再自行扫 type。
+			if kind == respFrameItemDone {
+				cur.counts.observeItemDone(f)
 			}
 			if cur.ttft == nil {
 				ms := time.Since(cur.StartedAt).Milliseconds()
@@ -475,11 +484,14 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 // isResponsesCompleted 判定一帧是否是 response.completed（spec-inband-error-truth
 // 轮级清零用，6 行、零分配）。
 //
+// 生产热路径已改由 classifyResponsesData/classifyResponsesFrame 一次分类给出
+// （spec §4.10；本函数不再被生产代码调用），保留为**等价性 oracle** 与既有调用
+// 点/测试的判据（responses_frame_test.go 逐项对照）。
+//
 // 不复用 sniffResponsesCompletedUsage：它的 ok 是"是 completed 帧**且**解析到
 // usage"（usage_extract.go:111-126）——无 usage 的 completed 会返 false，挂它
 // 等于把清零条件收窄成"带 usage 的 completed"。这里照抄它 :117-119 的两道守卫
 // （ok/越界/首字节必须是引号），否则非字符串值时 data[start+1:end-1] 会越界。
-// 只在 upPayloadErr != nil 时才调（常态零成本，不新增每帧全扫）。
 func isResponsesCompleted(data []byte) bool {
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
 	if !ok || start >= len(data) || data[start] != '"' {
@@ -496,6 +508,9 @@ func isResponsesCompleted(data []byte) bool {
 // 空轮，收尾时落一条 none/200 的假成功行（虚增 request_count + 白扣一条零价账）。
 // 实现照抄 isResponsesCompleted：scanKeyValue 精确取 type 后 bytes.Equal（不反序列化、
 // 不分配）；同样的两道守卫（ok/越界/首字节必须是引号）保证 data[start+1:end-1] 不越界。
+//
+// 生产热路径同样已改由 classifyResponsesData 一次分类（spec §4.10）；本函数保留
+// 为等价性 oracle。
 func isResponsesCreated(data []byte) bool {
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
 	if !ok || start >= len(data) || data[start] != '"' {
@@ -504,8 +519,16 @@ func isResponsesCreated(data []byte) bool {
 	return bytes.Equal(data[start+1:end-1], createdTypeBytes)
 }
 
+// isResponsesItemDone **已删除**（spec §4.10）：它唯一的调用点（WS 宿主工具
+// done 帧计数）改由 classifyResponsesData 一次分类提供；生产热路径不得再引入
+// 逐谓词 type 扫描。等价性 oracle 保留在 responses_frame_test.go。
+
 // isResponsesTerminal 判定一帧是否是 Responses 终态事件（completed / failed /
-// incomplete）——「客户端已收到终态」的唯一判据（HTTP 透传车道用）。
+// incomplete）——「客户端已收到终态」的口径定义（BASE 语义）。
+//
+// 生产热路径已改由 classifyResponsesFrame 一次分类给出 Terminal（不再逐帧调
+// 本函数）；本函数保留为**等价性 oracle**（responses_frame_test.go 逐项对照）
+// 与既有边界测试的判据。
 //
 // 客户端判据（pi-ai `processResponsesStream`）只认这三个事件之一：`event: error`
 // 与无 type 的裸错误载荷都不算终态，故「上游干净收流但没发终态」必须由本函数
@@ -583,6 +606,23 @@ func wsFirstFrameForSel(first []byte, sel *api.Selection, reqModel string) []byt
 	return first
 }
 
+// prepareWSFirstFrame 是 WS 首帧唯一预处理点：模型改写 →（车道允许且策略要求时）
+// stripTier →（命中分组强制覆盖时）定档。applyStrip 保留各车道现状：codex 面当前
+// 无 strip 执行点（false）；BPS/typed 为 true。命中强制时 stripTier 恒 false（策略
+// 被强制覆盖），两步顺序对结果无影响；未命中未改写未 strip 时返回原字节。
+func prepareWSFirstFrame(st attemptState, sel *api.Selection, reqModel string, applyStrip bool) []byte {
+	frame := wsFirstFrameForSel(st.first, sel, reqModel)
+	if applyStrip && st.stripTier {
+		if nf, err := sjson.DeleteBytes(frame, "service_tier"); err == nil {
+			frame = nf
+		}
+	}
+	if st.forcedTier != "" {
+		frame = forceServiceTier(frame, st.forcedTier)
+	}
+	return frame
+}
+
 // relayWSFirstFrame 首帧转发（relayWS 提取）：first 已由调用方预处理（模型改写
 // 见 wsFirstFrameForSel，非 Codex 分支另有 stripTier），这里原样写出；写失败 →
 // CloseNow 并返回原始错误（调用方按连接级错误转移，保留可重试语义；Codex 分支先
@@ -636,7 +676,7 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 	//   - ACK 后（帧已可见）：与流中止同轨的派生归因——**不得再默认 abort**。
 	var f streamFailure
 	if contAcked {
-		out = wsOutcomeForUpstreamError(base, rd.usage, rd.ttft)
+		out = wsOutcomeForUpstreamError(base, rd.usageSnapshot(), rd.ttft)
 		f = classifyStreamFailure(contFail)
 	} else {
 		out.Result = ResultFailed
@@ -647,7 +687,7 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 		// 换号既取不到 previous_response_id，也会让客户端看到两段语义。这里
 		// 无法用「零字节」判定换号权——正确判据是续接绑定本身。
 		out.Terminal = true
-		out.Usage = wsUsageFromTuple(rd.usage)
+		out.Usage = wsUsageFromTuple(rd.usageSnapshot())
 		out.Timing.TTFTMS = rd.ttft
 		f = streamFailure{
 			Status:  contFail.status,
@@ -690,7 +730,7 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 	case relayEndUpstreamClosed:
 		_ = up.Close(websocket.StatusNormalClosure, "") // 上游已发关闭帧，完成握手
 		// 先记录后关：业务帧已见，成功落盘后再向客户端发关闭帧
-		_ = p.reportWSOutcome(logCtx, wsOutcomeForSuccess(base, rd.ttft, rd.usage), sel, rd, groupID, reqModel, true, false, nil)
+		_ = p.reportWSOutcome(logCtx, wsOutcomeForSuccess(base, rd.ttft, rd.usageSnapshot()), sel, rd, groupID, reqModel, true, false, nil)
 		_ = client.Close(websocket.StatusNormalClosure, "")
 	case relayEndClientAbort:
 		_ = client.CloseNow() // 客户端已断开，免握手等待
@@ -699,7 +739,7 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 			code = wsCloseStatus(endErr)
 		}
 		// 客户端 abort：业务帧已见但不计冷却，向上游传播关闭
-		_ = p.reportWSOutcome(logCtx, wsOutcomeForClientAbort(base, rd.businessN > 0, rd.usage, rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr)
+		_ = p.reportWSOutcome(logCtx, wsOutcomeForClientAbort(base, rd.businessN > 0, rd.usageSnapshot(), rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr)
 		_ = up.Close(code, "")
 	case relayEndUpstreamError:
 		// 上游错误/心跳超时：业务帧已见但连接异常，需冷却。sent/writeFailed 都是
@@ -707,7 +747,7 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 		// 失败）；reportWSOutcome 先落盘，随后才写关闭帧，故取值不随补写漂移。
 		// 真实计数只进持久化（reportWSOutcome 的 sent 形参），不进 outcome 的
 		// 类型层编码（见 typeLayerTerminalFailure）。
-		_ = p.reportWSOutcome(logCtx, wsOutcomeForUpstreamError(base, rd.usage, rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr)
+		_ = p.reportWSOutcome(logCtx, wsOutcomeForUpstreamError(base, rd.usageSnapshot(), rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr)
 		code := wsCloseStatus(endErr)
 		// 流内错误载荷（spec-inband-error-truth §3-3）：上游**确实**是正常关闭
 		// （发完错误帧后 1000），客户端观感不得变——关闭码保持 1000，不虚构 1011。

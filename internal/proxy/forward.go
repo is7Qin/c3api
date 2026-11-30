@@ -315,13 +315,96 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 		l.PriceCacheCreationMillis = rp.CacheWritePerM
 	}
 	cost := billing.CostFromResolved(rp, l.InputTokens, l.OutputTokens, l.CacheReadTokens, l.CacheCreationTokens)
-	if l.CallCount > 0 && rp.PricePerImage != nil {
-		l.PricePerCallMillis = rp.PricePerImage
-		cost += billing.ImageCostFromResolved(rp, 0, 0, l.CallCount)
+	// 按单元分量的三分支计价（spec 2026-11-29 hosted-tool-call-billing §4.5）：
+	// 图片分量（每张价，互斥按张优先）+ 宿主工具分量（三类各自按次价）。
+	// **先模型价、后工具价**（R3.4）：工具价解析在模型解析之后——假价格夹具
+	// 按调用序号 failFrom 锚定，顺序不能反；且仅当有工具计数时才查表（纯 token
+	// 行零额外查表）。
+	var imageComp int64
+	if l.ImageCalls > 0 && rp.PricePerImage != nil {
+		imageComp = billing.ImageCostFromResolved(rp, 0, 0, l.ImageCalls)
 	}
-	l.Cost = cost
+	var toolComp int64
+	var webP, fileP, fetchP *int64
+	if l.ToolCalls.Total() > 0 {
+		webP, _ = p.toolCallPrice(domain.ToolPriceKeyWebSearch)
+		fileP, _ = p.toolCallPrice(domain.ToolPriceKeyFileSearch)
+		fetchP, _ = p.toolCallPrice(domain.ToolPriceKeyWebFetch)
+		toolComp = costOf(webP, l.ToolCalls.WebSearch) +
+			costOf(fileP, l.ToolCalls.FileSearch) +
+			costOf(fetchP, l.ToolCalls.WebFetch)
+	}
+	component := imageComp + toolComp
+	units := l.ImageCalls + l.ToolCalls.Total()
+	singlePrice, single := singleToolPrice(l.ToolCalls, webP, fileP, fetchP)
+	// 快照五分支（顺序即语义，R4.3）：
+	switch {
+	case units == 0:
+		// 无按单元分量：快照保持 nil（纯 token 行 / 无价模型）
+	case l.ToolCalls.Total() == 0:
+		// 纯图：别名 rp.PricePerImage（nil → NULL）。零分配。
+		l.PricePerCallMillis = rp.PricePerImage
+	case l.ImageCalls == 0 && single:
+		// 纯工具且恰好一类 count>0：该类价格指针（行缺失/错 mode → NULL；0 价 → 0）。
+		l.PricePerCallMillis = singlePrice
+	case component == 0:
+		// 纯工具多类但全部无价 ⇒ NULL（**不伪造 &0**——NULL 表示"无按单元价"，
+		// 0 表示"配置了免费"，二者不可混淆）。Q10/R4.3。
+	default:
+		// 其余（图片+工具混合 / 纯工具多类有价）：生效均价（1 alloc）。
+		avg := (component + units/2) / units
+		l.PricePerCallMillis = &avg
+	}
+	l.Cost = cost + component
 	l.AboveHit = false
-	p.applyMultiplierLog(l, cost)
+	p.applyMultiplierLog(l, l.Cost)
+}
+
+// clampToolCounts 每类计数钳制（R2.4：MaxToolCallCountPerAttempt **每类独立**；
+// 三类合计可达 3×上限）。唯一汇聚点是 buildLog——任何其它路径拿到的
+// ToolCallCounts 都是未钳值。负数钳 0（防御性：计数只增不减，理论不可达）。
+func clampToolCounts(t domain.ToolCallCounts) domain.ToolCallCounts {
+	clamp := func(n int64) int64 { return min(max(n, 0), domain.MaxToolCallCountPerAttempt) }
+	return domain.ToolCallCounts{
+		WebSearch:  clamp(t.WebSearch),
+		FileSearch: clamp(t.FileSearch),
+		WebFetch:   clamp(t.WebFetch),
+	}
+}
+
+// toolCallPrice 解析一个宿主工具价键的按次价（R3.1）：行缺失 / PricePerCall
+// nil / **Mode != call** → (nil,false) ⇒ 该分量 0、快照 NULL。无运行时兜底
+// （与 codex-search 的内联兜底刻意不同：工具价的唯一事实源是价表 manual 种子）。
+func (p *Proxy) toolCallPrice(key string) (*int64, bool) {
+	rp, ok := p.bill.Resolver.ResolvePrices(key, 0, "", time.Now())
+	if !ok || rp.Mode != domain.PriceModeCall || rp.PricePerCall == nil {
+		return nil, false
+	}
+	return rp.PricePerCall, true
+}
+
+// costOf 单类工具分量 = 计数 × 单价（纯函数，缺失价/非正计数 → 0）。逐项走
+// billing.CallCostFromResolved（溢出钳制与 /v1/alpha/search 同核，R4.1）。
+func costOf(price *int64, n int64) int64 {
+	if price == nil || n <= 0 {
+		return 0
+	}
+	return billing.CallCostFromResolved(domain.ResolvedPrices{PricePerCall: price}, n)
+}
+
+// singleToolPrice 「恰好一类工具 count>0」→ (该类价格指针, true)；否则 (nil,false)。
+// 纯工具单类的快照别名分支（R4.3 第 3 分支）专用：指针可能为 nil（行缺失），
+// 调用方据此落 NULL。
+func singleToolPrice(t domain.ToolCallCounts, webP, fileP, fetchP *int64) (*int64, bool) {
+	switch {
+	case t.WebSearch > 0 && t.FileSearch == 0 && t.WebFetch == 0:
+		return webP, true
+	case t.FileSearch > 0 && t.WebSearch == 0 && t.WebFetch == 0:
+		return fileP, true
+	case t.WebFetch > 0 && t.WebSearch == 0 && t.FileSearch == 0:
+		return fetchP, true
+	}
+	return nil, false
 }
 
 // applyMultiplierLog 倍率施加单点（spec 2026-08-18 raw_cost 列）：raw 显式传
@@ -334,6 +417,12 @@ func (p *Proxy) applyMultiplierLog(l *domain.UsageLog, raw int64) {
 }
 
 // applyImageBilling 生图计费（统一 PriceEntry image 分量）。
+//
+// 读**显式分量** `l.ImageCalls` 而不是 `l.CallCount`（quality M-8）：后者已扩义为
+// `ImageCalls + ToolCalls.Total()`（spec R6.1），在 images 行上两者今天恒等
+// （buildLog 是唯一落值点，`/v1/images` 车道无工具计数），但读显式分量后
+// "CallCount 扩义"不再隐式耦合本分支——将来若有人在 images 行带 ToolCalls，
+// 这里也不会按图片单价给工具计时。
 func (p *Proxy) applyImageBilling(l *domain.UsageLog) {
 	if p.bill == nil || p.bill.Resolver == nil {
 		return
@@ -351,13 +440,20 @@ func (p *Proxy) applyImageBilling(l *domain.UsageLog) {
 		l.BillingTier = "no_price"
 		return
 	}
-	if l.CallCount > 0 && rp.PricePerImage != nil {
+	if l.ImageCalls > 0 && rp.PricePerImage != nil {
 		l.PricePerCallMillis = rp.PricePerImage
 	}
-	cost := billing.ImageCostFromResolved(rp, l.InputTokens, l.OutputTokens, l.CallCount)
+	cost := billing.ImageCostFromResolved(rp, l.InputTokens, l.OutputTokens, l.ImageCalls)
 	p.applyMultiplierLog(l, cost)
 }
 
+// applyFunctionBilling 按次端点（/v1/alpha/search）计费：`l.CallCount` 在这里是
+// **按次端点的本义**（每次 1），不是扩义后的「图片+工具」聚合值。
+//
+// 该 format 行 ToolCalls 恒 0：唯一落值点 buildLog 的 CallCount =
+// usageTuple.calls + tools.Total()，而 search 车道只传 `usageTuple{calls: 1}`
+// （forward_search.go），无工具车道、也不读 ToolCalls——扩义不改变本分支语义。
+// （quality M-8 的另一半即此注释：保持读 CallCount，但不让它变成隐式耦合。）
 func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 	if p.bill == nil || p.bill.Resolver == nil {
 		return
@@ -386,15 +482,28 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 // resp 路径恒 0）并入 Input/OutputTokens（TotalTokens 口径不变）；功能调用
 // 计数（calls = 图片张数：resp 检测旁路计数 先行 / images 格式直连与
 // codex 路径 data 数组长 / 流式 completed 事件数）落 CallCount（不入 TotalTokens）。
+//
+// 宿主工具调用（spec 2026-11-29 §4.1）：**唯一落值点**——
+//
+//	CallCount  = u.calls + clampToolCounts(u.tools).Total()
+//	ImageCalls = u.calls
+//	ToolCalls  = clampToolCounts(u.tools)
+//
+// 两字段是**不落库**的计费中间态（先例 AttemptOrdinal），applyBilling 用它把
+// CallCount 拆成图片/工具两个可独立计价的分量。钳制（clampToolCounts）只在这
+// 一处发生——所有生产者的 ToolCallCounts 都是未钳值。
 func (p *Proxy) buildLog(reqID string, groupID, accountID int64, reqModel, mappedModel string, format domain.RequestFormat, status int, et domain.ErrorType, u usageTuple, start time.Time) *domain.UsageLog {
+	tools := clampToolCounts(u.tools)
 	return &domain.UsageLog{
 		RequestID: reqID, GroupID: groupID, AccountID: accountID,
 		Model: reqModel, MappedModel: mappedModel, Format: format, StatusCode: status, ErrorType: et,
 		LatencyMS:   time.Since(start).Milliseconds(),
 		InputTokens: u.it + u.ii, OutputTokens: u.ot + u.io, TotalTokens: u.tt,
 		CacheReadTokens: u.cr, CacheCreationTokens: u.cc,
-		CallCount: u.calls,
-		CreatedAt: time.Now(),
+		CallCount:  u.calls + tools.Total(),
+		ImageCalls: u.calls,
+		ToolCalls:  tools,
+		CreatedAt:  time.Now(),
 	}
 }
 
@@ -603,6 +712,14 @@ type reqMeta struct {
 	AffinityHash uint64
 	HasAffinity  bool
 	clientIP     string // 客户端 IP（guardPipeline 入口鉴权前提取；401 及全部拒绝路径带）
+	// 分组级 service_tier 强制覆盖决议（读请求阶段记录，与计费装配无关）：
+	// forceTier/forceWire = 命中后的计费档位与线上值；forceHit = 是否命中；
+	// forceDefer = 命中且最终可能落在 responses 且全局策略非空 —— policy 延迟到
+	// 路由定稿后执行（零值 = 未命中/非延迟，语义与现状一致）。
+	forceTier  billing.Tier
+	forceWire  string
+	forceHit   bool
+	forceDefer bool
 	// 对话标识（设计 §2，spec §5.1）：入口按六个来源取第一个非空并只记录来源——
 	// convHeader 是头值（本身是 string，零复制），convBody 是体/首帧中原始字符串值
 	// 的切片（含引号；引用请求体或 WS 首帧，二者在请求期间存活且不是池化缓冲）。
@@ -712,6 +829,11 @@ type usageTuple struct {
 	// resp 检测旁路 spec §6 / images 格式直连与 codex 路径 data 长 / 流式
 	// completed 事件数；search 端点接入后 = 1）。落 CallCount，不入 TotalTokens。
 	calls int64
+	// tools 宿主（hosted）工具调用拆分（spec 2026-11-29 hosted-tool-call-billing）：
+	// Responses output item（web_search_call/file_search_call + done 帧 + completed
+	// 取代）与 Anthropic usage.server_tool_use 两键。**未钳值**——钳制唯一发生在
+	// buildLog 的 clampToolCounts；落 CallCount 的工具分量与 ToolCalls 拆分。
+	tools domain.ToolCallCounts
 	// 图片生成分量（images 格式）：ii/io = image token 分量
 	// （input/output_tokens_details.image_tokens）；text token 分量恒 0——
 	// images 请求只计 image 分量。tt 含 image tokens 不含张数（

@@ -114,7 +114,12 @@ func (s *Service) RegisterUser(ctx context.Context, email, password string) (*do
 
 // LoginUser 登录校验：email → bcrypt 校验 → 状态检查（禁用与口令错误同
 // 文案 401，防枚举）。
-func (s *Service) LoginUser(ctx context.Context, email, password string) (*domain.User, error) {
+// captcha 闸门在**首句**（login 面开启时）：不得因此新增任何参数校验——否则
+// 空 email 的既有 401 会变成 400（R4：面关闭时逐字一致，面开启时也只多这一层）。
+func (s *Service) LoginUser(ctx context.Context, email, password string, captcha domain.CaptchaToken) (*domain.User, error) {
+	if err := s.requireCaptcha(ctx, domain.CaptchaPurposeLogin, captcha); err != nil {
+		return nil, err
+	}
 	u, err := s.store.GetUserByEmail(ctx, email)
 	if err != nil {
 		return nil, err

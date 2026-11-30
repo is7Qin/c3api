@@ -1249,7 +1249,7 @@ type DeviceLoginStartBody struct {
 type ErrLog struct {
 	AccountID *int64 `json:"AccountID,omitempty"`
 
-	// BillingTier 计费档位（service_tier 归一化：priority/flex/fast/auto）；null = 未计费路径
+	// BillingTier 计费档位（service_tier 归一化：priority/flex/fast/ultrafast/auto）；null = 未计费路径
 	BillingTier *string `json:"BillingTier"`
 
 	// ClientIP 客户端 IP（CF-Connecting-IP / True-Client-IP / X-Real-IP 按序识别；无则 RemoteAddr 剥端口）；空 = 无
@@ -1376,8 +1376,11 @@ type Group struct {
 
 	// ProtocolConvert 协议转换方向集合（空数组 = off = 不转换；多方向按客户端格式命中）
 	ProtocolConvert *[]GroupProtocolConvert `json:"ProtocolConvert,omitempty"`
-	UpdatedAt       *time.Time              `json:"UpdatedAt,omitempty"`
-	Visibility      *GroupVisibility        `json:"Visibility,omitempty"`
+
+	// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。档位键的大小写变体按 JSON 字段名折叠等价接受（如 Priority）；未知键/别名/含空白键 → 400。跨档位唯一、总数 ≤1000；非数组值/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
+	ServiceTierForce *ServiceTierForce `json:"ServiceTierForce,omitempty"`
+	UpdatedAt        *time.Time        `json:"UpdatedAt,omitempty"`
+	Visibility       *GroupVisibility  `json:"Visibility,omitempty"`
 }
 
 // GroupAssignmentsBody defines model for GroupAssignmentsBody.
@@ -1407,7 +1410,10 @@ type GroupCreate struct {
 
 	// ProtocolConvert 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向
 	ProtocolConvert *[]GroupProtocolConvert `json:"protocol_convert,omitempty"`
-	Visibility      *GroupVisibility        `json:"visibility,omitempty"`
+
+	// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。档位键的大小写变体按 JSON 字段名折叠等价接受（如 Priority）；未知键/别名/含空白键 → 400。跨档位唯一、总数 ≤1000；非数组值/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
+	ServiceTierForce *ServiceTierForce `json:"service_tier_force,omitempty"`
+	Visibility       *GroupVisibility  `json:"visibility,omitempty"`
 }
 
 // GroupListResponse defines model for GroupListResponse.
@@ -1660,7 +1666,7 @@ type OverviewResponse struct {
 type OverviewSummary struct {
 	CacheReadTokens int64 `json:"cache_read_tokens"`
 
-	// CallCount 按次调用（图片生成 = 张数、search = 1；usage_logs call_count 离线聚合 sum）
+	// CallCount 按次调用（图片张数 + 宿主工具调用次数、search = 1；usage_logs call_count 离线聚合 sum）
 	CallCount int64 `json:"call_count"`
 
 	// CostUsd 今日成本（USD，毫分 /1e5——与价格 API 口径一致）
@@ -1692,7 +1698,7 @@ type OverviewSummary struct {
 
 // OverviewTrend 近 N 天日桶（SQL 侧按请求 timezone 的本地日界分组，缺省 UTC；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
 type OverviewTrend struct {
-	// CallCount 按次调用（图片生成 = 张数、search = 1）
+	// CallCount 按次调用（图片张数 + 宿主工具调用次数、search = 1）
 	CallCount int64 `json:"call_count"`
 
 	// CostUsd 当日成本（USD，毫分 /1e5）
@@ -2574,6 +2580,13 @@ type RulePatch struct {
 	When *map[string]interface{} `json:"when,omitempty"`
 }
 
+// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。档位键的大小写变体按 JSON 字段名折叠等价接受（如 Priority）；未知键/别名/含空白键 → 400。跨档位唯一、总数 ≤1000；非数组值/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
+type ServiceTierForce struct {
+	Flex      *[]string `json:"flex,omitempty"`
+	Priority  *[]string `json:"priority,omitempty"`
+	Ultrafast *[]string `json:"ultrafast,omitempty"`
+}
+
 // Setting defines model for Setting.
 type Setting struct {
 	Key       *string      `json:"Key,omitempty"`
@@ -2965,12 +2978,12 @@ type UsageLog struct {
 	AboveHit  *bool  `json:"AboveHit,omitempty"`
 	AccountID *int64 `json:"AccountID,omitempty"`
 
-	// BillingTier 请求 service_tier 归一化值（priority/flex/fast/auto）；空 = 未计费路径
+	// BillingTier 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径
 	BillingTier         *string `json:"BillingTier,omitempty"`
 	CacheCreationTokens *int64  `json:"CacheCreationTokens,omitempty"`
 	CacheReadTokens     *int64  `json:"CacheReadTokens,omitempty"`
 
-	// CallCount 按次调用计数（图片生成 = 张数、search = 1；不入 TotalTokens）；0 = 无按次分量
+	// CallCount 按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量
 	CallCount *int64 `json:"CallCount,omitempty"`
 
 	// ClientIP 客户端 IP（CF-Connecting-IP / True-Client-IP / X-Real-IP 按序识别；无则 RemoteAddr 剥端口）；空 = 无
@@ -3007,7 +3020,7 @@ type UsageLog struct {
 	// PriceOutputMillis 输出单价快照（每 M token 毫分）；null = 未计费路径
 	PriceOutputMillis *int64 `json:"PriceOutputMillis"`
 
-	// PricePerCallMillis 按单元价快照（毫分/单元——search 每次 / 图片每张；per-call 计费不走 /1e6 除法）；null = 无按单元分量
+	// PricePerCallMillis 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
 	PricePerCallMillis *int64 `json:"PricePerCallMillis"`
 
 	// RawCost 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0

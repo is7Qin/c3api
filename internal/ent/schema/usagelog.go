@@ -69,19 +69,22 @@ func (UsageLog) Fields() []ent.Field {
 		field.Int64("cache_creation_tokens").Default(0),
 		field.Int64("price_cache_creation_millis").Optional().Nillable(),
 		// 统一计费模型功能调用分量（spec 2026-08-13；search 端点 task 消费）：
-		// call_count 功能调用计数——图片生成 = 张数（data 长/completed 事件数）、
-		// search = 1；**不入 TotalTokens**（功能调用非 token——对齐原 image_count
+		// call_count 功能调用计数——spec 2026-11-29 hosted-tool-call-billing R6.1
+		// 扩义为 **图片张数 + 宿主工具调用次数**（Responses web_search_call /
+		// file_search_call、Anthropic server_tool_use 两键）、search = 1；
+		// **不入 TotalTokens**（功能调用非 token——对齐原 image_count
 		// 语义）；统计 sum(call_count) = 功能调用量。price_per_call_millis 按单元
-		// 价快照（**毫分/单元**——search 每次 / 图片每张；例外于本表其余
-		// price_*_millis 列的"毫分/1M tokens"口径——per-call 计费不走 /1e6 除法，
-		// spec §4.2 例外说明）；nil = 无按单元分量。原图片 6 专列（image
-		// input/output_tokens、image_count + 3 价格快照）已删除——image token
-		// 并入 input/output_tokens（TotalTokens 口径不变），per-image 价迁移为
-		// price_per_call_millis。
+		// 价**生效均价**快照（**毫分/单元**——search 每次 / 图片每张 / 工具每次；
+		// 例外于本表其余 price_*_millis 列的"毫分/1M tokens"口径——per-call 计费
+		// 不走 /1e6 除法，spec §4.2 例外说明）；nil = 无按单元分量（含多类工具
+		// 全部无价）。原图片 6 专列（image input/output_tokens、image_count +
+		// 3 价格快照）已删除——image token 并入 input/output_tokens（TotalTokens
+		// 口径不变），per-image 价迁移为 price_per_call_millis。
 		field.Int64("call_count").Default(0),
 		field.Int64("price_per_call_millis").Optional().Nillable(),
 		// 计费列（Phase 5）：cost 毫分（1 USD = 100,000 毫分）；billing_tier
-		// 请求 service_tier 归一化值（priority/flex/fast/auto；nil = 未计费路径）；
+		// 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto；
+		// nil = 未计费路径）；
 		// above_hit 任一分量超 above_threshold 命中分段；overdraft 本次扣费透支
 		// （负余额）。错误请求（402/4xx）cost = 0。
 		// raw_cost（spec 2026-08-18）：乘倍率前的原始成本（毫分）——免费组

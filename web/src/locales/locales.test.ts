@@ -46,6 +46,11 @@ const DYNAMIC_SENTINELS = [
   'redemptions.type.balance',
   'redemptions.type.concurrency',
   'redemptions.type.temp_balance',
+  // settings 页的 labels/descs 由 setting key 动态拼接（`settings.labels.${key}` /
+  // `settings.descs.${key}`），service_tier 策略键的叶子必须显式哨兵——
+  // check:i18n/tsc 都看不见它们（两语言同时缺也会全绿）。
+  'settings.labels.service_tier_policy_ultrafast',
+  'settings.descs.service_tier_policy_ultrafast',
 ]
 
 describe('locales 资源完整性', () => {

@@ -66,28 +66,32 @@ func (f *httpFetcher) Fetch(ctx context.Context, sourceURL string) (*FetchResult
 }
 
 type litellmEntry struct {
-	InputCostPerToken                   *float64               `json:"input_cost_per_token"`
-	OutputCostPerToken                  *float64               `json:"output_cost_per_token"`
-	CacheReadInputTokenCost             *float64               `json:"cache_read_input_token_cost"`
-	CacheCreationInputTokenCost         *float64               `json:"cache_creation_input_token_cost"`
-	InputCostPerTokenPriority           *float64               `json:"input_cost_per_token_priority"`
-	OutputCostPerTokenPriority          *float64               `json:"output_cost_per_token_priority"`
-	CacheReadInputTokenCostPriority     *float64               `json:"cache_read_input_token_cost_priority"`
-	CacheCreationInputTokenCostPriority *float64               `json:"cache_creation_input_token_cost_priority"`
-	InputCostPerTokenFlex               *float64               `json:"input_cost_per_token_flex"`
-	OutputCostPerTokenFlex              *float64               `json:"output_cost_per_token_flex"`
-	CacheReadInputTokenCostFlex         *float64               `json:"cache_read_input_token_cost_flex"`
-	CacheCreationInputTokenCostFlex     *float64               `json:"cache_creation_input_token_cost_flex"`
-	ProviderSpecificEntry               *providerSpecificEntry `json:"provider_specific_entry"`
-	MaxInputTokens                      *float64               `json:"max_input_tokens"`
-	MaxOutputTokens                     *float64               `json:"max_output_tokens"`
-	Provider                            *string                `json:"litellm_provider"`
-	Mode                                *string                `json:"mode"`
-	SupportsPromptCaching               *bool                  `json:"supports_prompt_caching"`
-	InputCostPerImageToken              *float64               `json:"input_cost_per_image_token"`
-	OutputCostPerImageToken             *float64               `json:"output_cost_per_image_token"`
-	OutputCostPerImage                  *float64               `json:"output_cost_per_image"`
-	InputCostPerQuery                   *float64               `json:"input_cost_per_query"`
+	InputCostPerToken                    *float64               `json:"input_cost_per_token"`
+	OutputCostPerToken                   *float64               `json:"output_cost_per_token"`
+	CacheReadInputTokenCost              *float64               `json:"cache_read_input_token_cost"`
+	CacheCreationInputTokenCost          *float64               `json:"cache_creation_input_token_cost"`
+	InputCostPerTokenPriority            *float64               `json:"input_cost_per_token_priority"`
+	OutputCostPerTokenPriority           *float64               `json:"output_cost_per_token_priority"`
+	CacheReadInputTokenCostPriority      *float64               `json:"cache_read_input_token_cost_priority"`
+	CacheCreationInputTokenCostPriority  *float64               `json:"cache_creation_input_token_cost_priority"`
+	InputCostPerTokenFlex                *float64               `json:"input_cost_per_token_flex"`
+	OutputCostPerTokenFlex               *float64               `json:"output_cost_per_token_flex"`
+	CacheReadInputTokenCostFlex          *float64               `json:"cache_read_input_token_cost_flex"`
+	CacheCreationInputTokenCostFlex      *float64               `json:"cache_creation_input_token_cost_flex"`
+	InputCostPerTokenUltrafast           *float64               `json:"input_cost_per_token_ultrafast"`
+	OutputCostPerTokenUltrafast          *float64               `json:"output_cost_per_token_ultrafast"`
+	CacheReadInputTokenCostUltrafast     *float64               `json:"cache_read_input_token_cost_ultrafast"`
+	CacheCreationInputTokenCostUltrafast *float64               `json:"cache_creation_input_token_cost_ultrafast"`
+	ProviderSpecificEntry                *providerSpecificEntry `json:"provider_specific_entry"`
+	MaxInputTokens                       *float64               `json:"max_input_tokens"`
+	MaxOutputTokens                      *float64               `json:"max_output_tokens"`
+	Provider                             *string                `json:"litellm_provider"`
+	Mode                                 *string                `json:"mode"`
+	SupportsPromptCaching                *bool                  `json:"supports_prompt_caching"`
+	InputCostPerImageToken               *float64               `json:"input_cost_per_image_token"`
+	OutputCostPerImageToken              *float64               `json:"output_cost_per_image_token"`
+	OutputCostPerImage                   *float64               `json:"output_cost_per_image"`
+	InputCostPerQuery                    *float64               `json:"input_cost_per_query"`
 }
 
 type providerSpecificEntry struct {
@@ -121,6 +125,31 @@ func Parse(data []byte, log *logx.Logger) (*FetchResult, error) {
 		res.Skipped++
 	}
 	return res, nil
+}
+
+// tierVariant 构造一档 tier 变体（priority/flex/ultrafast 共用唯一实现）：
+// 各分量取有效值（validCost：非 NaN/Inf 且 > 0）换算毫分/1M；允许分量缺省
+// （cache-only / input-only 变体合法）；四分量均无效 → nil（不生成变体，
+// 请求回落基础/above 价，与 litellm 分量级回落语义一致）。
+func tierVariant(model string, seq int, tier string, in, out, cacheRead, cacheCreation *float64) *domain.PriceVariant {
+	set := func(v *float64) *int64 {
+		if !validCost(v) {
+			return nil
+		}
+		m := toMilliCentsPerMillion(*v)
+		return &m
+	}
+	setIn, setOut := set(in), set(out)
+	setCacheRead, setCacheCreation := set(cacheRead), set(cacheCreation)
+	if setIn == nil && setOut == nil && setCacheRead == nil && setCacheCreation == nil {
+		return nil
+	}
+	st := tier
+	return &domain.PriceVariant{
+		Model: model, Seq: seq, ServiceTier: &st,
+		SetInputPerM: setIn, SetOutputPerM: setOut,
+		SetCacheReadPerM: setCacheRead, SetCacheCreationPerM: setCacheCreation,
+	}
 }
 
 func parsePriceEntry(model string, raw json.RawMessage, log *logx.Logger) (*domain.PriceEntry, []*domain.PriceVariant, bool) {
@@ -160,42 +189,21 @@ func parsePriceEntry(model string, raw json.RawMessage, log *logx.Logger) (*doma
 	pe.SupportsPromptCaching = e.SupportsPromptCaching
 	var vars []*domain.PriceVariant
 	seq := 1
-	// 缓存分量表达力取舍——priority/flex 的 cache 字段与 above_ 系列 cache 键不映射为变体（仅 input/output），缓存计价恒走基础价；信息保留在 raw JSONB。
-	if e.InputCostPerTokenPriority != nil || e.OutputCostPerTokenPriority != nil {
-		if validCost(e.InputCostPerTokenPriority) || validCost(e.OutputCostPerTokenPriority) {
-			st := "priority"
-			var setIn, setOut *int64
-			if validCost(e.InputCostPerTokenPriority) {
-				v := toMilliCentsPerMillion(*e.InputCostPerTokenPriority)
-				setIn = &v
-			}
-			if validCost(e.OutputCostPerTokenPriority) {
-				v := toMilliCentsPerMillion(*e.OutputCostPerTokenPriority)
-				setOut = &v
-			}
-			if setIn != nil || setOut != nil {
-				vars = append(vars, &domain.PriceVariant{Model: model, Seq: seq, ServiceTier: &st, SetInputPerM: setIn, SetOutputPerM: setOut})
-				seq++
-			}
-		}
+	// priority/flex 的 cache 键与 above_* cache 键不映射（缓存走基础价）；
+	// ultrafast 映射其基础 cache 键；两档 cache 差异为存量计费口径。
+	if v := tierVariant(model, seq, "priority", e.InputCostPerTokenPriority, e.OutputCostPerTokenPriority, nil, nil); v != nil {
+		vars = append(vars, v)
+		seq++
 	}
-	if e.InputCostPerTokenFlex != nil || e.OutputCostPerTokenFlex != nil {
-		if validCost(e.InputCostPerTokenFlex) || validCost(e.OutputCostPerTokenFlex) {
-			st := "flex"
-			var setIn, setOut *int64
-			if validCost(e.InputCostPerTokenFlex) {
-				v := toMilliCentsPerMillion(*e.InputCostPerTokenFlex)
-				setIn = &v
-			}
-			if validCost(e.OutputCostPerTokenFlex) {
-				v := toMilliCentsPerMillion(*e.OutputCostPerTokenFlex)
-				setOut = &v
-			}
-			if setIn != nil || setOut != nil {
-				vars = append(vars, &domain.PriceVariant{Model: model, Seq: seq, ServiceTier: &st, SetInputPerM: setIn, SetOutputPerM: setOut})
-				seq++
-			}
-		}
+	if v := tierVariant(model, seq, "flex", e.InputCostPerTokenFlex, e.OutputCostPerTokenFlex, nil, nil); v != nil {
+		vars = append(vars, v)
+		seq++
+	}
+	// ultrafast 必须晚于 flex、先于通用 above_* 变体（resolver 按 seq 升序首中
+	// 即停——长上下文档位不得被 above 截胡）；seq 顺延既有计数器，禁止硬编码。
+	if v := tierVariant(model, seq, "ultrafast", e.InputCostPerTokenUltrafast, e.OutputCostPerTokenUltrafast, e.CacheReadInputTokenCostUltrafast, e.CacheCreationInputTokenCostUltrafast); v != nil {
+		vars = append(vars, v)
+		seq++
 	}
 	aboveMap := extractAboveAll(model, raw)
 	type ab struct {

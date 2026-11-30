@@ -183,6 +183,7 @@ var (
 		{Name: "visibility", Type: field.TypeEnum, Enums: []string{"public", "private"}, Default: "public"},
 		{Name: "price_multiplier", Type: field.TypeInt, Default: 10000},
 		{Name: "protocol_convert", Type: field.TypeJSON},
+		{Name: "service_tier_force", Type: field.TypeJSON, Nullable: true},
 		{Name: "updated_at", Type: field.TypeTime},
 		{Name: "deleted_at", Type: field.TypeTime, Nullable: true},
 		{Name: "created_at", Type: field.TypeTime},

@@ -163,6 +163,26 @@ type BalanceWarningThresholdUpdate struct {
 	BalanceWarningThreshold float64 `json:"balance_warning_threshold"`
 }
 
+// CaptchaChallenge 未登录页渲染 widget 所需的最小公开契约。**没有 script_url**：脚本地址属于前端 provider 组件自己的常量（前端按 provider 选组件与地址），不是服务端契约。
+type CaptchaChallenge struct {
+	// Available AnyPage() && provider 已注册 && 凭据非空
+	Available bool         `json:"available"`
+	Pages     CaptchaPages `json:"pages"`
+
+	// Provider 空 = 不可用
+	Provider string `json:"provider"`
+	Sitekey  string `json:"sitekey"`
+}
+
+// CaptchaPages defines model for CaptchaPages.
+type CaptchaPages struct {
+	ForgotPassword bool `json:"forgot_password"`
+	Login          bool `json:"login"`
+	Register       bool `json:"register"`
+	RegisterCode   bool `json:"register_code"`
+	ResetPassword  bool `json:"reset_password"`
+}
+
 // CatalogGroup defines model for CatalogGroup.
 type CatalogGroup struct {
 	Group  UserGroup      `json:"Group"`
@@ -341,7 +361,9 @@ type Features struct {
 
 // ForgotPasswordRequest defines model for ForgotPasswordRequest.
 type ForgotPasswordRequest struct {
-	Email string `json:"email"`
+	// CaptchaToken 该面启用 CAPTCHA 时必填
+	CaptchaToken *string `json:"captcha_token,omitempty"`
+	Email        string  `json:"email"`
 }
 
 // Group defines model for Group.
@@ -361,8 +383,11 @@ type Group struct {
 
 	// ProtocolConvert 协议转换方向集合（空数组 = off = 不转换；多方向按客户端格式命中）
 	ProtocolConvert *[]GroupProtocolConvert `json:"ProtocolConvert,omitempty"`
-	UpdatedAt       *time.Time              `json:"UpdatedAt,omitempty"`
-	Visibility      *GroupVisibility        `json:"Visibility,omitempty"`
+
+	// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。档位键的大小写变体按 JSON 字段名折叠等价接受（如 Priority）；未知键/别名/含空白键 → 400。跨档位唯一、总数 ≤1000；非数组值/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
+	ServiceTierForce *ServiceTierForce `json:"ServiceTierForce,omitempty"`
+	UpdatedAt        *time.Time        `json:"UpdatedAt,omitempty"`
+	Visibility       *GroupVisibility  `json:"Visibility,omitempty"`
 }
 
 // GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
@@ -533,7 +558,9 @@ type RedemptionType string
 
 // RegisterCodeRequest defines model for RegisterCodeRequest.
 type RegisterCodeRequest struct {
-	Email string `json:"email"`
+	// CaptchaToken 该面启用 CAPTCHA 时必填
+	CaptchaToken *string `json:"captcha_token,omitempty"`
+	Email        string  `json:"email"`
 }
 
 // RequestFormat defines model for RequestFormat.
@@ -541,14 +568,23 @@ type RequestFormat string
 
 // ResetPasswordRequest defines model for ResetPasswordRequest.
 type ResetPasswordRequest struct {
-	Code        string `json:"code"`
-	Email       string `json:"email"`
-	NewPassword string `json:"new_password"`
+	// CaptchaToken 该面启用 CAPTCHA 时必填
+	CaptchaToken *string `json:"captcha_token,omitempty"`
+	Code         string  `json:"code"`
+	Email        string  `json:"email"`
+	NewPassword  string  `json:"new_password"`
 }
 
 // SentResponse defines model for SentResponse.
 type SentResponse struct {
 	Sent bool `json:"sent"`
+}
+
+// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。档位键的大小写变体按 JSON 字段名折叠等价接受（如 Priority）；未知键/别名/含空白键 → 400。跨档位唯一、总数 ≤1000；非数组值/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
+type ServiceTierForce struct {
+	Flex      *[]string `json:"flex,omitempty"`
+	Priority  *[]string `json:"priority,omitempty"`
+	Ultrafast *[]string `json:"ultrafast,omitempty"`
 }
 
 // StatTTFTSummary defines model for StatTTFTSummary.
@@ -663,12 +699,17 @@ type UserAuthChangePassword struct {
 
 // UserAuthLogin defines model for UserAuthLogin.
 type UserAuthLogin struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
+	// CaptchaToken 该面启用 CAPTCHA 时必填
+	CaptchaToken *string `json:"captcha_token,omitempty"`
+	Email        string  `json:"email"`
+	Password     string  `json:"password"`
 }
 
 // UserAuthRegister defines model for UserAuthRegister.
 type UserAuthRegister struct {
+	// CaptchaToken 该面启用 CAPTCHA 时必填
+	CaptchaToken *string `json:"captcha_token,omitempty"`
+
 	// Code 可选：邮箱验证码（mail.register_verification 开启时必填，否则 400 email verification required）
 	Code     *string `json:"code,omitempty"`
 	Email    string  `json:"email"`
@@ -683,7 +724,7 @@ type UserAuthResponse struct {
 
 // UserErrLog 用户面错误明细（= ErrLog 删 AccountID/TemplateID——用户无上游账号拓扑概念）
 type UserErrLog struct {
-	// BillingTier 计费档位（service_tier 归一化：priority/flex/fast/auto）；null = 未计费路径
+	// BillingTier 计费档位（service_tier 归一化：priority/flex/fast/ultrafast/auto）；null = 未计费路径
 	BillingTier *string `json:"BillingTier"`
 
 	// ClientIP 客户端 IP（CF-Connecting-IP / True-Client-IP / X-Real-IP 按序识别；无则 RemoteAddr 剥端口）；空 = 无
@@ -740,8 +781,11 @@ type UserGroup struct {
 
 	// ProtocolConvert 协议转换方向集合（空数组 = off = 不转换；多方向按客户端格式命中）
 	ProtocolConvert *[]GroupProtocolConvert `json:"ProtocolConvert,omitempty"`
-	UpdatedAt       *time.Time              `json:"UpdatedAt,omitempty"`
-	Visibility      *GroupVisibility        `json:"Visibility,omitempty"`
+
+	// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。档位键的大小写变体按 JSON 字段名折叠等价接受（如 Priority）；未知键/别名/含空白键 → 400。跨档位唯一、总数 ≤1000；非数组值/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
+	ServiceTierForce *ServiceTierForce `json:"ServiceTierForce,omitempty"`
+	UpdatedAt        *time.Time        `json:"UpdatedAt,omitempty"`
+	Visibility       *GroupVisibility  `json:"Visibility,omitempty"`
 }
 
 // UserLogsResponse defines model for UserLogsResponse.
@@ -797,12 +841,12 @@ type UserUsageLog struct {
 	// AboveHit 任一分量超 above 阈值命中分段
 	AboveHit *bool `json:"AboveHit,omitempty"`
 
-	// BillingTier 请求 service_tier 归一化值（priority/flex/fast/auto）；空 = 未计费路径
+	// BillingTier 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径
 	BillingTier         *string `json:"BillingTier,omitempty"`
 	CacheCreationTokens *int64  `json:"CacheCreationTokens,omitempty"`
 	CacheReadTokens     *int64  `json:"CacheReadTokens,omitempty"`
 
-	// CallCount 按次调用计数（图片生成 = 张数、search = 1；不入 TotalTokens）；0 = 无按次分量
+	// CallCount 按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量
 	CallCount *int64 `json:"CallCount,omitempty"`
 
 	// ClientIP 客户端 IP（CF-Connecting-IP / True-Client-IP / X-Real-IP 按序识别；无则 RemoteAddr 剥端口）；空 = 无
@@ -839,7 +883,7 @@ type UserUsageLog struct {
 	// PriceOutputMillis 输出单价快照（每 M token 毫分）；null = 未计费路径
 	PriceOutputMillis *int64 `json:"PriceOutputMillis"`
 
-	// PricePerCallMillis 按单元价快照（毫分/单元——search 每次 / 图片每张；per-call 计费不走 /1e6 除法）；null = 无按单元分量
+	// PricePerCallMillis 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
 	PricePerCallMillis *int64 `json:"PricePerCallMillis"`
 
 	// RawCost 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
@@ -1037,25 +1081,28 @@ type PostUserRedemptionsJSONRequestBody = RedeemRequest
 
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
+	// 人机验证公开配置（未登录可达；只暴露公开量——是否可用/provider/sitekey/五面开关，不含 secret）
+	// (GET /api/user/auth/captcha)
+	GetUserAuthCaptcha(w http.ResponseWriter, r *http.Request)
 	// 修改密码（旧密码校验复用登录语义——失败 401 同登录文案防枚举；新密码非空且 ≤72 字节，非法 400；不撤销既有 JWT，新密码下次登录生效）
 	// (POST /api/user/auth/change-password)
 	PostUserAuthChangePassword(w http.ResponseWriter, r *http.Request)
-	// 忘记密码发码（恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用）
+	// 忘记密码发码（**除 CAPTCHA 判定外**恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用；CAPTCHA 的 400/503 不会被反枚举吞掉）
 	// (POST /api/user/auth/forgot-password)
 	PostUserAuthForgotPassword(w http.ResponseWriter, r *http.Request)
-	// 登录（bcrypt 校验 → JWT）
+	// 登录（bcrypt 校验 → JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 	// (POST /api/user/auth/login)
 	PostUserAuthLogin(w http.ResponseWriter, r *http.Request)
 	// 当前用户信息（JWT）
 	// (GET /api/user/auth/me)
 	GetUserAuthMe(w http.ResponseWriter, r *http.Request)
-	// 注册（signup_enabled 开关检查；注册即登录返回 JWT）
+	// 注册（signup_enabled 开关检查；注册即登录返回 JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 	// (POST /api/user/auth/register)
 	PostUserAuthRegister(w http.ResponseWriter, r *http.Request)
-	// 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429）
+	// 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 	// (POST /api/user/auth/register-code)
 	PostUserAuthRegisterCode(w http.ResponseWriter, r *http.Request)
-	// 重置密码（验证码校验→更新密码；不撤销既有 JWT）
+	// 重置密码（验证码校验→更新密码；**改密即撤销既有 JWT**（token_version 递增）；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 	// (POST /api/user/auth/reset-password)
 	PostUserAuthResetPassword(w http.ResponseWriter, r *http.Request)
 	// 获取余额预警阈值（当前用户；0 = 关闭）
@@ -1148,19 +1195,25 @@ type ServerInterface interface {
 
 type Unimplemented struct{}
 
+// 人机验证公开配置（未登录可达；只暴露公开量——是否可用/provider/sitekey/五面开关，不含 secret）
+// (GET /api/user/auth/captcha)
+func (_ Unimplemented) GetUserAuthCaptcha(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // 修改密码（旧密码校验复用登录语义——失败 401 同登录文案防枚举；新密码非空且 ≤72 字节，非法 400；不撤销既有 JWT，新密码下次登录生效）
 // (POST /api/user/auth/change-password)
 func (_ Unimplemented) PostUserAuthChangePassword(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 忘记密码发码（恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用）
+// 忘记密码发码（**除 CAPTCHA 判定外**恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用；CAPTCHA 的 400/503 不会被反枚举吞掉）
 // (POST /api/user/auth/forgot-password)
 func (_ Unimplemented) PostUserAuthForgotPassword(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 登录（bcrypt 校验 → JWT）
+// 登录（bcrypt 校验 → JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 // (POST /api/user/auth/login)
 func (_ Unimplemented) PostUserAuthLogin(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -1172,19 +1225,19 @@ func (_ Unimplemented) GetUserAuthMe(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 注册（signup_enabled 开关检查；注册即登录返回 JWT）
+// 注册（signup_enabled 开关检查；注册即登录返回 JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 // (POST /api/user/auth/register)
 func (_ Unimplemented) PostUserAuthRegister(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429）
+// 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 // (POST /api/user/auth/register-code)
 func (_ Unimplemented) PostUserAuthRegisterCode(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 重置密码（验证码校验→更新密码；不撤销既有 JWT）
+// 重置密码（验证码校验→更新密码；**改密即撤销既有 JWT**（token_version 递增）；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503）
 // (POST /api/user/auth/reset-password)
 func (_ Unimplemented) PostUserAuthResetPassword(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -1366,6 +1419,20 @@ type ServerInterfaceWrapper struct {
 }
 
 type MiddlewareFunc func(http.Handler) http.Handler
+
+// GetUserAuthCaptcha operation middleware
+func (siw *ServerInterfaceWrapper) GetUserAuthCaptcha(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserAuthCaptcha(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
 
 // PostUserAuthChangePassword operation middleware
 func (siw *ServerInterfaceWrapper) PostUserAuthChangePassword(w http.ResponseWriter, r *http.Request) {
@@ -2446,6 +2513,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		ErrorHandlerFunc:   options.ErrorHandlerFunc,
 	}
 
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/auth/captcha", wrapper.GetUserAuthCaptcha)
+	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/user/auth/change-password", wrapper.PostUserAuthChangePassword)
 	})

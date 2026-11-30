@@ -28,6 +28,12 @@
   它下沉到 `domain` 是因为**存储层要按这个二元组聚合**，不该为纯二元组反向依赖计费包（P4-c-2）。
   `alias_assert.go` 用**无转换赋值**钉住这个同一性——改名成 defined type 会立刻红。
 - **计费扣费路径绝不发布 NOTIFY**（每 flush 即风暴）。见 `internal/notify`。
+- **`CallCount` 是「按次单元」计数，不是图片数**（spec `hosted-tool-call-billing` v7）：
+  `usage_logs.call_count = 图片张数 + Σ宿主工具调用（web_search/file_search/web_fetch）`，
+  单价列 `price_per_call_millis` 存**生效均价**（`(分量 + units/2) / units`），不是某一类的价。
+  因此它**不能**再被读成"图片数"：`AttemptUsage.CallCount` 仍是图片口径（未扩义），
+  只有落库行是扩义后的值。快照有五种语义（纯图/纯工具/混合/免费/无价），见
+  `internal/proxy/forward.go` `applyBilling` 的分支注释——改这里等于改对账口径。
 
 ## 双车道结算
 

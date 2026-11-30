@@ -588,6 +588,12 @@ type Group struct {
 	// （service 校验集合——非法方向/重复方向/同客户端格式多方向 400；显式
 	// 空数组 = 清空）。
 	ProtocolConverts []ProtocolConvert
+	// ServiceTierForce 分组级 service_tier 强制覆盖配置（档位 → 精确模型名
+	// allowlist）：nil = 无配置（不强制任何档位）；非 nil = 命中模型时上行
+	// service_tier 改写为配置档位。校验/归一在 service 层（非法档位/重复模型
+	// 等 400；空列表档位与全空配置归一为 nil）。
+	// 写路径语义：Create 缺省（nil）= 不写入；Update 非空写入、nil 清空。
+	ServiceTierForce ServiceTierForce
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
 	DeletedAt        *time.Time // 软删除时间戳；nil = 存活（列表/消费路径过滤；GET 单个可查已删）
@@ -792,11 +798,49 @@ type KeyMeta struct {
 	// internal/protoconv；多方向按客户端格式命中，同客户端格式多方向已被
 	// 创建/更新校验拒绝）。
 	ProtocolConverts []ProtocolConvert
+	// ServiceTierForce 组级 service_tier 强制覆盖的编译产物（只读共享，nil =
+	// 该组无配置）；数据面按客户端请求模型精确匹配，命中时改写上行档位。
+	ServiceTierForce *ServiceTierForceMatcher
 }
+
+// HostedToolItemTypes 宿主（hosted）工具 item 的类型字面量（Responses
+// `output[].type` / `output_item.done.item.type`）——**跨包唯一来源**（spec
+// 2026-11-29 hosted-tool-call-billing §4.8/R4.8）。
+//
+// 消费方两处、判据不同，但类型集合必须一致：
+//   - `internal/proxy` 计费分类（classifyOutputItem：web/file 看 status、image 看
+//     result）；
+//   - `internal/protoconv` 转换丢弃归因（toolItemDropFields：chat/mess 目标无载体
+//     ⇒ `tool_item_<type>` 响应面计数）。
+//
+// 两包各自保留**零分配 []byte 快路径常量**（热路径不能为此引入 string 转换），
+// 一致性由两侧测试对本切片逐项钉住——新增第四类必须同时改两侧，漏改任一侧会红。
+//
+// 只读：调用方不得修改；顺序固定（web → file → image）。
+var HostedToolItemTypes = []string{
+	"web_search_call",
+	"file_search_call",
+	"image_generation_call",
+}
+
+// ToolCallCounts 宿主（hosted）工具调用拆分计数（spec 2026-11-29
+// hosted-tool-call-billing §4.1）：三类按次计费工具的**单次尝试**调用次数。
+//
+// 只是计费中间态，纯值类型、零分配友好；**不加任何需要价格信息的 helper**
+// （解析/钳制/计价全在消费侧，见 proxy.buildLog 的 clampToolCounts 与
+// applyBilling 的 costOf）。
+type ToolCallCounts struct {
+	WebSearch  int64 // Responses web_search_call / Anthropic server_tool_use.web_search_requests
+	FileSearch int64 // Responses file_search_call
+	WebFetch   int64 // Anthropic server_tool_use.web_fetch_requests（价 0，但仍计数）
+}
+
+// Total 三类合计（CallCount 的宿主工具分量）。
+func (c ToolCallCounts) Total() int64 { return c.WebSearch + c.FileSearch + c.WebFetch }
 
 // UsageLog 用量日志：user_id/key_id 为鉴权归属（context 传递，0 = 无）。
 // 计费列：Cost 毫分（1 USD = 100,000 毫分）；BillingTier 请求
-// service_tier 归一化值（priority/flex/fast/auto，空 = 未计费路径）；AboveHit
+// service_tier 归一化值（priority/flex/fast/ultrafast/auto，空 = 未计费路径）；AboveHit
 // 任一分量超 above 阈值命中分段；Overdraft 本次扣费透支（负余额）。
 // ErrorMessage 错误文本（部署故障修复）：连接级 err.Error() / 4xx+ 上游 body，
 // 域内截断 500 字符（TruncateErrMsg）；nil = 无错误文本（成功路径恒空）。
@@ -810,6 +854,9 @@ type KeyMeta struct {
 // （毫分/单元——search 每次 / 图片每张）。**call_count 不入 TotalTokens**
 // （功能调用非 token——对齐原 image_count 语义；离线聚合 sum(call_count) = 功能
 // 调用量，进 StatBucket.CallCount——spec 2026-08-14 按次调用入桶与展示）。
+// 扩义（spec 2026-11-29 hosted-tool-call-billing R6.1）：call_count = **图片张数
+// + 宿主工具调用次数**；price_per_call_millis 相应改为「按单元生效均价」（图片/
+// 多类工具混合时是加权均价，失真是有意的——Cost 才是权威，见 applyBilling）。
 // 图片生成 image token 已并入 InputTokens/OutputTokens（原 image_input/output_tokens 六
 // 列删除——image token 价快照列随之删除。ImageCost 分量互斥、按张优先：
 // price_per_image 非 nil 时只按「张数 × 每张价」收，不再叠加 image token
@@ -859,14 +906,21 @@ type UsageLog struct {
 	PriceCacheReadMillis     *int64 // 缓存读单价快照；nil = 无缓存读或无缓存价
 	CacheCreationTokens      int64  // 缓存写入 token（OpenAI ephemeral 5m/1h 聚合）
 	PriceCacheCreationMillis *int64 // 缓存写单价快照；nil = 无缓存写或无缓存价
-	CallCount                int64  // 功能调用计数：图片生成 = 张数（data 长/completed 事件数）、search = 1；不入 TotalTokens（功能调用非 token）
-	PricePerCallMillis       *int64 // 按单元价快照（**毫分/单元**——search 每次 / 图片每张；例外单位，例外于上文"毫分/1M"口径——per-call 计费不走 /1e6 除法）；nil = 无按单元分量
-	Cost                     int64  // 毫分；错误请求（402/4xx）为 0
+	CallCount                int64  // 功能调用计数：图片张数 + 宿主工具调用次数（web_search/file_search/web_fetch）、search = 1；不入 TotalTokens（功能调用非 token）
+	PricePerCallMillis       *int64 // 按单元价**生效均价**快照（**毫分/单元**——例外单位，例外于上文"毫分/1M"口径——per-call 计费不走 /1e6 除法）；nil = 无按单元分量（含多类工具全部无价）
+	// ToolCalls 宿主工具调用拆分（计费中间态，**不落库**；先例 AttemptOrdinal——
+	// usage_logs 没有对应列，只在 buildLog→applyBilling 的内存行上存在）。
+	// 唯一的落值派生点 = buildLog（CallCount = ImageCalls + ToolCalls.Total()）。
+	ToolCalls ToolCallCounts
+	// ImageCalls 图片张数（计费中间态，**不落库**；= usageTuple.calls）。
+	// 与 ToolCalls 一起把 CallCount 的组成拆成两个可独立计价的单元。
+	ImageCalls int64
+	Cost       int64 // 毫分；错误请求（402/4xx）为 0
 	// RawCost 乘倍率前的原始成本（毫分；免费组 cost=0 但 raw 有值——"实际消耗"
 	// 只有 raw 能看）。回显面投影（本字段无 json tag，对齐 domain 全
 	// 结构惯例）。
 	RawCost     int64  // 毫分；bill 未装配/无价防御路径恒 0
-	BillingTier string // priority/flex/fast/auto；空 = 未计费路径
+	BillingTier string // priority/flex/fast/ultrafast/auto；空 = 未计费路径
 	AboveHit    bool
 	Overdraft   bool
 	// Billed 扣费收敛标记（ledger-cursor，spec 2026-08-23）：false=待对账
@@ -893,7 +947,7 @@ type LedgerRow struct {
 	UserID      int64
 	Cost        int64
 	Model       string
-	BillingTier string
+	BillingTier string // priority/flex/fast/ultrafast/auto；空 = 未计费路径
 	CallCount   int64
 	Format      string
 }

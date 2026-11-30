@@ -181,7 +181,8 @@ func toAPIAccountHealth(v *service.AccountHealthView) *AccountHealth {
 
 // toAPIGroup 分组领域对象 → 契约类型（PriceMultiplier 万分数 → 正常值
 // float64，与 balance 毫分↔USD 同构的 API 边界换算；ProtocolConverts 集合 →
-// 数组，空集合 = 空数组 = off 回显）。
+// 数组，空集合 = 空数组 = off 回显；ServiceTierForce 无配置 → nil（omitempty
+// 省略键），有配置 → 只输出非空档位的对象）。
 func toAPIGroup(g *domain.Group) Group {
 	v := GroupVisibility(g.Visibility)
 	converts := make([]GroupProtocolConvert, 0, len(g.ProtocolConverts))
@@ -189,16 +190,59 @@ func toAPIGroup(g *domain.Group) Group {
 		converts = append(converts, GroupProtocolConvert(pc))
 	}
 	return Group{
-		ID:              &g.ID,
-		Name:            &g.Name,
-		Description:     new(g.Description),
-		Visibility:      &v,
-		PriceMultiplier: new(multToNormal(g.PriceMultiplier)),
-		ProtocolConvert: &converts,
-		CreatedAt:       &g.CreatedAt,
-		UpdatedAt:       &g.UpdatedAt,
-		DeletedAt:       g.DeletedAt, // 软删除时间戳（只读字段，入参不接收）
+		ID:               &g.ID,
+		Name:             &g.Name,
+		Description:      new(g.Description),
+		Visibility:       &v,
+		PriceMultiplier:  new(multToNormal(g.PriceMultiplier)),
+		ProtocolConvert:  &converts,
+		ServiceTierForce: toAPIServiceTierForce(g.ServiceTierForce),
+		CreatedAt:        &g.CreatedAt,
+		UpdatedAt:        &g.UpdatedAt,
+		DeletedAt:        g.DeletedAt, // 软删除时间戳（只读字段，入参不接收）
 	}
+}
+
+// toAPIServiceTierForce domain 强制 service_tier 配置 → 契约对象：无配置 →
+// nil（omitempty 省略键）；有配置 → 只输出非空档位（空列表档位不出现）。
+func toAPIServiceTierForce(f domain.ServiceTierForce) *ServiceTierForce {
+	if f.IsZero() {
+		return nil
+	}
+	out := &ServiceTierForce{}
+	if models, ok := f["priority"]; ok && len(models) > 0 {
+		out.Priority = &models
+	}
+	if models, ok := f["ultrafast"]; ok && len(models) > 0 {
+		out.Ultrafast = &models
+	}
+	if models, ok := f["flex"]; ok && len(models) > 0 {
+		out.Flex = &models
+	}
+	if out.Priority == nil && out.Ultrafast == nil && out.Flex == nil {
+		return nil
+	}
+	return out
+}
+
+// apiServiceTierForce 契约对象 → domain 强制 service_tier 配置的输入映射：
+// nil（缺省/null）→ nil（保持原值/无配置）；非 nil → 保真透传非 nil 档位
+// （含空列表与空串元素——校验统一在 service 层；显式 {} 得到空 map = 清空）。
+func apiServiceTierForce(in *ServiceTierForce) map[string][]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string][]string, 3)
+	if in.Priority != nil {
+		out["priority"] = *in.Priority
+	}
+	if in.Ultrafast != nil {
+		out["ultrafast"] = *in.Ultrafast
+	}
+	if in.Flex != nil {
+		out["flex"] = *in.Flex
+	}
+	return out
 }
 
 // multToNormal 万分数 → 正常值（API 展示换算：15000 → 1.5；1 USD = 100,000

@@ -34,10 +34,13 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
   **不提供第二份默认值**，只把它写入对应 wire 字段（chat `messages[].content`、
   responses `input[].content[].text`、anthropic `messages[].content`、images
   `prompt`、search `queries[]`）。
-- images generations（静态族）：JSON `{model,prompt,response_format:"b64_json"}`。
+- images generations（静态族）：JSON `{model,prompt}`；`response_format` 仅
+  `dall-e-*` 携带（dall-e 默认返回 url、探测需要 b64；gpt-image 系不接受该参数，
+  部分上游返回 400）。
 - images edits（静态族）：先取 `ProbeSpec.ImageURL` 图片字节，再组 multipart
-  （model/prompt/response_format=b64_json/image + 图片 Content-Type）；不内置任何
-  测试图片。codex 族 edits 不提前取图，URL/data URL 直接交给 SDK。
+  `model/prompt/[response_format]/image`（`response_format` 仅 `dall-e-*` 携带）+
+  图片 Content-Type；不内置任何测试图片。codex 族 edits 不提前取图，URL/data URL
+  直接交给 SDK。
 - search 请求体固定字段形状：`{id,model,input:[{type:"web_search_call",
   request:{queries:[input]}}],commands:[],settings:{},max_output_tokens:256}`；
   `id` 恒为 `probe_<16 hex>`：进程启动时生成一次 64-bit seed（crypto/rand；失败

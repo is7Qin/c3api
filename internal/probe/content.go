@@ -35,26 +35,45 @@ import (
 	"github.com/is7qin/c3api/internal/sdkbridge"
 )
 
-// ---- 请求载荷（固定字段形状；字段顺序稳定） ----
+// ---- 请求载荷（固定字段形状；response_format 仅 dall-e-* 携带） ----
+//
+// model 恒为映射后的 spec.UpstreamModel 原值；response_format 按该模型判定
+// （gpt-image 系不接受该参数，部分上游返回 HTTP 400 Unknown parameter）。
 
 type imagesProbePayload struct {
 	Model          string `json:"model"`
 	Prompt         string `json:"prompt"`
-	ResponseFormat string `json:"response_format"`
+	ResponseFormat string `json:"response_format,omitempty"`
+}
+
+// probeImageResponseFormat 仅对接受该参数的模型返回 b64_json：
+// dall-e-* 默认返回 url，探测需要 b64；gpt-image-* / chatgpt-image-* 不接受
+// response_format（部分上游返回 HTTP 400 Unknown parameter），恒返回 b64_json；
+// 其它/未知模型不发可选参数（沿用上游默认，探测成功不依赖 b64 响应）。
+//
+// 入参是映射后的 spec.UpstreamModel（实际发往上游的 wire 模型）；先 trim+lower
+// 归一仅用于判定，不改写 wire 上的 model 原值。
+func probeImageResponseFormat(model string) string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "dall-e-") {
+		return "b64_json"
+	}
+	return ""
 }
 
 func imagesGenerationsPayload(model, prompt string) []byte {
-	b, _ := json.Marshal(imagesProbePayload{
-		Model:          model,
-		Prompt:         prompt,
-		ResponseFormat: "b64_json",
-	})
+	payload := imagesProbePayload{Model: model, Prompt: prompt}
+	if responseFormat := probeImageResponseFormat(model); responseFormat != "" {
+		payload.ResponseFormat = responseFormat
+	}
+	b, _ := json.Marshal(payload)
 	return b
 }
 
-// imagesEditsMultipart 组静态族 edits 的 multipart：model/prompt/
-// response_format=b64_json + 单张 image（原始字节 + 图片 Content-Type）。
-// 不内置任何测试图片；图片只来自调用方 image_url。
+// imagesEditsMultipart 组静态族 edits 的 multipart：字段表
+// model/prompt/[response_format]/image + 图片 Content-Type；response_format 仅
+// dall-e-* 携带（gpt-image 系不接受该参数，部分上游返回 HTTP 400 Unknown
+// parameter）。model 为映射后的 spec.UpstreamModel 原值。不内置任何测试图片；
+// 图片只来自调用方 image_url。
 func imagesEditsMultipart(model, prompt, imageMIME string, image []byte) ([]byte, string, error) {
 	if !domain.ValidProbeImageMIME(imageMIME) {
 		return nil, "", errors.New("probe: invalid image MIME")
@@ -67,8 +86,10 @@ func imagesEditsMultipart(model, prompt, imageMIME string, image []byte) ([]byte
 	if err := mw.WriteField("prompt", prompt); err != nil {
 		return nil, "", err
 	}
-	if err := mw.WriteField("response_format", "b64_json"); err != nil {
-		return nil, "", err
+	if responseFormat := probeImageResponseFormat(model); responseFormat != "" {
+		if err := mw.WriteField("response_format", responseFormat); err != nil {
+			return nil, "", err
+		}
 	}
 	header := make(textproto.MIMEHeader)
 	header.Set("Content-Disposition", `form-data; name="image"; filename="image"`)

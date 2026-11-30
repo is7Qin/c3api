@@ -37,6 +37,7 @@ import (
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/service"
+	"github.com/is7qin/c3api/internal/service/turnstile"
 	"github.com/is7qin/c3api/internal/settingssnap"
 	"github.com/is7qin/c3api/internal/snapshot"
 	"github.com/is7qin/c3api/internal/supplier"
@@ -260,9 +261,29 @@ func newBillingFace(d billingDeps) *billingFace {
 	bpsAdapter := sdkbridge.NewBPS(rdb, bpsFailure)
 	f.bps = bpsAdapter
 	bpsProbe := &bpsProber{bps: bpsAdapter, pool: egressPool}
+	// 人机验证（CAPTCHA，spec captcha-provider §2.9）：**一次入站换一次出站，1:1**
+	// ——没有熔断/预算/准入槽，唯一护栏是 5s 超时。出站走认证关键路径，因此
+	// Proxy 显式 nil（与上游传输同一纪律：HTTP_PROXY 不得劫持校验流量），
+	// 不跟随重定向（siteverify 不该重定向），客户端超时与服务内 5s 双重上限。
+	captchaTransport := http.DefaultTransport.(*http.Transport).Clone()
+	captchaTransport.Proxy = nil
+	captchaHTTP := &http.Client{
+		Transport: captchaTransport,
+		Timeout:   5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	// 验证码存储与 captcha token 一次性消费**同一个实例**（一个 Redis 连接池，
+	// 两个窄接口）：拆成两个 Store 只会多一份构造，语义上没有第二份状态。
+	captchaStore := verification.New(rdb)
 	// Deps 先落到具名变量（不是内联字面量）：Validate 要能在 New 之前拿到可读错误，
 	// Features 要能打一行「这次开了什么」。这两行的顺序是契约——先校验再构造。
-	deps := service.Deps{Store: repos, Scheduler: sched, Invalidate: inv, Publisher: pub, RuleReload: ruleEngine, Auth: auth, Log: log, EmailCodeStore: verification.New(rdb),
+	deps := service.Deps{Store: repos, Scheduler: sched, Invalidate: inv, Publisher: pub, RuleReload: ruleEngine, Auth: auth, Log: log,
+		EmailCodeStore: captchaStore,
+		CaptchaTokens:  captchaStore,
+		// 同时只有一个 active provider；清单在 service.New 里建成选路表。
+		CaptchaProviders: []domain.CaptchaProvider{turnstile.New(captchaHTTP)},
 		// codex 设备码登录：无服务端会话（发起返回凭据、完成时一次性轮询落库），
 		// 因此只需协议面装配，无 Redis 依赖。
 		CodexLogin: sdkbridge.NewCodexLogin(),

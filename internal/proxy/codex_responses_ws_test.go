@@ -1505,3 +1505,67 @@ func TestCodexWSUpstreamSeesDisguisedUA(t *testing.T) {
 // 伪装身份装配已收敛到 api.Selection.IdentityFor（一次给全四元组，注入
 // 值取自槽状态、与账号 ext 无关）；此处不再有 proxy 侧组装函数可测——其正确性由
 // scheduler 包 TestSelectionCodexIdentityFromSession 覆盖。
+
+// TestCodexWSMessageTooLarge1009BeforeTextIs400：上游未宣告单帧上限、但在首帧
+// 出网后、首 text 前以 close(1009) 收尾。SDK 把它映射为 ErrWSMessageTooLarge；
+// failover 分类必须归到请求级 400（不冷却账号、不换号），而不是 code=0 network。
+func TestCodexWSMessageTooLarge1009BeforeTextIs400(t *testing.T) {
+	testHealthSink.reset()
+	var mu sync.Mutex
+	upgrades := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" && r.URL.Path != "/backend-api/codex/responses" {
+			w.WriteHeader(404)
+			return
+		}
+		mu.Lock()
+		upgrades++
+		mu.Unlock()
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionContextTakeover})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			typ, msg, err := c.Read(context.Background())
+			if err != nil {
+				return
+			}
+			if isPrewarmFrame(msg) {
+				if err := writePrewarmResponse(c, typ); err != nil {
+					return
+				}
+				continue
+			}
+			// 首 text 前 1009：SDK 读侧映射为请求级超限。
+			_ = c.Close(websocket.StatusMessageTooBig, "too large")
+			return
+		}
+	}))
+	defer srv.Close()
+	store := &captureLogStore{}
+	p, _ := newTestCodexWSProxy(t, credential.TypeCodexOAuth, map[int64]*domain.AccountExt{
+		10: codexWSExt(10, "at-10", "rt-10"),
+	}, srv.URL, nil, store)
+	gw := httptest.NewServer(http.HandlerFunc(p.HandleResponsesWS))
+	defer gw.Close()
+	c := dialResponsesWS(t, gw)
+	defer c.CloseNow()
+	require.NoError(t, c.Write(context.Background(), websocket.MessageText,
+		[]byte(`{"type":"response.create","model":"gpt-4o","input":"hi"}`)))
+	frame := readResponsesWSFrame(t, c)
+	require.Contains(t, string(frame), "request too large", "客户端应收到请求级 400 错误帧")
+	readResponsesWSClose(t, c, websocket.StatusNormalClosure)
+	waitStoreLogs(t, store, 1)
+	store.mu.Lock()
+	lg := store.logs[0]
+	store.mu.Unlock()
+	require.Equal(t, http.StatusBadRequest, lg.StatusCode, "分类为 400")
+	require.Equal(t, domain.Err4xx, lg.ErrorType, "请求级 4xx，不是 network/5xx")
+	p.sched.FlushRules()
+	require.Empty(t, testHealthSink.throttlesFor(10), "请求级超限不得冷却账号")
+	mu.Lock()
+	require.Equal(t, 1, upgrades, "不得换号/重试")
+	mu.Unlock()
+	require.NoError(t, p.rec.Close(context.Background()))
+}

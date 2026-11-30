@@ -104,7 +104,7 @@ func TestMailConfigAndTLSMapping(t *testing.T) {
 		require.NoError(t, mw.Start(context.Background()))
 		t.Cleanup(func() { _ = mw.Close(context.Background()) })
 		svc.mailEnqueue = mw
-		require.ErrorIs(t, svc.SendRegisterCode(context.Background(), "a@b.com"), ErrMailNotConfigured)
+		require.ErrorIs(t, svc.SendRegisterCode(context.Background(), "a@b.com", ""), ErrMailNotConfigured)
 
 		setMailSettings(t, fs, svc, map[string]string{
 			"mail.enabled": "true", "mail.smtp_host": "", "mail.from_address": "f@a.com", "mail.smtp_port": "587", "mail.tls": "none",

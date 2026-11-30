@@ -328,6 +328,10 @@ export class ApiClient {
   login = (b: components['schemas']['UserAuthLogin']) => this.request<components['schemas']['UserAuthResponse']>('/auth/login', { method: 'POST', body: JSON.stringify(b) })
   me = () => this.request<components['schemas']['User']>('/auth/me')
   features = () => this.request<components['schemas']['Features']>('/features')
+  // 人机验证公开配置（GET /api/user/auth/captcha）：**未登录可达**（服务端在 publicPaths，
+  // 消费者恰恰是未登录页）。响应只含公开量（available/provider/sitekey/五面开关），
+  // 不含 secret；三个未登录页经 use-captcha-config 共用同一 query key。
+  getCaptchaChallenge = () => this.request<components['schemas']['CaptchaChallenge']>('/auth/captcha')
   // 内嵌页面条目（spec 2026-11-16 §4.4）：走 **userApi** 实例（/api/user/custom-pages），
   // 管理台与用户台共用同一登录态与同一份 query key；服务端按角色过滤，
   // 响应里不含 Enabled（只下发启用项）。
