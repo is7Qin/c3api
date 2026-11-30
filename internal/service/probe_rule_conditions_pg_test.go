@@ -12,7 +12,7 @@ package service
 // 触发点②的编排（提交后刷新、历史命中集的取数、越域不写）在 **service**，repository
 // 只提供两条原语。漏掉编排时 repository 用例依然全绿。
 //
-// 跑法：go test ./internal/service -run TestConditionsRuleLifecycleHTTP -count=1
+// 跑法：go test ./internal/service -run 'TestConditions(RuleLifecycleHTTP|DeleteRefreshCoversHistorySet)' -count=1
 
 import (
 	"context"
@@ -153,4 +153,59 @@ func TestConditionsRuleLifecycleHTTP(t *testing.T) {
 	// 越域读条件 ⇒ 404（走既有账号读面的作用域谓词）。
 	_, err = svc.GetAccountConditions(scopeCtxSvc(other.ID), acc.ID)
 	require.ErrorIs(t, err, ErrNotFound)
+}
+
+// TestConditionsDeleteRefreshCoversHistorySet 是 P6（A-F1/B-F1）的**真库**锚点：
+// 删除规则的刷新必须计入 service 的八计数，并覆盖删除语句回传的整个历史命中集。
+//
+// 判别力：删除路径的刷新一度落在数据层门面（service 看不到它重算了哪些账号 ⇒
+// `conditions_refreshed` 永远不含删除驱动）；「挪回 service 但漏计数」是同一缺陷
+// 的第二种写法。两者都让读面把「已重算的账号数」报低。这里用两个账号（= 两个历史
+// 命中）把「增长 == 命中账号数」钉死，同时断言条件行真的被删掉、删除返回 nil。
+func TestConditionsDeleteRefreshCoversHistorySet(t *testing.T) {
+	svc, repos := newCodexImportPG(t)
+	tplID := seedProbeConditionsTemplate(t, repos)
+	owner := seedSupplierUserSvc(t, repos, "conditions-delete-owner@example.com")
+	ownerCtx := scopeCtxSvc(owner.ID)
+	a1 := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "conditions-del-1")
+	a2 := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "conditions-del-2")
+
+	view, err := svc.CreateProbeRule(ownerCtx, ProbeRuleInput{
+		Name:      "conditions-delete-rule",
+		Targets:   domain.ProbeTargets{Accounts: []int64{a1.ID, a2.ID}},
+		Model:     "m1",
+		Prompt:    "answer 21",
+		Format:    domain.FormatOpenAIChat,
+		Kind:      domain.ProbeKindAnswer,
+		IntervalS: 60,
+		Enabled:   true,
+	})
+	require.NoError(t, err)
+	rule := view.Rule
+
+	// 两个账号各一格真观测 + 一次投影 ⇒ 每账号两行条件。
+	for _, acc := range []*domain.Account{a1, a2} {
+		seedProbeObservation(t, repos, rule, acc)
+	}
+	_, err = repos.RefreshProbeConditions(ownerCtx, []int64{a1.ID, a2.ID})
+	require.NoError(t, err)
+	for _, acc := range []*domain.Account{a1, a2} {
+		conds, cerr := repos.ListAccountConditions(ownerCtx, acc.ID)
+		require.NoError(t, cerr)
+		require.Len(t, conds, 2, "前提：每账号两行条件（availability + assertion）")
+	}
+	require.Zero(t, svc.probeRuleStats.conditionsRefreshed.Load(),
+		"前提：直接调仓储不经过 service 计数")
+
+	require.NoError(t, svc.DeleteProbeRule(ownerCtx, rule.ID))
+
+	for _, acc := range []*domain.Account{a1, a2} {
+		conds, cerr := repos.ListAccountConditions(ownerCtx, acc.ID)
+		require.NoError(t, cerr)
+		require.Empty(t, conds, "规则删了 ⇒ 历史命中账号的条件行必须被重算掉")
+	}
+	require.Equal(t, int64(2), svc.probeRuleStats.conditionsRefreshed.Load(),
+		"删除驱动的刷新必须计入 conditions_refreshed，且 == 历史命中账号数")
+	require.Equal(t, int64(4), svc.probeRuleStats.conditionsDeleted.Load(),
+		"两个账号 × 两行条件 ⇒ conditions_deleted 必须记满 4")
 }

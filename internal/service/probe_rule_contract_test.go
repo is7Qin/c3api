@@ -516,6 +516,71 @@ func TestProbeRuleWriteRefreshesHistory(t *testing.T) {
 
 		err = svc.DeleteProbeRule(context.Background(), 42)
 		require.ErrorIs(t, err, ErrNotFound)
+		require.Zero(t, fs.probeRuleDeleteID, "越域不得进入删除写面")
+		require.Empty(t, fs.probeConditionCalls, "越域不得回传命中集，因此也不刷新（§6）")
+	})
+
+	// 下面三条是 P6（A-F1/B-F1）的**服务面**锚点：删除路径必须与编辑路径同构——
+	// ① 刷新失败不回流成已提交删除的错误；② 计数覆盖删除驱动的刷新；③ 客户端断连
+	// 不影响刷新（同一份 WithoutCancel + 30s ctx 构造）。
+	t.Run("Delete 提交后刷新删除语句回传的历史命中集", func(t *testing.T) {
+		fs := &fakeStore{
+			fakeStoreProbeRules: fakeStoreProbeRules{
+				probeRuleByID: map[int64]domain.ProbeRule{1: {ID: 1, Revision: 1}},
+				// 删除后状态行已随外键 CASCADE 消失：命中集只能由删除语句回传。
+				probeRuleDeleteAccounts: []int64{5, 6, 7},
+				probeConditionDeleted:   5,
+			},
+		}
+		svc := newProbeRuleFakeSvc(fs)
+		require.NoError(t, svc.DeleteProbeRule(context.Background(), 1))
+
+		require.Equal(t, int64(1), fs.probeRuleDeleteID, "前提：删除真的发生了")
+		require.Len(t, fs.probeConditionCalls, 1, "删除提交后必须刷新一次")
+		require.Equal(t, []int64{5, 6, 7}, fs.probeConditionCalls[0],
+			"刷新输入 = 删除语句回传的历史命中集（删除路径事后读不回状态行）")
+		require.Equal(t, int64(3), svc.probeRuleStats.conditionsRefreshed.Load(),
+			"conditions_refreshed 必须覆盖删除驱动的刷新，且 == 命中账号数")
+		require.Equal(t, int64(5), svc.probeRuleStats.conditionsDeleted.Load())
+	})
+
+	t.Run("删除路径的刷新失败不影响已提交的删除（best-effort）", func(t *testing.T) {
+		fs := &fakeStore{
+			fakeStoreProbeRules: fakeStoreProbeRules{
+				probeRuleByID:           map[int64]domain.ProbeRule{1: {ID: 1, Revision: 1}},
+				probeRuleDeleteAccounts: []int64{5},
+				probeConditionErr:       errors.New("db down"),
+			},
+		}
+		svc := newProbeRuleFakeSvc(fs)
+		err := svc.DeleteProbeRule(context.Background(), 1)
+		require.NoError(t, err, "派生数据重算失败不得让已提交的删除返回 5xx（重试还会变 404）")
+		require.Equal(t, int64(1), fs.probeRuleDeleteID, "规则确实已删（删除已提交）")
+		require.Zero(t, svc.probeRuleStats.conditionsRefreshed.Load(),
+			"失败只体现为计数差额（§5.3）")
+		require.Zero(t, svc.probeRuleStats.conditionsDeleted.Load())
+	})
+
+	t.Run("请求 ctx 已取消 ⇒ 删除仍刷新（WithoutCancel + 有界）", func(t *testing.T) {
+		fs := &fakeStore{
+			fakeStoreProbeRules: fakeStoreProbeRules{
+				probeRuleByID:           map[int64]domain.ProbeRule{1: {ID: 1, Revision: 1}},
+				probeRuleDeleteAccounts: []int64{5, 6},
+			},
+		}
+		svc := newProbeRuleFakeSvc(fs)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // 客户端在删除提交后断连
+
+		// 删除本身跑在请求 ctx 上（真库会因此失败），所以这条断言只能落在替身
+		// 边界：替身照常提交删除，我们据此检验**刷新 ctx** 是否已脱离取消。
+		require.NoError(t, svc.DeleteProbeRule(ctx, 1))
+		require.Len(t, fs.probeConditionCalls, 1,
+			"已取消的请求仍必须刷新（断连不该让条件停在已删规则的观测上）")
+		require.Equal(t, []int64{5, 6}, fs.probeConditionCalls[0])
+		require.NoError(t, fs.probeConditionCtxErr, "刷新 ctx 必须脱离请求的取消信号")
+		require.True(t, fs.probeConditionHasDeadline, "刷新必须有 30s 上限（裸 WithoutCancel 无界）")
+		require.Equal(t, int64(2), svc.probeRuleStats.conditionsRefreshed.Load())
 	})
 }
 
