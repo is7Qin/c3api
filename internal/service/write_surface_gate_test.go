@@ -48,7 +48,7 @@ import (
 //     RecordNotifyFailure（§4-4 的事务外失败审计，只改订单 fail_* 列）、
 //     ResolveOrder（写 resolved_at 的人工处置标记）——同样只碰订单行。
 //   - 其余各项是读、其它实体的写入或纯编排 helper（键、组、用户、模板、规则、
-//     定价、模型目录读（RouteModels/GroupMultiplierOverrides/PriceDisplayForModels）、
+//     定价、模型目录读（RouteModels/GroupMultiplierOverrides/PriceDisplaysByGroup）、
 //     兑换、邮件、统计、用量、路由观测），不触账号配置或身份代际。
 var allowedServiceMethods = []string{
 	"AccountUsageCredential",
@@ -175,7 +175,10 @@ var allowedServiceMethods = []string{
 	"PaymentMethods",
 	"PaymentProvider",
 	"PortalBaseURL",
-	"PriceDisplayForModels",
+	// PriceDisplaysByGroup 是用户面目录的组感知展示投影（spec group-price-override
+	// §5.4/§10.1）：只读定价快照 + 复用 domain 解析核，不落库、不推进任何代际——
+	// 登记为读面（P4 取代 PriceDisplayForModels）。
+	"PriceDisplaysByGroup",
 	"PriceModels",
 	"PriceSourceURL",
 	"PriceSyncCron",
