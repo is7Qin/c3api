@@ -13,12 +13,14 @@ import (
 )
 
 // GetUserModels 用户面「模型 / 定价」目录（/api/user/models）：对用户**可见的
-// 每个分组**展示该组**真实可路由的模型**、**模型价格（基底 + 全部条件变体）**、
-// 以及**该用户在该组的有效倍率**（最终价由用户自算，不做合成价展示）。
+// 每个分组**展示该组**真实可路由的模型**、**按本组合成后的模型价格**（全局基底
+// + 全局变体 + 本组覆盖层；不乘倍率——倍率单独透出，计费时施加）、以及**该用户
+// 在该组的有效倍率**。
 //
-// 逻辑（spec §3.3）：ListGroupsForUser → 逐组 RouteModels（false → 该组空模型，
-// 不整页报错）→ 并集去重 → 单次价格快照读 PriceDisplayForModels → 组装
-// CatalogGroup[]。有效倍率 = 专属覆盖 ?? 组默认（Group.PriceMultiplier）。
+// 逻辑（spec 2026-11-30 group-price-override §10.1）：ListGroupsForUser → 逐组
+// RouteModels（false → 该组空模型，不整页报错）→ 一次 PriceDisplaysByGroup
+// （单次价格快照读；同模型跨组**各自**投影，覆盖价可不同）→ 组装 CatalogGroup[]。
+// 有效倍率 = 专属覆盖 ?? 组默认（Group.PriceMultiplier）。
 func (h *UserAPI) GetUserModels(w http.ResponseWriter, r *http.Request) {
 	uid := currentUserID(r)
 	groups, err := h.svc.ListGroupsForUser(r.Context(), uid)
@@ -32,24 +34,26 @@ func (h *UserAPI) GetUserModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 逐组取可路由模型；并集所有组模型名（同一模型跨组重复只算一次价格）。
+	// 逐组取可路由模型；价格投影按组保留模型集合（同模型跨组不去重：各组覆盖价
+	// 可不同），一次快照读完成全部分组合成。
 	names := make([][]string, 0, len(groups))
-	all := make([]string, 0, len(groups))
+	displayGroups := make([]service.PriceDisplayGroup, 0, len(groups))
 	for _, g := range groups {
 		models, ok := h.svc.RouteModels(g.ID)
 		if !ok {
 			models = nil // 快照未加载/组失效 → 该组空模型（前端「暂无」，不区分两者）
 		}
 		names = append(names, models)
-		all = append(all, models...)
+		displayGroups = append(displayGroups, service.PriceDisplayGroup{GroupID: g.ID, Models: models})
 	}
-	catalog := h.svc.PriceDisplayForModels(all)
+	catalog := h.svc.PriceDisplaysByGroup(displayGroups)
 
 	out := make([]CatalogGroup, 0, len(groups))
 	for i, g := range groups {
 		models := make([]CatalogModel, 0, len(names[i]))
+		byModel := catalog[g.ID]
 		for _, name := range names[i] {
-			models = append(models, toAPICatalogModel(name, catalog[name]))
+			models = append(models, toAPICatalogModel(name, byModel[name]))
 		}
 		out = append(out, CatalogGroup{
 			Group:  toAPIUserGroup(g, effectiveMultiplier(g, overrides)),

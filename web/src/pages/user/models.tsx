@@ -3,8 +3,9 @@
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
 // 用户面「模型 / 定价」页（/user/models）：对用户可见的每个分组展示该组真实可
-// 路由的模型、模型价格（基底 + 全部条件变体）与该用户在该组的有效倍率。最终价由
-// 用户按有效倍率自算（不做合成价展示）。顶部跨组搜索模型名；命中 0 的组隐藏。
+// 路由的模型、**按该组合成后的模型价格**（全局基底 + 全局变体 + 本组覆盖层；不乘
+// 倍率——倍率单独透出，计费时施加）与该用户在该组的有效倍率。顶部跨组搜索模型名；
+// 命中 0 的组隐藏。
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { motion } from 'framer-motion'

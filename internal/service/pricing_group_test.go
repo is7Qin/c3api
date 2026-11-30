@@ -410,8 +410,9 @@ func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 	allowed := map[string]bool{
 		"ResolvePrices": true, "ResolvePricesForGroup": true,
 		"ResolvedPricesByModel": true, "PriceModels": true,
-		"PriceDisplayForModels": true, // 既有用户面目录读（spec §7.3：P4 删除，改 PriceDisplaysByGroup）
-		"PriceDisplaysByGroup":  true, // P4 列表投影（P2 未实现）
+		// PriceDisplaysByGroup 是用户面目录的组感知展示投影（spec §5.4/§10.1：
+		// 单次快照读 + 循环外 now，逐组逐模型投影）。
+		"PriceDisplaysByGroup": true,
 		// ListGroupPriceOverrides 是管理面覆盖列表的 Mode 投影读面（spec §7.3 r4：
 		// 列表用单次快照判定，零 N+1）——一次调用只读一份版本。
 		"ListGroupPriceOverrides": true,
@@ -421,7 +422,7 @@ func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 		require.Equal(t, 1, n, "%s 恰好一次快照 Load（多读=可能撕裂版本，少读=未读快照）", name)
 	}
 	// 当前已知的读面 + 两个解析入口必须在包里被扫到（防扫描退化/改名后空心化）。
-	for _, name := range []string{"ResolvePrices", "ResolvePricesForGroup", "ResolvedPricesByModel", "PriceModels", "PriceDisplayForModels"} {
+	for _, name := range []string{"ResolvePrices", "ResolvePricesForGroup", "ResolvedPricesByModel", "PriceModels", "PriceDisplaysByGroup"} {
 		require.Contains(t, counts, name, "结构门必须覆盖 %s", name)
 	}
 
