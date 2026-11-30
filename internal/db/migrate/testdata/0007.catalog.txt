@@ -80,6 +80,7 @@ column|group_assignments|attnum=2|name=price_multiplier|type=bigint|notnull=fals
 column|group_assignments|attnum=3|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
 column|group_assignments|attnum=4|name=group_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|group_assignments|attnum=5|name=user_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
+column|groups|attnum=10|name=service_tier_force|type=jsonb|notnull=false|identity=|generated=|collation=|default=
 column|groups|attnum=1|name=id|type=bigint|notnull=true|identity=d|generated=|collation=|default=
 column|groups|attnum=2|name=name|type=character varying|notnull=true|identity=|generated=|collation=|default=
 column|groups|attnum=3|name=description|type=character varying|notnull=true|identity=|generated=|collation=|default=''::character varying

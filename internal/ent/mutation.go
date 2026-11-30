@@ -6017,6 +6017,7 @@ type GroupMutation struct {
 	addprice_multiplier    *int
 	protocol_convert       *[]string
 	appendprotocol_convert []string
+	service_tier_force     *map[string][]string
 	updated_at             *time.Time
 	deleted_at             *time.Time
 	created_at             *time.Time
@@ -6354,6 +6355,55 @@ func (m *GroupMutation) ResetProtocolConvert() {
 	m.appendprotocol_convert = nil
 }
 
+// SetServiceTierForce sets the "service_tier_force" field.
+func (m *GroupMutation) SetServiceTierForce(value map[string][]string) {
+	m.service_tier_force = &value
+}
+
+// ServiceTierForce returns the value of the "service_tier_force" field in the mutation.
+func (m *GroupMutation) ServiceTierForce() (r map[string][]string, exists bool) {
+	v := m.service_tier_force
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldServiceTierForce returns the old "service_tier_force" field's value of the Group entity.
+// If the Group object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *GroupMutation) OldServiceTierForce(ctx context.Context) (v map[string][]string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldServiceTierForce is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldServiceTierForce requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldServiceTierForce: %w", err)
+	}
+	return oldValue.ServiceTierForce, nil
+}
+
+// ClearServiceTierForce clears the value of the "service_tier_force" field.
+func (m *GroupMutation) ClearServiceTierForce() {
+	m.service_tier_force = nil
+	m.clearedFields[group.FieldServiceTierForce] = struct{}{}
+}
+
+// ServiceTierForceCleared returns if the "service_tier_force" field was cleared in this mutation.
+func (m *GroupMutation) ServiceTierForceCleared() bool {
+	_, ok := m.clearedFields[group.FieldServiceTierForce]
+	return ok
+}
+
+// ResetServiceTierForce resets all changes to the "service_tier_force" field.
+func (m *GroupMutation) ResetServiceTierForce() {
+	m.service_tier_force = nil
+	delete(m.clearedFields, group.FieldServiceTierForce)
+}
+
 // SetUpdatedAt sets the "updated_at" field.
 func (m *GroupMutation) SetUpdatedAt(t time.Time) {
 	m.updated_at = &t
@@ -6671,7 +6721,7 @@ func (m *GroupMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *GroupMutation) Fields() []string {
-	fields := make([]string, 0, 8)
+	fields := make([]string, 0, 9)
 	if m.name != nil {
 		fields = append(fields, group.FieldName)
 	}
@@ -6686,6 +6736,9 @@ func (m *GroupMutation) Fields() []string {
 	}
 	if m.protocol_convert != nil {
 		fields = append(fields, group.FieldProtocolConvert)
+	}
+	if m.service_tier_force != nil {
+		fields = append(fields, group.FieldServiceTierForce)
 	}
 	if m.updated_at != nil {
 		fields = append(fields, group.FieldUpdatedAt)
@@ -6714,6 +6767,8 @@ func (m *GroupMutation) Field(name string) (ent.Value, bool) {
 		return m.PriceMultiplier()
 	case group.FieldProtocolConvert:
 		return m.ProtocolConvert()
+	case group.FieldServiceTierForce:
+		return m.ServiceTierForce()
 	case group.FieldUpdatedAt:
 		return m.UpdatedAt()
 	case group.FieldDeletedAt:
@@ -6739,6 +6794,8 @@ func (m *GroupMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldPriceMultiplier(ctx)
 	case group.FieldProtocolConvert:
 		return m.OldProtocolConvert(ctx)
+	case group.FieldServiceTierForce:
+		return m.OldServiceTierForce(ctx)
 	case group.FieldUpdatedAt:
 		return m.OldUpdatedAt(ctx)
 	case group.FieldDeletedAt:
@@ -6788,6 +6845,13 @@ func (m *GroupMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetProtocolConvert(v)
+		return nil
+	case group.FieldServiceTierForce:
+		v, ok := value.(map[string][]string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetServiceTierForce(v)
 		return nil
 	case group.FieldUpdatedAt:
 		v, ok := value.(time.Time)
@@ -6855,6 +6919,9 @@ func (m *GroupMutation) AddField(name string, value ent.Value) error {
 // mutation.
 func (m *GroupMutation) ClearedFields() []string {
 	var fields []string
+	if m.FieldCleared(group.FieldServiceTierForce) {
+		fields = append(fields, group.FieldServiceTierForce)
+	}
 	if m.FieldCleared(group.FieldDeletedAt) {
 		fields = append(fields, group.FieldDeletedAt)
 	}
@@ -6872,6 +6939,9 @@ func (m *GroupMutation) FieldCleared(name string) bool {
 // error if the field is not defined in the schema.
 func (m *GroupMutation) ClearField(name string) error {
 	switch name {
+	case group.FieldServiceTierForce:
+		m.ClearServiceTierForce()
+		return nil
 	case group.FieldDeletedAt:
 		m.ClearDeletedAt()
 		return nil
@@ -6897,6 +6967,9 @@ func (m *GroupMutation) ResetField(name string) error {
 		return nil
 	case group.FieldProtocolConvert:
 		m.ResetProtocolConvert()
+		return nil
+	case group.FieldServiceTierForce:
+		m.ResetServiceTierForce()
 		return nil
 	case group.FieldUpdatedAt:
 		m.ResetUpdatedAt()

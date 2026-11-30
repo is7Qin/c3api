@@ -560,6 +560,7 @@
 |---|---|---|---|
 | `name` | string | ✅ | 分组名（唯一） |
 | `price_multiplier` | number / null | 否 | **价格倍率**（正常值：`1` = ×1、`0` = 免费、上限 `10` = ×10；API 边界与万分数换算——内部存储恒万分数）。缺省/`null` = 不设置（×1）；**显式 `0` = 免费组（创建路径即可设置）**。超界 → `400` |
+| `service_tier_force` | object / null | 否 | **分组级强制 service tier**：`{ultrafast?: string[], priority?: string[], flex?: string[]}`，值为精确模型名 allowlist。创建：缺省/`null`/`{}` = 无配置；非空对象落库。更新（PUT）：缺省/`null` = 保持原值、非空对象 = 全量替换、显式 `{}` = 清空。档位键的大小写变体按 JSON 字段名折叠等价接受（如 `Priority`）；未知键/别名/含空白键、非数组值、空白或控制字节的模型名、跨档重复、总数超 1000 → `400`（见「强制 service tier（组级）」） |
 
 响应 `200`：创建后的分组对象：
 
@@ -582,6 +583,7 @@
 | `Name` | string | 分组名 |
 | `Visibility` | `public` / `private` | public 全部用户可选；private 仅授予用户（`/api/admin/groups/{id}/assignments`） |
 | `PriceMultiplier` | number（float64） | **价格倍率**（正常值，见上）；计费按 `用户-组专属倍率 ?? 组倍率 ?? ×1` 生效（见「价格倍率语义」章节） |
+| `ServiceTierForce` | object | **强制 service tier 配置**：`{ultrafast?: string[], priority?: string[], flex?: string[]}`（精确模型名 allowlist）；**无配置时键省略**（不返回 `null`） |
 
 ### 分组列表
 
@@ -618,7 +620,7 @@
 | 方法/路径 | 说明 | 响应 |
 |---|---|---|
 | `GET /api/admin/groups/{id}` | 单个分组 | `200`：分组对象 |
-| `PUT /api/admin/groups/{id}` | 全量更新分组（`name` / `visibility` / `price_multiplier`） | `200`：更新后分组对象；`price_multiplier` 缺省 = 保持原值、显式提供（含 `0` = 免费）即写入 |
+| `PUT /api/admin/groups/{id}` | 全量更新分组（`name` / `description` / `visibility` / `price_multiplier` / `protocol_convert` / `service_tier_force`） | `200`：更新后分组对象；`price_multiplier` 缺省 = 保持原值、显式提供（含 `0` = 免费）即写入；`service_tier_force` 缺省/`null` = 保持原值、显式 `{}` = 清空、非空对象 = 全量替换 |
 | `DELETE /api/admin/groups/{id}` | 删除（先删注册 key 再删 DB） | `200`：`{"deleted": true}`；`404` 资源不存在（消息含缺失 id） |
 | `PUT /api/admin/groups/{id}/assignments` | 设置组的授予用户（替换语义）+ 用户-组专属倍率 | `200`：`{"user_ids": [...], "multipliers": {...}}`；见下方 |
 | `PUT /api/admin/groups/{id}/accounts` | 绑定账号集合 | 请求体 `{"account_ids": [1, 2, 3]}`；`200`：`{"updated": true}` |
@@ -643,6 +645,46 @@
 | `multipliers` | object | 可选：`user_id` → 该用户在该组的**专属价格倍率**（正常值 `0`~`10`；`null` = 清除为未设置 → 回退组倍率）。仅对 `user_ids` 中列出的用户生效；未列出的用户沿用当前值；key 必须 ⊆ `user_ids`（否则 `400`） |
 
 响应 `200`：`{"user_ids": [...], "multipliers": {"3": 2.0, "7": null}}`（`multipliers` 为该组各授予用户的 post-state 专属倍率，`null`/缺省 = 未设置 → 用组倍率）。变更触发余额倍率快照定向刷新（invalidate）。
+
+### 强制 service tier（组级）
+
+分组可配置「档位 → 模型 allowlist」，对**最终上行格式为 Responses** 的请求强制改写 `service_tier`：客户端未写则补写，写了则覆盖。
+
+```json
+{
+  "ultrafast": ["gpt-6.2-sol", "gpt-6.2-astra"],
+  "priority": ["gpt-6-astra", "gpt-6.1-sol"],
+  "flex": ["gpt-6-luna"]
+}
+```
+
+- 键固定三档（`ultrafast` / `priority` / `flex`）；值为**精确模型名**（区分大小写、不 trim、不支持通配），跨档位唯一、总数 ≤ 1000。
+- 空列表档位与全空对象 = 无配置（不落库）；某档为 `null` 与缺省同义（视为空列表）。
+- 严格解码：未知档位键/别名、非数组值、含空白或控制字节的模型名、模型名超 128 字节、跨档位或档内重复 → `400`。
+
+**生效范围**（仅当最终上游请求体为 Responses 时注入）：
+
+| 车道 | 强制 |
+|---|---|
+| responses 直连 typed / custom 模板（HTTP） | ✅ |
+| responses 直连 codex 账号（HTTP / WS） | ✅（强制档同时进入 codex 握手的 routing hint） |
+| responses 经 BPS 账号（HTTP / WS） | ✅ 网关注入；bps-sdk 出网前重建请求体会丢弃 `service_tier`，上游实际按默认档 —— **强制组不应绑定 BPS 账号** |
+| chat → `chat_to_resp`、anthropic → `mess_to_resp` 转换回退成功 | ✅（作用于转换后的 Responses 请求体） |
+| chat 直连 / anthropic 直连 / responses 经 `resp_to_chat`、`resp_to_mess` 转换 / images / search | ❌ |
+
+**优先级**：命中 allowlist 的请求，强制值覆盖客户端 `service_tier`（客户端缺失也补写），并**优先于**全局 `service_tier_policy_priority` / `service_tier_policy_ultrafast` / `service_tier_policy_flex` 的 `strip` / `reject` —— 最终上行 Responses 的命中请求不执行 strip/reject；最终非 responses 时按客户端档位延迟执行（随后端路由决定）。未命中的请求照旧走全局策略。
+
+**计费口径**：`BillingTier` 与选价档位取强制后的档位（价格变体按该档匹配）；该档价格变体缺失时回落基础价（不阻断、不 `402`）。allowlist 按**客户端请求模型名**匹配，计价按模板映射后的模型。
+
+**限制**：
+
+- 不支持 `fast`（Anthropic 档）强制；images / search / chat 直连上行不强制。
+- 顶层重复 `service_tier` 键只改写第一个：typed 静态字节车道上游按 last-wins 解析可绕过；codex SDK 取首值、BPS SDK 丢弃（不绕过）。
+- 不检测账号 plan 能力：模型/档位组合不被上游支持时由上游 `4xx` 暴露，需运维保证强制组内账号具备对应 plan（`ultrafast` 档价格明显更高，启用前确认价格变体已同步）。
+- `request_patch`（custom 模板）或 WS bodyPatch 若也写 `service_tier`，属可信配置面、在强制值之后执行，可覆盖强制值（codex / BPS 车道不消费 patch，实际作用面有限）。
+- 组配置变更对在途请求不生效（请求进入时的快照）；新请求经既有密钥快照失效链路在 ≤200ms 内全实例生效。
+
+**审计**：强制后的档位写入 `usage_logs` / `err_logs` 的 `BillingTier`（已决议档口径）——例如强制命中后响应续接失败返回 `410`，错误行的 `BillingTier` 仍记强制档。
 
 ---
 
@@ -963,7 +1005,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 | `RawCost` | int64 | 原始成本（**毫分**，乘倍率前——免费组 `Cost`=0 但 `RawCost` 有值，"实际消耗"口径）；bill 未装配/无价防御路径恒 0 |
 | `CallCount` | int64 | 按次分量计数：图片生成 = 张数、search = 1；**不入** `TotalTokens`；0 = 无按次分量 |
 | `PricePerCallMillis` | int64 (null) | 按单元价快照（**毫分/单元**——search 每次 / 图片每张，**不按**每 M token 口径除 1e6）；null = 无按单元分量 |
-| `BillingTier` | string | 请求 `service_tier` 归一化值：`priority` / `flex` / `fast` / `auto`（未知/空值归一 auto）；空 = 未计费路径（billing 关闭或未鉴权） |
+| `BillingTier` | string | 请求 `service_tier` 归一化值：`priority` / `flex` / `fast` / `ultrafast` / `auto`（未知/空值归一 auto）；空 = 未计费路径（billing 关闭或未鉴权） |
 | `AboveHit` | bool | 任一分量超 `above_threshold` 命中分段计价 |
 | `Overdraft` | bool | 本次扣费透支（余额不足扣为负余额；`[billing]` 开启且允许透支时可能为 true） |
 
@@ -1443,7 +1485,7 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 
 价格来源分两路，**行级互斥**：
 
-- `litellm`：从 litellm 官方价格表拉取（`price_source_url` 配置的 JSON，默认 GitHub raw `model_prices_and_context_window.json`）。启动时异步拉取一次 + `price_sync_cron` 定时（默认 `0 3 * * *`）。批量 upsert，**永不覆盖已存在的手动价**（`ON CONFLICT (model) DO UPDATE ... WHERE source != 'manual'`；变体同步同理跳过手动模型的变体）。
+- `litellm`：从 litellm 官方价格表拉取（`price_source_url` 配置的 JSON，默认 GitHub raw `model_prices_and_context_window.json`）。启动时异步拉取一次 + `price_sync_cron` 定时（默认 `0 3 * * *`）。批量 upsert，**永不覆盖已存在的手动价**（`ON CONFLICT (model) DO UPDATE ... WHERE source != 'manual'`）；**变体同步会整体替换该模型变体（含手工变体），仅管理端手动 `POST /pricing/sync` 对 manual 定价模型跳过其 litellm 变体**。
 - `manual`：管理端手动设价（PUT），**优先级最高**——upsert 强制 `source=manual`，可直接接管已存在的 litellm 行；手动变体由管理端全量替换（PUT variants）。
 
 **mode 与分量校验（PUT /prices/entry）**：`mode=token` ⇒ `input_per_m` + `output_per_m` 必填；`mode=call` ⇒ `price_per_call` 必填；`mode=image` ⇒ image 三分量至少其一；其余分量可选配。`max_input_tokens` / `max_output_tokens` / `supports_prompt_caching` 为 litellm 元数据（仅 litellm 行携带，manual 行 `nil`；查询与计费无关，信息保留在 `raw` JSONB）。
@@ -1500,8 +1542,9 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 | `service_tier_policy_priority` | `passthrough` | 请求 `service_tier=priority` 的**转发策略**：`passthrough` / `strip` / `reject` |
 | `service_tier_policy_flex` | `passthrough` | 同上，作用于 `service_tier=flex` 请求 |
 | `service_tier_policy_fast` | `passthrough` | 同上，作用于 `service_tier=fast` 请求（Anthropic Fast Mode） |
+| `service_tier_policy_ultrafast` | `passthrough` | 同上，作用于 `service_tier=ultrafast` 请求（OpenAI Ultrafast） |
 
-> 策略仅影响**转发体**；计费读取不受影响（剥离/拒绝路径照常按 priority/flex/fast 档计价）。`auto`/空/未知 tier 恒透传。非法值（非三值）→ `400`。
+> 策略仅影响**转发体**；计费读取不受影响（剥离/拒绝路径照常按 priority/flex/fast/ultrafast 档计价）。`auto`/空/未知 tier 恒透传。非法值（非 passthrough/strip/reject）→ `400`。分组级强制 service tier 命中的请求不执行本策略（强制值覆盖客户端值、优先于 strip/reject，见「强制 service tier（组级）」）。
 
 
 ---
@@ -1551,7 +1594,7 @@ balance_refresh_interval = "10s"
 
 | 状态码 | 场景 |
 |---|---|
-| `400` | 请求体非法 / 修改密码新密码为空或超 72 字节 / 路径 ID 非法 / 非法 `sort` 或 `order` / 非法 `status` 枚举 / 批量 `ids` 为空或超 100 条 / 批量 `fields` 为空 / 规则 `when`/`then` 校验失败 / 兑换码生成参数非法（`type` 非法、`value ≤ 0`、`temp_balance` 缺 `resource_expires_at`、`expires_at` 过去、`count` 越界）/ 兑换码无效（`invalid code`：不存在/失效/过期/用尽，统一不泄露细节）/ 价格负数或非负校验失败 / `fast_multiplier` 越界 / 倍率（组/用户-组专属 `price_multiplier`，正常值 `0`~`10`）越界 / `service_tier_policy_*` 非法值 / `source` 筛选非法 / `price_source_url` 未配置触发 sync |
+| `400` | 请求体非法 / 修改密码新密码为空或超 72 字节 / 路径 ID 非法 / 非法 `sort` 或 `order` / 非法 `status` 枚举 / 批量 `ids` 为空或超 100 条 / 批量 `fields` 为空 / 规则 `when`/`then` 校验失败 / 兑换码生成参数非法（`type` 非法、`value ≤ 0`、`temp_balance` 缺 `resource_expires_at`、`expires_at` 过去、`count` 越界）/ 兑换码无效（`invalid code`：不存在/失效/过期/用尽，统一不泄露细节）/ 价格负数或非负校验失败 / `fast_multiplier` 越界 / 倍率（组/用户-组专属 `price_multiplier`，正常值 `0`~`10`）越界 / `service_tier_policy_*` 非法值 / `service_tier_force` 非法（未知档位键、非数组值、空白或控制字节的模型名、跨档重复、总数超 1000）/ `source` 筛选非法 / `price_source_url` 未配置触发 sync |
 | `401` | admin 凭据（platform_admin JWT 或 platform_admin 管理 key）缺失或错误；普通 `user` 角色 JWT 访问 `/api/admin/*` |
 | `402` | **计费拒绝**（`error_type=billing`）：模型缺价 / 余额快照缺失或 ≤ 0（AI 请求面，非管理面） |
 | `404` | 资源不存在（单资源与批量均返回，消息含缺失 id，如 `service: not found: id=999 missing`） |

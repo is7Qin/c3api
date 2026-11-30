@@ -25,7 +25,7 @@ func (s *Service) GetSettings(ctx context.Context) ([]*domain.Setting, error) {
 // PolicyValues 枚举域派生，消双处同步——注册表是唯一事实源，新增策略 key 只改
 // 注册表一处，此处随派生自动跟随；非法值 → 400，见 UpdateSetting）。
 var serviceTierPolicyKeys = func() map[string][]string {
-	m := make(map[string][]string, 3)
+	m := make(map[string][]string, 5) // 4 个 service_tier 策略键 + mail.tls
 	for _, d := range domain.DefaultSettings {
 		if len(d.PolicyValues) > 0 {
 			m[d.Key] = d.PolicyValues
@@ -81,8 +81,8 @@ func (s *Service) UpdateSetting(ctx context.Context, key, value string) (*domain
 			return nil, ErrInvalidInput
 		}
 	}
-	// custom_pages 是全仓唯一一条 JSON 承载的 string 设置：写入前按
-	// Parse → Normalize → Validate → Marshal（spec §4.5 唯一顺序）处理，并用
+	// custom_pages / captcha 是 JSON 承载的设置：JSON 承载的设置必须在本函数内
+	// 校验并归一化，写入前按 Parse → Normalize/Validate → Marshal 处理，并用
 	// 归一化结果覆盖 value。
 	//
 	// 覆盖必须在 store.SetSetting **之前**：下面三个"同一个值"必须字节一致——
@@ -107,6 +107,40 @@ func (s *Service) UpdateSetting(ctx context.Context, key, value string) (*domain
 		// Marshal 失败是编码层的内部错误（正常输入走不到），没有可定位的管理面语义，
 		// 保持泛化文案：给管理员一句"service: invalid input"比暴露编码器错误更有用。
 		normalized, err := domain.MarshalCustomPages(pages)
+		if err != nil {
+			return nil, ErrInvalidInput
+		}
+		value = normalized
+	}
+	// captcha（spec captcha-provider §2.1 写面校验）：结构性约束由 JSON 解码保证，
+	// 语义性约束就是下面这几行——**任一面开启时**才要求 provider 已注册 +
+	// sitekey/secret_key 非空（全关态一律放行：它一个字节都不会花出去）。400 带字段名。
+	if key == domain.CaptchaSetting {
+		cfg, err := domain.ParseCaptchaConfig(value)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
+		}
+		// 下面三个判定与 domain.CaptchaConfig.CredentialsUsable 是**同一条规则的两次实现**：
+		// 写面要逐字段报 400（管理面要指出是哪一栏错了），运行期只需要一个布尔。
+		// 两侧各有用例钉住（TestUpdateSettingCaptcha / TestCaptchaConfigCredentialsUsable）。
+		if cfg.AnyPage() {
+			if _, ok := s.captchaProviders[cfg.Provider]; !ok {
+				return nil, fmt.Errorf("%w: captcha provider %q is not available", ErrInvalidInput, cfg.Provider)
+			}
+			if cfg.SiteKey == "" {
+				return nil, fmt.Errorf("%w: captcha sitekey is required when any page is enabled", ErrInvalidInput)
+			}
+			if cfg.SecretKey == "" {
+				return nil, fmt.Errorf("%w: captcha secret_key is required when any page is enabled", ErrInvalidInput)
+			}
+			if cfg.SiteKey == cfg.SecretKey {
+				// sitekey 会下发到匿名端点，secret 永远不会：两者相同只能是 secret 被
+				// 误粘进 sitekey，下发即公开且不可撤回 ⇒ 保存期就拒（运行期另有
+				// CredentialsUsable 兜住手改 DB 的行）。
+				return nil, fmt.Errorf("%w: captcha sitekey must differ from secret_key (sitekey is served to unauthenticated clients)", ErrInvalidInput)
+			}
+		}
+		normalized, err := domain.MarshalCaptchaConfig(cfg)
 		if err != nil {
 			return nil, ErrInvalidInput
 		}

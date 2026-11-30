@@ -101,11 +101,10 @@ func appliedVersions(t *testing.T, db *sql.DB) []int64 {
 	return out
 }
 
-// appliedMigrations 返回嵌入的迁移集里**除 0001 之外**有多少条。
+// appliedMigrations 返回嵌入的迁移集里总共多少条（含 0001）。
 //
-// 它是「跑完后账本应当有几行」的判据：版本号段必须是连续的，不能写 int(head)——
-// head 只是最高版本，0006 让位给 main 的 0006_group_service_tier_force 之后版本
-// 号里有个空号，head=7 的库只有 6 条迁移。
+// 它是「跑完后账本应当有几行」的判据：从迁移集直接数，不能写 int(head)——
+// head 只是最高版本，版本号未必连续。
 func appliedMigrationCount(t *testing.T, head int64) int {
 	t.Helper()
 	all, err := loadMigrations(migrationFS)
@@ -175,15 +174,15 @@ func TestUpMatchesHeadSnapshot(t *testing.T) {
 }
 
 // TestHeadSnapshotMatchesUpToHead 是「head 快照 == 空库跑到 head 的形状」的**显式**
-// 锚：tag 写死成当前 head 的 "0004"，而不是从 Head() 推导。
+// 锚：tag 写死成当前 head 的 "0007"，而不是从 Head() 推导。
 //
-// 为什么还要一条写死 tag 的：推导版（TestUpMatchesHeadSnapshot）在「有人加了 0005
-// 却忘了生成 0005 快照」时也红，但那时红的是 0005 的事；这一条让「0004 快照本身
-// 漂移」当场可归因——快照漂移的后果不是报错，而是 `-migrate adopt -snapshot 0004`
+// 为什么还要一条写死 tag 的：推导版（TestUpMatchesHeadSnapshot）在「有人加了 0008
+// 却忘了生成 0008 快照」时也红，但那时红的是 0008 的事；这一条让「0007 快照本身
+// 漂移」当场可归因——快照漂移的后果不是报错，而是 `-migrate adopt -snapshot 0007`
 // 悄悄收不下一个刚跑完 up 的库（adopt 是运维在账本丢失时唯一的出路）。
 //
-// 0003 快照是**历史冻结**（0003 跑完时的 shape），不再随 head 重生成；它的
-// 可收养性由 adopt 用例覆盖，head 比对只认 0004。
+// 0003/0004/0005/0006 快照是**历史冻结**（各自跑完时的 shape），不再随 head 重生成；
+// 它们的可收养性由 adopt 用例覆盖，head 比对只认 0007。
 func TestHeadSnapshotMatchesUpToHead(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
@@ -261,8 +260,7 @@ func TestBaselineRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	head, _ := Head()
-	// 版本号不连续：0006 让给了 main 的 0006_group_service_tier_force（本支没合并它，
-	// 所以跳号）。down 是单步的且仍按版本倒序，断言的是「次数 = 已应用条数」。
+	// down 是单步的且按版本倒序，断言的是「次数 = 已应用条数」。
 	var summaries []string
 	var rollDesc []int64
 	for range appliedMigrationCount(t, head) {
@@ -272,7 +270,8 @@ func TestBaselineRoundTrip(t *testing.T) {
 		rollDesc = append(rollDesc, down.Rolled[0].Version)
 		summaries = append(summaries, down.SQL[0])
 	}
-	// 版本号倒序（含空号）比逐值递减精确：一次 down 漏滚、跳滚或顺序反了都会红。
+	// 版本号倒序（从迁移集推导，不逐值递减）比写死递减精确：一次 down 漏滚、跳滚
+	// 或顺序反了都会红。
 	all, err := loadMigrations(migrationFS)
 	require.NoError(t, err)
 	var wantDesc []int64
@@ -446,9 +445,9 @@ func TestChecksumMismatchOnRealBaselineOneByte(t *testing.T) {
 	require.Contains(t, err.Error(), "immutable")
 	// 拒绝发生在任何写入之前：账本仍是「升到 head 时写下的那几条」，一条不多。
 	// 0001 基线 + 0002 身份组索引 + 0003 attempt_logs + 0004 request_patch +
-	// 0005 accounts.failure_epoch + 0007 probe_rules（0006 让给 main 的 tier-force）；
-	// 写死是有意的——这条断言同时钉住「head 的迁移集就是这几条」。
-	require.Equal(t, []int64{1, 2, 3, 4, 5, 7}, appliedVersions(t, db))
+	// 0005 accounts.failure_epoch + 0006 groups.service_tier_force + 0007 probe_rules；
+	// 写死是有意的——这条断言同时钉住「head 的迁移集就是这七条」。
+	require.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7}, appliedVersions(t, db))
 }
 
 // T7：Down 默认拒绝（必须显式 AllowDestructive），且拒绝信息里列出会丢什么。
@@ -962,16 +961,17 @@ VALUES (2, 'bps', 'same@example.com', 'acct-1', 'at-bps');
 //   - 失败，且原因说清「这是合法并存，不是脏数据」；
 //   - 整体回滚（库仍停在 0002），两行都还在——绝不为了能回滚顺手删行。
 //
-// head 是 0007 之后，down 是单步的：先把 0007、0005、0004 与 0003 依次回滚掉（它们
-// 只删自己的表/列，与本用例无关），才轮到 0002 的 down 面对「两行并存」这个合法状态。
+// head 是 0007 之后，down 是单步的：先把 0007、0006、0005、0004 与 0003 依次回滚掉
+// （它们只删自己的表/列，与本用例无关），才轮到 0002 的 down 面对「两行并存」
+// 这个合法状态。
 func TestDown0002FailsLoudlyWhenIdentitiesCoexist(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
 	_, err := Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 
-	// 单步回滚链：0007 → 0005 → 0004，每步都只删自己建的东西。
-	for _, want := range []int64{7, 5, 4} {
+	// 单步回滚链：0007 → 0006 → 0005 → 0004，每步都只删自己建的东西。
+	for _, want := range []int64{7, 6, 5, 4} {
 		rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 		require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 		require.Len(t, rolled.Rolled, 1)
@@ -1002,16 +1002,17 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	head, _ := Head()
 	status, err := Status(ctx, db)
 	require.NoError(t, err)
-	// 已回滚掉的是 0002 之上的全部版本（0007/0005/0004/0003）——数目从迁移集推，
-	// 不写死，也**不能**用 int(head)-2：head 只是最高版本，0006 让位给 main 的
-	// tier-force 之后版本号里有个空号。
+	// 已回滚掉的是 0002 之上的全部版本（0007/0006/0005/0004/0003）——数目从迁移集推，
+	// 不写死，也**不能**用 int(head)-2：head 只是最高版本，版本号未必连续。
 	rolledAbove0002 := appliedMigrationCount(t, head) - 2 // 0001/0002 仍已应用
 	require.Len(t, status.Applied, 2,
-		"失败的 down 必须整体回滚：库停在 0002（0007/0005/0004/0003 已在上面回滚）")
-	require.Len(t, status.Pending, rolledAbove0002, "0007/0005/0004/0003 已回滚 ⇒ 重新待应用")
+		"失败的 down 必须整体回滚：库停在 0002（0007/0006/0005/0004/0003 已在上面回滚）")
+	require.Len(t, status.Pending, rolledAbove0002, "0007/0006/0005/0004/0003 已回滚 ⇒ 重新待应用")
 	require.Equal(t, attemptLogMigrationVersion, status.Pending[0].Version)
 	require.Equal(t, int64(4), status.Pending[1].Version)
 	require.Equal(t, int64(5), status.Pending[2].Version)
+	require.Equal(t, int64(6), status.Pending[3].Version)
+	require.Equal(t, int64(7), status.Pending[4].Version)
 
 	var rows int
 	require.NoError(t, db.QueryRowContext(ctx,
@@ -1019,18 +1020,21 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	require.Equal(t, 2, rows, "拒绝回滚不得删掉任何一行")
 }
 
-// head（0004）的正反面证据（S2a + 0004 expand）：
+// head（0007）的正反面证据（S2a + 后续 expand）：
 //
-//	正面：升到 head ⇒ I2（catalog ⊇ **0002** 快照）+ I3（0003/0004 相对 0002 只加不删）、
-//	      0003 的 attempt_logs 父表与 err_logs.attempt_ordinal 在、0004 的
-//	      template_exts.request_patch 在且可空、版本门放行；
-//	反面：down 一步（单步语义，回滚的是 head=0004）= request_patch 列消失，
-//	      catalog **逐字节**回到 0003 冻结快照；再 down 一步 = 0003 的对象全部
-//	      消失，catalog **逐字节**回到 0002 快照——down 文件真的能拆干净。
+//	正面：升到 head ⇒ I2（catalog ⊇ **0002** 快照）+ I3（0003..0007 相对 0002 只加
+//	      不删）、0003 的 attempt_logs 父表与 err_logs.attempt_ordinal 在、0004 的
+//	      template_exts.request_patch 在且可空、0005 的 accounts.failure_epoch 在、
+//	      0006 的 groups.service_tier_force 在且可空、0007 的 probe_rules/
+//	      probe_rule_state 两表在、版本门放行；
+//	反面：down 一步（单步语义，回滚的是 head=0007）= probe_rules 两表消失、
+//	      catalog **逐字节**回到 0006 冻结快照；再逐步 down 0006/0005/0004/0003 =
+//	      service_tier_force / failure_epoch / request_patch / attempt_logs 对象
+//	      依次消失，catalog 逐字节回到 0005/0004/0003/0002 快照——down 文件真的能拆干净。
 //
 // 为什么 before 是 0002 而不是 0001：用户那条 0002（身份组部分唯一索引）是「拆
 // 索引」——它不是只加不删，拿 0001 当 before 会让 ExpandOnly 断言变成在考别人的
-// 迁移。这里只证明「我们这两条 0003/0004」是纯 expand。
+// 迁移。这里只证明「后续这些 expand 迁移」是纯 expand。
 //
 // 最后一条尤其重要：down 漏一个对象（比如忘了序列）在下一次 up 时会以
 // "already exists" 的形式炸在别人的迁移里，而不是炸在这里。
@@ -1051,9 +1055,9 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, catalog.Missing(base, atHead), "I2: head 的 catalog 必须是 0002 快照的超集")
 	added := catalog.Missing(atHead, base)
-	require.NotEmpty(t, added, "0003/0004 必须真的改变 catalog（否则本用例是空话）")
-	t.Logf("0003+0004 add %d catalog objects (attempt_logs table/columns/indexes/sequence + err_logs column + template_exts column)", len(added))
-	require.Empty(t, catalog.ExpandOnly(base, atHead), "I3: 0003/0004 只能加对象，不能删/改类型/加 UNIQUE")
+	require.NotEmpty(t, added, "0003..0007 必须真的改变 catalog（否则本用例是空话）")
+	t.Logf("0003..0007 add %d catalog objects (attempt_logs table/columns/indexes/sequence + err_logs column + template_exts column + accounts column + groups column + probe_rules/probe_rule_state tables)", len(added))
+	require.Empty(t, catalog.ExpandOnly(base, atHead), "I3: 0003..0007 只能加对象，不能删/改类型/加 UNIQUE")
 
 	// 0003 的既有证据（父表 + 可空列）。
 	require.True(t, relationExists(t, db, "attempt_logs"), "0003 必须建 attempt_logs 父表")
@@ -1073,11 +1077,21 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Equal(t, "jsonb", patchType, "0004 必须把 request_patch 加成 jsonb 列")
 	require.Equal(t, "YES", patchNullable, "NULL = 未配置，列必须可空")
 
-	// 0003 的历史冻结快照：head 与它相比只能多出 0004 与 0005 声明的那两列。
+	// 0006 的正面证据：service_tier_force 列真实存在、jsonb、可空（NULL = 无配置）。
+	var forceType, forceNullable string
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT data_type, is_nullable FROM information_schema.columns
+		  WHERE table_schema = 'public' AND table_name = 'groups' AND column_name = 'service_tier_force'`).
+		Scan(&forceType, &forceNullable))
+	require.Equal(t, "jsonb", forceType, "0006 必须把 groups.service_tier_force 加成 jsonb 列")
+	require.Equal(t, "YES", forceNullable, "NULL = 无配置，列必须可空")
+
+	// 0003 的历史冻结快照：head 与它相比只能多出 0004/0005/0006 声明的那三列，
+	// 外加 0007 的两张表。
 	frozen0003, err := Snapshot("0003")
 	require.NoError(t, err)
 	require.Empty(t, catalog.Missing(frozen0003, atHead), "0003 冻结快照的对象必须全部还在 head 里")
-	// 0003 之后新增的对象 = 0004/0005 各一列 + 0007 的两张表（及其列/索引/约束）。
+	// 0003 之后新增的对象 = 0004/0005/0006 各一列 + 0007 的两张表（及其列/索引/约束）。
 	// 逐条列举而不是写死总数：新增迁移时这里会因为「多了一条没被认领的条目」而红，
 	// 提醒作者显式登记它——那正是这条断言的价值。
 	addedAfter0003 := catalog.Missing(atHead, frozen0003)
@@ -1090,6 +1104,8 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 		switch {
 		case containsString(claimed, obj):
 			// 已认领（0004/0005）
+		case strings.HasPrefix(obj, "column|groups|") && strings.Contains(obj, "name=service_tier_force|"):
+			// 已认领（0006 tier-force）
 		case strings.HasPrefix(obj, "column|probe_rules|"),
 			strings.HasPrefix(obj, "column|probe_rule_state|"),
 			strings.HasPrefix(obj, "constraint|probe_rules|"),
@@ -1106,6 +1122,9 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Empty(t, unclaimed, "0003 之后新增的对象必须被某条迁移认领: %v", unclaimed)
 	require.Contains(t, addedAfter0003, claimed[0], "0004 只加 template_exts.request_patch")
 	require.Contains(t, addedAfter0003, claimed[1], "0005 只加 accounts.failure_epoch")
+	require.Contains(t, addedAfter0003,
+		"column|groups|attnum=10|name=service_tier_force|type=jsonb|notnull=false|identity=|generated=|collation=|default=",
+		"0006 只加 groups.service_tier_force")
 	// 0007 的正面证据：两张表真实存在且是**普通表**（不入分区父表）。
 	require.True(t, relationExists(t, db, "probe_rules"))
 	require.True(t, relationExists(t, db, "probe_rule_state"))
@@ -1119,20 +1138,58 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.GreaterOrEqual(t, verdict.DBHead, RequiredVersion, "升到 head 后版本门必须放行")
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
 
-	// 反面（1）：先回滚 0007（它只删自己的两张表），再 down 一步回滚 0005，
-	// 0005 的列消失、0004 的列仍在。
-	rolled6, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	// 反面（1）：先回滚 0007（它只删自己的两张表），catalog 逐字节回到 0006 快照，
+	// 0006/0005/0004 的对象都还在。
+	rolled7, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
-	require.Len(t, rolled6.Rolled, 1, "down 是单步的")
-	require.Equal(t, int64(7), rolled6.Rolled[0].Version, "回滚的是最新版本（0007）")
+	require.Len(t, rolled7.Rolled, 1, "down 是单步的")
+	require.Equal(t, int64(7), rolled7.Rolled[0].Version, "回滚的是最新版本（0007）")
 	require.False(t, relationExists(t, db, "probe_rules"), "0007 的 down 必须删掉 probe_rules")
 	require.False(t, relationExists(t, db, "probe_rule_state"), "0007 的 down 必须删掉 probe_rule_state")
+	require.True(t, relationExists(t, db, "attempt_logs"), "0007 的 down 不得连带删 0003 的对象")
+	frozen0006, err := Snapshot("0006")
+	require.NoError(t, err)
+	after0007, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, frozen0006.Static, after0007.Static,
+		"0007 的 down 必须把 catalog 逐字节复原到 0006 冻结快照")
 
+	// 反面（2）：再 down 一步回滚 head=0006，service_tier_force 列消失、0005/0004 的
+	// 列仍在。
 	rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled.Rolled, 1, "down 是单步的")
-	require.Equal(t, int64(5), rolled.Rolled[0].Version, "回滚的是最新版本（0005）")
-	var epochGone, patchKept bool
+	require.Equal(t, int64(6), rolled.Rolled[0].Version, "回滚的是最新版本（0006）")
+	var forceGone, epochKept, patchKept bool
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT NOT EXISTS (SELECT 1 FROM information_schema.columns
+		                     WHERE table_schema = 'public' AND table_name = 'groups'
+		                       AND column_name = 'service_tier_force')`).Scan(&forceGone))
+	require.True(t, forceGone, "groups.service_tier_force 必须消失（0006 的 down）")
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM information_schema.columns
+		                 WHERE table_schema = 'public' AND table_name = 'accounts'
+		                   AND column_name = 'failure_epoch')`).Scan(&epochKept))
+	require.True(t, epochKept, "0006 的 down 不得连带删 0005 的列")
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM information_schema.columns
+		                 WHERE table_schema = 'public' AND table_name = 'template_exts'
+		                   AND column_name = 'request_patch')`).Scan(&patchKept))
+	require.True(t, patchKept, "0006 的 down 不得连带删 0004 的列")
+	frozen0005, err := Snapshot("0005")
+	require.NoError(t, err)
+	after0006, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, frozen0005.Static, after0006.Static,
+		"0006 的 down 必须把 catalog 逐字节复原到 0005 冻结快照")
+
+	// 反面（3）：再 down 一步回滚 0005，failure_epoch 消失、0004 的列仍在，
+	// catalog 逐字节回到 0004 冻结快照。
+	rolled5, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled5.Rolled, 1, "down 是单步的")
+	require.Equal(t, int64(5), rolled5.Rolled[0].Version, "回滚的是 0005")
+	var epochGone bool
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT NOT EXISTS (SELECT 1 FROM information_schema.columns
 		                     WHERE table_schema = 'public' AND table_name = 'accounts'
@@ -1151,7 +1208,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Equal(t, frozen0004.Static, after0005.Static,
 		"0005 的 down 必须把 catalog 逐字节复原到 0004 冻结快照")
 
-	// 反面（2）：再 down 一步回滚 0004，request_patch 消失，catalog 逐字节回到
+	// 反面（4）：再 down 一步回滚 0004，request_patch 消失，catalog 逐字节回到
 	// 0003 冻结快照。
 	rolled4, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -1164,7 +1221,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Equal(t, frozen0003.Static, after0004.Static,
 		"0004 的 down 必须把 catalog 逐字节复原到 0003 冻结快照")
 
-	// 反面（3）：再 down 一步回滚 0003，全对象消失，catalog 逐字节回到 0002 快照。
+	// 反面（5）：再 down 一步回滚 0003，全对象消失，catalog 逐字节回到 0002 快照。
 	rolled3, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled3.Rolled, 1, "down 是单步的")

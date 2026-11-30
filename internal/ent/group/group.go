@@ -25,6 +25,8 @@ const (
 	FieldPriceMultiplier = "price_multiplier"
 	// FieldProtocolConvert holds the string denoting the protocol_convert field in the database.
 	FieldProtocolConvert = "protocol_convert"
+	// FieldServiceTierForce holds the string denoting the service_tier_force field in the database.
+	FieldServiceTierForce = "service_tier_force"
 	// FieldUpdatedAt holds the string denoting the updated_at field in the database.
 	FieldUpdatedAt = "updated_at"
 	// FieldDeletedAt holds the string denoting the deleted_at field in the database.
@@ -68,6 +70,7 @@ var Columns = []string{
 	FieldVisibility,
 	FieldPriceMultiplier,
 	FieldProtocolConvert,
+	FieldServiceTierForce,
 	FieldUpdatedAt,
 	FieldDeletedAt,
 	FieldCreatedAt,

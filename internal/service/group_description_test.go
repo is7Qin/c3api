@@ -21,7 +21,7 @@ func TestGroupDescriptionPassthrough(t *testing.T) {
 	svc := &Service{store: fs, inv: &invRecorder{}, log: nil}
 	ctx := context.Background()
 
-	g, err := svc.CreateGroup(ctx, "d-g", "hello-desc", domain.GroupVisibilityPublic, nil, nil)
+	g, err := svc.CreateGroup(ctx, "d-g", "hello-desc", domain.GroupVisibilityPublic, nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, "hello-desc", g.Description)
 	got, err := svc.GetGroup(ctx, g.ID)
@@ -29,7 +29,7 @@ func TestGroupDescriptionPassthrough(t *testing.T) {
 	require.Equal(t, "hello-desc", got.Description)
 
 	// Empty description round-trips as the empty string (no three-state storage).
-	g2, err := svc.CreateGroup(ctx, "d-g2", "", domain.GroupVisibilityPublic, nil, nil)
+	g2, err := svc.CreateGroup(ctx, "d-g2", "", domain.GroupVisibilityPublic, nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, "", g2.Description)
 	got2, err := svc.GetGroup(ctx, g2.ID)

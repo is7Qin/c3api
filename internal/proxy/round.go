@@ -92,6 +92,10 @@ type round struct {
 	billingSettled bool
 	// usage 本轮已采用量（终态帧覆盖语义；轮起点清零）。
 	usage usageTuple
+	// counts 本轮宿主工具/图片计数（spec 2026-11-29 §4.3：WS 轮车道）。
+	// imgOn 是**连接级**不变量（roll 只调 reset，不清它）；计数本身轮级清零。
+	// 写者纪律与 usage 同款：只有 up-loop 写。
+	counts respStreamCounts
 	// ttft 本轮首个下行业务帧的耗时（毫秒；本轮无帧 = nil）。
 	ttft *int64
 	// businessN 本轮真实下行业务帧计数（commit_state 的事实源）。
@@ -141,6 +145,8 @@ func (r *round) roll(now time.Time) {
 	r.state = RoundOpen
 	r.billingSettled = false
 	r.usage = usageTuple{}
+	// 只清计数，**不清 imgOn**（R5.2：图片门是连接级不变量，翻轮后仍生效）。
+	r.counts.reset()
 	r.ttft = nil
 	r.businessN = 0
 }
@@ -161,16 +167,18 @@ func (r *round) observeCompleted(p *Proxy, f []byte, sel *api.Selection) bool {
 		r.state = RoundInvalidDuplicate
 		return false
 	}
+	// 宿主工具/图片计数取代（spec 2026-11-29 N1）：位置 = **重复帧守卫之后、
+	// usage sniff 与 return true 之前**。这样「只发 completed（含 2 个工具）、
+	// 没有任何 done 帧」也计到（observeCompleted 内部整体取代 done 累加值），
+	// 且恒**早于** settleRound（调用点在 observeCompleted 返回 true 之后）——
+	// 结算读到的 counts 一定是终态帧之后的快照。
+	r.counts.observeCompleted(f)
 	if u, ok := sniffResponsesCompletedUsage(f); ok {
 		r.usage = u
 		r.state = RoundCompletedWithUsage
 		// codex 会话轮次推进（成功取到 usage 时 Step 一次；非 codex
 		// Selection 无会话 → no-op）。多轮语义：每轮各 Step 一次。
 		sel.HandleOrDetached().StepIdentity()
-		// 响应检测旁路（spec §6）：completed 帧恒在流末，最终计数覆盖前值。
-		if respImageDetectOn(sel) {
-			r.usage.calls = respImageCountCompleted(f)
-		}
 		return true
 	}
 	r.state = RoundCompletedWithoutUsage
@@ -211,6 +219,17 @@ func (r *round) settle(p *Proxy, sel *api.Selection, l *domain.UsageLog) {
 	}
 }
 
+// usageSnapshot AttemptUsage 的**唯一读口**（spec 2026-11-29 R6.2）：token 分量
+// 取本轮已采用量，calls 派生自 round.counts 的图片口径值。
+//
+// **不覆盖 tools**：AttemptUsage 没有工具字段，且 CallCount 语义保持图片口径
+// （R6.2/N7 不扩义）——工具计数只进 UsageLog（buildRoundLog 覆盖）。
+func (r *round) usageSnapshot() usageTuple {
+	u := r.usage
+	u.calls = r.counts.imageCount()
+	return u
+}
+
 // buildRoundLog 一轮的写行点（§6.2「两表同 ID」的强制入口）：RequestID /
 // CreatedAt / LatencyMS / TTFTMS 的唯一来源是 round 本身。
 //
@@ -219,7 +238,13 @@ func (r *round) settle(p *Proxy, sel *api.Selection, l *domain.UsageLog) {
 //   - CreatedAt 覆盖为轮起点（buildLog 默认落库时刻——单轮车道保持该默认，
 //     多轮车道的 created_at 必须是轮起点，见 createdAt 注释）；
 //   - TTFTMS 取本轮首帧耗时（buildLog 不设该列；ctx 里那份是连接级的）。
+//
+// u 形参**保留**（调用点零改动：round.go/ws_report.go/ws_relay.go/round_test.go
+// 仍传 r.usage/rd.usage；token 分量由实参给），函数体内只用 round.counts 覆盖
+// calls/tools 两个计数字段——计数的事实源只能是 counts（spec N2/I-1）。
 func (p *Proxy) buildRoundLog(r *round, groupID, accountID int64, reqModel, mappedModel string, format domain.RequestFormat, status int, et domain.ErrorType, u usageTuple) *domain.UsageLog {
+	u.calls = r.counts.imageCount()
+	u.tools = r.counts.toolCounts()
 	l := p.buildLog(r.requestID(), groupID, accountID, reqModel, mappedModel, format, status, et, u, r.StartedAt)
 	l.CreatedAt = r.createdAt()
 	l.TTFTMS = r.ttft

@@ -29,6 +29,7 @@ import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, 
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ScrollArea } from '@/components/ui/scroll-area'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 
@@ -237,197 +238,210 @@ function AccountTestDialogContent({ account }: { account: AccountView }) {
   }
 
   return (
-    <DialogContent className="sm:max-w-xl">
-      <DialogHeader>
+    <DialogContent className="flex max-h-[85vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
+      <DialogHeader className="shrink-0 px-6 pt-6">
         <DialogTitle>{t('accounts.test.title', { name: account.Name ?? '—', id: account.ID ?? 0 })}</DialogTitle>
       </DialogHeader>
-      <div className="space-y-4">
-        <div className="space-y-1.5">
-          <Label htmlFor="account-test-format">{t('accounts.test.format')}</Label>
-          <Select
-            items={Object.fromEntries(targets.map(item => [item, item]))}
-            value={target || null}
-            onValueChange={value => changeTarget(value as ProbeTarget)}
-            disabled={targets.length === 0 || probe.isPending}
-          >
-            <SelectTrigger id="account-test-format" className="w-full"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              {targets.map(item => <SelectItem key={item} value={item} label={item}>{item}</SelectItem>)}
-            </SelectContent>
-          </Select>
-          {targets.length === 0 && <p className="text-xs text-destructive">{t('accounts.test.noFormats')}</p>}
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="account-test-model">{t('accounts.test.model')}</Label>
-          <Combobox
-            items={candidates.models}
-            value={probeComboboxValue(model)}
-            inputValue={model}
-            onValueChange={next => changeModel(next ?? '')}
-            onInputValueChange={changeModel}
-            disabled={!target || probe.isPending || (!candidates.wildcard && candidates.models.length === 0)}
-          >
-            <ComboboxInput
-              id="account-test-model"
-              placeholder={t('accounts.test.modelPlaceholder')}
-              autoComplete="none"
-              showClear
+      {/* 中间表单主体走自定义 ScrollArea（原生滚动隐藏、自绘 thumb）：Header/Footer 固定，
+          内容超高时只在弹窗内部滚动（ScrollArea 需显式高度约束，由父级 flex + min-h-0 flex-1 提供） */}
+      <ScrollArea className="min-h-0 flex-1 px-6 py-4">
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <Label htmlFor="account-test-format">{t('accounts.test.format')}</Label>
+            <Select
+              items={Object.fromEntries(targets.map(item => [item, item]))}
+              value={target || null}
+              onValueChange={value => changeTarget(value as ProbeTarget)}
+              disabled={targets.length === 0 || probe.isPending}
+            >
+              <SelectTrigger id="account-test-format" className="w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {targets.map(item => <SelectItem key={item} value={item} label={item}>{item}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            {targets.length === 0 && <p className="text-xs text-destructive">{t('accounts.test.noFormats')}</p>}
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="account-test-model">{t('accounts.test.model')}</Label>
+            <Combobox
+              items={candidates.models}
+              value={probeComboboxValue(model)}
+              inputValue={model}
+              onValueChange={next => changeModel(next ?? '')}
+              onInputValueChange={changeModel}
+              disabled={!target || probe.isPending || (!candidates.wildcard && candidates.models.length === 0)}
+            >
+              <ComboboxInput
+                id="account-test-model"
+                placeholder={t('accounts.test.modelPlaceholder')}
+                autoComplete="none"
+                showClear
+              />
+              <ComboboxContent>
+                {!candidates.wildcard && <ComboboxEmpty>{t('accounts.test.noModels')}</ComboboxEmpty>}
+                <ComboboxList>
+                  {candidates.models.map(item => <ComboboxItem key={item} value={item}>{item}</ComboboxItem>)}
+                </ComboboxList>
+              </ComboboxContent>
+            </Combobox>
+            {candidates.wildcard && <p className="text-xs text-muted-foreground">{t('accounts.test.wildcardHint')}</p>}
+            {disabledReason && targets.length > 0 && <p className="text-xs text-muted-foreground">{disabledReason}</p>}
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="account-test-input">{t('accounts.test.input')}</Label>
+            <Textarea
+              id="account-test-input"
+              value={inputText}
+              onChange={event => {
+                setInputText(event.target.value)
+                clearOutcome()
+              }}
+              placeholder={t('accounts.test.inputPlaceholder')}
+              aria-invalid={inputTooLarge}
+              rows={3}
+              disabled={probe.isPending}
             />
-            <ComboboxContent>
-              {!candidates.wildcard && <ComboboxEmpty>{t('accounts.test.noModels')}</ComboboxEmpty>}
-              <ComboboxList>
-                {candidates.models.map(item => <ComboboxItem key={item} value={item}>{item}</ComboboxItem>)}
-              </ComboboxList>
-            </ComboboxContent>
-          </Combobox>
-          {candidates.wildcard && <p className="text-xs text-muted-foreground">{t('accounts.test.wildcardHint')}</p>}
-          {disabledReason && targets.length > 0 && <p className="text-xs text-muted-foreground">{disabledReason}</p>}
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="account-test-input">{t('accounts.test.input')}</Label>
-          <Textarea
-            id="account-test-input"
-            value={inputText}
-            onChange={event => {
-              setInputText(event.target.value)
-              clearOutcome()
-            }}
-            placeholder={t('accounts.test.inputPlaceholder')}
-            aria-invalid={inputTooLarge}
-            rows={3}
-            disabled={probe.isPending}
-          />
-          <p className="text-xs text-muted-foreground">{t('accounts.test.inputHint')}</p>
-          {inputTooLarge && <p className="text-xs text-destructive">{t('accounts.test.inputTooLarge')}</p>}
-        </div>
-        {edits && (
-          <div className="space-y-3 rounded-lg border bg-background/40 p-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="account-test-image-url">{t('accounts.test.imageUrl')}</Label>
-              <Input
-                id="account-test-image-url"
-                value={imageURL}
-                onChange={event => changeImageURL(event.target.value)}
-                placeholder={t('accounts.test.imageUrlPlaceholder')}
-                aria-invalid={!!imageError}
-                autoComplete="off"
-                disabled={probe.isPending}
-              />
-              <p className="text-xs text-muted-foreground">{t('accounts.test.imageUrlHint')}</p>
-              {imageError && <p className="text-xs text-destructive">{imageError}</p>}
-            </div>
-            {imageSourcePreview && (
+            <p className="text-xs text-muted-foreground">{t('accounts.test.inputHint')}</p>
+            {inputTooLarge && <p className="text-xs text-destructive">{t('accounts.test.inputTooLarge')}</p>}
+          </div>
+          {edits && (
+            <div className="space-y-3 rounded-lg border bg-background/40 p-3">
               <div className="space-y-1.5">
-                <Label>{t('accounts.test.imageSourcePreview')}</Label>
-                <img
-                  key={imageURL.trim()}
-                  src={imageURL.trim()}
-                  alt={t('accounts.test.imageSourcePreviewAlt')}
-                  className="max-h-40 max-w-full rounded-md border object-contain"
-                  loading="lazy"
-                  decoding="async"
+                <Label htmlFor="account-test-image-url">{t('accounts.test.imageUrl')}</Label>
+                <Input
+                  id="account-test-image-url"
+                  value={imageURL}
+                  onChange={event => changeImageURL(event.target.value)}
+                  placeholder={t('accounts.test.imageUrlPlaceholder')}
+                  aria-invalid={!!imageError}
+                  autoComplete="off"
+                  disabled={probe.isPending}
                 />
+                <p className="text-xs text-muted-foreground">{t('accounts.test.imageUrlHint')}</p>
+                {imageError && <p className="text-xs text-destructive">{imageError}</p>}
               </div>
-            )}
-            <div className="space-y-1.5">
-              <Label htmlFor="account-test-image-file">{t('accounts.test.imageFile')}</Label>
-              <Input
-                id="account-test-image-file"
-                type="file"
-                accept="image/*"
-                onChange={event => {
-                  const input = event.currentTarget
-                  onImageFile(input.files?.[0])
-                  input.value = ''
-                }}
-                disabled={probe.isPending}
-              />
-              {fileError && <p className="text-xs text-destructive">{fileError}</p>}
-            </div>
-          </div>
-        )}
-        {requestError && <p className="text-xs text-destructive" role="alert">{requestError}</p>}
-        {result && (
-          <div className="max-h-[55vh] space-y-3 overflow-y-auto rounded-lg border bg-background/40 p-3" role="status">
-            <div className="flex items-center justify-between gap-2">
-              {/* ok 只表示「拿到了上游响应」，没有 success/fail 语义：内容判定属于探测规则。 */}
-              <Badge
-                variant={result.ok ? 'default' : 'destructive'}
-                className={result.ok ? 'bg-emerald-600 text-white hover:bg-emerald-600' : undefined}
-              >
-                {result.ok ? t('accounts.test.gotResponse') : t('accounts.test.noResponse')}
-              </Badge>
-              <span className="text-xs text-muted-foreground">{t('accounts.test.latency')}: {result.latency_ms} ms</span>
-            </div>
-            <p className="text-xs text-muted-foreground">{t('accounts.test.notJudged')}</p>
-            <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-              <span className="text-muted-foreground">{t('accounts.test.httpStatus')}</span>
-              <span className="font-mono">{result.http_status}</span>
-              <span className="text-muted-foreground">{t('accounts.test.model')}</span>
-              <span className="font-mono">{result.request.model}</span>
-              <span className="text-muted-foreground">{t('accounts.test.upstreamModel')}</span>
-              <span className="font-mono">{result.request.upstream_model || '—'}</span>
-              <span className="text-muted-foreground">{t('accounts.test.format')}</span>
-              <span className="font-mono">{result.request.format}</span>
-              {/* error 只在传输层失败时非空；status != 200 时不填（真实状态已在上面）。 */}
-              {result.error && (
-                <>
-                  <span className="text-muted-foreground">{t('accounts.test.error')}</span>
-                  <span className="break-all">{result.error}</span>
-                </>
-              )}
-              <span className="text-muted-foreground">{t('accounts.test.contentType')}</span>
-              <span className="break-all font-mono">{result.response.content_type || '—'}</span>
-            </div>
-            {codexTarget && <p className="text-xs text-muted-foreground">{t('accounts.test.codexTerminalHint')}</p>}
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Label>{t('accounts.test.responseBody')}</Label>
-                  <Badge variant="outline">
-                    {result.response.encoding === 'base64' ? t('accounts.test.encodingBase64') : t('accounts.test.encodingUtf8')}
-                  </Badge>
-                  <Badge variant="outline">{t('accounts.test.bytes')}: {result.response.bytes}</Badge>
-                  {result.response.truncated && <Badge variant="destructive">{t('accounts.test.truncated')}</Badge>}
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={bodyText === ''}
-                    onClick={async () => {
-                      if (await copyText(bodyText)) setCopied(true)
-                    }}
-                  >
-                    {copied ? <Check /> : <Copy />}
-                    {copied ? t('accounts.test.copied') : t('accounts.test.copyBody')}
-                  </Button>
-                  <Button size="xs" variant="outline" disabled={bodyText === ''} onClick={() => downloadRawBody(result)}>
-                    {t('accounts.test.downloadBody')}
-                  </Button>
-                </div>
-              </div>
-              {result.response.truncated && <p className="text-xs text-destructive">{t('accounts.test.truncatedHint')}</p>}
-              {imagePreviewSrc ? (
+              {imageSourcePreview && (
                 <div className="space-y-1.5">
+                  <Label>{t('accounts.test.imageSourcePreview')}</Label>
                   <img
-                    src={imagePreviewSrc}
-                    alt={t('accounts.test.responseBody')}
-                    className="max-h-48 max-w-full rounded-md border object-contain"
+                    key={imageURL.trim()}
+                    src={imageURL.trim()}
+                    alt={t('accounts.test.imageSourcePreviewAlt')}
+                    className="max-h-40 max-w-full rounded-md border object-contain"
+                    loading="lazy"
+                    decoding="async"
                   />
-                  <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">{bodyText}</pre>
                 </div>
-              ) : (
-                <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">
-                  {bodyText === '' ? t('accounts.test.responseBodyEmpty') : bodyText}
-                </pre>
               )}
-              <p className="text-xs text-muted-foreground">{t('accounts.test.rawBodyNotice')}</p>
+              <div className="space-y-1.5">
+                <Label htmlFor="account-test-image-file">{t('accounts.test.imageFile')}</Label>
+                <Input
+                  id="account-test-image-file"
+                  type="file"
+                  accept="image/*"
+                  onChange={event => {
+                    const input = event.currentTarget
+                    onImageFile(input.files?.[0])
+                    input.value = ''
+                  }}
+                  disabled={probe.isPending}
+                />
+                {fileError && <p className="text-xs text-destructive">{fileError}</p>}
+              </div>
             </div>
-          </div>
-        )}
-      </div>
-      <DialogFooter>
+          )}
+          {requestError && <p className="text-xs text-destructive" role="alert">{requestError}</p>}
+          {result && (
+            <div className="rounded-lg border bg-background/40" role="status">
+              <ScrollArea className="max-h-[55vh]">
+                <div className="space-y-3 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    {/* ok 只表示「拿到了上游响应」，没有 success/fail 语义：内容判定属于探测规则。 */}
+                    <Badge
+                      variant={result.ok ? 'default' : 'destructive'}
+                      className={result.ok ? 'bg-emerald-600 text-white hover:bg-emerald-600' : undefined}
+                    >
+                      {result.ok ? t('accounts.test.gotResponse') : t('accounts.test.noResponse')}
+                    </Badge>
+                    <span className="text-xs text-muted-foreground">{t('accounts.test.latency')}: {result.latency_ms} ms</span>
+                  </div>
+                  <p className="text-xs text-muted-foreground">{t('accounts.test.notJudged')}</p>
+                  <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                    <span className="text-muted-foreground">{t('accounts.test.httpStatus')}</span>
+                    <span className="font-mono">{result.http_status}</span>
+                    <span className="text-muted-foreground">{t('accounts.test.model')}</span>
+                    <span className="font-mono">{result.request.model}</span>
+                    <span className="text-muted-foreground">{t('accounts.test.upstreamModel')}</span>
+                    <span className="font-mono">{result.request.upstream_model || '—'}</span>
+                    <span className="text-muted-foreground">{t('accounts.test.format')}</span>
+                    <span className="font-mono">{result.request.format}</span>
+                    {/* error 只在传输层失败时非空；status != 200 时不填（真实状态已在上面）。 */}
+                    {result.error && (
+                      <>
+                        <span className="text-muted-foreground">{t('accounts.test.error')}</span>
+                        <span className="break-all">{result.error}</span>
+                      </>
+                    )}
+                    <span className="text-muted-foreground">{t('accounts.test.contentType')}</span>
+                    <span className="break-all font-mono">{result.response.content_type || '—'}</span>
+                  </div>
+                  {codexTarget && <p className="text-xs text-muted-foreground">{t('accounts.test.codexTerminalHint')}</p>}
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Label>{t('accounts.test.responseBody')}</Label>
+                        <Badge variant="outline">
+                          {result.response.encoding === 'base64' ? t('accounts.test.encodingBase64') : t('accounts.test.encodingUtf8')}
+                        </Badge>
+                        <Badge variant="outline">{t('accounts.test.bytes')}: {result.response.bytes}</Badge>
+                        {result.response.truncated && <Badge variant="destructive">{t('accounts.test.truncated')}</Badge>}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={bodyText === ''}
+                          onClick={async () => {
+                            if (await copyText(bodyText)) setCopied(true)
+                          }}
+                        >
+                          {copied ? <Check /> : <Copy />}
+                          {copied ? t('accounts.test.copied') : t('accounts.test.copyBody')}
+                        </Button>
+                        <Button size="xs" variant="outline" disabled={bodyText === ''} onClick={() => downloadRawBody(result)}>
+                          {t('accounts.test.downloadBody')}
+                        </Button>
+                      </div>
+                    </div>
+                    {result.response.truncated && <p className="text-xs text-destructive">{t('accounts.test.truncatedHint')}</p>}
+                    {imagePreviewSrc ? (
+                      <div className="space-y-1.5">
+                        <img
+                          src={imagePreviewSrc}
+                          alt={t('accounts.test.responseBody')}
+                          className="max-h-48 max-w-full rounded-md border object-contain"
+                        />
+                        <ScrollArea className="max-h-48">
+                          <pre className="whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">{bodyText}</pre>
+                        </ScrollArea>
+                      </div>
+                    ) : (
+                      <ScrollArea className="max-h-64">
+                        <pre className="whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">
+                          {bodyText === '' ? t('accounts.test.responseBodyEmpty') : bodyText}
+                        </pre>
+                      </ScrollArea>
+                    )}
+                    <p className="text-xs text-muted-foreground">{t('accounts.test.rawBodyNotice')}</p>
+                  </div>
+                </div>
+              </ScrollArea>
+            </div>
+          )}
+        </div>
+      </ScrollArea>
+      {/* p-0 自管内边距：页脚 mx-0 mb-0 抵消 DialogFooter 默认的 -mx-4 -mb-4 */}
+      <DialogFooter className="mx-0 mb-0 shrink-0 rounded-b-[14px] border-t bg-muted/10 px-6 py-5">
         <Button
           disabled={!target || !modelValid || probe.isPending || inputTooLarge || !!imageError}
           onClick={() => {

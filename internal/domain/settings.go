@@ -21,15 +21,17 @@ var DefaultSettings = []Setting{
 	{Key: "price_source_url", Type: SettingTypeString,
 		Value: "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"},
 	{Key: "price_sync_cron", Type: SettingTypeString, Value: "0 3 * * *"}, // cron 表达式（gronx 解析）
-	// service_tier 转发策略（计费）：priority/flex/fast 请求分别按对应 key
-	// 处理转发体——passthrough（默认，原样转发）/ strip（删除该字段）/ reject
-	// （400 拒绝，不转发）；auto/空恒透传。PolicyValues 枚举域是值域单一事实源
-	// （service.UpdateSetting 校验从注册表派生，见 setting.go）。
+	// service_tier 转发策略（计费）：priority/flex/fast/ultrafast 请求分别按
+	// 对应 key 处理转发体——passthrough（默认，原样转发）/ strip（删除该字段）
+	// / reject（400 拒绝，不转发）；auto/空恒透传。PolicyValues 枚举域是值域
+	// 单一事实源（service.UpdateSetting 校验从注册表派生，见 setting.go）。
 	{Key: "service_tier_policy_priority", Type: SettingTypeString, Value: "passthrough",
 		PolicyValues: []string{"passthrough", "strip", "reject"}},
 	{Key: "service_tier_policy_flex", Type: SettingTypeString, Value: "passthrough",
 		PolicyValues: []string{"passthrough", "strip", "reject"}},
 	{Key: "service_tier_policy_fast", Type: SettingTypeString, Value: "passthrough",
+		PolicyValues: []string{"passthrough", "strip", "reject"}},
+	{Key: "service_tier_policy_ultrafast", Type: SettingTypeString, Value: "passthrough",
 		PolicyValues: []string{"passthrough", "strip", "reject"}},
 	// 邮件服务（email service）：全部走运行时设置，非 config.toml。
 	{Key: "mail.enabled", Type: SettingTypeSwitch, Value: "false"},
@@ -60,6 +62,12 @@ var DefaultSettings = []Setting{
 	// 自定义嵌入页（spec 2026-11-16 §4.1）：值为 JSON 数组字符串，顺序即展示顺序；
 	// 默认 "[]" = 功能未启用。解析/归一/校验/序列化的唯一入口见 custompage.go。
 	{Key: SettingCustomPages, Type: SettingTypeString, Value: "[]"},
+	// 人机验证（spec captcha-provider §2.1）：值为**扁平** JSON（同时只有一个active
+	// provider），默认 = 全关 JSON（**非空**，让"未加载"与"未配置"可区分）。
+	// 类型/解析的唯一入口见 captcha.go；解析在 settingssnap.Reload 一次完成，
+	// 语义校验在 service.UpdateSetting 的 captcha 分支。
+	{Key: CaptchaSetting, Type: SettingTypeString,
+		Value: `{"provider":"turnstile","sitekey":"","secret_key":"","pages":{"register":false,"register_code":false,"login":false,"forgot_password":false,"reset_password":false}}`},
 }
 
 // i64p 注册表数值值域指针辅助（Min/Max 域字面量；nil = 无限制，见 Setting 注释）。

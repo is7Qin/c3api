@@ -43,6 +43,10 @@ var (
 	ErrMailChannelTestFailed = serviceerr.ErrMailChannelTestFailed
 	ErrUnavailable           = serviceerr.ErrUnavailable
 	ErrUpstream              = serviceerr.ErrUpstream
+	// 人机验证（spec captcha-provider §2.4）：**别名**，不给新文案。
+	// 写成独立 errors.New ⇒ errors.Is 全断 ⇒ 客户端拿 500 而不是 400/503。
+	ErrCaptchaRejected    = serviceerr.ErrCaptchaRejected
+	ErrCaptchaUnavailable = serviceerr.ErrCaptchaUnavailable
 )
 
 // EmailVerificationRequired 缺验证码时 400 响应的固定哨兵片段（前端发现机制）。
@@ -336,6 +340,13 @@ type EmailCodeStore interface {
 	DeleteEmailCode(ctx context.Context, email, purpose string) error
 }
 
+// CaptchaTokenStore 人机验证 token 的一次性消费面（spec captcha-provider §2.6）：
+// 生产实现 = *verification.Store（Redis 单条 SET NX EX）。true = 首次；false 不是错误。
+// 独立于 EmailCodeStore：一个是"发码/校验"，一个是"消费一次"，生命周期不同。
+type CaptchaTokenStore interface {
+	ConsumeCaptchaToken(ctx context.Context, tokenSHA256 string, ttl time.Duration) (bool, error)
+}
+
 // RedemptionStore 兑换码 + 兑换审计持久化（计费前基础设施）。
 // 兑换事务编排（Redeem）经 Store.WithTx 以 repository.TxStore 面访问。
 type RedemptionStore interface {
@@ -493,11 +504,19 @@ type Service struct {
 	// §2.2）：New 经 Deps.EmailCodeStore 一次性注入，Redis 必选 ⇒ 非 nil
 	//（nil panic fail-fast）。
 	emailCodes EmailCodeStore
-	sched      RuntimeProvider
-	inv        Invalidator // 管理面变更去抖失效（接线矩阵；nil = 不失效）
-	pub        Publisher   // 多实例 NOTIFY 发布器（nil = 单实例/未装配，publish no-op）
-	ruleReload RuleReloader
-	keys       KeyRegistrar
+	// captchaTokens 人机验证 token 一次性消费面（New 经 Deps.CaptchaTokens 一次性
+	// 注入；生产与 emailCodes 指向同一个 *verification.Store）。nil = 装配缺失：
+	// 启用 captcha 的面按 ErrCaptchaUnavailable fail-closed（不 panic）。
+	captchaTokens CaptchaTokenStore
+	// captchaProviders provider 选路表（New 由 Deps.CaptchaProviders 建成 name →
+	// provider）。**没有** registry 包：同时只有一个 active provider，一个 map 就够。
+	// 空 map = 任何配置都判不可用（fail-closed）。
+	captchaProviders map[string]domain.CaptchaProvider
+	sched            RuntimeProvider
+	inv              Invalidator // 管理面变更去抖失效（接线矩阵；nil = 不失效）
+	pub              Publisher   // 多实例 NOTIFY 发布器（nil = 单实例/未装配，publish no-op）
+	ruleReload       RuleReloader
+	keys             KeyRegistrar
 	// mgmtKeys 管理 key 鉴权快照增量面（*proxy.Auth 实现；nil = 不刷新——测试
 	// 降级路径）。管理 key 变更后本地 Upsert/Delete + publish(NOTIFY) 双写。
 	mgmtKeys ManagementKeyRegistrar
@@ -652,6 +671,14 @@ type Deps struct {
 	// fail-fast（与原 SetEmailCodeStore 同纪律——生产误接线必须启动即炸，
 	// 无降级路径）。
 	EmailCodeStore EmailCodeStore
+	// CaptchaTokens 人机验证 token 一次性消费面（生产传**同一个** verification.Store
+	// 实例，与 EmailCodeStore 同源——一个 Redis 连接池，两个窄接口）。nil = 装配
+	// 缺失：启用 captcha 的面按 ErrCaptchaUnavailable fail-closed。
+	CaptchaTokens CaptchaTokenStore
+	// CaptchaProviders 人机验证 provider 清单（main 传 turnstile.New(captchaHTTP)）：
+	// New 建成 name → provider 的选路表，settings 的 captcha.provider 按名字选路。
+	// 空 = 任何配置都判不可用（fail-closed）。
+	CaptchaProviders []domain.CaptchaProvider
 	// TimeLocation 定价时段解释用时区：nil = 进程本地（现状），
 	// 非 nil = at.In(tzLoc) 后再进 domain.ResolveEntryPrices（零热路径额外 DB/锁）。
 	TimeLocation *time.Location
@@ -787,6 +814,18 @@ func isTypedNil(v any) bool {
 	}
 }
 
+// hasCaptchaProvider 与 New 的建表判据保持一致：nil / typed-nil 不算"已装配"。
+// 否则启动那行会把 captcha_providers 打成开，而真实选路表是空的（Features 是 nil
+// 语义的唯一可观测出口，它必须说真话）。
+func (d Deps) hasCaptchaProvider() bool {
+	for _, p := range d.CaptchaProviders {
+		if p != nil && !isTypedNil(p) {
+			return true
+		}
+	}
+	return false
+}
+
 // Features 返回本次装配实际打开的可选面名单（稳定排序），供启动时打一行——
 // 运维不必读代码就知道「这次到底开了什么」。这是 nil 语义的唯一可观测出口。
 func (d Deps) Features() []string {
@@ -799,6 +838,8 @@ func (d Deps) Features() []string {
 	add("account_prober", d.Prober != nil)
 	add("account_raw_prober", d.RawProber != nil)
 	add("bps_prober", d.BPSProbe != nil)
+	add("captcha_providers", d.hasCaptchaProvider())
+	add("captcha_tokens", d.CaptchaTokens != nil)
 	add("codex_login", d.CodexLogin != nil)
 	add("compile_trigger", d.CompileNotify != nil)
 	add("cooldown_clear", d.ClearBalanceWarningCooldown != nil)
@@ -825,7 +866,8 @@ func New(deps Deps) *Service {
 		ruleReload: deps.RuleReload, keys: deps.Auth, mgmtKeys: deps.Auth, log: deps.Log,
 		supplierViewReload: deps.SupplierViewReload,
 		emailCodes:         deps.EmailCodeStore, tzLoc: deps.TimeLocation,
-		recoverLatch: deps.RecoverLatch, recoverHealthClear: deps.RecoverHealthClear,
+		captchaTokens: deps.CaptchaTokens,
+		recoverLatch:  deps.RecoverLatch, recoverHealthClear: deps.RecoverHealthClear,
 		defaultMaxConcurrency:       deps.DefaultMaxConcurrency,
 		compileNotify:               deps.CompileNotify,
 		mailEnqueue:                 deps.MailEnqueue,
@@ -849,6 +891,21 @@ func New(deps Deps) *Service {
 		s.settings = settingssnap.New(deps.Store, deps.Log)
 	}
 	s.paymentCfgs = make(map[string]cachedPaymentCfg, 4)
+	// captcha provider 选路表：settings 的 provider 名字 → 实现。同时只有一个 active
+	// provider，一个 map 够用；重复名字=后写胜出（配置错误在运行期表现为选错实现，
+	// 但那不是本特性的语义）。**构造期唯一不变量**：nil / typed-nil 实现不进表——
+	// 否则第一次选中它就在请求路径上 panic。
+	s.captchaProviders = make(map[string]domain.CaptchaProvider, len(deps.CaptchaProviders))
+	for _, p := range deps.CaptchaProviders {
+		if p == nil || isTypedNil(p) {
+			// 跳过 ⇒ 该名字未注册 ⇒ requireCaptcha 走 !ok ⇒ 503（fail-closed，故障面
+			// 收窄到该 provider）。打 Warn 是因为它同时会让 Features() 的
+			// captcha_providers 变成"未开"，启动那行与真实选路表必须一致。
+			s.log.Warn("captcha provider is nil; skipped")
+			continue
+		}
+		s.captchaProviders[p.Name()] = p
+	}
 	// settings 快照构造时首载（注册表不覆盖 settings——NOTIFY 处理路径
 	// ReloadSettings 保持既有行为）；pricing 快照首载统一由快照注册表
 	// ReloadAll 承担（单一启动入口，消灭"构造即载 + 注册表再刷"双重加载）。

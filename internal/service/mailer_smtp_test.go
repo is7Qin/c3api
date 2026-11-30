@@ -159,6 +159,6 @@ func TestMailerErrNotConfiguredWhenDisabled(t *testing.T) {
 		"mail.enabled": "false", "mail.smtp_host": "127.0.0.1", "mail.smtp_port": "2525", "mail.from_address": "from@example.com", "mail.tls": "none",
 		"signup_enabled": "true", "mail.register_verification": "true",
 	})
-	err := svc.SendRegisterCode(context.Background(), "to@example.com")
+	err := svc.SendRegisterCode(context.Background(), "to@example.com", "")
 	require.ErrorIs(t, err, ErrMailNotConfigured)
 }

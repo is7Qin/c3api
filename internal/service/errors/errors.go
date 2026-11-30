@@ -44,6 +44,13 @@ var (
 	// ErrUpstream 上游认证/管理端点不可用 → 502。错误细节只进日志（认证端点
 	// 响应体可能带内部追踪串，不透给客户端）。
 	ErrUpstream = errors.New("service: upstream unavailable")
+	// ErrCaptchaRejected 人机验证判定失败（token 无效/过期/重放/action 不符）→ 400。
+	// 与 provider 侧的 domain.ErrCaptchaTokenRejected 是**两个不同的哨兵**：那个
+	// 永不出现在 HTTP 响应里（只可能是诊断语境），HTTP 层用这一条。
+	ErrCaptchaRejected = errors.New("service: captcha verification failed")
+	// ErrCaptchaUnavailable 人机验证不可判定（配置不全/provider 未注册/上游或
+	// store 故障）→ 503。所有不可用路径的响应体必须**字节相同**（AC-6）。
+	ErrCaptchaUnavailable = errors.New("service: captcha unavailable")
 )
 
 // emailExistsError 邮箱重复哨兵：干净文案 + Unwrap → ErrConflict（409）。零值

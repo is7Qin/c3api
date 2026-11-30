@@ -56,9 +56,16 @@ export const api = adminApi
 
 const router = createBrowserRouter([
   { path: '/', element: <Home /> },
-  { path: '/user/login', element: <UserLogin /> },
-  { path: '/user/register', element: <UserRegister /> },
-  { path: '/user/forgot-password', element: <ForgotPassword /> },
+  // 游客页（仅未登录可达）：已登录（token 存在）时直接回应用落地页 /user，
+  // 与登录成功后的统一落地页一致，避免已登录用户停在表单上重复登录。
+  {
+    element: <GuestOnly />,
+    children: [
+      { path: '/user/login', element: <UserLogin /> },
+      { path: '/user/register', element: <UserRegister /> },
+      { path: '/user/forgot-password', element: <ForgotPassword /> },
+    ],
+  },
   // /app 与 /user 共用单一 AppShell：路由切换只换 Outlet，侧边栏/顶栏不重挂
   {
     path: '/',
@@ -181,6 +188,13 @@ function PaymentFeatureGate() {
   if (!userAuth.getToken()) return <Navigate to="/user/login" replace />
   if (!resolved) return null
   if (!payment) return <NotFound />
+  return <Outlet />
+}
+
+// 游客页守卫：已登录（token 存在）时登录/注册/找回密码页直接回到应用落地页，
+// 与登录成功后的统一落地页一致（/user），避免已登录用户停在表单上重复登录。
+function GuestOnly() {
+  if (userAuth.getToken()) return <Navigate to="/user" replace />
   return <Outlet />
 }
 

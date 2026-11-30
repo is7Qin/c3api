@@ -21,6 +21,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { MailChannelTestCard } from '@/components/mail-channel-test-card'
 import { CustomPagesEditor } from '@/components/custom-pages-editor'
+import { CaptchaEditor } from '@/components/captcha-editor'
 import { toast } from '@/components/ui/toast'
 import type { components } from '@/lib/api/schema'
 
@@ -29,7 +30,7 @@ type MailTemplate = components['schemas']['MailTemplate']
 
 const MILLI_PER_USD = 100_000
 const USD_KEYS = new Set(['default_user_balance', 'default_user_temp_balance'])
-const TIER_KEYS = new Set(['service_tier_policy_priority', 'service_tier_policy_flex', 'service_tier_policy_fast'])
+const TIER_KEYS = new Set(['service_tier_policy_priority', 'service_tier_policy_flex', 'service_tier_policy_fast', 'service_tier_policy_ultrafast'])
 const TIER_VALUES = ['passthrough', 'strip', 'reject'] as const
 const TLS_KEY = 'mail.tls'
 const TLS_VALUES = ['starttls', 'implicit', 'none'] as const
@@ -41,7 +42,7 @@ const GROUPS = [
   { id: 'signup', keys: ['signup_enabled'] },
   { id: 'defaults', keys: ['default_user_max_concurrency', 'default_user_balance', 'default_user_temp_balance', 'default_user_temp_balance_ttl_days'] },
   { id: 'pricingSync', keys: ['price_source_url', 'price_sync_cron'] },
-  { id: 'tierPolicy', keys: ['service_tier_policy_priority', 'service_tier_policy_flex', 'service_tier_policy_fast'] },
+  { id: 'tierPolicy', keys: ['service_tier_policy_priority', 'service_tier_policy_flex', 'service_tier_policy_fast', 'service_tier_policy_ultrafast'] },
   { id: 'mail', keys: ['mail.enabled', 'mail.register_verification', 'mail.smtp_host', 'mail.smtp_port', 'mail.smtp_username', 'mail.smtp_password', 'mail.from_address', 'mail.tls'] },
   { id: 'balanceWarning', keys: ['balance_warning.enabled'] },
   // 支付网关：v2 只剩 **4 键**（spec §5-1b / §15-7）——总开关 + 两个基址 + TTL。
@@ -58,6 +59,10 @@ const GROUPS = [
   // 即被 GROUPED_KEYS 自动排除在「其他」卡片之外——否则它会落到 SettingRow 的单行
   // Input 上，把结构吃掉（本仓刚因单行控件吃掉 PEM 换行踩过）。
   { id: 'customPages', keys: ['custom_pages'] },
+  // 人机验证：值同样是一整条 JSON（provider + 两个凭据 + 五面开关），必须走专用编辑器。
+  // 只放这里（GROUPED_KEYS 自动把它排除在「其他」卡片之外），否则它会落到 SettingRow 的
+  // 单行 Input 上把结构吃掉。
+  { id: 'captcha', keys: ['captcha'] },
 ] as const
 const GROUPED_KEYS = new Set<string>(GROUPS.flatMap(g => g.keys))
 // 支付网关总开关：也是 GET /api/user/features 的 payment。保存后让开关缓存失效，
@@ -263,6 +268,8 @@ export default function SettingsPage() {
                   </div>
                 ) : g.id === 'customPages' ? (
                   <CustomPagesEditor value={byKey.get('custom_pages')?.Value ?? ''} />
+                ) : g.id === 'captcha' ? (
+                  <CaptchaEditor value={byKey.get('captcha')?.Value ?? ''} />
                 ) : smtpCard}
               </TabsContent>
             )

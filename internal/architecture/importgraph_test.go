@@ -541,6 +541,12 @@ var allowRules = []allowRule{
 	// 结构上自动满足），只引用 internal/storeerr 的 ErrConflict 哨兵。
 	{from: "internal/rule", to: []string{"internal/domain", "internal/storeerr", "internal/worker", "pkg/logx"}},
 	{from: "internal/settingssnap", to: []string{"internal/domain", "pkg/logx"}},
+	// captcha provider（spec captcha-provider §2.9）：Turnstile 实现是**只依赖
+	// domain 的叶子**——它不认识 logx（provider 不写日志，WARN 只在 service 的
+	// 闸门里）、不认识 service/errors（哨兵是 domain.ErrCaptchaTokenRejected，
+	// 只有 service 把它翻成 HTTP 面的哨兵）。写成窄边而不是裸规则，理由同
+	// qualitymodel/inputmodel：裸规则落 leafRule 会连带放行 credential/worker/pkg。
+	{from: "internal/service/turnstile", to: []string{"internal/domain"}},
 	{from: "internal/supplier", to: []string{"internal/domain", "internal/pgretry", "internal/supplierport", "internal/worker", "pkg/logx"}},
 	{from: "internal/usage", to: []string{"internal/domain", "internal/worker", "pkg/logx"}},
 	{from: "internal/verification", to: []string{"internal/domain"}},
@@ -799,7 +805,15 @@ const (
 	// 再前值：bf4c78672ba265ed449f7385aac67c3918d004ffc67a5ba63744d41e5bb3931d（P5-3-A 之后，债 s1-a-class 之前）
 	// 再前值：6b10a3e4fb641a39c03fcdc15224d78bad1c1f30ffd44eb0867831a17ddc8b0b（P5-1 之后）
 	// 再前值：f78fff5868b1953208e62adda01f5ec87b929ac4fe68ec4abd10ae741f2d7db8（P5-1 之前）
-	allowMatrixFingerprint = "0df3be9ad3ba9a21c0ce7c2418ba3953cfd2028370439370c440a8c72299eb60"
+	// captcha-provider 变更（矩阵一处：新增 1 条**窄边**显式叶子规则，没有加宽任何
+	// 既有 to、没有新增 all/deny）：
+	//   新增 {from: "internal/service/turnstile", to: []string{"internal/domain"}}：
+	//   Turnstile provider 只 import domain（值类型 + 哨兵）——provider 不写日志
+	//   （logx 不在白名单里就是证明）、不 import service/errors（HTTP 面哨兵由
+	//   service 的闸门翻译）。为什么必须显式：裸规则落 leafRule 会连带放行
+	//   credential/worker/pkg，而"能编译"不该等于"被允许"。
+	// 前值：0df3be9ad3ba9a21c0ce7c2418ba3953cfd2028370439370c440a8c72299eb60（captcha 之前）
+	allowMatrixFingerprint = "efff305456cd9bc95c69f34e44ce12f49273915e41f849d61ca698bde454b8ca"
 
 	// allMax 限制 all: true 的规则条数，精确相等、只许改小。5 条分别是
 	// cmd/server（唯一装配点）、tools/、demo/（消费者入口）、internal/proxy

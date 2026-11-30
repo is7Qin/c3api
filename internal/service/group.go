@@ -7,6 +7,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"unicode"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/inputmodel"
@@ -19,9 +20,11 @@ import (
 // （归一 10000 = ×1，恒写入——API 边界 nullable 可表达显式 0 = 免费组）；
 // 0~100000 显式写入；超界 → 400。protocolConverts：转换方向集合（缺省 nil =
 // 不转换）——off 元素归一剔除（空/仅 off → 空数组）；非法方向/重复方向/
-// 同客户端格式多方向 → 400。创建后 Multipliers()：新组倍率须即刻进余额倍率
+// 同客户端格式多方向 → 400。serviceTierForce：档位 → 精确模型名 allowlist
+// （缺省/null/{} = 无强制配置）——非法档位/非法模型名/重复模型/超上限 → 400；
+// 空列表档位与全空配置归一为 nil。创建后 Multipliers()：新组倍率须即刻进余额倍率
 // 快照（缺失 = ×1 计费窗口，组倍率矩阵——组创建即倍率设定）。
-func (s *Service) CreateGroup(ctx context.Context, name string, description string, visibility domain.GroupVisibility, priceMultiplier *int, protocolConverts []domain.ProtocolConvert) (*domain.Group, error) {
+func (s *Service) CreateGroup(ctx context.Context, name string, description string, visibility domain.GroupVisibility, priceMultiplier *int, protocolConverts []domain.ProtocolConvert, serviceTierForce map[string][]string) (*domain.Group, error) {
 	if name == "" {
 		return nil, ErrInvalidInput
 	}
@@ -32,6 +35,10 @@ func (s *Service) CreateGroup(ctx context.Context, name string, description stri
 	if err != nil {
 		return nil, err
 	}
+	force, err := normalizeServiceTierForce(serviceTierForce)
+	if err != nil {
+		return nil, err
+	}
 	mult := 10000 // 缺省 → ×1（与 DB 默认同值，恒写入）
 	if priceMultiplier != nil {
 		if *priceMultiplier < 0 || *priceMultiplier > 100000 {
@@ -39,7 +46,7 @@ func (s *Service) CreateGroup(ctx context.Context, name string, description stri
 		}
 		mult = *priceMultiplier
 	}
-	g := &domain.Group{Name: name, Description: description, Visibility: visibility, PriceMultiplier: mult, ProtocolConverts: converts}
+	g := &domain.Group{Name: name, Description: description, Visibility: visibility, PriceMultiplier: mult, ProtocolConverts: converts, ServiceTierForce: force}
 	created, err := s.store.CreateGroup(ctx, g)
 	if err != nil {
 		return nil, mapRepoErr(err) // name 唯一冲突 → ErrConflict（409）
@@ -90,9 +97,14 @@ func (s *Service) UpdateGroup(ctx context.Context, g *domain.Group) (*domain.Gro
 	if err != nil {
 		return nil, err
 	}
+	force, err := normalizeServiceTierForce(g.ServiceTierForce)
+	if err != nil {
+		return nil, err
+	}
 	// 副本写入：归一结果落在副本上，不原地改调用方入参（当前无实际影响，防未来踩坑）
 	cp := *g
 	cp.ProtocolConverts = converts
+	cp.ServiceTierForce = force
 	updated, err := s.store.UpdateGroup(ctx, &cp)
 	if err != nil {
 		return nil, mapRepoErr(err) // 改名撞已有 name → ErrConflict（409）
@@ -254,6 +266,67 @@ func normalizeProtocolConverts(pcs []domain.ProtocolConvert) ([]domain.ProtocolC
 		if c := convertCapability(pc); !c.Request || !c.Response || !c.Stream {
 			return nil, ErrInvalidInput
 		}
+	}
+	return out, nil
+}
+
+// serviceTierForceTiers 是强制 service_tier 允许的档位字面量（priority/flex/
+// ultrafast；不含 anthropic 的 fast）。大小写变体由 JSON 字段名折叠在解码阶段
+// 归一到规范键，本函数做字面量校验兜住服务直调/契约外调用面。
+var serviceTierForceTiers = map[string]struct{}{
+	"priority":  {},
+	"ultrafast": {},
+	"flex":      {},
+}
+
+const (
+	// serviceTierForceMaxModels 强制档 allowlist 的全局模型总数上限。
+	serviceTierForceMaxModels = 1000
+	// serviceTierForceMaxModelLen 单个模型名的字节上限。
+	serviceTierForceMaxModelLen = 128
+)
+
+// normalizeServiceTierForce 校验并归一强制 service_tier 配置（Create/Update
+// 共用）：档位必须是 priority/ultrafast/flex 字面量；模型名非空、≤128 字节、
+// 不含任何空白字符或控制字节（< 0x20、0x7f）；同档/跨档重复 → 400；总数
+// > 1000 → 400。空列表档位归一删除；无剩余 → nil（无配置只有一种形态）。
+func normalizeServiceTierForce(raw map[string][]string) (domain.ServiceTierForce, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(domain.ServiceTierForce, len(raw))
+	seen := make(map[string]struct{})
+	total := 0
+	for tier, models := range raw {
+		if _, ok := serviceTierForceTiers[tier]; !ok {
+			return nil, ErrInvalidInput
+		}
+		if len(models) == 0 {
+			continue // 空列表档位 = 缺省（null/[] 同义），不留空键
+		}
+		out[tier] = make([]string, 0, len(models))
+		for _, model := range models {
+			if model == "" || len(model) > serviceTierForceMaxModelLen {
+				return nil, ErrInvalidInput
+			}
+			for _, r := range model {
+				if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+					return nil, ErrInvalidInput
+				}
+			}
+			if _, dup := seen[model]; dup {
+				return nil, ErrInvalidInput // 同档/跨档重复模型
+			}
+			seen[model] = struct{}{}
+			total++
+			if total > serviceTierForceMaxModels {
+				return nil, ErrInvalidInput
+			}
+			out[tier] = append(out[tier], model)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
 	}
 	return out, nil
 }

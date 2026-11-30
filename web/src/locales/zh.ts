@@ -939,12 +939,13 @@ export default {
       "visibility": "可见性",
       "priceMultiplier": "价格倍率",
       "protocolConvert": "协议转换",
+      "serviceTierForce": "强制 service tier",
       "createdAt": "创建时间",
       "actions": "操作"
     },
     "createdSuccess": "分组已创建",
     "newTitle": "新建分组",
-    "newDesc": "设置名称、描述、可见性与协议转换；价格倍率留空 = ×1",
+    "newDesc": "设置名称、描述、可见性、协议转换与强制 service tier；价格倍率留空 = ×1",
     "protocolConvertLabel": "协议转换",
     "protocolConvert": {
       "off": "关闭",
@@ -965,6 +966,22 @@ export default {
       "resp_to_chat": "resp→chat"
     },
     "protocolConvertHint": "多方向可同时勾选；全不勾 = 关闭（不转换）",
+    "serviceTierForceLabel": "强制 service tier",
+    "serviceTierForceToggle": "更多设置",
+    "serviceTierForceHint": "仅对最终上行格式为 Responses 的请求生效；优先于全局 service tier 策略。模型名精确匹配、区分大小写，且同一模型只能出现在一个档位。",
+    "serviceTierForceEditHint": "不改动则保持原配置；清空全部档位 = 关闭强制（显式清空）。",
+    "serviceTierForcePlaceholder": "gpt-6.2-sol, gpt-6.2-astra",
+    "serviceTierForce": {
+      "off": "off",
+      "ultrafast": "超快档（ultrafast）",
+      "priority": "优先档（priority）",
+      "flex": "弹性档（flex）"
+    },
+    "serviceTierForceShort": {
+      "ultrafast": "ultrafast",
+      "priority": "priority",
+      "flex": "flex"
+    },
     "nameLabel": "名称",
     "namePlaceholder": "如 prod-web",
     "descriptionLabel": "描述",
@@ -1033,7 +1050,8 @@ export default {
       "reset": "重置",
       "searching": "搜索中…",
       "noMatch": "无匹配结果",
-      "searchHint": "输入关键字搜索"
+      "searchHint": "搜索名称，或直接输入 ID 后回车",
+      "useId": "使用 ID {{id}}"
     },
     "table": {
       "requestId": "请求 ID",
@@ -1702,6 +1720,7 @@ export default {
       "tierPriority": "priority（OpenAI）",
       "tierFlex": "flex（OpenAI）",
       "tierFast": "fast（Anthropic）",
+      "tierUltrafast": "ultrafast（OpenAI）",
       "groupTier": "服务档位",
       "groupTokenRange": "Token 区间",
       "groupWindow": "生效窗口",
@@ -1755,7 +1774,8 @@ export default {
       "mail": "邮件",
       "balanceWarning": "余额预警",
       "payment": "支付",
-      "customPages": "内嵌页面"
+      "customPages": "内嵌页面",
+      "captcha": "人机验证"
     },
     "labels": {
       "signup_enabled": "开放注册",
@@ -1768,6 +1788,7 @@ export default {
       "service_tier_policy_priority": "优先档字段策略",
       "service_tier_policy_flex": "弹性档字段策略",
       "service_tier_policy_fast": "快速挡位策略",
+      "service_tier_policy_ultrafast": "超快档字段策略",
       "mail.enabled": "启用邮件服务",
       "mail.register_verification": "注册邮箱验证",
       "mail.smtp_host": "SMTP 主机",
@@ -1795,6 +1816,7 @@ export default {
       "service_tier_policy_priority": "优先档字段在转发请求时的处理方式",
       "service_tier_policy_flex": "弹性档字段在转发请求时的处理方式",
       "service_tier_policy_fast": "快速挡位（fast）请求转发时字段的处理方式",
+      "service_tier_policy_ultrafast": "超快档（ultrafast）请求转发时字段的处理方式",
       "mail.enabled": "关闭时注册直通、忘记密码空转",
       "mail.register_verification": "开启后注册需验证码（需先启用邮件并配置 host/from）",
       "mail.smtp_host": "SMTP 服务器主机名",
@@ -1899,6 +1921,31 @@ export default {
       "invalidBanner": "已保存的配置存在问题，保存前请先修正（不阻塞继续编辑）：",
       "reset": "清空重置",
       "resetConfirm": "将删除全部内嵌页面条目并保存空配置，此操作不可撤销。"
+    },
+    "captcha": {
+      "title": "人机验证",
+      "desc": "公开认证页面上的 Cloudflare Turnstile。五个面各自独立开关，服务端是唯一权威：该面开启时，不带有效 token 的请求一律被拒。凭据与 SMTP 密码同口径——明文回显给 platform_admin。",
+      "enableAll": "全部开启",
+      "disableAll": "全部关闭",
+      "state": {
+        "all": "五个面全部开启",
+        "some": "部分面已开启",
+        "none": "五个面全部关闭"
+      },
+      "pages": {
+        "register": "注册",
+        "register_code": "注册验证码",
+        "login": "登录",
+        "forgot_password": "忘记密码",
+        "reset_password": "重置密码"
+      },
+      "provider": "服务提供方",
+      "providerHint": "只列出本构建已实现的 provider。",
+      "sitekey": "Site key",
+      "secretKey": "Secret key",
+      "secretHint": "仅在校验 token 时发给 Cloudflare，不写任何日志；此处明文仅管理员可见（与 SMTP 密码同口径）。",
+      "save": "保存",
+      "saving": "保存中…"
     }
   },
   "customPage": {
@@ -2932,5 +2979,17 @@ export default {
     "deleting": "停用中…",
     "deleted": "账户已停用",
     "deleteFailed": "操作失败"
+  },
+  "captcha": {
+    "pending": "请先完成人机验证",
+    "failed": "人机验证未通过，请重试",
+    "busy": "请求过于频繁，请稍后再试",
+    "unavailable": "人机验证暂不可用",
+    "retry": "点此重试",
+    "widgetScript": "人机验证组件加载失败：请检查网络，或关闭广告拦截/代理后刷新页面",
+    "widgetScriptLink": "打开脚本地址自测",
+    "widgetChallenge": "人机验证暂时失败，请点重试",
+    "widgetConfig": "人机验证配置有误，请联系管理员（下方为错误码）",
+    "widgetBlocked": "人机验证组件不可用，请按上方提示处理后重试"
   }
 } as const;

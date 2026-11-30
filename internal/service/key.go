@@ -60,8 +60,8 @@ func (s *Service) CreateKey(ctx context.Context, userID int64, name string, grou
 	if err != nil {
 		return nil, mapRepoErr(err) // key_raw 唯一冲突 → ErrConflict（409）
 	}
-	created.GroupName = g.Name                                 // 写路径行无组边（CreateKey 不做 eager-load）——显式回填组名
-	s.upsertKeyMetaInMemory(created, user, g.ProtocolConverts) // 写后注册纯内存（不可失败）
+	created.GroupName = g.Name                // 写路径行无组边（CreateKey 不做 eager-load）——显式回填组名
+	s.upsertKeyMetaInMemory(created, user, g) // 写后注册纯内存（不可失败）
 	// key 创建是多实例缺口（不进 invalidate）：其余实例鉴权快照需全量
 	// Reload 覆盖（v1 不做增量定向）。
 	s.publish(ctx, notify.Change{Keys: true})
@@ -182,9 +182,9 @@ func (s *Service) UpdateKey(ctx context.Context, userID, keyID int64, name *stri
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	updated.GroupName = g.Name                                 // 写路径行无组边——显式回填组名（改组后回显新组名）
-	s.upsertKeyMetaInMemory(updated, user, g.ProtocolConverts) // 写后注册纯内存（不可失败）
-	s.publish(ctx, notify.Change{Keys: true})                  // 改额度/状态/组 → 全实例 auth 快照全量 Reload
+	updated.GroupName = g.Name                // 写路径行无组边——显式回填组名（改组后回显新组名）
+	s.upsertKeyMetaInMemory(updated, user, g) // 写后注册纯内存（不可失败）
+	s.publish(ctx, notify.Change{Keys: true}) // 改额度/状态/组 → 全实例 auth 快照全量 Reload
 	return updated, nil
 }
 
@@ -220,7 +220,7 @@ func (s *Service) RotateKey(ctx context.Context, userID, keyID int64) (*domain.K
 	updated.GroupName = g.Name // 写路径行无组边——显式回填组名（明文/组名均回显）
 	if s.keys != nil {
 		s.keys.Delete(cur.KeyRaw)
-		s.upsertKeyMetaInMemory(updated, user, g.ProtocolConverts) // 写后注册纯内存（不可失败）
+		s.upsertKeyMetaInMemory(updated, user, g) // 写后注册纯内存（不可失败）
 	}
 	s.publish(ctx, notify.Change{Keys: true}) // 轮换 = 旧明文失效 + 新明文注册 → 全量覆盖
 	s.log.Info("key rotated", logx.Int64("id", keyID), logx.Int64("user_id", userID))
@@ -265,8 +265,9 @@ func (s *Service) ownedKey(ctx context.Context, userID, keyID int64) (*domain.Ke
 
 // upsertKeyMetaInMemory 纯内存增量注册（不可失败）：CreateKey/UpdateKey/
 // RotateKey 的用户门禁字段已写库前预取——调用方保证 s.keys != nil 时 u 非 nil；
-// converts 同上（缺口字段补齐，全量路径 LoadKeys 经 WithGroup 同源）。
-func (s *Service) upsertKeyMetaInMemory(k *domain.Key, u *domain.User, converts []domain.ProtocolConvert) {
+// g 同上（组配置预取与全量路径 LoadKeys 的 WithGroup 同源：ProtocolConverts 与
+// ServiceTierForce.Compile() 都从该组对象派生，写后注册不可失败）。
+func (s *Service) upsertKeyMetaInMemory(k *domain.Key, u *domain.User, g *domain.Group) {
 	if s.keys == nil {
 		return
 	}
@@ -275,7 +276,8 @@ func (s *Service) upsertKeyMetaInMemory(k *domain.Key, u *domain.User, converts 
 		KeyStatus: k.Status, KeyMaxConc: k.MaxConcurrency,
 		HasQuota: k.HasQuota(), Quota: k.Quota, QuotaUsed: k.QuotaUsed,
 		UserStatus: u.Status, UserMaxConc: u.MaxConcurrency,
-		ProtocolConverts: converts,
+		ProtocolConverts: g.ProtocolConverts,
+		ServiceTierForce: g.ServiceTierForce.Compile(),
 	}
 	s.keys.Upsert(k.KeyRaw, meta)
 }

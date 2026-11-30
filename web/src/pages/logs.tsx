@@ -130,10 +130,18 @@ interface FilterState { user: string; key: string; group: string; account: strin
 // 展开态与搜索词同键但值为布尔（原误复用 FilterState，tsc 全项目失败）。
 interface FilterOpenState { user: boolean; key: boolean; group: boolean; account: boolean }
 
+// 直接输入 ID 的规范形：trim 后仅 1..n 合法（0/前导零/负数/含其它字符 → 空）。
+const parseLogFilterId = (term: string): string => {
+  const trimmed = term.trim()
+  return /^[1-9]\d*$/.test(trimmed) ? trimmed : ''
+}
+
 // 搜索型筛选框（base-ui Combobox 受控封装）：value 为字符串 ID（与 filters
 // 直存同构）；label 经 itemToStringLabel 查 id→label 缓存展示——候选刷新后
-// 已选项仍显示名称，不退化 #id。filter 恒真关本地过滤（搜索语义归服务端，
-// 与 ILIKE 模糊一致）；autoComplete="none" 防输入时自动补全干扰。
+// 已选项仍显示名称，未缓存时回退 #id（含直接输入的数字 ID）。filter 恒真关本地
+// 过滤（搜索语义归服务端，与 ILIKE 模糊一致）；autoComplete="none" 防输入时自动
+// 补全干扰。输入框里的裸数字 ID 可直接当选项用：合法 ID 合成一项置顶，回车即生效
+// （不依赖服务端是否返回同名候选）。
 function FilterCombobox({
   id,
   placeholder,
@@ -159,32 +167,70 @@ function FilterCombobox({
   // id → label 缓存（候选刷新后已选项仍能显示名称）
   const labelCache = useRef(new Map<string, string>())
   if (options.length) for (const o of options) labelCache.current.set(String(o.id), o.label)
+  // 输入框文本的本地镜像：合成「直接使用 ID」候选用（服务端搜索词仍走 onInputChange）
+  const [term, setTerm] = useState('')
+  // 直接输入的合法 ID：不在候选里时置顶合成一项（label = 使用 ID {{id}}）
+  const typedId = parseLogFilterId(term)
+  const optionValues = options.map(o => String(o.id))
+  const syntheticId = typedId && !optionValues.includes(typedId) ? typedId : ''
+  // items 与 ComboboxItem.value 必须同源同序（base-ui 内部按 items 解析索引）：
+  // 合成项恒在首位，候选按服务端顺序跟随
+  const itemValues = syntheticId ? [syntheticId, ...optionValues] : optionValues
+  // 关闭（选中/失焦/回车）时 base-ui 会把输入框同步成选中项 label 或清空，
+  // 本地镜像一并复位，避免合成项在下次打开时残留
+  const handleOpenChange = (next: boolean) => {
+    if (!next) setTerm('')
+    onOpenChange(next)
+  }
   return (
     <Combobox
-      // items 必须与 ComboboxItem.value 同源同类型（base-ui 内部按 items 解析索引，
-      // 对象数组 + 字符串 value 会导致选中链路失败）；字符串数组 + 恒真过滤 =
-      // 搜索语义归服务端，本地不过滤。
-      items={options.map(o => String(o.id))}
+      items={itemValues}
       filter={() => true}
       autoComplete="none"
       // 受控 API 是 value/onValueChange（selectedValue/onSelectedValueChange 已被
       // base-ui 1.7 Omit——传错名字会静默退化为非受控，回调永不触发，曾踩坑）
       value={value || null}
-      onValueChange={v => onSelect(v ?? '')}
-      itemToStringLabel={v => labelCache.current.get(v) ?? v}
+      onValueChange={v => {
+        onSelect(v ?? '')
+        // 清除按钮/清空选中：输入框被 base-ui 清空，本地镜像同步清 term
+        if (v == null) setTerm('')
+      }}
+      itemToStringLabel={v => labelCache.current.get(v) ?? `#${v}`}
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={handleOpenChange}
     >
-      <ComboboxInput id={id} placeholder={placeholder} showClear onChange={e => onInputChange(e.target.value)} />
+      <ComboboxInput
+        id={id}
+        placeholder={placeholder}
+        showClear
+        onChange={e => {
+          setTerm(e.target.value)
+          onInputChange(e.target.value)
+        }}
+        onKeyDown={e => {
+          // 回车直用 ID：即使没有任何候选也立即生效（与点选合成项同链路）
+          if (e.key !== 'Enter') return
+          const directId = parseLogFilterId(term)
+          if (!directId) return
+          e.preventDefault()
+          labelCache.current.set(directId, `#${directId}`)
+          onSelect(directId)
+          handleOpenChange(false)
+        }}
+      />
       <ComboboxContent>
         {/* base-ui Empty 的 children 由内部 filteredItems 判定（非空 → children=null
-            空壳 div）——渲染条件必须与之一致：仅 options 真为空时渲染；loading
-            期间 keepPreviousData 保留旧候选（options 非空）→ 不渲染 → 无空壳；
-            options 空时 base-ui filteredItems 同空 → children 正常显示 */}
-        {options.length === 0 && (
+            空壳 div）——渲染条件必须与之一致：合成项也算非空（items 与渲染列表同源）；
+            loading 期间 keepPreviousData 保留旧候选（options 非空）→ 不渲染 → 无空壳 */}
+        {itemValues.length === 0 && (
           <ComboboxEmpty>{loading ? t('logs.filter.searching') : t('logs.filter.noMatch')}</ComboboxEmpty>
         )}
         <ComboboxList>
+          {syntheticId && (
+            <ComboboxItem key={`use-id-${syntheticId}`} value={syntheticId}>
+              <span className="min-w-0 truncate">{t('logs.filter.useId', { id: syntheticId })}</span>
+            </ComboboxItem>
+          )}
           {options.map(o => (
             <ComboboxItem key={o.id} value={String(o.id)}>
               <span className="min-w-0 truncate">{o.label}</span>

@@ -1098,7 +1098,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 注册（signup_enabled 开关检查；注册即登录返回 JWT） */
+        /** 注册（signup_enabled 开关检查；注册即登录返回 JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503） */
         post: operations["PostUserAuthRegister"];
         delete?: never;
         options?: never;
@@ -1115,8 +1115,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 登录（bcrypt 校验 → JWT） */
+        /** 登录（bcrypt 校验 → JWT；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503） */
         post: operations["PostUserAuthLogin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/auth/captcha": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 人机验证公开配置（未登录可达；只暴露公开量——是否可用/provider/sitekey/五面开关，不含 secret） */
+        get: operations["GetUserAuthCaptcha"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1184,7 +1201,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429） */
+        /** 发送注册验证码（signup_enabled  gate 403；已注册静默抑制仍 200；限频 429；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503） */
         post: operations["PostUserAuthRegisterCode"];
         delete?: never;
         options?: never;
@@ -1201,7 +1218,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 忘记密码发码（恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用） */
+        /** 忘记密码发码（**除 CAPTCHA 判定外**恒 200 {sent:true}，反枚举——无论账号是否存在或邮件是否启用；CAPTCHA 的 400/503 不会被反枚举吞掉） */
         post: operations["PostUserAuthForgotPassword"];
         delete?: never;
         options?: never;
@@ -1218,7 +1235,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 重置密码（验证码校验→更新密码；不撤销既有 JWT） */
+        /** 重置密码（验证码校验→更新密码；**改密即撤销既有 JWT**（token_version 递增）；该面启用 CAPTCHA 时 captcha_token 必填——缺失/无效 400，服务不可用 503） */
         post: operations["PostUserAuthResetPassword"];
         delete?: never;
         options?: never;
@@ -3853,10 +3870,14 @@ export interface components {
             password: string;
             /** @description 可选：邮箱验证码（mail.register_verification 开启时必填，否则 400 email verification required） */
             code?: string;
+            /** @description 该面启用 CAPTCHA 时必填 */
+            captcha_token?: string;
         };
         UserAuthLogin: {
             email: string;
             password: string;
+            /** @description 该面启用 CAPTCHA 时必填 */
+            captcha_token?: string;
         };
         UserAuthChangePassword: {
             old_password: string;
@@ -3865,17 +3886,39 @@ export interface components {
         };
         RegisterCodeRequest: {
             email: string;
+            /** @description 该面启用 CAPTCHA 时必填 */
+            captcha_token?: string;
         };
         ForgotPasswordRequest: {
             email: string;
+            /** @description 该面启用 CAPTCHA 时必填 */
+            captcha_token?: string;
         };
         ResetPasswordRequest: {
             email: string;
             code: string;
             new_password: string;
+            /** @description 该面启用 CAPTCHA 时必填 */
+            captcha_token?: string;
         };
         SentResponse: {
             sent: boolean;
+        };
+        CaptchaPages: {
+            register: boolean;
+            register_code: boolean;
+            login: boolean;
+            forgot_password: boolean;
+            reset_password: boolean;
+        };
+        /** @description 未登录页渲染 widget 所需的最小公开契约。**没有 script_url**：脚本地址属于前端 provider 组件自己的常量（前端按 provider 选组件与地址），不是服务端契约。 */
+        CaptchaChallenge: {
+            /** @description AnyPage() && provider 已注册 && 凭据非空 */
+            available: boolean;
+            /** @description 空 = 不可用 */
+            provider: string;
+            sitekey: string;
+            pages: components["schemas"]["CaptchaPages"];
         };
         MailTemplate: {
             /** @enum {string} */
@@ -3958,6 +4001,12 @@ export interface components {
             key: string;
             value: string;
         };
+        /** @description 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。档位键的大小写变体按 JSON 字段名折叠等价接受（如 Priority）；未知键/别名/含空白键 → 400。跨档位唯一、总数 ≤1000；非数组值/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。 */
+        ServiceTierForce: {
+            priority?: string[];
+            ultrafast?: string[];
+            flex?: string[];
+        };
         GroupCreate: {
             name: string;
             /** @description 分组描述（可选）。POST：缺省/null = 空；PUT：缺省/null = 保持原值，显式空串 = 清空 */
@@ -3970,6 +4019,8 @@ export interface components {
             price_multiplier?: number | null;
             /** @description 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向 */
             protocol_convert?: components["schemas"]["GroupProtocolConvert"][];
+            /** @description 分组级强制 service tier 配置。POST：缺省/null 与 {} 同义（无配置）；显式对象 = 落库。PUT：缺省/null = 保持原值，显式 {} = 清空，非空对象 = 全量替换。 */
+            service_tier_force?: components["schemas"]["ServiceTierForce"];
         };
         RuleCreate: {
             name: string;
@@ -4106,6 +4157,7 @@ export interface components {
             PriceMultiplier?: number;
             /** @description 协议转换方向集合（空数组 = off = 不转换；多方向按客户端格式命中） */
             ProtocolConvert?: components["schemas"]["GroupProtocolConvert"][];
+            ServiceTierForce?: components["schemas"]["ServiceTierForce"];
             /** Format: date-time */
             CreatedAt?: string;
             /** Format: date-time */
@@ -4710,12 +4762,12 @@ export interface components {
             PriceCacheCreationMillis?: number | null;
             /**
              * Format: int64
-             * @description 按次调用计数（图片生成 = 张数、search = 1；不入 TotalTokens）；0 = 无按次分量
+             * @description 按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量
              */
             CallCount?: number;
             /**
              * Format: int64
-             * @description 按单元价快照（毫分/单元——search 每次 / 图片每张；per-call 计费不走 /1e6 除法）；null = 无按单元分量
+             * @description 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
              */
             PricePerCallMillis?: number | null;
             /**
@@ -4728,7 +4780,7 @@ export interface components {
              * @description 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
              */
             RawCost?: number;
-            /** @description 请求 service_tier 归一化值（priority/flex/fast/auto）；空 = 未计费路径 */
+            /** @description 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径 */
             BillingTier?: string;
             /** @description 任一分量超 above 阈值命中分段 */
             AboveHit?: boolean;
@@ -4801,12 +4853,12 @@ export interface components {
             PriceCacheCreationMillis?: number | null;
             /**
              * Format: int64
-             * @description 按次调用计数（图片生成 = 张数、search = 1；不入 TotalTokens）；0 = 无按次分量
+             * @description 按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量
              */
             CallCount?: number;
             /**
              * Format: int64
-             * @description 按单元价快照（毫分/单元——search 每次 / 图片每张；per-call 计费不走 /1e6 除法）；null = 无按单元分量
+             * @description 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
              */
             PricePerCallMillis?: number | null;
             /**
@@ -4819,7 +4871,7 @@ export interface components {
              * @description 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
              */
             RawCost?: number;
-            /** @description 请求 service_tier 归一化值（priority/flex/fast/auto）；空 = 未计费路径 */
+            /** @description 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径 */
             BillingTier?: string;
             /** @description 任一分量超 above 阈值命中分段 */
             AboveHit?: boolean;
@@ -4878,7 +4930,7 @@ export interface components {
             ErrorMessage?: string | null;
             /** Format: int64 */
             LatencyMS?: number;
-            /** @description 计费档位（service_tier 归一化：priority/flex/fast/auto）；null = 未计费路径 */
+            /** @description 计费档位（service_tier 归一化：priority/flex/fast/ultrafast/auto）；null = 未计费路径 */
             BillingTier?: string | null;
             /** Format: date-time */
             CreatedAt?: string;
@@ -4913,7 +4965,7 @@ export interface components {
             ErrorMessage?: string | null;
             /** Format: int64 */
             LatencyMS?: number;
-            /** @description 计费档位（service_tier 归一化：priority/flex/fast/auto）；null = 未计费路径 */
+            /** @description 计费档位（service_tier 归一化：priority/flex/fast/ultrafast/auto）；null = 未计费路径 */
             BillingTier?: string | null;
             /** Format: date-time */
             CreatedAt?: string;
@@ -5466,7 +5518,7 @@ export interface components {
             cache_read_tokens: number;
             /**
              * Format: int64
-             * @description 按次调用（图片生成 = 张数、search = 1；usage_logs call_count 离线聚合 sum）
+             * @description 按次调用（图片张数 + 宿主工具调用次数、search = 1；usage_logs call_count 离线聚合 sum）
              */
             call_count: number;
             /**
@@ -5519,7 +5571,7 @@ export interface components {
             tokens: number;
             /**
              * Format: int64
-             * @description 按次调用（图片生成 = 张数、search = 1）
+             * @description 按次调用（图片张数 + 宿主工具调用次数、search = 1）
              */
             call_count: number;
             /**
@@ -8359,6 +8411,27 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserAuthResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserAuthCaptcha: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 挑战描述（available=false 时 provider/sitekey 为空串） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CaptchaChallenge"];
                 };
             };
             default: components["responses"]["Error"];

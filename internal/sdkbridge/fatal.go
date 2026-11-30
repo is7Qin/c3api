@@ -32,3 +32,11 @@ func IsInvalidBody(err error) bool {
 // IsWSIdleTimeout 判定错误是否为 SDK WS 通道的读空闲超时（一次取帧等待里没有任何
 // 可交付帧；Ping/Pong 不续命）。归上游侧超时，不是网关自身预算到期。
 func IsWSIdleTimeout(err error) bool { return errors.Is(err, codexsdk.ErrWSIdleTimeout) }
+
+// IsWSMessageTooLarge 判定错误是否为 SDK 的"请求帧超过上游宣告上限"
+// （发送前拦截，或首 text 前 close 1009）。上游没有给 HTTP 状态，但语义是
+// **请求级确定性 400**：请求过大，换号/重试必然同结果，不能按 network/5xx
+// 冷却账号。穿透 SDK 错误链（errors.Is）。
+func IsWSMessageTooLarge(err error) bool {
+	return err != nil && errors.Is(err, codexsdk.ErrWSMessageTooLarge)
+}

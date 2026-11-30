@@ -51,6 +51,20 @@ func stripServiceTier(body []byte) ([]byte, error) {
 	return sjson.DeleteBytes(body, "service_tier")
 }
 
+// forceServiceTier 覆盖/补写顶层 service_tier（sjson 单字段 splice：键序保真、
+// 顶层重复键只改首个出现）。空 tier = 不注入；非 JSON object 根原样返回（请求
+// 已过 json.Valid/scanKeys 守卫；与 stripServiceTier 不同不返回 error）。
+func forceServiceTier(body []byte, tier string) []byte {
+	if tier == "" || !isJSONObjectRoot(body) {
+		return body
+	}
+	out, err := sjson.SetBytes(body, "service_tier", tier)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // applyMultiplier 价格倍率应用（用户拍板：整单 round-half-up）：
 // (cost×m + 5000)/10000。m==10000（×1 未设置/组默认）恒等短路——默认路径
 // 逐指令等价零 round 偏差（函数可内联）。m==0 → cost 0（免费，不扣费）。

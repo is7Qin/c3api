@@ -604,14 +604,35 @@ var (
 	completedTypeBytes               = []byte("response.completed")
 	failedTypeBytes                  = []byte("response.failed")
 	incompleteTypeBytes              = []byte("response.incomplete")
-	imageGenCallBytes                = []byte("image_generation_call")
-	typeImageGenTool                 = []byte("image_generation_tool")
-	typeImageEdits                   = []byte("image_edits")
-	typeNamespace                    = []byte("namespace")
-	nameImageGen                     = []byte("image_gen")
-	trueBytes                        = []byte("true")
-	falseBytes                       = []byte("false")
-	nullBytes                        = []byte("null")
+	// Responses SSE **事件名**（不是 usage 键、不是 item type）：宿主工具计数的
+	// output_item.done 帧判据（spec 2026-11-29 hosted-tool-call-billing R7.1）。
+	// 与上方 created/completed/failed/incomplete 同族；单列在此，不从 Anthropic
+	// usage 键组里混排（quality M-6：原注释组错位会误导以为它是 usage 键）。
+	outputItemDoneTypeBytes = []byte("response.output_item.done")
+	imageGenCallBytes       = []byte("image_generation_call")
+	// 宿主工具调用计费的 item 类型/字段字面（spec 2026-11-29
+	// hosted-tool-call-billing §1.2）：Responses output[].type 两类 + item 键。
+	webSearchCallBytes  = []byte("web_search_call")
+	fileSearchCallBytes = []byte("file_search_call")
+	itemKeyBytes        = []byte("item")
+	statusKeyBytes      = []byte("status")
+	// 工具 item 的 status 过滤字面（R2.1）：四值不计，其余（含缺失/null）计。
+	// 注意与 failedTypeBytes（"response.failed"）区分——这是 status 值不是事件名。
+	failedStatusBytes     = []byte("failed")
+	cancelledStatusBytes  = []byte("cancelled")
+	canceledStatusBytes   = []byte("canceled")
+	incompleteStatusBytes = []byte("incomplete")
+	// Anthropic hosted 工具（R2.3）：usage.server_tool_use 下两键。
+	serverToolUseKeyBytes     = []byte("server_tool_use")
+	webSearchRequestsKeyBytes = []byte("web_search_requests")
+	webFetchRequestsKeyBytes  = []byte("web_fetch_requests")
+	typeImageGenTool          = []byte("image_generation_tool")
+	typeImageEdits            = []byte("image_edits")
+	typeNamespace             = []byte("namespace")
+	nameImageGen              = []byte("image_gen")
+	trueBytes                 = []byte("true")
+	falseBytes                = []byte("false")
+	nullBytes                 = []byte("null")
 	// handleFormat 单遍提取键（spec 2026-08-16-single-pass-parse-design：scanKeys
 	// 一次提 stream/model/service_tier 三键——值判定与 gjson Type 语义等价）
 	streamKeyBytes      = []byte("stream")

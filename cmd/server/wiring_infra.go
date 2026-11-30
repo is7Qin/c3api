@@ -202,13 +202,23 @@ func newInfra(cfg *config.Config, log *logx.Logger) *infraFace {
 		if err := repos.EnsureAllTablePartitions(startupCtx, now, now.Add(partitionHorizon)); err != nil {
 			fatalDB("table partitions", err)
 		}
-		// 下面两条仍是启动期 bootstrap（spec §3「本批不做」把它们收敛进迁移）：
-		// price_variants 的 effect CHECK 与 codex-search 按次价种子。
+		// 下面三条仍是启动期 bootstrap（spec §3「本批不做」把它们收敛进迁移）：
+		// price_variants 的 effect CHECK、codex-search 按次价种子、宿主工具按次价
+		// 种子（spec 2026-11-29 hosted-tool-call-billing R3.2/R8）。
 		if err := repos.EnsurePriceVariantsEffectCheck(startupCtx); err != nil {
 			fatalDB("price_variants effect check bootstrap", err)
 		}
 		if err := repos.EnsureCodexSearchSeed(startupCtx); err != nil {
 			fatalDB("codex-search price seed bootstrap", err)
+		}
+		// 工具种子：DDL 失败 fatal；读回异常只 WARN（固定文案 + 键名，绝不打印
+		// 价格值）——保留键被非 manual 行占用、或 manual 行 mode≠call/价格 NULL。
+		warnings, err := repos.EnsureToolCallPriceSeeds(startupCtx)
+		if err != nil {
+			fatalDB("tool call price seed bootstrap", err)
+		}
+		for _, warning := range warnings {
+			log.Warn("tool call price seed anomaly", logx.String("detail", warning))
 		}
 	}
 	// NOTIFY 发布器（多实例广播，设计文档 §2）。实例 ID = hostname-pid-

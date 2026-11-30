@@ -28,6 +28,9 @@ type Snapshot struct {
 	store SettingsLoader
 	log   *logx.Logger
 	ptr   atomic.Pointer[map[string]*domain.Setting]
+	// captcha 解析后的 captcha 配置（Reload 期解析一次：读路径零 JSON）。
+	// nil = 从未成功解析（未 Load / 首次解析失败）⇒ 上层 fail-closed 503。
+	captcha atomic.Pointer[domain.CaptchaConfig]
 }
 
 // New 构造快照（不加载；调用方 Load 首载，失败 Warn 语义由调用方保持）。
@@ -53,8 +56,38 @@ func (s *Snapshot) Reload(ctx context.Context) error {
 	for _, st := range rows {
 		m[st.Key] = st
 	}
+	// captcha 从**新 map m** 解析，不能用 s.Value(key)：那读的是上一代 ptr，
+	// 写在 s.ptr.Store(&m) 之前 ⇒ "保存要两次才生效"（AC-13 专抓这一条）。
+	// 解析失败 ⇒ **显式清成 nil**（上层 fail-closed 503）。刻意不"保留上次好值"：
+	// 上次好值是全关、而 DB 行现在写着 login:true 时，保留旧值就是静默零防护
+	//（fail-open），比 503 危险得多。写面有强校验，残破只可能来自手改 DB。
+	// s.log 可能是 nil（settingssnap.New(store, nil)）：logx.Logger.Error 对 nil
+	// 接收者直接返回，故这里不需要判空。
+	if cfg, err := domain.ParseCaptchaConfig(captchaValue(m)); err != nil {
+		s.log.Error("captcha setting invalid", logx.Error(err))
+		s.captcha.Store(nil)
+	} else {
+		s.captcha.Store(cfg)
+	}
 	s.ptr.Store(&m)
 	return nil
+}
+
+// captchaValue 从设置 map 取 captcha 原始值（缺失/nil 行 ⇒ 空串 ⇒ 全关态）。
+func captchaValue(m map[string]*domain.Setting) string {
+	if st, ok := m[domain.CaptchaSetting]; ok && st != nil {
+		return st.Value
+	}
+	return ""
+}
+
+// Captcha 解析好的 captcha 配置指针（Reload 期解析一次，读路径零分配）。
+// nil 接收者安全（字面量/未初始化快照）；返回 nil 表示"从未成功解析"。
+func (s *Snapshot) Captcha() *domain.CaptchaConfig {
+	if s == nil {
+		return nil
+	}
+	return s.captcha.Load()
 }
 
 // Value 快照查值：缺失（含快照未初始化）返回空串。nil 接收者安全

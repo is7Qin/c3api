@@ -170,9 +170,9 @@ func TestSendRegisterCodeRateLimit429(t *testing.T) {
 	})
 	ctx := context.Background()
 	// first send should succeed (stub will accept)
-	require.NoError(t, svc.SendRegisterCode(ctx, "a@example.com"))
+	require.NoError(t, svc.SendRegisterCode(ctx, "a@example.com", ""))
 	// immediate second send within 60s → 429
-	err := svc.SendRegisterCode(ctx, "a@example.com")
+	err := svc.SendRegisterCode(ctx, "a@example.com", "")
 	require.ErrorIs(t, err, ErrTooManyRequests)
 }
 
@@ -190,7 +190,7 @@ func TestSendRegisterCodeDuplicateSuppress(t *testing.T) {
 	_, err := fs.CreateUser(ctx, &domain.User{Email: "exist@example.com", PasswordHash: "h", Role: domain.RoleUser, Status: domain.UserStatusActive})
 	require.NoError(t, err)
 	// should suppress → nil, no code row created
-	err = svc.SendRegisterCode(ctx, "exist@example.com")
+	err = svc.SendRegisterCode(ctx, "exist@example.com", "")
 	require.NoError(t, err, "duplicate should be silent suppress")
 	got, err := fs.GetEmailCode(ctx, "exist@example.com", string(domain.EmailCodeRegister))
 	require.NoError(t, err)
@@ -210,7 +210,7 @@ func TestSendRegisterCodeSignupDisabled403(t *testing.T) {
 		"signup_enabled": "false", "mail.enabled": "true", "mail.register_verification": "true",
 		"mail.smtp_host": "127.0.0.1", "mail.smtp_port": "587", "mail.from_address": "noreply@example.com", "mail.tls": "none",
 	})
-	err := svc.SendRegisterCode(context.Background(), "x@example.com")
+	err := svc.SendRegisterCode(context.Background(), "x@example.com", "")
 	require.ErrorIs(t, err, ErrSignupDisabled)
 }
 
@@ -221,7 +221,7 @@ func TestSendRegisterCodeVerifOffSentinel(t *testing.T) {
 		"signup_enabled": "true", "mail.enabled": "true", "mail.register_verification": "false",
 		"mail.smtp_host": "127.0.0.1", "mail.smtp_port": "587", "mail.from_address": "noreply@example.com", "mail.tls": "none",
 	})
-	err := svc.SendRegisterCode(context.Background(), "x@example.com")
+	err := svc.SendRegisterCode(context.Background(), "x@example.com", "")
 	require.ErrorIs(t, err, ErrInvalidInput)
 	require.Contains(t, err.Error(), EmailVerificationRequired)
 }
@@ -233,7 +233,7 @@ func TestRegisterWithCodeVerifOnMissingCode(t *testing.T) {
 		"signup_enabled": "true", "mail.enabled": "true", "mail.register_verification": "true",
 		"mail.smtp_host": "127.0.0.1", "mail.smtp_port": "587", "mail.from_address": "noreply@example.com", "mail.tls": "none",
 	})
-	_, err := svc.RegisterUserWithCode(context.Background(), "n@example.com", "pass1234", "")
+	_, err := svc.RegisterUserWithCode(context.Background(), "n@example.com", "pass1234", "", "")
 	require.ErrorIs(t, err, ErrInvalidInput)
 	require.Contains(t, err.Error(), EmailVerificationRequired)
 }
@@ -251,7 +251,7 @@ func TestRegisterWithCodeVerifOnValid(t *testing.T) {
 	sha := hashForTest(code)
 	_, err := fs.UpsertEmailCode(ctx, email, string(domain.EmailCodeRegister), sha, time.Now().Add(10*time.Minute))
 	require.NoError(t, err)
-	u, err := svc.RegisterUserWithCode(ctx, email, "pass1234", code)
+	u, err := svc.RegisterUserWithCode(ctx, email, "pass1234", code, "")
 	require.NoError(t, err)
 	require.Equal(t, email, u.Email)
 	// code consumed
@@ -272,7 +272,7 @@ func TestRegisterWithCodeWrongExpiredAttempts(t *testing.T) {
 		email := "wrong@example.com"
 		_, err := fs.UpsertEmailCode(ctx, email, string(domain.EmailCodeRegister), hashForTest("111111"), time.Now().Add(10*time.Minute))
 		require.NoError(t, err)
-		_, err = svc.RegisterUserWithCode(ctx, email, "pass1234", "222222")
+		_, err = svc.RegisterUserWithCode(ctx, email, "pass1234", "222222", "")
 		require.ErrorIs(t, err, ErrInvalidInput)
 		require.Contains(t, err.Error(), "code mismatch")
 		got, _ := fs.GetEmailCode(ctx, email, string(domain.EmailCodeRegister))
@@ -282,7 +282,7 @@ func TestRegisterWithCodeWrongExpiredAttempts(t *testing.T) {
 		email := "expired@example.com"
 		_, err := fs.UpsertEmailCode(ctx, email, string(domain.EmailCodeRegister), hashForTest("333333"), time.Now().Add(-1*time.Minute))
 		require.NoError(t, err)
-		_, err = svc.RegisterUserWithCode(ctx, email, "pass1234", "333333")
+		_, err = svc.RegisterUserWithCode(ctx, email, "pass1234", "333333", "")
 		require.ErrorIs(t, err, ErrInvalidInput)
 		require.Contains(t, err.Error(), "code expired")
 		// expired row deleted
@@ -295,13 +295,13 @@ func TestRegisterWithCodeWrongExpiredAttempts(t *testing.T) {
 		require.NoError(t, err)
 		// 5 wrong attempts
 		for range 5 {
-			_, err = svc.RegisterUserWithCode(ctx, email, "pass1234", "000000")
+			_, err = svc.RegisterUserWithCode(ctx, email, "pass1234", "000000", "")
 			require.Error(t, err)
 		}
 		got, _ := fs.GetEmailCode(ctx, email, string(domain.EmailCodeRegister))
 		require.NotNil(t, got)
 		require.GreaterOrEqual(t, got.Attempts, 5)
-		_, err = svc.RegisterUserWithCode(ctx, email, "pass1234", "999999")
+		_, err = svc.RegisterUserWithCode(ctx, email, "pass1234", "999999", "")
 		require.ErrorIs(t, err, ErrInvalidInput)
 		require.Contains(t, err.Error(), "too many attempts")
 	})
@@ -314,11 +314,11 @@ func TestRegisterVerifOffPassthrough(t *testing.T) {
 		"signup_enabled": "true", "mail.enabled": "false", "mail.register_verification": "false",
 	})
 	ctx := context.Background()
-	u, err := svc.RegisterUserWithCode(ctx, "off@example.com", "pass1234", "")
+	u, err := svc.RegisterUserWithCode(ctx, "off@example.com", "pass1234", "", "")
 	require.NoError(t, err)
 	require.Equal(t, "off@example.com", u.Email)
 	// also with code field should be ignored
-	u2, err := svc.RegisterUserWithCode(ctx, "off2@example.com", "pass1234", "anycode")
+	u2, err := svc.RegisterUserWithCode(ctx, "off2@example.com", "pass1234", "anycode", "")
 	require.NoError(t, err)
 	require.Equal(t, "off2@example.com", u2.Email)
 }
@@ -335,14 +335,14 @@ func TestFirstVerifiedBootstrap(t *testing.T) {
 	code1 := "100001"
 	_, err := fs.UpsertEmailCode(ctx, "first@example.com", string(domain.EmailCodeRegister), hashForTest(code1), time.Now().Add(10*time.Minute))
 	require.NoError(t, err)
-	u1, err := svc.RegisterUserWithCode(ctx, "first@example.com", "pass1234", code1)
+	u1, err := svc.RegisterUserWithCode(ctx, "first@example.com", "pass1234", code1, "")
 	require.NoError(t, err)
 	require.Equal(t, domain.RolePlatformAdmin, u1.Role, "first verified is admin")
 	// second verified → user
 	code2 := "100002"
 	_, err = fs.UpsertEmailCode(ctx, "second@example.com", string(domain.EmailCodeRegister), hashForTest(code2), time.Now().Add(10*time.Minute))
 	require.NoError(t, err)
-	u2, err := svc.RegisterUserWithCode(ctx, "second@example.com", "pass1234", code2)
+	u2, err := svc.RegisterUserWithCode(ctx, "second@example.com", "pass1234", code2, "")
 	require.NoError(t, err)
 	require.Equal(t, domain.RoleUser, u2.Role)
 }
@@ -357,8 +357,8 @@ func TestForgotPasswordByteIdenticalService(t *testing.T) {
 	_, err := fs.CreateUser(ctx, &domain.User{Email: "exist2@example.com", PasswordHash: "h", Role: domain.RoleUser, Status: domain.UserStatusActive})
 	require.NoError(t, err)
 	// both should return nil (handler always 200) and be indistinguishable
-	err1 := svc.SendForgotPasswordCode(ctx, "exist2@example.com")
-	err2 := svc.SendForgotPasswordCode(ctx, "nope2@example.com")
+	err1 := svc.SendForgotPasswordCode(ctx, "exist2@example.com", "")
+	err2 := svc.SendForgotPasswordCode(ctx, "nope2@example.com", "")
 	require.NoError(t, err1)
 	require.NoError(t, err2)
 	// existing should have code row (if mail enabled and not rate-limited), nonexistent should not
@@ -382,7 +382,7 @@ func TestResetPasswordSuccess(t *testing.T) {
 	code := "654321"
 	_, err = fs.UpsertEmailCode(ctx, email, string(domain.EmailCodeReset), hashForTest(code), time.Now().Add(10*time.Minute))
 	require.NoError(t, err)
-	require.NoError(t, svc.ResetPassword(ctx, email, code, "newpass123"))
+	require.NoError(t, svc.ResetPassword(ctx, email, code, "newpass123", ""))
 	// code consumed
 	got, _ := fs.GetEmailCode(ctx, email, string(domain.EmailCodeReset))
 	require.Nil(t, got)
@@ -408,7 +408,7 @@ func TestRegisterWithCode_VerifOn_PasswordTooLong_DoesNotConsumeCode(t *testing.
 	_, err := fs.UpsertEmailCode(ctx, email, string(domain.EmailCodeRegister), sha, time.Now().Add(10*time.Minute))
 	require.NoError(t, err)
 	longPw := strings.Repeat("a", 73)
-	_, err = svc.RegisterUserWithCode(ctx, email, longPw, code)
+	_, err = svc.RegisterUserWithCode(ctx, email, longPw, code, "")
 	require.ErrorIs(t, err, ErrInvalidInput)
 	// code row still unconsumed and attempts unchanged (0)
 	got, err := fs.GetEmailCode(ctx, email, string(domain.EmailCodeRegister))
@@ -417,7 +417,7 @@ func TestRegisterWithCode_VerifOn_PasswordTooLong_DoesNotConsumeCode(t *testing.
 	require.Equal(t, 0, got.Attempts, "attempts must remain unchanged")
 	require.Equal(t, sha, got.CodeSHA256)
 	// empty password also should not consume
-	_, err = svc.RegisterUserWithCode(ctx, email, "", code)
+	_, err = svc.RegisterUserWithCode(ctx, email, "", code, "")
 	require.ErrorIs(t, err, ErrInvalidInput)
 	got2, err := fs.GetEmailCode(ctx, email, string(domain.EmailCodeRegister))
 	require.NoError(t, err)
@@ -460,7 +460,7 @@ func TestSendRegisterCode_EmailTooLong_Rejected(t *testing.T) {
 	longLocal := strings.Repeat("a", 250)
 	longEmail := longLocal + "@example.com" // >254
 	require.Greater(t, len(longEmail), 254)
-	err := svc.SendRegisterCode(ctx, longEmail)
+	err := svc.SendRegisterCode(ctx, longEmail, "")
 	require.ErrorIs(t, err, ErrInvalidInput)
 	got, err := fs.GetEmailCode(ctx, longEmail, string(domain.EmailCodeRegister))
 	require.NoError(t, err)

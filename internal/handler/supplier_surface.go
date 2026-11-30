@@ -153,14 +153,15 @@ func (s supplierSurface) PostSupplierAccountsIdTest(w http.ResponseWriter, r *ht
 }
 
 // GetSupplierGroups GET /api/user/supplier/groups（只读候选列表；组写面不登记）。
+// 复用管理面列表实现，但隐藏仅管理面的 service_tier_force 字段。
 func (s supplierSurface) GetSupplierGroups(w http.ResponseWriter, r *http.Request, params supplier.GetSupplierGroupsParams) {
-	s.api.GetGroups(w, r, GetGroupsParams{
+	s.api.getGroups(w, r, GetGroupsParams{
 		Limit:  params.Limit,
 		Offset: params.Offset,
 		Name:   params.Name,
 		Sort:   params.Sort,
 		Order:  (*GetGroupsParamsOrder)(params.Order),
-	})
+	}, true)
 }
 
 // GetSupplierTemplates GET /api/user/supplier/templates（只读；模板写面不登记）。

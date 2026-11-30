@@ -22,10 +22,11 @@ const (
 	// 这里；2xx 允许读取到 +1 字节以发现溢出（见 internal/probe 的 capTransport
 	// 与 codex 扫描器）。文本/SSE/search 使用本上限。
 	ProbeMaxBodyBytes = 2 << 20
-	// ProbeMaxImageResponseBytes images 生图响应体上限（8 MiB）。请求固定
-	// response_format=b64_json，4 MiB 图片 base64 后约 5.33 MiB；2 MiB 会把正常
-	// 生图结果误判为 response exceeds 2 MiB。8 MiB 覆盖单张 4 MiB 图片 + JSON
-	// 包装，同时仍为并发探测保留硬上限。
+	// ProbeMaxImageResponseBytes images 生图响应体上限（8 MiB）。dall-e-* 请求
+	// response_format=b64_json；gpt-image-* 等模型默认返回 b64_json（不支持该
+	// 参数）。4 MiB 图片 base64 后约 5.33 MiB；2 MiB 会把正常生图结果误判为
+	// response exceeds 2 MiB。8 MiB 覆盖单张 4 MiB 图片 + JSON 包装，同时仍为
+	// 并发探测保留硬上限。
 	ProbeMaxImageResponseBytes = 8 << 20
 	// ProbeTimeout 单次探测总期限（常量，不开配置键）。只由 service 在探测入口
 	// 创建，prober 不再自行包一层。32000 输出 token 的推理模型可能远超 30s；

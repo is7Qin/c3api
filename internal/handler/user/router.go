@@ -51,6 +51,10 @@ func Mount(api *UserAPI, iss *auth.Issuer, p auth.SnapshotProvider) http.Handler
 		"/api/user/auth/register-code":   true,
 		"/api/user/auth/forgot-password": true,
 		"/api/user/auth/reset-password":  true,
+		// 人机验证公开配置（K1：未登录页要渲染 widget）：消费者恰恰是未登录页，
+		// 带鉴权门 ⇒ 查询永不发出 ⇒ 开了 captcha 的部署全员 400。只回公开量
+		//（sitekey/pages），secret 永不出现在响应里。
+		"/api/user/auth/captcha": true,
 	}
 	r := chi.NewRouter()
 	r.Use(func(next http.Handler) http.Handler {
