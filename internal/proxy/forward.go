@@ -296,7 +296,7 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 	if model == "" {
 		return
 	}
-	rp, ok := p.bill.Resolver.ResolvePrices(model, l.InputTokens, l.BillingTier, time.Now())
+	rp, ok := p.bill.Resolver.ResolvePricesForGroup(l.GroupID, model, l.InputTokens, l.BillingTier, time.Now())
 	if !ok {
 		p.log.Warn("billing price lookup failed", logx.String("model", model))
 		l.BillingTier = "no_price"
@@ -327,9 +327,9 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 	var toolComp int64
 	var webP, fileP, fetchP *int64
 	if l.ToolCalls.Total() > 0 {
-		webP, _ = p.toolCallPrice(domain.ToolPriceKeyWebSearch)
-		fileP, _ = p.toolCallPrice(domain.ToolPriceKeyFileSearch)
-		fetchP, _ = p.toolCallPrice(domain.ToolPriceKeyWebFetch)
+		webP, _ = p.toolCallPrice(l.GroupID, domain.ToolPriceKeyWebSearch)
+		fileP, _ = p.toolCallPrice(l.GroupID, domain.ToolPriceKeyFileSearch)
+		fetchP, _ = p.toolCallPrice(l.GroupID, domain.ToolPriceKeyWebFetch)
 		toolComp = costOf(webP, l.ToolCalls.WebSearch) +
 			costOf(fileP, l.ToolCalls.FileSearch) +
 			costOf(fetchP, l.ToolCalls.WebFetch)
@@ -375,8 +375,11 @@ func clampToolCounts(t domain.ToolCallCounts) domain.ToolCallCounts {
 // toolCallPrice 解析一个宿主工具价键的按次价（R3.1）：行缺失 / PricePerCall
 // nil / **Mode != call** → (nil,false) ⇒ 该分量 0、快照 NULL。无运行时兜底
 // （与 codex-search 的内联兜底刻意不同：工具价的唯一事实源是价表 manual 种子）。
-func (p *Proxy) toolCallPrice(key string) (*int64, bool) {
-	rp, ok := p.bill.Resolver.ResolvePrices(key, 0, "", time.Now())
+//
+// groupID 与模型价同源（l.GroupID）：组可对工具价键配覆盖（spec §4.4.7），按次
+// 判据（mode=call）在覆盖合成结果上继续成立。
+func (p *Proxy) toolCallPrice(groupID int64, key string) (*int64, bool) {
+	rp, ok := p.bill.Resolver.ResolvePricesForGroup(groupID, key, 0, "", time.Now())
 	if !ok || rp.Mode != domain.PriceModeCall || rp.PricePerCall == nil {
 		return nil, false
 	}
@@ -434,7 +437,7 @@ func (p *Proxy) applyImageBilling(l *domain.UsageLog) {
 	if model == "" {
 		return
 	}
-	rp, ok := p.bill.Resolver.ResolvePrices(model, l.InputTokens, l.BillingTier, time.Now())
+	rp, ok := p.bill.Resolver.ResolvePricesForGroup(l.GroupID, model, l.InputTokens, l.BillingTier, time.Now())
 	if !ok || (rp.ImgInTokPerM == nil && rp.ImgOutTokPerM == nil && rp.PricePerImage == nil) {
 		p.log.Warn("billing image price lookup failed", logx.String("model", model))
 		l.BillingTier = "no_price"
@@ -459,7 +462,7 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 		return
 	}
 	model := domain.CodexSearchModel
-	rp, ok := p.bill.Resolver.ResolvePrices(model, 0, "", time.Now())
+	rp, ok := p.bill.Resolver.ResolvePricesForGroup(l.GroupID, model, 0, "", time.Now())
 	if !ok || rp.PricePerCall == nil {
 		// codex-search 查无价 → 默认按次价兜底（$0.01/次，契约同旧快照兜底）
 		v := domain.DefaultCodexSearchPricePerCall

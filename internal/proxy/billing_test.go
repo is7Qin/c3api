@@ -69,20 +69,23 @@ func strPtr(s string) *string { return new(s) }
 func proxyPricing() *domain.PriceEntry { return proxyPricingEntry() }
 
 // fakePriceLookup 内存价格快照（proxy 计费测试用）。failFrom > 0 = 第 N 次
-// ResolvePrices 调用起恒失败（模拟预检后快照被删竞态）。entries/variants 为
-// 统一 PriceEntry 快照，经 domain.ResolveEntryPrices 委托（与 service 同核）。
+// ResolvePricesForGroup 调用起恒失败（模拟预检后快照被删竞态）。entries/variants
+// 为统一 PriceEntry 快照，经 domain.ResolveEntryPrices 委托（与 service 同核）。
+// groupIDs 记录每次调用收到的 groupID（预检/计费 groupID 传递断言面）。
 type fakePriceLookup struct {
 	mu       sync.Mutex
 	entries  map[string]*domain.PriceEntry
 	variants map[string][]*domain.PriceVariant
 	call     int
 	failFrom int
+	groupIDs []int64
 }
 
-func (f *fakePriceLookup) ResolvePrices(model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
+func (f *fakePriceLookup) ResolvePricesForGroup(groupID int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.call++
+	f.groupIDs = append(f.groupIDs, groupID)
 	if f.failFrom > 0 && f.call >= f.failFrom {
 		return domain.ResolvedPrices{}, false
 	}

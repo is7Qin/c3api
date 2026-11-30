@@ -14,9 +14,14 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-// PriceResolver 统一价格解析（零 DB 快照读，首中即停变体解析）。
+// PriceResolver 统一价格解析（零 DB 快照读，首中即停变体解析 + 分组级价格覆盖）。
+//
+// 售价面唯一入口：**只**暴露 ResolvePricesForGroup（spec group-price-override §6）。
+// 成本面（编译道 ResolvedPricesByModel / routing_frontier 的 Service.ResolvePrices）
+// 不经本接口——售价/成本混用在这一层结构性隔离：组覆盖只影响售价面。groupID 由
+// 计费行/预检作用域携带，预检与计费同源同参。
 type PriceResolver interface {
-	ResolvePrices(model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool)
+	ResolvePricesForGroup(groupID int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool)
 }
 
 // BillingHooks 计费钩子（proxy.New 参数；nil = 计费全关：不查价、不记

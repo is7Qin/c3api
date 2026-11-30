@@ -148,7 +148,7 @@ type fakeFunctionPriceLookup struct {
 	variants map[string][]*domain.PriceVariant
 }
 
-func (f *fakeFunctionPriceLookup) ResolvePrices(model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
+func (f *fakeFunctionPriceLookup) ResolvePricesForGroup(_ int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if e, ok := f.entries[model]; ok {

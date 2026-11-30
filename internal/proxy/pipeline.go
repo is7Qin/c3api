@@ -352,7 +352,7 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 // return）；未命中返回 false。记录/释放/写出时机与现状逐字一致。
 func (p *Proxy) failoverPrecheckPrice(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, st attemptState, sink pipelineSink) bool {
 	priceModel := sel.PriceModel(reqModel)
-	if err := p.precheckPrice(format, priceModel); err != nil {
+	if err := p.precheckPrice(format, groupID, priceModel); err != nil {
 		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, mapped, format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errNoPrice.msg)
 		sel.HandleOrDetached().Release()
 		sink.writePrecheckRejected(w, st)

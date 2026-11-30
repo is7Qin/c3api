@@ -231,7 +231,7 @@ func TestApplyBillingSnapshotAllocs(t *testing.T) {
 // fixedToolPrices 固定价快照解析器（零分配 map 读）。
 type fixedToolPrices map[string]domain.ResolvedPrices
 
-func (f fixedToolPrices) ResolvePrices(model string, _ int64, _ string, _ time.Time) (domain.ResolvedPrices, bool) {
+func (f fixedToolPrices) ResolvePricesForGroup(_ int64, model string, _ int64, _ string, _ time.Time) (domain.ResolvedPrices, bool) {
 	rp, ok := f[model]
 	return rp, ok
 }
