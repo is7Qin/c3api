@@ -36,6 +36,9 @@ export type AccountApi = Pick<
   | 'updateAccountsBatch'
   | 'getAccountExt'
   | 'putAccountExt'
+  // 账号级探测条件投影（spec probe-conditions §4.2）：账号详情弹窗的 probe.* 徽标。
+  // 供应商面无该端点（spec §11 U7）⇒ 只在管理面作用域调用（页面按 kind 判定）。
+  | 'getAccountConditions'
   | 'getAccountGroups'
   | 'recoverAccount'
   | 'testAccount'

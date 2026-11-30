@@ -6,7 +6,7 @@
 //
 // 为什么单独成模块：格子的颜色判定是本页唯一有语义的地方，也是唯一值得被测试
 // 钉住的地方。放进组件里就只能测组件，而这里要钉的是「哪种 fail 亮红灯」这条
-// 口径——它与后端 domain.Judge 的计数规则必须一致，否则前端会自己发明第二套阈值。
+// 口径——它与后端 domain.Observe 的计数规则必须一致，否则前端会自己发明第二套阈值。
 //
 // 三条口径（来自 spec §2.2c / §6）：
 //
@@ -120,4 +120,232 @@ export function groupStatesByAccount(states: readonly ProbeRuleState[]): Map<num
     bucket.sort((a, b) => a.rule_id - b.rule_id)
   }
   return out
+}
+
+// ============================================================================
+// 选择器三维 / 观测事实 / 条件投影的**纯投影**（spec probe-conditions §4.2–§4.3）
+// ============================================================================
+//
+// 这一节的口径都来自契约，前端只做**形状投影**，不做第二套判据：
+//
+//   ① 选择器三维（groups/templates/accounts）：维度内 OR、维度间 AND、三维皆空 =
+//      「该 owner 名下全部账号」。空维度在 wire 上是**省略键**（不是 null）——
+//      `{"groups":null}` 会被 DB 的 shape CHECK 判 false，落库是 500 而不是 400。
+//   ② `unmatched` = 「该 id 在本维度内命中 0 个账号」（与三维合取结果无关）。它是
+//      选择器**真的探不到**的引用，UI 必须显眼——fail-closed 语义下这些引用不会
+//      退化成「全部账号」（spec §5.1/U2），静默不显示等于把「规则实际少探了」藏起来。
+//   ③ 事实列（availability/assertion/latency/status_code/error_class/preview_truncated/
+//      probed_at）是条件投影的**唯一输入**；`outcome`/`reason`/`degraded` 是写入期
+//      兼容镜像，仍然读它们（判据不变），但不在这里派生第三份结论。
+
+export type ProbeTargets = components['schemas']['ProbeTargets']
+export type ProbeTargetSummary = components['schemas']['ProbeTargetSummary']
+export type ProbeRuleFormat = components['schemas']['ProbeRuleFormat']
+export type ProbeRuleKind = components['schemas']['ProbeRuleKind']
+export type ProbeConditionStatus = components['schemas']['ProbeConditionStatus']
+export type AccountCondition = components['schemas']['AccountCondition']
+
+/** 三维键序 = 契约 `ProbeTargets` 的键序（渲染/拼装共用，避免各处自排）。 */
+export const TARGET_DIMENSIONS = ['groups', 'templates', 'accounts'] as const
+export type TargetDimension = (typeof TARGET_DIMENSIONS)[number]
+
+/**
+ * 规则面允许的四种**文本**格式。
+ *
+ * `openai-images` / `openai-search` 刻意不在表里：它们不进规则面（spec §2 非目标、
+ * §11 U7）。这不是「还没加」——图片/搜索目标没有可断言的 output_preview 语义。
+ */
+export const PROBE_RULE_FORMATS = [
+  'openai-chat',
+  'openai-responses',
+  'openai-responses-ws',
+  'anthropic',
+] as const
+
+/** 断言形态（kind）三值：answer / reachability / latency。 */
+export const PROBE_RULE_KINDS = ['answer', 'reachability', 'latency'] as const
+
+/** 三维 → i18n key（`t()` 的 key 是字面量联合，不能拼接）。 */
+export const TARGET_DIMENSION_LABEL_KEY = {
+  groups: 'probeRules.targets.groups',
+  templates: 'probeRules.targets.templates',
+  accounts: 'probeRules.targets.accounts',
+} as const
+
+/** 三态 → i18n key（`true`/`false`/`unknown`；`false` 是确定性否证，`unknown` 是没测出来）。 */
+export const CONDITION_STATUS_LABEL_KEY = {
+  true: 'probeConditions.status.true',
+  false: 'probeConditions.status.false',
+  unknown: 'probeConditions.status.unknown',
+} as const
+
+/** condition type → i18n key（词表唯一来源是 domain.ProbeConditionType*）。 */
+export const CONDITION_TYPE_LABEL_KEY = {
+  'probe.availability': 'probeConditions.type.availability',
+  'probe.assertion': 'probeConditions.type.assertion',
+} as const
+
+/** attached-age 单位 → i18n key（`t(key, { count })`）。 */
+export const RELATIVE_AGE_LABEL_KEY = {
+  now: 'common.relative.now',
+  minutes: 'common.relative.minutes',
+  hours: 'common.relative.hours',
+  days: 'common.relative.days',
+} as const
+
+/** 派生 label 里表示「降智」的那一条（`probe.quality=degraded`；阈值只在后端）。 */
+export const PROBE_LABEL_QUALITY = 'probe.quality'
+export const PROBE_LABEL_DEGRADED = 'degraded'
+
+/** id 规范化：只留正整数、去重、升序（与后端 `domain.CanonicalTargets` 同形）。 */
+function canonicalIDs(ids: readonly number[]): number[] {
+  const seen = new Set<number>()
+  for (const id of ids) {
+    if (!Number.isInteger(id) || id <= 0) continue
+    seen.add(id)
+  }
+  return [...seen].sort((a, b) => a - b)
+}
+
+/**
+ * normalizeTargets 把可能缺维度的选择器展开成三维数组（缺省/null → 空数组）。
+ *
+ * 只做形状归一：不解析、不校验引用存活（存活是后端 `unmatched` 的事，前端拿不到
+ * 「他人的/已软删的」分组，自行推断就是第二份真相）。
+ */
+export function normalizeTargets(targets?: ProbeTargets | null): Record<TargetDimension, number[]> {
+  const out: Record<TargetDimension, number[]> = { groups: [], templates: [], accounts: [] }
+  if (!targets) return out
+  for (const dim of TARGET_DIMENSIONS) {
+    const raw = targets[dim]
+    if (Array.isArray(raw)) out[dim] = canonicalIDs(raw)
+  }
+  return out
+}
+
+/**
+ * targetsToBody 生成写面的 `targets`：**空维度省略键**，非空维度去重升序。
+ *
+ * 规范形是契约硬要求（spec §5.1）：`{"groups":null}` 会被 DB 的
+ * `probe_rules_targets_shape_chk` 判 false ⇒ 500。空的表达只有「键缺席」一种。
+ */
+export function targetsToBody(targets?: ProbeTargets | null): ProbeTargets {
+  const norm = normalizeTargets(targets)
+  const body: ProbeTargets = {}
+  for (const dim of TARGET_DIMENSIONS) {
+    if (norm[dim].length > 0) body[dim] = norm[dim]
+  }
+  return body
+}
+
+/**
+ * targetsAreEmpty = 三维皆空 = 「该 owner 名下全部账号」。
+ *
+ * 这个语义必须由 UI **显式说明**：空选择器探的是全部账号，不是「什么都不探」。
+ * 反过来，`targets_corrupt` 的行也返回 `targets: {}`，所以「空」必须先判
+ * `targets_corrupt`，否则脏值会显示成「全部账号」（fail-open 的展示版）。
+ */
+export function targetsAreEmpty(targets?: ProbeTargets | null): boolean {
+  const norm = normalizeTargets(targets)
+  return TARGET_DIMENSIONS.every((dim) => norm[dim].length === 0)
+}
+
+/** 某维度里**命中 ≥1 个账号**的引用 id（读面摘要；缺失按空处理）。 */
+export function matchedRefs(
+  summary: ProbeTargetSummary | null | undefined,
+  dim: TargetDimension,
+): number[] {
+  const list = summary?.[dim]
+  return Array.isArray(list) ? list : []
+}
+
+/** 某维度里**命中 0 个账号**的引用 id（读面摘要；缺失按空处理）。 */
+export function unmatchedRefs(
+  summary: ProbeTargetSummary | null | undefined,
+  dim: TargetDimension,
+): number[] {
+  const list = summary?.unmatched?.[dim]
+  return Array.isArray(list) ? list : []
+}
+
+/** 三维 unmatched 的合计条数（列表行「是否有警示」的判据）。 */
+export function unmatchedTotal(summary: ProbeTargetSummary | null | undefined): number {
+  let n = 0
+  for (const dim of TARGET_DIMENSIONS) n += unmatchedRefs(summary, dim).length
+  return n
+}
+
+/**
+ * latencyBudgetRequired = `kind=latency` 时 budget 必填且 ≥1；其余 kind 必须为 0。
+ *
+ * 后端 DB CHECK 是**双向等价**（`(kind='latency') = (latency_budget_ms > 0)`），
+ * 所以「其余 kind 禁填」不是 UI 洁癖——发一个非零 budget 就是 400。
+ */
+export function latencyBudgetRequired(kind: ProbeRuleKind): boolean {
+  return kind === 'latency'
+}
+
+/** `expect_regex` 只在 `kind=answer` 时有意义；其余 kind 后端直接 400。 */
+export function expectRegexAllowed(kind: ProbeRuleKind): boolean {
+  return kind === 'answer'
+}
+
+export type RelativeAgeUnit = 'now' | 'minutes' | 'hours' | 'days'
+export interface RelativeAge {
+  unit: RelativeAgeUnit
+  count: number
+}
+
+/**
+ * relativeAge 把时间戳压成「多久以前」的分档（渲染交给 i18n）。
+ *
+ * 空/非法 → null（调用方自己决定措辞：`probed_at` 的 null 语义是「从未真探过」，
+ * 与「解析不出来」不是同一件事，因此不在这里合并成一个字符串）。
+ * 未来时刻（时钟偏差）按 `now` 档，不显示「-3 分钟前」。
+ */
+export function relativeAge(iso: string | null | undefined, nowMs: number = Date.now()): RelativeAge | null {
+  if (!iso) return null
+  const at = Date.parse(iso)
+  if (Number.isNaN(at)) return null
+  const diff = nowMs - at
+  if (diff < 60_000) return { unit: 'now', count: 0 }
+  if (diff < 3_600_000) return { unit: 'minutes', count: Math.floor(diff / 60_000) }
+  if (diff < 86_400_000) return { unit: 'hours', count: Math.floor(diff / 3_600_000) }
+  return { unit: 'days', count: Math.floor(diff / 86_400_000) }
+}
+
+/** 三态 → CSS 类（绿 = 成立、红 = 确定性否证、琥珀 = 没测出来）。 */
+export function conditionStatusClass(status: ProbeConditionStatus): string {
+  switch (status) {
+    case 'true':
+      return 'rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-400'
+    case 'false':
+      return 'rounded bg-rose-500/20 px-1.5 py-0.5 text-rose-700 dark:text-rose-400'
+    case 'unknown':
+      return 'rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-400'
+  }
+}
+
+export interface ConditionLabel {
+  key: string
+  value: string
+  /** `probe.quality=degraded`：唯一的警示 label，用警示色渲染。 */
+  degraded: boolean
+}
+
+/**
+ * labelEntries 把 `labels` 展开成可渲染列表（键序稳定，便于跨刷新比较）。
+ *
+ * 词表是开集：未知 label 原样 `key=value` 展示而不是丢掉——丢掉等于让后端新增的
+ * 派生标签在 UI 上静默消失。
+ */
+export function labelEntries(labels?: Record<string, string> | null): ConditionLabel[] {
+  if (!labels) return []
+  return Object.keys(labels)
+    .sort()
+    .map((key) => ({
+      key,
+      value: labels[key],
+      degraded: key === PROBE_LABEL_QUALITY && labels[key] === PROBE_LABEL_DEGRADED,
+    }))
 }
