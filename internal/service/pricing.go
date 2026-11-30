@@ -106,8 +106,6 @@ func (s *Service) loadPricingSnapshot(ctx context.Context) (*priceSnapshot, erro
 
 // ResolvePrices 模型价格解析：快照零 DB 读 + 委托 domain 解析核
 // （entry→基底→首中变体；纯函数与测试假实现共用，防逻辑漂移）。
-// 成本面入口：**不传组覆盖**（编译道/frontier/管理面成本估算口径）；售价面
-// 的组感知入口 `ResolvePricesForGroup` 由 P2 引入，不在 P1。
 func (s *Service) ResolvePrices(model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
 	snap := s.priceSnapshot.Load()
 	if snap == nil {
@@ -116,7 +114,7 @@ func (s *Service) ResolvePrices(model string, promptTokens int64, tier string, a
 	if s.tzLoc != nil {
 		at = at.In(s.tzLoc)
 	}
-	return domain.ResolveEntryPrices((*snap).entries[model], (*snap).variants[model], nil, tier, promptTokens, at)
+	return domain.ResolveEntryPrices((*snap).entries[model], (*snap).variants[model], tier, promptTokens, at)
 }
 
 // ResolvedPricesByModel 编译道价格源：整张定价快照 → 模型→生效单价映射
@@ -135,7 +133,7 @@ func (s *Service) ResolvedPricesByModel(at time.Time) map[string]domain.Resolved
 	}
 	out := make(map[string]domain.ResolvedPrices, len((*snap).entries))
 	for model, entry := range (*snap).entries {
-		if rp, ok := domain.ResolveEntryPrices(entry, (*snap).variants[model], nil, "", 0, at); ok {
+		if rp, ok := domain.ResolveEntryPrices(entry, (*snap).variants[model], "", 0, at); ok {
 			out[model] = rp
 		}
 	}
