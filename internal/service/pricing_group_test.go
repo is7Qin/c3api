@@ -412,6 +412,9 @@ func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 		"ResolvedPricesByModel": true, "PriceModels": true,
 		"PriceDisplayForModels": true, // 既有用户面目录读（spec §7.3：P4 删除，改 PriceDisplaysByGroup）
 		"PriceDisplaysByGroup":  true, // P4 列表投影（P2 未实现）
+		// ListGroupPriceOverrides 是管理面覆盖列表的 Mode 投影读面（spec §7.3 r4：
+		// 列表用单次快照判定，零 N+1）——一次调用只读一份版本。
+		"ListGroupPriceOverrides": true,
 	}
 	for name, n := range counts {
 		require.True(t, allowed[name], "%s 不得自行 Load 价格快照（一次解析只读一份版本）", name)

@@ -79,6 +79,17 @@ type fakeStore struct {
 	// groupID → model。装载第三路/读面/写面 fake；WithTx 内深拷贝、提交替换、
 	// 回滚丢弃（与其它子面同纪律）。
 	groupPriceOverrides map[int64]map[string]*domain.GroupPriceOverride
+	// groupPriceReloadCtxErrs 记录每次 ListAllGroupPriceOverrides（快照第三路装载）
+	// 收到的 ctx.Err()——定价写面 reload ctx detach 用例的观测面（detached ctx 恒 nil）。
+	groupPriceReloadCtxErrs []error
+	// groupPriceLockOrder 记录写事务内 LockGroupPriceWrites 收到的 groupID 序列
+	// （Lock 在 fakeTx 内记录，WithTx 提交/回滚后回写到 store 供用例断言）。
+	groupPriceLockOrder []int64
+	// 组删除级联注入缝（spec §7.4 失败中间态用例）：key 删除失败、覆盖清理失败、
+	// 软删组失败。任一步失败即返回、重试收敛——注入面只服务 fake。
+	deleteKeysByGroupErr                error
+	deleteGroupPriceOverridesByGroupErr error
+	deleteGroupErr                      error
 	// tplExts/accExts 模板/账号类型化扩展（key = 父 id，镜像仓库 1:1 唯一索引）。
 	tplExts map[int64]*domain.TemplateExt
 	accExts map[int64]*domain.AccountExt
@@ -227,6 +238,9 @@ func (testEmailCodeStore) DeleteEmailCode(ctx context.Context, email, purpose st
 func (f *fakeStore) DeleteKeysByGroup(ctx context.Context, groupID int64) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.deleteKeysByGroupErr != nil {
+		return nil, f.deleteKeysByGroupErr
+	}
 	var raws []string
 	for _, k := range f.keys {
 		if k.GroupID == groupID && k.DeletedAt == nil {
@@ -494,6 +508,9 @@ func (f *fakeStore) UpdateGroup(ctx context.Context, g *domain.Group) (*domain.G
 func (f *fakeStore) DeleteGroup(ctx context.Context, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.deleteGroupErr != nil {
+		return f.deleteGroupErr
+	}
 	g, ok := f.groups[id]
 	if !ok {
 		return missingErr(id)
@@ -1834,8 +1851,11 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		groupPriceOverrides: cloneGroupPriceOverrideMap(f.groupPriceOverrides),
 		upsertErr:           f.txUpsertExtErr,
 	}
-	if err := fn(tx); err != nil {
-		return err // 回滚：暂存丢弃
+	fnErr := fn(tx)
+	// Lock 顺序观测回写（提交/回滚都记录——断言「事务内先加锁再读写」不依赖提交）。
+	f.groupPriceLockOrder = append(f.groupPriceLockOrder, tx.groupPriceLockOrder...)
+	if fnErr != nil {
+		return fnErr // 回滚：暂存丢弃
 	}
 	f.codes, f.uses, f.users, f.temps, f.orders, f.nextID = tx.codes, tx.uses, tx.users, tx.temps, tx.orders, tx.nextID
 	f.balanceLogs = tx.balanceLogs
