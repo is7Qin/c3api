@@ -28,6 +28,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/storeerr"
 )
 
 // ListGroupPriceOverrides 该组全部覆盖（稀疏，无分页）：组不存在/已软删 → 404。
@@ -62,7 +63,7 @@ func (s *Service) GetGroupPriceOverride(ctx context.Context, groupID int64, mode
 	}
 	ov, err := s.store.GetGroupPriceOverride(ctx, groupID, model)
 	if err != nil {
-		if errors.Is(err, repository.ErrNotFound) {
+		if errors.Is(err, storeerr.ErrNotFound) {
 			// 无覆盖：空结构（Mode=nil 是唯一正确投影——没有可忽略的陈旧值）。
 			return &domain.GroupPriceOverride{GroupID: groupID, Model: model}, nil
 		}
@@ -118,7 +119,7 @@ func (s *Service) ReplaceGroupPriceOverride(ctx context.Context, groupID int64, 
 	case err == nil:
 		// ④a 基底存在且 mode 非空 → 写库前归一 mode=NULL（§4.4.8 降级；不报错）。
 		mode = nil
-	case errors.Is(err, repository.ErrNotFound):
+	case errors.Is(err, storeerr.ErrNotFound):
 		// ④b–④g 自立价（全局基底缺失）矩阵。
 		if err := validateStandaloneGroupPriceOverride(model, mode, normalized); err != nil {
 			return nil, err
@@ -141,7 +142,7 @@ func (s *Service) ReplaceGroupPriceOverride(ctx context.Context, groupID int64, 
 			return err
 		}
 		cur, err := tx.GetGroupPriceOverride(ctx, groupID, model)
-		if err != nil && !errors.Is(err, repository.ErrNotFound) {
+		if err != nil && !errors.Is(err, storeerr.ErrNotFound) {
 			return err
 		}
 		if err != nil {
@@ -212,7 +213,7 @@ func (s *Service) priceEntryExists(ctx context.Context, model string) (bool, err
 	if err == nil {
 		return true, nil
 	}
-	if errors.Is(err, repository.ErrNotFound) {
+	if errors.Is(err, storeerr.ErrNotFound) {
 		return false, nil
 	}
 	return false, err
