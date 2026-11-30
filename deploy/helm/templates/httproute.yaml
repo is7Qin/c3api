@@ -1,0 +1,32 @@
+{{- if .Values.httpRoute.enabled -}}
+{{- $hr := .Values.httpRoute -}}
+{{- if not $hr.parentRefs -}}
+{{- fail "httpRoute.parentRefs is required when httpRoute.enabled=true" -}}
+{{- end -}}
+{{- if not $hr.hostnames -}}
+{{- fail "httpRoute.hostnames is required when httpRoute.enabled=true" -}}
+{{- end -}}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "c3api.fullname" . }}
+  labels:
+    {{- include "c3api.labels" . | nindent 4 }}
+  {{- with $hr.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    {{- toYaml $hr.parentRefs | nindent 4 }}
+  hostnames:
+    {{- toYaml $hr.hostnames | nindent 4 }}
+  rules:
+    {{- range $hr.rules }}
+    {{- $rule := deepCopy . }}
+    {{- if not $rule.backendRefs }}
+    {{- $_ := set $rule "backendRefs" (list (dict "name" (include "c3api.fullname" $) "port" $.Values.service.port)) }}
+    {{- end }}
+    {{- toYaml (list $rule) | nindent 4 }}
+    {{- end }}
+{{- end }}
