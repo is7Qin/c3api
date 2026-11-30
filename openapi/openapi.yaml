@@ -627,6 +627,71 @@ paths:
               schema: { $ref: '#/components/schemas/DeletedResponse' }
         default:
           $ref: '#/components/responses/Error'
+  # 分组级价格覆盖（spec group-price-override §9.1）：稀疏、可条件化的规则层，在全局
+  # 价表 → 全局变体之后、组/用户倍率之前叠加。组不存在/已软删 → 404；组在但无覆盖
+  # = 200 空结构（不是 404）。mode 只在「全局 price_entries 无该模型」时非空；全局
+  # 基底存在时读面投影为 null（陈旧值被忽略，下次 PUT 写库归一为 NULL）。
+  /groups/{id}/prices:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: GetGroupPriceOverrides
+      tags: [pricing]
+      summary: 该组全部价格覆盖（稀疏，无分页；Rows 空数组 = 无覆盖）
+      responses:
+        '200':
+          description: 覆盖列表（稀疏集合，无分页）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GroupPriceOverrideListResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  # model 走 query 参数——模型名可含 "/"（路径参数单段匹配会拆段 404），与 /prices/entry 同款。
+  /groups/{id}/prices/entry:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+      - { name: model, in: query, required: true, schema: { type: string } }
+    get:
+      operationId: GetGroupPriceOverride
+      tags: [pricing]
+      summary: "单模型覆盖查询（无覆盖 → 200 空结构 {Model, Mode:null, Rules:[]}）"
+      responses:
+        '200':
+          description: "单模型覆盖（无覆盖时 Rules 为空数组、Mode 为 null）"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GroupPriceOverride' }
+        default:
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: PutGroupPriceOverride
+      tags: [pricing]
+      summary: "整体替换单模型覆盖（rules: [] = 删除覆盖并返回 200 空结构）"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GroupPriceOverrideUpsert' }
+      responses:
+        '200':
+          description: "替换后的覆盖（删除路径为 {Model, Mode:null, Rules:[]}）"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GroupPriceOverride' }
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: DeleteGroupPriceOverride
+      tags: [pricing]
+      summary: 清除单模型覆盖（幂等；不存在也 200）
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeletedResponse' }
+        default:
+          $ref: '#/components/responses/Error'
   /users:
     get:
       operationId: GetUsers
@@ -5699,6 +5764,33 @@ components:
       properties:
         variants:
           type: array
+          items: { $ref: '#/components/schemas/PriceVariantUpsert' }
+    # 分组级价格覆盖（spec group-price-override §9.1；响应 PascalCase，请求 snake_case）。
+    GroupPriceOverride:
+      type: object
+      required: [Model, Rules]
+      properties:
+        Model: { type: string }
+        Mode: { type: string, nullable: true, enum: [token, call, image],
+                description: "仅在全局 price_entries 无该模型时非空；全局基底存在时读面投影为 null（陈旧值被忽略，下次 PUT 写库归一为 NULL）" }
+        Rules:
+          type: array
+          items: { $ref: '#/components/schemas/PriceVariant' }
+    GroupPriceOverrideListResponse:
+      type: object
+      required: [Rows]
+      properties:
+        Rows:
+          type: array
+          items: { $ref: '#/components/schemas/GroupPriceOverride' }
+    GroupPriceOverrideUpsert:
+      type: object
+      properties:
+        mode: { type: string, nullable: true, enum: [token, call, image],
+                description: "自立价基底 mode：仅当全局 price_entries 无该模型时允许非空，且要求恰好一条完整的无条件规则（排最后）；有全局基底时传值会被归一为 null（不报错）" }
+        rules:
+          type: array
+          nullable: true      # 缺失/null → 400；[] → 删除覆盖（spec §4.5②）；非空 → 整体替换
           items: { $ref: '#/components/schemas/PriceVariantUpsert' }
     RedeemRequest:
       type: object

@@ -103,6 +103,20 @@ const (
 	None      ErrorType = "none"
 )
 
+// Defines values for GroupPriceOverrideMode.
+const (
+	GroupPriceOverrideModeCall  GroupPriceOverrideMode = "call"
+	GroupPriceOverrideModeImage GroupPriceOverrideMode = "image"
+	GroupPriceOverrideModeToken GroupPriceOverrideMode = "token"
+)
+
+// Defines values for GroupPriceOverrideUpsertMode.
+const (
+	GroupPriceOverrideUpsertModeCall  GroupPriceOverrideUpsertMode = "call"
+	GroupPriceOverrideUpsertModeImage GroupPriceOverrideUpsertMode = "image"
+	GroupPriceOverrideUpsertModeToken GroupPriceOverrideUpsertMode = "token"
+)
+
 // Defines values for GroupProtocolConvert.
 const (
 	ChatToMess GroupProtocolConvert = "chat_to_mess"
@@ -1427,6 +1441,32 @@ type GroupPatch struct {
 	Name       *string          `json:"name,omitempty"`
 	Visibility *GroupVisibility `json:"visibility,omitempty"`
 }
+
+// GroupPriceOverride defines model for GroupPriceOverride.
+type GroupPriceOverride struct {
+	// Mode 仅在全局 price_entries 无该模型时非空；全局基底存在时读面投影为 null（陈旧值被忽略，下次 PUT 写库归一为 NULL）
+	Mode  *GroupPriceOverrideMode `json:"Mode"`
+	Model string                  `json:"Model"`
+	Rules []PriceVariant          `json:"Rules"`
+}
+
+// GroupPriceOverrideMode 仅在全局 price_entries 无该模型时非空；全局基底存在时读面投影为 null（陈旧值被忽略，下次 PUT 写库归一为 NULL）
+type GroupPriceOverrideMode string
+
+// GroupPriceOverrideListResponse defines model for GroupPriceOverrideListResponse.
+type GroupPriceOverrideListResponse struct {
+	Rows []GroupPriceOverride `json:"Rows"`
+}
+
+// GroupPriceOverrideUpsert defines model for GroupPriceOverrideUpsert.
+type GroupPriceOverrideUpsert struct {
+	// Mode 自立价基底 mode：仅当全局 price_entries 无该模型时允许非空，且要求恰好一条完整的无条件规则（排最后）；有全局基底时传值会被归一为 null（不报错）
+	Mode  *GroupPriceOverrideUpsertMode `json:"mode"`
+	Rules *[]PriceVariantUpsert         `json:"rules"`
+}
+
+// GroupPriceOverrideUpsertMode 自立价基底 mode：仅当全局 price_entries 无该模型时允许非空，且要求恰好一条完整的无条件规则（排最后）；有全局基底时传值会被归一为 null（不报错）
+type GroupPriceOverrideUpsertMode string
 
 // GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
 type GroupProtocolConvert string
@@ -3265,6 +3305,21 @@ type GetGroupsParams struct {
 // GetGroupsParamsOrder defines parameters for GetGroups.
 type GetGroupsParamsOrder string
 
+// DeleteGroupPriceOverrideParams defines parameters for DeleteGroupPriceOverride.
+type DeleteGroupPriceOverrideParams struct {
+	Model string `form:"model" json:"model"`
+}
+
+// GetGroupPriceOverrideParams defines parameters for GetGroupPriceOverride.
+type GetGroupPriceOverrideParams struct {
+	Model string `form:"model" json:"model"`
+}
+
+// PutGroupPriceOverrideParams defines parameters for PutGroupPriceOverride.
+type PutGroupPriceOverrideParams struct {
+	Model string `form:"model" json:"model"`
+}
+
 // GetKeysParams defines parameters for GetKeys.
 type GetKeysParams struct {
 	Name    *string             `form:"name,omitempty" json:"name,omitempty"`
@@ -3746,6 +3801,9 @@ type PutGroupsIdJSONRequestBody = GroupCreate
 // PutGroupsIdAssignmentsJSONRequestBody defines body for PutGroupsIdAssignments for application/json ContentType.
 type PutGroupsIdAssignmentsJSONRequestBody = GroupAssignmentsBody
 
+// PutGroupPriceOverrideJSONRequestBody defines body for PutGroupPriceOverride for application/json ContentType.
+type PutGroupPriceOverrideJSONRequestBody = GroupPriceOverrideUpsert
+
 // PostMailChannelTestJSONRequestBody defines body for PostMailChannelTest for application/json ContentType.
 type PostMailChannelTestJSONRequestBody = MailChannelTestRequest
 
@@ -3928,6 +3986,18 @@ type ServerInterface interface {
 	// 设置组的授予用户（platform_admin；替换语义：未列出即撤销，空数组 = 清空）
 	// (PUT /groups/{id}/assignments)
 	PutGroupsIdAssignments(w http.ResponseWriter, r *http.Request, id int64)
+	// 该组全部价格覆盖（稀疏，无分页；Rows 空数组 = 无覆盖）
+	// (GET /groups/{id}/prices)
+	GetGroupPriceOverrides(w http.ResponseWriter, r *http.Request, id int64)
+	// 清除单模型覆盖（幂等；不存在也 200）
+	// (DELETE /groups/{id}/prices/entry)
+	DeleteGroupPriceOverride(w http.ResponseWriter, r *http.Request, id int64, params DeleteGroupPriceOverrideParams)
+	// 单模型覆盖查询（无覆盖 → 200 空结构 {Model, Mode:null, Rules:[]}）
+	// (GET /groups/{id}/prices/entry)
+	GetGroupPriceOverride(w http.ResponseWriter, r *http.Request, id int64, params GetGroupPriceOverrideParams)
+	// 整体替换单模型覆盖（rules: [] = 删除覆盖并返回 200 空结构）
+	// (PUT /groups/{id}/prices/entry)
+	PutGroupPriceOverride(w http.ResponseWriter, r *http.Request, id int64, params PutGroupPriceOverrideParams)
 	// 密钥列表（platform_admin 专属；脱敏，不含 key 明文——密钥明文绝不下发管理端）
 	// (GET /keys)
 	GetKeys(w http.ResponseWriter, r *http.Request, params GetKeysParams)
@@ -4337,6 +4407,30 @@ func (_ Unimplemented) GetGroupsIdAssignments(w http.ResponseWriter, r *http.Req
 // 设置组的授予用户（platform_admin；替换语义：未列出即撤销，空数组 = 清空）
 // (PUT /groups/{id}/assignments)
 func (_ Unimplemented) PutGroupsIdAssignments(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 该组全部价格覆盖（稀疏，无分页；Rows 空数组 = 无覆盖）
+// (GET /groups/{id}/prices)
+func (_ Unimplemented) GetGroupPriceOverrides(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 清除单模型覆盖（幂等；不存在也 200）
+// (DELETE /groups/{id}/prices/entry)
+func (_ Unimplemented) DeleteGroupPriceOverride(w http.ResponseWriter, r *http.Request, id int64, params DeleteGroupPriceOverrideParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 单模型覆盖查询（无覆盖 → 200 空结构 {Model, Mode:null, Rules:[]}）
+// (GET /groups/{id}/prices/entry)
+func (_ Unimplemented) GetGroupPriceOverride(w http.ResponseWriter, r *http.Request, id int64, params GetGroupPriceOverrideParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 整体替换单模型覆盖（rules: [] = 删除覆盖并返回 200 空结构）
+// (PUT /groups/{id}/prices/entry)
+func (_ Unimplemented) PutGroupPriceOverride(w http.ResponseWriter, r *http.Request, id int64, params PutGroupPriceOverrideParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -5660,6 +5754,160 @@ func (siw *ServerInterfaceWrapper) PutGroupsIdAssignments(w http.ResponseWriter,
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PutGroupsIdAssignments(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetGroupPriceOverrides operation middleware
+func (siw *ServerInterfaceWrapper) GetGroupPriceOverrides(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetGroupPriceOverrides(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// DeleteGroupPriceOverride operation middleware
+func (siw *ServerInterfaceWrapper) DeleteGroupPriceOverride(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params DeleteGroupPriceOverrideParams
+
+	// ------------- Required query parameter "model" -------------
+
+	if paramValue := r.URL.Query().Get("model"); paramValue != "" {
+
+	} else {
+		siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "model"})
+		return
+	}
+
+	err = runtime.BindQueryParameter("form", true, true, "model", r.URL.Query(), &params.Model)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "model", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DeleteGroupPriceOverride(w, r, id, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetGroupPriceOverride operation middleware
+func (siw *ServerInterfaceWrapper) GetGroupPriceOverride(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetGroupPriceOverrideParams
+
+	// ------------- Required query parameter "model" -------------
+
+	if paramValue := r.URL.Query().Get("model"); paramValue != "" {
+
+	} else {
+		siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "model"})
+		return
+	}
+
+	err = runtime.BindQueryParameter("form", true, true, "model", r.URL.Query(), &params.Model)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "model", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetGroupPriceOverride(w, r, id, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PutGroupPriceOverride operation middleware
+func (siw *ServerInterfaceWrapper) PutGroupPriceOverride(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params PutGroupPriceOverrideParams
+
+	// ------------- Required query parameter "model" -------------
+
+	if paramValue := r.URL.Query().Get("model"); paramValue != "" {
+
+	} else {
+		siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "model"})
+		return
+	}
+
+	err = runtime.BindQueryParameter("form", true, true, "model", r.URL.Query(), &params.Model)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "model", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PutGroupPriceOverride(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -8788,6 +9036,18 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Put(options.BaseURL+"/groups/{id}/assignments", wrapper.PutGroupsIdAssignments)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/groups/{id}/prices", wrapper.GetGroupPriceOverrides)
+	})
+	r.Group(func(r chi.Router) {
+		r.Delete(options.BaseURL+"/groups/{id}/prices/entry", wrapper.DeleteGroupPriceOverride)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/groups/{id}/prices/entry", wrapper.GetGroupPriceOverride)
+	})
+	r.Group(func(r chi.Router) {
+		r.Put(options.BaseURL+"/groups/{id}/prices/entry", wrapper.PutGroupPriceOverride)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/keys", wrapper.GetKeys)
