@@ -108,6 +108,12 @@ var allowedServiceMethods = []string{
 	"DeleteTemplatesBatch",
 	"GenerateCodes",
 	"GetAccount",
+	// GetAccountConditions 是账号级条件投影的只读面（spec probe-conditions
+	// §4.2/§5.3）：不落库、不推进配置/身份代际——刷新（refreshProbeConditions）
+	// 是**未导出**的，因此「聚合只能在 service 内部触发」这一点也由本表间接钉住
+	// （导出名 RefreshAccountConditions 会落进 allowedRepositoryAccountWrites，
+	// 削弱「只有收口动词能写账号面」的门禁）。
+	"GetAccountConditions",
 	"GetAccountExt",
 	"GetAccountGroups",
 	// GetAccountHealth 是调度器健康视图的只读投影（spec 2026-11-14 §3.2）：
@@ -181,7 +187,7 @@ var allowedServiceMethods = []string{
 	// 只返回原文，不落库/不计费/不推进代际——与 ProbeAccount 同属只读诊断面。
 	// ProbeAccountForRule 是规则巡检的探测入口（spec-probe-rules §2.1b）：
 	// 与 ProbeAccount 同一份前处理，多两道进程内准入（字节预算 + 账号单飞），
-	// 忙时返回 errProbeSkip 而**不是** probe busy 结论。只读诊断面，不落库、
+	// 忙时返回 errProbeSkipBudget/Flight 而**不是** probe busy 结论。只读诊断面，不落库、
 	// 不计费、不推进代际。
 	"ProbeAccountForRule",
 	"ProbeAccountRaw",

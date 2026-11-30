@@ -20,23 +20,33 @@ import (
 	"github.com/is7qin/c3api/internal/repository"
 )
 
-// ProbeRuleStore 是探测规则与状态格的持久面。
+// ProbeRuleStore 是探测规则与状态格的持久面（含账号级条件投影）。
 type ProbeRuleStore interface {
-	// ListProbeRules 作用域内全部规则（含已停用）。
-	ListProbeRules(ctx context.Context) ([]domain.ProbeRule, error)
+	// ListProbeRules 作用域内全部规则（含已停用）。逐条携带 targets 解析错误
+	// （ProbeRuleRow.TargetsErr）：一条脏规则不该让整页 500。
+	ListProbeRules(ctx context.Context) ([]repository.ProbeRuleRow, error)
 	// GetProbeRule 单条（越域/缺失都是 repository.ErrNotFound）。
-	GetProbeRule(ctx context.Context, id int64) (domain.ProbeRule, error)
+	GetProbeRule(ctx context.Context, id int64) (repository.ProbeRuleRow, error)
 	// CreateProbeRule owner 由 ctx 作用域决定。
 	CreateProbeRule(ctx context.Context, in domain.ProbeRule) (domain.ProbeRule, error)
-	// UpdateProbeRule 全字段更新并推进 revision。
+	// UpdateProbeRule 全字段更新并推进 revision（**不**刷新条件投影：那一步必须在
+	// 提交之后由 service best-effort 执行，见 probe_rule.go）。
 	UpdateProbeRule(ctx context.Context, id int64, in domain.ProbeRule) (domain.ProbeRule, error)
-	// DeleteProbeRule 删规则（状态格级联消失）。
+	// DeleteProbeRule 删规则（状态格随外键级联消失），并在**同一调用内**重算它
+	// 历史命中集的账号条件（§5.3 触发点②：删除与「取回删除前的历史命中集」在同一条
+	// 语句里完成，越域/缺失返回 repository.ErrNotFound 且**不触发任何刷新**）。
+	//
+	// 这条路径上的条件重算不是 best-effort，而是「失败即错误」：数据层门面把它与
+	// 删除合成一个返回值（刷新失败时删除已提交，却仍返回 error）。服务层因此拿不到
+	// 「删成功但刷新失败」的区分——这是数据层的能力缺口，已记在实现报告的偏差表里
+	// （要修需要给门面加一个可区分的结果，属数据层改动）。
 	DeleteProbeRule(ctx context.Context, id int64) error
 
-	// DueAndMissing 本 tick 该规则的候选账号（含从未探测过的，B1）。
-	DueAndMissing(ctx context.Context, ruleID, ruleRevision int64, groupID *int64,
+	// DueAndMissing 本 tick 该规则的候选账号（含从未探测过的，B1）。候选集由
+	// **目标选择器**决定（三维 AND/OR，空 = 该 owner 作用域内全部账号）。
+	DueAndMissing(ctx context.Context, ruleID, ruleRevision int64, targets domain.ProbeTargets,
 		ownerScope domain.AccountScope, now time.Time, limit int) ([]repository.DueRow, error)
-	// SaveState 覆盖写一个状态格。
+	// SaveState 覆盖写一个状态格（`probe_rule_state` 的**唯一**写点）。
 	SaveState(ctx context.Context, state domain.ProbeRuleState) error
 	// AdvanceDueBulk 一次推进整批被跳过的账号（B2），返回命中行数。
 	AdvanceDueBulk(ctx context.Context, rows []repository.AdvanceDue) (int64, error)
@@ -44,6 +54,16 @@ type ProbeRuleStore interface {
 	ListProbeRuleStates(ctx context.Context, q repository.ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error)
 	// AcquireRuleTickLock 跨实例互斥（按规则）。
 	AcquireRuleTickLock(ctx context.Context, ruleID int64) (release func(), ok bool, err error)
+	// CountProbeTargetMatches 每个目标引用在该 owner 作用域内命中的账号数
+	// （0 = 未命中 ⇒ 读面的 `unmatched`）。
+	CountProbeTargetMatches(ctx context.Context, targets domain.ProbeTargets,
+		scope domain.AccountScope) (map[repository.ProbeTargetRef]int64, error)
+	// RefreshProbeConditions 重算给定账号的 probe.* 条件（唯一聚合语句），返回被
+	// 删掉的条件行数。
+	RefreshProbeConditions(ctx context.Context, accountIDs []int64) (int64, error)
+	// ListAccountConditions 读一个账号的条件行（越域/未观测 ⇒ 空，非 ErrNotFound
+	// ——作用域判断必须走账号读面，见 GetAccountConditions）。
+	ListAccountConditions(ctx context.Context, accountID int64) ([]domain.AccountCondition, error)
 }
 
 // farFutureNow 返回一个「足够远的 now」，用于**配置事实**查询（规则测试按钮要知道

@@ -47,6 +47,47 @@
 - 组装 `ProbeSpec` 时把已校验的 `Input`/`ImageMode`/`ImageURL` 原样传入；prober
   不再提供第二份默认值。
 
+## 探测规则的服务面（spec probe-conditions）
+
+- **写面校验矩阵**（`probe_rule.go` 的 `validateProbeRuleInput`/`validateProbeRuleFields`/
+  `validateProbeRuleTargets`，纯函数、不查库）：`format` 只允许四值文本格式；`kind`
+  = `answer|reachability|latency`；`kind != answer` ⇒ `expect_regex` 必须为空；
+  `latency` ⇒ `latency_budget_ms >= 1`，其余 kind ⇒ 必须为 0（与迁移 CHECK 双向等价）；
+  选择器 id `> 0`、单维 ≤ 200、合计 ≤ 500、去重升序（`domain.CanonicalTargets`，
+  空维度**省略键**）。**写面不校验引用存活**（U2 裁决）：软删/不存在/他人的 id
+  一律 200 落库，由读面 `target_summary.unmatched` 报告——写面与读面若各有一套
+  引用判据，分叉格正是「软删的分组」。
+- **脏 targets 三面**（库内 jsonb 解析失败，`repository.ProbeRuleRow.TargetsErr`
+  逐条携带 + `domain.ProbeRule.TargetsCorrupt` 同点置位）：
+  - 展示面（`ListProbeRules`/`GetProbeRule`）⇒ 200，`targets={}` + `targets_corrupt=true`，
+    该条 `target_summary` 留空（不整页 500，也不猜）；
+  - 行为面（`RunProbeRuleOnce` 与成员校验，经 `probeRuleTargets` **唯一入口**）⇒
+    400 `rule targets unreadable; PUT to repair`，**绝不**把脏值当空选择器求解
+    （空 = 探全部账号，就是 fail-open）；
+  - worker ⇒ 该规则整条跳过 + `targets_corrupt` 计数 + 推进它的历史命中集到期，
+    其它规则照跑（见 `probe_rule_worker.go`）。
+- **条件投影刷新**（`probe_rule_conditions.go`，`refreshProbeConditions` 是唯一入口，
+  **未导出**）：触发点只有两处——worker 每 tick 批末（本 tick 真探过的账号）与规则
+  编辑/删除的历史命中集（`refreshProbeRuleHistory`，读 `ListProbeRuleStates` 取历史
+  命中账号）。纪律：必须在写事务**提交后**调用、best-effort（失败只体现为计数差额，
+  不让已提交的编辑 500）、`context.WithoutCancel` + 30s 上限（编辑已提交，客户端断连
+  不该让条件停在旧值）。聚合实现与 SQL 在 `internal/repository/account_conditions_repo.go`
+  （无条件重算、新鲜度只认 `probed_at`），service 不复制判据。
+- **越域**：`DeleteProbeRule`/`UpdateProbeRule` 先过账号/规则读面 ⇒ 他人 id 404 且
+  **不触发任何刷新**；`GetAccountConditions` 的 404 同样走既有账号读面
+  （`account_conditions` 没有 owner 列，`ListAccountConditions` 对越域返回空列表
+  ——它与「从未观测」同形，不能当越域判据）；条件读面 DB 故障 ⇒ 500，不返回空列表
+  伪装「无条件」。
+- **哨兵**（§5.4）：`errProbeSkipBudget` / `errProbeSkipFlight`（跳过 =
+  `probeRuleSkipError`，推进到期、不写判定列）与 `errProbeLocalUnusable`（账号已删/
+  模型不适用/凭据缺失；有自己的计数，**不是** skip）。`targets` 脏值不走哨兵。
+- **可观测性**：`ProbeRuleRunner.Stats()` 八计数（`probed` 只统计 `SaveState` 成功的行、
+  `skipped_budget`/`skipped_flight`/`lock_missed`/`local_unusable`/`targets_corrupt`/
+  `conditions_refreshed`/`conditions_deleted`），计数器挂在 `Service` 上
+  （请求路径的条件重算也往里加），worker 经 `probeRuleCounters()` 共享同一份；
+  字段清单同步义务在 openapi 的 `WorkerStatus.stats`。worker 仍不 import `logx`、
+  不写日志。
+
 ## 不变量
 
 - 探测只读：不落库、不计费、不改账号状态、不进调度/规则/失败统计。
