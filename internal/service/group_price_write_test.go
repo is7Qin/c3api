@@ -25,12 +25,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/pkg/logx"
 )
 
 // gpoWriteFixture 写面测试夹具：gpFake 的基础价表 + 一个活跃组（id 由 fake 分配）。
@@ -274,8 +277,9 @@ func TestGroupPriceOverrideRuleLimit(t *testing.T) {
 	gpoNoStored(t, fs, gid, "gpo-rule-new")
 }
 
-// TestGroupPriceOverrideWriteLocksFirst 写路径（替换与删除）必须在事务内先取
-// advisory 组锁再读写：fakeTx 记录 Lock 收到的 groupID，WithTx 回写到 store。
+// TestGroupPriceOverrideWriteLocksFirst 写路径（替换与删除）必须在事务内**按序**执行：
+// 先取 advisory 组锁，再 Get(当前) → Count(上限) → Replace（替换路径），或
+// Lock → Delete（删除路径）。fakeTx 记录调用序，WithTx 回写到 store。
 func TestGroupPriceOverrideWriteLocksFirst(t *testing.T) {
 	ctx := context.Background()
 	fs, svc, gid := gpoWriteFixture(t)
@@ -284,15 +288,204 @@ func TestGroupPriceOverrideWriteLocksFirst(t *testing.T) {
 		[]*domain.PriceVariant{{Seq: 1, MultBP: new(8000)}})
 	require.NoError(t, err)
 	require.Equal(t, []int64{gid}, fs.groupPriceLockOrder, "替换路径必须加组锁")
+	require.Equal(t, []string{groupPriceCallLock, groupPriceCallGet, groupPriceCallCount, groupPriceCallReplace},
+		fs.groupPriceCallOrder, "替换路径事务内序必须是 lock → get → count → replace（spec §4.5）")
 
-	// rules:[] 删除路径同样走 WithTx{Lock → Delete}。
+	// rules:[] 删除路径同样走 WithTx{Lock → Delete}，且不读基底/不计数。
+	fs.groupPriceCallOrder = nil
 	_, err = svc.ReplaceGroupPriceOverride(ctx, gid, "gp-base", nil, []*domain.PriceVariant{})
 	require.NoError(t, err)
 	require.Equal(t, []int64{gid, gid}, fs.groupPriceLockOrder, "删除路径必须加组锁")
+	require.Equal(t, []string{groupPriceCallLock, groupPriceCallDelete}, fs.groupPriceCallOrder,
+		"rules:[] 删除路径事务内序必须是 lock → delete（不 get/count）")
 
 	// 显式 DELETE 端点同路径。
+	fs.groupPriceCallOrder = nil
 	require.NoError(t, svc.DeleteGroupPriceOverride(ctx, gid, "gp-call"))
 	require.Equal(t, []int64{gid, gid, gid}, fs.groupPriceLockOrder)
+	require.Equal(t, []string{groupPriceCallLock, groupPriceCallDelete}, fs.groupPriceCallOrder,
+		"显式 DELETE 事务内序必须是 lock → delete")
+}
+
+// TestGroupPriceOverrideEmptyRulesSkipsBaseRead rules:[] 短路（spec §4.5 ②）：
+// 不读全局基底、不受基底存储错误影响（fake 注入 GetPriceEntry 普通错误仍 200 删除）；
+// 非空规则的反证会撞同一注入错误且**不是** 400（错误原样透传，handler 侧 500）。
+func TestGroupPriceOverrideEmptyRulesSkipsBaseRead(t *testing.T) {
+	ctx := context.Background()
+	fs, svc, gid := gpoWriteFixture(t)
+	fs.priceEntryErr = errors.New("store exploded")
+
+	_, err := svc.ReplaceGroupPriceOverride(ctx, gid, "gp-manual-del", nil, []*domain.PriceVariant{})
+	require.NoError(t, err, "rules:[] 短路必须先于 ④ GetPriceEntry：基底读取错误不影响删除")
+	gpoNoStored(t, fs, gid, "gp-manual-del")
+
+	_, err = svc.ReplaceGroupPriceOverride(ctx, gid, "gp-base", nil,
+		[]*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(1))}})
+	require.Error(t, err, "非空规则必须读基底：注入错误应透传")
+	require.NotErrorIs(t, err, ErrInvalidInput, "存储错误不得被吞成 400 校验失败")
+	require.NotErrorIs(t, err, ErrNotFound, "存储错误不得被当成无基底")
+	gpoNoStored(t, fs, gid, "gp-base")
+}
+
+// TestGroupPriceOverrideReplaceEchoesTimestamps（I1，fake 面）Replace 返回对象是管理面
+// PUT 回显源：fake 已镜像真实仓储的同事务回读，返回规则必须带时间戳且与随后 Get 相等。
+func TestGroupPriceOverrideReplaceEchoesTimestamps(t *testing.T) {
+	ctx := context.Background()
+	fs, svc, gid := gpoWriteFixture(t)
+
+	echo, err := svc.ReplaceGroupPriceOverride(ctx, gid, "gp-base", nil,
+		[]*domain.PriceVariant{{Seq: 1, MultBP: new(8000)}})
+	require.NoError(t, err)
+	require.NotNil(t, echo)
+	require.Len(t, echo.Rules, 1)
+	require.False(t, echo.Rules[0].CreatedAt.IsZero(), "PUT 回显 created_at 不得为零值")
+	require.False(t, echo.Rules[0].UpdatedAt.IsZero(), "PUT 回显 updated_at 不得为零值")
+
+	got := gpoStored(t, fs, gid, "gp-base")
+	require.Equal(t, echo.Mode, got.Mode)
+	require.Len(t, got.Rules, len(echo.Rules))
+	require.Equal(t, echo.Rules[0].Seq, got.Rules[0].Seq)
+	require.Equal(t, echo.Rules[0].MultBP, got.Rules[0].MultBP)
+	require.Equal(t, echo.Rules[0].CreatedAt, got.Rules[0].CreatedAt, "PUT 回显与 GET 时间戳必须一致")
+	require.Equal(t, echo.Rules[0].UpdatedAt, got.Rules[0].UpdatedAt, "PUT 回显与 GET 时间戳必须一致")
+}
+
+// TestGroupPriceRuleValidationShared 审 M6：全局变体与组规则共用同一效果校验实现
+// （validatePriceRuleEffects）——nil 规则/无效果/倍数越界的判定与哨兵一致（字段
+// 清单只此一份，防写面契约漂移）。
+func TestGroupPriceRuleValidationShared(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeStore()
+	svc := newPricingSvc(t, fs)
+
+	// 全局变体：nil 规则（旧实现直接解引用会 panic）→ 400 而非 500。
+	_, err := svc.ReplacePriceVariants(ctx, "m", []*domain.PriceVariant{nil})
+	require.ErrorIs(t, err, ErrInvalidInput)
+	// 无效果 → 400。
+	_, err = svc.ReplacePriceVariants(ctx, "m", []*domain.PriceVariant{{Model: "m", Seq: 1}})
+	require.ErrorIs(t, err, ErrInvalidInput)
+	// 倍数越界（万分 100001 = 10.0001）→ 400。
+	_, err = svc.ReplacePriceVariants(ctx, "m", []*domain.PriceVariant{{Model: "m", Seq: 1, MultBP: new(100001)}})
+	require.ErrorIs(t, err, ErrInvalidInput)
+	// 空/nil 规则列表仍合法（DELETE /prices/variants 走 ReplacePriceVariants(nil)）。
+	_, err = svc.ReplacePriceVariants(ctx, "m", nil)
+	require.NoError(t, err)
+
+	// 组覆盖规则：同一实现、同一哨兵。
+	_, svcG, gid := gpoWriteFixture(t)
+	_, err = svcG.ReplaceGroupPriceOverride(ctx, gid, "gpo-shared", nil, []*domain.PriceVariant{nil})
+	require.ErrorIs(t, err, ErrInvalidInput)
+	_, err = svcG.ReplaceGroupPriceOverride(ctx, gid, "gpo-shared", nil,
+		[]*domain.PriceVariant{{Seq: 1, MultBP: new(100001)}})
+	require.ErrorIs(t, err, ErrInvalidInput)
+}
+
+// TestGroupPriceOverrideFakeFidelity 审 M4：组覆盖 fake 与真实仓储对齐——
+// ① 读面/计数走 INNER JOIN/EXISTS 口径（ghost 父行不可见）；② WithTx 深拷贝在锁内，
+// 回滚零残留、提交才可见；③ ghost 被 Replace 覆盖（ON CONFLICT 复用父行）后重新可见。
+func TestGroupPriceOverrideFakeFidelity(t *testing.T) {
+	ctx := context.Background()
+	fs, svc, gid := gpoWriteFixture(t)
+
+	// ① ghost：只有父行、没有规则（DB 手改/历史残留），读面与计数都不可见。
+	fs.mu.Lock()
+	if fs.groupPriceOverrides[gid] == nil {
+		fs.groupPriceOverrides[gid] = make(map[string]*domain.GroupPriceOverride)
+	}
+	fs.groupPriceOverrides[gid]["gpo-ghost"] = &domain.GroupPriceOverride{GroupID: gid, Model: "gpo-ghost"}
+	fs.mu.Unlock()
+
+	rows, err := svc.ListGroupPriceOverrides(ctx, gid)
+	require.NoError(t, err)
+	require.Empty(t, rows, "ghost 父行对列表不可见（INNER JOIN）")
+	ghost, err := svc.GetGroupPriceOverride(ctx, gid, "gpo-ghost")
+	require.NoError(t, err)
+	require.Empty(t, ghost.Rules, "ghost 单查返回空结构（service 把 ErrNotFound 归一为空）")
+
+	var models, rules int64
+	require.NoError(t, fs.WithTx(ctx, func(tx repository.TxStore) error {
+		var err error
+		models, rules, err = tx.CountGroupPriceOverrides(ctx, gid)
+		return err
+	}))
+	require.Zero(t, models, "ghost 不计入模型数（Count 用 EXISTS）")
+	require.Zero(t, rules)
+
+	// ② WithTx 深拷贝/回滚：事务内可见自己的写，回滚后主视图零残留。
+	require.Error(t, fs.WithTx(ctx, func(tx repository.TxStore) error {
+		if _, err := tx.ReplaceGroupPriceOverride(ctx, gid, "gpo-tx-rollback", nil,
+			[]*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(1))}}); err != nil {
+			return err
+		}
+		if _, err := tx.GetGroupPriceOverride(ctx, gid, "gpo-tx-rollback"); err != nil {
+			return err
+		}
+		return errors.New("rollback")
+	}))
+	gpoNoStored(t, fs, gid, "gpo-tx-rollback")
+
+	// 提交路径可见。
+	require.NoError(t, fs.WithTx(ctx, func(tx repository.TxStore) error {
+		_, err := tx.ReplaceGroupPriceOverride(ctx, gid, "gpo-tx-commit", nil,
+			[]*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(2))}})
+		return err
+	}))
+	require.NotNil(t, gpoStored(t, fs, gid, "gpo-tx-commit"))
+
+	// ③ ghost 被写面 Replace 覆盖后重新可见，模型计数从 0 → 1（after 公式 cur=nil）。
+	echo, err := svc.ReplaceGroupPriceOverride(ctx, gid, "gpo-ghost", gpoTokenMode(),
+		[]*domain.PriceVariant{gpoTokenRule(1, 1, 2)})
+	require.NoError(t, err)
+	require.NotNil(t, echo)
+	rows, err = svc.ListGroupPriceOverrides(ctx, gid)
+	require.NoError(t, err)
+	require.Len(t, rows, 2, "ghost 被覆盖后可见（ON CONFLICT 复用父行）；另一条是上面的提交路径")
+	visible := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		visible[row.Model] = true
+	}
+	require.True(t, visible["gpo-ghost"])
+	require.NoError(t, fs.WithTx(ctx, func(tx repository.TxStore) error {
+		var err error
+		models, rules, err = tx.CountGroupPriceOverrides(ctx, gid)
+		return err
+	}))
+	require.Equal(t, int64(2), models, "ghost 覆盖后计 1 个模型；合计 2")
+	require.Equal(t, int64(2), rules)
+}
+
+// TestDeletePriceEntryLogsCascadeCount（审 M8）删手动价条目时把同事务清理的组覆盖
+// 行数写进日志：price entry deleted + model + group_overrides_deleted=N（可观测性，
+// 不是只喊「日志已加」）。
+func TestDeletePriceEntryLogsCascadeCount(t *testing.T) {
+	ctx := context.Background()
+	fs := gpFake(t)
+	// 两个组的同模型覆盖 → 删条目时级联行数 = 2。
+	fs.setGroupPriceOverride(&domain.GroupPriceOverride{GroupID: 1, Model: "gp-base",
+		Rules: []*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(1))}}})
+	fs.setGroupPriceOverride(&domain.GroupPriceOverride{GroupID: 2, Model: "gp-base",
+		Rules: []*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(2))}}})
+	fs.setGroupPriceOverride(&domain.GroupPriceOverride{GroupID: 1, Model: "gp-keep",
+		Rules: []*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(3))}}})
+
+	logPath := filepath.Join(t.TempDir(), "cascade.log")
+	lg, err := logx.New("info", logPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lg.Close() })
+	svc := New(Deps{Store: fs, Invalidate: NopInvalidator{}, EmailCodeStore: testEmailCodes, Log: lg})
+	require.NoError(t, svc.ReloadPricingCtx(ctx))
+
+	require.NoError(t, svc.DeletePriceEntry(ctx, "gp-base"))
+	require.NoError(t, lg.Sync())
+	raw, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	logs := string(raw)
+	require.Contains(t, logs, `"msg":"price entry deleted"`, "级联日志缺失或被改名")
+	require.Contains(t, logs, `"group_overrides_deleted":2`, "级联行数必须是同事务实际删除数")
+	require.Contains(t, logs, `"model":"gp-base"`)
+	require.Contains(t, logs, `"level":"info"`)
+	// 其它模型覆盖不受影响（日志与事实一致）。
+	require.NotNil(t, gpoStored(t, fs, 1, "gp-keep"))
 }
 
 // TestGroupPriceOverrideWriteAppliesImmediately 失效（A7）：覆盖写后本实例解析立即
@@ -534,8 +727,16 @@ func TestDeleteGroupCascadesGroupPriceOverrides(t *testing.T) {
 	require.Nil(t, fs.groups[g.ID].DeletedAt)
 	require.NotNil(t, gpoStored(t, fs, g.ID, "gp-base"))
 
-	// 清除注入后重试 → 完整收敛（组软删 + 覆盖清零）。
+	// 第三步失败（软删组）→ key 已删、覆盖已删、组未删（重试收敛）。
 	fs.deleteGroupPriceOverridesByGroupErr = nil
+	fs.deleteGroupErr = errors.New("delete group failed")
+	require.Error(t, svc.DeleteGroup(ctx, g.ID))
+	require.NotNil(t, fs.keys[1].DeletedAt, "key 已删")
+	gpoNoStored(t, fs, g.ID, "gp-base") // 覆盖已删（本步之后才软删组）
+	require.Nil(t, fs.groups[g.ID].DeletedAt, "软删组失败：组必须仍未删（重试收敛）")
+
+	// 清除注入后重试 → 完整收敛（组软删 + 覆盖清零）。
+	fs.deleteGroupErr = nil
 	require.NoError(t, svc.DeleteGroup(ctx, g.ID))
 	require.NotNil(t, fs.groups[g.ID].DeletedAt)
 	gpoNoStored(t, fs, g.ID, "gp-base")

@@ -85,6 +85,12 @@ type fakeStore struct {
 	// groupPriceLockOrder 记录写事务内 LockGroupPriceWrites 收到的 groupID 序列
 	// （Lock 在 fakeTx 内记录，WithTx 提交/回滚后回写到 store 供用例断言）。
 	groupPriceLockOrder []int64
+	// groupPriceCallOrder 记录写事务内组价调用的**先后序**（lock/get/count/replace/
+	// delete；fakeTx 记录、WithTx 回写）——断言 spec §4.5「事务内按序执行」。
+	groupPriceCallOrder []string
+	// priceEntryErr 注入 GetPriceEntry 普通错误（500 透传用例：写面 ④ 读基底失败
+	// 不得退化成 400/无基底）。
+	priceEntryErr error
 	// 组删除级联注入缝（spec §7.4 失败中间态用例）：key 删除失败、覆盖清理失败、
 	// 软删组失败。任一步失败即返回、重试收敛——注入面只服务 fake。
 	deleteKeysByGroupErr                error
@@ -1852,8 +1858,9 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		upsertErr:           f.txUpsertExtErr,
 	}
 	fnErr := fn(tx)
-	// Lock 顺序观测回写（提交/回滚都记录——断言「事务内先加锁再读写」不依赖提交）。
+	// Lock/调用序观测回写（提交/回滚都记录——断言「事务内按序执行」不依赖提交）。
 	f.groupPriceLockOrder = append(f.groupPriceLockOrder, tx.groupPriceLockOrder...)
+	f.groupPriceCallOrder = append(f.groupPriceCallOrder, tx.groupPriceCallOrder...)
 	if fnErr != nil {
 		return fnErr // 回滚：暂存丢弃
 	}
@@ -2052,6 +2059,9 @@ type fakeTx struct {
 	// groupPriceLockOrder 记录 LockGroupPriceWrites 收到的 groupID 序列（P3 写面
 	// 用例断言「事务内先加锁再读写」用）。
 	groupPriceLockOrder []int64
+	// groupPriceCallOrder 记录事务内组价调用先后序（lock/get/count/replace/delete；
+	// WithTx 回写到 store 供用例断言「按序执行」）。
+	groupPriceCallOrder []string
 	// 支付订单暂存（行锁读单 + 条件迁移置 paid；提交/回滚同 WithTx）。
 	orders map[int64]*domain.Order
 	// orderErrs 与 fakeStore **共享指针**（重试编排跨多次事务）；markPaidErr 单点注入。

@@ -18,6 +18,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -123,8 +124,11 @@ func TestGroupPriceOverrideContract(t *testing.T) {
 	require.NotNil(t, stored.Mode)
 	require.Equal(t, domain.PriceModeToken, *stored.Mode)
 	require.Equal(t, int64(150000), *stored.Rules[0].SetInputPerM)
+	// I1：PUT 响应是持久化回读（repository.Replace 同事务回读），规则时间戳非零。
+	require.False(t, created.Rules[0].CreatedAt.IsZero(), "PUT 回显 created_at 不得为零值（I1）")
+	require.False(t, created.Rules[0].UpdatedAt.IsZero(), "PUT 回显 updated_at 不得为零值（I1）")
 
-	// --- GET 单查：200 + 同形状 ---
+	// --- GET 单查：200 + 同形状（时间戳与 PUT 回显逐字段一致） ---
 	rec = do(http.MethodGet, gpoEntryPath(gid, "gpo-new"), "")
 	require.Equal(t, 200, rec.Code, rec.Body.String())
 	var got GroupPriceOverride
@@ -132,6 +136,8 @@ func TestGroupPriceOverrideContract(t *testing.T) {
 	require.Equal(t, "gpo-new", got.Model)
 	require.NotNil(t, got.Mode)
 	require.Len(t, got.Rules, 1)
+	require.Equal(t, created.Rules[0].CreatedAt, got.Rules[0].CreatedAt, "PUT 与 GET 的 created_at 必须一致（I1）")
+	require.Equal(t, created.Rules[0].UpdatedAt, got.Rules[0].UpdatedAt, "PUT 与 GET 的 updated_at 必须一致（I1）")
 
 	// --- GET 列表：稀疏 {Rows}，无分页字段 ---
 	rec = do(http.MethodGet, gpoListPath(gid), "")
@@ -176,9 +182,13 @@ func TestGroupPriceOverrideRulesTriState(t *testing.T) {
 	rec = do(http.MethodPut, gpoEntryPath(gid, "gpo-tri-model"), `{"mode":"token","rules":null}`)
 	require.Equal(t, 400, rec.Code, rec.Body.String())
 	// [] → 删除（先写一条再删）
+	// mode 非法值：handler 不校验 enum（生成的 Go 类型是 string 别名，无运行期
+	// 校验）——唯一强制点是 service ④b（仅「基底缺失」时判 mode 合法性）。这里
+	// 模型无基底，故非法 mode 由 service 400；基底存在时同值会被忽略/归一（见
+	// TestGroupPriceOverrideModeProjection）。
 	rec = do(http.MethodPut, gpoEntryPath(gid, "gpo-tri-model"),
 		`{"mode":"text","rules":[{"seq":1,"set_input_per_m":1,"set_output_per_m":2}]}`)
-	require.Equal(t, 400, rec.Code, "非法 mode 值必须先撞契约 enum 校验")
+	require.Equal(t, 400, rec.Code, "基底缺失时非法 mode 由 service ④b 拒绝")
 	rec = do(http.MethodPut, gpoEntryPath(gid, "gpo-tri-model"),
 		`{"mode":"token","rules":[{"seq":1,"set_input_per_m":1,"set_output_per_m":2}]}`)
 	require.Equal(t, 200, rec.Code, rec.Body.String())
@@ -236,28 +246,39 @@ func TestGroupPriceOverrideModeProjection(t *testing.T) {
 	require.Nil(t, got.Mode, "基底存在 ⇒ 单查 Mode=null")
 	require.Len(t, got.Rules, 1)
 
-	// 列表：单快照判定 ⇒ Mode null（先装载快照：PUT 一次同模型触发 reload；此处
-	// 直接经 service 写一条同模型即时快照）。
-	rec = do(http.MethodPut, gpoEntryPath(gid, "gpo-mode-base"), `{"rules":[{"seq":1,"set_input_per_m":9}]}`)
+	// 列表单快照投影：先经真实写面把快照 load 一次（写另一个模型触发统一重载），
+	// 此时快照里 gpo-mode-base 的 DB 行仍是陈旧 mode=image（刚才的单查/写面没碰它）。
+	rec = do(http.MethodPut, gpoEntryPath(gid, "gpo-mode-other"),
+		`{"mode":"token","rules":[{"seq":1,"set_input_per_m":9,"set_output_per_m":10}]}`)
 	require.Equal(t, 200, rec.Code, rec.Body.String())
-	require.Nil(t, got.Mode)
+	stored, err := fs.GetGroupPriceOverride(context.Background(), gid, "gpo-mode-base")
+	require.NoError(t, err)
+	require.NotNil(t, stored.Mode, "数据库内陈旧 mode 仍在（列表投影不得改写库）")
+	require.Equal(t, domain.PriceModeImage, *stored.Mode)
 
-	// 陈旧 mode 在 GET 上仍为 null（列表单快照：先经真实写面 reload 一次快照）。
 	rec = do(http.MethodGet, gpoListPath(gid), "")
 	require.Equal(t, 200, rec.Code, rec.Body.String())
 	var list GroupPriceOverrideListResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
-	require.Len(t, list.Rows, 1)
-	require.Nil(t, list.Rows[0].Mode, "基底存在 ⇒ 列表 Mode=null")
+	require.Len(t, list.Rows, 2)
+	byModel := make(map[string]GroupPriceOverride, len(list.Rows))
+	for _, row := range list.Rows {
+		byModel[row.Model] = row
+	}
+	require.Nil(t, byModel["gpo-mode-base"].Mode,
+		"列表用单次快照的 entries 投影：基底存在 ⇒ Mode=null（不得 N+1 查库）")
+	require.NotNil(t, byModel["gpo-mode-other"].Mode, "自立价模型保留 mode")
 
-	// 写库归一：PUT（基底存在、带 mode）→ 响应 Mode=null 且库内 mode NULL。
+	// 写库归一：PUT（基底存在、带 mode，且值非法）→ ④a 归一：不报错、响应 Mode=null、
+	// 库内 mode NULL（handler 不校验 enum，service 只在基底缺失时判 mode；基底存在时
+	// 传任何值都被忽略）。
 	rec = do(http.MethodPut, gpoEntryPath(gid, "gpo-mode-base"),
-		`{"mode":"image","rules":[{"seq":1,"set_input_per_m":8}]}`)
+		`{"mode":"text","rules":[{"seq":1,"set_input_per_m":8}]}`)
 	require.Equal(t, 200, rec.Code, rec.Body.String())
 	var replaced GroupPriceOverride
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &replaced))
 	require.Nil(t, replaced.Mode, "基底存在 ⇒ 回写归一 mode=null 并在响应投影")
-	stored, err := fs.GetGroupPriceOverride(context.Background(), gid, "gpo-mode-base")
+	stored, err = fs.GetGroupPriceOverride(context.Background(), gid, "gpo-mode-base")
 	require.NoError(t, err)
 	require.Nil(t, stored.Mode, "④a：基底存在时写库归一 mode=NULL")
 }
@@ -287,4 +308,41 @@ func TestGroupPriceOverrideGroupNotFound(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope))
 	require.NotEmpty(t, envelope.Error)
+}
+
+// TestGroupPriceOverrideStoreErrorIsInternal 审 M1：fake 注入 repo 普通错误 ⇒
+// handler 走 WriteServiceErr default → 500 固定文案 "internal error"，且不泄露
+// 内部错误文本/细节（列表、单查、PUT 三条读存储路径）。
+func TestGroupPriceOverrideStoreErrorIsInternal(t *testing.T) {
+	fs, _, do := newGroupPriceAPI(t)
+	gid := gpoCreateGroup(t, fs, "gpo-500")
+	internalErr := errors.New("pq: relation group_price_overrides exploded at host db-7")
+
+	// 列表：PricingStore 普通错误 → 500。
+	fs.groupPriceStoreErr = internalErr
+	rec := do(http.MethodGet, gpoListPath(gid), "")
+	require.Equal(t, 500, rec.Code, rec.Body.String())
+	require.JSONEq(t, `{"error":"internal error"}`, rec.Body.String())
+	require.NotContains(t, rec.Body.String(), "exploded")
+	require.NotContains(t, rec.Body.String(), "db-7")
+
+	// 单查：同一注入 → 500。
+	rec = do(http.MethodGet, gpoEntryPath(gid, "m"), "")
+	require.Equal(t, 500, rec.Code, rec.Body.String())
+	require.JSONEq(t, `{"error":"internal error"}`, rec.Body.String())
+
+	// PUT：写面 ④ GetPriceEntry 普通错误 → 500（不得吞成 400/404）。
+	fs.groupPriceStoreErr = nil
+	fs.priceEntryErr = internalErr
+	rec = do(http.MethodPut, gpoEntryPath(gid, "gpo-500-model"),
+		`{"mode":"token","rules":[{"seq":1,"set_input_per_m":1,"set_output_per_m":2}]}`)
+	require.Equal(t, 500, rec.Code, rec.Body.String())
+	require.JSONEq(t, `{"error":"internal error"}`, rec.Body.String())
+	require.NotContains(t, rec.Body.String(), "exploded")
+
+	// 错误未写入：库内无残留。
+	fs.priceEntryErr = nil
+	storedList, err := fs.ListGroupPriceOverrides(context.Background(), gid)
+	require.NoError(t, err)
+	require.Empty(t, storedList)
 }

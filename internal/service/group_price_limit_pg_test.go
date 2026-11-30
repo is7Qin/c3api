@@ -40,7 +40,8 @@ func TestGroupPriceOverrideLimitConcurrentPG(t *testing.T) {
 	pool := pgtest.OpenPool(t, dsn)
 	db := stdlib.OpenDBFromPool(pool)
 	t.Cleanup(func() { _ = db.Close() })
-	repos, err := repository.New(entsql.OpenDB(dialect.Postgres, db), false)
+	// 与生产组合根同款：NewWithPG 带上 pgxpool，事务面（WithTx/advisory lock）走真池。
+	repos, err := repository.NewWithPG(t.Context(), entsql.OpenDB(dialect.Postgres, db), false, pool)
 	require.NoError(t, err)
 
 	g, err := repos.Groups.CreateGroup(ctx, &domain.Group{Name: "gpo-limit-pg", Visibility: domain.GroupVisibilityPublic})
@@ -117,4 +118,62 @@ func TestGroupPriceOverrideLimitConcurrentPG(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, present, "两个并发新模型只允许一个落库")
+}
+
+// TestGroupPriceOverrideReplaceEchoTimestampsPG P3 审 I1 的 service 面（PUT 响应
+// 回显源）：ReplaceGroupPriceOverride 的返回值规则 CreatedAt/UpdatedAt 必须非零，
+// 且与随后 GetGroupPriceOverride（管理面 GET 的权威读）逐字段相等：
+// Mode / Seq / 每条规则效果 / 时间戳。
+func TestGroupPriceOverrideReplaceEchoTimestampsPG(t *testing.T) {
+	dsn := pgtest.Clone(t)
+	ctx := context.Background()
+	pool := pgtest.OpenPool(t, dsn)
+	db := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = db.Close() })
+	repos, err := repository.NewWithPG(t.Context(), entsql.OpenDB(dialect.Postgres, db), false, pool)
+	require.NoError(t, err)
+	svc := New(Deps{Store: repos, Invalidate: NopInvalidator{}, EmailCodeStore: testEmailCodes})
+
+	g, err := repos.Groups.CreateGroup(ctx, &domain.Group{Name: "gpo-echo-pg", Visibility: domain.GroupVisibilityPublic})
+	require.NoError(t, err)
+
+	// 无基底模型（standalone）：条件规则两条（其一带 multiplier）+ 恰好一条无条件
+	// 规则排最后且 token 面完整（④c/④d/④e/④f）。
+	mult := 12000
+	ctxMin := int64(1000)
+	input, output := int64(3), int64(7)
+	rules := []*domain.PriceVariant{
+		{Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(900000))},
+		{Seq: 2, CtxMin: &ctxMin, MultBP: &mult},
+		{Seq: 3, SetInputPerM: &input, SetOutputPerM: &output},
+	}
+	mode := domain.PriceModeToken
+	echo, err := svc.ReplaceGroupPriceOverride(ctx, g.ID, "gpo-echo-pg-model", &mode, rules)
+	require.NoError(t, err)
+	require.NotNil(t, echo)
+	require.Equal(t, g.ID, echo.GroupID)
+	require.Equal(t, "gpo-echo-pg-model", echo.Model)
+	require.NotNil(t, echo.Mode)
+	require.Equal(t, mode, *echo.Mode)
+	require.Len(t, echo.Rules, 3)
+	for i, rule := range echo.Rules {
+		require.False(t, rule.CreatedAt.IsZero(), "PUT 回显规则 %d 的 created_at 不得为零值", i)
+		require.False(t, rule.UpdatedAt.IsZero(), "PUT 回显规则 %d 的 updated_at 不得为零值", i)
+	}
+
+	got, err := svc.GetGroupPriceOverride(ctx, g.ID, "gpo-echo-pg-model")
+	require.NoError(t, err)
+	require.Equal(t, echo.Mode, got.Mode, "PUT 回显 Mode 必须等于随后 GET（含 nil 归一语义）")
+	require.Len(t, got.Rules, len(echo.Rules))
+	for i := range echo.Rules {
+		require.Equal(t, echo.Rules[i].Seq, got.Rules[i].Seq)
+		require.Equal(t, echo.Rules[i].ServiceTier, got.Rules[i].ServiceTier)
+		require.Equal(t, echo.Rules[i].SetInputPerM, got.Rules[i].SetInputPerM)
+		require.Equal(t, echo.Rules[i].SetOutputPerM, got.Rules[i].SetOutputPerM)
+		require.Equal(t, echo.Rules[i].MultBP, got.Rules[i].MultBP)
+		require.Equal(t, echo.Rules[i].CreatedAt, got.Rules[i].CreatedAt,
+			"PUT 回显 created_at 必须等于随后 GET 的持久化真值")
+		require.Equal(t, echo.Rules[i].UpdatedAt, got.Rules[i].UpdatedAt,
+			"PUT 回显 updated_at 必须等于随后 GET 的持久化真值")
+	}
 }

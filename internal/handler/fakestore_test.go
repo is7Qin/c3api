@@ -92,6 +92,11 @@ type fakeStore struct {
 	// groupPriceOverrides 分组级价格覆盖（spec group-price-override §7.1）：key =
 	// groupID → model；装载第三路/读面 fake（handler 侧只需 PricingStore 读方法）。
 	groupPriceOverrides map[int64]map[string]*domain.GroupPriceOverride
+	// groupPriceStoreErr 注入覆盖读面普通存储错误（500 透传契约用例：未命中哨兵
+	// 的错误必须 500 "internal error"，不泄露内部细节）。
+	groupPriceStoreErr error
+	// priceEntryErr 注入 GetPriceEntry 普通错误（PUT 的 ④ 基底读取失败 → 500）。
+	priceEntryErr error
 	// tplExts/accExts 模板/账号类型化扩展（key = 父 id，镜像仓库 1:1 唯一索引）。
 	tplExts        map[int64]*domain.TemplateExt
 	accExts        map[int64]*domain.AccountExt
@@ -2813,6 +2818,9 @@ func (f *fakeStore) ListPriceEntries(_ context.Context, q repository.ListQuery, 
 	return all, int64(len(all)), nil
 }
 func (f *fakeStore) GetPriceEntry(_ context.Context, model string) (*domain.PriceEntry, error) {
+	if f.priceEntryErr != nil {
+		return nil, f.priceEntryErr // 注入普通存储错误（PUT ③④ 读取失败 → 500）
+	}
 	if e, ok := f.priceEntries[model]; ok {
 		return e, nil
 	}
