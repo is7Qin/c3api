@@ -127,14 +127,16 @@ func Head() (version int64, phase string) {
 //     本二进制依赖 probe_rules 表 ⇒ 要求 head ≥ 7（不是 ≥ 6，6 在合并后的历史里
 //     是 tier-force，建不出这两张表）。
 //   - 8 = `0008_group_price_overrides`（group_price_overrides /
-//     group_price_override_rules 两张 raw SQL 表）。判据与 7 同型，而且更硬：
-//     定价快照装载是**启动装配期**的无条件第三路查询（group_price_overrides
-//     INNER JOIN group_price_override_rules，见规格 §5.2）；head=7 的库上它会
-//     42P01 ⇒ loadPricingSnapshot 失败 ⇒ 价格快照 nil ⇒ 所有需计价模型 402
-//     （不是「探测页 500」那种可绕过的功能面，而是全站收费面静默失能）。所以本特性
-//     的迁移与版本水位必须同发布序列落地：先 `-migrate up` 再上新二进制，绝不允许
-//     「起来了但价格全 402」。注意本迁移同样不建 ent 实体（raw SQL 面），水位是
-//     二进制依赖这两张表的唯一保证（与 0007 同理，ent 自动迁移看不到）。
+//     group_price_override_rules 两张 raw SQL 表）。判据与 7 同型：它们同样不建
+//     ent 实体（raw SQL 面、无 ent schema），ent 自动迁移看不到这两张表。按规格
+//     §5.2 的规划，本特性**后续期（P2 起）**实现的定价快照装载会在启动装配期
+//     无条件查询这两张表（group_price_overrides INNER JOIN
+//     group_price_override_rules）；该装载代码与本迁移处于同一发布序列，届时
+//     head=7 的库上就是 42P01 ⇒ loadPricingSnapshot 失败 ⇒ 价格快照 nil ⇒ 所有
+//     需计价模型 402。因此迁移与版本水位必须同发布序列落地：先 `-migrate up` 再
+//     上新二进制，绝不允许「起来了但价格全 402」。注意：当前 P1 只建表、**尚无**
+//     装载查询（装载在 P2），此处抬水位是让后续 P2 的装配不被旧库放行——水位是
+//     二进制依赖这两张表的唯一保证（与 0007 同理）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以

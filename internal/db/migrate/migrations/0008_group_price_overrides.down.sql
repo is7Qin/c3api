@@ -8,7 +8,10 @@
 -- 已不存在的表（42P01）⇒ 快照 nil ⇒ 所有需计价模型 402。
 SET search_path = public;
 
--- 先删子表：它有指向父表的外键；反过来删会先丢父表再被规则表的外键挡住（或级联
--- 掉子表，取决于约束方向——显式顺序让 down 在任何 PG 版本下都是同一条路径）。
+-- 先删子表：group_price_override_rules.override_id 有指向父表的外键，PG 的
+-- `DROP TABLE` 在父表仍被引用时会拒绝执行（2BP01 dependent_objects_still_exist），
+-- 除非显式 `DROP ... CASCADE`；down 不依赖 CASCADE 的隐式删除，先删子表让回滚
+-- 路径在任何 PG 版本下都是同一条（规则行随子表一起消失）。注意：FK 上的
+-- ON DELETE CASCADE 只作用于删**行**，不作用于删**表**。
 DROP TABLE IF EXISTS public.group_price_override_rules;
 DROP TABLE IF EXISTS public.group_price_overrides;
