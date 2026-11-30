@@ -4,11 +4,15 @@
 
 package service
 
-// probe_rule_worker_test.go 钉住 worker 的三条语义（spec §8.3）：
+// probe_rule_worker_test.go 钉住 worker 的语义（spec probe-conditions §5.2/§5.3/§7）：
 //
-//	TestRuleBusyIsSkipNotFail            忙 ⇒ 零状态行写入（不产生 ProbeResult）
-//	TestLockBusyDoesNotAdvanceNextDue   锁失败 ⇒ 零状态行、零 AdvanceDueBulk
-//	TestSkipAdvancesNextDue             预算/单飞跳过 ⇒ 恰好一次批量推进
+//	TestRuleBusyIsSkipNotFail              忙 ⇒ 零状态行写入（不产生 ProbeResult）
+//	TestLockBusyDoesNotAdvanceNextDue      锁失败 ⇒ 零状态行、零 AdvanceDueBulk
+//	TestSkipAdvancesNextDue                预算/单飞跳过 ⇒ 恰好一次批量推进
+//	TestSaveStateOnRealProbe               真探过才写状态格（含七事实列 + probed_at）
+//	TestWorkerSkipsCorruptRuleAndRunsOthers 脏 targets ⇒ 只跳过那一条规则
+//	TestWorkerRefreshesConditionsAtBatchEnd 批末只重算本 tick 真探过的账号
+//	TestProbeRuleStatsCounters             八计数（A19）
 //
 // 用记账 fake 而不是真库：这里要断言的是「调了几次、参数是什么」，「零调用」这类
 // 断言在 fake 上是精确的。
@@ -16,6 +20,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -30,10 +35,13 @@ import (
 type fakeProbeRuleStore struct {
 	mu sync.Mutex
 
-	rules     []domain.ProbeRule
-	listErr   error
-	due       []repository.DueRow
-	dueErr    error
+	rules   []domain.ProbeRule
+	corrupt map[int64]bool
+	listErr error
+	due     []repository.DueRow
+	dueErr  error
+	// lockBusy 里的 ruleID 模拟「别的实例持锁」（ok=false）；lockErr 注入故障。
+	lockBusy  map[int64]bool
 	lockOK    bool
 	lockErr   error
 	lockCalls int
@@ -43,74 +51,59 @@ type fakeProbeRuleStore struct {
 	advanced     [][]repository.AdvanceDue
 	advanceCalls int
 
-	// captured 记录 DueAndMissing 收到的作用域（钉住 §3.2「必须带 owner scope」）。
-	capturedScope domain.AccountScope
-	capturedLimit int
-	capturedRev   int64
-	// capturedGroup 记录 DueAndMissing 收到的分组（§9.1 三态：nil = 不过滤）。
-	// dueCalls 计数它被调用的次数：跳过语义只能靠「根本没调用」区分。
-	capturedGroup *int64
-	dueCalls      int
-	// groupCalls 记录 GetGroup 收到的 id（nil = 一次都没调）；groupErrs 按 id
-	// 注入错误（nil = 该 id 不存在，返回 repository.ErrNotFound）。
-	groupCalls []int64
-	groups     map[int64]domain.Group
-	groupErr   error
+	// captured 记录 DueAndMissing 收到的作用域与选择器（钉住 §3.2「必须带 owner
+	// scope」与 §5.1「脏值绝不当空选择器」）。
+	capturedScope   domain.AccountScope
+	capturedTargets domain.ProbeTargets
+	capturedLimit   int
+	capturedRev     int64
+	dueCalls        int
+
+	// states 是 ListProbeRuleStates 的返回（脏规则推进到期用）；statesErr 注入故障。
+	states    []domain.ProbeRuleState
+	statesErr error
+	// stateQueries 记录 ListProbeRuleStates 收到的 query。
+	stateQueries []repository.ProbeRuleStateQuery
+
+	// refreshCalls 记录 RefreshProbeConditions 调用；refreshDeleted 是返回的删除行数。
+	refreshCalls   [][]int64
+	refreshDeleted int64
+	refreshErr     error
 
 	// lockCh 在每次 AcquireRuleTickLock 被调用时**非阻塞**投递一次（容量 1，
 	// 只关心「至少发生过一次」）。用 channel 屏障替代 sleep 轮询（仓库红线 9）。
 	lockCh chan struct{}
 }
 
-func (f *fakeProbeRuleStore) ListEnabledProbeRules(context.Context) ([]domain.ProbeRule, error) {
-	return f.rules, f.listErr
-}
-
-// GetGroup 只认 groups 里显式登记的 id；其余一律 repository.ErrNotFound
-// （与真 repo 的 errMissingID 同形）。groupErr 用于注入 DB 故障。
-func (f *fakeProbeRuleStore) GetGroup(_ context.Context, id int64) (*domain.Group, error) {
+func (f *fakeProbeRuleStore) ListEnabledProbeRules(context.Context) ([]repository.ProbeRuleRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.groupCalls = append(f.groupCalls, id)
-	if f.groupErr != nil {
-		return nil, f.groupErr
+	if f.listErr != nil {
+		return nil, f.listErr
 	}
-	g, ok := f.groups[id]
-	if !ok {
-		return nil, repository.ErrNotFound
+	out := make([]repository.ProbeRuleRow, 0, len(f.rules))
+	for _, rule := range f.rules {
+		row := repository.ProbeRuleRow{Rule: rule}
+		if f.corrupt[rule.ID] {
+			row.Rule.Targets = domain.ProbeTargets{}
+			row.Rule.TargetsCorrupt = true
+			row.TargetsErr = errFakeTargetsCorrupt
+		}
+		out = append(out, row)
 	}
-	return &g, nil
+	return out, nil
 }
 
-func (f *fakeProbeRuleStore) DueAndMissing(_ context.Context, _ int64, ruleRevision int64, groupID *int64,
+func (f *fakeProbeRuleStore) DueAndMissing(_ context.Context, _ int64, ruleRevision int64, targets domain.ProbeTargets,
 	ownerScope domain.AccountScope, _ time.Time, limit int) ([]repository.DueRow, error) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.capturedScope = ownerScope
+	f.capturedTargets = targets
 	f.capturedLimit = limit
 	f.capturedRev = ruleRevision
-	f.capturedGroup = groupID
 	f.dueCalls++
-	f.mu.Unlock()
 	return f.due, f.dueErr
-}
-
-// snapGroup 返回 DueAndMissing 收到的分组（非 nil 时拷贝值）与调用次数。
-func (f *fakeProbeRuleStore) snapGroup() (*int64, int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var g *int64
-	if f.capturedGroup != nil {
-		v := *f.capturedGroup
-		g = &v
-	}
-	return g, f.dueCalls
-}
-
-// snapGroupCalls 返回 GetGroup 收到的 id 序列。
-func (f *fakeProbeRuleStore) snapGroupCalls() []int64 {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]int64(nil), f.groupCalls...)
 }
 
 func (f *fakeProbeRuleStore) SaveState(_ context.Context, s domain.ProbeRuleState) error {
@@ -131,7 +124,7 @@ func (f *fakeProbeRuleStore) AdvanceDueBulk(_ context.Context, rows []repository
 	return int64(len(rows)), nil
 }
 
-func (f *fakeProbeRuleStore) AcquireRuleTickLock(context.Context, int64) (func(), bool, error) {
+func (f *fakeProbeRuleStore) AcquireRuleTickLock(_ context.Context, ruleID int64) (func(), bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lockCalls++
@@ -144,10 +137,30 @@ func (f *fakeProbeRuleStore) AcquireRuleTickLock(context.Context, int64) (func()
 	if f.lockErr != nil {
 		return nil, false, f.lockErr
 	}
-	if !f.lockOK {
+	if f.lockBusy[ruleID] || !f.lockOK {
 		return nil, false, nil
 	}
 	return func() {}, true, nil
+}
+
+func (f *fakeProbeRuleStore) ListProbeRuleStates(_ context.Context, q repository.ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stateQueries = append(f.stateQueries, q)
+	if f.statesErr != nil {
+		return nil, 0, f.statesErr
+	}
+	return f.states, int64(len(f.states)), nil
+}
+
+func (f *fakeProbeRuleStore) RefreshProbeConditions(_ context.Context, accountIDs []int64) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refreshCalls = append(f.refreshCalls, append([]int64(nil), accountIDs...))
+	if f.refreshErr != nil {
+		return 0, f.refreshErr
+	}
+	return f.refreshDeleted, nil
 }
 
 func (f *fakeProbeRuleStore) snap() (saved []domain.ProbeRuleState, advanceCalls int, advanced [][]repository.AdvanceDue) {
@@ -157,13 +170,27 @@ func (f *fakeProbeRuleStore) snap() (saved []domain.ProbeRuleState, advanceCalls
 		append([][]repository.AdvanceDue(nil), f.advanced...)
 }
 
+func (f *fakeProbeRuleStore) snapRefresh() [][]int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]int64(nil), f.refreshCalls...)
+}
+
+func (f *fakeProbeRuleStore) snapDue() (domain.ProbeTargets, domain.AccountScope, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.capturedTargets, f.capturedScope, f.dueCalls
+}
+
 // fakeRuleProber 按 accountID 返回预设结果。
 type fakeRuleProber struct {
 	mu sync.Mutex
-	// results 键 = accountID；缺失 = 该账号返回 err（默认是 skip）。
+	// results 键 = accountID；缺失 = 该账号返回 errs[accountID]（再缺省 = 预算跳过）。
 	results map[int64]domain.ProbeResult
 	errs    map[int64]error
 	calls   []int64
+	// stats 与 worker 共享（生产里就是 Service 的那一份）。
+	stats *probeRuleStats
 }
 
 func (f *fakeRuleProber) ProbeAccountForRule(_ context.Context, _ domain.ProbeRule, accountID int64) (*domain.ProbeResult, error) {
@@ -175,7 +202,7 @@ func (f *fakeRuleProber) ProbeAccountForRule(_ context.Context, _ domain.ProbeRu
 	}
 	res, ok := f.results[accountID]
 	if !ok {
-		return nil, errProbeSkip
+		return nil, errProbeSkipBudget
 	}
 	return &res, nil
 }
@@ -186,11 +213,20 @@ func (f *fakeRuleProber) called() []int64 {
 	return append([]int64(nil), f.calls...)
 }
 
+// probeRuleCounters 让 worker 与替身共享同一份计数（生产实现是 *Service）。
+func (f *fakeRuleProber) probeRuleCounters() *probeRuleStats {
+	if f.stats == nil {
+		f.stats = &probeRuleStats{}
+	}
+	return f.stats
+}
+
 // testRule 是一条普通的启用规则。
 func testRule() domain.ProbeRule {
 	return domain.ProbeRule{
 		ID: 11, OwnerUID: 0, Name: "r", Model: "m", Prompt: "answer 21",
-		ExpectRegex: `^21$`, IntervalS: 60, Enabled: true, Revision: 3,
+		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
+		IntervalS: 60, Enabled: true, Revision: 3,
 	}
 }
 
@@ -205,7 +241,7 @@ func dueRow(accountID int64, withState bool) repository.DueRow {
 }
 
 // TestRuleBusyIsSkipNotFail 是「忙是 skip 不是 fail」的锚点（spec §8.3）：
-// ProbeAccountForRule 返回 errProbeSkip 时**零状态行写入**。
+// ProbeAccountForRule 返回 skip 哨兵时**零状态行写入**。
 //
 // 「忙」被当成 fail 会让健康账号三轮刷成 degraded：一次排队失败落
 // fail + reason="probe busy" 并 +1，而 account_answer_failures 不该被它推动
@@ -217,7 +253,7 @@ func TestRuleBusyIsSkipNotFail(t *testing.T) {
 		lockOK: true,
 		due:    []repository.DueRow{dueRow(1, false), dueRow(2, false)},
 	}
-	// 两个账号都「忙」（fake 的默认行为就是返回 errProbeSkip）。
+	// 两个账号都「忙」（fake 的默认行为就是返回 errProbeSkipBudget）。
 	prober := &fakeRuleProber{}
 
 	w := newProbeRuleWorker(store, prober)
@@ -227,19 +263,22 @@ func TestRuleBusyIsSkipNotFail(t *testing.T) {
 	require.Empty(t, saved, "跳过**不得**写任何状态行（忙不是 fail）")
 	require.Equal(t, []int64{1, 2}, prober.called(), "两个账号都被尝试过")
 	require.Equal(t, 1, advanceCalls, "跳过必须推进 next_due_at——**恰好一次批量调用**，不是 N 次")
+	require.Equal(t, int64(2), prober.stats.skippedBudget.Load(), "两次预算跳过必须计入 skipped_budget")
+	require.Zero(t, prober.stats.skippedFlight.Load())
 }
 
 // TestLockBusyDoesNotAdvanceNextDue：AcquireRuleTickLock 返回 ok=false ⇒
-// **零**状态行写入、**零** AdvanceDueBulk 调用。
+// **零**状态行写入、**零** AdvanceDueBulk 调用、lock_missed +1。
 //
 // 与 skip 的语义**相反**：别的实例正在跑这条规则，它自己的 SaveState 会推进。
 // 两个实例都推 = 时间被推两次。
 func TestLockBusyDoesNotAdvanceNextDue(t *testing.T) {
 	rule := testRule()
 	store := &fakeProbeRuleStore{
-		rules:  []domain.ProbeRule{rule},
-		lockOK: false, // 另一个实例持锁
-		due:    []repository.DueRow{dueRow(1, true)},
+		rules:    []domain.ProbeRule{rule},
+		lockBusy: map[int64]bool{rule.ID: true}, // 另一个实例持锁
+		lockOK:   true,
+		due:      []repository.DueRow{dueRow(1, true)},
 	}
 	prober := &fakeRuleProber{results: map[int64]domain.ProbeResult{
 		1: {Success: true, OutputPreview: "21"},
@@ -254,6 +293,7 @@ func TestLockBusyDoesNotAdvanceNextDue(t *testing.T) {
 	require.Zero(t, advanceCalls, "锁忙 ⇒ **零** AdvanceDueBulk（时间不由本实例推进）")
 	require.Empty(t, advanced)
 	require.Empty(t, prober.called(), "锁忙 ⇒ 连探测都不该发生")
+	require.Equal(t, int64(1), prober.stats.lockMissed.Load(), "锁被占必须在运维面可见")
 }
 
 // TestLockErrorDoesNotAdvanceNextDue：锁本身报错同样不推进（DB 故障时我们连
@@ -286,7 +326,11 @@ func TestSkipAdvancesNextDue(t *testing.T) {
 		lockOK: true,
 		due:    []repository.DueRow{dueRow(1, true), dueRow(2, true), dueRow(3, true)},
 	}
-	prober := &fakeRuleProber{} // 全部跳过
+	prober := &fakeRuleProber{errs: map[int64]error{
+		1: errProbeSkipBudget,
+		2: errProbeSkipFlight,
+		3: fmt.Errorf("%w: account 3 missing", errProbeLocalUnusable),
+	}}
 
 	w := newProbeRuleWorker(store, prober)
 	w.now = func() time.Time { return now }
@@ -302,19 +346,26 @@ func TestSkipAdvancesNextDue(t *testing.T) {
 		require.Equal(t, int64(7), row.IdentityRevision, "identity_revision 必须来自**这一行**（B2）")
 		require.Equal(t, int64(3), row.RuleRevision)
 	}
+	// 三种跳过原因分别计数（合并会让运维看不出处置路径）。
+	require.Equal(t, int64(1), prober.stats.skippedBudget.Load())
+	require.Equal(t, int64(1), prober.stats.skippedFlight.Load())
+	require.Equal(t, int64(1), prober.stats.localUnusable.Load())
+	require.Empty(t, store.snapRefresh(), "没有真探过的账号 ⇒ 不重算条件")
 }
 
-// TestSaveStateOnRealProbe：真探过的才写状态格，且 next_due_at 带 jitter。
+// TestSaveStateOnRealProbe：真探过的才写状态格，且 next_due_at 带 jitter；
+// 七个事实列 + probed_at 必须一次写全（跳过路径不写 probed_at）。
 func TestSaveStateOnRealProbe(t *testing.T) {
 	rule := testRule()
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	store := &fakeProbeRuleStore{
-		rules:  []domain.ProbeRule{rule},
-		lockOK: true,
-		due:    []repository.DueRow{dueRow(1, false)},
+		rules:          []domain.ProbeRule{rule},
+		lockOK:         true,
+		due:            []repository.DueRow{dueRow(1, false)},
+		refreshDeleted: 1,
 	}
 	prober := &fakeRuleProber{results: map[int64]domain.ProbeResult{
-		1: {Success: true, OutputPreview: "21"},
+		1: {Success: true, OutputPreview: "21", LatencyMS: 120, StatusCode: 200},
 	}}
 
 	w := newProbeRuleWorker(store, prober)
@@ -329,12 +380,29 @@ func TestSaveStateOnRealProbe(t *testing.T) {
 	require.Equal(t, int64(7), saved[0].IdentityRevision)
 	require.Equal(t, int64(3), saved[0].RuleRevision)
 	require.Equal(t, now, saved[0].ObservedAt)
+	// 事实列（唯一写点由 SaveState 承载，worker 只负责把 Observe 的产物投影上去）。
+	require.Equal(t, domain.ProbeConditionStatusTrue, saved[0].AvailabilityStatus)
+	require.Equal(t, domain.ProbeConditionStatusTrue, saved[0].AssertionStatus)
+	require.Equal(t, int64(120), saved[0].LatencyMS)
+	require.Equal(t, 200, saved[0].StatusCode)
+	require.Empty(t, saved[0].ErrorClass)
+	require.False(t, saved[0].PreviewTruncated)
+	require.NotNil(t, saved[0].ProbedAt, "真探测必须写 probed_at")
+	require.Equal(t, now, *saved[0].ProbedAt)
 
 	// next_due_at = now + interval + jitter（jitter 可正可负）。
 	wantBase := now.Add(60 * time.Second)
 	delta := saved[0].NextDueAt.Sub(wantBase)
 	require.LessOrEqual(t, delta.Abs(), 30*time.Second,
 		"next_due_at 必须落在 now+interval±span 内（span 至少一个 tick）")
+
+	// 批末条件重算只针对真探过的账号；成功 ⇒ conditions_refreshed/Deleted 计数。
+	refresh := store.snapRefresh()
+	require.Len(t, refresh, 1)
+	require.Equal(t, []int64{1}, refresh[0])
+	require.Equal(t, int64(1), prober.stats.probed.Load())
+	require.Equal(t, int64(1), prober.stats.conditionsRefreshed.Load())
+	require.Equal(t, int64(1), prober.stats.conditionsDeleted.Load())
 }
 
 // TestHintIsFailNotSkip：真结论（含 fail）必须写状态格——不能把 fail 也当 skip。
@@ -359,8 +427,9 @@ func TestHintIsFailNotSkip(t *testing.T) {
 	require.Equal(t, 1, saved[0].ConsecutiveAnswerFailures)
 }
 
-// TestRealErrorAlsoAdvancedNotJudged：真错（账号缺失等）只推进到期时刻，
-// **不写判定列**——这不是探测结论，不该污染降智计数。
+// TestRealErrorAlsoAdvancedNotJudged：真错（DB 故障等）只推进到期时刻，
+// **不写判定列**——这不是探测结论，不该污染降智计数，也**不计入** local_unusable
+// （那一格只留给确定性事实）。
 func TestRealErrorAlsoAdvancedNotJudged(t *testing.T) {
 	store := &fakeProbeRuleStore{
 		rules:  []domain.ProbeRule{testRule()},
@@ -368,7 +437,7 @@ func TestRealErrorAlsoAdvancedNotJudged(t *testing.T) {
 		due:    []repository.DueRow{dueRow(1, false)},
 	}
 	prober := &fakeRuleProber{errs: map[int64]error{
-		1: errors.New("service: account 1 has no template"),
+		1: errors.New("service: db unavailable"),
 	}}
 	w := newProbeRuleWorker(store, prober)
 	w.Tick(context.Background())
@@ -377,11 +446,13 @@ func TestRealErrorAlsoAdvancedNotJudged(t *testing.T) {
 	require.Empty(t, saved, "真错不写判定列")
 	require.Equal(t, 1, advanceCalls)
 	require.Len(t, advanced[0], 1)
+	require.Zero(t, prober.stats.localUnusable.Load(), "非确定性错误不得计入 local_unusable")
 }
 
-// TestDueAndMissingCarriesRuleOwnerScope：worker 必须按**规则行**的 owner 物化
-// 账号集合（§3.2 禁止 context.Background() 现算）。
-func TestDueAndMissingCarriesRuleOwnerScope(t *testing.T) {
+// TestDueAndMissingCarriesTargetsAndOwnerScope：worker 必须按**规则行**的 owner
+// 物化账号集合（§3.2 禁止 context.Background() 现算），并把**规则的选择器**
+// 原样传给 DueAndMissing（选择器是命中集的唯一事实源）。
+func TestDueAndMissingCarriesTargetsAndOwnerScope(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		ownerUID int64
@@ -394,134 +465,158 @@ func TestDueAndMissingCarriesRuleOwnerScope(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rule := testRule()
 			rule.OwnerUID = tc.ownerUID
+			rule.Targets = domain.ProbeTargets{Groups: []int64{5}, Accounts: []int64{9}}
 			store := &fakeProbeRuleStore{rules: []domain.ProbeRule{rule}, lockOK: true}
 			w := newProbeRuleWorker(store, &fakeRuleProber{})
 			w.Tick(context.Background())
 
-			require.Equal(t, tc.wantSet, store.capturedScope.Set,
+			targets, scope, calls := store.snapDue()
+			require.Equal(t, 1, calls)
+			require.Equal(t, tc.wantSet, scope.Set,
 				"作用域必须来自规则 owner_uid（不是 tick 的 ctx）")
-			require.Equal(t, tc.wantUID, store.capturedScope.OwnerUID)
-			require.Equal(t, maxAccountsPerTickPerRule, store.capturedLimit,
-				"批大小上限必须由 worker 显式传递")
-			require.Equal(t, rule.Revision, store.capturedRev,
-				"revision 必须是规则的当前 revision（fencing）")
+			require.Equal(t, tc.wantUID, scope.OwnerUID)
+			require.Equal(t, rule.Targets, targets, "选择器必须原样传给 DueAndMissing")
 		})
 	}
 }
 
-// TestWorkerResolvesRuleGroupLiveness 是 **I-1 的行为锚点**（spec §9.1）。
+// TestWorkerSkipsCorruptRuleAndRunsOthers 是 A19 的第一面（worker 侧）：
+// 一条 targets 脏的规则**只跳过自己**，其它规则照跑，并且它的历史命中集到期被推进。
 //
-// 缺陷：规则绑定的分组被**软删**后，界面显示「全部账号」（ListGroups 过滤
-// deleted_at ⇒ 下拉里没有这个组），实际却只探该组账号（probe_rules.group_id
-// 仍指着它）。硬删由 FK ON DELETE SET NULL 退化为全部账号，软删不触发外键 ⇒
-// 同一个业务事件（「这个分组不再存在」）在两条路径上语义不一致。
-//
-// 判据全部落在 DueAndMissing **实际收到什么**：
-//
-//	存活分组    ⇒ 收到 &id（仍然只探该组）
-//	已软删分组  ⇒ 收到 nil（退化为全部账号，与硬删一致）
-//	分组不存在  ⇒ 收到 nil（同上）
-//	group_id=0  ⇒ 收到 nil 且**照常调用**（防御性分支：0 无法入库——
-//	              probe_rules.group_id 是 groups(id) 外键，groups.id 从 1 起；
-//	              写入面也把 0 归一成 NULL）
-//	GetGroup 报错 ⇒ **根本没调用** DueAndMissing（跳过，不扩大探测范围）
-//
-// 变异判别力：把 resolveProbeRuleGroupID 换回裸传 rule.GroupID ⇒ 「已软删」「不存在」
-// 两条子用例红（收到 &id 而不是 nil），「group_id=0」那条保持绿（它本就传 &0 ⇒
-// 归一后仍是 nil）——这正是「三态不能合并」的证据。
-func TestWorkerResolvesRuleGroupLiveness(t *testing.T) {
-	liveID := int64(42)
-	goneID := int64(43)
-	zeroID := int64(0)
-	brokenID := int64(44)
-	deletedAt := time.Now()
+// fail-closed 的核心断言：脏规则**不得**调用 DueAndMissing——空选择器的语义是
+// 「该 owner 名下全部账号」，把脏值当空选择器求解就是 fail-open。
+func TestWorkerSkipsCorruptRuleAndRunsOthers(t *testing.T) {
+	bad := testRule()
+	bad.ID = 1
+	good := testRule()
+	good.ID = 2
 
-	// newStore 造一个「锁能抢到 + 有一个候选账号」的 store，规则绑定 groupID。
-	newStore := func(groupID *int64, groups map[int64]domain.Group, groupErr error) *fakeProbeRuleStore {
-		rule := testRule()
-		rule.GroupID = groupID
-		return &fakeProbeRuleStore{
-			rules:    []domain.ProbeRule{rule},
-			lockOK:   true,
-			due:      []repository.DueRow{dueRow(1, false)},
-			groups:   groups,
-			groupErr: groupErr,
-		}
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	store := &fakeProbeRuleStore{
+		rules:   []domain.ProbeRule{bad, good},
+		corrupt: map[int64]bool{bad.ID: true},
+		lockOK:  true,
+		due:     []repository.DueRow{dueRow(5, true)},
+		// 脏规则的历史命中集：两条状态行（推进的对象）。
+		states: []domain.ProbeRuleState{
+			{RuleID: bad.ID, AccountID: 5, IdentityRevision: 7},
+			{RuleID: bad.ID, AccountID: 6, IdentityRevision: 8},
+		},
+	}
+	prober := &fakeRuleProber{results: map[int64]domain.ProbeResult{
+		5: {Success: true, OutputPreview: "21"},
+	}}
+
+	w := newProbeRuleWorker(store, prober)
+	w.now = func() time.Time { return now }
+	w.Tick(context.Background())
+
+	require.Equal(t, int64(1), prober.stats.targetsCorrupt.Load(),
+		"脏规则必须计入 targets_corrupt")
+	require.Equal(t, []int64{5}, prober.called(),
+		"其它规则照跑（脏规则不占勾）")
+	saved, _, _ := store.snap()
+	require.Len(t, saved, 1, "只有干净规则写了状态行")
+
+	// 脏规则的历史命中集到期被推进：恰好一次批量调用、两条。
+	_, _, advanced := store.snap()
+	require.Len(t, advanced, 1, "干净规则真探过 ⇒ 不进 skipped 批量；只有脏规则推进了一次")
+	require.Len(t, advanced[0], 2)
+	for _, row := range advanced[0] {
+		require.Equal(t, bad.ID, row.RuleID)
+		require.Equal(t, now.Add(tickPeriod), row.NextDue)
+	}
+	// **关键**：脏规则一次都没有走到 DueAndMissing；干净规则走了一次，且拿到的是
+	// 它自己的选择器（不是空）。
+	targets, _, calls := store.snapDue()
+	require.Equal(t, 1, calls, "脏规则不得用它不可读的选择器去查询命中集")
+	require.Equal(t, good.Targets, targets)
+}
+
+// TestWorkerRefreshesConditionsAtBatchEnd：批末只重算**本 tick 真探过**的账号
+// （跳过/失败的不参与），且刷新失败不进错误路径（只是少记一次计数）。
+func TestWorkerRefreshesConditionsAtBatchEnd(t *testing.T) {
+	rule := testRule()
+	store := &fakeProbeRuleStore{
+		rules:  []domain.ProbeRule{rule},
+		lockOK: true,
+		due:    []repository.DueRow{dueRow(1, false), dueRow(2, false)},
+	}
+	prober := &fakeRuleProber{
+		results: map[int64]domain.ProbeResult{1: {Success: true, OutputPreview: "21"}},
+		errs:    map[int64]error{2: errProbeSkipFlight},
+	}
+	w := newProbeRuleWorker(store, prober)
+	w.Tick(context.Background())
+
+	refresh := store.snapRefresh()
+	require.Len(t, refresh, 1, "一次批量刷新（不是逐账号）")
+	require.Equal(t, []int64{1}, refresh[0], "只有真探过的账号参与重算")
+
+	// 刷新失败：不影响 tick（不 panic、不写更多东西），只是计数不动。
+	store.refreshErr = errors.New("db down")
+	prober.stats.conditionsRefreshed.Store(0)
+	prober.calls = nil
+	store.saved = nil
+	store.refreshCalls = nil
+	w.Tick(context.Background())
+	require.Zero(t, prober.stats.conditionsRefreshed.Load(),
+		"刷新失败只体现为计数差额（§5.3 best-effort）")
+}
+
+// TestProbeRuleStatsCounters 是 A19 的主体：八个计数一次覆盖。
+func TestProbeRuleStatsCounters(t *testing.T) {
+	okRule := testRule()
+	okRule.ID = 1
+	busyRule := testRule()
+	busyRule.ID = 2
+	busyRule.Name = "busy"
+	corruptRule := testRule()
+	corruptRule.ID = 3
+	corruptRule.Name = "corrupt"
+
+	store := &fakeProbeRuleStore{
+		rules:   []domain.ProbeRule{okRule, busyRule, corruptRule},
+		corrupt: map[int64]bool{corruptRule.ID: true},
+		lockOK:  true,
+		lockBusy: map[int64]bool{
+			// busyRule 的锁被别的实例占着 ⇒ lock_missed。
+			busyRule.ID: true,
+		},
+		due:            []repository.DueRow{dueRow(5, false)},
+		refreshDeleted: 3,
+		states:         []domain.ProbeRuleState{{RuleID: corruptRule.ID, AccountID: 6, IdentityRevision: 9}},
+	}
+	prober := &fakeRuleProber{results: map[int64]domain.ProbeResult{
+		5: {Success: true, OutputPreview: "21"},
+	}}
+	// 让 busyRule 之前的那条「预算/单飞/本地不可用」三类也各记一次：改用一条
+	// 额外规则做不到（它要有锁），因此在 okRule 的批里塞三种结果。
+	store.due = []repository.DueRow{dueRow(5, false), dueRow(6, false), dueRow(7, false), dueRow(8, false)}
+	prober.errs = map[int64]error{
+		6: errProbeSkipBudget,
+		7: errProbeSkipFlight,
+		8: fmt.Errorf("%w: account 8 missing", errProbeLocalUnusable),
 	}
 
-	t.Run("存活分组 ⇒ 仍传该组 id", func(t *testing.T) {
-		store := newStore(&liveID, map[int64]domain.Group{liveID: {ID: liveID}}, nil)
-		w := newProbeRuleWorker(store, &fakeRuleProber{})
-		w.Tick(context.Background())
+	w := newProbeRuleWorker(store, prober)
+	w.Tick(context.Background())
 
-		got, _ := store.snapGroup()
-		require.NotNil(t, got, "存活分组必须仍然过滤——否则规则会悄悄扩大到全部账号")
-		require.Equal(t, liveID, *got)
-		require.Equal(t, []int64{liveID}, store.snapGroupCalls(), "存活与否必须查库确认")
-	})
+	got := prober.stats.snapshot()
+	require.Equal(t, ProbeRuleRunnerStats{
+		Probed:              1,
+		SkippedBudget:       1,
+		SkippedFlight:       1,
+		LockMissed:          1,
+		LocalUnusable:       1,
+		TargetsCorrupt:      1,
+		ConditionsRefreshed: 1,
+		ConditionsDeleted:   3,
+	}, got, "八计数的口径必须与契约的字段清单一致")
 
-	t.Run("已软删分组 ⇒ 退化为全部账号（传 nil）", func(t *testing.T) {
-		store := newStore(&goneID, map[int64]domain.Group{
-			goneID: {ID: goneID, DeletedAt: &deletedAt},
-		}, nil)
-		w := newProbeRuleWorker(store, &fakeRuleProber{})
-		w.Tick(context.Background())
-
-		got, dueCalls := store.snapGroup()
-		require.Nil(t, got,
-			"软删与硬删是同一业务事件：分组不再存活 ⇒ 规则作用于该 owner 名下全部账号"+
-				"（spec §9.1）。拿到 &id 意味着界面说「全部账号」而实际只探该组")
-		require.Equal(t, 1, dueCalls, "退化是**照常探测**（范围变宽），不是跳过")
-	})
-
-	t.Run("分组不存在 ⇒ 退化为全部账号（传 nil）", func(t *testing.T) {
-		// groups 为空 ⇒ GetGroup 返回 repository.ErrNotFound（真 repo 同形）。
-		store := newStore(&goneID, nil, nil)
-		w := newProbeRuleWorker(store, &fakeRuleProber{})
-		w.Tick(context.Background())
-
-		got, dueCalls := store.snapGroup()
-		require.Nil(t, got, "分组行已不存在（硬删未及/数据损坏）⇒ 与软删同语义：全部账号")
-		require.Equal(t, 1, dueCalls, "同上：退化是照常探测")
-	})
-
-	t.Run("group_id=0（不可能入库，防御性分支）⇒ 传 nil 且照常调用", func(t *testing.T) {
-		store := newStore(&zeroID, nil, nil)
-		w := newProbeRuleWorker(store, &fakeRuleProber{})
-		w.Tick(context.Background())
-
-		got, dueCalls := store.snapGroup()
-		require.Equal(t, 1, dueCalls,
-			"「未分组」必须**照常探测**：DueAndMissing 的 =0 分支是 NOT EXISTS（不在任何组里），"+
-				"把 0 当成「跳过」会让这条规则永远不探测")
-		require.Nil(t, got,
-			"传的是解析结果：0 在这里被归一成 nil（= 该 owner 名下全部账号）。"+
-				"注意 0 在**存储面不可能存在**（probe_rules.group_id 是 groups(id) 外键，"+
-				"groups.id 从 1 起；写入面也把 0 归一成 NULL），所以本用例钉的是防御性分支，"+
-				"不是一条真实的规则形态；把它改成 return rule.GroupID 会让 0 落到"+
-				"NOT EXISTS 分支 = 探 0 个账号 = 静默停摆")
-		require.Empty(t, store.snapGroupCalls(),
-			"**不得**对 0 调 GetGroup：GetGroup(0) 必然 ErrNotFound，"+
-				"会把它误判成「分组读失败」而跳过整条规则")
-	})
-
-	t.Run("GetGroup 读失败 ⇒ 本 tick 跳过该规则", func(t *testing.T) {
-		store := newStore(&brokenID, nil, errors.New("db down"))
-		w := newProbeRuleWorker(store, &fakeRuleProber{})
-		w.Tick(context.Background())
-
-		require.Equal(t, []int64{brokenID}, store.snapGroupCalls(),
-			"必须真的查过分组才谈得上「读失败」——否则跳过可能是锁/C1 等其它分支造成的假绿")
-
-		_, dueCalls := store.snapGroup()
-		require.Zero(t, dueCalls,
-			"分组存活状态读不出来 ⇒ **不能**猜它是「全部账号」：一次读库抖动就把只探某分组的"+
-				"规则扩大到该 owner 名下全部账号（越权探测 + 成本放大）。本 tick 跳过，下个 tick 重试")
-
-		saved, advanceCalls, _ := store.snap()
-		require.Empty(t, saved, "跳过 ⇒ 零状态行写入（我们不探测就不下结论）")
-		require.Zero(t, advanceCalls, "跳过 ⇒ 不推进 next_due_at（不假装探过）")
-	})
+	// runner 的 Stats() 必须是同一份计数（/ops/workers 的唯一数据源）。
+	r := &ProbeRuleRunner{w: w}
+	require.Equal(t, got, r.Stats(), "ProbeRuleRunner.Stats 必须直出同一份快照")
 }
 
 // TestListErrorDoesNothing：规则列表读不出来 ⇒ 本 tick 什么都不做（不推进、
@@ -557,7 +652,6 @@ func TestWorkerNilSafe(t *testing.T) {
 // 但如果 ProbeRuleRunner.Start 只是返回 nil 而不起协程，结构断言仍然会绿。
 // 所以这里钉住真实行为：Start 之后**必须**有 tick 发生。
 //
-// 用 channel/轮询替代 sleep：lockCalls 是 store 上的计数，等到它 > 0 即证 tick 跑过。
 // 用 channel 屏障替代 sleep 轮询（仓库红线 9）：store 在每次 AcquireRuleTickLock
 // 非阻塞投递一次，测试阻塞等它 —— 「等到」即证 tick 真的跑过。
 func TestProbeRuleRunnerStartActuallyTicks(t *testing.T) {
@@ -565,7 +659,6 @@ func TestProbeRuleRunnerStartActuallyTicks(t *testing.T) {
 		lockOK: true,
 		lockCh: make(chan struct{}, 1),
 		// Tick 会先列规则；**没有规则就不会走到加锁**，所以必须给一条。
-		// （这次失败恰好证明屏障是真的在看行为，而不是恒绿。）
 		rules: []domain.ProbeRule{testRule()},
 	}
 	r := NewProbeRuleRunner(store, &fakeRuleProber{})
@@ -604,9 +697,7 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 	go func() { defer close(done); w.Run(ctx) }()
 
 	// 屏障替代 sleep（仓库红线 9）：等「至少一个 tick 真的跑过」证明 Run 已进入
-	// 循环并阻塞在 select 上，再取消。原来的 sleep(10ms) 是把「调度器是否已经跑到
-	// 那行」赌在时钟上——本来就该用事件等。
-	// 注意 fake 必须带一条 rule，否则 Tick 不会走到加锁（见上面那条用例的教训）。
+	// 循环并阻塞在 select 上，再取消。
 	select {
 	case <-store.lockCh:
 	case <-time.After(2 * time.Second):

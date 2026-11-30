@@ -19,57 +19,110 @@ import (
 	"github.com/is7qin/c3api/internal/repository"
 )
 
-// 下面这些字段由需要探测规则行为的用例按需赋值；零值 = 空实现。
+// fakeStoreProbeRules 是探测规则面的可注入字段（零值 = 空实现）。
 type fakeStoreProbeRules struct {
-	probeRules          []domain.ProbeRule
-	probeRuleByID       map[int64]domain.ProbeRule
-	probeRulesErr       error
-	probeRuleStates     []domain.ProbeRuleState
-	probeRuleStatesErr  error
+	// probeRules 是 ListProbeRules/ListEnabledProbeRules 的**干净**规则集；
+	// probeRuleCorrupt 里的 id 会以「targets 解析失败」的 ProbeRuleRow 出现
+	// （一条脏规则不该让整页 500，也不该让 worker 整 tick 停摆）。
+	probeRules       []domain.ProbeRule
+	probeRuleCorrupt map[int64]bool
+	probeRuleByID    map[int64]domain.ProbeRule
+	probeRulesErr    error
+
+	probeRuleStates    []domain.ProbeRuleState
+	probeRuleStatesErr error
+	// probeRuleStateQueries 记录 ListProbeRuleStates 收到的 query（历史命中集与
+	// labels 现算都要靠它区分「读的是哪一问」）。
+	probeRuleStateQueries []repository.ProbeRuleStateQuery
+
 	probeRuleSavedState []domain.ProbeRuleState
 	probeRuleDueRows    []repository.DueRow
 	probeRuleDueErr     error
-	// probeRuleDueGroup / probeRuleDueCalls 记录 DueAndMissing 收到的分组与调用
-	// 次数（nil = 调用方要「全部账号」）。命中集判定的唯一断言面就在这里。
-	probeRuleDueGroup *int64
-	probeRuleDueCalls int
-	// probeRuleGroupErr 注入 GetGroup 的失败（nil = 按 groups 表查找）。
-	// 分组存活状态「读不出来」是**唯一**不得退化为全部账号的情形，必须能注入。
-	// GetGroup 的实现在 fakestore_test.go（fakeStore 的组面就在那里）。
-	probeRuleGroupErr  error
+	// probeRuleDueTargets 记录 DueAndMissing 收到的**选择器**（命中集判定的唯一
+	// 断言面：nil/空 = 该 owner 名下全部账号）。
+	probeRuleDueTargets domain.ProbeTargets
+	probeRuleDueCalls   int
+	capturedRuleScope   domain.AccountScope
+	capturedRuleLatest  int64
+
 	probeRuleLockOK    bool
 	probeRuleLockErr   error
 	probeRuleAdvanced  [][]repository.AdvanceDue
-	capturedRuleScope  domain.AccountScope
-	capturedRuleLatest int64
 	probeRuleCreated   domain.ProbeRule
-	// probeRuleUpdated 记录 UpdateProbeRule 收到的 in（含归一后的 GroupID）。
-	// 没有它，「update 路径也把 0 归一成 NULL」只能去读 probeRuleCreated——
-	// 那还是上一次 create 的值，断言恒真，等于没测。
-	probeRuleUpdated    domain.ProbeRule
-	probeRuleUpdateID   int64
-	probeRuleDeleteID   int64
-	probeRuleLastNextAt time.Time
+	probeRuleUpdated   domain.ProbeRule
+	probeRuleUpdateID  int64
+	probeRuleDeleteID  int64
+	probeRuleTargetErr map[int64]error
+
+	// probeTargetMatches 是 CountProbeTargetMatches 的返回（缺省 = 全部命中 1）。
+	probeTargetMatches    map[repository.ProbeTargetRef]int64
+	probeTargetMatchesErr error
+	// probeTargetMatchQueries 记录每次 CountProbeTargetMatches 收到的选择器
+	// （**整页一次往返**这条只能用调用次数钉住）。
+	probeTargetMatchQueries []domain.ProbeTargets
+
+	// probeConditionCalls 记录每次 RefreshProbeConditions 的账号批；返回的删除
+	// 行数由 probeConditionDeleted 注入。
+	probeConditionCalls   [][]int64
+	probeConditionDeleted int64
+	probeConditionErr     error
+
+	// probeAccountConditions 是 ListAccountConditions 的返回；probeAccountConditionsErr
+	// 注入 DB 故障（读面必须 500，不能返回空列表伪装「无条件」）。
+	probeAccountConditions    []domain.AccountCondition
+	probeAccountConditionsErr error
+	probeAccountConditionsIDs []int64
 }
 
 // ListProbeRules 见 ProbeRuleStore。
-func (f *fakeStore) ListProbeRules(context.Context) ([]domain.ProbeRule, error) {
+func (f *fakeStore) ListProbeRules(context.Context) ([]repository.ProbeRuleRow, error) {
 	if f.probeRulesErr != nil {
 		return nil, f.probeRulesErr
 	}
-	return f.probeRules, nil
+	return f.probeRuleRows(f.probeRules), nil
 }
 
 // GetProbeRule 见 ProbeRuleStore。
-func (f *fakeStore) GetProbeRule(_ context.Context, id int64) (domain.ProbeRule, error) {
+func (f *fakeStore) GetProbeRule(_ context.Context, id int64) (repository.ProbeRuleRow, error) {
 	if f.probeRulesErr != nil {
-		return domain.ProbeRule{}, f.probeRulesErr
+		return repository.ProbeRuleRow{}, f.probeRulesErr
 	}
-	if rule, ok := f.probeRuleByID[id]; ok {
-		return rule, nil
+	rule, ok := f.probeRuleByID[id]
+	if !ok {
+		return repository.ProbeRuleRow{}, repository.ErrNotFound
 	}
-	return domain.ProbeRule{}, repository.ErrNotFound
+	return f.probeRuleRow(rule), nil
 }
+
+// probeRuleRows 把规则集投影成读面行（含注入的 targets 解析错误）。
+func (f *fakeStore) probeRuleRows(rules []domain.ProbeRule) []repository.ProbeRuleRow {
+	out := make([]repository.ProbeRuleRow, 0, len(rules))
+	for _, rule := range rules {
+		out = append(out, f.probeRuleRow(rule))
+	}
+	return out
+}
+
+// probeRuleRow 按 probeRuleCorrupt 注入 TargetsErr（与真 repo 同点置位
+// TargetsCorrupt）。
+func (f *fakeStore) probeRuleRow(rule domain.ProbeRule) repository.ProbeRuleRow {
+	row := repository.ProbeRuleRow{Rule: rule}
+	if f.probeRuleCorrupt[rule.ID] {
+		row.Rule.Targets = domain.ProbeTargets{}
+		row.Rule.TargetsCorrupt = true
+		row.TargetsErr = errFakeTargetsCorrupt
+	}
+	return row
+}
+
+// errFakeTargetsCorrupt 模拟 domain.ParseTargets 的错误（只用于替身）。
+var errFakeTargetsCorrupt = errorString("probe targets: fake corrupt value")
+
+// errorString 是测试用的最小 error 实现（避免为一行引入 errors.New 的包级变量
+// 命名冲突）。
+type errorString string
+
+func (e errorString) Error() string { return string(e) }
 
 // CreateProbeRule 见 ProbeRuleStore。
 func (f *fakeStore) CreateProbeRule(_ context.Context, in domain.ProbeRule) (domain.ProbeRule, error) {
@@ -87,6 +140,9 @@ func (f *fakeStore) UpdateProbeRule(_ context.Context, id int64, in domain.Probe
 	if f.probeRulesErr != nil {
 		return domain.ProbeRule{}, f.probeRulesErr
 	}
+	if err, ok := f.probeRuleTargetErr[id]; ok {
+		return domain.ProbeRule{}, err
+	}
 	f.probeRuleUpdateID = id
 	in.ID = id
 	in.Revision = 2
@@ -95,69 +151,65 @@ func (f *fakeStore) UpdateProbeRule(_ context.Context, id int64, in domain.Probe
 }
 
 // DeleteProbeRule 见 ProbeRuleStore。
+//
+// 越域/缺失必须与真 repo 同形（repository.ErrNotFound 且**不**触发任何写活动）：
+// §6 的「他人规则 id ⇒ 404 且不刷新」只能在替身上精确断言。
 func (f *fakeStore) DeleteProbeRule(_ context.Context, id int64) error {
 	if f.probeRulesErr != nil {
 		return f.probeRulesErr
+	}
+	if _, ok := f.probeRuleByID[id]; !ok {
+		return repository.ErrNotFound
 	}
 	f.probeRuleDeleteID = id
 	return nil
 }
 
-// ListEnabledProbeRules 见 ProbeRuleStore（worker 面）。
-func (f *fakeStore) ListEnabledProbeRules(context.Context) ([]domain.ProbeRule, error) {
+// ListEnabledProbeRules 见 probeRuleStore（worker 面）。
+func (f *fakeStore) ListEnabledProbeRules(context.Context) ([]repository.ProbeRuleRow, error) {
 	if f.probeRulesErr != nil {
 		return nil, f.probeRulesErr
 	}
-	out := make([]domain.ProbeRule, 0, len(f.probeRules))
+	enabled := make([]domain.ProbeRule, 0, len(f.probeRules))
 	for _, rule := range f.probeRules {
 		if rule.Enabled {
-			out = append(out, rule)
+			enabled = append(enabled, rule)
 		}
 	}
-	return out, nil
+	return f.probeRuleRows(enabled), nil
 }
 
 // DueAndMissing 见 ProbeRuleStore。
 //
-// 分组三态必须被记下来（软删 ⇒ nil 与「仍然过滤该组」只能靠它区分）。拷贝值而
-// 不是保存调用方的指针：调用方（Service）手里那个指针可能被后续代码改写。
-func (f *fakeStore) DueAndMissing(_ context.Context, _ int64, ruleRevision int64, groupID *int64,
+// 选择器必须被记下来（脏值 fail-closed 与「空选择器 = 全部账号」只能靠它区分）。
+func (f *fakeStore) DueAndMissing(_ context.Context, _ int64, ruleRevision int64, targets domain.ProbeTargets,
 	ownerScope domain.AccountScope, _ time.Time, _ int) ([]repository.DueRow, error) {
 	f.capturedRuleScope = ownerScope
 	f.capturedRuleLatest = ruleRevision
 	f.probeRuleDueCalls++
-	f.probeRuleDueGroup = nil
-	if groupID != nil {
-		v := *groupID
-		f.probeRuleDueGroup = &v
-	}
+	f.probeRuleDueTargets = targets
 	return f.probeRuleDueRows, f.probeRuleDueErr
 }
 
 // SaveState 见 ProbeRuleStore。
 func (f *fakeStore) SaveState(_ context.Context, state domain.ProbeRuleState) error {
 	f.probeRuleSavedState = append(f.probeRuleSavedState, state)
-	f.probeRuleLastNextAt = state.NextDueAt
 	return nil
 }
 
 // AdvanceDueBulk 见 ProbeRuleStore。
 func (f *fakeStore) AdvanceDueBulk(_ context.Context, rows []repository.AdvanceDue) (int64, error) {
 	f.probeRuleAdvanced = append(f.probeRuleAdvanced, rows)
-	if len(rows) > 0 {
-		f.probeRuleLastNextAt = rows[0].NextDue
-	}
-	// 替身按「全部命中」回报：它不模拟 revision fencing（那是真库的职责，见
-	// probe_rule_state_pg_test.go）。返回真实行数而不是恒 0，否则任何依赖它的
-	// 断言都会在这个替身上恒假。
+	// 替身按「全部命中」回报：它不模拟 revision fencing（那是真库的职责）。
 	return int64(len(rows)), nil
 }
 
 // ListProbeRuleStates 见 ProbeRuleStore。
-func (f *fakeStore) ListProbeRuleStates(_ context.Context, _ repository.ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error) {
+func (f *fakeStore) ListProbeRuleStates(_ context.Context, q repository.ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error) {
 	if f.probeRuleStatesErr != nil {
 		return nil, 0, f.probeRuleStatesErr
 	}
+	f.probeRuleStateQueries = append(f.probeRuleStateQueries, q)
 	return f.probeRuleStates, int64(len(f.probeRuleStates)), nil
 }
 
@@ -170,4 +222,53 @@ func (f *fakeStore) AcquireRuleTickLock(context.Context, int64) (func(), bool, e
 		return nil, false, nil
 	}
 	return func() {}, true, nil
+}
+
+// CountProbeTargetMatches 见 ProbeRuleStore。
+//
+// 缺省（未注入）返回「每个引用命中 1」，这样未被用例关心的规则摘要恒为「全都
+// 命中」——需要 unmatched 的用例必须显式注入 0。
+func (f *fakeStore) CountProbeTargetMatches(_ context.Context, targets domain.ProbeTargets,
+	_ domain.AccountScope) (map[repository.ProbeTargetRef]int64, error) {
+	if f.probeTargetMatchesErr != nil {
+		return nil, f.probeTargetMatchesErr
+	}
+	f.probeTargetMatchQueries = append(f.probeTargetMatchQueries, targets)
+	out := make(map[repository.ProbeTargetRef]int64, len(targets.Groups)+len(targets.Templates)+len(targets.Accounts))
+	for _, dim := range []struct {
+		name string
+		ids  []int64
+	}{
+		{domain.ProbeTargetDimGroups, targets.Groups},
+		{domain.ProbeTargetDimTemplates, targets.Templates},
+		{domain.ProbeTargetDimAccounts, targets.Accounts},
+	} {
+		for _, id := range dim.ids {
+			ref := repository.ProbeTargetRef{Dim: dim.name, ID: id}
+			if _, injected := f.probeTargetMatches[ref]; injected {
+				out[ref] = f.probeTargetMatches[ref]
+				continue
+			}
+			out[ref] = 1
+		}
+	}
+	return out, nil
+}
+
+// RefreshProbeConditions 见 ProbeRuleStore。
+func (f *fakeStore) RefreshProbeConditions(_ context.Context, accountIDs []int64) (int64, error) {
+	f.probeConditionCalls = append(f.probeConditionCalls, append([]int64(nil), accountIDs...))
+	if f.probeConditionErr != nil {
+		return 0, f.probeConditionErr
+	}
+	return f.probeConditionDeleted, nil
+}
+
+// ListAccountConditions 见 ProbeRuleStore。
+func (f *fakeStore) ListAccountConditions(_ context.Context, accountID int64) ([]domain.AccountCondition, error) {
+	f.probeAccountConditionsIDs = append(f.probeAccountConditionsIDs, accountID)
+	if f.probeAccountConditionsErr != nil {
+		return nil, f.probeAccountConditionsErr
+	}
+	return f.probeAccountConditions, nil
 }

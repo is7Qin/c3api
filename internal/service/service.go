@@ -591,6 +591,11 @@ type Service struct {
 	// probeFlight 是规则巡检的**账号**单飞表（C1）。map 键是 accountID：上游按
 	// 账号限流，同一账号并发没有意义。
 	probeFlight *accountFlight
+	// probeRuleStats 是探测规则巡检与条件投影的八计数（spec probe-conditions §7）。
+	// **放在 Service 上**而不是 worker 上：条件重算有一半发生在**请求路径**（规则
+	// 编辑/删除的事件驱动刷新），worker 通过 probeRuleCounters() 共享同一份指针，
+	// /ops/workers 的 probeRules 段因此是单一真值源。
+	probeRuleStats probeRuleStats
 	// retention 统计面 coverage 步的保留期来源（usage_logs/err_logs/usage_stats
 	// 三表天数；New 经 Deps.Retention 一次性注入）。判定唯一入口
 	// domain.Admit 以**参数**接收它（纯函数：不读配置、不读全局）。Days(t) <= 0
