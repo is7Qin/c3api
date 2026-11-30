@@ -6,6 +6,7 @@ package repository_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,16 +26,24 @@ import (
 // 全部用例在未配置测试库时由 pgtest 自行 skip（它统一守护 DSN 的读取面）。
 
 // seedProbeRule 建一条平台规则（owner_uid=0）。
-func seedProbeRule(t *testing.T, repos *repository.Repository, name string, groupID *int64) domain.ProbeRule {
+//
+// targets 是三维选择器（空 = 该 owner 名下全部账号）；group_id 列不再被读写
+// （0008 已把既有值回填进 targets.groups，见 TestProbeObserverMigration）。
+func seedProbeRule(t *testing.T, repos *repository.Repository, name string,
+	targets domain.ProbeTargets) domain.ProbeRule {
 	t.Helper()
 	ctx := domain.WithAccountScope(context.Background(), domain.PlatformAccountScope())
 	rule, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
-		Name: name, GroupID: groupID, Model: "m", Prompt: "answer 21",
-		ExpectRegex: `^21$`, IntervalS: 60, Enabled: true,
+		Name: name, Targets: targets, Model: "m", Prompt: "answer 21",
+		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
+		IntervalS: 60, Enabled: true,
 	})
 	require.NoError(t, err)
 	return rule
 }
+
+// dueTargets 是「按规则自己的选择器查候选」的常规调用（测试里几乎总是这么用）。
+func dueTargets(rule domain.ProbeRule) domain.ProbeTargets { return rule.Targets }
 
 // TestProbeRuleFirstProbeWithoutStateRow 是 **B1 的行为锚点**（spec §8.4b）：
 // 状态表**空**、账号集合有 5 个 ⇒ DueAndMissing 返回 **5 行**，全部 HasState()==false。
@@ -47,10 +56,10 @@ func TestProbeRuleFirstProbeWithoutStateRow(t *testing.T) {
 	for _, name := range []string{"a", "b", "c", "d", "e"} {
 		seedPGAccount(t, repos, tpl.ID, name)
 	}
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 
 	rows, err := repos.ProbeRuleStates.DueAndMissing(context.Background(),
-		rule.ID, rule.Revision, nil, domain.PlatformAccountScope(), time.Now(), 256)
+		rule.ID, rule.Revision, rule.Targets, domain.PlatformAccountScope(), time.Now(), 256)
 	require.NoError(t, err)
 	require.Len(t, rows, 5, "状态表为空时，5 个账号必须全部入选（B1：驱动表是 accounts）")
 	for _, row := range rows {
@@ -74,7 +83,7 @@ func TestProbeRuleFirstProbeOrderedFirst(t *testing.T) {
 		a := seedPGAccount(t, repos, tpl.ID, name)
 		oldIDs = append(oldIDs, a.ID)
 	}
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	for _, id := range oldIDs {
 		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 			RuleID: rule.ID, AccountID: id, IdentityRevision: 1, RuleRevision: rule.Revision,
@@ -88,7 +97,7 @@ func TestProbeRuleFirstProbeOrderedFirst(t *testing.T) {
 		newIDs = append(newIDs, a.ID)
 	}
 
-	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, nil,
+	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, rule.Targets,
 		domain.PlatformAccountScope(), now, 256)
 	require.NoError(t, err)
 	require.Len(t, rows, 5)
@@ -116,7 +125,7 @@ func TestProbeRuleRevisionMismatchBecomesFirstProbe(t *testing.T) {
 	now := time.Now()
 
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	// 写一条「已答错 3 次」的旧结论，rule_revision 是当前-1。
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision - 1,
@@ -125,7 +134,7 @@ func TestProbeRuleRevisionMismatchBecomesFirstProbe(t *testing.T) {
 		NextDueAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Hour),
 	}))
 
-	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, nil,
+	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, rule.Targets,
 		domain.PlatformAccountScope(), now, 256)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
@@ -142,7 +151,7 @@ func TestProbeRuleIdentityRevisionMismatchBecomesFirstProbe(t *testing.T) {
 	now := time.Now()
 
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	// 写一条 identity_revision=1 的结论；然后把账号的 K 推进到 2。
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
@@ -151,7 +160,7 @@ func TestProbeRuleIdentityRevisionMismatchBecomesFirstProbe(t *testing.T) {
 	}))
 	setAccountIdentityRevision(t, a.ID, 2)
 
-	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, nil,
+	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, rule.Targets,
 		domain.PlatformAccountScope(), now, 256)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
@@ -175,7 +184,7 @@ func TestProbeRuleAdvanceDueBulkPerRowIdentityRevision(t *testing.T) {
 		a := seedPGAccount(t, repos, tpl.ID, name)
 		ids = append(ids, a.ID)
 	}
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	// 三行的 identity_revision 都写成 1（账号现值也是 1，全部匹配）。
 	oldDue := now.Add(-time.Minute)
 	for _, id := range ids {
@@ -262,7 +271,7 @@ func TestProbeRuleAdvanceDueBulkPerRowRevisionReallyDiffers(t *testing.T) {
 		a := seedPGAccount(t, repos, tpl.ID, name)
 		ids = append(ids, a.ID)
 	}
-	rule := seedProbeRule(t, repos, "r-dist", nil)
+	rule := seedProbeRule(t, repos, "r-dist", domain.ProbeTargets{})
 
 	// 三行状态格 revision 互不相同（11/22/33），都已到期。
 	oldDue := now.Add(-time.Minute)
@@ -339,7 +348,7 @@ func TestProbeRuleAdvanceDueBulkSameRevisionHitsAll(t *testing.T) {
 		a := seedPGAccount(t, repos, tpl.ID, name)
 		ids = append(ids, a.ID)
 	}
-	rule := seedProbeRule(t, repos, "r-same", nil)
+	rule := seedProbeRule(t, repos, "r-same", domain.ProbeTargets{})
 
 	oldDue := now.Add(-time.Minute)
 	for _, id := range ids {
@@ -375,7 +384,7 @@ func TestProbeRuleAdvanceDueBulkOnlyTouchesSchedule(t *testing.T) {
 	now := time.Now()
 
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
 		Outcome: domain.ProbeOutcomeFail, Reason: "", ConsecutiveFailures: 2, ConsecutiveAnswerFailures: 2,
@@ -407,13 +416,13 @@ func TestProbeRuleSkipAdvancesNextDue(t *testing.T) {
 	now := time.Now()
 
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	// 先让它有一条已到期的状态行。
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
 		Outcome: domain.ProbeOutcomePass, NextDueAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Hour),
 	}))
-	before, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, nil,
+	before, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, rule.Targets,
 		domain.PlatformAccountScope(), now, 256)
 	require.NoError(t, err)
 	require.Len(t, before, 1, "到期 ⇒ 入选")
@@ -425,7 +434,7 @@ func TestProbeRuleSkipAdvancesNextDue(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), affected, "前提：推进真的命中了一行（不是靠「什么都没发生」凑出下面的空集）")
 
-	after, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, nil,
+	after, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, rule.Targets,
 		domain.PlatformAccountScope(), now, 256)
 	require.NoError(t, err)
 	require.Empty(t, after, "被跳过并推进 next_due_at 之后，同 tick 不得再次入选（否则是饥饿环）")
@@ -439,7 +448,7 @@ func TestProbeRuleSaveStateOverwrites(t *testing.T) {
 	now := time.Now()
 
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	for i := 1; i <= 3; i++ {
 		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 			RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
@@ -461,7 +470,7 @@ func TestProbeRuleOutcomeCHECK(t *testing.T) {
 	tpl := seedPGTemplate(t, repos)
 	ctx := context.Background()
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 
 	err := repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
@@ -493,7 +502,7 @@ func TestProbeRuleStateCascadesOnAccountDelete(t *testing.T) {
 	now := time.Now()
 
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
 		Outcome: domain.ProbeOutcomePass, NextDueAt: now, ObservedAt: now,
@@ -514,12 +523,12 @@ func TestProbeRuleDeletesCascade(t *testing.T) {
 	now := time.Now()
 
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	require.NoError(t, repos.ProbeRuleStates.SaveState(context.Background(), domain.ProbeRuleState{
 		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
 		Outcome: domain.ProbeOutcomePass, NextDueAt: now, ObservedAt: now,
 	}))
-	require.NoError(t, repos.ProbeRules.DeleteProbeRule(ctx, rule.ID))
+	require.NoError(t, repos.DeleteProbeRule(ctx, rule.ID))
 
 	rows, _, err := repos.ProbeRuleStates.ListProbeRuleStates(context.Background(),
 		repository.ProbeRuleStateQuery{Limit: 10})
@@ -540,7 +549,7 @@ func TestProbeRuleStateListProjectsNames(t *testing.T) {
 	now := time.Now()
 
 	a := seedPGAccount(t, repos, tpl.ID, "named-acc")
-	rule := seedProbeRule(t, repos, "named-rule", nil)
+	rule := seedProbeRule(t, repos, "named-rule", domain.ProbeTargets{})
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
 		Outcome: domain.ProbeOutcomePass, NextDueAt: now, ObservedAt: now,
@@ -555,48 +564,351 @@ func TestProbeRuleStateListProjectsNames(t *testing.T) {
 	require.NotEmpty(t, rows[0].AccountName, "账号名不得为空串——为空时界面每行都是空白且不报错")
 }
 
-// TestProbeRuleGroupFilter：group_id 三态（nil = 全部、&0 = 未分组、&n = 该分组）。
+// dueAccountIDs 把候选行压成账号 id 集合（顺序无关的断言用）。
+func dueAccountIDs(rows []repository.DueRow) []int64 {
+	out := make([]int64, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, row.AccountID)
+	}
+	return out
+}
+
+// dueForTargetsSeq 让夹具规则名唯一（probe_rules 的 (owner_uid,name) 唯一索引）。
+var dueForTargetsSeq int
+
+// dueForTargets 用给定选择器查候选（每次临时建一条规则，规则本身不参与断言）。
+func dueForTargets(t *testing.T, repos *repository.Repository, name string,
+	targets domain.ProbeTargets, scope domain.AccountScope, now time.Time) []int64 {
+	t.Helper()
+	ctx := domain.WithAccountScope(context.Background(), scope)
+	// 规则名在同一 owner 下唯一（probe_rules_owner_name），夹具里用递增后缀避开撞名。
+	dueForTargetsSeq++
+	rule, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
+		Name: fmt.Sprintf("%s-%d", name, dueForTargetsSeq), Targets: targets, Model: "m", Prompt: "p",
+		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
+		IntervalS: 60, Enabled: true,
+	})
+	require.NoError(t, err)
+	rows, err := repos.ProbeRuleStates.DueAndMissing(context.Background(),
+		rule.ID, rule.Revision, rule.Targets, scope, now, 256)
+	require.NoError(t, err)
+	return dueAccountIDs(rows)
+}
+
+// TestProbeTargetsSelection 是 **A1** 的锚点：三维选择器的 AND/OR 语义。
 //
-// ⚠ 「&0 = 未分组」是**查询参数**语义（spec §3.7，与 account_repo 的列表筛选对齐），
-// 不是可存储的列值：probe_rules.group_id 是 groups(id) 的外键（spec §1.1），
-// 0 不可能存在于 groups 里。所以本用例里规则的 group_id 存 NULL，只在**调用
-// DueAndMissing 时**传 &0 来表达「未分组」。service 层会把入参的 0 归一成 NULL
-// （见 service.validateProbeRuleInput），存储面永远只有 NULL / >0 两种形态。
-func TestProbeRuleGroupFilter(t *testing.T) {
+// 夹具形状（每格都为了让某条断言能区分「AND」与「OR」）：
+//
+//	a1: tpl1, groups{g1}      a2: tpl1, groups{g1,g2}
+//	a3: tpl2, groups{}        a4: tpl1, groups{g2}
+//
+// 维度内 OR（a1/a2 同组、a2/a4 不同组）、维度间 AND（groups[g1] AND accounts[a2,a4]
+// 只剩 a2）、三维皆空 = 全部（4 个）。任何把「维度间」写成 OR 的实现都会让
+// 「groups[g1] AND accounts[a2,a4]」多出 a4 ⇒ 红。
+func TestProbeTargetsSelection(t *testing.T) {
 	repos := newPGRepos(t)
-	tpl := seedPGTemplate(t, repos)
 	ctx := context.Background()
 	now := time.Now()
 
-	group := seedPGGroup(t, repos, "g1")
-	inGroup := seedPGAccount(t, repos, tpl.ID, "in")
-	outGroup := seedPGAccount(t, repos, tpl.ID, "out")
-	require.NoError(t, repos.SetAccountGroups(ctx, inGroup.ID, []int64{group.ID}))
-
-	// group_id = NULL ⇒ 两个账号都入选。
-	rule := seedProbeRule(t, repos, "r-nil", nil)
-	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, nil,
-		domain.PlatformAccountScope(), now, 256)
+	tpl1 := seedPGTemplate(t, repos)
+	tpl2, err := repos.Templates.CreateTemplate(ctx, &domain.Template{
+		Name: "t2", BaseURL: "https://u2/v1",
+		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat},
+		ModelMapping:     domain.ModelMapping{},
+	})
 	require.NoError(t, err)
-	require.Len(t, rows, 2, "group_id=NULL ⇒ 该 owner 名下全部账号")
+	g1 := seedPGGroup(t, repos, "g1")
+	g2 := seedPGGroup(t, repos, "g2")
 
-	// group_id = &group ⇒ 只有组内那个。
-	ruleIn := seedProbeRule(t, repos, "r-in", &group.ID)
-	rows, err = repos.ProbeRuleStates.DueAndMissing(ctx, ruleIn.ID, ruleIn.Revision, &group.ID,
-		domain.PlatformAccountScope(), now, 256)
-	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	require.Equal(t, inGroup.ID, rows[0].AccountID)
+	a1 := seedPGAccount(t, repos, tpl1.ID, "a1")
+	a2 := seedPGAccount(t, repos, tpl1.ID, "a2")
+	a3 := seedPGAccount(t, repos, tpl2.ID, "a3")
+	a4 := seedPGAccount(t, repos, tpl1.ID, "a4")
+	require.NoError(t, repos.SetAccountGroups(ctx, a1.ID, []int64{g1.ID}))
+	require.NoError(t, repos.SetAccountGroups(ctx, a2.ID, []int64{g1.ID, g2.ID}))
+	require.NoError(t, repos.SetAccountGroups(ctx, a4.ID, []int64{g2.ID}))
 
-	// group_id = &0（查询参数）⇒ 只有未分组的那个。
-	// 规则本身存 NULL（外键面不允许 0），0 只作为调用参数出现。
-	zero := int64(0)
-	ruleZero := seedProbeRule(t, repos, "r-zero", nil)
-	rows, err = repos.ProbeRuleStates.DueAndMissing(ctx, ruleZero.ID, ruleZero.Revision, &zero,
-		domain.PlatformAccountScope(), now, 256)
+	all := []int64{a1.ID, a2.ID, a3.ID, a4.ID}
+	cases := []struct {
+		name    string
+		targets domain.ProbeTargets
+		want    []int64
+	}{
+		{
+			name:    "三维皆空 = 该 owner 作用域内全部账号",
+			targets: domain.ProbeTargets{},
+			want:    all,
+		},
+		{
+			name:    "仅 groups：维度内 OR",
+			targets: domain.ProbeTargets{Groups: []int64{g1.ID, g2.ID}},
+			want:    []int64{a1.ID, a2.ID, a4.ID},
+		},
+		{
+			name:    "仅 groups（单值）",
+			targets: domain.ProbeTargets{Groups: []int64{g2.ID}},
+			want:    []int64{a2.ID, a4.ID},
+		},
+		{
+			name:    "仅 templates",
+			targets: domain.ProbeTargets{Templates: []int64{tpl2.ID}},
+			want:    []int64{a3.ID},
+		},
+		{
+			name:    "仅 accounts：维度内 OR",
+			targets: domain.ProbeTargets{Accounts: []int64{a1.ID, a3.ID}},
+			want:    []int64{a1.ID, a3.ID},
+		},
+		{
+			name:    "groups AND accounts（维度间 AND）",
+			targets: domain.ProbeTargets{Groups: []int64{g1.ID}, Accounts: []int64{a2.ID, a4.ID}},
+			want:    []int64{a2.ID},
+		},
+		{
+			name:    "templates AND accounts",
+			targets: domain.ProbeTargets{Templates: []int64{tpl1.ID}, Accounts: []int64{a3.ID, a4.ID}},
+			want:    []int64{a4.ID},
+		},
+		{
+			name: "三维同时生效",
+			targets: domain.ProbeTargets{
+				Groups: []int64{g2.ID}, Templates: []int64{tpl1.ID}, Accounts: []int64{a3.ID, a4.ID},
+			},
+			want: []int64{a4.ID},
+		},
+		{
+			name:    "交集为空 ⇒ 0 个（不是退回全部）",
+			targets: domain.ProbeTargets{Groups: []int64{g1.ID}, Templates: []int64{tpl2.ID}},
+			want:    nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := dueForTargets(t, repos, "r-"+tc.name, tc.targets,
+				domain.PlatformAccountScope(), now)
+			require.ElementsMatch(t, tc.want, got)
+		})
+	}
+
+	// 选择器在库里是**规范形**（去重升序）：同一条规则读回来必须稳定。
+	rule, err := repos.ProbeRules.GetProbeRule(ctx, seedProbeRule(t, repos, "canon",
+		domain.ProbeTargets{Groups: []int64{g2.ID, g1.ID, g2.ID}}).ID)
 	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	require.Equal(t, outGroup.ID, rows[0].AccountID, "&0 = 未分组（account_groups 里没有行）")
+	require.Equal(t, []int64{g1.ID, g2.ID}, rule.Rule.Targets.Groups, "读面必须返回规范形（去重升序）")
+	require.False(t, rule.Rule.TargetsCorrupt)
+	require.NoError(t, rule.TargetsErr)
+}
+
+// TestProbeTargetsSoftDeleted 是 **A2** 的 fail-closed 锚点（U2 裁决）：
+// 软删的分组/模板、不存在的 id ⇒ 命中 0，**绝不**退化成「该 owner 全部账号」。
+//
+// 为什么这条最贵：退化会静默放大探测范围与成本（旧 worker 的行为），而界面上
+// 看不出任何异常——列表照旧显示规则，只是它在探全市所有账号。
+func TestProbeTargetsSoftDeleted(t *testing.T) {
+	repos := newPGRepos(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	tpl1 := seedPGTemplate(t, repos)
+	tpl2, err := repos.Templates.CreateTemplate(ctx, &domain.Template{
+		Name: "t2", BaseURL: "https://u2/v1",
+		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat},
+		ModelMapping:     domain.ModelMapping{},
+	})
+	require.NoError(t, err)
+	g1 := seedPGGroup(t, repos, "g1")
+	g2 := seedPGGroup(t, repos, "g2")
+	a1 := seedPGAccount(t, repos, tpl1.ID, "a1")
+	a2 := seedPGAccount(t, repos, tpl1.ID, "a2")
+	a3 := seedPGAccount(t, repos, tpl2.ID, "a3")
+	require.NoError(t, repos.SetAccountGroups(ctx, a1.ID, []int64{g1.ID}))
+	// a2 同时在 g1 与 g2：软删 g1 之后「混合选择器」只靠 g2 命中它，用来证明
+	// 坏 id 是**被忽略**而不是把整条谓词短路成 false（也不退化成「全部账号」）。
+	require.NoError(t, repos.SetAccountGroups(ctx, a2.ID, []int64{g1.ID, g2.ID}))
+
+	// 前提：软删之前 groups[g1] 命中 2 个（否则下面的「0 个」是空话）。
+	require.Equal(t, []int64{a1.ID, a2.ID}, dueForTargets(t, repos, "before",
+		domain.ProbeTargets{Groups: []int64{g1.ID}}, domain.PlatformAccountScope(), now))
+
+	// —— 软删分组（业务动词 DeleteGroup 只置 deleted_at，account_groups 行仍在）——
+	require.NoError(t, repos.Groups.DeleteGroup(ctx, g1.ID))
+	got, err := repos.Groups.GetGroup(ctx, g1.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got.DeletedAt, "前提：走的是软删路径")
+
+	require.Empty(t, dueForTargets(t, repos, "after-soft-group",
+		domain.ProbeTargets{Groups: []int64{g1.ID}}, domain.PlatformAccountScope(), now),
+		"软删分组必须命中 0 个账号（fail-closed），绝不退化成「全部账号」")
+	require.Equal(t, []int64{a2.ID},
+		dueForTargets(t, repos, "after-soft-group-mixed",
+			domain.ProbeTargets{Groups: []int64{g1.ID, g2.ID}}, domain.PlatformAccountScope(), now),
+		"混合选择器里软删的 id 被静默忽略，仍然存活的 id 照常生效")
+
+	// —— 软删模板 ——
+	require.Equal(t, []int64{a3.ID}, dueForTargets(t, repos, "before-soft-tpl",
+		domain.ProbeTargets{Templates: []int64{tpl2.ID}}, domain.PlatformAccountScope(), now))
+	require.NoError(t, repos.Templates.DeleteTemplate(ctx, tpl2.ID))
+	require.Empty(t, dueForTargets(t, repos, "after-soft-tpl",
+		domain.ProbeTargets{Templates: []int64{tpl2.ID}}, domain.PlatformAccountScope(), now),
+		"软删模板必须命中 0 个账号（account 行仍指向它）")
+
+	// —— 不存在的 id（三个维度各一条）——
+	for _, targets := range []domain.ProbeTargets{
+		{Groups: []int64{987654}},
+		{Templates: []int64{987654}},
+		{Accounts: []int64{987654}},
+	} {
+		require.Empty(t, dueForTargets(t, repos, "missing", targets,
+			domain.PlatformAccountScope(), now), "不存在的 id 必须命中 0（fail-closed）: %+v", targets)
+	}
+}
+
+// TestProbeTargetsCrossTenant 是 **A2** 的越域锚点：供应商面的选择器只在**自己的**
+// 账号集里求解。别人/平台的分组、模板、账号 id 一律「命中 0」，不泄露存在性（§6）。
+func TestProbeTargetsCrossTenant(t *testing.T) {
+	repos := newPGRepos(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	tpl := seedPGTemplate(t, repos)
+	g := seedPGGroup(t, repos, "shared-group")
+	platform := seedPGAccount(t, repos, tpl.ID, "platform")
+	mine := seedPGAccount(t, repos, tpl.ID, "mine")
+	other := seedPGAccount(t, repos, tpl.ID, "other")
+	setAccountSupplier(t, mine.ID, 42)
+	setAccountSupplier(t, other.ID, 99)
+	for _, id := range []int64{platform.ID, mine.ID, other.ID} {
+		require.NoError(t, repos.SetAccountGroups(ctx, id, []int64{g.ID}))
+	}
+	scope := domain.SupplierAccountScope(42)
+
+	// 三维空：供应商 42 只看自己的账号。
+	require.Equal(t, []int64{mine.ID},
+		dueForTargets(t, repos, "supplier-all", domain.ProbeTargets{}, scope, now))
+
+	// 同一分组里有三个 owner 的账号：供应商面仍只看到自己的那个。
+	require.Equal(t, []int64{mine.ID},
+		dueForTargets(t, repos, "supplier-group", domain.ProbeTargets{Groups: []int64{g.ID}}, scope, now))
+
+	// 模板是共享的（同模板不同 owner 的账号）：仍只看到自己的。
+	require.Equal(t, []int64{mine.ID},
+		dueForTargets(t, repos, "supplier-tpl", domain.ProbeTargets{Templates: []int64{tpl.ID}}, scope, now))
+
+	// 显式点名别人的账号 / 平台账号 ⇒ 0 个（fail-closed，且不泄露存在性）。
+	require.Empty(t, dueForTargets(t, repos, "supplier-other-acc",
+		domain.ProbeTargets{Accounts: []int64{other.ID, platform.ID}}, scope, now),
+		"供应商面点名他人/平台账号必须命中 0（不得因 id 存在而返回行）")
+
+	// 管理面同一选择器看到全部三个（对照：上面的 0 是作用域造成的，不是谓词写漏）。
+	require.ElementsMatch(t, []int64{platform.ID, mine.ID, other.ID},
+		dueForTargets(t, repos, "admin-group", domain.ProbeTargets{Groups: []int64{g.ID}},
+			domain.PlatformAccountScope(), now))
+}
+
+// TestProbeStateMirrorMatchesDerived 是 **A11** 的锚点：probe_rule_state 的兼容镜像
+// （outcome/reason）必须（①）与事实列按 §4.3 的公式复算一致、（②）与 BASE 冻结的
+// Judge 期望表一致。两份期望都过才算成立——只过一份说明「换实现顺手改了语义」。
+//
+// O-3：冻结表按 **kind=answer** 口径复放（BASE 没有 kind 维度）。
+func TestProbeStateMirrorMatchesDerived(t *testing.T) {
+	repos := newPGRepos(t)
+	tpl := seedPGTemplate(t, repos)
+	ctx := context.Background()
+	// PG 的 timestamptz 精度是微秒：Go 的 time.Now() 带纳秒，往返会被截断。
+	now := time.Now().Truncate(time.Microsecond)
+
+	a := seedPGAccount(t, repos, tpl.ID, "mirror-acc")
+	rule := seedProbeRule(t, repos, "mirror-rule", domain.ProbeTargets{})
+
+	// 冻结的 Judge 期望表（BASE 7a151e1，kind=answer 口径；与 domain 测试同源）。
+	cases := []struct {
+		name        string
+		result      domain.ProbeResult
+		wantOutcome string
+		wantReason  string
+	}{
+		{
+			name:        "pass",
+			result:      domain.ProbeResult{Success: true, OutputPreview: "21"},
+			wantOutcome: domain.ProbeOutcomePass,
+		},
+		{
+			name:        "答错（reason 空）",
+			result:      domain.ProbeResult{Success: true, OutputPreview: "42"},
+			wantOutcome: domain.ProbeOutcomeFail,
+		},
+		{
+			name:        "probe 未成功（reason = 错误文案）",
+			result:      domain.ProbeResult{Success: false, Error: domain.ProbeErrorUpstreamRateLimit},
+			wantOutcome: domain.ProbeOutcomeFail,
+			wantReason:  domain.ProbeErrorUpstreamRateLimit,
+		},
+		{
+			name: "截断（reason = 截断文案）",
+			result: domain.ProbeResult{
+				Success: true, OutputPreview: "21", PreviewTruncated: true,
+			},
+			wantOutcome: domain.ProbeOutcomeFail,
+			wantReason:  domain.ProbeReasonPreviewTruncated,
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := tc.result
+			res.LatencyMS = int64(100 + i)
+			res.StatusCode = 200
+			obs := domain.Observe(rule, res, domain.ProbeRuleState{})
+			state := domain.ProbeRuleState{
+				RuleID: rule.ID, AccountID: a.ID,
+				IdentityRevision: 1, RuleRevision: rule.Revision,
+				NextDueAt: now.Add(time.Minute), ObservedAt: now,
+			}
+			obs.ApplyTo(&state)
+			probedAt := now
+			state.ProbedAt = &probedAt
+			require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, state))
+
+			got := loadState(t, repos, rule.ID, a.ID)
+
+			// ② 与冻结的 Judge 期望表一致。
+			require.Equal(t, tc.wantOutcome, got.Outcome, "镜像 outcome 必须与 BASE Judge 一致")
+			require.Equal(t, tc.wantReason, got.Reason, "镜像 reason 必须与 BASE Judge 一致")
+
+			// ① 与事实列的公式复算一致（§4.3，两份公式都只有一条实现）。
+			require.Equal(t, derivedOutcome(got.AssertionStatus), got.Outcome,
+				"outcome 必须等于 assertion_status 的派生值")
+			require.Equal(t, derivedReason(got.ErrorClass, got.PreviewTruncated), got.Reason,
+				"reason 必须等于 error_class/preview_truncated 的派生值")
+
+			// 事实列真的随行落库（否则上面的公式复算是在自欺）。
+			require.Equal(t, res.LatencyMS, got.LatencyMS)
+			require.Equal(t, res.StatusCode, got.StatusCode)
+			require.Equal(t, obs.ErrorClass, got.ErrorClass)
+			require.Equal(t, res.PreviewTruncated, got.PreviewTruncated)
+			require.NotNil(t, got.ProbedAt, "真探测必须写 probed_at")
+			require.True(t, got.ProbedAt.Equal(probedAt))
+		})
+	}
+}
+
+// derivedOutcome 是 §4.3 的 outcome 公式（测试侧复算，用来钉住镜像不是第二份真值）。
+func derivedOutcome(assertionStatus string) string {
+	if assertionStatus == domain.ProbeConditionStatusTrue {
+		return domain.ProbeOutcomePass
+	}
+	return domain.ProbeOutcomeFail
+}
+
+// derivedReason 是 §4.3 的 reason 公式（测试侧复算）。
+func derivedReason(errorClass string, previewTruncated bool) string {
+	switch {
+	case errorClass != "":
+		return errorClass
+	case previewTruncated:
+		return domain.ProbeReasonPreviewTruncated
+	default:
+		return ""
+	}
 }
 
 // TestProbeRuleOwnerScopeSupplier：供应商面只看到自己的账号（owner 谓词真的生效）。
@@ -615,16 +927,16 @@ func TestProbeRuleOwnerScopeSupplier(t *testing.T) {
 	setAccountSupplier(t, mine.ID, 42)
 	setAccountSupplier(t, other.ID, 99)
 
-	rule := seedProbeRule(t, repos, "r1", nil)
+	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 
 	// 管理面：三个都看到。
-	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, nil,
+	rows, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, rule.Targets,
 		domain.PlatformAccountScope(), now, 256)
 	require.NoError(t, err)
 	require.Len(t, rows, 3, "管理面 = 全量")
 
 	// 供应商 42：只有 mine。
-	rows, err = repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, nil,
+	rows, err = repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, rule.Targets,
 		domain.SupplierAccountScope(42), now, 256)
 	require.NoError(t, err)
 	require.Len(t, rows, 1, "供应商面只看到自己的账号（平台账号与其他供应商都排除）")
@@ -678,7 +990,7 @@ func TestProbeRuleListStatesSupplierScope(t *testing.T) {
 
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
 
-	platformRule := seedProbeRule(t, repos, "platform-rule", nil)
+	platformRule := seedProbeRule(t, repos, "platform-rule", domain.ProbeTargets{})
 	supplierCtx := domain.WithAccountScope(ctx, domain.SupplierAccountScope(42))
 	supplierRule, err := repos.ProbeRules.CreateProbeRule(supplierCtx, domain.ProbeRule{
 		Name: "supplier-rule", Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,

@@ -18,6 +18,20 @@
   模板（api_key/custom/responses-special）下的 ext 行是遗留行，读面不断言、不改行为。
   `ext.CredentialType` 始终是列布局的权威（同通道内 oauth/pat 取不同的凭据列）。
   BPS 行 `upstream_key` 恒为空。
+- **目标选择器只有一个谓词实现**：`probeTargetPredicate`（未导出）是三维选择器
+  （维度间 AND、维度内 OR、空维不设限、坏引用 fail-closed）的唯一 SQL 实现，
+  `DueAndMissing` 与 `CountProbeTargetMatches` 共用它。出现第二份判据的后果不是冗余，
+  而是「读面说覆盖账号 A、worker 实际只探账号 B」且两边都不报错。
+- **`probe_rule_state` 的写入点恰一处**：`SaveState`（含 outcome/reason 兼容镜像与
+  七个事实列）。`AdvanceDueBulk` 只推进 `next_due_at`/`observed_at`，**绝不**写判定列
+  或 `probed_at`（后者是真观测时刻，跳过路径碰它就是伪造观测）。门禁：
+  `TestProbeStateSingleWriteSite`。
+- **账号级条件只有一条聚合语句**（`account_conditions_repo.go`）：fresh 判据是
+  「本批账号 + `probed_at` 非空 + 双向 fencing（rule_revision/identity_revision）」，
+  UPSERT 与 DELETE 共用同一份 fresh SQL。刷新 = **无条件重算**，不得引入单调时间戳
+  守卫——`probed_at` 集合会随规则删除/编辑收缩，单调守卫会把合法的收缩重算永久跳过。
+  `probe.*` 存储词表只用 `domain.ProbeConditionType*`（SQL 里不出现字面量）。
+- 加新迁移建的对象**不改 PARENT 表**；`0008_probe_observer` 只 ADD COLUMN / CREATE TABLE。
 - 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents`。
 - **价格种子只 INSERT + `ON CONFLICT (model) DO NOTHING`**（`EnsureCodexSearchSeed`、
   `EnsureToolCallPriceSeeds`）：保留键（`codex-search` / `web_search` / `file_search` /
