@@ -52,6 +52,11 @@ type priceSnapshot struct {
 
 const pricingReloadPage = 1000
 
+// pricingReloadDetachTimeout 定价写面统一出口内 DB 重载的有界超时：脱离请求 ctx
+// （WithoutCancel）避免客户端断开吞掉快照换代，有界避免写面被慢装载拖住
+// （先例 reloadSupplierView，service.go）。
+const pricingReloadDetachTimeout = 30 * time.Second
+
 // ReloadPricingAndNotifyCompiler 快照重载 + 编译通知（定价写面统一出口）：
 // 重载前后解析价格不变 → 静默（同值 PUT 不驱逐重编译）；变化 → 非阻塞通知。
 // 管理面冷路径，O(模型数) 纯内存比较。
@@ -60,17 +65,21 @@ func (s *Service) ReloadPricingAndNotifyCompiler() {
 }
 
 func (s *Service) reloadPricingAndNotifyCompiler(ctx context.Context) {
+	// 重载必须脱离请求 ctx（spec §5.3 r4：客户端断开不得吞掉快照换代）；有界超时
+	// 让写面不被慢装载拖住。publish 自身已 WithoutCancel，无需重复 detach。
+	reloadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pricingReloadDetachTimeout)
+	defer cancel()
 	// 未装配编译通知面 = 纯重载（测试/降级路径），连 before 快照都省了。
 	// 定价写面统一出口：全部 6 处写面（5 手工写面 + pricing sync worker 的
 	// Reload 回调）汇聚于此；跨实例传播不依赖编译通知的变化检测，无条件发布。
 	if s.compileNotify == nil {
-		s.reloadPricing(ctx)
+		s.reloadPricing(reloadCtx)
 		s.publish(ctx, notify.Change{Pricing: true})
 		return
 	}
 	at := time.Now()
 	before := s.ResolvedPricesByModel(at)
-	s.reloadPricing(ctx)
+	s.reloadPricing(reloadCtx)
 	after := s.ResolvedPricesByModel(at)
 	// 相等性唯一主人是编译道（scheduler.EqualResolvedPrices）：service 不再
 	// 手写对偶比较，字段增减自动跟随。
@@ -358,7 +367,11 @@ func (s *Service) UpsertPriceEntry(ctx context.Context, m *inputmodel.PriceEntry
 	return p, nil
 }
 
+// DeletePriceEntry 删除手动价格条目；同一事务级联删除全部组对该模型的覆盖
+// （spec §7.4：否则基底消失后补丁型覆盖残留 ⇒ 该组该模型 402 且写面无法清理）。
+// 覆盖父行删除数记日志（级联语义见 docs/admin-api.md）。
 func (s *Service) DeletePriceEntry(ctx context.Context, model string) error {
+	var groupOverridesDeleted int64
 	err := s.store.WithTx(ctx, func(tx repository.TxStore) error {
 		if err := tx.DeletePriceVariantsByModel(ctx, model); err != nil {
 			return err
@@ -366,11 +379,18 @@ func (s *Service) DeletePriceEntry(ctx context.Context, model string) error {
 		if err := tx.DeletePriceEntryManual(ctx, model); err != nil {
 			return err
 		}
+		n, err := tx.DeleteGroupPriceOverridesByModel(ctx, model)
+		if err != nil {
+			return err
+		}
+		groupOverridesDeleted = n
 		return nil
 	})
 	if err != nil {
 		return mapRepoErr(err)
 	}
+	s.log.Info("price entry deleted",
+		logx.String("model", model), logx.Int64("group_overrides_deleted", groupOverridesDeleted))
 	s.reloadPricingAndNotifyCompiler(ctx)
 	return nil
 }

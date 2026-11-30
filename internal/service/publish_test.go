@@ -276,13 +276,20 @@ func TestPublishMultipliersAndGroupDelete(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, pr.last().Multipliers, "用户维度分组写 → Multipliers:true")
 
-	// 组删除：倍率 + 组内 key 清理（Auth.Delete）合并同一条 NOTIFY
+	// 组删除：**两条** NOTIFY（spec group-price-override §7.4/§13 R10）——
+	// ① 唯一价格出口重载快照后的 Pricing（覆盖行随组清理，本实例解析立即回落基底价）；
+	// ② 组路径合并的 Multipliers/Keys（组内 key 经 Auth.Delete 移除）。
 	before := pr.total()
 	require.NoError(t, svc.DeleteGroup(ctx, g.ID))
+	require.Equal(t, before+2, pr.total(), "组删除两条 NOTIFY：Pricing（价格出口）+ Multipliers/Keys（组路径）")
 	got := pr.last()
 	require.True(t, got.Multipliers, "组删除 → Multipliers:true")
 	require.True(t, got.Keys, "组删除经 Auth.Delete 移除组内 key → Keys:true 同一条")
-	require.Equal(t, before+1, pr.total(), "一次操作一条 NOTIFY（合并单条）")
+	pr.mu.Lock()
+	first := pr.calls[before]
+	pr.mu.Unlock()
+	require.True(t, first.Pricing, "先经唯一价格出口发布 Pricing")
+	require.False(t, first.Multipliers || first.Keys, "Pricing 与组路径 NOTIFY 分两条（不合并）")
 }
 
 // TestPublishEmptyChangeSkipped：空 Change（全字段 false + Groups 空）
