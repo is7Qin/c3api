@@ -120,7 +120,7 @@ func TestVariantImageOverridesRoundTrip_PG(t *testing.T) {
 	// resolver yields same
 	entry, err := repos.PriceEntries.GetPriceEntry(ctx, model)
 	require.NoError(t, err)
-	rp, ok := domain.ResolveEntryPrices(entry, vars, "auto", 0, time.Now())
+	rp, ok := domain.ResolveEntryPrices(entry, vars, nil, "auto", 0, time.Now())
 	require.True(t, ok)
 	require.Equal(t, imgIn, *rp.ImgInTokPerM)
 	require.Equal(t, imgOut, *rp.ImgOutTokPerM)

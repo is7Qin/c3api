@@ -9,17 +9,67 @@ import (
 	"time"
 )
 
-// 价格解析核：entry → ResolvedPrices 基底 + 首中即停变体应用。纯函数、
-// 零外部依赖——service 快照读与测试假实现共用同一实现（防逻辑漂移）。
+// 价格解析核：entry → ResolvedPrices 基底 + 首中即停变体应用 + 可选的组覆盖规则层。
+// 纯函数、零外部依赖——service 快照读与测试假实现共用同一实现（防逻辑漂移）。
 
-// ResolveEntryPrices 统一价格解析：基底取 entry 分量，按 seq 升序找第一条
-// 匹配（tier/上下文/时段/星期 AND 组合）的变体应用 mult_bp/set_* 后返回。
-// variants 无需预排序——调用方按 seq 升序传入；首中即停。
-func ResolveEntryPrices(entry *PriceEntry, variants []*PriceVariant, tier string, promptTokens int64, at time.Time) (ResolvedPrices, bool) {
-	if entry == nil {
+// ResolveEntryPrices 统一价格解析：
+//
+//  1. 全局基底：entry 分量 + 按 seq 升序第一条匹配（tier/上下文/时段/星期 AND 组合）
+//     的全局变体应用 mult_bp/set_*；variants 无需预排序——调用方按 seq 升序传入，
+//     首中即停。entry==nil ⇒ 全局无价，尝试自立价（见 2）。
+//  2. 组覆盖层（override != nil）：**在全局变体之后**再按同一规则语言首中一条应用
+//     （组说了算，且组未配置字段仍按全局生效）。全局基底存在时 override.Mode 一律
+//     忽略（陈旧行 tolerated）；全局基底缺失且 override.Mode != nil 时，用组无条件
+//     规则合成自立价基底，条件规则再叠加。
+//  3. 返回的 VariantSeq 只记录**全局变体** seq；组规则命中不写（同「命中哪条组
+//     规则不进 usage_logs」口径）。
+//
+// nil override 与 P1 之前的路径逐位等价，仅多一次 nil 判断；热路径零分配
+// （无 set_* 命中时只做指针复制）。
+func ResolveEntryPrices(entry *PriceEntry, variants []*PriceVariant,
+	override *GroupPriceOverride, tier string, promptTokens int64, at time.Time) (ResolvedPrices, bool) {
+	if entry != nil {
+		rp := baseFromEntry(entry)
+		if v := firstMatch(variants, tier, promptTokens, at); v != nil {
+			seq := v.Seq
+			rp.VariantSeq = &seq
+			applyEffect(&rp, v)
+		}
+		if override != nil {
+			// 有 base 时无条件规则就是普通规则层（照常参与首中），不再特殊降解。
+			if r := firstMatch(override.Rules, tier, promptTokens, at); r != nil {
+				applyEffect(&rp, r)
+			}
+		}
+		return rp, true
+	}
+
+	// 全局基底缺失：只有「自立价」覆盖（mode 非空）才能计价；否则维持现状 402 语义。
+	if override == nil || override.Mode == nil {
 		return ResolvedPrices{}, false
 	}
-	rp := ResolvedPrices{
+	u := override.UnconditionalRule()
+	if u == nil {
+		return ResolvedPrices{}, false // DB 手改防御：先于任何解引用
+	}
+	var rp ResolvedPrices
+	applyEffect(&rp, u)
+	rp.Mode = *override.Mode
+	// 防御：合成基底必须可定价（合法写面保证；DB 手改 → 402 而不是错价）。
+	if !syntheticBasePriced(&rp) {
+		return ResolvedPrices{}, false
+	}
+	rules := override.ConditionalRules()
+	if r := firstMatch(rules, tier, promptTokens, at); r != nil {
+		applyEffect(&rp, r)
+	}
+	return rp, true
+}
+
+// baseFromEntry 从全局价格条目拷出基底分量（指针共享只读快照内存；未被 set_* 覆盖
+// 的分量保持原指针，零分配）。
+func baseFromEntry(entry *PriceEntry) ResolvedPrices {
+	return ResolvedPrices{
 		Mode:           entry.Mode,
 		InputPerM:      entry.InputPerM,
 		OutputPerM:     entry.OutputPerM,
@@ -31,48 +81,78 @@ func ResolveEntryPrices(entry *PriceEntry, variants []*PriceVariant, tier string
 		PricePerImage:  entry.PricePerImage,
 		Provider:       entry.Provider,
 	}
-	for _, v := range variants {
-		if !variantMatches(v, tier, promptTokens, at) {
-			continue
+}
+
+// firstMatch 返回按 seq 升序**第一条**条件全过的变体/规则；无命中 nil。
+// 首中即停是唯一匹配语义（不引入优先级算术）；nil 条目跳过（装配错误防御，
+// 生产装载不会产生 nil）。
+func firstMatch(list []*PriceVariant, tier string, promptTokens int64, at time.Time) *PriceVariant {
+	for _, v := range list {
+		if v != nil && variantMatches(v, tier, promptTokens, at) {
+			return v
 		}
-		seq := v.Seq
-		rp.VariantSeq = &seq
-		if v.MultBP != nil {
-			mult := int64(*v.MultBP)
-			if mult < 0 {
-				mult = 0
-			} else if mult > 100000 {
-				mult = 100000
-			}
-			applyMult := func(p **int64) {
-				if *p != nil {
-					val := (**p*mult + 5000) / 10000
-					if val < 0 {
-						return
-					}
-					setInt64Ptr(p, &val) // copy new pointer; never alias snapshot-owned memory
-				}
-			}
-			applyMult(&rp.InputPerM)
-			applyMult(&rp.OutputPerM)
-			applyMult(&rp.CacheReadPerM)
-			applyMult(&rp.CacheWritePerM)
-			applyMult(&rp.PricePerCall)
-			applyMult(&rp.ImgInTokPerM)
-			applyMult(&rp.ImgOutTokPerM)
-			applyMult(&rp.PricePerImage)
-		}
-		setInt64Ptr(&rp.InputPerM, v.SetInputPerM)
-		setInt64Ptr(&rp.OutputPerM, v.SetOutputPerM)
-		setInt64Ptr(&rp.CacheReadPerM, v.SetCacheReadPerM)
-		setInt64Ptr(&rp.CacheWritePerM, v.SetCacheCreationPerM)
-		setInt64Ptr(&rp.PricePerCall, v.SetPricePerCall)
-		setInt64Ptr(&rp.ImgInTokPerM, v.SetImgInTokPerM)
-		setInt64Ptr(&rp.ImgOutTokPerM, v.SetImgOutTokPerM)
-		setInt64Ptr(&rp.PricePerImage, v.SetPricePerImage)
-		break
 	}
-	return rp, true
+	return nil
+}
+
+// applyEffect 应用一条变体/组规则的效果：先 mult_bp（钳制 [0,100000] 后对**当前
+// 全部已定价分量**乘算并取整），再 8 个 set_* 绝对覆盖。无返回值：rp 就地更新。
+//
+// 注：本函数体量超出 Go 内联预算（8 个 mult 分量 + 8 个 set 分量），因此每次命中
+// 变体/规则是一次真实调用；这是 spec §4.3 要求抽出唯一效果实现的直接代价，P1 报告
+// 记录了它相对抽取前内联版本的基准差异（无覆盖路径 0 分配不变）。
+func applyEffect(rp *ResolvedPrices, v *PriceVariant) {
+	if v.MultBP != nil {
+		mult := int64(*v.MultBP)
+		if mult < 0 {
+			mult = 0
+		} else if mult > 100000 {
+			mult = 100000
+		}
+		applyMult := func(p **int64) {
+			if *p != nil {
+				val := (**p*mult + 5000) / 10000
+				if val < 0 {
+					return
+				}
+				setInt64Ptr(p, &val) // copy new pointer; never alias snapshot-owned memory
+			}
+		}
+		applyMult(&rp.InputPerM)
+		applyMult(&rp.OutputPerM)
+		applyMult(&rp.CacheReadPerM)
+		applyMult(&rp.CacheWritePerM)
+		applyMult(&rp.PricePerCall)
+		applyMult(&rp.ImgInTokPerM)
+		applyMult(&rp.ImgOutTokPerM)
+		applyMult(&rp.PricePerImage)
+	}
+	setInt64Ptr(&rp.InputPerM, v.SetInputPerM)
+	setInt64Ptr(&rp.OutputPerM, v.SetOutputPerM)
+	setInt64Ptr(&rp.CacheReadPerM, v.SetCacheReadPerM)
+	setInt64Ptr(&rp.CacheWritePerM, v.SetCacheCreationPerM)
+	setInt64Ptr(&rp.PricePerCall, v.SetPricePerCall)
+	setInt64Ptr(&rp.ImgInTokPerM, v.SetImgInTokPerM)
+	setInt64Ptr(&rp.ImgOutTokPerM, v.SetImgOutTokPerM)
+	setInt64Ptr(&rp.PricePerImage, v.SetPricePerImage)
+}
+
+// syntheticBasePriced 判定「自立价合成基底」是否可定价（与写面 ④e 同一分量口径）：
+//
+//	token: input+output 齐；call: price_per_call；image: 任一图像分量。
+//
+// 合法写面到不了缺失（P3 校验 400），这里只为 DB 手改兜底。
+func syntheticBasePriced(rp *ResolvedPrices) bool {
+	switch rp.Mode {
+	case PriceModeToken:
+		return rp.InputPerM != nil && rp.OutputPerM != nil
+	case PriceModeCall:
+		return rp.PricePerCall != nil
+	case PriceModeImage:
+		return rp.ImgInTokPerM != nil || rp.ImgOutTokPerM != nil || rp.PricePerImage != nil
+	default:
+		return false
+	}
 }
 
 // setInt64Ptr points *dst at a fresh copy of *src; nil src leaves dst untouched.
