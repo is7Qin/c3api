@@ -16,7 +16,9 @@ import (
 	"github.com/is7qin/c3api/internal/repository"
 )
 
-func newPricingSvc(t *testing.T, fs *fakeStore) *Service {
+// 首参放宽到 testing.TB：价格解析基准（pricing_bench_test.go）与普通用例共用
+// 同一构造路径（New + ReloadPricingCtx），避免基准另造一份夹具。
+func newPricingSvc(t testing.TB, fs *fakeStore) *Service {
 	t.Helper()
 	svc := New(Deps{Store: fs, Scheduler: nil, Invalidate: NopInvalidator{}, Publisher: nil, RuleReload: nil, Auth: nil, Log: nil, EmailCodeStore: testEmailCodes})
 	require.NoError(t, svc.ReloadPricingCtx(context.Background()))
