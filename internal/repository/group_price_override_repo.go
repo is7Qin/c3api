@@ -71,17 +71,20 @@ func (r *GroupPriceOverrideRepo) ListAll(ctx context.Context) ([]*domain.GroupPr
 }
 
 // ListByGroup 管理面列表：该组全部覆盖（稀疏，无分页——spec §9.1）。
+// ORDER BY 与 ListAll/Get 统一为 spec §7.2 的字面（`o.group_id, o.model, r.seq`）：
+// 本查询已按 group_id 过滤，首列恒定，保留只为字面一致（评审按 spec 逐字核对）。
 func (r *GroupPriceOverrideRepo) ListByGroup(ctx context.Context, groupID int64) ([]*domain.GroupPriceOverride, error) {
 	return r.queryOverrides(ctx,
-		`SELECT `+groupPriceOverrideColumns+groupPriceOverrideFrom+` WHERE o.group_id = $1 ORDER BY o.model, r.seq`,
+		`SELECT `+groupPriceOverrideColumns+groupPriceOverrideFrom+` WHERE o.group_id = $1 ORDER BY o.group_id, o.model, r.seq`,
 		[]any{groupID})
 }
 
 // Get 单模型覆盖：无覆盖（或只有零子行父行）→ ErrNotFound。管理面单查/写面
 // 校验都用它；返回的 Rules 按 seq 升序且 Model 字段已回填为父行 model。
+// ORDER BY 字面与 ListAll/ListByGroup 统一为 spec §7.2（过滤后恒定前缀仅作对齐）。
 func (r *GroupPriceOverrideRepo) Get(ctx context.Context, groupID int64, model string) (*domain.GroupPriceOverride, error) {
 	out, err := r.queryOverrides(ctx,
-		`SELECT `+groupPriceOverrideColumns+groupPriceOverrideFrom+` WHERE o.group_id = $1 AND o.model = $2 ORDER BY r.seq`,
+		`SELECT `+groupPriceOverrideColumns+groupPriceOverrideFrom+` WHERE o.group_id = $1 AND o.model = $2 ORDER BY o.group_id, o.model, r.seq`,
 		[]any{groupID, model})
 	if err != nil {
 		return nil, err
