@@ -7,9 +7,11 @@ package domain
 // 分组级价格覆盖（spec 2026-11-30 group-price-override §4.2/§4.3）的 domain 面：
 // 类型语义（无条件/条件规则视图）+ 解析核的覆盖层语义。
 //
-// 本文件同时承载**抽取对照基线**：legacyResolveEntryPrices 是 P1 之前
-// price_resolve.go 的逐字实现（内联基底字面量 + 内联首中变体循环），用来证明
-// 「抽 applyEffect/firstMatch/baseFromEntry 之后，nil override 路径逐值不变」。
+// 本文件同时承载**行为对照基线**：legacyResolveEntryPrices 是 P1 之前
+// price_resolve.go 的逐字实现（内联基底字面量 + 内联首中变体循环）。按 spec §4.3
+// r4.2，未启用特性的热路径已恢复为该内联实现（helper 只服务 override 层/自立价），
+// 因此 nil override 路径与 legacy 副本必须**逐值相等**——这条对拍是「特性未使用
+// 行为零变化」的回归锚。
 
 import (
 	"testing"
@@ -69,11 +71,12 @@ func TestGroupPriceOverrideConditionalRules(t *testing.T) {
 	require.Same(t, uncond, o.Rules[0])
 }
 
-// --- 解析核：nil override 逐值等价（抽取对照基线） ---------------------------
+// --- 解析核：nil override 逐值等价（BASE 内联对照基线） ---------------------
 
-// legacyResolveEntryPrices 是 P1 之后 price_resolve.go 的**抽取前**实现（内联结构体
-// 字面量 + 内联首中变体循环）。它只服务本文件的对照用例，生产代码不得引用；一旦
-// 有人改了抽取后的全局变体路径，这条对拍会红。
+// legacyResolveEntryPrices 是 P1 之前 price_resolve.go 的逐字实现（内联结构体
+// 字面量 + 内联首中变体循环）。spec §4.3 r4.2 已把该热路径恢复为内核里的内联实现，
+// 所以这条副本是「特性未使用行为零变化」的回归 oracle：谁动了 hot path 的基底/变体
+// 语义，这条对拍当场变红。
 func legacyResolveEntryPrices(entry *PriceEntry, variants []*PriceVariant, tier string, promptTokens int64, at time.Time) (ResolvedPrices, bool) {
 	if entry == nil {
 		return ResolvedPrices{}, false
@@ -190,14 +193,14 @@ func TestResolveEntryPricesExtractionParity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			want, wantOK := legacyResolveEntryPrices(tc.entry, tc.variants, tc.tier, tc.tokens, at)
 			got, gotOK := ResolveEntryPrices(tc.entry, tc.variants, nil, tc.tier, tc.tokens, at)
-			require.Equal(t, wantOK, gotOK, "ok 必须与抽取前一致")
-			require.Equal(t, want, got, "ResolvedPrices 必须与抽取前逐值一致")
+			require.Equal(t, wantOK, gotOK, "ok 必须与 BASE 内联实现一致")
+			require.Equal(t, want, got, "ResolvedPrices 必须与 BASE 内联实现逐值一致")
 		})
 	}
 }
 
 // TestResolveEntryPricesTimeConditionParityAcrossDay 段落回归：时间窗/星期条件在
-// 一天 24 个小时上逐值对拍抽取前实现（含跨午夜窗口）。
+// 一天 24 个小时上逐值对拍 BASE 内联实现（含跨午夜窗口）。
 func TestResolveEntryPricesTimeConditionParityAcrossDay(t *testing.T) {
 	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(1000), OutputPerM: int64PtrD(2000)}
 	variants := []*PriceVariant{
