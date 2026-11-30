@@ -209,3 +209,178 @@ func TestConditionsDeleteRefreshCoversHistorySet(t *testing.T) {
 	require.Equal(t, int64(4), svc.probeRuleStats.conditionsDeleted.Load(),
 		"两个账号 × 两行条件 ⇒ conditions_deleted 必须记满 4")
 }
+
+// seedDegradedState 写一条「计数已达降智阈值」的状态格（outcome='fail'）。
+//
+// 三条判别路径的差别**只**在 `probed_at` 与 `rule_revision` 两列：其余列保持逐字
+// 相同，这样「旧判据命中、fresh 判据不命中」只能是这两列造成的——fresh = probed_at
+// 非空 + 双向 fencing（§5.3）。
+func seedDegradedState(t *testing.T, repos *repository.Repository, rule domain.ProbeRule,
+	account *domain.Account, ruleRevision int64, probedAt *time.Time) {
+	t.Helper()
+	threshold := domain.ProbeDegradedThreshold()
+	observed := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	require.NoError(t, repos.SaveState(context.Background(), domain.ProbeRuleState{
+		RuleID:                    rule.ID,
+		AccountID:                 account.ID,
+		IdentityRevision:          account.IdentityRevision,
+		RuleRevision:              ruleRevision,
+		Outcome:                   domain.ProbeOutcomeFail,
+		ConsecutiveFailures:       threshold,
+		ConsecutiveAnswerFailures: threshold,
+		NextDueAt:                 observed.Add(time.Hour),
+		ObservedAt:                observed,
+		AvailabilityStatus:        domain.ProbeConditionStatusTrue,
+		AssertionStatus:           domain.ProbeConditionStatusFalse,
+		LatencyMS:                 42,
+		StatusCode:                200,
+		ProbedAt:                  probedAt,
+	}))
+}
+
+// legacyDegradedHits 用**旧判据**（`ListProbeRuleStates` 的 degraded 筛选：只有
+// outcome/计数，没有 fresh）数该账号的命中行。
+//
+// 它是这套用例的对照组：命中 1 行 ⇒「labels 若还走旧判据就会报 degraded」。没有这个
+// 前提，三条断言在旧实现上也可能绿（格子里根本没有达阈值的计数）。
+func legacyDegradedHits(t *testing.T, repos *repository.Repository, ctx context.Context, accountID int64) int {
+	t.Helper()
+	rows, _, err := repos.ListProbeRuleStates(ctx, repository.ProbeRuleStateQuery{
+		AccountID: accountID, DegradedOnly: true, Limit: 1,
+	})
+	require.NoError(t, err)
+	return len(rows)
+}
+
+// conditionOfType 取 items 里某个 type 的条件行（缺失即失败）。
+func conditionOfType(t *testing.T, items []domain.AccountCondition, condType string) domain.AccountCondition {
+	t.Helper()
+	for _, item := range items {
+		if item.Type == condType {
+			return item
+		}
+	}
+	require.Failf(t, "condition type missing", "items 里没有 %s", condType)
+	return domain.AccountCondition{}
+}
+
+// TestConditionsLabelsRequireFresh 是 P7-F1 的**真库**锚点：`labels`
+// （`probe.quality=degraded`）必须与 items 用**同一 fresh 片段**判据（probed_at 非空 +
+// 双向 fencing），而不是「存在一条 outcome='fail' 且计数达阈值 的状态格」。
+//
+// 三条判别路径（每一条在旧实现上都是确定性红，且预先用 legacyDegradedHits 证明
+// 「旧判据确实命中」）：
+//
+//	① 非 fresh 的降智格（0008 遗留格 probed_at IS NULL / rule_revision 落后）
+//	   ⇒ items 与 labels **同时**空；
+//	② 真探过且降智 ⇒ labels=degraded，且 items 的 assertion=false 就是产生它的那条事实；
+//	③ 规则停用（revision+1，旧格仍在）⇒ labels 不再 degraded（停用的规则不再被巡检，
+//	   旧格永远不会自己更新——这正是永久错位的来源）。
+func TestConditionsLabelsRequireFresh(t *testing.T) {
+	probed := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+
+	t.Run("① 非 fresh（probed_at 为空 / rule_revision 落后）⇒ items 与 labels 同时空", func(t *testing.T) {
+		svc, repos := newCodexImportPG(t)
+		ctx := context.Background()
+		tplID := seedProbeConditionsTemplate(t, repos)
+		owner := seedSupplierUserSvc(t, repos, "labels-stale-owner@example.com")
+		ownerCtx := scopeCtxSvc(owner.ID)
+		legacyAcc := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "labels-legacy")
+		fencedAcc := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "labels-fenced")
+
+		in := probeConditionsInput(legacyAcc.ID)
+		in.Targets = domain.ProbeTargets{Accounts: []int64{legacyAcc.ID, fencedAcc.ID}}
+		view, err := svc.CreateProbeRule(ownerCtx, in)
+		require.NoError(t, err)
+		// 推进一次 revision：下面用旧 revision 写一格「落后于规则」的状态。
+		edited := in
+		edited.Prompt = "answer 21 (edited)"
+		view, err = svc.UpdateProbeRule(ownerCtx, view.Rule.ID, edited)
+		require.NoError(t, err)
+		rule := view.Rule
+		require.Equal(t, int64(2), rule.Revision, "前提：规则已推进到 revision=2")
+
+		// ①a 0008 升级后的遗留格：probed_at 为 NULL（真观测列缺失）。
+		seedDegradedState(t, repos, rule, legacyAcc, rule.Revision, nil)
+		// ①b 规则编辑前的旧格：rule_revision 落后 ⇒ 被 fencing 排除。
+		seedDegradedState(t, repos, rule, fencedAcc, rule.Revision-1, &probed)
+		require.Equal(t, 1, legacyDegradedHits(t, repos, ownerCtx, legacyAcc.ID),
+			"前提：旧判据（无 fresh）确实命中这一格——labels 若仍用它就会报 degraded")
+		require.Equal(t, 1, legacyDegradedHits(t, repos, ownerCtx, fencedAcc.ID))
+
+		// 投影刷新：没有 fresh 行 ⇒ items 必须为空（此前也没有可删的条件行）。
+		deleted, err := repos.RefreshProbeConditions(ctx, []int64{legacyAcc.ID, fencedAcc.ID})
+		require.NoError(t, err)
+		require.Zero(t, deleted, "前提：两个账号都没有 fresh 过，此前不存在条件行")
+
+		for _, acc := range []*domain.Account{legacyAcc, fencedAcc} {
+			got, gerr := svc.GetAccountConditions(ownerCtx, acc.ID)
+			require.NoError(t, gerr)
+			require.Empty(t, got.Items, "非 fresh 观测不进投影")
+			require.Empty(t, got.Labels,
+				"labels 必须与 items 同时空：旧判据会让 degraded 永久挂着（P7-F1）")
+		}
+	})
+
+	t.Run("② 真探过且降智 ⇒ labels=degraded（与 items 同源）", func(t *testing.T) {
+		svc, repos := newCodexImportPG(t)
+		ctx := context.Background()
+		tplID := seedProbeConditionsTemplate(t, repos)
+		owner := seedSupplierUserSvc(t, repos, "labels-fresh-owner@example.com")
+		ownerCtx := scopeCtxSvc(owner.ID)
+		acc := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "labels-fresh")
+
+		view, err := svc.CreateProbeRule(ownerCtx, probeConditionsInput(acc.ID))
+		require.NoError(t, err)
+		rule := view.Rule
+
+		seedDegradedState(t, repos, rule, acc, rule.Revision, &probed)
+		_, err = repos.RefreshProbeConditions(ctx, []int64{acc.ID})
+		require.NoError(t, err)
+
+		got, err := svc.GetAccountConditions(ownerCtx, acc.ID)
+		require.NoError(t, err)
+		require.Len(t, got.Items, 2, "真观测 ⇒ 一行状态格扇出两行条件")
+		require.Equal(t, map[string]string{probeLabelQuality: probeLabelDegraded}, got.Labels)
+
+		// 同源证据：产生 label 的那条事实（assertion=false）就是 items 里的这一行。
+		assertion := conditionOfType(t, got.Items, domain.ProbeConditionTypeAssertion)
+		require.Equal(t, domain.ProbeConditionStatusFalse, assertion.Status)
+	})
+
+	t.Run("③ 规则停用（revision+1）⇒ labels 不再 degraded", func(t *testing.T) {
+		svc, repos := newCodexImportPG(t)
+		ctx := context.Background()
+		tplID := seedProbeConditionsTemplate(t, repos)
+		owner := seedSupplierUserSvc(t, repos, "labels-disable-owner@example.com")
+		ownerCtx := scopeCtxSvc(owner.ID)
+		acc := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "labels-disable")
+
+		view, err := svc.CreateProbeRule(ownerCtx, probeConditionsInput(acc.ID))
+		require.NoError(t, err)
+		rule := view.Rule
+
+		seedDegradedState(t, repos, rule, acc, rule.Revision, &probed)
+		_, err = repos.RefreshProbeConditions(ctx, []int64{acc.ID})
+		require.NoError(t, err)
+		before, err := svc.GetAccountConditions(ownerCtx, acc.ID)
+		require.NoError(t, err)
+		require.Len(t, before.Items, 2, "前提：停用前 items 有投影")
+		require.Equal(t, map[string]string{probeLabelQuality: probeLabelDegraded}, before.Labels,
+			"前提：停用前 labels 是 degraded")
+
+		// 停用 = 一次编辑（revision+1）⇒ 旧格被 fencing 排除；事件驱动刷新删掉条件行。
+		disabled := probeConditionsInput(acc.ID)
+		disabled.Enabled = false
+		_, err = svc.UpdateProbeRule(ownerCtx, rule.ID, disabled)
+		require.NoError(t, err)
+		require.Equal(t, 1, legacyDegradedHits(t, repos, ownerCtx, acc.ID),
+			"前提：旧格仍在且旧判据照命中——停用的规则不再被巡检，旧格永远不会自己更新")
+
+		got, err := svc.GetAccountConditions(ownerCtx, acc.ID)
+		require.NoError(t, err)
+		require.Empty(t, got.Items, "编辑推进 revision ⇒ 旧观测被 fencing 排除")
+		require.Empty(t, got.Labels,
+			"停用的规则不再产生观测 ⇒ 旧状态格不得继续撑起 degraded（P7-F1 的路径①）")
+	})
+}
