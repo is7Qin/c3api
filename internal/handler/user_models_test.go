@@ -275,6 +275,12 @@ func TestUserModelsGroupPriceOverride(t *testing.T) {
 		{Model: "m-token", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(300000))},
 	})
 	require.NoError(t, err)
+	// 孤儿变体模型：有全局 variants、无 price_entries 行（旧实现既有形状：
+	// Entry=nil + Variants 透出；用户面 Mode=null 且价格字段全 null）。
+	_, err = store.ReplacePriceVariants(ctx, "m-orphan", []*domain.PriceVariant{
+		{Model: "m-orphan", Seq: 1, SetInputPerM: new(int64(7000))},
+	})
+	require.NoError(t, err)
 
 	// 组覆盖夹具（fake 的装载第三路直接读该视图）：
 	//   g1：m-token = 条件规则 + 无条件规则（mult 1.5 + set input）；m-standalone = 自立价；
@@ -296,7 +302,7 @@ func TestUserModelsGroupPriceOverride(t *testing.T) {
 	}
 	require.NoError(t, svc.ReloadPricingCtx(ctx))
 
-	routeByGroup[g1] = []string{"m-token", "m-standalone", "m-noprice"}
+	routeByGroup[g1] = []string{"m-token", "m-standalone", "m-noprice", "m-orphan"}
 	routeByGroup[g2] = []string{"m-token"}
 
 	token, uid := registerAndGet(t, doUser, "models-override@example.com")
@@ -364,4 +370,15 @@ func TestUserModelsGroupPriceOverride(t *testing.T) {
 	require.Nil(t, mn.InputPerM)
 	require.Nil(t, mn.OutputPerM)
 	require.Empty(t, mn.Variants)
+
+	// 组 1 孤儿变体模型：有全局变体、无全局价 ⇒ Mode/价格全 null，变体仍透出
+	// （handler 投影既有形状；P4 展示投影保持该形状，code 审 M3 钉子）。
+	mo := modelByName(byName["gpo1"], "m-orphan")
+	require.Nil(t, mo.Mode)
+	require.Nil(t, mo.InputPerM)
+	require.Nil(t, mo.OutputPerM)
+	require.Nil(t, mo.Provider)
+	require.Len(t, mo.Variants, 1)
+	require.Equal(t, 1, mo.Variants[0].Seq)
+	require.InDelta(t, 0.07, *mo.Variants[0].SetInputPerM, 1e-9)
 }

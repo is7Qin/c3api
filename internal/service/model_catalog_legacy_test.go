@@ -193,14 +193,22 @@ func TestPriceDisplaysByGroupWithOverrideBase(t *testing.T) {
 	require.NotNil(t, snap)
 	base := snap.entries["dm-base"]
 	require.NotNil(t, base)
+	// 在**调用投影之前**深拷贝 base：① 构造显式期望（禁止用生产 helper 自证）；
+	// ② 断言投影只复制 entry、不就地改写快照（§5.4 / code 审 M2 回归钉子）。
+	baseBefore := deepCopyPriceEntry(base)
 
 	got := svc.PriceDisplaysByGroup(displayGroups())
+
+	// 快照 base 必须逐字段未被投影改写（深拷贝对照可捕获"写回 base 再返回 base"的实现）。
+	require.Equal(t, baseBefore, *base, "PriceDisplaysByGroup 不得就地改写快照 entry")
+	// 有覆盖时 Entry 必须是投影副本（不得返回快照指针）。
+	require.NotSame(t, base, got[7]["dm-base"].Entry, "有覆盖时 Entry 必须是价字段投影副本")
 
 	// —— 组 7 dm-base：u = seq2（无条件，mult 1.5 + set input 120000）——
 	pd7 := got[7]["dm-base"]
 	require.NotNil(t, pd7.Entry)
 	// 逐字段显式期望：set_input 覆盖；无 set 的已定价字段乘 1.5 并取整；未定价字段保持 nil。
-	expected7 := *base
+	expected7 := baseBefore
 	expected7.InputPerM = int64Ptr(120000)    // u.set_input_per_m 直接覆盖
 	expected7.OutputPerM = int64Ptr(300000)   // 200000 × 15000/10000
 	expected7.CacheReadPerM = int64Ptr(75000) // 50000 × 1.5
@@ -225,7 +233,7 @@ func TestPriceDisplaysByGroupWithOverrideBase(t *testing.T) {
 	// —— 组 8 dm-base：无条件规则纯 set（无 mult）——
 	pd8 := got[8]["dm-base"]
 	require.NotNil(t, pd8.Entry)
-	expected8 := *base
+	expected8 := baseBefore
 	expected8.InputPerM = int64Ptr(888000)
 	require.Equal(t, expected8, *pd8.Entry, "纯 set 覆盖：只有该字段变，其余逐位 = base")
 
@@ -377,4 +385,53 @@ func TestPriceDisplaysByGroupMatchesBilling(t *testing.T) {
 	require.Equal(t, rpStandalone.ImgInTokPerM, entryStandalone.ImgInTokPerM)
 	require.Equal(t, rpStandalone.ImgOutTokPerM, entryStandalone.ImgOutTokPerM)
 	require.Equal(t, rpStandalone.PricePerImage, entryStandalone.PricePerImage)
+}
+
+// deepCopyPriceEntry 测试用深拷贝：指针字段逐分量复制（浅拷贝会与快照共享指针，
+// 无法捕获"通过 *ptr 就地改写快照"的实现污染）。仅测试夹具，不参与生产代码。
+func deepCopyPriceEntry(e *domain.PriceEntry) domain.PriceEntry {
+	if e == nil {
+		return domain.PriceEntry{}
+	}
+	cp := *e
+	cp.InputPerM = cloneInt64Ptr(e.InputPerM)
+	cp.OutputPerM = cloneInt64Ptr(e.OutputPerM)
+	cp.CacheReadPerM = cloneInt64Ptr(e.CacheReadPerM)
+	cp.CacheWritePerM = cloneInt64Ptr(e.CacheWritePerM)
+	cp.PricePerCall = cloneInt64Ptr(e.PricePerCall)
+	cp.ImgInTokPerM = cloneInt64Ptr(e.ImgInTokPerM)
+	cp.ImgOutTokPerM = cloneInt64Ptr(e.ImgOutTokPerM)
+	cp.PricePerImage = cloneInt64Ptr(e.PricePerImage)
+	cp.Provider = cloneStringPtr(e.Provider)
+	cp.MaxInputTokens = cloneInt64Ptr(e.MaxInputTokens)
+	cp.MaxOutputTokens = cloneInt64Ptr(e.MaxOutputTokens)
+	cp.SupportsPromptCaching = cloneBoolPtr(e.SupportsPromptCaching)
+	if e.Raw != nil {
+		cp.Raw = append([]byte(nil), e.Raw...)
+	}
+	return cp
+}
+
+func cloneInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func cloneStringPtr(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
 }
