@@ -96,7 +96,8 @@ func TestMigrateFlagGates(t *testing.T) {
 
 // TestMigrateUpBootstrapsEmptyDatabasePG 是「空库跑一次 up 就够」的完整证据：
 // 全部业务表（27 ent + 7 分区父表（0001 六张 + 0003 的 attempt_logs）+ 2 静态表
-// + 0007 的 probe_rules/probe_rule_state）+ 账本（每个迁移一行）+ 七张父表的当日/明日
+// + 0007 的 probe_rules/probe_rule_state + 0008 的 group_price_overrides/
+// group_price_override_rules）+ 账本（每个迁移一行）+ 七张父表的当日/明日
 // 分区，再跑一次不产生任何变化。
 //
 // 表数写成常量而不是用 migrate.Head()：这条用例钉的是「up 之后库里有几张业务表」
@@ -110,20 +111,20 @@ func TestMigrateUpBootstrapsEmptyDatabasePG(t *testing.T) {
 	require.Equal(t, 0, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp}))
 
 	head, _ := migrate.Head()
-	require.Equal(t, 38, countBusinessTables(t, db),
-		"全部迁移建 38 张业务表（27 ent + 7 分区父表 + 2 静态表 + 0007 的 probe_rules/probe_rule_state；0002 只拆索引、0004 只加列、0005 只加列，都不加表）")
-	require.Equal(t, 7, countRows(t, db, catalog.ControlTable),
-		"账本恰 7 行（0001/0002/0003/0004/0005/0006 tier-force/0007 probe_rules）")
+	require.Equal(t, 40, countBusinessTables(t, db),
+		"全部迁移建 40 张业务表（27 ent + 7 分区父表 + 2 静态表 + 0007 的 probe_rules/probe_rule_state + 0008 的 group_price_overrides/group_price_override_rules；0002 只拆索引、0004/0005/0006 只加列，都不加表）")
+	require.Equal(t, 8, countRows(t, db, catalog.ControlTable),
+		"账本恰 8 行（0001/0002/0003/0004/0005/0006 tier-force/0007 probe_rules/0008 group_price_overrides）")
 	requirePartitionHorizon(t, db)
 
 	// 幂等：第二次 up 不应用任何版本，也不改变对象数。
 	require.Equal(t, 0, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp}))
-	require.Equal(t, 38, countBusinessTables(t, db))
-	require.Equal(t, 7, countRows(t, db, catalog.ControlTable))
+	require.Equal(t, 40, countBusinessTables(t, db))
+	require.Equal(t, 8, countRows(t, db, catalog.ControlTable))
 
 	ledger, err := migrate.Status(ctx, db)
 	require.NoError(t, err)
-	require.Len(t, ledger.Applied, 7, "账本必须覆盖全部嵌入迁移（版本号最高的那行就是 head）")
+	require.Len(t, ledger.Applied, 8, "账本必须覆盖全部嵌入迁移（版本号最高的那行就是 head）")
 	require.Equal(t, head, ledger.Applied[len(ledger.Applied)-1].Version, "最后一行就是 head")
 	require.Empty(t, ledger.Pending)
 	require.Empty(t, ledger.Mismatches)
