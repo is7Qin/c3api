@@ -402,15 +402,16 @@ func TestGroupOverridePrecomputedParity(t *testing.T) {
 //	语义门：nil 快照 → 两个入口都 false 不 panic；重载后两个入口都读到新版本。
 func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 	// --- 结构门：包级 AST 统计每方法 Load() 调用次数 ---
-	counts, files := countServicePriceSnapshotLoads(t)
+	counts, strayLoads, files := countServicePriceSnapshotLoads(t)
 	require.Positive(t, files, "结构门必须扫到 internal/service 的非测试 .go 文件")
-	// 允许读价格快照的方法白名单（P3 读面 PriceDisplaysByGroup 落地即受同一约束；
+	require.Zero(t, strayLoads, "自由函数/非 Service 方法不得 Load 价格快照（无法白名单豁免）")
+	// 允许读价格快照的方法白名单（P4 读面 PriceDisplaysByGroup 落地即受同一约束；
 	// 未落地时缺席不算违规，但一旦出现就必须恰好 1 次）。
 	allowed := map[string]bool{
 		"ResolvePrices": true, "ResolvePricesForGroup": true,
 		"ResolvedPricesByModel": true, "PriceModels": true,
-		"PriceDisplayForModels": true, // 既有用户面目录读（spec §7.3：P3 删除，改 PriceDisplaysByGroup）
-		"PriceDisplaysByGroup":  true, // P3 列表投影（P2 未实现）
+		"PriceDisplayForModels": true, // 既有用户面目录读（spec §7.3：P4 删除，改 PriceDisplaysByGroup）
+		"PriceDisplaysByGroup":  true, // P4 列表投影（P2 未实现）
 	}
 	for name, n := range counts {
 		require.True(t, allowed[name], "%s 不得自行 Load 价格快照（一次解析只读一份版本）", name)
@@ -457,16 +458,21 @@ func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 }
 
 // countServicePriceSnapshotLoads 包级扫描 internal/service 下全部非测试 .go 文件，
-// 返回「Service 方法名 → priceSnapshot.Load() 调用次数」与扫描到的文件数。
+// 返回「Service 方法名 → priceSnapshot.Load() 调用次数」、**非白名单读面**的 Load
+// 总次数（必须为 0：自由函数与其它 receiver 方法都无法被白名单豁免）与扫描到的
+// 文件数。
 //
 // 之所以包级而非单文件：helper 可以放在任何文件里，单文件扫描只能守住 pricing.go
 // 由代码评审兜底——包级扫描让「新增第二个 Load 点」无论写在哪个文件都会红。
-func countServicePriceSnapshotLoads(t *testing.T) (map[string]int, int) {
+// 方法之外的形态（如 func loadSnap(s *Service) 或其它 receiver 的
+// func (x *other) load()）也在扫描面内：出现即红（一次解析只许入口自己 Load 一次）。
+func countServicePriceSnapshotLoads(t *testing.T) (map[string]int, int, int) {
 	t.Helper()
 	entries, err := os.ReadDir(".")
 	require.NoError(t, err)
 	fset := token.NewFileSet()
 	counts := map[string]int{}
+	strayLoads := 0
 	files := 0
 	for _, de := range entries {
 		name := de.Name()
@@ -480,15 +486,23 @@ func countServicePriceSnapshotLoads(t *testing.T) (map[string]int, int) {
 		files++
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 {
-				continue
-			}
-			recv, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
 			if !ok {
 				continue
 			}
-			id, ok := recv.X.(*ast.Ident)
-			if !ok || id.Name != "Service" {
+			if fn.Recv == nil || len(fn.Recv.List) == 0 {
+				strayLoads += countPriceSnapshotLoads(fn) // 自由函数：出现即违规
+				continue
+			}
+			// 其它 receiver（非 *Service）同样无法白名单：若它 Load 快照就是第二个读面。
+			recv, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
+			var recvName string
+			if ok {
+				if id, ok := recv.X.(*ast.Ident); ok {
+					recvName = id.Name
+				}
+			}
+			if recvName != "Service" {
+				strayLoads += countPriceSnapshotLoads(fn) // 非 Service 方法：出现即违规
 				continue
 			}
 			if n := countPriceSnapshotLoads(fn); n > 0 {
@@ -496,7 +510,7 @@ func countServicePriceSnapshotLoads(t *testing.T) (map[string]int, int) {
 			}
 		}
 	}
-	return counts, files
+	return counts, strayLoads, files
 }
 
 // countPriceSnapshotLoads 统计函数体内 `s.priceSnapshot.Load()` 形态的调用数。
