@@ -118,6 +118,10 @@ func (t *fakeTx) DeleteGroupPriceOverridesByModel(_ context.Context, model strin
 // --- 克隆辅助 ---
 
 // cloneGroupPriceOverride 深拷贝一层：覆盖结构 + Rules 切片 + 每条规则结构体。
+//
+// Rules 按 Seq 升序返回（真实仓储 `ORDER BY … r.seq`，首中即停依赖该序）；与
+// service 同源 fake 的 cloneGroupPriceOverride 保持同一 SliceStable 块（P2 审
+// C3 顺延项：handler 同源 fake 必须镜像 service 的 Seq 排序）。
 func cloneGroupPriceOverride(ov *domain.GroupPriceOverride) *domain.GroupPriceOverride {
 	if ov == nil {
 		return nil
@@ -132,6 +136,16 @@ func cloneGroupPriceOverride(ov *domain.GroupPriceOverride) *domain.GroupPriceOv
 			rc := *r
 			c.Rules[i] = &rc
 		}
+		sort.SliceStable(c.Rules, func(i, j int) bool {
+			// nil 规则排最后（真实读面不会产生 nil；仅防御测试误填）。
+			if c.Rules[i] == nil {
+				return false
+			}
+			if c.Rules[j] == nil {
+				return true
+			}
+			return c.Rules[i].Seq < c.Rules[j].Seq
+		})
 	}
 	return &c
 }
