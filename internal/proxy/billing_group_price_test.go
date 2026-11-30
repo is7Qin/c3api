@@ -18,7 +18,11 @@ package proxy
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -226,6 +230,44 @@ func TestGroupOverrideBalance402Unchanged(t *testing.T) {
 	code, body, level, ok := guardOnce(t, pRich)
 	require.True(t, ok, "余额充足必须放行（code=%d body=%s）", code, body)
 	releaseAll(pRich, []int{level})
+}
+
+// TestPrecheckUsesMetaGroupIDEndToEnd：预检 groupID 的生产来源是鉴权快照的
+// KeyMeta.GroupID（handleFormat: `groupID := rm.meta.GroupID` → failover 预检），
+// 不是请求体/常量/0。走完整 HandleChat 链路（真实 auth/scheduler/计费钩子），在
+// 「无价 402、零上游拨号」的确定性观测点上断言 fake resolver 收到的 groupID。
+func TestPrecheckUsesMetaGroupIDEndToEnd(t *testing.T) {
+	var upstreamHits atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer up.Close()
+
+	prices := &fakePriceLookup{entries: map[string]*domain.PriceEntry{}} // 无价 ⇒ 预检必拒
+	store := &captureLogStore{}
+	p := newTestProxyBillingLogs(t, up.URL, prices, nil, store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o","messages":[]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+
+	require.Equal(t, http.StatusPaymentRequired, rec.Code, "body=%s", rec.Body.String())
+	require.Contains(t, rec.Body.String(), "no price", "缺价文案不变")
+	require.Zero(t, upstreamHits.Load(), "预检拒绝不得拨上游")
+
+	// ck-1 的 KeyMeta = activeKey(1, 1, 10)（group 10）：预检收到的必须是 meta.GroupID，
+	// 而不是 0/UserID(1)/KeyID(1)/请求体里的任何东西。
+	wantGroup := activeKey(1, 1, 10).GroupID
+	prices.mu.Lock()
+	got := append([]int64(nil), prices.groupIDs...)
+	prices.mu.Unlock()
+	require.Equal(t, []int64{wantGroup}, got,
+		"预检 resolver 必须收到鉴权快照 meta.GroupID（%d）", wantGroup)
+	require.Zero(t, p.rec.Pending(), "预检拒绝不产生明细 pending")
+	require.NoError(t, p.rec.Close(context.Background()))
 }
 
 // proxyPricingResolved 是 proxyPricingEntry 的解析核等价结果（base 全局价）。
