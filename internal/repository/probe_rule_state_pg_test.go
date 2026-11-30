@@ -528,7 +528,9 @@ func TestProbeRuleDeletesCascade(t *testing.T) {
 		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
 		Outcome: domain.ProbeOutcomePass, NextDueAt: now, ObservedAt: now,
 	}))
-	require.NoError(t, repos.DeleteProbeRule(ctx, rule.ID))
+	accounts, err := repos.DeleteProbeRule(ctx, rule.ID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{a.ID}, accounts, "删除必须回传它删除前的历史命中集")
 
 	rows, _, err := repos.ProbeRuleStates.ListProbeRuleStates(context.Background(),
 		repository.ProbeRuleStateQuery{Limit: 10})

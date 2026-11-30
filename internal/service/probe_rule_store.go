@@ -32,15 +32,16 @@ type ProbeRuleStore interface {
 	// UpdateProbeRule 全字段更新并推进 revision（**不**刷新条件投影：那一步必须在
 	// 提交之后由 service best-effort 执行，见 probe_rule.go）。
 	UpdateProbeRule(ctx context.Context, id int64, in domain.ProbeRule) (domain.ProbeRule, error)
-	// DeleteProbeRule 删规则（状态格随外键级联消失），并在**同一调用内**重算它
-	// 历史命中集的账号条件（§5.3 触发点②：删除与「取回删除前的历史命中集」在同一条
-	// 语句里完成，越域/缺失返回 repository.ErrNotFound 且**不触发任何刷新**）。
+	// DeleteProbeRule 删规则（状态格随外键级联消失）并返回它**删除前的历史命中
+	// 账号**（去重；越域/缺失返回 repository.ErrNotFound 且不返回任何账号）。
+	// 删除与「取回删除前的历史命中集」在同一条语句里完成（没有先读后删的窗口；
+	// 删除后状态行已随 CASCADE 消失，事后读不回来）。
 	//
-	// 这条路径上的条件重算不是 best-effort，而是「失败即错误」：数据层门面把它与
-	// 删除合成一个返回值（刷新失败时删除已提交，却仍返回 error）。服务层因此拿不到
-	// 「删成功但刷新失败」的区分——这是数据层的能力缺口，已记在实现报告的偏差表里
-	// （要修需要给门面加一个可区分的结果，属数据层改动）。
-	DeleteProbeRule(ctx context.Context, id int64) error
+	// **刷新不在这里**：删除提交后的条件重算由 service 走唯一的
+	// refreshProbeConditions 入口 best-effort 执行（与编辑路径同一份 ctx 构造与
+	// 同一个计数落点）。数据层若自己刷新，失败就会回流成已提交删除的 500，且
+	// 脱离取消/计数覆盖两条都会丢。
+	DeleteProbeRule(ctx context.Context, id int64) ([]int64, error)
 
 	// DueAndMissing 本 tick 该规则的候选账号（含从未探测过的，B1）。候选集由
 	// **目标选择器**决定（三维 AND/OR，空 = 该 owner 作用域内全部账号）。

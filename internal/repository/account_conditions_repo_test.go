@@ -342,8 +342,7 @@ func TestConditionsContraction(t *testing.T) {
 	t.Run("先删较新的规则 ⇒ 回落到较旧观测（status 与 observed_at 一起回退）", func(t *testing.T) {
 		f, _, newer, tOld, tNew := both(t)
 		ctx := domain.WithAccountScope(f.ctx, domain.PlatformAccountScope())
-		require.NoError(t, f.repos.DeleteProbeRule(ctx, newer.ID),
-			"删除规则的事件驱动刷新必须已发生（spec §5.3 触发点②）")
+		deleteProbeRuleAndRefresh(t, f.repos, ctx, newer.ID)
 
 		cond := f.condition(t, domain.ProbeConditionTypeAvailability)
 		require.NotNil(t, cond, "较旧的观测仍在 ⇒ 条件行必须存在")
@@ -359,7 +358,7 @@ func TestConditionsContraction(t *testing.T) {
 	t.Run("先删较旧的规则 ⇒ 较新的观测继续支撑 false", func(t *testing.T) {
 		f, old, _, tOld, tNew := both(t)
 		ctx := domain.WithAccountScope(f.ctx, domain.PlatformAccountScope())
-		require.NoError(t, f.repos.DeleteProbeRule(ctx, old.ID))
+		deleteProbeRuleAndRefresh(t, f.repos, ctx, old.ID)
 
 		cond := f.condition(t, domain.ProbeConditionTypeAvailability)
 		require.NotNil(t, cond)
@@ -367,6 +366,21 @@ func TestConditionsContraction(t *testing.T) {
 		require.True(t, cond.ObservedAt.Equal(tNew), "较旧的观测消失不影响 observed_at（它来自较新的那行）")
 		require.False(t, cond.ObservedAt.Equal(tOld))
 	})
+}
+
+// deleteProbeRuleAndRefresh 复刻 **service** 的删除路径编排：删规则拿到「删除前的
+// 历史命中集」，再走唯一的聚合语句刷新那些账号（spec §5.3 触发点②）。
+//
+// 为什么要在这里显式写第二步：数据层门面 `Repository.DeleteProbeRule` 是**纯委托**
+// （刷新属于派生数据，它的 best-effort/取消免疫/八计数三条只在 service 实现）。
+// 仓储用例钉的是聚合 SQL 的收缩语义，因此自查删 + 刷新两步；编排本身由
+// `internal/service` 的用例覆盖。
+func deleteProbeRuleAndRefresh(t *testing.T, repos *repository.Repository, ctx context.Context, ruleID int64) {
+	t.Helper()
+	accounts, err := repos.DeleteProbeRule(ctx, ruleID)
+	require.NoError(t, err, "删除必须回传它删除前的历史命中集（否则收缩重算无从覆盖）")
+	_, err = repos.RefreshProbeConditions(ctx, accounts)
+	require.NoError(t, err)
 }
 
 // TestConditionsRuleLifecycle 是 **A17** 的锚点：规则删除/编辑走**真实**仓储路径时，
@@ -382,8 +396,7 @@ func TestConditionsRuleLifecycle(t *testing.T) {
 		require.NotNil(t, f.condition(t, domain.ProbeConditionTypeAvailability))
 
 		ctx := domain.WithAccountScope(f.ctx, domain.PlatformAccountScope())
-		require.NoError(t, f.repos.DeleteProbeRule(ctx, rule.ID),
-			"真实删除路径必须连带刷新历史命中集（否则条件永远停在已删规则的观测上）")
+		deleteProbeRuleAndRefresh(t, f.repos, ctx, rule.ID)
 		require.Nil(t, f.condition(t, domain.ProbeConditionTypeAvailability),
 			"规则删了、也没有其它规则覆盖 ⇒ 条件行必须消失")
 	})
@@ -399,9 +412,10 @@ func TestConditionsRuleLifecycle(t *testing.T) {
 
 		// 供应商 42 去删平台规则 ⇒ 越域，404 语义，且条件行必须原封不动。
 		supplierCtx := domain.WithAccountScope(f.ctx, domain.SupplierAccountScope(42))
-		err := f.repos.DeleteProbeRule(supplierCtx, rule.ID)
+		accounts, err := f.repos.DeleteProbeRule(supplierCtx, rule.ID)
 		require.ErrorIs(t, err, repository.ErrNotFound,
 			"越域规则 id 必须 404（不区分不存在/他人，§6）")
+		require.Nil(t, accounts, "越域删除不得回传任何命中集（也就不会触发任何刷新）")
 
 		after := f.condition(t, domain.ProbeConditionTypeAvailability)
 		require.NotNil(t, after, "越域删除不得触发任何写活动（包括派生数据重算）")

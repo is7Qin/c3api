@@ -95,15 +95,16 @@ func (f *fakeStore) UpdateProbeRule(_ context.Context, id int64, in domain.Probe
 	return in, nil
 }
 
-// DeleteProbeRule 见 service.ProbeRuleStore（越域/缺失 ⇒ ErrNotFound，不刷新）。
-func (f *fakeStore) DeleteProbeRule(_ context.Context, id int64) error {
+// DeleteProbeRule 见 service.ProbeRuleStore（越域/缺失 ⇒ ErrNotFound；handler 面不
+// 关心回传的历史命中集，刷新在 service 侧）。
+func (f *fakeStore) DeleteProbeRule(_ context.Context, id int64) ([]int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, ok := f.probeRulesByID[id]; !ok {
-		return repository.ErrNotFound
+		return nil, repository.ErrNotFound
 	}
 	f.probeRuleDeleted = id
-	return nil
+	return nil, nil
 }
 
 // ListEnabledProbeRules 见 service.ProbeRuleStore。

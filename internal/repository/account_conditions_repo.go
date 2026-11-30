@@ -124,7 +124,8 @@ DELETE FROM public.account_conditions c
 // 的条件行数。
 //
 // 调用点（spec §5.3 触发点）：① worker 每 tick 批末（本 tick 真探过的账号）；
-// ② UpdateProbeRule / DeleteProbeRule 的历史命中集（事件驱动，覆盖「观测集合收缩」）。
+// ② 规则编辑/删除的历史命中集（事件驱动，覆盖「观测集合收缩」）——两条规则事件
+// 路径都由 service 在写事务提交后调用本方法，数据层不自己触发刷新。
 // 空入参是 no-op（不查库）：新规则的首个 tick 与「规则没有历史命中」都会走到这里。
 func (r *AccountConditionsRepo) RefreshProbeConditions(ctx context.Context, accountIDs []int64) (int64, error) {
 	if len(accountIDs) == 0 {

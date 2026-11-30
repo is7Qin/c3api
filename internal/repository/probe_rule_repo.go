@@ -240,9 +240,9 @@ SELECT (SELECT count(*) FROM deleted) AS deleted_rules, st.account_id
 // DeleteProbeRuleWithHistory 删规则并返回它**删除前**的历史命中账号（去重）。
 //
 // 返回的账号集合是「账号条件投影的刷新输入」：规则被删后观测集合收缩，那些账号的
-// 条件必须按剩余观测重算，否则会永远停在一条派生自已删规则的行上（spec §5.3）。刷新
-// 由门面（Repository.DeleteProbeRule）在删除提交后执行——本方法只负责「删 + 取回
-// 命中集」这一步的原子性。
+// 条件必须按剩余观测重算，否则会永远停在一条派生自已删规则的行上（spec §5.3）。本
+// 方法只负责「删 + 取回命中集」这一步的原子性；刷新由调用方（service）在**提交后**
+// 走唯一的 refreshProbeConditions 入口 best-effort 执行——数据层不复制那三条纪律。
 func (r *ProbeRuleRepo) DeleteProbeRuleWithHistory(ctx context.Context, id int64) ([]int64, error) {
 	scope := domain.AccountScopeFrom(ctx)
 	ownerPred := ""

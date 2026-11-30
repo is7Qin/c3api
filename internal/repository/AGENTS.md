@@ -31,6 +31,11 @@
   UPSERT 与 DELETE 共用同一份 fresh SQL。刷新 = **无条件重算**，不得引入单调时间戳
   守卫——`probed_at` 集合会随规则删除/编辑收缩，单调守卫会把合法的收缩重算永久跳过。
   `probe.*` 存储词表只用 `domain.ProbeConditionType*`（SQL 里不出现字面量）。
+- **规则删除门面是纯委托**：`Repository.DeleteProbeRule` 只返回「删规则 + 同一条语句
+  取回删除前的历史命中集」（`ProbeRuleRepo.DeleteProbeRuleWithHistory`），**不**刷新
+  条件投影。刷新是派生数据的 best-effort 后续（失败不影响已提交的删除、脱离请求
+  取消、计入 service 八计数），三条纪律只有 service 的 `refreshProbeConditions`
+  一处实现——在数据层再放一份，删除驱动的刷新就会三条全丢。
 - 加新迁移建的对象**不改 PARENT 表**；`0008_probe_observer` 只 ADD COLUMN / CREATE TABLE。
 - 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents`。
 - **价格种子只 INSERT + `ON CONFLICT (model) DO NOTHING`**（`EnsureCodexSearchSeed`、

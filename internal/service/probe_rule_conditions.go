@@ -13,10 +13,11 @@ package service
 //  1. 刷新是**无条件重算**：每次刷新都按当时的已提交状态重算整行，不设任何
 //     「旧快照」时间戳守卫（观测集合收缩时 MAX(probed_at) 会变小，那是正确值）。
 //  2. 触发点只有两处：worker 每 tick 批末（本 tick 真探过的账号）与规则的编辑/删除
-//     （历史命中集，事件驱动）。
+//     （历史命中集，事件驱动）。第 ② 个触发点的两条写路径**同构**：历史命中集一处
+//     读状态行（编辑）、一处由删除语句回传（删除），但 ctx 构造与计数落点是同一份。
 //  3. 请求路径上的刷新是 **best-effort**：失败只体现为 conditions_refreshed 的差额，
-//     不让已提交的编辑返回 500；但读面（GetAccountConditions）的 DB 故障必须 500
-//     ——绝不返回空列表伪装「没有条件」。
+//     不让已提交的编辑/删除返回 500；但读面（GetAccountConditions）的 DB 故障必须
+//     500——绝不返回空列表伪装「没有条件」。
 
 import (
 	"context"
@@ -214,17 +215,43 @@ func (s *Service) probeRuleHistoryAccounts(ctx context.Context, ruleID int64) ([
 	}
 }
 
-// refreshProbeRuleHistory 在规则写操作**提交后**重算它历史命中集的账号条件。
+// refreshProbeRuleHistory 在规则**编辑**提交后重算它历史命中集的账号条件。
 //
 // ① 必须提交后调用（否则重算的 CTE 仍看得见旧 revision）；② 不跟随请求取消（编辑
 // 已提交，客户端断连不该让条件停在旧值）；③ 有界（30s）且 best-effort——读不出
 // 历史命中集时静默跳过，绝不让已提交的编辑变成 500。
+//
+// 历史命中集走 ListProbeRuleStates：编辑不删状态行，所以事后还读得到（删除路径
+// 读不到，见 refreshProbeRuleDeletedAccounts）。
 func (s *Service) refreshProbeRuleHistory(ctx context.Context, ruleID int64) {
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeConditionsRefreshTimeout)
+	rctx, cancel := probeConditionsRefreshContext(ctx)
 	defer cancel()
 	accounts, err := s.probeRuleHistoryAccounts(rctx, ruleID)
 	if err != nil {
 		return
 	}
+	s.refreshProbeConditions(rctx, accounts)
+}
+
+// probeConditionsRefreshContext 是两条规则写路径**共用**的刷新 ctx 构造。
+//
+// 写事务已经提交 ⇒ 刷新必须脱离请求取消（`WithoutCancel`）；裸 WithoutCancel 无界
+// ⇒ 与 settings 本地 Apply 同口径加 30s 上限。抽成一个构造函数而不是各写一遍，是
+// 为了让「编辑路径与删除路径在取消免疫/有界这两点上同构」是**编译期可见**的事实
+// ——复制一份 ctx 拼装就是这两条路径开始分叉的地方。
+func probeConditionsRefreshContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), probeConditionsRefreshTimeout)
+}
+
+// refreshProbeRuleDeletedAccounts 在规则**删除**提交后重算历史命中集的账号条件。
+//
+// 与刷新编辑路径的分工只有一处：删除后状态行已随外键 CASCADE 消失，
+// ListProbeRuleStates 读不回来，命中集只能由删除语句本身回传
+// （store.DeleteProbeRule 的返回值）。除此之外完全同构——同一个 ctx 构造
+// （probeConditionsRefreshContext）与同一个唯一入口（refreshProbeConditions，含
+// best-effort 吞错与八计数）。
+func (s *Service) refreshProbeRuleDeletedAccounts(ctx context.Context, accounts []int64) {
+	rctx, cancel := probeConditionsRefreshContext(ctx)
+	defer cancel()
 	s.refreshProbeConditions(rctx, accounts)
 }
