@@ -6,7 +6,7 @@ package repository_test
 
 // probe_rule_group_fk_pg_test.go 是 **B2 的行为锚点**（spec §1.1）。
 //
-// 0006 的 `probe_rules.group_id` 声明了 `REFERENCES public."groups" ("id") ON DELETE SET NULL`。
+// 0007 的 `probe_rules.group_id` 声明了 `REFERENCES public."groups" ("id") ON DELETE SET NULL`。
 // 这条用例证明那不是一句注释：分组被**硬删**后，规则必须退化为「该 owner 名下全部账号」，
 // 而不是留下一个指向已不存在分组的悬空值。
 //
@@ -63,7 +63,7 @@ func readRuleGroupID(t *testing.T, ruleID int64) *int64 {
 // TestProbeRuleGroupHardDeleteDegradesToAllAccounts 是 B2 的锚点。
 //
 // 变异判别力：
-//   - 删掉 0006 里的 probe_rules_group_fk ⇒ 硬删分组时 PG 不报错、group_id 保持旧值
+//   - 删掉 0007 里的 probe_rules_group_fk ⇒ 硬删分组时 PG 不报错、group_id 保持旧值
 //     ⇒ readRuleGroupID 返回非 nil ⇒ 红；DueAndMissing 返回 0 行 ⇒ 红。
 //   - 把 ON DELETE SET NULL 改成默认 NO ACTION ⇒ 硬删分组本身被外键挡住（23503）
 //     ⇒ hardDeleteGroup 里 require.NoError 直接红。
@@ -97,7 +97,7 @@ func TestProbeRuleGroupHardDeleteDegradesToAllAccounts(t *testing.T) {
 	got := readRuleGroupID(t, rule.ID)
 	require.Nil(t, got,
 		"B2：分组硬删后 probe_rules.group_id 必须被置 NULL（ON DELETE SET NULL）。"+
-			"若仍是非 nil，说明 0006 缺 probe_rules_group_fk —— 规则会静默命中零个账号、探测永不发生")
+			"若仍是非 nil，说明 0007 缺 probe_rules_group_fk —— 规则会静默命中零个账号、探测永不发生")
 
 	// 退化语义：groupID 传 nil（=「全部账号」），三个账号都应入选。
 	rows, err = repos.ProbeRuleStates.DueAndMissing(ctx,

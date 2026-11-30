@@ -43,7 +43,7 @@ func TestAdoptSnapshotThenUpAddsRequestPatch(t *testing.T) {
 
 			_, err := Up(ctx, db, UpOptions{Target: tc.upTo})
 			require.NoError(t, err)
-			require.Equal(t, versionRange(1, tc.upTo), appliedVersions(t, db))
+			require.Equal(t, versionRange(1, tc.upTo), appliedVersions(t, db), "版本号连续段（0001..tc.upTo）")
 
 			// 抹掉账本 ⇒ 「有 schema、无账本」的存量库形态；adopt 是唯一出路。
 			_, err = db.ExecContext(ctx, `DROP TABLE public.`+catalog.ControlTable)
@@ -62,11 +62,12 @@ func TestAdoptSnapshotThenUpAddsRequestPatch(t *testing.T) {
 			require.Equal(t, ModeReadonly, Decide(verdict).Mode,
 				"head %d < RequiredVersion %d 必须 readonly（不是运行期 42703）", tc.upTo, RequiredVersion)
 
-			// 升到 head：0004/0005/0006 落地（0001 收养还顺带补 0002/0003）。
+			// 升到 head：0004/0005/0007 落地（0001 收养还顺带补 0002/0003；0006 让给了
+			// main 的 tier-force，所以版本号跳号）。
 			res, err := Up(ctx, db, UpOptions{})
 			require.NoError(t, err)
-			require.Equal(t, int64(6), res.To)
-			require.Equal(t, versionRange(1, 6), appliedVersions(t, db))
+			require.Equal(t, int64(7), res.To)
+			require.Equal(t, []int64{1, 2, 3, 4, 5, 7}, appliedVersions(t, db))
 
 			verdict, err = Verify(ctx, db)
 			require.NoError(t, err)
