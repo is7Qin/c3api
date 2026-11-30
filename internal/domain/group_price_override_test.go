@@ -246,6 +246,99 @@ func TestResolveEntryPricesForGroupNilOverrideParity(t *testing.T) {
 	}
 }
 
+// TestResolveEntryPricesForGroupDisabledAllocs 是 S0「未启用 0 分配」的机器门：
+// 特性未启用（override == nil）时 ForGroup 只做一次 nil 判断并短路回 BASE 内核。
+// 夹具取「无变体命中」形态（多数模型形态；BASE 该路径本身 0 分配）。
+func TestResolveEntryPricesForGroupDisabledAllocs(t *testing.T) {
+	at := fixedAt()
+	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(100000), OutputPerM: int64PtrD(200000), CacheReadPerM: int64PtrD(50000)}
+	variants := []*PriceVariant{
+		{Seq: 1, ServiceTier: strPtrD("priority"), SetInputPerM: int64PtrD(150000)},
+	}
+
+	// 先做一次正确性检查，避免"分配为 0 但路径根本没走"。
+	rp, ok := ResolveEntryPricesForGroup(entry, variants, nil, "auto", 0, at)
+	require.True(t, ok)
+	require.Nil(t, rp.VariantSeq, "tier 不命中 ⇒ 无变体 seq")
+	require.Equal(t, int64(100000), *rp.InputPerM)
+
+	const runs = 100
+	allocs := testing.AllocsPerRun(runs, func() {
+		_, _ = ResolveEntryPricesForGroup(entry, variants, nil, "auto", 0, at)
+	})
+	require.Zero(t, allocs, "未启用（override==nil）ForGroup 必须 0 分配（实测 %v）", allocs)
+}
+
+// TestResolveEntryPricesForGroupRuleMissAllocs 钉住「有覆盖但条件规则不命中」0 分配：
+// 只做 firstMatch 扫描（≤16 条），不产生切片/新指针。
+func TestResolveEntryPricesForGroupRuleMissAllocs(t *testing.T) {
+	at := fixedAt()
+	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(100000), OutputPerM: int64PtrD(200000)}
+	override := &GroupPriceOverride{Model: "m", Rules: []*PriceVariant{
+		{Seq: 1, ServiceTier: strPtrD("priority"), SetInputPerM: int64PtrD(1)},
+		{Seq: 2, CtxMin: int64PtrD(10000), SetOutputPerM: int64PtrD(2)},
+	}}
+
+	rp, ok := ResolveEntryPricesForGroup(entry, nil, override, "auto", 0, at)
+	require.True(t, ok)
+	require.Equal(t, int64(100000), *rp.InputPerM, "条件规则不命中 ⇒ 保持全局基底")
+
+	const runs = 100
+	allocs := testing.AllocsPerRun(runs, func() {
+		_, _ = ResolveEntryPricesForGroup(entry, nil, override, "auto", 0, at)
+	})
+	require.Zero(t, allocs, "组规则未命中必须 0 分配（实测 %v）", allocs)
+}
+
+// TestResolveEntryPricesStandaloneAllocs 钉住自立价路径的分量分配口径（指针排除
+// 无条件规则，不调用 ConditionalRules()）：
+//
+//	token: input+output = 2；call: price_per_call = 1；image: k 个非 nil 图像字段。
+func TestResolveEntryPricesStandaloneAllocs(t *testing.T) {
+	at := fixedAt()
+	cases := []struct {
+		name     string
+		override *GroupPriceOverride
+		want     float64
+	}{
+		{
+			name: "token synthetic base pays input+output",
+			override: &GroupPriceOverride{Model: "m", Mode: new(PriceModeToken), Rules: []*PriceVariant{
+				{Seq: 1, SetInputPerM: int64PtrD(100), SetOutputPerM: int64PtrD(200)},
+			}},
+			want: 2,
+		},
+		{
+			name: "call synthetic base pays per_call",
+			override: &GroupPriceOverride{Model: "m", Mode: new(PriceModeCall), Rules: []*PriceVariant{
+				{Seq: 1, SetPricePerCall: int64PtrD(999)},
+			}},
+			want: 1,
+		},
+		{
+			name: "image synthetic base pays k image components",
+			override: &GroupPriceOverride{Model: "m", Mode: new(PriceModeImage), Rules: []*PriceVariant{
+				{Seq: 1, SetImgInTokPerM: int64PtrD(10), SetPricePerImage: int64PtrD(20)},
+			}},
+			want: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rp, ok := ResolveEntryPricesForGroup(nil, nil, tc.override, "auto", 0, at)
+			require.True(t, ok, "自立价必须可计价")
+			require.Equal(t, *tc.override.Mode, rp.Mode)
+			require.Nil(t, rp.VariantSeq, "自立价不写 VariantSeq")
+
+			const runs = 100
+			allocs := testing.AllocsPerRun(runs, func() {
+				_, _ = ResolveEntryPricesForGroup(nil, nil, tc.override, "auto", 0, at)
+			})
+			require.Equal(t, tc.want, allocs, "自立价分配数必须等于非 nil set 分量数")
+		})
+	}
+}
+
 // --- 售价面：覆盖层语义（ForGroup 启用分支） --------------------------------
 
 func TestResolveEntryPricesForGroupLayerOrder(t *testing.T) {
