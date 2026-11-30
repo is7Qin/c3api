@@ -663,6 +663,56 @@ func TestCostFaceUnaffectedByGroupOverrides(t *testing.T) {
 	require.Equal(t, costBefore, costAfter, "frontierCost 走 ResolvePrices（成本面），不受覆盖影响")
 }
 
+// TestResolvePricesForGroupS2ZeroAlloc 是 S2「AllocsPerRun==0」的机器门（spec
+// §16.2）：无条件首规则覆盖装载期预计算后，热路径 2 次 map 读 + 值拷贝，0 分配。
+// 同时锁死「S2 命中不经过任何内核调用」的可观察后果：结果与运行时参数无关。
+func TestResolvePricesForGroupS2ZeroAlloc(t *testing.T) {
+	fs := gpFake(t)
+	fs.setGroupPriceOverride(&domain.GroupPriceOverride{GroupID: 7, Model: "gp-base",
+		Rules: []*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(42))}}})
+	svc := gpSvc(t, fs, nil)
+	at := gpAt()
+	require.NotNil(t, svc.priceSnapshot.Load().overrides[7]["gp-base"].resolved, "S2 预计算必须成立")
+
+	rp, ok := svc.ResolvePricesForGroup(7, "gp-base", 0, "auto", at)
+	require.True(t, ok)
+	require.Equal(t, int64(42), *rp.InputPerM)
+
+	allocs := testing.AllocsPerRun(200, func() {
+		_, _ = svc.ResolvePricesForGroup(7, "gp-base", 0, "auto", at)
+	})
+	require.Zero(t, allocs, "S2 预计算命中必须 0 分配（实测 %v）", allocs)
+}
+
+// TestResolvePricesSnapshotNilAndTimeZone：spec §8.1 的 SnapshotNil / TimeZone 行——
+// nil 快照两个入口都 false 不 panic；tzLoc 非 nil 时售价面无覆盖组与成本面逐字段
+// 相等（同语义），且与手工传入 at.In(tz) 的解析核逐字段相等。
+func TestResolvePricesSnapshotNilAndTimeZone(t *testing.T) {
+	bare := New(Deps{Store: newFakeStore(), Invalidate: NopInvalidator{}, EmailCodeStore: testEmailCodes})
+	at := gpAt()
+	_, ok := bare.ResolvePrices("gp-base", 0, "", at)
+	require.False(t, ok, "nil 快照不得 panic，返回 false")
+	_, ok = bare.ResolvePricesForGroup(7, "gp-base", 0, "", at)
+	require.False(t, ok, "nil 快照不得 panic，返回 false")
+
+	fs := gpFake(t)
+	loc := time.FixedZone("UTC+8", 8*3600)
+	fs.setGroupPriceOverride(&domain.GroupPriceOverride{GroupID: 7, Model: "gp-other",
+		Rules: []*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(1))}}})
+	svc := gpSvc(t, fs, loc)
+	for _, model := range []string{"gp-base", "gp-variant"} {
+		base, bok := svc.ResolvePrices(model, 500, "auto", at)
+		require.True(t, bok)
+		grp, gok := svc.ResolvePricesForGroup(8, model, 500, "auto", at) // 组 8 无覆盖
+		require.True(t, gok)
+		want, wok := domain.ResolveEntryPrices(fs.priceEntries[model], fs.priceVariants[model],
+			"auto", 500, at.In(loc))
+		require.True(t, wok)
+		require.Equal(t, want, base, "成本面 tz 归一逐字段")
+		require.Equal(t, want, grp, "售价面无覆盖组与成本面同语义（tz 归一逐字段）")
+	}
+}
+
 // --- S1/S2 装载内存（spec §4.7/§16.1/§16.2；实测记录，不作门槛） ---
 
 // TestPricingSnapshotDerivedViewMemory 用 runtime.ReadMemStats 实测派生视图内存
