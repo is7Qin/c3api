@@ -249,3 +249,119 @@ func TestUserGroupsEffectiveMultiplier(t *testing.T) {
 	require.Equal(t, 1.0, *byName["g2"].EffectiveMultiplier, "无覆盖 → 组默认")
 	require.Equal(t, 1.5, *byName["g1"].PriceMultiplier, "组默认语义不变（与有效倍率非冗余）")
 }
+
+// TestUserModelsGroupPriceOverride 用户面按组合成价（spec group-price-override
+// §10.1/§10.3）：同一模型跨组显示价可不同（本组覆盖层）／自立价（全局价表无该
+// 模型）／无价模型保持 Mode=null；合成价**不乘倍率**（倍率单独透出，计费时施加）；
+// 契约字段集合不变、响应无来源/覆盖标注。
+func TestUserModelsGroupPriceOverride(t *testing.T) {
+	routeByGroup := map[int64][]string{}
+	doAdmin, doUser, store, svc := newModelCatalogRouters(t, routeSched{byGroup: routeByGroup})
+
+	g1 := createGroup(t, doAdmin, `{"name":"gpo1","price_multiplier":1.5}`)
+	g2 := createGroup(t, doAdmin, `{"name":"gpo2"}`)
+
+	ctx := context.Background()
+	// 全局价表：token 模型（含 1 条全局变体）+ 无价模型（快照缺行）。
+	_, err := store.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{
+		{
+			Model: "m-token", Mode: domain.PriceModeToken,
+			InputPerM: new(int64(250000)), OutputPerM: new(int64(1000000)),
+			Provider: new("openai"), Source: domain.PricingSourceLitellm,
+		},
+	})
+	require.NoError(t, err)
+	_, err = store.ReplacePriceVariants(ctx, "m-token", []*domain.PriceVariant{
+		{Model: "m-token", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(300000))},
+	})
+	require.NoError(t, err)
+
+	// 组覆盖夹具（fake 的装载第三路直接读该视图）：
+	//   g1：m-token = 条件规则 + 无条件规则（mult 1.5 + set input）；m-standalone = 自立价；
+	//   g2：m-token = 不同覆盖价（跨组同模型不同价）。
+	store.groupPriceOverrides[g1] = map[string]*domain.GroupPriceOverride{
+		"m-token": {GroupID: g1, Model: "m-token", Rules: []*domain.PriceVariant{
+			{Model: "m-token", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(111111))},
+			{Model: "m-token", Seq: 2, MultBP: new(15000), SetInputPerM: new(int64(999000))},
+		}},
+		"m-standalone": {GroupID: g1, Model: "m-standalone", Mode: new(domain.PriceModeToken), Rules: []*domain.PriceVariant{
+			{Model: "m-standalone", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(111))},
+			{Model: "m-standalone", Seq: 2, SetInputPerM: new(int64(500000)), SetOutputPerM: new(int64(600000))},
+		}},
+	}
+	store.groupPriceOverrides[g2] = map[string]*domain.GroupPriceOverride{
+		"m-token": {GroupID: g2, Model: "m-token", Rules: []*domain.PriceVariant{
+			{Model: "m-token", Seq: 1, SetInputPerM: new(int64(700000))},
+		}},
+	}
+	require.NoError(t, svc.ReloadPricingCtx(ctx))
+
+	routeByGroup[g1] = []string{"m-token", "m-standalone", "m-noprice"}
+	routeByGroup[g2] = []string{"m-token"}
+
+	token, uid := registerAndGet(t, doUser, "models-override@example.com")
+	grantOverride(t, store, g1, uid, 20000) // 用户专属倍率 ×2（仅展示，不乘进合成价）
+
+	rec := doUser(http.MethodGet, "/api/user/models", "", token)
+	require.Equal(t, http.StatusOK, rec.Code, "models: %s", rec.Body.String())
+	// 契约字段集合不变、无来源/覆盖标注（字段语义只经既有 CatalogModel/CatalogVariant）。
+	require.NotContains(t, rec.Body.String(), "Override")
+	require.NotContains(t, rec.Body.String(), "Source")
+	var got []userapi.CatalogGroup
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Len(t, got, 2)
+
+	byName := map[string]userapi.CatalogGroup{}
+	for _, g := range got {
+		byName[*g.Group.Name] = g
+	}
+	modelByName := func(g userapi.CatalogGroup, name string) userapi.CatalogModel {
+		for _, m := range g.Models {
+			if m.Model == name {
+				return m
+			}
+		}
+		t.Fatalf("model %q not found in group %v", name, *g.Group.Name)
+		return userapi.CatalogModel{}
+	}
+
+	// 组 1：合成价 = 无条件规则（set 优先、mult 取整）；倍率 ×2 只透出、不乘。
+	m1 := modelByName(byName["gpo1"], "m-token")
+	require.Equal(t, "token", *m1.Mode)
+	require.Equal(t, 9.99, *m1.InputPerM, "g1 覆盖价（999000 毫分 → $9.99），不乘用户 ×2 倍率")
+	require.Equal(t, 15.0, *m1.OutputPerM, "全局价 ×覆盖 mult 1.5（1000000 → 1500000 毫分 → $15）")
+	require.Nil(t, m1.CacheReadPerM)
+	require.Equal(t, "openai", *m1.Provider)
+	require.Equal(t, 2.0, *byName["gpo1"].Group.EffectiveMultiplier, "倍率仍单独透出（展示/计费两侧约定不变）")
+	// Variants = 本组条件规则 ++ 全局变体（各自 seq 原样，不合并去重）。
+	require.Len(t, m1.Variants, 2)
+	require.Equal(t, 1, m1.Variants[0].Seq)
+	require.InDelta(t, 1.11111, *m1.Variants[0].SetInputPerM, 1e-9, "本组条件规则在前")
+	require.Equal(t, 1, m1.Variants[1].Seq)
+	require.Equal(t, 3.0, *m1.Variants[1].SetInputPerM, "全局变体在后（seq 序保持）")
+
+	// 组 2：同模型不同覆盖价（不同值、无条件规则 ⇒ Variants 只有全局变体）。
+	m2 := modelByName(byName["gpo2"], "m-token")
+	require.Equal(t, 7.0, *m2.InputPerM, "g2 自己的覆盖价（700000 毫分 → $7）")
+	require.Equal(t, 10.0, *m2.OutputPerM, "g2 无 mult ⇒ 输出继承全局价")
+	require.NotEqual(t, *m1.InputPerM, *m2.InputPerM, "同模型跨组显示价可不同（本需求）")
+	require.Len(t, m2.Variants, 1)
+	require.Equal(t, 3.0, *m2.Variants[0].SetInputPerM)
+
+	// 组 1 自立价模型：全局价表无该模型，覆盖 mode=token ⇒ 合成 Entry（否则显示无价）。
+	ms := modelByName(byName["gpo1"], "m-standalone")
+	require.Equal(t, "token", *ms.Mode)
+	require.Equal(t, 5.0, *ms.InputPerM)
+	require.Equal(t, 6.0, *ms.OutputPerM)
+	require.Nil(t, ms.CacheReadPerM)
+	require.Nil(t, ms.Provider)
+	require.Len(t, ms.Variants, 1, "自立价：无条件规则并入 Entry，条件规则仍以 Variants 透出")
+	require.Equal(t, 1, ms.Variants[0].Seq)
+
+	// 组 1 无价模型：无全局价、无覆盖 ⇒ Mode/价格全 null（既有行为不变）。
+	mn := modelByName(byName["gpo1"], "m-noprice")
+	require.Nil(t, mn.Mode)
+	require.Nil(t, mn.InputPerM)
+	require.Nil(t, mn.OutputPerM)
+	require.Empty(t, mn.Variants)
+}
