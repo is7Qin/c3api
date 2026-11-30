@@ -1535,7 +1535,7 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 - 组规则可引用任意模型（工具按次键、`codex-search`、images 模型皆可，按次键 `mode=call` 由既有判据消费）。
 - 覆盖写只重载定价快照并发布既有 `Pricing` NOTIFY：**不触发路由编译**（`RequestCompile` 次数 = 0），不新增 NOTIFY 位；成本面（编译道/frontier/`ResolvePrices`）对覆盖完全无感。未启用（无任何覆盖行）时热路径成本 = 1 次 nil-map 读 + 分支短路（0 分配/0 DB/0 锁）。
 
-**基底存在性（mode 时间轴）**：`mode`（`token`/`call`/`image`）只在**全局 `price_entries` 无该模型**时用于合成自立价基底；全局基底存在时**一律忽略**——解析/展示走基底分支、读面 `Mode` 投影为 `null`、下次 PUT 写库把 `mode` 归一为 `NULL`。反向：基底被删时 `DELETE /prices/entry` 同事务级联删覆盖（§上）。粉色为「基底事后出现」的自动降级：旧自立价覆盖变为补丁层，未配分量继承全局价（不 400、不静默错价）。
+**基底存在性（mode 时间轴）**：`mode`（`token`/`call`/`image`）只在**全局 `price_entries` 无该模型**时用于合成自立价基底；全局基底存在时**一律忽略**——解析/展示走基底分支、读面 `Mode` 投影为 `null`、下次 PUT 写库把 `mode` 归一为 `NULL`。反向：基底被删时 `DELETE /prices/entry` 同事务级联删覆盖（§上）。注意「基底事后出现」的自动降级：旧自立价覆盖变为补丁层，未配分量继承全局价（不 400、不静默错价）。
 
 **API（4 端点，tag=pricing；响应 PascalCase / 请求 snake_case）**：
 
