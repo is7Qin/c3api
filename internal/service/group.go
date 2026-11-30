@@ -121,9 +121,13 @@ func (s *Service) UpdateGroup(ctx context.Context, g *domain.Group) (*domain.Gro
 
 // DeleteGroup 删除组：删组前校验组内账号（含账号 → 409 "group has accounts"，
 // 契约修正——软删 UPDATE 无 FK 约束，不再依赖仓库错误兜底）、前置清理组内
-// 全部 key（key.group_id 外键约束；Auth 增量清理），再删组。key 清理与组删除
-// 非同一事务——组删除失败时 key 已删，重试删除即可（key 被删组未删的中间态
-// 不提供服务——Auth 快照已移除）。
+// 全部 key（key.group_id 外键约束；Auth 增量清理）与分组级价格覆盖，再删组。
+// key/覆盖清理与组删除非同一事务——组删除失败时 key/覆盖已删、组未删，重试删除
+// 即可（该中间态不提供服务——Auth 快照已移除 key）。
+//
+// 顺序 = key → 覆盖 → 软删组（spec §7.4 r4：覆盖在 key 之后删，避免「组仍在线但
+// 覆盖已丢」；任一步失败即返回，重试收敛）。软删组不触发 FK CASCADE，故显式清理
+// 覆盖行；覆盖删除失败时 key 已删、组未删（可用性已失去，无计费歧义）。
 func (s *Service) DeleteGroup(ctx context.Context, id int64) error {
 	if _, err := s.store.GetGroup(ctx, id); err != nil {
 		return mapRepoErr(err)
@@ -140,9 +144,15 @@ func (s *Service) DeleteGroup(ctx context.Context, id int64) error {
 			s.keys.Delete(raw)
 		}
 	}
+	if err := s.store.DeleteGroupPriceOverridesByGroup(ctx, id); err != nil {
+		return mapRepoErr(err)
+	}
 	if err := s.store.DeleteGroup(ctx, id); err != nil {
 		return mapRepoErr(err) // 竞态窗口缺 id → 404（前置 Get 已拦截常见路径）
 	}
+	// 价格覆盖随组删除：经定价统一出口重载快照（唯一价格出口，含 Pricing NOTIFY），
+	// 否则本实例会保留不可达组的陈旧覆盖槽位（无害但徒增内存）。
+	s.reloadPricingAndNotifyCompiler(ctx)
 	// 组删除后倍率快照清理（陈旧条目无害；保守标记——组变更统一走倍率
 	// 定向刷新）。组内账号删除前已显式校验（含账号 → 409，整批/单删同语义）
 	// → 调度器快照不受组删除影响。
@@ -194,9 +204,17 @@ func (s *Service) DeleteGroupsBatch(ctx context.Context, ids []int64) error {
 			}
 		}
 	}
+	// 覆盖清理逐组进行（顺序同单删：key → 覆盖 → 批量软删；失败即返回，重试收敛）。
+	for _, id := range ids {
+		if err := s.store.DeleteGroupPriceOverridesByGroup(ctx, id); err != nil {
+			return mapRepoErr(err)
+		}
+	}
 	if err := mapRepoErr(s.store.DeleteGroupsBatch(ctx, ids)); err != nil {
 		return err // 事务回滚；key 已删但 DB 未删——与单删同性质（软删 key 不可重载复活，失败须重试收敛终态）
 	}
+	// 批量软删后统一重载一次定价快照（唯一价格出口；Pricing NOTIFY 一次）。
+	s.reloadPricingAndNotifyCompiler(ctx)
 	s.inv.Multipliers()
 	s.publish(ctx, notify.Change{Multipliers: true, Keys: true}) // 组删除同删组内 key（Auth.Delete）→ keys 覆盖
 	return nil
