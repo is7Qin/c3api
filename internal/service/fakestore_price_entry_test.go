@@ -128,6 +128,9 @@ func containsFold(s, substr string) bool {
 	return false
 }
 func (f *fakeStore) GetPriceEntry(_ context.Context, model string) (*domain.PriceEntry, error) {
+	if f.priceEntryErr != nil {
+		return nil, f.priceEntryErr // 注入普通存储错误：写面 ④ 不得把「读不出来」当成「无基底」
+	}
 	if e, ok := f.priceEntries[model]; ok {
 		return e, nil
 	}

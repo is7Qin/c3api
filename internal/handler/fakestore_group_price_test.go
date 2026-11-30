@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
@@ -26,6 +27,9 @@ func (f *fakeStore) ListAllGroupPriceOverrides(_ context.Context) ([]*domain.Gro
 	out := make([]*domain.GroupPriceOverride, 0, len(f.groupPriceOverrides))
 	for _, byModel := range f.groupPriceOverrides {
 		for _, ov := range byModel {
+			if handlerGroupPriceOverrideHasNoRules(ov) {
+				continue // INNER JOIN 口径（与服务 fake/真实仓储一致）
+			}
 			out = append(out, cloneGroupPriceOverride(ov))
 		}
 	}
@@ -41,9 +45,15 @@ func (f *fakeStore) ListAllGroupPriceOverrides(_ context.Context) ([]*domain.Gro
 func (f *fakeStore) ListGroupPriceOverrides(_ context.Context, groupID int64) ([]*domain.GroupPriceOverride, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.groupPriceStoreErr != nil {
+		return nil, f.groupPriceStoreErr // 注入普通存储错误（500 透传契约用例）
+	}
 	byModel := f.groupPriceOverrides[groupID]
 	out := make([]*domain.GroupPriceOverride, 0, len(byModel))
 	for _, ov := range byModel {
+		if handlerGroupPriceOverrideHasNoRules(ov) {
+			continue
+		}
 		out = append(out, cloneGroupPriceOverride(ov))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
@@ -53,7 +63,10 @@ func (f *fakeStore) ListGroupPriceOverrides(_ context.Context, groupID int64) ([
 func (f *fakeStore) GetGroupPriceOverride(_ context.Context, groupID int64, model string) (*domain.GroupPriceOverride, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if ov, ok := f.groupPriceOverrides[groupID][model]; ok {
+	if f.groupPriceStoreErr != nil {
+		return nil, f.groupPriceStoreErr
+	}
+	if ov, ok := f.groupPriceOverrides[groupID][model]; ok && !handlerGroupPriceOverrideHasNoRules(ov) {
 		return cloneGroupPriceOverride(ov), nil
 	}
 	return nil, fmt.Errorf("%w: group=%d model=%q", repository.ErrNotFound, groupID, model)
@@ -74,7 +87,7 @@ func (t *fakeTx) LockGroupPriceWrites(_ context.Context, groupID int64) error {
 }
 
 func (t *fakeTx) GetGroupPriceOverride(_ context.Context, groupID int64, model string) (*domain.GroupPriceOverride, error) {
-	if ov, ok := t.groupPriceOverrides[groupID][model]; ok {
+	if ov, ok := t.groupPriceOverrides[groupID][model]; ok && !handlerGroupPriceOverrideHasNoRules(ov) {
 		return cloneGroupPriceOverride(ov), nil
 	}
 	return nil, fmt.Errorf("%w: group=%d model=%q", repository.ErrNotFound, groupID, model)
@@ -83,6 +96,9 @@ func (t *fakeTx) GetGroupPriceOverride(_ context.Context, groupID int64, model s
 func (t *fakeTx) CountGroupPriceOverrides(_ context.Context, groupID int64) (int64, int64, error) {
 	var models, rules int64
 	for _, ov := range t.groupPriceOverrides[groupID] {
+		if handlerGroupPriceOverrideHasNoRules(ov) {
+			continue // EXISTS 口径
+		}
 		models++
 		rules += int64(len(ov.Rules))
 	}
@@ -91,12 +107,28 @@ func (t *fakeTx) CountGroupPriceOverrides(_ context.Context, groupID int64) (int
 
 func (t *fakeTx) ReplaceGroupPriceOverride(_ context.Context, groupID int64, model string,
 	mode *domain.PriceMode, rules []*domain.PriceVariant) (*domain.GroupPriceOverride, error) {
+	// 时间戳保真（P3 审 I1）：真实仓储同事务回读持久化 created_at/updated_at；
+	// fake 用固定夹具时间，让 PUT 回显与随后 GET 逐字段一致。
+	for _, rule := range rules {
+		if rule == nil {
+			continue
+		}
+		rule.CreatedAt, rule.UpdatedAt = handlerGroupPriceRuleTime, handlerGroupPriceRuleTime
+	}
 	ov := &domain.GroupPriceOverride{GroupID: groupID, Model: model, Mode: mode, Rules: rules}
 	if t.groupPriceOverrides[groupID] == nil {
 		t.groupPriceOverrides[groupID] = make(map[string]*domain.GroupPriceOverride)
 	}
 	t.groupPriceOverrides[groupID][model] = cloneGroupPriceOverride(ov)
-	return ov, nil
+	return cloneGroupPriceOverride(ov), nil
+}
+
+// handlerGroupPriceRuleTime 规则时间戳夹具（PUT 回显与 GET 一致性）。
+var handlerGroupPriceRuleTime = time.Date(2026, 8, 24, 12, 0, 0, 0, time.UTC)
+
+// handlerGroupPriceOverrideHasNoRules 零子行父行（INNER JOIN 不可见）。
+func handlerGroupPriceOverrideHasNoRules(ov *domain.GroupPriceOverride) bool {
+	return ov == nil || len(ov.Rules) == 0
 }
 
 func (t *fakeTx) DeleteGroupPriceOverride(_ context.Context, groupID int64, model string) error {
