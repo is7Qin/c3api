@@ -89,6 +89,9 @@ type fakeStore struct {
 	functionPrices map[string]*domain.PriceEntry
 	priceEntries   map[string]*domain.PriceEntry
 	priceVariants  map[string][]*domain.PriceVariant
+	// groupPriceOverrides 分组级价格覆盖（spec group-price-override §7.1）：key =
+	// groupID → model；装载第三路/读面 fake（handler 侧只需 PricingStore 读方法）。
+	groupPriceOverrides map[int64]map[string]*domain.GroupPriceOverride
 	// tplExts/accExts 模板/账号类型化扩展（key = 父 id，镜像仓库 1:1 唯一索引）。
 	tplExts        map[int64]*domain.TemplateExt
 	accExts        map[int64]*domain.AccountExt
@@ -126,13 +129,14 @@ func newFakeStore() *fakeStore {
 		codes:  make(map[int64]*domain.RedemptionCode),
 		uses:   make(map[int64]*domain.RedemptionUse),
 		orders: make(map[int64]*domain.Order), pricings: make(map[string]*domain.PriceEntry),
-		paymentAccounts: make(map[string]*domain.PaymentAccount),
-		paymentChannels: make(map[int64]map[string]*domain.PaymentChannel),
-		imagePrices:     make(map[string]*domain.PriceEntry),
-		functionPrices:  make(map[string]*domain.PriceEntry),
-		priceEntries:    make(map[string]*domain.PriceEntry),
-		priceVariants:   make(map[string][]*domain.PriceVariant),
-		tplExts:         make(map[int64]*domain.TemplateExt), accExts: make(map[int64]*domain.AccountExt),
+		paymentAccounts:     make(map[string]*domain.PaymentAccount),
+		paymentChannels:     make(map[int64]map[string]*domain.PaymentChannel),
+		imagePrices:         make(map[string]*domain.PriceEntry),
+		functionPrices:      make(map[string]*domain.PriceEntry),
+		priceEntries:        make(map[string]*domain.PriceEntry),
+		priceVariants:       make(map[string][]*domain.PriceVariant),
+		groupPriceOverrides: make(map[int64]map[string]*domain.GroupPriceOverride),
+		tplExts:             make(map[int64]*domain.TemplateExt), accExts: make(map[int64]*domain.AccountExt),
 		emailTemplates: make(map[string]*domain.EmailTemplate),
 		emailCodes:     make(map[string]*domain.EmailCode),
 		accExtErr:      make(map[int64]error),
@@ -2051,12 +2055,13 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		assign:     cloneAssignMap(f.assign),
 		assignMult: maps.Clone(f.assignMult),
 		// 账号/扩展/归组面（codex 导入 imported 行单行事务）
-		accs:          cloneAccMap(f.accs),
-		accExts:       cloneAccExtMap(f.accExts),
-		accGroups:     cloneAccGroupsMap(f.accGroups),
-		groups:        cloneGroupMap(f.groups),
-		priceEntries:  clonePriceEntryMap(f.priceEntries),
-		priceVariants: clonePriceVariantMap(f.priceVariants),
+		accs:                cloneAccMap(f.accs),
+		accExts:             cloneAccExtMap(f.accExts),
+		accGroups:           cloneAccGroupsMap(f.accGroups),
+		groups:              cloneGroupMap(f.groups),
+		priceEntries:        clonePriceEntryMap(f.priceEntries),
+		priceVariants:       clonePriceVariantMap(f.priceVariants),
+		groupPriceOverrides: cloneGroupPriceOverrideMap(f.groupPriceOverrides),
 	}
 	if err := fn(tx); err != nil {
 		return err // 回滚：暂存丢弃
@@ -2066,6 +2071,7 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 	f.assign, f.assignMult = tx.assign, tx.assignMult
 	f.accs, f.accExts, f.accGroups = tx.accs, tx.accExts, tx.accGroups
 	f.priceEntries, f.priceVariants = tx.priceEntries, tx.priceVariants
+	f.groupPriceOverrides = tx.groupPriceOverrides
 	f.mgmtKeys = tx.mgmtKeys
 	return nil
 }
@@ -2181,6 +2187,9 @@ type fakeTx struct {
 	// DeletePriceEntryManual 已有级联行为）。
 	priceEntries  map[string]*domain.PriceEntry
 	priceVariants map[string][]*domain.PriceVariant
+	// 分组价格覆盖暂存（spec group-price-override §7.1；Lock 只记录顺序不阻塞）。
+	groupPriceOverrides map[int64]map[string]*domain.GroupPriceOverride
+	groupPriceLockOrder []int64
 	// 支付订单暂存（行锁读单 + 条件迁移置 paid；提交/回滚同 WithTx）。
 	orders map[int64]*domain.Order
 	// orderErrs 与 fakeStore 共享指针；markPaidErr 单点注入。

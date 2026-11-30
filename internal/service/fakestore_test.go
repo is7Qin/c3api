@@ -75,6 +75,10 @@ type fakeStore struct {
 	functionPrices map[string]*domain.PriceEntry
 	priceEntries   map[string]*domain.PriceEntry
 	priceVariants  map[string][]*domain.PriceVariant
+	// groupPriceOverrides 分组级价格覆盖（spec group-price-override §7.1）：key =
+	// groupID → model。装载第三路/读面/写面 fake；WithTx 内深拷贝、提交替换、
+	// 回滚丢弃（与其它子面同纪律）。
+	groupPriceOverrides map[int64]map[string]*domain.GroupPriceOverride
 	// tplExts/accExts 模板/账号类型化扩展（key = 父 id，镜像仓库 1:1 唯一索引）。
 	tplExts map[int64]*domain.TemplateExt
 	accExts map[int64]*domain.AccountExt
@@ -181,12 +185,13 @@ func newFakeStore() *fakeStore {
 		keys:    make(map[int64]*domain.Key), mgmtKeys: make(map[int64]*domain.ManagementKey), users: make(map[int64]*domain.User),
 		settings: make(map[string]*domain.Setting), rules: make(map[int64]domain.Rule),
 		assign: make(map[int64][]int64), assignMult: make(map[[2]int64]*int),
-		codes:         make(map[int64]*domain.RedemptionCode),
-		uses:          make(map[int64]*domain.RedemptionUse),
-		orders:        make(map[int64]*domain.Order),
-		priceEntries:  make(map[string]*domain.PriceEntry),
-		priceVariants: make(map[string][]*domain.PriceVariant),
-		tplExts:       make(map[int64]*domain.TemplateExt), accExts: make(map[int64]*domain.AccountExt),
+		codes:               make(map[int64]*domain.RedemptionCode),
+		uses:                make(map[int64]*domain.RedemptionUse),
+		orders:              make(map[int64]*domain.Order),
+		priceEntries:        make(map[string]*domain.PriceEntry),
+		priceVariants:       make(map[string][]*domain.PriceVariant),
+		groupPriceOverrides: make(map[int64]map[string]*domain.GroupPriceOverride),
+		tplExts:             make(map[int64]*domain.TemplateExt), accExts: make(map[int64]*domain.AccountExt),
 		emailTemplates: make(map[string]*domain.EmailTemplate),
 		emailCodes:     make(map[string]*domain.EmailCode),
 		accExtErr:      make(map[int64]error),
@@ -1825,7 +1830,9 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		groups:        cloneGroupMap(f.groups),
 		priceEntries:  clonePriceEntryMap(f.priceEntries),
 		priceVariants: clonePriceVariantMap(f.priceVariants),
-		upsertErr:     f.txUpsertExtErr,
+		// 分组价格覆盖视图（写替换/删除暂存；提交整体替换、回滚丢弃）。
+		groupPriceOverrides: cloneGroupPriceOverrideMap(f.groupPriceOverrides),
+		upsertErr:           f.txUpsertExtErr,
 	}
 	if err := fn(tx); err != nil {
 		return err // 回滚：暂存丢弃
@@ -1835,6 +1842,7 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 	f.assign, f.assignMult = tx.assign, tx.assignMult
 	f.accs, f.accExts, f.accGroups = tx.accs, tx.accExts, tx.accGroups
 	f.priceEntries, f.priceVariants = tx.priceEntries, tx.priceVariants
+	f.groupPriceOverrides = tx.groupPriceOverrides
 	f.mgmtKeys = tx.mgmtKeys
 	return nil
 }
@@ -2018,6 +2026,12 @@ type fakeTx struct {
 	// DeletePriceEntryManual 已有级联行为）。
 	priceEntries  map[string]*domain.PriceEntry
 	priceVariants map[string][]*domain.PriceVariant
+	// 分组价格覆盖暂存（spec group-price-override §7.1：替换/删除/计数都在写事务面；
+	// Lock 只记录顺序不阻塞——真实互斥由 repository PG 测试钉）。
+	groupPriceOverrides map[int64]map[string]*domain.GroupPriceOverride
+	// groupPriceLockOrder 记录 LockGroupPriceWrites 收到的 groupID 序列（P3 写面
+	// 用例断言「事务内先加锁再读写」用）。
+	groupPriceLockOrder []int64
 	// 支付订单暂存（行锁读单 + 条件迁移置 paid；提交/回滚同 WithTx）。
 	orders map[int64]*domain.Order
 	// orderErrs 与 fakeStore **共享指针**（重试编排跨多次事务）；markPaidErr 单点注入。
