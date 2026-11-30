@@ -90,7 +90,7 @@ func (f *fakePriceLookup) ResolvePrices(model string, promptTokens int64, tier s
 	if !ok {
 		return domain.ResolvedPrices{}, false
 	}
-	return domain.ResolveEntryPrices(e, f.variants[model], nil, tier, promptTokens, at)
+	return domain.ResolveEntryPrices(e, f.variants[model], tier, promptTokens, at)
 }
 
 // newTestProxyBillingLogs 构造注入计费钩子的测试代理（默认 gpt-4o 模板 + 捕获

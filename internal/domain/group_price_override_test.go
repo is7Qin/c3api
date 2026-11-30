@@ -4,14 +4,13 @@
 
 package domain
 
-// 分组级价格覆盖（spec 2026-11-30 group-price-override §4.2/§4.3）的 domain 面：
-// 类型语义（无条件/条件规则视图）+ 解析核的覆盖层语义。
+// 分组级价格覆盖（spec 2026-11-30 group-price-override §4.2/§4.3 r4.5）的 domain 面：
+// 类型语义（无条件/条件规则视图）+ 售价面解析核 `ResolveEntryPricesForGroup` 的覆盖层语义。
 //
-// 本文件同时承载**行为对照基线**：legacyResolveEntryPrices 是 P1 之前
-// price_resolve.go 的逐字实现（内联基底字面量 + 内联首中变体循环）。按 spec §4.3
-// r4.2，未启用特性的热路径已恢复为该内联实现（helper 只服务 override 层/自立价），
-// 因此 nil override 路径与 legacy 副本必须**逐值相等**——这条对拍是「特性未使用
-// 行为零变化」的回归锚。
+// **S0 严格短路**（§0/§4.3）：成本面 `ResolveEntryPrices` 保持 BASE 签名与函数体逐字节
+// 不变；`override == nil` 时 `ForGroup` 在第一判断直接短路回 BASE 实现（0 分配）。
+// 本文件同时承载 BASE 行为对照：legacyResolveEntryPrices 是 BASE 实现的逐字副本，
+// `TestResolveEntryPricesExtractionParity` 用它钉住「成本面函数体不得漂移」。
 
 import (
 	"testing"
@@ -71,12 +70,12 @@ func TestGroupPriceOverrideConditionalRules(t *testing.T) {
 	require.Same(t, uncond, o.Rules[0])
 }
 
-// --- 解析核：nil override 逐值等价（BASE 内联对照基线） ---------------------
+// --- 成本面：BASE 内联行为对照（S0 函数体不得漂移） -------------------------
 
-// legacyResolveEntryPrices 是 P1 之前 price_resolve.go 的逐字实现（内联结构体
-// 字面量 + 内联首中变体循环）。spec §4.3 r4.2 已把该热路径恢复为内核里的内联实现，
-// 所以这条副本是「特性未使用行为零变化」的回归 oracle：谁动了 hot path 的基底/变体
-// 语义，这条对拍当场变红。
+// legacyResolveEntryPrices 是 BASE price_resolve.go 的逐字实现（内联基底字面量 +
+// 内联首中变体循环）。成本面 ResolveEntryPrices 按 spec §4.3 r4.5 必须与它逐值相等；
+// 谁改了 BASE 函数体（想抽 helper/改写语义），`TestResolveEntryPricesExtractionParity`
+// 当场变红——这是「成本面函数体 diff=0」之外的第二条行为锚。
 func legacyResolveEntryPrices(entry *PriceEntry, variants []*PriceVariant, tier string, promptTokens int64, at time.Time) (ResolvedPrices, bool) {
 	if entry == nil {
 		return ResolvedPrices{}, false
@@ -137,8 +136,17 @@ func legacyResolveEntryPrices(entry *PriceEntry, variants []*PriceVariant, tier 
 	return rp, true
 }
 
-func TestResolveEntryPricesExtractionParity(t *testing.T) {
-	at := fixedAt()
+// entryPriceCase 是成本面 fixture 全集（21 例）：覆盖基底/变体条件/多字段 set/
+// mult 钳制与取整/各 mode。成本面 legacy 对拍与 ForGroup(nil) parity 共用同一批。
+type entryPriceCase struct {
+	name     string
+	entry    *PriceEntry
+	variants []*PriceVariant
+	tier     string
+	tokens   int64
+}
+
+func entryPriceFixtures() []entryPriceCase {
 	tokenEntry := &PriceEntry{
 		Model: "tok", Mode: PriceModeToken,
 		InputPerM: int64PtrD(1_000_000), OutputPerM: int64PtrD(2_000_000),
@@ -151,15 +159,8 @@ func TestResolveEntryPricesExtractionParity(t *testing.T) {
 	}
 	callEntry := &PriceEntry{Model: "call", Mode: PriceModeCall, PricePerCall: int64PtrD(1000)}
 	sparseEntry := &PriceEntry{Model: "sparse", Mode: PriceModeToken, InputPerM: int64PtrD(10)}
-
-	cases := []struct {
-		name     string
-		entry    *PriceEntry
-		variants []*PriceVariant
-		tier     string
-		tokens   int64
-	}{
-		{name: "nil entry", entry: nil, variants: nil},
+	return []entryPriceCase{
+		{name: "nil entry"},
 		{name: "base only", entry: tokenEntry},
 		{name: "unconditional variant sets all fields", entry: tokenEntry, variants: []*PriceVariant{
 			{Seq: 1, SetInputPerM: int64PtrD(11), SetOutputPerM: int64PtrD(22), SetCacheReadPerM: int64PtrD(33), SetCacheCreationPerM: int64PtrD(44), SetPricePerCall: int64PtrD(55), SetImgInTokPerM: int64PtrD(66), SetImgOutTokPerM: int64PtrD(77), SetPricePerImage: int64PtrD(88)},
@@ -189,18 +190,22 @@ func TestResolveEntryPricesExtractionParity(t *testing.T) {
 		{name: "sparse entry", entry: sparseEntry, variants: []*PriceVariant{{Seq: 1, MultBP: intPtrD(20000)}}},
 		{name: "condition only variant records seq", entry: tokenEntry, variants: []*PriceVariant{{Seq: 9, CtxMin: int64PtrD(0)}}},
 	}
-	for _, tc := range cases {
+}
+
+func TestResolveEntryPricesExtractionParity(t *testing.T) {
+	at := fixedAt()
+	for _, tc := range entryPriceFixtures() {
 		t.Run(tc.name, func(t *testing.T) {
 			want, wantOK := legacyResolveEntryPrices(tc.entry, tc.variants, tc.tier, tc.tokens, at)
-			got, gotOK := ResolveEntryPrices(tc.entry, tc.variants, nil, tc.tier, tc.tokens, at)
-			require.Equal(t, wantOK, gotOK, "ok 必须与 BASE 内联实现一致")
-			require.Equal(t, want, got, "ResolvedPrices 必须与 BASE 内联实现逐值一致")
+			got, gotOK := ResolveEntryPrices(tc.entry, tc.variants, tc.tier, tc.tokens, at)
+			require.Equal(t, wantOK, gotOK, "ok 必须与 BASE 实现一致")
+			require.Equal(t, want, got, "ResolvedPrices 必须与 BASE 实现逐值一致")
 		})
 	}
 }
 
 // TestResolveEntryPricesTimeConditionParityAcrossDay 段落回归：时间窗/星期条件在
-// 一天 24 个小时上逐值对拍 BASE 内联实现（含跨午夜窗口）。
+// 一天 24 个小时上逐值对拍 BASE 实现（含跨午夜窗口）。
 func TestResolveEntryPricesTimeConditionParityAcrossDay(t *testing.T) {
 	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(1000), OutputPerM: int64PtrD(2000)}
 	variants := []*PriceVariant{
@@ -218,46 +223,32 @@ func TestResolveEntryPricesTimeConditionParityAcrossDay(t *testing.T) {
 		for hour := 0; hour < 24; hour++ {
 			at := day.Add(time.Duration(hour) * time.Hour)
 			want, wantOK := legacyResolveEntryPrices(entry, variants, "auto", 0, at)
-			got, gotOK := ResolveEntryPrices(entry, variants, nil, "auto", 0, at)
+			got, gotOK := ResolveEntryPrices(entry, variants, "auto", 0, at)
 			require.Equal(t, wantOK, gotOK, "at=%s ok", at)
 			require.Equal(t, want, got, "at=%s ResolvedPrices", at)
 		}
 	}
 }
 
-// TestFirstMatchReusesVariantMatches 钉住首中语义 = 按序第一条 variantMatches 为真。
-func TestFirstMatchReusesVariantMatches(t *testing.T) {
+// --- 售价面：S0 短路 + 分配门 ----------------------------------------------
+
+// TestResolveEntryPricesForGroupNilOverrideParity 钉住 S0 短路语义：override == nil 时
+// ForGroup 与成本面 ResolveEntryPrices 对 fixture 全集**逐字段相等**（不是"近似"）。
+func TestResolveEntryPricesForGroupNilOverrideParity(t *testing.T) {
 	at := fixedAt()
-	list := []*PriceVariant{
-		nil,
-		{Seq: 1, ServiceTier: strPtrD("priority")},
-		{Seq: 2, CtxMin: int64PtrD(500)},
-		{Seq: 3, SetInputPerM: int64PtrD(1)},
+	for _, tc := range entryPriceFixtures() {
+		t.Run(tc.name, func(t *testing.T) {
+			want, wantOK := ResolveEntryPrices(tc.entry, tc.variants, tc.tier, tc.tokens, at)
+			got, gotOK := ResolveEntryPricesForGroup(tc.entry, tc.variants, nil, tc.tier, tc.tokens, at)
+			require.Equal(t, wantOK, gotOK)
+			require.Equal(t, want, got, "override==nil 必须逐字段等同 ResolveEntryPrices")
+		})
 	}
-	for _, tc := range []struct {
-		tier   string
-		tokens int64
-		want   *PriceVariant
-	}{
-		{tier: "auto", tokens: 0, want: list[3]},
-		{tier: "auto", tokens: 500, want: list[2]},
-		{tier: "priority", tokens: 0, want: list[1]},
-	} {
-		var first *PriceVariant
-		for _, v := range list {
-			if v != nil && variantMatches(v, tc.tier, tc.tokens, at) {
-				first = v
-				break
-			}
-		}
-		require.Same(t, first, firstMatch(list, tc.tier, tc.tokens, at))
-	}
-	require.Nil(t, firstMatch(nil, "auto", 0, at))
 }
 
-// --- 解析核：覆盖层语义 -----------------------------------------------------
+// --- 售价面：覆盖层语义（ForGroup 启用分支） --------------------------------
 
-func TestResolveEntryPricesOverrideLayerOrder(t *testing.T) {
+func TestResolveEntryPricesForGroupLayerOrder(t *testing.T) {
 	at := fixedAt()
 	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(100000), OutputPerM: int64PtrD(200000)}
 	variants := []*PriceVariant{
@@ -266,7 +257,7 @@ func TestResolveEntryPricesOverrideLayerOrder(t *testing.T) {
 	override := &GroupPriceOverride{Model: "m", Rules: []*PriceVariant{
 		{Model: "m", Seq: 1, MultBP: intPtrD(5000), SetOutputPerM: int64PtrD(300000)}, // 组规则后叠加
 	}}
-	rp, ok := ResolveEntryPrices(entry, variants, override, "auto", 0, at)
+	rp, ok := ResolveEntryPricesForGroup(entry, variants, override, "auto", 0, at)
 	require.True(t, ok)
 	require.Equal(t, PriceModeToken, rp.Mode)
 	// 组 mult 作用在「全局变体 set 之后」的 input 上：150000*0.5 = 75000；
@@ -277,14 +268,14 @@ func TestResolveEntryPricesOverrideLayerOrder(t *testing.T) {
 	require.Equal(t, 1, *rp.VariantSeq, "VariantSeq 只记录全局变体 seq")
 }
 
-func TestResolveEntryPricesOverrideOnlyMultOnTop(t *testing.T) {
+func TestResolveEntryPricesForGroupOnlyMultOnTop(t *testing.T) {
 	at := fixedAt()
 	entry := &PriceEntry{
 		Model: "m", Mode: PriceModeToken,
 		InputPerM: int64PtrD(1000), OutputPerM: int64PtrD(2000), CacheReadPerM: int64PtrD(4000),
 	}
 	override := &GroupPriceOverride{Model: "m", Rules: []*PriceVariant{{Seq: 1, MultBP: intPtrD(5000)}}}
-	rp, ok := ResolveEntryPrices(entry, nil, override, "auto", 0, at)
+	rp, ok := ResolveEntryPricesForGroup(entry, nil, override, "auto", 0, at)
 	require.True(t, ok)
 	require.Equal(t, int64(500), *rp.InputPerM)
 	require.Equal(t, int64(1000), *rp.OutputPerM)
@@ -292,7 +283,7 @@ func TestResolveEntryPricesOverrideOnlyMultOnTop(t *testing.T) {
 	require.Nil(t, rp.VariantSeq, "组规则命中不写 VariantSeq")
 }
 
-func TestResolveEntryPricesOverrideConditionalFirstMatch(t *testing.T) {
+func TestResolveEntryPricesForGroupConditionalFirstMatch(t *testing.T) {
 	at := fixedAt()
 	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(1000), OutputPerM: int64PtrD(2000)}
 	override := &GroupPriceOverride{Model: "m", Rules: []*PriceVariant{
@@ -301,66 +292,66 @@ func TestResolveEntryPricesOverrideConditionalFirstMatch(t *testing.T) {
 		{Seq: 3, SetInputPerM: int64PtrD(333)},
 	}}
 	// 优先级档命中 seq1（条件首中）。
-	rp, ok := ResolveEntryPrices(entry, nil, override, "priority", 0, at)
+	rp, ok := ResolveEntryPricesForGroup(entry, nil, override, "priority", 0, at)
 	require.True(t, ok)
 	require.Equal(t, int64(111), *rp.InputPerM)
 	// auto + 长上下文命中 seq2。
-	rp, ok = ResolveEntryPrices(entry, nil, override, "auto", 2000, at)
+	rp, ok = ResolveEntryPricesForGroup(entry, nil, override, "auto", 2000, at)
 	require.True(t, ok)
 	require.Equal(t, int64(222), *rp.InputPerM)
 	// auto + 短上下文落到兜底无条件规则 seq3。
-	rp, ok = ResolveEntryPrices(entry, nil, override, "auto", 0, at)
+	rp, ok = ResolveEntryPricesForGroup(entry, nil, override, "auto", 0, at)
 	require.True(t, ok)
 	require.Equal(t, int64(333), *rp.InputPerM)
 }
 
-func TestResolveEntryPricesOverrideNoRuleHit(t *testing.T) {
+func TestResolveEntryPricesForGroupNoRuleHit(t *testing.T) {
 	at := fixedAt()
 	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(1000), OutputPerM: int64PtrD(2000)}
 	variants := []*PriceVariant{{Seq: 1, SetInputPerM: int64PtrD(1500)}}
 	override := &GroupPriceOverride{Model: "m", Rules: []*PriceVariant{
 		{Seq: 1, ServiceTier: strPtrD("flex"), SetInputPerM: int64PtrD(42)},
 	}}
-	rp, ok := ResolveEntryPrices(entry, variants, override, "auto", 0, at)
+	rp, ok := ResolveEntryPricesForGroup(entry, variants, override, "auto", 0, at)
 	require.True(t, ok)
 	require.Equal(t, int64(1500), *rp.InputPerM, "组规则无命中 ⇒ 只保留全局变体结果")
 	require.Equal(t, int64(2000), *rp.OutputPerM)
 	require.Equal(t, 1, *rp.VariantSeq)
 }
 
-func TestResolveEntryPricesOverrideFieldInheritance(t *testing.T) {
+func TestResolveEntryPricesForGroupFieldInheritance(t *testing.T) {
 	at := fixedAt()
 	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(1000), OutputPerM: int64PtrD(2000), CacheReadPerM: int64PtrD(3000)}
 	override := &GroupPriceOverride{Model: "m", Rules: []*PriceVariant{{Seq: 1, SetCacheReadPerM: int64PtrD(777)}}}
-	rp, ok := ResolveEntryPrices(entry, nil, override, "auto", 0, at)
+	rp, ok := ResolveEntryPricesForGroup(entry, nil, override, "auto", 0, at)
 	require.True(t, ok)
 	require.Equal(t, int64(1000), *rp.InputPerM, "未提及字段继承下层")
 	require.Equal(t, int64(2000), *rp.OutputPerM)
 	require.Equal(t, int64(777), *rp.CacheReadPerM)
 }
 
-func TestResolveEntryPricesEmptyOverrideRules(t *testing.T) {
+func TestResolveEntryPricesForGroupEmptyRules(t *testing.T) {
 	at := fixedAt()
 	entry := &PriceEntry{Model: "m", Mode: PriceModeToken, InputPerM: int64PtrD(1000), OutputPerM: int64PtrD(2000)}
 	variants := []*PriceVariant{{Seq: 1, SetInputPerM: int64PtrD(1500)}}
 
-	base, ok := ResolveEntryPrices(entry, variants, nil, "auto", 0, at)
+	base, ok := ResolveEntryPrices(entry, variants, "auto", 0, at)
 	require.True(t, ok)
 	for _, override := range []*GroupPriceOverride{
 		nil,
 		{Model: "m"},
 		{Model: "m", Rules: []*PriceVariant{}},
 	} {
-		got, gotOK := ResolveEntryPrices(entry, variants, override, "auto", 0, at)
+		got, gotOK := ResolveEntryPricesForGroup(entry, variants, override, "auto", 0, at)
 		require.True(t, gotOK)
 		require.Equal(t, base, got, "空规则集 = 无效果，与 nil override 等价")
 	}
 }
 
-// TestResolveEntryPricesStaleModeIgnoredWithEntry 钉住 §4.4.5/§4.4.8 的 mode 时间轴
-// 不变量：全局基底存在时 override.Mode 一律忽略（陈旧自立价行 tolerated），但规则层
-// （含无条件规则）照常作为普通规则层参与首中。
-func TestResolveEntryPricesStaleModeIgnoredWithEntry(t *testing.T) {
+// TestResolveEntryPricesForGroupStaleModeIgnoredWithEntry 钉住 §4.4.5/§4.4.8 的 mode
+// 时间轴不变量：全局基底存在时 override.Mode 一律忽略（陈旧自立价行 tolerated），但
+// 规则层（含无条件规则）照常作为普通规则层参与首中。
+func TestResolveEntryPricesForGroupStaleModeIgnoredWithEntry(t *testing.T) {
 	at := fixedAt()
 	entry := &PriceEntry{Model: "m", Mode: PriceModeCall, PricePerCall: int64PtrD(1000)}
 	override := &GroupPriceOverride{
@@ -368,13 +359,13 @@ func TestResolveEntryPricesStaleModeIgnoredWithEntry(t *testing.T) {
 		Mode:  new(PriceModeToken), // 陈旧/矛盾：基底存在时必须忽略
 		Rules: []*PriceVariant{{Seq: 1, SetPricePerCall: int64PtrD(2500)}},
 	}
-	rp, ok := ResolveEntryPrices(entry, nil, override, "auto", 0, at)
+	rp, ok := ResolveEntryPricesForGroup(entry, nil, override, "auto", 0, at)
 	require.True(t, ok)
 	require.Equal(t, PriceModeCall, rp.Mode, "全局基底存在 ⇒ 忽略 override.Mode")
-	require.Equal(t, int64(2500), *rp.PricePerCall, "无调用条件规则作为普通规则层照常命中")
+	require.Equal(t, int64(2500), *rp.PricePerCall, "无条件规则作为普通规则层照常命中")
 }
 
-func TestResolveEntryPricesStandaloneSyntheticBase(t *testing.T) {
+func TestResolveEntryPricesForGroupStandaloneSyntheticBase(t *testing.T) {
 	at := fixedAt()
 	override := &GroupPriceOverride{
 		Model: "solo",
@@ -386,7 +377,7 @@ func TestResolveEntryPricesStandaloneSyntheticBase(t *testing.T) {
 	}
 
 	// 短上下文：无条件规则合成基底（input+output 可定价），条件规则不命中。
-	rp, ok := ResolveEntryPrices(nil, nil, override, "auto", 0, at)
+	rp, ok := ResolveEntryPricesForGroup(nil, nil, override, "auto", 0, at)
 	require.True(t, ok, "自立价：全局无 entry 但组配置完整 ⇒ 可计价（不 402）")
 	require.Equal(t, PriceModeToken, rp.Mode)
 	require.Equal(t, int64(100), *rp.InputPerM)
@@ -395,13 +386,13 @@ func TestResolveEntryPricesStandaloneSyntheticBase(t *testing.T) {
 	require.Nil(t, rp.VariantSeq, "自立价不写 VariantSeq")
 
 	// 长上下文：条件规则叠加在合成基底上。
-	rp, ok = ResolveEntryPrices(nil, nil, override, "auto", 2000, at)
+	rp, ok = ResolveEntryPricesForGroup(nil, nil, override, "auto", 2000, at)
 	require.True(t, ok)
 	require.Equal(t, int64(100), *rp.InputPerM)
 	require.Equal(t, int64(50), *rp.CacheReadPerM, "条件规则叠加在合成基底上")
 }
 
-func TestResolveEntryPricesStandaloneModes(t *testing.T) {
+func TestResolveEntryPricesForGroupStandaloneModes(t *testing.T) {
 	at := fixedAt()
 
 	// call：按次价。
@@ -409,7 +400,7 @@ func TestResolveEntryPricesStandaloneModes(t *testing.T) {
 		Model: "m", Mode: new(PriceModeCall),
 		Rules: []*PriceVariant{{Seq: 1, SetPricePerCall: int64PtrD(999)}},
 	}
-	rp, ok := ResolveEntryPrices(nil, nil, callOverride, "auto", 0, at)
+	rp, ok := ResolveEntryPricesForGroup(nil, nil, callOverride, "auto", 0, at)
 	require.True(t, ok)
 	require.Equal(t, PriceModeCall, rp.Mode)
 	require.Equal(t, int64(999), *rp.PricePerCall)
@@ -419,14 +410,14 @@ func TestResolveEntryPricesStandaloneModes(t *testing.T) {
 		Model: "m", Mode: new(PriceModeImage),
 		Rules: []*PriceVariant{{Seq: 1, SetImgInTokPerM: int64PtrD(10), SetPricePerImage: int64PtrD(20)}},
 	}
-	rp, ok = ResolveEntryPrices(nil, nil, imageOverride, "auto", 0, at)
+	rp, ok = ResolveEntryPricesForGroup(nil, nil, imageOverride, "auto", 0, at)
 	require.True(t, ok)
 	require.Equal(t, PriceModeImage, rp.Mode)
 	require.Equal(t, int64(10), *rp.ImgInTokPerM)
 	require.Equal(t, int64(20), *rp.PricePerImage)
 }
 
-func TestResolveEntryPricesStandaloneDefenses(t *testing.T) {
+func TestResolveEntryPricesForGroupStandaloneDefenses(t *testing.T) {
 	at := fixedAt()
 	cases := []struct {
 		name     string
@@ -460,9 +451,40 @@ func TestResolveEntryPricesStandaloneDefenses(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rp, ok := ResolveEntryPrices(nil, nil, tc.override, "auto", 0, at)
+			rp, ok := ResolveEntryPricesForGroup(nil, nil, tc.override, "auto", 0, at)
 			require.False(t, ok, "不可定价 ⇒ false（402 语义），不得错价")
 			require.Equal(t, ResolvedPrices{}, rp)
 		})
 	}
+}
+
+// TestFirstMatchReusesVariantMatches 钉住首中语义 = 按序第一条 variantMatches 为真
+// （ForGroup 组规则层复用同一 matcher）。
+func TestFirstMatchReusesVariantMatches(t *testing.T) {
+	at := fixedAt()
+	list := []*PriceVariant{
+		nil,
+		{Seq: 1, ServiceTier: strPtrD("priority")},
+		{Seq: 2, CtxMin: int64PtrD(500)},
+		{Seq: 3, SetInputPerM: int64PtrD(1)},
+	}
+	for _, tc := range []struct {
+		tier   string
+		tokens int64
+		want   *PriceVariant
+	}{
+		{tier: "auto", tokens: 0, want: list[3]},
+		{tier: "auto", tokens: 500, want: list[2]},
+		{tier: "priority", tokens: 0, want: list[1]},
+	} {
+		var first *PriceVariant
+		for _, v := range list {
+			if v != nil && variantMatches(v, tc.tier, tc.tokens, at) {
+				first = v
+				break
+			}
+		}
+		require.Same(t, first, firstMatch(list, tc.tier, tc.tokens, at))
+	}
+	require.Nil(t, firstMatch(nil, "auto", 0, at))
 }

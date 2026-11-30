@@ -55,8 +55,9 @@ func (o *GroupPriceOverride) UnconditionalRule() *PriceVariant {
 
 // ConditionalRules 返回排除无条件规则后的条件规则只读视图（保持原 Seq 序）。
 //
-// 返回切片**不与 o.Rules 共享底层数组**：调用方（解析核/展示面）拿到的是一份新
-// 数组，append 或改写元素不会污染快照内的覆盖配置。
+// 返回切片**不与 o.Rules 共享底层数组**（`make` 新切片）——本方法服务**展示面**
+// 等冷路径；解析核的自立价分支为保「0 额外分配」门，改用**指针排除**无条件规则
+// （见 price_resolve.go 的 ResolveEntryPricesForGroup），不调用本方法。
 func (o *GroupPriceOverride) ConditionalRules() []*PriceVariant {
 	if o == nil || len(o.Rules) == 0 {
 		return nil

@@ -114,7 +114,7 @@ func (f *fakeImagePriceLookup) ResolvePrices(model string, promptTokens int64, t
 	if !ok {
 		return domain.ResolvedPrices{}, false
 	}
-	return domain.ResolveEntryPrices(e, f.variants[model], nil, tier, promptTokens, at)
+	return domain.ResolveEntryPrices(e, f.variants[model], tier, promptTokens, at)
 }
 
 func perImagePriceRow(model string) *domain.PriceEntry {
