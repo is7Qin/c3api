@@ -59,7 +59,8 @@
   `*[]int64` + omitempty ⇒ 省略键，与库内规范形一致）；`target_summary` 三维恒非 nil
   （required 数组不得是 null）；`targets_corrupt` 与 `targets={}` 同帧返回；状态格的
   七事实列原样透传、`probed_at` 可空（遗留行是 JSON null）；`ProbeRuleVerdict` 由
-  `domain.Observation` 装配（`domain.Judge` 已删除，不得复活）。
+  `domain.Observation` 装配（`domain.Judge` 已删除，不得复活），其 `degraded` 只取
+  `Observation.IsDegraded()`——本层**不得**再写一遍「fail 且连续答错 ≥ 阈值」。
 - `pricing_port.go`：`PricingSync` 是**本包声明的消费方接口**（只有 `SyncNow` +
   `Preview` 两个方法，返回 `internal/pricingresult` 的中立结果值）。实现在
   `internal/pricing`（方法集是超集 ⇒ 自动满足），由组合根 `cmd/server` 注入到

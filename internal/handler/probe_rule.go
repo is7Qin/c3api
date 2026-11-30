@@ -331,8 +331,9 @@ func probeRuleStateView(state domain.ProbeRuleState) ProbeRuleState {
 
 // probeRuleVerdictView 把观测旁注投影成契约对象。
 //
-// 旁注与巡检写入的判定是**同一个** domain.Observe 输出（§5.2）：degraded 仍按
-// 「fail 且连续答错 ≥ 域阈值」派生，阈值不在这里复制。
+// 旁注与巡检写入的判定是**同一个** domain.Observe 输出（§5.2）：degraded 同样由
+// domain 的派生判据给出（Observation.IsDegraded 转发 ProbeRuleState.IsDegraded），
+// 阈值与比较表达式不在这一层复制。
 func probeRuleVerdictView(obs domain.Observation) *ProbeRuleVerdict {
 	reason := obs.Reason
 	return &ProbeRuleVerdict{
@@ -340,7 +341,6 @@ func probeRuleVerdictView(obs domain.Observation) *ProbeRuleVerdict {
 		Reason:                    &reason,
 		ConsecutiveFailures:       obs.ConsecutiveFailures,
 		ConsecutiveAnswerFailures: obs.ConsecutiveAnswerFailures,
-		Degraded: obs.Outcome == domain.ProbeOutcomeFail &&
-			obs.ConsecutiveAnswerFailures >= domain.ProbeDegradedThreshold(),
+		Degraded:                  obs.IsDegraded(),
 	}
 }

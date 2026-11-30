@@ -44,9 +44,11 @@ UPDATE public.probe_rules
 -- `jsonb_array_length(targets->'groups')` 直接写会被 PG 重排到类型判断之前，标量值
 -- 上会 cannot get array length of a scalar（真库实测）。CASE 给定显式顺序。
 --
--- ⚠ 表达式**故意写成单行**：catalog 指纹是「每对象一行、行间比较」（catalog.go:40），
--- 多行 CHECK 定义会被拆成若干孤立行，从而在 runner_pg_test 的认领表里变成一堆
--- 无法认领的残行。一个对象就必须落在目录里的一行上。
+-- ⚠ 这个 CHECK 在 catalog 指纹里**会折成多行**：PG 把约束定义渲染成多行文本，
+-- `pg_get_constraintdef` 的输出不受源文件排版影响（写不写成单行都一样）。指纹是
+-- 「每对象一行、行间比较」（catalog.go 的 Static），续行不含 `|` 字段分隔符，因此
+-- `runner_pg_test` 的认领表必须把续行随父对象一起认领（`claimedPrev`）——不要试图
+-- 在 SQL 里把 CHECK 写成单行来回避，那既无效也会让后来者误解指纹的口径。
 ALTER TABLE public.probe_rules
   ADD CONSTRAINT probe_rules_targets_shape_chk CHECK (
         jsonb_typeof(targets) = 'object'

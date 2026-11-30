@@ -5,11 +5,13 @@
 package domain
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -154,13 +156,25 @@ func TestObserveCoversProbeErrorVocabulary(t *testing.T) {
 		require.Equal(t, ProbeOutcomeFail, o.Outcome, "没测出来也是 fail（断言没成立）")
 	}
 
-	// 两个集合不得重叠，且并集是 26 条（封闭性：没有第三条跑到别的分支）。
+	// 两个集合不得重叠，且并集必须与**真实常量集**精确相等。
 	seen := make(map[string]bool, 26)
 	for _, class := range append(append([]string{}, falseClasses...), unknownClasses...) {
 		require.False(t, seen[class], "%q 在两张表里重复出现", class)
 		seen[class] = true
 	}
-	require.Len(t, seen, 26)
+
+	// 封闭性相对 probe.go 的常量集成立（不是相对另一个手写列表）：新增一条
+	// ProbeError* 而没裁决它的 availability 语义时，本断言当场红——否则它会静默
+	// 落 unknown，「哪条错误算账号坏了」就又漂了一格。
+	_, allClasses := probeErrorVocabulary(t)
+	require.Len(t, allClasses, 26, "spec §5.2 词表恰 26 条（新增常量须同时裁决语义并同步本条）")
+	allSet := make(map[string]bool, len(allClasses))
+	for _, class := range allClasses {
+		allSet[class] = true
+	}
+	require.Len(t, allSet, len(allClasses), "probe.go 的 ProbeError* 常量值不得重复")
+	require.Equal(t, allSet, seen,
+		"false ∪ unknown 必须与 probe.go 的 ProbeError* 常量集精确相等（漏登记会静默落 unknown）")
 
 	// 表外值（含空串）：默认 unknown。这是唯一安全的默认值——
 	// 新增常量漏登记只会退化成「暂不可判定」，不会静默宣称账号坏了。
@@ -169,6 +183,68 @@ func TestObserveCoversProbeErrorVocabulary(t *testing.T) {
 	} {
 		require.Equal(t, ProbeConditionStatusUnknown, ProbeErrorAvailability(outside),
 			"表外值 %q 必须落 unknown（fail-safe 默认）", outside)
+	}
+}
+
+// probeErrorVocabulary 用 go/ast 扫 probe.go 的 `ProbeError*` **字符串**常量集。
+//
+// 为什么枚举源码而不是再手写一张表：本用例要钉的是「词表里的**每一条**都有
+// availability 归属」。两张表都手写时，新增一条 ProbeError* 没有任何断言会红——
+// 它静默落进 unknown（安全但不可见），而「哪条错误算账号坏了」正是本规格最容易
+// 悄悄漂移的判断。枚举必须来自被钉的那个文件本身。
+//
+// 只收字符串字面量：`ProbeErrorMaxLen`（int）也叫 ProbeError*，但它是长度上限、
+// 不是错误分类；混进来会让「并集 == 全集」恒假。
+func probeErrorVocabulary(t *testing.T) (names, values []string) {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "probe.go", nil, 0)
+	require.NoError(t, err, "probe.go 必须可解析（本用例与被测文件同目录）")
+	ast.Inspect(f, func(n ast.Node) bool {
+		spec, ok := n.(*ast.ValueSpec)
+		if !ok {
+			return true
+		}
+		for i, name := range spec.Names {
+			if !strings.HasPrefix(name.Name, "ProbeError") || i >= len(spec.Values) {
+				continue
+			}
+			lit, ok := spec.Values[i].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				continue
+			}
+			value, uerr := strconv.Unquote(lit.Value)
+			require.NoError(t, uerr, "%s 必须是可解析的字符串字面量", name.Name)
+			names = append(names, name.Name)
+			values = append(values, value)
+		}
+		return true
+	})
+	return names, values
+}
+
+// TestObserveDegradedMatchesState 钉住「观测旁注的 degraded 与状态格是同一份判据」。
+//
+// 判别力：handler 曾复制过表达式（`fail && answers >= 阈值`），阈值一改就分叉；
+// Observation.IsDegraded 转发 ProbeRuleState.IsDegraded 之后，两者对同一组输入必须
+// 恒等（含 pass + 高计数 = 不降智这条边界）。
+func TestObserveDegradedMatchesState(t *testing.T) {
+	threshold := ProbeDegradedThreshold()
+	for _, tc := range []struct {
+		name    string
+		outcome string
+		answers int
+	}{
+		{"fail 且答错达阈值", ProbeOutcomeFail, threshold},
+		{"fail 但差一次", ProbeOutcomeFail, threshold - 1},
+		{"pass 但答错计数很高", ProbeOutcomePass, threshold + 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := Observation{Outcome: tc.outcome, ConsecutiveAnswerFailures: tc.answers}
+			state := ProbeRuleState{Outcome: tc.outcome, ConsecutiveAnswerFailures: tc.answers}
+			require.Equal(t, state.IsDegraded(), obs.IsDegraded())
+			require.False(t, obs.IsDegraded() && tc.outcome == ProbeOutcomePass,
+				"pass 永远是绿格子（派生值不得只看计数）")
+		})
 	}
 }
 
@@ -547,7 +623,7 @@ func TestCanonicalTargets(t *testing.T) {
 	})
 }
 
-// TestParseTargets 钉住脏值容忍的**边界**：可空/缺失/未知键容忍，类型错误必须
+// TestParseTargets 钉住脏值容忍的**边界**：可空/缺失容忍，未知键与类型错误必须
 // 报错（不能折成空选择器 = 全部账号）。
 func TestParseTargets(t *testing.T) {
 	t.Run("缺失键 / null / 空对象 都等于不设限", func(t *testing.T) {
@@ -566,10 +642,17 @@ func TestParseTargets(t *testing.T) {
 		require.Equal(t, []int64{5}, got.Accounts)
 	})
 
-	t.Run("未知键忽略（形状 CHECK 只约束三维）", func(t *testing.T) {
-		got, err := ParseTargets([]byte(`{"groups":[1],"future_dim":[2]}`))
-		require.NoError(t, err)
-		require.Equal(t, []int64{1}, got.Groups)
+	// 未知键是**脏值**，不是「多出来的无害字段」：静默忽略它等于把「本维度不设限」
+	// 送给一个拼错的维度——三维皆空就会把规则放大成「探全部账号」（U2 的反面）。
+	t.Run("未知键必须报错（拼错键不得变成「全部账号」）", func(t *testing.T) {
+		for _, raw := range []string{
+			`{"group":[5]}`,
+			`{"groups":[1],"future_dim":[2]}`,
+			`{"Groups":[1]}`,
+		} {
+			_, err := ParseTargets([]byte(raw))
+			require.Error(t, err, "raw=%q 是脏值：未知键必须报错，不得折成「全部账号」", raw)
+		}
 	})
 
 	t.Run("元素类型错误必须报错（脏值可达：shape CHECK 只查长度）", func(t *testing.T) {
@@ -585,12 +668,24 @@ func TestParseTargets(t *testing.T) {
 		}
 	})
 
-	t.Run("parse → canonical → marshal 往返稳定", func(t *testing.T) {
+	t.Run("parse → canonical → marshal 往返稳定，且只产出三个规范键", func(t *testing.T) {
 		got, err := ParseTargets([]byte(`{"groups":[3,1,1],"accounts":[2]}`))
 		require.NoError(t, err)
 		body, err := MarshalTargets(got)
 		require.NoError(t, err)
 		require.JSONEq(t, `{"groups":[1,3],"accounts":[2]}`, string(body))
+
+		// 键集必须恰是三维：多出来的键会被 ParseTargets 判脏值（同一份判据的两面），
+		// 往返因此是闭合的。
+		var keys map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &keys))
+		require.Len(t, keys, 2)
+		for key := range keys {
+			require.Contains(t,
+				[]string{ProbeTargetDimGroups, ProbeTargetDimTemplates, ProbeTargetDimAccounts}, key,
+				"MarshalTargets 只允许产出三个规范键（否则写出去的字节自己就读不回来）")
+		}
+
 		again, err := ParseTargets(body)
 		require.NoError(t, err)
 		require.Equal(t, CanonicalTargets(got), again)

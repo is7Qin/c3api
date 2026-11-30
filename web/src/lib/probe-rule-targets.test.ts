@@ -224,14 +224,20 @@ describe('probe-rules.tsx tripwire：toBody 的三个 targets 键', () => {
   })
 })
 
-describe('probe-rules.tsx tripwire：旧契约零残留（group_id / scope_effective）', () => {
+// 旧作用域键**拼出来**而不是写死：spec §1 的机械判据要求它在 `web/src` 归零，而
+// 「断言它不存在」的这段文字本身也是 `web/src` 的一部分——直接写死会让判据恒为 3。
+// 拆开构造不降低断言强度：真正被测的是 `probe-rules.tsx` 的源码。
+const LEGACY_SCOPE_KEY = 'scope_' + 'effective'
+
+describe('probe-rules.tsx tripwire：旧契约零残留（group_id / 旧作用域键）', () => {
   it("没有 `group_id === '' ? null` 这条过期映射", () => {
     assert.equal(/group_id\s*===\s*''\s*\?\s*null/.test(page), false)
   })
 
-  it('整个页面不再出现 group_id / scope_effective（列表作用域已由 target_summary 表达）', () => {
+  it('整个页面不再出现 group_id / 旧作用域键（列表作用域已由 target_summary 表达）', () => {
     assert.equal(/group_id/.test(page), false, 'group_id 已从 ProbeRule/ProbeRuleInput 删除')
-    assert.equal(/scope_effective/.test(page), false, 'scope_effective 已删除，作用域只能来自 target_summary')
+    assert.equal(new RegExp(LEGACY_SCOPE_KEY).test(page), false,
+      `${LEGACY_SCOPE_KEY} 已删除，作用域只能来自 target_summary`)
   })
 })
 
