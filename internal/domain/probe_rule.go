@@ -146,9 +146,10 @@ func (t ProbeTargets) IsZero() bool {
 // ParseTargets 解析 probe_rules.targets 的 jsonb 值。
 //
 // 容错范围（判据在**这里**，不在 SQL）：缺失的键、`null` 值、空数组都等价于
-// 「本维度不设限」；未知键忽略（形状 CHECK 只约束三维，多出来的键不该让一条规则
-// 变成不可读）。表外的东西一律报错——元素不是整数（`{"groups":["abc"]}` 能过
-// shape CHECK，所以这条路径真的可达）或键值不是数组（`{"groups":1}`）。
+// 「本维度不设限」。表外的东西一律报错——**未知键**（`{"group":[5]}`：键名拼错，
+// 静默忽略就等于把「本维度不设限」送给一个写错的维度，三维皆空 ⇒「探全部账号」，
+// 正是 spec §5.1/U2 要消灭的 fail-open）、元素不是整数（`{"groups":["abc"]}` 能过
+// shape CHECK，所以这条路径真的可达）、键值不是数组（`{"groups":1}`）。
 //
 // 报错必须**向上传播**而不是静默当成空选择器：空选择器的语义是「全部账号」，
 // 把脏值折成空选择器等于把一条「不知道探谁」的规则放大成「探所有人」（spec §5.1
@@ -161,6 +162,15 @@ func ParseTargets(raw []byte) (ProbeTargets, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return t, fmt.Errorf("probe targets: %w", err)
+	}
+	for key := range obj {
+		switch key {
+		case ProbeTargetDimGroups, ProbeTargetDimTemplates, ProbeTargetDimAccounts:
+		default:
+			// 未知键是**脏值**，不是「多出来的无害字段」：它能过 shape CHECK（CHECK 只
+			// 约束三维自身的形状），因此只能在解析处 fail-closed。
+			return ProbeTargets{}, fmt.Errorf("probe targets: unknown dimension %q", key)
+		}
 	}
 	for dim, dst := range map[string]*[]int64{
 		ProbeTargetDimGroups:    &t.Groups,
@@ -450,6 +460,19 @@ func (o Observation) ApplyTo(state *ProbeRuleState) {
 	state.StatusCode = o.StatusCode
 	state.ErrorClass = o.ErrorClass
 	state.PreviewTruncated = o.PreviewTruncated
+}
+
+// IsDegraded 是观测旁注上的**派生**标记（与 ProbeRuleState.IsDegraded 同一条判据）。
+//
+// 为什么需要两个方法而不是让调用方写表达式：规则测试的旁注是 Observation（未落库），
+// 巡检读面是 ProbeRuleState，两者表达的必须是同一件事。判据本体只有一处
+// （ProbeRuleState.IsDegraded），这里**转发**而不是复制比较——handler 里再写一遍
+// `Outcome==fail && ConsecutiveAnswerFailures>=阈值` 就是第二份判据，阈值一改就分叉。
+func (o Observation) IsDegraded() bool {
+	return ProbeRuleState{
+		Outcome:                   o.Outcome,
+		ConsecutiveAnswerFailures: o.ConsecutiveAnswerFailures,
+	}.IsDegraded()
 }
 
 // Observe 是一次探测的**唯一**判定实现：从 (规则, 结果, 上次状态) 算出观测事实。
