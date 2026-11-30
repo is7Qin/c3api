@@ -417,6 +417,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/groups/{id}/prices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 该组全部价格覆盖（稀疏，无分页；Rows 空数组 = 无覆盖） */
+        get: operations["GetGroupPriceOverrides"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/groups/{id}/prices/entry": {
+        parameters: {
+            query: {
+                model: string;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 单模型覆盖查询（无覆盖 → 200 空结构 {Model, Mode:null, Rules:[]}） */
+        get: operations["GetGroupPriceOverride"];
+        /** 整体替换单模型覆盖（rules: [] = 删除覆盖并返回 200 空结构） */
+        put: operations["PutGroupPriceOverride"];
+        post?: never;
+        /** 清除单模型覆盖（幂等；不存在也 200） */
+        delete: operations["DeleteGroupPriceOverride"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/users": {
         parameters: {
             query?: never;
@@ -4680,6 +4722,26 @@ export interface components {
         PriceVariantListRequest: {
             variants?: components["schemas"]["PriceVariantUpsert"][];
         };
+        GroupPriceOverride: {
+            Model: string;
+            /**
+             * @description 仅在全局 price_entries 无该模型时非空；全局基底存在时读面投影为 null（陈旧值被忽略，下次 PUT 写库归一为 NULL）
+             * @enum {string|null}
+             */
+            Mode?: "token" | "call" | "image" | null;
+            Rules: components["schemas"]["PriceVariant"][];
+        };
+        GroupPriceOverrideListResponse: {
+            Rows: components["schemas"]["GroupPriceOverride"][];
+        };
+        GroupPriceOverrideUpsert: {
+            /**
+             * @description 自立价基底 mode：仅当全局 price_entries 无该模型时允许非空，且要求恰好一条完整的无条件规则（排最后）；有全局基底时传值会被归一为 null（不报错）
+             * @enum {string|null}
+             */
+            mode?: "token" | "call" | "image" | null;
+            rules?: components["schemas"]["PriceVariantUpsert"][] | null;
+        };
         RedeemRequest: {
             code: string;
         };
@@ -7123,6 +7185,108 @@ export interface operations {
     DeleteGroupsId: {
         parameters: {
             query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 删除成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletedResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetGroupPriceOverrides: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 覆盖列表（稀疏集合，无分页） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupPriceOverrideListResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetGroupPriceOverride: {
+        parameters: {
+            query: {
+                model: string;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 单模型覆盖（无覆盖时 Rules 为空数组、Mode 为 null） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupPriceOverride"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PutGroupPriceOverride: {
+        parameters: {
+            query: {
+                model: string;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GroupPriceOverrideUpsert"];
+            };
+        };
+        responses: {
+            /** @description 替换后的覆盖（删除路径为 {Model, Mode:null, Rules:[]}） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupPriceOverride"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    DeleteGroupPriceOverride: {
+        parameters: {
+            query: {
+                model: string;
+            };
             header?: never;
             path: {
                 id: number;
