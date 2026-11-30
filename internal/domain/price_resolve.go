@@ -184,7 +184,7 @@ func ResolveEntryPricesForGroup(entry *PriceEntry, variants []*PriceVariant,
 	if u == nil {
 		return ResolvedPrices{}, false // DB 手改防御：先于任何解引用
 	}
-	rp = ResolvedPrices{} // entry==nil ⇒ 上面的 !ok 返回恒为零值；显式归零不依赖该不变量
+	// entry==nil ⇒ 上面的 ResolveEntryPrices 已走 !ok 分支并返回零值 rp，无需再显式归零。
 	applyEffect(&rp, u)
 	rp.Mode = *override.Mode
 	if !syntheticBasePriced(&rp) {
@@ -192,6 +192,11 @@ func ResolveEntryPricesForGroup(entry *PriceEntry, variants []*PriceVariant,
 	}
 	// 条件规则叠加：逐条指针排除 u（**不调用 ConditionalRules()**——那会 make 新切片，
 	// 破坏「自立价 0 额外分配」门；其返回值只服务展示面）。
+	//
+	// 退化数据（DB 手改）语义：合法写面保证「无条件规则唯一且排在最后」（§4.5 ④c/④g），
+	// 此处只排除**首个**无条件规则 u（它已充作合成基底）；若非法数据带多条无条件规则，
+	// 其余无条件规则会作为「条件层首中」被叠加（variantMatches 恒真）——防御性未定义行为，
+	// 不产生 panic/错价以外的副作用。多无条件规则由 P3 写面 ④g 校验拒绝。
 	for _, v := range override.Rules {
 		if v == nil || v == u {
 			continue
@@ -219,6 +224,11 @@ func firstMatch(list []*PriceVariant, tier string, promptTokens int64, at time.T
 // applyEffect 应用一条组规则的效果：先 mult_bp（钳制 [0,100000] 后对**当前全部
 // 已定价分量**乘算并取整），再 8 个 set_* 绝对覆盖。无返回值：rp 就地更新。
 // 只服务 ResolveEntryPricesForGroup 的启用分支（BASE 内核路径不经过本函数）。
+//
+// 钳制/负值分支是 **DB 手改防御**：合法写面 §4.5 ④f 禁止自立价规则带 mult_bp
+// （有基底时 mult 语义正常），因此该分支只在数据绕过写面校验时才可能命中；
+// 自立价路径的无条件规则若仍带 mult（非法），因合成基底此前无任何已定价字段，
+// mult 分支是 no-op（set_* 随后才生效），不会产生错价。
 func applyEffect(rp *ResolvedPrices, v *PriceVariant) {
 	if v.MultBP != nil {
 		mult := int64(*v.MultBP)
