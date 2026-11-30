@@ -46,7 +46,7 @@ func (o *GroupPriceOverride) UnconditionalRule() *PriceVariant {
 		return nil
 	}
 	for _, r := range o.Rules {
-		if r != nil && ruleIsUnconditional(r) {
+		if r != nil && IsUnconditionalRule(r) {
 			return r
 		}
 	}
@@ -64,7 +64,7 @@ func (o *GroupPriceOverride) ConditionalRules() []*PriceVariant {
 	}
 	out := make([]*PriceVariant, 0, len(o.Rules))
 	for _, r := range o.Rules {
-		if r == nil || ruleIsUnconditional(r) {
+		if r == nil || IsUnconditionalRule(r) {
 			continue
 		}
 		out = append(out, r)
@@ -75,9 +75,16 @@ func (o *GroupPriceOverride) ConditionalRules() []*PriceVariant {
 	return out
 }
 
-// ruleIsUnconditional 条件全空 = 通配。判据与 variantMatches 的「全 nil 直接命中」
-// 同义：一处改条件字段时两边一起动（此函数只服务覆盖规则分类，不参与匹配）。
-func ruleIsUnconditional(r *PriceVariant) bool {
+// IsUnconditionalRule 条件全空 = 通配（无条件规则）。判据与 variantMatches 的
+// 「全 nil 直接命中」同义：一处改条件字段时两边一起动。
+//
+// 导出供 service 写面复用（spec §4.5 ④c/④d/④g 的「恰好一条无条件规则 / 排最后 /
+// 条件规则稀疏」判定）——**全仓唯一实现**，写面不得再复制一份条件字段清单。
+// nil 安全（快照/测试夹具里可能出现 nil 规则位）。
+func IsUnconditionalRule(r *PriceVariant) bool {
+	if r == nil {
+		return false
+	}
 	return r.ServiceTier == nil && r.CtxMin == nil && r.CtxMax == nil &&
 		r.TimeStart == nil && r.TimeEnd == nil && r.DowMask == nil
 }
