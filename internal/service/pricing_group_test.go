@@ -738,12 +738,18 @@ func TestPricingSnapshotDerivedViewMemory(t *testing.T) {
 		}
 	}
 
-	var before, after runtime.MemStats
+	var before, after, afterFull runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	snap := buildPricingSnapshot(entries, variants, overrides, gpAt())
+	// 分两段测量：S1 只建 models 快表（overrides=nil）；S2 再叠加全部预计算覆盖槽。
+	snapS1 := buildPricingSnapshot(entries, variants, nil, gpAt())
+	runtime.GC()
 	runtime.ReadMemStats(&after)
-	// 防优化掉 snap；同时统计预计算覆盖数。
+	snap := buildPricingSnapshot(entries, variants, overrides, gpAt())
+	runtime.GC()
+	runtime.ReadMemStats(&afterFull)
+	// 防优化掉 snapS1/snap；同时统计预计算覆盖数。
+	require.Len(t, snapS1.models, models)
 	precomputed := 0
 	for _, byModel := range snap.overrides {
 		for _, slot := range byModel {
@@ -755,10 +761,13 @@ func TestPricingSnapshotDerivedViewMemory(t *testing.T) {
 	require.Len(t, snap.models, models)
 	require.Equal(t, groups*perGroup, precomputed)
 
-	delta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
-	t.Logf("derived views: models=%d overrides=%d precomputed=%d heap_delta=%d bytes (%.2f B/model, %.2f B/override)",
-		len(snap.models), groups*perGroup, precomputed, delta,
-		float64(delta)/float64(models), float64(delta)/float64(groups*perGroup))
+	s1Delta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	fullDelta := int64(afterFull.HeapAlloc) - int64(before.HeapAlloc)
+	t.Logf("S1 models view: models=%d heap_delta=%d bytes (%.2f B/model)", models, s1Delta,
+		float64(s1Delta)/float64(models))
+	t.Logf("S1+S2 snapshot: models=%d overrides=%d precomputed=%d heap_delta=%d bytes (%.2f B/model, %.2f B/override)",
+		len(snap.models), groups*perGroup, precomputed, fullDelta,
+		float64(fullDelta)/float64(models), float64(fullDelta)/float64(groups*perGroup))
 }
 
 // gpItoa 小型十进制转换（避免为测试引 strconv 的额外 import 噪声）。
