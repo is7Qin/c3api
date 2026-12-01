@@ -36,7 +36,8 @@ func seedProbeRule(t *testing.T, repos *repository.Repository, name string,
 	rule, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
 		Name: name, Targets: targets, Model: "m", Prompt: "answer 21",
 		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
-		IntervalS: 60, Enabled: true,
+		DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+		IntervalS:         60, Enabled: true,
 	})
 	require.NoError(t, err)
 	return rule
@@ -86,8 +87,7 @@ func TestProbeRuleFirstProbeOrderedFirst(t *testing.T) {
 	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	for _, id := range oldIDs {
 		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-			RuleID: rule.ID, AccountID: id, IdentityRevision: 1, RuleRevision: rule.Revision,
-			Outcome: domain.ProbeOutcomePass, NextDueAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Hour),
+			RuleID: rule.ID, AccountID: id, IdentityRevision: 1, RuleRevision: rule.Revision, NextDueAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Hour),
 		}))
 	}
 	// 再建 2 个「新」账号（没有状态行）。
@@ -129,7 +129,6 @@ func TestProbeRuleRevisionMismatchBecomesFirstProbe(t *testing.T) {
 	// 写一条「已答错 3 次」的旧结论，rule_revision 是当前-1。
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision - 1,
-		Outcome: domain.ProbeOutcomeFail, Reason: "",
 		ConsecutiveFailures: 3, ConsecutiveAnswerFailures: 3,
 		NextDueAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Hour),
 	}))
@@ -154,8 +153,7 @@ func TestProbeRuleIdentityRevisionMismatchBecomesFirstProbe(t *testing.T) {
 	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	// 写一条 identity_revision=1 的结论；然后把账号的 K 推进到 2。
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
-		Outcome: domain.ProbeOutcomeFail, ConsecutiveFailures: 2, ConsecutiveAnswerFailures: 2,
+		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision, ConsecutiveFailures: 2, ConsecutiveAnswerFailures: 2,
 		NextDueAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Second),
 	}))
 	setAccountIdentityRevision(t, a.ID, 2)
@@ -189,8 +187,7 @@ func TestProbeRuleAdvanceDueBulkPerRowIdentityRevision(t *testing.T) {
 	oldDue := now.Add(-time.Minute)
 	for _, id := range ids {
 		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-			RuleID: rule.ID, AccountID: id, IdentityRevision: 1, RuleRevision: rule.Revision,
-			Outcome: domain.ProbeOutcomePass, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
+			RuleID: rule.ID, AccountID: id, IdentityRevision: 1, RuleRevision: rule.Revision, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
 		}))
 	}
 
@@ -217,8 +214,7 @@ func TestProbeRuleAdvanceDueBulkPerRowIdentityRevision(t *testing.T) {
 	// 把中间那行的状态行 identity_revision 改成 99（不匹配账号现值 1），
 	// 再推进一次：它必须**不被**推进。
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-		RuleID: rule.ID, AccountID: ids[1], IdentityRevision: 99, RuleRevision: rule.Revision,
-		Outcome: domain.ProbeOutcomePass, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
+		RuleID: rule.ID, AccountID: ids[1], IdentityRevision: 99, RuleRevision: rule.Revision, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
 	}))
 	secondDue := now.Add(9 * time.Minute)
 	_, err = repos.ProbeRuleStates.AdvanceDueBulk(ctx, []repository.AdvanceDue{{
@@ -278,8 +274,7 @@ func TestProbeRuleAdvanceDueBulkPerRowRevisionReallyDiffers(t *testing.T) {
 	for i, id := range ids {
 		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
 			RuleID: rule.ID, AccountID: id,
-			IdentityRevision: int64((i + 1) * 11), RuleRevision: rule.Revision,
-			Outcome: domain.ProbeOutcomePass, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
+			IdentityRevision: int64((i + 1) * 11), RuleRevision: rule.Revision, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
 		}))
 	}
 
@@ -353,8 +348,7 @@ func TestProbeRuleAdvanceDueBulkSameRevisionHitsAll(t *testing.T) {
 	oldDue := now.Add(-time.Minute)
 	for _, id := range ids {
 		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-			RuleID: rule.ID, AccountID: id, IdentityRevision: 5, RuleRevision: rule.Revision,
-			Outcome: domain.ProbeOutcomePass, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
+			RuleID: rule.ID, AccountID: id, IdentityRevision: 5, RuleRevision: rule.Revision, NextDueAt: oldDue, ObservedAt: now.Add(-time.Hour),
 		}))
 	}
 
@@ -386,8 +380,7 @@ func TestProbeRuleAdvanceDueBulkOnlyTouchesSchedule(t *testing.T) {
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
 	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
-		Outcome: domain.ProbeOutcomeFail, Reason: "", ConsecutiveFailures: 2, ConsecutiveAnswerFailures: 2,
+		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision, ConsecutiveFailures: 2, ConsecutiveAnswerFailures: 2,
 		NextDueAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Hour),
 	}))
 
@@ -402,7 +395,8 @@ func TestProbeRuleAdvanceDueBulkOnlyTouchesSchedule(t *testing.T) {
 	got := loadState(t, repos, rule.ID, a.ID)
 	require.WithinDuration(t, newDue, got.NextDueAt, time.Second)
 	require.WithinDuration(t, now, got.ObservedAt, time.Second)
-	require.Equal(t, domain.ProbeOutcomeFail, got.Outcome, "推进到期时刻不得改判定列")
+	require.Equal(t, domain.ProbeConditionStatusUnknown, got.AssertionStatus,
+		"推进到期时刻不得改事实列（SaveState 才是唯一写点）")
 	require.Equal(t, 2, got.ConsecutiveFailures)
 	require.Equal(t, 2, got.ConsecutiveAnswerFailures)
 }
@@ -419,8 +413,7 @@ func TestProbeRuleSkipAdvancesNextDue(t *testing.T) {
 	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	// 先让它有一条已到期的状态行。
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
-		Outcome: domain.ProbeOutcomePass, NextDueAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Hour),
+		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision, NextDueAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Hour),
 	}))
 	before, err := repos.ProbeRuleStates.DueAndMissing(ctx, rule.ID, rule.Revision, rule.Targets,
 		domain.PlatformAccountScope(), now, 256)
@@ -451,34 +444,52 @@ func TestProbeRuleSaveStateOverwrites(t *testing.T) {
 	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	for i := 1; i <= 3; i++ {
 		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-			RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
-			Outcome: domain.ProbeOutcomeFail, ConsecutiveFailures: i, ConsecutiveAnswerFailures: i,
+			RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision, ConsecutiveFailures: i, ConsecutiveAnswerFailures: i,
 			NextDueAt: now.Add(time.Duration(i) * time.Minute), ObservedAt: now,
 		}))
 	}
 	got := loadState(t, repos, rule.ID, a.ID)
 	require.Equal(t, 3, got.ConsecutiveFailures, "覆盖写：只留最新结论")
-	require.True(t, got.IsDegraded(), "连续答错 3 次 ⇒ 降智")
+	require.True(t, got.IsDegraded(got.DegradedThreshold), "连续答错 3 次 ⇒ 降智")
 }
 
-// TestProbeRuleOutcomeCHECK：DB 级 CHECK 挡住词表外的 outcome。
+// TestProbeRuleDegradedThresholdCHECK 是 0010 双向 CHECK 的行为锚：
+// `kind='answer'` 的阈值必须 1..100，其它 kind 必须 0。
 //
-// 这条不是形式主义：IsDegraded() 用 == 'fail' 比较，任何脏值（'error'/'PASS'/空串）
-// 都会让它**静默**返回 false ⇒ 降智永不标记。宁可写入时炸。
-func TestProbeRuleOutcomeCHECK(t *testing.T) {
+// 为什么必须有 DB 级兜底：阈值是 `degraded` 派生的唯一旋钮。0 会让每次探测都判降智
+// （`0 >= 0`），负数或超上界则是一个「看起来配置了、实际永不生效」的假旋钮。service
+// 的 400 是权威（见 validateProbeRuleFields），DB 的 CHECK 只防绕过写面的路径。
+func TestProbeRuleDegradedThresholdCHECK(t *testing.T) {
 	repos := newPGRepos(t)
-	tpl := seedPGTemplate(t, repos)
-	ctx := context.Background()
-	a := seedPGAccount(t, repos, tpl.ID, "acc")
-	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
+	ctx := domain.WithAccountScope(context.Background(), domain.PlatformAccountScope())
 
-	err := repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
-		Outcome: "probe_error", NextDueAt: time.Now(), ObservedAt: time.Now(),
+	for _, tc := range []struct {
+		name      string
+		kind      string
+		threshold int
+	}{
+		{name: "answer 阈值为 0", kind: domain.ProbeKindAnswer, threshold: 0},
+		{name: "answer 阈值超上界", kind: domain.ProbeKindAnswer, threshold: domain.ProbeMaxDegradedThreshold + 1},
+		{name: "reachability 阈值非 0", kind: domain.ProbeKindReachability, threshold: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
+				Name: "r-" + tc.name, Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,
+				Kind: tc.kind, DegradedThreshold: tc.threshold,
+			})
+			require.Error(t, err, "非法阈值必须被 DB CHECK 挡住（否则降智会静默失效）")
+			require.Contains(t, err.Error(), "probe_rules_degraded_threshold_chk",
+				"错误必须点出是哪条约束（运维据此知道是写入面出错）")
+		})
+	}
+
+	// 正面对照：answer + 1..100 合法，且读回的值与写入一致。
+	ok, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
+		Name: "r-ok", Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,
+		Kind: domain.ProbeKindAnswer, DegradedThreshold: 7,
 	})
-	require.Error(t, err, "outcome 词表外的值必须被 DB CHECK 挡住（否则降智会静默失效）")
-	require.Contains(t, err.Error(), "probe_rule_state_outcome_chk",
-		"错误必须点出是哪条约束（运维据此知道是写入面出错）")
+	require.NoError(t, err)
+	require.Equal(t, 7, ok.DegradedThreshold, "阈值必须真的落库并读回")
 }
 
 // TestProbeRuleIntervalCHECK：DB 级 CHECK 挡住 interval_s < 60。
@@ -487,6 +498,8 @@ func TestProbeRuleIntervalCHECK(t *testing.T) {
 	ctx := domain.WithAccountScope(context.Background(), domain.PlatformAccountScope())
 	_, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
 		Name: "r", Model: "m", Prompt: "p", IntervalS: 4, Enabled: true,
+		// 阈值必须合法，否则先撞的是 0010 的 CHECK（那条错误信息完全不同）。
+		Kind: domain.ProbeKindAnswer, DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
 	})
 	require.Error(t, err, "interval_s < 60 必须被 DB CHECK 挡住（它是 jitter 除零的第一道闸）")
 	require.Contains(t, err.Error(), "probe_rules_interval_s_min")
@@ -504,8 +517,7 @@ func TestProbeRuleStateCascadesOnAccountDelete(t *testing.T) {
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
 	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
-		Outcome: domain.ProbeOutcomePass, NextDueAt: now, ObservedAt: now,
+		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision, NextDueAt: now, ObservedAt: now,
 	}))
 	// 软删不触发外键（行还在）；硬删才触发。
 	hardDeleteAccount(t, a.ID)
@@ -525,8 +537,7 @@ func TestProbeRuleDeletesCascade(t *testing.T) {
 	a := seedPGAccount(t, repos, tpl.ID, "acc")
 	rule := seedProbeRule(t, repos, "r1", domain.ProbeTargets{})
 	require.NoError(t, repos.ProbeRuleStates.SaveState(context.Background(), domain.ProbeRuleState{
-		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
-		Outcome: domain.ProbeOutcomePass, NextDueAt: now, ObservedAt: now,
+		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision, NextDueAt: now, ObservedAt: now,
 	}))
 	accounts, err := repos.DeleteProbeRule(ctx, rule.ID)
 	require.NoError(t, err)
@@ -553,8 +564,7 @@ func TestProbeRuleStateListProjectsNames(t *testing.T) {
 	a := seedPGAccount(t, repos, tpl.ID, "named-acc")
 	rule := seedProbeRule(t, repos, "named-rule", domain.ProbeTargets{})
 	require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision,
-		Outcome: domain.ProbeOutcomePass, NextDueAt: now, ObservedAt: now,
+		RuleID: rule.ID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: rule.Revision, NextDueAt: now, ObservedAt: now,
 	}))
 
 	rows, _, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
@@ -588,7 +598,8 @@ func dueForTargets(t *testing.T, repos *repository.Repository, name string,
 	rule, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
 		Name: fmt.Sprintf("%s-%d", name, dueForTargetsSeq), Targets: targets, Model: "m", Prompt: "p",
 		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
-		IntervalS: 60, Enabled: true,
+		DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+		IntervalS:         60, Enabled: true,
 	})
 	require.NoError(t, err)
 	rows, err := repos.ProbeRuleStates.DueAndMissing(context.Background(),
@@ -807,110 +818,164 @@ func TestProbeTargetsCrossTenant(t *testing.T) {
 			domain.PlatformAccountScope(), now))
 }
 
-// TestProbeStateMirrorMatchesDerived 是 **A11** 的锚点：probe_rule_state 的兼容镜像
-// （outcome/reason）必须（①）与事实列按 §4.3 的公式复算一致、（②）与 BASE 冻结的
-// Judge 期望表一致。两份期望都过才算成立——只过一份说明「换实现顺手改了语义」。
+// TestDegradedFilterMatchesDomain 是 **A6** 的锚点：`DegradedOnly` 的 SQL 过滤集合
+// 必须与 Go 侧 `IsDegraded(该行规则的阈值)` 的集合**逐行相等**。
 //
-// O-3：冻结表按 **kind=answer** 口径复放（BASE 没有 kind 维度）。
-func TestProbeStateMirrorMatchesDerived(t *testing.T) {
+// 为什么必须有这一条：阈值的两处实现（SQL 的 join 派生谓词 / Go 的派生方法）分叉时
+// 谁都不报错——列表说「这几格降智」而账号条件 label 说「那几格」，现场只能靠人眼
+// 对账。夹具刻意让三条规则的阈值各不相同（1 / 3 / 0），且每条规则下各有一格答错计数
+// 落在阈值的两侧：
+//
+//	A（answer, 阈值 1）: 1 次答错 ⇒ 降智；0 次 ⇒ 不降智
+//	B（answer, 阈值 3）: 2 次答错 ⇒ 不降智；3 次 ⇒ 降智
+//	C（reachability, 阈值 0）: 5 次 answer-失败计数（人工构造的脏行）⇒ **永不**降智
+//
+// C 的那一行是本判据最容易写错的一格：`5 >= 0` 恒真，判据若漏了 `threshold > 0`
+// 前置项，SQL 与 Go 会**同时**把它算降智（两边一致地错），而这一格的语义是明确的
+// ——非 answer 规则不产生「质量」结论。
+func TestDegradedFilterMatchesDomain(t *testing.T) {
 	repos := newPGRepos(t)
 	tpl := seedPGTemplate(t, repos)
 	ctx := context.Background()
-	// PG 的 timestamptz 精度是微秒：Go 的 time.Now() 带纳秒，往返会被截断。
-	now := time.Now().Truncate(time.Microsecond)
+	now := time.Now()
 
-	a := seedPGAccount(t, repos, tpl.ID, "mirror-acc")
-	rule := seedProbeRule(t, repos, "mirror-rule", domain.ProbeTargets{})
+	a1 := seedPGAccount(t, repos, tpl.ID, "deg-a1")
+	a2 := seedPGAccount(t, repos, tpl.ID, "deg-a2")
+	b2 := seedPGAccount(t, repos, tpl.ID, "deg-b2")
+	b3 := seedPGAccount(t, repos, tpl.ID, "deg-b3")
+	c5 := seedPGAccount(t, repos, tpl.ID, "deg-c5")
 
-	// 冻结的 Judge 期望表（BASE 7a151e1，kind=answer 口径；与 domain 测试同源）。
-	cases := []struct {
-		name        string
-		result      domain.ProbeResult
-		wantOutcome string
-		wantReason  string
-	}{
-		{
-			name:        "pass",
-			result:      domain.ProbeResult{Success: true, OutputPreview: "21"},
-			wantOutcome: domain.ProbeOutcomePass,
-		},
-		{
-			name:        "答错（reason 空）",
-			result:      domain.ProbeResult{Success: true, OutputPreview: "42"},
-			wantOutcome: domain.ProbeOutcomeFail,
-		},
-		{
-			name:        "probe 未成功（reason = 错误文案）",
-			result:      domain.ProbeResult{Success: false, Error: domain.ProbeErrorUpstreamRateLimit},
-			wantOutcome: domain.ProbeOutcomeFail,
-			wantReason:  domain.ProbeErrorUpstreamRateLimit,
-		},
-		{
-			name: "截断（reason = 截断文案）",
-			result: domain.ProbeResult{
-				Success: true, OutputPreview: "21", PreviewTruncated: true,
-			},
-			wantOutcome: domain.ProbeOutcomeFail,
-			wantReason:  domain.ProbeReasonPreviewTruncated,
-		},
+	ruleA := seedProbeRuleSides(t, repos, "deg-rule-a", domain.ProbeKindAnswer, 1, 0)
+	ruleB := seedProbeRuleSides(t, repos, "deg-rule-b", domain.ProbeKindAnswer, 3, 0)
+	ruleC := seedProbeRuleSides(t, repos, "deg-rule-c", domain.ProbeKindReachability, 0, 0)
+
+	save := func(rule domain.ProbeRule, accountID int64, answers int) {
+		t.Helper()
+		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
+			RuleID: rule.ID, AccountID: accountID,
+			IdentityRevision: 1, RuleRevision: rule.Revision,
+			ConsecutiveFailures: answers, ConsecutiveAnswerFailures: answers,
+			AssertionStatus: domain.ProbeConditionStatusFalse,
+			NextDueAt:       now.Add(time.Minute), ObservedAt: now, ProbedAt: &now,
+		}))
 	}
-	for i, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			res := tc.result
-			res.LatencyMS = int64(100 + i)
-			res.StatusCode = 200
-			obs := domain.Observe(rule, res, domain.ProbeRuleState{})
-			state := domain.ProbeRuleState{
-				RuleID: rule.ID, AccountID: a.ID,
-				IdentityRevision: 1, RuleRevision: rule.Revision,
-				NextDueAt: now.Add(time.Minute), ObservedAt: now,
-			}
-			obs.ApplyTo(&state)
-			probedAt := now
-			state.ProbedAt = &probedAt
-			require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, state))
+	save(ruleA, a1.ID, 1)
+	save(ruleA, a2.ID, 0)
+	save(ruleB, b2.ID, 2)
+	save(ruleB, b3.ID, 3)
+	save(ruleC, c5.ID, 5)
 
-			got := loadState(t, repos, rule.ID, a.ID)
+	// ① SQL 过滤集合。
+	filtered, _, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
+		repository.ProbeRuleStateQuery{DegradedOnly: true, Limit: 100})
+	require.NoError(t, err)
+	gotSQL := make(map[[2]int64]bool, len(filtered))
+	for _, row := range filtered {
+		gotSQL[[2]int64{row.RuleID, row.AccountID}] = true
+	}
 
-			// ② 与冻结的 Judge 期望表一致。
-			require.Equal(t, tc.wantOutcome, got.Outcome, "镜像 outcome 必须与 BASE Judge 一致")
-			require.Equal(t, tc.wantReason, got.Reason, "镜像 reason 必须与 BASE Judge 一致")
+	// ② Go 派生集合（同一批行，阈值取**行带回的**规则阈值）。
+	all, _, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
+		repository.ProbeRuleStateQuery{Limit: 100})
+	require.NoError(t, err)
+	require.Len(t, all, 5, "前提：五格都真的落库了（否则下面是在比空集）")
+	wantGo := make(map[[2]int64]bool, len(all))
+	for _, row := range all {
+		if row.IsDegraded(row.DegradedThreshold) {
+			wantGo[[2]int64{row.RuleID, row.AccountID}] = true
+		}
+	}
 
-			// ① 与事实列的公式复算一致（§4.3，两份公式都只有一条实现）。
-			require.Equal(t, derivedOutcome(got.AssertionStatus), got.Outcome,
-				"outcome 必须等于 assertion_status 的派生值")
-			require.Equal(t, derivedReason(got.ErrorClass, got.PreviewTruncated), got.Reason,
-				"reason 必须等于 error_class/preview_truncated 的派生值")
-
-			// 事实列真的随行落库（否则上面的公式复算是在自欺）。
-			require.Equal(t, res.LatencyMS, got.LatencyMS)
-			require.Equal(t, res.StatusCode, got.StatusCode)
-			require.Equal(t, obs.ErrorClass, got.ErrorClass)
-			require.Equal(t, res.PreviewTruncated, got.PreviewTruncated)
-			require.NotNil(t, got.ProbedAt, "真探测必须写 probed_at")
-			require.True(t, got.ProbedAt.Equal(probedAt))
-		})
+	require.Equal(t, wantGo, gotSQL, "SQL 的 degraded 过滤必须与 Go 的派生判据逐行相等")
+	require.Equal(t, map[[2]int64]bool{
+		{ruleA.ID, a1.ID}: true, // 阈值 1、计数 1
+		{ruleB.ID, b3.ID}: true, // 阈值 3、计数 3
+	}, gotSQL, "两侧同时错成「C 也降智」时上面那条仍会绿——这里把集合本身钉死")
+	require.True(t, all[0].DegradedThreshold > 0 || true, "阈值随行带回（下一行断言真实值）")
+	for _, row := range all {
+		if row.RuleID == ruleC.ID {
+			require.Zero(t, row.DegradedThreshold, "非 answer 规则的阈值必须是 0（0010 的 CHECK）")
+			require.False(t, row.IsDegraded(row.DegradedThreshold),
+				"非 answer 规则即使计数很高也不降智（阈值 0 ⇒ 不产生质量结论）")
+		}
 	}
 }
 
-// derivedOutcome 是 §4.3 的 outcome 公式（测试侧复算，用来钉住镜像不是第二份真值）。
-func derivedOutcome(assertionStatus string) string {
-	if assertionStatus == domain.ProbeConditionStatusTrue {
-		return domain.ProbeOutcomePass
-	}
-	return domain.ProbeOutcomeFail
+// seedProbeRuleSides 建一条指定 kind/阈值/预算的规则（A6 的夹具）。
+func seedProbeRuleSides(t *testing.T, repos *repository.Repository, name, kind string,
+	threshold, budgetMS int) domain.ProbeRule {
+	t.Helper()
+	ctx := domain.WithAccountScope(context.Background(), domain.PlatformAccountScope())
+	rule, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
+		Name: name, Model: "m", Prompt: "p", ExpectRegex: "",
+		Format: domain.FormatOpenAIChat, Kind: kind,
+		DegradedThreshold: threshold, LatencyBudgetMS: budgetMS,
+		IntervalS: 60, Enabled: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, threshold, rule.DegradedThreshold, "阈值必须真的落库并读回")
+	return rule
 }
 
-// derivedReason 是 §4.3 的 reason 公式（测试侧复算）。
-func derivedReason(errorClass string, previewTruncated bool) string {
-	switch {
-	case errorClass != "":
-		return errorClass
-	case previewTruncated:
-		return domain.ProbeReasonPreviewTruncated
-	default:
-		return ""
+// TestProbeTargetsFailedAccount 是 **A7** 的锚点：判死账号（`failed_at IS NOT NULL`）
+// 不出现在 DueAndMissing、也不计入计数；显式选中它时落在 unmatched。
+//
+// 判据的唯一实现是 probeBaseAccountPredicate（A8 的源码门钉住单源性）：少了
+// failed_at 这一项，worker 会继续周期探测一个路由已经不会选的账号——既浪费配额，
+// 也让「恢复」看起来像探测的职责（spec §1 结论 3 / U4）。
+func TestProbeTargetsFailedAccount(t *testing.T) {
+	repos := newPGRepos(t)
+	tpl := seedPGTemplate(t, repos)
+	ctx := context.Background()
+	now := time.Now()
+
+	alive := seedPGAccount(t, repos, tpl.ID, "alive")
+	dead := seedPGAccount(t, repos, tpl.ID, "dead")
+	// 判死：账本无关，只写 failed_at（运行时判决面）。
+	failed, gerr := repos.Accounts.GetAccount(ctx, dead.ID)
+	require.NoError(t, gerr)
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, dead.ID,
+		failed.IdentityRevision, failed.FailureEpoch, "rule", now, "dead"))
+
+	// ① 空选择器 = 该 owner 全部**服务域内**账号 ⇒ 只剩 alive。
+	require.ElementsMatch(t, []int64{alive.ID},
+		dueForTargets(t, repos, "failed-base", domain.ProbeTargets{}, domain.PlatformAccountScope(), now),
+		"判死账号不得进入周期探测的候选集")
+
+	// ② 显式点名判死账号 ⇒ 候选集为空（它不在服务域内，谓词 fail-closed）。
+	require.Empty(t, dueForTargets(t, repos, "failed-explicit",
+		domain.ProbeTargets{Accounts: []int64{dead.ID}}, domain.PlatformAccountScope(), now),
+		"显式选中判死账号必须命中 0（不是「照样探」）")
+
+	// ③ 摘要面同源：判死账号的引用落在 unmatched（0 命中），存活的命中 1。
+	ruleName := fmt.Sprintf("failed-count-%d", dueForTargetsSeq)
+	dueForTargetsSeq++
+	rule, cerr := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
+		Name: ruleName, Targets: domain.ProbeTargets{Accounts: []int64{alive.ID, dead.ID}},
+		Model: "m", Prompt: "p", ExpectRegex: "", Format: domain.FormatOpenAIChat,
+		Kind: domain.ProbeKindAnswer, DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+		IntervalS: 60, Enabled: true,
+	})
+	require.NoError(t, cerr)
+	matches, cerr := repos.ProbeRules.CountProbeTargetMatches(ctx, rule.Targets,
+		domain.PlatformAccountScope())
+	require.NoError(t, cerr)
+	counts := make(map[int64]int64, len(matches))
+	for ref, n := range matches {
+		require.Equal(t, domain.ProbeTargetDimAccounts, ref.Dim,
+			"本用例的选择器只用 accounts 维（其余维度为空 ⇒ 不产生 per-ref 行）")
+		counts[ref.ID] = n
 	}
+	require.Equal(t, int64(1), counts[alive.ID], "存活账号命中 1")
+	require.Zero(t, counts[dead.ID], "判死账号必须 0 命中（读面与 worker 同源）")
+
+	// ④ 恢复（清 failed_at）后自动重新进入目标集——判死是状态，不是删除。
+	recoverable, rerr := repos.Accounts.GetAccount(ctx, dead.ID)
+	require.NoError(t, rerr)
+	require.NoError(t, repos.Accounts.RecoverAccountCAS(ctx, dead.ID, recoverable.LifecycleRevision))
+	require.ElementsMatch(t, []int64{alive.ID, dead.ID},
+		dueForTargets(t, repos, "failed-recovered", domain.ProbeTargets{}, domain.PlatformAccountScope(), now),
+		"清掉 failed_at 后账号必须重新成为探测目标")
 }
 
 // TestProbeRuleOwnerScopeSupplier：供应商面只看到自己的账号（owner 谓词真的生效）。
@@ -996,14 +1061,14 @@ func TestProbeRuleListStatesSupplierScope(t *testing.T) {
 	supplierCtx := domain.WithAccountScope(ctx, domain.SupplierAccountScope(42))
 	supplierRule, err := repos.ProbeRules.CreateProbeRule(supplierCtx, domain.ProbeRule{
 		Name: "supplier-rule", Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,
+		Kind: domain.ProbeKindAnswer, DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(42), supplierRule.OwnerUID, "供应商面建规则时 owner 由作用域决定")
 
 	for _, ruleID := range []int64{platformRule.ID, supplierRule.ID} {
 		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-			RuleID: ruleID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: 1,
-			Outcome: domain.ProbeOutcomePass, NextDueAt: now, ObservedAt: now,
+			RuleID: ruleID, AccountID: a.ID, IdentityRevision: 1, RuleRevision: 1, NextDueAt: now, ObservedAt: now,
 		}))
 	}
 

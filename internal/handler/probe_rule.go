@@ -92,20 +92,6 @@ func (h *AdminAPI) GetProbeRuleStates(w http.ResponseWriter, r *http.Request, pa
 	if params.AccountId != nil {
 		query.AccountID = *params.AccountId
 	}
-	if params.Outcome != nil {
-		// 契约里 outcome 是 enum [pass, fail]，而生成的 params 类型只是 string 的
-		// 别名——生成层**不校验值域**。原实现把任意值原样传下去，于是
-		// `outcome=bogus` 返回 200 + 空列表：调用方无法区分「这个结论没有格子」
-		// 与「你拼错了一个枚举值」，而后者应该是一个立刻可见的 400。
-		//
-		// 判据只认契约的两个值（domain 的 outcome 词表），不在这里重列字面量。
-		if !domain.ProbeOutcomeValid(string(*params.Outcome)) {
-			httpface.WriteErr(w, http.StatusBadRequest,
-				"invalid outcome: must be one of pass, fail")
-			return
-		}
-		query.Outcome = string(*params.Outcome)
-	}
 	if params.Limit != nil {
 		query.Limit = *params.Limit
 	}
@@ -155,7 +141,7 @@ func (h *AdminAPI) PostProbeRulesIdRun(w http.ResponseWriter, r *http.Request, i
 		out.Test = &test
 	}
 	if res.Observation != nil {
-		out.Verdict = probeRuleVerdictView(*res.Observation)
+		out.Verdict = probeRuleVerdictView(*res.Observation, res.DegradedThreshold)
 	}
 	httpface.WriteJSON(w, http.StatusOK, out)
 }
@@ -300,7 +286,6 @@ func probeRuleInputFrom(in ProbeRuleInput) service.ProbeRuleInput {
 // 七个事实列随行返回（§4.3 允许读面增选）：观测面板要能显示「这次到底看到了什么」，
 // 而不只是二值结论。probed_at 可空（0008 之前的遗留行恒 null）。
 func probeRuleStateView(state domain.ProbeRuleState) ProbeRuleState {
-	reason := state.Reason
 	ruleRevision := state.RuleRevision
 	identityRevision := state.IdentityRevision
 	return ProbeRuleState{
@@ -310,11 +295,11 @@ func probeRuleStateView(state domain.ProbeRuleState) ProbeRuleState {
 		// 只给 id 等于把查找成本转给运维。
 		RuleName:                  state.RuleName,
 		AccountName:               state.AccountName,
-		Outcome:                   ProbeRuleStateOutcome(state.Outcome),
-		Reason:                    &reason,
 		ConsecutiveFailures:       state.ConsecutiveFailures,
 		ConsecutiveAnswerFailures: state.ConsecutiveAnswerFailures,
-		Degraded:                  state.IsDegraded(),
+		// 阈值取**这一行所属规则**的列（ListProbeRuleStates 随行带回）：
+		// handler 不得内联比较，也不得退回任何包级默认值。
+		Degraded: state.IsDegraded(state.DegradedThreshold),
 		RuleRevision:              &ruleRevision,
 		IdentityRevision:          &identityRevision,
 		ObservedAt:                state.ObservedAt,
@@ -329,18 +314,22 @@ func probeRuleStateView(state domain.ProbeRuleState) ProbeRuleState {
 	}
 }
 
-// probeRuleVerdictView 把观测旁注投影成契约对象。
+// probeRuleVerdictView 把观测旁注投影成契约对象：**只搬运事实 + 派生值**。
 //
-// 旁注与巡检写入的判定是**同一个** domain.Observe 输出（§5.2）：degraded 同样由
-// domain 的派生判据给出（Observation.IsDegraded 转发 ProbeRuleState.IsDegraded），
-// 阈值与比较表达式不在这一层复制。
-func probeRuleVerdictView(obs domain.Observation) *ProbeRuleVerdict {
-	reason := obs.Reason
+// 旁注与巡检写入的判定是**同一个** domain.Observe 输出（§5.2）：`degraded` 由 domain
+// 的派生判据给出（`Observation.IsDegraded` 转发 `ProbeRuleState.IsDegraded`），阈值与
+// 比较表达式不在这一层复制。旁注没有落库行，所以阈值只能来自**规则**
+// （service 随回执给出的 `res.DegradedThreshold`）。
+func probeRuleVerdictView(obs domain.Observation, degradedThreshold int) *ProbeRuleVerdict {
 	return &ProbeRuleVerdict{
-		Outcome:                   ProbeRuleVerdictOutcome(obs.Outcome),
-		Reason:                    &reason,
+		AvailabilityStatus:        probeConditionStatusView(obs.AvailabilityStatus),
+		AssertionStatus:           probeConditionStatusView(obs.AssertionStatus),
+		LatencyMs:                 obs.LatencyMS,
+		StatusCode:                obs.StatusCode,
+		ErrorClass:                obs.ErrorClass,
+		PreviewTruncated:          obs.PreviewTruncated,
 		ConsecutiveFailures:       obs.ConsecutiveFailures,
 		ConsecutiveAnswerFailures: obs.ConsecutiveAnswerFailures,
-		Degraded:                  obs.IsDegraded(),
+		Degraded:                  obs.IsDegraded(degradedThreshold),
 	}
 }

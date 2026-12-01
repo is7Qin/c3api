@@ -107,11 +107,19 @@ type ProbeRuleStateRepo struct {
 //     「别推进」，防不了「该探测却没探测」。
 //  3. COALESCE(st.next_due_at,'-infinity')：无状态行天然 due，且 ORDER BY 时排最前
 //     ——新账号不被已经到期的老账号挤出 LIMIT 之外。
+//
+// 占位符：`%s` 是基座谓词（`probeBaseAccountPredicate("a")`，含前导 AND），第二个
+// `%s` 是选择器谓词（含 owner），`$%d` 依次是 now / limit 的参数序号。基座谓词必须在
+// **模板里**渲染而不是各自拼一份：`failed_at IS NULL` 一旦漏在某条查询上，判死账号就会
+// 只被读到一半（列表说 0 个账号、worker 照探）。
+//
+// 「有没有有效状态行」的判据是 `state_identity_revision` 非空：LEFT JOIN 的 ON 里
+// 已经要求 `st.identity_revision = a.identity_revision`，所以命中时它必非空。0007 时代
+// 用的是 `st.outcome`，但那一列已经随 0011 的 contract 删除。
 const dueAndMissingSelect = `SELECT a.id                  AS account_id,
        a.identity_revision  AS identity_revision,
        a.name               AS account_name,
-       st.outcome           AS outcome,
-       st.reason            AS reason,
+       st.identity_revision AS state_identity_revision,
        st.consecutive_failures          AS consecutive_failures,
        st.consecutive_answer_failures   AS consecutive_answer_failures,
        NULLIF(COALESCE(st.next_due_at, '-infinity'::timestamptz), '-infinity'::timestamptz) AS next_due_at,
@@ -122,8 +130,8 @@ LEFT JOIN public.probe_rule_state st
       AND st.rule_id    = $1
       AND st.rule_revision     = $2
       AND st.identity_revision = a.identity_revision
-WHERE a.enabled
-  AND a.deleted_at IS NULL
+WHERE true
+  %s
   %s
   AND COALESCE(st.next_due_at, '-infinity'::timestamptz) <= $%d
 ORDER BY COALESCE(st.next_due_at, '-infinity'::timestamptz) ASC,
@@ -140,10 +148,9 @@ type DueRow struct {
 	// 状态表）。AdvanceDueBulk 用它做逐行 fencing。
 	IdentityRevision int64
 	AccountName      string
-	// Outcome 空串 = 该账号在这条规则下**没有有效状态行**（首次探测，或 revision
-	// 已变导致旧行被 LEFT JOIN 挡掉）。
-	Outcome                   string
-	Reason                    string
+	// hasState 是「LEFT JOIN 命中有效状态行」的判据（= state_identity_revision 非空）。
+	// 首次探测或 revision 已变时它是 false（旧行被 LEFT JOIN 挡掉）。
+	hasState                  bool
 	ConsecutiveFailures       int
 	ConsecutiveAnswerFailures int
 	// NextDueAt 无状态行时为零值：SQL 侧用 NULLIF 把 COALESCE 出来的
@@ -153,26 +160,24 @@ type DueRow struct {
 	RuleRevision int64
 }
 
-// HasState 报告这一行是否带着一条**有效**的状态结论。
+// HasState 报告这一行是否带着一条**有效**的状态行。
 //
-// 判据是 Outcome 非空（LEFT JOIN 未命中 ⇒ NULL ⇒ 空串）。不用 NextDueAt 判：
-// 那是 '-infinity'，靠时间值猜「有没有状态」是一个模糊判据。
-func (r DueRow) HasState() bool { return r.Outcome != "" }
+// 判据是 `state_identity_revision` 非空（LEFT JOIN 未命中 ⇒ NULL）。不用 NextDueAt
+// 判：那是 '-infinity'，靠时间值猜「有没有状态」是一个模糊判据。
+func (r DueRow) HasState() bool { return r.hasState }
 
-// PrevState 把上次结论投影成 domain.ProbeRuleState（喂给 domain.Observe）。
+// PrevState 把上次计数投影成 domain.ProbeRuleState（喂给 domain.Observe）。
 //
-// 无状态行时返回零值 ⇒ observe 按「首次探测」处理（两个计数从 0 起）。
+// **只填 Observe 真正消费的两个计数**：`IdentityRevision`/`RuleRevision` 由 worker
+// 直接写进**新**状态行（它们描述的是「本次写入的 fencing 代际」，不是上次的），
+// `NextDueAt`/`ObservedAt`/`ProbedAt` 属调度面与写入面。无状态行时返回零值 ⇒ observe
+// 按「首次探测」处理（两个计数从 0 起）。
 func (r DueRow) PrevState(ruleID int64) domain.ProbeRuleState {
 	return domain.ProbeRuleState{
 		RuleID:                    ruleID,
 		AccountID:                 r.AccountID,
-		IdentityRevision:          r.IdentityRevision,
-		RuleRevision:              r.RuleRevision,
-		Outcome:                   r.Outcome,
-		Reason:                    r.Reason,
 		ConsecutiveFailures:       r.ConsecutiveFailures,
 		ConsecutiveAnswerFailures: r.ConsecutiveAnswerFailures,
-		NextDueAt:                 r.NextDueAt,
 	}
 }
 
@@ -202,7 +207,7 @@ func (r *ProbeRuleStateRepo) DueAndMissing(
 	out := make([]DueRow, 0, 32)
 	for rows.Next() {
 		var row DueRow
-		// LEFT JOIN 未命中时**所有**状态列都是 NULL（不只是 outcome/reason）：
+		// LEFT JOIN 未命中时**所有**状态列都是 NULL：
 		// 计数列与 next_due_at 也必须按可空接收再归一成零值，否则首次探测会在这里
 		// scan 失败——而「首次探测」正是 B1 要保证能跑的那条路径（这条在实现第二轮
 		// 被真库测试当场抓住）。
@@ -210,19 +215,18 @@ func (r *ProbeRuleStateRepo) DueAndMissing(
 		// 用 database/sql 的 Null* 而不是指针：entsql.Rows 的行扫描面只认
 		// driver.Valuer/sql.Scanner（仓库既有代码同一个取向，见 ext_codex_repo.go
 		// 的 sql.NullTime）。
-		var outcome, reason sql.NullString
+		var stateIdentity sql.NullInt64
 		var failures, answerFailures sql.NullInt32
 		var nextDue sql.NullTime
 		if err := rows.Scan(
 			&row.AccountID, &row.IdentityRevision, &row.AccountName,
-			&outcome, &reason,
+			&stateIdentity,
 			&failures, &answerFailures,
 			&nextDue, &row.RuleRevision,
 		); err != nil {
 			return nil, err
 		}
-		row.Outcome = outcome.String
-		row.Reason = reason.String
+		row.hasState = stateIdentity.Valid
 		row.ConsecutiveFailures = int(failures.Int32)
 		row.ConsecutiveAnswerFailures = int(answerFailures.Int32)
 		if nextDue.Valid {
@@ -263,7 +267,7 @@ func dueAndMissingQuery(
 	nowArg := len(args) + 1
 	limitArg := len(args) + 2
 	args = append(args, now, limit)
-	return fmt.Sprintf(dueAndMissingSelect, predicate, nowArg, limitArg), args
+	return fmt.Sprintf(dueAndMissingSelect, probeBaseAccountPredicate("a"), predicate, nowArg, limitArg), args
 }
 
 // advanceDueBulkSQL 是「跳过推进」的批量 UPDATE：只推进 next_due_at / observed_at，
@@ -371,26 +375,25 @@ func (r *ProbeRuleStateRepo) advanceDueChunk(ctx context.Context, rows []Advance
 // 单行 UPSERT：主键 (rule_id, account_id)。identity_revision/rule_revision 每次都
 // 写**当前值**——这既是写入，也是 fencing 的刷新（旧 revision 的行被本次覆盖）。
 //
-// 它是 probe_rule_state 的**唯一写点**：`outcome`/`reason` 这对兼容镜像列（§4.3）
-// 只在这里出现（A24 的源码门钉住），`AdvanceDueBulk` 一律不碰判定列。九个事实列
-// （availability/assertion/latency/status_code/error_class/preview_truncated/
-// probed_at + 两计数）也全由本语句写。
+// 它是 probe_rule_state 的**唯一写点**：七个事实列（availability/assertion/latency/
+// status_code/error_class/preview_truncated/probed_at）+ 两个计数全由本语句写，
+// `AdvanceDueBulk` 一律不碰它们（它只推进 next_due_at/observed_at）。源码门
+// `TestProbeStateSingleWriteSite` 钉住「唯一写点」，A13 的另一半钉住「不再写
+// outcome/reason 这对已删除的镜像列」（0011 之后它们连列都不存在）。
 //
 // probed_at 用 COALESCE 保护：它是「真观测时刻」，只有本函数会写；万一带了 nil
 // （调用方 bug 或跳过路径误调），不得把**已经存在的**真观测时刻抹掉——那会让一条
 // 探过的状态格退回「从未探过」，账号条件投影随即把它当成不存在。
 func (r *ProbeRuleStateRepo) SaveState(ctx context.Context, state domain.ProbeRuleState) error {
 	const query = `INSERT INTO public.probe_rule_state
-	(rule_id, account_id, identity_revision, rule_revision, outcome, reason,
+	(rule_id, account_id, identity_revision, rule_revision,
 	 consecutive_failures, consecutive_answer_failures, next_due_at, observed_at,
 	 availability_status, assertion_status, latency_ms, status_code, error_class,
 	 preview_truncated, probed_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 ON CONFLICT (rule_id, account_id) DO UPDATE SET
 	identity_revision = EXCLUDED.identity_revision,
 	rule_revision = EXCLUDED.rule_revision,
-	outcome = EXCLUDED.outcome,
-	reason = EXCLUDED.reason,
 	consecutive_failures = EXCLUDED.consecutive_failures,
 	consecutive_answer_failures = EXCLUDED.consecutive_answer_failures,
 	next_due_at = EXCLUDED.next_due_at,
@@ -404,7 +407,6 @@ ON CONFLICT (rule_id, account_id) DO UPDATE SET
 	probed_at = COALESCE(EXCLUDED.probed_at, public.probe_rule_state.probed_at)`
 	_, err := r.execAffected(ctx, query, []any{
 		state.RuleID, state.AccountID, state.IdentityRevision, state.RuleRevision,
-		state.Outcome, state.Reason,
 		state.ConsecutiveFailures, state.ConsecutiveAnswerFailures,
 		state.NextDueAt, state.ObservedAt,
 		orUnknownStatus(state.AvailabilityStatus), orUnknownStatus(state.AssertionStatus),
@@ -431,9 +433,11 @@ type ProbeRuleStateQuery struct {
 	RuleID int64
 	// AccountID >0 只看该账号；0 = 全部账号。
 	AccountID int64
-	// Outcome 非空只取该结论（pass/fail）。
-	Outcome string
-	// DegradedOnly 只取降智格（outcome=fail 且 answer_failures >= 阈值）。
+	// DegradedOnly 只取降智格：**该行所属规则的阈值**（spec §4.2 的 SQL 唯一实现）。
+	//
+	// 谓词是 `r.degraded_threshold > 0 AND s.consecutive_answer_failures >=
+	// r.degraded_threshold`。前置项 `> 0` 就是 `kind = 'answer'`（0010 的双向 CHECK
+	// 让非答规则的阈值恒为 0）——没有它，任何非答规则都会因为 `0 >= 0` 永久降智。
 	DegradedOnly bool
 	Limit        int
 	Offset       int
@@ -482,13 +486,14 @@ JOIN public.probe_rules r ON r.id = s.rule_id` + where
 	// 把查找成本转给用户。LEFT JOIN accounts 而不是 INNER：账号被硬删时状态行
 	// 会级联消失（FK ON DELETE CASCADE），但软删的账号仍在 accounts 里，
 	// 保持能显示名字而非整行消失。
-	// 读面**增选**七个事实列（§4.3 允许增选；outcome/reason 的取值规则不变）：
-	// 观测面板要能显示「这次到底看到了什么」，而不是只有二值结论。
+	// 读面**增选**七个事实列 + 该行规则的阈值：观测面板要能显示「这次到底看到了
+	// 什么」，`degraded` 则由 `state.IsDegraded(state.DegradedThreshold)` 现算
+	// （服务端派生、从不落库）。
 	query := `SELECT s.rule_id, s.account_id, s.identity_revision, s.rule_revision,
-	s.outcome, s.reason, s.consecutive_failures, s.consecutive_answer_failures,
+	s.consecutive_failures, s.consecutive_answer_failures,
 	s.next_due_at, s.observed_at, r.name, COALESCE(a.name, ''),
 	s.availability_status, s.assertion_status, s.latency_ms, s.status_code,
-	s.error_class, s.preview_truncated, s.probed_at
+	s.error_class, s.preview_truncated, s.probed_at, r.degraded_threshold
 FROM public.probe_rule_state s
 JOIN public.probe_rules r ON r.id = s.rule_id
 LEFT JOIN public.accounts a ON a.id = s.account_id` + where + `
@@ -506,13 +511,18 @@ LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs
 		// probed_at 可空（遗留行没有真观测时刻）⇒ 必须按 sql.NullTime 收，
 		// 否则一行遗留数据会让整个列表 scan 失败（0008 之前写下的状态格全是 NULL）。
 		var probedAt sql.NullTime
+		// r.degraded_threshold 随行带回：`degraded` 是**该行规则的阈值**派生出来的，
+		// 所以阈值必须和行一起读出来（否则 handler 只能退回包级默认值——那正是本规格
+		// 要消灭的全局口径）。
+		var threshold int
 		if err := rows.Scan(&s.RuleID, &s.AccountID, &s.IdentityRevision, &s.RuleRevision,
-			&s.Outcome, &s.Reason, &s.ConsecutiveFailures, &s.ConsecutiveAnswerFailures,
+			&s.ConsecutiveFailures, &s.ConsecutiveAnswerFailures,
 			&s.NextDueAt, &s.ObservedAt, &s.RuleName, &s.AccountName,
 			&s.AvailabilityStatus, &s.AssertionStatus, &s.LatencyMS, &s.StatusCode,
-			&s.ErrorClass, &s.PreviewTruncated, &probedAt); err != nil {
+			&s.ErrorClass, &s.PreviewTruncated, &probedAt, &threshold); err != nil {
 			return nil, 0, err
 		}
+		s.DegradedThreshold = threshold
 		if probedAt.Valid {
 			at := probedAt.Time
 			s.ProbedAt = &at
@@ -545,12 +555,11 @@ func probeRuleStateWhere(q ProbeRuleStateQuery, scope domain.AccountScope) (stri
 	if q.AccountID > 0 {
 		add("s.account_id = $%d", q.AccountID)
 	}
-	if q.Outcome != "" {
-		add("s.outcome = $%d", q.Outcome)
-	}
 	if q.DegradedOnly {
-		clauses = append(clauses, fmt.Sprintf("s.outcome = 'fail' AND s.consecutive_answer_failures >= %d",
-			domain.ProbeDegradedThreshold()))
+		// 阈值的唯一来源是**这一行所属规则**的列（`r.degraded_threshold`）：SQL 里既
+		// 不写死字面量，也不接受 Go 传入的全局值。`> 0` 前置项等价于 `kind='answer'`
+		// （0010 的双向 CHECK），与 `domain.ProbeRuleState.IsDegraded` 同形。
+		clauses = append(clauses, `r.degraded_threshold > 0 AND s.consecutive_answer_failures >= r.degraded_threshold`)
 	}
 	if len(clauses) == 0 {
 		return "", args

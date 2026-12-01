@@ -55,15 +55,18 @@ type ProbeRuleInput struct {
 	Kind string
 	// LatencyBudgetMS 只在 kind=latency 时为正（≥1）；其它 kind 必须为 0。
 	LatencyBudgetMS int
+	// DegradedThreshold 是降智阈值：kind=answer 时 1..100（0/缺省 = 3）；其它 kind
+	// 必须为 0（0 表示「不适用」而不是「每次探测都降智」）。
+	DegradedThreshold int
 	IntervalS       int
 	Enabled         bool
 }
 
 // ProbeRuleStateQuery 是状态格列表的过滤条件。
 type ProbeRuleStateQuery struct {
-	RuleID       int64
-	AccountID    int64
-	Outcome      string
+	RuleID    int64
+	AccountID int64
+	// DegradedOnly 只取降智格（判据在数据层，按**该行规则的阈值**现算）。
 	DegradedOnly bool
 	Limit        int
 	Offset       int
@@ -84,6 +87,10 @@ type ProbeRuleRunResult struct {
 	// Observation 是观测旁注（**不落库**）：与巡检同一个 domain.Observe 输出，
 	// 因此「按测试按钮看到的判定」与「巡检会写下的判定」不可能分叉。
 	Observation *domain.Observation
+	// DegradedThreshold 是本次判定用的阈值（**来自规则本身**）：旁注没有落库行，
+	// `Observation` 也不携带阈值，因此调用方要算 `degraded` 只能从这里取。
+	// 0 = 非 answer 规则（该情形下 `degraded` 恒 false）。
+	DegradedThreshold int
 	// AccountID 是本次实际探测的账号（0 = 没有可探测账号）。
 	AccountID int64
 }
@@ -249,7 +256,6 @@ func (s *Service) ListProbeRuleStates(ctx context.Context, q ProbeRuleStateQuery
 	return s.store.ListProbeRuleStates(ctx, repository.ProbeRuleStateQuery{
 		RuleID:       q.RuleID,
 		AccountID:    q.AccountID,
-		Outcome:      q.Outcome,
 		DegradedOnly: q.DegradedOnly,
 		Limit:        q.Limit,
 		Offset:       q.Offset,
@@ -329,11 +335,12 @@ func (s *Service) RunProbeRuleOnce(ctx context.Context, id int64, in ProbeRuleRu
 		IdentityRevision: 1, RuleRevision: rule.Revision,
 	})
 	return ProbeRuleRunResult{
-		Test:        res,
-		TestRaw:     raw,
-		Echo:        echo,
-		Observation: &obs,
-		AccountID:   accountID,
+		Test:              res,
+		TestRaw:           raw,
+		Echo:              echo,
+		Observation:       &obs,
+		DegradedThreshold: rule.DegradedThreshold,
+		AccountID:         accountID,
 	}, nil
 }
 
@@ -492,10 +499,11 @@ func validateProbeRuleInput(in ProbeRuleInput) (domain.ProbeRule, error) {
 		Prompt:          strings.TrimSpace(in.Prompt),
 		ExpectRegex:     in.ExpectRegex,
 		Format:          in.Format,
-		Kind:            in.Kind,
-		LatencyBudgetMS: in.LatencyBudgetMS,
-		IntervalS:       in.IntervalS,
-		Enabled:         in.Enabled,
+		Kind:              in.Kind,
+		LatencyBudgetMS:   in.LatencyBudgetMS,
+		DegradedThreshold: in.DegradedThreshold,
+		IntervalS:         in.IntervalS,
+		Enabled:           in.Enabled,
 	}
 	if rule.IntervalS == 0 {
 		rule.IntervalS = defaultProbeRuleIntervalS
@@ -505,6 +513,11 @@ func validateProbeRuleInput(in ProbeRuleInput) (domain.ProbeRule, error) {
 	}
 	if rule.Kind == "" {
 		rule.Kind = domain.ProbeKindAnswer
+	}
+	// 阈值缺省只在**答**规则上生效：其它 kind 的 0 是「不适用」，不能被缺省值改成 3
+	// （那会直接撞 0010 的双向 CHECK，把一次合法请求变成 500）。
+	if rule.Kind == domain.ProbeKindAnswer && rule.DegradedThreshold == 0 {
+		rule.DegradedThreshold = domain.ProbeDefaultDegradedThreshold
 	}
 	if err := validateProbeRuleTargets(rule.Targets); err != nil {
 		return domain.ProbeRule{}, err
@@ -559,7 +572,11 @@ func validateProbeRuleTargets(targets domain.ProbeTargets) error {
 //     留着正则是用户对语义的误解，静默忽略比 400 更糟）；
 //   - kind = latency ⇒ budget ≥ 1；kind != latency ⇒ budget 必须为 0（与迁移的
 //     `(kind='latency') = (latency_budget_ms > 0)` 双向等价——不拦的话它就撞
-//     23514 变成 500）。
+//     23514 变成 500）；
+//   - kind = answer ⇒ degraded_threshold 在 1..ProbeMaxDegradedThreshold；其它 kind ⇒
+//     必须为 0（与 0010 的双向 CHECK 同值。**注意**：0010 的列 DEFAULT 是 3，所以非答
+//     规则不能依赖列默认——写面必须显式传 0，repository 的 INSERT/UPDATE 因此总是绑定
+//     这一列）。
 func validateProbeRuleFields(rule domain.ProbeRule) error {
 	if rule.Name == "" {
 		return fmt.Errorf("%w: probe rule name is empty", ErrInvalidInput)
@@ -607,6 +624,20 @@ func validateProbeRuleFields(rule domain.ProbeRule) error {
 	default:
 		if rule.LatencyBudgetMS != 0 {
 			return fmt.Errorf("%w: probe rule latency_budget_ms must be 0 unless kind is latency", ErrInvalidInput)
+		}
+	}
+	// 降智阈值与 kind 双向等价（与迁移 0010 的 CHECK 同值）：answer ⇒ 1..100；
+	// 其它 kind ⇒ 必须 0。不拦的话它会撞 23514 变成 500（DB 的 CHECK 是兜底，不是
+	// 第二份定义——400 的判据在这里）。
+	switch kind {
+	case domain.ProbeKindAnswer:
+		if rule.DegradedThreshold < 1 || rule.DegradedThreshold > domain.ProbeMaxDegradedThreshold {
+			return fmt.Errorf("%w: probe rule degraded_threshold must be within 1..%d for kind answer",
+				ErrInvalidInput, domain.ProbeMaxDegradedThreshold)
+		}
+	default:
+		if rule.DegradedThreshold != 0 {
+			return fmt.Errorf("%w: probe rule degraded_threshold must be 0 unless kind is answer", ErrInvalidInput)
 		}
 	}
 	// 坏正则在写入时拒绝——否则它会在每次探测时编译失败并静默落 fail。
