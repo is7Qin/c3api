@@ -12,6 +12,9 @@ package service
 //	A6 `TestProbeLabelsAnswerCounterNeedsAnswerKind` ②③ 的 (c) 面 bearer：删掉
 //	                                                `jsonb_typeof(l.spec->'when')='object'`
 //	                                                或 `f.kind='answer'` 前置项 ⇒ 红
+//	I-1 `TestProbeRuleLabelsUnreadable`             行为面：库内 labels 脏 ⇒ `RunProbeRuleOnce`
+//	                                                400（文案含 `labels unreadable`）；删掉
+//	                                                `probeRuleLabels` 守卫 ⇒ 红
 //
 // 为什么 A6 的另一半在 repository：`(a)`（states 过滤谓词）与 `(c)`（conditions 的
 // LATERAL）是**两段 SQL**，各自的 bearer 必须在自己的面上真库跑。删掉 (a) 的 type/kind
@@ -20,6 +23,10 @@ package service
 
 import (
 	"context"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -284,4 +291,109 @@ func TestProbeLabelsAnswerCounterNeedsAnswerKind(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestProbeRuleLabelsUnreadable 是 **I-1 的行为面**（B 裁 I-1 / spec §4.2、§5 的三面
+// 处置）：库内 `labels` 解析失败 ⇒ `RunProbeRuleOnce` 必须 400（`ErrInvalidInput` +
+// 文案含 `labels unreadable`），**绝不**把它当成「这条规则没声明 label」照常跑。
+//
+// 为什么这条必须是真库：脏值只可能来自绕过写面的路径（手改 SQL / 旧版本写入），而
+// `LabelsErr` / `LabelsCorrupt` 是**仓储解析**的产物——替身里注入一个 error 只能证明
+// 守卫读了那个字段，证明不了「库内 jsonb 真的解析失败时那个字段真的被置位」。
+//
+// 判别力：删掉 `RunProbeRuleOnce` 里的 `probeRuleLabels` 守卫 ⇒ 这条用例红（脏规则会
+// 照常进入选路与探测；本夹具没装 prober，于是拿到的是装配错误而不是 400）。两条
+// 子断言（缺省选号 / 显式指定账号）分别钉住守卫在**选路之前**，没有第二条绕过路径。
+func TestProbeRuleLabelsUnreadable(t *testing.T) {
+	svc, repos := newCodexImportPG(t)
+	ctx := context.Background()
+	tplID := seedProbeConditionsTemplate(t, repos)
+	owner := seedSupplierUserSvc(t, repos, "labels-unreadable-owner@example.com")
+	ownerCtx := scopeCtxSvc(owner.ID)
+	acc := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "labels-unreadable")
+	pool := probeRulePool(t)
+
+	view, err := svc.CreateProbeRule(ownerCtx, probeConditionsInput(acc.ID))
+	require.NoError(t, err)
+	ruleID := view.Rule.ID
+	require.False(t, view.Rule.LabelsCorrupt, "前提：刚写进去的声明必须可读")
+
+	// 绕过写面制造脏值：顶层仍是 object（0012 的 shape CHECK 放行），`when` 里是**未知
+	// 事实键**——词表只在 `domain.ParseLabels` 里，所以这个值在库里真的可达。
+	_, err = pool.Exec(ctx,
+		`UPDATE public.probe_rules SET labels = $2::jsonb WHERE id = $1`,
+		ruleID, `{"probe.quality":{"value":"degraded","when":{"unknown_fact":1}}}`)
+	require.NoError(t, err, "前提：顶层是 object ⇒ shape CHECK 放行（脏值可达）")
+
+	// 前提②：仓储必须真的把这一行标成脏——否则下面的 400 可能来自别的原因（例如
+	// 「规则不存在」），那条断言就退化成绿。
+	row, err := repos.GetProbeRule(ownerCtx, ruleID)
+	require.NoError(t, err)
+	require.True(t, row.Rule.LabelsCorrupt, "库内 labels 解析失败 ⇒ 行必须被标 corrupt")
+	require.NotNil(t, row.LabelsErr, "LabelsErr 必须随行携带（行为面守卫的输入）")
+	require.Empty(t, row.Rule.Labels, "解析失败不得猜任何 label")
+
+	for _, tc := range []struct {
+		name string
+		in   ProbeRuleRunInput
+	}{
+		{name: "缺省（该先拒跑，而不是去选号）"},
+		{name: "显式指定账号（不得从成员校验绕过去）", in: ProbeRuleRunInput{AccountID: acc.ID}},
+	} {
+		_, err := svc.RunProbeRuleOnce(ownerCtx, ruleID, tc.in)
+		require.Error(t, err, "脏 labels 不得照常跑：%s", tc.name)
+		require.ErrorIs(t, err, ErrInvalidInput, "%s：必须是行为面 400 面（不是 500/装配错误）", tc.name)
+		require.Contains(t, err.Error(), "labels unreadable", "%s：文案必须点出该修哪个字段", tc.name)
+		require.Contains(t, err.Error(), "PUT to repair", "%s：与 targets 同一修复路径", tc.name)
+	}
+}
+
+// TestProbeLabelsRetiredI18nKeysAbsent 是 **A14 的前端残留门**（M-1 / A 裁 Minor-1）：
+// spec §4.5 把规则级阈值整套退役时点名要删的 i18n 键（`degradedThreshold` /
+// `degradedThresholdHint` / `degradedThresholdInvalid`）**必须真的从两份 locale 里消失**。
+//
+// 为什么需要这道门：`i18next.config.ts` 是 `removeUnusedKeys: false`，`pnpm check:i18n`
+// 永远不会报「这条键已经没人引用」，于是残留键能带着 doc-rot 的值（描述一个已删掉的列）
+// 永久留在 zh/en 里——两轮评审都只能靠人眼发现。判据取**词根**而不是三个全名：三个键
+// 共享前缀，新增 `degradedThresholdXxx` 属于同一类回归。
+//
+// `web/src` 的扫描**排除 `*.test.ts`**：钉住「该键已删」的 tripwire
+// （`web/src/lib/probe-rule-grid.test.ts`）必须写出键名才能断言它不在页面里，这与
+// spec §8.3 A17 的 `--exclude='*_test.go'` 是同一先例（「断言缺席本身要写名字」）。
+// `web/src/locales` 不受此豁免：那是键的家，任何残留都是回归。
+func TestProbeLabelsRetiredI18nKeysAbsent(t *testing.T) {
+	// 相对本包目录（`go test` 的 cwd 恒为包目录）：读不到即 fail，不 skip——
+	// 「找不到比较对象就跳过」等于门禁不存在。
+	hits := func(root, token string, skipTests bool) []string {
+		t.Helper()
+		require.DirExists(t, root, "门禁的前端目录必须存在（读不到就静默变绿等于没门禁）")
+		var out []string
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || (skipTests && strings.HasSuffix(path, ".test.ts")) {
+				return nil
+			}
+			body, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return rerr
+			}
+			if strings.Contains(string(body), token) {
+				out = append(out, path)
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		return out
+	}
+
+	// 反空转：同一遍扫描必须看见**仍在**的键（否则下面两条空集只是「没读到文件」）。
+	require.Len(t, hits("../../web/src/locales", "latencyBudget", false), 2,
+		"反空转：zh/en 两份 locale 都必须被扫到")
+
+	require.Empty(t, hits("../../web/src/locales", "degradedThreshold", false),
+		"退役键不得留在 locale 里（spec §4.5；`removeUnusedKeys: false` 不会替我们报）")
+	require.Empty(t, hits("../../web/src", "degradedThreshold", true),
+		"web/src 的非测试源码里不得再出现退役键（页面/表单/纯函数都已改走 labels 编辑器）")
 }

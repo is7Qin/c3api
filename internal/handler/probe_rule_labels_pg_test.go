@@ -199,3 +199,41 @@ func domainRuleForLabels(id int64, name string) domain.ProbeRule {
 		IntervalS: 60, Enabled: true, Revision: 1,
 	}
 }
+
+// TestProbeRuleRunRejectsLabelsUnreadable 是 **I-1 的 HTTP 面**：库内 `labels` 解析失败
+// ⇒ `POST /probe-rules/{id}/run` 必须 400 且文案含 `labels unreadable`（与 `targets`
+// 同一处置）。这条是「三处权威文本都说 400、代码真得有 400」的唯一端到端证据：
+//
+//   - `internal/handler/AGENTS.md` 的「行为面（保存/测试）400」；
+//   - `openapi/openapi.yaml` 的 `labels_corrupt` 描述（⇒ `api.gen.go` 的同段注释）；
+//   - `CHANGELOG.md` 的 `refuses to run (400)`。
+//
+// 判别力：删掉 service 的 `probeRuleLabels` 守卫 ⇒ 这条红（脏规则照常进入选路；本夹具
+// 的模板下没有账号 ⇒ 回 200 `skipped=true`，而不是 400）。脏值由**直接 UPDATE** 制造：
+// 顶层 object 能过 0012 的 shape CHECK，只有 `domain.ParseLabels` 认识词表。
+func TestProbeRuleRunRejectsLabelsUnreadable(t *testing.T) {
+	repos, pool := probePGBase(t)
+	ctx := domain.WithAccountScope(context.Background(), domain.PlatformAccountScope())
+	api := New(probePGService(t, repos, &probeStub{}))
+
+	rule, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
+		Name: "labels-unreadable-run", Model: "m1", Prompt: "answer 21",
+		Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
+		Labels: qualityLabelDecl(3), IntervalS: 60, Enabled: true,
+	})
+	require.NoError(t, err)
+	require.False(t, rule.LabelsCorrupt, "前提：刚写进去的声明必须可读")
+
+	_, err = pool.Exec(ctx,
+		`UPDATE public.probe_rules SET labels = $2::jsonb WHERE id = $1`,
+		rule.ID, `{"probe.quality":{"value":"degraded","when":{"unknown_fact":1}}}`)
+	require.NoError(t, err, "前提：顶层是 object ⇒ shape CHECK 放行（脏值可达）")
+
+	rec := httptest.NewRecorder()
+	api.PostProbeRulesIdRun(rec,
+		httptest.NewRequest(http.MethodPost, "/api/admin/probe-rules/x/run", http.NoBody), rule.ID)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "labels unreadable",
+		"400 文案必须点出该修哪个字段（前端据此区分「没声明」与「读不懂」）")
+	require.Contains(t, rec.Body.String(), "PUT to repair", "修复路径与 targets 同一句")
+}

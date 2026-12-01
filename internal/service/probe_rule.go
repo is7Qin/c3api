@@ -174,6 +174,17 @@ func errProbeRuleTargetsUnreadable() error {
 	return fmt.Errorf("%w: rule targets unreadable; PUT to repair", ErrInvalidInput)
 }
 
+// errProbeRuleLabelsUnreadable 是行为面对脏 labels 的固定错误（400）。
+//
+// 与 targets 同一处置、同一个理由（spec probe-labels-picker §5 的三面处置）：
+// `{}` 是「这条规则不打任何 label」的**合法值**，所以把解析失败折成空声明会让
+// 「声明了 0 条」与「声明读不懂」在测试回执里同形——前端据此无法区分「规则本来
+// 就没有 label」和「库里的声明坏了」。文案形态（含 `PUT to repair`）与 targets 一致：
+// PUT 是全量替换，用户不需要先读懂那个坏值。
+func errProbeRuleLabelsUnreadable() error {
+	return fmt.Errorf("%w: rule labels unreadable; PUT to repair", ErrInvalidInput)
+}
+
 // ListProbeRules 列出作用域内全部规则（含已停用）。
 //
 // 每条都带 target_summary：unmatched 的判据与巡检完全同源（CountProbeTargetMatches
@@ -281,6 +292,9 @@ func (s *Service) ListProbeRuleStates(ctx context.Context, q ProbeRuleStateQuery
 // 脏 targets ⇒ 400（fail-closed，§5.1）：这是行为面唯一说得通的方向——空选择器
 // 的语义是「全部账号」，把它当成空选择器求解会把一条「不知道探谁」的规则放大成
 // 「探所有人」，而那正是 U2 要消灭的 fail-open。
+//
+// 脏 labels ⇒ 同样是 400（§4.2/§5 的三面处置）：`{}` 是「不打任何 label」的合法
+// 声明，解析失败若被折成空声明，测试回执的 `labels` 就会把「读不懂」显示成「没声明」。
 func (s *Service) RunProbeRuleOnce(ctx context.Context, id int64, in ProbeRuleRunInput) (ProbeRuleRunResult, error) {
 	row, err := s.store.GetProbeRule(ctx, id)
 	if err != nil {
@@ -289,6 +303,10 @@ func (s *Service) RunProbeRuleOnce(ctx context.Context, id int64, in ProbeRuleRu
 	rule := row.Rule
 	if row.TargetsErr != nil || rule.TargetsCorrupt {
 		return ProbeRuleRunResult{}, errProbeRuleTargetsUnreadable()
+	}
+	labels, err := probeRuleLabels(row)
+	if err != nil {
+		return ProbeRuleRunResult{}, err
 	}
 
 	// 覆盖字段（「改之前先试」）：不落库，只用于本次。
@@ -351,7 +369,7 @@ func (s *Service) RunProbeRuleOnce(ctx context.Context, id int64, in ProbeRuleRu
 		TestRaw:     raw,
 		Echo:        echo,
 		Observation: &obs,
-		Labels:      rule.Labels.Match(verdictState),
+		Labels:      labels.Match(verdictState),
 		AccountID:   accountID,
 	}, nil
 }
@@ -452,6 +470,21 @@ func probeRuleTargets(rule domain.ProbeRule) (domain.ProbeTargets, error) {
 		return domain.ProbeTargets{}, errProbeRuleTargetsUnreadable()
 	}
 	return rule.Targets, nil
+}
+
+// probeRuleLabels 是**行为面**读取规则 label 声明的唯一入口：脏值 fail-closed。
+//
+// 与 `probeRuleTargets` 同形（同一条不变量只写一份），差别只在脏值信号挂在行上：
+// 仓储解析 `labels` 失败时**同时**置 `row.Rule.LabelsCorrupt` 与 `row.LabelsErr`
+// （worker 靠后者跳过并计数），这里把两者收口成一次判定，调用点不再各判一半。
+//
+// 返回的声明只用于**求值**（`Match`）：展示面仍走 `{}` + `labels_corrupt`，两条面
+// 处置不同是 spec §5 的三面分工，不是分叉。
+func probeRuleLabels(row repository.ProbeRuleRow) (domain.ProbeLabels, error) {
+	if row.LabelsErr != nil || row.Rule.LabelsCorrupt {
+		return nil, errProbeRuleLabelsUnreadable()
+	}
+	return row.Rule.Labels, nil
 }
 
 // probeRuleCounters 让巡检 worker 与本 Service 共用**同一份**八计数。

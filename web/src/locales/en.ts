@@ -113,10 +113,7 @@ export default {
       "kindHint": "Answer = the expected regex must match the reply; reachability = upstream can serve this account as an endpoint; latency = success within the budget.",
       "latencyBudget": "Latency budget (ms)",
       "latencyBudgetHint": "Required only for the latency kind (≥1); every other kind must leave it empty — the backend checks both directions, so a non-zero value is a 400.",
-      "latencyBudgetRequired": "The latency kind requires a budget of at least 1 ms.",
-      "degradedThreshold": "Degraded threshold (now the seed label inside labels)",
-      "degradedThresholdHint": "The rule-level threshold column is gone (0013): its meaning now lives in the seed label `probe.quality` as `when.min_consecutive_answer_failures`. Configure it in the “Labels” editor below — the threshold travels with the rule, so the same account can get different verdicts from two rules. Judgement always happens server-side.",
-      "degradedThresholdInvalid": "A label threshold must be a whole number ≥ 1 (fill it in the “Labels” editor)."
+      "latencyBudgetRequired": "The latency kind requires a budget of at least 1 ms."
     },
     "labels": {
       "title": "Labels",
