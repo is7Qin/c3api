@@ -7008,11 +7008,15 @@ components:
       properties:
         resolved: { type: boolean, description: 恒为 true（已标记过 → 409） }
         order: { $ref: '#/components/schemas/OrderDetail' }
-    # ---- 探测规则（probe rules，spec-probe-rules）----
+    # ---- 探测规则（probe rules，spec-probe-rules + spec probe-facts-only）----
     #
-    # **outcome 只有两值** pass/fail：没有 no_output、没有 probe_error、没有
-    # inconclusive（初稿的四态被两次评审逐个砍掉——它们是不可达或会抹掉前值的
-    # 死格）。「为什么 fail」由 reason 承载。
+    # **状态格只存观测事实**：`ProbeRuleState` 是七个事实列
+    # （availability_status / assertion_status / latency_ms / status_code / error_class /
+    # preview_truncated / probed_at）+ 两个计数，**没有** `outcome`/`reason`——
+    # `0011_probe_legacy_contract` 把这两列从库与契约里一起删了。写入期的二值结论表达不了
+    # 「这次没测出来」（截断与重试都会伪造结论），结论因此改在**读取时**派生。
+    # `degraded` 仍返回，但它是**服务端派生**值：由该行事实（连续答错计数）+ **该行所属
+    # 规则**的 `degraded_threshold` 算出，**从不落库**——改阈值立即改变读面结论，无需回填。
     # ---- 目标选择器（spec probe-conditions §5.1）----
     #
     # 三维度：**维度内 OR、维度间 AND**；任一维度为空 = 不设限；三维皆空 = 该 owner

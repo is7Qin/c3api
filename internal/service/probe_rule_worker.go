@@ -301,7 +301,9 @@ func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRul
 			continue
 		}
 
-		// 真探过了：唯一判定实现 + 写状态格（事实列 + 兼容镜像 + 两计数）。
+		// 真探过了：唯一判定实现 + 写状态格（七个事实列 + 两计数）。`outcome`/`reason`
+		// 那两列「兼容镜像」已随 `0011_probe_legacy_contract` 从库里删除（`SaveState`
+		// 不再写它们，也不再有任何镜像列需要保持同步）。
 		obs := domain.Observe(rule, *res, row.PrevState(rule.ID))
 		nextDue := now.Add(time.Duration(rule.IntervalS+jitterSeconds(rule.ID, row.AccountID, rule.IntervalS)) * time.Second)
 		probedAt := now

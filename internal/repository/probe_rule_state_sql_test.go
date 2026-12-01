@@ -559,8 +559,11 @@ func TestProbeBasePredicateSingleSource(t *testing.T) {
 // `probe_rules.group_id`）。
 //
 // 为什么用源码门而不是只靠 PG：契约字段与库列都消失了，但**残留的 SQL 片段**要到
-// 第一次真写才炸（42703），而那条路径可能就是「规则第一次巡检」。列名按 `s.`/`st.`/
-// `r.` 前缀 + 独立标识符两种形态都查，避免 `assertion_status` 之类误伤。
+// 第一次真写才炸（42703），而那条路径可能就是「规则第一次巡检」。
+//
+// 分工要说清（B-6）：本用例只查**独立标识符**形态（`" "+col`，避免 `assertion_status`
+// 这类同前缀列名误伤）；带别名前缀的形态（`s.outcome` / `st.reason` / `r.group_id`）
+// 由 `TestProbeStateSingleWriteSite` 的镜像列扫描覆盖——别指望本用例替你抓带前缀的残留。
 func TestProbeLegacyColumnRefsAbsent(t *testing.T) {
 	// 按**语句**判（而不是整包文本计数）：`account_conditions` 的 UPSERT 也有
 	// `reason = EXCLUDED.reason`，那是另一张表的**事实**列，必须保留。

@@ -34,9 +34,11 @@ import (
 //   - 空维度被序列化成 null ⇒ TestCanonicalTargets 红（那会让 shape CHECK 判 false，
 //     把本该 400 的输入变成 500）
 //
-// 历史：本文件原先是 domain.Judge 的锚点。probe-conditions 把 Judge 换成了
-// Observe（事实列 + 兼容镜像一起产出），**期望值一字未改**——TestObserveMirrorsFrozenJudgeTable
-// 就是从 BASE 冻结下来的那张表，用来证明「换实现不换语义」。
+// 历史：本文件原先是 domain.Judge 的锚点。probe-conditions 把 Judge 换成了 Observe
+// （当时事实列与 outcome/reason 兼容镜像一起产出），那一轮的冻结表逐格对照 BASE，用来
+// 证明「换实现不换语义」。probe-facts-only 之后镜像列被 `0011_probe_legacy_contract`
+// 删除 ⇒ 冻结表**改了期望形状**（不再有 outcome/reason 的期望，降智断言按阈值参数化），
+// 所以它现在锚的是「事实列与计数等价」，**不再**声称「期望值一字未改」。
 
 // ruleForObserve 构造一条参与判定的规则（只有 ExpectRegex / Kind / 预算影响结果）。
 func ruleForObserve(expectRegex string) ProbeRule {

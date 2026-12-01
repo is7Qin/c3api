@@ -1046,12 +1046,15 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 //	      与本次升级中途捕获的 **atExpand10 归一化后按行集合相等**（ADD COLUMN 只能
 //	      追加，attnum 必然漂移——所以这里剥 `|attnum=N`，**不**逐字节比 Static）；
 //	      再 down 一步回滚 0010 = degraded_threshold 消失、与 0009 冻结快照同样
-//	      归一化后相等；再逐步 down 0009/0008/0007/0006/0005/0004/0003 =
-//	      group_price_overrides 两表 / 0008 加的全部列/约束/表 / probe_rules 两表 /
-//	      service_tier_force / failure_epoch / request_patch / attempt_logs 对象依次
-//	      消失，catalog **逐字节**回到 0008/0007/0006/0005/0004/0003/0002 快照
-//	      （这些迁移只删尾部对象，attnum 不变，因此逐字节仍然成立）——down 文件
-//	      真的能拆干净。
+//	      **归一化**后相等；再逐步 down 0009 / 0008 = 与 0008 / 0007 冻结快照各同样
+//	      **归一化**后相等——因为 down 0011 把 group_id/outcome/reason 重加在**表尾**，
+//	      这个 attnum 漂移会一路带到 0008/0007，四步（0011→0010→0009→0008 的回滚）
+//	      因此**只能**按行集合比；0007 及更早**恢复逐字节断言**（那些迁移只删尾部
+//	      对象、attnum 不变）：down 0007/0006/0005/0004/0003 =
+//	      group_price_overrides 两表 / probe_rules 两表 / service_tier_force /
+//	      failure_epoch / request_patch / attempt_logs 对象依次消失，catalog
+//	      **逐字节**回到 0006/0005/0004/0003/0002 快照——down 文件真的能拆干净。
+//	      （归一化范围 = 0010/0009/0008/0007 四步；逐字节范围 = 0006 及以下。）
 //
 // 为什么 before 是 0002 而不是 0001：用户那条 0002（身份组部分唯一索引）是「拆
 // 索引」——它不是只加不删，拿 0001 当 before 会让 ExpandOnly 断言变成在考别人的
@@ -1547,8 +1550,11 @@ func stripAttnum(m catalog.Manifest) catalog.Manifest {
 // requireSameShapeIgnoringAttnum 断言两份 catalog 在剥掉 attnum 之后**双向**相等
 // （catalog.Missing 两个方向都为空 = 行集合相等）。
 //
-// 它是 down 链里唯一允许用来比较「跨删列/重建列」的判据；对只删尾部对象的迁移
-// （0009 及以前）仍然用 require.Equal(Static) 的逐字节断言，那是更强的形式。
+// 它是 down 链里唯一允许用来比较「跨删列/重建列」的判据：0011 的 down 把
+// `group_id`/`outcome`/`reason` 重加在**表尾**，那个 attnum 漂移一路带到 0008/0007，
+// 所以 **down 0011 / 0010 / 0009 / 0008 四步都走它**。0007 及更早的 down 只删尾部
+// 对象（attnum 不变），仍用 `require.Equal(Static)` 的逐字节断言——那是更强的形式，
+// 别为了「统一」把那些步骤也改成本函数。
 func requireSameShapeIgnoringAttnum(t *testing.T, want, got catalog.Manifest, why string) {
 	t.Helper()
 	w, g := stripAttnum(want), stripAttnum(got)
