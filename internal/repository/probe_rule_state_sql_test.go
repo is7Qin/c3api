@@ -548,10 +548,10 @@ func TestProbeBasePredicateSingleSource(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(match), "probeBaseAccountPredicate(\"a\")",
 		"CountProbeTargetMatches 必须渲染自 helper")
-	// 判死账号不得出现在周期探测的候选集里：DueAndMissing 的驱动表是 accounts，
-	// 基座谓词漏了它就会继续探一个路由已经不会选的账号。
-	require.NotContains(t, string(due), "OUTCOME",
-		"DueAndMissing 不得再读 outcome（0011 已删列）")
+	// 「DueAndMissing 不得再读 outcome」不在这里考：本门只考基座谓词的唯一性，而那种
+	// 断言写在**文件原文**（全小写）上会恒真（P7-F2）。该列已删的覆盖由两个专用门承担——
+	// `TestProbeStateSingleWriteSite`（`S.OUTCOME|ST.OUTCOME|S.REASON|ST.REASON` 前缀形态，
+	// 走 `stripSQLWhitespace` 大写化）与 `TestProbeLegacyColumnRefsAbsent`（语句内独立标识符）。
 }
 
 // TestProbeLegacyColumnRefsAbsent 是 **A13** 的第二条源码门：repository 的生产代码里
