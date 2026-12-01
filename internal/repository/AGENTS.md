@@ -39,32 +39,36 @@
   UPSERT 与 DELETE 共用同一份 fresh SQL。刷新 = **无条件重算**，不得引入单调时间戳
   守卫——`probed_at` 集合会随规则删除/编辑收缩，单调守卫会把合法的收缩重算永久跳过。
   `probe.*` 存储词表只用 `domain.ProbeConditionType*`（SQL 里不出现字面量）。
-- **`probe.quality=degraded`（labels）与投影同源**：`HasFreshDegradedCondition` 在
-  同一份 fresh 片段上**只**叠加 `degraded_threshold > 0 AND consecutive_answer_failures
-  >= degraded_threshold`（阈值取自 **join 出来的 `r.degraded_threshold`**，即该行所属
-  规则；SQL 里不写任何字面量阈值）。不得改用 `probeRuleStateWhere` 的 degraded 筛选
-  （它没有 fresh 判据）：规则停用/编辑（revision+1）后投影删行而该筛选仍命中旧格，
-  0008 遗留格（`probed_at IS NULL`）同理 ⇒ labels 与 items 永久错位。
-  这条谓词有**两个判别特征**，各自都有杀变异用例（否则改坏了全仓不红，P6 的 B-1）：
-  ① `degraded_threshold > 0` 前置项——删掉它，非 answer 规则（阈值 0、计数 0）在
-  `0 >= 0` 下让账号**永久** degraded；② 阈值取 join 出来的行所属规则值——换成任何
-  字面量/包级默认值（如 3），同一账号在阈值 3 / 5 的两条规则下就得到同一结论。门禁：
-  service 的 `TestConditionsLabelsRequireFresh` 子用例 ④（非 answer 阈值 0 不得降智）与
-  ⑤（阈值 5 + 计数 3 不得降智、同账号阈值 3 才降智），两条都做过变异验证。
-- **`degraded` 的两处 SQL 与 Go 判据必须同形**：`threshold > 0 AND 连续答错 >= threshold`
-  （`threshold = 0` ⟺ `kind <> 'answer'`，由 0010 的双向 CHECK 保证）。漏掉 `threshold > 0`
-  会让非 answer 规则在 `0 >= 0` 下**永久降智**；把阈值换成包级默认值会让同一计数在两条
-  规则上给出同一结论。门禁：`TestDegradedFilterMatchesDomain`（SQL 过滤集合 == Go
-  `IsDegraded(行阈值)` 集合）、service 的 `TestProbeDegradedPerRuleThreshold`。
+- **labels 的判据是「一份 Go 实现 + 两段 SQL 表述」**（spec probe-labels-picker §4.3）：
+  Go 侧唯一实现是 `domain.ProbeLabels.Match`；SQL 侧有两处，各自只服务一个行源——
+  (a) states 列表的过滤谓词 `probeLabelFilterPredicate`（`probeRuleStateWhere` 里拼，
+  `(key, value)` 走参数、谓词本体是常量），(c) `/accounts/{id}/conditions` 的
+  `probeConditionsLabelsSQL`（fresh 片段 + `CROSS JOIN LATERAL jsonb_each(f.labels)`）。
+  两段共用**四道硬门**，缺任何一条都是静默 fail-open：
+  ① `jsonb_typeof(l.spec) = 'object'`；② `jsonb_typeof(l.spec->'when') = 'object'`
+  （缺 ② 时 `when` 是字符串/数组的脏行会**命中所有行**：三个 `NOT (… ? …)` 恒真）；
+  ③ `min_consecutive_answer_failures` 的 **`f.kind = 'answer'` 前置项**（非 answer 规则上
+  该计数**保持前值**，删掉它陈旧计数就命中一条不该命中的 label——这是上一单
+  `threshold > 0` 的等价物，真库实测 t → f）；④ 阈值先过 `jsonb_typeof(...)='number'`
+  再 `::numeric`（`'abc'::numeric` 是 22P02 ⇒ 整页 500）。
+  不得改用「只有计数、没有 fresh 判据」的 states 过滤做 conditions 面：规则停用/编辑
+  （revision+1）后投影删行而过滤仍命中旧格，`probed_at IS NULL` 的 0008 遗留格同理
+  ⇒ labels 与 items 永久错位。账号级聚合（`AccountConditionLabels`）取**最小 `rule_id`**
+  的声明（`ORDER BY … f.rule_id` + 先到者占位，spec §11 U2 的确定性 tie-break）。
+  门禁：`TestLabelsSQLMatchesDomain`（SQL 两个行源 vs Go `Match` 逐行对撞）、
+  `TestConditionsLabelsAggregate`（聚合三条语义）、`TestProbeStateLabelFilter`（列表语义）、
+  `TestProbeThresholdColumnRefsAbsent`（残留引用归零）、
+  `TestProbeRuleLabelsCorruptRow`（脏值可达 → `LabelsCorrupt`）。
 - **规则删除门面是纯委托**：`Repository.DeleteProbeRule` 只返回「删规则 + 同一条语句
   取回删除前的历史命中集」（`ProbeRuleRepo.DeleteProbeRuleWithHistory`），**不**刷新
   条件投影。刷新是派生数据的 best-effort 后续（失败不影响已提交的删除、脱离请求
-  取消、计入 service 八计数），三条纪律只有 service 的 `refreshProbeConditions`
+  取消、计入 service 九计数），三条纪律只有 service 的 `refreshProbeConditions`
   一处实现——在数据层再放一份，删除驱动的刷新就会三条全丢。
 - 加新迁移建的对象**不改 PARENT 表**；`0008_probe_observer` 只 ADD COLUMN / CREATE TABLE
-  （`0010_probe_rule_threshold` 同理；`0011_probe_legacy_contract` 是**收缩**，只在
-  `-allow-contract` 下执行）。`probe_rules.degraded_threshold` **不得**登记进
-  `postBaselineUpFiles`：那会把它拉进 baseline 裁列语义，而 `probe_rules` 不是 baseline 表。
+  （`0010_probe_rule_threshold`、`0012_probe_rule_labels` 同理；`0011_probe_legacy_contract`
+  与 0013 的阈值列收缩是**收缩**，只在 `-allow-contract` 下执行）。0012 加的
+  `probe_rules.labels` 与 0013 删掉的规则级阈值列**都不登记** `postBaselineUpFiles`：
+  那会把它们拉进 baseline 裁列语义，而 `probe_rules` 不是 baseline 表。
 - 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents`。
 - **价格种子只 INSERT + `ON CONFLICT (model) DO NOTHING`**（`EnsureCodexSearchSeed`、
   `EnsureToolCallPriceSeeds`）：保留键（`codex-search` / `web_search` / `file_search` /
