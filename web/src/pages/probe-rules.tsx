@@ -25,6 +25,9 @@ import { cn } from '@/lib/utils'
 import type { components } from '@/lib/api/schema'
 import {
   CONDITION_STATUS_LABEL_KEY,
+  DEFAULT_DEGRADED_THRESHOLD,
+  MAX_DEGRADED_THRESHOLD,
+  MIN_DEGRADED_THRESHOLD,
   PROBE_RULE_FORMATS,
   PROBE_RULE_KINDS,
   RELATIVE_AGE_LABEL_KEY,
@@ -34,6 +37,8 @@ import {
   cellToneClass,
   conditionStatusClass,
   countDegraded,
+  degradedThresholdInvalid,
+  degradedThresholdRequired,
   expectRegexAllowed,
   groupStatesByAccount,
   latencyBudgetRequired,
@@ -45,6 +50,7 @@ import {
   truncationShare,
   unmatchedRefs,
   unmatchedTotal,
+  type ProbeConditionStatus,
   type ProbeRuleFormat,
   type ProbeRuleKind,
   type TargetDimension,
@@ -74,17 +80,20 @@ const KIND_LABEL_KEY = {
   latency: 'probeRules.kind.latency',
 } as const satisfies Record<ProbeRuleKind, string>
 
-// 探测规则页（spec-probe-rules §6 / spec probe-conditions §4.2 §5.1）：
+// 探测规则页（spec-probe-rules §6 / spec probe-conditions §4.2 §5.1 /
+// spec probe-facts-only §4.3）：
 // 规则列表 + 状态格矩阵。
 //
-// 这一页是**观测面**：格子只显示结论，不提供「摘账号」「改路由」这类动作——
+// 这一页是**观测面**：格子只显示观测事实与结论，不提供「摘账号」「改路由」这类动作——
 // 规则结论不进调度、不影响路由（spec 边界表第一条）。唯一的动作是「测试」，
 // 它不落库、不推进状态机。
 //
-// 两条口径全部在 lib/probe-rule-grid.ts（纯函数 + 测试）：格子的颜色（不自己比较
-// 阈值，degraded 由后端派生）与选择器三维的写面形状（空维度省略键、去重升序）。
+// 三条口径全部在 lib/probe-rule-grid.ts（纯函数 + 测试）：格子的颜色（只看事实
+// assertion_status/preview_truncated 与后端派生的 degraded，不自己比较阈值）、
+// 选择器三维的写面形状（空维度省略键、去重升序）、以及 kind 对
+// degraded_threshold / latency_budget_ms / expect_regex 的三态联动。
 // 组件里只做布局——那是唯一无法被 node --test 钉住的部分，源码形状由
-// probe-rule-targets.test.ts 兜住。
+// probe-rule-grid.test.ts / probe-rule-targets.test.ts 兜住。
 
 interface RuleForm {
   name: string
@@ -96,6 +105,9 @@ interface RuleForm {
   format: ProbeRuleFormat
   kind: ProbeRuleKind
   latencyBudgetMs: string
+  // 降智阈值（`kind=answer` 才启用）：表单里存字符串，判据在 lib 的纯函数里，
+  // 组件不自己比较计数——阈值本身只在服务端参与判定。
+  degradedThreshold: string
   // 三维目标选择（spec probe-conditions §5.1）：维度内 OR、维度间 AND、三维皆空 =
   // 该 owner 名下全部账号。用 number[] 而不是逗号串：去重/升序/省略空维度都在
   // lib 的纯函数里，组件不做字符串拼装。
@@ -122,6 +134,9 @@ function emptyForm(): RuleForm {
     format: DEFAULT_FORMAT,
     kind: DEFAULT_KIND,
     latencyBudgetMs: '',
+    // 契约缺省（= 3，`domain.ProbeDefaultDegradedThreshold`）：新建 answer 规则时
+    // 预填缺省值，用户不必知道后端还有一个 default。
+    degradedThreshold: String(DEFAULT_DEGRADED_THRESHOLD),
     targetGroups: [],
     targetTemplates: [],
     targetAccounts: [],
@@ -141,6 +156,8 @@ function formFromRule(rule: ProbeRule): RuleForm {
     kind: rule.kind ?? DEFAULT_KIND,
     // 只有 latency 形态允许非零预算；读面回显的 0 表达成空串（= 未填写）。
     latencyBudgetMs: rule.latency_budget_ms > 0 ? String(rule.latency_budget_ms) : '',
+    // 同理：只有 answer 形态有阈值；非 answer 行的 0 回显成空串（= 不适用）。
+    degradedThreshold: rule.degraded_threshold > 0 ? String(rule.degraded_threshold) : '',
     targetGroups: targets.groups,
     targetTemplates: targets.templates,
     targetAccounts: targets.accounts,
@@ -163,13 +180,18 @@ function withSelected(form: RuleForm, dim: TargetDimension, ids: number[]): Rule
 // 三个键）：targets 走 targetsToBody（空维度省略键，不写 null——`{"groups":null}`
 // 会被 DB 的 shape CHECK 判 false，落库是 500 不是 400）。
 //
-// kind 决定另外两个字段，判据与后端写面校验同源：
+// kind 决定另外三个字段，判据与后端写面校验同源：
 //   - expect_regex：只有 answer 形态有意义；其余形态后端 400 ⇒ 直接发空串；
-//   - latency_budget_ms：latency 形态必填 ≥1，其余形态恒 0（DB CHECK 是双向等价）。
+//   - latency_budget_ms：latency 形态必填 ≥1，其余形态恒 0（DB CHECK 是双向等价）；
+//   - degraded_threshold：answer 形态 1..100，其余形态恒 0（0010 的双向 CHECK）。
+//     阈值是**规则级**输入：同一账号在两条 answer 规则下可以有两个降智结论，
+//     所以它必须随规则发出，而不是靠前端某个全局常量。
 function toBody(form: RuleForm): ProbeRuleInput {
   const interval = Number.parseInt(form.intervalS, 10)
   const budget = Number.parseInt(form.latencyBudgetMs, 10)
   const budgetRequired = latencyBudgetRequired(form.kind)
+  const threshold = Number.parseInt(form.degradedThreshold, 10)
+  const thresholdRequired = degradedThresholdRequired(form.kind)
   return {
     name: form.name.trim(),
     model: form.model.trim(),
@@ -180,6 +202,7 @@ function toBody(form: RuleForm): ProbeRuleInput {
     format: form.format,
     kind: form.kind,
     latency_budget_ms: budgetRequired && Number.isFinite(budget) ? budget : 0,
+    degraded_threshold: thresholdRequired && Number.isFinite(threshold) ? threshold : 0,
     targets: targetsToBody({
       groups: form.targetGroups,
       templates: form.targetTemplates,
@@ -322,9 +345,10 @@ export default function ProbeRules() {
   }
 
   // 表单派生判据（全部来自 lib 的纯函数/契约常量，组件不自己算阈值）：
-  //   targetsEmpty  三维皆空 = 全部账号（必须显式告诉用户）；
-  //   budgetInvalid latency 形态的预算必须 ≥1（其余形态字段被禁用并发 0）；
-  //   formValid     后端还会拒 prompt 为空 / 间隔 <60，这里先拦掉明显不可提交的。
+  //   targetsEmpty   三维皆空 = 全部账号（必须显式告诉用户）；
+  //   budgetInvalid  latency 形态的预算必须 ≥1（其余形态字段被禁用并发 0）；
+  //   thresholdInvalid answer 形态的降智阈值必须是 1..100 的整数（其余形态禁用并发 0）；
+  //   formValid      后端还会拒 prompt 为空 / 间隔 <60，这里先拦掉明显不可提交的。
   const targetsEmpty = targetsAreEmpty({
     groups: form.targetGroups,
     templates: form.targetTemplates,
@@ -332,12 +356,14 @@ export default function ProbeRules() {
   })
   const budgetInvalid =
     latencyBudgetRequired(form.kind) && !(Number.parseInt(form.latencyBudgetMs, 10) >= 1)
+  const thresholdInvalid = degradedThresholdInvalid(form.kind, form.degradedThreshold)
   const intervalS = Number.parseInt(form.intervalS, 10)
   const formValid =
     form.name.trim() !== '' &&
     form.model.trim() !== '' &&
     form.prompt.trim() !== '' &&
     !budgetInvalid &&
+    !thresholdInvalid &&
     Number.isFinite(intervalS) &&
     intervalS >= 60
 
@@ -472,15 +498,21 @@ export default function ProbeRules() {
 
   // 观测事实（`probed_at` 可空：遗留行 / 从未真探过）。mutation 里的 `null` 与
   // 「解析不出来」都映射到「尚未探测」——那是这两个位在展示面上唯一有意义的读法。
+  //
+  // 明细串的每一段都带**事实列名**（error_class / latency / status_code /
+  // preview_truncated / probed_at）：只给值不给名，读者无法判断「12ms」是时延还是
+  // 别的什么。0011 之后状态格里没有 outcome/reason，事实就是结论的全部依据。
   const renderFacts = (cell: ProbeRuleState) => {
     const age = relativeAge(cell.probed_at)
     const ageText = age === null ? t('probeRules.grid.neverProbed') : t(RELATIVE_AGE_LABEL_KEY[age.unit], { count: age.count })
     const detail = [
-      cell.error_class,
-      cell.latency_ms > 0 ? `${cell.latency_ms}ms` : '',
-      cell.status_code > 0 ? `HTTP ${cell.status_code}` : '',
-      cell.preview_truncated ? 'preview truncated' : '',
-      cell.probed_at ? formatDateTime(cell.probed_at) : '',
+      cell.error_class ? `${t('probeRules.grid.facts.errorClass')} ${cell.error_class}` : '',
+      cell.latency_ms > 0 ? `${t('probeRules.grid.facts.latency')} ${cell.latency_ms}ms` : '',
+      cell.status_code > 0 ? `${t('probeRules.grid.facts.statusCode')} ${cell.status_code}` : '',
+      cell.preview_truncated ? t('probeRules.grid.facts.previewTruncated') : '',
+      cell.probed_at
+        ? `${t('probeRules.grid.facts.probedAt')} ${formatDateTime(cell.probed_at)}`
+        : '',
     ]
       .filter(Boolean)
       .join(' · ')
@@ -497,6 +529,65 @@ export default function ProbeRules() {
         <span className="text-[10px] text-muted-foreground" title={detail || t('probeRules.grid.probedAtHint')}>
           {ageText}
         </span>
+      </div>
+    )
+  }
+
+  // 测试回执的判定旁注：**只读事实** + 服务端派生的 `degraded`（`ProbeRuleVerdict`
+  // 里已经没有 outcome/reason）。这里不做任何结论推导——尤其不比较
+  // consecutive_answer_failures（阈值随规则配置，复制它就是第二真值源）。
+  const renderVerdictFacts = (result: ProbeRuleRunResult) => {
+    const v = result.verdict
+    const status = (s: ProbeConditionStatus | undefined) => t(CONDITION_STATUS_LABEL_KEY[s ?? 'unknown'])
+    const yesNo = (b: boolean | undefined) => (b ? t('probeRules.verdict.yes') : t('probeRules.verdict.no'))
+    return (
+      <div className="space-y-1 text-xs">
+        <div>
+          {t('probeRules.verdict.availability')}:{' '}
+          <span className="font-mono">{status(v?.availability_status)}</span>
+          {' · '}
+          {t('probeRules.verdict.assertion')}:{' '}
+          <span className="font-mono">{status(v?.assertion_status)}</span>
+        </div>
+        <div>
+          {t('probeRules.verdict.degraded')}: <span className="font-mono">{yesNo(v?.degraded)}</span>
+          {' · '}
+          {t('probeRules.verdict.previewTruncated')}:{' '}
+          <span className="font-mono">{yesNo(v?.preview_truncated)}</span>
+        </div>
+        <div>
+          {t('probeRules.verdict.failures')}: {v?.consecutive_failures ?? 0} (
+          {t('probeRules.verdict.answerFailures')}: {v?.consecutive_answer_failures ?? 0})
+        </div>
+        <div>
+          {t('probeRules.verdict.httpStatus')}:{' '}
+          <span className="font-mono">{v?.status_code ?? result.test?.http_status ?? 0}</span>
+          {' · '}
+          {t('probeRules.verdict.latency')}:{' '}
+          <span className="font-mono">{v?.latency_ms ?? result.test?.latency_ms ?? 0}ms</span>
+        </div>
+        <div>
+          {t('probeRules.verdict.errorClass')}:{' '}
+          <span className="font-mono">{v?.error_class || t('probeRules.verdict.emptyErrorClass')}</span>
+        </div>
+        <div className="break-all">
+          {/* 这里的 body **确实是**上游原文：规则测试端点走原文通道
+              （ProbeWithRaw），与账号测试同一条实现——这一点由 handler 的
+              TestProbeRulesIdRunCarriesRawBody 与 cmd/server 的
+              TestRulesPathNeverCallsProbeWithRaw 两个方向钉住（测试路径必须
+              带原文，**巡检**路径绝不许带）。
+              只展示前 800 字符：原文可能是 2 MiB（图片族 8 MiB），把它整个
+              塞进 DOM 会让页面卡死，而排障需要的只是开头那段。
+              编码为 base64 时（图片族）展示的是编码后的串，没有可读性——那
+              类响应看 HTTP 状态与 error 就够，因此不做额外解码。 */}
+          {t('probeRules.verdict.body')}:{' '}
+          <span className="font-mono">
+            {(result.test?.response.body ?? '').slice(0, 800) || t('probeRules.verdict.emptyBody')}
+          </span>
+          {(result.test?.response.body?.length ?? 0) > 800 && (
+            <span className="text-muted-foreground"> …</span>
+          )}
+        </div>
       </div>
     )
   }
@@ -525,6 +616,9 @@ export default function ProbeRules() {
           <CardHeader className="pb-2">
             <CardDescription>{t('probeRules.summary.truncated')}</CardDescription>
             <CardTitle className="text-2xl">{(truncatedShare * 100).toFixed(0)}%</CardTitle>
+            {/* 分子/分母必须写出来：占比是**规则健康度**（prompt 让模型输出过长），
+                不是账号健康度；读成「账号有问题」会让人去查错对象。 */}
+            <p className="text-xs text-muted-foreground">{t('probeRules.summary.truncatedHint')}</p>
           </CardHeader>
         </Card>
       </div>
@@ -603,6 +697,9 @@ export default function ProbeRules() {
             {t('probeRules.grid.title')}
           </CardTitle>
           <CardDescription>{t('probeRules.grid.subtitle')}</CardDescription>
+          {/* tone 判据写在页面上：格子的颜色是判据的可见结果，解释放在别处等于让
+              读者自己从颜色反推口径（而口径已经不含 outcome/reason）。 */}
+          <p className="text-xs text-muted-foreground">{t('probeRules.grid.toneHint')}</p>
         </CardHeader>
         <CardContent>
           {states.length === 0 ? (
@@ -639,19 +736,28 @@ export default function ProbeRules() {
                             </TableCell>
                           )
                         }
-                        // tone 仍然读**派生**字段（outcome/reason/degraded）：它是写入期
-                        // 兼容镜像，取值规则与事实列一一对应；前端不在这里复算判据，
-                        // 也不自己比较 consecutive_answer_failures 阈值。
+                        // tone 只看**事实**（assertion_status + preview_truncated）与
+                        // 后端派生的 degraded：0011 之后状态格里没有 outcome/reason，
+                        // 前端也不在这里复算判据（不比较 consecutive_answer_failures）。
                         const tone = cellTone(cell)
                         return (
                           <TableCell key={rule.id} className="text-center align-top">
                             <div className="flex flex-col items-center gap-1">
                               <span
                                 className={cn('inline-block rounded px-2 py-1 text-xs', cellToneClass(tone))}
-                                title={[cell.reason ?? '', cell.degraded ? t('probeConditions.degraded') : ''].filter(Boolean).join(' · ')}
+                                title={[cell.error_class, cell.degraded ? t('probeConditions.degraded') : '']
+                                  .filter(Boolean)
+                                  .join(' · ')}
                               >
                                 {t(CELL_TONE_KEY[tone])}
                               </span>
+                              {/* 降智徽标：`degraded` 是**服务端派生**值（按该行所属规则的
+                                  degraded_threshold 算、从不落库），前端只读不推。 */}
+                              {cell.degraded && (
+                                <Badge variant="destructive" className="text-[10px]">
+                                  {t('probeConditions.degraded')}
+                                </Badge>
+                              )}
                               {renderFacts(cell)}
                             </div>
                           </TableCell>
@@ -682,45 +788,7 @@ export default function ProbeRules() {
             {runResult.skipped ? (
               t('probeRules.runSkippedDetail')
             ) : (
-              <div className="space-y-1 text-xs">
-                <div>
-                  {t('probeRules.verdict.outcome')}:{' '}
-                  <span className="font-mono">{runResult.verdict?.outcome ?? '-'}</span>
-                </div>
-                <div>
-                  {t('probeRules.verdict.reason')}:{' '}
-                  <span className="font-mono">{runResult.verdict?.reason || t('probeRules.verdict.emptyReason')}</span>
-                </div>
-                <div>
-                  {t('probeRules.verdict.failures')}: {runResult.verdict?.consecutive_failures ?? 0} (
-                  {t('probeRules.verdict.answerFailures')}: {runResult.verdict?.consecutive_answer_failures ?? 0})
-                </div>
-                <div>
-                  {t('probeRules.verdict.httpStatus')}:{' '}
-                  <span className="font-mono">{runResult.test?.http_status ?? 0}</span>
-                  {' · '}
-                  {t('probeRules.verdict.latency')}:{' '}
-                  <span className="font-mono">{runResult.test?.latency_ms ?? 0}ms</span>
-                </div>
-                <div className="break-all">
-                  {/* 这里的 body **确实是**上游原文：规则测试端点走原文通道
-                      （ProbeWithRaw），与账号测试同一条实现——这一点由 handler 的
-                      TestProbeRulesIdRunCarriesRawBody 与 cmd/server 的
-                      TestRulesPathNeverCallsProbeWithRaw 两个方向钉住（测试路径必须
-                      带原文，**巡检**路径绝不许带）。
-                      只展示前 800 字符：原文可能是 2 MiB（图片族 8 MiB），把它整个
-                      塞进 DOM 会让页面卡死，而排障需要的只是开头那段。
-                      编码为 base64 时（图片族）展示的是编码后的串，没有可读性——那
-                      类响应看 HTTP 状态与 error 就够，因此不做额外解码。 */}
-                  {t('probeRules.verdict.body')}:{' '}
-                  <span className="font-mono">
-                    {(runResult.test?.response.body ?? '').slice(0, 800) || t('probeRules.verdict.emptyBody')}
-                  </span>
-                  {(runResult.test?.response.body?.length ?? 0) > 800 && (
-                    <span className="text-muted-foreground"> …</span>
-                  )}
-                </div>
-              </div>
+              renderVerdictFacts(runResult)
             )}
           </AlertDescription>
         </Alert>
@@ -796,6 +864,27 @@ export default function ProbeRules() {
                     </SelectContent>
                   </Select>
                   <p className="text-xs text-muted-foreground">{t('probeRules.fields.kindHint')}</p>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="probe-threshold">{t('probeRules.fields.degradedThreshold')}</Label>
+                  <Input
+                    id="probe-threshold"
+                    type="number"
+                    min={MIN_DEGRADED_THRESHOLD}
+                    max={MAX_DEGRADED_THRESHOLD}
+                    value={form.degradedThreshold}
+                    // 非 answer 形态**禁用并清零**：0010 的 CHECK 是双向等价
+                    // （answer 1..100、其余必须 0），留一个非零值就是保存即 400。
+                    disabled={!degradedThresholdRequired(form.kind)}
+                    placeholder={
+                      degradedThresholdRequired(form.kind) ? String(DEFAULT_DEGRADED_THRESHOLD) : '—'
+                    }
+                    onChange={(e) => setForm((f) => ({ ...f, degradedThreshold: e.target.value }))}
+                  />
+                  <p className="text-xs text-muted-foreground">{t('probeRules.fields.degradedThresholdHint')}</p>
+                  {thresholdInvalid && (
+                    <p className="text-xs text-destructive">{t('probeRules.fields.degradedThresholdInvalid')}</p>
+                  )}
                 </div>
                 <div className="space-y-1">
                   <Label htmlFor="probe-budget">{t('probeRules.fields.latencyBudget')}</Label>

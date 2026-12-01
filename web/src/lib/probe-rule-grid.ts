@@ -5,18 +5,25 @@
 // probe-rule-grid.ts —— 探测规则状态格的**纯投影**（无 React、无网络）。
 //
 // 为什么单独成模块：格子的颜色判定是本页唯一有语义的地方，也是唯一值得被测试
-// 钉住的地方。放进组件里就只能测组件，而这里要钉的是「哪种 fail 亮红灯」这条
+// 钉住的地方。放进组件里就只能测组件，而这里要钉的是「哪种失败亮红灯」这条
 // 口径——它与后端 domain.Observe 的计数规则必须一致，否则前端会自己发明第二套阈值。
 //
-// 三条口径（来自 spec §2.2c / §6）：
+// 判据只看**观测事实**（spec probe-facts-only §4.3）：契约里已经没有 `outcome`/
+// `reason` 这两个写入期结论列，格子的颜色由 `assertion_status` + `preview_truncated`
+// 表达，`degraded` 是后端按「该行所属规则的阈值」派生的旁注：
 //
-//	pass                              → 绿（健康）
-//	fail + reason == ""               → **红**（模型答了但答错；唯一驱动降智）
-//	fail + reason == 'preview truncated' → 灰（我们主动丢数据，不是账号的错）
-//	fail + reason != ""（其余）        → 琥珀（凭据/限流/超时：模型质量未知）
+//	assertion_status == true                              → 绿（健康）
+//	degraded == true（且非 pass）                          → **红**（服务端派生的降智标记）
+//	preview_truncated == true                             → 灰（我们主动丢数据，不是账号的错）
+//	assertion_status == false                             → **红**（模型答了但答错；唯一驱动降智）
+//	assertion_status == unknown（未截断）                  → 琥珀（凭据/限流/超时：模型质量未知）
 //
-// 关键点：**红灯只看 degraded**，不自己比较计数。degraded 由后端派生（阈值 3 是
-// 代码常量），前端复制这个数字就是在制造第二真值源。
+// 关键点：**红灯的「降智」只看 degraded**，不自己比较计数。阈值随规则配置（同一账号
+// 在两条 answer 规则下可以有两个结论），前端复制这个数字就是在制造第二真值源。
+//
+// 与已退役的 outcome/reason 的唯一口径差异：旧 reason 是「error_class 优先、截断次之」，
+// 所以「既截断又带 error_class」的格子过去是琥珀、现在是灰。那一格的事实是「我们丢了
+// 数据」，灰色（不是账号的错）是它的正确读法；其余三种情况的映射与旧判据逐格等价。
 
 import type { components } from '@/lib/api/schema'
 
@@ -26,22 +33,25 @@ export type ProbeRule = components['schemas']['ProbeRule']
 /** 状态格的视觉档位（与 i18n 的 probeRules.grid.* 一一对应）。 */
 export type CellTone = 'pass' | 'answer-fail' | 'truncated' | 'no-answer'
 
-/** reason 里表示「我们主动截断了 preview」的固定文案（与后端 domain 同值）。 */
-export const REASON_PREVIEW_TRUNCATED = 'preview truncated'
-
 /**
  * cellTone 决定一个格子该显示成哪一档。
  *
- * 判据顺序是**契约**：degraded 优先（它是后端派生的降智标记），其次是 reason 的
- * 三类分歧。把 degraded 放后面会让「连续答错 3 次」看起来和「答错 1 次」一样。
+ * 判据顺序是**契约**：pass 先判（健康格不会因为任何残留标记变色），其次 degraded
+ * （后端派生的降智标记，在任何非 pass 的分歧里都必须保持红灯），再按事实分流。
+ * 把 degraded 放后面会让「连续答错到阈值」看起来和「答错 1 次」一样。
+ *
+ * 依赖的字段只有三个：`assertion_status`（这次断言成不成立）、`preview_truncated`
+ * （答案是否可能被我们截掉）、`degraded`（后端派生，不落库）。
  */
-export function cellTone(state: Pick<ProbeRuleState, 'outcome' | 'reason' | 'degraded'>): CellTone {
-  if (state.outcome === 'pass') return 'pass'
-  // outcome === 'fail'
+export function cellTone(
+  state: Pick<ProbeRuleState, 'assertion_status' | 'preview_truncated' | 'degraded'>,
+): CellTone {
+  if (state.assertion_status === 'true') return 'pass'
   if (state.degraded) return 'answer-fail'
-  const reason = state.reason ?? ''
-  if (reason === '') return 'answer-fail'
-  if (reason === REASON_PREVIEW_TRUNCATED) return 'truncated'
+  if (state.preview_truncated) return 'truncated'
+  if (state.assertion_status === 'false') return 'answer-fail'
+  // assertion_status === 'unknown' 且没有截断：没拿到答案（凭据/限流/超时），
+  // 模型质量未知——不是答错。
   return 'no-answer'
 }
 
@@ -76,7 +86,7 @@ export function cellToneLabelKey(tone: CellTone): string {
 /**
  * countDegraded 统计降智格数量（页头摘要）。
  *
- * 只看 degraded 布尔，不看 outcome/计数——理由同上。
+ * 只看 degraded 布尔，不看计数——理由同上（阈值随规则配置，前端不复制它）。
  */
 export function countDegraded(states: readonly Pick<ProbeRuleState, 'degraded'>[]): number {
   let n = 0
@@ -89,14 +99,16 @@ export function countDegraded(states: readonly Pick<ProbeRuleState, 'degraded'>[
 /**
  * truncationShare 是「preview 被截断」的占比（0..1）。
  *
- * 它是**规则健康度**指标，不是账号健康度：占比持续偏高说明该规则的 prompt 让模型
+ * 分子 = `preview_truncated` 为真的格子数；分母 = **本次载入的全部格子**（含
+ * `probed_at` 为空的历史行）。定义写进 i18n 的 `probeRules.summary.truncatedHint`：
+ * 它是**规则健康度**指标，不是账号健康度——占比持续偏高说明该规则的 prompt 让模型
  * 输出过长，运维应改 prompt 而不是怀疑账号（spec §6 的明确口径）。
  */
-export function truncationShare(states: readonly Pick<ProbeRuleState, 'reason'>[]): number {
+export function truncationShare(states: readonly Pick<ProbeRuleState, 'preview_truncated'>[]): number {
   if (states.length === 0) return 0
   let n = 0
   for (const s of states) {
-    if (s.reason === REASON_PREVIEW_TRUNCATED) n++
+    if (s.preview_truncated) n++
   }
   return n / states.length
 }
@@ -135,8 +147,9 @@ export function groupStatesByAccount(states: readonly ProbeRuleState[]): Map<num
 //      选择器**真的探不到**的引用，UI 必须显眼——fail-closed 语义下这些引用不会
 //      退化成「全部账号」（spec §5.1/U2），静默不显示等于把「规则实际少探了」藏起来。
 //   ③ 事实列（availability/assertion/latency/status_code/error_class/preview_truncated/
-//      probed_at）是条件投影的**唯一输入**；`outcome`/`reason`/`degraded` 是写入期
-//      兼容镜像，仍然读它们（判据不变），但不在这里派生第三份结论。
+//      probed_at）是条件投影的**唯一输入**；0011_probe_legacy_contract 之后契约里
+//      **没有** `outcome`/`reason` 镜像列。`degraded` 仍是服务端派生值（按该行所属
+//      规则的 `degraded_threshold` 算，从不落库）：前端读它，但绝不自己算。
 
 export type ProbeTargets = components['schemas']['ProbeTargets']
 export type ProbeTargetSummary = components['schemas']['ProbeTargetSummary']
@@ -288,6 +301,38 @@ export function latencyBudgetRequired(kind: ProbeRuleKind): boolean {
 /** `expect_regex` 只在 `kind=answer` 时有意义；其余 kind 后端直接 400。 */
 export function expectRegexAllowed(kind: ProbeRuleKind): boolean {
   return kind === 'answer'
+}
+
+// 降智阈值的契约边界（0010 的双向 CHECK + `domain.ProbeDefaultDegradedThreshold` /
+// `domain.ProbeMaxDegradedThreshold` 同值）。这三个数字只用于**表单**：真正的判定
+// 永远在服务端（`degraded` 是派生值），前端不许拿它们跟计数比较。
+export const DEFAULT_DEGRADED_THRESHOLD = 3
+export const MIN_DEGRADED_THRESHOLD = 1
+export const MAX_DEGRADED_THRESHOLD = 100
+
+/**
+ * degradedThresholdRequired = 只有 `kind=answer` 的规则有阈值；其余 kind 必须提交 0。
+ *
+ * 与 `latencyBudgetRequired` 同款三态交互：非 answer 形态输入框禁用、写面恒发 0。
+ * DB CHECK 是双向等价（answer 1..100、其余必须 0），发一个非零值就是 400。
+ */
+export function degradedThresholdRequired(kind: ProbeRuleKind): boolean {
+  return kind === 'answer'
+}
+
+/**
+ * degradedThresholdInvalid = answer 形态下输入不是 1..100 的整数。
+ *
+ * 判据只镜像后端的**值域**（1..100）；「非 answer 必须为 0」由 `degradedThresholdRequired`
+ * 表达——那时输入框已禁用、写面恒发 0，不存在可校验的输入。空串算非法：留空保存会
+ * 让「我配了阈值」变成静默缺省，比拦住用户更糟。
+ */
+export function degradedThresholdInvalid(kind: ProbeRuleKind, raw: string): boolean {
+  if (!degradedThresholdRequired(kind)) return false
+  const text = raw.trim()
+  if (!/^\d+$/.test(text)) return true
+  const n = Number.parseInt(text, 10)
+  return n < MIN_DEGRADED_THRESHOLD || n > MAX_DEGRADED_THRESHOLD
 }
 
 export type RelativeAgeUnit = 'now' | 'minutes' | 'hours' | 'days'
