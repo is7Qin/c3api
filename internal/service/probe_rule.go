@@ -95,9 +95,10 @@ type ProbeRuleRunResult struct {
 	Observation *domain.Observation
 	// Labels 是本次观测在**规则自己声明的 label** 上求值的结果（key → value，空 = 无）。
 	//
-	// 由服务层用 `rule.Labels.Match(state)` 求得（`state.Kind` 取 `rule.Kind`：旁注没有
-	// 落库行，规则是 kind 与 labels 的唯一来源）。handler 只搬运，不重算——重算就是
-	// 第二份判据。
+	// 由服务层经 `probeRuleLabels`（行为面**唯一入口**：脏值 fail-closed ⇒ 400，文案
+	// 点名具体 label 的解析错误）取得声明后再 `Match(state)` 求得（`state.Kind` 取
+	// `rule.Kind`：旁注没有落库行，规则是 kind 与 labels 的唯一来源）。handler 只搬运，
+	// 不重算——重算就是第二份判据。
 	Labels map[string]string
 	// AccountID 是本次实际探测的账号（0 = 没有可探测账号）。
 	AccountID int64
@@ -174,15 +175,30 @@ func errProbeRuleTargetsUnreadable() error {
 	return fmt.Errorf("%w: rule targets unreadable; PUT to repair", ErrInvalidInput)
 }
 
-// errProbeRuleLabelsUnreadable 是行为面对脏 labels 的固定错误（400）。
+// errProbeRuleLabelsUnreadable 是行为面对脏 labels 的错误（400）：前缀固定，括注
+// 带仓储侧的解析错误（`domain.ParseLabels` 的文案点名**哪条 label 哪个字段**）。
 //
 // 与 targets 同一处置、同一个理由（spec probe-labels-picker §5 的三面处置）：
 // `{}` 是「这条规则不打任何 label」的**合法值**，所以把解析失败折成空声明会让
 // 「声明了 0 条」与「声明读不懂」在测试回执里同形——前端据此无法区分「规则本来
 // 就没有 label」和「库里的声明坏了」。文案形态（含 `PUT to repair`）与 targets 一致：
 // PUT 是全量替换，用户不需要先读懂那个坏值。
-func errProbeRuleLabelsUnreadable() error {
-	return fmt.Errorf("%w: rule labels unreadable; PUT to repair", ErrInvalidInput)
+//
+// `cause` 是仓储随行带回的 `repository.ProbeRuleRow.LabelsErr`。它**只**进文案括注
+// （`%v`，不 `%w`）：错误链只该暴露 `ErrInvalidInput` 这一个哨兵——`LabelsErr` 是仓储
+// 的解析错误（带行 id 等内部细节），不是给调用方 `errors.Is` 分类用的哨兵，挂进链只会
+// 邀请别人对内部解析细节写判据。括注内容只是**规则属主自己的**声明（label key /
+// 事实名），而这句回执只发给已鉴权调用方——所以不写日志、不额外打码，也让「400 文案
+// 点名哪条 label 哪个字段」这条权威文本（handler/AGENTS.md 与 spec §5）在**测试面**
+// 真的成立。
+//
+// `cause == nil` 而 `LabelsCorrupt` 为真（防御分支：契约上两者同点置位）时退回不含
+// 括注的固定句——绝不把 `<nil>` 拼进给用户看的文案。
+func errProbeRuleLabelsUnreadable(cause error) error {
+	if cause == nil {
+		return fmt.Errorf("%w: rule labels unreadable; PUT to repair", ErrInvalidInput)
+	}
+	return fmt.Errorf("%w: rule labels unreadable (%v); PUT to repair", ErrInvalidInput, cause)
 }
 
 // ListProbeRules 列出作用域内全部规则（含已停用）。
@@ -295,6 +311,7 @@ func (s *Service) ListProbeRuleStates(ctx context.Context, q ProbeRuleStateQuery
 //
 // 脏 labels ⇒ 同样是 400（§4.2/§5 的三面处置）：`{}` 是「不打任何 label」的合法
 // 声明，解析失败若被折成空声明，测试回执的 `labels` 就会把「读不懂」显示成「没声明」。
+// 回执**点名**到具体 label 的解析错误（见 `probeRuleLabels` / `errProbeRuleLabelsUnreadable`）。
 func (s *Service) RunProbeRuleOnce(ctx context.Context, id int64, in ProbeRuleRunInput) (ProbeRuleRunResult, error) {
 	row, err := s.store.GetProbeRule(ctx, id)
 	if err != nil {
@@ -478,11 +495,16 @@ func probeRuleTargets(rule domain.ProbeRule) (domain.ProbeTargets, error) {
 // 仓储解析 `labels` 失败时**同时**置 `row.Rule.LabelsCorrupt` 与 `row.LabelsErr`
 // （worker 靠后者跳过并计数），这里把两者收口成一次判定，调用点不再各判一半。
 //
+// 400 文案**点名坏在哪**：`LabelsErr` 是 `domain.ParseLabels` 的点名文案（该修哪条
+// label 的哪个字段），随错误一起进回执（见 `errProbeRuleLabelsUnreadable`）。不点名
+// 的固定句会让「测试回执 400」只说出「坏了一个字段」，与两面权威文本的手写承诺
+// （handler/AGENTS.md「文案点名哪条 label 哪个字段」、spec §5）不符。
+//
 // 返回的声明只用于**求值**（`Match`）：展示面仍走 `{}` + `labels_corrupt`，两条面
 // 处置不同是 spec §5 的三面分工，不是分叉。
 func probeRuleLabels(row repository.ProbeRuleRow) (domain.ProbeLabels, error) {
 	if row.LabelsErr != nil || row.Rule.LabelsCorrupt {
-		return nil, errProbeRuleLabelsUnreadable()
+		return nil, errProbeRuleLabelsUnreadable(row.LabelsErr)
 	}
 	return row.Rule.Labels, nil
 }

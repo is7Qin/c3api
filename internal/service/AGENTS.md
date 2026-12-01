@@ -70,6 +70,18 @@
     （空 = 探全部账号，就是 fail-open）；
   - worker ⇒ 该规则整条跳过 + `targets_corrupt` 计数 + 推进它的历史命中集到期，
     其它规则照跑（见 `probe_rule_worker.go`）。
+- **脏 labels 三面**（库内 jsonb 解析失败，`repository.ProbeRuleRow.LabelsErr` 逐条
+  携带 + `domain.ProbeRule.LabelsCorrupt` 同点置位；与 `targets_corrupt` 是**两个
+  独立位**，成因与处置都不同）：
+  - 展示面（`ListProbeRules`/`GetProbeRule`）⇒ 200，`labels={}` + `labels_corrupt=true`
+    （`{}` 是「这条规则不打任何 label」的**合法值**，所以必须靠标记位区分「没声明」与
+    「读不懂」）；
+  - 行为面（保存/测试，经 `probeRuleLabels` **唯一入口**）⇒ 400：`{}` 若被当成解析结果
+    会让测试回执把「读不懂」显示成「没声明」；**文案点名具体 label 的解析错误**
+    （`cause` 是仓储的 `LabelsErr`，括注进文案、不进错误链——`ErrInvalidInput` 仍是
+    400 面唯一哨兵）；
+  - worker ⇒ 该规则整条跳过 + `labels_corrupt` 计数（`/ops/workers` 的
+    `probeRules.labels_corrupt`），其它规则照跑。
 - **条件投影刷新**（`probe_rule_conditions.go`，`refreshProbeConditions` 是唯一入口，
   **未导出**）：触发点只有两处——worker 每 tick 批末（本 tick 真探过的账号）与规则
   编辑/删除的历史命中集（事件驱动）。第 ② 个触发点的两条写路径**同构**：历史命中集
@@ -102,8 +114,9 @@
   不得命中；删掉 (c) 面 SQL 的 `f.kind = 'answer'` 即红 / 脏 `when` 不得命中也不得 500）
   与 `TestProbeLabelsPerRuleThreshold`（阈值 5 + 计数 3 不命中、同账号再来阈值 3 的
   声明才命中；把阈值换成字面量即红）。
-- **label 的求值来源**：`ProbeRuleRunResult.Labels` 由 service 用
-  `rule.Labels.Match(state)` 求得（旁注没有落库行 ⇒ `Kind` 与声明都取 `rule`），
+- **label 的求值来源**：`ProbeRuleRunResult.Labels` 由 service 经 `probeRuleLabels`
+  （行为面**唯一入口**：脏值 fail-closed ⇒ 400，文案点名具体 label 的解析错误）取得
+  声明后 `Match(state)` 求得（旁注没有落库行 ⇒ `Kind` 与声明都取 `rule`），
   handler 只搬运；状态列表的声明与 kind 由仓储 join 带回（`ProbeRuleState.Labels` /
   `.Kind`，导出但不进契约，handler 用 `state.Labels.Match(state)`）。
   服务层不写死任何 label key/value/阈值，也不做内联比较。门禁：
