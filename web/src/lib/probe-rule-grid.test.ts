@@ -2,46 +2,62 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-// probe-rule-grid.test.ts —— 钉住「哪种失败亮红灯」的口径。
+// probe-rule-grid.test.ts —— 钉住「哪种失败亮红灯」与「labels 编辑器的装配」两条口径。
 //
 // 这是本页唯一有语义的地方：如果前端自己比较 consecutive_answer_failures 与某个阈值，
 // 它就与后端成了两个真值源（改后端不改前端 ⇒ 格子颜色撒谎）。因此这里钉的是
-// 「只读事实 + 只读后端派生的 degraded」而不是「自己算」。
+// 「只读事实 + 只读服务端派生的 labels」而不是「自己算」。
 //
-// 契约面（spec probe-facts-only §4.3 / §8.3 #7）：`outcome`/`reason` 已从
-// `ProbeRuleState` 删除，格子颜色只能由 `assertion_status` + `preview_truncated`
-// 表达；阈值是**规则级**输入（1..100，缺省 3，非 answer 恒 0）。
+// 契约面（spec probe-facts-only §4.3 / spec probe-labels-picker §4.2 §4.5）：
+// `outcome`/`reason` 已从 `ProbeRuleState` 删除；0013 之后**也没有 `degraded` 布尔**
+// ——格子颜色只能由 `assertion_status` + `preview_truncated` + `labels` 表达，而
+// labels 是**规则声明的数据**（阈值随规则声明走，前端不复制）。
 
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import {
-  DEFAULT_DEGRADED_THRESHOLD,
-  MAX_DEGRADED_THRESHOLD,
-  MIN_DEGRADED_THRESHOLD,
+  PROBE_LABEL_DEGRADED,
+  PROBE_LABEL_QUALITY,
+  PROBE_LABEL_ROW_INVALID_KEY,
+  addLabelRow,
   cellTone,
   cellToneClass,
   cellToneLabelKey,
-  countDegraded,
-  degradedThresholdInvalid,
-  degradedThresholdRequired,
+  countLabel,
+  emptyLabelRow,
   groupStatesByAccount,
+  labelEntries,
+  labelFactInert,
+  labelRowsInvalid,
+  labelsToBody,
+  labelsToRows,
+  removeLabelRow,
+  ruleLabelEntries,
+  seedLabelRows,
   truncationShare,
+  updateLabelRow,
+  type ProbeLabelRow,
 } from './probe-rule-grid.ts'
 
-// 一个「健康格」的事实基线：断言成立、没有截断、不降智。各用例只改自己关心的那一位，
-// 这样「判据到底看了什么」在测试里是一目了然的（不是靠堆字段碰运气）。
-const PASS_CELL = { assertion_status: 'true', preview_truncated: false, degraded: false } as const
+// 一个「健康格」的事实基线：断言成立、没有截断、无派生 label。各用例只改自己关心的
+// 那一位，这样「判据到底看了什么」在测试里是一目了然的（不是靠堆字段碰运气）。
+const PASS_CELL = { assertion_status: 'true', preview_truncated: false, labels: {} } as const
+
+// 「种子 label 命中」的格子事实基线（上一轮答错到阈值，本轮超时/未答）。
+const DEGRADED_LABELS = { [PROBE_LABEL_QUALITY]: PROBE_LABEL_DEGRADED } as const
 
 test('assertion_status=true 恒为绿档（不论其它事实位怎么变）', () => {
   assert.equal(cellTone(PASS_CELL), 'pass')
   // 截断位残留（理论上不可达）也不该把健康格染成灰：pass 先判。
   assert.equal(cellTone({ ...PASS_CELL, preview_truncated: true }), 'pass')
+  // 种子 label 残留同理：绿档格不会因为派生标签变成红灯。
+  assert.equal(cellTone({ ...PASS_CELL, labels: DEGRADED_LABELS }), 'pass')
 })
 
 test('assertion_status=false 是红灯（模型答了但答错，唯一驱动降智）', () => {
-  assert.equal(cellTone({ assertion_status: 'false', preview_truncated: false, degraded: false }), 'answer-fail')
+  assert.equal(cellTone({ assertion_status: 'false', preview_truncated: false, labels: {} }), 'answer-fail')
 })
 
 test('reachability 的确定性失败由琥珀变红（相对 0008..0010 的**有意变更**）', () => {
@@ -55,35 +71,57 @@ test('reachability 的确定性失败由琥珀变红（相对 0008..0010 的**�
   // ⇒ **红**。这是**有意变更**，不是等价改写（`probe-rule-grid.ts` 顶部注释 (a)）；
   // 本断言钉的就是它——把 answer-fail 改成 no-answer（退回琥珀）这里立刻红。
   const reachabilityDeterministicFailure = {
-    // assertion_status / preview_truncated / degraded 是 cellTone 读的全部三位；
+    // assertion_status / preview_truncated / labels 是 cellTone 读的全部三位；
     // error_class 只在注释里出现，前端口径**不得**再按它分流（那是第二份判据）。
     assertion_status: 'false',
     preview_truncated: false,
-    degraded: false,
+    labels: {},
   } as const
   assert.equal(cellTone(reachabilityDeterministicFailure), 'answer-fail',
     'reachability 的确定性失败必须是红灯（相对 0008..0010 的琥珀是有意变更）')
 })
 
-test('degraded 是红灯（后端按行所属规则的阈值派生，前端不自己算）', () => {
-  assert.equal(cellTone({ assertion_status: 'false', preview_truncated: false, degraded: true }), 'answer-fail')
+test('种子 label（probe.quality=degraded）是红灯（服务端按规则声明的 label 派生）', () => {
+  assert.equal(
+    cellTone({ assertion_status: 'false', preview_truncated: false, labels: DEGRADED_LABELS }),
+    'answer-fail',
+  )
+  // 关键回归点（评审 I8 / spec §4.5）：第二分支读的是 `labels[probe.quality]`，
+  // **不是**一个后端不再提供的 `degraded` 影子字段。把这一位换成别的 key 或别的值，
+  // 红灯必须消失——否则说明判据还在读别的东西。
+  assert.equal(cellTone({ assertion_status: 'unknown', preview_truncated: false, labels: {} }), 'no-answer')
+  assert.equal(
+    cellTone({ assertion_status: 'unknown', preview_truncated: false, labels: { [PROBE_LABEL_QUALITY]: 'healthy' } }),
+    'no-answer',
+  )
+  // 其它 label（后端新增的开集键）不参与色调判定：只有种子 label 有警示档。
+  assert.equal(
+    cellTone({ assertion_status: 'unknown', preview_truncated: false, labels: { 'probe.slow': 'true' } }),
+    'no-answer',
+  )
 })
 
 test('assertion_status=unknown 且未截断是琥珀（凭据/限流/超时：模型质量未知）', () => {
-  assert.equal(cellTone({ assertion_status: 'unknown', preview_truncated: false, degraded: false }), 'no-answer')
+  assert.equal(cellTone({ assertion_status: 'unknown', preview_truncated: false, labels: {} }), 'no-answer')
 })
 
 test('preview_truncated 是灰档（我们主动丢数据，不是账号的错）', () => {
-  assert.equal(cellTone({ assertion_status: 'unknown', preview_truncated: true, degraded: false }), 'truncated')
+  assert.equal(cellTone({ assertion_status: 'unknown', preview_truncated: true, labels: {} }), 'truncated')
   // 截断与「答错」理论不同时出现（后端截断即判 unknown），残留时灰档仍优先于红灯。
-  assert.equal(cellTone({ assertion_status: 'false', preview_truncated: true, degraded: false }), 'truncated')
+  assert.equal(cellTone({ assertion_status: 'false', preview_truncated: true, labels: {} }), 'truncated')
 })
 
-test('degraded 优先于事实分歧：降智格永远是红灯', () => {
-  // 可达形态：上一轮答错到阈值（degraded=true），本轮超时（assertion_status=unknown）。
+test('种子 label 优先于事实分歧：降智格永远是红灯', () => {
+  // 可达形态：上一轮答错到阈值（label 命中），本轮超时（assertion_status=unknown）。
   // 若先判事实，这一格会退回琥珀，把「已降智」这个唯一结论藏起来。
-  assert.equal(cellTone({ assertion_status: 'unknown', preview_truncated: false, degraded: true }), 'answer-fail')
-  assert.equal(cellTone({ assertion_status: 'unknown', preview_truncated: true, degraded: true }), 'answer-fail')
+  assert.equal(
+    cellTone({ assertion_status: 'unknown', preview_truncated: false, labels: DEGRADED_LABELS }),
+    'answer-fail',
+  )
+  assert.equal(
+    cellTone({ assertion_status: 'unknown', preview_truncated: true, labels: DEGRADED_LABELS }),
+    'answer-fail',
+  )
 })
 
 test('每档都有独立的样式与 i18n key（不会两档撞色/撞词）', () => {
@@ -95,12 +133,18 @@ test('每档都有独立的样式与 i18n key（不会两档撞色/撞词）', (
   for (const k of keys) assert.match(k, /^grid\./)
 })
 
-test('countDegraded 只看 degraded 布尔', () => {
-  assert.equal(
-    countDegraded([{ degraded: true }, { degraded: false }, { degraded: true }]),
-    2,
-  )
-  assert.equal(countDegraded([]), 0)
+test('countLabel 按 label key/value 计数（泛化的 countDegraded）', () => {
+  const states = [
+    { labels: { [PROBE_LABEL_QUALITY]: PROBE_LABEL_DEGRADED } },
+    { labels: {} },
+    { labels: { [PROBE_LABEL_QUALITY]: PROBE_LABEL_DEGRADED } },
+    { labels: { [PROBE_LABEL_QUALITY]: 'healthy', 'probe.slow': 'true' } },
+  ]
+  assert.equal(countLabel(states, PROBE_LABEL_QUALITY, PROBE_LABEL_DEGRADED), 2)
+  // 换一个 key/value 同样能数（页面只展示种子 label 的计数，但函数不认识字面量）。
+  assert.equal(countLabel(states, 'probe.slow', 'true'), 1)
+  assert.equal(countLabel(states, 'probe.quality', 'nope'), 0)
+  assert.equal(countLabel([], PROBE_LABEL_QUALITY, PROBE_LABEL_DEGRADED), 0)
 })
 
 test('truncationShare 读 preview_truncated（空集为 0，不除零）', () => {
@@ -115,32 +159,6 @@ test('truncationShare 读 preview_truncated（空集为 0，不除零）', () =>
     ]),
     0.25,
   )
-})
-
-test('degraded 阈值：只有 answer 形态需要（其余 kind 恒发 0）', () => {
-  assert.equal(degradedThresholdRequired('answer'), true)
-  assert.equal(degradedThresholdRequired('reachability'), false)
-  assert.equal(degradedThresholdRequired('latency'), false)
-  // 契约常量与后端 domain 同值（0010 的 DEFAULT 3 / CHECK 1..100）。
-  assert.equal(DEFAULT_DEGRADED_THRESHOLD, 3)
-  assert.equal(MIN_DEGRADED_THRESHOLD, 1)
-  assert.equal(MAX_DEGRADED_THRESHOLD, 100)
-})
-
-test('degraded 阈值值域：answer 形态 1..100 的整数，越界/空/非整数都拦', () => {
-  assert.equal(degradedThresholdInvalid('answer', '1'), false)
-  assert.equal(degradedThresholdInvalid('answer', '3'), false)
-  assert.equal(degradedThresholdInvalid('answer', '100'), false)
-  assert.equal(degradedThresholdInvalid('answer', ' 7 '), false, '首尾空格不算非法输入')
-  assert.equal(degradedThresholdInvalid('answer', '0'), true, '0 = 非 answer 的取值，answer 上越界')
-  assert.equal(degradedThresholdInvalid('answer', '101'), true)
-  assert.equal(degradedThresholdInvalid('answer', '-1'), true)
-  assert.equal(degradedThresholdInvalid('answer', ''), true, '留空不得静默变成缺省 3')
-  assert.equal(degradedThresholdInvalid('answer', '3.5'), true)
-  assert.equal(degradedThresholdInvalid('answer', 'abc'), true)
-  // 非 answer 形态输入框被禁用、写面恒发 0 ⇒ 不存在可校验的输入。
-  assert.equal(degradedThresholdInvalid('latency', ''), false)
-  assert.equal(degradedThresholdInvalid('reachability', '999'), false)
 })
 
 test('groupStatesByAccount 按账号聚行并按 ruleId 稳定排序', () => {
@@ -159,47 +177,226 @@ test('groupStatesByAccount 按账号聚行并按 ruleId 稳定排序', () => {
 })
 
 // ============================================================================
+// label 面：派生（读）与声明（写）两个形状的判据必须同源
+// ============================================================================
+
+test('labelEntries（派生面）与 ruleLabelEntries（声明面）对种子 label 判据同源', () => {
+  const derived = labelEntries({ [PROBE_LABEL_QUALITY]: PROBE_LABEL_DEGRADED })
+  const declared = ruleLabelEntries({
+    [PROBE_LABEL_QUALITY]: { value: PROBE_LABEL_DEGRADED, when: { min_consecutive_answer_failures: 3 } },
+  })
+  assert.deepEqual(declared, derived, '两个面形状不同，但展开结果必须一致（同一对常量、同一判据）')
+  assert.equal(declared[0].degraded, true)
+  // 其它 key/value 不是警示档（开集：后端新增 label 不影响警示色）。
+  assert.equal(ruleLabelEntries({ 'probe.slow': { value: 'true', when: { min_latency_ms: 5000 } } })[0].degraded, false)
+  assert.deepEqual(ruleLabelEntries(undefined), [])
+  assert.deepEqual(ruleLabelEntries({}), [])
+})
+
+// ============================================================================
+// labels 编辑器（spec §4.5 第一段）：增删改一行 / 校验 / 序列化 / 回填
+// ============================================================================
+
+const SEED_ROW: ProbeLabelRow = {
+  key: PROBE_LABEL_QUALITY,
+  value: PROBE_LABEL_DEGRADED,
+  fact: 'min_consecutive_answer_failures',
+  threshold: '3',
+}
+
+test('种子初值：新建 answer 规则带种子 label，其它 kind 为空', () => {
+  assert.deepEqual(seedLabelRows('answer'), [SEED_ROW])
+  assert.deepEqual(seedLabelRows('reachability'), [], '非 answer 初值必须是 {}（服务端不种子）')
+  assert.deepEqual(seedLabelRows('latency'), [])
+})
+
+test('增删改一行：不可变更新，越界不炸', () => {
+  const rows = seedLabelRows('answer')
+  const added = addLabelRow(rows)
+  assert.equal(added.length, 2)
+  assert.equal(rows.length, 1, '必须返回新数组（表单状态是不可变更新）')
+  assert.deepEqual(added[1], emptyLabelRow(), '新行事实缺省取「任何 kind 都自增」的那条')
+
+  const updated = updateLabelRow(added, 1, { key: 'probe.cost', value: 'expensive' })
+  assert.equal(updated[1].key, 'probe.cost')
+  assert.equal(updated[0].key, PROBE_LABEL_QUALITY, '不能动别的行')
+
+  assert.deepEqual(removeLabelRow(updated, 0), [updated[1]])
+  assert.deepEqual(removeLabelRow(rows, 99), rows, '越界 = 原样返回')
+  assert.deepEqual(updateLabelRow(rows, 99, { key: 'x' }), rows)
+})
+
+test('校验：文法/阈值/同 key 不同 value 都在前端拦下（服务端仍是权威）', () => {
+  assert.equal(labelRowsInvalid([]), null, '空 = 合法（不声明任何 label）')
+  assert.equal(labelRowsInvalid([SEED_ROW]), null)
+
+  const bad = (patch: Partial<ProbeLabelRow>) =>
+    labelRowsInvalid([{ ...SEED_ROW, ...patch }])
+  assert.equal(bad({ key: '' }), PROBE_LABEL_ROW_INVALID_KEY.keyRequired)
+  assert.equal(bad({ key: 'quality' }), PROBE_LABEL_ROW_INVALID_KEY.keyInvalid, '至少一段命名空间')
+  assert.equal(bad({ key: 'Probe.Quality' }), PROBE_LABEL_ROW_INVALID_KEY.keyInvalid, '大写不合法')
+  assert.equal(bad({ value: '' }), PROBE_LABEL_ROW_INVALID_KEY.valueRequired)
+  assert.equal(bad({ value: 'Degraded' }), PROBE_LABEL_ROW_INVALID_KEY.valueInvalid)
+  assert.equal(bad({ value: 'a'.repeat(33) }), PROBE_LABEL_ROW_INVALID_KEY.valueInvalid, '≤32 字节')
+  assert.equal(bad({ threshold: '' }), PROBE_LABEL_ROW_INVALID_KEY.thresholdInvalid)
+  assert.equal(bad({ threshold: '0' }), PROBE_LABEL_ROW_INVALID_KEY.thresholdInvalid, '0 会让判据恒真')
+  assert.equal(bad({ threshold: '-1' }), PROBE_LABEL_ROW_INVALID_KEY.thresholdInvalid)
+  assert.equal(bad({ threshold: '1.5' }), PROBE_LABEL_ROW_INVALID_KEY.thresholdInvalid)
+  assert.equal(bad({ threshold: 'abc' }), PROBE_LABEL_ROW_INVALID_KEY.thresholdInvalid)
+  assert.equal(bad({ threshold: ' 7 ' }), null, '首尾空格不算非法输入')
+  // 同一个 key 只能有一个 value（wire 形状是对象，静默丢一半比报错更糟）。
+  assert.equal(
+    labelRowsInvalid([SEED_ROW, { ...SEED_ROW, value: 'worse' }]),
+    PROBE_LABEL_ROW_INVALID_KEY.valueConflict,
+  )
+  // 同一个 key 的**多条事实**是合法的（服务端允许 1..3 条 AND）。
+  assert.equal(labelRowsInvalid([SEED_ROW, { ...SEED_ROW, fact: 'min_consecutive_failures' }]), null)
+})
+
+test('序列化：同 key 的多行合并成一条 spec 的多条事实（AND），空 = {}', () => {
+  assert.deepEqual(labelsToBody([]), {}, '空编辑器 = 合法状态，不是「未设置」')
+  assert.deepEqual(labelsToBody([SEED_ROW]), {
+    [PROBE_LABEL_QUALITY]: { value: PROBE_LABEL_DEGRADED, when: { min_consecutive_answer_failures: 3 } },
+  })
+  const merged = labelsToBody([
+    SEED_ROW,
+    { ...SEED_ROW, fact: 'min_consecutive_failures', threshold: '5' },
+    { key: 'probe.cost', value: 'expensive', fact: 'min_latency_ms', threshold: '2000' },
+  ])
+  assert.deepEqual(merged, {
+    [PROBE_LABEL_QUALITY]: {
+      value: PROBE_LABEL_DEGRADED,
+      when: { min_consecutive_answer_failures: 3, min_consecutive_failures: 5 },
+    },
+    'probe.cost': { value: 'expensive', when: { min_latency_ms: 2000 } },
+  })
+  assert.equal(typeof (merged[PROBE_LABEL_QUALITY].when.min_latency_ms), 'undefined',
+    '不同 key 的事实不得串味')
+})
+
+test('回填：读面的 labels 拆成一行一条事实（往返无损，键序稳定）', () => {
+  assert.deepEqual(labelsToRows(undefined), [])
+  assert.deepEqual(labelsToRows({}), [])
+  // 单事实 → 一行；键升序（跨刷新行序稳定）。
+  assert.deepEqual(
+    labelsToRows({
+      'probe.cost': { value: 'expensive', when: { min_latency_ms: 2000 } },
+      [PROBE_LABEL_QUALITY]: { value: PROBE_LABEL_DEGRADED, when: { min_consecutive_answer_failures: 3 } },
+    }),
+    [
+      { key: 'probe.cost', value: 'expensive', fact: 'min_latency_ms', threshold: '2000' },
+      SEED_ROW,
+    ],
+  )
+  // 往返：labelsToRows(labelsToBody(rows)) 与 rows 等价，规范化顺序 = key 升序 +
+  // 事实按词表序（否则每次打开对话框行序都会跳）。
+  const rows: ProbeLabelRow[] = [
+    SEED_ROW,
+    { ...SEED_ROW, fact: 'min_consecutive_failures', threshold: '5' },
+    { key: 'probe.cost', value: 'expensive', fact: 'min_latency_ms', threshold: '2000' },
+  ]
+  assert.deepEqual(labelsToRows(labelsToBody(rows)), [
+    rows[2],
+    { ...SEED_ROW, fact: 'min_consecutive_failures', threshold: '5' },
+    SEED_ROW,
+  ])
+})
+
+test('哑弹提示：min_consecutive_answer_failures 只在 answer kind 生效（仅 UI 引导）', () => {
+  assert.equal(labelFactInert('answer', 'min_consecutive_answer_failures'), false)
+  assert.equal(labelFactInert('reachability', 'min_consecutive_answer_failures'), true)
+  assert.equal(labelFactInert('latency', 'min_consecutive_answer_failures'), true)
+  // 另外两条事实与 kind 无关（所有 kind 都自增/都记时延）。
+  assert.equal(labelFactInert('reachability', 'min_consecutive_failures'), false)
+  assert.equal(labelFactInert('latency', 'min_latency_ms'), false)
+})
+
+// ============================================================================
 // probe-rules.tsx 源码 tripwire（本项目无 jsdom/RTL，组件形状只能钉在源码上）
 // ============================================================================
 //
 // 这一节守的是「已删字段是否真的从页面上消失了」与「新字段是否真的接上了」——
-// 两者都是 tsc 只能部分覆盖的：`verdict?.outcome ?? '-'` 这类读法删掉类型就会报错，
-// 但「读的是不是事实列」只有源码能表达。
+// 两者都是 tsc 只能部分覆盖的：`verdict?.labels` 这类读法删掉类型就会报错，
+// 但「读的是不是事实列 / 装配是否走 lib 纯函数」只有源码能表达。
 
 const page = readFileSync(new URL('../pages/probe-rules.tsx', import.meta.url), 'utf8')
 
-test('页面不再读已删的 outcome/reason（状态格与测试弹窗两面）', () => {
-  for (const re of [/cell\.reason\b/, /cell\.outcome\b/, /verdict\?\.outcome\b/, /verdict\?\.reason\b/]) {
-    assert.equal(re.test(page), false, `页面仍在读 ${re}：outcome/reason 已从 ProbeRuleState 删除`)
+test('页面不再读已删的 outcome/reason/degraded（状态格与测试回执两面）', () => {
+  for (const re of [
+    /cell\.reason\b/,
+    /cell\.outcome\b/,
+    /verdict\?\.outcome\b/,
+    /verdict\?\.reason\b/,
+    // 0013 之后 `degraded` 布尔已从 ProbeRuleState/ProbeRuleVerdict 删除：
+    // 任何 `cell.degraded` / `v?.degraded` 都是影子字段（评审 I8）。
+    /cell\.degraded\b/,
+    /v\?\.degraded\b/,
+    /\.degraded_threshold\b/,
+  ]) {
+    assert.equal(re.test(page), false, `页面仍在读 ${re}：该字段已从契约删除`)
   }
   assert.equal(/t\('probeRules\.verdict\.(outcome|reason|emptyReason)'\)/.test(page), false,
     'verdict 的 outcome/reason/emptyReason 文案已退役')
 })
 
-test('测试弹窗改读事实列（availability/assertion/preview_truncated/degraded）', () => {
+test('测试回执改读事实列（availability/assertion/preview_truncated/labels）', () => {
   // `v` 是 verdict 的局部别名（`const v = result.verdict`）：先锚住这层别名，否则
-  // 下面四条断言可能在读别的对象。
+  // 下面几条断言可能在读别的对象。
   assert.match(page, /const v = result\.verdict/, '测试回执必须从 verdict 读事实')
   assert.match(page, /v\?\.availability_status/, 'verdict 必须展示可用性事实')
   assert.match(page, /v\?\.assertion_status/, 'verdict 必须展示断言事实')
   assert.match(page, /v\?\.preview_truncated/, 'verdict 必须展示截断事实')
-  assert.match(page, /v\?\.degraded/, 'verdict 的降智标记读服务端派生值')
+  assert.match(page, /labelEntries\(v\?\.labels\)/, 'verdict 的派生标签必须走 labelEntries（开集渲染）')
   assert.match(page, /v\?\.error_class/, 'verdict 的错误面必须来自事实列')
   assert.match(page, /v\?\.status_code/, 'verdict 的 HTTP 状态必须来自事实列')
   assert.equal(/consecutive_answer_failures\s*>=/.test(page), false, '前端不得复制降智阈值')
 })
 
-test('表单接上 degraded_threshold：answer 启用、其余 kind 禁用并恒发 0', () => {
-  assert.match(page, /degraded_threshold:/, 'toBody 必须发 degraded_threshold')
-  assert.match(page, /disabled=\{!degradedThresholdRequired\(form\.kind\)\}/, '非 answer 形态必须禁用输入')
-  assert.match(page, /degradedThresholdInvalid\(form\.kind,/, '阈值非法时必须拦住保存')
-  assert.match(page, /t\('probeRules\.fields\.degradedThreshold'\)/, '阈值需要有文案')
-  assert.match(page, /t\('probeRules\.fields\.degradedThresholdInvalid'\)/, '校验失败文案必须走 i18n')
-  assert.match(page, /DEFAULT_DEGRADED_THRESHOLD/, '缺省值必须来自契约常量（= 3），不在页面里写死')
+test('表单接上 labels 编辑器：写面/回填/校验/增删都走 lib 纯函数', () => {
+  // 写面：labels 由 labelsToBody 装配，且页面里**没有**任何规则级阈值字段。
+  assert.match(page, /labels:\s*labelsToBody\(form\.labels\)/, 'toBody 必须发 labels（走 lib 序列化）')
+  assert.equal(/degraded_threshold:|degradedThreshold:/.test(page), false, '规则级阈值字段已删除')
+  assert.equal(/DEFAULT_DEGRADED_THRESHOLD|MIN_DEGRADED_THRESHOLD|MAX_DEGRADED_THRESHOLD/.test(page), false,
+    '三个阈值常量已删除（不再有跨语言数字契约）')
+  // 回填：读面 labels → 编辑器行。
+  assert.match(page, /labels:\s*labelsToRows\(rule\.labels\)/, '编辑态必须从读面 labels 回填')
+  // 初值：新建 answer 规则的种子 label 来自 lib（不在页面里写死 key/value）。
+  assert.match(page, /labels:\s*seedLabelRows\(DEFAULT_KIND\)/, '新建规则必须带种子初值')
+  assert.equal(new RegExp(`'${PROBE_LABEL_QUALITY}'`).test(page), false,
+    '页面不得写死 label key 字面量（只能经 lib 常量/种子）')
+  // 校验：第一条不合法行拦住保存。
+  assert.match(page, /const labelsInvalid = labelRowsInvalid\(form\.labels\)/)
+  assert.match(page, /labelsInvalid === null/)
+  // 增删行。
+  assert.match(page, /addLabelRow\(f\.labels\)/)
+  assert.match(page, /removeLabelRow\(f\.labels, index\)/)
+  assert.match(page, /updateLabelRow\(f\.labels, index,/)
+  // 事实下拉：3 项封闭词表 + 非 answer kind 置灰 + 提示。
+  assert.match(page, /PROBE_LABEL_FACTS\.map/)
+  assert.match(page, /disabled=\{labelFactInert\(form\.kind, fact\)\}/, '非 answer kind 的 answer 事实必须置灰')
+  assert.match(page, /labelFactInert\(form\.kind, row\.fact\)/)
+  assert.match(page, /t\('probeRules\.labels\.answerOnly'\)/, '哑弹必须有提示（仅 UI 引导）')
+  // 阈值输入的下限直接写在表单里（min=1），不是 lib 常量。
+  assert.match(page, /min=\{1\}/)
 })
 
-test('状态格的降智徽标读 degraded（服务端派生值），且截断占比读 preview_truncated', () => {
-  assert.match(page, /cell\.degraded/, '降智徽标必须读服务端派生的 degraded')
+test('列表行与状态格的 label 徽标走 labelEntries，脏值两件事各自独立', () => {
+  // 规则声明面（列表行）：开集渲染 + 种子警示色。
+  assert.match(page, /ruleLabelEntries\(rule\.labels\)/, '列表行必须渲染规则声明的 label')
+  // 状态格：派生面（读面给什么渲染什么）。
+  assert.match(page, /labelEntries\(cell\.labels\)/, '状态格徽标必须走派生 labels')
+  assert.match(page, /countLabel\(states, PROBE_LABEL_QUALITY, PROBE_LABEL_DEGRADED\)/,
+    '页头计数走泛化的 countLabel + 种子 label')
+  // labels_corrupt 与 targets_corrupt 是两个独立位：两个都要判、都要禁用测试。
+  assert.match(page, /rule\.labels_corrupt/, '必须先判 labels_corrupt（它也返回 labels: {}）')
+  assert.match(page, /t\('probeRules\.labels\.corrupt'\)/)
+  assert.match(page, /t\('probeRules\.labels\.corruptHint'\)/)
+  assert.match(page, /disabled=\{runOnce\.isPending \|\| rule\.targets_corrupt \|\| rule\.labels_corrupt\}/,
+    '行为面会 400 ⇒ 两个脏值位任一为真都必须禁用测试按钮')
+})
+
+test('状态格的降智徽标读 labels（服务端派生值），且截断占比读 preview_truncated', () => {
+  assert.match(page, /entry\.degraded \? 'destructive' : 'outline'/, '警示色只给种子 label')
   assert.match(page, /truncationShare\(states\)/, '页头占比必须走同一份纯函数')
   assert.match(page, /t\('probeRules\.summary\.truncatedHint'\)/, '分子/分母定义必须写进 i18n 并渲染')
 })
