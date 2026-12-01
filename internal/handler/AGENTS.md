@@ -49,22 +49,28 @@
 - `account_conditions.go`：`GET /accounts/{id}/conditions` 的唯一实现。响应里有两个
   **不同时点**的同一份观测，契约明示、handler 不做对齐/合并：`items` = `account_conditions`
   的批末快照（`probe.availability` / `probe.assertion`），`labels` = 由
-  `probe_rule_state` **现算**的派生标签（当前只有 `probe.quality=degraded`，阈值取
-  `domain.ProbeDegradedThreshold()`，本层不复制数字）。两者判据**同源**（labels 现算走
-  仓储的 `HasFreshDegradedCondition`，与条件聚合同一 fresh 片段：`probed_at` 非空 +
-  规则/身份代际双向 fencing），因此差异只来自时间窗：≤1 个探测 interval，且方向恒为
-  **labels 不旧于 items**（现算 vs 最近一次刷新）。两者不得改用「只有 outcome/计数的
-  degraded 筛选」——那会让停用/编辑（revision+1）后或 0008 遗留格（`probed_at IS NULL`）
-  永久挂着 `degraded`。越域/缺失一律 404（走既有账号读面的作用域谓词，与
+  `probe_rule_state` **现算**的派生标签（当前只有 `probe.quality=degraded`，判据 =
+  `degraded_threshold > 0 AND 连续答错 >= degraded_threshold`，阈值取自**行所属规则**
+  的 `r.degraded_threshold` 列，本层不复制数字、不写阈值）。两者判据**同源**（labels
+  现算走仓储的 `HasFreshDegradedCondition`，与条件聚合同一 fresh 片段：`probed_at`
+  非空 + 规则/身份代际双向 fencing），因此差异只来自时间窗：≤1 个探测 interval，且
+  方向恒为 **labels 不旧于 items**（现算 vs 最近一次刷新）。两者不得改用「只有计数、
+  没有 fresh 判据」的 degraded 筛选——那会让停用/编辑（revision+1）后或 0008 遗留格
+  （`probed_at IS NULL`）永久挂着 `degraded`。越域/缺失一律 404（走既有账号读面的作用域谓词，与
   `/accounts/{id}/ext` 同构）；条件读不出来 ⇒ 500，**绝不**返回空列表伪装「无条件」。
   `type`/`status` 只做字符串→枚举转换；未知/空 status 归一成 `unknown`（三态里唯一
   安全的默认）。
 - `probe_rule.go` 的视图映射是**纯搬运**：`targets` 的空维度映射成 nil 指针（生成的
   `*[]int64` + omitempty ⇒ 省略键，与库内规范形一致）；`target_summary` 三维恒非 nil
   （required 数组不得是 null）；`targets_corrupt` 与 `targets={}` 同帧返回；状态格的
-  七事实列原样透传、`probed_at` 可空（遗留行是 JSON null）；`ProbeRuleVerdict` 由
-  `domain.Observation` 装配（`domain.Judge` 已删除，不得复活），其 `degraded` 只取
-  `Observation.IsDegraded()`——本层**不得**再写一遍「fail 且连续答错 ≥ 阈值」。
+  七事实列原样透传、`probed_at` 可空（遗留行是 JSON null）；状态格**没有**
+  `outcome`/`reason` 字段（0011 之后库里也没有），`degraded` 只取
+  `state.IsDegraded(state.DegradedThreshold)`（阈值是仓储 join 回来的**行所属规则**值，
+  导出但**不进契约**）；`ProbeRuleVerdict` 由 `domain.Observation` 装配（`domain.Judge`
+  已删除，不得复活），其 `degraded` 只取 `Observation.IsDegraded(res.DegradedThreshold)`
+  ——本层**不得**再写一遍「阈值 > 0 且连续答错 ≥ 阈值」，也不得内联比较。
+  `rule_id`/`account_id`/`degraded` 是状态列表仅剩的三个筛选参数（`outcome` 参数已随
+  契约删除，请求里带上它不产生任何过滤）。
 - `pricing_port.go`：`PricingSync` 是**本包声明的消费方接口**（只有 `SyncNow` +
   `Preview` 两个方法，返回 `internal/pricingresult` 的中立结果值）。实现在
   `internal/pricing`（方法集是超集 ⇒ 自动满足），由组合根 `cmd/server` 注入到

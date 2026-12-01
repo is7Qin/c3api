@@ -67,7 +67,8 @@ type ProbeRuleStore interface {
 	ListAccountConditions(ctx context.Context, accountID int64) ([]domain.AccountCondition, error)
 	// HasFreshDegradedCondition 报告该账号是否存在**fresh 且降智**的状态格——读面
 	// labels 的现算判据（§4.3）。判据与条件聚合同一 fresh 片段（probed_at 非空 +
-	// 双向 fencing），阈值取 domain.ProbeDegradedThreshold()；**不是**
+	// 双向 fencing），阈值取**该行所属规则**的 r.degraded_threshold（`threshold > 0`
+	// 即 kind=answer，0 ⇒ 永不降智）；**不是**
 	// ListProbeRuleStates 的 degraded 筛选（那条没有 fencing/probed_at，会让
 	// labels 与 items 永久错位，见 P7-F1）。
 	HasFreshDegradedCondition(ctx context.Context, accountID int64) (bool, error)

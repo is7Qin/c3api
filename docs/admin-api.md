@@ -333,6 +333,7 @@
 - 两轴独立：重新启用不清失效，清除失效不覆盖管理禁用。`failed_at != null` 或 `enabled = false` 的账号不进入任何路由计划热车道，也不被自动探索复活。
 - 两个代际分开：`lifecycle_revision`（C，客户端 CAS 令牌）**每次写入** +1；`identity_revision`（K，身份代际）仅在管理面**身份类写入**真的改变取值时 +1。所有 fenced 端点必须携带 `expected_revision`（即 C），过期 → `409`（重读账号后重试）。在途判定（失效判决 / latch / 健康记录 / continuation 绑定）一律围栏在 (I, K) 上、**不**看 C；SDK 内部 OAuth 自动轮转两个代际都不动——既不失效在途计划，也不失效在途 continuation/fatal fence。
 - 瞬时健康（429 节流 / 短时摘除）**不落账号行**——RuntimeHealth（Redis/本地）态，随代际过期。
+- **探测目标集 = 服务域 ∩ 规则选择器**：`enabled = false`、`deleted_at != null`（软删）或 `failed_at != null`（运行时判死）的账号**不进入周期探测**，也不计入 `target_summary` 的命中数——显式在 `targets` 里点名它们时，id 会出现在 `unmatched` 里（仍不区分「不存在 / 他人 / 已删 / 已判死」）。`POST /accounts/{id}/recover` 清掉 `failed_at` 后账号**自动**重新进入目标集：判死是状态，不是删除。该谓词在 repository 里只有一处实现（`probeBaseAccountPredicate`），周期探测与选择器摘要同源渲染。
 - **失效恢复须知（SDK 接入账号——codex-oauth / codex-pat）**：凭据被判死后 `/recover` 只清失效字段并置 PROBING（探针环接管，READY 前不吃正常流量）——若凭据确已判死，请求面仍恒失败并再次判死。**恢复须先重新导入凭据**（`PUT /api/admin/accounts/{id}/ext`，凭据值真变 → 适配层重建 + 身份代际 K +1）才可真正服务——判死凭据不得在未重新导入的情况下复活。
 
 ### fenced 写端点
@@ -1300,6 +1301,37 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 > 配置变更：`scheduler.cooldown_429` / `scheduler.backoff_base` / `scheduler.backoff_max` **已移除**（不向后兼容）——配置含这些键将启动失败（未知键报错）。429 节流、错误摘除与恢复节奏统一由规则引擎的种子规则与自定义 typed 动作（`throttle`/`fail_account`）接管。
 
 ---
+
+## 探测规则 Probe Rules
+
+探测规则是**只读的观测面**：账号 × 规则一格一测，写状态格与账号级条件投影，**不影响路由、不影响调度、不摘账号**。规则本身是普通配置（拥有者作用域内可读写），供应商面路径前缀为 `/api/user/supplier`，语义一致。
+
+| 方法/路径 | 语义 |
+|---|---|
+| `GET/POST /api/admin/probe-rules` | 列表 / 创建 |
+| `PUT/DELETE /api/admin/probe-rules/{id}` | 全量更新（revision 因此推进，旧状态格随之作废）/ 删除（状态格级联） |
+| `POST /api/admin/probe-rules/{id}/run` | **人工试跑**：不落库、不推进状态机，回执带上游原文（`test`）与事实旁注（`verdict`）；无可探账号时 `skipped=true` 且两者为 `null` |
+| `GET /api/admin/probe-rules/states` | 账号 × 规则状态格（分页）；参数 `rule_id` / `account_id` / `degraded` / `limit` / `offset` |
+| `GET /api/admin/accounts/{id}/conditions` | 账号级条件投影（`items` = 批末快照，`labels` = 现算派生标签） |
+
+**规则字段**（`ProbeRule` / `ProbeRuleInput`）：
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `targets` | object | 三维选择器 `{groups[], templates[], accounts[]}`：维度内 OR、维度间 AND、空维度 = 不约束、三维全空 = 拥有者作用域内全部账号。单维 ≤200、合计 ≤500；引用不命中者 fail-closed（不探测），并在读面 `target_summary.unmatched` 里报出 |
+| `format` | enum | 四种文本格式（`openai-images` / `openai-search` 不进规则面） |
+| `kind` | enum | `answer` / `reachability` / `latency`；`kind != answer` 时 `expect_regex` 必须为空 |
+| `latency_budget_ms` | integer | `kind=latency` 必填 ≥1；其它 kind 必须为 0（DB CHECK 双向等价） |
+| **`degraded_threshold`** | integer | **降智阈值**：连续答错几次算降智。`kind=answer` 时 1..100、缺省 **3**；其它 kind 必须为 0（`0` = 不适用，**不是**"每次都降智"）。阈值是「降智」的唯一旋钮：同一账号在两条 `answer` 规则下可以得出两个不同结论 |
+| `expect_regex` | string | 空串 = 只要求 probe 成功；非空须为可编译的 RE2 |
+
+**状态格**（`ProbeRuleState`）只装**观测事实**，不装结论：`availability_status` / `assertion_status` / `latency_ms` / `status_code` / `error_class` / `preview_truncated` / `probed_at`（可空：本版本之前的行没有真观测时刻）+ 两个计数（`consecutive_failures` / `consecutive_answer_failures`）+ 服务端派生的 `degraded`。**`outcome` / `reason` 已删除**（迁移 `0011_probe_legacy_contract`），`degraded` 从不落库：`degraded ≡ kind='answer' AND consecutive_answer_failures >= degraded_threshold`，阈值取自**该行所属规则**。
+
+- `pass` 会把两个计数清零 ⇒ `consecutive_answer_failures > 0` 已隐含「当前结论不是 pass」，派生谓词不再看断言列。
+- 答错（probe 成功、断言不成立）只推进两个计数、`error_class` 为空；凭据过期/超时/上游错误等**永久性条件**只推进 `consecutive_failures`，不计入降智。
+- 预览被截断 ⇒ `preview_truncated=true`、`assertion_status=unknown`（不可判定，不当作答错）。
+- 账号级 `labels` 只认 **fresh** 行（`probed_at` 非空 + 双向 fencing），与 `items` 同一份判据。
+
 
 ## 路由观测 Routing
 

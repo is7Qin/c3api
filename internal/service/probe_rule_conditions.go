@@ -36,7 +36,8 @@ const probeConditionsRefreshTimeout = 30 * time.Second
 
 // condition label 词表（§4.3）。只读派生、不落库。
 //
-// 阈值的唯一来源是 domain.ProbeDegradedThreshold()；这里只放**名字**。
+// 这里只放**名字**：降智判据（含阈值来源）是仓储那条 fresh SQL 与本包的纯委托，
+// service 不认识任何阈值数字。
 const (
 	probeLabelQuality  = "probe.quality"
 	probeLabelDegraded = "degraded"

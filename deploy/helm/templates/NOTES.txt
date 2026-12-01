@@ -33,3 +33,21 @@ Port:    {{ $svcPort }} (container listens on :{{ .Values.app.port }})
    alive and NotReady instead of crash-looping. Back up external PostgreSQL
    before upgrading. An older database needs a one-time `-migrate adopt
    --snapshot 0001` first (see the chart README).
+
+5. Required one-time step for THIS release (first `*_contract` migration in the
+   tree, RequiredVersion 11): `0011_probe_legacy_contract` deletes
+   probe_rule_state.outcome/reason and probe_rules.group_id. The Job above never
+   passes `-allow-contract`, so run it by hand BEFORE the new image rolls out:
+     scale the old replicas to 0
+     kubectl run c3api-migrate-contract --rm -it --restart=Never \
+       --image=<this release's image> -- -config "" -migrate up -allow-contract
+     helm upgrade ...   (start the new replicas)
+   (compose: `docker compose run --rm app -migrate up -allow-contract`.)
+   Three consequences: ① a running OLD pod does not become readonly (the schema
+   verdict is startup-only) — it keeps serving and answers 42703 on the probe
+   surfaces; ② hence the order above — expect one controlled interruption, and
+   an old pod that restarts after the contract is judged readonly; ③ the step is
+   irreversible (group_id history and the outcome/reason mirrors are discarded;
+   `-migrate down` restores the shape only), so no rollback to a pre-contract
+   image. A fresh install needs the same step: plain `-migrate up` on an empty
+   database is refused by the same gate.
