@@ -71,6 +71,15 @@
   ——本层**不得**再写一遍「阈值 > 0 且连续答错 ≥ 阈值」，也不得内联比较。
   `rule_id`/`account_id`/`degraded` 是状态列表仅剩的三个筛选参数（`outcome` 参数已随
   契约删除，请求里带上它不产生任何过滤）。
+  **规则的每个契约字段都必须双向搬运**：`probeRuleView` 要投影 `degraded_threshold`
+  （required 且不 omitempty，漏了就是恒 0 的假值——而 0 是「非 answer 规则」的合法取值，
+  错了也看不出）、`probeRuleInputFrom` 要读 `in.DegradedThreshold`（漏了用户传的 5 会被
+  服务层缺省成 3，写面照旧 200 = 静默数据丢失）。这两条是 P6 的两个 Critical（C1/C2）：
+  契约生成对了、`go generate` 零漂移、字段名 grep 全绿，但功能不可用。门禁：
+  `TestProbeRuleContractKeysAllProjected`（AST 门：`ProbeRule`/`ProbeRuleInput` 的**每个**
+  json 键都必须在对应搬运函数体里出现，且必须覆盖 `degraded_threshold` 本身）、
+  `TestProbeRuleDegradedThresholdRoundTrip`（真库端到端：POST 5 ⇒ 响应/GET/DB 都是 5，
+  PUT 缺键 ⇒ 3）。
 - `pricing_port.go`：`PricingSync` 是**本包声明的消费方接口**（只有 `SyncNow` +
   `Preview` 两个方法，返回 `internal/pricingresult` 的中立结果值）。实现在
   `internal/pricing`（方法集是超集 ⇒ 自动满足），由组合根 `cmd/server` 注入到
@@ -124,6 +133,8 @@ go test ./internal/handler/ ./internal/httpface/ -count=1
 go test -count=1 -run 'TestDeriveAccountIDTypes|NilResolverDegrades|UsageClassificationByKind' ./internal/handler/
 # 装配门禁（cmd/server）：端口必须经 OpsOptions 构造注入
 go test -count=1 -run TestAccountIDResolverCtorWiring ./cmd/server/
+# 探测规则投影门：契约字段双向搬运（AST）+ degraded_threshold 真库往返
+go test -count=1 -run 'TestProbeRuleContractKeysAllProjected|TestProbeRuleDegradedThresholdRoundTrip' ./internal/handler/
 # 直接 import 必须为空（传递依赖见上文说明）
 go list -f '{{join .Imports "\n"}}' ./internal/handler | rg -x 'github.com/is7qin/c3api/internal/sdkbridge'
 ```
