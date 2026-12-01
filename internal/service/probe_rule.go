@@ -55,21 +55,27 @@ type ProbeRuleInput struct {
 	Kind string
 	// LatencyBudgetMS 只在 kind=latency 时为正（≥1）；其它 kind 必须为 0。
 	LatencyBudgetMS int
-	// DegradedThreshold 是降智阈值：kind=answer 时 1..100（0/缺省 = 3）；其它 kind
-	// 必须为 0（0 表示「不适用」而不是「每次探测都降智」）。
-	DegradedThreshold int
-	IntervalS         int
-	Enabled           bool
+	// Labels 是**这条规则声明的 label**（key → {value, when}）。缺省 = 空（该规则不打
+	// 任何 label，合法状态）。
+	//
+	// 服务端**不种子**（spec probe-labels-picker §4.4）：缺省就是没有 label。
+	// 「新建 answer 规则默认带 `probe.quality=degraded`」是**前端**的表单初值——
+	// 在此处再造一个隐式默认就是第二份口径（而且它与「用户显式清空 label」无法区分）。
+	Labels    domain.ProbeLabels
+	IntervalS int
+	Enabled   bool
 }
 
 // ProbeRuleStateQuery 是状态格列表的过滤条件。
 type ProbeRuleStateQuery struct {
 	RuleID    int64
 	AccountID int64
-	// DegradedOnly 只取降智格（判据在数据层，按**该行规则的阈值**现算）。
-	DegradedOnly bool
-	Limit        int
-	Offset       int
+	// LabelFilter 非 nil 时只取命中该 label 的格子（`label=key=value` 参数的解析结果，
+	// 由 `domain.ParseLabelKeyValue` 产生）。判据在数据层（SQL 谓词），与
+	// `domain.ProbeLabels.Match` 同一份语义（spec §4.3(a)/(b)）。
+	LabelFilter *domain.ProbeLabelKeyValue
+	Limit       int
+	Offset      int
 }
 
 // ProbeRuleRunResult 是规则测试的回执（spec §5.1：原样回执 + 观测旁注）。
@@ -87,10 +93,12 @@ type ProbeRuleRunResult struct {
 	// Observation 是观测旁注（**不落库**）：与巡检同一个 domain.Observe 输出，
 	// 因此「按测试按钮看到的判定」与「巡检会写下的判定」不可能分叉。
 	Observation *domain.Observation
-	// DegradedThreshold 是本次判定用的阈值（**来自规则本身**）：旁注没有落库行，
-	// `Observation` 也不携带阈值，因此调用方要算 `degraded` 只能从这里取。
-	// 0 = 非 answer 规则（该情形下 `degraded` 恒 false）。
-	DegradedThreshold int
+	// Labels 是本次观测在**规则自己声明的 label** 上求值的结果（key → value，空 = 无）。
+	//
+	// 由服务层用 `rule.Labels.Match(state)` 求得（`state.Kind` 取 `rule.Kind`：旁注没有
+	// 落库行，规则是 kind 与 labels 的唯一来源）。handler 只搬运，不重算——重算就是
+	// 第二份判据。
+	Labels map[string]string
 	// AccountID 是本次实际探测的账号（0 = 没有可探测账号）。
 	AccountID int64
 }
@@ -254,11 +262,11 @@ func (s *Service) DeleteProbeRule(ctx context.Context, id int64) error {
 // ListProbeRuleStates 分页列出状态格（含 total）。
 func (s *Service) ListProbeRuleStates(ctx context.Context, q ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error) {
 	return s.store.ListProbeRuleStates(ctx, repository.ProbeRuleStateQuery{
-		RuleID:       q.RuleID,
-		AccountID:    q.AccountID,
-		DegradedOnly: q.DegradedOnly,
-		Limit:        q.Limit,
-		Offset:       q.Offset,
+		RuleID:      q.RuleID,
+		AccountID:   q.AccountID,
+		LabelFilter: q.LabelFilter,
+		Limit:       q.Limit,
+		Offset:      q.Offset,
 	})
 }
 
@@ -334,13 +342,17 @@ func (s *Service) RunProbeRuleOnce(ctx context.Context, id int64, in ProbeRuleRu
 		RuleID: rule.ID, AccountID: accountID,
 		IdentityRevision: 1, RuleRevision: rule.Revision,
 	})
+	// 旁注的 label：在**规则自己声明的** labels 上求值，kind 取规则自己的（旁注没有
+	// 落库行）。`ApplyTo` 把计数/时延/事实搬进 state，`Kind` 单独填——它不属观测产物。
+	verdictState := domain.ProbeRuleState{Kind: rule.Kind}
+	obs.ApplyTo(&verdictState)
 	return ProbeRuleRunResult{
-		Test:              res,
-		TestRaw:           raw,
-		Echo:              echo,
-		Observation:       &obs,
-		DegradedThreshold: rule.DegradedThreshold,
-		AccountID:         accountID,
+		Test:        res,
+		TestRaw:     raw,
+		Echo:        echo,
+		Observation: &obs,
+		Labels:      rule.Labels.Match(verdictState),
+		AccountID:   accountID,
 	}, nil
 }
 
@@ -493,17 +505,16 @@ func (s *Service) probeRuleViews(ctx context.Context, rows []repository.ProbeRul
 // 正是「软删的分组」（行还在、列表里看不见）。
 func validateProbeRuleInput(in ProbeRuleInput) (domain.ProbeRule, error) {
 	rule := domain.ProbeRule{
-		Name:              strings.TrimSpace(in.Name),
-		Targets:           domain.CanonicalTargets(in.Targets),
-		Model:             strings.TrimSpace(in.Model),
-		Prompt:            strings.TrimSpace(in.Prompt),
-		ExpectRegex:       in.ExpectRegex,
-		Format:            in.Format,
-		Kind:              in.Kind,
-		LatencyBudgetMS:   in.LatencyBudgetMS,
-		DegradedThreshold: in.DegradedThreshold,
-		IntervalS:         in.IntervalS,
-		Enabled:           in.Enabled,
+		Name:            strings.TrimSpace(in.Name),
+		Targets:         domain.CanonicalTargets(in.Targets),
+		Model:           strings.TrimSpace(in.Model),
+		Prompt:          strings.TrimSpace(in.Prompt),
+		ExpectRegex:     in.ExpectRegex,
+		Format:          in.Format,
+		Kind:            in.Kind,
+		LatencyBudgetMS: in.LatencyBudgetMS,
+		IntervalS:       in.IntervalS,
+		Enabled:         in.Enabled,
 	}
 	if rule.IntervalS == 0 {
 		rule.IntervalS = defaultProbeRuleIntervalS
@@ -514,14 +525,17 @@ func validateProbeRuleInput(in ProbeRuleInput) (domain.ProbeRule, error) {
 	if rule.Kind == "" {
 		rule.Kind = domain.ProbeKindAnswer
 	}
-	// 阈值缺省只在**答**规则上生效：其它 kind 的 0 是「不适用」，不能被缺省值改成 3
-	// （那会直接撞 0010 的双向 CHECK，把一次合法请求变成 500）。
-	if rule.Kind == domain.ProbeKindAnswer && rule.DegradedThreshold == 0 {
-		rule.DegradedThreshold = domain.ProbeDefaultDegradedThreshold
-	}
 	if err := validateProbeRuleTargets(rule.Targets); err != nil {
 		return domain.ProbeRule{}, err
 	}
+	// labels 的**唯一**校验入口是 `domain.NormalizeLabels`（Marshal + Parse 往返，
+	// 与读面的 fail-closed 解析器同一份判据）：写面能存的与读面能读的因此不可能分叉。
+	// 失败文案由 domain 给出并点名 label key/字段（spec §5：文案指明哪条 label 哪个字段）。
+	labels, err := domain.NormalizeLabels(in.Labels)
+	if err != nil {
+		return domain.ProbeRule{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	rule.Labels = labels
 	if err := validateProbeRuleFields(rule); err != nil {
 		return domain.ProbeRule{}, err
 	}
@@ -573,10 +587,10 @@ func validateProbeRuleTargets(targets domain.ProbeTargets) error {
 //   - kind = latency ⇒ budget ≥ 1；kind != latency ⇒ budget 必须为 0（与迁移的
 //     `(kind='latency') = (latency_budget_ms > 0)` 双向等价——不拦的话它就撞
 //     23514 变成 500）；
-//   - kind = answer ⇒ degraded_threshold 在 1..ProbeMaxDegradedThreshold；其它 kind ⇒
-//     必须为 0（与 0010 的双向 CHECK 同值。**注意**：0010 的列 DEFAULT 是 3，所以非答
-//     规则不能依赖列默认——写面必须显式传 0，repository 的 INSERT/UPDATE 因此总是绑定
-//     这一列）。
+//
+// labels 的形状/语义校验**不在这里**：它由 `domain.NormalizeLabels`（唯一解析器的往返）
+// 在 `validateProbeRuleInput` 里完成，`RunProbeRuleOnce` 的覆盖字段路径也不碰 labels
+// （测试按钮不修改规则声明）。
 func validateProbeRuleFields(rule domain.ProbeRule) error {
 	if rule.Name == "" {
 		return fmt.Errorf("%w: probe rule name is empty", ErrInvalidInput)
@@ -624,20 +638,6 @@ func validateProbeRuleFields(rule domain.ProbeRule) error {
 	default:
 		if rule.LatencyBudgetMS != 0 {
 			return fmt.Errorf("%w: probe rule latency_budget_ms must be 0 unless kind is latency", ErrInvalidInput)
-		}
-	}
-	// 降智阈值与 kind 双向等价（与迁移 0010 的 CHECK 同值）：answer ⇒ 1..100；
-	// 其它 kind ⇒ 必须 0。不拦的话它会撞 23514 变成 500（DB 的 CHECK 是兜底，不是
-	// 第二份定义——400 的判据在这里）。
-	switch kind {
-	case domain.ProbeKindAnswer:
-		if rule.DegradedThreshold < 1 || rule.DegradedThreshold > domain.ProbeMaxDegradedThreshold {
-			return fmt.Errorf("%w: probe rule degraded_threshold must be within 1..%d for kind answer",
-				ErrInvalidInput, domain.ProbeMaxDegradedThreshold)
-		}
-	default:
-		if rule.DegradedThreshold != 0 {
-			return fmt.Errorf("%w: probe rule degraded_threshold must be 0 unless kind is answer", ErrInvalidInput)
 		}
 	}
 	// 坏正则在写入时拒绝——否则它会在每次探测时编译失败并静默落 fail。

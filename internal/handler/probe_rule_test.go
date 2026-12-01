@@ -14,8 +14,8 @@ package handler
 // 这一层只做契约搬运，因此用例全部钉「搬运动作」本身：
 //
 //	query 投影   参数有没有真的传到 service（未传与「筛选没命中」在响应上同形）
-//	派生字段透传  degraded 必须由**行带回的规则阈值**经 domain.IsDegraded 求值，
-//	             不是 handler 自己算、也不是任何包级默认值
+//	派生字段透传  labels 必须由 `domain.ProbeLabels.Match`（行事实 + 行带回的声明）
+//	             求值，不是 handler 自己算、也不是任何包级默认值
 //	回执形状     skipped=true 时 test/verdict 都为 null
 //	作用域       供应商面只看得到自己规则的格子（handler 级，不是 repository 级）
 //	投影覆盖率   契约结构体的**每一个**字段都必须在搬运函数体里出现（源码/AST 门，
@@ -54,14 +54,14 @@ func probeRuleStateParams(mutate func(*GetProbeRuleStatesParams)) GetProbeRuleSt
 
 // TestGetProbeRuleStatesQueryProjection 钉住 query → service 的**逐字段**投影。
 //
-// 判别力：把任意一行赋值删掉（例如 `query.DegradedOnly = ...`），对应用例立刻红——
+// 判别力：把任意一行赋值删掉（例如 `query.LabelFilter = ...`），对应用例立刻红——
 // 因为断言读的是 fakeStore 收到的 repository.ProbeRuleStateQuery，而不是响应体。
 // 只断言响应码的话，「参数被丢掉」与「筛选没命中」都会得到 200 + 空列表，
 // 那就是一条恒真的用例。
 func TestGetProbeRuleStatesQueryProjection(t *testing.T) {
 	ruleID := int64(5)
 	accountID := int64(9)
-	degraded := true
+	label := "probe.quality=degraded"
 	limit := 25
 	offset := 50
 
@@ -71,7 +71,7 @@ func TestGetProbeRuleStatesQueryProjection(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/admin/probe-rules/states", http.NoBody)
 		api.GetProbeRuleStates(rec, req, probeRuleStateParams(func(p *GetProbeRuleStatesParams) {
 			p.RuleId, p.AccountId = &ruleID, &accountID
-			p.Degraded, p.Limit, p.Offset = &degraded, &limit, &offset
+			p.Label, p.Limit, p.Offset = &label, &limit, &offset
 		}))
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
@@ -81,7 +81,8 @@ func TestGetProbeRuleStatesQueryProjection(t *testing.T) {
 		require.Len(t, queries, 1, "一次请求只查一次")
 		require.Equal(t, int64(5), queries[0].RuleID, "rule_id 必须透传")
 		require.Equal(t, int64(9), queries[0].AccountID, "account_id 必须透传")
-		require.True(t, queries[0].DegradedOnly, "degraded=true ⇒ DegradedOnly")
+		require.Equal(t, &domain.ProbeLabelKeyValue{Key: "probe.quality", Value: "degraded"},
+			queries[0].LabelFilter, "label=key=value ⇒ LabelFilter（handler 负责解析文法）")
 		require.Equal(t, 25, queries[0].Limit, "limit 必须透传")
 		require.Equal(t, 50, queries[0].Offset, "offset 必须透传")
 	})
@@ -98,18 +99,19 @@ func TestGetProbeRuleStatesQueryProjection(t *testing.T) {
 		store.mu.Unlock()
 		require.Len(t, queries, 1)
 		require.Equal(t, repository.ProbeRuleStateQuery{}, queries[0],
-			"全部参数缺席 ⇒ 零值 query（0/0/false/0/0），不得被填成任何过滤值")
+			"全部参数缺席 ⇒ 零值 query（0/0/nil/0/0），不得被填成任何过滤值")
 	})
 
-	t.Run("degraded 三态：显式 false 与缺席同义", func(t *testing.T) {
-		// degraded 是 bool 指针，false 与 nil 在**这里**必须等价（都不过滤）：
-		// 契约里它不是枚举而是开关，「不是降智」不是一个筛选条件。
+	t.Run("label 的 (key, value) 分别走到 LabelFilter", func(t *testing.T) {
+		// 文法校验的唯一实现在 domain.ParseLabelKeyValue（与声明面同一份正则），
+		// 因此这里只需要钉「解析结果被原样传下去」——非法的那些在
+		// TestProbeRuleStatesLabelParamInvalid 里。
 		api, store, _ := newProbeTestHandler(t, &probeStub{})
-		no := false
+		raw := "probe.slow=very_slow-2"
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/admin/probe-rules/states", http.NoBody)
 		api.GetProbeRuleStates(rec, req, probeRuleStateParams(func(p *GetProbeRuleStatesParams) {
-			p.Degraded = &no
+			p.Label = &raw
 		}))
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
@@ -117,8 +119,41 @@ func TestGetProbeRuleStatesQueryProjection(t *testing.T) {
 		queries := append([]repository.ProbeRuleStateQuery(nil), store.probeRuleStateQueries...)
 		store.mu.Unlock()
 		require.Len(t, queries, 1)
-		require.False(t, queries[0].DegradedOnly, "degraded=false 不得被当成过滤条件")
+		require.Equal(t, &domain.ProbeLabelKeyValue{Key: "probe.slow", Value: "very_slow-2"},
+			queries[0].LabelFilter, "value 允许 `_`/`-`（与 value 正则同源）")
 	})
+}
+
+// TestProbeRuleStatesLabelParamInvalid 是 **A9** 的 handler 面：`label` 参数非法 ⇒ 400
+// 且**不查库**。
+//
+// 为什么必须是 400 而不是「忽略这个参数」：静默忽略会让调用方把「筛选没命中」与
+// 「你拼错了」混为一谈（旧 `outcome` 参数的现场教训）。
+func TestProbeRuleStatesLabelParamInvalid(t *testing.T) {
+	for _, raw := range []string{
+		"probe.quality",          // 缺 value
+		"probe.quality=",         // 空 value
+		"=degraded",              // 空 key
+		"quality=degraded",       // key 没有命名空间
+		"probe.quality=Degraded", // value 非法（大写）
+		"probe.quality=a=b",      // 两个 `=` ⇒ value 非法
+	} {
+		t.Run(raw, func(t *testing.T) {
+			api, store, _ := newProbeTestHandler(t, &probeStub{})
+			label := raw
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/api/admin/probe-rules/states", http.NoBody)
+			api.GetProbeRuleStates(rec, req, probeRuleStateParams(func(p *GetProbeRuleStatesParams) {
+				p.Label = &label
+			}))
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+			store.mu.Lock()
+			queries := append([]repository.ProbeRuleStateQuery(nil), store.probeRuleStateQueries...)
+			store.mu.Unlock()
+			require.Empty(t, queries, "非法参数必须在校验处返回，不得落到查询上")
+		})
+	}
 }
 
 // TestGetProbeRuleStatesIgnoresLegacyOutcomeParam 是**契约收缩**的 handler 侧证据：
@@ -148,29 +183,31 @@ func TestGetProbeRuleStatesIgnoresLegacyOutcomeParam(t *testing.T) {
 		"outcome 已不在契约里：请求参数不得变成任何过滤条件（也没有字段可承接）")
 }
 
-// TestProbeRuleStateViewDegradedPassthrough 钉住 degraded 的**来源**。
+// TestProbeRuleStateViewLabelsPassthrough 钉住 `labels` 的**来源**与**判据入参**。
 //
 // 这是 brief 点名的现场：把 probeRuleStateView 里的
-// `Degraded: state.IsDegraded(state.DegradedThreshold)` 改成 `Degraded: false`，
-// 全仓测试曾经**不红**。而前端降智红灯的唯一来源就是这个字段。
+// `Labels: state.Labels.Match(state)` 改成 `Labels: map[string]string{}`，
+// 全仓测试曾经**不红**（当时那个字段叫 degraded）。而前端徽标的唯一来源就是它。
 //
-// probe-facts-only 之后它还多一层判别力：阈值必须取**该行所属规则**的列。同一份
-// 计数在两行上（阈值 3 / 阈值 5）必须给出不同结论——把阈值换成任何包级默认值都会红。
-func TestProbeRuleStateViewDegradedPassthrough(t *testing.T) {
-	defaultThreshold := domain.ProbeDefaultDegradedThreshold
-
+// 判据的两个入参都必须由**行**带回（spec §4.2/§4.3(b)）：声明（`state.Labels`）与
+// kind（`state.Kind`）。同一份计数在两行上（声明阈值 3 / 阈值 5）必须给出不同结论；
+// 同一份计数在 answer / reachability 两行上也必须给出不同结论——把任一个入参换成
+// 包级默认值都会红。
+func TestProbeRuleStateViewLabelsPassthrough(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// answerFailures 连续答错次数（与行带回的阈值一起决定 degraded）。
+		// answerFailures 连续答错次数（与行带回的声明阈值一起决定 label）。
 		answerFailures int
-		threshold      int
-		want           bool
+		threshold      int64
+		kind           string
+		want           map[string]string
 	}{
-		{"达阈值 ⇒ 降智", defaultThreshold, defaultThreshold, true},
-		{"超阈值 ⇒ 降智", defaultThreshold + 1, defaultThreshold, true},
-		{"差一次 ⇒ 不降智", defaultThreshold - 1, defaultThreshold, false},
-		{"同一计数 + 更高的行阈值 ⇒ 不降智", defaultThreshold + 1, defaultThreshold + 2, false},
-		{"非 answer 规则（阈值 0）⇒ 永不降智", defaultThreshold + 9, 0, false},
+		{"达阈值 ⇒ 命中", 3, 3, domain.ProbeKindAnswer, map[string]string{"probe.quality": "degraded"}},
+		{"超阈值 ⇒ 命中", 4, 3, domain.ProbeKindAnswer, map[string]string{"probe.quality": "degraded"}},
+		{"差一次 ⇒ 不命中", 2, 3, domain.ProbeKindAnswer, map[string]string{}},
+		{"同一计数 + 更高的行声明阈值 ⇒ 不命中", 4, 6, domain.ProbeKindAnswer, map[string]string{}},
+		{"非 answer 规则上的陈旧计数 ⇒ 不命中", 9, 3, domain.ProbeKindReachability, map[string]string{}},
+		{"同一计数 + 非 answer 类声明 ⇒ 不命中", 9, 3, "", map[string]string{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api, store, _ := newProbeTestHandler(t, &probeStub{})
@@ -178,9 +215,16 @@ func TestProbeRuleStateViewDegradedPassthrough(t *testing.T) {
 				RuleID: 1, AccountID: 2, RuleName: "r", AccountName: "a",
 				ConsecutiveFailures:       tc.answerFailures,
 				ConsecutiveAnswerFailures: tc.answerFailures,
-				DegradedThreshold:         tc.threshold,
-				ObservedAt:                time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC),
-				NextDueAt:                 time.Date(2026, 11, 30, 12, 5, 0, 0, time.UTC),
+				// 行带回的声明与 kind（SELECT 的 r.labels / r.kind）。
+				Labels:     qualityLabelDecl(tc.threshold),
+				Kind:       tc.kind,
+				ObservedAt: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC),
+				NextDueAt:  time.Date(2026, 11, 30, 12, 5, 0, 0, time.UTC),
+			}
+			if tc.kind == "" {
+				// 零值 kind 归一成 answer（与 ProbeRule.kindOrDefault 同口径）——
+				// 但本子用例要验的是「非 answer 类事实不得命中」，所以显式给 reachability。
+				state.Kind = domain.ProbeKindReachability
 			}
 			store.mu.Lock()
 			store.probeRuleStates = []domain.ProbeRuleState{state}
@@ -195,17 +239,25 @@ func TestProbeRuleStateViewDegradedPassthrough(t *testing.T) {
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 			require.Len(t, body.Items, 1)
 
-			// 期望值直接用 domain 的判定函数算，而不是在用例里重抄一遍阈值比较：
-			// 这条断言要说的是「handler 原样透传 domain 的判定（含行阈值）」，
+			// 期望值直接用 domain 的判定函数算，而不是在用例里重抄一遍比较：
+			// 这条断言要说的是「handler 原样透传 domain 的判定（含行带回的声明）」，
 			// 不是「两边都算对了」。
-			require.Equal(t,
-				domain.ProbeRuleState{
-					ConsecutiveAnswerFailures: tc.answerFailures,
-				}.IsDegraded(tc.threshold),
-				body.Items[0].Degraded,
-				"degraded 必须来自 domain.ProbeRuleState.IsDegraded（handler 不得自己算，也不得写死）")
-			require.Equal(t, tc.want, body.Items[0].Degraded, "前提：本子用例覆盖的期望值")
+			require.Equal(t, ProbeLabelsView(state.Labels.Match(state)), body.Items[0].Labels,
+				"labels 必须来自 domain.ProbeLabels.Match（handler 不得自己算，也不得写死）")
+			require.Equal(t, ProbeLabelsView(tc.want), body.Items[0].Labels,
+				"前提：本子用例覆盖的期望值")
 		})
+	}
+}
+
+// qualityLabelDecl 是**种子 label** 的声明（`probe.quality=degraded`，判据 = 连续答错 ≥ N）。
+//
+// 测试里显式构造而不是从代码取默认值：服务端**不种子**（spec §4.4），种子只存在于
+// 0012 的迁移回填与前端表单初值——那正是本规格要消灭的全局口径。
+func qualityLabelDecl(threshold int64) domain.ProbeLabels {
+	return domain.ProbeLabels{
+		"probe.quality": {Value: "degraded", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: threshold}},
 	}
 }
 
@@ -220,7 +272,7 @@ func TestPostProbeRulesIdRunSkippedShape(t *testing.T) {
 	api, store, _ := newProbeTestHandler(t, &probeStub{})
 	rule := domain.ProbeRule{
 		ID: 1, Revision: 1, Name: "r", Model: "m1", Prompt: "p", IntervalS: 60, Enabled: true,
-		Kind: domain.ProbeKindAnswer, DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+		Kind: domain.ProbeKindAnswer, Labels: qualityLabelDecl(3),
 	}
 	store.mu.Lock()
 	store.probeRules = []domain.ProbeRule{rule}
@@ -317,7 +369,7 @@ func TestPostProbeRulesIdRunCarriesRawBody(t *testing.T) {
 	rule := domain.ProbeRule{
 		ID: 1, Revision: 1, Name: "r", Model: "m1", Prompt: "p",
 		ExpectRegex: "^21$", IntervalS: 60, Enabled: true,
-		Kind: domain.ProbeKindAnswer, DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+		Kind: domain.ProbeKindAnswer, Labels: qualityLabelDecl(3),
 	}
 	store.mu.Lock()
 	store.probeRules = []domain.ProbeRule{rule}
@@ -436,8 +488,13 @@ func TestProbeRuleContractKeysAllProjected(t *testing.T) {
 				keys = append(keys, f.jsonKey)
 			}
 			// 自锚：本门禁必须覆盖本轮回归的那个字段本身，否则它可能刚好在覆盖域外。
-			require.Contains(t, keys, "degraded_threshold",
-				"前提：%s 必须仍带 degraded_threshold（P6 的 C1/C2 就是它）", c.typeName)
+			//
+			// probe-labels-picker 把自锚从 `degraded_threshold` 换成了 `labels`：前者已随
+			// 0013 物理删除（它作为锚会直接消失，门禁就变成恒真），而 `labels` 承接了同一
+			// 个判别力——它是**必填**契约字段且由搬运函数显式投影，漏搬时读面恒 `{}`
+			// （`{}` 在契约里是「这条规则不打任何 label」的合法值，静默错值比缺键更难发现）。
+			require.Contains(t, keys, "labels",
+				"前提：%s 必须仍带 labels（P6 的 C1/C2 的接棒者）", c.typeName)
 
 			body := projectionBodySource(t, c.funcName)
 			missing := make([]string, 0, len(fields))

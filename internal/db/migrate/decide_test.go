@@ -90,8 +90,8 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 11 的二进制同时需要 2..11。
-	require.Equal(t, int64(11), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 13 的二进制同时需要 2..13。
+	require.Equal(t, int64(13), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
@@ -105,7 +105,13 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"定价快照装载会在启动装配期无条件查询这两张表，head<9 的库 42P01 ⇒ 快照 nil ⇒ 所有需计价模型 402，必须启动门拦成 ModeReadonly）；"+
 			"0010 = probe_rules.degraded_threshold（降智判定按**该行规则的阈值**派生，head<10 的库读该列 42703）；"+
 			"0011 = probe_legacy_contract（SaveState 不再写 outcome，而 head=10 上该列仍是 NOT NULL 无默认"+
-			"⇒ 每次探测写 23502；反向由 db_contract > binary_contract 拦，发布顺序见 deploy/helm/README.md）。"+
+			"⇒ 每次探测写 23502；反向由 db_contract > binary_contract 拦，发布顺序见 deploy/helm/README.md）；"+
+			"0012 = probe_rules.labels（规则 CRUD、worker 每 tick、条件投影的 labels 行源、states 列表全部读写该列，"+
+			"head=11 的库上就是 42703——与 0011 同样属**请求路径**真的依赖新结构）；"+
+			"0013 = probe_threshold_contract（删 degraded_threshold：CreateProbeRule/UpdateProbeRule 不再绑定它、"+
+			"读面也不再投影它。它的约束方向是**反向**：新二进制在 head=12 上能跑，但 contract 不跑就让"+
+			"db_contract < binary_contract —— 把 13 写进水位正是让 contract 成为**强制前置**，"+
+			"发布顺序同样是「缩旧副本 → up -allow-contract → 起新副本」）。"+
 			"（迁移号全局串行：同一个 version 在 ledger 里只能对应一种 schema 变更，"+
 			"所以在多个分支并行加迁移时，后落地的一条必须让位到下一个号）")
 }

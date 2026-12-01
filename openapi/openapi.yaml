@@ -504,9 +504,11 @@ paths:
       description: |
         `items` 是 `account_conditions` 的**批末快照**（每个 type 一行，最多两行：
         `probe.availability` / `probe.assertion`），由 worker 批末或规则编辑/删除的
-        事件驱动刷新。`labels` 是**现算**的派生标签（当前词表只有
-        `probe.quality=degraded`：存在满足 `连续答错 ≥ **该行所属规则**的 degraded_threshold`
-        的状态格，且该阈值 > 0（= `kind=answer`））。
+        事件驱动刷新。`labels` 是**现算**的派生标签：词表**由规则声明**决定
+        （`ProbeRule.labels`）——服务端不认识任何 label 字面量，`probe.quality=degraded`
+        只是种子之一。判据 = 存在 **fresh** 状态格，且该行所属规则声明的某条 label 在这一行
+        事实上成立（`when` 的 1..3 条事实 AND；`min_consecutive_answer_failures` 带
+        `kind=answer` 前置项；同 key 多值取最小 `rule_id`）。
         两者口径不同、允许短暂不一致：`items` 的 `observed_at` 是「支撑该 status 的
         最新观测时刻」（观测集合收缩时会**回退**，那是正确值），`last_transition_at`
         只在 status 改变时推进（批级近似）。
@@ -2345,7 +2347,7 @@ paths:
       parameters:
         - { name: rule_id, in: query, schema: { type: integer, format: int64 } }
         - { name: account_id, in: query, schema: { type: integer, format: int64 } }
-        - { name: degraded, in: query, schema: { type: boolean, description: "true = 只看降智格（连续答错 >= **该行所属规则**的 degraded_threshold，且该阈值 > 0）" } }
+        - { name: label, in: query, schema: { type: string, pattern: '^[a-z][a-z0-9]*(\.[a-z0-9]+)+=[a-z][a-z0-9_-]{0,31}$' }, description: "只看命中该 label 的格子（`key=value`）。判据 = 该行所属规则**声明的** labels 在这一行状态事实上成立（与 `Match` 同一份语义：`when` 的 1..3 条事实 AND；`min_consecutive_answer_failures` 带 `kind=answer` 前置项）。非法文法 ⇒ 400" }
         - { name: limit, in: query, schema: { type: integer, default: 100 } }
         - { name: offset, in: query, schema: { type: integer, default: 0 } }
       responses:
@@ -3698,7 +3700,7 @@ paths:
       parameters:
         - { name: rule_id, in: query, schema: { type: integer, format: int64 } }
         - { name: account_id, in: query, schema: { type: integer, format: int64 } }
-        - { name: degraded, in: query, schema: { type: boolean, description: "true = 只看降智格（判据同管理面：该行规则的阈值）" } }
+        - { name: label, in: query, schema: { type: string, pattern: '^[a-z][a-z0-9]*(\.[a-z0-9]+)+=[a-z][a-z0-9_-]{0,31}$' }, description: "只看命中该 label 的格子（`key=value`；判据同管理面）" }
         - { name: limit, in: query, schema: { type: integer, default: 100 } }
         - { name: offset, in: query, schema: { type: integer, default: 0 } }
       responses:
@@ -6433,13 +6435,16 @@ components:
         #   dispatch-observer（派发观测面内部不变量）: rejected int64（观测面拒收
         #     的终态 attempt 累计；正常 0，非零 = 有 attempt 从 quality/flow 记账中
         #     丢弃，需查 Warn 日志）
-        #   probeRules（探测规则巡检，spec probe-conditions §7；全部 int64 单调计数）:
+        #   probeRules（探测规则巡检，spec probe-conditions §7 + probe-labels-picker §7；
+        #   全部 int64 单调计数）:
         #     probed（SaveState 成功的状态行数——只统计真探过并写成的行；跳过/失败
         #     行不计入）、skipped_budget（抢不到字节预算而跳过）、skipped_flight
         #     （同账号单飞被占而跳过）、lock_missed（跨实例规则锁被占——本 tick 完全
         #     不碰该规则）、local_unusable（规则与账号的组合本地不可用：账号已删/
         #     模型不适用于模板/凭据缺失——不写判定列）、targets_corrupt（库内 targets
-        #     解析失败的规则被整条跳过——其它规则照跑）、conditions_refreshed（条件
+        #     解析失败的规则被整条跳过——其它规则照跑）、labels_corrupt（库内 labels
+        #     解析失败的规则被整条跳过——与 targets_corrupt **是两个独立位**：成因与
+        #     处置都不同，复用会让运维读到混成因的数字）、conditions_refreshed（条件
         #     投影成功重算的账号数累计）、conditions_deleted（条件投影重算时删掉的
         #     条件行数累计——「无 fresh 观测」）
         stats:
@@ -7015,8 +7020,14 @@ components:
     # preview_truncated / probed_at）+ 两个计数，**没有** `outcome`/`reason`——
     # `0011_probe_legacy_contract` 把这两列从库与契约里一起删了。写入期的二值结论表达不了
     # 「这次没测出来」（截断与重试都会伪造结论），结论因此改在**读取时**派生。
-    # `degraded` 仍返回，但它是**服务端派生**值：由该行事实（连续答错计数）+ **该行所属
-    # 规则**的 `degraded_threshold` 算出，**从不落库**——改阈值立即改变读面结论，无需回填。
+    #
+    # ---- label（spec probe-labels-picker §4.2/§4.3）----
+    #
+    # label 是**规则声明的数据**（`ProbeRule.labels`）：key → {value, when}，判据词表封闭
+    # （三条事实），`when` 的 1..3 条事实是 AND 关系。读面的 `labels` 是**服务端派生**值
+    # （`Match` 的求值结果，**从不落库**）——改声明立即改变读面结论，无需回填。
+    # `probe.quality=degraded` 只是 0012 从上一单 `degraded_threshold` 回填的**种子之一**：
+    # 加一个 label 不需要改代码（这正是本规格要消灭的「硬编码单个降智标签」）。
     # ---- 目标选择器（spec probe-conditions §5.1）----
     #
     # 三维度：**维度内 OR、维度间 AND**；任一维度为空 = 不设限；三维皆空 = 该 owner
@@ -7105,9 +7116,58 @@ components:
         成功）；`reachability` = 断言等于 availability（expect_regex 必须为空）；
         `latency` = 成功且 latency_ms ≤ latency_budget_ms（expect_regex 必须为空、
         budget ≥ 1）。
+    # ---- label 数据面（spec probe-labels-picker §4.2）----
+    #
+    # 形状：`{ "<label key>": { "value": "<label value>", "when": { "<fact>": <int>=1 } } }`。
+    #
+    # 两层 key 都是**动态的**（label key 由人起名、`when` 的事实来自封闭词表），因此
+    # openapi 只能表达成 map；**全部文法与语义校验唯一在 `domain.ParseLabels`（fail-closed）**，
+    # 数据库只兜 `jsonb_typeof(labels) = 'object'`（spec §11 U1：键是动态的，逐键形状无法用
+    # 静态 CHECK 表达，写 `jsonb_path_exists` 之类的聪明 SQL 只会得到一条难审计、易误禁的约束）。
+    ProbeLabelWhen:
+      type: object
+      minProperties: 1
+      maxProperties: 3
+      description: >-
+        判据（1..3 条事实，**AND** 关系）。事实词表**封闭**——不做 label 的表达式 DSL
+        （spec §2 非目标）。值必须是 ≥1 的整数（阈值 0 会让判据恒真 ⇒ 该 label 命中每一行）。
+      additionalProperties: { type: integer, minimum: 1 }
+    ProbeLabelSpec:
+      type: object
+      required: [value, when]
+      description: 单条 label 的声明。未知字段/缺字段/非法文法一律 400（fail-closed）。
+      properties:
+        value:
+          type: string
+          pattern: '^[a-z][a-z0-9_-]{0,31}$'
+          description: "label 值（小写开头；`[a-z0-9_-]`，≤32 字节）"
+        when:
+          allOf: [{ $ref: '#/components/schemas/ProbeLabelWhen' }]
+          description: >-
+            判据。三条事实的语义：`min_consecutive_failures` ⇒ `consecutive_failures >= N`
+            （任何 kind 都自增）；`min_consecutive_answer_failures` ⇒
+            **`kind = 'answer'` 且** `consecutive_answer_failures >= N`（kind 前置项是硬要求：
+            非 answer 规则上该计数会**保持前值**，没有前置项会让陈旧计数命中）；
+            `min_latency_ms` ⇒ `latency_ms >= N`（所有 kind 都记时延）。
+            未知事实键 ⇒ 400。
+    ProbeLabels:
+      type: object
+      maxProperties: 8
+      description: >-
+        以 label key 为键的对象（对象天然保证 key 唯一；每条规则最多 8 条）。
+        key 文法 `^[a-z][a-z0-9]*(\.[a-z0-9]+)+$`（至少一段命名空间，如 `probe.quality`）。
+        空对象 = 该规则不声明任何 label（合法状态）。
+      additionalProperties: { $ref: '#/components/schemas/ProbeLabelSpec' }
+    ProbeLabelsView:
+      type: object
+      additionalProperties: { type: string }
+      description: >-
+        **服务端派生**的 label 求值结果（key → value，**从不落库**）：该行状态事实命中的
+        规则声明。空对象 = 无 label。判据唯一实现在 `domain.ProbeLabels.Match`，SQL 侧的
+        过滤谓词与之等价（真库对撞锚定）。
     ProbeRule:
       type: object
-      required: [id, owner_uid, name, targets, format, kind, latency_budget_ms, degraded_threshold, model, prompt, expect_regex, interval_s, enabled, revision, created_at, updated_at, target_summary, targets_corrupt]
+      required: [id, owner_uid, name, targets, format, kind, latency_budget_ms, labels, labels_corrupt, model, prompt, expect_regex, interval_s, enabled, revision, created_at, updated_at, target_summary, targets_corrupt]
       properties:
         id: { type: integer, format: int64 }
         owner_uid:
@@ -7127,13 +7187,20 @@ components:
           type: integer
           minimum: 0
           description: "kind=latency 的时延预算（毫秒，≥1）；其它 kind 必须为 0（DB CHECK 双向等价）"
-        degraded_threshold:
-          type: integer
-          minimum: 0
+        labels:
+          allOf: [{ $ref: '#/components/schemas/ProbeLabels' }]
           description: >-
-            **降智阈值**（连续答错几次算降智）：`kind=answer` 时 1..100，缺省 3；其它 kind 必须为 0
-            （0010 的双向 CHECK）。它是 `degraded` 派生的唯一旋钮——阈值下沉到规则之后，
-            同一账号在两条 answer 规则下可以得到两个不同的降智结论。
+            **规则声明的 label**（读面原样回显；库内无法解析时返回 `{}`，见 `labels_corrupt`）。
+            上一单的规则级阈值列（`degraded_threshold`）已随 `0013_probe_threshold_contract`
+            物理删除——它的语义现在就是 `probe.quality` 那条 label 的
+            `when.min_consecutive_answer_failures`。
+        labels_corrupt:
+          type: boolean
+          description: >-
+            **只读标记**：库内 `labels` 无法解析（键是动态的，逐键形状无 DB 约束，脏值可达）。
+            为真时 `labels` 返回 `{}` 且行为面（保存/测试）**拒跑**（400）；worker 跳过该
+            规则并在 `/ops/workers` 的 `probeRules.labels_corrupt` 计数。与 `targets_corrupt`
+            是两个独立位（成因与处置都不同）。
         model: { type: string, maxLength: 128 }
         prompt:
           type: string
@@ -7182,13 +7249,13 @@ components:
           type: integer
           minimum: 0
           description: "kind=latency 时必填 ≥1；其它 kind 缺省 0 且必须为 0"
-        degraded_threshold:
-          type: integer
-          minimum: 0
-          maximum: 100
+        labels:
+          allOf: [{ $ref: '#/components/schemas/ProbeLabels' }]
           description: >-
-            降智阈值。`kind=answer` 时缺省 3、必须在 1..100；其它 kind 缺省 0 且必须为 0。
-            越界/错配 ⇒ 400（DB 的 CHECK 只是兜底）。
+            规则声明的 label（缺省 = `{}`，即不打任何 label）。**服务端不种子**：新建
+            answer 规则默认带 `probe.quality=degraded` 是**前端**的表单初值——服务端再造一个
+            隐式默认就是第二份口径。非法 key/value/事实/阈值/条数 ⇒ 400，文案点名哪条 label
+            哪个字段。
         model: { type: string, minLength: 1, maxLength: 128 }
         prompt: { type: string, minLength: 1, maxLength: 8192 }
         expect_regex:
@@ -7211,12 +7278,12 @@ components:
           items: { $ref: '#/components/schemas/ProbeRule' }
     ProbeRuleState:
       type: object
-      required: [rule_id, account_id, rule_name, account_name, consecutive_failures, consecutive_answer_failures, degraded, observed_at, next_due_at, availability_status, assertion_status, latency_ms, status_code, error_class, preview_truncated, probed_at]
+      required: [rule_id, account_id, rule_name, account_name, consecutive_failures, consecutive_answer_failures, labels, observed_at, next_due_at, availability_status, assertion_status, latency_ms, status_code, error_class, preview_truncated, probed_at]
       description: >-
         一个「账号 × 规则」状态格。**只存最新观测事实**，不存历史、也不存结论。
         它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。
         两个计数 + 七个事实列（availability/assertion/latency/status_code/error_class/
-        preview_truncated/probed_at）是条件投影与 `degraded` 派生的唯一输入；
+        preview_truncated/probed_at）是条件投影与 `labels` 派生的唯一输入；
         0011_probe_legacy_contract 之后**没有** `outcome`/`reason` 镜像列。
       properties:
         rule_id: { type: integer, format: int64 }
@@ -7239,13 +7306,14 @@ components:
             只统计「模型答了但答错」的连续次数（assertion_status=false 的失败），且
             **只由 kind=answer 的规则推进**。凭据过期、限流、超时等**不计入**——那些
             情况下模型质量未知，标降智是报告一个没测过的结论。
-        degraded:
-          type: boolean
+        labels:
+          allOf: [{ $ref: '#/components/schemas/ProbeLabelsView' }]
           description: >-
-            **服务端派生值，从不落库**：`该行所属规则的 degraded_threshold > 0`
-            （= `kind=answer`）且 `consecutive_answer_failures >= 该阈值`。
-            阈值随规则配置，同一账号在两条 answer 规则下可以有不同结论。
-            不参与路由/调度，不摘账号。
+            **服务端派生值，从不落库**：该行所属规则**声明的** labels 在这一行事实上的
+            求值结果（`domain.ProbeLabels.Match`）。判据随规则声明走，同一账号在两条规则下
+            可以有完全不同的 label 集合。不参与路由/调度，不摘账号。
+            本面**不判新鲜度**（状态格快照面，与现状一致）——与 `/accounts/{id}/conditions`
+            的 `labels`（坐在 fresh 片段上）是两套新鲜度语义。
         rule_revision: { type: integer, format: int64 }
         identity_revision: { type: integer, format: int64 }
         observed_at: { type: string, format: date-time }
@@ -7324,10 +7392,10 @@ components:
           nullable: true
     ProbeRuleVerdict:
       type: object
-      required: [availability_status, assertion_status, latency_ms, status_code, error_class, preview_truncated, consecutive_failures, consecutive_answer_failures, degraded]
+      required: [availability_status, assertion_status, latency_ms, status_code, error_class, preview_truncated, consecutive_failures, consecutive_answer_failures, labels]
       description: >-
         判定旁注（**不落库**：规则测试不推进状态机）。它只含**观测事实** + 服务端派生的
-        `degraded`——没有 outcome/reason：结论在读取时由事实与该规则的阈值派生。
+        `labels`——没有 outcome/reason：结论在读取时由事实与该规则声明的 label 派生。
       properties:
         availability_status:
           allOf: [{ $ref: '#/components/schemas/ProbeConditionStatus' }]
@@ -7345,11 +7413,11 @@ components:
           description: "output_preview 是否被 64 KiB 上限截断（断言因此降级为 unknown）"
         consecutive_failures: { type: integer }
         consecutive_answer_failures: { type: integer }
-        degraded:
-          type: boolean
+        labels:
+          allOf: [{ $ref: '#/components/schemas/ProbeLabelsView' }]
           description: >-
-            **派生值**（不落库）：`规则 degraded_threshold > 0`（= `kind=answer`）且
-            `consecutive_answer_failures >= 该阈值`。阈值来自规则本身，本端点不提供全局默认值。
+            **派生值**（不落库）：该规则**声明的** labels 在本次观测事实上求值的结果。
+            判据与 kind 都来自规则本身（旁注没有落库行），本端点不提供任何全局默认值。
 
     # ---- 账号级条件投影（spec probe-conditions §4.2/§4.3/§5.3）----
     #
@@ -7415,7 +7483,10 @@ components:
           type: object
           additionalProperties: { type: string }
           description: >-
-            现算的派生标签。当前词表：`probe.quality=degraded` ⇔ 该账号存在 **fresh**
-            状态格（`probed_at` 非空且规则/身份代际双向 fencing 通过）满足
-            `连续答错 ≥ **该行所属规则**的 degraded_threshold`（阈值随规则配置，前端
-            拿不到也不该复制这个数字）。空对象 = 无标签。
+            现算的派生标签（key → value）。词表**由规则声明**决定（`ProbeRule.labels`）：
+            服务端不认识任何 label 字面量，`probe.quality=degraded` 只是种子之一。
+            判据 = 该账号存在 **fresh** 状态格（`probed_at` 非空且规则/身份代际双向 fencing
+            通过），且该行所属规则声明的某条 label 在这一行事实上成立
+            （`when` 的 1..3 条事实 AND；`min_consecutive_answer_failures` 带 `kind=answer`
+            前置项）。同一 key 多值时取**最小 `rule_id`** 的声明（确定性 tie-break）。
+            空对象 = 无标签。

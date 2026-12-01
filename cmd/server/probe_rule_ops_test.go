@@ -5,7 +5,7 @@
 package main
 
 // probe_rule_ops_test.go 是 A19 的**装配面**：规则巡检必须真的进
-// `/api/admin/ops/workers`，且 stats 的八个计数键与 openapi 的字段清单一致。
+// `/api/admin/ops/workers`，且 stats 的九个计数键与 openapi 的字段清单一致。
 //
 // 为什么需要它（与 probe_rule_wiring_test.go 互补）：那条钉「worker 会被 Start」，
 // 这条钉「worker 会出现在运维面」。两者缺一都是静默失效——巡检跑了但看不见，
@@ -38,7 +38,7 @@ func TestOpsWorkersIncludesProbeRules(t *testing.T) {
 	require.Len(t, providers, 1, "probeRules 必须被 statsProviders 纳入（不是被 Warn 丢掉）")
 	require.Equal(t, "probeRules", providers[0].Name(), "运维面的名字必须稳定")
 
-	// ③ 字段清单：八个计数键与 openapi WorkerStatus.stats 的 description 逐一对齐。
+	// ③ 字段清单：九个计数键与 openapi WorkerStatus.stats 的 description 逐一对齐。
 	raw, err := json.Marshal(providers[0].Stats())
 	require.NoError(t, err)
 	var stats map[string]any
@@ -50,6 +50,7 @@ func TestOpsWorkersIncludesProbeRules(t *testing.T) {
 		"lock_missed",
 		"local_unusable",
 		"targets_corrupt",
+		"labels_corrupt",
 		"conditions_refreshed",
 		"conditions_deleted",
 	} {
@@ -57,7 +58,11 @@ func TestOpsWorkersIncludesProbeRules(t *testing.T) {
 		require.True(t, present, "probeRules stats 必须暴露 %q（清单见 openapi WorkerStatus.stats）", key)
 		require.IsType(t, float64(0), value, "计数必须是数值")
 	}
-	require.Len(t, stats, 8, "stats 恰好八个计数（新增字段必须同步 openapi 的字段清单）")
+	require.Len(t, stats, 9, "stats 恰好九个计数（新增字段必须同步 openapi 的字段清单）")
+	// targets_corrupt 与 labels_corrupt 必须是**两个**键（spec §7 / 评审 I4）：
+	// 复用一个位会让运维读到的数字混两种成因，而处置方式完全不同。
+	require.Contains(t, stats, "targets_corrupt")
+	require.Contains(t, stats, "labels_corrupt")
 
 	// ④ 源码形状：ops 的入列必须是 plan 派生（buildOps），不得有人把它摘出来另走一条。
 	src := readSrcFile(t, "wiring_run.go")
