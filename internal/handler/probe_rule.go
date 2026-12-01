@@ -299,18 +299,18 @@ func probeRuleStateView(state domain.ProbeRuleState) ProbeRuleState {
 		ConsecutiveAnswerFailures: state.ConsecutiveAnswerFailures,
 		// 阈值取**这一行所属规则**的列（ListProbeRuleStates 随行带回）：
 		// handler 不得内联比较，也不得退回任何包级默认值。
-		Degraded: state.IsDegraded(state.DegradedThreshold),
-		RuleRevision:              &ruleRevision,
-		IdentityRevision:          &identityRevision,
-		ObservedAt:                state.ObservedAt,
-		NextDueAt:                 state.NextDueAt,
-		AvailabilityStatus:        probeConditionStatusView(state.AvailabilityStatus),
-		AssertionStatus:           probeConditionStatusView(state.AssertionStatus),
-		LatencyMs:                 state.LatencyMS,
-		StatusCode:                state.StatusCode,
-		ErrorClass:                state.ErrorClass,
-		PreviewTruncated:          state.PreviewTruncated,
-		ProbedAt:                  state.ProbedAt,
+		Degraded:           state.IsDegraded(state.DegradedThreshold),
+		RuleRevision:       &ruleRevision,
+		IdentityRevision:   &identityRevision,
+		ObservedAt:         state.ObservedAt,
+		NextDueAt:          state.NextDueAt,
+		AvailabilityStatus: probeConditionStatusView(state.AvailabilityStatus),
+		AssertionStatus:    probeConditionStatusView(state.AssertionStatus),
+		LatencyMs:          state.LatencyMS,
+		StatusCode:         state.StatusCode,
+		ErrorClass:         state.ErrorClass,
+		PreviewTruncated:   state.PreviewTruncated,
+		ProbedAt:           state.ProbedAt,
 	}
 }
 

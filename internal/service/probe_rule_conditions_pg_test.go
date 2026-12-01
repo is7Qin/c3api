@@ -44,14 +44,15 @@ func seedProbeConditionsTemplate(t *testing.T, repos *repository.Repository) int
 // probeConditionsInput 是「只探这一个账号」的最小规则入参。
 func probeConditionsInput(accountID int64) ProbeRuleInput {
 	return ProbeRuleInput{
-		Name:      "conditions-rule",
-		Targets:   domain.ProbeTargets{Accounts: []int64{accountID}},
-		Model:     "m1",
-		Prompt:    "answer 21",
-		Format:    domain.FormatOpenAIChat,
-		Kind:      domain.ProbeKindAnswer,
-		IntervalS: 60,
-		Enabled:   true,
+		Name:              "conditions-rule",
+		Targets:           domain.ProbeTargets{Accounts: []int64{accountID}},
+		Model:             "m1",
+		Prompt:            "answer 21",
+		Format:            domain.FormatOpenAIChat,
+		Kind:              domain.ProbeKindAnswer,
+		DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+		IntervalS:         60,
+		Enabled:           true,
 	}
 }
 
@@ -64,8 +65,6 @@ func seedProbeObservation(t *testing.T, repos *repository.Repository, rule domai
 		AccountID:                 account.ID,
 		IdentityRevision:          account.IdentityRevision,
 		RuleRevision:              rule.Revision,
-		Outcome:                   domain.ProbeOutcomeFail,
-		Reason:                    "",
 		ConsecutiveFailures:       1,
 		ConsecutiveAnswerFailures: 1,
 		NextDueAt:                 probedAt.Add(time.Hour),
@@ -218,14 +217,15 @@ func TestConditionsDeleteRefreshCoversHistorySet(t *testing.T) {
 func seedDegradedState(t *testing.T, repos *repository.Repository, rule domain.ProbeRule,
 	account *domain.Account, ruleRevision int64, probedAt *time.Time) {
 	t.Helper()
-	threshold := domain.ProbeDegradedThreshold()
+	// 阈值取**该规则自己**的（spec §4.2）：种子只写计数，判定由 fresh 片段 join 出阈值。
+	threshold := rule.DegradedThreshold
+	require.Positive(t, threshold, "seedDegradedState 需要一条 answer 规则（阈值 > 0）")
 	observed := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	require.NoError(t, repos.SaveState(context.Background(), domain.ProbeRuleState{
 		RuleID:                    rule.ID,
 		AccountID:                 account.ID,
 		IdentityRevision:          account.IdentityRevision,
 		RuleRevision:              ruleRevision,
-		Outcome:                   domain.ProbeOutcomeFail,
 		ConsecutiveFailures:       threshold,
 		ConsecutiveAnswerFailures: threshold,
 		NextDueAt:                 observed.Add(time.Hour),
@@ -383,4 +383,96 @@ func TestConditionsLabelsRequireFresh(t *testing.T) {
 		require.Empty(t, got.Labels,
 			"停用的规则不再产生观测 ⇒ 旧状态格不得继续撑起 degraded（P7-F1 的路径①）")
 	})
+}
+
+// seedAnswerFailures 写一条指定「连续答错次数」的真观测状态行（A5 的夹具）。
+//
+// 与 seedDegradedState 的差别：后者按**规则自己的阈值**造计数（用于「达阈即降智」
+// 的用例），这里显式给计数，好让同一条计数落在不同阈值的两侧。
+func seedAnswerFailures(t *testing.T, repos *repository.Repository, rule domain.ProbeRule,
+	account *domain.Account, answers int, probedAt time.Time) {
+	t.Helper()
+	require.NoError(t, repos.SaveState(context.Background(), domain.ProbeRuleState{
+		RuleID:                    rule.ID,
+		AccountID:                 account.ID,
+		IdentityRevision:          account.IdentityRevision,
+		RuleRevision:              rule.Revision,
+		ConsecutiveFailures:       answers,
+		ConsecutiveAnswerFailures: answers,
+		NextDueAt:                 probedAt.Add(time.Hour),
+		ObservedAt:                probedAt,
+		AvailabilityStatus:        domain.ProbeConditionStatusTrue,
+		AssertionStatus:           domain.ProbeConditionStatusFalse,
+		StatusCode:                200,
+		ProbedAt:                  &probedAt,
+	}))
+}
+
+// TestProbeDegradedPerRuleThreshold 是 **A5** 的锚点，也是本规格第一条可验证结论
+// （spec §1 结论 1）的现场复现：
+//
+//	**同一个账号、同一份计数（连续答错 3 次），在阈值 3 的规则下是降智、
+//	在阈值 5 的规则下不是。**
+//
+// 全局阈值（0008..0010 时代的 `degradedThreshold = 3`）不可能产生这个结果：两行会
+// 得到同一个结论。因此把任何一处（SQL 谓词 / Go 派生 / handler 投影）退回包级默认值，
+// 本用例必然红。
+func TestProbeDegradedPerRuleThreshold(t *testing.T) {
+	svc, repos := newCodexImportPG(t)
+	tplID := seedProbeConditionsTemplate(t, repos)
+	owner := seedSupplierUserSvc(t, repos, "threshold-owner@example.com")
+	ownerCtx := scopeCtxSvc(owner.ID)
+	acc := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "threshold-acc")
+
+	probed := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+
+	inLow := probeConditionsInput(acc.ID)
+	inLow.Name = "threshold-3"
+	inLow.DegradedThreshold = 3
+	viewLow, err := svc.CreateProbeRule(ownerCtx, inLow)
+	require.NoError(t, err)
+
+	inHigh := probeConditionsInput(acc.ID)
+	inHigh.Name = "threshold-5"
+	inHigh.DegradedThreshold = 5
+	viewHigh, err := svc.CreateProbeRule(ownerCtx, inHigh)
+	require.NoError(t, err)
+	require.Equal(t, 3, viewLow.Rule.DegradedThreshold, "前提：阈值真的落库并读回")
+	require.Equal(t, 5, viewHigh.Rule.DegradedThreshold)
+
+	// 同一条计数（3）写进两条规则的状态格。
+	seedAnswerFailures(t, repos, viewLow.Rule, acc, 3, probed)
+	seedAnswerFailures(t, repos, viewHigh.Rule, acc, 3, probed)
+
+	states, total, err := svc.ListProbeRuleStates(ownerCtx,
+		ProbeRuleStateQuery{AccountID: acc.ID, Limit: 10})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), total, "两条规则各一格")
+	require.Len(t, states, 2)
+
+	byRule := make(map[int64]domain.ProbeRuleState, len(states))
+	for _, st := range states {
+		byRule[st.RuleID] = st
+	}
+	low, ok := byRule[viewLow.Rule.ID]
+	require.True(t, ok)
+	high, ok := byRule[viewHigh.Rule.ID]
+	require.True(t, ok)
+
+	require.Equal(t, 3, low.DegradedThreshold, "阈值必须随行带回（来自 r.degraded_threshold）")
+	require.Equal(t, 5, high.DegradedThreshold)
+	require.Equal(t, 3, low.ConsecutiveAnswerFailures)
+	require.Equal(t, 3, high.ConsecutiveAnswerFailures, "前提：两格的事实完全相同")
+
+	require.True(t, low.IsDegraded(low.DegradedThreshold), "计数 3 ≥ 阈值 3 ⇒ 降智")
+	require.False(t, high.IsDegraded(high.DegradedThreshold), "计数 3 < 阈值 5 ⇒ 不降智")
+
+	// 过滤面同源（SQL 谓词的集合必须只含阈值 3 的那一格）。
+	filtered, ftotal, err := svc.ListProbeRuleStates(ownerCtx,
+		ProbeRuleStateQuery{AccountID: acc.ID, DegradedOnly: true, Limit: 10})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), ftotal)
+	require.Len(t, filtered, 1)
+	require.Equal(t, viewLow.Rule.ID, filtered[0].RuleID,
+		"DegradedOnly 必须按**行所属规则**的阈值筛（全局阈值会把两格都算进来或都排除）")
 }

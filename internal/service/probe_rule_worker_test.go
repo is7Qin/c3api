@@ -226,15 +226,17 @@ func testRule() domain.ProbeRule {
 	return domain.ProbeRule{
 		ID: 11, OwnerUID: 0, Name: "r", Model: "m", Prompt: "answer 21",
 		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
-		IntervalS: 60, Enabled: true, Revision: 3,
+		DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+		IntervalS:         60, Enabled: true, Revision: 3,
 	}
 }
 
-// dueRow 构造一行 DueRow（带一个旧结论或不带）。
+// dueRow 构造一行 DueRow。`withState` 只影响 next_due_at 的取值：probe-facts-only
+// 之后 `DueRow` 不再携带结论（outcome/reason 已从库中删除），「有没有有效状态行」
+// 由未导出的 hasState 表达（见 repository 的 DueRow.HasState）。
 func dueRow(accountID int64, withState bool) repository.DueRow {
 	row := repository.DueRow{AccountID: accountID, IdentityRevision: 7, RuleRevision: 3}
 	if withState {
-		row.Outcome = domain.ProbeOutcomePass
 		row.NextDueAt = time.Unix(0, 0)
 	}
 	return row
@@ -375,7 +377,6 @@ func TestSaveStateOnRealProbe(t *testing.T) {
 	saved, advanceCalls, _ := store.snap()
 	require.Len(t, saved, 1)
 	require.Zero(t, advanceCalls, "真探过的不进 skipped 批量")
-	require.Equal(t, domain.ProbeOutcomePass, saved[0].Outcome)
 	require.Equal(t, int64(1), saved[0].AccountID)
 	require.Equal(t, int64(7), saved[0].IdentityRevision)
 	require.Equal(t, int64(3), saved[0].RuleRevision)
@@ -421,9 +422,10 @@ func TestHintIsFailNotSkip(t *testing.T) {
 	w.Tick(context.Background())
 
 	saved, _, _ := store.snap()
-	require.Len(t, saved, 1, "答错是结论，必须落状态行")
-	require.Equal(t, domain.ProbeOutcomeFail, saved[0].Outcome)
-	require.Empty(t, saved[0].Reason)
+	require.Len(t, saved, 1, "答错是观测事实，必须落状态行")
+	require.Equal(t, domain.ProbeConditionStatusTrue, saved[0].AvailabilityStatus, "上游是好的")
+	require.Equal(t, domain.ProbeConditionStatusFalse, saved[0].AssertionStatus, "只是答错了")
+	require.Empty(t, saved[0].ErrorClass, "答错不产生错误文案")
 	require.Equal(t, 1, saved[0].ConsecutiveAnswerFailures)
 }
 

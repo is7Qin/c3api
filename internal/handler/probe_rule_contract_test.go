@@ -46,7 +46,7 @@ func TestProbeRuleStateView(t *testing.T) {
 		store.mu.Lock()
 		store.probeRuleStates = []domain.ProbeRuleState{{
 			RuleID: 1, AccountID: 2, RuleName: "r", AccountName: "a",
-			Outcome: domain.ProbeOutcomeFail, Reason: domain.ProbeErrorUpstreamAuth,
+			DegradedThreshold:   domain.ProbeDefaultDegradedThreshold,
 			ConsecutiveFailures: 2, ConsecutiveAnswerFailures: 0,
 			ObservedAt: observed, NextDueAt: observed.Add(5 * time.Minute),
 			RuleRevision: 3, IdentityRevision: 4,
@@ -81,6 +81,9 @@ func TestProbeRuleStateView(t *testing.T) {
 		require.Equal(t, probed.Format(time.RFC3339), item["probed_at"],
 			"probed_at 原样回显真观测时刻（跳过路径不写它）")
 		require.Equal(t, false, item["degraded"], "连续答错为 0 ⇒ 不降智")
+		// contract 收缩：outcome/reason 已从库与契约里消失（0011 + spec §4.3）。
+		require.NotContains(t, item, "outcome", "状态格不得再有 outcome 字段")
+		require.NotContains(t, item, "reason", "状态格不得再有 reason 字段")
 	})
 
 	t.Run("probed_at 为 null（遗留行）", func(t *testing.T) {
@@ -88,7 +91,7 @@ func TestProbeRuleStateView(t *testing.T) {
 		store.mu.Lock()
 		store.probeRuleStates = []domain.ProbeRuleState{{
 			RuleID: 1, AccountID: 2, RuleName: "r", AccountName: "a",
-			Outcome: domain.ProbeOutcomePass,
+			DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
 			// 0008 之前的行没有真观测时刻；availability/assertion 也是空串
 			// （迁移把既有行回填成 unknown 之前的形态）。
 			AvailabilityStatus: "", AssertionStatus: "",

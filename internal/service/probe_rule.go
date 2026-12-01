@@ -58,8 +58,8 @@ type ProbeRuleInput struct {
 	// DegradedThreshold 是降智阈值：kind=answer 时 1..100（0/缺省 = 3）；其它 kind
 	// 必须为 0（0 表示「不适用」而不是「每次探测都降智」）。
 	DegradedThreshold int
-	IntervalS       int
-	Enabled         bool
+	IntervalS         int
+	Enabled           bool
 }
 
 // ProbeRuleStateQuery 是状态格列表的过滤条件。
@@ -493,12 +493,12 @@ func (s *Service) probeRuleViews(ctx context.Context, rows []repository.ProbeRul
 // 正是「软删的分组」（行还在、列表里看不见）。
 func validateProbeRuleInput(in ProbeRuleInput) (domain.ProbeRule, error) {
 	rule := domain.ProbeRule{
-		Name:            strings.TrimSpace(in.Name),
-		Targets:         domain.CanonicalTargets(in.Targets),
-		Model:           strings.TrimSpace(in.Model),
-		Prompt:          strings.TrimSpace(in.Prompt),
-		ExpectRegex:     in.ExpectRegex,
-		Format:          in.Format,
+		Name:              strings.TrimSpace(in.Name),
+		Targets:           domain.CanonicalTargets(in.Targets),
+		Model:             strings.TrimSpace(in.Model),
+		Prompt:            strings.TrimSpace(in.Prompt),
+		ExpectRegex:       in.ExpectRegex,
+		Format:            in.Format,
 		Kind:              in.Kind,
 		LatencyBudgetMS:   in.LatencyBudgetMS,
 		DegradedThreshold: in.DegradedThreshold,
