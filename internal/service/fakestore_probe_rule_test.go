@@ -136,6 +136,9 @@ func (f *fakeStore) probeRuleRow(rule domain.ProbeRule) repository.ProbeRuleRow 
 // errFakeTargetsCorrupt 模拟 domain.ParseTargets 的错误（只用于替身）。
 var errFakeTargetsCorrupt = errorString("probe targets: fake corrupt value")
 
+// errFakeLabelsCorrupt 是 labels 脏值的独立注入点（与 targets 不同位）。
+var errFakeLabelsCorrupt = errorString("probe labels: fake corrupt value")
+
 // errorString 是测试用的最小 error 实现（避免为一行引入 errors.New 的包级变量
 // 命名冲突）。
 type errorString string

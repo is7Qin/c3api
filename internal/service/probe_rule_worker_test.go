@@ -37,9 +37,12 @@ type fakeProbeRuleStore struct {
 
 	rules   []domain.ProbeRule
 	corrupt map[int64]bool
-	listErr error
-	due     []repository.DueRow
-	dueErr  error
+	// labelsCorrupt 与 corrupt（targets 脏）**分开**：两个位的成因与处置都不同，
+	// 共用一张表会让「worker 只跳过 targets 脏的规则」这类回归测不出来。
+	labelsCorrupt map[int64]bool
+	listErr       error
+	due           []repository.DueRow
+	dueErr        error
 	// lockBusy 里的 ruleID 模拟「别的实例持锁」（ok=false）；lockErr 注入故障。
 	lockBusy  map[int64]bool
 	lockOK    bool
@@ -88,6 +91,11 @@ func (f *fakeProbeRuleStore) ListEnabledProbeRules(context.Context) ([]repositor
 			row.Rule.Targets = domain.ProbeTargets{}
 			row.Rule.TargetsCorrupt = true
 			row.TargetsErr = errFakeTargetsCorrupt
+		}
+		if f.labelsCorrupt[rule.ID] {
+			row.Rule.Labels = domain.ProbeLabels{}
+			row.Rule.LabelsCorrupt = true
+			row.LabelsErr = errFakeLabelsCorrupt
 		}
 		out = append(out, row)
 	}
@@ -532,6 +540,63 @@ func TestProbeRuleTargetsCorrupt(t *testing.T) {
 	// 它自己的选择器（不是空）。
 	targets, _, calls := store.snapDue()
 	require.Equal(t, 1, calls, "脏规则不得用它不可读的选择器去查询命中集")
+	require.Equal(t, good.Targets, targets)
+}
+
+// TestProbeRuleLabelsCorruptSkipsRule 是 spec §5「worker 跳过该规则并计数」的锚点：
+// 一条 **labels 脏**的规则只跳过自己，其它规则照跑，计数落进**独立的**
+// `labels_corrupt`（不是 `targets_corrupt`——混用会让运维读到混成因的数字，
+// 评审 I4）。
+//
+// 为什么「跳过」而不是「当成没有 label 继续探」：探测结果会写成状态行，而该规则的
+// label 声明不可读意味着**读面无法解释这一行**（它的 label 集合不确定）；照跑会把
+// 一条「不知道该怎么解释」的行写进库，且写进去之后没有任何信号。
+func TestProbeRuleLabelsCorruptSkipsRule(t *testing.T) {
+	bad := testRule()
+	bad.ID = 1
+	good := testRule()
+	good.ID = 2
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	store := &fakeProbeRuleStore{
+		rules:         []domain.ProbeRule{bad, good},
+		labelsCorrupt: map[int64]bool{bad.ID: true},
+		lockOK:        true,
+		due:           []repository.DueRow{dueRow(5, true)},
+		// 脏规则的历史命中集：两条状态行（到期推进的对象）。
+		states: []domain.ProbeRuleState{
+			{RuleID: bad.ID, AccountID: 5, IdentityRevision: 7},
+			{RuleID: bad.ID, AccountID: 6, IdentityRevision: 8},
+		},
+	}
+	prober := &fakeRuleProber{results: map[int64]domain.ProbeResult{
+		5: {Success: true, OutputPreview: "21"},
+	}}
+
+	w := newProbeRuleWorker(store, prober)
+	w.now = func() time.Time { return now }
+	w.Tick(context.Background())
+
+	require.Equal(t, int64(1), prober.stats.labelsCorrupt.Load(),
+		"脏 labels 必须计入 labels_corrupt")
+	require.Zero(t, prober.stats.targetsCorrupt.Load(),
+		"labels 脏不得计入 targets_corrupt（两个独立位，评审 I4）")
+	require.Equal(t, []int64{5}, prober.called(), "其它规则照跑（脏规则不占勾）")
+	saved, _, _ := store.snap()
+	require.Len(t, saved, 1, "只有干净规则写了状态行")
+
+	// 脏规则的历史命中集到期被推进（与 targets 脏值同一条纪律：不假装探过）。
+	_, _, advanced := store.snap()
+	require.Len(t, advanced, 1)
+	require.Len(t, advanced[0], 2)
+	for _, row := range advanced[0] {
+		require.Equal(t, bad.ID, row.RuleID)
+	}
+
+	// 关键：脏规则一次都没有走到 DueAndMissing（它的选择器可能完全可读，但
+	// 跳过判据在**标签**上，与选择器无关）。
+	targets, _, calls := store.snapDue()
+	require.Equal(t, 1, calls)
 	require.Equal(t, good.Targets, targets)
 }
 
