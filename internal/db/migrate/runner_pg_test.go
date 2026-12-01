@@ -1050,11 +1050,17 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 //	      **归一化**后相等——因为 down 0011 把 group_id/outcome/reason 重加在**表尾**，
 //	      这个 attnum 漂移会一路带到 0008/0007，四步（0011→0010→0009→0008 的回滚）
 //	      因此**只能**按行集合比；0007 及更早**恢复逐字节断言**（那些迁移只删尾部
-//	      对象、attnum 不变）：down 0007/0006/0005/0004/0003 =
-//	      group_price_overrides 两表 / probe_rules 两表 / service_tier_force /
-//	      failure_epoch / request_patch / attempt_logs 对象依次消失，catalog
-//	      **逐字节**回到 0006/0005/0004/0003/0002 快照——down 文件真的能拆干净。
-//	      （归一化范围 = 0010/0009/0008/0007 四步；逐字节范围 = 0006 及以下。）
+//	      对象、attnum 不变），5 步与 5 组对象一一对应（按各自 down 文件核对）：
+//	        down 0007 ⇒ probe_rule_state / probe_rules 两表消失
+//	        down 0006 ⇒ groups.service_tier_force 消失
+//	        down 0005 ⇒ accounts.failure_epoch 消失
+//	        down 0004 ⇒ template_exts.request_patch 消失
+//	        down 0003 ⇒ attempt_logs 表与其序列、err_logs.attempt_ordinal 消失
+//	      每步的 catalog **逐字节**回到 0006/0005/0004/0003/0002 快照——down 文件
+//	      真的能拆干净。前面两个归一化步的对象同样按 down 文件：down 0009 ⇒
+//	      group_price_overrides / group_price_override_rules 两表；down 0008 ⇒
+//	      account_conditions 表 + probe 两表的事实列与约束。
+//	      （归一化比较 = 0010/0009/0008/0007 四步；逐字节比较 = 0006 及以下。）
 //
 // 为什么 before 是 0002 而不是 0001：用户那条 0002（身份组部分唯一索引）是「拆
 // 索引」——它不是只加不删，拿 0001 当 before 会让 ExpandOnly 断言变成在考别人的
