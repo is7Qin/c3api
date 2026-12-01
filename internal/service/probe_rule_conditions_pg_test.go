@@ -500,9 +500,17 @@ func seedAnswerFailures(t *testing.T, repos *repository.Repository, rule domain.
 // errorClass 决定两个事实列（与 `domain.Observe` 的两条路径一致）：空串 = 拿到上游
 // 响应但答错（availability=true / assertion=false）；非空 = 确定性失败
 // （availability=false；reachability 规则下 assertion 也等于 availability）。
+//
+// **覆盖域**（N2）：本夹具的 `assertion_status` 恒写 false，因此只支持 `Observe` 会产出
+// false 的两种形态——answer + 空 error_class（正则不匹配）、以及 reachability（断言=可用
+// 性，确定性失败即 false）。**answer + 非空 error_class 不在此列**：`Observe` 对「没拿到
+// 答案」判 `assertion=unknown`（不能把超时/凭据错算成答错），那种格要另写夹具，不能靠
+// 这里放宽断言去凑。
 func seedFreshState(t *testing.T, repos *repository.Repository, rule domain.ProbeRule,
 	account *domain.Account, failures, answerFailures int, errorClass string, probedAt *time.Time) {
 	t.Helper()
+	require.False(t, rule.Kind == domain.ProbeKindAnswer && errorClass != "",
+		"answer + 非空 error_class 的 assertion 是 unknown（见 domain.Observe）：本夹具不支持这一格")
 	availability := domain.ProbeConditionStatusTrue
 	if errorClass != "" {
 		availability = domain.ProbeErrorAvailability(errorClass)
