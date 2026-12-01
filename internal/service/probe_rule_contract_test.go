@@ -135,6 +135,57 @@ func TestProbeRuleValidate(t *testing.T) {
 			}),
 			wantErr: "latency_budget_ms must be 0",
 		},
+		// —— degraded_threshold 与 kind 的双向等价（A4，与 0010 的 CHECK 同值） ——
+		{
+			name: "answer 缺省阈值 ⇒ 3",
+			in:   withTargets(func(*ProbeRuleInput) {}),
+			check: func(t *testing.T, rule domain.ProbeRule) {
+				require.Equal(t, domain.ProbeDefaultDegradedThreshold, rule.DegradedThreshold,
+					"answer 规则的缺省阈值必须是 ProbeDefaultDegradedThreshold")
+			},
+		},
+		{
+			name: "answer 显式阈值 1..100 合法",
+			in:   withTargets(func(in *ProbeRuleInput) { in.DegradedThreshold = 7 }),
+			check: func(t *testing.T, rule domain.ProbeRule) {
+				require.Equal(t, 7, rule.DegradedThreshold)
+			},
+		},
+		{
+			name: "answer 阈值上界 100 合法",
+			in:   withTargets(func(in *ProbeRuleInput) { in.DegradedThreshold = domain.ProbeMaxDegradedThreshold }),
+			check: func(t *testing.T, rule domain.ProbeRule) {
+				require.Equal(t, domain.ProbeMaxDegradedThreshold, rule.DegradedThreshold)
+			},
+		},
+		{
+			name:    "answer 阈值超上界",
+			in:      withTargets(func(in *ProbeRuleInput) { in.DegradedThreshold = domain.ProbeMaxDegradedThreshold + 1 }),
+			wantErr: "degraded_threshold must be within 1..100",
+		},
+		{
+			name:    "answer 阈值负数",
+			in:      withTargets(func(in *ProbeRuleInput) { in.DegradedThreshold = -1 }),
+			wantErr: "degraded_threshold must be within 1..100",
+		},
+		{
+			name: "reachability 阈值必须为 0（0 = 不适用）",
+			in: withTargets(func(in *ProbeRuleInput) {
+				in.Kind = domain.ProbeKindReachability
+			}),
+			check: func(t *testing.T, rule domain.ProbeRule) {
+				require.Zero(t, rule.DegradedThreshold, "非 answer 规则的阈值必须是 0（不是缺省的 3）")
+			},
+		},
+		{
+			name: "latency 阈值必须为 0（给 3 ⇒ 400）",
+			in: withTargets(func(in *ProbeRuleInput) {
+				in.Kind = domain.ProbeKindLatency
+				in.LatencyBudgetMS = 1500
+				in.DegradedThreshold = 3
+			}),
+			wantErr: "degraded_threshold must be 0 unless kind is answer",
+		},
 		{
 			name:    "空名字",
 			in:      withTargets(func(in *ProbeRuleInput) { in.Name = "   " }),
@@ -443,8 +494,9 @@ func TestAccountConditionsView(t *testing.T) {
 			probeAccountConditions: conditions,
 			// 旧判据会在这里报 degraded；fresh 判据（规则停用/遗留格 ⇒ 非 fresh）说没有。
 			probeRuleStates: []domain.ProbeRuleState{{
-				RuleID: 1, AccountID: 7, Outcome: domain.ProbeOutcomeFail,
-				ConsecutiveAnswerFailures: domain.ProbeDegradedThreshold(),
+				RuleID: 1, AccountID: 7,
+				DegradedThreshold:         domain.ProbeDefaultDegradedThreshold,
+				ConsecutiveAnswerFailures: domain.ProbeDefaultDegradedThreshold,
 			}},
 			probeFreshDegraded: false,
 		}
@@ -616,18 +668,19 @@ func TestProbeRuleWriteRefreshesHistory(t *testing.T) {
 	})
 }
 
-// TestProbeRuleRunVerdict 是 A10 的**服务面**：`/probe-rules/{id}/run` 的判定旁注
+// TestProbeRuleRunVerdict 是 A14 的**服务面**：`/probe-rules/{id}/run` 的判定旁注
 // 必须由同一个 domain.Observe 装配（`domain.Judge`/`ProbeVerdict` 已删除）。
 //
-// 判别力：如果实现改成「测试路径自己算 pass/fail」，pass/答错/错误 三支的
-// reason 与计数就会与巡检写入的判定分叉——本用例逐支比对 Observe 的语义
-// （pass 归零计数、答错 reason 为空且 answer_failures+1、错误 reason=error_class
-// 且 answer_failures 保持 0）。
+// probe-facts-only 之后旁注只含**事实 + 计数**（没有 outcome/reason）：本用例逐支比对
+// Observe 的语义（pass 归零计数、答错 assertion=false 且 answer_failures+1、上游错误
+// 把固定文案写进 error_class 且 answer_failures 保持 0），并断言回执带回**规则自己的
+// 阈值**（`res.DegradedThreshold`）——旁注没有落库行，阈值只能从规则取。
 func TestProbeRuleRunVerdict(t *testing.T) {
 	rule := domain.ProbeRule{
 		ID: 1, OwnerUID: 0, Name: "r", Model: "m1", Prompt: "answer 21",
 		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
-		IntervalS: 60, Enabled: true, Revision: 1,
+		DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+		IntervalS:         60, Enabled: true, Revision: 1,
 	}
 	tpl := &domain.Template{
 		ID: 1, Name: "tpl", BaseURL: "https://upstream.example.com",
@@ -641,33 +694,34 @@ func TestProbeRuleRunVerdict(t *testing.T) {
 	}
 
 	cases := []struct {
-		name      string
-		result    domain.ProbeResult
-		wantOut   string
-		wantWhy   string
-		wantTotal int
-		wantAns   int
+		name         string
+		result       domain.ProbeResult
+		wantAssert   string
+		wantErrClass string
+		wantTotal    int
+		wantAns      int
+		wantDegraded bool
 	}{
 		{
-			name:    "匹配 ⇒ pass 且两计数归零",
-			result:  domain.ProbeResult{Success: true, OutputPreview: "21", StatusCode: 200},
-			wantOut: domain.ProbeOutcomePass,
+			name:       "匹配 ⇒ assertion=true 且两计数归零",
+			result:     domain.ProbeResult{Success: true, OutputPreview: "21", StatusCode: 200},
+			wantAssert: domain.ProbeConditionStatusTrue,
 		},
 		{
-			name:      "答错 ⇒ fail 且 reason 为空（唯一驱动降智的情形）",
-			result:    domain.ProbeResult{Success: true, OutputPreview: "42", StatusCode: 200},
-			wantOut:   domain.ProbeOutcomeFail,
-			wantWhy:   "",
-			wantTotal: 1,
-			wantAns:   1,
+			name:         "答错 ⇒ assertion=false、error_class 为空、answer_failures+1",
+			result:       domain.ProbeResult{Success: true, OutputPreview: "42", StatusCode: 200},
+			wantAssert:   domain.ProbeConditionStatusFalse,
+			wantTotal:    1,
+			wantAns:      1,
+			wantDegraded: false, // 1 次 < 阈值 3
 		},
 		{
-			name:      "上游错误 ⇒ fail 且 reason=error_class，答错计数不动",
-			result:    domain.ProbeResult{Success: false, Error: domain.ProbeErrorUpstreamRateLimit, StatusCode: 429},
-			wantOut:   domain.ProbeOutcomeFail,
-			wantWhy:   domain.ProbeErrorUpstreamRateLimit,
-			wantTotal: 1,
-			wantAns:   0,
+			name:         "上游错误 ⇒ assertion=unknown、error_class=固定文案、答错计数不动",
+			result:       domain.ProbeResult{Success: false, Error: domain.ProbeErrorUpstreamRateLimit, StatusCode: 429},
+			wantAssert:   domain.ProbeConditionStatusUnknown,
+			wantErrClass: domain.ProbeErrorUpstreamRateLimit,
+			wantTotal:    1,
+			wantAns:      0,
 		},
 	}
 
@@ -686,10 +740,15 @@ func TestProbeRuleRunVerdict(t *testing.T) {
 			res, err := svc.RunProbeRuleOnce(context.Background(), rule.ID, ProbeRuleRunInput{})
 			require.NoError(t, err)
 			require.NotNil(t, res.Observation, "探过了 ⇒ 旁注非 nil（skipped 才是 nil）")
-			require.Equal(t, tc.wantOut, res.Observation.Outcome)
-			require.Equal(t, tc.wantWhy, res.Observation.Reason)
+			require.Equal(t, tc.wantAssert, res.Observation.AssertionStatus)
+			require.Equal(t, tc.wantErrClass, res.Observation.ErrorClass)
 			require.Equal(t, tc.wantTotal, res.Observation.ConsecutiveFailures)
 			require.Equal(t, tc.wantAns, res.Observation.ConsecutiveAnswerFailures)
+			// 阈值随回执带回（旁注没有落库行 ⇒ handler 只能从这里取）。
+			require.Equal(t, rule.DegradedThreshold, res.DegradedThreshold,
+				"回执必须带回**规则自己的**阈值")
+			require.Equal(t, tc.wantDegraded,
+				res.Observation.IsDegraded(res.DegradedThreshold), "degraded 由事实 + 规则阈值派生")
 			require.NotNil(t, res.Test, "人工路径必须原样回执")
 			require.Equal(t, 1, prober.rawCalls, "规则测试走原文通道")
 			require.Zero(t, prober.calls, "不得走不携带原文的 Probe 通道")

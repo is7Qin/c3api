@@ -14,8 +14,8 @@ package handler
 // 这一层只做契约搬运，因此用例全部钉「搬运动作」本身：
 //
 //	query 投影   参数有没有真的传到 service（未传与「筛选没命中」在响应上同形）
-//	enum 校验    非法 outcome 必须 400，不能静默返回空列表（契约是 enum）
-//	派生字段透传  degraded 必须来自 domain.IsDegraded，不是 handler 自己算的
+//	派生字段透传  degraded 必须由**行带回的规则阈值**经 domain.IsDegraded 求值，
+//	             不是 handler 自己算、也不是任何包级默认值
 //	回执形状     skipped=true 时 test/verdict 都为 null
 //	作用域       供应商面只看得到自己规则的格子（handler 级，不是 repository 级）
 
@@ -43,14 +43,13 @@ func probeRuleStateParams(mutate func(*GetProbeRuleStatesParams)) GetProbeRuleSt
 
 // TestGetProbeRuleStatesQueryProjection 钉住 query → service 的**逐字段**投影。
 //
-// 判别力：把任意一行赋值删掉（例如 `query.Outcome = ...`），对应用例立刻红——
+// 判别力：把任意一行赋值删掉（例如 `query.DegradedOnly = ...`），对应用例立刻红——
 // 因为断言读的是 fakeStore 收到的 repository.ProbeRuleStateQuery，而不是响应体。
 // 只断言响应码的话，「参数被丢掉」与「筛选没命中」都会得到 200 + 空列表，
 // 那就是一条恒真的用例。
 func TestGetProbeRuleStatesQueryProjection(t *testing.T) {
 	ruleID := int64(5)
 	accountID := int64(9)
-	outcome := GetProbeRuleStatesParamsOutcome(domain.ProbeOutcomeFail)
 	degraded := true
 	limit := 25
 	offset := 50
@@ -60,7 +59,7 @@ func TestGetProbeRuleStatesQueryProjection(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/admin/probe-rules/states", http.NoBody)
 		api.GetProbeRuleStates(rec, req, probeRuleStateParams(func(p *GetProbeRuleStatesParams) {
-			p.RuleId, p.AccountId, p.Outcome = &ruleID, &accountID, &outcome
+			p.RuleId, p.AccountId = &ruleID, &accountID
 			p.Degraded, p.Limit, p.Offset = &degraded, &limit, &offset
 		}))
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -71,7 +70,6 @@ func TestGetProbeRuleStatesQueryProjection(t *testing.T) {
 		require.Len(t, queries, 1, "一次请求只查一次")
 		require.Equal(t, int64(5), queries[0].RuleID, "rule_id 必须透传")
 		require.Equal(t, int64(9), queries[0].AccountID, "account_id 必须透传")
-		require.Equal(t, domain.ProbeOutcomeFail, queries[0].Outcome, "outcome 必须透传")
 		require.True(t, queries[0].DegradedOnly, "degraded=true ⇒ DegradedOnly")
 		require.Equal(t, 25, queries[0].Limit, "limit 必须透传")
 		require.Equal(t, 50, queries[0].Offset, "offset 必须透传")
@@ -89,7 +87,7 @@ func TestGetProbeRuleStatesQueryProjection(t *testing.T) {
 		store.mu.Unlock()
 		require.Len(t, queries, 1)
 		require.Equal(t, repository.ProbeRuleStateQuery{}, queries[0],
-			"全部参数缺席 ⇒ 零值 query（0/0/空串/false/false），不得被填成任何过滤值")
+			"全部参数缺席 ⇒ 零值 query（0/0/false/0/0），不得被填成任何过滤值")
 	})
 
 	t.Run("degraded 三态：显式 false 与缺席同义", func(t *testing.T) {
@@ -112,90 +110,64 @@ func TestGetProbeRuleStatesQueryProjection(t *testing.T) {
 	})
 }
 
-// TestGetProbeRuleStatesRejectsInvalidOutcome 钉住 outcome 的**枚举校验**。
+// TestGetProbeRuleStatesIgnoresLegacyOutcomeParam 是**契约收缩**的 handler 侧证据：
+// 两条 states 端点都不再有 `outcome` 参数（spec §4.3）。
 //
-// 缺陷现场：契约写 `enum: [pass, fail]`，但 oapi-codegen 只把 enum 生成成
-// string 别名、不校验值域，于是 `outcome=bogus` 一路走到 SQL 的
-// `s.outcome = $n`，命中 0 行 ⇒ **200 + 空列表**。调用方无法区分「这个结论没有
-// 格子」与「你拼错了一个枚举值」，而后者本该是一个立刻可见的 400。
+// 旧行为的现场：`enum: [pass, fail]` 由 oapi-codegen 生成成 string 别名、不校验值域，
+// 于是 `outcome=bogus` 一路走到 `s.outcome = $n` 命中 0 行 ⇒ 200 + 空列表，调用方
+// 无法区分「没有这种结论」与「你拼错了一个枚举值」。结论下沉之后这个参数没有意义
+// （库里没有 outcome 列），因此它**整个消失**而不是换成另一套校验。
 //
-// 判别力：删掉 GetProbeRuleStates 里的 ProbeOutcomeValid 分支 ⇒ 三个非法值子用例
-// 全红（拿到 200）。合法值必须仍然 200——否则「凡是 outcome 都拒」会假绿。
-func TestGetProbeRuleStatesRejectsInvalidOutcome(t *testing.T) {
-	for _, bad := range []string{"bogus", "", "PASS", "fail ", "no-output"} {
-		t.Run("非法值 "+bad+" ⇒ 400", func(t *testing.T) {
-			api, store, _ := newProbeTestHandler(t, &probeStub{})
-			outcome := GetProbeRuleStatesParamsOutcome(bad)
-			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodGet, "/api/admin/probe-rules/states", http.NoBody)
-			api.GetProbeRuleStates(rec, req, probeRuleStateParams(func(p *GetProbeRuleStatesParams) {
-				p.Outcome = &outcome
-			}))
+// 判别力：把 `outcome` 参数加回 openapi ⇒ 生成的 params 结构体重新出现 `Outcome`
+// 字段 ⇒ A10 的生成物检查（`grep -c Outcome api.gen.go`）先红；本用例钉住运行时
+// 那一半：带该查询参数的请求仍走默认查询（200，且不产生任何 outcome 过滤）。
+func TestGetProbeRuleStatesIgnoresLegacyOutcomeParam(t *testing.T) {
+	api, store, _ := newProbeTestHandler(t, &probeStub{})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/admin/probe-rules/states?outcome=fail", http.NoBody)
+	api.GetProbeRuleStates(rec, req, probeRuleStateParams(nil))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
-			require.Equal(t, http.StatusBadRequest, rec.Code,
-				"outcome=%q 不在 enum [pass, fail] 里 ⇒ 必须 400，不得静默返回空列表：%s", bad, rec.Body.String())
-			var body map[string]any
-			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
-			require.Contains(t, body, "error", "错误体必须是契约 ErrorResponse: %s", rec.Body.String())
-			require.Contains(t, body["error"], "outcome", "文案要点出是哪个参数: %s", rec.Body.String())
-
-			store.mu.Lock()
-			n := len(store.probeRuleStateQueries)
-			store.mu.Unlock()
-			require.Zero(t, n, "400 之后**不得**再查库（非法枚举不该触达存储面）")
-		})
-	}
-
-	// 合法值必须照常通过——否则上面的 400 可能只是「凡是 outcome 都拒」。
-	for _, ok := range []string{domain.ProbeOutcomePass, domain.ProbeOutcomeFail} {
-		t.Run("合法值 "+ok+" ⇒ 200", func(t *testing.T) {
-			api, store, _ := newProbeTestHandler(t, &probeStub{})
-			outcome := GetProbeRuleStatesParamsOutcome(ok)
-			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodGet, "/api/admin/probe-rules/states", http.NoBody)
-			api.GetProbeRuleStates(rec, req, probeRuleStateParams(func(p *GetProbeRuleStatesParams) {
-				p.Outcome = &outcome
-			}))
-			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-
-			store.mu.Lock()
-			queries := append([]repository.ProbeRuleStateQuery(nil), store.probeRuleStateQueries...)
-			store.mu.Unlock()
-			require.Len(t, queries, 1)
-			require.Equal(t, ok, queries[0].Outcome, "合法枚举必须原样透传")
-		})
-	}
+	store.mu.Lock()
+	queries := append([]repository.ProbeRuleStateQuery(nil), store.probeRuleStateQueries...)
+	store.mu.Unlock()
+	require.Len(t, queries, 1)
+	require.Equal(t, repository.ProbeRuleStateQuery{}, queries[0],
+		"outcome 已不在契约里：请求参数不得变成任何过滤条件（也没有字段可承接）")
 }
 
 // TestProbeRuleStateViewDegradedPassthrough 钉住 degraded 的**来源**。
 //
 // 这是 brief 点名的现场：把 probeRuleStateView 里的
-// `Degraded: state.IsDegraded()` 改成 `Degraded: false`，全仓测试曾经**不红**。
-// 而前端降智红灯的唯一来源就是这个字段。
+// `Degraded: state.IsDegraded(state.DegradedThreshold)` 改成 `Degraded: false`，
+// 全仓测试曾经**不红**。而前端降智红灯的唯一来源就是这个字段。
 //
-// 判别力：上述变异 ⇒ 本用例的「降智格」子用例红；「未达阈值」子用例保持绿
-// （它本就该 false），因此本用例同时证明了它不是恒真断言。
+// probe-facts-only 之后它还多一层判别力：阈值必须取**该行所属规则**的列。同一份
+// 计数在两行上（阈值 3 / 阈值 5）必须给出不同结论——把阈值换成任何包级默认值都会红。
 func TestProbeRuleStateViewDegradedPassthrough(t *testing.T) {
-	threshold := domain.ProbeDegradedThreshold()
+	defaultThreshold := domain.ProbeDefaultDegradedThreshold
 
 	for _, tc := range []struct {
 		name string
-		// answerFailures 连续答错次数（决定 IsDegraded）。
+		// answerFailures 连续答错次数（与行带回的阈值一起决定 degraded）。
 		answerFailures int
-		outcome        string
+		threshold      int
 		want           bool
 	}{
-		{"达阈值 ⇒ 降智", threshold, domain.ProbeOutcomeFail, true},
-		{"超阈值 ⇒ 降智", threshold + 1, domain.ProbeOutcomeFail, true},
-		{"差一次 ⇒ 不降智", threshold - 1, domain.ProbeOutcomeFail, false},
-		{"pass 且计数高 ⇒ 不降智（IsDegraded 还要求 outcome=fail）", threshold + 5, domain.ProbeOutcomePass, false},
+		{"达阈值 ⇒ 降智", defaultThreshold, defaultThreshold, true},
+		{"超阈值 ⇒ 降智", defaultThreshold + 1, defaultThreshold, true},
+		{"差一次 ⇒ 不降智", defaultThreshold - 1, defaultThreshold, false},
+		{"同一计数 + 更高的行阈值 ⇒ 不降智", defaultThreshold + 1, defaultThreshold + 2, false},
+		{"非 answer 规则（阈值 0）⇒ 永不降智", defaultThreshold + 9, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api, store, _ := newProbeTestHandler(t, &probeStub{})
 			state := domain.ProbeRuleState{
 				RuleID: 1, AccountID: 2, RuleName: "r", AccountName: "a",
-				Outcome: tc.outcome, ConsecutiveFailures: tc.answerFailures,
+				ConsecutiveFailures:       tc.answerFailures,
 				ConsecutiveAnswerFailures: tc.answerFailures,
+				DegradedThreshold:         tc.threshold,
 				ObservedAt:                time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC),
 				NextDueAt:                 time.Date(2026, 11, 30, 12, 5, 0, 0, time.UTC),
 			}
@@ -213,9 +185,13 @@ func TestProbeRuleStateViewDegradedPassthrough(t *testing.T) {
 			require.Len(t, body.Items, 1)
 
 			// 期望值直接用 domain 的判定函数算，而不是在用例里重抄一遍阈值比较：
-			// 这条断言要说的是「handler 原样透传 domain 的判定」，不是「两边都算对了」。
-			require.Equal(t, domain.ProbeRuleState{Outcome: tc.outcome,
-				ConsecutiveAnswerFailures: tc.answerFailures}.IsDegraded(), body.Items[0].Degraded,
+			// 这条断言要说的是「handler 原样透传 domain 的判定（含行阈值）」，
+			// 不是「两边都算对了」。
+			require.Equal(t,
+				domain.ProbeRuleState{
+					ConsecutiveAnswerFailures: tc.answerFailures,
+				}.IsDegraded(tc.threshold),
+				body.Items[0].Degraded,
 				"degraded 必须来自 domain.ProbeRuleState.IsDegraded（handler 不得自己算，也不得写死）")
 			require.Equal(t, tc.want, body.Items[0].Degraded, "前提：本子用例覆盖的期望值")
 		})
@@ -231,7 +207,10 @@ func TestProbeRuleStateViewDegradedPassthrough(t *testing.T) {
 // ——那会让前端渲染出一张「探测过、判定为空」的回执，而这正是 skipped 要否定的。
 func TestPostProbeRulesIdRunSkippedShape(t *testing.T) {
 	api, store, _ := newProbeTestHandler(t, &probeStub{})
-	rule := domain.ProbeRule{ID: 1, Revision: 1, Name: "r", Model: "m1", Prompt: "p", IntervalS: 60, Enabled: true}
+	rule := domain.ProbeRule{
+		ID: 1, Revision: 1, Name: "r", Model: "m1", Prompt: "p", IntervalS: 60, Enabled: true,
+		Kind: domain.ProbeKindAnswer, DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+	}
 	store.mu.Lock()
 	store.probeRules = []domain.ProbeRule{rule}
 	store.probeRulesByID = map[int64]domain.ProbeRule{1: rule}
@@ -327,6 +306,7 @@ func TestPostProbeRulesIdRunCarriesRawBody(t *testing.T) {
 	rule := domain.ProbeRule{
 		ID: 1, Revision: 1, Name: "r", Model: "m1", Prompt: "p",
 		ExpectRegex: "^21$", IntervalS: 60, Enabled: true,
+		Kind: domain.ProbeKindAnswer, DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
 	}
 	store.mu.Lock()
 	store.probeRules = []domain.ProbeRule{rule}
