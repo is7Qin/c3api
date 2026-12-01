@@ -123,7 +123,8 @@ func gateFromDB(t *testing.T, db *sql.DB) *schemaGate {
 
 func applyBaselineMigration(t *testing.T, db *sql.DB) {
 	t.Helper()
-	_, err := migrate.Up(context.Background(), db, migrate.UpOptions{})
+	// 模板库是 head 形状（不是生产部署），因此显式确认 contract。
+	_, err := migrate.Up(context.Background(), db, migrate.UpOptions{AllowContract: true})
 	require.NoError(t, err)
 }
 

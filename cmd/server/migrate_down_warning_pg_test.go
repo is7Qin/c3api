@@ -46,7 +46,7 @@ func captureStdout(t *testing.T, fn func()) string {
 // 就会以为"回滚成功 = 一切照旧"，然后在下次启动时撞上 ModeReadonly。
 func TestRunMigrateDownWarnsWhenRollbackDropsBelowRequiredVersion(t *testing.T) {
 	db := openProbeDB(t)
-	_, err := migrate.Up(t.Context(), db, migrate.UpOptions{})
+	_, err := migrate.Up(t.Context(), db, migrate.UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	head, _ := migrate.Head()
 

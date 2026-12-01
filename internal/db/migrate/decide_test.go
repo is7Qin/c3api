@@ -90,8 +90,8 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 9 的二进制同时需要 2、3、4、5、6、7、8、9。
-	require.Equal(t, int64(9), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 11 的二进制同时需要 2..11。
+	require.Equal(t, int64(11), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
@@ -102,7 +102,10 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"0008 = probe_rules.targets/format/kind/latency_budget_ms + probe_rule_state 的七个观测事实列 + account_conditions 表"+
 			"（同为 raw SQL 面、无 ent 实体 ⇒ 水位是唯一保证；head<8 的库上探测规则读写会 42703、条件投影会 42P01）；"+
 			"0009 = group_price_overrides/group_price_override_rules（raw SQL 面、无 ent 实体；"+
-			"定价快照装载会在启动装配期无条件查询这两张表，head<9 的库 42P01 ⇒ 快照 nil ⇒ 所有需计价模型 402，必须启动门拦成 ModeReadonly）。"+
-			"版本号 0009 而不是 0008 的理由：main 的 0008_probe_observer 先占了 8，"+
-			"同一个 version 在 ledger 里只能对应一种 schema 变更")
+			"定价快照装载会在启动装配期无条件查询这两张表，head<9 的库 42P01 ⇒ 快照 nil ⇒ 所有需计价模型 402，必须启动门拦成 ModeReadonly）；"+
+			"0010 = probe_rules.degraded_threshold（降智判定按**该行规则的阈值**派生，head<10 的库读该列 42703）；"+
+			"0011 = probe_legacy_contract（SaveState 不再写 outcome，而 head=10 上该列仍是 NOT NULL 无默认"+
+			"⇒ 每次探测写 23502；反向由 db_contract > binary_contract 拦，发布顺序见 deploy/helm/README.md）。"+
+			"（迁移号全局串行：同一个 version 在 ledger 里只能对应一种 schema 变更，"+
+			"所以在多个分支并行加迁移时，后落地的一条必须让位到下一个号）")
 }

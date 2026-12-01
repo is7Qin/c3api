@@ -80,7 +80,9 @@ func migrateTemplate(ctx context.Context, dsn string) error {
 	}
 	defer func() { _ = sqlDB.Close() }()
 
-	if _, err := migrate.Up(ctx, sqlDB, migrate.UpOptions{}); err != nil {
+	// 模板库是 head 形状，**不是**生产部署：contract 阶段在这里必须直接执行（否则
+	// 每个 PG 用例克隆出来的库都停在 expand head，读面会 42703）。
+	if _, err := migrate.Up(ctx, sqlDB, migrate.UpOptions{AllowContract: true}); err != nil {
 		return fmt.Errorf("versioned migrations: %w", err)
 	}
 	repo, err := repository.NewWithoutMigrate(ctx, entsql.OpenDB(dialect.Postgres, sqlDB), nil)
