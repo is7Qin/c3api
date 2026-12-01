@@ -226,8 +226,8 @@ func testRule() domain.ProbeRule {
 	return domain.ProbeRule{
 		ID: 11, OwnerUID: 0, Name: "r", Model: "m", Prompt: "answer 21",
 		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
-		DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
-		IntervalS:         60, Enabled: true, Revision: 3,
+		Labels:    qualityLabelSpec(3),
+		IntervalS: 60, Enabled: true, Revision: 3,
 	}
 }
 

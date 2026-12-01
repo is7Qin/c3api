@@ -4,15 +4,16 @@
 
 package migrate
 
-// probe_contract_pg_test.go 是 probe-facts-only 两条迁移的真库验收（spec §8.1 的
-// A1/A2/A3）：
+// probe_contract_pg_test.go 是 probe 面三条 migration 的真库验收
+// （probe-facts-only §8.1 的 A1/A2/A3 + probe-labels-picker §8.1 的 A2/A3）：
 //
 //	A1 `TestProbeThresholdMigration`       0010 在**存量 kind='latency' 规则**上原地升级
 //	                                       成功，列/默认/回填/双向 CHECK 正确
 //	A2 `TestProbeLegacyColumnsDropped`     三列与旧部分索引在 head 上确实不存在，
-//	                                       依赖对象（表级 CHECK / 外键）随列消失
-//	A3 `TestProbeContractDownRestoresShape` 0011 的 down 只还原形状，归一化（剥 attnum）
-//	                                       后按行集合与升级中途捕获的 atExpand10 相等
+//	                                       依赖对象（表级 CHECK / 外键）随列消失；
+//	                                       head 快照（0013）与真实库逐字节相等
+//	A3 `TestProbeContractDownRestoresShape` 0013 的 down 只还原形状，归一化（剥 attnum）
+//	                                       后按行集合与升级中途捕获的 atExpand12 相等
 //
 // 为什么这三条不能只靠 head 快照：快照钉住的是「空库跑到 head 的形状」，它**看不见**
 // 「存量数据能不能过 0010 的 CHECK」（C4 的现场）与「down 到底还原了什么」。
@@ -134,59 +135,79 @@ func TestProbeLegacyColumnsDropped(t *testing.T) {
 		Scan(&indexExists))
 	require.False(t, indexExists, "0011 必须删掉旧的 degraded 部分索引（谓词里写死了阈值 3）")
 
+	// 0013 的 contract：阈值列与它的双向 CHECK 在 head 上不存在（A2 的第二半）。
+	require.False(t, relationColumnExists(t, db, "probe_rules", "degraded_threshold"),
+		"head 上不得再有 probe_rules.degraded_threshold（0013 的 contract）")
+	var thresholdChkGone bool
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'probe_rules_degraded_threshold_chk')`).
+		Scan(&thresholdChkGone))
+	require.True(t, thresholdChkGone, "probe_rules_degraded_threshold_chk 必须随列消失")
+
 	// head 快照与真实库一致（快照是 generator 产物，这里只作交叉验证）。
 	got, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	want, err := Snapshot("0011")
+	want, err := Snapshot("0013")
 	require.NoError(t, err)
-	require.Equal(t, want.Static, got.Static, "head 必须与 0011 快照逐字节相等")
+	require.Equal(t, want.Static, got.Static, "head 必须与 0013 快照逐字节相等")
 	for _, line := range got.Lines() {
 		require.NotContains(t, line, "probe_rule_state|outcome|")
 		require.NotContains(t, line, "probe_rules|name=group_id|")
 	}
 }
 
-// TestProbeContractDownRestoresShape 是 **A3** 的第二半：0011 的 down 必须把形状
-// 复原到升级中途的 atExpand10。
+// TestProbeContractDownRestoresShape 是 **A3** 的第二半：head 的 contract（0013）
+// 的 down 必须把形状复原到升级中途的 atExpand12。
 //
 // 判据只能是「归一化 + 按行集合」：`ADD COLUMN` 只能追加，down 重建的
-// `group_id`/`outcome`/`reason` 必然拿到新 attnum（18/19/18），而 catalog 指纹刻意
-// 含 attnum、行序也由含 attnum 的整行文本决定 ⇒ 逐字节比较在这里是**错的判据**。
+// `degraded_threshold` 必然拿到新 attnum，而 catalog 指纹刻意含 attnum、行序也由含
+// attnum 的整行文本决定 ⇒ 逐字节比较在这里是**错的判据**。
 // 本用例把这条纪律写进断言本身：`requireSameShapeIgnoringAttnum`。
+//
+// 为什么锚是 12 而不是 11：0013 是 contract，它的 down 只能回到「contract 之前」⇒
+// 12（0012 是纯 expand，没有独立快照，形状只能在升级途中捕获）。
 func TestProbeContractDownRestoresShape(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
 
-	_, err := Up(ctx, db, UpOptions{Target: 10})
+	_, err := Up(ctx, db, UpOptions{Target: 12, AllowContract: true})
 	require.NoError(t, err)
-	atExpand10, err := Inspect(ctx, db)
+	atExpand12, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
-	// 写入一行规则：contract 会删掉 group_id/outcome/reason 三列，down 只还原形状，
-	// **不**还原这三列上的历史值（down 文件头已明示）。这里只造一行规则（不引入
-	// accounts/templates 的 NOT NULL 噪音），用来证明 down 不动数据行。
+	// 写入一行规则：contract 会删掉 degraded_threshold 列（连同它的双向 CHECK），
+	// down 只还原形状，**不**还原这一列上的历史值（down 文件头已明示）。这里只造一行
+	// 规则（不引入 accounts/templates 的 NOT NULL 噪音），用来证明 down 不动数据行。
 	execScript(t, db, `
-INSERT INTO public.probe_rules (owner_uid, name, model, prompt, interval_s, kind, degraded_threshold)
-VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 3);
+INSERT INTO public.probe_rules (owner_uid, name, model, prompt, interval_s, kind, degraded_threshold,
+                                labels)
+VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
+        '{"probe.quality":{"value":"degraded","when":{"min_consecutive_answer_failures":7}}}'::jsonb);
 `)
 
 	_, err = Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	require.NotEmpty(t, catalog.Missing(atExpand10, atHead), "前提：0011 真的删了对象")
+	require.NotEmpty(t, catalog.Missing(atExpand12, atHead), "前提：0013 真的删了对象")
 
 	rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled.Rolled, 1)
-	require.Equal(t, int64(11), rolled.Rolled[0].Version, "回滚的是 0011")
+	require.Equal(t, int64(13), rolled.Rolled[0].Version, "回滚的是 0013")
 
+	// down 从**当前** labels 反推列值（历史值已被 up 的 DROP COLUMN 丢掉）：
+	// 'down-probe' 的种子 label 阈值是 7 ⇒ 列回填成 7，而不是列 DEFAULT 3。
+	var backfilled int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT degraded_threshold FROM public.probe_rules WHERE name = 'down-probe'`).Scan(&backfilled))
+	require.Equal(t, 7, backfilled, "down 必须从 labels 反推阈值（否则回滚后的旧二进制看到 3）")
 	after, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	requireSameShapeIgnoringAttnum(t, atExpand10, after,
-		"0011 的 down 必须把形状归一化后复原到 atExpand10")
+	requireSameShapeIgnoringAttnum(t, atExpand12, after,
+		"0013 的 down 必须把形状归一化后复原到 atExpand12")
 
-	// 数据仍在（down 只删/加列，不动行）：证明「down 不还原数据」的只有那三列的值。
+	// 数据仍在（down 只删/加列，不动行）：证明「down 不还原数据」的只有那一列的值。
 	var n int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM public.probe_rules`).Scan(&n))
 	require.Equal(t, 1, n)

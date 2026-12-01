@@ -47,16 +47,18 @@ func newConditionFixture(t *testing.T) *conditionFixture {
 func (f *conditionFixture) rule(t *testing.T, name, kind, expectRegex string, budgetMS int) domain.ProbeRule {
 	t.Helper()
 	ctx := domain.WithAccountScope(f.ctx, domain.PlatformAccountScope())
-	// 阈值与 kind 双向等价（0010 的 CHECK）：answer ⇒ 1..100，其它 kind ⇒ 0。
-	threshold := 0
+	// labels 是**规则声明的数据**（服务端不种子）：夹具让 answer 规则声明种子 label，
+	// 这样「答错达到阈值」的用例有可判定的声明；非 answer 规则不声明任何 label
+	// （它们本来就不该产生质量结论，spec §4.2 的 kind 前置项）。
+	var labels domain.ProbeLabels
 	if kind == domain.ProbeKindAnswer {
-		threshold = domain.ProbeDefaultDegradedThreshold
+		labels = qualityLabels(3)
 	}
 	rule, err := f.repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
 		Name: name, Model: "m", Prompt: "p", ExpectRegex: expectRegex,
 		Format: domain.FormatOpenAIChat, Kind: kind, LatencyBudgetMS: budgetMS,
-		DegradedThreshold: threshold,
-		IntervalS:         60, Enabled: true,
+		Labels:    labels,
+		IntervalS: 60, Enabled: true,
 	})
 	require.NoError(t, err)
 	return rule
@@ -296,9 +298,9 @@ func TestConditionsFencing(t *testing.T) {
 		updated, err := f.repos.ProbeRules.UpdateProbeRule(ctx, rule.ID, domain.ProbeRule{
 			Name: rule.Name, Model: "m", Prompt: "p", ExpectRegex: `^21$`,
 			Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
-			// answer 规则必须带合法阈值（0010 的 CHECK 双向等价）。
-			DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
-			IntervalS:         60, Enabled: true,
+			// labels 随规则声明走：本用例只关心 revision 推进，声明保持不变。
+			Labels:    qualityLabels(3),
+			IntervalS: 60, Enabled: true,
 		})
 		require.NoError(t, err)
 		require.Equal(t, rule.Revision+1, updated.Revision, "前提：revision 推进")

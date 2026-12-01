@@ -60,30 +60,53 @@ type AccountConditionsRepo struct {
 //   - labels（`probe.quality=degraded`，§4.3）必须与 items **同源**，否则规则停用
 //     （revision+1）后投影删行、labels 仍读旧格 ⇒ 永久错位（P7-F1）。
 //
-// 投影里的 `r.degraded_threshold` 与 `s.consecutive_answer_failures` 两列是 labels
-// 判据的输入（spec §4.2），**不是**第二条新鲜度判据——新鲜度仍然只有上面三条。
+// 投影里的 `r.labels` 与三个计数/时延列（`s.consecutive_failures` /
+// `s.consecutive_answer_failures` / `s.latency_ms`）是 label 判据的输入
+// （spec probe-labels-picker §4.3(c)），**不是**第二条新鲜度判据——新鲜度仍然只有上面三条。
 //
-// `r.degraded_threshold` 取代了 0008 时代的 `s.outcome`：阈值下沉到规则之后，label
-// 判据必须 join 出**这一行规则的**阈值，否则读面就只能用一个全局默认值。
+// `r.labels` 取代了 0008 时代的 `s.outcome` 与上一单的 `r.degraded_threshold`：label
+// 是**规则声明的数据**，判据必须 join 出**这一行规则的**声明（否则读面就只能用一套
+// 硬编码口径）。加列对 UPSERT/DELETE 两处无影响（它们不引用这些列）。
 const probeConditionsFreshSQL = `SELECT s.account_id, s.rule_id, r.kind, s.availability_status, s.assertion_status,
        s.error_class, s.preview_truncated, s.probed_at, a.identity_revision,
-       r.degraded_threshold, s.consecutive_answer_failures
+       r.labels, s.consecutive_failures, s.consecutive_answer_failures, s.latency_ms
   FROM public.probe_rule_state s
   JOIN public.probe_rules r ON r.id = s.rule_id AND s.rule_revision = r.revision
   JOIN public.accounts a    ON a.id = s.account_id AND s.identity_revision = a.identity_revision
  WHERE s.account_id = ANY($1::bigint[]) AND s.probed_at IS NOT NULL`
 
-// probeConditionsFreshDegradedSQL 是 §4.2 的 label 判据：在 fresh 片段之上**只**叠加
-// 降智谓词，且阈值取**该行所属规则**的列：`degraded_threshold > 0 AND
-// consecutive_answer_failures >= degraded_threshold`。
+// probeConditionsLabelsSQL 是 label 判据在**新鲜行源**上的表达（spec probe-labels-picker
+// §4.3(c)）：fresh CTE + `CROSS JOIN LATERAL jsonb_each(f.labels)`，与该规格 §4.3(a) 的
+// states 过滤谓词是**同一个判据**（只是行源别名换成 `f.` 且坐在 fresh 片段上）。
 //
-// 参数序：只有 $1=账号 id 数组（fresh 片段）。outcome 与全局阈值都不再传——前者在
-// 0011 之后连列都不存在，后者随阈值下沉失效。`> 0` 前置项就是 `kind = 'answer'`
-// （0010 的双向 CHECK 让非答规则的阈值恒为 0）：没有它，`0 >= 0` 会让每条非答规则
-// 永久降智。SQL 里不写任何阈值字面量——写一份就是第二份阈值定义。
-const probeConditionsFreshDegradedSQL = `WITH fresh AS (` + probeConditionsFreshSQL + `)
-SELECT EXISTS (SELECT 1 FROM fresh f
-                WHERE f.degraded_threshold > 0 AND f.consecutive_answer_failures >= f.degraded_threshold)`
+// 参数序：只有 $1=账号 id 数组（fresh 片段）。SQL 里不写任何 label key/value、阈值或
+// 事实名以外的东西——①②③④ 四条硬要求与 §4.3(a) 逐条对应（详见
+// `probeLabelFilterPredicate` 的注释）：
+//   - `jsonb_typeof(l.spec) = 'object'` 与 `jsonb_typeof(l.spec->'when') = 'object'`
+//     两道形状硬门（缺任一条，脏 spec 会让该 label **命中全部行**）；
+//   - `f.kind = 'answer'` 前置项（陈旧 answer 计数不得命中 answer 类 label）；
+//   - 阈值先过 `jsonb_typeof(...) = 'number'` 再 `::numeric`（`'abc'::int` 是 22P02
+//     ⇒ 整页 500）。
+//
+// 输出四列：account_id / label key / label value / rule_id。Go 侧聚合成 map（同 key
+// 多值时取最小 rule_id 的声明，spec §11 U2——确定性 tie-break，不是语义优劣判断；
+// `ORDER BY … f.rule_id` 让首次写入即胜出）。空结果 = 无 label（合法状态）。
+const probeConditionsLabelsSQL = `WITH fresh AS (` + probeConditionsFreshSQL + `)
+SELECT f.account_id, l.key, l.spec->>'value' AS label_value, f.rule_id
+  FROM fresh f CROSS JOIN LATERAL jsonb_each(f.labels) AS l(key, spec)
+ WHERE jsonb_typeof(l.spec) = 'object'
+   AND (jsonb_typeof(l.spec->'when') = 'object')
+   AND (NOT (l.spec->'when' ? 'min_consecutive_failures')
+        OR (jsonb_typeof(l.spec->'when'->'min_consecutive_failures') = 'number'
+            AND f.consecutive_failures >= (l.spec->'when'->>'min_consecutive_failures')::numeric))
+   AND (NOT (l.spec->'when' ? 'min_consecutive_answer_failures')
+        OR (f.kind = 'answer'
+            AND jsonb_typeof(l.spec->'when'->'min_consecutive_answer_failures') = 'number'
+            AND f.consecutive_answer_failures >= (l.spec->'when'->>'min_consecutive_answer_failures')::numeric))
+   AND (NOT (l.spec->'when' ? 'min_latency_ms')
+        OR (jsonb_typeof(l.spec->'when'->'min_latency_ms') = 'number'
+            AND f.latency_ms >= (l.spec->'when'->>'min_latency_ms')::numeric))
+ ORDER BY f.account_id, l.key, f.rule_id`
 
 // probeConditionsUpsertSQL 是一行状态格扇出两行条件的唯一聚合语句（spec §5.3 逐字）。
 //
@@ -216,37 +239,44 @@ func (r *AccountConditionsRepo) ListAccountConditions(ctx context.Context, accou
 	return out, rows.Err()
 }
 
-// HasFreshDegradedCondition 报告该账号是否存在**fresh 且降智**的状态格，是读面
-// `labels`（`probe.quality=degraded`，§4.3）的现算判据。
+// AccountConditionLabels 读该账号的**现算** label 集合（key → value）。
 //
 // 判据 = 条件投影用的**同一** fresh 片段（probeConditionsFreshSQL：probed_at 非空 +
-// 双向 fencing）+ `该行规则的阈值 > 0 AND 连续答错 >= 该阈值`。同源是硬要求：items 与
+// 双向 fencing）+ 该行规则**声明的 labels** 在该行事实上的求值。同源是硬要求：items 与
 // labels 若各用一套判据，规则停用/编辑（revision+1）后投影删行而 labels 仍读旧格，
-// 差异就不是「≤1 interval 的时间窗」而是**无界**的（P7-F1）。
+// 差异就不是「≤1 interval 的时间窗」而是**无界**的（P7-F1）。新规格把「降智」这一条
+// 判据泛化成「规则声明什么就是什么」之后，同源这条纪律**不变**。
 //
-// 作用域：本方法只回一个**派生布尔**，不返回任何行数据。越域/缺失由调用方
+// 聚合口径（spec §11 U2）：同一 key 出现多个值时取**最小 rule_id** 的声明——确定性
+// tie-break，不是语义优劣判断（SQL 已按 `f.account_id, l.key, f.rule_id` 排序，因此
+// 首次写入即胜出）。
+//
+// 作用域：本方法只回**派生标签**，不返回任何状态行。越域/缺失由调用方
 // （`service.GetAccountConditions`）先用既有账号读面变成 404；紧邻的
 // ListAccountConditions 另有 owner 谓词兜底。这里不再拼一条 owner 谓词——它挡不住
 // 任何新增路径，却会让 labels 与 items 的可见性判据分叉。
-func (r *AccountConditionsRepo) HasFreshDegradedCondition(ctx context.Context, accountID int64) (bool, error) {
-	rows, err := r.queryRows(ctx, probeConditionsFreshDegradedSQL, []any{
-		[]int64{accountID},
-	})
+//
+// 空结果返回**非 nil 空 map**（契约 required，`{}` = 无 label）。
+func (r *AccountConditionsRepo) AccountConditionLabels(ctx context.Context, accountID int64) (map[string]string, error) {
+	rows, err := r.queryRows(ctx, probeConditionsLabelsSQL, []any{[]int64{accountID}})
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer rows.Close()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return false, err
+	out := make(map[string]string, 2)
+	for rows.Next() {
+		var rowAccountID, rowRuleID int64
+		var key, value string
+		if err := rows.Scan(&rowAccountID, &key, &value, &rowRuleID); err != nil {
+			return nil, err
 		}
-		return false, nil
+		if _, taken := out[key]; taken {
+			// 已由更小 rule_id 的声明占位（ORDER BY 保证先到者更小）。
+			continue
+		}
+		out[key] = value
 	}
-	var degraded bool
-	if err := rows.Scan(&degraded); err != nil {
-		return false, err
-	}
-	return degraded, rows.Err()
+	return out, rows.Err()
 }
 
 // —— 事务载体：两条语句必须在同一事务里（§5.3「单事务两条语句」） ——

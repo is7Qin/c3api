@@ -19,9 +19,9 @@ import (
 // 规则 + 上次状态，输出观测事实），没有任何 IO；而 repository 的 SaveState 需要先
 // 知道「这一行该写成什么」才能构造 UPSERT。放在 domain 让两侧都只依赖一份实现。
 //
-// probe-facts-only 之后本包只剩**事实**：状态格没有 outcome/reason 列，结论
-// （`degraded`）是读取时由事实 + 该行规则的 `degraded_threshold` 派生的一次计算
-// （`ProbeRuleState.IsDegraded`）。
+// probe-facts-only 之后本包只剩**事实**：状态格没有 outcome/reason 列，结论是读取时
+// 由事实 + **该行规则声明的 label**（`probe_rules.labels`）派生的一次计算
+// （`ProbeLabels.Match`，见 probe_label.go）。
 // 剧本/调度仍然在 service（见 probe_rule_worker.go）。
 //
 // **本包的 import 面刻意只有 stdlib**（encoding/json + regexp + sort + time）：
@@ -39,14 +39,6 @@ const (
 	// 它只有 23 字节，落在 reason varchar(64) 内；词表与 ProbeError* 同一纪律：
 	// 只允许固定文案，绝不拼入实测时延（那会把一个数字变成每行不同的自由文本）。
 	ProbeReasonLatencyBudgetExceeded = "latency budget exceeded"
-
-	// ProbeDefaultDegradedThreshold 是**答**规则的降智阈值缺省值（3）：写面缺省、
-	// 0010 迁移的列 DEFAULT、存量 answer 行的历史口径三者同值
-	// （`TestProbeThresholdDefaults` 锚定迁移的 DEFAULT 与它相等）。
-	ProbeDefaultDegradedThreshold = 3
-	// ProbeMaxDegradedThreshold 是阈值的上界（与 0010 的双向 CHECK 同值）：
-	// 一条规则连错 100 次还不算降智，那这个旋钮就只是装饰。
-	ProbeMaxDegradedThreshold = 100
 
 	// ProbeRuleReasonMaxLen 是 reason 落库前的截断上限（与迁移里的
 	// reason varchar(64) 同值）。reason 取自 domain.ProbeError* 白名单（最长
@@ -275,13 +267,14 @@ type ProbeRule struct {
 	Kind string
 	// LatencyBudgetMS 只在 kind=latency 时为正（DB CHECK 双向等价）。
 	LatencyBudgetMS int
-	// DegradedThreshold 是**这条规则自己的**降智阈值：kind=answer 时 1..100
-	// （缺省 ProbeDefaultDegradedThreshold），其它 kind 必须为 0（0010 的双向 CHECK）。
+	// Labels 是**这条规则声明的 label**（`probe_rules.labels`，spec probe-labels-picker
+	// §4.2）：key → {value, when}。空 map = 该规则不声明任何 label（合法状态）。
 	//
-	// 它是 `degraded` 派生的唯一旋钮（spec §4.2）：阈值下沉到规则之后，同一账号在两条
-	// answer 规则下可以得到两个不同的降智结论。0 与「threshold > 0」同时是
-	// `kind = 'answer'` 的等价代理（CHECK 双向等价），Go 侧因此不必再拿 kind 去判。
-	DegradedThreshold int
+	// 它是「降智」这类标签从代码常量变成**数据**的落点：加一个 label 不需要改代码，
+	// 判据词表封闭（见 probe_label.go）。上一单的规则级阈值列
+	// （`degraded_threshold`）已随 `0013_probe_threshold_contract` 物理删除——它的
+	// 语义现在就是 `probe.quality` 那条 label 的 `min_consecutive_answer_failures`。
+	Labels ProbeLabels
 	// IntervalS 两次探测的最小间隔（秒），下限 ProbeRuleMinIntervalS（DB CHECK 同值）。
 	IntervalS int
 	Enabled   bool
@@ -299,6 +292,14 @@ type ProbeRule struct {
 	// 它与 repository.ProbeRuleRow.TargetsErr **同点置位**（TargetsCorrupt ≡
 	// TargetsErr != nil）：一个给展示/行为面判 400，一个给 worker 逐条跳过。
 	TargetsCorrupt bool
+	// LabelsCorrupt 报告「库内 labels 解析失败」（非契约字段，映射到契约的
+	// labels_corrupt）。与 TargetsCorrupt 同款三面处置：行为面 400 / 展示面空 map +
+	// 标记 / worker 跳过并计数。
+	//
+	// 它与 repository.ProbeRuleRow.LabelsErr **同点置位**（LabelsCorrupt ≡
+	// LabelsErr != nil）。为什么必须是独立的一位而不是复用 TargetsCorrupt：两者是不同的
+	// 脏值，合并会让管理员看到「targets 坏了」而实际坏的是 labels（反之亦然）。
+	LabelsCorrupt bool
 }
 
 // ProbeConditionStatusValid 报告 s 是否是条件状态词表里的值（true/false/unknown）。
@@ -362,13 +363,19 @@ type ProbeRuleState struct {
 	// 真探过）。它与 ObservedAt 是两个位：后者会被 AdvanceDueBulk 在跳过时推进。
 	ProbedAt *time.Time
 
-	// DegradedThreshold 是**这一行所属规则**的降智阈值（0010 的列，由
-	// ListProbeRuleStates 的 JOIN 带回）。
+	// Labels 是**这一行所属规则**声明的 label（由 ListProbeRuleStates 的 JOIN 带回）。
+	// 导出但**不进契约**（先例 RuleName/AccountName）：契约里的 `labels` 是
+	// `Match` 求值后的 key → value，前端拿不到判据也就无从复制它。
+	Labels ProbeLabels
+	// Kind 是**这一行所属规则**的 kind（`r.kind`，同样由 JOIN 带回）。
 	//
-	// 导出但**不进契约**（先例 RuleName/AccountName/TargetsCorrupt）：`degraded` 是
-	// 服务端派生值，handler 用 `state.IsDegraded(state.DegradedThreshold)` 求值，
-	// 前端拿不到这个数字也就无从复制判据。
-	DegradedThreshold int
+	// 导出但**不进契约**：它是 label 判据里 `min_consecutive_answer_failures` 的 kind
+	// 前置项的输入（spec §4.2 / 评审 C3）。没有它，`Match` 无法区分「这条规则的计数器
+	// 有意义」与「这条规则是 reachability、计数只是陈旧值」。
+	Kind string
+	// LabelsCorrupt 报告库内 labels 解析失败（非契约字段）。为真时 `Labels` 为空 ⇒
+	// `Match` 不产出任何 label（与 SQL 侧 `jsonb_typeof` 硬门对称，spec §4.3(b)）。
+	LabelsCorrupt bool
 
 	// RuleName / AccountName 是**展示用**的冗余投影，不参与任何判定。
 	//
@@ -377,28 +384,6 @@ type ProbeRuleState struct {
 	// 这张表要消掉的东西。名字来自 JOIN，不落库、不参与 fencing。
 	RuleName    string
 	AccountName string
-}
-
-// IsDegraded 是**派生**标记，不单独存列（避免与事实/计数不一致的第二真值源）。
-//
-// 定义（spec §4.2 的唯一实现）：`kind = 'answer' AND consecutive_answer_failures >=
-// 该规则的 degraded_threshold`。两个合取项在这里的落法：
-//
-//  1. `threshold > 0` 就是 `kind = 'answer'`：0010 的双向 CHECK 让
-//     `kind='answer' ⇔ degraded_threshold BETWEEN 1 AND 100`、`kind<>'answer' ⇔
-//     degraded_threshold = 0`。**没有这个前置项**，一条 reachability 规则（阈值 0、
-//     计数 0）会满足 `0 >= 0` ⇒ 永久降智——这是本判据最容易写错的一格。
-//  2. 用 ConsecutiveAnswerFailures 而非 ConsecutiveFailures：只有「模型答了但答错」
-//     才能推高降智标记。「没拿到答案」（凭据过期/限流/超时）不推高——那种情况下
-//     模型质量未知，标降智是在报告一个没测过的结论（spec §2.2c）。
-//  3. 谓词里**不**再判 assertion_status：pass 会把两个计数清零（见 Observe），因此
-//     `consecutive_answer_failures > 0` 已经隐含「当前结论不是 pass」。
-//
-// 阈值的唯一来源是调用方传进来的 `threshold`（状态格：行带回的
-// `s.DegradedThreshold`；观测旁注：`rule.DegradedThreshold`）。本函数**不接受**
-// 任何包级默认值——那正是本规格要消灭的全局口径。
-func (s ProbeRuleState) IsDegraded(threshold int) bool {
-	return threshold > 0 && s.ConsecutiveAnswerFailures >= threshold
 }
 
 // ProbeRuleStateKey 是状态格的唯一键（与迁移的 PRIMARY KEY 同序）。
@@ -464,19 +449,6 @@ func (o Observation) ApplyTo(state *ProbeRuleState) {
 	state.PreviewTruncated = o.PreviewTruncated
 }
 
-// IsDegraded 是观测旁注上的**派生**标记（与 ProbeRuleState.IsDegraded 同一条判据）。
-//
-// 为什么需要两个方法而不是让调用方写表达式：规则测试的旁注是 Observation（未落库），
-// 巡检读面是 ProbeRuleState，两者表达的必须是同一件事。判据本体只有一处
-// （ProbeRuleState.IsDegraded），这里**转发**而不是复制比较——handler 里再写一遍
-// `AnswerFailures>=阈值` 就是第二份判据，阈值一改就分叉。
-//
-// threshold 由调用方从**规则**取（`rule.DegradedThreshold`）：旁注没有落库行，规则
-// 是它唯一的阈值来源。
-func (o Observation) IsDegraded(threshold int) bool {
-	return ProbeRuleState{ConsecutiveAnswerFailures: o.ConsecutiveAnswerFailures}.IsDegraded(threshold)
-}
-
 // Observe 是一次探测的**唯一**判定实现：从 (规则, 结果, 上次状态) 算出观测事实。
 //
 // 判定顺序（spec §5.2 逐条落地）：
@@ -490,12 +462,14 @@ func (o Observation) IsDegraded(threshold int) bool {
 //     kind=answer** 时按 assertion 推进 consecutive_answer_failures（false ⇒ +1，
 //     unknown ⇒ 保持）。
 //
-// **本函数不再产出 outcome/reason**（probe-facts-only）：结论在读取时由事实 + 该行
-// 规则的阈值派生（`ProbeRuleState.IsDegraded`）。错误的固定文案仍写进 error_class
-// （它不是结论，是可观测事实），截断文案由 `account_conditions` 的聚合语句消费。
+// **本函数不再产出 outcome/reason**（probe-facts-only），也**不产出 label**：结论在
+// 读取时由事实 + 该行规则**声明的 label** 派生（`ProbeLabels.Match`，probe_label.go）。
+// 错误的固定文案仍写进 error_class（它不是结论，是可观测事实），截断文案由
+// `account_conditions` 的聚合语句消费。
 //
-// 第 3 条的效果：degraded 只由 kind=answer 的规则驱动——与 label 名 `probe.quality`
-// 的口径一致。
+// 第 3 条的效果：`consecutive_answer_failures` 只由 kind=answer 的规则推进——这正是
+// 种子 label `probe.quality=degraded` 的口径，也是它的 `when` 必须带 `kind='answer'`
+// 前置项的理由（见 probe_label.go 的 ProbeLabelFactMinConsecutiveAnswerFailures）。
 func Observe(rule ProbeRule, res ProbeResult, prev ProbeRuleState) Observation {
 	obs := Observation{
 		ConsecutiveFailures:       prev.ConsecutiveFailures,

@@ -34,21 +34,16 @@ import (
 // 纪律）。裸 context.WithoutCancel 无界 ⇒ 与 settings 本地 Apply 同口径加 30s。
 const probeConditionsRefreshTimeout = 30 * time.Second
 
-// condition label 词表（§4.3）。只读派生、不落库。
-//
-// 这里只放**名字**：降智判据（含阈值来源）是仓储那条 fresh SQL 与本包的纯委托，
-// service 不认识任何阈值数字。
-const (
-	probeLabelQuality  = "probe.quality"
-	probeLabelDegraded = "degraded"
-)
-
 // AccountConditionsView 是 GET /accounts/{id}/conditions 的读面值。
 //
 // Items 与 Labels 是**不同时点**的同一份观测：Items 是 `account_conditions` 的批末
-// 快照，Labels 按**同一 fresh 片段**现算（`HasFreshDegradedCondition`），因此差异只
+// 快照，Labels 按**同一 fresh 片段**现算（`AccountConditionLabels`），因此差异只
 // 可能来自时间窗（≤1 个探测 interval），且方向恒为 **Labels 不旧于 Items**（现算值
 // 不可能落后于上一次刷新）。契约里明示了这一点，调用方不得假定二者同步。
+//
+// Labels 的**词表由规则声明**决定（spec probe-labels-picker §4.4）：service 不认识任何
+// label key/value 字面量，因此也不可能有「第二套口径」。`probe.quality=degraded` 只是
+// 0012 回填的种子之一。
 type AccountConditionsView struct {
 	Items  []domain.AccountCondition
 	Labels map[string]string
@@ -72,17 +67,17 @@ func (s *Service) GetAccountConditions(ctx context.Context, accountID int64) (Ac
 		items = []domain.AccountCondition{}
 	}
 	// labels **现算**（不是快照），且判据必须与 items 的聚合**同源**：同一 fresh
-	// 片段（probed_at 非空 + 双向 fencing）+ 同一域阈值。用 `ListProbeRuleStates` 的
-	// degraded 筛选（只有 outcome/计数、没有 fresh 判据）会让两条确定性路径永久错位：
-	// ① 规则停用/编辑（revision+1）后投影删行、labels 仍读旧格；② 0008 升级后遗留
-	// 格 `probed_at IS NULL`。因此这里只问仓储一个问题：有没有 fresh 的降智格。
-	degraded, err := s.store.HasFreshDegradedCondition(ctx, accountID)
+	// 片段（probed_at 非空 + 双向 fencing）+ 规则自己声明的 labels。用
+	// `ListProbeRuleStates` 的 label 筛选会让两条确定性路径永久错位：① 规则停用/编辑
+	// （revision+1）后投影删行、labels 仍读旧格；② 0008 升级后遗留格
+	// `probed_at IS NULL` 也照命中。因此这里只问仓储一个问题：这个账号在 fresh 观测上
+	// 命中了哪些规则声明的 label。
+	labels, err := s.store.AccountConditionLabels(ctx, accountID)
 	if err != nil {
 		return AccountConditionsView{}, mapRepoErr(err)
 	}
-	labels := make(map[string]string, 1)
-	if degraded {
-		labels[probeLabelQuality] = probeLabelDegraded
+	if labels == nil {
+		labels = map[string]string{}
 	}
 	return AccountConditionsView{Items: items, Labels: labels}, nil
 }

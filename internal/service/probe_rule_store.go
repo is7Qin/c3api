@@ -65,13 +65,13 @@ type ProbeRuleStore interface {
 	// ListAccountConditions 读一个账号的条件行（越域/未观测 ⇒ 空，非 ErrNotFound
 	// ——作用域判断必须走账号读面，见 GetAccountConditions）。
 	ListAccountConditions(ctx context.Context, accountID int64) ([]domain.AccountCondition, error)
-	// HasFreshDegradedCondition 报告该账号是否存在**fresh 且降智**的状态格——读面
-	// labels 的现算判据（§4.3）。判据与条件聚合同一 fresh 片段（probed_at 非空 +
-	// 双向 fencing），阈值取**该行所属规则**的 r.degraded_threshold（`threshold > 0`
-	// 即 kind=answer，0 ⇒ 永不降智）；**不是**
-	// ListProbeRuleStates 的 degraded 筛选（那条没有 fencing/probed_at，会让
-	// labels 与 items 永久错位，见 P7-F1）。
-	HasFreshDegradedCondition(ctx context.Context, accountID int64) (bool, error)
+	// AccountConditionLabels 读该账号的**现算** label 集合（key → value）——读面
+	// labels 的唯一来源（spec probe-labels-picker §4.3(c)）。判据与条件聚合同一 fresh
+	// 片段（probed_at 非空 + 双向 fencing），求值的是**该行规则声明的 labels**
+	// 在该行事实上的结果（同 key 多值取最小 rule_id）；**不是**
+	// ListProbeRuleStates 的 label 筛选（那条没有 fencing/probed_at，会让 labels 与
+	// items 永久错位，见 P7-F1）。空结果 = 无 label（非 nil 空 map）。
+	AccountConditionLabels(ctx context.Context, accountID int64) (map[string]string, error)
 }
 
 // farFutureNow 返回一个「足够远的 now」，用于**配置事实**查询（规则测试按钮要知道

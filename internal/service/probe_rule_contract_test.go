@@ -135,56 +135,44 @@ func TestProbeRuleValidate(t *testing.T) {
 			}),
 			wantErr: "latency_budget_ms must be 0",
 		},
-		// —— degraded_threshold 与 kind 的双向等价（A4，与 0010 的 CHECK 同值） ——
+		// —— labels：服务端**不种子**（缺省 = 空），形状/语义校验唯一在 domain ——
+		//
+		// 逐条 400 的完整矩阵在 TestProbeRuleLabelsValidate（A5）；这里只钉住与本矩阵
+		// 同族的三个「写面口径」事实：缺省为空、合法声明原样保留、非法声明转 400。
 		{
-			name: "answer 缺省阈值 ⇒ 3",
+			name: "labels 缺省 ⇒ 空声明（服务端不种子）",
 			in:   withTargets(func(*ProbeRuleInput) {}),
 			check: func(t *testing.T, rule domain.ProbeRule) {
-				require.Equal(t, domain.ProbeDefaultDegradedThreshold, rule.DegradedThreshold,
-					"answer 规则的缺省阈值必须是 ProbeDefaultDegradedThreshold")
+				require.Empty(t, rule.Labels,
+					"服务端不得给 answer 规则塞 `probe.quality=degraded`（那是前端的表单初值）")
 			},
 		},
 		{
-			name: "answer 显式阈值 1..100 合法",
-			in:   withTargets(func(in *ProbeRuleInput) { in.DegradedThreshold = 7 }),
-			check: func(t *testing.T, rule domain.ProbeRule) {
-				require.Equal(t, 7, rule.DegradedThreshold)
-			},
-		},
-		{
-			name: "answer 阈值上界 100 合法",
-			in:   withTargets(func(in *ProbeRuleInput) { in.DegradedThreshold = domain.ProbeMaxDegradedThreshold }),
-			check: func(t *testing.T, rule domain.ProbeRule) {
-				require.Equal(t, domain.ProbeMaxDegradedThreshold, rule.DegradedThreshold)
-			},
-		},
-		{
-			name:    "answer 阈值超上界",
-			in:      withTargets(func(in *ProbeRuleInput) { in.DegradedThreshold = domain.ProbeMaxDegradedThreshold + 1 }),
-			wantErr: "degraded_threshold must be within 1..100",
-		},
-		{
-			name:    "answer 阈值负数",
-			in:      withTargets(func(in *ProbeRuleInput) { in.DegradedThreshold = -1 }),
-			wantErr: "degraded_threshold must be within 1..100",
-		},
-		{
-			name: "reachability 阈值必须为 0（0 = 不适用）",
+			name: "labels 显式声明 ⇒ 原样保留（含非种子 key）",
 			in: withTargets(func(in *ProbeRuleInput) {
-				in.Kind = domain.ProbeKindReachability
+				in.Labels = domain.ProbeLabels{
+					"probe.quality": {Value: "degraded", When: domain.ProbeLabelWhen{
+						domain.ProbeLabelFactMinConsecutiveAnswerFailures: 7}},
+					"probe.cost": {Value: "expensive", When: domain.ProbeLabelWhen{
+						domain.ProbeLabelFactMinLatencyMS: 900}},
+				}
 			}),
 			check: func(t *testing.T, rule domain.ProbeRule) {
-				require.Zero(t, rule.DegradedThreshold, "非 answer 规则的阈值必须是 0（不是缺省的 3）")
+				require.Equal(t, domain.ProbeLabels{
+					"probe.quality": {Value: "degraded", When: domain.ProbeLabelWhen{
+						domain.ProbeLabelFactMinConsecutiveAnswerFailures: 7}},
+					"probe.cost": {Value: "expensive", When: domain.ProbeLabelWhen{
+						domain.ProbeLabelFactMinLatencyMS: 900}},
+				}, rule.Labels, "写面必须原样保留规则声明的 label（加 label 不需要改代码）")
 			},
 		},
 		{
-			name: "latency 阈值必须为 0（给 3 ⇒ 400）",
+			name: "labels 非法 ⇒ 400（文案点名 label）",
 			in: withTargets(func(in *ProbeRuleInput) {
-				in.Kind = domain.ProbeKindLatency
-				in.LatencyBudgetMS = 1500
-				in.DegradedThreshold = 3
+				in.Labels = domain.ProbeLabels{"probe.quality": {Value: "degraded"}} // when 缺失
 			}),
-			wantErr: "degraded_threshold must be 0 unless kind is answer",
+			// `when` 缺失经 Marshal 往返后是空对象（写面规范化），报「1..3 facts」。
+			wantErr: `probe labels: "probe.quality": when must declare 1..3 facts`,
 		},
 		{
 			name:    "空名字",
@@ -457,10 +445,10 @@ func TestAccountConditionsView(t *testing.T) {
 		fs := newFakeStore()
 		fs.fakeStoreProbeRules = fakeStoreProbeRules{
 			probeAccountConditions: conditions,
-			// labels 现算走的是 **fresh 判据**（HasFreshDegradedCondition），与 items
-			// 是不同时点的同一份观测：这里故意让 fresh 判据为真而 items 只有一条
+			// labels 现算走的是**同一 fresh 片段**（AccountConditionLabels），与 items
+			// 是不同时点的同一份观测：这里故意让 fresh 行源给出 label 而 items 只有一条
 			// availability 条件——「≤1 interval 的时间窗」允许这个差异。
-			probeFreshDegraded: true,
+			probeLabels: map[string]string{"probe.quality": "degraded"},
 		}
 		fs.accs[7] = &domain.Account{ID: 7, Name: "acc"}
 
@@ -468,14 +456,15 @@ func TestAccountConditionsView(t *testing.T) {
 		view, err := svc.GetAccountConditions(context.Background(), 7)
 		require.NoError(t, err)
 		require.Equal(t, conditions, view.Items)
-		require.Equal(t, map[string]string{probeLabelQuality: probeLabelDegraded}, view.Labels)
+		require.Equal(t, map[string]string{"probe.quality": "degraded"}, view.Labels,
+			"labels 是仓储现算的结果，service 只搬运（不认识任何 label 字面量）")
 
 		// labels 必须问**fresh 判据**（probed_at + 双向 fencing 在仓储 SQL 里），
-		// 不得借道状态列表的 degraded 筛选——那条只有 outcome/计数，规则停用或
-		// 0008 遗留格（probed_at IS NULL）会让 labels 与 items 永久错位（P7-F1）。
-		require.Equal(t, []int64{7}, fs.probeFreshDegradedIDs)
+		// 不得借道状态列表的 label 筛选——那条没有 probed_at，规则停用或 0008 遗留格
+		// （probed_at IS NULL）会让 labels 与 items 永久错位（P7-F1）。
+		require.Equal(t, []int64{7}, fs.probeConditionLabelIDs)
 		require.Empty(t, fs.probeRuleStateQueries,
-			"labels 不得再读状态列表（degraded 筛选没有 fresh 判据）")
+			"labels 不得再读状态列表（那里没有 fresh 判据）")
 	})
 
 	t.Run("无观测 ⇒ 空 items + 空 labels（不是 null）", func(t *testing.T) {
@@ -488,17 +477,18 @@ func TestAccountConditionsView(t *testing.T) {
 		require.Empty(t, view.Labels)
 	})
 
-	t.Run("fresh 判据说没有降智 ⇒ 无 label（即使状态列表里还有旧 fail 格）", func(t *testing.T) {
+	t.Run("fresh 行源无 label ⇒ 空 labels（即使状态列表里还有旧 fail 格）", func(t *testing.T) {
 		fs := newFakeStore()
 		fs.fakeStoreProbeRules = fakeStoreProbeRules{
 			probeAccountConditions: conditions,
-			// 旧判据会在这里报 degraded；fresh 判据（规则停用/遗留格 ⇒ 非 fresh）说没有。
+			// 状态列表里那一格按 labels 判据会命中；但 fresh 行源（规则停用/遗留格
+			// probed_at IS NULL ⇒ 非 fresh）说不命中 ⇒ labels 必须为空。
 			probeRuleStates: []domain.ProbeRuleState{{
-				RuleID: 1, AccountID: 7,
-				DegradedThreshold:         domain.ProbeDefaultDegradedThreshold,
-				ConsecutiveAnswerFailures: domain.ProbeDefaultDegradedThreshold,
+				RuleID: 1, AccountID: 7, Kind: domain.ProbeKindAnswer,
+				Labels:                    qualityLabelSpec(3),
+				ConsecutiveAnswerFailures: 3,
 			}},
-			probeFreshDegraded: false,
+			probeLabels: nil,
 		}
 		fs.accs[7] = &domain.Account{ID: 7, Name: "acc"}
 		svc := newProbeRuleFakeSvc(fs)
@@ -515,7 +505,7 @@ func TestAccountConditionsView(t *testing.T) {
 		_, err := svc.GetAccountConditions(context.Background(), 7)
 		require.ErrorIs(t, err, ErrNotFound, "账号读面先做作用域判断 ⇒ 越域 404（不是 200 []）")
 		require.Empty(t, fs.probeAccountConditionsIDs, "404 之后不得再读条件行")
-		require.Empty(t, fs.probeFreshDegradedIDs, "404 之后不得再算 labels")
+		require.Empty(t, fs.probeConditionLabelIDs, "404 之后不得再算 labels")
 	})
 
 	t.Run("条件读面 DB 故障 ⇒ 500（不伪装成无条件）", func(t *testing.T) {
@@ -534,13 +524,13 @@ func TestAccountConditionsView(t *testing.T) {
 		fs := newFakeStore()
 		fs.fakeStoreProbeRules = fakeStoreProbeRules{
 			probeAccountConditions: conditions,
-			probeFreshDegradedErr:  errors.New("db down"),
+			probeLabelsErr:         errors.New("db down"),
 		}
 		fs.accs[7] = &domain.Account{ID: 7, Name: "acc"}
 		svc := newProbeRuleFakeSvc(fs)
 		_, err := svc.GetAccountConditions(context.Background(), 7)
 		require.Error(t, err)
-		require.NotErrorIs(t, err, ErrNotFound, "labels 读不出来不是「没有降智」")
+		require.NotErrorIs(t, err, ErrNotFound, "labels 读不出来不是「没有 label」")
 	})
 }
 
@@ -673,14 +663,14 @@ func TestProbeRuleWriteRefreshesHistory(t *testing.T) {
 //
 // probe-facts-only 之后旁注只含**事实 + 计数**（没有 outcome/reason）：本用例逐支比对
 // Observe 的语义（pass 归零计数、答错 assertion=false 且 answer_failures+1、上游错误
-// 把固定文案写进 error_class 且 answer_failures 保持 0），并断言回执带回**规则自己的
-// 阈值**（`res.DegradedThreshold`）——旁注没有落库行，阈值只能从规则取。
+// 把固定文案写进 error_class 且 answer_failures 保持 0），并断言回执带回**规则自己声明
+// 的 label 求值结果**（`res.Labels`）——旁注没有落库行，声明与 kind 只能从规则取。
 func TestProbeRuleRunVerdict(t *testing.T) {
 	rule := domain.ProbeRule{
 		ID: 1, OwnerUID: 0, Name: "r", Model: "m1", Prompt: "answer 21",
 		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
-		DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
-		IntervalS:         60, Enabled: true, Revision: 1,
+		Labels:    qualityLabelSpec(2),
+		IntervalS: 60, Enabled: true, Revision: 1,
 	}
 	tpl := &domain.Template{
 		ID: 1, Name: "tpl", BaseURL: "https://upstream.example.com",
@@ -700,7 +690,7 @@ func TestProbeRuleRunVerdict(t *testing.T) {
 		wantErrClass string
 		wantTotal    int
 		wantAns      int
-		wantDegraded bool
+		wantLabel    map[string]string
 	}{
 		{
 			name:       "匹配 ⇒ assertion=true 且两计数归零",
@@ -708,12 +698,12 @@ func TestProbeRuleRunVerdict(t *testing.T) {
 			wantAssert: domain.ProbeConditionStatusTrue,
 		},
 		{
-			name:         "答错 ⇒ assertion=false、error_class 为空、answer_failures+1",
-			result:       domain.ProbeResult{Success: true, OutputPreview: "42", StatusCode: 200},
-			wantAssert:   domain.ProbeConditionStatusFalse,
-			wantTotal:    1,
-			wantAns:      1,
-			wantDegraded: false, // 1 次 < 阈值 3
+			name:       "答错 ⇒ assertion=false、error_class 为空、answer_failures+1",
+			result:     domain.ProbeResult{Success: true, OutputPreview: "42", StatusCode: 200},
+			wantAssert: domain.ProbeConditionStatusFalse,
+			wantTotal:  1,
+			wantAns:    1,
+			wantLabel:  nil, // 1 次 < 阈值 2 ⇒ 不命中
 		},
 		{
 			name:         "上游错误 ⇒ assertion=unknown、error_class=固定文案、答错计数不动",
@@ -744,15 +734,26 @@ func TestProbeRuleRunVerdict(t *testing.T) {
 			require.Equal(t, tc.wantErrClass, res.Observation.ErrorClass)
 			require.Equal(t, tc.wantTotal, res.Observation.ConsecutiveFailures)
 			require.Equal(t, tc.wantAns, res.Observation.ConsecutiveAnswerFailures)
-			// 阈值随回执带回（旁注没有落库行 ⇒ handler 只能从这里取）。
-			require.Equal(t, rule.DegradedThreshold, res.DegradedThreshold,
-				"回执必须带回**规则自己的**阈值")
-			require.Equal(t, tc.wantDegraded,
-				res.Observation.IsDegraded(res.DegradedThreshold), "degraded 由事实 + 规则阈值派生")
+			// label 求值随回执带回（旁注没有落库行 ⇒ 声明与 kind 只能从规则取）。
+			require.Empty(t, res.Labels, "本矩阵里 answer_failures 都到不了阈值 2 ⇒ 无 label")
+			if tc.wantLabel != nil {
+				require.Equal(t, tc.wantLabel, res.Labels, "label 由事实 + 规则声明派生")
+			}
 			require.NotNil(t, res.Test, "人工路径必须原样回执")
 			require.Equal(t, 1, prober.rawCalls, "规则测试走原文通道")
 			require.Zero(t, prober.calls, "不得走不携带原文的 Probe 通道")
 			require.Empty(t, fs.probeRuleSavedState, "规则测试**不落库、不推进状态机**")
 		})
+	}
+}
+
+// qualityLabelSpec 是**种子 label** 的声明（`probe.quality=degraded`，判据 = 连续答错 ≥ N）。
+//
+// 测试里显式构造而不是从代码取默认值：服务端**不种子**（spec §4.4），种子只存在于 0012
+// 的迁移回填与前端表单初值；Go 侧没有可回落的常量——那正是本规格要消灭的全局口径。
+func qualityLabelSpec(threshold int64) domain.ProbeLabels {
+	return domain.ProbeLabels{
+		"probe.quality": {Value: "degraded", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: threshold}},
 	}
 }
