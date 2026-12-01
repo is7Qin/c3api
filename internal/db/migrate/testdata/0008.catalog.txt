@@ -1,3 +1,10 @@
+column|account_conditions|attnum=1|name=account_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
+column|account_conditions|attnum=2|name=type|type=character varying(32)|notnull=true|identity=|generated=|collation=|default=
+column|account_conditions|attnum=3|name=status|type=character varying(8)|notnull=true|identity=|generated=|collation=|default=
+column|account_conditions|attnum=4|name=reason|type=character varying(64)|notnull=true|identity=|generated=|collation=|default=''::character varying
+column|account_conditions|attnum=5|name=observed_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
+column|account_conditions|attnum=6|name=last_transition_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
+column|account_conditions|attnum=7|name=observed_generation|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|account_exts|attnum=10|name=account_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|account_exts|attnum=1|name=id|type=bigint|notnull=true|identity=d|generated=|collation=|default=
 column|account_exts|attnum=2|name=credential_type|type=character varying|notnull=true|identity=|generated=|collation=|default=
@@ -80,32 +87,6 @@ column|group_assignments|attnum=2|name=price_multiplier|type=bigint|notnull=fals
 column|group_assignments|attnum=3|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
 column|group_assignments|attnum=4|name=group_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|group_assignments|attnum=5|name=user_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=10|name=mult_bp|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=11|name=set_input_per_m|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=12|name=set_output_per_m|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=13|name=set_cache_read_per_m|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=14|name=set_cache_creation_per_m|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=15|name=set_price_per_call|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=16|name=set_img_in_tok_per_m|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=17|name=set_img_out_tok_per_m|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=18|name=set_price_per_image|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=19|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
-column|group_price_override_rules|attnum=1|name=id|type=bigint|notnull=true|identity=d|generated=|collation=|default=
-column|group_price_override_rules|attnum=20|name=updated_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
-column|group_price_override_rules|attnum=2|name=override_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=3|name=seq|type=bigint|notnull=true|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=4|name=service_tier|type=character varying|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=5|name=ctx_min|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=6|name=ctx_max|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=7|name=time_start|type=character varying|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=8|name=time_end|type=character varying|notnull=false|identity=|generated=|collation=|default=
-column|group_price_override_rules|attnum=9|name=dow_mask|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|group_price_overrides|attnum=1|name=id|type=bigint|notnull=true|identity=d|generated=|collation=|default=
-column|group_price_overrides|attnum=2|name=group_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
-column|group_price_overrides|attnum=3|name=model|type=character varying|notnull=true|identity=|generated=|collation=|default=
-column|group_price_overrides|attnum=4|name=mode|type=character varying|notnull=false|identity=|generated=|collation=|default=
-column|group_price_overrides|attnum=5|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
-column|group_price_overrides|attnum=6|name=updated_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
 column|groups|attnum=10|name=service_tier_force|type=jsonb|notnull=false|identity=|generated=|collation=|default=
 column|groups|attnum=1|name=id|type=bigint|notnull=true|identity=d|generated=|collation=|default=
 column|groups|attnum=2|name=name|type=character varying|notnull=true|identity=|generated=|collation=|default=
@@ -218,6 +199,13 @@ column|price_variants|attnum=7|name=time_start|type=character varying|notnull=fa
 column|price_variants|attnum=8|name=time_end|type=character varying|notnull=false|identity=|generated=|collation=|default=
 column|price_variants|attnum=9|name=dow_mask|type=bigint|notnull=false|identity=|generated=|collation=|default=
 column|probe_rule_state|attnum=10|name=observed_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
+column|probe_rule_state|attnum=11|name=availability_status|type=character varying(8)|notnull=true|identity=|generated=|collation=|default='unknown'::character varying
+column|probe_rule_state|attnum=12|name=assertion_status|type=character varying(8)|notnull=true|identity=|generated=|collation=|default='unknown'::character varying
+column|probe_rule_state|attnum=13|name=latency_ms|type=integer|notnull=true|identity=|generated=|collation=|default=0
+column|probe_rule_state|attnum=14|name=status_code|type=integer|notnull=true|identity=|generated=|collation=|default=0
+column|probe_rule_state|attnum=15|name=error_class|type=character varying(64)|notnull=true|identity=|generated=|collation=|default=''::character varying
+column|probe_rule_state|attnum=16|name=preview_truncated|type=boolean|notnull=true|identity=|generated=|collation=|default=false
+column|probe_rule_state|attnum=17|name=probed_at|type=timestamp with time zone|notnull=false|identity=|generated=|collation=|default=
 column|probe_rule_state|attnum=1|name=rule_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|probe_rule_state|attnum=2|name=account_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|probe_rule_state|attnum=3|name=identity_revision|type=bigint|notnull=true|identity=|generated=|collation=|default=
@@ -230,6 +218,10 @@ column|probe_rule_state|attnum=9|name=next_due_at|type=timestamp with time zone|
 column|probe_rules|attnum=10|name=revision|type=bigint|notnull=true|identity=|generated=|collation=|default=1
 column|probe_rules|attnum=11|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
 column|probe_rules|attnum=12|name=updated_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
+column|probe_rules|attnum=13|name=targets|type=jsonb|notnull=true|identity=|generated=|collation=|default='{}'::jsonb
+column|probe_rules|attnum=14|name=format|type=character varying(32)|notnull=true|identity=|generated=|collation=|default='openai-chat'::character varying
+column|probe_rules|attnum=15|name=kind|type=character varying(16)|notnull=true|identity=|generated=|collation=|default='answer'::character varying
+column|probe_rules|attnum=16|name=latency_budget_ms|type=integer|notnull=true|identity=|generated=|collation=|default=0
 column|probe_rules|attnum=1|name=id|type=bigint|notnull=true|identity=d|generated=|collation=|default=
 column|probe_rules|attnum=2|name=owner_uid|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|probe_rules|attnum=3|name=name|type=character varying(64)|notnull=true|identity=|generated=|collation=|default=
@@ -490,6 +482,10 @@ column|users|attnum=6|name=max_concurrency|type=bigint|notnull=true|identity=|ge
 column|users|attnum=7|name=balance|type=bigint|notnull=true|identity=|generated=|collation=|default=0
 column|users|attnum=8|name=balance_warning_threshold|type=bigint|notnull=true|identity=|generated=|collation=|default=0
 column|users|attnum=9|name=token_version|type=bigint|notnull=true|identity=|generated=|collation=|default=0
+constraint|account_conditions|name=account_conditions_account_fk|type=f|validated=true|def=FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+constraint|account_conditions|name=account_conditions_pkey|type=p|validated=true|def=PRIMARY KEY (account_id, type)
+constraint|account_conditions|name=account_conditions_status_chk|type=c|validated=true|def=CHECK (((status)::text = ANY ((ARRAY['true'::character varying, 'false'::character varying, 'unknown'::character varying])::text[])))
+constraint|account_conditions|name=account_conditions_type_chk|type=c|validated=true|def=CHECK (((type)::text = ANY ((ARRAY['probe.availability'::character varying, 'probe.assertion'::character varying])::text[])))
 constraint|account_exts|name=account_exts_accounts_ext|type=f|validated=true|def=FOREIGN KEY (account_id) REFERENCES accounts(id)
 constraint|account_exts|name=account_exts_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|account_groups|name=account_groups_account_id|type=f|validated=true|def=FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
@@ -504,14 +500,6 @@ constraint|err_logs|name=err_logs_pkey|type=p|validated=true|def=PRIMARY KEY (id
 constraint|group_assignments|name=group_assignments_groups_assignments|type=f|validated=true|def=FOREIGN KEY (group_id) REFERENCES groups(id)
 constraint|group_assignments|name=group_assignments_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|group_assignments|name=group_assignments_users_group_assignments|type=f|validated=true|def=FOREIGN KEY (user_id) REFERENCES users(id)
-constraint|group_price_override_rules|name=group_price_override_rules_effect_at_least_one|type=c|validated=true|def=CHECK (((mult_bp IS NOT NULL) OR (set_input_per_m IS NOT NULL) OR (set_output_per_m IS NOT NULL) OR (set_cache_read_per_m IS NOT NULL) OR (set_cache_creation_per_m IS NOT NULL) OR (set_price_per_call IS NOT NULL) OR (set_img_in_tok_per_m IS NOT NULL) OR (set_img_out_tok_per_m IS NOT NULL) OR (set_price_per_image IS NOT NULL)))
-constraint|group_price_override_rules|name=group_price_override_rules_mult_range|type=c|validated=true|def=CHECK (((mult_bp IS NULL) OR ((mult_bp >= 0) AND (mult_bp <= 100000))))
-constraint|group_price_override_rules|name=group_price_override_rules_override_fk|type=f|validated=true|def=FOREIGN KEY (override_id) REFERENCES group_price_overrides(id) ON DELETE CASCADE
-constraint|group_price_override_rules|name=group_price_override_rules_pkey|type=p|validated=true|def=PRIMARY KEY (id)
-constraint|group_price_override_rules|name=group_price_override_rules_seq_min|type=c|validated=true|def=CHECK ((seq >= 1))
-constraint|group_price_overrides|name=group_price_overrides_group_fk|type=f|validated=true|def=FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE
-constraint|group_price_overrides|name=group_price_overrides_mode_check|type=c|validated=true|def=CHECK (((mode IS NULL) OR ((mode)::text = ANY ((ARRAY['token'::character varying, 'call'::character varying, 'image'::character varying])::text[]))))
-constraint|group_price_overrides|name=group_price_overrides_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|groups|name=groups_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|keys|name=keys_groups_keys|type=f|validated=true|def=FOREIGN KEY (group_id) REFERENCES groups(id)
 constraint|keys|name=keys_pkey|type=p|validated=true|def=PRIMARY KEY (id)
@@ -525,13 +513,32 @@ constraint|payment_channels|name=payment_channels_pkey|type=p|validated=true|def
 constraint|price_entries|name=price_entries_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|price_variants|name=price_variants_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|probe_rule_state|name=probe_rule_state_account_fk|type=f|validated=true|def=FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+constraint|probe_rule_state|name=probe_rule_state_assertion_chk|type=c|validated=true|def=CHECK (((assertion_status)::text = ANY ((ARRAY['true'::character varying, 'false'::character varying, 'unknown'::character varying])::text[])))
+constraint|probe_rule_state|name=probe_rule_state_availability_chk|type=c|validated=true|def=CHECK (((availability_status)::text = ANY ((ARRAY['true'::character varying, 'false'::character varying, 'unknown'::character varying])::text[])))
 constraint|probe_rule_state|name=probe_rule_state_failures_non_negative|type=c|validated=true|def=CHECK (((consecutive_failures >= 0) AND (consecutive_answer_failures >= 0)))
+constraint|probe_rule_state|name=probe_rule_state_latency_non_negative|type=c|validated=true|def=CHECK (((latency_ms >= 0) AND (status_code >= 0)))
 constraint|probe_rule_state|name=probe_rule_state_outcome_chk|type=c|validated=true|def=CHECK (((outcome)::text = ANY ((ARRAY['pass'::character varying, 'fail'::character varying])::text[])))
 constraint|probe_rule_state|name=probe_rule_state_pkey|type=p|validated=true|def=PRIMARY KEY (rule_id, account_id)
 constraint|probe_rule_state|name=probe_rule_state_rule_fk|type=f|validated=true|def=FOREIGN KEY (rule_id) REFERENCES probe_rules(id) ON DELETE CASCADE
+constraint|probe_rules|name=probe_rules_format_chk|type=c|validated=true|def=CHECK (((format)::text = ANY ((ARRAY['openai-chat'::character varying, 'openai-responses'::character varying, 'openai-responses-ws'::character varying, 'anthropic'::character varying])::text[])))
 constraint|probe_rules|name=probe_rules_group_fk|type=f|validated=true|def=FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE SET NULL
 constraint|probe_rules|name=probe_rules_interval_s_min|type=c|validated=true|def=CHECK ((interval_s >= 60))
+constraint|probe_rules|name=probe_rules_kind_chk|type=c|validated=true|def=CHECK (((kind)::text = ANY ((ARRAY['answer'::character varying, 'reachability'::character varying, 'latency'::character varying])::text[])))
+constraint|probe_rules|name=probe_rules_latency_budget_chk|type=c|validated=true|def=CHECK ((((kind)::text = 'latency'::text) = (latency_budget_ms > 0)))
 constraint|probe_rules|name=probe_rules_pkey|type=p|validated=true|def=PRIMARY KEY (id)
+constraint|probe_rules|name=probe_rules_targets_shape_chk|type=c|validated=true|def=CHECK (((jsonb_typeof(targets) = 'object'::text) AND
+CASE
+    WHEN ((jsonb_typeof((targets -> 'groups'::text)) IS NULL) OR (jsonb_typeof((targets -> 'groups'::text)) = 'array'::text)) THEN (jsonb_array_length(COALESCE((targets -> 'groups'::text), '[]'::jsonb)) <= 200)
+    ELSE false
+END AND
+CASE
+    WHEN ((jsonb_typeof((targets -> 'templates'::text)) IS NULL) OR (jsonb_typeof((targets -> 'templates'::text)) = 'array'::text)) THEN (jsonb_array_length(COALESCE((targets -> 'templates'::text), '[]'::jsonb)) <= 200)
+    ELSE false
+END AND
+CASE
+    WHEN ((jsonb_typeof((targets -> 'accounts'::text)) IS NULL) OR (jsonb_typeof((targets -> 'accounts'::text)) = 'array'::text)) THEN (jsonb_array_length(COALESCE((targets -> 'accounts'::text), '[]'::jsonb)) <= 200)
+    ELSE false
+END))
 constraint|proxies|name=proxies_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|redemption_codes|name=redemption_codes_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|redemption_uses|name=redemption_uses_pkey|type=p|validated=true|def=PRIMARY KEY (id)
@@ -572,6 +579,8 @@ constraint|usage_entity_stats|name=usage_entity_stats_pkey|type=p|validated=true
 constraint|usage_logs|name=usage_logs_pkey|type=p|validated=true|def=PRIMARY KEY (id, created_at)
 constraint|usage_stats|name=usage_stats_pkey|type=p|validated=true|def=PRIMARY KEY (id, bucket_time)
 constraint|users|name=users_pkey|type=p|validated=true|def=PRIMARY KEY (id)
+index|account_conditions_pkey|table=account_conditions|unique=true|primary=true|nkeyatts=2|indkey=1 2|predicate=|options=|def=CREATE UNIQUE INDEX account_conditions_pkey ON public.account_conditions USING btree (account_id, type)
+index|account_conditions_type_status|table=account_conditions|unique=false|primary=false|nkeyatts=2|indkey=2 3|predicate=|options=|def=CREATE INDEX account_conditions_type_status ON public.account_conditions USING btree (type, status)
 index|account_exts_pkey|table=account_exts|unique=true|primary=true|nkeyatts=1|indkey=1|predicate=|options=|def=CREATE UNIQUE INDEX account_exts_pkey ON public.account_exts USING btree (id)
 index|account_groups_pkey|table=account_groups|unique=true|primary=true|nkeyatts=2|indkey=1 2|predicate=|options=|def=CREATE UNIQUE INDEX account_groups_pkey ON public.account_groups USING btree (account_id, group_id)
 index|accountext_account_id|table=account_exts|unique=true|primary=false|nkeyatts=1|indkey=10|predicate=|options=|def=CREATE UNIQUE INDEX accountext_account_id ON public.account_exts USING btree (account_id)
@@ -590,10 +599,6 @@ index|errlog_created_at|table=err_logs|unique=false|primary=false|nkeyatts=1|ind
 index|errlog_group_id_created_at|table=err_logs|unique=false|primary=false|nkeyatts=2|indkey=4 17|predicate=|options=|def=CREATE INDEX errlog_group_id_created_at ON ONLY public.err_logs USING btree (group_id, created_at)
 index|errlog_user_id_created_at|table=err_logs|unique=false|primary=false|nkeyatts=2|indkey=7 17|predicate=|options=|def=CREATE INDEX errlog_user_id_created_at ON ONLY public.err_logs USING btree (user_id, created_at)
 index|group_assignments_pkey|table=group_assignments|unique=true|primary=true|nkeyatts=1|indkey=1|predicate=|options=|def=CREATE UNIQUE INDEX group_assignments_pkey ON public.group_assignments USING btree (id)
-index|group_price_override_rules_override_seq|table=group_price_override_rules|unique=true|primary=false|nkeyatts=2|indkey=2 3|predicate=|options=|def=CREATE UNIQUE INDEX group_price_override_rules_override_seq ON public.group_price_override_rules USING btree (override_id, seq)
-index|group_price_override_rules_pkey|table=group_price_override_rules|unique=true|primary=true|nkeyatts=1|indkey=1|predicate=|options=|def=CREATE UNIQUE INDEX group_price_override_rules_pkey ON public.group_price_override_rules USING btree (id)
-index|group_price_overrides_group_model|table=group_price_overrides|unique=true|primary=false|nkeyatts=2|indkey=2 3|predicate=|options=|def=CREATE UNIQUE INDEX group_price_overrides_group_model ON public.group_price_overrides USING btree (group_id, model)
-index|group_price_overrides_pkey|table=group_price_overrides|unique=true|primary=true|nkeyatts=1|indkey=1|predicate=|options=|def=CREATE UNIQUE INDEX group_price_overrides_pkey ON public.group_price_overrides USING btree (id)
 index|groupassignment_group_id_user_id|table=group_assignments|unique=true|primary=false|nkeyatts=2|indkey=4 5|predicate=|options=|def=CREATE UNIQUE INDEX groupassignment_group_id_user_id ON public.group_assignments USING btree (group_id, user_id)
 index|groups_name_key|table=groups|unique=true|primary=false|nkeyatts=1|indkey=2|predicate=|options=|def=CREATE UNIQUE INDEX groups_name_key ON public.groups USING btree (name)
 index|groups_pkey|table=groups|unique=true|primary=true|nkeyatts=1|indkey=1|predicate=|options=|def=CREATE UNIQUE INDEX groups_pkey ON public.groups USING btree (id)
@@ -696,8 +701,6 @@ sequence|balance_logs_id_seq|type=bigint|start=1|increment=1|min=1|max=922337203
 sequence|email_templates_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=email_templates.id
 sequence|err_logs_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=err_logs.id
 sequence|group_assignments_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=group_assignments.id
-sequence|group_price_override_rules_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=group_price_override_rules.id
-sequence|group_price_overrides_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=group_price_overrides.id
 sequence|groups_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=groups.id
 sequence|keys_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=keys.id
 sequence|management_keys_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=management_keys.id
@@ -725,6 +728,7 @@ sequence|usage_entity_stats_id_seq|type=bigint|start=1|increment=1|min=1|max=922
 sequence|usage_logs_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=usage_logs.id
 sequence|usage_stats_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=usage_stats.id
 sequence|users_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=users.id
+table|account_conditions|relkind=r|persistence=p|tablespace=|options=
 table|account_exts|relkind=r|persistence=p|tablespace=|options=
 table|account_groups|relkind=r|persistence=p|tablespace=|options=
 table|accounts|relkind=r|persistence=p|tablespace=|options=
@@ -733,8 +737,6 @@ table|balance_logs|relkind=r|persistence=p|tablespace=|options=
 table|email_templates|relkind=r|persistence=p|tablespace=|options=
 table|err_logs|relkind=p|persistence=p|tablespace=|options=
 table|group_assignments|relkind=r|persistence=p|tablespace=|options=
-table|group_price_override_rules|relkind=r|persistence=p|tablespace=|options=
-table|group_price_overrides|relkind=r|persistence=p|tablespace=|options=
 table|groups|relkind=r|persistence=p|tablespace=|options=
 table|keys|relkind=r|persistence=p|tablespace=|options=
 table|management_keys|relkind=r|persistence=p|tablespace=|options=

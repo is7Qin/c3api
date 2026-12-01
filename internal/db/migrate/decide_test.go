@@ -90,18 +90,19 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 8 的二进制同时需要 2、3、4、5、6、7、8。
-	require.Equal(t, int64(8), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 9 的二进制同时需要 2、3、4、5、6、7、8、9。
+	require.Equal(t, int64(9), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
 			"0005 = accounts.failure_epoch（FailAccountCAS 的 guard/自增，head<5 的库读 accounts 会 42703）；"+
 			"0006 = groups.service_tier_force（ent client 恒带该列，head<6 的库读 groups 会 42703）；"+
 			"0007 = probe_rules/probe_rule_state（raw SQL 面、无 ent 实体 ⇒ 启动门是唯一保证；"+
-			"探测规则 HTTP 面常驻绑定，head<7 的库访问该页会 42P01）。"+
-			"0008 = group_price_overrides/group_price_override_rules（raw SQL 面、无 ent 实体；"+
-			"本阶段 P1 只建表；P2 起定价快照装载会在启动装配期无条件查询这两张表，届期 head<8 的库 "+
-			"42P01 ⇒ 快照 nil ⇒ 所有需计价模型 402，必须启动门拦成 ModeReadonly）。"+
-			"版本号是 8 而不是 7：0007 已被 probe_rules 占用，"+
+			"探测规则 HTTP 面常驻绑定，head<7 的库访问该页会 42P01）；"+
+			"0008 = probe_rules.targets/format/kind/latency_budget_ms + probe_rule_state 的七个观测事实列 + account_conditions 表"+
+			"（同为 raw SQL 面、无 ent 实体 ⇒ 水位是唯一保证；head<8 的库上探测规则读写会 42703、条件投影会 42P01）；"+
+			"0009 = group_price_overrides/group_price_override_rules（raw SQL 面、无 ent 实体；"+
+			"定价快照装载会在启动装配期无条件查询这两张表，head<9 的库 42P01 ⇒ 快照 nil ⇒ 所有需计价模型 402，必须启动门拦成 ModeReadonly）。"+
+			"版本号 0009 而不是 0008 的理由：main 的 0008_probe_observer 先占了 8，"+
 			"同一个 version 在 ledger 里只能对应一种 schema 变更")
 }

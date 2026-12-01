@@ -30,11 +30,12 @@ import (
 var probeRuleWorkerFiles = []string{
 	"probe_rule.go",
 	"probe_rule_admission.go",
+	// probe_rule_conditions.go 是账号级条件投影的服务面（唯一刷新入口 + 目标摘要 +
+	// 条件读面）：worker 批末与请求路径（规则编辑/删除）都经它。登记在这里是为了
+	// 让「它不得探测、不得比较凭据类型」也过门禁——它比 worker 少一层保护，而不是
+	// 多一层。
+	"probe_rule_conditions.go",
 	"probe_rule_exec.go",
-	// probe_rule_scope.go 是**读面**的作用域解析（C1）：它调 resolveProbeRuleGroupID
-	// 给列表项算出有效作用域，与 worker 共用同一判据。登记在这里是为了让「它不得
-	// 探测、不得比较凭据类型」也过门禁——它比 worker 少一层保护，而不是多一层。
-	"probe_rule_scope.go",
 	"probe_rule_store.go",
 	"probe_rule_worker.go",
 }

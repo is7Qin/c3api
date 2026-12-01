@@ -194,11 +194,13 @@ var addColumnRE = regexp.MustCompile(`(?m)^ALTER TABLE public\.([a-z0-9_]+) ADD 
 // 不能 import migrate 的内部正则，故就地声明——差异由本文件的两向断言兜底）。
 var sqlCommentLineRE = regexp.MustCompile(`(?m)^\s*--.*$`)
 
-// 0007/0008 是 raw SQL 面（只建表/索引，无 ADD COLUMN），登记进互锁清单只为让
-// 「全部 baseline 之后的 up 迁移」这句话为真（互锁结果不变）。
+// 0007/0008/0009 是 raw SQL 面（只建表/索引/加列，无 baseline 表 ADD COLUMN 之外的
+// 登记需求），登记进互锁清单只为让「全部 baseline 之后的 up 迁移」这句话为真
+// （互锁结果不变）。
 const (
 	probeRulesUpFile          = "0007_probe_rules.up.sql"
-	groupPriceOverridesUpFile = "0008_group_price_overrides.up.sql"
+	probeObserverUpFile       = "0008_probe_observer.up.sql"
+	groupPriceOverridesUpFile = "0009_group_price_overrides.up.sql"
 )
 
 // postBaselineUpFiles 是**全部** baseline 之后的手写 up 迁移（按版本序）。互锁必须
@@ -209,6 +211,7 @@ var postBaselineUpFiles = []string{
 	failureEpochUpFile,
 	groupServiceTierForceUpFile,
 	probeRulesUpFile,
+	probeObserverUpFile,
 	groupPriceOverridesUpFile,
 }
 

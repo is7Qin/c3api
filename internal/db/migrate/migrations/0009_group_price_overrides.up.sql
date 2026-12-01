@@ -1,9 +1,9 @@
--- 0008_group_price_overrides.up.sql — 手写迁移（**非生成物**）。
+-- 0009_group_price_overrides.up.sql — 手写迁移（**非生成物**）。
 --
 -- 为什么手写：group_price_overrides / group_price_override_rules 是 raw SQL 面
 -- （无 ent schema，先例 0007_probe_rules）。ent 自动迁移看不到它们，故不走 ent
 -- schema + 重生成 0001（0001 已发布即不可变，checksum 漂移 ⇒ 启动门 NotReady）。
--- 代价是 gen -check 对它们无感，结构正确性由 testdata/0008.catalog.txt 快照与
+-- 代价是 gen -check 对它们无感，结构正确性由 testdata/0009.catalog.txt 快照与
 -- gen -check 兜底（两张都是普通表 relkind='r'，**不**入 catalog.PartitionParents）。
 --
 -- 为什么两张表在同一个迁移里：父行（组×模型的价格覆盖）与有序规则子行是同一个

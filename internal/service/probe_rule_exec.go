@@ -20,6 +20,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/is7qin/c3api/internal/domain"
 )
@@ -28,10 +29,10 @@ import (
 //
 // 与 ProbeAccount 的差别只有两道前置准入：
 //
-//  1. byteBudget：本进程内存预算（C2）。抢不到 ⇒ errProbeSkip。
-//  2. accountFlight：同账号单飞（C1）。抢不到 ⇒ errProbeSkip。
+//  1. byteBudget：本进程内存预算（C2）。抢不到 ⇒ errProbeSkipBudget。
+//  2. accountFlight：同账号单飞（C1）。抢不到 ⇒ errProbeSkipFlight。
 //
-// 任一失败都返回 errProbeSkip，**不产生 ProbeResult、不写状态行**——「忙」是 skip
+// 任一失败都返回对应的 skip 哨兵，**不产生 ProbeResult、不写状态行**——「忙」是 skip
 // 不是 fail。调用方（worker）据此只推进 next_due_at，不落判定。
 //
 // 注意：**不**经过 probeGate（人工测试的 4 槽 + 16 等待位）。那套准入的语义是
@@ -42,23 +43,24 @@ func (s *Service) ProbeAccountForRule(ctx context.Context, rule domain.ProbeRule
 	need := probeByteCost(rule)
 	releaseBudget, ok := s.probeBytes.tryAcquire(need)
 	if !ok {
-		return nil, errProbeSkip
+		return nil, errProbeSkipBudget
 	}
 	defer releaseBudget()
 
 	// ② C1：账号单飞。上游按账号限流，同一账号不并发。
 	if !s.probeFlight.tryAcquire(accountID) {
-		return nil, errProbeSkip
+		return nil, errProbeSkipFlight
 	}
 	defer s.probeFlight.release(accountID)
 
 	// 其余与 ProbeAccount 完全相同（同一个 probeAccountWith）。
 	//
-	// 规则的 prompt 作为探测输入；model 是规则字段。format 固定 chat：
-	// 规则的语义是「问一个问题、看模型答什么」，没有别的格式参与这一面。
+	// 规则的 prompt 作为探测输入；model/format 是规则字段。format 由规则显式
+	// 携带（四值文本格式，§5.2 透传）：一条 reachability 规则可以只说 responses
+	// 形态——「用哪个通道问」与「断言什么」是两个正交维度。
 	res, _, _, err := s.probeAccountWith(ctx, accountID, AccountProbeRequest{
 		Model:  rule.Model,
-		Format: domain.FormatOpenAIChat,
+		Format: probeRuleFormat(rule),
 		Input:  &rule.Prompt,
 	}, func(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
 		// 规则路径**只用** ProbeResult 通道（不携带 2/8 MiB 原文）。
@@ -68,10 +70,23 @@ func (s *Service) ProbeAccountForRule(ctx context.Context, rule domain.ProbeRule
 		// 本地失败（账号不存在/模型不适用/凭据缺失/装配错误）：这不是探测结论，
 		// 而是规则与账号的组合不可用。worker 会把它当作真错（推进 next_due_at、
 		// 不写判定列），因此不会污染降智计数。
+		//
+		// 「本地不可用」单独打标（§5.2/§5.4）：模型不适用于模板 / 凭据缺失 /
+		// 账号已删都是**确定性**事实（重试不会变），与 DB 抖动/装配错误（可能下一
+		// tick 就好）在运维面必须分得清。判据只认两个哨兵，不判字符串。
+		if errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("%w: %w", errProbeLocalUnusable, err)
+		}
 		return nil, err
 	}
 	return res, nil
 }
 
 // probeRuleSkipError 报告 err 是否是「本轮跳过」（而不是真错）。
-func probeRuleSkipError(err error) bool { return errors.Is(err, errProbeSkip) }
+//
+// 两个 skip 哨兵是**资源**原因（预算/单飞），语义与既有口径完全一致（跳过 ⇒ 推进
+// 到期、不写判定列）。errProbeLocalUnusable **不是** skip：它有自己的计数
+// （Stats().local_unusable），worker 分类时必须先判它。
+func probeRuleSkipError(err error) bool {
+	return errors.Is(err, errProbeSkipBudget) || errors.Is(err, errProbeSkipFlight)
+}

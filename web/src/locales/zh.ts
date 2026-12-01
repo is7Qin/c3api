@@ -15,7 +15,32 @@ export default {
     "loadFailed": "加载失败：{{message}}",
     "logout": "退出",
     "back": "返回",
-    "close": "关闭"
+    "close": "关闭",
+    "relative": {
+      "now": "刚刚",
+      "minutes": "{{count}} 分钟前",
+      "hours": "{{count}} 小时前",
+      "days": "{{count}} 天前"
+    }
+  },
+  "probeConditions": {
+    "title": "探测条件",
+    "snapshotHint": "成对读两个源：条件行是批末快照、派生标签是实时现算，两者允许在一个探测间隔内短暂不一致——这不是错误。",
+    "empty": "该账号还没有条件投影（尚未被任何启用的规则探到）",
+    "never": "从未",
+    "observedAt": "最近观测",
+    "lastTransitionAt": "最近变更",
+    "degraded": "降智",
+    "degradedHint": "该账号存在「模型答了但答错且连续答错达到阈值」的状态格；阈值只由后端常量决定（前端不复制这个数字），且只由「答案匹配」形态的规则推进。",
+    "type": {
+      "availability": "上游可用性",
+      "assertion": "断言"
+    },
+    "status": {
+      "true": "成立",
+      "false": "不成立",
+      "unknown": "未知"
+    }
   },
   "probeRules": {
     "title": "探测规则",
@@ -45,35 +70,65 @@ export default {
       "name": "名称",
       "model": "模型",
       "interval": "间隔",
-      "scope": "账号范围",
+      "targets": "探测目标",
       "enabled": "状态",
       "actions": "操作"
     },
-    "scope": {
-      "all": "全部账号",
-      "group": "分组 #{{id}}",
-      "groupDeleted": "分组 #{{id}}（已删除）",
-      "groupDeletedNowAll": "分组 #{{id}}（已删除 → 当前探全部账号）",
-      "deletedHint": "这个分组已被删除，规则现在会探该属主名下全部账号（比原来更宽）。重新绑定一个存活分组或改成「全部账号」即可消除这条提示。"
+    "targets": {
+      "groups": "分组",
+      "templates": "模板",
+      "accounts": "账号",
+      "all": "全部账号（未限定）",
+      "allHint": "三个维度都为空 = 探测该属主名下**全部账号**。这不是「什么都不探」。",
+      "dimensionHint": "同一维度内取并集（OR）；不同维度之间取交集（AND）。",
+      "pickerHint": "勾选的 id 会整组替换该维度：保存是**全量替换**，不是增量追加。",
+      "noOptions": "暂无可选项（列表为空或加载失败）",
+      "resolved": "命中 {{count}} 个账号",
+      "resolvedUnknown": "命中数需后端专用聚合（只有「仅账号维度」能精确给出）",
+      "unmatched": "未匹配：{{refs}}",
+      "unmatchedHint": "这些引用在你的作用域内命中 0 个账号（不存在 / 已删除 / 属于他人）。fail-closed：它们**不会**退化成「全部账号」，这条规则实际会少探这些目标。",
+      "corrupt": "目标不可读，请重新保存",
+      "corruptHint": "库内 targets 无法解析（元素类型无 DB 约束，脏值可达）。展示面返回空选择器、行为面直接拒跑（400）；用「编辑」全量保存即可修复——PUT 是全量替换，不需要先读懂旧值。",
+      "staleSelected": "已选但不在列表里（超出列表范围或已删除），点按移除：",
+      "removeStale": "从选择器移除这个 id"
     },
     "fields": {
       "prompt": "提问内容",
       "promptHint": "模型只会看到这一段。建议要求它「只输出数字」——预览通道会脱敏 URL，含链接的正确答案会被判错。",
       "expectRegex": "期望答案（正则，可留空）",
       "expectRegexHint": "留空 = 只要模型答上来就算通过。请使用锚定（^...$）：正则无法区分「模型答了」和「模型复读了题目」。",
+      "expectRegexDisabled": "当前断言形态下该字段不参与判定（后端拒绝非空值），已禁用。",
       "interval": "探测间隔（秒）",
-      "intervalHint": "最少 60 秒。间隔太短会持续消耗 token 并给上游账号制造压力。"
+      "intervalHint": "最少 60 秒。间隔太短会持续消耗 token 并给上游账号制造压力。",
+      "format": "请求格式",
+      "formatHint": "四种文本格式之一。图片 / 搜索目标没有可断言的输出语义，不进规则面。",
+      "kind": "断言形态",
+      "kindHint": "答案匹配 = 期望正则匹配回答；可达性 = 上游能否当此账号的端点用；时延 = 成功且时延不超过预算。",
+      "latencyBudget": "时延预算（毫秒）",
+      "latencyBudgetHint": "只有「时延」形态需要（≥1）；其它形态必须留空——后端是双向校验，发非零值即 400。",
+      "latencyBudgetRequired": "「时延」形态必须填写预算，且 ≥ 1 毫秒。"
     },
     "grid": {
       "title": "状态格",
-      "subtitle": "行 = 账号，列 = 规则。红色格 = 模型答了但答错（连续 3 次即标降智）；琥珀色 = 没拿到答案（凭据/限流/超时），模型质量未知；灰色 = 输出被截断；「未探测」= 还没有跑过。",
+      "subtitle": "行 = 账号，列 = 规则。红色格 = 模型答了但答错（连续 3 次即标降智）；琥珀色 = 没拿到答案（凭据/限流/超时），模型质量未知；灰色 = 输出被截断；「未探测」= 还没有跑过。每格下方是观测事实：可用性 / 断言三态 + 最近一次真观测距今多久。",
       "account": "账号",
       "empty": "还没有状态格",
       "noState": "未探测",
       "pass": "通过",
       "answerFail": "答错",
       "truncated": "截断",
-      "noAnswer": "未答"
+      "noAnswer": "未答",
+      "availability": "可用性",
+      "assertion": "断言",
+      "neverProbed": "尚未探测",
+      "availabilityHint": "上游能否当此账号的可用端点。false 只装「确定性、重试也不会变的账号/端点事实」（凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/凭据过期）；超时/限流/取消/过大一律 unknown（本次没测出来）。",
+      "assertionHint": "该规则的断言是否成立（形态由规则决定）。可达性形态等于可用性；其余形态在探测未成功或输出预览被截断时是 unknown——unknown 不是 false。",
+      "probedAtHint": "真观测时刻（相对现在）。null = 从未真探过，与「探测被跳过」不同（跳过只推进到期时刻，不动这个值）。"
+    },
+    "kind": {
+      "answer": "答案匹配",
+      "reachability": "可达性",
+      "latency": "时延"
     },
     "verdict": {
       "outcome": "判定",

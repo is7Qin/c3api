@@ -54,26 +54,30 @@ func TestStartupGateFourStatesPG(t *testing.T) {
 	t.Run("contract ahead is not ready", func(t *testing.T) {
 		db := openProbeDB(t)
 		applyBaselineMigration(t, db)
-		insertLedger(t, db, 9, "future_contract", migrate.PhaseContract)
+		head, _ := migrate.Head()
+		future := head + 1
+		insertLedger(t, db, future, "future_contract", migrate.PhaseContract)
 
 		gate := gateFromDB(t, db)
 		require.False(t, gate.ready())
 
 		baseURL, stop := startNotReadyServer(t, gate)
 		defer stop()
-		assertNotReady(t, baseURL, 9, 9)
+		assertNotReady(t, baseURL, future, future)
 	})
 
 	t.Run("expand ahead serves with a warning", func(t *testing.T) {
 		db := openProbeDB(t)
 		applyBaselineMigration(t, db)
-		insertLedger(t, db, 9, "future_expand", migrate.PhaseExpand)
+		head, _ := migrate.Head()
+		future := head + 1
+		insertLedger(t, db, future, "future_expand", migrate.PhaseExpand)
 
 		gate := gateFromDB(t, db)
 		require.True(t, gate.ready(), "库比二进制新不是停服理由（expand-only 保证旧代码能跑）")
 		require.Len(t, gate.decision.Warnings, 1)
 
-		assertReady(t, gate, 9)
+		assertReady(t, gate, future)
 	})
 
 	t.Run("equal watermarks serve", func(t *testing.T) {

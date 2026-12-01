@@ -60,7 +60,7 @@ func newByteBudget(capacity int64) *byteBudget {
 
 // tryAcquire 非阻塞地预留 n 字节。
 //
-// 成功返回幂等的 release；失败返回 (nil,false)，调用方转 errProbeSkip。
+// 成功返回幂等的 release；失败返回 (nil,false)，调用方转 errProbeSkipBudget。
 // n <= 0 或 n > cap ⇒ 恒失败（不可超发）——那是配置错误，不是运行时错误。
 //
 // release 用 sync.OnceFunc 包裹：**重复调用是安全的 no-op**。
@@ -239,14 +239,23 @@ func jitterSeconds(ruleID, accountID int64, intervalS int) int {
 	return int(h%uint64(2*span+1)) - span // 有符号 [-span, +span]
 }
 
-// errProbeSkip 是「本轮不探这个账号」的哨兵：**不产生 ProbeResult、不写状态行**。
+// 规则路径的三个哨兵（spec probe-conditions §5.4）。全部「不写判定列」，但**审计
+// 口径不同**——合并它们会让运维看不出「是资源不够」还是「这条规则对那个账号
+// 根本不可用」：
 //
-// 它与 errProbeBusy 是**两个**概念，不能合并：
-//   - errProbeBusy（人工测试路径）：准入队列满 ⇒ 返回一条 success=false 的结论
-//     （人工测试要看这个）。
-//   - errProbeSkip（规则路径）：抢不到字节预算或账号单飞 ⇒ 什么都没探
-//     ⇒ 不得落 fail。把「忙」当成 fail 会让健康账号三轮刷成降智（§2.1b）。
-var errProbeSkip = errors.New("service: probe rule tick skipped account")
+//	errProbeSkipBudget    抢不到字节预算（进程内存上限，C2）
+//	errProbeSkipFlight    抢不到账号单飞（上游按账号限流，C1）
+//	errProbeLocalUnusable 本地不可用：账号已删/模型不适用于模板/凭据缺失
+//
+// 它们与 errProbeBusy（人工测试路径：准入队列满 ⇒ 返回一条 success=false 的结论）
+// 是**两个**概念，不能合并：把「忙」当成 fail 会让健康账号三轮刷成降智（§2.1b）。
+// targets 脏值**不走哨兵**：它由 repository.ProbeRuleRow.TargetsErr 逐条携带
+// （一条规则整条跳过，不是某账号的一次跳过）。
+var (
+	errProbeSkipBudget    = errors.New("service: probe rule tick skipped account (byte budget)")
+	errProbeSkipFlight    = errors.New("service: probe rule tick skipped account (account flight)")
+	errProbeLocalUnusable = errors.New("service: probe rule target locally unusable")
+)
 
 // stringsContainsImageBlock 报告 prompt 里有没有图片块。
 //

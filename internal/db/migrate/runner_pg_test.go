@@ -190,19 +190,19 @@ func TestHeadSnapshotMatchesUpToHead(t *testing.T) {
 	res, err := Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	head, _ := Head()
-	require.Equal(t, int64(8), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(9), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 	require.Equal(t, head, res.To)
 
 	got, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	// 快照 tag 必须跟着 head 走（0008_group_price_overrides 之后 head 是 "0008"）：
+	// 快照 tag 必须跟着 head 走（0009_group_price_overrides 之后 head 是 "0009"）：
 	// 它比对的是「空库跑到 head 的真实 catalog」与「提交里的 head 快照」，tag 写旧了
 	// 就是拿旧快照比新库。
-	want, err := Snapshot("0008")
+	want, err := Snapshot("0009")
 	require.NoError(t, err)
-	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0008 快照的超集")
-	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0008 快照（重跑快照生成）")
-	require.Equal(t, want.Static, got.Static, "0008 快照必须与空库跑到 head 的 Static 逐字节相等")
+	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0009 快照的超集")
+	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0009 快照（重跑快照生成）")
+	require.Equal(t, want.Static, got.Static, "0009 快照必须与空库跑到 head 的 Static 逐字节相等")
 }
 
 // T4：I3（expand-only）。同一条测试迁移写成 ADD COLUMN 必须通过，写成 DROP COLUMN
@@ -447,9 +447,9 @@ func TestChecksumMismatchOnRealBaselineOneByte(t *testing.T) {
 	// 拒绝发生在任何写入之前：账本仍是「升到 head 时写下的那几条」，一条不多。
 	// 0001 基线 + 0002 身份组索引 + 0003 attempt_logs + 0004 request_patch +
 	// 0005 accounts.failure_epoch + 0006 groups.service_tier_force + 0007 probe_rules +
-	// 0008 group_price_overrides；写死是有意的——这条断言同时钉住「head 的迁移集就是
-	// 这八条」。
-	require.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8}, appliedVersions(t, db))
+	// 0008 probe_observer + 0009 group_price_overrides；写死是有意的——这条断言同时
+	// 钉住「head 的迁移集就是这九条」。
+	require.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}, appliedVersions(t, db))
 }
 
 // T7：Down 默认拒绝（必须显式 AllowDestructive），且拒绝信息里列出会丢什么。
@@ -972,8 +972,8 @@ func TestDown0002FailsLoudlyWhenIdentitiesCoexist(t *testing.T) {
 	_, err := Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 
-	// 单步回滚链：0008 → 0007 → 0006 → 0005 → 0004，每步都只删自己建的东西。
-	for _, want := range []int64{8, 7, 6, 5, 4} {
+	// 单步回滚链：0009 → 0008 → 0007 → 0006 → 0005 → 0004，每步都只删自己建的东西。
+	for _, want := range []int64{9, 8, 7, 6, 5, 4} {
 		rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 		require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 		require.Len(t, rolled.Rolled, 1)
@@ -1023,19 +1023,21 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	require.Equal(t, 2, rows, "拒绝回滚不得删掉任何一行")
 }
 
-// head（0008）的正反面证据（S2a + 后续 expand）：
+// head（0009）的正反面证据（S2a + 后续 expand）：
 //
-//	正面：升到 head ⇒ I2（catalog ⊇ **0002** 快照）+ I3（0003..0008 相对 0002 只加
+//	正面：升到 head ⇒ I2（catalog ⊇ **0002** 快照）+ I3（0003..0009 相对 0002 只加
 //	      不删）、0003 的 attempt_logs 父表与 err_logs.attempt_ordinal 在、0004 的
 //	      template_exts.request_patch 在且可空、0005 的 accounts.failure_epoch 在、
 //	      0006 的 groups.service_tier_force 在且可空、0007 的 probe_rules/
-//	      probe_rule_state 两表在、0008 的 group_price_overrides/
-//	      group_price_override_rules 两表在、版本门放行；
-//	反面：down 一步（单步语义，回滚的是 head=0008）= group_price_overrides 两表消失、
-//	      catalog **逐字节**回到 0007 冻结快照；再逐步 down 0007/0006/0005/0004/0003 =
-//	      probe_rules 两表 / service_tier_force / failure_epoch / request_patch /
-//	      attempt_logs 对象依次消失，catalog 逐字节回到 0006/0005/0004/0003/0002
-//	      快照——down 文件真的能拆干净。
+//	      probe_rule_state 两表在、0008 的三维选择器/语义参数列与 account_conditions
+//	      表在、0009 的 group_price_overrides/group_price_override_rules 两表在、
+//	      版本门放行；
+//	反面：down 一步（单步语义，回滚的是 head=0009）= group_price_overrides 两表消失、
+//	      catalog **逐字节**回到 0008 冻结快照；再 down 一步回滚 0008 =
+//	      0008 加的全部列/约束/表消失、catalog 逐字节回到 0007 冻结快照；再逐步 down
+//	      0007/0006/0005/0004/0003 = probe_rules 两表 / service_tier_force / failure_epoch /
+//	      request_patch / attempt_logs 对象依次消失，catalog 逐字节回到
+//	      0006/0005/0004/0003/0002 快照——down 文件真的能拆干净。
 //
 // 为什么 before 是 0002 而不是 0001：用户那条 0002（身份组部分唯一索引）是「拆
 // 索引」——它不是只加不删，拿 0001 当 before 会让 ExpandOnly 断言变成在考别人的
@@ -1047,7 +1049,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
 	head, _ := Head()
-	require.Equal(t, int64(8), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(9), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 
 	res, err := Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
@@ -1060,9 +1062,9 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, catalog.Missing(base, atHead), "I2: head 的 catalog 必须是 0002 快照的超集")
 	added := catalog.Missing(atHead, base)
-	require.NotEmpty(t, added, "0003..0008 必须真的改变 catalog（否则本用例是空话）")
-	t.Logf("0003..0008 add %d catalog objects (attempt_logs table/columns/indexes/sequence + err_logs column + template_exts column + accounts column + groups column + probe_rules/probe_rule_state tables + group_price_overrides/group_price_override_rules tables)", len(added))
-	require.Empty(t, catalog.ExpandOnly(base, atHead), "I3: 0003..0008 只能加对象，不能删/改类型/加 UNIQUE")
+	require.NotEmpty(t, added, "0003..0009 必须真的改变 catalog（否则本用例是空话）")
+	t.Logf("0003..0009 add %d catalog objects (attempt_logs table/columns/indexes/sequence + err_logs column + template_exts column + accounts column + groups column + probe_rules/probe_rule_state tables + 0008 selector/fact columns + account_conditions table + 0009 group_price_overrides/group_price_override_rules tables)", len(added))
+	require.Empty(t, catalog.ExpandOnly(base, atHead), "I3: 0003..0009 只能加对象，不能删/改类型/加 UNIQUE")
 
 	// 0003 的既有证据（父表 + 可空列）。
 	require.True(t, relationExists(t, db, "attempt_logs"), "0003 必须建 attempt_logs 父表")
@@ -1096,7 +1098,8 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	frozen0003, err := Snapshot("0003")
 	require.NoError(t, err)
 	require.Empty(t, catalog.Missing(frozen0003, atHead), "0003 冻结快照的对象必须全部还在 head 里")
-	// 0003 之后新增的对象 = 0004/0005/0006 各一列 + 0007 的两张表（及其列/索引/约束）。
+	// 0003 之后新增的对象 = 0004/0005/0006 各一列 + 0007 的两张表（及其列/索引/约束）
+	// + 0008 的选择器/语义参数列、七个观测事实列与 account_conditions 表。
 	// 逐条列举而不是写死总数：新增迁移时这里会因为「多了一条没被认领的条目」而红，
 	// 提醒作者显式登记它——那正是这条断言的价值。
 	addedAfter0003 := catalog.Missing(atHead, frozen0003)
@@ -1105,12 +1108,24 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 		"column|accounts|attnum=21|name=failure_epoch|type=bigint|notnull=true|identity=|generated=|collation=|default=1",
 	}
 	var unclaimed []string
+	// claimedPrev 记录「上一行已被认领」：catalog 指纹是**每对象一行**，但 PG 的
+	// pg_get_constraintdef 会把长 CHECK 折成多行（0008 的三维形状 CHECK 就是），
+	// 折出来的续行在 Lines() 里紧跟在父对象之后且**不含 `|` 字段分隔符**——它们不是
+	// 独立对象，随父对象一起认领（否则会以一堆 `CASE`/`WHEN` 残行形式误报）。
+	claimedPrev := false
 	for _, obj := range addedAfter0003 {
+		if !strings.Contains(obj, "|") {
+			require.True(t, claimedPrev, "多行约束定义的续行必须紧跟一个已认领的父对象: %q", obj)
+			continue
+		}
+		claimedPrev = false
 		switch {
 		case containsString(claimed, obj):
 			// 已认领（0004/0005）
+			claimedPrev = true
 		case strings.HasPrefix(obj, "column|groups|") && strings.Contains(obj, "name=service_tier_force|"):
 			// 已认领（0006 tier-force）
+			claimedPrev = true
 		case strings.HasPrefix(obj, "column|probe_rules|"),
 			strings.HasPrefix(obj, "column|probe_rule_state|"),
 			strings.HasPrefix(obj, "constraint|probe_rules|"),
@@ -1119,7 +1134,15 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 			strings.HasPrefix(obj, "sequence|probe_rules_"),
 			strings.HasPrefix(obj, "table|probe_rules|"),
 			strings.HasPrefix(obj, "table|probe_rule_state|"):
-			// 已认领（0007）
+			// 已认领（0007 建表 + 0008 在两张表上加的列与约束：0007 的前缀本就覆盖
+			// 这两张表的全部新增项，0008 因此不需要新的分支）
+			claimedPrev = true
+		case strings.HasPrefix(obj, "column|account_conditions|"),
+			strings.HasPrefix(obj, "constraint|account_conditions|"),
+			strings.HasPrefix(obj, "index|account_conditions"),
+			strings.HasPrefix(obj, "table|account_conditions|"):
+			// 已认领（0008 的账号级条件投影）
+			claimedPrev = true
 		case strings.HasPrefix(obj, "column|group_price_overrides|"),
 			strings.HasPrefix(obj, "column|group_price_override_rules|"),
 			strings.HasPrefix(obj, "constraint|group_price_overrides|"),
@@ -1129,7 +1152,8 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 			strings.HasPrefix(obj, "sequence|group_price_override"),
 			strings.HasPrefix(obj, "table|group_price_overrides|"),
 			strings.HasPrefix(obj, "table|group_price_override_rules|"):
-			// 已认领（0008）
+			// 已认领（0009 分组价格覆盖的两张表）
+			claimedPrev = true
 		default:
 			unclaimed = append(unclaimed, obj)
 		}
@@ -1171,6 +1195,47 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 		Scan(&groupCascades))
 	require.True(t, groupCascades, "0008 的 group_id 外键必须 ON DELETE CASCADE")
 
+	// 0008 的正面证据：选择器与语义参数列、七个观测事实列、account_conditions 表
+	// 与其词汇 CHECK 真的落地。逐列断言（而不是只数一次 SHOW COLUMNS）：0008 的
+	// 价值全在「这些列存在且名字正确」——拼错一个列名，raw SQL 面要到运行期才 42703。
+	for _, col := range []struct{ table, name, typ string }{
+		{"probe_rules", "targets", "jsonb"},
+		{"probe_rules", "format", "character varying"},
+		{"probe_rules", "kind", "character varying"},
+		{"probe_rules", "latency_budget_ms", "integer"},
+		{"probe_rule_state", "availability_status", "character varying"},
+		{"probe_rule_state", "assertion_status", "character varying"},
+		{"probe_rule_state", "latency_ms", "integer"},
+		{"probe_rule_state", "status_code", "integer"},
+		{"probe_rule_state", "error_class", "character varying"},
+		{"probe_rule_state", "preview_truncated", "boolean"},
+		{"probe_rule_state", "probed_at", "timestamp with time zone"},
+		{"account_conditions", "observed_generation", "bigint"},
+	} {
+		var typ string
+		require.NoError(t, db.QueryRowContext(ctx,
+			`SELECT data_type FROM information_schema.columns
+			  WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2`,
+			col.table, col.name).Scan(&typ), "0008 必须加列 %s.%s", col.table, col.name)
+		require.Equal(t, col.typ, typ, "%s.%s 的类型", col.table, col.name)
+	}
+	// probed_at 必须可空：遗留行（0008 之前写下的状态格）没有观测时刻，NULL = 「从未真探过」。
+	var probedNullable string
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT is_nullable FROM information_schema.columns
+		  WHERE table_schema = 'public' AND table_name = 'probe_rule_state' AND column_name = 'probed_at'`).
+		Scan(&probedNullable))
+	require.Equal(t, "YES", probedNullable, "probed_at 必须可空（遗留行没有真观测时刻）")
+	// account_conditions 的外键方向：删账号必须级联删条件（不留孤儿投影）。
+	var cascadeRule string
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT rc.delete_rule
+		   FROM information_schema.table_constraints tc
+		   JOIN information_schema.referential_constraints rc ON rc.constraint_name = tc.constraint_name
+		  WHERE tc.constraint_schema = 'public' AND tc.constraint_name = 'account_conditions_account_fk'`).
+		Scan(&cascadeRule))
+	require.Equal(t, "CASCADE", cascadeRule, "account_conditions.account_id 必须 ON DELETE CASCADE")
+
 	verdict, err := Verify(ctx, db)
 	require.NoError(t, err)
 	require.Equal(t, head, verdict.DBHead)
@@ -1180,15 +1245,44 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.GreaterOrEqual(t, verdict.DBHead, RequiredVersion, "升到 head 后版本门必须放行")
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
 
-	// 反面（1）：先回滚 0008（它只删自己的两张表），catalog 逐字节回到 0007 冻结快照，
-	// 0007/0006/0005/0004 的对象都还在。
+	// 反面（1）：先回滚 0009（它只删自己的两张表），catalog 逐字节回到 0008 冻结快照，
+	// 0008/0007/0006/0005/0004 的对象都还在。
+	rolled9, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled9.Rolled, 1, "down 是单步的")
+	require.Equal(t, int64(9), rolled9.Rolled[0].Version, "回滚的是最新版本（0009）")
+	require.False(t, relationExists(t, db, "group_price_overrides"), "0009 的 down 必须删掉 group_price_overrides")
+	require.False(t, relationExists(t, db, "group_price_override_rules"), "0009 的 down 必须删掉 group_price_override_rules")
+	require.True(t, relationExists(t, db, "probe_rules"), "0009 的 down 不得连带删 0007/0008 的对象")
+	require.True(t, relationExists(t, db, "account_conditions"), "0009 的 down 不得连带删 0008 的对象")
+	frozen0008, err := Snapshot("0008")
+	require.NoError(t, err)
+	after0009, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, frozen0008.Static, after0009.Static,
+		"0009 的 down 必须把 catalog 逐字节复原到 0008 冻结快照")
+
+	// 反面（2）：再回滚 0008（它只删自己加的表/列/约束/索引），catalog 逐字节回到
+	// 0007 快照，0007/0006/0005/0004 的对象都还在。
 	rolled8, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled8.Rolled, 1, "down 是单步的")
 	require.Equal(t, int64(8), rolled8.Rolled[0].Version, "回滚的是最新版本（0008）")
-	require.False(t, relationExists(t, db, "group_price_overrides"), "0008 的 down 必须删掉 group_price_overrides")
-	require.False(t, relationExists(t, db, "group_price_override_rules"), "0008 的 down 必须删掉 group_price_override_rules")
-	require.True(t, relationExists(t, db, "probe_rules"), "0008 的 down 不得连带删 0007 的对象")
+	require.False(t, relationExists(t, db, "account_conditions"), "0008 的 down 必须删掉 account_conditions")
+	var targetsGone bool
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT NOT EXISTS (SELECT 1 FROM information_schema.columns
+		                     WHERE table_schema = 'public' AND table_name = 'probe_rules'
+		                       AND column_name = 'targets')`).Scan(&targetsGone))
+	require.True(t, targetsGone, "probe_rules.targets 必须消失（0008 的 down）")
+	var probedGone bool
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT NOT EXISTS (SELECT 1 FROM information_schema.columns
+		                     WHERE table_schema = 'public' AND table_name = 'probe_rule_state'
+		                       AND column_name = 'probed_at')`).Scan(&probedGone))
+	require.True(t, probedGone, "probe_rule_state.probed_at 必须消失（0008 的 down）")
+	require.True(t, relationExists(t, db, "probe_rules"), "0008 的 down 不得连带删 0007 的表")
+	require.True(t, relationExists(t, db, "probe_rule_state"), "0008 的 down 不得连带删 0007 的表")
 	frozen0007, err := Snapshot("0007")
 	require.NoError(t, err)
 	after0008, err := Inspect(ctx, db)
@@ -1212,7 +1306,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Equal(t, frozen0006.Static, after0007.Static,
 		"0007 的 down 必须把 catalog 逐字节复原到 0006 冻结快照")
 
-	// 反面（3）：再 down 一步回滚 0006，service_tier_force 列消失、0005/0004 的
+	// 反面（4）：再 down 一步回滚 0006，service_tier_force 列消失、0005/0004 的
 	// 列仍在。
 	rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -1306,4 +1400,98 @@ func containsString(haystack []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+// TestProbeObserverMigration 是 A3 的锚点：0008 的数据回填把既有的**单组选择器**
+// （probe_rules.group_id）搬进 targets.groups，而 group_id 列本身仍然在（expand-only：
+// 物理列保留，只是代码停止读写它）。
+//
+// 为什么必须回填而不是「兼容读 group_id」：选择器是三维 AND/OR（维度间 AND、维度内
+// OR），如果把 group_id 留成第二份真相，规则在「分组被软删」这一格上会同时被两种
+// 语义解释一次——而软删那一格正是本规格要消灭的静默扩大探测范围。
+//
+// 构造方式：先升到 head，再 down 两版（回滚 0009 与 0008，库回到 0007 形状），写入两条
+// 0007 时代的规则（一条绑分组、一条全账号），然后 up 到 head——回填只在**这一刻**有机会
+// 发生，所以这条用例钉的就是真实升级路径，而不是手工 UPDATE 出来的形状。
+func TestProbeObserverMigration(t *testing.T) {
+	ctx := context.Background()
+	db := newEmptyDB(t)
+
+	_, err := Up(ctx, db, UpOptions{})
+	require.NoError(t, err)
+	_, err = Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err, "先回滚 0009 以离开 head")
+	_, err = Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err, "再回滚 0008 以造出「升级前」的 0007 形状")
+
+	execScript(t, db, `
+INSERT INTO public.templates (name, base_url, credential_type, supported_formats, models, format_models, model_mapping, updated_at, created_at)
+VALUES ('tpl', 'https://u/v1', 'api_key', '["openai-chat"]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, now(), now());
+INSERT INTO public."groups" (name, visibility, protocol_convert, created_at, updated_at)
+VALUES ('g1', 'public', '{}'::jsonb, now(), now());
+-- 升级前的两条规则：一条绑分组，一条全账号（group_id IS NULL）。
+INSERT INTO public.probe_rules (owner_uid, name, group_id, model, prompt, expect_regex, interval_s, enabled, revision, created_at, updated_at)
+VALUES (0, 'bound', 1, 'm', 'p', '', 60, true, 1, now(), now()),
+       (0, 'all',   NULL, 'm', 'p', '', 60, true, 1, now(), now()),
+       (7, 'supplier-bound', 1, 'm', 'p', '', 60, true, 1, now(), now());
+`)
+
+	_, err = Up(ctx, db, UpOptions{})
+	require.NoError(t, err, "0008 必须能在既有数据上原地升级（回填 + CHECK 不拒绝存量行）")
+
+	// 回填证据：绑分组的规则 targets.groups=[1]，全账号的规则仍是 {}。
+	var boundTargets, allTargets, supplierTargets string
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT targets::text FROM public.probe_rules WHERE name = 'bound'`).Scan(&boundTargets))
+	require.JSONEq(t, `{"groups":[1]}`, boundTargets, "既有 group_id 必须回填成 targets.groups")
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT targets::text FROM public.probe_rules WHERE name = 'all'`).Scan(&allTargets))
+	require.JSONEq(t, `{}`, allTargets, "group_id IS NULL 的规则保持空选择器（= 该 owner 全部账号）")
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT targets::text FROM public.probe_rules WHERE name = 'supplier-bound'`).Scan(&supplierTargets))
+	require.JSONEq(t, `{"groups":[1]}`, supplierTargets, "回填与 owner 无关（作用域在查询期叠加，不写进选择器）")
+
+	// expand-only 证据：group_id 物理列仍在（代码不再写它，但列不删）。
+	var groupID int64
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT group_id FROM public.probe_rules WHERE name = 'bound'`).Scan(&groupID))
+	require.Equal(t, int64(1), groupID, "probe_rules.group_id 必须保留（清理属后续 *_contract 迁移）")
+
+	// 语义参数默认值：存量行天然合法（answer / openai-chat / 无预算）。
+	var format, kind string
+	var budget int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT format, kind, latency_budget_ms FROM public.probe_rules WHERE name = 'bound'`).
+		Scan(&format, &kind, &budget))
+	require.Equal(t, "openai-chat", format)
+	require.Equal(t, "answer", kind)
+	require.Equal(t, 0, budget, "非 latency 规则的预算必须为 0（CHECK 双向等价）")
+
+	// 形状 CHECK 真的生效：标量 groups 与超长数组都必须被拒（不是 500 兜底，是 400 的来源）。
+	_, err = db.ExecContext(ctx,
+		`UPDATE public.probe_rules SET targets = '{"groups":1}'::jsonb WHERE name = 'bound'`)
+	require.Error(t, err, "targets.groups 必须是数组（标量必须被 CHECK 拒绝）")
+	require.Contains(t, err.Error(), "probe_rules_targets_shape_chk")
+	_, err = db.ExecContext(ctx,
+		`UPDATE public.probe_rules SET targets = jsonb_build_object('groups', jsonb_build_array())
+		  WHERE name = 'bound'`)
+	require.NoError(t, err, "空维度（省略键）必须合法：空对象与空数组都等于「不设限」")
+	_, err = db.ExecContext(ctx,
+		`UPDATE public.probe_rules SET kind = 'latency' WHERE name = 'bound'`)
+	require.Error(t, err, "kind=latency 必须伴随 latency_budget_ms > 0")
+	require.Contains(t, err.Error(), "probe_rules_latency_budget_chk")
+	_, err = db.ExecContext(ctx,
+		`UPDATE public.probe_rules SET kind = 'latency', latency_budget_ms = 1500 WHERE name = 'bound'`)
+	require.NoError(t, err, "kind=latency + 预算 > 0 必须合法")
+
+	// 回填幂等：再跑一次 0008 的 UPDATE（等价形态）不会改写已有选择器。
+	execScript(t, db, `
+UPDATE public.probe_rules
+   SET targets = jsonb_build_object('groups', jsonb_build_array(group_id))
+ WHERE group_id IS NOT NULL AND targets = '{}'::jsonb;
+`)
+	var after string
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT targets::text FROM public.probe_rules WHERE name = 'bound'`).Scan(&after))
+	require.JSONEq(t, `{"groups":[]}`, after, "回填只补仍为空的行：已有选择器不得被覆盖")
 }
