@@ -45,6 +45,12 @@
   规则；SQL 里不写任何字面量阈值）。不得改用 `probeRuleStateWhere` 的 degraded 筛选
   （它没有 fresh 判据）：规则停用/编辑（revision+1）后投影删行而该筛选仍命中旧格，
   0008 遗留格（`probed_at IS NULL`）同理 ⇒ labels 与 items 永久错位。
+  这条谓词有**两个判别特征**，各自都有杀变异用例（否则改坏了全仓不红，P6 的 B-1）：
+  ① `degraded_threshold > 0` 前置项——删掉它，非 answer 规则（阈值 0、计数 0）在
+  `0 >= 0` 下让账号**永久** degraded；② 阈值取 join 出来的行所属规则值——换成任何
+  字面量/包级默认值（如 3），同一账号在阈值 3 / 5 的两条规则下就得到同一结论。门禁：
+  service 的 `TestConditionsLabelsRequireFresh` 子用例 ④（非 answer 阈值 0 不得降智）与
+  ⑤（阈值 5 + 计数 3 不得降智、同账号阈值 3 才降智），两条都做过变异验证。
 - **`degraded` 的两处 SQL 与 Go 判据必须同形**：`threshold > 0 AND 连续答错 >= threshold`
   （`threshold = 0` ⟺ `kind <> 'answer'`，由 0010 的双向 CHECK 保证）。漏掉 `threshold > 0`
   会让非 answer 规则在 `0 >= 0` 下**永久降智**；把阈值换成包级默认值会让同一计数在两条

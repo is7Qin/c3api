@@ -383,6 +383,87 @@ func TestConditionsLabelsRequireFresh(t *testing.T) {
 		require.Empty(t, got.Labels,
 			"停用的规则不再产生观测 ⇒ 旧状态格不得继续撑起 degraded（P7-F1 的路径①）")
 	})
+
+	// ④ 与 ⑤ 是 **B-1 的两个杀变异子用例**：谓词里的 `f.degraded_threshold > 0` 前置项
+	// 与「阈值取该行所属规则」这两条判别特征，此前在真库上零覆盖（夹具全是 answer +
+	// 阈值 3）——把 SQL 改成「删掉 `>0`」或「阈值换成字面量 3」，全仓曾是绿的。
+	t.Run("④ 非 answer 规则（阈值 0）的确定性失败不得降智（删掉 `>0` 前置项即红）", func(t *testing.T) {
+		svc, repos := newCodexImportPG(t)
+		ctx := context.Background()
+		tplID := seedProbeConditionsTemplate(t, repos)
+		owner := seedSupplierUserSvc(t, repos, "labels-reach-owner@example.com")
+		ownerCtx := scopeCtxSvc(owner.ID)
+		acc := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "labels-reach")
+
+		in := probeConditionsInput(acc.ID)
+		in.Name = "labels-reachability"
+		in.Kind = domain.ProbeKindReachability
+		in.ExpectRegex = ""      // kind != answer ⇒ 正则必须为空
+		in.DegradedThreshold = 0 // 0010 的双向 CHECK：非 answer 恒 0
+		view, err := svc.CreateProbeRule(ownerCtx, in)
+		require.NoError(t, err)
+		rule := view.Rule
+		require.Zero(t, rule.DegradedThreshold, "前提：非 answer 规则的阈值落库为 0")
+
+		// 生产真实形态：可达性规则确定性失败（凭据被拒）⇒ availability/assertion 都是
+		// false，而 `Observe` 只对 kind=answer 推进 consecutive_answer_failures ⇒ 这一格
+		// 的计数**必然**是 0。判据 `0 > 0 && 0 >= 0` = false 才是对的。
+		seedFreshState(t, repos, rule, acc, 1, 0, domain.ProbeErrorUpstreamAuth, &probed)
+		_, err = repos.RefreshProbeConditions(ctx, []int64{acc.ID})
+		require.NoError(t, err)
+
+		got, err := svc.GetAccountConditions(ownerCtx, acc.ID)
+		require.NoError(t, err)
+		require.Len(t, got.Items, 2,
+			"前提：这一格确实 fresh 进了投影（否则下面的 labels 空是空集造成的，不是判据正确）")
+		require.Empty(t, got.Labels,
+			"阈值 0 ⇒ 永不降智：删掉 `degraded_threshold > 0` 后 `0 >= 0` 恒真 ⇒ 每条非 answer 规则都让账号永久 degraded")
+	})
+
+	t.Run("⑤ 降智按**行所属规则**的阈值（阈值 5 + 计数 3 不得降智；同账号阈值 3 才降智）", func(t *testing.T) {
+		svc, repos := newCodexImportPG(t)
+		ctx := context.Background()
+		tplID := seedProbeConditionsTemplate(t, repos)
+		owner := seedSupplierUserSvc(t, repos, "labels-threshold-owner@example.com")
+		ownerCtx := scopeCtxSvc(owner.ID)
+		acc := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "labels-threshold")
+
+		inHigh := probeConditionsInput(acc.ID)
+		inHigh.Name = "labels-threshold-5"
+		inHigh.DegradedThreshold = 5
+		viewHigh, err := svc.CreateProbeRule(ownerCtx, inHigh)
+		require.NoError(t, err)
+
+		inLow := probeConditionsInput(acc.ID)
+		inLow.Name = "labels-threshold-3"
+		inLow.DegradedThreshold = 3
+		viewLow, err := svc.CreateProbeRule(ownerCtx, inLow)
+		require.NoError(t, err)
+
+		// 同一条计数（连续答错 3）先只落在阈值 5 的规则上 ⇒ 3 < 5，**不得**降智。
+		// 把 SQL 的阈值换成字面量 3（0008..0010 时代的全局口径）⇒ 3 >= 3 ⇒ 恒降智 ⇒ 红。
+		seedFreshState(t, repos, viewHigh.Rule, acc, 3, 3, "", &probed)
+		_, err = repos.RefreshProbeConditions(ctx, []int64{acc.ID})
+		require.NoError(t, err)
+
+		got, err := svc.GetAccountConditions(ownerCtx, acc.ID)
+		require.NoError(t, err)
+		require.Len(t, got.Items, 2, "前提：这一格确实 fresh 进了投影（items 非空才说明 labels 空不是空集造成）")
+		require.Empty(t, got.Labels,
+			"计数 3 < 该规则阈值 5 ⇒ 不得降智；阈值写死成 3 会让这一格降智（同一账号两条规则给出同一结论）")
+
+		// 同一账号再加一条阈值 3 的规则，同一计数 3 ⇒ 这时才降智。两条断言合起来证明
+		// labels 用的是**行所属规则**的阈值，而不是任何包级默认值（spec §1 结论 1）。
+		seedFreshState(t, repos, viewLow.Rule, acc, 3, 3, "", &probed)
+		_, err = repos.RefreshProbeConditions(ctx, []int64{acc.ID})
+		require.NoError(t, err)
+
+		after, err := svc.GetAccountConditions(ownerCtx, acc.ID)
+		require.NoError(t, err)
+		require.Len(t, after.Items, 2, "account_conditions 按 (account_id, type) 聚合 ⇒ 仍是两行")
+		require.Equal(t, map[string]string{probeLabelQuality: probeLabelDegraded}, after.Labels,
+			"阈值 3 的那条规则达阈 ⇒ labels 才降智")
+	})
 }
 
 // seedAnswerFailures 写一条指定「连续答错次数」的真观测状态行（A5 的夹具）。
@@ -405,6 +486,43 @@ func seedAnswerFailures(t *testing.T, repos *repository.Repository, rule domain.
 		AssertionStatus:           domain.ProbeConditionStatusFalse,
 		StatusCode:                200,
 		ProbedAt:                  &probedAt,
+	}))
+}
+
+// seedFreshState 写一条**指定两个计数**的真观测状态行（fresh：`probed_at` 非空 + 两
+// 代际都和规则/账号对齐）。
+//
+// 与已有种子的分工：`seedDegradedState` 按规则自己的阈值造「恰好达阈」的计数；
+// `seedAnswerFailures` 给同一计数落在两条 answer 规则两侧；这里额外支持**非 answer
+// 规则**（阈值 0，计数本来就不会被 `Observe` 推进）与任意错误面，因为 B-1 要钉的正是
+// 「阈值 0 的规则 + 确定性失败的格」与「计数落在阈值哪一侧」这两格。
+//
+// errorClass 决定两个事实列（与 `domain.Observe` 的两条路径一致）：空串 = 拿到上游
+// 响应但答错（availability=true / assertion=false）；非空 = 确定性失败
+// （availability=false；reachability 规则下 assertion 也等于 availability）。
+func seedFreshState(t *testing.T, repos *repository.Repository, rule domain.ProbeRule,
+	account *domain.Account, failures, answerFailures int, errorClass string, probedAt *time.Time) {
+	t.Helper()
+	availability := domain.ProbeConditionStatusTrue
+	if errorClass != "" {
+		availability = domain.ProbeErrorAvailability(errorClass)
+	}
+	observed := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	require.NoError(t, repos.SaveState(context.Background(), domain.ProbeRuleState{
+		RuleID:                    rule.ID,
+		AccountID:                 account.ID,
+		IdentityRevision:          account.IdentityRevision,
+		RuleRevision:              rule.Revision,
+		ConsecutiveFailures:       failures,
+		ConsecutiveAnswerFailures: answerFailures,
+		NextDueAt:                 observed.Add(time.Hour),
+		ObservedAt:                observed,
+		AvailabilityStatus:        availability,
+		AssertionStatus:           domain.ProbeConditionStatusFalse,
+		LatencyMS:                 42,
+		StatusCode:                200,
+		ErrorClass:                errorClass,
+		ProbedAt:                  probedAt,
 	}))
 }
 

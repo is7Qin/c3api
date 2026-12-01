@@ -64,7 +64,8 @@ func TestProbeRuleFirstProbeWithoutStateRow(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 5, "状态表为空时，5 个账号必须全部入选（B1：驱动表是 accounts）")
 	for _, row := range rows {
-		require.False(t, row.HasState(), "首次探测：outcome 必须为空（LEFT JOIN 未命中）")
+		require.False(t, row.HasState(),
+			"首次探测：状态行未命中 ⇒ HasState 为假（判据是 st.identity_revision 为空；outcome 列已被 0011 删除）")
 		require.Zero(t, row.ConsecutiveFailures)
 		require.Zero(t, row.ConsecutiveAnswerFailures)
 	}
@@ -891,7 +892,15 @@ func TestDegradedFilterMatchesDomain(t *testing.T) {
 		{ruleA.ID, a1.ID}: true, // 阈值 1、计数 1
 		{ruleB.ID, b3.ID}: true, // 阈值 3、计数 3
 	}, gotSQL, "两侧同时错成「C 也降智」时上面那条仍会绿——这里把集合本身钉死")
-	require.True(t, all[0].DegradedThreshold > 0 || true, "阈值随行带回（下一行断言真实值）")
+	// 阈值必须**随行**带回（`r.degraded_threshold` 是 join 出来的，不是包级常量）：
+	// 按 ruleID 断言三条规则的**真实值**。旧版本这里是 `DegradedThreshold > 0 || true`
+	// ——恒真，且它声称的「下一行断言真实值」并不存在（B-3）：把阈值的来源换成任何
+	// 常数，这条断言都照绿。
+	wantThreshold := map[int64]int{ruleA.ID: 1, ruleB.ID: 3, ruleC.ID: 0}
+	for _, row := range all {
+		require.Equal(t, wantThreshold[row.RuleID], row.DegradedThreshold,
+			"规则 %d 的阈值必须随行带回（A/B 为 1/3，非 answer 的 C 为 0）", row.RuleID)
+	}
 	for _, row := range all {
 		if row.RuleID == ruleC.ID {
 			require.Zero(t, row.DegradedThreshold, "非 answer 规则的阈值必须是 0（0010 的 CHECK）")
