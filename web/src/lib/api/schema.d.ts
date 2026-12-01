@@ -342,7 +342,8 @@ export interface paths {
          * @description `items` 是 `account_conditions` 的**批末快照**（每个 type 一行，最多两行：
          *     `probe.availability` / `probe.assertion`），由 worker 批末或规则编辑/删除的
          *     事件驱动刷新。`labels` 是**现算**的派生标签（当前词表只有
-         *     `probe.quality=degraded`：存在满足 `outcome=fail 且连续答错 ≥ 阈值` 的状态格）。
+         *     `probe.quality=degraded`：存在满足 `连续答错 ≥ **该行所属规则**的 degraded_threshold`
+         *     的状态格，且该阈值 > 0（= `kind=answer`））。
          *     两者口径不同、允许短暂不一致：`items` 的 `observed_at` 是「支撑该 status 的
          *     最新观测时刻」（观测集合收缩时会**回退**，那是正确值），`last_transition_at`
          *     只在 status 改变时推进（批级近似）。
@@ -1755,7 +1756,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 账号×规则状态格（分页；可按规则/账号/结论/降智筛选） */
+        /** 账号×规则状态格（分页；可按规则/账号/降智筛选） */
         get: operations["GetProbeRuleStates"];
         put?: never;
         post?: never;
@@ -6216,6 +6217,8 @@ export interface components {
             kind: components["schemas"]["ProbeRuleKind"];
             /** @description kind=latency 的时延预算（毫秒，≥1）；其它 kind 必须为 0（DB CHECK 双向等价） */
             latency_budget_ms: number;
+            /** @description **降智阈值**（连续答错几次算降智）：`kind=answer` 时 1..100，缺省 3；其它 kind 必须为 0 （0010 的双向 CHECK）。它是 `degraded` 派生的唯一旋钮——阈值下沉到规则之后， 同一账号在两条 answer 规则下可以得到两个不同的降智结论。 */
+            degraded_threshold: number;
             model: string;
             /** @description 发给上游的输入。**绝不进日志、绝不进 err_logs** */
             prompt: string;
@@ -6247,6 +6250,8 @@ export interface components {
             kind?: components["schemas"]["ProbeRuleKind"];
             /** @description kind=latency 时必填 ≥1；其它 kind 缺省 0 且必须为 0 */
             latency_budget_ms?: number;
+            /** @description 降智阈值。`kind=answer` 时缺省 3、必须在 1..100；其它 kind 缺省 0 且必须为 0。 越界/错配 ⇒ 400（DB 的 CHECK 只是兜底）。 */
+            degraded_threshold?: number;
             model: string;
             prompt: string;
             /** @description 空串/缺省 = 只要求 probe 成功。非空必须是可编译的 RE2（坏正则在写入时拒绝）；kind != answer 时必须为空 */
@@ -6259,7 +6264,7 @@ export interface components {
         ProbeRuleListResponse: {
             items: components["schemas"]["ProbeRule"][];
         };
-        /** @description 一个「账号 × 规则」状态格。**只存最新结论**，不存历史。 它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。 前半是**兼容镜像**（outcome/reason/计数，取值规则与 0007 逐条等价）， 后半是 0008 新增的**观测事实列**（availability/assertion/latency/status_code/ error_class/preview_truncated/probed_at）——条件投影的唯一输入。 */
+        /** @description 一个「账号 × 规则」状态格。**只存最新观测事实**，不存历史、也不存结论。 它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。 两个计数 + 七个事实列（availability/assertion/latency/status_code/error_class/ preview_truncated/probed_at）是条件投影与 `degraded` 派生的唯一输入； 0011_probe_legacy_contract 之后**没有** `outcome`/`reason` 镜像列。 */
         ProbeRuleState: {
             /** Format: int64 */
             rule_id: number;
@@ -6269,18 +6274,11 @@ export interface components {
             rule_name: string;
             /** @description 账号名（展示冗余，来自 LEFT JOIN accounts）。状态格的行标要能直接 读出「哪个账号」——只给 account_id 等于把查找成本转给运维。 账号被硬删时状态行随 FK 级联消失；软删账号仍显示名字。 */
             account_name: string;
-            /**
-             * @description **兼容镜像**：由事实列派生（assertion_status='true' ⇒ pass；否则 fail）。既有读面/筛选语义不变
-             * @enum {string}
-             */
-            outcome: "pass" | "fail";
-            /** @description **兼容镜像**：由事实列与计数派生（写入期镜像）。空串 = probe 成功但断言不成立 （kind=answer 的「答错」，**唯一驱动降智的情形**）；否则是 domain.ProbeError* 固定文案（probe timed out / upstream rate limited / upstream response missing usable output / codex access token expired …）或 'preview truncated'。 **不筛选、不归类、原样返回**——由运维判断这是账号问题还是我们的问题。 */
-            reason?: string;
             /** @description **所有** fail 的连续次数（含凭据/限流等未拿到答案的情形） */
             consecutive_failures: number;
-            /** @description 只统计「模型答了但答错」的连续次数（reason 为空串的 fail），且**只由 kind=answer 的规则推进**。凭据过期、限流、超时等**不计入**——那些情况下 模型质量未知，标降智是报告一个没测过的结论。 */
+            /** @description 只统计「模型答了但答错」的连续次数（assertion_status=false 的失败），且 **只由 kind=answer 的规则推进**。凭据过期、限流、超时等**不计入**——那些 情况下模型质量未知，标降智是报告一个没测过的结论。 */
             consecutive_answer_failures: number;
-            /** @description **派生字段**：outcome==fail 且 consecutive_answer_failures >= domain.ProbeDegradedThreshold()。不参与路由/调度，不摘账号 */
+            /** @description **服务端派生值，从不落库**：`该行所属规则的 degraded_threshold > 0` （= `kind=answer`）且 `consecutive_answer_failures >= 该阈值`。 阈值随规则配置，同一账号在两条 answer 规则下可以有不同结论。 不参与路由/调度，不摘账号。 */
             degraded: boolean;
             /** Format: int64 */
             rule_revision?: number;
@@ -6337,13 +6335,26 @@ export interface components {
             verdict?: components["schemas"]["ProbeRuleVerdict"] | null;
             test: components["schemas"]["AccountTestResult"] | null;
         };
-        /** @description 判定旁注（**不落库**：规则测试不推进状态机） */
+        /** @description 判定旁注（**不落库**：规则测试不推进状态机）。它只含**观测事实** + 服务端派生的 `degraded`——没有 outcome/reason：结论在读取时由事实与该规则的阈值派生。 */
         ProbeRuleVerdict: {
-            /** @enum {string} */
-            outcome: "pass" | "fail";
-            reason?: string;
+            /** @description 上游是否可当此账号的可用端点（同 ProbeRuleState.availability_status 的口径） */
+            availability_status: components["schemas"]["ProbeConditionStatus"];
+            /** @description 该规则的断言是否成立（kind 决定断言形态） */
+            assertion_status: components["schemas"]["ProbeConditionStatus"];
+            /**
+             * Format: int64
+             * @description 本次探测实测时延（毫秒）
+             */
+            latency_ms: number;
+            /** @description 上游 HTTP 状态码（0 = 没拿到响应） */
+            status_code: number;
+            /** @description 固定错误文案（domain.ProbeError* 白名单）；成功路径恒空串 */
+            error_class: string;
+            /** @description output_preview 是否被 64 KiB 上限截断（断言因此降级为 unknown） */
+            preview_truncated: boolean;
             consecutive_failures: number;
             consecutive_answer_failures: number;
+            /** @description **派生值**（不落库）：`规则 degraded_threshold > 0`（= `kind=answer`）且 `consecutive_answer_failures >= 该阈值`。阈值来自规则本身，本端点不提供全局默认值。 */
             degraded: boolean;
         };
         /**
@@ -6384,7 +6395,7 @@ export interface components {
         AccountConditionsResponse: {
             /** @description 条件行（每个 type 至多一行；无观测 = []） */
             items: components["schemas"]["AccountCondition"][];
-            /** @description 现算的派生标签。当前词表：`probe.quality=degraded` ⇔ 该账号存在 **fresh** 状态格（`probed_at` 非空且规则/身份代际双向 fencing 通过）满足 `outcome=fail 且连续答错 ≥ 阈值`（阈值只取 `domain.ProbeDegradedThreshold()`，前端不得复制这个数字）。空对象 = 无标签。 */
+            /** @description 现算的派生标签。当前词表：`probe.quality=degraded` ⇔ 该账号存在 **fresh** 状态格（`probed_at` 非空且规则/身份代际双向 fencing 通过）满足 `连续答错 ≥ **该行所属规则**的 degraded_threshold`（阈值随规则配置，前端 拿不到也不该复制这个数字）。空对象 = 无标签。 */
             labels: {
                 [key: string]: string;
             };
@@ -9769,7 +9780,6 @@ export interface operations {
             query?: {
                 rule_id?: number;
                 account_id?: number;
-                outcome?: "pass" | "fail";
                 degraded?: boolean;
                 limit?: number;
                 offset?: number;
@@ -11633,7 +11643,6 @@ export interface operations {
             query?: {
                 rule_id?: number;
                 account_id?: number;
-                outcome?: "pass" | "fail";
                 degraded?: boolean;
                 limit?: number;
                 offset?: number;
