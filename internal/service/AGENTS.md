@@ -76,10 +76,11 @@
   - 展示面（`ListProbeRules`/`GetProbeRule`）⇒ 200，`labels={}` + `labels_corrupt=true`
     （`{}` 是「这条规则不打任何 label」的**合法值**，所以必须靠标记位区分「没声明」与
     「读不懂」）；
-  - 行为面（保存/测试，经 `probeRuleLabels` **唯一入口**）⇒ 400：`{}` 若被当成解析结果
-    会让测试回执把「读不懂」显示成「没声明」；**文案点名具体 label 的解析错误**
-    （`cause` 是仓储的 `LabelsErr`，括注进文案、不进错误链——`ErrInvalidInput` 仍是
-    400 面唯一哨兵）；
+  - 行为面（保存/测试）⇒ 400：保存面经 `domain.NormalizeLabels`（入参校验，文案点名
+    违规 label 与字段）；测试面经 `probeRuleLabels` **唯一入口**（读库内声明，脏值
+    fail-closed ⇒ 400，`cause` 是仓储的 `LabelsErr`——括注进文案、不进错误链，
+    `ErrInvalidInput` 仍是 400 面唯一哨兵；`{}` 若被当成解析结果会让测试回执把
+    「读不懂」显示成「没声明」）；
   - worker ⇒ 该规则整条跳过 + `labels_corrupt` 计数（`/ops/workers` 的
     `probeRules.labels_corrupt`），其它规则照跑。
 - **条件投影刷新**（`probe_rule_conditions.go`，`refreshProbeConditions` 是唯一入口，
