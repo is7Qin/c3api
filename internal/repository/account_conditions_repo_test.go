@@ -461,3 +461,89 @@ func TestRefreshConditionsEmptyBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, rows, "空批不得凭空造出条件行")
 }
+
+// TestConditionsLabelsAggregate 是 **A8** 的锚点：账号级 labels 的三条聚合语义
+// （spec §4.3(c) / §11 U2），每一条都对应一个「写错了也 200」的静默错值：
+//
+//  1. 同 key 同值（来自多条规则）⇒ 只出现**一条** label（对象天然去重）；
+//  2. 同 key **不同**值 ⇒ 取**最小 `rule_id`** 的声明（确定性 tie-break，不是语义优劣）；
+//     删掉 `ORDER BY … f.rule_id` 后这一格变成「哪一行先返回就是谁」= 不确定；
+//  3. fresh 判据：规则编辑（revision+1）或账号代际变化后，旧状态行**不再**产生 label
+//     （与 items 的聚合共用同一 fresh 片段——两面若分叉，labels 会永久挂着已停用规则的结论）。
+//
+// 判别力（各自独立）：把 `if _, taken := out[key]; taken` 换成直接赋值 ⇒ 2 红；
+// 把 ORDER BY 的 `l.key` 去掉 ⇒ 2 可能随机红（顺序不再按 key 稳定）；
+// 把 fresh 片段的 fencing 去掉 ⇒ 3 红。
+func TestConditionsLabelsAggregate(t *testing.T) {
+	f := newConditionFixture(t)
+	ctx := domain.WithAccountScope(f.ctx, domain.PlatformAccountScope())
+	probedAt := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+
+	// 三条规则：两条声明同一个 key 的**同一个**值，一条声明同一个 key 的**另一个**值。
+	// 名称前缀决定 id 顺序：同值时谁占位无所谓（值相同），异值时必须是**更小 id** 的那条。
+	first := f.ruleWithLabels(t, "agg-first", domain.ProbeLabels{
+		"probe.quality": {Value: "suspect", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: 1}},
+	})
+	second := f.ruleWithLabels(t, "agg-second", domain.ProbeLabels{
+		"probe.quality": {Value: "degraded", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: 1}},
+	})
+	third := f.ruleWithLabels(t, "agg-third", domain.ProbeLabels{
+		"probe.quality": {Value: "suspect", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: 1}},
+	})
+	require.Less(t, first.ID, second.ID, "前提：夹具的 id 顺序与名字顺序一致")
+	require.Less(t, second.ID, third.ID)
+
+	// 三格都命中各自的声明（计数 1 ≥ 阈值 1），且都是 fresh。
+	for _, rule := range []domain.ProbeRule{first, second, third} {
+		f.save(t, rule, domain.ProbeResult{Success: true, OutputPreview: "42", StatusCode: 200},
+			domain.ProbeRuleState{}, probedAt)
+	}
+
+	labels, err := f.repos.AccountConditions.AccountConditionLabels(f.ctx, f.account.ID)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"probe.quality": "suspect"}, labels,
+		"同 key 多值 ⇒ 最小 rule_id 胜（suspect 来自 id 最小的规则）；同 key 同值 ⇒ 只留一条")
+
+	// 把最小的那条规则改成「不命中」⇒ 次小的声明接棒（degraded）。
+	// 这一步同时证明聚合是**按规则 id**而不是按声明内容排的。
+	edited, err := f.repos.ProbeRules.UpdateProbeRule(ctx, first.ID, domain.ProbeRule{
+		Name: first.Name, Model: "m", Prompt: "p", Format: domain.FormatOpenAIChat,
+		Kind: domain.ProbeKindAnswer,
+		Labels: domain.ProbeLabels{"probe.quality": {Value: "suspect", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: 5}}}, // 计数 1 < 5 ⇒ 不再命中
+		IntervalS: 60, Enabled: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, first.Revision+1, edited.Revision)
+
+	// ③ fresh 判据：first 的旧状态行 rule_revision 已落后 ⇒ 它整条掉出 fresh 片段，
+	// 于是 labels 只剩 second（degraded）与 third（suspect，但 id 更大 ⇒ 不占位）。
+	f.save(t, edited, domain.ProbeResult{Success: true, OutputPreview: "42", StatusCode: 200},
+		domain.ProbeRuleState{}, probedAt)
+	labels, err = f.repos.AccountConditions.AccountConditionLabels(f.ctx, f.account.ID)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"probe.quality": "degraded"}, labels,
+		"编辑后的规则按**新**声明求值（陈旧行不再参与）；同 key 仍取最小 id")
+
+	// ④ 账号代际变化：所有状态行的 identity_revision 都落后 ⇒ labels 为空（不是「保留旧值」）。
+	setAccountIdentityRevision(t, f.account.ID, 2)
+	labels, err = f.repos.AccountConditions.AccountConditionLabels(f.ctx, f.account.ID)
+	require.NoError(t, err)
+	require.Empty(t, labels, "代际 fencing 失败 ⇒ 无 label（与 items 的投影同源）")
+}
+
+// ruleWithLabels 建一条声明了指定 labels 的 answer 规则（A8 的夹具）。
+func (f *conditionFixture) ruleWithLabels(t *testing.T, name string, labels domain.ProbeLabels) domain.ProbeRule {
+	t.Helper()
+	ctx := domain.WithAccountScope(f.ctx, domain.PlatformAccountScope())
+	rule, err := f.repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
+		Name: name, Model: "m", Prompt: "p", ExpectRegex: `^21$`,
+		Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
+		Labels: labels, IntervalS: 60, Enabled: true,
+	})
+	require.NoError(t, err)
+	return rule
+}
