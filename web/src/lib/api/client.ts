@@ -242,7 +242,10 @@ export class ApiClient {
     this.request<components['schemas']['ProbeRule']>(`/probe-rules/${id}`, { method: 'PATCH', body: JSON.stringify(b) })
   // 204 无 body：request 已按状态码返回 undefined。
   deleteProbeRule = (id: number) => this.request<void>(`/probe-rules/${id}`, { method: 'DELETE' })
-  listProbeRuleStates = (p: { rule_id?: number; account_id?: number; outcome?: 'pass' | 'fail'; degraded?: boolean; limit?: number; offset?: number }) =>
+  // 状态格的筛选参数只有三个（`:rule_id`/`account_id`/`degraded`）：0011 之后
+  // `outcome` 参数随列一起从契约删除，传它不会过滤任何东西（服务端已忽略）。
+  // `degraded` 保留，但它是**服务端派生**值（按该行所属规则的阈值算），前端不复制谓词。
+  listProbeRuleStates = (p: { rule_id?: number; account_id?: number; degraded?: boolean; limit?: number; offset?: number }) =>
     this.request<components['schemas']['ProbeRuleStateListResponse']>('/probe-rules/states', { params: toQuery(p) })
   // 规则测试：不落库、不推进状态机。skipped=true 表示本轮没探（忙），不是 fail。
   runProbeRuleOnce = (id: number, b?: components['schemas']['ProbeRuleRunRequest']) =>

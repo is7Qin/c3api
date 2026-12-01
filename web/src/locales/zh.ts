@@ -31,7 +31,7 @@ export default {
     "observedAt": "最近观测",
     "lastTransitionAt": "最近变更",
     "degraded": "降智",
-    "degradedHint": "该账号存在「模型答了但答错且连续答错达到阈值」的状态格；阈值只由后端常量决定（前端不复制这个数字），且只由「答案匹配」形态的规则推进。",
+    "degradedHint": "该账号存在「模型答了但答错且连续答错达到阈值」的状态格；阈值是**该行所属规则**的 degraded_threshold（服务端派生，前端不复制这个数字），且只由「答案匹配」形态的规则推进。",
     "type": {
       "availability": "上游可用性",
       "assertion": "断言"
@@ -59,7 +59,8 @@ export default {
     "summary": {
       "rules": "规则数",
       "degraded": "降智账号格",
-      "truncated": "输出被截断占比"
+      "truncated": "输出被截断占比",
+      "truncatedHint": "分子 = preview_truncated 为真的状态格数（输出预览被 64 KiB 上限截断），分母 = 本次载入的全部状态格（含尚未探测的行）。它衡量的是**规则健康度**（prompt 让模型输出过长），不是账号健康度。"
     },
     "list": {
       "title": "规则列表",
@@ -106,11 +107,14 @@ export default {
       "kindHint": "答案匹配 = 期望正则匹配回答；可达性 = 上游能否当此账号的端点用；时延 = 成功且时延不超过预算。",
       "latencyBudget": "时延预算（毫秒）",
       "latencyBudgetHint": "只有「时延」形态需要（≥1）；其它形态必须留空——后端是双向校验，发非零值即 400。",
-      "latencyBudgetRequired": "「时延」形态必须填写预算，且 ≥ 1 毫秒。"
+      "latencyBudgetRequired": "「时延」形态必须填写预算，且 ≥ 1 毫秒。",
+      "degradedThreshold": "降智阈值（连续答错几次）",
+      "degradedThresholdHint": "只有「答案匹配」形态需要（1..100，缺省 3）；其它形态必须留空——阈值是规则级输入，同一账号在两条规则下可以有不同的降智结论。判定永远在服务端，前端只显示结果。",
+      "degradedThresholdInvalid": "「答案匹配」形态必须填写 1 到 100 之间的整数（缺省 3）。"
     },
     "grid": {
       "title": "状态格",
-      "subtitle": "行 = 账号，列 = 规则。红色格 = 模型答了但答错（连续 3 次即标降智）；琥珀色 = 没拿到答案（凭据/限流/超时），模型质量未知；灰色 = 输出被截断；「未探测」= 还没有跑过。每格下方是观测事实：可用性 / 断言三态 + 最近一次真观测距今多久。",
+      "subtitle": "行 = 账号，列 = 规则。红色格 = 模型答了但答错；带「降智」徽标 = 连续答错次数达到**该行所属规则**的阈值（服务端派生）；琥珀色 = 没拿到答案（凭据/限流/超时），模型质量未知；灰色 = 输出预览被截断；「未探测」= 还没有跑过。每格下方是观测事实：可用性 / 断言三态 + 最近一次真观测距今多久。",
       "account": "账号",
       "empty": "还没有状态格",
       "noState": "未探测",
@@ -123,7 +127,15 @@ export default {
       "neverProbed": "尚未探测",
       "availabilityHint": "上游能否当此账号的可用端点。false 只装「确定性、重试也不会变的账号/端点事实」（凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/凭据过期）；超时/限流/取消/过大一律 unknown（本次没测出来）。",
       "assertionHint": "该规则的断言是否成立（形态由规则决定）。可达性形态等于可用性；其余形态在探测未成功或输出预览被截断时是 unknown——unknown 不是 false。",
-      "probedAtHint": "真观测时刻（相对现在）。null = 从未真探过，与「探测被跳过」不同（跳过只推进到期时刻，不动这个值）。"
+      "probedAtHint": "真观测时刻（相对现在）。null = 从未真探过，与「探测被跳过」不同（跳过只推进到期时刻，不动这个值）。",
+      "toneHint": "色调只看观测事实：断言成立 = 绿；断言不成立 = 红；输出预览被截断 = 灰（我们主动丢数据，不是账号的错）；断言未测出来 = 琥珀（凭据/限流/超时，模型质量未知）。「降智」徽标是服务端按规则阈值派生的旁注，任何非绿格带它都仍是红色。状态格里没有 outcome/reason——那两列已在契约中删除。",
+      "facts": {
+        "errorClass": "错误",
+        "latency": "时延",
+        "statusCode": "HTTP",
+        "previewTruncated": "预览已截断",
+        "probedAt": "观测于"
+      }
     },
     "kind": {
       "answer": "答案匹配",
@@ -131,6 +143,14 @@ export default {
       "latency": "时延"
     },
     "verdict": {
+      "availability": "可用性",
+      "assertion": "断言",
+      "degraded": "降智",
+      "previewTruncated": "预览已截断",
+      "errorClass": "错误分类",
+      "emptyErrorClass": "（空：本次没有错误事实）",
+      "yes": "是",
+      "no": "否",
       "outcome": "判定",
       "reason": "原因",
       "emptyReason": "（空：模型答了但答错）",

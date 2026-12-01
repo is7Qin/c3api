@@ -31,7 +31,7 @@ export default {
     "observedAt": "Last observed",
     "lastTransitionAt": "Last transition",
     "degraded": "degraded",
-    "degradedHint": "This account has cells where the model answered but was wrong, repeatedly past the threshold. The threshold is a backend constant only (the frontend must not copy that number), and only “answer” rules advance it.",
+    "degradedHint": "This account has cells where the model answered but was wrong, repeatedly past the threshold. The threshold is **that row’s rule** degraded_threshold (derived server-side; the frontend must not copy that number), and only “answer” rules advance it.",
     "type": {
       "availability": "Upstream availability",
       "assertion": "Assertion"
@@ -59,7 +59,8 @@ export default {
     "summary": {
       "rules": "Rules",
       "degraded": "Degraded cells",
-      "truncated": "Truncated output share"
+      "truncated": "Truncated output share",
+      "truncatedHint": "Numerator = cells whose preview_truncated is true (the output preview hit the 64 KiB cap); denominator = every cell loaded here, including rows that were never probed. It measures **rule health** (a prompt that makes the model ramble), not account health."
     },
     "list": {
       "title": "Rules",
@@ -106,11 +107,14 @@ export default {
       "kindHint": "Answer = the expected regex must match the reply; reachability = upstream can serve this account as an endpoint; latency = success within the budget.",
       "latencyBudget": "Latency budget (ms)",
       "latencyBudgetHint": "Required only for the latency kind (≥1); every other kind must leave it empty — the backend checks both directions, so a non-zero value is a 400.",
-      "latencyBudgetRequired": "The latency kind requires a budget of at least 1 ms."
+      "latencyBudgetRequired": "The latency kind requires a budget of at least 1 ms.",
+      "degradedThreshold": "Degraded threshold (consecutive wrong answers)",
+      "degradedThresholdHint": "Only the answer kind needs it (1..100, default 3); every other kind must leave it empty — the threshold is a rule-level input, so the same account can get different verdicts from two rules. Judgement always happens server-side; the frontend only displays the result.",
+      "degradedThresholdInvalid": "The answer kind requires a whole number between 1 and 100 (default 3)."
     },
     "grid": {
       "title": "Grid",
-      "subtitle": "Rows are accounts, columns are rules. Red = the model answered but was wrong (three in a row marks it degraded); amber = no answer (credentials/rate limit/timeout), so model quality is unknown; grey = output was truncated; “not probed” = never ran. Under each cell are the observation facts: availability / assertion state plus how long ago the last real probe happened.",
+      "subtitle": "Rows are accounts, columns are rules. Red = the model answered but was wrong; a “degraded” badge = consecutive wrong answers reached **that row’s rule** threshold (derived server-side); amber = no answer (credentials/rate limit/timeout), so model quality is unknown; grey = the output preview was truncated; “not probed” = never ran. Under each cell are the observation facts: availability / assertion state plus how long ago the last real probe happened.",
       "account": "Account",
       "empty": "No cells yet",
       "noState": "not probed",
@@ -123,7 +127,15 @@ export default {
       "neverProbed": "never probed",
       "availabilityHint": "Whether upstream can serve this account as a usable endpoint. false only carries deterministic account/endpoint facts (credentials rejected / endpoint or model missing / request rejected / 5xx / redirect / expired credentials); timeouts, rate limits, cancels and oversized payloads stay unknown (nothing was measured this round).",
       "assertionHint": "Whether this rule's assertion holds (its shape depends on the rule). Reachability mirrors availability; other kinds report unknown when the probe failed or the output preview was truncated — unknown is not false.",
-      "probedAtHint": "Real observation time, relative to now. null = never really probed (that differs from “the probe was skipped”: skipping only advances the due time and leaves this value alone)."
+      "probedAtHint": "Real observation time, relative to now. null = never really probed (that differs from “the probe was skipped”: skipping only advances the due time and leaves this value alone).",
+      "toneHint": "Colour reads observation facts only: assertion holds = green; assertion fails = red; the output preview was truncated = grey (we dropped data, not the account’s fault); assertion could not be measured = amber (credentials / rate limit / timeout, model quality unknown). The “degraded” badge is a server-derived note computed from the rule’s threshold: every non-green cell carrying it stays red. Cells have no outcome/reason — both columns are gone from the contract.",
+      "facts": {
+        "errorClass": "Error",
+        "latency": "Latency",
+        "statusCode": "HTTP",
+        "previewTruncated": "preview truncated",
+        "probedAt": "Probed"
+      }
     },
     "kind": {
       "answer": "Answer match",
@@ -131,6 +143,14 @@ export default {
       "latency": "Latency"
     },
     "verdict": {
+      "availability": "Availability",
+      "assertion": "Assertion",
+      "degraded": "Degraded",
+      "previewTruncated": "Preview truncated",
+      "errorClass": "Error class",
+      "emptyErrorClass": "(empty: no error facts this round)",
+      "yes": "yes",
+      "no": "no",
       "outcome": "Verdict",
       "reason": "Reason",
       "emptyReason": "(empty: the model answered but was wrong)",
