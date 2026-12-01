@@ -1390,7 +1390,8 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	requireSameShapeIgnoringAttnum(t, frozen0009, after0010,
 		"0010 的 down 必须把形状归一化后复原到 0009 冻结快照")
 
-	// 反面（3）：再回滚 0009（它只删自己的两张表），catalog 逐字节回到 0008 冻结快照，
+	// 反面（3）：再回滚 0009（它只删自己的两张表），catalog 形状**归一化**后回到 0008
+	// 冻结快照（与上面 0009 的断言同口径：attnum 漂移已从 0011 的 down 带下来），
 	// 0008/0007/0006/0005/0004 的对象都还在。
 	rolled9, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -1411,8 +1412,8 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	requireSameShapeIgnoringAttnum(t, frozen0008, after0009,
 		"0009 的 down 必须把形状归一化后复原到 0008 冻结快照")
 
-	// 反面（4）：再回滚 0008（它只删自己加的表/列/约束/索引），catalog 逐字节回到
-	// 0007 快照，0007/0006/0005/0004 的对象都还在。
+	// 反面（4）：再回滚 0008（它只删自己加的表/列/约束/索引），catalog 形状**归一化**
+	// 后回到 0007 冻结快照（同上：attnum 漂移），0007/0006/0005/0004 的对象都还在。
 	rolled8, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled8.Rolled, 1, "down 是单步的")
