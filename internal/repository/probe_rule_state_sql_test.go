@@ -5,6 +5,7 @@
 package repository
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -22,7 +23,8 @@ import (
 )
 
 // probe_rule_state_sql_test.go 钉住 DueAndMissing / AdvanceDueBulk 的 **SQL 形态**
-// ——不连云、不需要 PG。另加 A24 的两条源码门（唯一写点、degraded 阈值锚定）。
+// ——不连云、不需要 PG。另加四条源码门：唯一写点、阈值默认值锚定、
+// 基座谓词单源（A8）、legacy 列引用缺席（A13）。
 //
 // 为什么形态本身值得一条门禁：本规格两个最贵的错误（B1/B2）都是**SQL 结构**错误，
 // 行为错误只是它的后果：
@@ -338,6 +340,44 @@ func repoSourceFiles(t *testing.T) string {
 	return b.String()
 }
 
+// repoSourceWithoutComments 拼起包内**非测试**源文件并**剥掉注释**。
+//
+// 为什么需要它：源码门的两类判据口径不同——
+//   - SQL 片段 ⇒ `repoStringLiterals`（只认字面量，注释里提到列名不算实现）；
+//   - Go 调用点/符号 ⇒ 本函数（注释、doc 里的提及不算调用）。
+//
+// 用 go/parser 拿注释的字节区间再倒序挖掉，避免正则剥 `//` 时误伤字符串里的 `//`
+// （本包有 `https://…` 字面量）。
+func repoSourceWithoutComments(t *testing.T) string {
+	t.Helper()
+	entries, err := os.ReadDir(repoPackageDir(t))
+	require.NoError(t, err)
+	var out strings.Builder
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		path := filepath.Join(repoPackageDir(t), name)
+		body, err := os.ReadFile(path)
+		require.NoError(t, err)
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, path, body, parser.ParseComments)
+		require.NoError(t, err)
+		stripped := body
+		for i := len(f.Comments) - 1; i >= 0; i-- {
+			cg := f.Comments[i]
+			start := fset.Position(cg.Pos()).Offset
+			end := fset.Position(cg.End()).Offset
+			stripped = append(stripped[:start:start], stripped[end:]...)
+		}
+		out.Write(stripped)
+		out.WriteString("\n")
+	}
+	require.NotEmpty(t, out.String())
+	return out.String()
+}
+
 // repoStringLiterals 收集包内**非测试**源文件的全部字符串字面量（解转义后的值）。
 //
 // 为什么用 AST 而不是读文件文本：SQL 片段写在解释型字符串里，源文件里是
@@ -374,14 +414,13 @@ func repoStringLiterals(t *testing.T) []string {
 // TestProbeStateSingleWriteSite 是 **A24** 的源码门（三条合一，评审 O-4 要求把
 // `probe.*` 字面量门也并进来，否则那条断言没有归属）：
 //
-//  1. `probe_rule_state` 的 INSERT/UPDATE 在本包**恰好一处**（SaveState）——A24 原文
-//     「outcome/reason 的写入点恰 1 处」。多一处就会有两个写入者各自决定镜像值，
-//     §4.3 的「唯一派生」立刻变成两份。
+//  1. `probe_rule_state` 的 INSERT/UPDATE 在本包**恰好一处**（SaveState）。多一处就会
+//     有两个写入者各自决定事实列，读取时的派生立刻变成两份。
 //  2. `probe.availability` / `probe.assertion` 这两个**存储词表**的字面量只允许在
 //     `internal/db/migrate`（DDL 兜底）与 `internal/domain`（常量定义）出现；
 //     service/repository 必须用 domain 常量（否则 CHECK 兜底就成了第二份定义）。
-//  3. degraded 索引里的历史字面量 3 必须等于 domain.ProbeDegradedThreshold()
-//     （见 TestProbeDegradedIndexMatchesDomainThreshold）。
+//  3. 阈值锚：0010 的列 DEFAULT 必须等于 `domain.ProbeDefaultDegradedThreshold`
+//     （见 `TestProbeThresholdDefaults`）。
 func TestProbeStateSingleWriteSite(t *testing.T) {
 	lits := repoStringLiterals(t)
 	sqlLits := make([]string, 0, len(lits))
@@ -398,31 +437,31 @@ func TestProbeStateSingleWriteSite(t *testing.T) {
 	require.Equal(t, 1, strings.Count(joined, "UPDATE PUBLIC.PROBE_RULE_STATE"),
 		"probe_rule_state 的 UPDATE 必须恰好一处（AdvanceDueBulk 只推进调度列）")
 
-	// 判定列（outcome/reason）的赋值**只允许**出现在 SaveState 那条 UPSERT 里：
-	// 这正是 A24 的「写入点恰 1 处」。按**单条语句**判，而不是整包文本计数——
-	// account_conditions 的 UPSERT 也有 `reason = EXCLUDED.reason`（另一张表），
-	// 整包计数会把两件事混成一件。
-	verdictSites := 0
+	// 兼容镜像列（outcome/reason）**一次赋值都不许有**（spec §8.3 第 8 行的判据翻转）：
+	// 0011 之后这两列连物理列都不存在，任何 `OUTCOME = EXCLUDED.OUTCOME` /
+	// `REASON = EXCLUDED.REASON` 都会在第一次探测写上时炸 42703。按**单条语句**判，
+	// 而不是整包文本计数——`account_conditions` 的 UPSERT 还有 `reason =
+	// EXCLUDED.reason`（那是另一张表的**事实**列，必须保留）。
+	mirrorSites := 0
 	for _, lit := range sqlLits {
-		if !strings.Contains(lit, "OUTCOME") && !strings.Contains(lit, "REASON") {
-			continue
-		}
-		if !strings.Contains(lit, "EXCLUDED.OUTCOME") && !strings.Contains(lit, "EXCLUDED.REASON") {
-			continue
-		}
 		if !strings.Contains(lit, "PROBE_RULE_STATE") {
 			continue
 		}
-		verdictSites++
-		require.Contains(t, lit, "INSERT INTO PUBLIC.PROBE_RULE_STATE",
-			"probe_rule_state 的判定列只能由 SaveState（INSERT … ON CONFLICT）写")
-		require.Contains(t, lit, "OUTCOME = EXCLUDED.OUTCOME")
-		require.Contains(t, lit, "REASON = EXCLUDED.REASON")
+		if strings.Contains(lit, "OUTCOME = EXCLUDED.OUTCOME") {
+			mirrorSites++
+		}
+		if strings.Contains(lit, "REASON = EXCLUDED.REASON") {
+			mirrorSites++
+		}
+		if strings.Contains(lit, "S.OUTCOME") || strings.Contains(lit, "ST.OUTCOME") ||
+			strings.Contains(lit, "S.REASON") || strings.Contains(lit, "ST.REASON") {
+			mirrorSites++
+		}
 	}
-	require.Equal(t, 1, verdictSites,
-		"probe_rule_state 的 verdict 写入点必须恰好一处（A24；多一处就是第二份派生）")
+	require.Zero(t, mirrorSites,
+		"probe_rule_state 的 outcome/reason 镜像列已被 0011 删除：任何读写都是 42703")
 	require.Equal(t, 0, strings.Count(joined, "SET OUTCOME")+strings.Count(joined, "SET REASON"),
-		"不得有第二处 `SET outcome/reason` 的 UPDATE（那会绕开 SaveState 的镜像派生）")
+		"不得有 `SET outcome/reason` 的 UPDATE")
 
 	// service 侧也不许有第二处写点（它只有 Store 接口，写必须经 repository）。
 	// 注意：service 是**文本**扫描（不解析语法）——它此刻可能因为跨切片的符号迁移
@@ -443,30 +482,110 @@ func TestProbeStateSingleWriteSite(t *testing.T) {
 	}
 }
 
-// TestProbeDegradedIndexMatchesDomainThreshold 是 **A24** 的阈值锚：0007 的部分索引
-// 里写死了 `consecutive_answer_failures >= 3`，代码侧的阈值是
-// domain.ProbeDegradedThreshold()。二者必须相等——否则「列表按索引筛」与「Go 侧
-// 判 IsDegraded」会各自给出不同的降智集合，而且谁都不报错。
-func TestProbeDegradedIndexMatchesDomainThreshold(t *testing.T) {
-	body, err := os.ReadFile(filepath.Join(repoPackageDir(t), "..", "db", "migrate",
-		"migrations", "0007_probe_rules.up.sql"))
-	require.NoError(t, err, "degraded 索引的 DDL 必须可读（它是阈值的第二个锚点）")
-	src := string(body)
+// TestProbeThresholdDefaults 是阈值锚（替代已退役的
+// `TestProbeDegradedIndexMatchesDomainThreshold`，spec §8.3 第 9 行）：
+//
+//	0010 的 `ADD COLUMN degraded_threshold integer NOT NULL DEFAULT 3` 里的字面量必须
+//	等于 `domain.ProbeDefaultDegradedThreshold`。
+//
+// 为什么不再有「索引里的字面量」这个锚：0011 已经把 `probe_rule_state_degraded`
+// 删了（它的 WHERE 写死了 3，而阈值现在是每行规则的属性，索引谓词表达不了 join
+// 派生值）。**索引的消失本身也要断言**——否则「down 重建了索引、up 忘了删」这种
+// 状态会静默留在库里。同时把 CHECK 的上下界与 domain 常量对齐。
+func TestProbeThresholdDefaults(t *testing.T) {
+	migrations := filepath.Join(repoPackageDir(t), "..", "db", "migrate", "migrations")
 
-	// 索引定义形如：CREATE INDEX probe_rule_state_degraded ON ... (rule_id)
-	//   WHERE (outcome = 'fail' AND consecutive_answer_failures >= 3);
-	idx := strings.Index(src, "probe_rule_state_degraded")
-	require.Positive(t, idx, "0007 必须保留 probe_rule_state_degraded 索引（历史谓词）")
-	tail := src[idx:]
-	end := strings.Index(tail, ";")
-	require.Positive(t, end)
-	re := regexp.MustCompile(`consecutive_answer_failures\s*>=\s*(\d+)`)
-	m := re.FindStringSubmatch(tail[:end])
-	require.Len(t, m, 2, "索引定义里必须出现过阈值字面量（否则本锚点在比对空气）")
-	n, err := strconv.Atoi(m[1])
+	up, err := os.ReadFile(filepath.Join(migrations, "0010_probe_rule_threshold.up.sql"))
+	require.NoError(t, err, "0010 必须可读（它是阈值默认值的第二锚点）")
+	upSrc := string(up)
+	require.Contains(t, upSrc,
+		fmt.Sprintf("DEFAULT %d", domain.ProbeDefaultDegradedThreshold),
+		"0010 的列 DEFAULT 必须等于 domain.ProbeDefaultDegradedThreshold（两处不能分叉）")
+	// 回填语句必须在约束之前：否则存量 kind<>'answer' 行会被 DEFAULT 填成 3 再撞 23514。
+	backfill := strings.Index(upSrc, "SET degraded_threshold = 0 WHERE kind <> 'answer'")
+	constraint := strings.Index(upSrc, "ADD CONSTRAINT probe_rules_degraded_threshold_chk")
+	require.Positive(t, backfill, "0010 必须把非 answer 存量行回填成 0（评审 C4）")
+	require.Positive(t, constraint, "0010 必须有双向 CHECK")
+	require.Less(t, backfill, constraint, "回填必须在加 CHECK 之前（否则整条迁移回滚）")
+	require.Contains(t, upSrc, fmt.Sprintf("BETWEEN 1 AND %d", domain.ProbeMaxDegradedThreshold),
+		"CHECK 的上界必须等于 domain.ProbeMaxDegradedThreshold")
+
+	contract, err := os.ReadFile(filepath.Join(migrations, "0011_probe_legacy_contract.up.sql"))
+	require.NoError(t, err, "0011 必须可读（它是『索引已删』的唯一证据）")
+	require.Contains(t, string(contract), "DROP INDEX IF EXISTS public.probe_rule_state_degraded",
+		"0011 必须删掉旧的 degraded 部分索引（它的谓词写死了阈值 3）")
+}
+
+// TestProbeBasePredicateSingleSource 是 **A8** 的源码门（spec §5.1）：服务域基座谓词
+// （`enabled AND deleted_at IS NULL AND failed_at IS NULL`）在整个 repository 里只有
+// **一处**实现，且 DueAndMissing 与 CountProbeTargetMatches 都渲染自它。
+//
+// 判别力：把 `and a.deleted_at is null` 直接改回 `failed_at is null` 在第三处，
+// 本用例的红说明有一份查询没走 helper；只留两处（每个查询各写一份）也会红。
+func TestProbeBasePredicateSingleSource(t *testing.T) {
+	// SQL 片段按**字符串字面量**查（注释里提到 `failed_at IS NULL` 不算实现，先例：
+	// TestProbeStateSingleWriteSite 的 `probe.*` 字面量门）。
+	lits := repoStringLiterals(t)
+	var b strings.Builder
+	for _, lit := range lits {
+		b.WriteString(stripSQLWhitespace(lit))
+		b.WriteString("\n")
+	}
+	require.Equal(t, 1, strings.Count(b.String(), "FAILED_AT IS NULL"),
+		"`failed_at IS NULL` 在 repository 的 SQL 字面量里必须恰好出现一次（probeBaseAccountPredicate）")
+
+	// 调用点是 Go 代码 ⇒ 用**剥掉注释**的源码计数（注释里点名 helper 不算调用）。
+	// 期望 3 = 定义 1 + DueAndMissing 渲染 1 + CountProbeTargetMatches 渲染 1。
+	src := repoSourceWithoutComments(t)
+	require.Equal(t, 3, strings.Count(src, "probeBaseAccountPredicate("),
+		"基座谓词必须是唯一实现（定义 1 处）+ DueAndMissing/CountProbeTargetMatches 各渲染一次")
+
+	due, err := os.ReadFile(filepath.Join(repoPackageDir(t), "probe_rule_state_repo.go"))
 	require.NoError(t, err)
-	require.Equal(t, domain.ProbeDegradedThreshold(), n,
-		"0007 索引里的字面量 %d 必须等于 domain.ProbeDegradedThreshold()（两处不能分叉）", n)
+	require.Contains(t, string(due), "probeBaseAccountPredicate(\"a\")",
+		"DueAndMissing 必须渲染自 helper")
+	match, err := os.ReadFile(filepath.Join(repoPackageDir(t), "probe_rule_repo.go"))
+	require.NoError(t, err)
+	require.Contains(t, string(match), "probeBaseAccountPredicate(\"a\")",
+		"CountProbeTargetMatches 必须渲染自 helper")
+	// 判死账号不得出现在周期探测的候选集里：DueAndMissing 的驱动表是 accounts，
+	// 基座谓词漏了它就会继续探一个路由已经不会选的账号。
+	require.NotContains(t, string(due), "OUTCOME",
+		"DueAndMissing 不得再读 outcome（0011 已删列）")
+}
+
+// TestProbeLegacyColumnRefsAbsent 是 **A13** 的第二条源码门：repository 的生产代码里
+// 不得再引用被 0011 删掉的三列（`probe_rule_state.outcome` / `.reason` /
+// `probe_rules.group_id`）。
+//
+// 为什么用源码门而不是只靠 PG：契约字段与库列都消失了，但**残留的 SQL 片段**要到
+// 第一次真写才炸（42703），而那条路径可能就是「规则第一次巡检」。列名按 `s.`/`st.`/
+// `r.` 前缀 + 独立标识符两种形态都查，避免 `assertion_status` 之类误伤。
+func TestProbeLegacyColumnRefsAbsent(t *testing.T) {
+	// 按**语句**判（而不是整包文本计数）：`account_conditions` 的 UPSERT 也有
+	// `reason = EXCLUDED.reason`，那是另一张表的**事实**列，必须保留。
+	scoped := 0
+	for _, lit := range repoStringLiterals(t) {
+		collapsed := stripSQLWhitespace(lit)
+		switch {
+		case strings.Contains(collapsed, "PROBE_RULE_STATE"):
+			scoped++
+			for _, col := range []string{"OUTCOME", "REASON"} {
+				require.NotContains(t, collapsed, " "+col,
+					"probe_rule_state 的 %s 列已被 0011 删除：任何引用都是 42703（%s）", col, collapsed)
+			}
+		case strings.Contains(collapsed, "PROBE_RULES"):
+			scoped++
+			require.NotContains(t, collapsed, "GROUP_ID",
+				"probe_rules 的 group_id 列已被 0011 删除（%s）", collapsed)
+		}
+	}
+	require.Greater(t, scoped, 5, "前提：真的扫到了 probe 表的语句（否则本门禁在比对空气）")
+
+	// 契约面同一条纪律：handler/service 不得再搬 outcome/reason 字段。
+	// （A10 的生成物检查在 handler 侧；这里只保证数据层不先把它们捞回来。）
+	require.Zero(t, strings.Count(repoSourceWithoutComments(t), "StateOutcome"),
+		"repository 不得再出现 StateOutcome 类型的符号（outcome 词表已退役）")
 }
 
 // scanPackageSources 拼起某个包目录下全部非测试 Go 源文件（源码门复用）。

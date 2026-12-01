@@ -60,26 +60,30 @@ type AccountConditionsRepo struct {
 //   - labels（`probe.quality=degraded`，§4.3）必须与 items **同源**，否则规则停用
 //     （revision+1）后投影删行、labels 仍读旧格 ⇒ 永久错位（P7-F1）。
 //
-// 投影里的 `outcome`/`consecutive_answer_failures` 两列是 labels 判据的输入（§4.3），
-// **不是**第二条新鲜度判据——新鲜度仍然只有上面三条。
+// 投影里的 `r.degraded_threshold` 与 `s.consecutive_answer_failures` 两列是 labels
+// 判据的输入（spec §4.2），**不是**第二条新鲜度判据——新鲜度仍然只有上面三条。
+//
+// `r.degraded_threshold` 取代了 0008 时代的 `s.outcome`：阈值下沉到规则之后，label
+// 判据必须 join 出**这一行规则的**阈值，否则读面就只能用一个全局默认值。
 const probeConditionsFreshSQL = `SELECT s.account_id, s.rule_id, r.kind, s.availability_status, s.assertion_status,
        s.error_class, s.preview_truncated, s.probed_at, a.identity_revision,
-       s.outcome, s.consecutive_answer_failures
+       r.degraded_threshold, s.consecutive_answer_failures
   FROM public.probe_rule_state s
   JOIN public.probe_rules r ON r.id = s.rule_id AND s.rule_revision = r.revision
   JOIN public.accounts a    ON a.id = s.account_id AND s.identity_revision = a.identity_revision
  WHERE s.account_id = ANY($1::bigint[]) AND s.probed_at IS NOT NULL`
 
-// probeConditionsFreshDegradedSQL 是 §4.3 的 label 判据：在 fresh 片段之上**只**叠加
-// 降智谓词（`outcome='fail' AND 连续答错 >= 阈值`）。
+// probeConditionsFreshDegradedSQL 是 §4.2 的 label 判据：在 fresh 片段之上**只**叠加
+// 降智谓词，且阈值取**该行所属规则**的列：`degraded_threshold > 0 AND
+// consecutive_answer_failures >= degraded_threshold`。
 //
-// 参数序：$1=账号 id 数组（fresh 片段）、$2=ProbeOutcomeFail、$3=降智阈值。
-// 阈值与 outcome 取值都由 Go 传入（域的单一来源），SQL 里不写字面量——写一份字面量
-// 就是第二份阈值定义，读面与 `domain.ProbeDegradedThreshold()` 会从此各走各的
-// （与 A24「阈值锚定」同一条纪律）。
+// 参数序：只有 $1=账号 id 数组（fresh 片段）。outcome 与全局阈值都不再传——前者在
+// 0011 之后连列都不存在，后者随阈值下沉失效。`> 0` 前置项就是 `kind = 'answer'`
+// （0010 的双向 CHECK 让非答规则的阈值恒为 0）：没有它，`0 >= 0` 会让每条非答规则
+// 永久降智。SQL 里不写任何阈值字面量——写一份就是第二份阈值定义。
 const probeConditionsFreshDegradedSQL = `WITH fresh AS (` + probeConditionsFreshSQL + `)
 SELECT EXISTS (SELECT 1 FROM fresh f
-                WHERE f.outcome = $2::text AND f.consecutive_answer_failures >= $3::integer)`
+                WHERE f.degraded_threshold > 0 AND f.consecutive_answer_failures >= f.degraded_threshold)`
 
 // probeConditionsUpsertSQL 是一行状态格扇出两行条件的唯一聚合语句（spec §5.3 逐字）。
 //
@@ -216,7 +220,7 @@ func (r *AccountConditionsRepo) ListAccountConditions(ctx context.Context, accou
 // `labels`（`probe.quality=degraded`，§4.3）的现算判据。
 //
 // 判据 = 条件投影用的**同一** fresh 片段（probeConditionsFreshSQL：probed_at 非空 +
-// 双向 fencing）+ `outcome='fail' AND 连续答错 >= 阈值`。同源是硬要求：items 与
+// 双向 fencing）+ `该行规则的阈值 > 0 AND 连续答错 >= 该阈值`。同源是硬要求：items 与
 // labels 若各用一套判据，规则停用/编辑（revision+1）后投影删行而 labels 仍读旧格，
 // 差异就不是「≤1 interval 的时间窗」而是**无界**的（P7-F1）。
 //
@@ -227,8 +231,6 @@ func (r *AccountConditionsRepo) ListAccountConditions(ctx context.Context, accou
 func (r *AccountConditionsRepo) HasFreshDegradedCondition(ctx context.Context, accountID int64) (bool, error) {
 	rows, err := r.queryRows(ctx, probeConditionsFreshDegradedSQL, []any{
 		[]int64{accountID},
-		domain.ProbeOutcomeFail,
-		domain.ProbeDegradedThreshold(),
 	})
 	if err != nil {
 		return false, err

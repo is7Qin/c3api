@@ -47,10 +47,16 @@ func newConditionFixture(t *testing.T) *conditionFixture {
 func (f *conditionFixture) rule(t *testing.T, name, kind, expectRegex string, budgetMS int) domain.ProbeRule {
 	t.Helper()
 	ctx := domain.WithAccountScope(f.ctx, domain.PlatformAccountScope())
+	// 阈值与 kind 双向等价（0010 的 CHECK）：answer ⇒ 1..100，其它 kind ⇒ 0。
+	threshold := 0
+	if kind == domain.ProbeKindAnswer {
+		threshold = domain.ProbeDefaultDegradedThreshold
+	}
 	rule, err := f.repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
 		Name: name, Model: "m", Prompt: "p", ExpectRegex: expectRegex,
 		Format: domain.FormatOpenAIChat, Kind: kind, LatencyBudgetMS: budgetMS,
-		IntervalS: 60, Enabled: true,
+		DegradedThreshold: threshold,
+		IntervalS:         60, Enabled: true,
 	})
 	require.NoError(t, err)
 	return rule
@@ -289,7 +295,10 @@ func TestConditionsFencing(t *testing.T) {
 		ctx := domain.WithAccountScope(f.ctx, domain.PlatformAccountScope())
 		updated, err := f.repos.ProbeRules.UpdateProbeRule(ctx, rule.ID, domain.ProbeRule{
 			Name: rule.Name, Model: "m", Prompt: "p", ExpectRegex: `^21$`,
-			Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer, IntervalS: 60, Enabled: true,
+			Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
+			// answer 规则必须带合法阈值（0010 的 CHECK 双向等价）。
+			DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+			IntervalS:         60, Enabled: true,
 		})
 		require.NoError(t, err)
 		require.Equal(t, rule.Revision+1, updated.Revision, "前提：revision 推进")

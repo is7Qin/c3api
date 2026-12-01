@@ -6,6 +6,7 @@ package domain
 
 import (
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -56,48 +57,53 @@ func applyObservation(prev ProbeRuleState, o Observation, now time.Time) ProbeRu
 	return state
 }
 
-// TestObservePass：Success=true + preview "21" + 正则 ^\s*21\s*$ ⇒ pass、计数 0。
+// TestObservePass：Success=true + preview "21" + 正则 ^\s*21\s*$ ⇒ assertion=true、计数 0。
+//
+// probe-facts-only 之后 Observation 里**没有** outcome/reason：结论由事实 + 阈值派生
+// （`IsDegraded(threshold)`），这里只断言事实列与计数。
 func TestObservePass(t *testing.T) {
 	res := ProbeResult{Success: true, OutputPreview: " 21\n"}
 	o := Observe(ruleForObserve(`^\s*21\s*$`), res, ProbeRuleState{})
-	require.Equal(t, ProbeOutcomePass, o.Outcome)
-	require.Empty(t, o.Reason, "pass 不得携带 reason")
+	require.Empty(t, o.ErrorClass, "成功路径不得携带 error_class")
 	require.Zero(t, o.ConsecutiveFailures)
 	require.Zero(t, o.ConsecutiveAnswerFailures)
 	require.Equal(t, ProbeConditionStatusTrue, o.AvailabilityStatus)
 	require.Equal(t, ProbeConditionStatusTrue, o.AssertionStatus)
+	require.False(t, o.IsDegraded(ProbeDefaultDegradedThreshold), "assertion=true ⇒ 不降智")
 }
 
-// TestObserveRegexMismatch：preview "22" 对正则 ^21$ ⇒ fail、reason **必须为空**、
-// 两个计数都 +1。reason 若被填成错误码，require.Empty 红。
+// TestObserveRegexMismatch：preview "22" 对正则 ^21$ ⇒ assertion=false、error_class
+// **必须为空**、两个计数都 +1。error_class 若被填成错误码，require.Empty 红。
 func TestObserveRegexMismatch(t *testing.T) {
 	res := ProbeResult{Success: true, OutputPreview: "22"}
 	o := Observe(ruleForObserve(`^21$`), res, ProbeRuleState{})
-	require.Equal(t, ProbeOutcomeFail, o.Outcome)
-	require.Empty(t, o.Reason, "正则不匹配时 reason 必须为空（空 reason 是降智的唯一驱动条件）")
+	require.Empty(t, o.ErrorClass, "正则不匹配时 error_class 必须为空（答错不产生错误文案）")
 	require.Equal(t, 1, o.ConsecutiveFailures)
 	require.Equal(t, 1, o.ConsecutiveAnswerFailures)
 	require.Equal(t, ProbeConditionStatusTrue, o.AvailabilityStatus, "上游是好的，只是答错了")
 	require.Equal(t, ProbeConditionStatusFalse, o.AssertionStatus)
 }
 
-// TestObserveEmptyRegex：expect_regex="" + Success=true ⇒ pass（不匹配也能 pass）。
+// TestObserveEmptyRegex：expect_regex="" + Success=true ⇒ assertion=true（不匹配也能成立）。
 func TestObserveEmptyRegex(t *testing.T) {
 	o := Observe(ruleForObserve(""), ProbeResult{Success: true, OutputPreview: "anything"}, ProbeRuleState{})
-	require.Equal(t, ProbeOutcomePass, o.Outcome)
+	require.Equal(t, ProbeConditionStatusTrue, o.AssertionStatus)
 	require.Zero(t, o.ConsecutiveFailures)
 	require.Zero(t, o.ConsecutiveAnswerFailures)
 }
 
-// TestObserveReasonTruncatedToLimit：超长 reason 截到上限且不切断 UTF-8。
-func TestObserveReasonTruncatedToLimit(t *testing.T) {
+// TestObserveErrorClassTruncatedToLimit：超长错误文案截到上限且不切断 UTF-8。
+//
+// `truncateProbeReason` 保留至今是因为 `error_class` 仍是落库列（probe_rule_state
+// 与 account_conditions.reason 的值域上限 varchar(64) 与它同值）。
+func TestObserveErrorClassTruncatedToLimit(t *testing.T) {
 	long := ""
 	for len(long) < ProbeRuleReasonMaxLen+10 {
 		long += "答"
 	}
 	o := Observe(ruleForObserve(""), ProbeResult{Success: false, Error: long}, ProbeRuleState{})
-	require.LessOrEqual(t, len(o.Reason), ProbeRuleReasonMaxLen)
-	require.True(t, utf8.ValidString(o.Reason), "截断不得切坏 UTF-8 序列: %q", o.Reason)
+	require.LessOrEqual(t, len(o.ErrorClass), ProbeRuleReasonMaxLen)
+	require.True(t, utf8.ValidString(o.ErrorClass), "截断不得切坏 UTF-8 序列: %q", o.ErrorClass)
 }
 
 // TestObserveCoversProbeErrorVocabulary 是 **A8** 的锚点：26 条固定错误分类逐条
@@ -146,14 +152,13 @@ func TestObserveCoversProbeErrorVocabulary(t *testing.T) {
 		require.Equal(t, ProbeConditionStatusFalse, ProbeErrorAvailability(class), "%q 必须落 false", class)
 		o := Observe(ruleForObserve(""), ProbeResult{Success: false, Error: class}, ProbeRuleState{})
 		require.Equal(t, ProbeConditionStatusFalse, o.AvailabilityStatus)
-		require.Equal(t, ProbeOutcomeFail, o.Outcome)
-		require.Equal(t, class, o.Reason, "reason 原样落库（白名单文案），不过滤不归类")
+		require.Equal(t, class, o.ErrorClass, "error_class 原样落库（白名单文案），不过滤不归类")
 	}
 	for _, class := range unknownClasses {
 		require.Equal(t, ProbeConditionStatusUnknown, ProbeErrorAvailability(class), "%q 必须落 unknown", class)
 		o := Observe(ruleForObserve(""), ProbeResult{Success: false, Error: class}, ProbeRuleState{})
 		require.Equal(t, ProbeConditionStatusUnknown, o.AvailabilityStatus)
-		require.Equal(t, ProbeOutcomeFail, o.Outcome, "没测出来也是 fail（断言没成立）")
+		require.Equal(t, ProbeConditionStatusUnknown, o.AssertionStatus, "没测出来 ⇒ 断言不可判定")
 	}
 
 	// 两个集合不得重叠，且并集必须与**真实常量集**精确相等。
@@ -222,30 +227,35 @@ func probeErrorVocabulary(t *testing.T) (names, values []string) {
 	return names, values
 }
 
-// TestObserveDegradedMatchesState 钉住「观测旁注的 degraded 与状态格是同一份判据」。
+// TestObserveDegradedMatchesState 钉住「观测旁注的 degraded 与状态格是同一份判据」，
+// 且**按阈值参数化**（A14 的第二半：阈值不再是全局口径）。
 //
 // 判别力：handler 曾复制过表达式（`fail && answers >= 阈值`），阈值一改就分叉；
 // Observation.IsDegraded 转发 ProbeRuleState.IsDegraded 之后，两者对同一组输入必须
-// 恒等（含 pass + 高计数 = 不降智这条边界）。
+// 恒等。矩阵里的每一格都覆盖判据的两个合取项：
+//   - `threshold > 0`（= `kind='answer'`）：阈值 0 时**永不**降智，哪怕计数很高；
+//   - `answers >= threshold`：差一次不降智、正好等于降智。
 func TestObserveDegradedMatchesState(t *testing.T) {
-	threshold := ProbeDegradedThreshold()
-	for _, tc := range []struct {
-		name    string
-		outcome string
-		answers int
-	}{
-		{"fail 且答错达阈值", ProbeOutcomeFail, threshold},
-		{"fail 但差一次", ProbeOutcomeFail, threshold - 1},
-		{"pass 但答错计数很高", ProbeOutcomePass, threshold + 5},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			obs := Observation{Outcome: tc.outcome, ConsecutiveAnswerFailures: tc.answers}
-			state := ProbeRuleState{Outcome: tc.outcome, ConsecutiveAnswerFailures: tc.answers}
-			require.Equal(t, state.IsDegraded(), obs.IsDegraded())
-			require.False(t, obs.IsDegraded() && tc.outcome == ProbeOutcomePass,
-				"pass 永远是绿格子（派生值不得只看计数）")
-		})
+	answers := []int{0, 1, 2, 3, 4, 5, 100}
+	thresholds := []int{0, 1, 3, 5, ProbeMaxDegradedThreshold}
+	for _, a := range answers {
+		for _, threshold := range thresholds {
+			obs := Observation{ConsecutiveAnswerFailures: a}
+			state := ProbeRuleState{ConsecutiveAnswerFailures: a}
+			want := threshold > 0 && a >= threshold
+			require.Equal(t, want, state.IsDegraded(threshold),
+				"state: answers=%d threshold=%d", a, threshold)
+			require.Equal(t, state.IsDegraded(threshold), obs.IsDegraded(threshold),
+				"旁注与状态格必须是同一条判据: answers=%d threshold=%d", a, threshold)
+		}
 	}
+
+	// 阈值 0（= 非 answer 规则）是本判据最容易写错的一格：`0 >= 0` 恒真，若判据漏了
+	// `threshold > 0` 前置项，每条 reachability/latency 规则都会永久降智。
+	require.False(t, ProbeRuleState{ConsecutiveAnswerFailures: 0}.IsDegraded(0),
+		"非 answer 规则（阈值 0）即使计数为 0 也不得降智")
+	require.False(t, ProbeRuleState{ConsecutiveAnswerFailures: 99}.IsDegraded(0),
+		"阈值 0 一律不降智（阈值 0 = kind<>answer）")
 }
 
 // TestObserveAssertion 是 **A9** 的锚点：assertion_status 的三 kind 分支 + 截断。
@@ -265,7 +275,7 @@ func TestObserveAssertion(t *testing.T) {
 	t.Run("answer: 坏正则按答错处理（false，不是 pass 也不是 unknown）", func(t *testing.T) {
 		o := Observe(ruleForObserve(`^(21$`), ProbeResult{Success: true, OutputPreview: "21"}, ProbeRuleState{})
 		require.Equal(t, ProbeConditionStatusFalse, o.AssertionStatus)
-		require.Empty(t, o.Reason, "配置问题不留 reason（reason=='' 是降智的驱动条件）")
+		require.Empty(t, o.ErrorClass, "配置问题不留错误文案（它只装 ProbeError* 白名单）")
 	})
 
 	t.Run("reachability: 断言等于 availability（成功 true / 凭据坏了 false）", func(t *testing.T) {
@@ -273,11 +283,9 @@ func TestObserveAssertion(t *testing.T) {
 		rule.Kind = ProbeKindReachability
 		ok := Observe(rule, ProbeResult{Success: true, OutputPreview: "hi"}, ProbeRuleState{})
 		require.Equal(t, ProbeConditionStatusTrue, ok.AssertionStatus)
-		require.Equal(t, ProbeOutcomePass, ok.Outcome)
 
 		bad := Observe(rule, ProbeResult{Success: false, Error: ProbeErrorUpstreamAuth}, ProbeRuleState{})
 		require.Equal(t, ProbeConditionStatusFalse, bad.AssertionStatus)
-		require.Equal(t, ProbeOutcomeFail, bad.Outcome)
 
 		// 超时对 reachability 是 unknown（这次没测出来），不是 false。
 		timeout := Observe(rule, ProbeResult{Success: false, Error: ProbeErrorTimedOut}, ProbeRuleState{})
@@ -288,8 +296,8 @@ func TestObserveAssertion(t *testing.T) {
 		rule := ruleForObserve("")
 		rule.Kind = ProbeKindReachability
 		o := Observe(rule, ProbeResult{Success: true, OutputPreview: "x", PreviewTruncated: true}, ProbeRuleState{})
-		require.Equal(t, ProbeConditionStatusTrue, o.AssertionStatus)
-		require.Equal(t, ProbeOutcomePass, o.Outcome, "可达性规则只断言「能当端点用」")
+		require.Equal(t, ProbeConditionStatusTrue, o.AssertionStatus,
+			"可达性规则只断言「能当端点用」（截断不看答案完整度）")
 	})
 
 	t.Run("latency: 卡在预算上算通过、超出算 false", func(t *testing.T) {
@@ -302,7 +310,7 @@ func TestObserveAssertion(t *testing.T) {
 		require.Equal(t, ProbeConditionStatusTrue, exact.AssertionStatus, "预算 <= 比较：正卡在预算上算通过")
 		over := Observe(rule, ProbeResult{Success: true, LatencyMS: 1501}, ProbeRuleState{})
 		require.Equal(t, ProbeConditionStatusFalse, over.AssertionStatus)
-		require.Empty(t, over.Reason, "超预算的 reason 由投影层（§4.3）补 ProbeReasonLatencyBudgetExceeded")
+		require.Empty(t, over.ErrorClass, "超预算不是错误文案（它不是 ProbeError* 白名单）")
 		require.Equal(t, ProbeConditionStatusTrue, over.AvailabilityStatus, "超预算不是「上游坏了」")
 	})
 
@@ -322,31 +330,36 @@ func TestObserveAssertion(t *testing.T) {
 				Success: true, OutputPreview: "21 truncated", PreviewTruncated: true, LatencyMS: 10,
 			}, ProbeRuleState{})
 			require.Equal(t, ProbeConditionStatusUnknown, o.AssertionStatus, "kind=%s", kind)
-			require.Equal(t, ProbeOutcomeFail, o.Outcome)
-			require.Equal(t, ProbeReasonPreviewTruncated, o.Reason)
 			require.Equal(t, ProbeConditionStatusTrue, o.AvailabilityStatus, "截断不影响可用性")
 		}
 	})
 }
 
-// TestDegradedAfterThreeFails：连续 3 次 **reason==""（答错）** 的 fail ⇒
-// IsDegraded()==true；第 2 次后仍 false。
+// TestDegradedAfterThreeFails：连续答错 ⇒ 达到**该规则阈值**那一次起 IsDegraded(阈)=true。
 //
-// 阈值若写成 2 或 4，第二次（或第三次）断言红。
+// 两条阈值同时跑（默认 3 与 5）：阈值若被写成包级常量，第二条子用例必然红——
+// 这正是「阈值下沉到规则」的可验证后果（spec §1 结论 1）。
 func TestDegradedAfterThreeFails(t *testing.T) {
-	rule := ruleForObserve(`^21$`)
-	state := ProbeRuleState{RuleID: rule.ID, AccountID: 7, RuleRevision: rule.Revision}
-	// 模型每次都答 "42"（正则要求 21）⇒ 答错。
-	res := ProbeResult{Success: true, OutputPreview: "42"}
+	for _, threshold := range []int{ProbeDefaultDegradedThreshold, 5} {
+		t.Run(fmt.Sprintf("threshold=%d", threshold), func(t *testing.T) {
+			rule := ruleForObserve(`^21$`)
+			rule.DegradedThreshold = threshold
+			state := ProbeRuleState{RuleID: rule.ID, AccountID: 7, RuleRevision: rule.Revision}
+			// 模型每次都答 "42"（正则要求 21）⇒ 答错。
+			res := ProbeResult{Success: true, OutputPreview: "42"}
 
-	for i := 1; i <= ProbeDegradedThreshold(); i++ {
-		state = applyObservation(state, Observe(rule, res, state), time.Now())
-		require.Equal(t, i, state.ConsecutiveAnswerFailures, "第 %d 次答错后 answer-failures", i)
-		if i < ProbeDegradedThreshold() {
-			require.False(t, state.IsDegraded(), "第 %d 次后还不到降智阈值", i)
-			continue
-		}
-		require.True(t, state.IsDegraded(), "连续答错 %d 次必须标记降智", i)
+			for i := 1; i <= threshold; i++ {
+				state = applyObservation(state, Observe(rule, res, state), time.Now())
+				require.Equal(t, i, state.ConsecutiveAnswerFailures, "第 %d 次答错后 answer-failures", i)
+				if i < threshold {
+					require.False(t, state.IsDegraded(rule.DegradedThreshold),
+						"第 %d 次后还不到阈值 %d", i, threshold)
+					continue
+				}
+				require.True(t, state.IsDegraded(rule.DegradedThreshold),
+					"连续答错 %d 次必须标记降智（阈值 %d）", i, threshold)
+			}
+		})
 	}
 }
 
@@ -360,14 +373,15 @@ func TestDegradedRequiresAnswerFailure(t *testing.T) {
 	state := ProbeRuleState{RuleID: rule.ID, AccountID: 7, RuleRevision: rule.Revision}
 	res := ProbeResult{Success: false, Error: ProbeErrorCodexTokenExpired}
 
-	for i := 1; i <= degradedThreshold; i++ {
+	threshold := ProbeDefaultDegradedThreshold
+	for i := 1; i <= threshold; i++ {
 		state = applyObservation(state, Observe(rule, res, state), time.Now())
 	}
 	require.Equal(t, 3, state.ConsecutiveFailures, "所有 fail 都要推进 total failures")
 	require.Zero(t, state.ConsecutiveAnswerFailures,
 		"凭据过期是永久性、非账号质量的条件：模型质量未知，不得计入 answer-failures")
-	require.False(t, state.IsDegraded(), "凭据过期 3 次**不得**标记降智")
-	require.Equal(t, ProbeErrorCodexTokenExpired, state.Reason, "reason 原样落库供运维判断该重新登录")
+	require.False(t, state.IsDegraded(threshold), "凭据过期 3 次**不得**标记降智")
+	require.Equal(t, ProbeErrorCodexTokenExpired, state.ErrorClass, "错误文案原样落库供运维判断该重新登录")
 	require.Equal(t, ProbeConditionStatusFalse, state.AvailabilityStatus,
 		"凭据过期是确定性账号事实 ⇒ availability=false")
 }
@@ -389,14 +403,15 @@ func TestDegradedMixedSequences(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		state = applyObservation(state, Observe(rule, noAnswer, state), time.Now())
 	}
+	threshold := ProbeDefaultDegradedThreshold
 	require.Equal(t, 7, state.ConsecutiveFailures)
 	require.Equal(t, 2, state.ConsecutiveAnswerFailures, "模型质量停在 2（凭据坏了，没测到）")
-	require.False(t, state.IsDegraded(), "答案是 2 次，还不到阈值")
+	require.False(t, state.IsDegraded(threshold), "答案是 2 次，还不到阈值")
 
 	state = applyObservation(state, Observe(rule, answerWrong, state), time.Now())
 	require.Equal(t, 8, state.ConsecutiveFailures)
 	require.Equal(t, 3, state.ConsecutiveAnswerFailures)
-	require.True(t, state.IsDegraded(), "第 3 次答错必须标记降智")
+	require.True(t, state.IsDegraded(threshold), "第 3 次答错必须标记降智")
 }
 
 // TestPassResetsFailures：3 次 fail 后 pass ⇒ 两个计数归零、IsDegraded()==false。
@@ -405,18 +420,19 @@ func TestDegradedMixedSequences(t *testing.T) {
 func TestPassResetsFailures(t *testing.T) {
 	rule := ruleForObserve(`^21$`)
 	state := ProbeRuleState{RuleID: rule.ID, AccountID: 7, RuleRevision: rule.Revision}
+	threshold := ProbeDefaultDegradedThreshold
 	wrong := ProbeResult{Success: true, OutputPreview: "42"}
-	for i := 0; i < degradedThreshold; i++ {
+	for i := 0; i < threshold; i++ {
 		state = applyObservation(state, Observe(rule, wrong, state), time.Now())
 	}
-	require.True(t, state.IsDegraded())
+	require.True(t, state.IsDegraded(threshold))
 
 	state = applyObservation(state,
 		Observe(rule, ProbeResult{Success: true, OutputPreview: "21"}, state), time.Now())
 	require.Zero(t, state.ConsecutiveFailures, "pass 必须清零 total failures")
 	require.Zero(t, state.ConsecutiveAnswerFailures, "pass 必须清零 answer-failures")
-	require.False(t, state.IsDegraded(), "一次 pass 就把红色格子翻绿")
-	require.Empty(t, state.Reason)
+	require.False(t, state.IsDegraded(threshold), "一次 pass 就把红色格子翻绿")
+	require.Empty(t, state.ErrorClass, "pass 不携带错误文案")
 }
 
 // TestTruncatedNeverDegrades：连续 5 次截断也不得标记降智——这是我们主动丢数据。
@@ -429,7 +445,7 @@ func TestTruncatedNeverDegrades(t *testing.T) {
 	}
 	require.Equal(t, 5, state.ConsecutiveFailures)
 	require.Zero(t, state.ConsecutiveAnswerFailures)
-	require.False(t, state.IsDegraded())
+	require.False(t, state.IsDegraded(ProbeDefaultDegradedThreshold))
 }
 
 // TestObserveCountersNonAnswerKinds：非 answer 的规则**不碰** answer-failures。
@@ -444,7 +460,7 @@ func TestObserveCountersNonAnswerKinds(t *testing.T) {
 		prev := ProbeRuleState{ConsecutiveFailures: 1, ConsecutiveAnswerFailures: 2}
 		res := ProbeResult{Success: false, Error: ProbeErrorUpstreamAuth}
 		o := Observe(rule, res, prev)
-		require.Equal(t, ProbeOutcomeFail, o.Outcome, "kind=%s", kind)
+		require.NotEqual(t, ProbeConditionStatusTrue, o.AssertionStatus, "kind=%s", kind)
 		require.Equal(t, 2, o.ConsecutiveFailures, "所有 fail 都推进 total failures")
 		require.Equal(t, 2, o.ConsecutiveAnswerFailures,
 			"kind=%s 不得推进 answer-failures（degraded 只由 kind=answer 驱动）", kind)
@@ -454,102 +470,160 @@ func TestObserveCountersNonAnswerKinds(t *testing.T) {
 // frozenJudgeRow 是从 BASE（7a151e1）的 domain.Judge 冻结下来的一行期望值。
 //
 // 冻结而不是重新推导：本单把 Judge 换成了 Observe（多出 availability/assertion
-// 两个事实列），语义必须**逐条不变**。把期望值抄死在测试里，换实现的 diff 就
-// 不能顺手把口径也改了——这是 A10/A11 的「镜像 == 冻结的 Judge 表」的原材料。
+// 两个事实列），语义必须逐条不变。probe-facts-only 之后行形状改为
+// **`(success, truncated, regex, kind) → (availability, assertion, counters)`**：
+// 结论（outcome/reason）已经不是这一层的产物，降智由测试按阈值参数化地现算。
 type frozenJudgeRow struct {
 	name         string
 	expectRegex  string
 	result       ProbeResult
+	kind         string
+	budgetMS     int
 	prevFailures int
 	prevAnswers  int
-	wantOutcome  string
-	wantReason   string
-	wantFailures int
-	wantAnswers  int
+	// 冻结的事实列与计数（BASE 的 Judge 表逐条等价）。
+	wantAvailability string
+	wantAssertion    string
+	wantFailures     int
+	wantAnswers      int
 }
 
-// frozenJudgeTable 覆盖 BASE Judge 的全部六条路径（spec 评审 r7 的 P1–P6）。
-// 全部按 kind=answer 口径（BASE 没有 kind 维度，见评审 O-3）。
+// frozenJudgeTable 覆盖 BASE Judge 的全部六条路径（spec 评审 r7 的 P1–P6）加三条
+// 非 answer 口径（kind 是本表新增的一维：BASE 没有 kind，见评审 O-3）。
 func frozenJudgeTable() []frozenJudgeRow {
 	return []frozenJudgeRow{
 		{
-			name:        "P1 pass",
-			expectRegex: `^21$`,
-			result:      ProbeResult{Success: true, OutputPreview: "21"},
-			wantOutcome: ProbeOutcomePass,
+			name:             "P1 pass",
+			expectRegex:      `^21$`,
+			result:           ProbeResult{Success: true, OutputPreview: "21"},
+			kind:             ProbeKindAnswer,
+			wantAvailability: ProbeConditionStatusTrue,
+			wantAssertion:    ProbeConditionStatusTrue,
 		},
 		{
-			name:        "P2 正则不匹配（答错：reason 空、两计数 +1）",
+			name:        "P2 正则不匹配（答错：error_class 空、两计数 +1）",
 			expectRegex: `^21$`,
 			result:      ProbeResult{Success: true, OutputPreview: "42"},
-			wantOutcome: ProbeOutcomeFail,
+			kind:        ProbeKindAnswer,
 			// 从 1/1 起，验证 +1 而不是归零
 			prevFailures: 1, prevAnswers: 1,
-			wantFailures: 2, wantAnswers: 2,
+			wantAvailability: ProbeConditionStatusTrue,
+			wantAssertion:    ProbeConditionStatusFalse,
+			wantFailures:     2, wantAnswers: 2,
 		},
 		{
 			name:        "P3 无正则 success",
 			expectRegex: "",
 			result:      ProbeResult{Success: true, OutputPreview: "anything"},
-			wantOutcome: ProbeOutcomePass,
+			kind:        ProbeKindAnswer,
 			// BASE 的 Judge 在这条路径上直接返回零值 verdict ⇒ pass 清零计数。
 			prevFailures: 4, prevAnswers: 3,
-			wantFailures: 0, wantAnswers: 0,
+			wantAvailability: ProbeConditionStatusTrue,
+			wantAssertion:    ProbeConditionStatusTrue,
+			wantFailures:     0, wantAnswers: 0,
 		},
 		{
-			name:         "P4 probe 未成功（reason=错误文案，仅 total+1）",
+			name:         "P4 probe 未成功（error_class=错误文案，仅 total+1）",
 			expectRegex:  `^21$`,
 			result:       ProbeResult{Success: false, Error: ProbeErrorUpstreamRateLimit},
-			wantOutcome:  ProbeOutcomeFail,
-			wantReason:   ProbeErrorUpstreamRateLimit,
+			kind:         ProbeKindAnswer,
 			prevFailures: 2, prevAnswers: 1,
-			wantFailures: 3, wantAnswers: 1,
+			wantAvailability: ProbeConditionStatusUnknown,
+			wantAssertion:    ProbeConditionStatusUnknown,
+			wantFailures:     3, wantAnswers: 1,
 		},
 		{
-			name:         "P5 截断（reason=截断文案，仅 total+1）",
+			name:         "P5 截断（断言不可判定，仅 total+1）",
 			expectRegex:  `^21$`,
 			result:       ProbeResult{Success: true, OutputPreview: "21", PreviewTruncated: true},
-			wantOutcome:  ProbeOutcomeFail,
-			wantReason:   ProbeReasonPreviewTruncated,
+			kind:         ProbeKindAnswer,
 			prevFailures: 0, prevAnswers: 2,
-			wantFailures: 1, wantAnswers: 2,
+			wantAvailability: ProbeConditionStatusTrue,
+			wantAssertion:    ProbeConditionStatusUnknown,
+			wantFailures:     1, wantAnswers: 2,
 		},
 		{
-			name:         "P6 坏正则（按答错：reason 空、两计数 +1）",
+			name:         "P6 坏正则（按答错：error_class 空、两计数 +1）",
 			expectRegex:  `^(21$`,
 			result:       ProbeResult{Success: true, OutputPreview: "21"},
-			wantOutcome:  ProbeOutcomeFail,
+			kind:         ProbeKindAnswer,
 			prevFailures: 1, prevAnswers: 0,
-			wantFailures: 2, wantAnswers: 1,
+			wantAvailability: ProbeConditionStatusTrue,
+			wantAssertion:    ProbeConditionStatusFalse,
+			wantFailures:     2, wantAnswers: 1,
+		},
+		{
+			name:             "P7 reachability 成功（断言 = availability）",
+			expectRegex:      "",
+			result:           ProbeResult{Success: true, OutputPreview: "hi"},
+			kind:             ProbeKindReachability,
+			wantAvailability: ProbeConditionStatusTrue,
+			wantAssertion:    ProbeConditionStatusTrue,
+		},
+		{
+			name:         "P8 reachability 凭据被拒（断言 = false，但**不**推进 answer-failures）",
+			expectRegex:  "",
+			result:       ProbeResult{Success: false, Error: ProbeErrorUpstreamAuth},
+			kind:         ProbeKindReachability,
+			prevFailures: 0, prevAnswers: 0,
+			wantAvailability: ProbeConditionStatusFalse,
+			wantAssertion:    ProbeConditionStatusFalse,
+			wantFailures:     1, wantAnswers: 0,
+		},
+		{
+			name:         "P9 latency 超预算（断言 false、answer-failures 不动）",
+			expectRegex:  "",
+			result:       ProbeResult{Success: true, LatencyMS: 2500},
+			kind:         ProbeKindLatency,
+			budgetMS:     1500,
+			prevFailures: 3, prevAnswers: 4,
+			wantAvailability: ProbeConditionStatusTrue,
+			wantAssertion:    ProbeConditionStatusFalse,
+			wantFailures:     4, wantAnswers: 4,
 		},
 	}
 }
 
-// TestObserveMirrorsFrozenJudgeTable 是 **A10（domain 半）** 的锚点：Observe 在
-// kind=answer 口径下必须与 BASE 的 Judge 逐行等价。
+// TestObserveMirrorsFrozenJudgeTable 是 **A14** 的锚点：Observe 必须与 BASE 的 Judge
+// 在 `(success, truncated, regex, kind)` 全维上逐行等价（事实列与计数），并且
+// **降智断言按阈值参数化**——同一行在不同阈值下得出不同结论，是「阈值下沉到规则」
+// 在判定层的可验证后果。
 func TestObserveMirrorsFrozenJudgeTable(t *testing.T) {
+	thresholds := []int{0, 1, ProbeDefaultDegradedThreshold, 5, ProbeMaxDegradedThreshold}
 	for _, tc := range frozenJudgeTable() {
 		t.Run(tc.name, func(t *testing.T) {
+			rule := ruleForObserve(tc.expectRegex)
+			rule.Kind = tc.kind
+			rule.LatencyBudgetMS = tc.budgetMS
 			prev := ProbeRuleState{
 				ConsecutiveFailures:       tc.prevFailures,
 				ConsecutiveAnswerFailures: tc.prevAnswers,
 			}
-			o := Observe(ruleForObserve(tc.expectRegex), tc.result, prev)
-			require.Equal(t, tc.wantOutcome, o.Outcome)
-			require.Equal(t, tc.wantReason, o.Reason)
+			o := Observe(rule, tc.result, prev)
+			require.Equal(t, tc.wantAvailability, o.AvailabilityStatus)
+			require.Equal(t, tc.wantAssertion, o.AssertionStatus)
 			require.Equal(t, tc.wantFailures, o.ConsecutiveFailures)
 			require.Equal(t, tc.wantAnswers, o.ConsecutiveAnswerFailures)
-			// 镜像必须与事实列自洽（§4.3 的两条公式）。
-			require.Equal(t, boolToCondition(o.AssertionStatus == ProbeConditionStatusTrue), o.Outcome == ProbeOutcomePass)
-			if o.ErrorClass != "" {
-				require.Equal(t, o.ErrorClass, o.Reason, "错误文案优先")
+
+			// error_class 与事实列自洽：只有 probe 失败才带固定文案。
+			if !tc.result.Success {
+				require.Equal(t, tc.result.Error, o.ErrorClass, "错误文案原样进 error_class")
+			} else {
+				require.Empty(t, o.ErrorClass, "成功路径不得携带 error_class")
+			}
+
+			// 降智按阈值参数化：`threshold > 0`（= kind=answer）且计数达阈。
+			for _, threshold := range thresholds {
+				want := threshold > 0 && tc.wantAnswers >= threshold
+				require.Equal(t, want, o.IsDegraded(threshold),
+					"kind=%s answers=%d threshold=%d", tc.kind, tc.wantAnswers, threshold)
+				require.Equal(t, want, ProbeRuleState{
+					ConsecutiveAnswerFailures: tc.wantAnswers,
+				}.IsDegraded(threshold), "旁注与状态格必须同源")
 			}
 		})
 	}
 }
-
-// boolToCondition 把「断言成立」压成 bool，供镜像自洽断言使用。
-func boolToCondition(ok bool) bool { return ok }
 
 // TestJudgeSymbolsRemoved 钉住「唯一判定实现」真的是唯一的：domain 里不得再有
 // Judge / ProbeVerdict 两个符号（spec §5.2 明确删除）。留下它们等于留一条与
@@ -699,19 +773,17 @@ func TestProbeTargetsBounds(t *testing.T) {
 	require.Equal(t, 500, ProbeTargetsMaxTotal)
 }
 
-// TestOutcomeVocabularyIsTwoValues：outcome 词表只有两值。
+// TestThresholdVocabulary：降智阈值的两个常量必须与迁移 0010 的双向 CHECK 同值。
 //
-// 这条不是同义反复：spec 的初稿有 pass/fail/no_output/probe_error 四态，被两次
-// 评审逐个砍掉。本断言把「只剩两值」变成机械判据——任何人加第三个值都必须先
-// 改这里，而改这里会强制他面对 §2.2 的论证。
-func TestOutcomeVocabularyIsTwoValues(t *testing.T) {
-	require.Equal(t, "pass", ProbeOutcomePass)
-	require.Equal(t, "fail", ProbeOutcomeFail)
-	// 反证：初稿的三个死格**不得**再出现在词表里。
-	for _, dead := range []string{"no_output", "probe_error", "inconclusive"} {
-		require.NotEqual(t, dead, ProbeOutcomePass)
-		require.NotEqual(t, dead, ProbeOutcomeFail)
-	}
+// probe-facts-only 之后**没有** outcome 词表（0011 删了 outcome 列与契约字段），
+// 但阈值区间仍是硬契约：`1..ProbeMaxDegradedThreshold` 于 answer、
+// `0` 于非 answer。这条把数字钉在 domain，repository 侧另有
+// `TestProbeThresholdDefaults` 锚定迁移的列 DEFAULT 与 `ProbeDefaultDegradedThreshold`
+// 相等（两处不重复断言同一件事，但都必须存在）。
+func TestThresholdVocabulary(t *testing.T) {
+	require.Equal(t, 3, ProbeDefaultDegradedThreshold, "缺省阈值（与 0010 的列 DEFAULT 同值）")
+	require.Equal(t, 100, ProbeMaxDegradedThreshold, "上界（与 0010 的 CHECK 同值）")
+	require.Less(t, ProbeDefaultDegradedThreshold, ProbeMaxDegradedThreshold, "缺省必须在区间内")
 }
 
 // TestConditionVocabulary：条件 type/status 词表是 DB CHECK 的同源副本
@@ -735,14 +807,17 @@ func TestConditionVocabulary(t *testing.T) {
 	require.LessOrEqual(t, len(ProbeReasonPreviewTruncated), ProbeRuleReasonMaxLen)
 }
 
-// TestIsDegradedRequiresFailOutcome：即使 answer 计数很高，outcome=pass 时
-// IsDegraded() 必须为 false（派生值不得只看计数）。
+// TestIsDegradedNonAnswerNeverDegrades：非 answer 规则（阈值 0）的格子**永不**降智。
 //
-// 这个状态在正常推进下不可达（pass 会清零计数），但行可能来自 fenced 前的旧写
-// 或人工修库；判据必须自洽而不是「靠上游保证」。
-func TestIsDegradedRequiresFailOutcome(t *testing.T) {
-	s := ProbeRuleState{Outcome: ProbeOutcomePass, ConsecutiveAnswerFailures: 99, ConsecutiveFailures: 99}
-	require.False(t, s.IsDegraded(), "pass 永远是绿格子")
+// `consecutive_answer_failures >= 0` 恒真，所以判据必须带 `threshold > 0` 前置项
+// （0010 的 CHECK 让阈值 0 ⟺ kind<>answer）。人工修库或 fenced 前的旧写都可能让一行
+// 出现「阈值 0 + 计数很高」的形态：判据必须自洽，而不是靠上游保证。
+func TestIsDegradedNonAnswerNeverDegrades(t *testing.T) {
+	s := ProbeRuleState{ConsecutiveAnswerFailures: 99, ConsecutiveFailures: 99}
+	require.False(t, s.IsDegraded(0), "阈值 0（非 answer）永远是绿格子")
+	require.True(t, s.IsDegraded(1), "同一行在阈值 1 的规则下就是降智")
+	// 阈值来自**行所属规则**：同一个计数在两行上可以有不同的结论（spec §1 结论 1）。
+	require.False(t, s.IsDegraded(100), "计数 99 < 阈值 100 ⇒ 不降智")
 }
 
 // TestProbeRegexValid 钉住正则校验的唯一入口：空串合法，坏正则非法，RE2 合法。

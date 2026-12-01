@@ -53,10 +53,11 @@ type ProbeRuleRow struct {
 
 // probeRuleColumns 是 SELECT 的列序（与 scanProbeRuleRow 逐列对应）。
 //
-// group_id **不在列里**：0008 之后代码停止读写它（既有值已回填进 targets.groups，
-// 物理列由 expand-only 保留到后续 *_contract 迁移）。把它读出来只会造出第二份真相。
+// group_id **不在列里**：0008 之后代码停止读写它，0011 的 contract 已经把物理列删掉。
+// degraded_threshold 在列里：它是规则级输入（降智判定的唯一旋钮）。
 const probeRuleColumns = `id, owner_uid, name, targets, model, prompt, expect_regex,
-	format, kind, latency_budget_ms, interval_s, enabled, revision, created_at, updated_at`
+	format, kind, latency_budget_ms, degraded_threshold, interval_s, enabled, revision,
+	created_at, updated_at`
 
 // probeRuleOwnerScope 报告作用域里「该规则属于谁」。创建路径**不信任请求体**：
 // scope.Set 恒落 scope.OwnerUID；!scope.Set（管理面）恒落 0（平台规则）。
@@ -149,14 +150,16 @@ func (r *ProbeRuleRepo) CreateProbeRule(ctx context.Context, in domain.ProbeRule
 		return domain.ProbeRule{}, err
 	}
 	format, kind := probeRuleSemanticsOrDefault(in)
+	// degraded_threshold 必须**显式**绑定：0010 的列 DEFAULT 是 3（答规则口径），而
+	// `kind<>'answer'` 的行必须写 0——依赖列默认会让每条非答规则的插入撞 23514。
 	const query = `INSERT INTO public.probe_rules
 	(owner_uid, name, targets, model, prompt, expect_regex, format, kind, latency_budget_ms,
-	 interval_s, enabled, revision)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1)
+	 degraded_threshold, interval_s, enabled, revision)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1)
 	RETURNING ` + probeRuleColumns
 	rows, err := r.queryProbeRuleRows(ctx, query, []any{
 		owner, in.Name, string(targets), in.Model, in.Prompt, in.ExpectRegex,
-		string(format), kind, in.LatencyBudgetMS,
+		string(format), kind, in.LatencyBudgetMS, in.DegradedThreshold,
 		in.IntervalS, in.Enabled,
 	})
 	if err != nil {
@@ -190,15 +193,16 @@ func (r *ProbeRuleRepo) UpdateProbeRule(ctx context.Context, id int64, in domain
 	format, kind := probeRuleSemanticsOrDefault(in)
 	query := `UPDATE public.probe_rules SET
 	name = $2, targets = $3, model = $4, prompt = $5, expect_regex = $6,
-	format = $7, kind = $8, latency_budget_ms = $9,
-	interval_s = $10, enabled = $11, revision = revision + 1, updated_at = now()
+	format = $7, kind = $8, latency_budget_ms = $9, degraded_threshold = $10,
+	interval_s = $11, enabled = $12, revision = revision + 1, updated_at = now()
 	WHERE id = $1`
 	args := []any{
 		id, in.Name, string(targets), in.Model, in.Prompt, in.ExpectRegex,
-		string(format), kind, in.LatencyBudgetMS, in.IntervalS, in.Enabled,
+		string(format), kind, in.LatencyBudgetMS, in.DegradedThreshold,
+		in.IntervalS, in.Enabled,
 	}
 	if scope.Set {
-		query += ` AND owner_uid = $12`
+		query += ` AND owner_uid = $13`
 		args = append(args, scope.OwnerUID)
 	}
 	query += ` RETURNING ` + probeRuleColumns
@@ -397,6 +401,27 @@ func canonicalIDsOf(ids []int64) []int64 {
 	return domain.CanonicalTargets(domain.ProbeTargets{Accounts: ids}).Accounts
 }
 
+// probeBaseAccountPredicate 是**服务域基座谓词**的唯一实现（spec probe-facts-only §5.1）。
+//
+// 定义：`enabled AND deleted_at IS NULL AND failed_at IS NULL`——即「这个账号现在真的
+// 能被网关拿去用」。三个合取项各有来源：
+//   - enabled / deleted_at：既有服务域（0001 的 accounts）；
+//   - failed_at：运行时判死（0005 的 failure_epoch 家族）。判死账号**不再进入周期探测**：
+//     继续探它既是无效工作（路由已经不会选它），也会让「恢复」这件事看起来像探测的
+//     职责。/recover 清掉 failed_at 后它自动重新进入目标集。
+//
+// **唯一实现**：DueAndMissing（本 tick 探谁）与 CountProbeTargetMatches（unmatched
+// 摘要）都从这里渲染。两份基座谓词的后果与两份选择器谓词同款——读面说「这条规则覆盖
+// 账号 A」而 worker 只探 B，两边都不报错。源码门 `TestProbeBasePredicateSingleSource`
+// 断言 `failed_at IS NULL` 在 repository 生产代码里只出现一次（就是这里）。
+//
+// alias 是账号表的别名（两处调用都是 `a`）。返回串**自带前导 AND**，可直接拼进
+// WHERE。判死是「服务域」而非「选择器」的一部分：它不受 targets 三维影响，也不出现在
+// unmatched 的 per-ref 命中数语义之外。
+func probeBaseAccountPredicate(alias string) string {
+	return " AND " + alias + ".enabled AND " + alias + ".deleted_at IS NULL AND " + alias + ".failed_at IS NULL"
+}
+
 // probeTargetMatchSQL 是 CountProbeTargetMatches 的语句骨架。
 //
 // 形状（spec §5.1）：`unnest(dim,id)` → LEFT JOIN 目标账号集 → `GROUP BY dim, id`。
@@ -406,8 +431,12 @@ func canonicalIDsOf(ids []int64) []int64 {
 // probeTargetPredicate（唯一实现），只是把「数组参数」换成行内 ARRAY[r.id] 表达式，
 // 因此每行 ref 都拿它自己的 id 去判命中，而不是把三组合取在一起。
 //
-// 基座谓词（a.enabled AND a.deleted_at IS NULL）与 DueAndMissing 同源同形；
-// %s 是供应商面 owner 谓词（管理面为空串）。
+// 基座谓词由 probeBaseAccountPredicate(「a」) 渲染（与 DueAndMissing **同源**，
+// 含 `failed_at IS NULL`）：判死账号不计入 resolved_accounts，显式选中它时落在
+// unmatched（spec §5.1）。
+//
+// 占位符：%s=dim 数组、%s=id 数组、%s=基座谓词（含前导 AND）、%s=owner 谓词
+// （管理面为空串）、随后三对 (dim 值, 该维谓词)。
 const probeTargetMatchSQL = `WITH refs AS (
   SELECT * FROM unnest(%s::text[], %s::bigint[]) AS t(dim, id)
 )
@@ -416,8 +445,7 @@ SELECT r.dim, r.id, count(x.account_id) AS matches
   LEFT JOIN LATERAL (
         SELECT a.id AS account_id
           FROM public.accounts a
-         WHERE a.enabled
-           AND a.deleted_at IS NULL%s
+         WHERE true%s%s
            AND ((r.dim = %s%s)
              OR (r.dim = %s%s)
              OR (r.dim = %s%s))
@@ -518,7 +546,7 @@ func probeTargetMatchQuery(
 	templatesDimArg := bindStr(domain.ProbeTargetDimTemplates)
 	accountsDimArg := bindStr(domain.ProbeTargetDimAccounts)
 
-	query = fmt.Sprintf(probeTargetMatchSQL, dimArg, idArg, ownerPred,
+	query = fmt.Sprintf(probeTargetMatchSQL, dimArg, idArg, probeBaseAccountPredicate("a"), ownerPred,
 		groupsDimArg, groupsPred, templatesDimArg, templatesPred, accountsDimArg, accountsPred)
 	return query, args, len(ids)
 }
@@ -552,7 +580,8 @@ func scanProbeRuleRow(rows rowScanner) (ProbeRuleRow, error) {
 	err := rows.Scan(
 		&row.Rule.ID, &row.Rule.OwnerUID, &row.Rule.Name, &rawTargets, &row.Rule.Model,
 		&row.Rule.Prompt, &row.Rule.ExpectRegex, &row.Rule.Format, &row.Rule.Kind,
-		&row.Rule.LatencyBudgetMS, &row.Rule.IntervalS, &row.Rule.Enabled,
+		&row.Rule.LatencyBudgetMS, &row.Rule.DegradedThreshold,
+		&row.Rule.IntervalS, &row.Rule.Enabled,
 		&row.Rule.Revision, &row.Rule.CreatedAt, &row.Rule.UpdatedAt,
 	)
 	if err != nil {

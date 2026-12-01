@@ -118,18 +118,6 @@ const (
 	ProbeRuleKindReachability ProbeRuleKind = "reachability"
 )
 
-// Defines values for ProbeRuleStateOutcome.
-const (
-	ProbeRuleStateOutcomeFail ProbeRuleStateOutcome = "fail"
-	ProbeRuleStateOutcomePass ProbeRuleStateOutcome = "pass"
-)
-
-// Defines values for ProbeRuleVerdictOutcome.
-const (
-	ProbeRuleVerdictOutcomeFail ProbeRuleVerdictOutcome = "fail"
-	ProbeRuleVerdictOutcomePass ProbeRuleVerdictOutcome = "pass"
-)
-
 // Defines values for ProxyScheme.
 const (
 	ProxySchemeHttp    ProxyScheme = "http"
@@ -204,12 +192,6 @@ const (
 const (
 	GetSupplierGroupsParamsOrderAsc  GetSupplierGroupsParamsOrder = "asc"
 	GetSupplierGroupsParamsOrderDesc GetSupplierGroupsParamsOrder = "desc"
-)
-
-// Defines values for GetSupplierProbeRuleStatesParamsOutcome.
-const (
-	Fail GetSupplierProbeRuleStatesParamsOutcome = "fail"
-	Pass GetSupplierProbeRuleStatesParamsOutcome = "pass"
 )
 
 // Defines values for GetSupplierTemplatesParamsOrder.
@@ -861,7 +843,10 @@ type ProbeConditionStatus string
 // ProbeRule defines model for ProbeRule.
 type ProbeRule struct {
 	CreatedAt time.Time `json:"created_at"`
-	Enabled   bool      `json:"enabled"`
+
+	// DegradedThreshold **降智阈值**（连续答错几次算降智）：`kind=answer` 时 1..100，缺省 3；其它 kind 必须为 0 （0010 的双向 CHECK）。它是 `degraded` 派生的唯一旋钮——阈值下沉到规则之后， 同一账号在两条 answer 规则下可以得到两个不同的降智结论。
+	DegradedThreshold int  `json:"degraded_threshold"`
+	Enabled           bool `json:"enabled"`
 
 	// ExpectRegex 空串 = 只要求 probe 成功；非空 = RE2 匹配 output_preview。kind != answer 时必须为空
 	ExpectRegex string `json:"expect_regex"`
@@ -906,6 +891,9 @@ type ProbeRuleFormat string
 
 // ProbeRuleInput 建/改规则的请求体。**不含 owner_uid / revision / 时间戳**
 type ProbeRuleInput struct {
+	// DegradedThreshold 降智阈值。`kind=answer` 时缺省 3、必须在 1..100；其它 kind 缺省 0 且必须为 0。 越界/错配 ⇒ 400（DB 的 CHECK 只是兜底）。
+	DegradedThreshold *int `json:"degraded_threshold,omitempty"`
+
 	// Enabled 缺省 true
 	Enabled *bool `json:"enabled,omitempty"`
 
@@ -956,7 +944,7 @@ type ProbeRuleRunResult struct {
 	Verdict *ProbeRuleVerdict  `json:"verdict"`
 }
 
-// ProbeRuleState 一个「账号 × 规则」状态格。**只存最新结论**，不存历史。 它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。 前半是**兼容镜像**（outcome/reason/计数，取值规则与 0007 逐条等价）， 后半是 0008 新增的**观测事实列**（availability/assertion/latency/status_code/ error_class/preview_truncated/probed_at）——条件投影的唯一输入。
+// ProbeRuleState 一个「账号 × 规则」状态格。**只存最新观测事实**，不存历史、也不存结论。 它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。 两个计数 + 七个事实列（availability/assertion/latency/status_code/error_class/ preview_truncated/probed_at）是条件投影与 `degraded` 派生的唯一输入； 0011_probe_legacy_contract 之后**没有** `outcome`/`reason` 镜像列。
 type ProbeRuleState struct {
 	AccountId int64 `json:"account_id"`
 
@@ -969,13 +957,13 @@ type ProbeRuleState struct {
 	// AvailabilityStatus 上游是否可当此账号的可用端点。`false` 只装「确定性、重试也不会变的账号/端点 事实」（凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/我方 origin 拦截/凭据 过期）；超时/限流/取消/过大/预览类一律 `unknown`（本次没测出来）。
 	AvailabilityStatus ProbeConditionStatus `json:"availability_status"`
 
-	// ConsecutiveAnswerFailures 只统计「模型答了但答错」的连续次数（reason 为空串的 fail），且**只由 kind=answer 的规则推进**。凭据过期、限流、超时等**不计入**——那些情况下 模型质量未知，标降智是报告一个没测过的结论。
+	// ConsecutiveAnswerFailures 只统计「模型答了但答错」的连续次数（assertion_status=false 的失败），且 **只由 kind=answer 的规则推进**。凭据过期、限流、超时等**不计入**——那些 情况下模型质量未知，标降智是报告一个没测过的结论。
 	ConsecutiveAnswerFailures int `json:"consecutive_answer_failures"`
 
 	// ConsecutiveFailures **所有** fail 的连续次数（含凭据/限流等未拿到答案的情形）
 	ConsecutiveFailures int `json:"consecutive_failures"`
 
-	// Degraded **派生字段**：outcome==fail 且 consecutive_answer_failures >= domain.ProbeDegradedThreshold()。不参与路由/调度，不摘账号
+	// Degraded **服务端派生值，从不落库**：`该行所属规则的 degraded_threshold > 0` （= `kind=answer`）且 `consecutive_answer_failures >= 该阈值`。 阈值随规则配置，同一账号在两条 answer 规则下可以有不同结论。 不参与路由/调度，不摘账号。
 	Degraded bool `json:"degraded"`
 
 	// ErrorClass 固定错误文案（domain.ProbeError* 白名单）；成功路径恒空串。**不新增**自由文本
@@ -989,18 +977,12 @@ type ProbeRuleState struct {
 	NextDueAt  time.Time `json:"next_due_at"`
 	ObservedAt time.Time `json:"observed_at"`
 
-	// Outcome **兼容镜像**：由事实列派生（assertion_status='true' ⇒ pass；否则 fail）。既有读面/筛选语义不变
-	Outcome ProbeRuleStateOutcome `json:"outcome"`
-
 	// PreviewTruncated output_preview 是否被 64 KiB 上限截断（断言因此降级为 unknown）。与 body 上限位不是同一个位
 	PreviewTruncated bool `json:"preview_truncated"`
 
 	// ProbedAt **真观测**时刻（null = 从未真探过；0008 之前的遗留行恒 null）。 它与 `observed_at` 是两个位：`observed_at` 会被「跳过」路径（抢不到 预算/单飞）推进，`probed_at` 只在真的探过并写成状态行时才变。**新鲜度 判定只认这个字段**。
 	ProbedAt *time.Time `json:"probed_at"`
-
-	// Reason **兼容镜像**：由事实列与计数派生（写入期镜像）。空串 = probe 成功但断言不成立 （kind=answer 的「答错」，**唯一驱动降智的情形**）；否则是 domain.ProbeError* 固定文案（probe timed out / upstream rate limited / upstream response missing usable output / codex access token expired …）或 'preview truncated'。 **不筛选、不归类、原样返回**——由运维判断这是账号问题还是我们的问题。
-	Reason *string `json:"reason,omitempty"`
-	RuleId int64   `json:"rule_id"`
+	RuleId   int64      `json:"rule_id"`
 
 	// RuleName 规则名（展示冗余，来自 JOIN；不参与判定）
 	RuleName     string `json:"rule_name"`
@@ -1010,26 +992,37 @@ type ProbeRuleState struct {
 	StatusCode int `json:"status_code"`
 }
 
-// ProbeRuleStateOutcome **兼容镜像**：由事实列派生（assertion_status='true' ⇒ pass；否则 fail）。既有读面/筛选语义不变
-type ProbeRuleStateOutcome string
-
 // ProbeRuleStateListResponse defines model for ProbeRuleStateListResponse.
 type ProbeRuleStateListResponse struct {
 	Items []ProbeRuleState `json:"items"`
 	Total int64            `json:"total"`
 }
 
-// ProbeRuleVerdict 判定旁注（**不落库**：规则测试不推进状态机）
+// ProbeRuleVerdict 判定旁注（**不落库**：规则测试不推进状态机）。它只含**观测事实** + 服务端派生的 `degraded`——没有 outcome/reason：结论在读取时由事实与该规则的阈值派生。
 type ProbeRuleVerdict struct {
-	ConsecutiveAnswerFailures int                     `json:"consecutive_answer_failures"`
-	ConsecutiveFailures       int                     `json:"consecutive_failures"`
-	Degraded                  bool                    `json:"degraded"`
-	Outcome                   ProbeRuleVerdictOutcome `json:"outcome"`
-	Reason                    *string                 `json:"reason,omitempty"`
-}
+	// AssertionStatus 该规则的断言是否成立（kind 决定断言形态）
+	AssertionStatus ProbeConditionStatus `json:"assertion_status"`
 
-// ProbeRuleVerdictOutcome defines model for ProbeRuleVerdict.Outcome.
-type ProbeRuleVerdictOutcome string
+	// AvailabilityStatus 上游是否可当此账号的可用端点（同 ProbeRuleState.availability_status 的口径）
+	AvailabilityStatus        ProbeConditionStatus `json:"availability_status"`
+	ConsecutiveAnswerFailures int                  `json:"consecutive_answer_failures"`
+	ConsecutiveFailures       int                  `json:"consecutive_failures"`
+
+	// Degraded **派生值**（不落库）：`规则 degraded_threshold > 0`（= `kind=answer`）且 `consecutive_answer_failures >= 该阈值`。阈值来自规则本身，本端点不提供全局默认值。
+	Degraded bool `json:"degraded"`
+
+	// ErrorClass 固定错误文案（domain.ProbeError* 白名单）；成功路径恒空串
+	ErrorClass string `json:"error_class"`
+
+	// LatencyMs 本次探测实测时延（毫秒）
+	LatencyMs int64 `json:"latency_ms"`
+
+	// PreviewTruncated output_preview 是否被 64 KiB 上限截断（断言因此降级为 unknown）
+	PreviewTruncated bool `json:"preview_truncated"`
+
+	// StatusCode 上游 HTTP 状态码（0 = 没拿到响应）
+	StatusCode int `json:"status_code"`
+}
 
 // ProbeTargetSummary **只读派生摘要**（列表/单条读面）。数据库故障 ⇒ 整页报错，**不返回空摘要** （空摘要会说「全都命中」，那是谎报）。`groups`/`templates`/`accounts` 是各维度 **命中 ≥1 个账号**的引用 id（升序），`unmatched` 是同维度**命中 0 个**的引用 id （升序）。`unmatched` 只表示「在你作用域内匹配 0 个账号」，**不区分**不存在 / 他人的 / 已软删（§6 不泄露存在性）。库内 `targets` 无法解析时整个摘要留空 （见 `targets_corrupt`）。
 type ProbeTargetSummary struct {
@@ -1456,16 +1449,12 @@ type GetSupplierGroupsParamsOrder string
 
 // GetSupplierProbeRuleStatesParams defines parameters for GetSupplierProbeRuleStates.
 type GetSupplierProbeRuleStatesParams struct {
-	RuleId    *int64                                   `form:"rule_id,omitempty" json:"rule_id,omitempty"`
-	AccountId *int64                                   `form:"account_id,omitempty" json:"account_id,omitempty"`
-	Outcome   *GetSupplierProbeRuleStatesParamsOutcome `form:"outcome,omitempty" json:"outcome,omitempty"`
-	Degraded  *bool                                    `form:"degraded,omitempty" json:"degraded,omitempty"`
-	Limit     *int                                     `form:"limit,omitempty" json:"limit,omitempty"`
-	Offset    *int                                     `form:"offset,omitempty" json:"offset,omitempty"`
+	RuleId    *int64 `form:"rule_id,omitempty" json:"rule_id,omitempty"`
+	AccountId *int64 `form:"account_id,omitempty" json:"account_id,omitempty"`
+	Degraded  *bool  `form:"degraded,omitempty" json:"degraded,omitempty"`
+	Limit     *int   `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset    *int   `form:"offset,omitempty" json:"offset,omitempty"`
 }
-
-// GetSupplierProbeRuleStatesParamsOutcome defines parameters for GetSupplierProbeRuleStates.
-type GetSupplierProbeRuleStatesParamsOutcome string
 
 // GetSupplierSettlementsParams defines parameters for GetSupplierSettlements.
 type GetSupplierSettlementsParams struct {
@@ -2571,14 +2560,6 @@ func (siw *ServerInterfaceWrapper) GetSupplierProbeRuleStates(w http.ResponseWri
 	err = runtime.BindQueryParameter("form", true, false, "account_id", r.URL.Query(), &params.AccountId)
 	if err != nil {
 		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "account_id", Err: err})
-		return
-	}
-
-	// ------------- Optional query parameter "outcome" -------------
-
-	err = runtime.BindQueryParameter("form", true, false, "outcome", r.URL.Query(), &params.Outcome)
-	if err != nil {
-		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "outcome", Err: err})
 		return
 	}
 
