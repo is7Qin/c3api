@@ -40,6 +40,13 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   （`DEFAULT 3` + 一次回填把非 answer 行置 0 + 双向 CHECK）。**不建索引**（降智谓词的
   右值是 join 派生阈值，索引不会被选中）；**不登记 `postBaselineUpFiles`**（那是
   baseline 表加列的机制，probe_rules 是 raw SQL 面建的表）。
+  阈值这三个数字有两条锚：repository 侧的 `TestProbeThresholdDefaults`（`DEFAULT` /
+  `BETWEEN` ↔ `domain.ProbeDefault/MaxDegradedThreshold`）与本包的
+  `TestProbeThresholdWebConstantsMatchMigration`（拿**前端** `web/src/lib/probe-rule-grid.ts`
+  的 `DEFAULT/MIN/MAX_DEGRADED_THRESHOLD` 去要求 0010 出现同样的数字）。后者**必须留在
+  Go 侧**：`Dockerfile` 的 web stage 只 `COPY web/ .` 就跑 `pnpm build`（内含
+  `node --test`），从 web 测试里读 `internal/` 会让 web-only 树 ENOENT 而挂掉镜像构建
+  （P6 复审 B-N1）；Go stage 是 `COPY . .`，两侧都能看见。
 - 0011（`probe_legacy_contract`，**本树第一个 contract**）删 `probe_rule_state.outcome`/
   `.reason`、`probe_rules.group_id` 与旧的部分索引 `probe_rule_state_degraded`。
   `RequiredVersion` 随之抬到 **11**（`SaveState` 不再写 outcome，而 head=10 上该列仍是
