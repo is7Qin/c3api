@@ -187,10 +187,12 @@ func errProbeRuleTargetsUnreadable() error {
 // `cause` 是仓储随行带回的 `repository.ProbeRuleRow.LabelsErr`。它**只**进文案括注
 // （`%v`，不 `%w`）：错误链只该暴露 `ErrInvalidInput` 这一个哨兵——`LabelsErr` 是仓储
 // 的解析错误（带行 id 等内部细节），不是给调用方 `errors.Is` 分类用的哨兵，挂进链只会
-// 邀请别人对内部解析细节写判据。括注内容只是**规则属主自己的**声明（label key /
-// 事实名），而这句回执只发给已鉴权调用方——所以不写日志、不额外打码，也让「400 文案
-// 点名哪条 label 哪个字段」这条权威文本（handler/AGENTS.md 与 spec §5）在**测试面**
-// 真的成立。
+// 邀请别人对内部解析细节写判据。括注 = **声明原文 + 解析器原文**（形状级错型时
+// 还可能带上 `encoding/json` 的 Go 类型名——0012 的 CHECK 只兜顶层 object，
+// 像 `{"probe.quality": 5}` 的嵌套错型可达）；不含跨租户数据、不含 SQL、不含
+// 凭据；而这句回执只发给已鉴权调用方，所以不写日志、不额外打码，也让「400 文案
+// 点名哪条 label 哪个字段」这条权威文本（handler/AGENTS.md 与 spec §5）在
+// **测试面**真的成立。
 //
 // `cause == nil` 而 `LabelsCorrupt` 为真（防御分支：契约上两者同点置位）时退回不含
 // 括注的固定句——绝不把 `<nil>` 拼进给用户看的文案。
