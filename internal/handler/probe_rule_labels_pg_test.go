@@ -236,4 +236,10 @@ func TestProbeRuleRunRejectsLabelsUnreadable(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "labels unreadable",
 		"400 文案必须点出该修哪个字段（前端据此区分「没声明」与「读不懂」）")
 	require.Contains(t, rec.Body.String(), "PUT to repair", "修复路径与 targets 同一句")
+	// 「点名哪条 label 哪个字段」是两面权威文本（`internal/handler/AGENTS.md` 与 spec §5）
+	// 对**测试面**的承诺，不是只对保存面：回执必须带仓储解析错误的原文——脏值里的
+	// label key 与未知事实名都要能读到。判别力：service 把 `LabelsErr` 从文案里去掉
+	// ⇒ 这两条红（status 仍是 400，所以只有它们能发现「文案退化成固定句」）。
+	require.Contains(t, rec.Body.String(), "probe.quality", "400 文案必须点名坏在哪条 label")
+	require.Contains(t, rec.Body.String(), "unknown_fact", "400 文案必须点名坏在哪个字段/事实")
 }

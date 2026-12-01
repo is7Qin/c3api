@@ -345,6 +345,12 @@ func TestProbeRuleLabelsUnreadable(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidInput, "%s：必须是行为面 400 面（不是 500/装配错误）", tc.name)
 		require.Contains(t, err.Error(), "labels unreadable", "%s：文案必须点出该修哪个字段", tc.name)
 		require.Contains(t, err.Error(), "PUT to repair", "%s：与 targets 同一修复路径", tc.name)
+		// 「点名」不是修辞（spec §5 / handler/AGENTS.md 的权威文本）：回执必须说出**哪条
+		// label 的哪个字段**坏——否则用户只知道「有东西坏了」。脏值里的可识别片段是 label
+		// key `probe.quality` 与未知事实名 `unknown_fact`（`domain.ParseLabels` 原文点名）。
+		// 判别力：把 `LabelsErr` 从文案里去掉（退回固定句）⇒ 这两条红。
+		require.Contains(t, err.Error(), "probe.quality", "%s：文案必须点出哪条 label", tc.name)
+		require.Contains(t, err.Error(), "unknown_fact", "%s：文案必须点出哪个字段/事实", tc.name)
 	}
 }
 

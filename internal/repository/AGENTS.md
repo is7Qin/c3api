@@ -56,7 +56,10 @@
   声明读不出来）。因此在「顶层 object、但含未知事实键/非法 value/超 8 条」这类脏值上
   **两面会分叉**：states 面 `labels={}` + `labels_corrupt`（`Match` 一个都不产），
   conditions 面仍按门内的 spec 产出 label。**不要**为此改判据（SQL 表达不了封闭词表，
-  硬塞进去就是第二套判据）：A7 的等价性只对**可解析**的声明成立。
+  硬塞进去就是第二套判据）：A7 的等价性只对**可解析**的声明成立。**`label=` 过滤面
+  同样如此**——顶层 object 但含未知事实键的行会被 `label=probe.quality=degraded` 命中
+  （未知键不参与三个 `?` 检查 ⇒ 那道 spec 在 SQL 侧成立），而该行的 `labels` 投影是
+  `{}`（`ParseLabels` 整块拒绝）。判据**不改**。
   不得改用「只有计数、没有 fresh 判据」的 states 过滤做 conditions 面：规则停用/编辑
   （revision+1）后投影删行而过滤仍命中旧格，`probed_at IS NULL` 的 0008 遗留格同理
   ⇒ labels 与 items 永久错位。账号级聚合（`AccountConditionLabels`）取**最小 `rule_id`**

@@ -66,16 +66,19 @@
   `outcome`/`reason` 字段（0011 之后库里也没有），`labels` 只取
   `state.Labels.Match(state)`（声明与 `kind` 都是仓储 join 回来的**行所属规则**值，
   导出但**不进契约**）；`ProbeRuleVerdict` 由 `domain.Observation` 装配（`domain.Judge`
-  已删除，不得复活），其 `labels` 直接搬 `res.Labels`（service 用 `rule.Labels.Match`
-  求得）——本层**不得**再写一遍「计数 ≥ 阈值」，也不得认识任何 label key/value。
+  已删除，不得复活），其 `labels` 直接搬 `res.Labels`（service 经 `probeRuleLabels`
+  取得声明——该函数是行为面唯一入口，脏值 fail-closed ⇒ 400，文案点名具体 label 的
+  解析错误——所以 `res.Labels` 的值永远来自可解析的声明）——本层**不得**再写一遍
+  「计数 ≥ 阈值」，也不得认识任何 label key/value。
   `rule_id`/`account_id`/`label` 是状态列表仅剩的三个筛选参数（`label=key=value`
   由 `domain.ParseLabelKeyValue` 解析，非法 ⇒ 400；旧的 `outcome`/`degraded` 参数已随
   契约删除，请求里带上它不产生任何过滤）。
   **脏 labels 三面**（库内 jsonb 解析失败 ⇒ `ProbeRule.LabelsCorrupt` ≡
   `repository.ProbeRuleRow.LabelsErr != nil`，与 `targets_corrupt` **是两个独立位**）：
-  展示面 200 + `labels={}` + `labels_corrupt=true`；行为面（保存/测试）400（文案点名哪条
-  label 哪个字段）；worker 跳过该规则并在 `/ops/workers` 的 `probeRules.labels_corrupt`
-  计数。
+  展示面 200 + `labels={}` + `labels_corrupt=true`；行为面（保存/测试）400——保存面
+  文案点名违规字段，测试面文案点名到**具体 label 的解析错误**（service 的
+  `errProbeRuleLabelsUnreadable` 把 `LabelsErr` 括注进回执：哪条 label、哪个字段）；
+  worker 跳过该规则并在 `/ops/workers` 的 `probeRules.labels_corrupt` 计数。
   **规则的每个契约字段都必须双向搬运**：`probeRuleView` 要投影 `labels`（required 且
   不 omitempty，漏了就是恒 `{}` 的假值——而 `{}` 是「这条规则不打任何 label」的合法值，
   错了也看不出）、`probeRuleInputFrom` 要读 `in.Labels`（漏了用户写的声明会被清成 `{}`，
@@ -142,6 +145,7 @@ go test -count=1 -run TestAccountIDResolverCtorWiring ./cmd/server/
 go test -count=1 -run TestProbeRuleContractKeysAllProjected ./internal/handler/
 go test -count=1 -run TestProbeRuleLabelsRoundTrip ./internal/handler/
 go test -count=1 -run TestProbeRuleLabelsCorrupt ./internal/handler/
+go test -count=1 -run TestProbeRuleRunRejectsLabelsUnreadable ./internal/handler/
 go test -count=1 -run TestProbeRuleStatesLabelParamInvalid ./internal/handler/
 # 直接 import 必须为空（传递依赖见上文说明）
 go list -f '{{join .Imports "\n"}}' ./internal/handler | rg -x 'github.com/is7qin/c3api/internal/sdkbridge'
