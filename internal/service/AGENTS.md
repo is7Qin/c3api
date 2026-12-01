@@ -93,7 +93,10 @@
   `ListProbeRuleStates{DegradedOnly:true}`（那条查询没有 fresh 判据：规则停用/编辑后
   投影删行而旧格仍命中、0008 遗留格 `probed_at IS NULL` 也照命中 ⇒ labels 与 items
   永久错位，P7-F1）。因此两者的差异只来自时间窗（≤1 interval），方向恒为
-  **labels 不旧于 items**；labels 读不出来 ⇒ 500（不是空标签）。
+  **labels 不旧于 items**；labels 读不出来 ⇒ 500（不是空标签）。判据的两个判别特征各有
+  杀变异用例：`TestConditionsLabelsRequireFresh` 子用例 ④（非 answer 规则阈值 0 + 确定性
+  失败 ⇒ labels 必须空；删掉 SQL 的 `degraded_threshold > 0` 即红）与 ⑤（阈值 5 + 计数 3
+  ⇒ 不得降智，同账号再来阈值 3 的规则才降智；把阈值换成字面量 3 即红）。
 - **每行阈值的来源**：`ProbeRuleRunResult.DegradedThreshold` 取自 `rule.DegradedThreshold`
   （人工试跑没有落库行），handler 用 `Observation.IsDegraded(res.DegradedThreshold)`；
   状态列表的阈值由仓储 join 带回（`ProbeRuleState.DegradedThreshold`，导出但不进契约）。
