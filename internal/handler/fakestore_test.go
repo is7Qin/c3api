@@ -27,9 +27,10 @@ import (
 // 实现 service.Store 接口，供 handler 测试使用。
 type fakeStore struct {
 	mu sync.Mutex
-	// 探测规则子面（spec-probe-rules；方法见 fakestore_probe_rule_test.go）。
+	// 探测规则子面（spec probe-conditions；方法见 fakestore_probe_rule_test.go）。
 	probeRules         []domain.ProbeRule
 	probeRulesByID     map[int64]domain.ProbeRule
+	probeRuleCorrupt   map[int64]bool // 库内 targets 脏值（读面返回 targets={} + corrupt）
 	probeRuleCreated   *domain.ProbeRule
 	probeRuleCreateErr error
 	probeRuleDeleted   int64
@@ -40,6 +41,19 @@ type fakeStore struct {
 	probeRuleDue          []repository.DueRow
 	probeRuleSavedStates  []domain.ProbeRuleState
 	probeRuleAdvanced     [][]repository.AdvanceDue
+	// probeTargetMatches 是 CountProbeTargetMatches 的注入返回（缺省全部命中 1）；
+	// probeTargetMatchQueries 记录每次调用收到的选择器（「整页一次往返」的断言面）。
+	probeTargetMatches      map[repository.ProbeTargetRef]int64
+	probeTargetMatchQueries []domain.ProbeTargets
+	// probeAccountConditions 是 ListAccountConditions 的返回（GET /accounts/{id}/conditions）。
+	probeAccountConditions    []domain.AccountCondition
+	probeAccountConditionsErr error
+	probeAccountConditionsIDs []int64
+	// probeFreshDegraded 是 labels 现算判据（HasFreshDegradedCondition）的返回：
+	// fresh 判据本身是仓储 SQL 的事实，handler 面只验它被搬成 probe.quality=degraded。
+	probeFreshDegraded    bool
+	probeFreshDegradedErr error
+	probeFreshDegradedIDs []int64
 	tpls                  map[int64]*domain.Template
 	accs                  map[int64]*domain.Account
 	groups                map[int64]*domain.Group

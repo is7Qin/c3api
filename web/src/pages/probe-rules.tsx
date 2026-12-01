@@ -8,34 +8,55 @@ import { Plus, Pencil, Play, Trash2, Activity } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ScrollArea } from '@/components/ui/scroll-area'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
+import { formatDateTime } from '@/components/fmt'
 import { cn } from '@/lib/utils'
 import type { components } from '@/lib/api/schema'
 import {
+  CONDITION_STATUS_LABEL_KEY,
+  PROBE_RULE_FORMATS,
+  PROBE_RULE_KINDS,
+  RELATIVE_AGE_LABEL_KEY,
+  TARGET_DIMENSIONS,
+  TARGET_DIMENSION_LABEL_KEY,
   cellTone,
   cellToneClass,
+  conditionStatusClass,
   countDegraded,
+  expectRegexAllowed,
   groupStatesByAccount,
+  latencyBudgetRequired,
+  matchedRefs,
+  normalizeTargets,
+  relativeAge,
+  targetsAreEmpty,
+  targetsToBody,
   truncationShare,
+  unmatchedRefs,
+  unmatchedTotal,
+  type ProbeRuleFormat,
+  type ProbeRuleKind,
+  type TargetDimension,
 } from '@/lib/probe-rule-grid'
 
 type ProbeRule = components['schemas']['ProbeRule']
 type ProbeRuleInput = components['schemas']['ProbeRuleInput']
+type ProbeRuleState = components['schemas']['ProbeRuleState']
 type ProbeRuleRunResult = components['schemas']['ProbeRuleRunResult']
 type Group = components['schemas']['Group']
-
-// 「全部账号」在分组下拉里的 sentinel：空串（不是 '0'，也不是 Base UI 的 null）。
-// 与 `RuleForm.groupID` 的约定同源：空串 = null = 该 owner 名下全部账号。
-const SCOPE_ALL = ''
+type Template = components['schemas']['Template']
+type Account = components['schemas']['Account']
 
 // 格子的 i18n key 用**字面量联合**而不是拼接字符串：`t()` 的 key 参数是生成的
 // 字面量类型，模板拼接会退化成 string 并被类型系统拒绝（这也顺带保证四档都有词）。
@@ -46,15 +67,24 @@ const CELL_TONE_KEY = {
   'no-answer': 'probeRules.grid.noAnswer',
 } as const
 
-// 探测规则页（spec-probe-rules §6）：规则列表 + 状态格矩阵。
+// 断言形态的 i18n key（同上：字面量映射，不拼字符串）。
+const KIND_LABEL_KEY = {
+  answer: 'probeRules.kind.answer',
+  reachability: 'probeRules.kind.reachability',
+  latency: 'probeRules.kind.latency',
+} as const satisfies Record<ProbeRuleKind, string>
+
+// 探测规则页（spec-probe-rules §6 / spec probe-conditions §4.2 §5.1）：
+// 规则列表 + 状态格矩阵。
 //
 // 这一页是**观测面**：格子只显示结论，不提供「摘账号」「改路由」这类动作——
 // 规则结论不进调度、不影响路由（spec 边界表第一条）。唯一的动作是「测试」，
 // 它不落库、不推进状态机。
 //
-// 格子的颜色口径全部在 lib/probe-rule-grid.ts（纯函数 + 测试）：本组件不自己
-// 比较阈值，也不自己判 reason 的分类——那是唯一有语义的地方，放在组件里就只能
-// 靠肉眼验证。
+// 两条口径全部在 lib/probe-rule-grid.ts（纯函数 + 测试）：格子的颜色（不自己比较
+// 阈值，degraded 由后端派生）与选择器三维的写面形状（空维度省略键、去重升序）。
+// 组件里只做布局——那是唯一无法被 node --test 钉住的部分，源码形状由
+// probe-rule-targets.test.ts 兜住。
 
 interface RuleForm {
   name: string
@@ -63,14 +93,23 @@ interface RuleForm {
   expectRegex: string
   intervalS: string
   enabled: boolean
-  // 账号范围三态（spec-probe-rules §1.1）：'' = 全部账号；否则是分组 id 的十进制串。
-  // 用 string 而不是 number|null：控件是字符串下拉，且空串与「还没选」天然同义。
-  groupID: string
+  format: ProbeRuleFormat
+  kind: ProbeRuleKind
+  latencyBudgetMs: string
+  // 三维目标选择（spec probe-conditions §5.1）：维度内 OR、维度间 AND、三维皆空 =
+  // 该 owner 名下全部账号。用 number[] 而不是逗号串：去重/升序/省略空维度都在
+  // lib 的纯函数里，组件不做字符串拼装。
+  targetGroups: number[]
+  targetTemplates: number[]
+  targetAccounts: number[]
 }
 
 // 默认间隔（秒）：与后端 defaultProbeRuleIntervalS 同值，但这里只是**表单缺省**，
 // 不是校验边界（下限 60 由后端 + DB CHECK 保证）。
 const DEFAULT_INTERVAL_S = 300
+// 契约缺省值（后端同样按这两个值落库）。
+const DEFAULT_FORMAT: ProbeRuleFormat = 'openai-chat'
+const DEFAULT_KIND: ProbeRuleKind = 'answer'
 
 function emptyForm(): RuleForm {
   return {
@@ -80,11 +119,17 @@ function emptyForm(): RuleForm {
     expectRegex: '',
     intervalS: String(DEFAULT_INTERVAL_S),
     enabled: true,
-    groupID: SCOPE_ALL,
+    format: DEFAULT_FORMAT,
+    kind: DEFAULT_KIND,
+    latencyBudgetMs: '',
+    targetGroups: [],
+    targetTemplates: [],
+    targetAccounts: [],
   }
 }
 
 function formFromRule(rule: ProbeRule): RuleForm {
+  const targets = normalizeTargets(rule.targets)
   return {
     name: rule.name,
     model: rule.model,
@@ -92,30 +137,128 @@ function formFromRule(rule: ProbeRule): RuleForm {
     expectRegex: rule.expect_regex ?? '',
     intervalS: String(rule.interval_s),
     enabled: rule.enabled,
-    groupID: rule.group_id == null ? SCOPE_ALL : String(rule.group_id),
+    format: rule.format ?? DEFAULT_FORMAT,
+    kind: rule.kind ?? DEFAULT_KIND,
+    // 只有 latency 形态允许非零预算；读面回显的 0 表达成空串（= 未填写）。
+    latencyBudgetMs: rule.latency_budget_ms > 0 ? String(rule.latency_budget_ms) : '',
+    targetGroups: targets.groups,
+    targetTemplates: targets.templates,
+    targetAccounts: targets.accounts,
   }
 }
 
-// toBody 只把**非空**覆盖项发给后端：group_id 是三态（null = 全部账号），因此
-// 用显式的 null 而不是省略。
-// 空串必须走 `=== ''` 而不是 `Number('')`——后者是 0，会把「全部账号」发成
-// 「未分组」（后端 service 再把 0 归一成 NULL，表面上一样，但语义已经绕了一圈）。
+function selectedOf(form: RuleForm, dim: TargetDimension): number[] {
+  if (dim === 'groups') return form.targetGroups
+  if (dim === 'templates') return form.targetTemplates
+  return form.targetAccounts
+}
+
+function withSelected(form: RuleForm, dim: TargetDimension, ids: number[]): RuleForm {
+  if (dim === 'groups') return { ...form, targetGroups: ids }
+  if (dim === 'templates') return { ...form, targetTemplates: ids }
+  return { ...form, targetAccounts: ids }
+}
+
+// toBody 是**唯一**的写面装配点（源码 tripwire probe-rule-targets.test.ts 钉住它的
+// 三个键）：targets 走 targetsToBody（空维度省略键，不写 null——`{"groups":null}`
+// 会被 DB 的 shape CHECK 判 false，落库是 500 不是 400）。
+//
+// kind 决定另外两个字段，判据与后端写面校验同源：
+//   - expect_regex：只有 answer 形态有意义；其余形态后端 400 ⇒ 直接发空串；
+//   - latency_budget_ms：latency 形态必填 ≥1，其余形态恒 0（DB CHECK 是双向等价）。
 function toBody(form: RuleForm): ProbeRuleInput {
   const interval = Number.parseInt(form.intervalS, 10)
+  const budget = Number.parseInt(form.latencyBudgetMs, 10)
+  const budgetRequired = latencyBudgetRequired(form.kind)
   return {
     name: form.name.trim(),
     model: form.model.trim(),
     prompt: form.prompt,
-    expect_regex: form.expectRegex,
+    expect_regex: expectRegexAllowed(form.kind) ? form.expectRegex : '',
     interval_s: Number.isFinite(interval) ? interval : undefined,
     enabled: form.enabled,
-    group_id: form.groupID === '' ? null : Number(form.groupID),
+    format: form.format,
+    kind: form.kind,
+    latency_budget_ms: budgetRequired && Number.isFinite(budget) ? budget : 0,
+    targets: targetsToBody({
+      groups: form.targetGroups,
+      templates: form.targetTemplates,
+      accounts: form.targetAccounts,
+    }),
   }
+}
+
+// 三维目标多选（替换语义）：选项来自列表查询，**已选但不在列表里**的 id 单独成
+// chip 保留——回填必须无损（规则可以引用超出列表范围/已软删的 id，后端把它报成
+// unmatched，而不是让「编辑并保存」把它们静默丢掉）。
+function TargetPicker({ label, hint, options, value, onChange, loading, emptyText }: {
+  label: string
+  hint: string
+  options: { id: number; name: string }[]
+  value: number[]
+  onChange: (ids: number[]) => void
+  loading: boolean
+  emptyText: string
+}) {
+  const { t } = useTranslation()
+  const toggle = (id: number) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id])
+  const known = new Set(options.map((o) => o.id))
+  const stale = value.filter((id) => !known.has(id))
+  return (
+    <div className="space-y-1">
+      <Label>{label}</Label>
+      {loading ? (
+        <Skeleton className="h-16 w-full" />
+      ) : options.length === 0 ? (
+        <p className="text-xs text-muted-foreground">{emptyText}</p>
+      ) : (
+        <ScrollArea className="max-h-32 rounded-lg border p-2">
+          <div className="space-y-1">
+            {options.map((o) => (
+              <label
+                key={o.id}
+                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-1 hover:bg-muted"
+              >
+                <Checkbox checked={value.includes(o.id)} onCheckedChange={() => toggle(o.id)} />
+                <span className="flex-1 truncate text-sm">{o.name}</span>
+                <span className="text-xs text-muted-foreground">#{o.id}</span>
+              </label>
+            ))}
+          </div>
+        </ScrollArea>
+      )}
+      {stale.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+          <span>{t('probeRules.targets.staleSelected')}</span>
+          {stale.map((id) => (
+            <Badge
+              key={id}
+              variant="outline"
+              className="cursor-pointer font-mono"
+              title={t('probeRules.targets.removeStale')}
+              onClick={() => toggle(id)}
+            >
+              #{id}
+            </Badge>
+          ))}
+        </div>
+      )}
+      <p className="text-xs text-muted-foreground">{hint}</p>
+    </div>
+  )
 }
 
 export default function ProbeRules() {
   const { t } = useTranslation()
   const qc = useQueryClient()
+
+  // —— 表单 / 删除 / 测试（状态先于查询：`enabled: dialogOpen` 要用它）——
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [editing, setEditing] = useState<ProbeRule | null>(null)
+  const [form, setForm] = useState<RuleForm>(emptyForm())
+  const [deleting, setDeleting] = useState<ProbeRule | null>(null)
+  const [runResult, setRunResult] = useState<ProbeRuleRunResult | null>(null)
+  const [runError, setRunError] = useState<string | null>(null)
 
   const rulesQuery = useQuery({
     queryKey: ['probe-rules'],
@@ -127,42 +270,76 @@ export default function ProbeRules() {
     queryFn: () => api.listProbeRuleStates({ limit: 500 }),
     refetchInterval: 15_000,
   })
-  // 分组下拉的数据源：与账号页**同一个 query key**，因此共享缓存、不新增请求。
+  // 三维目标下拉的数据源。分组与账号页**同一个 query key**（共享缓存、不新增请求）；
+  // 模板/账号各自一条列表查询（limit 取后端 ClampLimit 上限 200，超出范围的选择由
+  // TargetPicker 的 stale chip 兜住，不会静默丢 id）。
   const groupsQ = useQuery({ queryKey: ['groups'], queryFn: () => api.listGroups({ limit: 100 }) })
+  // 模板/账号列表**只在对话框打开时**拉：这是观测面，进来只为看格子，不该顺手拖
+  // 200 行账号。`enabled: dialogOpen` 不改变缓存语义（关闭不丢已拉到的结果）。
+  const templatesQ = useQuery({
+    queryKey: ['templates'],
+    queryFn: () => api.listTemplates({ limit: 100 }),
+    enabled: dialogOpen,
+  })
+  const accountsQ = useQuery({
+    queryKey: ['accounts', 'probe-targets'],
+    queryFn: () => api.listAccounts({ limit: 200 }),
+    enabled: dialogOpen,
+  })
   const rules = rulesQuery.data?.items ?? []
   const states = statesQuery.data?.items ?? []
   const groups: Group[] = groupsQ.data?.rows ?? []
-  // Base UI 的 Select 需要一个 value→label 的全集映射（否则 trigger 拿不到当前项的文案）。
-  const groupItems: Record<string, string> = {
-    [SCOPE_ALL]: t('probeRules.scope.all'),
-    ...Object.fromEntries(groups.map((g) => [String(g.ID), g.Name ?? `#${g.ID}`])),
-  }
+  const templates: Template[] = templatesQ.data?.rows ?? []
+  const accounts: Account[] = accountsQ.data?.rows ?? []
   const gridRows = useMemo(() => groupStatesByAccount(states), [states])
   const degradedCount = countDegraded(states)
   // 截断占比是**规则健康度**指标（不是账号健康度）：持续偏高说明 prompt 让模型
   // 输出过长，应改 prompt 而不是怀疑账号（spec §6）。
   const truncatedShare = truncationShare(states)
 
-  // —— 表单 / 删除 / 测试 ——
-  const [dialogOpen, setDialogOpen] = useState(false)
-  const [editing, setEditing] = useState<ProbeRule | null>(null)
-  const [form, setForm] = useState<RuleForm>(emptyForm())
-  const [deleting, setDeleting] = useState<ProbeRule | null>(null)
-  const [runResult, setRunResult] = useState<ProbeRuleRunResult | null>(null)
-  const [runError, setRunError] = useState<string | null>(null)
-
-  // 编辑一条绑着**已软删分组**的规则时，那个 id 不在 groups 里（listGroups 过滤
-  // deleted_at）。不补进映射，Select 的 trigger 会拿不到文案而显示成空——用户会以为
-  // 分组被清空了，于是「保存」悄悄变成一次改绑（或直接看不懂发生了什么）。
-  // 后端只在分组**确实变化**时才要求存活，所以这里保持原值即可直接保存。
-  const staleGroupID =
-    editing?.group_id != null && groupItems[String(editing.group_id)] === undefined
-      ? editing.group_id
-      : null
-  // 就地补一条映射（不新建对象：groupItems 只在本 render 内使用）。
-  if (staleGroupID !== null) {
-    groupItems[String(staleGroupID)] = t('probeRules.scope.groupDeleted', { id: staleGroupID })
+  // 三个列表的 id 在契约里都是可选（生成物的 `ID?: number`），统一过滤掉缺失/非正的项：
+  // 0 不是合法 id，允许它进选择器就等于让保存必然 400。
+  const asOptions = (rows: { ID?: number; Name?: string }[]): { id: number; name: string }[] =>
+    rows.flatMap((row) => {
+      const id = row.ID
+      if (id == null || id <= 0) return []
+      return [{ id, name: row.Name ?? `#${id}` }]
+    })
+  const targetOptions: Record<TargetDimension, { id: number; name: string }[]> = {
+    groups: asOptions(groups),
+    templates: asOptions(templates),
+    accounts: asOptions(accounts),
   }
+  const targetLoading: Record<TargetDimension, boolean> = {
+    groups: groupsQ.isPending,
+    templates: templatesQ.isPending,
+    accounts: accountsQ.isPending,
+  }
+  const targetEmptyText: Record<TargetDimension, string> = {
+    groups: t('probeRules.targets.noOptions'),
+    templates: t('probeRules.targets.noOptions'),
+    accounts: t('probeRules.targets.noOptions'),
+  }
+
+  // 表单派生判据（全部来自 lib 的纯函数/契约常量，组件不自己算阈值）：
+  //   targetsEmpty  三维皆空 = 全部账号（必须显式告诉用户）；
+  //   budgetInvalid latency 形态的预算必须 ≥1（其余形态字段被禁用并发 0）；
+  //   formValid     后端还会拒 prompt 为空 / 间隔 <60，这里先拦掉明显不可提交的。
+  const targetsEmpty = targetsAreEmpty({
+    groups: form.targetGroups,
+    templates: form.targetTemplates,
+    accounts: form.targetAccounts,
+  })
+  const budgetInvalid =
+    latencyBudgetRequired(form.kind) && !(Number.parseInt(form.latencyBudgetMs, 10) >= 1)
+  const intervalS = Number.parseInt(form.intervalS, 10)
+  const formValid =
+    form.name.trim() !== '' &&
+    form.model.trim() !== '' &&
+    form.prompt.trim() !== '' &&
+    !budgetInvalid &&
+    Number.isFinite(intervalS) &&
+    intervalS >= 60
 
   const openCreate = () => {
     setEditing(null)
@@ -241,6 +418,89 @@ export default function ProbeRules() {
     )
   }
 
+  const fmtIDs = (ids: number[]) => ids.map((id) => `#${id}`).join(', ')
+
+  // 目标摘要：命中维度用 badge，unmatched 用警示色 + 完整 title 说明。
+  // `targets_corrupt` 先判——它同样返回 `targets: {}`，若先判空就会把脏值显示成
+  // 「全部账号」（fail-open 的展示版）。
+  const renderTargets = (rule: ProbeRule) => {
+    if (rule.targets_corrupt) {
+      return (
+        <span className="text-xs text-amber-600 dark:text-amber-400" title={t('probeRules.targets.corruptHint')}>
+          {t('probeRules.targets.corrupt')}
+        </span>
+      )
+    }
+    const summary = rule.target_summary
+    const unmatched = unmatchedTotal(summary)
+    const unmatchedText = TARGET_DIMENSIONS.map((dim) => {
+      const ids = unmatchedRefs(summary, dim)
+      return ids.length === 0 ? '' : `${t(TARGET_DIMENSION_LABEL_KEY[dim])} ${fmtIDs(ids)}`
+    })
+      .filter(Boolean)
+      .join(' · ')
+    return (
+      <div className="space-y-0.5 text-xs">
+        {targetsAreEmpty(rule.targets) ? (
+          <span className="text-muted-foreground">{t('probeRules.targets.all')}</span>
+        ) : (
+          <div className="flex flex-wrap gap-1">
+            {TARGET_DIMENSIONS.map((dim) => {
+              const ids = matchedRefs(summary, dim)
+              if (ids.length === 0) return null
+              return (
+                <Badge key={dim} variant="secondary" className="font-mono">
+                  {t(TARGET_DIMENSION_LABEL_KEY[dim])} {fmtIDs(ids)}
+                </Badge>
+              )
+            })}
+          </div>
+        )}
+        <div className="text-muted-foreground">
+          {summary?.resolved_accounts == null
+            ? t('probeRules.targets.resolvedUnknown')
+            : t('probeRules.targets.resolved', { count: summary.resolved_accounts })}
+        </div>
+        {unmatched > 0 && (
+          <div className="text-amber-600 dark:text-amber-400" title={t('probeRules.targets.unmatchedHint')}>
+            {t('probeRules.targets.unmatched', { refs: unmatchedText })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  // 观测事实（`probed_at` 可空：遗留行 / 从未真探过）。mutation 里的 `null` 与
+  // 「解析不出来」都映射到「尚未探测」——那是这两个位在展示面上唯一有意义的读法。
+  const renderFacts = (cell: ProbeRuleState) => {
+    const age = relativeAge(cell.probed_at)
+    const ageText = age === null ? t('probeRules.grid.neverProbed') : t(RELATIVE_AGE_LABEL_KEY[age.unit], { count: age.count })
+    const detail = [
+      cell.error_class,
+      cell.latency_ms > 0 ? `${cell.latency_ms}ms` : '',
+      cell.status_code > 0 ? `HTTP ${cell.status_code}` : '',
+      cell.preview_truncated ? 'preview truncated' : '',
+      cell.probed_at ? formatDateTime(cell.probed_at) : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    return (
+      <div className="flex flex-col items-center gap-1">
+        <div className="flex items-center gap-1 text-[10px]">
+          <span className={conditionStatusClass(cell.availability_status)} title={t('probeRules.grid.availabilityHint')}>
+            {t('probeRules.grid.availability')} · {t(CONDITION_STATUS_LABEL_KEY[cell.availability_status])}
+          </span>
+          <span className={conditionStatusClass(cell.assertion_status)} title={t('probeRules.grid.assertionHint')}>
+            {t('probeRules.grid.assertion')} · {t(CONDITION_STATUS_LABEL_KEY[cell.assertion_status])}
+          </span>
+        </div>
+        <span className="text-[10px] text-muted-foreground" title={detail || t('probeRules.grid.probedAtHint')}>
+          {ageText}
+        </span>
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-6">
       {heading}
@@ -284,7 +544,7 @@ export default function ProbeRules() {
                   <TableHead>{t('probeRules.columns.name')}</TableHead>
                   <TableHead>{t('probeRules.columns.model')}</TableHead>
                   <TableHead>{t('probeRules.columns.interval')}</TableHead>
-                  <TableHead>{t('probeRules.columns.scope')}</TableHead>
+                  <TableHead>{t('probeRules.columns.targets')}</TableHead>
                   <TableHead>{t('probeRules.columns.enabled')}</TableHead>
                   <TableHead className="text-right">{t('probeRules.columns.actions')}</TableHead>
                 </TableRow>
@@ -292,37 +552,16 @@ export default function ProbeRules() {
               <TableBody>
                 {rules.map((rule) => (
                   <TableRow key={rule.id}>
-                    <TableCell className="font-medium">{rule.name}</TableCell>
+                    <TableCell className="font-medium">
+                      {rule.name}
+                      <div className="flex flex-wrap gap-1 pt-1">
+                        <Badge variant="outline" className="font-mono text-[10px]">{rule.format}</Badge>
+                        <Badge variant="outline" className="text-[10px]">{t(KIND_LABEL_KEY[rule.kind])}</Badge>
+                      </div>
+                    </TableCell>
                     <TableCell className="font-mono text-xs">{rule.model}</TableCell>
                     <TableCell>{rule.interval_s}s</TableCell>
-                    <TableCell className="text-muted-foreground">
-                      {/* 作用域完全由后端的 `scope_effective` 决定（C1）。**不要**在这里
-                          判「分组是否存活」或 `group_id == null`：分组被软删后 group_id
-                          仍指着那个 id，而巡检会探该 owner 名下**全部**账号——前端一旦
-                          自行推断就造出第二份真相，列表会写「分组 #N」而实际探全部账号。
-
-                          三态渲染：
-                            group                   ⇒「分组 #N」
-                            all 且 group_id == null ⇒「全部账号」（本来就不分组）
-                            all 且 group_id != null ⇒「分组 #N（已删除 → 当前探全部账号）」
-
-                          第三态**不是**错误：后端已合法退化（与硬删同语义），文案只需
-                          如实说明「你选的组没了，现在探得更宽」，并给出改绑提示。 */}
-                      {/* 判据顺序是**结构性的**，不是风格问题：
-                          `scope_effective` 先判，`group_id == null` 只在 all 分支里
-                          用来区分「本来就不分组」与「分组没了」。反过来写就成了
-                          「先看列值、再看判定」——软删分组在列上仍是 >0，于是会落进
-                          「分组 #N」分支，正好复现 C1。 */}
-                      {rule.scope_effective === 'group' && rule.group_id != null
-                        ? t('probeRules.scope.group', { id: rule.group_id })
-                        : rule.group_id != null
-                          ? (
-                              <span title={t('probeRules.scope.deletedHint')}>
-                                {t('probeRules.scope.groupDeletedNowAll', { id: rule.group_id })}
-                              </span>
-                            )
-                          : t('probeRules.scope.all')}
-                    </TableCell>
+                    <TableCell>{renderTargets(rule)}</TableCell>
                     <TableCell>
                       <span className={cn('text-xs', rule.enabled ? 'text-emerald-600' : 'text-muted-foreground')}>
                         {rule.enabled ? t('probeRules.enabled') : t('probeRules.disabled')}
@@ -330,11 +569,12 @@ export default function ProbeRules() {
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-1">
+                        {/* 脏值规则的行为面是 400（fail-closed），禁用按钮而不是让用户点了才看到错。 */}
                         <Button
                           variant="ghost"
                           size="icon"
-                          title={t('probeRules.run')}
-                          disabled={runOnce.isPending}
+                          title={rule.targets_corrupt ? t('probeRules.targets.corruptHint') : t('probeRules.run')}
+                          disabled={runOnce.isPending || rule.targets_corrupt}
                           onClick={() => runOnce.mutate(rule.id)}
                         >
                           <Play className="h-4 w-4" />
@@ -399,15 +639,21 @@ export default function ProbeRules() {
                             </TableCell>
                           )
                         }
+                        // tone 仍然读**派生**字段（outcome/reason/degraded）：它是写入期
+                        // 兼容镜像，取值规则与事实列一一对应；前端不在这里复算判据，
+                        // 也不自己比较 consecutive_answer_failures 阈值。
                         const tone = cellTone(cell)
                         return (
-                          <TableCell key={rule.id} className="text-center">
-                            <span
-                              className={cn('inline-block rounded px-2 py-1 text-xs', cellToneClass(tone))}
-                              title={cell.reason ?? ''}
-                            >
-                              {t(CELL_TONE_KEY[tone])}
-                            </span>
+                          <TableCell key={rule.id} className="text-center align-top">
+                            <div className="flex flex-col items-center gap-1">
+                              <span
+                                className={cn('inline-block rounded px-2 py-1 text-xs', cellToneClass(tone))}
+                                title={[cell.reason ?? '', cell.degraded ? t('probeConditions.degraded') : ''].filter(Boolean).join(' · ')}
+                              >
+                                {t(CELL_TONE_KEY[tone])}
+                              </span>
+                              {renderFacts(cell)}
+                            </div>
                           </TableCell>
                         )
                       })}
@@ -482,118 +728,186 @@ export default function ProbeRules() {
 
       {/* —— 建/改对话框 —— */}
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="max-w-2xl">
+        <DialogContent className="grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>{editing ? t('probeRules.editRule') : t('probeRules.newRule')}</DialogTitle>
             <DialogDescription>{t('probeRules.dialogDescription')}</DialogDescription>
           </DialogHeader>
-          <div className="space-y-3">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <Label htmlFor="probe-name">{t('probeRules.columns.name')}</Label>
-                <Input
-                  id="probe-name"
-                  value={form.name}
-                  maxLength={64}
-                  onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-                />
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor="probe-model">{t('probeRules.columns.model')}</Label>
-                <Input
-                  id="probe-model"
-                  value={form.model}
-                  maxLength={128}
-                  onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
-                />
-              </div>
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor="probe-prompt">{t('probeRules.fields.prompt')}</Label>
-              <Textarea
-                id="probe-prompt"
-                value={form.prompt}
-                maxLength={8192}
-                rows={4}
-                onChange={(e) => setForm((f) => ({ ...f, prompt: e.target.value }))}
-              />
-              <p className="text-xs text-muted-foreground">{t('probeRules.fields.promptHint')}</p>
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor="probe-regex">{t('probeRules.fields.expectRegex')}</Label>
-              <Input
-                id="probe-regex"
-                value={form.expectRegex}
-                maxLength={1024}
-                placeholder="^\s*21\s*$"
-                onChange={(e) => setForm((f) => ({ ...f, expectRegex: e.target.value }))}
-              />
-              <p className="text-xs text-muted-foreground">{t('probeRules.fields.expectRegexHint')}</p>
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <Label htmlFor="probe-interval">{t('probeRules.fields.interval')}</Label>
-                <Input
-                  id="probe-interval"
-                  type="number"
-                  min={60}
-                  value={form.intervalS}
-                  onChange={(e) => setForm((f) => ({ ...f, intervalS: e.target.value }))}
-                />
-                <p className="text-xs text-muted-foreground">{t('probeRules.fields.intervalHint')}</p>
-              </div>
-              <div className="space-y-3 pt-6">
-                <label className="flex items-center gap-2 text-sm">
-                  <Checkbox
-                    checked={form.enabled}
-                    onCheckedChange={(v) => setForm((f) => ({ ...f, enabled: v === true }))}
+          <ScrollArea className="min-h-0 gap-3 pr-2">
+            <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="probe-name">{t('probeRules.columns.name')}</Label>
+                  <Input
+                    id="probe-name"
+                    value={form.name}
+                    maxLength={64}
+                    onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
                   />
-                  {t('probeRules.columns.enabled')}
-                </label>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="probe-model">{t('probeRules.columns.model')}</Label>
+                  <Input
+                    id="probe-model"
+                    value={form.model}
+                    maxLength={128}
+                    onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
+                  />
+                </div>
               </div>
-            </div>
-            {/* 账号范围：'' = 全部账号（默认），否则 = 该分组。选项文案直接用分组名，
-                不走 i18n（与 accounts 页的分组筛选同一惯例）。 */}
-            <div className="space-y-1">
-              <Label htmlFor="probe-group">{t('probeRules.columns.scope')}</Label>
-              <Select
-                items={groupItems}
-                value={form.groupID}
-                onValueChange={(v) => setForm((f) => ({ ...f, groupID: v }))}
-              >
-                <SelectTrigger id="probe-group" className="w-full">
-                  <SelectValue placeholder={t('probeRules.scope.all')} />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={SCOPE_ALL} label={t('probeRules.scope.all')}>
-                    {t('probeRules.scope.all')}
-                  </SelectItem>
-                  {staleGroupID !== null && (
-                    // 已软删的分组：仍然列出当前取值（否则 trigger 没有文案），
-                    // 但它只是一个「保持原样」的占位，不是可选项。
-                    <SelectItem value={String(staleGroupID)} label={groupItems[String(staleGroupID)]}>
-                      {groupItems[String(staleGroupID)]}
-                    </SelectItem>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="space-y-1">
+                  <Label htmlFor="probe-format">{t('probeRules.fields.format')}</Label>
+                  {/* 格式选项是 wire 值本身（与账号测试弹窗同一惯例）：没有可翻译的
+                      文案歧义，多一层 key 只会让「选中了哪个 wire 值」更难读。 */}
+                  <Select
+                    items={Object.fromEntries(PROBE_RULE_FORMATS.map((f) => [f, f]))}
+                    value={form.format}
+                    onValueChange={(v) => setForm((f) => ({ ...f, format: v as ProbeRuleFormat }))}
+                  >
+                    <SelectTrigger id="probe-format" className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {PROBE_RULE_FORMATS.map((f) => (
+                        <SelectItem key={f} value={f} label={f}>
+                          {f}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="probe-kind">{t('probeRules.fields.kind')}</Label>
+                  <Select
+                    items={Object.fromEntries(PROBE_RULE_KINDS.map((k) => [k, t(KIND_LABEL_KEY[k])]))}
+                    value={form.kind}
+                    onValueChange={(v) => setForm((f) => ({ ...f, kind: v as ProbeRuleKind }))}
+                  >
+                    <SelectTrigger id="probe-kind" className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {PROBE_RULE_KINDS.map((k) => (
+                        <SelectItem key={k} value={k} label={t(KIND_LABEL_KEY[k])}>
+                          {t(KIND_LABEL_KEY[k])}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-xs text-muted-foreground">{t('probeRules.fields.kindHint')}</p>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="probe-budget">{t('probeRules.fields.latencyBudget')}</Label>
+                  <Input
+                    id="probe-budget"
+                    type="number"
+                    min={1}
+                    value={form.latencyBudgetMs}
+                    // 非 latency 形态**禁用并清零**：DB CHECK 是双向等价，留一个非零值
+                    // 就是保存即 400（不是「被忽略」）。
+                    disabled={!latencyBudgetRequired(form.kind)}
+                    placeholder={latencyBudgetRequired(form.kind) ? '2000' : '—'}
+                    onChange={(e) => setForm((f) => ({ ...f, latencyBudgetMs: e.target.value }))}
+                  />
+                  <p className="text-xs text-muted-foreground">{t('probeRules.fields.latencyBudgetHint')}</p>
+                  {budgetInvalid && (
+                    <p className="text-xs text-destructive">{t('probeRules.fields.latencyBudgetRequired')}</p>
                   )}
-                  {groups.map((g) => (
-                    <SelectItem key={g.ID} value={String(g.ID)} label={g.Name ?? `#${g.ID}`}>
-                      {g.Name ?? `#${g.ID}`}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                </div>
+              </div>
+
+              {/* 三维目标（维度内 OR、维度间 AND）。三维皆空 = 全部账号——这一点必须
+                  显式说明：没有这句话，「什么都没选」会被读成「三个维度都没限制」的
+                  反面（即「不探任何账号」）。 */}
+              <div className="space-y-2 rounded-lg border p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label>{t('probeRules.columns.targets')}</Label>
+                  {targetsEmpty && <Badge variant="secondary">{t('probeRules.targets.all')}</Badge>}
+                </div>
+                <p className="text-xs text-muted-foreground">{t('probeRules.targets.dimensionHint')}</p>
+                {targetsEmpty && (
+                  <Alert>
+                    <AlertDescription>{t('probeRules.targets.allHint')}</AlertDescription>
+                  </Alert>
+                )}
+                {TARGET_DIMENSIONS.map((dim) => (
+                  <TargetPicker
+                    key={dim}
+                    label={t(TARGET_DIMENSION_LABEL_KEY[dim])}
+                    hint={t('probeRules.targets.pickerHint')}
+                    options={targetOptions[dim]}
+                    value={selectedOf(form, dim)}
+                    onChange={(ids) => setForm((f) => withSelected(f, dim, ids))}
+                    loading={targetLoading[dim]}
+                    emptyText={targetEmptyText[dim]}
+                  />
+                ))}
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="probe-prompt">{t('probeRules.fields.prompt')}</Label>
+                <Textarea
+                  id="probe-prompt"
+                  value={form.prompt}
+                  maxLength={8192}
+                  rows={4}
+                  onChange={(e) => setForm((f) => ({ ...f, prompt: e.target.value }))}
+                />
+                <p className="text-xs text-muted-foreground">{t('probeRules.fields.promptHint')}</p>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="probe-regex">{t('probeRules.fields.expectRegex')}</Label>
+                <Input
+                  id="probe-regex"
+                  value={form.expectRegex}
+                  maxLength={1024}
+                  placeholder="^\s*21\s*$"
+                  // 非 answer 形态后端直接 400（expect_regex 必须为空）⇒ 禁用而不是
+                  // 让用户填完再被拒。
+                  disabled={!expectRegexAllowed(form.kind)}
+                  onChange={(e) => setForm((f) => ({ ...f, expectRegex: e.target.value }))}
+                />
+                <p className="text-xs text-muted-foreground">
+                  {expectRegexAllowed(form.kind)
+                    ? t('probeRules.fields.expectRegexHint')
+                    : t('probeRules.fields.expectRegexDisabled')}
+                </p>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="probe-interval">{t('probeRules.fields.interval')}</Label>
+                  <Input
+                    id="probe-interval"
+                    type="number"
+                    min={60}
+                    value={form.intervalS}
+                    onChange={(e) => setForm((f) => ({ ...f, intervalS: e.target.value }))}
+                  />
+                  <p className="text-xs text-muted-foreground">{t('probeRules.fields.intervalHint')}</p>
+                </div>
+                <div className="space-y-3 pt-6">
+                  <label className="flex items-center gap-2 text-sm">
+                    <Checkbox
+                      checked={form.enabled}
+                      onCheckedChange={(v) => setForm((f) => ({ ...f, enabled: v === true }))}
+                    />
+                    {t('probeRules.columns.enabled')}
+                  </label>
+                </div>
+              </div>
+              {save.isError && (
+                <Alert variant="destructive">
+                  <AlertDescription>{(save.error as Error).message}</AlertDescription>
+                </Alert>
+              )}
             </div>
-            {save.isError && (
-              <Alert variant="destructive">
-                <AlertDescription>{(save.error as Error).message}</AlertDescription>
-              </Alert>
-            )}
-          </div>
+          </ScrollArea>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDialogOpen(false)}>
               {t('common.cancel')}
             </Button>
-            <Button disabled={save.isPending} onClick={() => save.mutate(form)}>
+            <Button disabled={save.isPending || !formValid} onClick={() => save.mutate(form)}>
               {save.isPending ? t('common.saving') : t('common.save')}
             </Button>
           </DialogFooter>

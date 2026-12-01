@@ -126,17 +126,23 @@ func Head() (version int64, phase string) {
 //     checksum 漂移或直接跳过，probe_rules 表就永不创建。所以本支让位到 0007：
 //     本二进制依赖 probe_rules 表 ⇒ 要求 head ≥ 7（不是 ≥ 6，6 在合并后的历史里
 //     是 tier-force，建不出这两张表）。
-//   - 8 = `0008_group_price_overrides`（group_price_overrides /
-//     group_price_override_rules 两张 raw SQL 表）。判据与 7 同型：它们同样不建
-//     ent 实体（raw SQL 面、无 ent schema），ent 自动迁移看不到这两张表。按规格
-//     §5.2 的规划，本特性**后续期（P2 起）**实现的定价快照装载会在启动装配期
-//     无条件查询这两张表（group_price_overrides INNER JOIN
-//     group_price_override_rules）；该装载代码与本迁移处于同一发布序列，届时
-//     head=7 的库上就是 42P01 ⇒ loadPricingSnapshot 失败 ⇒ 价格快照 nil ⇒ 所有
-//     需计价模型 402。因此迁移与版本水位必须同发布序列落地：先 `-migrate up` 再
-//     上新二进制，绝不允许「起来了但价格全 402」。注意：当前 P1 只建表、**尚无**
-//     装载查询（装载在 P2），此处抬水位是让后续 P2 的装配不被旧库放行——水位是
-//     二进制依赖这两张表的唯一保证（与 0007 同理）。
+//   - 8 = `0008_probe_observer`（probe_rules 的 targets/format/kind/latency_budget_ms、
+//     probe_rule_state 的七个观测事实列、account_conditions 表）。判据同上，且比
+//     0007 更强：这三处都是**请求路径 + worker 每 tick** 真的读写，不是可选面。
+//     raw SQL 面没有 ent 自动迁移兜底（ent 看不到这些表/列），所以水位是唯一保证：
+//     head=7 的库上跑新二进制必然 42703（探测规则列表/保存）与 42P01（条件投影），
+//     那是启动期就该拦住的事。旧二进制跑 head=8 的库仍然可用（新列/新表它不读），
+//     这正是 expand-only 的意义——水位只拦「新代码 + 旧库」这一个方向。
+//   - 9 = `0009_group_price_overrides`（group_price_overrides / group_price_override_rules
+//     两张 raw SQL 表）。判据与 7/8 同型：它们同样不建 ent 实体（raw SQL 面、无 ent
+//     schema），ent 自动迁移看不到这两张表。定价快照装载会在启动装配期无条件查询这
+//     两张表（group_price_overrides INNER JOIN group_price_override_rules）；该装载代码
+//     与本迁移处于同一发布序列，head=8 的库上就是 42P01 ⇒ loadPricingSnapshot 失败 ⇒
+//     价格快照 nil ⇒ 所有需计价模型 402。因此迁移与版本水位必须同发布序列落地：先
+//     `-migrate up` 再上新二进制，绝不允许「起来了但价格全 402」。版本号取 9 而不是 8：
+//     main 的 `0008_probe_observer` 先占用了 8；迁移号全局串行，同一个 version 在
+//     ledger 里只能对应一种 schema 变更——两条互不相干的变更都叫 0008，已部署库跑过
+//     main 那条之后再跑本支那条会被判 checksum 漂移或直接跳过，覆盖表就永不创建。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -145,7 +151,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 8
+const RequiredVersion int64 = 9
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -158,8 +164,9 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0004" 是 0004 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004）；
 //   - "0005" 是 0005 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004 + 0005）；
 //   - "0006" 是 0006 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004 + 0005 + 0006）；
-//   - "0007" 是 0007 跑完时的历史冻结 shape（0001 + … + 0007，probe_rules 两表）；
-//   - "0008" 是当前 head 的完整 shape（0001 … 0008，含 group_price_overrides 两表）。
+//   - "0007" 是 0007 跑完时的历史冻结 shape（0001 … + 0007，probe_rules 两表）；
+//   - "0008" 是 0008 跑完时的历史冻结 shape（0001 … + 0008，probe 观测事实列与 account_conditions）；
+//   - "0009" 是当前 head 的完整 shape（0001 … 0009，含 group_price_overrides 两表）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {

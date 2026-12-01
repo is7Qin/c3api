@@ -486,6 +486,38 @@ paths:
               schema: { $ref: '#/components/schemas/AccountExt' }
         default:
           $ref: '#/components/responses/Error'
+  # ---- 账号级条件投影（spec probe-conditions §4.2/§6） ----
+  #
+  # 读的是**账号级状态**（不是规则级）：`items` 来自 `account_conditions`（批末快照），
+  # `labels` 由 `probe_rule_state` **现算**——两者是不同数据源，允许在 ≤1 个探测
+  # interval 窗口内不一致（契约层面明示，调用方不得假定二者同步）。
+  #
+  # 越域/不存在一律 404（与 `/accounts/{id}/ext` 同构：账号读面先做作用域判断）。
+  # 条件读不出来（DB 故障）⇒ 500，**绝不**返回空列表伪装「该账号没有任何条件」。
+  /accounts/{id}/conditions:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: GetAccountsIdConditions
+      tags: [accounts]
+      summary: 读取账号级探测条件投影（items = 批末快照；labels = probe_rule_state 现算）
+      description: |
+        `items` 是 `account_conditions` 的**批末快照**（每个 type 一行，最多两行：
+        `probe.availability` / `probe.assertion`），由 worker 批末或规则编辑/删除的
+        事件驱动刷新。`labels` 是**现算**的派生标签（当前词表只有
+        `probe.quality=degraded`：存在满足 `outcome=fail 且连续答错 ≥ 阈值` 的状态格）。
+        两者口径不同、允许短暂不一致：`items` 的 `observed_at` 是「支撑该 status 的
+        最新观测时刻」（观测集合收缩时会**回退**，那是正确值），`last_transition_at`
+        只在 status 改变时推进（批级近似）。
+        账号不存在或越出调用方作用域 ⇒ 404（不区分二者，不泄露存在性）。
+      responses:
+        '200':
+          description: 条件行 + 派生标签（无条件时 items = [] 且 labels = {}）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountConditionsResponse' }
+        default:
+          $ref: '#/components/responses/Error'
   # ---- account-model-test：单账号单模型探测（只读诊断；不落库、不计费） ----
   #
   # 请求体**不含** URL/host/路径字段：出站目标只能来自已存储的账号/模板配置。
@@ -6402,6 +6434,15 @@ components:
         #   dispatch-observer（派发观测面内部不变量）: rejected int64（观测面拒收
         #     的终态 attempt 累计；正常 0，非零 = 有 attempt 从 quality/flow 记账中
         #     丢弃，需查 Warn 日志）
+        #   probeRules（探测规则巡检，spec probe-conditions §7；全部 int64 单调计数）:
+        #     probed（SaveState 成功的状态行数——只统计真探过并写成的行；跳过/失败
+        #     行不计入）、skipped_budget（抢不到字节预算而跳过）、skipped_flight
+        #     （同账号单飞被占而跳过）、lock_missed（跨实例规则锁被占——本 tick 完全
+        #     不碰该规则）、local_unusable（规则与账号的组合本地不可用：账号已删/
+        #     模型不适用于模板/凭据缺失——不写判定列）、targets_corrupt（库内 targets
+        #     解析失败的规则被整条跳过——其它规则照跑）、conditions_refreshed（条件
+        #     投影成功重算的账号数累计）、conditions_deleted（条件投影重算时删掉的
+        #     条件行数累计——「无 fresh 观测」）
         stats:
           description: 各 worker 异构观测字段；完整字段清单见本 schema 上方 yaml 注释（与各 worker Stats() 实现同步维护）
     SnapshotState:
@@ -6973,9 +7014,97 @@ components:
     # **outcome 只有两值** pass/fail：没有 no_output、没有 probe_error、没有
     # inconclusive（初稿的四态被两次评审逐个砍掉——它们是不可达或会抹掉前值的
     # 死格）。「为什么 fail」由 reason 承载。
+    # ---- 目标选择器（spec probe-conditions §5.1）----
+    #
+    # 三维度：**维度内 OR、维度间 AND**；任一维度为空 = 不设限；三维皆空 = 该 owner
+    # 作用域内**全部**账号。规范形要求：空维度**省略键**（不写 null——`{"groups":null}`
+    # 会被库里的 shape CHECK 判 false，落库是 500 不是 400）。
+    #
+    # 引用**不做存活校验**：不存在 / 已软删 / 他人的 id 一律 200 落库，由读面的
+    # `target_summary.unmatched` 报告——写面若拒绝坏引用，写面与读面就会是两套引用判据。
+    #
+    # fail-closed：引用不匹配只是「不命中」，**绝不**放宽成「全部账号」。
+    ProbeTargets:
+      type: object
+      description: >-
+        目标选择器（三维 id 数组）。维度内 OR、维度间 AND、任一维度为空 = 不设限、
+        三维皆空 = 该 owner 名下全部账号。
+      properties:
+        groups:
+          type: array
+          items: { type: integer, format: int64 }
+          description: "分组 id 列表（去重升序；每组 ≤ 200 个，三维合计 ≤ 500 个）。空/缺省 = 本维度不设限"
+        templates:
+          type: array
+          items: { type: integer, format: int64 }
+          description: "模板 id 列表（同上限）。空/缺省 = 本维度不设限"
+        accounts:
+          type: array
+          items: { type: integer, format: int64 }
+          description: "账号 id 列表（同上限）。空/缺省 = 本维度不设限"
+    ProbeTargetSummary:
+      type: object
+      required: [groups, templates, accounts, unmatched, resolved_accounts]
+      description: >-
+        **只读派生摘要**（列表/单条读面）。数据库故障 ⇒ 整页报错，**不返回空摘要**
+        （空摘要会说「全都命中」，那是谎报）。`groups`/`templates`/`accounts` 是各维度
+        **命中 ≥1 个账号**的引用 id（升序），`unmatched` 是同维度**命中 0 个**的引用 id
+        （升序）。`unmatched` 只表示「在你作用域内匹配 0 个账号」，**不区分**不存在 /
+        他人的 / 已软删（§6 不泄露存在性）。库内 `targets` 无法解析时整个摘要留空
+        （见 `targets_corrupt`）。
+      properties:
+        groups:
+          type: array
+          items: { type: integer, format: int64 }
+          description: "本维度内命中 ≥1 个账号的分组 id（升序）"
+        templates:
+          type: array
+          items: { type: integer, format: int64 }
+          description: "本维度内命中 ≥1 个账号的模板 id（升序）"
+        accounts:
+          type: array
+          items: { type: integer, format: int64 }
+          description: "本维度内命中的账号 id（升序；命中即 1 个账号）"
+        unmatched:
+          type: object
+          required: [groups, templates, accounts]
+          description: "各维度**命中 0 个账号**的引用 id（升序；不区分不存在/他人/已软删）"
+          properties:
+            groups:
+              type: array
+              items: { type: integer, format: int64 }
+            templates:
+              type: array
+              items: { type: integer, format: int64 }
+            accounts:
+              type: array
+              items: { type: integer, format: int64 }
+        resolved_accounts:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            该选择器解析出的账号数。`null` = 未能精确计算：三维合取的计数需要一条
+            专用聚合语句（当前读面只做**每引用**的命中计数，单次往返拿不到合取基数），
+            因此仅在「选择器只用了 accounts 维」时可精确给出；其余形态返回 null
+            （不返回 0——0 会被误读成「一个账号都不探」）。
+    ProbeRuleFormat:
+      type: string
+      enum: [openai-chat, openai-responses, openai-responses-ws, anthropic]
+      description: "探测请求的文本格式（四值）。`openai-images`/`openai-search` 不进规则面"
+    ProbeRuleKind:
+      type: string
+      enum: [answer, reachability, latency]
+      # 生成名必须带前缀：裸 Answer/Latency/Reachability 会占住 handler 包命名空间。
+      x-enum-varnames: [ProbeRuleKindAnswer, ProbeRuleKindReachability, ProbeRuleKindLatency]
+      description: >-
+        断言形态：`answer` = expect_regex 匹配 output_preview（空正则 = 只要求 probe
+        成功）；`reachability` = 断言等于 availability（expect_regex 必须为空）；
+        `latency` = 成功且 latency_ms ≤ latency_budget_ms（expect_regex 必须为空、
+        budget ≥ 1）。
     ProbeRule:
       type: object
-      required: [id, owner_uid, name, model, prompt, expect_regex, interval_s, enabled, revision, created_at, updated_at, scope_effective]
+      required: [id, owner_uid, name, targets, format, kind, latency_budget_ms, model, prompt, expect_regex, interval_s, enabled, revision, created_at, updated_at, target_summary, targets_corrupt]
       properties:
         id: { type: integer, format: int64 }
         owner_uid:
@@ -6983,11 +7112,18 @@ components:
           format: int64
           description: "0 = 平台规则；>0 = 该供应商。**只读**——由创建时的调用方作用域决定，请求体不携带"
         name: { type: string, maxLength: 64 }
-        group_id:
+        targets:
+          $ref: '#/components/schemas/ProbeTargets'
+        format:
+          allOf: [{ $ref: '#/components/schemas/ProbeRuleFormat' }]
+          description: "探测请求格式；缺省 openai-chat"
+        kind:
+          allOf: [{ $ref: '#/components/schemas/ProbeRuleKind' }]
+          description: "断言形态；缺省 answer"
+        latency_budget_ms:
           type: integer
-          format: int64
-          nullable: true
-          description: "null = 该 owner 名下全部账号；非 null = 仅该分组内账号。分组被删时退化为全部账号"
+          minimum: 0
+          description: "kind=latency 的时延预算（毫秒，≥1）；其它 kind 必须为 0（DB CHECK 双向等价）"
         model: { type: string, maxLength: 128 }
         prompt:
           type: string
@@ -6996,7 +7132,7 @@ components:
         expect_regex:
           type: string
           maxLength: 1024
-          description: "空串 = 只要求 probe 成功；非空 = RE2 匹配 outout_preview。规则作者应使用锚定（正则无法区分「模型答了」与「模型复读了题目」）"
+          description: "空串 = 只要求 probe 成功；非空 = RE2 匹配 output_preview。kind != answer 时必须为空"
         interval_s:
           type: integer
           minimum: 60
@@ -7008,35 +7144,40 @@ components:
           description: "任何写操作 +1。状态格按它 fencing：旧 revision 的结论视为无记录（重新从第一轮计数）"
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
-        scope_effective:
-          type: string
-          enum: [all, group]
+        target_summary:
+          $ref: '#/components/schemas/ProbeTargetSummary'
+        targets_corrupt:
+          type: boolean
           description: >-
-            **派生字段（只读）**：这条规则**实际会探哪些账号**，由后端用与巡检完全
-            相同的分组存活解析（resolveProbeRuleGroupID）算出。
-            `all` = 该 owner 名下全部账号（含 `group_id` 非 null 但那个分组已被软删
-            / 已不存在的情形——此时 `group_id` 仍指着旧 id，界面必须提示「已删除 →
-            当前探全部账号」）；`group` = 仅 `group_id` 指向的那个存活分组。
-            **界面必须渲染这个值，不得用 `group_id == null` 自行推断作用域**：
-            软删之后两者分叉，自行推断会让列表写「分组 #N」而实际探全部账号。
-            写入面不接收该字段（`ProbeRuleInput` 里没有它）。
+            **只读标记**：库内 `targets` 无法解析（元素类型无 DB 约束，脏值可达）。为真时
+            `targets` 返回 `{}` 且整个行为面**拒跑**（`/probe-rules/{id}/run` 与成员校验
+            一律 400 `rule targets unreadable; PUT to repair`）——空选择器的语义是「探全部
+            账号」，把脏值当空选择器求解正是 fail-open。写面 PUT 是全量替换，修它不需要
+            先读懂旧值。
     ProbeRuleInput:
       type: object
       required: [name, model, prompt]
       description: 建/改规则的请求体。**不含 owner_uid / revision / 时间戳**
       properties:
         name: { type: string, minLength: 1, maxLength: 64 }
-        group_id:
+        targets:
+          $ref: '#/components/schemas/ProbeTargets'
+        format:
+          allOf: [{ $ref: '#/components/schemas/ProbeRuleFormat' }]
+          description: "缺省 openai-chat"
+        kind:
+          allOf: [{ $ref: '#/components/schemas/ProbeRuleKind' }]
+          description: "缺省 answer"
+        latency_budget_ms:
           type: integer
-          format: int64
-          nullable: true
-          description: "null/缺省/0 = 该 owner 名下全部账号；n>0 = 该分组。注意：group_id 是 groups 表的外键，0 不是合法分组 id —— 存储面只有 NULL/>0 两态，传 0 会被归一成 NULL（= 全部账号）。「仅未分组」不是规则的合法作用域：若确实只想探测未分组账号，用 GET 的 group_id=0 查询筛选，不要写在规则上。"
+          minimum: 0
+          description: "kind=latency 时必填 ≥1；其它 kind 缺省 0 且必须为 0"
         model: { type: string, minLength: 1, maxLength: 128 }
         prompt: { type: string, minLength: 1, maxLength: 8192 }
         expect_regex:
           type: string
           maxLength: 1024
-          description: "空串/缺省 = 只要求 probe 成功。非空必须是可编译的 RE2（坏正则在写入时拒绝）"
+          description: "空串/缺省 = 只要求 probe 成功。非空必须是可编译的 RE2（坏正则在写入时拒绝）；kind != answer 时必须为空"
         interval_s:
           type: integer
           minimum: 60
@@ -7053,10 +7194,13 @@ components:
           items: { $ref: '#/components/schemas/ProbeRule' }
     ProbeRuleState:
       type: object
-      required: [rule_id, account_id, rule_name, account_name, outcome, consecutive_failures, consecutive_answer_failures, degraded, observed_at, next_due_at]
+      required: [rule_id, account_id, rule_name, account_name, outcome, consecutive_failures, consecutive_answer_failures, degraded, observed_at, next_due_at, availability_status, assertion_status, latency_ms, status_code, error_class, preview_truncated, probed_at]
       description: >-
         一个「账号 × 规则」状态格。**只存最新结论**，不存历史。
         它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。
+        前半是**兼容镜像**（outcome/reason/计数，取值规则与 0007 逐条等价），
+        后半是 0008 新增的**观测事实列**（availability/assertion/latency/status_code/
+        error_class/preview_truncated/probed_at）——条件投影的唯一输入。
       properties:
         rule_id: { type: integer, format: int64 }
         account_id: { type: integer, format: int64 }
@@ -7072,27 +7216,27 @@ components:
         outcome:
           type: string
           enum: [pass, fail]
-          description: "pass = probe 成功且正则匹配（或无正则）；fail = 没拿到预期答案（**含 probe 未成功、含 preview 被截断**）"
+          description: "**兼容镜像**：由事实列派生（assertion_status='true' ⇒ pass；否则 fail）。既有读面/筛选语义不变"
         reason:
           type: string
           description: >-
-            outcome=fail 时的原因。空串 = probe 成功但正则不匹配（**唯一驱动降智的情形**）；
-            否则是 domain.ProbeError* 固定文案（probe timed out / upstream rate limited /
-            upstream response missing usable output / codex access token expired …）或
-            'preview truncated'。**不筛选、不归类、原样返回**——由运维判断这是账号问题
-            还是我们的问题。
+            **兼容镜像**：由事实列与计数派生（写入期镜像）。空串 = probe 成功但断言不成立
+            （kind=answer 的「答错」，**唯一驱动降智的情形**）；否则是 domain.ProbeError*
+            固定文案（probe timed out / upstream rate limited / upstream response missing
+            usable output / codex access token expired …）或 'preview truncated'。
+            **不筛选、不归类、原样返回**——由运维判断这是账号问题还是我们的问题。
         consecutive_failures:
           type: integer
           description: "**所有** fail 的连续次数（含凭据/限流等未拿到答案的情形）"
         consecutive_answer_failures:
           type: integer
           description: >-
-            只统计「模型答了但答错」的连续次数（reason 为空串的 fail）。
-            凭据过期、限流、超时等**不计入**——那些情况下模型质量未知，标降智是
-            报告一个没测过的结论。
+            只统计「模型答了但答错」的连续次数（reason 为空串的 fail），且**只由
+            kind=answer 的规则推进**。凭据过期、限流、超时等**不计入**——那些情况下
+            模型质量未知，标降智是报告一个没测过的结论。
         degraded:
           type: boolean
-          description: "**派生字段**：outcome==fail 且 consecutive_answer_failures >= 3。不参与路由/调度，不摘账号"
+          description: "**派生字段**：outcome==fail 且 consecutive_answer_failures >= domain.ProbeDegradedThreshold()。不参与路由/调度，不摘账号"
         rule_revision: { type: integer, format: int64 }
         identity_revision: { type: integer, format: int64 }
         observed_at: { type: string, format: date-time }
@@ -7100,6 +7244,34 @@ components:
           type: string
           format: date-time
           description: "下一次到期时刻。**持久化**：跳过（抢不到预算/单飞）时也会推进，否则形成饥饿环"
+        availability_status:
+          allOf: [{ $ref: '#/components/schemas/ProbeConditionStatus' }]
+          description: >-
+            上游是否可当此账号的可用端点。`false` 只装「确定性、重试也不会变的账号/端点
+            事实」（凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/我方 origin 拦截/凭据
+            过期）；超时/限流/取消/过大/预览类一律 `unknown`（本次没测出来）。
+        assertion_status:
+          allOf: [{ $ref: '#/components/schemas/ProbeConditionStatus' }]
+          description: >-
+            该规则的断言是否成立。kind=reachability ⇒ 等于 availability；其余 kind 在
+            probe 未成功或 output_preview 被 64 KiB 上限截断时是 `unknown`。
+        latency_ms: { type: integer, format: int64, description: "本次探测实测时延（毫秒；本地失败也记实测值）" }
+        status_code: { type: integer, description: "上游 HTTP 状态码（0 = 没拿到响应）" }
+        error_class:
+          type: string
+          description: "固定错误文案（domain.ProbeError* 白名单）；成功路径恒空串。**不新增**自由文本"
+        preview_truncated:
+          type: boolean
+          description: "output_preview 是否被 64 KiB 上限截断（断言因此降级为 unknown）。与 body 上限位不是同一个位"
+        probed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            **真观测**时刻（null = 从未真探过；0008 之前的遗留行恒 null）。
+            它与 `observed_at` 是两个位：`observed_at` 会被「跳过」路径（抢不到
+            预算/单飞）推进，`probed_at` 只在真的探过并写成状态行时才变。**新鲜度
+            判定只认这个字段**。
     ProbeRuleStateListResponse:
       type: object
       required: [items, total]
@@ -7151,3 +7323,72 @@ components:
         consecutive_failures: { type: integer }
         consecutive_answer_failures: { type: integer }
         degraded: { type: boolean }
+
+    # ---- 账号级条件投影（spec probe-conditions §4.2/§4.3/§5.3）----
+    #
+    # 词表唯一来源是 domain.ProbeConditionType*/ProbeConditionStatus*；DB 的
+    # CHECK 是兜底而不是第二份定义。`reason` 只装固定词表（domain.ProbeError* /
+    # ProbeReason*），空串 = 无原因——**prompt/expect_regex 永不进这张表**。
+    ProbeConditionStatus:
+      type: string
+      enum: ["true", "false", "unknown"]
+      # 生成名必须带前缀：裸 True/False/Unknown 会占住 handler 包的导出命名空间。
+      x-enum-varnames: [ProbeConditionStatusTrue, ProbeConditionStatusFalse, ProbeConditionStatusUnknown]
+      description: "三态：true = 成立；false = 确定性否证；unknown = 本次没测出来（不是 false）"
+    AccountCondition:
+      type: object
+      required: [account_id, type, status, reason, observed_at, last_transition_at, observed_generation]
+      description: >-
+        账号级条件投影的一行（`account_conditions`）。只存最新值、不落观测历史。
+        两个时间戳**都非单调**：`observed_at` 是支撑该 status 的观测集合里
+        MAX(probed_at)——规则被删/改/停用后观测集合收缩，它会**回退**（回退是正确值，
+        不是陈旧）；`last_transition_at` 是**批级近似**（最近一次 status 改变时那一批
+        的 observed_at）。
+      properties:
+        account_id: { type: integer, format: int64 }
+        type:
+          type: string
+          enum: [probe.availability, probe.assertion]
+          x-enum-varnames: [AccountConditionTypeAvailability, AccountConditionTypeAssertion]
+          description: "condition type（`probe.availability` = 上游可用性；`probe.assertion` = 该规则断言是否成立，多规则时取 worst-of）"
+        status:
+          allOf: [{ $ref: '#/components/schemas/ProbeConditionStatus' }]
+          description: "worst-of 三态（false > unknown > true）；同 worst 内取 rule_id 最小者的 reason"
+        reason:
+          type: string
+          description: "固定词表（domain.ProbeError* / ProbeReason*）；空串 = 无原因。`probe.availability` 只在 false 时填 error_class"
+        observed_at:
+          type: string
+          format: date-time
+          description: "支撑该 status 的最新观测时刻（MAX(probed_at)；观测集合收缩时**会回退**）"
+        last_transition_at:
+          type: string
+          format: date-time
+          description: "最近一次 status 改变时该批的 observed_at（status 不变则保持不变；收缩重算把 status 改回较早观测的值时它也随之提前）"
+        observed_generation:
+          type: integer
+          format: int64
+          description: "聚合时账号的 identity_revision（读面据此识别「这条条件早于账号身份变更」）"
+    AccountConditionsResponse:
+      type: object
+      required: [items, labels]
+      description: >-
+        `items` 来自 `account_conditions`（**批末快照**）；`labels` 由
+        `probe_rule_state` **现算**，判据与聚合**同源**（同一 fresh 片段：`probed_at`
+        非空 + 规则/身份代际双向 fencing）。两者是**不同时点**的同一份观测：允许在
+        ≤1 个探测 interval 窗口内不一致，且方向恒为 **labels 不旧于 items**（现算值
+        反映读时刻，items 反映最近一次刷新；现算值不可能比快照更旧）。调用方不得假定
+        二者同步。
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AccountCondition' }
+          description: "条件行（每个 type 至多一行；无观测 = []）"
+        labels:
+          type: object
+          additionalProperties: { type: string }
+          description: >-
+            现算的派生标签。当前词表：`probe.quality=degraded` ⇔ 该账号存在 **fresh**
+            状态格（`probed_at` 非空且规则/身份代际双向 fencing 通过）满足
+            `outcome=fail 且连续答错 ≥ 阈值`（阈值只取
+            `domain.ProbeDegradedThreshold()`，前端不得复制这个数字）。空对象 = 无标签。

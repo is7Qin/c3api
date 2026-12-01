@@ -62,13 +62,13 @@ func TestAdoptSnapshotThenUpAddsRequestPatch(t *testing.T) {
 			require.Equal(t, ModeReadonly, Decide(verdict).Mode,
 				"head %d < RequiredVersion %d 必须 readonly（不是运行期 42703）", tc.upTo, RequiredVersion)
 
-			// 升到 head（8）：0004/0005/0006/0007/0008 全部落地（0001 收养还顺带补
-			// 0002/0003）。其中 0006 是 main 的 tier-force、0007 是本支的 probe_rules、
-			// 0008 是分组价格覆盖的两张 raw SQL 表。
+			// 升到 head（9）：0004/0005/0006/0007/0008/0009 全部落地（0001 收养还顺带补
+			// 0002/0003）。其中 0006 是 main 的 tier-force、0007 是 probe_rules、
+			// 0008 是 probe 面的观测事实列与 account_conditions、0009 是分组价格覆盖的两张 raw SQL 表。
 			res, err := Up(ctx, db, UpOptions{})
 			require.NoError(t, err)
-			require.Equal(t, int64(8), res.To)
-			require.Equal(t, versionRange(1, 8), appliedVersions(t, db))
+			require.Equal(t, int64(9), res.To)
+			require.Equal(t, versionRange(1, 9), appliedVersions(t, db))
 
 			verdict, err = Verify(ctx, db)
 			require.NoError(t, err)

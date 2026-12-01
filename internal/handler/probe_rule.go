@@ -154,60 +154,125 @@ func (h *AdminAPI) PostProbeRulesIdRun(w http.ResponseWriter, r *http.Request, i
 		test := accountTestResult(res.Test, res.TestRaw, res.Echo)
 		out.Test = &test
 	}
-	if res.Verdict != nil {
-		out.Verdict = probeRuleVerdictView(*res.Verdict)
+	if res.Observation != nil {
+		out.Verdict = probeRuleVerdictView(*res.Observation)
 	}
 	httpface.WriteJSON(w, http.StatusOK, out)
 }
 
 // ---- 契约投影（domain ↔ openapi 生成类型）----
 
-// probeRuleView 把 domain.ProbeRule 投影成契约对象。
-func probeRuleView(rule domain.ProbeRule) ProbeRule {
+// probeRuleView 把服务面的读面投影成契约对象。
+//
+// 这里是**纯搬运**：unmatched/target_summary 的判据在 service/repository（选择器
+// 谓词唯一实现），handler 只把 id 列表搬进契约形状；任何「哪些引用算未命中」的判断
+// 写在这层都是第二份真值。
+func probeRuleView(view service.ProbeRuleView) ProbeRule {
+	rule := view.Rule
 	return ProbeRule{
-		Id:          rule.ID,
-		OwnerUid:    rule.OwnerUID,
-		Name:        rule.Name,
-		GroupId:     rule.GroupID,
-		Model:       rule.Model,
-		Prompt:      rule.Prompt,
-		ExpectRegex: rule.ExpectRegex,
-		IntervalS:   rule.IntervalS,
-		Enabled:     rule.Enabled,
-		Revision:    rule.Revision,
-		CreatedAt:   rule.CreatedAt,
-		UpdatedAt:   rule.UpdatedAt,
-		// ScopeEffective 原样透传**后端算好的**有效作用域：界面只渲染，不判断
-		// （C1）。这里刻意不做任何 fallback（例如 `if GroupId == nil`）——那会在
-		// handler 里再造一份「作用域是什么」的判断，而 handler 拿不到分组行。
-		ScopeEffective: probeRuleScopeView(rule.ScopeEffective),
+		Id:              rule.ID,
+		OwnerUid:        rule.OwnerUID,
+		Name:            rule.Name,
+		Targets:         probeTargetsView(rule.Targets),
+		Format:          ProbeRuleFormat(rule.Format),
+		Kind:            ProbeRuleKind(rule.Kind),
+		LatencyBudgetMs: rule.LatencyBudgetMS,
+		Model:           rule.Model,
+		Prompt:          rule.Prompt,
+		ExpectRegex:     rule.ExpectRegex,
+		IntervalS:       rule.IntervalS,
+		Enabled:         rule.Enabled,
+		Revision:        rule.Revision,
+		CreatedAt:       rule.CreatedAt,
+		UpdatedAt:       rule.UpdatedAt,
+		TargetSummary:   probeTargetSummaryView(view.Summary),
+		TargetsCorrupt:  view.TargetsCorrupt,
 	}
 }
 
-// probeRuleScopeView 把 domain 的作用域词翻成契约枚举。
+// probeTargetsView 把值类型选择器投影成契约对象。
 //
-// 空串（service 未标注）落到 **all**：那不是「碰巧安全」，而是唯一说得通的方向
-// ——「全部账号」是退化态（分组被软删后巡检就是这么做的），报 all 只会让界面
-// 提示「作用域可能比你预期的宽」；报 group 则会让界面继续写「分组 #N」，那正是
-// C1 的缺陷本身。因此未知值一律保守地报 all。
-func probeRuleScopeView(scope string) ProbeRuleScopeEffective {
-	if scope == domain.ProbeScopeGroup {
-		return ProbeRuleScopeEffectiveGroup
+// 空维度映射成 **nil 指针**（生成的 `*[]int64` + omitempty ⇒ 省略键）：契约与库内
+// 规范形都要求「空维度省略键」，写 null 或 [] 都会让读面的形状与写面分叉（而
+// `{"groups":null}` 在库里会被 shape CHECK 判 false）。
+//
+// 每个 slice 都**拷贝**：契约对象不该与服务面共享底层数组（同一份 rule 会被多次
+// 投影，任何一处的 append 都会污染另一处）。
+func probeTargetsView(targets domain.ProbeTargets) ProbeTargets {
+	out := ProbeTargets{}
+	if len(targets.Groups) > 0 {
+		ids := append([]int64(nil), targets.Groups...)
+		out.Groups = &ids
 	}
-	return ProbeRuleScopeEffectiveAll
+	if len(targets.Templates) > 0 {
+		ids := append([]int64(nil), targets.Templates...)
+		out.Templates = &ids
+	}
+	if len(targets.Accounts) > 0 {
+		ids := append([]int64(nil), targets.Accounts...)
+		out.Accounts = &ids
+	}
+	return out
+}
+
+// probeTargetsFrom 把契约入参投影成值类型选择器。
+//
+// `targets` / `groups` / `templates` / `accounts` 缺席或为 null ⇒ nil（= 该维度不设限）。
+// 这正是 A6 的「`groups:null` ⇒ 归一为省略键」在 handler 侧的入口：规范化与落库
+// 字节由 domain.CanonicalTargets / MarshalTargets 决定，这一层不拼 JSON。
+func probeTargetsFrom(in ProbeTargets) domain.ProbeTargets {
+	out := domain.ProbeTargets{}
+	if in.Groups != nil {
+		out.Groups = append([]int64(nil), (*in.Groups)...)
+	}
+	if in.Templates != nil {
+		out.Templates = append([]int64(nil), (*in.Templates)...)
+	}
+	if in.Accounts != nil {
+		out.Accounts = append([]int64(nil), (*in.Accounts)...)
+	}
+	return out
+}
+
+// probeTargetSummaryView 把摘要投影成契约对象（三个维度恒非 nil——契约 required，
+// JSON 的 null 与 [] 在前端是两种形状）。
+func probeTargetSummaryView(summary service.ProbeTargetSummary) ProbeTargetSummary {
+	out := ProbeTargetSummary{
+		Groups:           nonNilProbeIDs(summary.Groups),
+		Templates:        nonNilProbeIDs(summary.Templates),
+		Accounts:         nonNilProbeIDs(summary.Accounts),
+		ResolvedAccounts: summary.ResolvedAccounts,
+	}
+	out.Unmatched.Groups = nonNilProbeIDs(summary.Unmatched.Groups)
+	out.Unmatched.Templates = nonNilProbeIDs(summary.Unmatched.Templates)
+	out.Unmatched.Accounts = nonNilProbeIDs(summary.Unmatched.Accounts)
+	return out
+}
+
+// nonNilProbeIDs 把 nil slice 归一成空数组（契约对象里 required 的数组不得是 null）。
+func nonNilProbeIDs(ids []int64) []int64 {
+	if ids == nil {
+		return []int64{}
+	}
+	return ids
 }
 
 // probeRuleInputFrom 把契约入参投影成 service 入参。
 //
 // 三个可选字段的缺省值在这里定（而不是 service）：enabled 缺省 true、interval
-// 缺省交给 service（0 ⇒ service 取默认值）、expect_regex 缺省空串。
+// 缺省交给 service（0 ⇒ service 取默认值）、expect_regex 缺省空串。format/kind 的
+// 零值归一也在 service（零值语义 = DB 默认值，两处必须同源）。
 func probeRuleInputFrom(in ProbeRuleInput) service.ProbeRuleInput {
 	out := service.ProbeRuleInput{
 		Name:    in.Name,
-		GroupID: in.GroupId,
 		Model:   in.Model,
 		Prompt:  in.Prompt,
 		Enabled: true,
+	}
+	// targets 整体缺席/null = 空选择器（该 owner 名下全部账号）；三个维度的
+	// 缺席/null 同样 = 不设限（见 probeTargetsFrom）。
+	if in.Targets != nil {
+		out.Targets = probeTargetsFrom(*in.Targets)
 	}
 	if in.ExpectRegex != nil {
 		out.ExpectRegex = *in.ExpectRegex
@@ -218,10 +283,22 @@ func probeRuleInputFrom(in ProbeRuleInput) service.ProbeRuleInput {
 	if in.Enabled != nil {
 		out.Enabled = *in.Enabled
 	}
+	if in.Format != nil {
+		out.Format = domain.RequestFormat(*in.Format)
+	}
+	if in.Kind != nil {
+		out.Kind = string(*in.Kind)
+	}
+	if in.LatencyBudgetMs != nil {
+		out.LatencyBudgetMS = *in.LatencyBudgetMs
+	}
 	return out
 }
 
 // probeRuleStateView 把状态格投影成契约对象（degraded 是派生字段，前端不重复算阈值）。
+//
+// 七个事实列随行返回（§4.3 允许读面增选）：观测面板要能显示「这次到底看到了什么」，
+// 而不只是二值结论。probed_at 可空（0008 之前的遗留行恒 null）。
 func probeRuleStateView(state domain.ProbeRuleState) ProbeRuleState {
 	reason := state.Reason
 	ruleRevision := state.RuleRevision
@@ -242,18 +319,28 @@ func probeRuleStateView(state domain.ProbeRuleState) ProbeRuleState {
 		IdentityRevision:          &identityRevision,
 		ObservedAt:                state.ObservedAt,
 		NextDueAt:                 state.NextDueAt,
+		AvailabilityStatus:        probeConditionStatusView(state.AvailabilityStatus),
+		AssertionStatus:           probeConditionStatusView(state.AssertionStatus),
+		LatencyMs:                 state.LatencyMS,
+		StatusCode:                state.StatusCode,
+		ErrorClass:                state.ErrorClass,
+		PreviewTruncated:          state.PreviewTruncated,
+		ProbedAt:                  state.ProbedAt,
 	}
 }
 
-// probeRuleVerdictView 把判定旁注投影成契约对象。
-func probeRuleVerdictView(v domain.ProbeVerdict) *ProbeRuleVerdict {
-	reason := v.Reason
+// probeRuleVerdictView 把观测旁注投影成契约对象。
+//
+// 旁注与巡检写入的判定是**同一个** domain.Observe 输出（§5.2）：degraded 同样由
+// domain 的派生判据给出（Observation.IsDegraded 转发 ProbeRuleState.IsDegraded），
+// 阈值与比较表达式不在这一层复制。
+func probeRuleVerdictView(obs domain.Observation) *ProbeRuleVerdict {
+	reason := obs.Reason
 	return &ProbeRuleVerdict{
-		Outcome:                   ProbeRuleVerdictOutcome(v.Outcome),
+		Outcome:                   ProbeRuleVerdictOutcome(obs.Outcome),
 		Reason:                    &reason,
-		ConsecutiveFailures:       v.ConsecutiveFailures,
-		ConsecutiveAnswerFailures: v.ConsecutiveAnswerFailures,
-		Degraded: v.Outcome == domain.ProbeOutcomeFail &&
-			v.ConsecutiveAnswerFailures >= domain.ProbeDegradedThreshold(),
+		ConsecutiveFailures:       obs.ConsecutiveFailures,
+		ConsecutiveAnswerFailures: obs.ConsecutiveAnswerFailures,
+		Degraded:                  obs.IsDegraded(),
 	}
 }

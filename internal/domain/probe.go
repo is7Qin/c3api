@@ -116,6 +116,57 @@ const (
 	ProbeErrorImageURLTooLarge    = "probe image url exceeds 6 MiB"
 )
 
+// ProbeErrorAvailability 把固定错误分类映射成 availability 三态（spec §5.2）。
+//
+// 口径是「**确定性、重试也不会变的账号/端点事实**」：
+//
+//	false   —— 凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/我方 origin 拦截/
+//	           凭据过期。这些事实换一次重试也一样，可以据此说「这个账号此刻不能
+//	           当这个端点用」。BlockedRedirect 与 UpstreamRedirect 同族，都是
+//	           base_url 配错的确定性症状；CodexTokenExpired 是确定性凭据事实。
+//	unknown —— 其余 19 条：超时/取消/繁忙/限流/流式失败/无可用输出/响应体或输入
+//	           超限/图片取图与校验类/输入为空。它们回答的是「这次没测出来」，不
+//	           「这个账号坏了」。把它们当 false 会制造一批看起来坏掉的账号。
+//
+// 表外值（含空串）一律 unknown：availability=false 是**会被聚合进账号条件**的
+// 断言，任何新增常量都必须在这里显式登记才能获得 false 语义，漏登记只会退化成
+// 「暂不可判定」——这是唯一安全的默认值。穷举由
+// TestObserveCoversProbeErrorVocabulary 逐常量钉住。
+func ProbeErrorAvailability(class string) string {
+	switch class {
+	case ProbeErrorUpstreamAuth,
+		ProbeErrorUpstreamNotFound,
+		ProbeErrorUpstreamRejected,
+		ProbeErrorUpstream,
+		ProbeErrorUpstreamRedirect,
+		ProbeErrorBlockedRedirect,
+		ProbeErrorCodexTokenExpired:
+		return ProbeConditionStatusFalse
+	case ProbeErrorRequestFailed,
+		ProbeErrorTimedOut,
+		ProbeErrorCanceled,
+		ProbeErrorBusy,
+		ProbeErrorUpstreamRateLimit,
+		ProbeErrorNoUsableOutput,
+		ProbeErrorStreamFailed,
+		ProbeErrorBodyTooLarge,
+		ProbeErrorImageBodyTooLarge,
+		ProbeErrorImageFetchFailed,
+		ProbeErrorImageInvalid,
+		ProbeErrorImageTooLarge,
+		ProbeErrorInputEmpty,
+		ProbeErrorInputTooLarge,
+		ProbeErrorImageModeInvalid,
+		ProbeErrorImageModeUnexpected,
+		ProbeErrorImageURLRequired,
+		ProbeErrorImageURLInvalid,
+		ProbeErrorImageURLTooLarge:
+		return ProbeConditionStatusUnknown
+	default:
+		return ProbeConditionStatusUnknown
+	}
+}
+
 // ValidProbeImageMIME 校验会被写入 multipart part 头的图片 MIME：必须是
 // image/<subtype>，且不得含 CR/LF 或其他 C0/DEL 控制字符。mime/multipart 会把
 // Content-Type 原样写进 part 头，data URL 元数据里的 CRLF 可注入额外头。

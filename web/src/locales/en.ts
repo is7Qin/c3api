@@ -15,7 +15,32 @@ export default {
     "loadFailed": "Failed to load: {{message}}",
     "logout": "Log out",
     "back": "Back",
-    "close": "Close"
+    "close": "Close",
+    "relative": {
+      "now": "just now",
+      "minutes": "{{count}} min ago",
+      "hours": "{{count}} h ago",
+      "days": "{{count}} d ago"
+    }
+  },
+  "probeConditions": {
+    "title": "Probe conditions",
+    "snapshotHint": "Two sources by design: the condition rows are a batch-end snapshot and the derived labels are computed live, so they may disagree for up to one probe interval — that is not an error.",
+    "empty": "No condition projection yet (no enabled rule has probed this account)",
+    "never": "never",
+    "observedAt": "Last observed",
+    "lastTransitionAt": "Last transition",
+    "degraded": "degraded",
+    "degradedHint": "This account has cells where the model answered but was wrong, repeatedly past the threshold. The threshold is a backend constant only (the frontend must not copy that number), and only “answer” rules advance it.",
+    "type": {
+      "availability": "Upstream availability",
+      "assertion": "Assertion"
+    },
+    "status": {
+      "true": "holds",
+      "false": "fails",
+      "unknown": "unknown"
+    }
   },
   "probeRules": {
     "title": "Probe rules",
@@ -45,35 +70,65 @@ export default {
       "name": "Name",
       "model": "Model",
       "interval": "Interval",
-      "scope": "Account scope",
+      "targets": "Targets",
       "enabled": "Status",
       "actions": "Actions"
     },
-    "scope": {
-      "all": "All accounts",
-      "group": "Group #{{id}}",
-      "groupDeleted": "Group #{{id}} (deleted)",
-      "groupDeletedNowAll": "Group #{{id}} (deleted → probing all accounts)",
-      "deletedHint": "This group has been deleted, so the rule now probes every account owned by the same owner — wider than before. Rebind it to a live group, or switch it to \"All accounts\", to clear this notice."
+    "targets": {
+      "groups": "Groups",
+      "templates": "Templates",
+      "accounts": "Accounts",
+      "all": "All accounts (unscoped)",
+      "allHint": "All three dimensions empty = probe **every account** the owner has. It does not mean “probe nothing”.",
+      "dimensionHint": "Ids within one dimension are OR-ed; the three dimensions are AND-ed.",
+      "pickerHint": "The ids you tick replace this dimension wholesale: saving is a full replacement, never an append.",
+      "noOptions": "No options available (empty list or failed to load)",
+      "resolved": "{{count}} accounts matched",
+      "resolvedUnknown": "Match count needs the backend aggregate (exact only for an accounts-only selector)",
+      "unmatched": "Unmatched: {{refs}}",
+      "unmatchedHint": "These references match 0 accounts inside your scope (missing / deleted / owned by someone else). Fail-closed: they do **not** degrade to “all accounts”, so this rule really skips those targets.",
+      "corrupt": "Targets unreadable — save the rule again",
+      "corruptHint": "The stored targets cannot be parsed (element types have no DB constraint, so corrupt values are reachable). Reads return an empty selector and the behaviour surface refuses to run (400); saving the rule from “Edit” repairs it — PUT is a full replacement, so the old value never has to be understood.",
+      "staleSelected": "Selected but not in the list (out of list range or deleted) — click to remove:",
+      "removeStale": "Remove this id from the selector"
     },
     "fields": {
       "prompt": "Question",
       "promptHint": "The model sees only this text. Ask for a bare number: the preview channel redacts URLs, so a correct answer containing a link would be judged wrong.",
       "expectRegex": "Expected answer (regex, optional)",
       "expectRegexHint": "Leave empty to accept any answer. Anchor it (^...$): a regex cannot tell an answer apart from the model repeating the question.",
+      "expectRegexDisabled": "This field plays no part in the selected assertion kind (the backend rejects a non-empty value), so it is disabled.",
       "interval": "Interval (seconds)",
-      "intervalHint": "At least 60 seconds. A shorter interval burns tokens continuously and stresses the upstream account."
+      "intervalHint": "At least 60 seconds. A shorter interval burns tokens continuously and stresses the upstream account.",
+      "format": "Request format",
+      "formatHint": "One of the four text formats. Image / search targets have no assertable output semantics, so they are not available on rules.",
+      "kind": "Assertion kind",
+      "kindHint": "Answer = the expected regex must match the reply; reachability = upstream can serve this account as an endpoint; latency = success within the budget.",
+      "latencyBudget": "Latency budget (ms)",
+      "latencyBudgetHint": "Required only for the latency kind (≥1); every other kind must leave it empty — the backend checks both directions, so a non-zero value is a 400.",
+      "latencyBudgetRequired": "The latency kind requires a budget of at least 1 ms."
     },
     "grid": {
       "title": "Grid",
-      "subtitle": "Rows are accounts, columns are rules. Red = the model answered but was wrong (three in a row marks it degraded); amber = no answer (credentials/rate limit/timeout), so model quality is unknown; grey = output was truncated; “not probed” = never ran.",
+      "subtitle": "Rows are accounts, columns are rules. Red = the model answered but was wrong (three in a row marks it degraded); amber = no answer (credentials/rate limit/timeout), so model quality is unknown; grey = output was truncated; “not probed” = never ran. Under each cell are the observation facts: availability / assertion state plus how long ago the last real probe happened.",
       "account": "Account",
       "empty": "No cells yet",
       "noState": "not probed",
       "pass": "pass",
       "answerFail": "wrong answer",
       "truncated": "truncated",
-      "noAnswer": "no answer"
+      "noAnswer": "no answer",
+      "availability": "avail",
+      "assertion": "assert",
+      "neverProbed": "never probed",
+      "availabilityHint": "Whether upstream can serve this account as a usable endpoint. false only carries deterministic account/endpoint facts (credentials rejected / endpoint or model missing / request rejected / 5xx / redirect / expired credentials); timeouts, rate limits, cancels and oversized payloads stay unknown (nothing was measured this round).",
+      "assertionHint": "Whether this rule's assertion holds (its shape depends on the rule). Reachability mirrors availability; other kinds report unknown when the probe failed or the output preview was truncated — unknown is not false.",
+      "probedAtHint": "Real observation time, relative to now. null = never really probed (that differs from “the probe was skipped”: skipping only advances the due time and leaves this value alone)."
+    },
+    "kind": {
+      "answer": "Answer match",
+      "reachability": "Reachability",
+      "latency": "Latency"
     },
     "verdict": {
       "outcome": "Verdict",

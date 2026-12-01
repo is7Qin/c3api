@@ -198,6 +198,12 @@ export class ApiClient {
   deleteGroupPriceOverride = (id: number, model: string) => this.request<components['schemas']['DeletedResponse']>(`/groups/${id}/prices/entry`, { method: 'DELETE', params: toQuery({ model }) })
   getAccountGroups = (id: number) => this.request<components['schemas']['AccountGroupsResponse']>(`/accounts/${id}/groups`)
   getAccountExt = (id: number) => this.request<components['schemas']['AccountExt']>(`/accounts/${id}/ext`)
+  // 账号级探测条件投影（spec probe-conditions §4.2）：`items` = `account_conditions`
+  // 的**批末快照**，`labels` 由 `probe_rule_state` **现算**。两者不同数据源，允许
+  // 在 ≤1 个探测 interval 窗口内不一致——调用方不得把它当成错误或做前端「对账」。
+  // 供应商面无该端点（spec §11 U7）⇒ 只在管理面作用域调用。
+  getAccountConditions = (id: number) =>
+    this.request<components['schemas']['AccountConditionsResponse']>(`/accounts/${id}/conditions`)
   putAccountExt = (id: number, b: components['schemas']['AccountExt']) => this.request<components['schemas']['AccountExt']>(`/accounts/${id}/ext`, { method: 'PUT', body: JSON.stringify(b) })
   // —— 账号用量聚合：窗口与 from/to 恰择一（无「缺省 = 当天」）。预设发
   //     window 时长串（服务端自持 now 取整点）；自定义绝对区间发 from+to。

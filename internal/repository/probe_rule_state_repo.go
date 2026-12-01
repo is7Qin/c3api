@@ -88,20 +88,18 @@ type ProbeRuleStateRepo struct {
 	pool *pgxpool.Pool
 }
 
-// dueAndMissingOwnerSQL / dueAndMissingAdminSQL 是**两条独立 SQL**（不是一条带
-// 条件阀）。owner 谓词「拼」还是「不拼」是结构差异，不是参数取值差异：
+// dueAndMissingSelect 是 DueAndMissing 的**唯一**整行 SQL 模板。
 //
-//	情形 A（供应商面 scope.Set=true）：拼 `AND a.supplier_user_id = $3`，
-//	  参数 $4=groupID、$5=now、$6=limit。
-//	情形 B（管理面 scope.Set=false）：**整行删掉**，参数序号整体前移
-//	  （$3=groupID、$4=now、$5=limit）。
+// 历史：0007 时代这里是**两条**完整 SQL（供应商面 / 管理面），因为「拼 owner 谓词」
+// 与「不拼」被当成结构差异。probe-conditions 把选择器谓词抽成
+// probeTargetPredicate（唯一实现）之后，owner 谓词变成了那个片段的一部分，模板只剩
+// 一条：`%s` 是选择器片段（含 owner），`$%d` 是 now / limit 的参数序号。参数序号由
+// dueAndMissingQuery 按片段的实际参数个数算，因此供应商面与管理面各自编号仍自洽。
 //
-// ⚠ **不能传 `$N = 0` 代替省略**：`supplier_user_id = 0` 不匹配任何行（NULL 也不
-// 匹配 `=`），会把平台账号与所有供应商账号一起静默丢光。这是本条唯一想防的错误。
-// 因为参数序号会变，实现必须是「先选模板再 bind」，不能「先 bind 再拼串」——后者
-// 会绑定多余参数导致参数错位（静默取错值）。
+// ⚠ **不能传 `$N = 0` 代替省略 owner**：`supplier_user_id = 0` 不匹配任何行（NULL
+// 也不匹配 `=`），会把平台账号与所有供应商账号一起静默丢光。这是本条唯一想防的错误。
 //
-// 共同部分的三个要点：
+// 模板的三个要点（与 0007 相同、不得回退）：
 //
 //  1. 驱动表是 **accounts**，状态表只 LEFT JOIN。反过来（状态表驱动）必然漏掉
 //     没有状态行的账号 ⇒ 首次探测永远不发生（B1）。
@@ -127,12 +125,6 @@ LEFT JOIN public.probe_rule_state st
 WHERE a.enabled
   AND a.deleted_at IS NULL
   %s
-  AND ($%d::bigint IS NULL
-       OR ($%d = 0 AND NOT EXISTS (
-             SELECT 1 FROM public.account_groups g WHERE g.account_id = a.id))
-       OR ($%d > 0 AND EXISTS (
-             SELECT 1 FROM public.account_groups g
-              WHERE g.account_id = a.id AND g.group_id = $%d)))
   AND COALESCE(st.next_due_at, '-infinity'::timestamptz) <= $%d
 ORDER BY COALESCE(st.next_due_at, '-infinity'::timestamptz) ASC,
          a.id ASC
@@ -167,9 +159,9 @@ type DueRow struct {
 // 那是 '-infinity'，靠时间值猜「有没有状态」是一个模糊判据。
 func (r DueRow) HasState() bool { return r.Outcome != "" }
 
-// PrevState 把上次结论投影成 domain.ProbeRuleState（喂给 domain.Judge）。
+// PrevState 把上次结论投影成 domain.ProbeRuleState（喂给 domain.Observe）。
 //
-// 无状态行时返回零值 ⇒ judge 按「首次探测」处理（两个计数从 0 起）。
+// 无状态行时返回零值 ⇒ observe 按「首次探测」处理（两个计数从 0 起）。
 func (r DueRow) PrevState(ruleID int64) domain.ProbeRuleState {
 	return domain.ProbeRuleState{
 		RuleID:                    ruleID,
@@ -186,11 +178,13 @@ func (r DueRow) PrevState(ruleID int64) domain.ProbeRuleState {
 
 // DueAndMissing 一次取回本 tick 该规则的全部候选（**含从未探测过的账号**）。
 //
-// ownerScope.Set 决定用情形 A 还是 B——两条 SQL 常量，不是一条带条件阀（见上）。
+// 候选集由**目标选择器**决定（targets 三维 AND/OR，见 probeTargetPredicate）：
+// ownerScope.Scope 由谓词自己拼（管理面整行不拼），调用方因此不再有「情形 A/B」的
+// 分支——两套整行 SQL 已合并为一条模板。
 func (r *ProbeRuleStateRepo) DueAndMissing(
 	ctx context.Context,
 	ruleID, ruleRevision int64,
-	groupID *int64,
+	targets domain.ProbeTargets,
 	ownerScope domain.AccountScope,
 	now time.Time,
 	limit int,
@@ -198,7 +192,7 @@ func (r *ProbeRuleStateRepo) DueAndMissing(
 	if limit <= 0 {
 		return nil, nil
 	}
-	query, args := dueAndMissingQuery(ruleID, ruleRevision, groupID, ownerScope, now, limit)
+	query, args := dueAndMissingQuery(ruleID, ruleRevision, targets, ownerScope, now, limit)
 	rows, err := r.queryRows(ctx, query, args)
 	if err != nil {
 		return nil, err
@@ -240,28 +234,36 @@ func (r *ProbeRuleStateRepo) DueAndMissing(
 }
 
 // dueAndMissingQuery 是 DueAndMissing 的 SQL/参数构造（独立成函数以便用**不连云**
-// 的单元测试钉住两条模板与参数序号——B1 的锚点测试不必依赖 PG）。
+// 的单元测试钉住模板与参数序号——B1 的锚点测试不必依赖 PG）。
+//
+// 参数序：$1=ruleID、$2=ruleRevision，随后是**选择器片段自己的参数**（owner 与三维
+// 数组，顺序由 probeTargetPredicate 决定），最后是 now 与 limit。后两个的序号按片段
+// 实际吃掉的参数个数算出来，因此供应商面（多一个 owner 参数）与管理面的编号各自自洽
+// ——这就是「两套模板变一条」之后唯一还需要小心的地方。
 func dueAndMissingQuery(
 	ruleID, ruleRevision int64,
-	groupID *int64,
+	targets domain.ProbeTargets,
 	ownerScope domain.AccountScope,
 	now time.Time,
 	limit int,
 ) (string, []any) {
-	var groupArg, nowArg, limitArg int
-	if ownerScope.Set {
-		// 情形 A：供应商面。$1=ruleID $2=ruleRevision $3=owner $4=group $5=now $6=limit
-		groupArg, nowArg, limitArg = 4, 5, 6
-		query := fmt.Sprintf(dueAndMissingSelect,
-			"AND a.supplier_user_id = $3", groupArg, groupArg, groupArg, groupArg, nowArg, limitArg)
-		return query, []any{ruleID, ruleRevision, ownerScope.OwnerUID, groupID, now, limit}
+	args := make([]any, 0, 8)
+	args = append(args, ruleID, ruleRevision)
+	bind := probeTargetBinder{
+		owner: func(uid int64) int {
+			args = append(args, uid)
+			return len(args)
+		},
+		ids: func(ids []int64) string {
+			args = append(args, ids)
+			return fmt.Sprintf("$%d", len(args))
+		},
 	}
-	// 情形 B：管理面。owner 谓词**整行删掉**，参数序号整体前移。
-	// $1=ruleID $2=ruleRevision $3=group $4=now $5=limit
-	groupArg, nowArg, limitArg = 3, 4, 5
-	query := fmt.Sprintf(dueAndMissingSelect,
-		"", groupArg, groupArg, groupArg, groupArg, nowArg, limitArg)
-	return query, []any{ruleID, ruleRevision, groupID, now, limit}
+	predicate := probeTargetPredicate(targets, ownerScope, "a", bind)
+	nowArg := len(args) + 1
+	limitArg := len(args) + 2
+	args = append(args, now, limit)
+	return fmt.Sprintf(dueAndMissingSelect, predicate, nowArg, limitArg), args
 }
 
 // advanceDueBulkSQL 是「跳过推进」的批量 UPDATE：只推进 next_due_at / observed_at，
@@ -368,11 +370,22 @@ func (r *ProbeRuleStateRepo) advanceDueChunk(ctx context.Context, rows []Advance
 //
 // 单行 UPSERT：主键 (rule_id, account_id)。identity_revision/rule_revision 每次都
 // 写**当前值**——这既是写入，也是 fencing 的刷新（旧 revision 的行被本次覆盖）。
+//
+// 它是 probe_rule_state 的**唯一写点**：`outcome`/`reason` 这对兼容镜像列（§4.3）
+// 只在这里出现（A24 的源码门钉住），`AdvanceDueBulk` 一律不碰判定列。九个事实列
+// （availability/assertion/latency/status_code/error_class/preview_truncated/
+// probed_at + 两计数）也全由本语句写。
+//
+// probed_at 用 COALESCE 保护：它是「真观测时刻」，只有本函数会写；万一带了 nil
+// （调用方 bug 或跳过路径误调），不得把**已经存在的**真观测时刻抹掉——那会让一条
+// 探过的状态格退回「从未探过」，账号条件投影随即把它当成不存在。
 func (r *ProbeRuleStateRepo) SaveState(ctx context.Context, state domain.ProbeRuleState) error {
 	const query = `INSERT INTO public.probe_rule_state
 	(rule_id, account_id, identity_revision, rule_revision, outcome, reason,
-	 consecutive_failures, consecutive_answer_failures, next_due_at, observed_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	 consecutive_failures, consecutive_answer_failures, next_due_at, observed_at,
+	 availability_status, assertion_status, latency_ms, status_code, error_class,
+	 preview_truncated, probed_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 ON CONFLICT (rule_id, account_id) DO UPDATE SET
 	identity_revision = EXCLUDED.identity_revision,
 	rule_revision = EXCLUDED.rule_revision,
@@ -381,14 +394,35 @@ ON CONFLICT (rule_id, account_id) DO UPDATE SET
 	consecutive_failures = EXCLUDED.consecutive_failures,
 	consecutive_answer_failures = EXCLUDED.consecutive_answer_failures,
 	next_due_at = EXCLUDED.next_due_at,
-	observed_at = EXCLUDED.observed_at`
+	observed_at = EXCLUDED.observed_at,
+	availability_status = EXCLUDED.availability_status,
+	assertion_status = EXCLUDED.assertion_status,
+	latency_ms = EXCLUDED.latency_ms,
+	status_code = EXCLUDED.status_code,
+	error_class = EXCLUDED.error_class,
+	preview_truncated = EXCLUDED.preview_truncated,
+	probed_at = COALESCE(EXCLUDED.probed_at, public.probe_rule_state.probed_at)`
 	_, err := r.execAffected(ctx, query, []any{
 		state.RuleID, state.AccountID, state.IdentityRevision, state.RuleRevision,
 		state.Outcome, state.Reason,
 		state.ConsecutiveFailures, state.ConsecutiveAnswerFailures,
 		state.NextDueAt, state.ObservedAt,
+		orUnknownStatus(state.AvailabilityStatus), orUnknownStatus(state.AssertionStatus),
+		state.LatencyMS, state.StatusCode, state.ErrorClass, state.PreviewTruncated, state.ProbedAt,
 	})
 	return err
+}
+
+// orUnknownStatus 把空状态归一成 unknown。
+//
+// 事实列是 NOT NULL + 词表 CHECK（0008）：空串会被 DB 拒绝（500）。归一放在**唯一
+// 写点**最划算——调用方漏填只会退化成「暂不可判定」，那是三态里唯一安全的默认值
+// （反过来说，把未知压成 false 会制造一批看起来坏了的账号，压成 true 是谎报健康）。
+func orUnknownStatus(status string) string {
+	if status == "" {
+		return domain.ProbeConditionStatusUnknown
+	}
+	return status
 }
 
 // ProbeRuleStateQuery 是状态格列表的过滤条件（分页 + 可选筛选）。
@@ -448,9 +482,13 @@ JOIN public.probe_rules r ON r.id = s.rule_id` + where
 	// 把查找成本转给用户。LEFT JOIN accounts 而不是 INNER：账号被硬删时状态行
 	// 会级联消失（FK ON DELETE CASCADE），但软删的账号仍在 accounts 里，
 	// 保持能显示名字而非整行消失。
+	// 读面**增选**七个事实列（§4.3 允许增选；outcome/reason 的取值规则不变）：
+	// 观测面板要能显示「这次到底看到了什么」，而不是只有二值结论。
 	query := `SELECT s.rule_id, s.account_id, s.identity_revision, s.rule_revision,
 	s.outcome, s.reason, s.consecutive_failures, s.consecutive_answer_failures,
-	s.next_due_at, s.observed_at, r.name, COALESCE(a.name, '')
+	s.next_due_at, s.observed_at, r.name, COALESCE(a.name, ''),
+	s.availability_status, s.assertion_status, s.latency_ms, s.status_code,
+	s.error_class, s.preview_truncated, s.probed_at
 FROM public.probe_rule_state s
 JOIN public.probe_rules r ON r.id = s.rule_id
 LEFT JOIN public.accounts a ON a.id = s.account_id` + where + `
@@ -465,10 +503,19 @@ LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs
 	out := make([]domain.ProbeRuleState, 0, 32)
 	for rows.Next() {
 		var s domain.ProbeRuleState
+		// probed_at 可空（遗留行没有真观测时刻）⇒ 必须按 sql.NullTime 收，
+		// 否则一行遗留数据会让整个列表 scan 失败（0008 之前写下的状态格全是 NULL）。
+		var probedAt sql.NullTime
 		if err := rows.Scan(&s.RuleID, &s.AccountID, &s.IdentityRevision, &s.RuleRevision,
 			&s.Outcome, &s.Reason, &s.ConsecutiveFailures, &s.ConsecutiveAnswerFailures,
-			&s.NextDueAt, &s.ObservedAt, &s.RuleName, &s.AccountName); err != nil {
+			&s.NextDueAt, &s.ObservedAt, &s.RuleName, &s.AccountName,
+			&s.AvailabilityStatus, &s.AssertionStatus, &s.LatencyMS, &s.StatusCode,
+			&s.ErrorClass, &s.PreviewTruncated, &probedAt); err != nil {
 			return nil, 0, err
+		}
+		if probedAt.Valid {
+			at := probedAt.Time
+			s.ProbedAt = &at
 		}
 		out = append(out, s)
 	}

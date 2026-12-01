@@ -59,12 +59,15 @@ type Repository struct {
 	// 构造一次；WithTx 复用 newRepository，因此事务面拿到的是同一形态。
 	ProbeRules      *ProbeRuleRepo
 	ProbeRuleStates *ProbeRuleStateRepo
-	Partitions      *PartitionRepo     // 分区表 bootstrap/retention（usage_logs + err_logs + attempt_logs + usage_stats + usage_entity_stats）
-	TemplateExts    *TemplateExtRepo   // 模板类型化扩展（template_ext 1:1； 数据层，消费接线）
-	AccountExts     *AccountExtRepo    // 账号类型化鉴权扩展（account_ext 1:1； 数据层，消费接线）
-	EmailTemplates  *EmailTemplateRepo // 邮件模板（email_template；邮件服务）
-	BalanceLogs     *BalanceLogRepo    // 余额变动记录（balance_logs；管理面留痕 + 分页查看）
-	Client          *ent.Client
+	// AccountConditions 账号级条件投影（spec probe-conditions §5.3：唯一聚合语句的
+	// 载体，raw SQL 面）。与上面两个子仓库同批构造。
+	AccountConditions *AccountConditionsRepo
+	Partitions        *PartitionRepo     // 分区表 bootstrap/retention（usage_logs + err_logs + attempt_logs + usage_stats + usage_entity_stats）
+	TemplateExts      *TemplateExtRepo   // 模板类型化扩展（template_ext 1:1； 数据层，消费接线）
+	AccountExts       *AccountExtRepo    // 账号类型化鉴权扩展（account_ext 1:1； 数据层，消费接线）
+	EmailTemplates    *EmailTemplateRepo // 邮件模板（email_template；邮件服务）
+	BalanceLogs       *BalanceLogRepo    // 余额变动记录（balance_logs；管理面留痕 + 分页查看）
+	Client            *ent.Client
 	// driver 为原始 dialect.Driver：原子资源方法/条件递增等 raw SQL 走它
 	//（ent v0.14 生成代码无 ExecContext/QueryContext，raw SQL 无客户端入口）；
 	// WithTx 内为事务驱动（txDriver），保证 raw SQL 与 ent 构建器同连接。
@@ -158,6 +161,7 @@ func newRepository(client *ent.Client, drv dialect.Driver, pool *pgxpool.Pool) *
 		Billing:             &BillingRepo{client: client, driver: drv, pool: pool},
 		ProbeRules:          &ProbeRuleRepo{driver: drv},
 		ProbeRuleStates:     &ProbeRuleStateRepo{driver: drv, pool: pool},
+		AccountConditions:   &AccountConditionsRepo{driver: drv, pool: pool},
 		Partitions:          &PartitionRepo{driver: drv},
 		TemplateExts:        &TemplateExtRepo{client: client, driver: drv},
 		AccountExts:         &AccountExtRepo{client: client, driver: drv},

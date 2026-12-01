@@ -4,31 +4,36 @@
 
 package service
 
-// probe_rule_worker.go 是探测规则的后台巡检（spec §3.8 的主循环）。
+// probe_rule_worker.go 是探测规则的后台巡检（spec probe-conditions §5.2/§5.3/§7）。
 //
 // 每次 tick、每条启用规则：
 //
 //	抢规则的跨实例锁（C4）
-//	  → 一次 DueAndMissing 取候选（含从未探测过的账号，B1）
+//	  → targets 解析失败？整条跳过 + targets_corrupt + 推进它的历史命中集到期
+//	  → 一次 DueAndMissing 取候选（选择器三维 AND/OR；含从未探测过的账号，B1）
 //	  → 逐个账号跑 ProbeAccountForRule（内部两道准入 C2/C1）
-//	  → 真探过的写状态格；被跳过的一次批量推进 next_due_at（B2）
+//	  → 真探过的写状态格（domain.Observe 是唯一判定）；被跳过的一次批量推进 next_due_at
+//	  → 批末对本 tick 真探过的账号重算账号级条件投影
 //	  → 放锁
 //
-// 两件容易做错的事，这里各有一个明确位置：
+// 三件容易做错的事，这里各有一个明确位置：
 //
 //  1. 「锁失败」与「预算不足」**语义相反**，绝不合并成一个分支：
 //     锁失败 ⇒ 本 tick 完全不碰这条规则（别的实例在跑，它会推进 next_due_at）
 //     预算不足 ⇒ **必须**推进 next_due_at（否则同账号每 tick 重试，永久饥饿）
 //  2. 跳过推进必须**一次批量 UPDATE**，不在循环里逐条写。
+//  3. targets 脏值 **fail-closed**：绝不当成空选择器（空 = 该 owner 全部账号，
+//     那正是 U2 要消灭的 fail-open）。它由 ProbeRuleRow.TargetsErr 逐条携带，
+//     只影响这一条规则。
 
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
-	"github.com/is7qin/c3api/internal/storeerr"
 )
 
 // maxAccountsPerTickPerRule 是**单 tick 单规则的批大小上限**（不是并发限制）。
@@ -48,29 +53,90 @@ const maxAccountsPerTickPerRule = 256
 // 写入」，用一个记账 fake 比造真库简单得多，而且「零调用」这类断言在 fake 上
 // 是精确的。
 type probeRuleStore interface {
-	ListEnabledProbeRules(ctx context.Context) ([]domain.ProbeRule, error)
-	// GetGroup 只用于解析规则的**有效**分组（spec §9.1：软删的分组视同不存在，
-	// 规则退化为「全部账号」）。它是读面方法——worker 因此仍然无法改分组。
-	GetGroup(ctx context.Context, id int64) (*domain.Group, error)
-	DueAndMissing(ctx context.Context, ruleID, ruleRevision int64, groupID *int64,
+	// ListEnabledProbeRules 逐条携带 targets 解析错误（脏值只跳过那一条规则）。
+	ListEnabledProbeRules(ctx context.Context) ([]repository.ProbeRuleRow, error)
+	// DueAndMissing 候选集由**目标选择器**决定（三维 AND/OR，空 = 该 owner 全部）。
+	DueAndMissing(ctx context.Context, ruleID, ruleRevision int64, targets domain.ProbeTargets,
 		ownerScope domain.AccountScope, now time.Time, limit int) ([]repository.DueRow, error)
 	SaveState(ctx context.Context, state domain.ProbeRuleState) error
 	AdvanceDueBulk(ctx context.Context, rows []repository.AdvanceDue) (int64, error)
 	AcquireRuleTickLock(ctx context.Context, ruleID int64) (release func(), ok bool, err error)
+	// ListProbeRuleStates 只用于脏规则那条路径：把它的**历史命中集**到期推进
+	// （见 advanceCorruptRuleDue）。
+	ListProbeRuleStates(ctx context.Context, q repository.ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error)
+	// RefreshProbeConditions 批末重算账号级条件投影（唯一聚合语句）。
+	RefreshProbeConditions(ctx context.Context, accountIDs []int64) (int64, error)
 }
 
 // ruleProber 是 worker 需要的探测面（Service 满足它）。
 //
 // 只暴露 ProbeAccountForRule —— worker 因此**结构上不可能**调 ProbeAccount
 // （人工测试路径，带 probe busy 语义）或原文通道。
+//
+// probeRuleCounters 让 worker 与 Service（请求路径上的条件重算）共用**同一份**
+// 计数器：/ops/workers 读的是 ProbeRuleRunner，而「刷新」有一半发生在请求路径上。
 type ruleProber interface {
 	ProbeAccountForRule(ctx context.Context, rule domain.ProbeRule, accountID int64) (*domain.ProbeResult, error)
+	probeRuleCounters() *probeRuleStats
+}
+
+// probeRuleStats 是规则巡检的八计数（spec §7；全部原子计数，零锁快照）。
+//
+// 口径：
+//   - probed 只统计 SaveState **成功**的行（跳过/失败行不计数，也不推进 probed_at）；
+//   - skipped_budget / skipped_flight 是两个**不同**资源原因（字节预算 / 账号单飞）；
+//   - lock_missed 是跨实例锁被占（本 tick 完全不碰该规则）；
+//   - local_unusable 是「规则 × 账号」本地不可用（账号已删/模型不适用/凭据缺失）；
+//   - targets_corrupt 是库内 targets 解析失败的规则被整条跳过；
+//   - conditions_refreshed 是重算成功覆盖的账号数，conditions_deleted 是重算删掉的
+//     条件行数（「已无 fresh 观测」）。
+type probeRuleStats struct {
+	probed              atomic.Int64
+	skippedBudget       atomic.Int64
+	skippedFlight       atomic.Int64
+	lockMissed          atomic.Int64
+	localUnusable       atomic.Int64
+	targetsCorrupt      atomic.Int64
+	conditionsRefreshed atomic.Int64
+	conditionsDeleted   atomic.Int64
+}
+
+// ProbeRuleRunnerStats 是 /ops/workers 的 probeRules 段（字段清单同步义务见
+// openapi WorkerStatus.stats 的 description）。
+type ProbeRuleRunnerStats struct {
+	Probed              int64 `json:"probed"`
+	SkippedBudget       int64 `json:"skipped_budget"`
+	SkippedFlight       int64 `json:"skipped_flight"`
+	LockMissed          int64 `json:"lock_missed"`
+	LocalUnusable       int64 `json:"local_unusable"`
+	TargetsCorrupt      int64 `json:"targets_corrupt"`
+	ConditionsRefreshed int64 `json:"conditions_refreshed"`
+	ConditionsDeleted   int64 `json:"conditions_deleted"`
+}
+
+// snapshot 是原子读组装（O(1)、零锁）。
+func (s *probeRuleStats) snapshot() ProbeRuleRunnerStats {
+	if s == nil {
+		return ProbeRuleRunnerStats{}
+	}
+	return ProbeRuleRunnerStats{
+		Probed:              s.probed.Load(),
+		SkippedBudget:       s.skippedBudget.Load(),
+		SkippedFlight:       s.skippedFlight.Load(),
+		LockMissed:          s.lockMissed.Load(),
+		LocalUnusable:       s.localUnusable.Load(),
+		TargetsCorrupt:      s.targetsCorrupt.Load(),
+		ConditionsRefreshed: s.conditionsRefreshed.Load(),
+		ConditionsDeleted:   s.conditionsDeleted.Load(),
+	}
 }
 
 // probeRuleWorker 是规则巡检的执行体。
 type probeRuleWorker struct {
 	store  probeRuleStore
 	prober ruleProber
+	// stats 与 Service 共享同一份计数器（请求路径上的条件重算也往里加）。
+	stats *probeRuleStats
 	// now / tick 是可注入的时钟与周期（测试用；生产是 time.Now / tickPeriod）。
 	//
 	// 刻意**没有** logger 字段：每次探测的日志已经由 Service.logProbe 记录一次
@@ -82,9 +148,16 @@ type probeRuleWorker struct {
 
 // newProbeRuleWorker 装配 worker。
 func newProbeRuleWorker(store probeRuleStore, prober ruleProber) *probeRuleWorker {
+	stats := prober.probeRuleCounters()
+	if stats == nil {
+		// 替身 prober 可以不共享计数器；此时 worker 自带一份（生产恒共享与
+		// Service 同一份，因为请求路径上的条件重算也往里加）。
+		stats = &probeRuleStats{}
+	}
 	return &probeRuleWorker{
 		store:  store,
 		prober: prober,
+		stats:  stats,
 		now:    time.Now,
 		tick:   tickPeriod,
 	}
@@ -98,18 +171,58 @@ func (w *probeRuleWorker) Tick(ctx context.Context) {
 		return
 	}
 	now := w.now()
-	rules, err := w.store.ListEnabledProbeRules(ctx)
+	rows, err := w.store.ListEnabledProbeRules(ctx)
 	if err != nil {
 		// 规则列表读不出来（DB 故障）：本 tick 什么都不做。不推进任何 next_due_at
 		// ——我们连「哪些账号该到期」都不知道。
 		return
 	}
-	for _, rule := range rules {
+	for _, row := range rows {
 		if ctx.Err() != nil {
 			return
 		}
-		w.runRule(ctx, rule, now)
+		if row.TargetsErr != nil {
+			// 脏 targets：整条规则跳过（其它规则照跑）。**绝不当空选择器**——
+			// 空选择器的语义是「该 owner 名下全部账号」。
+			w.stats.targetsCorrupt.Add(1)
+			w.advanceCorruptRuleDue(ctx, row)
+			continue
+		}
+		w.runRule(ctx, row.Rule, now)
 	}
+}
+
+// advanceCorruptRuleDue 把一条脏规则的**历史命中集**到期推进一个 tick。
+//
+// 为什么需要它：脏规则本 tick 一个账号都探不了，若什么都不做，它历史命中集里的
+// 账号会一直停在「已到期」。推进不改变任何判定（只写 next_due_at/observed_at，
+// 不写 probed_at），语义是诚实的：「这一轮我们没探它们」。账号集合取历史命中集
+// 而不是当前目标集——脏值意味着**没有**可用的目标集，而历史命中集是可读的事实。
+//
+// 上限沿用 maxAccountsPerTickPerRule：脏规则的推进不该比正常规则的一批更重；
+// 超过的部分下个 tick 继续推进（幂等，无饥饿）。
+func (w *probeRuleWorker) advanceCorruptRuleDue(ctx context.Context, row repository.ProbeRuleRow) {
+	rule := row.Rule
+	now := w.now()
+	states, _, err := w.store.ListProbeRuleStates(ctx, repository.ProbeRuleStateQuery{
+		RuleID: rule.ID,
+		Limit:  maxAccountsPerTickPerRule,
+	})
+	if err != nil || len(states) == 0 {
+		return
+	}
+	rows := make([]repository.AdvanceDue, 0, len(states))
+	for _, state := range states {
+		rows = append(rows, repository.AdvanceDue{
+			RuleID:           rule.ID,
+			AccountID:        state.AccountID,
+			RuleRevision:     rule.Revision,
+			IdentityRevision: state.IdentityRevision,
+			NextDue:          now.Add(w.tick),
+			Observed:         now,
+		})
+	}
+	_, _ = w.store.AdvanceDueBulk(ctx, rows)
 }
 
 // runRule 跑一条规则的一个 tick。
@@ -122,32 +235,24 @@ func (w *probeRuleWorker) runRule(ctx context.Context, rule domain.ProbeRule, no
 	}
 	if !ok {
 		// 别的实例正在跑这条规则：本 tick 完全不碰它（不推进 next_due_at——
-		// 否则两个实例会把时间推两次）。
+		// 否则两个实例会把时间推两次）。这是**可观测**的资源事实，计数。
+		w.stats.lockMissed.Add(1)
 		return
 	}
 	defer release()
 	w.runRuleBatch(ctx, rule, now)
 }
 
-// runRuleBatch 是本 tick 的实际执行：取候选 → 逐个探测 → 批量推进跳过项。
+// runRuleBatch 是本 tick 的实际执行：取候选 → 逐个探测 → 批量推进跳过项 → 批末重算条件。
 func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRule, now time.Time) {
 	// 账号集合必须**带 owner scope 物化**（§3.2）：不能拿 context.Background()
 	// 现算——AccountScopeFrom(background) 返回 {Set:false} ⇒ 全量放行。
 	//
 	// 规则的 owner_uid 决定作用域：0 = 平台规则（管理面全量），>0 = 供应商面。
-	scope := ruleAccountScope(rule.OwnerUID)
-	groupID, gerr := resolveProbeRuleGroupID(ctx, w.store, rule)
-	if gerr != nil {
-		// 分组存活状态读不出来（DB 故障）：本 tick 跳过这条规则（不探测、不推进）。
-		//
-		// **不**退化为全部账号：一次读库抖动就让「只探某分组」的规则去探该 owner
-		// 名下全部账号，是**扩大**了实际探测范围（越权探测 + 成本放大），比
-		// I-1 本身的「范围比界面窄」（只是漏探）更危险。跳过则范围与成本都不变，
-		// 且下个 tick 会重试——与 ListErrorDoesNothing 同一条纪律。
-		return
-	}
-	due, err := w.store.DueAndMissing(ctx, rule.ID, rule.Revision, groupID,
-		scope, now, maxAccountsPerTickPerRule)
+	// 选择器（rule.Targets）已在此前的 Tick 里确认可解析（脏值走另一条路径），
+	// 因此这里不再有「分组存活解析」这一层：引用不匹配只是不命中（fail-closed）。
+	due, err := w.store.DueAndMissing(ctx, rule.ID, rule.Revision, rule.Targets,
+		ruleAccountScope(rule.OwnerUID), now, maxAccountsPerTickPerRule)
 	if err != nil {
 		return
 	}
@@ -157,6 +262,9 @@ func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRul
 
 	// skipped 收集「本轮没探成」的行，最后**一次**批量推进（§3.7 ②）。
 	skipped := make([]repository.AdvanceDue, 0, len(due))
+	// probedAccounts 是本 tick **真探过并写成状态行**的账号：只有它们参与批末的
+	// 条件重算（跳过的账号没有任何新观测，重算它们只会白发一条语句）。
+	probedAccounts := make([]int64, 0, len(due))
 
 	for _, row := range due {
 		if ctx.Err() != nil {
@@ -167,12 +275,24 @@ func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRul
 		case perr != nil && probeRuleSkipError(perr):
 			// 「忙」是 skip：不写判定列，只把 next_due_at 推后一个 tick。
 			// **这是饥饿环唯一的解药**：跳过若不推进，该账号下一 tick 依然到期，
-			// 永远排在固定子集后面。
+			// 永远排在固定子集后面。两种资源原因分开计数（预算 vs 单飞）。
+			if isProbeSkipBudget(perr) {
+				w.stats.skippedBudget.Add(1)
+			} else {
+				w.stats.skippedFlight.Add(1)
+			}
+			skipped = append(skipped, w.skipRow(rule, row, now))
+			continue
+		case perr != nil && isProbeLocalUnusable(perr):
+			// 本地不可用（账号已删/模型不适用于模板/凭据缺失）：确定性事实，
+			// 单独计数——它与「资源不够」在运维面是两条完全不同的处置路径。
+			// 同样只推进到期、不写判定列。
+			w.stats.localUnusable.Add(1)
 			skipped = append(skipped, w.skipRow(rule, row, now))
 			continue
 		case perr != nil:
-			// 真错（账号不存在/模型不适用/凭据缺失/DB 故障）：同样只推进到期时刻。
-			// 不写判定列——这不是探测结论，不该污染降智计数。
+			// 其它真错（DB 故障等）：同样只推进到期时刻，不写判定列——这不是
+			// 探测结论，不该污染降智计数。
 			skipped = append(skipped, w.skipRow(rule, row, now))
 			continue
 		case res == nil:
@@ -181,27 +301,29 @@ func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRul
 			continue
 		}
 
-		// 真探过了：判定 + 写状态格。
-		verdict := domain.Judge(rule, *res, row.PrevState(rule.ID))
+		// 真探过了：唯一判定实现 + 写状态格（事实列 + 兼容镜像 + 两计数）。
+		obs := domain.Observe(rule, *res, row.PrevState(rule.ID))
 		nextDue := now.Add(time.Duration(rule.IntervalS+jitterSeconds(rule.ID, row.AccountID, rule.IntervalS)) * time.Second)
+		probedAt := now
 		state := domain.ProbeRuleState{
-			RuleID:                    rule.ID,
-			AccountID:                 row.AccountID,
-			IdentityRevision:          row.IdentityRevision,
-			RuleRevision:              rule.Revision,
-			Outcome:                   verdict.Outcome,
-			Reason:                    verdict.Reason,
-			ConsecutiveFailures:       verdict.ConsecutiveFailures,
-			ConsecutiveAnswerFailures: verdict.ConsecutiveAnswerFailures,
-			NextDueAt:                 nextDue,
-			ObservedAt:                now,
+			RuleID:           rule.ID,
+			AccountID:        row.AccountID,
+			IdentityRevision: row.IdentityRevision,
+			RuleRevision:     rule.Revision,
+			NextDueAt:        nextDue,
+			ObservedAt:       now,
+			// probed_at 只有真探测才写（跳过路径保持原值，见 §4.3）。
+			ProbedAt: &probedAt,
 		}
+		obs.ApplyTo(&state)
 		if err := w.store.SaveState(ctx, state); err != nil {
 			// 写入失败：不重试（下一 tick 会重新选中它，因为 next_due_at 没推进）。
 			// 记录到 skipped 会让「没写成」变成「假装推进了」——那更糟，所以这里
-			// 什么都不做。
+			// 什么都不做，也不计入 probed（§7：只统计 SaveState 成功的行）。
 			continue
 		}
+		w.stats.probed.Add(1)
+		probedAccounts = append(probedAccounts, row.AccountID)
 	}
 
 	if len(skipped) > 0 {
@@ -212,81 +334,32 @@ func (w *probeRuleWorker) runRuleBatch(ctx context.Context, rule domain.ProbeRul
 		// 没有可以据以行动的决策（spec §7：worker 不新增日志字段）。
 		_, _ = w.store.AdvanceDueBulk(ctx, skipped)
 	}
+
+	// 批末：把本 tick 真探过的账号的账号级条件重算一次（§5.3 触发点①）。
+	// 一次调用、一条聚合语句；失败只体现为 conditions_refreshed 的差额。
+	w.refreshConditions(ctx, probedAccounts)
 }
 
-// resolveProbeRuleGroupID 解析规则的**有效**分组（spec §9.1，I-1）。
-//
-// 硬删与软删是同一个业务事件（「这个分组不再存在」）的两种表达，语义必须一致：
-// 分组不再存活时，规则作用于该 owner 名下**全部**账号。硬删由 FK
-// `ON DELETE SET NULL` 自动把 group_id 置 NULL；软删不触发外键，因此在这里把
-// 「指向已软删分组的 id」解析成 nil。
-//
-// 返回值对应 DueAndMissing 的三态谓词（NULL = 不过滤、0 = 未分组、>0 = 该组）：
-//
-//	rule.GroupID == nil      ⇒ nil        本来就不分组
-//	*rule.GroupID == 0       ⇒ nil        「未分组」语义，**不查库**
-//	GetGroup ⇒ ErrNotFound   ⇒ nil        分组已不存在 ⇒ 退化为全部账号
-//	g.DeletedAt != nil       ⇒ nil        已软删 ⇒ 退化为全部账号
-//	其它错误                 ⇒ 返回错误   DB 故障：**不猜**「全部账号」
-//	否则                     ⇒ rule.GroupID
-//
-// 为什么 ErrNotFound 与 DB 故障必须**分开**：spec §9.1 把「分组不存在」与「已软删」
-// 并列为同一条退化规则（传 nil），只对「读失败（DB 故障）」裁定中止。把缺失也当成
-// 中止，会让一条指向已被清理分组的规则永久静默停摆——那正是硬删路径（FK
-// ON DELETE SET NULL）**不会**发生的事，等于让两种删除语义再次分叉。
-//
-// 这是**唯一**一份「软删 ⇒ nil」的判断。巡检（worker）与人工测试
-// （RunProbeRuleOnce → probeRuleAccountInScope / firstProbeRuleAccount）都走这里：
-// 同一个分组在「测试」与「实际巡检」下命中集不同，是 I-1 在读面的另一半。两边只在
-// **错误处理**上分叉——worker 是后台 tick，读不出存活状态就跳过该规则、下个 tick
-// 重试；人工路径把错误返回给调用方。
-//
-// 为什么**不能**改 DueAndMissing 在 EXISTS 里加 `groups.deleted_at IS NULL`：
-// 那会让软删后命中 0 个账号 —— 探测静默停摆，与硬删的「退化为全部」直接矛盾。
-// 三态语义必须在 DueAndMissing 之外保持，它拿到 *int64 无法自行区分「调用方要
-// 全部」与「调用方要某组」。
-//
-// 为什么提成自由函数而不是 Service 方法：唯一依赖是 `GetGroup`，它恰好同时在
-// probeRuleStore（worker 的窄接口）与 Service 的复合 Store 上，因此接收该接口即可
-// 让两条路径共享同一份实现——不给 Service 加方法、不新增间接层、不复制判断。
-func resolveProbeRuleGroupID(ctx context.Context, store interface {
-	GetGroup(ctx context.Context, id int64) (*domain.Group, error)
-}, rule domain.ProbeRule) (*int64, error) {
-	if rule.GroupID == nil {
-		return nil, nil
+// refreshConditions 是批末条件重算（计数与 Service 共享）。
+func (w *probeRuleWorker) refreshConditions(ctx context.Context, accountIDs []int64) {
+	if len(accountIDs) == 0 {
+		return
 	}
-	// *rule.GroupID == 0 在**存储面不可能存在**：probe_rules.group_id 是
-	// `REFERENCES groups(id)`，groups.id 自增从 1 起 ⇒ 0 会被 23503 拒绝；写入面
-	// validateProbeRuleInput 也已把 0 归一成 NULL。因此规则路径永远看不到 &0，
-	// 这个分支是**防御性**的：万一有路径构造出 &0，传 nil 比让 0 落到 DueAndMissing
-	// 的 `NOT EXISTS` 分支（= 不在任何一个组里 = 探 0 个账号）安全得多。
-	//
-	// ⚠ **不要**把它改成 `return rule.GroupID`。DueAndMissing 的 `=0` 分支是
-	// `NOT EXISTS (group_id = ...)`（「不在任何组里」），不是「全部账号」；把 0
-	// 原样传下去会让这条规则静默停摆（探 0 个账号，看起来像「没到期」）。
-	//
-	// 为什么 0 不查库：GetGroup(0) 必然 ErrNotFound，若让它走到「退化为 nil」就把
-	// 「未分组」偷换成了「全部账号」——两个语义在 DueAndMissing 里走不同分支。
-	if *rule.GroupID == 0 {
-		return nil, nil
-	}
-	g, err := store.GetGroup(ctx, *rule.GroupID)
+	deleted, err := w.store.RefreshProbeConditions(ctx, accountIDs)
 	if err != nil {
-		if errors.Is(err, storeerr.ErrNotFound) {
-			// 分组行已不存在：与软删同一个业务事件（「这个分组不再存在」）⇒
-			// 退化为全部账号。中止会在这里与硬删路径分叉。
-			return nil, nil
-		}
-		// DB 故障：我们**不知道**这个分组是否还存活，因此不能猜它是「全部账号」。
-		// 由调用方处置：worker 跳过本 tick（下个 tick 重试，范围与成本不变），
-		// 人工测试把错误返回给用户。
-		return nil, mapRepoErr(err)
+		return
 	}
-	if g == nil || g.DeletedAt != nil {
-		return nil, nil
-	}
-	return rule.GroupID, nil
+	w.stats.conditionsRefreshed.Add(int64(len(accountIDs)))
+	w.stats.conditionsDeleted.Add(deleted)
 }
+
+// isProbeSkipBudget / isProbeLocalUnusable 是哨兵判定的两个小谓词。
+//
+// 写成函数而不是 inline errors.Is：worker 的分类分支要读起来是「三种跳过原因」，
+// 而不是三行嵌套调用（这三种原因的处置与计数各不相同，合并会立刻失真）。
+func isProbeSkipBudget(err error) bool { return errors.Is(err, errProbeSkipBudget) }
+
+func isProbeLocalUnusable(err error) bool { return errors.Is(err, errProbeLocalUnusable) }
 
 // skipRow 构造一条「本轮跳过」的推进事实。
 //
@@ -327,6 +400,14 @@ type ProbeRuleRunner struct {
 
 // Name 是 worker 的管理面名字（注册序与 /ops/workers 用它）。
 func (r *ProbeRuleRunner) Name() string { return "probeRules" }
+
+// Stats 满足 handler.StatsProvider（八计数；装配链路见 internal/handler/ops.go）。
+func (r *ProbeRuleRunner) Stats() any {
+	if r == nil || r.w == nil {
+		return ProbeRuleRunnerStats{}
+	}
+	return r.w.stats.snapshot()
+}
 
 // Start 起后台循环。ctx 来自 worker.Manager，取消即退出（Run 内部 select ctx.Done）。
 func (r *ProbeRuleRunner) Start(ctx context.Context) error {
