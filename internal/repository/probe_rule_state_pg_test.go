@@ -898,9 +898,12 @@ func TestProbeTargetsCrossTenant(t *testing.T) {
 //   - **阈值边界**：ruleA 的阈值是 1，`0 >= 1` 反例（a2）必须不命中——阈值 0 会让判据
 //     恒真，那是「看起来更宽松的配置把标识变成噪声」。
 //   - **AND 关系**：ruleF 同时要求两个事实，缺一格的格（f1）必须不命中。
-//   - **脏 spec**：ruleD/ruleE 的 labels 顶层是 object 但内层非法（spec 为 null、when 是
-//     字符串）——它们**真的能入库**（0012 的 CHECK 只兜 object），四个类型门就是为它们
-//     写的；Go 侧对应 `LabelsCorrupt`（Labels 置空 ⇒ Match 不产出）。
+//   - **脏 spec**：ruleDirtyNull/ruleDirtyWhen 的 labels 顶层是 object 但内层非法（spec
+//     为 null、when 是字符串）——它们**真的能入库**（0012 的 CHECK 只兜 object），四个
+//     类型门就是为它们写的；Go 侧对应 `LabelsCorrupt`（Labels 置空 ⇒ Match 不产出）。
+//     ⚠ 这两格必须挂在**没有竞争声明**的账号上（a2 与 wDirty）：`(c)` 支路按**账号聚合
+//     后的 map** 对撞，脏格若和一条合法产出同 key/value 的规则同账号，伪命中会被折叠成
+//     健康值 ⇒ 只删 `(c)` 的 when 门时用例照旧绿（B 裁 I-2 实测）。
 func TestLabelsSQLMatchesDomain(t *testing.T) {
 	repos := newPGRepos(t)
 	tpl := seedPGTemplate(t, repos)
@@ -908,7 +911,7 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 	now := time.Now()
 
 	a1 := seedPGAccount(t, repos, tpl.ID, "lab-a1")    // answer caf=1 ⇒ 命中 A
-	a2 := seedPGAccount(t, repos, tpl.ID, "lab-a2")    // answer caf=0 ⇒ 不命中
+	a2 := seedPGAccount(t, repos, tpl.ID, "lab-a2")    // answer caf=0 ⇒ 不命中（另挂脏 ruleDirtyNull：无竞争声明）
 	b2 := seedPGAccount(t, repos, tpl.ID, "lab-b2")    // answer caf=2，B 阈值 3 ⇒ 不命中
 	b3 := seedPGAccount(t, repos, tpl.ID, "lab-b3")    // answer caf=3 ⇒ 命中 B
 	c5 := seedPGAccount(t, repos, tpl.ID, "lab-c5")    // reachability + 陈旧 caf=5 ⇒ **不命中**
@@ -918,6 +921,9 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 	eNo := seedPGAccount(t, repos, tpl.ID, "lab-e-no") // failures 1 ⇒ 不命中
 	fOK := seedPGAccount(t, repos, tpl.ID, "lab-f-ok") // 两个事实都成立 ⇒ 命中 both
 	fNo := seedPGAccount(t, repos, tpl.ID, "lab-f-no") // 只成立一个 ⇒ 不命中
+	// wDirty 只挂脏 ruleDirtyWhen 的格：(c) 面的伪命中在这里**没有**同 key 的健康声明可
+	// 折叠 ⇒ 「删掉 `jsonb_typeof(l.spec->'when')='object'`」必须把它打红。
+	wDirty := seedPGAccount(t, repos, tpl.ID, "lab-dirty-when")
 
 	ruleA := seedProbeRuleWithLabels(t, repos, "lab-rule-a", domain.ProbeKindAnswer,
 		qualityLabels(1))
@@ -968,8 +974,10 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 	save(cell{ruleE, eNo.ID, 1, 0, 0})
 	save(cell{ruleF, fOK.ID, 5, 2, 0})
 	save(cell{ruleF, fNo.ID, 5, 1, 0})
-	save(cell{ruleDirtyNull, a1.ID, 9, 9, 0})
-	save(cell{ruleDirtyWhen, b3.ID, 9, 9, 0})
+	// 两个脏格各自挂在**没有竞争声明**的账号上：a2 的合法格（ruleA）产出空集，wDirty
+	// 只挂脏规则 ⇒ `(c)` 面的伪命中没有任何健康同 key 声明可以折叠（B 裁 I-2）。
+	save(cell{ruleDirtyNull, a2.ID, 9, 9, 0})
+	save(cell{ruleDirtyWhen, wDirty.ID, 9, 9, 0})
 
 	// 脏值：顶层 object（通过 0012 的 shape CHECK）、内层非法（只有 ParseLabels 能拒绝）。
 	pool := probeRuleFixturePool(t)
@@ -1049,7 +1057,8 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 
 	// (c) fresh 行源上的 LATERAL（`/accounts/{id}/conditions` 的 labels）：同一份判据、
 	// 换成 `f.` 前缀 + fresh 片段。逐账号与 Go Match 的「该账号全部命中 label」对撞。
-	accounts := []int64{a1.ID, a2.ID, b2.ID, b3.ID, c5.ID, dOK.ID, dNo.ID, eOK.ID, eNo.ID, fOK.ID, fNo.ID}
+	accounts := []int64{a1.ID, a2.ID, b2.ID, b3.ID, c5.ID, dOK.ID, dNo.ID, eOK.ID, eNo.ID,
+		fOK.ID, fNo.ID, wDirty.ID}
 	for _, accountID := range accounts {
 		want := map[string]string{}
 		for _, row := range all {
@@ -1064,6 +1073,25 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, got,
 			"账号 %d：(c) 的 LATERAL 投影必须与 Go Match 同源（同一行、同一判据）", accountID)
+	}
+
+	// 脏格所在账号的 (c) 面必须**显式为空**：`(c)` 支路按账号聚合，脏格的伪命中若与一条
+	// 健康声明同账号就会被折叠成健康值（B 裁 I-2 的隔离点）。
+	//
+	// 判别力（真库实测）：删 `(c)` 的 `jsonb_typeof(l.spec->'when')='object'` ⇒ 第二格
+	// （wDirty，只挂脏规则）立刻多出 `probe.quality=degraded`，本条红。第一格（spec 为
+	// null）钉的是另一件事：`?` 对 SQL NULL 求值同样是 NULL ⇒ 两道形状门对它都是纵深
+	// 防御，它的价值是「同账号无竞争声明」这条隔离本身与 `LabelsCorrupt` 的读面处置。
+	for _, dirty := range []struct {
+		name      string
+		accountID int64
+	}{
+		{"spec 为 null（两道形状门都挡它：`?` 对 NULL 求值即 NULL）", a2.ID},
+		{"when 是字符串（删 `jsonb_typeof(l.spec->'when')='object'` 即红）", wDirty.ID},
+	} {
+		got, err := repos.AccountConditions.AccountConditionLabels(ctx, dirty.accountID)
+		require.NoError(t, err)
+		require.Empty(t, got, "脏格所在账号 %d 的 labels 必须为空（%s）", dirty.accountID, dirty.name)
 	}
 }
 

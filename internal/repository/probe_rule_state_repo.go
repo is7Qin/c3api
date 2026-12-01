@@ -518,8 +518,14 @@ LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs
 		// 否则一行遗留数据会让整个列表 scan 失败（0008 之前写下的状态格全是 NULL）。
 		var probedAt sql.NullTime
 		// r.labels 随行带回并在**这里**解析（解析失败 ⇒ Labels 置空 + LabelsCorrupt
-		// 置位）：与 SQL 侧 `jsonb_typeof(l.spec) = 'object'` 的硬门对称，否则 A7 的
-		// 等价性在脏行上不成立（脏行的 Match 必须一个 label 都不产出）。
+		// 置位）。⚠ 它**不是** SQL 谓词那四道门的对称物：SQL 是**逐条 spec** 的形状门
+		// （①② 只兜 `spec`/`when` 非 object，③ 是 kind 前置项，④ 是阈值类型），而
+		// `ParseLabels` 是**整块** fail-closed（任一键未知/任一 value 非法/超 8 条 ⇒
+		// 整份声明都读不出来）。两条面的分叉点因此只可能在「顶层 object、但含未知
+		// 事实键/非法 value/超 8 条」这类脏值上：states 面给 `labels={}` +
+		// `LabelsCorrupt`，conditions 面仍按门内的 spec 产出 label。这是有意的取舍
+		// （SQL 表达不了封闭词表，硬塞就是第二套判据）：A7 的等价性只对**可解析**的
+		// 声明成立，别指望 Go 侧跟着 SQL 逐条降级。
 		var rawLabels []byte
 		if err := rows.Scan(&s.RuleID, &s.AccountID, &s.IdentityRevision, &s.RuleRevision,
 			&s.ConsecutiveFailures, &s.ConsecutiveAnswerFailures,

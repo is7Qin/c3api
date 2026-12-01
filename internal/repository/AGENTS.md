@@ -44,13 +44,19 @@
   (a) states 列表的过滤谓词 `probeLabelFilterPredicate`（`probeRuleStateWhere` 里拼，
   `(key, value)` 走参数、谓词本体是常量），(c) `/accounts/{id}/conditions` 的
   `probeConditionsLabelsSQL`（fresh 片段 + `CROSS JOIN LATERAL jsonb_each(f.labels)`）。
-  两段共用**四道硬门**，缺任何一条都是静默 fail-open：
+  两段共用**四道硬门**（**SQL 侧的逐条 spec 形状门**），缺任何一条都是静默 fail-open：
   ① `jsonb_typeof(l.spec) = 'object'`；② `jsonb_typeof(l.spec->'when') = 'object'`
   （缺 ② 时 `when` 是字符串/数组的脏行会**命中所有行**：三个 `NOT (… ? …)` 恒真）；
   ③ `min_consecutive_answer_failures` 的 **`f.kind = 'answer'` 前置项**（非 answer 规则上
   该计数**保持前值**，删掉它陈旧计数就命中一条不该命中的 label——这是上一单
   `threshold > 0` 的等价物，真库实测 t → f）；④ 阈值先过 `jsonb_typeof(...)='number'`
   再 `::numeric`（`'abc'::numeric` 是 22P02 ⇒ 整页 500）。
+  ⚠ 这四道门**不等于** Go 侧的判据：SQL 是**逐条 spec** 求值（只兜形状与类型），
+  `domain.ParseLabels` 是**整块** fail-closed（任一键未知/任一 value 非法/超 8 条 ⇒ 整份
+  声明读不出来）。因此在「顶层 object、但含未知事实键/非法 value/超 8 条」这类脏值上
+  **两面会分叉**：states 面 `labels={}` + `labels_corrupt`（`Match` 一个都不产），
+  conditions 面仍按门内的 spec 产出 label。**不要**为此改判据（SQL 表达不了封闭词表，
+  硬塞进去就是第二套判据）：A7 的等价性只对**可解析**的声明成立。
   不得改用「只有计数、没有 fresh 判据」的 states 过滤做 conditions 面：规则停用/编辑
   （revision+1）后投影删行而过滤仍命中旧格，`probed_at IS NULL` 的 0008 遗留格同理
   ⇒ labels 与 items 永久错位。账号级聚合（`AccountConditionLabels`）取**最小 `rule_id`**

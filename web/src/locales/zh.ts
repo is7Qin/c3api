@@ -113,10 +113,7 @@ export default {
       "kindHint": "答案匹配 = 期望正则匹配回答；可达性 = 上游能否当此账号的端点用；时延 = 成功且时延不超过预算。",
       "latencyBudget": "时延预算（毫秒）",
       "latencyBudgetHint": "只有「时延」形态需要（≥1）；其它形态必须留空——后端是双向校验，发非零值即 400。",
-      "latencyBudgetRequired": "「时延」形态必须填写预算，且 ≥ 1 毫秒。",
-      "degradedThreshold": "降智阈值（已并入 labels 的种子 label）",
-      "degradedThresholdHint": "规则级阈值列已在 0013 删除：它的语义就是种子 label `probe.quality` 的 `when.min_consecutive_answer_failures`。请到下面的「标签」编辑器里配置——阈值随规则声明，同一账号在两条规则下可以有不同的降智结论。判定永远在服务端。",
-      "degradedThresholdInvalid": "标签的判据阈值必须是 ≥ 1 的整数（在「标签」编辑器里填写）。"
+      "latencyBudgetRequired": "「时延」形态必须填写预算，且 ≥ 1 毫秒。"
     },
     "labels": {
       "title": "标签（labels）",
