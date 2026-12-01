@@ -236,6 +236,13 @@ pkg 职责边界：
 - `migrate.RequiredVersion` 3 → **4**：ent client 恒带 `request_patch` 列，head=3 的库一触达 template_ext 就 42703 ⇒ 启动门 `Decide` 返回 `ModeReadonly`（进程存活但业务/写面全拒），fail-fast 而不是运行期 500。反向互锁：从 0004 up 解析出的 ADD COLUMN 集必须双向等于 `PostBaselineColumns()`，0001 逐字节不变由 `gen -check` 保证。
 - **gen 漂移检查是人工门**：CI 的 contract-gen 只跑 `go generate ./internal/handler/ ./internal/ent/`；`go run ./internal/db/migrate/gen/cmd -check`（含 baseline 逐字节比对与 0004 catalog）需要真实 PG，属本地/PR 必跑门。迁移文件（含注释）不可变：已应用文件的 checksum 漂移同样使二进制退出服务。
 
+**首个 `*_contract` 迁移与 expand→contract 两段式（`0010_probe_rule_threshold` / `0011_probe_legacy_contract`）**：
+- 文件名以 `_contract` 结尾即被 `phaseOf` 判为 contract 段：`UpOptions.AllowContract=false`（默认）的 `-migrate up` 在**写入前**整批拒绝，错误里点出 `-allow-contract`。因此 `deploy/helm/templates/job-migrate.yaml` 的 Job **永远**只带 `-migrate up`，contract 是一次性人工步骤（见 `deploy/helm/README.md` 与 `NOTES.txt`）——空库全新安装同样需要它（`TestMigrateUpBootstrapsEmptyDatabasePG` 是这条的反证）。
+- `migrate.RequiredVersion` **11**：head=10 的库跑新二进制 ⇒ 启动门 `Decide` 返回 `ModeReadonly`（`/readyz` 503、业务面 503、后台写者不启动），所以顺序必须是**先 contract、再滚动新镜像**；反向（`db_contract > binary_contract`）同样是 readonly，即旧二进制遇到收缩后的库。
+- 0010 是 expand：加 `probe_rules.degraded_threshold integer NOT NULL DEFAULT 3` → 回填 `kind <> 'answer'` 行为 0 → 加双向 CHECK（answer 1..100，其它必须 0）。**回填必须在 CHECK 之前**，否则存量非 answer 行被 DEFAULT 填成 3 会 23514 整条回滚。**不新增索引**：两条 degraded 查询的左值是 join 派生值，索引不会被选中，只会给每次探测写加写放大。
+- 0011 是 contract：`DROP INDEX probe_rule_state_degraded` + 删 `probe_rule_state.outcome/reason` 与 `probe_rules.group_id`；表级 CHECK `probe_rule_state_outcome_chk` 与外键 `probe_rules_group_fk` 随列自动消失（PG 语义，由 `information_schema` 正向断言钉住）。
+- down 只还原**形状**不还原数据，且**不恢复列位置**：`ADD COLUMN` 只能追加，而 catalog 指纹刻意含 `attnum`（行序也由含 attnum 的整行文本决定）⇒ 跨「删列 + 重建列」的 down 比对必须**剥 `|attnum=` 后按行集合**比（`requireSameShapeIgnoringAttnum`），不得声称逐字节相等。实测 down 0011 后三列 attnum 变成 18/19/18，故 0010/0009/0008/0007 四步都用归一化比较，0006 及以前仍逐字节。
+
 **金额单位（两个面，勿混）**：
 - **明细/计数面恒为毫分整数**（1 USD = 100,000 毫分）——`usage_logs.cost` / `raw_cost`、`price_*_millis` 价格快照列（每 M token 毫分）、`keys.quota` / `quota_used`、routing frontier 的 `input_unit_cost`（毫分/1M 输入侧 token）；API 边界**原样下发不换算**。
 - **聚合/账户面恒为 USD float64**——`users.balance` / `balance_warning_threshold`、`temp_balances.amount`、兑换码 `value`、`/stats/*` 与 `/overview` 的 cost 族；由 handler 按 `毫分 / 1e5` 换算（单一换算点 `internal/handler/convert.go:215` `millisToUSD`，反向 `:219` `usdToMillis`）。

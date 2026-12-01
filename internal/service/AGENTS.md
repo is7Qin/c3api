@@ -53,8 +53,10 @@
   `validateProbeRuleTargets`，纯函数、不查库）：`format` 只允许四值文本格式；`kind`
   = `answer|reachability|latency`；`kind != answer` ⇒ `expect_regex` 必须为空；
   `latency` ⇒ `latency_budget_ms >= 1`，其余 kind ⇒ 必须为 0（与迁移 CHECK 双向等价）；
-  选择器 id `> 0`、单维 ≤ 200、合计 ≤ 500、去重升序（`domain.CanonicalTargets`，
-  空维度**省略键**）。**写面不校验引用存活**（U2 裁决）：软删/不存在/他人的 id
+  `degraded_threshold`——`answer` ⇒ 缺省 `domain.ProbeDefaultDegradedThreshold`（3）、
+  显式值 1..`domain.ProbeMaxDegradedThreshold`（100）；其余 kind ⇒ 缺省且必须 0（越界/
+  错配一律 400，DB 的 0010 CHECK 只是兜底）；选择器 id `> 0`、单维 ≤ 200、合计 ≤ 500、
+  去重升序（`domain.CanonicalTargets`，空维度**省略键**）。门禁：`TestProbeRuleValidate`。**写面不校验引用存活**（U2 裁决）：软删/不存在/他人的 id
   一律 200 落库，由读面 `target_summary.unmatched` 报告——写面与读面若各有一套
   引用判据，分叉格正是「软删的分组」。
 - **脏 targets 三面**（库内 jsonb 解析失败，`repository.ProbeRuleRow.TargetsErr`
@@ -86,13 +88,19 @@
   伪装「无条件」。
 - **条件读面的两项不同时点**：`GetAccountConditions` 的 `items` 是投影快照
   （`ListAccountConditions`），`labels` **现算**走 `HasFreshDegradedCondition`——与聚合
-  **同一 fresh 片段**（`probed_at` 非空 + 双向 fencing）+ 同一域阈值。不得退回
+  **同一 fresh 片段**（`probed_at` 非空 + 双向 fencing）+ 同一**行所属规则阈值**
+  （`r.degraded_threshold`，`threshold = 0` ⟺ 非 answer ⇒ 永不降智）。不得退回
   `ListProbeRuleStates{DegradedOnly:true}`（那条查询没有 fresh 判据：规则停用/编辑后
   投影删行而旧格仍命中、0008 遗留格 `probed_at IS NULL` 也照命中 ⇒ labels 与 items
   永久错位，P7-F1）。因此两者的差异只来自时间窗（≤1 interval），方向恒为
   **labels 不旧于 items**；labels 读不出来 ⇒ 500（不是空标签）。
+- **每行阈值的来源**：`ProbeRuleRunResult.DegradedThreshold` 取自 `rule.DegradedThreshold`
+  （人工试跑没有落库行），handler 用 `Observation.IsDegraded(res.DegradedThreshold)`；
+  状态列表的阈值由仓储 join 带回（`ProbeRuleState.DegradedThreshold`，导出但不进契约）。
+  服务层不写死任何阈值数字、不做内联比较。门禁：`TestProbeDegradedPerRuleThreshold`
+  （同一计数 3 在阈值 3 / 5 的两条规则上结论必须不同）。
 - **哨兵**（§5.4）：`errProbeSkipBudget` / `errProbeSkipFlight`（跳过 =
-  `probeRuleSkipError`，推进到期、不写判定列）与 `errProbeLocalUnusable`（账号已删/
+  `probeRuleSkipError`，推进到期、不写事实列）与 `errProbeLocalUnusable`（账号已删/
   模型不适用/凭据缺失；有自己的计数，**不是** skip）。`targets` 脏值不走哨兵。
 - **可观测性**：`ProbeRuleRunner.Stats()` 八计数（`probed` 只统计 `SaveState` 成功的行、
   `skipped_budget`/`skipped_flight`/`lock_missed`/`local_unusable`/`targets_corrupt`/

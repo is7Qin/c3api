@@ -49,6 +49,55 @@ stays an explicit operator action). A pod that finds an unusable schema stays
 alive and NotReady: `/healthz` 200, `/readyz` 503, business surfaces 503, and
 the log says `run c3api -migrate up`.
 
+### One-time contract step (probe facts-only release)
+
+This release carries the first `*_contract` migration in the tree
+(`0011_probe_legacy_contract`, `migrate.RequiredVersion` **11**): it deletes
+`probe_rule_state.outcome`, `probe_rule_state.reason` and
+`probe_rules.group_id`. The Job above still runs a plain `-migrate up`, so the
+contract must be executed by hand, **before** the new image rolls out. It is
+also needed for a brand-new installation: a plain `-migrate up` against an empty
+database is refused by the same gate (`--set migrations.job.enabled=false` is
+not a migration).
+
+Order matters, and it is not the usual one:
+
+1. **Scale the old replicas to 0** (or stop the old Deployment).
+2. Run the contract with the **new** image and the same configuration:
+
+   ```bash
+   # A (recommended): reuse the chart's Secret through --overrides
+   kubectl run c3api-migrate-contract --rm -it --restart=Never      --image=<this release's image> --overrides='
+   {"spec":{"containers":[{"name":"m","image":"<this release's image>",
+     "args":["-config","","-migrate","up","-allow-contract"],
+     "env":[{"name":"C3API_DB_DSN","valueFrom":{"secretKeyRef":{"name":"<release>-c3api","key":"db-dsn"}}},
+            {"name":"C3API_REDIS_ADDR","valueFrom":{"secretKeyRef":{"name":"<release>-c3api","key":"redis-addr"}}},
+            {"name":"C3API_AUTH_JWT_SECRET","valueFrom":{"secretKeyRef":{"name":"<release>-c3api","key":"auth-jwt-secret"}}}]}]}}'
+
+   # B: literal env (`--env` cannot take secretKeyRef) — read the DSN with `read -s` first,
+   # otherwise it lands in your shell history.
+   read -rs C3API_DB_DSN; read -rs C3API_REDIS_ADDR; read -rs C3API_AUTH_JWT_SECRET
+   kubectl run c3api-migrate-contract --rm -it --restart=Never      --image=<this release's image>      --env=C3API_DB_DSN="$C3API_DB_DSN"      --env=C3API_REDIS_ADDR="$C3API_REDIS_ADDR"      --env=C3API_AUTH_JWT_SECRET="$C3API_AUTH_JWT_SECRET"      -- -config "" -migrate up -allow-contract
+   ```
+
+   Compose instead of Helm: `docker compose run --rm app -migrate up -allow-contract`.
+3. `helm upgrade` (or `docker compose up -d`) to start the new replicas.
+
+Three consequences to plan for:
+
+1. **A running old pod does not become readonly.** The schema verdict is a
+   startup-only decision, so an old replica keeps serving against the shrunken
+   schema and answers `42703` (500 on the probe rule/state surfaces) instead of
+   a clean 503.
+2. **Hence the order above.** Skipping step 1 opens a window where old pods
+   serve `42703`; and an old pod that *restarts* after the contract is judged
+   readonly by `db_contract(11) > binary_contract(old)`. Expect one controlled
+   interruption during the window.
+3. **The step is irreversible.** The dropped `group_id` values and the
+   `outcome`/`reason` mirrors are discarded; `-migrate down` restores the
+   *shape* only (and needs `-allow-destructive`), so do not plan a rollback to a
+   pre-contract image.
+
 ## Uninstalling
 
 ```bash
