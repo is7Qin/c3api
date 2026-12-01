@@ -143,6 +143,15 @@ func Head() (version int64, phase string) {
 //     main 的 `0008_probe_observer` 先占用了 8；迁移号全局串行，同一个 version 在
 //     ledger 里只能对应一种 schema 变更——两条互不相干的变更都叫 0008，已部署库跑过
 //     main 那条之后再跑本支那条会被判 checksum 漂移或直接跳过，覆盖表就永不创建。
+//   - 10 = `0010_probe_rule_threshold`（`probe_rules.degraded_threshold` + 双向 CHECK）。
+//     probe 状态格的读面按**该行规则的阈值**派生 `degraded`（`service`/`repository`
+//     与本迁移同发布序列），head=9 的库上就是 42703。
+//   - 11 = `0011_probe_legacy_contract`（删 `probe_rule_state.outcome`/`.reason`、
+//     `probe_rules.group_id` 与旧的部分索引）。判据比 expand 强一档：`SaveState` 不再
+//     写 outcome，而该列在 head=10 上仍是 `NOT NULL` **无默认** ⇒ 每次探测写都 23502。
+//     注意这只拦「新二进制 + 旧库」；反方向（旧二进制 + contract 后的库）由
+//     `db_contract > binary_contract` 拦（旧二进制读已删列会 42703，所以发布顺序必须
+//     是「缩旧副本 → 跑 contract → 起新副本」，见 deploy/helm/README.md）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -151,7 +160,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 9
+const RequiredVersion int64 = 11
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -166,7 +175,9 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0006" 是 0006 跑完时的历史冻结 shape（0001 + 0002 + 0003 + 0004 + 0005 + 0006）；
 //   - "0007" 是 0007 跑完时的历史冻结 shape（0001 … + 0007，probe_rules 两表）；
 //   - "0008" 是 0008 跑完时的历史冻结 shape（0001 … + 0008，probe 观测事实列与 account_conditions）；
-//   - "0009" 是当前 head 的完整 shape（0001 … 0009，含 group_price_overrides 两表）。
+//   - "0009" 是 0009 跑完时的历史冻结 shape（0001 … 0009，含 group_price_overrides 两表）；
+//   - "0010" 是 0010 跑完时的历史冻结 shape（0001 … 0010，probe_rules.degraded_threshold）；
+//   - "0011" 是当前 head 的完整 shape（0001 … 0011，contract 之后的 probe 面）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -326,7 +337,7 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003"/"0004"/"0005"/"0006"/"0007" 历史冻结、"0008" 当前 head）：
+	// "0003" … "0010" 历史冻结、"0011" 当前 head）：
 	// 账本空 + 有 schema 时，当前 catalog 必须与该快照逐对象相等。
 	Snapshot string
 	// SchemaVersion 是 settings.schema_version 的期望值。非空且库里存了别的值

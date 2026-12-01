@@ -197,6 +197,12 @@ var sqlCommentLineRE = regexp.MustCompile(`(?m)^\s*--.*$`)
 // 0007/0008/0009 是 raw SQL 面（只建表/索引/加列，无 baseline 表 ADD COLUMN 之外的
 // 登记需求），登记进互锁清单只为让「全部 baseline 之后的 up 迁移」这句话为真
 // （互锁结果不变）。
+//
+// 0010_probe_rule_threshold / 0011_probe_legacy_contract **刻意不登记**（spec
+// probe-facts-only §4.1 评审 M2）：0010 给 probe_rules（非 baseline 表）加列，登记进来
+// 会让 `probe_rules.degraded_threshold` 混进 `repository.PostBaselineColumns()` 的
+// baseline 裁列语义——那是「baseline 表加列」专用的机制，而 probe_rules 是 raw SQL
+// 面建的表；0011 只删列，压根没有 ADD COLUMN 可登记。
 const (
 	probeRulesUpFile          = "0007_probe_rules.up.sql"
 	probeObserverUpFile       = "0008_probe_observer.up.sql"

@@ -47,7 +47,7 @@ func openAttemptChainDB(t *testing.T) (*Repository, *pgxpool.Pool) {
 	pool := pgtest.OpenPool(t, dsn)
 	db := stdlib.OpenDBFromPool(pool)
 	t.Cleanup(func() { _ = db.Close() })
-	res, err := migrate.Up(ctx, db, migrate.UpOptions{})
+	res, err := migrate.Up(ctx, db, migrate.UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	require.NotZero(t, res.To, "空库必须真的应用了迁移")
 	repos, err := NewWithoutMigrate(ctx, entsql.OpenDB(dialect.Postgres, db), pool)

@@ -94,12 +94,17 @@ func TestMigrateFlagGates(t *testing.T) {
 	})
 }
 
-// TestMigrateUpBootstrapsEmptyDatabasePG 是「空库跑一次 up 就够」的完整证据：
-// 全部业务表（27 ent + 7 分区父表（0001 六张 + 0003 的 attempt_logs）+ 2 静态表
-// + 0007 的 probe_rules/probe_rule_state + 0008 的 account_conditions +
-// 0009 的 group_price_overrides/group_price_override_rules）+ 账本（每个迁移
-// 一行）+ 七张父表的当日/明日
-// 分区，再跑一次不产生任何变化。
+// TestMigrateUpBootstrapsEmptyDatabasePG 是「空库跑一次 up 就够」的完整证据，也是
+// 「**空库也会被拒**」在真实迁移集上唯一的 bearer（spec probe-facts-only §8.2 F5）：
+//
+//	① 空库 + 普通 up ⇒ 非 0 退出、错误含 -allow-contract、业务表 0、账本表不存在；
+//	② 空库 + 带 -allow-contract ⇒ 全部迁移落地 = 41 张业务表 + 账本 11 行 + 七张
+//	   父表的当日/明日分区；再跑一次不产生任何变化。
+//
+// 为什么 ① 必须在前：head 里有本树第一条 contract（0011），contract 闸门在**任何
+// 写入之前**整批拒绝——全新安装同样要显式 -allow-contract（`--set
+// migrations.job.enabled=false` 不等于迁移，见 deploy/helm/README.md）。只说「能建」
+// 就漏掉了这条唯一的真实证据。
 //
 // 表数写成常量而不是用 migrate.Head()：这条用例钉的是「up 之后库里有几张业务表」
 // 这个**事实**，用 head 号推算会让它变成同义反复（新增迁移时它不会红，而那正是
@@ -109,23 +114,35 @@ func TestMigrateUpBootstrapsEmptyDatabasePG(t *testing.T) {
 	db, dsn := openProbeDBWithDSN(t)
 	pool := pgtest.OpenPool(t, dsn)
 
-	require.Equal(t, 0, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp}))
+	// ① 空库 + 普通 up 被 contract 闸门整批拒绝。
+	_, err := migrateUp(ctx, db, nil, migrate.UpOptions{})
+	require.Error(t, err, "空库 + 普通 up 必须被拒（head 含 contract 0011）")
+	require.ErrorContains(t, err, "contract migration")
+	require.ErrorContains(t, err, "-allow-contract",
+		"拒绝文案必须指名真实的 flag：全新安装的运维照着抄就要能跑")
+	require.Zero(t, countBusinessTables(t, db), "被拒的 up 不得建任何业务表")
+	require.False(t, relationExists(t, db, catalog.ControlTable), "拒绝发生在建账本之前")
+	require.NotZero(t, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp}),
+		"CLI 层同样必须非 0 退出")
+
+	// ② 带 -allow-contract：全部迁移落地。
+	require.Equal(t, 0, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp, AllowContract: true}))
 
 	head, _ := migrate.Head()
 	require.Equal(t, 41, countBusinessTables(t, db),
-		"全部迁移建 41 张业务表（27 ent + 7 分区父表 + 2 静态表 + 0007 的 probe_rules/probe_rule_state（+2）+ 0008 的 account_conditions（+1）+ 0009 的 group_price_overrides/group_price_override_rules（+2）；0002 只拆索引、0004/0005/0006/0008 的加列都不加表）")
-	require.Equal(t, 9, countRows(t, db, catalog.ControlTable),
-		"账本恰 9 行（0001/0002/0003/0004/0005/0006 tier-force/0007 probe_rules/0008 probe_observer/0009 group_price_overrides）")
+		"全部迁移建 41 张业务表（27 ent + 7 分区父表 + 2 静态表 + 0007 的 probe_rules/probe_rule_state（+2）+ 0008 的 account_conditions（+1）+ 0009 的 group_price_overrides/group_price_override_rules（+2）；0002 只拆索引、0004/0005/0006/0008/0010 的加列与 0011 的删列都不改表数）")
+	require.Equal(t, 11, countRows(t, db, catalog.ControlTable),
+		"账本恰 11 行（0001/0002/0003/0004/0005/0006 tier-force/0007 probe_rules/0008 probe_observer/0009 group_price_overrides/0010 probe_rule_threshold/0011 probe_legacy_contract）")
 	requirePartitionHorizon(t, db)
 
-	// 幂等：第二次 up 不应用任何版本，也不改变对象数。
+	// 幂等：第二次 up 不应用任何版本，也不改变对象数（已应用的 contract 不再拦）。
 	require.Equal(t, 0, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp}))
 	require.Equal(t, 41, countBusinessTables(t, db))
-	require.Equal(t, 9, countRows(t, db, catalog.ControlTable))
+	require.Equal(t, 11, countRows(t, db, catalog.ControlTable))
 
 	ledger, err := migrate.Status(ctx, db)
 	require.NoError(t, err)
-	require.Len(t, ledger.Applied, 9, "账本必须覆盖全部嵌入迁移（版本号最高的那行就是 head）")
+	require.Len(t, ledger.Applied, 11, "账本必须覆盖全部嵌入迁移（版本号最高的那行就是 head）")
 	require.Equal(t, head, ledger.Applied[len(ledger.Applied)-1].Version, "最后一行就是 head")
 	require.Empty(t, ledger.Pending)
 	require.Empty(t, ledger.Mismatches)
