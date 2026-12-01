@@ -44,6 +44,27 @@ test('assertion_status=false 是红灯（模型答了但答错，唯一驱动降
   assert.equal(cellTone({ assertion_status: 'false', preview_truncated: false, degraded: false }), 'answer-fail')
 })
 
+test('reachability 的确定性失败由琥珀变红（相对 0008..0010 的**有意变更**）', () => {
+  // 这一格在生产上的形态：`kind=reachability` 的确定性失败 ⇒ availability=false、
+  // assertion=false（可达性规则的断言**就是**可用性，见 `domain.Observe`），且
+  // `error_class` 非空（凭据被拒/端点不存在那类确定性事实，文案来自
+  // `domain.ProbeError*` 白名单）。
+  //
+  // 旧判据（0008..0010 的 `outcome`/`reason`）：`reason` 是「error_class 优先」，于是
+  // 这一格过去落在**琥珀**档，读起来像「模型质量未知」。现判据只看 `assertion_status`
+  // ⇒ **红**。这是**有意变更**，不是等价改写（`probe-rule-grid.ts` 顶部注释 (a)）；
+  // 本断言钉的就是它——把 answer-fail 改成 no-answer（退回琥珀）这里立刻红。
+  const reachabilityDeterministicFailure = {
+    // assertion_status / preview_truncated / degraded 是 cellTone 读的全部三位；
+    // error_class 只在注释里出现，前端口径**不得**再按它分流（那是第二份判据）。
+    assertion_status: 'false',
+    preview_truncated: false,
+    degraded: false,
+  } as const
+  assert.equal(cellTone(reachabilityDeterministicFailure), 'answer-fail',
+    'reachability 的确定性失败必须是红灯（相对 0008..0010 的琥珀是有意变更）')
+})
+
 test('degraded 是红灯（后端按行所属规则的阈值派生，前端不自己算）', () => {
   assert.equal(cellTone({ assertion_status: 'false', preview_truncated: false, degraded: true }), 'answer-fail')
 })
@@ -181,4 +202,31 @@ test('状态格的降智徽标读 degraded（服务端派生值），且截断�
   assert.match(page, /cell\.degraded/, '降智徽标必须读服务端派生的 degraded')
   assert.match(page, /truncationShare\(states\)/, '页头占比必须走同一份纯函数')
   assert.match(page, /t\('probeRules\.summary\.truncatedHint'\)/, '分子/分母定义必须写进 i18n 并渲染')
+})
+
+// ============================================================================
+// 阈值常量 ↔ 迁移 0010 的跨语言锚（P6 评审 A-M4）
+// ============================================================================
+
+test('阈值常量与迁移 0010 的列定义同源（DEFAULT 3 / BETWEEN 1 AND 100）', () => {
+  // 1 / 3 / 100 在仓库里是**三份**数字：`domain.ProbeDefault/MaxDegradedThreshold`、
+  // 0010 的列 DEFAULT + 双向 CHECK、本文件的表单常量。前两份有 `TestProbeThresholdDefaults`
+  // 互锚，前端这一份此前只靠「常量等于字面量」自证——把 0010 改成 `DEFAULT 5` 或
+  // `BETWEEN 2 AND 50`，前端会静默沿用旧边界（表单放行 1、服务端 400），全仓不红。
+  // 因此这里直接读 SQL（本项目 `node --test` 已有读源码做 tripwire 的先例）。
+  const sql = readFileSync(
+    new URL('../../../internal/db/migrate/migrations/0010_probe_rule_threshold.up.sql', import.meta.url),
+    'utf8',
+  )
+  // 注释里有同款措辞（③ 的解释把上下界写成了「1..100」），先剔注释再匹配：
+  // 门禁只看真实 DDL，一句注释不该让边界漂移静默通过。
+  const ddl = sql.replace(/--[^\n]*/g, '')
+  const addColumn = /ADD COLUMN degraded_threshold integer NOT NULL DEFAULT (\d+);/.exec(ddl)
+  const check = /CHECK \(\(kind = 'answer' AND degraded_threshold BETWEEN (\d+) AND (\d+)\)/.exec(ddl)
+  assert.ok(addColumn, '0010 必须仍以单行 `ADD COLUMN degraded_threshold integer NOT NULL DEFAULT n` 加列')
+  assert.ok(check, "0010 必须仍带 `kind = 'answer' AND degraded_threshold BETWEEN a AND b` 的双向 CHECK")
+  assert.equal(Number(addColumn[1]), DEFAULT_DEGRADED_THRESHOLD,
+    '表单缺省值必须等于列 DEFAULT（0010 是唯一的库侧事实）')
+  assert.equal(Number(check[1]), MIN_DEGRADED_THRESHOLD, '表单下界必须等于 CHECK 下界')
+  assert.equal(Number(check[2]), MAX_DEGRADED_THRESHOLD, '表单上界必须等于 CHECK 上界')
 })

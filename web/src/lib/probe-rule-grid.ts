@@ -21,9 +21,21 @@
 // 关键点：**红灯的「降智」只看 degraded**，不自己比较计数。阈值随规则配置（同一账号
 // 在两条 answer 规则下可以有两个结论），前端复制这个数字就是在制造第二真值源。
 //
-// 与已退役的 outcome/reason 的唯一口径差异：旧 reason 是「error_class 优先、截断次之」，
-// 所以「既截断又带 error_class」的格子过去是琥珀、现在是灰。那一格的事实是「我们丢了
-// 数据」，灰色（不是账号的错）是它的正确读法；其余三种情况的映射与旧判据逐格等价。
+// 与已退役的 outcome/reason 的口径差异，逐条写清（**不要**再说「逐格等价」——那句
+// 自述是错的，P6 评审 B-2 已纠正）：
+//
+//	(a) **有意变更（否证该红）**：`assertion_status == 'false'` 且 `error_class != ""`
+//	    的格子——即 `kind=reachability` 规则的确定性失败（断言就是可用性，所以两个事实列
+//	    都是 false，而 error_class 装的是凭据/端点事实）——在 0008..0010 的旧判据里是
+//	    **琥珀**：旧 reason 是「error_class 优先」，把可用性面上的确定性否证折进了
+//	    「模型质量未知」那一档。现在它是**红**（`answer-fail`）。这是有意变更，不是等价
+//	    改写：确定性失败是可处理的账号/端点事实，不该与「这次没测出来」共享琥珀档。
+//	    行为断言见 `probe-rule-grid.test.ts`（「reachability 的确定性失败由琥珀变红」）。
+//
+//	(b) **记录项（现实现不可达）**：旧注释曾申报「既截断又带 error_class」的格子由琥珀
+//	    变灰。这一形态**不可达**：`OutputPreview` 只在成功路径赋值、`ErrorClass` 只在
+//	    `!res.Success` 时写（`domain.Observe`），两者互斥；而且截断让 assertion 变
+//	    unknown，截断格本来就走灰档。留着这句只会让后来者以为存在一条已验证的迁移语义。
 
 import type { components } from '@/lib/api/schema'
 
