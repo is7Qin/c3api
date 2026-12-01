@@ -117,7 +117,7 @@ export function GroupPricingDialog({
   const openEditorForModel = async (model: string, fallbackMode: PricingMode) => {
     const trimmed = model.trim()
     if (!groupID || !trimmed) return
-    const reqId = reqIdRef.current
+    const reqId = ++reqIdRef.current // 每次打开各自占一个新代际：并发打开时迟到响应不得覆盖后开的编辑器
     try {
       const entry = await api.getPriceEntry(trimmed)
       if (reqIdRef.current !== reqId) return // 父弹窗已关闭/已换组：丢弃迟到响应
