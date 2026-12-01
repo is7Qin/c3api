@@ -44,8 +44,8 @@ type AccountConditionsRepo struct {
 	pool   *pgxpool.Pool
 }
 
-// probeConditionsFreshSQL 是「fresh 观测」的**唯一**判据，被 UPSERT、DELETE 与
-// labels 的存在性判定（HasFreshDegradedCondition）三处共用。
+// probeConditionsFreshSQL 是「fresh 观测」的**唯一**判据，被三条语句共用：条件
+// UPSERT、条件 DELETE，以及 labels 的现算投影（`probeConditionsLabelsSQL`）。
 //
 // fresh = 满足三件事的已提交状态行：
 //  1. 属于本批账号（$1）；
