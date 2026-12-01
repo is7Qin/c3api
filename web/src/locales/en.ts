@@ -31,7 +31,7 @@ export default {
     "observedAt": "Last observed",
     "lastTransitionAt": "Last transition",
     "degraded": "degraded",
-    "degradedHint": "This account has cells where the model answered but was wrong, repeatedly past the threshold. The threshold is **that row’s rule** degraded_threshold (derived server-side; the frontend must not copy that number), and only “answer” rules advance it.",
+    "degradedHint": "This account has a **fresh** cell matching the seed label `probe.quality=degraded`: the model answered but was wrong, repeatedly past the threshold of the label **declared by that row’s rule** (derived server-side; the frontend must not copy that number). Only “answer” rules advance it.",
     "type": {
       "availability": "Upstream availability",
       "assertion": "Assertion"
@@ -58,7 +58,7 @@ export default {
     "deleteDescription": "Deleting the rule “{{name}}” also removes all of its grid cells.",
     "summary": {
       "rules": "Rules",
-      "degraded": "Degraded cells",
+      "degraded": "Degraded cells (seed label probe.quality=degraded)",
       "truncated": "Truncated output share",
       "truncatedHint": "Numerator = cells whose preview_truncated is true (the output preview hit the 64 KiB cap); denominator = every cell loaded here, including rows that were never probed. It measures **rule health** (a prompt that makes the model ramble), not account health."
     },
@@ -82,16 +82,22 @@ export default {
       "all": "All accounts (unscoped)",
       "allHint": "All three dimensions empty = probe **every account** the owner has. It does not mean “probe nothing”.",
       "dimensionHint": "Ids within one dimension are OR-ed; the three dimensions are AND-ed.",
-      "pickerHint": "The ids you tick replace this dimension wholesale: saving is a full replacement, never an append.",
-      "noOptions": "No options available (empty list or failed to load)",
+      "pickerHint": "Type a name to search, click a candidate to add it, click a selected chip to remove it. Saving replaces this dimension wholesale — never an append.",
+      "noOptions": "No candidate matches — try another term, or type a bare id and press Enter.",
       "resolved": "{{count}} accounts matched",
       "resolvedUnknown": "Match count needs the backend aggregate (exact only for an accounts-only selector)",
       "unmatched": "Unmatched: {{refs}}",
       "unmatchedHint": "These references match 0 accounts inside your scope (missing / deleted / owned by someone else). Fail-closed: they do **not** degrade to “all accounts”, so this rule really skips those targets.",
       "corrupt": "Targets unreadable — save the rule again",
       "corruptHint": "The stored targets cannot be parsed (element types have no DB constraint, so corrupt values are reachable). Reads return an empty selector and the behaviour surface refuses to run (400); saving the rule from “Edit” repairs it — PUT is a full replacement, so the old value never has to be understood.",
-      "staleSelected": "Selected but not in the list (out of list range or deleted) — click to remove:",
-      "removeStale": "Remove this id from the selector"
+      "staleSelected": "Selected ids (only #id is shown while the name is unavailable) — click to remove:",
+      "removeStale": "Remove this id from the selector",
+      "removeSelected": "Click to remove this selected id",
+      "nameUnknown": "Name unavailable right now — showing the id only (this does **not** mean it was deleted or missing)",
+      "searchPlaceholder": "Search by name, or type an id and press Enter",
+      "searchEmpty": "Type a name to search; a bare id plus Enter adds it directly",
+      "noMatch": "No candidate matches — try another term, or type a bare id and press Enter",
+      "useId": "Use id {{id}} directly"
     },
     "fields": {
       "prompt": "Question",
@@ -108,9 +114,38 @@ export default {
       "latencyBudget": "Latency budget (ms)",
       "latencyBudgetHint": "Required only for the latency kind (≥1); every other kind must leave it empty — the backend checks both directions, so a non-zero value is a 400.",
       "latencyBudgetRequired": "The latency kind requires a budget of at least 1 ms.",
-      "degradedThreshold": "Degraded threshold (consecutive wrong answers)",
-      "degradedThresholdHint": "Only the answer kind needs it (1..100, default 3); every other kind must leave it empty — the threshold is a rule-level input, so the same account can get different verdicts from two rules. Judgement always happens server-side; the frontend only displays the result.",
-      "degradedThresholdInvalid": "The answer kind requires a whole number between 1 and 100 (default 3)."
+      "degradedThreshold": "Degraded threshold (now the seed label inside labels)",
+      "degradedThresholdHint": "The rule-level threshold column is gone (0013): its meaning now lives in the seed label `probe.quality` as `when.min_consecutive_answer_failures`. Configure it in the “Labels” editor below — the threshold travels with the rule, so the same account can get different verdicts from two rules. Judgement always happens server-side.",
+      "degradedThresholdInvalid": "A label threshold must be a whole number ≥ 1 (fill it in the “Labels” editor)."
+    },
+    "labels": {
+      "title": "Labels",
+      "add": "Add label",
+      "hint": "Labels are **rule-declared data**: the derived result is evaluated server-side from this row’s facts only. Several rows sharing one key merge into one label with several `when` facts (AND).",
+      "empty": "This rule declares no labels (a legal state). A new “answer” rule starts with the seed label probe.quality=degraded.",
+      "key": "Label key",
+      "keyPlaceholder": "probe.quality",
+      "value": "Label value",
+      "valuePlaceholder": "degraded",
+      "fact": "Fact",
+      "threshold": "Threshold",
+      "remove": "Remove this label",
+      "corrupt": "Labels unreadable — save the rule again",
+      "corruptHint": "The stored labels cannot be parsed (keys are dynamic, per-key shapes have no DB constraint, so corrupt values are reachable). Reads return empty labels with labels_corrupt set; the behaviour surface (save/test) answers 400. Saving the rule from “Edit” repairs it — PATCH replaces labels wholesale, so the old value never has to be understood. It is a separate flag from targets_corrupt.",
+      "ruleLabelHint": "Rule-declared label (shown verbatim; only the seed label probe.quality=degraded gets the warning colour)",
+      "answerOnly": "This fact only applies to “answer” rules: it is legal on other kinds but never matches there.",
+      "keyRequired": "A label key cannot be empty.",
+      "keyInvalid": "A label key must look like probe.quality (lowercase, at least one dotted namespace segment).",
+      "valueRequired": "A label value cannot be empty.",
+      "valueInvalid": "A label value must start lowercase and use only lowercase letters, digits, underscores or dashes (≤32 bytes).",
+      "thresholdInvalid": "A fact threshold must be a whole number ≥ 1 (0 would make the predicate always true).",
+      "valueConflict": "One label key can hold only one value: merge rows sharing the key or fix the value.",
+      "factFailures": "Consecutive failures",
+      "factFailuresHint": "consecutive_failures ≥ N: every kind increments it (credentials/rate limits without an answer included).",
+      "factAnswerFailures": "Consecutive wrong answers (answer kind only)",
+      "factAnswerFailuresHint": "kind=answer and consecutive_answer_failures ≥ N: counts “the model answered but was wrong” only, so it never matches on other kinds.",
+      "factLatency": "Latency (ms)",
+      "factLatencyHint": "latency_ms ≥ N: every kind records latency."
     },
     "grid": {
       "title": "Grid",
@@ -156,6 +191,8 @@ export default {
       "httpStatus": "HTTP status",
       "latency": "Latency",
       "body": "Upstream response",
+      "labels": "Derived labels",
+      "emptyLabels": "(none: this observation matched no declared label)",
       "emptyBody": "(empty response body)"
     }
   },

@@ -31,7 +31,7 @@ export default {
     "observedAt": "最近观测",
     "lastTransitionAt": "最近变更",
     "degraded": "降智",
-    "degradedHint": "该账号存在「模型答了但答错且连续答错达到阈值」的状态格；阈值是**该行所属规则**的 degraded_threshold（服务端派生，前端不复制这个数字），且只由「答案匹配」形态的规则推进。",
+    "degradedHint": "该账号存在命中种子 label `probe.quality=degraded` 的**新鲜**状态格：模型答了但答错，且连续答错达到**该行所属规则声明的**那条 label 的阈值（服务端派生，前端不复制这个数字）。判据随规则配置走，只由「答案匹配」形态的规则推进。",
     "type": {
       "availability": "上游可用性",
       "assertion": "断言"
@@ -58,7 +58,7 @@ export default {
     "deleteDescription": "删除规则「{{name}}」后，它的全部状态格会一起消失。",
     "summary": {
       "rules": "规则数",
-      "degraded": "降智账号格",
+      "degraded": "降智账号格（种子 label probe.quality=degraded）",
       "truncated": "输出被截断占比",
       "truncatedHint": "分子 = preview_truncated 为真的状态格数（输出预览被 64 KiB 上限截断），分母 = 本次载入的全部状态格（含尚未探测的行）。它衡量的是**规则健康度**（prompt 让模型输出过长），不是账号健康度。"
     },
@@ -82,16 +82,22 @@ export default {
       "all": "全部账号（未限定）",
       "allHint": "三个维度都为空 = 探测该属主名下**全部账号**。这不是「什么都不探」。",
       "dimensionHint": "同一维度内取并集（OR）；不同维度之间取交集（AND）。",
-      "pickerHint": "勾选的 id 会整组替换该维度：保存是**全量替换**，不是增量追加。",
-      "noOptions": "暂无可选项（列表为空或加载失败）",
+      "pickerHint": "输入名称搜索候选，点选即添加；点按已选项的 chip 移除。保存是**全量替换**该维度，不是增量追加。",
+      "noOptions": "没有匹配的候选：换个词，或直接输入 id 后回车添加。",
       "resolved": "命中 {{count}} 个账号",
       "resolvedUnknown": "命中数需后端专用聚合（只有「仅账号维度」能精确给出）",
       "unmatched": "未匹配：{{refs}}",
       "unmatchedHint": "这些引用在你的作用域内命中 0 个账号（不存在 / 已删除 / 属于他人）。fail-closed：它们**不会**退化成「全部账号」，这条规则实际会少探这些目标。",
       "corrupt": "目标不可读，请重新保存",
       "corruptHint": "库内 targets 无法解析（元素类型无 DB 约束，脏值可达）。展示面返回空选择器、行为面直接拒跑（400）；用「编辑」全量保存即可修复——PUT 是全量替换，不需要先读懂旧值。",
-      "staleSelected": "已选但不在列表里（超出列表范围或已删除），点按移除：",
-      "removeStale": "从选择器移除这个 id"
+      "staleSelected": "已选项（名字暂不可用时只显示 #id），点按移除：",
+      "removeStale": "从选择器移除这个 id",
+      "removeSelected": "点按移除这个已选项",
+      "nameUnknown": "名称暂不可用，仅显示 id（这**不**代表它已被删除或不存在）",
+      "searchPlaceholder": "搜索名称，或输入 id 后回车添加",
+      "searchEmpty": "输入名称搜索候选；直接输入 id 回车即可添加",
+      "noMatch": "没有匹配的候选：换个词，或直接输入 id 回车添加",
+      "useId": "直接使用 id {{id}}"
     },
     "fields": {
       "prompt": "提问内容",
@@ -108,9 +114,38 @@ export default {
       "latencyBudget": "时延预算（毫秒）",
       "latencyBudgetHint": "只有「时延」形态需要（≥1）；其它形态必须留空——后端是双向校验，发非零值即 400。",
       "latencyBudgetRequired": "「时延」形态必须填写预算，且 ≥ 1 毫秒。",
-      "degradedThreshold": "降智阈值（连续答错几次）",
-      "degradedThresholdHint": "只有「答案匹配」形态需要（1..100，缺省 3）；其它形态必须留空——阈值是规则级输入，同一账号在两条规则下可以有不同的降智结论。判定永远在服务端，前端只显示结果。",
-      "degradedThresholdInvalid": "「答案匹配」形态必须填写 1 到 100 之间的整数（缺省 3）。"
+      "degradedThreshold": "降智阈值（已并入 labels 的种子 label）",
+      "degradedThresholdHint": "规则级阈值列已在 0013 删除：它的语义就是种子 label `probe.quality` 的 `when.min_consecutive_answer_failures`。请到下面的「标签」编辑器里配置——阈值随规则声明，同一账号在两条规则下可以有不同的降智结论。判定永远在服务端。",
+      "degradedThresholdInvalid": "标签的判据阈值必须是 ≥ 1 的整数（在「标签」编辑器里填写）。"
+    },
+    "labels": {
+      "title": "标签（labels）",
+      "add": "添加标签",
+      "hint": "标签是**规则声明的数据**：命中的派生结果只在服务端按这一行事实求值。同一个 key 的多行会合并成一条 label 的多个判据事实（AND）。",
+      "empty": "这条规则不打任何标签（合法状态）。新建「答案匹配」规则时默认带种子 label probe.quality=degraded。",
+      "key": "标签键",
+      "keyPlaceholder": "probe.quality",
+      "value": "标签值",
+      "valuePlaceholder": "degraded",
+      "fact": "判据事实",
+      "threshold": "阈值",
+      "remove": "移除这条标签",
+      "corrupt": "标签不可读，请重新保存",
+      "corruptHint": "库内 labels 无法解析（键是动态的，逐键形状无 DB 约束，脏值可达）。展示面返回空 labels 并置 labels_corrupt，行为面（保存/测试）直接 400；用「编辑」全量保存即可修复——PATCH 会整组替换 labels，不需要先读懂旧值。与 targets_corrupt 是两个独立位。",
+      "ruleLabelHint": "规则声明的 label（原样展示；警示色只给种子 label probe.quality=degraded）",
+      "answerOnly": "这条事实只对「答案匹配」规则生效：写在其它形态上合法，但永远不会命中。",
+      "keyRequired": "标签键不能为空。",
+      "keyInvalid": "标签键必须形如 probe.quality（小写字母开头，至少一段点分命名空间）。",
+      "valueRequired": "标签值不能为空。",
+      "valueInvalid": "标签值必须小写字母开头，后续只允许小写字母/数字/下划线/连字符，最多 32 字节。",
+      "thresholdInvalid": "判据阈值必须是 ≥ 1 的整数（0 会让判据恒真）。",
+      "valueConflict": "同一个标签键只能有一个值：请合并同 key 的行或改正值。",
+      "factFailures": "连续失败次数",
+      "factFailuresHint": "consecutive_failures ≥ N：任何形态的失败都自增（含凭据/限流等没拿到答案的情形）。",
+      "factAnswerFailures": "连续答错次数（仅答案匹配）",
+      "factAnswerFailuresHint": "kind=answer 且 consecutive_answer_failures ≥ N：只统计「模型答了但答错」，其它形态上恒不命中。",
+      "factLatency": "时延（毫秒）",
+      "factLatencyHint": "latency_ms ≥ N：所有形态都记时延。"
     },
     "grid": {
       "title": "状态格",
@@ -156,6 +191,8 @@ export default {
       "httpStatus": "HTTP 状态",
       "latency": "耗时",
       "body": "上游响应",
+      "labels": "派生标签",
+      "emptyLabels": "（无：本次观测没有命中任何声明的 label）",
       "emptyBody": "（空响应体）"
     }
   },
