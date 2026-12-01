@@ -265,7 +265,13 @@ func TestRelayWSImplicitWriteFailureOrdering(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("hook not called before client write failure")
 	}
-	<-env.out
+	// 收尾等待加超时：relayWS 若 panic（如历史 typed-nil *CloseError 事故）而不
+	// close(out)，裸 `<-env.out` 会把整包拖到 20 分钟超时，掩盖真正根因。
+	select {
+	case <-env.out:
+	case <-time.After(10 * time.Second):
+		t.Fatal("relayWS did not finish")
+	}
 }
 
 func fakeResponsesWSWithModel(t *testing.T, hooks *fakeWSHooks, model string) *httptest.Server {
