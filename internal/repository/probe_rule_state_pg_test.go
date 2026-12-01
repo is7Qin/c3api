@@ -898,6 +898,10 @@ func TestDegradedFilterMatchesDomain(t *testing.T) {
 	// 常数，这条断言都照绿。
 	wantThreshold := map[int64]int{ruleA.ID: 1, ruleB.ID: 3, ruleC.ID: 0}
 	for _, row := range all {
+		// 先确认这一行真的在期望表里：map 未命中会返回 0，而 0 恰好是规则 C 的合法值
+		// ⇒ 少了这条，未知 ruleID 的行会「静默通过」（N3）。
+		require.Contains(t, wantThreshold, row.RuleID,
+			"用例里出现了期望表之外的 ruleID：夹具与断言必须同步（map 未命中会伪装成 0）")
 		require.Equal(t, wantThreshold[row.RuleID], row.DegradedThreshold,
 			"规则 %d 的阈值必须随行带回（A/B 为 1/3，非 answer 的 C 为 0）", row.RuleID)
 	}
