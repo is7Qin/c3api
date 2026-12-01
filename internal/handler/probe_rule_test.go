@@ -18,11 +18,22 @@ package handler
 //	             不是 handler 自己算、也不是任何包级默认值
 //	回执形状     skipped=true 时 test/verdict 都为 null
 //	作用域       供应商面只看得到自己规则的格子（handler 级，不是 repository 级）
+//	投影覆盖率   契约结构体的**每一个**字段都必须在搬运函数体里出现（源码/AST 门，
+//	             见 TestProbeRuleContractKeysAllProjected）
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -330,4 +341,117 @@ func TestPostProbeRulesIdRunCarriesRawBody(t *testing.T) {
 		"test.response.body 必须是上游原文（契约承诺「同结构 + 原样交出」）")
 	require.Equal(t, int64(len(upstream)), int64(body.Test.Response.Bytes),
 		"bytes 是原文的字节数，不是 0")
+}
+
+// ---- 投影覆盖率门（AST/源码）----
+
+// contractProjectionField 是契约结构体的一对（Go 字段名、json 键）。
+type contractProjectionField struct{ goName, jsonKey string }
+
+// contractStructFields 解析生成物里的结构体，返回它**全部**字段的（Go 名、json 键）。
+//
+// 为什么读生成物而不是在测试里硬编码字段表：硬编码表会跟着投影一起被删/漏（正是
+// C1/C2 的失效形态）；生成物是契约的唯一投影，它变了门禁自动跟着变。
+func contractStructFields(t *testing.T, typeName string) []contractProjectionField {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "api.gen.go", nil, 0)
+	require.NoError(t, err, "解析 api.gen.go 失败：生成物必须由 go generate 产出")
+	var st *ast.StructType
+	ast.Inspect(file, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name.Name != typeName {
+			return true
+		}
+		if structType, isStruct := ts.Type.(*ast.StructType); isStruct {
+			st = structType
+		}
+		return false
+	})
+	require.NotNil(t, st, "生成物里没有结构体 %s", typeName)
+
+	out := make([]contractProjectionField, 0, len(st.Fields.List))
+	for _, field := range st.Fields.List {
+		require.Len(t, field.Names, 1, "%s 出现匿名字段：本门禁不支持", typeName)
+		require.NotNil(t, field.Tag, "%s.%s 没有 json tag", typeName, field.Names[0].Name)
+		tag, uerr := strconv.Unquote(field.Tag.Value)
+		require.NoError(t, uerr)
+		key := strings.Split(reflect.StructTag(tag).Get("json"), ",")[0]
+		require.NotEmpty(t, key, "%s.%s 的 json tag 是空的", typeName, field.Names[0].Name)
+		out = append(out, contractProjectionField{goName: field.Names[0].Name, jsonKey: key})
+	}
+	require.NotEmpty(t, out, "%s 解析到 0 个字段：门禁在比对空气", typeName)
+	return out
+}
+
+// projectionBodySource 返回 probe_rule.go 里某个函数**体**的源码文本。
+//
+// `parser.ParseFile` 的 mode 传 0 ⇒ 不收集注释，`format.Node` 因此只渲染代码：
+// 一句「这里本该搬 X」的注释不该骗过门禁，所以门禁只看真实赋值/读取。
+func projectionBodySource(t *testing.T, funcName string) string {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "probe_rule.go", nil, 0)
+	require.NoError(t, err)
+	var body *ast.BlockStmt
+	ast.Inspect(file, func(n ast.Node) bool {
+		fn, ok := n.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != funcName || fn.Body == nil {
+			return true
+		}
+		body = fn.Body
+		return false
+	})
+	require.NotNil(t, body, "probe_rule.go 里找不到函数 %s（改名就要同步本门禁）", funcName)
+	var b strings.Builder
+	require.NoError(t, format.Node(&b, fset, body))
+	return b.String()
+}
+
+// TestProbeRuleContractKeysAllProjected 是**投影覆盖率**的机械门（P6 评审 I1 的
+// tripwire）：契约结构体的每一个字段都必须在对应搬运函数的函数体里出现过。
+//
+// 它挡的是这一类失效（C1/C2 的成因）：字段在 openapi 里加好了、生成物零漂移、
+// tsc/契约测试全绿，但 `probeRuleInputFrom` / `probeRuleView` 少搬一行 ⇒ 写面把
+// 用户输入静默换成缺省值、读面返回恒假值。这类丢失在「生成物 + 字段名 grep」的
+// 门禁下**结构性不可见**，只有把「契约字段集」与「搬运代码」对撞才看得见。
+func TestProbeRuleContractKeysAllProjected(t *testing.T) {
+	cases := []struct {
+		typeName  string
+		funcName  string
+		minFields int
+		why       string
+	}{
+		{"ProbeRule", "probeRuleView", 15, "读面投影（契约必填字段漏搬 ⇒ 恒假值，C2）"},
+		{"ProbeRuleInput", "probeRuleInputFrom", 8, "写面投影（用户输入漏搬 ⇒ 静默缺省，C1）"},
+	}
+	for _, c := range cases {
+		t.Run(c.typeName, func(t *testing.T) {
+			fields := contractStructFields(t, c.typeName)
+			// 下限只是「别在空气上比对」的锚；真正的判别力来自下面的逐字段断言。
+			require.GreaterOrEqual(t, len(fields), c.minFields,
+				"%s 的字段数比预期少：契约被裁剪时本门禁会跟着变弱，先确认这是有意的", c.typeName)
+
+			keys := make([]string, 0, len(fields))
+			for _, f := range fields {
+				keys = append(keys, f.jsonKey)
+			}
+			// 自锚：本门禁必须覆盖本轮回归的那个字段本身，否则它可能刚好在覆盖域外。
+			require.Contains(t, keys, "degraded_threshold",
+				"前提：%s 必须仍带 degraded_threshold（P6 的 C1/C2 就是它）", c.typeName)
+
+			body := projectionBodySource(t, c.funcName)
+			missing := make([]string, 0, len(fields))
+			for _, f := range fields {
+				// 词边界匹配 Go 字段名：`Targets` 不能靠 `TargetsCorrupt` 命中。
+				re := regexp.MustCompile(`\b` + regexp.QuoteMeta(f.goName) + `\b`)
+				if !re.MatchString(body) {
+					missing = append(missing, f.jsonKey+"("+f.goName+")")
+				}
+			}
+			sort.Strings(missing)
+			require.Empty(t, missing,
+				"%s 没有搬运这些 %s 字段：%v——%s",
+				c.funcName, c.typeName, missing, c.why)
+		})
+	}
 }

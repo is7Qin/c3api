@@ -153,26 +153,31 @@ func (h *AdminAPI) PostProbeRulesIdRun(w http.ResponseWriter, r *http.Request, i
 // 这里是**纯搬运**：unmatched/target_summary 的判据在 service/repository（选择器
 // 谓词唯一实现），handler 只把 id 列表搬进契约形状；任何「哪些引用算未命中」的判断
 // 写在这层都是第二份真值。
+//
+// **契约必填字段一个都不能漏**（P6 评审 C2）：`degraded_threshold` 在 openapi 里是
+// required 且不 omitempty，漏搬时出参是恒 0 的假值——而 0 在契约里是「非 answer 规则」
+// 的合法取值，静默错值比缺键更难发现（前端会把 answer 规则的编辑框初始成非法值）。
 func probeRuleView(view service.ProbeRuleView) ProbeRule {
 	rule := view.Rule
 	return ProbeRule{
-		Id:              rule.ID,
-		OwnerUid:        rule.OwnerUID,
-		Name:            rule.Name,
-		Targets:         probeTargetsView(rule.Targets),
-		Format:          ProbeRuleFormat(rule.Format),
-		Kind:            ProbeRuleKind(rule.Kind),
-		LatencyBudgetMs: rule.LatencyBudgetMS,
-		Model:           rule.Model,
-		Prompt:          rule.Prompt,
-		ExpectRegex:     rule.ExpectRegex,
-		IntervalS:       rule.IntervalS,
-		Enabled:         rule.Enabled,
-		Revision:        rule.Revision,
-		CreatedAt:       rule.CreatedAt,
-		UpdatedAt:       rule.UpdatedAt,
-		TargetSummary:   probeTargetSummaryView(view.Summary),
-		TargetsCorrupt:  view.TargetsCorrupt,
+		Id:                rule.ID,
+		OwnerUid:          rule.OwnerUID,
+		Name:              rule.Name,
+		Targets:           probeTargetsView(rule.Targets),
+		Format:            ProbeRuleFormat(rule.Format),
+		Kind:              ProbeRuleKind(rule.Kind),
+		LatencyBudgetMs:   rule.LatencyBudgetMS,
+		DegradedThreshold: rule.DegradedThreshold,
+		Model:             rule.Model,
+		Prompt:            rule.Prompt,
+		ExpectRegex:       rule.ExpectRegex,
+		IntervalS:         rule.IntervalS,
+		Enabled:           rule.Enabled,
+		Revision:          rule.Revision,
+		CreatedAt:         rule.CreatedAt,
+		UpdatedAt:         rule.UpdatedAt,
+		TargetSummary:     probeTargetSummaryView(view.Summary),
+		TargetsCorrupt:    view.TargetsCorrupt,
 	}
 }
 
@@ -277,6 +282,12 @@ func probeRuleInputFrom(in ProbeRuleInput) service.ProbeRuleInput {
 	}
 	if in.LatencyBudgetMs != nil {
 		out.LatencyBudgetMS = *in.LatencyBudgetMs
+	}
+	// 阈值是**规则级输入**，必须显式搬运：漏了这一行，请求里的 5 会被服务层当成
+	// 「未提供」缺省成 3，而写面照旧 200（静默数据丢失，P6 评审 C1）。指针语义保留
+	// 三态——缺席/null ⇒ 交给 service 的 kind 相关缺省。
+	if in.DegradedThreshold != nil {
+		out.DegradedThreshold = *in.DegradedThreshold
 	}
 	return out
 }
