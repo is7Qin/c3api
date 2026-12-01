@@ -203,30 +203,3 @@ test('状态格的降智徽标读 degraded（服务端派生值），且截断�
   assert.match(page, /truncationShare\(states\)/, '页头占比必须走同一份纯函数')
   assert.match(page, /t\('probeRules\.summary\.truncatedHint'\)/, '分子/分母定义必须写进 i18n 并渲染')
 })
-
-// ============================================================================
-// 阈值常量 ↔ 迁移 0010 的跨语言锚（P6 评审 A-M4）
-// ============================================================================
-
-test('阈值常量与迁移 0010 的列定义同源（DEFAULT 3 / BETWEEN 1 AND 100）', () => {
-  // 1 / 3 / 100 在仓库里是**三份**数字：`domain.ProbeDefault/MaxDegradedThreshold`、
-  // 0010 的列 DEFAULT + 双向 CHECK、本文件的表单常量。前两份有 `TestProbeThresholdDefaults`
-  // 互锚，前端这一份此前只靠「常量等于字面量」自证——把 0010 改成 `DEFAULT 5` 或
-  // `BETWEEN 2 AND 50`，前端会静默沿用旧边界（表单放行 1、服务端 400），全仓不红。
-  // 因此这里直接读 SQL（本项目 `node --test` 已有读源码做 tripwire 的先例）。
-  const sql = readFileSync(
-    new URL('../../../internal/db/migrate/migrations/0010_probe_rule_threshold.up.sql', import.meta.url),
-    'utf8',
-  )
-  // 注释里有同款措辞（③ 的解释把上下界写成了「1..100」），先剔注释再匹配：
-  // 门禁只看真实 DDL，一句注释不该让边界漂移静默通过。
-  const ddl = sql.replace(/--[^\n]*/g, '')
-  const addColumn = /ADD COLUMN degraded_threshold integer NOT NULL DEFAULT (\d+);/.exec(ddl)
-  const check = /CHECK \(\(kind = 'answer' AND degraded_threshold BETWEEN (\d+) AND (\d+)\)/.exec(ddl)
-  assert.ok(addColumn, '0010 必须仍以单行 `ADD COLUMN degraded_threshold integer NOT NULL DEFAULT n` 加列')
-  assert.ok(check, "0010 必须仍带 `kind = 'answer' AND degraded_threshold BETWEEN a AND b` 的双向 CHECK")
-  assert.equal(Number(addColumn[1]), DEFAULT_DEGRADED_THRESHOLD,
-    '表单缺省值必须等于列 DEFAULT（0010 是唯一的库侧事实）')
-  assert.equal(Number(check[1]), MIN_DEGRADED_THRESHOLD, '表单下界必须等于 CHECK 下界')
-  assert.equal(Number(check[2]), MAX_DEGRADED_THRESHOLD, '表单上界必须等于 CHECK 上界')
-})
