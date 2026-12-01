@@ -521,8 +521,13 @@ func relayClassify(upClose *websocket.CloseError, upErr, clientErr, pingErr erro
 		if abortErr == nil {
 			abortErr = pingErr
 		}
-		if abortErr == nil {
-			abortErr = upClose // 上游错误关闭帧（1011 等，无网络错误记录时）
+		// typed-nil 陷阱（本行守卫是修 bug 的，不是多余判断）：把 nil 的
+		// *websocket.CloseError 直接装进 error 接口会得到**非 nil 接口**，
+		// 下游 causeMessage/err.Error() 会在 nil 接收者上调用值方法立即 panic
+		// （历史事故：三个槽全空 + completed=false 时）。因此只有真实关闭帧
+		// （指针非 nil）才进兜底诊断槽。
+		if abortErr == nil && upClose != nil {
+			abortErr = upClose
 		}
 		return relayEndUpstreamError, abortErr
 	}

@@ -846,6 +846,18 @@ func TestRelayClassifyWSIdleTimeout(t *testing.T) {
 	require.Equal(t, clientClose, endErr)
 }
 
+// TestRelayClassifyAllSlotsEmptyNoTypedNilError 是 typed-nil 回归：
+// 三个错误槽全空且未读到终态帧时，旧实现会返回
+// `upClose`（nil *websocket.CloseError）装进 error 接口 ⇒ 非 nil 接口；
+// 下游 causeMessage 调 err.Error() 在 nil 接收者上调用值方法 → panic
+// （历史事故：TestRelayWSImplicitWriteFailureOrdering 被拖成 20 分钟挂起）。
+func TestRelayClassifyAllSlotsEmptyNoTypedNilError(t *testing.T) {
+	end, endErr := relayClassify(nil, nil, nil, nil, false)
+	require.Equal(t, relayEndUpstreamError, end)
+	require.Nil(t, endErr, "全空槽不得把 typed-nil *websocket.CloseError 装进 error 接口")
+	require.Equal(t, websocket.StatusInternalError, wsCloseStatus(endErr))
+}
+
 // TestRelayClassifyCompletedTerminalFrame 「已读到本轮终态帧」是分类的第一输入
 // （spec §3 归因表）：读到即完成，之后是谁先断都不改归属——客户端收到完整响应
 // 后干净关闭（1000）或裸断（无关闭帧的读失败）都不得记成「已中止」。
