@@ -131,7 +131,11 @@ type AttemptUsage struct {
 	OutputTokens        int64
 	CacheReadTokens     int64
 	CacheCreationTokens int64
-	CallCount           int64
+	// CacheCreation1hTokens 缓存写入中 1h TTL 的子集（spec 2026-12-01-cache-ttl-billing
+	// R1.6）：≤ CacheCreationTokens；非 Anthropic 车道恒 0。只用于观测/质量面结构
+	// 同源，**不得**进入 quality 的 Tokens 汇总（cc1h ⊆ cc，加了即双计）。
+	CacheCreation1hTokens int64
+	CallCount             int64
 }
 
 type CallerCategory string
@@ -369,7 +373,7 @@ func (o AttemptOutcome) Validate() error {
 	if o.Timing.TTFTMS != nil && *o.Timing.TTFTMS < 0 {
 		return fmt.Errorf("TTFTMS must be >=0")
 	}
-	if o.Usage.InputTokens < 0 || o.Usage.OutputTokens < 0 || o.Usage.CacheReadTokens < 0 || o.Usage.CacheCreationTokens < 0 || o.Usage.CallCount < 0 {
+	if o.Usage.InputTokens < 0 || o.Usage.OutputTokens < 0 || o.Usage.CacheReadTokens < 0 || o.Usage.CacheCreationTokens < 0 || o.Usage.CacheCreation1hTokens < 0 || o.Usage.CallCount < 0 {
 		return fmt.Errorf("usage tokens must be >=0")
 	}
 	// HTTP status ranges

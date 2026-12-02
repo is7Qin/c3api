@@ -71,9 +71,9 @@ const (
 	TierPolicyReject      TierPolicyMode = "reject"      // 直接 400 拒绝（不转发）
 )
 
-// 溢出预算：合法域单段 t×p ≤ 1e13（毫分×1e6 原始单位），四分量
-// 合计 ≤ 4e13；fast 万分数 ≤ 1e5（实测 ×6.0 = 60000，留余量）→ 4e13×1e5
-// = 4e18 < MaxInt64。fast 万分数上界由钳制强制（双保险：本函数 fast
+// 溢出预算：合法域单段 t×p ≤ 1e13（毫分×1e6 原始单位），五分量
+// 合计 ≤ 5e13；fast 万分数 ≤ 1e5（实测 ×6.0 = 60000，留余量）→ 5e13×1e5
+// = 5e18 < MaxInt64。fast 万分数上界由钳制强制（双保险：本函数 fast
 // 分支 + pricing fetch assign 同钳 > 1e5 → 1e5——快照可经任何途径进入超界
 // 值含手动 DB 操作，钳后本预算先决条件恢复成立）。价格列已由写路径校验 ≥ 0
 // （service 校验/fetcher validCost）；负数 token 钳 0。除 1e6 在求和后一次
@@ -82,9 +82,10 @@ const (
 	milliPerMillion = 1_000_000 // 毫分/1M tokens → 毫分的除数
 )
 
-// segBudget 单乘积上界（溢出钳制）：每分量至多 2 个乘法（阈值内/
-// 超额），四分量共 ≤ 8 个；各乘积钳制后总和 ≤ 8×segBudget ≤ MaxInt64 -
-// milliPerMillion/2，末次 (raw + 5e5) 四舍五入不回绕。
+// segBudget 单乘积上界（溢出钳制）：成本函数当前 5 个乘积分量（in/out/
+// cache_read/cache_write_5m/cache_write_1h），仍在按 8 个乘积预留的预算内
+// （5 ≤ 8）：各乘积钳制后总和 ≤ 8×segBudget ≤ MaxInt64 - milliPerMillion/2，
+// 末次 (raw + 5e5) 四舍五入不回绕。
 const segBudget = (math.MaxInt64 - milliPerMillion/2) / 8
 
 // clampToken 恶意防护：恶意/异常上游可报超大 token 数（如 9e15），t×p 会
@@ -102,31 +103,57 @@ func clampToken(t, p int64) int64 {
 
 const imageTotalCap = math.MaxInt64 / 100_000
 
-// CostFromResolved pure arithmetic on resolved prices (new unified path).
+// CostFromResolved pure arithmetic on resolved prices (unified path, legacy wrapper).
 //
 // pt 是**净可计费输入**（uncached = gross input − cr − cc），cr/cc 是缓存读取/
 // 写入分量，各自走 CacheReadPerM / CacheWritePerM 单价——三者不相交，故不会把
 // 缓存部分同时按 input 价与缓存价计费。gross→net 的换算在调用方完成
 // （internal/proxy/usage_extract.go 的 deductCacheTokens；口径见
 // internal/protoconv/protoconv.go 顶部）。负数 token 入口钳 0。
+//
+// 语义逐值等同 CostFromResolvedCacheTTL(..., cc, 0)：无 1h 明细时 1h 分量恒 0
+// （R3.3 旧包装）。
 func CostFromResolved(rp domain.ResolvedPrices, pt, ct, cr, cc int64) int64 {
+	return CostFromResolvedCacheTTL(rp, pt, ct, cr, cc, 0)
+}
+
+// CostFromResolvedCacheTTL 分 TTL 的缓存写成本（spec 2026-12-01-cache-ttl-billing
+// R3.1/R3.2）：cc5m/cc1h 是缓存写的 5m/1h 明细（调用方已完成 cc = cc5m + cc1h
+// 的拆分与钳制），分别走 CacheWritePerM / CacheWrite1hPerM。
+//
+// 1h 价回退（F6 parity）：CacheWrite1hPerM == nil → 按 5m 价；非 nil（含 0）不
+// 回退——0 = 手工显式免费（与 LiteLLM 的 0/负 → nil 语义不同，见 R2.8）。
+// 两价皆 nil 时 cc1h 分量 0（不是免费声明，只是无价）。不做 input×2 折算。
+//
+// 溢出：5 个分量各自 clampToken 后乘积 ≤ segBudget、合计 ≤ 5×segBudget ≤
+// 8×segBudget（segBudget 的乘积预算按 8 个乘法留余量，5 ≤ 8 仍成立），末次
+// (raw + 5e5) 四舍五入不回绕。全分量只在**最后取整一次**（逐分量 half-up 会
+// 把 0.5+0.5 攒成 2 而不是 1，I4）。
+func CostFromResolvedCacheTTL(rp domain.ResolvedPrices, pt, ct, cr, cc5m, cc1h int64) int64 {
 	clamp := func(t int64) int64 {
 		if t < 0 {
 			return 0
 		}
 		return t
 	}
-	pt, ct, cr, cc = clamp(pt), clamp(ct), clamp(cr), clamp(cc)
+	pt, ct, cr, cc5m, cc1h = clamp(pt), clamp(ct), clamp(cr), clamp(cc5m), clamp(cc1h)
 	orInt := func(v *int64) int64 {
 		if v == nil {
 			return 0
 		}
 		return *v
 	}
+	// 1h 价 nil → 5m 回退（LiteLLM 同款）；非 nil 0 不触发回退（显式免费）。
+	w5 := orInt(rp.CacheWritePerM)
+	w1 := w5
+	if rp.CacheWrite1hPerM != nil {
+		w1 = *rp.CacheWrite1hPerM
+	}
 	raw := clampToken(pt, orInt(rp.InputPerM))*orInt(rp.InputPerM) +
 		clampToken(ct, orInt(rp.OutputPerM))*orInt(rp.OutputPerM) +
 		clampToken(cr, orInt(rp.CacheReadPerM))*orInt(rp.CacheReadPerM) +
-		clampToken(cc, orInt(rp.CacheWritePerM))*orInt(rp.CacheWritePerM)
+		clampToken(cc5m, w5)*w5 +
+		clampToken(cc1h, w1)*w1
 	return (raw + milliPerMillion/2) / milliPerMillion
 }
 

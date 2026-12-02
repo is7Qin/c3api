@@ -101,7 +101,11 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
 		mapper := protoconv.NewStreamMapper(c.dir)
-		var it, ot, tt, cr, cc int64
+		var it, ot, tt, cr, cc, cc1h int64
+		// 缓存写 TTL 跨帧状态（spec 2026-12-01-cache-ttl-billing R1.2，仅 Anthropic
+		// target 有信号；其余 target finalize 恒 0）：明细只在 message_start，
+		// delta 只有扁平 total → 帧内只合并，出口 finalize 一次。
+		var cache anthropicCacheState
 		// 宿主工具/图片计数（spec 2026-11-29 §4.3「转换车道按 target」）：
 		// Responses 目标走 respStreamCounts（done 累加 / completed 取代，imgOn 门
 		// 与原生车道同源）；Anthropic 目标走 usage.server_tool_use 按键 presence。
@@ -176,7 +180,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				case domain.FormatAnthropic:
 					switch string(ev.EventName()) {
 					case "message_start":
-						if t, ok := anthropicStartUsage(ev.Data); ok {
+						// 明细键（5m/1h）在此帧进入 cache 状态；it/cr/cc 取单帧值
+						// （cc 在出口由 finalize 覆盖，避免漏掉 delta 扁平累计）。
+						if t, ok := anthropicStartUsage(ev.Data, &cache); ok {
 							it, cr, cc = t.it, t.cr, t.cc
 						}
 						if u, ok := anthropicUsageInterval(ev.Data, true); ok {
@@ -184,8 +190,10 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 						}
 					case "message_delta":
 						ot = anthropicDeltaOutput(ev.Data)
+						// 宿主工具 + 扁平 cache total：只合并、禁止帧内 finalize（R1.2）。
 						if u, ok := anthropicUsageInterval(ev.Data, false); ok {
 							applyServerToolUse(&aTools, u)
+							applyAnthropicCacheState(&cache, u)
 						}
 					}
 				case domain.FormatOpenAIChat:
@@ -219,9 +227,12 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		tools := counts.toolCounts()
 		if target == domain.FormatAnthropic {
 			tools = aTools
+			// 车道出口唯一一次归一（R1.2/R1.8）：失败/中止与流式成功出口共用同一
+			// 状态。非 Anthropic target 的 cc1h 保持显式零值（无 TTL 明细信号）。
+			cc, cc1h = cache.finalize()
 		}
-		u := usageTuple{it: it, ot: ot, tt: it + ot, cr: cr, cc: cc, calls: img, tools: tools}
-		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}
+		u := usageTuple{it: it, ot: ot, tt: it + ot, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
+		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
 		timing := AttemptTiming{LatencyMS: time.Since(start).Milliseconds(), TTFTMS: ttft}
 		if err != nil {
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
@@ -262,18 +273,18 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			return 0, nil, true, nil
 		}
 		tt = it + ot
-		usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}
+		usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
 		timing = AttemptTiming{LatencyMS: time.Since(start).Milliseconds(), TTFTMS: ttft}
 		outcome := mergeDispatchBase(ctx, convertedOutcome(reqID, sel, reqModel, opTag, timing, usage, ResultSuccess, 200, CommitResponseStarted, true, true, false))
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, outcome, health)
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
+		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}, start)), CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 
 	reqModel := gjson.GetBytes(body, "model").String()
 	var data []byte
-	var it, ot, tt, cr, cc int64
+	var it, ot, tt, cr, cc, cc1h int64
 	// 注：这里校验的是**转换后**的请求体（caller.go 先 ConvertRequest 再派发）。
 	// 客户端原始体里的重复 model 键由转换器按 last-wins 收敛成单键，随后必然经过
 	// setModel 改写成路由选定的 sel.Model（两者不同则改写，相同则本就一致），因此
@@ -323,9 +334,11 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	if code != 0 {
 		return code, errBody, false, nil
 	}
+	// cc1h 仅 Anthropic target 有值（扫描状态机）；responses/chat target 恒显式
+	// 零值（上游无 TTL 明细信号，见 usageTuple 字面量的 cc1h）。
 	switch target {
 	case domain.FormatAnthropic:
-		it, ot, tt, cr, cc = anthropicUsageFromResponse(data)
+		it, ot, tt, cr, cc, cc1h = anthropicUsageFromResponse(data)
 	case domain.FormatOpenAIChat:
 		it, ot, tt, cr, cc = chatUsageFromResponse(data)
 	default:
@@ -357,9 +370,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	if c.dir == domain.ProtocolConvertRespToMess && p.cont != nil {
 		if id := gjson.GetBytes(conv, "id").String(); id != "" {
 			if ferr := p.contBind(ctx, contProtocolREST, id, groupID); ferr != nil {
-				outcome := mergeDispatchBase(ctx, convertedOutcome(reqID, sel, reqModel, opTag, AttemptTiming{LatencyMS: time.Since(start).Milliseconds()}, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}, ResultFailed, AttemptStatus(ferr.status), CommitUpstreamResponded, false, true, false))
+				outcome := mergeDispatchBase(ctx, convertedOutcome(reqID, sel, reqModel, opTag, AttemptTiming{LatencyMS: time.Since(start).Milliseconds()}, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}, ResultFailed, AttemptStatus(ferr.status), CommitUpstreamResponded, false, true, false))
 				p.observeDispatchOutcome(ctx, outcome, nil)
-				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), outcome.Commit))
+				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}, start)), outcome.Commit))
 				writeErr(w, ferr)
 				return ferr.status, nil, true, nil
 			}
@@ -368,13 +381,13 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(conv)
-	usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}
+	usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
 	timing := AttemptTiming{LatencyMS: time.Since(start).Milliseconds()}
 	outcome := mergeDispatchBase(ctx, convertedOutcome(reqID, sel, reqModel, opTag, timing, usage, ResultSuccess, 200, CommitResponseStarted, true, true, false))
 	health := &AttemptHealthEvent{Kind: rule.KindOK}
 	p.observeDispatchOutcome(ctx, outcome, health)
 	// 计费落账与日志由 p.finish 统一收口。
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
+	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}, start)), CommitResponseStarted))
 	return 200, nil, true, nil
 }
 

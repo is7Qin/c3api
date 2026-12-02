@@ -70,11 +70,12 @@ func wsDispatchedBase(sel *api.Selection, reqModel string, start time.Time) Atte
 
 func wsUsageFromTuple(u usageTuple) AttemptUsage {
 	return AttemptUsage{
-		InputTokens:         u.it,
-		OutputTokens:        u.ot,
-		CacheReadTokens:     u.cr,
-		CacheCreationTokens: u.cc,
-		CallCount:           u.calls,
+		InputTokens:           u.it,
+		OutputTokens:          u.ot,
+		CacheReadTokens:       u.cr,
+		CacheCreationTokens:   u.cc,
+		CacheCreation1hTokens: u.cc1h, // WS 车道无 TTL 明细信号（恒 0）：只保结构同源（R1.6）
+		CallCount:             u.calls,
 	}
 }
 

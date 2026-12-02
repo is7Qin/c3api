@@ -599,11 +599,17 @@ var (
 	inputTokensDetailsKeyBytes       = []byte("input_tokens_details")
 	cacheReadInputTokensKeyBytes     = []byte("cache_read_input_tokens")
 	cacheCreationInputTokensKeyBytes = []byte("cache_creation_input_tokens")
-	messageKeyBytes                  = []byte("message")
-	createdTypeBytes                 = []byte("response.created")
-	completedTypeBytes               = []byte("response.completed")
-	failedTypeBytes                  = []byte("response.failed")
-	incompleteTypeBytes              = []byte("response.incomplete")
+	// Anthropic 缓存写 TTL 明细（spec 2026-12-01-cache-ttl-billing R1.1）：
+	// usage.cache_creation.ephemeral_{5m,1h}_input_tokens。1h 的唯一写入点见
+	// usage_extract.go applyAnthropicCacheState。
+	cacheCreationKeyBytes          = []byte("cache_creation")
+	ephemeral5mInputTokensKeyBytes = []byte("ephemeral_5m_input_tokens")
+	ephemeral1hInputTokensKeyBytes = []byte("ephemeral_1h_input_tokens")
+	messageKeyBytes                = []byte("message")
+	createdTypeBytes               = []byte("response.created")
+	completedTypeBytes             = []byte("response.completed")
+	failedTypeBytes                = []byte("response.failed")
+	incompleteTypeBytes            = []byte("response.incomplete")
 	// Responses SSE **事件名**（不是 usage 键、不是 item type）：宿主工具计数的
 	// output_item.done 帧判据（spec 2026-11-29 hosted-tool-call-billing R7.1）。
 	// 与上方 created/completed/failed/incomplete 同族；单列在此，不从 Anthropic

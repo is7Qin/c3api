@@ -50,7 +50,10 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		writeSSEHeaders(w)
 		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
-		var it, ot, tt, cr, cc int64
+		var it, ot, tt, cr, cc, cc1h int64
+		// 缓存写 TTL 跨帧状态（spec 2026-12-01-cache-ttl-billing R1.2）：明细只在
+		// message_start，delta 只有扁平 total → 帧内只合并，出口 finalize 一次。
+		var cache anthropicCacheState
 		// 宿主工具调用计数（spec 2026-11-29 R2.3）：三源按键 presence 覆盖——
 		// message_start 的 message.usage、message_delta 的顶层 usage。
 		var tools domain.ToolCallCounts
@@ -69,8 +72,9 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				// 协议用量：input/cache 在 message_start，output 在 message_delta；缺 event 名按 data.type 推断
 				switch string(ev.EventName()) {
 				case "message_start":
-					if t, ok := anthropicStartUsage(ev.Data); ok {
-						it, cr, cc = t.it, t.cr, t.cc
+					// 明细键（5m/1h）在此帧进入 cache 状态；it/cr 取单帧值。
+					if t, ok := anthropicStartUsage(ev.Data, &cache); ok {
+						it, cr = t.it, t.cr
 					}
 					// 宿主工具：message.usage.server_tool_use（两键各自 presence）
 					if u, ok := anthropicUsageInterval(ev.Data, true); ok {
@@ -78,22 +82,26 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					}
 				case "message_delta":
 					ot = anthropicDeltaOutput(ev.Data)
-					// 宿主工具：顶层 usage.server_tool_use（累计语义：递减按最后值）
+					// 宿主工具 + 扁平 cache total（真实 delta 只有扁平 total）：
+					// 只合并进状态、**禁止**在帧内 finalize/兜底（R1.2）。
 					if u, ok := anthropicUsageInterval(ev.Data, false); ok {
 						applyServerToolUse(&tools, u)
+						applyAnthropicCacheState(&cache, u)
 					}
 				}
 			},
 		})
 		resp.Body.Close()
+		// 车道出口唯一一次归一（R1.2/R1.8）：失败/中止与流式成功出口共用同一状态。
+		cc, cc1h = cache.finalize()
 		if ttft != nil {
 			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
 		}
 		// 观测器恰好一次归属：后续分支仅走 Cancel / 失败 / 成功之一
-		base := mergeDispatchBase(ctx, anthropicBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc))
+		base := mergeDispatchBase(ctx, anthropicBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc, cc1h))
 		if err != nil {
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
-			exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}, ttft)
+			exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}, ttft)
 			if exit == streamExitUncommitted {
 				// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）
 				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
@@ -126,7 +134,7 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				}
 			}
 			p.observeDispatchOutcome(ctx, oc, timeoutHealth(f, framesSent))
-			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, tt: it + ot, cr: cr, cc: cc, calls: 0, tools: tools}, start))
+			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, tt: it + ot, cr: cr, cc: cc, cc1h: cc1h, calls: 0, tools: tools}, start))
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
@@ -144,10 +152,10 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		oc.Commit = CommitResponseStarted
 		oc.Terminal = true
 		oc.BusinessFrameSent = true
-		oc.Usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}
+		oc.Usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, oc, health)
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: 0, tools: tools}, start)), CommitResponseStarted))
+		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: cc1h, calls: 0, tools: tools}, start)), CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 	reqModel := gjson.GetBytes(body, "model").String()
@@ -183,27 +191,27 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
-	it, ot, tt, cr, cc := anthropicUsageFromResponse(data)
+	it, ot, tt, cr, cc, cc1h := anthropicUsageFromResponse(data)
 	// 宿主工具计数（非流式：顶层 usage.server_tool_use，按键 presence）。
 	var tools domain.ToolCallCounts
 	if u, ok := anthropicUsageInterval(data, false); ok {
 		applyServerToolUse(&tools, u)
 	}
-	base := mergeDispatchBase(ctx, anthropicBaseOutcome(reqID, groupID, sel, reqModel, start, nil, it, ot, cr, cc))
+	base := mergeDispatchBase(ctx, anthropicBaseOutcome(reqID, groupID, sel, reqModel, start, nil, it, ot, cr, cc, cc1h))
 	out := base
 	out.Result = ResultSuccess
 	out.HTTPStatus = 200
 	out.Commit = CommitResponseStarted
 	out.Terminal = true
 	out.BusinessFrameSent = true
-	out.Usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc}
+	out.Usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
 	health := &AttemptHealthEvent{Kind: rule.KindOK}
 	p.observeDispatchOutcome(ctx, out, health)
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: 0, tools: tools}, start)), CommitResponseStarted))
+	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: cc1h, calls: 0, tools: tools}, start)), CommitResponseStarted))
 	return 200, nil, true, nil
 }
 
-func anthropicBaseOutcome(reqID string, groupID int64, sel *api.Selection, reqModel string, start time.Time, ttft *int64, it, ot, cr, cc int64) AttemptOutcome {
+func anthropicBaseOutcome(reqID string, groupID int64, sel *api.Selection, reqModel string, start time.Time, ttft *int64, it, ot, cr, cc, cc1h int64) AttemptOutcome {
 	routeID, _ := domain.RouteClassID(groupID, domain.FormatAnthropic, reqModel, domain.OpAnthropicMessages)
 	qualityID, _ := domain.QualityClassID(domain.CallerAnthropic, domain.FormatAnthropic, sel.Model, domain.OpAnthropicMessages)
 	fp := sel.CandidateFingerprint
@@ -220,6 +228,6 @@ func anthropicBaseOutcome(reqID string, groupID int64, sel *api.Selection, reqMo
 		requestedModel: reqModel,
 		mappedModel:    sel.Model,
 		timing:         AttemptTiming{LatencyMS: max(time.Since(start).Milliseconds(), 0), TTFTMS: ttft},
-		usage:          AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc},
+		usage:          AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h},
 	})
 }

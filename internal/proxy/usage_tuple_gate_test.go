@@ -35,8 +35,20 @@ var usageTupleGateFiles = map[string]bool{
 	"codex_responses_http.go": true,
 }
 
+// usageTupleTTLGateFiles 必须携带 `cc1h:` 的文件（spec 2026-12-01-cache-ttl-billing
+// R1.9）：Anthropic 的两个车道（原生 + 转换）每个 usageTuple 构造点都必须给出
+// 1h 子集，否则该出口会静默把 1h 变成 0（少收，与漏 calls/tools 同型风险）。
+// 转换车道的 responses/chat target 无 TTL 明细信号 ⇒ 变量恒 0（显式零值），
+// Anthropic target 写 finalize 后的变量。
+var usageTupleTTLGateFiles = map[string]bool{
+	"caller_anthropic.go": true,
+	"caller_converted.go": true,
+}
+
 // usageTupleLiteralCount spec §5.1 的 13 个构造点（4 + 3 + 4 + 2）。数字本身是
 // 契约的一部分：新增车道/新增终态出口都会动它，改动必须是有意识的。
+// 2026-12-01 cache-ttl-billing 只给既有 7 个 Anthropic 车道构造点补 `cc1h:`
+// 字段（3 + 4），不新增构造点 ⇒ 计数仍为 13。
 const usageTupleLiteralCount = 13
 
 // TestUsageTupleConstructorsCarryTools AST 门禁：白名单四文件的每个字段化
@@ -89,6 +101,11 @@ func TestUsageTupleConstructorsCarryTools(t *testing.T) {
 			require.Truef(t, keys["tools"],
 				"%s：usageTuple 构造点缺 `tools:`——宿主工具调用会静默变成 0 次计费（spec 2026-11-29 §5.1）",
 				fset.Position(lit.Pos()))
+			if usageTupleTTLGateFiles[base] {
+				require.Truef(t, keys["cc1h"],
+					"%s：Anthropic 车道 usageTuple 构造点缺 `cc1h:`——1h 缓存写会静默少收（spec 2026-12-01-cache-ttl-billing R1.9）",
+					fset.Position(lit.Pos()))
+			}
 			checked++
 			perFile[base]++
 			return true
