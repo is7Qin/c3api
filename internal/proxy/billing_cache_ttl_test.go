@@ -127,6 +127,12 @@ func TestApplyBillingCacheTTLNoPrice(t *testing.T) {
 }
 
 // #16 超大 token/价格不产负/垃圾快照（钳制 + 一次取整）。
+//
+// 溢出后的均价是**饱和 artifact**：两个乘积各被 snapshotSegBudget 钳到上界后
+// raw ≈ 2×segBudget = 2^61 量级，而分母 cc=2^62；`raw + cc/2 < cc` ⇒ 整数除法得
+// 0。所以这里断言**精确 0**（不是 `>= 0`），并同时钉住同一行的精确 cost 为正——
+// 0 均价只在天文 token 下出现（现实输入不可达），若有人把饱和「修」成伪造 0 均价
+// 或 0 成本，这两组断言会红（Cost 权威，快照两列不支持逐分量复算，N4）。
 func TestApplyBillingCacheTTLOverflow(t *testing.T) {
 	w5, w1 := int64(375_000), int64(600_000)
 	p := cacheTTLTestProxy(t, domain.ResolvedPrices{CacheWritePerM: &w5, CacheWrite1hPerM: &w1})
@@ -134,18 +140,24 @@ func TestApplyBillingCacheTTLOverflow(t *testing.T) {
 	const big = int64(1) << 62
 	l := cacheTTLTestLog(big, big/2)
 	p.applyBilling(l)
-	require.GreaterOrEqual(t, l.Cost, int64(0), "超大 token 不得回绕成负 cost")
+	// cost = (钳后的 5m/1h 乘积和 + 5e5)/1e6 = (1152921504606750000 +
+	// 1152921504606600000 + 500000)/1000000 = 2305843009213（精确值）。
+	require.Equal(t, int64(2_305_843_009_213), l.Cost, "钳制后成本巨大且为精确值（不产负/回绕）")
 	require.NotNil(t, l.PriceCacheCreationMillis)
-	require.GreaterOrEqual(t, *l.PriceCacheCreationMillis, int64(0), "均价不得为负")
+	require.Equal(t, int64(0), *l.PriceCacheCreationMillis,
+		"饱和 artifact：raw+cc/2 < cc ⇒ 均价整数除法 0（不是错误归零；Cost 权威）")
 	require.NotNil(t, l.PriceCacheCreation1hMillis)
 	require.Equal(t, w1, *l.PriceCacheCreation1hMillis, "1h 单位价快照不受 token 规模影响")
 
-	// 超界价格（脏库）：不得产生负快照。
+	// 超界价格（脏库）：price > snapshotSegBudget ⇒ 乘积钳制把 token 压到 0，
+	// 成本与均价同为饱和结果 0（精确断言），1h 单价原值仍透出。
 	huge := int64(1) << 61
 	p = cacheTTLTestProxy(t, domain.ResolvedPrices{CacheWritePerM: &huge, CacheWrite1hPerM: &huge})
 	l = cacheTTLTestLog(big, big/2)
 	p.applyBilling(l)
-	require.GreaterOrEqual(t, l.Cost, int64(0))
-	require.GreaterOrEqual(t, *l.PriceCacheCreationMillis, int64(0), "乘积钳制后均价非负")
-	require.GreaterOrEqual(t, *l.PriceCacheCreation1hMillis, int64(0))
+	require.Equal(t, int64(0), l.Cost, "超界价格 ⇒ clampToken 把 token 钳到 0 ⇒ 成本 0（饱和，非负）")
+	require.NotNil(t, l.PriceCacheCreationMillis)
+	require.Equal(t, int64(0), *l.PriceCacheCreationMillis, "同上：均价 0 是饱和结果")
+	require.NotNil(t, l.PriceCacheCreation1hMillis)
+	require.Equal(t, huge, *l.PriceCacheCreation1hMillis, "1h 单价快照原值")
 }

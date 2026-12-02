@@ -380,6 +380,12 @@ const snapshotSegBudget = (math.MaxInt64 - 500_000) / 8
 //     出的 1h 单价原值（**未打折**；nil → NULL）。N4 取舍：混合行可能「5m
 //     折后价 + 1h 基础价」，两列不支持逐分量复算 cost——Cost 权威。
 //
+// 两分支对「负价脏数据」的语义差异是**既有契约**、不新增运行时兜底：混合分支的
+// mul 把 `*p <= 0` 一律按 0 计（负价不产生负快照）；纯 5m 分支（cc1h==0 且
+// cc>0）沿用既有「无价 NULL / 负价原样别名」行为（该列自 BASE 起就是价表指针
+// 别名，spec 要求逐字不变）。现实写路径双重校验 ≥0（service nonNeg + fetch
+// cacheCost），差异只在脏库可见。
+//
 // cc/cc1h 由调用方钳制（0 ≤ cc1h ≤ cc）。
 func snapshotCacheWritePrices(rp domain.ResolvedPrices, cc, cc1h int64) (p5, p1 *int64) {
 	cc1h = min(max(cc1h, 0), cc) // 防御性兜底：调用方已保证，避免下面除零

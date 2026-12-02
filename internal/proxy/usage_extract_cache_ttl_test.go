@@ -92,8 +92,8 @@ func TestAnthropicCacheTTLAbsent(t *testing.T) {
 	require.Zero(t, cc1h)
 }
 
-// #5 明细键 null/true/{}/浮点 → 保留旧值；扁平 total 引号数字 "500" 仍解析
-// （与 scanIntValue 接受域一致）。
+// #5 明细键 null/true/{}/浮点/指数/非十进制串 → 保留旧值；扁平 total 与明细键的
+// 引号十进制串都按 scanIntValue 接受域解析（"500" → 500）。
 func TestAnthropicCacheTTLNonNumeric(t *testing.T) {
 	start := anthStartFrame(`{"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}`)
 	var st anthropicCacheState
@@ -107,8 +107,9 @@ func TestAnthropicCacheTTLNonNumeric(t *testing.T) {
 	require.Equal(t, int64(600), cc, "引号数字 total 解析（scanIntValue 接受域）")
 	require.Equal(t, int64(300), cc1h, "null/bool 明细不可解析 → 保留旧值")
 
-	// 浮点 / 对象 / 数组形态的明细值同样保留旧值。
-	for _, bad := range []string{`12.5`, `{}`, `[1]`, `1e3`, `"200"`} {
+	// 拒绝域：浮点 / 对象 / 数组 / 指数 / bool / 非十进制串形态的明细值保留旧值
+	// （引号十进制串 **不** 在拒绝域——见下面的接受域子用例）。
+	for _, bad := range []string{`12.5`, `{}`, `[1]`, `1e3`, `true`, `"abc"`, `"2e3"`} {
 		st = anthropicCacheState{}
 		require.True(t, func() bool { _, ok := anthropicStartUsage(start, &st); return ok }())
 		frame := anthStartFrame(`{"cache_creation":{"ephemeral_5m_input_tokens":` + bad + `,"ephemeral_1h_input_tokens":300}}`)
@@ -117,6 +118,17 @@ func TestAnthropicCacheTTLNonNumeric(t *testing.T) {
 		require.Equal(t, int64(500), cc, "明细值 %s：旧 5m 保留 + 1h 300", bad)
 		require.Equal(t, int64(300), cc1h)
 	}
+
+	// 接受域：明细键与扁平 total 同源 scanIntValue ⇒ 引号十进制串按整数解析并
+	// 覆盖旧值。用不同于旧 5m=200 的 "999" 才能判别「解析覆盖」（cc=999+300）
+	// 与「保留旧值」（cc=200+300）。
+	st = anthropicCacheState{}
+	require.True(t, func() bool { _, ok := anthropicStartUsage(start, &st); return ok }())
+	quoted := anthStartFrame(`{"cache_creation":{"ephemeral_5m_input_tokens":"999","ephemeral_1h_input_tokens":300}}`)
+	applyAnthropicCacheState(&st, mustUsageInterval(t, quoted, true))
+	cc, cc1h = st.finalize()
+	require.Equal(t, int64(1299), cc, "引号十进制明细被解析覆盖（不是保留旧值）")
+	require.Equal(t, int64(300), cc1h)
 }
 
 // mustUsageInterval 取 message.usage / 顶层 usage 的原始区间（测试辅助）。
