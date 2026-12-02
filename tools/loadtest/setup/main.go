@@ -462,6 +462,9 @@ func randomPricingBody(rng *rand.Rand) map[string]any {
 	extras := []func(){
 		func() { body["cache_read_per_m"] = prompt / 10 },
 		func() { body["cache_write_per_m"] = prompt / 4 },
+		// 1h 缓存写价（spec 2026-12-01-cache-ttl-billing）：真实模型常见 1h = 2×基础
+		// 输入价；随机 1-2 个可选缓存字段里可能带上它，压测路径覆盖新列。
+		func() { body["cache_write_1h_per_m"] = prompt * 2 },
 	}
 	for _, idx := range rng.Perm(len(extras))[:1+rng.IntN(2)] {
 		extras[idx]()

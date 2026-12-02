@@ -39,19 +39,21 @@ func (r *PriceEntryRepo) upsertLitellmBatch(ctx context.Context, batch []*domain
 	sort.SliceStable(batch, func(i, j int) bool { return batch[i].Model < batch[j].Model })
 	insertCols := []string{
 		priceentry.FieldModel, priceentry.FieldMode,
-		priceentry.FieldInputPerM, priceentry.FieldOutputPerM, priceentry.FieldCacheReadPerM, priceentry.FieldCacheWritePerM,
+		priceentry.FieldInputPerM, priceentry.FieldOutputPerM, priceentry.FieldCacheReadPerM, priceentry.FieldCacheWritePerM, priceentry.FieldCacheWrite1hPerM,
 		priceentry.FieldPricePerCall,
 		priceentry.FieldImgInTokPerM, priceentry.FieldImgOutTokPerM, priceentry.FieldPricePerImage,
 		priceentry.FieldProvider, priceentry.FieldMaxInputTokens, priceentry.FieldMaxOutputTokens, priceentry.FieldSupportsPromptCaching, priceentry.FieldRaw, priceentry.FieldSource, priceentry.FieldCreatedAt, priceentry.FieldUpdatedAt,
 	}
 	updateCols := []string{
 		priceentry.FieldMode,
-		priceentry.FieldInputPerM, priceentry.FieldOutputPerM, priceentry.FieldCacheReadPerM, priceentry.FieldCacheWritePerM,
+		priceentry.FieldInputPerM, priceentry.FieldOutputPerM, priceentry.FieldCacheReadPerM, priceentry.FieldCacheWritePerM, priceentry.FieldCacheWrite1hPerM,
 		priceentry.FieldPricePerCall,
 		priceentry.FieldImgInTokPerM, priceentry.FieldImgOutTokPerM, priceentry.FieldPricePerImage,
 		priceentry.FieldProvider, priceentry.FieldMaxInputTokens, priceentry.FieldMaxOutputTokens, priceentry.FieldSupportsPromptCaching, priceentry.FieldRaw, priceentry.FieldUpdatedAt,
 	}
-	const colsPerRow = 18
+	// colsPerRow 与 insertCols 长度同步（18→19 是 cache_write_1h_per_m）；
+	// `::jsonb` 的列序也随之后移（raw 从第 15 列变成第 16 列）。
+	const colsPerRow = 19
 	var buf strings.Builder
 	buf.WriteString("INSERT INTO " + priceentry.Table + " (" + strings.Join(insertCols, ", ") + ") VALUES ")
 	args := make([]any, 0, len(batch)*colsPerRow)
@@ -65,14 +67,14 @@ func (r *PriceEntryRepo) upsertLitellmBatch(ctx context.Context, batch []*domain
 			if c > 1 {
 				buf.WriteString(", ")
 			}
-			if c == 15 {
+			if c == 16 {
 				fmt.Fprintf(&buf, "$%d::jsonb", n+c)
 			} else {
 				fmt.Fprintf(&buf, "$%d", n+c)
 			}
 		}
 		buf.WriteString(")")
-		var in, out, cr, cw, ppc, imgIn, imgOut, pimg, provider, maxIn, maxOut, spc, raw any
+		var in, out, cr, cw, cw1h, ppc, imgIn, imgOut, pimg, provider, maxIn, maxOut, spc, raw any
 		if p.InputPerM != nil {
 			in = *p.InputPerM
 		}
@@ -84,6 +86,9 @@ func (r *PriceEntryRepo) upsertLitellmBatch(ctx context.Context, batch []*domain
 		}
 		if p.CacheWritePerM != nil {
 			cw = *p.CacheWritePerM
+		}
+		if p.CacheWrite1hPerM != nil {
+			cw1h = *p.CacheWrite1hPerM
 		}
 		if p.PricePerCall != nil {
 			ppc = *p.PricePerCall
@@ -112,7 +117,7 @@ func (r *PriceEntryRepo) upsertLitellmBatch(ctx context.Context, batch []*domain
 		if len(p.Raw) > 0 {
 			raw = string(p.Raw)
 		}
-		args = append(args, p.Model, string(p.Mode), in, out, cr, cw, ppc, imgIn, imgOut, pimg, provider, maxIn, maxOut, spc, raw, string(domain.PricingSourceLitellm), now, now)
+		args = append(args, p.Model, string(p.Mode), in, out, cr, cw, cw1h, ppc, imgIn, imgOut, pimg, provider, maxIn, maxOut, spc, raw, string(domain.PricingSourceLitellm), now, now)
 	}
 	buf.WriteString(" ON CONFLICT (" + priceentry.FieldModel + ") DO UPDATE SET ")
 	for i, col := range updateCols {
@@ -152,6 +157,7 @@ func (r *PriceEntryRepo) UpsertManual(ctx context.Context, m *PriceEntryManual) 
 		SetModel(m.Model).SetMode(priceentry.Mode(m.Mode)).
 		SetNillableInputPerM(m.InputPerM).SetNillableOutputPerM(m.OutputPerM).
 		SetNillableCacheReadPerM(m.CacheReadPerM).SetNillableCacheWritePerM(m.CacheWritePerM).
+		SetNillableCacheWrite1hPerM(m.CacheWrite1hPerM).
 		SetNillablePricePerCall(m.PricePerCall).
 		SetNillableImgInTokPerM(m.ImgInTokPerM).SetNillableImgOutTokPerM(m.ImgOutTokPerM).
 		SetNillablePricePerImage(m.PricePerImage).
@@ -178,6 +184,13 @@ func (r *PriceEntryRepo) UpsertManual(ctx context.Context, m *PriceEntryManual) 
 				u.SetCacheWritePerM(*m.CacheWritePerM)
 			} else {
 				u.ClearCacheWritePerM()
+			}
+			// 1h 缓存写价是独立分量：nil = 清空（回退 5m 价），非 nil 0 = 显式免费。
+			// 与其余 8 分量的 Set/Clear 语义逐字同款（spec 2026-12-01-cache-ttl-billing R2.5）。
+			if m.CacheWrite1hPerM != nil {
+				u.SetCacheWrite1hPerM(*m.CacheWrite1hPerM)
+			} else {
+				u.ClearCacheWrite1hPerM()
 			}
 			if m.PricePerCall != nil {
 				u.SetPricePerCall(*m.PricePerCall)
@@ -296,6 +309,7 @@ func toDomainPriceEntry(p *ent.PriceEntry) *domain.PriceEntry {
 		OutputPerM:            p.OutputPerM,
 		CacheReadPerM:         p.CacheReadPerM,
 		CacheWritePerM:        p.CacheWritePerM,
+		CacheWrite1hPerM:      p.CacheWrite1hPerM,
 		PricePerCall:          p.PricePerCall,
 		ImgInTokPerM:          p.ImgInTokPerM,
 		ImgOutTokPerM:         p.ImgOutTokPerM,

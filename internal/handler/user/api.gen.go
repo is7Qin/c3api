@@ -191,11 +191,14 @@ type CatalogGroup struct {
 
 // CatalogModel defines model for CatalogModel.
 type CatalogModel struct {
-	CacheReadPerM  *float64 `json:"CacheReadPerM"`
-	CacheWritePerM *float64 `json:"CacheWritePerM"`
-	ImgInTokPerM   *float64 `json:"ImgInTokPerM"`
-	ImgOutTokPerM  *float64 `json:"ImgOutTokPerM"`
-	InputPerM      *float64 `json:"InputPerM"`
+	CacheReadPerM *float64 `json:"CacheReadPerM"`
+
+	// CacheWrite1hPerM Anthropic 缓存写入 1h TTL 单价（USD/1M tokens；组覆盖/变体的 mult/set 不作用于它）。null = 未发布 1h 价。
+	CacheWrite1hPerM *float64 `json:"CacheWrite1hPerM"`
+	CacheWritePerM   *float64 `json:"CacheWritePerM"`
+	ImgInTokPerM     *float64 `json:"ImgInTokPerM"`
+	ImgOutTokPerM    *float64 `json:"ImgOutTokPerM"`
+	InputPerM        *float64 `json:"InputPerM"`
 
 	// Mode 主计费方式（token/call/image）；null = 无价模型（无价格条目）→ 前端价格区显示 —
 	Mode          *string  `json:"Mode"`

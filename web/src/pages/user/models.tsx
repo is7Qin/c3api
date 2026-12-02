@@ -34,6 +34,7 @@ const PRICE_LABEL_KEY = {
   output: 'user.models.output',
   cacheRead: 'user.models.cacheRead',
   cacheWrite: 'user.models.cacheWrite',
+  cacheWrite1h: 'user.models.cacheWrite1h',
   perCall: 'user.models.perCall',
   imgIn: 'user.models.imgIn',
   imgOut: 'user.models.imgOut',

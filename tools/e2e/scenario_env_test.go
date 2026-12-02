@@ -46,6 +46,7 @@ const pricesFixture = `{
     "output_cost_per_token": 1e-5,
     "cache_read_input_token_cost": 2.5e-7,
     "cache_creation_input_token_cost": 1.25e-6,
+    "cache_creation_input_token_cost_above_1hr": 5e-6,
     "input_cost_per_token_priority": 5e-6,
     "output_cost_per_token_priority": 2e-5,
     "cache_read_input_token_cost_priority": 5e-7,

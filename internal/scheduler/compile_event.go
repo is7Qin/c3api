@@ -195,6 +195,10 @@ func EqualResolvedPrices(a, b domain.ResolvedPrices) bool {
 		!int64PtrEqual(a.OutputPerM, b.OutputPerM) ||
 		!int64PtrEqual(a.CacheReadPerM, b.CacheReadPerM) ||
 		!int64PtrEqual(a.CacheWritePerM, b.CacheWritePerM) ||
+		// 1h 缓存写价（spec 2026-12-01-cache-ttl-billing）：它不经变体/组覆盖的
+		// 效果表，但**是** ResolvedPrices 的一个生效分量 ⇒ 只改它也必须是「变了」，
+		// 否则编译道会漏掉一次价格重编译（I9）。
+		!int64PtrEqual(a.CacheWrite1hPerM, b.CacheWrite1hPerM) ||
 		!int64PtrEqual(a.PricePerCall, b.PricePerCall) ||
 		!int64PtrEqual(a.ImgInTokPerM, b.ImgInTokPerM) ||
 		!int64PtrEqual(a.ImgOutTokPerM, b.ImgOutTokPerM) ||

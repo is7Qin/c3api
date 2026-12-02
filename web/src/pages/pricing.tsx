@@ -44,6 +44,9 @@ interface TokenForm {
   outputPerM: string
   cacheReadPerM: string
   cacheWritePerM: string
+  // 1h TTL 缓存写价（spec 2026-12-01-cache-ttl-billing）：独立分量，留空 = 未发布
+  // （成本回退 5m 价），0 = 显式免费。
+  cacheWrite1hPerM: string
 }
 interface ImageForm {
   model: string
@@ -56,7 +59,7 @@ interface CallForm {
   pricePerCall: string
 }
 
-const emptyTokenForm = (): TokenForm => ({ model: '', inputPerM: '', outputPerM: '', cacheReadPerM: '', cacheWritePerM: '' })
+const emptyTokenForm = (): TokenForm => ({ model: '', inputPerM: '', outputPerM: '', cacheReadPerM: '', cacheWritePerM: '', cacheWrite1hPerM: '' })
 const emptyImageForm = (): ImageForm => ({ model: '', imgInTokPerM: '', imgOutTokPerM: '', pricePerImage: '' })
 const emptyCallForm = (): CallForm => ({ model: '', pricePerCall: '' })
 
@@ -67,6 +70,7 @@ function toTokenForm(p: PriceEntry): TokenForm {
     outputPerM: p.OutputPerM == null ? '' : String(p.OutputPerM),
     cacheReadPerM: p.CacheReadPerM == null ? '' : String(p.CacheReadPerM),
     cacheWritePerM: p.CacheWritePerM == null ? '' : String(p.CacheWritePerM),
+    cacheWrite1hPerM: p.CacheWrite1hPerM == null ? '' : String(p.CacheWrite1hPerM),
   }
 }
 function toImageForm(p: PriceEntry): ImageForm {
@@ -87,6 +91,7 @@ function tokenBody(f: TokenForm, mode: 'token'): PriceEntryUpsert {
   if (f.outputPerM !== '') b.output_per_m = Number(f.outputPerM)
   if (f.cacheReadPerM !== '') b.cache_read_per_m = Number(f.cacheReadPerM)
   if (f.cacheWritePerM !== '') b.cache_write_per_m = Number(f.cacheWritePerM)
+  if (f.cacheWrite1hPerM !== '') b.cache_write_1h_per_m = Number(f.cacheWrite1hPerM)
   return b
 }
 function imageBody(f: ImageForm): PriceEntryUpsert {
@@ -143,7 +148,7 @@ export default function PricingPage() {
   })
   const submit = () => {
     const fm = form
-    const valid = (editing || fm.model.trim() !== '') && isNonNegNum(fm.inputPerM) && isNonNegNum(fm.outputPerM) && isNonNegNum(fm.cacheReadPerM) && isNonNegNum(fm.cacheWritePerM)
+    const valid = (editing || fm.model.trim() !== '') && isNonNegNum(fm.inputPerM) && isNonNegNum(fm.outputPerM) && isNonNegNum(fm.cacheReadPerM) && isNonNegNum(fm.cacheWritePerM) && isNonNegNum(fm.cacheWrite1hPerM)
     if (!valid) { setFormErr(t('pricing.formInvalid')); return }
     save.mutate(fm)
   }
@@ -255,6 +260,7 @@ export default function PricingPage() {
                 <TableHead className="text-right">{t('pricing.table.completion')}</TableHead>
                 <TableHead className="text-right">{t('pricing.table.cacheRead')}</TableHead>
                 <TableHead className="text-right">{t('pricing.table.cacheWrite')}</TableHead>
+                <TableHead className="text-right" title="USD/1M tokens">{t('pricing.table.cacheWrite1h')}</TableHead>
                 <TableHead>{t('pricing.table.source')}</TableHead>
                 <TableHead>{t('pricing.table.provider')}</TableHead>
                 <SortableHeader field="updated_at" label={t('pricing.table.updatedAt')} active={tokenList.activeSort === 'updated_at'} order={tokenList.order} onToggle={tokenList.toggleSort} />
@@ -276,6 +282,7 @@ export default function PricingPage() {
                 <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.OutputPerM)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.CacheReadPerM)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.CacheWritePerM)}</TableCell>
+                <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.CacheWrite1hPerM)}</TableCell>
                 <TableCell><PriceSourceBadge source={p.Source} /></TableCell>
                 <TableCell className="max-w-32 truncate" title={p.Provider ?? undefined}>{p.Provider || '—'}</TableCell>
                 <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{formatDateTime(p.UpdatedAt)}</TableCell>
@@ -442,6 +449,11 @@ export default function PricingPage() {
               <div className="space-y-1.5">
                 <Label htmlFor="pf-cache-write">{t('pricing.cacheWriteLabel')}</Label>
                 <Input id="pf-cache-write" type="number" min={0} step="any" value={form.cacheWritePerM} onChange={e => { setForm(f => ({ ...f, cacheWritePerM: e.target.value })); setFormErr(null) }} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="pf-cache-write-1h">{t('pricing.cacheWrite1hLabel')}</Label>
+                <Input id="pf-cache-write-1h" type="number" min={0} step="any" value={form.cacheWrite1hPerM} onChange={e => { setForm(f => ({ ...f, cacheWrite1hPerM: e.target.value })); setFormErr(null) }} />
+                <p className="text-xs text-muted-foreground">{t('pricing.cacheWrite1hHint')}</p>
               </div>
             </div>
           </div>

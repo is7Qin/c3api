@@ -144,7 +144,7 @@ func (s *Service) PriceDisplaysByGroup(groups []PriceDisplayGroup) map[int64]map
 }
 
 // projectPriceEntry 由解析核结果投影展示 Entry：复制 base 全部元数据（ID/Model/
-// Mode/Provider/上限/来源/时间戳…），只替换 8 个价字段。**纯赋值，无算术**——算术
+// Mode/Provider/上限/来源/时间戳…），只替换价格字段。**纯赋值，无算术**——算术
 // 唯一在 domain 解析核（mult 取整/set 覆盖），展示面不得复制（spec §5.4）。
 func projectPriceEntry(base *domain.PriceEntry, rp domain.ResolvedPrices) *domain.PriceEntry {
 	e := *base
@@ -152,6 +152,8 @@ func projectPriceEntry(base *domain.PriceEntry, rp domain.ResolvedPrices) *domai
 	e.OutputPerM = rp.OutputPerM
 	e.CacheReadPerM = rp.CacheReadPerM
 	e.CacheWritePerM = rp.CacheWritePerM
+	// 1h 缓存写价：解析核恒取基底（不被组规则 mult/set 触碰，N4），投影照抄即可。
+	e.CacheWrite1hPerM = rp.CacheWrite1hPerM
 	e.PricePerCall = rp.PricePerCall
 	e.ImgInTokPerM = rp.ImgInTokPerM
 	e.ImgOutTokPerM = rp.ImgOutTokPerM
@@ -164,15 +166,16 @@ func projectPriceEntry(base *domain.PriceEntry, rp domain.ResolvedPrices) *domai
 // （合成基底不对应任何价格行，用户面契约不消费这些字段）。仅字段赋值。
 func projectSynthetic(mode domain.PriceMode, model string, rp domain.ResolvedPrices) *domain.PriceEntry {
 	return &domain.PriceEntry{
-		Model:          model,
-		Mode:           mode,
-		InputPerM:      rp.InputPerM,
-		OutputPerM:     rp.OutputPerM,
-		CacheReadPerM:  rp.CacheReadPerM,
-		CacheWritePerM: rp.CacheWritePerM,
-		PricePerCall:   rp.PricePerCall,
-		ImgInTokPerM:   rp.ImgInTokPerM,
-		ImgOutTokPerM:  rp.ImgOutTokPerM,
-		PricePerImage:  rp.PricePerImage,
+		Model:            model,
+		Mode:             mode,
+		InputPerM:        rp.InputPerM,
+		OutputPerM:       rp.OutputPerM,
+		CacheReadPerM:    rp.CacheReadPerM,
+		CacheWritePerM:   rp.CacheWritePerM,
+		CacheWrite1hPerM: rp.CacheWrite1hPerM,
+		PricePerCall:     rp.PricePerCall,
+		ImgInTokPerM:     rp.ImgInTokPerM,
+		ImgOutTokPerM:    rp.ImgOutTokPerM,
+		PricePerImage:    rp.PricePerImage,
 	}
 }

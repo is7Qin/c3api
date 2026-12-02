@@ -14,8 +14,11 @@ type PriceEntryManual struct {
 	OutputPerM     *int64
 	CacheReadPerM  *int64
 	CacheWritePerM *int64
-	PricePerCall   *int64
-	ImgInTokPerM   *int64
-	ImgOutTokPerM  *int64
-	PricePerImage  *int64
+	// CacheWrite1hPerM 1h 缓存写价（毫分/1M tokens，spec 2026-12-01-cache-ttl-billing）；
+	// nil = 未发布（成本回退 5m 价），非 nil 0 = 显式免费。
+	CacheWrite1hPerM *int64
+	PricePerCall     *int64
+	ImgInTokPerM     *int64
+	ImgOutTokPerM    *int64
+	PricePerImage    *int64
 }

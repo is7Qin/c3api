@@ -4263,6 +4263,11 @@ export interface components {
             CacheReadPerM?: number | null;
             /** Format: double */
             CacheWritePerM?: number | null;
+            /**
+             * Format: double
+             * @description Anthropic 缓存写入 1h TTL 单价（USD/1M tokens；组覆盖/变体的 mult/set 不作用于它）。null = 未发布 1h 价。
+             */
+            CacheWrite1hPerM?: number | null;
             /** Format: double */
             PricePerCall?: number | null;
             /** Format: double */
@@ -4637,6 +4642,11 @@ export interface components {
             CacheReadPerM?: number | null;
             /** Format: double */
             CacheWritePerM?: number | null;
+            /**
+             * Format: double
+             * @description Anthropic 缓存写入 1h TTL 单价（USD/1M tokens；5m 写入用 CacheWritePerM）。null = 未发布 1h 价（成本回退 5m 价）；0 = 显式免费。
+             */
+            CacheWrite1hPerM?: number | null;
             /** Format: double */
             PricePerCall?: number | null;
             /** Format: double */
@@ -4663,6 +4673,11 @@ export interface components {
             cache_read_per_m?: number | null;
             /** Format: double */
             cache_write_per_m?: number | null;
+            /**
+             * Format: double
+             * @description 1h 缓存写价（USD/1M tokens）；省略/null = 清空（成本回退 5m 价），0 = 显式免费
+             */
+            cache_write_1h_per_m?: number | null;
             /** Format: double */
             price_per_call?: number | null;
             /** Format: double */

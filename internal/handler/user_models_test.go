@@ -382,3 +382,64 @@ func TestUserModelsGroupPriceOverride(t *testing.T) {
 	require.Equal(t, 1, mo.Variants[0].Seq)
 	require.InDelta(t, 0.07, *mo.Variants[0].SetInputPerM, 1e-9)
 }
+
+// TestUserModelsExposeCacheWrite1h 是 spec 2026-12-01-cache-ttl-billing §6.1 #33：
+// 用户面模型目录透出 1h 缓存写价（毫分 → USD，独立字段 CacheWrite1hPerM）；
+// nil（未发布）→ null，0（免费）→ 0；**组覆盖的 mult/set 不作用于 1h**（解析核
+// N4 在展示投影上的锁定：覆盖命中后 InputPerM 变、CacheWrite1hPerM 不变）。
+func TestUserModelsExposeCacheWrite1h(t *testing.T) {
+	routeByGroup := map[int64][]string{}
+	doAdmin, doUser, store, svc := newModelCatalogRouters(t, routeSched{byGroup: routeByGroup})
+
+	gid := createGroup(t, doAdmin, `{"name":"ttl1h"}`)
+	ctx := context.Background()
+	_, err := store.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{
+		{
+			Model: "m-ttl-1h", Mode: domain.PriceModeToken,
+			InputPerM: new(int64(300000)), OutputPerM: new(int64(1500000)),
+			CacheReadPerM: new(int64(30000)), CacheWritePerM: new(int64(375000)),
+			CacheWrite1hPerM: new(int64(600000)), Source: domain.PricingSourceLitellm,
+		},
+		{
+			Model: "m-ttl-unpublished", Mode: domain.PriceModeToken,
+			InputPerM: new(int64(100000)), OutputPerM: new(int64(400000)),
+			Source: domain.PricingSourceLitellm,
+		},
+		{
+			Model: "m-ttl-zero", Mode: domain.PriceModeToken,
+			InputPerM: new(int64(100000)), OutputPerM: new(int64(400000)),
+			CacheWrite1hPerM: new(int64(0)), Source: domain.PricingSourceLitellm,
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, svc.ReloadPricingCtx(ctx))
+
+	// 组覆盖：无条件规则 mult 1.5 + set input（只应改 input，不动 1h）。
+	store.groupPriceOverrides[gid] = map[string]*domain.GroupPriceOverride{
+		"m-ttl-1h": {GroupID: gid, Model: "m-ttl-1h", Rules: []*domain.PriceVariant{
+			{Model: "m-ttl-1h", Seq: 1, MultBP: new(15000), SetInputPerM: new(int64(999000))},
+		}},
+	}
+	require.NoError(t, svc.ReloadPricingCtx(ctx))
+	routeByGroup[gid] = []string{"m-ttl-1h", "m-ttl-unpublished", "m-ttl-zero"}
+
+	token, _ := registerAndGet(t, doUser, "models-ttl1h@example.com")
+	rec := doUser(http.MethodGet, "/api/user/models", "", token)
+	require.Equal(t, http.StatusOK, rec.Code, "models: %s", rec.Body.String())
+	var got []userapi.CatalogGroup
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Len(t, got, 1)
+	byName := map[string]userapi.CatalogModel{}
+	for _, m := range got[0].Models {
+		byName[m.Model] = m
+	}
+
+	m := byName["m-ttl-1h"]
+	require.NotNil(t, m.CacheWrite1hPerM, "1h 价必须透出（不是 —）")
+	require.Equal(t, 6.0, *m.CacheWrite1hPerM, "600000 毫分/1M → USD/1M")
+	require.Equal(t, 9.99, *m.InputPerM, "前提：组覆盖命中并改写 input")
+	require.Equal(t, 6.0, *m.CacheWrite1hPerM, "组覆盖 mult/set 不作用于 1h（N4）")
+	require.Nil(t, byName["m-ttl-unpublished"].CacheWrite1hPerM, "nil = 未发布 → null（不回退 0）")
+	require.NotNil(t, byName["m-ttl-zero"].CacheWrite1hPerM, "显式 0 必须与 null 可判别")
+	require.Zero(t, *byName["m-ttl-zero"].CacheWrite1hPerM)
+}

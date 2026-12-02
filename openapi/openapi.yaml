@@ -5263,6 +5263,7 @@ components:
         OutputPerM: { type: number, format: double, nullable: true }
         CacheReadPerM: { type: number, format: double, nullable: true }
         CacheWritePerM: { type: number, format: double, nullable: true }
+        CacheWrite1hPerM: { type: number, format: double, nullable: true, description: "Anthropic 缓存写入 1h TTL 单价（USD/1M tokens；组覆盖/变体的 mult/set 不作用于它）。null = 未发布 1h 价。" }
         PricePerCall: { type: number, format: double, nullable: true }
         ImgInTokPerM: { type: number, format: double, nullable: true }
         ImgOutTokPerM: { type: number, format: double, nullable: true }
@@ -5713,6 +5714,7 @@ components:
         OutputPerM: { type: number, format: double, nullable: true }
         CacheReadPerM: { type: number, format: double, nullable: true }
         CacheWritePerM: { type: number, format: double, nullable: true }
+        CacheWrite1hPerM: { type: number, format: double, nullable: true, description: "Anthropic 缓存写入 1h TTL 单价（USD/1M tokens；5m 写入用 CacheWritePerM）。null = 未发布 1h 价（成本回退 5m 价）；0 = 显式免费。" }
         PricePerCall: { type: number, format: double, nullable: true }
         ImgInTokPerM: { type: number, format: double, nullable: true }
         ImgOutTokPerM: { type: number, format: double, nullable: true }
@@ -5730,6 +5732,7 @@ components:
         output_per_m: { type: number, format: double, minimum: 0, nullable: true }
         cache_read_per_m: { type: number, format: double, minimum: 0, nullable: true }
         cache_write_per_m: { type: number, format: double, minimum: 0, nullable: true }
+        cache_write_1h_per_m: { type: number, format: double, minimum: 0, nullable: true, description: "1h 缓存写价（USD/1M tokens）；省略/null = 清空（成本回退 5m 价），0 = 显式免费" }
         price_per_call: { type: number, format: double, minimum: 0, nullable: true }
         img_in_tok_per_m: { type: number, format: double, minimum: 0, nullable: true }
         img_out_tok_per_m: { type: number, format: double, minimum: 0, nullable: true }

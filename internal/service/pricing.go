@@ -353,6 +353,9 @@ func (s *Service) UpsertPriceEntry(ctx context.Context, m *inputmodel.PriceEntry
 		v    *int64
 	}{
 		{"input_per_m", m.InputPerM}, {"output_per_m", m.OutputPerM}, {"cache_read_per_m", m.CacheReadPerM}, {"cache_write_per_m", m.CacheWritePerM},
+		// 1h 缓存写价（spec 2026-12-01-cache-ttl-billing R2.5）：负值 = 400；nil 合法
+		// （未发布 → 成本回退 5m 价），0 合法（显式免费）。
+		{"cache_write_1h_per_m", m.CacheWrite1hPerM},
 		{"price_per_call", m.PricePerCall}, {"img_in_tok_per_m", m.ImgInTokPerM}, {"img_out_tok_per_m", m.ImgOutTokPerM}, {"price_per_image", m.PricePerImage},
 	} {
 		if err := nonNeg(f.v, f.name); err != nil {

@@ -79,6 +79,7 @@ func toAPICatalogModel(name string, pd service.PriceDisplay) CatalogModel {
 		m.OutputPerM = httpface.MillisToUSDPtr(e.OutputPerM)
 		m.CacheReadPerM = httpface.MillisToUSDPtr(e.CacheReadPerM)
 		m.CacheWritePerM = httpface.MillisToUSDPtr(e.CacheWritePerM)
+		m.CacheWrite1hPerM = httpface.MillisToUSDPtr(e.CacheWrite1hPerM)
 		m.PricePerCall = httpface.MillisToUSDPtr(e.PricePerCall)
 		m.ImgInTokPerM = httpface.MillisToUSDPtr(e.ImgInTokPerM)
 		m.ImgOutTokPerM = httpface.MillisToUSDPtr(e.ImgOutTokPerM)

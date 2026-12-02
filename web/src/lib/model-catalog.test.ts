@@ -36,14 +36,23 @@ describe('filterCatalog', () => {
 })
 
 describe('priceRows', () => {
-  it('token → 输入/输出/缓存读/缓存写（$/M）', () => {
+  it('token → 输入/输出/缓存读/缓存写/缓存写 1h（$/M）', () => {
     const m: CatalogModel = { Model: 'x', Mode: 'token', InputPerM: 1, OutputPerM: 2, Variants: [] }
     assert.deepEqual(priceRows(m).map(r => [r.key, r.unit]), [
       ['input', 'perM'],
       ['output', 'perM'],
       ['cacheRead', 'perM'],
       ['cacheWrite', 'perM'],
+      ['cacheWrite1h', 'perM'],
     ])
+  })
+
+  it('token 1h 价缺失 → 行仍在、value undefined（调用方显示 —）', () => {
+    const m: CatalogModel = { Model: 'x', Mode: 'token', InputPerM: 1, OutputPerM: 2, Variants: [] }
+    const rows = priceRows(m)
+    assert.equal(rows.length, 5)
+    assert.equal(rows[4].key, 'cacheWrite1h')
+    assert.equal(rows[4].value, undefined)
   })
 
   it('call → 按次（$/次）', () => {
