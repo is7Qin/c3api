@@ -59,10 +59,14 @@ type UsageLog struct {
 	CacheReadTokens int64 `json:"cache_read_tokens,omitempty"`
 	// PriceCacheReadMillis holds the value of the "price_cache_read_millis" field.
 	PriceCacheReadMillis *int64 `json:"price_cache_read_millis,omitempty"`
+	// CacheCreation1hTokens holds the value of the "cache_creation_1h_tokens" field.
+	CacheCreation1hTokens int64 `json:"cache_creation_1h_tokens,omitempty"`
 	// CacheCreationTokens holds the value of the "cache_creation_tokens" field.
 	CacheCreationTokens int64 `json:"cache_creation_tokens,omitempty"`
 	// PriceCacheCreationMillis holds the value of the "price_cache_creation_millis" field.
 	PriceCacheCreationMillis *int64 `json:"price_cache_creation_millis,omitempty"`
+	// PriceCacheCreation1hMillis holds the value of the "price_cache_creation_1h_millis" field.
+	PriceCacheCreation1hMillis *int64 `json:"price_cache_creation_1h_millis,omitempty"`
 	// CallCount holds the value of the "call_count" field.
 	CallCount int64 `json:"call_count,omitempty"`
 	// PricePerCallMillis holds the value of the "price_per_call_millis" field.
@@ -97,7 +101,7 @@ func (*UsageLog) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case usagelog.FieldAboveHit, usagelog.FieldOverdraft, usagelog.FieldBilled, usagelog.FieldSupplierCredited:
 			values[i] = new(sql.NullBool)
-		case usagelog.FieldID, usagelog.FieldGroupID, usagelog.FieldAccountID, usagelog.FieldTemplateID, usagelog.FieldUserID, usagelog.FieldKeyID, usagelog.FieldLatencyMs, usagelog.FieldTtftMs, usagelog.FieldInputTokens, usagelog.FieldPriceInputMillis, usagelog.FieldOutputTokens, usagelog.FieldPriceOutputMillis, usagelog.FieldTotalTokens, usagelog.FieldCacheReadTokens, usagelog.FieldPriceCacheReadMillis, usagelog.FieldCacheCreationTokens, usagelog.FieldPriceCacheCreationMillis, usagelog.FieldCallCount, usagelog.FieldPricePerCallMillis, usagelog.FieldCost, usagelog.FieldRawCost, usagelog.FieldSupplierUserID, usagelog.FieldSupplierEarnMillis:
+		case usagelog.FieldID, usagelog.FieldGroupID, usagelog.FieldAccountID, usagelog.FieldTemplateID, usagelog.FieldUserID, usagelog.FieldKeyID, usagelog.FieldLatencyMs, usagelog.FieldTtftMs, usagelog.FieldInputTokens, usagelog.FieldPriceInputMillis, usagelog.FieldOutputTokens, usagelog.FieldPriceOutputMillis, usagelog.FieldTotalTokens, usagelog.FieldCacheReadTokens, usagelog.FieldPriceCacheReadMillis, usagelog.FieldCacheCreation1hTokens, usagelog.FieldCacheCreationTokens, usagelog.FieldPriceCacheCreationMillis, usagelog.FieldPriceCacheCreation1hMillis, usagelog.FieldCallCount, usagelog.FieldPricePerCallMillis, usagelog.FieldCost, usagelog.FieldRawCost, usagelog.FieldSupplierUserID, usagelog.FieldSupplierEarnMillis:
 			values[i] = new(sql.NullInt64)
 		case usagelog.FieldRequestID, usagelog.FieldClientIP, usagelog.FieldModel, usagelog.FieldMappedModel, usagelog.FieldFormat, usagelog.FieldErrorType, usagelog.FieldCommitState, usagelog.FieldBillingTier:
 			values[i] = new(sql.NullString)
@@ -262,6 +266,12 @@ func (_m *UsageLog) assignValues(columns []string, values []any) error {
 				_m.PriceCacheReadMillis = new(int64)
 				*_m.PriceCacheReadMillis = value.Int64
 			}
+		case usagelog.FieldCacheCreation1hTokens:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field cache_creation_1h_tokens", values[i])
+			} else if value.Valid {
+				_m.CacheCreation1hTokens = value.Int64
+			}
 		case usagelog.FieldCacheCreationTokens:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
 				return fmt.Errorf("unexpected type %T for field cache_creation_tokens", values[i])
@@ -274,6 +284,13 @@ func (_m *UsageLog) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.PriceCacheCreationMillis = new(int64)
 				*_m.PriceCacheCreationMillis = value.Int64
+			}
+		case usagelog.FieldPriceCacheCreation1hMillis:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field price_cache_creation_1h_millis", values[i])
+			} else if value.Valid {
+				_m.PriceCacheCreation1hMillis = new(int64)
+				*_m.PriceCacheCreation1hMillis = value.Int64
 			}
 		case usagelog.FieldCallCount:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
@@ -473,11 +490,19 @@ func (_m *UsageLog) String() string {
 		builder.WriteString(fmt.Sprintf("%v", *v))
 	}
 	builder.WriteString(", ")
+	builder.WriteString("cache_creation_1h_tokens=")
+	builder.WriteString(fmt.Sprintf("%v", _m.CacheCreation1hTokens))
+	builder.WriteString(", ")
 	builder.WriteString("cache_creation_tokens=")
 	builder.WriteString(fmt.Sprintf("%v", _m.CacheCreationTokens))
 	builder.WriteString(", ")
 	if v := _m.PriceCacheCreationMillis; v != nil {
 		builder.WriteString("price_cache_creation_millis=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.PriceCacheCreation1hMillis; v != nil {
+		builder.WriteString("price_cache_creation_1h_millis=")
 		builder.WriteString(fmt.Sprintf("%v", *v))
 	}
 	builder.WriteString(", ")

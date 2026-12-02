@@ -60,3 +60,19 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
      才恢复逐字节——那时 probe 两表已被 0007 的 down 删掉）；
   3. contract 的执行是**一次性人工步骤**（`-migrate up -allow-contract`），不写进
      Job/chart 开关：见 `deploy/helm/README.md` 的三条后果与发布顺序。
+- 0012（`price_cache_ttl`，**expand**）给 ent baseline 表 `price_entries` 加
+  `cache_write_1h_per_m`（Anthropic 缓存写入 1h 单价，spec 2026-12-01-cache-ttl-billing）。
+  **baseline 表加列** ⇒ 列登记 `repository.PostBaselineColumns()`（0001 生成器据此裁列）、
+  迁移文件登记 `gen/request_patch_test.go` 的 `postBaselineUpFiles` 互锁。
+- 0013（`usage_log_cache_ttl`，**expand**）给**分区父表** `usage_logs` 加
+  `cache_creation_1h_tokens`（`NOT NULL DEFAULT 0`）与 `price_cache_creation_1h_millis`
+  （可空）。与 0012 拆成两条是因为两种互锁不同：前者走 baseline 裁列清单，后者走
+  0003 判例（列**不进** `PostBaselineColumns`、迁移**不**登记 `postBaselineUpFiles`；
+  当前形状由 `repository/partition.go` 的 bootstrap-only 幂等 ALTER 补齐，与迁移文本
+  逐字互锚在 `TestUsageLogCacheTTLAlterMatchesMigration`）。
+- **`RequiredVersion` 已抬到 13**（0012 的 price_entries 列 + 0013 的 usage_logs 两列都是
+  请求路径真的读写）。`head=10` 停在旧库、`head=12` 的库缺 0013 ⇒ 启动门均判 readonly
+  （安全态，`-migrate up` 重跑补齐）。**`DBContract` 仍是 11**：0012/0013 都是 contract
+  之后的连续 expand ⇒ `DBContract=11 ≠ DBHead=13`，兼容判定 `db_contract ==
+  binary_contract` 不变；head 快照是 `testdata/0013.catalog.txt`（0012 的中间形状不冻结
+  文件，由 `runner_pg_test.go` 的 `Up(Target:12)` 捕获）。

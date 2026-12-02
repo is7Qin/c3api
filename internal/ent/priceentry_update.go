@@ -166,6 +166,33 @@ func (_u *PriceEntryUpdate) ClearCacheWritePerM() *PriceEntryUpdate {
 	return _u
 }
 
+// SetCacheWrite1hPerM sets the "cache_write_1h_per_m" field.
+func (_u *PriceEntryUpdate) SetCacheWrite1hPerM(v int64) *PriceEntryUpdate {
+	_u.mutation.ResetCacheWrite1hPerM()
+	_u.mutation.SetCacheWrite1hPerM(v)
+	return _u
+}
+
+// SetNillableCacheWrite1hPerM sets the "cache_write_1h_per_m" field if the given value is not nil.
+func (_u *PriceEntryUpdate) SetNillableCacheWrite1hPerM(v *int64) *PriceEntryUpdate {
+	if v != nil {
+		_u.SetCacheWrite1hPerM(*v)
+	}
+	return _u
+}
+
+// AddCacheWrite1hPerM adds value to the "cache_write_1h_per_m" field.
+func (_u *PriceEntryUpdate) AddCacheWrite1hPerM(v int64) *PriceEntryUpdate {
+	_u.mutation.AddCacheWrite1hPerM(v)
+	return _u
+}
+
+// ClearCacheWrite1hPerM clears the value of the "cache_write_1h_per_m" field.
+func (_u *PriceEntryUpdate) ClearCacheWrite1hPerM() *PriceEntryUpdate {
+	_u.mutation.ClearCacheWrite1hPerM()
+	return _u
+}
+
 // SetPricePerCall sets the "price_per_call" field.
 func (_u *PriceEntryUpdate) SetPricePerCall(v int64) *PriceEntryUpdate {
 	_u.mutation.ResetPricePerCall()
@@ -530,6 +557,15 @@ func (_u *PriceEntryUpdate) sqlSave(ctx context.Context) (_node int, err error) 
 	if _u.mutation.CacheWritePerMCleared() {
 		_spec.ClearField(priceentry.FieldCacheWritePerM, field.TypeInt64)
 	}
+	if value, ok := _u.mutation.CacheWrite1hPerM(); ok {
+		_spec.SetField(priceentry.FieldCacheWrite1hPerM, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedCacheWrite1hPerM(); ok {
+		_spec.AddField(priceentry.FieldCacheWrite1hPerM, field.TypeInt64, value)
+	}
+	if _u.mutation.CacheWrite1hPerMCleared() {
+		_spec.ClearField(priceentry.FieldCacheWrite1hPerM, field.TypeInt64)
+	}
 	if value, ok := _u.mutation.PricePerCall(); ok {
 		_spec.SetField(priceentry.FieldPricePerCall, field.TypeInt64, value)
 	}
@@ -769,6 +805,33 @@ func (_u *PriceEntryUpdateOne) AddCacheWritePerM(v int64) *PriceEntryUpdateOne {
 // ClearCacheWritePerM clears the value of the "cache_write_per_m" field.
 func (_u *PriceEntryUpdateOne) ClearCacheWritePerM() *PriceEntryUpdateOne {
 	_u.mutation.ClearCacheWritePerM()
+	return _u
+}
+
+// SetCacheWrite1hPerM sets the "cache_write_1h_per_m" field.
+func (_u *PriceEntryUpdateOne) SetCacheWrite1hPerM(v int64) *PriceEntryUpdateOne {
+	_u.mutation.ResetCacheWrite1hPerM()
+	_u.mutation.SetCacheWrite1hPerM(v)
+	return _u
+}
+
+// SetNillableCacheWrite1hPerM sets the "cache_write_1h_per_m" field if the given value is not nil.
+func (_u *PriceEntryUpdateOne) SetNillableCacheWrite1hPerM(v *int64) *PriceEntryUpdateOne {
+	if v != nil {
+		_u.SetCacheWrite1hPerM(*v)
+	}
+	return _u
+}
+
+// AddCacheWrite1hPerM adds value to the "cache_write_1h_per_m" field.
+func (_u *PriceEntryUpdateOne) AddCacheWrite1hPerM(v int64) *PriceEntryUpdateOne {
+	_u.mutation.AddCacheWrite1hPerM(v)
+	return _u
+}
+
+// ClearCacheWrite1hPerM clears the value of the "cache_write_1h_per_m" field.
+func (_u *PriceEntryUpdateOne) ClearCacheWrite1hPerM() *PriceEntryUpdateOne {
+	_u.mutation.ClearCacheWrite1hPerM()
 	return _u
 }
 
@@ -1165,6 +1228,15 @@ func (_u *PriceEntryUpdateOne) sqlSave(ctx context.Context) (_node *PriceEntry, 
 	}
 	if _u.mutation.CacheWritePerMCleared() {
 		_spec.ClearField(priceentry.FieldCacheWritePerM, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.CacheWrite1hPerM(); ok {
+		_spec.SetField(priceentry.FieldCacheWrite1hPerM, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedCacheWrite1hPerM(); ok {
+		_spec.AddField(priceentry.FieldCacheWrite1hPerM, field.TypeInt64, value)
+	}
+	if _u.mutation.CacheWrite1hPerMCleared() {
+		_spec.ClearField(priceentry.FieldCacheWrite1hPerM, field.TypeInt64)
 	}
 	if value, ok := _u.mutation.PricePerCall(); ok {
 		_spec.SetField(priceentry.FieldPricePerCall, field.TypeInt64, value)

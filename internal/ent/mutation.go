@@ -13232,6 +13232,8 @@ type PriceEntryMutation struct {
 	addcache_read_per_m     *int64
 	cache_write_per_m       *int64
 	addcache_write_per_m    *int64
+	cache_write_1h_per_m    *int64
+	addcache_write_1h_per_m *int64
 	price_per_call          *int64
 	addprice_per_call       *int64
 	img_in_tok_per_m        *int64
@@ -13711,6 +13713,76 @@ func (m *PriceEntryMutation) ResetCacheWritePerM() {
 	m.cache_write_per_m = nil
 	m.addcache_write_per_m = nil
 	delete(m.clearedFields, priceentry.FieldCacheWritePerM)
+}
+
+// SetCacheWrite1hPerM sets the "cache_write_1h_per_m" field.
+func (m *PriceEntryMutation) SetCacheWrite1hPerM(i int64) {
+	m.cache_write_1h_per_m = &i
+	m.addcache_write_1h_per_m = nil
+}
+
+// CacheWrite1hPerM returns the value of the "cache_write_1h_per_m" field in the mutation.
+func (m *PriceEntryMutation) CacheWrite1hPerM() (r int64, exists bool) {
+	v := m.cache_write_1h_per_m
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldCacheWrite1hPerM returns the old "cache_write_1h_per_m" field's value of the PriceEntry entity.
+// If the PriceEntry object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *PriceEntryMutation) OldCacheWrite1hPerM(ctx context.Context) (v *int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldCacheWrite1hPerM is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldCacheWrite1hPerM requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldCacheWrite1hPerM: %w", err)
+	}
+	return oldValue.CacheWrite1hPerM, nil
+}
+
+// AddCacheWrite1hPerM adds i to the "cache_write_1h_per_m" field.
+func (m *PriceEntryMutation) AddCacheWrite1hPerM(i int64) {
+	if m.addcache_write_1h_per_m != nil {
+		*m.addcache_write_1h_per_m += i
+	} else {
+		m.addcache_write_1h_per_m = &i
+	}
+}
+
+// AddedCacheWrite1hPerM returns the value that was added to the "cache_write_1h_per_m" field in this mutation.
+func (m *PriceEntryMutation) AddedCacheWrite1hPerM() (r int64, exists bool) {
+	v := m.addcache_write_1h_per_m
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearCacheWrite1hPerM clears the value of the "cache_write_1h_per_m" field.
+func (m *PriceEntryMutation) ClearCacheWrite1hPerM() {
+	m.cache_write_1h_per_m = nil
+	m.addcache_write_1h_per_m = nil
+	m.clearedFields[priceentry.FieldCacheWrite1hPerM] = struct{}{}
+}
+
+// CacheWrite1hPerMCleared returns if the "cache_write_1h_per_m" field was cleared in this mutation.
+func (m *PriceEntryMutation) CacheWrite1hPerMCleared() bool {
+	_, ok := m.clearedFields[priceentry.FieldCacheWrite1hPerM]
+	return ok
+}
+
+// ResetCacheWrite1hPerM resets all changes to the "cache_write_1h_per_m" field.
+func (m *PriceEntryMutation) ResetCacheWrite1hPerM() {
+	m.cache_write_1h_per_m = nil
+	m.addcache_write_1h_per_m = nil
+	delete(m.clearedFields, priceentry.FieldCacheWrite1hPerM)
 }
 
 // SetPricePerCall sets the "price_per_call" field.
@@ -14438,7 +14510,7 @@ func (m *PriceEntryMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *PriceEntryMutation) Fields() []string {
-	fields := make([]string, 0, 18)
+	fields := make([]string, 0, 19)
 	if m.model != nil {
 		fields = append(fields, priceentry.FieldModel)
 	}
@@ -14456,6 +14528,9 @@ func (m *PriceEntryMutation) Fields() []string {
 	}
 	if m.cache_write_per_m != nil {
 		fields = append(fields, priceentry.FieldCacheWritePerM)
+	}
+	if m.cache_write_1h_per_m != nil {
+		fields = append(fields, priceentry.FieldCacheWrite1hPerM)
 	}
 	if m.price_per_call != nil {
 		fields = append(fields, priceentry.FieldPricePerCall)
@@ -14513,6 +14588,8 @@ func (m *PriceEntryMutation) Field(name string) (ent.Value, bool) {
 		return m.CacheReadPerM()
 	case priceentry.FieldCacheWritePerM:
 		return m.CacheWritePerM()
+	case priceentry.FieldCacheWrite1hPerM:
+		return m.CacheWrite1hPerM()
 	case priceentry.FieldPricePerCall:
 		return m.PricePerCall()
 	case priceentry.FieldImgInTokPerM:
@@ -14558,6 +14635,8 @@ func (m *PriceEntryMutation) OldField(ctx context.Context, name string) (ent.Val
 		return m.OldCacheReadPerM(ctx)
 	case priceentry.FieldCacheWritePerM:
 		return m.OldCacheWritePerM(ctx)
+	case priceentry.FieldCacheWrite1hPerM:
+		return m.OldCacheWrite1hPerM(ctx)
 	case priceentry.FieldPricePerCall:
 		return m.OldPricePerCall(ctx)
 	case priceentry.FieldImgInTokPerM:
@@ -14632,6 +14711,13 @@ func (m *PriceEntryMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetCacheWritePerM(v)
+		return nil
+	case priceentry.FieldCacheWrite1hPerM:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCacheWrite1hPerM(v)
 		return nil
 	case priceentry.FieldPricePerCall:
 		v, ok := value.(int64)
@@ -14737,6 +14823,9 @@ func (m *PriceEntryMutation) AddedFields() []string {
 	if m.addcache_write_per_m != nil {
 		fields = append(fields, priceentry.FieldCacheWritePerM)
 	}
+	if m.addcache_write_1h_per_m != nil {
+		fields = append(fields, priceentry.FieldCacheWrite1hPerM)
+	}
 	if m.addprice_per_call != nil {
 		fields = append(fields, priceentry.FieldPricePerCall)
 	}
@@ -14771,6 +14860,8 @@ func (m *PriceEntryMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedCacheReadPerM()
 	case priceentry.FieldCacheWritePerM:
 		return m.AddedCacheWritePerM()
+	case priceentry.FieldCacheWrite1hPerM:
+		return m.AddedCacheWrite1hPerM()
 	case priceentry.FieldPricePerCall:
 		return m.AddedPricePerCall()
 	case priceentry.FieldImgInTokPerM:
@@ -14819,6 +14910,13 @@ func (m *PriceEntryMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddCacheWritePerM(v)
+		return nil
+	case priceentry.FieldCacheWrite1hPerM:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddCacheWrite1hPerM(v)
 		return nil
 	case priceentry.FieldPricePerCall:
 		v, ok := value.(int64)
@@ -14882,6 +14980,9 @@ func (m *PriceEntryMutation) ClearedFields() []string {
 	if m.FieldCleared(priceentry.FieldCacheWritePerM) {
 		fields = append(fields, priceentry.FieldCacheWritePerM)
 	}
+	if m.FieldCleared(priceentry.FieldCacheWrite1hPerM) {
+		fields = append(fields, priceentry.FieldCacheWrite1hPerM)
+	}
 	if m.FieldCleared(priceentry.FieldPricePerCall) {
 		fields = append(fields, priceentry.FieldPricePerCall)
 	}
@@ -14935,6 +15036,9 @@ func (m *PriceEntryMutation) ClearField(name string) error {
 	case priceentry.FieldCacheWritePerM:
 		m.ClearCacheWritePerM()
 		return nil
+	case priceentry.FieldCacheWrite1hPerM:
+		m.ClearCacheWrite1hPerM()
+		return nil
 	case priceentry.FieldPricePerCall:
 		m.ClearPricePerCall()
 		return nil
@@ -14987,6 +15091,9 @@ func (m *PriceEntryMutation) ResetField(name string) error {
 		return nil
 	case priceentry.FieldCacheWritePerM:
 		m.ResetCacheWritePerM()
+		return nil
+	case priceentry.FieldCacheWrite1hPerM:
+		m.ResetCacheWrite1hPerM()
 		return nil
 	case priceentry.FieldPricePerCall:
 		m.ResetPricePerCall()
@@ -30254,70 +30361,74 @@ func (m *UsageEntityStatMutation) ResetEdge(name string) error {
 // UsageLogMutation represents an operation that mutates the UsageLog nodes in the graph.
 type UsageLogMutation struct {
 	config
-	op                             Op
-	typ                            string
-	id                             *int64
-	request_id                     *string
-	client_ip                      *string
-	group_id                       *int64
-	addgroup_id                    *int64
-	account_id                     *int64
-	addaccount_id                  *int64
-	template_id                    *int64
-	addtemplate_id                 *int64
-	user_id                        *int64
-	adduser_id                     *int64
-	key_id                         *int64
-	addkey_id                      *int64
-	model                          *string
-	mapped_model                   *string
-	format                         *usagelog.Format
-	error_type                     *string
-	commit_state                   *string
-	latency_ms                     *int64
-	addlatency_ms                  *int64
-	ttft_ms                        *int64
-	addttft_ms                     *int64
-	input_tokens                   *int64
-	addinput_tokens                *int64
-	price_input_millis             *int64
-	addprice_input_millis          *int64
-	output_tokens                  *int64
-	addoutput_tokens               *int64
-	price_output_millis            *int64
-	addprice_output_millis         *int64
-	total_tokens                   *int64
-	addtotal_tokens                *int64
-	cache_read_tokens              *int64
-	addcache_read_tokens           *int64
-	price_cache_read_millis        *int64
-	addprice_cache_read_millis     *int64
-	cache_creation_tokens          *int64
-	addcache_creation_tokens       *int64
-	price_cache_creation_millis    *int64
-	addprice_cache_creation_millis *int64
-	call_count                     *int64
-	addcall_count                  *int64
-	price_per_call_millis          *int64
-	addprice_per_call_millis       *int64
-	cost                           *int64
-	addcost                        *int64
-	raw_cost                       *int64
-	addraw_cost                    *int64
-	billing_tier                   *string
-	above_hit                      *bool
-	overdraft                      *bool
-	billed                         *bool
-	supplier_user_id               *int64
-	addsupplier_user_id            *int64
-	supplier_earn_millis           *int64
-	addsupplier_earn_millis        *int64
-	supplier_credited              *bool
-	created_at                     *time.Time
-	clearedFields                  map[string]struct{}
-	done                           bool
-	oldValue                       func(context.Context) (*UsageLog, error)
-	predicates                     []predicate.UsageLog
+	op                                Op
+	typ                               string
+	id                                *int64
+	request_id                        *string
+	client_ip                         *string
+	group_id                          *int64
+	addgroup_id                       *int64
+	account_id                        *int64
+	addaccount_id                     *int64
+	template_id                       *int64
+	addtemplate_id                    *int64
+	user_id                           *int64
+	adduser_id                        *int64
+	key_id                            *int64
+	addkey_id                         *int64
+	model                             *string
+	mapped_model                      *string
+	format                            *usagelog.Format
+	error_type                        *string
+	commit_state                      *string
+	latency_ms                        *int64
+	addlatency_ms                     *int64
+	ttft_ms                           *int64
+	addttft_ms                        *int64
+	input_tokens                      *int64
+	addinput_tokens                   *int64
+	price_input_millis                *int64
+	addprice_input_millis             *int64
+	output_tokens                     *int64
+	addoutput_tokens                  *int64
+	price_output_millis               *int64
+	addprice_output_millis            *int64
+	total_tokens                      *int64
+	addtotal_tokens                   *int64
+	cache_read_tokens                 *int64
+	addcache_read_tokens              *int64
+	price_cache_read_millis           *int64
+	addprice_cache_read_millis        *int64
+	cache_creation_1h_tokens          *int64
+	addcache_creation_1h_tokens       *int64
+	cache_creation_tokens             *int64
+	addcache_creation_tokens          *int64
+	price_cache_creation_millis       *int64
+	addprice_cache_creation_millis    *int64
+	price_cache_creation_1h_millis    *int64
+	addprice_cache_creation_1h_millis *int64
+	call_count                        *int64
+	addcall_count                     *int64
+	price_per_call_millis             *int64
+	addprice_per_call_millis          *int64
+	cost                              *int64
+	addcost                           *int64
+	raw_cost                          *int64
+	addraw_cost                       *int64
+	billing_tier                      *string
+	above_hit                         *bool
+	overdraft                         *bool
+	billed                            *bool
+	supplier_user_id                  *int64
+	addsupplier_user_id               *int64
+	supplier_earn_millis              *int64
+	addsupplier_earn_millis           *int64
+	supplier_credited                 *bool
+	created_at                        *time.Time
+	clearedFields                     map[string]struct{}
+	done                              bool
+	oldValue                          func(context.Context) (*UsageLog, error)
+	predicates                        []predicate.UsageLog
 }
 
 var _ ent.Mutation = (*UsageLogMutation)(nil)
@@ -31625,6 +31736,62 @@ func (m *UsageLogMutation) ResetPriceCacheReadMillis() {
 	delete(m.clearedFields, usagelog.FieldPriceCacheReadMillis)
 }
 
+// SetCacheCreation1hTokens sets the "cache_creation_1h_tokens" field.
+func (m *UsageLogMutation) SetCacheCreation1hTokens(i int64) {
+	m.cache_creation_1h_tokens = &i
+	m.addcache_creation_1h_tokens = nil
+}
+
+// CacheCreation1hTokens returns the value of the "cache_creation_1h_tokens" field in the mutation.
+func (m *UsageLogMutation) CacheCreation1hTokens() (r int64, exists bool) {
+	v := m.cache_creation_1h_tokens
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldCacheCreation1hTokens returns the old "cache_creation_1h_tokens" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldCacheCreation1hTokens(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldCacheCreation1hTokens is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldCacheCreation1hTokens requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldCacheCreation1hTokens: %w", err)
+	}
+	return oldValue.CacheCreation1hTokens, nil
+}
+
+// AddCacheCreation1hTokens adds i to the "cache_creation_1h_tokens" field.
+func (m *UsageLogMutation) AddCacheCreation1hTokens(i int64) {
+	if m.addcache_creation_1h_tokens != nil {
+		*m.addcache_creation_1h_tokens += i
+	} else {
+		m.addcache_creation_1h_tokens = &i
+	}
+}
+
+// AddedCacheCreation1hTokens returns the value that was added to the "cache_creation_1h_tokens" field in this mutation.
+func (m *UsageLogMutation) AddedCacheCreation1hTokens() (r int64, exists bool) {
+	v := m.addcache_creation_1h_tokens
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetCacheCreation1hTokens resets all changes to the "cache_creation_1h_tokens" field.
+func (m *UsageLogMutation) ResetCacheCreation1hTokens() {
+	m.cache_creation_1h_tokens = nil
+	m.addcache_creation_1h_tokens = nil
+}
+
 // SetCacheCreationTokens sets the "cache_creation_tokens" field.
 func (m *UsageLogMutation) SetCacheCreationTokens(i int64) {
 	m.cache_creation_tokens = &i
@@ -31749,6 +31916,76 @@ func (m *UsageLogMutation) ResetPriceCacheCreationMillis() {
 	m.price_cache_creation_millis = nil
 	m.addprice_cache_creation_millis = nil
 	delete(m.clearedFields, usagelog.FieldPriceCacheCreationMillis)
+}
+
+// SetPriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field.
+func (m *UsageLogMutation) SetPriceCacheCreation1hMillis(i int64) {
+	m.price_cache_creation_1h_millis = &i
+	m.addprice_cache_creation_1h_millis = nil
+}
+
+// PriceCacheCreation1hMillis returns the value of the "price_cache_creation_1h_millis" field in the mutation.
+func (m *UsageLogMutation) PriceCacheCreation1hMillis() (r int64, exists bool) {
+	v := m.price_cache_creation_1h_millis
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldPriceCacheCreation1hMillis returns the old "price_cache_creation_1h_millis" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldPriceCacheCreation1hMillis(ctx context.Context) (v *int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldPriceCacheCreation1hMillis is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldPriceCacheCreation1hMillis requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldPriceCacheCreation1hMillis: %w", err)
+	}
+	return oldValue.PriceCacheCreation1hMillis, nil
+}
+
+// AddPriceCacheCreation1hMillis adds i to the "price_cache_creation_1h_millis" field.
+func (m *UsageLogMutation) AddPriceCacheCreation1hMillis(i int64) {
+	if m.addprice_cache_creation_1h_millis != nil {
+		*m.addprice_cache_creation_1h_millis += i
+	} else {
+		m.addprice_cache_creation_1h_millis = &i
+	}
+}
+
+// AddedPriceCacheCreation1hMillis returns the value that was added to the "price_cache_creation_1h_millis" field in this mutation.
+func (m *UsageLogMutation) AddedPriceCacheCreation1hMillis() (r int64, exists bool) {
+	v := m.addprice_cache_creation_1h_millis
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearPriceCacheCreation1hMillis clears the value of the "price_cache_creation_1h_millis" field.
+func (m *UsageLogMutation) ClearPriceCacheCreation1hMillis() {
+	m.price_cache_creation_1h_millis = nil
+	m.addprice_cache_creation_1h_millis = nil
+	m.clearedFields[usagelog.FieldPriceCacheCreation1hMillis] = struct{}{}
+}
+
+// PriceCacheCreation1hMillisCleared returns if the "price_cache_creation_1h_millis" field was cleared in this mutation.
+func (m *UsageLogMutation) PriceCacheCreation1hMillisCleared() bool {
+	_, ok := m.clearedFields[usagelog.FieldPriceCacheCreation1hMillis]
+	return ok
+}
+
+// ResetPriceCacheCreation1hMillis resets all changes to the "price_cache_creation_1h_millis" field.
+func (m *UsageLogMutation) ResetPriceCacheCreation1hMillis() {
+	m.price_cache_creation_1h_millis = nil
+	m.addprice_cache_creation_1h_millis = nil
+	delete(m.clearedFields, usagelog.FieldPriceCacheCreation1hMillis)
 }
 
 // SetCallCount sets the "call_count" field.
@@ -32378,7 +32615,7 @@ func (m *UsageLogMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UsageLogMutation) Fields() []string {
-	fields := make([]string, 0, 35)
+	fields := make([]string, 0, 37)
 	if m.request_id != nil {
 		fields = append(fields, usagelog.FieldRequestID)
 	}
@@ -32442,11 +32679,17 @@ func (m *UsageLogMutation) Fields() []string {
 	if m.price_cache_read_millis != nil {
 		fields = append(fields, usagelog.FieldPriceCacheReadMillis)
 	}
+	if m.cache_creation_1h_tokens != nil {
+		fields = append(fields, usagelog.FieldCacheCreation1hTokens)
+	}
 	if m.cache_creation_tokens != nil {
 		fields = append(fields, usagelog.FieldCacheCreationTokens)
 	}
 	if m.price_cache_creation_millis != nil {
 		fields = append(fields, usagelog.FieldPriceCacheCreationMillis)
+	}
+	if m.price_cache_creation_1h_millis != nil {
+		fields = append(fields, usagelog.FieldPriceCacheCreation1hMillis)
 	}
 	if m.call_count != nil {
 		fields = append(fields, usagelog.FieldCallCount)
@@ -32534,10 +32777,14 @@ func (m *UsageLogMutation) Field(name string) (ent.Value, bool) {
 		return m.CacheReadTokens()
 	case usagelog.FieldPriceCacheReadMillis:
 		return m.PriceCacheReadMillis()
+	case usagelog.FieldCacheCreation1hTokens:
+		return m.CacheCreation1hTokens()
 	case usagelog.FieldCacheCreationTokens:
 		return m.CacheCreationTokens()
 	case usagelog.FieldPriceCacheCreationMillis:
 		return m.PriceCacheCreationMillis()
+	case usagelog.FieldPriceCacheCreation1hMillis:
+		return m.PriceCacheCreation1hMillis()
 	case usagelog.FieldCallCount:
 		return m.CallCount()
 	case usagelog.FieldPricePerCallMillis:
@@ -32613,10 +32860,14 @@ func (m *UsageLogMutation) OldField(ctx context.Context, name string) (ent.Value
 		return m.OldCacheReadTokens(ctx)
 	case usagelog.FieldPriceCacheReadMillis:
 		return m.OldPriceCacheReadMillis(ctx)
+	case usagelog.FieldCacheCreation1hTokens:
+		return m.OldCacheCreation1hTokens(ctx)
 	case usagelog.FieldCacheCreationTokens:
 		return m.OldCacheCreationTokens(ctx)
 	case usagelog.FieldPriceCacheCreationMillis:
 		return m.OldPriceCacheCreationMillis(ctx)
+	case usagelog.FieldPriceCacheCreation1hMillis:
+		return m.OldPriceCacheCreation1hMillis(ctx)
 	case usagelog.FieldCallCount:
 		return m.OldCallCount(ctx)
 	case usagelog.FieldPricePerCallMillis:
@@ -32797,6 +33048,13 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetPriceCacheReadMillis(v)
 		return nil
+	case usagelog.FieldCacheCreation1hTokens:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCacheCreation1hTokens(v)
+		return nil
 	case usagelog.FieldCacheCreationTokens:
 		v, ok := value.(int64)
 		if !ok {
@@ -32810,6 +33068,13 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetPriceCacheCreationMillis(v)
+		return nil
+	case usagelog.FieldPriceCacheCreation1hMillis:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetPriceCacheCreation1hMillis(v)
 		return nil
 	case usagelog.FieldCallCount:
 		v, ok := value.(int64)
@@ -32945,11 +33210,17 @@ func (m *UsageLogMutation) AddedFields() []string {
 	if m.addprice_cache_read_millis != nil {
 		fields = append(fields, usagelog.FieldPriceCacheReadMillis)
 	}
+	if m.addcache_creation_1h_tokens != nil {
+		fields = append(fields, usagelog.FieldCacheCreation1hTokens)
+	}
 	if m.addcache_creation_tokens != nil {
 		fields = append(fields, usagelog.FieldCacheCreationTokens)
 	}
 	if m.addprice_cache_creation_millis != nil {
 		fields = append(fields, usagelog.FieldPriceCacheCreationMillis)
+	}
+	if m.addprice_cache_creation_1h_millis != nil {
+		fields = append(fields, usagelog.FieldPriceCacheCreation1hMillis)
 	}
 	if m.addcall_count != nil {
 		fields = append(fields, usagelog.FieldCallCount)
@@ -33005,10 +33276,14 @@ func (m *UsageLogMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedCacheReadTokens()
 	case usagelog.FieldPriceCacheReadMillis:
 		return m.AddedPriceCacheReadMillis()
+	case usagelog.FieldCacheCreation1hTokens:
+		return m.AddedCacheCreation1hTokens()
 	case usagelog.FieldCacheCreationTokens:
 		return m.AddedCacheCreationTokens()
 	case usagelog.FieldPriceCacheCreationMillis:
 		return m.AddedPriceCacheCreationMillis()
+	case usagelog.FieldPriceCacheCreation1hMillis:
+		return m.AddedPriceCacheCreation1hMillis()
 	case usagelog.FieldCallCount:
 		return m.AddedCallCount()
 	case usagelog.FieldPricePerCallMillis:
@@ -33128,6 +33403,13 @@ func (m *UsageLogMutation) AddField(name string, value ent.Value) error {
 		}
 		m.AddPriceCacheReadMillis(v)
 		return nil
+	case usagelog.FieldCacheCreation1hTokens:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddCacheCreation1hTokens(v)
+		return nil
 	case usagelog.FieldCacheCreationTokens:
 		v, ok := value.(int64)
 		if !ok {
@@ -33141,6 +33423,13 @@ func (m *UsageLogMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddPriceCacheCreationMillis(v)
+		return nil
+	case usagelog.FieldPriceCacheCreation1hMillis:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddPriceCacheCreation1hMillis(v)
 		return nil
 	case usagelog.FieldCallCount:
 		v, ok := value.(int64)
@@ -33231,6 +33520,9 @@ func (m *UsageLogMutation) ClearedFields() []string {
 	if m.FieldCleared(usagelog.FieldPriceCacheCreationMillis) {
 		fields = append(fields, usagelog.FieldPriceCacheCreationMillis)
 	}
+	if m.FieldCleared(usagelog.FieldPriceCacheCreation1hMillis) {
+		fields = append(fields, usagelog.FieldPriceCacheCreation1hMillis)
+	}
 	if m.FieldCleared(usagelog.FieldPricePerCallMillis) {
 		fields = append(fields, usagelog.FieldPricePerCallMillis)
 	}
@@ -33292,6 +33584,9 @@ func (m *UsageLogMutation) ClearField(name string) error {
 		return nil
 	case usagelog.FieldPriceCacheCreationMillis:
 		m.ClearPriceCacheCreationMillis()
+		return nil
+	case usagelog.FieldPriceCacheCreation1hMillis:
+		m.ClearPriceCacheCreation1hMillis()
 		return nil
 	case usagelog.FieldPricePerCallMillis:
 		m.ClearPricePerCallMillis()
@@ -33373,11 +33668,17 @@ func (m *UsageLogMutation) ResetField(name string) error {
 	case usagelog.FieldPriceCacheReadMillis:
 		m.ResetPriceCacheReadMillis()
 		return nil
+	case usagelog.FieldCacheCreation1hTokens:
+		m.ResetCacheCreation1hTokens()
+		return nil
 	case usagelog.FieldCacheCreationTokens:
 		m.ResetCacheCreationTokens()
 		return nil
 	case usagelog.FieldPriceCacheCreationMillis:
 		m.ResetPriceCacheCreationMillis()
+		return nil
+	case usagelog.FieldPriceCacheCreation1hMillis:
+		m.ResetPriceCacheCreation1hMillis()
 		return nil
 	case usagelog.FieldCallCount:
 		m.ResetCallCount()

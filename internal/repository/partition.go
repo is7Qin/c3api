@@ -109,8 +109,12 @@ func partitionedCreateDDL(table, partitionCol string, columnDefs []string) strin
 // usageLogColumnDefs usage_logs 分区表列定义（单一事实源，锚）：
 // 建表 DDL 由本列表生成（partitionedCreateDDL）——列集合一致性由
 // TestUsageLogColumnDefsMatchCreateDDL 锚定（防"向静态 DDL 加列忘加事实源"
-// 漂移，含类型漂移——列定义字符串整体生成）。列定义与 ent schema 完全一致，
-// 仅主键与 id 生成方式不同（见 partitionedCreateDDL 注释）。
+// 漂移，含类型漂移——列定义字符串整体生成）。列定义是 **0001 的冻结形状**
+// （与 0001 的 ent schema 一致，仅主键与 id 生成方式不同——见
+// partitionedCreateDDL 注释）：0013 之后 usage_logs 的当前形状还多两列 1h 缓存写
+// 事实（cache_creation_1h_tokens / price_cache_creation_1h_millis），它们**不得**
+// 回流到本清单（加一列就是重新生成已冻结的 0001），由 bootstrap-only 的
+// usageLogCacheTTLDDLs 在建表后补（同 err_logs.attempt_ordinal 判例）。
 // （err_logs 分表）：usage_logs 瘦身去 2 留 1——status_code 与 error_message
 // 列移除（错误审计由 err_logs 承载，见 errLogColumnDefs）。
 var usageLogColumnDefs = []string{
@@ -178,6 +182,33 @@ var usageLogColumnDefs = []string{
 }
 
 var usageLogCreateDDL = partitionedCreateDDL("usage_logs", "created_at", usageLogColumnDefs)
+
+// usageLogCacheTTLDDLs usage_logs 的 0013 增量列（**test/bootstrap-only**）。
+//
+// 它们是「当前形状 = 0001 + 0013」这条事实的运行时一半：建表输入
+// usageLogColumnDefs 冻结在 0001，多出的两列由这两条语句补。文本与
+// 0013_usage_log_cache_ttl.up.sql 的同名语句逐字同源（唯一差异是这里的
+// IF NOT EXISTS 幂等修饰），锚在 internal/db/migrate 的
+// TestUsageLogCacheTTLAlterMatchesMigration。
+//
+// 为什么不让它们进 usageLogColumnDefs：那份清单是 0001 的**生成器输入**，加列就是
+// 重新生成已冻结的 0001（账本 checksum 漂移 ⇒ 所有已发布库启动门 NotReady）。
+//
+// 🚨 **生产路径不得经由它们加列**：`cmd/server` 里出现 `EnsureUsageLogPartitioned`
+// 会被 TestCmdServerOwnsNoBootstrapSchema（cmd/server/schema_channel_gate_test.go）
+// 直接判红——生产 schema 的唯一通道是 `c3api -migrate up`（版本化 + 账本 + 版本门），
+// bootstrap 只服务测试夹具与 legacy 生成器。
+var usageLogCacheTTLDDLs = []string{
+	"ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS cache_creation_1h_tokens bigint NOT NULL DEFAULT 0",
+	"ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS price_cache_creation_1h_millis bigint NULL",
+}
+
+// UsageLogCacheTTLAlters 导出上面两条自举 ALTER（按 0013 up 的列序），仅供
+// 「迁移 ↔ 运行时」逐字锚（internal/db/migrate）读取。生产路径不得调用——列的存在性
+// 只由 0013 与 EnsureUsageLogPartitioned 决定。
+func UsageLogCacheTTLAlters() []string {
+	return append([]string(nil), usageLogCacheTTLDDLs...)
+}
 
 // usageLogIndexDDLs 对齐 ent schema Indexes（同名同列；分区表父表索引为
 // 分区索引，子分区自动继承）。唯一索引含分区键 created_at（分区表硬约束，
@@ -652,8 +683,27 @@ func (r *PartitionRepo) EnsureAllTablePartitions(ctx context.Context, from, to t
 
 // EnsureUsageLogPartitioned usage_logs 分区 bootstrap（既有 API，见
 // ensureTablePartitioned；分区键 created_at）。
+//
+// 🚨 **test/bootstrap-only，不是生产 schema 通道**：与 EnsureErrLogPartitioned 同一
+// 警告——`cmd/server` 里出现本函数名会被 TestCmdServerOwnsNoBootstrapSchema 判红。
+//
+// **bootstrap 必须产出当前形状，不是 0001 的形状**：usageLogColumnDefs 冻结成 0001
+// 的生成器输入，而 0013 之后 usage_logs 的当前形状 = 0001 + 两列 1h 缓存写事实。
+// 建表后逐条补幂等 ALTER（与 0013 逐字同源，见 usageLogCacheTTLDDLs），否则写入面
+// （buildUsageLogCreate 的两个 Set）在自举库上直接 42703——同
+// err_logs.attempt_ordinal 的既有判例。
 func (r *PartitionRepo) EnsureUsageLogPartitioned(ctx context.Context, now time.Time) error {
-	return r.ensureTablePartitioned(ctx, "usage_logs", "created_at", usageLogColumnDefs, usageLogIndexDDLs, now)
+	if err := r.ensureTablePartitioned(ctx, "usage_logs", "created_at", usageLogColumnDefs, usageLogIndexDDLs, now); err != nil {
+		return err
+	}
+	// 已建表（含迁移建好的）走 IF NOT EXISTS 无副作用；并发自举由 tolerate-race
+	// 收敛（与其余 bootstrap 步骤同一语义）。
+	for _, ddl := range usageLogCacheTTLDDLs {
+		if err := r.execDDLTolerateRace(ctx, ddl); err != nil {
+			return fmt.Errorf("add usage_logs cache-ttl column: %w", err)
+		}
+	}
+	return nil
 }
 
 // EnsureErrLogPartitioned err_logs 分区 bootstrap（同路线复用：独立列事实源 +

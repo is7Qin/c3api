@@ -300,6 +300,20 @@ func (_c *UsageLogCreate) SetNillablePriceCacheReadMillis(v *int64) *UsageLogCre
 	return _c
 }
 
+// SetCacheCreation1hTokens sets the "cache_creation_1h_tokens" field.
+func (_c *UsageLogCreate) SetCacheCreation1hTokens(v int64) *UsageLogCreate {
+	_c.mutation.SetCacheCreation1hTokens(v)
+	return _c
+}
+
+// SetNillableCacheCreation1hTokens sets the "cache_creation_1h_tokens" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableCacheCreation1hTokens(v *int64) *UsageLogCreate {
+	if v != nil {
+		_c.SetCacheCreation1hTokens(*v)
+	}
+	return _c
+}
+
 // SetCacheCreationTokens sets the "cache_creation_tokens" field.
 func (_c *UsageLogCreate) SetCacheCreationTokens(v int64) *UsageLogCreate {
 	_c.mutation.SetCacheCreationTokens(v)
@@ -324,6 +338,20 @@ func (_c *UsageLogCreate) SetPriceCacheCreationMillis(v int64) *UsageLogCreate {
 func (_c *UsageLogCreate) SetNillablePriceCacheCreationMillis(v *int64) *UsageLogCreate {
 	if v != nil {
 		_c.SetPriceCacheCreationMillis(*v)
+	}
+	return _c
+}
+
+// SetPriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field.
+func (_c *UsageLogCreate) SetPriceCacheCreation1hMillis(v int64) *UsageLogCreate {
+	_c.mutation.SetPriceCacheCreation1hMillis(v)
+	return _c
+}
+
+// SetNillablePriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillablePriceCacheCreation1hMillis(v *int64) *UsageLogCreate {
+	if v != nil {
+		_c.SetPriceCacheCreation1hMillis(*v)
 	}
 	return _c
 }
@@ -565,6 +593,10 @@ func (_c *UsageLogCreate) defaults() {
 		v := usagelog.DefaultCacheReadTokens
 		_c.mutation.SetCacheReadTokens(v)
 	}
+	if _, ok := _c.mutation.CacheCreation1hTokens(); !ok {
+		v := usagelog.DefaultCacheCreation1hTokens
+		_c.mutation.SetCacheCreation1hTokens(v)
+	}
 	if _, ok := _c.mutation.CacheCreationTokens(); !ok {
 		v := usagelog.DefaultCacheCreationTokens
 		_c.mutation.SetCacheCreationTokens(v)
@@ -640,6 +672,9 @@ func (_c *UsageLogCreate) check() error {
 	}
 	if _, ok := _c.mutation.CacheReadTokens(); !ok {
 		return &ValidationError{Name: "cache_read_tokens", err: errors.New(`ent: missing required field "UsageLog.cache_read_tokens"`)}
+	}
+	if _, ok := _c.mutation.CacheCreation1hTokens(); !ok {
+		return &ValidationError{Name: "cache_creation_1h_tokens", err: errors.New(`ent: missing required field "UsageLog.cache_creation_1h_tokens"`)}
 	}
 	if _, ok := _c.mutation.CacheCreationTokens(); !ok {
 		return &ValidationError{Name: "cache_creation_tokens", err: errors.New(`ent: missing required field "UsageLog.cache_creation_tokens"`)}
@@ -788,6 +823,10 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 		_spec.SetField(usagelog.FieldPriceCacheReadMillis, field.TypeInt64, value)
 		_node.PriceCacheReadMillis = &value
 	}
+	if value, ok := _c.mutation.CacheCreation1hTokens(); ok {
+		_spec.SetField(usagelog.FieldCacheCreation1hTokens, field.TypeInt64, value)
+		_node.CacheCreation1hTokens = value
+	}
 	if value, ok := _c.mutation.CacheCreationTokens(); ok {
 		_spec.SetField(usagelog.FieldCacheCreationTokens, field.TypeInt64, value)
 		_node.CacheCreationTokens = value
@@ -795,6 +834,10 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.PriceCacheCreationMillis(); ok {
 		_spec.SetField(usagelog.FieldPriceCacheCreationMillis, field.TypeInt64, value)
 		_node.PriceCacheCreationMillis = &value
+	}
+	if value, ok := _c.mutation.PriceCacheCreation1hMillis(); ok {
+		_spec.SetField(usagelog.FieldPriceCacheCreation1hMillis, field.TypeInt64, value)
+		_node.PriceCacheCreation1hMillis = &value
 	}
 	if value, ok := _c.mutation.CallCount(); ok {
 		_spec.SetField(usagelog.FieldCallCount, field.TypeInt64, value)
@@ -1304,6 +1347,24 @@ func (u *UsageLogUpsert) ClearPriceCacheReadMillis() *UsageLogUpsert {
 	return u
 }
 
+// SetCacheCreation1hTokens sets the "cache_creation_1h_tokens" field.
+func (u *UsageLogUpsert) SetCacheCreation1hTokens(v int64) *UsageLogUpsert {
+	u.Set(usagelog.FieldCacheCreation1hTokens, v)
+	return u
+}
+
+// UpdateCacheCreation1hTokens sets the "cache_creation_1h_tokens" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateCacheCreation1hTokens() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldCacheCreation1hTokens)
+	return u
+}
+
+// AddCacheCreation1hTokens adds v to the "cache_creation_1h_tokens" field.
+func (u *UsageLogUpsert) AddCacheCreation1hTokens(v int64) *UsageLogUpsert {
+	u.Add(usagelog.FieldCacheCreation1hTokens, v)
+	return u
+}
+
 // SetCacheCreationTokens sets the "cache_creation_tokens" field.
 func (u *UsageLogUpsert) SetCacheCreationTokens(v int64) *UsageLogUpsert {
 	u.Set(usagelog.FieldCacheCreationTokens, v)
@@ -1343,6 +1404,30 @@ func (u *UsageLogUpsert) AddPriceCacheCreationMillis(v int64) *UsageLogUpsert {
 // ClearPriceCacheCreationMillis clears the value of the "price_cache_creation_millis" field.
 func (u *UsageLogUpsert) ClearPriceCacheCreationMillis() *UsageLogUpsert {
 	u.SetNull(usagelog.FieldPriceCacheCreationMillis)
+	return u
+}
+
+// SetPriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field.
+func (u *UsageLogUpsert) SetPriceCacheCreation1hMillis(v int64) *UsageLogUpsert {
+	u.Set(usagelog.FieldPriceCacheCreation1hMillis, v)
+	return u
+}
+
+// UpdatePriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdatePriceCacheCreation1hMillis() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldPriceCacheCreation1hMillis)
+	return u
+}
+
+// AddPriceCacheCreation1hMillis adds v to the "price_cache_creation_1h_millis" field.
+func (u *UsageLogUpsert) AddPriceCacheCreation1hMillis(v int64) *UsageLogUpsert {
+	u.Add(usagelog.FieldPriceCacheCreation1hMillis, v)
+	return u
+}
+
+// ClearPriceCacheCreation1hMillis clears the value of the "price_cache_creation_1h_millis" field.
+func (u *UsageLogUpsert) ClearPriceCacheCreation1hMillis() *UsageLogUpsert {
+	u.SetNull(usagelog.FieldPriceCacheCreation1hMillis)
 	return u
 }
 
@@ -2068,6 +2153,27 @@ func (u *UsageLogUpsertOne) ClearPriceCacheReadMillis() *UsageLogUpsertOne {
 	})
 }
 
+// SetCacheCreation1hTokens sets the "cache_creation_1h_tokens" field.
+func (u *UsageLogUpsertOne) SetCacheCreation1hTokens(v int64) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetCacheCreation1hTokens(v)
+	})
+}
+
+// AddCacheCreation1hTokens adds v to the "cache_creation_1h_tokens" field.
+func (u *UsageLogUpsertOne) AddCacheCreation1hTokens(v int64) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddCacheCreation1hTokens(v)
+	})
+}
+
+// UpdateCacheCreation1hTokens sets the "cache_creation_1h_tokens" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateCacheCreation1hTokens() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateCacheCreation1hTokens()
+	})
+}
+
 // SetCacheCreationTokens sets the "cache_creation_tokens" field.
 func (u *UsageLogUpsertOne) SetCacheCreationTokens(v int64) *UsageLogUpsertOne {
 	return u.Update(func(s *UsageLogUpsert) {
@@ -2114,6 +2220,34 @@ func (u *UsageLogUpsertOne) UpdatePriceCacheCreationMillis() *UsageLogUpsertOne 
 func (u *UsageLogUpsertOne) ClearPriceCacheCreationMillis() *UsageLogUpsertOne {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.ClearPriceCacheCreationMillis()
+	})
+}
+
+// SetPriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field.
+func (u *UsageLogUpsertOne) SetPriceCacheCreation1hMillis(v int64) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetPriceCacheCreation1hMillis(v)
+	})
+}
+
+// AddPriceCacheCreation1hMillis adds v to the "price_cache_creation_1h_millis" field.
+func (u *UsageLogUpsertOne) AddPriceCacheCreation1hMillis(v int64) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddPriceCacheCreation1hMillis(v)
+	})
+}
+
+// UpdatePriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdatePriceCacheCreation1hMillis() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdatePriceCacheCreation1hMillis()
+	})
+}
+
+// ClearPriceCacheCreation1hMillis clears the value of the "price_cache_creation_1h_millis" field.
+func (u *UsageLogUpsertOne) ClearPriceCacheCreation1hMillis() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearPriceCacheCreation1hMillis()
 	})
 }
 
@@ -3038,6 +3172,27 @@ func (u *UsageLogUpsertBulk) ClearPriceCacheReadMillis() *UsageLogUpsertBulk {
 	})
 }
 
+// SetCacheCreation1hTokens sets the "cache_creation_1h_tokens" field.
+func (u *UsageLogUpsertBulk) SetCacheCreation1hTokens(v int64) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetCacheCreation1hTokens(v)
+	})
+}
+
+// AddCacheCreation1hTokens adds v to the "cache_creation_1h_tokens" field.
+func (u *UsageLogUpsertBulk) AddCacheCreation1hTokens(v int64) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddCacheCreation1hTokens(v)
+	})
+}
+
+// UpdateCacheCreation1hTokens sets the "cache_creation_1h_tokens" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateCacheCreation1hTokens() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateCacheCreation1hTokens()
+	})
+}
+
 // SetCacheCreationTokens sets the "cache_creation_tokens" field.
 func (u *UsageLogUpsertBulk) SetCacheCreationTokens(v int64) *UsageLogUpsertBulk {
 	return u.Update(func(s *UsageLogUpsert) {
@@ -3084,6 +3239,34 @@ func (u *UsageLogUpsertBulk) UpdatePriceCacheCreationMillis() *UsageLogUpsertBul
 func (u *UsageLogUpsertBulk) ClearPriceCacheCreationMillis() *UsageLogUpsertBulk {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.ClearPriceCacheCreationMillis()
+	})
+}
+
+// SetPriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field.
+func (u *UsageLogUpsertBulk) SetPriceCacheCreation1hMillis(v int64) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetPriceCacheCreation1hMillis(v)
+	})
+}
+
+// AddPriceCacheCreation1hMillis adds v to the "price_cache_creation_1h_millis" field.
+func (u *UsageLogUpsertBulk) AddPriceCacheCreation1hMillis(v int64) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddPriceCacheCreation1hMillis(v)
+	})
+}
+
+// UpdatePriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdatePriceCacheCreation1hMillis() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdatePriceCacheCreation1hMillis()
+	})
+}
+
+// ClearPriceCacheCreation1hMillis clears the value of the "price_cache_creation_1h_millis" field.
+func (u *UsageLogUpsertBulk) ClearPriceCacheCreation1hMillis() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearPriceCacheCreation1hMillis()
 	})
 }
 
