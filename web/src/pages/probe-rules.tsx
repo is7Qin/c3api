@@ -27,11 +27,9 @@ import { cn } from '@/lib/utils'
 import type { components } from '@/lib/api/schema'
 import {
   CONDITION_STATUS_LABEL_KEY,
-  PROBE_LABEL_DEGRADED,
   PROBE_LABEL_FACT_HINT_KEY,
   PROBE_LABEL_FACT_LABEL_KEY,
   PROBE_LABEL_FACTS,
-  PROBE_LABEL_QUALITY,
   PROBE_RULE_FORMATS,
   PROBE_RULE_KINDS,
   RELATIVE_AGE_LABEL_KEY,
@@ -41,7 +39,6 @@ import {
   cellTone,
   cellToneClass,
   conditionStatusClass,
-  countLabel,
   expectRegexAllowed,
   groupStatesByAccount,
   labelEntries,
@@ -105,11 +102,12 @@ const KIND_LABEL_KEY = {
 // 它不落库、不推进状态机。
 //
 // 三条口径全部在 lib/probe-rule-grid.ts（纯函数 + 测试）：格子的颜色（只看事实
-// assertion_status/preview_truncated 与**种子 label** `probe.quality=degraded`，不自己
-// 比较阈值）、选择器三维的写面形状（空维度省略键、去重升序）、以及 kind 对
-// labels / latency_budget_ms / expect_regex 的联动。组件里只做布局——那是唯一无法被
-// node --test 钉住的部分，源码形状由 probe-rule-grid.test.ts /
-// probe-rule-targets.test.ts 兜住。
+// assertion_status/preview_truncated，不自己比较阈值）、选择器三维的写面形状（空维度
+// 省略键、去重升序）、以及 kind 对 labels / latency_budget_ms / expect_regex 的联动。
+// 组件里只做布局——那是唯一无法被 node --test 钉住的部分，源码形状由
+// probe-rule-grid.test.ts / probe-rule-targets.test.ts 兜住。
+//
+// label 是**旁注**：命中与未命中渲染成同一个 `key=value` chip，差别只在边框是否高亮。
 
 interface RuleForm {
   name: string
@@ -151,8 +149,8 @@ function emptyForm(): RuleForm {
     format: DEFAULT_FORMAT,
     kind: DEFAULT_KIND,
     latencyBudgetMs: '',
-    // 新建 answer 规则时预填**种子 label**（`probe.quality=degraded` + 连续答错 3 次）：
-    // 服务端不种子（spec §4.4），用户不必知道 label 的存在。其它 kind 初值 `{}`。
+    // 新建 answer 规则时预填一条**示例标签**（键/值 + 连续答错 3 次判据都填好）：
+    // 服务端不种子（spec §4.4），用户不必先想 key/value 该怎么写。其它 kind 初值 `{}`。
     labels: seedLabelRows(DEFAULT_KIND),
     targetGroups: [],
     targetTemplates: [],
@@ -202,8 +200,8 @@ function withSelected(form: RuleForm, dim: TargetDimension, ids: number[]): Rule
 //   - expect_regex：只有 answer 形态有意义；其余形态后端 400 ⇒ 直接发空串；
 //   - latency_budget_ms：latency 形态必填 ≥1，其余形态恒 0（DB CHECK 是双向等价）；
 //   - labels：规则声明的 label 数据（`key → {value, when}`）。**没有**规则级阈值列
-//     了——上一单的 `degraded_threshold` 已随 0013 物理删除，它的语义就是种子 label
-//     的 `when.min_consecutive_answer_failures`。序列化只做形状投影（同一个 key 的多行
+//     了——早期的那一列已随 0013 物理删除，它的语义就是一条 label 的
+//     `when.min_consecutive_answer_failures`。序列化只做形状投影（同一个 key 的多行
 //     合并成一条 spec），缺省 = `{}`（合法状态，服务端不种子）。
 function toBody(form: RuleForm): ProbeRuleInput {
   const interval = Number.parseInt(form.intervalS, 10)
@@ -428,9 +426,6 @@ export default function ProbeRules() {
   const rules = rulesQuery.data?.items ?? []
   const states = statesQuery.data?.items ?? []
   const gridRows = useMemo(() => groupStatesByAccount(states), [states])
-  // 摘要计数走通用函数（`countLabel`），页面只点名**种子 label**：产品口径不变
-  // （「降智账号格」），但实现不认识 degraded 这个字面量以外的东西。
-  const degradedCount = countLabel(states, PROBE_LABEL_QUALITY, PROBE_LABEL_DEGRADED)
   // 截断占比是**规则健康度**指标（不是账号健康度）：持续偏高说明 prompt 让模型
   // 输出过长，应改 prompt 而不是怀疑账号（spec §6）。
   const truncatedShare = truncationShare(states)
@@ -599,8 +594,8 @@ export default function ProbeRules() {
   }
 
   // 规则声明的 label（**数据**，不是前端认识的词表）：原样 `key=value` 渲染，开集——
-  // 后端将来新增的 label 不得在 UI 上静默消失。警示色只给**种子 label**
-  // （`probe.quality=degraded`，判据与 `cellTone` 同源，走 `labelEntries`）。
+  // 服务端将来新增的 label 不得在 UI 上静默消失。声明态用默认边框（这些是规则**写的**
+  // 配置，不是「命中」），命中态才高亮（见状态格）。
   //
   // `labels_corrupt` 与 `targets_corrupt` 是**两个独立位**（成因与处置都不同），所以
   // 各判各的：库内 labels 无法解析时服务端返回 `{}` + 该位，行为面 400 ⇒ 这里显示
@@ -620,7 +615,7 @@ export default function ProbeRules() {
         {entries.map((entry) => (
           <Badge
             key={entry.key}
-            variant={entry.degraded ? 'destructive' : 'outline'}
+            variant="outline"
             className="font-mono text-[10px]"
             title={t('probeRules.labels.ruleLabelHint')}
           >
@@ -669,8 +664,12 @@ export default function ProbeRules() {
   }
 
   // 测试回执的判定旁注：**只读事实** + 服务端派生的 `labels`（`ProbeRuleVerdict`
-  // 里已经没有 outcome/reason，也没有 `degraded` 布尔）。这里不做任何结论推导——
-  // 尤其不比较 consecutive_answer_failures（阈值随规则声明，复制它就是第二真值源）。
+  // 里已经没有 outcome/reason）。这里不做任何结论推导——尤其不比较
+  // consecutive_answer_failures（阈值随规则声明，复制它就是第二真值源）。
+  //
+  // 例外：verdict 区保持**纯文本** `key=value`（D1 显式裁决）。这是紧凑的事实行，
+  // 一列 label 一个 chip 会把「测试结果」挤成两行；这行也不承担命中/未命中的区分
+  // ——`labels` 非空即命中，空列表另有 `emptyLabels` 文案。
   const renderVerdictFacts = (result: ProbeRuleRunResult) => {
     const v = result.verdict
     const status = (s: ProbeConditionStatus | undefined) => t(CONDITION_STATUS_LABEL_KEY[s ?? 'unknown'])
@@ -740,20 +739,13 @@ export default function ProbeRules() {
     <div className="space-y-6">
       {heading}
 
-      {/* 摘要：降智格数是运维唯一需要一眼看到的数字；截断占比是规则配置健康度。 */}
-      <div className="grid gap-3 sm:grid-cols-3">
+      {/* 摘要：规则数 + 输出被截断占比（后者是规则配置健康度）。刻意**没有**「命中某条
+          label 的格数」这类卡片：label 是一等数据，不独占统计位。 */}
+      <div className="grid gap-3 sm:grid-cols-2">
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>{t('probeRules.summary.rules')}</CardDescription>
             <CardTitle className="text-2xl">{rules.length}</CardTitle>
-          </CardHeader>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>{t('probeRules.summary.degraded')}</CardDescription>
-            <CardTitle className={cn('text-2xl', degradedCount > 0 && 'text-rose-600 dark:text-rose-400')}>
-              {degradedCount}
-            </CardTitle>
           </CardHeader>
         </Card>
         <Card>
@@ -796,8 +788,9 @@ export default function ProbeRules() {
                         <Badge variant="outline" className="font-mono text-[10px]">{rule.format}</Badge>
                         <Badge variant="outline" className="text-[10px]">{t(KIND_LABEL_KEY[rule.kind])}</Badge>
                       </div>
-                      {/* 规则声明的 label（数据面）：开集渲染 + 种子 label 警示色；
-                          `labels_corrupt` 走黄字提示（与 targets_corrupt 各自独立）。 */}
+                      {/* 规则声明的 label（数据面）：开集渲染，统一 `key=value` 与默认
+                          边框；`labels_corrupt` 走黄字提示（与 targets_corrupt 各自
+                          独立）。 */}
                       {renderLabels(rule)}
                     </TableCell>
                     <TableCell className="font-mono text-xs">{rule.model}</TableCell>
@@ -890,11 +883,10 @@ export default function ProbeRules() {
                             </TableCell>
                           )
                         }
-                        // tone 只看**事实**（assertion_status + preview_truncated）与
-                        // 服务端派生的 **labels**：0011 之后状态格里没有 outcome/reason，
-                        // 0013 之后也没有 `degraded` 布尔——判据就是种子 label
-                        // （`probe.quality=degraded`）。前端不在这里复算判据
-                        // （不比较 consecutive_answer_failures）。
+                        // tone 只看**事实**（assertion_status + preview_truncated）：
+                        // 状态格里没有 outcome/reason，也没有任何 label 判据——一条命中
+                        // label 的格子仍然按事实取色（本轮没测出来就是琥珀）。前端不在
+                        // 这里复算判据（不比较 consecutive_answer_failures）。
                         const tone = cellTone(cell)
                         const cellLabels = labelEntries(cell.labels)
                         return (
@@ -911,15 +903,15 @@ export default function ProbeRules() {
                               >
                                 {t(CELL_TONE_KEY[tone])}
                               </span>
-                              {/* 派生 label 徽标（**开集**：词表由规则声明决定，前端原样渲染）。
-                                  警示色只给种子 label；`cellTone` 的第二分支与这里同源
-                                  同判据（`labelEntries(...).degraded`），不存在影子字段。 */}
+                              {/* 派生 label 徽标（**开集**：词表由规则声明决定，前端原样
+                                  渲染）。全部走同一个 `key=value` chip；命中只体现在高亮
+                                  边框上——命中与未命中的颜色相同（D1）。 */}
                               {cellLabels.map((entry) => (
                                 <Badge
                                   key={entry.key}
-                                  variant={entry.degraded ? 'destructive' : 'outline'}
-                                  className="font-mono text-[10px]"
-                                  title={entry.degraded ? t('probeConditions.degradedHint') : `${entry.key}=${entry.value}`}
+                                  variant="outline"
+                                  className="border-foreground/40 font-mono text-[10px]"
+                                  title={`${entry.key}=${entry.value}`}
                                 >
                                   {entry.key}={entry.value}
                                 </Badge>
