@@ -154,6 +154,11 @@ func PriceCacheReadMillis(v int64) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldPriceCacheReadMillis, v))
 }
 
+// CacheCreation1hTokens applies equality check predicate on the "cache_creation_1h_tokens" field. It's identical to CacheCreation1hTokensEQ.
+func CacheCreation1hTokens(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldCacheCreation1hTokens, v))
+}
+
 // CacheCreationTokens applies equality check predicate on the "cache_creation_tokens" field. It's identical to CacheCreationTokensEQ.
 func CacheCreationTokens(v int64) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldCacheCreationTokens, v))
@@ -162,6 +167,11 @@ func CacheCreationTokens(v int64) predicate.UsageLog {
 // PriceCacheCreationMillis applies equality check predicate on the "price_cache_creation_millis" field. It's identical to PriceCacheCreationMillisEQ.
 func PriceCacheCreationMillis(v int64) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldPriceCacheCreationMillis, v))
+}
+
+// PriceCacheCreation1hMillis applies equality check predicate on the "price_cache_creation_1h_millis" field. It's identical to PriceCacheCreation1hMillisEQ.
+func PriceCacheCreation1hMillis(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldPriceCacheCreation1hMillis, v))
 }
 
 // CallCount applies equality check predicate on the "call_count" field. It's identical to CallCountEQ.
@@ -1314,6 +1324,46 @@ func PriceCacheReadMillisNotNil() predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldNotNull(FieldPriceCacheReadMillis))
 }
 
+// CacheCreation1hTokensEQ applies the EQ predicate on the "cache_creation_1h_tokens" field.
+func CacheCreation1hTokensEQ(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldCacheCreation1hTokens, v))
+}
+
+// CacheCreation1hTokensNEQ applies the NEQ predicate on the "cache_creation_1h_tokens" field.
+func CacheCreation1hTokensNEQ(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldCacheCreation1hTokens, v))
+}
+
+// CacheCreation1hTokensIn applies the In predicate on the "cache_creation_1h_tokens" field.
+func CacheCreation1hTokensIn(vs ...int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldCacheCreation1hTokens, vs...))
+}
+
+// CacheCreation1hTokensNotIn applies the NotIn predicate on the "cache_creation_1h_tokens" field.
+func CacheCreation1hTokensNotIn(vs ...int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldCacheCreation1hTokens, vs...))
+}
+
+// CacheCreation1hTokensGT applies the GT predicate on the "cache_creation_1h_tokens" field.
+func CacheCreation1hTokensGT(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldCacheCreation1hTokens, v))
+}
+
+// CacheCreation1hTokensGTE applies the GTE predicate on the "cache_creation_1h_tokens" field.
+func CacheCreation1hTokensGTE(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldCacheCreation1hTokens, v))
+}
+
+// CacheCreation1hTokensLT applies the LT predicate on the "cache_creation_1h_tokens" field.
+func CacheCreation1hTokensLT(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldCacheCreation1hTokens, v))
+}
+
+// CacheCreation1hTokensLTE applies the LTE predicate on the "cache_creation_1h_tokens" field.
+func CacheCreation1hTokensLTE(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldCacheCreation1hTokens, v))
+}
+
 // CacheCreationTokensEQ applies the EQ predicate on the "cache_creation_tokens" field.
 func CacheCreationTokensEQ(v int64) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldCacheCreationTokens, v))
@@ -1402,6 +1452,56 @@ func PriceCacheCreationMillisIsNil() predicate.UsageLog {
 // PriceCacheCreationMillisNotNil applies the NotNil predicate on the "price_cache_creation_millis" field.
 func PriceCacheCreationMillisNotNil() predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldNotNull(FieldPriceCacheCreationMillis))
+}
+
+// PriceCacheCreation1hMillisEQ applies the EQ predicate on the "price_cache_creation_1h_millis" field.
+func PriceCacheCreation1hMillisEQ(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldPriceCacheCreation1hMillis, v))
+}
+
+// PriceCacheCreation1hMillisNEQ applies the NEQ predicate on the "price_cache_creation_1h_millis" field.
+func PriceCacheCreation1hMillisNEQ(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldPriceCacheCreation1hMillis, v))
+}
+
+// PriceCacheCreation1hMillisIn applies the In predicate on the "price_cache_creation_1h_millis" field.
+func PriceCacheCreation1hMillisIn(vs ...int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldPriceCacheCreation1hMillis, vs...))
+}
+
+// PriceCacheCreation1hMillisNotIn applies the NotIn predicate on the "price_cache_creation_1h_millis" field.
+func PriceCacheCreation1hMillisNotIn(vs ...int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldPriceCacheCreation1hMillis, vs...))
+}
+
+// PriceCacheCreation1hMillisGT applies the GT predicate on the "price_cache_creation_1h_millis" field.
+func PriceCacheCreation1hMillisGT(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldPriceCacheCreation1hMillis, v))
+}
+
+// PriceCacheCreation1hMillisGTE applies the GTE predicate on the "price_cache_creation_1h_millis" field.
+func PriceCacheCreation1hMillisGTE(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldPriceCacheCreation1hMillis, v))
+}
+
+// PriceCacheCreation1hMillisLT applies the LT predicate on the "price_cache_creation_1h_millis" field.
+func PriceCacheCreation1hMillisLT(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldPriceCacheCreation1hMillis, v))
+}
+
+// PriceCacheCreation1hMillisLTE applies the LTE predicate on the "price_cache_creation_1h_millis" field.
+func PriceCacheCreation1hMillisLTE(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldPriceCacheCreation1hMillis, v))
+}
+
+// PriceCacheCreation1hMillisIsNil applies the IsNil predicate on the "price_cache_creation_1h_millis" field.
+func PriceCacheCreation1hMillisIsNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIsNull(FieldPriceCacheCreation1hMillis))
+}
+
+// PriceCacheCreation1hMillisNotNil applies the NotNil predicate on the "price_cache_creation_1h_millis" field.
+func PriceCacheCreation1hMillisNotNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotNull(FieldPriceCacheCreation1hMillis))
 }
 
 // CallCountEQ applies the EQ predicate on the "call_count" field.

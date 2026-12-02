@@ -605,33 +605,37 @@ func TestLogsAndStats(t *testing.T) {
 	tr := newRepos(t)
 
 	// InsertBatch -> 批量 INSERT ... RETURNING id（sqlgraph 批量创建列按名字母序：
-	// above_hit, account_id, cache_creation_tokens, cache_read_tokens, call_count,
-	// cost, ..., format, group_id, input_tokens, ..., output_tokens, overdraft,
-	// price_cache_creation_millis, price_cache_read_millis, price_input_millis,
-	// price_output_millis, raw_cost, request_id, ..., total_tokens, ttft_ms；
-	// billing_tier 未设置不落列保持 NULL；price_per_call_millis nil → 该行省略
-	// 不落列（call_count 恒设 0 落列）。统一计费模型（spec 2026-08-13）：原图片
+	// above_hit, account_id, cache_creation_1h_tokens, cache_creation_tokens,
+	// cache_read_tokens, call_count, cost, ..., format, group_id, input_tokens, ...,
+	// output_tokens, overdraft, price_cache_creation_millis, price_cache_read_millis,
+	// price_input_millis, price_output_millis, raw_cost, request_id, ..., total_tokens,
+	// ttft_ms；billing_tier 未设置不落列保持 NULL；price_per_call_millis nil → 该行
+	// 省略不落列（call_count 恒设 0 落列）。统一计费模型（spec 2026-08-13）：原图片
 	// 6 列已删——image token 并入 input/output_tokens，per-image 价迁移为
 	// price_per_call_millis）。raw_cost（spec 2026-08-18）：SetRawCost 恒落
 	// （字母序在 price_output_millis 与 request_id 之间）。
+	// cache_creation_1h_tokens（spec 2026-12-01-cache-ttl-billing）：ent 列带
+	// Default(0) ⇒ **恒落列**（同 cache_creation_tokens），字母序在
+	// cache_creation_tokens **之前**（"1h" 的 '1' < 't'）——写点未 Set 时 ent 用
+	// 列默认 0 装配。price_cache_creation_1h_millis 是可空列，未设置不落列。
 	// status_code 已从 usage_logs 移除（分表设计瘦身，错误审计列归 err_logs）
 	// ——InsertBatch 不再携带该列）
-	// 参数面钉死（49 参 = r1 段 27 + r2 段 22）：ent CreateBulk 按字段名字母序
+	// 参数面钉死（51 参 = r1 段 28 + r2 段 23）：ent CreateBulk 按字段名字母序
 	// 装配各元组占位符；billed（ledger-cursor）字母序落在 account_id 之后、
-	// cache_creation_tokens 之前——注意与 COPY/DDL 列序（overdraft 之后）不同，
+	// cache_creation_1h_tokens 之前——注意与 COPY/DDL 列序（overdraft 之后）不同，
 	// 两套列序勿混。两行可选字段集合不同（r1 富：ttft/价格四族/raw_cost；
 	// r2 疏：仅 raw_cost=0 恒落），逐段核对；billing_tier/mapped_model/
 	// price_per_call_millis/supplier_user_id 未设置不落列。供应商收益两列
 	// （supplier_credited/supplier_earn_millis）恒落（字母序在 request_id 与
 	// template_id 之间；spec 2026-10-09）。
 	tr.pool.ExpectQuery(q(`INSERT INTO "usage_logs"`)).
-		WithArgs(false, int64(2), false, int64(2), int64(4), int64(0), int64(0), pgxmock.AnyArg(), "none",
+		WithArgs(false, int64(2), false, int64(0), int64(2), int64(4), int64(0), int64(0), pgxmock.AnyArg(), "none",
 			usagelog.Format("openai-chat"), int64(1), int64(0),
 			int64(10), "m", int64(0), false,
 			int64(5678), int64(1234), int64(1e7), int64(2e7), int64(7700), "r1",
 			false, int64(0), // supplier_credited, supplier_earn_millis
 			int64(3), int64(100), int64(88),
-			false, int64(2), false, int64(3), int64(5), int64(0), int64(0), pgxmock.AnyArg(), "5xx",
+			false, int64(2), false, int64(0), int64(3), int64(5), int64(0), int64(0), pgxmock.AnyArg(), "5xx",
 			usagelog.Format("openai-chat"), int64(1), int64(0),
 			int64(20), "m", int64(0), false,
 			int64(0), "r2",

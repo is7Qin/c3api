@@ -9,6 +9,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/ent/account"
 	"github.com/is7qin/c3api/internal/ent/group"
+	"github.com/is7qin/c3api/internal/ent/priceentry"
 	"github.com/is7qin/c3api/internal/ent/templateext"
 )
 
@@ -23,7 +24,7 @@ type PostBaselineColumn struct {
 
 // PostBaselineColumns 是 baseline 生成器的**显式**删列清单（spec §4.2 的唯一清单，
 // 当前：template_exts.request_patch、accounts.failure_epoch、
-// groups.service_tier_force）。规则：
+// groups.service_tier_force、price_entries.cache_write_1h_per_m）。规则：
 //
 //   - 0001_baseline 一旦发布即不可变（checksum 漂移 ⇒ 启动门 ModeReadonly）。ent schema
 //     继续加列时，不能让 gen 重写 0001；把「baseline 之后的列」显式登记在这里，
@@ -46,6 +47,12 @@ func PostBaselineColumns() []PostBaselineColumn {
 		// groups.service_tier_force：物理列由
 		// 0006_group_service_tier_force ADD COLUMN 建立。
 		{Table: group.Table, Column: "service_tier_force"},
+		// price_entries.cache_write_1h_per_m：Anthropic 缓存写入 1h 价
+		// （spec 2026-12-01-cache-ttl-billing §R2.3）。物理列由
+		// 0012_price_cache_ttl ADD COLUMN 建立。**只此一项**——usage_logs 是
+		// 分区父表，它的 1h 两列走 0013 + bootstrap-only ALTER，不进本清单
+		// （0003/err_logs 先例：列事实源是冻结的 usageLogColumnDefs）。
+		{Table: priceentry.Table, Column: "cache_write_1h_per_m"},
 	}
 }
 

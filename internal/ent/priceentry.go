@@ -31,6 +31,8 @@ type PriceEntry struct {
 	CacheReadPerM *int64 `json:"cache_read_per_m,omitempty"`
 	// CacheWritePerM holds the value of the "cache_write_per_m" field.
 	CacheWritePerM *int64 `json:"cache_write_per_m,omitempty"`
+	// CacheWrite1hPerM holds the value of the "cache_write_1h_per_m" field.
+	CacheWrite1hPerM *int64 `json:"cache_write_1h_per_m,omitempty"`
 	// PricePerCall holds the value of the "price_per_call" field.
 	PricePerCall *int64 `json:"price_per_call,omitempty"`
 	// ImgInTokPerM holds the value of the "img_in_tok_per_m" field.
@@ -67,7 +69,7 @@ func (*PriceEntry) scanValues(columns []string) ([]any, error) {
 			values[i] = new([]byte)
 		case priceentry.FieldSupportsPromptCaching:
 			values[i] = new(sql.NullBool)
-		case priceentry.FieldID, priceentry.FieldInputPerM, priceentry.FieldOutputPerM, priceentry.FieldCacheReadPerM, priceentry.FieldCacheWritePerM, priceentry.FieldPricePerCall, priceentry.FieldImgInTokPerM, priceentry.FieldImgOutTokPerM, priceentry.FieldPricePerImage, priceentry.FieldMaxInputTokens, priceentry.FieldMaxOutputTokens:
+		case priceentry.FieldID, priceentry.FieldInputPerM, priceentry.FieldOutputPerM, priceentry.FieldCacheReadPerM, priceentry.FieldCacheWritePerM, priceentry.FieldCacheWrite1hPerM, priceentry.FieldPricePerCall, priceentry.FieldImgInTokPerM, priceentry.FieldImgOutTokPerM, priceentry.FieldPricePerImage, priceentry.FieldMaxInputTokens, priceentry.FieldMaxOutputTokens:
 			values[i] = new(sql.NullInt64)
 		case priceentry.FieldModel, priceentry.FieldMode, priceentry.FieldProvider, priceentry.FieldSource:
 			values[i] = new(sql.NullString)
@@ -133,6 +135,13 @@ func (_m *PriceEntry) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.CacheWritePerM = new(int64)
 				*_m.CacheWritePerM = value.Int64
+			}
+		case priceentry.FieldCacheWrite1hPerM:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field cache_write_1h_per_m", values[i])
+			} else if value.Valid {
+				_m.CacheWrite1hPerM = new(int64)
+				*_m.CacheWrite1hPerM = value.Int64
 			}
 		case priceentry.FieldPricePerCall:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
@@ -275,6 +284,11 @@ func (_m *PriceEntry) String() string {
 	builder.WriteString(", ")
 	if v := _m.CacheWritePerM; v != nil {
 		builder.WriteString("cache_write_per_m=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.CacheWrite1hPerM; v != nil {
+		builder.WriteString("cache_write_1h_per_m=")
 		builder.WriteString(fmt.Sprintf("%v", *v))
 	}
 	builder.WriteString(", ")

@@ -13,11 +13,16 @@ package migrate
 // 那个唯一的守卫，所以比较必须是逐字的（改一个列名的一个字符就必须红）。
 
 import (
+	"fmt"
+	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/ent/usagelog"
 	"github.com/is7qin/c3api/internal/repository"
 )
 
@@ -182,4 +187,202 @@ func TestAttemptLogDownSQLDropsWhatUpCreates(t *testing.T) {
 	require.Less(t, strings.Index(joined, "DROP SEQUENCE IF EXISTS attempt_logs_id_seq"),
 		strings.Index(joined, "ALTER TABLE err_logs DROP COLUMN IF EXISTS attempt_ordinal"),
 		"列最后拆（err_logs 是 0001 的对象，必须最后动）")
+}
+
+// —— 0012/0013（cache-TTL 分价的 schema 面；spec 2026-12-01-cache-ttl-billing R5.4）——
+
+// cacheTTLMigrationVersions 两条迁移的版本号（错误信息里点名，便于定位）。
+const (
+	priceCacheTTLMigrationVersion    int64 = 12
+	usageLogCacheTTLMigrationVersion int64 = 13
+)
+
+// migrationBody 取内嵌迁移的 up/down 正文（缺失即失败：文件被删/改名）。
+func migrationBody(t *testing.T, version int64, up bool) string {
+	t.Helper()
+	migrations, err := loadMigrations(migrationFS)
+	require.NoError(t, err)
+	for _, m := range migrations {
+		if m.Version != version {
+			continue
+		}
+		if up {
+			require.NotEmpty(t, m.UpSQL, "%04d 的 up 文件不得为空", version)
+			return m.UpSQL
+		}
+		require.NotEmpty(t, m.DownSQL, "%04d 的 down 文件不得为空/缺失（down 是回滚的唯一依据）", version)
+		return m.DownSQL
+	}
+	require.FailNow(t, fmt.Sprintf("%04d 的迁移不在内嵌迁移集里（文件被删/改名）", version))
+	return ""
+}
+
+// requireRollbackMarker 钉住 down 文件**第一条 SQL 之前**的头部含真实
+// `-- ROLLBACK DROPS:` 行：runner.rollbackSummary 只从 down 文本抽这一行给
+// `-migrate down` 打印「刚刚丢了什么」；缺 marker 时输出只剩裸版本号，运维看不到代价
+// （见 runner.go 的 rollbackSummary）。
+func requireRollbackMarker(t *testing.T, down string, mentions ...string) {
+	t.Helper()
+	header := down
+	if idx := strings.Index(down, "SET search_path"); idx >= 0 {
+		header = down[:idx]
+	}
+	markerAt := -1
+	for i, line := range strings.Split(header, "\n") {
+		if strings.Contains(line, "-- ROLLBACK DROPS:") {
+			markerAt = i
+			break
+		}
+	}
+	require.GreaterOrEqual(t, markerAt, 0, "down 文件头必须含真实的 `-- ROLLBACK DROPS:` marker")
+	require.Less(t, markerAt, 3, "marker 必须在文件头第一段（同 0004/0010 的既有时序）")
+	for _, mention := range mentions {
+		require.Contains(t, header, mention, "marker 必须点名会丢的对象")
+	}
+}
+
+// Test0012UpDownSQLPinned 钉住 0012（price_entries.cache_write_1h_per_m）的形状：
+// 表/列/类型/可空性逐字（扩展语义：只加可空 bigint，NULL = 未发布 1h 价）与 down
+// 语句集合（只拆 up 建的那一列）。
+func Test0012UpDownSQLPinned(t *testing.T) {
+	up := migrationBody(t, priceCacheTTLMigrationVersion, true)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"ALTER TABLE public.price_entries ADD COLUMN cache_write_1h_per_m bigint NULL;",
+	}, sqlStatements(t, up),
+		"0012 只给 baseline 表 price_entries 加一列可空 bigint（类型/可空性/默认值都在语句里）")
+	for _, stmt := range sqlStatements(t, up) {
+		if strings.HasPrefix(stmt, "SET ") {
+			continue
+		}
+		require.Contains(t, stmt, "ALTER TABLE public.price_entries ",
+			"0012 只允许动 price_entries（别的表属于别的迁移）")
+	}
+
+	down := migrationBody(t, priceCacheTTLMigrationVersion, false)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"ALTER TABLE public.price_entries DROP COLUMN IF EXISTS cache_write_1h_per_m;",
+	}, sqlStatements(t, down), "down 只拆 up 建的那一列（IF EXISTS 幂等）")
+	requireRollbackMarker(t, down, "price_entries", "1h")
+}
+
+// Test0013UpDownSQLPinned 钉住 0013（usage_logs 两列 1h 缓存写事实）的形状：
+// token 列 `bigint NOT NULL DEFAULT 0`（历史行/无 1h 用量 = 0）、价快照列可空 bigint
+// （NULL = 无 1h 用量或未发布 1h 价），以及 down 的两条 DROP（逆序、IF EXISTS）。
+func Test0013UpDownSQLPinned(t *testing.T) {
+	up := migrationBody(t, usageLogCacheTTLMigrationVersion, true)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"ALTER TABLE public.usage_logs ADD COLUMN cache_creation_1h_tokens bigint NOT NULL DEFAULT 0;",
+		"ALTER TABLE public.usage_logs ADD COLUMN price_cache_creation_1h_millis bigint NULL;",
+	}, sqlStatements(t, up),
+		"0013 的两列：token 列 NOT NULL DEFAULT 0、价快照列可空 bigint；顺序即 up 顺序")
+	for _, stmt := range sqlStatements(t, up) {
+		if strings.HasPrefix(stmt, "SET ") {
+			continue
+		}
+		require.Contains(t, stmt, "ALTER TABLE public.usage_logs ",
+			"0013 只允许动 usage_logs（分区父表，ALTER 自动传播到全部分区）")
+	}
+
+	down := migrationBody(t, usageLogCacheTTLMigrationVersion, false)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"ALTER TABLE public.usage_logs DROP COLUMN IF EXISTS price_cache_creation_1h_millis;",
+		"ALTER TABLE public.usage_logs DROP COLUMN IF EXISTS cache_creation_1h_tokens;",
+	}, sqlStatements(t, down),
+		"down 按 up 的逆序拆两列（IF EXISTS 幂等）；父表 DROP COLUMN 自动传播到全部分区")
+	requireRollbackMarker(t, down, "usage_logs", "1h")
+}
+
+// TestUsageLogCacheTTLAlterMatchesMigration 自举路径（EnsureUsageLogPartitioned）补的
+// 两条 ALTER 必须与 0013 的迁移语句同源——否则「跑过迁移的库」与「从零自举的库」在
+// usage_logs 上会有两种形状，而写入面（buildUsageLogCreate）只认后者（同 0003/err_logs
+// 的既有判例）。
+//
+// 允许且仅允许两处约定差异：迁移侧全量限定 `public.`（防 search_path 被改）、自举侧
+// `IF NOT EXISTS` 幂等修饰（bootstrap 会被重复调用）。
+func TestUsageLogCacheTTLAlterMatchesMigration(t *testing.T) {
+	up := migrationBody(t, usageLogCacheTTLMigrationVersion, true)
+	var fromMigration []string
+	for _, stmt := range sqlStatements(t, up) {
+		if !strings.HasPrefix(stmt, "ALTER TABLE ") {
+			continue
+		}
+		require.True(t, strings.HasSuffix(stmt, ";"))
+		fromMigration = append(fromMigration, strings.TrimSuffix(strings.ReplaceAll(stmt, "public.", ""), ";"))
+	}
+	require.Len(t, fromMigration, 2, "0013 只有两条 ALTER（两列）")
+
+	bootstrap := repository.UsageLogCacheTTLAlters()
+	require.Len(t, bootstrap, len(fromMigration), "每列恰一条 bootstrap-only ALTER")
+	for i, ddl := range bootstrap {
+		require.Contains(t, ddl, "IF NOT EXISTS", "自举语句必须幂等（bootstrap 会被重复调用）")
+		require.NotContains(t, ddl, "public.", "自举语句与 errLogAttemptOrdinalDDL 同形：不带 schema 限定")
+		require.Equal(t, fromMigration[i], strings.Replace(ddl, " IF NOT EXISTS", "", 1),
+			"自举 ALTER 与 0013 的迁移语句必须同源（除 public. 限定与 IF NOT EXISTS 幂等修饰）")
+	}
+}
+
+// usageLogAddColumnRE 与 gen 包 addColumnRE 同款：public. 限定 + 行首单行 ALTER。
+var usageLogAddColumnRE = regexp.MustCompile(`(?m)^ALTER TABLE public\.usage_logs ADD COLUMN ([a-z0-9_]+) `)
+
+// createDDLColumnNames 解析建表 DDL 的列名（行首标识符；跳过 PRIMARY KEY 行）。
+// 只服务本文件的 0013↔baseline 覆盖门，**不**是第二份列事实源。
+func createDDLColumnNames(t *testing.T, ddl string) []string {
+	t.Helper()
+	lineRE := regexp.MustCompile(`^\s*([a-z_][a-z0-9_]*)\b`)
+	var names []string
+	for line := range strings.SplitSeq(ddl, "\n") {
+		m := lineRE.FindStringSubmatch(line)
+		if m == nil || m[1] == "create" || m[1] == "primary" {
+			continue
+		}
+		names = append(names, m[1])
+	}
+	sort.Strings(names)
+	return names
+}
+
+// TestUsageLogEntColumnsCoveredBy0013 是 ent↔0013 的**双向**覆盖门（spec R5.4）。
+//
+// 期望集**从 0013 UpSQL 解析**（迁移文本是物理列的唯一来源，不手写字面量）；baseline
+// 列集经已导出入口 repository.MigrationBaselineDDLs() 取 usage_logs 的 Create DDL
+// （不引用 repository 未导出的 usageLogColumnDefs）。断言：
+//
+//	ent usagelog.Columns − 0001 baseline 列集 == 0013 的 ADD COLUMN 集 == 两列
+//
+// 漏一列 = 写入面 42703（迁移没加而 ent 想写）或列静默缺失；多一列 = ent 能写但没有任何
+// 迁移建它（自举库/迁移库都 42703）。两个方向都必须红，不能只断言「⊆」。
+func TestUsageLogEntColumnsCoveredBy0013(t *testing.T) {
+	up := migrationBody(t, usageLogCacheTTLMigrationVersion, true)
+	var fromMigration []string
+	for _, match := range usageLogAddColumnRE.FindAllStringSubmatch(commentLineRE.ReplaceAllString(up, ""), -1) {
+		fromMigration = append(fromMigration, match[1])
+	}
+	require.Equal(t, []string{"cache_creation_1h_tokens", "price_cache_creation_1h_millis"}, fromMigration,
+		"0013 的 ADD COLUMN 集就是这两列（改迁移文本必须同步这条锚）")
+
+	var create string
+	for _, table := range repository.MigrationBaselineDDLs() {
+		if table.Name == "usage_logs" {
+			create = table.Create
+			break
+		}
+	}
+	require.NotEmpty(t, create, "0001 baseline 必须有 usage_logs 的建表 DDL")
+	baseline := createDDLColumnNames(t, create)
+	require.NotEmpty(t, baseline)
+	require.Subset(t, usagelog.Columns, baseline,
+		"0001 baseline 的每一列 ent 必须都还写得出来（列被删/改名 ⇒ 这里先红）")
+
+	var added []string
+	for _, col := range usagelog.Columns {
+		if !slices.Contains(baseline, col) {
+			added = append(added, col)
+		}
+	}
+	require.Equal(t, fromMigration, added,
+		"ent 比 0001 baseline 多出的列必须恰为 0013 的 ADD COLUMN 集（双向覆盖：漏列 = 迁移缺列，多列 = 迁移没建却想写）")
 }

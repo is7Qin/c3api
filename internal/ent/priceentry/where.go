@@ -79,6 +79,11 @@ func CacheWritePerM(v int64) predicate.PriceEntry {
 	return predicate.PriceEntry(sql.FieldEQ(FieldCacheWritePerM, v))
 }
 
+// CacheWrite1hPerM applies equality check predicate on the "cache_write_1h_per_m" field. It's identical to CacheWrite1hPerMEQ.
+func CacheWrite1hPerM(v int64) predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldEQ(FieldCacheWrite1hPerM, v))
+}
+
 // PricePerCall applies equality check predicate on the "price_per_call" field. It's identical to PricePerCallEQ.
 func PricePerCall(v int64) predicate.PriceEntry {
 	return predicate.PriceEntry(sql.FieldEQ(FieldPricePerCall, v))
@@ -412,6 +417,56 @@ func CacheWritePerMIsNil() predicate.PriceEntry {
 // CacheWritePerMNotNil applies the NotNil predicate on the "cache_write_per_m" field.
 func CacheWritePerMNotNil() predicate.PriceEntry {
 	return predicate.PriceEntry(sql.FieldNotNull(FieldCacheWritePerM))
+}
+
+// CacheWrite1hPerMEQ applies the EQ predicate on the "cache_write_1h_per_m" field.
+func CacheWrite1hPerMEQ(v int64) predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldEQ(FieldCacheWrite1hPerM, v))
+}
+
+// CacheWrite1hPerMNEQ applies the NEQ predicate on the "cache_write_1h_per_m" field.
+func CacheWrite1hPerMNEQ(v int64) predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldNEQ(FieldCacheWrite1hPerM, v))
+}
+
+// CacheWrite1hPerMIn applies the In predicate on the "cache_write_1h_per_m" field.
+func CacheWrite1hPerMIn(vs ...int64) predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldIn(FieldCacheWrite1hPerM, vs...))
+}
+
+// CacheWrite1hPerMNotIn applies the NotIn predicate on the "cache_write_1h_per_m" field.
+func CacheWrite1hPerMNotIn(vs ...int64) predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldNotIn(FieldCacheWrite1hPerM, vs...))
+}
+
+// CacheWrite1hPerMGT applies the GT predicate on the "cache_write_1h_per_m" field.
+func CacheWrite1hPerMGT(v int64) predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldGT(FieldCacheWrite1hPerM, v))
+}
+
+// CacheWrite1hPerMGTE applies the GTE predicate on the "cache_write_1h_per_m" field.
+func CacheWrite1hPerMGTE(v int64) predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldGTE(FieldCacheWrite1hPerM, v))
+}
+
+// CacheWrite1hPerMLT applies the LT predicate on the "cache_write_1h_per_m" field.
+func CacheWrite1hPerMLT(v int64) predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldLT(FieldCacheWrite1hPerM, v))
+}
+
+// CacheWrite1hPerMLTE applies the LTE predicate on the "cache_write_1h_per_m" field.
+func CacheWrite1hPerMLTE(v int64) predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldLTE(FieldCacheWrite1hPerM, v))
+}
+
+// CacheWrite1hPerMIsNil applies the IsNil predicate on the "cache_write_1h_per_m" field.
+func CacheWrite1hPerMIsNil() predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldIsNull(FieldCacheWrite1hPerM))
+}
+
+// CacheWrite1hPerMNotNil applies the NotNil predicate on the "cache_write_1h_per_m" field.
+func CacheWrite1hPerMNotNil() predicate.PriceEntry {
+	return predicate.PriceEntry(sql.FieldNotNull(FieldCacheWrite1hPerM))
 }
 
 // PricePerCallEQ applies the EQ predicate on the "price_per_call" field.

@@ -26,6 +26,8 @@ const (
 	FieldCacheReadPerM = "cache_read_per_m"
 	// FieldCacheWritePerM holds the string denoting the cache_write_per_m field in the database.
 	FieldCacheWritePerM = "cache_write_per_m"
+	// FieldCacheWrite1hPerM holds the string denoting the cache_write_1h_per_m field in the database.
+	FieldCacheWrite1hPerM = "cache_write_1h_per_m"
 	// FieldPricePerCall holds the string denoting the price_per_call field in the database.
 	FieldPricePerCall = "price_per_call"
 	// FieldImgInTokPerM holds the string denoting the img_in_tok_per_m field in the database.
@@ -63,6 +65,7 @@ var Columns = []string{
 	FieldOutputPerM,
 	FieldCacheReadPerM,
 	FieldCacheWritePerM,
+	FieldCacheWrite1hPerM,
 	FieldPricePerCall,
 	FieldImgInTokPerM,
 	FieldImgOutTokPerM,
@@ -182,6 +185,11 @@ func ByCacheReadPerM(opts ...sql.OrderTermOption) OrderOption {
 // ByCacheWritePerM orders the results by the cache_write_per_m field.
 func ByCacheWritePerM(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCacheWritePerM, opts...).ToFunc()
+}
+
+// ByCacheWrite1hPerM orders the results by the cache_write_1h_per_m field.
+func ByCacheWrite1hPerM(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCacheWrite1hPerM, opts...).ToFunc()
 }
 
 // ByPricePerCall orders the results by the price_per_call field.

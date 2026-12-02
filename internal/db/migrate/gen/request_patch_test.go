@@ -39,11 +39,17 @@ const (
 	failureEpochDownFile = "0005_failure_epoch.down.sql"
 )
 
-// 0006 同样逐字冻结（同 0004 的理由：已发布迁移不可变，改错只能新增迁移）。
+// groupServiceTierForceUpFile 同样逐字冻结（同 0004 的理由：已发布迁移不可变，
+// 改错只能新增迁移）。
 const (
 	groupServiceTierForceUpFile   = "0006_group_service_tier_force.up.sql"
 	groupServiceTierForceDownFile = "0006_group_service_tier_force.down.sql"
 )
+
+// priceCacheTTLUpFile 是 0012（price_entries.cache_write_1h_per_m）的 up 文件名：
+// 它给 **baseline 表**加列 ⇒ 列必须登记进 repository.PostBaselineColumns()，故进
+// postBaselineUpFiles 互锁清单。
+const priceCacheTTLUpFile = "0012_price_cache_ttl.up.sql"
 
 const failureEpochUpSQL = `-- 0005_failure_epoch.up.sql — 手写迁移（**非生成物**）。
 --
@@ -203,6 +209,12 @@ var sqlCommentLineRE = regexp.MustCompile(`(?m)^\s*--.*$`)
 // 会让 `probe_rules.degraded_threshold` 混进 `repository.PostBaselineColumns()` 的
 // baseline 裁列语义——那是「baseline 表加列」专用的机制，而 probe_rules 是 raw SQL
 // 面建的表；0011 只删列，压根没有 ADD COLUMN 可登记。
+//
+// 0013_usage_log_cache_ttl **同样不登记**（spec 2026-12-01-cache-ttl-billing R5.2，
+// 0003 先例）：它给**分区父表** usage_logs 加列，列事实源是冻结的
+// usageLogColumnDefs（0001 的生成器输入），物理列由 0013 + bootstrap-only 幂等
+// ALTER 提供，**不**进 repository.PostBaselineColumns() 的裁列语义。登记进来会让
+// usage_logs 两列被当成 baseline 表新列，互锁结果与裁列清单同时错位。
 const (
 	probeRulesUpFile          = "0007_probe_rules.up.sql"
 	probeObserverUpFile       = "0008_probe_observer.up.sql"
@@ -219,6 +231,7 @@ var postBaselineUpFiles = []string{
 	probeRulesUpFile,
 	probeObserverUpFile,
 	groupPriceOverridesUpFile,
+	priceCacheTTLUpFile,
 }
 
 // TestPostBaselineMigrationsMatchDeclaredColumns 是反向互锁：**全部** baseline 之后

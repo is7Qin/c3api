@@ -25,6 +25,13 @@ func (PriceEntry) Fields() []ent.Field {
 		field.Int64("output_per_m").Optional().Nillable(),
 		field.Int64("cache_read_per_m").Optional().Nillable(),
 		field.Int64("cache_write_per_m").Optional().Nillable(),
+		// cache_write_1h_per_m：Anthropic 缓存写入 1h TTL 单价（毫分/1M tokens，
+		// spec 2026-12-01-cache-ttl-billing R2.1）。5m 写入用 cache_write_per_m（基础
+		// 输入价 ×1.25）、1h 写入用本列（×2）。NULL = 价表未发布 1h 价（成本按 5m 价
+		// 回退）；0 = 手工价显式免费（不触发回退）。
+		// ⚠ 物理列由 0012_price_cache_ttl ADD COLUMN 建立，不进 0001 baseline（登记在
+		// repository.PostBaselineColumns）；本列**不**参与 PriceVariant/分组覆盖（N4）。
+		field.Int64("cache_write_1h_per_m").Optional().Nillable(),
 		field.Int64("price_per_call").Optional().Nillable(),
 		field.Int64("img_in_tok_per_m").Optional().Nillable(),
 		field.Int64("img_out_tok_per_m").Optional().Nillable(),

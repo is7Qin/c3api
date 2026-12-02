@@ -239,11 +239,11 @@ func init() {
 	priceentryFields := schema.PriceEntry{}.Fields()
 	_ = priceentryFields
 	// priceentryDescCreatedAt is the schema descriptor for created_at field.
-	priceentryDescCreatedAt := priceentryFields[17].Descriptor()
+	priceentryDescCreatedAt := priceentryFields[18].Descriptor()
 	// priceentry.DefaultCreatedAt holds the default value on creation for the created_at field.
 	priceentry.DefaultCreatedAt = priceentryDescCreatedAt.Default.(func() time.Time)
 	// priceentryDescUpdatedAt is the schema descriptor for updated_at field.
-	priceentryDescUpdatedAt := priceentryFields[18].Descriptor()
+	priceentryDescUpdatedAt := priceentryFields[19].Descriptor()
 	// priceentry.DefaultUpdatedAt holds the default value on creation for the updated_at field.
 	priceentry.DefaultUpdatedAt = priceentryDescUpdatedAt.Default.(func() time.Time)
 	// priceentry.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
@@ -512,44 +512,48 @@ func init() {
 	usagelogDescCacheReadTokens := usagelogFields[20].Descriptor()
 	// usagelog.DefaultCacheReadTokens holds the default value on creation for the cache_read_tokens field.
 	usagelog.DefaultCacheReadTokens = usagelogDescCacheReadTokens.Default.(int64)
+	// usagelogDescCacheCreation1hTokens is the schema descriptor for cache_creation_1h_tokens field.
+	usagelogDescCacheCreation1hTokens := usagelogFields[22].Descriptor()
+	// usagelog.DefaultCacheCreation1hTokens holds the default value on creation for the cache_creation_1h_tokens field.
+	usagelog.DefaultCacheCreation1hTokens = usagelogDescCacheCreation1hTokens.Default.(int64)
 	// usagelogDescCacheCreationTokens is the schema descriptor for cache_creation_tokens field.
-	usagelogDescCacheCreationTokens := usagelogFields[22].Descriptor()
+	usagelogDescCacheCreationTokens := usagelogFields[23].Descriptor()
 	// usagelog.DefaultCacheCreationTokens holds the default value on creation for the cache_creation_tokens field.
 	usagelog.DefaultCacheCreationTokens = usagelogDescCacheCreationTokens.Default.(int64)
 	// usagelogDescCallCount is the schema descriptor for call_count field.
-	usagelogDescCallCount := usagelogFields[24].Descriptor()
+	usagelogDescCallCount := usagelogFields[26].Descriptor()
 	// usagelog.DefaultCallCount holds the default value on creation for the call_count field.
 	usagelog.DefaultCallCount = usagelogDescCallCount.Default.(int64)
 	// usagelogDescCost is the schema descriptor for cost field.
-	usagelogDescCost := usagelogFields[26].Descriptor()
+	usagelogDescCost := usagelogFields[28].Descriptor()
 	// usagelog.DefaultCost holds the default value on creation for the cost field.
 	usagelog.DefaultCost = usagelogDescCost.Default.(int64)
 	// usagelogDescRawCost is the schema descriptor for raw_cost field.
-	usagelogDescRawCost := usagelogFields[27].Descriptor()
+	usagelogDescRawCost := usagelogFields[29].Descriptor()
 	// usagelog.DefaultRawCost holds the default value on creation for the raw_cost field.
 	usagelog.DefaultRawCost = usagelogDescRawCost.Default.(int64)
 	// usagelogDescAboveHit is the schema descriptor for above_hit field.
-	usagelogDescAboveHit := usagelogFields[29].Descriptor()
+	usagelogDescAboveHit := usagelogFields[31].Descriptor()
 	// usagelog.DefaultAboveHit holds the default value on creation for the above_hit field.
 	usagelog.DefaultAboveHit = usagelogDescAboveHit.Default.(bool)
 	// usagelogDescOverdraft is the schema descriptor for overdraft field.
-	usagelogDescOverdraft := usagelogFields[30].Descriptor()
+	usagelogDescOverdraft := usagelogFields[32].Descriptor()
 	// usagelog.DefaultOverdraft holds the default value on creation for the overdraft field.
 	usagelog.DefaultOverdraft = usagelogDescOverdraft.Default.(bool)
 	// usagelogDescBilled is the schema descriptor for billed field.
-	usagelogDescBilled := usagelogFields[31].Descriptor()
+	usagelogDescBilled := usagelogFields[33].Descriptor()
 	// usagelog.DefaultBilled holds the default value on creation for the billed field.
 	usagelog.DefaultBilled = usagelogDescBilled.Default.(bool)
 	// usagelogDescSupplierEarnMillis is the schema descriptor for supplier_earn_millis field.
-	usagelogDescSupplierEarnMillis := usagelogFields[33].Descriptor()
+	usagelogDescSupplierEarnMillis := usagelogFields[35].Descriptor()
 	// usagelog.DefaultSupplierEarnMillis holds the default value on creation for the supplier_earn_millis field.
 	usagelog.DefaultSupplierEarnMillis = usagelogDescSupplierEarnMillis.Default.(int64)
 	// usagelogDescSupplierCredited is the schema descriptor for supplier_credited field.
-	usagelogDescSupplierCredited := usagelogFields[34].Descriptor()
+	usagelogDescSupplierCredited := usagelogFields[36].Descriptor()
 	// usagelog.DefaultSupplierCredited holds the default value on creation for the supplier_credited field.
 	usagelog.DefaultSupplierCredited = usagelogDescSupplierCredited.Default.(bool)
 	// usagelogDescCreatedAt is the schema descriptor for created_at field.
-	usagelogDescCreatedAt := usagelogFields[35].Descriptor()
+	usagelogDescCreatedAt := usagelogFields[37].Descriptor()
 	// usagelog.DefaultCreatedAt holds the default value on creation for the created_at field.
 	usagelog.DefaultCreatedAt = usagelogDescCreatedAt.Default.(func() time.Time)
 	usagestatFields := schema.UsageStat{}.Fields()

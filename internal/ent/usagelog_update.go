@@ -492,6 +492,27 @@ func (_u *UsageLogUpdate) ClearPriceCacheReadMillis() *UsageLogUpdate {
 	return _u
 }
 
+// SetCacheCreation1hTokens sets the "cache_creation_1h_tokens" field.
+func (_u *UsageLogUpdate) SetCacheCreation1hTokens(v int64) *UsageLogUpdate {
+	_u.mutation.ResetCacheCreation1hTokens()
+	_u.mutation.SetCacheCreation1hTokens(v)
+	return _u
+}
+
+// SetNillableCacheCreation1hTokens sets the "cache_creation_1h_tokens" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableCacheCreation1hTokens(v *int64) *UsageLogUpdate {
+	if v != nil {
+		_u.SetCacheCreation1hTokens(*v)
+	}
+	return _u
+}
+
+// AddCacheCreation1hTokens adds value to the "cache_creation_1h_tokens" field.
+func (_u *UsageLogUpdate) AddCacheCreation1hTokens(v int64) *UsageLogUpdate {
+	_u.mutation.AddCacheCreation1hTokens(v)
+	return _u
+}
+
 // SetCacheCreationTokens sets the "cache_creation_tokens" field.
 func (_u *UsageLogUpdate) SetCacheCreationTokens(v int64) *UsageLogUpdate {
 	_u.mutation.ResetCacheCreationTokens()
@@ -537,6 +558,33 @@ func (_u *UsageLogUpdate) AddPriceCacheCreationMillis(v int64) *UsageLogUpdate {
 // ClearPriceCacheCreationMillis clears the value of the "price_cache_creation_millis" field.
 func (_u *UsageLogUpdate) ClearPriceCacheCreationMillis() *UsageLogUpdate {
 	_u.mutation.ClearPriceCacheCreationMillis()
+	return _u
+}
+
+// SetPriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field.
+func (_u *UsageLogUpdate) SetPriceCacheCreation1hMillis(v int64) *UsageLogUpdate {
+	_u.mutation.ResetPriceCacheCreation1hMillis()
+	_u.mutation.SetPriceCacheCreation1hMillis(v)
+	return _u
+}
+
+// SetNillablePriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillablePriceCacheCreation1hMillis(v *int64) *UsageLogUpdate {
+	if v != nil {
+		_u.SetPriceCacheCreation1hMillis(*v)
+	}
+	return _u
+}
+
+// AddPriceCacheCreation1hMillis adds value to the "price_cache_creation_1h_millis" field.
+func (_u *UsageLogUpdate) AddPriceCacheCreation1hMillis(v int64) *UsageLogUpdate {
+	_u.mutation.AddPriceCacheCreation1hMillis(v)
+	return _u
+}
+
+// ClearPriceCacheCreation1hMillis clears the value of the "price_cache_creation_1h_millis" field.
+func (_u *UsageLogUpdate) ClearPriceCacheCreation1hMillis() *UsageLogUpdate {
+	_u.mutation.ClearPriceCacheCreation1hMillis()
 	return _u
 }
 
@@ -963,6 +1011,12 @@ func (_u *UsageLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.PriceCacheReadMillisCleared() {
 		_spec.ClearField(usagelog.FieldPriceCacheReadMillis, field.TypeInt64)
 	}
+	if value, ok := _u.mutation.CacheCreation1hTokens(); ok {
+		_spec.SetField(usagelog.FieldCacheCreation1hTokens, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedCacheCreation1hTokens(); ok {
+		_spec.AddField(usagelog.FieldCacheCreation1hTokens, field.TypeInt64, value)
+	}
 	if value, ok := _u.mutation.CacheCreationTokens(); ok {
 		_spec.SetField(usagelog.FieldCacheCreationTokens, field.TypeInt64, value)
 	}
@@ -977,6 +1031,15 @@ func (_u *UsageLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.PriceCacheCreationMillisCleared() {
 		_spec.ClearField(usagelog.FieldPriceCacheCreationMillis, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.PriceCacheCreation1hMillis(); ok {
+		_spec.SetField(usagelog.FieldPriceCacheCreation1hMillis, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedPriceCacheCreation1hMillis(); ok {
+		_spec.AddField(usagelog.FieldPriceCacheCreation1hMillis, field.TypeInt64, value)
+	}
+	if _u.mutation.PriceCacheCreation1hMillisCleared() {
+		_spec.ClearField(usagelog.FieldPriceCacheCreation1hMillis, field.TypeInt64)
 	}
 	if value, ok := _u.mutation.CallCount(); ok {
 		_spec.SetField(usagelog.FieldCallCount, field.TypeInt64, value)
@@ -1525,6 +1588,27 @@ func (_u *UsageLogUpdateOne) ClearPriceCacheReadMillis() *UsageLogUpdateOne {
 	return _u
 }
 
+// SetCacheCreation1hTokens sets the "cache_creation_1h_tokens" field.
+func (_u *UsageLogUpdateOne) SetCacheCreation1hTokens(v int64) *UsageLogUpdateOne {
+	_u.mutation.ResetCacheCreation1hTokens()
+	_u.mutation.SetCacheCreation1hTokens(v)
+	return _u
+}
+
+// SetNillableCacheCreation1hTokens sets the "cache_creation_1h_tokens" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableCacheCreation1hTokens(v *int64) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetCacheCreation1hTokens(*v)
+	}
+	return _u
+}
+
+// AddCacheCreation1hTokens adds value to the "cache_creation_1h_tokens" field.
+func (_u *UsageLogUpdateOne) AddCacheCreation1hTokens(v int64) *UsageLogUpdateOne {
+	_u.mutation.AddCacheCreation1hTokens(v)
+	return _u
+}
+
 // SetCacheCreationTokens sets the "cache_creation_tokens" field.
 func (_u *UsageLogUpdateOne) SetCacheCreationTokens(v int64) *UsageLogUpdateOne {
 	_u.mutation.ResetCacheCreationTokens()
@@ -1570,6 +1654,33 @@ func (_u *UsageLogUpdateOne) AddPriceCacheCreationMillis(v int64) *UsageLogUpdat
 // ClearPriceCacheCreationMillis clears the value of the "price_cache_creation_millis" field.
 func (_u *UsageLogUpdateOne) ClearPriceCacheCreationMillis() *UsageLogUpdateOne {
 	_u.mutation.ClearPriceCacheCreationMillis()
+	return _u
+}
+
+// SetPriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field.
+func (_u *UsageLogUpdateOne) SetPriceCacheCreation1hMillis(v int64) *UsageLogUpdateOne {
+	_u.mutation.ResetPriceCacheCreation1hMillis()
+	_u.mutation.SetPriceCacheCreation1hMillis(v)
+	return _u
+}
+
+// SetNillablePriceCacheCreation1hMillis sets the "price_cache_creation_1h_millis" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillablePriceCacheCreation1hMillis(v *int64) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetPriceCacheCreation1hMillis(*v)
+	}
+	return _u
+}
+
+// AddPriceCacheCreation1hMillis adds value to the "price_cache_creation_1h_millis" field.
+func (_u *UsageLogUpdateOne) AddPriceCacheCreation1hMillis(v int64) *UsageLogUpdateOne {
+	_u.mutation.AddPriceCacheCreation1hMillis(v)
+	return _u
+}
+
+// ClearPriceCacheCreation1hMillis clears the value of the "price_cache_creation_1h_millis" field.
+func (_u *UsageLogUpdateOne) ClearPriceCacheCreation1hMillis() *UsageLogUpdateOne {
+	_u.mutation.ClearPriceCacheCreation1hMillis()
 	return _u
 }
 
@@ -2026,6 +2137,12 @@ func (_u *UsageLogUpdateOne) sqlSave(ctx context.Context) (_node *UsageLog, err 
 	if _u.mutation.PriceCacheReadMillisCleared() {
 		_spec.ClearField(usagelog.FieldPriceCacheReadMillis, field.TypeInt64)
 	}
+	if value, ok := _u.mutation.CacheCreation1hTokens(); ok {
+		_spec.SetField(usagelog.FieldCacheCreation1hTokens, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedCacheCreation1hTokens(); ok {
+		_spec.AddField(usagelog.FieldCacheCreation1hTokens, field.TypeInt64, value)
+	}
 	if value, ok := _u.mutation.CacheCreationTokens(); ok {
 		_spec.SetField(usagelog.FieldCacheCreationTokens, field.TypeInt64, value)
 	}
@@ -2040,6 +2157,15 @@ func (_u *UsageLogUpdateOne) sqlSave(ctx context.Context) (_node *UsageLog, err 
 	}
 	if _u.mutation.PriceCacheCreationMillisCleared() {
 		_spec.ClearField(usagelog.FieldPriceCacheCreationMillis, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.PriceCacheCreation1hMillis(); ok {
+		_spec.SetField(usagelog.FieldPriceCacheCreation1hMillis, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedPriceCacheCreation1hMillis(); ok {
+		_spec.AddField(usagelog.FieldPriceCacheCreation1hMillis, field.TypeInt64, value)
+	}
+	if _u.mutation.PriceCacheCreation1hMillisCleared() {
+		_spec.ClearField(usagelog.FieldPriceCacheCreation1hMillis, field.TypeInt64)
 	}
 	if value, ok := _u.mutation.CallCount(); ok {
 		_spec.SetField(usagelog.FieldCallCount, field.TypeInt64, value)

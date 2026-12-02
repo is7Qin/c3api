@@ -152,6 +152,18 @@ func Head() (version int64, phase string) {
 //     注意这只拦「新二进制 + 旧库」；反方向（旧二进制 + contract 后的库）由
 //     `db_contract > binary_contract` 拦（旧二进制读已删列会 42703，所以发布顺序必须
 //     是「缩旧副本 → 跑 contract → 起新副本」，见 deploy/helm/README.md）。
+//   - 12 = `0012_price_cache_ttl`（`price_entries.cache_write_1h_per_m`）。判据同上：
+//     ent client 恒带该列（定价快照装载/手工价读写的 price_entries SELECT 都展开全部
+//     schema 列），head=11 的库一旦触达 price_entries 就 42703。缺它必须 fail-fast 成
+//     ModeReadonly。注意 0001 冻结：本列不进 baseline（见
+//     repository.PostBaselineColumns），只能靠本迁移补。
+//   - 13 = `0013_usage_log_cache_ttl`（`usage_logs.cache_creation_1h_tokens` +
+//     `price_cache_creation_1h_millis`）。usage_logs 是 0001 里的**分区父表**，列由
+//     0013 + bootstrap-only 幂等 ALTER 提供（0003/err_logs 判例）。判据：usage 写入面
+//     恒落这两列、读面（QueryUsages/日志 API）恒映射它们——head=12 的库上插入即
+//     42703，这是请求路径真的读写新列，必须抬水位拦在启动期。
+//     0012/0013 都是 contract(0011) 之后的 expand ⇒ `DBContract` 停在 11、`DBHead`
+//     前进到 13；兼容判定 `db_contract == binary_contract` 仍成立（见 Verify）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -160,7 +172,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 11
+const RequiredVersion int64 = 13
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -177,7 +189,11 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0008" 是 0008 跑完时的历史冻结 shape（0001 … + 0008，probe 观测事实列与 account_conditions）；
 //   - "0009" 是 0009 跑完时的历史冻结 shape（0001 … 0009，含 group_price_overrides 两表）；
 //   - "0010" 是 0010 跑完时的历史冻结 shape（0001 … 0010，probe_rules.degraded_threshold）；
-//   - "0011" 是当前 head 的完整 shape（0001 … 0011，contract 之后的 probe 面）。
+//   - "0011" 是 contract 之后的完整 shape（0001 … 0011，probe 面收缩完成）；
+//   - "0012" **不冻结快照文件**：它的中间形状由 runner_pg_test 的 `Up(Target:12)`
+//     捕获（0012 只给 price_entries 加一列，没有可收养的发布版本）；
+//   - "0013" 是当前 head 的完整 shape（0001 … 0013：0012 的 price_entries 1h 价列 +
+//     0013 的 usage_logs 两列）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -337,7 +353,8 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0010" 历史冻结、"0011" 当前 head）：
+	// "0003" … "0011" 历史冻结、"0013" 当前 head；"0012" 不冻结快照文件，中间形状由
+	// runner_pg_test 的 `Up(Target:12)` 捕获）：
 	// 账本空 + 有 schema 时，当前 catalog 必须与该快照逐对象相等。
 	Snapshot string
 	// SchemaVersion 是 settings.schema_version 的期望值。非空且库里存了别的值

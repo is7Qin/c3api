@@ -91,6 +91,20 @@ func (_c *PriceEntryCreate) SetNillableCacheWritePerM(v *int64) *PriceEntryCreat
 	return _c
 }
 
+// SetCacheWrite1hPerM sets the "cache_write_1h_per_m" field.
+func (_c *PriceEntryCreate) SetCacheWrite1hPerM(v int64) *PriceEntryCreate {
+	_c.mutation.SetCacheWrite1hPerM(v)
+	return _c
+}
+
+// SetNillableCacheWrite1hPerM sets the "cache_write_1h_per_m" field if the given value is not nil.
+func (_c *PriceEntryCreate) SetNillableCacheWrite1hPerM(v *int64) *PriceEntryCreate {
+	if v != nil {
+		_c.SetCacheWrite1hPerM(*v)
+	}
+	return _c
+}
+
 // SetPricePerCall sets the "price_per_call" field.
 func (_c *PriceEntryCreate) SetPricePerCall(v int64) *PriceEntryCreate {
 	_c.mutation.SetPricePerCall(v)
@@ -390,6 +404,10 @@ func (_c *PriceEntryCreate) createSpec() (*PriceEntry, *sqlgraph.CreateSpec) {
 		_spec.SetField(priceentry.FieldCacheWritePerM, field.TypeInt64, value)
 		_node.CacheWritePerM = &value
 	}
+	if value, ok := _c.mutation.CacheWrite1hPerM(); ok {
+		_spec.SetField(priceentry.FieldCacheWrite1hPerM, field.TypeInt64, value)
+		_node.CacheWrite1hPerM = &value
+	}
 	if value, ok := _c.mutation.PricePerCall(); ok {
 		_spec.SetField(priceentry.FieldPricePerCall, field.TypeInt64, value)
 		_node.PricePerCall = &value
@@ -607,6 +625,30 @@ func (u *PriceEntryUpsert) AddCacheWritePerM(v int64) *PriceEntryUpsert {
 // ClearCacheWritePerM clears the value of the "cache_write_per_m" field.
 func (u *PriceEntryUpsert) ClearCacheWritePerM() *PriceEntryUpsert {
 	u.SetNull(priceentry.FieldCacheWritePerM)
+	return u
+}
+
+// SetCacheWrite1hPerM sets the "cache_write_1h_per_m" field.
+func (u *PriceEntryUpsert) SetCacheWrite1hPerM(v int64) *PriceEntryUpsert {
+	u.Set(priceentry.FieldCacheWrite1hPerM, v)
+	return u
+}
+
+// UpdateCacheWrite1hPerM sets the "cache_write_1h_per_m" field to the value that was provided on create.
+func (u *PriceEntryUpsert) UpdateCacheWrite1hPerM() *PriceEntryUpsert {
+	u.SetExcluded(priceentry.FieldCacheWrite1hPerM)
+	return u
+}
+
+// AddCacheWrite1hPerM adds v to the "cache_write_1h_per_m" field.
+func (u *PriceEntryUpsert) AddCacheWrite1hPerM(v int64) *PriceEntryUpsert {
+	u.Add(priceentry.FieldCacheWrite1hPerM, v)
+	return u
+}
+
+// ClearCacheWrite1hPerM clears the value of the "cache_write_1h_per_m" field.
+func (u *PriceEntryUpsert) ClearCacheWrite1hPerM() *PriceEntryUpsert {
+	u.SetNull(priceentry.FieldCacheWrite1hPerM)
 	return u
 }
 
@@ -1029,6 +1071,34 @@ func (u *PriceEntryUpsertOne) UpdateCacheWritePerM() *PriceEntryUpsertOne {
 func (u *PriceEntryUpsertOne) ClearCacheWritePerM() *PriceEntryUpsertOne {
 	return u.Update(func(s *PriceEntryUpsert) {
 		s.ClearCacheWritePerM()
+	})
+}
+
+// SetCacheWrite1hPerM sets the "cache_write_1h_per_m" field.
+func (u *PriceEntryUpsertOne) SetCacheWrite1hPerM(v int64) *PriceEntryUpsertOne {
+	return u.Update(func(s *PriceEntryUpsert) {
+		s.SetCacheWrite1hPerM(v)
+	})
+}
+
+// AddCacheWrite1hPerM adds v to the "cache_write_1h_per_m" field.
+func (u *PriceEntryUpsertOne) AddCacheWrite1hPerM(v int64) *PriceEntryUpsertOne {
+	return u.Update(func(s *PriceEntryUpsert) {
+		s.AddCacheWrite1hPerM(v)
+	})
+}
+
+// UpdateCacheWrite1hPerM sets the "cache_write_1h_per_m" field to the value that was provided on create.
+func (u *PriceEntryUpsertOne) UpdateCacheWrite1hPerM() *PriceEntryUpsertOne {
+	return u.Update(func(s *PriceEntryUpsert) {
+		s.UpdateCacheWrite1hPerM()
+	})
+}
+
+// ClearCacheWrite1hPerM clears the value of the "cache_write_1h_per_m" field.
+func (u *PriceEntryUpsertOne) ClearCacheWrite1hPerM() *PriceEntryUpsertOne {
+	return u.Update(func(s *PriceEntryUpsert) {
+		s.ClearCacheWrite1hPerM()
 	})
 }
 
@@ -1656,6 +1726,34 @@ func (u *PriceEntryUpsertBulk) UpdateCacheWritePerM() *PriceEntryUpsertBulk {
 func (u *PriceEntryUpsertBulk) ClearCacheWritePerM() *PriceEntryUpsertBulk {
 	return u.Update(func(s *PriceEntryUpsert) {
 		s.ClearCacheWritePerM()
+	})
+}
+
+// SetCacheWrite1hPerM sets the "cache_write_1h_per_m" field.
+func (u *PriceEntryUpsertBulk) SetCacheWrite1hPerM(v int64) *PriceEntryUpsertBulk {
+	return u.Update(func(s *PriceEntryUpsert) {
+		s.SetCacheWrite1hPerM(v)
+	})
+}
+
+// AddCacheWrite1hPerM adds v to the "cache_write_1h_per_m" field.
+func (u *PriceEntryUpsertBulk) AddCacheWrite1hPerM(v int64) *PriceEntryUpsertBulk {
+	return u.Update(func(s *PriceEntryUpsert) {
+		s.AddCacheWrite1hPerM(v)
+	})
+}
+
+// UpdateCacheWrite1hPerM sets the "cache_write_1h_per_m" field to the value that was provided on create.
+func (u *PriceEntryUpsertBulk) UpdateCacheWrite1hPerM() *PriceEntryUpsertBulk {
+	return u.Update(func(s *PriceEntryUpsert) {
+		s.UpdateCacheWrite1hPerM()
+	})
+}
+
+// ClearCacheWrite1hPerM clears the value of the "cache_write_1h_per_m" field.
+func (u *PriceEntryUpsertBulk) ClearCacheWrite1hPerM() *PriceEntryUpsertBulk {
+	return u.Update(func(s *PriceEntryUpsert) {
+		s.ClearCacheWrite1hPerM()
 	})
 }
 

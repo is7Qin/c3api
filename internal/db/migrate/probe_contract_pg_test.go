@@ -137,9 +137,9 @@ func TestProbeLegacyColumnsDropped(t *testing.T) {
 	// head 快照与真实库一致（快照是 generator 产物，这里只作交叉验证）。
 	got, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	want, err := Snapshot("0011")
+	want, err := Snapshot("0013")
 	require.NoError(t, err)
-	require.Equal(t, want.Static, got.Static, "head 必须与 0011 快照逐字节相等")
+	require.Equal(t, want.Static, got.Static, "head 必须与 0013 快照逐字节相等")
 	for _, line := range got.Lines() {
 		require.NotContains(t, line, "probe_rule_state|outcome|")
 		require.NotContains(t, line, "probe_rules|name=group_id|")
@@ -147,12 +147,15 @@ func TestProbeLegacyColumnsDropped(t *testing.T) {
 }
 
 // TestProbeContractDownRestoresShape 是 **A3** 的第二半：0011 的 down 必须把形状
-// 复原到升级中途的 atExpand10。
+// 复原到升级中途的 atExpand10；contract 之后的 0012/0013 回滚同理逐段复原。
 //
 // 判据只能是「归一化 + 按行集合」：`ADD COLUMN` 只能追加，down 重建的
 // `group_id`/`outcome`/`reason` 必然拿到新 attnum（18/19/18），而 catalog 指纹刻意
 // 含 attnum、行序也由含 attnum 的整行文本决定 ⇒ 逐字节比较在这里是**错的判据**。
 // 本用例把这条纪律写进断言本身：`requireSameShapeIgnoringAttnum`。
+//
+// ⚠ 0012/0013 的 down 不重建列（只 DROP COLUMN），剩余列 attnum 不漂移 ⇒ 那两步
+// 用 `require.Equal(Static)` 的逐字节判据（更强，别为「统一」降级成归一化）。
 func TestProbeContractDownRestoresShape(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
@@ -170,16 +173,54 @@ INSERT INTO public.probe_rules (owner_uid, name, model, prompt, interval_s, kind
 VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 3);
 `)
 
-	_, err = Up(ctx, db, UpOptions{AllowContract: true})
+	// up 段分三段捕获（0011 是 contract，必须显式 AllowContract；0012/0013 是它之后
+	// 的连续 expand）：
+	contractRes, err := Up(ctx, db, UpOptions{Target: 11, AllowContract: true})
+	require.NoError(t, err)
+	require.Equal(t, int64(11), contractRes.To)
+	atContract11, err := Inspect(ctx, db)
+	require.NoError(t, err)
+
+	_, err = Up(ctx, db, UpOptions{Target: 12})
+	require.NoError(t, err)
+	at0012, err := Inspect(ctx, db)
+	require.NoError(t, err)
+
+	_, err = Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	require.NotEmpty(t, catalog.Missing(atExpand10, atHead), "前提：0011 真的删了对象")
 
-	rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	// —— down 段一：回滚 0013（usage_logs 表尾两列）⇒ 逐字节回到 at0012 ——
+	rolled13, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
-	require.Len(t, rolled.Rolled, 1)
-	require.Equal(t, int64(11), rolled.Rolled[0].Version, "回滚的是 0011")
+	require.Len(t, rolled13.Rolled, 1)
+	require.Equal(t, int64(13), rolled13.Rolled[0].Version, "回滚的是 0013")
+	after0013, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, at0012.Static, after0013.Static,
+		"0013 的 down 必须把 catalog 逐字节复原到 at0012")
+
+	// —— down 段二：回滚 0012（price_entries 1h 价列）⇒ 逐字节回到 0011 快照 ——
+	rolled12, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled12.Rolled, 1)
+	require.Equal(t, int64(12), rolled12.Rolled[0].Version, "回滚的是 0012")
+	frozen0011, err := Snapshot("0011")
+	require.NoError(t, err)
+	after0012, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, atContract11.Static, after0012.Static,
+		"0012 的 down 必须把 catalog 逐字节复原到 atContract11")
+	require.Equal(t, frozen0011.Static, after0012.Static,
+		"0012 的 down 之后必须与 0011 冻结快照逐字节相等")
+
+	// —— down 段三：回滚 0011（contract 的逆操作）⇒ 归一化后回到 atExpand10 ——
+	rolled11, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled11.Rolled, 1)
+	require.Equal(t, int64(11), rolled11.Rolled[0].Version, "回滚的是 0011")
 
 	after, err := Inspect(ctx, db)
 	require.NoError(t, err)
@@ -191,11 +232,13 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 3);
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM public.probe_rules`).Scan(&n))
 	require.Equal(t, 1, n)
 
-	// 回滚之后还能再升上去（contract 可重复执行）。
+	// 回滚之后还能再升上去（contract 可重复执行，0012/0013 的加列也随之重放）。
 	_, err = Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	again, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	require.Equal(t, atHead.Static, again.Static,
-		"down → up 之后必须回到同一个 head 形状（contract 幂等）")
+	// expand 加列被 down/up 之后 attnum 必变大（catalog 指纹含 attnum）⇒ 幂等断言
+	// 只能是归一化后按行集合相等。
+	requireSameShapeIgnoringAttnum(t, atHead, again,
+		"down → up 之后必须回到同一个 head 形状（contract 幂等；expand 加列的 attnum 必然漂移）")
 }

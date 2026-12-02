@@ -56,10 +56,14 @@ const (
 	FieldCacheReadTokens = "cache_read_tokens"
 	// FieldPriceCacheReadMillis holds the string denoting the price_cache_read_millis field in the database.
 	FieldPriceCacheReadMillis = "price_cache_read_millis"
+	// FieldCacheCreation1hTokens holds the string denoting the cache_creation_1h_tokens field in the database.
+	FieldCacheCreation1hTokens = "cache_creation_1h_tokens"
 	// FieldCacheCreationTokens holds the string denoting the cache_creation_tokens field in the database.
 	FieldCacheCreationTokens = "cache_creation_tokens"
 	// FieldPriceCacheCreationMillis holds the string denoting the price_cache_creation_millis field in the database.
 	FieldPriceCacheCreationMillis = "price_cache_creation_millis"
+	// FieldPriceCacheCreation1hMillis holds the string denoting the price_cache_creation_1h_millis field in the database.
+	FieldPriceCacheCreation1hMillis = "price_cache_creation_1h_millis"
 	// FieldCallCount holds the string denoting the call_count field in the database.
 	FieldCallCount = "call_count"
 	// FieldPricePerCallMillis holds the string denoting the price_per_call_millis field in the database.
@@ -112,8 +116,10 @@ var Columns = []string{
 	FieldTotalTokens,
 	FieldCacheReadTokens,
 	FieldPriceCacheReadMillis,
+	FieldCacheCreation1hTokens,
 	FieldCacheCreationTokens,
 	FieldPriceCacheCreationMillis,
+	FieldPriceCacheCreation1hMillis,
 	FieldCallCount,
 	FieldPricePerCallMillis,
 	FieldCost,
@@ -153,6 +159,8 @@ var (
 	DefaultTotalTokens int64
 	// DefaultCacheReadTokens holds the default value on creation for the "cache_read_tokens" field.
 	DefaultCacheReadTokens int64
+	// DefaultCacheCreation1hTokens holds the default value on creation for the "cache_creation_1h_tokens" field.
+	DefaultCacheCreation1hTokens int64
 	// DefaultCacheCreationTokens holds the default value on creation for the "cache_creation_tokens" field.
 	DefaultCacheCreationTokens int64
 	// DefaultCallCount holds the default value on creation for the "call_count" field.
@@ -315,6 +323,11 @@ func ByPriceCacheReadMillis(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldPriceCacheReadMillis, opts...).ToFunc()
 }
 
+// ByCacheCreation1hTokens orders the results by the cache_creation_1h_tokens field.
+func ByCacheCreation1hTokens(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCacheCreation1hTokens, opts...).ToFunc()
+}
+
 // ByCacheCreationTokens orders the results by the cache_creation_tokens field.
 func ByCacheCreationTokens(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCacheCreationTokens, opts...).ToFunc()
@@ -323,6 +336,11 @@ func ByCacheCreationTokens(opts ...sql.OrderTermOption) OrderOption {
 // ByPriceCacheCreationMillis orders the results by the price_cache_creation_millis field.
 func ByPriceCacheCreationMillis(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldPriceCacheCreationMillis, opts...).ToFunc()
+}
+
+// ByPriceCacheCreation1hMillis orders the results by the price_cache_creation_1h_millis field.
+func ByPriceCacheCreation1hMillis(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldPriceCacheCreation1hMillis, opts...).ToFunc()
 }
 
 // ByCallCount orders the results by the call_count field.
