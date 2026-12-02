@@ -386,6 +386,22 @@ test('状态格的 label 徽标统一 chip（命中只差高亮边框），且�
   // 账号页的 chip **全部是命中态**（只读派生 labels，不做「是否命中」判断）⇒ 同样恰好一处。
   assert.equal((accountsSrc.match(/border-foreground\/40/g) ?? []).length, 1,
     'accounts.tsx 的 chip 全是命中态 ⇒ 恰好一处高亮边框')
+  // 上面的计数只证明「全页只有一处」——它仍然允许那一处被搬到**声明态**（数量照样是 1）。
+  // 所以按**渲染点**再钉一次：命中态（状态格）区块内必须有，声明态（规则列表）区块内
+  // 必须没有。两条断言互补，不是替代。
+  const STATE_CELL_START = page.indexOf('labelEntries(cell.labels)')
+  const STATE_CELL_END = page.indexOf('renderFacts(cell)')
+  const DECLARED_START = page.indexOf('const renderLabels')
+  const DECLARED_END = page.indexOf('const renderFacts')
+  assert.ok(STATE_CELL_START > 0 && STATE_CELL_END > STATE_CELL_START,
+    '反空转：命中态（状态格）渲染区块必须真的截到了（锚点缺失不放过）')
+  assert.ok(DECLARED_START > 0 && DECLARED_END > DECLARED_START,
+    '反空转：声明态（规则列表）渲染区块必须真的截到了（锚点缺失不放过）')
+  const stateCell = page.slice(STATE_CELL_START, STATE_CELL_END)
+  const declaredBlock = page.slice(DECLARED_START, DECLARED_END)
+  assert.match(stateCell, /border-foreground\/40/, '命中态（状态格 chip）必须高亮')
+  assert.equal(declaredBlock.includes('border-foreground/40'), false,
+    '声明态（规则列表 chip）必须用默认边框')
   assert.equal(/entry\.degraded/.test(page), false, '页面不得按 label 分支（命中不是字段）')
   assert.equal(/probeConditions\.degraded/.test(page), false, '按 label 分支的 tooltip 已删除')
   // 文案一律 `key={value}`（chip 正文与 title 同形）。
@@ -399,9 +415,15 @@ test('状态格的 label 徽标统一 chip（命中只差高亮边框），且�
 // 的函数体结束（外层组件的两空格 `return (`），否则后面列表/状态格的 Badge 会让这条
 // 断言恒红（那些 Badge 是 D1 的**非例外**面）。
 const VERDICT_START = page.indexOf('const renderVerdictFacts')
-const verdictBlock = page.slice(VERDICT_START, page.indexOf('\n  return (', VERDICT_START))
+// 终点单独取变量并在 test 里断锚：内联 `page.indexOf(...)` 时锚点缺失会退化成
+// `slice(start, -1)`（＝截到倒数第二位）的近全页切片，后面的列表/状态格 Badge 就会被
+// 算进「纯文本区」，`<Badge` 缺席断言的失败归因指向错误的行。
+const VERDICT_END = page.indexOf('\n  return (', VERDICT_START)
+const verdictBlock = page.slice(VERDICT_START, VERDICT_END)
 
 test('D1 例外：verdict 区 label 保持纯文本 key=value（不引入 Badge）', () => {
+  assert.ok(VERDICT_START > 0 && VERDICT_END > VERDICT_START,
+    '锚点：renderVerdictFacts 与其外层 return ( 必须都存在')
   assert.ok(VERDICT_START > 0 && verdictBlock.length > 0, '反空转：verdict 区必须真的截到了')
   assert.ok(verdictBlock.includes('probeRules.verdict.labels'), '截到的片段必须覆盖 verdict 的 label 行')
   assert.ok(verdictBlock.includes('${entry.key}=${entry.value}'), 'verdict 区用纯文本 key=value 拼串')
