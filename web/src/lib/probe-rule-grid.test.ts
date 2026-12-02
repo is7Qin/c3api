@@ -444,6 +444,10 @@ const FORBIDDEN_TOKENS = [
   '0012', '0013', '契约', 'contract', 'spec', '快照', 'snapshot', '求值', '门禁', '迁移',
   'labels_corrupt', 'targets_corrupt', 'observed_at', 'probed_at', 'outcome', 'reason',
   'consecutive_failures', 'consecutive_answer_failures', 'latency_ms', 'preview_truncated',
+  // probe-label-copy A9（40 → 42）：`prompt` / `false` 是 wire 标识符，文案里不该出现裸值。
+  // 收口后两个命名空间的 zh/en 值里零命中（实测）。`unknown` 与 `label` **刻意不进表**：
+  // 它们在 en 的同命名空间里分别有 5 / 13 处合法产品词，进表只会假红。
+  'prompt', 'false',
   'DB', 'SQL', '后端', 'backend', '400', 'PUT', 'PATCH', 'fail-closed', '64 KiB',
   // 这条用转义写：A1 的源码门禁是全树 grep 这个词（**含测试文件**），黑名单自己命中
   // 自己就会逼出「给门禁加豁免」的下策。转义后运行时仍是同一个字符串，判别力不变。
@@ -463,6 +467,13 @@ function values(mod: Record<string, unknown>): string[] {
 }
 
 test('D7-a 两个 probe 命名空间的文案零禁用 token（中英各一份）', () => {
+  // A9：token 表自身也被钉住——**长度 + 成员双钉**。「顺手删一条换一条」会同时撞上
+  // 长度断言与下面的成员断言，表不会被悄悄改小。
+  assert.equal(FORBIDDEN_TOKENS.length, 42, 'A9: 禁用 token 表 40 → 42（prompt / false 进表）')
+  assert.ok(
+    FORBIDDEN_TOKENS.includes('prompt') && FORBIDDEN_TOKENS.includes('false'),
+    'A9: prompt 与 false 必须在表内',
+  )
   for (const [name, mod] of [['zh', zh], ['en', en]] as const) {
     const all = [...values(mod.probeRules), ...values(mod.probeConditions)]
     assert.ok(all.length > 100, `${name}: 反空转——两个命名空间必须真的被展开（实得 ${all.length} 条）`)
@@ -479,6 +490,36 @@ test('D7-a 两个 probe 命名空间的文案零禁用 token（中英各一份�
   // 这个功能」。正则贴着措辞的实际顺字，避免只匹配到单个词。
   assert.match(zh.probeRules.labels.empty, /答案匹配.*预填/, 'zh: labels.empty 必须保留「答案匹配 ⇒ 预填」的事实')
   assert.match(en.probeRules.labels.empty, /answer.*example label/i, 'en: labels.empty 必须保留「answer ⇒ 预填示例标签」的事实')
+})
+
+// spec probe-label-copy §5 A1–A4 + A8：四条既存文案残留的键级收口。
+// 每条都写成「正向 + 负向」成对：只钉负向会让「整句删掉」也算绿。
+test('A1–A4 + A8 四条文案残留收口 + D2 产品事实（中英成对）', () => {
+  // A1 zh subtitle：同命名空间内其它三处早就叫「提问」，这里不再用 wire 词 prompt。
+  assert.match(zh.probeRules.subtitle, /提问/, 'A1 zh: subtitle 必须用「提问」')
+  assert.equal(zh.probeRules.subtitle.includes('prompt'), false, 'A1 zh: subtitle 不得再出现 prompt')
+
+  // A2 zh 不暴露 wire 值 unknown/false；en 的 unknown 是产品词（spec §8 U1），只钉 false。
+  assert.equal(zh.probeRules.grid.assertionHint.includes('unknown'), false, 'A2 zh: assertionHint 不得出现 unknown')
+  assert.equal(zh.probeRules.grid.assertionHint.includes('false'), false, 'A2 zh: assertionHint 不得出现 false')
+  assert.equal(en.probeRules.grid.assertionHint.includes('false'), false, 'A2 en: assertionHint 不得出现 false')
+
+  // A3 verdict.labels 说的是「是什么」（服务端 Match 的结果），不是「怎么算出来的」。
+  assert.equal(zh.probeRules.verdict.labels, '命中标签', 'A3 zh: verdict.labels = 命中标签')
+  assert.equal(en.probeRules.verdict.labels, 'Matched labels', 'A3 en: verdict.labels = Matched labels')
+
+  // A4 zh emptyLabels：产品词「标签」，不再有裸英文标识符 label（en 不动，spec §8 U2）。
+  assert.match(zh.probeRules.verdict.emptyLabels, /标签/, 'A4 zh: emptyLabels 必须含「标签」')
+  assert.equal(zh.probeRules.verdict.emptyLabels.includes('label'), false, 'A4 zh: emptyLabels 不得含 label')
+
+  // A8 D2 的三条产品事实用正则**正向**钉住：措辞可以改，事实不可丢。
+  assert.match(zh.probeRules.grid.assertionHint, /可达性.*可用性/, 'A8 zh: 可达性形态等于可用性')
+  assert.match(zh.probeRules.grid.assertionHint, /截断.*未知/, 'A8 zh: 预览被截断 ⇒ 未知')
+  assert.match(zh.probeRules.grid.assertionHint, /未知.*不是.*不成立/, 'A8 zh: 未知 ≠ 不成立')
+  assert.match(en.probeRules.grid.assertionHint, /Reachability mirrors availability/, 'A8 en: reachability mirrors availability')
+  assert.match(en.probeRules.grid.assertionHint, /truncated/, 'A8 en: truncated ⇒ unknown')
+  // 引号做成可选（弯/直都算），抗排版漂移——别把断言绑死在一种引号上。
+  assert.match(en.probeRules.grid.assertionHint, /unknown["”]? is not/, 'A8 en: unknown is not …')
 })
 
 test('D7-b 两个页面源码零 degraded（含注释；大小写不敏感）', () => {
