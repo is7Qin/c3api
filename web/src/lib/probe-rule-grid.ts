@@ -320,7 +320,7 @@ export function expectRegexAllowed(kind: ProbeRuleKind): boolean {
 // label 面：**规则声明的数据**（spec probe-labels-picker §4.2 / §4.5）
 // ============================================================================
 //
-// label 从上一单的「硬编码单个 probe.quality=degraded + 专用阈值列」变成**每条规则
+// label 从早期实现的「硬编码单个 probe.quality=degraded + 专用阈值列」变成**每条规则
 // 声明的数据**：`key → { value, when }`，`when` 是 1..3 条封闭事实的 AND。
 //
 // 这一节只做**表单装配**（增删改一行 → 校验 → 序列化成 `ProbeRuleInput['labels']`

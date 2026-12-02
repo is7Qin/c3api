@@ -300,6 +300,7 @@ test('哑弹提示：min_consecutive_answer_failures 只在 answer kind 生效�
 // 但「读的是不是事实列 / 装配是否走 lib 纯函数」只有源码能表达。
 
 const page = readFileSync(new URL('../pages/probe-rules.tsx', import.meta.url), 'utf8')
+const accountsSrc = readFileSync(new URL('../pages/accounts.tsx', import.meta.url), 'utf8')
 
 test('页面不再读已删的 outcome/reason/degraded（状态格与测试回执两面）', () => {
   for (const re of [
@@ -378,6 +379,13 @@ test('列表行与状态格的 label 徽标走 labelEntries，脏值两件事各
 test('状态格的 label 徽标统一 chip（命中只差高亮边框），且截断占比读 preview_truncated', () => {
   // 命中态：统一 `variant="outline"` + 高亮边框；没有任何按 label 分支的渲染。
   assert.match(page, /variant="outline"[\s\S]{0,80}border-foreground\/40/, '命中态 label 用高亮边框')
+  // 两级 chip 由**渲染点**决定（不由函数决定）：高亮只给命中态，规则列表的**声明态**
+  // 用默认边框。全页恰好一处 = 没有第二处被顺手点亮。
+  assert.equal((page.match(/border-foreground\/40/g) ?? []).length, 1,
+    'probe-rules.tsx 只允许一处高亮边框（声明态 chip 用默认边框）')
+  // 账号页的 chip **全部是命中态**（只读派生 labels，不做「是否命中」判断）⇒ 同样恰好一处。
+  assert.equal((accountsSrc.match(/border-foreground\/40/g) ?? []).length, 1,
+    'accounts.tsx 的 chip 全是命中态 ⇒ 恰好一处高亮边框')
   assert.equal(/entry\.degraded/.test(page), false, '页面不得按 label 分支（命中不是字段）')
   assert.equal(/probeConditions\.degraded/.test(page), false, '按 label 分支的 tooltip 已删除')
   // 文案一律 `key={value}`（chip 正文与 title 同形）。
@@ -386,13 +394,25 @@ test('状态格的 label 徽标统一 chip（命中只差高亮边框），且�
   assert.match(page, /t\('probeRules\.summary\.truncatedHint'\)/, '分子/分母定义必须写进 i18n 并渲染')
 })
 
+// D1 的显式例外（用户裁决）：`verdict` 区（测试结果行）的 label 保持**纯文本**
+// `key=value`，不引入 Badge——紧凑事实行不该混进徽标。切片到 `renderVerdictFacts`
+// 的函数体结束（外层组件的两空格 `return (`），否则后面列表/状态格的 Badge 会让这条
+// 断言恒红（那些 Badge 是 D1 的**非例外**面）。
+const VERDICT_START = page.indexOf('const renderVerdictFacts')
+const verdictBlock = page.slice(VERDICT_START, page.indexOf('\n  return (', VERDICT_START))
+
+test('D1 例外：verdict 区 label 保持纯文本 key=value（不引入 Badge）', () => {
+  assert.ok(VERDICT_START > 0 && verdictBlock.length > 0, '反空转：verdict 区必须真的截到了')
+  assert.ok(verdictBlock.includes('probeRules.verdict.labels'), '截到的片段必须覆盖 verdict 的 label 行')
+  assert.ok(verdictBlock.includes('${entry.key}=${entry.value}'), 'verdict 区用纯文本 key=value 拼串')
+  assert.equal(verdictBlock.includes('<Badge'), false, 'verdict 区 label 必须是纯文本（D1 例外）')
+})
+
 // ============================================================================
 // 文案与页面形状的 tripwire（spec probe-label-ui §8 A5 / A2 / A8 / A13）
 // ============================================================================
 
-const accountsSrc = readFileSync(new URL('../pages/accounts.tsx', import.meta.url), 'utf8')
-const pageSrc = page
-const rulesSrc = readFileSync(new URL('../pages/probe-rules.tsx', import.meta.url), 'utf8')
+// 两个页面的源码只读一次（上面的 `page`/`accountsSrc`），这里不再重复读盘。
 
 // D4 的禁用 token（中英成对，**大小写敏感子串**）。只扫 `probeRules`/`probeConditions`
 // 两个命名空间的**值**，不扫键名——`snapshotHint`/`corruptHint` 这类键名本身含 token，
@@ -411,11 +431,11 @@ const FORBIDDEN_TOKENS = [
 ] as const
 
 /** 递归收集一个命名空间下所有**值**（键名不参与，见上）。 */
-function values(mod: Record<string, unknown>, path: string[] = []): string[] {
+function values(mod: Record<string, unknown>): string[] {
   const out: string[] = []
-  for (const [k, v] of Object.entries(mod)) {
+  for (const v of Object.values(mod)) {
     if (typeof v === 'string') out.push(v)
-    else if (v && typeof v === 'object') out.push(...values(v as Record<string, unknown>, [...path, k]))
+    else if (v && typeof v === 'object') out.push(...values(v as Record<string, unknown>))
   }
   return out
 }
@@ -432,19 +452,24 @@ test('D7-a 两个 probe 命名空间的文案零禁用 token（中英各一份�
   // 键级等式（用户可见的产品词，不是过程词）。
   assert.equal(zh.probeRules.labels.title, '标签')
   assert.equal(en.probeRules.labels.title, 'Labels')
+  // U1 的事实护栏：**新建 answer 规则会预填一条示例标签**（表单初值的便利，不是遗留）。
+  // 措辞可以改，但这条产品事实必须还在文案里——否则「空 = 合法状态」会被读成「没有标签
+  // 这个功能」。正则贴着措辞的实际顺字，避免只匹配到单个词。
+  assert.match(zh.probeRules.labels.empty, /答案匹配.*预填/, 'zh: labels.empty 必须保留「答案匹配 ⇒ 预填」的事实')
+  assert.match(en.probeRules.labels.empty, /answer.*example label/i, 'en: labels.empty 必须保留「answer ⇒ 预填示例标签」的事实')
 })
 
 test('D7-b 两个页面源码零 degraded（含注释；大小写不敏感）', () => {
   // 页面是展示层：`degraded` 这个词（契约字段名/历史词汇）一律不得出现在用户可见的
   // 源码里——包括注释，因为注释是下一个改动者的口径来源。
   assert.equal(/degraded/i.test(accountsSrc), false, 'accounts.tsx 不得出现 degraded')
-  assert.equal(/degraded/i.test(pageSrc), false, 'probe-rules.tsx 不得出现 degraded')
+  assert.equal(/degraded/i.test(page), false, 'probe-rules.tsx 不得出现 degraded')
   // 反空转：两个页面都真的读到了。
-  assert.ok(accountsSrc.length > 10_000 && pageSrc.length > 10_000)
+  assert.ok(accountsSrc.length > 10_000 && page.length > 10_000)
 })
 
 test('D7-c 摘要区只剩两张卡 + 两列', () => {
-  const src = rulesSrc
+  const src = page
   const a = src.indexOf('probeRules.summary.rules')
   const b = src.indexOf('probeRules.summary.truncatedHint') + 'probeRules.summary.truncatedHint'.length
   const block = src.slice(src.lastIndexOf('<div className="grid', a), b)

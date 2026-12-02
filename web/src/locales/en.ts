@@ -25,7 +25,7 @@ export default {
   },
   "probeConditions": {
     "title": "Probe conditions",
-    "snapshotHint": "Condition items and labels come from the same round of observations. For a minute or two after a probe they may not have caught up with each other — refresh and they will; this is not an error.",
+    "snapshotHint": "Condition items and labels come from the same round of observations. Right after a probe they may not have refreshed yet — within one probe interval the two may differ; this is not an error.",
     "empty": "No enabled rule has probed this account yet",
     "never": "never",
     "observedAt": "Last observed",
