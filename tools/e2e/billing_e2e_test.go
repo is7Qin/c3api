@@ -496,6 +496,9 @@ func TestBillingE2E(t *testing.T) {
 		"OutputPerM":     float64(10.0),
 		"CacheReadPerM":  float64(0.25),
 		"CacheWritePerM": float64(1.25),
+		// spec 2026-12-01-cache-ttl-billing：1h 键 5e-6 USD/token ×1e11 = 500000 毫分
+		// → API 回显 5.0 USD/1M。它**不**生成变体（下面仍断言恰 4 条）。
+		"CacheWrite1hPerM": float64(5.0),
 	} {
 		got, ok := row[field]
 		require.True(t, ok, "litellm 行含 %s", field)

@@ -1805,20 +1805,23 @@ type OverviewTrend struct {
 
 // PriceEntry defines model for PriceEntry.
 type PriceEntry struct {
-	CacheReadPerM  *float64       `json:"CacheReadPerM"`
-	CacheWritePerM *float64       `json:"CacheWritePerM"`
-	CreatedAt      time.Time      `json:"CreatedAt"`
-	ImgInTokPerM   *float64       `json:"ImgInTokPerM"`
-	ImgOutTokPerM  *float64       `json:"ImgOutTokPerM"`
-	InputPerM      *float64       `json:"InputPerM"`
-	Mode           PriceEntryMode `json:"Mode"`
-	Model          string         `json:"Model"`
-	OutputPerM     *float64       `json:"OutputPerM"`
-	PricePerCall   *float64       `json:"PricePerCall"`
-	PricePerImage  *float64       `json:"PricePerImage"`
-	Provider       *Provider      `json:"Provider"`
-	Source         PricingSource  `json:"Source"`
-	UpdatedAt      time.Time      `json:"UpdatedAt"`
+	CacheReadPerM *float64 `json:"CacheReadPerM"`
+
+	// CacheWrite1hPerM Anthropic 缓存写入 1h TTL 单价（USD/1M tokens；5m 写入用 CacheWritePerM）。null = 未发布 1h 价（成本回退 5m 价）；0 = 显式免费。
+	CacheWrite1hPerM *float64       `json:"CacheWrite1hPerM"`
+	CacheWritePerM   *float64       `json:"CacheWritePerM"`
+	CreatedAt        time.Time      `json:"CreatedAt"`
+	ImgInTokPerM     *float64       `json:"ImgInTokPerM"`
+	ImgOutTokPerM    *float64       `json:"ImgOutTokPerM"`
+	InputPerM        *float64       `json:"InputPerM"`
+	Mode             PriceEntryMode `json:"Mode"`
+	Model            string         `json:"Model"`
+	OutputPerM       *float64       `json:"OutputPerM"`
+	PricePerCall     *float64       `json:"PricePerCall"`
+	PricePerImage    *float64       `json:"PricePerImage"`
+	Provider         *Provider      `json:"Provider"`
+	Source           PricingSource  `json:"Source"`
+	UpdatedAt        time.Time      `json:"UpdatedAt"`
 }
 
 // PriceEntryMode defines model for PriceEntry.Mode.
@@ -1832,15 +1835,18 @@ type PriceEntryListResponse struct {
 
 // PriceEntryUpsert defines model for PriceEntryUpsert.
 type PriceEntryUpsert struct {
-	CacheReadPerM  *float64             `json:"cache_read_per_m"`
-	CacheWritePerM *float64             `json:"cache_write_per_m"`
-	ImgInTokPerM   *float64             `json:"img_in_tok_per_m"`
-	ImgOutTokPerM  *float64             `json:"img_out_tok_per_m"`
-	InputPerM      *float64             `json:"input_per_m"`
-	Mode           PriceEntryUpsertMode `json:"mode"`
-	OutputPerM     *float64             `json:"output_per_m"`
-	PricePerCall   *float64             `json:"price_per_call"`
-	PricePerImage  *float64             `json:"price_per_image"`
+	CacheReadPerM *float64 `json:"cache_read_per_m"`
+
+	// CacheWrite1hPerM 1h 缓存写价（USD/1M tokens）；省略/null = 清空（成本回退 5m 价），0 = 显式免费
+	CacheWrite1hPerM *float64             `json:"cache_write_1h_per_m"`
+	CacheWritePerM   *float64             `json:"cache_write_per_m"`
+	ImgInTokPerM     *float64             `json:"img_in_tok_per_m"`
+	ImgOutTokPerM    *float64             `json:"img_out_tok_per_m"`
+	InputPerM        *float64             `json:"input_per_m"`
+	Mode             PriceEntryUpsertMode `json:"mode"`
+	OutputPerM       *float64             `json:"output_per_m"`
+	PricePerCall     *float64             `json:"price_per_call"`
+	PricePerImage    *float64             `json:"price_per_image"`
 }
 
 // PriceEntryUpsertMode defines model for PriceEntryUpsert.Mode.

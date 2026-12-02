@@ -13,8 +13,18 @@ export type CatalogModel = components['schemas']['CatalogModel']
 export type CatalogVariant = components['schemas']['CatalogVariant']
 
 // 价格分量键（决定 i18n label + 单位）：token/image 系 token 价 → $/M；
-// perCall → $/次；perImage → $/张。
-export type PriceRowKey = 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'perCall' | 'imgIn' | 'imgOut' | 'perImage'
+// perCall → $/次；perImage → $/张。cacheWrite1h 是 1h TTL 缓存写的独立分量
+// （spec 2026-12-01-cache-ttl-billing；组覆盖/变体不作用于它）。
+export type PriceRowKey =
+  | 'input'
+  | 'output'
+  | 'cacheRead'
+  | 'cacheWrite'
+  | 'cacheWrite1h'
+  | 'perCall'
+  | 'imgIn'
+  | 'imgOut'
+  | 'perImage'
 export type PriceRowUnit = 'perM' | 'perCall' | 'perImage'
 export interface PriceRow {
   key: PriceRowKey
@@ -36,7 +46,7 @@ export function filterCatalog(groups: CatalogGroup[], query: string): CatalogGro
 }
 
 // priceRows 按 Mode 决定展示的价格分量（顺序固定）：
-//   token → 输入/输出/缓存读/缓存写（$/M）
+//   token → 输入/输出/缓存读/缓存写/缓存写 1h（$/M）
 //   call  → 按次价（$/次）
 //   image → 图像 in/out token 价（$/M）+ 按张价（$/张）
 // Mode=null（无价模型）或未知 → 空数组（调用方显示 —）。
@@ -48,6 +58,7 @@ export function priceRows(m: CatalogModel): PriceRow[] {
         { key: 'output', unit: 'perM', value: m.OutputPerM },
         { key: 'cacheRead', unit: 'perM', value: m.CacheReadPerM },
         { key: 'cacheWrite', unit: 'perM', value: m.CacheWritePerM },
+        { key: 'cacheWrite1h', unit: 'perM', value: m.CacheWrite1hPerM },
       ]
     case 'call':
       return [{ key: 'perCall', unit: 'perCall', value: m.PricePerCall }]

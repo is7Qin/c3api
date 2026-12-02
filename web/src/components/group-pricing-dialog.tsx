@@ -284,6 +284,7 @@ export function GroupPricingDialog({
                         <TableHead className="text-right">{t('pricing.table.completion')}</TableHead>
                         <TableHead className="text-right">{t('pricing.table.cacheRead')}</TableHead>
                         <TableHead className="text-right">{t('pricing.table.cacheWrite')}</TableHead>
+                        <TableHead className="text-right" title="USD/1M tokens">{t('pricing.table.cacheWrite1h')}</TableHead>
                         <TableHead>{t('pricing.table.source')}</TableHead>
                         <TableHead>{t('pricing.table.provider')}</TableHead>
                         <TableHead>{t('pricing.table.updatedAt')}</TableHead>
@@ -306,6 +307,7 @@ export function GroupPricingDialog({
                         <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.OutputPerM)}</TableCell>
                         <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.CacheReadPerM)}</TableCell>
                         <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.CacheWritePerM)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatPricePerMillion(p.CacheWrite1hPerM)}</TableCell>
                         <TableCell className="text-xs text-muted-foreground">{t(`pricing.source.${p.Source}`)}</TableCell>
                         <TableCell className="max-w-32 truncate" title={p.Provider ?? undefined}>{p.Provider || '—'}</TableCell>
                         <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{formatDateTime(p.UpdatedAt)}</TableCell>
@@ -477,6 +479,7 @@ export function GroupPricingDialog({
                       <span>{t('pricing.completionLabel')}: {formatPricePerMillion(editorTarget.baseEntry.OutputPerM)}</span>
                       <span>{t('pricing.cacheReadLabel')}: {formatPricePerMillion(editorTarget.baseEntry.CacheReadPerM)}</span>
                       <span>{t('pricing.cacheWriteLabel')}: {formatPricePerMillion(editorTarget.baseEntry.CacheWritePerM)}</span>
+                      <span>{t('pricing.cacheWrite1hLabel')}: {formatPricePerMillion(editorTarget.baseEntry.CacheWrite1hPerM)}</span>
                     </>
                   )}
                 </div>

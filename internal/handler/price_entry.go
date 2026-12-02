@@ -71,8 +71,9 @@ func (h *AdminAPI) PutPriceEntry(w http.ResponseWriter, r *http.Request, params 
 		Model: params.Model, Mode: domain.PriceMode(in.Mode),
 		InputPerM: usdToMillisPtr(in.InputPerM), OutputPerM: usdToMillisPtr(in.OutputPerM),
 		CacheReadPerM: usdToMillisPtr(in.CacheReadPerM), CacheWritePerM: usdToMillisPtr(in.CacheWritePerM),
-		PricePerCall: usdPerCallToMilliPtr(in.PricePerCall),
-		ImgInTokPerM: usdToMillisPtr(in.ImgInTokPerM), ImgOutTokPerM: usdToMillisPtr(in.ImgOutTokPerM),
+		CacheWrite1hPerM: usdToMillisPtr(in.CacheWrite1hPerM),
+		PricePerCall:     usdPerCallToMilliPtr(in.PricePerCall),
+		ImgInTokPerM:     usdToMillisPtr(in.ImgInTokPerM), ImgOutTokPerM: usdToMillisPtr(in.ImgOutTokPerM),
 		PricePerImage: usdPerImageToMilliPtr(in.PricePerImage),
 	}
 	p, err := h.svc.UpsertPriceEntry(r.Context(), m)
@@ -213,8 +214,9 @@ func toAPIPriceEntry(p *domain.PriceEntry) PriceEntry {
 		Model: p.Model, Mode: PriceEntryMode(p.Mode),
 		InputPerM: millisToUSDPtr(p.InputPerM), OutputPerM: millisToUSDPtr(p.OutputPerM),
 		CacheReadPerM: millisToUSDPtr(p.CacheReadPerM), CacheWritePerM: millisToUSDPtr(p.CacheWritePerM),
-		PricePerCall: milliPerCallToUSDPtr(p.PricePerCall),
-		ImgInTokPerM: millisToUSDPtr(p.ImgInTokPerM), ImgOutTokPerM: millisToUSDPtr(p.ImgOutTokPerM),
+		CacheWrite1hPerM: millisToUSDPtr(p.CacheWrite1hPerM),
+		PricePerCall:     milliPerCallToUSDPtr(p.PricePerCall),
+		ImgInTokPerM:     millisToUSDPtr(p.ImgInTokPerM), ImgOutTokPerM: millisToUSDPtr(p.ImgOutTokPerM),
 		PricePerImage: milliPerImageToUSDPtr(p.PricePerImage),
 		Provider:      (*Provider)(p.Provider), Source: PricingSource(p.Source),
 		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,

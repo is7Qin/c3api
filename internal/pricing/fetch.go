@@ -66,32 +66,37 @@ func (f *httpFetcher) Fetch(ctx context.Context, sourceURL string) (*FetchResult
 }
 
 type litellmEntry struct {
-	InputCostPerToken                    *float64               `json:"input_cost_per_token"`
-	OutputCostPerToken                   *float64               `json:"output_cost_per_token"`
-	CacheReadInputTokenCost              *float64               `json:"cache_read_input_token_cost"`
-	CacheCreationInputTokenCost          *float64               `json:"cache_creation_input_token_cost"`
-	InputCostPerTokenPriority            *float64               `json:"input_cost_per_token_priority"`
-	OutputCostPerTokenPriority           *float64               `json:"output_cost_per_token_priority"`
-	CacheReadInputTokenCostPriority      *float64               `json:"cache_read_input_token_cost_priority"`
-	CacheCreationInputTokenCostPriority  *float64               `json:"cache_creation_input_token_cost_priority"`
-	InputCostPerTokenFlex                *float64               `json:"input_cost_per_token_flex"`
-	OutputCostPerTokenFlex               *float64               `json:"output_cost_per_token_flex"`
-	CacheReadInputTokenCostFlex          *float64               `json:"cache_read_input_token_cost_flex"`
-	CacheCreationInputTokenCostFlex      *float64               `json:"cache_creation_input_token_cost_flex"`
-	InputCostPerTokenUltrafast           *float64               `json:"input_cost_per_token_ultrafast"`
-	OutputCostPerTokenUltrafast          *float64               `json:"output_cost_per_token_ultrafast"`
-	CacheReadInputTokenCostUltrafast     *float64               `json:"cache_read_input_token_cost_ultrafast"`
-	CacheCreationInputTokenCostUltrafast *float64               `json:"cache_creation_input_token_cost_ultrafast"`
-	ProviderSpecificEntry                *providerSpecificEntry `json:"provider_specific_entry"`
-	MaxInputTokens                       *float64               `json:"max_input_tokens"`
-	MaxOutputTokens                      *float64               `json:"max_output_tokens"`
-	Provider                             *string                `json:"litellm_provider"`
-	Mode                                 *string                `json:"mode"`
-	SupportsPromptCaching                *bool                  `json:"supports_prompt_caching"`
-	InputCostPerImageToken               *float64               `json:"input_cost_per_image_token"`
-	OutputCostPerImageToken              *float64               `json:"output_cost_per_image_token"`
-	OutputCostPerImage                   *float64               `json:"output_cost_per_image"`
-	InputCostPerQuery                    *float64               `json:"input_cost_per_query"`
+	InputCostPerToken                    *float64 `json:"input_cost_per_token"`
+	OutputCostPerToken                   *float64 `json:"output_cost_per_token"`
+	CacheReadInputTokenCost              *float64 `json:"cache_read_input_token_cost"`
+	CacheCreationInputTokenCost          *float64 `json:"cache_creation_input_token_cost"`
+	InputCostPerTokenPriority            *float64 `json:"input_cost_per_token_priority"`
+	OutputCostPerTokenPriority           *float64 `json:"output_cost_per_token_priority"`
+	CacheReadInputTokenCostPriority      *float64 `json:"cache_read_input_token_cost_priority"`
+	CacheCreationInputTokenCostPriority  *float64 `json:"cache_creation_input_token_cost_priority"`
+	InputCostPerTokenFlex                *float64 `json:"input_cost_per_token_flex"`
+	OutputCostPerTokenFlex               *float64 `json:"output_cost_per_token_flex"`
+	CacheReadInputTokenCostFlex          *float64 `json:"cache_read_input_token_cost_flex"`
+	CacheCreationInputTokenCostFlex      *float64 `json:"cache_creation_input_token_cost_flex"`
+	InputCostPerTokenUltrafast           *float64 `json:"input_cost_per_token_ultrafast"`
+	OutputCostPerTokenUltrafast          *float64 `json:"output_cost_per_token_ultrafast"`
+	CacheReadInputTokenCostUltrafast     *float64 `json:"cache_read_input_token_cost_ultrafast"`
+	CacheCreationInputTokenCostUltrafast *float64 `json:"cache_creation_input_token_cost_ultrafast"`
+	// CacheCreationInputTokenCostAbove1hr 是 LiteLLM 的 **1h TTL** 缓存写价键
+	// （spec 2026-12-01-cache-ttl-billing R2.1；LiteLLM PR #14620）。只落
+	// PriceEntry.CacheWrite1hPerM 基底，**不**映射进任何 tier/above/fast 变体
+	// （N4：变体效果表只有 8 个分量，1h 价由基底独有）。
+	CacheCreationInputTokenCostAbove1hr *float64               `json:"cache_creation_input_token_cost_above_1hr"`
+	ProviderSpecificEntry               *providerSpecificEntry `json:"provider_specific_entry"`
+	MaxInputTokens                      *float64               `json:"max_input_tokens"`
+	MaxOutputTokens                     *float64               `json:"max_output_tokens"`
+	Provider                            *string                `json:"litellm_provider"`
+	Mode                                *string                `json:"mode"`
+	SupportsPromptCaching               *bool                  `json:"supports_prompt_caching"`
+	InputCostPerImageToken              *float64               `json:"input_cost_per_image_token"`
+	OutputCostPerImageToken             *float64               `json:"output_cost_per_image_token"`
+	OutputCostPerImage                  *float64               `json:"output_cost_per_image"`
+	InputCostPerQuery                   *float64               `json:"input_cost_per_query"`
 }
 
 type providerSpecificEntry struct {
@@ -178,6 +183,12 @@ func parsePriceEntry(model string, raw json.RawMessage, log *logx.Logger) (*doma
 	}
 	if v := cacheCost(e.CacheCreationInputTokenCost); v != nil {
 		pe.CacheWritePerM = v
+	}
+	// 1h 缓存写价：只认 above_1hr 键（LiteLLM 把 1h 写入按 ×2 基础输入价标在这个
+	// 键上，不是 cache_creation_input_token_cost 的 tier 变体）。≤0/NaN/Inf → nil
+	// （未发布；成本面回退 5m 价）。
+	if v := cacheCost(e.CacheCreationInputTokenCostAbove1hr); v != nil {
+		pe.CacheWrite1hPerM = v
 	}
 	if t := windowTokens(e.MaxInputTokens); t > 0 {
 		pe.MaxInputTokens = &t

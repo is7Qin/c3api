@@ -44,13 +44,18 @@ func (m PriceMode) Valid() bool {
 
 // PriceEntry 统一价格条目：每模型一行，mode 声明主计费方式但分量跨模式可选配。
 type PriceEntry struct {
-	ID                    int64
-	Model                 string
-	Mode                  PriceMode
-	InputPerM             *int64 // 毫分/1M tokens；mode=token 必填
-	OutputPerM            *int64
-	CacheReadPerM         *int64
-	CacheWritePerM        *int64
+	ID             int64
+	Model          string
+	Mode           PriceMode
+	InputPerM      *int64 // 毫分/1M tokens；mode=token 必填
+	OutputPerM     *int64
+	CacheReadPerM  *int64
+	CacheWritePerM *int64
+	// CacheWrite1hPerM Anthropic 缓存写入 **1h TTL** 单价（毫分/1M tokens，未打折）；
+	// 5m 写入用 CacheWritePerM（spec 2026-12-01-cache-ttl-billing R2.1）。
+	// NULL = 价表未发布 1h 价（成本按 5m 价回退）；0 = 手工价显式免费（不触发回退）。
+	// **不参与** PriceVariant/分组覆盖的效果字段表（N4：变体只作用于 8 个分量）。
+	CacheWrite1hPerM      *int64
 	PricePerCall          *int64 // 毫分/次；mode=call 必填
 	ImgInTokPerM          *int64 // 毫分/1M image tokens
 	ImgOutTokPerM         *int64
@@ -96,12 +101,15 @@ type ResolvedPrices struct {
 	OutputPerM     *int64
 	CacheReadPerM  *int64
 	CacheWritePerM *int64
-	PricePerCall   *int64
-	ImgInTokPerM   *int64
-	ImgOutTokPerM  *int64
-	PricePerImage  *int64
-	VariantSeq     *int // 命中变体 seq，无命中 nil
-	Provider       *string
+	// CacheWrite1hPerM 1h 缓存写价：**恒等于 entry 基底值**，不被变体/组覆盖的
+	// mult/set 表触碰（N4）。nil 语义见 PriceEntry.CacheWrite1hPerM。
+	CacheWrite1hPerM *int64
+	PricePerCall     *int64
+	ImgInTokPerM     *int64
+	ImgOutTokPerM    *int64
+	PricePerImage    *int64
+	VariantSeq       *int // 命中变体 seq，无命中 nil
+	Provider         *string
 }
 
 const CodexSearchModel = "codex-search"

@@ -25,11 +25,14 @@ func ResolveEntryPrices(entry *PriceEntry, variants []*PriceVariant, tier string
 		OutputPerM:     entry.OutputPerM,
 		CacheReadPerM:  entry.CacheReadPerM,
 		CacheWritePerM: entry.CacheWritePerM,
-		PricePerCall:   entry.PricePerCall,
-		ImgInTokPerM:   entry.ImgInTokPerM,
-		ImgOutTokPerM:  entry.ImgOutTokPerM,
-		PricePerImage:  entry.PricePerImage,
-		Provider:       entry.Provider,
+		// 1h 缓存写价**只**取基底：变体的 mult/set 效果表（8 分量）不触碰它（N4），
+		// 语义判别由 TestResolvePricesCacheWrite1h 的 tier/above/fast 用例钉住。
+		CacheWrite1hPerM: entry.CacheWrite1hPerM,
+		PricePerCall:     entry.PricePerCall,
+		ImgInTokPerM:     entry.ImgInTokPerM,
+		ImgOutTokPerM:    entry.ImgOutTokPerM,
+		PricePerImage:    entry.PricePerImage,
+		Provider:         entry.Provider,
 	}
 	for _, v := range variants {
 		if !variantMatches(v, tier, promptTokens, at) {
