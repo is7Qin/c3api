@@ -493,7 +493,7 @@ test('D7-a 两个 probe 命名空间的文案零禁用 token（中英各一份�
 })
 
 // spec probe-label-copy §5 A1–A4 + A8/A10：四条既存文案残留的键级收口。
-// 每条都写成「正向 + 负向」成对：只钉负向会让「整句删掉」也算绿。
+// 每条都写成「正向 + 负向」成对：只钉负向会让「整句删除」也算绿（正向闸拦）。
 test('A1–A4 + A8/A10 四条文案残留收口 + D2 产品事实（中英成对）', () => {
   // A1 zh subtitle：同命名空间内其它三处早就叫「提问」，这里不再用 wire 词 prompt。
   assert.match(zh.probeRules.subtitle, /提问/, 'A1 zh: subtitle 必须用「提问」')
@@ -515,16 +515,24 @@ test('A1–A4 + A8/A10 四条文案残留收口 + D2 产品事实（中英成对
   // A8 D2 的三条产品事实必须**判别事实**，不能只钉正向——`/截断.*未知/` 这种写法在
   // 「截断 ⇒ 不成立」的事实反转下照样绿（B 裁实测：三条断言全绿而事实已反转）。
   // 因此每条事实「正向 + 反向闸」成对，作用域止于同一个子句（`[^。—]`，不跨句/不跨破折号）：
-  // 只钉正向会同时放过「事实反转」与「整句删掉」。
-  // 事实词（截断/未知/不成立/truncated/unknown/fails）是 D2 逐字规定的**措辞钉**：
+  // 只钉正向会放过「事实反转」；只钉反向闸会放过「整句删除」（正向闸负责）。
+  // 事实词是 D2 逐字规定的**措辞钉**，清单：截断/未知/不成立/未成功、truncated/unknown/fails、
+  // 等于可用性、Reachability mirrors availability、`“unknown” is not “fails”`、
+  // 是「未知」——「未知」（A10 钉的是引号对称）。
   // 对它们做同义改写变红是预期，不得为「变绿」放宽断言；连接词（不是/不等于/并非、
-  // 不/非）允许同义改写，M7/M7b 必须仍绿。
+  // 不/非）允许同义改写（不是→不等于/并非 的同义改写必须仍绿）。
   const zhHint = zh.probeRules.grid.assertionHint
   const enHint = en.probeRules.grid.assertionHint
   assert.match(zhHint, /可达性[^。—]*等于可用性/, 'A8 zh: 可达性形态等于可用性')
   assert.equal(/可达性[^。—]*(?:不|非)等于可用性/.test(zhHint), false, 'A8 zh: 禁止「可达性不等于可用性」')
   assert.match(zhHint, /截断[^。—]*未知/, 'A8 zh: 预览被截断 ⇒ 未知')
   assert.equal(/截断[^。—]*成立/.test(zhHint), false, 'A8 zh: 截断不得推出「成立/不成立」')
+  // 「未成功」是 D2 的另一半（B1）：与「截断」同形成对，只钉「截断」那半会放过事实反转。
+  // en 的语序是「“unknown” … failed」，正向必须顺着语序写；反过来跨 `—` 永不命中。
+  assert.match(zhHint, /未成功[^。—]*未知/, 'A8 zh: 探测未成功 ⇒ 未知')
+  assert.equal(/未成功[^。—]*成立/.test(zhHint), false, 'A8 zh: 未成功不得推出「成立/不成立」')
+  assert.match(enHint, /“unknown”[^.—]*failed/, 'A8 en: 探测未成功 ⇒ unknown')
+  assert.equal(/failed[^.—]*(?:holds|“fails”)/.test(enHint), false, 'A8 en: 未成功不得推出「成立/fails」')
   assert.match(zhHint, /未知[^。—]*(?:不是|不等于|并非)[^。—]*不成立/, 'A8 zh: 未知 ≠ 不成立')
   // A10 B-3：同一句里两次提及「未知」都必须带「」——只测 `——「未知」` 挡不住首提及丢引号。
   assert.match(zhHint, /是「未知」——「未知」/, 'A10 zh: 同一句两次提及都带「」')
