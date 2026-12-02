@@ -19,7 +19,9 @@ import (
 	"github.com/is7qin/c3api/internal/repository"
 )
 
-func TestPriceEntryManualCacheWrite1hValidation(t *testing.T) {
+// TestPriceEntryNegative1hRejected 是 spec §6.1 #25 的命名落点（R2.5：负值 400 且
+// 不落库）；同文件的 nil / 0 / 正价子用例是补充合法路径。
+func TestPriceEntryNegative1hRejected(t *testing.T) {
 	ctx := context.Background()
 	in, out := int64(300_000), int64(1_500_000)
 
