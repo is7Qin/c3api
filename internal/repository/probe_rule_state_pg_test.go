@@ -898,12 +898,15 @@ func TestProbeTargetsCrossTenant(t *testing.T) {
 //   - **阈值边界**：ruleA 的阈值是 1，`0 >= 1` 反例（a2）必须不命中——阈值 0 会让判据
 //     恒真，那是「看起来更宽松的配置把标识变成噪声」。
 //   - **AND 关系**：ruleF 同时要求两个事实，缺一格的格（f1）必须不命中。
-//   - **脏 spec**：ruleDirtyNull/ruleDirtyWhen 的 labels 顶层是 object 但内层非法（spec
-//     为 null、when 是字符串）——它们**真的能入库**（0012 的 CHECK 只兜 object），四个
-//     类型门就是为它们写的；Go 侧对应 `LabelsCorrupt`（Labels 置空 ⇒ Match 不产出）。
-//     ⚠ 这两格必须挂在**没有竞争声明**的账号上（a2 与 wDirty）：`(c)` 支路按**账号聚合
-//     后的 map** 对撞，脏格若和一条合法产出同 key/value 的规则同账号，伪命中会被折叠成
-//     健康值 ⇒ 只删 `(c)` 的 when 门时用例照旧绿（B 裁 I-2 实测）。
+//   - **脏 spec**：ruleDirtyNull/ruleDirtyWhen/ruleDirtyNum 的 labels 顶层是 object 但内层
+//     非法（spec 为 null、when 是字符串、阈值是字符串）——它们**真的能入库**（0012 的
+//     CHECK 只兜 object），四个类型门就是为它们写的；Go 侧对应 `LabelsCorrupt`（Labels
+//     置空 ⇒ Match 不产出）。ruleDirtyNum 专钉 ④ `jsonb_typeof(...)='number'` 门在 `(a)`
+//     面上的失效模式（**500**，不是 fail-open）：删掉那道门 ⇒ 过滤整页 22P02（P7 整支
+//     评审 O-1——此前 `(a)` 面这道门**没有**任何断言能杀，删掉整包照旧绿）。
+//     ⚠ 这三格必须挂在**没有竞争声明**的账号上（a2 / wDirty / wDirtyNum）：`(c)` 支路按
+//     **账号聚合后的 map** 对撞，脏格若和一条合法产出同 key/value 的规则同账号，伪命中会
+//     被折叠成健康值 ⇒ 只删 `(c)` 的 when 门时用例照旧绿（B 裁 I-2 实测）。
 func TestLabelsSQLMatchesDomain(t *testing.T) {
 	repos := newPGRepos(t)
 	tpl := seedPGTemplate(t, repos)
@@ -924,6 +927,9 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 	// wDirty 只挂脏 ruleDirtyWhen 的格：(c) 面的伪命中在这里**没有**同 key 的健康声明可
 	// 折叠 ⇒ 「删掉 `jsonb_typeof(l.spec->'when')='object'`」必须把它打红。
 	wDirty := seedPGAccount(t, repos, tpl.ID, "lab-dirty-when")
+	// wDirtyNum 只挂脏 ruleDirtyNum 的格：阈值是字符串（`min_latency_ms: "abc"`）——
+	// (a) 面 ④ 号门的杀手，见下方「A6 ④(a)」注释块。
+	wDirtyNum := seedPGAccount(t, repos, tpl.ID, "lab-dirty-num")
 
 	ruleA := seedProbeRuleWithLabels(t, repos, "lab-rule-a", domain.ProbeKindAnswer,
 		qualityLabels(1))
@@ -945,6 +951,8 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 	ruleDirtyNull := seedProbeRuleWithLabels(t, repos, "lab-rule-dirty-null",
 		domain.ProbeKindAnswer, seedQualityLabels(1))
 	ruleDirtyWhen := seedProbeRuleWithLabels(t, repos, "lab-rule-dirty-when",
+		domain.ProbeKindAnswer, seedQualityLabels(1))
+	ruleDirtyNum := seedProbeRuleWithLabels(t, repos, "lab-rule-dirty-num",
 		domain.ProbeKindAnswer, seedQualityLabels(1))
 
 	type cell struct {
@@ -974,10 +982,11 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 	save(cell{ruleE, eNo.ID, 1, 0, 0})
 	save(cell{ruleF, fOK.ID, 5, 2, 0})
 	save(cell{ruleF, fNo.ID, 5, 1, 0})
-	// 两个脏格各自挂在**没有竞争声明**的账号上：a2 的合法格（ruleA）产出空集，wDirty
-	// 只挂脏规则 ⇒ `(c)` 面的伪命中没有任何健康同 key 声明可以折叠（B 裁 I-2）。
+	// 三个脏格各自挂在**没有竞争声明**的账号上：a2 的合法格（ruleA）产出空集，wDirty /
+	// wDirtyNum 只挂脏规则 ⇒ `(c)` 面的伪命中没有任何健康同 key 声明可以折叠（B 裁 I-2）。
 	save(cell{ruleDirtyNull, a2.ID, 9, 9, 0})
 	save(cell{ruleDirtyWhen, wDirty.ID, 9, 9, 0})
+	save(cell{ruleDirtyNum, wDirtyNum.ID, 9, 9, 0})
 
 	// 脏值：顶层 object（通过 0012 的 shape CHECK）、内层非法（只有 ParseLabels 能拒绝）。
 	pool := probeRuleFixturePool(t)
@@ -989,12 +998,18 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 		`UPDATE public.probe_rules SET labels = '{"probe.quality":{"value":"degraded","when":"oops"}}'::jsonb
 		  WHERE id = $1`, ruleDirtyWhen.ID)
 	require.NoError(t, err)
+	// 阈值是字符串：形状是「顶层 object + when 是 object + spec 是 object」，只有
+	// `::numeric` 之前那道 `jsonb_typeof(...)='number'` 能挡住它（见下方 A6 ④(a) 块）。
+	_, err = pool.Exec(ctx,
+		`UPDATE public.probe_rules SET labels = '{"probe.quality":{"value":"degraded","when":{"min_latency_ms":"abc"}}}'::jsonb
+		  WHERE id = $1`, ruleDirtyNum.ID)
+	require.NoError(t, err)
 
 	// 全量行（不带过滤）：既是 Go 侧的输入，也是「前提：夹具真的落库了」的证据。
 	all, _, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
 		repository.ProbeRuleStateQuery{Limit: 100})
 	require.NoError(t, err)
-	require.Len(t, all, 13, "前提：十三格都真的落库了（否则下面是在比空集）")
+	require.Len(t, all, 14, "前提：十四格都真的落库了（否则下面是在比空集）")
 	// (b) 的投影：脏规则必须被标 corrupt 且 Labels 为空（Match 因此不产出）。
 	corrupt := map[int64]bool{}
 	for _, row := range all {
@@ -1002,8 +1017,32 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 			corrupt[row.RuleID] = true
 		}
 	}
-	require.Equal(t, map[int64]bool{ruleDirtyNull.ID: true, ruleDirtyWhen.ID: true}, corrupt,
-		"两个脏规则的格子必须且只有它们被标 LabelsCorrupt（Labels 置空 ⇒ Match 不产 label）")
+	require.Equal(t, map[int64]bool{
+		ruleDirtyNull.ID: true, ruleDirtyWhen.ID: true, ruleDirtyNum.ID: true}, corrupt,
+		"三个脏规则的格子必须且只有它们被标 LabelsCorrupt（Labels 置空 ⇒ Match 不产 label）")
+
+	// **A6 ④ `(a)` 面的杀手**（P7 整支评审 O-1）。此前 `(a)` 面的
+	// `jsonb_typeof(l.spec->'when'->'min_latency_ms')='number'` 门**没有**任何断言能杀：
+	// 评审独立变异实测「删掉它整包 `./internal/repository` 127s 全绿」，而真实后果不是
+	// fail-open 而是 **500**——`'abc'::numeric` 抛 22P02 ⇒ states 列表整页失败，永远到不了
+	// `labels_corrupt`（这正是 `internal/repository/AGENTS.md` 里 ④ 号门与 ①②③ 失效
+	// 模式不同的那一格）。
+	//
+	// wDirtyNum 是唯一挂它的格，且它的规则**声明了** `probe.quality=degraded`（只是阈值
+	// 是脏字符串）⇒ 带该 label 的过滤一定会走到这道门。断言两条：**不报错**（不 500），
+	// **不命中**（脏声明不产 label，与 (b)/(c) 同一期望）。
+	filteredNum, _, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
+		repository.ProbeRuleStateQuery{
+			LabelFilter: &domain.ProbeLabelKeyValue{Key: "probe.quality", Value: "degraded"},
+			Limit:       100,
+		})
+	require.NoError(t, err,
+		"阈值不是数字的脏 spec 不得让过滤报错：删掉 `jsonb_typeof(...min_latency_ms)='number'` "+
+			"门 ⇒ 这里是 22P02 的整页 500（不是 400，也不是空集）")
+	for _, row := range filteredNum {
+		require.NotEqual(t, wDirtyNum.ID, row.AccountID,
+			"脏阈值（min_latency_ms=\"abc\"）不得命中任何 label：它不是「阈值很小」，是「读不懂」")
+	}
 
 	goMatches := func(key, value string) map[[2]int64]bool {
 		out := map[[2]int64]bool{}
@@ -1024,7 +1063,8 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 			{ruleA.ID, a1.ID}: true, // 阈值 1、计数 1（边界取等）
 			{ruleB.ID, b3.ID}: true, // 阈值 3、计数 3
 			// c5 **不在**：reachability 上的陈旧计数 5 不得命中 answer 类 label（kind 前置项）
-			// a2/b2 不在：0<1、2<3；两个脏规则也不得命中（四个类型门）
+			// a2/b2 不在：0<1、2<3；三个脏规则（null spec / 字符串 when / 字符串阈值）
+			// 也不得命中（四道门；③ 与 ④ 的杀手分别是 c5 与 wDirtyNum）
 		}, why: "kind 前置项 + 阈值边界 + 脏 spec 四道门"},
 		{key: "probe.slow", value: "slow", want: map[[2]int64]bool{
 			{ruleD.ID, dOK.ID}: true, // 1500 >= 1500（边界取等）
@@ -1058,7 +1098,7 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 	// (c) fresh 行源上的 LATERAL（`/accounts/{id}/conditions` 的 labels）：同一份判据、
 	// 换成 `f.` 前缀 + fresh 片段。逐账号与 Go Match 的「该账号全部命中 label」对撞。
 	accounts := []int64{a1.ID, a2.ID, b2.ID, b3.ID, c5.ID, dOK.ID, dNo.ID, eOK.ID, eNo.ID,
-		fOK.ID, fNo.ID, wDirty.ID}
+		fOK.ID, fNo.ID, wDirty.ID, wDirtyNum.ID}
 	for _, accountID := range accounts {
 		want := map[string]string{}
 		for _, row := range all {
@@ -1082,12 +1122,16 @@ func TestLabelsSQLMatchesDomain(t *testing.T) {
 	// （wDirty，只挂脏规则）立刻多出 `probe.quality=degraded`，本条红。第一格（spec 为
 	// null）钉的是另一件事：`?` 对 SQL NULL 求值同样是 NULL ⇒ 两道形状门对它都是纵深
 	// 防御，它的价值是「同账号无竞争声明」这条隔离本身与 `LabelsCorrupt` 的读面处置。
+	// 第三格（阈值是字符串）是 ④ 号门的 `(c)` 面杀手：删掉
+	// `jsonb_typeof(l.spec->'when'->'min_latency_ms')='number'` ⇒ `'abc'::numeric` 让整条
+	// 查询 22P02（`require.NoError` 先红，不会走到 Empty）。
 	for _, dirty := range []struct {
 		name      string
 		accountID int64
 	}{
 		{"spec 为 null（两道形状门都挡它：`?` 对 NULL 求值即 NULL）", a2.ID},
 		{"when 是字符串（删 `jsonb_typeof(l.spec->'when')='object'` 即红）", wDirty.ID},
+		{"阈值是字符串（删 ④ 号 number 门即 22P02）", wDirtyNum.ID},
 	} {
 		got, err := repos.AccountConditions.AccountConditionLabels(ctx, dirty.accountID)
 		require.NoError(t, err)

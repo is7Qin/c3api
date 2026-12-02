@@ -44,13 +44,20 @@
   (a) states 列表的过滤谓词 `probeLabelFilterPredicate`（`probeRuleStateWhere` 里拼，
   `(key, value)` 走参数、谓词本体是常量），(c) `/accounts/{id}/conditions` 的
   `probeConditionsLabelsSQL`（fresh 片段 + `CROSS JOIN LATERAL jsonb_each(f.labels)`）。
-  两段共用**四道硬门**（**SQL 侧的逐条 spec 形状门**），缺任何一条都是静默 fail-open：
+  两段共用**四道硬门**（**SQL 侧的逐条 spec 形状门**），但**失效模式分两族**：①②③ 缺了
+  是**静默 fail-open**（脏行照样命中、不报错），④ 缺了是**整页 500**（不是 fail-open）。
   ① `jsonb_typeof(l.spec) = 'object'`；② `jsonb_typeof(l.spec->'when') = 'object'`
   （缺 ② 时 `when` 是字符串/数组的脏行会**命中所有行**：三个 `NOT (… ? …)` 恒真）；
   ③ `min_consecutive_answer_failures` 的 **`f.kind = 'answer'` 前置项**（非 answer 规则上
   该计数**保持前值**，删掉它陈旧计数就命中一条不该命中的 label——这是上一单
-  `threshold > 0` 的等价物，真库实测 t → f）；④ 阈值先过 `jsonb_typeof(...)='number'`
-  再 `::numeric`（`'abc'::numeric` 是 22P02 ⇒ 整页 500）。
+  `threshold > 0` 的等价物，真库实测 t → f）；
+  ④ 阈值先过 `jsonb_typeof(...)='number'` 再 `::numeric`：`'abc'::numeric` 抛 22P02 ⇒
+  states 列表**整页失败**、conditions 查询同样报错（永远到不了 `labels_corrupt`）。
+  杀手：②③ 由 `TestLabelsSQLMatchesDomain`（(a) 面）与
+  `TestProbeLabelsAnswerCounterNeedsAnswerKind`（(c) 面）红；④ 的 (c) 面由后者第二个子用例
+  的 `min_latency_ms: "abc"` 变体红，**(a) 面**由 `TestLabelsSQLMatchesDomain` 的 `wDirtyNum`
+  格红（P7 整支评审 O-1 补的夹具：④ 的后果是 500 而不是伪命中，所以只断言「命中集合」的
+  用例天然看不见它——此前删掉这道门整包照旧绿）。
   ⚠ 这四道门**不等于** Go 侧的判据：SQL 是**逐条 spec** 求值（只兜形状与类型），
   `domain.ParseLabels` 是**整块** fail-closed（任一键未知/任一 value 非法/超 8 条 ⇒ 整份
   声明读不出来）。因此在「顶层 object、但含未知事实键/非法 value/超 8 条」这类脏值上
