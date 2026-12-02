@@ -155,7 +155,7 @@ export default {
       "assertion": "assert",
       "neverProbed": "never probed",
       "availabilityHint": "Whether upstream can serve this account as a usable endpoint. “Fails” carries deterministic account/endpoint facts only (credentials rejected, endpoint or model missing, request rejected, 5xx, redirect, expired credentials); timeouts, rate limits, cancels and oversized responses stay “unknown” (nothing was measured this round).",
-      "assertionHint": "Whether this rule's assertion holds (its shape depends on the rule). Reachability mirrors availability; other kinds report unknown when the probe failed or the output preview was truncated — unknown is not false.",
+      "assertionHint": "Whether this rule's assertion holds (its shape depends on the rule). Reachability mirrors availability; other kinds report “unknown” when the probe failed or the output preview was truncated — “unknown” is not “fails”.",
       "probedAtHint": "How long ago the last real observation happened. “Skipped” is not “never probed”: a skipped round only moves the next due time and leaves this value alone.",
       "toneHint": "Colour reads observation facts only: assertion holds = green; assertion fails = red; the output preview was truncated = grey (we dropped data, not the account’s fault); assertion could not be measured = amber (credentials, rate limits, timeouts — model quality unknown). Labels are annotations only: a matching cell carries a highlighted chip, and its colour still comes from those four facts.",
       "facts": {
@@ -184,7 +184,7 @@ export default {
       "httpStatus": "HTTP status",
       "latency": "Latency",
       "body": "Upstream response",
-      "labels": "Derived labels",
+      "labels": "Matched labels",
       "emptyLabels": "(none: this observation matched no declared label)",
       "emptyBody": "(empty response body)"
     }
