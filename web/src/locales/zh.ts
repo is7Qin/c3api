@@ -1201,6 +1201,7 @@ export default {
       "total": "总计",
       "cacheRead": "缓存读",
       "cacheWrite": "缓存写",
+      "cacheWrite1h": "缓存写 1h",
       "rawCost": "原始成本",
       "calls": "按次",
       "unitImage": "张",

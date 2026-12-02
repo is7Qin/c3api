@@ -1201,6 +1201,7 @@ export default {
       "total": "Total",
       "cacheRead": "Cache read",
       "cacheWrite": "Cache write",
+      "cacheWrite1h": "Cache write 1h",
       "rawCost": "Raw cost",
       "calls": "Calls",
       "unitImage": "image",
