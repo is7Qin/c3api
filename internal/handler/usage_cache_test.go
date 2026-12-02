@@ -20,15 +20,18 @@ import (
 )
 
 // TestGetUsageLogsCacheTokens /api/admin/usage_logs 响应含 cache read/creation 字段
-// （toAPIUsageLog 手写映射接线）。
+// （toAPIUsageLog 手写映射接线）；缓存写 1h 两字段同样非零投影（spec
+// 2026-12-01-cache-ttl-billing §6.1 #34）。
 func TestGetUsageLogsCacheTokens(t *testing.T) {
 	store := newFakeStore()
+	price1h := int64(600_000)
 	store.logs = []*domain.UsageLog{{
 		ID: 1, RequestID: "r1", GroupID: 1, AccountID: 2, Model: "m",
-		Format: domain.FormatOpenAIChat, StatusCode: 200, ErrorType: domain.ErrNone,
+		Format: domain.FormatAnthropic, StatusCode: 200, ErrorType: domain.ErrNone,
 		InputTokens: 10, OutputTokens: 5, TotalTokens: 15,
-		CacheReadTokens: 4, CacheCreationTokens: 2,
-		CreatedAt: time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC),
+		CacheReadTokens: 4, CacheCreationTokens: 5, CacheCreation1hTokens: 3,
+		PriceCacheCreation1hMillis: &price1h,
+		CreatedAt:                  time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC),
 	}}
 	svc := service.New(service.Deps{Store: store, Scheduler: fakeSched{}, Invalidate: service.NopInvalidator{}, Publisher: nil, RuleReload: nil, Auth: &fakeKeys{}, Log: nil, EmailCodeStore: store})
 	h := New(svc)
@@ -55,5 +58,10 @@ func TestGetUsageLogsCacheTokens(t *testing.T) {
 	require.NotNil(t, body.Rows[0].CacheReadTokens, "响应含 CacheReadTokens")
 	require.NotNil(t, body.Rows[0].CacheCreationTokens)
 	require.Equal(t, int64(4), *body.Rows[0].CacheReadTokens)
-	require.Equal(t, int64(2), *body.Rows[0].CacheCreationTokens)
+	require.Equal(t, int64(5), *body.Rows[0].CacheCreationTokens)
+	// 1h 明细/审计价非零投影（防恒 null/0 的静默漏映射）。
+	require.NotNil(t, body.Rows[0].CacheCreation1hTokens)
+	require.Equal(t, int64(3), *body.Rows[0].CacheCreation1hTokens)
+	require.NotNil(t, body.Rows[0].PriceCacheCreation1hMillis)
+	require.Equal(t, int64(600_000), *body.Rows[0].PriceCacheCreation1hMillis)
 }

@@ -93,6 +93,10 @@ func mapPartitionError(err error) error {
 // /图片每张，例外单位——per-call 计费不走 /1e6 除法，同原 price_per_image
 // _millis 语义）——nil = NULL 落库。原图片 6 列已删：image token 并入
 // InputTokens/OutputTokens（TotalTokens 口径不变）。
+// 缓存写 TTL（spec 2026-12-01-cache-ttl-billing R4.3）：CacheCreation1hTokens
+// 恒落（NOT NULL DEFAULT 0；ent 按字段名字母序排在 cache_creation_tokens
+// **之前**）；PriceCacheCreation1hMillis 可空（nil = 无 1h 用量或未发布 1h 价
+// → NULL；0 = 手工显式免费）。
 // err_logs 分表：StatusCode/ErrorMessage 为域内瞬态审计字段
 // （err_logs 承载），不再写 usage_logs（该两列已从表移除——瘦身）。
 // billed（ledger-cursor，spec 2026-08-23）：出生标记直接透传（false=待对账
@@ -112,6 +116,7 @@ func buildUsageLogCreate(client *ent.Client, l *domain.UsageLog) *ent.UsageLogCr
 		SetTotalTokens(l.TotalTokens).
 		SetCacheReadTokens(l.CacheReadTokens).
 		SetCacheCreationTokens(l.CacheCreationTokens).
+		SetCacheCreation1hTokens(l.CacheCreation1hTokens).
 		SetCallCount(l.CallCount).
 		SetCost(l.Cost).
 		SetRawCost(l.RawCost).
@@ -165,6 +170,9 @@ func buildUsageLogCreate(client *ent.Client, l *domain.UsageLog) *ent.UsageLogCr
 	if l.PriceCacheCreationMillis != nil {
 		c = c.SetPriceCacheCreationMillis(*l.PriceCacheCreationMillis)
 	}
+	if l.PriceCacheCreation1hMillis != nil {
+		c = c.SetPriceCacheCreation1hMillis(*l.PriceCacheCreation1hMillis)
+	}
 	if l.PricePerCallMillis != nil {
 		c = c.SetPricePerCallMillis(*l.PricePerCallMillis)
 	}
@@ -174,10 +182,15 @@ func buildUsageLogCreate(client *ent.Client, l *domain.UsageLog) *ent.UsageLogCr
 	return c
 }
 
-// usageLogCopyColumns COPY 列清单 = buildUsageLogCreate 设置的列集合（31 列
-// 全列显式列出——未设置的可选列传 NULL，与 ent 省略列（→NULL）等价；列序
-// 与 usage_logs 分区表列定义一致，5 索引兼容）。COPY 无 65535 参数上限，
-// 整事务一次 COPY（无分片）。统一计费模型（spec 2026-08-13）：原图片 6 列
+// usageLogCopyColumns COPY 列清单 = 0001 冻结形状的 35 列（全列显式列出——未
+// 设置的可选列传 NULL，与 ent 省略列（→NULL）等价；列序与 usage_logs 分区表
+// 0001 列定义一致，5 索引兼容）。COPY 无 65535 参数上限，整事务一次 COPY
+// （无分片）。**不是生产路径**：唯一生产写点是 ent CreateBulk
+// （buildUsageLogCreate），本清单只被 partition_internal_test.go 引用作
+// 0001 形状锚——因此 0013 新增的两列（cache_creation_1h_tokens /
+// price_cache_creation_1h_millis，spec 2026-12-01-cache-ttl-billing R4.1）
+// **不得**加入本清单（与 usageLogColumnDefs/usageLogCreateDDL 同属冻结面）。
+// 统一计费模型（spec 2026-08-13）：原图片 6 列
 // （image tokens/count + 3 价格快照）已删，加 call_count/price_per_call_millis。
 // S-E（2026-08-17）：加 client_ip（紧随 request_id，与分区表列定义一致）。
 // spec 2026-08-18：加 raw_cost（紧随 cost——恒落可 0，对齐 cost 恒落语义）。
@@ -264,16 +277,20 @@ func (r *UsageRepo) QueryUsages(ctx context.Context, q UsageQuery) ([]*domain.Us
 			PriceCacheReadMillis:     row.PriceCacheReadMillis,
 			CacheCreationTokens:      row.CacheCreationTokens,
 			PriceCacheCreationMillis: row.PriceCacheCreationMillis,
-			CallCount:                row.CallCount,
-			PricePerCallMillis:       row.PricePerCallMillis,
-			Cost:                     row.Cost,
-			RawCost:                  row.RawCost,
-			AboveHit:                 row.AboveHit,
-			Overdraft:                row.Overdraft,
-			Billed:                   row.Billed,
-			SupplierEarnMillis:       row.SupplierEarnMillis,
-			SupplierCredited:         row.SupplierCredited,
-			CreatedAt:                row.CreatedAt,
+			// 缓存写 1h 明细/审计价（spec 2026-12-01-cache-ttl-billing R4.4）：
+			// 漏映射则 API/前端恒 0/NULL 且无编译错——这两行是读面的唯一显式映射。
+			CacheCreation1hTokens:      row.CacheCreation1hTokens,
+			PriceCacheCreation1hMillis: row.PriceCacheCreation1hMillis,
+			CallCount:                  row.CallCount,
+			PricePerCallMillis:         row.PricePerCallMillis,
+			Cost:                       row.Cost,
+			RawCost:                    row.RawCost,
+			AboveHit:                   row.AboveHit,
+			Overdraft:                  row.Overdraft,
+			Billed:                     row.Billed,
+			SupplierEarnMillis:         row.SupplierEarnMillis,
+			SupplierCredited:           row.SupplierCredited,
+			CreatedAt:                  row.CreatedAt,
 		}
 		l.GroupID = logValueOrZero(row.GroupID)
 		l.AccountID = logValueOrZero(row.AccountID)
