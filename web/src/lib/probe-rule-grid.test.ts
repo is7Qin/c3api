@@ -469,7 +469,7 @@ function values(mod: Record<string, unknown>): string[] {
 test('D7-a 两个 probe 命名空间的文案零禁用 token（中英各一份）', () => {
   // A9：token 表自身也被钉住——**长度 + 成员双钉**。「顺手删一条换一条」会同时撞上
   // 长度断言与下面的成员断言，表不会被悄悄改小。
-  assert.equal(FORBIDDEN_TOKENS.length, 42, 'A9: 禁用 token 表 40 → 42（prompt / false 进表）')
+  assert.equal(FORBIDDEN_TOKENS.length, 42, 'A9: 禁用 token 表项数与登记值一致（新增/删除 token 时同步此数字）')
   assert.ok(
     FORBIDDEN_TOKENS.includes('prompt') && FORBIDDEN_TOKENS.includes('false'),
     'A9: prompt 与 false 必须在表内',
@@ -492,9 +492,9 @@ test('D7-a 两个 probe 命名空间的文案零禁用 token（中英各一份�
   assert.match(en.probeRules.labels.empty, /answer.*example label/i, 'en: labels.empty 必须保留「answer ⇒ 预填示例标签」的事实')
 })
 
-// spec probe-label-copy §5 A1–A4 + A8：四条既存文案残留的键级收口。
+// spec probe-label-copy §5 A1–A4 + A8/A10：四条既存文案残留的键级收口。
 // 每条都写成「正向 + 负向」成对：只钉负向会让「整句删掉」也算绿。
-test('A1–A4 + A8 四条文案残留收口 + D2 产品事实（中英成对）', () => {
+test('A1–A4 + A8/A10 四条文案残留收口 + D2 产品事实（中英成对）', () => {
   // A1 zh subtitle：同命名空间内其它三处早就叫「提问」，这里不再用 wire 词 prompt。
   assert.match(zh.probeRules.subtitle, /提问/, 'A1 zh: subtitle 必须用「提问」')
   assert.equal(zh.probeRules.subtitle.includes('prompt'), false, 'A1 zh: subtitle 不得再出现 prompt')
@@ -512,14 +512,27 @@ test('A1–A4 + A8 四条文案残留收口 + D2 产品事实（中英成对）'
   assert.match(zh.probeRules.verdict.emptyLabels, /标签/, 'A4 zh: emptyLabels 必须含「标签」')
   assert.equal(zh.probeRules.verdict.emptyLabels.includes('label'), false, 'A4 zh: emptyLabels 不得含 label')
 
-  // A8 D2 的三条产品事实用正则**正向**钉住：措辞可以改，事实不可丢。
-  assert.match(zh.probeRules.grid.assertionHint, /可达性.*可用性/, 'A8 zh: 可达性形态等于可用性')
-  assert.match(zh.probeRules.grid.assertionHint, /截断.*未知/, 'A8 zh: 预览被截断 ⇒ 未知')
-  assert.match(zh.probeRules.grid.assertionHint, /未知.*不是.*不成立/, 'A8 zh: 未知 ≠ 不成立')
-  assert.match(en.probeRules.grid.assertionHint, /Reachability mirrors availability/, 'A8 en: reachability mirrors availability')
-  assert.match(en.probeRules.grid.assertionHint, /truncated/, 'A8 en: truncated ⇒ unknown')
-  // 引号做成可选（弯/直都算），抗排版漂移——别把断言绑死在一种引号上。
-  assert.match(en.probeRules.grid.assertionHint, /unknown["”]? is not/, 'A8 en: unknown is not …')
+  // A8 D2 的三条产品事实必须**判别事实**，不能只钉正向——`/截断.*未知/` 这种写法在
+  // 「截断 ⇒ 不成立」的事实反转下照样绿（B 裁实测：三条断言全绿而事实已反转）。
+  // 因此每条事实「正向 + 反向闸」成对，作用域止于同一个子句（`[^。—]`，不跨句/不跨破折号）：
+  // 只钉正向会同时放过「事实反转」与「整句删掉」。
+  // 事实词（截断/未知/不成立/truncated/unknown/fails）是 D2 逐字规定的**措辞钉**：
+  // 对它们做同义改写变红是预期，不得为「变绿」放宽断言；连接词（不是/不等于/并非、
+  // 不/非）允许同义改写，M7/M7b 必须仍绿。
+  const zhHint = zh.probeRules.grid.assertionHint
+  const enHint = en.probeRules.grid.assertionHint
+  assert.match(zhHint, /可达性[^。—]*等于可用性/, 'A8 zh: 可达性形态等于可用性')
+  assert.equal(/可达性[^。—]*(?:不|非)等于可用性/.test(zhHint), false, 'A8 zh: 禁止「可达性不等于可用性」')
+  assert.match(zhHint, /截断[^。—]*未知/, 'A8 zh: 预览被截断 ⇒ 未知')
+  assert.equal(/截断[^。—]*成立/.test(zhHint), false, 'A8 zh: 截断不得推出「成立/不成立」')
+  assert.match(zhHint, /未知[^。—]*(?:不是|不等于|并非)[^。—]*不成立/, 'A8 zh: 未知 ≠ 不成立')
+  // A10 B-3：同一句里两次提及「未知」都必须带「」——只测 `——「未知」` 挡不住首提及丢引号。
+  assert.match(zhHint, /是「未知」——「未知」/, 'A10 zh: 同一句两次提及都带「」')
+  assert.match(enHint, /Reachability mirrors availability/, 'A8 en: reachability mirrors availability')
+  // en 的 truncated 因果是**单向**的：`truncated…“unknown”` 这种反向措辞不算（事实方向反了）。
+  assert.match(enHint, /“unknown”[^.—]*truncated/, 'A8 en: 预览被截断 ⇒ unknown（单向）')
+  // en 的 `“unknown” is not “fails”` 是 D2 的逐字措辞钉（含弯引号）；改文案时同步改这条断言与 spec。
+  assert.match(enHint, /“unknown”\s+is not\s+“fails”/, 'A8 en: 措辞钉（含弯引号）')
 })
 
 test('D7-b 两个页面源码零 degraded（含注释；大小写不敏感）', () => {
