@@ -7,7 +7,7 @@
 
 | 文件 | 导出面 |
 |---|---|
-| `cost.go` | `CostFromResolved` / `CallCostFromResolved` / `ImageCostFromResolved` / `NormalizeTier` / `Tier`（**纯函数**，无状态） |
+| `cost.go` | `CostFromResolved`（旧包装，恒 cc1h=0）/ `CostFromResolvedCacheTTL`（5m/1h 分价）/ `CallCostFromResolved` / `ImageCostFromResolved` / `NormalizeTier` / `Tier`（**纯函数**，无状态） |
 | `balances.go` | `Balances`（`atomic.Pointer` 整表换的快照，热路径零锁零分配）、`BalanceLoader`（数据源窄接口）、`AssignmentKey`（**别名**，见下）、`NewBalances` |
 | `flusher.go` | `Flusher`（批量扣费消费者）、`FlushConfig`、`LedgerStore`（游标消费端口） |
 | `drain.go` / `batch_controller.go` | 排空与批次控制 |
@@ -34,6 +34,19 @@
   因此它**不能**再被读成"图片数"：`AttemptUsage.CallCount` 仍是图片口径（未扩义），
   只有落库行是扩义后的值。快照有五种语义（纯图/纯工具/混合/免费/无价），见
   `internal/proxy/forward.go` `applyBilling` 的分支注释——改这里等于改对账口径。
+- **缓存写按 TTL 分价（spec `2026-12-01-cache-ttl-billing`）**：
+  `CostFromResolvedCacheTTL(rp, pt, ct, cr, cc5m, cc1h)` 是唯一分价实现（五分量
+  各走自己的价，`clampToken` 防回绕，**全局末次一次取整**——逐分量 half-up 会把
+  0.5+0.5 攒成 2）。**1h 价 nil = 未发布 → 回退 5m 价（收费，不是免费）；非 nil 0 =
+  手工显式免费，不触发回退**；两价皆 nil → 该分量 0。旧 `CostFromResolved` 是
+  `cc1h=0` 的包装，语义逐值不变。`applyBilling` 的快照走纯 helper
+  `snapshotCacheWritePrices`（在 `internal/proxy/forward.go`）：纯 5m 行 = 价表
+  指针别名（0 alloc），混合/纯 1h 行 = 生效均价（1 alloc）+ 1h 单价原值
+  （nil→NULL；成本已回退时仍 NULL），两价皆 nil → 双 NULL（无价 ≠ 免费）。
+  已知取舍（N4）：变体/分组折扣/tier 价**不作用于 1h 价**——混合行可能「5m 折后价 +
+  1h 基础价」，快照两列不支持逐分量复算 cost，**Cost 权威**。回滚止血：
+  `UPDATE price_entries SET cache_write_1h_per_m = cache_write_per_m`（恢复 BASE
+  等价计费）或置 NULL（回退 5m）；**不要置 0**（显式免费会比 BASE 少收）。
 
 ## 双车道结算
 

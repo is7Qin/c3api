@@ -194,7 +194,27 @@ func TestAnthropicCacheTTLNegativeDetail(t *testing.T) {
 	require.Equal(t, int64(math.MaxInt64-200), cc-cc1h, "饱和不回绕也不吞 5m 明细")
 }
 
-// #8 三态零分配 + 重复 message_start（明细 last-wins、缺键保留第一帧）。
+// #9 重复 message_start（上游重连/重发）：明细键 presence 覆盖（last-wins）、
+// 缺键保留第一帧；同一 JSON 重复键按 scanKeyValue 首现语义。
+func TestAnthropicCacheTTLDuplicateStart(t *testing.T) {
+	var st anthropicCacheState
+	first := anthStartFrame(`{"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}`)
+	second := anthStartFrame(`{"cache_creation":{"ephemeral_5m_input_tokens":50}}`)
+	require.True(t, func() bool { _, ok := anthropicStartUsage(first, &st); return ok }())
+	require.True(t, func() bool { _, ok := anthropicStartUsage(second, &st); return ok }())
+	cc, cc1h := st.finalize()
+	require.Equal(t, int64(350), cc, "5m 被第二帧 50 覆盖，1h 缺键保留 300 → 明细和 350")
+	require.Equal(t, int64(300), cc1h)
+
+	// 同一 JSON 重复键：scanKeyValue 取首现（文档写明；形如 upstream 不应产生）。
+	dup := mustUsageInterval(t, []byte(`{"usage":{"cache_creation_input_tokens":10,"cache_creation_input_tokens":99}}`), false)
+	var dupSt anthropicCacheState
+	applyAnthropicCacheState(&dupSt, dup)
+	dupCC, _ := dupSt.finalize()
+	require.Equal(t, int64(10), dupCC, "重复键取首现（scanKeyValue 语义）")
+}
+
+// #8 三态零分配（R1.5）。
 func TestAnthropicCacheTTLZeroAllocs(t *testing.T) {
 	withDetail := anthStartFrame(`{"cache_creation_input_tokens":700,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}`)
 	noDetail := anthStartFrame(`{"cache_creation_input_tokens":700}`)
@@ -222,24 +242,6 @@ func TestAnthropicCacheTTLZeroAllocs(t *testing.T) {
 		st.finalize()
 	}))
 	require.Zero(t, testing.AllocsPerRun(100, func() { scanFieldInt64OK(usage, cacheCreationInputTokensKeyBytes) }))
-
-	// 重复 message_start（重连/上游重发）：明细键 presence 覆盖（last-wins），
-	// 缺键保留第一帧；同一 JSON 重复键按 scanKeyValue 首现语义。
-	var st anthropicCacheState
-	first := anthStartFrame(`{"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}`)
-	second := anthStartFrame(`{"cache_creation":{"ephemeral_5m_input_tokens":50}}`)
-	require.True(t, func() bool { _, ok := anthropicStartUsage(first, &st); return ok }())
-	require.True(t, func() bool { _, ok := anthropicStartUsage(second, &st); return ok }())
-	cc, cc1h := st.finalize()
-	require.Equal(t, int64(350), cc, "5m 被第二帧 50 覆盖，1h 缺键保留 300 → 明细和 350")
-	require.Equal(t, int64(300), cc1h)
-
-	// 同一 JSON 重复键：scanKeyValue 取首现（文档写明；形如 upstream 不应产生）。
-	dup := mustUsageInterval(t, []byte(`{"usage":{"cache_creation_input_tokens":10,"cache_creation_input_tokens":99}}`), false)
-	var dupSt anthropicCacheState
-	applyAnthropicCacheState(&dupSt, dup)
-	dupCC, _ := dupSt.finalize()
-	require.Equal(t, int64(10), dupCC, "重复键取首现（scanKeyValue 语义）")
 }
 
 // #9 非流式与流式同规则：it/ot/tt/cr 保持 gjson；cc/cc1h 走扫描状态机——

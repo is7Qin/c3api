@@ -21,6 +21,13 @@
 - **`ttft_hist` 是 PG `bigint[]`**：ent 无数组类型，不进 ent schema；由 SQL 侧
   `count(*) FILTER` 生成，读取面走 pgx 直查扫描。
 - **`call_count` 不入 `TotalTokens`**（功能调用非 token）。
+- **缓存写 TTL 两列（spec `2026-12-01-cache-ttl-billing`）**：`usage_logs`
+  `cache_creation_1h_tokens bigint NOT NULL DEFAULT 0`（1h 明细子集，历史行/无 1h
+  车道 = 0）与 `price_cache_creation_1h_millis bigint NULL`（1h 审计价；NULL =
+  无 1h 用量或未发布 1h 价、成本已回退 5m；0 = 手工显式免费）。两列由 **0013 迁移**
+  + `repository/partition.go` 的 bootstrap-only 幂等 ALTER 提供——**不在**
+  `usageLogColumnDefs` / `usageLogCopyColumns` 的 0001 冻结形状里（唯一写点是
+  `repository.UsageRepo.InsertBatch` 经 ent `CreateBulk` 按字段名展开）。
 - **按 userID 分片 8**（`usage.flush_interval` 500ms + `quota_flush_interval` 10s）。
 
 ## 验证
