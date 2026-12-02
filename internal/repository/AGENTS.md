@@ -65,6 +65,17 @@
   （`0010_probe_rule_threshold` 同理；`0011_probe_legacy_contract` 是**收缩**，只在
   `-allow-contract` 下执行）。`probe_rules.degraded_threshold` **不得**登记进
   `postBaselineUpFiles`：那会把它拉进 baseline 裁列语义，而 `probe_rules` 不是 baseline 表。
+- **`usage_logs` 缓存写 1h 两列（spec `2026-12-01-cache-ttl-billing`）**：列由
+  `0013_usage_log_cache_ttl` 迁移 + `partition.go` 的两条 bootstrap-only 幂等 ALTER
+  （`EnsureUsageLogPartitioned`，与 0003/err_logs 同一判例）提供；`usageLogColumnDefs` /
+  `usageLogCopyColumns`（35 列）/ `0001_baseline` 是**冻结 0001 形状**，两列不得加入
+  （`TestUsageLogColumnDefsStopAtBaseline` / `TestUsageLogCopyColumnsFrozen` 钉住）。
+  写面 `buildUsageLogCreate` 增 `SetCacheCreation1hTokens`（恒落，ent 字段名字母序在
+  `cache_creation_tokens` **之前**）+ `SetNillablePriceCacheCreation1hMillis`（nil→不落列
+  = NULL）；读面 `QueryUsages` 显式映射两字段（漏映射 = API/前端恒 0/NULL 且无编译错）。
+  `PostBaselineColumns` 只登记 `price_entries.cache_write_1h_per_m`，**不**登记 usage_logs
+  两列。pgxmock 的 INSERT 位置参数按 ent 字母序（`price_cache_creation_1h_millis` 在
+  `price_cache_creation_millis` 之前），由 `repository_test.go` fail-loud 正锚。
 - 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents`。
 - **价格种子只 INSERT + `ON CONFLICT (model) DO NOTHING`**（`EnsureCodexSearchSeed`、
   `EnsureToolCallPriceSeeds`）：保留键（`codex-search` / `web_search` / `file_search` /

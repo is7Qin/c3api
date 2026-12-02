@@ -34,6 +34,12 @@
   相互独立）。**不要**为「不包装 ErrUpstream 就红」造门禁：那不是真门禁。
   反过来，若只留第 3 层让 `WriteServiceErr` 兜住 handler，502 响应体会回显
   `err.Error()`（含上游 fetch 原文）——功能性回归 + 信息泄漏，见 `price_entry.go` 的注释。
+- **LiteLLM 1h 缓存写价键 = `cache_creation_input_token_cost_above_1hr`**（spec
+  `2026-12-01-cache-ttl-billing` R2）：`fetch.go` 的 `cacheCost()` 把它经
+  `toMilliCentsPerMillion`（×1e11）落到 `PriceEntry.CacheWrite1hPerM`；≤0/NaN/Inf →
+  **nil**（未发布 → 计费回退 5m 价，不是 0 免费）。**不生成任何变体**：tier/above/
+  fast 的 1h 键在 LiteLLM 模型表里不存在（N4），手工价无 `set_cache_creation_1h_per_m`，
+  组覆盖/组自立价也不扩 1h——这些渠道的 1h 行一律用基底价（或无价回退）。
 - **本包不再被 handler import**（P6-1）：生产侧只经 `internal/pricingresult` 共享结果值。
   同包测试里 handler 仍 import 本包（用真实 `*pricing.SyncWorker` 验行为不变），那条边登记在
   `testLedger`，**不要把 pricing 加进 `testFixtureAllow`**（前缀匹配会让任意包的测试都能 import 它）。

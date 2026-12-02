@@ -118,6 +118,20 @@
     每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
   - `applyBilling` 的工具分量只在模型解析成功之后查（无价早退不再查表），单类工具靠
     该行价格指针、多类取均值快照；行缺失/错 mode 一律"免费 + NULL 快照"，**不做运行时兜底**。
+- **缓存写 TTL 采集（spec `2026-12-01-cache-ttl-billing`）**：Anthropic 的 5m/1h 明细
+  （`usage.cache_creation.ephemeral_{5m,1h}_input_tokens`）**只在 message_start** 出现，
+  `message_delta` 只有扁平 `cache_creation_input_tokens`（F3）⇒
+  `usage_extract.go` 的 `anthropicCacheState` 跨帧累积、**车道出口 finalize 一次**：
+  `cc = max(所见扁平 total 最大值, 饱和非负明细和)`、`cc1h = clamp(oneHour,0,cc)`；
+  delta 帧只按 presence 合并扁平 total（0/递减不得清零 1h——PR #32073 同型 bug），
+  **禁止帧内 finalize**。`anthropicUsageFromResponse` 返回 cc/cc1h 且与流式共用该扫描
+  状态机（it/ot/tt/cr 保持 gjson 语义，R1.4）。`usageTuple.cc1h` →
+  `AttemptUsage.CacheCreation1hTokens`；`buildLog` 只把 cc1h 钳进新列
+  （`min(max(cc1h,0),max(cc,0))`，既有 `CacheCreationTokens` 落值行为不变）。门禁：
+  `caller_anthropic.go` / `caller_converted.go` 的**每个** usageTuple 构造点必须带
+  `cc1h:`（`usage_tuple_gate_test.go`，literal 计数不变）；`quality_adapter` 的 Tokens
+  **不得**加 cc1h（cc1h ⊆ cc，加了即双计）。非 Anthropic 车道 cc1h 恒 0，Delta 帧
+  提取与 start 同源（`anthropicUsageInterval(ev.Data,false)`）。
 
 ## 边界
 

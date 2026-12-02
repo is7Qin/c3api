@@ -19,6 +19,28 @@ import (
 	"github.com/is7qin/c3api/internal/service"
 )
 
+// TestUsageLogAPIProjectsCacheTTL 管理面 UsageLog 投影（spec 2026-12-01-cache-ttl-billing
+// §6.1 #34）：1h 明细/审计价非零直通；token 列恒指针（0 也投影成 0），审计价
+// nil → null（无价可判别于显式免费 0）。
+func TestUsageLogAPIProjectsCacheTTL(t *testing.T) {
+	price1h := int64(600_000)
+	price5m := int64(510_000)
+	dto := toAPIUsageLog(&domain.UsageLog{
+		ID: 1, CacheCreationTokens: 500, CacheCreation1hTokens: 300,
+		PriceCacheCreationMillis: &price5m, PriceCacheCreation1hMillis: &price1h,
+	})
+	require.NotNil(t, dto.CacheCreation1hTokens)
+	require.Equal(t, int64(300), *dto.CacheCreation1hTokens)
+	require.NotNil(t, dto.PriceCacheCreation1hMillis)
+	require.Equal(t, int64(600_000), *dto.PriceCacheCreation1hMillis)
+
+	// 无 1h 用量：token=0、审计价 null。
+	dto = toAPIUsageLog(&domain.UsageLog{ID: 2})
+	require.NotNil(t, dto.CacheCreation1hTokens, "token 列恒投影（0 是 0，不是 null）")
+	require.Zero(t, *dto.CacheCreation1hTokens)
+	require.Nil(t, dto.PriceCacheCreation1hMillis)
+}
+
 // TestGetUsageLogsCacheTokens /api/admin/usage_logs 响应含 cache read/creation 字段
 // （toAPIUsageLog 手写映射接线）；缓存写 1h 两字段同样非零投影（spec
 // 2026-12-01-cache-ttl-billing §6.1 #34）。
