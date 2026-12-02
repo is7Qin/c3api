@@ -10,18 +10,18 @@
 //
 // 判据只看**观测事实**（spec probe-facts-only §4.3）：契约里已经没有 `outcome`/
 // `reason` 这两个写入期结论列，格子的颜色由 `assertion_status` + `preview_truncated`
-// 表达，`labels` 是服务端按「该行所属规则**声明的** label」派生的旁注：
+// 表达。`labels` 是服务端按「该行所属规则**声明的** label」派生的旁注，**不参与**
+// 色调判定（旁注由渲染点用 chip 表达）：
 //
 //	assertion_status == true                              → 绿（健康）
-//	labels[probe.quality] == degraded（且非 pass）          → **红**（服务端派生的降智标记）
 //	preview_truncated == true                             → 灰（我们主动丢数据，不是账号的错）
-//	assertion_status == false                             → **红**（模型答了但答错；唯一驱动降智）
+//	assertion_status == false                             → **红**（模型答了但答错）
 //	assertion_status == unknown（未截断）                  → 琥珀（凭据/限流/超时：模型质量未知）
 //
-// 关键点：**红灯的「降智」只看种子 label**（`probe.quality=degraded`），不自己比较计数。
-// 阈值随规则声明（同一账号在两条 answer 规则下可以有两个结论），前端复制这个数字就是
-// 在制造第二真值源。判据的读法与徽标渲染**同源**：`cellTone` 与 `labelEntries` 都只认
-// `PROBE_LABEL_QUALITY` / `PROBE_LABEL_DEGRADED` 这一对常量，页面不再有影子字段。
+// 关键点：**红灯只由「答错」这一条事实驱动**，前端不自己比较计数。阈值随规则声明
+// （同一账号在两条 answer 规则下可以有两个结论），前端复制这个数字就是在制造第二
+// 真值源。label 是**旁注**而不是判据：label 一律 `key=value` 渲染，命中只体现为高亮
+// 边框——一条命中 label 的格子，若本轮断言未测出来，颜色仍是琥珀。
 //
 // 与已退役的 outcome/reason 的口径差异，逐条写清（**不要**再说「逐格等价」——那句
 // 自述是错的，P6 评审 B-2 已纠正）：
@@ -50,23 +50,19 @@ export type CellTone = 'pass' | 'answer-fail' | 'truncated' | 'no-answer'
 /**
  * cellTone 决定一个格子该显示成哪一档。
  *
- * 判据顺序是**契约**：pass 先判（健康格不会因为任何残留标记变色），其次种子 label
- * （`probe.quality=degraded`，服务端按该行所属规则**声明的** label 派生，在任何非 pass
- * 的分歧里都必须保持红灯），再按事实分流。把种子 label 放后面会让「连续答错到阈值」
- * 看起来和「答错 1 次」一样。
+ * 判据顺序是**契约**：pass 先判（健康格不会因为任何残留标记变色），其次截断，再按
+ * 断言结果分流。把截断放到答错之后，会让「输出被截断」这种我们主动丢数据的情形
+ * 看起来像确定性失败。
  *
- * 依赖的字段只有三个：`assertion_status`（这次断言成不成立）、`preview_truncated`
- * （答案是否可能被我们截掉）、`labels`（服务端派生，不落库）。**第二个字段在 0012 之后
- * 是 `labels` 而不是已删除的 `degraded` 布尔**——`cellTone` 与 `labelEntries()` 必须
- * 同源同判据（都走 `PROBE_LABEL_QUALITY`/`PROBE_LABEL_DEGRADED`），否则徽标说降智、
- * 色调说健康。
+ * 依赖的字段只有两个：`assertion_status`（这次断言成不成立）、`preview_truncated`
+ * （答案是否可能被我们截掉）。`labels` **不参与**色调判定：它是服务端派生的旁注，
+ * 由渲染点以 chip 表达；把 label 塞回判据，会让「没测出来」被旁注染成红色，等于
+ * 报告一个没测过的结论。
  */
 export function cellTone(
-  state: Pick<ProbeRuleState, 'assertion_status' | 'preview_truncated' | 'labels'>,
+  state: Pick<ProbeRuleState, 'assertion_status' | 'preview_truncated'>,
 ): CellTone {
   if (state.assertion_status === 'true') return 'pass'
-  const labels = state.labels
-  if (labels && labels[PROBE_LABEL_QUALITY] === PROBE_LABEL_DEGRADED) return 'answer-fail'
   if (state.preview_truncated) return 'truncated'
   if (state.assertion_status === 'false') return 'answer-fail'
   // assertion_status === 'unknown' 且没有截断：没拿到答案（凭据/限流/超时），
@@ -100,27 +96,6 @@ export function cellToneLabelKey(tone: CellTone): string {
     case 'no-answer':
       return 'grid.noAnswer'
   }
-}
-
-/**
- * countLabel 统计「命中某个 label」的格子数（页头摘要）。
- *
- * 泛化自上一单的 `countDegraded`：**不再认识 degraded 这个字面量**，计数口径 = 「该行
- * 的派生 labels 里 `key === value`」。页面仍然只展示种子 label 的计数（产品口径不变），
- * 但走的是同一个通用函数——将来有别的 label 要计数，不需要再改这个文件。
- *
- * 只看派生 labels 的取值，不看任何计数——理由同上（阈值随规则声明，前端不复制它）。
- */
-export function countLabel(
-  states: readonly Pick<ProbeRuleState, 'labels'>[],
-  key: string,
-  value: string,
-): number {
-  let n = 0
-  for (const s of states) {
-    if (s.labels && s.labels[key] === value) n++
-  }
-  return n
 }
 
 /**
@@ -238,7 +213,13 @@ export const RELATIVE_AGE_LABEL_KEY = {
   days: 'common.relative.days',
 } as const
 
-/** 派生 label 里表示「降智」的那一条（`probe.quality=degraded`；阈值只在后端）。 */
+/**
+ * label 的示例 key/value（**表单初值**用）。
+ *
+ * 只被 `seedLabelRows` 读：新建 answer 规则时预填一条示例标签，用户不必先想 key 该
+ * 怎么写。**渲染面不认识任何字面量**——`labelEntries`/`ruleLabelEntries` 只做展开，
+ * 命中的 label 与其它 label 走同一套 `key=value` chip。
+ */
 export const PROBE_LABEL_QUALITY = 'probe.quality'
 export const PROBE_LABEL_DEGRADED = 'degraded'
 
@@ -411,12 +392,12 @@ export function emptyLabelRow(): ProbeLabelRow {
 }
 
 /**
- * seedLabelRows 是**表单初值**（不是服务端种子）。
+ * seedLabelRows 是**表单初值**（不是服务端种子，也不是渲染默认值）。
  *
- * 新建 `kind=answer` 规则时预填种子 `probe.quality=degraded` + 3 次连续答错，
- * 用户不必知道 label 的存在；其它 kind 初值 `{}`（spec §4.5；§4.4 明确服务端不种子）。
- * 这里的 `3` 只是 UX 缺省，**不是**跨语言契约——服务端把缺省当 `{}`，判定完全按
- * 规则声明的 `when` 走。
+ * 新建 `kind=answer` 规则时预填一条**示例标签**（`probe.quality=degraded`）与「连续
+ * 答错 3 次」这一条判据，用户不必先想 key 该怎么写；其它 kind 初值 `{}`（spec §4.5；
+ * §4.4 明确服务端不种子）。这里的 `3` 只是 UX 缺省，**不是**跨语言契约——服务端把
+ * 缺省当 `{}`，判定完全按规则声明的 `when` 走。
  */
 export function seedLabelRows(kind: ProbeRuleKind): ProbeLabelRow[] {
   if (kind !== 'answer') return []
@@ -695,45 +676,35 @@ export function conditionStatusClass(status: ProbeConditionStatus): string {
   }
 }
 
-export interface ConditionLabel {
+export interface LabelChip {
   key: string
   value: string
-  /** 种子 label（`probe.quality=degraded`）：唯一的警示档，用警示色渲染。 */
-  degraded: boolean
 }
 
 /**
  * labelEntries 把**派生面**的 `labels`（`key → value`）展开成可渲染列表（键序稳定）。
  *
- * 词表是开集：未知 label 原样 `key=value` 展示而不是丢掉——丢掉等于让后端新增的
- * 派生标签在 UI 上静默消失。
+ * 词表是开集：未知 label 原样 `key=value` 展示而不是丢掉——丢掉等于让服务端新增的
+ * 派生标签在 UI 上静默消失。这个函数**不认识任何 label 字面量**：命中与未命中在数据
+ * 上完全同形，差别只由渲染点决定（命中态给高亮边框）。
  */
-export function labelEntries(labels?: Record<string, string> | null): ConditionLabel[] {
+export function labelEntries(labels?: Record<string, string> | null): LabelChip[] {
   if (!labels) return []
   return Object.keys(labels)
     .sort()
-    .map((key) => ({
-      key,
-      value: labels[key],
-      degraded: key === PROBE_LABEL_QUALITY && labels[key] === PROBE_LABEL_DEGRADED,
-    }))
+    .map((key) => ({ key, value: labels[key] }))
 }
 
 /**
  * ruleLabelEntries 把**规则声明面**的 `labels`（`key → { value, when }`）展开成
  * 与 `labelEntries` 同形的列表。
  *
- * 两个面形状不同（声明是 spec 对象、派生是纯 value），所以不能共用一个函数；
- * 但**警示档判据必须同源**：都只认 `PROBE_LABEL_QUALITY`/`PROBE_LABEL_DEGRADED`
- * 这一对常量。键序按 key 升序，跨刷新稳定。
+ * 两个面形状不同（声明是 spec 对象、派生是纯 value），所以不能共用一个函数；展开结果
+ * 同形（`key=value`），渲染点也不需要知道 chip 来自哪个面。键序按 key 升序，跨刷新稳定。
  */
-export function ruleLabelEntries(labels?: ProbeLabels | null): ConditionLabel[] {
+export function ruleLabelEntries(labels?: ProbeLabels | null): LabelChip[] {
   if (!labels) return []
   return Object.keys(labels)
     .sort()
-    .map((key) => ({
-      key,
-      value: labels[key]?.value ?? '',
-      degraded: key === PROBE_LABEL_QUALITY && labels[key]?.value === PROBE_LABEL_DEGRADED,
-    }))
+    .map((key) => ({ key, value: labels[key]?.value ?? '' }))
 }

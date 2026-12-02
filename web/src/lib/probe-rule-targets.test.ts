@@ -177,22 +177,19 @@ describe('relativeAge：probed_at / observed_at 的相对时间', () => {
 })
 
 describe('labelEntries：派生 label 的开集渲染', () => {
-  it('probe.quality=degraded 标成警示档', () => {
+  it('任何 label 都展开成同一个 chip 形状（key/value，无命中标记）', () => {
     const [entry] = labelEntries({ 'probe.quality': 'degraded' })
-    assert.equal(entry.key, 'probe.quality')
-    assert.equal(entry.value, 'degraded')
-    assert.equal(entry.degraded, true)
+    assert.deepEqual(entry, { key: 'probe.quality', value: 'degraded' })
   })
 
-  it('未知 label 原样保留（后端新增派生标签不得在 UI 静默消失）', () => {
+  it('未知 label 原样保留（服务端新增派生标签不得在 UI 静默消失）', () => {
     const entries = labelEntries({ 'probe.quality': 'ok', 'probe.future': 'x' })
     assert.deepEqual(entries.map((e) => e.key), ['probe.future', 'probe.quality'])
-    assert.equal(entries[0].degraded, false)
-    assert.equal(entries[1].degraded, false)
+    assert.deepEqual(entries.map((e) => e.value), ['x', 'ok'])
   })
 
-  it('probe.quality 的其他取值不是警示档（只有 degraded 才是）', () => {
-    assert.equal(labelEntries({ 'probe.quality': 'healthy' })[0].degraded, false)
+  it('chip 只有 key/value 两个字段（命中不是字段，只是渲染点的边框）', () => {
+    assert.deepEqual(Object.keys(labelEntries({ 'probe.quality': 'healthy' })[0]).sort(), ['key', 'value'])
   })
 
   it('空/缺失 → 空列表', () => {
@@ -321,8 +318,8 @@ describe('probe-rules.tsx tripwire：状态格展示观测事实', () => {
 
   it('色调仍读服务端派生值（labels 由后端派生，前端不自己比较阈值）', () => {
     assert.match(page, /cellTone\(cell\)/)
-    assert.equal(/consecutive_answer_failures\s*>=/.test(page), false, '前端不得复制降智阈值')
-    assert.equal(/cell\.degraded\b/.test(page), false, 'degraded 布尔已从契约删除（判据是种子 label）')
+    assert.equal(/consecutive_answer_failures\s*>=/.test(page), false, '前端不得复制判据阈值')
+    assert.equal(/cell\.degraded\b/.test(page), false, 'degraded 布尔已从契约删除（色调只看事实，label 是旁注）')
   })
 })
 
@@ -336,10 +333,15 @@ describe('accounts.tsx tripwire：probe.* 条件徽标', () => {
     )
   })
 
-  it('labels 用 labelEntries 渲染，degraded 走警示色与专属文案', () => {
+  it('labels 用 labelEntries 渲染成统一 chip（命中态高亮，无专属文案）', () => {
     assert.match(accountsPage, /labelEntries\(conditionsQ\.data\?\.labels\)/)
-    assert.match(accountsPage, /t\('probeConditions\.degradedHint'\)/)
-    assert.match(accountsPage, /t\('probeConditions\.degraded'\)/)
+    // 账号页的 label 全部是命中态：统一 outline + 高亮边框，文案 `key=value`。
+    assert.match(accountsPage, /variant="outline"[\s\S]{0,80}border-foreground\/40/)
+    assert.match(accountsPage, /\{entry\.key\}=\{entry\.value\}/)
+    // 按 label 分支的 tooltip / 专属措辞已退役（它们是「某个 label 比别的 label 特殊」
+    // 的唯一实现，删掉才叫统一 chip）。
+    assert.equal(/probeConditions\.degraded/.test(accountsPage), false, '按 label 分支的文案已删除')
+    assert.equal(/entry\.degraded/.test(accountsPage), false, '页面不得按 label 分支')
   })
 
   it('条件行展示 type / status / reason 与两个非单调时间戳', () => {
