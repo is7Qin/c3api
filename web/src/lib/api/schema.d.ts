@@ -4869,6 +4869,16 @@ export interface components {
             PriceCacheCreationMillis?: number | null;
             /**
              * Format: int64
+             * @description 缓存写入 token 中 1h TTL 的子集（≤ CacheCreationTokens；历史行 0）；仅 Anthropic 车道有信号
+             */
+            CacheCreation1hTokens?: number;
+            /**
+             * Format: int64
+             * @description 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+             */
+            PriceCacheCreation1hMillis?: number | null;
+            /**
+             * Format: int64
              * @description 按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量
              */
             CallCount?: number;
@@ -4958,6 +4968,16 @@ export interface components {
              * @description 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价
              */
             PriceCacheCreationMillis?: number | null;
+            /**
+             * Format: int64
+             * @description 缓存写入 token 中 1h TTL 的子集（≤ CacheCreationTokens；历史行 0）；仅 Anthropic 车道有信号
+             */
+            CacheCreation1hTokens?: number;
+            /**
+             * Format: int64
+             * @description 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+             */
+            PriceCacheCreation1hMillis?: number | null;
             /**
              * Format: int64
              * @description 按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量

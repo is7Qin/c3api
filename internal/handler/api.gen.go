@@ -3157,9 +3157,12 @@ type UsageLog struct {
 	AccountID *int64 `json:"AccountID,omitempty"`
 
 	// BillingTier 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径
-	BillingTier         *string `json:"BillingTier,omitempty"`
-	CacheCreationTokens *int64  `json:"CacheCreationTokens,omitempty"`
-	CacheReadTokens     *int64  `json:"CacheReadTokens,omitempty"`
+	BillingTier *string `json:"BillingTier,omitempty"`
+
+	// CacheCreation1hTokens 缓存写入 token 中 1h TTL 的子集（≤ CacheCreationTokens；历史行 0）；仅 Anthropic 车道有信号
+	CacheCreation1hTokens *int64 `json:"CacheCreation1hTokens,omitempty"`
+	CacheCreationTokens   *int64 `json:"CacheCreationTokens,omitempty"`
+	CacheReadTokens       *int64 `json:"CacheReadTokens,omitempty"`
 
 	// CallCount 按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量
 	CallCount *int64 `json:"CallCount,omitempty"`
@@ -3185,6 +3188,9 @@ type UsageLog struct {
 
 	// Overdraft 本次扣费透支（余额不足扣为负余额）
 	Overdraft *bool `json:"Overdraft,omitempty"`
+
+	// PriceCacheCreation1hMillis 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+	PriceCacheCreation1hMillis *int64 `json:"PriceCacheCreation1hMillis"`
 
 	// PriceCacheCreationMillis 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价
 	PriceCacheCreationMillis *int64 `json:"PriceCacheCreationMillis"`

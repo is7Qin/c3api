@@ -620,19 +620,21 @@ func TestLogsAndStats(t *testing.T) {
 	// 列默认 0 装配。price_cache_creation_1h_millis 是可空列，未设置不落列。
 	// status_code 已从 usage_logs 移除（分表设计瘦身，错误审计列归 err_logs）
 	// ——InsertBatch 不再携带该列）
-	// 参数面钉死（51 参 = r1 段 28 + r2 段 23）：ent CreateBulk 按字段名字母序
+	// 参数面钉死（52 参 = r1 段 29 + r2 段 23）：ent CreateBulk 按字段名字母序
 	// 装配各元组占位符；billed（ledger-cursor）字母序落在 account_id 之后、
 	// cache_creation_1h_tokens 之前——注意与 COPY/DDL 列序（overdraft 之后）不同，
-	// 两套列序勿混。两行可选字段集合不同（r1 富：ttft/价格四族/raw_cost；
+	// 两套列序勿混。两行可选字段集合不同（r1 富：ttft/价格五族/raw_cost；
 	// r2 疏：仅 raw_cost=0 恒落），逐段核对；billing_tier/mapped_model/
 	// price_per_call_millis/supplier_user_id 未设置不落列。供应商收益两列
 	// （supplier_credited/supplier_earn_millis）恒落（字母序在 request_id 与
-	// template_id 之间；spec 2026-10-09）。
+	// template_id 之间；spec 2026-10-09）。r1 带 1h 明细/审计价：
+	// price_cache_creation_1h_millis 字母序在 price_cache_creation_millis
+	// **之前**（"creation_1h" < "creation_millis"），r2 未设置不落列。
 	tr.pool.ExpectQuery(q(`INSERT INTO "usage_logs"`)).
-		WithArgs(false, int64(2), false, int64(0), int64(2), int64(4), int64(0), int64(0), pgxmock.AnyArg(), "none",
+		WithArgs(false, int64(2), false, int64(1), int64(2), int64(4), int64(0), int64(0), pgxmock.AnyArg(), "none",
 			usagelog.Format("openai-chat"), int64(1), int64(0),
 			int64(10), "m", int64(0), false,
-			int64(5678), int64(1234), int64(1e7), int64(2e7), int64(7700), "r1",
+			int64(4321), int64(5678), int64(1234), int64(1e7), int64(2e7), int64(7700), "r1",
 			false, int64(0), // supplier_credited, supplier_earn_millis
 			int64(3), int64(100), int64(88),
 			false, int64(2), false, int64(0), int64(3), int64(5), int64(0), int64(0), pgxmock.AnyArg(), "5xx",
@@ -655,18 +657,22 @@ func TestLogsAndStats(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"id", "request_id", "group_id", "account_id", "template_id",
 			"model", "mapped_model", "format", "error_type", "latency_ms",
 			"ttft_ms", "input_tokens", "price_input_millis", "output_tokens", "price_output_millis",
-			"total_tokens", "cache_read_tokens", "price_cache_read_millis", "cache_creation_tokens",
-			"price_cache_creation_millis", "call_count", "price_per_call_millis",
+			"total_tokens", "cache_read_tokens", "price_cache_read_millis",
+			"cache_creation_1h_tokens", "cache_creation_tokens",
+			"price_cache_creation_1h_millis", "price_cache_creation_millis",
+			"call_count", "price_per_call_millis",
 			"cost", "raw_cost", "billing_tier", "above_hit", "overdraft", "created_at"}).
 			AddRow(int64(1), "r1", int64(1), int64(2), int64(3), "m", "", "openai-chat",
 				"none", int64(10), int64(88), int64(0), int64(1e7), int64(0), int64(2e7),
-				int64(100), int64(4), int64(1234), int64(2), int64(5678),
+				int64(100), int64(4), int64(1234), int64(1), int64(2),
+				int64(4321), int64(5678),
 				int64(0), sql.NullInt64{},
 				int64(0), int64(7700), "", false, false,
 				time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)).
 			AddRow(int64(2), "r2", int64(1), int64(2), int64(3), "m", "", "openai-chat",
 				"5xx", int64(20), sql.NullInt64{}, int64(0), sql.NullInt64{}, int64(0), sql.NullInt64{},
-				int64(0), int64(5), sql.NullInt64{}, int64(3), sql.NullInt64{},
+				int64(0), int64(5), sql.NullInt64{}, int64(0), int64(3),
+				sql.NullInt64{}, sql.NullInt64{},
 				int64(0), sql.NullInt64{},
 				int64(0), int64(0), "", false, false,
 				time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)))
@@ -681,13 +687,14 @@ func TestLogsAndStats(t *testing.T) {
 	}, nil), "未注入 pgx 池（New）→ 显式错误")
 
 	logs := []*domain.UsageLog{
-		{RequestID: "r1", GroupID: 1, AccountID: 2, TemplateID: 3, Model: "m", Format: domain.FormatOpenAIChat, StatusCode: 200, ErrorType: domain.ErrNone, LatencyMS: 10, TotalTokens: 100, CacheReadTokens: 4, CacheCreationTokens: 2,
-			TTFTMS:                   new(int64(88)),
-			PriceInputMillis:         new(int64(1e7)),
-			PriceOutputMillis:        new(int64(2e7)),
-			PriceCacheReadMillis:     new(int64(1234)),
-			PriceCacheCreationMillis: new(int64(5678)),
-			RawCost:                  7700},
+		{RequestID: "r1", GroupID: 1, AccountID: 2, TemplateID: 3, Model: "m", Format: domain.FormatOpenAIChat, StatusCode: 200, ErrorType: domain.ErrNone, LatencyMS: 10, TotalTokens: 100, CacheReadTokens: 4, CacheCreationTokens: 2, CacheCreation1hTokens: 1,
+			TTFTMS:                     new(int64(88)),
+			PriceInputMillis:           new(int64(1e7)),
+			PriceOutputMillis:          new(int64(2e7)),
+			PriceCacheReadMillis:       new(int64(1234)),
+			PriceCacheCreationMillis:   new(int64(5678)),
+			PriceCacheCreation1hMillis: new(int64(4321)),
+			RawCost:                    7700},
 		{RequestID: "r2", GroupID: 1, AccountID: 2, TemplateID: 3, Model: "m", Format: domain.FormatOpenAIChat, StatusCode: 500, ErrorType: domain.Err5xx, LatencyMS: 20, TotalTokens: 0, CacheReadTokens: 5, CacheCreationTokens: 3},
 	}
 	require.NoError(t, tr.repos.Usages.InsertBatch(ctx(), logs))
@@ -696,8 +703,12 @@ func TestLogsAndStats(t *testing.T) {
 	require.Len(t, rows, 2)
 	require.Equal(t, int64(4), rows[0].CacheReadTokens, "cache read round-trip")
 	require.Equal(t, int64(2), rows[0].CacheCreationTokens, "cache creation round-trip")
+	require.Equal(t, int64(1), rows[0].CacheCreation1hTokens, "cache creation 1h round-trip（读映射两字段之一）")
+	require.Equal(t, int64(4321), *rows[0].PriceCacheCreation1hMillis, "1h 审计价 round-trip")
 	require.Equal(t, int64(5), rows[1].CacheReadTokens)
 	require.Equal(t, int64(3), rows[1].CacheCreationTokens)
+	require.Zero(t, rows[1].CacheCreation1hTokens, "无 1h 行 → token 0（NOT NULL DEFAULT 0）")
+	require.Nil(t, rows[1].PriceCacheCreation1hMillis, "无 1h 行 → 审计价 NULL")
 	require.Equal(t, int64(0), rows[0].Cost, "cost round-trip")
 	require.Equal(t, int64(7700), rows[0].RawCost, "raw_cost round-trip（spec 2026-08-18 有值）")
 	require.Zero(t, rows[1].RawCost, "raw_cost 未设置 → 0 落库")

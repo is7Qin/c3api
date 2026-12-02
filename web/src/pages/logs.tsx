@@ -743,6 +743,16 @@ export default function Logs() {
                                   </span>
                                 </div>
                               ) : null}
+                              {/* 1h TTL 明细行：>0 才展示（空行不占视觉；spec cache-ttl-billing R4.7） */}
+                              {l.CacheCreation1hTokens ? (
+                                <div className="flex items-center justify-between gap-6">
+                                  <span className="text-muted-foreground">{t('logs.tokens.cacheWrite1h')}</span>
+                                  <span className="flex items-baseline gap-2">
+                                    <span className="font-medium tabular-nums">{l.CacheCreation1hTokens.toLocaleString()}</span>
+                                    {l.PriceCacheCreation1hMillis != null && <span className="text-[11px] tabular-nums text-muted-foreground">{fmtPricePerM(l.PriceCacheCreation1hMillis)}</span>}
+                                  </span>
+                                </div>
+                              ) : null}
                               </>)}
                               {l.CallCount != null && l.CallCount > 0 && l.PricePerCallMillis != null && (
                                 <div className="flex items-center justify-between gap-6">

@@ -220,6 +220,30 @@ func TestToAPIUserGroupMirrorsGroup(t *testing.T) {
 	require.Equal(t, 1, extra, "UserGroup 应恰好多出 EffectiveMultiplier 一个字段")
 }
 
+// TestUserToAPIUsageLogCacheTTL 缓存写 1h 两字段投影（spec 2026-12-01-cache-ttl-billing
+// §6.1 #34 用户面）：token 列恒非 nil（0 也投影成 0）；1h 审计价 nil → null、
+// 0 → 0（显式免费可判别于无价）。
+func TestUserToAPIUsageLogCacheTTL(t *testing.T) {
+	price1h := int64(600_000)
+	dto := toAPIUsageLog(&domain.UsageLog{ID: 1, CacheCreationTokens: 500, CacheCreation1hTokens: 300, PriceCacheCreation1hMillis: &price1h})
+	require.NotNil(t, dto.CacheCreation1hTokens, "token 列恒投影（0 也是 0，不是 null）")
+	require.Equal(t, int64(300), *dto.CacheCreation1hTokens)
+	require.NotNil(t, dto.PriceCacheCreation1hMillis)
+	require.Equal(t, int64(600_000), *dto.PriceCacheCreation1hMillis)
+
+	// 无 1h 用量：token=0、审计价 nil。
+	dto = toAPIUsageLog(&domain.UsageLog{ID: 2, CacheCreationTokens: 200})
+	require.NotNil(t, dto.CacheCreation1hTokens)
+	require.Zero(t, *dto.CacheCreation1hTokens)
+	require.Nil(t, dto.PriceCacheCreation1hMillis)
+
+	// 手工显式免费 0：必须投影成 0（不是 null）。
+	zero := int64(0)
+	dto = toAPIUsageLog(&domain.UsageLog{ID: 3, CacheCreation1hTokens: 1, PriceCacheCreation1hMillis: &zero})
+	require.NotNil(t, dto.PriceCacheCreation1hMillis)
+	require.Zero(t, *dto.PriceCacheCreation1hMillis)
+}
+
 // TestUserToAPIUsageLogCallComponent 按次分量投影（用户面 UserUsageLog）：CallCount /
 // PricePerCallMillis 两列直通。价格 nil 必须保持 null——0 是"按次价配成 0 =
 // 免费"，与"没有按次分量"语义不同，不能回落成 0。
