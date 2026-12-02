@@ -906,8 +906,17 @@ type UsageLog struct {
 	PriceCacheReadMillis     *int64 // 缓存读单价快照；nil = 无缓存读或无缓存价
 	CacheCreationTokens      int64  // 缓存写入 token（OpenAI ephemeral 5m/1h 聚合）
 	PriceCacheCreationMillis *int64 // 缓存写单价快照；nil = 无缓存写或无缓存价
-	CallCount                int64  // 功能调用计数：图片张数 + 宿主工具调用次数（web_search/file_search/web_fetch）、search = 1；不入 TotalTokens（功能调用非 token）
-	PricePerCallMillis       *int64 // 按单元价**生效均价**快照（**毫分/单元**——例外单位，例外于上文"毫分/1M"口径——per-call 计费不走 /1e6 除法）；nil = 无按单元分量（含多类工具全部无价）
+	// CacheCreation1hTokens 缓存写入 token 中 **1h TTL** 的子集（spec
+	// 2026-12-01-cache-ttl-billing R1.7）：≤ CacheCreationTokens，NOT NULL DEFAULT 0；
+	// 历史行为 0。采集唯一来源 = Anthropic usage.cache_creation.ephemeral_1h_input_tokens。
+	CacheCreation1hTokens int64
+	// PriceCacheCreation1hMillis 1h 缓存写单价快照（毫分/1M，**未打折**的价表解析值）。
+	// nil 语义 = 本行无 1h 用量 **或** 价表未发布 1h 价（成本已按 5m 价回退）；
+	// 0 = 手工显式免费。混合 TTL 行的 PriceCacheCreationMillis 是**生效均价**，
+	// 不能用两列逐分量复算 cost——Cost 权威（spec R3.5）。
+	PriceCacheCreation1hMillis *int64
+	CallCount                  int64  // 功能调用计数：图片张数 + 宿主工具调用次数（web_search/file_search/web_fetch）、search = 1；不入 TotalTokens（功能调用非 token）
+	PricePerCallMillis         *int64 // 按单元价**生效均价**快照（**毫分/单元**——例外单位，例外于上文"毫分/1M"口径——per-call 计费不走 /1e6 除法）；nil = 无按单元分量（含多类工具全部无价）
 	// ToolCalls 宿主工具调用拆分（计费中间态，**不落库**；先例 AttemptOrdinal——
 	// usage_logs 没有对应列，只在 buildLog→applyBilling 的内存行上存在）。
 	// 唯一的落值派生点 = buildLog（CallCount = ImageCalls + ToolCalls.Total()）。

@@ -7,6 +7,7 @@ package proxy
 import (
 	"bytes"
 	"iter"
+	"math"
 	"strconv"
 
 	"github.com/tidwall/gjson"
@@ -33,11 +34,108 @@ func chatStreamUsage(data []byte) (usageTuple, bool) {
 	return usageFieldsFromInterval(raw, promptTokensKeyBytes, completionTokensKeyBytes, promptTokensDetailsKeyBytes), true
 }
 
+// anthropicCacheState 跨帧累积的缓存写计数字段（spec 2026-12-01-cache-ttl-billing
+// R1.1；零分配）。
+//
+// 设计依据（LiteLLM PR #32073）：TTL 明细（cache_creation.ephemeral_*）只在
+// message_start 出现；message_delta 只有扁平 cache_creation_input_tokens。因此
+// 「归一/兜底」只能出口做一次，帧内只做按键 presence 的覆盖。
+type anthropicCacheState struct {
+	cc, fiveMin, oneHour int64 // cc = 所见扁平 total 的**最大值**（累计语义）
+}
+
+// scanFieldInt64OK 同 scanFieldInt64，但能区分「键缺失/不可解析」与「值 0」。
+// 接受域与 scanFieldInt64 完全一致（裸十进制整数或引号十进制串；null/浮点/
+// 超 int64/非数字 → false）——scanFieldInt64 是 v, _ := 本函数 的唯一包装，
+// 不存在第二份解析。
+//
+// 与 scanFieldInt64Present 的严格判据差异（M-7，勿混用）：
+//   - Present 只接受**完整 JSON 整数 token**（不接受引号字符串），是
+//     server_tool_use 的 presence 判据（语义已冻结，不复用/不合并）；
+//   - 本函数与 scanIntValue 同接受域（额外接受引号十进制串），因为 Anthropic
+//     计数字段实际出现过字符串数字形态；新代码不得误用 Present 读 Anthropic
+//     计数字段（会丢字符串数字形态）。
+func scanFieldInt64OK(raw []byte, key []byte) (int64, bool) {
+	s, e, ok := scanKeyValue(raw, key)
+	if !ok {
+		return 0, false
+	}
+	return scanIntValueOK(raw[s:e])
+}
+
+// applyAnthropicCacheState 把一帧 usage 对象合并进 s（R1.1 状态机，零分配）：
+//  1. 扁平 cache_creation_input_tokens 可解析且 v > s.cc → s.cc = v。取「所见
+//     最大值」：message_delta 的扁平计数是累计值，递减/归零只能是畸形上游；
+//     last-wins 会让 delta 的 0 把 start 已确认的量清零（PR #32073 同型入口）。
+//  2. cache_creation 为对象时分别 scan 两明细键：ephemeral_5m_input_tokens →
+//     fiveMin；ephemeral_1h_input_tokens → oneHour；各键 presence 覆盖（真实
+//     delta 无此对象）。**1h 的唯一写入点就是这里**。
+//
+// usage 是**已定位的 usage 值区间**（调用点先经 anthropicUsageInterval）。
+func applyAnthropicCacheState(s *anthropicCacheState, usage []byte) {
+	if v, ok := scanFieldInt64OK(usage, cacheCreationInputTokensKeyBytes); ok && v > s.cc {
+		s.cc = v
+	}
+	start, end, ok := scanKeyValue(usage, cacheCreationKeyBytes)
+	if !ok {
+		return
+	}
+	detail := usage[start:end]
+	if len(detail) == 0 || detail[0] != '{' {
+		return // null / 非对象：明细缺失，保留旧值
+	}
+	if v, ok := scanFieldInt64OK(detail, ephemeral5mInputTokensKeyBytes); ok {
+		s.fiveMin = v
+	}
+	if v, ok := scanFieldInt64OK(detail, ephemeral1hInputTokensKeyBytes); ok {
+		s.oneHour = v
+	}
+}
+
+// finalize 出口归一（唯一实现；只在车道出口调用一次，R1.2）。
+//
+// cc = max(所见扁平 total 最大值, 非负明细和)：与 LiteLLM「unattributed =
+// max(total−Σdetail,0) 按 base + 各明细按 TTL 价」的**成本**等价（总量 < 明细和
+// 时不被吞，同时 delta 归零被吞——cc 只增不减）。cc1h 是明细的 1h 子集，钳到
+// [0, cc]；cc−cc1h 即 unattributed（按 5m 价）。
+//
+// 明细和用饱和加法：明细可到 int64 上界，直接加会回绕成负 → 被钳成 0 =
+// 静默零成本。
+func (s *anthropicCacheState) finalize() (cc, cc1h int64) {
+	cc = s.cc // 已钳非负（apply 只接受 > 当前值的非负解析；s.cc 初值 0）
+	var sum int64
+	add := func(v int64) {
+		if v <= 0 {
+			return // 负明细不计（畸形上游防御）
+		}
+		if sum > math.MaxInt64-v {
+			sum = math.MaxInt64
+			return
+		}
+		sum += v
+	}
+	add(s.fiveMin)
+	add(s.oneHour)
+	if cc < sum {
+		cc = sum
+	}
+	cc1h = s.oneHour
+	if cc1h < 0 {
+		cc1h = 0
+	}
+	if cc1h > cc {
+		cc1h = cc
+	}
+	return cc, cc1h
+}
+
 // anthropicStartUsage 流式 message_start 帧的 message.usage → 元组 + ok（input/
-// cacheRead/cacheCreation；ot/tt 无对应字段恒 0——调用点下游 tt = it + ot 自算）。
-// Anthropic 流式用量在 message_start 的 message.usage 里（前缀
-// message.usage.*，非顶层）。显式 null / 缺失 → ok=false。
-func anthropicStartUsage(data []byte) (usageTuple, bool) {
+// cacheRead/cacheCreation 单帧值；ot/tt 无对应字段恒 0——调用点下游 tt = it + ot
+// 自算），并把这帧 usage 合并进跨帧 cache 状态。Anthropic 流式用量在
+// message_start 的 message.usage 里（前缀 message.usage.*，非顶层）。
+// **不在帧内调用 finalize**（R1.2：归一只能在车道出口做一次）。
+// 显式 null / 缺失 → ok=false（cache 不变）。
+func anthropicStartUsage(data []byte, cache *anthropicCacheState) (usageTuple, bool) {
 	start, end, ok := scanKeyValue(data, messageKeyBytes)
 	if !ok {
 		return usageTuple{}, false
@@ -45,6 +143,9 @@ func anthropicStartUsage(data []byte) (usageTuple, bool) {
 	raw, ok := usageInterval(data[start:end], usageKeyBytes)
 	if !ok {
 		return usageTuple{}, false
+	}
+	if cache != nil {
+		applyAnthropicCacheState(cache, raw)
 	}
 	return usageTuple{
 		it: scanFieldInt64(raw, inputTokensKeyBytes),
@@ -179,49 +280,54 @@ func usageFieldsFromInterval(raw []byte, itKey, otKey, crKey []byte) usageTuple 
 	return u
 }
 
-// scanFieldInt64 定位键值区间并解析 int64（缺失 → 0）。
+// scanFieldInt64 定位键值区间并解析 int64（缺失/不可解析 → 0）。
+// 唯一解析路径就是 scanFieldInt64OK（同接受域，不维护两份）。
 func scanFieldInt64(raw []byte, key []byte) int64 {
-	s, e, ok := scanKeyValue(raw, key)
-	if !ok {
-		return 0
-	}
-	return scanIntValue(raw[s:e])
+	v, _ := scanFieldInt64OK(raw, key)
+	return v
 }
 
-// scanIntValue 值区间 → int64（usage 计数字段专用）。首字节 " 则
-// parseJSONString 剥引号再 ParseInt（gjson Int() 对字符串数字同解析——gjson.go
-// String 分支 parseInt）；数字字面直解；null/缺失 → 0（ParseInt 报错路径兜底）。
+// scanIntValue 值区间 → int64（usage 计数字段专用；不可解析 → 0）。
+// 是 scanIntValueOK 的零值兜底包装（调用点不关心 presence 时用它）。
+func scanIntValue(raw []byte) int64 {
+	v, _ := scanIntValueOK(raw)
+	return v
+}
+
+// scanIntValueOK 值区间 → (int64, 可解析)。首字节 " 则 parseJSONString 剥引号
+// 再 ParseInt（gjson Int() 对字符串数字同解析——gjson.go String 分支 parseInt）；
+// 数字字面直解；null/浮点/指数/超 int64/bool/未闭合串 → (0,false)。
 // string([]byte) 转换走编译器免分配优化路径（实测 AllocsPerRun 0——spec）。
 //
-// 与 gjson 的病态差异（均为"保守 0"方向，注释标注——usage 字段恒整数 token
-// 计数，实际影响趋零）：
-//   - float 字面（12.5）：gjson safeInt 截断取 12，本实现 ParseInt 报错 → 0
+// 与 gjson 的病态差异（均为"保守 0/false"方向，注释标注——usage 字段恒整数
+// token 计数，实际影响趋零）：
+//   - float 字面（12.5）：gjson safeInt 截断取 12，本实现 ParseInt 报错 → 不可解析
 //   - 非纯十进制整数（小数点/指数 1e3/超 int64 回绕）：gjson parseInt 无溢出
-//     检查，本实现 ParseInt 报错 → 0
+//     检查，本实现 ParseInt 报错 → 不可解析
 //   - 字符串数字含 \uXXXX 转义（"12"）：gjson 值 unescape 后解析，本实现
 //     parseJSONString 转义原样保留（同族惯例，对键从不 decodeUnicodeEscapes）
-//     → ParseInt 失败 → 0
-//   - bool 字面：gjson true → 1 / false → 0，本实现非数字字面 → 0
-func scanIntValue(raw []byte) int64 {
+//     → ParseInt 失败 → 不可解析
+//   - bool 字面：gjson true → 1 / false → 0，本实现非数字字面 → 不可解析
+func scanIntValueOK(raw []byte) (int64, bool) {
 	if len(raw) == 0 {
-		return 0
+		return 0, false
 	}
 	if raw[0] == '"' {
 		val, _ := parseJSONString(raw, 0)
 		if val == nil {
-			return 0 // 未闭合（json.Valid 前置下不可达，防御性兜底）
+			return 0, false // 未闭合（json.Valid 前置下不可达，防御性兜底）
 		}
 		n, err := strconv.ParseInt(string(val), 10, 64)
 		if err != nil {
-			return 0
+			return 0, false
 		}
-		return n
+		return n, true
 	}
 	n, err := strconv.ParseInt(string(raw), 10, 64)
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	return n
+	return n, true
 }
 
 // chatUsageFromResponse 非流式 chat 响应用量：直接读上游原始 JSON 字节
@@ -257,15 +363,24 @@ func responsesUsageFromResponse(data []byte) (it, ot, tt, cr, cc int64) {
 	return deductCacheTokens(it, cr, cc), ot, tt, cr, cc
 }
 
-// anthropicUsageFromResponse 非流式 Anthropic 响应用量：读上游原始 JSON 字节
-// （cache_read_input_tokens / cache_creation_input_tokens）。
-func anthropicUsageFromResponse(data []byte) (it, ot, tt, cr, cc int64) {
+// anthropicUsageFromResponse 非流式 Anthropic 响应用量：it/ot/tt/cr 保持既有
+// gjson 读法（逐字保留，含其病态截断；R1.4 明确不迁移），cc/cc1h 走**与流式
+// 同一套扫描状态机**（anthropicUsageInterval + applyAnthropicCacheState +
+// finalize），保证两车道接受域一致：null/浮点/1e3/数组/超 int64 等一律按缺失
+// 处理，不受 gjson `.Exists()`/`.Int()` 的 presence/截断语义影响。
+// 零分配只承诺流式 scanner；非流式仍用 gjson（it/cr 路径允许分配）。
+func anthropicUsageFromResponse(data []byte) (it, ot, tt, cr, cc, cc1h int64) {
 	u := gjson.GetBytes(data, "usage")
 	if u.Type != gjson.JSON {
-		return 0, 0, 0, 0, 0
+		return 0, 0, 0, 0, 0, 0
 	}
 	it, ot = u.Get("input_tokens").Int(), u.Get("output_tokens").Int()
-	return it, ot, it + ot, u.Get("cache_read_input_tokens").Int(), u.Get("cache_creation_input_tokens").Int()
+	var st anthropicCacheState
+	if raw, ok := anthropicUsageInterval(data, false); ok {
+		applyAnthropicCacheState(&st, raw)
+	}
+	cc, cc1h = st.finalize()
+	return it, ot, it + ot, u.Get("cache_read_input_tokens").Int(), cc, cc1h
 }
 
 // --- resp/resp-ws 响应侧宿主工具 + image 检测（spec 2026-11-29

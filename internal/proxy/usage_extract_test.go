@@ -84,7 +84,8 @@ func TestChatUsageFromResponse(t *testing.T) {
 
 func TestAnthropicStreamUsage(t *testing.T) {
 	start := []byte(`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}`)
-	u, ok := anthropicStartUsage(start)
+	var st anthropicCacheState
+	u, ok := anthropicStartUsage(start, &st)
 	require.True(t, ok)
 	require.Equal(t, int64(10), u.it)
 	require.Equal(t, int64(7), u.cr, "message.usage.cache_read_input_tokens")
@@ -95,14 +96,14 @@ func TestAnthropicStreamUsage(t *testing.T) {
 	require.Equal(t, int64(20), anthropicDeltaOutput(delta))
 
 	// 缺 cache 字段 → 0
-	u, ok = anthropicStartUsage([]byte(`{"type":"message_start","message":{"usage":{"input_tokens":1}}}`))
+	u, ok = anthropicStartUsage([]byte(`{"type":"message_start","message":{"usage":{"input_tokens":1}}}`), &st)
 	require.True(t, ok)
 	require.Zero(t, u.cr)
 	require.Zero(t, u.cc)
 	// 无 message.usage / 显式 null → ok=false
-	_, ok = anthropicStartUsage([]byte(`{"type":"message_start"}`))
+	_, ok = anthropicStartUsage([]byte(`{"type":"message_start"}`), &st)
 	require.False(t, ok)
-	_, ok = anthropicStartUsage([]byte(`{"type":"message_start","message":{"usage":null}}`))
+	_, ok = anthropicStartUsage([]byte(`{"type":"message_start","message":{"usage":null}}`), &st)
 	require.False(t, ok, "显式 null → 不存在")
 }
 
@@ -110,18 +111,19 @@ func TestAnthropicStreamUsage(t *testing.T) {
 
 func TestAnthropicUsageFromResponse(t *testing.T) {
 	raw := []byte(`{"id":"x","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}`)
-	pt, ct, tt, cr, cc := anthropicUsageFromResponse(raw)
+	pt, ct, tt, cr, cc, cc1h := anthropicUsageFromResponse(raw)
 	require.Equal(t, int64(10), pt)
 	require.Equal(t, int64(20), ct)
 	require.Equal(t, int64(30), tt)
 	require.Equal(t, int64(7), cr)
 	require.Equal(t, int64(3), cc)
+	require.Zero(t, cc1h, "无 cache_creation 明细 → 1h 分量 0")
 
 	// usage 缺失 / null → 全 0
-	pt, ct, tt, cr, cc = anthropicUsageFromResponse([]byte(`{"id":"x","content":[]}`))
-	require.Zero(t, pt+ct+tt+cr+cc)
-	pt, ct, tt, cr, cc = anthropicUsageFromResponse([]byte(`{"id":"x","usage":null}`))
-	require.Zero(t, pt+ct+tt+cr+cc)
+	pt, ct, tt, cr, cc, cc1h = anthropicUsageFromResponse([]byte(`{"id":"x","content":[]}`))
+	require.Zero(t, pt+ct+tt+cr+cc+cc1h)
+	pt, ct, tt, cr, cc, cc1h = anthropicUsageFromResponse([]byte(`{"id":"x","usage":null}`))
+	require.Zero(t, pt+ct+tt+cr+cc+cc1h)
 }
 
 // —— Responses 流式（response.usage.* 前缀） ——
@@ -314,7 +316,8 @@ func TestUsageExtractEquivalence(t *testing.T) {
 		`{"type":"message_start","message":{"usage":{"cache_read_input_tokens":"7","cache_creation_input_tokens":3}}}`,
 	}
 	for _, f := range anthropicFrames {
-		got, ok := anthropicStartUsage([]byte(f))
+		var st anthropicCacheState
+		got, ok := anthropicStartUsage([]byte(f), &st)
 		want, wantOK := anthropicStartUsageRef([]byte(f))
 		require.Equalf(t, want, got, "anthropic start 帧: %s", f)
 		require.Equalf(t, wantOK, ok, "anthropic start ok 帧: %s", f)
@@ -410,7 +413,10 @@ func TestUsageExtractZeroAlloc(t *testing.T) {
 	require.Zero(t, testing.AllocsPerRun(100, func() { chatStreamUsage(chat) }))
 	require.Zero(t, testing.AllocsPerRun(100, func() { chatStreamUsage(miss) }), "usage 缺失路径同样零分配")
 	require.Zero(t, testing.AllocsPerRun(100, func() { bytes.Contains(miss, []byte(`"usage"`)) }), " 预筛 needle 零分配（inline 字面量编译器静态化）")
-	require.Zero(t, testing.AllocsPerRun(100, func() { anthropicStartUsage(anthropic) }))
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		var st anthropicCacheState
+		anthropicStartUsage(anthropic, &st)
+	}))
 	require.Zero(t, testing.AllocsPerRun(100, func() { anthropicDeltaOutput(delta) }))
 	require.Zero(t, testing.AllocsPerRun(100, func() { responsesCompletedUsage(completed) }))
 	require.Zero(t, testing.AllocsPerRun(100, func() { responsesBodyUsage(body) }))

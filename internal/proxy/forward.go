@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"reflect"
 	"strings"
@@ -311,10 +312,12 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 	if l.CacheReadTokens > 0 && rp.CacheReadPerM != nil {
 		l.PriceCacheReadMillis = rp.CacheReadPerM
 	}
-	if l.CacheCreationTokens > 0 && rp.CacheWritePerM != nil {
-		l.PriceCacheCreationMillis = rp.CacheWritePerM
-	}
-	cost := billing.CostFromResolved(rp, l.InputTokens, l.OutputTokens, l.CacheReadTokens, l.CacheCreationTokens)
+	// 缓存写按 TTL 拆 5m/1h（spec 2026-12-01-cache-ttl-billing R3.4/R3.5）：两
+	// token 列先钳非负并保证 cc1h ≤ cc，成本走分价纯函数、快照走生效价 helper。
+	cc := max(l.CacheCreationTokens, 0)
+	cc1h := min(max(l.CacheCreation1hTokens, 0), cc)
+	l.PriceCacheCreationMillis, l.PriceCacheCreation1hMillis = snapshotCacheWritePrices(rp, cc, cc1h)
+	cost := billing.CostFromResolvedCacheTTL(rp, l.InputTokens, l.OutputTokens, l.CacheReadTokens, cc-cc1h, cc1h)
 	// 按单元分量的三分支计价（spec 2026-11-29 hosted-tool-call-billing §4.5）：
 	// 图片分量（每张价，互斥按张优先）+ 宿主工具分量（三类各自按次价）。
 	// **先模型价、后工具价**（R3.4）：工具价解析在模型解析之后——假价格夹具
@@ -358,6 +361,55 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 	l.Cost = cost + component
 	l.AboveHit = false
 	p.applyMultiplierLog(l, l.Cost)
+}
+
+// snapshotSegBudget 混合缓存写均价乘积钳制上界：与 billing.segBudget 同值
+// （(MaxInt64 - 5e5)/8——该预算常量在 billing 包未导出，只能在此同式重写）。
+// 混合均价只乘 2 项再加 cc/2，乘积钳到 ≤ segBudget 后 (raw + cc/2) 不回绕。
+const snapshotSegBudget = (math.MaxInt64 - 500_000) / 8
+
+// snapshotCacheWritePrices 缓存写价格快照（spec 2026-12-01-cache-ttl-billing
+// R3.5/I3；applyBilling 的纯 helper——无 DB/时钟，可单测 + AllocsPerRun）：
+//
+//   - cc1h == 0（纯 5m 行 / 无缓存写）：p5 = rp.CacheWritePerM **指针别名**
+//     （nil → NULL，零分配，既有语义逐字不变）；p1 = nil（本行无 1h 用量，
+//     契约 NULL）；
+//   - cc1h > 0（混合 / 纯 1h）：两价皆 nil → 双 NULL（**无价 ≠ 免费**）；否则
+//     p5 = 缓存写**生效均价** `(cc5m×w5 + cc1h×生效1h + cc/2)/cc`（1 alloc）——
+//     effective1h 在 1h 价 nil 时回退 5m（成本已按 R3.2 回退）；p1 = 价表解析
+//     出的 1h 单价原值（**未打折**；nil → NULL）。N4 取舍：混合行可能「5m
+//     折后价 + 1h 基础价」，两列不支持逐分量复算 cost——Cost 权威。
+//
+// cc/cc1h 由调用方钳制（0 ≤ cc1h ≤ cc）。
+func snapshotCacheWritePrices(rp domain.ResolvedPrices, cc, cc1h int64) (p5, p1 *int64) {
+	cc1h = min(max(cc1h, 0), cc) // 防御性兜底：调用方已保证，避免下面除零
+	if cc1h > 0 {
+		w5, w1 := rp.CacheWritePerM, rp.CacheWrite1hPerM
+		if w5 == nil && w1 == nil {
+			return nil, nil // 无价 ≠ 免费（不伪造 &0）
+		}
+		effective1h := w1
+		if effective1h == nil {
+			effective1h = w5
+		}
+		mul := func(t int64, p *int64) int64 {
+			if p == nil || *p <= 0 {
+				return 0 // nil/0 价分量 0；负价（脏数据）不产生负快照
+			}
+			price := *p
+			if lim := snapshotSegBudget / price; t > lim {
+				t = lim
+			}
+			return t * price
+		}
+		raw := mul(cc-cc1h, w5) + mul(cc1h, effective1h)
+		avg := (raw + cc/2) / cc
+		return &avg, w1
+	}
+	if cc > 0 {
+		return rp.CacheWritePerM, nil
+	}
+	return nil, nil
 }
 
 // clampToolCounts 每类计数钳制（R2.4：MaxToolCallCountPerAttempt **每类独立**；
@@ -497,12 +549,16 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 // 一处发生——所有生产者的 ToolCallCounts 都是未钳值。
 func (p *Proxy) buildLog(reqID string, groupID, accountID int64, reqModel, mappedModel string, format domain.RequestFormat, status int, et domain.ErrorType, u usageTuple, start time.Time) *domain.UsageLog {
 	tools := clampToolCounts(u.tools)
+	// 1h 明细列只归一**新列**（spec 2026-12-01-cache-ttl-billing R1.7）：既有
+	// CacheCreationTokens 保持原始落值行为（u.cc 原样）；cc1h 是 cc 的子集，
+	// u.cc<0 时新列也不得为负。
+	cc1h := min(max(u.cc1h, 0), max(u.cc, 0))
 	return &domain.UsageLog{
 		RequestID: reqID, GroupID: groupID, AccountID: accountID,
 		Model: reqModel, MappedModel: mappedModel, Format: format, StatusCode: status, ErrorType: et,
 		LatencyMS:   time.Since(start).Milliseconds(),
 		InputTokens: u.it + u.ii, OutputTokens: u.ot + u.io, TotalTokens: u.tt,
-		CacheReadTokens: u.cr, CacheCreationTokens: u.cc,
+		CacheReadTokens: u.cr, CacheCreationTokens: u.cc, CacheCreation1hTokens: cc1h,
 		CallCount:  u.calls + tools.Total(),
 		ImageCalls: u.calls,
 		ToolCalls:  tools,
@@ -828,6 +884,10 @@ type usageTuple struct {
 	tt int64 // total tokens
 	cr int64 // cache read tokens（cache_read_input_tokens / cached_tokens；缺失 = 0）
 	cc int64 // cache write tokens（cache_creation_input_tokens / cache_write_tokens；缺失 = 0）
+	// cc1h 缓存写入中 1h TTL 的子集（spec 2026-12-01-cache-ttl-billing R1.7；
+	// cc1h ≤ cc）：只在 Anthropic 车道由采集状态机出口 finalize 给出，其余车道
+	// 恒 0。buildLog 只把它钳进新列，不改 cc 既有落值行为。
+	cc1h int64
 	// calls 功能调用计数（统一计费模型 spec 2026-08-13；当前唯一生产者 = 图片张数：
 	// resp 检测旁路 spec §6 / images 格式直连与 codex 路径 data 长 / 流式
 	// completed 事件数；search 端点接入后 = 1）。落 CallCount，不入 TotalTokens。
