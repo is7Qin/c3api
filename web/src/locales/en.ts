@@ -146,7 +146,7 @@ export default {
     },
     "grid": {
       "title": "Grid",
-      "subtitle": "Rows are accounts, columns are rules. Red = the model answered but was wrong; a “degraded” badge = consecutive wrong answers reached **that row’s rule** threshold (derived server-side); amber = no answer (credentials/rate limit/timeout), so model quality is unknown; grey = the output preview was truncated; “not probed” = never ran. Under each cell are the observation facts: availability / assertion state plus how long ago the last real probe happened.",
+      "subtitle": "Rows are accounts, columns are rules. Red = the model answered but was wrong; a “degraded” badge = this cell matches the seed label `probe.quality=degraded` **declared by that row’s rule** (the predicate is whatever thresholds that rule wrote in `when` — consecutive wrong answers or latency, for instance; derived server-side); amber = no answer (credentials/rate limit/timeout), so model quality is unknown; grey = the output preview was truncated; “not probed” = never ran. Under each cell are the observation facts: availability / assertion state plus how long ago the last real probe happened.",
       "account": "Account",
       "empty": "No cells yet",
       "noState": "not probed",
@@ -160,7 +160,7 @@ export default {
       "availabilityHint": "Whether upstream can serve this account as a usable endpoint. false only carries deterministic account/endpoint facts (credentials rejected / endpoint or model missing / request rejected / 5xx / redirect / expired credentials); timeouts, rate limits, cancels and oversized payloads stay unknown (nothing was measured this round).",
       "assertionHint": "Whether this rule's assertion holds (its shape depends on the rule). Reachability mirrors availability; other kinds report unknown when the probe failed or the output preview was truncated — unknown is not false.",
       "probedAtHint": "Real observation time, relative to now. null = never really probed (that differs from “the probe was skipped”: skipping only advances the due time and leaves this value alone).",
-      "toneHint": "Colour reads observation facts only: assertion holds = green; assertion fails = red; the output preview was truncated = grey (we dropped data, not the account’s fault); assertion could not be measured = amber (credentials / rate limit / timeout, model quality unknown). The “degraded” badge is a server-derived note computed from the rule’s threshold: every non-green cell carrying it stays red. Cells have no outcome/reason — both columns are gone from the contract.",
+      "toneHint": "Colour reads observation facts only: assertion holds = green; assertion fails = red; the output preview was truncated = grey (we dropped data, not the account’s fault); assertion could not be measured = amber (credentials / rate limit / timeout, model quality unknown). The “degraded” badge is a server-derived note for the seed label `probe.quality=degraded` **declared by that row’s rule** (the predicate is that rule’s `when` thresholds — not necessarily consecutive wrong answers): every non-green cell carrying it stays red. Cells have no outcome/reason — both columns are gone from the contract.",
       "facts": {
         "errorClass": "Error",
         "latency": "Latency",

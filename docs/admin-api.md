@@ -1311,7 +1311,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 | `GET/POST /api/admin/probe-rules` | 列表 / 创建 |
 | `PUT/DELETE /api/admin/probe-rules/{id}` | 全量更新（revision 因此推进，旧状态格随之作废）/ 删除（状态格级联） |
 | `POST /api/admin/probe-rules/{id}/run` | **人工试跑**：不落库、不推进状态机，回执带上游原文（`test`）与事实旁注（`verdict`）；无可探账号时 `skipped=true` 且两者为 `null` |
-| `GET /api/admin/probe-rules/states` | 账号 × 规则状态格（分页）；参数 `rule_id` / `account_id` / `degraded` / `limit` / `offset` |
+| `GET /api/admin/probe-rules/states` | 账号 × 规则状态格（分页）；参数 `rule_id` / `account_id` / `label` / `limit` / `offset`；`label=key=value`（非法文法 ⇒ 400） |
 | `GET /api/admin/accounts/{id}/conditions` | 账号级条件投影（`items` = 批末快照，`labels` = 现算派生标签） |
 
 **规则字段**（`ProbeRule` / `ProbeRuleInput`）：

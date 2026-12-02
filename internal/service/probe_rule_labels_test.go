@@ -367,6 +367,9 @@ func TestProbeRuleLabelsUnreadable(t *testing.T) {
 // （`web/src/lib/probe-rule-grid.test.ts`）必须写出键名才能断言它不在页面里，这与
 // spec §8.3 A17 的 `--exclude='*_test.go'` 是同一先例（「断言缺席本身要写名字」）。
 // `web/src/locales` 不受此豁免：那是键的家，任何残留都是回归。
+//
+// 第二个扫描面是 `docs/admin-api.md` 的**退役查询参数**（P7 整支评审 Minor-1，见函数尾部）：
+// 同一个「退役件复活」的失效模式，一个在 i18n 键上、一个在 API 文档的端点参数表上。
 func TestProbeLabelsRetiredI18nKeysAbsent(t *testing.T) {
 	// 相对本包目录（`go test` 的 cwd 恒为包目录）：读不到即 fail，不 skip——
 	// 「找不到比较对象就跳过」等于门禁不存在。
@@ -402,4 +405,38 @@ func TestProbeLabelsRetiredI18nKeysAbsent(t *testing.T) {
 		"退役键不得留在 locale 里（spec §4.5；`removeUnusedKeys: false` 不会替我们报）")
 	require.Empty(t, hits("../../web/src", "degradedThreshold", true),
 		"web/src 的非测试源码里不得再出现退役键（页面/表单/纯函数都已改走 labels 编辑器）")
+
+	// ---- 退役**查询参数**面：`docs/admin-api.md`（P7 整支评审 Minor-1）----
+	//
+	// 上面扫的是退役的 i18n 键，这里扫的是退役的**查询参数**：states 端点的 `degraded`
+	// 已随 labels 契约删除（openapi / 两份 api.gen.go / handler 都不再接它）。文档表格若
+	// 还列着它，危害不是排版——handler **不拒绝未知查询参数**，按文档发 `?degraded=true`
+	// 会静默拿到**未过滤的整页**（不像非法 `label=` 会 400）。A14 的 grep 只认
+	// `degraded_threshold`，结构性抓不到这一格，前六轮因此全绿。
+	//
+	// 判据取**端点行**而不是裸 `degraded`：同一份文档另有两处合法的同名词（种子 label
+	// `probe.quality=degraded`、路由候选车道 `primary/explore/degraded`），裸串门必然误伤。
+	// 两条都钉：端点行内不得出现 `` `degraded` ``，且文件里不得再出现历史原文的相邻片段
+	// `` `account_id` / `degraded` ``（换行/换列绕不过第一条，改词序也绕不过第二条）。
+	doc, err := os.ReadFile("../../docs/admin-api.md")
+	require.NoError(t, err, "文档必须存在（读不到就静默变绿等于没门禁）")
+	// 命中行收集成切片再断言：失败信息打出**那一行**，而不是整份文档。
+	var retiredFragment, statesRows []string
+	for _, line := range strings.Split(string(doc), "\n") {
+		if strings.Contains(line, "`account_id` / `degraded`") {
+			retiredFragment = append(retiredFragment, line)
+		}
+		if strings.Contains(line, "`GET /api/admin/probe-rules/states`") {
+			statesRows = append(statesRows, line)
+		}
+	}
+	require.Empty(t, retiredFragment,
+		"`degraded` 是退役参数（label 取代它），别复活；states 端点参数表里不得再出现它")
+	require.Len(t, statesRows, 1,
+		"反空转：文档里必须恰好有一行 states 端点参数说明（否则下面两条在扫空集）")
+	require.NotContains(t, statesRows[0], "`degraded`",
+		"states 端点的 `degraded` 参数已退役（label 取代它），别复活："+
+			"按文档发 `?degraded=true` 会拿到未过滤的整页，而不是 400")
+	require.Contains(t, statesRows[0], "`label`",
+		"states 端点必须文档化 `label` 参数（`key=value`，非法文法 ⇒ 400）")
 }
