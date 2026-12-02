@@ -31,7 +31,7 @@ export default {
     "observedAt": "最近观测",
     "lastTransitionAt": "最近变更",
     "degraded": "降智",
-    "degradedHint": "该账号存在命中种子 label `probe.quality=degraded` 的**新鲜**状态格：模型答了但答错，且连续答错达到**该行所属规则声明的**那条 label 的阈值（服务端派生，前端不复制这个数字）。判据随规则配置走，只由「答案匹配」形态的规则推进。",
+    "degradedHint": "该账号存在命中种子 label `probe.quality=degraded` 的**新鲜**状态格：这条 label 由探测到该格的那条规则**声明**，判据是该规则在 `when` 里写的阈值（连续失败次数 / 连续答错次数 / 时延，声明几条即须全部成立），由服务端求值，前端不复制任何数字。",
     "type": {
       "availability": "上游可用性",
       "assertion": "断言"

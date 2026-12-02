@@ -31,7 +31,7 @@ export default {
     "observedAt": "Last observed",
     "lastTransitionAt": "Last transition",
     "degraded": "degraded",
-    "degradedHint": "This account has a **fresh** cell matching the seed label `probe.quality=degraded`: the model answered but was wrong, repeatedly past the threshold of the label **declared by that row’s rule** (derived server-side; the frontend must not copy that number). Only “answer” rules advance it.",
+    "degradedHint": "This account has a **fresh** cell matching the seed label `probe.quality=degraded`: the label is **declared by the rule that probed that cell**, and its predicate is whatever thresholds that rule wrote in `when` (consecutive failures, consecutive wrong answers, or latency — every declared one must hold), evaluated server-side; the frontend copies no numbers.",
     "type": {
       "availability": "Upstream availability",
       "assertion": "Assertion"
