@@ -107,33 +107,61 @@ func classifyTruncation(content bool) streamFailure {
 	return streamFailure{ET: domain.Err5xx, Kind: rule.Kind5xx, Message: msgTruncatedNoContent}
 }
 
+// truncationCause 是「上游终态前关闭」事实的**唯一**取码点：取关闭码 + 落 debug
+// 日志 + 收成 *streamTruncated（唯一形态）。返回 nil ⇒ cause 不含该事实。
+//
+// log 可为 nil（`logx.Logger` 的 nil 安全契约）：归因入口
+// （classifyStreamFailure / zeroStatusFailureClass）是包级函数、手里没有 Proxy，
+// 只取码不写日志——debug 痕迹照旧只由车道侧的 truncationOf 产生。
+//
+// reason 只落进程日志（debug 面）：它是上游可控文本，进 error/health message 会
+// 让 `error_message_contains: "overload"` 之类的规则把上游文案当策略输入
+// （seed-5xx-503-overload 全透 ⇒ 10m 冷却静默消失，客户端还会拿到原文）。
+func truncationCause(cause error, content bool, log *logx.Logger) *streamTruncated {
+	code, reason, ok := sdkbridge.WSCloseBeforeTerminal(cause)
+	if !ok {
+		return nil
+	}
+	log.Debug("upstream ws closed before terminal",
+		logx.Int("ws_close_code", code), logx.String("ws_close_reason", reason))
+	return &streamTruncated{content: content, code: code}
+}
+
 // truncationOf 把一个「终态前结束」的 cause 收成一条 *streamTruncated
 // （两个已提交出口的唯一构造点）：content 是车道事实（门前源 kind），code 是
 // 上游事实（SDK 的 close frame；纯 HTTP 车道 / 无 close frame ⇒ 0）。
 //
 // 返回 nil 表示 cause 既不是干净 EOF（nil）也不是终态前关闭——其它失败保持原样，
 // 交给归因函数按既有序列分类。
-//
-// reason 只落进程日志（debug 面）：它是上游可控文本，进 error/health message 会
-// 让 `error_message_contains: "overload"` 之类的规则把上游文案当策略输入
-// （seed-5xx-503-overload 全透 ⇒ 10m 冷却静默消失，客户端还会拿到原文）。
 func (p *Proxy) truncationOf(cause error, content bool) *streamTruncated {
 	if cause == nil {
 		return &streamTruncated{content: content}
 	}
-	code, reason, ok := sdkbridge.WSCloseBeforeTerminal(cause)
-	if !ok {
-		return nil
-	}
-	p.log.Debug("upstream ws closed before terminal",
-		logx.Int("ws_close_code", code), logx.String("ws_close_reason", reason))
-	return &streamTruncated{content: content, code: code}
+	return truncationCause(cause, content, p.log)
 }
 
-// isStreamTruncated 判定错误链里是否有「终态前结束」的事实（errors.As 穿透包装）。
-func isStreamTruncated(err error) bool {
-	_, ok := errors.AsType[*streamTruncated](err)
-	return ok
+// normalizeTruncation 在**进入截断归因前**把 SDK 的原始事实归一化成唯一形态
+// `*streamTruncated`（A-M4 结构性收敛）：归因只认这一种形态，不再并行维护第二个
+// 谓词（旧实现里 classifyStreamFailure 与 zeroStatusFailureClass 各自判一次
+// `sdkbridge.WSCloseBeforeTerminal`，三处写法必须永远保持一致）。
+//
+// content 取车道事实缺失时的 fail-safe 口径（I7）：未经车道包装 = 转换子车道按
+// 设计不产截断哨兵 ⇒ 视为「已交付内容」，宁可少一次冷却，不可错罚健康账号。
+//
+// 已是该形态（含被 fmt.Errorf 包装）或其它错误 ⇒ 原样返回。**调用点必须在
+// 序 0b'（SDK 空闲超时）与网关预算之后**：那些事实优先于截断（I2），而归一化会
+// 把 cause 换成一条不带原始错误链的截断，先归一化会让它们永远判不中。
+func normalizeTruncation(cause error) error {
+	if cause == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*streamTruncated](cause); ok {
+		return cause
+	}
+	if t := truncationCause(cause, true, nil); t != nil {
+		return t
+	}
+	return cause
 }
 
 // gatewayBudgetError 给「网关预算到期」的传输错误**打标记**（不改文案、不改错误链）：
@@ -173,7 +201,10 @@ func zeroStatusFailureClass(cause error) (domain.ErrorType, rule.Kind) {
 	if errors.Is(cause, errGatewayUpstreamTimeout) {
 		return domain.ErrTimeout, rule.KindTimeout
 	}
-	if isStreamTruncated(cause) || sdkbridge.IsWSClosedBeforeTerminal(cause) {
+	// 序 0b''：终态前结束。SDK 原始事实在这里归一化成 **唯一形态** *streamTruncated
+	// （归一化必须在预算检查之后：它会把 cause 换掉，先做会让序 0b 永远判不中）。
+	if _, ok := errors.AsType[*streamTruncated](normalizeTruncation(cause)); ok {
+		// 未提交 = 客户端零内容 ⇒ 上游责任（恒 5xx，不读 .content）。
 		return domain.Err5xx, rule.Kind5xx
 	}
 	return domain.ErrNetwork, rule.KindNetwork
@@ -219,25 +250,17 @@ func classifyStreamFailure(cause error) streamFailure {
 	if errors.Is(cause, errGatewayUpstreamTimeout) {
 		return streamFailure{ET: domain.ErrTimeout, Kind: rule.KindTimeout, Message: msgUpstreamTimeoutNoOutput}
 	}
-	// 序 0b''：终态前结束（无终态截断，spec ws-close-truth §3 D2）。两种到达形态，
-	// 归因表只有一张（classifyTruncation）：
+	// 序 0b''：终态前结束（无终态截断，spec ws-close-truth §3 D2）。进归因前先把
+	// SDK 的原始事实归一化成 **唯一形态** *streamTruncated（见 normalizeTruncation）
+	// ——归因表只有一张（classifyTruncation），两个入口都只认这一种形态：
 	//
-	//  1. SDK 的「终态前关闭」事实（errs.As 穿透）：关闭码**只影响文案**——
-	//     任何码（1011 也一样）都不得拼接 reason，码→归因/冷却的映射不进 Go；
-	//  2. 车道已收成 *streamTruncated（content 是车道事实、code 是上游事实）。
+	//  - 车道已包装的形态带交付事实（content 字段是车道事实）；
+	//  - 未经车道包装的形态（转换子车道按设计不产截断哨兵）在归一化时按
+	//    「已交付内容」fail-safe 补齐（§8 U3/I7）。
 	//
-	// 形态 1 若没被车道包装（转换子车道按设计不产截断哨兵），内容交付事实缺失 ⇒
-	// 按「已交付内容」fail-safe：宁可少一次冷却，不可错罚健康账号（§8 U3/I7）。
-	if code, _, ok := sdkbridge.WSCloseBeforeTerminal(cause); ok {
-		content := true
-		if t, ok := errors.AsType[*streamTruncated](cause); ok {
-			content = t.content
-		}
-		f := classifyTruncation(content)
-		f.Message = (&streamTruncated{content: content, code: code}).Error()
-		return f
-	}
-	if t, ok := errors.AsType[*streamTruncated](cause); ok {
+	// 关闭码**只影响文案**：任何码（1011 也一样）都不得拼接 reason，码→归因/冷却的
+	// 映射不进 Go。归一化必须排在序 0b' 两条之后：SDK 空闲超时与网关预算优先（I2）。
+	if t, ok := errors.AsType[*streamTruncated](normalizeTruncation(cause)); ok {
 		f := classifyTruncation(t.content)
 		// 码只影响文案：外壳与括注的唯一组装点是 streamTruncated.Error()。
 		f.Message = t.Error()

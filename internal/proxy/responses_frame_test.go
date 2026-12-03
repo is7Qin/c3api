@@ -97,45 +97,64 @@ func crlfFrame(name string, data []byte) sserelay.Event {
 
 // --- BASE 谓词 oracle ---
 
+// oracle* 是 oracle 自带的 type 字面量：**不复用**生产的 `*TypeBytes` 常量
+// （A-M4）。生产常量一改（改值/改字节表示），oracle 会静默跟着改，等价性断言就
+// 退化成同义反复。这里每个字面量单独声明一份（与 responses_frame_fastpath_test.go
+// 的 `ref*` 同款），改哪边都不会顺手改到另一边。
+var (
+	oracleTypeKey        = []byte("type")
+	oracleCreatedType    = []byte("response.created")
+	oracleItemDoneType   = []byte("response.output_item.done")
+	oracleCompletedType  = []byte("response.completed")
+	oracleFailedType     = []byte("response.failed")
+	oracleIncompleteType = []byte("response.incomplete")
+	oracleQueuedType     = []byte("response.queued")
+	oracleMetadataType   = []byte("response.metadata")
+	oracleInProgressType = []byte("response.in_progress")
+	oracleItemAddedType  = []byte("response.output_item.added")
+	oraclePartAddedType  = []byte("response.content_part.added")
+)
+
 // baseItemDone 是已删除的 BASE isResponsesItemDone 的逐字复制（等价性对照用；
-// 生产侧只有 classifyResponsesData 一份实现）。
+// 生产侧只有 classifyResponsesData 一份实现）。比的是 oracle 自带字面量。
 func baseItemDone(data []byte) bool {
-	start, end, ok := scanKeyValue(data, typeKeyBytes)
+	start, end, ok := scanKeyValue(data, oracleTypeKey)
 	if !ok || start >= len(data) || data[start] != '"' {
 		return false
 	}
-	return bytes.Equal(data[start+1:end-1], outputItemDoneTypeBytes)
+	return bytes.Equal(data[start+1:end-1], oracleItemDoneType)
 }
 
 // baseKindOf 是**改后语义**（spec ws-close-truth §3 D1）的独立 type 分类口径
 // （scanKeyValue 精确定位，不设空行门）——分类器快路/长度桶必须与它逐项等价。
 //
-// 独立性红线（spec §D1c）：这里只用 scanKeyValue + bytes.Equal，**禁止**改成调用
-// classifyResponsesData / respFrameKindOf；否则「等价性断言」与「快路正确性」同时
-// 退化成同义反复。映射必须与 §D1 的 15/17/20/26/27 桶逐项一致：
+// 独立性红线（spec §D1c，A-M4）：这里只用 scanKeyValue + bytes.Equal + **oracle
+// 自带字面量**，**禁止**改成调用 classifyResponsesData / respFrameKindOf，也禁止
+// 引用生产的 `*TypeBytes` 常量；否则「等价性断言」与「快路正确性」同时退化成
+// 同义反复。映射必须与 §D1 的 15/17/20/26/27 桶逐项一致：
 //   - in_progress / queued / metadata / output_item.added / content_part.added → Lifecycle；
 //   - 无 type / 非字符串 type / 无闭引号 / 非 JSON（含 [DONE]）→ Unparsed。
 func baseKindOf(data []byte) respFrameKind {
-	start, end, ok := scanKeyValue(data, typeKeyBytes)
+	start, end, ok := scanKeyValue(data, oracleTypeKey)
 	if !ok || start >= len(data) || data[start] != '"' {
 		return respFrameUnparsed
 	}
 	switch typ := data[start+1 : end-1]; {
-	case bytes.Equal(typ, createdTypeBytes):
+	case bytes.Equal(typ, oracleCreatedType):
 		return respFrameCreated
-	case bytes.Equal(typ, outputItemDoneTypeBytes):
+	case bytes.Equal(typ, oracleItemDoneType):
 		return respFrameItemDone
-	case bytes.Equal(typ, completedTypeBytes):
+	case bytes.Equal(typ, oracleCompletedType):
 		return respFrameCompleted
-	case bytes.Equal(typ, failedTypeBytes):
+	case bytes.Equal(typ, oracleFailedType):
 		return respFrameFailed
-	case bytes.Equal(typ, incompleteTypeBytes):
+	case bytes.Equal(typ, oracleIncompleteType):
 		return respFrameIncomplete
-	case bytes.Equal(typ, queuedTypeBytes),
-		bytes.Equal(typ, metadataTypeBytes),
-		bytes.Equal(typ, inProgressTypeBytes),
-		bytes.Equal(typ, outputItemAddedTypeBytes),
-		bytes.Equal(typ, contentPartAddedTypeBytes):
+	case bytes.Equal(typ, oracleQueuedType),
+		bytes.Equal(typ, oracleMetadataType),
+		bytes.Equal(typ, oracleInProgressType),
+		bytes.Equal(typ, oracleItemAddedType),
+		bytes.Equal(typ, oraclePartAddedType):
 		return respFrameLifecycle
 	}
 	return respFrameOther

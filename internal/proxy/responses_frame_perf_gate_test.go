@@ -14,13 +14,25 @@ package proxy
 //   - ns/op 只在空闲机器上有意义，与其余包并行跑会读到数倍噪声 ⇒ 不进默认那一遍。
 //     脚本/CI 用：go test -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' ./internal/proxy
 //
-// 判据是**同 run 相对**（优化 ≤ 独立参考实现），不是绝对 ns：绝对数只贴日志。
-// 参考实现必须独立（见 responses_frame_fastpath_test.go 的 referenceFrameInfo）。
+// 判据是**同 run 相对**（优化 ≤ 两条基线中更快的那条），不是绝对 ns：绝对数只贴
+// 日志。基线有两份，都必须独立（见下）：
+//
+//   - referenceFrameInfo（responses_frame_fastpath_test.go）：**改后语义**的独立
+//     实现，保守到**没有** wire 前缀快路 ⇒ 实测 ~31–32 ns/op，是「还没优化」的量级；
+//   - baseMirrorFrameInfo（本文件）：**BASE 语义的逐字镜像**（`5b235fe` 的
+//     classifyResponsesFrame：自带字面量 + wire 快路 + 既有 5 个长度桶 + 无条件
+//     空行门）⇒ 实测 ~9–10 ns/op。
+//
+// 只用 referenceFrameInfo 当基线会把判据从「优化 ≤ BASE」放宽成「优化 ≤ 3.7×BASE」
+// ——性能回退到 BASE 的 3 倍仍然绿，门禁对回归没有鉴别力（A-M1 / B-P2）。所以取
+// min(两条基线)：谁都不得认为「比另一条慢也没关系」。镜像同样**不得**调用生产
+// classifyResponsesData / respFrameKindOf / eventNameFacts。
 //
 // -race 下 ns 放大数倍、不可比 ⇒ 用 internal/testsupport/racetest.Enabled 跳过时间
 // 断言（该包注释明令禁止在各包里各写一套 //go:build race 文件）。
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -48,7 +60,7 @@ func benchClassifyOptimized(b *testing.B) {
 	}
 }
 
-// benchClassifyReference 独立参考实现（同语义、无快路）。
+// benchClassifyReference 独立参考实现（**改后语义**，无 wire 快路）。
 func benchClassifyReference(b *testing.B) {
 	ev := benchCorpusFrame()
 	for b.Loop() {
@@ -59,22 +71,134 @@ func benchClassifyReference(b *testing.B) {
 	}
 }
 
+// --- BASE 语义镜像（A-M1 / B-P2） ---
+//
+// 逐字镜像 BASE（`5b235fe`）的 classifyResponsesFrame：自带字面量 + wire 前缀快路
+// + **既有 5 个长度桶** + **无条件**空行门 + Completed 门前算。BASE 里还没有
+// Lifecycle / Unparsed 两个 kind（未命中的 type 一律落 Other），所以镜像也不产生它们。
+//
+// 独立性红线：**不得**调用生产的 classifyResponsesData / respFrameKindOf /
+// eventNameFacts——镜像一旦跟着生产实现改，门禁就退化成「自己和自己比」。
+
+var (
+	baseMirrorCreatedType    = []byte("response.created")
+	baseMirrorFailedType     = []byte("response.failed")
+	baseMirrorCompletedType  = []byte("response.completed")
+	baseMirrorIncompleteType = []byte("response.incomplete")
+	baseMirrorItemDoneType   = []byte("response.output_item.done")
+	// baseMirrorTypeKey 与生产 typeKeyBytes 各自独立（只作 scanKeyValue 的键）。
+	baseMirrorTypeKey = []byte("type")
+)
+
+// baseMirrorWirePrefix 是 BASE 的 wire 快路前缀（`{"type":"`，9 字节）。
+const baseMirrorWirePrefix = `{"type":"`
+
+var baseMirrorWirePrefixBytes = []byte(baseMirrorWirePrefix)
+
+// baseMirrorKindOf BASE 的 respFrameKindOf：只有 5 个长度桶。
+func baseMirrorKindOf(typ []byte) respFrameKind {
+	switch len(typ) {
+	case len(baseMirrorCreatedType): // 16
+		if bytes.Equal(typ, baseMirrorCreatedType) {
+			return respFrameCreated
+		}
+	case len(baseMirrorFailedType): // 15
+		if bytes.Equal(typ, baseMirrorFailedType) {
+			return respFrameFailed
+		}
+	case len(baseMirrorCompletedType): // 18
+		if bytes.Equal(typ, baseMirrorCompletedType) {
+			return respFrameCompleted
+		}
+	case len(baseMirrorIncompleteType): // 19
+		if bytes.Equal(typ, baseMirrorIncompleteType) {
+			return respFrameIncomplete
+		}
+	case len(baseMirrorItemDoneType): // 25
+		if bytes.Equal(typ, baseMirrorItemDoneType) {
+			return respFrameItemDone
+		}
+	}
+	return respFrameOther
+}
+
+// baseMirrorDataKind BASE 的 classifyResponsesData 逐字（快路 + scanKeyValue 回退；
+// 无法解析时落 Other 而不是 Unparsed——BASE 没有这个 kind）。
+func baseMirrorDataKind(data []byte) respFrameKind {
+	if len(data) >= len(baseMirrorWirePrefix) && bytes.HasPrefix(data, baseMirrorWirePrefixBytes) {
+		typ := data[len(baseMirrorWirePrefix):]
+		if i := bytes.IndexByte(typ, '"'); i >= 0 {
+			return baseMirrorKindOf(typ[:i])
+		}
+		return respFrameOther
+	}
+	start, end, ok := scanKeyValue(data, baseMirrorTypeKey)
+	if !ok || start >= len(data) || data[start] != '"' {
+		return respFrameOther
+	}
+	return baseMirrorKindOf(data[start+1 : end-1])
+}
+
+// baseMirrorFrameInfo BASE 的 classifyResponsesFrame 逐字：Completed 门前算
+// （token 照计），空行门**无条件**执行（BASE 没有「门按需执行」的优化）。
+// BASE 的 responsesFrameInfo 没有 Content 字段 ⇒ 这里也不填。
+func baseMirrorFrameInfo(ev sserelay.Event) responsesFrameInfo {
+	kind := baseMirrorDataKind(ev.Data)
+	info := responsesFrameInfo{
+		Kind:      kind,
+		Completed: kind == respFrameCompleted || bytes.Equal(ev.Event, baseMirrorCompletedType),
+		Terminal: kind.terminal() ||
+			bytes.Equal(ev.Event, baseMirrorCompletedType) ||
+			bytes.Equal(ev.Event, baseMirrorFailedType) ||
+			bytes.Equal(ev.Event, baseMirrorIncompleteType),
+	}
+	if !endsWithBlankLine(ev.Raw) {
+		info.Kind = respFrameOther
+		info.Terminal = false
+	}
+	return info
+}
+
+// benchClassifyBaseMirror BASE 语义镜像（性能门禁的下界基线）。
+func benchClassifyBaseMirror(b *testing.B) {
+	ev := benchCorpusFrame()
+	for b.Loop() {
+		info := baseMirrorFrameInfo(ev)
+		if info.Kind == 0xFF { // 防死代码消除
+			b.Fatal("unreachable")
+		}
+	}
+}
+
 // TestClassifyResponsesFrameNotSlowerThanReference A13：交错采样 perfRounds 轮
-// （每轮 ref/opt 成对），比较 bestOf(min)，断「优化 ≤ 参考」。
+// （每轮 opt/ref/base 三个基准相邻取样），比较 bestOf(min)，断
+// 「优化 ≤ min(独立参考实现, BASE 镜像)」。
 func TestClassifyResponsesFrameNotSlowerThanReference(t *testing.T) {
-	var optBest, refBest int64
+	// 镜像自检（一次，不进计时）：基准语料上必须给出 BASE 的确定结论——否则镜像
+	// 被改坏后会悄悄测另一套语义，门禁照样绿。
+	self := baseMirrorFrameInfo(benchCorpusFrame())
+	require.Equal(t, respFrameOther, self.Kind, "BASE 镜像：delta 帧落 Other")
+	require.False(t, self.Completed, "BASE 镜像：delta 帧非 completed")
+	require.False(t, self.Terminal, "BASE 镜像：delta 帧非终态")
+
+	var optBest, refBest, baseBest int64
 	for i := 0; i < perfRounds; i++ {
 		opt := testing.Benchmark(benchClassifyOptimized).NsPerOp()
 		ref := testing.Benchmark(benchClassifyReference).NsPerOp()
+		base := testing.Benchmark(benchClassifyBaseMirror).NsPerOp()
 		if optBest == 0 || opt < optBest {
 			optBest = opt
 		}
 		if refBest == 0 || ref < refBest {
 			refBest = ref
 		}
-		t.Logf("round %d: optimized=%d ns/op reference=%d ns/op", i+1, opt, ref)
+		if baseBest == 0 || base < baseBest {
+			baseBest = base
+		}
+		t.Logf("round %d: optimized=%d reference=%d baseMirror=%d ns/op", i+1, opt, ref, base)
 	}
-	t.Logf("best: optimized=%d ns/op reference=%d ns/op（同 run 相对判据，绝对值依 harness）", optBest, refBest)
+	t.Logf("best: optimized=%d reference=%d baseMirror=%d ns/op（同 run 相对判据，绝对值依 harness）",
+		optBest, refBest, baseBest)
 
 	if racetest.Enabled {
 		// -race 插桩改变计时（分配影子元数据），数值不可比；语义等价已由
@@ -82,6 +206,10 @@ func TestClassifyResponsesFrameNotSlowerThanReference(t *testing.T) {
 		t.Log("racetest.Enabled：跳过 ns 相对判据（-race 下计时不可比）")
 		return
 	}
-	require.LessOrEqual(t, optBest, refBest,
-		"优化实现（%d ns/op）不得慢于独立参考实现（%d ns/op）", optBest, refBest)
+	// BASE 镜像才是「不许变慢」的真基线：referenceFrameInfo 没有 wire 快路，
+	// 拿它当唯一基线等于把判据放宽到 3.7×BASE（A-M1）。两基线取更快者，任一条
+	// 变快都不放宽门禁。
+	require.LessOrEqual(t, optBest, min(refBest, baseBest),
+		"优化实现（%d ns/op）不得慢于基线中更快者（reference=%d, baseMirror=%d ns/op）",
+		optBest, refBest, baseBest)
 }
