@@ -116,6 +116,14 @@
     等价性 oracle；`isResponsesItemDone` 已删除）。空行门作用于计数与终态，**不**作用
     于 usage 的 Completed（截断末帧 token 照计，#35）。
     每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
+  - **oracle 与性能门禁的独立性**（A-M4 / A-M1）：`responses_frame_test.go` 的
+    `baseKindOf` / `baseItemDone` 用**测试文件自带的字面量**（`oracle*` 变量），
+    **禁止**引用生产的 `*TypeBytes` 常量——否则生产常量一改 oracle 静默跟随，
+    逐项等价断言退化成同义反复。`responses_frame_perf_gate_test.go` 的
+    `baseMirrorFrameInfo` 逐字镜像 BASE（`5b235fe`：自带字面量 + wire 快路 +
+    5 个长度桶 + **无条件**空行门），判据取 `min(referenceFrameInfo, baseMirrorFrameInfo)`：
+    `referenceFrameInfo` 没有 wire 快路（~31–32 ns/op），只拿它当基线等于把门禁从
+    「优化 ≤ BASE（~9–10 ns/op）」放宽成「≤ 3.7×BASE」，对回归没有鉴别力。
   - **`Content` = 「是否已向客户端交付过真实内容」**（spec `ws-close-truth` §3 D1）。
     它**不是 Kind 的谓词**，而是在**空行门之前**由**源 kind** 算一次的独立字段：
     `kind == respFrameOther || kind == respFrameItemDone`。判据与例外：
@@ -136,6 +144,14 @@
       不累积。归因见 `stream_failure.go`：`classifyTruncation(content)` 是唯一表
       （有内容 ⇒ `ErrNetwork`/Kind 0 不投递健康；零内容 ⇒ `Err5xx`/`Kind5xx` 10m），
       未提交路径的 `zeroStatusFailureClass` 对截断**恒** `Kind5xx`（永不 0）。
+  - **`*streamTruncated` 是截断的唯一形态**（A-M4 结构性收敛）：`truncationCause`
+    是唯一起码点（取 `(code, reason)` + 一条 debug 日志），`normalizeTruncation`
+    在**进入归因前**把 SDK 原始事实（`*codexsdk.WSClosedBeforeTerminal`）归一化成
+    `*streamTruncated{content, code}`——未包装 ⇒ `content = true`（I7 fail-safe），
+    `classifyStreamFailure` 与 `zeroStatusFailureClass` **只认**这一种形态，不各自
+    再判 `WSCloseBeforeTerminal`。归一化必须排在序 0b'（SDK 空闲超时 / 网关预算）
+    **之后**（I2：那两条优先，归一化会丢掉原始错误链）。`caller_converted` 等不产
+    哨兵的车道因此不必新增包装代码，归因入口自己收口。
   - **关闭码只作事实**（同 spec §3 D3）：`sdkbridge.WSCloseBeforeTerminal` 取
     `(code, reason)`；`closeWord(code)` 产唯一的码词（`ws close 1011` / `无关闭码`），
     `streamTruncated.Error()` 是**唯一**外壳组装点。`reason` 只落进程日志
@@ -161,4 +177,6 @@
 go test ./internal/proxy/ -count=1
 go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedContinuationNotEnqueued|TestContinuation' -count=1
 go test ./internal/proxy/ -run 'TestCodexInvalidBodyIsClientError|TestConversationWorker|TestCodexConversation|TestCodexClientIdentityNeverEgress|TestConversationIdentifierPrecedence|TestAffinityPrefersSessionHeaders|TestFormatEntryConversationNoNewAllocs|TestCodexWSPrewarmFailureIsPreCommit' -count=1
+# 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）
+go test ./internal/proxy/ -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' -count=1 -v
 ```
