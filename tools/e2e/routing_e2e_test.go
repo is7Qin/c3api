@@ -303,7 +303,7 @@ func TestRoutingSmoke(t *testing.T) {
 	})
 	u := createUser(t, env, "rt-smoke@example.com", 10.0)
 	_, ukey := userKey(t, env, u, g)
-	waitSnapshot()
+	waitSnapshot(t, env)
 
 	// --- 首个 plan 发布（事件驱动编译异步，有界轮询 generation>=1 且路由可见） ---
 	route := rtWaitRoute(t, env, g, "openai-chat", rtModel)
@@ -867,7 +867,7 @@ func TestIntelligentRoutingE2E(t *testing.T) {
 	// 种子遮蔽：seed-429/seed-5xx 优先级更高且无窗口（首错即中），禁之保归因。
 	rtSetRuleEnabled(t, env, "seed-429", false)
 	rtSetRuleEnabled(t, env, "seed-5xx", false)
-	waitSnapshot()
+	waitSnapshot(t, env)
 	// 隔离组路由就绪（g2/g3/g4 候选齐备再进场景；g1 在阶段 1 等）。
 	t.Log("隔离组路由就绪等待")
 	r2 := rtWaitRoute(t, env, g2, "openai-chat", rtModel)
