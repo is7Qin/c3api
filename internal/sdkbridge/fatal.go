@@ -55,13 +55,6 @@ func WSCloseBeforeTerminal(err error) (code int, reason string, ok bool) {
 	return closed.Code, closed.Reason, true
 }
 
-// IsWSClosedBeforeTerminal 判定错误是否为 SDK 的「终态前关闭」事实（errors.As
-// 穿透包装；nil 恒 false）。
-func IsWSClosedBeforeTerminal(err error) bool {
-	_, _, ok := WSCloseBeforeTerminal(err)
-	return ok
-}
-
 // IsWSMessageTooLarge 判定错误是否为 SDK 的"请求帧超过上游宣告上限"
 // （发送前拦截，或首 text 前 close 1009）。上游没有给 HTTP 状态，但语义是
 // **请求级确定性 400**：请求过大，换号/重试必然同结果，不能按 network/5xx
