@@ -123,7 +123,10 @@
     `baseMirrorFrameInfo` 逐字镜像 BASE（`5b235fe`：自带字面量 + wire 快路 +
     5 个长度桶 + **无条件**空行门），判据取 `min(referenceFrameInfo, baseMirrorFrameInfo)`：
     `referenceFrameInfo` 没有 wire 快路（~31–32 ns/op），只拿它当基线等于把门禁从
-    「优化 ≤ BASE（~9–10 ns/op）」放宽成「≤ 3.7×BASE」，对回归没有鉴别力。
+    「优化 ≤ BASE（~8–10 ns/op）」放宽成「≤ 3.7×BASE」，对回归没有鉴别力。
+    ns/op 用 `float64(T.Nanoseconds())/float64(N)` 的**亚纳秒口径**（`benchNsPerOp`）：
+    整数 `NsPerOp()` 有 1 ns 量化台阶，以 8.6 ns 为基准有效检出下限约 +16%
+    （9.0–9.99 整段是盲区），改浮点后判据能看见 0.01 ns 级变化。
   - **`Content` = 「是否已向客户端交付过真实内容」**（spec `ws-close-truth` §3 D1）。
     它**不是 Kind 的谓词**，而是在**空行门之前**由**源 kind** 算一次的独立字段：
     `kind == respFrameOther || kind == respFrameItemDone`。判据与例外：

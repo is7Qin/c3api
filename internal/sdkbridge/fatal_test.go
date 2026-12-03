@@ -51,6 +51,9 @@ func TestFatalPredicates(t *testing.T) {
 // 为什么必须能穿透：SDK 的 *WSClosedBeforeTerminal 会被适配层/传输层包一层
 // （EnvelopeError、DialError、fmt.Errorf），而关闭码只是**事实**——判据松了会把
 // 普通断流当成「终态前关闭」，紧了会丢掉关闭码。
+//
+// 三元组 `(code, reason, ok)` 是**唯一**判据：布尔谓词 `IsWSClosedBeforeTerminal`
+// 已删除（生产引用为 0，留着只会让同一个事实有两种写法）。
 func TestWSCloseBeforeTerminalPredicate(t *testing.T) {
 	closed := &codexsdk.WSClosedBeforeTerminal{Code: 1011, Reason: "upstream overloaded"}
 
@@ -65,7 +68,6 @@ func TestWSCloseBeforeTerminalPredicate(t *testing.T) {
 	require.True(t, ok, "必须穿透 EnvelopeError + fmt 包装（errors.As）")
 	require.Equal(t, 1011, code)
 	require.Equal(t, "upstream overloaded", reason)
-	require.True(t, IsWSClosedBeforeTerminal(wrapped))
 
 	// 无 close frame 的 abrupt 关闭也是同一类型，只是 code == 0。
 	code, reason, ok = WSCloseBeforeTerminal(&codexsdk.WSClosedBeforeTerminal{})
@@ -76,9 +78,10 @@ func TestWSCloseBeforeTerminalPredicate(t *testing.T) {
 	// nil / 无关错误：ok=false（不得把普通断流当成「终态前关闭」）。
 	_, _, ok = WSCloseBeforeTerminal(nil)
 	require.False(t, ok)
-	require.False(t, IsWSClosedBeforeTerminal(nil))
-	require.False(t, IsWSClosedBeforeTerminal(context.Canceled))
-	require.False(t, IsWSClosedBeforeTerminal(codexsdk.ErrWSIdleTimeout))
+	_, _, ok = WSCloseBeforeTerminal(context.Canceled)
+	require.False(t, ok)
+	_, _, ok = WSCloseBeforeTerminal(codexsdk.ErrWSIdleTimeout)
+	require.False(t, ok)
 
 	// 契约锁：*WSClosedBeforeTerminal **不** Unwrap 到 io.EOF（SDK 有意为之）。
 	// 判「干净结束但没到终态」只能靠本谓词——写成 errors.Is(err, io.EOF) 会漏判。

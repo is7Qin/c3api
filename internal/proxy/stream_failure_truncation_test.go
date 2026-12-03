@@ -99,8 +99,8 @@ func TestClassifyStreamFailureTruncationCarriesCloseCodeOnly(t *testing.T) {
 	require.Equal(t, rule.Kind5xx, f.Kind)
 	require.Equal(t, "上游在终态前结束（ws close 1011；未交付内容）", f.Message)
 
-	// errors.As 必须穿透包装（适配层判据与归因共用同一结论）。
-	require.True(t, sdkbridge.IsWSClosedBeforeTerminal(fmt.Errorf("stream body: %w", closed)))
+	// errors.As 必须穿透包装（适配层判据与归因共用同一结论）。三元组是唯一判据：
+	// 布尔谓词 IsWSClosedBeforeTerminal 已删除（生产引用为 0）。
 	code, reason, ok := sdkbridge.WSCloseBeforeTerminal(fmt.Errorf("stream body: %w", closed))
 	require.True(t, ok)
 	require.Equal(t, 1011, code)
@@ -181,6 +181,47 @@ func TestZeroStatusFailureClassNeverReturnsKindOKForTruncation(t *testing.T) {
 	et, kind = zeroStatusFailureClass(io.ErrUnexpectedEOF)
 	require.Equal(t, domain.ErrNetwork, et)
 	require.Equal(t, rule.KindNetwork, kind)
+}
+
+// TestZeroStatusFailureClassNormalizationFollowsBudget A-N3 次序回归：SDK 关闭事实
+// 的归一化必须发生在**网关预算判定之后**（`normalizeTruncation` 的调用位置）。
+//
+// 反例即最易踩的写法——把归一化提到函数入口：`markGatewayBudget` 包住的那条
+// **SDK 原始事实**会被换成一条**不带原始错误链**的 `*streamTruncated`，预算哨兵随之
+// 消失 ⇒ 该段从 timeout（seed-timeout 10m，上游零产出）翻成 5xx（罚上游故障），
+// I2 的「网关预算 > 截断」被静默推翻。判别性全在第二段（第一段是已归一化形态，
+// 归一化遇到 `*streamTruncated` 会原样返回、哨兵不丢；两段一起钉住「只归一化一次、
+// 且不抢在序 0b 之前」）。
+func TestZeroStatusFailureClassNormalizationFollowsBudget(t *testing.T) {
+	// 与 caller 相同的注入形态：WithTimeoutCause + 预算哨兵（0 期限 ⇒ 立即到期）。
+	gwCtx, gwCancel := context.WithTimeoutCause(context.Background(), 0, errGatewayUpstreamTimeout)
+	defer gwCancel()
+	<-gwCtx.Done()
+
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"预算标记 + 已归一化截断", markGatewayBudget(gwCtx, &streamTruncated{content: false})},
+		{"预算标记 + SDK 原始关闭事实", markGatewayBudget(gwCtx, &codexsdk.WSClosedBeforeTerminal{Code: 1011, Reason: truncationReason})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorIs(t, tc.cause, errGatewayUpstreamTimeout, "预算哨兵必须在错误链上")
+			et, kind := zeroStatusFailureClass(tc.cause)
+			require.Equal(t, domain.ErrTimeout, et, "序 0b（网关预算）优先于 0b''（截断）")
+			require.Equal(t, rule.KindTimeout, kind, "落 seed-timeout（10m），不是 seed-5xx")
+		})
+	}
+
+	// 对照：没有预算标记时两者仍归 5xx（归一化照旧生效，次序约束没削弱 0b''）。
+	for _, cause := range []error{
+		&streamTruncated{content: false},
+		&codexsdk.WSClosedBeforeTerminal{Code: 1011, Reason: truncationReason},
+	} {
+		et, kind := zeroStatusFailureClass(cause)
+		require.Equal(t, domain.Err5xx, et)
+		require.Equal(t, rule.Kind5xx, kind)
+	}
 }
 
 // newWSCloseBeforeTerminalUpstream 收到真实 response.create 后按脚本下发若干帧，
