@@ -84,7 +84,7 @@ func TestTruncationTextTruthTable(t *testing.T) {
 func TestClassifyStreamFailureTruncationCarriesCloseCodeOnly(t *testing.T) {
 	closed := &codexsdk.WSClosedBeforeTerminal{Code: 1011, Reason: truncationReason}
 
-	// 未包装的 SDK 事实（转换子车道按设计不产截断哨兵）：码只影响文案，内容交付
+	// 未包装的 SDK 事实（转换子车道按设计不产截断错误 `*streamTruncated`）：码只影响文案，内容交付
 	// 事实缺失 ⇒ 按「已交付内容」fail-safe（I7：不可错罚健康账号）。
 	f := classifyStreamFailure(closed)
 	require.Equal(t, domain.ErrNetwork, f.ET)

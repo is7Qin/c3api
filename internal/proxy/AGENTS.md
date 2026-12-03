@@ -132,7 +132,8 @@
     `kind == respFrameOther || kind == respFrameItemDone`。判据与例外：
     - **为真**：携带真实内容的帧——普通 delta / reasoning_text.delta /
       function_call_arguments.delta / `output_item.done` / `content_part.done` /
-      `output_text.done`（后三者落 `respFrameOther`），以及**未知字符串 type**；
+      `output_text.done`（`content_part.done`/`output_text.done` 落 `respFrameOther`；
+      `output_item.done` 落 `respFrameItemDone`——两者都算内容），以及**未知字符串 type**；
     - **为假**：结构帧（`respFrameLifecycle` = `in_progress` / `queued` / `metadata` /
       `output_item.added` / `content_part.added`；只报进度、不携带内容）、终态帧
       （created / completed / failed / incomplete）、以及 `respFrameUnparsed`
@@ -143,8 +144,8 @@
     - 空行门**只**改 `Kind`/`Terminal`，`Content` 保持门前值 ⇒ 截断的内容帧仍算内容、
       截断的结构帧仍不算（这是「末帧无结尾空行」用例的判别点）。
     - 消费者只有两条车道的 `OnEvent` 闭包（`caller_responses` /
-      `codex_responses_http`，累积 `sawContent`）；`caller_converted` 不产截断哨兵，
-      不累积。归因见 `stream_failure.go`：`classifyTruncation(content)` 是唯一表
+      `codex_responses_http`，累积 `sawContent`）；`caller_converted` 不产截断错误
+      （`*streamTruncated`），不累积。归因见 `stream_failure.go`：`classifyTruncation(content)` 是唯一表
       （有内容 ⇒ `ErrNetwork`/Kind 0 不投递健康；零内容 ⇒ `Err5xx`/`Kind5xx` 10m），
       未提交路径的 `zeroStatusFailureClass` 对截断**恒** `Kind5xx`（永不 0）。
   - **`*streamTruncated` 是截断的唯一形态**（A-M4 结构性收敛）：`truncationCause`
@@ -154,7 +155,7 @@
     `classifyStreamFailure` 与 `zeroStatusFailureClass` **只认**这一种形态，不各自
     再判 `WSCloseBeforeTerminal`。归一化必须排在序 0b'（SDK 空闲超时 / 网关预算）
     **之后**（I2：那两条优先，归一化会丢掉原始错误链）。`caller_converted` 等不产
-    哨兵的车道因此不必新增包装代码，归因入口自己收口。
+    截断错误（`*streamTruncated`）的车道因此不必新增包装代码，归因入口自己收口。
   - **关闭码只作事实**（同 spec §3 D3）：`sdkbridge.WSCloseBeforeTerminal` 取
     `(code, reason)`；`closeWord(code)` 产唯一的码词（`ws close 1011` / `无关闭码`），
     `streamTruncated.Error()` 是**唯一**外壳组装点。`reason` 只落进程日志
