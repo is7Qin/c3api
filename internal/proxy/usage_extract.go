@@ -617,7 +617,7 @@ func responsesUsageFromResponse(data []byte) (it, ot, tt, cr, cc int64) {
 // 无 usage）。缺逗号按 §4.2 保守退出（首键后少收）；usage 值未闭合 → 全 0。
 // 不引入 body 级 json.Valid。
 // 本实现 supersede 功能 spec 2026-12-01-cache-ttl-billing 的 R1.4/Q3（旧裁决
-// 「非流式 it/ot/tt/cr 保持 gjson、零分配只承诺流式」已废：两车道同源、非流式
+// 「非流式 it/ot/tt/cr 保持 gjson、且只有流式承诺零分配」已废：两车道同源、非流式
 // 也零分配，spec 2026-12-03-cache-ttl-perf R4 记录）。
 func anthropicUsageFromResponse(data []byte) usageTuple {
 	f, ok := scanAnthropicUsageFrame(data, false)

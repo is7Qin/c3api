@@ -6,7 +6,7 @@ package billing
 
 // legacy 包装删除门（spec 2026-12-03-cache-ttl-perf R5 AST 门 4）。
 //
-// `CostFromResolved` 是 `CostFromResolvedCacheTTL(...,0)` 的旧包装：保留它会让
+// 已删的无 TTL 转发入口（`CostFromResolvedCacheTTL(...,0)` 的薄包装）：保留它会让
 // 新代码继续走「无 1h 维度」的入口并静默把 1h 分量压成 0（少收）。删除后
 // 唯一分价实现是 CostFromResolvedCacheTTL，门禁用 AST 断言包内 Prod 源里
 // 既无该 FuncDecl、也仍有 TTL 版本（正例控制）。
@@ -53,7 +53,7 @@ func TestCostFromResolvedWrapperDeleted(t *testing.T) {
 	}
 	require.Positive(t, sources, "internal/billing 非测试源为 0：门禁在空转")
 	require.False(t, funcs["CostFromResolved"],
-		"旧包装 CostFromResolved 仍存在（spec R5 L1 要求删除；调用方改 CostFromResolvedCacheTTL(...,0)）")
+		"无 TTL 的转发入口仍存在（spec R5 L1 要求删除；调用方改 CostFromResolvedCacheTTL(...,0)）")
 	require.True(t, funcs["CostFromResolvedCacheTTL"],
 		"唯一分价实现 CostFromResolvedCacheTTL 缺失（正例控制失败）")
 }
