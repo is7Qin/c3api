@@ -88,22 +88,23 @@ func TestCostFromResolvedCacheTTLFallback(t *testing.T) {
 	require.Equal(t, int64(600), CostFromResolvedCacheTTL(only1h, 0, 0, 0, 0, 1000))
 }
 
-// #13 旧包装逐值兼容（R7.3）：cc1h=0 对 **BASE 常量金标准** 复跑——不拿包装自比。
+// #13 单侧 gold：cc1h=0 时对 **BASE 常量金标准** 复跑（不再与已删的无 TTL 入口自比）。
 func TestCostFromResolvedZeroOneHourBaseGold(t *testing.T) {
 	in, out, cr, cw := int64(1e7), int64(2e7), int64(1e6), int64(3e6)
 	rp := domain.ResolvedPrices{InputPerM: &in, OutputPerM: &out, CacheReadPerM: &cr, CacheWritePerM: &cw}
 	// BASE gold：gross input 100 = uncached 0 + cache_read 40 + cache_write 60
 	// → 0×1e7 + 10×2e7 + 40×1e6 + 60×3e6 = 420,000,000 毫分 / 1e6 = 420。
-	require.Equal(t, int64(420), CostFromResolved(rp, 0, 10, 40, 60))
 	require.Equal(t, int64(420), CostFromResolvedCacheTTL(rp, 0, 10, 40, 60, 0),
-		"cc1h=0 时新函数与 BASE 金标准逐值相等")
+		"cc1h=0 时对 BASE 金标准逐值相等")
 	require.NotEqual(t, int64(1420), CostFromResolvedCacheTTL(rp, 0, 10, 40, 60, 0),
 		"缓存不得再按 input 价计费")
 
-	// 旧包装 = cc1h 恒 0 的新函数（R3.3）：含 1h 价时包装也不得用 1h 分量。
+	// 含 1h 价但 cc1h=0：1h 分量不得参与（显式 0 传参）。
 	w1 := int64(600_000)
 	rpWith1h := rp
 	rpWith1h.CacheWrite1hPerM = &w1
-	require.Equal(t, CostFromResolvedCacheTTL(rpWith1h, 0, 10, 40, 60, 0), CostFromResolved(rpWith1h, 0, 10, 40, 60),
-		"旧包装恒等 cc1h=0 的新函数")
+	require.Equal(t, int64(420), CostFromResolvedCacheTTL(rpWith1h, 0, 10, 40, 60, 0),
+		"含 1h 价时 cc1h=0 仍按 5m 分量计")
+	require.Equal(t, int64(348), CostFromResolvedCacheTTL(rpWith1h, 0, 10, 40, 30, 30),
+		"1h 分量按 1h 价：2e8+4e7+90e6+18e6 = 3.48e8 毫分 → 348")
 }

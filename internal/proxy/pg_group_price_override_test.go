@@ -131,14 +131,14 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	l1 := &domain.UsageLog{Model: "ov-token", UserID: 1, GroupID: g1.ID,
 		Format: domain.FormatOpenAIChat, InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
 	p.applyBilling(l1)
-	wantRaw := billing.CostFromResolved(g1RP, 1000000, 1000000, 0, 0)
+	wantRaw := billing.CostFromResolvedCacheTTL(g1RP, 1000000, 1000000, 0, 0, 0)
 	require.Equal(t, wantRaw, l1.RawCost, "g1 token 计费按覆盖价")
 	require.Equal(t, wantRaw*2, l1.Cost, "g1 组倍率 ×2 施加在覆盖价之上")
 
 	l2 := &domain.UsageLog{Model: "ov-token", UserID: 1, GroupID: g2.ID,
 		Format: domain.FormatOpenAIChat, InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
 	p.applyBilling(l2)
-	wantGlobal := billing.CostFromResolved(g2RP, 1000000, 1000000, 0, 0)
+	wantGlobal := billing.CostFromResolvedCacheTTL(g2RP, 1000000, 1000000, 0, 0, 0)
 	require.Equal(t, wantGlobal, l2.RawCost, "g2 无覆盖 ⇒ 全局价（回归等价）")
 	require.Equal(t, wantGlobal, l2.Cost, "g2 无专属倍率 ×1")
 

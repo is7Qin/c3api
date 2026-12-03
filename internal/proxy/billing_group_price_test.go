@@ -151,10 +151,10 @@ func TestGroupOverrideEffectiveOnAllBillingLanes(t *testing.T) {
 	l := &domain.UsageLog{Model: "gpt-4o", UserID: 1, GroupID: 10, Format: domain.FormatOpenAIChat,
 		InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
 	p.applyBilling(l)
-	wantRaw := billing.CostFromResolved(domain.ResolvedPrices{
+	wantRaw := billing.CostFromResolvedCacheTTL(domain.ResolvedPrices{
 		Mode:      domain.PriceModeToken,
 		InputPerM: new(int64(2e7)), OutputPerM: new(int64(4e7)),
-	}, 1000000, 1000000, 0, 0)
+	}, 1000000, 1000000, 0, 0, 0)
 	require.Equal(t, wantRaw, l.RawCost, "覆盖价生效（RawCost = 覆盖价计算结果）")
 	require.Equal(t, wantRaw*2, l.Cost, "组倍率 ×2 仍施加在覆盖价之上")
 
@@ -181,7 +181,7 @@ func TestGroupOverrideEffectiveOnAllBillingLanes(t *testing.T) {
 	lg := &domain.UsageLog{Model: "gpt-4o", UserID: 1, GroupID: 11, Format: domain.FormatOpenAIChat,
 		InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
 	pNo.applyBilling(lg)
-	wantGlobal := billing.CostFromResolved(*proxyPricingResolved(), 1000000, 1000000, 0, 0)
+	wantGlobal := billing.CostFromResolvedCacheTTL(*proxyPricingResolved(), 1000000, 1000000, 0, 0, 0)
 	require.Equal(t, wantGlobal, lg.RawCost, "无覆盖组与全局价逐值一致")
 	require.Equal(t, wantGlobal, lg.Cost, "无覆盖组倍率 ×1（无专属倍率）")
 }

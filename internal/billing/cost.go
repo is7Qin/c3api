@@ -103,20 +103,6 @@ func clampToken(t, p int64) int64 {
 
 const imageTotalCap = math.MaxInt64 / 100_000
 
-// CostFromResolved pure arithmetic on resolved prices (unified path, legacy wrapper).
-//
-// pt 是**净可计费输入**（uncached = gross input − cr − cc），cr/cc 是缓存读取/
-// 写入分量，各自走 CacheReadPerM / CacheWritePerM 单价——三者不相交，故不会把
-// 缓存部分同时按 input 价与缓存价计费。gross→net 的换算在调用方完成
-// （internal/proxy/usage_extract.go 的 deductCacheTokens；口径见
-// internal/protoconv/protoconv.go 顶部）。负数 token 入口钳 0。
-//
-// 语义逐值等同 CostFromResolvedCacheTTL(..., cc, 0)：无 1h 明细时 1h 分量恒 0
-// （R3.3 旧包装）。
-func CostFromResolved(rp domain.ResolvedPrices, pt, ct, cr, cc int64) int64 {
-	return CostFromResolvedCacheTTL(rp, pt, ct, cr, cc, 0)
-}
-
 // CostFromResolvedCacheTTL 分 TTL 的缓存写成本（spec 2026-12-01-cache-ttl-billing
 // R3.1/R3.2）：cc5m/cc1h 是缓存写的 5m/1h 明细（调用方已完成 cc = cc5m + cc1h
 // 的拆分与钳制），分别走 CacheWritePerM / CacheWrite1hPerM。
