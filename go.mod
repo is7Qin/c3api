@@ -13,7 +13,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/google/uuid v1.6.0
 	github.com/is7Qin/bps-sdk v0.0.0-20261119124833-91c0da6ff1ae
-	github.com/is7Qin/codex-sdk v0.0.0-20261129173220-e5cd882f2dff
+	github.com/is7Qin/codex-sdk v0.0.0-20261203093512-3ecdd882bb65
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/klauspost/compress v1.20.5
 	github.com/knadh/koanf/parsers/toml/v2 v2.2.2
