@@ -102,6 +102,10 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 完整收齐（ev.Raw 帧尾空行）——EOF 残帧即便 type 已完整也不算终态
 		// （见 classifyResponsesFrame 的空行门）。
 		var terminalSeen bool
+		// sawContent 本流是否向客户端交付过**真实内容**（spec ws-close-truth §3 D1）：
+		// 门前由源 kind 派生的独立事实；截断归因只读它（已交付 ⇒ 连接级不罚账号，
+		// 零内容 ⇒ 上游责任 5xx）。车道不解释 kind 语义。
+		var sawContent bool
 		mapper := newResponseModelSSEMapper(sel.ClientResponseModel(reqModel))
 		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
@@ -116,6 +120,10 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				counts.onFrame(info.Kind, ev.Data)
 				if !terminalSeen && info.Terminal {
 					terminalSeen = true
+				}
+				// 交付事实（§3 D1）：只累积事实，不解释 kind 语义。
+				if info.Content {
+					sawContent = true
 				}
 				// 统一写出前采样 seam：TTFT/usage/图像计数 + 续接入队同点。
 				if ttft == nil {
@@ -153,9 +161,12 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		}
 		// 干净 EOF 但整条流没有终态事件（F1）：客户端判据会把半截流当成「流提前
 		// 结束」，真原因（429/500/读错）也随之丢失 ⇒ 本流按失败收口，出口补一条
-		// response.failed 终态（D2）。
-		if err == nil && !terminalSeen {
-			err = errResponsesStreamIncomplete
+		// response.failed 终态（D2）。SDK 的「终态前关闭」事实同样收成这一条类型化
+		// 截断（关闭码只进文案；reason 只落进程日志，spec ws-close-truth §3 D2/D3）。
+		if !terminalSeen {
+			if t := p.truncationOf(err, sawContent); t != nil {
+				err = t
+			}
 		}
 		if ttft != nil {
 			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)

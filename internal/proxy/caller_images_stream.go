@@ -283,10 +283,11 @@ func buildErrorFrame(format domain.RequestFormat, message string, appendTerminal
 
 // streamErrMessage 提取错误帧的 message 文案：
 func streamErrMessage(err error) string {
-	// 截断哨兵没有上游信封，必须取它自己的文案——否则会退化成通用
-	// "upstream connection error"，客户端永远看不到真原因（截断/无终态）。
-	if errors.Is(err, errResponsesStreamIncomplete) {
-		return err.Error()
+	// 截断（终态前结束）没有上游信封，必须取它自己的文案——否则会退化成通用
+	// "upstream connection error"，客户端永远看不到真原因（截断/无终态），
+	// 而 I10 要求 response.failed 文案不得是那句通用文本。
+	if t, ok := errors.AsType[*streamTruncated](err); ok {
+		return t.Error()
 	}
 	type rawJSONer interface{ RawJSON() string }
 	if rj, ok := err.(rawJSONer); ok {
