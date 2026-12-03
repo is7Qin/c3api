@@ -152,7 +152,7 @@ func TestSupplierEarningsE2E(t *testing.T) {
 	// --- 5. 消费者 + 流量 → 记账链 ---
 	consumer := createUser(t, env, "sup-consumer@example.com", 100.0)
 	_, cKey := userKey(t, env, consumer, g1)
-	waitSnapshot()
+	waitSnapshot(t, env)
 	// 归属财务快照就绪门控：等一次 supplier 视图装载（首刷在构造期，此处再等一拍）。
 	time.Sleep(500 * time.Millisecond)
 
