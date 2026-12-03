@@ -29,6 +29,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/identitypool"
+	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/usage"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
@@ -228,7 +229,8 @@ func TestResponsesPassthroughTruncationAppendsFailedTerminal(t *testing.T) {
 	require.Contains(t, body, `"type":"response.failed"`, "Responses 必须补终态帧（pi-ai 判据）。body=%s", body)
 	require.True(t, isPiTerminal(lastTypedEvent(types)), "最后一个事件的 type 必须是终态。events=%v", types)
 	require.Equal(t, 1, countType(types, "response.failed"), "终态恰一条。events=%v", types)
-	require.Contains(t, body, "without a terminal response event", "错误帧文案取哨兵原文（不退化）")
+	require.Contains(t, body, "上游在终态前结束（无关闭码；已交付内容）",
+		"错误帧文案取截断事实原文（码词 + 交付括注，不退化）")
 
 	require.Len(t, rows, 1)
 	require.Equal(t, domain.ErrNetwork, rows[0].ErrorType, "截断 = network（序 5）")
@@ -273,6 +275,9 @@ func TestResponsesPassthroughTrailingGarbageKeepsSingleTerminal(t *testing.T) {
 // TestResponsesPassthroughTruncatedTerminalFrameIsNotTerminal spec §3.1：终态帧
 // 本身被 EOF 截断（type 已完整、JSON 不合法）不得算「已见终态」——json.Valid
 // 复核就是为它存在的。
+//
+// 归因随交付原则走（spec ws-close-truth §3 D2）：本流只有 created + 半截终态帧，
+// 客户端**零真实内容** ⇒ 上游责任 5xx（旧口径把它记 network/5s）。
 func TestResponsesPassthroughTruncatedTerminalFrameIsNotTerminal(t *testing.T) {
 	raw := sseData("response.created", respTermCreated) +
 		"event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"resp_t"`
@@ -280,11 +285,116 @@ func TestResponsesPassthroughTruncatedTerminalFrameIsNotTerminal(t *testing.T) {
 	rec, rows := runResponsesPassthrough(t, up.URL)
 
 	body := rec.Body.String()
-	types := sseTopLevelTypes(body)
-	require.True(t, isPiTerminal(lastTypedEvent(types)), "半截终态不算终态 ⇒ 必须补 failed。events=%v body=%s", types, body)
-	require.Equal(t, 1, countType(types, "response.failed"))
+	typs := sseTopLevelTypes(body)
+	require.True(t, isPiTerminal(lastTypedEvent(typs)), "半截终态不算终态 ⇒ 必须补 failed。events=%v body=%s", typs, body)
+	require.Equal(t, 1, countType(typs, "response.failed"))
 	require.Len(t, rows, 1)
-	require.Equal(t, domain.ErrNetwork, rows[0].ErrorType)
+	require.Equal(t, domain.Err5xx, rows[0].ErrorType, "零内容截断 ⇒ 上游责任 5xx（交付原则）")
+}
+
+// --- A11 截断归因的交付档位（spec ws-close-truth §4） ---
+
+// respTermInProgress 只报告进度的结构帧（Lifecycle）：完整但**零内容**。
+const respTermInProgress = `{"type":"response.in_progress","response":{"id":"resp_t","object":"response","status":"in_progress","model":"gpt-4o"}}`
+
+// runResponsesPassthroughHealth 同 runResponsesPassthrough，另排空规则事件——
+// 截断归因的**档位**由种子规则给出（network ⇒ 5s、5xx ⇒ 10m），事件本身是唯一
+// 观测面（不读实现里的 kind 变量）。
+func runResponsesPassthroughHealth(t *testing.T, upstream string) (*httptest.ResponseRecorder, []*domain.UsageLog, []recordedThrottle) {
+	t.Helper()
+	store := &captureLogStore{}
+	p := newTestProxyResponses(t, upstream, 1, store)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hi","stream":true}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleResponses(rec, req)
+	require.NoError(t, p.rec.Close(context.Background()))
+	require.NoError(t, p.errlog.Close(context.Background()))
+	p.sched.FlushRules() // MarkResult 异步投递 → 排空后再读 sink
+	return rec, uniqRows(logRows(store)), testHealthSink.eventsFor(1)
+}
+
+// TestResponsesPassthroughTruncationAttributesDelivery §4 A11：截断的归因由
+// **交付事实**决定（不是由帧数、也不是由错误类型）：
+//
+//   - 已交付真实内容（delta）⇒ 连接级：error_type=network、**Kind 0（不投递健康）**。
+//     「不罚」是此处最硬的事实：账号健康只有正/零事件两种观测，5s 档是
+//     seed-network 的时长，本路径根本不产生规则事件（A10）；
+//   - 只有 lifecycle（含末帧无结尾空行的截断形态）⇒ 零内容：5xx + 种子 10m；
+//   - 客户端 response.failed 文案永远是新截断文本，**不得**退化成
+//     "upstream connection error"（I10）。
+func TestResponsesPassthroughTruncationAttributesDelivery(t *testing.T) {
+	const (
+		withContentText  = "上游在终态前结束（无关闭码；已交付内容）"
+		noContentText    = "上游在终态前结束（无关闭码；未交付内容）"
+		genericConnError = "upstream connection error"
+	)
+	cases := []struct {
+		name string
+		raw  string
+		// wantKind 0 = 本次归因不投递健康事件（Kind 0 的唯一合法出口）。
+		wantET        domain.ErrorType
+		wantKind      rule.Kind
+		wantThrottles int
+		wantText      string
+	}{
+		{
+			name:          "已交付内容 ⇒ network（Kind 0 不投递健康）",
+			raw:           sseData("response.created", respTermCreated) + sseData("response.output_text.delta", respTermDelta),
+			wantET:        domain.ErrNetwork,
+			wantKind:      0,
+			wantThrottles: 0,
+			wantText:      withContentText,
+		},
+		{
+			name:          "只有 lifecycle ⇒ 5xx/10m",
+			raw:           sseData("response.in_progress", respTermInProgress),
+			wantET:        domain.Err5xx,
+			wantKind:      rule.Kind5xx,
+			wantThrottles: 1,
+			wantText:      noContentText,
+		},
+		{
+			// 判别性用例：末帧无结尾空行（relay 把 EOF 处的半截末行也派发）。
+			// 空行门把 Kind 打回 Other，但 Content 在**门前**由源 kind（Lifecycle）
+			// 派生 ⇒ 仍是「未交付内容」。用门后的 Kind 判内容会让本用例红。
+			name:          "只有 lifecycle（末帧无结尾空行）⇒ 5xx/10m",
+			raw:           "event: response.in_progress\ndata: " + respTermInProgress,
+			wantET:        domain.Err5xx,
+			wantKind:      rule.Kind5xx,
+			wantThrottles: 1,
+			wantText:      noContentText,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testHealthSink.reset()
+			up := fakeResponsesRawStream(t, http.StatusOK, tc.raw)
+			rec, rows, throttles := runResponsesPassthroughHealth(t, up.URL)
+
+			body := rec.Body.String()
+			typs := sseTopLevelTypes(body)
+			require.Equal(t, 1, countType(typs, "response.failed"),
+				"截断必须补一条 response.failed 终态。events=%v body=%s", typs, body)
+			require.Contains(t, body, tc.wantText, "客户端文案取截断事实原文。body=%s", body)
+			require.NotContains(t, body, genericConnError,
+				"截断不得退化成通用连接文案（I10）。body=%s", body)
+
+			require.Len(t, rows, 1, "rows=%+v", rows)
+			require.Equal(t, tc.wantET, rows[0].ErrorType)
+			require.Equal(t, 0, rows[0].StatusCode, "上游没给过状态码 ⇒ 0（不合成，I3）")
+
+			require.Len(t, throttles, tc.wantThrottles,
+				"截断的健康投递次数（Kind 0 ⇒ 零事件）；events=%+v", throttles)
+			if tc.wantThrottles == 0 {
+				return
+			}
+			require.Equal(t, tc.wantKind, throttles[0].kind, "健康 kind 必须与归因一致")
+			require.NotNil(t, throttles[0].action.DurationMs, "种子规则给出的是固定冷却时长")
+			require.Equal(t, int64(600000), *throttles[0].action.DurationMs,
+				"零内容截断落 seed-5xx（10m），不是 seed-network（5s）")
+		})
+	}
 }
 
 // TestResponsesPassthroughSubstringDeltaIsNotTerminal spec §4-5：delta 正文里含
@@ -459,6 +569,8 @@ func TestResponsesPassthroughClientCancelAfterTerminalStaysClientCancel(t *testi
 
 // TestResponsesPassthroughCommentOnlyAddsTerminal spec §4-9：只有注释帧后干净
 // EOF ⇒ 补 failed，且走**已提交**分支（注释帧是业务字节 ⇒ sent_ambiguous）。
+// 归因按交付原则：注释帧不携带任何内容 ⇒ 零内容截断 ⇒ 上游责任 5xx
+// （spec ws-close-truth §3 D2；旧口径记 network）。
 func TestResponsesPassthroughCommentOnlyAddsTerminal(t *testing.T) {
 	up := fakeResponsesRawStream(t, http.StatusOK, ": ping\n\n")
 	rec, rows := runResponsesPassthrough(t, up.URL)
@@ -468,7 +580,7 @@ func TestResponsesPassthroughCommentOnlyAddsTerminal(t *testing.T) {
 	require.Contains(t, body, `"type":"response.failed"`, "body=%s", body)
 	require.True(t, isPiTerminal(lastTypedEvent(types)), "events=%v", types)
 	require.Len(t, rows, 1)
-	require.Equal(t, domain.ErrNetwork, rows[0].ErrorType, "零终态 ⇒ 截断失败")
+	require.Equal(t, domain.Err5xx, rows[0].ErrorType, "零内容截断 ⇒ 上游责任 5xx（交付原则）")
 	require.NotNil(t, rows[0].CommitState)
 	require.Equal(t, CommitSentAmbiguous.String(), *rows[0].CommitState, "注释帧已下行 ⇒ 已提交分支")
 }
@@ -705,12 +817,12 @@ func TestWriteClientStreamErrorSkipsSecondTerminal(t *testing.T) {
 	require.NoError(t, out.Commit())
 	defer out.Release()
 
-	writeClientStreamError(out, domain.FormatOpenAIResponses, errResponsesStreamIncomplete, true)
+	writeClientStreamError(out, domain.FormatOpenAIResponses, &streamTruncated{content: false}, true)
 	body := rec.Body.String()
 	require.Contains(t, body, "event: error\ndata: ", "error 帧照写（真原因必达）")
 	require.Equal(t, 1, strings.Count(body, "event: error"), "error 帧恰一条（泄漏实现会写两条）。body=%s", body)
 	require.Equal(t, 1, strings.Count(body, `"type":"server_error"`), "error 载荷恰一份。body=%s", body)
-	require.Contains(t, body, "without a terminal response event", "文案取哨兵原文")
+	require.Contains(t, body, "上游在终态前结束（无关闭码；未交付内容）", "文案取截断事实原文")
 	require.NotContains(t, body, "response.failed", "已见终态 ⇒ 不追加第二条终态。body=%s", body)
 }
 

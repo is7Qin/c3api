@@ -7,10 +7,12 @@ package proxy
 import (
 	"context"
 	"errors"
+	"strconv"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/sdkbridge"
+	"github.com/is7qin/c3api/pkg/logx"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -37,15 +39,102 @@ const (
 // 哨兵才能把两者分开：命中哨兵 ⇒ timeout（上游侧），否则 ⇒ abort（客户端侧）。
 var errGatewayUpstreamTimeout = errors.New("proxy: gateway upstream stream budget exhausted")
 
-// errResponsesStreamIncomplete 上游干净 EOF，但整条 Responses 流没有出现过终态
-// 事件（completed / failed / incomplete）。客户端判据（pi-ai
-// `processResponsesStream`）不认 `event: error`、也不认无 type 的裸错误载荷：
-// 少了终态它只会报 "stream ended before a terminal response event"，真原因被
-// 吞掉。故本流按失败收口（截断 = 失败），并由出口补一条 response.failed 终态。
+// streamTruncated 上游「干净结束但没到终态」这一事实的类型化表示
+// （spec ws-close-truth §3 D2）。
 //
-// 无 status ⇒ classifyStreamFailure 序 5 ⇒ ErrNetwork / KindNetwork（既有冷却
-// 策略：重复截断确实是账号信号）。
-var errResponsesStreamIncomplete = errors.New("upstream ended the stream without a terminal response event")
+//   - content = 是否已向客户端交付过真实内容（门前由源 kind 派生，见
+//     responsesFrameInfo.Content）；
+//   - code    = WS 关闭码（0 = 没观测到 close frame，纯 HTTP 车道恒 0）。
+//
+// **字段名必须为 code**：`statusOf` 有反射兜底，按字段名 `StatusCode` 取 HTTP 码
+// （forward.go 的 statusOf 反射分支）。叫 StatusCode / Status 会让 WS 关闭码 1011
+// 被当成 HTTP 503——归因状态码绝对不与关闭码共用字段。
+//
+// 为什么是类型不是一个哨兵：旧实现只有一句英文文案，于是「有没有交付过内容」这个
+// 布尔被塞进「文案种类」里（两个哨兵），归因点再按文案反推。现在事实是字段。
+type streamTruncated struct {
+	content bool
+	code    int
+}
+
+// closeWord 是**唯一**的码词构造函数（只产码词：不含外壳、不含括号）。
+//   - code > 0 ⇒ "ws close 1011"
+//   - code == 0 ⇒ "无关闭码"
+//
+// 关闭码只是事实（spec §3 D3）：本函数不查表、不映射归因/冷却；要按码加重惩罚
+// 请在控制台加规则（`error_message_contains: "ws close 1011"`）。
+func closeWord(code int) string {
+	if code > 0 {
+		return "ws close " + strconv.Itoa(code)
+	}
+	return "无关闭码"
+}
+
+// contentWord 交付事实的措辞（与 closeWord 同层：只产词，不拼外壳）。
+func contentWord(content bool) string {
+	if content {
+		return "已交付内容"
+	}
+	return "未交付内容"
+}
+
+// Error 是**唯一**的外壳组装点（UTF-8 完整句只有这一处）：
+//
+//	上游在终态前结束（ws close 1011；未交付内容）
+//
+// reason 不在这里：上游可控文本只进进程日志（debug 面），见 truncationOf。
+func (e *streamTruncated) Error() string {
+	return "上游在终态前结束（" + closeWord(e.code) + "；" + contentWord(e.content) + "）"
+}
+
+// 两条**无关闭码**文案常量。内容仍由 streamTruncated.Error() 组装（外壳只有一处），
+// 这里只是把它落成字符串给归因表用。
+var (
+	msgTruncatedAfterContent = (&streamTruncated{content: true}).Error()
+	msgTruncatedNoContent    = (&streamTruncated{content: false}).Error()
+)
+
+// classifyTruncation 是「无终态截断」的**唯一**归因（两个出口共用，§3 D2）：
+// 已交付真实内容 ⇒ 连接级（不罚账号）；零内容 ⇒ 上游责任（5xx，10m）。
+//
+// Kind 0 的**唯一**合法出口是已提交路径的 streamFailureHealth nil 闸
+// （pipeline_observer 的 health == nil 判定）——未提交路径绝不允许走到这里，
+// 见 zeroStatusFailureClass。
+func classifyTruncation(content bool) streamFailure {
+	if content {
+		return streamFailure{ET: domain.ErrNetwork, Kind: 0, Message: msgTruncatedAfterContent}
+	}
+	return streamFailure{ET: domain.Err5xx, Kind: rule.Kind5xx, Message: msgTruncatedNoContent}
+}
+
+// truncationOf 把一个「终态前结束」的 cause 收成一条 *streamTruncated
+// （两个已提交出口的唯一构造点）：content 是车道事实（门前源 kind），code 是
+// 上游事实（SDK 的 close frame；纯 HTTP 车道 / 无 close frame ⇒ 0）。
+//
+// 返回 nil 表示 cause 既不是干净 EOF（nil）也不是终态前关闭——其它失败保持原样，
+// 交给归因函数按既有序列分类。
+//
+// reason 只落进程日志（debug 面）：它是上游可控文本，进 error/health message 会
+// 让 `error_message_contains: "overload"` 之类的规则把上游文案当策略输入
+// （seed-5xx-503-overload 全透 ⇒ 10m 冷却静默消失，客户端还会拿到原文）。
+func (p *Proxy) truncationOf(cause error, content bool) *streamTruncated {
+	if cause == nil {
+		return &streamTruncated{content: content}
+	}
+	code, reason, ok := sdkbridge.WSCloseBeforeTerminal(cause)
+	if !ok {
+		return nil
+	}
+	p.log.Debug("upstream ws closed before terminal",
+		logx.Int("ws_close_code", code), logx.String("ws_close_reason", reason))
+	return &streamTruncated{content: content, code: code}
+}
+
+// isStreamTruncated 判定错误链里是否有「终态前结束」的事实（errors.As 穿透包装）。
+func isStreamTruncated(err error) bool {
+	_, ok := errors.AsType[*streamTruncated](err)
+	return ok
+}
 
 // gatewayBudgetError 给「网关预算到期」的传输错误**打标记**（不改文案、不改错误链）：
 // 非流式/未提交路径的 ctx 在 helper 内派生并丢弃，归类点（pipeline 的
@@ -72,9 +161,20 @@ func markGatewayBudget(ctx context.Context, err error) error {
 // 到期 = 上游在预算内未产出 ⇒ timeout（seed-timeout 10m）；其余零状态失败仍是
 // 传输层断开 ⇒ network（seed-network 5s）。非流式零帧与 SSE 未提交零帧共用这一
 // 单一判定——它们都归 pipeline，不在 caller 内归因。
+//
+// 终态前截断在**未提交**路径上恒 5xx/Kind5xx（spec ws-close-truth §3 D2 + I5）：
+// 未提交 = 客户端零内容，交付原则在这里只有一档。**无条件式、不读
+// (*streamTruncated).content、永不返回 Kind 0**——`0 == rule.KindOK`，
+// pipeline.go 的 kind-less 分支会把它当 ok 事件投递 / 让 Classify 返回空 then
+// （于是 SDK 内部错误原文被写给客户端，反模式 #7）。Kind 0 的唯一合法出口是已
+// 提交路径的 streamFailureHealth nil 闸。
 func zeroStatusFailureClass(cause error) (domain.ErrorType, rule.Kind) {
+	// 序 0b 在前（I2：网关预算 > 截断）：预算到期的那次 attempt 不是上游的锅。
 	if errors.Is(cause, errGatewayUpstreamTimeout) {
 		return domain.ErrTimeout, rule.KindTimeout
+	}
+	if isStreamTruncated(cause) || sdkbridge.IsWSClosedBeforeTerminal(cause) {
+		return domain.Err5xx, rule.Kind5xx
 	}
 	return domain.ErrNetwork, rule.KindNetwork
 }
@@ -118,6 +218,30 @@ func classifyStreamFailure(cause error) streamFailure {
 	// markGatewayBudget）——同一条判定，避免两条路径各写一套。
 	if errors.Is(cause, errGatewayUpstreamTimeout) {
 		return streamFailure{ET: domain.ErrTimeout, Kind: rule.KindTimeout, Message: msgUpstreamTimeoutNoOutput}
+	}
+	// 序 0b''：终态前结束（无终态截断，spec ws-close-truth §3 D2）。两种到达形态，
+	// 归因表只有一张（classifyTruncation）：
+	//
+	//  1. SDK 的「终态前关闭」事实（errs.As 穿透）：关闭码**只影响文案**——
+	//     任何码（1011 也一样）都不得拼接 reason，码→归因/冷却的映射不进 Go；
+	//  2. 车道已收成 *streamTruncated（content 是车道事实、code 是上游事实）。
+	//
+	// 形态 1 若没被车道包装（转换子车道按设计不产截断哨兵），内容交付事实缺失 ⇒
+	// 按「已交付内容」fail-safe：宁可少一次冷却，不可错罚健康账号（§8 U3/I7）。
+	if code, _, ok := sdkbridge.WSCloseBeforeTerminal(cause); ok {
+		content := true
+		if t, ok := errors.AsType[*streamTruncated](cause); ok {
+			content = t.content
+		}
+		f := classifyTruncation(content)
+		f.Message = (&streamTruncated{content: content, code: code}).Error()
+		return f
+	}
+	if t, ok := errors.AsType[*streamTruncated](cause); ok {
+		f := classifyTruncation(t.content)
+		// 码只影响文案：外壳与括注的唯一组装点是 streamTruncated.Error()。
+		f.Message = t.Error()
+		return f
 	}
 	msg := failureMessage(cause)
 	// 序 1：流内错误载荷 —— 上游已明确表态。优先于客户端取消（序 1 竞态）：

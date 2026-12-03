@@ -37,6 +37,30 @@ const (
 	respFrameCompleted
 	respFrameFailed
 	respFrameIncomplete
+	// respFrameLifecycle 只报告进度、不携带任何内容的结构帧（in_progress /
+	// queued / metadata / output_item.added / content_part.added）。它**只**服务
+	// 于 Content 判据与长度桶的正确性：既有消费者（counts.onFrame / 终态 /
+	// terminal()）对新取值一律惰性（落 default）。
+	respFrameLifecycle
+	// respFrameUnparsed 不可解析成分类的载荷：无 type / 非字符串 type / 无闭引号 /
+	// 非 JSON（含 [DONE]）。同样只服务于 Content 判据——**不**等于「未知事件名」：
+	// 未知的字符串 type 落 respFrameOther（见 Content 的 fail-safe 方向）。
+	respFrameUnparsed
+)
+
+// 结构帧（Lifecycle）与不可解析载荷的字面量。**只**在本文件使用；`strip_scan.go`
+// 的字节常量组不为它们扩表（那里是 usage 键与既有事件名）。
+var (
+	// 15 字节桶与 response.failed 共桶（见 respFrameKindOf 的长度桶注释）。
+	queuedTypeBytes = []byte("response.queued")
+	// 17 / 20 字节桶：单字面量。
+	metadataTypeBytes   = []byte("response.metadata")
+	inProgressTypeBytes = []byte("response.in_progress")
+	// 26 字节桶与主流 delta（response.output_text.delta）共桶 ⇒ 必须先比判别
+	// 字节 typ[16]（'i' = output_item.added，'t' = output_text.delta）。
+	outputItemAddedTypeBytes = []byte("response.output_item.added")
+	// 27 字节桶：单字面量。
+	contentPartAddedTypeBytes = []byte("response.content_part.added")
 )
 
 // terminal 三终态（completed/failed/incomplete）：客户端判据只认这三个。
@@ -50,11 +74,15 @@ func (k respFrameKind) terminal() bool {
 //   - Completed：usage 嗅探口径 = data.type 或 event 名为 response.completed；
 //     空行门**不作用**于它——截断末帧的 token 仍要计（Q9/#35）；
 //   - Terminal：终态观测口径 = data.type 三终态之一或 event 名三终态之一，
-//     空行门生效（半截帧不算已终态）。
+//     空行门生效（半截帧不算已终态）；
+//   - Content：**是否已交付过真实内容**（spec ws-close-truth §3 D1）——由**源**
+//     分类（空行门之前）派生，因此截断的内容帧仍算内容、截断的结构帧仍不算。
+//     它不属于 Kind 的谓词，也不参与门体内任何写回。
 type responsesFrameInfo struct {
 	Kind      respFrameKind
 	Completed bool
 	Terminal  bool
+	Content   bool
 }
 
 // respTypeWirePrefix 是 Responses 流帧 type 恒为首键时的 wire 前缀
@@ -64,26 +92,66 @@ const respTypeWirePrefix = `{"type":"`
 var respTypeWirePrefixBytes = []byte(respTypeWirePrefix)
 
 // classifyResponsesFrame HTTP 车道（sserelay.OnEvent）的**唯一**帧判据：
-// 一次分类给出计数类别、usage 门与终态事实。
+// 一次分类给出计数类别、usage 门、终态事实与「是否已交付内容」。
 func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
 	kind := classifyResponsesData(ev.Data)
+	// event 名（`event:` 行）带来的两个事实一次算完（spec ws-close-truth §3 D1b-1）：
+	// BASE 为 Completed 付一次 bytes.Equal、为 Terminal 再付三次，而热路径主体
+	// （delta）的 event 名是 26 字节 ⇒ 一次长度 switch 就落 default，全假。
+	eventCompleted, eventTerminal := eventNameFacts(ev.Event)
 	info := responsesFrameInfo{
-		Kind:      kind,
-		Completed: kind == respFrameCompleted || bytes.Equal(ev.Event, completedTypeBytes),
-		Terminal:  kind.terminal() || isResponsesTerminalType(ev.Event),
+		Kind: kind,
+		// Completed **必须门前算**（#35：截断 completed 帧的 token 照计）。
+		Completed: kind == respFrameCompleted || eventCompleted,
+		Terminal:  kind.terminal() || eventTerminal,
+		// Content 由**源** kind 派生（门前，spec §3 D1）：截断的内容帧仍是内容、
+		// 截断的结构帧仍不是内容。未知字符串 type 落 respFrameOther ⇒ 算内容
+		// （fail-safe 方向：宁可少一次冷却，不可错罚健康账号；见 I7）。
+		Content: kind == respFrameOther || kind == respFrameItemDone,
 	}
 	// 空行门（R7.3/Q9）：relay 把 EOF 处的半截末行也当帧派发（relay.go:454-475），
 	// 截断帧即便 type 已完整也不得计 calls/算终态。Completed 在门之前算好——
 	// token 路径不加门（#35：截断 completed 帧 token 照计）。
-	if !endsWithBlankLine(ev.Raw) {
-		info.Kind = respFrameOther
-		info.Terminal = false
+	//
+	// 按需执行（spec ws-close-truth §3 D1b-2）：门前已是 Other 且非终态时，门体
+	// 只会写回同样的值（Kind=Other 已是、Terminal=false 已是）⇒ 跳过等价，省掉
+	// 每帧一次结尾字节检查。门体本身与 BASE 逐字节相同。
+	if kind != respFrameOther || info.Terminal {
+		if !endsWithBlankLine(ev.Raw) {
+			info.Kind = respFrameOther
+			info.Terminal = false
+		}
 	}
 	return info
 }
 
+// eventNameFacts `event:` 行 ⇒ (Completed, Terminal) 两个事实。单次长度分支：
+// 长度不命中即两个事实都假（主流 delta 事件名 26 字节，一次 switch 落 default）。
+// 语义与 BASE 的 `event == completed` + isResponsesTerminalType(event) 一致。
+func eventNameFacts(event []byte) (completed, terminal bool) {
+	switch len(event) {
+	case len(completedTypeBytes): // 18 = "response.completed"
+		if bytes.Equal(event, completedTypeBytes) {
+			return true, true
+		}
+	case len(failedTypeBytes): // 15 = "response.failed"
+		if bytes.Equal(event, failedTypeBytes) {
+			return false, true
+		}
+	case len(incompleteTypeBytes): // 19 = "response.incomplete"
+		if bytes.Equal(event, incompleteTypeBytes) {
+			return false, true
+		}
+	}
+	return false, false
+}
+
 // classifyResponsesData WS 裸 data 版（无 event 名、无 Raw 空行语义——WS 帧本身
 // 是完整消息）。零分配、可内联。
+//
+// 两处早退返 respFrameUnparsed（不可解析成分类），而不是 respFrameOther：两者在
+// 计数/终诊口径上等价（都不计 calls、不算终态），但 Content 判据必须区分——「未知
+// 的字符串 type」算内容，「压根没解析出 type」不算（spec ws-close-truth §3 D1）。
 func classifyResponsesData(data []byte) respFrameKind {
 	// 快路：`{"type":"` 前缀 ⇒ 直接对 type 值做字面比较（不解析、不分配）。
 	if len(data) >= len(respTypeWirePrefix) && bytes.HasPrefix(data, respTypeWirePrefixBytes) {
@@ -92,28 +160,41 @@ func classifyResponsesData(data []byte) respFrameKind {
 			return respFrameKindOf(typ[:i])
 		}
 		// 无闭引号：非法截断 ⇒ 与 scanKeyValue 同结论（非字符串值/不可定位）。
-		return respFrameOther
+		return respFrameUnparsed
 	}
 	// 回退：type 非首键 / 多行 data / 顶层前有空白（scanKeyValue 单遍字节扫描）。
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
 	// 与 isResponsesCompleted 同款两道守卫（非字符串值 ⇒ 非本分类关心）。
 	if !ok || start >= len(data) || data[start] != '"' {
-		return respFrameOther
+		return respFrameUnparsed
 	}
 	return respFrameKindOf(data[start+1 : end-1])
 }
 
 // respFrameKindOf type 值 → 类别。按长度分桶再逐字面比较：普通 delta 帧的 type
 // 长度不命中任何分支，只付一次 switch（热路径主体）。
+//
+// **长度桶陷阱**：`len(某个 []byte var)` 不是常量 ⇒ 两个 case 长度相同时后者是
+// **静默死分支**（首匹配者胜，编译不报错）。所以 response.queued(15) 必须并入
+// response.failed 的 case 用第二个 bytes.Equal 判，而 26 字节桶里
+// response.output_item.added 与主流 delta response.output_text.delta 共桶 ⇒
+// 先用判别字节 typ[16] 筛掉 delta（'t'），再付一次 memequal。
 func respFrameKindOf(typ []byte) respFrameKind {
 	switch len(typ) {
 	case len(createdTypeBytes): // 16 = "response.created"
 		if bytes.Equal(typ, createdTypeBytes) {
 			return respFrameCreated
 		}
-	case len(failedTypeBytes): // 15 = "response.failed"
+	case len(failedTypeBytes): // 15 = "response.failed" / "response.queued"
 		if bytes.Equal(typ, failedTypeBytes) {
 			return respFrameFailed
+		}
+		if bytes.Equal(typ, queuedTypeBytes) {
+			return respFrameLifecycle
+		}
+	case len(metadataTypeBytes): // 17 = "response.metadata"
+		if bytes.Equal(typ, metadataTypeBytes) {
+			return respFrameLifecycle
 		}
 	case len(completedTypeBytes): // 18
 		if bytes.Equal(typ, completedTypeBytes) {
@@ -123,9 +204,22 @@ func respFrameKindOf(typ []byte) respFrameKind {
 		if bytes.Equal(typ, incompleteTypeBytes) {
 			return respFrameIncomplete
 		}
+	case len(inProgressTypeBytes): // 20 = "response.in_progress"
+		if bytes.Equal(typ, inProgressTypeBytes) {
+			return respFrameLifecycle
+		}
 	case len(outputItemDoneTypeBytes): // 25
 		if bytes.Equal(typ, outputItemDoneTypeBytes) {
 			return respFrameItemDone
+		}
+	case len(outputItemAddedTypeBytes): // 26 = output_item.added / output_text.delta
+		// 判别字节：'i' 才是 output_item.added；主流 delta 在此停手（一次字节比较）。
+		if typ[16] == 'i' && bytes.Equal(typ, outputItemAddedTypeBytes) {
+			return respFrameLifecycle
+		}
+	case len(contentPartAddedTypeBytes): // 27 = "response.content_part.added"
+		if bytes.Equal(typ, contentPartAddedTypeBytes) {
+			return respFrameLifecycle
 		}
 	}
 	return respFrameOther

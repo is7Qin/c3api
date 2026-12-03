@@ -49,12 +49,13 @@ var sdkImportAllowlist = map[string]string{}
 // 越界用法，个数不变、门禁照样绿。逐文件白名单 + 双向相等才真正锁住"哪些文件、
 // 为什么"（T3 评审第 6 条）。
 var sdkTestImportAllowlist = map[string]string{
-	"internal/proxy/codex_local_reject_test.go":       "集成面：必须注入 SDK 的 ErrInvalidRequestBody 才能驱动'拨号前拒绝'整条链路；判据单测在 sdkbridge/fatal_test.go",
-	"internal/proxy/caller_responses_ws_test.go":      "集成面：必须注入 SDK 的 ErrWSIdleTimeout 才能驱动读空闲超时的收尾分类；判据单测在 sdkbridge/fatal_test.go",
-	"internal/proxy/codex_responses_ws_test.go":       "集成面：必须构造 SDK 的账号停用/凭据撤销错误与伪装身份常量才能验证判死与握手头",
-	"internal/proxy/codex_session_identity_test.go":   "集成面：读握手头常量 HeaderTurnState 才能断言 turn-state 落点",
-	"internal/proxy/caller_images_regression_test.go": "集成面：必须构造 SDK 的 *HTTPError / RefreshOAuthError 才能验证生图错误翻译",
-	"internal/proxy/attempt_log_test.go":              "集成面：必须注入 SDK 的 RefreshOAuthError 才能驱动 IsFatal 分支（err_logs.attempt_ordinal 的写点）；判死判据本身的门禁在 sdkbridge 侧",
+	"internal/proxy/codex_local_reject_test.go":        "集成面：必须注入 SDK 的 ErrInvalidRequestBody 才能驱动'拨号前拒绝'整条链路；判据单测在 sdkbridge/fatal_test.go",
+	"internal/proxy/caller_responses_ws_test.go":       "集成面：必须注入 SDK 的 ErrWSIdleTimeout 才能驱动读空闲超时的收尾分类；判据单测在 sdkbridge/fatal_test.go",
+	"internal/proxy/codex_responses_ws_test.go":        "集成面：必须构造 SDK 的账号停用/凭据撤销错误与伪装身份常量才能验证判死与握手头",
+	"internal/proxy/codex_session_identity_test.go":    "集成面：读握手头常量 HeaderTurnState 才能断言 turn-state 落点",
+	"internal/proxy/caller_images_regression_test.go":  "集成面：必须构造 SDK 的 *HTTPError / RefreshOAuthError 才能验证生图错误翻译",
+	"internal/proxy/attempt_log_test.go":               "集成面：必须注入 SDK 的 RefreshOAuthError 才能驱动 IsFatal 分支（err_logs.attempt_ordinal 的写点）；判死判据本身的门禁在 sdkbridge 侧",
+	"internal/proxy/stream_failure_truncation_test.go": "集成面：必须构造 SDK 的终态前关闭事实（*WSClosedBeforeTerminal{Code,Reason}）才能驱动「关闭码只进文案、reason 只进日志」的归因门禁；取码谓词本身的单测在 sdkbridge/fatal_test.go",
 	// 中立叶子包自己的**对照测试**必须看见 SDK 那份实现：TestDeriveAccountIDMatchesSDK
 	// 把 codexproto.DeriveAccountID 与 codexsdk.AccountIDFromToken 逐用例对照——这就是
 	// 「两份 JWT 解析实现必须一致」的机械约束。搬不走：它要证的就是两者等价。

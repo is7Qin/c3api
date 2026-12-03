@@ -37,6 +37,25 @@ var (
 	// 非法/歧义 JSON + 非规范上游才可达，登记为**已知有界分歧**而非假装等价。
 	frameDuplicateTypeDeltaFirst     = []byte(`{"foo":1,"type":"response.output_text.delta","type":"response.completed"}`)
 	frameDuplicateTypeCompletedFirst = []byte(`{"foo":1,"type":"response.completed","type":"response.output_text.delta"}`)
+	// 结构帧（Lifecycle，spec ws-close-truth §3 D1）：只报告进度、不携带内容。
+	// 五个长度桶各自的代表——queued(15) 与 failed 共桶、metadata(17)、
+	// in_progress(20)、output_item.added(26，与主流 delta 共桶)、content_part.added(27)。
+	frameInProgressData       = []byte(`{"type":"response.in_progress","response":{"id":"rsp_1","status":"in_progress"}}`)
+	frameQueuedData           = []byte(`{"type":"response.queued","response":{"id":"rsp_1","status":"queued"}}`)
+	frameMetadataData         = []byte(`{"type":"response.metadata","response":{"id":"rsp_1"}}`)
+	frameOutputItemAddedData  = []byte(`{"type":"response.output_item.added","output_index":0,"item":{"id":"i1","type":"message","status":"in_progress"}}`)
+	frameContentPartAddedData = []byte(`{"type":"response.content_part.added","item_id":"i1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}`)
+	// 26 桶但**非** added：content_part.done 与 output_text.done 携带最终文本 ⇒ Other
+	// ⇒ 算内容（U3 的例外登记，必须逐项钉住）。
+	frameContentPartDoneData = []byte(`{"type":"response.content_part.done","item_id":"i1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"hi"}}`)
+	// 其余内容帧（Content 为真）：思考增量、函数参数增量、未知事件名。
+	frameReasoningDeltaData = []byte(`{"type":"response.reasoning_text.delta","item_id":"i1","output_index":0,"delta":"think"}`)
+	frameFuncArgsDeltaData  = []byte(`{"type":"response.function_call_arguments.delta","item_id":"i1","output_index":0,"delta":"{\"a\":"}`)
+	frameUnknownTypeData    = []byte(`{"type":"response.future.unknown_event","x":1}`)
+	frameTypeLaterDeltaData = []byte(`{"item_id":"msg_1","type":"response.output_text.delta","delta":"hi"}`)
+	// A12a 半截帧逐字 fixture：截断点分别在 type 值之后 / type 值之内。
+	frameHalfAfterTypeData = []byte(`{"type":"response.output_text.delta","delta":"hel`)
+	frameHalfInTypeData    = []byte(`{"type":"response.output_text.del`)
 )
 
 // frameCompletedDivergence 登记「已知有界分歧」语料两侧的**确定值**：重复 type 键 +
@@ -88,12 +107,18 @@ func baseItemDone(data []byte) bool {
 	return bytes.Equal(data[start+1:end-1], outputItemDoneTypeBytes)
 }
 
-// baseKindOf 是 BASE 的 type 分类口径（scanKeyValue 精确定位，不设空行门）——
-// 分类器快路必须与它逐项等价。
+// baseKindOf 是**改后语义**（spec ws-close-truth §3 D1）的独立 type 分类口径
+// （scanKeyValue 精确定位，不设空行门）——分类器快路/长度桶必须与它逐项等价。
+//
+// 独立性红线（spec §D1c）：这里只用 scanKeyValue + bytes.Equal，**禁止**改成调用
+// classifyResponsesData / respFrameKindOf；否则「等价性断言」与「快路正确性」同时
+// 退化成同义反复。映射必须与 §D1 的 15/17/20/26/27 桶逐项一致：
+//   - in_progress / queued / metadata / output_item.added / content_part.added → Lifecycle；
+//   - 无 type / 非字符串 type / 无闭引号 / 非 JSON（含 [DONE]）→ Unparsed。
 func baseKindOf(data []byte) respFrameKind {
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
 	if !ok || start >= len(data) || data[start] != '"' {
-		return respFrameOther
+		return respFrameUnparsed
 	}
 	switch typ := data[start+1 : end-1]; {
 	case bytes.Equal(typ, createdTypeBytes):
@@ -106,8 +131,21 @@ func baseKindOf(data []byte) respFrameKind {
 		return respFrameFailed
 	case bytes.Equal(typ, incompleteTypeBytes):
 		return respFrameIncomplete
+	case bytes.Equal(typ, queuedTypeBytes),
+		bytes.Equal(typ, metadataTypeBytes),
+		bytes.Equal(typ, inProgressTypeBytes),
+		bytes.Equal(typ, outputItemAddedTypeBytes),
+		bytes.Equal(typ, contentPartAddedTypeBytes):
+		return respFrameLifecycle
 	}
 	return respFrameOther
+}
+
+// baseContent 是 Content 判据的独立口径：**源** kind（空行门之前）为 Other 或
+// ItemDone ⇒ 已交付内容。未知字符串 type 落 Other ⇒ 算内容（fail-safe 方向）。
+func baseContent(data []byte) bool {
+	k := baseKindOf(data)
+	return k == respFrameOther || k == respFrameItemDone
 }
 
 // --- B3 等价性：分类器 ⇔ BASE 谓词（逐项） ---
@@ -180,6 +218,26 @@ func TestClassifyResponsesFrameEquivalence(t *testing.T) {
 		{name: "type 非字符串", ev: dataOnlyFrame([]byte(`{"type":123}`))},
 		{name: "type null", ev: dataOnlyFrame([]byte(`{"type":null}`))},
 		{name: "type 非首键无非字符串", ev: dataOnlyFrame([]byte(`{"id":"r","type":7}`))},
+		// 结构帧（Lifecycle）与内容帧的完整语料（spec ws-close-truth §3 D1 / §D1c）：
+		// 两种帧都**不**携带内容，但长度桶不同（15 与 failed 共桶、26 与主流 delta
+		// 共桶）——它们必须逐一走这条逐项等价断言，否则桶冲突不会被覆盖。
+		{name: "lifecycle in_progress", ev: dataOnlyFrame(frameInProgressData)},
+		{name: "lifecycle queued（15 桶与 failed 共桶）", ev: dataOnlyFrame(frameQueuedData)},
+		{name: "lifecycle metadata", ev: dataOnlyFrame(frameMetadataData)},
+		{name: "lifecycle output_item.added（26 桶判别字节）", ev: dataOnlyFrame(frameOutputItemAddedData)},
+		{name: "lifecycle content_part.added", ev: dataOnlyFrame(frameContentPartAddedData)},
+		{name: "内容帧 content_part.done（26 桶落 Other）", ev: dataOnlyFrame(frameContentPartDoneData)},
+		{name: "内容帧 reasoning_text.delta", ev: dataOnlyFrame(frameReasoningDeltaData)},
+		{name: "内容帧 function_call_arguments.delta", ev: dataOnlyFrame(frameFuncArgsDeltaData)},
+		{name: "内容帧 未知字符串 type", ev: dataOnlyFrame(frameUnknownTypeData)},
+		{name: "内容帧 delta（type 非首键，回退分支）", ev: dataOnlyFrame(frameTypeLaterDeltaData)},
+		{name: "lifecycle 具名 in_progress", ev: namedFrame("response.in_progress", frameInProgressData)},
+		{name: "截断 lifecycle（末帧无空行）", ev: truncatedFrame("response.in_progress", frameInProgressData)},
+		// A12a 半截帧逐字 fixture：截断点在 type 值**之后** ⇒ 内容；在 type 值
+		// **之内** ⇒ Unparsed ⇒ 不算内容。
+		{name: "半截帧（type 值之后）", ev: truncatedFrame("response.output_text.delta", frameHalfAfterTypeData)},
+		{name: "半截帧（type 值之内）", ev: truncatedFrame("", frameHalfInTypeData)},
+		{name: "半截帧 data-only（type 值之内）", ev: dataOnlyFrame(frameHalfInTypeData)},
 	}
 
 	for _, tc := range cases {
@@ -203,6 +261,11 @@ func TestClassifyResponsesFrameEquivalence(t *testing.T) {
 				wantKind = respFrameOther
 			}
 			require.Equal(t, wantKind, info.Kind, "Kind 必须与 BASE type 分类（含空行门）等价")
+
+			// Content = 源 kind 的交付判据，**门前**派生（spec ws-close-truth §3 D1）：
+			// 与空行门无关，所以截断的内容帧仍算内容、截断的结构帧仍不算。
+			require.Equal(t, baseContent(tc.ev.Data), info.Content,
+				"Content 必须由门前源 kind 派生（空行门不参与）")
 
 			// Terminal = BASE isResponsesTerminal（event 名优先/data.type 回退 + 空行门）。
 			require.Equal(t, isResponsesTerminal(tc.ev), info.Terminal,
@@ -230,8 +293,53 @@ func TestClassifyResponsesFrameEquivalence(t *testing.T) {
 	}
 }
 
-// --- B3 零分配：分类器每条分支 ---
+// TestResponsesFrameContentTruthTable A12/A12a 的 Content 判据表（逐项确定值）：
+// **为真** = 携带真实内容（含「未知字符串 type」这一 fail-safe 方向）；**为假** =
+// 结构帧（只报进度）、终态帧、以及没解析出字符串 type 的载荷。
+func TestResponsesFrameContentTruthTable(t *testing.T) {
+	cases := []struct {
+		name string
+		ev   sserelay.Event
+		want bool
+	}{
+		// 为真。
+		{"output_text.delta（快路）", namedFrame("response.output_text.delta", frameDeltaData), true},
+		{"output_text.delta（type 非首键，回退）", dataOnlyFrame(frameTypeLaterDeltaData), true},
+		{"reasoning_text.delta", dataOnlyFrame(frameReasoningDeltaData), true},
+		{"function_call_arguments.delta", dataOnlyFrame(frameFuncArgsDeltaData), true},
+		{"output_item.done", dataOnlyFrame(frameDoneData), true},
+		{"content_part.done（26 桶落 Other）", dataOnlyFrame(frameContentPartDoneData), true},
+		{"未知字符串 type（fail-safe：算内容）", dataOnlyFrame(frameUnknownTypeData), true},
+		{"半截帧但 type 值已完整", truncatedFrame("response.output_text.delta", frameHalfAfterTypeData), true},
+		// 为假：结构帧。
+		{"created", namedFrame("response.created", frameCreatedData), false},
+		{"in_progress", dataOnlyFrame(frameInProgressData), false},
+		{"queued", dataOnlyFrame(frameQueuedData), false},
+		{"metadata", dataOnlyFrame(frameMetadataData), false},
+		{"output_item.added", dataOnlyFrame(frameOutputItemAddedData), false},
+		{"content_part.added", dataOnlyFrame(frameContentPartAddedData), false},
+		// 为假：终态帧（它们本身不携带内容）。
+		{"completed", dataOnlyFrame(frameCompletedData), false},
+		{"failed", dataOnlyFrame(frameFailedData), false},
+		{"incomplete", dataOnlyFrame(frameIncompleteData), false},
+		// 为假：没解析出字符串 type。
+		{"[DONE]", dataOnlyFrame([]byte("[DONE]")), false},
+		{"空对象", dataOnlyFrame([]byte("{}")), false},
+		{"非 JSON", dataOnlyFrame([]byte("not-json")), false},
+		{"type 非字符串", dataOnlyFrame([]byte(`{"type":123}`)), false},
+		{"半截帧（截断点在 type 值之内）", truncatedFrame("", frameHalfInTypeData), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := classifyResponsesFrame(tc.ev)
+			require.Equal(t, tc.want, info.Content, "Content 判据（门前源 kind）")
+			// 独立口径同向：谁都不许把 Content 写成 Kind 的门后投影。
+			require.Equal(t, baseContent(tc.ev.Data), info.Content, "与独立 oracle 一致")
+		})
+	}
+}
 
+// --- B3 零分配：分类器每条分支 ---
 // TestClassifyResponsesFrameZeroAlloc 快路（具名/data-only）/ 回退（type 非首键）/
 // 空行门早退 / event 名终态四分支（+ WS 裸 data 版回退）都必须 AllocsPerRun==0。
 func TestClassifyResponsesFrameZeroAlloc(t *testing.T) {
@@ -247,6 +355,14 @@ func TestClassifyResponsesFrameZeroAlloc(t *testing.T) {
 		{"空行门早退（截断 completed）", truncatedFrame("response.completed", frameCompletedData)},
 		{"event 名终态（data 非终态）", namedFrame("response.failed", frameDeltaData)},
 		{"非法载荷", dataOnlyFrame([]byte("not-json"))},
+		// spec ws-close-truth §3 D1b：新增的 Lifecycle / Unparsed 分支与 26 桶判别
+		// 字节都必须零分配（26 桶里主流 delta 走判别字节早退，不付 memequal）。
+		{"lifecycle in_progress", dataOnlyFrame(frameInProgressData)},
+		{"lifecycle queued", dataOnlyFrame(frameQueuedData)},
+		{"lifecycle output_item.added（26 桶命中）", dataOnlyFrame(frameOutputItemAddedData)},
+		{"26 桶主流 delta（判别字节早退）", dataOnlyFrame(frameDeltaData)},
+		{"unparsed 半截帧", dataOnlyFrame(frameHalfInTypeData)},
+		{"lifecycle 截断末帧（门按需执行）", truncatedFrame("response.in_progress", frameInProgressData)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
