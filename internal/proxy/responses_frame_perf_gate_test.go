@@ -170,9 +170,22 @@ func benchClassifyBaseMirror(b *testing.B) {
 	}
 }
 
+// benchNsPerOp 亚纳秒口径的 ns/op：`BenchmarkResult.NsPerOp()` 是
+// `int64(T.Nanoseconds())/int64(N)` 的**整数**除法（向下截断），于是 opt=8.6 与
+// 9.4 都印成 8，判据在整数台阶上只能看见「涨到 ≥10」的变化——以 8.6 ns 为基准，
+// 有效检出下限约 **+16%**（1 ns 量化台阶），9.0–9.99 整段是盲区。本门改用
+// 浮点口径判定（`T`/`N` 都是导出字段），把该盲区收成 0.01 ns 级。
+func benchNsPerOp(r testing.BenchmarkResult) float64 {
+	if r.N == 0 {
+		return 0
+	}
+	return float64(r.T.Nanoseconds()) / float64(r.N)
+}
+
 // TestClassifyResponsesFrameNotSlowerThanReference A13：交错采样 perfRounds 轮
 // （每轮 opt/ref/base 三个基准相邻取样），比较 bestOf(min)，断
-// 「优化 ≤ min(独立参考实现, BASE 镜像)」。
+// 「优化 ≤ min(独立参考实现, BASE 镜像)」。ns/op 用**亚纳秒**浮点口径
+// （见 benchNsPerOp）：整数口径的有效检出下限约 +16%，本门在亚纳秒口径下判定。
 func TestClassifyResponsesFrameNotSlowerThanReference(t *testing.T) {
 	// 镜像自检（一次，不进计时）：基准语料上必须给出 BASE 的确定结论——否则镜像
 	// 被改坏后会悄悄测另一套语义，门禁照样绿。
@@ -181,11 +194,11 @@ func TestClassifyResponsesFrameNotSlowerThanReference(t *testing.T) {
 	require.False(t, self.Completed, "BASE 镜像：delta 帧非 completed")
 	require.False(t, self.Terminal, "BASE 镜像：delta 帧非终态")
 
-	var optBest, refBest, baseBest int64
+	var optBest, refBest, baseBest float64
 	for i := 0; i < perfRounds; i++ {
-		opt := testing.Benchmark(benchClassifyOptimized).NsPerOp()
-		ref := testing.Benchmark(benchClassifyReference).NsPerOp()
-		base := testing.Benchmark(benchClassifyBaseMirror).NsPerOp()
+		opt := benchNsPerOp(testing.Benchmark(benchClassifyOptimized))
+		ref := benchNsPerOp(testing.Benchmark(benchClassifyReference))
+		base := benchNsPerOp(testing.Benchmark(benchClassifyBaseMirror))
 		if optBest == 0 || opt < optBest {
 			optBest = opt
 		}
@@ -195,9 +208,9 @@ func TestClassifyResponsesFrameNotSlowerThanReference(t *testing.T) {
 		if baseBest == 0 || base < baseBest {
 			baseBest = base
 		}
-		t.Logf("round %d: optimized=%d reference=%d baseMirror=%d ns/op", i+1, opt, ref, base)
+		t.Logf("round %d: optimized=%.2f reference=%.2f baseMirror=%.2f ns/op", i+1, opt, ref, base)
 	}
-	t.Logf("best: optimized=%d reference=%d baseMirror=%d ns/op（同 run 相对判据，绝对值依 harness）",
+	t.Logf("best: optimized=%.2f reference=%.2f baseMirror=%.2f ns/op（同 run 相对判据，绝对值依 harness）",
 		optBest, refBest, baseBest)
 
 	if racetest.Enabled {
@@ -210,6 +223,6 @@ func TestClassifyResponsesFrameNotSlowerThanReference(t *testing.T) {
 	// 拿它当唯一基线等于把判据放宽到 3.7×BASE（A-M1）。两基线取更快者，任一条
 	// 变快都不放宽门禁。
 	require.LessOrEqual(t, optBest, min(refBest, baseBest),
-		"优化实现（%d ns/op）不得慢于基线中更快者（reference=%d, baseMirror=%d ns/op）",
+		"优化实现（%.2f ns/op）不得慢于基线中更快者（reference=%.2f, baseMirror=%.2f ns/op）",
 		optBest, refBest, baseBest)
 }
