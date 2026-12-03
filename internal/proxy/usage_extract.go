@@ -44,54 +44,6 @@ type anthropicCacheState struct {
 	cc, fiveMin, oneHour int64 // cc = 所见扁平 total 的**最大值**（累计语义）
 }
 
-// scanFieldInt64OK 同 scanFieldInt64，但能区分「键缺失/不可解析」与「值 0」。
-// 接受域与 scanFieldInt64 完全一致（裸十进制整数或引号十进制串；null/浮点/
-// 超 int64/非数字 → false）——scanFieldInt64 是 v, _ := 本函数 的唯一包装，
-// 不存在第二份解析。
-//
-// 与 scanFieldInt64Present 的严格判据差异（M-7，勿混用）：
-//   - Present 只接受**完整 JSON 整数 token**（不接受引号字符串），是
-//     server_tool_use 的 presence 判据（语义已冻结，不复用/不合并）；
-//   - 本函数与 scanIntValue 同接受域（额外接受引号十进制串），因为 Anthropic
-//     计数字段实际出现过字符串数字形态；新代码不得误用 Present 读 Anthropic
-//     计数字段（会丢字符串数字形态）。
-func scanFieldInt64OK(raw []byte, key []byte) (int64, bool) {
-	s, e, ok := scanKeyValue(raw, key)
-	if !ok {
-		return 0, false
-	}
-	return scanIntValueOK(raw[s:e])
-}
-
-// applyAnthropicCacheState 把一帧 usage 对象合并进 s（R1.1 状态机，零分配）：
-//  1. 扁平 cache_creation_input_tokens 可解析且 v > s.cc → s.cc = v。取「所见
-//     最大值」：message_delta 的扁平计数是累计值，递减/归零只能是畸形上游；
-//     last-wins 会让 delta 的 0 把 start 已确认的量清零（PR #32073 同型入口）。
-//  2. cache_creation 为对象时分别 scan 两明细键：ephemeral_5m_input_tokens →
-//     fiveMin；ephemeral_1h_input_tokens → oneHour；各键 presence 覆盖（真实
-//     delta 无此对象）。**1h 的唯一写入点就是这里**。
-//
-// usage 是**已定位的 usage 值区间**（调用点先经 anthropicUsageInterval）。
-func applyAnthropicCacheState(s *anthropicCacheState, usage []byte) {
-	if v, ok := scanFieldInt64OK(usage, cacheCreationInputTokensKeyBytes); ok && v > s.cc {
-		s.cc = v
-	}
-	start, end, ok := scanKeyValue(usage, cacheCreationKeyBytes)
-	if !ok {
-		return
-	}
-	detail := usage[start:end]
-	if len(detail) == 0 || detail[0] != '{' {
-		return // null / 非对象：明细缺失，保留旧值
-	}
-	if v, ok := scanFieldInt64OK(detail, ephemeral5mInputTokensKeyBytes); ok {
-		s.fiveMin = v
-	}
-	if v, ok := scanFieldInt64OK(detail, ephemeral1hInputTokensKeyBytes); ok {
-		s.oneHour = v
-	}
-}
-
 // finalize 出口归一（唯一实现；只在车道出口调用一次，R1.2）。
 //
 // cc = max(所见扁平 total 最大值, 非负明细和)：与 LiteLLM「unattributed =
@@ -129,40 +81,292 @@ func (s *anthropicCacheState) finalize() (cc, cc1h int64) {
 	return cc, cc1h
 }
 
-// anthropicStartUsage 流式 message_start 帧的 message.usage → 元组 + ok（input/
-// cacheRead/cacheCreation 单帧值；ot/tt 无对应字段恒 0——调用点下游 tt = it + ot
-// 自算），并把这帧 usage 合并进跨帧 cache 状态。Anthropic 流式用量在
-// message_start 的 message.usage 里（前缀 message.usage.*，非顶层）。
-// **不在帧内调用 finalize**（R1.2：归一只能在车道出口做一次）。
-// 显式 null / 缺失 → ok=false（cache 不变）。
-func anthropicStartUsage(data []byte, cache *anthropicCacheState) (usageTuple, bool) {
-	start, end, ok := scanKeyValue(data, messageKeyBytes)
-	if !ok {
-		return usageTuple{}, false
-	}
-	raw, ok := usageInterval(data[start:end], usageKeyBytes)
-	if !ok {
-		return usageTuple{}, false
-	}
-	if cache != nil {
-		applyAnthropicCacheState(cache, raw)
-	}
-	return usageTuple{
-		it: scanFieldInt64(raw, inputTokensKeyBytes),
-		cr: scanFieldInt64(raw, cacheReadInputTokensKeyBytes),
-		cc: scanFieldInt64(raw, cacheCreationInputTokensKeyBytes),
-	}, true
+// anthropicUsageFrame 一帧 Anthropic usage 对象的一次扫描结果（spec
+// 2026-12-03-cache-ttl-perf R1/R2）。零分配、帧内切片不外带。
+//
+// 两组位语义**分离**：扫描器内部的 seen 掩码只决定「这个键还要不要看」
+// （首现即置位、无论解析成败）；这里的 *Set 位是**解析成功**位，只服务跨帧
+// presence（merge 时覆盖旧值）。
+type anthropicUsageFrame struct {
+	it, ot, cr, cc         int64
+	fiveMin, oneHour       int64
+	web, fetch             int64
+	ccSet                  bool
+	fiveMinSet, oneHourSet bool
+	webSet, fetchSet       bool
 }
 
-// anthropicDeltaOutput 流式 message_delta 帧的 usage.output_tokens
-// （message_delta.usage 不含 input/cache 字段）。单字段统一走字节扫描族
-// （与其余提取同构，消除 gjson 依赖）；缺失/显式 null → 0。
-func anthropicDeltaOutput(data []byte) int64 {
-	raw, ok := usageInterval(data, usageKeyBytes)
-	if !ok {
-		return 0
+// scanAnthropicUsageFrame Anthropic 专用单遍扫描（spec R1；替代旧的 9 个多遍
+// helper——每帧只定位 usage 一次 + usage 对象只走一遍）。
+//
+// 定位：inMessage=true → message.usage（message_start）；false → 顶层 usage
+// （message_delta / 非流式体）。显式 null / 缺失 → ok=false；usage 值区间
+// **未闭合**（帧截断）→ ok=false 且全 0。
+//
+// 容错契约（§4.2）：usage 值闭合之后，内部坏键/缺逗号/截断**保守退出**——
+// 已解析字段保留（少收方向，不承诺旧 scanKeyValue 对缺逗号的宽容）。
+// usage 值为 `[` → ok=true 零字段；其它字面量（null 等）→ ok=false。
+//
+// 键派发用 len(key) + bytes.Equal（无 map/闭包）；数组/顶层非对象不遍历；
+// 嵌套同名键不参与顶层；\uXXXX 键按原始字节比较（不 unescape）。
+func scanAnthropicUsageFrame(data []byte, inMessage bool) (anthropicUsageFrame, bool) {
+	var f anthropicUsageFrame
+	var usage []byte
+	if inMessage {
+		start, end, ok := scanKeyValue(data, messageKeyBytes)
+		if !ok {
+			return f, false
+		}
+		raw, ok := usageInterval(data[start:end], usageKeyBytes)
+		if !ok {
+			return f, false
+		}
+		usage = raw
+	} else {
+		raw, ok := usageInterval(data, usageKeyBytes)
+		if !ok {
+			return f, false
+		}
+		usage = raw
 	}
-	return scanFieldInt64(raw, outputTokensKeyBytes)
+	if len(usage) == 0 {
+		return anthropicUsageFrame{}, false
+	}
+	if usage[0] == '[' {
+		return anthropicUsageFrame{}, true
+	}
+	if usage[0] != '{' {
+		return anthropicUsageFrame{}, false
+	}
+
+	// 顶层 6 键的 seen 位（含两容器）。键首次出现即置位，后续同键整对忽略。
+	const (
+		seenInput       uint16 = 1 << iota // input_tokens
+		seenOutput                         // output_tokens
+		seenCacheRead                      // cache_read_input_tokens
+		seenCacheCreate                    // cache_creation_input_tokens（扁平 total）
+		seenCreationBox                    // cache_creation（TTL 明细容器）
+		seenToolBox                        // server_tool_use（宿主工具容器）
+	)
+	var seen uint16
+	i := skipSpace(usage, 1)
+	for {
+		i = skipSpace(usage, i)
+		if i >= len(usage) {
+			return f, true // 截断：已解析字段保留（少收）
+		}
+		if usage[i] == '}' {
+			return f, true // 对象结束
+		}
+		if usage[i] != '"' {
+			return f, true // 畸形：保守退出（少收）
+		}
+		key, next := parseJSONString(usage, i)
+		if next < 0 {
+			return f, true
+		}
+		i = skipSpace(usage, next)
+		if i >= len(usage) || usage[i] != ':' {
+			return f, true
+		}
+		i = skipSpace(usage, i+1)
+		if i >= len(usage) {
+			return f, true
+		}
+		vEnd := skipValue(usage, i)
+		if vEnd < 0 {
+			return f, true
+		}
+		val := usage[i:vEnd]
+		// 派发：按 len 预筛后精确比较（同长键在本对象内互斥）。
+		switch len(key) {
+		case 12: // input_tokens
+			if seen&seenInput == 0 && bytes.Equal(key, inputTokensKeyBytes) {
+				seen |= seenInput
+				f.it, _ = scanIntValueOK(val)
+			}
+		case 13: // output_tokens
+			if seen&seenOutput == 0 && bytes.Equal(key, outputTokensKeyBytes) {
+				seen |= seenOutput
+				f.ot, _ = scanIntValueOK(val)
+			}
+		case 23: // cache_read_input_tokens
+			if seen&seenCacheRead == 0 && bytes.Equal(key, cacheReadInputTokensKeyBytes) {
+				seen |= seenCacheRead
+				f.cr, _ = scanIntValueOK(val)
+			}
+		case 27: // cache_creation_input_tokens（扁平 total）
+			if seen&seenCacheCreate == 0 && bytes.Equal(key, cacheCreationInputTokensKeyBytes) {
+				seen |= seenCacheCreate
+				f.cc, f.ccSet = scanIntValueOK(val)
+			}
+		case 14: // cache_creation（TTL 明细容器）
+			if seen&seenCreationBox == 0 && bytes.Equal(key, cacheCreationKeyBytes) {
+				seen |= seenCreationBox
+				if len(val) > 0 && val[0] == '{' {
+					f.scanCreationDetail(val)
+				}
+			}
+		case 15: // server_tool_use（宿主工具容器）
+			if seen&seenToolBox == 0 && bytes.Equal(key, serverToolUseKeyBytes) {
+				seen |= seenToolBox
+				if len(val) > 0 && val[0] == '{' {
+					f.scanToolUseDetail(val)
+				}
+			}
+		}
+		i = skipSpace(usage, vEnd)
+		if i >= len(usage) {
+			return f, true
+		}
+		if usage[i] == ',' {
+			i++ // 消费分隔符（v5 修正：不消费会被下一轮误判为畸形）
+			continue
+		}
+		if usage[i] == '}' {
+			return f, true
+		}
+		return f, true // 缺逗号/其它：保守退出（少收）
+	}
+}
+
+// scanCreationDetail cache_creation 对象内的两明细键（首现 + 同域
+// scanIntValueOK：引号十进制串也接受）。容器首现非对象时调用方不下钻。
+func (f *anthropicUsageFrame) scanCreationDetail(v []byte) {
+	const (
+		seen5m uint8 = 1 << iota
+		seen1h
+	)
+	var seen uint8
+	i := skipSpace(v, 1)
+	for {
+		i = skipSpace(v, i)
+		if i >= len(v) || v[i] != '"' {
+			return // 结束/截断/畸形：已解析字段保留
+		}
+		key, next := parseJSONString(v, i)
+		if next < 0 {
+			return
+		}
+		i = skipSpace(v, next)
+		if i >= len(v) || v[i] != ':' {
+			return
+		}
+		i = skipSpace(v, i+1)
+		if i >= len(v) {
+			return
+		}
+		vEnd := skipValue(v, i)
+		if vEnd < 0 {
+			return
+		}
+		val := v[i:vEnd]
+		switch len(key) {
+		case 25: // ephemeral_{5m,1h}_input_tokens（同长互斥）
+			if seen&seen5m == 0 && bytes.Equal(key, ephemeral5mInputTokensKeyBytes) {
+				seen |= seen5m
+				f.fiveMin, f.fiveMinSet = scanIntValueOK(val)
+			} else if seen&seen1h == 0 && bytes.Equal(key, ephemeral1hInputTokensKeyBytes) {
+				seen |= seen1h
+				f.oneHour, f.oneHourSet = scanIntValueOK(val)
+			}
+		}
+		i = skipSpace(v, vEnd)
+		if i >= len(v) {
+			return
+		}
+		if v[i] == ',' {
+			i++
+			continue
+		}
+		return // '}' / 缺逗号 / 其它：结束或保守退出
+	}
+}
+
+// scanToolUseDetail server_tool_use 对象内的两宿主工具键（严格域
+// parseStrictIntToken——与计数域不同源，M-7 勿混用）。
+func (f *anthropicUsageFrame) scanToolUseDetail(v []byte) {
+	const (
+		seenWeb uint8 = 1 << iota
+		seenFetch
+	)
+	var seen uint8
+	i := skipSpace(v, 1)
+	for {
+		i = skipSpace(v, i)
+		if i >= len(v) || v[i] != '"' {
+			return
+		}
+		key, next := parseJSONString(v, i)
+		if next < 0 {
+			return
+		}
+		i = skipSpace(v, next)
+		if i >= len(v) || v[i] != ':' {
+			return
+		}
+		i = skipSpace(v, i+1)
+		if i >= len(v) {
+			return
+		}
+		vEnd := skipValue(v, i)
+		if vEnd < 0 {
+			return
+		}
+		val := v[i:vEnd]
+		switch len(key) {
+		case 19: // web_search_requests
+			if seen&seenWeb == 0 && bytes.Equal(key, webSearchRequestsKeyBytes) {
+				seen |= seenWeb
+				f.web, f.webSet = parseStrictIntToken(val)
+			}
+		case 18: // web_fetch_requests
+			if seen&seenFetch == 0 && bytes.Equal(key, webFetchRequestsKeyBytes) {
+				seen |= seenFetch
+				f.fetch, f.fetchSet = parseStrictIntToken(val)
+			}
+		}
+		i = skipSpace(v, vEnd)
+		if i >= len(v) {
+			return
+		}
+		if v[i] == ',' {
+			i++
+			continue
+		}
+		return
+	}
+}
+
+// mergeCacheState 把一帧扫描结果合并进跨帧缓存状态（spec R2；零分配）：
+//  1. 扁平 total 只增不减（cc = max(所见最大值, 帧值)）——message_delta 的扁平
+//     计数是累计值，递减/归零只能是畸形上游；last-wins 会让 delta 的 0 把
+//     start 已确认的量清零（PR #32073 同型入口）。
+//  2. 明细 presence 覆盖（**负明细也覆盖**——旧行为冻结；负值由 finalize 的
+//     非负明细和吞掉）。
+//
+// **1h 的唯一写入点就是这里**；帧内不 finalize（R1.2）。
+func (f *anthropicUsageFrame) mergeCacheState(st *anthropicCacheState) {
+	if f.ccSet && f.cc > st.cc {
+		st.cc = f.cc
+	}
+	if f.fiveMinSet {
+		st.fiveMin = f.fiveMin
+	}
+	if f.oneHourSet {
+		st.oneHour = f.oneHour
+	}
+}
+
+// mergeToolUse 宿主工具两键的跨帧 presence 覆盖（R2.3）：显式 0 覆盖为 0，
+// 缺失/非严格整数 token 保留旧值。
+func (f *anthropicUsageFrame) mergeToolUse(dst *domain.ToolCallCounts) {
+	if f.webSet {
+		dst.WebSearch = f.web
+	}
+	if f.fetchSet {
+		dst.WebFetch = f.fetch
+	}
 }
 
 // responsesCompletedUsage 流式 response.completed 帧 → 元组 + ok（
@@ -261,7 +465,8 @@ func deductCacheTokens(it, cr, cc int64) int64 {
 // input_tokens_details.cached_tokens；cr/cc 在 crKey 对象内，cc 取
 // cache_write_tokens 两协议同构）。crKey 恒非 nil（调用方按协议注入其
 // cached_tokens 内嵌路径——评审认定 nil 分支死代码；Anthropic 不经本 helper，
-// 其 cr 由 anthropicStartUsage 直读 cache_read_input_tokens）。键名不匹配/缺失
+// 其 cr 由 Anthropic 帧扫描器（scanAnthropicUsageFrame）直读
+// cache_read_input_tokens）。键名不匹配/缺失
 // → 0（与 gjson 缺失 = 0 等价）。
 // 出口施加 deductCacheTokens 归一——it 为可计费输入（uncached = input − cr − cc，
 // spec 2026-08-25 + P0-2）；tt 保持
@@ -281,33 +486,31 @@ func usageFieldsFromInterval(raw []byte, itKey, otKey, crKey []byte) usageTuple 
 }
 
 // scanFieldInt64 定位键值区间并解析 int64（缺失/不可解析 → 0）。
-// 唯一解析路径就是 scanFieldInt64OK（同接受域，不维护两份）。
+// 唯一解析路径就是 scanKeyValue + scanIntValueOK（不维护第二份解析）。
 func scanFieldInt64(raw []byte, key []byte) int64 {
-	v, _ := scanFieldInt64OK(raw, key)
+	s, e, ok := scanKeyValue(raw, key)
+	if !ok {
+		return 0
+	}
+	v, _ := scanIntValueOK(raw[s:e])
 	return v
 }
 
-// scanIntValue 值区间 → int64（usage 计数字段专用；不可解析 → 0）。
-// 是 scanIntValueOK 的零值兜底包装（调用点不关心 presence 时用它）。
-func scanIntValue(raw []byte) int64 {
-	v, _ := scanIntValueOK(raw)
-	return v
-}
-
-// scanIntValueOK 值区间 → (int64, 可解析)。首字节 " 则 parseJSONString 剥引号
-// 再 ParseInt（gjson Int() 对字符串数字同解析——gjson.go String 分支 parseInt）；
-// 数字字面直解；null/浮点/指数/超 int64/bool/未闭合串 → (0,false)。
-// string([]byte) 转换走编译器免分配优化路径（实测 AllocsPerRun 0——spec）。
+// scanIntValueOK 值区间 → (int64, 可解析)，是 **Anthropic 计数字段**的接受域
+// （it/ot/cr/cc + cache_creation 两明细）：裸十进制整数或引号十进制串（引号串
+// 剥引号后 ParseInt），`+3` 也接受（ParseInt 前导符号）；null/浮点/指数/超
+// int64/bool/未闭合串 → (0,false)。`string([]byte)` 转换走编译器免分配优化
+// 路径（AllocsPerRun 0 由测试钉住）。
 //
-// 与 gjson 的病态差异（均为"保守 0/false"方向，注释标注——usage 字段恒整数
-// token 计数，实际影响趋零）：
-//   - float 字面（12.5）：gjson safeInt 截断取 12，本实现 ParseInt 报错 → 不可解析
-//   - 非纯十进制整数（小数点/指数 1e3/超 int64 回绕）：gjson parseInt 无溢出
-//     检查，本实现 ParseInt 报错 → 不可解析
-//   - 字符串数字含 \uXXXX 转义（"12"）：gjson 值 unescape 后解析，本实现
-//     parseJSONString 转义原样保留（同族惯例，对键从不 decodeUnicodeEscapes）
-//     → ParseInt 失败 → 不可解析
-//   - bool 字面：gjson true → 1 / false → 0，本实现非数字字面 → 不可解析
+// 与旧 gjson 非流式路径的病态差异（spec §4.6 全表；方向一律「保守 0/false」，
+// 即少收）：
+//   - float 字面（12.5）：旧 gjson safeInt 截断取 12，本实现 ParseInt 报错
+//   - 非纯十进制整数（1e3/超 int64 回绕）：旧 gjson parseInt 无溢出检查
+//   - 字符串数字含 \uXXXX 转义（"1\u0032"）：旧 gjson 值 unescape 后解析，本
+//     实现 parseJSONString 转义原样保留 → ParseInt 失败
+//   - bool 字面：旧 gjson true → 1 / false → 0，本实现非数字字面 → 不可解析
+//
+// 严格 token 域（server_tool_use 两键）**不是**本函数：见 parseStrictIntToken。
 func scanIntValueOK(raw []byte) (int64, bool) {
 	if len(raw) == 0 {
 		return 0, false
@@ -326,6 +529,47 @@ func scanIntValueOK(raw []byte) (int64, bool) {
 	n, err := strconv.ParseInt(string(raw), 10, 64)
 	if err != nil {
 		return 0, false
+	}
+	return n, true
+}
+
+// parseStrictIntToken 严格整数 token 解析（server_tool_use 两键的 presence 判据，
+// hosted-tool spec R2.3 冻结）：可选 '-' + ≥1 位十进制数字，数字后仅允许空白到
+// 区间末。`007`→7、`-0`→0、空白包围→值；`+3` 拒绝（首字节 '+' 不是 '-'/数字）；
+// `-1e3`/引号串/浮点/布尔/对象/数组/超 int64 → (0,false) 即按「缺失」保留旧值。
+//
+// **M-7「双解析域勿混用」唯一实现**：本函数与 scanIntValueOK 是两个不同接受域，
+// 不得合并/互相替代——
+//   - scanIntValueOK（Anthropic 计数字段 it/ot/cr/cc/明细）：额外接受引号十进制
+//     串与 `+3`，因为 Anthropic 计数字段实际出现过字符串数字形态；
+//   - 本函数（hosted 工具调用两键）：只认**完整 JSON 整数 token**。只验首字节
+//     数字不够：1e3/12.5/2x 会被宽松解析成 1/12/2 且 presence=true，把此前累计
+//     的 server_tool_use 计数**覆盖成错值**；超 int64 的整数 token 同样按缺失
+//     保留——绝不能用解析失败的 0 覆盖旧计数。
+func parseStrictIntToken(raw []byte) (int64, bool) {
+	i := 0
+	if i < len(raw) && raw[i] == '-' {
+		i++
+	}
+	digitsAt := i
+	for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+		i++
+	}
+	if i == digitsAt {
+		return 0, false // 无数字：空值 / 只有负号 / 非数字首字节
+	}
+	tokenEnd := i
+	// 数字后只允许空白到区间末（scanKeyValue 的正常区间不含尾随空白，这里
+	// 防御性兜底；任何其它字符——小数点/指数/字母/JSON 垃圾——都判非整数）。
+	for i < len(raw) {
+		if !isWS(raw[i]) {
+			return 0, false
+		}
+		i++
+	}
+	n, err := strconv.ParseInt(string(raw[:tokenEnd]), 10, 64)
+	if err != nil {
+		return 0, false // 超 int64 等不可表示形态：按缺失处理（保留旧值）
 	}
 	return n, true
 }
@@ -363,24 +607,29 @@ func responsesUsageFromResponse(data []byte) (it, ot, tt, cr, cc int64) {
 	return deductCacheTokens(it, cr, cc), ot, tt, cr, cc
 }
 
-// anthropicUsageFromResponse 非流式 Anthropic 响应用量：it/ot/tt/cr 保持既有
-// gjson 读法（逐字保留，含其病态截断；R1.4 明确不迁移），cc/cc1h 走**与流式
-// 同一套扫描状态机**（anthropicUsageInterval + applyAnthropicCacheState +
-// finalize），保证两车道接受域一致：null/浮点/1e3/数组/超 int64 等一律按缺失
-// 处理，不受 gjson `.Exists()`/`.Int()` 的 presence/截断语义影响。
-// 零分配只承诺流式 scanner；非流式仍用 gjson（it/cr 路径允许分配）。
-func anthropicUsageFromResponse(data []byte) (it, ot, tt, cr, cc, cc1h int64) {
-	u := gjson.GetBytes(data, "usage")
-	if u.Type != gjson.JSON {
-		return 0, 0, 0, 0, 0, 0
+// anthropicUsageFromResponse 非流式 Anthropic 响应用量 → usageTuple（**与流式
+// 同源**：同一个 scanAnthropicUsageFrame 单遍扫描 + merge + finalize，spec
+// 2026-12-03-cache-ttl-perf R3/R4——非流式 gjson 路径已删除）。
+//
+// 接受域差异（vs 旧非流式 gjson，spec §4.6 全表）是**已裁决**的两向容差：
+// 数值类一律「少收」（浮点/1e3/bool/饱和溢出/转义串 → 0），body 级非法前缀
+// 「多收」（扫描器不要求整包 JSON 合法）、BOM 前缀「少收」（顶层非 `{` 即
+// 无 usage）。缺逗号按 §4.2 保守退出（首键后少收）；usage 值未闭合 → 全 0。
+// 不引入 body 级 json.Valid。
+// 本实现 supersede 功能 spec 2026-12-01-cache-ttl-billing 的 R1.4/Q3（旧裁决
+// 「非流式 it/ot/tt/cr 保持 gjson、零分配只承诺流式」已废：两车道同源、非流式
+// 也零分配，spec 2026-12-03-cache-ttl-perf R4 记录）。
+func anthropicUsageFromResponse(data []byte) usageTuple {
+	f, ok := scanAnthropicUsageFrame(data, false)
+	if !ok {
+		return usageTuple{}
 	}
-	it, ot = u.Get("input_tokens").Int(), u.Get("output_tokens").Int()
 	var st anthropicCacheState
-	if raw, ok := anthropicUsageInterval(data, false); ok {
-		applyAnthropicCacheState(&st, raw)
-	}
-	cc, cc1h = st.finalize()
-	return it, ot, it + ot, u.Get("cache_read_input_tokens").Int(), cc, cc1h
+	f.mergeCacheState(&st)
+	cc, cc1h := st.finalize()
+	u := usageTuple{it: f.it, ot: f.ot, tt: f.it + f.ot, cr: f.cr, cc: cc, cc1h: cc1h}
+	f.mergeToolUse(&u.tools)
+	return u
 }
 
 // --- resp/resp-ws 响应侧宿主工具 + image 检测（spec 2026-11-29
@@ -424,13 +673,6 @@ type outputCounts struct{ Web, File, Img int64 }
 // web_fetch 仅 Anthropic 面有信号，这里恒 0）。
 func (c outputCounts) toolCounts() domain.ToolCallCounts {
 	return domain.ToolCallCounts{WebSearch: c.Web, FileSearch: c.File}
-}
-
-// serverToolUse Anthropic usage.server_tool_use 两键的解析结果。ok 是
-// **presence** 语义：键存在（含显式 0）才覆盖旧值，缺失/非数字 → 保留（R2.3）。
-type serverToolUse struct {
-	web, fetch     int64
-	webOK, fetchOK bool
 }
 
 // scanOutputItems 迭代 output 数组元素（range-over-func 标准迭代器形态）。
@@ -696,104 +938,6 @@ func respItemDoneCounts(data []byte, imgOn bool) outputCounts {
 		return outputCounts{}
 	}
 	return countOutputElement(data[s:e], imgOn)
-}
-
-// anthropicUsageInterval 定位 Anthropic usage 对象值区间（四调用点复用）：
-// inMessage=true → 前缀 message.usage（message_start）；false → 顶层 usage
-// （message_delta / 非流式体）。显式 null / 缺失 → ok=false。
-func anthropicUsageInterval(data []byte, inMessage bool) ([]byte, bool) {
-	if inMessage {
-		start, end, ok := scanKeyValue(data, messageKeyBytes)
-		if !ok {
-			return nil, false
-		}
-		return usageInterval(data[start:end], usageKeyBytes)
-	}
-	return usageInterval(data, usageKeyBytes)
-}
-
-// anthropicServerToolUse 读 usage.server_tool_use 的两键（R2.3）：入参是**已定位
-// 的 usage 值区间**（调用点先经 anthropicUsageInterval）。两键各自 presence——
-// 显式 0 覆盖为 0，缺失/非数值保留旧值。累计语义与 anthropicDeltaOutput 同款
-// （递减按最后值）。
-func anthropicServerToolUse(usage []byte) serverToolUse {
-	var r serverToolUse
-	if len(usage) == 0 {
-		return r
-	}
-	s, e, ok := scanKeyValue(usage, serverToolUseKeyBytes)
-	if !ok {
-		return r
-	}
-	sub := usage[s:e]
-	if len(sub) == 0 || sub[0] != '{' {
-		return r // null / 非对象：两键均无 presence
-	}
-	if v, ok := scanFieldInt64Present(sub, webSearchRequestsKeyBytes); ok {
-		r.web, r.webOK = v, true
-	}
-	if v, ok := scanFieldInt64Present(sub, webFetchRequestsKeyBytes); ok {
-		r.fetch, r.fetchOK = v, true
-	}
-	return r
-}
-
-// scanFieldInt64Present 同 scanFieldInt64，但区分「缺失」与「显式 0」
-// （presence 覆盖语义的判据；usage 计数字段专用）。
-//
-// presence 判据（quality M-2 + Minor-3）：命中键后，值区间必须**完整是一个 JSON
-// 整数 token**——可选 '-' + ≥1 位十进制数字，数字后仅允许空白到区间末。任一位置
-// 出现 `.`/`e`/`E`/其它字符（`1e3`、`12.5`、`2x`、`"2"`、`null`、`true`、`{}`…）
-// 一律 (0,false)，与「缺失」同路、保留旧值。只验首字节数字不够：`1e3`/`12.5`/`2x`
-// 会被 scanIntValue 解析成 1/12/2 且 presence=true，把此前累计的 server_tool_use
-// 计数**覆盖成错值**；超 int64 的整数 token（不可表示）同样按缺失保留——绝不能用
-// 解析失败的 0 覆盖旧计数。scanKeyValue 对 null/true/{…}/"…" 同样返回 ok，本判据
-// 也是 serverToolUse 结构体注释（「缺失/非数字 → 保留」）的唯一实现。
-func scanFieldInt64Present(raw []byte, key []byte) (int64, bool) {
-	s, e, ok := scanKeyValue(raw, key)
-	if !ok {
-		return 0, false
-	}
-	v := raw[s:e]
-	// 完整整数 token：可选负号 + 至少一位数字。
-	i := 0
-	if i < len(v) && v[i] == '-' {
-		i++
-	}
-	digitsAt := i
-	for i < len(v) && v[i] >= '0' && v[i] <= '9' {
-		i++
-	}
-	if i == digitsAt {
-		return 0, false // 无数字：空值 / 只有负号 / 非数字首字节
-	}
-	tokenEnd := i
-	// 数字后只允许空白到区间末（scanKeyValue 的正常区间不含尾随空白，这里防御性
-	// 兜底；任何其它字符 —— 小数点/指数/字母/JSON 垃圾 —— 都判非整数）。
-	for i < len(v) {
-		if !isWS(v[i]) {
-			return 0, false
-		}
-		i++
-	}
-	n, err := strconv.ParseInt(string(v[:tokenEnd]), 10, 64)
-	if err != nil {
-		return 0, false // 超 int64 等不可表示形态：按缺失处理（保留旧值）
-	}
-	return n, true
-}
-
-// applyServerToolUse 按键 presence 覆盖宿主工具计数（R2.3 唯一实现，六个
-// Anthropic 调用点共用：message_start / message_delta / 非流式 × 原生/转换）。
-// usage 是**已定位的 usage 值区间**（调用点先经 anthropicUsageInterval）。
-func applyServerToolUse(dst *domain.ToolCallCounts, usage []byte) {
-	stu := anthropicServerToolUse(usage)
-	if stu.webOK {
-		dst.WebSearch = stu.web
-	}
-	if stu.fetchOK {
-		dst.WebFetch = stu.fetch
-	}
 }
 
 // respStreamCounts Responses 流式车道的宿主工具/图片计数器（HTTP 全车道 + WS 轮

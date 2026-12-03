@@ -72,21 +72,21 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				// 协议用量：input/cache 在 message_start，output 在 message_delta；缺 event 名按 data.type 推断
 				switch string(ev.EventName()) {
 				case "message_start":
-					// 明细键（5m/1h）在此帧进入 cache 状态；it/cr 取单帧值。
-					if t, ok := anthropicStartUsage(ev.Data, &cache); ok {
-						it, cr = t.it, t.cr
-					}
-					// 宿主工具：message.usage.server_tool_use（两键各自 presence）
-					if u, ok := anthropicUsageInterval(ev.Data, true); ok {
-						applyServerToolUse(&tools, u)
+					// 单遍扫描：明细键（5m/1h）在此帧进入 cache 状态；it/cr 取单帧值。
+					if f, ok := scanAnthropicUsageFrame(ev.Data, true); ok {
+						it, cr = f.it, f.cr
+						f.mergeCacheState(&cache)
+						f.mergeToolUse(&tools) // message.usage.server_tool_use 两键 presence
 					}
 				case "message_delta":
-					ot = anthropicDeltaOutput(ev.Data)
-					// 宿主工具 + 扁平 cache total（真实 delta 只有扁平 total）：
+					// 先置 0：delta 帧缺 usage 时 ot 必须归零（不继承 start 值）。
+					ot = 0
+					// 单遍扫描：宿主工具 + 扁平 cache total（真实 delta 只有扁平 total）；
 					// 只合并进状态、**禁止**在帧内 finalize/兜底（R1.2）。
-					if u, ok := anthropicUsageInterval(ev.Data, false); ok {
-						applyServerToolUse(&tools, u)
-						applyAnthropicCacheState(&cache, u)
+					if f, ok := scanAnthropicUsageFrame(ev.Data, false); ok {
+						ot = f.ot
+						f.mergeCacheState(&cache)
+						f.mergeToolUse(&tools)
 					}
 				}
 			},
@@ -191,12 +191,10 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
-	it, ot, tt, cr, cc, cc1h := anthropicUsageFromResponse(data)
-	// 宿主工具计数（非流式：顶层 usage.server_tool_use，按键 presence）。
-	var tools domain.ToolCallCounts
-	if u, ok := anthropicUsageInterval(data, false); ok {
-		applyServerToolUse(&tools, u)
-	}
+	// 非流式：与流式同源的单遍扫描（usageTuple 携带 it/ot/tt/cr/cc/cc1h + tools）。
+	au := anthropicUsageFromResponse(data)
+	it, ot, tt, cr, cc, cc1h := au.it, au.ot, au.tt, au.cr, au.cc, au.cc1h
+	tools := au.tools
 	base := mergeDispatchBase(ctx, anthropicBaseOutcome(reqID, groupID, sel, reqModel, start, nil, it, ot, cr, cc, cc1h))
 	out := base
 	out.Result = ResultSuccess

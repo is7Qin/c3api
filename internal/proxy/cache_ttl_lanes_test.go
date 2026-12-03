@@ -294,3 +294,74 @@ func TestProxyOpenAICacheTTLZero(t *testing.T) {
 	require.Zero(t, l.CacheCreation1hTokens, "images 车道 1h 恒 0")
 	require.Zero(t, l.CacheCreationTokens)
 }
+
+// anthropicSSEServer 极简 Anthropic SSE 上游：按给定的 data 行序列写出（每帧
+// event: <type>\ndata: <data>\n\n）。用于 lane 级 ot 语义回归（#26）。
+func anthropicSSEServer(t *testing.T, events [][2]string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			w.WriteHeader(404)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fl := w.(http.Flusher)
+		for _, ev := range events {
+			fmt.Fprint(w, "event: "+ev[0]+"\n"+`data: `+ev[1]+"\n\n")
+			fl.Flush()
+		}
+	}))
+}
+
+// runAnthropicTTLLane 跑一次原生 Anthropic 流式请求并返回落库行（#26 两测试共用）。
+func runAnthropicTTLLane(t *testing.T, upURL string) *domain.UsageLog {
+	t.Helper()
+	store := &captureLogStore{}
+	p := newTestProxyFormatLogs(t, upURL, domain.FormatAnthropic, store)
+	attachCacheTTLBilling(t, p, cacheTTLLanePrices())
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"gpt-4o","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleAnthropic(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1)
+	return store.logs[0]
+}
+
+// lane ot：message_start 的 output_tokens **不得泄漏**到出口——
+// start 车道只取 it/cr（ot 只来自 message_delta）。变异「start 补 ot=f.ot」会红。
+func TestProxyAnthropicStartOutputNotLeaked(t *testing.T) {
+	// §PERF6.1 #26
+	up := anthropicSSEServer(t, [][2]string{
+		{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"gpt-4o","content":[],"usage":{"input_tokens":10,"output_tokens":99,"cache_read_input_tokens":5,"cache_creation_input_tokens":700,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}}}`},
+		{"message_stop", `{"type":"message_stop"}`},
+	})
+	defer up.Close()
+	l := runAnthropicTTLLane(t, up.URL)
+	require.Zero(t, l.OutputTokens, "start 帧的 output_tokens 不得泄漏（ot 只来自 delta）")
+	require.Equal(t, int64(10), l.InputTokens)
+	require.Equal(t, int64(700), l.CacheCreationTokens)
+	require.Equal(t, int64(300), l.CacheCreation1hTokens, "1h 明细照常采集")
+}
+
+// lane ot：缺 usage 的 message_delta 帧把 ot 归零（§4.5 先置 0 再
+// 覆盖）——上一帧 delta 的 20 不得残留。变异「删 lane ot=0」会红。
+func TestProxyAnthropicDeltaMissingUsageZerosOutput(t *testing.T) {
+	// §PERF6.1 #26
+	up := anthropicSSEServer(t, [][2]string{
+		{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"gpt-4o","content":[],"usage":{"input_tokens":10,"output_tokens":0,"cache_read_input_tokens":5,"cache_creation_input_tokens":700,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}}}`},
+		{"message_delta", `{"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":20}}`},
+		{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`},
+		{"message_stop", `{"type":"message_stop"}`},
+	})
+	defer up.Close()
+	l := runAnthropicTTLLane(t, up.URL)
+	require.Zero(t, l.OutputTokens, "缺 usage 的 delta 帧必须把 ot 归零（不继承上一帧）")
+	require.Equal(t, int64(10), l.InputTokens)
+	require.Equal(t, int64(300), l.CacheCreation1hTokens, "cache 状态跨帧不受影响")
+}
