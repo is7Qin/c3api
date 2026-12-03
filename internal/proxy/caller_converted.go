@@ -180,20 +180,21 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				case domain.FormatAnthropic:
 					switch string(ev.EventName()) {
 					case "message_start":
-						// 明细键（5m/1h）在此帧进入 cache 状态；it/cr/cc 取单帧值
+						// 单遍扫描：明细键（5m/1h）在此帧进入 cache 状态；it/cr 取单帧值
 						// （cc 在出口由 finalize 覆盖，避免漏掉 delta 扁平累计）。
-						if t, ok := anthropicStartUsage(ev.Data, &cache); ok {
-							it, cr, cc = t.it, t.cr, t.cc
-						}
-						if u, ok := anthropicUsageInterval(ev.Data, true); ok {
-							applyServerToolUse(&aTools, u)
+						if f, ok := scanAnthropicUsageFrame(ev.Data, true); ok {
+							it, cr = f.it, f.cr
+							f.mergeCacheState(&cache)
+							f.mergeToolUse(&aTools)
 						}
 					case "message_delta":
-						ot = anthropicDeltaOutput(ev.Data)
-						// 宿主工具 + 扁平 cache total：只合并、禁止帧内 finalize（R1.2）。
-						if u, ok := anthropicUsageInterval(ev.Data, false); ok {
-							applyServerToolUse(&aTools, u)
-							applyAnthropicCacheState(&cache, u)
+						// 先置 0：delta 帧缺 usage 时 ot 必须归零（不继承 start 值）。
+						ot = 0
+						// 单遍扫描：宿主工具 + 扁平 cache total；只合并、禁止帧内 finalize（R1.2）。
+						if f, ok := scanAnthropicUsageFrame(ev.Data, false); ok {
+							ot = f.ot
+							f.mergeCacheState(&cache)
+							f.mergeToolUse(&aTools)
 						}
 					}
 				case domain.FormatOpenAIChat:
@@ -343,18 +344,22 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	if code != 0 {
 		return code, errBody, false, nil
 	}
-	// cc1h 仅 Anthropic target 有值（扫描状态机）；responses/chat target 恒显式
-	// 零值（上游无 TTL 明细信号，见 usageTuple 字面量的 cc1h）。
+	// cc1h 仅 Anthropic target 有值（与流式同源的单遍扫描）；responses/chat target
+	// 恒显式零值（上游无 TTL 明细信号，见 usageTuple 字面量的 cc1h）。
+	// **写回只在各自分支内**：非 Anthropic 分支绝不覆盖已取到的值；`au` 在 switch
+	// 前声明，供下方 tools 分支复用（原二次扫描已删除）。
+	var au usageTuple
 	switch target {
 	case domain.FormatAnthropic:
-		it, ot, tt, cr, cc, cc1h = anthropicUsageFromResponse(data)
+		au = anthropicUsageFromResponse(data)
+		it, ot, tt, cr, cc, cc1h = au.it, au.ot, au.tt, au.cr, au.cc, au.cc1h
 	case domain.FormatOpenAIChat:
 		it, ot, tt, cr, cc = chatUsageFromResponse(data)
 	default:
 		it, ot, tt, cr, cc = responsesUsageFromResponse(data)
 	}
 	// 宿主工具/图片计数（非流式按 target，与流式同源）：Responses 目标过 imgOn 门；
-	// Anthropic 目标读顶层 usage.server_tool_use；chat 目标没有宿主工具信号。
+	// Anthropic 目标取同帧 scanning 的 tools；chat 目标没有宿主工具信号。
 	var (
 		img   int64
 		tools domain.ToolCallCounts
@@ -364,9 +369,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		oc := respOutputCountsBody(data, respImageDetectOn(sel))
 		img, tools = oc.Img, oc.toolCounts()
 	case domain.FormatAnthropic:
-		if u, ok := anthropicUsageInterval(data, false); ok {
-			applyServerToolUse(&tools, u)
-		}
+		tools = au.tools
 	}
 	// 缓存写 TTL 明细只在 Anthropic target 有信号（spec R1.9 形式）：非 Anthropic
 	// target 显式写 cc1h: 0，Anthropic target 写 anthropicUsageFromResponse 的变量。

@@ -72,7 +72,7 @@ func toolPriceRow(key string, perCall int64) *domain.PriceEntry {
 	return &domain.PriceEntry{Model: key, Mode: domain.PriceModeCall, PricePerCall: &v, Source: domain.PricingSourceManual}
 }
 
-// --- #1 独立扫描器：非 image item 的 type 必须被提取 ---
+// --- 独立扫描器：非 image item 的 type 必须被提取 ---
 
 // TestToolCountsExtractedWithoutImageSubstring 复用 scanTools 会漏所有
 // web/file search item（元素级预筛只在命中 "image" 或 `\u` 时才提键）。
@@ -89,7 +89,7 @@ func TestToolCountsExtractedWithoutImageSubstring(t *testing.T) {
 	require.Zero(t, one.Web)
 }
 
-// --- #2 status 过滤（工具）与图片不看 status ---
+// --- status 过滤（工具）与图片不看 status ---
 
 func TestItemStatusFilter(t *testing.T) {
 	toolCases := []struct {
@@ -122,7 +122,7 @@ func TestItemStatusFilter(t *testing.T) {
 	require.Zero(t, img.Web+img.File)
 }
 
-// --- #3 图片 result 空语义（既有口径） ---
+// --- 图片 result 空语义（既有口径） ---
 
 func TestImageResultEmptiness(t *testing.T) {
 	cases := []struct {
@@ -194,7 +194,7 @@ func TestRespItemDoneCounts(t *testing.T) {
 		`{"type":"function_call","id":"f","name":"x","arguments":"{}"}`), true).Web)
 }
 
-// --- #7 单帧 id 去重 ---
+// --- 单帧 id 去重 ---
 
 func TestImageSingleFrameIDDedup(t *testing.T) {
 	out := `[{"type":"image_generation_call","id":"igc_1","result":"a"},` +
@@ -213,14 +213,17 @@ func TestImageSingleFrameIDDedup(t *testing.T) {
 	require.Equal(t, int64(2), respOutputCountsCompleted(respToolCompletedFrame(noID), true).Web)
 }
 
-// --- #8 Anthropic 两键（共享状态序列，presence 覆盖） ---
+// --- Anthropic 两键（共享状态序列，presence 覆盖；容器形态） ---
 
+// TestAnthropicServerToolUseCounts 矩阵 #15：server_tool_use 数字/字符串/
+// 数组 → 两 set=false；缺失/null/非对象 → 保留；显式 0 覆盖；两键独立。
 func TestAnthropicServerToolUseCounts(t *testing.T) {
+	// §PERF6.1 #15
 	var got domain.ToolCallCounts
 	apply := func(inMessage bool, frame string) {
-		u, ok := anthropicUsageInterval([]byte(frame), inMessage)
+		f, ok := scanAnthropicUsageFrame([]byte(frame), inMessage)
 		require.True(t, ok, "夹具必须能定位 usage：%s", frame)
-		applyServerToolUse(&got, u)
+		f.mergeToolUse(&got)
 	}
 
 	// message_start（message.usage）：web=2；fetch 缺失 → 不覆盖
@@ -246,6 +249,10 @@ func TestAnthropicServerToolUseCounts(t *testing.T) {
 	require.Equal(t, int64(1), got.WebFetch)
 	apply(false, `{"type":"message_delta","usage":{"server_tool_use":7}}`)
 	require.Equal(t, int64(1), got.WebFetch)
+	apply(false, `{"type":"message_delta","usage":{"server_tool_use":"x"}}`)
+	require.Equal(t, int64(1), got.WebFetch)
+	apply(false, `{"type":"message_delta","usage":{"server_tool_use":[1]}}`)
+	require.Equal(t, int64(1), got.WebFetch)
 
 	// 非流式体 = 顶层 usage（同一条入口）
 	apply(false, `{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":2,"server_tool_use":{"web_search_requests":4,"web_fetch_requests":3}}}`)
@@ -253,15 +260,17 @@ func TestAnthropicServerToolUseCounts(t *testing.T) {
 	require.Equal(t, int64(3), got.WebFetch)
 }
 
-// TestAnthropicServerToolUseNonNumericKeepsPrevious quality M-2 + Minor-3：presence
-// 必须是**完整 JSON 整数 token**。子键存在但形态非法 ⇒ 与「缺失」同路（保留旧值），
-// 不得把已累计计数覆盖成错值；显式 `0` 是合法整数 token ⇒ 覆盖为 0（递减按最后值）。
-func TestAnthropicServerToolUseNonNumericKeepsPrevious(t *testing.T) {
+// TestAnthropicServerToolUseStrictDomain 矩阵 #14 quality M-2 + Minor-3：
+// presence 必须是**完整 JSON 整数 token**（parseStrictIntToken）。子键存在但形态
+// 非法 ⇒ 与「缺失」同路（保留旧值），不得把已累计计数覆盖成错值；显式 `0` 是
+// 合法整数 token ⇒ 覆盖为 0（递减按最后值）。
+func TestAnthropicServerToolUseStrictDomain(t *testing.T) {
+	// §PERF6.1 #14
 	var got domain.ToolCallCounts
 	apply := func(frame string) {
-		u, ok := anthropicUsageInterval([]byte(frame), false)
+		f, ok := scanAnthropicUsageFrame([]byte(frame), false)
 		require.True(t, ok, "夹具必须能定位 usage：%s", frame)
-		applyServerToolUse(&got, u)
+		f.mergeToolUse(&got)
 	}
 
 	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":2}}}`)
@@ -273,26 +282,29 @@ func TestAnthropicServerToolUseNonNumericKeepsPrevious(t *testing.T) {
 		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":true}}}`,
 		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":{"n":1}}}}`,
 		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":"2"}}}`,
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":[3]}}}`,
 	} {
 		apply(frame)
 		require.Equal(t, int64(2), got.WebSearch, "非数字值保留旧值：%s", frame)
 	}
 
-	// 首字节是数字/负号但**不是完整整数 token**：旧实现只验首字节，会被
-	// scanIntValue 截成 1/12/2 且 presence=true（覆盖成错值）；严格 token 判定
-	// 必须按「缺失」保留旧值（quality Minor-3 的真身）。
+	// 首字节是数字/负号但**不是完整整数 token**：旧实现只验首字节，会被宽松
+	// 解析成 1/12/2 且 presence=true（覆盖成错值）；严格 token 判定必须按
+	// 「缺失」保留旧值（quality Minor-3 的真身）。
 	for _, frame := range []string{
 		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":1e3}}}`,
 		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":12.5}}}`,
 		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":2x}}}`,
 		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":-1e3}}}`,
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":+3}}}`,
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":9223372036854775808}}}`,
 	} {
 		apply(frame)
 		require.Equal(t, int64(2), got.WebSearch, "非完整整数 token 保留旧值：%s", frame)
 	}
 
-	// 合法整数 token 的覆盖语义：显式 0、正数、负数、空白包围（scanKeyValue 已裁
-	// 前后空白，值区间仍是裸整数 token）。
+	// 合法整数 token 的覆盖语义：显式 0、正数、负数、前导零/负零、空白包围
+	// （scanKeyValue 已裁前后空白，值区间仍是裸整数 token）。
 	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":0}}}`)
 	require.Zero(t, got.WebSearch, "显式 0 覆盖旧值")
 	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":2}}}`)
@@ -301,6 +313,40 @@ func TestAnthropicServerToolUseNonNumericKeepsPrevious(t *testing.T) {
 	require.Equal(t, int64(-3), got.WebSearch, "负整数 token 覆盖")
 	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests": 7 }}}`)
 	require.Equal(t, int64(7), got.WebSearch, "空白包围的整数 token 覆盖")
+	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":007}}}`)
+	require.Equal(t, int64(7), got.WebSearch, "前导零 → 7")
+	apply(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":-0}}}`)
+	require.Zero(t, got.WebSearch, "-0 → 0")
+}
+
+// TestAnthropicServerToolUseFirstSeenInvalid 矩阵 #16：首现解析失败后同键
+// 可解析 → 首现位已置，后现整对忽略（不覆盖）；重复容器首现 null 后对象 →
+// 不下钻且后续忽略。
+func TestAnthropicServerToolUseFirstSeenInvalid(t *testing.T) {
+	// §PERF6.1 #16
+	var got domain.ToolCallCounts
+	f, ok := scanAnthropicUsageFrame([]byte(
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":null,"web_search_requests":3}}}`), false)
+	require.True(t, ok)
+	f.mergeToolUse(&got)
+	require.Zero(t, got.WebSearch, "首现 null 不可解析 → 后现 3 被忽略（保留旧值）")
+
+	// 重复容器：首现 null（非对象，不下钻），后现对象被忽略。
+	var got2 domain.ToolCallCounts
+	f2, ok := scanAnthropicUsageFrame([]byte(
+		`{"type":"message_delta","usage":{"server_tool_use":null,"server_tool_use":{"web_search_requests":9}}}`), false)
+	require.True(t, ok)
+	f2.mergeToolUse(&got2)
+	require.Zero(t, got2.WebSearch, "容器首现 null → 不下钻且后现忽略")
+
+	// 容器首现对象 + 两键各首现解析失败 → 后现忽略。
+	var got3 domain.ToolCallCounts
+	f3, ok := scanAnthropicUsageFrame([]byte(
+		`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":12.5,"web_search_requests":9,"web_fetch_requests":null,"web_fetch_requests":4}}}`), false)
+	require.True(t, ok)
+	f3.mergeToolUse(&got3)
+	require.Zero(t, got3.WebSearch)
+	require.Zero(t, got3.WebFetch)
 }
 
 // --- A7 跨包类型集合一致（quality M-6）：domain.HostedToolItemTypes ↔ proxy 计费分类 ---
@@ -330,7 +376,7 @@ func TestHostedToolItemTypesMatchClassifier(t *testing.T) {
 	require.False(t, counted)
 }
 
-// --- #9 四个提取入口零分配（命中/未命中两态） ---
+// --- 四个提取入口零分配（命中/未命中两态） ---
 
 func TestOutputCountsZeroAllocs(t *testing.T) {
 	completedHit := respToolCompletedFrame(
@@ -346,8 +392,8 @@ func TestOutputCountsZeroAllocs(t *testing.T) {
 	bodyMiss := []byte(`{"id":"rsp_1","object":"response"}`)
 	itemHit := respToolItemDoneFrame(`{"type":"file_search_call","id":"f","status":"completed"}`)
 	itemMiss := []byte(`{"type":"response.output_item.done","output_index":0}`)
-	usageHit := []byte(`{"server_tool_use":{"web_search_requests":2,"web_fetch_requests":1}}`)
-	usageMiss := []byte(`{"input_tokens":3}`)
+	usageHit := []byte(`{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":2,"web_fetch_requests":1}}}`)
+	usageMiss := []byte(`{"type":"message_delta","usage":{"input_tokens":3}}`)
 
 	checks := []struct {
 		name string
@@ -361,8 +407,16 @@ func TestOutputCountsZeroAllocs(t *testing.T) {
 		{"respOutputCountsBody 未命中", func() { respOutputCountsBody(bodyMiss, true) }},
 		{"respItemDoneCounts 命中", func() { respItemDoneCounts(itemHit, true) }},
 		{"respItemDoneCounts 未命中", func() { respItemDoneCounts(itemMiss, true) }},
-		{"anthropicServerToolUse 命中", func() { anthropicServerToolUse(usageHit) }},
-		{"anthropicServerToolUse 未命中", func() { anthropicServerToolUse(usageMiss) }},
+		{"scanAnthropicUsageFrame 命中（含 tools）", func() {
+			f, _ := scanAnthropicUsageFrame(usageHit, false)
+			var dst domain.ToolCallCounts
+			f.mergeToolUse(&dst)
+		}},
+		{"scanAnthropicUsageFrame 未命中（无容器）", func() {
+			f, _ := scanAnthropicUsageFrame(usageMiss, false)
+			var dst domain.ToolCallCounts
+			f.mergeToolUse(&dst)
+		}},
 		{"respOutputCountsCompleted imgOn=false", func() { respOutputCountsCompleted(completedHit, false) }},
 	}
 	for _, tc := range checks {
@@ -373,7 +427,7 @@ func TestOutputCountsZeroAllocs(t *testing.T) {
 	}
 }
 
-// --- #10 classify+onFrame 入口级零分配（需带 Raw 含空行的完整帧） ---
+// --- classify+onFrame 入口级零分配（需带 Raw 含空行的完整帧） ---
 
 func TestStreamCountsOnFrameZeroAlloc(t *testing.T) {
 	done := sseEvent(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
@@ -405,7 +459,7 @@ func TestStreamCountsOnFrameZeroAlloc(t *testing.T) {
 	}
 }
 
-// --- #11 classify+onFrame 帧序列（created / done / completed） ---
+// --- classify+onFrame 帧序列（created / done / completed） ---
 
 func TestStreamCountsOnFrameFrames(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
@@ -419,7 +473,7 @@ func TestStreamCountsOnFrameFrames(t *testing.T) {
 	require.Equal(t, int64(1), c.toolCounts().FileSearch)
 }
 
-// --- #12 done 后 completed：取代而非相加 ---
+// --- done 后 completed：取代而非相加 ---
 
 func TestRespStreamCountsDoneThenCompleted(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
@@ -434,7 +488,7 @@ func TestRespStreamCountsDoneThenCompleted(t *testing.T) {
 	require.Zero(t, c.toolCounts().FileSearch)
 }
 
-// --- #13 只有 completed / 只有 done ---
+// --- 只有 completed / 只有 done ---
 
 // TestRespStreamCountsCompletedOnly spec #13：只发 completed（2 个工具 item）→ 2。
 // 夹具只含工具：图片的 completed 取代语义由 #12/#55 覆盖。
@@ -455,7 +509,7 @@ func TestRespStreamCountsDoneOnly(t *testing.T) {
 	require.Equal(t, int64(2), c.toolCounts().Total(), "只发 done → 累加")
 }
 
-// --- #14 completed 缺 output → 保留 done 累加值 ---
+// --- completed 缺 output → 保留 done 累加值 ---
 
 func TestRespStreamCountsCompletedWithoutOutputKeepsDone(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
@@ -511,7 +565,7 @@ func TestCompletedNonArrayOutputDoesNotReplace(t *testing.T) {
 	require.True(t, c.hasCompleted)
 }
 
-// --- #15 created 不参与计数 ---
+// --- created 不参与计数 ---
 
 func TestRespStreamCountsIgnoresCreated(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
@@ -520,7 +574,7 @@ func TestRespStreamCountsIgnoresCreated(t *testing.T) {
 	require.Equal(t, int64(1), c.toolCounts().Total(), "created 不开新计数、不清零")
 }
 
-// --- #16 两个 completed：最后一次取代 ---
+// --- 两个 completed：最后一次取代 ---
 
 func TestRespStreamCountsTwoCompletedLastWins(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
@@ -533,7 +587,7 @@ func TestRespStreamCountsTwoCompletedLastWins(t *testing.T) {
 	require.Equal(t, int64(1), c.toolCounts().FileSearch)
 }
 
-// --- #17 每类钳制（经 buildLog）+ 计价 ---
+// --- 每类钳制（经 buildLog）+ 计价 ---
 
 // manyWebItems 生成 n 个 web_search_call item 的 output 数组字节。
 func manyWebItems(n int) []byte {
@@ -590,7 +644,7 @@ func TestToolCountClampPerAttempt(t *testing.T) {
 	}
 }
 
-// --- #18 Anthropic 计数同样钳制 ---
+// --- Anthropic 计数同样钳制 ---
 
 func TestAnthropicToolCountClamped(t *testing.T) {
 	entries := map[string]*domain.PriceEntry{
@@ -605,7 +659,7 @@ func TestAnthropicToolCountClamped(t *testing.T) {
 	require.Equal(t, int64(1e7), l.Cost)
 }
 
-// --- #19 reset 保留图片门 ---
+// --- reset 保留图片门 ---
 
 func TestRoundCountResetKeepsImageGate(t *testing.T) {
 	r := newRound("req-1", time.Now())

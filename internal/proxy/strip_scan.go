@@ -600,8 +600,8 @@ var (
 	cacheReadInputTokensKeyBytes     = []byte("cache_read_input_tokens")
 	cacheCreationInputTokensKeyBytes = []byte("cache_creation_input_tokens")
 	// Anthropic 缓存写 TTL 明细（spec 2026-12-01-cache-ttl-billing R1.1）：
-	// usage.cache_creation.ephemeral_{5m,1h}_input_tokens。1h 的唯一写入点见
-	// usage_extract.go applyAnthropicCacheState。
+	// usage.cache_creation.ephemeral_{5m,1h}_input_tokens。1h 的唯一写入点是
+	// usage_extract.go 的 anthropicUsageFrame 扫描器 + mergeCacheState。
 	cacheCreationKeyBytes          = []byte("cache_creation")
 	ephemeral5mInputTokensKeyBytes = []byte("ephemeral_5m_input_tokens")
 	ephemeral1hInputTokensKeyBytes = []byte("ephemeral_1h_input_tokens")

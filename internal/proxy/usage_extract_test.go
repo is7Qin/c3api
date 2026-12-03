@@ -82,48 +82,71 @@ func TestChatUsageFromResponse(t *testing.T) {
 
 // —— Anthropic 流式（message.usage.* 前缀） ——
 
+// 矩阵 #1 #4 #8 start 帧定位/计数域/空对象（矩阵见
+// usage_extract_perf_matrix_test.go；本用例是旧入口的迁移断言）。
 func TestAnthropicStreamUsage(t *testing.T) {
+	// §PERF6.1 #1 #4 #8
 	start := []byte(`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}`)
-	var st anthropicCacheState
-	u, ok := anthropicStartUsage(start, &st)
+	f, ok := scanAnthropicUsageFrame(start, true)
 	require.True(t, ok)
-	require.Equal(t, int64(10), u.it)
-	require.Equal(t, int64(7), u.cr, "message.usage.cache_read_input_tokens")
-	require.Equal(t, int64(3), u.cc, "message.usage.cache_creation_input_tokens")
-	require.Zero(t, u.ot, "ot 无对应字段恒 0（调用点 tt 下游自算）")
+	require.Equal(t, int64(10), f.it)
+	require.Equal(t, int64(7), f.cr, "message.usage.cache_read_input_tokens")
+	require.Equal(t, int64(3), f.cc, "message.usage.cache_creation_input_tokens")
+	require.True(t, f.ccSet)
+	require.Equal(t, int64(0), f.ot, "start 车道不取 ot（ot 只来自 message_delta）")
 
 	delta := []byte(`{"type":"message_delta","usage":{"output_tokens":20}}`)
-	require.Equal(t, int64(20), anthropicDeltaOutput(delta))
+	fd, ok := scanAnthropicUsageFrame(delta, false)
+	require.True(t, ok)
+	require.Equal(t, int64(20), fd.ot)
 
 	// 缺 cache 字段 → 0
-	u, ok = anthropicStartUsage([]byte(`{"type":"message_start","message":{"usage":{"input_tokens":1}}}`), &st)
+	f, ok = scanAnthropicUsageFrame([]byte(`{"type":"message_start","message":{"usage":{"input_tokens":1}}}`), true)
 	require.True(t, ok)
-	require.Zero(t, u.cr)
-	require.Zero(t, u.cc)
+	require.Zero(t, f.cr)
+	require.Zero(t, f.cc)
 	// 无 message.usage / 显式 null → ok=false
-	_, ok = anthropicStartUsage([]byte(`{"type":"message_start"}`), &st)
+	_, ok = scanAnthropicUsageFrame([]byte(`{"type":"message_start"}`), true)
 	require.False(t, ok)
-	_, ok = anthropicStartUsage([]byte(`{"type":"message_start","message":{"usage":null}}`), &st)
+	_, ok = scanAnthropicUsageFrame([]byte(`{"type":"message_start","message":{"usage":null}}`), true)
 	require.False(t, ok, "显式 null → 不存在")
+	// message 值非对象 → false
+	for _, frame := range []string{
+		`{"type":"message_start","message":[]}`,
+		`{"type":"message_start","message":"x"}`,
+		`{"type":"message_start","message":{}}`,
+	} {
+		_, ok = scanAnthropicUsageFrame([]byte(frame), true)
+		require.Falsef(t, ok, "message 无 usage 对象 → false: %s", frame)
+	}
+	// usage 对象未闭合（帧截断）→ ok=false 且全 0
+	truncated := []byte(`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":7`)
+	f, ok = scanAnthropicUsageFrame(truncated, true)
+	require.False(t, ok, "usage 值未闭合 → ok=false 全 0")
+	require.Zero(t, f.it+f.cr+f.cc+f.ot)
+	// usage 值为数字字面量 → false（非对象/数组）
+	_, ok = scanAnthropicUsageFrame([]byte(`{"type":"message_start","message":{"usage":7}}`), true)
+	require.False(t, ok)
 }
 
-// —— Anthropic 非流式（SDK 结构体直读） ——
+// —— Anthropic 非流式（单遍扫描 → usageTuple） ——
 
 func TestAnthropicUsageFromResponse(t *testing.T) {
 	raw := []byte(`{"id":"x","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}`)
-	pt, ct, tt, cr, cc, cc1h := anthropicUsageFromResponse(raw)
-	require.Equal(t, int64(10), pt)
-	require.Equal(t, int64(20), ct)
-	require.Equal(t, int64(30), tt)
-	require.Equal(t, int64(7), cr)
-	require.Equal(t, int64(3), cc)
-	require.Zero(t, cc1h, "无 cache_creation 明细 → 1h 分量 0")
+	u := anthropicUsageFromResponse(raw)
+	require.Equal(t, int64(10), u.it)
+	require.Equal(t, int64(20), u.ot)
+	require.Equal(t, int64(30), u.tt)
+	require.Equal(t, int64(7), u.cr)
+	require.Equal(t, int64(3), u.cc)
+	require.Zero(t, u.cc1h, "无 cache_creation 明细 → 1h 分量 0")
 
 	// usage 缺失 / null → 全 0
-	pt, ct, tt, cr, cc, cc1h = anthropicUsageFromResponse([]byte(`{"id":"x","content":[]}`))
-	require.Zero(t, pt+ct+tt+cr+cc+cc1h)
-	pt, ct, tt, cr, cc, cc1h = anthropicUsageFromResponse([]byte(`{"id":"x","usage":null}`))
-	require.Zero(t, pt+ct+tt+cr+cc+cc1h)
+	u = anthropicUsageFromResponse([]byte(`{"id":"x","content":[]}`))
+	require.Zero(t, u.it+u.ot+u.tt+u.cr+u.cc+u.cc1h)
+	require.Zero(t, u.tools.Total())
+	u = anthropicUsageFromResponse([]byte(`{"id":"x","usage":null}`))
+	require.Zero(t, u.it+u.ot+u.tt+u.cr+u.cc+u.cc1h)
 }
 
 // —— Responses 流式（response.usage.* 前缀） ——
@@ -226,19 +249,6 @@ func chatStreamUsageRef(data []byte) (usageTuple, bool) {
 	return t, gjson.GetBytes(data, "usage").Type == gjson.JSON
 }
 
-func anthropicStartUsageRef(data []byte) (usageTuple, bool) {
-	t := usageTuple{
-		it: gjson.GetBytes(data, "message.usage.input_tokens").Int(),
-		cr: gjson.GetBytes(data, "message.usage.cache_read_input_tokens").Int(),
-		cc: gjson.GetBytes(data, "message.usage.cache_creation_input_tokens").Int(),
-	}
-	return t, gjson.GetBytes(data, "message.usage").Type == gjson.JSON
-}
-
-func anthropicDeltaOutputRef(data []byte) int64 {
-	return gjson.GetBytes(data, "usage.output_tokens").Int()
-}
-
 func responsesCompletedUsageRef(data []byte) (usageTuple, bool) {
 	t := usageTuple{
 		it: gjson.GetBytes(data, "response.usage.input_tokens").Int(),
@@ -307,30 +317,9 @@ func TestUsageExtractEquivalence(t *testing.T) {
 		}
 	}
 
-	anthropicFrames := []string{
-		`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}`,
-		`{"type":"message_start","message":{}}`,
-		`{"type":"message_start"}`,
-		`{"type":"message_start","message":{"usage":null}}`,
-		`{"type":"message_start","message":{"usage":{"input_tokens":1}}}`,
-		`{"type":"message_start","message":{"usage":{"cache_read_input_tokens":"7","cache_creation_input_tokens":3}}}`,
-	}
-	for _, f := range anthropicFrames {
-		var st anthropicCacheState
-		got, ok := anthropicStartUsage([]byte(f), &st)
-		want, wantOK := anthropicStartUsageRef([]byte(f))
-		require.Equalf(t, want, got, "anthropic start 帧: %s", f)
-		require.Equalf(t, wantOK, ok, "anthropic start ok 帧: %s", f)
-	}
-	deltaFrames := []string{
-		`{"type":"message_delta","usage":{"output_tokens":20}}`,
-		`{"type":"message_delta","usage":{}}`,
-		`{"type":"message_delta"}`,
-		`{"type":"message_delta","usage":null}`,
-	}
-	for _, f := range deltaFrames {
-		require.Equalf(t, anthropicDeltaOutputRef([]byte(f)), anthropicDeltaOutput([]byte(f)), "anthropic delta 帧: %s", f)
-	}
+	// Anthropic 的旧 gjson 对照（anthropicStartUsageRef / anthropicDeltaOutputRef）
+	// 已随非流式 gjson 路径一并删除：Anthropic 两车道的接受域由 spec
+	// 2026-12-03-cache-ttl-perf §4.6 表 + 一次性 oracle 差分裁决，不再保留双实现。
 
 	responsesFrames := []string{
 		`{"type":"response.completed","response":{"id":"r","model":"m","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":5}},"output":[]}}`,
@@ -375,28 +364,48 @@ func TestUsageExtractEquivalence(t *testing.T) {
 	}
 }
 
-// TestScanIntValuePathologicalDivergence 病态输入差异（差异方向已注释标注
-// 于 scanIntValue——本实现一律"保守 0"，不做双实现相等断言）：
-//   - float 字面：gjson safeInt 截断取整（12.5 → 12）
-//   - 指数 1e3：gjson parseInt 取前导数字（1）
-//   - 超 int64：gjson parseInt 无溢出检查回绕
-//   - 字符串数字含 \uXXXX 转义：gjson 值 unescape 后解析（"123" → 123）
-//   - bool 字面：gjson true → 1 / false → 0
+// TestScanIntValuePathologicalDivergence 病态输入差异（差异方向已注释标注于
+// scanIntValueOK——本实现一律"保守 0"，不做双实现相等断言）：旧 gjson 非流式
+// 路径对 float/指数/超 int64/转义串/bool 有截断或 unescape 行为，本接受域一律
+// 不可解析（spec §4.6 表）。
+//   - float 字面：旧 gjson safeInt 截断取整（12.5 → 12）
+//   - 指数 1e3：旧 gjson parseInt 取前导数字（1）
+//   - 超 int64：旧 gjson parseInt 无溢出检查回绕
+//   - 字符串数字含 \uXXXX 转义：旧 gjson 值 unescape 后解析（"123" → 123）
+//   - bool 字面：旧 gjson true → 1 / false → 0
 //
-// 相等面边界同时钉住（与 gjson 一致：负数 / int64 极值 / 纯字符串数字）。
+// 相等面边界同时钉住（负数 / int64 极值 / 纯字符串数字 / `+3`）。
 func TestScanIntValuePathologicalDivergence(t *testing.T) {
-	require.Zero(t, scanIntValue([]byte(`12.5`)), "float：gjson 截断取 12")
-	require.Zero(t, scanIntValue([]byte(`1e3`)), "指数：gjson 取前导数字 1")
-	require.Zero(t, scanIntValue([]byte(`18446744073709551616`)), "超 int64：gjson 回绕")
-	require.Zero(t, scanIntValue([]byte("\"1\\u0032\\u0033\"")), "字符串 \\uXXXX 数字：gjson 解码后解析 123")
-	require.Zero(t, scanIntValue([]byte(`true`)), "bool：gjson true → 1")
-	require.Zero(t, scanIntValue([]byte(`null`)), "null → 0（两实现同）")
-	require.Zero(t, scanIntValue(nil), "空区间 → 0")
+	for _, bad := range []string{`12.5`, `1e3`, `18446744073709551616`, `true`} {
+		v, ok := scanIntValueOK([]byte(bad))
+		require.False(t, ok, "病态值 %s 不可解析", bad)
+		require.Zero(t, v)
+	}
+	v, ok := scanIntValueOK([]byte("\"1\\u0032\\u0033\""))
+	require.False(t, ok, "字符串 \\uXXXX 数字不可解析")
+	require.Zero(t, v)
+	v, ok = scanIntValueOK([]byte(`null`))
+	require.False(t, ok, "null 不可解析")
+	require.Zero(t, v)
+	v, ok = scanIntValueOK(nil)
+	require.False(t, ok, "空区间不可解析")
+	require.Zero(t, v)
 
-	require.Equal(t, int64(math.MaxInt64), scanIntValue([]byte(`9223372036854775807`)), "int64 上界")
-	require.Equal(t, int64(math.MinInt64), scanIntValue([]byte(`-9223372036854775808`)), "int64 下界")
-	require.Equal(t, int64(123), scanIntValue([]byte(`"123"`)), "字符串数字")
-	require.Equal(t, int64(-5), scanIntValue([]byte(`-5`)), "负数")
+	v, ok = scanIntValueOK([]byte(`9223372036854775807`))
+	require.True(t, ok)
+	require.Equal(t, int64(math.MaxInt64), v, "int64 上界")
+	v, ok = scanIntValueOK([]byte(`-9223372036854775808`))
+	require.True(t, ok)
+	require.Equal(t, int64(math.MinInt64), v, "int64 下界")
+	v, ok = scanIntValueOK([]byte(`"123"`))
+	require.True(t, ok)
+	require.Equal(t, int64(123), v, "字符串数字")
+	v, ok = scanIntValueOK([]byte(`-5`))
+	require.True(t, ok)
+	require.Equal(t, int64(-5), v, "负数")
+	v, ok = scanIntValueOK([]byte(`+3`))
+	require.True(t, ok, "+3 也是合法十进制整数（ParseInt 前导符号）")
+	require.Equal(t, int64(3), v)
 }
 
 // TestUsageExtractZeroAlloc 零分配断言（对齐 respImageCount 先例——gjson
@@ -413,19 +422,24 @@ func TestUsageExtractZeroAlloc(t *testing.T) {
 	require.Zero(t, testing.AllocsPerRun(100, func() { chatStreamUsage(chat) }))
 	require.Zero(t, testing.AllocsPerRun(100, func() { chatStreamUsage(miss) }), "usage 缺失路径同样零分配")
 	require.Zero(t, testing.AllocsPerRun(100, func() { bytes.Contains(miss, []byte(`"usage"`)) }), " 预筛 needle 零分配（inline 字面量编译器静态化）")
+	// Anthropic 两条：start 帧扫描（含 merge）与 delta 帧扫描（原 anthropic 2 条）。
 	require.Zero(t, testing.AllocsPerRun(100, func() {
 		var st anthropicCacheState
-		anthropicStartUsage(anthropic, &st)
+		f, _ := scanAnthropicUsageFrame(anthropic, true)
+		f.mergeCacheState(&st)
 	}))
-	require.Zero(t, testing.AllocsPerRun(100, func() { anthropicDeltaOutput(delta) }))
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		f, _ := scanAnthropicUsageFrame(delta, false)
+		_ = f.ot
+	}))
 	require.Zero(t, testing.AllocsPerRun(100, func() { responsesCompletedUsage(completed) }))
 	require.Zero(t, testing.AllocsPerRun(100, func() { responsesBodyUsage(body) }))
 	require.Zero(t, testing.AllocsPerRun(100, func() { sniffResponsesCompletedUsage(completed) }))
 	require.Zero(t, testing.AllocsPerRun(100, func() { sniffResponsesCompletedUsage([]byte(`{"type":"message"}`)) }), "type 未命中路径同样零分配")
-	// scanIntValue 双分支（数字字面 / 字符串数字——string([]byte) 走编译器
+	// scanIntValueOK 双分支（数字字面 / 字符串数字——string([]byte) 走编译器
 	// 免分配优化路径，实测 0）
-	require.Zero(t, testing.AllocsPerRun(100, func() { scanIntValue([]byte(`12345`)) }))
-	require.Zero(t, testing.AllocsPerRun(100, func() { scanIntValue([]byte(`"12345"`)) }))
+	require.Zero(t, testing.AllocsPerRun(100, func() { scanIntValueOK([]byte(`12345`)) }))
+	require.Zero(t, testing.AllocsPerRun(100, func() { scanIntValueOK([]byte(`"12345"`)) }))
 }
 
 // —— Responses 非流式（直读 + RawJSON） ——
