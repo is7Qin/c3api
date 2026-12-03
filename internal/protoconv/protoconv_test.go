@@ -17,7 +17,7 @@ import (
 )
 
 // TestIntOr0ClampsFloatOverflow intOr0 对病态大浮点（超出 int64 范围）必须
-// 钳 0，而非实现相关的垃圾值（对齐 gjsonNumInt/scanIntValue 的保守 0）。
+// 钳 0，而非实现相关的垃圾值（对齐 gjsonNumInt/scanIntValueOK 的保守 0）。
 func TestIntOr0ClampsFloatOverflow(t *testing.T) {
 	big := math.Pow(2, 70) // > math.MaxInt64
 	m := map[string]any{

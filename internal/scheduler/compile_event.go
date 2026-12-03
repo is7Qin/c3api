@@ -184,7 +184,7 @@ func int64PtrEqual(a, b *int64) bool {
 }
 
 // EqualResolvedPrices compares resolved prices by value across every price
-// field the compiler consumes (billing.CostFromResolved inputs + routing).
+// field the compiler consumes (billing.CostFromResolvedCacheTTL inputs + routing).
 // Single owner of the compiler price surface: service reuses this for its
 // reload change gate instead of a hand-rolled counterpart.
 func EqualResolvedPrices(a, b domain.ResolvedPrices) bool {

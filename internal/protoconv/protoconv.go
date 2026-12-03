@@ -579,7 +579,7 @@ func num(m map[string]any, key string) (float64, bool) {
 
 // intOr0 读整数字段（缺失/类型异常 → 0）。浮点越界（病态大数，超出 int64
 // 范围如 1e400 或 ±Inf）→ 0：Go 的 float64→int64 转换在越界时是**实现相关**的
-// 垃圾值（Go 规范未定义），与 scanIntValue/gjsonNumInt 的「保守 0」一致。
+// 垃圾值（Go 规范未定义），与 scanIntValueOK/gjsonNumInt 的「保守 0」一致。
 func intOr0(m map[string]any, key string) int64 {
 	f, ok := num(m, key)
 	if !ok {
