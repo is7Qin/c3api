@@ -146,7 +146,7 @@ func (p *Proxy) truncationOf(cause error, content bool) *streamTruncated {
 // `sdkbridge.WSCloseBeforeTerminal`，三处写法必须永远保持一致）。
 //
 // content 取车道事实缺失时的 fail-safe 口径（I7）：未经车道包装 = 转换子车道按
-// 设计不产截断哨兵 ⇒ 视为「已交付内容」，宁可少一次冷却，不可错罚健康账号。
+// 设计不产截断（`*streamTruncated`）⇒ 视为「已交付内容」，宁可少一次冷却，不可错罚健康账号。
 //
 // 已是该形态（含被 fmt.Errorf 包装）或其它错误 ⇒ 原样返回。**调用点必须在
 // 序 0b'（SDK 空闲超时）与网关预算之后**：那些事实优先于截断（I2），而归一化会
@@ -255,8 +255,8 @@ func classifyStreamFailure(cause error) streamFailure {
 	// ——归因表只有一张（classifyTruncation），两个入口都只认这一种形态：
 	//
 	//  - 车道已包装的形态带交付事实（content 字段是车道事实）；
-	//  - 未经车道包装的形态（转换子车道按设计不产截断哨兵）在归一化时按
-	//    「已交付内容」fail-safe 补齐（§8 U3/I7）。
+	//  - 未经车道包装的形态（转换子车道按设计不产截断错误 `*streamTruncated`）在
+	//    归一化时按「已交付内容」fail-safe 补齐（§8 U3/I7）。
 	//
 	// 关闭码**只影响文案**：任何码（1011 也一样）都不得拼接 reason，码→归因/冷却的
 	// 映射不进 Go。归一化必须排在序 0b' 两条之后：SDK 空闲超时与网关预算优先（I2）。
