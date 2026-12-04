@@ -47,7 +47,9 @@
     `verdict` 的判定输入与它是同一次探测的同一份。空串 = 本次没有可读文本投影：
     失败面（`ok=false` 的任意路径、响应体超限、`openai-images` 车道）恒为空；
     **静态凭证**下的文本格式（openai-chat / openai-responses 及
-    `openai-responses-ws` 分支 / anthropic）对任意 2xx 都可能非空——因此本字段与
+    `openai-responses-ws` 分支 / anthropic）对任意 2xx 都可能非空；`openai-search`
+    与 **codex 凭证**下的文本格式（openai-responses 及 `openai-responses-ws` 分支）
+    的成功是 **200-only**、200 时同样可能非空——因此本字段与
     `http_status` **不是**单调关系，回执只如实搬运结果。
   - **handler 不得从 `response.body` 反推/解码正文**：正文只有 `res.OutputPreview`
     一个来源。脱敏与 64 KiB 截断只落两处（分工，不是两份实现）：`internal/probe`

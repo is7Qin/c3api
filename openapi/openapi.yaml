@@ -4425,6 +4425,8 @@ components:
             文本投影：失败面（`ok=false` 的任意路径、响应体超限、`openai-images`
             车道）恒为空；**静态凭证**下的文本格式（openai-chat / openai-responses
             及其 `openai-responses-ws` 分支 / anthropic）对任意 2xx 都可能非空，
+            `openai-search` 与 **codex 凭证**下的文本格式（openai-responses 及其
+            `openai-responses-ws` 分支）的成功是 **200-only**、200 时同样可能非空，
             因此本字段与 `http_status` 不是单调关系。**不得**从 `response.body`
             反推正文——正文只有这一个来源。
         preview_truncated:

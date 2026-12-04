@@ -186,8 +186,12 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    **`ProbeRawBody` 的两个语义边界（不得混淆）**：
    - `Truncated` 是 **body 上限位**（文本 2 MiB / 图片 8 MiB），与
      `ProbeResult.PreviewTruncated`（64 KiB preview 截断）**是两个不同的位**。
-     本实现超限即判 `response exceeds N MiB` 且不保留前缀，因此该位恒 false；
-     它的存在是为了给「截断」一个不与 preview 语义混淆的落点。
+     上限分支按车道不同：`readLimitedBody` 溢出时**返回前 max 字节**（保留前缀而
+     不是丢弃），`probeStatic` 把该前缀带回并置 `Truncated=true`；其余车道
+     （`imagesRawResult`/`searchRawResult` 与 codex 族的扫描溢出 / `ErrBodyTooLarge`）
+     在溢出时丢弃原文，该位保持 false。两路都不写 `OutputPreview`（超限仍判
+     `response exceeds N MiB`）。该位的存在是为了给「截断」一个不与 preview
+     语义混淆的落点。
    - codex 族的「原文」是**到首个终态事件为止的 SSE 文本**，**不是完整连接字节流**：
      扫描在终态处停止读入（spec-probe-dataplane §11 已裁决不做 drain）。
      这一点必须在 UI 与契约注释里写清楚。
