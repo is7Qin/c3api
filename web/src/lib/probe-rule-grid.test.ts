@@ -441,6 +441,57 @@ test('D1 例外：verdict 区 label 保持纯文本 key=value（不引入 Badge�
 
 const dialogSrc = readFileSync(new URL('../components/account-test-dialog.tsx', import.meta.url), 'utf8')
 
+/**
+ * stripComments 去掉 JS 注释、**保留字符串与模板字面量内容**（本地副本：写法同
+ * `custom-pages.test.ts` 的字符串感知扫描器；本仓的源码形状断言不跨测试文件共享工具）。
+ *
+ * 为什么两条「渲染表达式」锚必须在剥掉注释的代码上匹配：两条都是对源码切片的文本正则，
+ * 而**注释里的字面量同样能满足它们**——把渲染改回旧写法（`bodyView.text` / `bodyText`），
+ * 同时在注释里逐字写出 `: echoView.text}`（弹窗里是 `… : echoPreview.text}`），旧断言照样
+ * 恒绿。反向也不能按 `//` 粗暴切：URL 字符串里的 `https://` 会被当成行注释开头，把真正的
+ * 代码整段吞掉，断言又变成反向假绿。所以这里只认「不在字符串里」的 `//` 与 `/* *\/`。
+ */
+const stripComments = (src: string): string => {
+  let out = ''
+  let quote: '"' | "'" | '`' | null = null
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]
+    const next = src[i + 1]
+    if (quote) {
+      out += ch
+      if (ch === '\\') {
+        out += next ?? ''
+        i++
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch
+      out += ch
+      continue
+    }
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') i++
+      out += '\n'
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++
+      i++
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+// 两条渲染表达式锚只在这两段**剥掉注释的代码**上匹配：注释不是代码，证明不了渲染点消费了谁。
+const verdictCode = stripComments(verdictBlock)
+const dialogCode = stripComments(dialogSrc)
+
 test('账号测试弹窗：正文区在前，原始响应区是默认收起的原生 details', () => {
   const previewLabel = dialogSrc.indexOf("t('accounts.test.outputPreview')")
   const rawLabel = dialogSrc.indexOf("t('accounts.test.responseBody')")
@@ -450,7 +501,8 @@ test('账号测试弹窗：正文区在前，原始响应区是默认收起的�
   assert.match(dialogSrc, /probeEchoPreview\(result\)/, '正文判据必须走 lib/account-test.ts 的纯函数')
   // 钉**渲染表达式**而不是裸 `echoPreview.text`：后者会被复制按钮的
   // `copyText(echoPreview.text)` 满足，于是正文区改渲染原文（bodyText）也照样绿。
-  assert.match(dialogSrc, /outputPreviewEmpty'\)\s*:\s*echoPreview\.text\}/,
+  // 匹配**剥掉注释的代码**（`dialogCode`）：注释里写出同样的字面量不算渲染。
+  assert.match(dialogCode, /outputPreviewEmpty'\)\s*:\s*echoPreview\.text\}/,
     '正文区必须渲染 lib 给出的完整 text（不在这里裁前缀，也不拿原文兜底）')
   assert.match(dialogSrc, /echoPreview\.empty/, '空正文走专门的文案')
   assert.match(dialogSrc, /t\('accounts\.test\.outputPreviewEmpty'\)/)
@@ -475,7 +527,8 @@ test('规则测试面板：正文行渲染回执 output_preview，原文折叠�
   // `result.test?.output_preview` 会被一行注释满足（旧断言就是这样假绿的），
   // 也抓不到「渲染改读原文」。
   assert.ok(verdictBlock.includes('probeRules.verdict.outputPreview'), 'verdict 区必须有正文行')
-  assert.match(verdictBlock, /:\s*echoView\.text\s*\}/,
+  // 匹配**剥掉注释的代码**（`verdictCode`）：注释里写出同样的形状不算渲染。
+  assert.match(verdictCode, /:\s*echoView\.text\s*\}/,
     '正文必须渲染 lib 判据给出的 text（注释里的字面量不算）')
   assert.match(verdictBlock, /echoView\.empty/, '空正文文案走同一份 lib 判据')
   assert.ok(verdictBlock.includes('probeRules.verdict.emptyOutputPreview'))
