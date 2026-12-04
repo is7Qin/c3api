@@ -240,6 +240,18 @@ export function probeBodyPreview(
   limit = PROBE_BODY_PREVIEW_CHARS,
 ): ProbeBodyPreview {
   if (!response) return { text: '', binary: false, truncated: false }
+  // encoding=utf8 时 body **本来就是文本**：直接取前缀，不做
+  // `TextEncoder().encode` → `TextDecoder` 的往返（2 MiB 原文每次约 1.9 ms 与
+  // ~4 MiB 临时分配，而这里只展示前 800 字符）。语义不变——服务端只在字节严格是
+  // 合法 UTF-8 时才标 utf8，因此这条承载不可能落进下面的 binary 分支。
+  if (response.encoding !== 'base64') {
+    if (response.body === '') return { text: '', binary: false, truncated: false }
+    return {
+      text: clipText(response.body, limit),
+      binary: false,
+      truncated: response.body.length > limit,
+    }
+  }
   const view = decodedRawBody(response)
   // 空响应体：既不是可读文本也不是二进制，由面板走「空响应体」文案。
   if (view.bytes.length === 0) return { text: '', binary: false, truncated: false }

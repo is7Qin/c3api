@@ -24,6 +24,7 @@ import (
 //   - 序 10 被挪到序 11 的裸声明半边之后 ⇒ A24 红（429 + 未识别声明会被改写成
 //     upstream error/false）；
 //   - 序 11 的族键半边被挪到序 10 之后 ⇒ A25 红（429 + server_error 被写成限流）；
+//   - 序 9 被收紧成 `Status > 499` ⇒ A26 红（`400 + 时间界` 回落成 rejected/false）；
 //   - 裸声明漏进 DeclNone ⇒ A8 红（unknown 而不是 false）；
 //   - `Type=="error"` 被当成族键 ⇒ A7 红。
 func TestUpstreamDeclClassTable(t *testing.T) {
@@ -99,6 +100,12 @@ func TestUpstreamDeclClassTable(t *testing.T) {
 		// 序 11 的**族键**半边仍先于序 10：已识别的端点故障族盖过 429。
 		{"server-family-beats-429", UpstreamDecl{Status: 429, Declared: true, Type: "server_error"},
 			DeclUpstream, ProbeErrorUpstream, ProbeConditionStatusFalse},
+		// A26：序 9 覆盖 4xx——`400 + 时间界`（无声明、无族键）是「稍后再试」，
+		// 不是请求被拒。这是本表**唯一方向为放松**的回归保护：把它误收紧成
+		// `Status > 499` 会让这一行回落成序 12 的 rejected/false，而 A 表其余
+		// 各行全都不会红。302/401/404 仍由序 2/3/4 先命中（A20/A10/A12）。
+		{"4xx-with-time-bound-is-transient", UpstreamDecl{Status: 400, RetryAfter: true},
+			DeclRateLimited, ProbeErrorUpstreamRateLimit, ProbeConditionStatusUnknown},
 	}
 
 	for _, tc := range cases {
