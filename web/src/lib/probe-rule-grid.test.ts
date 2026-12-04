@@ -431,6 +431,64 @@ test('D1 例外：verdict 区 label 保持纯文本 key=value（不引入 Badge�
 })
 
 // ============================================================================
+// spec probe-echo-preview §5：两处展示面都是「正文（判定面）+ 原始响应（默认收起）」
+// ============================================================================
+//
+// 正文只有一个来源：`AccountTestResult.output_preview`（= `domain.ProbeResult.OutputPreview`，
+// 就是 `expect_regex` 唯一匹配的那份字节，≤64 KiB）。原始响应是**另一份**字节（可能
+// 未脱敏、可能是二进制、可能 2/8 MiB），所以默认收起而不是与正文并列。三条形状（谁在前、
+// 谁收起、正文不拿原文兜底）都是 tsc 覆盖不到的，只能钉源码。
+
+const dialogSrc = readFileSync(new URL('../components/account-test-dialog.tsx', import.meta.url), 'utf8')
+
+test('账号测试弹窗：正文区在前，原始响应区是默认收起的原生 details', () => {
+  const previewLabel = dialogSrc.indexOf("t('accounts.test.outputPreview')")
+  const rawLabel = dialogSrc.indexOf("t('accounts.test.responseBody')")
+  assert.ok(previewLabel > 0 && rawLabel > 0, '锚点：两区标签都必须存在')
+  assert.ok(previewLabel < rawLabel, '正文必须排在原始响应之前（判定面在前，原文在后）')
+  // 正文判据走 lib 纯函数；渲染 lib 给出的完整 text（展示层不做二次裁剪）。
+  assert.match(dialogSrc, /probeEchoPreview\(result\)/, '正文判据必须走 lib/account-test.ts 的纯函数')
+  assert.match(dialogSrc, /echoPreview\.text/, '正文渲染完整 text（不在这里裁前缀）')
+  assert.match(dialogSrc, /echoPreview\.empty/, '空正文走专门的文案')
+  assert.match(dialogSrc, /t\('accounts\.test\.outputPreviewEmpty'\)/)
+  assert.match(dialogSrc, /echoPreview\.truncated/, '截断位必须来自 preview_truncated 那一位')
+  assert.match(dialogSrc, /t\('accounts\.test\.outputPreviewTruncated'\)/)
+  // 正文只有一个来源：不得拿原始响应兜底。
+  assert.equal(/echoPreview\.text\s*\?\?[\s\S]{0,80}response\.body/.test(dialogSrc), false,
+    '正文不得回退到 response.body')
+  // 原始响应区 = 原生 details，且默认收起（开标签上不得出现 open 属性）。
+  assert.equal((dialogSrc.match(/<details\b/g) ?? []).length, 1, '弹窗恰好一个折叠区（原始响应）')
+  assert.equal(/<details\b[^>]*\bopen\b/.test(dialogSrc), false, '原始响应区必须默认收起（不得写 open）')
+  // 原文解码判据与规则面板同源（decodedRawBody 由两个消费者共用）。
+  assert.match(dialogSrc, /decodedRawBody\(result\.response\)/, '原文解码必须走 lib 的 decodedRawBody')
+  // 语义分层不动：ok 只表示拿到了响应，弹窗不判定内容。
+  assert.match(dialogSrc, /t\('accounts\.test\.notJudged'\)/, '「不做判定」的说明必须保留')
+})
+
+test('规则测试面板：正文行渲染回执 output_preview，原文折叠在默认收起的 details 里', () => {
+  assert.ok(verdictBlock.length > 0, '反空转：verdict 区必须真的截到了')
+  // 正文（判定面）与 verdict 的判定输入同源：直接读回执的 output_preview。
+  assert.ok(verdictBlock.includes('probeRules.verdict.outputPreview'), 'verdict 区必须有正文行')
+  assert.ok(verdictBlock.includes('result.test?.output_preview'), '正文必须读回执的 output_preview')
+  assert.match(verdictBlock, /echoView\.empty/, '空正文文案走同一份 lib 判据')
+  assert.ok(verdictBlock.includes('probeRules.verdict.emptyOutputPreview'))
+  // 原始响应沿用**既有**键（不新增第二个「原始响应」键），并默认收起。
+  assert.ok(verdictBlock.includes("t('probeRules.verdict.body')"), '原始响应沿用既有键')
+  assert.ok(verdictBlock.includes('<details'), '原始响应必须用原生 details 折叠')
+  assert.equal(/<details\b[^>]*\bopen\b/.test(verdictBlock), false, '原始响应必须默认收起（不得写 open）')
+  // 展开后仍是解码前缀 + 二进制标注（判据唯一在 lib/account-test.ts）。
+  assert.ok(verdictBlock.includes('probeBodyPreview(result.test?.response)'), '原文判据仍走 probeBodyPreview')
+  assert.ok(verdictBlock.includes('probeRules.verdict.bodyBase64'), '二进制原文必须显式标注')
+  // 顺序：正文在原始响应之前。
+  assert.ok(
+    verdictBlock.indexOf('probeRules.verdict.outputPreview') < verdictBlock.indexOf("t('probeRules.verdict.body')"),
+    '正文必须排在原始响应之前',
+  )
+  // D1 例外仍然成立：verdict 区不引入徽标。
+  assert.equal(verdictBlock.includes('<Badge'), false, 'verdict 区仍不得出现 Badge')
+})
+
+// ============================================================================
 // 文案与页面形状的 tripwire（spec probe-label-ui §8 A5 / A2 / A8 / A13）
 // ============================================================================
 

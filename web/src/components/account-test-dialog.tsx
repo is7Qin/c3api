@@ -15,6 +15,7 @@ import {
   PROBE_MAX_IMAGE_URL_BYTES,
   PROBE_MAX_INPUT_BYTES,
   probeComboboxValue,
+  probeEchoPreview,
   probeImageURLByteLength,
   probeImageURLShapeValid,
   probeInputByteLength,
@@ -89,6 +90,7 @@ function AccountTestDialogContent({ account }: { account: AccountView }) {
   const [result, setResult] = useState<AccountTestResult | null>(null)
   const [requestError, setRequestError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+  const [copiedPreview, setCopiedPreview] = useState(false)
 
   const probe = useMutation({
     mutationFn: (body: components['schemas']['AccountTestRequest']) => api.testAccount(account.ID!, body),
@@ -96,6 +98,7 @@ function AccountTestDialogContent({ account }: { account: AccountView }) {
       setResult(null)
       setRequestError(null)
       setCopied(false)
+      setCopiedPreview(false)
     },
     onSuccess: setResult,
     onError: (error: Error) => {
@@ -110,6 +113,7 @@ function AccountTestDialogContent({ account }: { account: AccountView }) {
     setResult(null)
     setRequestError(null)
     setCopied(false)
+    setCopiedPreview(false)
   }
   const changeTarget = (next: ProbeTarget) => {
     setTarget(next)
@@ -197,6 +201,10 @@ function AccountTestDialogContent({ account }: { account: AccountView }) {
   // 可复制/可下载的「原文」：UTF-8 可解时用文本；否则退回服务端给的 base64 承载
   // （二进制原文不能塞进 <pre>，base64 至少是可逐字核对的无损形态）。
   const bodyText = rawBody ? (rawBody.text !== '' ? rawBody.text : (result?.response.body ?? '')) : ''
+  // 正文（判定面）：**只**来自 result.output_preview（展示判据在 lib/account-test.ts 的
+  // probeEchoPreview）。绝不用 response.body 兜底——那是另一份字节（未脱敏、
+  // 可能是二进制、可能是 2/8 MiB 整段），拿它当正文就是把判定解释权交给错误的字节。
+  const echoPreview = probeEchoPreview(result)
   const codexTarget = account.Template?.CredentialType === 'codex-oauth' || account.Template?.CredentialType === 'codex-pat'
   const downloadRawBody = (value: AccountTestResult) => {
     const body = decodedRawBody(value.response)
@@ -358,16 +366,50 @@ function AccountTestDialogContent({ account }: { account: AccountView }) {
                     <span className="break-all font-mono">{result.response.content_type || '—'}</span>
                   </div>
                   {codexTarget && <p className="text-xs text-muted-foreground">{t('accounts.test.codexTerminalHint')}</p>}
+                  {/* 判定面（正文）在前：规则 `expect_regex` 唯一匹配的就是这份字节
+                      （AccountTestResult.output_preview = domain.ProbeResult.OutputPreview，
+                      已脱敏、≤64 KiB）。**完整**展示、不裁剪——裁掉尾巴就等于把「判定
+                      为什么没命中」的原因一起裁掉。 */}
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Label>{t('accounts.test.responseBody')}</Label>
-                        <Badge variant="outline">
-                          {result.response.encoding === 'base64' ? t('accounts.test.encodingBase64') : t('accounts.test.encodingUtf8')}
-                        </Badge>
-                        <Badge variant="outline">{t('accounts.test.bytes')}: {result.response.bytes}</Badge>
-                        {result.response.truncated && <Badge variant="destructive">{t('accounts.test.truncated')}</Badge>}
-                      </div>
+                      <Label>{t('accounts.test.outputPreview')}</Label>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={echoPreview.empty}
+                        onClick={async () => {
+                          if (await copyText(echoPreview.text)) setCopiedPreview(true)
+                        }}
+                      >
+                        {copiedPreview ? <Check /> : <Copy />}
+                        {copiedPreview ? t('accounts.test.copied') : t('accounts.test.copyOutputPreview')}
+                      </Button>
+                    </div>
+                    {/* 截断位与 response.truncated 不是同一个位：这里说的是正文被 64 KiB
+                        上限截断，那次 answer 类判定因此是 unknown（不是 false）。 */}
+                    {echoPreview.truncated && (
+                      <p className="text-xs text-destructive">{t('accounts.test.outputPreviewTruncated')}</p>
+                    )}
+                    <ScrollArea className="max-h-64">
+                      <pre className="whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">
+                        {echoPreview.empty ? t('accounts.test.outputPreviewEmpty') : echoPreview.text}
+                      </pre>
+                    </ScrollArea>
+                  </div>
+                  {/* 原始响应在后，且**默认收起**：它是排障用的第二现场（2/8 MiB、未脱敏），
+                      正文才是判定面。折叠用原生 details 元素（与 stats/templates 一致），
+                      不新增 ui/ 组件，也不给它加 open 属性。 */}
+                  <details className="rounded-md border border-border/50">
+                    <summary className="flex cursor-pointer select-none flex-wrap items-center gap-1.5 px-2 py-1">
+                      <Label>{t('accounts.test.responseBody')}</Label>
+                      <Badge variant="outline">
+                        {result.response.encoding === 'base64' ? t('accounts.test.encodingBase64') : t('accounts.test.encodingUtf8')}
+                      </Badge>
+                      <Badge variant="outline">{t('accounts.test.bytes')}: {result.response.bytes}</Badge>
+                      <Badge variant="outline">{result.response.content_type || '—'}</Badge>
+                      {result.response.truncated && <Badge variant="destructive">{t('accounts.test.truncated')}</Badge>}
+                    </summary>
+                    <div className="space-y-1.5 border-t p-2">
                       <div className="flex items-center gap-1.5">
                         <Button
                           size="xs"
@@ -384,28 +426,28 @@ function AccountTestDialogContent({ account }: { account: AccountView }) {
                           {t('accounts.test.downloadBody')}
                         </Button>
                       </div>
-                    </div>
-                    {result.response.truncated && <p className="text-xs text-destructive">{t('accounts.test.truncatedHint')}</p>}
-                    {imagePreviewSrc ? (
-                      <div className="space-y-1.5">
-                        <img
-                          src={imagePreviewSrc}
-                          alt={t('accounts.test.responseBody')}
-                          className="max-h-48 max-w-full rounded-md border object-contain"
-                        />
-                        <ScrollArea className="max-h-48">
-                          <pre className="whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">{bodyText}</pre>
+                      {result.response.truncated && <p className="text-xs text-destructive">{t('accounts.test.truncatedHint')}</p>}
+                      {imagePreviewSrc ? (
+                        <div className="space-y-1.5">
+                          <img
+                            src={imagePreviewSrc}
+                            alt={t('accounts.test.responseBody')}
+                            className="max-h-48 max-w-full rounded-md border object-contain"
+                          />
+                          <ScrollArea className="max-h-48">
+                            <pre className="whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">{bodyText}</pre>
+                          </ScrollArea>
+                        </div>
+                      ) : (
+                        <ScrollArea className="max-h-64">
+                          <pre className="whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">
+                            {bodyText === '' ? t('accounts.test.responseBodyEmpty') : bodyText}
+                          </pre>
                         </ScrollArea>
-                      </div>
-                    ) : (
-                      <ScrollArea className="max-h-64">
-                        <pre className="whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">
-                          {bodyText === '' ? t('accounts.test.responseBodyEmpty') : bodyText}
-                        </pre>
-                      </ScrollArea>
-                    )}
-                    <p className="text-xs text-muted-foreground">{t('accounts.test.rawBodyNotice')}</p>
-                  </div>
+                      )}
+                      <p className="text-xs text-muted-foreground">{t('accounts.test.rawBodyNotice')}</p>
+                    </div>
+                  </details>
                 </div>
               </ScrollArea>
             </div>

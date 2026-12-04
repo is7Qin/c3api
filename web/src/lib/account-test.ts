@@ -170,7 +170,36 @@ export function probeComboboxValue(model: string): string | null {
   return model || null
 }
 
-// —— 原文承载的解码（账号测试弹窗与规则测试面板共用）——
+// —— 判定面（正文）的展示判据 ——
+//
+// 正文的唯一来源是 `AccountTestResult.output_preview`（= `domain.ProbeResult.OutputPreview`：
+// 已脱敏、≤64 KiB），**就是**规则 `expect_regex` 唯一匹配的那份字节。`ProbeRuleRunResult.test`
+// 复用同一个 schema，故两个面板共用这一份判据。
+//
+// 铁律：**不得**回退到 `response.body`。原始响应是另一份字节（可能被压缩、可能是二进制、
+// 可能远大于 64 KiB、未脱敏），拿它当正文展示等于让操作者用错误的字节解释判定结论。
+// `preview_truncated` 也只说正文被 64 KiB 上限截断，与 `response.truncated`（body 上限位，
+// 文本 2 MiB / 图片 8 MiB）是**两个不同的位**，不得互相推导。
+export type ProbeEchoPreview = {
+  // text 正文全文（≤64 KiB），不做裁剪：判定用的就是这份字节。
+  text: string
+  // empty 本次没有可读文本投影：失败面（传输失败/超限/openai-images）恒为空。
+  empty: boolean
+  // truncated 正文被 64 KiB 上限截断 —— 那次 `answer` 判定因此是 unknown，不是 false。
+  truncated: boolean
+}
+
+/** 只从 `output_preview`/`preview_truncated` 派生；缺失回执按「空正文」处理。 */
+export function probeEchoPreview(
+  result: Pick<components['schemas']['AccountTestResult'], 'output_preview' | 'preview_truncated'> | null | undefined,
+): ProbeEchoPreview {
+  const text = result?.output_preview ?? ''
+  return { text, empty: text === '', truncated: result?.preview_truncated === true }
+}
+
+// —— 原文承载的解码 ——
+// `decodedRawBody`/`decodeBase64Bytes`/`RawBodySource` 由账号测试弹窗与规则测试面板
+// **共用**；其后的 `probeBodyPreview` 只服务规则测试面板（弹窗展示完整原文，不截前缀）。
 
 // 契约里 body 的两种承载：utf8=原文文本，base64=上游字节的 base64。
 // 只取解码需要的三个字段，两个消费者（AccountTestResult.response 与

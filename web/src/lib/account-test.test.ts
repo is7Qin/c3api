@@ -14,6 +14,7 @@ import {
   PROBE_MAX_INPUT_BYTES,
   probeBodyPreview,
   probeComboboxValue,
+  probeEchoPreview,
   probeImageURLShapeValid,
   probeInputByteLength,
   probeModelsFor,
@@ -247,6 +248,72 @@ describe('decodedRawBody', () => {
     assert.equal(view.text, '')
     assert.deepEqual([...view.bytes], [...raw])
     assert.equal(view.mime, 'image/png')
+  })
+})
+
+describe('probeEchoPreview', () => {
+  // 回执基线：正文与原始响应是**两份不同的字节**，测试里逐字写死——谁被读走一目了然。
+  const RECEIPT = {
+    output_preview: '**The minimum is 21 candies**',
+    preview_truncated: false,
+    response: {
+      encoding: 'utf8' as const,
+      body: 'RAW UPSTREAM BYTES (never the body text)',
+      content_type: 'application/json',
+    },
+  }
+
+  it('正文非空：text 逐字等于 output_preview，empty/truncated 皆为假', () => {
+    assert.deepEqual(probeEchoPreview(RECEIPT), {
+      text: '**The minimum is 21 candies**',
+      empty: false,
+      truncated: false,
+    })
+  })
+
+  it('空串 = 本次没有可读文本投影（失败面/图片车道/空正文）', () => {
+    assert.deepEqual(
+      probeEchoPreview({ output_preview: '', preview_truncated: false }),
+      { text: '', empty: true, truncated: false },
+    )
+    // 缺失回执（skipped 真、未探）同样按空正文处理，不炸。
+    assert.deepEqual(probeEchoPreview(null), { text: '', empty: true, truncated: false })
+    assert.deepEqual(probeEchoPreview(undefined), { text: '', empty: true, truncated: false })
+  })
+
+  it('截断位是独立的一位：只改 truncated，不裁 text、不伪造 empty', () => {
+    // 正文是 64 KiB 上限的产物：上传回执已经截好，展示层**不做二次裁剪**
+    // （裁掉尾巴就等于把「判定为什么没命中」的原因一起裁掉）。
+    const ceiling = 'x'.repeat(64 * 1024)
+    assert.deepEqual(
+      probeEchoPreview({ output_preview: ceiling, preview_truncated: true }),
+      { text: ceiling, empty: false, truncated: true },
+    )
+    // 空正文 + 截断位（理论不可达）仍算 empty：正文长度只由 output_preview 决定。
+    assert.deepEqual(
+      probeEchoPreview({ output_preview: '', preview_truncated: true }),
+      { text: '', empty: true, truncated: true },
+    )
+  })
+
+  it('正文只有一个来源：原始响应换成别的内容时正文逐字不变（不读 response.body）', () => {
+    // 反向断言（spec §5 安全不变量）：宿主与前端都不得从原始响应反推正文。
+    // 把原文换成空串 / 完全不同的文本 / 二进制三种形态，正文必须原样保持。
+    for (const body of ['', 'COMPLETELY DIFFERENT RAW BODY', btoa('\xff\xfe\x00')]) {
+      const withOtherRawBody = { ...RECEIPT, response: { ...RECEIPT.response, body } }
+      assert.equal(
+        probeEchoPreview(withOtherRawBody).text,
+        RECEIPT.output_preview,
+        `原始响应变成 ${JSON.stringify(body)} 时正文不得跟着变`,
+      )
+    }
+    // 空正文 + 非空原文：仍然是 empty——不能拿原文顶上。
+    const emptyPreviewWithRawBody = {
+      output_preview: '',
+      preview_truncated: false,
+      response: RECEIPT.response,
+    }
+    assert.deepEqual(probeEchoPreview(emptyPreviewWithRawBody), { text: '', empty: true, truncated: false })
   })
 })
 
