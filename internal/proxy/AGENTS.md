@@ -111,11 +111,60 @@
     `classifyResponsesFrame`/`classifyResponsesData` 是帧分类**唯一实现**（wire 前缀
     快路 + `scanKeyValue` 回退 + 空行门 + event 名终态回退，零分配）；四个车道
     （`caller_responses` / `codex_responses_http` / `caller_converted` / `ws_relay`）
-    只许接 `info.Kind` / `info.Completed` / `info.Terminal` 与
+    只许接 `info.Kind` / `info.Completed` / `info.Terminal` / `info.Content` 与
     `respStreamCounts.onFrame`，**禁止**再写 `isResponses*` 逐谓词调用（旧谓词只留作
     等价性 oracle；`isResponsesItemDone` 已删除）。空行门作用于计数与终态，**不**作用
     于 usage 的 Completed（截断末帧 token 照计，#35）。
     每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
+  - **oracle 与性能门禁的独立性**（A-M4 / A-M1）：`responses_frame_test.go` 的
+    `baseKindOf` / `baseItemDone` 用**测试文件自带的字面量**（`oracle*` 变量），
+    **禁止**引用生产的 `*TypeBytes` 常量——否则生产常量一改 oracle 静默跟随，
+    逐项等价断言退化成同义反复。`responses_frame_perf_gate_test.go` 的
+    `baseMirrorFrameInfo` 逐字镜像 BASE（`5b235fe`：自带字面量 + wire 快路 +
+    5 个长度桶 + **无条件**空行门），判据取 `min(referenceFrameInfo, baseMirrorFrameInfo)`：
+    `referenceFrameInfo` 没有 wire 快路（~31–32 ns/op），只拿它当基线等于把门禁从
+    「优化 ≤ BASE（~8–10 ns/op）」放宽成「≤ 3.7×BASE」，对回归没有鉴别力。
+    ns/op 用 `float64(T.Nanoseconds())/float64(N)` 的**亚纳秒口径**（`benchNsPerOp`）：
+    整数 `NsPerOp()` 有 1 ns 量化台阶，以 8.6 ns 为基准有效检出下限约 +16%
+    （9.0–9.99 整段是盲区），改浮点后判据能看见 0.01 ns 级变化。
+  - **`Content` = 「是否已向客户端交付过真实内容」**（spec `ws-close-truth` §3 D1）。
+    它**不是 Kind 的谓词**，而是在**空行门之前**由**源 kind** 算一次的独立字段：
+    `kind == respFrameOther || kind == respFrameItemDone`。判据与例外：
+    - **为真**：携带真实内容的帧——普通 delta / reasoning_text.delta /
+      function_call_arguments.delta / `output_item.done` / `content_part.done` /
+      `output_text.done`（`content_part.done`/`output_text.done` 落 `respFrameOther`；
+      `output_item.done` 落 `respFrameItemDone`——两者都算内容），以及**未知字符串 type**；
+    - **为假**：结构帧（`respFrameLifecycle` = `in_progress` / `queued` / `metadata` /
+      `output_item.added` / `content_part.added`；只报进度、不携带内容）、终态帧
+      （created / completed / failed / incomplete）、以及 `respFrameUnparsed`
+      （无 type / 非字符串 type / 无闭引号 / 非 JSON（含 `[DONE]`）——**没解析出 type**
+      与「未知 type」是两件事，前者不算内容、后者算内容）；
+    - **fail-safe 方向（I7）**：未知的字符串 type 默认「算内容」⇒ 截断时归连接级、
+      不冷却账号。代价是偶尔少一次冷却，不可接受的是错罚健康账号。
+    - 空行门**只**改 `Kind`/`Terminal`，`Content` 保持门前值 ⇒ 截断的内容帧仍算内容、
+      截断的结构帧仍不算（这是「末帧无结尾空行」用例的判别点）。
+    - 消费者只有两条车道的 `OnEvent` 闭包（`caller_responses` /
+      `codex_responses_http`，累积 `sawContent`）；`caller_converted` 不产截断错误
+      （`*streamTruncated`），不累积。归因见 `stream_failure.go`：`classifyTruncation(content)` 是唯一表
+      （有内容 ⇒ `ErrNetwork`/Kind 0 不投递健康；零内容 ⇒ `Err5xx`/`Kind5xx` 10m），
+      未提交路径的 `zeroStatusFailureClass` 对截断**恒** `Kind5xx`（永不 0）。
+  - **`*streamTruncated` 是截断的唯一形态**（A-M4 结构性收敛）：`truncationCause`
+    是唯一起码点（取 `(code, reason)` + 一条 debug 日志），`normalizeTruncation`
+    在**进入归因前**把 SDK 原始事实（`*codexsdk.WSClosedBeforeTerminal`）归一化成
+    `*streamTruncated{content, code}`——未包装 ⇒ `content = true`（I7 fail-safe），
+    `classifyStreamFailure` 与 `zeroStatusFailureClass` **只认**这一种形态，不各自
+    再判 `WSCloseBeforeTerminal`。归一化必须排在序 0b'（SDK 空闲超时 / 网关预算）
+    **之后**（I2：那两条优先，归一化会丢掉原始错误链）。`caller_converted` 等不产
+    截断错误（`*streamTruncated`）的车道因此不必新增包装代码，归因入口自己收口。
+  - **关闭码只作事实**（同 spec §3 D3）：`sdkbridge.WSCloseBeforeTerminal` 取
+    `(code, reason)`；`closeWord(code)` 产唯一的码词（`ws close 1011` / `无关闭码`），
+    `streamTruncated.Error()` 是**唯一**外壳组装点。`reason` 只落进程日志
+    （`upstream ws closed before terminal` + `ws_close_code`/`ws_close_reason`），
+    **永不**进 error/health message——否则 `error_message_contains: "overload"` 的
+    `seed-5xx-503-overload`（全透不惩罚）会把上游文案当策略输入，10m 冷却静默消失、
+    客户端还会拿到原文。要按码加重惩罚请在控制台加规则。
+    `streamTruncated.content/code` 字段名不可改：`statusOf` 有按字段名 `StatusCode`
+    的反射兜底，改成 StatusCode 会让关闭码被当成 HTTP 状态。
   - `applyBilling` 的工具分量只在模型解析成功之后查（无价早退不再查表），单类工具靠
     该行价格指针、多类取均值快照；行缺失/错 mode 一律"免费 + NULL 快照"，**不做运行时兜底**。
 - **缓存写 TTL 采集（spec `2026-12-01-cache-ttl-billing`；采集实现见 spec
@@ -152,4 +201,6 @@
 go test ./internal/proxy/ -count=1
 go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedContinuationNotEnqueued|TestContinuation' -count=1
 go test ./internal/proxy/ -run 'TestCodexInvalidBodyIsClientError|TestConversationWorker|TestCodexConversation|TestCodexClientIdentityNeverEgress|TestConversationIdentifierPrecedence|TestAffinityPrefersSessionHeaders|TestFormatEntryConversationNoNewAllocs|TestCodexWSPrewarmFailureIsPreCommit' -count=1
+# 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）
+go test ./internal/proxy/ -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' -count=1 -v
 ```

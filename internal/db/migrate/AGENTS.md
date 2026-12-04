@@ -36,17 +36,14 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   `group_price_overrides` / `group_price_override_rules`。`RequiredVersion` 随之
   抬到 9（定价快照装载在启动装配期无条件 JOIN 这两张表；head<9 的库会 42P01 ⇒
   快照 nil ⇒ 全部需计价模型 402，必须启动门拦成 readonly）。
-- 0010（`probe_rule_threshold`，expand）给 `probe_rules` 加 `degraded_threshold`
+- 0010（`probe_rule_threshold`，expand）给 `probe_rules` 加**规则级降智阈值列**
   （`DEFAULT 3` + 一次回填把非 answer 行置 0 + 双向 CHECK）。**不建索引**（降智谓词的
   右值是 join 派生阈值，索引不会被选中）；**不登记 `postBaselineUpFiles`**（那是
   baseline 表加列的机制，probe_rules 是 raw SQL 面建的表）。
-  阈值这三个数字有两条锚：repository 侧的 `TestProbeThresholdDefaults`（`DEFAULT` /
-  `BETWEEN` ↔ `domain.ProbeDefault/MaxDegradedThreshold`）与本包的
-  `TestProbeThresholdWebConstantsMatchMigration`（拿**前端** `web/src/lib/probe-rule-grid.ts`
-  的 `DEFAULT/MIN/MAX_DEGRADED_THRESHOLD` 去要求 0010 出现同样的数字）。后者**必须留在
-  Go 侧**：`Dockerfile` 的 web stage 只 `COPY web/ .` 就跑 `pnpm build`（内含
-  `node --test`），从 web 测试里读 `internal/` 会让 web-only 树 ENOENT 而挂掉镜像构建
-  （P6 复审 B-N1）；Go stage 是 `COPY . .`，两侧都能看见。
+  ⚠ 这一列已由 **0013**（`probe_threshold_contract`）物理删除：它的语义现在就是每条
+  规则 `labels` 里 `probe.quality` 那条 label 的 `when.min_consecutive_answer_failures`。
+  0010 与 0013 的 down 互为逆操作（重建列 + 从 labels 反推阈值），**钳制必须在 numeric
+  空间**（先转 int 会让合法大阈值在回滚时 `integer out of range`）。
 - 0011（`probe_legacy_contract`，**本树第一个 contract**）删 `probe_rule_state.outcome`/
   `.reason`、`probe_rules.group_id` 与旧的部分索引 `probe_rule_state_degraded`。
   `RequiredVersion` 随之抬到 **11**（`SaveState` 不再写 outcome，而 head=10 上该列仍是
@@ -60,19 +57,34 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
      才恢复逐字节——那时 probe 两表已被 0007 的 down 删掉）；
   3. contract 的执行是**一次性人工步骤**（`-migrate up -allow-contract`），不写进
      Job/chart 开关：见 `deploy/helm/README.md` 的三条后果与发布顺序。
-- 0012（`price_cache_ttl`，**expand**）给 ent baseline 表 `price_entries` 加
+- 0012（`probe_rule_labels`，**纯 expand**）给 `probe_rules` 加 `labels jsonb NOT NULL
+  DEFAULT '{}'`（**单行** `ADD COLUMN`：gen 的 `addColumnRE` 逐行匹配）+ 只兜
+  `jsonb_typeof(labels) = 'object'` 的 shape CHECK + 幂等回填（幂等键 `labels = '{}'`；
+  把 0010 的阈值翻译成种子 label）。逐键形状**不进 DB**（键是动态的，静态 CHECK 表达
+  不了；唯一校验在 `domain.ParseLabels` + service 400，先例 `template_exts.request_patch`）。
+  0012 **没有独立快照**：形状由 0013 的 head 快照反向覆盖，单独跑完时的形状在 down 链里
+  按运行期捕获比对。
+- 0013（`probe_threshold_contract`，**本树第二条 contract**）删 0010 的阈值列与它的
+  双向 CHECK。`RequiredVersion` 随之抬到 **13**（`db_contract(13) > binary_contract(11)`
+  会让旧二进制重启后 readonly；`db_head=12 < 13` 会让新二进制 readonly ⇒ 发布顺序是
+  「缩旧副本 → up -allow-contract → 起新副本」）。**DBContract 的终值是 13**：它由
+  migrations 推导（0011 + 0013 两条 contract 中最高者），0014/0015 不改变它。
+- 0014（`price_cache_ttl`，**expand**）给 ent baseline 表 `price_entries` 加
   `cache_write_1h_per_m`（Anthropic 缓存写入 1h 单价，spec 2026-12-01-cache-ttl-billing）。
   **baseline 表加列** ⇒ 列登记 `repository.PostBaselineColumns()`（0001 生成器据此裁列）、
   迁移文件登记 `gen/request_patch_test.go` 的 `postBaselineUpFiles` 互锁。
-- 0013（`usage_log_cache_ttl`，**expand**）给**分区父表** `usage_logs` 加
+  原编号是 0012，与远端已发布的 `0012_probe_rule_labels` 撞车 ⇒ 合并时重编号为 0014
+  （内容不变）。
+- 0015（`usage_log_cache_ttl`，**expand**）给**分区父表** `usage_logs` 加
   `cache_creation_1h_tokens`（`NOT NULL DEFAULT 0`）与 `price_cache_creation_1h_millis`
-  （可空）。与 0012 拆成两条是因为两种互锁不同：前者走 baseline 裁列清单，后者走
+  （可空）。与 0014 拆成两条是因为两种互锁不同：前者走 baseline 裁列清单，后者走
   0003 判例（列**不进** `PostBaselineColumns`、迁移**不**登记 `postBaselineUpFiles`；
   当前形状由 `repository/partition.go` 的 bootstrap-only 幂等 ALTER 补齐，与迁移文本
-  逐字互锚在 `TestUsageLogCacheTTLAlterMatchesMigration`）。
-- **`RequiredVersion` 已抬到 13**（0012 的 price_entries 列 + 0013 的 usage_logs 两列都是
-  请求路径真的读写）。`head=10` 停在旧库、`head=12` 的库缺 0013 ⇒ 启动门均判 readonly
-  （安全态，`-migrate up` 重跑补齐）。**`DBContract` 仍是 11**：0012/0013 都是 contract
-  之后的连续 expand ⇒ `DBContract=11 ≠ DBHead=13`，兼容判定 `db_contract ==
-  binary_contract` 不变；head 快照是 `testdata/0013.catalog.txt`（0012 的中间形状不冻结
-  文件，由 `runner_pg_test.go` 的 `Up(Target:12)` 捕获）。
+  逐字互锚在 `TestUsageLogCacheTTLAlterMatchesMigration`）。原编号 0013，同样因撞车
+  重编号为 0015（内容不变）。
+- **`RequiredVersion` 已抬到 15**（0014 的 price_entries 列 + 0015 的 usage_logs 两列都是
+  请求路径真的读写）。`head<15` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑
+  补齐）。**`DBContract` 停在 13**：0014/0015 都是 0013 contract 之后的连续 expand ⇒
+  `DBContract=13 ≠ DBHead=15`，兼容判定 `db_contract == binary_contract` 不变；head 快照
+  是 `testdata/0015.catalog.txt`（0014 的中间形状不冻结文件，由 `runner_pg_test.go` 的
+  `Up(Target:14)` 捕获）。

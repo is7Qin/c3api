@@ -1,4 +1,4 @@
--- 0012_price_cache_ttl.up.sql — 手写迁移（**非生成物**）。
+-- 0014_price_cache_ttl.up.sql — 手写迁移（**非生成物**）。
 --
 -- price_entries.cache_write_1h_per_m 是 Anthropic Messages 缓存写入按 TTL 分价
 -- 的 1h 单价列（spec 2026-12-01-cache-ttl-billing）：5m 写入 = 基础输入价 ×1.25、
@@ -10,8 +10,8 @@
 -- **不重生成 0001**，而是登记到 repository.PostBaselineColumns()（baseline 生成器
 -- 据此裁列），物理列由本迁移 ADD COLUMN 建立。
 --
--- 为什么与 0013 拆成两条：price_entries 是 baseline 表（列必须登记进
--- PostBaselineColumns 的裁列语义），而 0013 的 usage_logs 是 0001 里的分区父表
+-- 为什么与 0015 拆成两条：price_entries 是 baseline 表（列必须登记进
+-- PostBaselineColumns 的裁列语义），而 0015 的 usage_logs 是 0001 里的分区父表
 -- （列**不**进裁列语义，0003 先例）。合成一条会同时踩两种互锁
 -- （gen/request_patch_test.go 的 postBaselineUpFiles 会让 usage_logs 两列误入裁列清单）。
 --

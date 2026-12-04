@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,10 +95,20 @@ type e2eEnv struct {
 	adminJWT string
 }
 
+// lastAdminWriteNanos 最后一次管理面写（非 GET 且 2xx）的时刻（wall clock，ns）。
+// waitSnapshot 用它把「发布计划静止」的静默起点钉在变更之后：去抖窗口会合并同窗口
+// 的多次写，以最后一笔为门槛；若以调用时刻为门槛，写与等待之间的空档会去等一次
+// 可能不会到来的重载。
+var lastAdminWriteNanos atomic.Int64
+
 // admin 管理面请求：body nil = 无请求体；返回状态码 + 响应体。
 func (e *e2eEnv) admin(method, path string, body any) (int, string) {
 	e.t.Helper()
-	return e.req(method, e.adminURL(path), "Bearer "+e.adminJWT, body)
+	c, rb := e.req(method, e.adminURL(path), "Bearer "+e.adminJWT, body)
+	if method != http.MethodGet && c >= 200 && c < 300 {
+		lastAdminWriteNanos.Store(time.Now().UnixNano())
+	}
+	return c, rb
 }
 
 // req 用户面请求（JWT）；key 为 AI 请求（/v1）鉴权 key 时走 ai。
@@ -186,10 +198,110 @@ func pollUntil(t *testing.T, what string, observe func() (done bool, last string
 	}
 }
 
-// waitSnapshot 等待去抖窗口 + 一次重载完成（管理面变更生效延迟 ≤200ms
-// 窗口 + 一次重载时长——变更后的断言性请求须落在重载之后，等效旧实现同步
-// invalidate 的"变更即生效"，只是生效点推迟到窗口到点）。
-func waitSnapshot() { time.Sleep(300 * time.Millisecond) }
+// snapshotQuietWindow 发布计划 generation 的静止窗。推导（两段异步链都要覆盖）：
+//   - invalidate 去抖：invalidate.DefaultWindow = 200ms（窗口到点才执行合并重载）；
+//   - 编译道后沿：scheduler 的 compileDebounce = 200ms（重载信号到发布计划的
+//     后沿合并窗）——**这是路由热路径真正读到的视图**，比快照 reload 再晚一窗；
+//   - 100ms 余量给一次 reloadAll / compile 自身耗时。
+//
+// 为什么这不是 sleep：静止窗只在 generation 不变时累计，**一变就清零重记**。
+// 编译道晚发布或写触发了多轮发布时，等待自动延长到真正的最后一次发布之后，
+// 因此它是收敛判据而非固定等待。
+const snapshotQuietWindow = 500 * time.Millisecond
+
+// snapshotPollTick 轮询粒度：比 pollTick(100ms) 细——静止窗 500ms，100ms 粒度会把
+// 静止时长判定放大一个 tick。
+const snapshotPollTick = 50 * time.Millisecond
+
+// waitSnapshot 等待「管理面写已对路由热路径生效」。
+//
+// 判据（实测依据）：路由热路径解析路由读的是**编译发布计划**（DecisionView），
+// 而 /ops/workers 的 snapshots[].last_reload **不随管理面写前进**——模块 Reload
+// 由 invalidate 去抖器直调，不经过 snapshot.Registry（Registry 只在启动 ReloadAll、
+// 监听器重连与 Settings scope 分发时 record），所以 last_reload 恒停在上次启动时刻，
+// 拿它当信号会等成超时。真正随写前进的单调信号是发布计划 generation：
+// 写 → NOTIFY → 去抖重载 → 快照换新 → RequestCompile → 编译发布 → generation+1。
+//
+// 因此判据 = generation 静止 snapshotQuietWindow，且期间任何快照 last_error 非空
+// 立即失败（reload 失败必须暴露，不能被等成超时）。
+func waitSnapshot(t *testing.T, env *e2eEnv) {
+	t.Helper()
+	writeAtNs := lastAdminWriteNanos.Load()
+	if writeAtNs == 0 {
+		return // 还没有管理面写：没有待收敛的变更
+	}
+	writeAt := time.Unix(0, writeAtNs)
+	prevGen := planGeneration(t, env)
+	quietSince := time.Now()
+	deadline := quietSince.Add(pollTimeout)
+	tick := time.NewTicker(snapshotPollTick)
+	defer tick.Stop()
+	for {
+		if errs := snapshotLastErrors(t, env); len(errs) > 0 {
+			t.Fatalf("快照 reload 失败（不是等待超时）：%s", strings.Join(errs, "; "))
+		}
+		gen := planGeneration(t, env)
+		now := time.Now()
+		if gen != prevGen {
+			prevGen = gen
+			quietSince = now // 有新发布：静止计时清零，等到最后一次发布之后
+		}
+		if quietSince.Before(writeAt) {
+			quietSince = writeAt // 静止起点不得早于最后一次写（去抖窗口合并语义）
+		}
+		if now.Sub(quietSince) >= snapshotQuietWindow {
+			return
+		}
+		if !now.Before(deadline) {
+			t.Fatalf("等待发布计划静止超时(%s)：generation=%d 静止=%s（阈值 %s，最后写 %s）；快照无 last_error",
+				pollTimeout, gen, now.Sub(quietSince).Round(time.Millisecond),
+				snapshotQuietWindow, writeAt.Format(time.RFC3339Nano))
+		}
+		<-tick.C
+	}
+}
+
+// planGeneration GET /routing/plan 的发布计划代际（空视图 = 0，不是错误）。
+func planGeneration(t *testing.T, env *e2eEnv) int64 {
+	t.Helper()
+	c, rb := env.admin(http.MethodGet, "/routing/plan", nil)
+	if c != http.StatusOK {
+		t.Fatalf("get routing plan: status=%d body=%.500s", c, rb)
+	}
+	var resp struct {
+		Generation int64 `json:"generation"`
+	}
+	if err := json.Unmarshal([]byte(rb), &resp); err != nil {
+		t.Fatalf("parse routing plan: %v body=%.500s", err, rb)
+	}
+	return resp.Generation
+}
+
+// snapshotLastErrors GET /ops/workers 的快照 reload 失败清单（name: 错误文本）。
+// 只用于「reload 失败立即暴露」，**不**用 last_reload 做收敛信号（见 waitSnapshot）。
+func snapshotLastErrors(t *testing.T, env *e2eEnv) []string {
+	t.Helper()
+	c, rb := env.admin(http.MethodGet, "/ops/workers", nil)
+	if c != http.StatusOK {
+		t.Fatalf("get ops workers: status=%d body=%.500s", c, rb)
+	}
+	var resp struct {
+		Snapshots []struct {
+			Name      string `json:"name"`
+			LastError string `json:"last_error"`
+		} `json:"snapshots"`
+	}
+	if err := json.Unmarshal([]byte(rb), &resp); err != nil {
+		t.Fatalf("parse ops workers: %v body=%.500s", err, rb)
+	}
+	var out []string
+	for _, s := range resp.Snapshots {
+		if s.LastError != "" {
+			out = append(out, s.Name+": "+s.LastError)
+		}
+	}
+	return out
+}
 
 // putPrice manual 设价（断言 200）。统一价格表契约：PUT /prices/entry?model=
 // 查询参数形态（模型 ID 含 "/"，禁路径参数）；token 档必填 mode。

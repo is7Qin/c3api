@@ -152,18 +152,30 @@ func Head() (version int64, phase string) {
 //     注意这只拦「新二进制 + 旧库」；反方向（旧二进制 + contract 后的库）由
 //     `db_contract > binary_contract` 拦（旧二进制读已删列会 42703，所以发布顺序必须
 //     是「缩旧副本 → 跑 contract → 起新副本」，见 deploy/helm/README.md）。
-//   - 12 = `0012_price_cache_ttl`（`price_entries.cache_write_1h_per_m`）。判据同上：
+//   - 12 = `0012_probe_rule_labels`（`probe_rules.labels` jsonb + shape CHECK + 种子回填）。
+//     判据同上：探测面（规则 CRUD、worker 每 tick、条件投影的 labels 行源、states 列表）
+//     全部读写这一列，head=11 的库上就是 42703。这是**请求路径**真的依赖新列。
+//   - 13 = `0013_probe_threshold_contract`（删 `probe_rules.degraded_threshold` 与它的
+//     双向 CHECK）。判据比 expand 强一档：`CreateProbeRule`/`UpdateProbeRule` 显式绑定
+//     整组列而不再绑 `degraded_threshold`，读面也不再投影它——真正的约束方向是
+//     「**反向**」：新二进制在 head=12 的库上能跑，但会在 `db_contract < RequiredVersion`
+//     上被启动门判 readonly。把 13 写进 `RequiredVersion` 的意义正是让 contract 成为
+//     **强制前置**：先 `-migrate up -allow-contract`，再起新副本。
+//   - 14 = `0014_price_cache_ttl`（`price_entries.cache_write_1h_per_m`）。判据同上：
 //     ent client 恒带该列（定价快照装载/手工价读写的 price_entries SELECT 都展开全部
-//     schema 列），head=11 的库一旦触达 price_entries 就 42703。缺它必须 fail-fast 成
+//     schema 列），head=13 的库一旦触达 price_entries 就 42703。缺它必须 fail-fast 成
 //     ModeReadonly。注意 0001 冻结：本列不进 baseline（见
 //     repository.PostBaselineColumns），只能靠本迁移补。
-//   - 13 = `0013_usage_log_cache_ttl`（`usage_logs.cache_creation_1h_tokens` +
+//   - 15 = `0015_usage_log_cache_ttl`（`usage_logs.cache_creation_1h_tokens` +
 //     `price_cache_creation_1h_millis`）。usage_logs 是 0001 里的**分区父表**，列由
-//     0013 + bootstrap-only 幂等 ALTER 提供（0003/err_logs 判例）。判据：usage 写入面
-//     恒落这两列、读面（QueryUsages/日志 API）恒映射它们——head=12 的库上插入即
+//     0015 + bootstrap-only 幂等 ALTER 提供（0003/err_logs 判例）。判据：usage 写入面
+//     恒落这两列、读面（QueryUsages/日志 API）恒映射它们——head=14 的库上插入即
 //     42703，这是请求路径真的读写新列，必须抬水位拦在启动期。
-//     0012/0013 都是 contract(0011) 之后的 expand ⇒ `DBContract` 停在 11、`DBHead`
-//     前进到 13；兼容判定 `db_contract == binary_contract` 仍成立（见 Verify）。
+//     0014/0015 都是 contract(0011/0013) 之后的 expand ⇒ `DBContract` 停在 13、
+//     `DBHead` 前进到 15；兼容判定 `db_contract == binary_contract` 仍成立（见 Verify）。
+//     迁移号让位说明：本功能原编号 0012/0013 与远端已发布的 probe 迁移撞车，合并时
+//     统一重编号为 0014/0015（内容不变）——迁移号全局串行，同一个 version 在 ledger
+//     里只能对应一种 schema 变更。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -172,7 +184,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 13
+const RequiredVersion int64 = 15
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -189,11 +201,14 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0008" 是 0008 跑完时的历史冻结 shape（0001 … + 0008，probe 观测事实列与 account_conditions）；
 //   - "0009" 是 0009 跑完时的历史冻结 shape（0001 … 0009，含 group_price_overrides 两表）；
 //   - "0010" 是 0010 跑完时的历史冻结 shape（0001 … 0010，probe_rules.degraded_threshold）；
-//   - "0011" 是 contract 之后的完整 shape（0001 … 0011，probe 面收缩完成）；
-//   - "0012" **不冻结快照文件**：它的中间形状由 runner_pg_test 的 `Up(Target:12)`
-//     捕获（0012 只给 price_entries 加一列，没有可收养的发布版本）；
-//   - "0013" 是当前 head 的完整 shape（0001 … 0013：0012 的 price_entries 1h 价列 +
-//     0013 的 usage_logs 两列）。
+//   - "0011" 是 0011 跑完时的历史冻结 shape（0001 … 0011，contract 之后的 probe 面）；
+//   - "0013" 是 0013 跑完时的历史冻结 shape（0001 … 0013，labels 落库 + 阈值列已被
+//     contract 删除）。0012 没有独立快照：它是纯 expand，形状由 0013 的历史快照反向
+//     覆盖（0013 的 down 链回到 0012 时按 atExpand12 运行期捕获比对，见 runner_pg_test.go）。
+//   - "0015" 是当前 head 的完整 shape（0001 … 0015：0014 的 price_entries 1h 价列 +
+//     0015 的 usage_logs 两列 1h 缓存写事实）。0014 同样没有独立快照：纯 expand 的形状
+//     由 0015 的 head 快照反向覆盖（0014 的 down 链回到 0013 时按 atHead13 运行期捕获
+//     比对，见 runner_pg_test.go）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -353,8 +368,8 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0011" 历史冻结、"0013" 当前 head；"0012" 不冻结快照文件，中间形状由
-	// runner_pg_test 的 `Up(Target:12)` 捕获）：
+	// "0003" … "0013" 历史冻结、"0015" 当前 head；"0012"/"0014" 不冻结快照文件，中间
+	// 形状由 runner_pg_test 的 `Up(Target:12)` / `Up(Target:14)` 捕获）：
 	// 账本空 + 有 schema 时，当前 catalog 必须与该快照逐对象相等。
 	Snapshot string
 	// SchemaVersion 是 settings.schema_version 的期望值。非空且库里存了别的值

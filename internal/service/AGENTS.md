@@ -53,9 +53,11 @@
   `validateProbeRuleTargets`，纯函数、不查库）：`format` 只允许四值文本格式；`kind`
   = `answer|reachability|latency`；`kind != answer` ⇒ `expect_regex` 必须为空；
   `latency` ⇒ `latency_budget_ms >= 1`，其余 kind ⇒ 必须为 0（与迁移 CHECK 双向等价）；
-  `degraded_threshold`——`answer` ⇒ 缺省 `domain.ProbeDefaultDegradedThreshold`（3）、
-  显式值 1..`domain.ProbeMaxDegradedThreshold`（100）；其余 kind ⇒ 缺省且必须 0（越界/
-  错配一律 400，DB 的 0010 CHECK 只是兜底）；选择器 id `> 0`、单维 ≤ 200、合计 ≤ 500、
+  `labels`——唯一判据是 `domain.NormalizeLabels`（= Marshal + Parse 往返，fail-closed：
+  未知事实、非 object、阈值 < 1、非法 key/value、> 8 条、`when` 空或非 object 一律 400，
+  **绝不**折成 `{}`），错误文案由 service 包一层 `ErrInvalidInput` ⇒ handler 映射 400；
+  **服务端不种子**（缺省 = `{}`，新建 answer 规则的种子初值是**前端**表单，spec §4.5）；
+  选择器 id `> 0`、单维 ≤ 200、合计 ≤ 500、
   去重升序（`domain.CanonicalTargets`，空维度**省略键**）。门禁：`TestProbeRuleValidate`。**写面不校验引用存活**（U2 裁决）：软删/不存在/他人的 id
   一律 200 落库，由读面 `target_summary.unmatched` 报告——写面与读面若各有一套
   引用判据，分叉格正是「软删的分组」。
@@ -68,6 +70,19 @@
     （空 = 探全部账号，就是 fail-open）；
   - worker ⇒ 该规则整条跳过 + `targets_corrupt` 计数 + 推进它的历史命中集到期，
     其它规则照跑（见 `probe_rule_worker.go`）。
+- **脏 labels 三面**（库内 jsonb 解析失败，`repository.ProbeRuleRow.LabelsErr` 逐条
+  携带 + `domain.ProbeRule.LabelsCorrupt` 同点置位；与 `targets_corrupt` 是**两个
+  独立位**，成因与处置都不同）：
+  - 展示面（`ListProbeRules`/`GetProbeRule`）⇒ 200，`labels={}` + `labels_corrupt=true`
+    （`{}` 是「这条规则不打任何 label」的**合法值**，所以必须靠标记位区分「没声明」与
+    「读不懂」）；
+  - 行为面（保存/测试）⇒ 400：保存面经 `domain.NormalizeLabels`（入参校验，文案点名
+    违规 label 与字段）；测试面经 `probeRuleLabels` **唯一入口**（读库内声明，脏值
+    fail-closed ⇒ 400，`cause` 是仓储的 `LabelsErr`——括注进文案、不进错误链，
+    `ErrInvalidInput` 仍是 400 面唯一哨兵；`{}` 若被当成解析结果会让测试回执把
+    「读不懂」显示成「没声明」）；
+  - worker ⇒ 该规则整条跳过 + `labels_corrupt` 计数（`/ops/workers` 的
+    `probeRules.labels_corrupt`），其它规则照跑。
 - **条件投影刷新**（`probe_rule_conditions.go`，`refreshProbeConditions` 是唯一入口，
   **未导出**）：触发点只有两处——worker 每 tick 批末（本 tick 真探过的账号）与规则
   编辑/删除的历史命中集（事件驱动）。第 ② 个触发点的两条写路径**同构**：历史命中集
@@ -87,27 +102,32 @@
   ——它与「从未观测」同形，不能当越域判据）；条件读面 DB 故障 ⇒ 500，不返回空列表
   伪装「无条件」。
 - **条件读面的两项不同时点**：`GetAccountConditions` 的 `items` 是投影快照
-  （`ListAccountConditions`），`labels` **现算**走 `HasFreshDegradedCondition`——与聚合
-  **同一 fresh 片段**（`probed_at` 非空 + 双向 fencing）+ 同一**行所属规则阈值**
-  （`r.degraded_threshold`，`threshold = 0` ⟺ 非 answer ⇒ 永不降智）。不得退回
-  `ListProbeRuleStates{DegradedOnly:true}`（那条查询没有 fresh 判据：规则停用/编辑后
-  投影删行而旧格仍命中、0008 遗留格 `probed_at IS NULL` 也照命中 ⇒ labels 与 items
-  永久错位，P7-F1）。因此两者的差异只来自时间窗（≤1 interval），方向恒为
-  **labels 不旧于 items**；labels 读不出来 ⇒ 500（不是空标签）。判据的两个判别特征各有
-  杀变异用例：`TestConditionsLabelsRequireFresh` 子用例 ④（非 answer 规则阈值 0 + 确定性
-  失败 ⇒ labels 必须空；删掉 SQL 的 `degraded_threshold > 0` 即红）与 ⑤（阈值 5 + 计数 3
-  ⇒ 不得降智，同账号再来阈值 3 的规则才降智；把阈值换成字面量 3 即红）。
-- **每行阈值的来源**：`ProbeRuleRunResult.DegradedThreshold` 取自 `rule.DegradedThreshold`
-  （人工试跑没有落库行），handler 用 `Observation.IsDegraded(res.DegradedThreshold)`；
-  状态列表的阈值由仓储 join 带回（`ProbeRuleState.DegradedThreshold`，导出但不进契约）。
-  服务层不写死任何阈值数字、不做内联比较。门禁：`TestProbeDegradedPerRuleThreshold`
-  （同一计数 3 在阈值 3 / 5 的两条规则上结论必须不同）。
+  （`ListAccountConditions`），`labels` **现算**走 `AccountConditionLabels`——与聚合
+  **同一 fresh 片段**（`probed_at` 非空 + 双向 fencing），判据是**规则声明的 labels**
+  （服务端不认识任何 label key/value 字面量）。不得退回 `ListProbeRuleStates` 的
+  `label` 过滤（那条查询没有 fresh 判据：规则停用/编辑后投影删行而旧格仍命中、
+  `probed_at IS NULL` 的遗留格也照命中 ⇒ labels 与 items 永久错位，P7-F1）。因此两者的
+  差异只来自时间窗（≤1 interval），方向恒为 **labels 不旧于 items**；labels 读不出来 ⇒
+  500（不是空标签）。脏 `labels`（库内解析失败）在展示面表现为 `{}` + `labels_corrupt`，
+  **不**影响 items（两条正交事实）。
+  杀变异用例（漏了全仓不红，spec A6）：service 的
+  `TestProbeLabelsAnswerCounterNeedsAnswerKind`（reachability 规则上的陈旧 answer 计数
+  不得命中；删掉 (c) 面 SQL 的 `f.kind = 'answer'` 即红 / 脏 `when` 不得命中也不得 500）
+  与 `TestProbeLabelsPerRuleThreshold`（阈值 5 + 计数 3 不命中、同账号再来阈值 3 的
+  声明才命中；把阈值换成字面量即红）。
+- **label 的求值来源**：`ProbeRuleRunResult.Labels` 由 service 经 `probeRuleLabels`
+  （行为面**唯一入口**：脏值 fail-closed ⇒ 400，文案点名具体 label 的解析错误）取得
+  声明后 `Match(state)` 求得（旁注没有落库行 ⇒ `Kind` 与声明都取 `rule`），
+  handler 只搬运；状态列表的声明与 kind 由仓储 join 带回（`ProbeRuleState.Labels` /
+  `.Kind`，导出但不进契约，handler 用 `state.Labels.Match(state)`）。
+  服务层不写死任何 label key/value/阈值，也不做内联比较。门禁：
+  `TestProbeLabelsPerRuleThreshold`（同一计数在两条不同声明的规则上结论必须不同）。
 - **哨兵**（§5.4）：`errProbeSkipBudget` / `errProbeSkipFlight`（跳过 =
   `probeRuleSkipError`，推进到期、不写事实列）与 `errProbeLocalUnusable`（账号已删/
   模型不适用/凭据缺失；有自己的计数，**不是** skip）。`targets` 脏值不走哨兵。
-- **可观测性**：`ProbeRuleRunner.Stats()` 八计数（`probed` 只统计 `SaveState` 成功的行、
+- **可观测性**：`ProbeRuleRunner.Stats()` 九计数（`probed` 只统计 `SaveState` 成功的行、
   `skipped_budget`/`skipped_flight`/`lock_missed`/`local_unusable`/`targets_corrupt`/
-  `conditions_refreshed`/`conditions_deleted`），计数器挂在 `Service` 上
+  `labels_corrupt`/`conditions_refreshed`/`conditions_deleted`），计数器挂在 `Service` 上
   （请求路径的条件重算也往里加），worker 经 `probeRuleCounters()` 共享同一份；
   字段清单同步义务在 openapi 的 `WorkerStatus.stats`。worker 仍不 import `logx`、
   不写日志。

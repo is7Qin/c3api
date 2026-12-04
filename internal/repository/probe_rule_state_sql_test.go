@@ -5,7 +5,6 @@
 package repository
 
 import (
-	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -419,8 +418,8 @@ func repoStringLiterals(t *testing.T) []string {
 //  2. `probe.availability` / `probe.assertion` 这两个**存储词表**的字面量只允许在
 //     `internal/db/migrate`（DDL 兜底）与 `internal/domain`（常量定义）出现；
 //     service/repository 必须用 domain 常量（否则 CHECK 兜底就成了第二份定义）。
-//  3. 阈值锚：0010 的列 DEFAULT 必须等于 `domain.ProbeDefaultDegradedThreshold`
-//     （见 `TestProbeThresholdDefaults`）。
+//  3. labels 锚：0012 的列与 shape CHECK、0013 的删列与它的逆操作都在
+//     `TestProbeLabelsMigrationShape` 里逐条钉住（越界 SQL 由它兜底）。
 func TestProbeStateSingleWriteSite(t *testing.T) {
 	lits := repoStringLiterals(t)
 	sqlLits := make([]string, 0, len(lits))
@@ -482,38 +481,92 @@ func TestProbeStateSingleWriteSite(t *testing.T) {
 	}
 }
 
-// TestProbeThresholdDefaults 是阈值锚（替代已退役的
-// `TestProbeDegradedIndexMatchesDomainThreshold`，spec §8.3 第 9 行）：
+// TestProbeLabelsMigrationShape 是 labels 两条迁移的**源码锚**（接棒退役的
+// `TestProbeThresholdDefaults`：那条钉的列 DEFAULT / CHECK 上下界已被 0013 删除，
+// 阈值不再是一个列上的数字，而是每条规则 `labels` 里的一条判据）。
 //
-//	0010 的 `ADD COLUMN degraded_threshold integer NOT NULL DEFAULT 3` 里的字面量必须
-//	等于 `domain.ProbeDefaultDegradedThreshold`。
+// 为什么还需要源码级断言（真库行为面已由 `TestProbeLabelsBackfill` /
+// `TestProbeThresholdColumnDropped` 覆盖）：这两条迁移里有两处**只在源码里看得见**的
+// 危险，任何真库测试都不会因为写错而变红，只会在生产回滚时才炸：
 //
-// 为什么不再有「索引里的字面量」这个锚：0011 已经把 `probe_rule_state_degraded`
-// 删了（它的 WHERE 写死了 3，而阈值现在是每行规则的属性，索引谓词表达不了 join
-// 派生值）。**索引的消失本身也要断言**——否则「down 重建了索引、up 忘了删」这种
-// 状态会静默留在库里。同时把 CHECK 的上下界与 domain 常量对齐。
-func TestProbeThresholdDefaults(t *testing.T) {
+//  1. 回填的幂等键必须是 `labels = '{}'::jsonb`：写错成 `labels IS NULL` 会让重跑
+//     覆盖用户已经写过的声明——而「重跑一次」正是迁移失败后的标准操作。
+//  2. 0013 的 down 回填**必须**先判 `jsonb_typeof(...) = 'number'`、再在 **numeric**
+//     空间钳制、`::int` 只出现在最外层。写成 `GREATEST(1, LEAST(100, x::int))` 会让
+//     一个完全合法的 label 声明（阈值 ≥1 **无上界**，例如 1e11）在 down 上
+//     `integer out of range` ⇒ 回滚这条路直接断掉（评审 R3 MUST-1，PG 实测）。
+//
+// 判别力：改掉任意一处 → 本用例红（真库用例只在「恰好有 1e11 那条数据」时才红，
+// 而那条数据是否存在于生产是无法预知的）。
+func TestProbeLabelsMigrationShape(t *testing.T) {
 	migrations := filepath.Join(repoPackageDir(t), "..", "db", "migrate", "migrations")
 
-	up, err := os.ReadFile(filepath.Join(migrations, "0010_probe_rule_threshold.up.sql"))
-	require.NoError(t, err, "0010 必须可读（它是阈值默认值的第二锚点）")
+	up, err := os.ReadFile(filepath.Join(migrations, "0012_probe_rule_labels.up.sql"))
+	require.NoError(t, err, "0012 必须可读")
 	upSrc := string(up)
-	require.Contains(t, upSrc,
-		fmt.Sprintf("DEFAULT %d", domain.ProbeDefaultDegradedThreshold),
-		"0010 的列 DEFAULT 必须等于 domain.ProbeDefaultDegradedThreshold（两处不能分叉）")
-	// 回填语句必须在约束之前：否则存量 kind<>'answer' 行会被 DEFAULT 填成 3 再撞 23514。
-	backfill := strings.Index(upSrc, "SET degraded_threshold = 0 WHERE kind <> 'answer'")
-	constraint := strings.Index(upSrc, "ADD CONSTRAINT probe_rules_degraded_threshold_chk")
-	require.Positive(t, backfill, "0010 必须把非 answer 存量行回填成 0（评审 C4）")
-	require.Positive(t, constraint, "0010 必须有双向 CHECK")
-	require.Less(t, backfill, constraint, "回填必须在加 CHECK 之前（否则整条迁移回滚）")
-	require.Contains(t, upSrc, fmt.Sprintf("BETWEEN 1 AND %d", domain.ProbeMaxDegradedThreshold),
-		"CHECK 的上界必须等于 domain.ProbeMaxDegradedThreshold")
+	require.Contains(t, upSrc, "ADD COLUMN labels jsonb NOT NULL DEFAULT '{}'::jsonb",
+		"0012 的列定义必须带 NOT NULL + 空对象默认值（存量行天然合法，且绝不能写 null）")
+	require.Contains(t, upSrc, "CHECK (jsonb_typeof(labels) = 'object')",
+		"0012 只兜「是个 object」：逐键形状无法用静态 CHECK 表达（spec §11 U1）")
+	require.Contains(t, upSrc, "WHERE degraded_threshold > 0 AND labels = '{}'::jsonb",
+		"幂等键必须是 labels = '{}'：重跑回填不得覆盖用户已经写过的声明")
+	// 回填必须在加 shape CHECK 之后无所谓（回填产出的就是 object），但「回填引用旧列」
+	// 必须成立——否则 0013 之后这份信息就永久丢失了。
+	require.Contains(t, upSrc, "min_consecutive_answer_failures', degraded_threshold)",
+		"回填必须把旧列阈值搬进 `when.min_consecutive_answer_failures`（不是 min_consecutive_failures）")
 
-	contract, err := os.ReadFile(filepath.Join(migrations, "0011_probe_legacy_contract.up.sql"))
-	require.NoError(t, err, "0011 必须可读（它是『索引已删』的唯一证据）")
-	require.Contains(t, string(contract), "DROP INDEX IF EXISTS public.probe_rule_state_degraded",
-		"0011 必须删掉旧的 degraded 部分索引（它的谓词写死了阈值 3）")
+	contract, err := os.ReadFile(filepath.Join(migrations, "0013_probe_threshold_contract.up.sql"))
+	require.NoError(t, err, "0013 必须可读")
+	require.Contains(t, string(contract), "DROP COLUMN IF EXISTS degraded_threshold",
+		"0013 必须物理删除阈值列（不保留兼容列：它会与 labels 分叉成第二真值源）")
+	require.Contains(t, string(contract), "DROP CONSTRAINT IF EXISTS probe_rules_degraded_threshold_chk",
+		"0013 必须显式删掉 0010 的双向 CHECK（依赖列会自动带走，但显式更可审计）")
+
+	down, err := os.ReadFile(filepath.Join(migrations, "0013_probe_threshold_contract.down.sql"))
+	require.NoError(t, err, "0013 必须有 down（runner 对缺 down 的迁移直接报错）")
+	downSrc := string(down)
+	require.Contains(t, downSrc, "jsonb_typeof(labels->'probe.quality'->'when'->'min_consecutive_answer_failures') = 'number'",
+		"down 的回填必须先判 number：`'abc'::numeric` 会抛 22P02（CASE 钉住求值顺序）")
+	require.Contains(t, downSrc,
+		"(GREATEST(1, LEAST(100,\n                  (labels->'probe.quality'->'when'->>'min_consecutive_answer_failures')::numeric)))::int",
+		"down 的钳制必须在 **numeric** 空间、`::int` 只在最外层：先转 int 会让 1e11 直接回滚失败")
+	require.NotContains(t, downSrc, "::int))",
+		"`::int` 不得出现在 LEAST 内部（那正是 R3 MUST-1 的缺陷形态）")
+	require.Contains(t, downSrc, "kind <> 'answer' THEN 0",
+		"非 answer 行必须回填成 0（否则 0010 的双向 CHECK 会拒绝整条 down）")
+	require.Contains(t, downSrc, "ADD CONSTRAINT probe_rules_degraded_threshold_chk CHECK ((kind = 'answer' AND",
+		"down 必须重建 0010 的双向 CHECK（形状逐字同形）")
+}
+
+// TestProbeThresholdColumnRefsAbsent 是 **A16** 的源码门（spec probe-labels-picker
+// §8）：0013 之后 `probe_rules` 相关语句里**不得**再出现 `degraded_threshold`。
+//
+// 为什么用源码门而不是只靠 PG：列已删，残留的 SQL 片段要到**第一次真读/写**才炸
+// （42703），而那可能就是「规则列表第一次打开」。先例：
+// `TestProbeLegacyColumnRefsAbsent`（0011 削掉的三列）。
+//
+// 分工：本用例查**字符串字面量**里的 `DEGRADED_THRESHOLD`（含 `r.degraded_threshold`
+// 这种带前缀形态——`probeConditionsFreshSQL` 的投影列正是这种），以及生产 Go 源码里的
+// `DegradedThreshold` 标识符（service/repository 的值字段与查询过滤）。
+// `TestProbeLegacyColumnRefsAbsent` 管的是另一批列（outcome/reason/group_id），别混。
+func TestProbeThresholdColumnRefsAbsent(t *testing.T) {
+	scoped := 0
+	for _, lit := range repoStringLiterals(t) {
+		collapsed := stripSQLWhitespace(lit)
+		if !strings.Contains(collapsed, "PROBE_RULE") {
+			continue
+		}
+		scoped++
+		require.NotContains(t, collapsed, "DEGRADED_THRESHOLD",
+			"probe_rules 的 degraded_threshold 列已被 0013 删除：任何引用都是 42703（%s）", collapsed)
+	}
+	require.Greater(t, scoped, 5, "前提：真的扫到了 probe 表的语句（否则本门禁在比对空气）")
+
+	src := repoSourceWithoutComments(t)
+	require.Zero(t, strings.Count(src, "DegradedThreshold"),
+		"repository 生产代码不得再有 DegradedThreshold 标识符（列已删，语义在 labels 里）")
+	require.Zero(t, strings.Count(src, "DegradedOnly"),
+		"DegradedOnly 过滤位已被 LabelFilter 取代（旧符号归零是 A17 的一条）")
 }
 
 // TestProbeBasePredicateSingleSource 是 **A8** 的源码门（spec §5.1）：服务域基座谓词

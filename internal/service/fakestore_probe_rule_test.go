@@ -80,13 +80,16 @@ type fakeStoreProbeRules struct {
 	probeAccountConditionsErr error
 	probeAccountConditionsIDs []int64
 
-	// probeFreshDegraded / probeFreshDegradedErr 是 labels 现算判据
-	// （HasFreshDegradedCondition）的返回与故障注入；probeFreshDegradedIDs 记录
-	// 每次收到的账号（「labels 走的是 fresh 判据而不是状态列表的 degraded 筛选」
-	// 只能在这个替身边界上钉住）。
-	probeFreshDegraded    bool
-	probeFreshDegradedErr error
-	probeFreshDegradedIDs []int64
+	// probeLabels / probeLabelsErr 是 labels 现算判据（AccountConditionLabels）的
+	// 返回与故障注入；probeConditionLabelIDs 记录每次收到的账号（「labels 走的是 fresh
+	// 判据而不是状态列表的 label 筛选」只能在这个替身边界上钉住）。
+	//
+	// 替身的返回值就是**求值结果**（key → value）：求值本身（Match / SQL 谓词）是
+	// domain 与仓储 SQL 的事实，由 domain 单测与 PG 用例钉住；这里只钉「服务面问的是
+	// 哪一问、搬得对不对」。
+	probeLabels            map[string]string
+	probeLabelsErr         error
+	probeConditionLabelIDs []int64
 }
 
 // ListProbeRules 见 ProbeRuleStore。
@@ -132,6 +135,9 @@ func (f *fakeStore) probeRuleRow(rule domain.ProbeRule) repository.ProbeRuleRow 
 
 // errFakeTargetsCorrupt 模拟 domain.ParseTargets 的错误（只用于替身）。
 var errFakeTargetsCorrupt = errorString("probe targets: fake corrupt value")
+
+// errFakeLabelsCorrupt 是 labels 脏值的独立注入点（与 targets 不同位）。
+var errFakeLabelsCorrupt = errorString("probe labels: fake corrupt value")
 
 // errorString 是测试用的最小 error 实现（避免为一行引入 errors.New 的包级变量
 // 命名冲突）。
@@ -295,16 +301,20 @@ func (f *fakeStore) ListAccountConditions(_ context.Context, accountID int64) ([
 	return f.probeAccountConditions, nil
 }
 
-// HasFreshDegradedCondition 见 ProbeRuleStore。
+// AccountConditionLabels 见 ProbeRuleStore。
 //
-// 替身只回一个布尔：fresh 判据（probed_at + 双向 fencing）是**仓储 SQL 的事实**，
-// 由 PG 用例钉住（account_conditions_repo_test.go / probe_rule_conditions_pg_test.go）；
-// 这里要钉的是「服务面问的是哪一问」——labels 必须走本方法，不再借道
-// ListProbeRuleStates 的 degraded 筛选（P7-F1）。
-func (f *fakeStore) HasFreshDegradedCondition(_ context.Context, accountID int64) (bool, error) {
-	f.probeFreshDegradedIDs = append(f.probeFreshDegradedIDs, accountID)
-	if f.probeFreshDegradedErr != nil {
-		return false, f.probeFreshDegradedErr
+// 替身只回求值结果：fresh 判据（probed_at + 双向 fencing）与 label 求值是**仓储 SQL
+// 的事实**，由 PG 用例钉住（account_conditions_repo_test.go /
+// probe_rule_conditions_pg_test.go）；这里要钉的是「服务面问的是哪一问」——labels 必须
+// 走本方法，不再借道 ListProbeRuleStates 的 label 筛选（P7-F1）。
+func (f *fakeStore) AccountConditionLabels(_ context.Context, accountID int64) (map[string]string, error) {
+	f.probeConditionLabelIDs = append(f.probeConditionLabelIDs, accountID)
+	if f.probeLabelsErr != nil {
+		return nil, f.probeLabelsErr
 	}
-	return f.probeFreshDegraded, nil
+	out := make(map[string]string, len(f.probeLabels))
+	for k, v := range f.probeLabels {
+		out[k] = v
+	}
+	return out, nil
 }

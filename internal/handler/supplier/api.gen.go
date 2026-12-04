@@ -840,13 +840,28 @@ type ModelMappingEntryMode string
 // ProbeConditionStatus 三态：true = 成立；false = 确定性否证；unknown = 本次没测出来（不是 false）
 type ProbeConditionStatus string
 
+// ProbeLabelSpec 单条 label 的声明。未知字段/缺字段/非法文法一律 400（fail-closed）。
+type ProbeLabelSpec struct {
+	// Value label 值（小写开头；`[a-z0-9_-]`，≤32 字节）
+	Value string `json:"value"`
+
+	// When 判据。三条事实的语义：`min_consecutive_failures` ⇒ `consecutive_failures >= N` （任何 kind 都自增）；`min_consecutive_answer_failures` ⇒ **`kind = 'answer'` 且** `consecutive_answer_failures >= N`（kind 前置项是硬要求： 非 answer 规则上该计数会**保持前值**，没有前置项会让陈旧计数命中）； `min_latency_ms` ⇒ `latency_ms >= N`（所有 kind 都记时延）。 未知事实键 ⇒ 400。
+	When ProbeLabelWhen `json:"when"`
+}
+
+// ProbeLabelWhen 判据（1..3 条事实，**AND** 关系）。事实词表**封闭**——不做 label 的表达式 DSL （spec §2 非目标）。值必须是 ≥1 的整数（阈值 0 会让判据恒真 ⇒ 该 label 命中每一行）。
+type ProbeLabelWhen map[string]int
+
+// ProbeLabels 以 label key 为键的对象（对象天然保证 key 唯一；每条规则最多 8 条）。 key 文法 `^[a-z][a-z0-9]*(\.[a-z0-9]+)+$`（至少一段命名空间，如 `probe.quality`）。 空对象 = 该规则不声明任何 label（合法状态）。
+type ProbeLabels map[string]ProbeLabelSpec
+
+// ProbeLabelsView **服务端派生**的 label 求值结果（key → value，**从不落库**）：该行状态事实命中的 规则声明。空对象 = 无 label。判据唯一实现在 `domain.ProbeLabels.Match`，SQL 侧的 过滤谓词与之等价（真库对撞锚定）。
+type ProbeLabelsView map[string]string
+
 // ProbeRule defines model for ProbeRule.
 type ProbeRule struct {
 	CreatedAt time.Time `json:"created_at"`
-
-	// DegradedThreshold **降智阈值**（连续答错几次算降智）：`kind=answer` 时 1..100，缺省 3；其它 kind 必须为 0 （0010 的双向 CHECK）。它是 `degraded` 派生的唯一旋钮——阈值下沉到规则之后， 同一账号在两条 answer 规则下可以得到两个不同的降智结论。
-	DegradedThreshold int  `json:"degraded_threshold"`
-	Enabled           bool `json:"enabled"`
+	Enabled   bool      `json:"enabled"`
 
 	// ExpectRegex 空串 = 只要求 probe 成功；非空 = RE2 匹配 output_preview。kind != answer 时必须为空
 	ExpectRegex string `json:"expect_regex"`
@@ -860,6 +875,12 @@ type ProbeRule struct {
 
 	// Kind 断言形态；缺省 answer
 	Kind ProbeRuleKind `json:"kind"`
+
+	// Labels **规则声明的 label**（读面原样回显；库内无法解析时返回 `{}`，见 `labels_corrupt`）。 上一单的规则级阈值列（`degraded_threshold`）已随 `0013_probe_threshold_contract` 物理删除——它的语义现在就是 `probe.quality` 那条 label 的 `when.min_consecutive_answer_failures`。
+	Labels ProbeLabels `json:"labels"`
+
+	// LabelsCorrupt **只读标记**：库内 `labels` 无法解析（键是动态的，逐键形状无 DB 约束，脏值可达）。 为真时 `labels` 返回 `{}` 且行为面（保存/测试）**拒跑**（400）；worker 跳过该 规则并在 `/ops/workers` 的 `probeRules.labels_corrupt` 计数。与 `targets_corrupt` 是两个独立位（成因与处置都不同）。
+	LabelsCorrupt bool `json:"labels_corrupt"`
 
 	// LatencyBudgetMs kind=latency 的时延预算（毫秒，≥1）；其它 kind 必须为 0（DB CHECK 双向等价）
 	LatencyBudgetMs int    `json:"latency_budget_ms"`
@@ -891,9 +912,6 @@ type ProbeRuleFormat string
 
 // ProbeRuleInput 建/改规则的请求体。**不含 owner_uid / revision / 时间戳**
 type ProbeRuleInput struct {
-	// DegradedThreshold 降智阈值。`kind=answer` 时缺省 3、必须在 1..100；其它 kind 缺省 0 且必须为 0。 越界/错配 ⇒ 400（DB 的 CHECK 只是兜底）。
-	DegradedThreshold *int `json:"degraded_threshold,omitempty"`
-
 	// Enabled 缺省 true
 	Enabled *bool `json:"enabled,omitempty"`
 
@@ -908,6 +926,9 @@ type ProbeRuleInput struct {
 
 	// Kind 缺省 answer
 	Kind *ProbeRuleKind `json:"kind,omitempty"`
+
+	// Labels 规则声明的 label（缺省 = `{}`，即不打任何 label）。**服务端不种子**：新建 answer 规则默认带 `probe.quality=degraded` 是**前端**的表单初值——服务端再造一个 隐式默认就是第二份口径。非法 key/value/事实/阈值/条数 ⇒ 400，文案点名哪条 label 哪个字段。
+	Labels *ProbeLabels `json:"labels,omitempty"`
 
 	// LatencyBudgetMs kind=latency 时必填 ≥1；其它 kind 缺省 0 且必须为 0
 	LatencyBudgetMs *int   `json:"latency_budget_ms,omitempty"`
@@ -944,7 +965,7 @@ type ProbeRuleRunResult struct {
 	Verdict *ProbeRuleVerdict  `json:"verdict"`
 }
 
-// ProbeRuleState 一个「账号 × 规则」状态格。**只存最新观测事实**，不存历史、也不存结论。 它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。 两个计数 + 七个事实列（availability/assertion/latency/status_code/error_class/ preview_truncated/probed_at）是条件投影与 `degraded` 派生的唯一输入； 0011_probe_legacy_contract 之后**没有** `outcome`/`reason` 镜像列。
+// ProbeRuleState 一个「账号 × 规则」状态格。**只存最新观测事实**，不存历史、也不存结论。 它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。 两个计数 + 七个事实列（availability/assertion/latency/status_code/error_class/ preview_truncated/probed_at）是条件投影与 `labels` 派生的唯一输入； 0011_probe_legacy_contract 之后**没有** `outcome`/`reason` 镜像列。
 type ProbeRuleState struct {
 	AccountId int64 `json:"account_id"`
 
@@ -963,12 +984,12 @@ type ProbeRuleState struct {
 	// ConsecutiveFailures **所有** fail 的连续次数（含凭据/限流等未拿到答案的情形）
 	ConsecutiveFailures int `json:"consecutive_failures"`
 
-	// Degraded **服务端派生值，从不落库**：`该行所属规则的 degraded_threshold > 0` （= `kind=answer`）且 `consecutive_answer_failures >= 该阈值`。 阈值随规则配置，同一账号在两条 answer 规则下可以有不同结论。 不参与路由/调度，不摘账号。
-	Degraded bool `json:"degraded"`
-
 	// ErrorClass 固定错误文案（domain.ProbeError* 白名单）；成功路径恒空串。**不新增**自由文本
 	ErrorClass       string `json:"error_class"`
 	IdentityRevision *int64 `json:"identity_revision,omitempty"`
+
+	// Labels **服务端派生值，从不落库**：该行所属规则**声明的** labels 在这一行事实上的 求值结果（`domain.ProbeLabels.Match`）。判据随规则声明走，同一账号在两条规则下 可以有完全不同的 label 集合。不参与路由/调度，不摘账号。 本面**不判新鲜度**（状态格快照面，与现状一致）——与 `/accounts/{id}/conditions` 的 `labels`（坐在 fresh 片段上）是两套新鲜度语义。
+	Labels ProbeLabelsView `json:"labels"`
 
 	// LatencyMs 本次探测实测时延（毫秒；本地失败也记实测值）
 	LatencyMs int64 `json:"latency_ms"`
@@ -998,7 +1019,7 @@ type ProbeRuleStateListResponse struct {
 	Total int64            `json:"total"`
 }
 
-// ProbeRuleVerdict 判定旁注（**不落库**：规则测试不推进状态机）。它只含**观测事实** + 服务端派生的 `degraded`——没有 outcome/reason：结论在读取时由事实与该规则的阈值派生。
+// ProbeRuleVerdict 判定旁注（**不落库**：规则测试不推进状态机）。它只含**观测事实** + 服务端派生的 `labels`——没有 outcome/reason：结论在读取时由事实与该规则声明的 label 派生。
 type ProbeRuleVerdict struct {
 	// AssertionStatus 该规则的断言是否成立（kind 决定断言形态）
 	AssertionStatus ProbeConditionStatus `json:"assertion_status"`
@@ -1008,11 +1029,11 @@ type ProbeRuleVerdict struct {
 	ConsecutiveAnswerFailures int                  `json:"consecutive_answer_failures"`
 	ConsecutiveFailures       int                  `json:"consecutive_failures"`
 
-	// Degraded **派生值**（不落库）：`规则 degraded_threshold > 0`（= `kind=answer`）且 `consecutive_answer_failures >= 该阈值`。阈值来自规则本身，本端点不提供全局默认值。
-	Degraded bool `json:"degraded"`
-
 	// ErrorClass 固定错误文案（domain.ProbeError* 白名单）；成功路径恒空串
 	ErrorClass string `json:"error_class"`
+
+	// Labels **派生值**（不落库）：该规则**声明的** labels 在本次观测事实上求值的结果。 判据与 kind 都来自规则本身（旁注没有落库行），本端点不提供任何全局默认值。
+	Labels ProbeLabelsView `json:"labels"`
 
 	// LatencyMs 本次探测实测时延（毫秒）
 	LatencyMs int64 `json:"latency_ms"`
@@ -1451,9 +1472,11 @@ type GetSupplierGroupsParamsOrder string
 type GetSupplierProbeRuleStatesParams struct {
 	RuleId    *int64 `form:"rule_id,omitempty" json:"rule_id,omitempty"`
 	AccountId *int64 `form:"account_id,omitempty" json:"account_id,omitempty"`
-	Degraded  *bool  `form:"degraded,omitempty" json:"degraded,omitempty"`
-	Limit     *int   `form:"limit,omitempty" json:"limit,omitempty"`
-	Offset    *int   `form:"offset,omitempty" json:"offset,omitempty"`
+
+	// Label 只看命中该 label 的格子（`key=value`；判据同管理面）
+	Label  *string `form:"label,omitempty" json:"label,omitempty"`
+	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *int    `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
 // GetSupplierSettlementsParams defines parameters for GetSupplierSettlements.
@@ -2563,11 +2586,11 @@ func (siw *ServerInterfaceWrapper) GetSupplierProbeRuleStates(w http.ResponseWri
 		return
 	}
 
-	// ------------- Optional query parameter "degraded" -------------
+	// ------------- Optional query parameter "label" -------------
 
-	err = runtime.BindQueryParameter("form", true, false, "degraded", r.URL.Query(), &params.Degraded)
+	err = runtime.BindQueryParameter("form", true, false, "label", r.URL.Query(), &params.Label)
 	if err != nil {
-		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "degraded", Err: err})
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "label", Err: err})
 		return
 	}
 

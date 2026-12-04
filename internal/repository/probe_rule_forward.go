@@ -114,8 +114,8 @@ func (r *Repository) ListAccountConditions(ctx context.Context, accountID int64)
 	return r.AccountConditions.ListAccountConditions(ctx, accountID)
 }
 
-// HasFreshDegradedCondition 见 AccountConditionsRepo.HasFreshDegradedCondition
+// AccountConditionLabels 见 AccountConditionsRepo.AccountConditionLabels
 // （labels 的现算判据；与条件聚合同一 fresh 片段）。
-func (r *Repository) HasFreshDegradedCondition(ctx context.Context, accountID int64) (bool, error) {
-	return r.AccountConditions.HasFreshDegradedCondition(ctx, accountID)
+func (r *Repository) AccountConditionLabels(ctx context.Context, accountID int64) (map[string]string, error) {
+	return r.AccountConditions.AccountConditionLabels(ctx, accountID)
 }

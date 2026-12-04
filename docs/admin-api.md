@@ -1311,7 +1311,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 | `GET/POST /api/admin/probe-rules` | 列表 / 创建 |
 | `PUT/DELETE /api/admin/probe-rules/{id}` | 全量更新（revision 因此推进，旧状态格随之作废）/ 删除（状态格级联） |
 | `POST /api/admin/probe-rules/{id}/run` | **人工试跑**：不落库、不推进状态机，回执带上游原文（`test`）与事实旁注（`verdict`）；无可探账号时 `skipped=true` 且两者为 `null` |
-| `GET /api/admin/probe-rules/states` | 账号 × 规则状态格（分页）；参数 `rule_id` / `account_id` / `degraded` / `limit` / `offset` |
+| `GET /api/admin/probe-rules/states` | 账号 × 规则状态格（分页）；参数 `rule_id` / `account_id` / `label` / `limit` / `offset`；`label=key=value`（非法文法 ⇒ 400） |
 | `GET /api/admin/accounts/{id}/conditions` | 账号级条件投影（`items` = 批末快照，`labels` = 现算派生标签） |
 
 **规则字段**（`ProbeRule` / `ProbeRuleInput`）：
@@ -1322,15 +1322,15 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 | `format` | enum | 四种文本格式（`openai-images` / `openai-search` 不进规则面） |
 | `kind` | enum | `answer` / `reachability` / `latency`；`kind != answer` 时 `expect_regex` 必须为空 |
 | `latency_budget_ms` | integer | `kind=latency` 必填 ≥1；其它 kind 必须为 0（DB CHECK 双向等价） |
-| **`degraded_threshold`** | integer | **降智阈值**：连续答错几次算降智。`kind=answer` 时 1..100、缺省 **3**；其它 kind 必须为 0（`0` = 不适用，**不是**"每次都降智"）。阈值是「降智」的唯一旋钮：同一账号在两条 `answer` 规则下可以得出两个不同结论 |
+| **`labels`** | object | **规则声明的 label**（`key → {value, when}`）：key 形如 `probe.quality`（至少一段命名空间），value `[a-z][a-z0-9_-]{0,31}`，每条规则 ≤8 条。`when` 是 1..3 条**事实**的 AND，词表**封闭**：`min_consecutive_failures`（连续失败 ≥N）、`min_consecutive_answer_failures`（**`kind=answer` 且**连续答错 ≥N）、`min_latency_ms`（时延 ≥N）；阈值必须 ≥1。缺省 `{}` = 这条规则不打任何 label（**服务端不种子**：新建 answer 规则默认带 `probe.quality=degraded` 是控制台的表单初值）。非法 key/value/事实/阈值/条数 ⇒ 400 且文案点名哪条 label 哪个字段。库内无法解析时读面返回 `{}` + `labels_corrupt=true` |
 | `expect_regex` | string | 空串 = 只要求 probe 成功；非空须为可编译的 RE2 |
 
-**状态格**（`ProbeRuleState`）只装**观测事实**，不装结论：`availability_status` / `assertion_status` / `latency_ms` / `status_code` / `error_class` / `preview_truncated` / `probed_at`（可空：本版本之前的行没有真观测时刻）+ 两个计数（`consecutive_failures` / `consecutive_answer_failures`）+ 服务端派生的 `degraded`。**`outcome` / `reason` 已删除**（迁移 `0011_probe_legacy_contract`），`degraded` 从不落库：`degraded ≡ kind='answer' AND consecutive_answer_failures >= degraded_threshold`，阈值取自**该行所属规则**。
+**状态格**（`ProbeRuleState`）只装**观测事实**，不装结论：`availability_status` / `assertion_status` / `latency_ms` / `status_code` / `error_class` / `preview_truncated` / `probed_at`（可空：本版本之前的行没有真观测时刻）+ 两个计数（`consecutive_failures` / `consecutive_answer_failures`）+ 服务端派生的 `labels`（key → value）。**`outcome` / `reason` 已删除**（迁移 `0011_probe_legacy_contract`），`labels` 从不落库：它是「该行事实 + 该行所属规则**声明的** label」的求值结果（判据词表同上，`min_consecutive_answer_failures` 带 `kind=answer` 前置项）。
 
 - `pass` 会把两个计数清零 ⇒ `consecutive_answer_failures > 0` 已隐含「当前结论不是 pass」，派生谓词不再看断言列。
-- 答错（probe 成功、断言不成立）只推进两个计数、`error_class` 为空；凭据过期/超时/上游错误等**永久性条件**只推进 `consecutive_failures`，不计入降智。
+- 答错（probe 成功、断言不成立）只推进两个计数、`error_class` 为空；凭据过期/超时/上游错误等**永久性条件**只推进 `consecutive_failures`，不计入 `consecutive_answer_failures`（因此不会命中 `min_consecutive_answer_failures` 这类 label）。
 - 预览被截断 ⇒ `preview_truncated=true`、`assertion_status=unknown`（不可判定，不当作答错）。
-- 账号级 `labels` 只认 **fresh** 行（`probed_at` 非空 + 双向 fencing），与 `items` 同一份判据。
+- 账号级 `labels` 只认 **fresh** 行（`probed_at` 非空 + 双向 fencing），与 `items` 同一份判据；同一 key 多值时取**最小 `rule_id`** 的声明（确定性 tie-break）。
 
 
 ## 路由观测 Routing

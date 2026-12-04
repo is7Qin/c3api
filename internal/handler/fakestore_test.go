@@ -28,13 +28,16 @@ import (
 type fakeStore struct {
 	mu sync.Mutex
 	// 探测规则子面（spec probe-conditions；方法见 fakestore_probe_rule_test.go）。
-	probeRules         []domain.ProbeRule
-	probeRulesByID     map[int64]domain.ProbeRule
-	probeRuleCorrupt   map[int64]bool // 库内 targets 脏值（读面返回 targets={} + corrupt）
-	probeRuleCreated   *domain.ProbeRule
-	probeRuleCreateErr error
-	probeRuleDeleted   int64
-	probeRuleStates    []domain.ProbeRuleState
+	probeRules       []domain.ProbeRule
+	probeRulesByID   map[int64]domain.ProbeRule
+	probeRuleCorrupt map[int64]bool // 库内 targets 脏值（读面返回 targets={} + corrupt）
+	// probeRuleLabelsCorrupt 是库内 labels 脏值：读面返回 labels={} + labels_corrupt。
+	// 与 targets 的脏值位**互相独立**（spec §4.2：两件事的成因与处置都不同）。
+	probeRuleLabelsCorrupt map[int64]bool
+	probeRuleCreated       *domain.ProbeRule
+	probeRuleCreateErr     error
+	probeRuleDeleted       int64
+	probeRuleStates        []domain.ProbeRuleState
 	// probeRuleStateQueries 记录每次 ListProbeRuleStates 收到的 query（handler 层
 	// 「query 参数有没有被丢掉」的唯一断言面；见 fakestore_probe_rule_test.go）。
 	probeRuleStateQueries []repository.ProbeRuleStateQuery
@@ -49,15 +52,15 @@ type fakeStore struct {
 	probeAccountConditions    []domain.AccountCondition
 	probeAccountConditionsErr error
 	probeAccountConditionsIDs []int64
-	// probeFreshDegraded 是 labels 现算判据（HasFreshDegradedCondition）的返回：
-	// fresh 判据本身是仓储 SQL 的事实，handler 面只验它被搬成 probe.quality=degraded。
-	probeFreshDegraded    bool
-	probeFreshDegradedErr error
-	probeFreshDegradedIDs []int64
-	tpls                  map[int64]*domain.Template
-	accs                  map[int64]*domain.Account
-	groups                map[int64]*domain.Group
-	accGroups             map[int64][]int64 // accountID → groupIDs（账号侧绑定，Set/GetAccountGroups）
+	// probeLabels 是 labels 现算判据（AccountConditionLabels）的返回：
+	// 求值本身是仓储 SQL/domain 的事实，handler 面只验它被原样搬进响应的 `labels`。
+	probeLabels            map[string]string
+	probeLabelsErr         error
+	probeConditionLabelIDs []int64
+	tpls                   map[int64]*domain.Template
+	accs                   map[int64]*domain.Account
+	groups                 map[int64]*domain.Group
+	accGroups              map[int64][]int64 // accountID → groupIDs（账号侧绑定，Set/GetAccountGroups）
 	// proxies 出口代理条目（spec-proxy-pool M1b）：软删只置 deletedAt，读面过滤。
 	proxies map[int64]*fakeProxyRow
 	// proxyCreateErr/proxyUpdateErr 注入代理写面的仓储错误：owner 内唯一索引冲突的

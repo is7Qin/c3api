@@ -477,28 +477,28 @@ func TestIsBootstrapRaceErrorCodeSet(t *testing.T) {
 	require.False(t, isBootstrapRaceError(errors.New("network error")), "非 pgconn 错误不误判")
 }
 
-// TestUsageLogColumnDefsStopAtBaseline usage_logs 的列事实源**冻在 0001**：0013 的
+// TestUsageLogColumnDefsStopAtBaseline usage_logs 的列事实源**冻在 0001**：0015 的
 // 两列 1h 缓存写事实由迁移 + bootstrap-only 幂等 ALTER 提供（见
 // internal/db/migrate 的 TestUsageLogCacheTTLAlterMatchesMigration 与
-// TestUsageLogEntColumnsCoveredBy0013）。往这里追加列会让 0001 重新生成、checksum
+// TestUsageLogEntColumnsCoveredBy0015）。往这里追加列会让 0001 重新生成、checksum
 // 漂移 ⇒ 已发布库启动门 NotReady。
 func TestUsageLogColumnDefsStopAtBaseline(t *testing.T) {
 	joined := strings.Join(usageLogColumnDefs, "\n")
 	for _, column := range []string{"cache_creation_1h_tokens", "price_cache_creation_1h_millis"} {
 		require.NotContains(t, joined, column,
-			"0013 加的列不得回流到 0001 的生成器输入（usageLogColumnDefs）：%s", column)
+			"0015 加的列不得回流到 0001 的生成器输入（usageLogColumnDefs）：%s", column)
 	}
 }
 
 // TestUsageLogCopyColumnsFrozen COPY 列清单是**0001 形状的声明性锚**（35 列，
-// COPY 不写 id）：它不描述 0013 之后 usage_logs 的物理形状——两列 1h 事实不在这里。
-// 冻结它防两条同型风险：① 有人把 0013 的列加进来（连带 0001 生成器输入漂移）；
+// COPY 不写 id）：它不描述 0015 之后 usage_logs 的物理形状——两列 1h 事实不在这里。
+// 冻结它防两条同型风险：① 有人把 0015 的列加进来（连带 0001 生成器输入漂移）；
 // ② 有人把「COPY 是生产写路径」当真而按它对齐物理列。生产写入是 ent CreateBulk
 // （字段名展开），**无** COPY 路径（spec §R7.2）。
 func TestUsageLogCopyColumnsFrozen(t *testing.T) {
 	require.Len(t, usageLogCopyColumns, 35,
 		"COPY 列数冻结在 0001 形状（34→35 是 commit_state 交付事实列）")
 	joined := strings.Join(usageLogCopyColumns, "\n")
-	require.NotContains(t, joined, "cache_creation_1h_tokens", "0013 的列不进 0001 形状锚")
-	require.NotContains(t, joined, "price_cache_creation_1h_millis", "0013 的列不进 0001 形状锚")
+	require.NotContains(t, joined, "cache_creation_1h_tokens", "0015 的列不进 0001 形状锚")
+	require.NotContains(t, joined, "price_cache_creation_1h_millis", "0015 的列不进 0001 形状锚")
 }

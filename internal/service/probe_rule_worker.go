@@ -9,7 +9,7 @@ package service
 // 每次 tick、每条启用规则：
 //
 //	抢规则的跨实例锁（C4）
-//	  → targets 解析失败？整条跳过 + targets_corrupt + 推进它的历史命中集到期
+//	  → targets / labels 解析失败？整条跳过 + targets_corrupt / labels_corrupt + 推进它的历史命中集到期
 //	  → 一次 DueAndMissing 取候选（选择器三维 AND/OR；含从未探测过的账号，B1）
 //	  → 逐个账号跑 ProbeAccountForRule（内部两道准入 C2/C1）
 //	  → 真探过的写状态格（domain.Observe 是唯一判定）；被跳过的一次批量推进 next_due_at
@@ -22,9 +22,10 @@ package service
 //     锁失败 ⇒ 本 tick 完全不碰这条规则（别的实例在跑，它会推进 next_due_at）
 //     预算不足 ⇒ **必须**推进 next_due_at（否则同账号每 tick 重试，永久饥饿）
 //  2. 跳过推进必须**一次批量 UPDATE**，不在循环里逐条写。
-//  3. targets 脏值 **fail-closed**：绝不当成空选择器（空 = 该 owner 全部账号，
-//     那正是 U2 要消灭的 fail-open）。它由 ProbeRuleRow.TargetsErr 逐条携带，
-//     只影响这一条规则。
+//  3. targets / labels 脏值 **fail-closed**：绝不当成空值（空 targets = 该 owner 全部
+//     账号，那正是 U2 要消灭的 fail-open；空 labels 则是「这条规则不打任何 label」）。
+//     它们由 ProbeRuleRow.TargetsErr / LabelsErr 逐条携带，只影响这一条规则，并各自
+//     有自己的计数（合并计数会让运维读到混成因的数字）。
 
 import (
 	"context"
@@ -80,14 +81,16 @@ type ruleProber interface {
 	probeRuleCounters() *probeRuleStats
 }
 
-// probeRuleStats 是规则巡检的八计数（spec §7；全部原子计数，零锁快照）。
+// probeRuleStats 是规则巡检的九计数（spec probe-labels-picker §7；全部原子计数，零锁快照）。
 //
 // 口径：
 //   - probed 只统计 SaveState **成功**的行（跳过/失败行不计数，也不推进 probed_at）；
 //   - skipped_budget / skipped_flight 是两个**不同**资源原因（字节预算 / 账号单飞）；
 //   - lock_missed 是跨实例锁被占（本 tick 完全不碰该规则）；
 //   - local_unusable 是「规则 × 账号」本地不可用（账号已删/模型不适用/凭据缺失）；
-//   - targets_corrupt 是库内 targets 解析失败的规则被整条跳过；
+//   - targets_corrupt / labels_corrupt 是两个**不同脏值**导致的整条跳过。两者必须是
+//     独立的计数位（spec §7 / 评审 I4）：复用一个位会让运维读到的数字混两种成因，
+//     而它们的处置（改选择器 vs 改 label 声明）完全不同；
 //   - conditions_refreshed 是重算成功覆盖的账号数，conditions_deleted 是重算删掉的
 //     条件行数（「已无 fresh 观测」）。
 type probeRuleStats struct {
@@ -97,6 +100,7 @@ type probeRuleStats struct {
 	lockMissed          atomic.Int64
 	localUnusable       atomic.Int64
 	targetsCorrupt      atomic.Int64
+	labelsCorrupt       atomic.Int64
 	conditionsRefreshed atomic.Int64
 	conditionsDeleted   atomic.Int64
 }
@@ -110,6 +114,7 @@ type ProbeRuleRunnerStats struct {
 	LockMissed          int64 `json:"lock_missed"`
 	LocalUnusable       int64 `json:"local_unusable"`
 	TargetsCorrupt      int64 `json:"targets_corrupt"`
+	LabelsCorrupt       int64 `json:"labels_corrupt"`
 	ConditionsRefreshed int64 `json:"conditions_refreshed"`
 	ConditionsDeleted   int64 `json:"conditions_deleted"`
 }
@@ -126,6 +131,7 @@ func (s *probeRuleStats) snapshot() ProbeRuleRunnerStats {
 		LockMissed:          s.lockMissed.Load(),
 		LocalUnusable:       s.localUnusable.Load(),
 		TargetsCorrupt:      s.targetsCorrupt.Load(),
+		LabelsCorrupt:       s.labelsCorrupt.Load(),
 		ConditionsRefreshed: s.conditionsRefreshed.Load(),
 		ConditionsDeleted:   s.conditionsDeleted.Load(),
 	}
@@ -188,16 +194,27 @@ func (w *probeRuleWorker) Tick(ctx context.Context) {
 			w.advanceCorruptRuleDue(ctx, row)
 			continue
 		}
+		if row.LabelsErr != nil {
+			// 脏 labels：同样整条跳过。为什么不「当成没有 label 继续探」——探测结果会
+			// 被写成状态行，而该规则的 label 声明不可读意味着**读面无法解释这一行**
+			// （它的 label 集合是不确定的）。与 targets 同一条 fail-closed 纪律，但计数
+			// 独立：两种脏值的处置完全不同（改选择器 vs 改 label 声明）。
+			w.stats.labelsCorrupt.Add(1)
+			w.advanceCorruptRuleDue(ctx, row)
+			continue
+		}
 		w.runRule(ctx, row.Rule, now)
 	}
 }
 
-// advanceCorruptRuleDue 把一条脏规则的**历史命中集**到期推进一个 tick。
+// advanceCorruptRuleDue 把一条脏规则（targets 或 labels 不可读）的**历史命中集**到期
+// 推进一个 tick。
 //
 // 为什么需要它：脏规则本 tick 一个账号都探不了，若什么都不做，它历史命中集里的
 // 账号会一直停在「已到期」。推进不改变任何判定（只写 next_due_at/observed_at，
 // 不写 probed_at），语义是诚实的：「这一轮我们没探它们」。账号集合取历史命中集
 // 而不是当前目标集——脏值意味着**没有**可用的目标集，而历史命中集是可读的事实。
+// labels 脏值复用同一条路径：它同样让整条规则本 tick 一个账号都探不了。
 //
 // 上限沿用 maxAccountsPerTickPerRule：脏规则的推进不该比正常规则的一批更重；
 // 超过的部分下个 tick 继续推进（幂等，无饥饿）。

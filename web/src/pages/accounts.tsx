@@ -1903,9 +1903,10 @@ export default function Accounts() {
           <ScrollArea className="min-h-0 flex-1 px-6 py-4">
             <div className="space-y-4">
             {/* —— 探测条件投影（spec probe-conditions §4.2）：两个数据源并列展示 ——
-                `items` = 批末快照（每个 type 至多一行），`labels` = 现算派生标签。
-                两者允许在 ≤1 个 interval 内不一致，所以不在这里做对账/告警；只有
-                「降智」这条 label 用警示色（它是唯一会驱动人工处置的一条）。 */}
+                `items` = 批末同步的条件行（每个 type 至多一行），`labels` = 现算派生
+                标签。两者允许在 ≤1 个 interval 内不一致，所以不在这里做对账/告警。
+                label 一律 `key=value` 渲染：这里全部是**命中态**，所以统一给高亮边框，
+                没有任何 label 独占颜色或措辞。 */}
             {!isSupplierScope && (
               <div className="space-y-2 rounded-lg border p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1914,11 +1915,11 @@ export default function Accounts() {
                     {labelEntries(conditionsQ.data?.labels).map(entry => (
                       <Badge
                         key={entry.key}
-                        variant="secondary"
-                        className={cn(entry.degraded ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400' : 'text-muted-foreground')}
-                        title={entry.degraded ? t('probeConditions.degradedHint') : `${entry.key}=${entry.value}`}
+                        variant="outline"
+                        className="border-foreground/40 font-mono text-[10px]"
+                        title={`${entry.key}=${entry.value}`}
                       >
-                        {entry.degraded ? t('probeConditions.degraded') : `${entry.key}=${entry.value}`}
+                        {entry.key}={entry.value}
                       </Badge>
                     ))}
                   </div>

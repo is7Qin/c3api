@@ -20,11 +20,11 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
 - **`testdata/0001.catalog.txt` 由本工具重写**，不要手改。
 - **未注册的分区父表会生成失败**（`unregisteredPartitionParent`）：给表加分区的正确姿势是先在
   catalog 注册，否则 `-check` 与生成都会红。
-- **baseline 表加列**（先例 `0012_price_cache_ttl` 的 `price_entries.cache_write_1h_per_m`）：
+- **baseline 表加列**（先例 `0014_price_cache_ttl` 的 `price_entries.cache_write_1h_per_m`）：
   列登记 `repository.PostBaselineColumns()`（生成器据此从 0001 裁列）、迁移文件登记
   `gen/request_patch_test.go` 的 `postBaselineUpFiles`，二者由
   `TestPostBaselineMigrationsMatchDeclaredColumns` 双向钉住。
-- **分区父表加列不登记 `postBaselineUpFiles`**（先例 `0013_usage_log_cache_ttl`，0003 判例）：
+- **分区父表加列不登记 `postBaselineUpFiles`**（先例 `0015_usage_log_cache_ttl`，0003 判例）：
   列事实源是冻结的 0001 defs，物理列由该迁移 + bootstrap-only 幂等 ALTER 提供；登记进来会同时
   污染裁列清单与互锁结果。
 - **它是离线工具链，不是运行期包**。

@@ -19,6 +19,11 @@ package repository
 // 逐条携带错误），以及把选择器翻译成 SQL 谓词（probeTargetPredicate）。三维语义
 // （维度内 OR、维度间 AND、空维不设限、fail-closed）全部在谓词里，别的文件不许
 // 再拼第二份——两份谓词是本规格最贵的错误来源（详见 probeTargetPredicate 注释）。
+//
+// label（`labels`，spec probe-labels-picker §4.2）同理：本文件只负责把它**读出来
+// 解析**（`domain.ParseLabels`，失败逐条携带 LabelsErr）与**落库序列化**
+// （`domain.MarshalLabels`）。判据（`Match`）与写面校验（`NormalizeLabels`）都不在
+// 这一层——数据层不解释 label 的语义。
 
 import (
 	"context"
@@ -46,17 +51,25 @@ type ProbeRuleRepo struct {
 // 展示面给 targets_corrupt=true，行为面（跑一次/成员校验）fail-closed 返回 400。
 //
 // Rule.TargetsCorrupt 与 TargetsErr != nil **同点置位**（见 scanProbeRuleRow）。
+//
+// LabelsErr 是同一套处置的**第二个脏值位**（spec probe-labels-picker §4.2）：`labels`
+// 的键是动态的，逐键形状无法用静态 CHECK 表达（0012 只兜 `jsonb_typeof='object'`），
+// 因此脏值真的可达。两件事必须分开携带：一条规则可能 targets 好而 labels 坏（或反之），
+// 合并会把成因报错给运维。
 type ProbeRuleRow struct {
 	Rule       domain.ProbeRule
 	TargetsErr error
+	LabelsErr  error
 }
 
 // probeRuleColumns 是 SELECT 的列序（与 scanProbeRuleRow 逐列对应）。
 //
 // group_id **不在列里**：0008 之后代码停止读写它，0011 的 contract 已经把物理列删掉。
-// degraded_threshold 在列里：它是规则级输入（降智判定的唯一旋钮）。
+// degraded_threshold **也不在列里**：0013 的 contract 把它删了，语义搬进 labels
+// （`probe.quality` 的 `when.min_consecutive_answer_failures`）。
+// labels 在列里：它是规则级输入（label 判据的唯一来源，spec probe-labels-picker §4.2）。
 const probeRuleColumns = `id, owner_uid, name, targets, model, prompt, expect_regex,
-	format, kind, latency_budget_ms, degraded_threshold, interval_s, enabled, revision,
+	format, kind, latency_budget_ms, labels, interval_s, enabled, revision,
 	created_at, updated_at`
 
 // probeRuleOwnerScope 报告作用域里「该规则属于谁」。创建路径**不信任请求体**：
@@ -150,16 +163,22 @@ func (r *ProbeRuleRepo) CreateProbeRule(ctx context.Context, in domain.ProbeRule
 		return domain.ProbeRule{}, err
 	}
 	format, kind := probeRuleSemanticsOrDefault(in)
-	// degraded_threshold 必须**显式**绑定：0010 的列 DEFAULT 是 3（答规则口径），而
-	// `kind<>'answer'` 的行必须写 0——依赖列默认会让每条非答规则的插入撞 23514。
+	// labels 必须**显式**绑定：0012 的列 DEFAULT 是 `{}`（「这条规则不打任何 label」），
+	// 而写面语义是「请求里给什么就存什么」——依赖列默认会让一次显式 `{}` 与「未提供」
+	// 在字节上无法区分（虽然结果相同，但写面不该靠默认值表达用户意图）。与 targets
+	// 同样经 domain 的序列化器产生字节（空声明写 `{}`，绝不写 `null`）。
+	labels, err := domain.MarshalLabels(in.Labels)
+	if err != nil {
+		return domain.ProbeRule{}, err
+	}
 	const query = `INSERT INTO public.probe_rules
 	(owner_uid, name, targets, model, prompt, expect_regex, format, kind, latency_budget_ms,
-	 degraded_threshold, interval_s, enabled, revision)
+	 labels, interval_s, enabled, revision)
 	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1)
 	RETURNING ` + probeRuleColumns
 	rows, err := r.queryProbeRuleRows(ctx, query, []any{
 		owner, in.Name, string(targets), in.Model, in.Prompt, in.ExpectRegex,
-		string(format), kind, in.LatencyBudgetMS, in.DegradedThreshold,
+		string(format), kind, in.LatencyBudgetMS, string(labels),
 		in.IntervalS, in.Enabled,
 	})
 	if err != nil {
@@ -168,10 +187,13 @@ func (r *ProbeRuleRepo) CreateProbeRule(ctx context.Context, in domain.ProbeRule
 	if len(rows) == 0 {
 		return domain.ProbeRule{}, fmt.Errorf("create probe rule: no row returned")
 	}
-	// 刚写进去的 targets 由本函数序列化，解析失败说明序列化器坏了（内部不变量），
-	// 不能降级成 targets_corrupt：那样会把一个 bug 伪装成用户的脏数据。
+	// 刚写进去的 targets / labels 由本函数序列化，解析失败说明序列化器坏了（内部不变量），
+	// 不能降级成 *_corrupt：那样会把一个 bug 伪装成用户的脏数据。
 	if rows[0].TargetsErr != nil {
 		return domain.ProbeRule{}, fmt.Errorf("create probe rule %d: %w", rows[0].Rule.ID, rows[0].TargetsErr)
+	}
+	if rows[0].LabelsErr != nil {
+		return domain.ProbeRule{}, fmt.Errorf("create probe rule %d: %w", rows[0].Rule.ID, rows[0].LabelsErr)
 	}
 	return rows[0].Rule, nil
 }
@@ -191,14 +213,18 @@ func (r *ProbeRuleRepo) UpdateProbeRule(ctx context.Context, id int64, in domain
 		return domain.ProbeRule{}, err
 	}
 	format, kind := probeRuleSemanticsOrDefault(in)
+	labels, err := domain.MarshalLabels(in.Labels)
+	if err != nil {
+		return domain.ProbeRule{}, err
+	}
 	query := `UPDATE public.probe_rules SET
 	name = $2, targets = $3, model = $4, prompt = $5, expect_regex = $6,
-	format = $7, kind = $8, latency_budget_ms = $9, degraded_threshold = $10,
+	format = $7, kind = $8, latency_budget_ms = $9, labels = $10,
 	interval_s = $11, enabled = $12, revision = revision + 1, updated_at = now()
 	WHERE id = $1`
 	args := []any{
 		id, in.Name, string(targets), in.Model, in.Prompt, in.ExpectRegex,
-		string(format), kind, in.LatencyBudgetMS, in.DegradedThreshold,
+		string(format), kind, in.LatencyBudgetMS, string(labels),
 		in.IntervalS, in.Enabled,
 	}
 	if scope.Set {
@@ -216,6 +242,9 @@ func (r *ProbeRuleRepo) UpdateProbeRule(ctx context.Context, id int64, in domain
 	}
 	if rows[0].TargetsErr != nil {
 		return domain.ProbeRule{}, fmt.Errorf("update probe rule %d: %w", id, rows[0].TargetsErr)
+	}
+	if rows[0].LabelsErr != nil {
+		return domain.ProbeRule{}, fmt.Errorf("update probe rule %d: %w", id, rows[0].LabelsErr)
 	}
 	return rows[0].Rule, nil
 }
@@ -569,23 +598,33 @@ func (r *ProbeRuleRepo) queryProbeRuleRows(ctx context.Context, query string, ar
 	return out, rows.Err()
 }
 
-// scanProbeRuleRow 按 probeRuleColumns 的列序扫描一行，并解析 targets。
+// scanProbeRuleRow 按 probeRuleColumns 的列序扫描一行，并解析 targets / labels。
 //
-// targets 的**任何**解析失败都降级成 TargetsErr + TargetsCorrupt（而不是让整次读取
+// targets 与 labels 的**任何**解析失败都降级成 `*Err` + `*Corrupt`（而不是让整次读取
 // 失败）：坏规则必须能被看见、被修掉，否则它会永远挡住列表页。SQL 层错（schema 漂移、
 // 列类型不对）仍然原样返回错误——那是我们的 bug，不是数据脏。
+//
+// 两个脏值位**互不影响**：targets 坏而 labels 好时，labels 照旧可用（它们是两件正交的
+// 事实）；`Corrupt` 只表达「这一位不可用」，不是「整行不可用」。
 func scanProbeRuleRow(rows rowScanner) (ProbeRuleRow, error) {
 	var row ProbeRuleRow
-	var rawTargets []byte
+	var rawTargets, rawLabels []byte
 	err := rows.Scan(
 		&row.Rule.ID, &row.Rule.OwnerUID, &row.Rule.Name, &rawTargets, &row.Rule.Model,
 		&row.Rule.Prompt, &row.Rule.ExpectRegex, &row.Rule.Format, &row.Rule.Kind,
-		&row.Rule.LatencyBudgetMS, &row.Rule.DegradedThreshold,
+		&row.Rule.LatencyBudgetMS, &rawLabels,
 		&row.Rule.IntervalS, &row.Rule.Enabled,
 		&row.Rule.Revision, &row.Rule.CreatedAt, &row.Rule.UpdatedAt,
 	)
 	if err != nil {
 		return ProbeRuleRow{}, err
+	}
+	labels, lerr := domain.ParseLabels(rawLabels)
+	if lerr != nil {
+		row.LabelsErr = fmt.Errorf("probe rule %d: %w", row.Rule.ID, lerr)
+		row.Rule.LabelsCorrupt = true
+	} else {
+		row.Rule.Labels = labels
 	}
 	targets, terr := domain.ParseTargets(rawTargets)
 	if terr != nil {

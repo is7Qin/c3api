@@ -183,11 +183,11 @@ var usageLogColumnDefs = []string{
 
 var usageLogCreateDDL = partitionedCreateDDL("usage_logs", "created_at", usageLogColumnDefs)
 
-// usageLogCacheTTLDDLs usage_logs 的 0013 增量列（**test/bootstrap-only**）。
+// usageLogCacheTTLDDLs usage_logs 的 0015 增量列（**test/bootstrap-only**）。
 //
-// 它们是「当前形状 = 0001 + 0013」这条事实的运行时一半：建表输入
+// 它们是「当前形状 = 0001 + 0015」这条事实的运行时一半：建表输入
 // usageLogColumnDefs 冻结在 0001，多出的两列由这两条语句补。文本与
-// 0013_usage_log_cache_ttl.up.sql 的同名语句逐字同源（唯一差异是这里的
+// 0015_usage_log_cache_ttl.up.sql 的同名语句逐字同源（唯一差异是这里的
 // IF NOT EXISTS 幂等修饰），锚在 internal/db/migrate 的
 // TestUsageLogCacheTTLAlterMatchesMigration。
 //

@@ -69,14 +69,14 @@ func (UsageLog) Fields() []ent.Field {
 		// cache_creation_1h_tokens：Anthropic 缓存写入 **1h TTL** 的 token 数
 		// （spec 2026-12-01-cache-ttl-billing R4.1）。它是 cache_creation_tokens
 		// （扁平总量）的**子集**，恒 ≤ 该列；5m/未归属部分 = 总量 − 本列。
-		// ⚠ 物理列由 0013_usage_log_cache_ttl ADD COLUMN 建立，**不得**回流到冻结的
-		// usageLogColumnDefs/0001 baseline（列集锚见 TestUsageLogEntColumnsCoveredBy0013）。
+		// ⚠ 物理列由 0015_usage_log_cache_ttl ADD COLUMN 建立，**不得**回流到冻结的
+		// usageLogColumnDefs/0001 baseline（列集锚见 TestUsageLogEntColumnsCoveredBy0015）。
 		field.Int64("cache_creation_1h_tokens").Default(0),
 		field.Int64("cache_creation_tokens").Default(0),
 		field.Int64("price_cache_creation_millis").Optional().Nillable(),
 		// price_cache_creation_1h_millis：价表解析出的 1h 单价快照（毫分/1M tokens，
 		// 未打折）；NULL = 本行无 1h 用量 或 价表未发布 1h 价（成本已回退 5m 价）。
-		// 同上：物理列由 0013 建立，不进 baseline。
+		// 同上：物理列由 0015 建立，不进 baseline。
 		field.Int64("price_cache_creation_1h_millis").Optional().Nillable(),
 		// 统一计费模型功能调用分量（spec 2026-08-13；search 端点 task 消费）：
 		// call_count 功能调用计数——spec 2026-11-29 hosted-tool-call-billing R6.1
