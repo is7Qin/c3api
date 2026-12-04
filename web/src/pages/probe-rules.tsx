@@ -22,6 +22,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import { formatDateTime } from '@/components/fmt'
+import { probeBodyPreview } from '@/lib/account-test'
 import { useDebounced } from '@/lib/use-debounced'
 import { cn } from '@/lib/utils'
 import type { components } from '@/lib/api/schema'
@@ -675,6 +676,9 @@ export default function ProbeRules() {
     const status = (s: ProbeConditionStatus | undefined) => t(CONDITION_STATUS_LABEL_KEY[s ?? 'unknown'])
     const yesNo = (b: boolean | undefined) => (b ? t('probeRules.verdict.yes') : t('probeRules.verdict.no'))
     const verdictLabels = labelEntries(v?.labels)
+    // 原文按承载解码后再截前 800 字符（纯函数在 lib/account-test.ts，
+    // 与账号测试弹窗共用判据）。
+    const bodyView = probeBodyPreview(result.test?.response)
     return (
       <div className="space-y-1 text-xs">
         <div>
@@ -716,20 +720,25 @@ export default function ProbeRules() {
         <div className="break-all">
           {/* 这里的 body **确实是**上游原文：规则测试端点走原文通道
               （ProbeWithRaw），与账号测试同一条实现——这一点由 handler 的
-              TestProbeRulesIdRunCarriesRawBody 与 cmd/server 的
+              TestPostProbeRulesIdRunCarriesRawBody 与 cmd/server 的
               TestRulesPathNeverCallsProbeWithRaw 两个方向钉住（测试路径必须
               带原文，**巡检**路径绝不许带）。
-              只展示前 800 字符：原文可能是 2 MiB（图片族 8 MiB），把它整个
-              塞进 DOM 会让页面卡死，而排障需要的只是开头那段。
-              编码为 base64 时（图片族）展示的是编码后的串，没有可读性——那
-              类响应看 HTTP 状态与 error 就够，因此不做额外解码。 */}
+              展示的是**解码后**的前 800 字符（判据与账号测试弹窗同源：
+              lib/account-test.ts 的 probeBodyPreview）。base64 承载的文本
+              （如无 Content-Type 的 SSE/JSON）解码后才可读；解不成 UTF-8 的
+              二进制原文退回承载串并显式标注「Base64（二进制）」——否则操作者
+              会把 base64 串当成上游原文。
+              只展示前 800 字符：原文可能是 2 MiB（图片族 8 MiB），整个塞进
+              DOM 会让页面卡死，而排障需要的只是开头那段。 */}
           {t('probeRules.verdict.body')}:{' '}
-          <span className="font-mono">
-            {(result.test?.response.body ?? '').slice(0, 800) || t('probeRules.verdict.emptyBody')}
-          </span>
-          {(result.test?.response.body?.length ?? 0) > 800 && (
-            <span className="text-muted-foreground"> …</span>
-          )}
+          {/* 二进制原文**必须**显式标注：不标注就等于把 base64 承载串当成上游原文。
+              这里用纯文本而不是 Badge——verdict 区的不变量是「紧凑事实行、不引入
+              徽标」（probe-label-ui D1 例外，由 probe-rule-grid.test.ts 钉住）。 */}
+          {bodyView.binary && (
+            <span className="text-muted-foreground">{t('probeRules.verdict.bodyBase64')}</span>
+          )}{' '}
+          <span className="font-mono">{bodyView.text || t('probeRules.verdict.emptyBody')}</span>
+          {bodyView.truncated && <span className="text-muted-foreground"> …</span>}
         </div>
       </div>
     )

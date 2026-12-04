@@ -184,6 +184,7 @@ export default {
       "httpStatus": "HTTP status",
       "latency": "Latency",
       "body": "Upstream response",
+      "bodyBase64": "Base64 (binary)",
       "labels": "Matched labels",
       "emptyLabels": "(none: this observation matched no declared label)",
       "emptyBody": "(empty response body)"
