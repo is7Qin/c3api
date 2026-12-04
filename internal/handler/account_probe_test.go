@@ -406,12 +406,14 @@ func TestPostAccountsIdTestContentFields(t *testing.T) {
 	require.False(t, got.PreviewTruncated, "失败面 preview_truncated 恒 false")
 	require.Equal(t, errBody, got.Response.Body, "原文仍原样回执（诊断视图不受判定面影响）")
 
-	// ②③④ 都由 probeStub 驱动：stub 原样返回 p.result，**不看 format/image_mode、
-	// 也不施加 2/8 MiB 上限**，所以它们只覆盖 handler 的搬运，不是车道/上限的真实
-	// 守卫。真实守卫在 internal/probe：`probeStatic`（文本四格式的 2xx 抽取）、
-	// `imagesRawResult` / `searchRawResult`（200-only、images 无文本投影）以及
-	// `readLimitedBody` 的上限分支（超限即不保留前缀）。别以为 handler 侧能拦车道
-	// 或上限的回归。
+	// ②③④ 都由 probeStub 驱动：stub 原样返回 p.result，**不按车道分派**（`record`
+	// 只读 `spec.Format`/`RequestedModel`/`UpstreamModel` 回填，不看 format/image_mode），
+	// **也不施加 2/8 MiB 上限**，所以它们只覆盖 handler 的搬运，不是车道/上限的真实
+	// 守卫。真实守卫在 internal/probe——按车道是：`probeStatic`（文本四格式的 2xx
+	// 抽取）、`imagesRawResult`/`searchRawResult`（200-only、images 无文本投影），
+	// 以及上限分支：`readLimitedBody` 溢出时**返回前 max 字节**（保留前缀而不是丢弃），
+	// `probeStatic` 把该前缀带回并置 `raw.Truncated = true`；只有 `imagesRawResult`/
+	// `searchRawResult` 在溢出时丢弃原文。别以为 handler 侧能拦车道或上限的回归。
 
 	// ② 传输层失败（status_code=0）：没有任何上游响应，正文与截断位都为空。
 	prober.result = domain.ProbeResult{StatusCode: 0, Success: false, Error: domain.ProbeErrorTimedOut}
@@ -430,7 +432,7 @@ func TestPostAccountsIdTestContentFields(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.False(t, got.Ok)
 	require.Equal(t, domain.ProbeErrorBodyTooLarge, *got.Error)
-	require.Equal(t, "", got.OutputPreview, "超限即不保留前缀 ⇒ 正文必须为空")
+	require.Equal(t, "", got.OutputPreview, "超限分支不写 OutputPreview ⇒ 正文必须为空")
 	require.False(t, got.PreviewTruncated)
 
 	// ④ openai-images 车道：它只有 b64 图片，OutputPreview 恒空（哪怕原文非空）。
