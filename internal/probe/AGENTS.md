@@ -173,9 +173,10 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    的 `judgeAssertion` 只对**整段** `OutputPreview` 做 RE2（未开 `(?m)`，不按行、
    不做答案归一化），因此它既是判定输入，也是人工测试回执里 `output_preview` 的
    唯一来源——`internal/handler` 只搬运 `OutputPreview`/`PreviewTruncated`，
-   **不得**从 `ProbeRawBody` 反推正文。**回显路径只有人工测试那一支**
-   （`ProbeAccountRaw` → `ProbeWithRaw`）；巡检路径（`ProbeAccountForRule` → `Probe`）
-   仍然只消费白名单结论，既不携带 2/8 MiB 原文，也不携带 preview 回执。这条不给
+   **不得**从 `ProbeRawBody` 反推正文。**回显路径只有人工测试**：账号测试的
+   `ProbeAccountRaw` 与规则测试的 `probeAccountForRuleRaw`（`internal/service`
+   的人工测试变体）两条都落 `ProbeWithRaw`；巡检路径（`ProbeAccountForRule` →
+   `Probe`）仍然只消费白名单结论，既不携带 2/8 MiB 原文，也不携带 preview 回执。这条不给
    本包新增任何执行语义：抽取/脱敏/截断都不变，只是把同一个字段多投影一次。
    **脱敏+截断只有两条落点，是分工不是第二份实现**：包内 `finalizeResult`
    （静态/codex 车道）与 service 侧 BPS 车道的 `probe.FinalizePreview`（由

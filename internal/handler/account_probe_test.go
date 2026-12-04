@@ -391,19 +391,27 @@ func TestPostAccountsIdTestContentFields(t *testing.T) {
 	// ---- 判定面的失败面：output_preview 恒空、preview_truncated 恒 false ----
 	//
 	// 这里钉的是**安全不变量**：正文只有一个来源（res.OutputPreview），handler
-	// 不得从 response.body 反推/解码。下面每条都故意给一个**非空原文**，所以
-	// 「从原文里抠正文」的实现会立刻红。
+	// 不得从 response.body 反推/解码。判别力由 ① 承担：它的原文**同时含错误体与
+	// 可抽取正文**（`choices[0].message.content`），所以「从原文里抠正文」的实现
+	// 会在 ① 红；②③ 的原文为空、④ 是 images JSON，抽不出正文（抓不到这类派生）。
 
-	// ① 上游失败（Success=false）+ 非空错误体：原文照回，正文必须是空串。
-	errBody := `{"error":{"message":"the minimum is 21"}}`
+	// ① 上游失败（Success=false）+ 原文同时含错误体与可抽取正文：原文照回，正文必须空。
+	errBody := `{"error":{"message":"the minimum is 21"},"choices":[{"message":{"content":"leaked-from-raw-body"}}]}`
 	prober.result = domain.ProbeResult{StatusCode: 500, Success: false, Error: domain.ProbeErrorUpstream}
 	prober.raw = domain.ProbeRawBody{Bytes: []byte(errBody), Encoding: domain.ProbeRawEncodingUTF8}
 	rec, got = call(t, `{"model":"m1","format":"openai-chat"}`)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Equal(t, "", got.OutputPreview,
-		"失败探测的正文必须为空：handler 不得从 response.body 反推（原文里有 21 也不能抠出来）")
+		"失败探测的正文必须为空：handler 不得从 response.body 反推（原文里可抽取的 leaked-from-raw-body 也不能抠出来）")
 	require.False(t, got.PreviewTruncated, "失败面 preview_truncated 恒 false")
 	require.Equal(t, errBody, got.Response.Body, "原文仍原样回执（诊断视图不受判定面影响）")
+
+	// ②③④ 都由 probeStub 驱动：stub 原样返回 p.result，**不看 format/image_mode、
+	// 也不施加 2/8 MiB 上限**，所以它们只覆盖 handler 的搬运，不是车道/上限的真实
+	// 守卫。真实守卫在 internal/probe：`probeStatic`（文本四格式的 2xx 抽取）、
+	// `imagesRawResult` / `searchRawResult`（200-only、images 无文本投影）以及
+	// `readLimitedBody` 的上限分支（超限即不保留前缀）。别以为 handler 侧能拦车道
+	// 或上限的回归。
 
 	// ② 传输层失败（status_code=0）：没有任何上游响应，正文与截断位都为空。
 	prober.result = domain.ProbeResult{StatusCode: 0, Success: false, Error: domain.ProbeErrorTimedOut}

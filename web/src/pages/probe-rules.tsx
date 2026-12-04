@@ -678,9 +678,10 @@ export default function ProbeRules() {
     const verdictLabels = labelEntries(v?.labels)
     // 原文按承载解码后再截前 800 字符（纯函数在 lib/account-test.ts，与账号测试弹窗共用判据）。
     const bodyView = probeBodyPreview(result.test?.response)
-    // 正文（判定面）的展示判据同样在 lib：这里只消费 `empty` 这一位（截断事实由既有
-    // `verdict.previewTruncated` 行表达，不是第二位真值源），正文本身直接读
-    // `result.test?.output_preview`（唯一来源，绝不用原文兜底）。
+    // 正文（判定面）的展示判据同样在 lib：`probeEchoPreview(result.test)` 同时给出
+    // 空判据与**实际渲染的那串**，这里两个都消费它（`empty` 选文案、`text` 渲染）
+    // ——单一判据，不在这里再读一次回执字段，也绝不用原文兜底。截断事实由既有
+    // `verdict.previewTruncated` 行表达，不是第二位真值源。
     const echoView = probeEchoPreview(result.test)
     return (
       <div className="space-y-1 text-xs">
@@ -729,7 +730,7 @@ export default function ProbeRules() {
           {t('probeRules.verdict.outputPreview')}:{' '}
           <ScrollArea className="max-h-40">
             <pre className="whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs">
-              {echoView.empty ? t('probeRules.verdict.emptyOutputPreview') : result.test?.output_preview}
+              {echoView.empty ? t('probeRules.verdict.emptyOutputPreview') : echoView.text}
             </pre>
           </ScrollArea>
         </div>
