@@ -169,3 +169,81 @@ export function probeModelsFor(template: ProbeTemplate, format: ProbeFormat): { 
 export function probeComboboxValue(model: string): string | null {
   return model || null
 }
+
+// —— 原文承载的解码（账号测试弹窗与规则测试面板共用）——
+
+// 契约里 body 的两种承载：utf8=原文文本，base64=上游字节的 base64。
+// 只取解码需要的三个字段，两个消费者（AccountTestResult.response 与
+// ProbeRuleRunResult.test.response）同结构，故按结构而非具体类型收口。
+export type RawBodySource = Pick<components['schemas']['AccountTestResponse'], 'encoding' | 'body' | 'content_type'>
+
+// RawBodyView 是把承载解成「可展示字节」的结果：bytes 是解码后的原始字节，
+// text 是按 UTF-8 解出的文本（解码失败时为空串），mime 取自 content_type
+// （缺省按 text/plain 处理）。
+export type RawBodyView = { bytes: Uint8Array<ArrayBuffer>; text: string; mime: string }
+
+// decodeBase64Bytes 解 base64（atob 可容忍空白与 URL-safe 变体差异）。
+export function decodeBase64Bytes(value: string): Uint8Array<ArrayBuffer> {
+  if (value === '') return new Uint8Array(0)
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
+  const binary = atob(normalized)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
+  return out
+}
+
+// decodedRawBody 把契约的 response 还原成原始字节。
+// encoding=utf8 时 body 已是文本（TextEncoder 取回字节等价于原文）；
+// encoding=base64 时先解码（服务端编码的是上游字节，解码后必须逐字节还原）。
+// text 只在字节是合法 UTF-8 时有值：二进制原文按文本渲染就是一屏乱码。
+export function decodedRawBody(response: RawBodySource): RawBodyView {
+  const mime = response.content_type ?? 'text/plain'
+  const bytes = response.encoding === 'base64'
+    ? decodeBase64Bytes(response.body)
+    : new TextEncoder().encode(response.body)
+  let text = ''
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    text = ''
+  }
+  return { bytes, text, mime }
+}
+
+// 规则测试面板只展示原文的**前 800 字符**：原文可能是 2 MiB（图片族 8 MiB），
+// 整个塞进 DOM 会让页面卡死，而排障需要的只是开头那段。
+export const PROBE_BODY_PREVIEW_CHARS = 800
+
+export type ProbeBodyPreview = {
+  // text 展示用文本：可解码时是解码后的前缀，二进制时退回服务端承载的 base64 前缀。
+  text: string
+  // binary 原始字节解不成 UTF-8（二进制原文）——调用方必须显式标注「Base64（二进制）」。
+  binary: boolean
+  // truncated 展示文本比上限长（DOM 里只有前缀）。
+  truncated: boolean
+}
+
+// clipText 截到 limit 个 UTF-16 码元；切点落在代理对中间时丢掉孤立的半个字符
+// （否则 DOM 渲染成 U+FFFD）。
+function clipText(value: string, limit: number): string {
+  if (value.length <= limit) return value
+  const clipped = value.slice(0, limit)
+  return /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped
+}
+
+// probeBodyPreview 是规则测试面板的展示判据（纯函数）：解码 → 判断是否二进制
+// → 截前 limit 个字符。
+// 不可解码时**不做伪文本化**：退回 base64 承载串（无损、可逐字核对），并由
+// binary 位让面板标注「Base64（二进制）」，否则操作者会把承载串当成上游原文。
+export function probeBodyPreview(
+  response: RawBodySource | null | undefined,
+  limit = PROBE_BODY_PREVIEW_CHARS,
+): ProbeBodyPreview {
+  if (!response) return { text: '', binary: false, truncated: false }
+  const view = decodedRawBody(response)
+  // 空响应体：既不是可读文本也不是二进制，由面板走「空响应体」文案。
+  if (view.bytes.length === 0) return { text: '', binary: false, truncated: false }
+  const binary = view.text === ''
+  const full = binary ? response.body : view.text
+  return { text: clipText(full, limit), binary, truncated: full.length > limit }
+}

@@ -783,14 +783,14 @@ type AccountTestResponse struct {
 	// ContentType 上游 Content-Type 原样回显（未拿到响应时为 null）
 	ContentType *string `json:"content_type"`
 
-	// Encoding utf8 = 文本/JSON/SSE 原文；base64 = 二进制或图片族响应体（body 需先解码）
+	// Encoding utf8 = 文本族且字节为合法 UTF-8（含无 Content-Type 的 SSE/JSON）；base64 = 压缩（Content-Encoding 非 identity）/ 声明为二进制族 / 非法 UTF-8 或含二进制控制字节（body 需先解码）
 	Encoding AccountTestResponseEncoding `json:"encoding"`
 
 	// Truncated body 是否因上限被丢弃（文本 2 MiB / 图片 8 MiB）。截断位就此为止： 与规则引擎消费的 64 KiB preview 截断位（ProbeResult.PreviewTruncated） 是两个不同的位，不得混用。当前实现里超限即走 error（response exceeds N MiB）且 body 为空，本字段因此恒为 false——保留它是为了让「截断」 在契约上有一个不会与 preview 语义混淆的落点。
 	Truncated bool `json:"truncated"`
 }
 
-// AccountTestResponseEncoding utf8 = 文本/JSON/SSE 原文；base64 = 二进制或图片族响应体（body 需先解码）
+// AccountTestResponseEncoding utf8 = 文本族且字节为合法 UTF-8（含无 Content-Type 的 SSE/JSON）；base64 = 压缩（Content-Encoding 非 identity）/ 声明为二进制族 / 非法 UTF-8 或含二进制控制字节（body 需先解码）
 type AccountTestResponseEncoding string
 
 // AccountTestResult 一次账号测试的**原样回执**。**不做判定**：ok 只表示「拿到了上游响应」， 没有 success/fail 语义——内容判定由探测规则负责（见 probe rules）， 测试路径只负责把上游到底回了什么原样交出来。 response.body 是上游响应体原文（可能是 JSON、SSE 文本或图片族 JSON）， 未脱敏、未投影、未做语义转换——它是排障用的诊断视图，只返回给管理员/ 账号 owner，**绝不写日志**（也绝不落库；请求原文不随任何记录留存）。
@@ -2084,7 +2084,7 @@ type ProbeRuleState struct {
 	// AssertionStatus 该规则的断言是否成立。kind=reachability ⇒ 等于 availability；其余 kind 在 probe 未成功或 output_preview 被 64 KiB 上限截断时是 `unknown`。
 	AssertionStatus ProbeConditionStatus `json:"assertion_status"`
 
-	// AvailabilityStatus 上游是否可当此账号的可用端点。`false` 只装「确定性、重试也不会变的账号/端点 事实」（凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/我方 origin 拦截/凭据 过期）；超时/限流/取消/过大/预览类一律 `unknown`（本次没测出来）。
+	// AvailabilityStatus 上游是否可当此账号的可用端点。`false` 只装「确定性、重试也不会变的账号/端点 事实」（凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/我方 origin 拦截/凭据 过期）；超时/限流/取消/过大/预览类一律 `unknown`（本次没测出来）。 `upstream error` 的 `false` 面按上游声明分类表（domain.UpstreamDecl）收口： 5xx（无族键、无时间界）/ 2xx≠200 / 1xx / 裸声明（无时间界）/ 服务端故障族 命中（任意状态）；`upstream rate limited`（容量族命中，或无族键但有 `Retry-After` 时间界）保持 `unknown`。
 	AvailabilityStatus ProbeConditionStatus `json:"availability_status"`
 
 	// ConsecutiveAnswerFailures 只统计「模型答了但答错」的连续次数（assertion_status=false 的失败），且 **只由 kind=answer 的规则推进**。凭据过期、限流、超时等**不计入**——那些 情况下模型质量未知，标降智是报告一个没测过的结论。

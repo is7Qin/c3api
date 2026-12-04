@@ -11,6 +11,7 @@ import type { components } from '@/lib/api/schema.d.ts'
 import { ApiError } from '@/lib/api/client'
 import {
   buildProbeRequest,
+  decodedRawBody,
   PROBE_MAX_IMAGE_URL_BYTES,
   PROBE_MAX_INPUT_BYTES,
   probeComboboxValue,
@@ -36,27 +37,8 @@ import { Textarea } from '@/components/ui/textarea'
 type AccountView = components['schemas']['AccountView']
 type AccountTestResult = components['schemas']['AccountTestResult']
 
-// RawBodyView 是把 AccountTestResponse 解成「可展示字节」的结果：
-// bytes 是解码后的原始字节，text 是按 UTF-8 解出的文本（解码失败时为空串），
-// mime 取自 content_type（缺省按 text/plain 处理）。
-type RawBodyView = { bytes: Uint8Array<ArrayBuffer>; text: string; mime: string }
-
-// decodedRawBody 把契约的 response 还原成原始字节。
-// encoding=utf8 时 body 已是文本（TextEncoder 取回字节等价于原文）；
-// encoding=base64 时先解码（服务端编码的是上游字节，解码后必须逐字节还原）。
-function decodedRawBody(response: AccountTestResult['response']): RawBodyView {
-  const mime = response.content_type ?? 'text/plain'
-  const bytes = response.encoding === 'base64'
-    ? decodeBase64Bytes(response.body)
-    : new TextEncoder().encode(response.body)
-  let text = ''
-  try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-  } catch {
-    text = ''
-  }
-  return { bytes, text, mime }
-}
+// 原文的解码（decodedRawBody/decodeBase64Bytes）在 lib/account-test.ts：规则测试
+// 面板（pages/probe-rules.tsx）要展示同一份原文，判据只能有一份。
 
 // useObjectURL 把二进制原文变成 <img> 可用的 Blob URL。
 // 每次 bytes 变化都重建并在清理时 revoke：原文是 MiB 级，泄漏一个 URL 就是
@@ -73,16 +55,6 @@ function useObjectURL(bytes: Uint8Array<ArrayBuffer> | null, mime: string): stri
     return () => URL.revokeObjectURL(next)
   }, [bytes, mime])
   return url
-}
-
-// decodeBase64Bytes 解 base64（atob 可容忍空白与 URL-safe 变体差异）。
-function decodeBase64Bytes(value: string): Uint8Array<ArrayBuffer> {
-  if (value === '') return new Uint8Array(0)
-  const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
-  const binary = atob(normalized)
-  const out = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
-  return out
 }
 
 export type AccountTestDialogProps = {

@@ -184,6 +184,7 @@ export default {
       "httpStatus": "HTTP 状态",
       "latency": "耗时",
       "body": "上游响应",
+      "bodyBase64": "Base64（二进制）",
       "labels": "命中标签",
       "emptyLabels": "（无：本次观测没有命中任何声明的标签）",
       "emptyBody": "（空响应体）"

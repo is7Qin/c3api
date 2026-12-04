@@ -3410,7 +3410,7 @@ export interface components {
         /** @description 上游响应原文。空响应体时 `body=""`（**不是 null**）。 ⚠ codex 族（codex-pat / codex-oauth）的「原文」是**到终态事件为止的 SSE 文本**，不是完整连接字节流：探测在首个终态事件（response.completed / response.failed / error）处即停止读入，之后的字节不会被呈现。 */
         AccountTestResponse: {
             /**
-             * @description utf8 = 文本/JSON/SSE 原文；base64 = 二进制或图片族响应体（body 需先解码）
+             * @description utf8 = 文本族且字节为合法 UTF-8（含无 Content-Type 的 SSE/JSON）；base64 = 压缩（Content-Encoding 非 identity）/ 声明为二进制族 / 非法 UTF-8 或含二进制控制字节（body 需先解码）
              * @enum {string}
              */
             encoding: "utf8" | "base64";
@@ -6349,7 +6349,7 @@ export interface components {
              * @description 下一次到期时刻。**持久化**：跳过（抢不到预算/单飞）时也会推进，否则形成饥饿环
              */
             next_due_at: string;
-            /** @description 上游是否可当此账号的可用端点。`false` 只装「确定性、重试也不会变的账号/端点 事实」（凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/我方 origin 拦截/凭据 过期）；超时/限流/取消/过大/预览类一律 `unknown`（本次没测出来）。 */
+            /** @description 上游是否可当此账号的可用端点。`false` 只装「确定性、重试也不会变的账号/端点 事实」（凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/我方 origin 拦截/凭据 过期）；超时/限流/取消/过大/预览类一律 `unknown`（本次没测出来）。 `upstream error` 的 `false` 面按上游声明分类表（domain.UpstreamDecl）收口： 5xx（无族键、无时间界）/ 2xx≠200 / 1xx / 裸声明（无时间界）/ 服务端故障族 命中（任意状态）；`upstream rate limited`（容量族命中，或无族键但有 `Retry-After` 时间界）保持 `unknown`。 */
             availability_status: components["schemas"]["ProbeConditionStatus"];
             /** @description 该规则的断言是否成立。kind=reachability ⇒ 等于 availability；其余 kind 在 probe 未成功或 output_preview 被 64 KiB 上限截断时是 `unknown`。 */
             assertion_status: components["schemas"]["ProbeConditionStatus"];
