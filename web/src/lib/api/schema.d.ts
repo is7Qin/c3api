@@ -3378,7 +3378,7 @@ export interface components {
             /** @description 仅 openai-images edits 必填：http(s) URL 或 data:image/<mime>;base64,<data> （其他 scheme → 400；UTF-8 字节上限 6 MiB）。静态 key 族由探测端取图/解码后 组 multipart；codex 族把 URL/data URL 直接交给 SDK。generations 出现非空值 → 400；其他格式出现任何非 null 值（含空串）→ 400。请求字段绝不回显到结果/日志。 */
             image_url?: string | null;
         };
-        /** @description 一次账号测试的**原样回执**。**不做判定**：ok 只表示「拿到了上游响应」， 没有 success/fail 语义——内容判定由探测规则负责（见 probe rules）， 测试路径只负责把上游到底回了什么原样交出来。 response.body 是上游响应体原文（可能是 JSON、SSE 文本或图片族 JSON）， 未脱敏、未投影、未做语义转换——它是排障用的诊断视图，只返回给管理员/ 账号 owner，**绝不写日志**（也绝不落库；请求原文不随任何记录留存）。 */
+        /** @description 一次账号测试的**原样回执**。**不做判定**：ok 只表示「拿到了上游响应」， 没有 success/fail 语义——内容判定由探测规则负责（见 probe rules）， 测试路径只负责把上游到底回了什么原样交出来。 `output_preview` 把**判定面本身**交出来：它就是探测规则 `expect_regex` 唯一匹配的那份字节（与规则测试回执里 verdict 的判定输入同源），不是从 `response.body` 反推出来的文本。 response.body 是上游响应体原文（可能是 JSON、SSE 文本或图片族 JSON）， 未脱敏、未投影、未做语义转换——它是排障用的诊断视图，只返回给管理员/ 账号 owner，**绝不写日志**（也绝不落库；请求原文不随任何记录留存）。 */
         AccountTestResult: {
             /** @description 是否拿到了上游响应。false = 传输/拨号/超时/取消失败，此时 http_status=0 且 error 非空 */
             ok: boolean;
@@ -3393,6 +3393,10 @@ export interface components {
             error?: string | null;
             request: components["schemas"]["AccountTestRequestEcho"];
             response: components["schemas"]["AccountTestResponse"];
+            /** @description 判定面本身：`domain.ProbeResult.OutputPreview` 的投影（已脱敏、 ≤64 KiB），**就是**探测规则 `expect_regex` 唯一匹配的那份字节 （规则测试回执里 verdict 的判定输入与此同源）。空串 = 本次没有可读 文本投影：失败面（`ok=false` 的任意路径、响应体超限、`openai-images` 车道）恒为空；**静态凭证**下的文本格式（openai-chat / openai-responses 及其 `openai-responses-ws` 分支 / anthropic）对任意 2xx 都可能非空， 因此本字段与 `http_status` 不是单调关系。**不得**从 `response.body` 反推正文——正文只有这一个来源。 */
+            output_preview: string;
+            /** @description 正文是否被 64 KiB 上限截断（= `domain.ProbeResult.PreviewTruncated`）。 为真表示正文可能不完整，`answer` 类规则那次判定因此是 `unknown` （**不是** `false`——截断是我们主动丢数据）。⚠ 与 `AccountTestResponse.truncated`（body 上限位，文本 2 MiB / 图片 8 MiB）是**两个不同的位**，不得混用、不得互相推导。 */
+            preview_truncated: boolean;
         };
         /** @description 回显实际发出的请求参数（排障用；不含凭据、不含 URL/host/路径） */
         AccountTestRequestEcho: {
@@ -6386,7 +6390,7 @@ export interface components {
              */
             account_id?: number;
         };
-        /** @description 规则测试的回执：`test` 与账号测试**同结构**（`AccountTestResult`）， 且**确实携带上游原文**——本端点走原文通道（`ProbeWithRaw`），与账号测试 同一条实现。它与**巡检**是两条不同路径：巡检（`ProbeAccountForRule`） 只消费白名单结论、绝不携带 2/8 MiB 原文；本端点是人按按钮触发的一次性 调用，原文只回到发起者、**不落库、不写日志**。 `verdict` 是**旁注**（若本轮真的探了）。**不落库、不推进状态机**。 */
+        /** @description 规则测试的回执：`test` 与账号测试**同结构**（`AccountTestResult`）， 且**确实携带上游原文**——本端点走原文通道（`ProbeWithRaw`），与账号测试 同一条实现。它与**巡检**是两条不同路径：巡检（`ProbeAccountForRule`） 只消费白名单结论、绝不携带 2/8 MiB 原文；本端点是人按按钮触发的一次性 调用，原文只回到发起者、**不落库、不写日志**。 `test` 同时携带**判定面**：`test.output_preview` 与 `verdict` 的判定输入 是**同一次**探测的同一份字节（不得二次探测、不得二次抽取）， `test.preview_truncated` 因此必须等于 `verdict.preview_truncated`（同一 字段的两次投影，不是两个独立事实）。 `verdict` 是**旁注**（若本轮真的探了）。**不落库、不推进状态机**。 */
         ProbeRuleRunResult: {
             /** @description true = 本轮**没有探测**（字节预算或账号单飞抢不到）。这不是 fail： 我们没探它，凭什么说它降智。此时 verdict 为 null 且 test 为 null。 */
             skipped: boolean;
@@ -6408,7 +6412,7 @@ export interface components {
             status_code: number;
             /** @description 固定错误文案（domain.ProbeError* 白名单）；成功路径恒空串 */
             error_class: string;
-            /** @description output_preview 是否被 64 KiB 上限截断（断言因此降级为 unknown） */
+            /** @description output_preview 是否被 64 KiB 上限截断（断言因此降级为 unknown）。 与同帧 `test.preview_truncated` 是同一字段的两次投影（同一次探测）， **不是** body 上限位——那个位在 `test.response.truncated`。 */
             preview_truncated: boolean;
             consecutive_failures: number;
             consecutive_answer_failures: number;
@@ -7242,7 +7246,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 原样回执（HTTP 200 恒返回本对象，未拿到响应也是 200）。 ok=false ⇒ http_status=0 且 error 非空；http_status != 200 时 error 为空（真实状态已在 http_status）。response.body 是上游原文。 */
+            /** @description 原样回执（HTTP 200 恒返回本对象，未拿到响应也是 200）。 ok=false ⇒ http_status=0 且 error 非空；http_status != 200 时 error 为空（真实状态已在 http_status）。response.body 是上游原文。 output_preview 则是**判定面**：探测规则 `expect_regex` 唯一匹配的那份 正文（规则测试回执里 verdict 的判定输入与此同源），失败面恒为空串； preview_truncated 是它的 64 KiB 截断位，与 response.truncated （body 上限位）不是同一个位。 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -9947,7 +9951,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 原样回执（与账号测试同结构）+ verdict 旁注（若本轮真的探了）。 被跳过（忙/预算）时 skipped=true 且 verdict 为 null——**这不是 fail**。 */
+            /** @description 原样回执（与账号测试同结构）+ verdict 旁注（若本轮真的探了）。 被跳过（忙/预算）时 skipped=true 且 verdict 为 null——**这不是 fail**。 `test.output_preview` 就是本轮 verdict 判定（`expect_regex` / answer 断言）消费的那份正文，与 `test.response.body` 是两条不同通道； `test.preview_truncated` 与 `verdict.preview_truncated` 是同一字段的 两次投影，必须相等。 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -11010,7 +11014,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 原样回执（HTTP 200 恒返回本对象，未拿到响应也是 200）。 ok=false ⇒ http_status=0 且 error 非空；response.body 是上游原文。 */
+            /** @description 原样回执（HTTP 200 恒返回本对象，未拿到响应也是 200）。 ok=false ⇒ http_status=0 且 error 非空；response.body 是上游原文。 output_preview 是**判定面**（探测规则 `expect_regex` 唯一匹配的那份 正文，与管理面同源），preview_truncated 是它的 64 KiB 截断位—— 与 response.truncated（body 上限位）不是同一个位。 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -11811,7 +11815,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 原样回执 + 判定旁注（被跳过时 skipped=true） */
+            /** @description 原样回执 + 判定旁注（被跳过时 skipped=true）。 `test.output_preview` 就是本轮 verdict 判定消费的那份正文（与管理面 同源）；`test.preview_truncated` 与 `verdict.preview_truncated` 是同一 字段的两次投影，必须相等。 */
             200: {
                 headers: {
                     [name: string]: unknown;
