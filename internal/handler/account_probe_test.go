@@ -109,7 +109,9 @@ func doProbe(t *testing.T, api *AdminAPI, accountID int64, body string) (*httpte
 // 缺失、500 探测组件未装配。未拿到上游响应仍是 200（ok=false）。
 func TestPostAccountsIdTest(t *testing.T) {
 	prober := &probeStub{
-		result: domain.ProbeResult{LatencyMS: 12, StatusCode: 200},
+		// 固定的判定面串：回执必须逐字等于它（漏搬这一行 ⇒ 控制台只能看原始响应，
+		// 而规则判定拿到的却是另一份字节）。
+		result: domain.ProbeResult{LatencyMS: 12, StatusCode: 200, OutputPreview: "probe-ok-preview"},
 		raw: domain.ProbeRawBody{
 			Bytes:       []byte(`{"choices":[{"message":{"content":"probe-ok"}}]}`),
 			Encoding:    domain.ProbeRawEncodingUTF8,
@@ -128,6 +130,9 @@ func TestPostAccountsIdTest(t *testing.T) {
 	require.Equal(t, "openai-chat", got.Request.Format)
 	require.Equal(t, "m1", got.Request.Model)
 	require.Equal(t, "m1", *got.Request.UpstreamModel)
+	require.Equal(t, "probe-ok-preview", got.OutputPreview,
+		"output_preview 必须逐字等于 res.OutputPreview（纯搬运，不做归一化）")
+	require.False(t, got.PreviewTruncated, "res.PreviewTruncated=false ⇒ 回执位为 false")
 	require.Equal(t, `{"choices":[{"message":{"content":"probe-ok"}}]}`, got.Response.Body, "原文必须逐字回执")
 	require.Equal(t, int64(len(got.Response.Body)), got.Response.Bytes)
 	require.Equal(t, AccountTestResponseEncoding(domain.ProbeRawEncodingUTF8), got.Response.Encoding)
@@ -137,6 +142,18 @@ func TestPostAccountsIdTest(t *testing.T) {
 	require.Zero(t, prober.calls, "/test 不得走不携带原文的 Probe（否则拿不到 body）")
 	require.Equal(t, "sk-http", prober.spec.Credential)
 	require.Equal(t, int64(1), prober.spec.TemplateID)
+
+	// preview_truncated 必须同步 res.PreviewTruncated（置位方向也要钉住：
+	// 恒 false 的实现能过上面那条，过不了这条）。它**不是** response.truncated：
+	// 此处 raw.Truncated 仍为 false，body 位不得跟着变。
+	prober.result = domain.ProbeResult{
+		StatusCode: 200, OutputPreview: "probe-truncated-preview", PreviewTruncated: true,
+	}
+	rec, got = doProbe(t, api, accID, body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, "probe-truncated-preview", got.OutputPreview)
+	require.True(t, got.PreviewTruncated, "preview_truncated 必须同步 res.PreviewTruncated")
+	require.False(t, got.Response.Truncated, "preview 位不得泄漏成 response.truncated（body 上限位）")
 
 	// 上游 4xx：ok=true（拿到了响应）、http_status 真实、error **不填**——真实
 	// 状态已在 http_status，重复报错会误导。原文仍是错误体原样。
@@ -214,10 +231,11 @@ func TestAccountTestResponseEchoesBase64(t *testing.T) {
 }
 
 // TestProbeTruncatedIsBodyBitNotPreviewBit response.truncated 是 **body 上限位**，
-// 与 ProbeResult.PreviewTruncated（64 KiB preview 截断）是两个不同的位。
+// 与 ProbeResult.PreviewTruncated（64 KiB preview 截断）是两个不同的位：两个方向
+// 都必须独立回执，且**互不派生**。
 //
-// 变异守卫：把 response.truncated 接到 PreviewTruncated 时本用例红（preview 被
-// 截断而 body 完整会被误报成「原文被截断」）。
+// 变异守卫：把 response.truncated 接到 PreviewTruncated（或反过来）时本用例红
+// （preview 被截断而 body 完整会被误报成「原文被截断」，反之亦然）。
 func TestProbeTruncatedIsBodyBitNotPreviewBit(t *testing.T) {
 	prober := &probeStub{
 		// body 完整（未截断），但 preview 被 64 KiB 截断。
@@ -228,11 +246,17 @@ func TestProbeTruncatedIsBodyBitNotPreviewBit(t *testing.T) {
 	_, got := doProbe(t, api, accID, `{"model":"m1","format":"openai-chat"}`)
 	require.False(t, got.Response.Truncated,
 		"PreviewTruncated（64 KiB preview 位）不得泄漏成 response.truncated（body 上限位）")
+	require.True(t, got.PreviewTruncated, "preview 位必须如实回执（同一帧里两个位各自独立）")
+	require.Equal(t, "x", got.OutputPreview)
 
-	// 反向：body 真的被上限丢弃时 truncated 必须置位。
+	// 反向：body 真的被上限丢弃时 truncated 必须置位，而 preview 位仍取 res——
+	// 两个位既不能互相派生，也不能互相覆盖。
+	prober.result = domain.ProbeResult{StatusCode: 200, PreviewTruncated: false, OutputPreview: "y"}
 	prober.raw = domain.ProbeRawBody{Truncated: true, Encoding: domain.ProbeRawEncodingUTF8}
 	_, got = doProbe(t, api, accID, `{"model":"m1","format":"openai-chat"}`)
 	require.True(t, got.Response.Truncated, "body 上限截断必须如实置位")
+	require.False(t, got.PreviewTruncated, "body 位不得泄漏成 preview 位")
+	require.Equal(t, "y", got.OutputPreview)
 }
 
 // TestProbeRawBodyNotInProbeResult domain.ProbeResult 不得出现任何 body 承载字段：
@@ -363,6 +387,54 @@ func TestPostAccountsIdTestContentFields(t *testing.T) {
 	rec, got = call(t, `{"model":"m1","format":"openai-chat"}`)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Equal(t, "", got.Response.Body)
+
+	// ---- 判定面的失败面：output_preview 恒空、preview_truncated 恒 false ----
+	//
+	// 这里钉的是**安全不变量**：正文只有一个来源（res.OutputPreview），handler
+	// 不得从 response.body 反推/解码。下面每条都故意给一个**非空原文**，所以
+	// 「从原文里抠正文」的实现会立刻红。
+
+	// ① 上游失败（Success=false）+ 非空错误体：原文照回，正文必须是空串。
+	errBody := `{"error":{"message":"the minimum is 21"}}`
+	prober.result = domain.ProbeResult{StatusCode: 500, Success: false, Error: domain.ProbeErrorUpstream}
+	prober.raw = domain.ProbeRawBody{Bytes: []byte(errBody), Encoding: domain.ProbeRawEncodingUTF8}
+	rec, got = call(t, `{"model":"m1","format":"openai-chat"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, "", got.OutputPreview,
+		"失败探测的正文必须为空：handler 不得从 response.body 反推（原文里有 21 也不能抠出来）")
+	require.False(t, got.PreviewTruncated, "失败面 preview_truncated 恒 false")
+	require.Equal(t, errBody, got.Response.Body, "原文仍原样回执（诊断视图不受判定面影响）")
+
+	// ② 传输层失败（status_code=0）：没有任何上游响应，正文与截断位都为空。
+	prober.result = domain.ProbeResult{StatusCode: 0, Success: false, Error: domain.ProbeErrorTimedOut}
+	prober.raw = domain.ProbeRawBody{}
+	rec, got = call(t, `{"model":"m1","format":"openai-chat"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.False(t, got.Ok)
+	require.Zero(t, got.HttpStatus)
+	require.Equal(t, "", got.OutputPreview, "传输层失败没有可读文本投影")
+	require.False(t, got.PreviewTruncated)
+
+	// ③ body 超限（固定文案 response exceeds 2 MiB）：同样没有正文/截断位。
+	prober.result = domain.ProbeResult{StatusCode: 0, Success: false, Error: domain.ProbeErrorBodyTooLarge}
+	prober.raw = domain.ProbeRawBody{}
+	rec, got = call(t, `{"model":"m1","format":"openai-chat"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.False(t, got.Ok)
+	require.Equal(t, domain.ProbeErrorBodyTooLarge, *got.Error)
+	require.Equal(t, "", got.OutputPreview, "超限即不保留前缀 ⇒ 正文必须为空")
+	require.False(t, got.PreviewTruncated)
+
+	// ④ openai-images 车道：它只有 b64 图片，OutputPreview 恒空（哪怕原文非空）。
+	prober.result = domain.ProbeResult{StatusCode: 200, Success: true}
+	prober.raw = domain.ProbeRawBody{
+		Bytes: []byte(`{"data":[{"b64_json":"iVBORw0KGgo="}]}`), Encoding: domain.ProbeRawEncodingUTF8,
+	}
+	rec, got = call(t, `{"model":"m1","format":"openai-images"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, "", got.OutputPreview, "images 车道没有文本投影（不得拿 b64 原文顶替）")
+	require.False(t, got.PreviewTruncated)
+	require.Contains(t, got.Response.Body, "b64_json", "原文仍是 images 的上游 JSON")
 }
 
 // TestPostAccountsIdTestBodyLimit 探测端点 8 MiB 上限（其他端点仍 1 MiB）：
@@ -428,19 +500,27 @@ func TestProbeSchemaContract(t *testing.T) {
 
 	resultSchema := schemas["AccountTestResult"].(map[string]any)
 	require.ElementsMatch(t,
-		[]string{"ok", "latency_ms", "http_status", "request", "response"},
+		[]string{"ok", "latency_ms", "http_status", "output_preview", "preview_truncated", "request", "response"},
 		requiredStrings(resultSchema),
-		"AccountTestResult.required 必须是新契约的五个字段（request/response 恒存在）")
+		"AccountTestResult.required 必须是新契约字段（request/response 恒存在，判定面两字段恒存在）")
 	resultProps := resultSchema["properties"].(map[string]any)
 	require.ElementsMatch(t,
-		[]string{"ok", "latency_ms", "http_status", "error", "request", "response"},
+		[]string{"ok", "latency_ms", "http_status", "error", "output_preview", "preview_truncated", "request", "response"},
 		keysOf(resultProps),
 		"AccountTestResult 只允许新契约字段：%v", keysOf(resultProps))
+	// 判定面两字段的类型是契约的一部分：`output_preview` 恒为 string（空串 = 没有
+	// 可读文本投影，不是 null），`preview_truncated` 恒为 boolean。
+	require.Equal(t, "string", resultProps["output_preview"].(map[string]any)["type"])
+	require.Equal(t, "boolean", resultProps["preview_truncated"].(map[string]any)["type"])
 
 	// 旧字段**全部删除**（用户裁决：契约破坏性更改，不留兼容层/deprecation）。
+	//
+	// 唯一的例外是 `output_preview`：它在 probe-echo-preview 里按新的判定面语义
+	// **恢复**（配 `preview_truncated`），因此必须从本清单移出——但其余 7 项是
+	// d4720a8 那条破坏性裁决的护栏，一个都不能顺手删。
 	for _, gone := range []string{
 		"success", "status_code", "format", "requested_model",
-		"upstream_model", "detail", "output_preview", "image_previews",
+		"upstream_model", "detail", "image_previews",
 	} {
 		require.NotContains(t, keysOf(resultProps), gone,
 			"旧字段 %q 必须彻底删除（无 legacy / 无别名 / 无 deprecated）", gone)

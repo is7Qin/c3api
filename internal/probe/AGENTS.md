@@ -169,6 +169,19 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    账号 owner，**绝不写日志**；`ProbeRawBody` 额外**绝不落库**。原始
    JSON/SSE/envelope 只在 `ProbeRawBody` 里出现，**绝不**进入 `ProbeResult`。
 
+   **`output_preview` 就是规则判定面**（probe-echo-preview）：`internal/domain/probe_rule.go`
+   的 `judgeAssertion` 只对**整段** `OutputPreview` 做 RE2（未开 `(?m)`，不按行、
+   不做答案归一化），因此它既是判定输入，也是人工测试回执里 `output_preview` 的
+   唯一来源——`internal/handler` 只搬运 `OutputPreview`/`PreviewTruncated`，
+   **不得**从 `ProbeRawBody` 反推正文。**回显路径只有人工测试那一支**
+   （`ProbeAccountRaw` → `ProbeWithRaw`）；巡检路径（`ProbeAccountForRule` → `Probe`）
+   仍然只消费白名单结论，既不携带 2/8 MiB 原文，也不携带 preview 回执。这条不给
+   本包新增任何执行语义：抽取/脱敏/截断都不变，只是把同一个字段多投影一次。
+   **脱敏+截断只有两条落点，是分工不是第二份实现**：包内 `finalizeResult`
+   （静态/codex 车道）与 service 侧 BPS 车道的 `probe.FinalizePreview`（由
+   `probeAccountWith` 补跑，本包不重复）；两处都是同一对
+   `sanitizePreview` + 64 KiB UTF-8 边界。
+
    **`ProbeRawBody` 的两个语义边界（不得混淆）**：
    - `Truncated` 是 **body 上限位**（文本 2 MiB / 图片 8 MiB），与
      `ProbeResult.PreviewTruncated`（64 KiB preview 截断）**是两个不同的位**。
@@ -222,6 +235,9 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    参与**（`error.headers.retry-after*`）；HTTP `Retry-After` 头只在静态族与
    codex 200 分支生效。别为「补齐对称」给 seam 加头——那会改 sdkbridge 契约。
    `probe_decl_truth_test.go` 的 B18b 钉住 codex 非 200 的这条豁免。
+   **分类与判定面是两件事**：本节的表只决定 `error`（失败分类）；断言正则
+   （`expect_regex`）消费的是 `output_preview`（不变量 13），`PreviewTruncated`
+   只把断言降级为 `unknown`，**不参与**本节分类，也不进 `error` 文案。
 16. **承载法则（raw encoding）**：`rawEncodingFor` 的判定顺序固定为「声明优先、
    字节兜底」——① `Content-Encoding` 非 identity ⇒ base64；② `Content-Type` 非空
    且不属文本族 ⇒ base64；③ 否则 `utf8.Valid(body) && !hasBinaryControlBytes(body)`

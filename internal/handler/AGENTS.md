@@ -34,18 +34,34 @@
   - `AccountIDResolver` **与 `CodexUsageProber` 是两个端口，不要合并**：读额度快照 ≠
     查 account id。合并只是让注入项少一个，却迫使任何只要一边的装配方实现另一边。
 - `PostAccountsIdTest` 回的是**原样回执**（`ok / latency_ms / http_status / error?
-  / request / response`），**不做判定**：`ok` 只表示「拿到了上游响应」，没有
-  success/fail 语义；内容判定属于探测规则。旧字段（`success/status_code/format/
-  requested_model/upstream_model/detail/output_preview/image_previews`）已**全部删除**，
-  不留兼容层/别名/deprecated——这是用户裁决的破坏性契约变更。
+  / request / response / output_preview / preview_truncated`），**不做判定**：`ok`
+  只表示「拿到了上游响应」，没有 success/fail 语义；内容判定属于探测规则。旧字段
+  （`success/status_code/format/requested_model/upstream_model/detail/image_previews`）
+  已**全部删除**，不留兼容层/别名/deprecated——这是用户裁决的破坏性契约变更。
+  **唯一例外是 `output_preview`**：它在 probe-echo-preview 里按**判定面**语义
+  **恢复**（配 required 的 `preview_truncated`），不是旧字段的兼容层；
+  `image_previews` 仍然删除、不恢复。
+  - `output_preview` 是 `domain.ProbeResult.OutputPreview` 的**纯搬运**（已脱敏、
+    ≤64 KiB），也就是探测规则 `expect_regex` **唯一**匹配的那份字节——规则测试
+    回执（`ProbeRuleRunResult.test`）复用同一个 `accountTestResult` 投影，因此那边
+    `verdict` 的判定输入与它是同一次探测的同一份。空串 = 本次没有可读文本投影：
+    失败面（`ok=false` 的任意路径、响应体超限、`openai-images` 车道）恒为空；
+    **静态凭证**下的文本格式（openai-chat / openai-responses 及
+    `openai-responses-ws` 分支 / anthropic）对任意 2xx 都可能非空——因此本字段与
+    `http_status` **不是**单调关系，回执只如实搬运结果。
+  - **handler 不得从 `response.body` 反推/解码正文**：正文只有 `res.OutputPreview`
+    一个来源。脱敏与 64 KiB 截断只落两处（分工，不是两份实现）：`internal/probe`
+    包内的 `finalizeResult`（静态/codex 车道）与 service 侧 BPS 车道的
+    `probe.FinalizePreview`。
   - `error` **只在 `ok=false`（传输层失败）时填**：`http_status != 200` 时真实状态
     已在 `http_status`，重复报错只会误导。
-  - `response.body` 空响应体时是 `""` **不是 `null`**；`response.truncated` 是
-    **body 上限位**（2/8 MiB），与 `ProbeResult.PreviewTruncated`（64 KiB preview 位）
-    是两个不同的位，**不得混用**。
+  - `response.body` 空响应体时是 `""` **不是 `null`**。`response.truncated` 是
+    **body 上限位**（文本 2 MiB / 图片 8 MiB）；`preview_truncated` 是**正文位**
+    （`ProbeResult.PreviewTruncated`，为真 ⇒ `answer` 类规则那次判定是 `unknown`
+    而不是 `false`）。**两个不同的位，不得混用、不得互相推导**。
   - 这是本包唯一调 `svc.ProbeAccountRaw` 的地方（原文通道）；`encoding=base64` 时
     服务端完成 base64，`bytes` 是**编码前**的字节数。
-  - 原文只回显给发起探测的管理员/账号 owner，**绝不写日志、绝不落库**。
+  - 原文与正文只回显给发起探测的管理员/账号 owner，**绝不写日志、绝不落库**。
 - `account_conditions.go`：`GET /accounts/{id}/conditions` 的唯一实现。响应里有两个
   **不同时点**的同一份观测，契约明示、handler 不做对齐/合并：`items` = `account_conditions`
   的批末快照（`probe.availability` / `probe.assertion`），`labels` = 由
@@ -84,8 +100,10 @@
   错了也看不出）、`probeRuleInputFrom` 要读 `in.Labels`（漏了用户写的声明会被清成 `{}`，
   写面照旧 200 = 静默数据丢失）。这两条是 P6 的两个 Critical（C1/C2）在本单的接棒者：
   契约生成对了、`go generate` 零漂移、字段名 grep 全绿，但功能不可用。门禁：
-  `TestProbeRuleContractKeysAllProjected`（AST 门：`ProbeRule`/`ProbeRuleInput` 的**每个**
-  json 键都必须在对应搬运函数体里出现，且自锚覆盖 `labels` 本身）、
+  `TestProbeRuleContractKeysAllProjected`（AST 门：`ProbeRule`/`ProbeRuleInput`
+  以及账号测试回执的 `AccountTestResult` 的**每个** json 键都必须在对应搬运函数体
+  里出现；自锚按 case 指定——`ProbeRule`/`ProbeRuleInput` 覆盖 `labels`，
+  `AccountTestResult` 覆盖 `output_preview`）、
   `TestProbeRuleLabelsRoundTrip`（真库端到端：POST 非种子 key ⇒ 响应/GET/DB 一致，
   PUT 缺键 ⇒ `{}`）、`TestProbeRuleLabelsCorrupt`（展示面的脏值两面互不污染）。
 - `pricing_port.go`：`PricingSync` 是**本包声明的消费方接口**（只有 `SyncNow` +

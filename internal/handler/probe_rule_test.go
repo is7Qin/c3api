@@ -341,7 +341,8 @@ func TestProbeRuleSupplierScopeSeesOnlyOwnRules(t *testing.T) {
 		"供应商只能看到自己的规则（平台规则与他人规则都必须被 owner 谓词挡住）")
 }
 
-// TestPostProbeRulesIdRunCarriesRawBody 钉住「规则测试确实交出上游原文」。
+// TestPostProbeRulesIdRunCarriesRawBody 钉住「规则测试确实交出上游原文」，以及
+// 「回执同时也交出**判定面**」——两者是两条通道，互不替代。
 //
 // 这条是对 I4 的**反证**：评审认为「规则测试的 response.body 恒空」，理由是
 // probe_rule_exec.go 里的 `domain.ProbeRawBody{}`。但那一行在
@@ -355,44 +356,98 @@ func TestProbeRuleSupplierScopeSeesOnlyOwnRules(t *testing.T) {
 //	规则**巡检**（cmd/server 的 TestRulesPathNeverCallsProbeWithRaw
 //	              + service 的 TestRulesPathUsesOnlyWhitelistProbe）⇒ 绝不许带原文
 //
-// 判别力：把 probeAccountForRuleRaw 里的 `s.rawProber.ProbeWithRaw` 换成
-// `s.prober.Probe` + 空 raw（即把测试路径也「统一」成巡检通道）⇒ 本用例红。
+// probe-echo-preview 追加的第三件事：`test.output_preview` 必须与本次探测的
+// `res.OutputPreview` **逐字节相等**（那就是 `verdict` 的判定输入），且
+// `test.preview_truncated == verdict.preview_truncated`（同一字段的两次投影）。
+// 判别力：把 `accountTestResult` 里的 `OutputPreview:` 赋值删掉 ⇒ 本用例红；
+// 把 verdict 的判定面换成 `response.body`（或对正文做 Markdown 归一化）⇒ 正反
+// 两例的 assertion_status 立刻分叉。
 func TestPostProbeRulesIdRunCarriesRawBody(t *testing.T) {
-	const upstream = `{"id":"chatcmpl-1","choices":[{"message":{"content":"21"}}]}`
-	stub := &probeStub{
-		result: domain.ProbeResult{StatusCode: 200, Success: true, OutputPreview: "21"},
-		raw: domain.ProbeRawBody{
-			Bytes: []byte(upstream), Encoding: domain.ProbeRawEncodingUTF8,
-		},
-	}
+	const (
+		// 判定面（= domain.ProbeResult.OutputPreview 的两次投影）。
+		answerPreview   = "21"
+		markdownPreview = "**The minimum is 21 candies**\n\nSo the minimum is 21."
+		// 同一正则（未开 (?m)：整段匹配，不按行匹配）。
+		regex = `^\s*21\s*$`
+		// 上游原文（诊断通道）：与判定面是两份不同的字节。
+		answerRaw   = `{"id":"chatcmpl-1","choices":[{"message":{"content":"21"}}]}`
+		markdownRaw = `{"id":"chatcmpl-2","choices":[{"message":{"content":"**The minimum is 21 candies**"}}]}`
+	)
+	stub := &probeStub{}
 	api, store, accID := newProbeTestHandler(t, stub)
 	rule := domain.ProbeRule{
 		ID: 1, Revision: 1, Name: "r", Model: "m1", Prompt: "p",
-		ExpectRegex: "^21$", IntervalS: 60, Enabled: true,
+		ExpectRegex: regex, IntervalS: 60, Enabled: true,
 		Kind: domain.ProbeKindAnswer, Labels: qualityLabelDecl(3),
 	}
-	store.mu.Lock()
-	store.probeRules = []domain.ProbeRule{rule}
-	store.probeRulesByID = map[int64]domain.ProbeRule{1: rule}
-	store.probeRuleDue = []repository.DueRow{{AccountID: accID, IdentityRevision: 1, RuleRevision: 1}}
-	store.mu.Unlock()
 
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/admin/probe-rules/1/run", http.NoBody)
-	req.ContentLength = 0
-	api.PostProbeRulesIdRun(rec, req, 1)
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	// seed 注入本次探测的 (判定面, 原文, preview 截断位)，并重置规则/命中集。
+	seed := func(preview, rawBody string, previewTruncated bool) {
+		stub.result = domain.ProbeResult{
+			StatusCode: 200, Success: true,
+			OutputPreview: preview, PreviewTruncated: previewTruncated,
+		}
+		stub.raw = domain.ProbeRawBody{Bytes: []byte(rawBody), Encoding: domain.ProbeRawEncodingUTF8}
+		store.mu.Lock()
+		store.probeRules = []domain.ProbeRule{rule}
+		store.probeRulesByID = map[int64]domain.ProbeRule{1: rule}
+		store.probeRuleDue = []repository.DueRow{{AccountID: accID, IdentityRevision: 1, RuleRevision: 1}}
+		store.mu.Unlock()
+	}
+	run := func(t *testing.T) ProbeRuleRunResult {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/admin/probe-rules/1/run", http.NoBody)
+		req.ContentLength = 0
+		api.PostProbeRulesIdRun(rec, req, 1)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var body ProbeRuleRunResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		return body
+	}
 
+	// ① 正文恰好满足正则 ⇒ 断言成立；判定面与原文各自逐字节回执。
+	seed(answerPreview, answerRaw, false)
+	body := run(t)
 	require.Equal(t, 1, stub.rawCalls, "规则测试必须走原文通道（ProbeWithRaw）")
 	require.Zero(t, stub.calls, "规则测试不得走不携带原文的 Probe 通道")
 
-	var body ProbeRuleRunResult
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 	require.NotNil(t, body.Test, "探过了 ⇒ test 非 nil")
-	require.Equal(t, upstream, body.Test.Response.Body,
+	require.Equal(t, answerPreview, body.Test.OutputPreview,
+		"test.output_preview 必须与本次探测的 res.OutputPreview 逐字节相等（verdict 的判定面）")
+	require.Equal(t, answerRaw, body.Test.Response.Body,
 		"test.response.body 必须是上游原文（契约承诺「同结构 + 原样交出」）")
-	require.Equal(t, int64(len(upstream)), int64(body.Test.Response.Bytes),
+	require.Equal(t, int64(len(answerRaw)), int64(body.Test.Response.Bytes),
 		"bytes 是原文的字节数，不是 0")
+	require.False(t, body.Test.PreviewTruncated)
+
+	require.NotNil(t, body.Verdict)
+	require.Equal(t, body.Test.PreviewTruncated, body.Verdict.PreviewTruncated,
+		"test.preview_truncated 与 verdict.preview_truncated 是同一字段的两次投影，必须相等")
+	require.Equal(t, ProbeConditionStatusTrue, body.Verdict.AssertionStatus,
+		"正文 %q + 正则 %q ⇒ 断言成立", answerPreview, regex)
+
+	// ② 同一正则 + Markdown 正文 ⇒ 确定性否证（false，不是 unknown：没被截断），
+	// 且回执的正文逐字等于输入——**不做**去 Markdown/合并空白/按行匹配（D1 裁决）。
+	seed(markdownPreview, markdownRaw, false)
+	body = run(t)
+	require.Equal(t, 2, stub.rawCalls)
+	require.Equal(t, markdownPreview, body.Test.OutputPreview,
+		"正文逐字回执：判定面就是原始投影，不做任何归一化")
+	require.Equal(t, markdownRaw, body.Test.Response.Body, "原文逐字回执")
+	require.NotNil(t, body.Verdict)
+	require.Equal(t, ProbeConditionStatusFalse, body.Verdict.AssertionStatus,
+		"同一正则对 Markdown 正文不命中 ⇒ false（判定拿的是这份正文，问题是正则与答案形态不匹配）")
+	require.Equal(t, body.Test.PreviewTruncated, body.Verdict.PreviewTruncated)
+
+	// ③ 截断位为真时两处必须**同时**为真（恒 false 的实现过不了这一条），且断言
+	// 因此降级为 unknown——截断是我们主动丢数据，不得据此判账号答错。
+	seed(answerPreview, answerRaw, true)
+	body = run(t)
+	require.True(t, body.Test.PreviewTruncated, "preview_truncated 必须同步 res.PreviewTruncated")
+	require.True(t, body.Verdict.PreviewTruncated, "verdict 侧同一字段必须同步")
+	require.Equal(t, ProbeConditionStatusUnknown, body.Verdict.AssertionStatus,
+		"截断 ⇒ 断言不可判定（unknown 而不是 false）")
 }
 
 // ---- 投影覆盖率门（AST/源码）----
@@ -435,17 +490,21 @@ func contractStructFields(t *testing.T, typeName string) []contractProjectionFie
 	return out
 }
 
-// projectionBodySource 返回 probe_rule.go 里某个函数**体**的源码文本。
+// projectionBodySource 返回 `file` 里某个函数**体**的源码文本。
+//
+// 自 probe-echo-preview 起按文件名取：投影覆盖率门不再只覆盖 probe_rule.go——
+// 账号测试回执的搬运函数 `accountTestResult` 住在 account_probe.go。写死单个文件
+// 会让新加的 case 直接报「找不到函数」，而不是去检查它对不对。
 //
 // `parser.ParseFile` 的 mode 传 0 ⇒ 不收集注释，`format.Node` 因此只渲染代码：
 // 一句「这里本该搬 X」的注释不该骗过门禁，所以门禁只看真实赋值/读取。
-func projectionBodySource(t *testing.T, funcName string) string {
+func projectionBodySource(t *testing.T, file, funcName string) string {
 	t.Helper()
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "probe_rule.go", nil, 0)
-	require.NoError(t, err)
+	parsed, err := parser.ParseFile(fset, file, nil, 0)
+	require.NoError(t, err, "解析 %s 失败（文件名写错就要同步本门禁）", file)
 	var body *ast.BlockStmt
-	ast.Inspect(file, func(n ast.Node) bool {
+	ast.Inspect(parsed, func(n ast.Node) bool {
 		fn, ok := n.(*ast.FuncDecl)
 		if !ok || fn.Name.Name != funcName || fn.Body == nil {
 			return true
@@ -453,7 +512,7 @@ func projectionBodySource(t *testing.T, funcName string) string {
 		body = fn.Body
 		return false
 	})
-	require.NotNil(t, body, "probe_rule.go 里找不到函数 %s（改名就要同步本门禁）", funcName)
+	require.NotNil(t, body, "%s 里找不到函数 %s（改名就要同步本门禁）", file, funcName)
 	var b strings.Builder
 	require.NoError(t, format.Node(&b, fset, body))
 	return b.String()
@@ -470,11 +529,23 @@ func TestProbeRuleContractKeysAllProjected(t *testing.T) {
 	cases := []struct {
 		typeName  string
 		funcName  string
+		file      string
 		minFields int
-		why       string
+		// anchor 是本 case 的自锚 json 键：门禁必须覆盖「本轮回归的那个字段」本身，
+		// 否则它可能刚好落在覆盖域外（按 case 指定，不写死 "labels"）。
+		anchor string
+		why    string
 	}{
-		{"ProbeRule", "probeRuleView", 15, "读面投影（契约必填字段漏搬 ⇒ 恒假值，C2）"},
-		{"ProbeRuleInput", "probeRuleInputFrom", 8, "写面投影（用户输入漏搬 ⇒ 静默缺省，C1）"},
+		{"ProbeRule", "probeRuleView", "probe_rule.go", 15, "labels",
+			"读面投影（契约必填字段漏搬 ⇒ 恒假值，C2）"},
+		{"ProbeRuleInput", "probeRuleInputFrom", "probe_rule.go", 8, "labels",
+			"写面投影（用户输入漏搬 ⇒ 静默缺省，C1）"},
+		// probe-echo-preview：账号测试回执也是**纯搬运**（判定面两字段直接取
+		// res.OutputPreview / res.PreviewTruncated），但它此前落在本门禁之外。
+		// 漏搬的后果正是本单要消灭的黑箱：回执里有原文却没有判定面，用户无法
+		// 解释 `expect_regex` 为什么是 false。
+		{"AccountTestResult", "accountTestResult", "account_probe.go", 8, "output_preview",
+			"账号测试回执投影（判定面漏搬 ⇒ 回执无正文，规则判定仍是黑箱）"},
 	}
 	for _, c := range cases {
 		t.Run(c.typeName, func(t *testing.T) {
@@ -489,14 +560,19 @@ func TestProbeRuleContractKeysAllProjected(t *testing.T) {
 			}
 			// 自锚：本门禁必须覆盖本轮回归的那个字段本身，否则它可能刚好在覆盖域外。
 			//
-			// probe-labels-picker 把自锚从 `degraded_threshold` 换成了 `labels`：前者已随
-			// 0013 物理删除（它作为锚会直接消失，门禁就变成恒真），而 `labels` 承接了同一
-			// 个判别力——它是**必填**契约字段且由搬运函数显式投影，漏搬时读面恒 `{}`
-			// （`{}` 在契约里是「这条规则不打任何 label」的合法值，静默错值比缺键更难发现）。
-			require.Contains(t, keys, "labels",
-				"前提：%s 必须仍带 labels（P6 的 C1/C2 的接棒者）", c.typeName)
+			// probe-labels-picker 把 ProbeRule 的自锚从 `degraded_threshold` 换成了
+			// `labels`：前者已随 0013 物理删除（它作为锚会直接消失，门禁就变成恒真），
+			// 而 `labels` 承接了同一个判别力——它是**必填**契约字段且由搬运函数显式
+			// 投影，漏搬时读面恒 `{}`（`{}` 在契约里是「这条规则不打任何 label」的
+			// 合法值，静默错值比缺键更难发现）。
+			//
+			// `AccountTestResult` 的自锚是 `output_preview`：它是本单恢复的判定面，
+			// 同样必填、同样只能由搬运函数投影（漏搬 ⇒ 回执恒空串，而空串在失败面
+			// 也是合法值——静默错值）。
+			require.Contains(t, keys, c.anchor,
+				"前提：%s 必须仍带 %s（否则本门禁的判别力落空）", c.typeName, c.anchor)
 
-			body := projectionBodySource(t, c.funcName)
+			body := projectionBodySource(t, c.file, c.funcName)
 			missing := make([]string, 0, len(fields))
 			for _, f := range fields {
 				// 词边界匹配 Go 字段名：`Targets` 不能靠 `TargetsCorrupt` 命中。

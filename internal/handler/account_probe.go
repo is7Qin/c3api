@@ -60,11 +60,19 @@ func (h *AdminAPI) PostAccountsIdTest(w http.ResponseWriter, r *http.Request, id
 //   - response.truncated 取 raw.Truncated（body 上限位），**不**取
 //     PreviewTruncated（64 KiB preview 位）：两者语义不同，混用会让
 //     「body 完整但 preview 截断」误报成「body 被截断」。
+//   - output_preview / preview_truncated 是 **纯搬运**：唯一来源是
+//     res.OutputPreview / res.PreviewTruncated（探测包 finalizeResult 与 BPS 车道
+//     service 的 probe.FinalizePreview 是脱敏+截断的两条落点）。它们既是本回执的
+//     展示面，也是规则 `expect_regex` 的**判定面**；**不得**从 raw/response.body
+//     反推或解码正文——那会绕过脱敏与 64 KiB 上限，并让「判定拿到的字节」与
+//     「回执展示的字节」变成两份。
 func accountTestResult(res *domain.ProbeResult, raw domain.ProbeRawBody, echo domain.ProbeEcho) AccountTestResult {
 	out := AccountTestResult{
-		Ok:         res.StatusCode != 0,
-		LatencyMs:  res.LatencyMS,
-		HttpStatus: res.StatusCode,
+		Ok:               res.StatusCode != 0,
+		LatencyMs:        res.LatencyMS,
+		HttpStatus:       res.StatusCode,
+		OutputPreview:    res.OutputPreview,
+		PreviewTruncated: res.PreviewTruncated,
 		Request: AccountTestRequestEcho{
 			Model:         echo.Model,
 			UpstreamModel: optionalEcho(echo.UpstreamModel),
