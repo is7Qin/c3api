@@ -38,7 +38,7 @@ const (
 	DeclRedirect                             // 3xx
 	DeclCredential                           // 401/403 或凭据族
 	DeclNotFound                             // 404 或端点/模型族
-	DeclRateLimited                          // 容量/背压族，或无族键但有时间界
+	DeclRateLimited                          // 容量/背压族，或无族键但有时间界，或裸 429
 	DeclRejected                             // 请求/策略族，或其余 4xx
 	DeclUpstream                             // 端点故障族 / 裸声明 / 5xx / 2xx≠200
 )
@@ -94,11 +94,15 @@ var (
 
 // Class 按固定优先级（严格按序、首中即定）给出声明分类。
 //
-// 两条排序约束是刻意的：
+// 三条排序约束是刻意的：
 //   - **族键优先于时间界**（序 5–8 先于序 9）：`500 + model_not_found +
 //     Retry-After` 仍是端点/模型事实，不被重试提示改写成限流；
 //   - **状态先于族**（序 2–4 先于序 5–7）：`403 + invalid_request_error` 是凭据
-//     事实，`404 + invalid_request_error` 是端点事实。
+//     事实，`404 + invalid_request_error` 是端点事实；
+//   - **族键先于 429、裸声明后于 429**（序 10 与序 11 的拆分排序）：`429 +
+//     some_unknown_code` 仍是限流事实——信息更少的裸声明不得把它改写成更严厉的
+//     `upstream error`/false；但 `429 + server_error` 是上游自报的端点故障，
+//     已识别的族键永远先于 429（与序 5–8 同理）。
 func (d UpstreamDecl) Class() UpstreamDeclClass {
 	switch {
 	case d.Status == 0:
@@ -121,12 +125,18 @@ func (d UpstreamDecl) Class() UpstreamDeclClass {
 		// 族键都未命中时的兜底：时间界说明「稍后再试」。成功响应（200 且无声明）
 		// 上的 Retry-After 只是限流提示，不得把「无可用输出」改写成限流。
 		return DeclRateLimited
-	case d.familyHit(declServerCodes) || d.Declared:
+	case d.familyHit(declServerCodes):
+		// 序 11 的**族键**半边：已识别的端点故障族先于 429（`429 + server_error`
+		// 是上游自报的端点故障，不是限流）。
+		return DeclUpstream
+	case d.Status == 429:
+		// 序 10 先于序 11 的**裸声明**半边：429 是上游的限流事实，无族键的声明
+		// 不得把它覆盖成 `upstream error`/false（信息更少 ⇒ 结论不得更严厉）。
+		return DeclRateLimited
+	case d.Declared:
 		// 裸声明（无族键、无时间界）归端点故障族：与 5xx 同一结论（availability
 		// false），这是 owner 裁决（spec §6 U6）。
 		return DeclUpstream
-	case d.Status == 429:
-		return DeclRateLimited
 	case d.Status >= 400 && d.Status <= 499:
 		return DeclRejected
 	case d.Status >= 500:

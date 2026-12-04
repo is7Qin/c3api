@@ -214,6 +214,14 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    `upstream stream failed`。`UpstreamDecl.Code/Type` 只用于分类；`detail` 仍由
    `errorCodeDetail(data)` 的有限白名单产出。`StreamFailed` 此后**只**表示
    「终态前 EOF」。
+   **三处 lane 拿不到响应头**（都是 seam 限制，**不是**判定表分叉）：
+   `extractDecl` 的两个 one-shot lane（`sdkbridge.GenerateImageOnce` /
+   `SearchOnce` 只回 `(status, body, err)`）与 **codex 非 200 分支**
+   （`sdkbridge.StreamBodyOnce` 的 `HTTPError` 分支返回 `nil` header——SDK 读尽
+   非 200 body 后只留状态码与 raw）。因此这三处的**时间界判据只由 body 族字段
+   参与**（`error.headers.retry-after*`）；HTTP `Retry-After` 头只在静态族与
+   codex 200 分支生效。别为「补齐对称」给 seam 加头——那会改 sdkbridge 契约。
+   `probe_decl_truth_test.go` 的 B18b 钉住 codex 非 200 的这条豁免。
 16. **承载法则（raw encoding）**：`rawEncodingFor` 的判定顺序固定为「声明优先、
    字节兜底」——① `Content-Encoding` 非 identity ⇒ base64；② `Content-Type` 非空
    且不属文本族 ⇒ base64；③ 否则 `utf8.Valid(body) && !hasBinaryControlBytes(body)`

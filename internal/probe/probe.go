@@ -1045,11 +1045,10 @@ func validateCodexSSE(body []byte) (bool, string, string) {
 	if scan.overflow {
 		return false, domain.ProbeErrorBodyTooLarge, ""
 	}
-	if scan.success {
-		return true, "", ""
-	}
+	// 成功与失败同源：codexScanOutcome 的第一段就是 `scan.success`，这里不再
+	// 维护第二份「成功早退」（两份判据迟早会漂）。
 	errMsg, detail := codexScanOutcome(scan, http.StatusOK, nil)
-	return false, errMsg, detail
+	return scan.success, errMsg, detail
 }
 
 // ---- 失败分类（根 AGENTS.md 反模式 7：结果/日志不回显上游自由文本） ----
