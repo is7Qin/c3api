@@ -293,11 +293,11 @@ func TestProbePayloadValidation(t *testing.T) {
 		{"anthropic-content-type-array", domain.FormatAnthropic, 200, `{"content":[{"type":[]}]}`, "", false, "upstream response missing usable output", ""},
 		{"anthropic-content", domain.FormatAnthropic, 200, `{"content":[{"type":"text","text":"hi"}]}`, "", true, "", ""},
 		{"chat-http-error", domain.FormatOpenAIChat, 400, `{"error":{"message":"bad model"}}`, "", false, "upstream rejected request", ""},
-		{"chat-http-error-safe-code", domain.FormatOpenAIChat, 400, `{"error":{"code":"model_not_found","type":"invalid_request_error","message":"bad model"}}`, "", false, "upstream rejected request", "code=model_not_found"},
-		{"chat-http-error-unsafe-code", domain.FormatOpenAIChat, 400, `{"error":{"code":"bad code with spaces"}}`, "", false, "upstream rejected request", ""},
+		{"chat-http-error-safe-code", domain.FormatOpenAIChat, 400, `{"error":{"code":"model_not_found","type":"invalid_request_error","message":"bad model"}}`, "", false, "upstream endpoint or model not found", "code=model_not_found"},
+		{"chat-http-error-unsafe-code", domain.FormatOpenAIChat, 400, `{"error":{"code":"bad code with spaces"}}`, "", false, "upstream error", ""},
 		{"chat-http-401", domain.FormatOpenAIChat, 401, `{"error":{"code":"authentication_error","message":"no"}}`, "", false, "upstream rejected credentials", "code=authentication_error"},
 		{"chat-http-401-short-credential", domain.FormatOpenAIChat, 401, `{"error":{"message":"no"}}`, "up", false, "upstream rejected credentials", ""},
-		{"chat-http-400-short-credential-code", domain.FormatOpenAIChat, 400, `{"error":{"code":"invalid_api_key","message":"no"}}`, "api", false, "upstream rejected request", "code=invalid_api_key"},
+		{"chat-http-400-short-credential-code", domain.FormatOpenAIChat, 400, `{"error":{"code":"invalid_api_key","message":"no"}}`, "api", false, "upstream rejected credentials", "code=invalid_api_key"},
 		{"chat-http-404", domain.FormatOpenAIChat, 404, "", "", false, "upstream endpoint or model not found", ""},
 		{"chat-http-429", domain.FormatOpenAIChat, 429, "", "", false, "upstream rate limited", ""},
 		{"chat-http-503", domain.FormatOpenAIChat, 503, "", "", false, "upstream error", ""},
@@ -441,12 +441,16 @@ func TestProbeCodexNewlineFlood(t *testing.T) {
 
 // TestProbeCodexNamedFailureWins A4/B4：事件名失败（error / response.failed）优先于
 // data.type 的 response.completed；反向 data.type 失败也压过事件名成功。
+//
+// 期望文案是「裸声明」的结论：事件名/type 声明失败但没有任何族键与时间界时，
+// 归端点故障族（upstream error），不再折叠成 upstream stream failed——后者此后
+// 只表示「终态前 EOF」。
 func TestProbeCodexNamedFailureWins(t *testing.T) {
 	const completed = `{"type":"response.completed","response":{"output":[{"type":"message"}]}}`
 	for _, name := range []string{"error", "response.failed"} {
 		success, errMsg, detail := validateCodexSSE([]byte("event: " + name + "\ndata: " + completed + "\n\n"))
 		require.False(t, success, "event: %s + data.type=response.completed 必须失败", name)
-		require.Equal(t, "upstream stream failed", errMsg)
+		require.Equal(t, "upstream error", errMsg)
 		require.Empty(t, detail)
 	}
 
@@ -454,7 +458,7 @@ func TestProbeCodexNamedFailureWins(t *testing.T) {
 	success, errMsg, detail := validateCodexSSE([]byte(
 		"event: response.completed\ndata: {\"type\":\"response.failed\",\"error\":{\"code\":\"server_error\"}}\n\n"))
 	require.False(t, success)
-	require.Equal(t, "upstream stream failed", errMsg)
+	require.Equal(t, "upstream error", errMsg)
 	require.Equal(t, "code=server_error", detail)
 
 	// 事件名与 data.type 都是 completed 时仍是成功，不能误伤。
@@ -773,12 +777,15 @@ func TestCodexProbeStreamTooLarge(t *testing.T) {
 // 保留真实状态码并按 HTTP 响应分类，不得覆盖成 0 或 200 溢出文案。
 func TestProbeCodexNon200Status(t *testing.T) {
 	cases := []struct {
-		name   string
-		status int
-		body   string
+		name      string
+		status    int
+		body      string
+		wantError string
 	}{
-		{"created-201", http.StatusCreated, `{"error":{"code":"invalid_api_key"}}`},
-		{"no-content-204", http.StatusNoContent, ""},
+		// 201 的 body 是凭据族声明（invalid_api_key）⇒ 声明优先于 2xx≠200 状态；
+		// 204 没有 body 也没有族键 ⇒ 裸 2xx≠200，仍是 upstream error。
+		{"created-201", http.StatusCreated, `{"error":{"code":"invalid_api_key"}}`, "upstream rejected credentials"},
+		{"no-content-204", http.StatusNoContent, "", "upstream error"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -797,7 +804,7 @@ func TestProbeCodexNon200Status(t *testing.T) {
 			res := newTestProber(t, &rewriteTransport{target: up.URL}).Probe(context.Background(), spec)
 			require.False(t, res.Success)
 			require.Equal(t, tc.status, res.StatusCode, "非 200 的真实状态码必须原样保留")
-			require.Equal(t, "upstream error", res.Error)
+			require.Equal(t, tc.wantError, res.Error)
 			if tc.status == http.StatusCreated {
 				require.Equal(t, "code=invalid_api_key", res.Detail)
 			} else {
@@ -1010,7 +1017,7 @@ func TestProbeCodexErrorTerminal(t *testing.T) {
 	res := waitProbeResult(t, result)
 	require.False(t, res.Success)
 	require.Equal(t, 200, res.StatusCode)
-	require.Equal(t, "upstream stream failed", res.Error)
+	require.Equal(t, "upstream error", res.Error)
 	require.Equal(t, "code=server_error", res.Detail)
 }
 
@@ -1058,7 +1065,7 @@ func TestProbeCodexNamedFailureEmptyData(t *testing.T) {
 			res := waitProbeResult(t, result)
 			require.False(t, res.Success)
 			require.Equal(t, 200, res.StatusCode)
-			require.Equal(t, "upstream stream failed", res.Error)
+			require.Equal(t, "upstream error", res.Error)
 			require.Empty(t, res.Detail)
 		})
 	}
@@ -1121,7 +1128,7 @@ func TestProbeNoUpstreamTextLeak(t *testing.T) {
 
 		res := newTestProber(t, nil).Probe(context.Background(), staticSpec(up.URL))
 		require.False(t, res.Success)
-		require.Equal(t, "upstream rejected request", res.Error)
+		require.Equal(t, "upstream error", res.Error, "注入的 code/type 都不成族 ⇒ 裸声明（端点故障族）")
 		require.Empty(t, res.Detail, "表外 error.code/error.type 一律丢弃")
 		assertClean(t, res)
 	})
@@ -1154,7 +1161,7 @@ func TestProbeNoUpstreamTextLeak(t *testing.T) {
 		spec.Credential = "pat-test"
 		res := newTestProber(t, &rewriteTransport{target: up.URL}).Probe(context.Background(), spec)
 		require.False(t, res.Success)
-		require.Equal(t, "upstream stream failed", res.Error)
+		require.Equal(t, "upstream rate limited", res.Error)
 		require.Equal(t, "code=rate_limit_exceeded", res.Detail)
 		assertClean(t, res)
 	})
@@ -1174,7 +1181,7 @@ func TestProbeNoUpstreamTextLeak(t *testing.T) {
 		spec.Credential = "pat-test"
 		res := newTestProber(t, &rewriteTransport{target: up.URL}).Probe(context.Background(), spec)
 		require.False(t, res.Success)
-		require.Equal(t, "upstream stream failed", res.Error)
+		require.Equal(t, "upstream error", res.Error)
 		require.Empty(t, res.Detail, "表外 error.code/error.type 一律丢弃")
 		assertClean(t, res)
 	})
@@ -1309,7 +1316,7 @@ func TestProbeCodexEOFEventBoundary(t *testing.T) {
 	success, errMsg, detail = validateCodexSSE([]byte(
 		`data: {"type":"response.failed","error":{"code":"server_error"}}`))
 	require.False(t, success)
-	require.Equal(t, domain.ProbeErrorStreamFailed, errMsg)
+	require.Equal(t, domain.ProbeErrorUpstream, errMsg)
 	require.Equal(t, "code=server_error", detail)
 }
 

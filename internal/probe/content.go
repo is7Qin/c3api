@@ -236,11 +236,18 @@ func imagesRawResult(ctx context.Context, resp *http.Response, callErr error) (d
 	}
 	raw := rawBody(body, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))
 	if resp.StatusCode != http.StatusOK {
-		res.Error = classifyUpstreamStatus(resp.StatusCode)
+		res.Error = extractDecl(resp.StatusCode, "", body, resp.Header).ProbeError()
 		res.Detail = errorCodeDetail(body)
 		return res, raw
 	}
 	if !validateImages(body) {
+		// 抽取为空才看声明：`200 + {"error":{"code":"insufficient_quota"}}` 是
+		// 上游声明的失败，不是「无可用输出」。
+		if errMsg := extractDecl(resp.StatusCode, "", body, resp.Header).ProbeError(); errMsg != "" {
+			res.Error = errMsg
+			res.Detail = errorCodeDetail(body)
+			return res, raw
+		}
 		res.Error = domain.ProbeErrorNoUsableOutput
 		res.Detail = errorCodeDetail(body)
 		return res, raw
@@ -292,12 +299,18 @@ func searchRawResult(ctx context.Context, resp *http.Response, callErr error) (d
 	}
 	raw := rawBody(body, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))
 	if resp.StatusCode != http.StatusOK {
-		res.Error = classifyUpstreamStatus(resp.StatusCode)
+		res.Error = extractDecl(resp.StatusCode, "", body, resp.Header).ProbeError()
 		res.Detail = errorCodeDetail(body)
 		return res, raw
 	}
 	if res.OutputPreview = extractSearchPreview(body); res.OutputPreview != "" {
 		res.Success = true
+		return res, raw
+	}
+	// preview 先于声明：抽到文本就是成功；抽取为空时才认上游的失败声明。
+	if errMsg := extractDecl(resp.StatusCode, "", body, resp.Header).ProbeError(); errMsg != "" {
+		res.Error = errMsg
+		res.Detail = errorCodeDetail(body)
 		return res, raw
 	}
 	res.Error = domain.ProbeErrorNoUsableOutput
@@ -340,9 +353,7 @@ func (p *Prober) probeCodexSearch(ctx context.Context, spec domain.ProbeSpec) (d
 // （二进制可能不是合法 UTF-8），search 按 utf8。
 func codexFormatResult(ctx context.Context, status int, body []byte, callErr error, images bool) (domain.ProbeResult, domain.ProbeRawBody) {
 	raw := func() domain.ProbeRawBody {
-		if images {
-			return rawBody(body, "", "")
-		}
+		// one-shot seam 不返回响应头，故只能按声明/字节判定 encoding。
 		return rawBody(body, "", "")
 	}
 	if ctx.Err() != nil {
@@ -364,20 +375,27 @@ func codexFormatResult(ctx context.Context, status int, body []byte, callErr err
 		if status != 0 {
 			return domain.ProbeResult{
 				StatusCode: status,
-				Error:      classifyUpstreamStatus(status),
-				Detail:     errorCodeDetail(body),
+				// one-shot seam 拿不到响应头（只回 status/body/err），头判据不适用。
+				Error:  extractDecl(status, "", body, nil).ProbeError(),
+				Detail: errorCodeDetail(body),
 			}, raw()
 		}
 		return domain.ProbeResult{Error: classifyTransportError(callErr)}, domain.ProbeRawBody{}
 	}
 	res := domain.ProbeResult{StatusCode: status}
 	if status != http.StatusOK {
-		res.Error = classifyUpstreamStatus(status)
+		res.Error = extractDecl(status, "", body, nil).ProbeError()
 		res.Detail = errorCodeDetail(body)
 		return res, raw()
 	}
 	if images {
 		if !validateImages(body) {
+			// 抽取为空才看声明（同静态族：preview/校验先于声明）。
+			if errMsg := extractDecl(status, "", body, nil).ProbeError(); errMsg != "" {
+				res.Error = errMsg
+				res.Detail = errorCodeDetail(body)
+				return res, raw()
+			}
 			res.Error = domain.ProbeErrorNoUsableOutput
 			res.Detail = errorCodeDetail(body)
 			return res, raw()
@@ -387,6 +405,11 @@ func codexFormatResult(ctx context.Context, status int, body []byte, callErr err
 		return res, raw()
 	}
 	if !validateSearch(body) {
+		if errMsg := extractDecl(status, "", body, nil).ProbeError(); errMsg != "" {
+			res.Error = errMsg
+			res.Detail = errorCodeDetail(body)
+			return res, raw()
+		}
 		res.Error = domain.ProbeErrorNoUsableOutput
 		res.Detail = errorCodeDetail(body)
 		return res, raw()

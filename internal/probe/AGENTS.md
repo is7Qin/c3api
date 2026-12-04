@@ -70,9 +70,11 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    只在**真正空行**（`\n` / `\r\n`）事件边界（或 EOF）判定 `response.completed` /
    `response.failed` / `error` 终态并停止读取——仅含空白的行属于事件内容，不是
    边界；不得按未收齐的前缀提前停止（会截断多行事件并产生二次解析放大），上游
-   不关流不得拖到超时。终态检测与成功/失败分类共用同一字段解析规则（行首空白
-   先去掉，` data:` 同样是 data 行）；事件名 `error`/`response.failed` 是失败
-   信号并优先于 data.type 的 `response.completed`。读取保留独立扫描游标，只扫
+   不关流不得拖到超时。终态检测与 data 字段解析共用同一规则（行首空白先去掉，
+   ` data:` 同样是 data 行）；事件名 `error`/`response.failed` 是失败信号并优先于
+   data.type 的 `response.completed`。**扫描器只装事实**（terminal/declared/
+   terminalName/noOutput/success/preview/data），分类在 `codexScanOutcome`
+   （见不变量 15）——它拿不到 status/header，所以不在扫描器里建 decl。读取保留独立扫描游标，只扫
    新增字节（2 MiB 单行分 1 KiB 到达不会 O(n²) 重扫）；停在终态空行时只返回
    `[:lineEnd]`，不带同一次 read 的预读尾巴。单行 data 直接引用 body 切片，只有
    多行 data 才写复用缓冲，2 MiB 的 `data:0\n\n` 微事件洪泛分配为 O(body)。
@@ -119,15 +121,19 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    GenerateImageOnce 8 MiB）→ `sdkbridge.ErrBodyTooLarge` → 固定
    `response exceeds 2 MiB` / images `response exceeds 8 MiB`。
 10. **新 images/search 成功 = HTTP 200 + 可解析可用输出**：status != 200（含
-    201/204/206）保留真实 `status_code`、`error=classifyUpstreamStatus(status)`、
-    `detail` 只从该 body 提取白名单 code，预览为空；status 200 但不可用 →
+    201/204/206）保留真实 `status_code`、`error=extractDecl(...).ProbeError()`（见
+    不变量 15：分类只有一张表）、`detail` 只从该 body 提取白名单 code，预览为空；
+    status 200 但不可用 → 先看声明（有声明走表），否则
     `upstream response missing usable output`。
 11. **文本四格式：成功 ⇔ 抽到了非空可展示输出**（唯一判据，没有第二份字段判据）：
     静态族 **2xx 一律同一套抽取**（200-only 门槛已删），codex 走 200 + SSE 终态。
     `validateStatic` 就是 `extractStaticPreview(...) != ""`，`validateSearch` 就是
-    `extractSearchPreview(...) != ""`：校验面与抽取面是同一个元素，因此不存在
-    「`Success=true` 而 `output_preview` 为空」（唯一例外是 `sanitizePreview` 把内容
-    清空——实测它永远留占位符）。**已删除的成功语义**：仅 `finish_reason` 非空、
+    `extractSearchPreview(...) != ""`：校验面与抽取面是同一个元素，因此**静态族**
+    不存在「`Success=true` 而 `output_preview` 为空」（唯一例外是 `sanitizePreview`
+    把内容清空——实测它永远留占位符）。**codex 族按 lane 区分**：成功 ⇔ 收到
+    `response.completed` 且 `response.output` 是数组、`output[0]` 是对象，此时
+    preview **允许为空**（上游给了空消息块就是「成功但无可读文本」，不能因为抽不到
+    文本就把它降级成 missing usable output）。**已删除的成功语义**：仅 `finish_reason` 非空、
     仅 `output[].type` 非空、仅 `status:"completed"`、`results` 非空但
     title/content 皆空——它们都不携带可展示内容，此后判
     `upstream response missing usable output`。chat 的
@@ -191,11 +197,37 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
     且 err != nil → 按真实 HTTP 状态分类) > 传输分类（status=0）。201/204/206
     必须报 `upstream error` 而不是 `probe request failed`。
 14. **request_patch 不改变探测结论语义**：patch 只改出站头/体，探测的成功判定、固定分类词表、预览抽取与脱敏、错误不回显上游原文全部不变；`{api_key}` 值不进入结果；images edits 的 multipart 只头不改 body。残余失败只经注入回调产生日志面 WARN（probe 本身不写日志）、不改探测结论；origin 锁定、不跟随重定向、2 MiB/8 MiB 上限、期限/准入边界均不受 patch 影响。
+15. **声明分类只有一个落点**（spec `probe-decl-classify` §3 D1/D2/D3）：上游响应的
+   失败分类**只有一张表** `domain.UpstreamDecl`（`Class()` 15 条优先序 +
+   `ProbeError()` 唯一投影 + 5 张 exact-match 族表）。本包只做两件事：
+   `extractDecl(status, name, data, hdr)` 把承载提取成事实（ShallowJSON 守卫在这
+   个函数内），`codexScanOutcome(scan, status, hdr)` 是 codex 族的**唯一**出口判定
+   （五段按序：成功 > 非终态 → stream failed > 声明 → 表 > noOutput > stream failed）。
+   **禁止**再写「状态码 → 文案」的第二张表（旧的 `classifyUpstreamStatus` 已删）、
+   禁止在 `evaluateSSEBlock`/`scanCodexBody`/`scanCodexBodyLimit`/`extractDecl`/
+   `validateCodexSSE` 里出现 `ProbeErrorStreamFailed`/`ProbeErrorNoUsableOutput`
+   （AST 允许名单门 `TestProbeErrorJudgmentAllowlist`：只允许出现在
+   `{probeStatic, probeCodex, imagesRawResult, searchRawResult, codexFormatResult,
+   codexScanOutcome}`）。
+   每个失败出口必须带非空 `error`：`decl.ProbeError()` 只在 `DeclNone` 返回空串，
+   那两个 lane 立刻转 `upstream response missing usable output` /
+   `upstream stream failed`。`UpstreamDecl.Code/Type` 只用于分类；`detail` 仍由
+   `errorCodeDetail(data)` 的有限白名单产出。`StreamFailed` 此后**只**表示
+   「终态前 EOF」。
+16. **承载法则（raw encoding）**：`rawEncodingFor` 的判定顺序固定为「声明优先、
+   字节兜底」——① `Content-Encoding` 非 identity ⇒ base64；② `Content-Type` 非空
+   且不属文本族 ⇒ base64；③ 否则 `utf8.Valid(body) && !hasBinaryControlBytes(body)`
+   ⇒ utf8，否则 base64。缺省（没有 Content-Type）是**没有声明**，不是二进制证据；
+   `hasBinaryControlBytes` 单遍拒绝 NUL 与 C0（`\t`/`\n`/`\r` 除外，零分配）。
+   `content_type` 原样回显、不伪造；`ProbeRawBody.Truncated` 与
+   `ProbeResult.PreviewTruncated` 仍是两个不同的位。
 
 ## 验证
 
 ```bash
 go test ./internal/probe/ ./internal/sdkbridge/ ./internal/service/ -count=1
+go test ./internal/probe/ -run 'TestProbeDecl|TestExtractDecl|TestProbeErrorJudgmentAllowlist' -count=1
+go test ./internal/domain/ -run 'TestUpstreamDecl|TestObserveCoversProbeErrorVocabulary' -count=1
 go test ./internal/probe/ -run TestProbeCodex -count=1
 go test ./internal/probe/ -run 'TestProbeDeepJSON|TestProbeCodexNewlineFlood|TestProbeCodexTinyEventFlood' -count=1
 go test ./internal/probe/ -run 'TestProbe.*Images|TestProbe.*Search|TestProbe.*Preview|TestSanitizePreview' -count=1

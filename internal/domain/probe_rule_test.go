@@ -215,39 +215,53 @@ func TestObserveCoversProbeErrorVocabulary(t *testing.T) {
 	}
 }
 
-// probeErrorVocabulary 用 go/ast 扫 probe.go 的 `ProbeError*` **字符串**常量集。
+// probeErrorVocabulary 用 go/ast 扫**包内全部非测试 `*.go`** 的 `ProbeError*`
+// **字符串**常量集。
 //
 // 为什么枚举源码而不是再手写一张表：本用例要钉的是「词表里的**每一条**都有
 // availability 归属」。两张表都手写时，新增一条 ProbeError* 没有任何断言会红——
 // 它静默落进 unknown（安全但不可见），而「哪条错误算账号坏了」正是本规格最容易
-// 悄悄漂移的判断。枚举必须来自被钉的那个文件本身。
+// 悄悄漂移的判断。枚举必须来自被钉的那些文件本身。
+//
+// 为什么是包级而不是单个 probe.go：词表已经不只住在一个文件里（probe_decl.go
+// 是新判定表）。只扫 probe.go 会让新文件里写的常量绕过 26 条裁决——那正是这个
+// 门自己的漏洞。
 //
 // 只收字符串字面量：`ProbeErrorMaxLen`（int）也叫 ProbeError*，但它是长度上限、
 // 不是错误分类；混进来会让「并集 == 全集」恒假。
 func probeErrorVocabulary(t *testing.T) (names, values []string) {
 	t.Helper()
-	f, err := parser.ParseFile(token.NewFileSet(), "probe.go", nil, 0)
-	require.NoError(t, err, "probe.go 必须可解析（本用例与被测文件同目录）")
-	ast.Inspect(f, func(n ast.Node) bool {
-		spec, ok := n.(*ast.ValueSpec)
-		if !ok {
+	entries, err := os.ReadDir(".")
+	require.NoError(t, err)
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") ||
+			strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		f, perr := parser.ParseFile(fset, filepath.Join(".", entry.Name()), nil, 0)
+		require.NoError(t, perr, "%s 必须可解析", entry.Name())
+		ast.Inspect(f, func(n ast.Node) bool {
+			spec, ok := n.(*ast.ValueSpec)
+			if !ok {
+				return true
+			}
+			for i, name := range spec.Names {
+				if !strings.HasPrefix(name.Name, "ProbeError") || i >= len(spec.Values) {
+					continue
+				}
+				lit, ok := spec.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				value, uerr := strconv.Unquote(lit.Value)
+				require.NoError(t, uerr, "%s 必须是可解析的字符串字面量", name.Name)
+				names = append(names, name.Name)
+				values = append(values, value)
+			}
 			return true
-		}
-		for i, name := range spec.Names {
-			if !strings.HasPrefix(name.Name, "ProbeError") || i >= len(spec.Values) {
-				continue
-			}
-			lit, ok := spec.Values[i].(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				continue
-			}
-			value, uerr := strconv.Unquote(lit.Value)
-			require.NoError(t, uerr, "%s 必须是可解析的字符串字面量", name.Name)
-			names = append(names, name.Name)
-			values = append(values, value)
-		}
-		return true
-	})
+		})
+	}
 	return names, values
 }
 

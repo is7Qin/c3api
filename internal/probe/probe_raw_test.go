@@ -94,12 +94,14 @@ func TestProbeWithRawTransportFailureHasNoBody(t *testing.T) {
 	require.False(t, raw.Truncated)
 }
 
-// TestProbeWithRawEncodingByContent 原文的 encoding 按**响应体实际字节**判定，
-// 不按调用方（族）假定：合法 UTF-8 一律 utf8，非 UTF-8 一律 base64。
+// TestProbeWithRawEncodingByContent 原文的 encoding 按「声明优先、字节兜底」判定
+// （spec probe-decl-classify §3 D5）：Content-Encoding/Content-Type 的声明先说
+// 话，缺省时由字节（utf8.Valid + 无二进制控制字节）决定——与它来自哪个端点无关
+// （网关错误页、误配上游都可能）。
 //
 // 为什么这是判据而不是细节：回执承诺「逐字」。非 UTF-8 字节进 Go string 再
-// JSON 编码会被替换成 U+FFFD，原文不可逆地毁掉。所以只要字节不是合法 UTF-8，
-// 就必须用 base64 承载——与它来自哪个端点无关（网关错误页、误配上游都可能）。
+// JSON 编码会被替换成 U+FFFD，原文不可逆地毁掉。所以只要字节不是合法 UTF-8
+// 或含裸 C0 控制字节，就必须用 base64 承载。
 func TestProbeWithRawEncodingByContent(t *testing.T) {
 	t.Run("合法 UTF-8 JSON ⇒ utf8", func(t *testing.T) {
 		const upstream = `{"data":[{"b64_json":"aGVsbG8="}]}`
@@ -146,13 +148,18 @@ func TestProbeWithRawEncodingByContent(t *testing.T) {
 		}
 	})
 
-	t.Run("没有 Content-Type ⇒ 默认 base64（不靠字节猜文本）", func(t *testing.T) {
-		// 合法 UTF-8 的二进制是真实存在的（tar 头部）。没有声明时没有任何证据
-		// 说明 body 是文本，按字节猜就是本函数要避免的判断。
-		require.Equal(t, domain.ProbeRawEncodingBase64, rawEncodingFor([]byte("plain ascii"), "", ""),
-			"无 Content-Type 时必须 base64——合法 UTF-8 的二进制不能靠字节猜成文本")
-		require.Equal(t, domain.ProbeRawEncodingBase64, rawEncodingFor([]byte("plain ascii"), "   ", ""),
+	t.Run("没有 Content-Type ⇒ 声明缺省，按字节判定", func(t *testing.T) {
+		// 缺省 = 「没有声明」，不是「二进制证据」：SSE/JSON 端点常常根本不回
+		// Content-Type，一律标 base64 会让规则面板把合法文本当二进制。
+		require.Equal(t, domain.ProbeRawEncodingUTF8, rawEncodingFor([]byte("plain ascii"), "", ""),
+			"无 Content-Type 且字节合法 ⇒ utf8")
+		require.Equal(t, domain.ProbeRawEncodingUTF8, rawEncodingFor([]byte("plain ascii"), "   ", ""),
 			"空白 Content-Type 等同于没有声明")
+		// 最后闸门仍然是字节：合法 UTF-8 里的裸 C0 与非法 UTF-8 都进 base64。
+		require.Equal(t, domain.ProbeRawEncodingBase64, rawEncodingFor([]byte("tar\x000644"), "", ""),
+			"含 NUL 的合法 UTF-8 仍是二进制")
+		require.Equal(t, domain.ProbeRawEncodingBase64, rawEncodingFor([]byte{0xff, 0xfe}, "", ""),
+			"非法 UTF-8 一律 base64")
 	})
 
 	t.Run("yaml 属文本族", func(t *testing.T) {

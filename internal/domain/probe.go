@@ -120,10 +120,14 @@ const (
 //
 // 口径是「**确定性、重试也不会变的账号/端点事实**」：
 //
-//	false   —— 凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/我方 origin 拦截/
-//	           凭据过期。这些事实换一次重试也一样，可以据此说「这个账号此刻不能
-//	           当这个端点用」。BlockedRedirect 与 UpstreamRedirect 同族，都是
-//	           base_url 配错的确定性症状；CodexTokenExpired 是确定性凭据事实。
+//	false   —— 凭据被拒/端点或模型不存在/请求被拒/重定向/我方 origin 拦截/
+//	           凭据过期/upstream error。这些事实换一次重试也一样，可以据此说
+//	           「这个账号此刻不能当这个端点用」。BlockedRedirect 与
+//	           UpstreamRedirect 同族，都是 base_url 配错的确定性症状；
+//	           CodexTokenExpired 是确定性凭据事实。upstream error 的**输入面**
+//	           由 UpstreamDecl.Class() 序 10/13/15 决定：5xx（无族键、无时间界）、
+//	           2xx≠200 / 1xx、裸声明（无族键、无时间界）、服务端故障族命中
+//	           （任意状态）。
 //	unknown —— 其余 19 条：超时/取消/繁忙/限流/流式失败/无可用输出/响应体或输入
 //	           超限/图片取图与校验类/输入为空。它们回答的是「这次没测出来」，不
 //	           「这个账号坏了」。把它们当 false 会制造一批看起来坏掉的账号。
@@ -131,7 +135,8 @@ const (
 // 表外值（含空串）一律 unknown：availability=false 是**会被聚合进账号条件**的
 // 断言，任何新增常量都必须在这里显式登记才能获得 false 语义，漏登记只会退化成
 // 「暂不可判定」——这是唯一安全的默认值。穷举由
-// TestObserveCoversProbeErrorVocabulary 逐常量钉住。
+// TestObserveCoversProbeErrorVocabulary 逐常量钉住（它扫描 domain 包内**全部**
+// 非测试 `*.go`，因此新文件里的常量绕不过这条裁决）。
 func ProbeErrorAvailability(class string) string {
 	switch class {
 	case ProbeErrorUpstreamAuth,

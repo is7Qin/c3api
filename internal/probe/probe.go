@@ -246,11 +246,19 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain
 			res.Success = true
 			return res, raw
 		}
+		// 抽取为空才看声明：`200 + {"error":{"code":"invalid_api_key"}}` 是上游
+		// 声明的失败（凭据族），不是「无可用输出」。顺序硬约束：preview 先于声明
+		// （`{"error":null,...}` 仍是成功）。
+		if errMsg := extractDecl(resp.StatusCode, "", body, resp.Header).ProbeError(); errMsg != "" {
+			res.Error = errMsg
+			res.Detail = errorCodeDetail(body)
+			return res, raw
+		}
 		res.Error = domain.ProbeErrorNoUsableOutput
 		return res, raw
 	}
 
-	res.Error = classifyUpstreamStatus(resp.StatusCode)
+	res.Error = extractDecl(resp.StatusCode, "", body, resp.Header).ProbeError()
 	res.Detail = errorCodeDetail(body)
 	return res, raw
 }
@@ -290,9 +298,19 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 			// 可取），rawBody 对 nil header 拿到空 Content-Type/Content-Encoding，
 			// 于是按字节判定 encoding——正确的降级。若将来 seam 改为能携带
 			// *http.Response，记得让它在这里也把 header 交出来。
+			//
+			// status==200 且带 err 只可能是「200 body 不可用」：落 NoUsableOutput，
+			// 而不是把它当成 upstream error（当前不可达，防将来 seam 变更）。
+			if status == http.StatusOK {
+				return domain.ProbeResult{
+						StatusCode: status,
+						Error:      domain.ProbeErrorNoUsableOutput,
+					},
+					rawBody(scan.body, hdr.Get("Content-Type"), hdr.Get("Content-Encoding"))
+			}
 			return domain.ProbeResult{
 					StatusCode: status,
-					Error:      classifyUpstreamStatus(status),
+					Error:      extractDecl(status, "", body, hdr).ProbeError(),
 					Detail:     errorCodeDetail(body),
 				},
 				rawBody(scan.body, hdr.Get("Content-Type"), hdr.Get("Content-Encoding"))
@@ -302,7 +320,7 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 	// nil error ⇒ HTTP 响应；仅 200 走 2 MiB 溢出判定与 SSE 终态结果。
 	res := domain.ProbeResult{StatusCode: status}
 	if status != http.StatusOK {
-		res.Error = classifyUpstreamStatus(status)
+		res.Error = extractDecl(status, "", body, hdr).ProbeError()
 		res.Detail = errorCodeDetail(body)
 		return res, rawBody(scan.body, hdr.Get("Content-Type"), hdr.Get("Content-Encoding"))
 	}
@@ -310,13 +328,16 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 		res.Error = domain.ProbeErrorBodyTooLarge
 		return res, domain.ProbeRawBody{}
 	}
+	// 出口判定只有一个实现（codexScanOutcome）：扫描器只报事实，这里按事实 +
+	// 观察到的 status/hdr 建声明。scan.overflow 必须在它之前判定（溢出不是终态）。
+	errMsg, detail := codexScanOutcome(scan, status, hdr)
 	if scan.success {
 		res.Success = true
 		res.OutputPreview = scan.preview
 		return res, rawBody(scan.body, hdr.Get("Content-Type"), hdr.Get("Content-Encoding"))
 	}
-	res.Error = scan.errMsg
-	res.Detail = scan.detail
+	res.Error = errMsg
+	res.Detail = detail
 	return res, rawBody(scan.body, hdr.Get("Content-Type"), hdr.Get("Content-Encoding"))
 }
 
@@ -586,54 +607,76 @@ func rawBody(body []byte, contentType, contentEncoding string) domain.ProbeRawBo
 	}
 }
 
-// rawEncodingFor 决定该响应体用哪种承载。判定顺序固定：
+// rawEncodingFor 决定该响应体用哪种承载。判定顺序固定（spec §3 D5）：
+//
 //  1. Content-Encoding 非 identity ⇒ base64。此时 body 是**压缩后的字节**，
 //     不是文本——放进 JSON 当 UTF-8 只是乱码。
-//  2. Content-Type 明确是二进制类 ⇒ base64（不管字节长什么样）。
-//  3. 其余情况看字节：严格合法 UTF-8 ⇒ utf8，否则 base64。
+//  2. Content-Type 非空且不属文本族 ⇒ base64（二进制族的声明，字节再像文本
+//     也不改判）。
+//  3. 否则看字节：严格合法 UTF-8 **且**无二进制控制字节 ⇒ utf8，否则 base64。
 //
 // 为什么顺序不能颠倒：前两条是**声明**，第 3 条是**字节**。声明说它是二进制时
 // 不该因为「这段二进制碰巧是合法 UTF-8」就改判文本（控制字符会破坏 JSON 契约）；
-// 声明说它是文本时也不该因为字节非法就硬塞——所以第 3 条是兜底而非首选。
+// 声明缺省（没有 Content-Type）时不再默认二进制——缺省是「没有声明」，不是
+// 「二进制证据」，此时 utf8.Valid + 控制字节闸门是最后一道判据（非法字节与裸
+// C0 绝不进 JSON string）。
 //
 // utf8.Valid 是全字节严格校验（含超长编码、代理对、截断序列）。
 func rawEncodingFor(body []byte, contentType, contentEncoding string) string {
-	// 传输层做过内容编码 ⇒ body 是压缩后的字节，不是文本。当 UTF-8 放 JSON 只是乱码。
 	if enc := strings.ToLower(strings.TrimSpace(contentEncoding)); enc != "" && enc != "identity" {
 		return domain.ProbeRawEncodingBase64
 	}
-	// 文本白名单 + 二进制兜底，而不是二进制黑名单。
-	//
-	// 黑名单永远补不完（application/x-gzip、x-tar、x-7z-compressed、
-	// application/vnd.android.package-archive……），漏一个就意味着某段二进制
-	// 因为「恰好是合法 UTF-8」被当文本送进 JSON。反过来，文本类型是可枚举的：
-	// 只有 text/* 与 JSON/XML/SSE 这几族有「逐字可读」的意义，其余一律 base64。
-	// 判错方向也是安全的——多标 base64 只是让客户端多解一层，标错 utf8 却会毁原文。
-	ct := strings.ToLower(strings.TrimSpace(contentType))
-	if ct == "" {
-		// 没有声明 ⇒ 默认二进制。
-		//
-		// 这里**不能**按 utf8.Valid 推断文本：无 Content-Type 时没有任何证据
-		// 说明 body 是文本，而「合法 UTF-8 的二进制」是真实存在的（tar 头部、
-		// 某些压缩包）。按字节猜正是本函数要避免的那类判断——猜错就毁原文，
-		// 而多标 base64 只让客户端多解一层。
+	if ct := strings.ToLower(strings.TrimSpace(contentType)); ct != "" && !textContentType(ct) {
 		return domain.ProbeRawEncodingBase64
 	}
-	if strings.HasPrefix(ct, "text/") ||
+	if utf8.Valid(body) && !hasBinaryControlBytes(body) {
+		return domain.ProbeRawEncodingUTF8
+	}
+	return domain.ProbeRawEncodingBase64
+}
+
+// textContentType 判断（已 trim+lower 的）Content-Type 是否属于文本族。
+//
+// 这是白名单而不是二进制黑名单：黑名单永远补不完（application/x-gzip、x-tar、
+// x-7z-compressed……），漏一个就意味着某段二进制因为「恰好是合法 UTF-8」被当
+// 文本送进 JSON。反过来文本类型可枚举：只有 text/* 与 JSON/XML/YAML/SSE/JS/
+// 表单这几族有「逐字可读」的意义。判错方向也是安全的——多标 base64 只让客户端
+// 多解一层，标错 utf8 却会毁原文。
+func textContentType(ct string) bool {
+	return strings.HasPrefix(ct, "text/") ||
 		strings.Contains(ct, "json") ||
 		strings.Contains(ct, "xml") ||
 		strings.Contains(ct, "yaml") ||
 		strings.Contains(ct, "event-stream") ||
 		strings.Contains(ct, "javascript") ||
-		strings.Contains(ct, "x-www-form-urlencoded") {
-		// 声明是文本：仍要看字节是否真的合法 UTF-8（上游可能在文本端点回错东西）。
-		if utf8.Valid(body) {
-			return domain.ProbeRawEncodingUTF8
+		strings.Contains(ct, "x-www-form-urlencoded")
+}
+
+// hasBinaryControlBytes 单遍判断 body 是否含 NUL 或 C0 控制字符（`\t`/`\n`/`\r`
+// 除外）。合法 JSON/SSE 不含裸 C0（`\u0000` 是 6 个 ASCII 字节），故零误伤。
+//
+// ASCII 快路径直接判定，非 ASCII 才走 utf8.DecodeRune 慢路径；零分配、单遍
+// （不是「先扫一遍再查一次」）。非法 UTF-8 字节在这里不重复判定——调用方的
+// utf8.Valid 已经拦住它们。
+func hasBinaryControlBytes(body []byte) bool {
+	for i := 0; i < len(body); {
+		b := body[i]
+		if b < utf8.RuneSelf {
+			if b < ' ' && b != '\t' && b != '\n' && b != '\r' {
+				return true
+			}
+			i++
+			continue
 		}
-		return domain.ProbeRawEncodingBase64
+		_, size := utf8.DecodeRune(body[i:])
+		if size <= 1 {
+			// 非法首字节：交给 utf8.Valid 的判据，这里只前进一个字节。
+			i++
+			continue
+		}
+		i += size
 	}
-	// 其余一律二进制。
-	return domain.ProbeRawEncodingBase64
+	return false
 }
 
 // ---- 请求载荷（spec §5.1 最小形态；字段顺序稳定） ----
@@ -733,17 +776,30 @@ func sseLineEmpty(line []byte) bool {
 	return len(line) == 0
 }
 
-// codexBodyScan 是一次 200 body 增量扫描的结果。body 供调用方返回/截断，
-// err 是读取错误（传输失败），overflow 表示超过 2 MiB（含 +1 探测字节），
-// success/errMsg/detail 是首个终态事件的分类。
+// codexBodyScan 是一次 200 body 增量扫描的结果——**只装事实，不装结论**。
+//
+// body 供调用方返回/截断，err 是读取错误（传输失败），overflow 表示超过
+// 2 MiB（含 +1 探测字节）。terminal/declared/terminalName/noOutput/success/
+// preview/data 是首个终态事件的**原始事实**：扫描器拿不到 status 与响应头，
+// 因此不在这里建 UpstreamDecl（分类唯一落点是 codexScanOutcome）。
 type codexBodyScan struct {
 	body     []byte
 	overflow bool
-	success  bool
-	errMsg   string
-	detail   string
-	preview  string
 	err      error
+	// terminal 收到终态事件；零值（终态前 EOF）必须由出口判定拦下。
+	terminal bool
+	// declared 终态事件显式声明失败（事件名或 data.type 为 error/response.failed）。
+	declared bool
+	// terminalName 终态事件名（`event:` 行；无事件名时为空），供 extractDecl 判声明。
+	terminalName string
+	// noOutput 终态但没有可用输出（response.incomplete / completed 无 output）。
+	noOutput bool
+	// success 终态且带可用输出（response.completed + output[0] 是对象）。
+	success bool
+	// preview 成功终态的文本投影（允许为空）。
+	preview string
+	// data 终态事件的原始 data，Detail 用它过白名单（errorCodeDetail）。
+	data []byte
 }
 
 // scanCodexBody 增量读取 200 body，在**真正空行事件边界**（或 EOF）判定终态：
@@ -759,13 +815,13 @@ func scanCodexBody(rc io.Reader) codexBodyScan {
 }
 
 func scanCodexBodyLimit(rc io.Reader, limit int64, enforceMax bool) codexBodyScan {
-	scan := codexBodyScan{errMsg: domain.ProbeErrorStreamFailed}
+	var scan codexBodyScan
 	var buf bytes.Buffer
 	chunk := make([]byte, 32*1024)
 	eventStart, lineStart, scanFrom := 0, 0, 0
 
 	evaluate := func(end int) bool {
-		terminal, success, errMsg, detail, preview := evaluateSSEBlock(buf.Bytes()[eventStart:end])
+		terminal, declared, noOutput, success, terminalName, preview, data := evaluateSSEBlock(buf.Bytes()[eventStart:end])
 		if !terminal {
 			return false
 		}
@@ -773,10 +829,13 @@ func scanCodexBodyLimit(rc io.Reader, limit int64, enforceMax bool) codexBodySca
 		if enforceMax {
 			scan.overflow = len(scan.body) > domain.ProbeMaxBodyBytes
 		}
+		scan.terminal = true
+		scan.declared = declared
+		scan.terminalName = terminalName
+		scan.noOutput = noOutput
 		scan.success = success
-		scan.errMsg = errMsg
-		scan.detail = detail
 		scan.preview = preview
+		scan.data = data
 		return true
 	}
 	for {
@@ -839,12 +898,25 @@ func scanCodexBodyLimit(rc io.Reader, limit int64, enforceMax bool) codexBodySca
 	return scan
 }
 
-// evaluateSSEBlock 解析一个完整 SSE 事件块并返回 (terminal, success, error,
-// detail, preview)。失败事件名优先于 data 内容：`event: error` /
-// `event: response.failed` 即使 data 为空、[DONE]、非 JSON 或自相矛盾
-// （type=completed）也是失败，不得因为没有可解析的 data 而静默放过、让后续
-// completed 覆盖。preview 只从 response.completed 的 data.response 抽取。
-func evaluateSSEBlock(block []byte) (bool, bool, string, string, string) {
+// evaluateSSEBlock 解析一个完整 SSE 事件块并返回**事实**（终态、声明、无输出、
+// 成功、终态事件名、preview、终态 data），不做分类：判定表只有
+// domain.UpstreamDecl 一份，本函数拿不到 status/hdr，因此不建 decl。
+//
+// 六条终态枚举穷尽、按序首中即定：
+//
+//  1. 事件名 ∈ {error, response.failed} 或 data.type ∈ 同名集合 ⇒ 终态 + 声明
+//     （失败事件名优先：即使 data 为空、[DONE]、非 JSON 或自相矛盾
+//     （type=completed）也是失败，不得静默放过让后续 completed 覆盖）；
+//  2. response.incomplete ⇒ 终态 + 无输出（截断不是流断）；
+//  3. response.completed 且 response.output 是数组、output[0] 是对象 ⇒ 成功
+//     （preview 允许为空——「成功 ≠ preview 非空」）；
+//  4. response.completed 其余 ⇒ 终态 + 无输出；
+//  5. data 为空 / [DONE] ⇒ 非终态；
+//  6. 非 JSON / 超深 JSON ⇒ 非终态。
+//
+// `type` 为空时取事件名（保持既有 `typ = name` 语义）；行 2/3/4 **不得**调用
+// extractDecl——声明只在行 1 才有。
+func evaluateSSEBlock(block []byte) (terminal, declared, noOutput, success bool, terminalName, preview string, data []byte) {
 	var (
 		name    string
 		single  []byte
@@ -889,64 +961,80 @@ func evaluateSSEBlock(block []byte) (bool, bool, string, string, string) {
 			joined.Write(chunk)
 		}
 	}
-	data := single
+	data = single
 	if multi {
 		data = joined.Bytes()
 	}
-	if name == "response.failed" || name == "error" {
-		detail := ""
-		if len(data) > 0 && !bytes.Equal(data, sseDone) &&
-			domain.ShallowJSON(data, domain.ProbeMaxJSONDepth) && gjson.ValidBytes(data) {
-			detail = errorCodeDetail(data)
-		}
-		return true, false, domain.ProbeErrorStreamFailed, detail, ""
+	// 行 1（事件名）先于行 5（空 data）：失败事件名不需要可解析的 data。
+	if name == "error" || name == "response.failed" {
+		return true, true, false, false, name, "", data
 	}
+	// 行 2 的事件名入口同样先于空 data：`event: response.incomplete` 没有 data
+	// 也仍是「有输出但不完整」的终态，不能退回 EOF 的 stream failed。data 原样
+	// 带出供 Detail 过白名单（errorCodeDetail 自己守深度/合法性）。
 	if name == "response.incomplete" {
-		// 事件名同样是终态信号（与 type 分支同源）：data 可解析时只取白名单错误码，
-		// 不回显任何上游文本。
-		detail := ""
-		if len(data) > 0 && !bytes.Equal(data, sseDone) &&
-			domain.ShallowJSON(data, domain.ProbeMaxJSONDepth) && gjson.ValidBytes(data) {
-			detail = errorCodeDetail(data)
-		}
-		return true, false, domain.ProbeErrorNoUsableOutput, detail, ""
+		return true, false, true, false, name, "", data
 	}
 	if len(data) == 0 || bytes.Equal(data, sseDone) {
-		return false, false, "", "", ""
+		return false, false, false, false, "", "", nil
 	}
 	// 深层嵌套事件在 gjson 之前丢弃（线性深度守卫）。
 	if !domain.ShallowJSON(data, domain.ProbeMaxJSONDepth) || !gjson.ValidBytes(data) {
-		return false, false, "", "", ""
+		return false, false, false, false, "", "", nil
 	}
 	typ := gjson.GetBytes(data, "type").String()
 	if typ == "" {
 		typ = name
 	}
-	if typ == "response.failed" || typ == "error" {
-		return true, false, domain.ProbeErrorStreamFailed, errorCodeDetail(data), ""
-	}
-	if typ == "response.incomplete" {
+	switch typ {
+	case "error", "response.failed":
+		return true, true, false, false, name, "", data
+	case "response.incomplete":
 		// 上游按 max_output_tokens 截断：这是「有输出但不完整」，不是传输故障。
-		// 归为 NoUsableOutput，而不是 StreamFailed——它既不是流断了，也不是账号
-		// 有问题。少了这条分支，incomplete 会落进 return false 读到 EOF，错误
-		// 文案被固定成 stream failed，健康账号因此被误判。
-		return true, false, domain.ProbeErrorNoUsableOutput, errorCodeDetail(data), ""
-	}
-	if typ == "response.completed" {
+		// 归 noOutput（出口 → NoUsableOutput），而不是声明失败——它既不是流断了，
+		// 也不是账号有问题。少了这条分支，incomplete 会落进「非终态」读到 EOF，
+		// 错误文案被固定成 stream failed，健康账号因此被误判。
+		return true, false, true, false, name, "", data
+	case "response.completed":
 		response := gjson.GetBytes(data, "response")
 		output := response.Get("output")
 		if output.IsArray() && output.Get("0").IsObject() {
 			// 成功与预览同源：extractResponsesPreview 对 output_text 优先、
 			// output[].content[].output_text 兜底，与静态 responses 面一致。
-			return true, true, "", "", extractResponsesPreview(response)
+			return true, false, false, true, name, extractResponsesPreview(response), data
 		}
-		return true, false, domain.ProbeErrorNoUsableOutput, "", ""
+		return true, false, true, false, name, "", data
+	default:
+		return false, false, false, false, "", "", nil
 	}
-	return false, false, "", "", ""
 }
 
-// validateCodexSSE 是完整 body 校验入口，复用同一增量扫描器（不保留第二份
-// 行/字段/终态解析）。仅测试与对已读 body 的诊断使用。
+// codexScanOutcome 是 codex 族失败出口的**唯一**判定实现：扫描器只报事实，
+// 这里按五段严格按序给出 (errMsg, detail)。probeCodex 与 validateCodexSSE 共用。
+//
+// 第 2 段先于第 3 段是硬约束：decl 只在有终态声明时才存在；incomplete /
+// completed-无输出两支不置 declared，因此它们走第 4 段。零值 scan（终态前 EOF）
+// 必须在第 2 段拦下，绝不进判定表——否则序 1（Status==0）会把它判成传输失败。
+func codexScanOutcome(scan codexBodyScan, status int, hdr http.Header) (errMsg, detail string) {
+	if scan.success {
+		return "", ""
+	}
+	if !scan.terminal {
+		return domain.ProbeErrorStreamFailed, ""
+	}
+	if scan.declared {
+		d := extractDecl(status, scan.terminalName, scan.data, hdr)
+		return d.ProbeError(), errorCodeDetail(scan.data)
+	}
+	if scan.noOutput {
+		return domain.ProbeErrorNoUsableOutput, errorCodeDetail(scan.data)
+	}
+	return domain.ProbeErrorStreamFailed, ""
+}
+
+// validateCodexSSE 是完整 body 校验入口，复用同一增量扫描器与同一出口判定
+// （不保留第二份行/字段/终态解析，也不保留第二份分类）。仅测试与对已读 body
+// 的诊断使用；它没有真实响应头，故 hdr 传 nil，status 传 200。
 func validateCodexSSE(body []byte) (bool, string, string) {
 	// 多留 1 字节让 scanner 看到 EOF；否则完整 body 恰好等于 limit 时会在
 	// room<=0 退出，EOF 边界事件（无尾随空行）永远不会被评估。
@@ -960,27 +1048,16 @@ func validateCodexSSE(body []byte) (bool, string, string) {
 	if scan.success {
 		return true, "", ""
 	}
-	return false, scan.errMsg, scan.detail
+	errMsg, detail := codexScanOutcome(scan, http.StatusOK, nil)
+	return false, errMsg, detail
 }
 
 // ---- 失败分类（根 AGENTS.md 反模式 7：结果/日志不回显上游自由文本） ----
-
-func classifyUpstreamStatus(status int) string {
-	switch {
-	case status >= 300 && status <= 399:
-		return domain.ProbeErrorUpstreamRedirect
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return domain.ProbeErrorUpstreamAuth
-	case status == http.StatusNotFound:
-		return domain.ProbeErrorUpstreamNotFound
-	case status == http.StatusTooManyRequests:
-		return domain.ProbeErrorUpstreamRateLimit
-	case status >= 400 && status <= 499:
-		return domain.ProbeErrorUpstreamRejected
-	default:
-		return domain.ProbeErrorUpstream
-	}
-}
+//
+// 状态码 + 声明的分类**只有一个落点**：domain.UpstreamDecl（Class/ProbeError）。
+// 旧的 classifyUpstreamStatus 已删除——它把「状态码」与「上游声明」当成两个
+// 事实空间，同一事实（authentication_error）于是因承载形态（200 错误信封 vs
+// 401）得到不同结论。本包只负责把承载提取成 UpstreamDecl（extractDecl）。
 
 // probeErrorCodes 是唯一允许回显的公开错误码集合（spec §5.2 的有限表，lowercase
 // snake）。上游可把别家 key / 内部请求 id 塞进 error.code/error.type，因此只认

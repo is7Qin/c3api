@@ -347,7 +347,9 @@ type ProbeRuleState struct {
 
 	// AvailabilityStatus 上游是否可当此账号的可用端点（三态）。判定口径是
 	// ProbeErrorAvailability 的穷举表：「确定性、重试也不会变的账号/端点事实」
-	// 才落 false，其余（超时/限流/取消/过大/预览类）落 unknown。
+	// 才落 false，其余（超时/限流/取消/过大/预览类）落 unknown。上游声明的
+	// 分类输入面在 domain.UpstreamDecl（裸声明与 5xx/2xx≠200 同落 false；有
+	// 时间界或容量族才升到 unknown 的 rate limited）。
 	AvailabilityStatus string
 	// AssertionStatus 该规则的断言是否成立（三态）。kind 决定断言形态。
 	AssertionStatus string
