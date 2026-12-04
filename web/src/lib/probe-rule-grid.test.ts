@@ -448,7 +448,10 @@ test('账号测试弹窗：正文区在前，原始响应区是默认收起的�
   assert.ok(previewLabel < rawLabel, '正文必须排在原始响应之前（判定面在前，原文在后）')
   // 正文判据走 lib 纯函数；渲染 lib 给出的完整 text（展示层不做二次裁剪）。
   assert.match(dialogSrc, /probeEchoPreview\(result\)/, '正文判据必须走 lib/account-test.ts 的纯函数')
-  assert.match(dialogSrc, /echoPreview\.text/, '正文渲染完整 text（不在这里裁前缀）')
+  // 钉**渲染表达式**而不是裸 `echoPreview.text`：后者会被复制按钮的
+  // `copyText(echoPreview.text)` 满足，于是正文区改渲染原文（bodyText）也照样绿。
+  assert.match(dialogSrc, /outputPreviewEmpty'\)\s*:\s*echoPreview\.text\}/,
+    '正文区必须渲染 lib 给出的完整 text（不在这里裁前缀，也不拿原文兜底）')
   assert.match(dialogSrc, /echoPreview\.empty/, '空正文走专门的文案')
   assert.match(dialogSrc, /t\('accounts\.test\.outputPreviewEmpty'\)/)
   assert.match(dialogSrc, /echoPreview\.truncated/, '截断位必须来自 preview_truncated 那一位')
@@ -467,9 +470,13 @@ test('账号测试弹窗：正文区在前，原始响应区是默认收起的�
 
 test('规则测试面板：正文行渲染回执 output_preview，原文折叠在默认收起的 details 里', () => {
   assert.ok(verdictBlock.length > 0, '反空转：verdict 区必须真的截到了')
-  // 正文（判定面）与 verdict 的判定输入同源：直接读回执的 output_preview。
+  // 正文（判定面）与 verdict 的判定输入同源，且**空判据与实际渲染串同源**（两者都来自
+  // lib/account-test.ts 的 probeEchoPreview）。断言必须钉**渲染表达式**：裸字面量
+  // `result.test?.output_preview` 会被一行注释满足（旧断言就是这样假绿的），
+  // 也抓不到「渲染改读原文」。
   assert.ok(verdictBlock.includes('probeRules.verdict.outputPreview'), 'verdict 区必须有正文行')
-  assert.ok(verdictBlock.includes('result.test?.output_preview'), '正文必须读回执的 output_preview')
+  assert.match(verdictBlock, /:\s*echoView\.text\s*\}/,
+    '正文必须渲染 lib 判据给出的 text（注释里的字面量不算）')
   assert.match(verdictBlock, /echoView\.empty/, '空正文文案走同一份 lib 判据')
   assert.ok(verdictBlock.includes('probeRules.verdict.emptyOutputPreview'))
   // 原始响应沿用**既有**键（不新增第二个「原始响应」键），并默认收起。

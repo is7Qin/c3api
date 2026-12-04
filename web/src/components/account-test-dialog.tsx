@@ -406,7 +406,6 @@ function AccountTestDialogContent({ account }: { account: AccountView }) {
                         {result.response.encoding === 'base64' ? t('accounts.test.encodingBase64') : t('accounts.test.encodingUtf8')}
                       </Badge>
                       <Badge variant="outline">{t('accounts.test.bytes')}: {result.response.bytes}</Badge>
-                      <Badge variant="outline">{result.response.content_type || '—'}</Badge>
                       {result.response.truncated && <Badge variant="destructive">{t('accounts.test.truncated')}</Badge>}
                     </summary>
                     <div className="space-y-1.5 border-t p-2">

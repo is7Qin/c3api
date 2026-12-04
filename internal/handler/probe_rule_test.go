@@ -525,6 +525,14 @@ func projectionBodySource(t *testing.T, file, funcName string) string {
 // tsc/契约测试全绿，但 `probeRuleInputFrom` / `probeRuleView` 少搬一行 ⇒ 写面把
 // 用户输入静默换成缺省值、读面返回恒假值。这类丢失在「生成物 + 字段名 grep」的
 // 门禁下**结构性不可见**，只有把「契约字段集」与「搬运代码」对撞才看得见。
+//
+// **局限：门绿 ≠ 来源对。** 本门只判「字段名在搬运函数体里出现过」，**不判来源
+// 正确性**——`PreviewTruncated: raw.Truncated` 这种「名字在、来源错」的跨位误用对
+// 它完全不可见（字段名照旧命中）。来源/位方向由行为断言负责：
+// `TestPostAccountsIdTest`（回执两位各自同步 res 的对应字段）、
+// `TestProbeTruncatedIsBodyBitNotPreviewBit`（body 位与 preview 位互不派生）、
+// `TestPostProbeRulesIdRunCarriesRawBody`（规则测试回执与判定面同源、两位相等）。
+// 别把本门变绿当成「投影来源正确」。
 func TestProbeRuleContractKeysAllProjected(t *testing.T) {
 	cases := []struct {
 		typeName  string
