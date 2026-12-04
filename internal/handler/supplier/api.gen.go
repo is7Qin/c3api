@@ -403,7 +403,7 @@ type AccountTestResponse struct {
 // AccountTestResponseEncoding utf8 = 文本族且字节为合法 UTF-8（含无 Content-Type 的 SSE/JSON）；base64 = 压缩（Content-Encoding 非 identity）/ 声明为二进制族 / 非法 UTF-8 或含二进制控制字节（body 需先解码）
 type AccountTestResponseEncoding string
 
-// AccountTestResult 一次账号测试的**原样回执**。**不做判定**：ok 只表示「拿到了上游响应」， 没有 success/fail 语义——内容判定由探测规则负责（见 probe rules）， 测试路径只负责把上游到底回了什么原样交出来。 response.body 是上游响应体原文（可能是 JSON、SSE 文本或图片族 JSON）， 未脱敏、未投影、未做语义转换——它是排障用的诊断视图，只返回给管理员/ 账号 owner，**绝不写日志**（也绝不落库；请求原文不随任何记录留存）。
+// AccountTestResult 一次账号测试的**原样回执**。**不做判定**：ok 只表示「拿到了上游响应」， 没有 success/fail 语义——内容判定由探测规则负责（见 probe rules）， 测试路径只负责把上游到底回了什么原样交出来。 `output_preview` 把**判定面本身**交出来：它就是探测规则 `expect_regex` 唯一匹配的那份字节（与规则测试回执里 verdict 的判定输入同源），不是从 `response.body` 反推出来的文本。 response.body 是上游响应体原文（可能是 JSON、SSE 文本或图片族 JSON）， 未脱敏、未投影、未做语义转换——它是排障用的诊断视图，只返回给管理员/ 账号 owner，**绝不写日志**（也绝不落库；请求原文不随任何记录留存）。
 type AccountTestResult struct {
 	// Error 仅**传输层**失败时非空，取 domain.ProbeError* 固定分类文案 （probe timed out / probe canceled / probe request failed / probe blocked cross-origin redirect / response exceeds 2 MiB / response exceeds 8 MiB / probe image fetch failed / probe image invalid 等；≤1024 字节）。`http_status != 200` 时**不填**——真实 状态已经在 http_status，把「上游拒绝」伪装成错误只会误导。
 	Error *string `json:"error"`
@@ -416,6 +416,12 @@ type AccountTestResult struct {
 
 	// Ok 是否拿到了上游响应。false = 传输/拨号/超时/取消失败，此时 http_status=0 且 error 非空
 	Ok bool `json:"ok"`
+
+	// OutputPreview 判定面本身：`domain.ProbeResult.OutputPreview` 的投影（已脱敏、 ≤64 KiB），**就是**探测规则 `expect_regex` 唯一匹配的那份字节 （规则测试回执里 verdict 的判定输入与此同源）。空串 = 本次没有可读 文本投影：失败面（`ok=false` 的任意路径、响应体超限、`openai-images` 车道）恒为空；**静态凭证**下的文本格式（openai-chat / openai-responses 及其 `openai-responses-ws` 分支 / anthropic）对任意 2xx 都可能非空， 因此本字段与 `http_status` 不是单调关系。**不得**从 `response.body` 反推正文——正文只有这一个来源。
+	OutputPreview string `json:"output_preview"`
+
+	// PreviewTruncated 正文是否被 64 KiB 上限截断（= `domain.ProbeResult.PreviewTruncated`）。 为真表示正文可能不完整，`answer` 类规则那次判定因此是 `unknown` （**不是** `false`——截断是我们主动丢数据）。⚠ 与 `AccountTestResponse.truncated`（body 上限位，文本 2 MiB / 图片 8 MiB）是**两个不同的位**，不得混用、不得互相推导。
+	PreviewTruncated bool `json:"preview_truncated"`
 
 	// Request 回显实际发出的请求参数（排障用；不含凭据、不含 URL/host/路径）
 	Request AccountTestRequestEcho `json:"request"`
@@ -957,7 +963,7 @@ type ProbeRuleRunRequest struct {
 	Prompt      *string `json:"prompt,omitempty"`
 }
 
-// ProbeRuleRunResult 规则测试的回执：`test` 与账号测试**同结构**（`AccountTestResult`）， 且**确实携带上游原文**——本端点走原文通道（`ProbeWithRaw`），与账号测试 同一条实现。它与**巡检**是两条不同路径：巡检（`ProbeAccountForRule`） 只消费白名单结论、绝不携带 2/8 MiB 原文；本端点是人按按钮触发的一次性 调用，原文只回到发起者、**不落库、不写日志**。 `verdict` 是**旁注**（若本轮真的探了）。**不落库、不推进状态机**。
+// ProbeRuleRunResult 规则测试的回执：`test` 与账号测试**同结构**（`AccountTestResult`）， 且**确实携带上游原文**——本端点走原文通道（`ProbeWithRaw`），与账号测试 同一条实现。它与**巡检**是两条不同路径：巡检（`ProbeAccountForRule`） 只消费白名单结论、绝不携带 2/8 MiB 原文；本端点是人按按钮触发的一次性 调用，原文只回到发起者、**不落库、不写日志**。 `test` 同时携带**判定面**：`test.output_preview` 与 `verdict` 的判定输入 是**同一次**探测的同一份字节（不得二次探测、不得二次抽取）， `test.preview_truncated` 因此必须等于 `verdict.preview_truncated`（同一 字段的两次投影，不是两个独立事实）。 `verdict` 是**旁注**（若本轮真的探了）。**不落库、不推进状态机**。
 type ProbeRuleRunResult struct {
 	// Skipped true = 本轮**没有探测**（字节预算或账号单飞抢不到）。这不是 fail： 我们没探它，凭什么说它降智。此时 verdict 为 null 且 test 为 null。
 	Skipped bool               `json:"skipped"`
@@ -1038,7 +1044,7 @@ type ProbeRuleVerdict struct {
 	// LatencyMs 本次探测实测时延（毫秒）
 	LatencyMs int64 `json:"latency_ms"`
 
-	// PreviewTruncated output_preview 是否被 64 KiB 上限截断（断言因此降级为 unknown）
+	// PreviewTruncated output_preview 是否被 64 KiB 上限截断（断言因此降级为 unknown）。 与同帧 `test.preview_truncated` 是同一字段的两次投影（同一次探测）， **不是** body 上限位——那个位在 `test.response.truncated`。
 	PreviewTruncated bool `json:"preview_truncated"`
 
 	// StatusCode 上游 HTTP 状态码（0 = 没拿到响应）
