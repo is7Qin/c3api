@@ -353,6 +353,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// terminalSeen 直连车道的客户端终态观察（透传：终态帧由上游产生，网关只
 		// 观察不伪造）；转换车道用 plan.terminalDone（mapper.Done）。
 		terminalSeen bool
+		// sawContent 本流是否向客户端交付过**真实内容**（spec ws-close-truth §3 D1）：
+		// 门前由源 kind 派生的独立事实，截断归因只读它（已交付 ⇒ 不罚账号）。
+		sawContent bool
 	)
 	counts.imgOn = respImageDetectOn(sel)
 	err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
@@ -374,6 +377,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// mapper 自产，上游帧协议的终态嗅探在那里不适用。
 			if plan.mapper == nil && !terminalSeen && info.Terminal {
 				terminalSeen = true
+			}
+			// 交付事实（§3 D1）：车道只累积事实，不解释 kind 语义。
+			if info.Content {
+				sawContent = true
 			}
 			// 唯一写出前采样 seam（含 drop 帧）：TTFT 仅对**真实 payload** 计时
 			// （旧 SDK 只对真实 data 行回调——纯注释/控制帧、仅 [DONE] 不计；
@@ -409,11 +416,15 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if terminalCloseOut(ctx, err, clientTerminalSeen, out.WriteFailed()) {
 		err = nil
 	}
-	// 干净 EOF 但直连流整条没有终态事件（F1）⇒ 截断按失败收口。**必须早于
-	// StepIdentity**：否则截断仍推进身份/退休。转换子车道由 plan.finish 自己保证
-	// 终态（Finish 对不支持的方向返回 nil，无终态即该方向既有语义）。
-	if err == nil && !clientTerminalSeen && plan.mapper == nil {
-		err = errResponsesStreamIncomplete
+	// 干净 EOF 但直连流整条没有终态事件（F1）⇒ 截断按失败收口；上游把这次
+	// 「过载/断流」表达成 WS 关闭（transport=ws）时同样收成截断（关闭码只进文案，
+	// spec ws-close-truth §3 D2/D3）。**必须早于 StepIdentity**：否则截断仍推进
+	// 身份/退休。转换子车道由 plan.finish 自己保证终态（Finish 对不支持的方向返回
+	// nil，无终态即该方向既有语义）。
+	if !clientTerminalSeen && plan.mapper == nil {
+		if t := p.truncationOf(err, sawContent); t != nil {
+			err = t
+		}
 	}
 	// 推进/退休（§3.3 顺序契约）：relay 读到终态 → Close（连接同步归还进 idle 表）
 	// → Step（退休此刻才看得见那条连接）→ finish。提前 Close / 取消 / 读取失败

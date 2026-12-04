@@ -49,6 +49,7 @@ var allowedAccountRepoMethods = []string{
 // 账号域按方法名含 Account、OAuth 或 PAT 判定（其它实体的写入不在此门内，
 // 它们各有自己的归属）。此表读写全列，写子集与读子集另有两张分表钉住。
 var repositoryAccountSurface = []string{
+	"AccountConditionLabels",
 	"AdminUpsertAccountExtCAS",
 	"AdminWriteOAuthRotationCAS",
 	"AdminWritePATKeyCAS",
@@ -108,6 +109,7 @@ var allowedRepositoryAccountWrites = []string{
 
 // allowedRepositoryAccountReads 是门面上账号域读方法的显式允许集。
 var allowedRepositoryAccountReads = []string{
+	"AccountConditionLabels",
 	"FindAccountExtByCodexKey",
 	"FindMissingOwnedAccountID",
 	"GetAccount",
@@ -285,12 +287,28 @@ func isAccountDomain(name string) bool {
 		strings.Contains(name, "PAT")
 }
 
-// isReadMethod 报告方法名是否为读动词（Get、List、Find、Load 前缀）。
+// isReadMethod 报告方法名是否为读方法：读动词前缀（Get/List/Find/Load）或显式
+// 豁免集里的名字。
+//
+// 豁免集的判据是「名字是**规格冻结**的、且方法体是纯读」：
+//   - AccountConditionLabels：probe-labels-picker 把 `HasFreshDegradedCondition`
+//     （它属条件域，不在本门的账号域名内）换成这个**通用 label 集合**读面，名字由 spec
+//     §4.3 的退役清单钉死（`AccountConditionLabels(ctx, accountID) (map[string]string,
+//     error)`）。它不含写动词，是纯 SELECT；改名的代价是让规格与代码分叉，因此这里
+//     显式登记为读，而不是为了迎合前缀把名字改成 `Get…`。
 func isReadMethod(name string) bool {
+	if _, ok := readMethodNameExceptions[name]; ok {
+		return true
+	}
 	return strings.HasPrefix(name, "Get") ||
 		strings.HasPrefix(name, "List") ||
 		strings.HasPrefix(name, "Find") ||
 		strings.HasPrefix(name, "Load")
+}
+
+// readMethodNameExceptions 是「不以读动词开头、但确实是读」的显式例外（见 isReadMethod）。
+var readMethodNameExceptions = map[string]struct{}{
+	"AccountConditionLabels": {},
 }
 
 // TestAccountRepoMethodSurface 钉住 AccountRepo 的方法面：枚举结果必须与显式

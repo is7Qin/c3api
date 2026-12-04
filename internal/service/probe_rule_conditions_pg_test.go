@@ -44,15 +44,15 @@ func seedProbeConditionsTemplate(t *testing.T, repos *repository.Repository) int
 // probeConditionsInput 是「只探这一个账号」的最小规则入参。
 func probeConditionsInput(accountID int64) ProbeRuleInput {
 	return ProbeRuleInput{
-		Name:              "conditions-rule",
-		Targets:           domain.ProbeTargets{Accounts: []int64{accountID}},
-		Model:             "m1",
-		Prompt:            "answer 21",
-		Format:            domain.FormatOpenAIChat,
-		Kind:              domain.ProbeKindAnswer,
-		DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
-		IntervalS:         60,
-		Enabled:           true,
+		Name:      "conditions-rule",
+		Targets:   domain.ProbeTargets{Accounts: []int64{accountID}},
+		Model:     "m1",
+		Prompt:    "answer 21",
+		Format:    domain.FormatOpenAIChat,
+		Kind:      domain.ProbeKindAnswer,
+		Labels:    qualityLabelSpec(3),
+		IntervalS: 60,
+		Enabled:   true,
 	}
 }
 
@@ -209,7 +209,7 @@ func TestConditionsDeleteRefreshCoversHistorySet(t *testing.T) {
 		"两个账号 × 两行条件 ⇒ conditions_deleted 必须记满 4")
 }
 
-// seedDegradedState 写一条「计数已达降智阈值」的状态格（outcome='fail'）。
+// seedDegradedState 写一条「计数已达该规则声明的 label 阈值」的状态格。
 //
 // 三条判别路径的差别**只**在 `probed_at` 与 `rule_revision` 两列：其余列保持逐字
 // 相同，这样「旧判据命中、fresh 判据不命中」只能是这两列造成的——fresh = probed_at
@@ -217,17 +217,19 @@ func TestConditionsDeleteRefreshCoversHistorySet(t *testing.T) {
 func seedDegradedState(t *testing.T, repos *repository.Repository, rule domain.ProbeRule,
 	account *domain.Account, ruleRevision int64, probedAt *time.Time) {
 	t.Helper()
-	// 阈值取**该规则自己**的（spec §4.2）：种子只写计数，判定由 fresh 片段 join 出阈值。
-	threshold := rule.DegradedThreshold
-	require.Positive(t, threshold, "seedDegradedState 需要一条 answer 规则（阈值 > 0）")
+	// 阈值取**该规则自己声明的**（spec §4.2）：种子只写计数，判定由 fresh 片段 join 出
+	// 声明并在这一行事实上求值（seed 的计数恰好等于阈值 ⇒ 边界 `>=` 命中）。
+	threshold := qualityThresholdOf(t, rule)
+	require.Positive(t, threshold, "seedDegradedState 需要一条声明了种子 label 的 answer 规则")
+	count := int(threshold)
 	observed := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	require.NoError(t, repos.SaveState(context.Background(), domain.ProbeRuleState{
 		RuleID:                    rule.ID,
 		AccountID:                 account.ID,
 		IdentityRevision:          account.IdentityRevision,
 		RuleRevision:              ruleRevision,
-		ConsecutiveFailures:       threshold,
-		ConsecutiveAnswerFailures: threshold,
+		ConsecutiveFailures:       count,
+		ConsecutiveAnswerFailures: count,
 		NextDueAt:                 observed.Add(time.Hour),
 		ObservedAt:                observed,
 		AvailabilityStatus:        domain.ProbeConditionStatusTrue,
@@ -238,18 +240,41 @@ func seedDegradedState(t *testing.T, repos *repository.Repository, rule domain.P
 	}))
 }
 
-// legacyDegradedHits 用**旧判据**（`ListProbeRuleStates` 的 degraded 筛选：只有
-// outcome/计数，没有 fresh）数该账号的命中行。
+// stateListLabelHits 用**不带 fresh 判据**的状态列表过滤（`label=key=value`）数该账号
+// 的命中行。
 //
-// 它是这套用例的对照组：命中 1 行 ⇒「labels 若还走旧判据就会报 degraded」。没有这个
-// 前提，三条断言在旧实现上也可能绿（格子里根本没有达阈值的计数）。
-func legacyDegradedHits(t *testing.T, repos *repository.Repository, ctx context.Context, accountID int64) int {
+// 它是这套用例的对照组：命中 1 行 ⇒「labels 若还走状态列表就会报 degraded」。没有这个
+// 前提，三条断言在旧实现上也可能绿（格子里根本没有达阈的计数）。
+func stateListLabelHits(t *testing.T, repos *repository.Repository, ctx context.Context,
+	accountID int64, key, value string) int {
 	t.Helper()
 	rows, _, err := repos.ListProbeRuleStates(ctx, repository.ProbeRuleStateQuery{
-		AccountID: accountID, DegradedOnly: true, Limit: 1,
+		AccountID: accountID, LabelFilter: &domain.ProbeLabelKeyValue{Key: key, Value: value}, Limit: 1,
 	})
 	require.NoError(t, err)
 	return len(rows)
+}
+
+// qualityThresholdOf 取规则声明的 answer-失败阈值（夹具需要「与规则声明一致」的计数）。
+//
+// 扫**所有** label（不写死 `probe.quality`）：阈值是每条 label 自己的判据，测试里既有
+// 种子 key 也有 `probe.strict` 这类自命名的 key，取值的判据必须是「哪个 key 声明了这条
+// 事实」而不是「key 叫什么」。
+func qualityThresholdOf(t *testing.T, rule domain.ProbeRule) int64 {
+	t.Helper()
+	return answerThresholdOf(t, rule.Labels)
+}
+
+// answerThresholdOf 从**声明**里取 `min_consecutive_answer_failures` 的阈值。
+func answerThresholdOf(t *testing.T, labels domain.ProbeLabels) int64 {
+	t.Helper()
+	for _, spec := range labels {
+		if threshold, ok := spec.When[domain.ProbeLabelFactMinConsecutiveAnswerFailures]; ok {
+			return threshold
+		}
+	}
+	require.Fail(t, "夹具前提：规则必须声明一条带 min_consecutive_answer_failures 的 label（服务端不种子）")
+	return 0
 }
 
 // conditionOfType 取 items 里某个 type 的条件行（缺失即失败）。
@@ -304,9 +329,9 @@ func TestConditionsLabelsRequireFresh(t *testing.T) {
 		seedDegradedState(t, repos, rule, legacyAcc, rule.Revision, nil)
 		// ①b 规则编辑前的旧格：rule_revision 落后 ⇒ 被 fencing 排除。
 		seedDegradedState(t, repos, rule, fencedAcc, rule.Revision-1, &probed)
-		require.Equal(t, 1, legacyDegradedHits(t, repos, ownerCtx, legacyAcc.ID),
-			"前提：旧判据（无 fresh）确实命中这一格——labels 若仍用它就会报 degraded")
-		require.Equal(t, 1, legacyDegradedHits(t, repos, ownerCtx, fencedAcc.ID))
+		require.Equal(t, 1, stateListLabelHits(t, repos, ownerCtx, legacyAcc.ID, "probe.quality", "degraded"),
+			"前提：状态列表的 label 过滤（无 fresh）确实命中这一格——labels 若仍用它就会报 degraded")
+		require.Equal(t, 1, stateListLabelHits(t, repos, ownerCtx, fencedAcc.ID, "probe.quality", "degraded"))
 
 		// 投影刷新：没有 fresh 行 ⇒ items 必须为空（此前也没有可删的条件行）。
 		deleted, err := repos.RefreshProbeConditions(ctx, []int64{legacyAcc.ID, fencedAcc.ID})
@@ -341,7 +366,7 @@ func TestConditionsLabelsRequireFresh(t *testing.T) {
 		got, err := svc.GetAccountConditions(ownerCtx, acc.ID)
 		require.NoError(t, err)
 		require.Len(t, got.Items, 2, "真观测 ⇒ 一行状态格扇出两行条件")
-		require.Equal(t, map[string]string{probeLabelQuality: probeLabelDegraded}, got.Labels)
+		require.Equal(t, map[string]string{"probe.quality": "degraded"}, got.Labels)
 
 		// 同源证据：产生 label 的那条事实（assertion=false）就是 items 里的这一行。
 		assertion := conditionOfType(t, got.Items, domain.ProbeConditionTypeAssertion)
@@ -366,7 +391,7 @@ func TestConditionsLabelsRequireFresh(t *testing.T) {
 		before, err := svc.GetAccountConditions(ownerCtx, acc.ID)
 		require.NoError(t, err)
 		require.Len(t, before.Items, 2, "前提：停用前 items 有投影")
-		require.Equal(t, map[string]string{probeLabelQuality: probeLabelDegraded}, before.Labels,
+		require.Equal(t, map[string]string{"probe.quality": "degraded"}, before.Labels,
 			"前提：停用前 labels 是 degraded")
 
 		// 停用 = 一次编辑（revision+1）⇒ 旧格被 fencing 排除；事件驱动刷新删掉条件行。
@@ -374,8 +399,8 @@ func TestConditionsLabelsRequireFresh(t *testing.T) {
 		disabled.Enabled = false
 		_, err = svc.UpdateProbeRule(ownerCtx, rule.ID, disabled)
 		require.NoError(t, err)
-		require.Equal(t, 1, legacyDegradedHits(t, repos, ownerCtx, acc.ID),
-			"前提：旧格仍在且旧判据照命中——停用的规则不再被巡检，旧格永远不会自己更新")
+		require.Equal(t, 1, stateListLabelHits(t, repos, ownerCtx, acc.ID, "probe.quality", "degraded"),
+			"前提：旧格仍在且状态列表的 label 过滤照命中——停用的规则不再被巡检，旧格永远不会自己更新")
 
 		got, err := svc.GetAccountConditions(ownerCtx, acc.ID)
 		require.NoError(t, err)
@@ -384,43 +409,12 @@ func TestConditionsLabelsRequireFresh(t *testing.T) {
 			"停用的规则不再产生观测 ⇒ 旧状态格不得继续撑起 degraded（P7-F1 的路径①）")
 	})
 
-	// ④ 与 ⑤ 是 **B-1 的两个杀变异子用例**：谓词里的 `f.degraded_threshold > 0` 前置项
-	// 与「阈值取该行所属规则」这两条判别特征，此前在真库上零覆盖（夹具全是 answer +
-	// 阈值 3）——把 SQL 改成「删掉 `>0`」或「阈值换成字面量 3」，全仓曾是绿的。
-	t.Run("④ 非 answer 规则（阈值 0）的确定性失败不得降智（删掉 `>0` 前置项即红）", func(t *testing.T) {
-		svc, repos := newCodexImportPG(t)
-		ctx := context.Background()
-		tplID := seedProbeConditionsTemplate(t, repos)
-		owner := seedSupplierUserSvc(t, repos, "labels-reach-owner@example.com")
-		ownerCtx := scopeCtxSvc(owner.ID)
-		acc := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "labels-reach")
+	// ④ 的 kind 前置项与「脏 spec 的类型门」由 `TestProbeLabelsAnswerCounterNeedsAnswerKind`
+	// 承担（A6 的 (c) 面 bearer）；⑤ 的「按行所属规则判定」由
+	// `TestProbeLabelsPerRuleThreshold` 承担。它们从这里搬出去，是因为那两条是**杀变异**
+	// 用例（删掉 SQL 的某一道门就必须红），需要自己的夹具与独立的 `-run` 名字。
 
-		in := probeConditionsInput(acc.ID)
-		in.Name = "labels-reachability"
-		in.Kind = domain.ProbeKindReachability
-		in.ExpectRegex = ""      // kind != answer ⇒ 正则必须为空
-		in.DegradedThreshold = 0 // 0010 的双向 CHECK：非 answer 恒 0
-		view, err := svc.CreateProbeRule(ownerCtx, in)
-		require.NoError(t, err)
-		rule := view.Rule
-		require.Zero(t, rule.DegradedThreshold, "前提：非 answer 规则的阈值落库为 0")
-
-		// 生产真实形态：可达性规则确定性失败（凭据被拒）⇒ availability/assertion 都是
-		// false，而 `Observe` 只对 kind=answer 推进 consecutive_answer_failures ⇒ 这一格
-		// 的计数**必然**是 0。判据 `0 > 0 && 0 >= 0` = false 才是对的。
-		seedFreshState(t, repos, rule, acc, 1, 0, domain.ProbeErrorUpstreamAuth, &probed)
-		_, err = repos.RefreshProbeConditions(ctx, []int64{acc.ID})
-		require.NoError(t, err)
-
-		got, err := svc.GetAccountConditions(ownerCtx, acc.ID)
-		require.NoError(t, err)
-		require.Len(t, got.Items, 2,
-			"前提：这一格确实 fresh 进了投影（否则下面的 labels 空是空集造成的，不是判据正确）")
-		require.Empty(t, got.Labels,
-			"阈值 0 ⇒ 永不降智：删掉 `degraded_threshold > 0` 后 `0 >= 0` 恒真 ⇒ 每条非 answer 规则都让账号永久 degraded")
-	})
-
-	t.Run("⑤ 降智按**行所属规则**的阈值（阈值 5 + 计数 3 不得降智；同账号阈值 3 才降智）", func(t *testing.T) {
+	t.Run("⑤ labels 按**行所属规则声明的**阈值判定", func(t *testing.T) {
 		svc, repos := newCodexImportPG(t)
 		ctx := context.Background()
 		tplID := seedProbeConditionsTemplate(t, repos)
@@ -428,32 +422,35 @@ func TestConditionsLabelsRequireFresh(t *testing.T) {
 		ownerCtx := scopeCtxSvc(owner.ID)
 		acc := seedOwnedCodexAccountSvc(t, repos, tplID, owner.ID, "labels-threshold")
 
+		// 两条规则**声明同一个值、不同阈值**，但用不同的 label key：同一 key 会被
+		// 「最小 rule_id 胜」的聚合规则吃掉一格，用不同 key 才能同时看到两条结论。
 		inHigh := probeConditionsInput(acc.ID)
 		inHigh.Name = "labels-threshold-5"
-		inHigh.DegradedThreshold = 5
+		inHigh.Labels = qualityLabelSpec(5)
 		viewHigh, err := svc.CreateProbeRule(ownerCtx, inHigh)
 		require.NoError(t, err)
 
-		inLow := probeConditionsInput(acc.ID)
-		inLow.Name = "labels-threshold-3"
-		inLow.DegradedThreshold = 3
-		viewLow, err := svc.CreateProbeRule(ownerCtx, inLow)
-		require.NoError(t, err)
-
-		// 同一条计数（连续答错 3）先只落在阈值 5 的规则上 ⇒ 3 < 5，**不得**降智。
-		// 把 SQL 的阈值换成字面量 3（0008..0010 时代的全局口径）⇒ 3 >= 3 ⇒ 恒降智 ⇒ 红。
+		// 同一条计数（连续答错 3）先只落在阈值 5 的规则上 ⇒ 3 < 5，**不得**命中。
+		// 把判据换成任何固定阈值（3）⇒ 3 >= 3 ⇒ 恒命中 ⇒ 红。
 		seedFreshState(t, repos, viewHigh.Rule, acc, 3, 3, "", &probed)
 		_, err = repos.RefreshProbeConditions(ctx, []int64{acc.ID})
 		require.NoError(t, err)
 
 		got, err := svc.GetAccountConditions(ownerCtx, acc.ID)
 		require.NoError(t, err)
-		require.Len(t, got.Items, 2, "前提：这一格确实 fresh 进了投影（items 非空才说明 labels 空不是空集造成）")
+		require.Len(t, got.Items, 2,
+			"前提：这一格确实 fresh 进了投影（items 非空才说明 labels 空不是空集造成）")
 		require.Empty(t, got.Labels,
-			"计数 3 < 该规则阈值 5 ⇒ 不得降智；阈值写死成 3 会让这一格降智（同一账号两条规则给出同一结论）")
+			"计数 3 < 该规则声明的阈值 5 ⇒ 不得命中；阈值写死成 3 会让这一格命中")
 
-		// 同一账号再加一条阈值 3 的规则，同一计数 3 ⇒ 这时才降智。两条断言合起来证明
-		// labels 用的是**行所属规则**的阈值，而不是任何包级默认值（spec §1 结论 1）。
+		// 同一账号再加一条阈值 3 的规则（声明另一个 key），同一计数 3 ⇒ 这时才命中。
+		// 两条断言合起来证明判据用的是**行所属规则声明的**阈值，而不是任何包级默认值。
+		inLow := probeConditionsInput(acc.ID)
+		inLow.Name = "labels-threshold-3"
+		inLow.Labels = domain.ProbeLabels{"probe.strict": {Value: "degraded", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: 3}}}
+		viewLow, err := svc.CreateProbeRule(ownerCtx, inLow)
+		require.NoError(t, err)
 		seedFreshState(t, repos, viewLow.Rule, acc, 3, 3, "", &probed)
 		_, err = repos.RefreshProbeConditions(ctx, []int64{acc.ID})
 		require.NoError(t, err)
@@ -461,8 +458,8 @@ func TestConditionsLabelsRequireFresh(t *testing.T) {
 		after, err := svc.GetAccountConditions(ownerCtx, acc.ID)
 		require.NoError(t, err)
 		require.Len(t, after.Items, 2, "account_conditions 按 (account_id, type) 聚合 ⇒ 仍是两行")
-		require.Equal(t, map[string]string{probeLabelQuality: probeLabelDegraded}, after.Labels,
-			"阈值 3 的那条规则达阈 ⇒ labels 才降智")
+		require.Equal(t, map[string]string{"probe.strict": "degraded"}, after.Labels,
+			"只有阈值 3 的那条规则达阈 ⇒ 只有它的 label 出现（阈值 5 的仍不命中）")
 	})
 }
 
@@ -534,16 +531,19 @@ func seedFreshState(t *testing.T, repos *repository.Repository, rule domain.Prob
 	}))
 }
 
-// TestProbeDegradedPerRuleThreshold 是 **A5** 的锚点，也是本规格第一条可验证结论
+// TestProbeLabelsPerRuleThreshold 是 **A5** 的锚点，也是本规格第一条可验证结论
 // （spec §1 结论 1）的现场复现：
 //
-//	**同一个账号、同一份计数（连续答错 3 次），在阈值 3 的规则下是降智、
-//	在阈值 5 的规则下不是。**
+//	**同一个账号、同一份计数（连续答错 3 次），在声明阈值 3 的规则下命中 label、
+//	在声明阈值 5 的规则下不命中。**
 //
 // 全局阈值（0008..0010 时代的 `degradedThreshold = 3`）不可能产生这个结果：两行会
-// 得到同一个结论。因此把任何一处（SQL 谓词 / Go 派生 / handler 投影）退回包级默认值，
-// 本用例必然红。
-func TestProbeDegradedPerRuleThreshold(t *testing.T) {
+// 得到同一个结论。因此把任何一处（conditions 的 LATERAL / states 的过滤谓词 /
+// `Match`）退回包级默认值，本用例必然红。
+//
+// 两条规则声明**不同的 label key**（`probe.quality` / `probe.strict`）：同一 key 会被
+// 「最小 rule_id 胜」的聚合（spec U2）吃掉一格，那样就看不到「两条规则各自独立判定」。
+func TestProbeLabelsPerRuleThreshold(t *testing.T) {
 	svc, repos := newCodexImportPG(t)
 	tplID := seedProbeConditionsTemplate(t, repos)
 	owner := seedSupplierUserSvc(t, repos, "threshold-owner@example.com")
@@ -554,17 +554,18 @@ func TestProbeDegradedPerRuleThreshold(t *testing.T) {
 
 	inLow := probeConditionsInput(acc.ID)
 	inLow.Name = "threshold-3"
-	inLow.DegradedThreshold = 3
+	inLow.Labels = domain.ProbeLabels{"probe.strict": {Value: "degraded", When: domain.ProbeLabelWhen{
+		domain.ProbeLabelFactMinConsecutiveAnswerFailures: 3}}}
 	viewLow, err := svc.CreateProbeRule(ownerCtx, inLow)
 	require.NoError(t, err)
 
 	inHigh := probeConditionsInput(acc.ID)
 	inHigh.Name = "threshold-5"
-	inHigh.DegradedThreshold = 5
+	inHigh.Labels = qualityLabelSpec(5)
 	viewHigh, err := svc.CreateProbeRule(ownerCtx, inHigh)
 	require.NoError(t, err)
-	require.Equal(t, 3, viewLow.Rule.DegradedThreshold, "前提：阈值真的落库并读回")
-	require.Equal(t, 5, viewHigh.Rule.DegradedThreshold)
+	require.Equal(t, int64(3), qualityThresholdOf(t, viewLow.Rule), "前提：阈值真的落库并读回")
+	require.Equal(t, int64(5), qualityThresholdOf(t, viewHigh.Rule))
 
 	// 同一条计数（3）写进两条规则的状态格。
 	seedAnswerFailures(t, repos, viewLow.Rule, acc, 3, probed)
@@ -585,20 +586,31 @@ func TestProbeDegradedPerRuleThreshold(t *testing.T) {
 	high, ok := byRule[viewHigh.Rule.ID]
 	require.True(t, ok)
 
-	require.Equal(t, 3, low.DegradedThreshold, "阈值必须随行带回（来自 r.degraded_threshold）")
-	require.Equal(t, 5, high.DegradedThreshold)
+	// 声明与 kind 必须随行带回（判据的**入参**：没有它们 Match 无从求值）。
+	require.Equal(t, int64(3), qualityThresholdOfRow(t, low.Labels), "阈值必须随行带回（来自 r.labels）")
+	require.Equal(t, int64(5), qualityThresholdOfRow(t, high.Labels))
+	require.Equal(t, domain.ProbeKindAnswer, low.Kind)
 	require.Equal(t, 3, low.ConsecutiveAnswerFailures)
 	require.Equal(t, 3, high.ConsecutiveAnswerFailures, "前提：两格的事实完全相同")
 
-	require.True(t, low.IsDegraded(low.DegradedThreshold), "计数 3 ≥ 阈值 3 ⇒ 降智")
-	require.False(t, high.IsDegraded(high.DegradedThreshold), "计数 3 < 阈值 5 ⇒ 不降智")
+	require.Equal(t, map[string]string{"probe.strict": "degraded"}, low.Labels.Match(low),
+		"计数 3 ≥ 声明阈值 3 ⇒ 命中")
+	require.Empty(t, high.Labels.Match(high), "计数 3 < 声明阈值 5 ⇒ 不命中")
 
 	// 过滤面同源（SQL 谓词的集合必须只含阈值 3 的那一格）。
 	filtered, ftotal, err := svc.ListProbeRuleStates(ownerCtx,
-		ProbeRuleStateQuery{AccountID: acc.ID, DegradedOnly: true, Limit: 10})
+		ProbeRuleStateQuery{AccountID: acc.ID,
+			LabelFilter: &domain.ProbeLabelKeyValue{Key: "probe.strict", Value: "degraded"}, Limit: 10})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), ftotal)
 	require.Len(t, filtered, 1)
 	require.Equal(t, viewLow.Rule.ID, filtered[0].RuleID,
-		"DegradedOnly 必须按**行所属规则**的阈值筛（全局阈值会把两格都算进来或都排除）")
+		"label 过滤必须按**行所属规则声明的**阈值筛（全局阈值会把两格都算进来或都排除）")
+}
+
+// qualityThresholdOfRow 从**行带回的**声明里取阈值（与 qualityThresholdOf 的差别：
+// 后者的入参是规则，这里的状态行只有 labels 没有规则）。
+func qualityThresholdOfRow(t *testing.T, labels domain.ProbeLabels) int64 {
+	t.Helper()
+	return answerThresholdOf(t, labels)
 }

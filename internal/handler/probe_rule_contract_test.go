@@ -36,7 +36,8 @@ func decodeJSONObject(t *testing.T, body []byte) map[string]any {
 }
 
 // TestProbeRuleStateView 是 A18 的状态格契约快照：
-// 七个事实列逐字段透传，probed_at 为 null 时是 JSON null，degraded 由域判定派生。
+// 七个事实列逐字段透传，probed_at 为 null 时是 JSON null，`labels` 由域判定派生
+// （`ProbeLabels.Match`：行事实 + 行所属规则声明的 label）。
 func TestProbeRuleStateView(t *testing.T) {
 	observed := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	probed := observed.Add(-time.Minute)
@@ -46,7 +47,9 @@ func TestProbeRuleStateView(t *testing.T) {
 		store.mu.Lock()
 		store.probeRuleStates = []domain.ProbeRuleState{{
 			RuleID: 1, AccountID: 2, RuleName: "r", AccountName: "a",
-			DegradedThreshold:   domain.ProbeDefaultDegradedThreshold,
+			// 行所属规则声明的种子 label + kind：判据的两个输入都由查询随行带回。
+			Labels:              qualityLabelDecl(3),
+			Kind:                domain.ProbeKindAnswer,
 			ConsecutiveFailures: 2, ConsecutiveAnswerFailures: 0,
 			ObservedAt: observed, NextDueAt: observed.Add(5 * time.Minute),
 			RuleRevision: 3, IdentityRevision: 4,
@@ -80,7 +83,8 @@ func TestProbeRuleStateView(t *testing.T) {
 		require.Equal(t, false, item["preview_truncated"])
 		require.Equal(t, probed.Format(time.RFC3339), item["probed_at"],
 			"probed_at 原样回显真观测时刻（跳过路径不写它）")
-		require.Equal(t, false, item["degraded"], "连续答错为 0 ⇒ 不降智")
+		require.Equal(t, map[string]any{}, item["labels"],
+			"连续答错为 0 ⇒ 空对象（契约 required，`{}` = 无 label，不是 null）")
 		// contract 收缩：outcome/reason 已从库与契约里消失（0011 + spec §4.3）。
 		require.NotContains(t, item, "outcome", "状态格不得再有 outcome 字段")
 		require.NotContains(t, item, "reason", "状态格不得再有 reason 字段")
@@ -91,7 +95,7 @@ func TestProbeRuleStateView(t *testing.T) {
 		store.mu.Lock()
 		store.probeRuleStates = []domain.ProbeRuleState{{
 			RuleID: 1, AccountID: 2, RuleName: "r", AccountName: "a",
-			DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+			Labels: qualityLabelDecl(3), Kind: domain.ProbeKindAnswer,
 			// 0008 之前的行没有真观测时刻；availability/assertion 也是空串
 			// （迁移把既有行回填成 unknown 之前的形态）。
 			AvailabilityStatus: "", AssertionStatus: "",
@@ -195,9 +199,9 @@ func TestGetAccountsIdConditions(t *testing.T) {
 			Status: domain.ProbeConditionStatusFalse, Reason: domain.ProbeErrorUpstreamAuth,
 			ObservedAt: observed, LastTransitionAt: observed.Add(-time.Hour), ObservedGeneration: 4,
 		}}
-		// labels 现算：fresh 判据为真 ⇒ probe.quality=degraded。fresh（probed_at 非空 +
-		// 双向 fencing）是仓储 SQL 的事实，这里只验布尔被搬成标签。
-		store.probeFreshDegraded = true
+		// labels 现算：新鲜行源给出求值结果 ⇒ 原样搬进契约。fresh（probed_at 非空 +
+		// 双向 fencing）与求值是仓储 SQL 的事实，这里只验 map 被搬成「空对象不是 null」。
+		store.probeLabels = map[string]string{"probe.quality": "degraded"}
 		store.mu.Unlock()
 
 		rec := httptest.NewRecorder()

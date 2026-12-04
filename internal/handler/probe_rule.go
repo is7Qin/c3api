@@ -13,6 +13,7 @@ package handler
 // supplier_surface.go），scope 由 SupplierScopeInject 中间件注入 ctx。
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -84,8 +85,21 @@ func (h *AdminAPI) DeleteProbeRulesId(w http.ResponseWriter, r *http.Request, id
 }
 
 // GetProbeRuleStates 状态格列表（分页 + 筛选）。
+//
+// `label` 参数（`key=value`）在这里解析：文法校验的唯一实现在
+// `domain.ParseLabelKeyValue`（与声明面同一份正则），非法 ⇒ 400（契约的另一条 400 面，
+// 替换被删的 `degraded` 布尔参数）。判据本身（这一行的 label 是否成立）不在 handler：
+// 它在 SQL 谓词（数据层）与 `domain.ProbeLabels.Match`（投影层）两处落地。
 func (h *AdminAPI) GetProbeRuleStates(w http.ResponseWriter, r *http.Request, params GetProbeRuleStatesParams) {
-	query := service.ProbeRuleStateQuery{DegradedOnly: params.Degraded != nil && *params.Degraded}
+	query := service.ProbeRuleStateQuery{}
+	if params.Label != nil {
+		label, err := domain.ParseLabelKeyValue(*params.Label)
+		if err != nil {
+			httpface.WriteServiceErr(w, fmt.Errorf("%w: %w", service.ErrInvalidInput, err))
+			return
+		}
+		query.LabelFilter = &label
+	}
 	if params.RuleId != nil {
 		query.RuleID = *params.RuleId
 	}
@@ -141,7 +155,7 @@ func (h *AdminAPI) PostProbeRulesIdRun(w http.ResponseWriter, r *http.Request, i
 		out.Test = &test
 	}
 	if res.Observation != nil {
-		out.Verdict = probeRuleVerdictView(*res.Observation, res.DegradedThreshold)
+		out.Verdict = probeRuleVerdictView(*res.Observation, res.Labels)
 	}
 	httpface.WriteJSON(w, http.StatusOK, out)
 }
@@ -152,33 +166,68 @@ func (h *AdminAPI) PostProbeRulesIdRun(w http.ResponseWriter, r *http.Request, i
 //
 // 这里是**纯搬运**：unmatched/target_summary 的判据在 service/repository（选择器
 // 谓词唯一实现），handler 只把 id 列表搬进契约形状；任何「哪些引用算未命中」的判断
-// 写在这层都是第二份真值。
+// 写在这层都是第二份真值。`labels` 同理——它是规则的**声明**，原样搬运；求值在
+// `domain.ProbeLabels.Match`（读面在 service/repository 侧调用）。
 //
-// **契约必填字段一个都不能漏**（P6 评审 C2）：`degraded_threshold` 在 openapi 里是
-// required 且不 omitempty，漏搬时出参是恒 0 的假值——而 0 在契约里是「非 answer 规则」
-// 的合法取值，静默错值比缺键更难发现（前端会把 answer 规则的编辑框初始成非法值）。
+// **契约必填字段一个都不能漏**（P6 评审 C2 的教训）：`labels` 与 `labels_corrupt` 在
+// openapi 里都是 required 且不 omitempty。漏搬 `labels` 时出参恒 `{}`——那在契约里是
+// 「这条规则不打任何 label」的合法取值，静默错值比缺键更难发现。
 func probeRuleView(view service.ProbeRuleView) ProbeRule {
 	rule := view.Rule
 	return ProbeRule{
-		Id:                rule.ID,
-		OwnerUid:          rule.OwnerUID,
-		Name:              rule.Name,
-		Targets:           probeTargetsView(rule.Targets),
-		Format:            ProbeRuleFormat(rule.Format),
-		Kind:              ProbeRuleKind(rule.Kind),
-		LatencyBudgetMs:   rule.LatencyBudgetMS,
-		DegradedThreshold: rule.DegradedThreshold,
-		Model:             rule.Model,
-		Prompt:            rule.Prompt,
-		ExpectRegex:       rule.ExpectRegex,
-		IntervalS:         rule.IntervalS,
-		Enabled:           rule.Enabled,
-		Revision:          rule.Revision,
-		CreatedAt:         rule.CreatedAt,
-		UpdatedAt:         rule.UpdatedAt,
-		TargetSummary:     probeTargetSummaryView(view.Summary),
-		TargetsCorrupt:    view.TargetsCorrupt,
+		Id:              rule.ID,
+		OwnerUid:        rule.OwnerUID,
+		Name:            rule.Name,
+		Targets:         probeTargetsView(rule.Targets),
+		Format:          ProbeRuleFormat(rule.Format),
+		Kind:            ProbeRuleKind(rule.Kind),
+		LatencyBudgetMs: rule.LatencyBudgetMS,
+		Labels:          probeLabelsView(rule.Labels),
+		LabelsCorrupt:   rule.LabelsCorrupt,
+		Model:           rule.Model,
+		Prompt:          rule.Prompt,
+		ExpectRegex:     rule.ExpectRegex,
+		IntervalS:       rule.IntervalS,
+		Enabled:         rule.Enabled,
+		Revision:        rule.Revision,
+		CreatedAt:       rule.CreatedAt,
+		UpdatedAt:       rule.UpdatedAt,
+		TargetSummary:   probeTargetSummaryView(view.Summary),
+		TargetsCorrupt:  view.TargetsCorrupt,
 	}
+}
+
+// probeLabelsView 把服务面的 label 声明投影成契约对象（**拷贝**，不共享底层 map）。
+//
+// 空 / nil 都投影成空对象（契约 required，JSON 的 null 与 {} 在前端是两种形状）。
+// 库内解析失败时 service 已把 Labels 置空并置位 LabelsCorrupt —— 这里不猜任何值。
+func probeLabelsView(labels domain.ProbeLabels) ProbeLabels {
+	out := make(ProbeLabels, len(labels))
+	for key, spec := range labels {
+		when := make(map[string]int, len(spec.When))
+		for fact, threshold := range spec.When {
+			when[fact] = int(threshold)
+		}
+		out[key] = ProbeLabelSpec{Value: spec.Value, When: when}
+	}
+	return out
+}
+
+// probeLabelsFrom 把契约入参投影成值类型 label 声明。
+//
+// 缺席/null ⇒ 空声明（= 该规则不打任何 label，服务端**不种子**）。
+// 文法/语义校验**不在这里**：唯一入口是 domain.NormalizeLabels（写面）—
+// 这一层只做形状转换，任何「这个 key 合不合法」的判断写在这里都是第二份真值。
+func probeLabelsFrom(in ProbeLabels) domain.ProbeLabels {
+	out := make(domain.ProbeLabels, len(in))
+	for key, spec := range in {
+		when := make(domain.ProbeLabelWhen, len(spec.When))
+		for fact, threshold := range spec.When {
+			when[fact] = int64(threshold)
+		}
+		out[key] = domain.ProbeLabelSpec{Value: spec.Value, When: when}
+	}
+	return out
 }
 
 // probeTargetsView 把值类型选择器投影成契约对象。
@@ -283,16 +332,21 @@ func probeRuleInputFrom(in ProbeRuleInput) service.ProbeRuleInput {
 	if in.LatencyBudgetMs != nil {
 		out.LatencyBudgetMS = *in.LatencyBudgetMs
 	}
-	// 阈值是**规则级输入**，必须显式搬运：漏了这一行，请求里的 5 会被服务层当成
-	// 「未提供」缺省成 3，而写面照旧 200（静默数据丢失，P6 评审 C1）。指针语义保留
-	// 三态——缺席/null ⇒ 交给 service 的 kind 相关缺省。
-	if in.DegradedThreshold != nil {
-		out.DegradedThreshold = *in.DegradedThreshold
+	// labels 是**规则级输入**，必须显式搬运：漏了这一行，请求里声明的 label 会被服务层
+	// 当成「未提供」存成 `{}`，而写面照旧 200（静默数据丢失，P6 评审 C1 的同款形态）。
+	// 契约里它是可选对象（缺席/null 都是指针 nil）⇒ 空声明，与显式 `{}` 同义。
+	if in.Labels != nil {
+		out.Labels = probeLabelsFrom(*in.Labels)
 	}
 	return out
 }
 
-// probeRuleStateView 把状态格投影成契约对象（degraded 是派生字段，前端不重复算阈值）。
+// probeRuleStateView 把状态格投影成契约对象（全局唯一的 label 判据在这里落地）。
+//
+// `labels` 是**派生字段**：`state.Labels.Match(state)` —— 两个非契约字段（`Labels`
+// 声明 + `Kind`）都由 states 查询随行带回，因此 handler **不需要**第二条 SQL、也不再
+// 复制任何比较表达式。库内 labels 解析失败时 `state.Labels` 为空（`LabelsCorrupt`），
+// `Match` 因此不产出任何 label —— 与 SQL 过滤谓词的 `jsonb_typeof` 硬门对称（A7）。
 //
 // 七个事实列随行返回（§4.3 允许读面增选）：观测面板要能显示「这次到底看到了什么」，
 // 而不只是二值结论。probed_at 可空（0008 之前的遗留行恒 null）。
@@ -308,9 +362,9 @@ func probeRuleStateView(state domain.ProbeRuleState) ProbeRuleState {
 		AccountName:               state.AccountName,
 		ConsecutiveFailures:       state.ConsecutiveFailures,
 		ConsecutiveAnswerFailures: state.ConsecutiveAnswerFailures,
-		// 阈值取**这一行所属规则**的列（ListProbeRuleStates 随行带回）：
-		// handler 不得内联比较，也不得退回任何包级默认值。
-		Degraded:           state.IsDegraded(state.DegradedThreshold),
+		// label 由 domain 的唯一判据求值（`Match` 同时消费该行事实与该行规则的声明）：
+		// handler 不得内联比较，也不得自己解释 label 声明。
+		Labels:             state.Labels.Match(state),
 		RuleRevision:       &ruleRevision,
 		IdentityRevision:   &identityRevision,
 		ObservedAt:         state.ObservedAt,
@@ -327,11 +381,13 @@ func probeRuleStateView(state domain.ProbeRuleState) ProbeRuleState {
 
 // probeRuleVerdictView 把观测旁注投影成契约对象：**只搬运事实 + 派生值**。
 //
-// 旁注与巡检写入的判定是**同一个** domain.Observe 输出（§5.2）：`degraded` 由 domain
-// 的派生判据给出（`Observation.IsDegraded` 转发 `ProbeRuleState.IsDegraded`），阈值与
-// 比较表达式不在这一层复制。旁注没有落库行，所以阈值只能来自**规则**
-// （service 随回执给出的 `res.DegradedThreshold`）。
-func probeRuleVerdictView(obs domain.Observation, degradedThreshold int) *ProbeRuleVerdict {
+// 旁注与巡检写入的判定是**同一个** domain.Observe 输出（§5.2）；`labels` 由 service 用
+// 规则自己声明的 labels + 本次观测事实求值得出（`domain.ProbeLabels.Match`，`Kind` 取
+// `rule.Kind`——旁注没有落库行）。比较表达式与 label 词表都不在这一层复制。
+func probeRuleVerdictView(obs domain.Observation, labels map[string]string) *ProbeRuleVerdict {
+	if labels == nil {
+		labels = map[string]string{}
+	}
 	return &ProbeRuleVerdict{
 		AvailabilityStatus:        probeConditionStatusView(obs.AvailabilityStatus),
 		AssertionStatus:           probeConditionStatusView(obs.AssertionStatus),
@@ -341,6 +397,6 @@ func probeRuleVerdictView(obs domain.Observation, degradedThreshold int) *ProbeR
 		PreviewTruncated:          obs.PreviewTruncated,
 		ConsecutiveFailures:       obs.ConsecutiveFailures,
 		ConsecutiveAnswerFailures: obs.ConsecutiveAnswerFailures,
-		Degraded:                  obs.IsDegraded(degradedThreshold),
+		Labels:                    labels,
 	}
 }

@@ -513,6 +513,51 @@ func TestCommitStateForTruthTable(t *testing.T) {
 	}
 }
 
+// TestStreamFailureTruncationAfterContentMarksNothing A10（spec ws-close-truth §4）：
+// 已提交路径的「已交付内容截断」归因 Kind 0 ⇒ 该账号**零** MarkResult（端到端）。
+//
+// 现场：codex ws 上游先下发一帧真实内容（delta），随后在终态前关闭（1000 也是
+// 截断——终态前任意 close frame 都算）。客户端已拿到内容 ⇒ 连接级事实，不罚账号：
+// 规则事件计数差值不变、健康 sink 空、日志行仍是 network/0/sent_ambiguous。
+func TestStreamFailureTruncationAfterContentMarksNothing(t *testing.T) {
+	testHealthSink.reset()
+	up, _ := newCodexWSScriptUpstream(t, `{"type":"response.output_text.delta","delta":"hi"}`)
+	store := &captureLogStore{}
+	p, _ := newWSErrProxy(t, up.URL, map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-10")}, store)
+	pinWSRoute(p, 10)
+	eventsBefore := p.sched.RuleEventsSubmitted()
+	srv := httptest.NewServer(AIRouter(p))
+	defer srv.Close()
+
+	resp := postResponses(t, srv, `{"model":"gpt-4o","input":"hi","stream":true}`)
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.NoError(t, err)
+	text := string(body)
+
+	require.Equal(t, http.StatusOK, resp.StatusCode, "内容帧已写出 ⇒ 头已提交；body=%q", text)
+	require.Contains(t, text, `"type":"response.failed"`, "截断必须补终态。body=%q", text)
+	require.Contains(t, text, "上游在终态前结束（ws close 1000；已交付内容）",
+		"关闭码只进文案（1000 也是终态前结束）。body=%q", text)
+	require.NotContains(t, text, "upstream connection error", "客户端文案不得退化。body=%q", text)
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	waitStoreLogs(t, store, 2) // 已交付的失败是双轨行（usage_logs 可计费 + err_logs 明细）
+	rows := uniqueRows(t, storeRows(store))
+	require.Len(t, rows, 1, "rows=%+v", rows)
+	row := rows[0]
+	require.Equal(t, domain.ErrNetwork, row.ErrorType, "已交付内容 ⇒ 连接级归因")
+	require.Equal(t, 0, row.StatusCode, "不合成状态码（I3）")
+	requireCommitState(t, row, CommitSentAmbiguous)
+	require.True(t, commitStateBillable(row.CommitState), "已写业务帧 ⇒ 可计费")
+
+	// Kind 0 ⇒ 不投递健康：规则事件计数不变、健康 sink 空（两条独立证据）。
+	p.sched.FlushRules()
+	require.Equal(t, eventsBefore, p.sched.RuleEventsSubmitted(),
+		"Kind 0 不得投递任何规则事件（0 == rule.KindOK，会被当成 ok 事件）")
+	require.Empty(t, testHealthSink.eventsFor(10), "已交付内容的截断不冷却账号")
+}
+
 // TestStreamFailureH5bFactsSnapshotBeforeSupplementaryErrorFrame 补写 SSE error
 // 帧也会失败时，交付事实必须取补写前快照：晚读 WriteFailed 会让同一次故障从
 // response_started 漂移成 sent_ambiguous（两者都可计费，但取值不可复现）。

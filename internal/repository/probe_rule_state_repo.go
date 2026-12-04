@@ -433,14 +433,16 @@ type ProbeRuleStateQuery struct {
 	RuleID int64
 	// AccountID >0 只看该账号；0 = 全部账号。
 	AccountID int64
-	// DegradedOnly 只取降智格：**该行所属规则的阈值**（spec §4.2 的 SQL 唯一实现）。
+	// LabelFilter 非 nil 时只取**命中该 label 声明**的格子（spec probe-labels-picker
+	// §4.3(a)）：key + value 由调用方从 `label=key=value` 参数解析（`domain.ParseLabelKeyValue`）。
 	//
-	// 谓词是 `r.degraded_threshold > 0 AND s.consecutive_answer_failures >=
-	// r.degraded_threshold`。前置项 `> 0` 就是 `kind = 'answer'`（0010 的双向 CHECK
-	// 让非答规则的阈值恒为 0）——没有它，任何非答规则都会因为 `0 >= 0` 永久降智。
-	DegradedOnly bool
-	Limit        int
-	Offset       int
+	// 判据是 SQL 谓词 `probeLabelFilterPredicate`（本文件唯一实现）：它求值的是
+	// **该行所属规则声明的 labels**（`r.labels`）在这**一行状态事实**上是否成立——
+	// 与 `domain.ProbeLabels.Match` 同一条判据、同一份输入，等价性由真库对撞测试
+	// `TestLabelsSQLMatchesDomain` 锚定（A7）。
+	LabelFilter *domain.ProbeLabelKeyValue
+	Limit       int
+	Offset      int
 }
 
 // ListProbeRuleStates 分页列出状态格，返回本页行与**总行数**（供分页 UI）。
@@ -486,14 +488,18 @@ JOIN public.probe_rules r ON r.id = s.rule_id` + where
 	// 把查找成本转给用户。LEFT JOIN accounts 而不是 INNER：账号被硬删时状态行
 	// 会级联消失（FK ON DELETE CASCADE），但软删的账号仍在 accounts 里，
 	// 保持能显示名字而非整行消失。
-	// 读面**增选**七个事实列 + 该行规则的阈值：观测面板要能显示「这次到底看到了
-	// 什么」，`degraded` 则由 `state.IsDegraded(state.DegradedThreshold)` 现算
-	// （服务端派生、从不落库）。
+	// 读面**增选**七个事实列 + 该行规则的 `labels` 与 `kind`：观测面板要能显示「这次
+	// 到底看到了什么」，而 label 由 `domain.ProbeLabels.Match(state)` 现算（服务端派生、
+	// 从不落库，spec §4.3(b)）。
+	//
+	// **`r.kind` 是 label 判据的必需输入**（不是展示冗余）：`min_consecutive_answer_failures`
+	// 带 kind 前置项（§4.2 / 评审 C3），没有它 Match 无法区分「计数器有意义」与「陈旧值」。
+	// 这也是本 SELECT 相对上一版新增的两列——零额外往返（原来就 JOIN probe_rules）。
 	query := `SELECT s.rule_id, s.account_id, s.identity_revision, s.rule_revision,
 	s.consecutive_failures, s.consecutive_answer_failures,
 	s.next_due_at, s.observed_at, r.name, COALESCE(a.name, ''),
 	s.availability_status, s.assertion_status, s.latency_ms, s.status_code,
-	s.error_class, s.preview_truncated, s.probed_at, r.degraded_threshold
+	s.error_class, s.preview_truncated, s.probed_at, r.labels, r.kind
 FROM public.probe_rule_state s
 JOIN public.probe_rules r ON r.id = s.rule_id
 LEFT JOIN public.accounts a ON a.id = s.account_id` + where + `
@@ -511,18 +517,29 @@ LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs
 		// probed_at 可空（遗留行没有真观测时刻）⇒ 必须按 sql.NullTime 收，
 		// 否则一行遗留数据会让整个列表 scan 失败（0008 之前写下的状态格全是 NULL）。
 		var probedAt sql.NullTime
-		// r.degraded_threshold 随行带回：`degraded` 是**该行规则的阈值**派生出来的，
-		// 所以阈值必须和行一起读出来（否则 handler 只能退回包级默认值——那正是本规格
-		// 要消灭的全局口径）。
-		var threshold int
+		// r.labels 随行带回并在**这里**解析（解析失败 ⇒ Labels 置空 + LabelsCorrupt
+		// 置位）。⚠ 它**不是** SQL 谓词那四道门的对称物：SQL 是**逐条 spec** 的形状门
+		// （①② 只兜 `spec`/`when` 非 object，③ 是 kind 前置项，④ 是阈值类型），而
+		// `ParseLabels` 是**整块** fail-closed（任一键未知/任一 value 非法/超 8 条 ⇒
+		// 整份声明都读不出来）。两条面的分叉点因此只可能在「顶层 object、但含未知
+		// 事实键/非法 value/超 8 条」这类脏值上：states 面给 `labels={}` +
+		// `LabelsCorrupt`，conditions 面仍按门内的 spec 产出 label。这是有意的取舍
+		// （SQL 表达不了封闭词表，硬塞就是第二套判据）：A7 的等价性只对**可解析**的
+		// 声明成立，别指望 Go 侧跟着 SQL 逐条降级。
+		var rawLabels []byte
 		if err := rows.Scan(&s.RuleID, &s.AccountID, &s.IdentityRevision, &s.RuleRevision,
 			&s.ConsecutiveFailures, &s.ConsecutiveAnswerFailures,
 			&s.NextDueAt, &s.ObservedAt, &s.RuleName, &s.AccountName,
 			&s.AvailabilityStatus, &s.AssertionStatus, &s.LatencyMS, &s.StatusCode,
-			&s.ErrorClass, &s.PreviewTruncated, &probedAt, &threshold); err != nil {
+			&s.ErrorClass, &s.PreviewTruncated, &probedAt, &rawLabels, &s.Kind); err != nil {
 			return nil, 0, err
 		}
-		s.DegradedThreshold = threshold
+		labels, lerr := domain.ParseLabels(rawLabels)
+		if lerr != nil {
+			s.LabelsCorrupt = true
+		} else {
+			s.Labels = labels
+		}
 		if probedAt.Valid {
 			at := probedAt.Time
 			s.ProbedAt = &at
@@ -534,6 +551,45 @@ LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs
 	}
 	return out, total, nil
 }
+
+// probeLabelFilterPredicate 是「这一行状态格命中某个 (label key, value)」的**唯一 SQL
+// 表达**（spec probe-labels-picker §4.3(a)）。`%d` 是两个参数序号（key、value）。
+//
+// 逐条解释四处评审修出来的硬要求（每一处删掉都会让判据静默变成 fail-open，A6 的
+// 三条杀变异正是逐个删它们）：
+//
+//  1. **别名是 `AS l(key, spec)`**（不是 `(key, value)`）：`jsonb_each` 的列名是
+//     `key`/`value`，写作 `AS l(key, spec)` 之后一律用 `l.spec`。照抄 `l.value` 会得到
+//     `ERROR: column l.value does not exist`（真库实测，评审 C1）。
+//  2. **`jsonb_typeof(l.spec) = 'object'` 是硬门**：spec 为 `null`/数字/数组时三个
+//     `?` 全都 false ⇒ 三个 `NOT (...)` 全都 true ⇒ 那条 label **命中所有行**
+//     （fail-open，评审 I1 真库实测）。
+//  3. **`r.kind = 'answer'` 前置项**：`consecutive_answer_failures` 在非 answer 规则上
+//     **保持前值**（`domain.Observe` 的初值取 prev），所以「计数器恒 0」是假的——一条
+//     answer 规则改成 reachability 之后旧计数会继续存在直到下一次探测（评审 C3）。
+//  4. **阈值先过 `jsonb_typeof(...) = 'number'` 再 `::numeric`**：`'abc'::int` 抛
+//     22P02 ⇒ 整页 500（MUST-1 实测），而且永远到不了 `labels_corrupt`。`AND` 的求值
+//     顺序不被保证，所以类型门必须写在同一分支里。用 `::numeric` 而不是 `::int`：
+//     阈值允许 ≥1 无上界，`::int` 会在大值上溢出（与 0013 的 down 回填同款约束）。
+//
+// `when` 为空对象由 `domain.ParseLabels` 在写面拒绝；这里的 `jsonb_typeof(...)='object'`
+// 只防库内脏值。
+const probeLabelFilterPredicate = `EXISTS (
+  SELECT 1 FROM jsonb_each(r.labels) AS l(key, spec)
+   WHERE jsonb_typeof(l.spec) = 'object'
+     AND l.key = $%d AND l.spec->>'value' = $%d
+     AND (jsonb_typeof(l.spec->'when') = 'object')
+     AND (NOT (l.spec->'when' ? 'min_consecutive_failures')
+          OR (jsonb_typeof(l.spec->'when'->'min_consecutive_failures') = 'number'
+              AND s.consecutive_failures >= (l.spec->'when'->>'min_consecutive_failures')::numeric))
+     AND (NOT (l.spec->'when' ? 'min_consecutive_answer_failures')
+          OR (r.kind = 'answer'
+              AND jsonb_typeof(l.spec->'when'->'min_consecutive_answer_failures') = 'number'
+              AND s.consecutive_answer_failures >= (l.spec->'when'->>'min_consecutive_answer_failures')::numeric))
+     AND (NOT (l.spec->'when' ? 'min_latency_ms')
+          OR (jsonb_typeof(l.spec->'when'->'min_latency_ms') = 'number'
+              AND s.latency_ms >= (l.spec->'when'->>'min_latency_ms')::numeric))
+)`
 
 // probeRuleStateWhere 构造 ListProbeRuleStates 的 WHERE 片段与参数。
 //
@@ -555,11 +611,14 @@ func probeRuleStateWhere(q ProbeRuleStateQuery, scope domain.AccountScope) (stri
 	if q.AccountID > 0 {
 		add("s.account_id = $%d", q.AccountID)
 	}
-	if q.DegradedOnly {
-		// 阈值的唯一来源是**这一行所属规则**的列（`r.degraded_threshold`）：SQL 里既
-		// 不写死字面量，也不接受 Go 传入的全局值。`> 0` 前置项等价于 `kind='answer'`
-		// （0010 的双向 CHECK），与 `domain.ProbeRuleState.IsDegraded` 同形。
-		clauses = append(clauses, `r.degraded_threshold > 0 AND s.consecutive_answer_failures >= r.degraded_threshold`)
+	if q.LabelFilter != nil {
+		// 谓词本体是常量（静态文本、不含用户输入），只有 (key, value) 走参数。
+		// 两个占位符的序号由 `add` 分配 ⇒ 参数顺序与 `$N` 恒一致（少了这一步就是
+		// 「$3 指向 owner 而不是 key」这类静默错值）。
+		keyArg := len(args) + 1
+		valueArg := len(args) + 2
+		args = append(args, q.LabelFilter.Key, q.LabelFilter.Value)
+		clauses = append(clauses, fmt.Sprintf(probeLabelFilterPredicate, keyArg, valueArg))
 	}
 	if len(clauses) == 0 {
 		return "", args

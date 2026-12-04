@@ -57,7 +57,8 @@ func (f *fakeStore) GetProbeRule(ctx context.Context, id int64) (repository.Prob
 	return f.probeRuleRowLocked(rule), nil
 }
 
-// probeRuleRowLocked 按 probeRuleCorrupt 注入 targets 解析错误（与真 repo 同点置位）。
+// probeRuleRowLocked 按 probeRuleCorrupt / probeRuleLabelsCorrupt 注入解析错误
+// （与真 repo 的「同点置位」一致：Err 非 nil ⟺ Corrupt 为真）。
 func (f *fakeStore) probeRuleRowLocked(rule domain.ProbeRule) repository.ProbeRuleRow {
 	row := repository.ProbeRuleRow{Rule: rule}
 	if f.probeRuleCorrupt[rule.ID] {
@@ -65,8 +66,18 @@ func (f *fakeStore) probeRuleRowLocked(rule domain.ProbeRule) repository.ProbeRu
 		row.Rule.TargetsCorrupt = true
 		row.TargetsErr = probeRuleCorruptErr{}
 	}
+	if f.probeRuleLabelsCorrupt[rule.ID] {
+		row.Rule.Labels = domain.ProbeLabels{}
+		row.Rule.LabelsCorrupt = true
+		row.LabelsErr = probeRuleLabelsCorruptErr{}
+	}
 	return row
 }
+
+// probeRuleLabelsCorruptErr 模拟 domain.ParseLabels 的错误（只用于替身）。
+type probeRuleLabelsCorruptErr struct{}
+
+func (probeRuleLabelsCorruptErr) Error() string { return "probe labels: fake corrupt value" }
 
 // probeRuleCorruptErr 模拟 domain.ParseTargets 的错误（只用于替身）。
 type probeRuleCorruptErr struct{}
@@ -208,16 +219,20 @@ func (f *fakeStore) ListAccountConditions(_ context.Context, accountID int64) ([
 	return append([]domain.AccountCondition(nil), f.probeAccountConditions...), nil
 }
 
-// HasFreshDegradedCondition 见 service.ProbeRuleStore。
+// AccountConditionLabels 见 service.ProbeRuleStore。
 //
-// labels 的 fresh 判据（probed_at + 双向 fencing）是**仓储 SQL 的事实**，由 PG 用例
-// 钉住；handler 面只关心这个布尔被搬成 `probe.quality=degraded`。
-func (f *fakeStore) HasFreshDegradedCondition(_ context.Context, accountID int64) (bool, error) {
+// labels 的 fresh 判据（probed_at + 双向 fencing）与求值是**仓储 SQL 的事实**，由 PG
+// 用例钉住；handler 面只关心这个 map 被原样搬进响应的 `labels`（空 map 不是 null）。
+func (f *fakeStore) AccountConditionLabels(_ context.Context, accountID int64) (map[string]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.probeFreshDegradedIDs = append(f.probeFreshDegradedIDs, accountID)
-	if f.probeFreshDegradedErr != nil {
-		return false, f.probeFreshDegradedErr
+	f.probeConditionLabelIDs = append(f.probeConditionLabelIDs, accountID)
+	if f.probeLabelsErr != nil {
+		return nil, f.probeLabelsErr
 	}
-	return f.probeFreshDegraded, nil
+	out := make(map[string]string, len(f.probeLabels))
+	for k, v := range f.probeLabels {
+		out[k] = v
+	}
+	return out, nil
 }

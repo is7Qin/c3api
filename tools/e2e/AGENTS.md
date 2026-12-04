@@ -92,6 +92,12 @@ go test -tags e2e -run '^TestBillingE2E$' ./tools/e2e -count=1 -v -timeout 900s
 - **端口**：server/fakeupstream/专用栈全部动态；场景不允许端口字面量。
 - **构建/迁移**：每 run 只 build 一次（server+fakeupstream），run 级 lazy migrate 只执行一次
   （首个常驻 gateway 前）；`ExpectExit` 不能作为首个 gateway。
+- **写→生效等待**：`waitSnapshot(t, env)` 以「发布计划 generation 静止」为判据
+  （`GET /routing/plan` 的 `generation` 静止 `snapshotQuietWindow`，期间 `/ops/workers`
+  任一快照 `last_error` 非空立即失败），**禁止**改回固定 sleep。`/ops/workers` 的
+  `snapshots[].last_reload` **不随管理面写前进**（模块 Reload 由 invalidate 去抖器直调、
+  不经过 snapshot.Registry），别拿它当收敛信号；等待对象必须是**紧随其后发请求的实例**
+  （主 gateway 停机后仍对 `env` 等待 = 连接拒绝，见 billing 场景 11/12）。
 - **temp/log**：`os.TempDir()/e2e-run-*`、`E2E_LOG_DIR`（或 `os.TempDir()/e2e-logs`，
   不随测试进程结束删除，失败 artifact 可收）。
 

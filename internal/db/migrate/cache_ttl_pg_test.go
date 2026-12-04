@@ -4,7 +4,7 @@
 
 package migrate
 
-// 0012/0013 的真库证据（spec 2026-12-01-cache-ttl-billing §6.1 #21 / R5.4）。
+// 0014/0015 的真库证据（spec 2026-12-01-cache-ttl-billing §6.1 #21 / R5.4）。
 //
 // 迁移文本与 bootstrap 的同源性在 migrations_ddl_internal_test.go 逐字锚定；这里补
 // 另一半：「迁移真的把列建到了物理表上」，且类型/可空性/DEFAULT 与迁移文本一致。
@@ -17,8 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestUsageLogCacheTTLColumnsExistAfterMigrate 覆盖 0013 的 usage_logs 两列 +
-// 0012 的 price_entries 一列。token 列必须 `NOT NULL DEFAULT 0`（历史行/无 1h 用量
+// TestUsageLogCacheTTLColumnsExistAfterMigrate 覆盖 0015 的 usage_logs 两列 +
+// 0014 的 price_entries 一列。token 列必须 `NOT NULL DEFAULT 0`（历史行/无 1h 用量
 // = 0，不得让读面三态化）；两个价快照列可空（NULL = 无用量或未发布 1h 价）。
 func TestUsageLogCacheTTLColumnsExistAfterMigrate(t *testing.T) {
 	ctx := context.Background()

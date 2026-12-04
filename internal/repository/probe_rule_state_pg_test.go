@@ -36,8 +36,10 @@ func seedProbeRule(t *testing.T, repos *repository.Repository, name string,
 	rule, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
 		Name: name, Targets: targets, Model: "m", Prompt: "answer 21",
 		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
-		DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
-		IntervalS:         60, Enabled: true,
+		// 种子 label（`probe.quality=degraded`）现在是**规则声明的数据**：夹具显式声明它，
+		// 后端不再有「answer 规则默认带种子」的隐式口径（spec §4.4）。
+		Labels:    seedQualityLabels(3),
+		IntervalS: 60, Enabled: true,
 	})
 	require.NoError(t, err)
 	return rule
@@ -451,46 +453,107 @@ func TestProbeRuleSaveStateOverwrites(t *testing.T) {
 	}
 	got := loadState(t, repos, rule.ID, a.ID)
 	require.Equal(t, 3, got.ConsecutiveFailures, "覆盖写：只留最新结论")
-	require.True(t, got.IsDegraded(got.DegradedThreshold), "连续答错 3 次 ⇒ 降智")
+	require.Equal(t, map[string]string{"probe.quality": "degraded"}, got.Labels.Match(got),
+		"连续答错 3 次 ⇒ 命中规则声明的种子 label（判据由行带回的声明求值）")
 }
 
-// TestProbeRuleDegradedThresholdCHECK 是 0010 双向 CHECK 的行为锚：
-// `kind='answer'` 的阈值必须 1..100，其它 kind 必须 0。
+// TestProbeRuleLabelsPersist 是 labels 在**数据层**的往返与兜底（spec §4.1 U1）。
 //
-// 为什么必须有 DB 级兜底：阈值是 `degraded` 派生的唯一旋钮。0 会让每次探测都判降智
-// （`0 >= 0`），负数或超上界则是一个「看起来配置了、实际永不生效」的假旋钮。service
-// 的 400 是权威（见 validateProbeRuleFields），DB 的 CHECK 只防绕过写面的路径。
-func TestProbeRuleDegradedThresholdCHECK(t *testing.T) {
+// 它接棒退役的 `TestProbeRuleDegradedThresholdCHECK`：那条钉的列与双向 CHECK 已被
+// 0013 物理删除，但「非法存储形状必须被挡住」这条职责**不能没有归属**——只是判据从
+// 「阈值的区间」变成了「labels 是不是 object」：
+//   - 写面（Create/Update）经 `domain.MarshalLabels`，永远产出 object ⇒ 合法；
+//   - 绕过写面的路径（手改 SQL）只能被 0012 的 shape CHECK 挡住——逐键形状无法用
+//     静态 CHECK 表达（键是动态的），那一半由 domain.ParseLabels + service 400 承担，
+//     落不到库里的脏值表现为 `LabelsCorrupt`（见 TestProbeRuleLabelsCorruptRow）。
+//
+// 判别力：把 0012 的 CHECK 删掉 ⇒ 第二个子用例红；把 labels 从 SELECT 列里漏掉 ⇒
+// 第一个子用例红（读回恒 `{}`）。
+func TestProbeRuleLabelsPersist(t *testing.T) {
 	repos := newPGRepos(t)
 	ctx := domain.WithAccountScope(context.Background(), domain.PlatformAccountScope())
 
-	for _, tc := range []struct {
-		name      string
-		kind      string
-		threshold int
-	}{
-		{name: "answer 阈值为 0", kind: domain.ProbeKindAnswer, threshold: 0},
-		{name: "answer 阈值超上界", kind: domain.ProbeKindAnswer, threshold: domain.ProbeMaxDegradedThreshold + 1},
-		{name: "reachability 阈值非 0", kind: domain.ProbeKindReachability, threshold: 3},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
-				Name: "r-" + tc.name, Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,
-				Kind: tc.kind, DegradedThreshold: tc.threshold,
-			})
-			require.Error(t, err, "非法阈值必须被 DB CHECK 挡住（否则降智会静默失效）")
-			require.Contains(t, err.Error(), "probe_rules_degraded_threshold_chk",
-				"错误必须点出是哪条约束（运维据此知道是写入面出错）")
-		})
+	labels := domain.ProbeLabels{
+		"probe.quality": {Value: "degraded", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: 3}},
+		"probe.slow": {Value: "slow", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinLatencyMS: 1500}},
 	}
-
-	// 正面对照：answer + 1..100 合法，且读回的值与写入一致。
-	ok, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
-		Name: "r-ok", Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,
-		Kind: domain.ProbeKindAnswer, DegradedThreshold: 7,
+	created, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
+		Name: "r-labels", Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,
+		Kind: domain.ProbeKindAnswer, Labels: labels,
 	})
 	require.NoError(t, err)
-	require.Equal(t, 7, ok.DegradedThreshold, "阈值必须真的落库并读回")
+	require.Equal(t, labels, created.Labels, "labels 必须真的落库并读回（迁移列 + SELECT 列）")
+	require.False(t, created.LabelsCorrupt)
+
+	// 更新路径同样往返（UPDATE 显式绑定 labels 列）。
+	updated, err := repos.ProbeRules.UpdateProbeRule(ctx, created.ID, domain.ProbeRule{
+		Name: "r-labels", Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,
+		Kind: domain.ProbeKindAnswer,
+		Labels: domain.ProbeLabels{"probe.slow": {Value: "very-slow", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinLatencyMS: 3000}}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, domain.ProbeLabels{"probe.slow": {Value: "very-slow",
+		When: domain.ProbeLabelWhen{domain.ProbeLabelFactMinLatencyMS: 3000}}}, updated.Labels,
+		"UPDATE 必须改写整份声明（不是合并）")
+
+	// DB 兜底：手改 SQL 写入非 object 必须被 0012 的 shape CHECK 拒绝。
+	pool := probeRuleFixturePool(t)
+	for _, bad := range []string{`'null'`, `'[]'`, `'5'`} {
+		_, err = pool.Exec(ctx,
+			`UPDATE public.probe_rules SET labels = `+bad+`::jsonb WHERE id = $1`, created.ID)
+		require.Error(t, err, "labels 必须是 jsonb object：%s 必须被 shape CHECK 拒绝", bad)
+		require.Contains(t, err.Error(), "probe_rules_labels_shape_chk")
+	}
+}
+
+// TestProbeRuleLabelsCorruptRow 是**脏值可达**的证据：shape CHECK 只兜「是个 object」，
+// 逐键形状（spec 为 null/数字/数组、when 非 object、未知事实、阈值 <1）无法用静态
+// CHECK 表达 ⇒ 一个「顶层合法、内层脏」的行**真的能存进库**，读面必须把它变成
+// `LabelsCorrupt`（而不是 500、也不是静默当成无 label）。
+//
+// 判别力：`scanProbeRuleRow` 若把 `ParseLabels` 的错误吞掉 ⇒ LabelsCorrupt 断言红；
+// 若把 Labels 折成 `{}` 而不置位 ⇒ 行为面（保存/测试）会静默放行一条读不懂的规则。
+func TestProbeRuleLabelsCorruptRow(t *testing.T) {
+	repos := newPGRepos(t)
+	ctx := domain.WithAccountScope(context.Background(), domain.PlatformAccountScope())
+
+	created, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
+		Name: "r-dirty", Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,
+		Kind: domain.ProbeKindAnswer, Labels: seedQualityLabels(3),
+	})
+	require.NoError(t, err)
+
+	for _, dirty := range []struct {
+		name string
+		json string
+		why  string
+	}{
+		{"spec 是 null", `{"probe.quality": null}`, "null spec 走 `?` 全 false ⇒ 无类型门时会命中所有行"},
+		{"spec 是数字", `{"probe.quality": 3}`, "标量 spec 同上"},
+		{"when 非 object", `{"probe.quality":{"value":"degraded","when":"oops"}}`,
+			"(a)/(c) 两面的 jsonb_typeof(when) 门就是为它而写"},
+		{"when 阈值是字符串", `{"probe.quality":{"value":"degraded","when":{"min_latency_ms":"abc"}}}`,
+			"`'abc'::numeric` 是 22P02 ⇒ 没有类型门时整页 500"},
+		{"未知事实键", `{"probe.quality":{"value":"degraded","when":{"min_failures":3}}}`,
+			"词表封闭：未知键必须被拒绝（不是「忽略这一条」）"},
+		{"阈值 0", `{"probe.quality":{"value":"degraded","when":{"min_consecutive_failures":0}}}`,
+			"0 让判据恒真 ⇒ label 命中每一行"},
+	} {
+		t.Run(dirty.name, func(t *testing.T) {
+			_, err := probeRuleFixturePool(t).Exec(ctx,
+				`UPDATE public.probe_rules SET labels = $2::jsonb WHERE id = $1`, created.ID, dirty.json)
+			require.NoError(t, err, "顶层是 object ⇒ shape CHECK 放行（这就是脏值可达的原因：%s）", dirty.why)
+
+			got, err := repos.ProbeRules.GetProbeRule(ctx, created.ID)
+			require.NoError(t, err, "脏 labels 不得让整次读取失败（坏规则必须能被看见、被修掉）")
+			require.True(t, got.Rule.LabelsCorrupt, "解析失败必须置位 LabelsCorrupt（否则行为面静默放行）")
+			require.NotNil(t, got.LabelsErr, "LabelsErr 必须随行携带（worker 据此跳过并计数）")
+			require.Empty(t, got.Rule.Labels, "解析失败 ⇒ Labels 置空（Match 因此不产出任何 label）")
+		})
+	}
 }
 
 // TestProbeRuleIntervalCHECK：DB 级 CHECK 挡住 interval_s < 60。
@@ -499,8 +562,8 @@ func TestProbeRuleIntervalCHECK(t *testing.T) {
 	ctx := domain.WithAccountScope(context.Background(), domain.PlatformAccountScope())
 	_, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
 		Name: "r", Model: "m", Prompt: "p", IntervalS: 4, Enabled: true,
-		// 阈值必须合法，否则先撞的是 0010 的 CHECK（那条错误信息完全不同）。
-		Kind: domain.ProbeKindAnswer, DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+		// labels 必须合法，否则先撞的是别的约束（那条错误信息完全不同）。
+		Kind: domain.ProbeKindAnswer,
 	})
 	require.Error(t, err, "interval_s < 60 必须被 DB CHECK 挡住（它是 jitter 除零的第一道闸）")
 	require.Contains(t, err.Error(), "probe_rules_interval_s_min")
@@ -599,8 +662,7 @@ func dueForTargets(t *testing.T, repos *repository.Repository, name string,
 	rule, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
 		Name: fmt.Sprintf("%s-%d", name, dueForTargetsSeq), Targets: targets, Model: "m", Prompt: "p",
 		ExpectRegex: `^21$`, Format: domain.FormatOpenAIChat, Kind: domain.ProbeKindAnswer,
-		DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
-		IntervalS:         60, Enabled: true,
+		IntervalS: 60, Enabled: true,
 	})
 	require.NoError(t, err)
 	rows, err := repos.ProbeRuleStates.DueAndMissing(context.Background(),
@@ -819,116 +881,291 @@ func TestProbeTargetsCrossTenant(t *testing.T) {
 			domain.PlatformAccountScope(), now))
 }
 
-// TestDegradedFilterMatchesDomain 是 **A6** 的锚点：`DegradedOnly` 的 SQL 过滤集合
-// 必须与 Go 侧 `IsDegraded(该行规则的阈值)` 的集合**逐行相等**。
+// TestLabelsSQLMatchesDomain 是 **A7** 的锚点（spec probe-labels-picker §8）：同一份
+// label 判据有两种落地形态——
 //
-// 为什么必须有这一条：阈值的两处实现（SQL 的 join 派生谓词 / Go 的派生方法）分叉时
-// 谁都不报错——列表说「这几格降智」而账号条件 label 说「那几格」，现场只能靠人眼
-// 对账。夹具刻意让三条规则的阈值各不相同（1 / 3 / 0），且每条规则下各有一格答错计数
-// 落在阈值的两侧：
+//	(a) states 列表的 `label=key=value` 过滤：SQL 谓词 `probeLabelFilterPredicate`
+//	(b) states 列表的 `labels` 投影：Go 的 `domain.ProbeLabels.Match`
+//	(c) `/accounts/{id}/conditions` 的 labels：fresh 行源上的 LATERAL（第三个 SQL 形态）
 //
-//	A（answer, 阈值 1）: 1 次答错 ⇒ 降智；0 次 ⇒ 不降智
-//	B（answer, 阈值 3）: 2 次答错 ⇒ 不降智；3 次 ⇒ 降智
-//	C（reachability, 阈值 0）: 5 次 answer-失败计数（人工构造的脏行）⇒ **永不**降智
+// 三者的命中集合必须**逐行相等**。分叉时谁都不报错：列表说「这几格降智」而账号条件说
+// 「那几格」，现场只能靠人眼对账。
 //
-// C 的那一行是本判据最容易写错的一格：`5 >= 0` 恒真，判据若漏了 `threshold > 0`
-// 前置项，SQL 与 Go 会**同时**把它算降智（两边一致地错），而这一格的语义是明确的
-// ——非 answer 规则不产生「质量」结论。
-func TestDegradedFilterMatchesDomain(t *testing.T) {
+// 夹具刻意覆盖四类最容易写错的格（每条都对应一次真库证伪）：
+//   - **kind 前置项**：ruleC 是 reachability 规则，却带着人工构造的陈旧 answer 计数 5。
+//     计数在非 answer 规则上**保持前值**（domain.Observe 的初值取 prev），所以「非 answer
+//     的计数器恒 0」是假的；没有 `kind='answer'` 前置项时它会命中（真库实测 t → f）。
+//   - **阈值边界**：ruleA 的阈值是 1，`0 >= 1` 反例（a2）必须不命中——阈值 0 会让判据
+//     恒真，那是「看起来更宽松的配置把标识变成噪声」。
+//   - **AND 关系**：ruleF 同时要求两个事实，缺一格的格（f1）必须不命中。
+//   - **脏 spec**：ruleDirtyNull/ruleDirtyWhen/ruleDirtyNum 的 labels 顶层是 object 但内层
+//     非法（spec 为 null、when 是字符串、阈值是字符串）——它们**真的能入库**（0012 的
+//     CHECK 只兜 object），四个类型门就是为它们写的；Go 侧对应 `LabelsCorrupt`（Labels
+//     置空 ⇒ Match 不产出）。ruleDirtyNum 专钉 ④ `jsonb_typeof(...)='number'` 门在 `(a)`
+//     面上的失效模式（**500**，不是 fail-open）：删掉那道门 ⇒ 过滤整页 22P02（P7 整支
+//     评审 O-1——此前 `(a)` 面这道门**没有**任何断言能杀，删掉整包照旧绿）。
+//     ⚠ 这三格必须挂在**没有竞争声明**的账号上（a2 / wDirty / wDirtyNum）：`(c)` 支路按
+//     **账号聚合后的 map** 对撞，脏格若和一条合法产出同 key/value 的规则同账号，伪命中会
+//     被折叠成健康值 ⇒ 只删 `(c)` 的 when 门时用例照旧绿（B 裁 I-2 实测）。
+func TestLabelsSQLMatchesDomain(t *testing.T) {
 	repos := newPGRepos(t)
 	tpl := seedPGTemplate(t, repos)
 	ctx := context.Background()
 	now := time.Now()
 
-	a1 := seedPGAccount(t, repos, tpl.ID, "deg-a1")
-	a2 := seedPGAccount(t, repos, tpl.ID, "deg-a2")
-	b2 := seedPGAccount(t, repos, tpl.ID, "deg-b2")
-	b3 := seedPGAccount(t, repos, tpl.ID, "deg-b3")
-	c5 := seedPGAccount(t, repos, tpl.ID, "deg-c5")
+	a1 := seedPGAccount(t, repos, tpl.ID, "lab-a1")    // answer caf=1 ⇒ 命中 A
+	a2 := seedPGAccount(t, repos, tpl.ID, "lab-a2")    // answer caf=0 ⇒ 不命中（另挂脏 ruleDirtyNull：无竞争声明）
+	b2 := seedPGAccount(t, repos, tpl.ID, "lab-b2")    // answer caf=2，B 阈值 3 ⇒ 不命中
+	b3 := seedPGAccount(t, repos, tpl.ID, "lab-b3")    // answer caf=3 ⇒ 命中 B
+	c5 := seedPGAccount(t, repos, tpl.ID, "lab-c5")    // reachability + 陈旧 caf=5 ⇒ **不命中**
+	dOK := seedPGAccount(t, repos, tpl.ID, "lab-d-ok") // latency 1500 ⇒ 命中 slow
+	dNo := seedPGAccount(t, repos, tpl.ID, "lab-d-no") // latency 1499 ⇒ 不命中
+	eOK := seedPGAccount(t, repos, tpl.ID, "lab-e-ok") // failures 2 ⇒ 命中 flaky
+	eNo := seedPGAccount(t, repos, tpl.ID, "lab-e-no") // failures 1 ⇒ 不命中
+	fOK := seedPGAccount(t, repos, tpl.ID, "lab-f-ok") // 两个事实都成立 ⇒ 命中 both
+	fNo := seedPGAccount(t, repos, tpl.ID, "lab-f-no") // 只成立一个 ⇒ 不命中
+	// wDirty 只挂脏 ruleDirtyWhen 的格：(c) 面的伪命中在这里**没有**同 key 的健康声明可
+	// 折叠 ⇒ 「删掉 `jsonb_typeof(l.spec->'when')='object'`」必须把它打红。
+	wDirty := seedPGAccount(t, repos, tpl.ID, "lab-dirty-when")
+	// wDirtyNum 只挂脏 ruleDirtyNum 的格：阈值是字符串（`min_latency_ms: "abc"`）——
+	// (a) 面 ④ 号门的杀手，见下方「A6 ④(a)」注释块。
+	wDirtyNum := seedPGAccount(t, repos, tpl.ID, "lab-dirty-num")
 
-	ruleA := seedProbeRuleSides(t, repos, "deg-rule-a", domain.ProbeKindAnswer, 1, 0)
-	ruleB := seedProbeRuleSides(t, repos, "deg-rule-b", domain.ProbeKindAnswer, 3, 0)
-	ruleC := seedProbeRuleSides(t, repos, "deg-rule-c", domain.ProbeKindReachability, 0, 0)
+	ruleA := seedProbeRuleWithLabels(t, repos, "lab-rule-a", domain.ProbeKindAnswer,
+		qualityLabels(1))
+	ruleB := seedProbeRuleWithLabels(t, repos, "lab-rule-b", domain.ProbeKindAnswer,
+		qualityLabels(3))
+	// ruleC：kind=reachability 但**声明了 answer 类 label**（合法但永不命中，spec U3）。
+	ruleC := seedProbeRuleWithLabels(t, repos, "lab-rule-c", domain.ProbeKindReachability,
+		qualityLabels(3))
+	ruleD := seedProbeRuleWithLabels(t, repos, "lab-rule-d", domain.ProbeKindAnswer,
+		domain.ProbeLabels{"probe.slow": {Value: "slow", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinLatencyMS: 1500}}})
+	ruleE := seedProbeRuleWithLabels(t, repos, "lab-rule-e", domain.ProbeKindAnswer,
+		domain.ProbeLabels{"probe.failing": {Value: "flaky", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveFailures: 2}}})
+	ruleF := seedProbeRuleWithLabels(t, repos, "lab-rule-f", domain.ProbeKindAnswer,
+		domain.ProbeLabels{"probe.both": {Value: "both", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveFailures:       5,
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: 2}}})
+	ruleDirtyNull := seedProbeRuleWithLabels(t, repos, "lab-rule-dirty-null",
+		domain.ProbeKindAnswer, seedQualityLabels(1))
+	ruleDirtyWhen := seedProbeRuleWithLabels(t, repos, "lab-rule-dirty-when",
+		domain.ProbeKindAnswer, seedQualityLabels(1))
+	ruleDirtyNum := seedProbeRuleWithLabels(t, repos, "lab-rule-dirty-num",
+		domain.ProbeKindAnswer, seedQualityLabels(1))
 
-	save := func(rule domain.ProbeRule, accountID int64, answers int) {
+	type cell struct {
+		rule              domain.ProbeRule
+		account           int64
+		failures, answers int
+		latency           int64
+	}
+	save := func(c cell) {
 		t.Helper()
 		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
-			RuleID: rule.ID, AccountID: accountID,
-			IdentityRevision: 1, RuleRevision: rule.Revision,
-			ConsecutiveFailures: answers, ConsecutiveAnswerFailures: answers,
-			AssertionStatus: domain.ProbeConditionStatusFalse,
-			NextDueAt:       now.Add(time.Minute), ObservedAt: now, ProbedAt: &now,
+			RuleID: c.rule.ID, AccountID: c.account,
+			IdentityRevision: 1, RuleRevision: c.rule.Revision,
+			ConsecutiveFailures: c.failures, ConsecutiveAnswerFailures: c.answers,
+			LatencyMS: c.latency, AssertionStatus: domain.ProbeConditionStatusFalse,
+			NextDueAt: now.Add(time.Minute), ObservedAt: now, ProbedAt: &now,
 		}))
 	}
-	save(ruleA, a1.ID, 1)
-	save(ruleA, a2.ID, 0)
-	save(ruleB, b2.ID, 2)
-	save(ruleB, b3.ID, 3)
-	save(ruleC, c5.ID, 5)
+	save(cell{ruleA, a1.ID, 1, 1, 0})
+	save(cell{ruleA, a2.ID, 0, 0, 0})
+	save(cell{ruleB, b2.ID, 2, 2, 0})
+	save(cell{ruleB, b3.ID, 3, 3, 0})
+	save(cell{ruleC, c5.ID, 5, 5, 0}) // 陈旧计数：规则已改成 reachability
+	save(cell{ruleD, dOK.ID, 1, 0, 1500})
+	save(cell{ruleD, dNo.ID, 1, 0, 1499})
+	save(cell{ruleE, eOK.ID, 2, 0, 0})
+	save(cell{ruleE, eNo.ID, 1, 0, 0})
+	save(cell{ruleF, fOK.ID, 5, 2, 0})
+	save(cell{ruleF, fNo.ID, 5, 1, 0})
+	// 三个脏格各自挂在**没有竞争声明**的账号上：a2 的合法格（ruleA）产出空集，wDirty /
+	// wDirtyNum 只挂脏规则 ⇒ `(c)` 面的伪命中没有任何健康同 key 声明可以折叠（B 裁 I-2）。
+	save(cell{ruleDirtyNull, a2.ID, 9, 9, 0})
+	save(cell{ruleDirtyWhen, wDirty.ID, 9, 9, 0})
+	save(cell{ruleDirtyNum, wDirtyNum.ID, 9, 9, 0})
 
-	// ① SQL 过滤集合。
-	filtered, _, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
-		repository.ProbeRuleStateQuery{DegradedOnly: true, Limit: 100})
+	// 脏值：顶层 object（通过 0012 的 shape CHECK）、内层非法（只有 ParseLabels 能拒绝）。
+	pool := probeRuleFixturePool(t)
+	_, err := pool.Exec(ctx,
+		`UPDATE public.probe_rules SET labels = '{"probe.quality": null}'::jsonb WHERE id = $1`,
+		ruleDirtyNull.ID)
 	require.NoError(t, err)
-	gotSQL := make(map[[2]int64]bool, len(filtered))
-	for _, row := range filtered {
-		gotSQL[[2]int64{row.RuleID, row.AccountID}] = true
-	}
+	_, err = pool.Exec(ctx,
+		`UPDATE public.probe_rules SET labels = '{"probe.quality":{"value":"degraded","when":"oops"}}'::jsonb
+		  WHERE id = $1`, ruleDirtyWhen.ID)
+	require.NoError(t, err)
+	// 阈值是字符串：形状是「顶层 object + when 是 object + spec 是 object」，只有
+	// `::numeric` 之前那道 `jsonb_typeof(...)='number'` 能挡住它（见下方 A6 ④(a) 块）。
+	_, err = pool.Exec(ctx,
+		`UPDATE public.probe_rules SET labels = '{"probe.quality":{"value":"degraded","when":{"min_latency_ms":"abc"}}}'::jsonb
+		  WHERE id = $1`, ruleDirtyNum.ID)
+	require.NoError(t, err)
 
-	// ② Go 派生集合（同一批行，阈值取**行带回的**规则阈值）。
+	// 全量行（不带过滤）：既是 Go 侧的输入，也是「前提：夹具真的落库了」的证据。
 	all, _, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
 		repository.ProbeRuleStateQuery{Limit: 100})
 	require.NoError(t, err)
-	require.Len(t, all, 5, "前提：五格都真的落库了（否则下面是在比空集）")
-	wantGo := make(map[[2]int64]bool, len(all))
+	require.Len(t, all, 14, "前提：十四格都真的落库了（否则下面是在比空集）")
+	// (b) 的投影：脏规则必须被标 corrupt 且 Labels 为空（Match 因此不产出）。
+	corrupt := map[int64]bool{}
 	for _, row := range all {
-		if row.IsDegraded(row.DegradedThreshold) {
-			wantGo[[2]int64{row.RuleID, row.AccountID}] = true
+		if row.LabelsCorrupt {
+			corrupt[row.RuleID] = true
 		}
+	}
+	require.Equal(t, map[int64]bool{
+		ruleDirtyNull.ID: true, ruleDirtyWhen.ID: true, ruleDirtyNum.ID: true}, corrupt,
+		"三个脏规则的格子必须且只有它们被标 LabelsCorrupt（Labels 置空 ⇒ Match 不产 label）")
+
+	// **A6 ④ `(a)` 面的杀手**（P7 整支评审 O-1）。此前 `(a)` 面的
+	// `jsonb_typeof(l.spec->'when'->'min_latency_ms')='number'` 门**没有**任何断言能杀：
+	// 评审独立变异实测「删掉它整包 `./internal/repository` 127s 全绿」，而真实后果不是
+	// fail-open 而是 **500**——`'abc'::numeric` 抛 22P02 ⇒ states 列表整页失败，永远到不了
+	// `labels_corrupt`（这正是 `internal/repository/AGENTS.md` 里 ④ 号门与 ①②③ 失效
+	// 模式不同的那一格）。
+	//
+	// wDirtyNum 是唯一挂它的格，且它的规则**声明了** `probe.quality=degraded`（只是阈值
+	// 是脏字符串）⇒ 带该 label 的过滤一定会走到这道门。断言两条：**不报错**（不 500），
+	// **不命中**（脏声明不产 label，与 (b)/(c) 同一期望）。
+	filteredNum, _, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
+		repository.ProbeRuleStateQuery{
+			LabelFilter: &domain.ProbeLabelKeyValue{Key: "probe.quality", Value: "degraded"},
+			Limit:       100,
+		})
+	require.NoError(t, err,
+		"阈值不是数字的脏 spec 不得让过滤报错：删掉 `jsonb_typeof(...min_latency_ms)='number'` "+
+			"门 ⇒ 这里是 22P02 的整页 500（不是 400，也不是空集）")
+	for _, row := range filteredNum {
+		require.NotEqual(t, wDirtyNum.ID, row.AccountID,
+			"脏阈值（min_latency_ms=\"abc\"）不得命中任何 label：它不是「阈值很小」，是「读不懂」")
 	}
 
-	require.Equal(t, wantGo, gotSQL, "SQL 的 degraded 过滤必须与 Go 的派生判据逐行相等")
-	require.Equal(t, map[[2]int64]bool{
-		{ruleA.ID, a1.ID}: true, // 阈值 1、计数 1
-		{ruleB.ID, b3.ID}: true, // 阈值 3、计数 3
-	}, gotSQL, "两侧同时错成「C 也降智」时上面那条仍会绿——这里把集合本身钉死")
-	// 阈值必须**随行**带回（`r.degraded_threshold` 是 join 出来的，不是包级常量）：
-	// 按 ruleID 断言三条规则的**真实值**。旧版本这里是 `DegradedThreshold > 0 || true`
-	// ——恒真，且它声称的「下一行断言真实值」并不存在（B-3）：把阈值的来源换成任何
-	// 常数，这条断言都照绿。
-	wantThreshold := map[int64]int{ruleA.ID: 1, ruleB.ID: 3, ruleC.ID: 0}
-	for _, row := range all {
-		// 先确认这一行真的在期望表里：map 未命中会返回 0，而 0 恰好是规则 C 的合法值
-		// ⇒ 少了这条，未知 ruleID 的行会「静默通过」（N3）。
-		require.Contains(t, wantThreshold, row.RuleID,
-			"用例里出现了期望表之外的 ruleID：夹具与断言必须同步（map 未命中会伪装成 0）")
-		require.Equal(t, wantThreshold[row.RuleID], row.DegradedThreshold,
-			"规则 %d 的阈值必须随行带回（A/B 为 1/3，非 answer 的 C 为 0）", row.RuleID)
-	}
-	for _, row := range all {
-		if row.RuleID == ruleC.ID {
-			require.Zero(t, row.DegradedThreshold, "非 answer 规则的阈值必须是 0（0010 的 CHECK）")
-			require.False(t, row.IsDegraded(row.DegradedThreshold),
-				"非 answer 规则即使计数很高也不降智（阈值 0 ⇒ 不产生质量结论）")
+	goMatches := func(key, value string) map[[2]int64]bool {
+		out := map[[2]int64]bool{}
+		for _, row := range all {
+			if row.Labels.Match(row)[key] == value {
+				out[[2]int64{row.RuleID, row.AccountID}] = true
+			}
 		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		key, value string
+		want       map[[2]int64]bool
+		why        string
+	}{
+		{key: "probe.quality", value: "degraded", want: map[[2]int64]bool{
+			{ruleA.ID, a1.ID}: true, // 阈值 1、计数 1（边界取等）
+			{ruleB.ID, b3.ID}: true, // 阈值 3、计数 3
+			// c5 **不在**：reachability 上的陈旧计数 5 不得命中 answer 类 label（kind 前置项）
+			// a2/b2 不在：0<1、2<3；三个脏规则（null spec / 字符串 when / 字符串阈值）
+			// 也不得命中（四道门；③ 与 ④ 的杀手分别是 c5 与 wDirtyNum）
+		}, why: "kind 前置项 + 阈值边界 + 脏 spec 四道门"},
+		{key: "probe.slow", value: "slow", want: map[[2]int64]bool{
+			{ruleD.ID, dOK.ID}: true, // 1500 >= 1500（边界取等）
+		}, why: "min_latency_ms 边界（1499 不命中）"},
+		{key: "probe.failing", value: "flaky", want: map[[2]int64]bool{
+			{ruleE.ID, eOK.ID}: true, // 2 >= 2
+		}, why: "min_consecutive_failures 边界（1 不命中）"},
+		{key: "probe.both", value: "both", want: map[[2]int64]bool{
+			{ruleF.ID, fOK.ID}: true, // failures 5 + answers 2 都成立
+		}, why: "when 的 AND 关系（f1 只满足 failures）"},
+		{key: "probe.nobody", value: "nobody", want: map[[2]int64]bool{},
+			why: "没有任何规则声明它 ⇒ 空集（不是「全部」）"},
+	} {
+		// (a) SQL 过滤。
+		filtered, total, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
+			repository.ProbeRuleStateQuery{
+				LabelFilter: &domain.ProbeLabelKeyValue{Key: tc.key, Value: tc.value}, Limit: 100})
+		require.NoError(t, err)
+		gotSQL := make(map[[2]int64]bool, len(filtered))
+		for _, row := range filtered {
+			gotSQL[[2]int64{row.RuleID, row.AccountID}] = true
+		}
+		require.Equal(t, int64(len(gotSQL)), total, "过滤后 total 必须等于本页行数（同一谓词）")
+		require.Equal(t, goMatches(tc.key, tc.value), gotSQL,
+			"(%s=%s) SQL 过滤必须与 Go Match 逐行相等（%s）", tc.key, tc.value, tc.why)
+		require.Equal(t, tc.want, gotSQL,
+			"(%s=%s) 两侧同时错成同一集合时上一条仍会绿——这里把集合本身钉死（%s）",
+			tc.key, tc.value, tc.why)
+	}
+
+	// (c) fresh 行源上的 LATERAL（`/accounts/{id}/conditions` 的 labels）：同一份判据、
+	// 换成 `f.` 前缀 + fresh 片段。逐账号与 Go Match 的「该账号全部命中 label」对撞。
+	accounts := []int64{a1.ID, a2.ID, b2.ID, b3.ID, c5.ID, dOK.ID, dNo.ID, eOK.ID, eNo.ID,
+		fOK.ID, fNo.ID, wDirty.ID, wDirtyNum.ID}
+	for _, accountID := range accounts {
+		want := map[string]string{}
+		for _, row := range all {
+			if row.AccountID != accountID {
+				continue
+			}
+			for key, value := range row.Labels.Match(row) {
+				want[key] = value
+			}
+		}
+		got, err := repos.AccountConditions.AccountConditionLabels(ctx, accountID)
+		require.NoError(t, err)
+		require.Equal(t, want, got,
+			"账号 %d：(c) 的 LATERAL 投影必须与 Go Match 同源（同一行、同一判据）", accountID)
+	}
+
+	// 脏格所在账号的 (c) 面必须**显式为空**：`(c)` 支路按账号聚合，脏格的伪命中若与一条
+	// 健康声明同账号就会被折叠成健康值（B 裁 I-2 的隔离点）。
+	//
+	// 判别力（真库实测）：删 `(c)` 的 `jsonb_typeof(l.spec->'when')='object'` ⇒ 第二格
+	// （wDirty，只挂脏规则）立刻多出 `probe.quality=degraded`，本条红。第一格（spec 为
+	// null）钉的是另一件事：`?` 对 SQL NULL 求值同样是 NULL ⇒ 两道形状门对它都是纵深
+	// 防御，它的价值是「同账号无竞争声明」这条隔离本身与 `LabelsCorrupt` 的读面处置。
+	// 第三格（阈值是字符串）是 ④ 号门的 `(c)` 面杀手：删掉
+	// `jsonb_typeof(l.spec->'when'->'min_latency_ms')='number'` ⇒ `'abc'::numeric` 让整条
+	// 查询 22P02（`require.NoError` 先红，不会走到 Empty）。
+	for _, dirty := range []struct {
+		name      string
+		accountID int64
+	}{
+		{"spec 为 null（两道形状门都挡它：`?` 对 NULL 求值即 NULL）", a2.ID},
+		{"when 是字符串（删 `jsonb_typeof(l.spec->'when')='object'` 即红）", wDirty.ID},
+		{"阈值是字符串（删 ④ 号 number 门即 22P02）", wDirtyNum.ID},
+	} {
+		got, err := repos.AccountConditions.AccountConditionLabels(ctx, dirty.accountID)
+		require.NoError(t, err)
+		require.Empty(t, got, "脏格所在账号 %d 的 labels 必须为空（%s）", dirty.accountID, dirty.name)
 	}
 }
 
-// seedProbeRuleSides 建一条指定 kind/阈值/预算的规则（A6 的夹具）。
-func seedProbeRuleSides(t *testing.T, repos *repository.Repository, name, kind string,
-	threshold, budgetMS int) domain.ProbeRule {
+// seedProbeRuleWithLabels 建一条声明了 labels 的规则（A7 的夹具）。
+func seedProbeRuleWithLabels(t *testing.T, repos *repository.Repository, name, kind string,
+	labels domain.ProbeLabels) domain.ProbeRule {
 	t.Helper()
 	ctx := domain.WithAccountScope(context.Background(), domain.PlatformAccountScope())
 	rule, err := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
-		Name: name, Model: "m", Prompt: "p", ExpectRegex: "",
-		Format: domain.FormatOpenAIChat, Kind: kind,
-		DegradedThreshold: threshold, LatencyBudgetMS: budgetMS,
-		IntervalS: 60, Enabled: true,
+		Name: name, Model: "m", Prompt: "p", Format: domain.FormatOpenAIChat, Kind: kind,
+		Labels: labels, IntervalS: 60, Enabled: true,
 	})
 	require.NoError(t, err)
-	require.Equal(t, threshold, rule.DegradedThreshold, "阈值必须真的落库并读回")
+	require.Equal(t, labels, rule.Labels, "labels 必须真的落库并读回")
 	return rule
 }
+
+// qualityLabels 是**种子 label** 的声明（`probe.quality=degraded`，判据 = 连续答错 ≥ N）。
+//
+// 测试里显式构造而不是从代码取默认值：服务端**不种子**（spec §4.4），种子只存在于 0012
+// 的迁移回填与前端表单初值，Go 侧没有可回落的常量——那正是本规格要消灭的全局口径。
+func qualityLabels(threshold int64) domain.ProbeLabels {
+	return domain.ProbeLabels{
+		"probe.quality": {Value: "degraded", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: threshold}},
+	}
+}
+
+// seedQualityLabels 是 seedProbeRule 用的种子声明（表驱动测试里更短的写法）。
+func seedQualityLabels(threshold int64) domain.ProbeLabels { return qualityLabels(threshold) }
 
 // TestProbeTargetsFailedAccount 是 **A7** 的锚点：判死账号（`failed_at IS NOT NULL`）
 // 不出现在 DueAndMissing、也不计入计数；显式选中它时落在 unmatched。
@@ -966,8 +1203,7 @@ func TestProbeTargetsFailedAccount(t *testing.T) {
 	rule, cerr := repos.ProbeRules.CreateProbeRule(ctx, domain.ProbeRule{
 		Name: ruleName, Targets: domain.ProbeTargets{Accounts: []int64{alive.ID, dead.ID}},
 		Model: "m", Prompt: "p", ExpectRegex: "", Format: domain.FormatOpenAIChat,
-		Kind: domain.ProbeKindAnswer, DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
-		IntervalS: 60, Enabled: true,
+		Kind: domain.ProbeKindAnswer, IntervalS: 60, Enabled: true,
 	})
 	require.NoError(t, cerr)
 	matches, cerr := repos.ProbeRules.CountProbeTargetMatches(ctx, rule.Targets,
@@ -1074,7 +1310,7 @@ func TestProbeRuleListStatesSupplierScope(t *testing.T) {
 	supplierCtx := domain.WithAccountScope(ctx, domain.SupplierAccountScope(42))
 	supplierRule, err := repos.ProbeRules.CreateProbeRule(supplierCtx, domain.ProbeRule{
 		Name: "supplier-rule", Model: "m", Prompt: "p", IntervalS: 60, Enabled: true,
-		Kind: domain.ProbeKindAnswer, DegradedThreshold: domain.ProbeDefaultDegradedThreshold,
+		Kind: domain.ProbeKindAnswer,
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(42), supplierRule.OwnerUID, "供应商面建规则时 owner 由作用域决定")
@@ -1113,4 +1349,112 @@ func loadState(t *testing.T, repos *repository.Repository, ruleID, accountID int
 	}
 	t.Fatalf("state row (rule=%d, account=%d) not found", ruleID, accountID)
 	return domain.ProbeRuleState{}
+}
+
+// TestProbeStateLabelFilter 是 **A9** 的锚点：状态列表的 `label=key=value` 过滤在
+// **列表语义**上的四条性质（判据本身的等价性由 A7 的 `TestLabelsSQLMatchesDomain` 钉住，
+// 这里钉的是「它作为列表过滤器是否诚实」）：
+//
+//  1. `total` 与页行走**同一段 WHERE**（否则分页器与列表互相矛盾——这是列表接口最常见的
+//     静默错值：第 2 页出现第 1 页的行，或者 total 说的是「全部」而 items 是「命中」）；
+//  2. key 存在但 value 不匹配 ⇒ 0 行（不是「有这个 key 就算命中」）；
+//  3. 与既有过滤参数（account_id / 作用域）是 **AND** 关系（不是覆盖）；
+//  4. 供应商面只看到自己规则的行（owner 谓词与 label 谓词同时生效）。
+//
+// 判别力：把 label 谓词拼成 OR、或把 total 的 WHERE 去掉 label 条件 ⇒ 1/2/3 各自红；
+// 把 owner 谓词从过滤分支里漏掉（只在无过滤时加）⇒ 4 红。
+func TestProbeStateLabelFilter(t *testing.T) {
+	repos := newPGRepos(t)
+	tpl := seedPGTemplate(t, repos)
+	ctx := context.Background()
+	now := time.Now()
+
+	mine := seedPGAccount(t, repos, tpl.ID, "filter-mine")
+	other := seedPGAccount(t, repos, tpl.ID, "filter-other")
+	setAccountSupplier(t, other.ID, 42)
+
+	ruleA := seedProbeRuleWithLabels(t, repos, "filter-rule-a", domain.ProbeKindAnswer,
+		qualityLabels(3))
+	ruleB := seedProbeRuleWithLabels(t, repos, "filter-rule-b", domain.ProbeKindAnswer,
+		domain.ProbeLabels{"probe.quality": {Value: "suspect", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveAnswerFailures: 3}}})
+	ruleC := seedProbeRuleWithLabels(t, repos, "filter-rule-c", domain.ProbeKindAnswer,
+		domain.ProbeLabels{"probe.cost": {Value: "degraded", When: domain.ProbeLabelWhen{
+			domain.ProbeLabelFactMinConsecutiveFailures: 2}}})
+
+	save := func(rule domain.ProbeRule, accountID int64, failures, answers int) {
+		t.Helper()
+		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, domain.ProbeRuleState{
+			RuleID: rule.ID, AccountID: accountID,
+			IdentityRevision: 1, RuleRevision: rule.Revision,
+			ConsecutiveFailures: failures, ConsecutiveAnswerFailures: answers,
+			AssertionStatus: domain.ProbeConditionStatusFalse,
+			NextDueAt:       now.Add(time.Minute), ObservedAt: now, ProbedAt: &now,
+		}))
+	}
+	save(ruleA, mine.ID, 3, 3)  // 命中 probe.quality=degraded
+	save(ruleA, other.ID, 3, 3) // 命中同一 label（但在供应商 42 的账号上）
+	save(ruleB, mine.ID, 3, 3)  // 同一 key、不同 value ⇒ 不命中 degraded
+	save(ruleC, mine.ID, 2, 0)  // 同一 value、不同 key ⇒ 不命中 probe.quality
+
+	filter := &domain.ProbeLabelKeyValue{Key: "probe.quality", Value: "degraded"}
+	all, total, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
+		repository.ProbeRuleStateQuery{LabelFilter: filter, Limit: 100})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), total, "① total 必须是**命中数**（含 label 谓词），不是全表行数")
+	require.Len(t, all, 2)
+	got := map[[2]int64]bool{}
+	for _, row := range all {
+		got[[2]int64{row.RuleID, row.AccountID}] = true
+		require.Equal(t, map[string]string{"probe.quality": "degraded"}, row.Labels.Match(row),
+			"命中的每一行都必须真的在其声明上成立（过滤与投影同源）")
+	}
+	require.Equal(t, map[[2]int64]bool{
+		{ruleA.ID, mine.ID}:  true,
+		{ruleA.ID, other.ID}: true,
+	}, got, "② 只命中 key+value 都对上的两行（key 存在但 value 不同 / value 相同但 key 不同都不得命中）")
+
+	// ① 分页：limit 1 + offset 1 仍返回 total=2，且第二页是另一行（不重复、不丢失）。
+	page2, pageTotal, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
+		repository.ProbeRuleStateQuery{LabelFilter: filter, Limit: 1, Offset: 1})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), pageTotal, "分页不改变 total（否则前端分页器会算出错误的页数）")
+	require.Len(t, page2, 1)
+
+	// ③ 与 account_id 是 AND：只留 mine 那一行。
+	both, bothTotal, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
+		repository.ProbeRuleStateQuery{AccountID: mine.ID, LabelFilter: filter, Limit: 100})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), bothTotal, "label 谓词必须与 account_id 合取，不得覆盖它")
+	require.Len(t, both, 1)
+	require.Equal(t, mine.ID, both[0].AccountID)
+
+	// ④ 供应商作用域：owner 谓词拼在**规则**上（`r.owner_uid`），因此一条供应商自己的
+	// 规则在同一过滤器下只能看到它自己的格子。这里显式造一条 supplier 42 的规则。
+	supplierCtx := domain.WithAccountScope(ctx, domain.SupplierAccountScope(42))
+	supplierRule, err := repos.ProbeRules.CreateProbeRule(supplierCtx, domain.ProbeRule{
+		Name: "filter-rule-supplier", Model: "m", Prompt: "p", Format: domain.FormatOpenAIChat,
+		Kind: domain.ProbeKindAnswer, Labels: qualityLabels(3), IntervalS: 60, Enabled: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(42), supplierRule.OwnerUID, "前提：owner 由作用域决定")
+	save(supplierRule, other.ID, 3, 3)
+
+	scoped, scopedTotal, err := repos.ProbeRuleStates.ListProbeRuleStates(supplierCtx,
+		repository.ProbeRuleStateQuery{LabelFilter: filter, Limit: 100})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), scopedTotal, "owner 谓词必须与 label 谓词同时生效")
+	require.Len(t, scoped, 1)
+	require.Equal(t, supplierRule.ID, scoped[0].RuleID, "供应商只能看到自己规则的行")
+	require.Equal(t, other.ID, scoped[0].AccountID)
+
+	// ⑤ 没有任何行命中 ⇒ 0 行 + total 0（不是「过滤被忽略 ⇒ 返回全部」）。
+	none, noneTotal, err := repos.ProbeRuleStates.ListProbeRuleStates(ctx,
+		repository.ProbeRuleStateQuery{LabelFilter: &domain.ProbeLabelKeyValue{
+			Key: "probe.quality", Value: "nobody"}, Limit: 100})
+	require.NoError(t, err)
+	require.Zero(t, noneTotal)
+	require.Empty(t, none)
+	_ = ruleB
+	_ = ruleC
 }

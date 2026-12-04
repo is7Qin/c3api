@@ -49,8 +49,8 @@ func PostBaselineColumns() []PostBaselineColumn {
 		{Table: group.Table, Column: "service_tier_force"},
 		// price_entries.cache_write_1h_per_m：Anthropic 缓存写入 1h 价
 		// （spec 2026-12-01-cache-ttl-billing §R2.3）。物理列由
-		// 0012_price_cache_ttl ADD COLUMN 建立。**只此一项**——usage_logs 是
-		// 分区父表，它的 1h 两列走 0013 + bootstrap-only ALTER，不进本清单
+		// 0014_price_cache_ttl ADD COLUMN 建立。**只此一项**——usage_logs 是
+		// 分区父表，它的 1h 两列走 0015 + bootstrap-only ALTER，不进本清单
 		// （0003/err_logs 先例：列事实源是冻结的 usageLogColumnDefs）。
 		{Table: priceentry.Table, Column: "cache_write_1h_per_m"},
 	}

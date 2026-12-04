@@ -24,7 +24,7 @@
 - **缓存写 TTL 两列（spec `2026-12-01-cache-ttl-billing`）**：`usage_logs`
   `cache_creation_1h_tokens bigint NOT NULL DEFAULT 0`（1h 明细子集，历史行/无 1h
   车道 = 0）与 `price_cache_creation_1h_millis bigint NULL`（1h 审计价；NULL =
-  无 1h 用量或未发布 1h 价、成本已回退 5m；0 = 手工显式免费）。两列由 **0013 迁移**
+  无 1h 用量或未发布 1h 价、成本已回退 5m；0 = 手工显式免费）。两列由 **0015 迁移**
   + `repository/partition.go` 的 bootstrap-only 幂等 ALTER 提供——**不在**
   `usageLogColumnDefs` / `usageLogCopyColumns` 的 0001 冻结形状里（唯一写点是
   `repository.UsageRepo.InsertBatch` 经 ent `CreateBulk` 按字段名展开）。

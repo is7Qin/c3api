@@ -196,7 +196,6 @@ column|price_entries|attnum=17|name=source|type=character varying|notnull=true|i
 column|price_entries|attnum=18|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
 column|price_entries|attnum=19|name=updated_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
 column|price_entries|attnum=1|name=id|type=bigint|notnull=true|identity=d|generated=|collation=|default=
-column|price_entries|attnum=20|name=cache_write_1h_per_m|type=bigint|notnull=false|identity=|generated=|collation=|default=
 column|price_entries|attnum=2|name=model|type=character varying|notnull=true|identity=|generated=|collation=|default=
 column|price_entries|attnum=3|name=mode|type=character varying|notnull=true|identity=|generated=|collation=|default=
 column|price_entries|attnum=4|name=input_per_m|type=bigint|notnull=false|identity=|generated=|collation=|default=
@@ -247,7 +246,7 @@ column|probe_rules|attnum=13|name=targets|type=jsonb|notnull=true|identity=|gene
 column|probe_rules|attnum=14|name=format|type=character varying(32)|notnull=true|identity=|generated=|collation=|default='openai-chat'::character varying
 column|probe_rules|attnum=15|name=kind|type=character varying(16)|notnull=true|identity=|generated=|collation=|default='answer'::character varying
 column|probe_rules|attnum=16|name=latency_budget_ms|type=integer|notnull=true|identity=|generated=|collation=|default=0
-column|probe_rules|attnum=17|name=degraded_threshold|type=integer|notnull=true|identity=|generated=|collation=|default=3
+column|probe_rules|attnum=18|name=labels|type=jsonb|notnull=true|identity=|generated=|collation=|default='{}'::jsonb
 column|probe_rules|attnum=1|name=id|type=bigint|notnull=true|identity=d|generated=|collation=|default=
 column|probe_rules|attnum=2|name=owner_uid|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|probe_rules|attnum=3|name=name|type=character varying(64)|notnull=true|identity=|generated=|collation=|default=
@@ -470,8 +469,6 @@ column|usage_logs|attnum=33|name=supplier_user_id|type=bigint|notnull=false|iden
 column|usage_logs|attnum=34|name=supplier_earn_millis|type=bigint|notnull=true|identity=|generated=|collation=|default=0
 column|usage_logs|attnum=35|name=supplier_credited|type=boolean|notnull=true|identity=|generated=|collation=|default=false
 column|usage_logs|attnum=36|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
-column|usage_logs|attnum=37|name=cache_creation_1h_tokens|type=bigint|notnull=true|identity=|generated=|collation=|default=0
-column|usage_logs|attnum=38|name=price_cache_creation_1h_millis|type=bigint|notnull=false|identity=|generated=|collation=|default=
 column|usage_logs|attnum=3|name=client_ip|type=text|notnull=false|identity=|generated=|collation=|default=
 column|usage_logs|attnum=4|name=group_id|type=bigint|notnull=false|identity=|generated=|collation=|default=
 column|usage_logs|attnum=5|name=account_id|type=bigint|notnull=false|identity=|generated=|collation=|default=
@@ -554,10 +551,10 @@ constraint|probe_rule_state|name=probe_rule_state_failures_non_negative|type=c|v
 constraint|probe_rule_state|name=probe_rule_state_latency_non_negative|type=c|validated=true|def=CHECK (((latency_ms >= 0) AND (status_code >= 0)))
 constraint|probe_rule_state|name=probe_rule_state_pkey|type=p|validated=true|def=PRIMARY KEY (rule_id, account_id)
 constraint|probe_rule_state|name=probe_rule_state_rule_fk|type=f|validated=true|def=FOREIGN KEY (rule_id) REFERENCES probe_rules(id) ON DELETE CASCADE
-constraint|probe_rules|name=probe_rules_degraded_threshold_chk|type=c|validated=true|def=CHECK (((((kind)::text = 'answer'::text) AND ((degraded_threshold >= 1) AND (degraded_threshold <= 100))) OR (((kind)::text <> 'answer'::text) AND (degraded_threshold = 0))))
 constraint|probe_rules|name=probe_rules_format_chk|type=c|validated=true|def=CHECK (((format)::text = ANY ((ARRAY['openai-chat'::character varying, 'openai-responses'::character varying, 'openai-responses-ws'::character varying, 'anthropic'::character varying])::text[])))
 constraint|probe_rules|name=probe_rules_interval_s_min|type=c|validated=true|def=CHECK ((interval_s >= 60))
 constraint|probe_rules|name=probe_rules_kind_chk|type=c|validated=true|def=CHECK (((kind)::text = ANY ((ARRAY['answer'::character varying, 'reachability'::character varying, 'latency'::character varying])::text[])))
+constraint|probe_rules|name=probe_rules_labels_shape_chk|type=c|validated=true|def=CHECK ((jsonb_typeof(labels) = 'object'::text))
 constraint|probe_rules|name=probe_rules_latency_budget_chk|type=c|validated=true|def=CHECK ((((kind)::text = 'latency'::text) = (latency_budget_ms > 0)))
 constraint|probe_rules|name=probe_rules_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|probe_rules|name=probe_rules_targets_shape_chk|type=c|validated=true|def=CHECK (((jsonb_typeof(targets) = 'object'::text) AND

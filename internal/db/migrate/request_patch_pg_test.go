@@ -12,7 +12,7 @@ package migrate
 //
 // adopt 是运维在账本丢失时唯一的出路，所以「收养出来的旧库仍能继续升级」必须是真 PG
 // 证据，而不是注释：0004 是 expand，旧二进制不读新列；收养的库在 up 之前 head<4，
-// RequiredVersion（当前 13）的启动门必须先把它判成 readonly（fail-fast），而不是等
+// RequiredVersion（当前 15）的启动门必须先把它判成 readonly（fail-fast），而不是等
 // 第一次读 template_ext 时 42703。
 
 import (
@@ -62,16 +62,18 @@ func TestAdoptSnapshotThenUpAddsRequestPatch(t *testing.T) {
 			require.Equal(t, ModeReadonly, Decide(verdict).Mode,
 				"head %d < RequiredVersion %d 必须 readonly（不是运行期 42703）", tc.upTo, RequiredVersion)
 
-			// 升到 head（13）：0004..0013 全部落地（0001 收养还顺带补 0002/0003）。
+			// 升到 head（15）：0004..0015 全部落地（0001 收养还顺带补 0002/0003）。
 			// 其中 0006 是 main 的 tier-force、0007 是 probe_rules、0008 是 probe 面的
 			// 观测事实列与 account_conditions、0009 是分组价格覆盖的两张 raw SQL 表、
-			// 0010 是 probe_rules.degraded_threshold、0011 是本树第一条 contract
-			// （⇒ 必须显式 AllowContract）、0012 是 price_entries 的 1h 价列、
-			// 0013 是 usage_logs 的两列 1h 缓存写事实（contract 之后的连续 expand）。
+			// 0010 是 probe_rules.degraded_threshold、0011 是本树第一条 contract、
+			// 0012 是 probe_rules.labels、0013 是第二条 contract（删阈值列）、
+			// 0014 是 price_entries 的 1h 价列、0015 是 usage_logs 的两列 1h 缓存写
+			// 事实（0013 contract 之后的连续 expand）（两条 contract ⇒ 必须显式
+			// AllowContract）。
 			res, err := Up(ctx, db, UpOptions{AllowContract: true})
 			require.NoError(t, err)
-			require.Equal(t, int64(13), res.To)
-			require.Equal(t, versionRange(1, 13), appliedVersions(t, db))
+			require.Equal(t, int64(15), res.To)
+			require.Equal(t, versionRange(1, 15), appliedVersions(t, db))
 
 			verdict, err = Verify(ctx, db)
 			require.NoError(t, err)

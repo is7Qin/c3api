@@ -126,6 +126,9 @@ export class ApiClient {
   }
   // —— 模板 ——
   listTemplates = (p?: TemplateListParams) => this.request<components['schemas']['TemplateListResponse']>('/templates', { params: toQuery(p) })
+  // 单查（探测规则选择器的「名字回显」用）：已选 id 不在搜索结果里时补一次名字。
+  // 404 只意味着「名字拿不到」——调用方回退 `#id`，不得据此断言「已删除」。
+  getTemplate = (id: number) => this.request<components['schemas']['Template']>(`/templates/${id}`)
   createTemplate = (b: components['schemas']['TemplateCreate']) => this.request<components['schemas']['Template']>('/templates', { method: 'POST', body: JSON.stringify(b) })
   updateTemplate = (id: number, b: components['schemas']['TemplateCreate']) => this.request<components['schemas']['Template']>(`/templates/${id}`, { method: 'PUT', body: JSON.stringify(b) })
   deleteTemplate = (id: number) => this.request<components['schemas']['DeletedResponse']>(`/templates/${id}`, { method: 'DELETE' })
@@ -141,6 +144,8 @@ export class ApiClient {
     )
   // —— 账号 ——
   listAccounts = (p?: AccountListParams) => this.request<components['schemas']['AccountListResponse']>('/accounts', { params: toQuery(p) })
+  // 单查（同上：选择器名字回显；404 只是名字未知，不是删除证据）。
+  getAccount = (id: number) => this.request<components['schemas']['Account']>(`/accounts/${id}`)
   createAccount = (b: components['schemas']['AccountCreate']) => this.request<components['schemas']['Account']>('/accounts', { method: 'POST', body: JSON.stringify(b) })
   // 部分更新（三态：缺席 = 不变；可空标量 null = 清空、'' = 400；集合 null = 不变、[] = 清空；
   // 不可空标量 null = 400）。ifMatch 缺席 = 不做前置条件检查；陈旧 → 412。
@@ -184,6 +189,8 @@ export class ApiClient {
     })
   // —— 分组 ——
   listGroups = (p?: GroupListParams) => this.request<components['schemas']['GroupListResponse']>('/groups', { params: toQuery(p) })
+  // 单查（同上：选择器名字回显；404 只是名字未知，不是删除证据）。
+  getGroup = (id: number) => this.request<components['schemas']['Group']>(`/groups/${id}`)
   createGroup = (b: components['schemas']['GroupCreate']) => this.request<components['schemas']['Group']>('/groups', { method: 'POST', body: JSON.stringify(b) })
   updateGroup = (id: number, b: components['schemas']['GroupCreate']) => this.request<components['schemas']['Group']>(`/groups/${id}`, { method: 'PUT', body: JSON.stringify(b) })
   deleteGroup = (id: number) => this.request<components['schemas']['DeletedResponse']>(`/groups/${id}`, { method: 'DELETE' })
@@ -242,10 +249,10 @@ export class ApiClient {
     this.request<components['schemas']['ProbeRule']>(`/probe-rules/${id}`, { method: 'PATCH', body: JSON.stringify(b) })
   // 204 无 body：request 已按状态码返回 undefined。
   deleteProbeRule = (id: number) => this.request<void>(`/probe-rules/${id}`, { method: 'DELETE' })
-  // 状态格的筛选参数只有三个（`:rule_id`/`account_id`/`degraded`）：0011 之后
-  // `outcome` 参数随列一起从契约删除，传它不会过滤任何东西（服务端已忽略）。
-  // `degraded` 保留，但它是**服务端派生**值（按该行所属规则的阈值算），前端不复制谓词。
-  listProbeRuleStates = (p: { rule_id?: number; account_id?: number; degraded?: boolean; limit?: number; offset?: number }) =>
+  // 状态格的筛选参数只有三个（`rule_id`/`account_id`/`label`）：0011 之后 `outcome`
+  // 随列一起从契约删除；0013 之后 `degraded` 布尔参数也被 `label=key=value` 取代
+  // （label 是**规则声明的数据**，服务端按该行事实求值，前端不复制谓词）。
+  listProbeRuleStates = (p: { rule_id?: number; account_id?: number; label?: string; limit?: number; offset?: number }) =>
     this.request<components['schemas']['ProbeRuleStateListResponse']>('/probe-rules/states', { params: toQuery(p) })
   // 规则测试：不落库、不推进状态机。skipped=true 表示本轮没探（忙），不是 fail。
   runProbeRuleOnce = (id: number, b?: components['schemas']['ProbeRuleRunRequest']) =>

@@ -3,7 +3,7 @@
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
 import { useMemo, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, Pencil, Play, Trash2, Activity } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
@@ -12,6 +12,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList } from '@/components/ui/combobox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -21,38 +22,53 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import { formatDateTime } from '@/components/fmt'
+import { useDebounced } from '@/lib/use-debounced'
 import { cn } from '@/lib/utils'
 import type { components } from '@/lib/api/schema'
 import {
   CONDITION_STATUS_LABEL_KEY,
-  DEFAULT_DEGRADED_THRESHOLD,
-  MAX_DEGRADED_THRESHOLD,
-  MIN_DEGRADED_THRESHOLD,
+  PROBE_LABEL_FACT_HINT_KEY,
+  PROBE_LABEL_FACT_LABEL_KEY,
+  PROBE_LABEL_FACTS,
   PROBE_RULE_FORMATS,
   PROBE_RULE_KINDS,
   RELATIVE_AGE_LABEL_KEY,
   TARGET_DIMENSIONS,
   TARGET_DIMENSION_LABEL_KEY,
+  addLabelRow,
   cellTone,
   cellToneClass,
   conditionStatusClass,
-  countDegraded,
-  degradedThresholdInvalid,
-  degradedThresholdRequired,
   expectRegexAllowed,
   groupStatesByAccount,
+  labelEntries,
+  labelFactInert,
+  labelRowsInvalid,
+  labelsToBody,
+  labelsToRows,
   latencyBudgetRequired,
   matchedRefs,
+  mergeTargetId,
   normalizeTargets,
   relativeAge,
+  removeLabelRow,
+  removeTargetId,
+  ruleLabelEntries,
+  seedLabelRows,
+  targetDisplayName,
+  targetPickerItems,
   targetsAreEmpty,
   targetsToBody,
   truncationShare,
   unmatchedRefs,
   unmatchedTotal,
+  updateLabelRow,
   type ProbeConditionStatus,
+  type ProbeLabelFact,
+  type ProbeLabelRow,
   type ProbeRuleFormat,
   type ProbeRuleKind,
+  type TargetCandidate,
   type TargetDimension,
 } from '@/lib/probe-rule-grid'
 
@@ -60,9 +76,6 @@ type ProbeRule = components['schemas']['ProbeRule']
 type ProbeRuleInput = components['schemas']['ProbeRuleInput']
 type ProbeRuleState = components['schemas']['ProbeRuleState']
 type ProbeRuleRunResult = components['schemas']['ProbeRuleRunResult']
-type Group = components['schemas']['Group']
-type Template = components['schemas']['Template']
-type Account = components['schemas']['Account']
 
 // 格子的 i18n key 用**字面量联合**而不是拼接字符串：`t()` 的 key 参数是生成的
 // 字面量类型，模板拼接会退化成 string 并被类型系统拒绝（这也顺带保证四档都有词）。
@@ -81,7 +94,7 @@ const KIND_LABEL_KEY = {
 } as const satisfies Record<ProbeRuleKind, string>
 
 // 探测规则页（spec-probe-rules §6 / spec probe-conditions §4.2 §5.1 /
-// spec probe-facts-only §4.3）：
+// spec probe-facts-only §4.3 / spec probe-labels-picker §4.5）：
 // 规则列表 + 状态格矩阵。
 //
 // 这一页是**观测面**：格子只显示观测事实与结论，不提供「摘账号」「改路由」这类动作——
@@ -89,11 +102,12 @@ const KIND_LABEL_KEY = {
 // 它不落库、不推进状态机。
 //
 // 三条口径全部在 lib/probe-rule-grid.ts（纯函数 + 测试）：格子的颜色（只看事实
-// assertion_status/preview_truncated 与后端派生的 degraded，不自己比较阈值）、
-// 选择器三维的写面形状（空维度省略键、去重升序）、以及 kind 对
-// degraded_threshold / latency_budget_ms / expect_regex 的三态联动。
+// assertion_status/preview_truncated，不自己比较阈值）、选择器三维的写面形状（空维度
+// 省略键、去重升序）、以及 kind 对 labels / latency_budget_ms / expect_regex 的联动。
 // 组件里只做布局——那是唯一无法被 node --test 钉住的部分，源码形状由
 // probe-rule-grid.test.ts / probe-rule-targets.test.ts 兜住。
+//
+// label 是**旁注**：命中与未命中渲染成同一个 `key=value` chip，差别只在边框是否高亮。
 
 interface RuleForm {
   name: string
@@ -105,9 +119,10 @@ interface RuleForm {
   format: ProbeRuleFormat
   kind: ProbeRuleKind
   latencyBudgetMs: string
-  // 降智阈值（`kind=answer` 才启用）：表单里存字符串，判据在 lib 的纯函数里，
-  // 组件不自己比较计数——阈值本身只在服务端参与判定。
-  degradedThreshold: string
+  // 规则声明的 label（spec probe-labels-picker §4.2/§4.5）：编辑器的行模型在 lib 里
+  // （一行 = 一个 key 的一条事实）。序列化/回填/校验全走 lib 的纯函数——组件不拼
+  // wire 形状，也不判断哪条 label 成立。
+  labels: ProbeLabelRow[]
   // 三维目标选择（spec probe-conditions §5.1）：维度内 OR、维度间 AND、三维皆空 =
   // 该 owner 名下全部账号。用 number[] 而不是逗号串：去重/升序/省略空维度都在
   // lib 的纯函数里，组件不做字符串拼装。
@@ -134,9 +149,9 @@ function emptyForm(): RuleForm {
     format: DEFAULT_FORMAT,
     kind: DEFAULT_KIND,
     latencyBudgetMs: '',
-    // 契约缺省（= 3，`domain.ProbeDefaultDegradedThreshold`）：新建 answer 规则时
-    // 预填缺省值，用户不必知道后端还有一个 default。
-    degradedThreshold: String(DEFAULT_DEGRADED_THRESHOLD),
+    // 新建 answer 规则时预填一条**示例标签**（键/值 + 连续答错 3 次判据都填好）：
+    // 服务端不种子（spec §4.4），用户不必先想 key/value 该怎么写。其它 kind 初值 `{}`。
+    labels: seedLabelRows(DEFAULT_KIND),
     targetGroups: [],
     targetTemplates: [],
     targetAccounts: [],
@@ -156,8 +171,9 @@ function formFromRule(rule: ProbeRule): RuleForm {
     kind: rule.kind ?? DEFAULT_KIND,
     // 只有 latency 形态允许非零预算；读面回显的 0 表达成空串（= 未填写）。
     latencyBudgetMs: rule.latency_budget_ms > 0 ? String(rule.latency_budget_ms) : '',
-    // 同理：只有 answer 形态有阈值；非 answer 行的 0 回显成空串（= 不适用）。
-    degradedThreshold: rule.degraded_threshold > 0 ? String(rule.degraded_threshold) : '',
+    // 读面回填：`when` 的每条事实各占一行。`labels_corrupt` 的行服务端已返回 `{}`，
+    // 回填成空编辑器即可（展示面另有黄字提示 + 禁用「测试」）。
+    labels: labelsToRows(rule.labels),
     targetGroups: targets.groups,
     targetTemplates: targets.templates,
     targetAccounts: targets.accounts,
@@ -177,21 +193,20 @@ function withSelected(form: RuleForm, dim: TargetDimension, ids: number[]): Rule
 }
 
 // toBody 是**唯一**的写面装配点（源码 tripwire probe-rule-targets.test.ts 钉住它的
-// 三个键）：targets 走 targetsToBody（空维度省略键，不写 null——`{"groups":null}`
+// 三个 targets 键）：targets 走 targetsToBody（空维度省略键，不写 null——`{"groups":null}`
 // 会被 DB 的 shape CHECK 判 false，落库是 500 不是 400）。
 //
 // kind 决定另外三个字段，判据与后端写面校验同源：
 //   - expect_regex：只有 answer 形态有意义；其余形态后端 400 ⇒ 直接发空串；
 //   - latency_budget_ms：latency 形态必填 ≥1，其余形态恒 0（DB CHECK 是双向等价）；
-//   - degraded_threshold：answer 形态 1..100，其余形态恒 0（0010 的双向 CHECK）。
-//     阈值是**规则级**输入：同一账号在两条 answer 规则下可以有两个降智结论，
-//     所以它必须随规则发出，而不是靠前端某个全局常量。
+//   - labels：规则声明的 label 数据（`key → {value, when}`）。**没有**规则级阈值列
+//     了——早期的那一列已随 0013 物理删除，它的语义就是一条 label 的
+//     `when.min_consecutive_answer_failures`。序列化只做形状投影（同一个 key 的多行
+//     合并成一条 spec），缺省 = `{}`（合法状态，服务端不种子）。
 function toBody(form: RuleForm): ProbeRuleInput {
   const interval = Number.parseInt(form.intervalS, 10)
   const budget = Number.parseInt(form.latencyBudgetMs, 10)
   const budgetRequired = latencyBudgetRequired(form.kind)
-  const threshold = Number.parseInt(form.degradedThreshold, 10)
-  const thresholdRequired = degradedThresholdRequired(form.kind)
   return {
     name: form.name.trim(),
     model: form.model.trim(),
@@ -202,7 +217,7 @@ function toBody(form: RuleForm): ProbeRuleInput {
     format: form.format,
     kind: form.kind,
     latency_budget_ms: budgetRequired && Number.isFinite(budget) ? budget : 0,
-    degraded_threshold: thresholdRequired && Number.isFinite(threshold) ? threshold : 0,
+    labels: labelsToBody(form.labels),
     targets: targetsToBody({
       groups: form.targetGroups,
       templates: form.targetTemplates,
@@ -211,61 +226,176 @@ function toBody(form: RuleForm): ProbeRuleInput {
   }
 }
 
-// 三维目标多选（替换语义）：选项来自列表查询，**已选但不在列表里**的 id 单独成
-// chip 保留——回填必须无损（规则可以引用超出列表范围/已软删的 id，后端把它报成
-// unmatched，而不是让「编辑并保存」把它们静默丢掉）。
-function TargetPicker({ label, hint, options, value, onChange, loading, emptyText }: {
+// —— 选择器的数据源：**搜索即添加**（spec §4.5 第二段）——
+//
+// 候选走服务端 `name=` 模糊搜索（`limit: 20`，去掉了上一版的全量 100/100/200）；
+// 名字回显走「候选 + 单查」写同一个 `id → name` 缓存，命中不了就回退 `#id`。
+// 三个维度用同一对函数（切维度即切路径），避免三份平行实现。
+const TARGET_SEARCH_LIMIT = 20
+// 编辑态单查的上限（评审 M6）：三维 × 50 = 150 个并发单查在开窗瞬间打出去不可接受，
+// 超出的部分直接显示 `#id`——名字是**装饰**，缺它不影响保存与探测。
+const TARGET_LOOKUP_LIMIT = 20
+
+function asCandidates(rows: { ID?: number; Name?: string }[]): TargetCandidate[] {
+  return rows.flatMap((row) => {
+    const id = row.ID
+    if (id == null || id <= 0) return []
+    return [{ id, name: row.Name ?? '' }]
+  })
+}
+
+async function searchTargets(dim: TargetDimension, term: string): Promise<TargetCandidate[]> {
+  const params = { name: term || undefined, limit: TARGET_SEARCH_LIMIT }
+  if (dim === 'groups') return asCandidates((await api.listGroups(params)).rows)
+  if (dim === 'templates') return asCandidates((await api.listTemplates(params)).rows)
+  return asCandidates((await api.listAccounts(params)).rows)
+}
+
+async function fetchTargetName(dim: TargetDimension, id: number): Promise<TargetCandidate | null> {
+  const row = dim === 'groups' ? await api.getGroup(id) : dim === 'templates' ? await api.getTemplate(id) : await api.getAccount(id)
+  const [candidate] = asCandidates([row])
+  return candidate ?? null
+}
+
+// 每维一个搜索框 + 候选列表 + 已选 chips（点按移除）。
+//
+// 三条实现约束（写进注释是因为它们都不是「显然」的）：
+//   ① 复用**单选** `ui/combobox.tsx`：受控 API 是 `value`/`onValueChange`（不是
+//      `selectedValue`），`value` 恒为 null——本组件把「选中」当作**命令**（append），
+//      不是状态；base-ui 在单选模式下选中后会自动关闭并清空输入框，正好是
+//      「加一条、继续搜下一条」。
+//   ② 输入文本的唯一事实源是 base-ui 的 `onInputValueChange`（内部 state 会自己清空/
+//      同步，我们只镜像它并 300ms 防抖出查询词）——自己拿 `value` 控制输入框会被内部
+//      props 覆盖。
+//   ③ 候选用 `autoHighlight`：回车选中的是**高亮项**，而合成项（「直接使用 id」）恒在
+//      首位 ⇒「输入裸 id + 回车」即可添加，不需要先按方向键。
+function TargetPicker({
+  dimension,
+  label,
+  hint,
+  value,
+  onChange,
+  dialogOpen,
+  names,
+}: {
+  dimension: TargetDimension
   label: string
   hint: string
-  options: { id: number; name: string }[]
   value: number[]
   onChange: (ids: number[]) => void
-  loading: boolean
-  emptyText: string
+  dialogOpen: boolean
+  /** 页面级 `id → name` 缓存（每维一张：不同维度的 id 空间互相独立）。 */
+  names: Map<number, string>
 }) {
   const { t } = useTranslation()
-  const toggle = (id: number) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id])
-  const known = new Set(options.map((o) => o.id))
-  const stale = value.filter((id) => !known.has(id))
+  const [term, setTerm] = useState('')
+  const [open, setOpen] = useState(false)
+  const debounced = useDebounced(term, 300)
+  const searchTerm = debounced.trim()
+  // 空搜索词**不发请求**（`toQuery` 已过滤空串，这里连请求都不发）：选择器是
+  // 「搜索即添加」，没有全量列表可翻。
+  const canSearch = dialogOpen && searchTerm !== ''
+
+  const candidatesQ = useQuery({
+    queryKey: ['probe-target-search', dimension, { term: searchTerm }],
+    queryFn: () => searchTargets(dimension, searchTerm),
+    enabled: canSearch,
+    placeholderData: keepPreviousData,
+    staleTime: 60_000,
+  })
+  const candidates = candidatesQ.data ?? []
+
+  // 已选且未命中缓存的 id：单查补名字。每维上限 TARGET_LOOKUP_LIMIT，`enabled` 绑
+  // 对话框开合，`staleTime` ≥ 60s（重复开窗不重打）。
+  const uncachedIDs = value.filter((id) => !names.has(id)).slice(0, TARGET_LOOKUP_LIMIT)
+  const lookups = useQueries({
+    queries: uncachedIDs.map((id) => ({
+      queryKey: ['probe-target-name', dimension, id],
+      queryFn: () => fetchTargetName(dimension, id),
+      enabled: dialogOpen,
+      staleTime: 60_000,
+    })),
+  })
+
+  // 缓存写入放在渲染期（与 supplier-picker/logs 同款）：候选与单查结果都写同一张表，
+  // 下一帧 chip 就能显示名字。**404/失败不写**——名字拿不到就显示 `#id`，绝不据此
+  // 断言「已删除」（target_summary 不区分不存在/他人/已软删）。
+  for (const c of candidates) names.set(c.id, c.name)
+  for (const q of lookups) {
+    if (q.data) names.set(q.data.id, q.data.name)
+  }
+
+  const items = targetPickerItems(term, candidates, value)
+  const add = (raw: string) => {
+    const id = Number.parseInt(raw, 10)
+    if (!Number.isFinite(id) || id <= 0) return
+    onChange(mergeTargetId(value, id))
+  }
+
   return (
     <div className="space-y-1">
-      <Label>{label}</Label>
-      {loading ? (
-        <Skeleton className="h-16 w-full" />
-      ) : options.length === 0 ? (
-        <p className="text-xs text-muted-foreground">{emptyText}</p>
-      ) : (
-        <ScrollArea className="max-h-32 rounded-lg border p-2">
-          <div className="space-y-1">
-            {options.map((o) => (
-              <label
-                key={o.id}
-                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-1 hover:bg-muted"
+      <Label htmlFor={`probe-target-${dimension}`}>{label}</Label>
+      {value.length > 0 && (
+        <div className="flex flex-wrap gap-1">
+          {value.map((id) => {
+            const name = names.get(id)
+            return (
+              <Badge
+                key={id}
+                variant="outline"
+                className="cursor-pointer font-mono"
+                // 名字未知时给**中性**提示：不写「已删除/不存在」。
+                title={name ? t('probeRules.targets.removeSelected') : t('probeRules.targets.nameUnknown')}
+                onClick={() => onChange(removeTargetId(value, id))}
               >
-                <Checkbox checked={value.includes(o.id)} onCheckedChange={() => toggle(o.id)} />
-                <span className="flex-1 truncate text-sm">{o.name}</span>
-                <span className="text-xs text-muted-foreground">#{o.id}</span>
-              </label>
-            ))}
-          </div>
-        </ScrollArea>
-      )}
-      {stale.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-          <span>{t('probeRules.targets.staleSelected')}</span>
-          {stale.map((id) => (
-            <Badge
-              key={id}
-              variant="outline"
-              className="cursor-pointer font-mono"
-              title={t('probeRules.targets.removeStale')}
-              onClick={() => toggle(id)}
-            >
-              #{id}
-            </Badge>
-          ))}
+                {targetDisplayName(name, id)}
+              </Badge>
+            )
+          })}
         </div>
       )}
+      <Combobox
+        items={items.map((item) => item.value)}
+        filter={() => true}
+        autoHighlight
+        // 受控 API 是 value/onValueChange（selectedValue 已被 base-ui Omit）。恒 null：
+        // 选中是命令，不是持久状态——否则第二次点同一项不会触发回调。
+        value={null}
+        onValueChange={(next) => {
+          if (next != null) add(String(next))
+        }}
+        onInputValueChange={(next) => setTerm(next)}
+        itemToStringLabel={(v) => targetDisplayName(names.get(Number(v)), Number(v))}
+        open={open}
+        onOpenChange={setOpen}
+      >
+        <ComboboxInput
+          id={`probe-target-${dimension}`}
+          placeholder={t('probeRules.targets.searchPlaceholder')}
+          autoComplete="none"
+        />
+        <ComboboxContent>
+          {items.length === 0 && (
+            <ComboboxEmpty>
+              {searchTerm === '' ? t('probeRules.targets.searchEmpty') : t('probeRules.targets.noMatch')}
+            </ComboboxEmpty>
+          )}
+          <ComboboxList>
+            {items.map((item) => (
+              <ComboboxItem key={item.value} value={item.value}>
+                <span className="min-w-0 truncate">
+                  {item.synthetic
+                    ? t('probeRules.targets.useId', { id: item.value })
+                    : targetDisplayName(item.name, Number(item.value))}
+                </span>
+                {!item.synthetic && (
+                  <span className="ml-auto font-mono text-xs text-muted-foreground">#{item.value}</span>
+                )}
+              </ComboboxItem>
+            ))}
+          </ComboboxList>
+        </ComboboxContent>
+      </Combobox>
       <p className="text-xs text-muted-foreground">{hint}</p>
     </div>
   )
@@ -293,61 +423,28 @@ export default function ProbeRules() {
     queryFn: () => api.listProbeRuleStates({ limit: 500 }),
     refetchInterval: 15_000,
   })
-  // 三维目标下拉的数据源。分组与账号页**同一个 query key**（共享缓存、不新增请求）；
-  // 模板/账号各自一条列表查询（limit 取后端 ClampLimit 上限 200，超出范围的选择由
-  // TargetPicker 的 stale chip 兜住，不会静默丢 id）。
-  const groupsQ = useQuery({ queryKey: ['groups'], queryFn: () => api.listGroups({ limit: 100 }) })
-  // 模板/账号列表**只在对话框打开时**拉：这是观测面，进来只为看格子，不该顺手拖
-  // 200 行账号。`enabled: dialogOpen` 不改变缓存语义（关闭不丢已拉到的结果）。
-  const templatesQ = useQuery({
-    queryKey: ['templates'],
-    queryFn: () => api.listTemplates({ limit: 100 }),
-    enabled: dialogOpen,
-  })
-  const accountsQ = useQuery({
-    queryKey: ['accounts', 'probe-targets'],
-    queryFn: () => api.listAccounts({ limit: 200 }),
-    enabled: dialogOpen,
-  })
   const rules = rulesQuery.data?.items ?? []
   const states = statesQuery.data?.items ?? []
-  const groups: Group[] = groupsQ.data?.rows ?? []
-  const templates: Template[] = templatesQ.data?.rows ?? []
-  const accounts: Account[] = accountsQ.data?.rows ?? []
   const gridRows = useMemo(() => groupStatesByAccount(states), [states])
-  const degradedCount = countDegraded(states)
   // 截断占比是**规则健康度**指标（不是账号健康度）：持续偏高说明 prompt 让模型
   // 输出过长，应改 prompt 而不是怀疑账号（spec §6）。
   const truncatedShare = truncationShare(states)
 
-  // 三个列表的 id 在契约里都是可选（生成物的 `ID?: number`），统一过滤掉缺失/非正的项：
-  // 0 不是合法 id，允许它进选择器就等于让保存必然 400。
-  const asOptions = (rows: { ID?: number; Name?: string }[]): { id: number; name: string }[] =>
-    rows.flatMap((row) => {
-      const id = row.ID
-      if (id == null || id <= 0) return []
-      return [{ id, name: row.Name ?? `#${id}` }]
-    })
-  const targetOptions: Record<TargetDimension, { id: number; name: string }[]> = {
-    groups: asOptions(groups),
-    templates: asOptions(templates),
-    accounts: asOptions(accounts),
-  }
-  const targetLoading: Record<TargetDimension, boolean> = {
-    groups: groupsQ.isPending,
-    templates: templatesQ.isPending,
-    accounts: accountsQ.isPending,
-  }
-  const targetEmptyText: Record<TargetDimension, string> = {
-    groups: t('probeRules.targets.noOptions'),
-    templates: t('probeRules.targets.noOptions'),
-    accounts: t('probeRules.targets.noOptions'),
-  }
+  // 选择器的 `id → name` 缓存（每维一张：不同维度的 id 空间互相独立）。放在页面级而
+  // 不是 TargetPicker 内部：对话框关闭时子组件会被卸载，名字缓存若跟着走，每次开窗
+  // 都会先闪一遍 `#id`。候选与单查结果都写这里（见 TargetPicker）。
+  // 用 useState 的惰性初值持有（而不是 useRef）：ref 的 `.current` 不该在渲染期读
+  // （oxlint `react(refs)`），而这张表必须在渲染期读——它是「已选 id 的名字」的唯一来源。
+  const [nameCache] = useState<Record<TargetDimension, Map<number, string>>>(() => ({
+    groups: new Map(),
+    templates: new Map(),
+    accounts: new Map(),
+  }))
 
   // 表单派生判据（全部来自 lib 的纯函数/契约常量，组件不自己算阈值）：
   //   targetsEmpty   三维皆空 = 全部账号（必须显式告诉用户）；
   //   budgetInvalid  latency 形态的预算必须 ≥1（其余形态字段被禁用并发 0）；
-  //   thresholdInvalid answer 形态的降智阈值必须是 1..100 的整数（其余形态禁用并发 0）；
+  //   labelsInvalid  labels 编辑器的第一条不合法行（i18n key；null = 合法）；
   //   formValid      后端还会拒 prompt 为空 / 间隔 <60，这里先拦掉明显不可提交的。
   const targetsEmpty = targetsAreEmpty({
     groups: form.targetGroups,
@@ -356,14 +453,14 @@ export default function ProbeRules() {
   })
   const budgetInvalid =
     latencyBudgetRequired(form.kind) && !(Number.parseInt(form.latencyBudgetMs, 10) >= 1)
-  const thresholdInvalid = degradedThresholdInvalid(form.kind, form.degradedThreshold)
+  const labelsInvalid = labelRowsInvalid(form.labels)
   const intervalS = Number.parseInt(form.intervalS, 10)
   const formValid =
     form.name.trim() !== '' &&
     form.model.trim() !== '' &&
     form.prompt.trim() !== '' &&
     !budgetInvalid &&
-    !thresholdInvalid &&
+    labelsInvalid === null &&
     Number.isFinite(intervalS) &&
     intervalS >= 60
 
@@ -496,6 +593,39 @@ export default function ProbeRules() {
     )
   }
 
+  // 规则声明的 label（**数据**，不是前端认识的词表）：原样 `key=value` 渲染，开集——
+  // 服务端将来新增的 label 不得在 UI 上静默消失。声明态用默认边框（这些是规则**写的**
+  // 配置，不是「命中」），命中态才高亮（见状态格）。
+  //
+  // `labels_corrupt` 与 `targets_corrupt` 是**两个独立位**（成因与处置都不同），所以
+  // 各判各的：库内 labels 无法解析时服务端返回 `{}` + 该位，行为面 400 ⇒ 这里显示
+  // 黄字提示，并且「立即测试」按钮被禁用（见下面 actions 列）。
+  const renderLabels = (rule: ProbeRule) => {
+    if (rule.labels_corrupt) {
+      return (
+        <span className="text-xs text-amber-600 dark:text-amber-400" title={t('probeRules.labels.corruptHint')}>
+          {t('probeRules.labels.corrupt')}
+        </span>
+      )
+    }
+    const entries = ruleLabelEntries(rule.labels)
+    if (entries.length === 0) return null
+    return (
+      <div className="flex flex-wrap gap-1 pt-1">
+        {entries.map((entry) => (
+          <Badge
+            key={entry.key}
+            variant="outline"
+            className="font-mono text-[10px]"
+            title={t('probeRules.labels.ruleLabelHint')}
+          >
+            {entry.key}={entry.value}
+          </Badge>
+        ))}
+      </div>
+    )
+  }
+
   // 观测事实（`probed_at` 可空：遗留行 / 从未真探过）。mutation 里的 `null` 与
   // 「解析不出来」都映射到「尚未探测」——那是这两个位在展示面上唯一有意义的读法。
   //
@@ -533,13 +663,18 @@ export default function ProbeRules() {
     )
   }
 
-  // 测试回执的判定旁注：**只读事实** + 服务端派生的 `degraded`（`ProbeRuleVerdict`
+  // 测试回执的判定旁注：**只读事实** + 服务端派生的 `labels`（`ProbeRuleVerdict`
   // 里已经没有 outcome/reason）。这里不做任何结论推导——尤其不比较
-  // consecutive_answer_failures（阈值随规则配置，复制它就是第二真值源）。
+  // consecutive_answer_failures（阈值随规则声明，复制它就是第二真值源）。
+  //
+  // 例外：verdict 区保持**纯文本** `key=value`（D1 显式裁决）。这是紧凑的事实行，
+  // 一列 label 一个 chip 会把「测试结果」挤成两行；这行也不承担命中/未命中的区分
+  // ——`labels` 非空即命中，空列表另有 `emptyLabels` 文案。
   const renderVerdictFacts = (result: ProbeRuleRunResult) => {
     const v = result.verdict
     const status = (s: ProbeConditionStatus | undefined) => t(CONDITION_STATUS_LABEL_KEY[s ?? 'unknown'])
     const yesNo = (b: boolean | undefined) => (b ? t('probeRules.verdict.yes') : t('probeRules.verdict.no'))
+    const verdictLabels = labelEntries(v?.labels)
     return (
       <div className="space-y-1 text-xs">
         <div>
@@ -550,8 +685,16 @@ export default function ProbeRules() {
           <span className="font-mono">{status(v?.assertion_status)}</span>
         </div>
         <div>
-          {t('probeRules.verdict.degraded')}: <span className="font-mono">{yesNo(v?.degraded)}</span>
-          {' · '}
+          {/* 派生 label 是**开集**（词表由规则声明决定）：空 = 本次观测没有命中任何
+              声明，是正常结果而不是缺失。 */}
+          {t('probeRules.verdict.labels')}:{' '}
+          <span className="font-mono">
+            {verdictLabels.length === 0
+              ? t('probeRules.verdict.emptyLabels')
+              : verdictLabels.map((entry) => `${entry.key}=${entry.value}`).join(', ')}
+          </span>
+        </div>
+        <div>
           {t('probeRules.verdict.previewTruncated')}:{' '}
           <span className="font-mono">{yesNo(v?.preview_truncated)}</span>
         </div>
@@ -596,20 +739,13 @@ export default function ProbeRules() {
     <div className="space-y-6">
       {heading}
 
-      {/* 摘要：降智格数是运维唯一需要一眼看到的数字；截断占比是规则配置健康度。 */}
-      <div className="grid gap-3 sm:grid-cols-3">
+      {/* 摘要：规则数 + 输出被截断占比（后者是规则配置健康度）。刻意**没有**「命中某条
+          label 的格数」这类卡片：label 是一等数据，不独占统计位。 */}
+      <div className="grid gap-3 sm:grid-cols-2">
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>{t('probeRules.summary.rules')}</CardDescription>
             <CardTitle className="text-2xl">{rules.length}</CardTitle>
-          </CardHeader>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>{t('probeRules.summary.degraded')}</CardDescription>
-            <CardTitle className={cn('text-2xl', degradedCount > 0 && 'text-rose-600 dark:text-rose-400')}>
-              {degradedCount}
-            </CardTitle>
           </CardHeader>
         </Card>
         <Card>
@@ -652,6 +788,10 @@ export default function ProbeRules() {
                         <Badge variant="outline" className="font-mono text-[10px]">{rule.format}</Badge>
                         <Badge variant="outline" className="text-[10px]">{t(KIND_LABEL_KEY[rule.kind])}</Badge>
                       </div>
+                      {/* 规则声明的 label（数据面）：开集渲染，统一 `key=value` 与默认
+                          边框；`labels_corrupt` 走黄字提示（与 targets_corrupt 各自
+                          独立）。 */}
+                      {renderLabels(rule)}
                     </TableCell>
                     <TableCell className="font-mono text-xs">{rule.model}</TableCell>
                     <TableCell>{rule.interval_s}s</TableCell>
@@ -663,12 +803,19 @@ export default function ProbeRules() {
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-1">
-                        {/* 脏值规则的行为面是 400（fail-closed），禁用按钮而不是让用户点了才看到错。 */}
+                        {/* 脏值规则的行为面是 400（fail-closed），禁用按钮而不是让用户点了才看到错。
+                            targets 与 labels 是**两个独立位**，任一不可读都不能跑。 */}
                         <Button
                           variant="ghost"
                           size="icon"
-                          title={rule.targets_corrupt ? t('probeRules.targets.corruptHint') : t('probeRules.run')}
-                          disabled={runOnce.isPending || rule.targets_corrupt}
+                          title={
+                            rule.targets_corrupt
+                              ? t('probeRules.targets.corruptHint')
+                              : rule.labels_corrupt
+                                ? t('probeRules.labels.corruptHint')
+                                : t('probeRules.run')
+                          }
+                          disabled={runOnce.isPending || rule.targets_corrupt || rule.labels_corrupt}
                           onClick={() => runOnce.mutate(rule.id)}
                         >
                           <Play className="h-4 w-4" />
@@ -736,28 +883,39 @@ export default function ProbeRules() {
                             </TableCell>
                           )
                         }
-                        // tone 只看**事实**（assertion_status + preview_truncated）与
-                        // 后端派生的 degraded：0011 之后状态格里没有 outcome/reason，
-                        // 前端也不在这里复算判据（不比较 consecutive_answer_failures）。
+                        // tone 只看**事实**（assertion_status + preview_truncated）：
+                        // 状态格里没有 outcome/reason，也没有任何 label 判据——一条命中
+                        // label 的格子仍然按事实取色（本轮没测出来就是琥珀）。前端不在
+                        // 这里复算判据（不比较 consecutive_answer_failures）。
                         const tone = cellTone(cell)
+                        const cellLabels = labelEntries(cell.labels)
                         return (
                           <TableCell key={rule.id} className="text-center align-top">
                             <div className="flex flex-col items-center gap-1">
                               <span
                                 className={cn('inline-block rounded px-2 py-1 text-xs', cellToneClass(tone))}
-                                title={[cell.error_class, cell.degraded ? t('probeConditions.degraded') : '']
+                                title={[
+                                  cell.error_class,
+                                  ...cellLabels.map((entry) => `${entry.key}=${entry.value}`),
+                                ]
                                   .filter(Boolean)
                                   .join(' · ')}
                               >
                                 {t(CELL_TONE_KEY[tone])}
                               </span>
-                              {/* 降智徽标：`degraded` 是**服务端派生**值（按该行所属规则的
-                                  degraded_threshold 算、从不落库），前端只读不推。 */}
-                              {cell.degraded && (
-                                <Badge variant="destructive" className="text-[10px]">
-                                  {t('probeConditions.degraded')}
+                              {/* 派生 label 徽标（**开集**：词表由规则声明决定，前端原样
+                                  渲染）。全部走同一个 `key=value` chip；命中只体现在高亮
+                                  边框上——命中与未命中的颜色相同（D1）。 */}
+                              {cellLabels.map((entry) => (
+                                <Badge
+                                  key={entry.key}
+                                  variant="outline"
+                                  className="border-foreground/40 font-mono text-[10px]"
+                                  title={`${entry.key}=${entry.value}`}
+                                >
+                                  {entry.key}={entry.value}
                                 </Badge>
-                              )}
+                              ))}
                               {renderFacts(cell)}
                             </div>
                           </TableCell>
@@ -866,27 +1024,6 @@ export default function ProbeRules() {
                   <p className="text-xs text-muted-foreground">{t('probeRules.fields.kindHint')}</p>
                 </div>
                 <div className="space-y-1">
-                  <Label htmlFor="probe-threshold">{t('probeRules.fields.degradedThreshold')}</Label>
-                  <Input
-                    id="probe-threshold"
-                    type="number"
-                    min={MIN_DEGRADED_THRESHOLD}
-                    max={MAX_DEGRADED_THRESHOLD}
-                    value={form.degradedThreshold}
-                    // 非 answer 形态**禁用并清零**：0010 的 CHECK 是双向等价
-                    // （answer 1..100、其余必须 0），留一个非零值就是保存即 400。
-                    disabled={!degradedThresholdRequired(form.kind)}
-                    placeholder={
-                      degradedThresholdRequired(form.kind) ? String(DEFAULT_DEGRADED_THRESHOLD) : '—'
-                    }
-                    onChange={(e) => setForm((f) => ({ ...f, degradedThreshold: e.target.value }))}
-                  />
-                  <p className="text-xs text-muted-foreground">{t('probeRules.fields.degradedThresholdHint')}</p>
-                  {thresholdInvalid && (
-                    <p className="text-xs text-destructive">{t('probeRules.fields.degradedThresholdInvalid')}</p>
-                  )}
-                </div>
-                <div className="space-y-1">
                   <Label htmlFor="probe-budget">{t('probeRules.fields.latencyBudget')}</Label>
                   <Input
                     id="probe-budget"
@@ -906,6 +1043,119 @@ export default function ProbeRules() {
                 </div>
               </div>
 
+              {/* —— labels 编辑器（spec probe-labels-picker §4.5）：一行 = 一个 label key 的
+                  一条事实（key / value / 事实下拉 / 阈值）。label 是**规则声明的数据**：
+                  前端不认识任何 label 字面量（除了种子初值），新增 label 不需要改代码。
+                  三条口径：
+                    · `when` 的 1..3 条事实由「同 key 的多行」表达，序列化时按 key 合并；
+                    · 非 answer kind 下 `min_consecutive_answer_failures` 置灰并提示
+                      「只对 answer 规则生效」——**仅 UI 引导**（服务端不禁止）；
+                    · 校验只镜像 §4.2 的文法与阈值 ≥1，判定永远在服务端。 */}
+              <div className="space-y-2 rounded-lg border p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label>{t('probeRules.labels.title')}</Label>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setForm((f) => ({ ...f, labels: addLabelRow(f.labels) }))}
+                  >
+                    <Plus className="mr-1 h-3 w-3" />
+                    {t('probeRules.labels.add')}
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">{t('probeRules.labels.hint')}</p>
+                {form.labels.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">{t('probeRules.labels.empty')}</p>
+                ) : (
+                  <div className="space-y-2">
+                    {form.labels.map((row, index) => {
+                      const inert = labelFactInert(form.kind, row.fact)
+                      return (
+                        <div key={index} className="space-y-1 rounded-md border p-2">
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <Input
+                              aria-label={t('probeRules.labels.key')}
+                              placeholder={t('probeRules.labels.keyPlaceholder')}
+                              maxLength={64}
+                              value={row.key}
+                              onChange={(e) =>
+                                setForm((f) => ({ ...f, labels: updateLabelRow(f.labels, index, { key: e.target.value }) }))
+                              }
+                            />
+                            <Input
+                              aria-label={t('probeRules.labels.value')}
+                              placeholder={t('probeRules.labels.valuePlaceholder')}
+                              maxLength={32}
+                              value={row.value}
+                              onChange={(e) =>
+                                setForm((f) => ({ ...f, labels: updateLabelRow(f.labels, index, { value: e.target.value }) }))
+                              }
+                            />
+                          </div>
+                          <div className="grid items-start gap-2 sm:grid-cols-[1fr_7rem_auto]">
+                            <Select
+                              items={Object.fromEntries(
+                                PROBE_LABEL_FACTS.map((fact) => [fact, t(PROBE_LABEL_FACT_LABEL_KEY[fact])]),
+                              )}
+                              value={row.fact}
+                              onValueChange={(v) =>
+                                setForm((f) => ({
+                                  ...f,
+                                  labels: updateLabelRow(f.labels, index, { fact: v as ProbeLabelFact }),
+                                }))
+                              }
+                            >
+                              <SelectTrigger className="w-full" aria-label={t('probeRules.labels.fact')}>
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {PROBE_LABEL_FACTS.map((fact) => (
+                                  <SelectItem
+                                    key={fact}
+                                    value={fact}
+                                    label={t(PROBE_LABEL_FACT_LABEL_KEY[fact])}
+                                    // 「合法但永不命中」的哑弹在 UI 上可见（§11 U3）：
+                                    // 置灰而不是让用户配完才发现它不会触发。
+                                    disabled={labelFactInert(form.kind, fact)}
+                                  >
+                                    {t(PROBE_LABEL_FACT_LABEL_KEY[fact])}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                            <Input
+                              aria-label={t('probeRules.labels.threshold')}
+                              type="number"
+                              // 值域下限直接写在表单里（§4.5）：不再有跨语言的数字契约。
+                              min={1}
+                              value={row.threshold}
+                              onChange={(e) =>
+                                setForm((f) => ({ ...f, labels: updateLabelRow(f.labels, index, { threshold: e.target.value }) }))
+                              }
+                            />
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title={t('probeRules.labels.remove')}
+                              onClick={() => setForm((f) => ({ ...f, labels: removeLabelRow(f.labels, index) }))}
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          </div>
+                          <p className="text-xs text-muted-foreground">{t(PROBE_LABEL_FACT_HINT_KEY[row.fact])}</p>
+                          {inert && (
+                            <p className="text-xs text-amber-600 dark:text-amber-400">
+                              {t('probeRules.labels.answerOnly')}
+                            </p>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+                {labelsInvalid !== null && <p className="text-xs text-destructive">{t(labelsInvalid)}</p>}
+              </div>
+
               {/* 三维目标（维度内 OR、维度间 AND）。三维皆空 = 全部账号——这一点必须
                   显式说明：没有这句话，「什么都没选」会被读成「三个维度都没限制」的
                   反面（即「不探任何账号」）。 */}
@@ -923,13 +1173,13 @@ export default function ProbeRules() {
                 {TARGET_DIMENSIONS.map((dim) => (
                   <TargetPicker
                     key={dim}
+                    dimension={dim}
                     label={t(TARGET_DIMENSION_LABEL_KEY[dim])}
                     hint={t('probeRules.targets.pickerHint')}
-                    options={targetOptions[dim]}
                     value={selectedOf(form, dim)}
                     onChange={(ids) => setForm((f) => withSelected(f, dim, ids))}
-                    loading={targetLoading[dim]}
-                    emptyText={targetEmptyText[dim]}
+                    dialogOpen={dialogOpen}
+                    names={nameCache[dim]}
                   />
                 ))}
               </div>

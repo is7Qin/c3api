@@ -471,7 +471,12 @@ func (r *e2eRun) migrateUp(t *testing.T, cfgPath string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), e2eMigrateTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, r.srvBin, "-config", cfgPath, "-migrate", "up")
+	// -allow-contract 是 e2e 独有的显式授权：每个 run 建的是**全新临时库**，没有
+	// 「回滚到旧镜像」的语义，因此 contract 阶段（不可逆收缩）必须随全新安装一起落地。
+	// 产品路径刻意相反——Helm 的 migrate Job 永不带它（deploy/helm/values.yaml：
+	// 收缩必须由人确认），漏带会让两个 contract 迁移（0011/0013）整批拒绝、e2e 在
+	// lazy migrate 阶段就全红。
+	cmd := exec.CommandContext(ctx, r.srvBin, "-config", cfgPath, "-migrate", "up", "-allow-contract")
 	cmd.Env = subprocessEnv() // 迁移进程同样不得继承 C3API_*/E2E_*（配置只来自 TOML）
 	started := time.Now()
 	combined, err := cmd.CombinedOutput()

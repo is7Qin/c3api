@@ -49,14 +49,13 @@
 - `account_conditions.go`：`GET /accounts/{id}/conditions` 的唯一实现。响应里有两个
   **不同时点**的同一份观测，契约明示、handler 不做对齐/合并：`items` = `account_conditions`
   的批末快照（`probe.availability` / `probe.assertion`），`labels` = 由
-  `probe_rule_state` **现算**的派生标签（当前只有 `probe.quality=degraded`，判据 =
-  `degraded_threshold > 0 AND 连续答错 >= degraded_threshold`，阈值取自**行所属规则**
-  的 `r.degraded_threshold` 列，本层不复制数字、不写阈值）。两者判据**同源**（labels
-  现算走仓储的 `HasFreshDegradedCondition`，与条件聚合同一 fresh 片段：`probed_at`
-  非空 + 规则/身份代际双向 fencing），因此差异只来自时间窗：≤1 个探测 interval，且
-  方向恒为 **labels 不旧于 items**（现算 vs 最近一次刷新）。两者不得改用「只有计数、
-  没有 fresh 判据」的 degraded 筛选——那会让停用/编辑（revision+1）后或 0008 遗留格
-  （`probed_at IS NULL`）永久挂着 `degraded`。越域/缺失一律 404（走既有账号读面的作用域谓词，与
+  `probe_rule_state` **现算**的派生标签（key → value；**词表由规则声明**决定，
+  `probe.quality=degraded` 只是种子之一，本层不认识任何 label 字面量）。两者判据
+  **同源**（labels 现算走仓储的 `AccountConditionLabels`，与条件聚合同一 fresh 片段：
+  `probed_at` 非空 + 规则/身份代际双向 fencing），因此差异只来自时间窗：≤1 个探测
+  interval，且方向恒为 **labels 不旧于 items**（现算 vs 最近一次刷新）。两者不得改用
+  「只有计数、没有 fresh 判据」的状态列表过滤——那会让停用/编辑（revision+1）后或 0008
+  遗留格（`probed_at IS NULL`）永久挂着标签。越域/缺失一律 404（走既有账号读面的作用域谓词，与
   `/accounts/{id}/ext` 同构）；条件读不出来 ⇒ 500，**绝不**返回空列表伪装「无条件」。
   `type`/`status` 只做字符串→枚举转换；未知/空 status 归一成 `unknown`（三态里唯一
   安全的默认）。
@@ -64,22 +63,31 @@
   `*[]int64` + omitempty ⇒ 省略键，与库内规范形一致）；`target_summary` 三维恒非 nil
   （required 数组不得是 null）；`targets_corrupt` 与 `targets={}` 同帧返回；状态格的
   七事实列原样透传、`probed_at` 可空（遗留行是 JSON null）；状态格**没有**
-  `outcome`/`reason` 字段（0011 之后库里也没有），`degraded` 只取
-  `state.IsDegraded(state.DegradedThreshold)`（阈值是仓储 join 回来的**行所属规则**值，
+  `outcome`/`reason` 字段（0011 之后库里也没有），`labels` 只取
+  `state.Labels.Match(state)`（声明与 `kind` 都是仓储 join 回来的**行所属规则**值，
   导出但**不进契约**）；`ProbeRuleVerdict` 由 `domain.Observation` 装配（`domain.Judge`
-  已删除，不得复活），其 `degraded` 只取 `Observation.IsDegraded(res.DegradedThreshold)`
-  ——本层**不得**再写一遍「阈值 > 0 且连续答错 ≥ 阈值」，也不得内联比较。
-  `rule_id`/`account_id`/`degraded` 是状态列表仅剩的三个筛选参数（`outcome` 参数已随
+  已删除，不得复活），其 `labels` 直接搬 `res.Labels`（service 经 `probeRuleLabels`
+  取得声明——该函数是行为面唯一入口，脏值 fail-closed ⇒ 400，文案点名具体 label 的
+  解析错误——所以 `res.Labels` 的值永远来自可解析的声明）——本层**不得**再写一遍
+  「计数 ≥ 阈值」，也不得认识任何 label key/value。
+  `rule_id`/`account_id`/`label` 是状态列表仅剩的三个筛选参数（`label=key=value`
+  由 `domain.ParseLabelKeyValue` 解析，非法 ⇒ 400；旧的 `outcome`/`degraded` 参数已随
   契约删除，请求里带上它不产生任何过滤）。
-  **规则的每个契约字段都必须双向搬运**：`probeRuleView` 要投影 `degraded_threshold`
-  （required 且不 omitempty，漏了就是恒 0 的假值——而 0 是「非 answer 规则」的合法取值，
-  错了也看不出）、`probeRuleInputFrom` 要读 `in.DegradedThreshold`（漏了用户传的 5 会被
-  服务层缺省成 3，写面照旧 200 = 静默数据丢失）。这两条是 P6 的两个 Critical（C1/C2）：
+  **脏 labels 三面**（库内 jsonb 解析失败 ⇒ `ProbeRule.LabelsCorrupt` ≡
+  `repository.ProbeRuleRow.LabelsErr != nil`，与 `targets_corrupt` **是两个独立位**）：
+  展示面 200 + `labels={}` + `labels_corrupt=true`；行为面（保存/测试）400——保存面
+  文案点名违规字段，测试面文案点名到**具体 label 的解析错误**（service 的
+  `errProbeRuleLabelsUnreadable` 把 `LabelsErr` 括注进回执：哪条 label、哪个字段）；
+  worker 跳过该规则并在 `/ops/workers` 的 `probeRules.labels_corrupt` 计数。
+  **规则的每个契约字段都必须双向搬运**：`probeRuleView` 要投影 `labels`（required 且
+  不 omitempty，漏了就是恒 `{}` 的假值——而 `{}` 是「这条规则不打任何 label」的合法值，
+  错了也看不出）、`probeRuleInputFrom` 要读 `in.Labels`（漏了用户写的声明会被清成 `{}`，
+  写面照旧 200 = 静默数据丢失）。这两条是 P6 的两个 Critical（C1/C2）在本单的接棒者：
   契约生成对了、`go generate` 零漂移、字段名 grep 全绿，但功能不可用。门禁：
   `TestProbeRuleContractKeysAllProjected`（AST 门：`ProbeRule`/`ProbeRuleInput` 的**每个**
-  json 键都必须在对应搬运函数体里出现，且必须覆盖 `degraded_threshold` 本身）、
-  `TestProbeRuleDegradedThresholdRoundTrip`（真库端到端：POST 5 ⇒ 响应/GET/DB 都是 5，
-  PUT 缺键 ⇒ 3）。
+  json 键都必须在对应搬运函数体里出现，且自锚覆盖 `labels` 本身）、
+  `TestProbeRuleLabelsRoundTrip`（真库端到端：POST 非种子 key ⇒ 响应/GET/DB 一致，
+  PUT 缺键 ⇒ `{}`）、`TestProbeRuleLabelsCorrupt`（展示面的脏值两面互不污染）。
 - `pricing_port.go`：`PricingSync` 是**本包声明的消费方接口**（只有 `SyncNow` +
   `Preview` 两个方法，返回 `internal/pricingresult` 的中立结果值）。实现在
   `internal/pricing`（方法集是超集 ⇒ 自动满足），由组合根 `cmd/server` 注入到
@@ -133,8 +141,12 @@ go test ./internal/handler/ ./internal/httpface/ -count=1
 go test -count=1 -run 'TestDeriveAccountIDTypes|NilResolverDegrades|UsageClassificationByKind' ./internal/handler/
 # 装配门禁（cmd/server）：端口必须经 OpsOptions 构造注入
 go test -count=1 -run TestAccountIDResolverCtorWiring ./cmd/server/
-# 探测规则投影门：契约字段双向搬运（AST）+ degraded_threshold 真库往返
-go test -count=1 -run 'TestProbeRuleContractKeysAllProjected|TestProbeRuleDegradedThresholdRoundTrip' ./internal/handler/
+# 探测规则投影门：契约字段双向搬运（AST）+ labels 真库往返 + 脏值展示 + label 参数
+go test -count=1 -run TestProbeRuleContractKeysAllProjected ./internal/handler/
+go test -count=1 -run TestProbeRuleLabelsRoundTrip ./internal/handler/
+go test -count=1 -run TestProbeRuleLabelsCorrupt ./internal/handler/
+go test -count=1 -run TestProbeRuleRunRejectsLabelsUnreadable ./internal/handler/
+go test -count=1 -run TestProbeRuleStatesLabelParamInvalid ./internal/handler/
 # 直接 import 必须为空（传递依赖见上文说明）
 go list -f '{{join .Imports "\n"}}' ./internal/handler | rg -x 'github.com/is7qin/c3api/internal/sdkbridge'
 ```

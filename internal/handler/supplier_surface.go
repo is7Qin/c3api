@@ -341,7 +341,7 @@ func (s supplierSurface) GetSupplierProbeRuleStates(w http.ResponseWriter, r *ht
 	s.api.GetProbeRuleStates(w, r, GetProbeRuleStatesParams{
 		RuleId:    params.RuleId,
 		AccountId: params.AccountId,
-		Degraded:  params.Degraded,
+		Label:     params.Label,
 		Limit:     params.Limit,
 		Offset:    params.Offset,
 	})

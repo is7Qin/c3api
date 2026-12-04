@@ -33,6 +33,28 @@ func IsInvalidBody(err error) bool {
 // 可交付帧；Ping/Pong 不续命）。归上游侧超时，不是网关自身预算到期。
 func IsWSIdleTimeout(err error) bool { return errors.Is(err, codexsdk.ErrWSIdleTimeout) }
 
+// WSCloseBeforeTerminal 取出 SDK 的「终态前关闭」事实：WS 关闭码与关闭 reason。
+//
+// 这是**事实**不是策略（spec ws-close-truth §3 D3）：关闭码只进可读文案，reason
+// 只进进程日志（它是上游可控文本，进规则事件的 message 会被
+// `error_message_contains` 之类条件当成策略输入）。码→归因/冷却的映射**不在
+// 适配层**做——要按码加重惩罚请在控制台加规则。
+//
+// ok=false 表示错误链里没有该事实（含 nil）。errors.As 穿透 EnvelopeError /
+// DialError 等包装——与 IsWSIdleTimeout 同形；SDK 的 *WSClosedBeforeTerminal
+// **不** Unwrap 到 io.EOF，所以判「干净结束但没到终态」只能靠它，不能再
+// `errors.Is(err, io.EOF)`。
+func WSCloseBeforeTerminal(err error) (code int, reason string, ok bool) {
+	if err == nil {
+		return 0, "", false
+	}
+	var closed *codexsdk.WSClosedBeforeTerminal
+	if !errors.As(err, &closed) || closed == nil {
+		return 0, "", false
+	}
+	return closed.Code, closed.Reason, true
+}
+
 // IsWSMessageTooLarge 判定错误是否为 SDK 的"请求帧超过上游宣告上限"
 // （发送前拦截，或首 text 前 close 1009）。上游没有给 HTTP 状态，但语义是
 // **请求级确定性 400**：请求过大，换号/重试必然同结果，不能按 network/5xx

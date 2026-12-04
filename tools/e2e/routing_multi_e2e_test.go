@@ -444,7 +444,7 @@ func TestIntelligentRoutingMultiInstanceE2E(t *testing.T) {
 	// 种子遮蔽：seed-429/seed-5xx 无窗口首错即中，禁之保归因（单实例同款隔离手段）。
 	rtSetRuleEnabled(t, envA, "seed-429", false)
 	rtSetRuleEnabled(t, envA, "seed-5xx", false)
-	waitSnapshot()
+	waitSnapshot(t, envA)
 	for _, g := range []int64{gMain, gStorm, gFail, gI} {
 		rtWaitRoute(t, envA, g, "openai-chat", rmModel)
 	}
