@@ -3393,7 +3393,7 @@ export interface components {
             error?: string | null;
             request: components["schemas"]["AccountTestRequestEcho"];
             response: components["schemas"]["AccountTestResponse"];
-            /** @description 判定面本身：`domain.ProbeResult.OutputPreview` 的投影（已脱敏、 ≤64 KiB），**就是**探测规则 `expect_regex` 唯一匹配的那份字节 （规则测试回执里 verdict 的判定输入与此同源）。空串 = 本次没有可读 文本投影：失败面（`ok=false` 的任意路径、响应体超限、`openai-images` 车道）恒为空；**静态凭证**下的文本格式（openai-chat / openai-responses 及其 `openai-responses-ws` 分支 / anthropic）对任意 2xx 都可能非空， 因此本字段与 `http_status` 不是单调关系。**不得**从 `response.body` 反推正文——正文只有这一个来源。 */
+            /** @description 判定面本身：`domain.ProbeResult.OutputPreview` 的投影（已脱敏、 ≤64 KiB），**就是**探测规则 `expect_regex` 唯一匹配的那份字节 （规则测试回执里 verdict 的判定输入与此同源）。空串 = 本次没有可读 文本投影：失败面（`ok=false` 的任意路径、响应体超限、`openai-images` 车道）恒为空；**静态凭证**下的文本格式（openai-chat / openai-responses 及其 `openai-responses-ws` 分支 / anthropic）对任意 2xx 都可能非空， `openai-search` 与 **codex 凭证**下的文本格式（openai-responses 及其 `openai-responses-ws` 分支）的成功是 **200-only**、200 时同样可能非空， 因此本字段与 `http_status` 不是单调关系。**不得**从 `response.body` 反推正文——正文只有这一个来源。 */
             output_preview: string;
             /** @description 正文是否被 64 KiB 上限截断（= `domain.ProbeResult.PreviewTruncated`）。 为真表示正文可能不完整，`answer` 类规则那次判定因此是 `unknown` （**不是** `false`——截断是我们主动丢数据）。⚠ 与 `AccountTestResponse.truncated`（body 上限位，文本 2 MiB / 图片 8 MiB）是**两个不同的位**，不得混用、不得互相推导。 */
             preview_truncated: boolean;
