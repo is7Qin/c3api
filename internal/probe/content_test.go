@@ -424,7 +424,7 @@ func TestProbeImagesStatusMatrix(t *testing.T) {
 		{"created-201", http.StatusCreated, imagesBody(b64(pngBytes(16))), domain.ProbeErrorUpstream, ""},
 		{"no-content-204", http.StatusNoContent, "", domain.ProbeErrorUpstream, ""},
 		{"partial-206", http.StatusPartialContent, imagesBody(b64(pngBytes(16))), domain.ProbeErrorUpstream, ""},
-		{"bad-request-400", http.StatusBadRequest, `{"error":{"code":"invalid_api_key","message":"secret-tenant"}}`, domain.ProbeErrorUpstreamRejected, "code=invalid_api_key"},
+		{"bad-request-400", http.StatusBadRequest, `{"error":{"code":"invalid_api_key","message":"secret-tenant"}}`, domain.ProbeErrorUpstreamAuth, "code=invalid_api_key"},
 		{"rate-limited-429", http.StatusTooManyRequests, `{"error":{"code":"rate_limit_exceeded"}}`, domain.ProbeErrorUpstreamRateLimit, "code=rate_limit_exceeded"},
 	}
 	for _, tc := range cases {
@@ -845,7 +845,7 @@ func TestProbeSearchStatic(t *testing.T) {
 		{http.StatusCreated, `{"status":"completed","output":"x"}`, domain.ProbeErrorUpstream, ""},
 		{http.StatusNoContent, "", domain.ProbeErrorUpstream, ""},
 		{http.StatusPartialContent, `{"status":"completed"}`, domain.ProbeErrorUpstream, ""},
-		{http.StatusBadRequest, `{"error":{"code":"invalid_api_key"}}`, domain.ProbeErrorUpstreamRejected, "code=invalid_api_key"},
+		{http.StatusBadRequest, `{"error":{"code":"invalid_api_key"}}`, domain.ProbeErrorUpstreamAuth, "code=invalid_api_key"},
 		{http.StatusOK, "", domain.ProbeErrorNoUsableOutput, ""},
 		{http.StatusOK, `{}`, domain.ProbeErrorNoUsableOutput, ""},
 		{http.StatusOK, `{"results":[]}`, domain.ProbeErrorNoUsableOutput, ""},
