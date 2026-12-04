@@ -331,6 +331,17 @@ func declTruthCases() []declTruthCase {
 			header:     http.Header{"Retry-After": {"30"}},
 			wantStatus: http.StatusOK, wantError: domain.ProbeErrorNoUsableOutput,
 		},
+		// B21b：**静态族**才是真正踩序 9 前置条件的 lane——B21 走的是 codex 的
+		// `noOutput` 支路（`codexScanOutcome` 第 4 段），根本不进判定表；静态族
+		// 则会把 `resp.Header` 交给 `extractDecl`。200 + 无声明 + 无可用输出 +
+		// `Retry-After` 头 ⇒ 时间界不改写结论，仍是 missing usable output。
+		{
+			name: "static-200-no-output-with-retry-after-header", spec: contentSpec(domain.FormatOpenAIChat),
+			status:     http.StatusOK,
+			body:       []byte(`{"choices":[]}`),
+			header:     http.Header{"Retry-After": {"30"}},
+			wantStatus: http.StatusOK, wantError: domain.ProbeErrorNoUsableOutput,
+		},
 	}
 }
 
