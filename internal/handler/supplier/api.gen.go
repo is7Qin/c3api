@@ -975,7 +975,7 @@ type ProbeRuleState struct {
 	// AssertionStatus 该规则的断言是否成立。kind=reachability ⇒ 等于 availability；其余 kind 在 probe 未成功或 output_preview 被 64 KiB 上限截断时是 `unknown`。
 	AssertionStatus ProbeConditionStatus `json:"assertion_status"`
 
-	// AvailabilityStatus 上游是否可当此账号的可用端点。`false` 只装「确定性、重试也不会变的账号/端点 事实」（凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/我方 origin 拦截/凭据 过期）；超时/限流/取消/过大/预览类一律 `unknown`（本次没测出来）。 `upstream error` 的 `false` 面按上游声明分类表（domain.UpstreamDecl）收口： 5xx（无族键、无时间界）/ 2xx≠200 / 1xx / 裸声明（无时间界）/ 服务端故障族 命中（任意状态）；`upstream rate limited`（容量族命中，或无族键但有 `Retry-After` 时间界）保持 `unknown`。
+	// AvailabilityStatus 上游是否可当此账号的可用端点。`false` 只装「确定性、重试也不会变的账号/端点 事实」（凭据被拒/端点或模型不存在/请求被拒/5xx/重定向/我方 origin 拦截/凭据 过期）；超时/限流/取消/过大/预览类一律 `unknown`（本次没测出来）。 `upstream error` 的 `false` 面按上游声明分类表（domain.UpstreamDecl）收口： 5xx（无族键、无时间界）/ 2xx≠200 / 1xx / 裸声明（无时间界）/ 服务端故障族 命中（未被前序状态/族键/时间界命中时）；`upstream rate limited`（容量族命中， 或无族键且有 `Retry-After` 时间界且（有声明或非 200））保持 `unknown`。
 	AvailabilityStatus ProbeConditionStatus `json:"availability_status"`
 
 	// ConsecutiveAnswerFailures 只统计「模型答了但答错」的连续次数（assertion_status=false 的失败），且 **只由 kind=answer 的规则推进**。凭据过期、限流、超时等**不计入**——那些 情况下模型质量未知，标降智是报告一个没测过的结论。

@@ -108,9 +108,16 @@ type declTruthCase struct {
 	wantDetail   string
 	wantPreview  string
 	wantEncoding string
+	// wantContentType 非 nil 时断言 raw.ContentType：响应头快照必须**原样回显**，
+	// 不伪造（B1 用「指向空串」钉住「没有 Content-Type 就是没有」，而不是
+	// 让扫描器识别到文本后补一个 text/event-stream 上去）。
+	wantContentType *string
 	// forbid 是错误文案里绝不能出现的上游自由文本片段（B1 的泄漏断言）。
 	forbid []string
 }
+
+// strPtr 给「期望值为空串但必须被断言」的字段一个非 nil 的期望值。
+func strPtr(s string) *string { return &s }
 
 // declTruthCases 是 B 表的全部夹具（B1–B15、B17–B19b、B21）。失败的子集会由
 // TestProbeDeclEveryFailureHasError 复用（B20）。
@@ -124,8 +131,9 @@ func declTruthCases() []declTruthCase {
 			name: "overload-envelope-in-200-stream", spec: codexDeclSpec(),
 			status: http.StatusOK, body: overloadSampleBody(), header: nil,
 			wantStatus: http.StatusOK, wantError: domain.ProbeErrorUpstreamRateLimit,
-			wantEncoding: domain.ProbeRawEncodingUTF8,
-			forbid:       []string{"overload", "368", "Our servers"},
+			wantEncoding:    domain.ProbeRawEncodingUTF8,
+			wantContentType: strPtr(""),
+			forbid:          []string{"overload", "368", "Our servers"},
 		},
 		// B2：同形态但端故障族 + 白名单 code。
 		{
@@ -220,6 +228,13 @@ func declTruthCases() []declTruthCase {
 			wantStatus: http.StatusBadRequest, wantError: domain.ProbeErrorUpstreamAuth,
 			wantDetail: "code=invalid_api_key",
 		},
+		// B11c：静态 2xx≠200 且无可用输出 ⇒ upstream error（A18 的 lane 层锚）：
+		// 「2xx 一律成功」或「落空串」两种退化都会在这里报红。
+		{
+			name: "static-201-without-output", spec: contentSpec(domain.FormatOpenAIChat),
+			status: http.StatusCreated, body: []byte(`{"status":"incomplete"}`),
+			wantStatus: http.StatusCreated, wantError: domain.ProbeErrorUpstream,
+		},
 		// B12：声明优先于字节——Content-Encoding: gzip 但字节是未压缩的合法 UTF-8。
 		{
 			name: "gzip-declared-but-uncompressed", spec: codexDeclSpec(),
@@ -259,17 +274,45 @@ func declTruthCases() []declTruthCase {
 				`{"type":"response.completed","response":{"output":[{"type":"message"}]}}` + "\n\n"),
 			wantSuccess: true, wantStatus: http.StatusOK, wantPreview: "",
 		},
+		// B17b：data 里没有 `type` 时取**事件名**（`typ = name` 兜底）：终态仍被
+		// 认作 response.completed，成功但 preview 为空。
+		{
+			name: "completed-without-data-type-uses-event-name", spec: codexDeclSpec(),
+			status: http.StatusOK,
+			body: []byte("event: response.completed\ndata: " +
+				`{"response":{"output":[{"type":"message"}]}}` + "\n\n"),
+			wantSuccess: true, wantStatus: http.StatusOK, wantPreview: "",
+		},
 		// B18：200 body 读取错误 ⇒ seam 压成 status 0，落 probe request failed。
 		{
 			name: "codex-200-body-read-error", spec: codexDeclSpec(),
 			status: http.StatusOK, body: nil, readErr: true,
 			wantStatus: 0, wantError: domain.ProbeErrorRequestFailed,
 		},
+		// B18b：codex 非 200 分支**拿不到响应头**（StreamBodyOnce 的 HTTPError
+		// 分支返回 nil header），故 `Retry-After` 头在这条 lane 上不参与判定：
+		// 503 + 30s 时间界仍是 upstream error，而不是 static 族会得到的
+		// `upstream rate limited`（A3）。这是 seam 限制，不是判定表分叉。
+		{
+			name: "codex-non-200-ignores-retry-after-header", spec: codexDeclSpec(),
+			status:     http.StatusServiceUnavailable,
+			body:       nil,
+			header:     http.Header{"Retry-After": {"30"}},
+			wantStatus: http.StatusServiceUnavailable, wantError: domain.ProbeErrorUpstream,
+		},
 		// B19a：one-shot search lane 无族键但 body 内有时间界 ⇒ 序 9。
 		{
 			name: "search-unknown-code-with-retry-after", spec: codexSearchDeclSpec(),
 			status:     http.StatusOK,
 			body:       []byte(`{"error":{"code":"weird_unknown","headers":{"retry-after":"9"}}}`),
+			wantStatus: http.StatusOK, wantError: domain.ProbeErrorUpstreamRateLimit,
+		},
+		// B19c：同一形态但时间界是**数字** ⇒ 与字符串同结论（"时间界存在"是
+		// 事实，不因承载类型改变）。
+		{
+			name: "search-unknown-code-with-numeric-retry-after", spec: codexSearchDeclSpec(),
+			status:     http.StatusOK,
+			body:       []byte(`{"error":{"code":"weird_unknown","headers":{"retry-after":9}}}`),
 			wantStatus: http.StatusOK, wantError: domain.ProbeErrorUpstreamRateLimit,
 		},
 		// B19b：去掉时间界 ⇒ 裸声明（端点故障族）。
@@ -315,6 +358,10 @@ func TestProbeDeclTruth(t *testing.T) {
 			}
 			if tc.wantEncoding != "" {
 				require.Equal(t, tc.wantEncoding, raw.Encoding)
+			}
+			if tc.wantContentType != nil {
+				require.Equal(t, *tc.wantContentType, raw.ContentType,
+					"content_type 必须原样回显上游声明，不得伪造")
 			}
 			for _, forbidden := range tc.forbid {
 				require.NotContains(t, res.Error+res.Detail, forbidden,
@@ -363,6 +410,18 @@ func TestExtractDeclRetryAfterRequiresFailure(t *testing.T) {
 	payloadOnly := extractDecl(http.StatusOK, "",
 		[]byte(`{"error":{"code":"weird_unknown","headers":{"retry-after-ms":"5000"}}}`), nil)
 	require.Equal(t, domain.DeclRateLimited, payloadOnly.Class(), "载荷内的 retry-after-ms 同样是时间界")
+
+	// 数值与字符串必须同结论：只看「时间界存在」，不看承载类型。
+	numeric := extractDecl(http.StatusOK, "",
+		[]byte(`{"error":{"code":"weird_unknown","headers":{"retry-after":9}}}`), nil)
+	require.True(t, numeric.RetryAfter, "数值形态同样是时间界")
+	require.Equal(t, domain.DeclRateLimited, numeric.Class())
+
+	// null 不是时间界（gjson.Exists() 对它为 true，不能拿它判「非空」）。
+	nulled := extractDecl(http.StatusOK, "",
+		[]byte(`{"error":{"code":"weird_unknown","headers":{"retry-after":null}}}`), nil)
+	require.False(t, nulled.RetryAfter, "null 只是键出现过，不携带时刻")
+	require.Equal(t, domain.DeclUpstream, nulled.Class(), "无时间界的裸声明归端点故障族")
 }
 
 // TestExtractDeclStatusIsNeverZeroForDeclarations 钉住 lane 契约：extractDecl 原样
@@ -466,6 +525,11 @@ func sortedKeys(m map[string]bool) []string {
 // TestProbePackageHasNoDuplicateErrorLiterals 钉住不变量 7 的包内一半：本包不得
 // 重复 ProbeError* 的**文案**（常量唯一来源在 domain）。判定常量改成字面量会
 // 绕过上一条允许名单门。
+//
+// **本门只守两个判定常量**（ProbeErrorStreamFailed / ProbeErrorNoUsableOutput）：
+// 它们是「判定点」的载体，改成字面量会让允许名单门失去抓手。其余 24 条词表的
+// 包内重复由 domain 侧的 `TestObserveCoversProbeErrorVocabulary` 负责——不要
+// 把这里扩成全词表（那会把一条结构门变成一张需要同步维护的清单）。
 func TestProbePackageHasNoDuplicateErrorLiterals(t *testing.T) {
 	literals := map[string]bool{
 		domain.ProbeErrorStreamFailed:   true,

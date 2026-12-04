@@ -21,7 +21,9 @@ import (
 //   - 序 5–8 被挪到序 9 之后 ⇒ A15/A16/A17 红（族键被时间界改写）；
 //   - 序 9 漏掉 `Declared || Status != 200` ⇒ A9 的对照（B21）失去保护，
 //     成功体上的 Retry-After 会把「无可用输出」改写成限流；
-//   - 序 10 被挪到序 11 之后 ⇒ A24 红（429 + 未识别声明会被当成限流）；
+//   - 序 10 被挪到序 11 的裸声明半边之后 ⇒ A24 红（429 + 未识别声明会被改写成
+//     upstream error/false）；
+//   - 序 11 的族键半边被挪到序 10 之后 ⇒ A25 红（429 + server_error 被写成限流）；
 //   - 裸声明漏进 DeclNone ⇒ A8 红（unknown 而不是 false）；
 //   - `Type=="error"` 被当成族键 ⇒ A7 红。
 func TestUpstreamDeclClassTable(t *testing.T) {
@@ -90,8 +92,12 @@ func TestUpstreamDeclClassTable(t *testing.T) {
 		{"declaration-without-status-is-transport", UpstreamDecl{Declared: true,
 			Type: "authentication_error"},
 			DeclTransport, ProbeErrorRequestFailed, ProbeConditionStatusUnknown},
-		// 序 10 先于序 11：非 2xx + 未识别声明一律 false。
-		{"bare-declaration-beats-429", UpstreamDecl{Status: 429, Declared: true, Code: "some_unknown_code"},
+		// 序 10 先于序 11 的**裸声明**半边：429 的限流事实不得被无族键的声明
+		// 覆盖（信息更少的 429 body 不该得到更严厉的 upstream error/false）。
+		{"429-beats-bare-declaration", UpstreamDecl{Status: 429, Declared: true, Code: "some_unknown_code"},
+			DeclRateLimited, ProbeErrorUpstreamRateLimit, ProbeConditionStatusUnknown},
+		// 序 11 的**族键**半边仍先于序 10：已识别的端点故障族盖过 429。
+		{"server-family-beats-429", UpstreamDecl{Status: 429, Declared: true, Type: "server_error"},
 			DeclUpstream, ProbeErrorUpstream, ProbeConditionStatusFalse},
 	}
 
@@ -144,22 +150,41 @@ func TestUpstreamDeclFamilyTables(t *testing.T) {
 		}
 	}
 
-	// 关键键的落位（spec §3 D1 的表格逐字）：只做代表性子集，完整行为由
-	// TestUpstreamDeclClassTable 的用例覆盖。
+	// 全部 27 个族键的落位（spec §3 D1 的族表逐字）：这是族表的**全量** pin，
+	// 任何键被搬到别的族、被删、或被改名都会在此报红。行为面（键命中后的分类）
+	// 由 TestUpstreamDeclClassTable 覆盖。
+	require.Len(t, owner, 27, "族键总数恰 27（10 容量 + 5 凭据 + 4 端点 + 5 请求 + 3 端故障）")
 	for _, want := range []struct {
 		key    string
 		family string
 	}{
+		{"rate_limit", "declCapacityCodes"},
+		{"rate_limit_exceeded", "declCapacityCodes"},
+		{"rate_limit_error", "declCapacityCodes"},
+		{"too_many_requests", "declCapacityCodes"},
+		{"overloaded_error", "declCapacityCodes"},
+		{"service_unavailable_error", "declCapacityCodes"},
 		{"server_is_overloaded", "declCapacityCodes"},
 		{"insufficient_quota", "declCapacityCodes"},
+		{"billing_hard_limit_reached", "declCapacityCodes"},
+		{"usage_not_included", "declCapacityCodes"},
 		{"authentication_error", "declCredentialCodes"},
+		{"invalid_api_key", "declCredentialCodes"},
+		{"permission_error", "declCredentialCodes"},
 		{"permission_denied", "declCredentialCodes"},
+		{"account_deactivated", "declCredentialCodes"},
 		{"model_not_found", "declEndpointCodes"},
+		{"not_found_error", "declEndpointCodes"},
 		{"unsupported_model", "declEndpointCodes"},
-		{"context_length_exceeded", "declRequestCodes"},
+		{"model_not_supported", "declEndpointCodes"},
+		{"invalid_request_error", "declRequestCodes"},
 		{"content_policy_violation", "declRequestCodes"},
+		{"request_too_large", "declRequestCodes"},
+		{"invalid_prompt", "declRequestCodes"},
+		{"context_length_exceeded", "declRequestCodes"},
 		{"server_error", "declServerCodes"},
 		{"api_error", "declServerCodes"},
+		{"internal_error", "declServerCodes"},
 	} {
 		require.Equal(t, want.family, owner[want.key], "族键 %q 必须落在 %s", want.key, want.family)
 	}

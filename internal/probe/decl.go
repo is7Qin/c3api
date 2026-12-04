@@ -27,7 +27,13 @@ import (
 //   - name 是终态事件名（`event: error` / `event: response.failed`），静态族与
 //     one-shot lane 传 ""。
 //   - data 是终态事件的原始 data（或静态族/one-shot 的整个 body）。
-//   - hdr 是响应头快照；codex 非 200 与两条 one-shot lane 拿不到响应头，传 nil。
+//   - hdr 是响应头快照。**三处拿不到响应头，必须传 nil**：两条 one-shot lane
+//     （images 的 `sdkbridge.GenerateImageOnce`、search 的 `SearchOnce` 只回
+//     `(status, body, err)`）与 **codex 非 200 分支**（`sdkbridge.StreamBodyOnce`
+//     的 HTTPError 分支返回 `nil` header——SDK 把非 200 的 body 读尽后只留
+//     状态码与 raw，没有 *http.Response 可取）。这是 seam 限制，**不是判定表
+//     分叉**：头判据在这些 lane 上不适用时，时间界只能靠 body 内的
+//     `error.headers.retry-after*`。
 //
 // 声明判据（唯一）：事件名 ∈ {error, response.failed} **或** `data.type` ∈
 // {error, response.failed} **或** `error`/`response.error` 是 JSON 对象且其中
@@ -91,12 +97,17 @@ func headerRetryAfter(hdr http.Header) bool {
 
 // payloadRetryAfter 只取载荷内 `error.headers.retry-after` / `retry-after-ms`
 // 的存在位（上游把时间界塞在错误信封里，生产样例即此形态）。
+//
+// 「时间界存在」是**事实**，不因承载类型改变：JSON 字符串（`"368"`）与数值
+// （`9`）必须同结论。`null`、对象、数组与空串都不算——它们不携带一个时刻，
+// 只是「这个键出现过」。头判据（headerRetryAfter）同理只取存在位。
 func payloadRetryAfter(headers gjson.Result) bool {
 	if !headers.IsObject() {
 		return false
 	}
 	for _, field := range []string{"retry-after", "retry-after-ms"} {
-		if v := headers.Get(field); v.Type == gjson.String && v.String() != "" {
+		if v := headers.Get(field); v.Type == gjson.Number ||
+			(v.Type == gjson.String && v.String() != "") {
 			return true
 		}
 	}
