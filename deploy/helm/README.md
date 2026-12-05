@@ -151,10 +151,10 @@ httpRoute:
 ```
 
 Each entry of `httpRoute.rules` is rendered verbatim, so any Gateway API filter
-works. When a rule omits `backendRefs`, it is filled with this chart's Service
-(`name` = fullname, `port` = `service.port`). Example with two paths, where the
-first attaches a gateway-specific extension (here a Traefik `Middleware` that
-rewrites the path):
+works. When a rule omits `backendRefs` — or carries an empty list — it is filled
+with this chart's Service (`name` = fullname, `port` = `service.port`). Example
+with two paths, where the first attaches a gateway-specific extension (here a
+Traefik `Middleware` that rewrites the path):
 
 ```yaml
 httpRoute:
@@ -230,7 +230,7 @@ for an ingress path.
 | `httpRoute.annotations` | HTTPRoute annotations | `{}` |
 | `httpRoute.parentRefs` | Gateways to attach to; `group`/`kind` default to `gateway.networking.k8s.io/Gateway`. **Required** when enabled | `[]` |
 | `httpRoute.hostnames` | Hostnames the route serves. **Required** when enabled | `[]` |
-| `httpRoute.rules` | Rules rendered verbatim; `backendRefs` defaults to this chart's Service when omitted | one `PathPrefix /` rule |
+| `httpRoute.rules` | Rules rendered verbatim; `backendRefs` defaults to this chart's Service when missing or empty | one `PathPrefix /` rule |
 | `podDisruptionBudget.enabled` | Render a PDB (fails if `replicaCount=1`) | `false` |
 | `podDisruptionBudget.minAvailable` | PDB minAvailable | `1` |
 | `serviceAccount.create` | Create a ServiceAccount | `true` |
