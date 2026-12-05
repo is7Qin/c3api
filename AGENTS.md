@@ -124,6 +124,8 @@ TEST_DATABASE_URL="postgres://postgres:c3api@localhost:15432/postgres?sslmode=di
 go run ./tools/fakeupstream -addr :9100 -chunks 100 -latency 20ms
 go run ./tools/loadtest/setup -addr http://127.0.0.1:8080 -admin-jwt <platform_admin JWT> -upstream http://127.0.0.1:9100 -users 5000 -accounts 5000 -groups 20 -keys-out keys.txt
 go run ./tools/loadtest -mode stream -addr http://127.0.0.1:8080 -key ck-xxx -concurrency 10000 -duration 5m
+
+docker run --rm --entrypoint sh -v "${PWD}:/repo:ro" -w /repo alpine/helm:3.16.3 scripts/verify-helm-render.sh   # helm chart 契约门（同 CI helm job，helm v3.16.3；本机无 bash）
 ```
 
 ## NOTES（踩坑即事实）

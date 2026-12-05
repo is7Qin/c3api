@@ -150,11 +150,10 @@ httpRoute:
     - c3api.example.com
 ```
 
-Each entry of `httpRoute.rules` is rendered verbatim, so any Gateway API filter
-works. When a rule omits `backendRefs` — or carries an empty list — it is filled
-with this chart's Service (`name` = fullname, `port` = `service.port`). Example
-with two paths, where the first attaches a gateway-specific extension (here a
-Traefik `Middleware` that rewrites the path):
+Rules are rendered verbatim, but a rule that omits backendRefs — or carries an
+empty list — always gets this chart's Service, so a rule that should carry no
+backend cannot be expressed. Example with two paths, where the first attaches a
+gateway-specific extension (here a Traefik `Middleware` that rewrites the path):
 
 ```yaml
 httpRoute:
@@ -171,9 +170,12 @@ httpRoute:
         - path: { type: PathPrefix, value: / }
 ```
 
-Rendering fails when `enabled=true` without `parentRefs` or `hostnames`: an
-HTTPRoute with neither is silently useless, and silent is the wrong failure mode
-for an ingress path.
+rules must be a non-empty list; rules: [] renders spec.rules: null.
+
+parentRefs and hostnames entries are passed through verbatim; this chart only
+checks that the lists are not empty. Rendering fails when `enabled=true` without
+`parentRefs` or `hostnames`: an HTTPRoute with neither is silently useless, and
+silent is the wrong failure mode for an ingress path.
 
 ## Values
 
