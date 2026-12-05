@@ -20,21 +20,27 @@
 #      through untouched, an own backendRefs is kept, an empty one is filled in
 #   i) `httpRoute.annotations` land in metadata.annotations
 #   j) `ingress` and `httpRoute` can be enabled at the same time
+#   k) an undeclared key below `httpRoute` fails both lint and rendering, naming
+#      the key (the guard is the values schema, not the template)
 #
 # Idempotent and read-only: it only runs helm/grep/awk and writes nothing but the
 # mktemp directory below. It must pass when the checkout is mounted read-only —
 # that is exactly how the local gate runs it.
 #
-# The chart path and the release name are fixed on purpose: `deploy/helm` is the
-# chart, and the assertions below expect the chart's Service to be reachable as
-# `c3api:18080` (release `c3api`, `service.port` = 18080 in values.yaml).
+# The chart path, the release name and the Service port are fixed on purpose and
+# spelled exactly once below: `deploy/helm` is the chart, and the assertions
+# expect the chart's own Service to be reachable as `<release>:<service_port>`.
 #
 # Usage (from the repository root): scripts/verify-helm-render.sh
 set -eu
 set -f # --set values contain `?`: split on spaces only, never glob
 
 chart=deploy/helm
+# Release name fixed: it is the fullname every assertion below expects.
 release=c3api
+# The chart's Service port, taken from `service.port` in deploy/helm/values.yaml.
+# It appears here once so that no assertion invents a number of its own.
+service_port=18080
 
 # values.yaml deliberately leaves these empty (`required` in the templates forces
 # the caller to supply them). The assertions only need the chart to render, so
@@ -155,6 +161,16 @@ httproute_doc "$work/route.yaml" "$work/route.httproute.yaml"
 	fail 'g) expected exactly one HTTPRoute, the render contains none or several' "$work/route.yaml"
 grep -q '^apiVersion: gateway.networking.k8s.io/v1$' "$work/route.httproute.yaml" ||
 	fail 'g) HTTPRoute apiVersion is not gateway.networking.k8s.io/v1' "$work/route.httproute.yaml"
+# metadata is part of the contract too: a document with the right spec but no
+# name / no chart labels is still not the object this chart promises (`kubectl`
+# would reject an empty name, and the labels are how the release is tracked).
+[ "$(grep -cx "  name: $release" "$work/route.httproute.yaml" || true)" -eq 1 ] ||
+	fail 'g) metadata.name is not the release fullname' "$work/route.httproute.yaml"
+block "$work/route.httproute.yaml" labels >"$work/route.labels.yaml"
+grep -qE '^    helm\.sh/chart: ' "$work/route.labels.yaml" ||
+	fail 'g) metadata.labels does not carry helm.sh/chart' "$work/route.labels.yaml"
+grep -qE "^    app\\.kubernetes\\.io/instance: $release$" "$work/route.labels.yaml" ||
+	fail 'g) metadata.labels does not carry app.kubernetes.io/instance' "$work/route.labels.yaml"
 block "$work/route.httproute.yaml" parentRefs >"$work/route.parentrefs.yaml"
 grep -q 'name: traefik-gateway' "$work/route.parentrefs.yaml" ||
 	fail 'g) spec.parentRefs does not carry the configured name' "$work/route.parentrefs.yaml"
@@ -173,11 +189,11 @@ block "$work/route.httproute.yaml" rules >"$work/route.rules.yaml"
 grep -q '^    - ' "$work/route.rules.yaml" ||
 	fail 'g) spec.rules is not a list of rules' "$work/route.rules.yaml"
 # The g) fixture has a single rule, so the only backendRefs in it is the first
-# one's. Values come from the release name and service.port (18080) in
-# values.yaml — not from a number invented here.
-grep -A1 'backendRefs:$' "$work/route.rules.yaml" | grep -q 'name: c3api' ||
+# one's. Values come from the release name and service.port above — not from a
+# number invented here.
+grep -A1 'backendRefs:$' "$work/route.rules.yaml" | grep -q "name: $release" ||
 	fail 'g) the rule backendRefs does not default to the chart Service name' "$work/route.rules.yaml"
-grep -A2 'backendRefs:$' "$work/route.rules.yaml" | grep -q 'port: 18080' ||
+grep -A2 'backendRefs:$' "$work/route.rules.yaml" | grep -q "port: $service_port" ||
 	fail 'g) the rule backendRefs does not default to service.port' "$work/route.rules.yaml"
 
 echo '==> h) rules render verbatim: no merging, filters kept, backendRefs defaults per rule'
@@ -218,6 +234,13 @@ grep -q 'name: strip-prefix' "$work/two-rules.rules.yaml" ||
 	fail 'h) the ExtensionRef filter lost its name' "$work/two-rules.rules.yaml"
 grep -q 'type: ExtensionRef' "$work/two-rules.rules.yaml" ||
 	fail 'h) the ExtensionRef filter lost its type' "$work/two-rules.rules.yaml"
+# The rule body itself must survive, not just its backendRefs. Both counts are
+# anchored to the end of the line because `value: /` is a prefix of `value: /api`
+# — an unanchored grep would be satisfied by the longer match alone.
+[ "$(grep -cxE '[[:space:]]*value: /$' "$work/two-rules.rules.yaml" || true)" -eq 1 ] ||
+	fail 'h) the first rule no longer renders its `PathPrefix /` match' "$work/two-rules.rules.yaml"
+[ "$(grep -cxE '[[:space:]]*value: /api$' "$work/two-rules.rules.yaml" || true)" -eq 1 ] ||
+	fail 'h) the second rule no longer renders its `PathPrefix /api` match' "$work/two-rules.rules.yaml"
 [ "$(grep -c 'backendRefs:$' "$work/two-rules.rules.yaml" || true)" -eq 2 ] ||
 	fail 'h) a rule that omits backendRefs did not get the chart Service' "$work/two-rules.rules.yaml"
 
@@ -253,9 +276,9 @@ block "$work/own-backendrefs.httproute.yaml" rules >"$work/own-backendrefs.rules
 	fail 'h) a rule that carries its own backendRefs had its port rewritten' "$work/own-backendrefs.rules.yaml"
 [ "$(grep -c 'backendRefs:$' "$work/own-backendrefs.rules.yaml" || true)" -eq 2 ] ||
 	fail 'h) an explicit empty backendRefs list was not filled in' "$work/own-backendrefs.rules.yaml"
-[ "$(grep -c 'name: c3api' "$work/own-backendrefs.rules.yaml" || true)" -eq 1 ] ||
+[ "$(grep -c "name: $release" "$work/own-backendrefs.rules.yaml" || true)" -eq 1 ] ||
 	fail 'h) the chart Service was filled into exactly the rule with an empty backendRefs' "$work/own-backendrefs.rules.yaml"
-[ "$(grep -c 'port: 18080' "$work/own-backendrefs.rules.yaml" || true)" -eq 1 ] ||
+[ "$(grep -c "port: $service_port" "$work/own-backendrefs.rules.yaml" || true)" -eq 1 ] ||
 	fail 'h) the filled backendRefs does not use service.port' "$work/own-backendrefs.rules.yaml"
 
 echo '==> i) httpRoute.annotations land in metadata.annotations'
@@ -286,5 +309,44 @@ grep -q '^kind: Ingress$' "$work/both.yaml" ||
 	fail 'j) the Ingress disappeared when httpRoute.enabled=true' "$work/both.yaml"
 grep -q '^kind: HTTPRoute$' "$work/both.yaml" ||
 	fail 'j) no HTTPRoute rendered although httpRoute.enabled=true' "$work/both.yaml"
+
+echo '==> k) an undeclared key below httpRoute fails lint and rendering, naming the key'
+# Without this guard both cases exited 0: `rule` (a letter short of `rules`)
+# silently fell back to the default catch-all rule, so the operator's path was
+# dropped and everything stayed exposed; `enable` (misspelled `enabled`)
+# short-circuits the template `if` and rendered no HTTPRoute at all. The guard is
+# in values.schema.json — `additionalProperties: false` on the httpRoute object —
+# and it stops both commands before anything is rendered.
+if helm lint "$chart" $set_args --set httpRoute.rule=x >"$work/rule-lint.txt" 2>&1; then
+	fail 'k) helm lint accepted the undeclared key httpRoute.rule' "$work/rule-lint.txt"
+fi
+grep -q 'Additional property' "$work/rule-lint.txt" ||
+	fail 'k) helm lint on httpRoute.rule does not report an additional property' "$work/rule-lint.txt"
+grep -q 'Additional property rule is not allowed' "$work/rule-lint.txt" ||
+	fail 'k) helm lint on httpRoute.rule does not name the key' "$work/rule-lint.txt"
+
+if helm template "$release" "$chart" $set_args --set httpRoute.rule=x >"$work/rule-template.txt" 2>&1; then
+	fail 'k) helm template accepted the undeclared key httpRoute.rule' "$work/rule-template.txt"
+fi
+grep -q 'Additional property' "$work/rule-template.txt" ||
+	fail 'k) helm template on httpRoute.rule does not report an additional property' "$work/rule-template.txt"
+grep -q 'Additional property rule is not allowed' "$work/rule-template.txt" ||
+	fail 'k) helm template on httpRoute.rule does not name the key' "$work/rule-template.txt"
+
+if helm lint "$chart" $set_args --set httpRoute.enable=true >"$work/enable-lint.txt" 2>&1; then
+	fail 'k) helm lint accepted the undeclared key httpRoute.enable' "$work/enable-lint.txt"
+fi
+grep -q 'Additional property' "$work/enable-lint.txt" ||
+	fail 'k) helm lint on httpRoute.enable does not report an additional property' "$work/enable-lint.txt"
+grep -q 'Additional property enable is not allowed' "$work/enable-lint.txt" ||
+	fail 'k) helm lint on httpRoute.enable does not name the key' "$work/enable-lint.txt"
+
+if helm template "$release" "$chart" $set_args --set httpRoute.enable=true >"$work/enable-template.txt" 2>&1; then
+	fail 'k) helm template accepted the undeclared key httpRoute.enable' "$work/enable-template.txt"
+fi
+grep -q 'Additional property' "$work/enable-template.txt" ||
+	fail 'k) helm template on httpRoute.enable does not report an additional property' "$work/enable-template.txt"
+grep -q 'Additional property enable is not allowed' "$work/enable-template.txt" ||
+	fail 'k) helm template on httpRoute.enable does not name the key' "$work/enable-template.txt"
 
 echo '==> all chart contracts hold'
