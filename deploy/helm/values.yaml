@@ -159,17 +159,20 @@ httpRoute:
   annotations: {}
   # Gateways this route attaches to; group/kind default to
   # gateway.networking.k8s.io/Gateway, so the short form is enough.
+  # parentRefs and hostnames entries are passed through verbatim; this chart only
+  # checks that the lists are not empty.
   parentRefs: []
     # - name: traefik-gateway
     #   namespace: kube-system
     #   sectionName: websecure
   hostnames: []
     # - c3api.example.com
-  # Rendered verbatim, one list item per rule. When a rule omits `backendRefs` or
-  # carries an empty list, it is filled in with this chart's Service
-  # (name = fullname, port = service.port).
+  # Rendered verbatim, one list item per rule. A rule that omits backendRefs or
+  # carries an empty list always gets this chart's Service; a rule that should
+  # carry no backend cannot be expressed.
   # `filters` passes through untouched, so gateway-specific extensions work
   # (e.g. type: ExtensionRef pointing at a Traefik Middleware).
+  # rules must be a non-empty list; rules: [] renders spec.rules: null.
   rules:
     - matches:
         - path:
