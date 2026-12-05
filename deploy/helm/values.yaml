@@ -165,8 +165,9 @@ httpRoute:
     #   sectionName: websecure
   hostnames: []
     # - c3api.example.com
-  # Rendered verbatim, one list item per rule. When a rule omits `backendRefs`,
-  # it is filled in with this chart's Service (name = fullname, port = service.port).
+  # Rendered verbatim, one list item per rule. When a rule omits `backendRefs` or
+  # carries an empty list, it is filled in with this chart's Service
+  # (name = fullname, port = service.port).
   # `filters` passes through untouched, so gateway-specific extensions work
   # (e.g. type: ExtensionRef pointing at a Traefik Middleware).
   rules:
