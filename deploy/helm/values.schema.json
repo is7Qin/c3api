@@ -94,7 +94,7 @@
     },
     "httpRoute": {
       "type": "object",
-      "additionalProperties": true,
+      "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
         "annotations": { "type": "object" },
