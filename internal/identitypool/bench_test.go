@@ -70,12 +70,12 @@ func BenchmarkResizeBuildK1024(b *testing.B) { benchPoolBuild(b, 1024) }
 //   - 818a6d4c attempt 1：k8 58 allocs/3360 B/17891 ns 红；attempt 2：k8 9125 ns 仍红。
 //
 // 同一提交在本地无并发下是 k8 4175/4006/6941 ns、k1024 522035/560227/719140 ns
-// （≈0.50–0.70 µs/session，基线 0.42–0.46 µs/session）⇒ 每会话成本本身没变，变的是
-// 机器。仓内纪律早就写明这一点（`internal/protoconv/toolschema_perf_gate_test.go:15-16`
-// 原文：绝对耗时读数只在空闲机器上有意义，与其余包并行跑会读到 2.7× 的噪声，同一
-// 二进制单跑是 0.9–1.0×，因此它不应该进入默认测试那一遍）——identitypool 原先没照
-// 这条做，现在照做：耗时判据搬到 `bench_perf_test.go` 的 `TestPoolBuildPerSessionCost`，
-// 由脚本以 `-p 1` 单跑。
+// （k8 ≈0.50–0.87 µs/session、k1024 ≈0.51–0.70 µs/session，基线 0.42–0.46 µs/session）
+// ⇒ 每会话成本本身没变，变的是机器。仓内纪律早就写明这一点
+// （`internal/protoconv/toolschema_perf_gate_test.go:15-16` 原文：绝对耗时读数只在空闲
+// 机器上有意义，与其余包并行跑会读到 2.7× 的噪声，同一二进制单跑是 0.9–1.0×，因此它
+// 不应该进入默认测试那一遍）——identitypool 原先没照这条做，现在照做：耗时判据搬到
+// `bench_perf_test.go` 的 `TestPoolBuildPerSessionCost`，由脚本以 `-p 1` 单跑。
 //
 // **`-race` 下不当判据**：race 插桩会给部分分配加影子元数据而改变 B/op（本用例恰好
 // 没漂，但那是运气、不是契约）⇒ 精确字节数的上界只在非 race 模式成立。分配**次数**

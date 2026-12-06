@@ -61,8 +61,8 @@ go test -tags perf -p 1 -timeout 20m "$@" -run '^TestPerfGateToolSchemaHotPath$'
 # TestPoolBuildPerSessionCost is the same shape for the codex session pool: the
 # per-session build cost must stay K-independent (ratio <= 2) plus a 6 us/session
 # magnitude tripwire. Its timing criteria, too, only run in the single pass below,
-# ~7-10 s (three interleaved rounds x two K values, each testing.Benchmark
-# self-calibrating for at least 1 s => ~6 s of measurement plus build time).
+# ~10-12 s (six rounds, each testing.Benchmark self-calibrating for at least 1 s,
+# plus ramp and build).
 # Allocation/byte ceilings are load-independent and stay in the default run
 # (TestPoolBuildAllocCeilings) -- the absolute nanosecond budget used to live
 # there and produced four false-red CI runs from machine noise alone.
