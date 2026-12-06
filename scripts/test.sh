@@ -57,3 +57,15 @@ fi
 # (TestToolSchemaAllocsGate).
 go test -p "$p" -timeout 20m "$@" ./...
 go test -tags perf -p 1 -timeout 20m "$@" -run '^TestPerfGateToolSchemaHotPath$' ./internal/protoconv
+
+# TestPoolBuildPerSessionCost is the same shape for the codex session pool: the
+# per-session build cost must stay K-independent (ratio <= 3) plus a 6 us/session
+# magnitude tripwire. Its timing criteria, too, only run in the single pass below,
+# ~7-10 s (testing.Benchmark self-calibrates for at least 1 s per K, so the two
+# K values cost ~2 s of measurement plus build time).
+# Allocation/byte ceilings are load-independent and stay in the default run
+# (TestPoolBuildAllocCeilings) -- the absolute nanosecond budget used to live
+# there and produced four false-red CI runs from machine noise alone.
+# "$@" goes BEFORE -p 1: anything else lets a caller-supplied -p override the
+# single-pass discipline (Go "last wins").
+go test -tags perf -timeout 20m "$@" -p 1 -run '^TestPoolBuildPerSessionCost$' ./internal/identitypool

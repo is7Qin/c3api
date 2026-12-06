@@ -11,18 +11,21 @@ package identitypool
 // 一次不跑——对池的分配覆盖率是 **0**。那个基准只保留为 Select 侧 tripwire。
 //
 // 为什么断言上界而不是等值：分配数会随 runtime 版本漂；上界取基线 c6cb3250 的
-// 实测值（k=8 = 58 allocs·3360 B·4.5 µs；k=1024 = 7170 allocs·419 KB·478 µs）。
-// 三列与 `-benchmem` 输出同源（testing.Benchmark 的 AllocsPerOp/BytesPerOp/NsPerOp），
-// 不用 MemStats 手工差分——后者会把基准框架自身的分配算进分子（实测 k=8 多 6 次）。
+// 实测值（k=8 = 58 allocs·3360 B；k=1024 = 7170 allocs·419 KB）。两列与
+// `-benchmem` 输出同源（testing.Benchmark 的 AllocsPerOp/BytesPerOp），不用
+// MemStats 手工差分——后者会把基准框架自身的分配算进分子（实测 k=8 多 6 次）。
 //
-// 分工：`Benchmark*` 只报数（`-bench .` 的读数就是评审要贴的那三列），
+// **绝对耗时不在这一遍判**：它放在默认并行遍里必然踩机器/负载噪声（四次 CI 实测
+// 见 `TestPoolBuildAllocCeilings` 的注释）。耗时判据搬到 `//go:build perf` 的
+// `bench_perf_test.go`（`TestPoolBuildPerSessionCost`），由 `scripts/test.sh` 末尾
+// 那条 `-p 1` 单跑驱动；本文件的断言只剩与负载无关的两列。
+//
+// 分工：`Benchmark*` 只报数（`-bench .` 的读数就是评审要贴的那两列），
 // `TestPoolBuildAllocCeilings` 才拦人（在基准函数体内嵌套 testing.Benchmark 会
-// 与 b.run1 的互斥量死锁，这也是这条分工的技术原因）。
+// 与 b.run1 的互斥量死锁，这也是这条分工的技术原因——perf 那边同理只能是 Test）。
 
 import (
-	"runtime/debug"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -51,34 +54,31 @@ func BenchmarkResizeBuildK8(b *testing.B) { benchPoolBuild(b, 8) }
 // publisher.mu 内开 1024 条线程，也是"误用每请求建池"那条路的成本量级。
 func BenchmarkResizeBuildK1024(b *testing.B) { benchPoolBuild(b, 1024) }
 
-// measureBuildNS 计时：关掉 GC + 一个时间预算内多轮平均。
-//
-// 为什么计时不带 GC：每 op 419 KB 垃圾的回收成本属于环境而不是池的分配形态
-// （同一份工作量在 GOGC=off 下 512–606 µs，默认 GOGC 下 650–856 µs）。计时判据只
-// 量池自己的工作，且用预算平均而不是单次采样（单次采样的抖动会盖过判据本身）。
-func measureBuildNS(spec Spec, budget time.Duration) int64 {
-	prev := debug.SetGCPercent(-1)
-	defer debug.SetGCPercent(prev)
-	start := time.Now()
-	var n int64
-	for time.Since(start) < budget {
-		_ = Resize(nil, spec, nil)
-		n++
-	}
-	return time.Since(start).Nanoseconds() / n
-}
-
-// TestPoolBuildAllocCeilings 是建池的**上限判据**：分配形态一旦被改坏（每会话多
+// TestPoolBuildAllocCeilings 是建池分配的**上限判据**：分配形态一旦被改坏（每会话多
 // 一次分配、缓冲换档、锁内 UUID 放大），这里立刻红。
 //
-// 分配/字节两列与基线**逐一相等**（58/3360、7170/419168）；耗时上界取基线的 2×
-// ——基线是单次采样（k=8 4.5 µs、k=1024 478 µs），本机重复采样得到 4.3–5.9 µs
-// 与 513–707 µs（k=1024 的每会话成本比基线那一次高约 20–45%，见报告；同一份工作
-// 量、GOGC=off、预算平均），所以耗时只做数量级 tripwire，不做等值契约。
+// 分配/字节两列与基线**逐一相等**（58/3360、7170/419168），但两者的松量不同：
+// 分配次数是**零松量**（多 1 次即红），字节留了 `419*1024 = 429056` 相对基线
+// 419168 的 ~2.3%（≈9.7 B/会话）松量——那一列只拦量级变化。两列都与机器负载无关，
+// 所以留在默认遍。
 //
-// **`-race` 下不当判据**：race 插桩把计时放大近一个数量级（实测 k=8 4.3 µs→26 µs、
-// k=1024 0.55 ms→2.8 ms），并会给部分分配加影子元数据而改变 B/op（本用例恰好没漂，
-// 但那是运气、不是契约）⇒ 精确字节数与耗时的上界只在非 race 模式成立。分配**次数**
+// **耗时为什么不在这里判**（2026-12-06 修正）：这里原先还有一列绝对耗时预算
+// （k8 9000 ns、k1024 956000 ns）。默认遍是**并行**跑其余包的，绝对预算必然被机器/
+// 负载噪声吃掉——同一份代码、四次 CI 实测（全部是假红，不是池的回归）：
+//   - 011a07c0 test job：k8 58 allocs/3360 B/9514 ns 红，k1024 7170 allocs/419175 B/1405928 ns 红；
+//   - c08c950f test job：k1024 1410915 ns 红（k8 子测试绿）；
+//   - 818a6d4c attempt 1：k8 58 allocs/3360 B/17891 ns 红；attempt 2：k8 9125 ns 仍红。
+//
+// 同一提交在本地无并发下是 k8 4175/4006/6941 ns、k1024 522035/560227/719140 ns
+// （≈0.50–0.70 µs/session，基线 0.42–0.46 µs/session）⇒ 每会话成本本身没变，变的是
+// 机器。仓内纪律早就写明这一点（`internal/protoconv/toolschema_perf_gate_test.go:15-16`
+// 原文：绝对耗时读数只在空闲机器上有意义，与其余包并行跑会读到 2.7× 的噪声，同一
+// 二进制单跑是 0.9–1.0×，因此它不应该进入默认测试那一遍）——identitypool 原先没照
+// 这条做，现在照做：耗时判据搬到 `bench_perf_test.go` 的 `TestPoolBuildPerSessionCost`，
+// 由脚本以 `-p 1` 单跑。
+//
+// **`-race` 下不当判据**：race 插桩会给部分分配加影子元数据而改变 B/op（本用例恰好
+// 没漂，但那是运气、不是契约）⇒ 精确字节数的上界只在非 race 模式成立。分配**次数**
 // 与插桩无关，两种模式都可断言；race 模式下另留功能断言（池建出来了、可认领）。
 func TestPoolBuildAllocCeilings(t *testing.T) {
 	cases := []struct {
@@ -86,10 +86,9 @@ func TestPoolBuildAllocCeilings(t *testing.T) {
 		k        int
 		maxAlloc int64
 		maxBytes int64
-		maxNs    int64
 	}{
-		{"k8", 8, 58, 3360, 9000},
-		{"k1024", 1024, 7170, 419 * 1024, 956000},
+		{"k8", 8, 58, 3360},
+		{"k1024", 1024, 7170, 419 * 1024},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -101,8 +100,7 @@ func TestPoolBuildAllocCeilings(t *testing.T) {
 				}
 			})
 			allocs, bytes := res.AllocsPerOp(), res.AllocedBytesPerOp()
-			ns := measureBuildNS(spec, 50*time.Millisecond)
-			t.Logf("k=%d：%d allocs/op，%d B/op，%d ns/op（race=%v）", tc.k, allocs, bytes, ns, racetest.Enabled)
+			t.Logf("k=%d：%d allocs/op，%d B/op（race=%v）", tc.k, allocs, bytes, racetest.Enabled)
 
 			// 功能断言：两种模式都必须成立（池真的建出来了、且能按 K 认领）。
 			built := Resize(nil, spec, nil)
@@ -110,7 +108,7 @@ func TestPoolBuildAllocCeilings(t *testing.T) {
 			require.NotNil(t, built.Claim(), "建出来的池必须可认领")
 
 			if racetest.Enabled {
-				// race 插桩改变分配计数与耗时 ⇒ 字节/耗时上界只在非 race 模式是判据。
+				// race 插桩改变分配字节计数 ⇒ 字节上界只在非 race 模式是判据。
 				// 分配**次数**不随插桩变化，仍可断言（它才是"每会话 7 allocs"那条形态）。
 				require.LessOrEqual(t, allocs, tc.maxAlloc,
 					"分配次数与 -race 无关：每会话 7 allocs + 池/槽位切片 2 是基线形态")
@@ -119,7 +117,6 @@ func TestPoolBuildAllocCeilings(t *testing.T) {
 			require.LessOrEqual(t, allocs, tc.maxAlloc,
 				"每会话 7 allocs + 池/槽位切片 2 是基线形态")
 			require.LessOrEqual(t, bytes, tc.maxBytes, "每会话约 420 B")
-			require.LessOrEqual(t, ns, tc.maxNs, "锁内 UUID 分配必须留在常数级")
 		})
 	}
 }
