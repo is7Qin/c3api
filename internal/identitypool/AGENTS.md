@@ -31,4 +31,9 @@
 
 ```bash
 go test ./internal/identitypool/ -count=1
+go test -tags perf -p 1 -timeout 20m -run '^TestPoolBuildPerSessionCost$' ./internal/identitypool -count=1 -v
 ```
+
+建池**耗时**判据（`TestPoolBuildPerSessionCost`）在 `//go:build perf` 后面：默认遍只判与负载无关的
+分配/字节上界（`TestPoolBuildAllocCeilings`），耗时门必须 `-p 1` 单跑（`scripts/test.sh` 末尾那一行
+已经这么做），判据是「每会话成本与 K 无关（比值 ≤2）」+ 6 µs/session 的量级 tripwire。

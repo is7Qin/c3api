@@ -59,13 +59,18 @@ go test -p "$p" -timeout 20m "$@" ./...
 go test -tags perf -p 1 -timeout 20m "$@" -run '^TestPerfGateToolSchemaHotPath$' ./internal/protoconv
 
 # TestPoolBuildPerSessionCost is the same shape for the codex session pool: the
-# per-session build cost must stay K-independent (ratio <= 3) plus a 6 us/session
+# per-session build cost must stay K-independent (ratio <= 2) plus a 6 us/session
 # magnitude tripwire. Its timing criteria, too, only run in the single pass below,
-# ~7-10 s (testing.Benchmark self-calibrates for at least 1 s per K, so the two
-# K values cost ~2 s of measurement plus build time).
+# ~7-10 s (three interleaved rounds x two K values, each testing.Benchmark
+# self-calibrating for at least 1 s => ~6 s of measurement plus build time).
 # Allocation/byte ceilings are load-independent and stay in the default run
 # (TestPoolBuildAllocCeilings) -- the absolute nanosecond budget used to live
 # there and produced four false-red CI runs from machine noise alone.
-# "$@" goes BEFORE -p 1: anything else lets a caller-supplied -p override the
-# single-pass discipline (Go "last wins").
+#
+# "$@" goes BEFORE -p 1, and this line is a deliberate exception to the
+# parallelism note above: the header says a -p in "$@" wins because it is passed
+# to go test after ours (Go "last wins"), while this line deliberately lets -p 1
+# win (and keeps that true when a caller passes its own -p). Timed criteria are
+# only meaningful when this package runs alone -- do not "fix" the flag order
+# back to the header convention.
 go test -tags perf -timeout 20m "$@" -p 1 -run '^TestPoolBuildPerSessionCost$' ./internal/identitypool
