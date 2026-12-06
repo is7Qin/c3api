@@ -12,7 +12,8 @@ overrides:
   # redocly/openapi-core pin 精确 4.3.0，故强制全链升级到 4.3.2（dev 构建链，
   # 不打包进生产 bundle）。
   js-yaml: 4.3.2
-  # Dependabot 4 条 medium（均在 web 构建/工具链，不进生产 bundle）：
+  # Dependabot 本轮 6 条告警（fast-uri ×4、ip-address ×1、minimatch ×1；
+  # 3 medium + 3 low），均在 web 构建/工具链，不进生产 bundle：
   #   fast-uri：4 条 URI 归一化缺陷（受影响 <3.1.9）——ajv 链。
   #   GHSA-xhq7-xmqj-769h（CVE-2026-110095，low）：相对引用归一化的路径等价性
   #   判断不当；GHSA-333x-w4r6-6crp（CVE-2026-110725，low）：suffix 引用首段未转义
