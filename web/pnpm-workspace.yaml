@@ -13,14 +13,28 @@ overrides:
   # 不打包进生产 bundle）。
   js-yaml: 4.3.2
   # Dependabot 4 条 medium（均在 web 构建/工具链，不进生产 bundle）：
-  #   fast-uri：host 大小写归一化不一致（percent-encoded octets）——ajv 链。
-  fast-uri: 3.1.8
-  #   ip-address：isInSubnet() 跨地址族比较越界 + Address6 解析无长度上限
-  #   （单条长串即卡死/崩溃）——shadcn（MCP sdk / socks）链。
-  ip-address: 10.7.1
+  #   fast-uri：4 条 URI 归一化缺陷（受影响 <3.1.9）——ajv 链。
+  #   GHSA-xhq7-xmqj-769h（CVE-2026-110095，low）：相对引用归一化的路径等价性
+  #   判断不当；GHSA-333x-w4r6-6crp（CVE-2026-110725，low）：suffix 引用首段未转义
+  #   冒号导致 scheme 注入；GHSA-w74x-v6f9-j3xg（CVE-2026-110306，medium）：
+  #   percent-encoded scheme 解码造成 scheme 伪造；GHSA-wjr9-j795-jxcr
+  #   （CVE-2026-110180，medium）：WHATWG host 归一化未校验造成 host 混淆。
+  fast-uri: 3.1.9
+  #   ip-address：isInSubnet() 跨地址族比较越界——shadcn（MCP sdk / socks）链。
+  #   GHSA-rxp7-6hxx-x8q5（CVE-2026-111997，medium）：Address6 的长度上限判定排在
+  #   zone 标识匹配之后，zone 段走上二次方回溯，单条长串即卡死进程（受影响 <=10.7.3）。
+  ip-address: 10.7.4
   #   brace-expansion：2.x 的 `{a},b}` 重写二次方膨胀 CPU DoS——minimatch@5
   #   （openapi-typescript 链）。仅约束 2.x 段，5.x 实例（glob/ts-morph）不动。
   "brace-expansion@>=2.0.0 <2.1.7": 2.1.7
+  # GHSA-3924-r96c-gp9w（CVE-2026-141514，low）：minimatch 的共享 matcher 缓存
+  # 未把 proto 键计入 cache-key 权重，11.0.6–11.0.9 受影响，patched 为 11.0.10。
+  # 但 i18next-cli@1.96.1 在上游**精确 pin** `minimatch: 11.0.9`，全局抬到 11.0.10
+  # 会把 minimatch@5.1.9（@redocly/openapi-core 精确 pin，供 openapi-typescript）
+  # 顶成 ESM-only 的 11.x 而搞挂 `pnpm gen:api`——故只约束受害区间（同
+  # brace-expansion 先例）。i18next-cli 放开 pin 之前这条是常驻补丁。
+  # 仅构建/工具链，不进生产 bundle。
+  "minimatch@>=11.0.6 <=11.0.9": 11.0.10
   # 待修（暂留 Dependabot 告警；上游无修复版）：braces <= 3.0.3 深层嵌套 pattern
   # 栈耗尽 DoS——CVE-2026-93687 / GHSA-vfj7-8cjw-p6xm，shadcn → fast-glob → micromatch
   # 链。patched 为 null，无法 override；待上游发布修复版后再补 override。
