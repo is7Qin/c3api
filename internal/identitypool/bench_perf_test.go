@@ -41,18 +41,19 @@ const (
 	buildPerfReps = 3
 
 	// buildPerfRatioMax 是**主判据**：每会话建池成本必须与 K 无关，允许 K=1024 比
-	// K=8 慢 3 倍。它只拦「每会话成本 ∝ K」的超线性放大（灵敏度 ≈1 ns/元素；空转
+	// K=8 慢 2 倍。它只拦「每会话成本 ∝ K」的超线性放大（灵敏度 ≈1 ns/元素；空转
 	// `for range k {}` 只有 1.576 ⇒ **不**红，别拿那种写法当灵敏度证据）。
 	//
-	// 余量与临界性都是实测的（2026-12-06，本机 16 逻辑核，`-p 1` 单跑）：
-	//   - 无回归时比值 0.96–1.07（7 个采样，含 8 个忙循环满载那一组），阈值 3 有
-	//     ~2.7× 余量 ⇒ 不会因负载假红；
-	//   - `-overlay` 变异「每会话多 k 次算术」的比值是 **2.71–3.16（7 个采样：3 红
-	//     4 绿）**——判据对「每会话恰多 1 次算术/元素」这个量级只是**临界灵敏度**
-	//     （k8 那个分母随整机频率漂 ±20%，而 ∝K 信号的理论值是 ~3.4），每会话多
-	//     ≥2 次算术/元素的回归才可靠转红。收紧阈值或拉大 K 间距属 spec 未决项，
-	//     别在本文件里单方面改。
-	buildPerfRatioMax = 3.0
+	// 阈值 2 是三轮实测夹出来的（比值 = 每会话成本 k1024 / k8，2026-12-06，本机 16
+	// 逻辑核，`-p 1` 单跑，`-count=3/-count=7`）：
+	//   - **噪声上界**：无回归时基线比值 **0.895–1.088**（7 个采样，含 8 个忙循环
+	//     满载那一组）⇒ 阈值 2 对噪声最大值 **1.088** 有 **84% 余量**；
+	//   - **信号下界**：`-overlay` 变异「每会话多 k 次算术」的比值 **2.24–3.16**
+	//     （7 次采样）⇒ 阈值 2 对信号最低值 **2.24** 仍有 **≥12% 余量**；
+	//
+	// ⇒ 2 落在两者之间且偏向「宁可误红」。旧阈值 3 只有 3–4/7 会转红（余下的被 k8
+	// 分母的噪声吃掉），别退回去。
+	buildPerfRatioMax = 2.0
 
 	// buildPerfPerSessionCeilingNS 是**量级 tripwire**：两个 K 的每会话成本都必须 ≤6 µs。
 	//
@@ -63,16 +64,20 @@ const (
 	buildPerfPerSessionCeilingNS = 6000.0
 )
 
-// bestOf 跑 n 次 bench 取最优（「多次取最优」：并发环境下单次读数受调度噪声影响大）。
+// bestOf 从已经采到的读数里取 ns/op 最小的一次（「多次取最优」：并发环境下单次读数受
+// 调度/频率噪声影响大，取最优比取均值稳）。
 //
 // **这是一份有意复制的第二份**：`internal/protoconv/toolschema_perf_gate_test.go:24-34`
 // 有一份同形实现（其余 perf 门里还有几份）。别来"去重"——perf 门是**测量**而不是
 // 夹具，为了 10 行取最优循环新增一条共享测试工具边，等于让几个包的判据同步漂；
 // 仓内「排空惯用法 billing 与 usage 各写一份」是同一个先例。
-func bestOf(n int, f func() testing.BenchmarkResult) testing.BenchmarkResult {
-	best := f()
-	for i := 1; i < n; i++ {
-		cur := f()
+//
+// 与 protoconv 那一份的差别只在入参形态：那一份收「采样函数」（分块采样时现取现比），
+// 本包要**交错**采样（见 buildPerSessionPair），两个 K 的样本各自落列，所以这一份收
+// 样本列。判据口径相同，合并两者没有收益。
+func bestOf(rs []testing.BenchmarkResult) testing.BenchmarkResult {
+	best := rs[0]
+	for _, cur := range rs[1:] {
 		if cur.NsPerOp() < best.NsPerOp() {
 			best = cur
 		}
@@ -80,26 +85,40 @@ func bestOf(n int, f func() testing.BenchmarkResult) testing.BenchmarkResult {
 	return best
 }
 
-// buildPerSessionNS 测一次建池，折算成**每会话**纳秒（bestOf(buildPerfReps) 取最优）。
+// buildOnce 跑一次 `testing.Benchmark` 建池（自带 ≥1 s 自标定）。
+func buildOnce(spec Spec) testing.BenchmarkResult {
+	return testing.Benchmark(func(rb *testing.B) {
+		rb.ReportAllocs()
+		for i := 0; i < rb.N; i++ {
+			_ = Resize(nil, spec, nil)
+		}
+	})
+}
+
+// buildPerSessionPair 测两个 K 的**每会话**建池纳秒，交错采样后各取最优。
 //
 // 折算而不是比总量：K=1024 的总耗时天然是 K=8 的 ~128 倍，只有除回会话数才是与容量
 // 无关的量——判据 1 就是拿这两个折算值相比。
-func buildPerSessionNS(t *testing.T, k int) float64 {
+//
+// **交错采样**（判据设计）：每轮相邻测 k=8 与 k=1024，再各自取 buildPerfReps 轮的最优
+// 值相除。整机的频率/负载漂移在同一轮里对两组同向作用，比值比分块采样更紧（实测交错
+// 0.994–1.060，同条件分块 0.895–1.088）——阈值的噪声余量就是按这个区间算的。
+func buildPerSessionPair(t *testing.T) (small, big float64) {
 	t.Helper()
-	spec := buildSpec(k)
-	res := bestOf(buildPerfReps, func() testing.BenchmarkResult {
-		return testing.Benchmark(func(rb *testing.B) {
-			rb.ReportAllocs()
-			for i := 0; i < rb.N; i++ {
-				_ = Resize(nil, spec, nil)
-			}
-		})
-	})
-	return float64(res.NsPerOp()) / float64(k)
+	specSmall, specBig := buildSpec(buildPerfSmallK), buildSpec(buildPerfMaxK)
+	smallRs := make([]testing.BenchmarkResult, 0, buildPerfReps)
+	bigRs := make([]testing.BenchmarkResult, 0, buildPerfReps)
+	for i := 0; i < buildPerfReps; i++ {
+		smallRs = append(smallRs, buildOnce(specSmall))
+		bigRs = append(bigRs, buildOnce(specBig))
+	}
+	small = float64(bestOf(smallRs).NsPerOp()) / float64(buildPerfSmallK)
+	big = float64(bestOf(bigRs).NsPerOp()) / float64(buildPerfMaxK)
+	return small, big
 }
 
-// TestPoolBuildPerSessionCost 建池耗时门禁：每会话成本必须与 K 无关（比例 ≤3），并且
-// 落在量级 tripwire（≤6 µs/session）之内，失败信息同时打印两组读数与比值。
+// TestPoolBuildPerSessionCost 建池耗时门禁：每会话成本必须与 K 无关（比值 ≤2，交错采样
+// 各取最优），并且落在量级 tripwire（≤6 µs/session）之内，失败信息同时打印两组读数与比值。
 //
 // **盲区（必须与本门一起读，别把它当成"耗时全兜住了"）**：小于 13× 的**恒定**每会话
 // 劣化（不对 K 放大）本门不判——那需要在 6 µs 与基线 0.42 µs 之间取一个与 `NewSession`
@@ -116,8 +135,7 @@ func buildPerSessionNS(t *testing.T, k int) float64 {
 // 不并行：仓内测试一律不并行（AGENTS.md），本门还依赖「`-p 1` 单跑」这条由脚本保证
 // 的纪律——两者缺一，读数就回到"与别的包抢 CPU"的老问题上。
 func TestPoolBuildPerSessionCost(t *testing.T) {
-	small := buildPerSessionNS(t, buildPerfSmallK)
-	big := buildPerSessionNS(t, buildPerfMaxK)
+	small, big := buildPerSessionPair(t)
 	ratio := big / small
 
 	// 功能断言：两种模式下都必须成立（池真的按 K 建出来了、可认领）。

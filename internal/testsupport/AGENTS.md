@@ -20,13 +20,14 @@ export TEST_REQUIRE_PG=1
 go run ./internal/testsupport/pgtestctl precheck    # 连接 / 权限 / 模板
 go run ./internal/testsupport/pgtestctl sweep       # 清理残留模板库
 
-go test -p 4 -timeout 25m -count=1 ./internal/... ./cmd/... ./pkg/...
+go test -p 8 -timeout 25m -count=1 ./internal/... ./cmd/... ./pkg/...
 ```
 
 ## 陷阱
 
-- **`-p 4`，不要 `-p 8`**：`TestPoolBuildAllocCeilings` 在 `-p 8` 下偶发失败，**基线可复现**
-  （既有 flake，与本仓库的逻辑无关）。
+- **`-p 8` 可用，不需要对症降并行度**：`TestPoolBuildAllocCeilings` 的耗时判据已经搬进
+  `//go:build perf` 的 `TestPoolBuildPerSessionCost`（`scripts/test.sh` 末尾以 `-p 1` 单跑），
+  默认遍只留与负载无关的分配/字节上界 ⇒ 并行跑默认遍不再受机器/负载噪声影响。
 - **缺 `TEST_DATABASE_URL` 时 `pgtest` 自身会红**（`is not a full DSN`）——前置条件缺失，不是 bug。
 - 异常中断会留下 `c3api_test_template_<hash>`，用 `sweep` 清。
 
