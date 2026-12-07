@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
@@ -51,7 +52,14 @@ func TestSserelayCompletedUsageLongLine(t *testing.T) {
 	}))
 	require.Equal(t, int64(5), it, "可计费输入提取成功 = 10 − cached 5（长行 Data 全量 → usage 不落空 → 计费不归零）")
 	require.Equal(t, int64(20), ot)
-	require.Equal(t, int64(30), it+cr+ot, "gross 输入 + 输出 = 上游 total 30（buildLog 口径分量）")
+	// 上游 fixture 自己声明的 total_tokens 是**独立来源**：usageTuple 没有 total 字段、
+	// responsesCompletedUsage 也拿不到它，所以这个数只能从 fixture 里读回来。断言的左值
+	// 因此不与右值同源——钉的是「上游算出的总额」与「本地按分量重算的 gross」相等，任一侧
+	// 口径漂移（漏 cr/cc、把净额当总额）都会红；它也不是邻行绝对定点值的推论（上一版把
+	// 30 写成字面量，等于由 it/ot/cr 三行推出，零判别力）。本用例无 cache_write 分量
+	// （cc 恒 0），右值写 it+cr+ot。
+	upstreamTotal := gjson.Get(payload, "response.usage.total_tokens").Int()
+	require.Equal(t, upstreamTotal, it+cr+ot, "gross 输入 + 输出 == 上游 total_tokens")
 	require.Equal(t, int64(5), cr, "input_tokens_details.cached_tokens")
 	require.Equal(t, src, rec.Body.String(), "长行字节必须完整原样转发")
 }
