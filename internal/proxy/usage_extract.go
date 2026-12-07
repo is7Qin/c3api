@@ -193,7 +193,10 @@ func scanAnthropicUsageFrame(data []byte, inMessage bool) (anthropicUsageFrame, 
 		case 23: // cache_read_input_tokens
 			if seen&seenCacheRead == 0 && bytes.Equal(key, cacheReadInputTokensKeyBytes) {
 				seen |= seenCacheRead
-				f.cr, _ = scanIntValueOK(val)
+				// 读点 2/4：缓存读在这里归一非负（cc 不走这里——扁平 total 由
+				// mergeCacheState 只增不减吸收，明细负值由 finalize 吞掉）。
+				v, _ := scanIntValueOK(val)
+				f.cr = nonNeg(v)
 			}
 		case 27: // cache_creation_input_tokens（扁平 total）
 			if seen&seenCacheCreate == 0 && bytes.Equal(key, cacheCreationInputTokensKeyBytes) {
@@ -434,6 +437,30 @@ func usageInterval(data []byte, usageKey []byte) ([]byte, bool) {
 	return raw, true
 }
 
+// nonNeg 缓存分量的**唯一非负归一实现**（spec 2026-12-07-stats-cache-backlog
+// D9）：上游可下发负的 `cached_tokens` / `cache_write_tokens` /
+// `cache_read_input_tokens`（`scanIntValueOK` 与 gjson 都接受 `-N`），而
+// `AttemptOutcome.Validate()` 要求 token 分量 ≥0——负缓存值会让 chat 车道
+// （`caller_chat_outcome.go`）与 WS 轮（`ws_report.go`）在 `buildLog` 之前就
+// 报错、**整行 usage_logs 不落**（codex HTTP 的错误被丢弃，行照落但列仍为负）。
+// 因此归一必须发生在 token 解析处，且只在**四个读点**发生：
+//
+//  1. `usageFieldsFromInterval` 的 cr/cc（流式 chat/responses 共用）；
+//  2. `scanAnthropicUsageFrame` 的 case 23（cache_read_input_tokens）；
+//  3. `chatUsageFromResponse` 的 cr/cc（非流式）；
+//  4. `responsesUsageFromResponse` 的 cr/cc（非流式）。
+//
+// **禁止**在 `buildLog`、`usageTuple` 构造点或 `AttemptUsage` 再加第二处钳制：
+// 与提取同源才能保住恒等式
+// `TotalTokens = InputTokens + CacheReadTokens + CacheCreationTokens + OutputTokens`
+// （`buildLog` 只合成）。热路径零分配（一次整数比较，可内联）。
+func nonNeg(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
 // deductCacheTokens OpenAI 族输入归一（spec 2026-08-25；2026-09-29 P0-2 纳入
 // cache_write）：OpenAI 语义 input_tokens 为 gross，cached_tokens ⊆ input_tokens
 // 且 cache_write_tokens ⊆ input_tokens（唯一口径见 internal/protoconv/protoconv.go
@@ -442,6 +469,11 @@ func usageInterval(data []byte, usageKey []byte) ([]byte, bool) {
 // 重复计费）。Anthropic 语义 cache_read ∉ input_tokens（net），不经本函数。
 // 病态上游 cr+cc > it → 钳 0 防负车道（cr/cc 原样保留）。cr/cc 均缺失或 ≤0 →
 // 恒等（负值视同缺失）。
+//
+// **职责不变**：本函数只算净额。函数体里的 cr/cc 非负钳制是**防御性副本**
+// ——调用方现在一律传入已归一的非负值（见 nonNeg 的四个读点），这里再钳一次
+// 只是为了让「净额计算」本身对任意入参成立（`cache = cr + cc` 不会因负值
+// 反向放大 it）；**不是**归一入口，别把它当唯一钳点。
 func deductCacheTokens(it, cr, cc int64) int64 {
 	if cr < 0 {
 		cr = 0
@@ -479,8 +511,10 @@ func usageFieldsFromInterval(raw []byte, itKey, otKey, crKey []byte) usageTuple 
 	u.it = scanFieldInt64(raw, itKey)
 	u.ot = scanFieldInt64(raw, otKey)
 	if s, e, ok := scanKeyValue(raw, crKey); ok {
-		u.cr = scanFieldInt64(raw[s:e], cachedTokensKeyBytes)
-		u.cc = scanFieldInt64(raw[s:e], cacheWriteTokensKeyBytes)
+		// 读点 1/4（流式共用）：**赋值即钳后值**——返回值就是归一结果，下游
+		// （含 deductCacheTokens 与 buildLog）不再有第二处钳制。
+		u.cr = nonNeg(scanFieldInt64(raw[s:e], cachedTokensKeyBytes))
+		u.cc = nonNeg(scanFieldInt64(raw[s:e], cacheWriteTokensKeyBytes))
 	}
 	u.it = deductCacheTokens(u.it, u.cr, u.cc)
 	return u
@@ -589,7 +623,9 @@ func chatUsageFromResponse(data []byte) (it, ot, cr, cc int64) {
 		return 0, 0, 0, 0
 	}
 	it, ot = u.Get("prompt_tokens").Int(), u.Get("completion_tokens").Int()
-	cr, cc = u.Get("prompt_tokens_details.cached_tokens").Int(), u.Get("prompt_tokens_details.cache_write_tokens").Int()
+	// 读点 3/4（非流式 chat）：gjson 直读的缓存分量在这里归一，钳后值即返回。
+	cr = nonNeg(u.Get("prompt_tokens_details.cached_tokens").Int())
+	cc = nonNeg(u.Get("prompt_tokens_details.cache_write_tokens").Int())
 	return deductCacheTokens(it, cr, cc), ot, cr, cc
 }
 
@@ -603,7 +639,9 @@ func responsesUsageFromResponse(data []byte) (it, ot, cr, cc int64) {
 		return 0, 0, 0, 0
 	}
 	it, ot = u.Get("input_tokens").Int(), u.Get("output_tokens").Int()
-	cr, cc = u.Get("input_tokens_details.cached_tokens").Int(), u.Get("input_tokens_details.cache_write_tokens").Int()
+	// 读点 4/4（非流式 responses）：同上，归一在读取处、返回钳后值。
+	cr = nonNeg(u.Get("input_tokens_details.cached_tokens").Int())
+	cc = nonNeg(u.Get("input_tokens_details.cache_write_tokens").Int())
 	return deductCacheTokens(it, cr, cc), ot, cr, cc
 }
 

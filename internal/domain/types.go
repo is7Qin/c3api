@@ -901,7 +901,7 @@ type UsageLog struct {
 	PriceInputMillis         *int64 // 输入单价快照（每 M token 毫分）
 	OutputTokens             int64  // 输出 token（图片生成含 image output tokens——已并入）
 	PriceOutputMillis        *int64 // 输出单价快照（每 M token 毫分）
-	TotalTokens              int64  // 含 image tokens、不含 call_count（口径不变）
+	TotalTokens              int64  // 含 image tokens、不含 call_count；口径见 proxy.buildLog（gross 输入 + 输出，缓存分量在解析处归一非负）
 	CacheReadTokens          int64  // 缓存读取 token（跨协议归一化，sub2api 计费语义）
 	PriceCacheReadMillis     *int64 // 缓存读单价快照；nil = 无缓存读或无缓存价
 	CacheCreationTokens      int64  // 缓存写入 token（OpenAI ephemeral 5m/1h 聚合）

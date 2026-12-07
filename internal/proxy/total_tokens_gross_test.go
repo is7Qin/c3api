@@ -138,3 +138,118 @@ func TestUpstreamTotalIsNotPassedThrough(t *testing.T) {
 	require.Equal(t, int64(20), l.OutputTokens)
 	require.Equal(t, int64(30), l.TotalTokens, "= 5 + 3 + 2 + 20（不是上游 9999，也不是双计的 35）")
 }
+
+// —— 负缓存计数归一（spec 2026-12-07-stats-cache-backlog §8 A3/A4/A5） ——
+
+// TestUpstreamNegativeCacheTokensAreClamped A3（**responses 车道**）：上游下发负的
+// cached_tokens / cache_write_tokens ⇒ 落库的缓存列是 0，total 仍是 gross 输入 +
+// 输出。
+//
+// 修复前这一行照落但列是负的（cr=-3、cc=-9 ⇒ total = 10 − 3 − 9 + 20 = 18）：
+// responses 非流式的负缓存值不会丢行，只会写出脏列。钳后 cr=cc=0 ⇒ total = 30。
+// 恒等式由**返回行字段**推导（不是重算字面量），任一处改写都会红。
+func TestUpstreamNegativeCacheTokensAreClamped(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "resp_neg", "object": "response", "model": "gpt-4o", "status": "completed", "output": []any{},
+			"usage": map[string]any{
+				"input_tokens": 10, "output_tokens": 20, "total_tokens": 30,
+				"input_tokens_details": map[string]any{"cached_tokens": -3, "cache_write_tokens": -9},
+			},
+		})
+	}))
+	defer up.Close()
+	store := &captureLogStore{}
+	p := newTestProxyFormatLogs(t, up.URL, domain.FormatOpenAIResponses, store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hi"}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleResponses(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1, "responses 车道恰好 1 行")
+	l := store.logs[0]
+	require.Equal(t, int64(10), l.InputTokens, "净额 = input 10 − 0 − 0（负缓存值不反向放大净输入）")
+	require.Zero(t, l.CacheReadTokens, "负 cached_tokens 在解析处归一为 0")
+	require.Zero(t, l.CacheCreationTokens, "负 cache_write_tokens 在解析处归一为 0")
+	require.Equal(t, int64(20), l.OutputTokens)
+	require.Equal(t, int64(30), l.TotalTokens, "= 10 + 0 + 0 + 20（gross 输入 + 输出；修复前为 18）")
+	require.Equal(t, l.TotalTokens, l.InputTokens+l.CacheReadTokens+l.CacheCreationTokens+l.OutputTokens,
+		"恒等式由返回行字段推导")
+}
+
+// TestChatLaneNegativeCacheTokensStillLogs A4（**chat 车道**，C1 的回归锚点）：
+// 同一组负缓存值不再让整行消失。
+//
+// 机制：`AttemptOutcome.Validate()` 要求 token 分量 ≥0，而
+// `reportChatOutcome`（caller_chat_outcome.go）在 `buildLog` **之前**就
+// `return err` ⇒ 修复前该请求 `rows == 0`（实测）。归一挪到解析处后
+// `AttemptUsage.CacheReadTokens/CacheCreationTokens` 已非负，行照落。
+// 变异（还原任一读点的钳制）⇒ `rows == 0` 红。
+func TestChatLaneNegativeCacheTokensStillLogs(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "chatcmpl-neg", "object": "chat.completion", "model": "gpt-4o",
+			"choices": []any{map[string]any{
+				"index": 0, "finish_reason": "stop",
+				"message": map[string]any{"role": "assistant", "content": "hi"},
+			}},
+			"usage": map[string]any{
+				"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30,
+				"prompt_tokens_details": map[string]any{"cached_tokens": -3, "cache_write_tokens": -9},
+			},
+		})
+	}))
+	defer up.Close()
+	store := &captureLogStore{}
+	p := newTestProxyFormatLogs(t, up.URL, domain.FormatOpenAIChat, store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1, "负缓存值不得再让 chat 车道整行不落（修复前 rows=0）")
+	l := store.logs[0]
+	require.Equal(t, int64(10), l.InputTokens, "行确实带着解析结果落库（不是零值占位）")
+	require.Zero(t, l.CacheReadTokens, "负 cached_tokens 在解析处归一为 0")
+	require.Zero(t, l.CacheCreationTokens, "负 cache_write_tokens 在解析处归一为 0")
+	require.Equal(t, int64(20), l.OutputTokens)
+}
+
+// TestBuildLogAllocs A5：`buildLog` 仍只分配返回的 `*domain.UsageLog`（1 alloc）。
+//
+// `u` 传值（GC 削减 指针逃逸）是既有优化，不能因为任何改动多出第二次分配；本门
+// 钉住「合成点没有引入装箱/中间对象」。变异：把 `&domain.UsageLog{…}` 先赋给
+// 接口或切片再返回 ⇒ 2 allocs 红。
+func TestBuildLogAllocs(t *testing.T) {
+	p := &Proxy{}
+	start := time.Now()
+	u := usageTuple{
+		it: 10, ot: 20, cr: 3, cc: 4, cc1h: 2, calls: 1,
+		tools: domain.ToolCallCounts{WebSearch: 1},
+	}
+	n := testing.AllocsPerRun(100, func() {
+		_ = p.buildLog("req-alloc", 1, 2, "m", "mm", domain.FormatOpenAIChat, 200, domain.ErrNone, u, start)
+	})
+	require.Equal(t, 1.0, n, "buildLog 只分配返回的 UsageLog 指针一次")
+}
