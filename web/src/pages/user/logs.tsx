@@ -2,7 +2,7 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-import { useMemo, useState } from 'react'
+import { Fragment, useMemo, useState } from 'react'
 import { ArrowDown, ArrowUp, FileText, RotateCcw } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Badge } from '@/components/ui/badge'
@@ -21,6 +21,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useCursorLogs } from '@/components/use-cursor-logs'
 import { defaultLogRange, fmtTokens, formatCost, formatDateTime, toRFC3339 } from '@/components/fmt'
+import { cacheWriteDisplay, cacheWritePriceSegments } from '@/lib/cache-write-display'
 import { userApi } from '@/lib/api/client'
 import type { MyErrLogParams, MyUsageLogParams } from '@/lib/api/client'
 import { useDebounced } from '@/lib/use-debounced'
@@ -290,7 +291,11 @@ export default function UserLogs() {
             </TableHeader>
             <TableBody className="[&_td]:py-3">
               {tab === 'usage'
-                ? (visibleRows as UsageLog[]).map(l => (
+                ? (visibleRows as UsageLog[]).map(l => {
+                  // 缓存写展示口径（合计/子集/价区分支）唯一在 lib/cache-write-display——两页共用同一形状
+                  const cacheWrite = cacheWriteDisplay(l.CacheCreationTokens, l.CacheCreation1hTokens)
+                  const cacheWritePrices = cacheWritePriceSegments(cacheWrite, l.PriceCacheCreationMillis, l.PriceCacheCreation1hMillis)
+                  return (
                 <TableRow key={l.ID}>
                   <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{formatDateTime(l.CreatedAt)}</TableCell>
                   {/* 鉴权归属 Key（管理端同款）：#KeyID；0 = 无鉴权 */}
@@ -362,24 +367,40 @@ export default function UserLogs() {
                                   </span>
                                 </div>
                               ) : null}
-                              {l.CacheCreationTokens ? (
-                                <div className="flex items-center justify-between gap-6">
-                                  <span className="text-muted-foreground">{t('logs.tokens.cacheWrite')}</span>
-                                  <span className="flex items-baseline gap-2">
-                                    <span className="font-medium tabular-nums">{l.CacheCreationTokens.toLocaleString()}</span>
-                                    {l.PriceCacheCreationMillis != null && <span className="text-[11px] tabular-nums text-muted-foreground">{fmtPricePerM(l.PriceCacheCreationMillis)}</span>}
-                                  </span>
-                                </div>
-                              ) : null}
-                              {/* 1h TTL 明细行：>0 才展示（空行不占视觉；spec cache-ttl-billing R4.7） */}
-                              {l.CacheCreation1hTokens ? (
-                                <div className="flex items-center justify-between gap-6">
-                                  <span className="text-muted-foreground">{t('logs.tokens.cacheWrite1h')}</span>
-                                  <span className="flex items-baseline gap-2">
-                                    <span className="font-medium tabular-nums">{l.CacheCreation1hTokens.toLocaleString()}</span>
-                                    {l.PriceCacheCreation1hMillis != null && <span className="text-[11px] tabular-nums text-muted-foreground">{fmtPricePerM(l.PriceCacheCreation1hMillis)}</span>}
-                                  </span>
-                                </div>
+                              {/* 缓存写：合计与其中 1h 是「整体 vs 子集」，单行分组展示，删掉旧的独立
+                                  「缓存写 1h」行（两行同数字并列会被读成两笔计费）。子集/价区判定唯一在
+                                  lib/cache-write-display——admin/user 两页只保留同形 JSX。 */}
+                              {cacheWrite ? (
+                                <>
+                                  <div className="flex items-center justify-between gap-6">
+                                    <span className="text-muted-foreground">{t('logs.tokens.cacheWrite')}</span>
+                                    {/* flex-wrap：拆分行比纯 5m 宽（tooltip 上限 max-w-xs），挤出时按片段换行而不是溢出卡片 */}
+                                    <span className="flex flex-wrap items-baseline justify-end gap-2">
+                                      <span className="font-medium tabular-nums">{cacheWrite.total.toLocaleString()}</span>
+                                      {cacheWrite.hasOneHour && (
+                                        <span className="text-[11px] tabular-nums text-muted-foreground">
+                                          {t('logs.tokens.cacheWriteBreakdown', { fiveMin: cacheWrite.fiveMin.toLocaleString(), oneHour: cacheWrite.oneHour.toLocaleString() })}
+                                        </span>
+                                      )}
+                                      {cacheWritePrices.map((seg, i) => (
+                                        <Fragment key={seg.kind}>
+                                          {i > 0 && <span className="text-muted-foreground/40">·</span>}
+                                          <span className="text-[11px] tabular-nums text-muted-foreground">
+                                            {seg.kind === 'bare'
+                                              ? fmtPricePerM(seg.millis)
+                                              : seg.kind === 'avg'
+                                                ? t('logs.tokens.cacheWriteAvg', { price: fmtPricePerM(seg.millis) })
+                                                : t('logs.tokens.cacheWriteOneHourUnit', { price: fmtPricePerM(seg.millis) })}
+                                          </span>
+                                        </Fragment>
+                                      ))}
+                                    </span>
+                                  </div>
+                                  {/* 子集不重复计费 + 均价只是审计快照：整行小号灰字（非 justify 行） */}
+                                  {cacheWrite.hasOneHour && (
+                                    <div className="text-[11px] leading-snug text-muted-foreground">{t('logs.tokens.cacheWriteHint')}</div>
+                                  )}
+                                </>
                               ) : null}
                               </>)}
                               {l.CallCount != null && l.CallCount > 0 && l.PricePerCallMillis != null && (
@@ -450,7 +471,8 @@ export default function UserLogs() {
                     <span className="block truncate font-mono text-xs text-muted-foreground" title={l.ClientIP}>{l.ClientIP ?? '—'}</span>
                   </TableCell>
                 </TableRow>
-                ))
+                )
+                })
                 : (visibleRows as ErrLog[]).map(l => (
                 <TableRow key={l.ID}>
                   <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{formatDateTime(l.CreatedAt)}</TableCell>

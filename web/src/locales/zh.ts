@@ -1238,11 +1238,14 @@ export default {
       "total": "总计",
       "cacheRead": "缓存读",
       "cacheWrite": "缓存写",
-      "cacheWrite1h": "缓存写 1h",
       "rawCost": "原始成本",
       "calls": "按次",
       "unitImage": "张",
-      "unitCall": "次"
+      "unitCall": "次",
+      "cacheWriteBreakdown": "（其中 5m {{fiveMin}} · 1h {{oneHour}}）",
+      "cacheWriteAvg": "均价 {{price}}",
+      "cacheWriteOneHourUnit": "1h 单价 {{price}}",
+      "cacheWriteHint": "1h 是缓存写合计的子集，不重复计费；费用按 5m / 1h 各自单价计算，均价仅为审计快照。"
     },
     "latency": {
       "ttft": "TTFT",
