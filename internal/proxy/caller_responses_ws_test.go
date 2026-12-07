@@ -743,7 +743,7 @@ func TestSniffResponsesCompletedUnified(t *testing.T) {
 	// 命中：completed 帧完整 usage → 5 计数正确
 	u, ok := sniffResponsesCompletedUsage([]byte(responsesWSCompletedFrame))
 	require.True(t, ok)
-	require.Equal(t, usageTuple{it: 2, ot: 5, tt: 11, cr: 1, cc: 3}, u, "it'=线上 input 6−cached 1−cache_write 3（归一后）；tt 不变")
+	require.Equal(t, usageTuple{it: 2, ot: 5, cr: 1, cc: 3}, u, "it'=线上 input 6−cached 1−cache_write 3（归一后）；total 由 buildLog 合成")
 
 	// 未命中：流式中间帧零解析直转
 	_, ok = sniffResponsesCompletedUsage([]byte(`{"type":"response.output_text.delta","delta":"hi"}`))

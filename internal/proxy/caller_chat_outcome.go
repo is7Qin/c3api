@@ -92,7 +92,7 @@ func (p *Proxy) reportChatOutcome(ctx context.Context, outcome AttemptOutcome, s
 		// BusinessFrameSent（chatOutcomeForAbort 的 sent 形参），不另造计数器。
 		status, et, health = f.Status, f.ET, timeoutHealth(f, outcome.BusinessFrameSent)
 	}
-	u := usageTuple{it: outcome.Usage.InputTokens, ot: outcome.Usage.OutputTokens, tt: outcome.Usage.InputTokens + outcome.Usage.OutputTokens, cr: outcome.Usage.CacheReadTokens, cc: outcome.Usage.CacheCreationTokens}
+	u := usageTuple{it: outcome.Usage.InputTokens, ot: outcome.Usage.OutputTokens, cr: outcome.Usage.CacheReadTokens, cc: outcome.Usage.CacheCreationTokens}
 	if outcome.Timing.TTFTMS != nil {
 		ctx = context.WithValue(ctx, ctxKeyTTFT{}, outcome.Timing.TTFTMS)
 	}

@@ -1002,6 +1002,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
+| `TotalTokens` | int64 | **gross 输入 + 输出** = `InputTokens` + `CacheReadTokens` + `CacheCreationTokens` + `OutputTokens`（`InputTokens` 是净额）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），**不回填** |
 | `Cost` | int64 | 计费成本（**毫分**，1 USD = 100,000 毫分）；放行路径行可为 0（免费分组/0 token） |
 | `RawCost` | int64 | 原始成本（**毫分**，乘倍率前——免费组 `Cost`=0 但 `RawCost` 有值，"实际消耗"口径）；bill 未装配/无价防御路径恒 0 |
 | `CallCount` | int64 | 按次分量计数：图片生成 = 张数、search = 1；**不入** `TotalTokens`；0 = 无按次分量 |
@@ -1094,6 +1095,8 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 
 - `Cost` / `RawCost`（float64 **USD**）= 内部毫分 /1e5，与价格 API、`/api/admin/overview` 口径一致（破坏性变更：旧版为毫分 int64）。`RawCost` 是乘倍率前的"实际消耗"口径（免费组 `Cost` 为 0 但 `RawCost` 有值）。
 - `CallCount` = 按次调用计数（图片生成张数 / search 次数；**不入** `TotalTokens`）。
+- `TotalTokens` = **gross 输入 + 输出** = `InputTokens` + `CacheReadTokens` + `CacheCreationTokens` + `OutputTokens`（`InputTokens` 是**净额**，不是总输入）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），**不回填**，故本序列存在跨期跳变。
+- 缓存命中率 = `CacheReadTokens / (InputTokens + CacheReadTokens + CacheCreationTokens)`（分母是**总输入**，不是 `InputTokens`；前端派生量，契约无此字段）。
 - `TTFTAvgMS` = `TTFTTotalMS / TTFTCount`（无样本 0）；`TTFTMaxMS` 最大值。
 
 `StatTopEntry` 字段：`EntityType` / `EntityID` + 与 trend 同名的计数与 `Cost` / `RawCost`（USD）+ `TTFTAvgMS` / `TTFTMaxMS`。

@@ -48,7 +48,7 @@ func TestRoundFSMTransitions(t *testing.T) {
 	require.Equal(t, RoundCompletedWithUsage, rd.state)
 	require.Equal(t, int64(3), rd.usage.it)
 	require.Equal(t, int64(4), rd.usage.ot)
-	require.Equal(t, int64(7), rd.usage.tt)
+	require.Equal(t, int64(7), rd.usage.it+rd.usage.cr+rd.usage.cc+rd.usage.ot, "gross 输入 + 输出 = 7（total 由 buildLog 合成）")
 
 	require.False(t, rd.observeCompleted(p, completed, sel), "同一轮第二次 ⇒ 不结算")
 	require.Equal(t, RoundInvalidDuplicate, rd.state)
@@ -114,7 +114,7 @@ func TestRoundG16dSettleTwiceIsIdempotent(t *testing.T) {
 	ctx := context.WithValue(context.Background(), ctxKeyReqMeta{}, rm)
 
 	rd := newRound(newReqID(), time.Now())
-	l := withCommit(logWithCtx(ctx, p.buildRoundLog(rd, 10, sel.AccountID, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, usageTuple{it: 2, ot: 2, tt: 4})), CommitResponseStarted)
+	l := withCommit(logWithCtx(ctx, p.buildRoundLog(rd, 10, sel.AccountID, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, usageTuple{it: 2, ot: 2})), CommitResponseStarted)
 
 	rd.settle(p, sel, l)
 	require.True(t, rd.billingSettled, "首次结算置位")

@@ -1764,9 +1764,11 @@ type OverviewSummary struct {
 	OutputTokens int64   `json:"output_tokens"`
 
 	// RawCostUsd 今日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值）
-	RawCostUsd  float64 `json:"raw_cost_usd"`
-	Requests    int64   `json:"requests"`
-	TotalTokens int64   `json:"total_tokens"`
+	RawCostUsd float64 `json:"raw_cost_usd"`
+	Requests   int64   `json:"requests"`
+
+	// TotalTokens 今日 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+	TotalTokens int64 `json:"total_tokens"`
 
 	// TtftAvgMs TTFT 均值（ttft_total_ms / ttft_count，查询侧 Go 除）
 	TtftAvgMs float64 `json:"ttft_avg_ms"`
@@ -1797,7 +1799,7 @@ type OverviewTrend struct {
 	RawCostUsd float64 `json:"raw_cost_usd"`
 	Requests   int64   `json:"requests"`
 
-	// Tokens 当日总 token（usage_stats total_tokens 列聚合）
+	// Tokens 当日 usage_stats total_tokens 列聚合。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	Tokens int64 `json:"tokens"`
 
 	// TtftAvgMs 当日 TTFT 均值（查询侧 Go 除）
@@ -2925,7 +2927,9 @@ type StatTopEntry struct {
 	RequestCount *int64   `json:"RequestCount,omitempty"`
 	TTFTAvgMS    *float64 `json:"TTFTAvgMS,omitempty"`
 	TTFTMaxMS    *int64   `json:"TTFTMaxMS,omitempty"`
-	TotalTokens  *int64   `json:"TotalTokens,omitempty"`
+
+	// TotalTokens 窗口内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+	TotalTokens *int64 `json:"TotalTokens,omitempty"`
 }
 
 // StatTopEntryEntityType defines model for StatTopEntry.EntityType.
@@ -2935,14 +2939,18 @@ type StatTopEntryEntityType string
 type StatTrendPoint struct {
 	BucketTime          *time.Time `json:"BucketTime,omitempty"`
 	CacheCreationTokens *int64     `json:"CacheCreationTokens,omitempty"`
-	CacheReadTokens     *int64     `json:"CacheReadTokens,omitempty"`
-	CallCount           *int64     `json:"CallCount,omitempty"`
+
+	// CacheReadTokens 缓存读命中 token；缓存命中率 = CacheReadTokens / (InputTokens + CacheReadTokens + CacheCreationTokens)
+	CacheReadTokens *int64 `json:"CacheReadTokens,omitempty"`
+	CallCount       *int64 `json:"CallCount,omitempty"`
 
 	// Cost 成本 USD（毫分 /1e5）
-	Cost         *float64 `json:"Cost,omitempty"`
-	ErrorCount   *int64   `json:"ErrorCount,omitempty"`
-	InputTokens  *int64   `json:"InputTokens,omitempty"`
-	OutputTokens *int64   `json:"OutputTokens,omitempty"`
+	Cost       *float64 `json:"Cost,omitempty"`
+	ErrorCount *int64   `json:"ErrorCount,omitempty"`
+
+	// InputTokens 净额输入（不含缓存读/写）——不是总输入；总输入（gross）= InputTokens + CacheReadTokens + CacheCreationTokens，缓存命中率分母即它三者之和
+	InputTokens  *int64 `json:"InputTokens,omitempty"`
+	OutputTokens *int64 `json:"OutputTokens,omitempty"`
 
 	// RawCost 原始成本 USD（毫分 /1e5）
 	RawCost      *float64 `json:"RawCost,omitempty"`
@@ -2952,7 +2960,9 @@ type StatTrendPoint struct {
 	TTFTAvgMS *float64 `json:"TTFTAvgMS,omitempty"`
 
 	// TTFTMaxMS TTFT 最大毫秒
-	TTFTMaxMS   *int64 `json:"TTFTMaxMS,omitempty"`
+	TTFTMaxMS *int64 `json:"TTFTMaxMS,omitempty"`
+
+	// TotalTokens 日桶内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens *int64 `json:"TotalTokens,omitempty"`
 }
 
@@ -3173,7 +3183,7 @@ type UsageGatewayStats struct {
 	// Requests 请求数（COUNT(*)）
 	Requests int64 `json:"requests"`
 
-	// TotalTokens 总 token（SUM(total_tokens)）
+	// TotalTokens 总 token（SUM(usage_logs.total_tokens)）。行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens int64 `json:"total_tokens"`
 }
 
@@ -3239,8 +3249,10 @@ type UsageLog struct {
 	RequestID string `json:"RequestID"`
 
 	// TTFTMS 首 token 时间毫秒（流式首 chunk 采集）；非流式/失败/无首 token 路径 = null
-	TTFTMS      *int64 `json:"TTFTMS"`
-	TemplateID  *int64 `json:"TemplateID,omitempty"`
+	TTFTMS     *int64 `json:"TTFTMS"`
+	TemplateID *int64 `json:"TemplateID,omitempty"`
+
+	// TotalTokens 口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens *int64 `json:"TotalTokens,omitempty"`
 
 	// UserID 鉴权归属用户；0 = 无

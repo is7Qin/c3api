@@ -41,7 +41,7 @@ func TestChatOutcomeSuccessIsTerminalResponseStarted(t *testing.T) {
 	defer sel.HandleOrDetached().Release()
 	base := chatDispatchedBase(sel, "req-1", "gpt-4o", time.Now())
 	ttft := int64(12)
-	o := chatOutcomeForSuccess(base, &ttft, usageTuple{it: 5, ot: 7, tt: 12, cr: 1, cc: 2})
+	o := chatOutcomeForSuccess(base, &ttft, usageTuple{it: 5, ot: 7, cr: 1, cc: 2})
 	require.NoError(t, o.Validate())
 	require.Equal(t, ResultSuccess, o.Result)
 	require.Equal(t, CommitResponseStarted, o.Commit)

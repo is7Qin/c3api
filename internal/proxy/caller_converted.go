@@ -101,7 +101,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
 		mapper := protoconv.NewStreamMapper(c.dir)
-		var it, ot, tt, cr, cc, cc1h int64
+		var it, ot, cr, cc, cc1h int64
 		// 缓存写 TTL 跨帧状态（spec 2026-12-01-cache-ttl-billing R1.2，仅 Anthropic
 		// target 有信号；其余 target finalize 恒 0）：明细只在 message_start，
 		// delta 只有扁平 total → 帧内只合并，出口 finalize 一次。
@@ -174,7 +174,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					counts.onFrame(info.Kind, ev.Data)
 					if info.Completed {
 						if t, ok := responsesCompletedUsage(ev.Data); ok {
-							it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
+							it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 						}
 					}
 				case domain.FormatAnthropic:
@@ -201,7 +201,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					// chat 用量只在末帧（choices:[] + usage 对象）出现；中间帧的
 					// usage 键存在但值为 null —— chatStreamUsage 已内建存在判定。
 					if t, ok := chatStreamUsage(ev.Data); ok {
-						it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
+						it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 					}
 				}
 				// 续接入队（W4）：Codex 凭据在上方已分流到 callConvertedCodexResponses，
@@ -226,9 +226,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		}
 		img := counts.imageCount()
 		tools := counts.toolCounts()
-		// TTL 归一前的 tt 口径：成功/失败出口的 usageTuple 都用 it+ot（原实现两处
-		// 各自赋值，现统一在构造前归一，出口共用同一个元组）。
-		tt = it + ot
+		// total 不在此处算（spec 2026-12-07-stats-cache-accounting §2）：usageTuple
+		// 不带 total 字段，唯一计算点在 buildLog（(it+ii)+cr+cc+(ot+io)）。本车道的
+		// it/cr/cc/ot 分量原样交给它合成——成功/失败出口共用下面同一个元组。
 		// 缓存写 TTL 明细只在 Anthropic target 有信号（spec R1.9 形式）：非 Anthropic
 		// target 显式写 cc1h: 0，Anthropic target 写 finalize 后的变量——两分支各自
 		// 构造，不用一个共享字面量 `cc1h: cc1h`（否则未来重构失去「显式 0」保护）。
@@ -238,9 +238,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 车道出口唯一一次归一（R1.2/R1.8）：失败/中止与流式成功出口共用同一
 			// 状态。
 			cc, cc1h = cache.finalize()
-			u = usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
+			u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
 		} else {
-			u = usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: 0, calls: img, tools: tools}
+			u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: 0, calls: img, tools: tools}
 		}
 		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
 		timing := AttemptTiming{LatencyMS: time.Since(start).Milliseconds(), TTFTMS: ttft}
@@ -287,14 +287,14 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		outcome := mergeDispatchBase(ctx, convertedOutcome(reqID, sel, reqModel, opTag, timing, usage, ResultSuccess, 200, CommitResponseStarted, true, true, false))
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, outcome, health)
-		// 成功出口复用同一元组（tt 已在构造前归一为 it+ot）。
+		// 成功出口复用同一元组（total 由 buildLog 按分量合成，见上）。
 		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, u, start)), CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 
 	reqModel := gjson.GetBytes(body, "model").String()
 	var data []byte
-	var it, ot, tt, cr, cc, cc1h int64
+	var it, ot, cr, cc, cc1h int64
 	// 注：这里校验的是**转换后**的请求体（caller.go 先 ConvertRequest 再派发）。
 	// 客户端原始体里的重复 model 键由转换器按 last-wins 收敛成单键，随后必然经过
 	// setModel 改写成路由选定的 sel.Model（两者不同则改写，相同则本就一致），因此
@@ -347,11 +347,11 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	switch target {
 	case domain.FormatAnthropic:
 		au = anthropicUsageFromResponse(data)
-		it, ot, tt, cr, cc, cc1h = au.it, au.ot, au.tt, au.cr, au.cc, au.cc1h
+		it, ot, cr, cc, cc1h = au.it, au.ot, au.cr, au.cc, au.cc1h
 	case domain.FormatOpenAIChat:
-		it, ot, tt, cr, cc = chatUsageFromResponse(data)
+		it, ot, cr, cc = chatUsageFromResponse(data)
 	default:
-		it, ot, tt, cr, cc = responsesUsageFromResponse(data)
+		it, ot, cr, cc = responsesUsageFromResponse(data)
 	}
 	// 宿主工具/图片计数（非流式按 target，与流式同源）：Responses 目标过 imgOn 门；
 	// Anthropic 目标取同帧 scanning 的 tools；chat 目标没有宿主工具信号。
@@ -371,9 +371,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	// 绑定失败与成功出口共用本构造点（两次 finish 之间这些分量不变）。
 	var u usageTuple
 	if target == domain.FormatAnthropic {
-		u = usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
+		u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
 	} else {
-		u = usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: 0, calls: img, tools: tools}
+		u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: 0, calls: img, tools: tools}
 	}
 	conv, err := protoconv.ConvertResponse(data, c.dir)
 	if err != nil {

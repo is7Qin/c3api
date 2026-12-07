@@ -92,7 +92,8 @@ func mapPartitionError(err error) error {
 // 图片生成 = 张数、search = 1）；PricePerCallMillis **毫分/单元**（search 每次
 // /图片每张，例外单位——per-call 计费不走 /1e6 除法，同原 price_per_image
 // _millis 语义）——nil = NULL 落库。原图片 6 列已删：image token 并入
-// InputTokens/OutputTokens（TotalTokens 口径不变）。
+// InputTokens/OutputTokens（TotalTokens 口径见 buildLog——gross 输入 + 输出；
+// 本层只透传，不做任何 token 口径计算）。
 // 缓存写 TTL（spec 2026-12-01-cache-ttl-billing R4.3）：CacheCreation1hTokens
 // 恒落（NOT NULL DEFAULT 0；ent 按字段名字母序排在 cache_creation_tokens
 // **之前**）；PriceCacheCreation1hMillis 可空（nil = 无 1h 用量或未发布 1h 价

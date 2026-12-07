@@ -540,9 +540,21 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 // 传 mappedFor(reqModel, sel.Model)（既有语义不变），本地预选中拒绝传空。
 // buildLog 不再自行推断。u 传值（GC 削减 指针逃逸 1 alloc；零值 = 无用量）。
 // 统一计费模型（spec 2026-08-13）：image token 分量（ii/io，images 格式专用，
-// resp 路径恒 0）并入 Input/OutputTokens（TotalTokens 口径不变）；功能调用
+// resp 路径恒 0）并入 Input/OutputTokens；功能调用
 // 计数（calls = 图片张数：resp 检测旁路计数 先行 / images 格式直连与
 // codex 路径 data 数组长 / 流式 completed 事件数）落 CallCount（不入 TotalTokens）。
+//
+// **TotalTokens 的唯一计算点**（spec 2026-12-07-stats-cache-accounting D2/D3）：
+//
+//	TotalTokens = (it + ii) + cr + cc + (ot + io)
+//	            = gross 输入分量（净输入 + 缓存读 + 缓存写）+ 输出分量
+//
+// 六种格式**同义**——anthropic/chat/responses 的 it 都是净额（Anthropic 语义
+// cache_read ∉ input_tokens；chat/responses 经 deductCacheTokens 归一），
+// 所以 gross 输入必须在这里补回 cr/cc；images 车道的 image token 分量（ii/io）
+// 已并入 in/out，随同一算式计入。上游下发的 `total_tokens` **一律不落库**
+// （usageTuple 无该字段：口径唯一 ⇒ 不存第二份真相）。历史行（2026-12-07 之前）
+// 按旧口径保留，**不回填**——读面存在跨期跳变，见 openapi 契约描述。
 //
 // 宿主工具调用（spec 2026-11-29 §4.1）：**唯一落值点**——
 //
@@ -562,8 +574,10 @@ func (p *Proxy) buildLog(reqID string, groupID, accountID int64, reqModel, mappe
 	return &domain.UsageLog{
 		RequestID: reqID, GroupID: groupID, AccountID: accountID,
 		Model: reqModel, MappedModel: mappedModel, Format: format, StatusCode: status, ErrorType: et,
-		LatencyMS:   time.Since(start).Milliseconds(),
-		InputTokens: u.it + u.ii, OutputTokens: u.ot + u.io, TotalTokens: u.tt,
+		LatencyMS: time.Since(start).Milliseconds(),
+		// TotalTokens 的唯一计算点（见本函数 doc）：gross 输入 + 输出。
+		InputTokens: u.it + u.ii, OutputTokens: u.ot + u.io,
+		TotalTokens:     (u.it + u.ii) + u.cr + u.cc + (u.ot + u.io),
 		CacheReadTokens: u.cr, CacheCreationTokens: u.cc, CacheCreation1hTokens: cc1h,
 		CallCount:  u.calls + tools.Total(),
 		ImageCalls: u.calls,
@@ -884,10 +898,13 @@ func writeErr(w http.ResponseWriter, e *formatError) {
 
 // usageTuple 单次尝试的用量元组（统一计费模型输入）。字段逐项具名带注释——
 // 原名 it/ot/tt/cr/cc/ii/io 单字母连排，读者无从辨认，勿再吞回连排。
+//
+// **没有 total 字段**（spec 2026-12-07-stats-cache-accounting §2）：total 是
+// 派生量，唯一计算点在 buildLog（gross 输入 + 输出）。上游下发的 `total_tokens`
+// 一律丢弃——同列不同义的历史缺陷就是「透传 vs 自算」并存造成的。
 type usageTuple struct {
 	it int64 // input tokens（mess 侧为未含缓存的 input_tokens；resp 侧出口按 gross 归一）
 	ot int64 // output tokens
-	tt int64 // total tokens
 	cr int64 // cache read tokens（cache_read_input_tokens / cached_tokens；缺失 = 0）
 	cc int64 // cache write tokens（cache_creation_input_tokens / cache_write_tokens；缺失 = 0）
 	// cc1h 缓存写入中 1h TTL 的子集（spec 2026-12-01-cache-ttl-billing R1.7；
@@ -905,8 +922,9 @@ type usageTuple struct {
 	tools domain.ToolCallCounts
 	// 图片生成分量（images 格式）：ii/io = image token 分量
 	// （input/output_tokens_details.image_tokens）；text token 分量恒 0——
-	// images 请求只计 image 分量。tt 含 image tokens 不含张数（
-	// quota 口径：张数不入 TotalTokens）。resp 检测路径 ii/io 恒 0（
+	// images 请求只计 image 分量。total 由 buildLog 按 `(it+ii)+cr+cc+(ot+io)`
+	// 合成（image tokens 计入、张数不计）；quota 口径：张数不入 TotalTokens。
+	// resp 检测路径 ii/io 恒 0（
 	// 实证 responses 路径无 image_tokens）。ii/io 由 buildLog 并入 in/out。
 	ii int64 // image input tokens 分量
 	io int64 // image output tokens 分量

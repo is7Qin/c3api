@@ -235,16 +235,16 @@ func TestAnthropicUsageFromResponseMissing(t *testing.T) {
 		[]byte(`{"id":"m","type":"message","usage":7}`),
 	} {
 		u := anthropicUsageFromResponse(body)
-		require.Zerof(t, u.it+u.ot+u.tt+u.cr+u.cc+u.cc1h, "usage 缺失/null/非对象 → 全 0: %s", body)
+		require.Zerof(t, u.it+u.ot+u.cr+u.cc+u.cc1h, "usage 缺失/null/非对象 → 全 0: %s", body)
 		require.Zerof(t, u.tools.Total(), "tools 空: %s", body)
 	}
 	u := anthropicUsageFromResponse([]byte(`{"id":"m","type":"message","usage":[]}`))
-	require.Zero(t, u.it+u.ot+u.tt+u.cr+u.cc+u.cc1h)
+	require.Zero(t, u.it+u.ot+u.cr+u.cc+u.cc1h)
 	require.Zero(t, u.tools.Total())
 }
 
 // 矩阵 #23 接受域统一期望表（§4.6 行 → 表格测试）：规范/浮点/1e3/字符串浮点/
-// 转义串/饱和溢出/bool/null+明细 → it/ot/tt/cr/cc/cc1h/tools 逐值。
+// 转义串/饱和溢出/bool/null+明细 → it/ot/cr/cc/cc1h/tools 逐值（total 不在元组里）。
 func TestAnthropicUsageFromResponseAcceptanceMatrix(t *testing.T) {
 	// §PERF6.1 #23
 	cases := []struct {
@@ -255,10 +255,10 @@ func TestAnthropicUsageFromResponseAcceptanceMatrix(t *testing.T) {
 		{
 			"规范",
 			`{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":7,"cache_creation_input_tokens":700,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}`,
-			usageTuple{it: 10, ot: 20, tt: 30, cr: 7, cc: 700, cc1h: 300},
+			usageTuple{it: 10, ot: 20, cr: 7, cc: 700, cc1h: 300},
 		},
 		{"浮点", `{"input_tokens":12.5,"output_tokens":1.0}`, usageTuple{}},
-		{"1e3", `{"input_tokens":1e3,"output_tokens":1}`, usageTuple{ot: 1, tt: 1}},
+		{"1e3", `{"input_tokens":1e3,"output_tokens":1}`, usageTuple{ot: 1}},
 		{"字符串浮点", `{"input_tokens":"12.5"}`, usageTuple{}},
 		{"转义串", `{"input_tokens":"1\u0032"}`, usageTuple{}},
 		{"饱和溢出", `{"input_tokens":9223372036854775808}`, usageTuple{}},
@@ -269,9 +269,9 @@ func TestAnthropicUsageFromResponseAcceptanceMatrix(t *testing.T) {
 			`{"input_tokens":null,"output_tokens":null,"cache_creation_input_tokens":null,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}`,
 			usageTuple{cc: 500, cc1h: 300},
 		},
-		{"普通字符串整数", `{"input_tokens":"10","output_tokens":"20"}`, usageTuple{it: 10, ot: 20, tt: 30}},
-		{"+3 接受", `{"input_tokens":+3}`, usageTuple{it: 3, tt: 3}},
-		{"007/-0 接受", `{"input_tokens":007,"output_tokens":-0}`, usageTuple{it: 7, tt: 7}},
+		{"普通字符串整数", `{"input_tokens":"10","output_tokens":"20"}`, usageTuple{it: 10, ot: 20}},
+		{"+3 接受", `{"input_tokens":+3}`, usageTuple{it: 3}},
+		{"007/-0 接受", `{"input_tokens":007,"output_tokens":-0}`, usageTuple{it: 7}},
 		{"escaped key", `{"input\u005ftokens":10,"cache_read_input_tokens":7}`, usageTuple{cr: 7}},
 	}
 	for _, tc := range cases {
@@ -286,7 +286,7 @@ func TestAnthropicUsageFromResponseAcceptanceMatrix(t *testing.T) {
 //
 //	| payload | 旧流式 | 旧非流式 gjson | 新扫描 |
 //	| 非法前缀 | ok=false 全 0 | Type!=JSON 全 0（tools 独立扫描=3/2） | 全采（多收方向，已裁决接受）|
-//	| BOM 前缀 | 全 0 | it=10,ot=5,tt=15（gjson 容忍 BOM） | 全 0（少收方向）|
+//	| BOM 前缀 | 全 0 | it=10,ot=5（旧 gjson 口径 total=15） | 全 0（少收方向）|
 func TestAnthropicUsageFromResponseBodyTolerance(t *testing.T) {
 	// §PERF6.1 #24
 	// 非法前缀：扫描器不要求整包 JSON 合法 → 顶层 usage 定位成功 → 全采。
@@ -294,7 +294,6 @@ func TestAnthropicUsageFromResponseBodyTolerance(t *testing.T) {
 	u := anthropicUsageFromResponse(illegalPrefix)
 	require.Equal(t, int64(10), u.it, "多收方向：it 采集")
 	require.Equal(t, int64(5), u.ot)
-	require.Equal(t, int64(15), u.tt)
 	require.Zero(t, u.cr)
 	require.Equal(t, int64(700), u.cc)
 	require.Equal(t, int64(300), u.cc1h)
@@ -304,7 +303,7 @@ func TestAnthropicUsageFromResponseBodyTolerance(t *testing.T) {
 	// BOM 前缀：顶层首字节非 '{' → 无 usage → 全 0（少收方向）。
 	bomPrefix := append([]byte("\xEF\xBB\xBF"), []byte(`{"usage":{"input_tokens":10,"output_tokens":5}}`)...)
 	u = anthropicUsageFromResponse(bomPrefix)
-	require.Zero(t, u.it+u.ot+u.tt+u.cr+u.cc+u.cc1h, "少收方向：BOM 前缀 → 全 0")
+	require.Zero(t, u.it+u.ot+u.cr+u.cc+u.cc1h, "少收方向：BOM 前缀 → 全 0")
 	require.Zero(t, u.tools.Total())
 }
 

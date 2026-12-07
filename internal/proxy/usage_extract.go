@@ -459,7 +459,7 @@ func deductCacheTokens(it, cr, cc int64) int64 {
 	return it - cache
 }
 
-// usageFieldsFromInterval 从 usage 值区间提取五计数元组（chat/responses 两协议
+// usageFieldsFromInterval 从 usage 值区间提取四计数元组（chat/responses 两协议
 // 共用——字段名按协议经参数注入：chat 为 prompt_tokens/completion_tokens/
 // prompt_tokens_details.cached_tokens，responses 为 input_tokens/output_tokens/
 // input_tokens_details.cached_tokens；cr/cc 在 crKey 对象内，cc 取
@@ -469,14 +469,15 @@ func deductCacheTokens(it, cr, cc int64) int64 {
 // cache_read_input_tokens）。键名不匹配/缺失
 // → 0（与 gjson 缺失 = 0 等价）。
 // 出口施加 deductCacheTokens 归一——it 为可计费输入（uncached = input − cr − cc，
-// spec 2026-08-25 + P0-2）；tt 保持
-// 线上原值（数值不变量：归一只迁移组成，不改 total——配额扣减按 TotalTokens，
-// 数值恒等）。
+// spec 2026-08-25 + P0-2）。
+// **不提取上游 `total_tokens`**（spec 2026-12-07-stats-cache-accounting §2）：
+// total 是派生量，唯一计算点在 buildLog（`(it+ii)+cr+cc+(ot+io)`，gross 输入 +
+// 输出）。额度也不看 total——扣减走 `DeductQuota(l.KeyID, l.Cost)`
+// （forward.go:260 附近），故上游 total 与本算式的关系无需保持数值恒等。
 func usageFieldsFromInterval(raw []byte, itKey, otKey, crKey []byte) usageTuple {
 	var u usageTuple
 	u.it = scanFieldInt64(raw, itKey)
 	u.ot = scanFieldInt64(raw, otKey)
-	u.tt = scanFieldInt64(raw, totalTokensKeyBytes)
 	if s, e, ok := scanKeyValue(raw, crKey); ok {
 		u.cr = scanFieldInt64(raw[s:e], cachedTokensKeyBytes)
 		u.cc = scanFieldInt64(raw[s:e], cacheWriteTokensKeyBytes)
@@ -578,33 +579,32 @@ func parseStrictIntToken(raw []byte) (int64, bool) {
 // （去 SDK 后不再有结构体/RawJSON 之分）——cr = prompt_tokens_details.cached_tokens、
 // cc = prompt_tokens_details.cache_write_tokens。调用方已保证 200 响应体是 JSON。
 // 出口施加 deductCacheTokens 归一（spec 2026-08-25 + P0-2）——it 为可计费输入
-// （input − cached − cache_write）；tt 信任
-// 上游 TotalTokens 原值（数值不变量：归一不改 total）。上游 total 与 in+out 的
-// 既有分歧维持现状（不收敛也不扩大）。
-func chatUsageFromResponse(data []byte) (it, ot, tt, cr, cc int64) {
+// （input − cached − cache_write）。
+// **不提取上游 `total_tokens`**（spec 2026-12-07-stats-cache-accounting §2）：
+// total 是派生量，唯一计算点在 buildLog（gross 输入 + 输出）。上游 total 与
+// in+out 的历史分歧因此不再有承载面。
+func chatUsageFromResponse(data []byte) (it, ot, cr, cc int64) {
 	u := gjson.GetBytes(data, "usage")
 	if u.Type != gjson.JSON {
-		return 0, 0, 0, 0, 0
+		return 0, 0, 0, 0
 	}
-	it, ot, tt = u.Get("prompt_tokens").Int(), u.Get("completion_tokens").Int(), u.Get("total_tokens").Int()
+	it, ot = u.Get("prompt_tokens").Int(), u.Get("completion_tokens").Int()
 	cr, cc = u.Get("prompt_tokens_details.cached_tokens").Int(), u.Get("prompt_tokens_details.cache_write_tokens").Int()
-	return deductCacheTokens(it, cr, cc), ot, tt, cr, cc
+	return deductCacheTokens(it, cr, cc), ot, cr, cc
 }
 
 // responsesUsageFromResponse 非流式 Responses 响应用量：读上游原始 JSON 字节
 // （input_tokens_details.cached_tokens / cache_write_tokens）。出口施加
-// deductCacheTokens 归一（spec 2026-08-25 + P0-2）——tt 先按原始 in+out 定值
-// 再归一 it
-// （数值不变量：归一不改 total）。
-func responsesUsageFromResponse(data []byte) (it, ot, tt, cr, cc int64) {
+// deductCacheTokens 归一（spec 2026-08-25 + P0-2）。
+// 上游 `total_tokens` 同样不提取（total 唯一计算点在 buildLog）。
+func responsesUsageFromResponse(data []byte) (it, ot, cr, cc int64) {
 	u := gjson.GetBytes(data, "usage")
 	if u.Type != gjson.JSON {
-		return 0, 0, 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	it, ot = u.Get("input_tokens").Int(), u.Get("output_tokens").Int()
-	tt = it + ot
 	cr, cc = u.Get("input_tokens_details.cached_tokens").Int(), u.Get("input_tokens_details.cache_write_tokens").Int()
-	return deductCacheTokens(it, cr, cc), ot, tt, cr, cc
+	return deductCacheTokens(it, cr, cc), ot, cr, cc
 }
 
 // anthropicUsageFromResponse 非流式 Anthropic 响应用量 → usageTuple（**与流式
@@ -627,7 +627,7 @@ func anthropicUsageFromResponse(data []byte) usageTuple {
 	var st anthropicCacheState
 	f.mergeCacheState(&st)
 	cc, cc1h := st.finalize()
-	u := usageTuple{it: f.it, ot: f.ot, tt: f.it + f.ot, cr: f.cr, cc: cc, cc1h: cc1h}
+	u := usageTuple{it: f.it, ot: f.ot, cr: f.cr, cc: cc, cc1h: cc1h}
 	f.mergeToolUse(&u.tools)
 	return u
 }
