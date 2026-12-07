@@ -471,8 +471,8 @@ func deductCacheTokens(it, cr, cc int64) int64 {
 // 出口施加 deductCacheTokens 归一——it 为可计费输入（uncached = input − cr − cc，
 // spec 2026-08-25 + P0-2）。
 // **不提取上游 `total_tokens`**（spec 2026-12-07-stats-cache-accounting §2）：
-// total 是派生量，唯一计算点在 buildLog（`(it+ii)+cr+cc+(ot+io)`，gross 输入 +
-// 输出）。额度也不看 total——扣减走 `DeductQuota(l.KeyID, l.Cost)`
+// total 是派生量，唯一计算点在 buildLog（`(it + ii) + cr + cc + (ot + io)`，即
+// gross 输入 + 输出）。额度也不看 total——扣减走 `DeductQuota(l.KeyID, l.Cost)`
 // （forward.go:260 附近），故上游 total 与本算式的关系无需保持数值恒等。
 func usageFieldsFromInterval(raw []byte, itKey, otKey, crKey []byte) usageTuple {
 	var u usageTuple

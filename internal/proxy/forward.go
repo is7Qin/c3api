@@ -545,9 +545,11 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 // codex 路径 data 数组长 / 流式 completed 事件数）落 CallCount（不入 TotalTokens）。
 //
 // **TotalTokens 的唯一计算点**（spec 2026-12-07-stats-cache-accounting D2/D3）：
+// 分解式（in/out 是函数体里的局部量）与下面的规范串等价，二者同值：
 //
 //	in, out := it + ii, ot + io
 //	TotalTokens = in + cr + cc + out
+//	            = (it + ii) + cr + cc + (ot + io)
 //	            = gross 输入分量（净输入 + 缓存读 + 缓存写）+ 输出分量
 //
 // 六种格式**同义**——anthropic/chat/responses 的 it 都是净额（Anthropic 语义
@@ -557,9 +559,12 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 // （usageTuple 无该字段：口径唯一 ⇒ 不存第二份真相）。历史行（2026-12-07 之前）
 // 按旧口径保留，**不回填**——读面存在跨期跳变，见 openapi 契约描述。
 //
-// **已知边界：本函数刻意不钳制负分量**（裁决 D7）。上游若下发负的
-// `cached_tokens` / `cache_read_input_tokens`（cr 或 cc < 0），合成出的
-// TotalTokens 可能为负；此处不钳，因为契约（openapi 7 处 + docs/admin-api.md）
+// **已知边界：本函数刻意不钳制 TotalTokens 的 cr/cc 分量**（裁决 D7；同函数
+// 仍钳 `cc1h` 与 `clampToolCounts`，不属此列）。cr/cc 的 wire 来源：
+// `cached_tokens` / `cache_read_input_tokens` 喂 cr，`cache_write_tokens` 喂 cc
+// （anthropic 的 `cache_creation_input_tokens` 负值已被 `anthropicCacheState.finalize`
+// 吸收成 0，故它不会让 cc < 0）。上游若下发负的 cr/cc，合成出的 TotalTokens 可能
+// 为负；此处不钳，因为契约（openapi 7 处 + docs/admin-api.md）
 // 与前端 `logs.tsx` 的自算式都按恒等式
 // `TotalTokens = InputTokens + CacheReadTokens + CacheCreationTokens + OutputTokens`
 // 核对，在合成点钳分量会让 total 与三列之和不相等（比负值更难排查的脏数据）。
@@ -940,8 +945,9 @@ type usageTuple struct {
 	tools domain.ToolCallCounts
 	// 图片生成分量（images 格式）：ii/io = image token 分量
 	// （input/output_tokens_details.image_tokens）；text token 分量恒 0——
-	// images 请求只计 image 分量。total 由 buildLog 按 `(it+ii)+cr+cc+(ot+io)`
-	// 合成（image tokens 计入、张数不计）；quota 口径：张数不入 TotalTokens。
+	// images 请求只计 image 分量。total 由 buildLog 按规范串
+	// `(it + ii) + cr + cc + (ot + io)` 合成（= gross 输入 + 输出；image tokens
+	// 计入、张数不计）；quota 口径：张数不入 TotalTokens。
 	// resp 检测路径 ii/io 恒 0（
 	// 实证 responses 路径无 image_tokens）。ii/io 由 buildLog 并入 in/out。
 	ii int64 // image input tokens 分量
