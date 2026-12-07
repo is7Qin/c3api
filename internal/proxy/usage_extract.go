@@ -196,7 +196,7 @@ func scanAnthropicUsageFrame(data []byte, inMessage bool) (anthropicUsageFrame, 
 				// 读点 2/4：缓存读在这里归一非负（cc 不走这里——扁平 total 由
 				// mergeCacheState 只增不减吸收，明细负值由 finalize 吞掉）。
 				v, _ := scanIntValueOK(val)
-				f.cr = nonNeg(v)
+				f.cr = clampCacheCount(v)
 			}
 		case 27: // cache_creation_input_tokens（扁平 total）
 			if seen&seenCacheCreate == 0 && bytes.Equal(key, cacheCreationInputTokensKeyBytes) {
@@ -437,7 +437,7 @@ func usageInterval(data []byte, usageKey []byte) ([]byte, bool) {
 	return raw, true
 }
 
-// nonNeg 缓存分量的**唯一非负归一实现**（spec 2026-12-07-stats-cache-backlog
+// clampCacheCount 缓存分量的**唯一非负归一实现**（spec 2026-12-07-stats-cache-backlog
 // D9）：上游可下发负的 `cached_tokens` / `cache_write_tokens` /
 // `cache_read_input_tokens`（`scanIntValueOK` 与 gjson 都接受 `-N`），而
 // `AttemptOutcome.Validate()` 要求 token 分量 ≥0——负缓存值会让 chat 车道
@@ -454,7 +454,11 @@ func usageInterval(data []byte, usageKey []byte) ([]byte, bool) {
 // 与提取同源才能保住恒等式
 // `TotalTokens = InputTokens + CacheReadTokens + CacheCreationTokens + OutputTokens`
 // （`buildLog` 只合成）。热路径零分配（一次整数比较，可内联）。
-func nonNeg(v int64) int64 {
+//
+// 名字刻意**不叫** `nonNeg`：`internal/service/pricing.go` 有一个同名但签名/语义
+// 完全不同（`func(v *int64, name string) error`）的局部闭包，两者无关，
+// `grep nonNeg` 会歧义（评审 A-F4）。
+func clampCacheCount(v int64) int64 {
 	if v < 0 {
 		return 0
 	}
@@ -471,7 +475,7 @@ func nonNeg(v int64) int64 {
 // 恒等（负值视同缺失）。
 //
 // **职责不变**：本函数只算净额。函数体里的 cr/cc 非负钳制是**防御性副本**
-// ——调用方现在一律传入已归一的非负值（见 nonNeg 的四个读点），这里再钳一次
+// ——调用方现在一律传入已归一的非负值（见 clampCacheCount 的四个读点），这里再钳一次
 // 只是为了让「净额计算」本身对任意入参成立（`cache = cr + cc` 不会因负值
 // 反向放大 it）；**不是**归一入口，别把它当唯一钳点。
 func deductCacheTokens(it, cr, cc int64) int64 {
@@ -513,8 +517,8 @@ func usageFieldsFromInterval(raw []byte, itKey, otKey, crKey []byte) usageTuple 
 	if s, e, ok := scanKeyValue(raw, crKey); ok {
 		// 读点 1/4（流式共用）：**赋值即钳后值**——返回值就是归一结果，下游
 		// （含 deductCacheTokens 与 buildLog）不再有第二处钳制。
-		u.cr = nonNeg(scanFieldInt64(raw[s:e], cachedTokensKeyBytes))
-		u.cc = nonNeg(scanFieldInt64(raw[s:e], cacheWriteTokensKeyBytes))
+		u.cr = clampCacheCount(scanFieldInt64(raw[s:e], cachedTokensKeyBytes))
+		u.cc = clampCacheCount(scanFieldInt64(raw[s:e], cacheWriteTokensKeyBytes))
 	}
 	u.it = deductCacheTokens(u.it, u.cr, u.cc)
 	return u
@@ -624,8 +628,8 @@ func chatUsageFromResponse(data []byte) (it, ot, cr, cc int64) {
 	}
 	it, ot = u.Get("prompt_tokens").Int(), u.Get("completion_tokens").Int()
 	// 读点 3/4（非流式 chat）：gjson 直读的缓存分量在这里归一，钳后值即返回。
-	cr = nonNeg(u.Get("prompt_tokens_details.cached_tokens").Int())
-	cc = nonNeg(u.Get("prompt_tokens_details.cache_write_tokens").Int())
+	cr = clampCacheCount(u.Get("prompt_tokens_details.cached_tokens").Int())
+	cc = clampCacheCount(u.Get("prompt_tokens_details.cache_write_tokens").Int())
 	return deductCacheTokens(it, cr, cc), ot, cr, cc
 }
 
@@ -640,8 +644,8 @@ func responsesUsageFromResponse(data []byte) (it, ot, cr, cc int64) {
 	}
 	it, ot = u.Get("input_tokens").Int(), u.Get("output_tokens").Int()
 	// 读点 4/4（非流式 responses）：同上，归一在读取处、返回钳后值。
-	cr = nonNeg(u.Get("input_tokens_details.cached_tokens").Int())
-	cc = nonNeg(u.Get("input_tokens_details.cache_write_tokens").Int())
+	cr = clampCacheCount(u.Get("input_tokens_details.cached_tokens").Int())
+	cc = clampCacheCount(u.Get("input_tokens_details.cache_write_tokens").Int())
 	return deductCacheTokens(it, cr, cc), ot, cr, cc
 }
 

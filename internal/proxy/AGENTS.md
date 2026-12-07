@@ -180,19 +180,29 @@
   - **缓存分量的非负归一发生在 token 解析处（四读点），`buildLog` 只合成**（spec
     `2026-12-07-stats-cache-backlog` D9）：`usage_extract.go` 的 `usageFieldsFromInterval`
     （cr/cc，流式 chat/responses 共用）、`scanAnthropicUsageFrame` 的 `cache_read_input_tokens`
-    （cr）、`chatUsageFromResponse` 与 `responsesUsageFromResponse`（cr/cc）读完即经 `nonNeg`
-    钳非负，返回值就是钳后值。归一必须留在提取侧：`AttemptOutcome.Validate()` 要求 token 分量
-    ≥0，chat 车道与 WS 轮在 `buildLog` 之前就因负值返回错误、**整行 usage_logs 不落**；只钳
-    日志面会留下「日志=0、outcome=-3」的双份语义。`buildLog`/`usageTuple` 构造点/`AttemptUsage`
-    **禁止**再加第二处钳制（与落库列同源才保住上面的恒等式）；`deductCacheTokens` 内部的钳制
-    是防御性副本，不是归一入口。
+    （cr）、`chatUsageFromResponse` 与 `responsesUsageFromResponse`（cr/cc）读完即经
+    `clampCacheCount`（名字刻意不叫 `nonNeg`：`internal/service/pricing.go` 有同名不同义的
+    局部闭包）钳非负，返回值就是钳后值。归一必须留在提取侧：`AttemptOutcome.Validate()` 要求
+    token 分量 ≥0，chat 车道与 WS 轮在 `buildLog` 之前就因负值返回错误、**整行 usage_logs
+    不落**；只钳日志面会留下「日志=0、outcome=-3」的双份语义。`buildLog`/`usageTuple` 构造点/
+    `AttemptUsage` **禁止**再加第二处钳制（与落库列同源才保住上面的恒等式）；
+    `deductCacheTokens` 内部的钳制是防御性副本，不是归一入口。反向由
+    `TestBuildLogPassesCacheComponentsRaw` 机械钉住：`buildLog` 必须原样透传负的 cr/cc
+    （只钳 total 不钳列也会红）。
   - **历史行不回填**（读面跨期跳变，契约描述已写明）。
   - 门禁：`total_tokens_gross_test.go` 的 `TestBuildLogTotalIsComponentSum`（定点含 cc）、
     `TestAnthropicUsageTotalGross`（native 车道 cr+cc 进 total）、
     `TestUpstreamTotalIsNotPassedThrough`（上游 total 不落库）、
-    `TestBuildLogAllocs`（合成点仍 1 alloc）、
-    `TestExtractionClampsNegativeCacheTokens` / `TestUpstreamNegativeCacheTokensAreClamped` /
-    `TestChatLaneNegativeCacheTokensStillLogs`（负缓存值四读点归一 + 两车道不再丢行）。
+    `TestBuildLogAllocs`（合成点仍 1 alloc；**变异处方用 `strings.Clone` 这类真实堆分配**——
+    `&UsageLog{…}` 经接口/切片装箱会被 SROA 消除、仍 1 alloc，不能当变异）、
+    `TestBuildLogPassesCacheComponentsRaw`（合成侧**原样透传**负 cr/cc，挡「日志面再钳一次」
+    与「只钳 total 不钳列」）、
+    `TestExtractionClampsNegativeCacheTokens`（四读点：**负值证明钳制 + 正值证明内层
+    `*_tokens_details` 键确实被读到**——两者不可互相替代，负值归零与键拼错在结果上同形）、
+    `TestUpstreamNegativeCacheTokensAreClamped` / `TestChatLaneNegativeCacheTokensStillLogs`
+    （responses / chat 车道落库行不再为负、chat 车道不再丢行）。**车道级锚只覆盖
+    chat 与 responses**：WS 轮与 codex HTTP 无车道级回归用例（机制同源、风险低，
+    已登记 backlog），别把这三条读成「所有车道都有用例」。
 - **缓存写 TTL 采集（spec `2026-12-01-cache-ttl-billing`；采集实现见 spec
   `2026-12-03-cache-ttl-perf`）**：Anthropic 的 5m/1h 明细
   （`usage.cache_creation.ephemeral_{5m,1h}_input_tokens`）**只在 message_start** 出现，

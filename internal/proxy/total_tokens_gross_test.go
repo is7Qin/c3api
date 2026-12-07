@@ -239,8 +239,12 @@ func TestChatLaneNegativeCacheTokensStillLogs(t *testing.T) {
 // TestBuildLogAllocs A5：`buildLog` 仍只分配返回的 `*domain.UsageLog`（1 alloc）。
 //
 // `u` 传值（GC 削减 指针逃逸）是既有优化，不能因为任何改动多出第二次分配；本门
-// 钉住「合成点没有引入装箱/中间对象」。变异：把 `&domain.UsageLog{…}` 先赋给
-// 接口或切片再返回 ⇒ 2 allocs 红。
+// 钉住「合成点没有引入装箱/中间对象」。
+//
+// 变异处方：在合成点引入**一次真实堆分配**（例如 `RequestID: strings.Clone(reqID)`）
+// ⇒ 2 allocs 红。⚠ **不要**用「把 `&domain.UsageLog{…}` 先赋给接口/切片再返回」：
+// 该形态会被 Go 的 SROA 消除、仍测得 1 alloc（评审 A-F3 / B-Info-1 两裁均实测），
+// 拿它当变异会得到假的「门禁失效」结论。
 func TestBuildLogAllocs(t *testing.T) {
 	p := &Proxy{}
 	start := time.Now()
@@ -252,4 +256,31 @@ func TestBuildLogAllocs(t *testing.T) {
 		_ = p.buildLog("req-alloc", 1, 2, "m", "mm", domain.FormatOpenAIChat, 200, domain.ErrNone, u, start)
 	})
 	require.Equal(t, 1.0, n, "buildLog 只分配返回的 UsageLog 指针一次")
+}
+
+// TestBuildLogPassesCacheComponentsRaw B-Important-1（A/B 双裁 P6）：`buildLog`
+// **原样透传**缓存分量，包括负值。
+//
+// 缓存分量的非负归一唯一发生在 token 解析处（spec `2026-12-07-stats-cache-backlog`
+// D9）——`buildLog` 一旦再钳一次，就会重新出现「日志面 0 / 提取面负值」的双份语义，
+// 并让恒等式在「只钳 total 不钳列」的形态下静默失真。既有的
+// `TestBuildLogCacheTTLClamp` 只钉住 `cc` 列（`cc=-5` 原样落库），`cr` 面此前
+// **没有任何反向断言**：B 裁变异 G6b（把 `CacheReadTokens` 改成 `max(u.cr,0)`）
+// 与 G6c（列原样、`TotalTokens` 改写为钳后分量之和）都能让整包全绿。
+//
+// 因此本用例钉两条：① cr/cc 两列都是入参原值（负值不得被钳）；② `TotalTokens`
+// 必须**恰好等于同一组原样透传分量之和**（只钳 total 的形态在这里红，而不只是
+// 靠某个字面量）。门禁与 `TestChatLaneNegativeCacheTokensStillLogs` 互补：后者钉
+// 「提取侧确实归零」，本用例钉「合成侧确实没归零」。
+func TestBuildLogPassesCacheComponentsRaw(t *testing.T) {
+	p := &Proxy{}
+	l := p.buildLog("req-raw-cache", 1, 2, "m", "", domain.FormatOpenAIChat, 200, domain.ErrNone,
+		usageTuple{it: 10, cr: -3, cc: -5, ot: 5}, time.Now())
+	require.Equal(t, int64(-3), l.CacheReadTokens,
+		"buildLog 原样透传 cr（归一在提取侧；这里钳一次就是第二份语义）")
+	require.Equal(t, int64(-5), l.CacheCreationTokens,
+		"buildLog 原样透传 cc（归一在提取侧；既有 TestBuildLogCacheTTLClamp 只覆盖此列）")
+	require.Equal(t, int64(7), l.TotalTokens, "= 10 + (-3) + (-5) + 5（total 由同样原样透传的分量合成）")
+	require.Equal(t, l.InputTokens+l.CacheReadTokens+l.CacheCreationTokens+l.OutputTokens, l.TotalTokens,
+		"恒等式按**返回行字段**成立：只钳 total 不钳列的形态在此红")
 }

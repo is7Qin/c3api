@@ -227,7 +227,7 @@ func TestSniffResponsesCompletedUsage(t *testing.T) {
 
 // 对照实现 = 改造前生产代码原样（gjson 多遍扫描）+ deductCacheTokens 归一镜像
 // （spec 2026-08-25：生产出口已施加归一，对照必须同语义——否则等价性断言失去
-// 意义）+ 缓存分量 nonNeg 归一镜像（spec 2026-12-07-stats-cache-backlog：钳在
+// 意义）+ 缓存分量 clampCacheCount 归一镜像（spec 2026-12-07-stats-cache-backlog：钳在
 // 解析处、即本函数的读数处，对照不加钳就会与生产语义分叉）；ok = usage 存在性
 // 判定（与原调用方 Type == gjson.JSON 前置检查同构：缺失/显式 null → Type Null
 // → false）。对照仅存在于测试（生产热路径已全量迁移 scanKeyValue 族）。
@@ -236,8 +236,8 @@ func chatStreamUsageRef(data []byte) (usageTuple, bool) {
 	t := usageTuple{
 		it: gjson.GetBytes(data, "usage.prompt_tokens").Int(),
 		ot: gjson.GetBytes(data, "usage.completion_tokens").Int(),
-		cr: nonNeg(gjson.GetBytes(data, "usage.prompt_tokens_details.cached_tokens").Int()),
-		cc: nonNeg(gjson.GetBytes(data, "usage.prompt_tokens_details.cache_write_tokens").Int()),
+		cr: clampCacheCount(gjson.GetBytes(data, "usage.prompt_tokens_details.cached_tokens").Int()),
+		cc: clampCacheCount(gjson.GetBytes(data, "usage.prompt_tokens_details.cache_write_tokens").Int()),
 	}
 	t.it = deductCacheTokens(t.it, t.cr, t.cc)
 	return t, gjson.GetBytes(data, "usage").Type == gjson.JSON
@@ -247,8 +247,8 @@ func responsesCompletedUsageRef(data []byte) (usageTuple, bool) {
 	t := usageTuple{
 		it: gjson.GetBytes(data, "response.usage.input_tokens").Int(),
 		ot: gjson.GetBytes(data, "response.usage.output_tokens").Int(),
-		cr: nonNeg(gjson.GetBytes(data, "response.usage.input_tokens_details.cached_tokens").Int()),
-		cc: nonNeg(gjson.GetBytes(data, "response.usage.input_tokens_details.cache_write_tokens").Int()),
+		cr: clampCacheCount(gjson.GetBytes(data, "response.usage.input_tokens_details.cached_tokens").Int()),
+		cc: clampCacheCount(gjson.GetBytes(data, "response.usage.input_tokens_details.cache_write_tokens").Int()),
 	}
 	t.it = deductCacheTokens(t.it, t.cr, t.cc)
 	return t, gjson.GetBytes(data, "response.usage").Type == gjson.JSON
@@ -258,8 +258,8 @@ func responsesBodyUsageRef(data []byte) (usageTuple, bool) {
 	t := usageTuple{
 		it: gjson.GetBytes(data, "usage.input_tokens").Int(),
 		ot: gjson.GetBytes(data, "usage.output_tokens").Int(),
-		cr: nonNeg(gjson.GetBytes(data, "usage.input_tokens_details.cached_tokens").Int()),
-		cc: nonNeg(gjson.GetBytes(data, "usage.input_tokens_details.cache_write_tokens").Int()),
+		cr: clampCacheCount(gjson.GetBytes(data, "usage.input_tokens_details.cached_tokens").Int()),
+		cc: clampCacheCount(gjson.GetBytes(data, "usage.input_tokens_details.cache_write_tokens").Int()),
 	}
 	t.it = deductCacheTokens(t.it, t.cr, t.cc)
 	return t, gjson.GetBytes(data, "usage").Type == gjson.JSON
@@ -522,12 +522,21 @@ func TestBuildLogModelSemantics(t *testing.T) {
 // TestExtractionClampsNegativeCacheTokens 负缓存计数在 token 解析处归一为 0——
 // **四个读点各至少一条子用例**（① ② 同属流式共用的 usageFieldsFromInterval）。
 //
-// 每个子用例都同时断言「确实被解析」（it/ot 为真实值）：错形状 fixture 会返回
-// 零元组，而 `cr==0 && cc==0` 对零元组恒真 ⇒ 只断言钳制会假绿。上游确实可下发
-// 负数（`scanIntValueOK` 与 gjson 都接受 `-N`），修复前这些负值原样进入
-// `AttemptOutcome`，chat 车道与 WS 轮在 `buildLog` 之前就因「tokens must be >=0」
-// 丢弃整行（车道级回归见 total_tokens_gross_test.go 的
-// TestChatLaneNegativeCacheTokensStillLogs）。
+// 两类断言**不可互相替代**，①③④⑤ 各带一对：
+//   - **负值用例证明钳制**：上游确实可下发负数（`scanIntValueOK` 与 gjson 都接受
+//     `-N`），修复前这些负值原样进入 `AttemptOutcome`，chat 车道与 WS 轮在
+//     `buildLog` 之前就因「tokens must be >=0」丢弃整行（车道级回归见
+//     total_tokens_gross_test.go 的 TestChatLaneNegativeCacheTokensStillLogs）。
+//   - **正值用例证明内层键确实被读到**：负值归零与「内层 `*_tokens_details` 键
+//     拼错 → 缺失 → 0」在结果上不可区分（评审 B-Nit-2 / A-F2 实测：把
+//     `prompt_tokens_details` 写成 `prompt_token_details`，负值用例照样 PASS）。
+//     所以必须喂正数并断言 `cr`/`cc` 等于该正数。
+//
+// 每个子用例另带 it/ot 断言：它们只挡「整个 usage 容器/包裹形状错」这类 fixture
+// 错误（错形状返回零元组，而 `cr==0 && cc==0` 对零元组恒真 ⇒ 只断言钳制会假绿），
+// **挡不住**内层细节键拼错——那正是上面正值用例的职责。② 的内层键正值断言已由
+// 既有 TestSniffResponsesCompletedUsage 承担（同一 `response.usage` 包裹形态，
+// 断言 cr==2/cc==4），故此处不重复。
 func TestExtractionClampsNegativeCacheTokens(t *testing.T) {
 	// ① 流式 chat（顶层 usage）→ 读点 1/4：usageFieldsFromInterval 的 cr/cc。
 	t.Run("chatStreamUsage", func(t *testing.T) {
@@ -537,6 +546,13 @@ func TestExtractionClampsNegativeCacheTokens(t *testing.T) {
 		require.Equal(t, int64(20), u.ot)
 		require.Zero(t, u.cr, "负 cached_tokens → 0")
 		require.Zero(t, u.cc, "负 cache_write_tokens → 0")
+
+		// 正值 → 两个内层键确实被读到（否则钳制断言与「键拼错」无法区分）。
+		pu, ok := chatStreamUsage([]byte(`{"id":"x","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":2}}}`))
+		require.True(t, ok)
+		require.Equal(t, int64(5), pu.it, "净额 = 10 − 3 − 2（正值真的被扣减 ⇒ 内层键被读到）")
+		require.Equal(t, int64(3), pu.cr, "prompt_tokens_details.cached_tokens 正值被读到")
+		require.Equal(t, int64(2), pu.cc, "prompt_tokens_details.cache_write_tokens 正值被读到")
 	})
 
 	// ② 流式 responses completed 帧 → 同一读点；fixture **必须带 response 包裹**
@@ -551,15 +567,24 @@ func TestExtractionClampsNegativeCacheTokens(t *testing.T) {
 	})
 
 	// ③ 非流式 anthropic → 读点 2/4：scanAnthropicUsageFrame 的
-	// `case 23: // cache_read_input_tokens`。cc 恒 0 是设计——扁平的负
-	// cache_creation 由 anthropicCacheState（mergeCacheState 只增不减 +
-	// finalize 的非负明细和）吸收，不走读点钳制 ⇒ 本子用例的判别力在 cr。
+	// `case 23: // cache_read_input_tokens`。**负值**用例的 cc 恒 0 是设计——扁平的
+	// 负 cache_creation 由 anthropicCacheState（mergeCacheState 只增不减 +
+	// finalize 的非负明细和）吸收，不走读点钳制 ⇒ 负值判别力在 cr；**正值**用例的
+	// cc 则经 finalize 保留原值（2），证明扁平键被读到。
 	t.Run("anthropicUsageFromResponse", func(t *testing.T) {
 		u := anthropicUsageFromResponse([]byte(`{"id":"msg_1","type":"message","role":"assistant","usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":-3,"cache_creation_input_tokens":-9}}`))
 		require.Equal(t, int64(10), u.it, "Anthropic 的 it 是净额、不扣缓存")
 		require.Equal(t, int64(20), u.ot)
 		require.Zero(t, u.cr, "负 cache_read_input_tokens → 0")
 		require.Zero(t, u.cc, "负扁平 cache_creation 由 finalize 吸收为 0")
+
+		// 正值 → `cache_read_input_tokens` 与扁平 `cache_creation_input_tokens`
+		// 两个键确实被读到（负值归零与键缺失同形，正值才证明读到）。
+		pu := anthropicUsageFromResponse([]byte(`{"id":"msg_1","type":"message","role":"assistant","usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}`))
+		require.Equal(t, int64(10), pu.it, "Anthropic 的 it 仍是净额（cache_read ∉ input_tokens）")
+		require.Equal(t, int64(20), pu.ot)
+		require.Equal(t, int64(3), pu.cr, "cache_read_input_tokens 正值被读到")
+		require.Equal(t, int64(2), pu.cc, "扁平 cache_creation 正值经 finalize 保留")
 	})
 
 	// ④ 非流式 chat → 读点 3/4：gjson 直读的 cr/cc 在读取处归一。
@@ -569,6 +594,13 @@ func TestExtractionClampsNegativeCacheTokens(t *testing.T) {
 		require.Equal(t, int64(20), ot)
 		require.Zero(t, cr, "负 cached_tokens → 0")
 		require.Zero(t, cc, "负 cache_write_tokens → 0")
+
+		// 正值 → 两个内层键确实被读到（it 同步变成净额 5）。
+		pit, pot, pcr, pcc := chatUsageFromResponse([]byte(`{"id":"x","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":2}}}`))
+		require.Equal(t, int64(5), pit, "净额 = 10 − 3 − 2")
+		require.Equal(t, int64(20), pot)
+		require.Equal(t, int64(3), pcr, "prompt_tokens_details.cached_tokens 正值被读到")
+		require.Equal(t, int64(2), pcc, "prompt_tokens_details.cache_write_tokens 正值被读到")
 	})
 
 	// ⑤ 非流式 responses → 读点 4/4：同上（input_tokens_details 内嵌路径）。
@@ -578,5 +610,12 @@ func TestExtractionClampsNegativeCacheTokens(t *testing.T) {
 		require.Equal(t, int64(20), ot)
 		require.Zero(t, cr, "负 cached_tokens → 0")
 		require.Zero(t, cc, "负 cache_write_tokens → 0")
+
+		// 正值 → `input_tokens_details` 的两个内层键确实被读到（it 变成净额 5）。
+		pit, pot, pcr, pcc := responsesUsageFromResponse([]byte(`{"id":"r","object":"response","model":"gpt-4o","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":3,"cache_write_tokens":2}}}`))
+		require.Equal(t, int64(5), pit, "净额 = 10 − 3 − 2")
+		require.Equal(t, int64(20), pot)
+		require.Equal(t, int64(3), pcr, "input_tokens_details.cached_tokens 正值被读到")
+		require.Equal(t, int64(2), pcc, "input_tokens_details.cache_write_tokens 正值被读到")
 	})
 }
