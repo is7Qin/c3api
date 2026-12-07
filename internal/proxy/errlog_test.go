@@ -345,27 +345,25 @@ func TestProxyClientDisconnectBeforeFirstByte(t *testing.T) {
 	require.Contains(t, *l.ErrorMessage, "client closed request", "断连错误文本落盘")
 }
 
-// SDK 本地校验错误归 4xx（spec 2026-08-16-anthropic-stream-accept-design）：
-// anthropic 非流式 + max_tokens 大（80000：expectedTime = 1h×80000/128000
-// = 2250s > 10min）→ SDK CalculateNonStreamingTimeout（client.go:316 固定文本）
-// 本地拒绝——无网络请求、无状态码（code=0），此前误归 network（err_logs 记
-// network + 502 无原因文案）。识别归 400 + Err4xx：ErrorMessage = SDK 原文、
-// Warn 留痕保留（不因识别而丢留痕）、不 failover 不 MarkResult（确定性错误
-// §5.3，与 4xx 分支现状一致）、响应文案含原因。
-func TestProxySDKValidationErrorClassified4xx(t *testing.T) {
+// 非流式长请求不再被本地拒绝（spec 2026-12-07-remove-anthropic-nonstream-guard）：
+// 已删除的本地预检曾对「非流式 + 预计耗时 >10min」的请求直接返回 400（零上游
+// 请求）。回归门：同一请求必须原样转发上游、由上游响应决定结果，成功路径不产生
+// 任何 err_logs 明细——若有人把本地判据加回来，上游命中数与落库行会立刻红。
+func TestProxyAnthropicNonStreamLongRequestReachesUpstream(t *testing.T) {
 	testHealthSink.reset()
 	var hits atomic.Int64
+	upBody := `{"id":"msg_1","type":"message","role":"assistant","model":"gpt-4o","content":[],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5}}`
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		w.WriteHeader(500)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(upBody))
 	}))
 	defer up.Close()
 	store := &captureLogStore{}
 	dir, err := os.MkdirTemp("", "c3api-errlog-*")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	logOut := filepath.Join(dir, "warn.log")
-	p := newTestProxyWarn(t, up.URL, 1, domain.FormatAnthropic, store, logOut)
+	p := newTestProxyWarn(t, up.URL, 1, domain.FormatAnthropic, store, filepath.Join(dir, "warn.log"))
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
 		`{"model":"gpt-4o","max_tokens":80000,"messages":[{"role":"user","content":"hi"}]}`))
@@ -373,51 +371,18 @@ func TestProxySDKValidationErrorClassified4xx(t *testing.T) {
 	rec := httptest.NewRecorder()
 	p.HandleAnthropic(rec, req)
 
-	require.Equal(t, 400, rec.Code, "body=%s", rec.Body.String())
-	var resp struct {
-		Error struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"error"`
-	}
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.Equal(t, sdkStreamingRequiredText, resp.Error.Message, "message = SDK 原文不加前缀")
-	require.Equal(t, "upstream_error", resp.Error.Type)
-	require.Zero(t, hits.Load(), "SDK 本地拒绝：无网络请求（上游零命中）")
+	require.EqualValues(t, 1, hits.Load(), "非流式长请求必须转发上游（不得本地 400）")
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	require.JSONEq(t, upBody, rec.Body.String(), "客户端收到上游真实响应体（不是本地 400 错误体）")
 
-	// 确定性错误：不 failover、不 MarkResult（账号保持 active、不冷却）
-	ri, ok := p.sched.Runtime(1)
-	require.True(t, ok)
-	require.Equal(t, domain.StatusActive, ri.Status)
-	require.Zero(t, testHealthSink.throttleCount(), "确定性 4xx 不投递惩罚")
-	require.Zero(t, ri.Concurrency, "识别路径必须释放并发槽")
-	require.Zero(t, p.rec.Pending(), "失败行不入 usage_logs（分表：err_logs 承载）")
-
-	// err_logs：400 + Err4xx + ErrorMessage = 本地守卫产出的错误体（<500 截断无损）。
-	// 非流式改原始出栈后，该守卫由网关显式保留（原为 anthropic SDK 客户端校验），
-	// 诊断日志记的是错误体 JSON 而非裸文本——客户端可见部分（状态码 + message +
-	// type）与旧行为一致，仅 err_logs.ErrorMessage 的承载形态不同。
+	// 成功路径：只有 usage_logs 一条；err_logs 无本地 4xx 明细（分表设计）。
 	require.NoError(t, p.rec.Close(context.Background()))
 	require.NoError(t, p.errlog.Close(context.Background()))
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	require.Len(t, store.logs, 1, "识别路径记一条 err_logs")
+	require.Len(t, store.logs, 1, "成功路径只落 usage_logs 一行；本地 4xx 会额外落 err_logs")
 	l := store.logs[0]
-	require.Equal(t, 400, l.StatusCode, "err_logs status_code=400 而非 0")
-	require.Equal(t, domain.Err4xx, l.ErrorType, "error_type=4xx 而非 network")
-	require.NotNil(t, l.ErrorMessage)
-	require.Contains(t, *l.ErrorMessage, sdkStreamingRequiredText, "ErrorMessage 保留守卫原文")
-	require.LessOrEqual(t, len(*l.ErrorMessage), domain.ErrMsgMaxLen)
-
-	// 守卫改为确定性 4xx 后不再走 code==0 网络路径，因此不产生 upstream 连接
-	// 失败 Warn（旧 SDK 路径是先当网络错误、再按文本重分类为 4xx，才留了这条
-	// Warn）。客户端可见状态码/错误体不变，仅少一条噪音 Warn。
-	data, err := os.ReadFile(logOut)
-	require.NoError(t, err)
-	require.NotContains(t, string(data), "upstream connection failure")
+	require.Equal(t, http.StatusOK, l.StatusCode)
+	require.Equal(t, domain.ErrNone, l.ErrorType)
+	require.Nil(t, l.ErrorMessage, "成功路径 ErrorMessage 恒空")
 }
-
-// sdkStreamingRequiredText 为 anthropic-sdk-go v1.62.0 client.go:316
-// （CalculateNonStreamingTimeout）硬编码错误文本——升级 SDK 若改文案须同步
-// 本测试与 caller.go 识别点（版本依赖标注）。
-const sdkStreamingRequiredText = "streaming is required for operations that may take longer than 10 minutes"

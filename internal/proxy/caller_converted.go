@@ -310,11 +310,6 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
-	// 转换到 anthropic 的非流请求同样受 anthropic SDK 的非流上限约束（旧实现走
-	// clients.AnthMessage，该守卫隐式生效）；去 SDK 后必须显式保留。
-	if target == domain.FormatAnthropic && anthropicRequiresStreaming(sel.Model, gjson.GetBytes(body, "max_tokens").Int()) {
-		return 400, []byte(`{"error":{"message":"` + anthropicStreamingRequiredText + `","type":"upstream_error"}}`), false, nil
-	}
 	var path, authHeader, auth string
 	// patchKey = **目标格式**键（转换车道作用于转换后的上游 body，spec §3）；
 	// decorator 的 {api_key} 来源是原始 cred（不能拿 auth 反解：anthropic 分支

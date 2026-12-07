@@ -457,8 +457,7 @@ func (p *Proxy) resolveContinuationBinding(ctx context.Context, userID, groupID 
 // images 四格式——共用同一循环骨架；无状态单例，per-request 差异经
 // attemptState 流入）。差异段：codex images 分流（按当轮 sel.CredentialType）、
 // credentialFor、caller.Call、Warn 文案（"upstream connection failure"——两版
-// 本保留不统一，循环不代发）与 SDK 校验错误识别（"streaming is required"
-// 本地拒绝——chat 专属）。
+// 本保留不统一，循环不代发）。
 type chatAttempt struct{ p *Proxy }
 
 func (a *chatAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, body []byte, st attemptState) (int, []byte, http.Header, bool, error) {
@@ -506,39 +505,16 @@ func (a *chatAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.R
 		// 分支消费（成功路径零新增分配）。
 		code, respBody, handled, callErr = caller.Call(ctx, w, r, reqID, groupID, start, sel, cred, body, st.stream)
 	}
-	// code==0 && callErr != nil 的网络错误分类（Warn + 文本提取）在循环内完成；
-	// 本 attempt 只代发 Warn（文案 chat 版）与 SDK 校验错误识别（提前收尾）。
-	// ctx.Err()==nil 判定与循环 499 分支同序（客户端断连不 Warn、不识别）。
+	// code==0 && callErr != nil 的网络错误分类（Warn）在循环内完成；本 attempt
+	// 只代发 Warn（文案 chat 版）。ctx.Err()==nil 判定与循环 499 分支同序
+	// （客户端断连不 Warn）。
 	if code == 0 && callErr != nil && ctx.Err() == nil {
-		sdkErr := callErr.Error()
-		// Warn 留痕：两种子路径（SDK 识别归 4xx / 网络错误）同款——错误
-		// 文本全量、request_id/account_id/model 字段，识别错误不因识别而丢留痕。
+		// Warn 留痕：错误文本全量、request_id/account_id/model 字段。
 		a.p.log.Warn("upstream connection failure",
 			logx.String("request_id", reqID),
 			logx.Int64("account_id", sel.AccountID),
 			logx.String("model", sel.Model),
 			logx.Error(callErr))
-		// SDK 校验错误识别（spec，检测前置）：anthropic-sdk-go
-		// v1.62.0 client.go:316（CalculateNonStreamingTimeout）对
-		// max_tokens 大 + 非流式请求本地拒绝——无网络请求、无状态码
-		// （code=0），此前误归 network（err_logs 记 network + 502 无
-		// 原因文案，可观测性差）。固定文本匹配 strings.Contains 零分配；
-		// 文本为 SDK 硬编码——升级 SDK 若改文案则识别静默失效，须同步
-		// 更新本处与版本标注。
-		if strings.Contains(sdkErr, "streaming is required") {
-			// 确定性错误（重试必同结果，§5.3）：不 failover、不
-			// MarkResult（与 4xx 分支现状一致），记录后提前 return。
-			l := logWithCtx(ctx, a.p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), st.format, http.StatusBadRequest, domain.Err4xx, usageTuple{}, start))
-			em := domain.TruncateErrMsg(sdkErr)
-			l.ErrorMessage = &em
-			a.p.finish(sel, l)
-			// message 用 SDK 原文不加前缀（"streaming is required..." 已
-			// 自明，避免措辞重复）；type 与 4xx 分支通用回退同款（可选）。
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
-				"message": sdkErr, "type": "upstream_error",
-			}})
-			return 0, nil, nil, true, nil
-		}
 	}
 	return code, respBody, nil, handled, callErr
 }

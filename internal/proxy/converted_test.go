@@ -631,6 +631,32 @@ func TestConvertedChatToMessNonStreamingLogTotalTokens(t *testing.T) {
 	require.Equal(t, int64(8), lg.TotalTokens, "非流式 tt 由 anthropicUsageFromResponse 自带（it + ot）")
 }
 
+// 转换车道（chat → Anthropic target）非流式长请求同样一律转发：已删除的本地
+// 预检曾按转换后 body 的 max_tokens 判 400（零上游请求）；回归门断言转换后的
+// 上游请求体保留长参数、客户端拿到上游响应的 chat 形态而非本地 400 错误体。
+func TestProxyConvertedAnthropicNonStreamLongRequestReachesUpstream(t *testing.T) {
+	up := &capturedUpstream{}
+	srv := up.srv(t)
+	defer srv.Close()
+	p := newConvertedTestProxy(t, srv.URL, []domain.RequestFormat{domain.FormatAnthropic},
+		[]domain.ProtocolConvert{domain.ProtocolConvertChatToMess})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-4o","max_tokens":80000,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	path, body, stream := up.last(t)
+	require.Equal(t, "/v1/messages", path, "转换目标为 Anthropic")
+	require.False(t, stream)
+	require.EqualValues(t, 80000, body["max_tokens"], "长请求参数原样转发上游（不得本地 400）")
+	var out map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	require.Equal(t, "chat.completion", out["object"], "客户端收到上游响应的 chat 形态（不是本地 400 错误体）")
+}
+
 // --- 429 回退扩展（ErrNoAvailable 也触发转换）测试 ---
 
 // userScenarioAccs 用户场景组账号（2026-08-18 用户报告）：模板 A 全协议
