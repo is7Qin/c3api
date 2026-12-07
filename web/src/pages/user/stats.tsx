@@ -19,6 +19,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { browserTimeZone, fmtTTFT, formatDateTime, localOffsetSuffix, toRFC3339 } from '@/components/fmt'
 import { StatsWindowNotice } from '@/components/stats-window-notice'
 import { compositeMaxSpanSeconds, kindCostCapSeconds } from '@/lib/stats-capabilities'
+import { cacheHitRate } from '@/lib/stats-cache'
 import { userApi } from '@/lib/api/client'
 import { useDebounced } from '@/lib/use-debounced'
 
@@ -159,7 +160,8 @@ export default function UserStats() {
         cacheRead,
         output: r.OutputTokens ?? 0,
         cacheWrite: r.CacheCreationTokens ?? 0,
-        hitRate: cacheRead + input > 0 ? (cacheRead / (cacheRead + input)) * 100 : 0,
+        // 命中率判据与管理台统计页同源（lib/stats-cache），不在本页内联公式。
+        hitRate: cacheHitRate(input, cacheRead, r.CacheCreationTokens ?? 0),
       }
     }),
     [labeledRows]
