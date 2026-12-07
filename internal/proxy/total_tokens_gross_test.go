@@ -243,7 +243,7 @@ func TestChatLaneNegativeCacheTokensStillLogs(t *testing.T) {
 //
 // 变异处方：在合成点引入**一次真实堆分配**（例如 `RequestID: strings.Clone(reqID)`）
 // ⇒ 2 allocs 红。⚠ **不要**用「把 `&domain.UsageLog{…}` 先赋给接口/切片再返回」：
-// 该形态会被 Go 的 SROA 消除、仍测得 1 alloc（评审 A-F3 / B-Info-1 两裁均实测），
+// 该形态会被 Go 的 SROA 消除、仍测得 1 alloc，
 // 拿它当变异会得到假的「门禁失效」结论。
 func TestBuildLogAllocs(t *testing.T) {
 	p := &Proxy{}
