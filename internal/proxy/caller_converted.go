@@ -227,8 +227,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		img := counts.imageCount()
 		tools := counts.toolCounts()
 		// total 不在此处算（spec 2026-12-07-stats-cache-accounting §2）：usageTuple
-		// 不带 total 字段，唯一计算点在 buildLog（(it+ii)+cr+cc+(ot+io)）。本车道的
-		// it/cr/cc/ot 分量原样交给它合成——成功/失败出口共用下面同一个元组。
+		// 不带 total 字段，唯一计算点在 buildLog（(it + ii) + cr + cc + (ot + io)，
+		// 即 gross 输入 + 输出）。本车道的 it/cr/cc/ot 分量原样交给它合成——
+		// 成功/失败出口共用下面同一个元组。
 		// 缓存写 TTL 明细只在 Anthropic target 有信号（spec R1.9 形式）：非 Anthropic
 		// target 显式写 cc1h: 0，Anthropic target 写 finalize 后的变量——两分支各自
 		// 构造，不用一个共享字面量 `cc1h: cc1h`（否则未来重构失去「显式 0」保护）。
