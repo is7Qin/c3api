@@ -227,16 +227,17 @@ func TestSniffResponsesCompletedUsage(t *testing.T) {
 
 // 对照实现 = 改造前生产代码原样（gjson 多遍扫描）+ deductCacheTokens 归一镜像
 // （spec 2026-08-25：生产出口已施加归一，对照必须同语义——否则等价性断言失去
-// 意义）；ok = usage 存在性判定（与原调用方 Type == gjson.JSON 前置检查同构：
-// 缺失/显式 null → Type Null → false）。对照仅存在于测试（生产热路径已全量
-// 迁移 scanKeyValue 族）。
+// 意义）+ 缓存分量 nonNeg 归一镜像（spec 2026-12-07-stats-cache-backlog：钳在
+// 解析处、即本函数的读数处，对照不加钳就会与生产语义分叉）；ok = usage 存在性
+// 判定（与原调用方 Type == gjson.JSON 前置检查同构：缺失/显式 null → Type Null
+// → false）。对照仅存在于测试（生产热路径已全量迁移 scanKeyValue 族）。
 
 func chatStreamUsageRef(data []byte) (usageTuple, bool) {
 	t := usageTuple{
 		it: gjson.GetBytes(data, "usage.prompt_tokens").Int(),
 		ot: gjson.GetBytes(data, "usage.completion_tokens").Int(),
-		cr: gjson.GetBytes(data, "usage.prompt_tokens_details.cached_tokens").Int(),
-		cc: gjson.GetBytes(data, "usage.prompt_tokens_details.cache_write_tokens").Int(),
+		cr: nonNeg(gjson.GetBytes(data, "usage.prompt_tokens_details.cached_tokens").Int()),
+		cc: nonNeg(gjson.GetBytes(data, "usage.prompt_tokens_details.cache_write_tokens").Int()),
 	}
 	t.it = deductCacheTokens(t.it, t.cr, t.cc)
 	return t, gjson.GetBytes(data, "usage").Type == gjson.JSON
@@ -246,8 +247,8 @@ func responsesCompletedUsageRef(data []byte) (usageTuple, bool) {
 	t := usageTuple{
 		it: gjson.GetBytes(data, "response.usage.input_tokens").Int(),
 		ot: gjson.GetBytes(data, "response.usage.output_tokens").Int(),
-		cr: gjson.GetBytes(data, "response.usage.input_tokens_details.cached_tokens").Int(),
-		cc: gjson.GetBytes(data, "response.usage.input_tokens_details.cache_write_tokens").Int(),
+		cr: nonNeg(gjson.GetBytes(data, "response.usage.input_tokens_details.cached_tokens").Int()),
+		cc: nonNeg(gjson.GetBytes(data, "response.usage.input_tokens_details.cache_write_tokens").Int()),
 	}
 	t.it = deductCacheTokens(t.it, t.cr, t.cc)
 	return t, gjson.GetBytes(data, "response.usage").Type == gjson.JSON
@@ -257,8 +258,8 @@ func responsesBodyUsageRef(data []byte) (usageTuple, bool) {
 	t := usageTuple{
 		it: gjson.GetBytes(data, "usage.input_tokens").Int(),
 		ot: gjson.GetBytes(data, "usage.output_tokens").Int(),
-		cr: gjson.GetBytes(data, "usage.input_tokens_details.cached_tokens").Int(),
-		cc: gjson.GetBytes(data, "usage.input_tokens_details.cache_write_tokens").Int(),
+		cr: nonNeg(gjson.GetBytes(data, "usage.input_tokens_details.cached_tokens").Int()),
+		cc: nonNeg(gjson.GetBytes(data, "usage.input_tokens_details.cache_write_tokens").Int()),
 	}
 	t.it = deductCacheTokens(t.it, t.cr, t.cc)
 	return t, gjson.GetBytes(data, "usage").Type == gjson.JSON
@@ -293,7 +294,8 @@ func TestUsageExtractEquivalence(t *testing.T) {
 		`{"id":"x","choices":[],"usage":{"prompt_tokens_extra":5,"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}`,                                        // 键名前缀干扰
 		`{"id":"x","choices":[],"usage":{"prompt_tokens":7,"prompt_tokens_details":{"prompt_tokens":99,"cached_tokens":5},"completion_tokens":2,"total_tokens":9}}`, // 嵌套同名键（子区间内不误定位）
 		`{"id":"x","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3,"prompt_tokens_details":{"cache_write_tokens":2}}}`,               // prompt_tokens_details 仅 cache_write_tokens
-		`{"id":"x","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3,"prompt_tokens_details":{}}}`,                                     // prompt_tokens_details 空对象
+		`{"id":"x","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3,"prompt_tokens_details":{}}}`,
+		`{"id":"x","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"prompt_tokens_details":{"cached_tokens":-3,"cache_write_tokens":-9}}}`, // 负缓存分量（解析处归一为 0）
 	}
 	for _, f := range chatFrames {
 		got, ok := chatStreamUsage([]byte(f))
@@ -319,6 +321,7 @@ func TestUsageExtractEquivalence(t *testing.T) {
 		`{"type":"response.completed","response":{"id":"r","usage":null}}`,
 		`{"type":"response.completed"}`,
 		`{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":5,"cache_write_tokens":1}}}}`,
+		`{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":-3,"cache_write_tokens":-9}}}}`,
 	}
 	for _, f := range responsesFrames {
 		got, ok := responsesCompletedUsage([]byte(f))
@@ -512,4 +515,68 @@ func TestBuildLogModelSemantics(t *testing.T) {
 	implicit := (&Proxy{}).buildLog("r3", 1, 2, "gpt-4o", "gpt-4o", domain.FormatOpenAIChat, 200, domain.ErrNone, usageTuple{}, time.Now())
 	require.Equal(t, "gpt-4o", implicit.Model)
 	require.Equal(t, "gpt-4o", implicit.MappedModel, "implicit 行直填客户端模型——直传不吞（无推断）")
+}
+
+// —— 负缓存计数归一（spec 2026-12-07-stats-cache-backlog §8 A2） ——
+
+// TestExtractionClampsNegativeCacheTokens 负缓存计数在 token 解析处归一为 0——
+// **四个读点各至少一条子用例**（① ② 同属流式共用的 usageFieldsFromInterval）。
+//
+// 每个子用例都同时断言「确实被解析」（it/ot 为真实值）：错形状 fixture 会返回
+// 零元组，而 `cr==0 && cc==0` 对零元组恒真 ⇒ 只断言钳制会假绿。上游确实可下发
+// 负数（`scanIntValueOK` 与 gjson 都接受 `-N`），修复前这些负值原样进入
+// `AttemptOutcome`，chat 车道与 WS 轮在 `buildLog` 之前就因「tokens must be >=0」
+// 丢弃整行（车道级回归见 total_tokens_gross_test.go 的
+// TestChatLaneNegativeCacheTokensStillLogs）。
+func TestExtractionClampsNegativeCacheTokens(t *testing.T) {
+	// ① 流式 chat（顶层 usage）→ 读点 1/4：usageFieldsFromInterval 的 cr/cc。
+	t.Run("chatStreamUsage", func(t *testing.T) {
+		u, ok := chatStreamUsage([]byte(`{"id":"x","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"prompt_tokens_details":{"cached_tokens":-3,"cache_write_tokens":-9}}}`))
+		require.True(t, ok, "usage 存在 → ok（ok=false 的零元组会让下面的断言假绿）")
+		require.Equal(t, int64(10), u.it, "可计费输入 = 10 − 0 − 0（负缓存值先归零，不反向放大净输入）")
+		require.Equal(t, int64(20), u.ot)
+		require.Zero(t, u.cr, "负 cached_tokens → 0")
+		require.Zero(t, u.cc, "负 cache_write_tokens → 0")
+	})
+
+	// ② 流式 responses completed 帧 → 同一读点；fixture **必须带 response 包裹**
+	//（顶层 usage 不是当前事件契约，缺包裹即 ok=false 零元组）。
+	t.Run("responsesCompletedUsage", func(t *testing.T) {
+		u, ok := responsesCompletedUsage([]byte(`{"type":"response.completed","response":{"id":"r","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":-3,"cache_write_tokens":-9}}}}`))
+		require.True(t, ok, "response.usage 存在 → ok（缺 response 包裹会 ok=false）")
+		require.Equal(t, int64(10), u.it, "可计费输入 = 10 − 0 − 0")
+		require.Equal(t, int64(20), u.ot)
+		require.Zero(t, u.cr, "负 cached_tokens → 0")
+		require.Zero(t, u.cc, "负 cache_write_tokens → 0")
+	})
+
+	// ③ 非流式 anthropic → 读点 2/4：scanAnthropicUsageFrame 的
+	// `case 23: // cache_read_input_tokens`。cc 恒 0 是设计——扁平的负
+	// cache_creation 由 anthropicCacheState（mergeCacheState 只增不减 +
+	// finalize 的非负明细和）吸收，不走读点钳制 ⇒ 本子用例的判别力在 cr。
+	t.Run("anthropicUsageFromResponse", func(t *testing.T) {
+		u := anthropicUsageFromResponse([]byte(`{"id":"msg_1","type":"message","role":"assistant","usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":-3,"cache_creation_input_tokens":-9}}`))
+		require.Equal(t, int64(10), u.it, "Anthropic 的 it 是净额、不扣缓存")
+		require.Equal(t, int64(20), u.ot)
+		require.Zero(t, u.cr, "负 cache_read_input_tokens → 0")
+		require.Zero(t, u.cc, "负扁平 cache_creation 由 finalize 吸收为 0")
+	})
+
+	// ④ 非流式 chat → 读点 3/4：gjson 直读的 cr/cc 在读取处归一。
+	t.Run("chatUsageFromResponse", func(t *testing.T) {
+		it, ot, cr, cc := chatUsageFromResponse([]byte(`{"id":"x","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"prompt_tokens_details":{"cached_tokens":-3,"cache_write_tokens":-9}}}`))
+		require.Equal(t, int64(10), it, "可计费输入 = 10 − 0 − 0")
+		require.Equal(t, int64(20), ot)
+		require.Zero(t, cr, "负 cached_tokens → 0")
+		require.Zero(t, cc, "负 cache_write_tokens → 0")
+	})
+
+	// ⑤ 非流式 responses → 读点 4/4：同上（input_tokens_details 内嵌路径）。
+	t.Run("responsesUsageFromResponse", func(t *testing.T) {
+		it, ot, cr, cc := responsesUsageFromResponse([]byte(`{"id":"r","object":"response","model":"gpt-4o","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":-3,"cache_write_tokens":-9}}}`))
+		require.Equal(t, int64(10), it, "可计费输入 = 10 − 0 − 0")
+		require.Equal(t, int64(20), ot)
+		require.Zero(t, cr, "负 cached_tokens → 0")
+		require.Zero(t, cc, "负 cache_write_tokens → 0")
+	})
 }

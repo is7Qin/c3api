@@ -66,7 +66,7 @@ func TestPGUsageLogImageColumnsRoundTrip(t *testing.T) {
 	require.Equal(t, int64(2), got.CallCount, "张数 → call_count")
 	require.Equal(t, int64(100), got.InputTokens, "image input tokens 并入 input_tokens")
 	require.Equal(t, int64(50), got.OutputTokens, "image output tokens 并入 output_tokens")
-	require.Equal(t, int64(150), got.TotalTokens, "TotalTokens 含 image tokens（口径不变）")
+	require.Equal(t, int64(150), got.TotalTokens, "TotalTokens 含 image tokens（口径见 proxy.buildLog）")
 	require.NotNil(t, got.PricePerCallMillis)
 	require.Equal(t, int64(5400), *got.PricePerCallMillis, "每张价 → price_per_call_millis（毫分/张）")
 	require.Equal(t, int64(11030), got.Cost, "cost 与迁移前一致（ImageCost 口径不变）")

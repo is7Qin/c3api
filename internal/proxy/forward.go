@@ -559,18 +559,20 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 // （usageTuple 无该字段：口径唯一 ⇒ 不存第二份真相）。历史行（2026-12-07 之前）
 // 按旧口径保留，**不回填**——读面存在跨期跳变，见 openapi 契约描述。
 //
-// **已知边界：本函数刻意不钳制 TotalTokens 的 cr/cc 分量**（裁决 D7；同函数
-// 仍钳 `cc1h` 与 `clampToolCounts`，不属此列）。cr/cc 的 wire 来源：
-// `cached_tokens` / `cache_read_input_tokens` 喂 cr，`cache_write_tokens` 喂 cc
-// （anthropic 的 `cache_creation_input_tokens` 负值已被 `anthropicCacheState.finalize`
-// 吸收成 0，故它不会让 cc < 0）。上游若下发负的 cr/cc，合成出的 TotalTokens 可能
-// 为负；此处不钳，因为契约（openapi 7 处 + docs/admin-api.md）
-// 与前端 `logs.tsx` 的自算式都按恒等式
-// `TotalTokens = InputTokens + CacheReadTokens + CacheCreationTokens + OutputTokens`
-// 核对，在合成点钳分量会让 total 与三列之和不相等（比负值更难排查的脏数据）。
-// 计费与额度不受影响：`billing.CostFromResolvedCacheTTL` 在入口按分量钳 0，
-// 额度只吃 `Cost`（`DeductQuota(keyID, Cost)`）。要收口须在**提取侧**钳非负并
-// 另立「CacheReadTokens 存储语义改为钳后值」的裁决（backlog，非本切片）。
+// **缓存分量的非负归一发生在 token 解析处**（spec 2026-12-07-stats-cache-backlog
+// D9，逆转上一单 D7 的钳点结论）：`usage_extract.go` 的四个读点——流式共用的
+// `usageFieldsFromInterval`（cr/cc）、`scanAnthropicUsageFrame` 的
+// `cache_read_input_tokens`（cr）、非流式的 `chatUsageFromResponse` 与
+// `responsesUsageFromResponse`（cr/cc）——读完即用 `nonNeg` 钳非负，**返回值就是
+// 钳后值**。`TotalTokens` 因此不含负缓存分量；本函数只做合成，**不**再钳 cr/cc
+// （第二处钳制会让日志面的语义与提取面分叉，并留下「日志=0、outcome 仍为负」
+// 的双份真相）。归一必须留在这里之前的原因：`AttemptOutcome.Validate()` 要求
+// token 分量 ≥0，chat 车道与 WS 轮在 `buildLog` 之前就会因负值返回错误而**整行
+// usage_logs 不落**（codex HTTP 的错误被丢弃，行照落但列仍为负）。钳制与落库
+// 同源 ⇒ 恒等式 `TotalTokens = InputTokens + CacheReadTokens +
+// CacheCreationTokens + OutputTokens` 在所有新行成立。计费与额度本就钳到同值
+// （`billing.CostFromResolvedCacheTTL` 入口按分量钳 0，额度只吃 `Cost`），
+// 成本零变化。（同函数仍钳 `cc1h` 与 `clampToolCounts`，不属此列。）
 //
 // 宿主工具调用（spec 2026-11-29 §4.1）：**唯一落值点**——
 //

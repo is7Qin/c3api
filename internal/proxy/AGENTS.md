@@ -177,10 +177,22 @@
     缺陷就是「透传 vs 自算」并存）；提取函数只回 it/ot/cr/cc（`chatUsageFromResponse` /
     `responsesUsageFromResponse` 四返回值）。
   - `InputTokens` 仍是**净额**（协议与计费口径都不变）；命中率分母是 gross，不是它。
+  - **缓存分量的非负归一发生在 token 解析处（四读点），`buildLog` 只合成**（spec
+    `2026-12-07-stats-cache-backlog` D9）：`usage_extract.go` 的 `usageFieldsFromInterval`
+    （cr/cc，流式 chat/responses 共用）、`scanAnthropicUsageFrame` 的 `cache_read_input_tokens`
+    （cr）、`chatUsageFromResponse` 与 `responsesUsageFromResponse`（cr/cc）读完即经 `nonNeg`
+    钳非负，返回值就是钳后值。归一必须留在提取侧：`AttemptOutcome.Validate()` 要求 token 分量
+    ≥0，chat 车道与 WS 轮在 `buildLog` 之前就因负值返回错误、**整行 usage_logs 不落**；只钳
+    日志面会留下「日志=0、outcome=-3」的双份语义。`buildLog`/`usageTuple` 构造点/`AttemptUsage`
+    **禁止**再加第二处钳制（与落库列同源才保住上面的恒等式）；`deductCacheTokens` 内部的钳制
+    是防御性副本，不是归一入口。
   - **历史行不回填**（读面跨期跳变，契约描述已写明）。
   - 门禁：`total_tokens_gross_test.go` 的 `TestBuildLogTotalIsComponentSum`（定点含 cc）、
     `TestAnthropicUsageTotalGross`（native 车道 cr+cc 进 total）、
-    `TestUpstreamTotalIsNotPassedThrough`（上游 total 不落库）。
+    `TestUpstreamTotalIsNotPassedThrough`（上游 total 不落库）、
+    `TestBuildLogAllocs`（合成点仍 1 alloc）、
+    `TestExtractionClampsNegativeCacheTokens` / `TestUpstreamNegativeCacheTokensAreClamped` /
+    `TestChatLaneNegativeCacheTokensStillLogs`（负缓存值四读点归一 + 两车道不再丢行）。
 - **缓存写 TTL 采集（spec `2026-12-01-cache-ttl-billing`；采集实现见 spec
   `2026-12-03-cache-ttl-perf`）**：Anthropic 的 5m/1h 明细
   （`usage.cache_creation.ephemeral_{5m,1h}_input_tokens`）**只在 message_start** 出现，
