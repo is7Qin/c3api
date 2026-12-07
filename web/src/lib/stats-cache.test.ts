@@ -5,8 +5,9 @@
 // 「读缓存命中率」的两半守卫（spec stats-cache-accounting §8 A6 + A7）：
 //   - A6 数值：分母 = 输入 + 缓存读 + 缓存写；脏入参（负 / NaN / Infinity）整体归零；
 //     输出域 0–100；`cache_creation = 0` 时与旧内联式等价（历史行不跳变）。
-//   - A7 形状：两个统计页的 `hitRate:` 右值都是裸 `cacheHitRate(...)` 调用
-//     （不是「不含某个字面串」——换序/换写法的内联公式也必须抓住）。
+//   - A7 形状：两个统计页的 `hitRate:` 右值都是**单行**裸 `cacheHitRate(...)` 调用，
+//     **实参顺序为 `(input, cacheRead, cacheCreation)`**（不是「不含某个字面串」——
+//     换序/换写法/多行的内联公式也必须抓住）。
 // 两半缺一不可——单测能证明函数对，证明不了页面在用；tripwire 能证明页面在用，
 // 证明不了数值。运行：`node --test src/lib/stats-cache.test.ts`（或 `pnpm test`）。
 import { describe, it } from 'node:test'
@@ -85,8 +86,9 @@ describe('cacheHitRate：分母含 cache_creation（spec §8 A6）', () => {
 // （内含 `node --test`），读仓库别处会让 web-only 树 ENOENT 把 docker build 直接搞挂
 // （web/AGENTS.md 的硬约束）。
 //
-// 已知局限（spec 已登记）：只钉**赋值右值形状**（`hitRate:` 那一行的右值必须是裸调用，
-// 括号外不许出现算术/三目算子）——函数内部实现由上面的纯函数单测负责；把同一调用写进
+// 已知局限（spec 已登记）：只钉**赋值右值形状**——`hitRate:` 那一行（同一行，多行调用
+// 即红）的右值必须是裸调用、**实参顺序固定为 `(input, cacheRead, cacheCreation)`**、
+// 括号外不许出现算术/三目算子——函数内部实现由上面的纯函数单测负责；把同一调用写进
 // 模板字面量、或留在不再被执行消费的死代码里，这类**非执行载体**仍可能蒙过源码级断言。
 const readPage = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 
@@ -199,18 +201,23 @@ describe('源码 tripwire：两个统计页共用 lib/stats-cache.ts 的 cacheHi
         `应恰有 1 处 \`hitRate: cacheHitRate(\` 赋值，实得 ${assignments} 处（内联公式回归或重复赋值）`)
     })
 
-    it(`${page.name}：\`hitRate:\` 的右值是裸 cacheHitRate(...)，括号外无算术/三目算子`, () => {
+    it(`${page.name}：\`hitRate:\` 的右值是单行裸 cacheHitRate(input, cacheRead, ...)`, () => {
       const code = stripComments(readPage(page.rel))
       const marker = 'hitRate: cacheHitRate('
       const at = code.indexOf(marker)
       assert.notEqual(at, -1,
         '未找到 `hitRate: cacheHitRate(` 赋值（命中率被内联？应改调 cacheHitRate(input, cacheRead, cacheCreation)）')
-      // 右值 = 从 `cacheHitRate(` 到这个赋值所在行的行尾（要求单行：函数名与 `hitRate:` 同行）。
+      // 右值 = 从 `cacheHitRate(` 到这个赋值所在行的行尾（要求**单行**：函数名与
+      // `hitRate:` 同行——多行调用会在这里红，见下文 `\),?$` 判据）。
       const rhsStart = at + 'hitRate: '.length
       const lineEnd = code.indexOf('\n', rhsStart)
       const rhs = code.slice(rhsStart, lineEnd === -1 ? code.length : lineEnd).trimEnd()
       assert.match(rhs, /^cacheHitRate\(.*\),?$/,
-        `\`hitRate:\` 的右值必须是裸 \`cacheHitRate(...)\` 调用（形如 cacheHitRate(input, cacheRead, cacheCreation)），实得：${JSON.stringify(rhs)}`)
+        `\`hitRate:\` 的右值必须是**单行**裸 \`cacheHitRate(...)\` 调用（形如 cacheHitRate(input, cacheRead, cacheCreation)），实得：${JSON.stringify(rhs)}`)
+      // 实参顺序也是判据的一部分：`cacheHitRate(input, cc, cacheRead)` 这种换序调用
+      // 语法合法、类型也合法（三个参数同为 number），只有钉住前缀才抓得到（评审 B-Nit-3）。
+      assert.match(rhs, /^cacheHitRate\(input,\s*cacheRead,/,
+        `\`hitRate:\` 的实参顺序必须是 (input, cacheRead, cacheCreation)——换序不会报错但会把缓存写当读命中，实得：${JSON.stringify(rhs)}`)
       // 括号外再出现算子 ⇒ 页面在函数结果上又动了手，等于内联公式的变体。
       const operator = firstUnparenthesizedOperator(rhs)
       assert.equal(operator, null,
