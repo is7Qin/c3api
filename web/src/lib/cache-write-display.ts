@@ -58,22 +58,38 @@ export function cacheWriteDisplay(cc?: number | null, cc1h?: number | null): Cac
   }
 }
 
-/** 价区片段种类：`bare` = 裸价（无标签，保持纯 5m 现状/cache-ttl 回退）；`avg` = 均价；`oneHour` = 1h 单价。 */
-export type CacheWritePriceKind = 'bare' | 'avg' | 'oneHour'
+/**
+ * 价区片段种类：
+ * - `bare` = 裸价（无标签，纯 5m 现状）；
+ * - `avg` = 均价（混合行的加权生效均价）；
+ * - `oneHour` = 1h 单价；
+ * - `fallback` = **1h 价未发布**的说明片段：`CacheCreation1hTokens > 0` 但
+ *   `PriceCacheCreation1hMillis` 为 NULL（价表未发布 1h 价，成本已按 5m 回退）。
+ *   它不是 1h 单价，不能把回退价标成「1h 单价」——渲染为无价格的事实说明（i18n
+ *   `cacheWriteOneHourFallback`）。
+ */
+export type CacheWritePriceKind = 'bare' | 'avg' | 'oneHour' | 'fallback'
 
-/** 价区的一个片段；`millis` 是后端快照原值（每 M token 毫分），由页面用 fmtPricePerM 渲染。 */
+/**
+ * 价区的一个片段。
+ * `millis` 是后端快照原值（每 M token 毫分），`bare`/`avg`/`oneHour` 由页面用
+ * fmtPricePerM 渲染；`fallback` 不渲染价格（说明片段），其 millis 只是形状占位
+ * （全 1h 时为回退生效均价、混合时为加权均价，均不展示，避免把均价误当 5m 单价）。
+ */
 export interface CacheWritePriceSegment {
   kind: CacheWritePriceKind
   millis: number
 }
 
 /**
- * 价区渲染口径（spec §2），返回按顺序显示的片段：
+ * 价区渲染口径（spec §2 + fallback 修订），返回按顺序显示的片段：
  *
  * - 无 1h：保持现状，只显示生效均价且**不带标签**（这行没有混合口径，叫「均价」反而生造概念）；
  * - 全 1h：只显示 1h 单价（此时合计均价 === 1h 单价，并列就是本单要消除的重复数字）；
- *   1h 价未发布（NULL = 已按 5m 回退）时退回裸价显示生效均价，回退由提示行解释；
- * - 混合：均价 + 1h 单价并列；各自 NULL 时只显示有值项（**0 是合法价**，只挡 null 不挡 0）。
+ *   1h 价未发布（NULL = 已按 5m 回退）→ `fallback` 说明片段（不再显示裸价，避免无标签的
+ *   生效均价被误读成 1h 单价）；
+ * - 混合：均价 + 1h 单价并列，各自 NULL 时只显示有值项；1h 价 NULL 时追加 `fallback` 说明
+ *   （**0 是合法 1h 价 = 显式免费，绝不当 fallback**，只挡 null 不挡 0）。
  */
 export function cacheWritePriceSegments(
   display: CacheWriteDisplay | null,
@@ -88,10 +104,15 @@ export function cacheWritePriceSegments(
   }
   if (display.isAllOneHour) {
     if (oneHour != null) return [{ kind: 'oneHour', millis: oneHour }]
-    return avg == null ? [] : [{ kind: 'bare', millis: avg }]
+    return avg == null ? [] : [{ kind: 'fallback', millis: avg }]
   }
   const segments: CacheWritePriceSegment[] = []
   if (avg != null) segments.push({ kind: 'avg', millis: avg })
-  if (oneHour != null) segments.push({ kind: 'oneHour', millis: oneHour })
+  if (oneHour != null) {
+    segments.push({ kind: 'oneHour', millis: oneHour })
+  } else if (avg != null) {
+    // 混合行 1h 价未发布：均价与回退说明并列，不再复制一个会把均价误标成 1h 单价的片段
+    segments.push({ kind: 'fallback', millis: avg })
+  }
   return segments
 }
