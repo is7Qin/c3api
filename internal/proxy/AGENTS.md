@@ -167,6 +167,20 @@
     的反射兜底，改成 StatusCode 会让关闭码被当成 HTTP 状态。
   - `applyBilling` 的工具分量只在模型解析成功之后查（无价早退不再查表），单类工具靠
     该行价格指针、多类取均值快照；行缺失/错 mode 一律"免费 + NULL 快照"，**不做运行时兜底**。
+- **`usage_logs.total_tokens` 只有 buildLog 一个计算点**（spec `2026-12-07-stats-cache-accounting`
+  D2/D3）：`TotalTokens = (it + ii) + cr + cc + (ot + io)` = **gross 输入**（净输入 + 缓存读 +
+  缓存写）+ 输出，六种格式同义。推导链：anthropic 的 `input_tokens` 语义上不含
+  cache_read/cache_creation（net），chat/responses 的 `prompt_tokens`/`input_tokens` 是总额、
+  cached/cache_write 是其子集（照抄先把缓存扣成净额 ⇒ 必须在 buildLog 补回）；images 车道的
+  image token 分量（`ii`/`io`）已并入 in/out，随同一算式计入。因此：
+  - `usageTuple` **没有 total 字段**，上游下发的 `total_tokens` 一律丢弃（同列不同义的历史
+    缺陷就是「透传 vs 自算」并存）；提取函数只回 it/ot/cr/cc（`chatUsageFromResponse` /
+    `responsesUsageFromResponse` 四返回值）。
+  - `InputTokens` 仍是**净额**（协议与计费口径都不变）；命中率分母是 gross，不是它。
+  - **历史行不回填**（读面跨期跳变，契约描述已写明）。
+  - 门禁：`total_tokens_gross_test.go` 的 `TestBuildLogTotalIsComponentSum`（定点含 cc）、
+    `TestAnthropicUsageTotalGross`（native 车道 cr+cc 进 total）、
+    `TestUpstreamTotalIsNotPassedThrough`（上游 total 不落库）。
 - **缓存写 TTL 采集（spec `2026-12-01-cache-ttl-billing`；采集实现见 spec
   `2026-12-03-cache-ttl-perf`）**：Anthropic 的 5m/1h 明细
   （`usage.cache_creation.ephemeral_{5m,1h}_input_tokens`）**只在 message_start** 出现，
@@ -177,7 +191,7 @@
   **禁止帧内 finalize**。每帧只经 `scanAnthropicUsageFrame` **单遍扫描一次**
   （message_start 传 `inMessage=true` 取 `message.usage`；delta/非流式取顶层
   `usage`），帧内 `mergeCacheState`/`mergeToolUse` 合并、出口 finalize 一次；
-  `anthropicUsageFromResponse` 返回 `usageTuple`——it/ot/tt/cr/cc/cc1h/tools 与流式
+  `anthropicUsageFromResponse` 返回 `usageTuple`——it/ot/cr/cc/cc1h/tools 与流式
   同源（非流式 gjson 路径已删除，spec R4 接受域差异见 spec §4.6；同时 supersede
   功能 spec 的 R1.4/Q3——「非流式保持 gjson + 零分配仅流式」裁决已废）。`usageTuple.cc1h`
   → `AttemptUsage.CacheCreation1hTokens`；`buildLog` 只把 cc1h 钳进新列

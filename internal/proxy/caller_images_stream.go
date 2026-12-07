@@ -100,7 +100,7 @@ func (p *Proxy) streamImageGeneration(ctx context.Context, w http.ResponseWriter
 		ii, io = usage.InputImageTokens, usage.OutputImageTokens
 	}
 	// 张数按 completed 事件计数，tokens 取末帧 usage。
-	u := usageTuple{ii: ii, io: io, tt: ii + io, calls: count}
+	u := usageTuple{ii: ii, io: io, calls: count}
 	usageObs := AttemptUsage{InputTokens: ii, OutputTokens: io, CallCount: count}
 	timing := AttemptTiming{LatencyMS: time.Since(start).Milliseconds(), TTFTMS: ttft}
 

@@ -86,7 +86,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		writeSSEHeaders(w)
 		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
-		var it, ot, tt, cr, cc int64
+		var it, ot, cr, cc int64
 		// 宿主工具/图片计数（spec 2026-11-29 §4.3）：帧入口 counts.onFrame 只用
 		// **已分类**的帧种类（classifyResponsesFrame 一帧一次解析），BPS 与 rawJSON
 		// 共用同一闭包；HTTP 车道**不重置**——done 累加、completed 定位成功才整体
@@ -135,7 +135,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				// token 照计，故 Completed 在分类器的空行门之前计算）。
 				if info.Completed {
 					if t, ok := responsesCompletedUsage(ev.Data); ok {
-						it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
+						it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 					}
 				}
 				// 续接入队（W1）：Codex 凭据在函数入口已分流，此处只有 API key
@@ -172,7 +172,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
 		}
 		// 观测器恰好一次归属：后续分支仅走 Cancel / 失败 / 成功之一
-		base := mergeDispatchBase(ctx, responsesBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, tt, cr, cc, img))
+		base := mergeDispatchBase(ctx, responsesBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc, img))
 		if err != nil {
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 			exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
@@ -205,7 +205,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				}
 			}
 			p.observeDispatchOutcome(ctx, oc, timeoutHealth(f, framesSent))
-			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start))
+			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start))
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
@@ -220,7 +220,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		oc.BusinessFrameSent = true
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, oc, health)
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
+		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 	reqModel := gjson.GetBytes(body, "model").String()
@@ -260,11 +260,11 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	if m := sel.ClientResponseModel(reqModel); m != "" {
 		data = rewriteResponseModelJSON(data, m)
 	}
-	it, ot, tt, cr, cc := responsesUsageFromResponse(data)
+	it, ot, cr, cc := responsesUsageFromResponse(data)
 	// 宿主工具/图片计数（非流式：output 顶层直定位，同一 imgOn 门）。
 	oc := respOutputCountsBody(data, respImageDetectOn(sel))
 	img, tools := oc.Img, oc.toolCounts()
-	base := mergeDispatchBase(ctx, responsesBaseOutcome(reqID, groupID, sel, string(reqModel), start, nil, it, ot, tt, cr, cc, img))
+	base := mergeDispatchBase(ctx, responsesBaseOutcome(reqID, groupID, sel, string(reqModel), start, nil, it, ot, cr, cc, img))
 	// ACK-before-visible：响应 id 在 Redis 绑定确认前不得写出（store 未装配
 	// 零开销）。W2：Codex 凭据在函数入口已分流，Codex 不绑定续接。绑定失败/冲突 → fail-closed：响应弃置，客户端只见归一错误。
 	if prepared == nil && p.cont != nil {
@@ -280,7 +280,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				out.Terminal = true
 				p.observeDispatchOutcome(ctx, out, nil)
 				writeErr(w, ferr)
-				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), out.Commit))
+				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), out.Commit))
 				return ferr.status, nil, true, nil
 			}
 		}
@@ -296,11 +296,11 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	out.BusinessFrameSent = true
 	health := &AttemptHealthEvent{Kind: rule.KindOK}
 	p.observeDispatchOutcome(ctx, out, health)
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
+	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
 	return 200, nil, true, nil
 }
 
-func responsesBaseOutcome(reqID string, groupID int64, sel *api.Selection, reqModel string, start time.Time, ttft *int64, it, ot, tt, cr, cc, img int64) AttemptOutcome {
+func responsesBaseOutcome(reqID string, groupID int64, sel *api.Selection, reqModel string, start time.Time, ttft *int64, it, ot, cr, cc, img int64) AttemptOutcome {
 	routeID, _ := domain.RouteClassID(groupID, domain.FormatOpenAIResponses, reqModel, domain.OpResponses)
 	qualityID, _ := domain.QualityClassID(domain.CallerResponses, domain.FormatOpenAIResponses, sel.Model, domain.OpResponses)
 	fp := sel.CandidateFingerprint

@@ -4518,7 +4518,7 @@ components:
         raw_cost_usd: { type: number, format: double, description: 乘倍率前原始成本（USD，毫分 /1e5） }
         cost_usd: { type: number, format: double, description: 计费成本（USD，毫分 /1e5） }
         requests: { type: integer, format: int64, description: 请求数（COUNT(*)） }
-        total_tokens: { type: integer, format: int64, description: 总 token（SUM(total_tokens)） }
+        total_tokens: { type: integer, format: int64, description: "总 token（SUM(usage_logs.total_tokens)）。行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
     AccountUsageItem:
       type: object
       required: [account_id, gateway]
@@ -5910,7 +5910,7 @@ components:
         PriceInputMillis: { type: integer, format: int64, nullable: true, description: "输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径" }
         OutputTokens: { type: integer, format: int64 }
         PriceOutputMillis: { type: integer, format: int64, nullable: true, description: 输出单价快照（每 M token 毫分）；null = 未计费路径 }
-        TotalTokens: { type: integer, format: int64 }
+        TotalTokens: { type: integer, format: int64, description: "口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
         CacheReadTokens: { type: integer, format: int64 }
         PriceCacheReadMillis: { type: integer, format: int64, nullable: true, description: "缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价 " }
         CacheCreationTokens: { type: integer, format: int64 }
@@ -5948,7 +5948,7 @@ components:
         PriceInputMillis: { type: integer, format: int64, nullable: true, description: "输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径" }
         OutputTokens: { type: integer, format: int64 }
         PriceOutputMillis: { type: integer, format: int64, nullable: true, description: 输出单价快照（每 M token 毫分）；null = 未计费路径 }
-        TotalTokens: { type: integer, format: int64 }
+        TotalTokens: { type: integer, format: int64, description: "口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
         CacheReadTokens: { type: integer, format: int64 }
         PriceCacheReadMillis: { type: integer, format: int64, nullable: true, description: "缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价 " }
         CacheCreationTokens: { type: integer, format: int64 }
@@ -6045,10 +6045,10 @@ components:
         RequestCount: { type: integer, format: int64 }
         ErrorCount: { type: integer, format: int64 }
         CallCount: { type: integer, format: int64 }
-        InputTokens: { type: integer, format: int64 }
+        InputTokens: { type: integer, format: int64, description: "净额输入（不含缓存读/写）——不是总输入；总输入（gross）= InputTokens + CacheReadTokens + CacheCreationTokens，缓存命中率分母即它三者之和" }
         OutputTokens: { type: integer, format: int64 }
-        TotalTokens: { type: integer, format: int64 }
-        CacheReadTokens: { type: integer, format: int64 }
+        TotalTokens: { type: integer, format: int64, description: "日桶内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
+        CacheReadTokens: { type: integer, format: int64, description: "缓存读命中 token；缓存命中率 = CacheReadTokens / (InputTokens + CacheReadTokens + CacheCreationTokens)" }
         CacheCreationTokens: { type: integer, format: int64 }
         Cost: { type: number, format: double, description: 成本 USD（毫分 /1e5） }
         RawCost: { type: number, format: double, description: 原始成本 USD（毫分 /1e5） }
@@ -6064,7 +6064,7 @@ components:
         CallCount: { type: integer, format: int64 }
         InputTokens: { type: integer, format: int64 }
         OutputTokens: { type: integer, format: int64 }
-        TotalTokens: { type: integer, format: int64 }
+        TotalTokens: { type: integer, format: int64, description: "窗口内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
         CacheReadTokens: { type: integer, format: int64 }
         CacheCreationTokens: { type: integer, format: int64 }
         Cost: { type: number, format: double, description: 成本 USD（毫分 /1e5） }
@@ -6575,7 +6575,7 @@ components:
         raw_cost_usd: { type: number, format: double, description: 今日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值） }
         input_tokens: { type: integer, format: int64 }
         output_tokens: { type: integer, format: int64 }
-        total_tokens: { type: integer, format: int64 }
+        total_tokens: { type: integer, format: int64, description: "今日 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
         cache_read_tokens: { type: integer, format: int64 }
         call_count: { type: integer, format: int64, description: 按次调用（图片张数 + 宿主工具调用次数、search = 1；usage_logs call_count 离线聚合 sum） }
         ttft_avg_ms: { type: number, format: double, description: TTFT 均值（ttft_total_ms / ttft_count，查询侧 Go 除） }
@@ -6594,7 +6594,7 @@ components:
         errors: { type: integer, format: int64 }
         cost_usd: { type: number, format: double, description: 当日成本（USD，毫分 /1e5） }
         raw_cost_usd: { type: number, format: double, description: 当日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径） }
-        tokens: { type: integer, format: int64, description: 当日总 token（usage_stats total_tokens 列聚合） }
+        tokens: { type: integer, format: int64, description: "当日 usage_stats total_tokens 列聚合。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
         call_count: { type: integer, format: int64, description: 按次调用（图片张数 + 宿主工具调用次数、search = 1） }
         ttft_avg_ms: { type: number, format: double, description: 当日 TTFT 均值（查询侧 Go 除） }
         ttft_max_ms: { type: integer, format: int64 }

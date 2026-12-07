@@ -288,9 +288,9 @@ func TestProxyOpenAICacheTTLZero(t *testing.T) {
 	require.Equal(t, int64(130), lgC.Cost, "chat BASE 金标准逐值不变")
 
 	// images 车道构造形态（caller_images/caller_images_stream 的 usageTuple 只有
-	// ii/io/tt/calls）→ buildLog 的新列恒 0。
+	// ii/io/calls）→ buildLog 的新列恒 0。
 	l := (&Proxy{}).buildLog("img", 1, 2, "gpt-image-1", "", domain.FormatOpenAIImages, 200, domain.ErrNone,
-		usageTuple{ii: 2, io: 3, tt: 5, calls: 1}, time.Now())
+		usageTuple{ii: 2, io: 3, calls: 1}, time.Now())
 	require.Zero(t, l.CacheCreation1hTokens, "images 车道 1h 恒 0")
 	require.Zero(t, l.CacheCreationTokens)
 }

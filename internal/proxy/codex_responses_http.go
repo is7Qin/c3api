@@ -252,16 +252,16 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		return http.StatusInternalServerError, nil, false, err
 	}
 	// 合成体顶层 usage：缺失/显式 null → ok=false → 恒 0。
-	var it, ot, tt, cr, cc int64
+	var it, ot, cr, cc int64
 	if t, ok := responsesBodyUsage(raw); ok {
-		it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
+		it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 		// 推进（§3.3）：SDK 的聚合臂在返回前已 Close（连接同步归还进 idle 表），
 		// 所以此刻推进/退休看得见那条连接。仅"成功取到 usage"才推进。
 		sel.HandleOrDetached().StepIdentity()
 	}
 	// 宿主工具/图片计数（非流式：合成体 output 顶层；同一 imgOn 门）。
 	oc := respOutputCountsBody(raw, respImageDetectOn(sel))
-	ut := usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: oc.Img, tools: oc.toolCounts()}
+	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: oc.Img, tools: oc.toolCounts()}
 	o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, nil))
 	o.Result = ResultSuccess
 	o.HTTPStatus = AttemptStatus(http.StatusOK)
@@ -344,7 +344,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 	defer out.Release()
 	var (
-		it, ot, tt, cr, cc int64
+		it, ot, cr, cc int64
 		// counts 宿主工具/图片计数（spec 2026-11-29 §4.3）：单一帧入口，**采集在
 		// `if !usageTaken` 之外**——usage 只读一次，但工具/图片计数要逐帧累计。
 		counts     respStreamCounts
@@ -395,7 +395,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// 首个命中后跳过（终态事件唯一）。非 completed 帧零扫描。
 			if !usageTaken && info.Completed {
 				if hit, ok := sniffResponsesCompletedUsage(ev.Data); ok {
-					it, ot, tt, cr, cc = hit.it, hit.ot, hit.tt, hit.cr, hit.cc
+					it, ot, cr, cc = hit.it, hit.ot, hit.cr, hit.cc
 					usageTaken = true
 				}
 			}
@@ -435,7 +435,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if ttft != nil {
 		ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
 	}
-	ut := usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
+	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
 		// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 		exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)

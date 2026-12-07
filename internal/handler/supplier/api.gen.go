@@ -1344,7 +1344,7 @@ type UsageGatewayStats struct {
 	// Requests 请求数（COUNT(*)）
 	Requests int64 `json:"requests"`
 
-	// TotalTokens 总 token（SUM(total_tokens)）
+	// TotalTokens 总 token（SUM(usage_logs.total_tokens)）。行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens int64 `json:"total_tokens"`
 }
 

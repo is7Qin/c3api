@@ -59,7 +59,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 		writeSSEHeaders(w)
 		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
-		var it, ot, tt, cr, cc int64
+		var it, ot, cr, cc int64
 		// TTFT 采集（首 token 时间毫秒）：首个 SSE 帧（任意事件）到达时间——
 		// 统一写出前 seam 回调（Mapper 之后、写缓冲之前），与客户端感知首 chunk
 		// 最接近；单帧旁路零成本（time.Now 一次 + 毫秒换算）。首帧后写入 ctx
@@ -83,7 +83,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 				// 误命中回退全量扫描语义不变。
 				if len(ev.Event) == 0 && bytes.Contains(ev.Data, []byte(`"usage"`)) {
 					if t, ok := chatStreamUsage(ev.Data); ok {
-						it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
+						it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 					}
 				}
 			},
@@ -111,7 +111,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 				writeClientStreamError(out, domain.FormatOpenAIChat, err, false)
 			}
 			// 中止/失败都保留已采集的 usage/TTFT（成功请求丢日志防线）。
-			outcome := chatOutcomeForAbort(base, framesSent, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc}, ttft, exit == streamExitClientCancel)
+			outcome := chatOutcomeForAbort(base, framesSent, usageTuple{it: it, ot: ot, cr: cr, cc: cc}, ttft, exit == streamExitClientCancel)
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取快照（sserelay.Output
 			// 在补写前的真实事实，不是出口构造的常量），clientCancel 由出口归因派生。
 			commit := commitStateFor(framesSent, writeFailed, clientEnded(exit, f))
@@ -120,7 +120,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 		}
 		// 流式成功：携带 TTFT 与已聚合的 usage 经 typed outcome 统一记录，保证 exactly-one 观测与记录归一。
 		base := mergeDispatchBase(ctx, chatDispatchedBase(sel, reqID, reqModel, start))
-		outcome := chatOutcomeForSuccess(base, ttft, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc})
+		outcome := chatOutcomeForSuccess(base, ttft, usageTuple{it: it, ot: ot, cr: cr, cc: cc})
 		_ = p.reportChatOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, streamFailure{}, outcome.Commit)
 		return 200, nil, true, nil
 	}
@@ -153,10 +153,10 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
-	it, ot, tt, cr, cc := chatUsageFromResponse(data) // 缺失/null → 全 0
+	it, ot, cr, cc := chatUsageFromResponse(data) // 缺失/null → 全 0
 	// 非流式成功经 typed outcome 统一收敛，保证 exactly-one 观测与记录归一。
 	base := mergeDispatchBase(ctx, chatDispatchedBase(sel, reqID, reqModel, start))
-	outcome := chatOutcomeForSuccess(base, nil, usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc})
+	outcome := chatOutcomeForSuccess(base, nil, usageTuple{it: it, ot: ot, cr: cr, cc: cc})
 	_ = p.reportChatOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, streamFailure{}, outcome.Commit)
 	return 200, nil, true, nil
 }

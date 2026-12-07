@@ -608,14 +608,18 @@ type StatTTFTSummarySource string
 type StatTrendPoint struct {
 	BucketTime          *time.Time `json:"BucketTime,omitempty"`
 	CacheCreationTokens *int64     `json:"CacheCreationTokens,omitempty"`
-	CacheReadTokens     *int64     `json:"CacheReadTokens,omitempty"`
-	CallCount           *int64     `json:"CallCount,omitempty"`
+
+	// CacheReadTokens 缓存读命中 token；缓存命中率 = CacheReadTokens / (InputTokens + CacheReadTokens + CacheCreationTokens)
+	CacheReadTokens *int64 `json:"CacheReadTokens,omitempty"`
+	CallCount       *int64 `json:"CallCount,omitempty"`
 
 	// Cost 成本 USD（毫分 /1e5）
-	Cost         *float64 `json:"Cost,omitempty"`
-	ErrorCount   *int64   `json:"ErrorCount,omitempty"`
-	InputTokens  *int64   `json:"InputTokens,omitempty"`
-	OutputTokens *int64   `json:"OutputTokens,omitempty"`
+	Cost       *float64 `json:"Cost,omitempty"`
+	ErrorCount *int64   `json:"ErrorCount,omitempty"`
+
+	// InputTokens 净额输入（不含缓存读/写）——不是总输入；总输入（gross）= InputTokens + CacheReadTokens + CacheCreationTokens，缓存命中率分母即它三者之和
+	InputTokens  *int64 `json:"InputTokens,omitempty"`
+	OutputTokens *int64 `json:"OutputTokens,omitempty"`
 
 	// RawCost 原始成本 USD（毫分 /1e5）
 	RawCost      *float64 `json:"RawCost,omitempty"`
@@ -625,7 +629,9 @@ type StatTrendPoint struct {
 	TTFTAvgMS *float64 `json:"TTFTAvgMS,omitempty"`
 
 	// TTFTMaxMS TTFT 最大毫秒
-	TTFTMaxMS   *int64 `json:"TTFTMaxMS,omitempty"`
+	TTFTMaxMS *int64 `json:"TTFTMaxMS,omitempty"`
+
+	// TotalTokens 日桶内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens *int64 `json:"TotalTokens,omitempty"`
 }
 
@@ -900,7 +906,9 @@ type UserUsageLog struct {
 	RequestID *string `json:"RequestID,omitempty"`
 
 	// TTFTMS 首 token 时间毫秒（流式首 chunk 采集）；非流式/失败/无首 token 路径 = null
-	TTFTMS      *int64 `json:"TTFTMS"`
+	TTFTMS *int64 `json:"TTFTMS"`
+
+	// TotalTokens 口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens *int64 `json:"TotalTokens,omitempty"`
 
 	// UserID 鉴权归属用户；0 = 无

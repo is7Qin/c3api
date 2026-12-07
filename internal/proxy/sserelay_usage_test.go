@@ -36,7 +36,7 @@ func TestSserelayCompletedUsageLongLine(t *testing.T) {
 	payload := sb.String()
 	require.Greater(t, len(payload), 8192, "usage 必须位于 8192B 截断区外（output 垫长）")
 	src := "data: " + payload + "\n\n"
-	var it, ot, tt, cr int64
+	var it, ot, cr int64
 	rec := httptest.NewRecorder()
 	require.NoError(t, sserelay.Relay(context.Background(), rec, strings.NewReader(src), sserelay.Config{
 		OnEvent: func(ev sserelay.Event) {
@@ -44,14 +44,14 @@ func TestSserelayCompletedUsageLongLine(t *testing.T) {
 			// responsesCompletedUsage 提取
 			if string(ev.EventName()) == "response.completed" {
 				if u, ok := responsesCompletedUsage(ev.Data); ok {
-					it, ot, tt, cr = u.it, u.ot, u.tt, u.cr
+					it, ot, cr = u.it, u.ot, u.cr
 				}
 			}
 		},
 	}))
 	require.Equal(t, int64(5), it, "可计费输入提取成功 = 10 − cached 5（长行 Data 全量 → usage 不落空 → 计费不归零）")
 	require.Equal(t, int64(20), ot)
-	require.Equal(t, int64(30), tt)
+	require.Equal(t, int64(30), it+cr+ot, "gross 输入 + 输出 = 上游 total 30（buildLog 口径分量）")
 	require.Equal(t, int64(5), cr, "input_tokens_details.cached_tokens")
 	require.Equal(t, src, rec.Body.String(), "长行字节必须完整原样转发")
 }

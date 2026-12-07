@@ -25,7 +25,7 @@ func TestWSOutcome_successReportsResponseStartedWithUsageAndTTFT(t *testing.T) {
 	start := time.Now().Add(-10 * time.Millisecond)
 	ttft := int64(6)
 	base := wsDispatchedBase(sel, "gpt-4o", start)
-	out := wsOutcomeForSuccess(base, &ttft, usageTuple{it: 2, ot: 5, tt: 7, cr: 1, cc: 2})
+	out := wsOutcomeForSuccess(base, &ttft, usageTuple{it: 2, ot: 5, cr: 1, cc: 2})
 	require.NoError(t, out.Validate())
 	require.Equal(t, CommitResponseStarted, out.Commit)
 	require.Equal(t, ResultSuccess, out.Result)
@@ -128,7 +128,7 @@ func TestWSOutcome_singleObserverExactlyOnceBarrier(t *testing.T) {
 	var calls atomic.Int32
 	obs := NewAttemptObserver(nil, func(AttemptOutcome, AttemptHealthEvent) { calls.Add(1) }, func(AttemptOutcome) { calls.Add(10) }, func() { calls.Add(100) })
 	base := wsDispatchedBase(sel, "gpt-4o", time.Now())
-	out := wsOutcomeForSuccess(base, nil, usageTuple{it: 1, ot: 1, tt: 2})
+	out := wsOutcomeForSuccess(base, nil, usageTuple{it: 1, ot: 1})
 	require.NoError(t, out.Validate())
 	startCh := make(chan struct{})
 	var wg sync.WaitGroup

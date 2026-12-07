@@ -21,6 +21,10 @@
 - **`ttft_hist` 是 PG `bigint[]`**：ent 无数组类型，不进 ent schema；由 SQL 侧
   `count(*) FILTER` 生成，读取面走 pgx 直查扫描。
 - **`call_count` 不入 `TotalTokens`**（功能调用非 token）。
+- **`total_tokens` 是派生量，本包不算口径**（spec `2026-12-07-stats-cache-accounting`）：
+  唯一计算点在 `proxy.buildLog`——`(it + ii) + cr + cc + (ot + io)` = gross 输入 + 输出；
+  `usage_logs` 的单写点（`InsertBatch`）与离线聚合（`usage_stats.total_tokens`）只透传该列，
+  **不得**在 SQL/聚合侧重新按 in/out 拼。历史行（2026-12-07 之前）按旧口径保留、不回填。
 - **缓存写 TTL 两列（spec `2026-12-01-cache-ttl-billing`）**：`usage_logs`
   `cache_creation_1h_tokens bigint NOT NULL DEFAULT 0`（1h 明细子集，历史行/无 1h
   车道 = 0）与 `price_cache_creation_1h_millis bigint NULL`（1h 审计价；NULL =

@@ -28,7 +28,6 @@ func TestChatStreamUsage(t *testing.T) {
 	require.True(t, ok, "usage 存在 → ok")
 	require.Equal(t, int64(2), u.it, "可计费输入 = prompt − cached − cache_write（P0-2）")
 	require.Equal(t, int64(20), u.ot)
-	require.Equal(t, int64(30), u.tt, "tt 线上原值——归一不改 total（数值不变量）")
 	require.Equal(t, int64(5), u.cr, "prompt_tokens_details.cached_tokens 直读")
 	require.Equal(t, int64(3), u.cc, "prompt_tokens_details.cache_write_tokens")
 
@@ -60,24 +59,23 @@ func TestChatStreamUsage(t *testing.T) {
 
 func TestChatUsageFromResponse(t *testing.T) {
 	raw := []byte(`{"id":"x","object":"chat.completion","model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"prompt_tokens_details":{"cached_tokens":5,"cache_write_tokens":3}}}`)
-	pt, ct, tt, cr, cc := chatUsageFromResponse(raw)
+	pt, ct, cr, cc := chatUsageFromResponse(raw)
 	require.Equal(t, int64(2), pt, "可计费输入 = prompt − cached − cache_write（P0-2）")
 	require.Equal(t, int64(20), ct)
-	require.Equal(t, int64(30), tt, "tt 信任上游 total_tokens 原值")
 	require.Equal(t, int64(5), cr, "prompt_tokens_details.cached_tokens")
 	require.Equal(t, int64(3), cc, "prompt_tokens_details.cache_write_tokens")
 
 	// 无 cache 字段 → 0
 	plain := []byte(`{"id":"x","object":"chat.completion","model":"m","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`)
-	_, _, _, cr, cc = chatUsageFromResponse(plain)
+	_, _, cr, cc = chatUsageFromResponse(plain)
 	require.Zero(t, cr)
 	require.Zero(t, cc)
 
 	// usage 缺失 / 显式 null → 全 0（不 panic、不误计费）
-	pt, ct, tt, cr, cc = chatUsageFromResponse([]byte(`{"id":"x","choices":[]}`))
-	require.Zero(t, pt+ct+tt+cr+cc)
-	pt, ct, tt, cr, cc = chatUsageFromResponse([]byte(`{"id":"x","usage":null}`))
-	require.Zero(t, pt+ct+tt+cr+cc)
+	pt, ct, cr, cc = chatUsageFromResponse([]byte(`{"id":"x","choices":[]}`))
+	require.Zero(t, pt+ct+cr+cc)
+	pt, ct, cr, cc = chatUsageFromResponse([]byte(`{"id":"x","usage":null}`))
+	require.Zero(t, pt+ct+cr+cc)
 }
 
 // —— Anthropic 流式（message.usage.* 前缀） ——
@@ -136,17 +134,16 @@ func TestAnthropicUsageFromResponse(t *testing.T) {
 	u := anthropicUsageFromResponse(raw)
 	require.Equal(t, int64(10), u.it)
 	require.Equal(t, int64(20), u.ot)
-	require.Equal(t, int64(30), u.tt)
 	require.Equal(t, int64(7), u.cr)
 	require.Equal(t, int64(3), u.cc)
 	require.Zero(t, u.cc1h, "无 cache_creation 明细 → 1h 分量 0")
 
 	// usage 缺失 / null → 全 0
 	u = anthropicUsageFromResponse([]byte(`{"id":"x","content":[]}`))
-	require.Zero(t, u.it+u.ot+u.tt+u.cr+u.cc+u.cc1h)
+	require.Zero(t, u.it+u.ot+u.cr+u.cc+u.cc1h)
 	require.Zero(t, u.tools.Total())
 	u = anthropicUsageFromResponse([]byte(`{"id":"x","usage":null}`))
-	require.Zero(t, u.it+u.ot+u.tt+u.cr+u.cc+u.cc1h)
+	require.Zero(t, u.it+u.ot+u.cr+u.cc+u.cc1h)
 }
 
 // —— Responses 流式（response.usage.* 前缀） ——
@@ -157,7 +154,6 @@ func TestResponsesStreamUsage(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int64(5), u.it, "可计费输入 = input − cached（spec 2026-08-25）")
 	require.Equal(t, int64(20), u.ot)
-	require.Equal(t, int64(30), u.tt, "tt 线上原值——归一不改 total")
 	require.Equal(t, int64(5), u.cr, "response.usage.input_tokens_details.cached_tokens")
 	require.Zero(t, u.cc, "无 cache_write_tokens → 0")
 
@@ -178,7 +174,6 @@ func TestResponsesBodyUsage(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int64(4), u.it, "可计费输入 = input 10 − cached 2 − cache_write 4（P0-2）")
 	require.Equal(t, int64(20), u.ot)
-	require.Equal(t, int64(30), u.tt, "tt 线上原值——归一不改 total")
 	require.Equal(t, int64(2), u.cr, "usage.input_tokens_details.cached_tokens")
 	require.Equal(t, int64(4), u.cc, "input_tokens_details.cache_write_tokens")
 
@@ -200,7 +195,6 @@ func TestSniffResponsesCompletedUsage(t *testing.T) {
 	require.True(t, ok, "completed 帧命中")
 	require.Equal(t, int64(4), u.it, "可计费输入 = input 10 − cached 2 − cache_write 4（P0-2）")
 	require.Equal(t, int64(20), u.ot)
-	require.Equal(t, int64(30), u.tt)
 	require.Equal(t, int64(2), u.cr)
 	require.Equal(t, int64(4), u.cc)
 
@@ -225,7 +219,7 @@ func TestSniffResponsesCompletedUsage(t *testing.T) {
 	require.False(t, ok)
 	require.Zero(t, u.it, "不读顶层 usage")
 	require.Zero(t, u.ot)
-	require.Zero(t, u.tt)
+	require.Zero(t, u.it+u.cr+u.cc+u.ot, "无任何分量（total 由 buildLog 合成）")
 }
 
 // —— 双实现对照（改造前 gjson 版本保留为测试内对照——语义等价
@@ -241,7 +235,6 @@ func chatStreamUsageRef(data []byte) (usageTuple, bool) {
 	t := usageTuple{
 		it: gjson.GetBytes(data, "usage.prompt_tokens").Int(),
 		ot: gjson.GetBytes(data, "usage.completion_tokens").Int(),
-		tt: gjson.GetBytes(data, "usage.total_tokens").Int(),
 		cr: gjson.GetBytes(data, "usage.prompt_tokens_details.cached_tokens").Int(),
 		cc: gjson.GetBytes(data, "usage.prompt_tokens_details.cache_write_tokens").Int(),
 	}
@@ -253,7 +246,6 @@ func responsesCompletedUsageRef(data []byte) (usageTuple, bool) {
 	t := usageTuple{
 		it: gjson.GetBytes(data, "response.usage.input_tokens").Int(),
 		ot: gjson.GetBytes(data, "response.usage.output_tokens").Int(),
-		tt: gjson.GetBytes(data, "response.usage.total_tokens").Int(),
 		cr: gjson.GetBytes(data, "response.usage.input_tokens_details.cached_tokens").Int(),
 		cc: gjson.GetBytes(data, "response.usage.input_tokens_details.cache_write_tokens").Int(),
 	}
@@ -265,7 +257,6 @@ func responsesBodyUsageRef(data []byte) (usageTuple, bool) {
 	t := usageTuple{
 		it: gjson.GetBytes(data, "usage.input_tokens").Int(),
 		ot: gjson.GetBytes(data, "usage.output_tokens").Int(),
-		tt: gjson.GetBytes(data, "usage.total_tokens").Int(),
 		cr: gjson.GetBytes(data, "usage.input_tokens_details.cached_tokens").Int(),
 		cc: gjson.GetBytes(data, "usage.input_tokens_details.cache_write_tokens").Int(),
 	}
@@ -446,18 +437,17 @@ func TestUsageExtractZeroAlloc(t *testing.T) {
 
 func TestResponsesUsageFromResponse(t *testing.T) {
 	raw := []byte(`{"id":"r","object":"response","model":"m","status":"completed","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":5,"cache_write_tokens":3}},"output":[]}`)
-	pt, ct, tt, cr, cc := responsesUsageFromResponse(raw)
+	pt, ct, cr, cc := responsesUsageFromResponse(raw)
 	require.Equal(t, int64(2), pt, "可计费输入 = input − cached − cache_write（P0-2）")
 	require.Equal(t, int64(20), ct)
-	require.Equal(t, int64(30), tt, "tt 先按原始 in+out 定值再归一——数值不变量")
 	require.Equal(t, int64(5), cr, "input_tokens_details.cached_tokens")
 	require.Equal(t, int64(3), cc, "input_tokens_details.cache_write_tokens")
 
 	// usage 缺失 / null → 全 0
-	pt, ct, tt, cr, cc = responsesUsageFromResponse([]byte(`{"id":"r","output":[]}`))
-	require.Zero(t, pt+ct+tt+cr+cc)
-	pt, ct, tt, cr, cc = responsesUsageFromResponse([]byte(`{"id":"r","usage":null}`))
-	require.Zero(t, pt+ct+tt+cr+cc)
+	pt, ct, cr, cc = responsesUsageFromResponse([]byte(`{"id":"r","output":[]}`))
+	require.Zero(t, pt+ct+cr+cc)
+	pt, ct, cr, cc = responsesUsageFromResponse([]byte(`{"id":"r","usage":null}`))
+	require.Zero(t, pt+ct+cr+cc)
 }
 
 // —— deductCacheTokens 归一边界（spec 2026-08-25 + P0-2 验收） ——
@@ -475,21 +465,21 @@ func TestDeductCacheTokensBoundaries(t *testing.T) {
 	require.Equal(t, int64(1000), deductCacheTokens(1000, 0, -3), "负 cc 视同缺失 → 恒等")
 	require.Equal(t, int64(700), deductCacheTokens(1000, -5, 300), "负 cr 归 0，仅扣 cc")
 
-	// 流式出口级数值不变量：归一前后 TotalTokens 相等
+	// 流式出口级数值不变量：归一不改总输入（total 由 buildLog 按分量合成）
 	frame := []byte(`{"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":5}}}`)
 	u, ok := responsesBodyUsage(frame)
 	require.True(t, ok)
-	require.Equal(t, int64(30), u.tt, "tt 不因归一变化")
 	require.Equal(t, int64(5), u.it)
 	// 组成守恒：it' + cr 还原线上 input
 	require.Equal(t, int64(10), u.it+u.cr, "it' + cr == 线上 input_tokens")
+	require.Equal(t, int64(30), u.it+u.cr+u.cc+u.ot, "gross 输入 + 输出 == 上游 total_tokens（buildLog 口径的等价形）")
 }
 
 // —— buildLog 接线：cr/cc → UsageLog.CacheRead/CreationTokens ——
 
 func TestBuildLogWiresCacheTokens(t *testing.T) {
 	l := (&Proxy{}).buildLog("req1", 1, 2, "m", "", domain.FormatOpenAIChat, 200, domain.ErrNone,
-		usageTuple{it: 10, ot: 20, tt: 30, cr: 4, cc: 6}, time.Now())
+		usageTuple{it: 10, ot: 20, cr: 4, cc: 6}, time.Now())
 	require.Equal(t, int64(4), l.CacheReadTokens)
 	require.Equal(t, int64(6), l.CacheCreationTokens)
 

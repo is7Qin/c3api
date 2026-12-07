@@ -156,7 +156,8 @@ var usageLogColumnDefs = []string{
 	// + price_per_call_millis 按单元价快照（**毫分/单元**——search 每次/图片每张，
 	// 例外于本表其余 price_*_millis 列的"毫分/1M tokens"口径——per-call 计费
 	// 不走 /1e6 除法，spec §4.2 例外说明）。原图片 6 专列已删（image token 并
-	// 入 input/output_tokens——TotalTokens 口径不变）。
+	// 入 input/output_tokens——TotalTokens 口径见 buildLog，即 gross 输入 + 输出；
+	// 本 DDL 只提供列，不承载口径）。
 	`call_count bigint NOT NULL DEFAULT 0`,
 	`price_per_call_millis bigint NULL`,
 	`cost bigint NOT NULL DEFAULT 0`,

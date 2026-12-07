@@ -590,7 +590,6 @@ var (
 	usageKeyBytes                    = []byte("usage")
 	promptTokensKeyBytes             = []byte("prompt_tokens")
 	completionTokensKeyBytes         = []byte("completion_tokens")
-	totalTokensKeyBytes              = []byte("total_tokens")
 	promptTokensDetailsKeyBytes      = []byte("prompt_tokens_details")
 	cachedTokensKeyBytes             = []byte("cached_tokens")
 	cacheWriteTokensKeyBytes         = []byte("cache_write_tokens")

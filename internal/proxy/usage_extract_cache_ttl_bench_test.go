@@ -92,7 +92,7 @@ func BenchmarkAnthropicUsageFrameDeltaMinimal(b *testing.B) {
 func BenchmarkAnthropicUsageFrameNonStream(b *testing.B) {
 	for b.Loop() {
 		u := anthropicUsageFromResponse(zzNonStream)
-		zzSink += u.it + u.ot + u.tt + u.cr + u.cc + u.cc1h + u.tools.WebSearch + u.tools.WebFetch
+		zzSink += u.it + u.ot + u.cr + u.cc + u.cc1h + u.tools.WebSearch + u.tools.WebFetch
 	}
 }
 
