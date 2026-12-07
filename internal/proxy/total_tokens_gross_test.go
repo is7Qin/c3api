@@ -258,15 +258,15 @@ func TestBuildLogAllocs(t *testing.T) {
 	require.Equal(t, 1.0, n, "buildLog 只分配返回的 UsageLog 指针一次")
 }
 
-// TestBuildLogPassesCacheComponentsRaw B-Important-1（A/B 双裁 P6）：`buildLog`
-// **原样透传**缓存分量，包括负值。
+// TestBuildLogPassesCacheComponentsRaw：`buildLog` **原样透传**缓存分量，包括负值。
 //
 // 缓存分量的非负归一唯一发生在 token 解析处（spec `2026-12-07-stats-cache-backlog`
 // D9）——`buildLog` 一旦再钳一次，就会重新出现「日志面 0 / 提取面负值」的双份语义，
 // 并让恒等式在「只钳 total 不钳列」的形态下静默失真。既有的
 // `TestBuildLogCacheTTLClamp` 只钉住 `cc` 列（`cc=-5` 原样落库），`cr` 面此前
-// **没有任何反向断言**：B 裁变异 G6b（把 `CacheReadTokens` 改成 `max(u.cr,0)`）
-// 与 G6c（列原样、`TotalTokens` 改写为钳后分量之和）都能让整包全绿。
+// **没有任何反向断言**：把 `CacheReadTokens` 改成 `max(u.cr,0)`、或只钳
+// `TotalTokens` 而不钳列（列原样、total 改写为钳后分量之和），这两种形态在没有
+// 本用例时都能让整包全绿。
 //
 // 因此本用例钉两条：① cr/cc 两列都是入参原值（负值不得被钳）；② `TotalTokens`
 // 必须**恰好等于同一组原样透传分量之和**（只钳 total 的形态在这里红，而不只是
