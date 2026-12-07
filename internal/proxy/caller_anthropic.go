@@ -170,13 +170,6 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
-	// 非流式长任务上限：anthropic SDK 在客户端本地拒绝 expectedTime > 10min 或
-	// 命中模型级上限的非流请求（client.go:307-317 + shared/constant/constants.go）。
-	// 去 SDK 后必须显式保留，否则原先本地 400 的请求会打到上游并可挂满上游超时。
-	if anthropicRequiresStreaming(sel.Model, gjson.GetBytes(body, "max_tokens").Int()) {
-		// 交 pipeline 按 4xx 归一（落 err_logs + 原样透出错误体），不在此处直接写出。
-		return 400, []byte(`{"error":{"message":"` + anthropicStreamingRequiredText + `","type":"upstream_error"}}`), false, nil
-	}
 	upBody = p.bodyPatch(sel, patchKeyAnthropic, upBody)
 	data, code, errBody, err := p.rawJSON(ctx, sel, targetPath(sel, pathKeyAnthropic, defaultPathAnthropic), "x-api-key", cred, upBody, r.Header, headerDecorator(sel, patchKeyAnthropic, cred))
 	if err != nil {
