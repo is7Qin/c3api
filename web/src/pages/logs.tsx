@@ -762,7 +762,9 @@ export default function Logs() {
                                               ? fmtPricePerM(seg.millis)
                                               : seg.kind === 'avg'
                                                 ? t('logs.tokens.cacheWriteAvg', { price: fmtPricePerM(seg.millis) })
-                                                : t('logs.tokens.cacheWriteOneHourUnit', { price: fmtPricePerM(seg.millis) })}
+                                                : seg.kind === 'fallback'
+                                                  ? t('logs.tokens.cacheWriteOneHourFallback')
+                                                  : t('logs.tokens.cacheWriteOneHourUnit', { price: fmtPricePerM(seg.millis) })}
                                           </span>
                                         </Fragment>
                                       ))}

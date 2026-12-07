@@ -1245,7 +1245,8 @@ export default {
       "cacheWriteBreakdown": "（其中 5m {{fiveMin}} · 1h {{oneHour}}）",
       "cacheWriteAvg": "均价 {{price}}",
       "cacheWriteOneHourUnit": "1h 单价 {{price}}",
-      "cacheWriteHint": "1h 是缓存写合计的子集，不重复计费；费用按 5m / 1h 各自单价计算，均价仅为审计快照。"
+      "cacheWriteHint": "1h 是缓存写合计的子集，不重复计费；费用按价表生效的 5m / 1h 单价计算，均价仅为审计快照（Cost 权威）。",
+      "cacheWriteOneHourFallback": "1h 价未发布，按 5m 价计"
     },
     "latency": {
       "ttft": "TTFT",

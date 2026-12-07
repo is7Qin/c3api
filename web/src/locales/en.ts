@@ -1245,7 +1245,8 @@ export default {
       "cacheWriteBreakdown": " (5m {{fiveMin}} · 1h {{oneHour}} of it)",
       "cacheWriteAvg": "avg {{price}}",
       "cacheWriteOneHourUnit": "1h {{price}}",
-      "cacheWriteHint": "1h writes are a subset of the cache-write total and are not billed twice; cost is computed from the 5m / 1h unit prices respectively, and the average price is an audit snapshot only."
+      "cacheWriteHint": "1h writes are a subset of the cache-write total and are not billed twice; billing uses the 5m / 1h unit prices in effect in the price table, and the average price is an audit snapshot only (Cost is authoritative).",
+      "cacheWriteOneHourFallback": "1h price not published; billed at the 5m price"
     },
     "latency": {
       "ttft": "TTFT",
