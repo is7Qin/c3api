@@ -457,7 +457,7 @@ func usageInterval(data []byte, usageKey []byte) ([]byte, bool) {
 //
 // 名字刻意**不叫** `nonNeg`：`internal/service/pricing.go` 有一个同名但签名/语义
 // 完全不同（`func(v *int64, name string) error`）的局部闭包，两者无关，
-// `grep nonNeg` 会歧义（评审 A-F4）。
+// `grep nonNeg` 会歧义。
 func clampCacheCount(v int64) int64 {
 	if v < 0 {
 		return 0

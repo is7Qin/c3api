@@ -563,7 +563,7 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 // D9，逆转上一单 D7 的钳点结论）：`usage_extract.go` 的四个读点——流式共用的
 // `usageFieldsFromInterval`（cr/cc）、`scanAnthropicUsageFrame` 的
 // `cache_read_input_tokens`（cr）、非流式的 `chatUsageFromResponse` 与
-// `responsesUsageFromResponse`（cr/cc）——读完即用 `nonNeg` 钳非负，**返回值就是
+// `responsesUsageFromResponse`（cr/cc）——读完即用 `clampCacheCount` 钳非负，**返回值就是
 // 钳后值**。`TotalTokens` 因此不含负缓存分量；本函数只做合成，**不**再钳 cr/cc
 // （第二处钳制会让日志面的语义与提取面分叉，并留下「日志=0、outcome 仍为负」
 // 的双份真相）。归一必须留在这里之前的原因：`AttemptOutcome.Validate()` 要求

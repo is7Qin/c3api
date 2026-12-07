@@ -215,7 +215,7 @@ describe('源码 tripwire：两个统计页共用 lib/stats-cache.ts 的 cacheHi
       assert.match(rhs, /^cacheHitRate\(.*\),?$/,
         `\`hitRate:\` 的右值必须是**单行**裸 \`cacheHitRate(...)\` 调用（形如 cacheHitRate(input, cacheRead, cacheCreation)），实得：${JSON.stringify(rhs)}`)
       // 实参顺序也是判据的一部分：`cacheHitRate(input, cc, cacheRead)` 这种换序调用
-      // 语法合法、类型也合法（三个参数同为 number），只有钉住前缀才抓得到（评审 B-Nit-3）。
+      // 语法合法、类型也合法（三个参数同为 number），只有钉住前缀才抓得到。
       assert.match(rhs, /^cacheHitRate\(input,\s*cacheRead,/,
         `\`hitRate:\` 的实参顺序必须是 (input, cacheRead, cacheCreation)——换序不会报错但会把缓存写当读命中，实得：${JSON.stringify(rhs)}`)
       // 括号外再出现算子 ⇒ 页面在函数结果上又动了手，等于内联公式的变体。

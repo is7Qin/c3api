@@ -528,7 +528,7 @@ func TestBuildLogModelSemantics(t *testing.T) {
 //     `buildLog` 之前就因「tokens must be >=0」丢弃整行（车道级回归见
 //     total_tokens_gross_test.go 的 TestChatLaneNegativeCacheTokensStillLogs）。
 //   - **正值用例证明内层键确实被读到**：负值归零与「内层 `*_tokens_details` 键
-//     拼错 → 缺失 → 0」在结果上不可区分（评审 B-Nit-2 / A-F2 实测：把
+//     拼错 → 缺失 → 0」在结果上不可区分（实测：把
 //     `prompt_tokens_details` 写成 `prompt_token_details`，负值用例照样 PASS）。
 //     所以必须喂正数并断言 `cr`/`cc` 等于该正数。
 //
