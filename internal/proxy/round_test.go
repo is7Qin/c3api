@@ -48,7 +48,14 @@ func TestRoundFSMTransitions(t *testing.T) {
 	require.Equal(t, RoundCompletedWithUsage, rd.state)
 	require.Equal(t, int64(3), rd.usage.it)
 	require.Equal(t, int64(4), rd.usage.ot)
-	require.Equal(t, int64(7), rd.usage.it+rd.usage.cr+rd.usage.cc+rd.usage.ot, "gross 输入 + 输出 = 7（total 由 buildLog 合成）")
+	// total 由 buildLog 单点合成（spec 2026-12-07-stats-cache-accounting §2）：WS 车道
+	// 的 usage 也必须落到这个唯一计算点，不能只信 round 里的分量。上一版断言的
+	// it+cr+cc+ot 被上面两行完全蕴含（本用例 cr/cc 恒 0）⇒ 零判别力，且标签名不符实。
+	require.Equal(t, int64(7), p.buildRoundLog(rd, 10, 1, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, rd.usage).TotalTokens, "WS 车道 total = gross 输入 + 输出")
+	// rd.usage 的 cr/cc 恒 0（completed 帧只有 input/output）⇒ gross 与 in+out 同值，
+	// 上一行看不见「漏加缓存分量」。同一单点再喂一份带缓存分量的 WS usage，把算式里
+	// 的 cr+cc 钉住：buildLog 写成 in+out 时这里即红（3+4 ≠ 63）。
+	require.Equal(t, int64(3+4+50+6), p.buildRoundLog(rd, 10, 1, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, usageTuple{it: 3, ot: 4, cr: 50, cc: 6}).TotalTokens, "WS 车道 total 含 cr/cc（gross 输入 + 输出）")
 
 	require.False(t, rd.observeCompleted(p, completed, sel), "同一轮第二次 ⇒ 不结算")
 	require.Equal(t, RoundInvalidDuplicate, rd.state)
