@@ -3474,7 +3474,7 @@ export interface components {
             requests: number;
             /**
              * Format: int64
-             * @description 总 token（SUM(total_tokens)）
+             * @description 总 token（SUM(usage_logs.total_tokens)）。行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
              */
             total_tokens: number;
         };
@@ -4857,7 +4857,10 @@ export interface components {
              * @description 输出单价快照（每 M token 毫分）；null = 未计费路径
              */
             PriceOutputMillis?: number | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+             */
             TotalTokens?: number;
             /** Format: int64 */
             CacheReadTokens?: number;
@@ -4958,7 +4961,10 @@ export interface components {
              * @description 输出单价快照（每 M token 毫分）；null = 未计费路径
              */
             PriceOutputMillis?: number | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+             */
             TotalTokens?: number;
             /** Format: int64 */
             CacheReadTokens?: number;
@@ -5128,13 +5134,22 @@ export interface components {
             ErrorCount?: number;
             /** Format: int64 */
             CallCount?: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 净额输入（不含缓存读/写）——不是总输入；总输入（gross）= InputTokens + CacheReadTokens + CacheCreationTokens，缓存命中率分母即它三者之和
+             */
             InputTokens?: number;
             /** Format: int64 */
             OutputTokens?: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 日桶内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+             */
             TotalTokens?: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 缓存读命中 token；缓存命中率 = CacheReadTokens / (InputTokens + CacheReadTokens + CacheCreationTokens)
+             */
             CacheReadTokens?: number;
             /** Format: int64 */
             CacheCreationTokens?: number;
@@ -5174,7 +5189,10 @@ export interface components {
             InputTokens?: number;
             /** Format: int64 */
             OutputTokens?: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 窗口内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+             */
             TotalTokens?: number;
             /** Format: int64 */
             CacheReadTokens?: number;
@@ -5645,7 +5663,10 @@ export interface components {
             input_tokens: number;
             /** Format: int64 */
             output_tokens: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 今日 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+             */
             total_tokens: number;
             /** Format: int64 */
             cache_read_tokens: number;
@@ -5699,7 +5720,7 @@ export interface components {
             raw_cost_usd: number;
             /**
              * Format: int64
-             * @description 当日总 token（usage_stats total_tokens 列聚合）
+             * @description 当日 usage_stats total_tokens 列聚合。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
              */
             tokens: number;
             /**

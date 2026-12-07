@@ -29,6 +29,7 @@ import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, 
 import { browserTimeZone, fmtTTFT, formatCost, formatDateTime, localOffsetSuffix, toRFC3339, truncate } from '@/components/fmt'
 import { StatsWindowNotice } from '@/components/stats-window-notice'
 import { compositeMaxSpanSeconds } from '@/lib/stats-capabilities'
+import { cacheHitRate } from '@/lib/stats-cache'
 
 type Metric = 'requests' | 'tokens'
 type Granularity = 'hour' | 'day'
@@ -141,7 +142,8 @@ export default function Stats() {
         cacheRead,
         output: r.OutputTokens ?? 0,
         cacheWrite: r.CacheCreationTokens ?? 0,
-        hitRate: cacheRead + input > 0 ? (cacheRead / (cacheRead + input)) * 100 : 0,
+        // 命中率判据唯一在 lib/stats-cache：分母含 cache_creation（净额 input + 缓存读 + 缓存写）。
+        hitRate: cacheHitRate(input, cacheRead, r.CacheCreationTokens ?? 0),
       }
     }),
     [labeledRows]
