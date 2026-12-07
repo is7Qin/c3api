@@ -546,7 +546,8 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 //
 // **TotalTokens 的唯一计算点**（spec 2026-12-07-stats-cache-accounting D2/D3）：
 //
-//	TotalTokens = (it + ii) + cr + cc + (ot + io)
+//	in, out := it + ii, ot + io
+//	TotalTokens = in + cr + cc + out
 //	            = gross 输入分量（净输入 + 缓存读 + 缓存写）+ 输出分量
 //
 // 六种格式**同义**——anthropic/chat/responses 的 it 都是净额（Anthropic 语义
@@ -555,6 +556,16 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 // 已并入 in/out，随同一算式计入。上游下发的 `total_tokens` **一律不落库**
 // （usageTuple 无该字段：口径唯一 ⇒ 不存第二份真相）。历史行（2026-12-07 之前）
 // 按旧口径保留，**不回填**——读面存在跨期跳变，见 openapi 契约描述。
+//
+// **已知边界：本函数刻意不钳制负分量**（裁决 D7）。上游若下发负的
+// `cached_tokens` / `cache_read_input_tokens`（cr 或 cc < 0），合成出的
+// TotalTokens 可能为负；此处不钳，因为契约（openapi 7 处 + docs/admin-api.md）
+// 与前端 `logs.tsx` 的自算式都按恒等式
+// `TotalTokens = InputTokens + CacheReadTokens + CacheCreationTokens + OutputTokens`
+// 核对，在合成点钳分量会让 total 与三列之和不相等（比负值更难排查的脏数据）。
+// 计费与额度不受影响：`billing.CostFromResolvedCacheTTL` 在入口按分量钳 0，
+// 额度只吃 `Cost`（`DeductQuota(keyID, Cost)`）。要收口须在**提取侧**钳非负并
+// 另立「CacheReadTokens 存储语义改为钳后值」的裁决（backlog，非本切片）。
 //
 // 宿主工具调用（spec 2026-11-29 §4.1）：**唯一落值点**——
 //
@@ -571,13 +582,16 @@ func (p *Proxy) buildLog(reqID string, groupID, accountID int64, reqModel, mappe
 	// CacheCreationTokens 保持原始落值行为（u.cc 原样）；cc1h 是 cc 的子集，
 	// u.cc<0 时新列也不得为负。
 	cc1h := min(max(u.cc1h, 0), max(u.cc, 0))
+	// 同一子表达式只写一次：in/out 既是 InputTokens/OutputTokens 的落值，也是
+	// TotalTokens 算式的两个输入（零分配，纯局部量）。
+	in, out := u.it+u.ii, u.ot+u.io
 	return &domain.UsageLog{
 		RequestID: reqID, GroupID: groupID, AccountID: accountID,
 		Model: reqModel, MappedModel: mappedModel, Format: format, StatusCode: status, ErrorType: et,
 		LatencyMS: time.Since(start).Milliseconds(),
 		// TotalTokens 的唯一计算点（见本函数 doc）：gross 输入 + 输出。
-		InputTokens: u.it + u.ii, OutputTokens: u.ot + u.io,
-		TotalTokens:     (u.it + u.ii) + u.cr + u.cc + (u.ot + u.io),
+		InputTokens: in, OutputTokens: out,
+		TotalTokens:     in + u.cr + u.cc + out,
 		CacheReadTokens: u.cr, CacheCreationTokens: u.cc, CacheCreation1hTokens: cc1h,
 		CallCount:  u.calls + tools.Total(),
 		ImageCalls: u.calls,
@@ -903,7 +917,11 @@ func writeErr(w http.ResponseWriter, e *formatError) {
 // 派生量，唯一计算点在 buildLog（gross 输入 + 输出）。上游下发的 `total_tokens`
 // 一律丢弃——同列不同义的历史缺陷就是「透传 vs 自算」并存造成的。
 type usageTuple struct {
-	it int64 // input tokens（mess 侧为未含缓存的 input_tokens；resp 侧出口按 gross 归一）
+	// it 净额输入（mess 侧 = 未含缓存的 input_tokens；chat/responses 侧经
+	// deductCacheTokens 归一回净）。gross（含缓存读/写）只在 buildLog 合成 total
+	// 时用 cr/cc 还原；只有 protoconv **出站**的 resp input_tokens 是 gross
+	// （gross↔net 的协议口径段见 internal/protoconv/protoconv.go）。
+	it int64
 	ot int64 // output tokens
 	cr int64 // cache read tokens（cache_read_input_tokens / cached_tokens；缺失 = 0）
 	cc int64 // cache write tokens（cache_creation_input_tokens / cache_write_tokens；缺失 = 0）

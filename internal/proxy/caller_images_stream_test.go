@@ -204,7 +204,7 @@ func TestStreamImagePassthrough(t *testing.T) {
 	require.Equal(t, int64(2), l.CallCount)
 	require.Equal(t, int64(100), l.InputTokens, "image input tokens 并入 input_tokens")
 	require.Equal(t, int64(50), l.OutputTokens, "image output tokens 并入 output_tokens")
-	require.Equal(t, int64(150), l.TotalTokens, "image tokens 入 TotalTokens（口径不变）")
+	require.Equal(t, int64(150), l.TotalTokens, "total 由 buildLog 合成（image tokens 计入、张数不入）")
 	require.NotNil(t, l.PricePerCallMillis)
 	require.Equal(t, int64(5400), *l.PricePerCallMillis)
 	require.Equal(t, int64(10800), l.Cost, "按张优先：2×5400（图像 token 价已配置但不叠加）")

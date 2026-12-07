@@ -30,8 +30,8 @@ import (
 // TestBuildLogTotalIsComponentSum A2：buildLog 是 TotalTokens 的**唯一**计算点。
 //
 // 两行定点值刻意让每个分量都非 0——cc=0 的用例对「漏 cache_creation」没有鉴别
-// 力（这正是评审 C1 指出的缺口），因此第一行取生产实测量级（缓存读远大于净
-// 输入），第二行取小整数便于人工复核。
+// 力，因此第一行取生产实测量级（缓存读远大于净输入），第二行取小整数便于
+// 人工复核。
 func TestBuildLogTotalIsComponentSum(t *testing.T) {
 	p := &Proxy{}
 	start := time.Now()
