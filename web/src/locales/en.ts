@@ -1238,11 +1238,14 @@ export default {
       "total": "Total",
       "cacheRead": "Cache read",
       "cacheWrite": "Cache write",
-      "cacheWrite1h": "Cache write 1h",
       "rawCost": "Raw cost",
       "calls": "Calls",
       "unitImage": "image",
-      "unitCall": "call"
+      "unitCall": "call",
+      "cacheWriteBreakdown": " (5m {{fiveMin}} · 1h {{oneHour}} of it)",
+      "cacheWriteAvg": "avg {{price}}",
+      "cacheWriteOneHourUnit": "1h {{price}}",
+      "cacheWriteHint": "1h writes are a subset of the cache-write total and are not billed twice; cost is computed from the 5m / 1h unit prices respectively, and the average price is an audit snapshot only."
     },
     "latency": {
       "ttft": "TTFT",
