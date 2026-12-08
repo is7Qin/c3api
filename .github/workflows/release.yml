@@ -84,6 +84,22 @@ jobs:
             go env -w GOPRIVATE=github.com/is7Qin
             git config --global url."https://x-access-token:${CODEX_SDK_TOKEN}@github.com/is7Qin".insteadOf "https://github.com/is7Qin"
           fi
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11.20.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: install frontend deps
+        run: pnpm install --config.node-linker=hoisted --frozen-lockfile
+        working-directory: web
+      - name: build frontend
+        run: pnpm run build
+        working-directory: web
+      - name: embed dist into the Go build
+        run: cp -a web/dist/. cmd/server/dist/
       - name: Build and pack
         env:
           GOOS: ${{ matrix.goos }}
