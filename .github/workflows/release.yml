@@ -1,12 +1,12 @@
 name: Release
 
-# tag 触发（v* = semver tag，如 v0.0.1）——tag 即发布源，不打 tag 不发布。
+# tag 触发（只接受正式版本 tag，如 v0.0.1）——tag 即发布源，不打 tag 不发布。
 # CI 质量门禁由 ci.yml 对 tag 自动覆盖（同 tag 的 ci.yml 并行跑、互不 gate，
 # 本 workflow 不重复 test）；取舍：发布者打 tag 前本地全绿，单维护者流程成立。
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+' # 严格三段 semver：'v*' 会连带 v0.1.0-rc.1 / vnext 触发，把浮动 tag（:latest）与 GitHub Latest 位挪给它们
 
 # workflow 级权限：gh release create 需 contents: write（建 Release
 # 页 + 附附件）；GHCR 推送需 packages: write。默认 read 权限下二者都会 403。
