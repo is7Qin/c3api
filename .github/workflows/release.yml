@@ -1,7 +1,8 @@
 name: Release
 
 # tag 触发（只接受正式版本 tag，如 v0.0.1）——tag 即发布源，不打 tag 不发布。
-# 发布门禁：Go 质量门由同 tag 并行跑的 ci.yml 承担（本 workflow 不重复 go test）；
+# 发布门禁：Go 质量门由同 tag 并行跑的 ci.yml 承担（本 workflow 不重复 go test；
+# 两者并行、互不 gate——ci.yml 红灯不阻断本 workflow，发布前仍须本地全绿）；
 # 前端在此构建一次并作为 artifact 共享给 binaries 五条腿——tag 上 ci.yml 的 web job
 # 跳过，不重复构建；取舍：
 # 发布者打 tag 前本地全绿，单维护者流程成立。
@@ -53,9 +54,13 @@ jobs:
           build-args: |
             C3API_VERSION=${{ github.ref_name }}
 
+  # 本 job 的命令组须与 ci.yml 的 web job、Dockerfile 的 web stage 保持一致
+  # （node 24 / pnpm 11.20.0 / `pnpm run build`）；改任一处都要同步另外两处。
   web:
     name: web (build once, shared as artifact)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -122,6 +127,7 @@ jobs:
           src="${{ runner.temp }}/web-dist"
           test -f "$src/index.html"
           grep -q '/assets/' "$src/index.html"
+          # 判据依赖 vite 默认 base=/（产物引用 /assets/…）；若改 base，本行需同步
           if grep -q '/src/main.tsx' "$src/index.html"; then
             echo '::error::artifact carries the vite source index.html, not a built bundle'; exit 1
           fi
