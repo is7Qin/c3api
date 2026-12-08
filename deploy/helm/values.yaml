@@ -20,7 +20,7 @@ autoscaling:
 
 image:
   repository: ghcr.io/is7qin/c3api
-  tag: beta            # production: pin an immutable version, e.g. v1.2.3
+  tag: v0.0.1          # production: pin an immutable version, e.g. v1.2.3
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

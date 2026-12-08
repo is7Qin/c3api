@@ -1,9 +1,8 @@
 name: Release
 
-# tag 触发（v* = semver tag，如 v0.0.1-beta.1）——tag 即发布源，不打 tag 不发布。
+# tag 触发（v* = semver tag，如 v0.0.1）——tag 即发布源，不打 tag 不发布。
 # CI 质量门禁由 ci.yml 对 tag 自动覆盖（同 tag 的 ci.yml 并行跑、互不 gate，
-# REL spec 2026-08-15 取舍：发布者打 tag 前本地全绿，beta 期单维护者流程
-# 成立）——本 workflow 不重复 test。
+# 本 workflow 不重复 test）；取舍：发布者打 tag 前本地全绿，单维护者流程成立。
 on:
   push:
     tags:
@@ -44,10 +43,10 @@ jobs:
             codex_sdk_token=${{ secrets.CODEX_SDK_TOKEN }}
           cache-from: type=gha, scope=c3api-build
           cache-to: type=gha, mode=max, scope=c3api-build
-          # 版本 tag（如 v0.0.1-beta.1）+ beta 浮动 tag（compose/README 用户拉最新）。
+          # 版本 tag（如 v0.0.1）+ latest 浮动 tag（compose/README 用户拉最新正式版）。
           tags: |
             ghcr.io/is7qin/c3api:${{ github.ref_name }}
-            ghcr.io/is7qin/c3api:beta
+            ghcr.io/is7qin/c3api:latest
           # 版本注入：tag 值写进二进制 version（Dockerfile ARG C3API_VERSION）。
           build-args: |
             C3API_VERSION=${{ github.ref_name }}
@@ -135,11 +134,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # --prerelease：beta 期发布恒为 Pre-release，不占 GitHub Latest 位
-          # （latest = 正式稳定版语义，beta 不配位）。semver tag 的 -beta 段
-          # 不会自动联动 prerelease 标志，须显式传。
+          # 正式发布占 GitHub Latest 位（title = tag 名，body = CHANGELOG 该
+          # 版本节选）；流水线只发布正式版本 tag，因此不传预发布标志。
           gh release create "${{ github.ref_name }}" \
             --title "${{ github.ref_name }}" \
             --notes-file release-notes.md \
-            --prerelease \
             c3api_*.tar.gz sha256sums.txt

@@ -188,7 +188,7 @@ silent is the wrong failure mode for an ingress path.
 | `autoscaling.targetCPUUtilizationPercentage` | HPA CPU target (needs CPU requests) | `80` |
 | `autoscaling.targetMemoryUtilizationPercentage` | HPA memory target; `0` disables the metric (needs memory requests) | `0` |
 | `image.repository` | Image repository | `ghcr.io/is7qin/c3api` |
-| `image.tag` | Image tag (pin a version in production) | `beta` |
+| `image.tag` | Image tag (pin a version in production) | `v0.0.1` |
 | `image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `imagePullSecrets` | Pull secrets for the image | `[]` |
 | `nameOverride` | Override chart name | `""` |

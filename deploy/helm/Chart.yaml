@@ -3,7 +3,7 @@ name: c3api
 description: c3api gateway (single binary + embedded UI) for Kubernetes; connects to external PostgreSQL / Redis
 type: application
 version: 0.1.0
-appVersion: "beta"
+appVersion: "v0.0.1"
 keywords:
   - c3api
   - gateway
