@@ -2,7 +2,7 @@ name: Release
 
 # tag 触发（只接受正式版本 tag，如 v0.0.1）——tag 即发布源，不打 tag 不发布。
 # 发布门禁：Go 质量门由同 tag 并行跑的 ci.yml 承担（本 workflow 不重复 go test；
-# 两者并行、互不 gate——ci.yml 红灯不阻断本 workflow；
+# 两者并行、互不 gate——ci.yml 红灯不阻断本 workflow）；
 # 前端在此构建一次并作为 artifact 共享给 binaries 五条腿——tag 上 ci.yml 的 web job
 # 跳过，不重复构建；取舍：
 # 发布者打 tag 前本地全绿，单维护者流程成立。
