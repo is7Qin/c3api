@@ -31,7 +31,7 @@
 
 模板定义上游厂商：base_url、支持的请求格式集合、可服务模型集合、格式级模型覆盖与模型映射。
 
-> **破坏性变更**：`default_format` 已移除（由必填的 `supported_formats` 数组取代），`model_formats` 已移除（由反转为按格式组织的 `format_models` 取代）。`model_mapping` 已由 `map[string]string` 破坏性替换为 `map[string]{mapped_model, mode}`（见下方模型映射合同）。旧数据未迁移，使用旧字段的客户端需按下方新结构调整；本次为 Beta 破坏性变更，升级需全新部署，无迁移路径。
+> **破坏性变更**：`default_format` 已移除（由必填的 `supported_formats` 数组取代），`model_formats` 已移除（由反转为按格式组织的 `format_models` 取代）。`model_mapping` 已由 `map[string]string` 破坏性替换为 `map[string]{mapped_model, mode}`（见下方模型映射合同）。旧数据未迁移，使用旧字段的客户端需按下方新结构调整；本次为破坏性变更，升级需全新部署，无迁移路径。
 
 ### 创建模板
 
@@ -135,7 +135,7 @@
 
 `fields` 必须至少提供一字段；`ids` 中任一 id 不存在 → `404`（事务全败）。成功 `200`：`{"updated": 2}`。
 
-### 模型映射 Model Mapping（Beta 破坏性合同）
+### 模型映射 Model Mapping（破坏性合同）
 
 `model_mapping` 是模板的唯一模型映射事实源，类型为 `map[string]ModelMappingEntry`，其中 `ModelMappingEntry = {mapped_model: string, mode: explicit|implicit}`。无第二列/伴生映射，无旧 `map[string]string` 兼容解析，无默认值，无迁移。
 
@@ -184,7 +184,7 @@
 - Search：完全不透明透传（客户端请求字节直达上游，响应字节直回，固定 `codex-search` 计费与既有 `MappedModel` 日志行为），不使用 `UsageMappedModel`/`ResponseModel`。
 - `/v1/models`、映射键路由别名、硬白名单成员、目标准入、调度器分层与规则语义保持不变；错误负载不重写。
 
-> **Beta 说明**：本映射合同为 Beta 破坏性变更，无兼容/迁移/旧形态/默认值/双写/清理 shim；升级需全新部署（新库），旧库残留 `model_mapping` 字符串值在加载时直接报错。
+> **说明**：本映射合同为破坏性变更，无兼容/迁移/旧形态/默认值/双写/清理 shim；升级需全新部署（新库），旧库残留 `model_mapping` 字符串值在加载时直接报错。
 
 ### 模板其他端点
 

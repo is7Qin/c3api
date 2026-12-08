@@ -6,9 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## Versioning
 
-During the **beta** phase, versions are `v0.x.0-beta.N` (N increments with each release). The first beta is `v0.0.1-beta.1`; concrete numbers for later releases are decided at tag time.
+Releases follow [Semantic Versioning 2.0.0](https://semver.org/): `vMAJOR.MINOR.PATCH`, with `MINOR` for features and `PATCH` for fixes while the project is below `v1.0.0`. Breaking changes, including schema and configuration changes, are listed under **Breaking** in the release they land in and are applied by a fresh deployment rather than an in-place upgrade.
 
 ## [Unreleased]
+
+## [v0.0.1] - 2026-12-08
 
 ### Breaking
 

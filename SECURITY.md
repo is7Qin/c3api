@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-c3api is currently in **beta**. There is a single rolling development line: security fixes land on `main` and are shipped with the next beta release. There are no long-term-support (LTS) versions during the beta phase.
+Only the most recent tagged release is supported; security fixes land on `main` and ship with the next tagged release. There are no long-term-support (LTS) releases.
 
 ## Reporting a vulnerability
 
@@ -17,10 +17,12 @@ When reporting, include if possible:
 - a minimal reproduction (request flow, relevant configuration);
 - the impact you believe the issue has.
 
-## Response commitments (beta)
+## Response commitments
 
 - **Acknowledgement within 48 hours** of receiving a report.
-- **High/critical severity: a fix published within 7 days** (a beta-phase commitment).
+- **High/critical severity: a fix published within 7 days**.
+
+Both are best-effort targets, not contractual SLAs.
 
 You will receive status updates as the fix progresses.
 

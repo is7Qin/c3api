@@ -19,9 +19,9 @@
 
 **c3api** is a self-hosted AI gateway that fronts multiple upstream providers with one unified entry point. It speaks all six request formats — OpenAI Responses API (including its WebSocket variant), Anthropic Messages API, OpenAI Chat Completions API, OpenAI Images API, Codex web search, and an OpenAI-compatible model list — and maps them onto your configured upstream accounts with model routing, quotas, usage accounting, and an embedded admin console.
 
-## Status: Beta
+## Status: v0.0.1
 
-c3api is in **beta**: feature-complete, but breaking changes are free to happen.
+c3api is feature-complete. Releases follow [Semantic Versioning](./CHANGELOG.md#versioning), and breaking changes are called out under **Breaking** in the release they land in.
 
 - **Not backward-compatible** — database schemas and configuration are **not** backward-compatible across versions, and **no migration path** is provided.
 - **Upgrade = fresh setup** — upgrading from an earlier version means provisioning a brand-new database and re-checking your configuration from scratch.
@@ -75,7 +75,7 @@ The gateway listens on `http://127.0.0.1:18080` — admin console at `/app`, use
 
 **First admin user (bootstrap)** — the first user to register on a fresh database automatically becomes a `platform_admin` and can sign into the admin console (`/app`) right after startup; later signups get the regular `user` role.
 
-Prebuilt images are published to GHCR (`ghcr.io/is7qin/c3api`): `:beta` tracks the latest beta release, and version-pinned tags such as `:v0.0.1-beta.1` are also available. Pull standalone: `docker pull ghcr.io/is7qin/c3api:beta`.
+Prebuilt images are published to GHCR (`ghcr.io/is7qin/c3api`): `:latest` tracks the most recent release, and version-pinned tags such as `:v0.0.1` are also available. Pull standalone: `docker pull ghcr.io/is7qin/c3api:latest`.
 
 ### Option B: Local development
 
