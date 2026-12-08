@@ -1,8 +1,9 @@
 name: Release
 
 # tag 触发（只接受正式版本 tag，如 v0.0.1）——tag 即发布源，不打 tag 不发布。
-# CI 质量门禁由 ci.yml 对 tag 自动覆盖（同 tag 的 ci.yml 并行跑、互不 gate，
-# 本 workflow 不重复 go test；前端按同一 `pnpm run build` 在五腿各跑一次），取舍：
+# 发布门禁：Go 质量门由同 tag 并行跑的 ci.yml 承担（本 workflow 不重复 go test）；
+# 前端在此构建一次并作为 artifact 共享给 binaries 五条腿——tag 上 ci.yml 的 web job
+# 跳过，不重复构建；取舍：
 # 发布者打 tag 前本地全绿，单维护者流程成立。
 on:
   push:
@@ -52,10 +53,36 @@ jobs:
           build-args: |
             C3API_VERSION=${{ github.ref_name }}
 
+  web:
+    name: web (build once, shared as artifact)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11.20.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: install
+        run: pnpm install --config.node-linker=hoisted --frozen-lockfile
+        working-directory: web
+      - name: build
+        run: pnpm run build
+        working-directory: web
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: web/dist/**
+          if-no-files-found: error
+
   # Job 2: 五平台原生二进制（Release 附件），tar.gz 单格式（windows 同格式）。
   binaries:
     name: binaries (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
+    needs: [web]
     strategy:
       fail-fast: false # 单平台失败不拖垮其余平台产物
       matrix:
@@ -85,22 +112,23 @@ jobs:
             go env -w GOPRIVATE=github.com/is7Qin
             git config --global url."https://x-access-token:${CODEX_SDK_TOKEN}@github.com/is7Qin".insteadOf "https://github.com/is7Qin"
           fi
-      - uses: pnpm/action-setup@v6
+      - uses: actions/download-artifact@v8
         with:
-          version: 11.20.0
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: install frontend deps
-        run: pnpm install --config.node-linker=hoisted --frozen-lockfile
-        working-directory: web
-      - name: build frontend
-        run: pnpm run build
-        working-directory: web
+          name: web-dist
+          path: ${{ runner.temp }}/web-dist
       - name: embed dist into the Go build
-        run: cp -a web/dist/. cmd/server/dist/ && test -f cmd/server/dist/index.html
+        run: |
+          set -euo pipefail
+          src="${{ runner.temp }}/web-dist"
+          test -f "$src/index.html"
+          grep -q '/assets/' "$src/index.html"
+          if grep -q '/src/main.tsx' "$src/index.html"; then
+            echo '::error::artifact carries the vite source index.html, not a built bundle'; exit 1
+          fi
+          ls "$src"/assets/*.js >/dev/null
+          cp -a "$src"/. cmd/server/dist/
+          test -f cmd/server/dist/index.html
+          grep -q '/assets/' cmd/server/dist/index.html
       - name: Build and pack
         env:
           GOOS: ${{ matrix.goos }}
