@@ -770,10 +770,6 @@ export default function Logs() {
                                       ))}
                                     </span>
                                   </div>
-                                  {/* 子集不重复计费 + 均价只是审计快照：整行小号灰字（非 justify 行） */}
-                                  {cacheWrite.hasOneHour && (
-                                    <div className="text-[11px] leading-snug text-muted-foreground">{t('logs.tokens.cacheWriteHint')}</div>
-                                  )}
                                 </>
                               ) : null}
                               </>)}
