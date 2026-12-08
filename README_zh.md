@@ -19,14 +19,6 @@
 
 **c3api** 是自托管的 AI 网关，用一个统一入口对接多个上游供应商。它原生支持六种请求格式——OpenAI Responses API（含 WebSocket 变体）、Anthropic Messages API、OpenAI Chat Completions API、OpenAI Images API、Codex 网页搜索与 OpenAI 兼容模型列表——并映射到所配置的上游账号，提供模型路由、配额、用量计费与内嵌管理台。
 
-## 状态：v0.0.1
-
-c3api 功能齐全；发布遵循[语义化版本](./CHANGELOG.md#versioning)，破坏性变更在所属版本的 **Breaking** 小节列出。
-
-- **不向后兼容**——数据库表结构与配置**不向后兼容**，且**不提供迁移路径**。
-- **升级 = 全新建**——从早期版本升级需全新创建数据库、从零核对配置。
-- 发布说明见 [CHANGELOG.md](./CHANGELOG.md)。
-
 ## 特性
 
 | | |

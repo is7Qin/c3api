@@ -19,14 +19,6 @@
 
 **c3api** is a self-hosted AI gateway that fronts multiple upstream providers with one unified entry point. It speaks all six request formats — OpenAI Responses API (including its WebSocket variant), Anthropic Messages API, OpenAI Chat Completions API, OpenAI Images API, Codex web search, and an OpenAI-compatible model list — and maps them onto your configured upstream accounts with model routing, quotas, usage accounting, and an embedded admin console.
 
-## Status: v0.0.1
-
-c3api is feature-complete. Releases follow [Semantic Versioning](./CHANGELOG.md#versioning), and breaking changes are called out under **Breaking** in the release they land in.
-
-- **Not backward-compatible** — database schemas and configuration are **not** backward-compatible across versions, and **no migration path** is provided.
-- **Upgrade = fresh setup** — upgrading from an earlier version means provisioning a brand-new database and re-checking your configuration from scratch.
-- See [CHANGELOG.md](./CHANGELOG.md) for release notes.
-
 ## Features
 
 | | |
