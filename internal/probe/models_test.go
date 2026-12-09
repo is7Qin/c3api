@@ -113,7 +113,7 @@ func TestListModelsStatusErrorsAreFixedText(t *testing.T) {
 }
 
 // TestListModelsNotJSONAndNotModelList 钉住两档解析失败：语法坏 ≠ 形状不对，
-// 两者都必须带上游状态码（200 的真值），且不能把空目录当成功。
+// 两者都必须带上游状态码（200 的真值）。**合法空目录不在本表**：它是 200 空列表。
 func TestListModelsNotJSONAndNotModelList(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -124,7 +124,6 @@ func TestListModelsNotJSONAndNotModelList(t *testing.T) {
 		{name: "truncated_json", body: `{"data":[{"id":"a"}`, reason: domain.UpstreamModelsReasonNotJSON},
 		{name: "missing_data", body: `{"object":"list"}`, reason: domain.UpstreamModelsReasonNotModelList},
 		{name: "data_not_array", body: `{"data":{"id":"a"}}`, reason: domain.UpstreamModelsReasonNotModelList},
-		{name: "empty_model_list", body: `{"data":[]}`, reason: domain.UpstreamModelsReasonNotModelList},
 		{name: "no_parsable_ids", body: `{"data":[{"id":""}]}`, reason: domain.UpstreamModelsReasonNotModelList},
 		{name: "id_not_string", body: `{"data":[{"id":7}]}`, reason: domain.UpstreamModelsReasonNotModelList},
 	}
@@ -147,6 +146,38 @@ func TestListModelsNotJSONAndNotModelList(t *testing.T) {
 			require.NotContains(t, err.Error(), tc.body, "响应体不得进错误文本")
 		})
 	}
+}
+
+// TestListModelsEmptyCatalogIsSuccess 钉住「合法空目录 ≠ 形状不对」：`{"data":[]}`
+// 是 200 + 空列表（上游确实可能没有模型），只有「data 非空却一条 id 都解不出」才是
+// NotModelList。把这两件事混成一条会让管理面把一个合法的空目录报成上游 502。
+func TestListModelsEmptyCatalogIsSuccess(t *testing.T) {
+	t.Run("empty_data_array_is_200_with_empty_list", func(t *testing.T) {
+		rt := &modelsRoundTripper{fn: func(*http.Request) (*http.Response, error) {
+			return modelsResponse(http.StatusOK, []byte(`{"object":"list","data":[]}`)), nil
+		}}
+		p := newTestProberWithOptions(t, rt)
+		endpoint := "https://upstream.example/v1/models"
+		out, err := p.ListModels(context.Background(), modelsSpec(endpoint, "sk-x"))
+		require.NoError(t, err, "空目录不是失败")
+		require.Equal(t, []string{}, out.Models, "空列表必须是非 nil 空切片（JSON 是 [] 不是 null）")
+		require.False(t, out.Truncated)
+		require.Equal(t, endpoint, out.Endpoint)
+	})
+
+	t.Run("non_empty_data_with_no_ids_is_not_a_model_list", func(t *testing.T) {
+		rt := &modelsRoundTripper{fn: func(*http.Request) (*http.Response, error) {
+			return modelsResponse(http.StatusOK, []byte(`{"data":[{"id":""}]}`)), nil
+		}}
+		p := newTestProberWithOptions(t, rt)
+		out, err := p.ListModels(context.Background(), modelsSpec("https://upstream.example/v1/models", "sk-x"))
+		require.Error(t, err, "有响应但没模型 ≠ 空目录")
+		require.Empty(t, out.Models)
+		var statusErr *domain.UpstreamModelsStatusError
+		require.ErrorAs(t, err, &statusErr)
+		require.Equal(t, http.StatusOK, statusErr.Status)
+		require.Equal(t, domain.UpstreamModelsReasonNotModelList, statusErr.Reason)
+	})
 }
 
 // TestListModelsBodyTooLarge 钉住 ProbeMaxBodyBytes+1 的溢出判据：恰好 2 MiB+1
@@ -225,7 +256,7 @@ func TestListModelsContextCanceledPassesThrough(t *testing.T) {
 }
 
 // TestListModelsAssemblyErrors 钉住出口未装配的装配错误文案（与探测面逐字节
-// 相同）与 endpoint 解析判据：错误文本不带 URL/密钥。
+// 相同）与 endpoint 防御分支：错误文本不带 URL/密钥。
 func TestListModelsAssemblyErrors(t *testing.T) {
 	t.Run("nil_pool", func(t *testing.T) {
 		p := New(nil, nil)
@@ -238,8 +269,16 @@ func TestListModelsAssemblyErrors(t *testing.T) {
 		for _, endpoint := range []string{"", "not-a-url", "https://", "/v1/models"} {
 			_, err := p.ListModels(context.Background(), modelsSpec(endpoint, "sk-secret-value"))
 			require.Error(t, err, "endpoint 不可解析必须失败：%q", endpoint)
+			// 纯防御分支：service 拼出来的 endpoint 必然可解析，这里走与传输失败
+			// 同形的固定文案（状态 0 / 原因为空），不复用字面量、不带 URL。
 			var statusErr *domain.UpstreamModelsStatusError
-			require.NotErrorAs(t, err, &statusErr, "装配/输入错误不是上游状态错误")
+			require.ErrorAs(t, err, &statusErr)
+			require.Zero(t, statusErr.Status)
+			require.Empty(t, statusErr.Reason)
+			require.Equal(t, domain.UpstreamModelsFetchFailed, err.Error())
+			if endpoint != "" {
+				require.NotContains(t, err.Error(), endpoint)
+			}
 			require.NotContains(t, err.Error(), "sk-secret-value")
 		}
 	})

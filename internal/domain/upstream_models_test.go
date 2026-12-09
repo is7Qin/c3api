@@ -49,6 +49,27 @@ func TestParseUpstreamModels(t *testing.T) {
 		require.True(t, truncated)
 	})
 
+	t.Run("exactly_max_is_not_truncated", func(t *testing.T) {
+		// 边界在「超过」而不是「达到」：恰好 3 条配 max=3 必须原样返回、不计截断。
+		// 判据写成 >= 会把这个正常目录标成 truncated。
+		models, truncated, err := domain.ParseUpstreamModels(
+			[]byte(`{"data":[{"id":"a"},{"id":"b"},{"id":"c"}]}`), 3)
+		require.NoError(t, err)
+		require.Len(t, models, 3)
+		require.Equal(t, []string{"a", "b", "c"}, models)
+		require.False(t, truncated, "恰好等于上限不得置 truncated（判据是严格大于）")
+	})
+
+	t.Run("dedupe_is_case_sensitive", func(t *testing.T) {
+		// 大小写不同即不同模型名：上游把 gpt-4o 与 GPT-4o 列成两条时，合并会让用户
+		// 填的模型名在路由侧查不到。去重键若改成 ToLower，这里会只剩一条。
+		models, truncated, err := domain.ParseUpstreamModels(
+			[]byte(`{"data":[{"id":"GPT-4o"},{"id":"gpt-4o"}]}`), domain.UpstreamModelsMax)
+		require.NoError(t, err)
+		require.Equal(t, []string{"GPT-4o", "gpt-4o"}, models, "两条都必须保留（精确去重）")
+		require.False(t, truncated)
+	})
+
 	t.Run("max_le_zero_does_not_truncate", func(t *testing.T) {
 		models, truncated, err := domain.ParseUpstreamModels(
 			[]byte(`{"data":[{"id":"a"},{"id":"b"},{"id":"c"}]}`), 0)

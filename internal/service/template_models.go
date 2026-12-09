@@ -218,7 +218,9 @@ func (s *Service) fetchUpstreamModels(ctx context.Context, templateID int64, res
 	if s.modelLister == nil {
 		return fail(errors.New("service: upstream model lister not configured"))
 	}
-	// 唯一总期限：存储读取与上游往返共用这一个 ctx（与探测的 pctx 同纪律）。
+	// 执行面唯一总期限（domain.UpstreamModelsTimeout = 10s）：只包上游往返。
+	// resolve 的存储读取走**调用方** ctx（已在上方完成），与本期限无关——把读库
+	// 算进这 10s 会让慢查询把上游往返的预算吃掉，也会把「读库超时」误报成上游超时。
 	octx, cancel := context.WithTimeout(ctx, domain.UpstreamModelsTimeout)
 	defer cancel()
 	out, lerr := s.modelLister.ListModels(octx, req)

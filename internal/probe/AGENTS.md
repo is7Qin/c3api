@@ -79,7 +79,8 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    malformed Location / redirect 解析错误归一为 `probe blocked cross-origin redirect`
    （status 0），不回显 Location/URL。
 4. **响应体硬上限：文本/SSE/search 2 MiB，images 8 MiB**：静态族文本用
-   `newCappedTransport` 对非 2xx 截断到 2 MiB、2xx 允许读到 2 MiB+1；images
+   `guardedClient(..., ProbeMaxBodyBytes, ProbeMaxBodyBytes, false)` 对非 2xx 与
+   2xx 都截断到 2 MiB（2xx 允许读到 2 MiB+1，多出的那一个字节是溢出证据）；images
    静态族用 `newCappedTransportLimit(..., ProbeMaxImageResponseBytes,
    ProbeMaxBodyBytes, true)`（**只有 200** 允许 8 MiB+1；非 200 恰好 2 MiB）。
    search 用 `newCappedTransportLimit(..., ProbeMaxBodyBytes, ProbeMaxBodyBytes,
@@ -98,12 +99,15 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    新增字节（2 MiB 单行分 1 KiB 到达不会 O(n²) 重扫）；停在终态空行时只返回
    `[:lineEnd]`，不带同一次 read 的预读尾巴。单行 data 直接引用 body 切片，只有
    多行 data 才写复用缓冲，2 MiB 的 `data:0\n\n` 微事件洪泛分配为 O(body)。
-   cap 构造私有；生产只经 `guardedHTTPClient` / `guardedHTTPClient200Only` /
-   `guardedCodexTransport`，以及 `ListModels` 走的 `guardedClient`。四个入口共用
-   同一份守卫实现（`guardedClient` 是唯一落点：origin 锁定 + no-redirect + cap
-   只有一处；三个探测适配器是它的薄包装）。`guardedCodexTransport` 包的是出口的 `eg.Codex.Transport`
-   （关闭自动压缩的 Codex 底座，与生产 sdkbridge 同源）；`eg.Codex == nil` 只有测试
-   字面量，回退 `eg.HTTP.Transport`。
+   **三件守卫（origin 锁定 + no-redirect + 体积上限）的唯一构造器是
+   `guardedClient`**：`guardedHTTPClient`（文本族）/ `guardedHTTPClient200Only`
+   （images/search）二者是它的薄包装，`ListModels` 也直接走它。`guardedCodexTransport`
+   因 origin 固定（`codexOrigin*`，不是调用方给的 base_url）而**自建** `originGuard`
+   + cap（底座是出口的 `eg.NoCompression().Transport`，关闭自动压缩，与生产
+   sdkbridge 同源）：判据与 `guardedClient` 同源（同一个 `originGuard`/`capTransport`
+   类型、同一份上限判据），但它**不是** `guardedClient` 的包装，别把三个探测适配器
+   的「薄包装」清单扩大到四个。`eg.NoCompression() == nil` 只有测试字面量，回退
+   `eg.HTTP.Transport`。
 5. **期限/准入边界在 service**：本包只读 `ctx.Err()` 并映射状态 0 的固定文案；
    任何超时/取消（含响应头已到但 body 未读完、SDK 吞掉非 200/401 预读 body
    错误、以及图片取图阶段）必须优先于真实 HTTP 状态、响应体上限溢出与状态分类。

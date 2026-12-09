@@ -45,7 +45,10 @@ func (p *Prober) ListModels(ctx context.Context, req domain.UpstreamModelsReques
 	}
 	u, err := url.Parse(req.Endpoint)
 	if err != nil || u.Scheme == "" || u.Hostname() == "" {
-		return domain.UpstreamModels{}, errors.New("invalid models endpoint")
+		// 纯防御：service 侧拼出来的 endpoint 必然可解析（upstreamModelsEndpoint 先过
+		// validateBaseURL）。这里不写字面量文案，走与传输失败同形的固定词表（状态 0、
+		// 本地原因为空 ⇒ 文案就是 domain.UpstreamModelsFetchFailed），URL/密钥不外泄。
+		return domain.UpstreamModels{}, &domain.UpstreamModelsStatusError{}
 	}
 	hc, err := p.guardedClient(u, eg, domain.ProbeMaxBodyBytes, domain.ProbeMaxBodyBytes, false)
 	if err != nil {
@@ -100,13 +103,19 @@ func (p *Prober) ListModels(ctx context.Context, req domain.UpstreamModelsReques
 		}
 	}
 	models, truncated, perr := domain.ParseUpstreamModels(body, domain.UpstreamModelsMax)
-	if perr != nil || len(models) == 0 {
-		// 两条合成一条固定原因：空目录 = 上游不提供模型目录（不是「成功但空」），
-		// 否则管理面会显示一个空候选列表而没有任何解释。
+	if perr != nil {
+		// 只有「形状不对 / id 解不出」才是失败。**合法空目录不是错误**：上游确实可能
+		// 没有模型（`{"data":[]}` ⇒ 200 + 空列表），把它当 502 会让管理面把一个合法的
+		// 空目录报成上游故障。前端已有空候选路径。
 		return domain.UpstreamModels{}, &domain.UpstreamModelsStatusError{
 			Status: resp.StatusCode,
 			Reason: domain.UpstreamModelsReasonNotModelList,
 		}
+	}
+	// 空目录与截断都可能是零值；Models 统一给非 nil 空切片（`[]` 而非 `null`），
+	// 管理面前端据 length 判空。
+	if models == nil {
+		models = []string{}
 	}
 	return domain.UpstreamModels{Models: models, Endpoint: req.Endpoint, Truncated: truncated}, nil
 }

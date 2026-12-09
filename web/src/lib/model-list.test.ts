@@ -3,17 +3,19 @@
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
 // 模板模型字段的两半守卫：
-//   - 判据：`lib/model-list.ts` 的纯文本函数（解析/合并/过滤）与 `lib/template-extensions.ts`
-//     的静态通道谓词——逗号文本是唯一真值，候选/勾选只做「并入 → 规范化 → 回写文本」；
-//   - 形状：接线真的这么用——三处模型字段是 `ModelListInput`、候选查询不带 `mode`、
-//     两个新组件不自己 split 文本、静态通道的凭据类型集合在生产源码里**恰好一处**。
+//   - 判据：`lib/model-list.ts` 的纯文本函数（解析/合并/补全/过滤）与
+//     `lib/template-extensions.ts` 的静态通道谓词——逗号文本是唯一真值，候选/勾选只做
+//     「并入 → 规范化 → 回写文本」；
+//   - 形状：接线真的这么用——三处模型字段是 `ModelListInput`、候选点击替换未提交片段
+//     （`completeModelName`）、候选查询不带 `mode`、两个新组件不自己 split 文本、
+//     静态通道的凭据类型集合在生产源码里**恰好一处**。
 // 两半缺一不可：单测能证明函数判得对，证明不了页面在用它；tripwire 能证明在用，
 // 证明不了判据本身。运行：`node --test src/lib/model-list.test.ts`。
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { filterModelList, mergeModelList, parseModelList } from './model-list.ts'
+import { completeModelName, filterModelList, mergeModelList, parseModelList } from './model-list.ts'
 import { canFetchUpstreamModels } from './template-extensions.ts'
 import en from '../locales/en.ts'
 import zh from '../locales/zh.ts'
@@ -67,6 +69,29 @@ describe('mergeModelList：追加是并集、替换是覆盖，输出统一 ", "
     const text = mergeModelList(' a,b ', ['c,d'], 'append')
     assert.equal(text, 'a, b, c,d')
     assert.deepEqual(parseModelList(text), ['a', 'b', 'c', 'd'])
+  })
+})
+
+describe('completeModelName：候选点击替换「正在输入的片段」', () => {
+  it('没有逗号时整串就是要替换的片段（含空文本）', () => {
+    assert.equal(completeModelName('', 'gpt-4o'), 'gpt-4o')
+    assert.equal(completeModelName('gp', 'gpt-4o'), 'gpt-4o', '半截词不得留在字段里')
+  })
+
+  it('逗号前已提交的条目原样保留，只有最后一段被替换', () => {
+    assert.equal(completeModelName('gpt-4o, gp', 'gpt-4o-mini'), 'gpt-4o, gpt-4o-mini')
+    assert.equal(completeModelName('a,', 'b'), 'a, b', '尾部逗号 = 空片段，接在后面即可')
+  })
+
+  it('已提交条目一个都不丢（append 语义，不是 replace）', () => {
+    // 改成 mergeModelList(committed, [picked], 'replace') 会得到 'gpt-4o-mini'：用户
+    // 已填的模型名被静默清空，本条即红。
+    assert.equal(completeModelName('a, b, c, gp', 'd'), 'a, b, c, d')
+    assert.deepEqual(parseModelList(completeModelName('a, b, gp', 'c')), ['a', 'b', 'c'])
+  })
+
+  it('重复选中已提交的模型名不产生重复条目（精确去重）', () => {
+    assert.equal(completeModelName('a, b, a', 'a'), 'a, b')
   })
 })
 
@@ -298,6 +323,14 @@ describe('模型字段接线（形状）', () => {
       assert.equal(/\.split\(/.test(src), false, `${rel} 不得自己 split 逗号文本（第三套解析）`)
     }
     assert.match(input, /parseModelList\(value\)/, 'chips 必须是文本的只读投影')
+  })
+
+  it('候选点击替换未提交片段（形状）：pick 必须走 completeModelName，不得整串 append', () => {
+    // 只有 completeModelName 知道「最后一段未提交」，`mergeModelList(value, …)` 会连
+    // 半截词一起留下；单测证明函数判得对，这条证明组件真的在用它。
+    assert.match(input, /completeModelName\(value, model\)/,
+      '候选点击必须替换未提交片段（completeModelName），且 append 语义（\'replace\' 会清空已填模型名）；' +
+      '直接 mergeModelList(value, [model], …) 会把用户没打完的半截词留成模型名')
   })
 
   it('候选查询：服务端搜索 + 匹配度排序 + 不带 mode + 300ms 防抖 + keepPreviousData', () => {
