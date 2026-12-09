@@ -32,6 +32,28 @@ export function isCodexCredentialType(credentialType: string): boolean {
 }
 
 /**
+ * 静态通道的凭据类型：**恰好这三个**，多一个就等于把需要交换流程的类型当静态 key 用
+ * （后端 `CredentialType.UsesStaticKey()` 是权威定义，本常量是它的前端镜像）。
+ */
+const STATIC_KEY_CREDENTIAL_TYPES: readonly string[] = ['api_key', 'responses-special', 'custom']
+
+/**
+ * 凭据类型是否走**静态通道**（= 密钥可直接用于出站 `Authorization: Bearer`）。
+ *
+ * 静态通道 = 密钥直接可用；`codex-oauth`/`codex-pat`/`bps` 需要交换流程（SDK 登录 /
+ * BPS 设备码），拿不到可直接请求的 bearer，所以既不能替账号探测、也不能拿它拉上游
+ * 模型目录。判据的**唯一**前端实现就在这里：账号页的 `upstream_key` 必填门禁与模板页
+ * 的候选/上游来源都引用它，不在页面里各写一份（`node --test` 的形状哨兵盯着）。
+ *
+ * `null`/`undefined`（模板未解析、表单未选类型）一律 false：fail-closed，宁可不提供
+ * 上游来源，也不对不认识（或还没确定）的类型发请求。
+ */
+export function canFetchUpstreamModels(credentialType?: string | null): boolean {
+  if (credentialType == null) return false
+  return STATIC_KEY_CREDENTIAL_TYPES.includes(credentialType)
+}
+
+/**
  * 出站传输（`codex_responses_transport`）对哪些类型有意义：Responses 原生
  * provider —— codex oauth/pat 与 BPS。字段名是历史命名；语义是「Responses
  * 出站传输」，BPS 复用它（HTTP 客户端 + ws 上游仍以 SSE 回客户端）。

@@ -7,8 +7,8 @@
 ```
 src/
 ├── App.tsx          # 唯一路由文件：/app(管理台12路由,RequireAdmin) + /user(用户台6路由)，无文件路由
-├── components/      # 45 文件：顶层17共享件 + ui/(24 shadcn基元) + codex-import/(4)
-├── lib/             # 41 文件：auth/i18n/format/use-debounced/use-pricing-list/pricing-sort(价格表排序判据) + api/(client.ts+schema.d.ts) + codex-import/(纯解析)
+├── components/      # 45 文件（既有计数已过期，勿据此判断）：顶层共享件含 model-list-input(模型字段候选输入)/upstream-models-dialog(上游模型目录批量填入) + ui/(24 shadcn基元) + codex-import/(4)
+├── lib/             # 42 文件：auth/i18n/format/use-debounced/use-pricing-list/pricing-sort(价格表排序判据)/model-list(模型字段唯一文本判据) + api/(client.ts+schema.d.ts) + codex-import/(纯解析)
 ├── locales/         # en.json zh.json (i18next)
 └── pages/           # 管理台平铺 pages/*.tsx；用户台 pages/user/*.tsx（目录镜像 URL）
 ```

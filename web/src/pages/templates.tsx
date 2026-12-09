@@ -33,6 +33,8 @@ import {
 } from '@/lib/template-extensions'
 import { BatchBar } from '@/components/batch-bar'
 import { commaList, formatDateTime, truncate } from '@/components/fmt'
+import { ModelListInput } from '@/components/model-list-input'
+import type { ModelFieldTarget } from '@/components/upstream-models-dialog'
 import { ListToolbar } from '@/components/list-toolbar'
 import { Pagination } from '@/components/pagination'
 import { SortableHeader, type SortOrder } from '@/components/sortable-header'
@@ -277,6 +279,7 @@ function FormFields({
   batchFixedEndpoint = false,
   batchMappingMode = 'unchanged',
   setBatchMappingMode,
+  templateId,
 }: {
   form: FormState
   setForm: (updater: (f: FormState) => FormState) => void
@@ -285,8 +288,35 @@ function FormFields({
   batchFixedEndpoint?: boolean
   batchMappingMode?: BatchMappingMode
   setBatchMappingMode?: (v: BatchMappingMode) => void
+  // 编辑态模板 id（新建态与批量态为 undefined）：上游模型目录的「已存账号」来源要用它
+  // 选该模板下已保存密钥的账号。取的是「表单对应的模板行」——链式写 ext 失败时行已落库，
+  // 所以是 editing.ID 与 pendingTemplateID 的合并（见 saveTargetID）。
+  templateId?: number
 }) {
   const { t } = useTranslation()
+
+  // 模型字段的实际凭据类型：表单未选时后端兜底 api_key（与 toBody 同一判据），
+  // 否则「先建 api_key 模板、忘了点类型」会让上游入口凭空消失。
+  const effectiveCt = form.credential_type || 'api_key'
+  // 上游目录对话框可写入的目标：models + 每个 format_models 行（mapped_model 是单值，
+  // 不在目标集里）。
+  const modelTargets: ModelFieldTarget[] = [
+    { id: 'models', label: t('templates.modelsLabel'), value: form.modelsText },
+    ...form.format_models.map((r, i) => ({
+      id: `format:${i}`,
+      label: `${FORMAT_LABELS[r.format] ?? r.format} · ${t('templates.formatModelsLabel')}`,
+      value: r.modelsText,
+    })),
+  ]
+  // 对话框可以写到别的字段：一次把整个上游目录同时填进 models 与某一格式行。
+  const writeModelTarget = (targetId: string, nextText: string) => {
+    if (targetId === 'models') {
+      setForm(f => ({ ...f, modelsText: nextText }))
+      return
+    }
+    const rowIndex = Number(targetId.slice('format:'.length))
+    if (Number.isInteger(rowIndex)) setFormatRow(rowIndex, { modelsText: nextText })
+  }
 
   const toggleFormat = (f: TemplateFormat) => {
     setForm(prev => {
@@ -664,11 +694,17 @@ function FormFields({
 
       <div className="space-y-1.5">
         <Label htmlFor="tpl-models">{t('templates.modelsLabel')}</Label>
-        <Input
+        <ModelListInput
           id="tpl-models"
           value={form.modelsText}
+          onChange={next => setForm(f => ({ ...f, modelsText: next }))}
+          credentialType={effectiveCt}
+          templateId={templateId}
+          batch={batch}
           placeholder="gpt-4o, gpt-4o-mini"
-          onChange={e => setForm(f => ({ ...f, modelsText: e.target.value }))}
+          targets={modelTargets}
+          fieldId="models"
+          onWriteTarget={writeModelTarget}
         />
       </div>
 
@@ -691,11 +727,17 @@ function FormFields({
                   ))}
                 </SelectContent>
               </Select>
-              <Input
-                className="flex-1"
-                placeholder={t('templates.modelsListPlaceholder')}
+              <ModelListInput
+                className="flex-1 space-y-1.5"
                 value={row.modelsText}
-                onChange={e => setFormatRow(i, { modelsText: e.target.value })}
+                onChange={next => setFormatRow(i, { modelsText: next })}
+                credentialType={effectiveCt}
+                templateId={templateId}
+                batch={batch}
+                placeholder={t('templates.modelsListPlaceholder')}
+                targets={modelTargets}
+                fieldId={`format:${i}`}
+                onWriteTarget={writeModelTarget}
               />
               <Button variant="ghost" size="icon-sm" title={t('templates.deleteRow')} onClick={() => removeFormatRow(i)}>
                 <X />
@@ -741,12 +783,16 @@ function FormFields({
                     aria-label={t('templates.clientModelPlaceholder')}
                   />
                   <span className="shrink-0 text-muted-foreground">→</span>
-                  <Input
-                    className="flex-1 min-w-[110px] basis-[110px]"
-                    placeholder={t('templates.upstreamModelPlaceholder')}
+                  <ModelListInput
+                    className="flex-1 min-w-[110px] basis-[110px] space-y-1.5"
+                    single
                     value={row.mapped_model}
-                    onChange={e => setMappingRow(i, { mapped_model: e.target.value })}
-                    aria-label={t('templates.upstreamModelPlaceholder')}
+                    onChange={next => setMappingRow(i, { mapped_model: next })}
+                    credentialType={effectiveCt}
+                    templateId={templateId}
+                    batch={batch}
+                    placeholder={t('templates.upstreamModelPlaceholder')}
+                    ariaLabel={t('templates.upstreamModelPlaceholder')}
                   />
                   <Select value={row.mode} items={{ explicit: t('templates.modelMappingMode.explicit'), implicit: t('templates.modelMappingMode.implicit') }} onValueChange={v => { if (isMappingMode(v)) setMappingRow(i, { mode: v }) }}>
                     <SelectTrigger className="w-28 shrink-0" aria-label={t('templates.modelMappingModeLabel')}><SelectValue /></SelectTrigger>
@@ -1335,7 +1381,7 @@ export default function Templates() {
               内容超高时只在弹窗内部滚动（ScrollArea 需显式高度约束，由父级 flex + min-h-0 flex-1 提供） */}
           <ScrollArea className="min-h-0 flex-1 px-6 py-4">
             <div className="space-y-3">
-              <FormFields form={form} setForm={setForm} error={validationMsg} />
+              <FormFields form={form} setForm={setForm} error={validationMsg} templateId={saveTargetID(editing?.ID ?? null, pendingTemplateID) ?? undefined} />
               {save.isError && errMsg(save.error) && (
                 <p className="text-sm text-destructive">{errMsg(save.error)}</p>
               )}
