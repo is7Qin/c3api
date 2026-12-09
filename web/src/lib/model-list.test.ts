@@ -867,3 +867,103 @@ describe('B15：web/AGENTS.md 登记了本单的五条不变量', () => {
     assert.equal(/末段|最后一段/.test(line), false, '搜索词来源已经不是「文本最后一段」，旧措辞不得残留')
   })
 })
+
+// —— 候选行的「已添加」标注与 toggle（spec model-candidate-toggle §8 C1–C5）——
+//
+// 用户裁决：已添加的模型要在候选里**标出来**（✓ + 「已添加」+ 置灰 + `aria-pressed`），
+// **点它 = 从列表移除**（toggle，不是无操作）；候选**不因已添加而被过滤**（要能看见、能取消）。
+// 形状钉子按 §8 的**窄切片**写：不钉 `candidates.map(` 调用点（format-fragile），
+// 「候选不许过滤」由 C1 的 `addedSet` 计数单向兜住。
+
+describe('C1：已添加判定只有一处，且是 chips 的派生量', () => {
+  it('new Set(chips) 与 addedSet.has(c.model) 各恰 1 处，addedSet 全文恰 2 次（声明 + 使用）', () => {
+    assert.equal(count(input, /new Set\(chips\)/g), 1,
+      `「是否已在列表」必须从 chips 派生一次（不是新判据、不新增状态），实得 ${count(input, /new Set\(chips\)/g)}`)
+    assert.equal(count(input, /addedSet\.has\(c\.model\)/g), 1,
+      `候选行的已添加判定必须恰 1 处，实得 ${count(input, /addedSet\.has\(c\.model\)/g)}`)
+    assert.equal(count(input, /addedSet/g), 2,
+      `addedSet 只能出现 2 次（声明 + 使用）；第三次就是第二份判据（例如另写 chips.includes），实得 ${count(input, /addedSet/g)}`)
+  })
+})
+
+describe('C2：候选行渲染（已添加 = 标出 + 点击移除）', () => {
+  it('① 候选行按钮仍拦 mousedown（否则点一下输入框先失焦、搜索词被提交）', () => {
+    const start = input.indexOf('<button')
+    assert.ok(start >= 0, '找不到候选行 <button>')
+    const end = input.indexOf('aria-pressed', start)
+    assert.ok(end > start && end - start < 800, `切片失败或过宽：<button → aria-pressed（${end - start}）`)
+    const body = input.slice(start, end)
+    assert.match(body, /onMouseDown=\{e => e\.preventDefault\(\)\}/,
+      '候选行必须拦 mousedown：不拦会先失焦，把框内搜索词提交进列表（审计路径 3）')
+  })
+
+  it('② aria-pressed={added} 全文恰 1 处（开关态由派生量 added 表达）', () => {
+    assert.equal(count(input, /aria-pressed=\{added\}/g), 1,
+      `已添加行的开关态必须恰 1 处 aria-pressed={added}，实得 ${count(input, /aria-pressed=\{added\}/g)}`)
+  })
+
+  it('③ 点击语义：已添加 → unpickCandidate，否则 pickCandidate（三目字面量恰 1 处）', () => {
+    assert.equal(count(input, /added \? unpickCandidate\(c\.model\) : pickCandidate\(c\.model\)/g), 1,
+      `候选行的点击语义必须是 added ? unpickCandidate : pickCandidate（toggle），实得 ${count(input, /added \? unpickCandidate\(c\.model\) : pickCandidate\(c\.model\)/g)}`)
+  })
+
+  it("④ 已添加行渲染 ✓ 图标 + 「已添加」文案（切片 {added && … → {c.provider !== '')", () => {
+    const start = input.indexOf('{added &&')
+    assert.ok(start >= 0, '找不到已添加行的标记块 {added &&')
+    const end = input.indexOf("{c.provider !== ''", start)
+    assert.ok(end > start && end - start < 800, `切片失败或过宽：{added && → {c.provider !== ''（${end - start}）`)
+    const body = input.slice(start, end)
+    assert.match(body, /t\('templates\.modelPicker\.added'\)/, '已添加行必须写出「已添加」文案（只有图标用户读不出状态）')
+    assert.match(body, /<Check /, '已添加行必须有 ✓ 图标（lucide-react 的 Check）')
+  })
+})
+
+describe('C3：unpickCandidate 形状（移除后把框内文本重分类为搜索词）', () => {
+  it('定义在 pickCandidate 之前，且形状固定（不借道 removeChip / pendingText）', () => {
+    const startMarker = 'const unpickCandidate = (model: string) => {'
+    const start = input.indexOf(startMarker)
+    assert.ok(start >= 0, `找不到 ${startMarker}——它必须定义在 pickCandidate 之前（切片终点是 const pickCandidate = ）`)
+    const end = input.indexOf('const pickCandidate = ', start)
+    assert.ok(end > start && end - start < 400, `切片失败或过宽：unpickCandidate → pickCandidate（${end - start}）`)
+    const body = input.slice(start, end).replace(/\s+/g, ' ')
+    assert.match(body, /onChange\(removeModel\(value, model\)\)/,
+      '移除必须走 removeModel(value, model)（replace 语义 + 规范化）')
+    assert.match(body, /if \(single\) \{ setPending\(''\); setSearchOnly\(false\) \} else \{ setSearchOnly\(true\) \}/,
+      'toggle 后 searchOnly 必须重新分类：否则「打字 → 点已添加行移除 → 失焦」会把该模型加回来')
+    for (const forbidden of ['removeChip', 'pendingText', 'flushPending']) {
+      assert.equal(body.includes(forbidden), false,
+        `unpickCandidate 不得借道 ${forbidden}：removeChip 会并进 pending 的文本/改 searchOnly，pendingText 是提交门`)
+    }
+  })
+})
+
+describe('C4：候选不因已添加而被过滤', () => {
+  it("const candidates = candidatesQ.data ?? [] 恰 1 处，且派生段不含 .filter( / addedSet", () => {
+    assert.equal(count(input, /const candidates = candidatesQ\.data \?\? \[\]/g), 1,
+      `候选必须直接取查询结果，实得 ${count(input, /const candidates = candidatesQ\.data \?\? \[\]/g)}`)
+    const start = input.indexOf('const candidates = ')
+    assert.ok(start >= 0, '找不到 const candidates = ')
+    const end = input.indexOf('const upstreamTargets', start)
+    assert.ok(end > start && end - start < 800, `切片失败或过宽：const candidates = → const upstreamTargets（${end - start}）`)
+    const body = input.slice(start, end)
+    assert.equal(/\.filter\(/.test(body), false, '候选派生不得过滤（已添加项必须照样出现）')
+    assert.equal(body.includes('addedSet'), false, '已添加派生量不得渗进候选派生（那会变成过滤/重排）')
+  })
+
+  it('select 投影仍是 r.rows.map(（服务端返回什么就展示什么）', () => {
+    assert.equal(count(input, /select: r => r\.rows\.map\(/g), 1,
+      `候选投影必须原样 map，实得 ${count(input, /select: r => r\.rows\.map\(/g)}`)
+  })
+})
+
+describe('C5：pickCandidate（既有勾选路径）未被 toggle 改动牵连', () => {
+  it('切片仍含 setSearchOnly(true)，且不引用 unpickCandidate', () => {
+    const start = input.indexOf('const pickCandidate = ')
+    assert.ok(start >= 0, '找不到 const pickCandidate = ')
+    const end = input.indexOf('\n  }\n', start)
+    assert.ok(end > start && end - start < 800, `切片失败或过宽：pickCandidate（${end - start}）`)
+    const body = input.slice(start, end)
+    assert.match(body, /setSearchOnly\(true\)/, '勾选后框内文本仍是搜索词（不得被失焦/回车提交）')
+    assert.equal(body.includes('unpickCandidate'), false, 'pickCandidate 不得掺进移除逻辑（两条路径各自单一）')
+  })
+})
