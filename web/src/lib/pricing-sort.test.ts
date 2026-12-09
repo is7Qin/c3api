@@ -141,8 +141,13 @@ describe('源码 tripwire：use-pricing-list.ts 按防抖值查询、排序判�
   it('排序判据的第三个实参是防抖值（不是输入原值），实参名与顺序都钉住', () => {
     const code = stripComments(readSource())
     const call = code.match(/pricingSortParams\([^)]*\)/)?.[0] ?? '(未找到调用)'
-    assert.match(code, /pricingSortParams\(\s*activeSort\s*,\s*order\s*,\s*modelQuery\s*\)/,
-      `pricingSortParams 的第三个实参必须是防抖后的 modelQuery，实得：${call} —— 用输入原值 model 会让防抖窗口内发出 sort=relevance + 空 model ⇒ 服务端 400`)
+    // 锚到**解构赋值行**而不是「文件里出现过这三个实参」：后者挡不住「保留错误调用 +
+    // 另加一条 `void pricingSortParams(activeSort, order, modelQuery)` 死调用」——死调用
+    // 喂绿断言、线上仍打 400。`\s*` 与可选的尾逗号容忍格式化（折行/补尾逗号不改变语义，
+    // 真实代码可能被 prettier 折成多行）。
+    assert.match(code,
+      /const\s*\{\s*sort\s*,\s*order:\s*ord\s*,?\s*\}\s*=\s*pricingSortParams\(\s*activeSort\s*,\s*order\s*,\s*modelQuery\s*,?\s*\)/,
+      `排序判据必须由 use-pricing-list.ts 的 \`const { sort, order: ord } = pricingSortParams(activeSort, order, modelQuery)\` 一次解构得到；加了第二处调用或换了实参都算回归；实得：${call}`)
   })
 
   it('queryKey 用的是防抖后的 modelQuery（不是输入原值 model）', () => {
