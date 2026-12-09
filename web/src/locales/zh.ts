@@ -425,6 +425,7 @@ export default {
       "searching": "搜索中…",
       "searchFailed": "候选加载失败",
       "noMatch": "价格表里没有匹配的模型",
+      "added": "已添加",
       "dialogTitle": "从上游模型目录选择",
       "dialogDesc": "一次性读取 OpenAI 形状的 GET {base_url}/v1/models，再在本地填入字段——本对话框不保存任何配置。",
       "sourceLabel": "密钥来源",

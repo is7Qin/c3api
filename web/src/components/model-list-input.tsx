@@ -20,7 +20,7 @@
 import { useState } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
-import { CloudDownload, Loader2, X } from 'lucide-react'
+import { Check, CloudDownload, Loader2, X } from 'lucide-react'
 import { api } from '@/App'
 import {
   commitModelInput,
@@ -113,6 +113,9 @@ export function ModelListInput({
   // `mapped_model` 若被折叠，第 9 条起会「看不见却仍上 wire」，而 single 又没有 +N 入口。
   const chips = parseModelList(value)
   const { visible, hidden } = visibleChips(chips, expanded || single)
+  // 候选行的「已添加」判定：`chips` 的派生量（每帧一次 Set 构造），不是第二份判据、不是新状态。
+  // 注意它**只**用于给候选行标出/置灰，候选查询与派生不过滤（已添加的项必须照样出现）。
+  const addedSet = new Set(chips)
 
   // —— 提交路径：门只有一处 ——
   //
@@ -131,6 +134,13 @@ export function ModelListInput({
     const next = pendingText()
     if (!searchOnly) setPending('')
     onChange(removeModel(next, model))
+  }
+  // unpickCandidate：点「已添加」的候选行 = 从列表移除（toggle）。搜索词**留在框里**
+  // （用户还在浏览），但与 pickCandidate 同一条规则：点候选行 ⇒ 框内文本重新分类为搜索词，
+  // 不得再被提交（否则「移除 → 失焦」会把刚删掉的模型名重新加回去，用户看到「删了又回来」）。
+  const unpickCandidate = (model: string) => {
+    onChange(removeModel(value, model))
+    if (single) { setPending(''); setSearchOnly(false) } else { setSearchOnly(true) }
   }
   // pickCandidate：候选点选**不清空**输入框；非 single 时把这段文本重分类为搜索词
   // （裁决 8），single 时单值字段没有连续勾选收益，直接清框。
@@ -281,19 +291,34 @@ export function ModelListInput({
         <div className="rounded-lg border bg-popover text-popover-foreground shadow-sm">
           <ScrollArea className="max-h-56">
             <div className="p-1">
-              {candidates.map(c => (
-                <button
-                  key={c.model}
-                  type="button"
-                  // 保住输入框焦点：点候选是「接着输入」，不是离开输入框。
-                  onMouseDown={e => e.preventDefault()}
-                  onClick={() => pickCandidate(c.model)}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-sm hover:bg-accent hover:text-accent-foreground"
-                >
-                  <span className="min-w-0 flex-1 truncate font-mono">{c.model}</span>
-                  {c.provider !== '' && <span className="shrink-0 text-xs text-muted-foreground">{c.provider}</span>}
-                </button>
-              ))}
+              {candidates.map(c => {
+                const added = addedSet.has(c.model)
+                return (
+                  <button
+                    key={c.model}
+                    type="button"
+                    // 保住输入框焦点：点候选是「接着输入」，不是离开输入框。
+                    onMouseDown={e => e.preventDefault()}
+                    onClick={() => (added ? unpickCandidate(c.model) : pickCandidate(c.model))}
+                    // 已添加 = 开关态：标出 ✓ + 「已添加」+ 置灰，再点一下从列表移除。
+                    aria-pressed={added}
+                    className={
+                      added
+                        ? 'flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-sm text-muted-foreground hover:bg-accent'
+                        : 'flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-sm hover:bg-accent hover:text-accent-foreground'
+                    }
+                  >
+                    <span className="min-w-0 flex-1 truncate font-mono">{c.model}</span>
+                    {added && (
+                      <span className="inline-flex shrink-0 items-center gap-1 text-xs">
+                        <Check className="size-3" />
+                        {t('templates.modelPicker.added')}
+                      </span>
+                    )}
+                    {c.provider !== '' && <span className="shrink-0 text-xs text-muted-foreground">{c.provider}</span>}
+                  </button>
+                )
+              })}
               {candidates.length === 0 && (
                 <p className="px-2 py-3 text-center text-sm text-muted-foreground">
                   {candidatesQ.isFetching ? (

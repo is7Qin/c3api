@@ -425,6 +425,7 @@ export default {
       "searching": "Searching…",
       "searchFailed": "Candidates failed to load",
       "noMatch": "No matching model in the price list",
+      "added": "Added",
       "dialogTitle": "Pick from the upstream model catalog",
       "dialogDesc": "Reads the OpenAI-shaped GET {base_url}/v1/models once, then fills the field locally — nothing is saved by this dialog.",
       "sourceLabel": "Key source",
