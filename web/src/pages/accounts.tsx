@@ -59,6 +59,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { toast } from '@/components/ui/toast'
 import { browserTimeZone, fmtTokens, formatPercent, formatDateTime, formatRemaining, toRFC3339, truncate } from '@/components/fmt'
 import { StatsWindowNotice } from '@/components/stats-window-notice'
+import { canFetchUpstreamModels } from '@/lib/template-extensions'
 import { compositeMaxSpanSeconds } from '@/lib/stats-capabilities'
 import {
   CONDITION_STATUS_LABEL_KEY,
@@ -251,9 +252,9 @@ function isCodexCt(ct?: string | null) { return ct === 'codex-oauth' || ct === '
 function isBpsCt(ct?: string | null) { return ct === 'bps' }
 // 只有这三类把上游 Key 存进 account.upstream_key；codex/bps 的凭据在 account_ext，
 // 账号行必须保持 upstream_key 为空（BPS 非空会被 service 直接拒绝）。
-function usesStaticKeyCt(ct?: string | null) {
-  return ct === 'api_key' || ct === 'responses-special' || ct === 'custom'
-}
+// 判据本体在 lib/template-extensions.ts（模板页的模型字段来源也用它，单点）。
+// 保留本地名字是因为既有源码形状哨兵（lib/account-draft.test.ts）钉的是这两处调用点。
+const usesStaticKeyCt = canFetchUpstreamModels
 // 单条/批量的模板上下文：'codex' / 'bps' 共用「provider 自带端点、无静态 key」语义。
 // 模板未解析时 fail-closed 归到 'codex'（投影绝不发 key，BaseURL 落 null）。
 function tplCtxOf(ct: string | undefined, unresolved: boolean): TplCtx {
