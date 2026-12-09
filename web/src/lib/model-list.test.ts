@@ -201,7 +201,9 @@ describe('B3b：single 字段绕过折叠窗口', () => {
 
   it('纯函数双向：10 条 + single ⇒ 10 个 chip 全部可见', () => {
     const list = mk(10)
-    const singleView = visibleChips(list, false || true)
+    // 用变量表达 `expanded || single`（写字面量 `false || true` 会触发 no-constant-binary-expression）。
+    const view = (expanded: boolean, single: boolean) => visibleChips(list, expanded || single)
+    const singleView = view(false, true)
     assert.equal(singleView.hidden, 0, 'single 语义下 hidden 必须为 0（没有折叠入口）')
     assert.equal(singleView.visible.length, 10, 'mapped_model 有 10 条就必须渲染 10 个 chip')
     assert.equal(visibleChips(list, false).visible.length, 8, '非 single 仍按 8 折叠（对照组）')
@@ -682,6 +684,8 @@ describe('B13：可提交性的门只有一处（pendingText），事件接线�
     assert.ok(start > keyStart && keyEnd > start && keyEnd - start < 800, 'backspace 切片失败或过宽')
     const body = input.slice(start, keyEnd)
     assert.match(body, /isComposing/, '输入法里的退格是删候选字，不得删 chip')
+    assert.match(body, /chips\[chips\.length - 1\]/,
+      '退格删的必须是**最后一个** chip（写成 chips[0] 就变成删第一个，用户看到的是列表头部消失）')
     assert.match(body, /removeModel\(value, last\)/)
   })
 
@@ -698,7 +702,8 @@ describe('B13：可提交性的门只有一处（pendingText），事件接线�
 describe('B14：折叠/清空/单值/禁用的渲染边界', () => {
   it('折叠与清空都写成 {!single && … && (…)}，且各恰 1 处', () => {
     assert.equal(count(input, /\{!single && hidden > 0 && \(/g), 1, '折叠必须是 {!single && hidden > 0 && (…) 且只有一处')
-    assert.equal(count(input, /\{!single && chips.length > 0 && \(/g), 1, '清空必须是 {!single && chips.length > 0 && (…) 且只有一处')
+    // 清空那条只钉 {!single && (…)：非空由外层门负责（见「空列表不渲染清空」那条）。
+    assert.equal(count(input, /\{!single && \(/g), 1, '清空必须是 {!single && (…) 且只有一处（非空判据不得写在这里）')
     // single 分支里再渲染一套折叠 = 单值字段出现两个入口（变异 6）。
     assert.equal(count(input, /hidden > 0/g), 1, 'hidden > 0 只能出现在一处（single 分支不得有折叠）')
     assert.equal(count(input, /setExpanded\(true\)/g), 1, '展开动作只能有一处')
@@ -719,17 +724,21 @@ describe('B14：折叠/清空/单值/禁用的渲染边界', () => {
     assert.match(badge, /\{!disabled && <X/, '禁用态不得渲染 ×（Badge 不可聚焦，点了也无反馈）')
   })
 
-  it('空列表不渲染清空（门是外层 chips.length > 0；按钮自身只用 !single）', () => {
-    // 外层门：chips 为空 ⇒ 整个列表行（含清空按钮）不渲染。
-    const clear = slice(input, '{!single && chips.length > 0 && (', '</Button>')
+  it('空列表不渲染清空（活门在外层 chips.length > 0；按钮自身只用 !single）', () => {
+    // 清空按钮整块嵌在 `{chips.length > 0 && (…)}` 里 ⇒ 非空判据只有外层这一处。
+    // 这条断言就是「删掉外层门 ⇒ 变红」的那个钉子（外层门消失 = 空列表也渲染清空）。
+    assert.equal(count(input, /chips\.length > 0 &&/g), 1,
+      `活的外层门 {chips.length > 0 && (…)} 必须恰 1 处（空列表不渲染列表行/清空），实得 ${count(input, /chips\.length > 0 &&/g)}`)
+    assert.match(input, /\{chips\.length > 0 && \(/,
+      '外层门形状必须是 {chips.length > 0 && (…)——它才是「list 为空 ⇒ 不渲染清空」的唯一判据')
+    const clear = slice(input, '{!single && (', '</Button>')
     assert.match(clear, /onChange\(''\)/, '清空必须一次清掉文本')
     assert.match(clear, /disabled=\{disabled\}/)
     assert.match(clear, /setExpanded\(false\)/, '清空后折叠态复位')
     assert.match(clear, /clearAll/, '清空按钮必须有 aria-label/title = clearAll')
-    // 按钮自身不得再写一份非空判据（外层已是 chips.length > 0，内层恒真 = 死条件）：
-    // 跳过外层门本身，只看 `<Button …` 起的部分。
-    const button = clear.slice(clear.indexOf('<Button'))
-    assert.equal(/length > 0/.test(button), false, `清空按钮内部不得再判非空（死条件）：${button.replace(/\s+/g, ' ').slice(0, 160)}`)
+    // 按钮自身不得再写一份非空判据（恒真死条件；改外层时也不会有人想起它）。
+    assert.equal(/chips\.length/.test(clear), false,
+      `清空按钮内部不得再判非空（死条件）：${clear.replace(/\s+/g, ' ').slice(0, 160)}`)
   })
 
   it('removeChip 首行有 if (disabled) return（禁用态 chip 仍可点会静默删数据）', () => {
@@ -766,7 +775,9 @@ describe('B6：折叠（+N/收起）与清空的接线', () => {
   })
 
   it('清空按钮：外层非空门 + onChange(\'\') + disabled + 复位', () => {
-    const clear = slice(input, '{!single && chips.length > 0 && (', '</Button>')
+    assert.match(input, /\{chips\.length > 0 && \(/, '非空判据只在列表行的外层门一处')
+    const clear = slice(input, '{!single && (', '</Button>')
+    assert.equal(/chips\.length/.test(clear), false, '清空按钮自身不得再判非空')
     assert.match(clear, /onChange\(''\)/)
     assert.match(clear, /setPending\(''\)/, '清空是有意全清：pending 一并丢弃')
     assert.match(clear, /setSearchOnly\(false\)/)
@@ -789,7 +800,7 @@ describe('B7：单值字段（single）', () => {
 
   it('single 下不渲染折叠与清空（两条门都以 !single 打头）', () => {
     assert.match(input, /\{!single && hidden > 0 && \(/)
-    assert.match(input, /\{!single && chips.length > 0 && \(/)
+    assert.match(input, /\{!single && \(/, '清空那条只有 !single（非空由外层门负责）')
     assert.match(input, /\{single && <p className="text-xs text-muted-foreground">/, 'single 的单值提示保留')
   })
 })
@@ -842,6 +853,7 @@ describe('B15：web/AGENTS.md 登记了本单的五条不变量', () => {
   const agents = readFileSync(`${SRC_ROOT}/../AGENTS.md`, 'utf8')
 
   it('五条都有对应记号（已删函数 / searchOnly / onApply / pending / flushPending）', () => {
+    // 同样刻意拼接：本文件在 `web/src` 内，写死字面量会被 B4 的零引用扫描命中（web/AGENTS.md 要求留注释）。
     assert.ok(agents.includes(['complete', 'Model', 'Name'].join('')), '第 1 条：三个旧函数已删、lastIndexOf 零容忍')
     assert.match(agents, /searchOnly/, '第 2 条：四态（value/pending/searchOnly/expanded）')
     assert.match(agents, /onApply/, '第 3 条：上游 onApply 直接 onChange，不过 commitModelInput')
