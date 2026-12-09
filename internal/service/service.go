@@ -585,12 +585,19 @@ type Service struct {
 	rawProber RawAccountProber
 	// bpsProbe BPS 探测面（cmd/server 适配器；nil = 未装配，BPS 探测 500）。
 	bpsProbe BPSAccountProbe
+	// modelLister 上游模型目录读取面（*probe.Prober 实现，与 prober/rawProber
+	// 同一实例；nil = 未装配 → 两个入口返回装配错误 → handler 500）。
+	modelLister UpstreamModelLister
 	// probeGate 在**仓储读取之前**给探测总入口准入：4 执行槽 + 16 等待位，
 	// 防止大量请求在 DB 池前排长队并各自保留请求串；队列满立即 probe busy。
 	//
 	// ⚠ 它服务**人工测试**路径。规则巡检走 probeBytes + probeFlight 那套准入
 	// （见 ProbeAccountForRule）：后台任务不能排队等，抢不到就 skip。
 	probeGate *probeLimiter
+	// modelsLimiter 是上游模型目录（模板模型字段的候选来源）的控制面准入：
+	// 2 执行槽 + 8 等待位，与 probeGate 共用 newLimiter 实现但**容量独立**——
+	// 管理面拉目录不得挤占人工探测槽，反之亦然。同样在仓储读取之前获取。
+	modelsLimiter *probeLimiter
 	// probeBytes 是规则巡检的进程级**字节**预算（C2，512 MiB）。按字节而不是按
 	// 槽位：文本探测 4 MiB、带图 16 MiB，用同一个「槽位」计量必然要么浪费要么
 	// OOM。自然并发因此是形状的函数（文本 128 / 图片 32），不是常量。
@@ -743,6 +750,11 @@ type Deps struct {
 	RawProber RawAccountProber
 	// BPSProbe BPS 探测面（nil = BPS 探测 500）。
 	BPSProbe BPSAccountProbe
+	// ModelLister 上游模型目录读取面（*probe.Prober 实现；main 注入**同一个**
+	// 实例——与 Prober/RawProber 共享出口池与 URL 缓存）。nil = 未装配 →
+	// FetchTemplateUpstreamModels / FetchUpstreamModelsPreview 返回装配错误
+	// （handler 500）；不是 503——装配缺失必须显形，不能伪装成「暂时不可用」。
+	ModelLister UpstreamModelLister
 	// SupplierThawGranularity 解冻粒度（main 传 cfg.Supplier.ThawGranularity）：
 	// 管理面 PATCH share_bp/freeze_hours 跨字段上界校验（§6.4 A16⑤）。0 = 未装配。
 	SupplierThawGranularity time.Duration
@@ -800,6 +812,7 @@ func (d Deps) Validate() error {
 		{"Prober", d.Prober},
 		{"RawProber", d.RawProber},
 		{"BPSProbe", d.BPSProbe},
+		{"ModelLister", d.ModelLister},
 	} {
 		if isTypedNil(f.v) {
 			bad = append(bad, fmt.Sprintf("deps.%s: typed-nil %T", f.name, f.v))
@@ -841,7 +854,7 @@ func (d Deps) hasCaptchaProvider() bool {
 // Features 返回本次装配实际打开的可选面名单（稳定排序），供启动时打一行——
 // 运维不必读代码就知道「这次到底开了什么」。这是 nil 语义的唯一可观测出口。
 func (d Deps) Features() []string {
-	out := make([]string, 0, 14)
+	out := make([]string, 0, 18)
 	add := func(name string, on bool) {
 		if on {
 			out = append(out, name)
@@ -864,6 +877,7 @@ func (d Deps) Features() []string {
 	add("rule_reload", d.RuleReload != nil)
 	add("supplier_view_reload", d.SupplierViewReload != nil)
 	add("time_zone", d.TimeLocation != nil)
+	add("upstream_model_lister", d.ModelLister != nil)
 	slices.Sort(out)
 	return out
 }
@@ -891,7 +905,9 @@ func New(deps Deps) *Service {
 		prober:                      deps.Prober,
 		rawProber:                   deps.RawProber,
 		bpsProbe:                    deps.BPSProbe,
+		modelLister:                 deps.ModelLister,
 		probeGate:                   newProbeLimiter(),
+		modelsLimiter:               newLimiter(domain.UpstreamModelsMaxConcurrency, domain.UpstreamModelsMaxWaiters),
 		probeBytes:                  newByteBudget(probeByteCap),
 		probeFlight:                 newAccountFlight(),
 		probeEgress:                 probeProxyEgressIP,

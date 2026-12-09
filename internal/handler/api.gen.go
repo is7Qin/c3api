@@ -3172,6 +3172,29 @@ type TemplateRequestPatch struct {
 	Headers *map[string]string `json:"headers,omitempty"`
 }
 
+// UpstreamModelsPreviewBody defines model for UpstreamModelsPreviewBody.
+type UpstreamModelsPreviewBody struct {
+	// ApiKey 必填；只用于本次出站的 Authorization: Bearer，不落库、不写日志、不回显；上限 8192 字节
+	ApiKey string `json:"api_key"`
+
+	// BaseUrl 必填；可解析且有 scheme/host，路径不得以 /v1 结尾；拼成 {base_url}/v1/models 的长度上限 2048 字节
+	BaseUrl string `json:"base_url"`
+}
+
+// UpstreamModelsResponse defines model for UpstreamModelsResponse.
+type UpstreamModelsResponse struct {
+	Count int `json:"count"`
+
+	// Endpoint 实际请求的完整上游 URL（{base_url}/v1/models）
+	Endpoint string `json:"endpoint"`
+
+	// Models 去重后升序的模型名（精确去重）
+	Models []string `json:"models"`
+
+	// Truncated 模型数超过 2000 时为 true（只保留前 2000 条）
+	Truncated bool `json:"truncated"`
+}
+
 // UsageGatewayStats 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0）
 type UsageGatewayStats struct {
 	// CostUsd 计费成本（USD，毫分 /1e5）
@@ -4069,6 +4092,9 @@ type PostTemplatesBatchDeleteJSONRequestBody = BatchDeleteBody
 // PostTemplatesBatchUpdateJSONRequestBody defines body for PostTemplatesBatchUpdate for application/json ContentType.
 type PostTemplatesBatchUpdateJSONRequestBody = BatchUpdateTemplatesBody
 
+// PostTemplatesUpstreamModelsJSONRequestBody defines body for PostTemplatesUpstreamModels for application/json ContentType.
+type PostTemplatesUpstreamModelsJSONRequestBody = UpstreamModelsPreviewBody
+
 // PutTemplatesIdJSONRequestBody defines body for PutTemplatesId for application/json ContentType.
 type PutTemplatesIdJSONRequestBody = TemplateCreate
 
@@ -4392,6 +4418,9 @@ type ServerInterface interface {
 	// 批量更新模板（fields 为任意字段子集）
 	// (POST /templates/batch-update)
 	PostTemplatesBatchUpdate(w http.ResponseWriter, r *http.Request)
+	// 预览上游模型目录（现填 base_url + key；不落库、不回显 key）
+	// (POST /templates/upstream-models)
+	PostTemplatesUpstreamModels(w http.ResponseWriter, r *http.Request)
 
 	// (DELETE /templates/{id})
 	DeleteTemplatesId(w http.ResponseWriter, r *http.Request, id int64)
@@ -4407,6 +4436,9 @@ type ServerInterface interface {
 	// 幂等写入模板类型化扩展（Create/Update 合一；全列更新含 NULL 清空）
 	// (PUT /templates/{id}/ext)
 	PutTemplatesIdExt(w http.ResponseWriter, r *http.Request, id int64, params PutTemplatesIdExtParams)
+	// 用该模板下已保存的账号密钥拉取上游模型目录（读 `/v1/models`）
+	// (POST /templates/{id}/upstream-models)
+	PostTemplatesIdUpstreamModels(w http.ResponseWriter, r *http.Request, id int64)
 	// 用量明细分页查询（usage_logs 放行路径明细——成功 none + abort 半异常，cost 不限；失败行（4xx/5xx/拒绝）归 /err_logs）
 	// (GET /usage_logs)
 	GetUsageLogs(w http.ResponseWriter, r *http.Request, params GetUsageLogsParams)
@@ -5043,6 +5075,12 @@ func (_ Unimplemented) PostTemplatesBatchUpdate(w http.ResponseWriter, r *http.R
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// 预览上游模型目录（现填 base_url + key；不落库、不回显 key）
+// (POST /templates/upstream-models)
+func (_ Unimplemented) PostTemplatesUpstreamModels(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // (DELETE /templates/{id})
 func (_ Unimplemented) DeleteTemplatesId(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -5067,6 +5105,12 @@ func (_ Unimplemented) GetTemplatesIdExt(w http.ResponseWriter, r *http.Request,
 // 幂等写入模板类型化扩展（Create/Update 合一；全列更新含 NULL 清空）
 // (PUT /templates/{id}/ext)
 func (_ Unimplemented) PutTemplatesIdExt(w http.ResponseWriter, r *http.Request, id int64, params PutTemplatesIdExtParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 用该模板下已保存的账号密钥拉取上游模型目录（读 `/v1/models`）
+// (POST /templates/{id}/upstream-models)
+func (_ Unimplemented) PostTemplatesIdUpstreamModels(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -8558,6 +8602,20 @@ func (siw *ServerInterfaceWrapper) PostTemplatesBatchUpdate(w http.ResponseWrite
 	handler.ServeHTTP(w, r)
 }
 
+// PostTemplatesUpstreamModels operation middleware
+func (siw *ServerInterfaceWrapper) PostTemplatesUpstreamModels(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostTemplatesUpstreamModels(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // DeleteTemplatesId operation middleware
 func (siw *ServerInterfaceWrapper) DeleteTemplatesId(w http.ResponseWriter, r *http.Request) {
 
@@ -8685,6 +8743,31 @@ func (siw *ServerInterfaceWrapper) PutTemplatesIdExt(w http.ResponseWriter, r *h
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PutTemplatesIdExt(w, r, id, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostTemplatesIdUpstreamModels operation middleware
+func (siw *ServerInterfaceWrapper) PostTemplatesIdUpstreamModels(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostTemplatesIdUpstreamModels(w, r, id)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -9470,6 +9553,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Post(options.BaseURL+"/templates/batch-update", wrapper.PostTemplatesBatchUpdate)
 	})
 	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/templates/upstream-models", wrapper.PostTemplatesUpstreamModels)
+	})
+	r.Group(func(r chi.Router) {
 		r.Delete(options.BaseURL+"/templates/{id}", wrapper.DeleteTemplatesId)
 	})
 	r.Group(func(r chi.Router) {
@@ -9483,6 +9569,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Put(options.BaseURL+"/templates/{id}/ext", wrapper.PutTemplatesIdExt)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/templates/{id}/upstream-models", wrapper.PostTemplatesIdUpstreamModels)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/usage_logs", wrapper.GetUsageLogs)

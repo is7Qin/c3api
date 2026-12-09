@@ -112,12 +112,17 @@ func TestRulesPathNeverCallsProbeWithRaw(t *testing.T) {
 	}
 }
 
-// TestRawProberWiringSingleInstance 装配点必须让 Prober 与 RawProber 指向**同一个**
-// 实例：两次 accountprobe.New(...) 会造出两个 *Probe，各自的 aiclient URL 缓存与
-// 出口 client 都不共享（两套连接池 + 两套缓存失效链路）。
+// TestRawProberWiringSingleInstance 装配点必须让 Prober、RawProber 与 ModelLister
+// 指向**同一个**实例：两次 accountprobe.New(...) 会造出两个 *Probe，各自的 aiclient
+// URL 缓存与出口 client 都不共享（两套连接池 + 两套缓存失效链路）。
 //
-// 机械判据：wiring_billing.go 里指向 service.Deps 的 Prober 与 RawProber 必须
-// 是同一个标识符，且该标识符只被赋值一次 accountprobe.New(...)。
+// 为什么三个面都要钉：三者共用同一个执行器 = 共用同一套连接池与 URL 缓存。
+// 分叉的代价不是「多一个对象」，而是管理面拉模型目录时另开一套出站连接、并且与
+// 探测看到不同的出口快照——这类分叉在运行期只表现为「偶发多一条连接」，没有任何
+// 断言会红，所以只能在装配期用标识符相等来钉。
+//
+// 机械判据：wiring_billing.go 里指向 service.Deps 的 Prober / RawProber /
+// ModelLister 必须是同一个标识符，且该标识符只被赋值一次 accountprobe.New(...)。
 func TestRawProberWiringSingleInstance(t *testing.T) {
 	data, err := os.ReadFile("wiring_billing.go")
 	require.NoError(t, err)
@@ -125,22 +130,28 @@ func TestRawProberWiringSingleInstance(t *testing.T) {
 
 	proberRe := regexp.MustCompile(`(?m)^\s*Prober:\s*(\w+),`)
 	rawRe := regexp.MustCompile(`(?m)^\s*RawProber:\s*(\w+),`)
+	modelRe := regexp.MustCompile(`(?m)^\s*ModelLister:\s*(\w+),`)
 	proberMatch := proberRe.FindStringSubmatch(src)
 	rawMatch := rawRe.FindStringSubmatch(src)
+	modelMatch := modelRe.FindStringSubmatch(src)
 	require.NotNil(t, proberMatch, "wiring_billing.go 必须显式装配 Deps.Prober")
 	require.NotNil(t, rawMatch, "wiring_billing.go 必须显式装配 Deps.RawProber（否则 /test 恒 500）")
+	require.NotNil(t, modelMatch, "wiring_billing.go 必须显式装配 Deps.ModelLister（否则两个 upstream-models 端点恒 500）")
 	require.Equal(t, proberMatch[1], rawMatch[1],
 		"Prober 与 RawProber 必须指向同一个执行器实例（%q vs %q）——两个实例＝两套连接池与两套缓存", proberMatch[1], rawMatch[1])
+	require.Equal(t, proberMatch[1], modelMatch[1],
+		"Prober 与 ModelLister 必须指向同一个执行器实例（%q vs %q）——三个出站面共用一个执行器＝共用连接池与 URL 缓存", proberMatch[1], modelMatch[1])
 
 	// 该标识符在本文件里只准出现一次 accountprobe.New(...) 构造。
 	ctorRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(proberMatch[1]) + `\s*:?=\s*accountprobe\.New\(`)
 	require.Equal(t, 1, len(ctorRe.FindAllString(src, -1)),
 		"执行器标识符 %q 必须恰好构造一次（accountprobe.New）", proberMatch[1])
 
-	// 编译期孪生断言：同一个 *probe.Prober 同时满足两个并列接口。
+	// 编译期孪生断言：同一个 *probe.Prober 同时满足三个并列接口。
 	var p *accountprobe.Prober
 	var _ service.AccountProber = p
 	var _ service.RawAccountProber = p
+	var _ service.UpstreamModelLister = p
 }
 
 // repoRootForGate 向上找 go.mod（cmd/server 测试的工作目录是包目录）。

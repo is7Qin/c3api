@@ -107,6 +107,12 @@ var allowedServiceMethods = []string{
 	"DeleteRulesBatch",
 	"DeleteTemplate",
 	"DeleteTemplatesBatch",
+	// FetchTemplateUpstreamModels / FetchUpstreamModelsPreview 是上游模型目录的
+	// **只读**拉取面（两个入口共用一条受守卫的 GET）：不落库、不推进配置/身份
+	// 代际、不写账号状态——登记为读面（名称不以 Get/List 开头，故必须显式入表；
+	// 也不进 allowedServiceAccountWrites：名称不含 Account/OAuth/PAT）。
+	"FetchTemplateUpstreamModels",
+	"FetchUpstreamModelsPreview",
 	"GenerateCodes",
 	"GetAccount",
 	// GetAccountConditions 是账号级条件投影的只读面（spec probe-conditions

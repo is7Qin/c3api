@@ -14,19 +14,27 @@ import (
 // errProbeBusy 是准入队列满的内部信号；对外只映射固定 probe busy 文案。
 var errProbeBusy = errors.New("service: probe admission full")
 
-// probeLimiter 是探测的控制面准入：4 个执行槽 + 16 个等待位，均在仓储读取
-// 之前获取。执行槽在探测全程持有；等待位只在排队期间持有，晋升后立即释放。
-// 两个 channel 无锁；Service 每实例一个。
+// probeLimiter 是控制面出站准入（探测与上游模型目录**共用**这套实现，容量由
+// 构造参数给出）：exec 个执行槽 + wait 个等待位，均在仓储读取之前获取。执行槽
+// 在整段执行期持有；等待位只在排队期间持有，晋升后立即释放。两个 channel 无锁；
+// Service 每实例各持一个（探测一个、模型目录一个——两者互不挤占）。
 type probeLimiter struct {
 	slots   chan struct{}
 	waiters chan struct{}
 }
 
-func newProbeLimiter() *probeLimiter {
+// newLimiter 是唯一构造：exec 执行槽 + wait 等待位。
+func newLimiter(exec, wait int) *probeLimiter {
 	return &probeLimiter{
-		slots:   make(chan struct{}, domain.ProbeMaxConcurrency),
-		waiters: make(chan struct{}, domain.ProbeMaxWaiters),
+		slots:   make(chan struct{}, exec),
+		waiters: make(chan struct{}, wait),
 	}
+}
+
+// newProbeLimiter 是单账号单模型探测的准入（4 执行 + 16 等待），语义与
+// probe-control-plane 时逐字节一致；容量仍来自 domain 常量。
+func newProbeLimiter() *probeLimiter {
+	return newLimiter(domain.ProbeMaxConcurrency, domain.ProbeMaxWaiters)
 }
 
 // acquire 返回释放执行槽的函数。队列满返回 errProbeBusy；ctx 取消/过期优先

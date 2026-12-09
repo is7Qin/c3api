@@ -23,6 +23,39 @@
   只有账号/格式/模型/状态/延迟/success/error；`output_preview`、`image_previews`
   与请求字段绝不写日志。
 
+## 上游模型目录（template_models.go）
+
+- 两个只读入口：`FetchTemplateUpstreamModels(ctx, id)`（用该模板下已保存的账号
+  密钥）与 `FetchUpstreamModelsPreview(ctx, UpstreamModelsPreviewInput)`（现填
+  `base_url` + `api_key`，不落库）。两者共用 `fetchUpstreamModels` 一个执行核心：
+  准入 → 组装请求 → `modelLister` 判空 → 唯一总期限 → 执行 → 错误映射 → 恰好一条
+  日志（`upstream_models`；字段只有 `template_id`/`count`/`truncated`/`duration_ms`，
+  失败再加 `status`/`reason`；**base_url / api_key / 响应体绝不进日志**）。
+- **准入独立**：`modelsLimiter` 由 `newLimiter(domain.UpstreamModelsMaxConcurrency,
+  domain.UpstreamModelsMaxWaiters)` 构造（2 执行 + 8 等待），与 `probeGate` 共用
+  实现但**容量独立**——管理面刷目录不得挤占人工探测槽。仍在任何存储读取之前
+  获取，满 → 429 `upstream models fetch busy`（`errProbeBusy` 唯一信号）。
+- **判定顺序是契约**（已存路径，全部在发请求之前）：模板存在（404）→
+  `tpl.CredentialType.UsesStaticKey()`（BPS/codex 族 → 400）→ 该模板下**启用**且
+  有 `upstream_key` 的账号按 id 升序首中（`ListAccounts` 分页扫全再排序，查询面
+  没有「密钥非空」谓词，`LIMIT 1` 会把空密钥首行误判成「没有账号」）→
+  `domain.EffectiveBaseURL`（空 → 400）→ 出口 fail-closed（绑定不可用 → 400
+  `账号出口绑定不可用`，绝不回落直连）→ `modelLister == nil`（装配错误 → 500）。
+  静态通道判据必须早于 base_url 解析：BPS 有固定端点，顺序反了就会对 BPS 端点发
+  `/v1/models`。
+- **地址**：`upstreamModelsEndpoint` 复用 `validateBaseURL`（可解析 + 拒 `/v1`
+  结尾）+ 剥尾斜杠拼 `domain.UpstreamModelsPathTail`（`/v1/models`）；完整 URL 上限
+  `domain.UpstreamModelsMaxBaseURLLen`。**不收紧** scheme 白名单（那会改变既有
+  base_url 的接受集，属另一任务）：非 http(s) 在传输层以固定 502 显式失败。
+- **错误映射**：`*domain.UpstreamModelsStatusError` → `fmt.Errorf("%w: %s",
+  ErrUpstream, statusErr.Error())`（文案是「前缀: 固定文案 (status N)」，全部由
+  domain 的 `Error()` 拼好）→ 502；日志用的 `status`/`reason` 在映射**之前**从
+  状态错误取出（不回头解析文案）。`context.Canceled` 原样透传（客户端断连不是上游
+  故障）；未知错误 → `ErrUpstream` + 固定前缀。**不用** `ErrUnavailable`，不新增
+  哨兵。
+- **只读**：不落库、不改账号状态、不计费、不进调度/规则；出口判据与探测同源
+  （`acc.Proxy.EgressSpec()`）；不下发 `request_patch`（目录 GET 没有请求格式）。
+
 ## 探测输入契约（account-probe-content）
 
 - `AccountProbeRequest` 的 `Input` / `ImageMode` / `ImageURL` 是 `*string` 三态：
