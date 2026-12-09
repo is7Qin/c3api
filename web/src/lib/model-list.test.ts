@@ -944,7 +944,7 @@ describe('C3：unpickCandidate 形状（移除后把框内文本重分类为搜�
     const body = input.slice(start, end).replace(/\s+/g, ' ')
     assert.match(body, /onChange\(removeModel\(value, model\)\)/,
       '移除必须走 removeModel(value, model)（replace 语义 + 规范化）')
-    assert.match(body, /if \(single\) \{ setPending\(''\); setSearchOnly\(false\) \} else \{ setSearchOnly\(true\) \}/,
+    assert.match(body, /if \(single\) \{ ?setPending\(''\);? ?setSearchOnly\(false\);? ?\} else \{ ?setSearchOnly\(true\);? ?\}/,
       'toggle 后 searchOnly 必须重新分类：否则「打字 → 点已添加行移除 → 失焦」会把该模型加回来')
     for (const forbidden of ['removeChip', 'pendingText', 'flushPending']) {
       assert.equal(body.includes(forbidden), false,
@@ -969,6 +969,19 @@ describe('C4：候选不因已添加而被过滤', () => {
   it('select 投影仍是 r.rows.map(（服务端返回什么就展示什么）', () => {
     assert.equal(count(input, /select: r => r\.rows\.map\(/g), 1,
       `候选投影必须原样 map，实得 ${count(input, /select: r => r\.rows\.map\(/g)}`)
+  })
+
+  it('组件全文零过滤：.filter( / chips.includes( / value.includes( 一处也没有', () => {
+    // 窄切片只看 `const candidates = …` 与投影，管不到**渲染处**：把渲染改成
+    // `candidates.filter(c => !chips.includes(c.model)).map(…)` 既不碰 addedSet 也不碰派生段，
+    // 只靠切片会静默全绿（P7 评审发现的假绿）。所以这一条按**组件全文**零计数：
+    // `.filter(` = 不许过滤；`chips.includes(` / `value.includes(` = 不许另写第二份「是否已添加」判据。
+    assert.equal(count(input, /\.filter\(/g), 0,
+      `候选派生与渲染都不得过滤（已添加项必须照样出现，否则无法取消），实得 ${count(input, /\.filter\(/g)}`)
+    assert.equal(count(input, /chips\.includes\(/g), 0,
+      `不得另写 chips.includes(...)：是否已添加只有一个判据（addedSet 派生），实得 ${count(input, /chips\.includes\(/g)}`)
+    assert.equal(count(input, /value\.includes\(/g), 0,
+      `不得另写 value.includes(...)：是否已添加只有一个判据（addedSet 派生），实得 ${count(input, /value\.includes\(/g)}`)
   })
 })
 
