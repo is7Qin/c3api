@@ -1419,7 +1419,7 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 | 查询参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `page` | int | 1 | 页码，**1-based**；缺省或 `< 1` 按 1（不报错） |
-| `page_size` | int | 20 | 每页行数；越界（`< 1` 或 `> 100`）→ `400` |
+| `page_size` | int | 20 | 每页行数；越界（`< 1` 或 `> 1000`）→ `400` |
 | `type` | string | — | 筛选枚举：`balance` / `concurrency` / `temp_balance`；非法 → `400` |
 | `status` | string | — | 筛选枚举：`active` / `disabled`；非法 → `400` |
 | `sort` | string | `id` | 白名单：`id` / `code` / `type` / `value` / `max_uses` / `used_count` / `status` / `created_by` / `created_at` / `updated_at`；非法 → `400` |
@@ -1536,12 +1536,12 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 | 查询参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `page` | int | 1 | 页码，**1-based**；缺省或 `<1` 按 1 |
-| `page_size` | int | 20 | 每页行数；越界（`<1` 或 `>100`）→ 400 |
+| `page_size` | int | 20 | 每页行数；越界（`<1` 或 `>1000`）→ 400 |
 | `mode` | string | — | 筛选：`token` / `call` / `image`；非法 → 400 |
 | `source` | string | — | 筛选：`litellm` / `manual`；非法 → 400 |
 | `provider` | string | — | 筛选：厂商等值匹配（如 `openai` / `anthropic` 等）；`NULL` 行在过滤时排除（标准语义——provider 列 nullable） |
 | `model` | string | — | 模型名模糊搜索（大小写不敏感） |
-| `sort` | string | `model` | 白名单：`model` / `updated_at`；非法 → 400 |
+| `sort` | string | `id` | 白名单：`model` / `updated_at` / `relevance`；非法 → 400。缺省 `id` = 插入序倒序（`id` 不可显式指定）；`relevance` = 按 `model` 搜索词的匹配度排序（精确 > 前缀 > 段边界 > 其它子串，同档按长度再按名字），**要求 `model` 非空**（否则 400），且**忽略 `order`**（相关性自带方向） |
 | `order` | string | `desc` | `asc` / `desc`；其他值 → 400 |
 
 响应 `200`：`{"total": N, "rows": [PriceEntry...]}`（PriceEntry 含 mode 分量、provider/raw/source/时间；价格字段为 USD 正常值，`null` = 无该分量）。

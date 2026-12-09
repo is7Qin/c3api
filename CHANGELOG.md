@@ -10,6 +10,10 @@ Releases follow [Semantic Versioning 2.0.0](https://semver.org/): `vMAJOR.MINOR.
 
 ## [Unreleased]
 
+### Changed
+
+- **The price table's search now ranks results by match quality through `sort=relevance` — exact match first, then prefix, then a match right after a segment separator (`/ - _ : . space`), then any other substring, with ties ordered by the shorter name and then by name — computed in a single SQL pass so the order is stable across pages, and the console's default view uses it whenever a search term is present**: `GET /api/admin/prices` keeps its filter semantics (`model` is still the same case-insensitive substring match) and its default order (`id` descending when `sort` is absent); the new value requires a non-empty `model` (400 otherwise) and ignores `order`.
+
 ## [v0.0.1] - 2026-12-08
 
 ### Breaking

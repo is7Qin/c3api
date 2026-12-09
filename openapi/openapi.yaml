@@ -1389,7 +1389,7 @@ paths:
         - { name: source, in: query, schema: { type: string, enum: [litellm, manual] } }
         - { name: provider, in: query, schema: { type: string } }
         - { name: model, in: query, schema: { type: string } }
-        - { name: sort, in: query, schema: { type: string } }
+        - { name: sort, in: query, schema: { type: string, description: "sort 白名单：id/model/updated_at/relevance（缺省 id = 插入序倒序；id 不可显式指定——它不是列表语义的一部分）；relevance = 按搜索词 model 的匹配度排序（要求 model 非空，否则 400），并忽略 order" } }
         - { name: order, in: query, schema: { type: string, enum: [asc, desc] } }
       responses:
         '200':

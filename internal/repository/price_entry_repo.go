@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/ent"
@@ -238,7 +239,68 @@ func (r *PriceEntryRepo) DeleteManual(ctx context.Context, model string) error {
 	return nil
 }
 
+// priceEntryRelevanceOrder 按匹配度排序价格条目（/api/admin/prices 的 sort=relevance），
+// 阶梯与并列规则：
+//
+//	0 精确      lower(model) = lower(term)
+//	1 前缀      strpos(lower(model), lower(term)) = 1
+//	2 段边界    首次命中位置 > 1 且前一字符 ∈ / - _ : . 空格
+//	3 其它子串
+//
+// 档位由 strpos 的**首次**出现位置判定（不做「最优命中扫描」，那会让档位依赖未定义
+// 的扫描顺序）。同档并列按 length(model) 升序、再 model 升序；`price_entries.model`
+// 有唯一约束 ⇒ 这是确定全序，`offset` 翻页每次拿到同一份顺序（最后那级 model 升序
+// 的方向仍由库 collation 决定，但**唯一性**保证不存在并列，翻页不串行）。
+//
+// 挂载点必须是 Selector.OrderExpr(entsql.ExprFunc(...))。**不要**换成同名的
+// Selector.OrderExprFunc：它走 Dialect(...).Expr(f)，而 ent v0.14.6 的
+// dialect/sql/builder.go:3400 是 `Expr(d.String(f))`——String(f) 用全新计数器只回
+// 文本，args 全丢，会渲染出没有实参的 $1..$4。term 只经 b.Arg 参数绑定（重复绑定，
+// term 在四个谓词里各出现一次），绝不拼进 SQL 文本。
+func priceEntryRelevanceOrder(term string) func(*entsql.Selector) {
+	return func(s *entsql.Selector) {
+		s.OrderExpr(entsql.ExprFunc(func(b *entsql.Builder) {
+			lowerModel := func() { b.WriteString("lower(").Ident(priceentry.FieldModel).WriteString(")") }
+			b.WriteString("CASE WHEN ")
+			lowerModel()
+			b.WriteString(" = lower(").Arg(term).WriteString(") THEN 0")
+			b.WriteString(" WHEN strpos(")
+			lowerModel()
+			b.WriteString(", lower(").Arg(term).WriteString(")) = 1 THEN 1")
+			b.WriteString(" WHEN strpos(")
+			lowerModel()
+			b.WriteString(", lower(").Arg(term).WriteString(")) > 1 AND substr(")
+			lowerModel()
+			b.WriteString(", strpos(")
+			lowerModel()
+			b.WriteString(", lower(").Arg(term).WriteString(")) - 1, 1)")
+			b.WriteString(" IN ('/','-','_',':','.',' ') THEN 2 ELSE 3 END")
+		}))
+		s.OrderExpr(entsql.ExprFunc(func(b *entsql.Builder) {
+			b.WriteString("length(").Ident(priceentry.FieldModel).WriteString(")")
+		}))
+		s.OrderBy(priceentry.FieldModel)
+	}
+}
+
 func (r *PriceEntryRepo) ListPriceEntries(ctx context.Context, q ListQuery, source *domain.PricingSource, mode *domain.PriceMode, provider *string, model string) ([]*domain.PriceEntry, int64, error) {
+	// 排序解析前移到任何查询之前：非法 sort 不再先白跑一次 count，且 relevance
+	// 的空词校验一定发生在 Count/All 之前（双保险——service 也会拦，但 repo 是唯一
+	// SQL 落点，不依赖调用方是否经过 service）。
+	term := strings.TrimSpace(model)
+	var order func(*entsql.Selector)
+	if q.Sort == "relevance" {
+		if term == "" {
+			return nil, 0, fmt.Errorf("%w: relevance requires a model term", ErrInvalidSort)
+		}
+		order = priceEntryRelevanceOrder(term)
+	} else {
+		var err error
+		order, err = sortOrder(q, priceEntrySortFields)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	pred := r.client.PriceEntry.Query()
 	if source != nil {
 		pred = pred.Where(priceentry.SourceEQ(priceentry.Source(*source)))
@@ -253,10 +315,6 @@ func (r *PriceEntryRepo) ListPriceEntries(ctx context.Context, q ListQuery, sour
 		pred = pred.Where(priceentry.ModelContainsFold(model))
 	}
 	total, err := pred.Count(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	order, err := sortOrder(q, priceEntrySortFields)
 	if err != nil {
 		return nil, 0, err
 	}
