@@ -15,7 +15,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { completeModelName, filterModelList, mergeModelList, parseModelList } from './model-list.ts'
+import { completeModelName, filterModelList, mergeModelList, parseModelList, pendingModelTerm } from './model-list.ts'
 import { canFetchUpstreamModels } from './template-extensions.ts'
 import en from '../locales/en.ts'
 import zh from '../locales/zh.ts'
@@ -92,6 +92,34 @@ describe('completeModelName：候选点击替换「正在输入的片段」', ()
 
   it('重复选中已提交的模型名不产生重复条目（精确去重）', () => {
     assert.equal(completeModelName('a, b, a', 'a'), 'a, b')
+  })
+})
+
+describe('pendingModelTerm：候选搜索词 = 最后一段的 trim', () => {
+  it('没有逗号时整串就是未提交片段（空文本 ⇒ 空串，不搜）', () => {
+    assert.equal(pendingModelTerm(''), '')
+    assert.equal(pendingModelTerm('gp'), 'gp')
+  })
+
+  it('有逗号时只取最后一段（前面的条目是已提交区，不是搜索词）', () => {
+    assert.equal(pendingModelTerm('a, b'), 'b')
+    assert.equal(pendingModelTerm('gpt-4o, gp'), 'gp')
+  })
+
+  it('尾部逗号 / 尾随空白 = 没有正在输入的词', () => {
+    assert.equal(pendingModelTerm('a, '), '')
+    assert.equal(pendingModelTerm('a,'), '')
+  })
+
+  it('两端空白被去掉（搜索服务端要求词本身干净）', () => {
+    assert.equal(pendingModelTerm('  b  '), 'b')
+  })
+
+  it('与 completeModelName 同源：被替换的那一段就是这里返回的搜索词', () => {
+    // 两处各写一次 lastIndexOf 时最坏的后果：搜「b」却替换掉「a, b」之前的段。
+    const text = 'a, b'
+    assert.equal(completeModelName(text, 'c'), 'a, c')
+    assert.equal(pendingModelTerm(text), 'b')
   })
 })
 
@@ -331,6 +359,15 @@ describe('模型字段接线（形状）', () => {
     assert.match(input, /completeModelName\(value, model\)/,
       '候选点击必须替换未提交片段（completeModelName），且 append 语义（\'replace\' 会清空已填模型名）；' +
       '直接 mergeModelList(value, [model], …) 会把用户没打完的半截词留成模型名')
+  })
+
+  it('候选词只从 lib 的 pendingModelTerm 推导（组件不自己切逗号文本）', () => {
+    // 「未提交片段 = 最后一个逗号之后」是**一条**规则：搜索词与「点击替换哪一段」必须
+    // 同源，否则会搜一个词、换另一段（页面上只表现为「点了没反应」）。
+    assert.match(input, /pendingModelTerm\(/,
+      '候选搜索词必须来自 lib/model-list.ts 的 pendingModelTerm（与 completeModelName 同源）')
+    assert.equal(/lastIndexOf/.test(input), false,
+      '组件里又出现 lastIndexOf：切分判据分叉成第二份，pendingModelTerm 就不再是唯一来源')
   })
 
   it('候选查询：服务端搜索 + 匹配度排序 + 不带 mode + 300ms 防抖 + keepPreviousData', () => {

@@ -425,7 +425,9 @@ func (p *Prober) guardedHTTPClientWith(spec domain.ProbeSpec, onlyOKOverflow boo
 //
 // okMax/errorMax 是成功/非成功响应体上限，onlyOKOverflow = true 时只有 200 允许
 // okMax+1（images/search 语义），否则全部 2xx 允许 +1（文本族溢出探测语义）。
-// 调用方先做出口池判空（错误文案与顺序属于调用面，不是本函数）。
+// 调用方先做**出口池**判空（`p.pool == nil` 属调用面）；`eg` 的判空在本函数保留
+// 一份参数防御（与 `guardedCodexTransport` 共用同一文案）——两个生产调用点虽然都
+// 已先判过，删掉这一份会让未来的调用点直接 nil-deref。
 //
 // target **必须非 nil**：两个生产入口（guardedHTTPClientWith 与 ListModels）都在
 // 调用前校验已解析 URL 的 Scheme/Hostname，解析失败/空值在调用面就已经返回，本

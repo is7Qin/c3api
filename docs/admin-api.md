@@ -219,7 +219,7 @@
 - **凭据类型**：只有走静态密钥的类型（`api_key` / `responses-special` / `custom`）可用；`codex-pat` / `codex-oauth` / BPS 没有「可透传的 Bearer key」，返回 `400`。
 - **出站**：与单账号探测**同一份**守卫——origin 锁定、不跟随重定向、响应体上限 2 MiB；失败统一 `502`，文案只有固定前缀 + 上游状态码/本地原因（`response body too large` / `response is not valid JSON` / `response is not a model list`），**不含**上游响应体、URL 或密钥。并发闸 2 执行 + 8 等待，与探测闸**容量独立**（管理面拉目录不挤占人工探测），满则 `429`。
 - **路径固定**：目录端点恒为 `{base_url}/v1/models`，**不受** custom 模板的 `upstream_paths` 影响（那张表是逐格式的**推理**出站路径，模型目录没有请求格式）；也不下发模板 `request_patch`（同上，patch 是按格式选择的推理出站声明）——custom 模板若确实要求该 GET 带 patch 头，上游会返回 4xx，本端点以 `502` 显式失败而不是静默降级。
-- **边界**：不落库、不改账号状态、不计费、不进规则/调度；上游返回的模型名上限 2000 条（超出置 `truncated=true`）。**空目录是成功**：上游回 `{"data":[]}` ⇒ `200` + `models: []`，控制台在对话框里显示「该上游没有返回任何模型」（成功态空提示，不是错误态）。`502` 的 `response is not a model list` 只管**形状不对**——`data` 缺失、`data` 不是数组或为 `null`、顶层不是对象或为 `null`、元素 `id` 不是字符串、`data` 非空却一条可用 id 都解不出。空目录（`{"data":[]}`）不属于这一面。
+- **边界**：不落库、不改账号状态、不计费、不进规则/调度；上游返回的模型名上限 2000 条（超出置 `truncated=true`）。**空目录是成功**：上游回 `{"data":[]}` ⇒ `200` + `models: []`，控制台在对话框里显示「该上游没有返回任何模型」（成功态空提示，不是错误态）。`502` 的 `response is not a model list` 只管**形状不对**——`data` 缺失、`data` 不是数组或为 `null`、顶层不是对象或为 `null`、`data` 元素本身不是 JSON 对象、元素 `id` 不是字符串、`data` 非空却一条可用 id 都解不出。空目录（`{"data":[]}`）不属于这一面。
 
 示例（预览；key 只用于本次出站，不落库也不回显）：
 

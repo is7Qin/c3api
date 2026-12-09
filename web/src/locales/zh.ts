@@ -444,6 +444,7 @@ export default {
       "selected": "已选 {{count}} 个",
       "filterEmpty": "没有匹配过滤词的模型",
       "targetLabel": "写入字段",
+      "formatSubsetHint": "这些名字还必须出现在「模型」或「模型映射」里，否则保存会被拒绝。",
       "modeLabel": "写入方式",
       "mode": {
         "append": "追加",
