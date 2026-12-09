@@ -41,6 +41,9 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
   `Reason` 只装本地固定原因（体超限 / 非 JSON / 非模型目录），文本由 `domain` 常量
   拼出；底层传输错误文本、上游响应体、URL 与 APIKey 都不进入错误文本（管理面 502
   body 直接取 `err.Error()`）。ctx 取消原样透传，其余传输失败一律状态 0 的固定文案。
+  **合法空目录（`{"data":[]}`）不是失败**：返回成功 + 非 nil 空切片（`[]` 而非
+  `null`），`Reason` 只在形状不对时出现——空目录 ≠ 形状不对，把它当失败会让管理面
+  把一个合法的空目录报成上游 502。
 - 并发准入与期限**不在本包**：service 用独立的 `modelsLimiter`（2 执行 + 8 等待，
   与探测闸容量独立）在存储读取之前准入，并给一次 `context.WithTimeout`
   （`domain.UpstreamModelsTimeout`）。

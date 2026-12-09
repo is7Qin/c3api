@@ -435,6 +435,7 @@ export default {
       "fetch": "Fetch models",
       "fetching": "Fetching…",
       "fetched": "{{count}} models",
+      "emptyCatalog": "This upstream returned no models.",
       "noCatalogHint": "this upstream has no readable model catalog",
       "truncated": "The catalog is long: only the first batch is listed",
       "filterPlaceholder": "Filter models",

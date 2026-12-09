@@ -426,12 +426,14 @@ func (p *Prober) guardedHTTPClientWith(spec domain.ProbeSpec, onlyOKOverflow boo
 // okMax/errorMax 是成功/非成功响应体上限，onlyOKOverflow = true 时只有 200 允许
 // okMax+1（images/search 语义），否则全部 2xx 允许 +1（文本族溢出探测语义）。
 // 调用方先做出口池判空（错误文案与顺序属于调用面，不是本函数）。
+//
+// target **必须非 nil**：两个生产入口（guardedHTTPClientWith 与 ListModels）都在
+// 调用前校验已解析 URL 的 Scheme/Hostname，解析失败/空值在调用面就已经返回，本
+// 函数不重复判。nil 在这里既不可达也不可观测，加一条判据只会多一个谁都不该看到
+// 的错误文案（本包不写固定文案字面量，词表在 internal/domain）。
 func (p *Prober) guardedClient(target *url.URL, eg *egress.Client, okMax, errorMax int64, onlyOKOverflow bool) (*http.Client, error) {
 	if eg == nil || eg.HTTP() == nil {
 		return nil, errEgressClientNotConfigured
-	}
-	if target == nil {
-		return nil, errors.New("invalid target url")
 	}
 	hc := *eg.HTTP()
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
