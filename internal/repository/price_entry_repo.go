@@ -287,10 +287,14 @@ func (r *PriceEntryRepo) ListPriceEntries(ctx context.Context, q ListQuery, sour
 	// 排序解析前移到任何查询之前：非法 sort 不再先白跑一次 count，且 relevance
 	// 的空词校验一定发生在 Count/All 之前（双保险——service 也会拦，但 repo 是唯一
 	// SQL 落点，不依赖调用方是否经过 service）。
-	term := strings.TrimSpace(model)
+	//
+	// term 是搜索词的**原值**，阶梯与下面 WHERE 的 ILIKE 吃同一个串（针 = 筛）：trim
+	// 只参与「有没有词」的判定，不改写筛选值。若这里 trim 而 WHERE 用原值，带首尾
+	// 空格的词就会出现「筛的是 A、排的是 B」——同一个入参不该有两份口径。
+	term := model
 	var order func(*entsql.Selector)
 	if q.Sort == "relevance" {
-		if term == "" {
+		if strings.TrimSpace(term) == "" {
 			return nil, 0, fmt.Errorf("%w: relevance requires a model term", ErrInvalidSort)
 		}
 		order = priceEntryRelevanceOrder(term)
@@ -311,8 +315,8 @@ func (r *PriceEntryRepo) ListPriceEntries(ctx context.Context, q ListQuery, sour
 	if provider != nil {
 		pred = pred.Where(priceentry.ProviderEQ(*provider))
 	}
-	if model != "" {
-		pred = pred.Where(priceentry.ModelContainsFold(model))
+	if term != "" {
+		pred = pred.Where(priceentry.ModelContainsFold(term))
 	}
 	total, err := pred.Count(ctx)
 	if err != nil {
