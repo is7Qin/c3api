@@ -136,6 +136,15 @@ describe('源码 tripwire：use-pricing-list.ts 按防抖值查询、排序判�
       'pricingSortParams 必须从 lib/pricing-sort.ts 导入（不许在状态机里另写一份判据）')
   })
 
+  // 「调用了」还不够：把第三个实参换成输入原值 `model` 照样过得了上面那条，后果却是
+  // 线上 400。三个实参的名字与位置一起钉住。
+  it('排序判据的第三个实参是防抖值（不是输入原值），实参名与顺序都钉住', () => {
+    const code = stripComments(readSource())
+    const call = code.match(/pricingSortParams\([^)]*\)/)?.[0] ?? '(未找到调用)'
+    assert.match(code, /pricingSortParams\(\s*activeSort\s*,\s*order\s*,\s*modelQuery\s*\)/,
+      `pricingSortParams 的第三个实参必须是防抖后的 modelQuery，实得：${call} —— 用输入原值 model 会让防抖窗口内发出 sort=relevance + 空 model ⇒ 服务端 400`)
+  })
+
   it('queryKey 用的是防抖后的 modelQuery（不是输入原值 model）', () => {
     const key = region(stripComments(readSource()), 'queryKey:', ']')
     assert.match(key, /model:\s*modelQuery/,
