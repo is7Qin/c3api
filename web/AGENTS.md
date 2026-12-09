@@ -8,7 +8,7 @@
 src/
 ├── App.tsx          # 唯一路由文件：/app(管理台12路由,RequireAdmin) + /user(用户台6路由)，无文件路由
 ├── components/      # 45 文件：顶层17共享件 + ui/(24 shadcn基元) + codex-import/(4)
-├── lib/             # 14 文件：auth/i18n/format/use-debounced + api/(client.ts+schema.d.ts) + codex-import/(纯解析)
+├── lib/             # 41 文件：auth/i18n/format/use-debounced/use-pricing-list/pricing-sort(价格表排序判据) + api/(client.ts+schema.d.ts) + codex-import/(纯解析)
 ├── locales/         # en.json zh.json (i18next)
 └── pages/           # 管理台平铺 pages/*.tsx；用户台 pages/user/*.tsx（目录镜像 URL）
 ```
