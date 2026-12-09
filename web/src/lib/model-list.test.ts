@@ -190,6 +190,24 @@ describe('visibleChips：折叠窗口（默认 8 个）', () => {
   })
 })
 
+// B3b：single 永不折叠（mapped_model 没有 +N 入口 ⇒ 第 9 条起被隐藏就是「看不见却上 wire」）
+describe('B3b：single 字段绕过折叠窗口', () => {
+  const mk = (n: number): string[] => Array.from({ length: n }, (_, i) => `m${i + 1}`)
+
+  it('组件精确调用 visibleChips(chips, expanded || single)', () => {
+    assert.match(input, /visibleChips\(chips, expanded \|\| single\)/,
+      'single 必须绕过折叠（否则 mapped_model 有 9+ 条时第 9 条起被静默隐藏、又无 +N 入口，却仍上 wire）')
+  })
+
+  it('纯函数双向：10 条 + single ⇒ 10 个 chip 全部可见', () => {
+    const list = mk(10)
+    const singleView = visibleChips(list, false || true)
+    assert.equal(singleView.hidden, 0, 'single 语义下 hidden 必须为 0（没有折叠入口）')
+    assert.equal(singleView.visible.length, 10, 'mapped_model 有 10 条就必须渲染 10 个 chip')
+    assert.equal(visibleChips(list, false).visible.length, 8, '非 single 仍按 8 折叠（对照组）')
+  })
+})
+
 describe('filterModelList：大小写不敏感子串、保序、空词原样返回', () => {
   const list = ['claude-3-opus', 'GPT-4o', 'gpt-4o-mini', 'o3']
 
@@ -498,8 +516,6 @@ describe('模型字段接线（形状）', () => {
   it('候选搜索词来源 = 输入框的 pending（组件不自己切逗号文本）', () => {
     assert.match(input, /useDebounced\(pending\.trim\(\), 300\)/,
       '候选搜索词必须来自 pending（输入框里的新模型），不得回到整串 value 或「文本最后一段」')
-    assert.equal(/lastIndexOf/.test(input), false,
-      '组件里又出现 lastIndexOf：切分判据回到「最后一段」旧语义')
   })
 
   it('候选查询：服务端搜索 + 匹配度排序 + 不带 mode + 300ms 防抖 + keepPreviousData', () => {
@@ -539,9 +555,11 @@ describe('模型字段接线（形状）', () => {
 
 // B4：删除干净（含测试文件）
 describe('B4：旧函数与「最后一段」切分判据已删干净', () => {
-  // 拼接构造被测符号名：本测试文件自身的断言字符串若含字面量，`grep web/src` 会命中，
-  // B4 的零引用门就自相矛盾。
+  // 刻意拼接（不是偷懒）：B4 要求 `web/src` **含测试**零引用，本文件若写下字面量，
+  // 扫描会命中本测试自身的断言字符串，零引用门就自相矛盾。
   const removed = [['complete', 'Model', 'Name'].join(''), ['pending', 'Model', 'Term'].join(''), ['split', 'Pending'].join('')]
+  // 同样刻意拼接：字面量会让下面的窄扫描命中本行；正则必须锚到「逗号参数形态」
+  // （左括号 + 引号 + 逗号），整文件宽匹配 /lastIndexOf/ 会误伤 proxy-form.ts 里取 @ / : 的用法。
   const lastIndexOfComma = new RegExp(['last', 'IndexOf', String.raw`\(\s*',`].join(''))
 
   it('三个旧符号在 web/src（含测试）零引用', () => {
@@ -680,7 +698,7 @@ describe('B13：可提交性的门只有一处（pendingText），事件接线�
 describe('B14：折叠/清空/单值/禁用的渲染边界', () => {
   it('折叠与清空都写成 {!single && … && (…)}，且各恰 1 处', () => {
     assert.equal(count(input, /\{!single && hidden > 0 && \(/g), 1, '折叠必须是 {!single && hidden > 0 && (…) 且只有一处')
-    assert.equal(count(input, /\{!single && parseModelList\(value\)\.length > 0 && \(/g), 1, '清空必须是 {!single && parseModelList(value).length > 0 && (…) 且只有一处')
+    assert.equal(count(input, /\{!single && chips.length > 0 && \(/g), 1, '清空必须是 {!single && chips.length > 0 && (…) 且只有一处')
     // single 分支里再渲染一套折叠 = 单值字段出现两个入口（变异 6）。
     assert.equal(count(input, /hidden > 0/g), 1, 'hidden > 0 只能出现在一处（single 分支不得有折叠）')
     assert.equal(count(input, /setExpanded\(true\)/g), 1, '展开动作只能有一处')
@@ -701,20 +719,35 @@ describe('B14：折叠/清空/单值/禁用的渲染边界', () => {
     assert.match(badge, /\{!disabled && <X/, '禁用态不得渲染 ×（Badge 不可聚焦，点了也无反馈）')
   })
 
-  it('空列表不渲染清空（门是 parseModelList(value).length > 0）', () => {
-    const clear = slice(input, '{!single && parseModelList(value).length > 0 && (', '</Button>')
+  it('空列表不渲染清空（门是外层 chips.length > 0；按钮自身只用 !single）', () => {
+    // 外层门：chips 为空 ⇒ 整个列表行（含清空按钮）不渲染。
+    const clear = slice(input, '{!single && chips.length > 0 && (', '</Button>')
     assert.match(clear, /onChange\(''\)/, '清空必须一次清掉文本')
     assert.match(clear, /disabled=\{disabled\}/)
     assert.match(clear, /setExpanded\(false\)/, '清空后折叠态复位')
     assert.match(clear, /clearAll/, '清空按钮必须有 aria-label/title = clearAll')
+    // 按钮自身不得再写一份非空判据（外层已是 chips.length > 0，内层恒真 = 死条件）：
+    // 跳过外层门本身，只看 `<Button …` 起的部分。
+    const button = clear.slice(clear.indexOf('<Button'))
+    assert.equal(/length > 0/.test(button), false, `清空按钮内部不得再判非空（死条件）：${button.replace(/\s+/g, ' ').slice(0, 160)}`)
+  })
+
+  it('removeChip 首行有 if (disabled) return（禁用态 chip 仍可点会静默删数据）', () => {
+    const body = slice(input, 'const removeChip = ', '\n  }\n').replace(/\s+/g, ' ')
+    assert.match(body, /if \(disabled\) return/,
+      'removeChip 必须在最前面早退：disabled 时 chip 仍是可点的 <Badge>，否则一次点击静默删掉一条模型')
+    assert.ok(body.indexOf('if (disabled) return') < body.indexOf('pendingText()'),
+      'disabled 早退必须在任何计算/回写之前')
   })
 })
 
 // B6：折叠与清空的接线
 describe('B6：折叠（+N/收起）与清空的接线', () => {
-  it('组件恰以 visibleChips(parseModelList(value), expanded) 调用（不传第三实参）', () => {
-    assert.match(input, /visibleChips\(parseModelList\(value\), expanded\)/,
-      '折叠窗口必须走 lib 的 visibleChips，且阈值由 MODEL_CHIPS_LIMIT 决定（组件不传第三实参）')
+  it('parseModelList(value) 在非 batch 渲染里恰 1 处（const chips = …），后面全复用', () => {
+    // 调用形状（visibleChips(chips, expanded || single)）归 B3b，本条不重复断言同一条规则。
+    assert.equal(count(input, /parseModelList\(value\)/g), 1,
+      `parseModelList(value) 必须只解析一次（chips/折叠/清空门/退格复用），实得 ${count(input, /parseModelList\(value\)/g)}`)
+    assert.match(input, /const chips = parseModelList\(value\)/)
     assert.equal(count(input, /visibleChips\(/g), 1, 'visibleChips 只该有这一处调用')
   })
 
@@ -732,8 +765,8 @@ describe('B6：折叠（+N/收起）与清空的接线', () => {
     assert.match(less, /aria-expanded=\{expanded\}/)
   })
 
-  it('清空按钮：非空门 + onChange(\'\') + disabled + 复位', () => {
-    const clear = slice(input, '{!single && parseModelList(value).length > 0 && (', '</Button>')
+  it('清空按钮：外层非空门 + onChange(\'\') + disabled + 复位', () => {
+    const clear = slice(input, '{!single && chips.length > 0 && (', '</Button>')
     assert.match(clear, /onChange\(''\)/)
     assert.match(clear, /setPending\(''\)/, '清空是有意全清：pending 一并丢弃')
     assert.match(clear, /setSearchOnly\(false\)/)
@@ -756,7 +789,7 @@ describe('B7：单值字段（single）', () => {
 
   it('single 下不渲染折叠与清空（两条门都以 !single 打头）', () => {
     assert.match(input, /\{!single && hidden > 0 && \(/)
-    assert.match(input, /\{!single && parseModelList\(value\)\.length > 0 && \(/)
+    assert.match(input, /\{!single && chips.length > 0 && \(/)
     assert.match(input, /\{single && <p className="text-xs text-muted-foreground">/, 'single 的单值提示保留')
   })
 })
@@ -774,6 +807,8 @@ describe('B16：上游对话框写入直接落盘', () => {
     assert.equal(/commitModelInput/.test(body), false,
       '再过 commitModelInput 会把「替换」变「追加」、把「替换成空选集」变 no-op')
     assert.match(body, /onWriteTarget\?\.\(targetId, nextText\)/, '写别的字段原样透传给页面')
+    assert.match(body, /setPending\(''\)/, '写入后必须清输入框（不得依赖「打开对话框前必先失焦」这个偶然事实）')
+    assert.match(body, /setSearchOnly\(false\)/, '写入后 searchOnly 必须复位')
   })
 })
 
