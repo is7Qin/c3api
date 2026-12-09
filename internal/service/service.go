@@ -1096,8 +1096,10 @@ var listSortFields = map[string][]string{
 	"redemption_uses": {"id", "code_id", "user_id", "value", "created_at"},
 	// 与 repo 层 tempBalanceSortFields 白名单一致（双保险；/api/admin/temp-balances）。
 	"temp_balances": {"expires_at", "amount", "created_at"},
-	// 与 repo 层 priceEntrySortFields 白名单一致（双保险；/api/admin/prices）。
-	"price_entries": {"model", "updated_at"},
+	// /api/admin/prices：与 repo 层 priceEntrySortFields 白名单一致（双保险），
+	// **除了** `relevance`——它是服务端排序**模式**而非列名，只登记在这一侧：它要求
+	// `model` 搜索词（ListPriceEntries 校验），且 repo 走显式分支、不经 sortOrder。
+	"price_entries": {"model", "updated_at", "relevance"},
 	// 与 repo 层 balanceLogSortFields 白名单一致（双保险；/api/admin/users/{id}/balance-logs）。
 	"balance_logs": {"id", "amount", "balance_after", "created_at"},
 }
