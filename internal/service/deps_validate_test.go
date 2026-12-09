@@ -66,6 +66,21 @@ func TestDepsValidateTypedNilStore(t *testing.T) {
 	require.Contains(t, err.Error(), "typed-nil")
 }
 
+// TestDepsValidateTypedNilModelLister 上游模型目录的执行面同样是接口字段：nil
+// *Prober 装进去之后 `!= nil` 判真，两个端点会走「已装配」分支并在调用时炸。
+// 判据漏登记这一个字段，装配期就查不出来（Features 也会谎报 upstream_model_lister）。
+func TestDepsValidateTypedNilModelLister(t *testing.T) {
+	d := Deps{
+		Store:          newFakeStore(),
+		EmailCodeStore: testEmailCodes,
+		ModelLister:    (*fakeUpstreamModelLister)(nil),
+	}
+	err := d.Validate()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ModelLister", "错误必须指名字段，否则装配期无法定位")
+	require.Contains(t, err.Error(), "typed-nil")
+}
+
 // TestDepsValidateValueImplementation 反例：值型实现（NopInvalidator{}）不是
 // typed-nil。判据若把 Interface kind 之外的都交回去，这里必须过。
 func TestDepsValidateValueImplementation(t *testing.T) {
@@ -88,6 +103,19 @@ func TestDepsFeatures(t *testing.T) {
 	got := d.Features()
 	require.Equal(t, []string{"compile_trigger", "invalidate", "publisher"}, got,
 		"Features 必须排序稳定（排序键就是输出顺序）")
+}
+
+// TestDepsFeaturesUpstreamModelLister 上游模型目录的两个端点靠 ModelLister 可选依赖：
+// 装配漏接时 Features 必须说真话（运维读那一行就知道管理面拉目录是开还是关）。
+func TestDepsFeaturesUpstreamModelLister(t *testing.T) {
+	base := Deps{Store: newFakeStore(), EmailCodeStore: testEmailCodes}
+
+	require.NotContains(t, base.Features(), "upstream_model_lister", "未装配不得出现在开关名单里")
+
+	withLister := base
+	withLister.ModelLister = &fakeUpstreamModelLister{}
+	require.Contains(t, withLister.Features(), "upstream_model_lister",
+		"ModelLister 装配后 Features 必须报告 upstream_model_lister")
 }
 
 // nopPublisher 只用于 Features 的开关判定。

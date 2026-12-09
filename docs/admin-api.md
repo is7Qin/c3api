@@ -209,8 +209,8 @@
 
 | 方法/路径 | 说明 | 响应 |
 |---|---|---|
-| `POST /api/admin/templates/{id}/upstream-models` | 用该模板下**已保存的账号密钥**拉取（无需在控制台输入 key） | `200`：`{models, endpoint, count, truncated}`；`400` 凭据类型不走静态密钥 / 生效 base_url 为空 / 没有已保存密钥的账号 / 账号出口绑定不可用；`404` 模板不存在；`429` 并发闸满 |
-| `POST /api/admin/templates/upstream-models` | 预览：用现填的 `{base_url, api_key}` 拉取（不落库，key 只在本次请求内存在） | `200`：同上；`400` 输入非法；`429` 并发闸满 |
+| `POST /api/admin/templates/{id}/upstream-models` | 用该模板下**已保存的账号密钥**拉取（无需在控制台输入 key） | `200`：`{models, endpoint, count, truncated}`；`400` 凭据类型不走静态密钥 / 生效 base_url 为空 / 没有已保存密钥的账号 / 账号出口绑定不可用；`404` 模板不存在；`429` 并发闸满；`500` 能力未装配（`ModelLister` 未注入）或内部装配错误 |
+| `POST /api/admin/templates/upstream-models` | 预览：用现填的 `{base_url, api_key}` 拉取（不落库，key 只在本次请求内存在） | `200`：同上；`400` 输入非法；`429` 并发闸满；`500` 能力未装配（`ModelLister` 未注入）或内部装配错误 |
 
 判定与边界：
 
@@ -219,7 +219,7 @@
 - **凭据类型**：只有走静态密钥的类型（`api_key` / `responses-special` / `custom`）可用；`codex-pat` / `codex-oauth` / BPS 没有「可透传的 Bearer key」，返回 `400`。
 - **出站**：与单账号探测**同一份**守卫——origin 锁定、不跟随重定向、响应体上限 2 MiB；失败统一 `502`，文案只有固定前缀 + 上游状态码/本地原因（`response body too large` / `response is not valid JSON` / `response is not a model list`），**不含**上游响应体、URL 或密钥。并发闸 2 执行 + 8 等待，与探测闸**容量独立**（管理面拉目录不挤占人工探测），满则 `429`。
 - **路径固定**：目录端点恒为 `{base_url}/v1/models`，**不受** custom 模板的 `upstream_paths` 影响（那张表是逐格式的**推理**出站路径，模型目录没有请求格式）；也不下发模板 `request_patch`（同上，patch 是按格式选择的推理出站声明）——custom 模板若确实要求该 GET 带 patch 头，上游会返回 4xx，本端点以 `502` 显式失败而不是静默降级。
-- **边界**：不落库、不改账号状态、不计费、不进规则/调度；上游返回的模型名上限 2000 条（超出置 `truncated=true`）。
+- **边界**：不落库、不改账号状态、不计费、不进规则/调度；上游返回的模型名上限 2000 条（超出置 `truncated=true`）。**空目录是成功**：上游回 `{"data":[]}` ⇒ `200` + `models: []`（空目录 ≠ 形状不对，前端按空候选渲染）；只有「`data` 非空却一条可用 id 都解不出」才按 `502` 的 `response is not a model list` 失败。
 
 示例（预览；key 只用于本次出站，不落库也不回显）：
 

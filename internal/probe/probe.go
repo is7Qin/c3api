@@ -405,16 +405,23 @@ func (p *Prober) guardedHTTPClientWith(spec domain.ProbeSpec, onlyOKOverflow boo
 		okMax, errorMax := probeResponseLimits(spec)
 		return p.guardedClient(u, eg, okMax, errorMax, true)
 	}
-	// 文本族：与 newCappedTransport 逐字节同义（2xx 与非 2xx 都恰好 2 MiB，
-	// 2xx 允许读到 +1 用于发现溢出），不走 probeResponseLimits——那条按格式
-	// 选 8 MiB 的判据只属于 200-only 车道。
+	// 文本族：2xx 与非 2xx 都恰好 2 MiB，2xx 允许读到 +1 用于发现溢出——不走
+	// probeResponseLimits，那条按格式选 8 MiB 的判据只属于 200-only 车道。
 	return p.guardedClient(u, eg, domain.ProbeMaxBodyBytes, domain.ProbeMaxBodyBytes, false)
 }
 
-// guardedClient 是守卫构造的**唯一实现**（探测与上游模型目录共用）：克隆出口
-// client 并替换 Transport 为 capTransport(originGuard(出口 Transport))，同时关掉
-// 重定向跟随。三件事一次都不少——origin 锁定、不跟随重定向、响应体硬上限——
-// 任何新出站面都必须从这里拿 client，不得自建第二份。
+// guardedClient 是**三件守卫的唯一构造器**（origin 锁定 + 不跟随重定向 + 响应体硬
+// 上限）：克隆出口 client 并替换 Transport 为 capTransport(originGuard(出口
+// Transport))，同时关掉重定向跟随。三件事一次都不少。
+//
+// 生产入口：guardedHTTPClient / guardedHTTPClient200Only（文本族与 images/search 的
+// 静态族 client，二者都是本函数的**薄包装**）与 ListModels。任何新出站面都必须从
+// 这里拿 client，不得自建第二份。
+//
+// 唯一例外是 guardedCodexTransport：它的 origin 固定（codexOrigin*，不是调用方给的
+// base_url）、底座是出口的 NoCompression transport，因此**自建** originGuard + cap。
+// 判据与这里同源（同一个 originGuard/capTransport 类型、同一份上限判据），但它不是
+// 本函数的包装——别把它算进「薄包装」清单。
 //
 // okMax/errorMax 是成功/非成功响应体上限，onlyOKOverflow = true 时只有 200 允许
 // okMax+1（images/search 语义），否则全部 2xx 允许 +1（文本族溢出探测语义）。
@@ -451,11 +458,11 @@ func probeResponseLimits(spec domain.ProbeSpec) (okMax, errorMax int64) {
 // 出口的 Codex 底座（关闭自动压缩）。
 func (p *Prober) guardedCodexTransport(spec domain.ProbeSpec) (http.RoundTripper, error) {
 	if p.pool == nil {
-		return nil, errors.New("egress pool not configured")
+		return nil, errEgressPoolNotConfigured
 	}
 	eg := p.pool.For(spec.Egress)
 	if eg == nil || eg.HTTP() == nil {
-		return nil, errors.New("egress client not configured")
+		return nil, errEgressClientNotConfigured
 	}
 	// Codex 出站用出口的"关闭自动压缩"底座（egress.Client.NoCompression()）；Codex
 	// 为 nil 只出现在测试里手写的出口字面量，回退 HTTP 面 transport。
@@ -528,15 +535,6 @@ func effectivePort(u *url.URL) string {
 		return "80"
 	}
 	return ""
-}
-
-// newCappedTransport 给响应体加硬上限：非 2xx 截断到 2 MiB（SDK 内部对非 200 的
-// io.ReadAll 也只能拿到 ≤2 MiB）；静态族 2xx 允许读到 2 MiB+1（多一个字节用于
-// 发现溢出——调用方读到第 2 MiB+1 字节即判失败）。
-//
-// 私有测试 seam：生产装配只经 guardedHTTPClient 构造本类型。
-func newCappedTransport(next http.RoundTripper) http.RoundTripper {
-	return newCappedTransportLimit(next, domain.ProbeMaxBodyBytes, domain.ProbeMaxBodyBytes, false)
 }
 
 // newCappedTransportLimit 是 capTransport 的唯一构造：okMax 是成功响应

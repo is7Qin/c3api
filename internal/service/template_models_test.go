@@ -110,8 +110,8 @@ func TestUpstreamModelsEndpoint(t *testing.T) {
 	}
 }
 
-// TestFetchTemplateUpstreamModelsStored 钉住已存模板路径的判定顺序与全部失败面
-// （B4）：类型资格 → 选账号 → 生效 base_url → 出口 fail-closed → 执行面。
+// TestFetchTemplateUpstreamModelsStored 钉住已存模板路径的判定顺序与全部失败面：
+// 类型资格 → 选账号 → 生效 base_url → 出口 fail-closed → 执行面。
 func TestFetchTemplateUpstreamModelsStored(t *testing.T) {
 	t.Run("uses_template_base_url_and_first_keyed_account", func(t *testing.T) {
 		store := newFakeStore()
@@ -174,6 +174,24 @@ func TestFetchTemplateUpstreamModelsStored(t *testing.T) {
 				require.Zero(t, lister.calls, "非静态通道类型不得触达执行面")
 			})
 		}
+	})
+
+	t.Run("static_channel_check_precedes_account_reads", func(t *testing.T) {
+		// 判据顺序钉子：模板是 BPS（非静态通道）且 base_url 不可解析，模板下**只有
+		// 一个空密钥账号**。把 UsesStaticKey 判据挪到取账号之后（或挪到 base_url
+		// 解析之后）时，这个模板会先撞上「没有已保存密钥的账号」/「base_url 非法」，
+		// 两种都仍是 ErrInvalidInput —— 只有文案能区分，所以必须断言文案。
+		store := newFakeStore()
+		seedTemplateModelsTemplate(store, 7, "tpl", credential.TypeBPS, "not-a-url")
+		seedTemplateModelsAccount(store, 1, 7, "", true) // 有账号但无密钥
+		lister := &fakeUpstreamModelLister{}
+		svc := newTemplateModelsService(t, store, lister, nil)
+
+		_, err := svc.FetchTemplateUpstreamModels(context.Background(), 7)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.Contains(t, err.Error(), "不走静态密钥",
+			"静态通道判据必须早于账号读取（反序会让 BPS 模板先拿到固定端点/空密钥账号结论）")
+		require.Zero(t, lister.calls)
 	})
 
 	t.Run("static_key_types_pass_the_gate", func(t *testing.T) {
@@ -335,7 +353,7 @@ func TestFetchTemplateUpstreamModelsStored(t *testing.T) {
 	})
 }
 
-// TestFetchUpstreamModelsPreview 钉住预览路径（B5）：现填 base_url + key、
+// TestFetchUpstreamModelsPreview 钉住预览路径：现填 base_url + key、
 // 出口零值（直连）、输入校验先于执行面、上游错误 → ErrUpstream。
 func TestFetchUpstreamModelsPreview(t *testing.T) {
 	t.Run("happy_path_uses_zero_egress", func(t *testing.T) {
@@ -460,7 +478,7 @@ func (panicReadStore) ListAccounts(context.Context, repository.ListQuery) ([]*do
 	panic("storage read before admission")
 }
 
-// TestFetchUpstreamModelsAdmission 钉住并发闸（B6）：容量 2 执行 + 8 等待，
+// TestFetchUpstreamModelsAdmission 钉住并发闸：容量 2 执行 + 8 等待，
 // 占满后两个入口都返回 429 固定文案，且**任何存储读取之前**就返回。
 func TestFetchUpstreamModelsAdmission(t *testing.T) {
 	t.Run("busy_returns_429_before_storage", func(t *testing.T) {

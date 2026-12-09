@@ -7,7 +7,8 @@
 //
 // 三条不许破的约定：
 // 1. 文本仍是唯一真值：候选点击/对话框回写都只是 `mergeModelList(文本, 新值, …)` →
-//    `onChange(新文本)`；chips 点 × 也是一次「文本删掉该值」的回写，不维护第二份列表状态。
+//    `onChange(新文本)`（候选点击走 `completeModelName`，它内部就是 append 语义的
+//    mergeModelList）；chips 点 × 也是一次「文本删掉该值」的回写，不维护第二份列表状态。
 // 2. 输入框**永不 unmount**：候选面板是输入框下方的一块 div，点候选用 `onMouseDown`
 //    的 preventDefault 保住焦点（不用 Popover/Combobox——它们的输入件会重建）。
 // 3. 批量模式（`batch`）退化为纯文本输入：批量语义是「只改填了的字段」，候选与上游
@@ -17,7 +18,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { CloudDownload, Loader2, X } from 'lucide-react'
 import { api } from '@/App'
-import { mergeModelList, parseModelList } from '@/lib/model-list'
+import { completeModelName, mergeModelList, parseModelList } from '@/lib/model-list'
 import { canFetchUpstreamModels } from '@/lib/template-extensions'
 import { useDebounced } from '@/lib/use-debounced'
 import { Badge } from '@/components/ui/badge'
@@ -97,7 +98,10 @@ export function ModelListInput({
     onChange(single ? (parseModelList(next)[0] ?? '') : next)
   }
   const pick = (model: string) => {
-    applyNext(mergeModelList(value, [model], 'append'))
+    // 候选项替换的是**正在输入的那一段**（最后一个逗号之后），不是整串追加：
+    // 否则 `gpt-4o, gp` 点 `gpt-4o-mini` 会把半截词 `gp` 也留成模型名。
+    // 文本切分与 append 合并在 `lib/model-list.ts`（本组件不 split 逗号文本）。
+    applyNext(completeModelName(value, model))
     setPickerOpen(false) // 收起候选，但输入框不 unmount（焦点留在原地）
   }
   const removeChip = (model: string) => {

@@ -390,13 +390,19 @@ func (f *fakeStore) GetAccountWithTemplate(ctx context.Context, id int64) (*doma
 	return c, nil
 }
 
-// ListAccounts 账号列表读取**镜像真实仓储**（AccountRepo.ListAccounts）：
-// 软删过滤 + Name/TemplateID/Enabled 三个谓词 + 白名单排序 + Limit/Offset 窗口 +
-// WithTemplate + expandProxies。
+// ListAccounts 账号列表读取**部分镜像**真实仓储（AccountRepo.ListAccounts）。已镜像
+// 的 6 条判据：软删过滤、Name 模糊匹配、TemplateID、Enabled 三态、白名单排序、
+// Limit/Offset 窗口（<=0 → 20，与真实仓储一致），外加 Proxy 展开（WithTemplate /
+// expandProxies 的对应面）。
+//
+// **未镜像**（别把它当完整的仓储替身用）：① owner scope（真实仓储的
+// accountOwnerPred(ctx)：供应商只能看到自己的账号，平台行另论）——替身不看 ctx，
+// 跨租户读路径请用 PG 测试；② AccountGroupID 分组三态（nil/&0 未分组/&n 命中该组）。
+// 需要这两条谓词的用例会假绿，不是「替身更宽松所以没关系」。
 //
 // 为什么替身必须收紧：宽松替身（不排序、不分页、不展开 Proxy）会让「列表过滤写错」
-// 「按 id 升序首中」这类判据在新用例上恒真——被测代码错了替身也不会红。Limit 默认
-// 20 与真实仓储一致（<=0 → 20）；排序白名单外的字段返回 ErrInvalidSort。
+// 「按 id 升序首中」这类判据在新用例上恒真——被测代码错了替身也不会红。排序白名单
+// 外的字段返回 ErrInvalidSort。
 func (f *fakeStore) ListAccounts(ctx context.Context, q repository.ListQuery) ([]*domain.Account, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

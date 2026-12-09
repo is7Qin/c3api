@@ -44,7 +44,7 @@ pnpm gen:api        # openapi/openapi.yaml 变更后必跑，重生成 src/lib/a
 
 - QueryClient 默认 `retry: 0`、`refetchOnWindowFocus: false`
 - **日志分页不走 react-query**：自定义 `useCursorLogs`（components/use-cursor-logs.ts）键集状态机——cursor 链 + 已访页缓存 + 代际守卫防串台；仅两个消费者 pages/logs.tsx 与 pages/user/logs.tsx
-- `keepPreviousData` 只用在**候选搜索**类下拉：`pages/logs.tsx` 的筛选候选（315-345 行）、`components/supplier/supplier-picker.tsx`、`pages/probe-rules.tsx` 的三维选择器；主分页路径已弃用（旧 key 结果进旧 cache 槽，迟到响应不覆盖新键）
+- `keepPreviousData` 只用在**候选搜索**类下拉：`pages/logs.tsx` 的筛选候选（315-345 行）、`components/supplier/supplier-picker.tsx`、`pages/probe-rules.tsx` 的三维选择器、`components/model-list-input.tsx`（模板模型字段的价格候选，`sort=relevance` + 300ms 防抖）；主分页路径已弃用（旧 key 结果进旧 cache 槽，迟到响应不覆盖新键）
 - **三种分页并存**（新页面先对后端确认是哪种）：limit/offset（模板/账号/组/用户）、cursor 键集（用量/错误日志，CursorPage<T>={rows,next_cursor}）、page/page_size（兑换码/价格/临时额度）
 - Dashboard 轮询：overview 30s、users-top 10s
 

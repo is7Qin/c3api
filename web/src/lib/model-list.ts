@@ -2,11 +2,15 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-// 模板模型字段的**唯一**文本判据层：逗号文本是唯一真值（modelsText / format_models[].
-// modelsText / model_mapping[].mapped_model），候选点击与上游勾选只做「并入 → 规范化
-// → 回写文本」，chips 只是文本的只读投影。这里只放纯文本函数，不认识凭据类型、不发
-// 请求、不碰 DOM——静态通道谓词住在 `template-extensions.ts`（单向依赖：那边不 import
-// 本文件）。
+// 模板模型字段**候选/回填路径的唯一**文本判据层：逗号文本是唯一真值（modelsText /
+// format_models[].modelsText / model_mapping[].mapped_model），候选点击与上游勾选只做
+// 「并入 → 规范化 → 回写文本」，chips 只是文本的只读投影。这里只放纯文本函数，不认识
+// 凭据类型、不发请求、不碰 DOM——静态通道谓词住在 `template-extensions.ts`（单向依赖：
+// 那边不 import 本文件）。
+//
+// 「候选/回填」这个限定不能省：`pages/templates.tsx` 的 `splitList`（提交前的模型空间
+// 判据）仍是**不去重**的字段拆分（重复项由服务端按集合语义容忍），那是**写面**的另一
+// 件事，不属于这里；本文件的去重/规范化只服务「把候选并入用户文本」这条路径。
 //
 // 为什么必须抽成纯函数：本仓没有组件测试设施（不引入 jsdom/RTL），而解析判据错了会
 // **静默改写**运营已经填好的模型名（多余空格、重复项、尾部逗号），页面级测试抓不到。
@@ -53,6 +57,22 @@ export function parseModelList(text: string): string[] {
 export function mergeModelList(text: string, incoming: readonly string[], mode: 'append' | 'replace'): string {
   const merged = mode === 'replace' ? incoming : [...parseModelList(text), ...incoming]
   return normalizeModelNames(merged).join(', ')
+}
+
+/**
+ * 候选项被点中时的文本回写：把**正在输入的那一段**（最后一个逗号之后）替换为选中的
+ * 模型名，逗号前已提交的条目原样保留。
+ *
+ * 为什么必须替换而不是整串 append：候选下拉搜索的是「最后一段」的词（见
+ * `ModelListInput` 的 `term`），用户输入 `gpt-4o, gp` 时点 `gpt-4o-mini`，整串 append
+ * 会得到 `gpt-4o, gp, gpt-4o-mini`——把**没打完的半截词**当成模型名留在字段里。
+ * 已提交段与选中值仍走 `mergeModelList` 的 append 语义（保持既有条目、`', '` 规范化、
+ * 精确去重）：改成 `'replace'` 会清空用户已经填好的模型名。
+ */
+export function completeModelName(text: string, picked: string): string {
+  const cut = text.lastIndexOf(',')
+  const committed = cut >= 0 ? text.slice(0, cut + 1) : ''
+  return mergeModelList(committed, [picked], 'append')
 }
 
 /**
