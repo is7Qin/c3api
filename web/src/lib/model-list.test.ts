@@ -907,14 +907,30 @@ describe('C2：候选行渲染（已添加 = 标出 + 点击移除）', () => {
       `候选行的点击语义必须是 added ? unpickCandidate : pickCandidate（toggle），实得 ${count(input, /added \? unpickCandidate\(c\.model\) : pickCandidate\(c\.model\)/g)}`)
   })
 
-  it("④ 已添加行渲染 ✓ 图标 + 「已添加」文案（切片 {added && … → {c.provider !== '')", () => {
+  it('④ 已添加行渲染 ✓ + 「已添加」文案，且以它**替换** provider（窄容器优先保住模型名）', () => {
     const start = input.indexOf('{added &&')
     assert.ok(start >= 0, '找不到已添加行的标记块 {added &&')
-    const end = input.indexOf("{c.provider !== ''", start)
-    assert.ok(end > start && end - start < 800, `切片失败或过宽：{added && → {c.provider !== ''（${end - start}）`)
-    const body = input.slice(start, end)
-    assert.match(body, /t\('templates\.modelPicker\.added'\)/, '已添加行必须写出「已添加」文案（只有图标用户读不出状态）')
-    assert.match(body, /<Check /, '已添加行必须有 ✓ 图标（lucide-react 的 Check）')
+    const end = input.indexOf('</button>', start)
+    assert.ok(end > start && end - start < 800, `切片失败或过宽：{added && → </button>（${end - start}）`)
+    const tail = input.slice(start, end)
+    // provider 那一行必须由 !added 门住：已添加行里不出现 c.provider（两枚 shrink-0 会把唯一可缩的模型名挤到 2–3 字符）。
+    const providerAt = tail.indexOf('{!added &&')
+    assert.ok(providerAt > 0, 'provider 必须由 !added 门住：已添加行不得渲染 provider（templates.tsx 的 single 行内容盒 ≈120px）')
+    const addedBlock = tail.slice(0, providerAt)
+    assert.match(addedBlock, /t\('templates\.modelPicker\.added'\)/, '已添加行必须写出「已添加」文案（只有图标用户读不出状态）')
+    assert.match(addedBlock, /<Check /, '已添加行必须有 ✓ 图标（lucide-react 的 Check）')
+    assert.equal(/c\.provider/.test(addedBlock), false,
+      '已添加分支里不得出现 c.provider：此时「✓ 已添加」是更高优先信息，模型名不能被挤掉')
+    assert.match(tail, /\{!added && c\.provider !== ''/, 'provider 只在未添加行渲染（未添加行照旧）')
+  })
+
+  it('⑤ 已添加行的 title 说明「再点 = 移除」（复用 chip × 文案），未添加行不挂 title', () => {
+    const tags = openTags(input, 'button')
+    assert.equal(tags.length, 1, `候选行必须是唯一的 <button>（chip/折叠/清空都是 <Button>），实得 ${tags.length}`)
+    const tag = tags[0] ?? ''
+    assert.match(tag, /title=\{added \? t\('templates\.modelPicker\.removeChip', \{ model: c\.model \}\) : undefined\}/,
+      '已添加行必须用 title 说明「再点 = 移除」（置灰 + ✓ 只说明「已在列表」，说明不了能取消）；未添加行 title=undefined')
+    assert.match(tag, /aria-pressed=\{added\}/, '开关态仍是 aria-pressed={added}')
   })
 })
 

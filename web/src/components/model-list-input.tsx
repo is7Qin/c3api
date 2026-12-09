@@ -300,6 +300,8 @@ export function ModelListInput({
                     // 保住输入框焦点：点候选是「接着输入」，不是离开输入框。
                     onMouseDown={e => e.preventDefault()}
                     onClick={() => (added ? unpickCandidate(c.model) : pickCandidate(c.model))}
+                    // 已添加行的 title 说明「再点 = 移除」（复用 chip × 的同一文案）；未添加行不需要。
+                    title={added ? t('templates.modelPicker.removeChip', { model: c.model }) : undefined}
                     // 已添加 = 开关态：标出 ✓ + 「已添加」+ 置灰，再点一下从列表移除。
                     aria-pressed={added}
                     className={
@@ -315,7 +317,8 @@ export function ModelListInput({
                         {t('templates.modelPicker.added')}
                       </span>
                     )}
-                    {c.provider !== '' && <span className="shrink-0 text-xs text-muted-foreground">{c.provider}</span>}
+                    {/* 已添加时以「✓ 已添加」**替换** provider（两枚 shrink-0 会把模型名挤到 2–3 字符）。 */}
+                    {!added && c.provider !== '' && <span className="shrink-0 text-xs text-muted-foreground">{c.provider}</span>}
                   </button>
                 )
               })}
