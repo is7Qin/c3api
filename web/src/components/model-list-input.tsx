@@ -252,7 +252,7 @@ export function ModelListInput({
               {t('templates.modelPicker.showLess')}
             </Button>
           )}
-          {!single && chips.length > 0 && (
+          {!single && (
             <Button
               type="button"
               size="icon-sm"
