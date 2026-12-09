@@ -109,8 +109,10 @@ export function ModelListInput({
   const upstreamTargets = targets ?? []
   const showUpstream = !batch && !disabled && canFetchUpstreamModels(credentialType) && upstreamTargets.length > 0
   const ownTargetId = fieldId ?? upstreamTargets[0]?.id ?? ''
+  // 每帧只解析一次（下面 chips/折叠/清空门/退格全复用它）；`single` 永不折叠：
+  // `mapped_model` 若被折叠，第 9 条起会「看不见却仍上 wire」，而 single 又没有 +N 入口。
   const chips = parseModelList(value)
-  const { visible, hidden } = visibleChips(parseModelList(value), expanded)
+  const { visible, hidden } = visibleChips(chips, expanded || single)
 
   // —— 提交路径：门只有一处 ——
   //
@@ -119,11 +121,13 @@ export function ModelListInput({
   // （blur 与 click 的先后顺序不可依赖）。searchOnly 的搜索词在这里被丢弃。
   const pendingText = (): string =>
     pending.trim() !== '' && !searchOnly ? commitModelInput(value, pending, single) : value
-  // flushPending：取门后的文本并 reset 输入框（Enter / 失焦 / 清空 / 上游写入用）。
+  // flushPending：取门后的文本并 reset 输入框（**只服务 Enter 与失焦**；清空与上游写入
+  // 各自显式 reset，不从这里过）。
   const flushPending = (): string => { const next = pendingText(); setPending(''); setSearchOnly(false); return next }
   // removeChip：点 chip 的 × —— 先并进「打了名字没回车」的那条；`!searchOnly` 时清框
   // （文本已进列表，框里不该再留），`searchOnly` 时保留搜索词（纠错后还要继续勾）。
   const removeChip = (model: string) => {
+    if (disabled) return
     const next = pendingText()
     if (!searchOnly) setPending('')
     onChange(removeModel(next, model))
@@ -175,8 +179,7 @@ export function ModelListInput({
               return
             }
             if (e.key === 'Backspace' && pending === '' && e.nativeEvent.isComposing === false) {
-              const list = parseModelList(value)
-              const last = list[list.length - 1]
+              const last = chips[chips.length - 1]
               if (last !== undefined) onChange(removeModel(value, last))
             }
           }}
@@ -249,7 +252,7 @@ export function ModelListInput({
               {t('templates.modelPicker.showLess')}
             </Button>
           )}
-          {!single && parseModelList(value).length > 0 && (
+          {!single && chips.length > 0 && (
             <Button
               type="button"
               size="icon-sm"
@@ -324,8 +327,12 @@ export function ModelListInput({
             // 写自己**直接落盘**：nextText 已由对话框用同一个 target.value 合并完成
             // （'replace' 只含新选集、'append' 已含旧条目），再过 commitModelInput 会把
             // 「替换」变成「追加」、把「替换成空选集」变成 no-op。写别的字段交给页面。
-            if (targetId === ownTargetId) onChange(nextText)
-            else onWriteTarget?.(targetId, nextText)
+            if (targetId === ownTargetId) {
+              onChange(nextText)
+              // 显式 reset：不得依赖「打开对话框前必先失焦」这个偶然事实来清输入框。
+              setPending('')
+              setSearchOnly(false)
+            } else onWriteTarget?.(targetId, nextText)
           }}
         />
       )}
