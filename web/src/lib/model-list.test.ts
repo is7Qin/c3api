@@ -3,19 +3,32 @@
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
 // 模板模型字段的两半守卫：
-//   - 判据：`lib/model-list.ts` 的纯文本函数（解析/合并/补全/过滤）与
-//     `lib/template-extensions.ts` 的静态通道谓词——逗号文本是唯一真值，候选/勾选只做
-//     「并入 → 规范化 → 回写文本」；
-//   - 形状：接线真的这么用——三处模型字段是 `ModelListInput`、候选点击替换未提交片段
-//     （`completeModelName`）、候选查询不带 `mode`、两个新组件不自己 split 文本、
-//     静态通道的凭据类型集合在生产源码里**恰好一处**。
+//   - 判据：`lib/model-list.ts` 的纯文本函数（解析/合并/提交/删除/折叠窗口/过滤）与
+//     `lib/template-extensions.ts` 的静态通道谓词——逗号文本是唯一真值，输入框只放
+//     「下一个新模型」，回车/失焦/粘贴/点选都只做「并入 → 规范化 → 回写文本」；
+//   - 形状：接线真的这么用——输入框只绑 `pending`、可提交性的门只在 `pendingText()`、
+//     chip × 与折叠按钮拦 mousedown、`single` 不渲染折叠/清空、上游写入直接落盘、
+//     候选搜索词来自 `pending`、`batch` 分支仍是整串文本。
 // 两半缺一不可：单测能证明函数判得对，证明不了页面在用它；tripwire 能证明在用，
 // 证明不了判据本身。运行：`node --test src/lib/model-list.test.ts`。
+//
+// 形状断言的写法（见 spec §8 说明）：**先切出元素/函数体再匹配**，每段自检
+// `start >= 0 && end > start && end - start < 800`——marker 找不到时 `slice(-1)` ≈ 整个
+// 文件，钉子会假绿；也禁止全局宽匹配（`setPending('')` 同时出现在 Enter / 清空 / 粘贴路径，
+// 全局 `doesNotMatch` 必然红或被人为放宽）。
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { completeModelName, filterModelList, mergeModelList, parseModelList, pendingModelTerm } from './model-list.ts'
+import {
+  commitModelInput,
+  filterModelList,
+  mergeModelList,
+  MODEL_CHIPS_LIMIT,
+  parseModelList,
+  removeModel,
+  visibleChips,
+} from './model-list.ts'
 import { canFetchUpstreamModels } from './template-extensions.ts'
 import en from '../locales/en.ts'
 import zh from '../locales/zh.ts'
@@ -72,54 +85,108 @@ describe('mergeModelList：追加是并集、替换是覆盖，输出统一 ", "
   })
 })
 
-describe('completeModelName：候选点击替换「正在输入的片段」', () => {
-  it('没有逗号时整串就是要替换的片段（含空文本）', () => {
-    assert.equal(completeModelName('', 'gpt-4o'), 'gpt-4o')
-    assert.equal(completeModelName('gp', 'gpt-4o'), 'gpt-4o', '半截词不得留在字段里')
+// B1：输入 → 新文本（append / single / 空输入原串）
+describe('commitModelInput：输入框的待提交文本并进列表文本', () => {
+  it('append：既有条目在前，新条目按输入顺序接在后面（", " 规范化）', () => {
+    assert.equal(commitModelInput('a, b', 'c,d', false), 'a, b, c, d')
+    assert.equal(commitModelInput('', ' c , d ', false), 'c, d')
+    assert.equal(commitModelInput('', 'model1,model2', false), 'model1, model2', '粘贴串一次拆成两条')
   })
 
-  it('逗号前已提交的条目原样保留，只有最后一段被替换', () => {
-    assert.equal(completeModelName('gpt-4o, gp', 'gpt-4o-mini'), 'gpt-4o, gpt-4o-mini')
-    assert.equal(completeModelName('a,', 'b'), 'a, b', '尾部逗号 = 空片段，接在后面即可')
+  it('single：只留第一个（mapped_model 是单值，多值上 wire 就是坏数据）', () => {
+    assert.equal(commitModelInput('a', 'b,c', true), 'b')
+    assert.equal(commitModelInput('', 'b,c', true), 'b')
+    assert.equal(commitModelInput('a', '  b  ', true), 'b')
   })
 
-  it('已提交条目一个都不丢（append 语义，不是 replace）', () => {
-    // 改成 mergeModelList(committed, [picked], 'replace') 会得到 'gpt-4o-mini'：用户
-    // 已填的模型名被静默清空，本条即红。
-    assert.equal(completeModelName('a, b, c, gp', 'd'), 'a, b, c, d')
-    assert.deepEqual(parseModelList(completeModelName('a, b, gp', 'c')), ['a', 'b', 'c'])
-  })
-
-  it('重复选中已提交的模型名不产生重复条目（精确去重）', () => {
-    assert.equal(completeModelName('a, b, a', 'a'), 'a, b')
+  it('空输入逐字节保留原串（不 trim、不规范化；string 的「同一引用」不可观测，故钉字节）', () => {
+    assert.equal(commitModelInput(' a ,,b ', ' , ', false), ' a ,,b ')
+    assert.equal(commitModelInput(' a ,,b ', '', false), ' a ,,b ')
+    assert.equal(commitModelInput(' a ,,b ', '   ', false), ' a ,,b ')
+    assert.equal(commitModelInput(' a ,,b ', ' , ', true), ' a ,,b ')
+    assert.equal(commitModelInput('', '', true), '')
   })
 })
 
-describe('pendingModelTerm：候选搜索词 = 最后一段的 trim', () => {
-  it('没有逗号时整串就是未提交片段（空文本 ⇒ 空串，不搜）', () => {
-    assert.equal(pendingModelTerm(''), '')
-    assert.equal(pendingModelTerm('gp'), 'gp')
+// B12：去重幂等（精确比较）
+describe('commitModelInput：重复提交不产生重复条目', () => {
+  it('已在列表里（逐字符相等）⇒ 逐字节不变', () => {
+    assert.equal(commitModelInput('a, b', 'b', false), 'a, b')
+    assert.equal(commitModelInput('a, b', 'a,b', false), 'a, b')
   })
 
-  it('有逗号时只取最后一段（前面的条目是已提交区，不是搜索词）', () => {
-    assert.equal(pendingModelTerm('a, b'), 'b')
-    assert.equal(pendingModelTerm('gpt-4o, gp'), 'gp')
+  it('部分新 ⇒ 只接新的，顺序按输入', () => {
+    assert.equal(commitModelInput('a, b', 'b,c', false), 'a, b, c')
   })
 
-  it('尾部逗号 / 尾随空白 = 没有正在输入的词', () => {
-    assert.equal(pendingModelTerm('a, '), '')
-    assert.equal(pendingModelTerm('a,'), '')
+  it('大小写不同是两个模型（与后端/价表同口径）', () => {
+    assert.equal(commitModelInput('a, b', 'A', false), 'a, b, A')
+    assert.equal(commitModelInput('gpt-4o', 'GPT-4o', false), 'gpt-4o, GPT-4o')
   })
 
-  it('两端空白被去掉（搜索服务端要求词本身干净）', () => {
-    assert.equal(pendingModelTerm('  b  '), 'b')
+  it('粘贴 a,a 只留一条；粘贴重复的既有条目也不增行', () => {
+    assert.equal(commitModelInput('', 'a,a', false), 'a')
+    assert.equal(commitModelInput('a', 'a, a', false), 'a')
+  })
+})
+
+// B2：删一个条目
+describe('removeModel：chip × 的文本回写', () => {
+  it('删首/中/末项（剩余条目仍 ", " 连接）', () => {
+    assert.equal(removeModel('a, b, c', 'a'), 'b, c')
+    assert.equal(removeModel('a, b, c', 'b'), 'a, c')
+    assert.equal(removeModel('a, b, c', 'c'), 'a, b')
   })
 
-  it('与 completeModelName 同源：被替换的那一段就是这里返回的搜索词', () => {
-    // 两处各写一次 lastIndexOf 时最坏的后果：搜「b」却替换掉「a, b」之前的段。
-    const text = 'a, b'
-    assert.equal(completeModelName(text, 'c'), 'a, c')
-    assert.equal(pendingModelTerm(text), 'b')
+  it('条目不存在 ⇒ 逐字节保留原串（点错不重排文本）', () => {
+    assert.equal(removeModel(' a ,,b ', 'c'), ' a ,,b ')
+    assert.equal(removeModel('a, b', 'A'), 'a, b')
+    assert.equal(removeModel('', 'a'), '')
+  })
+
+  it('删空 ⇒ 空串', () => {
+    assert.equal(removeModel('a', 'a'), '')
+    assert.equal(removeModel('a, a', 'a'), '')
+  })
+})
+
+// B3：折叠窗口
+describe('visibleChips：折叠窗口（默认 8 个）', () => {
+  const mk = (n: number): string[] => Array.from({ length: n }, (_, i) => `m${i + 1}`)
+
+  it('默认阈值是 8', () => {
+    assert.equal(MODEL_CHIPS_LIMIT, 8)
+  })
+
+  it('0/7/8 项：全给、hidden=0、visible 是入参本身（同一引用）', () => {
+    for (const n of [0, 7, 8]) {
+      const list = mk(n)
+      const r = visibleChips(list, false)
+      assert.equal(r.hidden, 0, `${n} 项不该折叠`)
+      assert.equal(r.visible, list, `${n} 项：未折叠时 visible 必须是入参本身（不拷贝）`)
+    }
+  })
+
+  it('9 项：visible = 前 8、hidden = 1', () => {
+    const list = mk(9)
+    const r = visibleChips(list, false)
+    assert.equal(r.hidden, 1)
+    assert.deepEqual(r.visible, list.slice(0, 8))
+  })
+
+  it('expanded：全展开、hidden=0、同一引用', () => {
+    const list = mk(20)
+    const r = visibleChips(list, true)
+    assert.equal(r.hidden, 0)
+    assert.equal(r.visible, list)
+  })
+
+  it('limit=0：全部收进 hidden（阈值可注入；组件不传第三实参，默认由 MODEL_CHIPS_LIMIT 决定）', () => {
+    const list = mk(3)
+    assert.deepEqual(visibleChips(list, false, 0).visible, [])
+    assert.equal(visibleChips(list, false, 0).hidden, 3)
+    assert.equal(visibleChips([], false, 0).hidden, 0, '空列表没有可收起的')
+    assert.equal(visibleChips(mk(8), false, 8).hidden, 0, '显式 limit=8 与缺省同口径')
   })
 })
 
@@ -200,13 +267,24 @@ describe('i18n：模型候选/上游对话框的键 en/zh 对齐且无空值', (
       }
     }
   })
+
+  it('折叠/清空的三个新键都在（B9；既有键不删靠上面的键数下界兜底）', () => {
+    const keys = leafKeys(pick(en))
+    for (const k of ['showMore', 'showLess', 'clearAll']) {
+      assert.ok(keys.includes(k), `templates.modelPicker.${k} 缺失（en/zh 都要有）`)
+    }
+    // {count} 插值：两个语言都必须带占位符。
+    for (const [lang, dict] of [['en', pick(en)], ['zh', pick(zh)]] as const) {
+      assert.match(leafValue(dict, 'showMore') as string, /\{\{count\}\}/, `${lang} showMore 必须保留 {{count}} 插值`)
+    }
+  })
 })
 
 // —— 源码形状（剥注释后断言）——
 //
 // 读源码而不是渲染：本仓没有组件测试设施（不引入 jsdom/RTL），而 `tsc -b` 只认类型——
-// 把 `<ModelListInput>` 换回裸 `<Input>`、把 `mergeModelList` 换成手写拼接、把静态通道
-// 判据在页面里再抄一份，类型上全部合法，只有钉**源码形状**才抓得住。
+// 把输入框改回绑整串文本、把可提交性的门抄成两份、把 chip × 的 mousedown 拦一下删掉，
+// 类型上全部合法，只有钉**源码形状**才抓得住。
 // 只读 `web/` 内的文件：`Dockerfile` 的 web stage 只 `COPY web/ .` 后跑 `pnpm build`
 // （内含 `node --test`），读仓库别处会让 web-only 树 ENOENT 把 docker build 搞挂。
 
@@ -273,6 +351,61 @@ const sourceFiles = (dir = SRC_ROOT, prefix = ''): string[] => {
   return out
 }
 
+/** `src` 下**全部** TS/TSX（含测试文件；B4 的「零引用」含测试）。生成物排除。 */
+const allSourceFiles = (dir = SRC_ROOT, prefix = ''): string[] => {
+  const out: string[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      out.push(...allSourceFiles(`${dir}/${entry.name}`, rel))
+      continue
+    }
+    if (!/\.tsx?$/.test(entry.name)) continue
+    if (rel === 'lib/api/schema.d.ts') continue
+    out.push(rel)
+  }
+  return out
+}
+
+/**
+ * 切片 + 自检：marker 找不到返回 -1 时 `slice(-1)` ≈ 整个文件（钉子假绿），所以每段都
+ * 断言 `start >= 0 && end > start && end - start < 800`。
+ */
+const slice = (src: string, startMarker: string, endMarker: string): string => {
+  const start = src.indexOf(startMarker)
+  assert.ok(start >= 0, `切片失败：找不到起点 ${JSON.stringify(startMarker)}`)
+  const end = src.indexOf(endMarker, start + startMarker.length)
+  assert.ok(end > start && end - start < 800, `切片失败或过宽：${JSON.stringify(startMarker)} → ${JSON.stringify(endMarker)}（${end - start}）`)
+  return src.slice(start, end)
+}
+
+/** 出现次数（正则必须带 g）。 */
+const count = (src: string, re: RegExp): number => (src.match(re) ?? []).length
+
+/**
+ * 切出所有 `<Name …>` 开标签：**花括号配对扫描**（属性里的 `=>`、`花括号里的翻译调用` 含 `>`，
+ * 用非贪婪正则会截断在箭头函数的 `=>` 上）。
+ */
+const openTags = (src: string, name: string): string[] => {
+  const tags: string[] = []
+  let i = 0
+  for (;;) {
+    const start = src.indexOf(`<${name}`, i)
+    if (start < 0) break
+    let depth = 0
+    let j = start + name.length + 1
+    for (; j < src.length; j++) {
+      const ch = src[j]
+      if (ch === '{') depth++
+      else if (ch === '}') depth--
+      else if (ch === '>' && depth === 0) break
+    }
+    tags.push(src.slice(start, j + 1))
+    i = j + 1
+  }
+  return tags
+}
+
 /**
  * 源码里的「字面量组」：① 纯字符串字面量数组（`['a', 'b']`）；② `===`/`!==` 比较链
  * （`x === 'a' || x === 'b'`）。返回组内字面量列表——判据是「哪几个 credential_type
@@ -303,6 +436,10 @@ const sameSet = (a: string[], b: string[]): boolean => {
   return sa.size === sb.size && [...sa].every(x => sb.has(x))
 }
 
+const input = code('components/model-list-input.tsx')
+const dialog = code('components/upstream-models-dialog.tsx')
+const page = code('pages/templates.tsx')
+
 describe('静态通道判据在生产源码里恰好一处（形状）', () => {
   it('凭据类型集合 {api_key, responses-special, custom} 只出现在 lib/template-extensions.ts', () => {
     const hits = sourceFiles().flatMap(rel =>
@@ -323,7 +460,7 @@ describe('静态通道判据在生产源码里恰好一处（形状）', () => {
   })
 
   it('templates.tsx 的六值 CREDENTIAL_TYPES 仍在此处（上面单测的六值清单依托它）', () => {
-    const groups = literalGroups(code('pages/templates.tsx'))
+    const groups = literalGroups(page)
     const six = groups.find(g => sameSet(g, ['api_key', 'responses-special', 'codex-oauth', 'codex-pat', 'bps', 'custom']))
     assert.ok(six, 'templates.tsx 的 CREDENTIAL_TYPES 六值数组不见了（凭据类型的 UI 集合是它）')
     assert.equal(six.length, 6)
@@ -331,10 +468,6 @@ describe('静态通道判据在生产源码里恰好一处（形状）', () => {
 })
 
 describe('模型字段接线（形状）', () => {
-  const input = code('components/model-list-input.tsx')
-  const dialog = code('components/upstream-models-dialog.tsx')
-  const page = code('pages/templates.tsx')
-
   it('三处模型字段都用 ModelListInput（models / format_models[] / mapped_model）', () => {
     const uses = [...page.matchAll(/<ModelListInput\b/g)]
     assert.equal(uses.length, 3, `templates.tsx 里 ModelListInput 必须恰好 3 处，实得 ${uses.length}`)
@@ -345,7 +478,7 @@ describe('模型字段接线（形状）', () => {
       'modelsText 仍被裸 Input 的 onChange 直写：候选/回写会绕过 mergeModelList')
   })
 
-  it('候选/勾选只经 mergeModelList 回写，不引入第三套文本解析', () => {
+  it('候选/勾选只经 lib 的文本函数回写，不引入第三套文本解析', () => {
     for (const [rel, src] of [['components/model-list-input.tsx', input], ['components/upstream-models-dialog.tsx', dialog]] as const) {
       assert.match(src, /mergeModelList\(/, `${rel} 必须用 mergeModelList 算新文本`)
       assert.equal(/\.split\(/.test(src), false, `${rel} 不得自己 split 逗号文本（第三套解析）`)
@@ -353,38 +486,40 @@ describe('模型字段接线（形状）', () => {
     assert.match(input, /parseModelList\(value\)/, 'chips 必须是文本的只读投影')
   })
 
-  it('候选点击替换未提交片段（形状）：pick 必须走 completeModelName，不得整串 append', () => {
-    // 只有 completeModelName 知道「最后一段未提交」，`mergeModelList(value, …)` 会连
-    // 半截词一起留下；单测证明函数判得对，这条证明组件真的在用它。
-    assert.match(input, /completeModelName\(value, model\)/,
-      '候选点击必须替换未提交片段（completeModelName），且 append 语义（\'replace\' 会清空已填模型名）；' +
-      '直接 mergeModelList(value, [model], …) 会把用户没打完的半截词留成模型名')
+  // 旧钉子（候选点击替换「最后一段」那条）已随旧函数删除，改钉 B13 的 pickCandidate。
+  it('候选点选走 commitModelInput，不清空输入框（形状见 B13 pickBody）', () => {
+    const body = slice(input, 'const pickCandidate = ', '\n  }\n')
+    assert.match(body, /commitModelInput\(value, model, single\)/,
+      '候选点选必须走 commitModelInput（append 语义 + 单值只留第一个），' +
+      '直接 mergeModelList(value, [model], …) 或 replace 会丢/改写用户已填的模型名')
   })
 
-  it('候选词只从 lib 的 pendingModelTerm 推导（组件不自己切逗号文本）', () => {
-    // 「未提交片段 = 最后一个逗号之后」是**一条**规则：搜索词与「点击替换哪一段」必须
-    // 同源，否则会搜一个词、换另一段（页面上只表现为「点了没反应」）。
-    assert.match(input, /pendingModelTerm\(/,
-      '候选搜索词必须来自 lib/model-list.ts 的 pendingModelTerm（与 completeModelName 同源）')
+  // 旧钉子（候选词来自「文本最后一段」那条）已随旧函数删除，改钉 B18 的 pending 来源。
+  it('候选搜索词来源 = 输入框的 pending（组件不自己切逗号文本）', () => {
+    assert.match(input, /useDebounced\(pending\.trim\(\), 300\)/,
+      '候选搜索词必须来自 pending（输入框里的新模型），不得回到整串 value 或「文本最后一段」')
     assert.equal(/lastIndexOf/.test(input), false,
-      '组件里又出现 lastIndexOf：切分判据分叉成第二份，pendingModelTerm 就不再是唯一来源')
+      '组件里又出现 lastIndexOf：切分判据回到「最后一段」旧语义')
   })
 
   it('候选查询：服务端搜索 + 匹配度排序 + 不带 mode + 300ms 防抖 + keepPreviousData', () => {
     assert.match(input, /api\.listPriceEntries\(\{ model: searchTerm, sort: 'relevance', page_size: 20, page: 1 \}\)/)
     assert.match(input, /placeholderData: keepPreviousData/)
-    assert.match(input, /useDebounced\(term, 300\)/)
+    assert.match(input, /useDebounced\(pending\.trim\(\), 300\)/)
     // 匹配度排序在服务端；`mode` 是价格档位过滤，模型名在 price_entries 里唯一 ⇒ 带了只会漏候选。
     const callLine = input.slice(input.indexOf('api.listPriceEntries(')).split('\n')[0] ?? ''
     assert.equal(/[{,\s]mode\s*:/.test(callLine), false, `候选查询不得带 mode：${callLine}`)
     // 空词不发请求（匹配度排序要求词非空）。
     assert.match(input, /const canSearch = [^\n]*searchTerm !== ''/)
+    // enabled / canSearch 同源：查询开关只读 canSearch（它由 pending 派生）。
+    assert.match(input, /enabled: canSearch/)
   })
 
   it('输入框不 unmount、批量模式退化为纯文本、上游入口按静态通道收敛', () => {
     // 候选面板是输入框下方的一块 div，点候选用 mousedown 的 preventDefault 保焦点。
     assert.match(input, /onMouseDown=\{e => e\.preventDefault\(\)\}/)
-    assert.match(input, /onBlur=\{\(\) => setPickerOpen\(false\)\}/)
+    // 旧钉子（onBlur={() => setPickerOpen(false)}）已换成 flushPending 提交（见 B13 blurBody）。
+    assert.match(input, /onBlur=\{\(\) => \{[\s\S]{0,200}?flushPending\(\)/)
     assert.match(input, /if \(batch\) \{/)
     assert.match(input, /const showUpstream = !batch && !disabled && canFetchUpstreamModels\(credentialType\)/)
   })
@@ -399,5 +534,289 @@ describe('模型字段接线（形状）', () => {
     assert.equal(/toast/.test(dialog), false, '上游目录错误必须行内显示，不得用 toast 顶替')
     // key 关闭即丢。
     assert.match(dialog, /setApiKey\(''\)/)
+  })
+})
+
+// B4：删除干净（含测试文件）
+describe('B4：旧函数与「最后一段」切分判据已删干净', () => {
+  // 拼接构造被测符号名：本测试文件自身的断言字符串若含字面量，`grep web/src` 会命中，
+  // B4 的零引用门就自相矛盾。
+  const removed = [['complete', 'Model', 'Name'].join(''), ['pending', 'Model', 'Term'].join(''), ['split', 'Pending'].join('')]
+  const lastIndexOfComma = new RegExp(['last', 'IndexOf', String.raw`\(\s*',`].join(''))
+
+  it('三个旧符号在 web/src（含测试）零引用', () => {
+    const hits = allSourceFiles().flatMap(rel => {
+      const src = readSrc(rel)
+      return removed.filter(sym => src.includes(sym)).map(sym => `${rel}: ${sym}`)
+    })
+    assert.deepEqual(hits, [], `旧函数必须彻底删除，实得 ${JSON.stringify(hits)}`)
+  })
+
+  it('生产源码里没有 lastIndexOf(…,\'…\') 的「最后一段」切分', () => {
+    const hits = sourceFiles().filter(rel => lastIndexOfComma.test(code(rel)))
+    assert.deepEqual(hits, [], `「未提交片段 = 最后一个逗号之后」的切分必须只剩一处实现（现在为零），实得 ${JSON.stringify(hits)}`)
+  })
+})
+
+// B5 / B8：输入框绑定与 batch 早返回块
+const batchBody = (): string => slice(input, 'if (batch) {', '\n  }\n')
+
+describe('B5：输入框只绑 pending；value={value} 只在 batch 早返回块内', () => {
+  it('非 batch 输入框绑 pending（列表文本不进输入框）', () => {
+    assert.match(input, /value=\{pending\}/, '非 batch 输入框必须绑 pending：已提交的模型不该留在输入框里')
+  })
+
+  it('value={value} 恰 1 处，且落在 if (batch) 早返回块内', () => {
+    const hits = [...input.matchAll(/value=\{value\}/g)]
+    assert.equal(hits.length, 1, `value={value} 必须恰 1 处（batch 早返回），实得 ${hits.length}`)
+    const body = batchBody()
+    const idx = hits[0].index as number
+    assert.ok(input.indexOf('if (batch) {') <= idx && idx < input.indexOf('if (batch) {') + body.length,
+      'value={value} 必须只在 batch 分支（非 batch 分支绑整串文本会破坏 tag 输入）')
+  })
+})
+
+describe('B8：batch 仍是整串逗号文本（无 chips/候选/清空/折叠/上游）', () => {
+  it('早返回块内是 <Input value={value} onChange={e => onChange(e.target.value)}>', () => {
+    const body = batchBody()
+    assert.match(body, /<Input/, 'batch 分支必须是裸 <Input>')
+    assert.match(body, /value=\{value\}/)
+    assert.match(body, /onChange=\{e => onChange\(e\.target\.value\)\}/, 'batch 分支必须把整串文本直写回 value')
+  })
+
+  it('早返回块内没有 chips/折叠/清空/候选/上游入口', () => {
+    const body = batchBody()
+    for (const forbidden of ['Badge', 'visibleChips', 'clearAll', 'showMore', 'pickerOpen', 'UpstreamModelsDialog']) {
+      assert.equal(body.includes(forbidden), false, `batch 早返回块内不得出现 ${forbidden}（批量语义是整串覆盖）`)
+    }
+  })
+})
+
+// B13：点候选不清空、且不被失焦/回车误提交
+describe('B13：可提交性的门只有一处（pendingText），事件接线不得绕开它', () => {
+  it('gateBody：门含 !searchOnly 与 pending.trim()，并走 commitModelInput', () => {
+    const body = slice(input, 'const pendingText = ', 'const flushPending = ')
+    assert.match(body, /!searchOnly/, 'searchOnly 的搜索词不得被提交（裁决 8/9）')
+    assert.match(body, /pending\.trim\(\)/, '空输入（纯空白/纯分隔符）不得被提交')
+    assert.match(body, /commitModelInput\(/, '门后的提交必须走唯一的 commitModelInput')
+  })
+
+  it('flushBody：取门后的文本并 reset（且自己不再判一次判据）', () => {
+    const body = slice(input, 'const flushPending = ', '\n')
+    assert.match(body, /pendingText\(\)/, 'flushPending 必须复用一个门')
+    assert.match(body, /setPending\(''\)/, '提交后输入框必须清空（已加入的不留在框里）')
+    assert.match(body, /setSearchOnly\(false\)/, '提交后 searchOnly 必须复位')
+    assert.equal(/commitModelInput/.test(body), false, '门只能有一套：flushPending 不得再写第二份提交判据')
+  })
+
+  it('chipBody：× 先并进未提交输入；!searchOnly 时清框、searchOnly 时保留搜索词', () => {
+    const body = slice(input, 'const removeChip = ', '\n  }\n').replace(/\s+/g, ' ')
+    assert.match(body, /pendingText\(\)/, '点 × 不能丢掉「打了名字没回车」的那条（裁决 2）')
+    assert.match(body, /if \(!searchOnly\) \{? ?setPending\(''\)/, '正文已进列表 ⇒ !searchOnly 时清框（裁决 6）')
+    assert.match(body, /removeModel\(next, model\)/, '删除必须走 removeModel（replace 语义 + 规范化）')
+    assert.equal(/flushPending/.test(body), false, '× 不得用 flushPending：那会清掉搜索词，「纠错后继续勾选」失效（裁决 8）')
+    assert.equal(/setSearchOnly/.test(body), false, '× 不改 searchOnly：搜索词在纠错后必须保留')
+  })
+
+  it('chip 的 × 绑定：元素切片内同时有 onMouseDown preventDefault 与 onClick → removeChip', () => {
+    // 全局匹配会被候选行的 onMouseDown（保焦点那处）满足 ⇒ 必须限定在 <Badge…</Badge> 内。
+    const badge = slice(input, '<Badge', '</Badge>')
+    assert.match(badge, /onMouseDown=\{\s*e => e\.preventDefault\(\)\s*\}/,
+      'chip 的 × 必须拦 mousedown：<Badge> 不可聚焦，不拦会先 blur 冲掉 searchOnly（裁决 8 分支不可达）')
+    assert.match(badge, /onClick=\{\(\) => removeChip\([^)]*\)\}/, 'chip 的 × handler 只能是一次 removeChip 调用（不得夹带额外语句）')
+  })
+
+  it('折叠按钮绑定：元素切片内同样拦 mousedown（不抢输入框焦点）', () => {
+    const fold = slice(input, '{!single && hidden > 0 && (', '</Button>')
+    assert.match(fold, /onMouseDown=\{\s*e => e\.preventDefault\(\)\s*\}/, '折叠按钮必须拦 mousedown（否则先 blur 再点，pending/searchOnly 被冲掉）')
+    assert.match(fold, /setExpanded\(true\)/)
+  })
+
+  it('pickBody：点候选不清空输入框，非 single 时把文本重分类为搜索词', () => {
+    const body = slice(input, 'const pickCandidate = ', '\n  }\n')
+    assert.match(body, /commitModelInput\(/)
+    assert.match(body, /setSearchOnly\(true\)/, '非 single 时点选后文本是搜索词（不得被失焦/回车提交）')
+    assert.equal(count(body, /setPending/g), 1, `setPending 必须恰 1 处（只在 single 分支清框），实得 ${count(body, /setPending/g)}`)
+    const pendingLine = body.split('\n').find(line => line.includes('setPending')) ?? ''
+    assert.match(pendingLine, /single/, '唯一那处 setPending 必须与 single 同分支（非 single 时输入框保持不动）')
+  })
+
+  it('typeBody：打字只更新 pending，并恢复为待提交文本', () => {
+    const body = slice(input, 'onChange={e => {', '}}')
+    assert.match(body, /setPending\(e\.target\.value\)/, '打字只更新输入框状态（不直接写列表）')
+    assert.match(body, /setPickerOpen\(true\)/)
+    assert.match(body, /setSearchOnly\(false\)/, '再次编辑输入框必须恢复为待提交文本（否则勾选过一次后手打的名字被永久吞掉）')
+  })
+
+  it('enterBody：回车提交，必须 preventDefault 且避开输入法合成', () => {
+    const body = slice(input, 'onKeyDown={e => {', '}}')
+    assert.match(body, /preventDefault\(\)/, '回车必须 preventDefault（否则表单/外层按钮被一并触发）')
+    assert.match(body, /isComposing/, '输入法合成中的回车是「选词」，不得提交')
+    assert.match(body, /const next = flushPending\(\)/)
+    assert.match(body, /if \(next !== value\) onChange\(next\)/, '没有新内容时不写回（避免整页重渲染）')
+  })
+
+  it('backspaceBody：输入框为空时退格删最后一个 chip，且避开输入法合成', () => {
+    const keyStart = input.indexOf('onKeyDown={e => {')
+    assert.ok(keyStart >= 0, '找不到 onKeyDown handler')
+    const keyEnd = input.indexOf('}}', keyStart)
+    const start = input.indexOf("e.key === 'Backspace'", keyStart)
+    assert.ok(start > keyStart && keyEnd > start && keyEnd - start < 800, 'backspace 切片失败或过宽')
+    const body = input.slice(start, keyEnd)
+    assert.match(body, /isComposing/, '输入法里的退格是删候选字，不得删 chip')
+    assert.match(body, /removeModel\(value, last\)/)
+  })
+
+  it('blurBody：失焦提交（且文件里 onBlur 恰 1 处）', () => {
+    assert.equal(count(input, /onBlur=\{/g), 1, `onBlur 必须恰 1 处，实得 ${count(input, /onBlur=\{/g)}`)
+    const body = slice(input, 'onBlur={', '}}')
+    assert.match(body, /flushPending\(\)/, '失焦也要提交（「打了模型名没按回车就点保存」不得丢输入）')
+    assert.equal(/commitModelInput|setPending\(''\)/.test(body), false, '门的实现不得在失焦分支里再写一份')
+    assert.match(body, /setPickerOpen\(false\)/)
+  })
+})
+
+// B14：边界渲染
+describe('B14：折叠/清空/单值/禁用的渲染边界', () => {
+  it('折叠与清空都写成 {!single && … && (…)}，且各恰 1 处', () => {
+    assert.equal(count(input, /\{!single && hidden > 0 && \(/g), 1, '折叠必须是 {!single && hidden > 0 && (…) 且只有一处')
+    assert.equal(count(input, /\{!single && parseModelList\(value\)\.length > 0 && \(/g), 1, '清空必须是 {!single && parseModelList(value).length > 0 && (…) 且只有一处')
+    // single 分支里再渲染一套折叠 = 单值字段出现两个入口（变异 6）。
+    assert.equal(count(input, /hidden > 0/g), 1, 'hidden > 0 只能出现在一处（single 分支不得有折叠）')
+    assert.equal(count(input, /setExpanded\(true\)/g), 1, '展开动作只能有一处')
+  })
+
+  it('每个 <Button> 的 disabled 只能是 {disabled}（规则式：逐个开标签）', () => {
+    const tags = openTags(input, 'Button')
+    assert.ok(tags.length >= 3, `<Button 开标签太少（${tags.length}）：上游入口/折叠/清空至少三个`)
+    for (const tag of tags) {
+      const head = tag.replace(/\s+/g, ' ').slice(0, 160)
+      assert.match(tag, /disabled=\{disabled\}/, `每个 Button 都必须 disabled={disabled}（禁用态整块不可交互）：${head}`)
+      assert.equal(/disabled=(?!\{disabled\})/.test(tag), false, `Button 的 disabled 只能绑 {disabled}：${head}`)
+    }
+  })
+
+  it('chip 的 × 渲染受 disabled 控制（禁用时不渲染 ×）', () => {
+    const badge = slice(input, '<Badge', '</Badge>')
+    assert.match(badge, /\{!disabled && <X/, '禁用态不得渲染 ×（Badge 不可聚焦，点了也无反馈）')
+  })
+
+  it('空列表不渲染清空（门是 parseModelList(value).length > 0）', () => {
+    const clear = slice(input, '{!single && parseModelList(value).length > 0 && (', '</Button>')
+    assert.match(clear, /onChange\(''\)/, '清空必须一次清掉文本')
+    assert.match(clear, /disabled=\{disabled\}/)
+    assert.match(clear, /setExpanded\(false\)/, '清空后折叠态复位')
+    assert.match(clear, /clearAll/, '清空按钮必须有 aria-label/title = clearAll')
+  })
+})
+
+// B6：折叠与清空的接线
+describe('B6：折叠（+N/收起）与清空的接线', () => {
+  it('组件恰以 visibleChips(parseModelList(value), expanded) 调用（不传第三实参）', () => {
+    assert.match(input, /visibleChips\(parseModelList\(value\), expanded\)/,
+      '折叠窗口必须走 lib 的 visibleChips，且阈值由 MODEL_CHIPS_LIMIT 决定（组件不传第三实参）')
+    assert.equal(count(input, /visibleChips\(/g), 1, 'visibleChips 只该有这一处调用')
+  })
+
+  it('+N 按钮：aria-expanded + showMore({count}) + 展开动作', () => {
+    const fold = slice(input, '{!single && hidden > 0 && (', '</Button>')
+    assert.match(fold, /aria-expanded=\{expanded\}/)
+    assert.match(fold, /t\('templates\.modelPicker\.showMore', \{ count: hidden \}\)/, '文案必须是 showMore + {count} 插值')
+    assert.match(fold, /onClick=\{\(\) => setExpanded\(true\)\}/)
+  })
+
+  it('展开后渲染「收起」（showLess + setExpanded(false)）', () => {
+    const less = slice(input, '{!single && expanded && chips.length > MODEL_CHIPS_LIMIT && (', '</Button>')
+    assert.match(less, /t\('templates\.modelPicker\.showLess'\)/)
+    assert.match(less, /onClick=\{\(\) => setExpanded\(false\)\}/)
+    assert.match(less, /aria-expanded=\{expanded\}/)
+  })
+
+  it('清空按钮：非空门 + onChange(\'\') + disabled + 复位', () => {
+    const clear = slice(input, '{!single && parseModelList(value).length > 0 && (', '</Button>')
+    assert.match(clear, /onChange\(''\)/)
+    assert.match(clear, /setPending\(''\)/, '清空是有意全清：pending 一并丢弃')
+    assert.match(clear, /setSearchOnly\(false\)/)
+    assert.match(clear, /setExpanded\(false\)/)
+    assert.match(clear, /disabled=\{disabled\}/)
+  })
+})
+
+// B7：single（mapped_model）
+describe('B7：单值字段（single）', () => {
+  it('single 只留第一个（同一个 commitModelInput 判据）', () => {
+    assert.equal(parseModelList(commitModelInput('a', 'b,c', true)).length, 1)
+    assert.equal(commitModelInput('a', 'b,c', true), 'b')
+  })
+
+  it('组件两处提交都把 single 传进 commitModelInput', () => {
+    assert.match(input, /commitModelInput\(value, pending, single\)/, '回车/失焦这条路径必须带 single')
+    assert.match(input, /commitModelInput\(value, model, single\)/, '候选点选这条路径必须带 single')
+  })
+
+  it('single 下不渲染折叠与清空（两条门都以 !single 打头）', () => {
+    assert.match(input, /\{!single && hidden > 0 && \(/)
+    assert.match(input, /\{!single && parseModelList\(value\)\.length > 0 && \(/)
+    assert.match(input, /\{single && <p className="text-xs text-muted-foreground">/, 'single 的单值提示保留')
+  })
+})
+
+// B16：上游写入不得再过 commitModelInput
+describe('B16：上游对话框写入直接落盘', () => {
+  it('onApply 的自写分支是 onChange(nextText)，不含 commitModelInput', () => {
+    const start = input.search(/onApply=\{\(?\s*targetId/)
+    assert.ok(start >= 0, '找不到 onApply={(targetId …')
+    const end = input.indexOf('}}', start)
+    assert.ok(end > start && end - start < 800, `切片失败或过宽（${end - start}）`)
+    const body = input.slice(start, end)
+    assert.match(body, /onChange\(nextText\)/,
+      'nextText 已由对话框合并完成（replace 只含新选集 / append 已含旧条目）⇒ 直接落盘')
+    assert.equal(/commitModelInput/.test(body), false,
+      '再过 commitModelInput 会把「替换」变「追加」、把「替换成空选集」变 no-op')
+    assert.match(body, /onWriteTarget\?\.\(targetId, nextText\)/, '写别的字段原样透传给页面')
+  })
+})
+
+// B17：single 粘贴多值只取第一个
+describe('B17：粘贴识别', () => {
+  it('粘贴 model1,model2 ⇒ 两条；single 只取第一个（无逗号）', () => {
+    const pasted = parseModelList('model1,model2')
+    assert.deepEqual(pasted, ['model1', 'model2'])
+    const many = mergeModelList('', pasted, 'append')
+    assert.equal(parseModelList(many).length, 2)
+    const one = pasted[0]
+    assert.equal(parseModelList(one).length, 1, 'single 字段粘贴多值必须只剩一条')
+    assert.equal(one.includes(','), false, 'mapped_model 上 wire 不能出现逗号（否则存成不存在的模型名）')
+  })
+
+  it('组件粘贴分支：含逗号才接管；single 取 pasted[0]，其余 append', () => {
+    const body = slice(input, 'onPaste={e => {', '}}')
+    assert.match(body, /if \(!text\.includes\(','\)\) return/, '不含逗号 = 单个模型名，走浏览器默认')
+    assert.match(body, /const pasted = parseModelList\(text\)/)
+    assert.match(body, /if \(pasted\.length === 0\) return/, '空/纯逗号粘贴不得吞掉默认行为')
+    assert.match(body, /e\.preventDefault\(\)/)
+    assert.match(body, /single \? pasted\[0\] : mergeModelList\(value, pasted, 'append'\)/,
+      'single 只取第一个；其余 append（全部识别进列表，含最后一段）')
+    assert.match(body, /setPending\(''\)/, '粘贴后输入框清空')
+    assert.match(body, /setSearchOnly\(false\)/)
+  })
+})
+
+// B15：web/AGENTS.md 登记
+describe('B15：web/AGENTS.md 登记了本单的五条不变量', () => {
+  const agents = readFileSync(`${SRC_ROOT}/../AGENTS.md`, 'utf8')
+
+  it('五条都有对应记号（已删函数 / searchOnly / onApply / pending / flushPending）', () => {
+    assert.ok(agents.includes(['complete', 'Model', 'Name'].join('')), '第 1 条：三个旧函数已删、lastIndexOf 零容忍')
+    assert.match(agents, /searchOnly/, '第 2 条：四态（value/pending/searchOnly/expanded）')
+    assert.match(agents, /onApply/, '第 3 条：上游 onApply 直接 onChange，不过 commitModelInput')
+    assert.match(agents, /flushPending/, '第 5 条：pending 的消费路径')
+    assert.match(agents, /keepPreviousData/, '第 4 条：keepPreviousData 白名单那条还在')
+  })
+
+  it('keepPreviousData 那条的搜索词来源写成 pending（不再是「文本最后一段」）', () => {
+    const line = agents.split('\n').find(l => l.trimStart().startsWith('- `keepPreviousData`')) ?? ''
+    assert.match(line, /model-list-input\.tsx[^\n]*pending/, `keepPreviousData 条目必须写明 model-list-input 的搜索词来自 pending：${line}`)
+    assert.equal(/末段|最后一段/.test(line), false, '搜索词来源已经不是「文本最后一段」，旧措辞不得残留')
   })
 })

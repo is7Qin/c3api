@@ -2,23 +2,34 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-// 模板模型字段的输入件：**受控逗号文本**（唯一真值）+ chips（文本的只读投影）+
-// 价格表候选下拉 + 上游目录对话框入口。
+// 模板模型字段的输入件：**tag 输入**——列表里只放已提交的模型（`value`，逗号文本，表单
+// 值与线缆的唯一真值），输入框只放「下一个新模型」（`pending`）。
 //
-// 三条不许破的约定：
-// 1. 文本仍是唯一真值：候选点击/对话框回写都只是 `mergeModelList(文本, 新值, …)` →
-//    `onChange(新文本)`（候选点击走 `completeModelName`，它内部就是 append 语义的
-//    mergeModelList）；chips 点 × 也是一次「文本删掉该值」的回写，不维护第二份列表状态。
-// 2. 输入框**永不 unmount**：候选面板是输入框下方的一块 div，点候选用 `onMouseDown`
-//    的 preventDefault 保住焦点（不用 Popover/Combobox——它们的输入件会重建）。
-// 3. 批量模式（`batch`）退化为纯文本输入：批量语义是「只改填了的字段」，候选与上游
-//    入口都不出现。
+// 四条不许破的约定：
+// 1. `value` 仍是列表的唯一真值：候选点选 / 上游写入 / chip × / 回车 / 失焦都只回写文本，
+//    组件不维护第二份列表状态；chips 是文本的投影，`pending` 不进列表。
+// 2. **可提交性的门只有一处**（`pendingText()`）：空输入不提交、`searchOnly` 的搜索词不
+//    提交。Enter / 失焦 / chip × 全走它，不许各写一份判据，也不许读渲染期的 `value`
+//    （blur 与 click 的先后顺序不可依赖）。
+// 3. 输入框**永不 unmount**：候选面板是输入框下方的一块 div，点候选用 `onMouseDown` 的
+//    preventDefault 保住焦点（不用 Popover/Combobox——它们的输入件会重建）。chip 的 × 与
+//    折叠按钮同理要拦 mousedown：`<Badge>` 是不可聚焦的 `<span>`，不拦就会先 blur 冲掉
+//    `searchOnly`，「点 × 纠错后继续勾选」这个分支就永远走不到。
+// 4. 批量模式（`batch`）退化为纯文本输入：批量语义是「统一覆盖」整串逗号文本、不是逐个
+//    tag 编辑——该分支的 `<Input value={value}>` 是**有意**的整串绑定。
 import { useState } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { CloudDownload, Loader2, X } from 'lucide-react'
 import { api } from '@/App'
-import { completeModelName, mergeModelList, parseModelList, pendingModelTerm } from '@/lib/model-list'
+import {
+  commitModelInput,
+  mergeModelList,
+  MODEL_CHIPS_LIMIT,
+  parseModelList,
+  removeModel,
+  visibleChips,
+} from '@/lib/model-list'
 import { canFetchUpstreamModels } from '@/lib/template-extensions'
 import { useDebounced } from '@/lib/use-debounced'
 import { Badge } from '@/components/ui/badge'
@@ -44,7 +55,7 @@ export function ModelListInput({
   ariaLabel,
 }: {
   id?: string
-  /** 逗号分隔文本（受控；唯一真值）。 */
+  /** 逗号分隔文本（受控；列表的唯一真值）。 */
   value: string
   onChange: (next: string) => void
   credentialType: string
@@ -54,7 +65,7 @@ export function ModelListInput({
   batch?: boolean
   placeholder?: string
   disabled?: boolean
-  /** 单值字段（`model_mapping.mapped_model`）：候选回写只取第一个，并给行内提示。 */
+  /** 单值字段（`model_mapping.mapped_model`）：最多 1 个 chip，候选回写只取第一个，并给行内提示。 */
   single?: boolean
   /** 上游对话框可写入的目标集合（`models` 与各 `format_models[]` 行）；缺省 = 无上游来源。 */
   targets?: ModelFieldTarget[]
@@ -71,12 +82,17 @@ export function ModelListInput({
   const [upstreamOpen, setUpstreamOpen] = useState(false)
   // 对话框的目标选择：默认本字段（点哪一行的入口就填哪一行），可改成别的模型字段。
   const [dialogTarget, setDialogTarget] = useState('')
+  // 输入框里「下一个新模型」：已提交的条目**不**留在这里（用户裁决 6）。
+  const [pending, setPending] = useState('')
+  // 输入框文本只是**搜索词**：候选点选后不清空输入框（便于连续勾选），但这段文本不是
+  // 手打的模型名 ⇒ 不得被回车/失焦提交；用户再次编辑输入框即恢复为待提交文本。
+  const [searchOnly, setSearchOnly] = useState(false)
+  // 折叠开关：超过 `MODEL_CHIPS_LIMIT` 个 chip 时默认收起；折叠不读也不清 `pending`。
+  const [expanded, setExpanded] = useState(false)
 
-  // 候选词 = 正在输入的那一段（最后一个逗号之后的 trim）：整串文本去搜索只会搜到
-  // 「全都不匹配」。切分判据在 `lib/model-list.ts` 的 `pendingModelTerm`——本组件不
-  // 自己再切一遍逗号文本，否则「搜什么」与「点击替换哪一段」会各算一套。
-  const term = pendingModelTerm(value)
-  const debouncedTerm = useDebounced(term, 300)
+  // 候选搜索词 = 输入框文本（`pending`）的 trim：整串 `value` 去搜索只会搜到「全都不匹配」。
+  // 这里的 `pending` 与提交路径共用同一个状态（门在 `pendingText()`，不在查询条件里）。
+  const debouncedTerm = useDebounced(pending.trim(), 300)
   const searchTerm = debouncedTerm.trim()
   // 空词不发请求（服务端的匹配度排序要求词非空），批量/禁用态也不查。
   const canSearch = !batch && !disabled && pickerOpen && searchTerm !== ''
@@ -94,22 +110,29 @@ export function ModelListInput({
   const showUpstream = !batch && !disabled && canFetchUpstreamModels(credentialType) && upstreamTargets.length > 0
   const ownTargetId = fieldId ?? upstreamTargets[0]?.id ?? ''
   const chips = parseModelList(value)
+  const { visible, hidden } = visibleChips(parseModelList(value), expanded)
 
-  const applyNext = (next: string) => {
-    // 单值字段：并入结果只保留第一个（用户手打的多值不在这条路径上被改写）。
-    onChange(single ? (parseModelList(next)[0] ?? '') : next)
-  }
-  const pick = (model: string) => {
-    // 候选项替换的是**正在输入的那一段**（最后一个逗号之后），不是整串追加：
-    // 否则 `gpt-4o, gp` 点 `gpt-4o-mini` 会把半截词 `gp` 也留成模型名。
-    // 文本切分与 append 合并在 `lib/model-list.ts`（本组件不 split 逗号文本）。
-    applyNext(completeModelName(value, model))
-    setPickerOpen(false) // 收起候选，但输入框不 unmount（焦点留在原地）
-  }
+  // —— 提交路径：门只有一处 ——
+  //
+  // pendingText：把输入框里的**待提交**文本并进列表后的文本（门：空输入 / searchOnly）。
+  // 唯一的门实现——其它 handler 一律用它，不得再写第二份判据，也不得读渲染期的 value
+  // （blur 与 click 的先后顺序不可依赖）。searchOnly 的搜索词在这里被丢弃。
+  const pendingText = (): string =>
+    pending.trim() !== '' && !searchOnly ? commitModelInput(value, pending, single) : value
+  // flushPending：取门后的文本并 reset 输入框（Enter / 失焦 / 清空 / 上游写入用）。
+  const flushPending = (): string => { const next = pendingText(); setPending(''); setSearchOnly(false); return next }
+  // removeChip：点 chip 的 × —— 先并进「打了名字没回车」的那条；`!searchOnly` 时清框
+  // （文本已进列表，框里不该再留），`searchOnly` 时保留搜索词（纠错后还要继续勾）。
   const removeChip = (model: string) => {
-    if (disabled) return
-    // 删除也是「文本 → 规范化 → 文本」，不另建一份列表状态。
-    applyNext(mergeModelList('', parseModelList(value).filter(m => m !== model), 'replace'))
+    const next = pendingText()
+    if (!searchOnly) setPending('')
+    onChange(removeModel(next, model))
+  }
+  // pickCandidate：候选点选**不清空**输入框；非 single 时把这段文本重分类为搜索词
+  // （裁决 8），single 时单值字段没有连续勾选收益，直接清框。
+  const pickCandidate = (model: string) => {
+    onChange(commitModelInput(value, model, single))
+    if (single) { setPending(''); setSearchOnly(false) } else { setSearchOnly(true) }
   }
 
   if (batch) {
@@ -131,17 +154,48 @@ export function ModelListInput({
       <div className="flex items-center gap-1.5">
         <Input
           id={id}
-          value={value}
+          value={pending}
           placeholder={placeholder}
           disabled={disabled}
           autoComplete="off"
           aria-label={ariaLabel}
           onChange={e => {
-            onChange(e.target.value)
+            setPending(e.target.value)
+            setSearchOnly(false)
             setPickerOpen(true)
           }}
           onFocus={() => setPickerOpen(true)}
-          onBlur={() => setPickerOpen(false)}
+          onKeyDown={e => {
+            if (e.nativeEvent.isComposing === true) return
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              const next = flushPending()
+              if (next !== value) onChange(next)
+              setPickerOpen(false)
+              return
+            }
+            if (e.key === 'Backspace' && pending === '' && e.nativeEvent.isComposing === false) {
+              const list = parseModelList(value)
+              const last = list[list.length - 1]
+              if (last !== undefined) onChange(removeModel(value, last))
+            }
+          }}
+          onPaste={e => {
+            const text = e.clipboardData.getData('text')
+            // 不含逗号 = 单个模型名，走浏览器默认（进输入框，等回车/失焦）。
+            if (!text.includes(',')) return
+            const pasted = parseModelList(text)
+            if (pasted.length === 0) return
+            e.preventDefault()
+            onChange(single ? pasted[0] : mergeModelList(value, pasted, 'append'))
+            setPending('')
+            setSearchOnly(false)
+          }}
+          onBlur={() => {
+            const next = flushPending()
+            if (next !== value) onChange(next)
+            setPickerOpen(false)
+          }}
         />
         {showUpstream && (
           <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setUpstreamOpen(true)}>
@@ -151,21 +205,69 @@ export function ModelListInput({
         )}
       </div>
 
-      {/* chips = 文本的只读投影；点 × 从文本移除该值。 */}
+      {/* 列表 = 文本的投影；点 × 从文本移除该值。超过阈值折叠成「+N」，右侧一键清空。 */}
       {chips.length > 0 && (
-        <div className="flex flex-wrap gap-1">
-          {chips.map(m => (
+        <div className="flex flex-wrap items-center gap-1">
+          {visible.map(m => (
             <Badge
               key={m}
               variant="outline"
               className={disabled ? 'font-mono' : 'cursor-pointer font-mono'}
               title={disabled ? undefined : t('templates.modelPicker.removeChip', { model: m })}
+              onMouseDown={e => e.preventDefault()}
               onClick={() => removeChip(m)}
             >
               {m}
               {!disabled && <X className="size-3" />}
             </Badge>
           ))}
+          {!single && hidden > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={disabled}
+              aria-expanded={expanded}
+              title={t('templates.modelPicker.showMore', { count: hidden })}
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => setExpanded(true)}
+            >
+              {t('templates.modelPicker.showMore', { count: hidden })}
+            </Button>
+          )}
+          {!single && expanded && chips.length > MODEL_CHIPS_LIMIT && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={disabled}
+              aria-expanded={expanded}
+              title={t('templates.modelPicker.showLess')}
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => setExpanded(false)}
+            >
+              {t('templates.modelPicker.showLess')}
+            </Button>
+          )}
+          {!single && parseModelList(value).length > 0 && (
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              className="ml-auto"
+              disabled={disabled}
+              aria-label={t('templates.modelPicker.clearAll')}
+              title={t('templates.modelPicker.clearAll')}
+              onClick={() => {
+                onChange('')
+                setPending('')
+                setSearchOnly(false)
+                setExpanded(false)
+              }}
+            >
+              <X />
+            </Button>
+          )}
         </div>
       )}
 
@@ -182,7 +284,7 @@ export function ModelListInput({
                   type="button"
                   // 保住输入框焦点：点候选是「接着输入」，不是离开输入框。
                   onMouseDown={e => e.preventDefault()}
-                  onClick={() => pick(c.model)}
+                  onClick={() => pickCandidate(c.model)}
                   className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-sm hover:bg-accent hover:text-accent-foreground"
                 >
                   <span className="min-w-0 flex-1 truncate font-mono">{c.model}</span>
@@ -219,8 +321,10 @@ export function ModelListInput({
           targetId={dialogTarget !== '' ? dialogTarget : ownTargetId}
           onTargetChange={setDialogTarget}
           onApply={(targetId, nextText) => {
-            // 写自己走 onChange（受控文本），写别的字段交给页面（同一份表单状态）。
-            if (targetId === ownTargetId) applyNext(nextText)
+            // 写自己**直接落盘**：nextText 已由对话框用同一个 target.value 合并完成
+            // （'replace' 只含新选集、'append' 已含旧条目），再过 commitModelInput 会把
+            // 「替换」变成「追加」、把「替换成空选集」变成 no-op。写别的字段交给页面。
+            if (targetId === ownTargetId) onChange(nextText)
             else onWriteTarget?.(targetId, nextText)
           }}
         />

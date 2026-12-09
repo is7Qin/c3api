@@ -2,15 +2,19 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-// 模板模型字段**候选/回填路径的唯一**文本判据层：逗号文本是唯一真值（modelsText /
-// format_models[].modelsText / model_mapping[].mapped_model），候选点击与上游勾选只做
-// 「并入 → 规范化 → 回写文本」，chips 只是文本的只读投影。这里只放纯文本函数，不认识
+// 模板模型字段**候选/回填/提交路径的唯一**文本判据层：逗号文本是唯一真值（modelsText /
+// format_models[].modelsText / model_mapping[].mapped_model），候选点击、上游勾选、输入框
+// 回车/失焦、chip × 都只做「并入/删除 → 规范化 → 回写文本」。这里只放纯文本函数，不认识
 // 凭据类型、不发请求、不碰 DOM——静态通道谓词住在 `template-extensions.ts`（单向依赖：
 // 那边不 import 本文件）。
 //
-// 「候选/回填」这个限定不能省：`pages/templates.tsx` 的 `splitList`（提交前的模型空间
-// 判据）仍是**不去重**的字段拆分（重复项由服务端按集合语义容忍），那是**写面**的另一
-// 件事，不属于这里；本文件的去重/规范化只服务「把候选并入用户文本」这条路径。
+// 「可提交性」的门（空输入 / 搜索词）不在这里：它是**组件交互态**（`searchOnly`），
+// 唯一实现是 `model-list-input.tsx` 的 `pendingText()`。本文件只回答「这批名字并进文本后
+// 是什么」。
+//
+// 「把候选并入/删出用户文本」这个限定不能省：`pages/templates.tsx` 的 `splitList`
+// （提交前的模型空间判据）仍是**不去重**的字段拆分（重复项由服务端按集合语义容忍），
+// 那是**写面**的另一件事，不属于这里；本文件的去重/规范化只服务模型字段的输入路径。
 //
 // 为什么必须抽成纯函数：本仓没有组件测试设施（不引入 jsdom/RTL），而解析判据错了会
 // **静默改写**运营已经填好的模型名（多余空格、重复项、尾部逗号），页面级测试抓不到。
@@ -60,40 +64,47 @@ export function mergeModelList(text: string, incoming: readonly string[], mode: 
 }
 
 /**
- * 逗号文本切成「已提交前缀 + 未提交片段」：**「未提交片段 = 最后一个逗号之后」这条
- * 规则只在这里**，`pendingModelTerm`（候选搜索词）与 `completeModelName`（点击替换
- * 哪一段）都从它取——两处各写一次 `lastIndexOf` 会让「搜什么」与「换掉哪一段」
- * 分叉（搜的是词 A、替换的是段 B），而且这类分叉在页面上只表现为「点了没反应」。
+ * 输入框里的「待提交文本」并进列表文本 —— **唯一**的提交判据（回车 / 失焦 / chip × 共用）。
  *
- * `committed` 含末尾逗号（`'a, b'` → `'a,'`），拼接时既有的 `mergeModelList` 形状
- * 才不变；无逗号时前缀为空串（整串都是未提交片段）。
+ * - `single`（`model_mapping.mapped_model`）：只留第一个模型名（该字段是单值，`'a, b'`
+ *   上 wire 会存成一个不存在的模型名）；没有任何模型名时落成空串。
+ * - 其它：append 语义（既有条目在前、新条目按输入顺序接在后面、`', '` 规范化、精确去重）。
+ * - 空输入（`''`、`'  '`、`', ,'`）：**逐字节返回原串**（不 trim、不规范化）——用户意图是
+ *   放弃，且「没有可提交的新模型」不该改写已有列表。
  */
-function splitPending(text: string): { committed: string; term: string } {
-  const cut = text.lastIndexOf(',') + 1
-  return { committed: text.slice(0, cut), term: text.slice(cut).trim() }
+export function commitModelInput(value: string, input: string, single: boolean): string {
+  const incoming = parseModelList(input)
+  if (incoming.length === 0) return value
+  return single ? (incoming[0] ?? '') : mergeModelList(value, incoming, 'append')
 }
 
 /**
- * 未提交片段（最后一段的 trim 结果）：候选搜索的搜索词。
- *
- * 空串 = 没有正在输入的词（空文本、尾部逗号、纯空白），调用方据此不搜不发请求。
+ * 从文本里删掉一个条目（chip 的 ×）：`'replace'` 语义 + 规范化（剩余条目仍 `', '`
+ * 连接）。条目不存在时**逐字节返回原串**——手抖点错不该顺手把文本重排一遍。
  */
-export function pendingModelTerm(text: string): string {
-  return splitPending(text).term
+export function removeModel(text: string, model: string): string {
+  const models = parseModelList(text)
+  const rest = models.filter(m => m !== model)
+  if (rest.length === models.length) return text
+  return rest.join(', ')
 }
 
+/** 折叠阈值：列表最多同时显示这么多个 chip，其余的收进「+N」。 */
+export const MODEL_CHIPS_LIMIT = 8
+
 /**
- * 候选项被点中时的文本回写：把**正在输入的那一段**（最后一个逗号之后）替换为选中的
- * 模型名，逗号前已提交的条目原样保留。
+ * chips 的可见窗口：`expanded` 或没超过阈值时全给且 `hidden === 0`（`visible` 是入参
+ * **本身**，同一引用、不拷贝）；否则给前 `limit` 个并报告剩余数量。
  *
- * 为什么必须替换而不是整串 append：候选下拉搜索的是「最后一段」的词（见
- * `ModelListInput` 的 `pendingModelTerm`），用户输入 `gpt-4o, gp` 时点 `gpt-4o-mini`，
- * 整串 append 会得到 `gpt-4o, gp, gpt-4o-mini`——把**没打完的半截词**当成模型名
- * 留在字段里。已提交段与选中值仍走 `mergeModelList` 的 append 语义（保持既有条目、
- * `', '` 规范化、精确去重）：改成 `'replace'` 会清空用户已经填好的模型名。
+ * `limit` 缺省 = `MODEL_CHIPS_LIMIT`；显式传值只服务测试（组件不传第三实参）。
  */
-export function completeModelName(text: string, picked: string): string {
-  return mergeModelList(splitPending(text).committed, [picked], 'append')
+export function visibleChips(
+  models: readonly string[],
+  expanded: boolean,
+  limit: number = MODEL_CHIPS_LIMIT,
+): { visible: readonly string[]; hidden: number } {
+  if (expanded || models.length <= limit) return { visible: models, hidden: 0 }
+  return { visible: models.slice(0, limit), hidden: models.length - limit }
 }
 
 /**

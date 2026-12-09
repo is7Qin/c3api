@@ -418,6 +418,9 @@ export default {
     "modelPicker": {
       "upstreamButton": "从上游选择",
       "removeChip": "移除 {{model}}",
+      "showMore": "+{{count}} 个",
+      "showLess": "收起",
+      "clearAll": "清空",
       "singleHint": "单值字段：选择只填第一个模型名",
       "searching": "搜索中…",
       "searchFailed": "候选加载失败",

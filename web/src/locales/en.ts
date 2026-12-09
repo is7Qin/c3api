@@ -418,6 +418,9 @@ export default {
     "modelPicker": {
       "upstreamButton": "Pick from upstream",
       "removeChip": "Remove {{model}}",
+      "showMore": "+{{count}} more",
+      "showLess": "Show less",
+      "clearAll": "Clear all",
       "singleHint": "Single value: a pick only fills the first name",
       "searching": "Searching…",
       "searchFailed": "Candidates failed to load",
