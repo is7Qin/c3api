@@ -60,19 +60,40 @@ export function mergeModelList(text: string, incoming: readonly string[], mode: 
 }
 
 /**
+ * 逗号文本切成「已提交前缀 + 未提交片段」：**「未提交片段 = 最后一个逗号之后」这条
+ * 规则只在这里**，`pendingModelTerm`（候选搜索词）与 `completeModelName`（点击替换
+ * 哪一段）都从它取——两处各写一次 `lastIndexOf` 会让「搜什么」与「换掉哪一段」
+ * 分叉（搜的是词 A、替换的是段 B），而且这类分叉在页面上只表现为「点了没反应」。
+ *
+ * `committed` 含末尾逗号（`'a, b'` → `'a,'`），拼接时既有的 `mergeModelList` 形状
+ * 才不变；无逗号时前缀为空串（整串都是未提交片段）。
+ */
+function splitPending(text: string): { committed: string; term: string } {
+  const cut = text.lastIndexOf(',') + 1
+  return { committed: text.slice(0, cut), term: text.slice(cut).trim() }
+}
+
+/**
+ * 未提交片段（最后一段的 trim 结果）：候选搜索的搜索词。
+ *
+ * 空串 = 没有正在输入的词（空文本、尾部逗号、纯空白），调用方据此不搜不发请求。
+ */
+export function pendingModelTerm(text: string): string {
+  return splitPending(text).term
+}
+
+/**
  * 候选项被点中时的文本回写：把**正在输入的那一段**（最后一个逗号之后）替换为选中的
  * 模型名，逗号前已提交的条目原样保留。
  *
  * 为什么必须替换而不是整串 append：候选下拉搜索的是「最后一段」的词（见
- * `ModelListInput` 的 `term`），用户输入 `gpt-4o, gp` 时点 `gpt-4o-mini`，整串 append
- * 会得到 `gpt-4o, gp, gpt-4o-mini`——把**没打完的半截词**当成模型名留在字段里。
- * 已提交段与选中值仍走 `mergeModelList` 的 append 语义（保持既有条目、`', '` 规范化、
- * 精确去重）：改成 `'replace'` 会清空用户已经填好的模型名。
+ * `ModelListInput` 的 `pendingModelTerm`），用户输入 `gpt-4o, gp` 时点 `gpt-4o-mini`，
+ * 整串 append 会得到 `gpt-4o, gp, gpt-4o-mini`——把**没打完的半截词**当成模型名
+ * 留在字段里。已提交段与选中值仍走 `mergeModelList` 的 append 语义（保持既有条目、
+ * `', '` 规范化、精确去重）：改成 `'replace'` 会清空用户已经填好的模型名。
  */
 export function completeModelName(text: string, picked: string): string {
-  const cut = text.lastIndexOf(',')
-  const committed = cut >= 0 ? text.slice(0, cut + 1) : ''
-  return mergeModelList(committed, [picked], 'append')
+  return mergeModelList(splitPending(text).committed, [picked], 'append')
 }
 
 /**

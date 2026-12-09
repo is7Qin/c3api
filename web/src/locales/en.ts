@@ -444,6 +444,7 @@ export default {
       "selected": "{{count}} selected",
       "filterEmpty": "No model matches the filter",
       "targetLabel": "Write into",
+      "formatSubsetHint": "These names must also appear in \"models\" or \"model_mapping\", otherwise saving is rejected.",
       "modeLabel": "Apply mode",
       "mode": {
         "append": "Append",

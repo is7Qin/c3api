@@ -18,7 +18,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { CloudDownload, Loader2, X } from 'lucide-react'
 import { api } from '@/App'
-import { completeModelName, mergeModelList, parseModelList } from '@/lib/model-list'
+import { completeModelName, mergeModelList, parseModelList, pendingModelTerm } from '@/lib/model-list'
 import { canFetchUpstreamModels } from '@/lib/template-extensions'
 import { useDebounced } from '@/lib/use-debounced'
 import { Badge } from '@/components/ui/badge'
@@ -72,8 +72,10 @@ export function ModelListInput({
   // 对话框的目标选择：默认本字段（点哪一行的入口就填哪一行），可改成别的模型字段。
   const [dialogTarget, setDialogTarget] = useState('')
 
-  // 候选词 = 正在输入的那一段（最后一个逗号之后）：整串文本去搜索只会搜到「全都不匹配」。
-  const term = value.slice(value.lastIndexOf(',') + 1).trim()
+  // 候选词 = 正在输入的那一段（最后一个逗号之后的 trim）：整串文本去搜索只会搜到
+  // 「全都不匹配」。切分判据在 `lib/model-list.ts` 的 `pendingModelTerm`——本组件不
+  // 自己再切一遍逗号文本，否则「搜什么」与「点击替换哪一段」会各算一套。
+  const term = pendingModelTerm(value)
   const debouncedTerm = useDebounced(term, 300)
   const searchTerm = debouncedTerm.trim()
   // 空词不发请求（服务端的匹配度排序要求词非空），批量/禁用态也不查。

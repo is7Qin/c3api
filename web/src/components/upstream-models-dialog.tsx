@@ -266,6 +266,12 @@ export function UpstreamModelsDialog({
                     ))}
                   </SelectContent>
                 </Select>
+                {/* `format_models[f]` 的后端不变量：每个名字必须同时出现在 models 或
+                    model_mapping 的键里。这里只提示（静态文案），不做校验——填进去之后
+                    由页面按用户自己的输入保存，前端不给第二份判据。 */}
+                {target?.id.startsWith('format:') && (
+                  <p className="text-xs text-muted-foreground">{t('templates.modelPicker.formatSubsetHint')}</p>
+                )}
               </div>
               <div className="space-y-1.5">
                 <Label>{t('templates.modelPicker.modeLabel')}</Label>
