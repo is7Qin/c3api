@@ -25,6 +25,26 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
 - **残余失败可观测性（P5 fix1，spec §7.4/§8）**：JSON body 但 sjson 残余失败（保存期已拦，只可能是手工改库的脏值）⇒ 原 body 裸透传、探测不中止、不分类为 probe 失败，并调用构造期注入的 `Options.PatchWarn(templateID, format)` **恰好一次**（nil = 静默）。该回调由组合根（`cmd/server/wiring_billing.go`）注入 `proxy.PatchWarnFunc(log)`——HTTP/WS 面同一份固定文案 + 同一张 `template_id+format` 1min 限频表的**单一实现**（见 `internal/proxy/request_patch.go` 的 `emitBodyPatchWarn`/`bodyPatchWarnGate`）。**probe 包自身仍不写日志、不 import logx、不新增架构边**，只把「残余失败发生了」这一事实交给注入的 func；成功/结构性跳过/无配置路径都不触回调。
 - 不落库、不计费、不改账号状态、不进调度/规则/失败统计。
 
+`Prober.ListModels(ctx, domain.UpstreamModelsRequest)` 是本包**唯一**的管理面只读
+出站面：用调用方拼好的完整 URL 与出口发一条 `GET {base_url}/v1/models`，返回
+`domain.UpstreamModels`（解析后的模型名 + 实际 endpoint + 截断位）。它与探测车道
+的边界：
+
+- **不写日志**（本包不 import logx）；日志面在 service（`upstream_models` 一条）。
+- **不组请求体、不走 `pkg/aiclient.Factory`、不消费 `request_patch`**：模型目录是
+  只读目录查询，没有请求格式；custom 模板若要求该 GET 带 patch 头，本包不会失败在
+  patch 上，而是由上游返回 4xx ⇒ 固定 502（显式失败，不静默失效，也不为此手写第二
+  份头装饰）。头只有 `Authorization: Bearer <key>` 与 `Accept: application/json`。
+- **守卫三件事全部来自 `guardedClient`**（origin 锁定 / 不跟随重定向 / 2 MiB 上限），
+  不复制任何一份；本函数自己判出口未装配（pool/client 为 nil）而不让调用方先 `For`。
+- 失败只有一种类型 `*domain.UpstreamModelsStatusError`：`Status` 只装上游状态码，
+  `Reason` 只装本地固定原因（体超限 / 非 JSON / 非模型目录），文本由 `domain` 常量
+  拼出；底层传输错误文本、上游响应体、URL 与 APIKey 都不进入错误文本（管理面 502
+  body 直接取 `err.Error()`）。ctx 取消原样透传，其余传输失败一律状态 0 的固定文案。
+- 并发准入与期限**不在本包**：service 用独立的 `modelsLimiter`（2 执行 + 8 等待，
+  与探测闸容量独立）在存储读取之前准入，并给一次 `context.WithTimeout`
+  （`domain.UpstreamModelsTimeout`）。
+
 ## 格式与输入（account-probe-content）
 
 - `format` 六值：`openai-chat` / `openai-responses` / `openai-responses-ws` /
@@ -79,7 +99,9 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    `[:lineEnd]`，不带同一次 read 的预读尾巴。单行 data 直接引用 body 切片，只有
    多行 data 才写复用缓冲，2 MiB 的 `data:0\n\n` 微事件洪泛分配为 O(body)。
    cap 构造私有；生产只经 `guardedHTTPClient` / `guardedHTTPClient200Only` /
-   `guardedCodexTransport`。`guardedCodexTransport` 包的是出口的 `eg.Codex.Transport`
+   `guardedCodexTransport`，以及 `ListModels` 走的 `guardedClient`。四个入口共用
+   同一份守卫实现（`guardedClient` 是唯一落点：origin 锁定 + no-redirect + cap
+   只有一处；三个探测适配器是它的薄包装）。`guardedCodexTransport` 包的是出口的 `eg.Codex.Transport`
    （关闭自动压缩的 Codex 底座，与生产 sdkbridge 同源）；`eg.Codex == nil` 只有测试
    字面量，回退 `eg.HTTP.Transport`。
 5. **期限/准入边界在 service**：本包只读 `ctx.Err()` 并映射状态 0 的固定文案；

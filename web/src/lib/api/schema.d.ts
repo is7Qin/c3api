@@ -56,6 +56,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/templates/upstream-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 预览上游模型目录（现填 base_url + key；不落库、不回显 key） */
+        post: operations["PostTemplatesUpstreamModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/templates/{id}": {
         parameters: {
             query?: never;
@@ -69,6 +86,25 @@ export interface paths {
         put: operations["PutTemplatesId"];
         post?: never;
         delete: operations["DeleteTemplatesId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/templates/{id}/upstream-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 用该模板下已保存的账号密钥拉取上游模型目录（读 `/v1/models`） */
+        post: operations["PostTemplatesIdUpstreamModels"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4397,6 +4433,21 @@ export interface components {
         BatchUpdateResponse: {
             updated: number;
         };
+        UpstreamModelsPreviewBody: {
+            /** @description 必填；可解析且有 scheme/host，路径不得以 /v1 结尾；拼成 {base_url}/v1/models 的长度上限 2048 字节 */
+            base_url: string;
+            /** @description 必填；只用于本次出站的 Authorization: Bearer，不落库、不写日志、不回显；上限 8192 字节 */
+            api_key: string;
+        };
+        UpstreamModelsResponse: {
+            /** @description 去重后升序的模型名（精确去重） */
+            models: string[];
+            /** @description 实际请求的完整上游 URL（{base_url}/v1/models） */
+            endpoint: string;
+            count: number;
+            /** @description 模型数超过 2000 时为 true（只保留前 2000 条） */
+            truncated: boolean;
+        };
         /** @enum {string} */
         RedemptionType: "balance" | "concurrency" | "temp_balance";
         /** @enum {string} */
@@ -6656,6 +6707,49 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    PostTemplatesUpstreamModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpstreamModelsPreviewBody"];
+            };
+        };
+        responses: {
+            /** @description 上游模型目录（截断时 truncated=true） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamModelsResponse"];
+                };
+            };
+            /** @description 输入非法（base_url 空/不可解析/以 /v1 结尾/超长；api_key 空/超长） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 并发闸满（upstream models fetch busy） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     GetTemplatesId: {
         parameters: {
             query?: never;
@@ -6724,6 +6818,56 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeletedResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostTemplatesIdUpstreamModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 上游模型目录（截断时 truncated=true） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamModelsResponse"];
+                };
+            };
+            /** @description 凭据类型不走静态密钥 / 生效 base_url 为空 / 没有已保存密钥的账号 / 账号出口绑定不可用 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 模板不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 并发闸满（upstream models fetch busy） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             default: components["responses"]["Error"];

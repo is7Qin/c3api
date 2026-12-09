@@ -203,6 +203,33 @@
 
 > 模板变更（含 base_url / supported_formats / format_models / model_mapping / upstream_paths / request_patch）通过 invalidate 回调即时生效于调度器快照（无需重启）。非流请求由网关自己直发上游、不再经厂商 SDK 客户端；流式与 WS 仍走客户端工厂，同样随 invalidate 重建。
 
+### 上游模型目录（模板模型字段的候选来源）
+
+控制台编辑模板的 `model` / `format_models` 时需要候选模型名。这里提供两条**只读**拉取路径，都请求上游的 `{base_url}/v1/models`（OpenAI 形状）并返回去重升序的模型名：
+
+| 方法/路径 | 说明 | 响应 |
+|---|---|---|
+| `POST /api/admin/templates/{id}/upstream-models` | 用该模板下**已保存的账号密钥**拉取（无需在控制台输入 key） | `200`：`{models, endpoint, count, truncated}`；`400` 凭据类型不走静态密钥 / 生效 base_url 为空 / 没有已保存密钥的账号 / 账号出口绑定不可用；`404` 模板不存在；`429` 并发闸满 |
+| `POST /api/admin/templates/upstream-models` | 预览：用现填的 `{base_url, api_key}` 拉取（不落库，key 只在本次请求内存在） | `200`：同上；`400` 输入非法；`429` 并发闸满 |
+
+判定与边界：
+
+- **地址**：`{base_url}` 取「模板 → 账号覆盖」的生效值（与数据面同一优先级实现），剥尾斜杠后拼 `/v1/models`；路径不得以 `/v1` 结尾（防 `/v1/v1/...`），完整 URL 上限 2048 字节。
+- **账号选择**（已存路径）：只在该模板下**启用**账号里找，按 id 升序取**第一个有密钥**的；找不到即 `400`。选中账号若绑定了出口，则必须可用（绑定行缺失/禁用 ⇒ `400`，不回落直连）。
+- **凭据类型**：只有走静态密钥的类型（`api_key` / `responses-special` / `custom`）可用；`codex-pat` / `codex-oauth` / BPS 没有「可透传的 Bearer key」，返回 `400`。
+- **出站**：与单账号探测**同一份**守卫——origin 锁定、不跟随重定向、响应体上限 2 MiB；失败统一 `502`，文案只有固定前缀 + 上游状态码/本地原因（`response body too large` / `response is not valid JSON` / `response is not a model list`），**不含**上游响应体、URL 或密钥。并发闸 2 执行 + 8 等待，与探测闸**容量独立**（管理面拉目录不挤占人工探测），满则 `429`。
+- **路径固定**：目录端点恒为 `{base_url}/v1/models`，**不受** custom 模板的 `upstream_paths` 影响（那张表是逐格式的**推理**出站路径，模型目录没有请求格式）；也不下发模板 `request_patch`（同上，patch 是按格式选择的推理出站声明）——custom 模板若确实要求该 GET 带 patch 头，上游会返回 4xx，本端点以 `502` 显式失败而不是静默降级。
+- **边界**：不落库、不改账号状态、不计费、不进规则/调度；上游返回的模型名上限 2000 条（超出置 `truncated=true`）。
+
+示例（预览；key 只用于本次出站，不落库也不回显）：
+
+```bash
+curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
+  -H 'Authorization: Bearer <admin key>' -H 'Content-Type: application/json' \
+  -d '{"base_url":"https://api.openai.com","api_key":"sk-xxx"}'
+# => {"models":["gpt-4o","gpt-4o-mini"],"endpoint":"https://api.openai.com/v1/models","count":2,"truncated":false}
+```
+
 ### 出站请求修饰器 request_patch（custom 专用）
 
 `template_exts.request_patch` 是 `custom` 模板的**出站请求修饰器**：在网关把请求构造完成、真正出网之前的最后一步，按模板配置覆盖/新增/删除 HTTP 头，并对 JSON 请求体执行 path 级 `set` / `delete`。HTTP 六个出站面（含协议转换车道、images、search）、Responses WS（握手头 + `response.create` 帧体）与单账号探测（probe）共用同一领域对象、同一执行器与同一套语义；与 `upstream_paths` 一样，只在 `credential_type=custom` 时生效；codex / BPS 的 SDK 车道不消费（无 custom 配置）。三条出站面（HTTP / WS / probe）对同一份配置产生**同一 wire 语义**；探测结论（分类/预览/回显）仍由上游响应决定，patch 只改出站头/体，残余失败也不改变探测结论。

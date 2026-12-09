@@ -7,6 +7,7 @@ package service
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -389,18 +390,125 @@ func (f *fakeStore) GetAccountWithTemplate(ctx context.Context, id int64) (*doma
 	return c, nil
 }
 
+// ListAccounts 账号列表读取**镜像真实仓储**（AccountRepo.ListAccounts）：
+// 软删过滤 + Name/TemplateID/Enabled 三个谓词 + 白名单排序 + Limit/Offset 窗口 +
+// WithTemplate + expandProxies。
+//
+// 为什么替身必须收紧：宽松替身（不排序、不分页、不展开 Proxy）会让「列表过滤写错」
+// 「按 id 升序首中」这类判据在新用例上恒真——被测代码错了替身也不会红。Limit 默认
+// 20 与真实仓储一致（<=0 → 20）；排序白名单外的字段返回 ErrInvalidSort。
 func (f *fakeStore) ListAccounts(ctx context.Context, q repository.ListQuery) ([]*domain.Account, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]*domain.Account, 0, len(f.accs))
+	sortField := q.Sort
+	if sortField == "" {
+		sortField = "id"
+	}
+	less := accountListLess(sortField)
+	if less == nil {
+		return nil, 0, repository.ErrInvalidSort
+	}
+	var asc bool
+	switch strings.ToLower(q.Order) {
+	case "", "desc":
+	case "asc":
+		asc = true
+	default:
+		return nil, 0, errors.New("invalid order")
+	}
+	matched := make([]*domain.Account, 0, len(f.accs))
 	for _, a := range f.accs {
+		// 软删：列表默认过滤已删（count 同谓词——真实仓储 pred 复用）。
+		if a.DeletedAt != nil {
+			continue
+		}
+		if q.Name != "" && !strings.Contains(strings.ToLower(a.Name), strings.ToLower(q.Name)) {
+			continue
+		}
+		if q.TemplateID > 0 && a.TemplateID != q.TemplateID {
+			continue
+		}
 		// enabled 三态过滤（镜像真实 repo 谓词：nil = 不过滤）。
 		if q.Enabled != nil && a.Enabled != *q.Enabled {
 			continue
 		}
-		out = append(out, accountClone(a))
+		matched = append(matched, a)
 	}
-	return out, int64(len(out)), nil
+	slices.SortStableFunc(matched, func(a, b *domain.Account) int {
+		if asc {
+			return less(a, b)
+		}
+		return less(b, a)
+	})
+	total := int64(len(matched))
+	if q.Limit <= 0 {
+		q.Limit = 20
+	}
+	if q.Offset < 0 {
+		q.Offset = 0
+	}
+	if q.Offset >= len(matched) {
+		return []*domain.Account{}, total, nil
+	}
+	end := min(q.Offset+q.Limit, len(matched))
+	out := make([]*domain.Account, 0, end-q.Offset)
+	for _, a := range matched[q.Offset:end] {
+		out = append(out, f.accountListRowLocked(ctx, a))
+	}
+	return out, total, nil
+}
+
+// accountListLess 是账号排序白名单（镜像 repository 的 accountSortFields）：
+// 表外字段返回 nil（调用方 → ErrInvalidSort）。
+func accountListLess(field string) func(a, b *domain.Account) int {
+	switch field {
+	case "id":
+		return func(a, b *domain.Account) int { return cmp.Compare(a.ID, b.ID) }
+	case "name":
+		return func(a, b *domain.Account) int { return strings.Compare(a.Name, b.Name) }
+	case "template_id":
+		return func(a, b *domain.Account) int { return cmp.Compare(a.TemplateID, b.TemplateID) }
+	case "max_concurrency":
+		return func(a, b *domain.Account) int { return cmp.Compare(a.MaxConcurrency, b.MaxConcurrency) }
+	case "last_used_at":
+		return func(a, b *domain.Account) int { return accountTimeLess(a.LastUsedAt, b.LastUsedAt) }
+	case "created_at":
+		return func(a, b *domain.Account) int { return a.CreatedAt.Compare(b.CreatedAt) }
+	case "updated_at":
+		return func(a, b *domain.Account) int { return a.UpdatedAt.Compare(b.UpdatedAt) }
+	}
+	return nil
+}
+
+// accountTimeLess 比较可空时间列（NULL 视为零值，与 ORDER BY 的 NULLS 次序在
+// 本替身里不需要精确复刻——被测判据只用 id 升序）。
+func accountTimeLess(a, b *time.Time) int {
+	var av, bv time.Time
+	if a != nil {
+		av = *a
+	}
+	if b != nil {
+		bv = *b
+	}
+	return av.Compare(bv)
+}
+
+// accountListRowLocked 是列表行的投影：值语义克隆 + WithTemplate + expandProxies。
+// Proxy 按 ctx scope 展开（行缺失/已软删/不可见 ⇒ 保持 nil，上层据此判「绑定不可用」）。
+func (f *fakeStore) accountListRowLocked(ctx context.Context, a *domain.Account) *domain.Account {
+	c := accountClone(a)
+	if tpl, ok := f.tpls[a.TemplateID]; ok {
+		tc := *tpl
+		c.Template = &tc
+	}
+	if c.ProxyID != nil {
+		if row, ok := f.proxies[*c.ProxyID]; ok && row.deletedAt == nil &&
+			fakeProxyVisible(domain.AccountScopeFrom(ctx), row.p) {
+			p := row.p
+			c.Proxy = &p
+		}
+	}
+	return c
 }
 
 func (f *fakeStore) FailAccountCAS(ctx context.Context, id int64, expectedRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error {

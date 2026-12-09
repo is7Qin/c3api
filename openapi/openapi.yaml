@@ -109,6 +109,36 @@ paths:
               schema: { $ref: '#/components/schemas/BatchUpdateResponse' }
         default:
           $ref: '#/components/responses/Error'
+  # 必须在 /templates/{id} 之前：静态段与 {id} 都是两段路径，写反了 `upstream-models`
+  # 会被 {id} 捕获（先例：/templates/batch-delete）。
+  /templates/upstream-models:
+    post:
+      operationId: PostTemplatesUpstreamModels
+      tags: [templates]
+      summary: 预览上游模型目录（现填 base_url + key；不落库、不回显 key）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpstreamModelsPreviewBody' }
+      responses:
+        '200':
+          description: 上游模型目录（截断时 truncated=true）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UpstreamModelsResponse' }
+        '400':
+          description: 输入非法（base_url 空/不可解析/以 /v1 结尾/超长；api_key 空/超长）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: 并发闸满（upstream models fetch busy）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        default:
+          $ref: '#/components/responses/Error'
   /templates/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
@@ -148,6 +178,36 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/DeletedResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  /templates/{id}/upstream-models:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostTemplatesIdUpstreamModels
+      tags: [templates]
+      summary: 用该模板下已保存的账号密钥拉取上游模型目录（读 `/v1/models`）
+      responses:
+        '200':
+          description: 上游模型目录（截断时 truncated=true）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UpstreamModelsResponse' }
+        '400':
+          description: 凭据类型不走静态密钥 / 生效 base_url 为空 / 没有已保存密钥的账号 / 账号出口绑定不可用
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: 模板不存在
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: 并发闸满（upstream models fetch busy）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         default:
           $ref: '#/components/responses/Error'
   /templates/{id}/ext:
@@ -5539,6 +5599,31 @@ components:
       required: [updated]
       properties:
         updated: { type: integer }
+    UpstreamModelsPreviewBody:
+      type: object
+      required: [base_url, api_key]
+      properties:
+        base_url:
+          type: string
+          description: "必填；可解析且有 scheme/host，路径不得以 /v1 结尾；拼成 {base_url}/v1/models 的长度上限 2048 字节"
+        api_key:
+          type: string
+          description: "必填；只用于本次出站的 Authorization: Bearer，不落库、不写日志、不回显；上限 8192 字节"
+    UpstreamModelsResponse:
+      type: object
+      required: [models, endpoint, count, truncated]
+      properties:
+        models:
+          type: array
+          items: { type: string }
+          description: "去重后升序的模型名（精确去重）"
+        endpoint:
+          type: string
+          description: "实际请求的完整上游 URL（{base_url}/v1/models）"
+        count: { type: integer }
+        truncated:
+          type: boolean
+          description: "模型数超过 2000 时为 true（只保留前 2000 条）"
     # --- 兑换码（计费前基础设施：资源发放的通用载体） ---
     RedemptionType:
       type: string

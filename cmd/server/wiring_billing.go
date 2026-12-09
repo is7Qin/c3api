@@ -288,12 +288,14 @@ func newBillingFace(d billingDeps) *billingFace {
 		// 因此只需协议面装配，无 Redis 依赖。
 		CodexLogin: sdkbridge.NewCodexLogin(),
 		BPSLogin:   sdkbridge.NewBPSLogin(hc),
-		// 探测执行器只有**一个**实例：服务面两个字段（Prober / RawProber）指向
-		// 同一个 *probe.Prober。若各自构造一次执行器就会造出两个实例，
-		// 各自的 aiclient URL 缓存与出口 client 都不共享（两套连接池 + 两套缓存
-		// 失效链路），且原文通道与判定通道会看到不同上游视角。
+		// 探测执行器只有**一个**实例：服务面三个字段（Prober / RawProber /
+		// ModelLister）指向同一个 *probe.Prober。若各自构造一次执行器就会造出
+		// 两个实例，各自的 aiclient URL 缓存与出口 client 都不共享（两套连接池 +
+		// 两套缓存失效链路），原文通道与判定通道会看到不同上游视角；模型目录读取
+		// 同样要复用这一份出口池（否则管理面拉目录另开一套连接）。
 		Prober:             accountProber,
 		RawProber:          accountProber,
+		ModelLister:        accountProber,
 		BPSProbe:           bpsProbe,
 		SupplierViewReload: supplierViewReloader(f.supplierViewLoader),
 		TimeLocation:       svcLoc,
