@@ -435,6 +435,7 @@ export default {
       "fetch": "拉取模型",
       "fetching": "拉取中…",
       "fetched": "{{count}} 个模型",
+      "emptyCatalog": "该上游没有返回任何模型。",
       "noCatalogHint": "该上游没有可读的模型目录",
       "truncated": "目录过长：只列出前一批",
       "filterPlaceholder": "过滤模型",

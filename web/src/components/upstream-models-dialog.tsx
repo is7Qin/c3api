@@ -214,6 +214,13 @@ export function UpstreamModelsDialog({
             )}
             {truncated && <p className="text-xs text-muted-foreground">{t('templates.modelPicker.truncated')}</p>}
 
+            {/* 成功但空目录（上游回 200 + `{"data":[]}`）：必须给一句反馈，否则点了「拉取」
+                之后界面上什么都不变，用户会当成按钮失灵。与上面的错误行互斥——502 走错误
+                行，200 空目录走这条。 */}
+            {fetchModels.isSuccess && models.length === 0 && (
+              <p className="text-sm text-muted-foreground">{t('templates.modelPicker.emptyCatalog')}</p>
+            )}
+
             {models.length > 0 && (
               <>
                 <div className="flex flex-wrap items-center gap-2">
