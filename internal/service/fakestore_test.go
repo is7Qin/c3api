@@ -35,6 +35,8 @@ type fakeStore struct {
 	// 探测规则子面（字段定义在 fakestore_probe_rule_test.go，与其余子面同用
 	// 一个 fakeStore——service.Store 是复合接口，fake 只能有一个）。
 	fakeStoreProbeRules
+	// 组织政策轴子面（P1；字段与方法见 fakestore_org_test.go）。
+	fakeStoreOrgs
 
 	mu     sync.Mutex
 	tpls   map[int64]*domain.Template
@@ -1851,6 +1853,9 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		// 分组价格覆盖视图（写替换/删除暂存；提交整体替换、回滚丢弃）。
 		groupPriceOverrides: cloneGroupPriceOverrideMap(f.groupPriceOverrides),
 		upsertErr:           f.txUpsertExtErr,
+		// 组织政策轴（成员/授予替换暂存；提交写回、回滚丢弃）。
+		orgMembers: cloneOrgMemberMap(f.orgMembers),
+		orgAssigns: cloneOrgAssignMap(f.orgAssigns),
 	}
 	fnErr := fn(tx)
 	// Lock/调用序观测回写（提交/回滚都记录——断言「事务内按序执行」不依赖提交）。
@@ -1866,6 +1871,7 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 	f.priceEntries, f.priceVariants = tx.priceEntries, tx.priceVariants
 	f.groupPriceOverrides = tx.groupPriceOverrides
 	f.mgmtKeys = tx.mgmtKeys
+	f.orgMembers, f.orgAssigns = tx.orgMembers, tx.orgAssigns
 	return nil
 }
 
@@ -2019,6 +2025,9 @@ type fakeTx struct {
 	users  map[int64]*domain.User
 	temps  []*fakeTempRow
 	nextID int64
+	// 组织政策轴替换写（暂存；提交写回 fakeStoreOrgs、回滚丢弃）。
+	orgMembers map[int64][]*domain.OrgMember
+	orgAssigns map[int64][]*domain.OrgGroupAssignment
 	// mgmtKeys 管理 API key 暂存（创建随外层事务提交/回滚，spec 2026-10-09）。
 	mgmtKeys map[int64]*domain.ManagementKey
 	// 余额变动记录（暂存；balanceLogErr 注入 CreateBalanceLog 失败 → 回滚断言）

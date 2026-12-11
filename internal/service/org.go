@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package service
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/notify"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/pkg/logx"
+)
+
+// 组织政策轴的服务面（spec 2026-12-12-org-shared-balance P1，管理面
+// /api/admin/organizations）。只承载**政策**：身份/成员/角色 + 组织级分组授予；
+// payer、钱包、成员额度是 P2-P4，绝不在这里落地。
+//
+// 失效通路照既有 multipliers：政策写成功后 `inv.Multipliers()` +
+// `publish(notify.Change{Multipliers:true})`——组织授予是倍率事实，复用既有的
+// KindMultipliers，**不新增** `Change.Orgs`（多一个 Kind 就多一条装载路径与一份
+// 广播矩阵，而载荷完全相同）。
+
+// orgMaxMembers / orgMaxGroups 单次替换的上限（与 SetGroupAssignments 的 100
+// 同量级）：管理面 PUT 是**整体替换**，列表长度就是组织的成员/授予规模上限。
+const (
+	orgMaxMembers = 100
+	orgMaxGroups  = 100
+)
+
+// orgMultiplierMax 倍率上限（万分数，= ×10，与 SetGroupAssignments 逐字一致；
+// API 边界的正常值 0~10 换算成 0~100000）。
+const orgMultiplierMax = 100000
+
+// ListOrganizations 组织列表（管理面 GET /api/admin/organizations）。
+func (s *Service) ListOrganizations(ctx context.Context) ([]*domain.Organization, error) {
+	return s.store.ListOrganizations(ctx)
+}
+
+// GetOrganization 组织详情（GET /api/admin/organizations/{id}）：组织行 + 成员 +
+// 组织级分组授予一次带回。管理面编辑器是**替换式**的（PUT 整份列表），所以读面
+// 必须给出同一份形状，否则前端要拼两次请求才能回显当前状态。
+func (s *Service) GetOrganization(ctx context.Context, id int64) (*domain.Organization, []*domain.OrgMember, []*domain.OrgGroupAssignment, error) {
+	org, err := s.organizationLive(ctx, id)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	members, err := s.store.ListOrgMembers(ctx, id)
+	if err != nil {
+		return nil, nil, nil, mapRepoErr(err)
+	}
+	assigns, err := s.store.ListOrgGroupAssignments(ctx, id)
+	if err != nil {
+		return nil, nil, nil, mapRepoErr(err)
+	}
+	return org, members, assigns, nil
+}
+
+// CreateOrganization 建组织（POST /api/admin/organizations）。createdBy 是当前
+// 管理员的 user id（静态 token 场景为 0——组织行只记录「谁建的」，不做鉴权）。
+func (s *Service) CreateOrganization(ctx context.Context, name string, createdBy int64) (*domain.Organization, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || len([]rune(name)) > 64 {
+		return nil, ErrInvalidInput
+	}
+	org, err := s.store.CreateOrganization(ctx, name, createdBy)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	s.invalidateOrgPolicy(ctx)
+	s.log.Info("organization created", logx.Int64("id", org.ID), logx.String("name", org.Name))
+	return org, nil
+}
+
+// PatchOrganization 改名/禁停（PATCH /api/admin/organizations/{id}；nil = 不改）。
+//
+// `status='disabled'` 就是 kill switch：装载时 `org_active=false` 折进成员条目，
+// 组织的分组授予立刻不再作用于成员（倍率回退组默认），P3 起还会在付款决议首判。
+// 两个字段都缺省 → 直接回显当前行（零写库零发布，与既有 no-op PATCH 语义一致）。
+func (s *Service) PatchOrganization(ctx context.Context, id int64, name *string, status *domain.OrgStatus) (*domain.Organization, error) {
+	org, err := s.organizationLive(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if name == nil && status == nil {
+		return org, nil
+	}
+	if name != nil {
+		trimmed := strings.TrimSpace(*name)
+		if trimmed == "" || len([]rune(trimmed)) > 64 {
+			return nil, ErrInvalidInput
+		}
+		name = &trimmed
+	}
+	if status != nil && !status.Valid() {
+		return nil, ErrInvalidInput
+	}
+	patched, err := s.store.PatchOrganization(ctx, id, name, status)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	s.invalidateOrgPolicy(ctx)
+	s.log.Info("organization patched", logx.Int64("id", id),
+		logx.String("status", string(patched.Status)))
+	return patched, nil
+}
+
+// ReplaceOrgMembers 成员替换式写入（PUT /api/admin/organizations/{id}/members）：
+// 完整列表 = 目标成员集合（未列出即移除，空列表非法——owner 必填），
+// ownerUserID 必须在 members 里。
+//
+// 校验顺序与 SetGroupAssignments 同构（先例）：组织存在（404）→ 上限/去重/存在性
+// （400）→ 事务内替换。重复 id **去重**而不是报错——替换式的语义是集合，同一份
+// 集合写两次必须等价（前端全选/手拼都可能带重复）。
+func (s *Service) ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserID int64, userIDs []int64) ([]*domain.OrgMember, error) {
+	if _, err := s.organizationLive(ctx, orgID); err != nil {
+		return nil, err
+	}
+	want, err := s.normalizeOrgUserIDs(ctx, ownerUserID, userIDs)
+	if err != nil {
+		return nil, err
+	}
+	var post []*domain.OrgMember
+	txErr := s.store.WithTx(ctx, func(tx repository.TxStore) error {
+		var err error
+		post, err = tx.ReplaceOrgMembers(ctx, orgID, ownerUserID, want)
+		return err
+	})
+	if txErr != nil {
+		return nil, mapRepoErr(txErr)
+	}
+	s.invalidateOrgPolicy(ctx)
+	s.log.Info("organization members set", logx.Int64("org_id", orgID),
+		logx.Int64("count", int64(len(want))), logx.Int64("owner_user_id", ownerUserID))
+	return post, nil
+}
+
+// ReplaceOrgGroupAssignments 组织级分组授予替换式写入
+// （PUT /api/admin/organizations/{id}/group-assignments）：完整列表 = 目标授予
+// 集合（未列出即撤销，空数组 = 清空），price_multiplier nil = 授予但不改价格、
+// 0 = 该组对组织成员免费、0..100000 = 万分数倍率。
+func (s *Service) ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, assigns []*domain.OrgGroupAssignment) ([]*domain.OrgGroupAssignment, error) {
+	if _, err := s.organizationLive(ctx, orgID); err != nil {
+		return nil, err
+	}
+	want, err := s.normalizeOrgAssignments(ctx, assigns)
+	if err != nil {
+		return nil, err
+	}
+	var post []*domain.OrgGroupAssignment
+	txErr := s.store.WithTx(ctx, func(tx repository.TxStore) error {
+		var err error
+		post, err = tx.ReplaceOrgGroupAssignments(ctx, orgID, want)
+		return err
+	})
+	if txErr != nil {
+		return nil, mapRepoErr(txErr)
+	}
+	s.invalidateOrgPolicy(ctx)
+	s.log.Info("organization group assignments set", logx.Int64("org_id", orgID),
+		logx.Int64("count", int64(len(want))))
+	return post, nil
+}
+
+// organizationLive 组织存在性（缺失 → ErrNotFound ⇒ 404；组织只有软状态
+// disabled，没有软删，所以「存在」就是唯一判据）。
+func (s *Service) organizationLive(ctx context.Context, id int64) (*domain.Organization, error) {
+	if id <= 0 {
+		return nil, ErrInvalidInput
+	}
+	org, err := s.store.GetOrganization(ctx, id)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	return org, nil
+}
+
+// normalizeOrgUserIDs 成员列表校验（纯内存 + 存在性）：owner 必填且在列表内、
+// ≤100、重复去重（保序）、user id 必须存在。
+//
+// 「不存在 ⇒ 400」而不是 404：路径上定位的资源是组织（已校验），这里是**请求体**
+// 里写了一个不存在的引用——那是输入错误，与「你要找的组织不存在」不是一回事。
+func (s *Service) normalizeOrgUserIDs(ctx context.Context, ownerUserID int64, userIDs []int64) ([]int64, error) {
+	if ownerUserID <= 0 {
+		return nil, ErrInvalidInput
+	}
+	if len(userIDs) == 0 || len(userIDs) > orgMaxMembers {
+		return nil, ErrInvalidInput
+	}
+	out := make([]int64, 0, len(userIDs))
+	seen := make(map[int64]struct{}, len(userIDs))
+	for _, uid := range userIDs {
+		if uid <= 0 {
+			return nil, ErrInvalidInput
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		out = append(out, uid)
+	}
+	if _, ok := seen[ownerUserID]; !ok {
+		return nil, ErrInvalidInput
+	}
+	for _, uid := range out {
+		if _, err := s.store.GetUser(ctx, uid); err != nil {
+			if isOrgMissing(err) {
+				return nil, ErrInvalidInput
+			}
+			return nil, mapRepoErr(err)
+		}
+	}
+	return out, nil
+}
+
+// normalizeOrgAssignments 授予列表校验：≤100、group_id > 0 且去重（保序）、
+// 倍率 0..100000、组必须存在且未软删（软删组 → 400，与「不存在 id ⇒ 400」同口径）。
+func (s *Service) normalizeOrgAssignments(ctx context.Context, assigns []*domain.OrgGroupAssignment) ([]*domain.OrgGroupAssignment, error) {
+	if len(assigns) > orgMaxGroups {
+		return nil, ErrInvalidInput
+	}
+	out := make([]*domain.OrgGroupAssignment, 0, len(assigns))
+	seen := make(map[int64]struct{}, len(assigns))
+	for _, a := range assigns {
+		if a == nil || a.GroupID <= 0 {
+			return nil, ErrInvalidInput
+		}
+		if _, dup := seen[a.GroupID]; dup {
+			continue
+		}
+		seen[a.GroupID] = struct{}{}
+		if a.PriceMultiplier != nil && (*a.PriceMultiplier < 0 || *a.PriceMultiplier > orgMultiplierMax) {
+			return nil, ErrInvalidInput
+		}
+		if _, err := s.getGroupLive(ctx, a.GroupID); err != nil {
+			if isOrgMissing(err) {
+				return nil, ErrInvalidInput
+			}
+			return nil, mapRepoErr(err)
+		}
+		out = append(out, &domain.OrgGroupAssignment{GroupID: a.GroupID, PriceMultiplier: a.PriceMultiplier})
+	}
+	return out, nil
+}
+
+// invalidateOrgPolicy 政策写后的失效（唯一通路，逐字照 SetGroupAssignments）：
+// 本地去抖 + NOTIFY 广播同一份 KindMultipliers。
+func (s *Service) invalidateOrgPolicy(ctx context.Context) {
+	s.inv.Multipliers()
+	s.publish(ctx, notify.Change{Multipliers: true})
+}
+
+// isOrgMissing 判「引用不存在」（仓储层的 ErrNotFound 与已被 getGroupLive 映射过的
+// service.ErrNotFound 两种形态都算）：组织写面把它们统一降级成 400（请求体里写了
+// 不存在的引用 = 输入错误，而不是「你要找的资源不存在」）。
+func isOrgMissing(err error) bool {
+	return errors.Is(err, ErrNotFound) || errors.Is(err, repository.ErrNotFound)
+}

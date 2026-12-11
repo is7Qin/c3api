@@ -81,6 +81,10 @@ type Store interface {
 	// 与账号/模板无关的独立表集合。不进 TxStore 的面没有意义——规则的写面是
 	// 单行 UPSERT/UPDATE，不需要跨表事务。
 	ProbeRuleStore
+	// OrgStore 组织政策轴三表（spec 2026-12-12-org-shared-balance P1）：raw SQL 面
+	// （0016 手写迁移，无 ent 实体）。成员/授予的替换写走 WithTx +
+	// repository.TxStore（替换与角色改写必须整体回滚），不进本面。
+	OrgStore
 	// EmailCodeStore 不在复合面：验证码已迁 Redis（spec 2026-08-25-emailcode-
 	// redis-migration §2.2/§2.3），经 New 的 Deps.EmailCodeStore 独立注入，
 	// repository 实现已随 PG 验证码表卸载。

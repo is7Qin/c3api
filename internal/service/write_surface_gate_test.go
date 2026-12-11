@@ -80,6 +80,7 @@ var allowedServiceMethods = []string{
 	"CreateKey",
 	"CreateManagementKey",
 	"CreateOrder",
+	"CreateOrganization",
 	"CreatePaymentAccount",
 	"CreateProbeRule",
 	"CreateProxy",
@@ -128,6 +129,7 @@ var allowedServiceMethods = []string{
 	"GetGroupPriceOverride",
 	"GetKey",
 	"GetOrder",
+	"GetOrganization",
 	"GetPaymentAccount",
 	"GetPaymentAccountConfig",
 	"GetPriceEntry",
@@ -155,6 +157,7 @@ var allowedServiceMethods = []string{
 	"ListManagementKeys",
 	"ListMyRedemptions",
 	"ListOrders",
+	"ListOrganizations",
 	"ListPaymentAccounts",
 	// ListPaymentProviders 是协议元数据的只读投影（§18-2：不查 DB、不回配置值），
 	// 与 ListPaymentAccounts 同属读面。
@@ -173,8 +176,10 @@ var allowedServiceMethods = []string{
 	"LoginUser",
 	"MailConfig",
 	"OrderPayURL",
+	"OrgMultiplierOverrides",
 	"Overview",
 	"PatchAccount",
+	"PatchOrganization",
 	// PaymentEnabled 是部署特性开关的只读投影（console 据此隐藏支付页），
 	// 由 feat(api): expose deployment feature flags to the console 有意引入。
 	"PaymentEnabled",
@@ -220,6 +225,8 @@ var allowedServiceMethods = []string{
 	"ReloadSettings",
 	"RenderTemplate",
 	"ReplaceGroupPriceOverride",
+	"ReplaceOrgGroupAssignments",
+	"ReplaceOrgMembers",
 	"ReplacePriceVariants",
 	"ResetPassword",
 	"ResolveChannel",

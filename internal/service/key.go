@@ -70,9 +70,10 @@ func (s *Service) CreateKey(ctx context.Context, userID int64, name string, grou
 }
 
 // checkGroupEligible 组可选性：组必须存在且未软删（缺失/软删 → 404——软删
-// 组不可建孤儿 key）；private 组须有授予记录（未授予 → 400，防越权使用专属
-// 容量池）。返回组本身（getGroupLive 已加载——ProtocolConverts 预取零额外
-// 查询）。
+// 组不可建孤儿 key）；private 组须有授予记录**或**由该用户的 active 组织授予
+// （语义 A：组织授予的私有组对成员可用；组织 disabled ⇒ 授予不算），都无 →
+// 400（防越权使用专属容量池）。返回组本身（getGroupLive 已加载——
+// ProtocolConverts 预取零额外查询）。
 func (s *Service) checkGroupEligible(ctx context.Context, userID, groupID int64) (*domain.Group, error) {
 	g, err := s.getGroupLive(ctx, groupID)
 	if err != nil {
@@ -87,6 +88,15 @@ func (s *Service) checkGroupEligible(ctx context.Context, userID, groupID int64)
 	}
 	for _, a := range assignments {
 		if a.GroupID == groupID {
+			return g, nil
+		}
+	}
+	orgGroups, err := s.store.ListOrgGrantedGroupIDs(ctx, userID)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	for _, id := range orgGroups {
+		if id == groupID {
 			return g, nil
 		}
 	}
