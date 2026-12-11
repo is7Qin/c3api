@@ -104,6 +104,18 @@ func extractTier(body []byte) (billing.Tier, error) {
 	return billing.NormalizeTier(tierVal.String()), nil
 }
 
+// formatParams 入口的**格式参数**（只有 gemini 客户端面有非零值）：
+//   - Model：`/v1beta/models/{model}:generateContent` 的 URL 段模型名（Gemini 的
+//     模型在 URL 而非 body，且必须在转换前注入 body.model）；
+//   - Stream：URL 后缀（`...:streamGenerateContent`）表达的 stream 意图。
+//
+// 四格式入口恒传零值 `formatParams{}`，判别只许用 `fp.Model != "" || fp.Stream != nil`
+// （禁按 format 猜——零值判别让"四格式零行为变化"成为结构性事实而不是约定）。
+type formatParams struct {
+	Model  string
+	Stream *bool
+}
+
 // handleFormat 通用转发入口（openai-chat/openai-responses/anthropic/openai-
 // images 四格式共用——从原 HandleXxx 提取）：guardPipeline（鉴权 → reqMeta ctx
 // 注入 → quota → 余额预检 → 两级并发门禁 → 限流，见 pipeline.go）→ 读体 →
@@ -114,6 +126,13 @@ func extractTier(body []byte) (billing.Tier, error) {
 // 预算耗尽的 key 触发，额度边缘低频慢路径）；release 与 quota 扣减在请求结束
 // 统一完成。
 func (p *Proxy) handleFormat(format domain.RequestFormat, w http.ResponseWriter, r *http.Request) {
+	// 四格式零变化：零值 formatParams 走完全相同的路径（唯一编排）。
+	p.handleFormatWith(format, formatParams{}, w, r)
+}
+
+// handleFormatWith 带格式参数的唯一编排（gemini 客户端面用；四格式经 handleFormat
+// 传零值进来）。函数体与原 handleFormat 逐字一致，仅在读体阶段把 fp 透传下去。
+func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := newReqID()
 	r, rm, level, ok := p.guardPipeline(w, r, format, reqID, start, true)
@@ -126,7 +145,7 @@ func (p *Proxy) handleFormat(format domain.RequestFormat, w http.ResponseWriter,
 	defer p.auth.Release(rm.meta, level)
 	groupID := rm.meta.GroupID
 
-	reqModel, stream, body, ok := p.readAndParseFormatBody(format, w, r, rm, reqID, groupID, start)
+	reqModel, stream, body, ok := p.readAndParseFormatBody(format, fp, w, r, rm, reqID, groupID, start)
 	if !ok {
 		return
 	}
@@ -173,19 +192,17 @@ func (p *Proxy) handleFormat(format domain.RequestFormat, w http.ResponseWriter,
 					// 未接线方向（能力表未 GA）与"请求体非法"分开报：前者是
 					// 配置/部署错，后者是客户端错，混在一起会让排障方向跑偏。
 					if errors.Is(cerr, protoconv.ErrUnsupportedDirection) {
-						writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "protocol conversion direction is not supported"}})
+						writeMessageOnlyError(w, format, http.StatusBadRequest, "protocol conversion direction is not supported")
 						return
 					}
 					// 有状态字段（previous_response_id 等）在 chat 目标下不可承载：
 					// 静默丢弃会不可逆地丢多轮历史，故 400 + invalid_request_error
 					// （与"请求体非法"区分：这是协议能力边界，不是格式错误）。
 					if errors.Is(cerr, protoconv.ErrStatefulFields) {
-						writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
-							"type": "invalid_request_error", "message": cerr.Error(),
-						}})
+						writeInvalidRequestError(w, format, http.StatusBadRequest, cerr.Error())
 						return
 					}
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: protocol conversion failed: " + cerr.Error()}})
+					writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: protocol conversion failed: "+cerr.Error())
 					return
 				}
 				// 方向到 caller 的接线必须完备：缺键即部署缺陷，显式拒绝比
@@ -194,7 +211,7 @@ func (p *Proxy) handleFormat(format domain.RequestFormat, w http.ResponseWriter,
 				if !ok {
 					sel2.HandleOrDetached().Release()
 					sel2GuardActive = false
-					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"message": "protocol conversion caller is not wired"}})
+					writeMessageOnlyError(w, format, http.StatusInternalServerError, "protocol conversion caller is not wired")
 					return
 				}
 				sel2GuardActive = false
@@ -211,7 +228,7 @@ func (p *Proxy) handleFormat(format domain.RequestFormat, w http.ResponseWriter,
 	// canonical reserved attempt; any absent/invalid compiled plan lands here
 	// as a typed error and fails closed.
 	if err != nil {
-		p.handleSelectError(w, err)
+		p.handleSelectError(w, err, format)
 		p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, statusFor(err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(err))
 		return
 	}
@@ -269,10 +286,16 @@ func (p *Proxy) handleFormat(format domain.RequestFormat, w http.ResponseWriter,
 // + scanKeys 三键 + tier 策略）——handleFormat 的读请求阶段提取（只提函数：字节
 // 语义、错误码/文案、rm 原地补字段、返回体整体与现状逐字不变）。okParsed=false
 // 表示已写出错误响应（调用方直接 return）。
-func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, groupID int64, start time.Time) (reqModel string, stream bool, body []byte, okParsed bool) {
+func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, groupID int64, start time.Time) (reqModel string, stream bool, body []byte, okParsed bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.cfg.MaxBodySize))
 	if err != nil {
 		writeErr(w, errBody)
+		return
+	}
+	// gemini 客户端面（零值判别：只有该入口传非零 fp）：model 来自 URL、
+	// stream 来自路由后缀，**不跑 scanKeys**（无亲和/会话标识，见 gemini.go）。
+	if fp.Model != "" || fp.Stream != nil {
+		reqModel, stream, body, okParsed = p.readGeminiFormatBody(body, fp, w)
 		return
 	}
 	// images 端点专用 body 分支：multipart 跳过 json.Valid 硬门
@@ -297,7 +320,7 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, w http.Respo
 		// 消息文案随校验方式变化（无测试断言原文；错误码/无记录/Select 前无
 		// 并发槽语义逐字不变）。
 		if !json.Valid(body) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: invalid JSON"}})
+			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: invalid JSON")
 			return
 		}
 		// 顶层重复的 model/stream 一律拒：路由与改写按**首个**取值，而上游多按
@@ -306,7 +329,7 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, w http.Respo
 		// 绕过。放在这里而不是各 caller：这是唯一的 JSON 入口，流式/非流式、原生/
 		// 转换、codex 与图片 JSON 一次覆盖（multipart 分支在 if 外，形态无此问题）。
 		if k := duplicateTopLevelKey(body, sensitiveBodyKeys); k != "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: duplicate " + k + " key"}})
+			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: duplicate "+k+" key")
 			return
 		}
 		var vals [6][]byte
@@ -325,18 +348,18 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, w http.Respo
 		case bytes.Equal(streamRaw, trueBytes):
 			stream = true
 		default:
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: stream must be a boolean"}})
+			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: stream must be a boolean")
 			return
 		}
 		modelVal, ok := parseStringValue(modelRaw)
 		if !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: model must be a string"}})
+			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: model must be a string")
 			return
 		}
 		reqModel = string(modelVal)
 		tierVal, ok := parseStringValue(tierRaw)
 		if !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: service_tier must be a string"}})
+			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: service_tier must be a string")
 			return
 		}
 		tier := billing.NormalizeTier(string(tierVal))
@@ -359,7 +382,7 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, w http.Respo
 					switch p.bill.TierPolicy(tier) {
 					case billing.TierPolicyStrip:
 						if body, err = stripServiceTier(body); err != nil {
-							writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
+							writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: "+err.Error())
 							return
 						}
 					case billing.TierPolicyReject:

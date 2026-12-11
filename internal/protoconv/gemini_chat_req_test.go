@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package protoconv
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// geminiContractFixtures gemini_to_chat 的**契约输入体**（两面各一份）：capability
+// (c3) 的 `capabilityRequestBodies` 与本文件/响应文件的 golden 用例共用同一份，
+// 改一处两边一起动（夹具不许两处各抄一遍）。
+//
+// 键名与 capability 的 `reqSrc`/`respSrc` 一一对应。
+func geminiContractFixtures() map[string]string {
+	return map[string]string{
+		// 请求面最小合法体：system + 一轮 user 文本 + 一轮 model 文本。
+		"req_text": `{"contents":[{"parts":[{"text":"hi"}],"role":"user"}],"model":"gemini-2.5-pro","systemInstruction":{"parts":[{"text":"sys"}]}}`,
+		// 响应面最小合法体：chat 上游的典型非流式响应（usage 带缓存命中）。
+		"resp_chat": `{"choices":[{"finish_reason":"stop","index":0,"message":{"role":"assistant","content":"hello"}}],"created":1,"id":"chatcmpl-1","model":"gpt-4o","object":"chat.completion","usage":{"completion_tokens":4,"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":6},"total_tokens":14}}`,
+	}
+}
+
+// TestGeminiToChatRequestText 文本往返的**字节级 golden**（请求侧字节级 + 输出键
+// 字母序，spec §4.5）。
+func TestGeminiToChatRequestText(t *testing.T) {
+	in := geminiContractFixtures()["req_text"]
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	require.Equal(t,
+		`{"messages":[{"content":"sys","role":"system"},{"content":"hi","role":"user"}],"model":"gemini-2.5-pro"}`,
+		string(out), "请求侧字节级 golden：system 折叠在前、键序字母序")
+}
+
+// TestGeminiToChatRequestMultiTurnRoles contents 的 role=model → assistant，
+// role 缺省 → user（官方：缺省即 user）。
+func TestGeminiToChatRequestMultiTurnRoles(t *testing.T) {
+	in := `{"contents":[
+		{"parts":[{"text":"q"}]},
+		{"parts":[{"text":"a"}],"role":"model"},
+		{"parts":[{"text":"q2"}],"role":"user"}
+	]}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	var got struct {
+		Messages []struct {
+			Content string `json:"content"`
+			Role    string `json:"role"`
+		} `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal(out, &got))
+	require.Len(t, got.Messages, 3)
+	require.Equal(t, "user", got.Messages[0].Role)
+	require.Equal(t, "assistant", got.Messages[1].Role)
+	require.Equal(t, "user", got.Messages[2].Role)
+	require.Equal(t, "q2", got.Messages[2].Content)
+}
+
+// TestGeminiToChatRequestMultimodalInlineData inlineData → chat 的 image_url
+// data URL（mimeType 参与拼接；文本与图片进同一个 content part 数组）。
+func TestGeminiToChatRequestMultimodalInlineData(t *testing.T) {
+	in := `{"contents":[{"parts":[{"text":"what is this"},{"inlineData":{"data":"QUJD","mimeType":"image/png"}}],"role":"user"}]}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	require.Contains(t, string(out), `"image_url":{"url":"data:image/png;base64,QUJD"}`, "data URL 由 mimeType + base64 拼成")
+	require.Contains(t, string(out), `{"text":"what is this","type":"text"}`, "文本 part 与图片同数组")
+	require.True(t, json.Valid(out))
+}
+
+// TestGeminiToChatRequestFileDataDropped fileData（fileUri 形态）在 chat 无载体：
+// 丢弃 + 计数（不猜测成 URL —— 那会把 Google 的 file URI 递给上游）。
+func TestGeminiToChatRequestFileDataDropped(t *testing.T) {
+	ResetDropCounts()
+	in := `{"contents":[{"parts":[{"fileData":{"fileUri":"https://x/y.pdf","mimeType":"application/pdf"}},{"text":"hi"}],"role":"user"}]}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), "fileUri")
+	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|fileData"])
+}
+
+// TestGeminiToChatRequestTools functionDeclarations → chat tools；toolConfig
+// mode 三值映射；Gemini 宿主工具（googleSearch）丢弃 + 计数。
+func TestGeminiToChatRequestTools(t *testing.T) {
+	in := `{
+		"contents":[{"parts":[{"text":"weather?"}],"role":"user"}],
+		"tools":[
+			{"functionDeclarations":[{"description":"get weather","name":"get_weather","parameters":{"properties":{"city":{"type":"STRING"}},"required":["city"],"type":"OBJECT"}}]},
+			{"googleSearch":{}}
+		],
+		"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}
+	}`
+	ResetDropCounts()
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	var got struct {
+		Tools []struct {
+			Type     string `json:"type"`
+			Function struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+				Parameters  struct {
+					Type       string `json:"type"`
+					Properties map[string]struct {
+						Type string `json:"type"`
+					} `json:"properties"`
+				} `json:"parameters"`
+			} `json:"function"`
+		} `json:"tools"`
+		ToolChoice string `json:"tool_choice"`
+	}
+	require.NoError(t, json.Unmarshal(out, &got))
+	require.Len(t, got.Tools, 1, "googleSearch 不是 chat 工具，必须丢弃")
+	require.Equal(t, "function", got.Tools[0].Type)
+	require.Equal(t, "get_weather", got.Tools[0].Function.Name)
+	require.Equal(t, "get weather", got.Tools[0].Function.Description)
+	require.Equal(t, "object", got.Tools[0].Function.Parameters.Type, "OpenAPI 大写 type → JSON Schema 小写")
+	require.Equal(t, "string", got.Tools[0].Function.Parameters.Properties["city"].Type)
+	require.Equal(t, "auto", got.ToolChoice)
+	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|googleSearch"])
+}
+
+// TestGeminiToChatRequestToolChoiceModes ANY/NONE 两档（ANY + 单函数名 → 收敛成
+// 具体函数选择）。
+func TestGeminiToChatRequestToolChoiceModes(t *testing.T) {
+	base := `{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"tools":[{"functionDeclarations":[{"name":"f"}]}],"toolConfig":{"functionCallingConfig":%s}}`
+	cases := []struct{ name, cfg, want string }{
+		{"ANY", `{"mode":"ANY"}`, `"required"`},
+		{"ANY_one", `{"allowedFunctionNames":["f"],"mode":"ANY"}`, `{"function":{"name":"f"},"type":"function"}`},
+		{"NONE", `{"mode":"NONE"}`, `"none"`},
+	}
+	for _, tc := range cases {
+		out, err := ConvertRequest([]byte(fmt.Sprintf(base, tc.cfg)), geminiDir)
+		require.NoError(t, err, tc.name)
+		var got struct {
+			ToolChoice json.RawMessage `json:"tool_choice"`
+		}
+		require.NoError(t, json.Unmarshal(out, &got), tc.name)
+		require.Equal(t, tc.want, string(got.ToolChoice), tc.name)
+	}
+}
+
+// TestGeminiToChatRequestFunctionCallRoundTrip model 轮 functionCall →
+// assistant.tool_calls（id 自造 call_N），user 轮 functionResponse → role:"tool"
+// 并按 name + 出现顺序回配同一个 id。
+func TestGeminiToChatRequestFunctionCallRoundTrip(t *testing.T) {
+	in := `{"contents":[
+		{"parts":[{"text":"call it"}],"role":"user"},
+		{"parts":[{"functionCall":{"args":{"city":"SH"},"name":"get_weather"}}],"role":"model"},
+		{"parts":[{"functionResponse":{"name":"get_weather","response":{"temp":21}}}],"role":"user"}
+	]}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	var got struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			ToolCallID string `json:"tool_call_id"`
+			Content    string `json:"content"`
+			ToolCalls  []struct {
+				ID       string `json:"id"`
+				Type     string `json:"type"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal(out, &got))
+	require.Len(t, got.Messages, 3)
+	asst := got.Messages[1]
+	require.Equal(t, "assistant", asst.Role)
+	require.Len(t, asst.ToolCalls, 1)
+	require.Equal(t, "call_1", asst.ToolCalls[0].ID, "Gemini 无 id ⇒ 自造 call_<序号>")
+	require.Equal(t, "get_weather", asst.ToolCalls[0].Function.Name)
+	require.JSONEq(t, `{"city":"SH"}`, asst.ToolCalls[0].Function.Arguments, "args 对象 → arguments 字符串")
+	tool := got.Messages[2]
+	require.Equal(t, "tool", tool.Role)
+	require.Equal(t, "call_1", tool.ToolCallID, "functionResponse 按 name + 顺序回配")
+	require.JSONEq(t, `{"temp":21}`, tool.Content)
+}
+
+// TestGeminiToChatRequestGenerationConfig 采样/上限/停因/结构化输出/思考预算的
+// 落点（逐项对 matrix D4）。
+func TestGeminiToChatRequestGenerationConfig(t *testing.T) {
+	in := `{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"generationConfig":{
+		"candidateCount":2,"frequencyPenalty":0.5,"maxOutputTokens":64,"presencePenalty":0.25,
+		"responseMimeType":"application/json","responseSchema":{"properties":{"a":{"type":"STRING"}},"type":"OBJECT"},
+		"seed":7,"stopSequences":["A","B"],"temperature":0.3,"thinkingConfig":{"thinkingBudget":2048},"topK":40,"topP":0.9
+	}}`
+	ResetDropCounts()
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	var got struct {
+		MaxTokens       int64    `json:"max_tokens"`
+		N               int64    `json:"n"`
+		FreqPenalty     float64  `json:"frequency_penalty"`
+		PresPenalty     float64  `json:"presence_penalty"`
+		ReasoningEffort string   `json:"reasoning_effort"`
+		Seed            int64    `json:"seed"`
+		Stop            []string `json:"stop"`
+		Temp            float64  `json:"temperature"`
+		TopP            float64  `json:"top_p"`
+		ResponseFormat  struct {
+			Type       string `json:"type"`
+			JSONSchema struct {
+				Name   string `json:"name"`
+				Schema struct {
+					Type string `json:"type"`
+				} `json:"schema"`
+			} `json:"json_schema"`
+		} `json:"response_format"`
+	}
+	require.NoError(t, json.Unmarshal(out, &got))
+	require.Equal(t, int64(64), got.MaxTokens)
+	require.Equal(t, int64(2), got.N, "candidateCount → n（同义映射）")
+	require.Equal(t, 0.5, got.FreqPenalty)
+	require.Equal(t, 0.25, got.PresPenalty)
+	require.Equal(t, "medium", got.ReasoningEffort, "thinkingBudget 2048 → medium")
+	require.Equal(t, int64(7), got.Seed)
+	require.Equal(t, []string{"A", "B"}, got.Stop)
+	require.Equal(t, 0.3, got.Temp)
+	require.Equal(t, 0.9, got.TopP)
+	require.Equal(t, "json_schema", got.ResponseFormat.Type)
+	require.Equal(t, "response", got.ResponseFormat.JSONSchema.Name)
+	require.Equal(t, "object", got.ResponseFormat.JSONSchema.Schema.Type)
+	counts := DropCounts()
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|topK"], "topK 无 chat 字段：丢弃 + 计数")
+	require.NotContains(t, counts, "gemini_to_chat|req|candidateCount", "candidateCount→n 是同义映射，不计丢")
+}
+
+// TestGeminiToChatRequestThoughtBits thought / thoughtSignature 两个注解键与
+// executableCode/codeExecutionResult 两个宿主 part：全部丢弃 + 计数（matrix D4）。
+func TestGeminiToChatRequestThoughtBits(t *testing.T) {
+	ResetDropCounts()
+	in := `{"contents":[
+		{"parts":[{"text":"plan","thought":true,"thoughtSignature":"c2lnbmF0dXJl"},{"executableCode":{"code":"print(1)","language":"PYTHON"}},{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"1"}}],"role":"model"}
+	]}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), "c2lnbmF0dXJl", "thoughtSignature 与账号绑定，跨账号透传必 400")
+	require.NotContains(t, string(out), "print(1)")
+	counts := DropCounts()
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|parts_thought"])
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|thoughtSignature"])
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|executableCode"])
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|codeExecutionResult"])
+}
+
+// TestGeminiToChatRequestSafetySettingsDropped 顶层 safetySettings 无 chat 载体：
+// 丢弃 + 计数（A14 必计项之一）。
+func TestGeminiToChatRequestSafetySettingsDropped(t *testing.T) {
+	ResetDropCounts()
+	in := `{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"safetySettings":[{"category":"HARM_CATEGORY_HATE_SPEECH","threshold":"BLOCK_NONE"}]}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), "HARM_CATEGORY_HATE_SPEECH")
+	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|safetySettings"])
+}
+
+// TestGeminiToChatRequestStopTruncated 超过 chat 上限 4 条停止序列：截断 + 计数
+// （matrix D4 `stop_truncated`），不整单失败。
+func TestGeminiToChatRequestStopTruncated(t *testing.T) {
+	ResetDropCounts()
+	in := `{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"generationConfig":{"stopSequences":["1","2","3","4","5"]}}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	var got struct {
+		Stop []string `json:"stop"`
+	}
+	require.NoError(t, json.Unmarshal(out, &got))
+	require.Len(t, got.Stop, 4)
+	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|stop_truncated"])
+}
+
+// TestGeminiToChatRequestSchemaCleaned responseSchema 按 AI Studio 白名单清洗：
+// 白名单外的关键字（$ref/propertyNames/additionalProperties）丢弃 + 计数。
+func TestGeminiToChatRequestSchemaCleaned(t *testing.T) {
+	ResetDropCounts()
+	in := `{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"generationConfig":{"responseMimeType":"application/json","responseSchema":{"additionalProperties":false,"properties":{"a":{"$ref":"#/x"}},"propertyNames":{"pattern":"^a"},"type":"OBJECT"}}}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), "$ref")
+	require.NotContains(t, string(out), "propertyNames")
+	require.NotContains(t, string(out), "additionalProperties")
+	counts := DropCounts()
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|responseSchema.$ref"])
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|responseSchema.propertyNames"])
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|responseSchema.additionalProperties"])
+}
+
+// TestGeminiToChatRequestNoStreamAndNoDecodeLeak 请求侧硬约束：**不写 stream**
+// （gemini 的 stream 在 URL，由 convertedCaller 的 setStreamAndModel 注入）、
+// **不出现 chat 专属键**（contents/systemInstruction 不得泄漏进 messages）。
+func TestGeminiToChatRequestNoStreamAndNoDecodeLeak(t *testing.T) {
+	out, err := ConvertRequest([]byte(geminiContractFixtures()["req_text"]), geminiDir)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), `"stream"`, "stream 由上游调用器注入，转换器不写")
+	require.NotContains(t, string(out), "contents")
+	require.NotContains(t, string(out), "systemInstruction")
+}

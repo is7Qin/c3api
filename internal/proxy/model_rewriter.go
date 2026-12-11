@@ -36,13 +36,19 @@ func rewriteResponseModelJSON(body []byte, model string) []byte {
 		return body
 	}
 	original := body
+	// key 是**作用域内要扫的键字节**（精确比较，`model` 匹配不到 `modelVersion`），
+	// path 是 sjson 的改写位置：同一行内两者必须一致，否则扫到的值与改的位置不是
+	// 同一处。gemini 客户端的 `modelVersion` 与 `model` 同源（spec
+	// gemini-client-chat §4.8）——共用这张表，两处各写一份必然漂移。
 	paths := [...]struct {
 		outer []byte
+		key   []byte
 		path  string
 	}{
-		{path: "model"},
-		{outer: responseKeyBytes, path: "response.model"},
-		{outer: messageKeyBytes, path: "message.model"},
+		{key: modelKeyBytes, path: "model"},
+		{key: modelVersionKeyBytes, path: "modelVersion"},
+		{outer: responseKeyBytes, key: modelKeyBytes, path: "response.model"},
+		{outer: messageKeyBytes, key: modelKeyBytes, path: "message.model"},
 	}
 	for _, target := range paths {
 		scope := body
@@ -53,7 +59,7 @@ func rewriteResponseModelJSON(body []byte, model string) []byte {
 			}
 			scope = body[start:end]
 		}
-		start, end, ok := scanKeyValue(scope, modelKeyBytes)
+		start, end, ok := scanKeyValue(scope, target.key)
 		if !ok {
 			continue
 		}

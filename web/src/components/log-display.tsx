@@ -75,6 +75,7 @@ export const FORMAT_LABELS: Readonly<Record<string, string>> = {
   'openai-images': 'OpenAI Images',
   'openai-search': 'OpenAI Search',
   anthropic: 'Anthropic',
+  gemini: 'Gemini',
 } satisfies Record<RequestFormat, string>
 
 export const fmtDuration = (ms: number): string => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`)

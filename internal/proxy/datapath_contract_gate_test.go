@@ -52,7 +52,11 @@ const (
 	// 宿主工具计费性能精化（spec 2026-11-29 §4.10）：新增非测试源
 	// responses_frame.go（帧分类器唯一实现，纯字节判据、不碰 api.Selection/句柄）
 	// ⇒ 文件 56 → 57；契约/句柄位点不变。
-	datapathScanFiles     = 57
+	// gemini 客户端面（spec gemini-client-chat §4.4/§4.2）：新增非测试源
+	// gemini.go（鉴权归一 + body 预处理 + 帧编码）与 errors_envelope.go（格式感知
+	// 信封的唯一写出层）⇒ 文件 57 → 59；两者都不碰 api.Selection/句柄，契约/句柄
+	// 位点不变。
+	datapathScanFiles     = 59
 	datapathContractSites = 94
 	datapathReleaseSites  = 39
 	datapathHandleCalls   = 51

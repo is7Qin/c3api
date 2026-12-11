@@ -132,7 +132,7 @@ func (p *Proxy) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	identity := api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: false}
 	sel, plan, attempt, err := p.selectWithPlan(groupID, domain.FormatOpenAIResponses, reqModel, identity)
 	if err != nil {
-		p.handleSelectError(w, err)
+		p.handleSelectError(w, err, domain.FormatOpenAISearch)
 		p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", domain.FormatOpenAISearch, statusFor(err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(err))
 		return
 	}

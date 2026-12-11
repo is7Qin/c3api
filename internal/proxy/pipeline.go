@@ -66,7 +66,7 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	meta, ok := p.auth.Authenticate(r)
 	if !ok {
 		p.inflight.Add(-1)
-		writeErr(w, errInvalidKey)
+		writeGatewayTypeError(w, format, errInvalidKey)
 		// 401 鉴权失败转 recordRejected（无效 key 洪水残留向量——
 		// 401 也进 err_logs 错误审计，不再走 usage_logs 明细路径）。
 		p.recordRejected(r.Context(), reqID, 0, 0, "", "", format, http.StatusUnauthorized, domain.ErrAuth, 0, usageTuple{}, start, errInvalidKey.msg)
@@ -83,7 +83,7 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	// 未设置额度 key 短路零成本；预算耗尽 → gate 内 DB 复核认领后再判定）
 	if p.cfg.BillingCapture && meta.HasQuota && p.auth.QuotaExhausted(meta) {
 		p.inflight.Add(-1)
-		writeErr(w, errQuotaExhausted)
+		writeGatewayTypeError(w, format, errQuotaExhausted)
 		p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusTooManyRequests, domain.Err429, 0, usageTuple{}, start, errQuotaExhausted.msg)
 		return nil, nil, 0, false
 	}
@@ -107,7 +107,7 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 		}
 		if precheckBalance && (!ok || bal <= 0) && p.bill.Balances.EffectiveMultiplier(meta.UserID, groupID) != 0 {
 			p.inflight.Add(-1)
-			writeErr(w, errInsufficientBalance)
+			writeGatewayTypeError(w, format, errInsufficientBalance)
 			p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errInsufficientBalance.msg)
 			return nil, nil, 0, false
 		}
@@ -117,7 +117,7 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	level, ok := p.auth.Acquire(meta)
 	if !ok {
 		p.inflight.Add(-1)
-		writeErr(w, errConcurrency)
+		writeGatewayTypeError(w, format, errConcurrency)
 		p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusTooManyRequests, domain.Err429, 0, usageTuple{}, start, errConcurrency.msg)
 		return nil, nil, 0, false
 	}
@@ -513,7 +513,7 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 			if _, isWS := sink.(*wsSink); isWS {
 				sink.writeUpstreamRejection(w, st, status, []byte(msg))
 			} else {
-				writeJSON(w, status, map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error"}})
+				writeUpstreamTypeError(w, st.format, status, msg)
 			}
 		} else {
 			sink.writeUpstreamRejection(w, st, status, respBody)
@@ -598,27 +598,25 @@ func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, f
 		if _, isWS := sink.(*wsSink); isWS {
 			sink.writeExhausted(w, st, status, msg)
 		} else {
-			writeJSON(w, status, map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error"}})
+			writeUpstreamTypeError(w, st.format, status, msg)
 		}
 	} else if len(lastBody) > 0 {
 		if _, isWS := sink.(*wsSink); isWS {
 			sink.writeExhausted(w, st, status, string(lastBody))
 		} else {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(status)
-			_, _ = w.Write(lastBody)
+			writePassthrough(w, st.format, status, lastBody, "")
 		}
 	} else if lastErrMsg != "" {
 		if _, isWS := sink.(*wsSink); isWS {
 			sink.writeExhausted(w, st, status, lastErrMsg)
 		} else {
-			writeJSON(w, status, map[string]any{"error": map[string]any{"message": lastErrMsg, "type": "upstream_error"}})
+			writeUpstreamTypeError(w, st.format, status, lastErrMsg)
 		}
 	} else {
 		if _, isWS := sink.(*wsSink); isWS {
 			sink.writeExhausted(w, st, status, "all upstream attempts failed")
 		} else {
-			writeErr(w, &formatError{status: status, msg: "all upstream attempts failed"})
+			writeGatewayTypeError(w, st.format, &formatError{status: status, msg: "all upstream attempts failed"})
 		}
 	}
 }
@@ -626,20 +624,13 @@ func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, f
 // httpSink HTTP 信封收尾（chat/search 共用；无状态——w 经方法参数流入）。
 type httpSink struct{}
 
-func (s *httpSink) writeUpstreamRejection(w http.ResponseWriter, _ attemptState, code int, body []byte) {
-	if len(body) > 0 {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(code)
-		_, _ = w.Write(body)
-	} else {
-		writeJSON(w, code, map[string]any{"error": map[string]any{
-			"message": "upstream rejected request", "type": "upstream_error",
-		}})
-	}
+func (s *httpSink) writeUpstreamRejection(w http.ResponseWriter, st attemptState, code int, body []byte) {
+	// 4xx 原文透传的唯一 HTTP 落点（gemini 分支改 google 信封、不透 chat 原文）。
+	writePassthrough(w, st.format, code, body, "")
 }
 
-func (s *httpSink) writePrecheckRejected(w http.ResponseWriter, _ attemptState) {
-	writeErr(w, errNoPrice)
+func (s *httpSink) writePrecheckRejected(w http.ResponseWriter, st attemptState) {
+	writePrecheckError(w, st.format)
 }
 
 func (s *httpSink) writeExhausted(w http.ResponseWriter, _ attemptState, status int, msg string) {

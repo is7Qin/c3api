@@ -640,7 +640,10 @@ var (
 	nullBytes                 = []byte("null")
 	// handleFormat 单遍提取键（spec 2026-08-16-single-pass-parse-design：scanKeys
 	// 一次提 stream/model/service_tier 三键——值判定与 gjson Type 语义等价）
-	streamKeyBytes      = []byte("stream")
-	modelKeyBytes       = []byte("model")
-	serviceTierKeyBytes = []byte("service_tier")
+	streamKeyBytes = []byte("stream")
+	modelKeyBytes  = []byte("model")
+	// modelVersionKeyBytes gemini 客户端的模型名落点（与 `model` 同源改写；
+	// `modelKeyBytes` 是**精确键比较**，匹配不到 `modelVersion`）。
+	modelVersionKeyBytes = []byte("modelVersion")
+	serviceTierKeyBytes  = []byte("service_tier")
 )

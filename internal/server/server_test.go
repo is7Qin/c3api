@@ -259,6 +259,42 @@ func TestInflightLimiterRejects(t *testing.T) {
 	require.Zero(t, s.inflight.Load())
 }
 
+// A4b（spec gemini-client-chat §4.2）：`/v1beta/*` 必须挂进 AI 面，且与 `/v1/*`
+// 同属一个 inflightLimiter 组——未挂载则 gemini 客户端直接 404（路由不可达），
+// 漏挂到组外则绕过在途上限（超限不 429，是真实过载风险）。
+func TestGeminiV1BetaMountedUnderInflightLimiter(t *testing.T) {
+	release := make(chan struct{})
+	ai := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.WriteHeader(200)
+	})
+	const geminiPath = "/v1beta/models/gemini-2.5-pro:generateContent"
+	s := NewServer(Options{MaxInflight: 1, AIHandler: ai})
+
+	firstDone := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, geminiPath, nil)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		firstDone <- rec.Code
+	}()
+	for s.inflight.Load() < 1 { // 等首请求进入 limiter
+		runtime.Gosched()
+	}
+
+	// 第二个 gemini 请求命中同一个 limiter ⇒ 429 + Retry-After（不是 404、不是阻塞）。
+	req := httptest.NewRequest(http.MethodPost, geminiPath, nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusTooManyRequests, rec.Code,
+		"`/v1beta/*` 必须与 `/v1/*` 同组在途限流（404=未挂载，200=绕过限流）")
+	require.Equal(t, "1", rec.Header().Get("Retry-After"))
+
+	close(release)
+	require.Equal(t, http.StatusOK, <-firstDone, "/v1beta 请求必须真的进入 AIHandler")
+	require.Zero(t, s.inflight.Load())
+}
+
 // 契约回归（b881526）：server 包不再有 MaxInflight==0 → 50000 兜底——归一
 // 唯一归 config.EffectiveMaxInflight（cmd/server 装配时传入 effective 值）。
 // Options 零值 = AI 组全拒 429，测试 fixture 必须显式设值（见本文件其余用例）。
