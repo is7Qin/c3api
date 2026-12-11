@@ -291,6 +291,15 @@ export class ApiClient {
   getGroupAssignments = (id: number) => this.request<components['schemas']['GroupAssignmentsResponse']>(`/groups/${id}/assignments`)
   getUserGroups = (id: number) => this.request<components['schemas']['UserGroupsResponse']>(`/users/${id}/groups`)
   setUserGroups = (id: number, b: components['schemas']['UserGroupsBody']) => this.request<components['schemas']['UserGroupsResponse']>(`/users/${id}/groups`, { method: 'PUT', body: JSON.stringify(b) })
+  // —— 组织政策轴（spec 2026-12-12-org-shared-balance P1，/app/organizations）——
+  // 成员与组织级分组授予都是**替换式**（未列出即移除/撤销，空数组 = 清空授予）；
+  // 倍率在 API 边界是正常值（1.5 = ×1.5），内部万分数由 handler 换算。
+  listOrganizations = () => this.request<components['schemas']['Organization'][]>('/organizations')
+  createOrganization = (b: components['schemas']['OrganizationCreate']) => this.request<components['schemas']['Organization']>('/organizations', { method: 'POST', body: JSON.stringify(b) })
+  getOrganization = (id: number) => this.request<components['schemas']['OrganizationDetail']>(`/organizations/${id}`)
+  patchOrganization = (id: number, b: components['schemas']['OrganizationPatch']) => this.request<components['schemas']['Organization']>(`/organizations/${id}`, { method: 'PATCH', body: JSON.stringify(b) })
+  setOrganizationMembers = (id: number, b: components['schemas']['OrganizationMembersBody']) => this.request<components['schemas']['OrganizationMembersResponse']>(`/organizations/${id}/members`, { method: 'PUT', body: JSON.stringify(b) })
+  setOrganizationGroupAssignments = (id: number, b: components['schemas']['OrganizationGroupAssignmentsBody']) => this.request<components['schemas']['OrganizationGroupAssignmentsResponse']>(`/organizations/${id}/group-assignments`, { method: 'PUT', body: JSON.stringify(b) })
   // —— 密钥（管理端脱敏搜索列表——不含 key 明文；/app/logs 筛选候选消费；
   //     user_id/group_id 关联收窄：已选筛选条件下候选限缩到该用户/分组）——
   listKeys = (p?: { limit?: number; offset?: number; name?: string; user_id?: number; group_id?: number; sort?: string; order?: 'asc' | 'desc' }) => this.request<components['schemas']['AdminKeyListResponse']>('/keys', { params: toQuery(p) })

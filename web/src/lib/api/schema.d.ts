@@ -621,6 +621,82 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/organizations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 组织列表（platform_admin；V1 组织数很少，不做分页） */
+        get: operations["GetOrganizations"];
+        put?: never;
+        /** 建组织（platform_admin；name 不唯一——身份是 id） */
+        post: operations["PostOrganizations"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organizations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 组织详情（platform_admin）：组织行 + 成员 + 组织级分组授予一次带回（编辑器回显） */
+        get: operations["GetOrganizationsId"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** 改名/禁停（platform_admin；status=disabled 即 kill switch：授予与倍率权益整体失效） */
+        patch: operations["PatchOrganizationsId"];
+        trace?: never;
+    };
+    "/organizations/{id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** 替换成员（platform_admin；未列出即移除，owner 必须在列表内且唯一） */
+        put: operations["PutOrganizationsIdMembers"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organizations/{id}/group-assignments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** 替换组织级分组授予（platform_admin；未列出即撤销，空数组 = 清空） */
+        put: operations["PutOrganizationsIdGroupAssignments"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/settings": {
         parameters: {
             query?: never;
@@ -6462,6 +6538,92 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /** @description 组织（workspace-lite 政策轴；spec 2026-12-12-org-shared-balance P1）。name 只做展示、**不唯一**——身份是 id。 */
+        Organization: {
+            /** Format: int64 */
+            ID: number;
+            Name: string;
+            /**
+             * @description active = 正常；disabled = kill switch（该组织的分组授予与倍率权益整体失效）
+             * @enum {string}
+             */
+            Status: "active" | "disabled";
+            /**
+             * Format: int64
+             * @description 创建者 user_id；0 = 静态管理 token
+             */
+            CreatedBy: number;
+            /** Format: date-time */
+            CreatedAt: string;
+            /** Format: date-time */
+            UpdatedAt: string;
+        };
+        OrganizationCreate: {
+            /** @description 组织名（只做展示，允许重名） */
+            name: string;
+        };
+        OrganizationPatch: {
+            name?: string;
+            /**
+             * @description disabled 即 kill switch（授予与倍率权益整体失效）
+             * @enum {string}
+             */
+            status?: "active" | "disabled";
+        };
+        OrganizationMember: {
+            /** Format: int64 */
+            org_id: number;
+            /** Format: int64 */
+            user_id: number;
+            /** @enum {string} */
+            role: "owner" | "member";
+            /**
+             * @description removed = 软移除（行保留，不再算成员）
+             * @enum {string}
+             */
+            status: "active" | "removed";
+            /** Format: date-time */
+            created_at?: string;
+            /** Format: date-time */
+            updated_at?: string;
+        };
+        OrganizationGroupAssignment: {
+            /** Format: int64 */
+            group_id: number;
+            /**
+             * Format: double
+             * @description 该组对组织成员的专属倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算）。null = 授予但**不改价格**（回退组默认）
+             */
+            price_multiplier?: number | null;
+            /** Format: date-time */
+            created_at?: string;
+            /** Format: date-time */
+            updated_at?: string;
+        };
+        OrganizationDetail: {
+            organization: components["schemas"]["Organization"];
+            members: components["schemas"]["OrganizationMember"][];
+            group_assignments: components["schemas"]["OrganizationGroupAssignment"][];
+        };
+        OrganizationMembersBody: {
+            /**
+             * Format: int64
+             * @description owner 必填且必须出现在 user_ids 里（一个组织同时只有一个 active owner）
+             */
+            owner_user_id: number;
+            /** @description 替换语义：完整成员列表（未列出即移除；空数组非法——至少有 owner）；重复 id 去重 */
+            user_ids: number[];
+        };
+        OrganizationMembersResponse: {
+            members: components["schemas"]["OrganizationMember"][];
+        };
+        OrganizationGroupAssignmentsBody: {
+            /** @description 替换语义：完整授予列表（未列出即撤销；空数组 = 清空）；重复 group_id 去重 */
+            group_assignments: components["schemas"]["OrganizationGroupAssignment"][];
+        };
+        OrganizationGroupAssignmentsResponse: {
+            group_assignments: components["schemas"]["OrganizationGroupAssignment"][];
+        };
     };
     responses: {
         /** @description 错误响应 */
@@ -7794,6 +7956,156 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GroupAssignmentsResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetOrganizations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 组织列表（id 升序） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Organization"][];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostOrganizations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationCreate"];
+            };
+        };
+        responses: {
+            /** @description 创建后的组织 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Organization"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetOrganizationsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 组织详情 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationDetail"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PatchOrganizationsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationPatch"];
+            };
+        };
+        responses: {
+            /** @description 变更后的组织（两字段都缺省 = 原样回显） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Organization"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PutOrganizationsIdMembers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationMembersBody"];
+            };
+        };
+        responses: {
+            /** @description 替换后的成员列表（owner 排前） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationMembersResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PutOrganizationsIdGroupAssignments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationGroupAssignmentsBody"];
+            };
+        };
+        responses: {
+            /** @description 替换后的授予列表（group_id 升序） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationGroupAssignmentsResponse"];
                 };
             };
             default: components["responses"]["Error"];

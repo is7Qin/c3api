@@ -199,6 +199,7 @@ export default {
     "proxies": "出口代理",
     "users": "用户",
     "groups": "分组",
+    "organizations": "组织",
     "logs": "日志",
     "stats": "统计",
     "rules": "规则",
@@ -210,6 +211,39 @@ export default {
     "settings": "系统设置",
     "ops": "运维状态",
     "supplierWorkbench": "结算工作台"
+  },
+  "organizations": {
+    "title": "组织",
+    "subtitle": "成员集合与组织级分组倍率（付款与额度在后续阶段）",
+    "new": "新建组织",
+    "newHint": "名称只做展示，允许重名——身份是 id。",
+    "created": "组织已创建",
+    "saved": "组织已更新",
+    "empty": "还没有组织",
+    "editorTitle": "编辑组织",
+    "editorHint": "保存时成员与分组授予整体替换：未列出的条目会被移除。",
+    "owner": "owner 用户 id",
+    "ownerHint": "owner 恰好一个，且必须出现在成员列表里。",
+    "members": "成员用户 id",
+    "membersHint": "逗号或空格分隔；最多 100 名成员。",
+    "assignments": "分组授予",
+    "assignmentsEmpty": "还没有授予任何分组",
+    "assignmentsHint": "分组倍率作用于该组织的全部成员；倍率留空 = 授予该组但不改价格。",
+    "addAssignment": "添加分组",
+    "groupId": "分组 id",
+    "multiplier": "倍率",
+    "multiplierPlaceholder": "1 = ×1",
+    "status": {
+      "active": "正常",
+      "disabled": "已停用"
+    },
+    "table": {
+      "id": "ID",
+      "name": "名称",
+      "status": "状态",
+      "createdAt": "创建时间",
+      "actions": "操作"
+    }
   },
   "managementKeys": {
     "title": "管理密钥",

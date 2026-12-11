@@ -1,10 +1,10 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
 import { Link, Outlet, useLocation } from 'react-router-dom'
 import { motion } from 'framer-motion'
-import { LayoutDashboard, Boxes, Users, UserCog, FolderOpen, FileText, BarChart3, ScrollText, Ticket, Coins, Settings, KeyRound, Cpu, Menu, Wallet, HandCoins, Network, CreditCard, Receipt, Landmark, Target } from 'lucide-react'
+import { LayoutDashboard, Boxes, Users, UserCog, FolderOpen, FileText, BarChart3, ScrollText, Ticket, Coins, Settings, KeyRound, Cpu, Menu, Wallet, HandCoins, Network, CreditCard, Receipt, Landmark, Target, Building2 } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { userApi } from '@/lib/api/client'
@@ -68,6 +68,7 @@ const adminNav: readonly StaticNavItem[] = [
   { to: '/app/probe-rules', key: 'nav.probeRules', icon: Target },
   { to: '/app/users', key: 'nav.users', icon: UserCog },
   { to: '/app/groups', key: 'nav.groups', icon: FolderOpen },
+  { to: '/app/organizations', key: 'nav.organizations', icon: Building2 },
   { to: '/app/logs', key: 'nav.logs', icon: FileText },
   { to: '/app/stats', key: 'nav.stats', icon: BarChart3 },
   { to: '/app/redemption-codes', key: 'nav.redemptions', icon: Ticket },

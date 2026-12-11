@@ -199,6 +199,7 @@ export default {
     "proxies": "Egress proxies",
     "users": "Users",
     "groups": "Groups",
+    "organizations": "Organizations",
     "logs": "Logs",
     "stats": "Stats",
     "rules": "Rules",
@@ -210,6 +211,39 @@ export default {
     "settings": "Settings",
     "ops": "Ops",
     "supplierWorkbench": "Settlement Workbench"
+  },
+  "organizations": {
+    "title": "Organizations",
+    "subtitle": "Member sets and organization-level group multipliers (payment and budgets arrive in a later phase)",
+    "new": "New organization",
+    "newHint": "The name is for display only — two organizations may share a name; the id is the identity.",
+    "created": "Organization created",
+    "saved": "Organization updated",
+    "empty": "No organizations yet",
+    "editorTitle": "Edit organization",
+    "editorHint": "Members and group assignments are replaced as a whole on save: anything not listed is removed.",
+    "owner": "Owner user id",
+    "ownerHint": "Exactly one owner, and it must appear in the member list.",
+    "members": "Member user ids",
+    "membersHint": "Comma or space separated; up to 100 members.",
+    "assignments": "Group assignments",
+    "assignmentsEmpty": "No group granted yet",
+    "assignmentsHint": "Per-group multiplier applies to every member of this organization. Leave the multiplier blank to grant the group without changing its price.",
+    "addAssignment": "Add group",
+    "groupId": "Group id",
+    "multiplier": "Multiplier",
+    "multiplierPlaceholder": "1 = ×1",
+    "status": {
+      "active": "Active",
+      "disabled": "Disabled"
+    },
+    "table": {
+      "id": "ID",
+      "name": "Name",
+      "status": "Status",
+      "createdAt": "Created at",
+      "actions": "Actions"
+    }
   },
   "managementKeys": {
     "title": "Management Keys",

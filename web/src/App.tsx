@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
@@ -31,6 +31,7 @@ import Templates from '@/pages/templates'
 import Accounts from '@/pages/accounts'
 import Users from '@/pages/users'
 import Groups from '@/pages/groups'
+import Organizations from '@/pages/organizations'
 import Logs from '@/pages/logs'
 import Stats from '@/pages/stats'
 import Rules from '@/pages/rules'
@@ -82,6 +83,9 @@ const router = createBrowserRouter([
           { path: 'proxies', element: <Proxies /> },
           { path: 'users', element: <Users /> },
           { path: 'groups', element: <Groups /> },
+          // 组织政策轴（spec 2026-12-12-org-shared-balance P1）：组织身份/成员/
+          // 组织级分组授予；付款与额度（P2-P4）不在本页。
+          { path: 'organizations', element: <Organizations /> },
           { path: 'logs', element: <Logs /> },
           { path: 'stats', element: <Stats /> },
           { path: 'rules', element: <Rules /> },
