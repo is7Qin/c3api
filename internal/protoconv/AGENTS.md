@@ -82,6 +82,11 @@
     `emptyObjectSchema`（`{"type":"object"}`，与 `chat→mess`/`resp→mess` 逐字一致）——
     整键不发会让 Anthropic 400（P6 评审 Important；`TestGeminiToMessZeroArgToolParity`
     跨三方向对照）。
+  - **权威 args 之后的分片不拼接但要计数**：`content_block_start.content_block.input` 给了
+    **非空对象** ⇒ 置 `argsDone`（其后 `input_json_delta` 不再拼，否则拼坏权威值），
+    被覆盖的分片计 `frame_after_terminal`（同族先例 `gemini_resp_stream.go` 的
+    `function_call_arguments.delta`，同键同口径；静默 `return` 是错的——
+    `TestGeminiToMessStreamDeltaAfterAuthoritativeInput` 两个方向都钉）。
   - **`messages` 非空是硬约束**：`contents` 非空但整轮无可承载 part（如只有 `fileData`）
     ⇒ `finish()` 返回 `errGeminiRequest`（本地 400 INVALID_ARGUMENT），不产
     `messages: []` 去换上游 400（P6 评审 Minor；`TestGeminiToMessRequestEmptyMessagesRejected`）。

@@ -128,12 +128,18 @@ func (m *StreamMapper) mapMessToGemini(name string, data []byte) ([]byte, bool) 
 			return m.geminiPartFrame(map[string]any{"text": d, "thought": true})
 		case "input_json_delta":
 			// partial_json 是分片，攒到终止帧一次性给出（与 chat/resp 源同口径）。
-			// `argsDone` 已置（start 给了全量 input）：以 start 为准，不再拼分片。
 			if d, ok := str(delta, "partial_json"); ok && d != "" {
 				b := m.geminiRespToolSlot(intOr0(ev, "index"))
-				if !b.argsDone {
-					b.args += d
+				if b.argsDone {
+					// 权威 args 已到（`content_block_start.input` 已给全量对象，
+					// 之后仍来分片的非规范上游）：不再拼接，否则会把权威值拼坏。
+					// 丢弃必须可见——与 T2a 的同形先例
+					// （`gemini_resp_stream.go` 的 function_call_arguments.delta）
+					// 同键同口径。
+					noteRespDrop(m.dir, "frame_after_terminal")
+					return nil, true
 				}
+				b.args += d
 			}
 			return nil, true
 		case "signature_delta":
