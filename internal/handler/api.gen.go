@@ -128,6 +128,7 @@ const (
 	ChatToMess   GroupProtocolConvert = "chat_to_mess"
 	ChatToResp   GroupProtocolConvert = "chat_to_resp"
 	GeminiToChat GroupProtocolConvert = "gemini_to_chat"
+	GeminiToResp GroupProtocolConvert = "gemini_to_resp"
 	MessToChat   GroupProtocolConvert = "mess_to_chat"
 	MessToResp   GroupProtocolConvert = "mess_to_resp"
 	RespToChat   GroupProtocolConvert = "resp_to_chat"
@@ -1469,7 +1470,7 @@ type GroupCreate struct {
 	// PriceMultiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0）
 	PriceMultiplier *float64 `json:"price_multiplier"`
 
-	// ProtocolConvert 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向
+	// ProtocolConvert 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对 / gemini 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向
 	ProtocolConvert *[]GroupProtocolConvert `json:"protocol_convert,omitempty"`
 
 	// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。档位键的大小写变体按 JSON 字段名折叠等价接受（如 Priority）；未知键/别名/含空白键 → 400。跨档位唯一、总数 ≤1000；非数组值/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
@@ -1515,7 +1516,7 @@ type GroupPriceOverrideUpsert struct {
 // GroupPriceOverrideUpsertMode 自立价基底 mode：仅当全局 price_entries 无该模型时允许非空，且要求恰好一条完整的无条件规则（排最后）；有全局基底时传值会被归一为 null（不报错）
 type GroupPriceOverrideUpsertMode string
 
-// GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat；gemini_to_chat = Gemini 原生协议（/v1beta/models/{model}:generateContent）→ chat。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
+// GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat；gemini_to_chat = Gemini 原生协议（/v1beta/models/{model}:generateContent）→ chat；gemini_to_resp = Gemini 原生协议 → OpenAI Responses。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
 type GroupProtocolConvert string
 
 // GroupVisibility defines model for GroupVisibility.
