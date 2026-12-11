@@ -402,9 +402,11 @@ func TestConvertedCodexStepIdentityDrivesWindow(t *testing.T) {
 	// windowSpan ∈ [48,96]（codexsdk/windowSpan），100 次成功推进必跨至少一窗。
 	const n = 100
 	for i := range n {
-		// **流式**请求：A9 的 usage 门与 StepIdentity 都在流式收尾路径上
-		// （非流式 codex 车道是另一条聚合路径，见报告影响面）。
-		rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`, nil)
+		// **非流式**请求（BASE 原形，P7 评审 #1）：本用例钉的是非流式 codex 聚合
+		// 路径上的身份/退休推进（codex_responses_http.go 的 StepIdentity 调用点），
+		// 而 A9 的流式面另有 `TestConvertedCodexIncompleteStepsIdentity` 覆盖
+		// ——改成流式会让这条既有覆盖归零。
+		rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`, nil)
 		require.Equal(t, http.StatusOK, rec.Code, "第 %d 次请求 body=%s", i, rec.Body.String())
 	}
 	require.Equal(t, n, upc.callsN())

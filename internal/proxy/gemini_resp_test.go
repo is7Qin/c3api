@@ -275,7 +275,7 @@ func TestGeminiRespNonStreamFailedEnvelope(t *testing.T) {
 	rec := httptest.NewRecorder()
 	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:generateContent", geminiBody))
 
-	// 换号重试：单账号 ⇒ 尝试次数 = FailoverAttempts（2），之后收口。
+	// 单账号只拨 1 次即收口（无可换账号）；两账号的换号重试见下一条用例。
 	require.GreaterOrEqual(t, up.calls, 1, "failed 必须走重试路径（至少拨一次上游）")
 	body := rec.Body.Bytes()
 	require.NotEqual(t, http.StatusOK, rec.Code, "failed 不得以 200 直出（会失去 failover）：%s", rec.Body.String())

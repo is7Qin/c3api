@@ -252,6 +252,14 @@ func TestGeminiToRespRequestTools(t *testing.T) {
 		"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["f","g"]}}}`)
 	require.Equal(t, `"required"`, gjson.GetBytes(out, "tool_choice").Raw)
 	require.Equal(t, []string{"allowedFunctionNames"}, reqDropFields(t))
+
+	// ANY + **空数组**：没有可丢失的信息（语义等价 required）⇒ 不计数
+	// （spec §4.3 是「ANY + 多名单才计」；P7 评审 #2）。
+	ResetDropCounts()
+	out = convGeminiRespRequest(t, `{"contents":[{"parts":[{"text":"q"}]}],
+		"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":[]}}}`)
+	require.Equal(t, `"required"`, gjson.GetBytes(out, "tool_choice").Raw)
+	require.Empty(t, reqDropFields(t), "空名单不计 allowedFunctionNames")
 }
 
 // TestGeminiToRespRequestAllDropKeys A5：22 个请求面丢弃键**每个至少一条断言**
