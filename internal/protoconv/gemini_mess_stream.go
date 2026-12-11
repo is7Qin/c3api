@@ -4,6 +4,8 @@
 
 package protoconv
 
+import "encoding/json"
+
 // mapMessToGemini Anthropic Messages 的 SSE 事件 → Gemini GenerateContentResponse
 // 的**裸 JSON 对象**字节（spec gemini-to-mess §4.4）。
 //
@@ -65,8 +67,33 @@ func (m *StreamMapper) mapMessToGemini(name string, data []byte) ([]byte, bool) 
 			// 给出；槽键 = Mess 的 content index（并行调用按 index 归并，终端帧再按
 			// key 升序输出）。
 			b := m.geminiRespToolSlot(intOr0(ev, "index"))
+			// `tool_use.id` 在 gemini 的 functionCall 里没有载体（请求面按 name +
+			// 出现序回配）⇒ 丢弃必须**可见**。非流式（`messToolUseToGeminiPart`）
+			// 一直计这个键，流式漏了会让同方向同一响应在 `:generateContent` 与
+			// `:streamGenerateContent` 两面的 `drops` 对不上（P7 评审 Important）。
+			// 键属既有 31 集，A12 的分母不变。
+			if id, ok := str(block, "id"); ok && id != "" {
+				noteRespDrop(m.dir, "tool_call_id")
+			}
 			if name, ok := str(block, "name"); ok && name != "" {
 				b.name = name
+			}
+			// 非规范但合法的上游：可能在 start 就给**全量** `input`（官方形态是
+			// start 给空对象、正文走 input_json_delta）。只认**非空对象**——`{}`
+			// 是官方 start 形态，不能因此压掉后续 delta。有此回落时置 `argsDone`，
+			// 终止帧 args 与 delta 累积路径逐字一致（否则同一上游响应在两个
+			// 端点上参数会不同，且不可见）。
+			if in, ok := block["input"].(map[string]any); ok {
+				if len(in) > 0 && b.args == "" {
+					if raw, err := json.Marshal(in); err == nil {
+						b.args = string(raw)
+						b.argsDone = true
+					}
+				}
+			} else if _, exists := block["input"]; exists && b.args == "" {
+				// 非对象 input：官方 tool_use.input 必须是对象 ⇒ 计一次
+				// （与非流式 `messToolUseToGeminiPart` 同口径）。
+				noteRespDrop(m.dir, "tool_arguments_nonjson")
 			}
 		case "thinking":
 			// 记 thought 位：非规范上游可能把思考正文发成 text_delta（而不是
@@ -101,9 +128,12 @@ func (m *StreamMapper) mapMessToGemini(name string, data []byte) ([]byte, bool) 
 			return m.geminiPartFrame(map[string]any{"text": d, "thought": true})
 		case "input_json_delta":
 			// partial_json 是分片，攒到终止帧一次性给出（与 chat/resp 源同口径）。
+			// `argsDone` 已置（start 给了全量 input）：以 start 为准，不再拼分片。
 			if d, ok := str(delta, "partial_json"); ok && d != "" {
 				b := m.geminiRespToolSlot(intOr0(ev, "index"))
-				b.args += d
+				if !b.argsDone {
+					b.args += d
+				}
 			}
 			return nil, true
 		case "signature_delta":

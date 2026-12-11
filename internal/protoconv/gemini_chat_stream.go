@@ -19,13 +19,15 @@ import (
 // 状态，**不并进 chatToolCall**（那会把三条目标协议的形状混成一个）。
 type geminiToolCall struct {
 	// key 调用在**源协议里的位置**（chat 源 = tool_calls[].index / 到达序；
-	// resp 源 = output_index）。终止帧按 key 升序输出：Gemini 客户端按 parts
+	// resp 源 = output_index；mess 源 = content block 的 `index`）。终止帧按 key
+	// 升序输出：Gemini 客户端按 parts
 	// 顺序认"第几个调用"，并行调用的分片可能乱序到达（spec §4.6）。
 	key  int64
 	id   string // chat 的 call id（仅用于分片归并，不下发）
 	name string
 	args string
-	// argsDone resp 源的 `function_call_arguments.done` 已给出**权威** args：
+	// argsDone 源侧已给出**权威** args（resp 源的 `function_call_arguments.done`、
+	// mess 源 `content_block_start.content_block.input` 的非空全量对象）：
 	// 之后的 delta / output_item.done 一律不再覆盖（非规范上游乱序也要稳住）。
 	argsDone bool
 }
@@ -231,8 +233,9 @@ func (m *StreamMapper) geminiChatFinish() []byte {
 		// 只有文本/思考的流在终止帧里没有新内容，`finishReason` 就够。
 		cand["content"] = map[string]any{"parts": parts, "role": "model"}
 	}
-	// finishReason：resp 源的终态事件已带 gemini 词汇（STOP / MAX_TOKENS / ...），
-	// 直接用它；chat 源才是 chat 词表（stop/length/...）→ geminiFinishReason。
+	// finishReason：**resp 源与 mess 源**的终态事件已带 gemini 词汇
+	// （STOP / MAX_TOKENS / ...），直接用它；chat 源才是 chat 词表
+	// （stop/length/...）→ geminiFinishReason。三个来源里只有 chat 需要换算。
 	// `gemFinish` 已有值就不能再走 chat 词表：把 `MAX_TOKENS` 喂给
 	// geminiFinishReason 会掉进 OTHER（它认的是 length）。
 	fr := m.gemFinish
