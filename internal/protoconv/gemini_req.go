@@ -94,10 +94,12 @@ var geminiReqIgnoredTop = map[string]bool{
 // 参数（spec §4.2.2 固定表）。计数入口与 chat 源同一个（`noteReqDrop(dir, key)`），
 // **不是**三张表的并集：每源一张，客户端传了什么只按本源的表判。
 //
-// 刻意不在表里的键（都走显式 case，不进"无载体"桶）：
-//   - `parallel_tool_calls` / `service_tier` / `store` / `metadata` —— 它们另有
-//     语义（前两者有独立计数键、后两者属于「有状态/无载体」的独立判定行）；
-//   - `top_k` —— resp 没有该键（chat 源的 top_k 也在表外，见 :34）。
+// 刻意不在表里的只有两个键：
+//   - `parallel_tool_calls` —— 有独立计数键，走 `resp_gemini_req.go` 的显式 case；
+//   - `top_k` —— resp 没有该键（chat/mess 的 top_k 也在各自表外，见 :34 与 mess 表注释）。
+//
+// `store` / `metadata` / `service_tier` **在表里**（走"无载体"桶）：resp 侧它们没有
+// 独立计数键，也不进有状态判定行（有状态字段只认 `respGeminiStatefulFields`）。
 var geminiReqIgnoredResp = map[string]bool{
 	"include": true, "truncation": true, "prompt_cache_key": true,
 	"max_tool_calls": true, "background": true, "store": true,

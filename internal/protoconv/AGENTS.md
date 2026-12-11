@@ -168,15 +168,18 @@
       只 400 不计数）；resp 表：`include`、`truncation`、`prompt_cache_key`、
       `max_tool_calls`、`background`、`store`、`metadata`、`service_tier`、`user`、
       `stream_options`。
-    - mess 显式：`thinking_replay`（assistant 的 `thinking`/`redacted_thinking` 块）、
-      `system_block`（非首块 system 折叠）、`document`、`image_empty`、`image_file`
-      （`source.type=file`）、`image_source`（未知 `source.type`）、`asst_image`、
-      `tool_result_block`、`tool_result_orphan`、`tool_arguments_nonjson`、
-      `server_tool_use`（非 custom 工具）、`tool_choice_unsupported`、`stop_truncated`
-      （`stop_sequences` 钳 5）、`messages_empty`、`block_unknown`、`response_format`、
-      **`top_k`**（§11-6 有意分叉：gemini 的 topK 是真载体，但只认 chat 源的语义）、
-      **`parallel_tool_calls`**（`tool_choice.disable_parallel_tool_use` 无载体）、
-      `reasoning_effort`；mess 表：`mcp_servers`、`container`、`betas`、`service_tier`、
+    - mess 显式（**20** 键）：① `thinking_replay`（assistant 的 `thinking` 块）、
+      ② `redacted_thinking`（assistant 的 `redacted_thinking` 块——**与 `thinking`
+      是两个键**，`geminiReqDropRedactedThinking` 独立登记）、③ `system_block`
+      （非首块 system 折叠）、④ `document`、⑤ `image_empty`、⑥ `image_file`
+      （`source.type=file`）、⑦ `image_source`（未知 `source.type`）、⑧ `asst_image`、
+      ⑨ `tool_result_block`、⑩ `tool_result_orphan`、⑪ `tool_arguments_nonjson`、
+      ⑫ `server_tool_use`（非 custom 工具）、⑬ `tool_choice_unsupported`、
+      ⑭ `stop_truncated`（`stop_sequences` 钳 5）、⑮ `messages_empty`、
+      ⑯ `block_unknown`、⑰ `response_format`、⑱ **`top_k`**（§11-6 有意分叉：
+      gemini 的 topK 是真载体，但只认 chat 源的语义）、⑲ **`parallel_tool_calls`**
+      （`tool_choice.disable_parallel_tool_use` 无载体）、⑳ `reasoning_effort`；
+      mess 表（6 键）：`mcp_servers`、`container`、`betas`、`service_tier`、
       `metadata`、`stream_options`。
     - **共享原语内的键（两源都会计）**：`geminiInlineImage` 的 `image_url_remote` /
       `image_data_mime`；`setThinkingFromEffort` + `geminiClampBudget` 的
