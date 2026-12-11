@@ -27,7 +27,11 @@
   `gw.closeArrayIfNeeded(out)` 只补 `]`、不补终止帧内容（终态已由 `[DONE]` 交付）。
   错误 `code` 由 `geminiErrorStatus` 归一
   （上游给过 4xx/5xx 原样用；`statusOf=0` 的传输层中断 → 超时 504 / 其余 502，
-  **禁止 code:0**）。HTTP 面错误信封唯一在 `errors_envelope.go`（6 个格式感知 helper：
+  **禁止 code:0**）。三个 gemini 目标方向（`gemini_to_chat` / `gemini_to_resp` /
+  `gemini_to_mess`）共用这一个写出器与三条闭合路径，**新增方向只加 `convertedCaller`
+  注册与 `isChatSource` 判定**，不写第二套帧编码（`internal/proxy/gemini_mess_test.go`
+  是"零 proxy 改动"的证据：两种编码 + 三条收尾路径 + net/gross 双口径）。
+  HTTP 面错误信封唯一在 `errors_envelope.go`（6 个格式感知 helper：
   非 gemini 原样走今天的写出函数、gemini 走 `{"error":{code,message,status}}`）；
   **禁止**新增 `geminiCaller`/`geminiSink`/第二份字段映射或用例计算。
 - `pipeline.go`：`guardPipeline`（鉴权→quota→余额预检→两级并发门→限流）与
