@@ -256,6 +256,15 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态（§3.3；写失败是客户端侧
 		// 事实，仍走失败出口）。
 		if terminalCloseOut(ctx, err, mapper.Done(), out.WriteFailed()) {
+			// 【P6b】这是**第三个收尾点**：relay 只在 `err == nil` 时调
+			// `cfg.Terminal`，所以「已发 `[DONE]` + 上游非常规终止」既没走
+			// `gw.close` 也没走 `errFrame` ⇒ gemini 数组模式少收尾 `]`
+			// （体成 `[{…},{…}` 且 200，`json.Valid=false`；A/B 各自实测复现）。
+			// 只补分隔符、不补终止帧内容（终态已由 `[DONE]` 那帧交付），
+			// `close` 的 `closed` 位保证与正常路径不会各写一次 `]`。
+			if isGemini {
+				gw.closeArrayIfNeeded(out)
+			}
 			err = nil
 		}
 		if ttft != nil {

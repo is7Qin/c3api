@@ -21,8 +21,9 @@ import (
 //   - gemini 分支写 google 信封
 //     `{"error":{"code":<int>,"message":M,"status":<GOOGLE_STATUS>}}`。
 //
-// 唯一入口纪律：除本文件与 `geminiStreamErrorFrame`（流内错误帧，见 gemini.go）
-// 之外，不得再写第二个 google 信封构造点。
+// 唯一入口纪律：除本文件与 `geminiErrorPayload`/`geminiWriteStreamError`（流内
+// 错误帧，经 `geminiFrameWriter` 编码，见 gemini.go）之外，不得再写第二个 google
+// 信封构造点。
 
 // geminiStatus HTTP 状态码 → google `error.status` 词（spec A18 的七个词 +
 // 其余按 google 官方 status 表）。未知码 → UNKNOWN（不吞成 INTERNAL：UNKNOWN

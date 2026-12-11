@@ -160,6 +160,11 @@ func geminiStreamInterval(interval time.Duration, array bool) time.Duration {
 type geminiFrameWriter struct {
 	array bool // JSON 数组模式（无 ?alt=sse）
 	open  bool // 数组已写出 `[`
+	// closed 数组的 `]` 已写出（`close` 与 `errFrame` 都置位）。**幂等位**：
+	// 收尾出口不止一个（正常 EOF 的 `sserelay.Config.Terminal`、【P6b】上游在
+	// 已发 `data: [DONE]` 后非常规终止时 caller 补的收尾）——没有这一位就可能
+	// 写出两个 `]`（`json.Valid=false`），有它则两处都安全可调。
+	closed bool
 }
 
 // sseFrame `data: <obj>\n\n`（Gemini 的流无 event 名）。
@@ -186,14 +191,18 @@ func (g *geminiFrameWriter) frame(obj []byte) []byte {
 }
 
 // close 终止帧（`obj` 可为 nil：mapper 已在 `[DONE]` 出过终止帧时 `Finish()`
-// 返回 nil，此时数组仍必须闭合）。
+// 返回 nil，此时数组仍必须闭合）。**幂等**：`]` 写过一次后再调用返回 nil。
 func (g *geminiFrameWriter) close(obj []byte) []byte {
+	if g.closed {
+		return nil
+	}
 	if !g.array {
 		if len(obj) == 0 {
 			return nil
 		}
 		return g.sseFrame(obj)
 	}
+	g.closed = true
 	out := make([]byte, 0, len(obj)+2)
 	if !g.open {
 		out = append(out, '[')
@@ -203,6 +212,31 @@ func (g *geminiFrameWriter) close(obj []byte) []byte {
 	}
 	out = append(out, obj...)
 	return append(out, ']')
+}
+
+// closeArrayIfNeeded 已提交的数组流若还差收尾 `]` 就补写一次并 flush。
+//
+// 只服务**异常收尾**：【P6b】上游发了 `data: [DONE]`（`mapper.Done()` 已 true）
+// 之后连接非常规终止（RST/截断/挂到 `UpstreamStreamTimeout`）⇒
+// `sserelay.Relay` 内部 `err != nil`，而它的终止帧调用是 `if err == nil &&
+// cfg.Terminal != nil`，于是 `Terminal`（→ `gw.close`）被跳过；caller 又把该读错
+// 当「已见终态」吞掉 ⇒ 体成 `[{…},{…}` 无 `]` 却以 200 下发。这里补上。
+//
+// 不会二次写：`close` 由 `closed` 位保证幂等，且本函数只写 `]`（`obj` 恒 nil），
+// 不产终止帧内容——终态内容已由 `[DONE]` 那帧交付。
+func (g *geminiFrameWriter) closeArrayIfNeeded(out *sserelay.Output) bool {
+	if !g.array || g.closed || !g.open || out.WriteFailed() {
+		return false
+	}
+	b := g.close(nil)
+	if len(b) == 0 {
+		return false
+	}
+	if _, err := out.WriteFrame(b); err != nil {
+		return false
+	}
+	_ = out.DrainFlush()
+	return true
 }
 
 // errFrame 已提交流的错误帧：**经本实例编码**（spec §5.4「写出层唯一」）。
@@ -216,9 +250,15 @@ func (g *geminiFrameWriter) close(obj []byte) []byte {
 // 不给 `buildErrorFrame` 加 gemini 分支：那个函数的 `event: error` 形态被
 // `client_error_frame_test.go` 钉住（其他客户端协议依赖它）。
 func (g *geminiFrameWriter) errFrame(obj []byte) []byte {
+	if g.closed {
+		// 收尾已发生（正常终止帧或补写的 `]`）：客户端已拿到合法 JSON，再追加
+		// 任何字节都会破坏它。
+		return nil
+	}
 	if !g.array {
 		return g.sseFrame(obj)
 	}
+	g.closed = true
 	out := g.frame(obj)
 	g.open = false
 	return append(out, ']')
@@ -252,5 +292,7 @@ func geminiErrorStatus(f streamFailure) int {
 
 // geminiWriteStreamError 已提交流的 gemini 错误帧**唯一**写出点。
 func geminiWriteStreamError(out *sserelay.Output, gw *geminiFrameWriter, msg string, status int) {
-	_ = out.WriteError(gw.errFrame(geminiErrorPayload(msg, status)))
+	if frame := gw.errFrame(geminiErrorPayload(msg, status)); len(frame) > 0 {
+		_ = out.WriteError(frame)
+	}
 }
