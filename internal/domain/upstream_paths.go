@@ -5,6 +5,12 @@
 package domain
 
 import (
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+
 	"github.com/is7qin/c3api/internal/credential"
 )
 
@@ -16,6 +22,13 @@ import (
 // 结尾），/v1 是协议段，由 ResolveUpstreamPath 在「走内置端点」时拼一次。默认
 // 值里不出现协议段，是因为它不属于配置面——custom 路径写什么就打什么，两者
 // 互不影响。
+//
+// `UpstreamPathGemini`（spec chat-to-gemini §4.1，第 8 键）是**唯一带占位符的
+// 键**：gemini 的模型名与动作都在路径里（`/v1beta/models/{model}:generateContent`），
+// 静态尾段表表达不了，故它不进 `upstreamDefaultTails`（那张表是「静态尾段」，
+// `probe_test.go:31` 断言恰好 7 键），默认值走 `UpstreamDefaultTplGemini`
+// 模板 + `ExpandUpstreamPath` 展开。`v1beta` 是 gemini 自己的协议段，由模板
+// 自带，展开器**不**再补 /v1。
 const (
 	UpstreamPathChat        UpstreamPathKey = "openai-chat"
 	UpstreamPathResponses   UpstreamPathKey = "openai-responses"
@@ -24,6 +37,7 @@ const (
 	UpstreamPathSearch      UpstreamPathKey = "openai-search"
 	UpstreamPathImagesGen   UpstreamPathKey = "openai-images.generations"
 	UpstreamPathImagesEdits UpstreamPathKey = "openai-images.edits"
+	UpstreamPathGemini      UpstreamPathKey = "gemini"
 )
 
 // UpstreamPathKey 是 template_ext.upstream_paths 的键类型（落库仍是原字符串）。
@@ -61,9 +75,18 @@ var upstreamPathFormats = map[string]RequestFormat{
 	string(UpstreamPathSearch):      FormatOpenAISearch,
 	string(UpstreamPathImagesGen):   FormatOpenAIImages,
 	string(UpstreamPathImagesEdits): FormatOpenAIImages,
+	// gemini 的路径键归 FormatGemini：它既是该键的归属格式（request_patch 的
+	// 格式层 / 探测面都按这个格式取），也是「第 8 键」唯一一处新增。
+	string(UpstreamPathGemini): FormatGemini,
 }
 
-// UpstreamPathFormat 键是否属于固定 7 键全集；返回该键绑定的请求格式。
+// UpstreamDefaultTplGemini gemini 上游路径**模板**（带两个占位符，不含前导
+// 斜杠；展开见 ExpandUpstreamPath）。与 7 个静态尾段刻意分离：静态度量表是
+// 「拼一次 /v1 + 尾段」，这里是「两次替换 + 补前导斜杠」，语义不同不可合并。
+const UpstreamDefaultTplGemini = "v1beta/models/{model}:{action}"
+
+// UpstreamPathFormat 键是否属于固定 8 键全集（7 个静态 + gemini 模板）；返回该键
+// 绑定的请求格式。
 func UpstreamPathFormat(key string) (RequestFormat, bool) {
 	f, ok := upstreamPathFormats[key]
 	return f, ok
@@ -87,6 +110,8 @@ func UpstreamPathKeyForFormat(f RequestFormat) (UpstreamPathKey, bool) {
 		return UpstreamPathResponsesWS, true
 	case FormatAnthropic:
 		return UpstreamPathAnthropic, true
+	case FormatGemini:
+		return UpstreamPathGemini, true
 	}
 	return "", false
 }
@@ -111,4 +136,157 @@ func ResolveUpstreamPath(ct credential.Type, up *TemplateUpstream, key UpstreamP
 		}
 	}
 	return "/v1/" + defaultTail
+}
+
+// ExpandUpstreamPath 取 gemini 上游最终拼进 URL 的路径（spec chat-to-gemini
+// §4.1/§4.3，**全仓唯一展开器**：proxy 热路径、探测执行共用本函数）。
+//
+// 与 ResolveUpstreamPath 的区别只有两点，都是为了 gemini 的路径形态：
+//   - 默认值是**模板**（`UpstreamDefaultTplGemini`，带 `{model}`/`{action}`）
+//     而不是静态尾段——gemini 把模型名与动作都放在路径里；
+//   - 展开后**补前导 `/`**（默认值不含前导斜杠，与静态尾段表同一约定）。
+//
+// 语义（与 ResolveUpstreamPath 逐条对齐，custom 门也不变）：
+//   - custom 且配置了 `gemini` 键 → 用该值当模板；
+//   - 其余（非 custom / 未配置 / up == nil / Paths == nil）→ 默认模板；
+//   - 覆盖值里既无 `{model}` 也无 `{action}` ⇒ **原样返回**（静态路径：允许
+//     运维指向代理前缀或固定端点，展开器不猜也不补斜杠）；
+//   - `{action}` → `generateContent` / `streamGenerateContent`（**单点决策**：
+//     动作只在这里按 stream 选一次）；`{model}` → `url.PathEscape(model)`
+//     （客户端可控，必须转义；PathEscape 对 `:`/`/` 都编码，避免模型名越出
+//     路径段）。
+//
+// 无 error 出口是**契约**（spec §6.2）：模板形态已在写面（ValidateUpstreamPath）
+// 校验，PathEscape 不会失败 ⇒ 数据面不新增错误分支，datapath 门禁的
+// Release 计数因此保持不变。
+func ExpandUpstreamPath(ct credential.Type, up *TemplateUpstream, model string, stream bool) string {
+	tpl := UpstreamDefaultTplGemini
+	if ct == credential.TypeCustom && up != nil && up.Paths != nil {
+		if v := up.Paths[string(UpstreamPathGemini)]; v != "" {
+			tpl = v
+		}
+	}
+	hasModel := strings.Contains(tpl, "{model}")
+	hasAction := strings.Contains(tpl, "{action}")
+	if !hasModel && !hasAction {
+		return tpl // 静态覆盖值：原样使用（与 ResolveUpstreamPath 的 custom 透传同义）
+	}
+	action := "generateContent"
+	if stream {
+		action = "streamGenerateContent"
+	}
+	// 热路径专项（占绝大多数请求）：默认模板 = 一次多操作数拼接（单次分配）+
+	// PathEscape（干净模型名零分配），比通用单遍展开少 1 次分配。语义与下面的
+	// 通用分支逐字节等价（`UpstreamDefaultTplGemini` 就是这个字面量）。
+	if tpl == UpstreamDefaultTplGemini {
+		return "/v1beta/models/" + url.PathEscape(model) + ":" + action
+	}
+	// 通用模板：单遍展开（一次 Grow + 一次 String ⇒ 1 次结果分配），不引入
+	// strings.Replacer（每请求构造会多 2 次分配）。
+	var b strings.Builder
+	b.Grow(len(tpl) + 32 + 3*len(model))
+	if !strings.HasPrefix(tpl, "/") {
+		b.WriteByte('/')
+	}
+	rest := tpl
+	for {
+		i := strings.IndexByte(rest, '{')
+		if i < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:i])
+		rest = rest[i:]
+		switch {
+		case strings.HasPrefix(rest, "{model}") && hasModel:
+			b.WriteString(url.PathEscape(model))
+			rest = rest[len("{model}"):]
+		case strings.HasPrefix(rest, "{action}") && hasAction:
+			b.WriteString(action)
+			rest = rest[len("{action}"):]
+		default:
+			// 未展开的花括号：写面已拒（ValidateUpstreamPath 的段白名单），这里
+			// 只原样透出，不 panic、不发明语义。
+			b.WriteByte('{')
+			rest = rest[1:]
+		}
+	}
+	return b.String()
+}
+
+// UpstreamPathMaxLen custom 路径值的长度上限（写面校验唯一常量；service 与
+// domain 不得各留一份）。
+const UpstreamPathMaxLen = 1024
+
+// upstreamPathRE 静态键白名单：黑名单枚举不出 `\`、`;`、`%00` 等分隔符变体
+// （spec account-model-test §5.1，逐字节迁自 service/ext.go，判据只此一份）。
+var upstreamPathRE = regexp.MustCompile(`^(?:v1/)?[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*(?:\?[A-Za-z0-9._~=&%-]+)?$`)
+
+// upstreamQueryRE 解码后的 query 白名单（`%` 不再允许——已解码完成）。
+var upstreamQueryRE = regexp.MustCompile(`^[A-Za-z0-9._~=&-]+$`)
+
+// upstreamTplSegRE gemini 模板路径的**段**白名单：额外允许 `:`（`{model}:{action}`
+// 是官方路径形态）与两个占位符整体。裸花括号不在字符类里 ⇒ `{modelX}`、`{}`、
+// `{path}` 这类脏占位符被拒（不是"任意模板引擎"）。
+var upstreamTplSegRE = regexp.MustCompile(`^(?:[A-Za-z0-9._~:-]|\{model\}|\{action\})+$`)
+
+// ErrInvalidUpstreamPath 上游路径值不合法（写面 400 的唯一判据；调用方映射成
+// 各自的哨兵，不自行复制规则）。
+var ErrInvalidUpstreamPath = errors.New("invalid upstream path")
+
+// ValidateUpstreamPath 校验**已归一的**上游路径值（写面唯一判据：service 写面
+// 只做 trim/剥前导斜杠，规则全在这里，禁止保留第二份正则）。
+//
+// 静态 7 键：沿用既有语义（`^[A-Za-z0-9._~-]` 白名单 + query 解码后白名单 +
+// 段不得为 `.`/`..`）。`gemini` 键：段白名单额外允许 `:` 与 `{model}`/`{action}`，
+// 并**拒绝**覆盖值自带 `alt=`（流式由网关按 `?alt=sse` 追加，见
+// ExpandUpstreamPath 的调用面；覆盖值里再写一次会得到两个 alt，上游行为未定义）。
+func ValidateUpstreamPath(key UpstreamPathKey, value string) error {
+	format, ok := upstreamPathFormats[string(key)]
+	if !ok {
+		return fmt.Errorf("%w: unknown key %q", ErrInvalidUpstreamPath, key)
+	}
+	if len(value) < 1 || len(value) > UpstreamPathMaxLen {
+		return fmt.Errorf("%w: length must be 1..%d", ErrInvalidUpstreamPath, UpstreamPathMaxLen)
+	}
+	pathPart, query := value, ""
+	if i := strings.IndexByte(value, '?'); i >= 0 {
+		pathPart, query = value[:i], value[i+1:]
+		if query == "" {
+			return fmt.Errorf("%w: empty query", ErrInvalidUpstreamPath)
+		}
+		dec, err := url.QueryUnescape(query)
+		if err != nil || !upstreamQueryRE.MatchString(dec) {
+			return fmt.Errorf("%w: query must match [A-Za-z0-9._~=&-]", ErrInvalidUpstreamPath)
+		}
+	}
+	if format != FormatGemini {
+		if !upstreamPathRE.MatchString(value) {
+			return fmt.Errorf("%w: path must match %s", ErrInvalidUpstreamPath, upstreamPathRE)
+		}
+		for _, seg := range strings.Split(pathPart, "/") {
+			if seg == "." || seg == ".." {
+				return fmt.Errorf("%w: dot segments are rejected", ErrInvalidUpstreamPath)
+			}
+		}
+		return nil
+	}
+	// gemini：模板段白名单 + 显式拒绝 `alt=`（解码后再判，防 `%61lt=`）。
+	if query != "" {
+		dec, _ := url.QueryUnescape(query)
+		for _, pair := range strings.Split(dec, "&") {
+			if k, _, _ := strings.Cut(pair, "="); k == "alt" {
+				return fmt.Errorf("%w: `alt` is owned by the gateway (streaming appends alt=sse)", ErrInvalidUpstreamPath)
+			}
+		}
+	}
+	for _, seg := range strings.Split(pathPart, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("%w: empty or dot path segment", ErrInvalidUpstreamPath)
+		}
+		if !upstreamTplSegRE.MatchString(seg) {
+			return fmt.Errorf("%w: segment %q must use [A-Za-z0-9._~:-] or {model}/{action}", ErrInvalidUpstreamPath, seg)
+		}
+	}
+	return nil
 }

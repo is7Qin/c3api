@@ -17,7 +17,8 @@ import (
 // 出站请求修饰器（spec custom-request-patch §2/§5.1/§5.2）的**领域形状与唯一解析入口**。
 //
 // 语义总览：
-//   - Headers 是全局层，Formats 是七键格式层；格式层逐键覆盖全局层（同名不歧义）。
+//   - Headers 是全局层，Formats 是八键格式层（第 8 键 = gemini）；格式层逐键覆盖
+//     全局层（同名不歧义）。
 //   - 每层内：非空值 ⇒ Set/Del 覆盖网关最终出网头；值 "" ⇒ Del（删除该头）。
 //   - Formats.<k>.Set 是 gjson path → 原始 JSON 值（字节级保存，不经过 float64）；
 //     Delete 是 path 列表。运行期执行顺序 delete（排序）→ set（排序）在数据面，
@@ -32,7 +33,7 @@ import (
 type RequestPatch struct {
 	// Headers 全局层头：键为 http.CanonicalHeaderKey 规范形；值 "" = 删除。
 	Headers map[string]string
-	// Formats 格式层（七键词汇，见 upstream_paths.go）。
+	// Formats 格式层（八键词汇，见 upstream_paths.go 的 upstreamPathFormats）。
 	Formats map[UpstreamPathKey]FormatPatch
 }
 
@@ -73,7 +74,7 @@ type formatPatchWire struct {
 //     （spec §2.4 评审 oracle C1）——它是计费/明文响应体的机械前提，不是请求
 //     语义限制；空串/Del 允许（Go 会追加默认 gzip 并透明解压）。运行期仍会
 //     防御性跳过（脏库值），保存期这里是第一道门。
-//   - formats 键必须属于七键（domain.UpstreamPathFormat 的 ok），未知键 ⇒ error。
+//   - formats 键必须属于八键（domain.UpstreamPathFormat 的 ok），未知键 ⇒ error。
 //   - set 值必须 json.Valid；set/delete 的 path 过 ValidateSJSONPath 文法校验。
 //   - delete 列表解析期去重（保留首次出现顺序；spec §17.4 / 评审 momus m3）——
 //     重复项运行期无副作用，但会让 P2 digest 因书写重复算出不同 key。

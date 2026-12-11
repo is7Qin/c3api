@@ -205,7 +205,7 @@ func TestRequestPatchRejectsAcceptEncoding(t *testing.T) {
 }
 
 // TestRequestPatchRejectsUnknownFormat 未知格式键 ⇒ error（防拼写错误静默失效，
-// spec §2.3）；七键全部合法。
+// spec §2.3）；八键全部合法（第 8 键 gemini 见 spec chat-to-gemini §5.5）。
 func TestRequestPatchRejectsUnknownFormat(t *testing.T) {
 	_, err := ParseRequestPatch(json.RawMessage(`{"formats":{"openai-chatx":{"set":{"a":1}}}}`))
 	require.Error(t, err)
@@ -215,6 +215,7 @@ func TestRequestPatchRejectsUnknownFormat(t *testing.T) {
 	for _, key := range []string{
 		"openai-chat", "openai-responses", "openai-responses-ws", "anthropic",
 		"openai-search", "openai-images.generations", "openai-images.edits",
+		"gemini",
 	} {
 		_, err := ParseRequestPatch(json.RawMessage(`{"formats":{"` + key + `":{"set":{"a":1}}}}`))
 		require.NoError(t, err, key)
