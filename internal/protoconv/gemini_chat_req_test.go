@@ -7,6 +7,7 @@ package protoconv
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -373,4 +374,51 @@ func TestGeminiToChatRequestPartAnnotationDrops(t *testing.T) {
 	require.NotContains(t, string(out), "fps")
 	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|mediaResolution"])
 	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|videoMetadata"])
+}
+
+// TestGeminiSchemaDropKeysBounded P7b 评审 Critical：schema 清洗的计数键**不得**
+// 含客户端可控字符串。
+//
+// 缺陷形态：`noteReqDrop(geminiDir, "schema."+key)` —— `key` 是客户端自造的任意
+// 关键字，一条请求塞 5 万个就能让 `dropCounters`（包级 sync.Map，永不回收）与
+// cmd/server 的 WARN 去重表各涨 5 万条（堆 +8 MiB / 5 万行日志）；body 上限
+// 64 MiB ⇒ 单请求可造 ~900 MiB 常驻，只有重启能回收。
+//
+// 断言：键集合**有界**（未知关键字全部折进 `schema.other`），计数正确，且不出现
+// `schema.<客户端字节>` 形态的键。
+func TestGeminiSchemaDropKeysBounded(t *testing.T) {
+	ResetDropCounts()
+	const n = 1000
+	var b strings.Builder
+	b.WriteString(`{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"tools":[{"functionDeclarations":[{"name":"f","parameters":{"type":"OBJECT"`)
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, `,"zz_client_kw_%04d":{"type":"STRING"}`, i)
+	}
+	b.WriteString(`}}]}]}`)
+
+	out, err := ConvertRequest([]byte(b.String()), geminiDir)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), "zz_client_kw", "未知关键字不得进产物")
+	counts := DropCounts()
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	// 用 len() 而非 require.Len：后者会把整个切片打进失败输出（1000 个键刷屏）。
+	require.Equal(t, 1, len(keys), "键集合必须有界（未知关键字只能落进 schema.other），前 3：%v",
+		keys[:min(3, len(keys))])
+	require.Equal(t, int64(n), counts["gemini_to_chat|req|schema.other"])
+	for k := range counts {
+		require.NotContains(t, k, "zz_client_kw", "计数键不得含客户端字节：%s", k)
+	}
+
+	// 固定清单内的已知关键字仍逐键计数（有界：清单本身是常量）。
+	ResetDropCounts()
+	known := `{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"tools":[{"functionDeclarations":[{"name":"f","parameters":{"$ref":"#/x","additionalProperties":false,"type":"OBJECT"}}]}]}`
+	_, err = ConvertRequest([]byte(known), geminiDir)
+	require.NoError(t, err)
+	counts = DropCounts()
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|schema.$ref"])
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|schema.additionalProperties"])
+	require.NotContains(t, counts, "gemini_to_chat|req|schema.other", "清单内关键字不得折进 other")
 }

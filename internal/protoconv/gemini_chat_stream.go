@@ -27,8 +27,9 @@ type geminiToolCall struct {
 // 编码"会把两处语义耦合死（spec §5.4）。
 //
 // 判据与 chat 源两方向一致（chat 帧没有 event: 行、顶层没有 type）：`[DONE]`
-// 是唯一显式终止标记；`error` 对象不在此处发明错误信封（proxy 的
-// stream_exit gemini 分支是流内错误唯一出口），丢弃并计数。
+// 是唯一显式终止标记；`error` 对象不在此处发明错误信封——流内错误帧的唯一
+// 写出点是 proxy 的 `geminiWriteStreamError`（`gemini.go`，经
+// `geminiFrameWriter` 编码），此处只丢弃并计数。
 func (m *StreamMapper) mapChatChunkToGemini(data []byte) ([]byte, bool) {
 	if m.done {
 		// 终止帧已产出（[DONE] 或 Finish）：之后的帧一律丢弃并计数。
@@ -185,7 +186,7 @@ func (m *StreamMapper) geminiChatFinish() []byte {
 		args := map[string]any{}
 		if m.gemTools[i].args != "" {
 			if err := json.Unmarshal([]byte(m.gemTools[i].args), &args); err != nil {
-				noteRespDrop(geminiDir, "tool_arguments_nondjson")
+				noteRespDrop(geminiDir, "tool_arguments_nonjson")
 				args = map[string]any{}
 			}
 		}

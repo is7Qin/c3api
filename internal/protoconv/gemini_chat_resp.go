@@ -98,7 +98,7 @@ func chatToolToGeminiPart(tcm map[string]any) map[string]any {
 	args := map[string]any{}
 	if argsRaw != "" {
 		if err := json.Unmarshal([]byte(argsRaw), &args); err != nil {
-			noteRespDrop(geminiDir, "tool_arguments_nondjson")
+			noteRespDrop(geminiDir, "tool_arguments_nonjson")
 			args = map[string]any{}
 		}
 	}

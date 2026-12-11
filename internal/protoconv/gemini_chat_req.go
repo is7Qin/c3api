@@ -505,12 +505,59 @@ func geminiResponseFormat(gc gjson.Result) string {
 // responseSchema 共用，禁止各写一份）按 AI Studio 白名单递归重建，白名单外的
 // 键丢弃并计数。键名前缀用中性的 `schema.`：本函数同时服务工具参数 schema 与
 // 响应 schema，写成 `responseSchema.<key>` 会让工具参数的丢弃看起来像响应面的
-// （P6 评审 #8a）。
+// （P6 评审 #8a）。计数键只能取**固定清单**里的值或 `schema.other`，不得拼客户端
+// 字符串（P7b 评审 Critical，见 schemaDroppedFields）。
 func geminiSchemaJSON(v gjson.Result) []byte {
 	var out []byte
 	out = appendGeminiSchema(out, v)
 	return out
 }
+
+// schemaDroppedFields 已知的「白名单外」schema 关键字 → 计数键（**固定清单**，
+// 逐键计数、数量有界）。清单外的**任意**键（客户端可控字符串）一律折进
+// `schema.other`。
+//
+// 为什么不能拼 `"schema."+key`（P7b 评审 Critical）：`key` 是客户端可控字符串，
+// 拼出来的计数键会让 `dropCounters`（包级 `sync.Map`，**永不回收**）与
+// `cmd/server` 的 `dropSeen` WARN 去重表随请求字节无界增长——实测 575 KiB 的
+// 一条请求（`tools[].functionDeclarations[].parameters` 塞 5 万未知关键字）就能
+// 造 5 万个常驻条目（堆 +8 MiB）+ 5 万条 WARN；body 上限 64 MiB ⇒ 单请求可造
+// ~900 MiB 常驻，只能靠重启回收。与 `toolItemDropFields` 同一条纪律：**计数键
+// 必须是固定事件值**（dropsink.go 顶部「用可比较的事件值而不是拼接字符串」）。
+var schemaDroppedFields = map[string]string{
+	"$ref":                  "schema.$ref",
+	"$defs":                 "schema.$defs",
+	"$id":                   "schema.$id",
+	"$schema":               "schema.$schema",
+	"$comment":              "schema.$comment",
+	"additionalProperties":  "schema.additionalProperties",
+	"propertyNames":         "schema.propertyNames",
+	"patternProperties":     "schema.patternProperties",
+	"unevaluatedProperties": "schema.unevaluatedProperties",
+	"unevaluatedItems":      "schema.unevaluatedItems",
+	"contains":              "schema.contains",
+	"prefixItems":           "schema.prefixItems",
+	"oneOf":                 "schema.oneOf",
+	"allOf":                 "schema.allOf",
+	"not":                   "schema.not",
+	"const":                 "schema.const",
+	"examples":              "schema.examples",
+	"readOnly":              "schema.readOnly",
+	"writeOnly":             "schema.writeOnly",
+	"deprecated":            "schema.deprecated",
+	"discriminator":         "schema.discriminator",
+}
+
+// schemaDropField 白名单外关键字 → 计数键（未知键折进固定键 `schema.other`）。
+func schemaDropField(key string) string {
+	if f, ok := schemaDroppedFields[key]; ok {
+		return f
+	}
+	return schemaOtherDropField
+}
+
+// schemaOtherDropField 客户端自造 schema 关键字的**唯一**落点（固定常量）。
+const schemaOtherDropField = "schema.other"
 
 // schemaKeepKeys AI Studio 接受的 schema 关键字白名单（spec §5.6）。
 var schemaKeepKeys = map[string]bool{
@@ -531,7 +578,9 @@ func appendGeminiSchema(out []byte, v gjson.Result) []byte {
 	v.ForEach(func(k, val gjson.Result) bool {
 		key := k.Str
 		if !schemaKeepKeys[key] {
-			noteReqDrop(geminiDir, "schema."+key)
+			// 键必须是固定事件值：客户端可控字符串不得进计数键（见
+			// schemaDroppedFields 的注释）。
+			noteReqDrop(geminiDir, schemaDropField(key))
 			return true
 		}
 		switch key {
