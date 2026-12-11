@@ -261,6 +261,29 @@ const (
 	geminiUnsupAllowedFunctionNames geminiUnsupported = "allowedFunctionNames"
 	geminiUnsupTemperature          geminiUnsupported = "temperature"
 	geminiUnsupTopP                 geminiUnsupported = "top_p"
+
+	// 以下 7 个键**只有 T2b 的 mess 目标**用得到（spec gemini-to-mess §4.5；
+	// 前 5 个是请求面、后 2 个是响应面）。前三个目标（chat / resp）的键集合因此
+	// 零变化——新增枚举值只加常量与本方向的发射点，不改既有计数行为（A1）：
+	//   - thinkingBudget：mess 的 `budget_tokens` 必须 ∈ [1024, max_tokens)，
+	//     `max_tokens ≤ 1024` 时无法承载 ⇒ 不发 thinking + 计数；
+	//   - responseSchema：`responseMimeType=application/json` 但**没有任何 schema
+	//     载体**（mess 没有 `json_object` 等价物）⇒ 客户端的"要 JSON"无载体。
+	//     与 `responseJsonSchema` 语义不同：那是"另一份载体被丢"，这里是"要求的
+	//     schema 根本不存在"；
+	//   - seed / presencePenalty / frequencyPenalty：当前 GA 的
+	//     `message_create_params.py` 字段全集里没有这三个参数（spec §3 版本绑定）；
+	//   - server_tool_use：服务端工具块族（8 个块型）在 gemini 的 part 里无载体，
+	//     统一落到这一个固定键（族键，不是每型一键——类型名由上游控制，拼进键会
+	//     让包级计数表无界）；
+	//   - citations：`citations_delta` 无载体（gemini 的 part 没有引文通道）。
+	geminiUnsupThinkingBudget   geminiUnsupported = "thinkingBudget"
+	geminiUnsupResponseSchema   geminiUnsupported = "responseSchema"
+	geminiUnsupSeed             geminiUnsupported = "seed"
+	geminiUnsupPresencePenalty  geminiUnsupported = "presencePenalty"
+	geminiUnsupFrequencyPenalty geminiUnsupported = "frequencyPenalty"
+	geminiUnsupServerToolUse    geminiUnsupported = "server_tool_use"
+	geminiUnsupCitations        geminiUnsupported = "citations"
 )
 
 // geminiSchemaCarrierKind generationConfig 结构化输出载体的解析结果。

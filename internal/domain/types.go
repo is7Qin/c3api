@@ -632,11 +632,15 @@ const (
 	// ——契约面只暴露已 GA 的方向，见 matrix D8 评审修订）。
 	ProtocolConvertGeminiToChat ProtocolConvert = "gemini_to_chat"
 	// ProtocolConvertGeminiToResp 客户端 Gemini 原生协议 → 模板 resp 协议
-	// （spec gemini-to-resp T2a：同一客户端格式的第二方向；T2b 再加 mess）。
+	// （spec gemini-to-resp T2a：同一客户端格式的第二方向）。
 	ProtocolConvertGeminiToResp ProtocolConvert = "gemini_to_resp"
+	// ProtocolConvertGeminiToMess 客户端 Gemini 原生协议 → 模板 Messages
+	// （anthropic）协议（spec gemini-to-mess T2b：gemini 客户端的第三个目标，
+	// 也是全仓第 9 个方向）。
+	ProtocolConvertGeminiToMess ProtocolConvert = "gemini_to_mess"
 )
 
-// AllProtocolConverts 全部非 off 方向（声明顺序：4 个既有 + 2 个新增 + gemini 2）。
+// AllProtocolConverts 全部非 off 方向（声明顺序：4 个既有 + 2 个新增 + gemini 3）。
 // 供门禁做穷举断言（Valid/Client/Target/convCallers/Capability 都要覆盖全集），
 // 避开"新增方向忘了在某张表里加一行"这类编译器看不见的漏洞。返回新切片，
 // 调用方可随意修改。
@@ -650,6 +654,7 @@ func AllProtocolConverts() []ProtocolConvert {
 		ProtocolConvertRespToChat,
 		ProtocolConvertGeminiToChat,
 		ProtocolConvertGeminiToResp,
+		ProtocolConvertGeminiToMess,
 	}
 }
 
@@ -658,7 +663,8 @@ func (p ProtocolConvert) Valid() bool {
 	case ProtocolConvertChatToResp, ProtocolConvertMessToResp,
 		ProtocolConvertRespToMess, ProtocolConvertChatToMess,
 		ProtocolConvertMessToChat, ProtocolConvertRespToChat,
-		ProtocolConvertGeminiToChat, ProtocolConvertGeminiToResp:
+		ProtocolConvertGeminiToChat, ProtocolConvertGeminiToResp,
+		ProtocolConvertGeminiToMess:
 		return true
 	}
 	return false
@@ -673,7 +679,7 @@ func (p ProtocolConvert) Client() RequestFormat {
 		return FormatAnthropic
 	case ProtocolConvertRespToMess, ProtocolConvertRespToChat:
 		return FormatOpenAIResponses
-	case ProtocolConvertGeminiToChat, ProtocolConvertGeminiToResp:
+	case ProtocolConvertGeminiToChat, ProtocolConvertGeminiToResp, ProtocolConvertGeminiToMess:
 		return FormatGemini
 	}
 	return ""
@@ -684,7 +690,7 @@ func (p ProtocolConvert) Target() RequestFormat {
 	switch p {
 	case ProtocolConvertChatToResp, ProtocolConvertMessToResp, ProtocolConvertGeminiToResp:
 		return FormatOpenAIResponses
-	case ProtocolConvertRespToMess, ProtocolConvertChatToMess:
+	case ProtocolConvertRespToMess, ProtocolConvertChatToMess, ProtocolConvertGeminiToMess:
 		return FormatAnthropic
 	case ProtocolConvertMessToChat, ProtocolConvertRespToChat, ProtocolConvertGeminiToChat:
 		return FormatOpenAIChat

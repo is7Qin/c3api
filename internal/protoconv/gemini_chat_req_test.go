@@ -509,3 +509,41 @@ func BenchmarkGeminiToChatRequest(b *testing.B) {
 		})
 	}
 }
+
+// TestGeminiNewDropKeysExclusiveToMess A12（spec gemini-to-mess §4.5）：7 个新键
+// **只有** `gemini_to_mess` 会发射——chat / resp 两个既有目标的键集合零变化
+// （新增枚举值只加常量与本方向的发射点，不动既有计数行为）。
+//
+// 用**同一份**"全触发"输入喂三个方向：既有两方向的键集合里不得出现任何一个新键。
+func TestGeminiNewDropKeysExclusiveToMess(t *testing.T) {
+	newKeys := []string{
+		"thinkingBudget", "responseSchema", "seed", "presencePenalty",
+		"frequencyPenalty", "server_tool_use", "citations",
+	}
+	req := `{"contents":[{"role":"user","parts":[{"text":"q"}]},
+		{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]},
+		{"role":"user","parts":[{"functionResponse":{"name":"f","response":{}}}]}],
+		"generationConfig":{"seed":7,"presencePenalty":0.1,"frequencyPenalty":0.2,
+			"maxOutputTokens":1024,"thinkingConfig":{"thinkingBudget":4096},
+			"responseMimeType":"application/json"}}`
+	resp := `{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn",
+		"content":[{"type":"text","text":"x"},{"type":"server_tool_use","id":"s","name":"w"},
+			{"type":"web_search_tool_result"}]}`
+	for _, dir := range []domain.ProtocolConvert{
+		domain.ProtocolConvertGeminiToChat,
+		domain.ProtocolConvertGeminiToResp,
+	} {
+		ResetDropCounts()
+		_, err := ConvertRequest([]byte(req), dir)
+		require.NoError(t, err, "%s", dir)
+		_, err = ConvertResponse([]byte(resp), dir)
+		require.NoError(t, err, "%s", dir)
+		for k := range DropCounts() {
+			require.True(t, strings.HasPrefix(k, string(dir)+"|"), "计数键方向错挂：%q（%s）", k, dir)
+			for _, nk := range newKeys {
+				require.NotEqual(t, nk, k[strings.LastIndex(k, "|")+1:],
+					"%s 不得发射 T2b 的新键 %q（既有方向键集合零变化）", dir, nk)
+			}
+		}
+	}
+}

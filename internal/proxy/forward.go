@@ -211,6 +211,11 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		// isChatSource 必须仍为 false（resp 用法解析在 caller_converted 的
 		// responses 分支）。
 		domain.ProtocolConvertGeminiToResp: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToResp},
+		// 客户端 Gemini 原生 → 上游 Messages（spec gemini-to-mess T2b）：目标
+		// FormatAnthropic，convertedCaller 的 anthropic 分支（AnthMessageRaw /
+		// pathKeyAnthropic / scanAnthropicUsageFrame）覆盖它；isChatSource 必须
+		// 仍为 false。
+		domain.ProtocolConvertGeminiToMess: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToMess},
 	}
 	p.codexImagesGenerations = &codexImagesCaller{p: p}
 	p.codexImagesEdits = &codexImagesCaller{p: p}
