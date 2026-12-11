@@ -61,14 +61,22 @@
   时省略整块 `content`、保留 `index`（与非流式兜底同理，空数组客户端渲染不出东西）。
 - **gemini→resp 的响应帧面（spec `gemini-to-resp` §4.6 / A8–A10）**：上游是 resp 事件
   （`response.*`），**12 类**有意面，其余静默丢弃**不计数**（事件名由上游控制，拼进键会让包级
-  计数表无界）。工具分片按 `output_index` 归并、终止帧按 `key` 升序输出（并行调用不许乱序）；
+  计数表无界）。工具分片按 `output_index` 归并、终止帧按 `key` 升序输出（`slices.SortStableFunc`，
+  非 `sort.SliceStable`——后者每帧反射构造 swapper，+2 allocs/终止帧，bench
+  `BenchmarkGeminiChatFinish`；并行调用不许乱序）；
   `function_call_arguments.done` 是**权威** args（覆盖已拼分片，其后再来 delta 不再拼接），
   `output_item.done` 只作兜底；`response.failed` **不**发明信封、不补假成功终态（置 `m.done`）；
   `finishReason` 由 `m.gemFinish` 直给（已是 gemini 词汇，`MAX_TOKENS` 喂 chat 词表会掉成 OTHER），
   `Finish()` 在缺终态时补一次 `OTHER`；`usageMetadata` 仅在 `it+ot>0` 时写。
-- **gemini 请求侧 `response_format`**：`responseMimeType=application/json` 且**无 schema**
+- **gemini 请求侧的「载体判定」只有两个实现点**（P6 A#2/B#2：此前 chat 与 resp 各一份逐字重复）：
+  `gemini_in.go` 的 `geminiSchemaCarrier(gc, dir)`（`responseMimeType` 门 + 双载体优先级 +
+  「另一份无载体 ⇒ 计数」）与 `geminiCallMode(toolConfig)`（`functionCallingConfig.mode` 归一 +
+  「单名单可收窄」）。发射器只做字节格式化：`responseMimeType=application/json` 且**无 schema**
   → `{"type":"json_object"}`（`json_schema` 缺必填 `schema` 非法）；两个载体
   `responseSchema`（优先）/`responseJsonSchema` 合并进同一个 `schema`，无法承载者计数。
+  **计数与字节格式化不进这两点**：多名单在 resp 要计数（`allowedFunctionNames`）而 chat 退化成
+  `"required"` 不计数——T1 冻结行为，别为了"统一"改输出字节（`TestGeminiSchemaCarrierPriority`
+  用**两份内容不同**的 schema 钉住优先级，A1 golden 钉住字节）。
 - **schema 清洗计数键前缀是 `schema.<key>`**（`geminiSchemaJSON` 同时服务工具参数与响应
   schema，写成 `responseSchema.<key>` 会把工具参数的丢弃误标成响应面）。
 - **包级状态是串行的**：`ResetDropCounts` / `SetDropSink` 操作包级变量，测试**必须串行独占**，
@@ -101,5 +109,6 @@
 go test ./internal/protoconv/ -count=1                       # 38 个测试文件，全量
 go test ./internal/protoconv/ -run "TestDropsAreVisible|TestNoteDrop" -count=1   # 丢弃计数落点
 go test ./internal/protoconv/ -run "TestCapability|TestUnsupportedDirection" -count=1  # 方向能力表
-go test ./internal/protoconv/ -run 'TestGemini|TestChatToGemini' -count=1             # gemini→chat 请求/响应/流式
+go test ./internal/protoconv/ -run 'TestGemini|TestChatToGemini' -count=1             # gemini 请求/响应/流式（含两目标）
+go test ./internal/protoconv/ -run '^$' -bench 'GeminiToChatRequest|GeminiChatFinish' -benchmem  # 请求侧 + 终止帧分配面
 ```

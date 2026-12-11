@@ -294,3 +294,26 @@ func TestGeminiRespChatSourceUnchanged(t *testing.T) {
 	require.Equal(t, "f", gjson.GetBytes(fin, "candidates.0.content.parts.0.functionCall.name").String())
 	require.Equal(t, "g", gjson.GetBytes(fin, "candidates.0.content.parts.1.functionCall.name").String())
 }
+
+// BenchmarkGeminiChatFinish 终止帧的工具排序口径（P6 A#1/B#3）：并行调用 4 个时，
+// `slices.SortStableFunc`（泛型比较器）对 `sort.SliceStable`（每帧反射构造
+// swapper ⇒ +1~2 allocs）的差异在这里可观测。A17 的请求侧 bench 看不到本处
+// （排序只发生在流式终止帧），故单独立一条。
+func BenchmarkGeminiChatFinish(b *testing.B) {
+	m := NewStreamMapper(geminiRespDir)
+	for i := 3; i >= 0; i-- { // 乱序到达：强行让排序真的动元素
+		for _, f := range []string{
+			`{"type":"response.output_item.added","output_index":` + itoa(i) + `,"item":{"type":"function_call","name":"f` + itoa(i) + `"}}`,
+			`{"type":"response.function_call_arguments.done","output_index":` + itoa(i) + `,"arguments":"{\"a\":1}"}`,
+		} {
+			// `output_item.added` 本就不产帧（只建槽），drop 与否与本次 bench 无关。
+			_, _ = m.Map("", []byte(f))
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		m.done = false // 只测终止帧组装，不测去重
+		_ = m.geminiChatFinish()
+	}
+}

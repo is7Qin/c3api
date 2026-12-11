@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 )
 
@@ -254,6 +255,71 @@ func TestGeminiRespInvalidBodyEnvelope(t *testing.T) {
 	require.Equal(t, "INVALID_ARGUMENT", gjson.GetBytes(rec.Body.Bytes(), "error.status").String())
 	require.Contains(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String(), "invalid request body")
 	require.Zero(t, up.calls, "转换失败不得拨上游")
+}
+
+// geminiRespFailedReply 非流式上游：`status:"failed"`（带一段**只存在于上游**的
+// 原文，用于断言它不会漏给客户端）。
+const geminiRespFailedReply = `{"id":"resp_f","object":"response","status":"failed","model":"gpt-4o",
+	"error":{"code":"server_error","message":"upstream exploded: secret-detail"},
+	"usage":{"input_tokens":3,"output_tokens":0}}`
+
+// TestGeminiRespNonStreamFailedEnvelope spec §4.4 裁决（P5 B#6）：非流式
+// `status:"failed"` 与上游 5xx 同语义 ⇒ 转换器返回 `errResponsesFailed` 哨兵，
+// 交 pipeline 走**换号重试**（不要改成直出信封——那会让客户端失去 failover）；
+// 全部失败后由 errors_envelope 出 **502 + google 信封**，且**不含上游原文**
+// （哨兵固定文案，与 rule/engine.go 的归一化口径一致）。
+func TestGeminiRespNonStreamFailedEnvelope(t *testing.T) {
+	up := &geminiUpstream{reply: []byte(geminiRespFailedReply)}
+	srv := up.srv(t)
+	p := newGeminiRespTestProxy(t, srv.URL)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:generateContent", geminiBody))
+
+	// 换号重试：单账号 ⇒ 尝试次数 = FailoverAttempts（2），之后收口。
+	require.GreaterOrEqual(t, up.calls, 1, "failed 必须走重试路径（至少拨一次上游）")
+	body := rec.Body.Bytes()
+	require.NotEqual(t, http.StatusOK, rec.Code, "failed 不得以 200 直出（会失去 failover）：%s", rec.Body.String())
+	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+	// google 信封三键齐全（code/message/status），不是裸 {"error":{"message":…}}。
+	require.Equal(t, float64(http.StatusBadGateway), gjson.GetBytes(body, "error.code").Float(), rec.Body.String())
+	require.Equal(t, "UNAVAILABLE", gjson.GetBytes(body, "error.status").String(), rec.Body.String())
+	// 归一化文案（不是 errResponsesFailed 的原文，更不是上游原文）。
+	require.Equal(t, "Upstream request failed", gjson.GetBytes(body, "error.message").String())
+	// 上游原文（含内部细节）不得出现在客户端响应里。
+	require.NotContains(t, string(body), "upstream exploded")
+	require.NotContains(t, string(body), "secret-detail")
+	require.NotContains(t, string(body), "resp_f", "不得回显上游响应 id")
+	t.Logf("上游被拨 %d 次（换号重试路径）", up.calls)
+}
+
+// TestGeminiRespNonStreamFailedFailover spec §4.4 裁决的另一半：failed 是**可换号
+// 重试**的分类——两个账号时上游会被拨两次（第一次的 failed 不终止整条请求），
+// 全部失败才收口成 502 信封。这条用例钉住「不要改成直出信封」：改成直出后
+// 上游只会被拨 1 次（第一次就 200 返回客户端）。
+func TestGeminiRespNonStreamFailedFailover(t *testing.T) {
+	up := &geminiUpstream{reply: []byte(geminiRespFailedReply)}
+	srv := up.srv(t)
+	defer srv.Close()
+	tpl := &domain.Template{
+		ID: 1, Name: "t", BaseURL: srv.URL,
+		CredentialType:   credential.TypeAPIKey,
+		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatGemini},
+	}
+	accs := map[int64][]*domain.Account{10: {
+		{ID: 1, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-1", Enabled: true,
+			LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4},
+		{ID: 2, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-2", Enabled: true,
+			LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4},
+	}}
+	p := newConvertedTestProxyAccs(t, accs, []domain.ProtocolConvert{domain.ProtocolConvertGeminiToResp})
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:generateContent", geminiBody))
+
+	t.Logf("两账号：上游被拨 %d 次", up.calls)
+	require.GreaterOrEqual(t, up.calls, 2, "failed 必须换号重试（直出信封会让第一次就返回客户端）")
+	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+	require.Equal(t, "UNAVAILABLE", gjson.GetBytes(rec.Body.Bytes(), "error.status").String())
+	require.NotContains(t, rec.Body.String(), "upstream exploded")
 }
 
 // TestConvertedCallerErrorEnvelopes A11①：caller_converted 的三处错误必须走

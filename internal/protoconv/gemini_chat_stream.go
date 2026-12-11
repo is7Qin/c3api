@@ -5,8 +5,9 @@
 package protoconv
 
 import (
+	"cmp"
 	"encoding/json"
-	"sort"
+	"slices"
 )
 
 // geminiToolCall chat 分片工具调用在 gemini 目标的累积项。
@@ -192,8 +193,11 @@ func (m *StreamMapper) geminiToolOrder() []int {
 		order[i] = i
 	}
 	if len(order) > 1 {
-		sort.SliceStable(order, func(a, b int) bool {
-			return m.gemTools[order[a]].key < m.gemTools[order[b]].key
+		// `slices.SortStableFunc` 而非 `sort.SliceStable`：后者每次调用都要反射
+		// 构造 swapper（1~2 alloc/终止帧），前者是泛型比较器（零反射）。稳定语义
+		// 一致（含 NaN 无关的整数键），输出字节不变（A1 golden 钉住）。
+		slices.SortStableFunc(order, func(a, b int) int {
+			return cmp.Compare(m.gemTools[a].key, m.gemTools[b].key)
 		})
 	}
 	return order

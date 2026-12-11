@@ -11,6 +11,8 @@ import (
 	"strconv"
 
 	"github.com/tidwall/gjson"
+
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 // errGeminiRequest 客户端 Gemini 请求体的**唯一**校验哨兵（spec §4.5：请求面
@@ -260,6 +262,84 @@ const (
 	geminiUnsupTemperature          geminiUnsupported = "temperature"
 	geminiUnsupTopP                 geminiUnsupported = "top_p"
 )
+
+// geminiSchemaCarrierKind generationConfig 结构化输出载体的解析结果。
+type geminiSchemaCarrierKind uint8
+
+const (
+	// geminiSchemaNone 客户端没要 JSON（responseMimeType 不是 application/json）。
+	geminiSchemaNone geminiSchemaCarrierKind = iota
+	// geminiSchemaNoSchema 要 JSON 但没有可承载的 schema ⇒ 目标退回
+	// `{"type":"json_object"}`（`json_schema` 缺必填 schema 非法）。
+	geminiSchemaNoSchema
+	// geminiSchemaPresent 有 schema（优先级已选好，键有界清洗仍在调用方）。
+	geminiSchemaPresent
+)
+
+// geminiSchemaCarrier generationConfig 结构化输出载体的**唯一实现**（chat 的
+// `response_format` 与 resp 的 `text.format` 共用）：mimeType 门 + 双载体优先级
+// （`responseSchema` 优先、其次 `responseJsonSchema`）+ 「另一份无载体 ⇒ 计数」。
+//
+// 只做语义解析，**不做字节格式化**：两个目标的
+// `{"json_schema":{…},"type":"json_schema"}` / `{"format":{…}}` 外壳留给发射器
+// （P6 A#2/B#2：此前两份逐字重复的判定逻辑）。
+func geminiSchemaCarrier(gc gjson.Result, dir domain.ProtocolConvert) (geminiSchemaCarrierKind, gjson.Result) {
+	if gc.Get("responseMimeType").Str != "application/json" {
+		return geminiSchemaNone, gjson.Result{}
+	}
+	primary := gc.Get("responseSchema")
+	alt := gc.Get("responseJsonSchema")
+	switch {
+	case primary.IsObject():
+		// 两个载体同时出现：responseSchema 优先，另一份无载体 ⇒ 计数。
+		if alt.Exists() && alt.Type != gjson.Null {
+			noteReqDrop(dir, string(geminiUnsupResponseJsonSchema))
+		}
+		return geminiSchemaPresent, primary
+	case alt.IsObject():
+		return geminiSchemaPresent, alt
+	default:
+		// 连 JSON Schema 对象都不是（`true`/字符串/缺省）：无法承载 ⇒ 计数。
+		if alt.Exists() && alt.Type != gjson.Null {
+			noteReqDrop(dir, string(geminiUnsupResponseJsonSchema))
+		}
+		return geminiSchemaNoSchema, gjson.Result{}
+	}
+}
+
+// geminiCallModeKind toolConfig.functionCallingConfig.mode 的归一形态。
+type geminiCallModeKind uint8
+
+const (
+	// geminiCallUnspecified 缺失 / 非对象 / MODE_UNSPECIFIED ⇒ 不写 tool_choice。
+	geminiCallUnspecified geminiCallModeKind = iota
+	geminiCallAuto
+	geminiCallNone
+	geminiCallAny
+)
+
+// geminiCallMode toolConfig 的模式解析**唯一实现**（两个目标的 tool_choice 共用）。
+// 第二个返回值是 `allowedFunctionNames` 原文（仅 ANY 有意义），供发射器判"能否
+// 收窄成单个具体函数"。
+//
+// **计数与字节格式化不在这里**：多名单在 resp 无载体（计数
+// `allowedFunctionNames` ⇒ `"required"`），而 chat 退化成 `"required"` 且不计数
+// ——这是 T1 的冻结行为（A1 硬线），不能因为"统一"而改变输出字节。
+func geminiCallMode(toolConfig gjson.Result) (geminiCallModeKind, gjson.Result) {
+	fc := toolConfig.Get("functionCallingConfig")
+	if !fc.IsObject() {
+		return geminiCallUnspecified, gjson.Result{}
+	}
+	switch fc.Get("mode").Str {
+	case "AUTO":
+		return geminiCallAuto, gjson.Result{}
+	case "NONE":
+		return geminiCallNone, gjson.Result{}
+	case "ANY":
+		return geminiCallAny, fc.Get("allowedFunctionNames")
+	}
+	return geminiCallUnspecified, gjson.Result{}
+}
 
 // geminiReqSink gemini 请求**映射遍历**的接收方：一个目标协议一个发射器
 // （`geminiChatSink` / `geminiRespSink`）。遍历只负责结构与顺序，目标差异
