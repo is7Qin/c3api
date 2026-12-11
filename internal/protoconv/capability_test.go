@@ -45,7 +45,7 @@ func TestCapabilityExistingDirectionsGA(t *testing.T) {
 
 // TestCapabilityNewDirections 里程碑阶段接入的方向三项全真（mess→chat /
 // resp→chat 于 M2/M3，gemini→chat 于 spec gemini-client-chat T1，gemini→resp 于
-// spec gemini-to-resp T2a）。这张表是
+// spec gemini-to-resp T2a，gemini→mess 于 spec gemini-to-mess T2b）。这张表是
 // "接线进度"的显式账本：任何一项回到 false 都必须同步改这里（并说明为什么退回
 // 去），**不是恒真断言**——把新方向加进来才让它对新方向有鉴别力。
 func TestCapabilityNewDirections(t *testing.T) {
@@ -54,6 +54,7 @@ func TestCapabilityNewDirections(t *testing.T) {
 		domain.ProtocolConvertRespToChat,
 		domain.ProtocolConvertGeminiToChat,
 		domain.ProtocolConvertGeminiToResp,
+		domain.ProtocolConvertGeminiToMess,
 	} {
 		c := Capability(pc)
 		require.Equal(t, DirectionCaps{Request: true, Response: true, Stream: true}, c,
@@ -243,6 +244,17 @@ func capabilityRequestBodies(t *testing.T) map[domain.ProtocolConvert]capBody {
 			resp: `{"id":"resp_1","object":"response","created_at":1750000000,"status":"completed","model":"gpt-4o",
 				"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],
 				"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14}}`,
+		},
+		// --- gemini 客户端 → Messages 上游（T2b）：请求面同样复用 gemini 契约输入体
+		// （同一份映射遍历 ⇒ 同一份夹具）；响应面的输入是**模板协议**（mess）的
+		// 非流式体，只能现写（gemini 契约夹具是客户端协议侧，不能当上游响应用）。 ---
+		domain.ProtocolConvertGeminiToMess: {
+			reqSrc:  "gemini:geminiContractFixtures/req_text",
+			req:     geminiFixture("req_text"),
+			respSrc: "literal:mess_typical_end_turn",
+			resp: `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5",
+				"content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn",
+				"usage":{"input_tokens":10,"output_tokens":4}}`,
 		},
 	}
 }

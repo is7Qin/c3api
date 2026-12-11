@@ -657,6 +657,31 @@ func TestStopMapMatchesLiveMapping(t *testing.T) {
 	require.Equal(t, messStopToChatDefault, messStopToChatFinish("end_turn"))
 	require.Equal(t, "end_turn", messStopFromChat("no_such_finish_reason"))
 	require.NotEmpty(t, messStopFromChat(""))
+
+	// mess stop_reason → gemini finishReason（**独立手写**的期望值，钉住表的语义：
+	// gemini 词表不经 chat 中转，`max_tokens` 必须是 MAX_TOKENS 而不是 OTHER）。
+	for _, c := range []struct{ reason, want string }{
+		{"end_turn", "STOP"},
+		{"stop_sequence", "STOP"},
+		{"pause_turn", "STOP"},
+		{"tool_use", "STOP"},
+		{"max_tokens", "MAX_TOKENS"},
+		{"model_context_window_exceeded", "MAX_TOKENS"},
+		{"refusal", "SAFETY"},
+		{"compaction", "OTHER"}, // 未登记（新版本值）→ 默认
+		{"no_such_reason", "OTHER"},
+		{"", "OTHER"},
+	} {
+		require.Equal(t, c.want, messStopToGeminiFinish(c.reason), "mess→gemini 停因：%q", c.reason)
+	}
+	// 反向：表里每一行都必须真的被查表命中（行被删/被改都会与上面冲突）。
+	for _, r := range messStopToGemini {
+		require.Equal(t, r.gemini, messStopToGeminiFinish(r.mess), "gemini finishReason 与停因表不一致：%s", r.mess)
+		// gemini 的 finishReason 词表只有 5 个值（spec §5.2），表里不得出现别的。
+		require.Contains(t, []string{"STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "OTHER"}, r.gemini,
+			"停因表 %s 的 gemini 值不在词表内：%s", r.mess, r.gemini)
+	}
+	require.NotEqual(t, "STOP", messStopToGeminiDefault, "未知 stop_reason 不得冒充正常结束")
 }
 
 // --- (e) 分配门 ---

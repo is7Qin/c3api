@@ -678,6 +678,34 @@ var messStopToChat = []struct{ mess, chat string }{
 // messStopToChatDefault end_turn / stop_sequence / pause_turn / compaction / 缺省。
 const messStopToChatDefault = "stop"
 
+// messStopToGemini 表：Messages 的 `stop_reason`（官方 7 值）→ Gemini finishReason。
+// 读取器是 protoconv.go 的 messStopToGeminiFinish（表在 contentmodel.go 是停因的
+// 唯一存放处，见本文件 :7-13 的约定；读取器与其余停因换算同处一文件）。
+//
+// 为什么要**新表**而不是复用 messStopToChat（spec gemini-to-mess §11#8，v2 评审 I9）：
+// mess→chat 再喂 `geminiFinishReason` 是两跳，而 chat 词表认的是 `stop`/`length`
+// ——`MAX_TOKENS` 喂进去会掉进 OTHER；`pause_turn` / `model_context_window_exceeded`
+// 也没有 chat 同义词。唯一真源因此是这张表里的一列（与 `stopRow.gemini` 同口径：
+// gemini 词表不经 chat 中转）。
+//
+// 前 4 个值映 STOP 是官方语义：`tool_use` 在 Gemini 侧就是"带 functionCall 的
+// STOP"（Gemini 没有独立的工具终止原因），`pause_turn`（服务端工具暂停、客户端
+// 重发即可续）在 Gemini 也只能表达"这一轮结束了"。
+var messStopToGemini = []struct{ mess, gemini string }{
+	{"end_turn", "STOP"},
+	{"stop_sequence", "STOP"},
+	{"pause_turn", "STOP"},
+	{"tool_use", "STOP"},
+	{"max_tokens", "MAX_TOKENS"},
+	{"model_context_window_exceeded", "MAX_TOKENS"},
+	{"refusal", "SAFETY"},
+}
+
+// messStopToGeminiDefault 未登记 reason 的落点（含新版本的 `compaction` 与缺省）。
+// 不吞成 STOP：那会让客户端把"上游给了个我们不认识的原因"误读成正常结束
+// （与 geminiFinishReason 的 OTHER 兜底同口径）。
+const messStopToGeminiDefault = "OTHER"
+
 // T8 mess→chat（请求面）：源是 Mess 内容块，目标策略按 chat 能力定。与 T3 的
 // 差别集中在四处：document 只有纯文本有载体、tool_result 的图片要迁走、
 // assistant 图片无对应位置、thinking 只能保留纯文本（chat 无签名通道）。
