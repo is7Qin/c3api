@@ -1233,6 +1233,16 @@ func (f fakeBalanceLoader) LoadAssignmentMultipliers(ctx context.Context) (map[b
 	return f.am, nil
 }
 
+// LoadOrgPolicy / LoadOrgGroupMultipliers 组织政策域（P1）：proxy 的车道测试不涉
+// 组织付款与组织倍率，恒返回空 —— 「无组织部署」正是这些用例的前提。
+func (f fakeBalanceLoader) LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMemberPolicy, error) {
+	return nil, nil
+}
+
+func (f fakeBalanceLoader) LoadOrgGroupMultipliers(ctx context.Context) (map[domain.OrgAssignKey]int, error) {
+	return nil, nil
+}
+
 // newTestProxyBillingT3Logs 构造注入计费钩子（Prices+Balances）的测试代理：
 // BillingCapture 开（余额预检生效）。 单写点：billable 行一律经 rec 落库
 // （无 flusher 分流），rec 为调用方构造的 Recorder（落库单面可观测）。

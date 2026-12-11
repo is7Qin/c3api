@@ -10,14 +10,20 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 // fakeBalLoader 余额 + 倍率快照测试 loader（failLoad 注入失败——fail-safe 断言）。
 type fakeBalLoader struct {
-	m      map[int64]int64       // 余额
-	am     map[AssignmentKey]int // 用户-组专属倍率（仅已设置行）
-	gm     map[int64]int         // 组倍率
-	failAt int                   // 1 = LoadBalances 失败；2 = LoadGroupMultipliers 失败；3 = LoadAssignmentMultipliers 失败
+	m   map[int64]int64                  // 余额
+	am  map[AssignmentKey]int            // 用户-组专属倍率（仅已设置行）
+	gm  map[int64]int                    // 组倍率
+	om  map[int64]domain.OrgMemberPolicy // 政策域成员条目（user_id → 组织 + 是否 active）
+	oam map[domain.OrgAssignKey]int      // 组织级分组专属倍率（仅已设置行）
+	// failAt 注入失败点：1 = LoadBalances；2 = LoadGroupMultipliers；
+	// 3 = LoadAssignmentMultipliers；4 = LoadOrgPolicy；5 = LoadOrgGroupMultipliers。
+	failAt int
 }
 
 func (f fakeBalLoader) LoadBalances(ctx context.Context) (map[int64]int64, error) {
@@ -39,6 +45,20 @@ func (f fakeBalLoader) LoadAssignmentMultipliers(ctx context.Context) (map[Assig
 		return nil, errors.New("db down")
 	}
 	return f.am, nil
+}
+
+func (f fakeBalLoader) LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMemberPolicy, error) {
+	if f.failAt == 4 {
+		return nil, errors.New("db down")
+	}
+	return f.om, nil
+}
+
+func (f fakeBalLoader) LoadOrgGroupMultipliers(ctx context.Context) (map[domain.OrgAssignKey]int, error) {
+	if f.failAt == 5 {
+		return nil, errors.New("db down")
+	}
+	return f.oam, nil
 }
 
 // TestBalancesReloadFailSafe Reload 失败 fail-safe：Warn（log 注入）+ 保留旧

@@ -8,6 +8,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"sort"
 	"strings"
 	"time"
 
@@ -31,9 +32,13 @@ type Repository struct {
 	Keys           *KeyRepo
 	ManagementKeys *ManagementKeyRepo // 管理 API key（mk-，spec 2026-10-09）
 	Assignments    *GroupAssignmentRepo
-	Settings       *SettingRepo
-	Usages         *UsageRepo  // usage_logs 明细（消费面改名：log → usage 语义）
-	ErrLogs        *ErrLogRepo // err_logs 错误审计明细（分表设计）
+	// Orgs 组织政策轴三表（spec 2026-12-12-org-shared-balance P1）：raw SQL 面，
+	// 无 ent 实体（0016 手写迁移，理由见 org_repo.go 文件头）。承载组织的
+	// CRUD/成员替换/组织级分组授予 + billing 政策域的两个装载器。
+	Orgs     *OrgRepo
+	Settings *SettingRepo
+	Usages   *UsageRepo  // usage_logs 明细（消费面改名：log → usage 语义）
+	ErrLogs  *ErrLogRepo // err_logs 错误审计明细（分表设计）
 	// AttemptLogs attempt_logs 尝试明细（只写不读：S3 的查询走 SQL，故无 ent
 	// 实体——raw SQL 批量插入，见 attemptlog_repo.go）。
 	AttemptLogs *AttemptLogRepo
@@ -145,6 +150,7 @@ func newRepository(client *ent.Client, drv dialect.Driver, pool *pgxpool.Pool) *
 		Keys:                &KeyRepo{client: client, driver: drv},
 		ManagementKeys:      &ManagementKeyRepo{client: client},
 		Assignments:         &GroupAssignmentRepo{client: client},
+		Orgs:                &OrgRepo{driver: drv},
 		Settings:            &SettingRepo{client: client},
 		Usages:              &UsageRepo{client: client, pool: pool},
 		ErrLogs:             &ErrLogRepo{client: client},
@@ -371,6 +377,11 @@ type TxStore interface {
 	// switch（F37）。
 	LockOrderByOutTradeNo(ctx context.Context, outTradeNo string) (*domain.Order, error)
 	MarkOrderPaid(ctx context.Context, id, codeID int64, tradeNo string, rawNotify *string) error
+	// 组织政策轴的替换写（spec 2026-12-12-org-shared-balance P1）：成员与组织级
+	// 分组授予都是「列表 = 目标集合」的替换语义，删不在列表的行 + upsert 列表行
+	// 必须与调用方事务同连接（先例 SetGroupAssignments 的 applyGroupAssignments）。
+	ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserID int64, userIDs []int64) ([]*domain.OrgMember, error)
+	ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, assigns []*domain.OrgGroupAssignment) ([]*domain.OrgGroupAssignment, error)
 }
 
 // WithTx 在单事务内执行 fn：ent `Tx().Client()` 模式构造 tx 版 Repository
@@ -764,7 +775,38 @@ func (r *Repository) ListAssignmentsByGroup(ctx context.Context, groupID int64) 
 }
 
 func (r *Repository) ListGroupsForUser(ctx context.Context, userID int64) ([]*domain.Group, error) {
-	return r.Assignments.ListGroupsForUser(ctx, userID)
+	base, err := r.Assignments.ListGroupsForUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	// 语义 A：组织授予的私有组对成员**可见也可用**（organizations.status='disabled'
+	// 时不算——判据在 OrgRepo 的 JOIN 里，不在这里再判一次）。组织授予通常为空，
+	// 那时直接返回原切片（未启用组织的部署零额外分配）。
+	orgIDs, err := r.Orgs.ListOrgGrantedGroupIDs(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(orgIDs) == 0 {
+		return base, nil
+	}
+	have := make(map[int64]struct{}, len(base))
+	for _, g := range base {
+		have[g.ID] = struct{}{}
+	}
+	for _, id := range orgIDs {
+		if _, ok := have[id]; ok {
+			continue
+		}
+		// 组行只能经既有 ent 映射取（不在这里复制 "groups" 的列集——那是第二份
+		// 真相）；orgIDs 已被 SQL 过滤掉软删组，故这里不会拿到软删行。
+		g, err := r.Groups.GetGroup(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		base = append(base, g)
+	}
+	sort.Slice(base, func(i, j int) bool { return base[i].ID < base[j].ID })
+	return base, nil
 }
 
 // LoadGroupAccounts 单组账号（删组前组内账号校验用——含账号组显式拒绝 409；
@@ -1237,6 +1279,69 @@ func (r *Repository) LoadGroupMultipliers(ctx context.Context) (map[int64]int, e
 // 按组挂载——billing.Balances.Reload/ReloadMultipliers 数据源）。
 func (r *Repository) LoadAssignmentMultipliers(ctx context.Context) (map[domain.AssignmentKey]int, error) {
 	return r.Groups.LoadAssignmentMultipliers(ctx)
+}
+
+// LoadOrgPolicy 组织政策域快照（user_id → {org_id, org_active}）。与上面两条
+// 倍率装载同属 billing 的 multipliers 快照（唯一写者 = 既有 multipliers 装载路径
+// ——**不要**再加第二个 goroutine 写同一个 atomic.Pointer）。
+func (r *Repository) LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMemberPolicy, error) {
+	return r.Orgs.LoadOrgPolicy(ctx)
+}
+
+// LoadOrgGroupMultipliers 组织级分组专属倍率快照（(org_id, group_id) → 万分数）。
+func (r *Repository) LoadOrgGroupMultipliers(ctx context.Context) (map[domain.OrgAssignKey]int, error) {
+	return r.Orgs.LoadOrgGroupMultipliers(ctx)
+}
+
+// CreateOrganization 建组织（管理面 POST /api/admin/organizations）。
+func (r *Repository) CreateOrganization(ctx context.Context, name string, createdBy int64) (*domain.Organization, error) {
+	return r.Orgs.CreateOrganization(ctx, name, createdBy)
+}
+
+// ListOrganizations 组织列表（管理面 GET /api/admin/organizations）。
+func (r *Repository) ListOrganizations(ctx context.Context) ([]*domain.Organization, error) {
+	return r.Orgs.ListOrganizations(ctx)
+}
+
+// GetOrganization 单个组织（缺失 → repository.ErrNotFound）。
+func (r *Repository) GetOrganization(ctx context.Context, id int64) (*domain.Organization, error) {
+	return r.Orgs.GetOrganization(ctx, id)
+}
+
+// PatchOrganization 改名/改状态（status='disabled' 即 kill switch）。
+func (r *Repository) PatchOrganization(ctx context.Context, id int64, name *string, status *domain.OrgStatus) (*domain.Organization, error) {
+	return r.Orgs.PatchOrganization(ctx, id, name, status)
+}
+
+// ListOrgMembers 组织成员（含 removed 行）。
+func (r *Repository) ListOrgMembers(ctx context.Context, orgID int64) ([]*domain.OrgMember, error) {
+	return r.Orgs.ListOrgMembers(ctx, orgID)
+}
+
+// ListOrgGroupAssignments 组织级分组授予。
+func (r *Repository) ListOrgGroupAssignments(ctx context.Context, orgID int64) ([]*domain.OrgGroupAssignment, error) {
+	return r.Orgs.ListOrgGroupAssignments(ctx, orgID)
+}
+
+// ListOrgGrantedGroupIDs 用户经 active 组织获得的私有组 id（语义 A 的唯一判据）。
+func (r *Repository) ListOrgGrantedGroupIDs(ctx context.Context, userID int64) ([]int64, error) {
+	return r.Orgs.ListOrgGrantedGroupIDs(ctx, userID)
+}
+
+// ListOrgMultipliersForUser 用户经 active 组织在各组的专属倍率（展示面 org 候选）。
+func (r *Repository) ListOrgMultipliersForUser(ctx context.Context, userID int64) (map[int64]int, error) {
+	return r.Orgs.ListOrgMultipliersForUser(ctx, userID)
+}
+
+// ReplaceOrgMembers 组织成员替换式写入（TxStore 面：必须由调用方事务承载——
+// 替换与角色改写要整体回滚，先例 SetGroupAssignments）。
+func (r *Repository) ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserID int64, userIDs []int64) ([]*domain.OrgMember, error) {
+	return r.Orgs.ReplaceOrgMembers(ctx, orgID, ownerUserID, userIDs)
+}
+
+// ReplaceOrgGroupAssignments 组织级分组授予替换式写入（同上，TxStore 面）。
+func (r *Repository) ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, assigns []*domain.OrgGroupAssignment) ([]*domain.OrgGroupAssignment, error) {
+	return r.Orgs.ReplaceOrgGroupAssignments(ctx, orgID, assigns)
 }
 
 func (r *Repository) UpdateUserMaxConcurrency(ctx context.Context, userID int64, value int) error {

@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package repository
+
+// org_repo.go 是组织政策轴（spec 2026-12-12-org-shared-balance P1）的持久面：
+// 组织身份 / 成员 / 组织级分组授予 + 两个装载器。
+//
+// **raw SQL，无 ent 实体。** 理由与 0007/0009 同款：三张表是手写迁移 0016 建的
+// （引 ent schema 要重生成冻结的 0001，见该迁移文件头），而 `cmd.server` 的
+// 装配与 billing 的装载都只经 repository 的窄接口，不需要 ent 构建器。
+//
+// 事务边界：
+//   - 读（ListOrganizations / GetOrganization / ListOrgMembers /
+//     ListOrgGroupAssignments）与两个装载器走常驻 repo；
+//   - **替换写**（ReplaceOrgMembers / ReplaceOrgGroupAssignments）只暴露在
+//     TxStore 面：service 在 WithTx 闭包里调用，替换的「删不在列表的行 + upsert
+//     列表行」与成员/角色改写同事务（先例 service.applyGroupAssignments）。
+//     repository 不自开事务。
+//
+// 装载 SQL 的形状是**冻结**的（spec §10）：成员装载用**内连接**（成员行必然有
+// 组织行，内连接合法且能把 org_status 折进一行）；授予装载读全表、NULL 在 Go 侧
+// 折成「未设置」（缺失 = 回退组倍率）。
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+
+	"github.com/is7qin/c3api/internal/domain"
+)
+
+// orgColumns 是组织行的 SELECT 列序（与 scanOrganization 逐列对应）。
+const orgColumns = `o.id, o.name, o.status, o.created_by, o.created_at, o.updated_at`
+
+// OrgRepo 组织政策轴持久面（raw SQL：无 ent 实体，见文件头）。
+type OrgRepo struct {
+	// driver 为 raw SQL 入口（dialect.Driver；WithTx 内为 txDriver，替换写因此与
+	// 调用方事务同连接）。
+	driver dialect.Driver
+}
+
+// --- 读面（常驻 repo） ---
+
+// ListOrganizations 全量组织（管理面列表，id 升序）。
+func (r *OrgRepo) ListOrganizations(ctx context.Context) ([]*domain.Organization, error) {
+	rows, err := r.query(ctx, `SELECT `+orgColumns+` FROM public.organizations o ORDER BY o.id`, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*domain.Organization, 0, 8)
+	for rows.Next() {
+		org, err := scanOrganization(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, org)
+	}
+	return out, rows.Err()
+}
+
+// GetOrganization 单个组织；缺失 → ErrNotFound（service 映射 404）。
+func (r *OrgRepo) GetOrganization(ctx context.Context, id int64) (*domain.Organization, error) {
+	rows, err := r.query(ctx,
+		`SELECT `+orgColumns+` FROM public.organizations o WHERE o.id = $1`, []any{id})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: organization id=%d", ErrNotFound, id)
+	}
+	return scanOrganization(rows)
+}
+
+// ListOrgMembers 组织成员（含 removed 行——管理面回显要看到「谁曾被移除」的
+// 事实，倍率装载则只认 active）。owner 排前，其余按 user_id。
+func (r *OrgRepo) ListOrgMembers(ctx context.Context, orgID int64) ([]*domain.OrgMember, error) {
+	rows, err := r.query(ctx,
+		`SELECT m.org_id, m.user_id, m.role, m.status, m.created_at, m.updated_at
+		 FROM public.org_members m WHERE m.org_id = $1
+		 ORDER BY (m.role = 'owner' AND m.status = 'active') DESC, m.user_id`, []any{orgID})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*domain.OrgMember, 0, 8)
+	for rows.Next() {
+		var m domain.OrgMember
+		if err := rows.Scan(&m.OrgID, &m.UserID, &m.Role, &m.Status, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &m)
+	}
+	return out, rows.Err()
+}
+
+// ListOrgGroupAssignments 组织级分组授予（group_id 升序；NULL 倍率原样带回 =
+// 授予可见性但不改价格）。
+func (r *OrgRepo) ListOrgGroupAssignments(ctx context.Context, orgID int64) ([]*domain.OrgGroupAssignment, error) {
+	rows, err := r.query(ctx,
+		`SELECT a.org_id, a.group_id, a.price_multiplier, a.created_at, a.updated_at
+		 FROM public.org_group_assignments a WHERE a.org_id = $1 ORDER BY a.group_id`, []any{orgID})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*domain.OrgGroupAssignment, 0, 8)
+	for rows.Next() {
+		var (
+			a    domain.OrgGroupAssignment
+			mult sql.NullInt64
+		)
+		if err := rows.Scan(&a.OrgID, &a.GroupID, &mult, &a.CreatedAt, &a.UpdatedAt); err != nil {
+			return nil, err
+		}
+		a.PriceMultiplier = nullInt64IntPtr(mult)
+		out = append(out, &a)
+	}
+	return out, rows.Err()
+}
+
+// --- 写面（单语句，常驻 repo） ---
+
+// CreateOrganization 建组织（name 不唯一）。返回持久化行（id/时间戳由 DB 给）。
+func (r *OrgRepo) CreateOrganization(ctx context.Context, name string, createdBy int64) (*domain.Organization, error) {
+	rows, err := r.query(ctx,
+		`INSERT INTO public.organizations (name, created_by) VALUES ($1, $2)
+		 RETURNING id, name, status, created_by, created_at, updated_at`, []any{name, createdBy})
+	if err != nil {
+		return nil, fmt.Errorf("create organization: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("create organization: %w", err)
+		}
+		return nil, fmt.Errorf("create organization: no row returned")
+	}
+	org, err := scanOrganization(rows)
+	if err != nil {
+		return nil, fmt.Errorf("create organization: %w", err)
+	}
+	return org, nil
+}
+
+// PatchOrganization 改名/改状态（nil = 不改；两者皆 nil 由 service 短路，不进
+// 本方法）。改状态就是 kill switch：`status='disabled'` 让该组织的授予与倍率
+// 权益整体失效（装载器把 org_active 折进成员条目）。
+func (r *OrgRepo) PatchOrganization(ctx context.Context, id int64, name *string, status *domain.OrgStatus) (*domain.Organization, error) {
+	sets := make([]string, 0, 3)
+	args := make([]any, 0, 3)
+	if name != nil {
+		args = append(args, *name)
+		sets = append(sets, fmt.Sprintf("name = $%d", len(args)))
+	}
+	if status != nil {
+		args = append(args, string(*status))
+		sets = append(sets, fmt.Sprintf("status = $%d", len(args)))
+	}
+	if len(sets) == 0 {
+		return r.GetOrganization(ctx, id)
+	}
+	sets = append(sets, "updated_at = now()")
+	args = append(args, id)
+	rows, err := r.query(ctx,
+		`UPDATE public.organizations o SET `+strings.Join(sets, ", ")+
+			fmt.Sprintf(" WHERE o.id = $%d", len(args))+
+			` RETURNING id, name, status, created_by, created_at, updated_at`, args)
+	if err != nil {
+		return nil, fmt.Errorf("patch organization: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("patch organization: %w", err)
+		}
+		return nil, fmt.Errorf("%w: organization id=%d", ErrNotFound, id)
+	}
+	org, err := scanOrganization(rows)
+	if err != nil {
+		return nil, fmt.Errorf("patch organization: %w", err)
+	}
+	return org, nil
+}
+
+// --- 替换写（TxStore 面：调用方事务） ---
+
+// ReplaceOrgMembers 成员替换式写入（tx 版，不自开事务）：列表 = 目标成员集合
+// （未列出即移除、空列表 = 清空），ownerUserID 必在列表内且是唯一 owner。
+//
+// 三步顺序是**必须**的，不是风格：
+//  1. 不在列表的 active 行 → status='removed'（软移除：行保留，重新入组可再激活
+//     ——`org_members_active_user` 是部分唯一索引，removed 行不占名额）；
+//  2. 其余 active owner 先降为 member —— 否则第 3 步把新 owner 写成 active owner
+//     会撞 `org_members_one_owner`（一个组织同时只有一个 active owner）；
+//  3. 逐条 upsert 目标行（role 由是否等于 ownerUserID 决定，created_at 保留）。
+//
+// 「用户同时在两个组织里 active」由 `org_members_active_user` 结构性拒绝（23505）
+// ——service 把它映射成 409，而不是在 Go 侧再做一次判据（那会与索引分叉）。
+func (r *OrgRepo) ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserID int64, userIDs []int64) ([]*domain.OrgMember, error) {
+	cur, err := r.ListOrgMembers(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	want := make(map[int64]struct{}, len(userIDs))
+	for _, uid := range userIDs {
+		want[uid] = struct{}{}
+	}
+	for _, m := range cur {
+		if m.Status != domain.OrgMembershipStatusActive {
+			continue
+		}
+		if _, keep := want[m.UserID]; keep {
+			continue
+		}
+		if err := r.exec(ctx,
+			`UPDATE public.org_members SET status = 'removed', updated_at = now()
+			 WHERE org_id = $1 AND user_id = $2`, []any{orgID, m.UserID},
+			"remove organization member"); err != nil {
+			return nil, err
+		}
+	}
+	for _, m := range cur {
+		if m.Role != domain.OrgRoleOwner || m.UserID == ownerUserID {
+			continue
+		}
+		if m.Status != domain.OrgMembershipStatusActive {
+			continue
+		}
+		if err := r.exec(ctx,
+			`UPDATE public.org_members SET role = 'member', updated_at = now()
+			 WHERE org_id = $1 AND user_id = $2`, []any{orgID, m.UserID},
+			"demote organization owner"); err != nil {
+			return nil, err
+		}
+	}
+	for _, uid := range userIDs {
+		role := domain.OrgRoleMember
+		if uid == ownerUserID {
+			role = domain.OrgRoleOwner
+		}
+		if err := r.exec(ctx,
+			`INSERT INTO public.org_members (org_id, user_id, role, status) VALUES ($1, $2, $3, 'active')
+			 ON CONFLICT (org_id, user_id) DO UPDATE
+			 SET role = EXCLUDED.role, status = 'active', updated_at = now()`,
+			[]any{orgID, uid, string(role)}, "upsert organization member"); err != nil {
+			return nil, err
+		}
+	}
+	return r.ListOrgMembers(ctx, orgID)
+}
+
+// ReplaceOrgGroupAssignments 组织级分组授予替换式写入（tx 版，不自开事务）：
+// 列表 = 目标授予集合（未列出即撤销、空列表 = 清空），price_multiplier nil =
+// 授予但不改价格（回退组默认）、0 = 该组对组织成员免费。
+func (r *OrgRepo) ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, assigns []*domain.OrgGroupAssignment) ([]*domain.OrgGroupAssignment, error) {
+	cur, err := r.ListOrgGroupAssignments(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	want := make(map[int64]struct{}, len(assigns))
+	for _, a := range assigns {
+		want[a.GroupID] = struct{}{}
+	}
+	for _, a := range cur {
+		if _, keep := want[a.GroupID]; keep {
+			continue
+		}
+		if err := r.exec(ctx,
+			`DELETE FROM public.org_group_assignments WHERE org_id = $1 AND group_id = $2`,
+			[]any{orgID, a.GroupID}, "revoke organization group assignment"); err != nil {
+			return nil, err
+		}
+	}
+	for _, a := range assigns {
+		var mult any
+		if a.PriceMultiplier != nil {
+			mult = int64(*a.PriceMultiplier)
+		}
+		if err := r.exec(ctx,
+			`INSERT INTO public.org_group_assignments (org_id, group_id, price_multiplier) VALUES ($1, $2, $3)
+			 ON CONFLICT (org_id, group_id) DO UPDATE
+			 SET price_multiplier = EXCLUDED.price_multiplier, updated_at = now()`,
+			[]any{orgID, a.GroupID, mult}, "upsert organization group assignment"); err != nil {
+			return nil, err
+		}
+	}
+	return r.ListOrgGroupAssignments(ctx, orgID)
+}
+
+// ListOrgGrantedGroupIDs 用户经其 **active 组织**获得的私有组 id（升序，去重）。
+//
+// 这是「语义 A」的唯一判据来源：组织授予的私有组对成员**可见也可用**（就像组被
+// 直接授予给他一样），而 `organizations.status='disabled'` 的组织授予一律不算
+// ——kill switch 在一条 JOIN 谓词里生效，不在 Go 侧再判一次。软删组不返回。
+func (r *OrgRepo) ListOrgGrantedGroupIDs(ctx context.Context, userID int64) ([]int64, error) {
+	rows, err := r.query(ctx,
+		`SELECT DISTINCT a.group_id
+		 FROM public.org_members m
+		 JOIN public.organizations o ON o.id = m.org_id
+		 JOIN public.org_group_assignments a ON a.org_id = m.org_id
+		 JOIN public."groups" g ON g.id = a.group_id
+		 WHERE m.user_id = $1 AND m.status = 'active' AND o.status = 'active' AND g.deleted_at IS NULL
+		 ORDER BY a.group_id`, []any{userID})
+	if err != nil {
+		return nil, fmt.Errorf("list org granted groups: %w", err)
+	}
+	defer rows.Close()
+	out := make([]int64, 0, 8)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("list org granted groups: %w", err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list org granted groups: %w", err)
+	}
+	return out, nil
+}
+
+// ListOrgMultipliersForUser 用户经其 active 组织在各组的**专属倍率**（万分数；
+// 仅 price_multiplier 非 NULL 的授予）。展示面（/api/user/groups、/api/user/models）
+// 用它喂 `domain.EffectiveMultiplier` 的 org 候选——与 billing 的装载快照同一条
+// 判据（active 成员 + active 组织 + 非 NULL 倍率），只是读面走实时查。
+func (r *OrgRepo) ListOrgMultipliersForUser(ctx context.Context, userID int64) (map[int64]int, error) {
+	rows, err := r.query(ctx,
+		`SELECT a.group_id, a.price_multiplier
+		 FROM public.org_members m
+		 JOIN public.organizations o ON o.id = m.org_id
+		 JOIN public.org_group_assignments a ON a.org_id = m.org_id
+		 WHERE m.user_id = $1 AND m.status = 'active' AND o.status = 'active'
+		   AND a.price_multiplier IS NOT NULL`, []any{userID})
+	if err != nil {
+		return nil, fmt.Errorf("list org multipliers: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64]int, 8)
+	for rows.Next() {
+		var (
+			groupID int64
+			mult    int64
+		)
+		if err := rows.Scan(&groupID, &mult); err != nil {
+			return nil, fmt.Errorf("list org multipliers: %w", err)
+		}
+		out[groupID] = int(mult)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list org multipliers: %w", err)
+	}
+	return out, nil
+}
+
+// --- 装载器（billing 政策域数据源） ---
+// LoadOrgPolicy 政策域成员快照（user_id → {org_id, org_active}）。SQL 形状冻结
+// （spec §10）：**内连接合法**——成员行必然有组织行，且 `org_active` 必须在装载期
+// 折进值里（kill switch 与倍率权益同源，不允许资金域再给第二份）。
+// 只装 active 成员（removed 行不算成员）。
+func (r *OrgRepo) LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMemberPolicy, error) {
+	rows, err := r.query(ctx,
+		`SELECT m.user_id, m.org_id, (o.status = 'active') AS org_active
+		 FROM public.org_members m
+		 JOIN public.organizations o ON o.id = m.org_id
+		 WHERE m.status = 'active'`, nil)
+	if err != nil {
+		return nil, fmt.Errorf("load org policy: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64]domain.OrgMemberPolicy, 64)
+	for rows.Next() {
+		var (
+			userID int64
+			policy domain.OrgMemberPolicy
+		)
+		if err := rows.Scan(&userID, &policy.OrgID, &policy.OrgActive); err != nil {
+			return nil, fmt.Errorf("load org policy: %w", err)
+		}
+		out[userID] = policy
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("load org policy: %w", err)
+	}
+	return out, nil
+}
+
+// LoadOrgGroupMultipliers 组织级分组专属倍率（(org_id, group_id) → 万分数）。
+// SQL 形状冻结（spec §10）：读全表，`price_multiplier IS NULL` 的行（授予但不改
+// 价格）在这里被丢弃 —— 缺失即「未设置」，查表落空后回退组默认。
+func (r *OrgRepo) LoadOrgGroupMultipliers(ctx context.Context) (map[domain.OrgAssignKey]int, error) {
+	rows, err := r.query(ctx,
+		`SELECT org_id, group_id, price_multiplier FROM public.org_group_assignments`, nil)
+	if err != nil {
+		return nil, fmt.Errorf("load org group multipliers: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[domain.OrgAssignKey]int, 64)
+	for rows.Next() {
+		var (
+			key  domain.OrgAssignKey
+			mult sql.NullInt64
+		)
+		if err := rows.Scan(&key.OrgID, &key.GroupID, &mult); err != nil {
+			return nil, fmt.Errorf("load org group multipliers: %w", err)
+		}
+		if !mult.Valid {
+			continue
+		}
+		out[key] = int(mult.Int64)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("load org group multipliers: %w", err)
+	}
+	return out, nil
+}
+
+// scanOrganization 按 orgColumns 列序读一行。
+func scanOrganization(rows rowScanner) (*domain.Organization, error) {
+	var (
+		org domain.Organization
+		err error
+	)
+	if err = rows.Scan(&org.ID, &org.Name, &org.Status, &org.CreatedBy, &org.CreatedAt, &org.UpdatedAt); err != nil {
+		return nil, err
+	}
+	return &org, nil
+}
+
+// query 执行读语句（ent 驱动载体，ENTSql Rows）。
+func (r *OrgRepo) query(ctx context.Context, query string, args []any) (*entsql.Rows, error) {
+	rows := &entsql.Rows{}
+	if err := r.driver.Query(ctx, query, args, rows); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// exec 执行一条写语句（不关心行数）。
+func (r *OrgRepo) exec(ctx context.Context, query string, args []any, what string) error {
+	exe := &entSettleTx{drv: r.driver}
+	if _, err := exe.ExecAffected(ctx, query, args); err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	return nil
+}

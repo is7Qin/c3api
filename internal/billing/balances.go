@@ -21,7 +21,7 @@ type AssignmentKey = domain.AssignmentKey
 
 // BalanceLoader 余额 + 倍率快照数据源（repository.Repository 门面实现：
 // LoadBalances 委托 Users，LoadGroupMultipliers / LoadAssignmentMultipliers
-// 委托 Groups）。
+// 委托 Groups，LoadOrgPolicy / LoadOrgGroupMultipliers 委托 Orgs）。
 type BalanceLoader interface {
 	// LoadBalances 全量余额（毫分）。
 	LoadBalances(ctx context.Context) (map[int64]int64, error)
@@ -30,13 +30,31 @@ type BalanceLoader interface {
 	// LoadAssignmentMultipliers 全量用户-组专属倍率（万分数；仅
 	// group_assignments.price_multiplier 非 NULL 行——缺失 = 未设置 → 用组倍率）。
 	LoadAssignmentMultipliers(ctx context.Context) (map[AssignmentKey]int, error)
+	// LoadOrgPolicy 政策域成员快照（user_id → 所属组织 + 该组织是否 active）。
+	// 组织是**政策主体**：成员集合决定谁能享受组织级分组倍率。
+	LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMemberPolicy, error)
+	// LoadOrgGroupMultipliers 全量组织-组专属倍率（万分数；仅
+	// org_group_assignments.price_multiplier 非 NULL 行）。
+	LoadOrgGroupMultipliers(ctx context.Context) (map[domain.OrgAssignKey]int, error)
 }
 
 // multipliers 倍率快照（价格倍率，万分数；并行快照与余额分离——Set 定向
 // 刷新只动余额条目，不牵动倍率）。
+//
+// 组织（政策域）**就在这份快照里**，不是第三个指针：唯一写者必须是既有的
+// multipliers 装载路径（再加一个 goroutine 写同一个 atomic.Pointer 就会丢更新）。
+// 资金域（钱包/开关/额度）才需要独立指针与独立装载器，那是 P3 的事。
 type multipliers struct {
 	assignments map[AssignmentKey]int // 仅设置了专属倍率的用户-组（存在 = 已设置）
 	groups      map[int64]int         // 全部组（NOT NULL 默认 10000）
+	// memberOrg 政策域成员条目（值内含 orgActive：kill switch 与倍率权益同源）。
+	memberOrg map[int64]domain.OrgMemberPolicy
+	// orgAssign 组织级分组专属倍率；缺失 = 未设置 → 回退组默认。
+	orgAssign map[domain.OrgAssignKey]int
+	// hasOrgs 闸门：没有 active 成员时有效倍率完全跳过 org 分支（无组织部署
+	// = 今天的行为，1 个分支的代价）。宁可少一次 map 读，也不要让未启用该特性的
+	// 部署为它付钱。
+	hasOrgs bool
 }
 
 // Balances 余额只读快照（毫分；对齐 pricing 快照模式）：atomic.Pointer 换整表，
@@ -74,14 +92,8 @@ func (b *Balances) Reload(ctx context.Context) error {
 		b.log.Warn("balance snapshot reload failed", logx.Error(err))
 		return err
 	}
-	gm, err := b.loader.LoadGroupMultipliers(ctx)
+	view, err := b.loadMultiplierView(ctx)
 	if err != nil {
-		b.log.Warn("group multiplier snapshot reload failed", logx.Error(err))
-		return err
-	}
-	am, err := b.loader.LoadAssignmentMultipliers(ctx)
-	if err != nil {
-		b.log.Warn("assignment multiplier snapshot reload failed", logx.Error(err))
 		return err
 	}
 	snap := make(map[int64]*atomic.Int64, len(m))
@@ -91,27 +103,63 @@ func (b *Balances) Reload(ctx context.Context) error {
 		snap[uid] = v
 	}
 	b.snap.Store(&snap)
-	b.mult.Store(&multipliers{assignments: am, groups: gm})
+	b.mult.Store(view)
 	return nil
 }
 
-// ReloadMultipliers 定向刷新倍率快照（接线矩阵：组倍率/assignment 专属倍率
-// 变更 ≠ 余额变更，不走全量 Reload——避免 O(n) 用户余额重载）。组倍率小表 +
-// assignment 专属倍率小表两路都成功才整体换新（快照内自洽）；失败 fail-safe：
-// Warn + 保留旧倍率快照（错误 ≤ BalanceRefreshInterval ticker 兜底收敛）。
+// ReloadMultipliers 定向刷新倍率快照（接线矩阵：组倍率/assignment 专属倍率/
+// 组织政策变更 ≠ 余额变更，不走全量 Reload——避免 O(n) 用户余额重载）。组倍率 +
+// 用户专属倍率两路都成功才整体换新（快照内自洽）；失败 fail-safe：Warn + 保留旧
+// 倍率快照（错误 ≤ BalanceRefreshInterval ticker 兜底收敛）。
 func (b *Balances) ReloadMultipliers(ctx context.Context) error {
+	view, err := b.loadMultiplierView(ctx)
+	if err != nil {
+		return err
+	}
+	b.mult.Store(view)
+	return nil
+}
+
+// loadMultiplierView 是 multipliers 快照的**唯一**装载函数（Reload 与
+// ReloadMultipliers 共用；政策域因此只有这一个写者）。
+//
+// 两域发布策略不同，这是刻意的：
+//   - 用户/组倍率（既有的两路）失败 ⇒ 返回错误、整份快照保留旧值（快照内自洽，
+//     三路混新旧比整份旧值更危险）；
+//   - 组织政策域失败 ⇒ **只 WARN + 沿用旧政策视图**，绝不阻断余额/users 发布：
+//     组织是新增的次要事实，让它冻结余额快照是拿新特性去砸既有功能。
+//
+// 政策域内部两路（成员 / 授予）是**一个原子单元**：任一路失败就整域沿用旧值，
+// 否则会出现「新成员集合 + 旧授予集合」这种两半拼接的中间态。
+func (b *Balances) loadMultiplierView(ctx context.Context) (*multipliers, error) {
 	gm, err := b.loader.LoadGroupMultipliers(ctx)
 	if err != nil {
 		b.log.Warn("group multiplier snapshot reload failed", logx.Error(err))
-		return err
+		return nil, err
 	}
 	am, err := b.loader.LoadAssignmentMultipliers(ctx)
 	if err != nil {
 		b.log.Warn("assignment multiplier snapshot reload failed", logx.Error(err))
-		return err
+		return nil, err
 	}
-	b.mult.Store(&multipliers{assignments: am, groups: gm})
-	return nil
+	view := &multipliers{assignments: am, groups: gm}
+	members, err := b.loader.LoadOrgPolicy(ctx)
+	if err == nil {
+		var assign map[domain.OrgAssignKey]int
+		if assign, err = b.loader.LoadOrgGroupMultipliers(ctx); err == nil {
+			view.memberOrg = members
+			view.orgAssign = assign
+			view.hasOrgs = len(members) > 0
+			return view, nil
+		}
+	}
+	b.log.Warn("org policy snapshot reload failed; keeping previous policy view", logx.Error(err))
+	if prev := b.mult.Load(); prev != nil {
+		view.memberOrg = prev.memberOrg
+		view.orgAssign = prev.orgAssign
+		view.hasOrgs = prev.hasOrgs
+	}
+	return view, nil
 }
 
 // Set 扣费后定向刷新单用户余额（结算语句成功后调用）：已存在条目原地
@@ -138,10 +186,15 @@ func (b *Balances) BalanceOf(uid int64) (int64, bool) {
 }
 
 // EffectiveMultiplier 有效价格倍率（万分数 修正：按组查序）：该用户在该
-// 组的专属倍率（assignment 已设置，非 nil）→ 用户值；否则组倍率；均缺 →
-// 10000（×1）。热路径零分配无锁：一次 atomic.Load + ≤2 次 map 查找，与
-// BalanceOf 同级。m==10000 的恒等短路由调用方 applyMultiplier 承担（默认路径
-// 逐指令等价）。
+// 组的专属倍率（assignment 已设置，非 nil）→ 用户值；否则「组织授予 → 组默认」
+// 两层由 domain.EffectiveMultiplier 定序（组织是价格政策主体：组织授予作用到
+// 该组织**全部活跃成员**）。均缺 → 10000（×1）。热路径零分配无锁：一次
+// atomic.Load + 命中路径 ≤1 次 map 查找，与 BalanceOf 同级。
+//
+// **命中路径逐字保留**（spec K5）：`assignments` 命中即返回，1 次 map 读 + 早退。
+// 只在未命中路径才去取 org/组两个候选 —— 无组织部署因此只多一次 hasOrgs 分支
+// （hasOrgs==false 时 org 分支整段跳过），不会把热路径的 map 读 1→3。
+// m==10000 的恒等短路由调用方 applyMultiplier 承担（默认路径逐指令等价）。
 func (b *Balances) EffectiveMultiplier(userID, groupID int64) int {
 	m := b.mult.Load()
 	if m == nil {
@@ -150,8 +203,18 @@ func (b *Balances) EffectiveMultiplier(userID, groupID int64) int {
 	if am, ok := m.assignments[AssignmentKey{UserID: userID, GroupID: groupID}]; ok {
 		return am
 	}
-	if gm, ok := m.groups[groupID]; ok {
-		return gm
+	var c domain.MultiplierCandidates
+	if m.hasOrgs {
+		// 组织被 disabled ⇒ 授予不算（kill switch 与倍率权益同源；orgActive 由
+		// 政策域装载时折进 memberOrg 的值，不在这里查第二份状态）。
+		if p, ok := m.memberOrg[userID]; ok && p.OrgActive {
+			if v, ok := m.orgAssign[domain.OrgAssignKey{OrgID: p.OrgID, GroupID: groupID}]; ok {
+				c.OrgMult, c.OrgSet = v, true
+			}
+		}
 	}
-	return 10000
+	if gm, ok := m.groups[groupID]; ok {
+		c.GroupMult, c.GroupSet = gm, true
+	}
+	return domain.EffectiveMultiplier(c)
 }

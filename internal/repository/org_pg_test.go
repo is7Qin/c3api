@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package repository_test
+
+// 组织政策轴（0016）的真库门禁：
+//   - 两个**部分**唯一索引结构性生效（第二组织 23505 / removed 可重入 / 第二 owner 23505）；
+//   - 替换语义（成员软移除 + owner 唯一 + 授予撤销）；
+//   - 两个装载器的结果形状与 `disabled` 过滤；
+//   - 语义 A：组织授予的私有组对成员可见、对非成员与 disabled 组织不可见。
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/repository"
+)
+
+// pgOrgFixture 一个组织 + owner 用户。
+type pgOrgFixture struct {
+	repos *repository.Repository
+	org   *domain.Organization
+	owner *domain.User
+}
+
+func newPGOrgFixture(t *testing.T) pgOrgFixture {
+	t.Helper()
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	owner, err := repos.CreateUser(ctx, &domain.User{
+		Email: "org-owner@example.com", PasswordHash: "x",
+		Role: domain.RoleUser, Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	org, err := repos.CreateOrganization(ctx, "acme", owner.ID)
+	require.NoError(t, err)
+	return pgOrgFixture{repos: repos, org: org, owner: owner}
+}
+
+func (f pgOrgFixture) newUser(t *testing.T, email string) *domain.User {
+	t.Helper()
+	u, err := f.repos.CreateUser(context.Background(), &domain.User{
+		Email: email, PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	return u
+}
+
+// replaceAssignments 在事务面替换授予（TxStore 面：service 的真实调用形状）。
+func (f pgOrgFixture) replaceAssignments(t *testing.T, assigns []*domain.OrgGroupAssignment) []*domain.OrgGroupAssignment {
+	t.Helper()
+	ctx := context.Background()
+	var post []*domain.OrgGroupAssignment
+	require.NoError(t, f.repos.WithTx(ctx, func(tx repository.TxStore) error {
+		var err error
+		post, err = tx.ReplaceOrgGroupAssignments(ctx, f.org.ID, assigns)
+		return err
+	}))
+	return post
+}
+
+// TestPGOrgMembersActiveUserUnique 一个用户同时只能在**一个**组织里 active；
+// removed 行不占名额（可重新入组）。
+func TestPGOrgMembersActiveUserUnique(t *testing.T) {
+	f := newPGOrgFixture(t)
+	ctx := context.Background()
+	member := f.newUser(t, "org-member@example.com")
+
+	_, err := f.repos.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
+	require.NoError(t, err)
+
+	second, err := f.repos.CreateOrganization(ctx, "other", f.owner.ID)
+	require.NoError(t, err)
+	// 同一用户进第二个组织：部分唯一索引 org_members_active_user 结构性拒绝。
+	_, err = f.repos.ReplaceOrgMembers(ctx, second.ID, f.owner.ID, []int64{f.owner.ID})
+	requirePGCode(t, err, "23505", "owner 已在一个组织里 active ⇒ 不得再次 active 入组")
+
+	// 软移除后同一用户可进第二个组织（removed 行不占名额）。
+	_, err = f.repos.ReplaceOrgMembers(ctx, f.org.ID, member.ID, []int64{member.ID})
+	require.NoError(t, err, "换 owner：原 owner 行标 removed")
+	_, err = f.repos.ReplaceOrgMembers(ctx, second.ID, f.owner.ID, []int64{f.owner.ID})
+	require.NoError(t, err, "removed 行不占 org_members_active_user 名额")
+}
+
+// TestPGOrgMembersOneOwner 一个组织同时只有一个 active owner：换 owner 时旧行必须
+// 先降级（ReplaceOrgMembers 内建的三步顺序），否则会撞 org_members_one_owner。
+func TestPGOrgMembersOneOwner(t *testing.T) {
+	f := newPGOrgFixture(t)
+	ctx := context.Background()
+	member := f.newUser(t, "org-member2@example.com")
+
+	_, err := f.repos.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
+	require.NoError(t, err)
+
+	members, err := f.repos.ReplaceOrgMembers(ctx, f.org.ID, member.ID, []int64{f.owner.ID, member.ID})
+	require.NoError(t, err)
+	roles := map[int64]domain.OrgRole{}
+	for _, m := range members {
+		require.Equal(t, domain.OrgMembershipStatusActive, m.Status)
+		roles[m.UserID] = m.Role
+	}
+	require.Equal(t, domain.OrgRoleMember, roles[f.owner.ID], "旧 owner 降为 member")
+	require.Equal(t, domain.OrgRoleOwner, roles[member.ID], "新 owner 唯一")
+}
+
+// TestPGOrgReplaceGroupAssignments 授予替换：null = 授予不改价、0 = 免费，
+// 装载器只收非 NULL 行；替换为空 = 清空。
+func TestPGOrgReplaceGroupAssignments(t *testing.T) {
+	f := newPGOrgFixture(t)
+	ctx := context.Background()
+	g1, err := f.repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-g1", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 15000,
+	})
+	require.NoError(t, err)
+	g2, err := f.repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-g2", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 15000,
+	})
+	require.NoError(t, err)
+
+	free := 0
+	post := f.replaceAssignments(t, []*domain.OrgGroupAssignment{
+		{GroupID: g1.ID}, {GroupID: g2.ID, PriceMultiplier: &free},
+	})
+	require.Len(t, post, 2)
+	byGroup := map[int64]*int{}
+	for _, a := range post {
+		byGroup[a.GroupID] = a.PriceMultiplier
+	}
+	require.Nil(t, byGroup[g1.ID], "nil = 授予但不改价")
+	require.NotNil(t, byGroup[g2.ID])
+	require.Zero(t, *byGroup[g2.ID])
+
+	mults, err := f.repos.LoadOrgGroupMultipliers(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 0, mults[domain.OrgAssignKey{OrgID: f.org.ID, GroupID: g2.ID}], "0 = 免费被装载")
+	_, ok := mults[domain.OrgAssignKey{OrgID: f.org.ID, GroupID: g1.ID}]
+	require.False(t, ok, "NULL 倍率不装载（缺失 = 未设置 → 回退组默认）")
+
+	require.Empty(t, f.replaceAssignments(t, nil), "空列表 = 清空授予")
+	mults, err = f.repos.LoadOrgGroupMultipliers(ctx)
+	require.NoError(t, err)
+	require.Empty(t, mults)
+}
+
+// TestPGOrgLoadPolicyDisabled 装载器把 `status='active'` 折成 orgActive：组织
+// disabled ⇒ orgActive=false（kill switch 与付款决议同源）。
+func TestPGOrgLoadPolicyDisabled(t *testing.T) {
+	f := newPGOrgFixture(t)
+	ctx := context.Background()
+	member := f.newUser(t, "org-member3@example.com")
+	_, err := f.repos.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
+	require.NoError(t, err)
+
+	policy, err := f.repos.LoadOrgPolicy(ctx)
+	require.NoError(t, err)
+	require.Equal(t, f.org.ID, policy[member.ID].OrgID)
+	require.True(t, policy[member.ID].OrgActive, "active 组织 ⇒ orgActive=true")
+	require.Len(t, policy, 2, "两个 active 成员都在快照里")
+
+	disabled := domain.OrgStatusDisabled
+	_, err = f.repos.PatchOrganization(ctx, f.org.ID, nil, &disabled)
+	require.NoError(t, err)
+
+	policy, err = f.repos.LoadOrgPolicy(ctx)
+	require.NoError(t, err)
+	require.False(t, policy[member.ID].OrgActive, "disabled 组织 ⇒ orgActive=false")
+}
+
+// TestPGOrgGrantedGroupsSemanticsA 语义 A：组织授予的私有组对成员**可见**；
+// 非成员看不到；组织 disabled 后不再可见（含展示面的倍率候选）。
+func TestPGOrgGrantedGroupsSemanticsA(t *testing.T) {
+	f := newPGOrgFixture(t)
+	ctx := context.Background()
+	member := f.newUser(t, "org-member4@example.com")
+	outsider := f.newUser(t, "org-outsider@example.com")
+	g, err := f.repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-private", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 10000,
+	})
+	require.NoError(t, err)
+
+	_, err = f.repos.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
+	require.NoError(t, err)
+	f.replaceAssignments(t, []*domain.OrgGroupAssignment{{GroupID: g.ID, PriceMultiplier: new(int)}})
+
+	ids, err := f.repos.ListOrgGrantedGroupIDs(ctx, member.ID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{g.ID}, ids, "成员经组织获得该私有组")
+
+	// 可见性面（ListGroupsForUser）同样认这条授予
+	groups, err := f.repos.ListGroupsForUser(ctx, member.ID)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Equal(t, g.ID, groups[0].ID)
+
+	ids, err = f.repos.ListOrgGrantedGroupIDs(ctx, outsider.ID)
+	require.NoError(t, err)
+	require.Empty(t, ids, "非成员看不到")
+
+	// disabled ⇒ 对外可见性与展示面倍率一起失效
+	disabled := domain.OrgStatusDisabled
+	_, err = f.repos.PatchOrganization(ctx, f.org.ID, nil, &disabled)
+	require.NoError(t, err)
+	ids, err = f.repos.ListOrgGrantedGroupIDs(ctx, member.ID)
+	require.NoError(t, err)
+	require.Empty(t, ids, "组织 disabled ⇒ 授予不算")
+	mults, err := f.repos.ListOrgMultipliersForUser(ctx, member.ID)
+	require.NoError(t, err)
+	require.Empty(t, mults, "disabled 组织的倍率也不进展示面")
+}
