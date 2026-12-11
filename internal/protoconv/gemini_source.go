@@ -99,7 +99,14 @@ func parseGeminiSource(body []byte, dir domain.ProtocolConvert) geminiSource {
 		return s
 	}
 	s.modelVersion = root.Get("modelVersion").String()
-	s.responseID = root.Get("responseId").String()
+	// `responseId` **只收 string**（P7 评审 Important）：`.String()` 会把数字/布尔
+	// 强转成 `"123"`/`"true"`，而 chat 面（`chat_to_gemini`，T3-0 冻结）在 BASE 用
+	// `decodeObjLoose` + `str()` 只接受字符串 ⇒ 非字符串形态在 BASE 走兜底常量。
+	// 这里保留类型门，让冻结面的字节不受"更宽松的解析"影响（新两面的兜底各自在
+	// `geminiRespID`）。
+	if v := root.Get("responseId"); v.Type == gjson.String {
+		s.responseID = v.Str
+	}
 	s.blockReason = root.Get("promptFeedback.blockReason").String()
 	if u := root.Get("usageMetadata"); u.IsObject() {
 		s.usageKnown = true
