@@ -38,7 +38,7 @@ import (
 //     5 个 factory 调用全部接上装饰器后**白名单为空集**——今天两个包的所有 aiclient
 //     出站接线都传非 nil 装饰器；将来若某车道确需 nil，必须在此登记并写明理由；
 //  4. 计数 golden：proxy 侧 aiclient 出站调用 11 处（a 10 + c 1）+ rawJSON 4 处、
-//     probe 侧 aiclient 出站调用 5 处。新增/删除调用点必须同步改门禁（spec 明确要求
+//     probe 侧 aiclient 出站调用 6 处。新增/删除调用点必须同步改门禁（spec 明确要求
 //     「不改门禁即红」）。
 //
 // P5 之前 probe 的 5 处显式 nil 是"阶段内待接"记录；接线完成后该记录与对应用例
@@ -86,12 +86,14 @@ var expectedOutboundMethods = []string{
 }
 
 // wantProxyOutboundCalls / wantProxyRawJSONCalls / wantProbeOutboundCalls 是调用点
-// 计数 golden（见文件头）。probe 的 5 处 = probe.go 3（chat/responses/anthropic）+
-// content.go 2（images/search）。
+// 计数 golden（见文件头）。probe 的 6 处 = probe.go 4（chat/responses/anthropic/
+// gemini）+ content.go 2（images/search）；gemini 复用 Factory.RawPost 的
+// authHeader 参数面（`x-goog-api-key`），**不新增出站方法**（spec chat-to-gemini
+// §4.3/§6.2：调用点数变、方法集合不变）。
 const (
 	wantProxyOutboundCalls = 11
 	wantProxyRawJSONCalls  = 4
-	wantProbeOutboundCalls = 5
+	wantProbeOutboundCalls = 6
 )
 
 // TestEgressCallSitesDecorated 门禁主体：动态枚举 + 全量扫描（proxy + probe）+

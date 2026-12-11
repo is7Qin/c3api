@@ -9,7 +9,7 @@
 // 本项目的能力范围内，而门禁/组装判断错了会静默清空配置或静默跳过 409 门。
 
 /**
- * custom 类型的逐格式路径键（与后端 service / openapi 键集合一致）。
+ * custom 类型的逐格式路径键（与后端 service / openapi 的**八键**集合一致）。
  *
  * 输入框里的值会**原样**拼到模板 base_url 之后（不做任何补全：写 chat/completions
  * 就打 /chat/completions，写 v1/chat/completions 就打 /v1/chat/completions）。
@@ -24,6 +24,10 @@ export const CUSTOM_PATH_FIELDS: { key: string; placeholder: string }[] = [
   { key: 'openai-search', placeholder: 'v1/alpha/search' },
   { key: 'openai-images.generations', placeholder: 'v1/images/generations' },
   { key: 'openai-images.edits', placeholder: 'v1/images/edits' },
+  // gemini 是唯一**带占位符**的键：模型名与动作都在路径里（后端
+  // `domain.ExpandUpstreamPath` 展开，`{action}` = generateContent /
+  // streamGenerateContent）。placeholder 仍是可直接照抄的相对尾段。
+  { key: 'gemini', placeholder: 'v1beta/models/{model}:{action}' },
 ]
 
 /** codex 号池类型：ext 的 codex_* 列组归属（PAT/OAuth 回显等）。 */

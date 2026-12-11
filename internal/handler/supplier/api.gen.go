@@ -23,6 +23,7 @@ const (
 // Defines values for AccountTestRequestFormat.
 const (
 	AccountTestRequestFormatAnthropic         AccountTestRequestFormat = "anthropic"
+	AccountTestRequestFormatGemini            AccountTestRequestFormat = "gemini"
 	AccountTestRequestFormatOpenaiChat        AccountTestRequestFormat = "openai-chat"
 	AccountTestRequestFormatOpenaiImages      AccountTestRequestFormat = "openai-images"
 	AccountTestRequestFormatOpenaiResponses   AccountTestRequestFormat = "openai-responses"
@@ -172,6 +173,7 @@ const (
 // Defines values for TemplateSupportedFormats.
 const (
 	Anthropic         TemplateSupportedFormats = "anthropic"
+	Gemini            TemplateSupportedFormats = "gemini"
 	OpenaiChat        TemplateSupportedFormats = "openai-chat"
 	OpenaiImages      TemplateSupportedFormats = "openai-images"
 	OpenaiResponses   TemplateSupportedFormats = "openai-responses"
@@ -346,9 +348,9 @@ type AccountRevision struct {
 	LifecycleRevision int64 `json:"lifecycle_revision"`
 }
 
-// AccountTestRequest 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受六种可探测格式； openai-responses-ws 表示按 HTTP responses 探测。可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。
+// AccountTestRequest 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受七种可探测格式； openai-responses-ws 表示按 HTTP responses 探测；gemini 表示按 `/v1beta/models/{model}:generateContent` 探测（鉴权头 x-goog-api-key，URL 不含密钥）。 可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。
 type AccountTestRequest struct {
-	// Format 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search。
+	// Format 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
 	Format AccountTestRequestFormat `json:"format"`
 
 	// ImageMode 仅 openai-images 有效。缺省/null → generations；出现空串/非法值 → 400。 其他格式出现任何非 null 值（含空串）→ 400。edits 必须提供 image_url； generations 不得携带非空 image_url。
@@ -364,7 +366,7 @@ type AccountTestRequest struct {
 	Model string `json:"model"`
 }
 
-// AccountTestRequestFormat 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search。
+// AccountTestRequestFormat 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
 type AccountTestRequestFormat string
 
 // AccountTestRequestEcho 回显实际发出的请求参数（排障用；不含凭据、不含 URL/host/路径）

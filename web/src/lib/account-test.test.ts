@@ -35,7 +35,7 @@ const template = (overrides: Partial<ProbeTemplate> = {}): ProbeTemplate => ({
 const mapping = { alias: { mapped_model: 'upstream-alias', mode: 'explicit' as const } }
 
 describe('probeTargets', () => {
-  it('7 个 UI 目标按模板 wire format 过滤；images 两 mode 各一条', () => {
+  it('8 个 UI 目标按模板 wire format 过滤；images 两 mode 各一条', () => {
     const tpl = template({ SupportedFormats: ['openai-images', 'anthropic', 'openai-chat', 'openai-search'] })
     assert.deepEqual(probeTargets(tpl), [
       'openai-chat',
@@ -49,6 +49,8 @@ describe('probeTargets', () => {
       'openai-images.edits',
     ])
     assert.deepEqual(probeTargets(template({ SupportedFormats: ['openai-search'] })), ['openai-search'])
+    // gemini 是上游格式（api_key/custom 才有）：目标与 wire format 同名。
+    assert.deepEqual(probeTargets(template({ SupportedFormats: ['gemini'] })), ['gemini'])
     // BPS 模板只有 Responses 两种格式：测试入口恢复后目标就这两个。
     assert.deepEqual(probeTargets(template({ SupportedFormats: ['openai-responses', 'openai-responses-ws'] })), [
       'openai-responses',
@@ -60,6 +62,7 @@ describe('probeTargets', () => {
     assert.equal(probeTargetFormat('openai-images.generations'), 'openai-images')
     assert.equal(probeTargetFormat('openai-images.edits'), 'openai-images')
     assert.equal(probeTargetFormat('openai-search'), 'openai-search')
+    assert.equal(probeTargetFormat('gemini'), 'gemini')
     assert.equal(probeTargetImageMode('openai-images.generations'), 'generations')
     assert.equal(probeTargetImageMode('openai-images.edits'), 'edits')
     assert.equal(probeTargetImageMode('openai-search'), undefined)

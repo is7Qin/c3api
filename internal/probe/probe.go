@@ -174,6 +174,12 @@ func finalizeResult(spec domain.ProbeSpec, res domain.ProbeResult) domain.ProbeR
 // probeStatic 静态 key 族（api_key / responses-special / custom）：aiclient
 // Factory 的原始方法 + 账号出口 client（克隆后替换 Transport = cap∘guard）。
 //
+// 文本四格式（chat / responses / anthropic / gemini）共用本函数作为**唯一出口**：
+// 响应判定（原文 + 「抽到非空可展示输出」）逐字相同，只有出站形态不同（payload、
+// 鉴权头、路径展开各一个 switch 分支）。成功判定的两个常量必须留在出口函数里
+// （probe_decl_truth_test.go 的 D8 允许名单门），所以 gemini 也走这里而不是
+// 另开一个 lane 函数。
+//
 // 第二个返回值是上游响应体原文（readLimitedBody 的既有结果，不新增读取/分配）；
 // 传输层失败或 body 溢出上限时为零值——那两种情况下没有可呈现的完整原文。
 func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
@@ -184,7 +190,13 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain
 	if !ok {
 		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
+	// 路径：gemini 是**模板键**（`v1beta/models/{model}:{action}`），没有静态尾段
+	// ——ResolveUpstreamPath 会拼出 "/v1/" + 空尾段，故走唯一展开器
+	// （spec chat-to-gemini §4.7）。其余四格式逐字节不变。
 	path := domain.ResolveUpstreamPath(spec.CredentialType, spec.Upstream, key, domain.UpstreamDefaultTail(key))
+	if spec.Format == domain.FormatGemini {
+		path = domain.ExpandUpstreamPath(spec.CredentialType, spec.Upstream, spec.UpstreamModel, false)
+	}
 	hc, err := p.guardedHTTPClient(spec)
 	if err != nil {
 		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
@@ -207,13 +219,18 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain
 		resp, call = p.factory.ResponseRaw(ctx, spec.TemplateID, spec.BaseURL, path, spec.Credential, payload, nil, hc, decorate)
 	case domain.FormatAnthropic:
 		resp, call = p.factory.AnthMessageRaw(ctx, spec.TemplateID, spec.BaseURL, path, spec.Credential, payload, nil, hc, decorate)
+	case domain.FormatGemini:
+		// 鉴权头是 `x-goog-api-key`（不是 Authorization/x-api-key），URL 不含
+		// `?key=`——与数据面同一条判据。复用 Factory.RawPost 的 authHeader 参数面：
+		// **不新增导出方法**（egress 门禁的出站方法集合因此不变，只有调用点数变）。
+		resp, call = p.factory.RawPost(ctx, spec.TemplateID, spec.BaseURL, path,
+			"x-goog-api-key", spec.Credential, payload, nil, hc, decorate)
 	default:
 		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	if call != nil {
 		return domain.ProbeResult{Error: classifyTransportError(call)}, domain.ProbeRawBody{}
 	}
-
 	res := domain.ProbeResult{StatusCode: resp.StatusCode}
 	body, overflow, readErr := readLimitedBody(resp.Body, domain.ProbeMaxBodyBytes)
 	_ = resp.Body.Close() // 恰好一次（body 归本函数）
@@ -771,9 +788,41 @@ func staticPayload(format domain.RequestFormat, model, input string) []byte {
 			Messages:  []probeMessage{{Role: "user", Content: input}},
 		})
 		return b
+	case domain.FormatGemini:
+		// 模型名**不进** body（在路径里，由 ExpandUpstreamPath 展开）：这是 gemini
+		// 与其余三格式的唯一形态差异。
+		b, _ := json.Marshal(geminiProbePayload{
+			Contents: []geminiProbeContent{{
+				Role:  "user",
+				Parts: []geminiProbePart{{Text: input}},
+			}},
+			GenerationConfig: geminiProbeConfig{MaxOutputTokens: domain.ProbeDefaultOutputTokens},
+		})
+		return b
 	default:
 		return nil
 	}
+}
+
+// geminiProbePayload gemini 探测体的最小形态（spec §4.7）：单条 user text +
+// 输出上限。不含 system/tools/thinking——探测只判「这个模型在这个账号上能不能
+// 给出可展示输出」。
+type geminiProbePayload struct {
+	Contents         []geminiProbeContent `json:"contents"`
+	GenerationConfig geminiProbeConfig    `json:"generationConfig"`
+}
+
+type geminiProbeContent struct {
+	Role  string            `json:"role"`
+	Parts []geminiProbePart `json:"parts"`
+}
+
+type geminiProbePart struct {
+	Text string `json:"text"`
+}
+
+type geminiProbeConfig struct {
+	MaxOutputTokens int `json:"maxOutputTokens"`
 }
 
 // ---- 成功判定（spec §5.2；与抽取面同一份判据） ----

@@ -86,6 +86,7 @@ func TestResolveUpstreamPath(t *testing.T) {
 		{domain.FormatOpenAIResponses, domain.UpstreamPathResponses, true},
 		{domain.FormatOpenAIResponsesWS, domain.UpstreamPathResponsesWS, true},
 		{domain.FormatAnthropic, domain.UpstreamPathAnthropic, true},
+		{domain.FormatGemini, domain.UpstreamPathGemini, true},
 		{domain.FormatOpenAIImages, "", false},
 		{domain.FormatOpenAISearch, "", false},
 	} {
