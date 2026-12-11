@@ -1,0 +1,1 @@
+{"systemInstruction":{"parts":[{"text":"sys one"},{"text":"sys two \u00e9 \/ ok"}]},"contents":[{"parts":[{"text":"hi \/ there"}],"role":"user"}],"model":"gemini-2.5-pro"}

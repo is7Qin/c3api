@@ -7,11 +7,15 @@ package protoconv
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 // geminiContractFixtures gemini_to_chat 的**契约输入体**（两面各一份）：capability
@@ -421,4 +425,87 @@ func TestGeminiSchemaDropKeysBounded(t *testing.T) {
 	require.Equal(t, int64(1), counts["gemini_to_chat|req|schema.$ref"])
 	require.Equal(t, int64(1), counts["gemini_to_chat|req|schema.additionalProperties"])
 	require.NotContains(t, counts, "gemini_to_chat|req|schema.other", "清单内关键字不得折进 other")
+}
+
+// geminiGoldenDir gemini→chat 请求侧的字节 golden 目录（T2a / A1）。
+//
+// 为什么另起一套而不并进 testdata/golden：A1 要求钉住的是**重构前的产物字节**
+// （visitor + 发射器重构不得改变 gemini_to_chat 的输出），而既有 golden 语料
+// （goldenCases）与它的 reviewed.tsv 登记机制面向"转换语义"用例；混进去会让
+// 重构与规格变更纠缠。输入是 .json、期望是 .want，二者都在 git 里。
+const geminiGoldenDir = "testdata/gemini"
+
+// geminiGoldenCorpus A1 的 11 类输入（system 单/多段合并为一类；工具声明 +
+// toolConfig 三模式拆成三份文件；另加 functionCall/functionResponse 往返作为
+// 第 12 类加固）。**用例名顺序写死**：新增/删除输入必须同时改这里的清单与
+// TestGeminiToChatRequestByteGolden 的条数断言。
+func geminiGoldenCorpus() []string {
+	return []string{
+		"system_escapes",     // 多段 system + \u00e9 / \/ 转义
+		"numbers_raw",        // 0.950 / 1e-3 非规范数字原样透传
+		"multi_turn_roles",   // 多轮 + 相邻同 role + 缺省 role + part 注解键
+		"image_inline",       // inlineData{mimeType:image/*} → image_url data URL
+		"inline_nonimage",    // 非图 inlineData / 非 base64 data（丢弃 + 计数）
+		"file_data",          // fileData（chat 无载体：丢弃 + 计数）
+		"tools_auto",         // 工具声明 + toolConfig AUTO + googleSearch 丢弃
+		"tools_none",         // toolConfig NONE + urlContext 丢弃
+		"tools_any",          // toolConfig ANY + 单函数名收敛
+		"thinking",           // thinkingConfig → reasoning_effort + includeThoughts 计数
+		"response_schema",    // responseSchema 白名单清洗（schema.$ref 等）
+		"top_level_reserved", // safetySettings/cachedContent/responseModalities/imageConfig/topK
+		"function_roundtrip", // functionCall → tool_calls（call_<n>）+ functionResponse 回配 + 孤儿
+	}
+}
+
+// TestGeminiToChatRequestByteGolden A1：gemini_to_chat 请求侧**输出字节**的
+// 字节级 golden（T2a 把遍历收敛成 visitor 之后必须逐字节不变）。
+//
+// 期望产物的产生方式（spec A1）：在 BASE（`7981cab8`，本分支起点）工作树上
+// 临时拷入本测试与 testdata/gemini/*.json →
+// `GEMINI_GOLDEN_UPDATE=1 go test ./internal/protoconv/ -run TestGeminiToChatRequestByteGolden`
+// → 取回 *.want → 删除临时文件。**禁止**用 GEMINI_GOLDEN_UPDATE=1 重采：
+// 期望字节就是"重构前行为"的定义，重采等于把重构改坏变成期望改对。
+func TestGeminiToChatRequestByteGolden(t *testing.T) {
+	names := geminiGoldenCorpus()
+	require.Len(t, names, 13, "语料条数写死：新增/删除输入必须同时改清单与实现报告")
+	update := os.Getenv("GEMINI_GOLDEN_UPDATE") == "1"
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			in, err := os.ReadFile(filepath.Join(geminiGoldenDir, name+".json"))
+			require.NoError(t, err, "输入文件缺失：%s/%s.json", geminiGoldenDir, name)
+			ResetDropCounts()
+			out, err := ConvertRequest(in, domain.ProtocolConvertGeminiToChat)
+			require.NoError(t, err)
+			require.True(t, json.Valid(out), "产物必须是合法 JSON：%s", out)
+			path := filepath.Join(geminiGoldenDir, name+".want")
+			if update {
+				require.NoError(t, os.WriteFile(path, out, 0o644))
+				return
+			}
+			want, err := os.ReadFile(path)
+			require.NoError(t, err, "期望文件缺失：%s（先按 A1 的 BASE 流程生成，禁止手写）", path)
+			require.Equal(t, string(want), string(out),
+				"gemini→chat 请求侧输出字节必须与重构前逐字节一致（%s）", name)
+		})
+	}
+}
+
+// BenchmarkGeminiToChatRequest A17：遍历收敛的分配面门禁（BASE 与 HEAD 各跑，
+// 判据 allocs/op 相同、ns/op ≤ +15%）。语料取 function_roundtrip（工具调用 +
+// 多轮 + 丢弃计数，覆盖 visitor 的两类回调）与 multi_turn_roles（纯文本多轮）。
+func BenchmarkGeminiToChatRequest(b *testing.B) {
+	for _, name := range []string{"function_roundtrip", "multi_turn_roles"} {
+		in, err := os.ReadFile(filepath.Join(geminiGoldenDir, name+".json"))
+		if err != nil {
+			b.Fatalf("读取基准语料 %s: %v", name, err)
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := ConvertRequest(in, domain.ProtocolConvertGeminiToChat); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

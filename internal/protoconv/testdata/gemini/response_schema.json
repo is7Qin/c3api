@@ -1,0 +1,1 @@
+{"contents":[{"parts":[{"text":"s"}],"role":"user"}],"generationConfig":{"responseMimeType":"application/json","responseSchema":{"type":"OBJECT","properties":{"a":{"type":"STRING"}},"additionalProperties":false,"propertyNames":{"pattern":"^a"},"$ref":"#/x"}}}

@@ -1,0 +1,1 @@
+{"contents":[{"parts":[{"text":"call it"}],"role":"user"},{"parts":[{"functionCall":{"name":"get_weather","args":{"city":"SH","n":1}},"thoughtSignature":"c2ln"}],"role":"model"},{"parts":[{"functionResponse":{"name":"get_weather","response":{"temp":21}}},{"text":"thanks"}],"role":"user"},{"parts":[{"functionResponse":{"name":"unknown_fn","response":{"x":1}}}],"role":"user"}]}
