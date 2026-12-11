@@ -385,6 +385,28 @@ func TestGeminiToMessStreamToolInputAtStart(t *testing.T) {
 	require.Equal(t, "SF", gjson.Get(atStart, "city").String())
 }
 
+// TestGeminiToMessStreamDeltaAfterAuthoritativeInput P7 复审 #1：start 已给全量
+// input 之后仍来 `input_json_delta` 的非规范上游 ⇒ **不拼接**（否则把权威值拼坏）
+// 且**计一次** `frame_after_terminal`（同族先例 `gemini_resp_stream.go` 的
+// function_call_arguments.delta 就是这个口径；键属既有集，A12 分母不变）。
+//
+// 为什么必须钉：只写 `if !b.argsDone` 是静默丢弃——线上既看不出"权威值覆盖了
+// 分片"，把条件改成无条件拼接也不会红。
+func TestGeminiToMessStreamDeltaAfterAuthoritativeInput(t *testing.T) {
+	ResetDropCounts()
+	m := newGeminiMessMapper()
+	messStream(t, m, "content_block_start",
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"SF"}}}`)
+	require.Empty(t, messStream(t, m, "content_block_delta",
+		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"zip\":\"94110\"}"}}`),
+		"被覆盖的分片不得产帧")
+	term := messStream(t, m, "message_stop", `{"type":"message_stop"}`)
+	require.JSONEq(t, `{"city":"SF"}`, gjson.Get(string(term), "candidates.0.content.parts.0.functionCall.args").Raw,
+		"权威值必须原样保留（拼接会把 JSON 拼坏）")
+	require.Equal(t, []string{"frame_after_terminal", "tool_call_id"}, messRespDropFields(t))
+	require.Equal(t, int64(1), DropCounts()[string(geminiMessDir)+"|resp|frame_after_terminal"])
+}
+
 // TestGeminiToMessStreamEmptyInputAtStartKeepsDeltas 官方形态：start 的
 // `input:{}` 是**占位**，正文仍走 input_json_delta ⇒ 不得被回落压掉。
 func TestGeminiToMessStreamEmptyInputAtStartKeepsDeltas(t *testing.T) {
