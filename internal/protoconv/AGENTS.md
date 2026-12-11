@@ -3,8 +3,9 @@
 > 根 `AGENTS.md` 覆盖项目级约定与方向边界细节；`internal/AGENTS.md` 是分层地图（"协议转换"
 > 一行指向这里）。本文件只讲**改这个包时必须知道的结构与陷阱**。
 >
-> **方向全集 = 7**（`domain.AllProtocolConverts()`）：既有 6 方向 + `gemini_to_chat`
-> （spec `gemini-client-chat` T1，客户端 Gemini 原生 → 上游 chat；全矩阵 12 方向按里程碑
+> **方向全集 = 8**（`domain.AllProtocolConverts()`）：既有 6 方向 + `gemini_to_chat`
+> （spec `gemini-client-chat` T1，客户端 Gemini 原生 → 上游 chat）+ `gemini_to_resp`
+> （spec `gemini-to-resp` T2a，客户端 Gemini 原生 → 上游 Responses；全矩阵 12 方向按里程碑
 > 分期登记）。新增方向必须同时补 `dirCaps`、`capabilityRequestBodies` 最小体夹具、
 > `convertedRoute` 匹配与 `usage`/丢弃计数的落点测试。
 
@@ -58,6 +59,13 @@
   否则会产出伪造的 `usageMetadata{0,0,0}` + 重复 `finishReason`；`usageMetadata` 仅在
   `it+ot > 0` 时写（0 值等于告诉客户端「零消耗」）。**空 `parts: []` 一律不写**：无内容
   时省略整块 `content`、保留 `index`（与非流式兜底同理，空数组客户端渲染不出东西）。
+- **gemini→resp 的响应帧面（spec `gemini-to-resp` §4.6 / A8–A10）**：上游是 resp 事件
+  （`response.*`），**12 类**有意面，其余静默丢弃**不计数**（事件名由上游控制，拼进键会让包级
+  计数表无界）。工具分片按 `output_index` 归并、终止帧按 `key` 升序输出（并行调用不许乱序）；
+  `function_call_arguments.done` 是**权威** args（覆盖已拼分片，其后再来 delta 不再拼接），
+  `output_item.done` 只作兜底；`response.failed` **不**发明信封、不补假成功终态（置 `m.done`）；
+  `finishReason` 由 `m.gemFinish` 直给（已是 gemini 词汇，`MAX_TOKENS` 喂 chat 词表会掉成 OTHER），
+  `Finish()` 在缺终态时补一次 `OTHER`；`usageMetadata` 仅在 `it+ot>0` 时写。
 - **gemini 请求侧 `response_format`**：`responseMimeType=application/json` 且**无 schema**
   → `{"type":"json_object"}`（`json_schema` 缺必填 `schema` 非法）；两个载体
   `responseSchema`（优先）/`responseJsonSchema` 合并进同一个 `schema`，无法承载者计数。
@@ -80,8 +88,9 @@
 | `mess_chat_req.go` / `resp_chat_req.go` | chat 源两方向的请求侧 |
 | `chat_upstream_resp.go` | `respToChatResponse`（**唯一**字节级响应转换） |
 | `chat_stream.go` | chat 源的流式帧自解析 |
-| `gemini_in.go` / `gemini_chat_req.go` | gemini 方向请求侧（校验与映射分离：值只从映射层来） |
-| `gemini_chat_resp.go` / `gemini_chat_stream.go` | gemini 方向响应面（非流式组装 / 流式帧 + 工具调用累积） |
+| `gemini_in.go` / `gemini_chat_req.go` / `gemini_resp_req.go` | gemini 方向请求侧（校验与映射分离：值只从映射层来；`gemini_in.go` 是**唯一**的 gemini 请求遍历 = 泛型 walker + `geminiReqSink`，每个目标一个发射器 `geminiChatSink`/`geminiRespSink`） |
+| `gemini_chat_resp.go` / `gemini_resp_resp.go` | gemini 方向非流式响应：上游 chat / **上游 Responses** → GenerateContentResponse |
+| `gemini_chat_stream.go` / `gemini_resp_stream.go` | gemini 方向流式：chat chunk / **resp 事件** → 帧；共用 `StreamMapper` 的 `gemTools`（`key` 排序）+ `geminiChatFinish`（终态恰好一次） |
 | `contentmodel.go` | 内容模型判据（`polDrop` / `polReject`） |
 | `dropsink.go` / `toolschema.go` | 丢弃与 schema 观测口径 |
 | `reasoning.go` / `assemble.go` / `jsraw.go` | 思考块、响应重组、JSON 原始读写 |
