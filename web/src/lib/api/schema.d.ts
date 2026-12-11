@@ -3261,7 +3261,7 @@ export interface components {
              * @enum {string}
              */
             credential_type: "api_key" | "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps";
-            supported_formats: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic")[];
+            supported_formats: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic" | "gemini")[];
             models?: string[];
             format_models?: {
                 [key: string]: string[];
@@ -3286,7 +3286,7 @@ export interface components {
              * @enum {string}
              */
             CredentialType?: "api_key" | "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps";
-            SupportedFormats: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic")[];
+            SupportedFormats: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic" | "gemini")[];
             Models?: string[];
             FormatModels?: {
                 [key: string]: string[];
@@ -3395,15 +3395,15 @@ export interface components {
              */
             expected_revision: number;
         };
-        /** @description 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受六种可探测格式； openai-responses-ws 表示按 HTTP responses 探测。可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。 */
+        /** @description 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受七种可探测格式； openai-responses-ws 表示按 HTTP responses 探测；gemini 表示按 `/v1beta/models/{model}:generateContent` 探测（鉴权头 x-goog-api-key，URL 不含密钥）。 可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。 */
         AccountTestRequest: {
             /** @description 客户端模型名（须非空，且满足模板格式/模型空间资格） */
             model: string;
             /**
-             * @description 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search。
+             * @description 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
              * @enum {string}
              */
-            format: "openai-chat" | "openai-responses" | "openai-responses-ws" | "anthropic" | "openai-images" | "openai-search";
+            format: "openai-chat" | "openai-responses" | "openai-responses-ws" | "anthropic" | "openai-images" | "openai-search" | "gemini";
             /** @description 自定输入（UTF-8 字节 ≤8192；出现时先 TrimSpace，为空/超长 → 400）。 缺省/null 按格式默认值：文本四格式 hi、images generations 「A simple red apple on a white table」、images edits 「Turn this image into a watercolor painting」、openai-search OpenAI。 */
             input?: string | null;
             /**
@@ -3542,7 +3542,7 @@ export interface components {
             strip_image_tools?: boolean | null;
             /** @description Responses 出站传输：""（默认=http）/"http"/"ws"。全列替换语义：缺省或 null 即清空为默认面。codex-oauth/codex-pat/bps 可配非空值；ws = 上游 WebSocket，HTTP 客户端仍收 SSE。 */
             codex_responses_transport?: string | null;
-            /** @description custom 专用逐格式路径（原样拼到 base_url 之后，不补 /v1）。PUT 为全列替换：**缺省或 null 即清空**（与 strip_image_tools 同语义），要保留请原样带回已读取的值。键见描述；未配置的键回落该格式默认端点。 */
+            /** @description custom 专用逐格式路径（原样拼到 base_url 之后，不补 /v1）。PUT 为全列替换：**缺省或 null 即清空**（与 strip_image_tools 同语义），要保留请原样带回已读取的值。键见描述（八键，gemini 键支持 {model}/{action} 占位符）；未配置的键回落该格式默认端点。 */
             upstream_paths?: {
                 [key: string]: string;
             } | null;
@@ -3554,7 +3554,7 @@ export interface components {
             headers?: {
                 [key: string]: string;
             };
-            /** @description 格式层：键 ∈ {openai-chat, openai-responses, openai-responses-ws, anthropic, openai-search, openai-images.generations, openai-images.edits}；未知键 400。格式层同名头覆盖全局层（值 "" = 删除，即覆盖为 Del）；层为 null/空对象 = 该层未配置。 */
+            /** @description 格式层：键 ∈ {openai-chat, openai-responses, openai-responses-ws, anthropic, openai-search, openai-images.generations, openai-images.edits, gemini}；未知键 400。格式层同名头覆盖全局层（值 "" = 删除，即覆盖为 Del）；层为 null/空对象 = 该层未配置。 */
             formats?: {
                 [key: string]: components["schemas"]["TemplateFormatPatch"];
             };
@@ -4376,7 +4376,7 @@ export interface components {
             name?: string;
             /** @description credential-type conditional: codex-oauth/codex-pat must be empty (non-empty forbidden); api_key/responses-special optional override, protocol prefix allowed, must not end in /v1 */
             base_url?: string;
-            supported_formats?: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic")[];
+            supported_formats?: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic" | "gemini")[];
             models?: string[];
             format_models?: {
                 [key: string]: string[];

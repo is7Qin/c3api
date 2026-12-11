@@ -60,7 +60,8 @@
 
 - `AccountProbeRequest` 的 `Input` / `ImageMode` / `ImageURL` 是 `*string` 三态：
   `nil` = 缺省或显式 null（同义）；非 nil = 显式值（**含空串**，不能压成 nil）。
-- `probeFormats` 六值：chat / responses / responses-ws / anthropic / images / search。
+- `probeFormats` 七值：chat / responses / responses-ws / anthropic / images / search / gemini
+  （gemini 走 `/v1beta/models/{model}:generateContent`，鉴权头 `x-goog-api-key`）。
 - **全部无存储校验在 store 与准入之前完成**（非法输入只返回固定文案，不占探测槽）：
   - `input`：缺省/null → 格式默认值（文本 `hi`、images generations
     `A simple red apple on a white table`、images edits `Turn this image into a

@@ -35,6 +35,7 @@ var policyGolden = map[credential.Type][]RequestFormat{
 		FormatOpenAIImages,
 		FormatOpenAISearch,
 		FormatAnthropic,
+		FormatGemini,
 	},
 	credential.TypeCustom: {
 		FormatOpenAIChat,
@@ -43,6 +44,7 @@ var policyGolden = map[credential.Type][]RequestFormat{
 		FormatOpenAIImages,
 		FormatOpenAISearch,
 		FormatAnthropic,
+		FormatGemini,
 	},
 	credential.TypeResponsesSpecial: {
 		FormatOpenAIResponses,
@@ -76,9 +78,10 @@ var allRequestFormats = []RequestFormat{
 	FormatOpenAIImages,
 	FormatOpenAISearch,
 	FormatAnthropic,
+	FormatGemini,
 }
 
-// TestFormatPolicyMatrix 逐格断言 6 类型 × 6 格式：期望值全部来自 policyGolden，
+// TestFormatPolicyMatrix 逐格断言 6 类型 × 7 格式：期望值全部来自 policyGolden，
 // 不看 allowedFormats。类型集合与格式集合也必须与 golden 完全对齐——加一行类型
 // 或一个格式而漏改 golden → 红。
 func TestFormatPolicyMatrix(t *testing.T) {

@@ -11,7 +11,12 @@ import (
 )
 
 // allowedFormats 是格式白名单的唯一真值：凭据类型 → 允许的请求格式（规范序：
-// chat / responses / responses-ws / images / search / anthropic）。
+// chat / responses / responses-ws / images / search / anthropic / gemini）。
+//
+// gemini 只在 api_key 与 custom 两行（spec chat-to-gemini §4.2）：它是**上游
+// 格式**（/v1beta/models/{model}:generateContent），需要逐模型路径与直连端点；
+// 生态三类型（responses-special/codex-oauth/codex-pat）的固定端点是 Responses
+// 面，BPS 的 SDK 只跑 Responses/WS，故四行显式不含。
 //
 // 一张表，两种视图——不是两份实现：
 //   - 管理面（service 的 validateFormatsForType）问「这个类型允许哪些格式」，对
@@ -31,6 +36,8 @@ var allowedFormats = map[credential.Type][]RequestFormat{
 		FormatOpenAIImages,
 		FormatOpenAISearch,
 		FormatAnthropic,
+		// gemini 上游（spec chat-to-gemini §4.2）：静态 key 直连 v1beta 端点。
+		FormatGemini,
 	},
 	credential.TypeCustom: {
 		FormatOpenAIChat,
@@ -39,6 +46,8 @@ var allowedFormats = map[credential.Type][]RequestFormat{
 		FormatOpenAIImages,
 		FormatOpenAISearch,
 		FormatAnthropic,
+		// gemini 上游需要逐模型路径 + 自定义端点，只有 custom 能表达。
+		FormatGemini,
 	},
 	credential.TypeResponsesSpecial: {
 		FormatOpenAIResponses,
@@ -118,9 +127,14 @@ func BPSFormatsOnly(formats []RequestFormat) bool {
 	return true
 }
 
-// RoutableFormats 返回 buildRoutes 建路由索引用的 5 个格式（不含 search），每次
+// RoutableFormats 返回 buildRoutes 建路由索引用的 6 个格式（不含 search），每次
 // 返回新切片。search 不进路由索引：codex search 走 scheduler.SelectOpaque 复用
 // responses 桶（见 internal/scheduler/search_opaque_topology_test.go）。
+//
+// gemini（spec chat-to-gemini §4.2 第 6 个）**必须**进本表：上游侧一切选号/路由/
+// 账号并发都按「请求格式」分桶，gemini 上游若不可路由就永远选不到账号。进表后
+// 原生 gemini **客户端**直通会拿到 nil caller（p.callers 无 gemini），由
+// `caller.go` 的 `route.caller == nil` 守卫 fail-closed 到既有的转换回退/404。
 func RoutableFormats() []RequestFormat {
 	return []RequestFormat{
 		FormatOpenAIChat,
@@ -128,5 +142,6 @@ func RoutableFormats() []RequestFormat {
 		FormatOpenAIResponsesWS,
 		FormatOpenAIImages,
 		FormatAnthropic,
+		FormatGemini,
 	}
 }

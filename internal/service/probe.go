@@ -74,8 +74,9 @@ type AccountProbeRequest struct {
 	ImageURL  *string
 }
 
-// probeFormats 可探测格式集合（七格式中的六个：openai-images 按 image_mode
-// 分 generations/edits，openai-search 打 /v1/alpha/search）。
+// probeFormats 可探测格式集合（七格式中的七个：openai-images 按 image_mode
+// 分 generations/edits，openai-search 打 /v1/alpha/search，gemini 打
+// `/v1beta/models/{model}:generateContent`——spec chat-to-gemini §4.7）。
 var probeFormats = map[domain.RequestFormat]struct{}{
 	domain.FormatOpenAIChat:        {},
 	domain.FormatOpenAIResponses:   {},
@@ -83,6 +84,7 @@ var probeFormats = map[domain.RequestFormat]struct{}{
 	domain.FormatAnthropic:         {},
 	domain.FormatOpenAIImages:      {},
 	domain.FormatOpenAISearch:      {},
+	domain.FormatGemini:            {},
 }
 
 // probeExec 是「最后一次执行调用」的可替换实现：ProbeAccount 传 Prober.Probe

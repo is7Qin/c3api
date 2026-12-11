@@ -278,7 +278,7 @@ describe('saveTargetID', () => {
 })
 
 describe('CUSTOM_PATH_FIELDS', () => {
-  it('7 个键与后端键集合一致且唯一', () => {
+  it('8 个键与后端键集合一致且唯一', () => {
     const keys = CUSTOM_PATH_FIELDS.map(f => f.key)
     assert.deepEqual(keys, [
       'openai-chat',
@@ -288,6 +288,7 @@ describe('CUSTOM_PATH_FIELDS', () => {
       'openai-search',
       'openai-images.generations',
       'openai-images.edits',
+      'gemini',
     ])
     assert.equal(new Set(keys).size, keys.length)
   })
@@ -296,7 +297,7 @@ describe('CUSTOM_PATH_FIELDS', () => {
   // ——不带主机/协议/前导斜杠。前缀不受约束：custom 路径原样拼到 base_url 之后，
   // 带不带 v1/ 由用户自己决定，页面不做规范要求。
   it('placeholder 是可直接照抄的相对尾段', () => {
-    assert.equal(CUSTOM_PATH_FIELDS.length, 7, '7 个键必须全部覆盖')
+    assert.equal(CUSTOM_PATH_FIELDS.length, 8, '8 个键必须全部覆盖')
     for (const f of CUSTOM_PATH_FIELDS) {
       assert.ok(f.placeholder.length > 0, `${f.key} 的 placeholder 不能为空`)
       assert.ok(!f.placeholder.startsWith('/'), `${f.key} 的 placeholder ${f.placeholder} 不应带前导斜杠`)

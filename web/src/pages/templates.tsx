@@ -75,6 +75,7 @@ const FORMAT_LABELS: Record<TemplateFormat, string> = {
   'openai-images': 'OpenAI Images',
   'openai-search': 'OpenAI Search (/v1/alpha/search)',
   anthropic: 'Anthropic',
+  gemini: 'Gemini (/v1beta/models)',
 }
 const FORMATS = Object.keys(FORMAT_LABELS) as TemplateFormat[]
 

@@ -19,6 +19,7 @@ export type ProbeTarget =
   | 'openai-images.generations'
   | 'openai-images.edits'
   | 'openai-search'
+  | 'gemini'
 
 const PROBE_TARGETS = [
   { target: 'openai-chat', format: 'openai-chat' },
@@ -28,6 +29,9 @@ const PROBE_TARGETS = [
   { target: 'openai-images.generations', format: 'openai-images' },
   { target: 'openai-images.edits', format: 'openai-images' },
   { target: 'openai-search', format: 'openai-search' },
+  // gemini 是**上游**格式（路径带 {model}/{action}，鉴权头 x-goog-api-key）；
+  // 探测面与后端 service.probeFormats 同源（七值）。
+  { target: 'gemini', format: 'gemini' },
 ] as const satisfies readonly { target: ProbeTarget; format: ProbeFormat }[]
 
 export function probeTargetFormat(target: ProbeTarget): ProbeFormat {

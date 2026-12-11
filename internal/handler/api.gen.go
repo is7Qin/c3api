@@ -30,6 +30,7 @@ const (
 // Defines values for AccountTestRequestFormat.
 const (
 	AccountTestRequestFormatAnthropic         AccountTestRequestFormat = "anthropic"
+	AccountTestRequestFormatGemini            AccountTestRequestFormat = "gemini"
 	AccountTestRequestFormatOpenaiChat        AccountTestRequestFormat = "openai-chat"
 	AccountTestRequestFormatOpenaiImages      AccountTestRequestFormat = "openai-images"
 	AccountTestRequestFormatOpenaiResponses   AccountTestRequestFormat = "openai-responses"
@@ -351,6 +352,7 @@ const (
 // Defines values for TemplateSupportedFormats.
 const (
 	TemplateSupportedFormatsAnthropic         TemplateSupportedFormats = "anthropic"
+	TemplateSupportedFormatsGemini            TemplateSupportedFormats = "gemini"
 	TemplateSupportedFormatsOpenaiChat        TemplateSupportedFormats = "openai-chat"
 	TemplateSupportedFormatsOpenaiImages      TemplateSupportedFormats = "openai-images"
 	TemplateSupportedFormatsOpenaiResponses   TemplateSupportedFormats = "openai-responses"
@@ -371,6 +373,7 @@ const (
 // Defines values for TemplateCreateSupportedFormats.
 const (
 	TemplateCreateSupportedFormatsAnthropic         TemplateCreateSupportedFormats = "anthropic"
+	TemplateCreateSupportedFormatsGemini            TemplateCreateSupportedFormats = "gemini"
 	TemplateCreateSupportedFormatsOpenaiChat        TemplateCreateSupportedFormats = "openai-chat"
 	TemplateCreateSupportedFormatsOpenaiImages      TemplateCreateSupportedFormats = "openai-images"
 	TemplateCreateSupportedFormatsOpenaiResponses   TemplateCreateSupportedFormats = "openai-responses"
@@ -390,6 +393,7 @@ const (
 // Defines values for TemplatePatchSupportedFormats.
 const (
 	Anthropic         TemplatePatchSupportedFormats = "anthropic"
+	Gemini            TemplatePatchSupportedFormats = "gemini"
 	OpenaiChat        TemplatePatchSupportedFormats = "openai-chat"
 	OpenaiImages      TemplatePatchSupportedFormats = "openai-images"
 	OpenaiResponses   TemplatePatchSupportedFormats = "openai-responses"
@@ -737,9 +741,9 @@ type AccountRevision struct {
 	LifecycleRevision int64 `json:"lifecycle_revision"`
 }
 
-// AccountTestRequest 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受六种可探测格式； openai-responses-ws 表示按 HTTP responses 探测。可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。
+// AccountTestRequest 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受七种可探测格式； openai-responses-ws 表示按 HTTP responses 探测；gemini 表示按 `/v1beta/models/{model}:generateContent` 探测（鉴权头 x-goog-api-key，URL 不含密钥）。 可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。
 type AccountTestRequest struct {
-	// Format 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search。
+	// Format 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
 	Format AccountTestRequestFormat `json:"format"`
 
 	// ImageMode 仅 openai-images 有效。缺省/null → generations；出现空串/非法值 → 400。 其他格式出现任何非 null 值（含空串）→ 400。edits 必须提供 image_url； generations 不得携带非空 image_url。
@@ -755,7 +759,7 @@ type AccountTestRequest struct {
 	Model string `json:"model"`
 }
 
-// AccountTestRequestFormat 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search。
+// AccountTestRequestFormat 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
 type AccountTestRequestFormat string
 
 // AccountTestRequestEcho 回显实际发出的请求参数（排障用；不含凭据、不含 URL/host/路径）
@@ -3128,7 +3132,7 @@ type TemplateExt struct {
 	StripImageTools *bool  `json:"strip_image_tools"`
 	TemplateId      *int64 `json:"template_id,omitempty"`
 
-	// UpstreamPaths custom 专用逐格式路径（原样拼到 base_url 之后，不补 /v1）。PUT 为全列替换：**缺省或 null 即清空**（与 strip_image_tools 同语义），要保留请原样带回已读取的值。键见描述；未配置的键回落该格式默认端点。
+	// UpstreamPaths custom 专用逐格式路径（原样拼到 base_url 之后，不补 /v1）。PUT 为全列替换：**缺省或 null 即清空**（与 strip_image_tools 同语义），要保留请原样带回已读取的值。键见描述（八键，gemini 键支持 {model}/{action} 占位符）；未配置的键回落该格式默认端点。
 	UpstreamPaths *map[string]string `json:"upstream_paths"`
 }
 
@@ -3169,7 +3173,7 @@ type TemplatePatchSupportedFormats string
 
 // TemplateRequestPatch custom 模板出站请求修饰器。只校验 wire 合法性，不限制可改的头/path；运行期在网关全部变换之后、真正出网前应用。jsonb 数字规范化：GET 回显会把指数写法展开成十进制（1e18 → 1000000000000000000，语义/精度不变），>2^53 整数字面量逐字保留；web 编辑器对不能安全表示的整数会阻止保存并提示改用管理 API。
 type TemplateRequestPatch struct {
-	// Formats 格式层：键 ∈ {openai-chat, openai-responses, openai-responses-ws, anthropic, openai-search, openai-images.generations, openai-images.edits}；未知键 400。格式层同名头覆盖全局层（值 "" = 删除，即覆盖为 Del）；层为 null/空对象 = 该层未配置。
+	// Formats 格式层：键 ∈ {openai-chat, openai-responses, openai-responses-ws, anthropic, openai-search, openai-images.generations, openai-images.edits, gemini}；未知键 400。格式层同名头覆盖全局层（值 "" = 删除，即覆盖为 Del）；层为 null/空对象 = 该层未配置。
 	Formats *map[string]TemplateFormatPatch `json:"formats,omitempty"`
 
 	// Headers 全局层头：键为 HTTP 头名（服务端先按 http.CanonicalHeaderKey 归一；同层归一后同名 → 400）；值 "" = 删除该头；值可含 {api_key} 占位符（运行期用当前账号上游 key 替换，配置只存占位符原文）。Host 可覆盖：只改 Host 请求头，不改连接目标/TLS SNI。Accept-Encoding 非空值保存期 400（响应编码不变量，空值/Del 允许）。

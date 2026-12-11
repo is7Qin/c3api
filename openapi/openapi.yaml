@@ -4261,7 +4261,7 @@ components:
         supported_formats:
           type: array
           minItems: 1
-          items: { type: string, enum: [openai-chat, openai-responses, openai-responses-ws, openai-images, openai-search, anthropic] }
+          items: { type: string, enum: [openai-chat, openai-responses, openai-responses-ws, openai-images, openai-search, anthropic, gemini] }
         models:
           type: array
           items: { type: string }
@@ -4290,7 +4290,7 @@ components:
         CredentialType: { type: string, enum: [api_key, responses-special, codex-oauth, codex-pat, custom, bps], description: 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点。 }
         SupportedFormats:
           type: array
-          items: { type: string, enum: [openai-chat, openai-responses, openai-responses-ws, openai-images, openai-search, anthropic] }
+          items: { type: string, enum: [openai-chat, openai-responses, openai-responses-ws, openai-images, openai-search, anthropic, gemini] }
         Models:
           type: array
           items: { type: string }
@@ -4384,8 +4384,10 @@ components:
       required: [model, format]
       description: >-
         单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径）
-        只能来自已存储的账号/模板配置。format 接受六种可探测格式；
-        openai-responses-ws 表示按 HTTP responses 探测。可选 input/image_mode/image_url
+        只能来自已存储的账号/模板配置。format 接受七种可探测格式；
+        openai-responses-ws 表示按 HTTP responses 探测；gemini 表示按
+        `/v1beta/models/{model}:generateContent` 探测（鉴权头 x-goog-api-key，URL 不含密钥）。
+        可选 input/image_mode/image_url
         均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images
         下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验，
         image_url 运行时按 UTF-8 **字节** 6 MiB 校验。
@@ -4395,11 +4397,12 @@ components:
           description: 客户端模型名（须非空，且满足模板格式/模型空间资格）
         format:
           type: string
-          enum: [openai-chat, openai-responses, openai-responses-ws, anthropic, openai-images, openai-search]
+          enum: [openai-chat, openai-responses, openai-responses-ws, anthropic, openai-images, openai-search, gemini]
           description: >-
             探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode
             选择 generations/edits（缺省 generations）；openai-search 探测
-            /v1/alpha/search。
+            /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent
+            （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
         input:
           type: string
           nullable: true
@@ -4622,8 +4625,12 @@ components:
         codex_responses_transport: { type: string, nullable: true, description: "Responses 出站传输：\"\"（默认=http）/\"http\"/\"ws\"。全列替换语义：缺省或 null 即清空为默认面。codex-oauth/codex-pat/bps 可配非空值；ws = 上游 WebSocket，HTTP 客户端仍收 SSE。" }
         # custom 专用：逐格式自定义上游路径。键 ∈ {openai-chat, openai-responses,
         # openai-responses-ws, anthropic, openai-search, openai-images.generations,
-        # openai-images.edits}；值**原样**拼到模板 base_url 之后（不自动补 /v1、
-        # 不改写，可带 query），未配置的键回落官方默认端点。键与
+        # openai-images.edits, gemini}；值**原样**拼到模板 base_url 之后（不自动补 /v1、
+        # 不改写，可带 query），未配置的键回落官方默认端点。**gemini 是唯一带占位符的
+        # 键**：覆盖值里可用 {model}（网关按模型名展开、URL 转义）与 {action}
+        # （generateContent / streamGenerateContent，流式由网关决定），可带 `:`
+        # （官方形态 v1beta/models/{model}:{action}），但不得自带 `alt=`（流式由网关
+        # 追加 alt=sse）。键与
         # supported_formats **不联动**（收窄格式不删除已存键，也不因此拒绝写入）
         # ——否则一次普通保存会把死配置永久删掉。
         # 非 custom 类型提交 → 400。
@@ -4631,7 +4638,7 @@ components:
           type: object
           nullable: true
           additionalProperties: { type: string }
-          description: "custom 专用逐格式路径（原样拼到 base_url 之后，不补 /v1）。PUT 为全列替换：**缺省或 null 即清空**（与 strip_image_tools 同语义），要保留请原样带回已读取的值。键见描述；未配置的键回落该格式默认端点。"
+          description: "custom 专用逐格式路径（原样拼到 base_url 之后，不补 /v1）。PUT 为全列替换：**缺省或 null 即清空**（与 strip_image_tools 同语义），要保留请原样带回已读取的值。键见描述（八键，gemini 键支持 {model}/{action} 占位符）；未配置的键回落该格式默认端点。"
         # custom 专用：出站请求修饰器（spec custom-request-patch §2/§5.4）。
         # 与 upstream_paths 同为全列替换：缺省 / null = 清空；非 custom 提交非空 → 400。
         # 值与 GET 响应**原样回显**：值可为密钥（如 Authorization）、{api_key} 占位符
@@ -4653,7 +4660,7 @@ components:
         formats:
           type: object
           additionalProperties: { $ref: '#/components/schemas/TemplateFormatPatch' }
-          description: "格式层：键 ∈ {openai-chat, openai-responses, openai-responses-ws, anthropic, openai-search, openai-images.generations, openai-images.edits}；未知键 400。格式层同名头覆盖全局层（值 \"\" = 删除，即覆盖为 Del）；层为 null/空对象 = 该层未配置。"
+          description: "格式层：键 ∈ {openai-chat, openai-responses, openai-responses-ws, anthropic, openai-search, openai-images.generations, openai-images.edits, gemini}；未知键 400。格式层同名头覆盖全局层（值 \"\" = 删除，即覆盖为 Del）；层为 null/空对象 = 该层未配置。"
     TemplateFormatPatch:
       type: object
       description: "单个出站格式的请求修饰（body 只对 JSON 请求体生效；非 JSON 结构性跳过）。"
@@ -5429,7 +5436,7 @@ components:
         supported_formats:
           type: array
           minItems: 1
-          items: { type: string, enum: [openai-chat, openai-responses, openai-responses-ws, openai-images, openai-search, anthropic] }
+          items: { type: string, enum: [openai-chat, openai-responses, openai-responses-ws, openai-images, openai-search, anthropic, gemini] }
         models:
           type: array
           items: { type: string }

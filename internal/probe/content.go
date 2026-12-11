@@ -458,9 +458,48 @@ func extractStaticPreview(format domain.RequestFormat, body []byte) string {
 		return extractResponsesPreview(r)
 	case domain.FormatAnthropic:
 		return extractAnthropicPreview(r)
+	case domain.FormatGemini:
+		return extractGeminiPreview(r)
 	default:
 		return ""
 	}
+}
+
+// extractGeminiPreview gemini 的**唯一**字段判据（spec chat-to-gemini §4.7）：
+// 按 candidates 顺序取 content.parts[] 的 text，跳过 `thought:true` 的思考段
+// （那不是可展示输出，与客户端转换侧的下发判据同源）；再按 parts[] 的
+// functionCall 追加 `name(args)`（args 为空对象也追加——零参工具调用是有效
+// 结论）。preview 只做**安全投影**：不回显 usageMetadata/modelVersion/凭据。
+//
+// 与 chat/responses/anthropic 三格式同一形态：空 body、超深 JSON、非法 JSON 都
+// 已被 extractStaticPreview 的守卫拒绝，这里只按确定性路径取值。
+func extractGeminiPreview(r gjson.Result) string {
+	candidates := r.Get("candidates")
+	if !candidates.IsArray() {
+		return ""
+	}
+	var parts []string
+	candidates.ForEach(func(_, cand gjson.Result) bool {
+		cand.Get("content.parts").ForEach(func(_, part gjson.Result) bool {
+			if part.Get("thought").Bool() {
+				return true
+			}
+			if text := part.Get("text"); text.Type == gjson.String && text.String() != "" {
+				parts = append(parts, text.String())
+			}
+			if fc := part.Get("functionCall"); fc.Exists() && fc.IsObject() {
+				name := fc.Get("name").String()
+				args := fc.Get("args").Raw
+				if args == "" {
+					args = "{}"
+				}
+				parts = append(parts, name+"("+args+")")
+			}
+			return true
+		})
+		return true
+	})
+	return strings.Join(parts, "\n")
 }
 
 // extractChatPreview：按 choices 顺序取 message.content（字符串，或数组内

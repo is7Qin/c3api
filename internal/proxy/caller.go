@@ -404,6 +404,21 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 // 不同）。返回 (sel, plan, attempt, err) 与 selectWithPlan(*) 逐字一致（只提
 // 函数，零语义变化）。
 func (p *Proxy) selectFormatPlan(format domain.RequestFormat, groupID int64, reqID, reqModel string, rm *reqMeta, route forwardRoute) (*api.Selection, scheduler.AttemptPlan, api.Attempt, error) {
+	// 原生直通**必须先有 caller**（spec chat-to-gemini §4.2，评审 C1/v2-C1 的落点）：
+	// gemini 进 RoutableFormats 后，支持该格式的模板能选出账号，但 p.callers 没有
+	// gemini 键（原生直通未实现）——不拦住，pipeline 的 caller.Call 就是 nil 接口
+	// 解引用 panic。判据只写 `route.caller == nil`（不写 format 字面量）：任何
+	// 「可路由但未接直连」的格式都 fail-closed 到既有的转换回退，再由
+	// statusFor(ErrFormatUnavailable) 落到 **404**——客户端面契约不变（T1 冻结的
+	// gemini 客户端三用例零改动）。
+	//
+	// 落点在本函数首行（= 调用点之前的最后一步）而非 handleFormatWith 里，是
+	// **同一语义**且不动 datapath 契约锚点：在 handleFormatWith 里写
+	// `var sel *api.Selection` 会新增 1 个 `api.Selection` 选择器 ⇒ 94 变 95，
+	// 而 spec §6.2/A14 把 94 冻结为「不变」。选号被整段跳过（不多选一次）。
+	if route.caller == nil {
+		return nil, scheduler.AttemptPlan{}, api.Attempt{}, api.ErrFormatUnavailable
+	}
 	identity := api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: true, AffinityHash: rm.AffinityHash, HasAffinity: rm.HasAffinity, Conversation: rm.hasConv && p.conversations != nil}
 	if format == domain.FormatOpenAIImages {
 		if ic, ok := route.caller.(*imagesCaller); ok {
