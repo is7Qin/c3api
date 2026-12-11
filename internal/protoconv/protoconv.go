@@ -60,6 +60,10 @@ var dirCaps = map[domain.ProtocolConvert]DirectionCaps{
 	// 响应面/流式全部接线 ⇒ 三项全开。T2/T3 的其余五个方向尚未登记
 	// （未登记 = 零值三项 false = fail-closed，见 matrix D8 分期裁决）。
 	domain.ProtocolConvertGeminiToChat: {Request: true, Response: true, Stream: true},
+	// gemini 客户端 → Responses 上游（spec gemini-to-resp T2a）：与 T1 共用
+	// **同一份**请求映射遍历（gemini_in.go 的 walkGeminiRequest）+ 本方向自己的
+	// 发射器。三项全开（请求面 / 非流式响应面 / 流式）。
+	domain.ProtocolConvertGeminiToResp: {Request: true, Response: true, Stream: true},
 }
 
 // Capability 方向能力查询（未登记 → 零值，即三项 false）。
@@ -88,6 +92,8 @@ func ConvertRequest(body []byte, dir domain.ProtocolConvert) ([]byte, error) {
 		return respToChatRequest(body)
 	case domain.ProtocolConvertGeminiToChat:
 		return geminiToChatRequest(body)
+	case domain.ProtocolConvertGeminiToResp:
+		return geminiToRespRequest(body)
 	}
 	return nil, fmt.Errorf("%w: %q", ErrUnsupportedDirection, dir)
 }
@@ -109,6 +115,8 @@ func ConvertResponse(body []byte, dir domain.ProtocolConvert) ([]byte, error) {
 		return chatToRespResponse(body)
 	case domain.ProtocolConvertGeminiToChat:
 		return chatToGeminiResponse(body)
+	case domain.ProtocolConvertGeminiToResp:
+		return respToGeminiResponse(body)
 	}
 	return nil, fmt.Errorf("%w: %q", ErrUnsupportedDirection, dir)
 }
@@ -382,11 +390,15 @@ type StreamMapper struct {
 	// resp→mess 用它判定 index 是否为 thinking 块并承接信封签名。
 	thinkBlocks map[int64]*thinkingBlock
 
-	// gemini 目标（GeminiToChat）流式专属状态：chat 的工具调用分片只能在终止帧
-	// 一次性给出（Gemini 的 functionCall 是完整对象、无 index）——见
+	// gemini 目标（GeminiToChat / GeminiToResp）流式专属状态：工具调用只能在终止
+	// 帧一次性给出（Gemini 的 functionCall 是完整对象、无 index）——见
 	// geminiToolCall 的说明。懒初始化（其余方向零成本）。
 	gemTools   []geminiToolCall
 	gemToolIdx map[int64]int
+	// gemFinish resp 源的终态 finishReason（已是 gemini 词汇：STOP / MAX_TOKENS /
+	// SAFETY / OTHER）。非空时终止帧直接用它，**不再**过 geminiFinishReason 的
+	// chat 词表（`MAX_TOKENS` 在那儿会掉进 OTHER）。
+	gemFinish string
 }
 
 // Map 把一个模板协议 SSE 事件映射为客户端协议帧；drop=true 丢弃该帧。
@@ -408,6 +420,11 @@ func (m *StreamMapper) Map(name string, data []byte) ([]byte, bool) {
 	// `if resp 否则 mess` 二分支都要长第三条腿）。
 	if m.dir == domain.ProtocolConvertGeminiToChat {
 		return m.mapChatChunkToGemini(data)
+	}
+	// resp 源的 gemini 目标（T2a）：事件是 resp 的 SSE（带 event: 名与顶层
+	// type），与 chat 源的"无事件名/无 type"完全相反，故也单独分派。
+	if m.dir == domain.ProtocolConvertGeminiToResp {
+		return m.mapRespToGemini(name, data)
 	}
 	if name == "" {
 		name = string(sserelay.InferEventName(data))
@@ -519,6 +536,15 @@ func (m *StreamMapper) Finish() []byte {
 		// mapChatChunkToGemini 的 [DONE] 收尾同一条出口（geminiChatFinish 内部
 		// 按 m.done 去重）。**只产裸 JSON 对象**——`data:` 行（SSE）或 `[`/`,`/`]`
 		// （JSON 数组模式）由 proxy 的 gemini 写出分支决定（spec §5.4）。
+		return m.geminiChatFinish()
+	case domain.ProtocolConvertGeminiToResp:
+		// resp 源：上游既没发 response.completed 也没发 response.incomplete 就
+		// 关流（截断/只发部分事件）时，用累计 usage + 已知/缺省 finishReason 补
+		// 一次终态。已收过终态（m.done）时 Finish 不会被调用（sserelay 先查
+		// Done()），故这里不会重复；`response.failed` 也已置 m.done（不补假成功）。
+		if m.gemFinish == "" {
+			m.gemFinish = geminiFinishFromIncomplete("")
+		}
 		return m.geminiChatFinish()
 	}
 	return nil
@@ -640,6 +666,18 @@ func chatFinishFromIncomplete(reason string) string {
 	}
 	// max_output_tokens / max_messages / 缺 reason
 	return stopDefaultIncomplete.chat
+}
+
+// geminiFinishFromIncomplete Responses incomplete_details.reason → Gemini
+// finishReason（同一张 stopMapIncomplete 表的 gemini 列；**不经** chat 词表，
+// 见 stopRow 的注释）。未登记/缺 reason → OTHER。
+func geminiFinishFromIncomplete(reason string) string {
+	for _, r := range stopMapIncomplete {
+		if r.incomplete == reason {
+			return r.gemini
+		}
+	}
+	return stopDefaultIncomplete.gemini
 }
 
 // messStopFromIncomplete Responses incomplete_details.reason → Messages stop_reason

@@ -4,7 +4,10 @@
 
 package protoconv
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"sort"
+)
 
 // geminiToolCall chat 分片工具调用在 gemini 目标的累积项。
 //
@@ -14,9 +17,16 @@ import "encoding/json"
 // chatToolBlock 不同形（那里要块 index / item id / start 帧锚点），故独立一份
 // 状态，**不并进 chatToolCall**（那会把三条目标协议的形状混成一个）。
 type geminiToolCall struct {
+	// key 调用在**源协议里的位置**（chat 源 = tool_calls[].index / 到达序；
+	// resp 源 = output_index）。终止帧按 key 升序输出：Gemini 客户端按 parts
+	// 顺序认"第几个调用"，并行调用的分片可能乱序到达（spec §4.6）。
+	key  int64
 	id   string // chat 的 call id（仅用于分片归并，不下发）
 	name string
 	args string
+	// argsDone resp 源的 `function_call_arguments.done` 已给出**权威** args：
+	// 之后的 delta / output_item.done 一律不再覆盖（非规范上游乱序也要稳住）。
+	argsDone bool
 }
 
 // mapChatChunkToGemini chat.completion.chunk → Gemini GenerateContentResponse
@@ -33,7 +43,7 @@ type geminiToolCall struct {
 func (m *StreamMapper) mapChatChunkToGemini(data []byte) ([]byte, bool) {
 	if m.done {
 		// 终止帧已产出（[DONE] 或 Finish）：之后的帧一律丢弃并计数。
-		noteRespDrop(geminiDir, "frame_after_terminal")
+		noteRespDrop(m.dir, "frame_after_terminal")
 		return nil, true
 	}
 	if string(data) == "[DONE]" {
@@ -44,7 +54,7 @@ func (m *StreamMapper) mapChatChunkToGemini(data []byte) ([]byte, bool) {
 		return nil, true
 	}
 	if e, ok := ev["error"].(map[string]any); ok && e != nil {
-		noteRespDrop(geminiDir, "stream_error_chunk")
+		noteRespDrop(m.dir, "stream_error_chunk")
 		return nil, true
 	}
 	if model, ok := str(ev, "model"); ok && m.model == "" {
@@ -61,7 +71,7 @@ func (m *StreamMapper) mapChatChunkToGemini(data []byte) ([]byte, bool) {
 	}
 	if len(choices) > 1 {
 		for i := 1; i < len(choices); i++ {
-			noteRespDrop(geminiDir, "choices_nonzero")
+			noteRespDrop(m.dir, "choices_nonzero")
 		}
 	}
 	c, _ := choices[0].(map[string]any)
@@ -159,7 +169,7 @@ func (m *StreamMapper) mergeGeminiToolCall(pos int, tcm map[string]any) {
 		}
 	}
 	if bi < 0 {
-		m.gemTools = append(m.gemTools, geminiToolCall{})
+		m.gemTools = append(m.gemTools, geminiToolCall{key: key})
 		bi = len(m.gemTools) - 1
 	}
 	b := &m.gemTools[bi]
@@ -173,6 +183,22 @@ func (m *StreamMapper) mergeGeminiToolCall(pos int, tcm map[string]any) {
 	m.gemToolIdx[key] = bi
 }
 
+// geminiToolOrder 工具调用的输出顺序：按 key 升序（稳定排序，同 key 保持到达
+// 序）。有序输入下与「到达序」完全一致（T1 输出不变）；乱序输入（并行调用）
+// 才能拿到客户端期望的顺序。
+func (m *StreamMapper) geminiToolOrder() []int {
+	order := make([]int, len(m.gemTools))
+	for i := range order {
+		order[i] = i
+	}
+	if len(order) > 1 {
+		sort.SliceStable(order, func(a, b int) bool {
+			return m.gemTools[order[a]].key < m.gemTools[order[b]].key
+		})
+	}
+	return order
+}
+
 // geminiChatFinish 终止帧（裸 JSON 对象）：累积的工具调用一次性下发 +
 // finishReason + 终态 usageMetadata。`[DONE]` 与正常 EOF（sserelay.Config.Terminal）
 // 共用本出口，靠 m.done 保证恰好一次。
@@ -181,12 +207,13 @@ func (m *StreamMapper) geminiChatFinish() []byte {
 		return nil
 	}
 	m.done = true
-	parts := make([]any, 0, len(m.gemTools))
-	for i := range m.gemTools {
+	order := m.geminiToolOrder()
+	parts := make([]any, 0, len(order))
+	for _, i := range order {
 		args := map[string]any{}
 		if m.gemTools[i].args != "" {
 			if err := json.Unmarshal([]byte(m.gemTools[i].args), &args); err != nil {
-				noteRespDrop(geminiDir, "tool_arguments_nonjson")
+				noteRespDrop(m.dir, "tool_arguments_nonjson")
 				args = map[string]any{}
 			}
 		}
@@ -200,7 +227,15 @@ func (m *StreamMapper) geminiChatFinish() []byte {
 		// 只有文本/思考的流在终止帧里没有新内容，`finishReason` 就够。
 		cand["content"] = map[string]any{"parts": parts, "role": "model"}
 	}
-	if fr := geminiFinishReason(m.stopReason); fr != "" {
+	// finishReason：resp 源的终态事件已带 gemini 词汇（STOP / MAX_TOKENS / ...），
+	// 直接用它；chat 源才是 chat 词表（stop/length/...）→ geminiFinishReason。
+	// `gemFinish` 已有值就不能再走 chat 词表：把 `MAX_TOKENS` 喂给
+	// geminiFinishReason 会掉进 OTHER（它认的是 length）。
+	fr := m.gemFinish
+	if fr == "" {
+		fr = geminiFinishReason(m.stopReason)
+	}
+	if fr != "" {
 		cand["finishReason"] = fr
 	}
 	out := map[string]any{"candidates": []any{cand}}
