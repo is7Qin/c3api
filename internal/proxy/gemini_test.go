@@ -42,6 +42,9 @@ type geminiUpstream struct {
 	frames []string
 	// noDone 流式不写 [DONE]（走 relay 的 Terminal 收尾）。
 	noDone bool
+	// abortAfterFirst 写完首帧就 hijack 关连接（真中断：不是干净 EOF）。用于
+	// 「已提交流补写错误帧」的正例（P6 评审 #7）。
+	abortAfterFirst bool
 	// status 覆盖非流式状态码（0 = 200）。
 	status int
 }
@@ -64,6 +67,7 @@ func (g *geminiUpstream) srv(t *testing.T) *httptest.Server {
 		g.headers = r.Header.Clone()
 		g.body = raw
 		reply, frames, noDone, status := g.reply, g.frames, g.noDone, g.status
+		abortAfterFirst := g.abortAfterFirst
 		g.mu.Unlock()
 
 		if status != 0 {
@@ -76,9 +80,19 @@ func (g *geminiUpstream) srv(t *testing.T) *httptest.Server {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			fl := w.(http.Flusher)
-			for _, f := range frames {
+			for i, f := range frames {
 				fmt.Fprintf(w, "data: %s\n\n", f)
 				fl.Flush()
+				if abortAfterFirst && i == 0 {
+					// 真中断：hijack 后直接关底层连接（不等响应结束、不发 [DONE]）。
+					// 代理侧读到的是连接级错误（statusOf=0），正是 D7 归一的输入。
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, err := hj.Hijack(); err == nil {
+							_ = conn.Close()
+						}
+					}
+					return
+				}
 			}
 			if !noDone {
 				fmt.Fprint(w, "data: [DONE]\n\n")

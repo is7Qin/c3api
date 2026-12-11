@@ -26,7 +26,10 @@ func geminiChatFrames() []string {
 	return []string{
 		`{"choices":[{"delta":{"content":"he","role":"assistant"},"index":0}],"id":"c1","model":"up-model"}`,
 		`{"choices":[{"delta":{"content":"llo"},"index":0}],"id":"c1","model":"up-model"}`,
+		// 标准帧序：finish_reason → usage(末帧) → [DONE]。finish_reason 帧不产帧
+		// （P6 #3），用量由紧随其后的 usage 帧吸收、在终止帧一次给出。
 		`{"choices":[{"delta":{},"finish_reason":"stop","index":0}],"id":"c1","model":"up-model"}`,
+		`{"choices":[],"id":"c1","model":"up-model","usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`,
 	}
 }
 
@@ -60,7 +63,7 @@ func TestGeminiStreamArrayMode(t *testing.T) {
 
 	var frames []map[string]any
 	require.NoError(t, json.Unmarshal([]byte(raw), &frames))
-	require.GreaterOrEqual(t, len(frames), 3, "三个 chat chunk + 终止帧 → 至少 3 个元素")
+	require.Len(t, frames, 3, "两个文本帧 + 终止帧（finish_reason/usage 帧不各自产帧）")
 	require.Equal(t, "model", gjson.Get(raw, "0.candidates.0.content.role").String())
 	require.Equal(t, float64(0), gjson.Get(raw, "0.candidates.0.index").Float(),
 		"每帧 candidates[0].index 必须是 0")
@@ -68,6 +71,19 @@ func TestGeminiStreamArrayMode(t *testing.T) {
 		"终止帧必须带 finishReason")
 	require.True(t, gjson.Get(raw, fmt.Sprintf("%d.usageMetadata", len(frames)-1)).Exists(),
 		"终止帧必须带 usageMetadata")
+	// P6 #3：任何帧都不得出现伪造的 0 用量；`finishReason` 只在终止帧出现一次。
+	for i := range frames {
+		if !gjson.Get(raw, fmt.Sprintf("%d.usageMetadata", i)).Exists() {
+			continue
+		}
+		require.NotZero(t, gjson.Get(raw, fmt.Sprintf("%d.usageMetadata.totalTokenCount", i)).Int(),
+			"第 %d 帧写了 0 用量：%s", i, raw)
+	}
+	require.Equal(t, 1, strings.Count(raw, `"finishReason"`), "finishReason 只出一次：%s", raw)
+	// P6 #4：任何帧都不得写空 parts。
+	require.NotContains(t, raw, `"parts":[]`, "空 parts 不可渲染：%s", raw)
+	require.False(t, gjson.Get(raw, fmt.Sprintf("%d.candidates.0.content", len(frames)-1)).Exists(),
+		"无工具调用的终止帧不写 content：%s", raw)
 	// 上游 chat 帧的编码字节不得泄漏。
 	require.NotContains(t, raw, `"choices"`)
 	require.NotContains(t, raw, `"delta"`)
@@ -125,7 +141,7 @@ func TestGeminiStreamNoDoneTerminalCloses(t *testing.T) {
 
 	var frames []map[string]any
 	require.NoError(t, json.Unmarshal([]byte(raw), &frames))
-	require.Len(t, frames, 4, "三个 chat chunk + EOF 终止帧")
+	require.Len(t, frames, 3, "两个文本帧 + EOF 终止帧（finish_reason/usage 帧不各自产帧）")
 	require.Equal(t, len(frames)-1, strings.Count(raw, "},{"), "帧间只允许一个逗号分隔符")
 }
 

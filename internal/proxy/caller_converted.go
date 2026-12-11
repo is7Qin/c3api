@@ -296,7 +296,13 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
 			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
 			if exit != streamExitClientCancel && out.Committed() {
-				writeClientStreamError(out, client, err, mapper.Done())
+				if client == domain.FormatGemini {
+					// 编码（含数组模式闭合 `]`）必须在 gw 实例上做：Terminal 在
+					// err != nil 时不会被调用，闭合只能在这一步完成。
+					geminiWriteStreamError(out, &gw, streamErrMessage(err), geminiErrorStatus(f))
+				} else {
+					writeClientStreamError(out, client, err, mapper.Done())
+				}
 			}
 			// 客户端取消与上游中断区分：取消不计健康惩罚，两者都仍需计费落账。
 			var outcome AttemptOutcome

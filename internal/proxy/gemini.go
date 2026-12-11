@@ -15,6 +15,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/logx"
+	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
 // gemini 客户端面（spec gemini-client-chat T1，方向 gemini→chat）。
@@ -204,20 +205,52 @@ func (g *geminiFrameWriter) close(obj []byte) []byte {
 	return append(out, ']')
 }
 
-// geminiStreamErrorFrame gemini 流内错误帧（`writeClientStreamError` 的 gemini
-// 分支专用）：**data-only**（无 `event:` 行）+ google 信封。
+// errFrame 已提交流的错误帧：**经本实例编码**（spec §5.4「写出层唯一」）。
+//
+//   - `?alt=sse`：`data: <信封>\n\n`（**无** `event:` 行）；
+//   - JSON 数组模式：`[`/`,` 分隔 + `]` **在本方法内闭合**。闭合必须在这里做：
+//     `sserelay.Config.Terminal` 只在**无错误**收尾时调用（`err != nil` 的出口
+//     在 caller 里直接 return），所以数组模式下没有别的收尾点——漏了就是
+//     `[{"candidates":…}data: {…}` 这种既没闭合又混编码的坏体（P6 评审 #1）。
 //
 // 不给 `buildErrorFrame` 加 gemini 分支：那个函数的 `event: error` 形态被
 // `client_error_frame_test.go` 钉住（其他客户端协议依赖它）。
-func geminiStreamErrorFrame(msg string, status int) []byte {
+func (g *geminiFrameWriter) errFrame(obj []byte) []byte {
+	if !g.array {
+		return g.sseFrame(obj)
+	}
+	out := g.frame(obj)
+	g.open = false
+	return append(out, ']')
+}
+
+// geminiErrorPayload google 错误信封的**裸** JSON（不含任何传输编码）。
+func geminiErrorPayload(msg string, status int) []byte {
 	payload, err := json.Marshal(map[string]any{"error": map[string]any{
 		"code": status, "message": msg, "status": geminiStatus(status),
 	}})
 	if err != nil {
 		return nil
 	}
-	out := make([]byte, 0, len(payload)+8)
-	out = append(out, "data: "...)
-	out = append(out, payload...)
-	return append(out, '\n', '\n')
+	return payload
+}
+
+// geminiErrorStatus 流内错误的 google `code`：上游给过 4xx/5xx 就原样用；
+// 传输层中断（`statusOf` 返回 0）按 D7 **归一**——超时类 504、其余 502。
+//
+// **不允许 code:0**：google 客户端按 `code` 分类错误，0 既不是成功也没有词表
+// 项（`geminiStatus(0)` 会退化成 UNKNOWN，客户端只能显示一个无意义的码）。
+func geminiErrorStatus(f streamFailure) int {
+	if f.Status >= http.StatusBadRequest {
+		return f.Status
+	}
+	if f.ET == domain.ErrTimeout {
+		return http.StatusGatewayTimeout
+	}
+	return http.StatusBadGateway
+}
+
+// geminiWriteStreamError 已提交流的 gemini 错误帧**唯一**写出点。
+func geminiWriteStreamError(out *sserelay.Output, gw *geminiFrameWriter, msg string, status int) {
+	_ = out.WriteError(gw.errFrame(geminiErrorPayload(msg, status)))
 }

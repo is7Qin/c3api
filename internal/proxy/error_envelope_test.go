@@ -145,6 +145,15 @@ func envelopeShapes() []struct {
 			},
 		},
 		{
+			// 读体超限（413，哨兵 errBody）：调用点必须把**哨兵指针**交给格式感知
+			// helper（新造 formatError 会让 errBodies 预编码表 miss）。
+			name: "body_read_413",
+			got: func(w http.ResponseWriter, format domain.RequestFormat) {
+				writeGatewayTypeError(w, format, errBody)
+			},
+			base: func(w http.ResponseWriter, _ domain.RequestFormat) { writeErr(w, errBody) },
+		},
+		{
 			name: "precheck_402",
 			got: func(w http.ResponseWriter, format domain.RequestFormat) {
 				writePrecheckError(w, format)

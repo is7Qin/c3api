@@ -52,6 +52,17 @@
   `mess_resp.go` 的 `respOutputToMessBlocks` default + done 分支。
   内容模型判 `polDrop` 的块（document 非纯文本源、search_result、redacted_thinking、file 图片、
   input_file、加密思考）走 `note*Drop`。
+- **gemini→chat 的响应帧面口径（spec `gemini-client-chat` §5.4 / P6 评审）**：
+  `finishReason` 与 `usageMetadata` **只在终止帧给一次**（`[DONE]` 与正常 EOF 共用
+  `geminiChatFinish`）——中途的 chat `finish_reason` 帧只记 `m.stopReason`、不产帧，
+  否则会产出伪造的 `usageMetadata{0,0,0}` + 重复 `finishReason`；`usageMetadata` 仅在
+  `it+ot > 0` 时写（0 值等于告诉客户端「零消耗」）。**空 `parts: []` 一律不写**：无内容
+  时省略整块 `content`、保留 `index`（与非流式兜底同理，空数组客户端渲染不出东西）。
+- **gemini 请求侧 `response_format`**：`responseMimeType=application/json` 且**无 schema**
+  → `{"type":"json_object"}`（`json_schema` 缺必填 `schema` 非法）；两个载体
+  `responseSchema`（优先）/`responseJsonSchema` 合并进同一个 `schema`，无法承载者计数。
+- **schema 清洗计数键前缀是 `schema.<key>`**（`geminiSchemaJSON` 同时服务工具参数与响应
+  schema，写成 `responseSchema.<key>` 会把工具参数的丢弃误标成响应面）。
 - **包级状态是串行的**：`ResetDropCounts` / `SetDropSink` 操作包级变量，测试**必须串行独占**，
   **禁 `t.Parallel()`**（本仓库全仓 `t.Parallel()` = 0）。
 
@@ -69,6 +80,8 @@
 | `mess_chat_req.go` / `resp_chat_req.go` | chat 源两方向的请求侧 |
 | `chat_upstream_resp.go` | `respToChatResponse`（**唯一**字节级响应转换） |
 | `chat_stream.go` | chat 源的流式帧自解析 |
+| `gemini_in.go` / `gemini_chat_req.go` | gemini 方向请求侧（校验与映射分离：值只从映射层来） |
+| `gemini_chat_resp.go` / `gemini_chat_stream.go` | gemini 方向响应面（非流式组装 / 流式帧 + 工具调用累积） |
 | `contentmodel.go` | 内容模型判据（`polDrop` / `polReject`） |
 | `dropsink.go` / `toolschema.go` | 丢弃与 schema 观测口径 |
 | `reasoning.go` / `assemble.go` / `jsraw.go` | 思考块、响应重组、JSON 原始读写 |
@@ -79,4 +92,5 @@
 go test ./internal/protoconv/ -count=1                       # 38 个测试文件，全量
 go test ./internal/protoconv/ -run "TestDropsAreVisible|TestNoteDrop" -count=1   # 丢弃计数落点
 go test ./internal/protoconv/ -run "TestCapability|TestUnsupportedDirection" -count=1  # 方向能力表
+go test ./internal/protoconv/ -run 'TestGemini|TestChatToGemini' -count=1             # gemini→chat 请求/响应/流式
 ```

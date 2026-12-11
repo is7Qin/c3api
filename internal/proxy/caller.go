@@ -289,7 +289,9 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, groupID int64, start time.Time) (reqModel string, stream bool, body []byte, okParsed bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.cfg.MaxBodySize))
 	if err != nil {
-		writeErr(w, errBody)
+		// 保**哨兵指针**（不新造 formatError）：errBodies 的预编码表按指针命中，
+		// 新造对象会让非 gemini 的字节面漂移（A16），gemini 也才能拿到 413 码。
+		writeGatewayTypeError(w, format, errBody)
 		return
 	}
 	// gemini 客户端面（零值判别：只有该入口传非零 fp）：model 来自 URL、

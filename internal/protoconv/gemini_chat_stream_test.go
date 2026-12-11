@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/domain"
 )
@@ -61,7 +62,7 @@ func TestGeminiStreamDoneEmitsFinalUsage(t *testing.T) {
 	_, dropped := m.Map("", []byte(`{"choices":[{"delta":{"content":"hi"},"index":0}],"id":"c1","model":"up"}`))
 	require.False(t, dropped)
 	_, dropped = m.Map("", []byte(`{"choices":[{"delta":{},"finish_reason":"stop","index":0}],"id":"c1","model":"up"}`))
-	require.False(t, dropped, "finish_reason 帧照常下发（它不终止流）")
+	require.True(t, dropped, "finish_reason 帧不产帧：finishReason/usage 只由终止帧出一次（P6 #3）")
 	frame, dropped := m.Map("", []byte(`{"choices":[],"id":"c1","model":"up","usage":{"completion_tokens":4,"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":6},"total_tokens":14}}`))
 	require.True(t, dropped, "纯 usage 帧不产帧（终态在终止帧给全）")
 	require.Nil(t, frame)
@@ -86,14 +87,11 @@ func TestGeminiStreamToolCallsAccumulateToFinalFrame(t *testing.T) {
 	require.True(t, dropped, "首片只带 name/id，无可下发内容")
 	_, dropped = m.Map("", []byte(`{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"city\":"},"index":0}]},"index":0}],"id":"c1","model":"up"}`))
 	require.True(t, dropped, "参数分片同样不产帧")
-	frame, dropped := m.Map("", []byte(`{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"SH\"}"},"index":0}]},"finish_reason":"tool_calls","index":0}],"id":"c1","model":"up"}`))
-	require.False(t, dropped, "finish_reason 帧照常下发")
-	var mid geminiResp
-	require.NoError(t, json.Unmarshal(frame, &mid))
-	for _, p := range mid.Candidates[0].Content.Parts {
-		require.Nil(t, p.FunctionCall, "中间帧不得出现残缺 functionCall")
-	}
-	frame, dropped = m.Map("", []byte("[DONE]"))
+	// finish_reason 帧本身不产帧（P6 #3：finishReason/usage 只由终止帧出一次）；
+	// 工具参数分片已在上面被吸收。
+	_, dropped = m.Map("", []byte(`{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"SH\"}"},"index":0}]},"finish_reason":"tool_calls","index":0}],"id":"c1","model":"up"}`))
+	require.True(t, dropped, "finish_reason 帧不产帧")
+	frame, dropped := m.Map("", []byte("[DONE]"))
 	require.False(t, dropped)
 	var got geminiResp
 	require.NoError(t, json.Unmarshal(frame, &got))
@@ -154,4 +152,65 @@ func TestGeminiStreamThoughtDelta(t *testing.T) {
 	require.Len(t, got.Candidates[0].Content.Parts, 1)
 	require.True(t, got.Candidates[0].Content.Parts[0].Thought)
 	require.Equal(t, "hmm", got.Candidates[0].Content.Parts[0].Text)
+}
+
+// TestGeminiStreamNoZeroUsageNoDoubleFinish P6 评审 #3：标准帧序
+// （text → finish_reason → usage → [DONE]）下**不得**产出伪造的 0 用量帧，也不得
+// 让 finishReason 出现两次。旧实现的坏帧序：
+//
+//	[…, {"finishReason":"STOP","usageMetadata":{0,0,0},"parts":[]},
+//	     {"finishReason":"STOP","usageMetadata":{10,4,14}}]
+func TestGeminiStreamNoZeroUsageNoDoubleFinish(t *testing.T) {
+	m := NewStreamMapper(domain.ProtocolConvertGeminiToChat)
+	var frames []string
+	for _, chunk := range []string{
+		`{"choices":[{"delta":{"content":"hi"},"index":0}],"id":"c1","model":"up"}`,
+		`{"choices":[{"delta":{},"finish_reason":"stop","index":0}],"id":"c1","model":"up"}`,
+		`{"choices":[],"usage":{"completion_tokens":4,"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":6},"total_tokens":14},"id":"c1","model":"up"}`,
+		`[DONE]`,
+	} {
+		frame, dropped := m.Map("", []byte(chunk))
+		if !dropped {
+			frames = append(frames, string(frame))
+		}
+	}
+	require.Len(t, frames, 2, "只有文本帧 + 终止帧：%v", frames)
+
+	finishCount := 0
+	for _, raw := range frames {
+		require.False(t, gjson.Get(raw, "candidates.0.content.parts").IsArray() &&
+			len(gjson.Get(raw, "candidates.0.content.parts").Array()) == 0,
+			"任何帧都不得写空 parts 数组：%s", raw)
+		if fr := gjson.Get(raw, "candidates.0.finishReason").String(); fr != "" {
+			finishCount++
+		}
+		if gjson.Get(raw, "usageMetadata").Exists() {
+			require.NotZero(t, gjson.Get(raw, "usageMetadata.totalTokenCount").Int(),
+				"usageMetadata 只在 it+ot>0 时写（禁止伪造 0 用量）：%s", raw)
+		}
+		if parts := gjson.Get(raw, "candidates.0.content.parts"); parts.IsArray() {
+			require.NotEmpty(t, parts.Array(), "content 只在与非空 parts 同现：%s", raw)
+		}
+	}
+	require.Equal(t, 1, finishCount, "finishReason 只由终止帧出一次")
+
+	last := frames[len(frames)-1]
+	require.Equal(t, "STOP", gjson.Get(last, "candidates.0.finishReason").String())
+	require.Equal(t, int64(14), gjson.Get(last, "usageMetadata.totalTokenCount").Int())
+	require.False(t, gjson.Get(last, "candidates.0.content").Exists(),
+		"无工具调用的终止帧不写 content（空 parts 不可渲染）：%s", last)
+	require.Equal(t, int64(0), gjson.Get(last, "candidates.0.index").Int(), "index 必须保留")
+}
+
+// TestGeminiStreamZeroUsageStreamOmitsMetadata 上游全程零 token（如纯错误/心跳流）
+// 时终止帧也不写 usageMetadata —— 0 值等于告诉客户端「零消耗」。
+func TestGeminiStreamZeroUsageStreamOmitsMetadata(t *testing.T) {
+	m := NewStreamMapper(domain.ProtocolConvertGeminiToChat)
+	frame, dropped := m.Map("", []byte(`[DONE]`))
+	require.False(t, dropped)
+	require.NotNil(t, frame)
+	require.False(t, gjson.GetBytes(frame, "usageMetadata").Exists(),
+		"零用量不得写 usageMetadata：%s", frame)
+	require.Equal(t, int64(0), gjson.GetBytes(frame, "candidates.0.index").Int())
+	require.False(t, gjson.GetBytes(frame, "candidates.0.content").Exists())
 }

@@ -168,37 +168,101 @@ func TestGeminiEnvelopeRealPaths(t *testing.T) {
 	require.Equal(t, "UNAUTHENTICATED", gjson.GetBytes(rec.Body.Bytes(), "error.status").String())
 }
 
-// TestGeminiStreamErrorFrame 已提交流的补写错误帧：**data-only**（无 `event:` 行）
-// 的 google 信封（`buildErrorFrame` 的 `event: error` 形态不动——见
-// client_error_frame_test.go）。
-func TestGeminiStreamErrorFrame(t *testing.T) {
-	frame := geminiStreamErrorFrame("upstream reset", http.StatusBadGateway)
-	require.True(t, strings.HasPrefix(string(frame), "data: "), "gemini 错误帧是 data-only")
-	require.True(t, strings.HasSuffix(string(frame), "\n\n"))
-	require.NotContains(t, string(frame), "event: ", "gemini 流没有事件名，event: 行会被客户端丢弃")
-	payload := strings.TrimSuffix(strings.TrimPrefix(string(frame), "data: "), "\n\n")
-	require.True(t, json.Valid([]byte(payload)), payload)
-	require.Equal(t, float64(502), gjson.Get(payload, "error.code").Float())
-	require.Equal(t, "UNAVAILABLE", gjson.Get(payload, "error.status").String())
-	require.Equal(t, "upstream reset", gjson.Get(payload, "error.message").String())
-
-	// 既有格式的错误帧一个字节都不变。
-	legacy := buildErrorFrame(domain.FormatOpenAIChat, "boom", false)
-	require.True(t, strings.HasPrefix(string(legacy), `event: error`+"\n"))
-}
-
-// TestGeminiStreamAbortWritesEnvelope 上游中途断开：已提交流补写 gemini 错误帧
-// （data-only 信封），客户端拿到的是 google 形态而不是 chat 透传。
-func TestGeminiStreamAbortWritesEnvelope(t *testing.T) {
+// TestGeminiStreamNormalEOFNoErrorFrame 上游**正常** EOF（无 `[DONE]`）不是错误：
+// 客户端只看到内容帧 + 终止帧，不得补写错误帧。（旧名字/注释说的「已提交流补写
+// 错误帧」与断言相反，P6 评审 #7 改正；真中断用例见下两个。）
+func TestGeminiStreamNormalEOFNoErrorFrame(t *testing.T) {
 	up := &geminiUpstream{frames: []string{
 		`{"choices":[{"delta":{"content":"hi","role":"assistant"},"index":0}],"id":"c1","model":"up-model"}`,
 	}, noDone: true}
 	srv := up.srv(t)
 	p := newGeminiTestProxy(t, srv.URL)
 	rec := httptest.NewRecorder()
-	req := geminiPost("/v1beta/models/m:streamGenerateContent?alt=sse", geminiBody)
-	// 上游正常 EOF（无 [DONE]）不是错误 → 客户端只看到内容帧 + 终止帧，无错误帧。
-	AIRouter(p).ServeHTTP(rec, req)
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:streamGenerateContent?alt=sse", geminiBody))
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.NotContains(t, rec.Body.String(), `"error"`, "正常 EOF 不得补写错误帧：%s", rec.Body.String())
+}
+
+// TestGeminiStreamAbortWritesEnvelopeSSE P6 评审 #1/#2/#7：首帧后**真中断**
+// （上游 hijack 直接关连接），SSE 模式补写的错误帧必须是 data-only 的 google
+// 信封，且 `code` 归一成 502/504（网络类 = UNAVAILABLE），**不许 code:0**。
+func TestGeminiStreamAbortWritesEnvelopeSSE(t *testing.T) {
+	up := &geminiUpstream{frames: []string{
+		`{"choices":[{"delta":{"content":"hi","role":"assistant"},"index":0}],"id":"c1","model":"up-model"}`,
+	}, abortAfterFirst: true}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:streamGenerateContent?alt=sse", geminiBody))
+
+	require.Equal(t, http.StatusOK, rec.Code, "流已提交：状态码在补写错误帧之前就发出去了")
+	raw := rec.Body.String()
+	idx := strings.Index(raw, `"error"`)
+	require.Greater(t, strings.Index(raw, "hi"), 0, "首帧必须已交付：%s", raw)
+	require.Greater(t, idx, 0, "中断后必须补写错误帧：%s", raw)
+	require.NotContains(t, raw, "event: ", "gemini 流没有事件名，错误帧也是 data-only")
+
+	errPart := raw[strings.LastIndex(raw, "data: ")+len("data: "):]
+	payload := strings.TrimSuffix(errPart, "\n\n")
+	require.True(t, json.Valid([]byte(payload)), "错误帧必须是合法 JSON：%q", payload)
+	code := gjson.Get(payload, "error.code").Int()
+	require.NotZero(t, code, "禁止 code:0（客户端按 code 分类错误）")
+	require.Contains(t, []int64{502, 504}, code, "传输层中断按 D7 归一到 502/504：%d", code)
+	require.Equal(t, geminiStatus(int(code)), gjson.Get(payload, "error.status").String())
+	require.NotEmpty(t, gjson.Get(payload, "error.message").String())
+}
+
+// TestGeminiStreamAbortKeepsArrayValidJSON P6 评审 #1：JSON 数组模式下错误帧必须
+// **经 geminiFrameWriter** 编码（`,` 分隔 + 本步闭合 `]`），否则实测体会是
+//
+//	`[{"candidates":…}data: {"error":…}\n\n`
+//
+// ——既没有闭合 `]` 又混进 SSE 编码。这里用「整体 json.Valid」机械证明。
+func TestGeminiStreamAbortKeepsArrayValidJSON(t *testing.T) {
+	up := &geminiUpstream{frames: []string{
+		`{"choices":[{"delta":{"content":"hi","role":"assistant"},"index":0}],"id":"c1","model":"up-model"}`,
+	}, abortAfterFirst: true}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:streamGenerateContent", geminiBody))
+
+	raw := strings.TrimSpace(rec.Body.String())
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.True(t, strings.HasPrefix(raw, "["), "数组模式必须仍然以 `[` 开头：%q", raw)
+	require.True(t, strings.HasSuffix(raw, "]"), "中断路径也必须闭合 `]`：%q", raw)
+	require.NotContains(t, raw, "data: ", "数组模式不得混入 SSE 编码：%q", raw)
+	require.True(t, json.Valid([]byte(raw)), "整体必须是合法 JSON 数组：%q", raw)
+
+	var frames []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(raw), &frames))
+	require.Len(t, frames, 2, "内容帧 + 错误帧：%v", frames)
+}
+
+// TestGeminiFrameWriterErrFrame 编码器级：SSE 模式 data-only、数组模式 `,{…}]`、
+// 空数组（未写过帧）也要产出 `[{…}]`。
+func TestGeminiFrameWriterErrFrame(t *testing.T) {
+	payload := geminiErrorPayload("boom", http.StatusBadGateway)
+
+	var sse geminiFrameWriter
+	frame := sse.errFrame(payload)
+	require.True(t, strings.HasPrefix(string(frame), "data: "))
+	require.False(t, strings.Contains(string(frame), "event: "))
+	require.True(t, strings.HasSuffix(string(frame), "\n\n"))
+
+	// 数组模式未写过任何帧：一次调用就要产出完整的 `[{…}]`。
+	var empty geminiFrameWriter
+	empty.array = true
+	whole := empty.errFrame(payload)
+	require.Equal(t, "[", string(whole[:1]))
+	require.True(t, json.Valid(whole), string(whole))
+
+	// 数组模式已有帧：errFrame 返回**增量**字节（与 frame 同语义），调用方拼起来
+	// 必须仍然是一个合法数组——这正是 P6 #1 的判据。
+	var opened geminiFrameWriter
+	opened.array = true
+	first := opened.frame([]byte(`{"a":1}`))
+	combined := append(append([]byte{}, first...), opened.errFrame(payload)...)
+	require.True(t, json.Valid(combined), string(combined))
+	require.True(t, strings.HasSuffix(string(combined), "}]"), "数组必须由 errFrame 闭合：%s", combined)
 }

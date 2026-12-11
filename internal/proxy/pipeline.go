@@ -633,14 +633,19 @@ func (s *httpSink) writePrecheckRejected(w http.ResponseWriter, st attemptState)
 	writePrecheckError(w, st.format)
 }
 
-func (s *httpSink) writeExhausted(w http.ResponseWriter, _ attemptState, status int, msg string) {
+// writeExhausted **当前没有生产调用点**：failover 的收尾分支在调用点按 sink 分派
+// （HTTP 面直接走 writePassthrough / writeUpstreamTypeError /
+// writeGatewayTypeError，WS 面走 wsSink），本方法只剩接口实现身份 + 将来复用的
+// 兜底。实现按 `st.format` 分派（而不是硬编码 OpenAI 信封），避免它一旦被接回就
+// 漏掉 gemini 的 google 信封（P6 评审 #8d）。
+func (s *httpSink) writeExhausted(w http.ResponseWriter, st attemptState, status int, msg string) {
 	if msg == "" {
 		msg = "all upstream attempts failed"
 	}
 	if status == 0 {
 		status = http.StatusBadGateway
 	}
-	writeErr(w, &formatError{status: status, msg: msg})
+	writeGatewayTypeError(w, st.format, &formatError{status: status, msg: msg})
 }
 
 // wsSink WS 错误事件帧收尾（WS 无 HTTP 状态码，拒绝语义经事件帧承载；无状态
