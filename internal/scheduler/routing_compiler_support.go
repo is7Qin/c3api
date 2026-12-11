@@ -38,6 +38,15 @@ var formatSpecs = map[domain.RequestFormat]formatSpec{
 	domain.FormatAnthropic:         {callerKind: domain.CallerAnthropic, operation: domain.OpAnthropicMessages},
 	domain.FormatOpenAIImages:      {callerKind: domain.CallerImages, operation: domain.OpImagesGenerations, extraOperations: []domain.OperationTag{domain.OpImagesEdits}},
 	domain.FormatOpenAISearch:      {callerKind: domain.CallerSearch, operation: domain.OpSearch},
+	// gemini 作为**上游**目标（spec chat-to-gemini）：本表是「格式 ⇒ caller kind +
+	// 上游动作」的唯一派发表，编译车道按它的 operation 扇出 route class，选号时
+	// `RouteRefFor` 也按它填 OperationTag。缺这一条 ⇒ gemini 格式不编译任何路由，
+	// 转换目标选号恒 ErrFormatUnavailable（404）。
+	//
+	// callerKind 取 CallerConverted：gemini 没有原生直通 caller（§5.3 fail-closed），
+	// 该格式只能经协议转换到达；proxy 侧 convertedCaller 记录的 CallerCategory 也是
+	// "converted"，两处一致。
+	domain.FormatGemini: {callerKind: domain.CallerConverted, operation: domain.OpGeminiGenerate},
 }
 
 func callerKindForFormat(f domain.RequestFormat) domain.CallerKind {

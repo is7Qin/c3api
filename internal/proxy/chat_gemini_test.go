@@ -5,14 +5,19 @@
 package proxy
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 )
 
@@ -67,4 +72,191 @@ func TestGeminiClientFormatDoesNotStealOtherFormats(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	path, _, _ := up.last(t)
 	require.Equal(t, "/v1/chat/completions", path, "客户端 chat 直连不得被 gemini 路径影响")
+}
+
+// --- chat 客户端 → gemini 原生上游（spec chat-to-gemini §4.3 传输面）---
+
+// geminiNativeUpstream chat→gemini 方向的上游桩：**捕获出站请求**（path/query/
+// headers/body）并回 gemini 形态的响应（非流式单 JSON 体 / 流式逐帧 `data:`）。
+//
+// 与既有两个桩的分工：`capturedUpstream` 回 chat 体（tuk 客户端面用）、
+// `geminiUpstream` 回 chat 体（gemini 客户端面用）——本方向的**上游**说 gemini，
+// 故单起一个桩，避免把两种帧契约混进同一个 helper。
+type geminiNativeUpstream struct {
+	mu      sync.Mutex
+	calls   int
+	path    string
+	query   string
+	headers http.Header
+	body    []byte
+	// reply 非流式响应体（nil = 默认单候选 + usageMetadata）。
+	reply []byte
+	// frames 流式帧（gemini 完整 GenerateContentResponse 的 JSON 体）。
+	frames []string
+}
+
+func (g *geminiNativeUpstream) srv(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		g.mu.Lock()
+		g.calls++
+		g.path, g.query, g.headers, g.body = r.URL.Path, r.URL.RawQuery, r.Header.Clone(), raw
+		reply, frames := g.reply, g.frames
+		g.mu.Unlock()
+		if strings.Contains(r.URL.RawQuery, "alt=sse") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, f := range frames {
+				_, _ = w.Write([]byte("data: " + f + "\n\n"))
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if len(reply) > 0 {
+			_, _ = w.Write(reply)
+			return
+		}
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"hi"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"thoughtsTokenCount":2,"totalTokenCount":16},"modelVersion":"gemini-2.5-pro","responseId":"resp-1"}`))
+	}))
+}
+
+func (g *geminiNativeUpstream) captured(t *testing.T) (path, query string, h http.Header, body []byte) {
+	t.Helper()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	require.NotZero(t, g.calls, "上游未被调用")
+	return g.path, g.query, g.headers, append([]byte(nil), g.body...)
+}
+
+// TestChatToGeminiNonStreamTransport A4/A5/A9 非流式：路径 `:generateContent`
+// （无 `alt=sse`）、鉴权头 `x-goog-api-key`（无 `Authorization`、URL 无 `key=`）、
+// 出站体**不含 model/stream**、模型只在 URL、响应映射成 chat 完成体、落账为
+// 净额输入 + 含 thoughts 的输出。
+func TestChatToGeminiNonStreamTransport(t *testing.T) {
+	up := &geminiNativeUpstream{}
+	srv := up.srv(t)
+	defer srv.Close()
+	store := &captureLogStore{}
+	p := newConvertedTestProxyLogs(t, srv.URL, []domain.RequestFormat{domain.FormatGemini},
+		[]domain.ProtocolConvert{domain.ProtocolConvertChatToGemini}, store, 30*time.Second)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-4o","messages":[{"role":"system","content":"be nice"},{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	path, query, hdr, body := up.captured(t)
+	require.Equal(t, "/v1beta/models/gpt-4o:generateContent", path, "模型在 URL、动作为非流式（展开器唯一实现）")
+	require.Empty(t, query, "非流式不得带 alt=sse")
+	require.NotContains(t, query, "key=", "凭据只在头，URL 不带 key")
+	require.Equal(t, "sk-upstream", hdr.Get("X-Goog-Api-Key"), "鉴权头 x-goog-api-key（原值）")
+	require.Empty(t, hdr.Get("Authorization"), "不得同时发 Authorization")
+	require.False(t, gjson.GetBytes(body, "model").Exists(), "出网体不得含 model（在 URL）: %s", body)
+	require.False(t, gjson.GetBytes(body, "stream").Exists(), "出网体不得含 stream: %s", body)
+	require.Equal(t, "hi", gjson.GetBytes(body, "contents.0.parts.0.text").String())
+	require.Equal(t, "be nice", gjson.GetBytes(body, "systemInstruction.parts.0.text").String())
+
+	// 响应：gemini → chat（content + 停因 + usage gross）。
+	require.Equal(t, "hi", gjson.GetBytes(rec.Body.Bytes(), "choices.0.message.content").String())
+	require.Equal(t, "assistant", gjson.GetBytes(rec.Body.Bytes(), "choices.0.message.role").String())
+	require.Equal(t, "stop", gjson.GetBytes(rec.Body.Bytes(), "choices.0.finish_reason").String())
+	require.Equal(t, "gemini-2.5-pro", gjson.GetBytes(rec.Body.Bytes(), "model").String(),
+		"model = 上游 modelVersion（与既有方向同口径：只有隐式映射才改写客户端模型）")
+	require.Equal(t, int64(10), gjson.GetBytes(rec.Body.Bytes(), "usage.prompt_tokens").Int())
+	require.Equal(t, int64(6), gjson.GetBytes(rec.Body.Bytes(), "usage.completion_tokens").Int(), "4 candidates + 2 thoughts")
+
+	// A9 落账：净额输入（gross 10、无缓存 ⇒ 10）、输出含 thoughts、model 非空。
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1)
+	lg := store.logs[0]
+	require.Equal(t, int64(10), lg.InputTokens)
+	require.Equal(t, int64(6), lg.OutputTokens)
+	require.Equal(t, int64(16), lg.TotalTokens, "total = gross 输入 + 输出")
+	require.Equal(t, "gpt-4o", lg.Model, "usage_logs.model 非空")
+}
+
+// TestChatToGeminiStreamTransport A4/A5 流式：路径追加 `alt=sse`（用 `?` 拼接）、
+// 出站体同样剥离 model/stream、客户端拿到 chat 分片 + 终态三帧序列（finish →
+// usage-only → `[DONE]`），usage 的 completion 含 thoughtsTokenCount。
+func TestChatToGeminiStreamTransport(t *testing.T) {
+	up := &geminiNativeUpstream{frames: []string{
+		`{"candidates":[{"content":{"parts":[{"text":"he"}],"role":"model"},"index":0}],"modelVersion":"gemini-2.5-pro"}`,
+		`{"candidates":[{"content":{"parts":[{"text":"llo"}],"role":"model"},"index":0}],"modelVersion":"gemini-2.5-pro"}`,
+		`{"candidates":[{"content":{"parts":[{"text":"llo"}],"role":"model"},"finishReason":"MAX_TOKENS","index":0}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"thoughtsTokenCount":2}}`,
+	}}
+	srv := up.srv(t)
+	defer srv.Close()
+	store := &captureLogStore{}
+	p := newConvertedTestProxyLogs(t, srv.URL, []domain.RequestFormat{domain.FormatGemini},
+		[]domain.ProtocolConvert{domain.ProtocolConvertChatToGemini}, store, 30*time.Second)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	path, query, hdr, body := up.captured(t)
+	require.Equal(t, "/v1beta/models/gpt-4o:streamGenerateContent", path)
+	require.Equal(t, "alt=sse", query, "流式只用 alt=sse（无其它参数 ⇒ `?` 而非 `&`）")
+	require.Equal(t, "sk-upstream", hdr.Get("X-Goog-Api-Key"))
+	require.Empty(t, hdr.Get("Authorization"))
+	require.False(t, gjson.GetBytes(body, "model").Exists(), "出网体不得含 model: %s", body)
+	require.False(t, gjson.GetBytes(body, "stream").Exists(), "出网体不得含 stream: %s", body)
+
+	out := rec.Body.String()
+	require.Contains(t, out, `"content":"he"`)
+	require.Contains(t, out, `"content":"llo"`)
+	require.Contains(t, out, `"finish_reason":"length"`, "MAX_TOKENS → length")
+	require.Contains(t, out, `"completion_tokens":6`, "4 + 2 thoughts")
+	require.Contains(t, out, `"choices":[]`, "终态 usage-only 帧")
+	require.True(t, strings.HasSuffix(out, "data: [DONE]\n\n"), "终态第三帧: %q", out)
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1)
+	require.Equal(t, int64(10), store.logs[0].InputTokens)
+	require.Equal(t, int64(6), store.logs[0].OutputTokens, "落账输出含 thoughts")
+}
+
+// TestChatToGeminiCustomPathAndQuery A2/A4 的接线面：custom 模板的 gemini 覆盖值
+// 里自带 query（`?x=1`）时，流式的 `alt=sse` 必须用 `&` 拼接（否则
+// `…?x=1?alt=sse` 会被 parseFullURL 当成一个参数）。
+func TestChatToGeminiCustomPathAndQuery(t *testing.T) {
+	up := &geminiNativeUpstream{frames: []string{
+		`{"candidates":[{"content":{"parts":[{"text":"ok"}],"role":"model"},"finishReason":"STOP","index":0}]}`,
+	}}
+	srv := up.srv(t)
+	defer srv.Close()
+
+	tpl := &domain.Template{
+		ID: 1, Name: "t", BaseURL: srv.URL,
+		CredentialType:   credential.TypeCustom,
+		SupportedFormats: []domain.RequestFormat{domain.FormatGemini},
+		Upstream: &domain.TemplateUpstream{Paths: map[string]string{
+			string(domain.UpstreamPathGemini): "proxy/google/models/{model}:{action}?x=1",
+		}},
+	}
+	accs := map[int64][]*domain.Account{10: {{
+		ID: 1, TemplateID: 1, Template: tpl, UpstreamKey: "sk-upstream",
+		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4,
+	}}}
+	p := newConvertedTestProxyAccs(t, accs, []domain.ProtocolConvert{domain.ProtocolConvertChatToGemini})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	path, query, _, _ := up.captured(t)
+	require.Equal(t, "/proxy/google/models/gpt-4o:streamGenerateContent", path)
+	require.Equal(t, "x=1&alt=sse", query, "自带 query 时用 & 追加 alt=sse")
 }

@@ -505,8 +505,8 @@ func TestProbeSchemaContract(t *testing.T) {
 	require.Equal(t, 6291456, reqProps["image_url"].(map[string]any)["maxLength"])
 	require.Equal(t, []any{"generations", "edits"}, reqProps["image_mode"].(map[string]any)["enum"])
 	formatEnum := reqProps["format"].(map[string]any)["enum"].([]any)
-	require.Subset(t, formatEnum, []any{"openai-images", "openai-search"})
-	require.Len(t, formatEnum, 6)
+	require.Subset(t, formatEnum, []any{"openai-images", "openai-search", "gemini"})
+	require.Len(t, formatEnum, 7, "探测面格式全集 = 六格式 + gemini（spec chat-to-gemini）")
 
 	resultSchema := schemas["AccountTestResult"].(map[string]any)
 	require.ElementsMatch(t,

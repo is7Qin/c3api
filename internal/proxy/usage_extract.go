@@ -633,6 +633,40 @@ func chatUsageFromResponse(data []byte) (it, ot, cr, cc int64) {
 	return deductCacheTokens(it, cr, cc), ot, cr, cc
 }
 
+// gemini 用量键（spec chat-to-gemini §4.3/§4.6）
+var (
+	geminiUsageKeyBytes      = []byte("usageMetadata")
+	geminiPromptKeyBytes     = []byte("promptTokenCount")
+	geminiCandidatesKeyBytes = []byte("candidatesTokenCount")
+	geminiThoughtsKeyBytes   = []byte("thoughtsTokenCount")
+	geminiCachedContentKey   = []byte("cachedContentTokenCount")
+)
+
+// geminiUsage 是 gemini 上游用量的**唯一**提取实现（非流式与流式同一个函数：
+// 两者读的是同一个 `usageMetadata` 对象，差别只在调用点是否覆盖）。
+//
+// 口径（三条反向共用）：
+//   - `promptTokenCount` 是 **gross**（官方注释即"含缓存"）⇒ 出口照既有四读点用
+//     `deductCacheTokens` 折成净额，缓存分量另行返回；
+//   - 输出 = `candidatesTokenCount + thoughtsTokenCount`（思考 token 是输出的
+//     一部分，上游单列但计费口径包含它）；
+//   - `cachedContentTokenCount` 是缓存命中（读取处 clampCacheCount 归一）；
+//   - 上游 `totalTokenCount` **不提取**（total 唯一计算点在 buildLog）。
+//
+// 用字节扫描而不是 gjson：本文件的不变量是「Anthropic 路径零 gjson」且只有两个
+// chat/responses 读点保留 gjson 路径（legacy_helpers_gate_test 钉住），流式这里
+// 又是每帧热路径——`usageInterval` + `scanFieldInt64` 与 chat 流式同源、零分配。
+func geminiUsage(data []byte) (it, ot, cr int64, ok bool) {
+	raw, ok := usageInterval(data, geminiUsageKeyBytes)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	it = scanFieldInt64(raw, geminiPromptKeyBytes)
+	ot = scanFieldInt64(raw, geminiCandidatesKeyBytes) + scanFieldInt64(raw, geminiThoughtsKeyBytes)
+	cr = clampCacheCount(scanFieldInt64(raw, geminiCachedContentKey))
+	return deductCacheTokens(it, cr, 0), ot, cr, true
+}
+
 // responsesUsageFromResponse 非流式 Responses 响应用量：读上游原始 JSON 字节
 // （input_tokens_details.cached_tokens / cache_write_tokens）。出口施加
 // deductCacheTokens 归一（spec 2026-08-25 + P0-2）。

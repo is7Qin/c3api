@@ -8,9 +8,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
@@ -91,6 +93,13 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		case domain.FormatOpenAIChat:
 			streamBody = p.bodyPatch(sel, patchKeyChat, streamBody)
 			resp, err = p.clients.ChatCompletionRaw(ctx, sel.TemplateID, sel.BaseURL, targetPath(sel, pathKeyChat, defaultPathChat), cred, streamBody, r.Header, sel.Egress.HTTP(), headerDecorator(sel, patchKeyChat, cred))
+		case domain.FormatGemini:
+			// gemini 原生上游（spec chat-to-gemini §4.3）：路径由单一展开器生成
+			// （`v1beta/models/{model}:streamGenerateContent`，流式追加 `alt=sse`），
+			// 凭据只走 `x-goog-api-key`（**不用** `?key=`）；转换体里的 model/stream
+			// 在 bodyPatch 之后、出网之前剥离（模型在 URL、流式在 URL 动作）。
+			streamBody = stripGeminiEnvelope(p.bodyPatch(sel, patchKeyGemini, streamBody))
+			resp, err = p.clients.RawPost(ctx, sel.TemplateID, sel.BaseURL, geminiUpstreamPath(sel.CredentialType, sel.Upstream, sel.Model, true), "x-goog-api-key", cred, streamBody, r.Header, sel.Egress.HTTP(), headerDecorator(sel, patchKeyGemini, cred))
 		}
 		if err != nil {
 			return statusOf(err), upstreamBody(err), false, err
@@ -243,6 +252,12 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					if t, ok := chatStreamUsage(ev.Data); ok {
 						it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 					}
+				case domain.FormatGemini:
+					// gemini 的 usageMetadata 是**累计值**：后到的一律覆盖（不累加），
+					// 缺失的帧保持已取到的值（spec §4.6「字段存在才覆盖」同源）。
+					if gi, go_, gcr, ok := geminiUsage(ev.Data); ok {
+						it, ot, cr = gi, go_, gcr
+					}
 				}
 				// 续接入队（W4）：Codex 凭据在上方已分流到 callConvertedCodexResponses，
 				// 此处只有 API key 账号；Codex 不绑定续接。
@@ -383,6 +398,11 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	case domain.FormatOpenAIChat:
 		path, authHeader, auth = targetPath(sel, pathKeyChat, defaultPathChat), "Authorization", "Bearer "+cred
 		patchKey = patchKeyChat
+	case domain.FormatGemini:
+		// gemini 原生上游（非流式 `:generateContent`）：路径走同一展开器（stream=false），
+		// 鉴权头 `x-goog-api-key`（原值，无 Bearer 前缀）。
+		path, authHeader, auth = geminiUpstreamPath(sel.CredentialType, sel.Upstream, sel.Model, false), "x-goog-api-key", cred
+		patchKey = patchKeyGemini
 	default:
 		// 未接线的目标协议：显式拒绕（不得带空 path 去拼 URL）。
 		writeMessageOnlyError(w, client, http.StatusInternalServerError, "protocol conversion target is not wired")
@@ -390,6 +410,11 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		return http.StatusInternalServerError, nil, true, nil
 	}
 	upBody = p.bodyPatch(sel, patchKey, upBody)
+	if target == domain.FormatGemini {
+		// gemini 的模型在 URL、流式开关在 URL 动作：出网体不得带 model/stream
+		// （spec §4.3 A4）。剥离必须在 bodyPatch **之后**（配置面看到的是完整体）。
+		upBody = stripGeminiEnvelope(upBody)
+	}
 	data, code, errBody, upstreamErr := p.rawJSON(ctx, sel, path, authHeader, auth, upBody, r.Header, headerDecorator(sel, patchKey, cred))
 	if upstreamErr != nil {
 		return statusOf(upstreamErr), nil, false, upstreamErr
@@ -408,6 +433,8 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		it, ot, cr, cc, cc1h = au.it, au.ot, au.cr, au.cc, au.cc1h
 	case domain.FormatOpenAIChat:
 		it, ot, cr, cc = chatUsageFromResponse(data)
+	case domain.FormatGemini:
+		it, ot, cr, _ = geminiUsage(data)
 	default:
 		it, ot, cr, cc = responsesUsageFromResponse(data)
 	}
@@ -528,4 +555,41 @@ func clientAndTargetOf(dir domain.ProtocolConvert) (domain.RequestFormat, domain
 
 func convertedOutcome(reqID string, sel *api.Selection, reqModel string, op OperationTag, timing AttemptTiming, usage AttemptUsage, result AttemptResult, status AttemptStatus, commit CommitState, businessSent, terminal, malformed bool) AttemptOutcome {
 	return syntheticOutcome(CallerConverted, reqID, sel, reqModel, op, timing, usage, result, status, commit, businessSent, terminal, malformed)
+}
+
+// geminiUpstreamPath gemini 上游路径：单一展开器 + 流式 `alt=sse` 拼接（唯一实现）。
+//
+// 拼接判据是 `strings.Contains(path, "?")` 选 `&`/`?`：`parseFullURL` 在第一个 `?`
+// 切分，直接拼 `?alt=sse` 会得到 `…?x=1?alt=sse`（写面已拒绝覆盖值里自带 `alt=`）。
+//
+// 形参用展开器的原语（凭据类型 / 出站修饰 / 模型 / 流式）而不是 *api.Selection：
+// 数据面契约位点（api.Selection 选择器数）由 spec §6.2 冻结为 94，新增泛型签名
+// 会把锚点顶成 95——判据是"谁消费契约"必须可见，纯投影 helper 不该长一个位点。
+func geminiUpstreamPath(ct credential.Type, up *domain.TemplateUpstream, model string, stream bool) string {
+	path := domain.ExpandUpstreamPath(ct, up, model, stream)
+	if !stream {
+		return path
+	}
+	if strings.Contains(path, "?") {
+		return path + "&alt=sse"
+	}
+	return path + "?alt=sse"
+}
+
+// stripGeminiEnvelope 出网前剥离 model/stream（gemini 的模型与流式开关都在 URL）。
+//
+// 转换体必须先带这两个字段：`reqModel`（日志/计费模型）与 `validateNonStreamBody`
+// 都在**转换后**的体上读它们（spec §4.3 根因）；剥离点因此固定在两个 gemini 传输
+// case 内部、`bodyPatch` 之后、出站调用之前。
+func stripGeminiEnvelope(body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	if out, err := sjson.DeleteBytes(body, "model"); err == nil {
+		body = out
+	}
+	if out, err := sjson.DeleteBytes(body, "stream"); err == nil {
+		body = out
+	}
+	return body
 }

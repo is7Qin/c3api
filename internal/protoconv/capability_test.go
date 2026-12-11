@@ -45,7 +45,8 @@ func TestCapabilityExistingDirectionsGA(t *testing.T) {
 
 // TestCapabilityNewDirections 里程碑阶段接入的方向三项全真（mess→chat /
 // resp→chat 于 M2/M3，gemini→chat 于 spec gemini-client-chat T1，gemini→resp 于
-// spec gemini-to-resp T2a，gemini→mess 于 spec gemini-to-mess T2b）。这张表是
+// spec gemini-to-resp T2a，gemini→mess 于 spec gemini-to-mess T2b，chat→gemini 于
+// spec chat-to-gemini——gemini 首次作为**上游**）。这张表是
 // "接线进度"的显式账本：任何一项回到 false 都必须同步改这里（并说明为什么退回
 // 去），**不是恒真断言**——把新方向加进来才让它对新方向有鉴别力。
 func TestCapabilityNewDirections(t *testing.T) {
@@ -55,6 +56,7 @@ func TestCapabilityNewDirections(t *testing.T) {
 		domain.ProtocolConvertGeminiToChat,
 		domain.ProtocolConvertGeminiToResp,
 		domain.ProtocolConvertGeminiToMess,
+		domain.ProtocolConvertChatToGemini,
 	} {
 		c := Capability(pc)
 		require.Equal(t, DirectionCaps{Request: true, Response: true, Stream: true}, c,
@@ -106,7 +108,7 @@ type capBody struct {
 	reqSrc, respSrc string
 }
 
-// capabilityRequestBodies 6 个方向 × 两面的最小合法体。
+// capabilityRequestBodies 全方向 × 两面的最小合法体。
 //
 // 夹具纪律（§8 c3 原文："取该方向的最小合法体，复用 (a) 的 golden 输入体"）：
 // **不许现编**。两个新方向直接用 contract_client_to_chat_test.go 的 contractFixtures()
@@ -255,6 +257,19 @@ func capabilityRequestBodies(t *testing.T) map[domain.ProtocolConvert]capBody {
 			resp: `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5",
 				"content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn",
 				"usage":{"input_tokens":10,"output_tokens":4}}`,
+		},
+		// --- chat 客户端 → gemini 原生上游（spec chat-to-gemini）：请求面复用既有
+		// chat 输入体（与 ChatToResp 同一份 `golden:chat_to_resp_typical`，两方向
+		// 客户端协议相同 ⇒ 同一份夹具）；响应面的输入是**模板协议**（gemini）的
+		// 典型非流式体，只能现写——gemini 契约夹具是**客户端**协议侧的，方向相反
+		// 不能当上游响应用。 ---
+		domain.ProtocolConvertChatToGemini: {
+			reqSrc:  "golden:chat_to_resp_typical",
+			req:     `{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"max_tokens":10}`,
+			respSrc: "literal:gemini_typical_candidate",
+			resp: `{"candidates":[{"content":{"parts":[{"text":"hello"}],"role":"model"},"finishReason":"STOP","index":0}],
+				"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"totalTokenCount":14},
+				"modelVersion":"gemini-2.5-pro","responseId":"r1"}`,
 		},
 	}
 }
