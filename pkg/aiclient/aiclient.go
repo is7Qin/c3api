@@ -75,9 +75,15 @@ type urlKey struct {
 // 流式原始请求的预解析完整 URL 懒缓存（GC 削减 rawPost 每请求免
 // url.Parse+JoinPath）。键含 baseURL：绕过管理 API 的直接 DB
 // 改 base_url 后，周期同步刷新 Selection.BaseURL 即命中新键收敛到新上游——
-// 旧键残留由 InvalidateAll（管理 API 变更）整体清空，直接 DB 变更的旧键
-// 至多每格式一条、体积可忽略。管理 API 变更链路（invalidate 成对失效）
-// 不受影响。
+// 旧键残留由 InvalidateAll（管理 API 变更）整体清空。管理 API 变更链路
+// （invalidate 成对失效）不受影响。
+//
+// **条目数有上限**（spec chat-to-gemini §5.6）：键里含 path，而 gemini 的 path
+// 按**模型名**分桶（`v1beta/models/{model}:generateContent`），模型名是客户端
+// 可控的（wildcard 模板）⇒ 「每格式至多一条」不再成立。上限在 `fullURLOf` 的
+// CAS-COW 循环内按模板执行：该模板条目数达 `urlCacheMaxPerTemplate` 时重建
+// （丢掉该模板的全部键）再插入，于是每条路径至多付一次全表筛选。并发未命中
+// 允许 ≤在途数的短期溢出（不引独立计数器、不加锁）。
 
 func NewFactory(hc *http.Client, cfg Config) *Factory {
 	f := &Factory{hc: hc, cfg: cfg}
@@ -168,11 +174,50 @@ func (f *Factory) fullURLOf(templateID int64, baseURL, path string) (*url.URL, e
 		if err != nil {
 			return nil, err
 		}
-		if f.cc.CompareAndSwap(cur, &clientCache{gen: cur.gen, urls: cloneAdd(cur.urls, k, u)}) {
+		if f.cc.CompareAndSwap(cur, &clientCache{gen: cur.gen, urls: cacheInsert(cur.urls, k, u)}) {
 			return u, nil
 		}
 		// 并发插入/失效：重试，命中检查会吃掉他人已缓存的同键
 	}
+}
+
+// urlCacheMaxPerTemplate 单个模板在 URL 缓存里的条目上限（spec chat-to-gemini
+// §5.6）。gemini 的路径按模型分桶 ⇒ 条目数由客户端模型名决定，必须有界。
+const urlCacheMaxPerTemplate = 256
+
+// cacheInsert 复制 map 快照并写入一个条目；该模板的条目数已达上限时**先丢掉该
+// 模板的全部键**再写入（重建，不是 LRU：只按模板维度收敛，语义可预测、无状态）。
+//
+// 为什么在 COW 里做而不是维护计数器：读路径必须零锁（热路径不变量），而计数器
+// 需要原子读写两处——重建的触发条件是「插入后立即数一遍该模板的键」，O(n) 只在
+// 未命中时付一次；n 有界（模板数 × 每模板上限），代价可忽略。
+func cacheInsert(m map[urlKey]*url.URL, k urlKey, v *url.URL) map[urlKey]*url.URL {
+	if countTemplateEntries(m, k.templateID) >= urlCacheMaxPerTemplate {
+		out := make(map[urlKey]*url.URL, len(m))
+		for kk, vv := range m {
+			if kk.templateID == k.templateID {
+				continue
+			}
+			out[kk] = vv
+		}
+		out[k] = v
+		return out
+	}
+	return cloneAdd(m, k, v)
+}
+
+// countTemplateEntries 该模板在缓存里的当前条目数（未命中时才走，读路径不碰）。
+func countTemplateEntries(m map[urlKey]*url.URL, templateID int64) int {
+	if len(m) <= 0 {
+		return 0
+	}
+	n := 0
+	for k := range m {
+		if k.templateID == templateID {
+			n++
+		}
+	}
+	return n
 }
 
 // cloneAdd 复制 map 快照并写入一个额外条目（URL 缓存 COW 回写；规模 = 模板×

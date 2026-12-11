@@ -91,7 +91,7 @@ var expectedOutboundMethods = []string{
 // authHeader 参数面（`x-goog-api-key`），**不新增出站方法**（spec chat-to-gemini
 // §4.3/§6.2：调用点数变、方法集合不变）。
 const (
-	wantProxyOutboundCalls = 11
+	wantProxyOutboundCalls = 12
 	wantProxyRawJSONCalls  = 4
 	wantProbeOutboundCalls = 6
 )

@@ -638,9 +638,15 @@ const (
 	// （anthropic）协议（spec gemini-to-mess T2b：gemini 客户端的第三个目标，
 	// 也是全仓第 9 个方向）。
 	ProtocolConvertGeminiToMess ProtocolConvert = "gemini_to_mess"
+	// ProtocolConvertChatToGemini 客户端 chat → 模板 Gemini 原生协议
+	// （spec chat-to-gemini：gemini 首次作为**上游**出现，也是全仓第 10 个方向）。
+	// 反方向不在本切片（T3-1/T3-2 的 resp_to_gemini / mess_to_gemini 共用本
+	// 切片的 gemini 发射基座 `gemini_req.go` + 响应源适配器 `gemini_source.go`）。
+	ProtocolConvertChatToGemini ProtocolConvert = "chat_to_gemini"
 )
 
-// AllProtocolConverts 全部非 off 方向（声明顺序：4 个既有 + 2 个新增 + gemini 3）。
+// AllProtocolConverts 全部非 off 方向（声明顺序：4 个既有 + 2 个新增 + gemini 3
+// + chat→gemini 的反向首例）。
 // 供门禁做穷举断言（Valid/Client/Target/convCallers/Capability 都要覆盖全集），
 // 避开"新增方向忘了在某张表里加一行"这类编译器看不见的漏洞。返回新切片，
 // 调用方可随意修改。
@@ -655,6 +661,7 @@ func AllProtocolConverts() []ProtocolConvert {
 		ProtocolConvertGeminiToChat,
 		ProtocolConvertGeminiToResp,
 		ProtocolConvertGeminiToMess,
+		ProtocolConvertChatToGemini,
 	}
 }
 
@@ -664,7 +671,7 @@ func (p ProtocolConvert) Valid() bool {
 		ProtocolConvertRespToMess, ProtocolConvertChatToMess,
 		ProtocolConvertMessToChat, ProtocolConvertRespToChat,
 		ProtocolConvertGeminiToChat, ProtocolConvertGeminiToResp,
-		ProtocolConvertGeminiToMess:
+		ProtocolConvertGeminiToMess, ProtocolConvertChatToGemini:
 		return true
 	}
 	return false
@@ -673,7 +680,7 @@ func (p ProtocolConvert) Valid() bool {
 // Client 方向的客户端协议格式（未知/off 方向 → 零值 ""，仅防御）。
 func (p ProtocolConvert) Client() RequestFormat {
 	switch p {
-	case ProtocolConvertChatToResp, ProtocolConvertChatToMess:
+	case ProtocolConvertChatToResp, ProtocolConvertChatToMess, ProtocolConvertChatToGemini:
 		return FormatOpenAIChat
 	case ProtocolConvertMessToResp, ProtocolConvertMessToChat:
 		return FormatAnthropic
@@ -694,6 +701,8 @@ func (p ProtocolConvert) Target() RequestFormat {
 		return FormatAnthropic
 	case ProtocolConvertMessToChat, ProtocolConvertRespToChat, ProtocolConvertGeminiToChat:
 		return FormatOpenAIChat
+	case ProtocolConvertChatToGemini:
+		return FormatGemini
 	}
 	return ""
 }

@@ -210,6 +210,10 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		// FormatOpenAIResponses，convertedCaller 的默认（resp）分支覆盖它；
 		// isChatSource 必须仍为 false（resp 用法解析在 caller_converted 的
 		// responses 分支）。
+		// 客户端 chat → 上游 gemini 原生（spec chat-to-gemini，全仓第 10 个方向；
+		// gemini 首次作为**上游**）。目标 FormatGemini，故 isChatSource 必须仍为
+		// false（上游帧是 gemini 的完整 GenerateContentResponse，不是 chat chunk）。
+		domain.ProtocolConvertChatToGemini: &convertedCaller{p: p, dir: domain.ProtocolConvertChatToGemini},
 		domain.ProtocolConvertGeminiToResp: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToResp},
 		// 客户端 Gemini 原生 → 上游 Messages（spec gemini-to-mess T2b）：目标
 		// FormatAnthropic，convertedCaller 的 anthropic 分支（AnthMessageRaw /

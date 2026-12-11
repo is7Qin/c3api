@@ -31,11 +31,16 @@ const (
 	OpImagesGenerations OperationTag = "images_generations"
 	OpImagesEdits       OperationTag = "images_edits"
 	OpSearch            OperationTag = "search"
+	// OpGeminiGenerate 上游 Gemini 原生 `generateContent`（spec chat-to-gemini）。
+	// gemini 不是客户端协议（原生直通未实现），该 op 只出现在**转换目标**侧：
+	// 三个反向方向（chat/resp/mess → gemini）共用同一个值——op 描述的是上游动作，
+	// 不是客户端动作，所以不能借用 OpChatCompletions（T3-1/T3-2 的客户端不是 chat）。
+	OpGeminiGenerate OperationTag = "gemini_generate"
 )
 
 func (o OperationTag) Valid() bool {
 	switch o {
-	case OpChatCompletions, OpResponses, OpResponsesWS, OpAnthropicMessages, OpImagesGenerations, OpImagesEdits, OpSearch:
+	case OpChatCompletions, OpResponses, OpResponsesWS, OpAnthropicMessages, OpImagesGenerations, OpImagesEdits, OpSearch, OpGeminiGenerate:
 		return true
 	}
 	return false
