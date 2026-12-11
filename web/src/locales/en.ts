@@ -1108,7 +1108,9 @@ export default {
       "gemini_to_chat": "Gemini → Chat",
       "gemini_to_resp": "Gemini → Responses",
       "gemini_to_mess": "Gemini → Messages",
-      "chat_to_gemini": "Chat → Gemini"
+      "chat_to_gemini": "Chat → Gemini",
+      "resp_to_gemini": "Responses → Gemini",
+      "mess_to_gemini": "Messages → Gemini"
     },
     "protocolConvertShort": {
       "off": "off",
@@ -1121,7 +1123,9 @@ export default {
       "gemini_to_chat": "gemini→chat",
       "gemini_to_resp": "gemini→resp",
       "gemini_to_mess": "gemini→mess",
-      "chat_to_gemini": "chat→gemini"
+      "chat_to_gemini": "chat→gemini",
+      "resp_to_gemini": "resp→gemini",
+      "mess_to_gemini": "mess→gemini"
     },
     "protocolConvertHint": "Multiple directions can be selected at once; none selected = off (no conversion)",
     "serviceTierForceLabel": "Forced service tier",

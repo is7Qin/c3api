@@ -27,6 +27,10 @@ pnpm gen:api        # openapi/openapi.yaml 变更后必跑，重生成 src/lib/a
 
 - **base-ui 只在 `components/ui/` 层**：`@base-ui/react/*` 只允许在 `components/ui/**` 里 import（现存 importer 全部在该层），页面与业务组件只能消费 `components/ui/*` 的封装（如 `combobox.tsx` 的 `Combobox*`、`select.tsx` 的 `Select*`）。需要新交互形态时先用既有封装的**受控 API**（`value`/`onValueChange`、`open`/`onOpenChange`）组合；给公共组件增导出（如 `multiple`/chips 家族）等于变更组件层，须先过 spec 评审，不在页面里就地补一个
 - **schema.d.ts 是生成物**：改 API 后不跑 gen:api = 类型静默漂移；导入带显式扩展名 `from './schema.d.ts'`
+- **协议转换方向列表是「前后端同源」的源码 tripwire**（`pages/groups-protocol-converts.test.ts`）：`pages/groups.tsx`
+  的 `PROTOCOL_CONVERTS` 必须与 `schema.d.ts` 的 `GroupProtocolConvert` union **同序同集合**（数量/顺序/无重复/
+  `off` 不出现），且 `locales/{en,zh}.ts` 的 `protocolConvert` + `protocolConvertShort` 两表都为每个方向给了文案。
+  后端加方向 = 这三处 + openapi 同批改（`pnpm gen:api` 重生成 schema）；漏一处这条 `node --test` 就红，不靠人工比对。
 - **响应字段保持 Go PascalCase**（ID/Name），查询参数 snake_case（template_id/next_cursor）——client.ts 有意不做 camelCase 转换，别"修"
 - **单登录态**：platform_admin JWT 同时通吃两台控制台；`lib/auth.ts` 单一 userAuth store 支撑 api(/api/admin) 与 userApi(/api/user) 两个 ApiClient 实例
 - **AppShell 不重挂载**：/app ↔ /user 切换只换 Outlet，sidebar/topbar 常驻（App.tsx:45 注释）
