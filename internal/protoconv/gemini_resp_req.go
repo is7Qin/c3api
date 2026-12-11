@@ -332,7 +332,9 @@ func geminiRespToolChoice(cfg geminiToolConfig, dir domain.ProtocolConvert) stri
 		if names.IsArray() && len(names.Array()) == 1 {
 			return `{"type":"function","name":` + names.Array()[0].Raw + `}`
 		}
-		if names.Exists() && names.Type != gjson.Null {
+		// 只有**多名单**才算「名单丢失」（spec §4.3）：空数组/非数组形态没有可
+		// 表达的信息，退化成语义等价的 `"required"` 不计数（P7 评审 #2）。
+		if names.IsArray() && len(names.Array()) > 1 {
 			noteReqDrop(dir, string(geminiUnsupAllowedFunctionNames))
 		}
 		return `"required"`
