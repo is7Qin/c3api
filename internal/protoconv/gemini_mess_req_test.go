@@ -301,8 +301,11 @@ func TestGeminiToMessRequestTools(t *testing.T) {
 		require.Equal(t, "string", gjson.GetBytes(out, "tools.0.input_schema.properties.a.type").String(),
 			"工具参数走同一清洗器（键有界）")
 		require.False(t, gjson.GetBytes(out, "tools.0.type").Exists(), "不发 type:custom")
-		require.False(t, gjson.GetBytes(out, "tools.1.input_schema").Exists(),
-			"缺 parameters ⇒ 不发明 input_schema（与既有 mess 方向同口径）")
+		// 零参工具（`{"name":"g"}`，没有 `parameters`）也必须发 `input_schema`：
+		// 它是官方必填字段，缺键上游 400。空 schema 与同仓 chat→mess / resp→mess
+		// 的产物逐字一致（`emptyObjectSchema` = `{"type":"object"}`）。
+		require.JSONEq(t, `{"type":"object"}`, gjson.GetBytes(out, "tools.1.input_schema").Raw,
+			"零参工具 ⇒ input_schema:{\"type\":\"object\"}（不是缺键）")
 		if tc.want == "" {
 			require.False(t, gjson.GetBytes(out, "tool_choice").Exists(), "mode %s", tc.mode)
 		} else {
@@ -433,6 +436,31 @@ func TestGeminiToMessRequestSchemaDropKeysBounded(t *testing.T) {
 	require.Equal(t, 1000, len(gjson.GetBytes(out, "output_config.format.schema.properties").Map()))
 }
 
+// TestGeminiToMessRequestEmptyMessagesRejected 整轮被丢光 ⇒ 本地 400。
+//
+// `contents` 非空但唯一 part 是不可承载的 `fileData`（gemini 无该载体）：messages
+// 会是空数组，而 Anthropic 的 `messages` 是 `minItems: 1` ⇒ 上游 400 且错误信息
+// 不含"哪个字段被丢"。本地判死走同一个 `errGeminiRequest`（400 INVALID_ARGUMENT），
+// 与"非法请求体"共用信封——这比"发空数组换回一个上游 400"更可诊断。
+func TestGeminiToMessRequestEmptyMessagesRejected(t *testing.T) {
+	for _, in := range []string{
+		`{"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"image/png","fileUri":"files/x"}}]}]}`,
+		`{"contents":[{"role":"user","parts":[{"executableCode":{"language":"PYTHON","code":"1"}}]}]}`,
+		`{"contents":[{"role":"model","parts":[{"codeExecutionResult":{"outcome":"OUTCOME_OK"}}]}]}`,
+	} {
+		ResetDropCounts()
+		out, err := ConvertRequest([]byte(in), geminiMessDir)
+		require.ErrorIs(t, err, errGeminiRequest, "输入：%s", in)
+		require.Nil(t, out, "不得产出 `messages: []` 的请求体")
+		require.NotEmpty(t, messReqDropFields(t), "整轮被丢必须留计数（可观测）")
+	}
+	// 只要还有一轮可承载，就照常产请求体（判死条件只是"空"）。
+	out := convGeminiMessRequest(t, `{"contents":[
+		{"role":"user","parts":[{"fileData":{"mimeType":"image/png","fileUri":"files/x"}}]},
+		{"role":"model","parts":[{"text":"ok"}]}]}`)
+	require.Equal(t, "assistant", gjson.GetBytes(out, "messages.0.role").String())
+}
+
 // TestGeminiToMessRequestInvalid 客户端形态非法 ⇒ errGeminiRequest（proxy 侧
 // 400 INVALID_ARGUMENT），且**不**返回产物。
 func TestGeminiToMessRequestInvalid(t *testing.T) {
@@ -449,4 +477,39 @@ func TestGeminiToMessRequestInvalid(t *testing.T) {
 		require.ErrorIs(t, err, errGeminiRequest, "输入：%s", in)
 		require.Nil(t, out)
 	}
+}
+
+// TestGeminiToMessZeroArgToolParity A5 的跨方向一致性：**零参工具**在三个以 mess
+// 为目标的请求面上必须产出同一份 `input_schema`（`{"type":"object"}`）。
+//
+// 为什么值得单独钉：`input_schema` 是官方必填字段，缺键会被 Anthropic 400；
+// 本方向初版按"缺 parameters 就整键不发"实现（理由是"与既有 mess 方向同口径"），
+// 而既有两方向其实都发 `emptyObjectSchema`（`toolschema.go:820`，注释「无参工具
+// 最常见」）——这条用例是那次 P6 评审的回归靶，三个方向一起比才挡得住"各自演化"。
+func TestGeminiToMessZeroArgToolParity(t *testing.T) {
+	got := map[domain.ProtocolConvert]string{
+		domain.ProtocolConvertChatToMess: ConvertRequestOrFatal(t,
+			`{"model":"m","messages":[{"role":"user","content":"hi"}],
+			"tools":[{"type":"function","function":{"name":"now"}}]}`,
+			domain.ProtocolConvertChatToMess),
+		domain.ProtocolConvertRespToMess: ConvertRequestOrFatal(t,
+			`{"model":"m","input":"hi","tools":[{"type":"function","name":"now"}]}`,
+			domain.ProtocolConvertRespToMess),
+		domain.ProtocolConvertGeminiToMess: string(convGeminiMessRequest(t,
+			`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+			"tools":[{"functionDeclarations":[{"name":"now"}]}]}`)),
+	}
+	for dir, out := range got {
+		require.JSONEq(t, `{"type":"object"}`, gjson.Get(out, "tools.0.input_schema").Raw,
+			"%s：零参工具必须发 input_schema{\"type\":\"object\"}", dir)
+		require.Equal(t, "now", gjson.Get(out, "tools.0.name").String(), "%s", dir)
+	}
+}
+
+// ConvertRequestOrFatal 跑一次请求转换并返回产物字符串（跨方向对比用）。
+func ConvertRequestOrFatal(t *testing.T, in string, dir domain.ProtocolConvert) string {
+	t.Helper()
+	out, err := ConvertRequest([]byte(in), dir)
+	require.NoError(t, err, "%s 输入：%s", dir, in)
+	return string(out)
 }

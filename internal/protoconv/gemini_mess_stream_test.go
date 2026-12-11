@@ -19,7 +19,9 @@ import (
 //     线上编码（`?alt=sse` 与 JSON 数组）由 proxy 的 geminiFrameWriter 承担，
 //     同一份字节两边共用（两模式的用例在 internal/proxy/gemini_mess_test.go）；
 //   - 每帧都 json.Valid 且单行；`finishReason` 恰好出现一次（终止帧唯一）；
-//   - 上游是**具名事件**（带 `event:` 行）⇒ 用事件名分派，不做 `name == ""` 推断。
+//   - 分派按事件名（`switch m.dir` 的 case）；非规范上游（含仓库 fakeupstream）
+//     只发 `data:` 行时，`Map` 先对 `name == ""` 做 `sserelay.InferEventName`
+//     归一（推断不出则丢弃，绝不把裸字节透传进 gemini 的 JSON 数组）。
 
 // newGeminiMessMapper 建一个本方向的 mapper。
 func newGeminiMessMapper() *StreamMapper { return NewStreamMapper(geminiMessDir) }
@@ -276,4 +278,46 @@ func TestGeminiToMessStreamMapDispatch(t *testing.T) {
 	term := messStream(t, m, "message_stop", `{"type":"message_stop"}`)
 	require.Equal(t, "OTHER", gjson.GetBytes(term, "candidates.0.finishReason").String())
 	require.False(t, gjson.GetBytes(term, "usageMetadata").Exists(), "错名事件不得污染 usage")
+}
+
+// TestGeminiToMessStreamDoneFrameDropped A8：`[DONE]` 这类**缺名且推断不出**
+// 的帧（`data:` 前缀已由 relay 剥掉，此处是 relay 交进来的 data 体）必须
+// `(nil, true)` 丢弃、不产帧。
+//
+// 为什么这条重要：gemini 客户端的帧是单个 JSON 对象，非 gemini 方向共用的
+// "推断不出 ⇒ 裸字节透传"落到 gemini 的 JSON 数组里就是非法片段（`data: [DONE]`
+// 混进 `[...]`）。本方向因此在 `name == ""` 处先归一、归一失败即丢。
+func TestGeminiToMessStreamDoneFrameDropped(t *testing.T) {
+	ResetDropCounts()
+	for _, data := range []string{"[DONE]", "data: [DONE]", "not-json-at-all"} {
+		m := newGeminiMessMapper()
+		out, drop := m.Map("", []byte(data))
+		require.True(t, drop, "data=%q 必须丢弃", data)
+		require.Nil(t, out, "data=%q 不得产帧", data)
+		require.False(t, m.Done(), "丢弃不等于终态")
+	}
+	require.Empty(t, messRespDropFields(t), "缺名且非终态：不计数（键只给已知事件）")
+}
+
+// TestGeminiToMessStreamDoneAfterTerminalCounted A8/§4.4：**终态之后**到达的
+// 缺名帧仍要计 `frame_after_terminal`。
+//
+// 闸门放在 `name == ""` 归一之前才成立：否则 data-only 帧会在这里被静默丢掉，
+// 线上与具名帧的口径不一致（具名帧走 `mapMessToGemini` 的 done 闸门，是计数的）。
+func TestGeminiToMessStreamDoneAfterTerminalCounted(t *testing.T) {
+	ResetDropCounts()
+	m := newGeminiMessMapper()
+	messStream(t, m, "message_stop", `{"type":"message_stop"}`)
+	require.True(t, m.Done())
+
+	out, drop := m.Map("", []byte("[DONE]"))
+	require.True(t, drop)
+	require.Nil(t, out)
+	require.Equal(t, int64(1), DropCounts()[string(geminiMessDir)+"|resp|frame_after_terminal"],
+		"终态后的缺名帧必须计数（与具名帧同口径）")
+
+	// 具名帧同口径，累加到同一个键。
+	require.Empty(t, messStream(t, m, "message_delta",
+		`{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}`))
+	require.Equal(t, int64(2), DropCounts()[string(geminiMessDir)+"|resp|frame_after_terminal"])
 }

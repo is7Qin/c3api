@@ -78,6 +78,13 @@
     `thinking.budget_tokens` 由 `max_tokens` 钳（≥1024、≤max-1，区间空 ⇒ 不发 + 计
     `thinkingBudget`）；`output_config.format` 只在**有 schema** 时写（mess 没有
     `json_object` 等价物 ⇒ 要 JSON 无 schema = 计 `responseSchema`）。
+  - **`tools[].input_schema` 是必填**：零参 gemini 工具（没有 `parameters`）必须发
+    `emptyObjectSchema`（`{"type":"object"}`，与 `chat→mess`/`resp→mess` 逐字一致）——
+    整键不发会让 Anthropic 400（P6 评审 Important；`TestGeminiToMessZeroArgToolParity`
+    跨三方向对照）。
+  - **`messages` 非空是硬约束**：`contents` 非空但整轮无可承载 part（如只有 `fileData`）
+    ⇒ `finish()` 返回 `errGeminiRequest`（本地 400 INVALID_ARGUMENT），不产
+    `messages: []` 去换上游 400（P6 评审 Minor；`TestGeminiToMessRequestEmptyMessagesRejected`）。
   - 响应侧 `messToGeminiResponse`：块序 thoughts → texts → calls（与既有 chat/resp 目标同序），
     `stop_reason` 走 `messStopToGemini` 表（**不经 chat 词表**：`max_tokens` 喂 chat 会掉成
     OTHER），`tool_use→functionCall` 但**丢弃 id**（gemini 无该位，计 `tool_call_id`），8 类服务端
@@ -86,7 +93,9 @@
     T1/T2a 那种 switch 前置分派）：mess 上游是**具名事件**，但仓库 fakeupstream 只发 `data:` 行，
     所以 `Map` 里对 `m.dir == gemini_to_mess && name == ""` 先做 `sserelay.InferEventName` 归一，
     推断不出（`[DONE]`/非 JSON）**丢弃**——gemini 客户端的帧是单个 JSON 对象，透传会把
-    `data: [DONE]` 塞进 JSON 数组。终止帧两出口同口径：`message_stop` 与 `Finish()` 都在
+    `data: [DONE]` 塞进 JSON 数组。**终态闸门在归一之前**：已 `m.done` 的缺名帧同样计
+    `frame_after_terminal`（否则 data-only 帧被静默丢、与具名帧口径不一致，
+    spec §4.4 的"任何事件一律计数"落空）。终止帧两出口同口径：`message_stop` 与 `Finish()` 都在
     `gemFinish == ""` 时落 `OTHER`（否则"正常结束"反而缺 `finishReason`）。
   - usage 两套口径：客户端 `usageMetadata.promptTokenCount` 必须是 **gross**
     （`respInputGross`：net + cache_read + cache_creation）；`m.it` 也保持 gross，落账侧
@@ -137,7 +146,7 @@
 ## 验证
 
 ```bash
-go test ./internal/protoconv/ -count=1                       # 38 个测试文件，全量
+go test ./internal/protoconv/ -count=1                       # 49 个测试文件，全量
 go test ./internal/protoconv/ -run "TestDropsAreVisible|TestNoteDrop" -count=1   # 丢弃计数落点
 go test ./internal/protoconv/ -run "TestCapability|TestUnsupportedDirection" -count=1  # 方向能力表
 go test ./internal/protoconv/ -run 'TestGemini|TestChatToGemini' -count=1             # gemini 请求/响应/流式（含三个目标）

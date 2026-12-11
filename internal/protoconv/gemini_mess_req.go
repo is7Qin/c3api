@@ -247,8 +247,13 @@ func (s *geminiMessSink) finish() ([]byte, error) {
 	out := make([]byte, 0, len(s.msgs)+512)
 	out = append(out, `{"max_tokens":`...)
 	out = appendInt64(out, maxTok)
-	// messages 恒写（Anthropic 必填）：全被丢弃的输入得到空数组并让上游报错，
-	// 比"静默少一个必填字段"更可定位。
+	// messages 是**必填且非空**（`minItems: 1`）：`contents` 非空但整轮无可承载
+	// part（例如只有 `fileData`）会得到空数组 ⇒ 上游 400，且错误信息不含哪个
+	// 字段被丢。这里本地判死：走 errGeminiRequest（proxy 侧 400 INVALID_ARGUMENT，
+	// 与"非法请求体"同一信封），比"把空数组发给上游再换回一个 400"更可诊断。
+	if len(s.msgs) == 0 {
+		return nil, errGeminiRequest
+	}
 	out = append(out, `,"messages":[`...)
 	out = append(out, s.msgs...)
 	out = append(out, ']')
@@ -440,10 +445,18 @@ func geminiMessTools(decls []gjson.Result, dir domain.ProtocolConvert) string {
 		if desc := d.Get("description"); desc.Type == gjson.String {
 			out = appendField(out, &fnFirst, "description", desc.Raw)
 		}
-		if params := d.Get("parameters"); params.IsObject() {
+		// `input_schema` 是**必填**（官方 `tools[]` 定义）：零参 gemini 工具
+		// （`{"name":"now"}`，没有 `parameters`）必须发 `{"type":"object"}`，
+		// 缺键会被 Anthropic 400。空 schema 用包内既有的 `emptyObjectSchema`
+		// （`toolschema.go` 的 mess 方言求值器对"源侧无 schema"的落点，注释
+		// 「无参工具最常见」）——与同仓 `chat→mess`/`resp→mess` 的产物逐字一致。
+		params := d.Get("parameters")
+		schema := emptyObjectSchema
+		if params.IsObject() {
 			// schema 清洗与两个既有目标同一实现（键有界，见 geminiSchemaJSON）。
-			out = appendField(out, &fnFirst, "input_schema", string(geminiSchemaJSON(params, dir)))
+			schema = geminiSchemaJSON(params, dir)
 		}
+		out = appendField(out, &fnFirst, "input_schema", string(schema))
 		out = appendField(out, &fnFirst, "name", d.Get("name").Raw)
 		out = append(out, '}')
 	}

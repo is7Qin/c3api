@@ -193,8 +193,13 @@ func (m *StreamMapper) absorbRespUsage(r map[string]any) {
 	}
 }
 
-// geminiRespToolSlot 按 `output_index` 取/建工具调用槽（并行调用按 output_index
-// 归并，终止帧再按 key 升序输出——不能按到达序，否则并行响应会乱序）。
+// geminiRespToolSlot 按**槽键**取/建工具调用槽（并行调用按槽键归并，终止帧再按
+// key 升序输出——不能按到达序，否则并行响应会乱序）。
+//
+// 槽键由**源**决定：resp 源用 `output_index`（resp 事件里工具分片的归并维），
+// mess 源用 content block 的 `index`（见 `gemini_mess_stream.go` 的 input_json_delta
+// 分支）——两者语义相同（"这是哪一次调用"），但字段名不同，别把 `output_index`
+// 写死进本函数的契约。
 func (m *StreamMapper) geminiRespToolSlot(key int64) *geminiToolCall {
 	if m.gemToolIdx == nil {
 		m.gemToolIdx = make(map[int64]int)
