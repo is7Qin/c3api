@@ -279,6 +279,13 @@ func TestChatToGeminiBlockedResponseBillsZero(t *testing.T) {
 			"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":0,"totalTokenCount":9}}`},
 		{"candidates_null", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":null,
 			"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":0,"totalTokenCount":9}}`},
+		// 非规范空数组形态（括号内有空白）：protoconv 侧按 JSON 语义判空，proxy 侧
+		// 必须同判——按字节比 `[]` 的旧写法会把它当"有候选"记 9 输入。
+		{"candidates_blank_array", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates": [ ],
+			"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":0,"totalTokenCount":9}}`},
+		{"candidates_newline_array", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":
+			[],
+			"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":0,"totalTokenCount":9}}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -322,7 +329,9 @@ func TestGeminiUsageBlockedValueShape(t *testing.T) {
 		{"missing", `{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":9}}`, true, false},
 		{"empty_array", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[],"usageMetadata":{"promptTokenCount":9}}`, true, false},
 		{"null", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":null,"usageMetadata":{"promptTokenCount":9}}`, true, false},
+		{"blank_array", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates": [ ] ,"usageMetadata":{"promptTokenCount":9}}`, true, false},
 		{"has_candidates", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"content":{"parts":[{"text":"x"}]}}],"usageMetadata":{"promptTokenCount":9}}`, false, true},
+		{"has_empty_object_candidate", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{}],"usageMetadata":{"promptTokenCount":9}}`, false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -642,8 +642,6 @@ var (
 	geminiCachedContentKey    = []byte("cachedContentTokenCount")
 	geminiCandidatesListKey   = []byte("candidates")
 	geminiBlockReasonKeyBytes = []byte("blockReason")
-	// geminiEmptyCandidatesLiteral 候选数组的空形态（拦截判定的值区间比较对象）。
-	geminiEmptyCandidatesLiteral = []byte("[]")
 )
 
 // geminiHasCandidates 本帧是否带了**非空**候选数组。
@@ -655,12 +653,21 @@ var (
 //
 // 走既有 `usageInterval`（= `scanKeyValue` 顶层精确键 + 值区间）：缺失/null 都
 // `ok=false`（null 首字节是 `n`，不是 `{`/`[`），零分配、不引 gjson。
+//
+// 空数组判定按**形态**而不是字节比较 `[]`：上游/中间层会发出带空白的非规范形态
+// （`[ ]`、`[\n]`、`[ \n ]`），与 protoconv 侧的 `len(cands.Array()) == 0`
+// 必须同判——否则同一种"没有候选"在两边一个是 0 一个是 9（账单与响应不一致）。
 func geminiHasCandidates(data []byte) bool {
 	raw, ok := usageInterval(data, geminiCandidatesListKey)
 	if !ok {
 		return false
 	}
-	return !bytes.Equal(bytes.TrimSpace(raw), geminiEmptyCandidatesLiteral)
+	raw = bytes.TrimSpace(raw)
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return true // 非数组形态（异常/非规范值）：按"有候选"处理，不冒误计 0 的险
+	}
+	// 方括号内除空白外还有内容 ⇒ 非空数组。
+	return skipSpace(raw, 1) != len(raw)-1
 }
 
 // geminiUsageFields gemini 上游 `usageMetadata` 的**逐字段**提取结果。
