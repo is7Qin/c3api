@@ -4641,7 +4641,7 @@ components:
             - $ref: '#/components/schemas/TemplateRequestPatch'
           nullable: true
     # custom 模板的出站请求修饰器（spec custom-request-patch §2.2/§5.4）：
-    # 全局头 + 逐格式（七键）头/body set/delete。PUT 全列替换，缺省或 null = 清空。
+    # 全局头 + 逐格式（八键，第 8 键 = gemini）头/body set/delete。PUT 全列替换，缺省或 null = 清空。
     TemplateRequestPatch:
       type: object
       description: "custom 模板出站请求修饰器。只校验 wire 合法性，不限制可改的头/path；运行期在网关全部变换之后、真正出网前应用。jsonb 数字规范化：GET 回显会把指数写法展开成十进制（1e18 → 1000000000000000000，语义/精度不变），>2^53 整数字面量逐字保留；web 编辑器对不能安全表示的整数会阻止保存并提示改用管理 API。"

@@ -7,8 +7,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"net/url"
-	"regexp"
 	"strings"
 
 	"github.com/is7qin/c3api/internal/credential"
@@ -21,25 +19,16 @@ import (
 // 校验。数据层 CRUD + 契约；codex 专属类型/列组见
 // ext_codex.go，未来 claude oauth 等新类型 → 新增 ext_claude.go 同构） ——
 
-// upstreamPathMaxLen custom 路径值的长度上限。
-const upstreamPathMaxLen = 1024
-
 // transportDowngradeConfirm 降级确认令牌（spec §4.3 第 3 步）：把
 // codex_responses_transport 从 ws 换成别的值必须显式带这个字面量
 // （`?confirm=transport-downgrade`）。只认全等——"yes"、大小写变体、带空白都
 // 不放行，避免"顺手带个 confirm 就过"。
 const transportDowngradeConfirm = "transport-downgrade"
 
-// upstreamPathRE 白名单：黑名单枚举不出 `\`、`;`、`%00` 等分隔符变体。
-var upstreamPathRE = regexp.MustCompile(`^(?:v1/)?[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*(?:\?[A-Za-z0-9._~=&%-]+)?$`)
-
-// upstreamQueryRE 解码后的 query 白名单（`%` 不再允许——已解码完成）。
-var upstreamQueryRE = regexp.MustCompile(`^[A-Za-z0-9._~=&-]+$`)
-
-// validateUpstreamPaths 校验 custom 的逐格式路径：键必须属于 7 键全集（**不要求**
+// validateUpstreamPaths 校验 custom 的逐格式路径：键必须属于 8 键全集（**不要求**
 // 对应格式在 supported_formats 内——见下）；值按固定顺序规范化——trim → 剥至多
-// 一个前导 `/` → 长度 1..1024 → 白名单；query 非空且解码后过白名单；任何路径段
-// 不得为 `.` 或 `..`。返回**归一后**的 map（调用方必须用它落库）。
+// 一个前导 `/` → 交 `domain.ValidateUpstreamPath`（长度/白名单/query/段/模板
+// 占位符的唯一判据）。返回**归一后**的 map（调用方必须用它落库）。
 // nil/空 map = 未配置（合法）。
 //
 // 存下来的值是**原样拼到模板 base_url 之后**的自定义路径：这里不做任何协议补全
@@ -58,27 +47,11 @@ func validateUpstreamPaths(paths map[string]string) (map[string]string, error) {
 		}
 		v := strings.TrimSpace(raw)
 		v = strings.TrimPrefix(v, "/") // 至多剥一个（`//x` 仍会被白名单拒）
-		if len(v) < 1 || len(v) > upstreamPathMaxLen {
+		// 判据（白名单正则、query 解码、段约束、gemini 模板占位符与 `alt=` 拒绝）
+		// **唯一**在 domain.ValidateUpstreamPath（spec chat-to-gemini §4.1：静态键
+		// 语义逐字节迁出、第 8 键的模板正则只此一处）。这里只做写法归一 + 哨兵映射。
+		if err := domain.ValidateUpstreamPath(domain.UpstreamPathKey(k), v); err != nil {
 			return nil, ErrInvalidInput
-		}
-		if v == "" || !upstreamPathRE.MatchString(v) {
-			return nil, ErrInvalidInput
-		}
-		pathPart, query := v, ""
-		if i := strings.IndexByte(v, '?'); i >= 0 {
-			pathPart, query = v[:i], v[i+1:]
-			if query == "" {
-				return nil, ErrInvalidInput
-			}
-			dec, err := url.QueryUnescape(query)
-			if err != nil || !upstreamQueryRE.MatchString(dec) {
-				return nil, ErrInvalidInput
-			}
-		}
-		for _, seg := range strings.Split(pathPart, "/") {
-			if seg == "." || seg == ".." {
-				return nil, ErrInvalidInput
-			}
 		}
 		// 归一结果落库：剥前导斜杠/首尾空白只是把同一落点的多种写法收敛成一种
 		// （值是原样拼到 base_url 之后的自定义路径，"/v1/x" 与 "v1/x" 打出去
