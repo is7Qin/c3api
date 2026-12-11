@@ -634,24 +634,30 @@ func emits(d direction, sh shape, r role) (row, bool) {
 // --- A4：停止原因 / 状态（§2.4）---
 
 // stopRow resp 的 incomplete_details.reason → (Messages stop_reason,
-// Chat finish_reason)。resp 侧自身保留 incomplete + reason 原值。
+// Chat finish_reason, Gemini finishReason)。resp 侧自身保留 incomplete + reason 原值。
+//
+// gemini 列**不经 chat 词表**（spec gemini-to-resp §4.4）：gemini 的
+// finishReason 词汇是 STOP/MAX_TOKENS/SAFETY/... ——把 `length` 再喂给
+// geminiFinishReason 会掉进 OTHER（它认的是 chat 的 length）。故唯一真源在这张
+// 表里给 gemini 一列，读取器是 geminiFinishFromIncomplete。
 type stopRow struct {
 	incomplete string
 	mess       string
 	chat       string
+	gemini     string
 }
 
 // stopMapIncomplete 三个目标的停因换算（唯一真相；既有换算函数由测试钉住与
 // 本表一致）。
 var stopMapIncomplete = []stopRow{
-	{incomplete: "content_filter", mess: "refusal", chat: "content_filter"},
-	{incomplete: "max_output_tokens", mess: "max_tokens", chat: "length"},
-	{incomplete: "max_messages", mess: "max_tokens", chat: "length"},
-	{incomplete: "steered", mess: "end_turn", chat: "stop"},
+	{incomplete: "content_filter", mess: "refusal", chat: "content_filter", gemini: "SAFETY"},
+	{incomplete: "max_output_tokens", mess: "max_tokens", chat: "length", gemini: "MAX_TOKENS"},
+	{incomplete: "max_messages", mess: "max_tokens", chat: "length", gemini: "OTHER"},
+	{incomplete: "steered", mess: "end_turn", chat: "stop", gemini: "OTHER"},
 }
 
 // stopDefaultIncomplete 未登记的 reason 的落点（max_output_tokens 同口径）。
-var stopDefaultIncomplete = stopRow{incomplete: "", mess: "max_tokens", chat: "length"}
+var stopDefaultIncomplete = stopRow{incomplete: "", mess: "max_tokens", chat: "length", gemini: "OTHER"}
 
 // messStopToChat 表：Messages stop_reason → Chat finish_reason。
 var messStopToChat = []struct{ mess, chat string }{
