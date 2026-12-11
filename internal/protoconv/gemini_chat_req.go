@@ -445,28 +445,13 @@ func appendToolContent(out []byte, resp gjson.Result) []byte {
 // 只在客户端说了「我要 JSON，但没给 schema」时出现，是最常见的一种用法
 // （P6 评审 #5）。
 func geminiResponseFormat(gc gjson.Result, dir domain.ProtocolConvert) string {
-	if gc.Get("responseMimeType").Str != "application/json" {
-		return ""
-	}
-	primary := gc.Get("responseSchema")
-	alt := gc.Get("responseJsonSchema")
-	schema := primary
-	switch {
-	case schema.IsObject():
-		// 两个载体同时出现：responseSchema 优先，另一份无载体 ⇒ 计数。
-		if alt.Exists() && alt.Type != gjson.Null {
-			noteReqDrop(dir, string(geminiUnsupResponseJsonSchema))
-		}
-	case alt.IsObject():
-		schema = alt
-	default:
-		if alt.Exists() && alt.Type != gjson.Null {
-			// 连 JSON Schema 对象都不是（如 `true`/字符串）：无法承载 ⇒ 计数。
-			noteReqDrop(dir, string(geminiUnsupResponseJsonSchema))
-		}
+	switch kind, schema := geminiSchemaCarrier(gc, dir); kind {
+	case geminiSchemaNoSchema:
 		return `{"type":"json_object"}`
+	case geminiSchemaPresent:
+		return `{"json_schema":{"name":"response","schema":` + string(geminiSchemaJSON(schema, dir)) + `},"type":"json_schema"}`
 	}
-	return `{"json_schema":{"name":"response","schema":` + string(geminiSchemaJSON(schema, dir)) + `},"type":"json_schema"}`
+	return ""
 }
 
 // geminiSchemaJSON Gemini 的 OpenAPI 子集 schema → chat 的 JSON Schema。
@@ -705,17 +690,14 @@ func geminiStopSequences(seq gjson.Result, dir domain.ProtocolConvert) string {
 // AUTO→"auto"、NONE→"none"、ANY→"required"（有且仅有一个允许函数名时收窄成
 // 具体函数，语义比 required 更贴近客户端意图）。MODE_UNSPECIFIED/缺失 → 省略。
 func geminiToolChoice(toolConfig gjson.Result, _ domain.ProtocolConvert) string {
-	fc := toolConfig.Get("functionCallingConfig")
-	if !fc.IsObject() {
-		return ""
-	}
-	switch fc.Get("mode").Str {
-	case "AUTO":
+	mode, names := geminiCallMode(toolConfig)
+	switch mode {
+	case geminiCallAuto:
 		return `"auto"`
-	case "NONE":
+	case geminiCallNone:
 		return `"none"`
-	case "ANY":
-		if names := fc.Get("allowedFunctionNames"); names.IsArray() && len(names.Array()) == 1 {
+	case geminiCallAny:
+		if names.IsArray() && len(names.Array()) == 1 {
 			return `{"function":{"name":` + names.Array()[0].Raw + `},"type":"function"}`
 		}
 		return `"required"`

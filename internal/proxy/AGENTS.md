@@ -134,10 +134,15 @@
     `classifyResponsesFrame`/`classifyResponsesData` 是帧分类**唯一实现**（wire 前缀
     快路 + `scanKeyValue` 回退 + 空行门 + event 名终态回退，零分配）；四个车道
     （`caller_responses` / `codex_responses_http` / `caller_converted` / `ws_relay`）
-    只许接 `info.Kind` / `info.Completed` / `info.Terminal` / `info.Content` 与
-    `respStreamCounts.onFrame`，**禁止**再写 `isResponses*` 逐谓词调用（旧谓词只留作
-    等价性 oracle；`isResponsesItemDone` 已删除）。空行门作用于计数与终态，**不**作用
-    于 usage 的 Completed（截断末帧 token 照计，#35）。
+    只许接 `info.Kind` / `info.Completed` / `info.Incomplete` / `info.Terminal` /
+    `info.Content` 与 `respStreamCounts.onFrame`，**禁止**再写 `isResponses*` 逐谓词调用
+    （旧谓词只留作等价性 oracle；`isResponsesItemDone` 已删除）。空行门作用于计数与终态，
+    **不**作用于 usage 的 `Completed`/`Incomplete`（截断末帧 token 照计，#35；
+    `response.incomplete` 的 usage 是那一轮唯一用量，漏取等于计 0——spec gemini-to-resp §6.3）。
+    `Incomplete` 的**两个**消费点固定在这里，新增第三个必须同批复核计费口径：
+    `caller_converted.go:215`（转换车道）与 `codex_responses_http.go:401`（codex HTTP 车道，
+    取值走 `responsesCompletedUsage`——`sniffResponsesCompletedUsage` 的入口有
+    `completedTypeBytes` 硬门，incomplete 帧恒返 false）。
     每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
   - **oracle 与性能门禁的独立性**（A-M4 / A-M1）：`responses_frame_test.go` 的
     `baseKindOf` / `baseItemDone` 用**测试文件自带的字面量**（`oracle*` 变量），

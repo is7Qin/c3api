@@ -202,14 +202,11 @@ func (s *geminiRespSink) finish() ([]byte, error) {
 		}
 	}
 
-	first := true
+	// `input` 恒为第一个字段 ⇒ 直接用 `first=false` 起头，不再留 `first=true`
+	// 后紧跟"不可能成立"的判定（P6 A#3 死分支）。
+	first := false
 	out := make([]byte, 0, 256)
-	out = append(out, '{')
-	if !first {
-		out = append(out, ',')
-	}
-	first = false
-	out = append(out, `"input":[`...)
+	out = append(out, `{"input":[`...)
 	out = append(out, s.items...)
 	out = append(out, ']')
 	if len(s.sysTexts) > 0 {
@@ -309,27 +306,14 @@ func (s *geminiRespSink) sep() {
 //
 // schema 清洗走**同一**实现 geminiSchemaJSON（键有界，见其注释）。
 func geminiRespTextFormat(gc gjson.Result, dir domain.ProtocolConvert) string {
-	if gc.Get("responseMimeType").Str != "application/json" {
-		return ""
-	}
-	primary := gc.Get("responseSchema")
-	alt := gc.Get("responseJsonSchema")
-	schema := primary
-	switch {
-	case schema.IsObject():
-		if alt.Exists() && alt.Type != gjson.Null {
-			noteReqDrop(dir, string(geminiUnsupResponseJsonSchema))
-		}
-	case alt.IsObject():
-		schema = alt
-	default:
-		if alt.Exists() && alt.Type != gjson.Null {
-			noteReqDrop(dir, string(geminiUnsupResponseJsonSchema))
-		}
+	switch kind, schema := geminiSchemaCarrier(gc, dir); kind {
+	case geminiSchemaNoSchema:
 		return `{"format":{"type":"json_object"}}`
+	case geminiSchemaPresent:
+		return `{"format":{"name":"response","schema":` + string(geminiSchemaJSON(schema, dir)) +
+			`,"strict":false,"type":"json_schema"}}`
 	}
-	return `{"format":{"name":"response","schema":` + string(geminiSchemaJSON(schema, dir)) +
-		`,"strict":false,"type":"json_schema"}}`
+	return ""
 }
 
 // geminiRespToolChoice toolConfig → resp 的 tool_choice。
@@ -338,17 +322,13 @@ func geminiRespTextFormat(gc gjson.Result, dir domain.ProtocolConvert) string {
 // "required"（多名单/无名单，名单本身 count 掉——resp 只能表达"必须调用某个
 // 工具"，具体名单只能收窄到单值时表达）。
 func geminiRespToolChoice(cfg geminiToolConfig, dir domain.ProtocolConvert) string {
-	fc := cfg.raw.Get("functionCallingConfig")
-	if !fc.IsObject() {
-		return ""
-	}
-	switch fc.Get("mode").Str {
-	case "AUTO":
+	mode, names := geminiCallMode(cfg.raw)
+	switch mode {
+	case geminiCallAuto:
 		return `"auto"`
-	case "NONE":
+	case geminiCallNone:
 		return `"none"`
-	case "ANY":
-		names := fc.Get("allowedFunctionNames")
+	case geminiCallAny:
 		if names.IsArray() && len(names.Array()) == 1 {
 			return `{"type":"function","name":` + names.Array()[0].Raw + `}`
 		}

@@ -359,3 +359,49 @@ func TestGeminiToRespRequestInvalid(t *testing.T) {
 		require.Nil(t, out)
 	}
 }
+
+// reqDropFieldsOf 指定方向的请求面丢弃字段集合（reqDropFields 的前缀变体：
+// 本用例要跨两个方向比对同一份共享实现）。
+func reqDropFieldsOf(t *testing.T, dir domain.ProtocolConvert) []string {
+	t.Helper()
+	prefix := string(dir) + "|req|"
+	var fields []string
+	for k := range DropCounts() {
+		if strings.HasPrefix(k, prefix) {
+			fields = append(fields, strings.TrimPrefix(k, prefix))
+		}
+	}
+	sort.Strings(fields)
+	return fields
+}
+
+// TestGeminiSchemaCarrierPriority 两个目标共用 geminiSchemaCarrier 的**鉴别性**
+// 断言（P6 抽单点后的覆盖补齐）：两份载体同时出现时 `responseSchema` 优先——
+// 输出里的 schema 必须是 primary 的那份，且**只**计一次 `responseJsonSchema`。
+// 两份 schema 刻意写成**可区分**的形状：此前两份实现各自被测过，但没有任何用例
+// 让两份载体的内容不同（都写 `{"type":"OBJECT"}` 时"优先级写反"照样绿）。
+func TestGeminiSchemaCarrierPriority(t *testing.T) {
+	primary := `{"type":"OBJECT","properties":{"fromPrimary":{"type":"STRING"}}}`
+	alt := `{"type":"OBJECT","properties":{"fromAlt":{"type":"NUMBER"}}}`
+	for _, tc := range []struct {
+		dir    domain.ProtocolConvert
+		schema string // 输出里 schema 的 gjson 路径
+	}{
+		{domain.ProtocolConvertGeminiToResp, "text.format.schema"},
+		{domain.ProtocolConvertGeminiToChat, "response_format.json_schema.schema"},
+	} {
+		ResetDropCounts()
+		body := `{"contents":[{"role":"user","parts":[{"text":"q"}]}],
+			"generationConfig":{"responseMimeType":"application/json",
+				"responseSchema":` + primary + `,"responseJsonSchema":` + alt + `}}`
+		out, err := ConvertRequest([]byte(body), tc.dir)
+		require.NoError(t, err)
+		require.Equal(t, "fromPrimary",
+			gjson.GetBytes(out, tc.schema+".properties.@keys.0").String(),
+			"%s：responseSchema 优先", tc.dir)
+		require.False(t, gjson.GetBytes(out, tc.schema+".properties").Get("fromAlt").Exists(),
+			"%s：alt 载体不得抢占", tc.dir)
+		require.Equal(t, []string{"responseJsonSchema"}, reqDropFieldsOf(t, tc.dir),
+			"%s：另一份载体恰好计一次", tc.dir)
+	}
+}
