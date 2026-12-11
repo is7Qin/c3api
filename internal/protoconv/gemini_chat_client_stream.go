@@ -25,7 +25,10 @@ import (
 // mapGeminiSourceFrame 一个 gemini 帧 → chat 帧序列（drop=true 丢弃该帧）。
 func (m *StreamMapper) mapGeminiSourceFrame(data []byte) ([]byte, bool) {
 	if m.done {
-		// 终态已交付：其后帧一律丢弃（不产出第二条 finish / usage）。
+		// 终态已交付：其后帧一律丢弃（不产出第二条 finish / usage），但**必须计数**
+		// （同包先例 `gemini_chat_stream.go`/`gemini_resp_stream.go` 的
+		// `frame_after_terminal`）：静默丢会让「上游多发了东西」在线上不可见。
+		noteRespDrop(m.dir, geminiRespDropFrameAfterTerminal)
 		return nil, true
 	}
 	raw := trimSpaceBytes(data)
@@ -39,6 +42,8 @@ func (m *StreamMapper) mapGeminiSourceFrame(data []byte) ([]byte, bool) {
 		return nil, true
 	}
 	if !gjson.ValidBytes(raw) {
+		// 非法 JSON 帧：不能透传（会把垃圾塞进客户端的 data 行），但必须归因。
+		noteRespDrop(m.dir, geminiRespDropFrameInvalidJSON)
 		return nil, true
 	}
 	src := parseGeminiSource(raw, m.dir)
@@ -52,13 +57,10 @@ func (m *StreamMapper) mapGeminiSourceFrame(data []byte) ([]byte, bool) {
 	if m.model == "" {
 		m.model = src.modelVersion
 	}
-	// usageMetadata 是**累计值**：字段存在才覆盖（早帧缺 cachedContentTokenCount
-	// 不得把已见到命中清零）。
-	if src.usageKnown {
-		m.it = src.prompt
-		m.ot = src.out + src.thoughts
-		m.cached = src.cached
-	}
+	// usageMetadata 是**累计值**：逐字段存在才覆盖（早帧缺
+	// cachedContentTokenCount 不得把已见到命中清零，末帧只回 prompt 也不得把
+	// 已见到输出清零）——唯一实现见 `geminiChatUsageApply`。
+	m.geminiChatUsageApply(src)
 	if !src.hasCandidates {
 		if src.blockReason != "" {
 			noteRespDrop(m.dir, geminiRespDropPromptFeedback)

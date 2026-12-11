@@ -518,7 +518,15 @@ func schemaDropField(key string) string {
 // schemaOtherDropField 客户端自造 schema 关键字的**唯一**落点（固定常量）。
 const schemaOtherDropField = "schema.other"
 
-// schemaKeepKeys AI Studio 接受的 schema 关键字白名单（spec §5.6）。
+// schemaKeepKeys **入向** schema 白名单（gemini → chat，spec §5.6 冻结的 16 键）。
+//
+// 与出向白名单 `geminiSchemaAllowed`（`gemini_req.go`，chat/resp/mess → gemini，
+// **20 键**）的关系：出向 = 入向 ∪ 4 键（`example`/`maxLength`/`minLength`/
+// `pattern`）。**为什么两份、且入向更窄**：AI Studio 接受这 20 个关键字，但本方向
+// 的目标是 chat 的 strict 工具 schema——那 4 个键在 T1 的裁决里不收（写进 chat 的
+// `parameters` 会改变 strict 模式下的校验语义），所以入向剥它们、出向保留它们。
+// 两份**方向不同别统一**：入向受目标协议约束、出向只受 AI Studio 约束；
+// 一致性由 `TestGeminiSchemaWhitelistParity` 钉住（20/16/差集恰 4 键/不相交）。
 var schemaKeepKeys = map[string]bool{
 	"type": true, "format": true, "description": true, "title": true,
 	"nullable": true, "enum": true, "default": true, "items": true,

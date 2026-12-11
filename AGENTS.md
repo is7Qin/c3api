@@ -38,7 +38,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | 改 AI 格式路径 | `internal/proxy/forward_*.go`(HTTP 面) → `caller_*.go`(上游策略) → `pipeline.go`(守卫骨架) |
 | 协议转换 | `internal/protoconv`（十方向：chat↔resp/mess 四方向 + mess→chat / resp→chat + gemini→chat / gemini→resp / gemini→mess + **chat→gemini**（gemini 首次作为上游）；请求侧全字节级，响应侧除 chat→resp 外是 map-based；gemini 请求侧是**一次映射遍历 + 每目标一个发射器**，chat→gemini 侧是**一个共享构造器 + 每源一个适配器**） |
 | 上游客户端/鉴权注入 | `pkg/aiclient`（Factory 双缓存；`rawPostCT` 收 `in http.Header` 走 `RelayHeaders`，唯一剔除清单在 `relay.go` 的 `relayDeny`） |
-| 出站请求修饰（custom `request_patch`） | `internal/domain/request_patch.go`(唯一解析/Canonical) + `request_patch_headers.go`(头/body 选择判据，三面唯一实现) + `request_patch_apply.go`(body 执行器) → `internal/proxy/request_patch.go`(Selection 投影/WS hook/WARN 单一实现+probe 注入构造) → `pkg/aiclient`(decorate 缝) → `internal/probe`(5 个工厂调用，经 domain 核心与注入的 `PatchWarn`) |
+| 出站请求修饰（custom `request_patch`） | `internal/domain/request_patch.go`(唯一解析/Canonical) + `request_patch_headers.go`(头/body 选择判据，三面唯一实现) + `request_patch_apply.go`(body 执行器) → `internal/proxy/request_patch.go`(Selection 投影/WS hook/WARN 单一实现+probe 注入构造) → `pkg/aiclient`(decorate 缝) → `internal/probe`(6 个工厂调用，经 domain 核心与注入的 `PatchWarn`) |
 | 新增管理端点 | `openapi/openapi.yaml` → 重生成 → `internal/handler/*.go` 实现 → `web` 跑 `pnpm gen:api` |
 | 扣费链路 | `internal/proxy/forward.go`(routeLog 出生定态) → `internal/repository/billing_cursor.go`(游标消费) → `internal/billing`(Cost 纯函数/Balances 快照) |
 | 定价 | `internal/pricing`（换算系 ×1e5 与 ×1e11 禁混用） |

@@ -5,6 +5,7 @@
 package protoconv
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -37,9 +38,12 @@ const (
 
 // geminiReqIgnoredTop chat 顶层参数在 gemini GenerateContentRequest 里**无载体**：
 // 逐个计数（固定键表，spec §4.4 尾行）。值为 JSON 键名，逐字比对客户端键。
-var geminiReqIgnoredTop = []string{
-	"logprobs", "metadata", "parallel_tool_calls", "previous_response_id",
-	"service_tier", "store", "top_logprobs", "user",
+// 用集合（不是切片）：顶层扫描是一次 `ForEach` 分派，逐键查表 O(1)；切片只够
+// 用来「逐键 Get」——那正是要避免的写法（每次 Get 都要把整个对象重扫一遍）。
+var geminiReqIgnoredTop = map[string]bool{
+	"logprobs": true, "metadata": true, "parallel_tool_calls": true,
+	"previous_response_id": true, "service_tier": true, "store": true,
+	"top_logprobs": true, "user": true,
 }
 
 // geminiReqConfig generationConfig 的逐字段累积（只在 finish 时统一发射，故字段
@@ -125,8 +129,12 @@ func (b *geminiReqBuilder) endTurn() {
 	b.open, b.openRole, b.parts = false, "", 0
 }
 
-// part 追加一个 part 载荷（partJSON 是完整对象字面量）；轮未打开时自动开 user 轮。
-func (b *geminiReqBuilder) part(partJSON []byte) {
+// partBegin 准备追加一个 part：轮未打开时自动开 user 轮、处理 part 间逗号。
+// 调用方随后**直接**往 `b.contents` 追加载荷，末尾必须 `partEnd()`。
+//
+// 拆成 begin/end 是为了省掉「先拼进临时 buffer 再整体 append」的一次分配
+// （文本/图片/函数调用都是逐 part 拼接，请求体大时这点很显眼）。
+func (b *geminiReqBuilder) partBegin() {
 	if !b.open {
 		role := b.role
 		if role == "" {
@@ -137,8 +145,16 @@ func (b *geminiReqBuilder) part(partJSON []byte) {
 	if b.parts > 0 {
 		b.contents = append(b.contents, ',')
 	}
+}
+
+// partEnd 收尾一个 part（计数；与 partBegin 成对）。
+func (b *geminiReqBuilder) partEnd() { b.parts++ }
+
+// part 追加一个 part 载荷（partJSON 是完整对象字面量）；轮未打开时自动开 user 轮。
+func (b *geminiReqBuilder) part(partJSON []byte) {
+	b.partBegin()
 	b.contents = append(b.contents, partJSON...)
-	b.parts++
+	b.partEnd()
 }
 
 // partText 文本 part：空文本**不写**（官方空 part 无意义且部分上游 400）。
@@ -152,24 +168,48 @@ func (b *geminiReqBuilder) partText(text string) {
 	b.part(append(p, '}'))
 }
 
+// partTextRaw 文本 part，文本是**已带引号的 JSON 字符串字面量**（来自 gjson 的
+// `Raw`）：直接拼进产物，省掉「解转义 + 重新转义」两次分配。语义等价（上游读的是
+// JSON 值，不是字节形态），转义形态原样保留。
+func (b *geminiReqBuilder) partTextRaw(literal []byte) {
+	if len(literal) <= 2 {
+		return
+	}
+	b.partBegin()
+	b.contents = append(b.contents, `{"text":`...)
+	b.contents = append(b.contents, literal...)
+	b.contents = append(b.contents, '}')
+	b.partEnd()
+}
+
+// systemTextLiteral systemText 的字面量版（入参是已带引号的 JSON 字符串）。
+func (b *geminiReqBuilder) systemTextLiteral(literal []byte) {
+	if len(literal) <= 2 {
+		return
+	}
+	b.sys = append(b.sys, string(literal))
+}
+
 // partInline inlineData part（mimeType 与 data 都由调用方校验过）。
 func (b *geminiReqBuilder) partInline(mime, data string) {
-	p := make([]byte, 0, len(mime)+len(data)+32)
-	p = append(p, `{"inlineData":{"data":`...)
-	p = appendJSONString(p, data)
-	p = append(p, `,"mimeType":`...)
-	p = appendJSONString(p, mime)
-	b.part(append(p, `}}`...))
+	b.partBegin()
+	b.contents = append(b.contents, `{"inlineData":{"data":`...)
+	b.contents = appendJSONString(b.contents, data)
+	b.contents = append(b.contents, `,"mimeType":`...)
+	b.contents = appendJSONString(b.contents, mime)
+	b.contents = append(b.contents, `}}`...)
+	b.partEnd()
 }
 
 // partFunctionCall functionCall part（args 是紧凑 JSON 对象字面量）。
 func (b *geminiReqBuilder) partFunctionCall(name, args string) {
-	p := make([]byte, 0, len(name)+len(args)+32)
-	p = append(p, `{"functionCall":{"args":`...)
-	p = append(p, args...)
-	p = append(p, `,"name":`...)
-	p = appendJSONString(p, name)
-	b.part(append(p, `}}`...))
+	b.partBegin()
+	b.contents = append(b.contents, `{"functionCall":{"args":`...)
+	b.contents = append(b.contents, args...)
+	b.contents = append(b.contents, `,"name":`...)
+	b.contents = appendJSONString(b.contents, name)
+	b.contents = append(b.contents, `}}`...)
+	b.partEnd()
 }
 
 // partFunctionResponse functionResponse part（resp 是紧凑 JSON 字面量）。
@@ -214,6 +254,19 @@ func (b *geminiReqBuilder) setToolMode(mode string, allowed ...string) {
 	}
 }
 
+// appendFieldRaw `appendField` 的字节版：值是**已是完整 JSON 片段**的字节
+// （schema/嵌套对象/数组），避免 `string(b)` 的一次拷贝（finish 里每请求 5~8 次）。
+func appendFieldRaw(out []byte, first *bool, key string, val []byte) []byte {
+	if !*first {
+		out = append(out, ',')
+	}
+	*first = false
+	out = append(out, '"')
+	out = append(out, key...)
+	out = append(out, `":`...)
+	return append(out, val...)
+}
+
 // config 返回累积的 generationConfig 引用（调用方逐字段赋值）。
 func (b *geminiReqBuilder) config() *geminiReqConfig { return &b.cfg }
 
@@ -227,10 +280,10 @@ func (b *geminiReqBuilder) finish() []byte {
 	out = append(out, ']')
 	first := false // contents 已写出 ⇒ 后续字段都带前导逗号
 	if cfg := b.configJSON(); cfg != nil {
-		out = appendField(out, &first, "generationConfig", string(cfg))
+		out = appendFieldRaw(out, &first, "generationConfig", cfg)
 	}
 	if b.model != "" {
-		out = appendField(out, &first, "model", string(appendJSONString(nil, b.model)))
+		out = appendFieldRaw(out, &first, "model", appendJSONString(nil, b.model))
 	}
 	if b.stream {
 		out = appendField(out, &first, "stream", "true")
@@ -238,32 +291,26 @@ func (b *geminiReqBuilder) finish() []byte {
 		out = appendField(out, &first, "stream", "false")
 	}
 	if len(b.sys) > 0 {
-		inst := make([]byte, 0, 64)
-		inst = append(inst, `{"parts":[{"text":`...)
-		inst = appendJoinedTexts(inst, b.sys, systemFoldSep)
-		inst = append(inst, `}]}`...)
-		out = appendField(out, &first, "systemInstruction", string(inst))
+		// 直接写进 out（不再拼临时 buffer）：这些片段都在 contents 之后，必有前导逗号。
+		out = append(out, `,"systemInstruction":{"parts":[{"text":`...)
+		out = appendJoinedTexts(out, b.sys, systemFoldSep)
+		out = append(out, `}]}`...)
 	}
 	if b.mode != "" {
-		tc := make([]byte, 0, 64)
-		tc = append(tc, `{"functionCallingConfig":{`...)
-		tf := true
+		out = append(out, `,"toolConfig":{"functionCallingConfig":{`...)
 		if len(b.allowed) > 0 {
-			tc = append(tc, `"allowedFunctionNames":[`...)
-			tc = append(tc, joinStrings(b.allowed, ",")...)
-			tc = append(tc, ']')
-			tf = false
+			out = append(out, `"allowedFunctionNames":[`...)
+			out = append(out, joinStrings(b.allowed, ",")...)
+			out = append(out, `],`...)
 		}
-		tc = appendField(tc, &tf, "mode", string(appendJSONString(nil, b.mode)))
-		tc = append(tc, `}}`...)
-		out = appendField(out, &first, "toolConfig", string(tc))
+		out = append(out, `"mode":`...)
+		out = appendJSONString(out, b.mode)
+		out = append(out, `}}`...)
 	}
 	if b.nDecls > 0 {
-		tools := make([]byte, 0, 64+len(b.decls))
-		tools = append(tools, `[{"functionDeclarations":[`...)
-		tools = append(tools, b.decls...)
-		tools = append(tools, `]}]`...)
-		out = appendField(out, &first, "tools", string(tools))
+		out = append(out, `,"tools":[{"functionDeclarations":[`...)
+		out = append(out, b.decls...)
+		out = append(out, `]}]`...)
 	}
 	return append(out, '}')
 }
@@ -273,24 +320,32 @@ func (b *geminiReqBuilder) configJSON() []byte {
 	c := &b.cfg
 	var out []byte
 	first := true
-	emit := func(key, val string) {
-		if val == "" {
-			return // 字段缺失 ⇒ 整键缺失（不写空值：上游按 0/空串会有不同语义）
-		}
+	ensure := func() {
 		if out == nil {
 			out = make([]byte, 0, 128)
 			out = append(out, '{')
 		}
+	}
+	emit := func(key, val string) {
+		if val == "" {
+			return // 字段缺失 ⇒ 整键缺失（不写空值：上游按 0/空串会有不同语义）
+		}
+		ensure()
 		out = appendField(out, &first, key, val)
+	}
+	emitRaw := func(key string, val []byte) {
+		if len(val) == 0 {
+			return
+		}
+		ensure()
+		out = appendFieldRaw(out, &first, key, val)
 	}
 	emit("candidateCount", c.candidateCount)
 	emit("frequencyPenalty", c.frequencyPenalty)
 	emit("maxOutputTokens", c.maxOutputTokens)
 	emit("presencePenalty", c.presencePenalty)
 	emit("responseMimeType", c.responseMimeType)
-	if len(c.responseSchema) > 0 {
-		emit("responseSchema", string(c.responseSchema))
-	}
+	emitRaw("responseSchema", c.responseSchema)
 	emit("seed", c.seed)
 	if len(c.stop) > 0 {
 		emit("stopSequences", "["+joinStrings(c.stop, ",")+"]")
@@ -308,40 +363,98 @@ func (b *geminiReqBuilder) configJSON() []byte {
 
 // --- chat 请求 → gemini 请求的 schema 逆变换（单点）---
 
-// geminiSchemaAllowed AI Studio 接受的 OpenAPI 子集schema 关键字（**固定白名单**，
-// 按字典序排列 ⇒ 输出键序确定）。其余键按 geminiSchemaDropKeys 计数后剥离。
-var geminiSchemaAllowed = []string{
-	"anyOf", "default", "description", "enum", "example", "format", "items",
-	"maxItems", "maxLength", "maximum", "minItems", "minLength", "minimum",
-	"nullable", "pattern", "properties", "propertyOrdering", "required", "title", "type",
+// --- schema 白名单两份（方向不同，别统一）---
+
+// geminiSchemaAllowed **出向**白名单（chat/resp/mess → gemini 上游，spec
+// chat-to-gemini §4.4）：AI Studio 接受的 OpenAPI 子集关键字，**按字典序**排列
+// ⇒ 发射键序确定。
+//
+// 与入向白名单 `schemaKeepKeys`（gemini → chat，`gemini_chat_req.go`）的关系：
+// 入向是 T1 冻结的 **16 键**（`geminiSchemaAllowed` 去掉 AI Studio 认、但 T1 的
+// chat 目标不收的 4 键：`example`/`maxLength`/`minLength`/`pattern`），出向是
+// **20 键**。两份都是「AI Studio 接受的子集」，但**方向不同**：入向受目标协议
+// （chat 的 strict 工具 schema）约束，出向只受 AI Studio 约束。因此出向 = 入向
+// ∪ 这 4 键 —— **派生**而非复制字面，键集不会两边漂移；`TestGeminiSchemaWhitelistParity`
+// 钉住「出向 20 / 入向 16 / 出向 ⊃ 入向 / 差集恰为这 4 键」。
+var geminiSchemaOutboundOnly = []string{"example", "maxLength", "minLength", "pattern"}
+
+// geminiSchemaAllowed 见上（20 键、字典序）。
+var geminiSchemaAllowed = func() []string {
+	out := make([]string, 0, len(schemaKeepKeys)+len(geminiSchemaOutboundOnly))
+	for k := range schemaKeepKeys {
+		out = append(out, k)
+	}
+	out = append(out, geminiSchemaOutboundOnly...)
+	slices.Sort(out)
+	return out
+}()
+
+// geminiSchemaAllowedCount 白名单长度（数组边界用常量表达式）。
+const geminiSchemaAllowedCount = 20
+
+// geminiSchemaAllowedIdx 键 → 白名单下标（单次遍历 schema 对象时按此复位发射序）。
+var geminiSchemaAllowedIdx = func() map[string]int {
+	m := make(map[string]int, len(geminiSchemaAllowed))
+	for i, k := range geminiSchemaAllowed {
+		m[k] = i
+	}
+	return m
+}()
+
+// geminiSchemaDroppedFields 已知但 AI Studio 子集不接受的 JSON Schema 关键字 →
+// **固定计数键**（`schema.<key>`）：逐键计数，键名不得取客户端字符串（否则包级
+// 计数表无界）。未知键落 `schemaOtherDropField`（与入向同一个族键常量）。
+var geminiSchemaDroppedFields = map[string]string{
+	"$defs": "schema.$defs", "$id": "schema.$id", "$ref": "schema.$ref",
+	"$schema": "schema.$schema", "additionalProperties": "schema.additionalProperties",
+	"allOf": "schema.allOf", "const": "schema.const",
+	"dependentSchemas": "schema.dependentSchemas", "discriminator": "schema.discriminator",
+	"else": "schema.else", "examples": "schema.examples",
+	"exclusiveMaximum": "schema.exclusiveMaximum", "exclusiveMinimum": "schema.exclusiveMinimum",
+	"if": "schema.if", "not": "schema.not", "oneOf": "schema.oneOf",
+	"patternProperties": "schema.patternProperties", "readOnly": "schema.readOnly",
+	"then": "schema.then", "uniqueItems": "schema.uniqueItems", "writeOnly": "schema.writeOnly",
 }
 
-// geminiSchemaDropKeys 已知但 AI Studio 子集不接受的 JSON Schema 关键字（**固定
-// 21 键**）：逐键计数（`schema.<key>`），未知键落 `schema.other`——键名不得取
-// 客户端字符串（否则包级计数表无界）。
-var geminiSchemaDropKeys = map[string]bool{
-	"$defs": true, "$id": true, "$ref": true, "$schema": true,
-	"additionalProperties": true, "allOf": true, "const": true,
-	"dependentSchemas": true, "discriminator": true, "else": true,
-	"examples": true, "exclusiveMaximum": true, "exclusiveMinimum": true,
-	"if": true, "not": true, "oneOf": true, "patternProperties": true,
-	"readOnly": true, "then": true, "uniqueItems": true, "writeOnly": true,
-}
+// geminiEmptyObjectSchema 零参工具的 schema（`{"type":"OBJECT"}`：Discovery 的
+// `Schema.type` 枚举是大写，spec §4.4 的字面 `object` 是笔误，见报告 D7）。
+const geminiEmptyObjectSchema = `{"type":"OBJECT"}`
 
 // chatSchemaToGemini chat 工具的 JSON Schema → AI Studio 白名单子集（逆变换唯一
 // 实现；工具参数与 responseSchema 共用，禁止各写一份）。
+//
+// **单次 `ForEach` + 下标复位**（不是"按白名单逐键 `Get`"）：白名单 20 项 ⇒ 逐键
+// `Get` 每个 schema 对象要扫 20 遍，工具深的请求会成倍放大；这里一遍扫描把命中
+// 键按下标存进定长数组（`gjson.Result` 是值类型 ⇒ 栈上、零分配），再按白名单
+// 顺序发射（键序仍确定）。被剥离的键在同一次扫描里计数（不再第二遍）。
 func chatSchemaToGemini(v gjson.Result, dir domain.ProtocolConvert) []byte {
 	if !v.IsObject() {
-		return []byte(`{"type":"OBJECT"}`)
+		return []byte(geminiEmptyObjectSchema)
 	}
-	out := make([]byte, 0, 64)
-	first := true
+	var (
+		vals [geminiSchemaAllowedCount]gjson.Result
+		mask uint32
+	)
+	v.ForEach(func(k, sub gjson.Result) bool {
+		if idx, ok := geminiSchemaAllowedIdx[k.Str]; ok {
+			vals[idx], mask = sub, mask|1<<idx
+			return true
+		}
+		if field, ok := geminiSchemaDroppedFields[k.Str]; ok {
+			noteReqDrop(dir, field)
+		} else {
+			noteReqDrop(dir, schemaOtherDropField)
+		}
+		return true
+	})
+	out := make([]byte, 0, 96)
 	out = append(out, '{')
-	for _, key := range geminiSchemaAllowed {
-		f := v.Get(key)
-		if !f.Exists() {
+	first := true
+	for i, key := range geminiSchemaAllowed {
+		if mask&(1<<i) == 0 {
 			continue
 		}
+		f := vals[i]
 		switch key {
 		case "type":
 			if f.Type != gjson.String {
@@ -383,43 +496,9 @@ func chatSchemaToGemini(v gjson.Result, dir domain.ProtocolConvert) []byte {
 			out = appendField(out, &first, key, "["+string(alts)+"]")
 			continue
 		}
-		if !f.IsObject() && !f.IsArray() {
-			out = appendField(out, &first, key, f.Raw)
-			continue
-		}
-		if key == "enum" && f.IsArray() {
-			out = appendField(out, &first, key, f.Raw)
-			continue
-		}
 		out = appendField(out, &first, key, f.Raw)
 	}
-	// 被剥离的键：先扫已知 21 键（固定表 ⇒ 计数键有界），未知键落 schema.other。
-	f := true
-	v.ForEach(func(k, sub gjson.Result) bool {
-		name := k.Str
-		if slicesContains(geminiSchemaAllowed, name) {
-			return true
-		}
-		if geminiSchemaDropKeys[name] {
-			noteReqDrop(dir, "schema."+name)
-		} else {
-			noteReqDrop(dir, "schema.other")
-		}
-		_ = f
-		_ = sub
-		return true
-	})
 	return append(out, '}')
-}
-
-// slicesContains 小切片线性查找（白名单 20 项，热路径可接受；不引 slices 包依赖）。
-func slicesContains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }
 
 // upperJSONType JSON Schema 的小写类型名 → OpenAPI 子集的大写枚举

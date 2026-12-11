@@ -129,6 +129,8 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		defer out.Release()
 		mapper := protoconv.NewStreamMapper(c.dir)
 		var it, ot, cr, cc, cc1h int64
+		// gemini 上游的累计用量状态（逐字段覆盖；其它目标不用它）。
+		var gusage geminiUsageFields
 		// 缓存写 TTL 跨帧状态（spec 2026-12-01-cache-ttl-billing R1.2，仅 Anthropic
 		// target 有信号；其余 target finalize 恒 0）：明细只在 message_start，
 		// delta 只有扁平 total → 帧内只合并，出口 finalize 一次。
@@ -253,11 +255,12 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 						it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 					}
 				case domain.FormatGemini:
-					// gemini 的 usageMetadata 是**累计值**：后到的一律覆盖（不累加），
-					// 缺失的帧保持已取到的值（spec §4.6「字段存在才覆盖」同源）。
-					if gi, go_, gcr, ok := geminiUsage(ev.Data); ok {
-						it, ot, cr = gi, go_, gcr
-					}
+					// gemini 的 usageMetadata 是**累计值**：**逐字段**存在才覆盖、
+					// 缺失保持（spec §4.6）。用一个"对象存在"开关是错的：末帧只回
+					// promptTokenCount 会把已见到的输出清零（少收），缺
+					// cachedContentTokenCount 会把净额还原成 gross（多收）。
+					gusage.merge(geminiUsage(ev.Data))
+					it, ot, cr = gusage.tuple()
 				}
 				// 续接入队（W4）：Codex 凭据在上方已分流到 callConvertedCodexResponses，
 				// 此处只有 API key 账号；Codex 不绑定续接。
@@ -434,7 +437,8 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	case domain.FormatOpenAIChat:
 		it, ot, cr, cc = chatUsageFromResponse(data)
 	case domain.FormatGemini:
-		it, ot, cr, _ = geminiUsage(data)
+		// 非流式：一个体就是全部 → 直接取归一结果（拦截响应已在提取层记 0）。
+		it, ot, cr = geminiUsage(data).tuple()
 	default:
 		it, ot, cr, cc = responsesUsageFromResponse(data)
 	}
@@ -585,6 +589,12 @@ func stripGeminiEnvelope(body []byte) []byte {
 	if len(body) == 0 {
 		return body
 	}
+	// 两次 `sjson.DeleteBytes` = 两次整 body 复制（大 image_url data URL 时会到 MB
+	// 级）。**为什么接受**：① sjson 没有多路径删除的公开 API，`{"a","b"}` / `|` 都不是
+	// 它的路径语法（手写顶层键过滤就是热路径上的 JSON 手术，比两次复制更容易出错）；
+	// ② 这份 body 本来就在内存里（转换产物），复制是 O(n) 常数因子的搬运，不是放大；
+	// ③ 第一次删除后的 body 更短，第二次复制更小。若将来出现超大请求的实测证据，
+	// 再在 domain 层抽一个「顶层键过滤器」单点（三向共用），不要在传输层就地手写。
 	if out, err := sjson.DeleteBytes(body, "model"); err == nil {
 		body = out
 	}

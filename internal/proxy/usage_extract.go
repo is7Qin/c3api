@@ -635,36 +635,101 @@ func chatUsageFromResponse(data []byte) (it, ot, cr, cc int64) {
 
 // gemini 用量键（spec chat-to-gemini §4.3/§4.6）
 var (
-	geminiUsageKeyBytes      = []byte("usageMetadata")
-	geminiPromptKeyBytes     = []byte("promptTokenCount")
-	geminiCandidatesKeyBytes = []byte("candidatesTokenCount")
-	geminiThoughtsKeyBytes   = []byte("thoughtsTokenCount")
-	geminiCachedContentKey   = []byte("cachedContentTokenCount")
+	geminiUsageKeyBytes       = []byte("usageMetadata")
+	geminiPromptKeyBytes      = []byte("promptTokenCount")
+	geminiCandidatesKeyBytes  = []byte("candidatesTokenCount")
+	geminiThoughtsKeyBytes    = []byte("thoughtsTokenCount")
+	geminiCachedContentKey    = []byte("cachedContentTokenCount")
+	geminiCandidatesArrKey    = []byte(`"candidates":`)
+	geminiBlockReasonKeyBytes = []byte("blockReason")
 )
 
+// geminiUsageFields gemini 上游 `usageMetadata` 的**逐字段**提取结果。
+//
+// 为什么不是 `(it, ot, cr, ok)`：`usageMetadata` 是**累计值快照**，流式每帧只带
+// 变化的键。用"对象存在"当开关会把缺失键读成归零：
+//   - 帧1 `{prompt:1000, candidates:500}` + 帧2 `{prompt:1000}` ⇒ 少收 500 输出；
+//   - 帧1 带 `cachedContentTokenCount:800`、帧2 无该键 ⇒ 净额 200 变 1000（多收 800 输入）；
+//   - 任一帧 `"usageMetadata":{}` ⇒ 三值全清零。
+//
+// 因此提取层给"存在位"，由调用方决定叠加语义：非流式直接 `tuple()`；流式用
+// `merge` 逐字段覆盖（见 `caller_converted.go` 的 gemini case）。
+type geminiUsageFields struct {
+	prompt int64 // promptTokenCount（gross）
+	out    int64 // candidatesTokenCount + thoughtsTokenCount
+	cached int64 // cachedContentTokenCount
+
+	hasPrompt bool
+	hasOutput bool
+	hasCached bool
+}
+
+// any 是否提到了任何用量字段（流式据此决定要不要赋值）。
+func (g geminiUsageFields) any() bool {
+	return g.hasPrompt || g.hasOutput || g.hasCached
+}
+
+// merge 把一帧的用量**按字段**叠加进累计状态（存在才覆盖，缺失保持）。
+func (g *geminiUsageFields) merge(next geminiUsageFields) {
+	if next.hasPrompt {
+		g.prompt, g.hasPrompt = next.prompt, true
+	}
+	if next.hasOutput {
+		g.out, g.hasOutput = next.out, true
+	}
+	if next.hasCached {
+		g.cached, g.hasCached = next.cached, true
+	}
+}
+
+// tuple 出口归一：输入折净额（input − cached），输出与缓存分量原样返回。
+func (g geminiUsageFields) tuple() (it, ot, cr int64) {
+	cr = clampCacheCount(g.cached)
+	return deductCacheTokens(g.prompt, cr, 0), g.out, cr
+}
+
 // geminiUsage 是 gemini 上游用量的**唯一**提取实现（非流式与流式同一个函数：
-// 两者读的是同一个 `usageMetadata` 对象，差别只在调用点是否覆盖）。
+// 两者读的是同一个 `usageMetadata` 对象，差别只在调用点是否逐字段覆盖）。
 //
 // 口径（三条反向共用）：
-//   - `promptTokenCount` 是 **gross**（官方注释即"含缓存"）⇒ 出口照既有四读点用
+//   - `promptTokenCount` 是 **gross**（官方注释即"含缓存"）⇒ `tuple()` 用
 //     `deductCacheTokens` 折成净额，缓存分量另行返回；
 //   - 输出 = `candidatesTokenCount + thoughtsTokenCount`（思考 token 是输出的
 //     一部分，上游单列但计费口径包含它）；
-//   - `cachedContentTokenCount` 是缓存命中（读取处 clampCacheCount 归一）；
-//   - 上游 `totalTokenCount` **不提取**（total 唯一计算点在 buildLog）。
+//   - `cachedContentTokenCount` 是缓存命中（`clampCacheCount` 归一）；
+//   - 上游 `totalTokenCount` **不提取**（total 唯一计算点在 buildLog，见报告 D8）。
+//
+// **拦截响应计 0**（spec §4.3/§4.5）：`promptFeedback.blockReason` 存在且整包无
+// `candidates` ⇒ 上游没产出任何 token，返回"显式零"（三个存在位都置真但值为 0），
+// 让流式累计状态也被清零；否则会把 `usageMetadata.promptTokenCount` 当消耗收钱。
 //
 // 用字节扫描而不是 gjson：本文件的不变量是「Anthropic 路径零 gjson」且只有两个
 // chat/responses 读点保留 gjson 路径（legacy_helpers_gate_test 钉住），流式这里
 // 又是每帧热路径——`usageInterval` + `scanFieldInt64` 与 chat 流式同源、零分配。
-func geminiUsage(data []byte) (it, ot, cr int64, ok bool) {
+func geminiUsage(data []byte) geminiUsageFields {
+	if bytes.Contains(data, geminiBlockReasonKeyBytes) && !bytes.Contains(data, geminiCandidatesArrKey) {
+		// 拦截：无候选内容，用量记 0（存在位全真 = "本帧明确声明零消耗"）。
+		return geminiUsageFields{hasPrompt: true, hasOutput: true, hasCached: true}
+	}
 	raw, ok := usageInterval(data, geminiUsageKeyBytes)
 	if !ok {
-		return 0, 0, 0, false
+		return geminiUsageFields{}
 	}
-	it = scanFieldInt64(raw, geminiPromptKeyBytes)
-	ot = scanFieldInt64(raw, geminiCandidatesKeyBytes) + scanFieldInt64(raw, geminiThoughtsKeyBytes)
-	cr = clampCacheCount(scanFieldInt64(raw, geminiCachedContentKey))
-	return deductCacheTokens(it, cr, 0), ot, cr, true
+	var g geminiUsageFields
+	if bytes.Contains(raw, geminiPromptKeyBytes) {
+		g.prompt, g.hasPrompt = scanFieldInt64(raw, geminiPromptKeyBytes), true
+	}
+	if bytes.Contains(raw, geminiCandidatesKeyBytes) {
+		g.out, g.hasOutput = scanFieldInt64(raw, geminiCandidatesKeyBytes), true
+	}
+	if bytes.Contains(raw, geminiThoughtsKeyBytes) {
+		g.out += scanFieldInt64(raw, geminiThoughtsKeyBytes)
+		g.hasOutput = true
+	}
+	if bytes.Contains(raw, geminiCachedContentKey) {
+		g.cached, g.hasCached = scanFieldInt64(raw, geminiCachedContentKey), true
+	}
+	return g
 }
 
 // responsesUsageFromResponse 非流式 Responses 响应用量：读上游原始 JSON 字节
