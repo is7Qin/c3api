@@ -108,21 +108,21 @@ func (m *StreamMapper) gemRespFinished(src geminiSource) bool {
 		return false
 	}
 	m.reason = fin
-	// 多候选在本帧出现 ⇒ 折叠计数（只在出现的那一帧计一次即可：计数器是
-	// 「发生过」语义，不是每帧语义）。
-	if len(src.candidates) > 1 {
-		noteRespDrop(m.dir, geminiRespDropCandidatesNonzero)
-	}
 	return true
 }
 
 // geminiRespCandidateFrames candidates[0] 的增量帧。
 //
 // 多候选只取 `candidates[0]`（resp 客户端没有 `n` 载体），其余候选的**内容**丢弃、
-// 计数一次 `candidates_nonzero`（在 `gemRespFinished`/非流式处计）。
+// 计数 `candidates_nonzero`。计数点在**出现多候选的那一帧**（与本文件同族的 mess
+// 叶 `gemMessCandidateFrames`、chat 叶口径一致）——不能挂在 `finishReason` 帧上：
+// 上游可以在**非终帧**回多候选（末帧只留 1 个），那样 resp 面就漏计（B 侧评审）。
 func (m *StreamMapper) geminiRespCandidateFrames(src geminiSource) []byte {
 	if len(src.candidates) == 0 {
 		return nil
+	}
+	if len(src.candidates) > 1 {
+		noteRespDrop(m.dir, geminiRespDropCandidatesNonzero)
 	}
 	c := src.candidates[0]
 	var out []byte

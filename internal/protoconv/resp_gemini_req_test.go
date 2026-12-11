@@ -40,6 +40,28 @@ func TestRespToGeminiRequestText(t *testing.T) {
 	require.Empty(t, DropCounts(), "文本 format 是 resp 的缺省形态，不该产生任何丢弃计数")
 }
 
+// TestRespToGeminiRequestEmptyInput A18 正例：空 `input`（空串/空数组/缺省）不得
+// panic，产出空 `contents`（gemini 对空 contents 宽容，probe/计费仍从 `model` 取
+// 模型；本地不发明 400——与 `resp→chat` 的"空历史照转"同口径）。
+func TestRespToGeminiRequestEmptyInput(t *testing.T) {
+	for _, tc := range []struct{ name, in string }{
+		{"empty string", `{"model":"m","input":""}`},
+		{"empty array", `{"model":"m","input":[]}`},
+		{"null", `{"model":"m","input":null}`},
+		{"absent", `{"model":"m"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetDropCounts()
+			out, err := ConvertRequest([]byte(tc.in), respGeminiDir)
+			require.NoError(t, err, tc.name+"：空输入不是错误")
+			require.Equal(t,
+				`{"contents":[],"model":"m","stream":false}`,
+				string(out), tc.name+"：空 contents 的字节级产物")
+			require.Empty(t, DropCounts(), tc.name+"：空输入不产丢弃计数")
+		})
+	}
+}
+
 // TestRespToGeminiRequestInputItems §4.3 的 input[] 逐 item 形态：reasoning 不回放
 // （计 reasoning_replay）、message 逐 part、function_call → functionCall、
 // function_call_output → functionResponse（**必须与前面的调用同轮**）。
@@ -179,8 +201,9 @@ func TestRespToGeminiRequestTextFormat(t *testing.T) {
 // TestRespToGeminiRequestRejectsStateful §4.3 的 400 面：有状态字段无载体 ⇒
 // **整请求** ErrStatefulFields（不许静默丢；客户端可据此改用无状态调用）。
 //
-// 计数口径按 spec：只有**非空 prompt**（模板化输入）要在拒绝前计一次
-// `prompt_rejected`——`previous_response_id` 等纯指针没有"内容被丢"这回事，不计数。
+// 计数口径按 spec（errata E3）：只有 `prompt` 要在拒绝前计一次 `prompt_rejected`
+// ——`previous_response_id` 等纯指针没有"内容被丢"这回事，不计数；`prompt` 的判据
+// 是**存在且非 null**（对象/字符串/数组一视同仁）。
 func TestRespToGeminiRequestRejectsStateful(t *testing.T) {
 	for _, key := range []string{"previous_response_id", "conversation", "context_management"} {
 		t.Run(key, func(t *testing.T) {
@@ -197,13 +220,34 @@ func TestRespToGeminiRequestRejectsStateful(t *testing.T) {
 		})
 	}
 	t.Run("prompt", func(t *testing.T) {
-		ResetDropCounts()
-		body := `{"model":"m","prompt":{"id":"pmpl_1","variables":{"a":"b"}}}`
-		out, err := ConvertRequest([]byte(body), respGeminiDir)
-		require.ErrorIs(t, err, ErrStatefulFields, "非空 prompt 必须整请求拒绝")
-		require.Nil(t, out)
-		require.Equal(t, int64(1), DropCounts()[respDropKey("prompt_rejected")],
-			"非空 prompt 拒绝前必须留痕（模板请求对上游不可见）")
+		// errata E3（A 侧评审 A-F5）：判据是「`prompt` 存在且非 null」——对象/字符串/
+		// 数组一律 400 且各计一次 `prompt_rejected`（非对象形态**不再**静默放行，
+		// 否则字符串/数组形态的模板请求会以「模型突然变笨」告终）。
+		cases := []struct{ name, val string }{
+			{"object", `{"id":"pmpl_1","variables":{"a":"b"}}`},
+			{"string", `"pmpl_1"`},
+			{"array", `[{"type":"message","role":"user","content":"x"}]`},
+			{"empty_string", `""`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ResetDropCounts()
+				body := `{"model":"m","prompt":` + tc.val + `}`
+				out, err := ConvertRequest([]byte(body), respGeminiDir)
+				require.ErrorIs(t, err, ErrStatefulFields, "prompt（%s 形态）必须整请求拒绝", tc.name)
+				require.Nil(t, out)
+				require.Equal(t, int64(1), DropCounts()[respDropKey("prompt_rejected")],
+					"prompt（%s 形态）拒绝前必须留痕（模板请求对上游不可见）", tc.name)
+			})
+		}
+		// `null` = 显式清空 ⇒ 等价于没传：放行且不计数。
+		t.Run("null_allowed", func(t *testing.T) {
+			ResetDropCounts()
+			out, err := ConvertRequest([]byte(`{"model":"m","input":"x","prompt":null}`), respGeminiDir)
+			require.NoError(t, err)
+			require.NotEmpty(t, out)
+			require.Zero(t, DropCounts()[respDropKey("prompt_rejected")], "null 不是模板请求")
+		})
 	})
 }
 
@@ -335,10 +379,20 @@ func TestRespToGeminiRequestBudget(t *testing.T) {
 
 // TestGeminiClampBudgetParity A5：`geminiClampBudget` 与 `thinkingBudgetFor`
 // 在**同一条 effort 上必须全等**（两份表等于两个真相源；钳位公式只许一处口径）。
+//
+// 定义域**从 `thinkingBudgetByEffort` 本身枚举**（A 侧评审 A-F1）：硬编码档位清单
+// 在表新增键（如 `xhigh`/`max`）时会静默失守——parity 断言看起来还在跑，新档位却
+// 从未被比较过。`bogus` 是「表外值」的对照组，保留。
 func TestGeminiClampBudgetParity(t *testing.T) {
 	// parity 的定义域是 **maxTokens > 0**（effort 路径的可用区间）：`maxTokens <= 0`
 	// 时两条路径**有意**分叉（§11-13 裁决，见下），不在 parity 范围内。
-	for _, effort := range []string{"low", "medium", "high", "bogus"} {
+	efforts := make([]string, 0, len(thinkingBudgetByEffort)+1)
+	for effort := range thinkingBudgetByEffort {
+		efforts = append(efforts, effort)
+	}
+	require.Len(t, efforts, 5, "表有 5 个档位（low/medium/high/xhigh/max）——少一个说明表被改过，parity 覆盖面随之变化")
+	efforts = append(efforts, "bogus") // 表外值：两条路径都必须「不开启」
+	for _, effort := range efforts {
 		for _, maxTokens := range []int64{1, 1023, 1024, 1025, 2048, 4096, 8192, 16384, 65536} {
 			want, wantOK := thinkingBudgetFor(effort, maxTokens)
 			got, gotOK := geminiClampBudget(budgetForEffort(effort), maxTokens)

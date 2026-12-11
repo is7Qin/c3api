@@ -151,17 +151,26 @@
     `TestContentModelProdSurface` 白名单同步到 19 项）。`MALFORMED_FUNCTION_CALL` /
     `UNEXPECTED_TOOL_CALL` / `TOO_MANY_TOOL_CALLS` 落 `completed`+`finish_reason_tool_anomaly`（不是
     `tool_use`），降级族 6 值落 `finish_reason_degraded`；`hasToolCall=true` 时 mess 面优先 `tool_use`。
-  - **请求侧丢弃键（两源，`req` 面）**：resp —— `encrypted_content`、`reasoning_replay`、`image_file`
-    （`file_id`）、`input_file`、`item_unknown`、`part_type`、`tool_custom`、`text_format_invalid`、
-    `tool_choice_unsupported`、`parallel_tool_calls`、`response_format`、`top_k`、`stream_options`、
-    `prompt_rejected`（**非空 `prompt` 先计一次再整请求 400**，指针字段 `previous_response_id`/
-    `conversation`/`context_management` 只 400 不计数）；mess —— `thinking_replay`（assistant 的
-    `thinking`/`redacted_thinking` 块）、`system_block`（非首块 system 折叠）、`document`、
-    `image_empty`、`image_source`（未知 `source.type`）、`asst_image`、`tool_result_block`、
-    `server_tool_use`（非 custom 工具）、`stop_truncated`（`stop_sequences` 钳 5）、`messages_empty`、
-    `block_unknown`、`tool_result_orphan`、`tool_arguments_nonjson`。两源共用的两义拆解键：
-    `reasoning_effort`（档位不在表）、`thinking_budget_too_small`（钳后 <1024 或 `maxTokens<=0`）、
-    `thinking_budget_clamped`（值被压过）、`image_url_remote`、`image_data_mime`、`role`。
+  - **请求侧丢弃键（两源，`req` 面；清单按代码事实，`grep 'geminiReqDrop\w*'` 可复核）**：
+    resp —— `encrypted_content`、`reasoning_replay`、`image_file`（`file_id`）、`input_file`、
+    `item_unknown`、`part_type`、`tool_custom`、`text_format_invalid`、`tool_choice_unsupported`、
+    `parallel_tool_calls`、`prompt_rejected`（**`prompt` 存在且非 null 即计一次再整请求 400**，
+    对象/字符串/数组一视同仁，只有 `null` 放行——errata E3；指针字段 `previous_response_id`/
+    `conversation`/`context_management` 只 400 不计数）。
+    mess —— `thinking_replay`（assistant 的 `thinking`/`redacted_thinking` 块）、`system_block`
+    （非首块 system 折叠）、`document`、`image_empty`、`image_file`（`source.type=file` 的图片）、
+    `image_source`（未知 `source.type`）、`asst_image`、`tool_result_block`、`server_tool_use`
+    （非 custom 工具）、`stop_truncated`（`stop_sequences` 钳 5）、`messages_empty`、`block_unknown`、
+    `tool_result_orphan`、`tool_arguments_nonjson`。
+    两源共用/各自面共用的两义拆解键：`reasoning_effort`（档位不在表，**chat 面也用**）、
+    `thinking_budget_too_small`（钳后 <1024 或 `maxTokens<=0`）、`thinking_budget_clamped`
+    （值被压过）、`image_url_remote`、`image_data_mime`、`role`（**chat/resp 面**）、
+    `part_type`（**chat/resp 面**）。
+    **`top_k` / `response_format` / `stream_options` / `tool_type` 不在这两源面**：`top_k` 与
+    `stream_options` 只有 chat 源发（`chat_gemini_req.go`）、`response_format` 只有 mess 源发
+    （`mess_gemini_req.go`；resp 的结构化输出走 `text.format` ⇒ `text_format_invalid`）、
+    `tool_type` 是 chat 源的族键（resp 的非 function 工具归 `tool_custom`、mess 归
+    `server_tool_use`）——把 keys 归错面会让人按错误的方向查线上计数。
     **键是固定字面量，客户端字节（角色名/块类型名/工具名）永不入键**。
   - **响应侧丢弃键（两源，`resp` 面）**：既有 `parts_*` / `thought_signature` /
     `prompt_feedback_block` / `done_marker` / `finish_reason_tool_anomaly` /

@@ -61,18 +61,17 @@ var respGeminiStatefulFields = []string{
 // rejectRespGeminiStateful 有状态字段整请求拒绝（复用 `ErrStatefulFields` 与 proxy
 // 的 400 分类，**不新增 sentinel**）。
 //
-// 与 `rejectRespStateful` 的差别只有一处：非空 `prompt`（模板化输入）要先计一次
+// `prompt` 与其它字段的差别：它带**内容**（模板化输入），先计一次
 // `prompt_rejected` 再拒 —— 模板展开后的内容在上游眼里不可区分，运营需要看到
-// "这一单其实是模板请求"（spec §4.3 表的尾行）。
+// "这一单其实是模板请求"（spec §4.3 表的尾行 / errata E3）。**判据是「存在且非
+// null」**（对象/字符串/数组一视同仁）：`{"id":…}` 对象、指向模板的字符串、
+// 数组形态都是模板请求；只有 `null`（= 显式清空）等价于没传。非对象形态**不再**
+// 静默放行（A 侧评审：那会让字符串/数组形态的模板请求以「模型变笨」告终）。
 func rejectRespGeminiStateful(root gjson.Result) error {
 	hit := false
 	for _, f := range respGeminiStatefulFields {
 		v := fieldRaw(root, f)
 		if !v.Exists() || v.Type == gjson.Null {
-			continue
-		}
-		if f == "prompt" && !v.IsObject() {
-			// 非对象/空串形态的 prompt 没有任何可展开内容，等价于没传。
 			continue
 		}
 		if f == "prompt" {
