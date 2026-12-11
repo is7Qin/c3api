@@ -151,10 +151,10 @@ func TestProbeThresholdColumnDropped(t *testing.T) {
 		// 这里只能比、不能改。
 		got, err := Inspect(ctx, db)
 		require.NoError(t, err)
-		want, err := Snapshot("0015")
+		want, err := Snapshot(headSnapshotTag(t))
 		require.NoError(t, err)
 		require.Equal(t, want.Static, got.Static,
-			"0015 快照必须与空库跑到 head 的 catalog 逐字节相等（重跑生成器）")
+			"head 快照必须与空库跑到 head 的 catalog 逐字节相等（重跑生成器）")
 	})
 
 	t.Run("down 在合法大阈值上仍能复原（numeric 空间钳制）", func(t *testing.T) {
@@ -173,9 +173,9 @@ VALUES (0, 'huge-label', 'm', 'p', 60, 'answer', 3,
 		_, err = Up(ctx, db, UpOptions{AllowContract: true})
 		require.NoError(t, err, "0013 必须能删掉带存量数据的列")
 
-		// head 是 15：先回滚 0015/0014 两条 contract 之后的 expand（只删自己加的列，
-		// 与本用例无关），才轮到 0013 的 down 面对「label 阈值 = 1e11」这个合法输入。
-		for _, want := range []int64{15, 14} {
+		// head 是 16：先回滚 0016/0015/0014 三条 contract 之后的 expand（只删自己建的表/
+		// 列，与本用例无关），才轮到 0013 的 down 面对「label 阈值 = 1e11」这个合法输入。
+		for _, want := range []int64{16, 15, 14} {
 			rolledExpand, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 			require.NoError(t, err)
 			require.Len(t, rolledExpand.Rolled, 1)

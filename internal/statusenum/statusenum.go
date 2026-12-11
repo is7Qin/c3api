@@ -88,3 +88,39 @@ func (s RedemptionStatus) Valid() bool {
 	}
 	return false
 }
+
+// OrgStatus 组织生命周期状态（organizations.status）。active = 正常；disabled =
+// kill switch（组织的授予与倍率权益整体失效，P3 起还会在付款决议首判）。
+type OrgStatus string
+
+const (
+	OrgStatusActive   OrgStatus = "active"
+	OrgStatusDisabled OrgStatus = "disabled"
+)
+
+// Valid 报告 s 是否是已知的组织状态。
+func (s OrgStatus) Valid() bool {
+	switch s {
+	case OrgStatusActive, OrgStatusDisabled:
+		return true
+	}
+	return false
+}
+
+// OrgMembershipStatus 组织成员状态（org_members.status）。removed = 软移除：
+// 成员行保留（审计与重新入组的锚），但不再算成员、不参与倍率装载。
+type OrgMembershipStatus string
+
+const (
+	OrgMembershipStatusActive  OrgMembershipStatus = "active"
+	OrgMembershipStatusRemoved OrgMembershipStatus = "removed"
+)
+
+// Valid 报告 s 是否是已知的成员状态。
+func (s OrgMembershipStatus) Valid() bool {
+	switch s {
+	case OrgMembershipStatusActive, OrgMembershipStatusRemoved:
+		return true
+	}
+	return false
+}

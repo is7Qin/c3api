@@ -148,9 +148,9 @@ func TestProbeLegacyColumnsDropped(t *testing.T) {
 	// head 快照与真实库一致（快照是 generator 产物，这里只作交叉验证）。
 	got, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	want, err := Snapshot("0015")
+	want, err := Snapshot(headSnapshotTag(t))
 	require.NoError(t, err)
-	require.Equal(t, want.Static, got.Static, "head 必须与 0015 快照逐字节相等")
+	require.Equal(t, want.Static, got.Static, "head 必须与 head 快照逐字节相等")
 	for _, line := range got.Lines() {
 		require.NotContains(t, line, "probe_rule_state|outcome|")
 		require.NotContains(t, line, "probe_rules|name=group_id|")
@@ -206,6 +206,19 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	require.NotEmpty(t, catalog.Missing(atExpand12, atHead), "前提：0013 真的删了对象")
+
+	// —— down 段零：回滚 head 上的最后一条纯 expand（0016，组织政策轴三表）⇒
+	// 逐字节回到 **0015 冻结快照**（down 只 DROP 表，不重建列 ⇒ 剩余 attnum 不漂移）——
+	rolled16, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled16.Rolled, 1)
+	require.Equal(t, int64(16), rolled16.Rolled[0].Version, "回滚的是 0016")
+	after0016, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	frozen0015, err := Snapshot("0015")
+	require.NoError(t, err)
+	require.Equal(t, frozen0015.Static, after0016.Static,
+		"0016 的 down 必须把 catalog 逐字节复原到 0015 冻结快照")
 
 	// —— down 段一：回滚 0015（usage_logs 表尾两列）⇒ 逐字节回到 at0014 ——
 	rolled15, err := Down(ctx, db, DownOptions{AllowDestructive: true})

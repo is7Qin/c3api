@@ -208,13 +208,20 @@ type gateStatusEntity struct {
 	value string
 }
 
-// gateStatusEntities 是 4 组 status 枚举对应的实体表与权威值。CREATE TABLE 的
+// gateStatusEntities 是 6 组 status 枚举对应的实体表与权威值。CREATE TABLE 的
 // DEFAULT 与 ALTER ... SET DEFAULT 两条写入路径共用这份映射，避免两处各写一份。
+//
+// 0006 之后新增的两组来自组织政策轴（0016）：organizations 是 active/disabled、
+// org_members 是 active/removed（removed 是本门第一次出现的词）。两者的列名在
+// 0016 里写成带双引号的 "status" —— gateStatusDefaultRe 逐字要求引号形态，
+// 不带引号「登记即红」。
 var gateStatusEntities = []gateStatusEntity{
 	{"users", string(statusenum.UserStatusActive)},
 	{"keys", string(statusenum.KeyStatusActive)},
 	{"management_keys", string(statusenum.ManagementKeyStatusActive)},
 	{"redemption_codes", string(statusenum.RedemptionStatusActive)},
+	{"organizations", string(statusenum.OrgStatusActive)},
+	{"org_members", string(statusenum.OrgMembershipStatusActive)},
 }
 
 // TestMigrationStatusDefaultsMatchDomain 门禁 (b)：基线 DDL 里 4 张实体表的

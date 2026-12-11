@@ -176,6 +176,16 @@ func Head() (version int64, phase string) {
 //     迁移号让位说明：本功能原编号 0012/0013 与远端已发布的 probe 迁移撞车，合并时
 //     统一重编号为 0014/0015（内容不变）——迁移号全局串行，同一个 version 在 ledger
 //     里只能对应一种 schema 变更。
+//   - 16 = `0016_org_policy`（`organizations` / `org_members` /
+//     `org_group_assignments` 三张表，组织政策轴）。判据与 7/8/9 同型：三张表是
+//     raw SQL 面（**不建 ent 实体**），ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
+//     请求路径的倍率装载在**启动装配期**无条件读 `org_group_assignments` /
+//     `org_members`（billing 的 multipliers 装载路径 `loadMultiplierView`，随
+//     Reload/ReloadMultipliers 一起跑），head<16 的库上就是 42P01 ⇒ 倍率快照 nil ⇒
+//     组织专属倍率静默失效（用户覆盖与组默认还在，症状是「配了组织倍率但一点效果
+//     没有」）。因此必须启动门拦成 readonly，而不是运行期静默降级。
+//     0016 是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、`DBHead`
+//     前进到 16；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -184,7 +194,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 15
+const RequiredVersion int64 = 16
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -205,10 +215,12 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0013" 是 0013 跑完时的历史冻结 shape（0001 … 0013，labels 落库 + 阈值列已被
 //     contract 删除）。0012 没有独立快照：它是纯 expand，形状由 0013 的历史快照反向
 //     覆盖（0013 的 down 链回到 0012 时按 atExpand12 运行期捕获比对，见 runner_pg_test.go）。
-//   - "0015" 是当前 head 的完整 shape（0001 … 0015：0014 的 price_entries 1h 价列 +
-//     0015 的 usage_logs 两列 1h 缓存写事实）。0014 同样没有独立快照：纯 expand 的形状
-//     由 0015 的 head 快照反向覆盖（0014 的 down 链回到 0013 时按 atHead13 运行期捕获
-//     比对，见 runner_pg_test.go）。
+//   - "0015" 是 0015 跑完时的历史冻结 shape（0001 … 0015：0014 的 price_entries 1h
+//     价列 + 0015 的 usage_logs 两列 1h 缓存写事实）。0014 没有独立快照：纯 expand 的
+//     形状由 0015 的历史快照反向覆盖（0014 的 down 链回到 0013 时按 atHead13 运行期
+//     捕获比对，见 runner_pg_test.go）。
+//   - "0016" 是当前 head 的完整 shape（0001 … 0016：0016 的组织政策轴三表
+//     organizations / org_members / org_group_assignments + 两个部分唯一索引）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -368,9 +380,9 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0013" 历史冻结、"0015" 当前 head；"0012"/"0014" 不冻结快照文件，中间
-	// 形状由 runner_pg_test 的 `Up(Target:12)` / `Up(Target:14)` 捕获）：
-	// 账本空 + 有 schema 时，当前 catalog 必须与该快照逐对象相等。
+	// "0003" … "0013" 历史冻结、"0015" 0015 形状、"0016" 当前 head；"0012"/"0014"
+	// 不冻结快照文件，中间形状由 runner_pg_test 的 `Up(Target:12)` / `Up(Target:14)`
+	// 捕获）：账本空 + 有 schema 时，当前 catalog 必须与该快照逐对象相等。
 	Snapshot string
 	// SchemaVersion 是 settings.schema_version 的期望值。非空且库里存了别的值
 	// 即判定「账本丢失」并拒绝。

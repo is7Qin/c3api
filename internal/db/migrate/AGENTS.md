@@ -82,9 +82,24 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   当前形状由 `repository/partition.go` 的 bootstrap-only 幂等 ALTER 补齐，与迁移文本
   逐字互锚在 `TestUsageLogCacheTTLAlterMatchesMigration`）。原编号 0013，同样因撞车
   重编号为 0015（内容不变）。
-- **`RequiredVersion` 已抬到 15**（0014 的 price_entries 列 + 0015 的 usage_logs 两列都是
-  请求路径真的读写）。`head<15` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑
-  补齐）。**`DBContract` 停在 13**：0014/0015 都是 0013 contract 之后的连续 expand ⇒
-  `DBContract=13 ≠ DBHead=15`，兼容判定 `db_contract == binary_contract` 不变；head 快照
-  是 `testdata/0015.catalog.txt`（0014 的中间形状不冻结文件，由 `runner_pg_test.go` 的
-  `Up(Target:14)` 捕获）。
+- **`RequiredVersion` 已抬到 16**（0014 的 price_entries 列 + 0015 的 usage_logs 两列 +
+  0016 的组织政策轴三表都是请求路径/启动装配期真的读写）。`head<16` 的库一律启动门判
+  readonly（安全态，`-migrate up` 重跑补齐）。**`DBContract` 停在 13**：0014/0015/0016
+  都是 0013 contract 之后的连续 expand ⇒ `DBContract=13 ≠ DBHead=16`，兼容判定
+  `db_contract == binary_contract` 不变；head 快照是 `testdata/0016.catalog.txt`
+  （0014 的中间形状不冻结文件，由 `runner_pg_test.go` 的 `Up(Target:14)` 捕获；0015 的
+  形状自本版起成为**历史冻结**快照，down 链按它逐字节比对）。
+- 0016（`org_policy`，**expand**）建组织政策轴三表 `organizations` / `org_members` /
+  `org_group_assignments`（spec 2026-12-12-org-shared-balance §4.2，P1）。与 0007/0009
+  同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
+  **为什么抬水位**：倍率装载在**启动装配期**无条件读后两张表（`billing` 的
+  `loadMultiplierView`，随 multipliers 装载路径一起跑），head<16 的库上就是 42P01 ⇒
+  政策快照 nil ⇒ 组织专属倍率静默失效（用户覆盖与组默认还在，症状是「配了但不生效」）。
+  三张表都是普通表 `relkind='r'`，**不**入 `catalog.PartitionParents`。
+  两个**部分**唯一索引是结构约束：`org_members_active_user`（V1 单组织——放开多组织
+  只能走 `_contract` 删索引，部分唯一索引不是 expand 变更）与 `org_members_one_owner`
+  （一个组织同时只有一个 active owner）；两个 PK 是表约束，不另建索引。
+  ⚠ `"status"` 列名**必须带双引号**：`internal/ent/schema/status_literal_gate_test.go`
+  的 `gateStatusDefaultRe` 逐字要求引号形态，登记进 `gateStatusEntities`（新增
+  `statusenum.OrgStatus{active,disabled}` / `OrgMembershipStatus{active,removed}`）之后
+  不带引号「登记即红」；`gateAlterStatusDefaultRe` 用的是可选引号形态，两者别混。
