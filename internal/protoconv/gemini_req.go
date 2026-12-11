@@ -392,20 +392,21 @@ func (b *geminiReqBuilder) partFunctionResponse(name, resp string) {
 }
 
 // addToolDecl 一条 functionDeclarations 元素（params 是原始 JSON schema）。
+//
+// 三键一律经 `appendKey` 走**同一个** `f` 首字段标志：手写 `"name"` 会漏掉
+// description 之后的逗号（`{"description":"x""name":…}` ⇒ 非法 JSON ⇒ 上游 400）。
+// 键序 description < name < parameters 与 finish 的字典序口径一致；值直接
+// `appendJSONString` 进 `d`（不先开临时 buffer），保持 0 额外分配。
 func (b *geminiReqBuilder) addToolDecl(name, desc string, params []byte) {
 	d := make([]byte, 0, len(name)+len(desc)+len(params)+32)
 	f := true
 	d = append(d, '{')
 	if desc != "" {
-		d = append(d, `"description":`...)
-		d = appendJSONString(d, desc)
-		f = false
+		d = appendJSONString(appendKey(d, &f, "description"), desc)
 	}
-	d = append(d, `"name":`...)
-	d = appendJSONString(d, name)
-	f = false
+	d = appendJSONString(appendKey(d, &f, "name"), name)
 	if len(params) > 0 {
-		d = appendField(d, &f, "parameters", string(params))
+		d = appendFieldRaw(d, &f, "parameters", params)
 	}
 	d = append(d, '}')
 	if b.nDecls > 0 {
@@ -423,17 +424,23 @@ func (b *geminiReqBuilder) setToolMode(mode string, allowed ...string) {
 	}
 }
 
-// appendFieldRaw `appendField` 的字节版：值是**已是完整 JSON 片段**的字节
-// （schema/嵌套对象/数组），避免 `string(b)` 的一次拷贝（finish 里每请求 5~8 次）。
-func appendFieldRaw(out []byte, first *bool, key string, val []byte) []byte {
+// appendKey 写 `"key":`，首个字段无前导逗号（与 `appendField` 同一套语义）；
+// 值由调用方随后直接追加——`appendField*` 之外的第三个形态（先写键、值就地编码，
+// 如 `appendJSONString`）靠它复用同一份逗号逻辑，别手写。
+func appendKey(out []byte, first *bool, key string) []byte {
 	if !*first {
 		out = append(out, ',')
 	}
 	*first = false
 	out = append(out, '"')
 	out = append(out, key...)
-	out = append(out, `":`...)
-	return append(out, val...)
+	return append(out, `":`...)
+}
+
+// appendFieldRaw `appendField` 的字节版：值是**已是完整 JSON 片段**的字节
+// （schema/嵌套对象/数组），避免 `string(b)` 的一次拷贝（finish 里每请求 5~8 次）。
+func appendFieldRaw(out []byte, first *bool, key string, val []byte) []byte {
+	return append(appendKey(out, first, key), val...)
 }
 
 // config 返回累积的 generationConfig 引用（调用方逐字段赋值）。

@@ -121,6 +121,16 @@
     「从哪种客户端协议读字段」，所以 resp/mess 源只许再加一个**读侧适配器**，**不许**再写
     第二套发射器、第二份 schema 逆变换（`chatSchemaToGemini` 是唯一实现：20 键白名单 +
     21 键丢弃表）或第二份 finishReason 表。
+  - **手写字节片段的逗号只有一个来源**：`appendKey` / `appendField`（`jsraw.go`）/
+    `appendFieldRaw`，三者共用同一个 `first *bool` 语义。**禁止**手写 `"key":` 前缀——
+    回归事件：`addToolDecl` 曾手写 `"name"` 而漏掉 `description` 之后的逗号 ⇒ 只要工具带
+    description 出网体就是 `{"description":"x""name":…}`（非法 JSON ⇒ gemini 400），
+    而字段级断言全绿（字段都在，只是整体不合法）。兜底是
+    `gemini_req_json_test.go`：三源各一条「带非空 description + parameters」端到端
+    `json.Valid`（`TestGeminiToolDeclWithDescriptionAllSources`）+ declaration 四种键组合的
+    字节形态（`TestGeminiToolDeclByteShapes`，无 description 形态必须与修复前逐字节相同）+
+    发射器每个片段的整体合法性（`TestGeminiReqBuilderJSONValid`，片段清单与手写 `append`
+    位置一一对应，新增片段要同步加行）。
   - `gemini_source.go` 是**响应源适配器**：`parseGeminiSource`（一次 gjson 投影）+
     `decodeGeminiPart`（part 投影单点：text / `thought:true` / `functionCall` / 其余固定族键）+
     `geminiFinishToChat`（官方 **23 值**全表，`TestChatToGeminiFinishReasonTable` 钉住数量）+
@@ -252,5 +262,6 @@ go test ./internal/protoconv/ -run 'TestChatToGemini|TestGeminiToChatResponse' -
 go test ./internal/protoconv/ -run 'TestRespToGemini' -count=1                          # resp→gemini（请求/非流式/流式 + 预算 fork + 23 值表）
 go test ./internal/protoconv/ -run 'TestMessToGemini' -count=1                          # mess→gemini（同上 + 块顺序 + thinking 不回放）
 go test ./internal/protoconv/ -run 'TestGemini(Finish|Stop)To|TestGeminiFinishTablesZeroAlloc' -count=1  # 两张单向表 + 0 alloc
+go test ./internal/protoconv/ -run 'TestGeminiToolDecl|TestGeminiReqBuilderJSONValid' -count=1  # 发射器整体 JSON 合法性（三源带 description 的工具 + 每个手写片段）
 go test ./internal/protoconv/ -run '^$' -bench 'GeminiToChatRequest|GeminiChatFinish' -benchmem  # 请求侧 + 终止帧分配面
 ```
