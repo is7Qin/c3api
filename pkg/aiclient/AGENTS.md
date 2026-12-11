@@ -10,7 +10,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `aiclient.go` | `Factory` / `NewFactory` / `Config`（模板级客户端**双缓存**：client + URL） |
+| `aiclient.go` | `Factory` / `NewFactory` / `Config`（模板级客户端**双缓存**：client + URL；URL 缓存键含 base_url + path，**每模板有 `urlCacheMaxPerTemplate`=256 条上限**——gemini 的 path 按模型分桶，条目数客户端可控，超限时在 COW 写入处丢掉该模板的旧键重建） |
 | `relay.go` | `RelayHeaders` + **唯一一份** `relayDeny` |
 | `responses_ws.go` | `AcceptResponsesWS`（WS 升级判定）+ `ResponsesWSDial`（上游拨号，含 request_patch 的握手装饰缝） |
 

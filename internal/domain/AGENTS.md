@@ -26,6 +26,15 @@
   `OutputPreview`（≤64 KiB 脱敏文本）、`PreviewTruncated`（该 64 KiB 截断是否真的
   发生：规则据此降级为「不可判定」，与「body 溢出 2/8 MiB」无关）与
   `ImagePreviews`（校验后的 data URL 列表）。
+- `upstream_paths.go`：出站路径的**唯一**权威——第 8 个键 `UpstreamPathGemini`、
+  模板 `v1beta/models/{model}:{action}`、`ExpandUpstreamPath`（模板形态的单一展开器，
+  无 error 返回 ⇒ 数据面 Release 计数不变）与写面校验 `ValidateUpstreamPath`
+  （长度上限 + 模板变量白名单「只许 {model}/{action}」+ 不覆盖 `alt=`）。
+- `format_policy.go` 的两视图不可混用：`FormatsAllowedFor`（fail-closed，写面/校验用）与
+  `FormatAllowedFor`（表外类型放行，路由用）；`RoutableFormats()` 是「可作路由格式」的全集
+  （含 gemini——它既能是客户端协议也能是**上游**目标）。
+- `routing.go` 的 `OperationTag` 是上游动作词表：gemini 作为上游目标用
+  `OpGeminiGenerate`（不借 `OpChatCompletions`——T3-1/T3-2 的客户端不是 chat）。
 - `template_upstream.go` / `request_patch.go` / `request_patch_apply.go` / `request_patch_headers.go`：custom 模板出站请求修饰器的**值类型与唯一实现**——`TemplateUpstream{Paths, Patch}`（`NewTemplateUpstream` 是唯一装配/归一入口；custom 门内一次构造，非 custom ⇒ nil）、`RequestPatch` / `FormatPatch`、`ParseRequestPatch`（wire 唯一解析入口：头名规范形/同层歧义/`Accept-Encoding` 硬拒/八键/path 文法/三态归一并保留大整数）、`CanonicalBytes`（写库与 scheduler digest 共用的确定性字节；digest 必须用**读回/解析后**的值）、`ApplyRequestBodyPatch`（纯函数执行器：delete 排序 → set 排序、非 JSON 结构性跳过、失败原 body 返回）。**数据面执行核心**（`request_patch_headers.go`，P5 起 HTTP/WS/probe 三面唯一实现）：`RequestPatchHeaderLayers`（层选择）、`ApplyRequestPatchHeaderLayers`（两层 Set/Del + Host 三态 + 运行期跳 `Accept-Encoding` + `{api_key}` 展开）、`RequestPatchHeaderDecorator`（HTTP 装饰器唯一构造，proxy 与 probe 共用）、`RequestPatchFormat`（值拷贝取格式层）、`ApplyRequestPatch`（body 选择+执行唯一入口；返回 err 由调用面处理）。本包只做保存期校验与纯数据变换（不写日志/不做 IO）：残余失败的固定文案限频 WARN 是 `internal/proxy` 的实现，HTTP/WS 直接调用、probe 由组合根注入 `proxy.PatchWarnFunc`——**domain 不 import logx、不认识「日志」**；头 wire 判据在 `pkg/headervalid`（全仓单源）。
 - `price_entry.go` / `price_resolve.go`：`PriceEntry.CacheWrite1hPerM` 与
   `ResolvedPrices.CacheWrite1hPerM` 是 Anthropic **1h 缓存写价**（毫分/1M tokens，
