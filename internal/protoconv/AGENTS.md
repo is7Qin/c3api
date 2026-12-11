@@ -3,11 +3,12 @@
 > 根 `AGENTS.md` 覆盖项目级约定与方向边界细节；`internal/AGENTS.md` 是分层地图（"协议转换"
 > 一行指向这里）。本文件只讲**改这个包时必须知道的结构与陷阱**。
 >
-> **方向全集 = 9**（`domain.AllProtocolConverts()`）：既有 6 方向 + `gemini_to_chat`
+> **方向全集 = 10**（`domain.AllProtocolConverts()`）：既有 6 方向 + `gemini_to_chat`
 > （spec `gemini-client-chat` T1，客户端 Gemini 原生 → 上游 chat）+ `gemini_to_resp`
 > （spec `gemini-to-resp` T2a，客户端 Gemini 原生 → 上游 Responses）+ `gemini_to_mess`
-> （spec `gemini-to-mess` T2b，客户端 Gemini 原生 → 上游 Anthropic Messages；全矩阵 12 方向按
-> 里程碑分期登记）。新增方向必须同时补 `dirCaps`、`capabilityRequestBodies` 最小体夹具、
+> （spec `gemini-to-mess` T2b，客户端 Gemini 原生 → 上游 Anthropic Messages）+ `chat_to_gemini`
+> （spec `chat-to-gemini`，客户端 chat → 上游 Gemini 原生；**gemini 首次作为上游**，`resp_to_gemini`
+> / `mess_to_gemini` 是同一基座的后续两方向）。新增方向必须同时补 `dirCaps`、`capabilityRequestBodies` 最小体夹具、
 > `convertedRoute` 匹配与 `usage`/丢弃计数的落点测试。
 
 ## 职责 / 入口
@@ -112,6 +113,39 @@
   - 新键**只属于本方向**：5 个请求面（`thinkingBudget`/`responseSchema`/`seed`/
     `presencePenalty`/`frequencyPenalty`）+ 2 个响应面（`server_tool_use`/`citations`），
     `TestGeminiNewDropKeysExclusiveToMess` 钉住既有两方向的键集合零变化。
+- **gemini 作为上游（`chat_to_gemini`，spec chat-to-gemini）的结构：一个共享构造器 + 每源一个适配器**。
+  与 T1/T2a/T2b（gemini 是客户端，共用 `gemini_in.go` 的一次遍历）**镜像相反**：
+  - `gemini_req.go` 是**发射器**（`geminiReqBuilder`：contents/轮次/part/tools/toolConfig/
+    generationConfig，键按**字典序**发射；`finish()` 是唯一字节出口）。三个反方向的差异只在
+    「从哪种客户端协议读字段」，所以 resp/mess 源只许再加一个**读侧适配器**，**不许**再写
+    第二套发射器、第二份 schema 逆变换（`chatSchemaToGemini` 是唯一实现：20 键白名单 +
+    21 键丢弃表）或第二份 finishReason 表。
+  - `gemini_source.go` 是**响应源适配器**：`parseGeminiSource`（一次 gjson 投影）+
+    `decodeGeminiPart`（part 投影单点：text / `thought:true` / `functionCall` / 其余固定族键）+
+    `geminiFinishToChat`（官方 **23 值**全表，`TestChatToGeminiFinishReasonTable` 钉住数量）+
+    `chatTokenUsage`（net 口径）。`geminiToChatResponse` 只做「源 → chat 契约」的字段摆放。
+  - **请求体照既有口径带 `model` + `stream`**（proxy 的 `reqModel`/`validateNonStreamBody` 在
+    转换**之后**读它们），出网前由 `caller_converted.go` 的 gemini 传输分支剥离——不许在转换里
+    "顺手"删掉（会让计费/日志拿不到模型）。这是与 §11-4 早期写法相反的事实裁决，以传输层为准。
+  - 请求侧丢弃键是 `<方向>|<面>|<字段>`（`req`）：`image_url_remote`（远端图需 Files API）、
+    `image_data_mime`（非 4 种 `image/*` 的 data URL）、`tool_result_orphan`（`tool_call_id` 回配
+    不到函数名的 tool 消息）、`tool_arguments_nonjson`、`stream_options`、`reasoning_effort`
+    （不在档位表时）、`top_k`、`part_type`、`role`（未知角色整条跳过）、`tool_type`（非 function
+    工具）、`response_format`（非 json_object/json_schema）、`schema.<key>`/`schema.other`。
+    **禁止**把客户端字节（角色名/part 类型名/工具类型名或 schema 键）拼进键——族键是 precedent
+    （同 `server_tool_use`）。
+  - 响应侧丢弃键（`resp`）：`parts_inline_data` / `parts_file_data` / `parts_executable_code` /
+    `parts_code_execution_result` / `thought_signature` / `prompt_feedback_block` / `done_marker`
+    / `finish_reason_tool_anomaly` / `finish_reason_degraded`。
+  - **流式分派点是 `Map` 的前置分支**（`m.dir.Target() == domain.FormatGemini`）：gemini 帧是
+    「每帧一个完整 GenerateContentResponse」，无 `event:`、无顶层 `type`、无 `[DONE]`，落到缺名
+    推断必然失败并整帧透传。终态三帧序列（finish 帧 → usage-only 帧 `choices:[]` →
+    `data: [DONE]`）由 `finishReason` 到达或 `Finish()` 的 EOF 收尾触发，`m.done` 保证**恰好一次**；
+    多候选按 `choices[].index` 分片（`chatFrameAt` 只多一个 index 参数，既有 `chatFrame` 不动）。
+  - usage 两套口径照旧：客户端面 `usage.prompt_tokens` 是 **gross**（`geminiSource.chatTokenUsage`
+    的 `gross=prompt`），落账面走 `internal/proxy/usage_extract.go` 的 `geminiUsage`
+    （`deductCacheTokens` 折净额、输出含 `thoughtsTokenCount`、上游 `totalTokenCount` 不提取）。
+
 - **gemini 请求侧的「载体判定」只有两个实现点**（P6 A#2/B#2：此前 chat 与 resp 各一份逐字重复）：
   `gemini_in.go` 的 `geminiSchemaCarrier(gc, dir)`（`responseMimeType` 门 + 双载体优先级 +
   「另一份无载体 ⇒ 计数」）与 `geminiCallMode(toolConfig)`（`functionCallingConfig.mode` 归一 +
@@ -144,6 +178,8 @@
 | `gemini_mess_req.go` | gemini 请求侧第三发射器 `geminiMessSink`（Anthropic Messages 目标；复用 `gemini_in.go` 的同一次遍历） |
 | `gemini_chat_resp.go` / `gemini_resp_resp.go` / `gemini_mess_resp.go` | gemini 方向非流式响应：上游 chat / **上游 Responses** / **上游 Messages** → GenerateContentResponse |
 | `gemini_chat_stream.go` / `gemini_resp_stream.go` / `gemini_mess_stream.go` | gemini 方向流式：chat chunk / **resp 事件** / **mess 事件** → 帧；共用 `StreamMapper` 的 `gemTools`（`key` 排序）+ `geminiChatFinish`（终态恰好一次） |
+| `gemini_req.go` / `gemini_source.go` | gemini 作为**上游**的共享基座：请求发射器（`geminiReqBuilder`，字典序发射、schema 逆变换、工具声明）+ 响应源适配器（part 投影单点、23 值 finishReason 表、usage net 口径） |
+| `chat_gemini_req.go` / `gemini_chat_client_resp.go` / `gemini_chat_client_stream.go` | `chat_to_gemini` 三面：chat 源适配器（唯一读侧）+ 非流式响应摆放 + 流式帧（终态三帧序列、多候选 index） |
 | `contentmodel.go` | 内容模型判据（`polDrop` / `polReject`） |
 | `dropsink.go` / `toolschema.go` | 丢弃与 schema 观测口径 |
 | `reasoning.go` / `assemble.go` / `jsraw.go` | 思考块、响应重组、JSON 原始读写 |
@@ -156,5 +192,6 @@ go test ./internal/protoconv/ -run "TestDropsAreVisible|TestNoteDrop" -count=1  
 go test ./internal/protoconv/ -run "TestCapability|TestUnsupportedDirection" -count=1  # 方向能力表
 go test ./internal/protoconv/ -run 'TestGemini|TestChatToGemini' -count=1             # gemini 请求/响应/流式（含三个目标）
 go test ./internal/protoconv/ -run 'TestGeminiToMess|TestGeminiNewDropKeys' -count=1   # gemini→mess（三面 + 新键独占）
+go test ./internal/protoconv/ -run 'TestChatToGemini|TestGeminiToChatResponse' -count=1   # chat→gemini（三面 + 23 值停因表 + 丢弃归因）
 go test ./internal/protoconv/ -run '^$' -bench 'GeminiToChatRequest|GeminiChatFinish' -benchmem  # 请求侧 + 终止帧分配面
 ```
