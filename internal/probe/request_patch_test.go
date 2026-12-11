@@ -8,7 +8,7 @@ package probe
 //   - 5 个 factory 调用（probe.go 3 + content.go 2）全部带装饰器、body patch 在既有
 //     载荷合成之后出站之前应用；
 //   - 格式键与 URL 路径同一把键（chat/responses/responses-ws/anthropic/search/
-//     images.generations/images.edits 七键），images edits 的 multipart 只注入头；
+//     images.generations/images.edits/gemini 八键），images edits 的 multipart 只注入头；
 //   - 头语义（两层 / Del / Host 三态含小写 host / 运行期跳 Accept-Encoding /
 //     {api_key} 用 spec.Credential 原值）与 proxy 同一份 domain 判据；
 //   - body set/delete/set 胜/dirty 残余失败裸透传；

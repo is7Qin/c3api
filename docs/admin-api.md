@@ -257,7 +257,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | 字段 | 语义 |
 |---|---|
 | `headers` | 全局层头：键为 HTTP 头名；值非空 = Set（覆盖网关默认与客户端同名头），值 `""` = Del（删除该头） |
-| `formats` | 格式层：键 ∈ 七键（与 `upstream_paths` 同一词汇）`openai-chat` / `openai-responses` / `openai-responses-ws` / `anthropic` / `openai-search` / `openai-images.generations` / `openai-images.edits`；未知键 400 |
+| `formats` | 格式层：键 ∈ 八键（与 `upstream_paths` 同一词汇）`openai-chat` / `openai-responses` / `openai-responses-ws` / `anthropic` / `openai-search` / `openai-images.generations` / `openai-images.edits` / `gemini`；未知键 400 |
 | `formats.<key>.headers` | 格式层头：逐键覆盖全局层；值 `""` = Del（可覆盖全局层的 Set） |
 | `formats.<key>.set` | gjson path → 任意 JSON 值（如 `metadata.call_source`、`input.0.content`、`tools.-1`） |
 | `formats.<key>.delete` | gjson path 列表；解析期去重、执行期按 path 排序 |
