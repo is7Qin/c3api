@@ -45,6 +45,10 @@ type geminiUpstream struct {
 	// abortAfterFirst 写完首帧就 hijack 关连接（真中断：不是干净 EOF）。用于
 	// 「已提交流补写错误帧」的正例（P6 评审 #7）。
 	abortAfterFirst bool
+	// abortAfterDone 写完所有帧 + `data: [DONE]` 后 hijack 关连接：客户端已拿到
+	// 终态、上游却非常规终止（RST/截断）。P6b 的第三个收尾点就发生在这一形态
+	// ——relay 的 Terminal 不会被调用，数组模式的 `]` 必须由 caller 补。
+	abortAfterDone bool
 	// status 覆盖非流式状态码（0 = 200）。
 	status int
 }
@@ -67,7 +71,7 @@ func (g *geminiUpstream) srv(t *testing.T) *httptest.Server {
 		g.headers = r.Header.Clone()
 		g.body = raw
 		reply, frames, noDone, status := g.reply, g.frames, g.noDone, g.status
-		abortAfterFirst := g.abortAfterFirst
+		abortAfterFirst, abortAfterDone := g.abortAfterFirst, g.abortAfterDone
 		g.mu.Unlock()
 
 		if status != 0 {
@@ -97,6 +101,14 @@ func (g *geminiUpstream) srv(t *testing.T) *httptest.Server {
 			if !noDone {
 				fmt.Fprint(w, "data: [DONE]\n\n")
 				fl.Flush()
+			}
+			if abortAfterDone {
+				// 终态已交付后的非常规终止：hijack 后直接关连接（无 EOF 语义）。
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+					}
+				}
 			}
 			return
 		}

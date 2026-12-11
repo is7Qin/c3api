@@ -20,7 +20,12 @@
   保活必须关）。**流内错误帧也走同一个写出器**（`geminiFrameWriter.errFrame` +
   `geminiWriteStreamError`，由 `caller_converted.go` 的调用点分派）：`?alt=sse` → data-only
   google 信封；数组模式 → `,{…}]`，**`]` 必须在这一步闭合**（`sserelay.Terminal` 在
-  `err != nil` 时不会被调用，没有第二个收尾点）。错误 `code` 由 `geminiErrorStatus` 归一
+  `err != nil` 时不会被调用）。数组模式有**两个**收尾点、靠 `geminiFrameWriter.closed`
+  幂等：①正常 EOF 的 `Terminal` → `close`；②**已发 `[DONE]` 后的非常规终止**
+  （RST/截断/`UpstreamStreamTimeout`）——relay 因 `err != nil` 跳过 `Terminal`，而
+  `caller_converted.go` 的 `terminalCloseOut` 又吞掉读错走成功出口，此时由
+  `gw.closeArrayIfNeeded(out)` 只补 `]`、不补终止帧内容（终态已由 `[DONE]` 交付）。
+  错误 `code` 由 `geminiErrorStatus` 归一
   （上游给过 4xx/5xx 原样用；`statusOf=0` 的传输层中断 → 超时 504 / 其余 502，
   **禁止 code:0**）。HTTP 面错误信封唯一在 `errors_envelope.go`（6 个格式感知 helper：
   非 gemini 原样走今天的写出函数、gemini 走 `{"error":{code,message,status}}`）；

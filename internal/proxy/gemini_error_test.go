@@ -266,3 +266,69 @@ func TestGeminiFrameWriterErrFrame(t *testing.T) {
 	require.True(t, json.Valid(combined), string(combined))
 	require.True(t, strings.HasSuffix(string(combined), "}]"), "数组必须由 errFrame 闭合：%s", combined)
 }
+
+// TestGeminiStreamAbortAfterDoneClosesArray P6b 的 Important：上游已发
+// `data: [DONE]`（-> mapper.Done()==true）后连接非常规终止（hijack 关闭）。
+//
+// 这是**第三个收尾点**：relay 只在 `err == nil` 时调 `cfg.Terminal`，而 caller 的
+// `terminalCloseOut` 会把「已见终态」的读错吞掉走成功出口 ⇒ 既没 `gw.close` 也没
+// `errFrame`。修复前实测体：
+//
+//	[{"candidates":[…],"modelVersion":"up-model"},{"candidates":[…finishReason…}}   ← 无 `]`
+//
+// 断言：整体 `json.Valid`、以 `]` 收尾、元素数 = 帧数 + 终止帧。
+func TestGeminiStreamAbortAfterDoneClosesArray(t *testing.T) {
+	up := &geminiUpstream{frames: geminiChatFrames(), abortAfterDone: true}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:streamGenerateContent", geminiBody))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	raw := strings.TrimSpace(rec.Body.String())
+	require.True(t, strings.HasPrefix(raw, "["), raw)
+	require.True(t, strings.HasSuffix(raw, "]"), "终态后中断也必须闭合 `]`：%q", raw)
+	require.True(t, json.Valid([]byte(raw)), "整段必须是合法 JSON（少一个 `]` 就不合法）：%q", raw)
+	require.NotContains(t, raw, "data: ")
+
+	var frames []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(raw), &frames))
+	require.Len(t, frames, 3, "两个文本帧 + 终止帧（`[DONE]` 已交付，不得再补错误帧）：%v", frames)
+	require.Equal(t, "STOP", gjson.Get(raw, "2.candidates.0.finishReason").String())
+}
+
+// TestGeminiStreamAbortAfterDoneSSENoErrorFrame 同一形态的 SSE 模式：终态已交付
+// ⇒ 吞错分支**不得**补写错误帧（`closed` 已置位，`errFrame` 返回 nil）。
+func TestGeminiStreamAbortAfterDoneSSENoErrorFrame(t *testing.T) {
+	up := &geminiUpstream{frames: geminiChatFrames(), abortAfterDone: true}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:streamGenerateContent?alt=sse", geminiBody))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	raw := rec.Body.String()
+	require.NotContains(t, raw, `"error"`, "终态已交付，不得再补错误帧：%s", raw)
+	require.True(t, strings.HasSuffix(raw, "\n\n"), "SSE 帧必须以空行收尾：%q", raw)
+	require.Contains(t, raw, `"finishReason":"STOP"`)
+}
+
+// TestGeminiFrameWriterCloseIdempotent `]` 只写一次：正常终止帧写过之后，吞错
+// 分支的补写（以及第二次 close / errFrame）都必须无输出——否则体成 `…]]`。
+func TestGeminiFrameWriterCloseIdempotent(t *testing.T) {
+	var gw geminiFrameWriter
+	gw.array = true
+	first := gw.close([]byte(`{"a":1}`))
+	require.Equal(t, `[{"a":1}]`, string(first))
+	require.Nil(t, gw.close(nil), "第二次 close 必须无输出（幂等位）")
+	require.Nil(t, gw.errFrame(geminiErrorPayload("boom", 502)), "收尾后不得再追加错误帧")
+
+	// 未打开的数组 + close(nil) 仍要产一个合法空数组（不会发生，但语义要自洽）。
+	var empty geminiFrameWriter
+	empty.array = true
+	require.Equal(t, "[]", string(empty.close(nil)))
+
+	var sse geminiFrameWriter
+	require.Equal(t, "data: {\"a\":1}\n\n", string(sse.close([]byte(`{"a":1}`))))
+	require.Nil(t, sse.close(nil))
+}

@@ -199,7 +199,9 @@ func TestGeminiStreamNoZeroUsageNoDoubleFinish(t *testing.T) {
 	require.Equal(t, int64(14), gjson.Get(last, "usageMetadata.totalTokenCount").Int())
 	require.False(t, gjson.Get(last, "candidates.0.content").Exists(),
 		"无工具调用的终止帧不写 content（空 parts 不可渲染）：%s", last)
-	require.Equal(t, int64(0), gjson.Get(last, "candidates.0.index").Int(), "index 必须保留")
+	// index 必须**存在**且为 0：只断言 `.Int()==0` 对「字段被删」也成立（P6b 评审 #4）。
+	require.True(t, gjson.Get(last, "candidates.0.index").Exists(), "终止帧必须保留 index：%s", last)
+	require.Equal(t, int64(0), gjson.Get(last, "candidates.0.index").Int())
 }
 
 // TestGeminiStreamZeroUsageStreamOmitsMetadata 上游全程零 token（如纯错误/心跳流）
@@ -213,4 +215,5 @@ func TestGeminiStreamZeroUsageStreamOmitsMetadata(t *testing.T) {
 		"零用量不得写 usageMetadata：%s", frame)
 	require.Equal(t, int64(0), gjson.GetBytes(frame, "candidates.0.index").Int())
 	require.False(t, gjson.GetBytes(frame, "candidates.0.content").Exists())
+	require.True(t, gjson.GetBytes(frame, "candidates.0.index").Exists(), "零用量终止帧也必须保留 index：%s", frame)
 }
