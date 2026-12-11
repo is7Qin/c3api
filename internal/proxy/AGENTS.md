@@ -17,7 +17,12 @@
   `handleFormatWith(format, formatParams{Model, Stream})`（`caller.go`，**唯一编排**；
   四格式恒传零值 `formatParams{}`）。响应编码唯一在 `geminiFrameWriter`：
   `?alt=sse` → `data:` 行，缺省 → 官方 **JSON 数组**（`application/json` + `[`/`,`/`]`，
-  保活必须关）。错误信封唯一在 `errors_envelope.go`（6 个格式感知 helper：
+  保活必须关）。**流内错误帧也走同一个写出器**（`geminiFrameWriter.errFrame` +
+  `geminiWriteStreamError`，由 `caller_converted.go` 的调用点分派）：`?alt=sse` → data-only
+  google 信封；数组模式 → `,{…}]`，**`]` 必须在这一步闭合**（`sserelay.Terminal` 在
+  `err != nil` 时不会被调用，没有第二个收尾点）。错误 `code` 由 `geminiErrorStatus` 归一
+  （上游给过 4xx/5xx 原样用；`statusOf=0` 的传输层中断 → 超时 504 / 其余 502，
+  **禁止 code:0**）。HTTP 面错误信封唯一在 `errors_envelope.go`（6 个格式感知 helper：
   非 gemini 原样走今天的写出函数、gemini 走 `{"error":{code,message,status}}`）；
   **禁止**新增 `geminiCaller`/`geminiSink`/第二份字段映射或用例计算。
 - `pipeline.go`：`guardPipeline`（鉴权→quota→余额预检→两级并发门→限流）与

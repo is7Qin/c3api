@@ -5,7 +5,7 @@
 
 ## OVERVIEW
 
-自托管 AI 网关：单 Go 二进制（内嵌 React 控制台）统一暴露六种请求格式——OpenAI Responses（REST+WS）、Anthropic Messages、Chat Completions、Images、Codex search、模型列表。无状态网关 + 双必需依赖：PostgreSQL 18（全部持久状态）+ Redis 8（实例发现心跳 + 短时验证码 + Responses 续接绑定 + Codex 会话簿 `codex:conv:*`/`codex:turn:*`，非缓存层）；跨实例失效走 NOTIFY `c3api_invalidate`。schema/config 无迁移路径，升级=全新部署。
+自托管 AI 网关：单 Go 二进制（内嵌 React 控制台）统一暴露七种请求格式——OpenAI Responses（REST+WS）、Anthropic Messages、Chat Completions、Images、Codex search、模型列表、Gemini（`/v1beta/models/{model}:generateContent`）。无状态网关 + 双必需依赖：PostgreSQL 18（全部持久状态）+ Redis 8（实例发现心跳 + 短时验证码 + Responses 续接绑定 + Codex 会话簿 `codex:conv:*`/`codex:turn:*`，非缓存层）；跨实例失效走 NOTIFY `c3api_invalidate`。schema/config 无迁移路径，升级=全新部署。
 
 ## STRUCTURE
 
@@ -35,7 +35,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | 任务 | 位置 |
 |---|---|
 | 改 AI 格式路径 | `internal/proxy/forward_*.go`(HTTP 面) → `caller_*.go`(上游策略) → `pipeline.go`(守卫骨架) |
-| 协议转换 | `internal/protoconv`（六方向：chat↔resp/mess 四方向 + mess→chat / resp→chat；请求侧全字节级，响应侧除 chat→resp 外是 map-based） |
+| 协议转换 | `internal/protoconv`（七方向：chat↔resp/mess 四方向 + mess→chat / resp→chat + gemini→chat；请求侧全字节级，响应侧除 chat→resp 外是 map-based） |
 | 上游客户端/鉴权注入 | `pkg/aiclient`（Factory 双缓存；`rawPostCT` 收 `in http.Header` 走 `RelayHeaders`，唯一剔除清单在 `relay.go` 的 `relayDeny`） |
 | 出站请求修饰（custom `request_patch`） | `internal/domain/request_patch.go`(唯一解析/Canonical) + `request_patch_headers.go`(头/body 选择判据，三面唯一实现) + `request_patch_apply.go`(body 执行器) → `internal/proxy/request_patch.go`(Selection 投影/WS hook/WARN 单一实现+probe 注入构造) → `pkg/aiclient`(decorate 缝) → `internal/probe`(5 个工厂调用，经 domain 核心与注入的 `PatchWarn`) |
 | 新增管理端点 | `openapi/openapi.yaml` → 重生成 → `internal/handler/*.go` 实现 → `web` 跑 `pnpm gen:api` |
@@ -57,7 +57,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | `decorate` 参数 | param | pkg/aiclient/aiclient.go / responses_ws.go | 6 个 HTTP 出站方法 + `ResponsesWSDial` 的装饰缝：在网关默认头之后、强制 `Del Accept-Encoding` 之前执行（nil = 快路径） |
 | `digestTemplateUpstream` | func | internal/scheduler/static_key.go | `TemplateUpstream`（Paths + Patch）合并进既有 32B 摘要槽（tplDigests 仍 5 项，planKey 392B 不变） |
 | `relayWS` / `wsRelayTransport` | method/iface | internal/proxy/ws_relay.go:54/:35 | WS 双向中继合一；5 方法隔离 responses vs codex |
-| `ConvertRequest`/`StreamMapper` | func/struct | internal/protoconv/protoconv.go | 请求转换六方向分发；流式逐帧零分配映射（chat 源两方向的帧由 `chat_stream.go` 自解析） |
+| `ConvertRequest`/`StreamMapper` | func/struct | internal/protoconv/protoconv.go | 请求转换七方向分发；流式逐帧零分配映射（chat 源两方向 + gemini 的帧由 `chat_stream.go`/`gemini_chat_stream.go` 自解析） |
 | `Factory` / `rawPostCT` | struct/method | pkg/aiclient/aiclient.go | 模板级客户端缓存+URL 缓存；HTTP 面走 `RelayHeaders`（default-allow + `relayDeny`） |
 | `Relay`/`InferEventName` | func | pkg/sserelay/relay.go | 池化 SSE 中继；inLine 续片状态机 |
 | `Codex` | struct | internal/sdkbridge/codex.go:27 | codex SDK 适配：账号级缓存+fatal 回调+轮换；出站走 `egress.Client.Codex`（关自动 gzip）。有对话标识 → SDK 会话簿（`proxy.Deps.Conversations`，`codexRequestPrep`/`dialCodexWS`）合成身份，否则槽位身份（`Selection.IdentityFor`）；SDK 本地拒绝 `ErrInvalidRequestBody` → 客户端 400（`codex_local_reject.go`） |
@@ -65,7 +65,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 
 ## CONVENTIONS
 
-- **字节级(gjson)边界按请求/响应分开看**：**请求侧六方向全部字节级**（`internal/protoconv/req_fast.go` 的 `chatToMessRequest`/`messToRespRequest`/`respToMessRequest`，`chat_resp.go` 的 `chatToRespRequest`，`mess_chat_req.go` 的 `messToChatRequest`，`resp_chat_req.go` 的 `respToChatRequest`）；**响应侧只有 chat→resp 字节级**（`respToChatResponse`），`respToMessResponse`/`messToRespResponse`/`messToChatResponse`/`chatToMessResponse`/`chatToRespResponse` 仍是 `decodeObj` 的 map-based——响应侧不对称是有意的，别"统一"
+- **字节级(gjson)边界按请求/响应分开看**：**请求侧七方向全部字节级**（`internal/protoconv/req_fast.go` 的 `chatToMessRequest`/`messToRespRequest`/`respToMessRequest`，`chat_resp.go` 的 `chatToRespRequest`，`mess_chat_req.go` 的 `messToChatRequest`，`resp_chat_req.go` 的 `respToChatRequest`，`gemini_chat_req.go` 的 `geminiToChatRequest`）；**响应侧只有 chat→resp 字节级**（`respToChatResponse`），`respToMessResponse`/`messToRespResponse`/`messToChatResponse`/`chatToMessResponse`/`chatToRespResponse` 仍是 `decodeObj` 的 map-based——响应侧不对称是有意的，别"统一"
 - **chat 源两方向（mess→chat / resp→chat）的丢弃必须计数**：内容模型判 `polDrop` 的块（document 非纯文本源、search_result、redacted_thinking、file 图片、input_file、加密思考）在转换里走 `noteReqDrop(dir, field)` / `noteRespDrop(dir, field)`（**按面选入口**：请求转换文件用前者、响应转换文件用后者），键是 `"<方向>|<面>|<字段>"`（面 ∈ `req`/`resp`）；有状态字段（`previous_response_id` 等）判 `polReject`，**整请求 400**，不许静默丢
 - **方向命名双轨**：`ProtocolConvertXToY`=客户端说 X 上游说 Y；转换函数按数据流命名(`respToChatResponse`)
 - **base_url 可带协议前缀**（如 `/zen`），但拒绝以 `/v1` 结尾（防 `/v1/v1/...` 404）；openai 族自动补 `/v1`

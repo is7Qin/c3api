@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // geminiContractFixtures gemini_to_chat 的**契约输入体**（两面各一份）：capability
@@ -288,9 +289,9 @@ func TestGeminiToChatRequestSchemaCleaned(t *testing.T) {
 	require.NotContains(t, string(out), "propertyNames")
 	require.NotContains(t, string(out), "additionalProperties")
 	counts := DropCounts()
-	require.Equal(t, int64(1), counts["gemini_to_chat|req|responseSchema.$ref"])
-	require.Equal(t, int64(1), counts["gemini_to_chat|req|responseSchema.propertyNames"])
-	require.Equal(t, int64(1), counts["gemini_to_chat|req|responseSchema.additionalProperties"])
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|schema.$ref"])
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|schema.propertyNames"])
+	require.Equal(t, int64(1), counts["gemini_to_chat|req|schema.additionalProperties"])
 }
 
 // TestGeminiToChatRequestNoStreamAndNoDecodeLeak 请求侧硬约束：**不写 stream**
@@ -302,4 +303,74 @@ func TestGeminiToChatRequestNoStreamAndNoDecodeLeak(t *testing.T) {
 	require.NotContains(t, string(out), `"stream"`, "stream 由上游调用器注入，转换器不写")
 	require.NotContains(t, string(out), "contents")
 	require.NotContains(t, string(out), "systemInstruction")
+}
+
+// TestGeminiResponseFormatJSONWithoutSchema P6 评审 #5：只说「要 JSON」不给 schema
+// 时必须退回 `{"type":"json_object"}`——旧实现产出
+// `{"json_schema":{"name":"response"},"type":"json_schema"}` 缺必填 `schema`，
+// 本仓校验（chat_resp.go 的 response_format）与上游都判非法。
+func TestGeminiResponseFormatJSONWithoutSchema(t *testing.T) {
+	ResetDropCounts()
+	in := `{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"generationConfig":{"responseMimeType":"application/json"}}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	require.Equal(t, "json_object", gjson.GetBytes(out, "response_format.type").String(), string(out))
+	require.False(t, gjson.GetBytes(out, "response_format.json_schema").Exists(),
+		"无 schema 时不得写 json_schema（缺必填 schema ⇒ 上游 400）")
+	require.Empty(t, DropCounts(), "纯缺省不产生丢弃计数")
+}
+
+// TestGeminiResponseFormatJsonSchemaAlt `responseJsonSchema`（JSON Schema 方言的
+// 别名载体）并入同一个 `schema`；两者同时出现时以 `responseSchema` 为准，另一份
+// 无法承载 ⇒ 计数。
+func TestGeminiResponseFormatJsonSchemaAlt(t *testing.T) {
+	ResetDropCounts()
+	in := `{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"generationConfig":{"responseMimeType":"application/json","responseJsonSchema":{"type":"object","properties":{"a":{"type":"string"}}}}}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	require.Equal(t, "json_schema", gjson.GetBytes(out, "response_format.type").String(), string(out))
+	require.Equal(t, "object", gjson.GetBytes(out, "response_format.json_schema.schema.type").String())
+	require.Equal(t, "string", gjson.GetBytes(out, "response_format.json_schema.schema.properties.a.type").String())
+
+	// 两个载体同时出现：responseSchema 胜出，responseJsonSchema 计数丢弃。
+	ResetDropCounts()
+	both := `{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"generationConfig":{"responseMimeType":"application/json","responseSchema":{"type":"OBJECT","properties":{"b":{"type":"STRING"}}},"responseJsonSchema":{"type":"object","properties":{"a":{"type":"string"}}}}}`
+	out, err = ConvertRequest([]byte(both), geminiDir)
+	require.NoError(t, err)
+	require.True(t, gjson.GetBytes(out, "response_format.json_schema.schema.properties.b").Exists(), string(out))
+	require.False(t, gjson.GetBytes(out, "response_format.json_schema.schema.properties.a").Exists())
+	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|responseJsonSchema"])
+
+	// 非对象（无法承载）：计数 + 退回 json_object。
+	ResetDropCounts()
+	bad := `{"contents":[{"parts":[{"text":"x"}],"role":"user"}],"generationConfig":{"responseMimeType":"application/json","responseJsonSchema":true}}`
+	out, err = ConvertRequest([]byte(bad), geminiDir)
+	require.NoError(t, err)
+	require.Equal(t, "json_object", gjson.GetBytes(out, "response_format.type").String(), string(out))
+	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|responseJsonSchema"])
+}
+
+// TestGeminiToChatRequestFunctionResponseInModelTurn P6 评审 #6：model 轮里的
+// `functionResponse` 是**非规范**形态（官方只允许出现在 user 轮），chat 无载体
+// ⇒ 必须计数（旧实现静默丢，与 user 轮里非规范 functionCall 的计数口径不一致）。
+func TestGeminiToChatRequestFunctionResponseInModelTurn(t *testing.T) {
+	ResetDropCounts()
+	in := `{"contents":[{"parts":[{"functionResponse":{"name":"get_weather","response":{"ok":true}}}],"role":"model"}]}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), `"role":"tool"`, "model 轮的 functionResponse 不得变成 tool 消息")
+	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|functionResponse"])
+}
+
+// TestGeminiToChatRequestPartAnnotationDrops P6 评审 #8b：part 级注解键
+// mediaResolution / videoMetadata 在 chat 无载体 ⇒ 丢弃 + 计数。
+func TestGeminiToChatRequestPartAnnotationDrops(t *testing.T) {
+	ResetDropCounts()
+	in := `{"contents":[{"parts":[{"text":"x","mediaResolution":"MEDIA_RESOLUTION_HIGH","videoMetadata":{"fps":24}}],"role":"user"}]}`
+	out, err := ConvertRequest([]byte(in), geminiDir)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), "MEDIA_RESOLUTION_HIGH")
+	require.NotContains(t, string(out), "fps")
+	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|mediaResolution"])
+	require.Equal(t, int64(1), DropCounts()["gemini_to_chat|req|videoMetadata"])
 }

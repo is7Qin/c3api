@@ -188,6 +188,12 @@ func (b *geminiReqBuilder) appendAssistant(parts gjson.Result) {
 			// assistant 轮的图片输出在 chat 侧无载体（matrix D4：「图片输出 =
 			// chat 无载体」）。
 			noteReqDrop(geminiDir, "inlineData")
+		case p.Get("functionResponse").IsObject():
+			// 官方只允许 functionResponse 出现在 **user** 轮（工具结果就是下一轮
+			// user 输入）。model 轮里的它是非规范形态，chat 无载体（tool 消息必须
+			// 紧跟 assistant.tool_calls）⇒ 丢弃 + 计数，不许静默丢（§5.10；与 user
+			// 轮里非规范的 functionCall 同口径）。
+			noteReqDrop(geminiDir, "functionResponse")
 		case p.Get("functionCall").IsObject():
 			fc := p.Get("functionCall")
 			id := b.nextCallID(fc.Get("name").Str)
@@ -310,6 +316,15 @@ func (b *geminiReqBuilder) notePartAnnotations(p gjson.Result) {
 	}
 	if s := p.Get("thoughtSignature"); s.Exists() && s.Type != gjson.Null {
 		noteReqDrop(geminiDir, "thoughtSignature")
+	}
+	// mediaResolution / videoMetadata 是官方 Part 上的**注解**键（分辨率/视频
+	// 时间轴），chat 无载体：不计数就是静默丢（§5.10）。它们不影响 part 的联合
+	// 合法性（gemini_in.go 的 validateGeminiPart 只要求至少有一个内容键）。
+	if p.Get("mediaResolution").Exists() {
+		noteReqDrop(geminiDir, "mediaResolution")
+	}
+	if p.Get("videoMetadata").Exists() {
+		noteReqDrop(geminiDir, "videoMetadata")
 	}
 }
 
@@ -446,19 +461,41 @@ func appendToolContent(out []byte, resp gjson.Result) []byte {
 	return append(out, marshalRaw(resp)...)
 }
 
-// geminiResponseFormat generationConfig{responseMimeType,responseSchema} →
-// chat response_format。只在 responseMimeType=application/json 时有意义
-// （官方契约：纯文本时 responseSchema 被忽略）。
+// geminiResponseFormat generationConfig{responseMimeType,responseSchema,
+// responseJsonSchema} → chat response_format。只在 responseMimeType=application/json
+// 时有意义（官方契约：纯文本时 schema 被忽略）。
+//
+// 官方有两个 schema 载体：`responseSchema`（OpenAPI 子集，新）与
+// `responseJsonSchema`（JSON Schema 方言，老/别名）。两者都并入 chat 的同一个
+// `schema` 字段（清洗仍走 geminiSchemaJSON 的唯一实现）。
+//
+// **无 schema 时必须退回 `{"type":"json_object"}`**：`{"type":"json_schema"}` 缺
+// 必填 `schema` 是非法 response_format（本仓自己的校验就拒，上游同样 400）——
+// 只在客户端说了「我要 JSON，但没给 schema」时出现，是最常见的一种用法
+// （P6 评审 #5）。
 func geminiResponseFormat(gc gjson.Result) string {
 	if gc.Get("responseMimeType").Str != "application/json" {
 		return ""
 	}
-	schema := gc.Get("responseSchema")
-	head := `{"json_schema":{"name":"response"`
-	if schema.IsObject() {
-		return head + `,"schema":` + string(geminiSchemaJSON(schema)) + `},"type":"json_schema"}`
+	primary := gc.Get("responseSchema")
+	alt := gc.Get("responseJsonSchema")
+	schema := primary
+	switch {
+	case schema.IsObject():
+		// 两个载体同时出现：responseSchema 优先，另一份无载体 ⇒ 计数。
+		if alt.Exists() && alt.Type != gjson.Null {
+			noteReqDrop(geminiDir, "responseJsonSchema")
+		}
+	case alt.IsObject():
+		schema = alt
+	default:
+		if alt.Exists() && alt.Type != gjson.Null {
+			// 连 JSON Schema 对象都不是（如 `true`/字符串）：无法承载 ⇒ 计数。
+			noteReqDrop(geminiDir, "responseJsonSchema")
+		}
+		return `{"type":"json_object"}`
 	}
-	return head + `},"type":"json_schema"}`
+	return `{"json_schema":{"name":"response","schema":` + string(geminiSchemaJSON(schema)) + `},"type":"json_schema"}`
 }
 
 // geminiSchemaJSON Gemini 的 OpenAPI 子集 schema → chat 的 JSON Schema。
@@ -466,7 +503,9 @@ func geminiResponseFormat(gc gjson.Result) string {
 // 两者不是同一个 schema 语言：Gemini 用 OpenAPI 词汇（type 大写）且允许
 // `$ref`/`propertyNames` 等 chat/上游不接受的关键字。唯一实现（工具参数与
 // responseSchema 共用，禁止各写一份）按 AI Studio 白名单递归重建，白名单外的
-// 键丢弃并计数（键名 `responseSchema.<key>`，spec §5.6「清洗计数」）。
+// 键丢弃并计数。键名前缀用中性的 `schema.`：本函数同时服务工具参数 schema 与
+// 响应 schema，写成 `responseSchema.<key>` 会让工具参数的丢弃看起来像响应面的
+// （P6 评审 #8a）。
 func geminiSchemaJSON(v gjson.Result) []byte {
 	var out []byte
 	out = appendGeminiSchema(out, v)
@@ -492,7 +531,7 @@ func appendGeminiSchema(out []byte, v gjson.Result) []byte {
 	v.ForEach(func(k, val gjson.Result) bool {
 		key := k.Str
 		if !schemaKeepKeys[key] {
-			noteReqDrop(geminiDir, "responseSchema."+key)
+			noteReqDrop(geminiDir, "schema."+key)
 			return true
 		}
 		switch key {

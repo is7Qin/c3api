@@ -43,13 +43,15 @@ func TestCapabilityExistingDirectionsGA(t *testing.T) {
 	}
 }
 
-// TestCapabilityNewDirections 两个新方向三项全真（M2 请求/响应面 + M3 流式）。
-// 这张表是"接线进度"的显式账本：任何一项回到 false 都必须同步改这里（并说明
-// 为什么退回去），不是恒真断言。
+// TestCapabilityNewDirections 里程碑阶段接入的方向三项全真（mess→chat /
+// resp→chat 于 M2/M3，gemini→chat 于 spec gemini-client-chat T1）。这张表是
+// "接线进度"的显式账本：任何一项回到 false 都必须同步改这里（并说明为什么退回
+// 去），**不是恒真断言**——把新方向加进来才让它对新方向有鉴别力。
 func TestCapabilityNewDirections(t *testing.T) {
 	for _, pc := range []domain.ProtocolConvert{
 		domain.ProtocolConvertMessToChat,
 		domain.ProtocolConvertRespToChat,
+		domain.ProtocolConvertGeminiToChat,
 	} {
 		c := Capability(pc)
 		require.Equal(t, DirectionCaps{Request: true, Response: true, Stream: true}, c,

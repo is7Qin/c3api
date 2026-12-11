@@ -71,25 +71,26 @@ func (m *StreamMapper) mapChatChunkToGemini(data []byte) ([]byte, bool) {
 	if d, ok := c["delta"].(map[string]any); ok && d != nil {
 		parts = m.geminiDeltaParts(d, parts)
 	}
-	// finish_reason 只记录不终止：标准帧序是 finish_reason → usage(末帧) → [DONE]，
-	// 见到它就终止会把紧随其后的真实用量丢掉（终态用量变 0）。
-	finish := ""
+	// finish_reason 只**记录**、不产帧也不终止：标准帧序是 finish_reason → usage
+	// （末帧）→ [DONE]，见到它就终止会丢掉紧随其后的真实用量；而在这里写
+	// `finishReason`/`usageMetadata` 会产出**伪造的 0 用量**并让 finishReason 出现
+	// 两次（P6 评审 #3）。`m.stopReason` 交给终止帧一次给出。
 	if fr, ok := str(c, "finish_reason"); ok && fr != "" {
 		m.stopReason = fr
-		finish = geminiFinishReason(fr)
 	}
-	if len(parts) == 0 && finish == "" && !hasUsage {
+	if len(parts) == 0 && !hasUsage {
 		return nil, true
 	}
-	cand := map[string]any{
-		"content": map[string]any{"parts": parts, "role": "model"},
-		"index":   0,
-	}
-	if finish != "" {
-		cand["finishReason"] = finish
+	cand := map[string]any{"index": 0}
+	if len(parts) > 0 {
+		// 空 `parts: []` 是客户端渲染不出东西的非法形态（非流式兜底也避免它）⇒
+		// 无内容时整块省略 `content`，只留 index/usageMetadata（P6 评审 #4）。
+		cand["content"] = map[string]any{"parts": parts, "role": "model"}
 	}
 	out := map[string]any{"candidates": []any{cand}}
-	if finish != "" || hasUsage {
+	// usageMetadata 只在真有 token 时写：`{"totalTokenCount":0}` 会被客户端当作
+	// 「本次调用零消耗」展示，而真实用量在终止帧（P6 评审 #3）。
+	if hasUsage && m.it+m.ot > 0 {
 		out["usageMetadata"] = geminiUsageMetadata(m.it, m.ot, m.cached)
 	}
 	if m.model != "" {
@@ -192,16 +193,18 @@ func (m *StreamMapper) geminiChatFinish() []byte {
 			"functionCall": map[string]any{"name": m.gemTools[i].name, "args": args},
 		})
 	}
-	cand := map[string]any{
-		"content": map[string]any{"parts": parts, "role": "model"},
-		"index":   0,
+	cand := map[string]any{"index": 0}
+	if len(parts) > 0 {
+		// 无工具调用时**不写** `content`（空 `parts:[]` 不可渲染，P6 评审 #4）；
+		// 只有文本/思考的流在终止帧里没有新内容，`finishReason` 就够。
+		cand["content"] = map[string]any{"parts": parts, "role": "model"}
 	}
 	if fr := geminiFinishReason(m.stopReason); fr != "" {
 		cand["finishReason"] = fr
 	}
-	out := map[string]any{
-		"candidates":    []any{cand},
-		"usageMetadata": geminiUsageMetadata(m.it, m.ot, m.cached),
+	out := map[string]any{"candidates": []any{cand}}
+	if m.it+m.ot > 0 {
+		out["usageMetadata"] = geminiUsageMetadata(m.it, m.ot, m.cached)
 	}
 	if m.model != "" {
 		out["modelVersion"] = m.model
