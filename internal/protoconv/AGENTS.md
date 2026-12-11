@@ -121,8 +121,10 @@
     「从哪种客户端协议读字段」，所以 resp/mess 源只许再加一个**读侧适配器**，**不许**再写
     第二套发射器、第二份 schema 逆变换（`chatSchemaToGemini` 是唯一实现：20 键白名单 +
     21 键丢弃表）或第二份 finishReason 表。
-  - **手写字节片段的逗号只有一个来源**：`appendKey` / `appendField`（`jsraw.go`）/
-    `appendFieldRaw`，三者共用同一个 `first *bool` 语义。**禁止**手写 `"key":` 前缀——
+  - **键前缀 `"key":`（含「首字段无逗号」）只有 `appendKey` 一处实现**：
+    `appendField` / `appendFieldRaw` 都委托它（同一个 `first *bool` 语义），
+    `appendIntField` 是**既有的 int 特化**（独立追加数字，不改写标志来源）。
+    **禁止**手写 `"key":` 前缀——
     回归事件：`addToolDecl` 曾手写 `"name"` 而漏掉 `description` 之后的逗号 ⇒ 只要工具带
     description 出网体就是 `{"description":"x""name":…}`（非法 JSON ⇒ gemini 400），
     而字段级断言全绿（字段都在，只是整体不合法）。兜底是
@@ -151,26 +153,43 @@
     `TestContentModelProdSurface` 白名单同步到 19 项）。`MALFORMED_FUNCTION_CALL` /
     `UNEXPECTED_TOOL_CALL` / `TOO_MANY_TOOL_CALLS` 落 `completed`+`finish_reason_tool_anomaly`（不是
     `tool_use`），降级族 6 值落 `finish_reason_degraded`；`hasToolCall=true` 时 mess 面优先 `tool_use`。
-  - **请求侧丢弃键（两源，`req` 面；清单按代码事实，`grep 'geminiReqDrop\w*'` 可复核）**：
-    resp —— `encrypted_content`、`reasoning_replay`、`image_file`（`file_id`）、`input_file`、
-    `item_unknown`、`part_type`、`tool_custom`、`text_format_invalid`、`tool_choice_unsupported`、
-    `parallel_tool_calls`、`prompt_rejected`（**`prompt` 存在且非 null 即计一次再整请求 400**，
-    对象/字符串/数组一视同仁，只有 `null` 放行——errata E3；指针字段 `previous_response_id`/
-    `conversation`/`context_management` 只 400 不计数）。
-    mess —— `thinking_replay`（assistant 的 `thinking`/`redacted_thinking` 块）、`system_block`
-    （非首块 system 折叠）、`document`、`image_empty`、`image_file`（`source.type=file` 的图片）、
-    `image_source`（未知 `source.type`）、`asst_image`、`tool_result_block`、`server_tool_use`
-    （非 custom 工具）、`stop_truncated`（`stop_sequences` 钳 5）、`messages_empty`、`block_unknown`、
-    `tool_result_orphan`、`tool_arguments_nonjson`。
-    两源共用/各自面共用的两义拆解键：`reasoning_effort`（档位不在表，**chat 面也用**）、
-    `thinking_budget_too_small`（钳后 <1024 或 `maxTokens<=0`）、`thinking_budget_clamped`
-    （值被压过）、`image_url_remote`、`image_data_mime`、`role`（**chat/resp 面**）、
-    `part_type`（**chat/resp 面**）。
-    **`top_k` / `response_format` / `stream_options` / `tool_type` 不在这两源面**：`top_k` 与
-    `stream_options` 只有 chat 源发（`chat_gemini_req.go`）、`response_format` 只有 mess 源发
-    （`mess_gemini_req.go`；resp 的结构化输出走 `text.format` ⇒ `text_format_invalid`）、
-    `tool_type` 是 chat 源的族键（resp 的非 function 工具归 `tool_custom`、mess 归
-    `server_tool_use`）——把 keys 归错面会让人按错误的方向查线上计数。
+  - **请求侧丢弃键（两源，`req` 面）**——清单**只能按代码核**，且**两处**都要看：
+    ① 每个源文件里的显式 `case` / 字面量 `noteReqDrop`；② `gemini_req.go` 的两张
+    无载体顶层键表（`geminiReqIgnoredResp` / `geminiReqIgnoredMess`，由
+    `ForEach` 循环 `noteReqDrop(s.dir, k.Str)` 计数）。**常数 grep 看不见表里的键**
+    （表里是运行时 JSON 键名，不是 `geminiReqDrop*` 常量）——只 grep 常量会得出
+    「resp 没有 `stream_options`」这种错结论。
+    - resp 显式：`encrypted_content`、`reasoning_replay`、`reasoning_effort`、`role`、
+      `part_type`、`image_file`、`input_file`、`item_unknown`、`text_format_invalid`、
+      `tool_custom`、`tool_choice_unsupported`、`parallel_tool_calls`、
+      `tool_result_orphan`、`tool_arguments_nonjson`、`prompt_rejected`（**`prompt` 存在
+      且非 null 即计一次再整请求 400**，对象/字符串/数组一视同仁，只有 `null` 放行——
+      errata E3；指针字段 `previous_response_id`/`conversation`/`context_management`
+      只 400 不计数）；resp 表：`include`、`truncation`、`prompt_cache_key`、
+      `max_tool_calls`、`background`、`store`、`metadata`、`service_tier`、`user`、
+      `stream_options`。
+    - mess 显式：`thinking_replay`（assistant 的 `thinking`/`redacted_thinking` 块）、
+      `system_block`（非首块 system 折叠）、`document`、`image_empty`、`image_file`
+      （`source.type=file`）、`image_source`（未知 `source.type`）、`asst_image`、
+      `tool_result_block`、`tool_result_orphan`、`tool_arguments_nonjson`、
+      `server_tool_use`（非 custom 工具）、`tool_choice_unsupported`、`stop_truncated`
+      （`stop_sequences` 钳 5）、`messages_empty`、`block_unknown`、`response_format`、
+      **`top_k`**（§11-6 有意分叉：gemini 的 topK 是真载体，但只认 chat 源的语义）、
+      **`parallel_tool_calls`**（`tool_choice.disable_parallel_tool_use` 无载体）、
+      `reasoning_effort`；mess 表：`mcp_servers`、`container`、`betas`、`service_tier`、
+      `metadata`、`stream_options`。
+    - **共享原语内的键（两源都会计）**：`geminiInlineImage` 的 `image_url_remote` /
+      `image_data_mime`；`setThinkingFromEffort` + `geminiClampBudget` 的
+      `thinking_budget_too_small` / `thinking_budget_clamped`；`chatSchemaToGemini` 的
+      `schema.<key>`（20 键白名单外固定映射）/`schema.other`。
+    - **哪些键属于哪个面，看代码别看直觉**：`top_k` = **chat + mess**（resp 无此键）；
+      `stream_options` = **三源都计**（resp/mess 走忽略表、chat 走显式 case）；
+      `parallel_tool_calls` = **三源都计**（chat 走 `geminiReqIgnoredTop`、resp/mess 显式）；
+      `response_format` = **chat + mess**（resp 的结构化输出走 `text.format` ⇒
+      `text_format_invalid`）；`tool_type` = chat 族键（resp 的非 function 工具归
+      `tool_custom`、mess 归 `server_tool_use`）；`tool_choice`（chat，无后缀）与
+      `tool_choice_unsupported`（resp/mess）是**同义不同字面**的既有事实（T3-0 冻结，
+      本切片不改）。**把键归错面 = 让人按错方向查线上计数**。
     **键是固定字面量，客户端字节（角色名/块类型名/工具名）永不入键**。
   - **响应侧丢弃键（两源，`resp` 面）**：既有 `parts_*` / `thought_signature` /
     `prompt_feedback_block` / `done_marker` / `finish_reason_tool_anomaly` /
