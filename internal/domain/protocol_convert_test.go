@@ -29,6 +29,7 @@ func TestProtocolConvertDirectionMethods(t *testing.T) {
 		{"mess_to_chat", ProtocolConvertMessToChat, FormatAnthropic, FormatOpenAIChat},
 		{"resp_to_chat", ProtocolConvertRespToChat, FormatOpenAIResponses, FormatOpenAIChat},
 		{"gemini_to_chat", ProtocolConvertGeminiToChat, FormatGemini, FormatOpenAIChat},
+		{"gemini_to_resp", ProtocolConvertGeminiToResp, FormatGemini, FormatOpenAIResponses},
 		{"off", ProtocolConvertOff, "", ""},
 		{"unknown", ProtocolConvert("bogus"), "", ""},
 		{"empty", ProtocolConvert(""), "", ""},
@@ -44,7 +45,7 @@ func TestProtocolConvertDirectionMethods(t *testing.T) {
 // 门禁（convCallers / Capability / openapi 同源）都会静默漏掉它。
 func TestAllProtocolConverts(t *testing.T) {
 	all := AllProtocolConverts()
-	require.Len(t, all, 7, "方向全集 = 4 既有 + 2 新增 + gemini_to_chat（T1 分期登记）")
+	require.Len(t, all, 8, "方向全集 = 4 既有 + 2 新增 + gemini 2（T1 gemini_to_chat / T2a gemini_to_resp）")
 	seen := make(map[ProtocolConvert]struct{}, len(all))
 	for _, pc := range all {
 		require.True(t, pc.Valid(), "AllProtocolConverts 含非法方向 %q", pc)

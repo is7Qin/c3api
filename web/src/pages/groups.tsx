@@ -41,7 +41,7 @@ type ServiceTierForce = components['schemas']['ServiceTierForce']
 
 // 协议转换方向（网关 internal/protoconv 消费）：4 方向可多选，全不勾 = off =
 // 不转换（off 不进数组，空勾选表达）
-const PROTOCOL_CONVERTS: GroupProtocolConvert[] = ['chat_to_resp', 'mess_to_resp', 'resp_to_mess', 'chat_to_mess', 'mess_to_chat', 'resp_to_chat']
+const PROTOCOL_CONVERTS: GroupProtocolConvert[] = ['chat_to_resp', 'mess_to_resp', 'resp_to_mess', 'chat_to_mess', 'mess_to_chat', 'resp_to_chat', 'gemini_to_chat', 'gemini_to_resp']
 
 // 强制 service tier 档位（与后端契约同序）：每档一份精确模型名 allowlist。
 const SERVICE_TIER_FORCE_TIERS = ['ultrafast', 'priority', 'flex'] as const

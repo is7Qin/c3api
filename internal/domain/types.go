@@ -631,9 +631,12 @@ const (
 	// （spec gemini-client-chat；分期登记：T1 只加本方向，T2/T3 再加其余五个
 	// ——契约面只暴露已 GA 的方向，见 matrix D8 评审修订）。
 	ProtocolConvertGeminiToChat ProtocolConvert = "gemini_to_chat"
+	// ProtocolConvertGeminiToResp 客户端 Gemini 原生协议 → 模板 resp 协议
+	// （spec gemini-to-resp T2a：同一客户端格式的第二方向；T2b 再加 mess）。
+	ProtocolConvertGeminiToResp ProtocolConvert = "gemini_to_resp"
 )
 
-// AllProtocolConverts 全部非 off 方向（声明顺序：4 个既有 + 2 个新增 + gemini 1）。
+// AllProtocolConverts 全部非 off 方向（声明顺序：4 个既有 + 2 个新增 + gemini 2）。
 // 供门禁做穷举断言（Valid/Client/Target/convCallers/Capability 都要覆盖全集），
 // 避开"新增方向忘了在某张表里加一行"这类编译器看不见的漏洞。返回新切片，
 // 调用方可随意修改。
@@ -646,6 +649,7 @@ func AllProtocolConverts() []ProtocolConvert {
 		ProtocolConvertMessToChat,
 		ProtocolConvertRespToChat,
 		ProtocolConvertGeminiToChat,
+		ProtocolConvertGeminiToResp,
 	}
 }
 
@@ -654,7 +658,7 @@ func (p ProtocolConvert) Valid() bool {
 	case ProtocolConvertChatToResp, ProtocolConvertMessToResp,
 		ProtocolConvertRespToMess, ProtocolConvertChatToMess,
 		ProtocolConvertMessToChat, ProtocolConvertRespToChat,
-		ProtocolConvertGeminiToChat:
+		ProtocolConvertGeminiToChat, ProtocolConvertGeminiToResp:
 		return true
 	}
 	return false
@@ -669,7 +673,7 @@ func (p ProtocolConvert) Client() RequestFormat {
 		return FormatAnthropic
 	case ProtocolConvertRespToMess, ProtocolConvertRespToChat:
 		return FormatOpenAIResponses
-	case ProtocolConvertGeminiToChat:
+	case ProtocolConvertGeminiToChat, ProtocolConvertGeminiToResp:
 		return FormatGemini
 	}
 	return ""
@@ -678,7 +682,7 @@ func (p ProtocolConvert) Client() RequestFormat {
 // Target 方向映射的模板（上游）协议格式（未知/off 方向 → 零值 ""，仅防御）。
 func (p ProtocolConvert) Target() RequestFormat {
 	switch p {
-	case ProtocolConvertChatToResp, ProtocolConvertMessToResp:
+	case ProtocolConvertChatToResp, ProtocolConvertMessToResp, ProtocolConvertGeminiToResp:
 		return FormatOpenAIResponses
 	case ProtocolConvertRespToMess, ProtocolConvertChatToMess:
 		return FormatAnthropic
