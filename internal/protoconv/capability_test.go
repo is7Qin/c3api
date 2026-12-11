@@ -57,6 +57,8 @@ func TestCapabilityNewDirections(t *testing.T) {
 		domain.ProtocolConvertGeminiToResp,
 		domain.ProtocolConvertGeminiToMess,
 		domain.ProtocolConvertChatToGemini,
+		domain.ProtocolConvertRespToGemini,
+		domain.ProtocolConvertMessToGemini,
 	} {
 		c := Capability(pc)
 		require.Equal(t, DirectionCaps{Request: true, Response: true, Stream: true}, c,
@@ -263,16 +265,37 @@ func capabilityRequestBodies(t *testing.T) map[domain.ProtocolConvert]capBody {
 		// 客户端协议相同 ⇒ 同一份夹具）；响应面的输入是**模板协议**（gemini）的
 		// 典型非流式体，只能现写——gemini 契约夹具是**客户端**协议侧的，方向相反
 		// 不能当上游响应用。 ---
+		// --- resp / mess 客户端 → gemini 原生上游（spec resp-mess-to-gemini T3-1/T3-2）：
+		// 请求面复用**同一客户端协议**的既有最小体（resp_to_gemini ↔ resp_to_chat、
+		// mess_to_gemini ↔ mess_to_chat），响应面是**模板协议**（gemini）⇒ 与
+		// chat_to_gemini 共用同一份 gemini 典型非流式体（三方向同一份上游夹具，
+		// 改一处三处一起动）。 ---
+		domain.ProtocolConvertRespToGemini: {
+			reqSrc:  "contract:resp_to_chat_req_text",
+			req:     fixture("resp_to_chat_req_text"),
+			respSrc: "literal:gemini_typical_candidate",
+			resp:    geminiTypicalCandidate,
+		},
+		domain.ProtocolConvertMessToGemini: {
+			reqSrc:  "contract:mess_to_chat_req_text",
+			req:     fixture("mess_to_chat_req_text"),
+			respSrc: "literal:gemini_typical_candidate",
+			resp:    geminiTypicalCandidate,
+		},
 		domain.ProtocolConvertChatToGemini: {
 			reqSrc:  "golden:chat_to_resp_typical",
 			req:     `{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"max_tokens":10}`,
 			respSrc: "literal:gemini_typical_candidate",
-			resp: `{"candidates":[{"content":{"parts":[{"text":"hello"}],"role":"model"},"finishReason":"STOP","index":0}],
-				"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"totalTokenCount":14},
-				"modelVersion":"gemini-2.5-pro","responseId":"r1"}`,
+			resp:    geminiTypicalCandidate,
 		},
 	}
 }
+
+// geminiTypicalCandidate gemini 作为**上游**的典型非流式响应体（三个
+// `*_to_gemini` 方向共用同一份：它们的模板协议都是 gemini，夹具不该各写一遍）。
+const geminiTypicalCandidate = `{"candidates":[{"content":{"parts":[{"text":"hello"}],"role":"model"},"finishReason":"STOP","index":0}],
+	"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"totalTokenCount":14},
+	"modelVersion":"gemini-2.5-pro","responseId":"r1"}`
 
 // capBadBody 明确不是 JSON 的输入：用它证明"普通错误"（输入非法）不会被伪装成
 // ErrUnsupportedDirection —— 调用方对后者的反应是"去查配置/部署"，对前者是"回 400"。

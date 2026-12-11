@@ -36,6 +36,50 @@ const (
 	geminiReqDropRole             = "role"             // 未知/无载体的消息角色
 )
 
+// 两源（resp 客户端 / mess 客户端 → gemini 上游）的请求面丢弃键（spec §7
+// 固定字符串清单）。**只登记本切片新增的键**：上面 9 个键由 chat 源使用，
+// 两源复用同一批常量（同一语义只能有一个字面量）。
+const (
+	// effort→thinkingBudget 的两义拆分（spec §4.5）：一个键表达不了
+	// 「档位不在表内」与「钳制后过小」两种成因，线上只会看到"思考没生效"。
+	geminiReqDropThinkingTooSmall = "thinking_budget_too_small"
+	geminiReqDropThinkingClamped  = "thinking_budget_clamped"
+	// thought 不回放（spec §4.2.4）：builder 无 thought 原语，回放只能靠
+	// `thought:true` 这一**未验证**的请求面字段 ⇒ 一律不回放并计数。
+	geminiReqDropReasoningReplay = "reasoning_replay"
+	// mess 源的同义键字面是 `thinking_replay`（§7 两源各自固定，不合并成一条：
+	// 客户端词汇不同，运维按客户端查表时不该看到对方的术语）。
+	geminiReqDropThinkingReplay = "thinking_replay"
+	geminiReqDropEncrypted      = "encrypted_content"
+	// resp 源：非 data URL 的 file_id / input_file 无 gemini 请求载体
+	// （fileData 是 Files API 产物，跨上游不可移植；decodeGeminiPart 也把
+	// fileData 记丢 ⇒ 收/发对称）。
+	geminiReqDropImageFile = "image_file"
+	geminiReqDropInputFile = "input_file"
+	// resp 源：非空 `prompt` 有状态字段 ⇒ 计一次再整请求 400（spec §4.3）。
+	geminiReqDropPromptRejected = "prompt_rejected"
+	// resp 源：input[] 里无 gemini 载体的 item 类型族键（客户端字节不入键）。
+	geminiReqDropItemUnknown = "item_unknown"
+	// 非 function 工具（resp 的宿主工具 / mess 的服务端工具）无 declarative 载体。
+	geminiReqDropToolCustom = "tool_custom"
+	// 结构化输出/工具选择的两源共用族键。
+	geminiReqDropTextFormatInvalid = "text_format_invalid"
+	geminiReqDropToolChoiceUnsupp  = "tool_choice_unsupported"
+	geminiReqDropParallelToolCalls = "parallel_tool_calls"
+	geminiReqDropResponseFormat    = "response_format"
+	geminiReqDropServerToolUse     = "server_tool_use"
+	geminiReqDropSystemBlock       = "system_block"
+	geminiReqDropDocument          = "document"
+	geminiReqDropImageEmpty        = "image_empty"
+	geminiReqDropImageSource       = "image_source"
+	geminiReqDropAsstImage         = "asst_image"
+	geminiReqDropToolResultBlock   = "tool_result_block"
+	geminiReqDropMessagesEmpty     = "messages_empty"
+	geminiReqDropRedactedThinking  = "redacted_thinking"
+	geminiReqDropBlockUnknown      = "block_unknown"
+	geminiReqDropStopTruncated     = "stop_truncated"
+)
+
 // geminiReqIgnoredTop chat 顶层参数在 gemini GenerateContentRequest 里**无载体**：
 // 逐个计数（固定键表，spec §4.4 尾行）。值为 JSON 键名，逐字比对客户端键。
 // 用集合（不是切片）：顶层扫描是一次 `ForEach` 分派，逐键查表 O(1)；切片只够
@@ -44,6 +88,131 @@ var geminiReqIgnoredTop = map[string]bool{
 	"logprobs": true, "metadata": true, "parallel_tool_calls": true,
 	"previous_response_id": true, "service_tier": true, "store": true,
 	"top_logprobs": true, "user": true,
+}
+
+// geminiReqIgnoredResp Responses 源在 GenerateContentRequest 里**无载体**的顶层
+// 参数（spec §4.2.2 固定表）。计数入口与 chat 源同一个（`noteReqDrop(dir, key)`），
+// **不是**三张表的并集：每源一张，客户端传了什么只按本源的表判。
+//
+// 刻意不在表里的键（都走显式 case，不进"无载体"桶）：
+//   - `parallel_tool_calls` / `service_tier` / `store` / `metadata` —— 它们另有
+//     语义（前两者有独立计数键、后两者属于「有状态/无载体」的独立判定行）；
+//   - `top_k` —— resp 没有该键（chat 源的 top_k 也在表外，见 :34）。
+var geminiReqIgnoredResp = map[string]bool{
+	"include": true, "truncation": true, "prompt_cache_key": true,
+	"max_tool_calls": true, "background": true, "store": true,
+	"metadata": true, "service_tier": true, "user": true, "stream_options": true,
+}
+
+// geminiReqIgnoredMess Messages 源在 GenerateContentRequest 里**无载体**的顶层
+// 参数（spec §4.2.2 固定表）。
+//
+// 刻意不在表里的键：`top_k`（§4.4 显式 case，**只计一次**——与 chat 源把
+// `top_k` 排除在 `geminiReqIgnoredTop` 之外同口径）；`cache_control` 不是 mess
+// 顶层键（它是块级字段）。
+var geminiReqIgnoredMess = map[string]bool{
+	"mcp_servers": true, "container": true, "betas": true,
+	"service_tier": true, "metadata": true, "stream_options": true,
+}
+
+// geminiInlineMimes gemini 原生支持的 4 种图片 mime（其余 mime 的 data URL 不发）。
+var geminiInlineMimes = []string{"image/png", "image/jpeg", "image/webp", "image/heic"}
+
+// geminiInlineImage 图片 URL/DataURL → inlineData（**三源唯一实现**，spec §4.2.1）。
+//
+//	data:<mime>;base64,<data>  → 4 种 image/* 接受；其它 mime → 计 image_data_mime
+//	http(s)://…                → 计 image_url_remote（需 Files API，跨上游不可移植）
+//	""                          → 计 image_url_remote（无载体）
+//
+// 签名收**整条** URL 字符串（不是 mime+data 两参）：`data:` 前缀解析、base64 形态
+// 门与 4 种 mime 白名单都在这一处，否则三个源各写一遍解析（A17 的「一处」落空）。
+// 返回「是否已内联」：false 时调用方不得再写 part（计数已在此处完成）。
+func geminiInlineImage(b *geminiReqBuilder, dir domain.ProtocolConvert, url string) bool {
+	if url == "" {
+		noteReqDrop(dir, geminiReqDropImageURLRemote)
+		return false
+	}
+	if !hasPrefixFold(url, "data:") {
+		noteReqDrop(dir, geminiReqDropImageURLRemote)
+		return false
+	}
+	// data:<mime>;base64,<payload>
+	rest := url[len("data:"):]
+	sep := indexByte(rest, ';')
+	if sep < 0 || !hasPrefixFold(rest[sep:], ";base64,") {
+		noteReqDrop(dir, geminiReqDropImageDataMime)
+		return false
+	}
+	mime := rest[:sep]
+	payload := rest[sep+len(";base64,"):]
+	if !slices.Contains(geminiInlineMimes, mime) || !isBase64ish(payload) {
+		noteReqDrop(dir, geminiReqDropImageDataMime)
+		return false
+	}
+	b.partInline(mime, payload)
+	return true
+}
+
+// geminiClampBudget 直传 budget → 生效 thinkingBudget（spec §4.5，**唯一算式**）。
+//
+//	b = 取 raw 与 maxTokens-1024 的较小值（无条件，与 reasoning.go:191 同一条算式）
+//	b < 1024 ⇒ ok=false（不写 thinkingConfig）
+//
+// **`maxTokens <= 0` 有意分叉**（spec §11-13，A5 显式断言）：effort 路径（
+// `thinkingBudgetFor`）⇒ ok=false（没有输出上限就无法钳制，宁可不写）；
+// budget 直传路径 ⇒ 用户显式给了 budget，不钳、照写 raw。
+func geminiClampBudget(raw, maxTokens int64) (int64, bool) {
+	if raw <= 0 {
+		return 0, false
+	}
+	if maxTokens <= 0 {
+		return raw, true
+	}
+	b := min(raw, maxTokens-1024)
+	if b < 1024 {
+		return 0, false
+	}
+	return b, true
+}
+
+// setThinkingFromEffort effort 路径的 thinkingConfig 写入（resp 源与 mess 源
+// **共用**；chat 源零改动 ⇒ `chat_to_gemini` 的产字节不变，spec §11-1）。
+//
+// 两义拆分（spec §4.5）：一个键表达不了两种成因——
+//   - 档位不在 `thinkingBudgetByEffort` 表内 ⇒ `reasoning_effort`；
+//   - 在表内但被 `maxTokens-1024` 钳到 <1024（或 maxTokens<=0）⇒
+//     `thinking_budget_too_small`；
+//   - 真写了但值被压过 ⇒ `thinking_budget_clamped`（可观测"思考被压缩"）。
+func (b *geminiReqBuilder) setThinkingFromEffort(effort string, maxTokens int64) {
+	raw := budgetForEffort(effort)
+	if raw <= 0 {
+		noteReqDrop(b.dir, geminiReqDropReasoningEffort)
+		return
+	}
+	budget, ok := thinkingBudgetFor(effort, maxTokens)
+	if !ok {
+		noteReqDrop(b.dir, geminiReqDropThinkingTooSmall)
+		return
+	}
+	if budget != raw {
+		noteReqDrop(b.dir, geminiReqDropThinkingClamped)
+	}
+	b.cfg.thinkingBudget, b.cfg.hasThinking = budget, true
+}
+
+// setThinkingRawBudget budget 直传路径（只有 mess 源有 `thinking.budget_tokens`）：
+// 算式走 `geminiClampBudget`，**不**反查 effort（`effort_of(v)` 反查不可靠，
+// spec §11-13）。
+func (b *geminiReqBuilder) setThinkingRawBudget(raw, maxTokens int64) {
+	budget, ok := geminiClampBudget(raw, maxTokens)
+	if !ok {
+		noteReqDrop(b.dir, geminiReqDropThinkingTooSmall)
+		return
+	}
+	if budget != raw {
+		noteReqDrop(b.dir, geminiReqDropThinkingClamped)
+	}
+	b.cfg.thinkingBudget, b.cfg.hasThinking = budget, true
 }
 
 // geminiReqConfig generationConfig 的逐字段累积（只在 finish 时统一发射，故字段

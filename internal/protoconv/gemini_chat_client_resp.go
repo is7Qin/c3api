@@ -24,12 +24,8 @@ import (
 func geminiToChatResponse(body []byte) ([]byte, error) {
 	dir := domain.ProtocolConvertChatToGemini
 	src := parseGeminiSource(body, dir)
-	root := decodeObjLoose(body)
 
-	id := ""
-	if root != nil {
-		id, _ = str(root, "responseId")
-	}
+	id := src.responseID
 	if id == "" {
 		// 上游没给响应 id（离线回放/裁剪过的体）：用确定性常量，不引入随机数
 		// （同一次上游字节必须产出同一次客户端字节）。
@@ -47,16 +43,6 @@ func geminiToChatResponse(body []byte) ([]byte, error) {
 	usage := src.chatTokenUsage()
 	out["usage"] = geminiChatUsageMap(usage)
 	return json.Marshal(out)
-}
-
-// decodeObjLoose 尽力解码为对象（失败 → nil）：本函数只用来读 responseId，
-// 解析失败不改变响应形状（真正的字段投影走 gjson 的 parseGeminiSource）。
-func decodeObjLoose(body []byte) map[string]any {
-	m, err := decodeObj(body)
-	if err != nil {
-		return nil
-	}
-	return m
 }
 
 // geminiChatChoices 候选列表 → chat choices。0 候选时按 promptFeedback 归因。

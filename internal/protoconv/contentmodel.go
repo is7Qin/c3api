@@ -706,6 +706,110 @@ var messStopToGemini = []struct{ mess, gemini string }{
 // （与 geminiFinishReason 的 OTHER 兜底同口径）。
 const messStopToGeminiDefault = "OTHER"
 
+// --- gemini 上游 → resp / mess 客户端（本切片新增两方向，单向表）---
+
+// geminiClientFinishRow 一个 gemini `Candidate.finishReason` 在**两个客户端面**的
+// 落点 + 族计数键（spec §4.6.1/§4.6.2）。
+//
+// 为什么是一张表两列而不是两张表：§4.6 明确要求两面的**分族镜像**（10 拦截 + 3
+// 工具异常 + 6 降级 + 2 正常），而 resp 面给 `status/incomplete_details`、mess 面给
+// `stop_reason`。写成两张表必然在下一轮枚举变更时只改一张（漂移）；一张表两列 +
+// 两个**单向查表函数**（`geminiFinishToResp` / `geminiStopToMess`）既满足「单向、
+// 不互相调用」，也让镜像关系由结构保证。A6/A7 各驱动 23 行。
+type geminiClientFinishRow struct {
+	gem        string // gemini finishReason 字面
+	respStatus string // resp 客户端 status：completed / incomplete
+	respIncomp string // resp incomplete_details.reason（"" = 不写该键）
+	messStop   string // mess 客户端 stop_reason
+	drop       string // 族计数键（"" = 不计数）
+}
+
+// geminiClientFinishRows 官方 23 值全表（顺序与 `geminiFinishToChat`
+// （gemini_source.go:201-229）的分组一致：2 / 10 / 3 / 6 / 2）。
+var geminiClientFinishRows = []geminiClientFinishRow{
+	{"STOP", "completed", "", "end_turn", ""},
+	{"MAX_TOKENS", "incomplete", "max_output_tokens", "max_tokens", ""},
+	// 策略拦截族（10 值）：内容被安全/版权/语言/名单/隐私/图片策略拦下。resp 面
+	// 语义是 incomplete + content_filter；mess 面语义是 refusal（不是正常结束，
+	// 也不是上游故障）。
+	{"SAFETY", "incomplete", "content_filter", "refusal", ""},
+	{"RECITATION", "incomplete", "content_filter", "refusal", ""},
+	{"LANGUAGE", "incomplete", "content_filter", "refusal", ""},
+	{"BLOCKLIST", "incomplete", "content_filter", "refusal", ""},
+	{"PROHIBITED_CONTENT", "incomplete", "content_filter", "refusal", ""},
+	{"SPII", "incomplete", "content_filter", "refusal", ""},
+	{"IMAGE_SAFETY", "incomplete", "content_filter", "refusal", ""},
+	{"IMAGE_PROHIBITED_CONTENT", "incomplete", "content_filter", "refusal", ""},
+	{"IMAGE_RECITATION", "incomplete", "content_filter", "refusal", ""},
+	{"PUP_LIMITED_DISABLED", "incomplete", "content_filter", "refusal", ""},
+	// 工具调用异常族（3 值）：上游承认这轮调用坏了 ⇒ 不能标 tool_use/正常完成，
+	// 落 completed/end_turn 并计数（客户端至少能渲染已产出内容）。
+	{"MALFORMED_FUNCTION_CALL", "completed", "", "end_turn", geminiRespDropToolAnomaly},
+	{"UNEXPECTED_TOOL_CALL", "completed", "", "end_turn", geminiRespDropToolAnomaly},
+	{"TOO_MANY_TOOL_CALLS", "completed", "", "end_turn", geminiRespDropToolAnomaly},
+	// 降级族（6 值）：模型侧产出异常/能力性无图/续写未完成/签名缺失——都不是拦截。
+	{"MALFORMED_RESPONSE", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"ESCALATION", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"IMAGE_OTHER", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"NO_IMAGE", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"CONTINUATION", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"MISSING_THOUGHT_SIGNATURE", "completed", "", "end_turn", geminiRespDropDegraded},
+	// 正常枚举（2 值）：不计数。
+	{"FINISH_REASON_UNSPECIFIED", "completed", "", "end_turn", ""},
+	{"OTHER", "completed", "", "end_turn", ""},
+}
+
+// geminiClientFinishRowOf 精确查表（线性 23 次字符串比较：每个响应**只查一次**，
+// 在终止帧/非流式收尾处，不进逐帧热循环；零分配）。
+func geminiClientFinishRowOf(reason string) (geminiClientFinishRow, bool) {
+	for _, r := range geminiClientFinishRows {
+		if r.gem == reason {
+			return r, true
+		}
+	}
+	return geminiClientFinishRow{}, false
+}
+
+// geminiFinishToResp gemini finishReason → resp 客户端的 `status` /
+// `incomplete_details.reason`（**单向**，spec §4.6.1）。
+//
+// 三个返回值的第三个是**族计数键**（"" = 不计数）：§4.6.1 要求工具异常族与降级族
+// "落 completed **并计数**"，只有两个返回值就没法在同一个表驱动点里表达计数族
+// （另开一张表=第二份枚举）。
+//
+// 缺省（空串，上游没给 finishReason）⇒ `completed` 且**不计数**：截断流不等于
+// "未知枚举"，冒充 unmapped 会让每次上游截断都进告警。未登记值 ⇒ `completed` +
+// `finish_reason_unmapped`（不冒充 content_filter，也不虚构原因）。
+func geminiFinishToResp(reason string) (status, incomplete, drop string) {
+	if reason == "" {
+		return "completed", "", ""
+	}
+	if r, ok := geminiClientFinishRowOf(reason); ok {
+		return r.respStatus, r.respIncomp, r.drop
+	}
+	return "completed", "", geminiRespDropFinishUnmapped
+}
+
+// geminiStopToMess gemini finishReason → mess 客户端的 `stop_reason`（**单向**，
+// spec §4.6.2）。第二个返回值是族计数键（"" = 不计数）。
+//
+// `hasToolCall=true` 时优先 `tool_use`（parts 里真有 functionCall ⇒ 这轮要给客户端
+// 执行工具；写 end_turn 会让客户端丢掉工具语义——与 `geminiChatFinishOf` 的
+// hasToolCall 优先同口径）。`stop_sequence` 恒 null 由调用方写（gemini 不下发该
+// 信息，**不发明**）。
+func geminiStopToMess(reason string, hasToolCall bool) (stop, drop string) {
+	if hasToolCall {
+		return "tool_use", ""
+	}
+	if reason == "" {
+		return "end_turn", ""
+	}
+	if r, ok := geminiClientFinishRowOf(reason); ok {
+		return r.messStop, r.drop
+	}
+	return "end_turn", geminiRespDropFinishUnmapped
+}
+
 // T8 mess→chat（请求面）：源是 Mess 内容块，目标策略按 chat 能力定。与 T3 的
 // 差别集中在四处：document 只有纯文本有载体、tool_result 的图片要迁走、
 // assistant 图片无对应位置、thinking 只能保留纯文本（chat 无签名通道）。

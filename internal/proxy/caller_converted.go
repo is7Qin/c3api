@@ -49,6 +49,40 @@ func isChatSource(dir domain.ProtocolConvert) bool {
 		dir == domain.ProtocolConvertGeminiToChat
 }
 
+// needsTerminal 流末是否需要注入「终止帧」（sserelay 只在 cfg.Terminal != nil 时
+// 才在干净 EOF 调它；源码在 `relay.go` 的 Terminal 分支）。
+//
+// 抽成命名函数只为**可断言**：这张布尔表决定"客户端在干净 EOF 能不能拿到终态"，
+// 它是行为面而不是实现细节（spec resp-mess-to-gemini §4.8.2 / A9 用 12 方向 ×
+// {装/不装} 的集合断言钉住它）。
+//
+// 四个条件，**逐条都有主**：
+//   - `client == FormatGemini`：gemini 客户端方向（T1/T2a/T2b）的终态是 mapper 产
+//     的裸 JSON 对象（含 JSON 数组模式的闭合），finishReason 缺席时必须补。**调用点
+//     实际由前置的 `if client == FormatGemini` 分支安装**（那里还要 `gw.close` 与
+//     `modelVersion` 改写）；本函数保留这条腿只是让谓词自洽（"客户端是否需要终态"
+//     的完整真值），不表示走这条 else 分支；
+//   - `client == FormatOpenAIResponses`：Responses 客户端方向（resp→mess /
+//     resp→chat）的 response.completed 是唯一终态出口；
+//   - `isChatSource(dir)`：chat 上游三方向的 `[DONE]`（上游可能不发就关流）；
+//   - `client == Anthropic && target == Gemini`：**本切片新增**的两方向之一
+//     （mess_to_gemini）。上游 gemini 的末帧不一定带 finishReason ⇒ 干净 EOF 时
+//     message_stop 只能靠 Finish 补（缺了它客户端只看到半截流）。
+//
+// **禁止**放宽成"凡是 Anthropic 客户端都装"：那会给既有 `mess_to_resp` 新装
+// terminal，而它的 Finish 分支没有 `m.done` 守卫、sserelay 调前也不查 `Done()`
+// ⇒ 正常完成后 EOF 再发一遍 message_delta + message_stop（spec §13-C2）。
+//
+// 已知遗留（**本切片不修**，spec §11-14）：`chat_to_gemini`（client=chat、
+// isChatSource=false）恒不装 ⇒ 干净 EOF 不补 finish/usage/[DONE]；修它会改 T3-0
+// 已合入方向的流式尾部行为，需要单独切片 + A/B。
+func needsTerminal(client domain.RequestFormat, target domain.RequestFormat, dir domain.ProtocolConvert) bool {
+	return client == domain.FormatGemini ||
+		client == domain.FormatOpenAIResponses ||
+		isChatSource(dir) ||
+		(client == domain.FormatAnthropic && target == domain.FormatGemini)
+}
+
 func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
 	p := c.p
 	client, target := clientAndTargetOf(c.dir)
@@ -173,7 +207,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				}
 				return gw.close(fin)
 			}
-		} else if client == domain.FormatOpenAIResponses || isChatSource(c.dir) {
+		} else if needsTerminal(client, target, c.dir) {
 			terminal = func() []byte {
 				fin := mapper.Finish()
 				if len(fin) == 0 || clientModel == "" {
