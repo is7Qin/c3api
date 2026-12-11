@@ -165,6 +165,30 @@ const (
 	OrderStatusPending OrderStatus = "pending"
 )
 
+// Defines values for OrganizationStatus.
+const (
+	OrganizationStatusActive   OrganizationStatus = "active"
+	OrganizationStatusDisabled OrganizationStatus = "disabled"
+)
+
+// Defines values for OrganizationMemberRole.
+const (
+	Member OrganizationMemberRole = "member"
+	Owner  OrganizationMemberRole = "owner"
+)
+
+// Defines values for OrganizationMemberStatus.
+const (
+	OrganizationMemberStatusActive  OrganizationMemberStatus = "active"
+	OrganizationMemberStatusRemoved OrganizationMemberStatus = "removed"
+)
+
+// Defines values for OrganizationPatchStatus.
+const (
+	OrganizationPatchStatusActive   OrganizationPatchStatus = "active"
+	OrganizationPatchStatusDisabled OrganizationPatchStatus = "disabled"
+)
+
 // Defines values for PriceEntryMode.
 const (
 	PriceEntryModeCall  PriceEntryMode = "call"
@@ -465,8 +489,8 @@ const (
 
 // Defines values for GetRedemptionCodesParamsStatus.
 const (
-	GetRedemptionCodesParamsStatusActive   GetRedemptionCodesParamsStatus = "active"
-	GetRedemptionCodesParamsStatusDisabled GetRedemptionCodesParamsStatus = "disabled"
+	Active   GetRedemptionCodesParamsStatus = "active"
+	Disabled GetRedemptionCodesParamsStatus = "disabled"
 )
 
 // Defines values for GetRedemptionCodesParamsOrder.
@@ -1683,6 +1707,102 @@ type OrderSyncResponse struct {
 	// Status 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
 	Status OrderStatus `json:"status"`
 }
+
+// Organization 组织（workspace-lite 政策轴；spec 2026-12-12-org-shared-balance P1）。name 只做展示、**不唯一**——身份是 id。
+type Organization struct {
+	CreatedAt time.Time `json:"CreatedAt"`
+
+	// CreatedBy 创建者 user_id；0 = 静态管理 token
+	CreatedBy int64  `json:"CreatedBy"`
+	ID        int64  `json:"ID"`
+	Name      string `json:"Name"`
+
+	// Status active = 正常；disabled = kill switch（该组织的分组授予与倍率权益整体失效）
+	Status    OrganizationStatus `json:"Status"`
+	UpdatedAt time.Time          `json:"UpdatedAt"`
+}
+
+// OrganizationStatus active = 正常；disabled = kill switch（该组织的分组授予与倍率权益整体失效）
+type OrganizationStatus string
+
+// OrganizationCreate defines model for OrganizationCreate.
+type OrganizationCreate struct {
+	// Name 组织名（只做展示，允许重名）
+	Name string `json:"name"`
+}
+
+// OrganizationDetail defines model for OrganizationDetail.
+type OrganizationDetail struct {
+	GroupAssignments []OrganizationGroupAssignment `json:"group_assignments"`
+	Members          []OrganizationMember          `json:"members"`
+
+	// Organization 组织（workspace-lite 政策轴；spec 2026-12-12-org-shared-balance P1）。name 只做展示、**不唯一**——身份是 id。
+	Organization Organization `json:"organization"`
+}
+
+// OrganizationGroupAssignment defines model for OrganizationGroupAssignment.
+type OrganizationGroupAssignment struct {
+	CreatedAt *time.Time `json:"created_at,omitempty"`
+	GroupId   int64      `json:"group_id"`
+
+	// PriceMultiplier 该组对组织成员的专属倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算）。null = 授予但**不改价格**（回退组默认）
+	PriceMultiplier *float64   `json:"price_multiplier"`
+	UpdatedAt       *time.Time `json:"updated_at,omitempty"`
+}
+
+// OrganizationGroupAssignmentsBody defines model for OrganizationGroupAssignmentsBody.
+type OrganizationGroupAssignmentsBody struct {
+	// GroupAssignments 替换语义：完整授予列表（未列出即撤销；空数组 = 清空）；重复 group_id 去重
+	GroupAssignments []OrganizationGroupAssignment `json:"group_assignments"`
+}
+
+// OrganizationGroupAssignmentsResponse defines model for OrganizationGroupAssignmentsResponse.
+type OrganizationGroupAssignmentsResponse struct {
+	GroupAssignments []OrganizationGroupAssignment `json:"group_assignments"`
+}
+
+// OrganizationMember defines model for OrganizationMember.
+type OrganizationMember struct {
+	CreatedAt *time.Time             `json:"created_at,omitempty"`
+	OrgId     int64                  `json:"org_id"`
+	Role      OrganizationMemberRole `json:"role"`
+
+	// Status removed = 软移除（行保留，不再算成员）
+	Status    OrganizationMemberStatus `json:"status"`
+	UpdatedAt *time.Time               `json:"updated_at,omitempty"`
+	UserId    int64                    `json:"user_id"`
+}
+
+// OrganizationMemberRole defines model for OrganizationMember.Role.
+type OrganizationMemberRole string
+
+// OrganizationMemberStatus removed = 软移除（行保留，不再算成员）
+type OrganizationMemberStatus string
+
+// OrganizationMembersBody defines model for OrganizationMembersBody.
+type OrganizationMembersBody struct {
+	// OwnerUserId owner 必填且必须出现在 user_ids 里（一个组织同时只有一个 active owner）
+	OwnerUserId int64 `json:"owner_user_id"`
+
+	// UserIds 替换语义：完整成员列表（未列出即移除；空数组非法——至少有 owner）；重复 id 去重
+	UserIds []int64 `json:"user_ids"`
+}
+
+// OrganizationMembersResponse defines model for OrganizationMembersResponse.
+type OrganizationMembersResponse struct {
+	Members []OrganizationMember `json:"members"`
+}
+
+// OrganizationPatch defines model for OrganizationPatch.
+type OrganizationPatch struct {
+	Name *string `json:"name,omitempty"`
+
+	// Status disabled 即 kill switch（授予与倍率权益整体失效）
+	Status *OrganizationPatchStatus `json:"status,omitempty"`
+}
+
+// OrganizationPatchStatus disabled 即 kill switch（授予与倍率权益整体失效）
+type OrganizationPatchStatus string
 
 // OverviewAccounts 账号健康分布（两轴三桶：手动停用 / 运行时失效 / 正常服务；调度器快照同源——与账号列表运行时视图一致）+ 并发水位
 type OverviewAccounts struct {
@@ -3982,6 +4102,18 @@ type PutMailTemplateJSONRequestBody = MailTemplateUpdate
 // PostOrdersIdCloseJSONRequestBody defines body for PostOrdersIdClose for application/json ContentType.
 type PostOrdersIdCloseJSONRequestBody = OrderCloseRequest
 
+// PostOrganizationsJSONRequestBody defines body for PostOrganizations for application/json ContentType.
+type PostOrganizationsJSONRequestBody = OrganizationCreate
+
+// PatchOrganizationsIdJSONRequestBody defines body for PatchOrganizationsId for application/json ContentType.
+type PatchOrganizationsIdJSONRequestBody = OrganizationPatch
+
+// PutOrganizationsIdGroupAssignmentsJSONRequestBody defines body for PutOrganizationsIdGroupAssignments for application/json ContentType.
+type PutOrganizationsIdGroupAssignmentsJSONRequestBody = OrganizationGroupAssignmentsBody
+
+// PutOrganizationsIdMembersJSONRequestBody defines body for PutOrganizationsIdMembers for application/json ContentType.
+type PutOrganizationsIdMembersJSONRequestBody = OrganizationMembersBody
+
 // PutPriceEntryJSONRequestBody defines body for PutPriceEntry for application/json ContentType.
 type PutPriceEntryJSONRequestBody = PriceEntryUpsert
 
@@ -4203,6 +4335,24 @@ type ServerInterface interface {
 	// 手动查单（非 pending → 409；协议无查单能力 → 409；查单故障 → 502 且订单不变）
 	// (POST /orders/{id}/sync)
 	PostOrdersIdSync(w http.ResponseWriter, r *http.Request, id int64)
+	// 组织列表（platform_admin；V1 组织数很少，不做分页）
+	// (GET /organizations)
+	GetOrganizations(w http.ResponseWriter, r *http.Request)
+	// 建组织（platform_admin；name 不唯一——身份是 id）
+	// (POST /organizations)
+	PostOrganizations(w http.ResponseWriter, r *http.Request)
+	// 组织详情（platform_admin）：组织行 + 成员 + 组织级分组授予一次带回（编辑器回显）
+	// (GET /organizations/{id})
+	GetOrganizationsId(w http.ResponseWriter, r *http.Request, id int64)
+	// 改名/禁停（platform_admin；status=disabled 即 kill switch：授予与倍率权益整体失效）
+	// (PATCH /organizations/{id})
+	PatchOrganizationsId(w http.ResponseWriter, r *http.Request, id int64)
+	// 替换组织级分组授予（platform_admin；未列出即撤销，空数组 = 清空）
+	// (PUT /organizations/{id}/group-assignments)
+	PutOrganizationsIdGroupAssignments(w http.ResponseWriter, r *http.Request, id int64)
+	// 替换成员（platform_admin；未列出即移除，owner 必须在列表内且唯一）
+	// (PUT /organizations/{id}/members)
+	PutOrganizationsIdMembers(w http.ResponseWriter, r *http.Request, id int64)
 	// 管理端总览（summary USD + trend 日桶 + 账号健康 + 资源 + err_top + 计费告警）
 	// (GET /overview)
 	GetAdminOverview(w http.ResponseWriter, r *http.Request, params GetAdminOverviewParams)
@@ -4675,6 +4825,42 @@ func (_ Unimplemented) PostOrdersIdResolve(w http.ResponseWriter, r *http.Reques
 // 手动查单（非 pending → 409；协议无查单能力 → 409；查单故障 → 502 且订单不变）
 // (POST /orders/{id}/sync)
 func (_ Unimplemented) PostOrdersIdSync(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 组织列表（platform_admin；V1 组织数很少，不做分页）
+// (GET /organizations)
+func (_ Unimplemented) GetOrganizations(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 建组织（platform_admin；name 不唯一——身份是 id）
+// (POST /organizations)
+func (_ Unimplemented) PostOrganizations(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 组织详情（platform_admin）：组织行 + 成员 + 组织级分组授予一次带回（编辑器回显）
+// (GET /organizations/{id})
+func (_ Unimplemented) GetOrganizationsId(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 改名/禁停（platform_admin；status=disabled 即 kill switch：授予与倍率权益整体失效）
+// (PATCH /organizations/{id})
+func (_ Unimplemented) PatchOrganizationsId(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 替换组织级分组授予（platform_admin；未列出即撤销，空数组 = 清空）
+// (PUT /organizations/{id}/group-assignments)
+func (_ Unimplemented) PutOrganizationsIdGroupAssignments(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 替换成员（platform_admin；未列出即移除，owner 必须在列表内且唯一）
+// (PUT /organizations/{id}/members)
+func (_ Unimplemented) PutOrganizationsIdMembers(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -6472,6 +6658,134 @@ func (siw *ServerInterfaceWrapper) PostOrdersIdSync(w http.ResponseWriter, r *ht
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PostOrdersIdSync(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetOrganizations operation middleware
+func (siw *ServerInterfaceWrapper) GetOrganizations(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetOrganizations(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostOrganizations operation middleware
+func (siw *ServerInterfaceWrapper) PostOrganizations(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostOrganizations(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetOrganizationsId operation middleware
+func (siw *ServerInterfaceWrapper) GetOrganizationsId(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetOrganizationsId(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PatchOrganizationsId operation middleware
+func (siw *ServerInterfaceWrapper) PatchOrganizationsId(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PatchOrganizationsId(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PutOrganizationsIdGroupAssignments operation middleware
+func (siw *ServerInterfaceWrapper) PutOrganizationsIdGroupAssignments(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PutOrganizationsIdGroupAssignments(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PutOrganizationsIdMembers operation middleware
+func (siw *ServerInterfaceWrapper) PutOrganizationsIdMembers(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PutOrganizationsIdMembers(w, r, id)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -9279,6 +9593,24 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/orders/{id}/sync", wrapper.PostOrdersIdSync)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/organizations", wrapper.GetOrganizations)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/organizations", wrapper.PostOrganizations)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/organizations/{id}", wrapper.GetOrganizationsId)
+	})
+	r.Group(func(r chi.Router) {
+		r.Patch(options.BaseURL+"/organizations/{id}", wrapper.PatchOrganizationsId)
+	})
+	r.Group(func(r chi.Router) {
+		r.Put(options.BaseURL+"/organizations/{id}/group-assignments", wrapper.PutOrganizationsIdGroupAssignments)
+	})
+	r.Group(func(r chi.Router) {
+		r.Put(options.BaseURL+"/organizations/{id}/members", wrapper.PutOrganizationsIdMembers)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/overview", wrapper.GetAdminOverview)

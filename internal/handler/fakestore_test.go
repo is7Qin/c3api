@@ -27,6 +27,8 @@ import (
 // 实现 service.Store 接口，供 handler 测试使用。
 type fakeStore struct {
 	mu sync.Mutex
+	// 组织政策轴子面（P1；字段与方法见 fakestore_org_test.go）。
+	fakeStoreOrgs
 	// 探测规则子面（spec probe-conditions；方法见 fakestore_probe_rule_test.go）。
 	probeRules       []domain.ProbeRule
 	probeRulesByID   map[int64]domain.ProbeRule
@@ -2192,6 +2194,9 @@ type fakeTx struct {
 	users  map[int64]*domain.User
 	temps  []*fakeTempRow
 	nextID int64
+	// 组织政策轴替换写（暂存；方法见 faktx_org_test.go）。
+	orgMembers map[int64][]*domain.OrgMember
+	orgAssigns map[int64][]*domain.OrgGroupAssignment
 	// mgmtKeys 管理 API key 暂存（创建随外层事务提交/回滚，spec 2026-10-09）。
 	mgmtKeys map[int64]*domain.ManagementKey
 	// balanceLogs 余额变动记录暂存（提交/回滚同 WithTx）。

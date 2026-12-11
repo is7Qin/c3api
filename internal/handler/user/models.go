@@ -20,7 +20,8 @@ import (
 // 逻辑（spec 2026-11-30 group-price-override §10.1）：ListGroupsForUser → 逐组
 // RouteModels（false → 该组空模型，不整页报错）→ 一次 PriceDisplaysByGroup
 // （单次价格快照读；同模型跨组**各自**投影，覆盖价可不同）→ 组装 CatalogGroup[]。
-// 有效倍率 = 专属覆盖 ?? 组默认（Group.PriceMultiplier）。
+// 有效倍率 = 专属覆盖 ?? 组织授予 ?? 组默认（三层定序的唯一实现在
+// domain.EffectiveMultiplier；与 billing 热路径同源）。
 func (h *UserAPI) GetUserModels(w http.ResponseWriter, r *http.Request) {
 	uid := currentUserID(r)
 	groups, err := h.svc.ListGroupsForUser(r.Context(), uid)
@@ -29,6 +30,11 @@ func (h *UserAPI) GetUserModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	overrides, err := h.svc.GroupMultiplierOverrides(r.Context(), uid)
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	orgOverrides, err := h.svc.OrgMultiplierOverrides(r.Context(), uid)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -56,7 +62,7 @@ func (h *UserAPI) GetUserModels(w http.ResponseWriter, r *http.Request) {
 			models = append(models, toAPICatalogModel(name, byModel[name]))
 		}
 		out = append(out, CatalogGroup{
-			Group:  toAPIUserGroup(g, effectiveMultiplier(g, overrides)),
+			Group:  toAPIUserGroup(g, effectiveMultiplier(g, overrides, orgOverrides)),
 			Models: models,
 		})
 	}

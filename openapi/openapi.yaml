@@ -911,6 +911,110 @@ paths:
               schema: { $ref: '#/components/schemas/GroupAssignmentsResponse' }
         default:
           $ref: '#/components/responses/Error'
+  /organizations:
+    get:
+      operationId: GetOrganizations
+      tags: [organizations]
+      summary: 组织列表（platform_admin；V1 组织数很少，不做分页）
+      responses:
+        '200':
+          description: 组织列表（id 升序）
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Organization' }
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: PostOrganizations
+      tags: [organizations]
+      summary: 建组织（platform_admin；name 不唯一——身份是 id）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationCreate' }
+      responses:
+        '200':
+          description: 创建后的组织
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        default:
+          $ref: '#/components/responses/Error'
+  /organizations/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: GetOrganizationsId
+      tags: [organizations]
+      summary: 组织详情（platform_admin）：组织行 + 成员 + 组织级分组授予一次带回（编辑器回显）
+      responses:
+        '200':
+          description: 组织详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationDetail' }
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: PatchOrganizationsId
+      tags: [organizations]
+      summary: 改名/禁停（platform_admin；status=disabled 即 kill switch：授予与倍率权益整体失效）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationPatch' }
+      responses:
+        '200':
+          description: 变更后的组织（两字段都缺省 = 原样回显）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        default:
+          $ref: '#/components/responses/Error'
+  /organizations/{id}/members:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    put:
+      operationId: PutOrganizationsIdMembers
+      tags: [organizations]
+      summary: 替换成员（platform_admin；未列出即移除，owner 必须在列表内且唯一）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationMembersBody' }
+      responses:
+        '200':
+          description: 替换后的成员列表（owner 排前）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMembersResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  /organizations/{id}/group-assignments:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    put:
+      operationId: PutOrganizationsIdGroupAssignments
+      tags: [organizations]
+      summary: 替换组织级分组授予（platform_admin；未列出即撤销，空数组 = 清空）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationGroupAssignmentsBody' }
+      responses:
+        '200':
+          description: 替换后的授予列表（group_id 升序）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationGroupAssignmentsResponse' }
+        default:
+          $ref: '#/components/responses/Error'
   /settings:
     get:
       operationId: GetAdminSettings
@@ -7547,3 +7651,96 @@ components:
             （`when` 的 1..3 条事实 AND；`min_consecutive_answer_failures` 带 `kind=answer`
             前置项）。同一 key 多值时取**最小 `rule_id`** 的声明（确定性 tie-break）。
             空对象 = 无标签。
+
+    Organization:
+      type: object
+      required: [ID, Name, Status, CreatedBy, CreatedAt, UpdatedAt]
+      description: 组织（workspace-lite 政策轴；spec 2026-12-12-org-shared-balance P1）。name 只做展示、**不唯一**——身份是 id。
+      properties:
+        ID: { type: integer, format: int64 }
+        Name: { type: string, maxLength: 64 }
+        Status:
+          type: string
+          enum: [active, disabled]
+          description: active = 正常；disabled = kill switch（该组织的分组授予与倍率权益整体失效）
+        CreatedBy: { type: integer, format: int64, description: 创建者 user_id；0 = 静态管理 token }
+        CreatedAt: { type: string, format: date-time }
+        UpdatedAt: { type: string, format: date-time }
+    OrganizationCreate:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 64, description: 组织名（只做展示，允许重名） }
+    OrganizationPatch:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 64 }
+        status: { type: string, enum: [active, disabled], description: disabled 即 kill switch（授予与倍率权益整体失效） }
+    OrganizationMember:
+      type: object
+      required: [org_id, user_id, role, status]
+      properties:
+        org_id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        role: { type: string, enum: [owner, member] }
+        status: { type: string, enum: [active, removed], description: removed = 软移除（行保留，不再算成员） }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    OrganizationGroupAssignment:
+      type: object
+      required: [group_id]
+      properties:
+        group_id: { type: integer, format: int64 }
+        price_multiplier:
+          type: number
+          format: double
+          nullable: true
+          minimum: 0
+          maximum: 10
+          description: 该组对组织成员的专属倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算）。null = 授予但**不改价格**（回退组默认）
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    OrganizationDetail:
+      type: object
+      required: [organization, members, group_assignments]
+      properties:
+        organization: { $ref: '#/components/schemas/Organization' }
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationMember' }
+        group_assignments:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationGroupAssignment' }
+    OrganizationMembersBody:
+      type: object
+      required: [owner_user_id, user_ids]
+      properties:
+        owner_user_id: { type: integer, format: int64, description: owner 必填且必须出现在 user_ids 里（一个组织同时只有一个 active owner） }
+        user_ids:
+          type: array
+          maxItems: 100
+          items: { type: integer, format: int64 }
+          description: 替换语义：完整成员列表（未列出即移除；空数组非法——至少有 owner）；重复 id 去重
+    OrganizationMembersResponse:
+      type: object
+      required: [members]
+      properties:
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationMember' }
+    OrganizationGroupAssignmentsBody:
+      type: object
+      required: [group_assignments]
+      properties:
+        group_assignments:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/OrganizationGroupAssignment' }
+          description: 替换语义：完整授予列表（未列出即撤销；空数组 = 清空）；重复 group_id 去重
+    OrganizationGroupAssignmentsResponse:
+      type: object
+      required: [group_assignments]
+      properties:
+        group_assignments:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationGroupAssignment' }
