@@ -47,7 +47,9 @@ func messGeminiPost(body string) *http.Request {
 // TestMessToGeminiNonStreamTransport A10：出站 wire 面 + mess 响应形状（`msg_` id、
 // `stop_reason`、usage 净额）+ A11 落账。
 func TestMessToGeminiNonStreamTransport(t *testing.T) {
-	up := &geminiNativeUpstream{}
+	// 同 resp 面：fixture 必须带缓存分量，否则 gross == net，落账面断言写成 gross
+	// 也会全绿（P7 评审 Minor）。
+	up := &geminiNativeUpstream{reply: []byte(`{"candidates":[{"content":{"parts":[{"text":"hi"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"thoughtsTokenCount":2,"cachedContentTokenCount":3,"totalTokenCount":16},"modelVersion":"gemini-2.5-pro","responseId":"r1"}`)}
 	srv := up.srv(t)
 	defer srv.Close()
 	store := &captureLogStore{}
@@ -74,16 +76,24 @@ func TestMessToGeminiNonStreamTransport(t *testing.T) {
 	require.True(t, strings.HasPrefix(gjson.GetBytes(out, "id").String(), "msg_"), "mess 响应的 id：%s", out)
 	require.Equal(t, "end_turn", gjson.GetBytes(out, "stop_reason").String())
 	require.Equal(t, "hi", gjson.GetBytes(out, "content.0.text").String())
-	require.Equal(t, int64(10), gjson.GetBytes(out, "usage.input_tokens").Int(), "mess 面 input 是 net")
+	require.Equal(t, int64(7), gjson.GetBytes(out, "usage.input_tokens").Int(),
+		"mess 面 input 是 **net**（10 gross − 3 cache_read；Anthropic 契约把缓存单列）")
+	require.Equal(t, int64(3), gjson.GetBytes(out, "usage.cache_read_input_tokens").Int(),
+		"缓存分量单列在 cache_read_input_tokens")
 	require.Equal(t, int64(6), gjson.GetBytes(out, "usage.output_tokens").Int(), "输出含 thoughts")
+	require.NotContains(t, rec.Body.String(), "thoughtsTokenCount",
+		"gemini 的 usage 键名不得漏给 mess 客户端（thoughts 已并入 output_tokens）")
 
 	require.NoError(t, p.rec.Close(context.Background()))
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	require.Len(t, store.logs, 1)
-	require.Equal(t, int64(10), store.logs[0].InputTokens)
+	require.Equal(t, int64(7), store.logs[0].InputTokens, "落账面是 net（10 gross − 3 cache_read）")
 	require.Equal(t, int64(6), store.logs[0].OutputTokens)
-	require.Equal(t, int64(16), store.logs[0].TotalTokens)
+	// total 是**派生量**（`buildLog`：gross 输入 + 输出 = 10 + 6），不提取上游
+	// `totalTokenCount`（spec 2026-12-07-stats-cache-accounting §2）⇒ 有缓存命中时
+	// `total != input + output` 是**设计如此**（input 是 net、total 按 gross 算）。
+	require.Equal(t, int64(16), store.logs[0].TotalTokens, "total = gross 10 + 输出 6（不是 net 7 + 6）")
 }
 
 // TestMessToGeminiStreamTransport A10：`alt=sse` 只在流式出现、出站体剥离

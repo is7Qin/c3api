@@ -58,7 +58,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | `decorate` 参数 | param | pkg/aiclient/aiclient.go / responses_ws.go | 6 个 HTTP 出站方法 + `ResponsesWSDial` 的装饰缝：在网关默认头之后、强制 `Del Accept-Encoding` 之前执行（nil = 快路径） |
 | `digestTemplateUpstream` | func | internal/scheduler/static_key.go | `TemplateUpstream`（Paths + Patch）合并进既有 32B 摘要槽（tplDigests 仍 5 项，planKey 392B 不变） |
 | `relayWS` / `wsRelayTransport` | method/iface | internal/proxy/ws_relay.go:54/:35 | WS 双向中继合一；5 方法隔离 responses vs codex |
-| `ConvertRequest`/`StreamMapper` | func/struct | internal/protoconv/protoconv.go | 请求转换十二方向分发；流式逐帧零分配映射（chat 源两方向 + gemini 的帧由 `chat_stream.go`/`gemini_chat_stream.go`/`gemini_resp_stream.go`/`gemini_mess_stream.go`/`gemini_resp_client_stream.go`（resp 客户端）/`gemini_mess_client_stream.go`（mess 客户端）自解析；`Map` 的 resp/mess 具名分派**必须在** `Target()==Gemini` 早返回之前） |
+| `ConvertRequest`/`StreamMapper` | func/struct | internal/protoconv/protoconv.go | 请求转换十二方向分发；流式逐帧零分配映射（chat 源两方向 + gemini 的帧由 `chat_stream.go`/`gemini_chat_stream.go`/`gemini_resp_stream.go`/`gemini_mess_stream.go`/`resp_gemini_client_stream.go`（resp 客户端）/`mess_gemini_client_stream.go`（mess 客户端）自解析；`Map` 的 resp/mess 具名分派**必须在** `Target()==Gemini` 早返回之前） |
 | `Factory` / `rawPostCT` | struct/method | pkg/aiclient/aiclient.go | 模板级客户端缓存+URL 缓存；HTTP 面走 `RelayHeaders`（default-allow + `relayDeny`） |
 | `Relay`/`InferEventName` | func | pkg/sserelay/relay.go | 池化 SSE 中继；inLine 续片状态机 |
 | `Codex` | struct | internal/sdkbridge/codex.go:27 | codex SDK 适配：账号级缓存+fatal 回调+轮换；出站走 `egress.Client.Codex`（关自动 gzip）。有对话标识 → SDK 会话簿（`proxy.Deps.Conversations`，`codexRequestPrep`/`dialCodexWS`）合成身份，否则槽位身份（`Selection.IdentityFor`）；SDK 本地拒绝 `ErrInvalidRequestBody` → 客户端 400（`codex_local_reject.go`） |

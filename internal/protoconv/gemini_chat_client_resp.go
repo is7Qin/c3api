@@ -25,7 +25,14 @@ func geminiToChatResponse(body []byte) ([]byte, error) {
 	dir := domain.ProtocolConvertChatToGemini
 	src := parseGeminiSource(body, dir)
 
-	id := src.responseID
+	// id 走 BASE 的读取路径（`decodeObjLoose` + `str`，只接受字符串、重复键取
+	// **最后一个**）——`chat_to_gemini` 是 T3-0 冻结方向，换成 gjson 会让
+	// `{"responseId":123}` / `{"responseId":true}` / 重复键的 `id` 字节变化
+	// （P7 评审 Important）。`src.responseID` 只服务本切片新加的两个面。
+	id := ""
+	if root := decodeObjLoose(body); root != nil {
+		id, _ = str(root, "responseId")
+	}
 	if id == "" {
 		// 上游没给响应 id（离线回放/裁剪过的体）：用确定性常量，不引入随机数
 		// （同一次上游字节必须产出同一次客户端字节）。
@@ -131,4 +138,15 @@ func geminiChatUsageMap(u chatUsage) map[string]any {
 		out["prompt_tokens_details"] = chatPromptDetails(u.cached, 0)
 	}
 	return out
+}
+
+// decodeObjLoose 尽力解码为对象（失败 → nil）：本函数只用来读 `responseId`
+// （BASE 的读取路径，只接受字符串 ⇒ 数字/布尔走兜底常量），解析失败不改变响应
+// 形状（真正的字段投影走 gjson 的 `parseGeminiSource`）。
+func decodeObjLoose(body []byte) map[string]any {
+	m, err := decodeObj(body)
+	if err != nil {
+		return nil
+	}
+	return m
 }

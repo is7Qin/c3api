@@ -53,7 +53,9 @@ func respGeminiPost(body string) *http.Request {
 // TestRespToGeminiNonStreamTransport A10：非流式出站 wire 面 + 客户端响应形状 +
 // A11 落账（gross 10 折净额、输出 4+2 thoughts = 6）。
 func TestRespToGeminiNonStreamTransport(t *testing.T) {
-	up := &geminiNativeUpstream{}
+	// fixture 显式带 `cachedContentTokenCount:3`：没有它时 gross == net，落账断言
+	// 写成 gross 也全绿（P7 评审 Minor）——缓存分量是**唯一**能区分两套口径的输入。
+	up := &geminiNativeUpstream{reply: []byte(`{"candidates":[{"content":{"parts":[{"text":"hi"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"thoughtsTokenCount":2,"cachedContentTokenCount":3,"totalTokenCount":16},"modelVersion":"gemini-2.5-pro","responseId":"r1"}`)}
 	srv := up.srv(t)
 	defer srv.Close()
 	store := &captureLogStore{}
@@ -79,16 +81,21 @@ func TestRespToGeminiNonStreamTransport(t *testing.T) {
 	require.Equal(t, "response", gjson.GetBytes(out, "object").String())
 	require.Equal(t, "completed", gjson.GetBytes(out, "status").String())
 	require.Equal(t, "hi", gjson.GetBytes(out, "output.0.content.0.text").String())
-	require.Equal(t, int64(10), gjson.GetBytes(out, "usage.input_tokens").Int(), "客户端面 input 是 gross")
+	require.Equal(t, int64(10), gjson.GetBytes(out, "usage.input_tokens").Int(),
+		"客户端面 input 是 **gross**（缓存命中的 3 也计入，与上游 promptTokenCount 同口径）")
+	require.Equal(t, int64(3), gjson.GetBytes(out, "usage.input_tokens_details.cached_tokens").Int(),
+		"缓存分量在客户端面单列（否则 gross 无法解释）")
 	require.Equal(t, int64(6), gjson.GetBytes(out, "usage.output_tokens").Int(), "4 + 2 thoughts")
+	require.NotContains(t, rec.Body.String(), "thoughtsTokenCount",
+		"gemini 的 usage 键名不得漏给 resp 客户端（thoughts 已并入 output_tokens）")
 
-	// A11 落账：净额输入（gross 10 − 无缓存 0）、输出含 thoughts、model 非空。
+	// A11 落账：净额输入（gross 10 − 缓存 3 = 7）、输出含 thoughts、model 非空。
 	require.NoError(t, p.rec.Close(context.Background()))
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	require.Len(t, store.logs, 1)
 	lg := store.logs[0]
-	require.Equal(t, int64(10), lg.InputTokens)
+	require.Equal(t, int64(7), lg.InputTokens, "落账面必须是 **net**（10 gross − 3 cache_read）")
 	require.Equal(t, int64(6), lg.OutputTokens)
 	require.Equal(t, int64(16), lg.TotalTokens)
 	require.Equal(t, "gpt-4o", lg.Model, "usage_logs.model 非空")
@@ -126,6 +133,8 @@ func TestRespToGeminiStreamTransport(t *testing.T) {
 	require.Contains(t, out, "event: response.completed")
 	require.Equal(t, 1, strings.Count(out, "event: response.completed"), "终态必须恰好一次：%s", out)
 	require.Contains(t, out, `"output_tokens":6`, "终态 usage 含 thoughts")
+	require.NotContains(t, out, "thoughtsTokenCount",
+		"流式面同样不得把 gemini 的 usage 键名漏给 resp 客户端")
 	require.NotContains(t, out, "data: [DONE]", "resp 客户端面没有 [DONE]（那是 chat 的终态）")
 
 	require.NoError(t, p.rec.Close(context.Background()))
