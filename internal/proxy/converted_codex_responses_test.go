@@ -441,3 +441,35 @@ func newConvertedCodexTestProxyAccs(t *testing.T, accs map[int64][]*domain.Accou
 	codex := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{})
 	return New(cfg, sched, rec, clients, auth, nil, nil, nil, Deps{Codex: codex})
 }
+
+// convCodexRespIncomplete 终态为 response.incomplete 的 codex 事件（流式截断：
+// 上游把 usage 挂在这个终态事件上，之后不再有 completed）。
+const convCodexRespIncomplete = `{"type":"response.incomplete","response":{"id":"resp_cc","object":"response","status":"incomplete","model":"gpt-5.6","incomplete_details":{"reason":"max_output_tokens"},"usage":` + convCodexRespUsage + `}}`
+
+// TestConvertedCodexIncompleteUsageRecorded spec gemini-to-resp §6.3（A9 第二车道）：
+// `response.incomplete` 是终态，它的 usage 是这一轮**唯一**的用量——codex HTTP 车道
+// 的 it/ot 必须非零（修复前 `info.Completed` 单条判据会把它整条漏掉，等于计 0）。
+func TestConvertedCodexIncompleteUsageRecorded(t *testing.T) {
+	up, upc := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{
+		convCodexRespCreated, convCodexRespDelta, convCodexRespIncomplete,
+	}})
+	defer up.Close()
+	store := &captureLogStore{}
+	p, _ := newConvertedCodexTestProxy(t, credential.TypeCodexOAuth,
+		map[int64]*domain.AccountExt{10: codexOAuthExt(10, "at-10", "rt-10")},
+		up.URL, nil, []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}, store)
+
+	rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`, nil)
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	require.Equal(t, 1, upc.callsN())
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1, "用量必须落账")
+	// 记账口径：InputTokens 是**净额**（10 - cached 2 - cache_write 4），输出原样。
+	require.EqualValues(t, 4, store.logs[0].InputTokens, "incomplete 的 input 必须落账（净额）")
+	require.EqualValues(t, 2, store.logs[0].CacheReadTokens)
+	require.EqualValues(t, 4, store.logs[0].CacheCreationTokens)
+	require.EqualValues(t, 20, store.logs[0].OutputTokens, "incomplete 的 output 必须落账")
+}

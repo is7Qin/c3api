@@ -345,19 +345,39 @@ func TestGeminiDirectionConfigured(t *testing.T) {
 }
 
 // TestGeminiUnregisteredDirectionNoPanic 组里出现**未登记**的方向值时，请求走
-// 既有 404 而不是 panic（分期登记：T1 只登记 gemini_to_chat）。
+// 既有 404 而不是 panic。
+//
+// 原用例把 `gemini_to_resp` 当作"未登记方向"——T2a 起它是真方向，继续这么写会
+// 变成"已登记方向的负例"，鉴别力归零（spec gemini-to-resp §8 A11③）。故：
+// 负例改用**真非法值**（`bogus_direction`，过不了 domain.Valid），正例补一条
+// 真方向（gemini_to_chat）必须命中上游。
 func TestGeminiUnregisteredDirectionNoPanic(t *testing.T) {
 	up := &geminiUpstream{}
 	srv := up.srv(t)
 	p := newConvertedTestProxy(t, srv.URL,
 		[]domain.RequestFormat{domain.FormatOpenAIChat, domain.FormatGemini},
-		[]domain.ProtocolConvert{domain.ProtocolConvert("gemini_to_resp")})
+		[]domain.ProtocolConvert{domain.ProtocolConvert("bogus_direction")})
 	rec := httptest.NewRecorder()
 	require.NotPanics(t, func() {
 		AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody))
 	})
 	require.Equal(t, http.StatusNotFound, rec.Code, "未登记方向 ⇒ 无匹配路由（404），不是 500：%s", rec.Body.String())
 	require.Zero(t, up.calls)
+}
+
+// TestGeminiRegisteredDirectionPositive 同一路由下**已登记**方向（T1 的
+// gemini_to_chat；T2a 的 gemini_to_resp 见 gemini_resp_test.go）必须命中上游并
+// 200 —— 与上面的负例配对，防止"把方向登记删掉"时两个用例一起静默通过。
+func TestGeminiRegisteredDirectionPositive(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newConvertedTestProxy(t, srv.URL,
+		[]domain.RequestFormat{domain.FormatOpenAIChat, domain.FormatGemini},
+		[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToChat})
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody))
+	require.Equal(t, http.StatusOK, rec.Code, "已登记方向必须命中上游：%s", rec.Body.String())
+	require.Equal(t, 1, up.calls)
 }
 
 // TestGeminiDebugFieldsOffByDefault 日志离线（生产默认 info）时不得构造字段：

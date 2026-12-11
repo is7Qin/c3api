@@ -206,6 +206,11 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		// 两个方向共用同一个 convertedCaller（**不新写 geminiCaller**——选号/计费/
 		// 日志/失败分类只允许一套编排）。
 		domain.ProtocolConvertGeminiToChat: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToChat},
+		// 客户端 Gemini 原生 → 上游 Responses（spec gemini-to-resp T2a）：目标
+		// FormatOpenAIResponses，convertedCaller 的默认（resp）分支覆盖它；
+		// isChatSource 必须仍为 false（resp 用法解析在 caller_converted 的
+		// responses 分支）。
+		domain.ProtocolConvertGeminiToResp: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToResp},
 	}
 	p.codexImagesGenerations = &codexImagesCaller{p: p}
 	p.codexImagesEdits = &codexImagesCaller{p: p}

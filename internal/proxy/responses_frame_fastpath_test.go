@@ -71,15 +71,17 @@ func referenceKind(data []byte) respFrameKind {
 
 // referenceFrameInfo 是 classifyResponsesFrame 的独立参考实现（逐字段口径）：
 //
-//	Completed = data.type==completed || event=="response.completed"   （不吃空行门）
+//	Completed  = data.type==completed  || event=="response.completed"   （不吃空行门）
+//	Incomplete = data.type==incomplete || event=="response.incomplete" （不吃空行门）
 //	Terminal  = data.type 三终态之一 || event 三终态之一               （吃空行门）
 //	Content   = 门前源 kind == Other || ItemDone
 //	Kind      = 源 kind，末帧无结尾空行时打回 Other
 func referenceFrameInfo(ev sserelay.Event) responsesFrameInfo {
 	kind := referenceKind(ev.Data)
 	info := responsesFrameInfo{
-		Kind:      kind,
-		Completed: kind == respFrameCompleted || bytes.Equal(ev.Event, refCompletedType),
+		Kind:       kind,
+		Completed:  kind == respFrameCompleted || bytes.Equal(ev.Event, refCompletedType),
+		Incomplete: kind == respFrameIncomplete || bytes.Equal(ev.Event, refIncompleteType),
 		Terminal: kind == respFrameCompleted || kind == respFrameFailed || kind == respFrameIncomplete ||
 			bytes.Equal(ev.Event, refCompletedType) || bytes.Equal(ev.Event, refFailedType) ||
 			bytes.Equal(ev.Event, refIncompleteType),
@@ -183,7 +185,7 @@ var frameCorpusTail = []struct {
 }
 
 // TestClassifyResponsesFrameMatchesReference A15：优化实现与独立参考实现在
-// 语料全量上**逐字段**（Kind/Completed/Terminal/Content）相等。
+// 语料全量上**逐字段**（Kind/Completed/Incomplete/Terminal/Content）相等。
 func TestClassifyResponsesFrameMatchesReference(t *testing.T) {
 	content := frameCorpusContent()
 	require.NotEmpty(t, content)
@@ -198,6 +200,7 @@ func TestClassifyResponsesFrameMatchesReference(t *testing.T) {
 					want := referenceFrameInfo(ev)
 					require.Equal(t, want.Kind, got.Kind, "Kind")
 					require.Equal(t, want.Completed, got.Completed, "Completed")
+					require.Equal(t, want.Incomplete, got.Incomplete, "Incomplete")
 					require.Equal(t, want.Terminal, got.Terminal, "Terminal")
 					require.Equal(t, want.Content, got.Content, "Content")
 				})

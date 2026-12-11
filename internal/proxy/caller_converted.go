@@ -209,7 +209,10 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					// type 判据。
 					info := classifyResponsesFrame(ev)
 					counts.onFrame(info.Kind, ev.Data)
-					if info.Completed {
+					// 终态两态都取用量：`response.incomplete`（流式截断）带的
+					// usage 是这一轮**唯一**的用量，漏掉就等于计 0（spec
+					// gemini-to-resp §6.3 的既有缺陷修正）。
+					if info.Completed || info.Incomplete {
 						if t, ok := responsesCompletedUsage(ev.Data); ok {
 							it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 						}
@@ -353,13 +356,15 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	// setModel 改写成路由选定的 sel.Model（两者不同则改写，相同则本就一致），因此
 	// 不存在「路由看首个、上游执行末个」的分叉；原生格式则在校验里直接拒掉重复键。
 	if err := validateNonStreamBody(body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
+		// 客户端协议感知的错误信封（gemini → google 信封；其余与 BASE 逐字节
+		// 相同）——spec gemini-to-resp §5.6 的 T1 遗留①。
+		writeMessageOnlyError(w, client, http.StatusBadRequest, "invalid request body: "+err.Error())
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
 	upBody, setErr := setModel(body, sel.Model)
 	if setErr != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + setErr.Error()}})
+		writeMessageOnlyError(w, client, http.StatusBadRequest, "invalid request body: "+setErr.Error())
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
@@ -380,7 +385,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		patchKey = patchKeyChat
 	default:
 		// 未接线的目标协议：显式拒绕（不得带空 path 去拼 URL）。
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"message": "protocol conversion target is not wired"}})
+		writeMessageOnlyError(w, client, http.StatusInternalServerError, "protocol conversion target is not wired")
 		sel.HandleOrDetached().Release()
 		return http.StatusInternalServerError, nil, true, nil
 	}
