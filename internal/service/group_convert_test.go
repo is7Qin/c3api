@@ -14,8 +14,8 @@ import (
 )
 
 // TestNormalizeProtocolConverts 集合归一与冲突判定：off 剔除、重复/非法 400、
-// **同客户端格式两方向并存 400**（按 Client() 派生——chat×2 / mess×2 / resp×2
-// 三对都要拦，不能只拦 chat 对）。
+// **同客户端格式两方向并存 400**（按 Client() 派生——chat×2 / mess×2 / resp×2 /
+// gemini×3 四类客户端格式都要拦，不能只拦 chat 对）。
 func TestNormalizeProtocolConverts(t *testing.T) {
 	cases := []struct {
 		name string
@@ -47,6 +47,28 @@ func TestNormalizeProtocolConverts(t *testing.T) {
 			name: "resp 客户端两方向并存 → 400",
 			in:   []domain.ProtocolConvert{domain.ProtocolConvertRespToMess, domain.ProtocolConvertRespToChat},
 			ok:   false,
+		},
+		{
+			// gemini 现在是**三**方向（chat/resp/mess 三个上游目标），任取一对都必须拦：
+			// 路由按客户端格式命中第一个匹配方向，并存即语义歧义。`caller.go:47` 的
+			// 「同一客户端格式只能配一个方向」安全性论据正是这层校验（P7 评审 #3）。
+			name: "gemini 客户端两方向并存 → 400",
+			in:   []domain.ProtocolConvert{domain.ProtocolConvertGeminiToChat, domain.ProtocolConvertGeminiToMess},
+			ok:   false,
+		},
+		{
+			name: "gemini 客户端另两方向并存 → 400",
+			in:   []domain.ProtocolConvert{domain.ProtocolConvertGeminiToResp, domain.ProtocolConvertGeminiToMess},
+			ok:   false,
+		},
+		{
+			// 反证：三种客户端格式各取一个方向仍合法（校验只拦同格式）。
+			name: "gemini+chat+mess 三类客户端格式可并存",
+			in: []domain.ProtocolConvert{domain.ProtocolConvertGeminiToMess,
+				domain.ProtocolConvertChatToResp, domain.ProtocolConvertMessToChat},
+			ok: true,
+			want: []domain.ProtocolConvert{domain.ProtocolConvertGeminiToMess,
+				domain.ProtocolConvertChatToResp, domain.ProtocolConvertMessToChat},
 		},
 	}
 	for _, tc := range cases {

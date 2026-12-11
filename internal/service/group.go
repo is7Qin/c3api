@@ -266,7 +266,8 @@ func normalizeProtocolConverts(pcs []domain.ProtocolConvert) ([]domain.ProtocolC
 	}
 	// 按客户端格式派生冲突判定（不再硬编码 chat 对）：路由按客户端格式命中
 	// 第一个匹配方向（proxy/convertedRoute），同客户端格式两方向并存即语义
-	// 歧义 ⇒ 400。chat×2 / mess×2 / resp×2 三对都要拦。
+	// 歧义 ⇒ 400。四类客户端格式都要拦：chat×2 / mess×2 / resp×2 / gemini×3
+	// （gemini 有 chat/resp/mess 三个上游目标，任取一对都歧义）。
 	byClient := make(map[domain.RequestFormat]domain.ProtocolConvert, len(out))
 	for _, pc := range out {
 		client := pc.Client()

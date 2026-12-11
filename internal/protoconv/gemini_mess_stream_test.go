@@ -91,7 +91,11 @@ func TestGeminiToMessStreamFrames(t *testing.T) {
 	require.Equal(t, 1, countFinishReason(frames), "finishReason 恰好一次")
 	require.True(t, m.Done())
 	require.Empty(t, m.Finish(), "已终态后 Finish 不得补假帧")
-	require.Empty(t, messRespDropFields(t))
+	// `tool_use.id` 在 gemini 的 functionCall 里没有载体 ⇒ 每个工具调用计一次
+	// （与非流式 `messToolUseToGeminiPart` 同键同口径；P7 评审 Important：
+	// 流式曾静默丢，同一响应两面 drops 对不上）。
+	require.Equal(t, []string{"tool_call_id"}, messRespDropFields(t))
+	require.Equal(t, int64(1), DropCounts()[string(geminiMessDir)+"|resp|tool_call_id"])
 }
 
 // TestGeminiToMessStreamStopReason A7：stop_reason 查 messStopToGemini 表
@@ -320,4 +324,87 @@ func TestGeminiToMessStreamDoneAfterTerminalCounted(t *testing.T) {
 	require.Empty(t, messStream(t, m, "message_delta",
 		`{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}`))
 	require.Equal(t, int64(2), DropCounts()[string(geminiMessDir)+"|resp|frame_after_terminal"])
+}
+
+// TestGeminiToMessStreamToolIDParityWithNonStream P7 评审 #1：**同一份**含 `id` 的
+// tool_use 响应，走非流式与流式两条路径必须产出同一组 `drops` 键。
+//
+// 回归靶：流式的 `content_block_start/tool_use` 曾只收 `name`，`id` 静默丢弃不计数
+// ——每次流式工具调用都会触发，且与非流式（`messToolUseToGeminiPart` 计
+// `tool_call_id`）对不上。键属既有 31 集，A12 的分母不变。
+func TestGeminiToMessStreamToolIDParityWithNonStream(t *testing.T) {
+	const id = "toolu_parity_1"
+
+	// 非流式：一个 tool_use 块（含 id + input）→ 计一次 tool_call_id。
+	ResetDropCounts()
+	out, err := ConvertResponse([]byte(`{"id":"msg_1","model":"claude-x","role":"assistant",
+		"content":[{"type":"tool_use","id":"`+id+`","name":"get_weather","input":{"city":"SF"}}],
+		"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":2}}`), geminiMessDir)
+	require.NoError(t, err)
+	nonStreamDrops := messRespDropFields(t)
+	require.Equal(t, []string{"tool_call_id"}, nonStreamDrops)
+	nonStreamArgs := gjson.GetBytes(out, "candidates.0.content.parts.0.functionCall.args").Raw
+
+	// 流式：同样的块，args 走 input_json_delta 分片。
+	ResetDropCounts()
+	m := newGeminiMessMapper()
+	messStream(t, m, "message_start", `{"type":"message_start","message":{"model":"claude-x","usage":{"input_tokens":10,"output_tokens":1}}}`)
+	messStream(t, m, "content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"`+id+`","name":"get_weather","input":{}}}`)
+	messStream(t, m, "content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"SF\"}"}}`)
+	messStream(t, m, "content_block_stop", `{"type":"content_block_stop","index":0}`)
+	term := messStream(t, m, "message_stop", `{"type":"message_stop"}`)
+	require.Equal(t, nonStreamDrops, messRespDropFields(t), "流式/非流式的 drops 键集合必须一致")
+	require.Equal(t, nonStreamArgs, gjson.Get(string(term), "candidates.0.content.parts.0.functionCall.args").Raw,
+		"两面的 args 也必须一致")
+}
+
+// TestGeminiToMessStreamToolInputAtStart P7 评审 #2：非规范但合法的上游可能把
+// **全量 input** 放在 `content_block_start` 里（官方形态是空对象 + input_json_delta）。
+// 不回落 ⇒ 终止帧 args 恒为 `{}` 且无计数，同一上游响应在两个端点上参数不同。
+//
+// 只认**非空对象**：`{}` 是官方 start 形态，不能因此压掉后续 delta（下一条用例钉）。
+func TestGeminiToMessStreamToolInputAtStart(t *testing.T) {
+	build := func(start string, deltas ...string) string {
+		ResetDropCounts()
+		m := newGeminiMessMapper()
+		messStream(t, m, "content_block_start", start)
+		for _, d := range deltas {
+			messStream(t, m, "content_block_delta", d)
+		}
+		term := messStream(t, m, "message_stop", `{"type":"message_stop"}`)
+		require.NotEmpty(t, term, "message_stop 必须产终止帧")
+		require.Equal(t, []string{"tool_call_id"}, messRespDropFields(t), "fixture 带 id ⇒ 只计这一个键")
+		return gjson.Get(string(term), "candidates.0.content.parts.0.functionCall.args").Raw
+	}
+	const head = `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather",`
+	// start 全量 input（无 delta）与 delta 累积两条路径必须等价。
+	atStart := build(head + `"input":{"city":"SF"}}}`)
+	byDelta := build(head+`"input":{}}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"SF\"}"}}`)
+	require.JSONEq(t, byDelta, atStart, "start 全量 input 与 delta 累积的 args 必须一致")
+	require.Equal(t, "SF", gjson.Get(atStart, "city").String())
+}
+
+// TestGeminiToMessStreamEmptyInputAtStartKeepsDeltas 官方形态：start 的
+// `input:{}` 是**占位**，正文仍走 input_json_delta ⇒ 不得被回落压掉。
+func TestGeminiToMessStreamEmptyInputAtStartKeepsDeltas(t *testing.T) {
+	ResetDropCounts()
+	m := newGeminiMessMapper()
+	messStream(t, m, "content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{}}}`)
+	messStream(t, m, "content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"SF\"}"}}`)
+	term := messStream(t, m, "message_stop", `{"type":"message_stop"}`)
+	require.Equal(t, "SF", gjson.Get(string(term), "candidates.0.content.parts.0.functionCall.args.city").String(),
+		"空对象 start 之后的分片必须照常累积")
+	require.Equal(t, []string{"tool_call_id"}, messRespDropFields(t))
+}
+
+// TestGeminiToMessStreamNonObjectInputAtStart start 的 `input` 非对象 ⇒ 计
+// `tool_arguments_nonjson`（与非流式 `messToolUseToGeminiPart` 同口径）。
+func TestGeminiToMessStreamNonObjectInputAtStart(t *testing.T) {
+	ResetDropCounts()
+	m := newGeminiMessMapper()
+	messStream(t, m, "content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather","input":"not-an-object"}}`)
+	term := messStream(t, m, "message_stop", `{"type":"message_stop"}`)
+	require.Equal(t, "{}", gjson.Get(string(term), "candidates.0.content.parts.0.functionCall.args").Raw)
+	require.Equal(t, []string{"tool_arguments_nonjson", "tool_call_id"}, messRespDropFields(t))
 }
