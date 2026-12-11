@@ -156,7 +156,7 @@ func TestEgressCallSitesDecorated(t *testing.T) {
 	require.Equal(t, wantProxyRawJSONCalls, proxyRawJSONCalls,
 		"rawJSON（第 8 参装饰器）调用点数量变了（实际 %d）", proxyRawJSONCalls)
 	require.Equal(t, wantProbeOutboundCalls, probeOutboundCalls,
-		"probe 侧 aiclient 出站调用点数量变了（实际 %d）：5 个 factory 调用必须全部接装饰器并同步本门禁", probeOutboundCalls)
+		"probe 侧 aiclient 出站调用点数量变了（实际 %d）：6 个 factory 调用必须全部接装饰器并同步本门禁", probeOutboundCalls)
 
 	keys := make([]string, 0, len(seen))
 	for k := range seen {

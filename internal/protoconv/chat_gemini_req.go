@@ -6,6 +6,7 @@ package protoconv
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/tidwall/gjson"
@@ -43,7 +44,7 @@ func chatToGeminiRequest(body []byte) ([]byte, error) {
 		callNames: map[string]string{},
 	}
 	s.mapTop(root)
-	if err := s.mapMessages(root.Get("messages")); err != nil {
+	if err := s.mapMessages(s.messages); err != nil {
 		return nil, err
 	}
 	if len(s.b.contents) == 0 {
@@ -56,34 +57,89 @@ func chatToGeminiRequest(body []byte) ([]byte, error) {
 
 // geminiChatSource chat 源 → gemini 请求映射的有状态上下文。
 type geminiChatSource struct {
-	dir domain.ProtocolConvert
-	b   *geminiReqBuilder
+	// toolTurn 上一条映射成功的消息是 tool 结果（连续 tool 结果共享同一个 user 轮：
+	// 并行调用的 N 个 functionResponse 是**同一 turn 的多个 part**，不是 N 个轮）。
+	toolTurn bool
+	dir      domain.ProtocolConvert
+	b        *geminiReqBuilder
 	// callNames tool_call_id → 函数名（回配 functionResponse 用；唯一的配对单点）。
 	callNames map[string]string
+	// messages 顶层 `messages` 数组（mapTop 的单次遍历顺手摘出，避免再扫一遍）。
+	messages gjson.Result
 }
 
-// mapTop chat 顶层参数 → generationConfig / tools / toolConfig。
+// mapTop chat 顶层参数 → generationConfig / tools / toolConfig，并在同一次遍历里
+// 摘出 `messages`（供内容映射用）。
+//
+// **单次 `ForEach` 分派**（不是逐键 `root.Get`）：gjson 的 `Result.Get` 每调一次都
+// 要重新扫一遍该对象的键（大数组还要 squash 才能跳到下一个键），十几条顶参就是
+// 十几次全量扫描。本方向的请求体是既有方向里最大的（messages + tools），A17 的
+// 1.2× 预算主要就卡在这条上——故这里是**一次**扫描。
 func (s *geminiChatSource) mapTop(root gjson.Result) {
 	cfg := s.b.config()
+	var (
+		maxOut, maxOutLegacy string
+		rf, reasoning        gjson.Result
+		tools, toolChoice    gjson.Result
+		stop                 gjson.Result
+		topK                 gjson.Result
+	)
+	root.ForEach(func(k, v gjson.Result) bool {
+		switch k.Str {
+		case "model", "stream":
+			// 调用方已读（决定 URL 里的模型与动作）。
+		case "messages":
+			s.messages = v
+		case "max_completion_tokens":
+			maxOut = rawNumber(v)
+		case "max_tokens":
+			maxOutLegacy = rawNumber(v)
+		case "temperature":
+			cfg.temperature = rawNumber(v)
+		case "top_p":
+			cfg.topP = rawNumber(v)
+		case "seed":
+			cfg.seed = rawNumber(v)
+		case "frequency_penalty":
+			cfg.frequencyPenalty = rawNumber(v)
+		case "presence_penalty":
+			cfg.presencePenalty = rawNumber(v)
+		case "n":
+			cfg.candidateCount = rawNumber(v)
+		case "top_k":
+			topK = v
+		case "stop":
+			stop = v
+		case "response_format":
+			rf = v
+		case "reasoning_effort":
+			reasoning = v
+		case "tools":
+			tools = v
+		case "tool_choice":
+			toolChoice = v
+		case "stream_options":
+			// gemini 的流式没有 include_usage 开关（usageMetadata 恒在帧内）。
+			noteReqDrop(s.dir, geminiReqDropStreamOptions)
+		default:
+			if geminiReqIgnoredTop[k.Str] && v.Type != gjson.Null && v.Exists() {
+				noteReqDrop(s.dir, k.Str)
+			}
+		}
+		return true
+	})
 
 	// 输出上限：max_completion_tokens 是新名（优先），max_tokens 是旧名。
-	if v := rawNumber(root.Get("max_completion_tokens")); v != "" {
-		cfg.maxOutputTokens = v
-	} else if v := rawNumber(root.Get("max_tokens")); v != "" {
-		cfg.maxOutputTokens = v
+	if maxOut == "" {
+		maxOut = maxOutLegacy
 	}
-	cfg.temperature = rawNumber(root.Get("temperature"))
-	cfg.topP = rawNumber(root.Get("top_p"))
-	cfg.seed = rawNumber(root.Get("seed"))
-	cfg.frequencyPenalty = rawNumber(root.Get("frequency_penalty"))
-	cfg.presencePenalty = rawNumber(root.Get("presence_penalty"))
-	cfg.candidateCount = rawNumber(root.Get("n"))
-	if topK := root.Get("top_k"); topK.Exists() && topK.Type != gjson.Null {
+	cfg.maxOutputTokens = maxOut
+	if topK.Exists() && topK.Type != gjson.Null {
 		// chat 侧没有 top_k（与 mess_chat_req.go 同口径：收到则丢 + 计数）。
 		noteReqDrop(s.dir, geminiReqDropTopK)
 	}
 	// stop：字符串或数组，**不截断**（gemini 的 stopSequences 没有 4 条上限）。
-	if stop := root.Get("stop"); stop.Exists() && stop.Type != gjson.Null {
+	if stop.Exists() && stop.Type != gjson.Null {
 		switch {
 		case stop.Type == gjson.String:
 			cfg.stop = append(cfg.stop, string(appendJSONString(nil, stop.Str)))
@@ -95,21 +151,10 @@ func (s *geminiChatSource) mapTop(root gjson.Result) {
 			}
 		}
 	}
-	s.mapResponseFormat(root.Get("response_format"), cfg)
-	s.mapReasoning(root.Get("reasoning_effort"), cfg)
-	s.mapTools(root.Get("tools"))
-	s.mapToolChoice(root.Get("tool_choice"))
-
-	// 无载体的顶层参数：逐个计数（固定键表）。
-	for _, k := range geminiReqIgnoredTop {
-		if v := root.Get(k); v.Exists() && v.Type != gjson.Null {
-			noteReqDrop(s.dir, k)
-		}
-	}
-	if v := root.Get("stream_options"); v.Exists() && v.Type != gjson.Null {
-		// gemini 的流式没有 include_usage 开关（usageMetadata 恒在帧内）。
-		noteReqDrop(s.dir, geminiReqDropStreamOptions)
-	}
+	s.mapResponseFormat(rf, cfg)
+	s.mapReasoning(reasoning, cfg)
+	s.mapTools(tools)
+	s.mapToolChoice(toolChoice)
 }
 
 // mapResponseFormat response_format → responseMimeType(+responseSchema)。
@@ -210,12 +255,14 @@ func (s *geminiChatSource) mapMessages(msgs gjson.Result) error {
 	if !msgs.IsArray() {
 		return nil
 	}
-	for _, m := range msgs.Array() {
-		if err := s.mapMessage(m); err != nil {
-			return err
-		}
-	}
-	return nil
+	// `ForEach` 而不是 `.Array()`：后者给整数组分配一个 Result 切片（大对话按
+	// 消息数放大），前者的回调参数是值类型。
+	var err error
+	msgs.ForEach(func(_, m gjson.Result) bool {
+		err = s.mapMessage(m)
+		return err == nil
+	})
+	return err
 }
 
 // mapMessage 单条消息。角色语义（spec §4.4）：
@@ -230,25 +277,48 @@ func (s *geminiChatSource) mapMessage(m gjson.Result) error {
 	if !m.IsObject() {
 		return nil
 	}
-	role := m.Get("role").String()
-	switch role {
+	// **一次遍历**取四个键（不是四次 `Get`：每次 Get 都要把该对象重扫一遍）。
+	var role, content, toolCalls, toolCallID gjson.Result
+	m.ForEach(func(k, v gjson.Result) bool {
+		switch k.Str {
+		case "role":
+			role = v
+		case "content":
+			content = v
+		case "tool_calls":
+			toolCalls = v
+		case "tool_call_id":
+			toolCallID = v
+		}
+		return true
+	})
+	switch role.Str {
 	case "system", "developer":
-		s.mapSystem(m.Get("content"))
+		s.mapSystem(content)
 		return nil
 	case "user":
+		s.toolTurn = false
 		s.b.turn(`"user"`)
-		s.mapContent(m.Get("content"), false)
+		s.mapContent(content, false)
 		return nil
 	case "assistant":
+		s.toolTurn = false
 		s.b.turn(`"model"`)
-		s.mapContent(m.Get("content"), true)
-		s.mapToolCalls(m.Get("tool_calls"))
+		s.mapContent(content, true)
+		s.mapToolCalls(toolCalls)
 		return nil
 	case "tool", "function":
-		s.b.turn(`"user"`)
-		s.mapToolResult(m)
+		// 连续的 tool 结果累积进**同一** user 轮（并行 tool call 的官方形态）：
+		// 每遇到一条就 `turn("user")` 会产出 N 个连续 user 轮、每轮一个
+		// functionResponse，上游会当成 N 轮独立对话。
+		if !s.toolTurn {
+			s.b.turn(`"user"`)
+			s.toolTurn = true
+		}
+		s.mapToolResult(toolCallID, content)
 		return nil
 	}
+	s.toolTurn = false
 	noteReqDrop(s.dir, geminiReqDropRole)
 	return nil
 }
@@ -257,13 +327,21 @@ func (s *geminiChatSource) mapMessage(m gjson.Result) error {
 func (s *geminiChatSource) mapSystem(content gjson.Result) {
 	switch {
 	case content.Type == gjson.String:
-		s.b.systemText(content.Str)
+		s.b.systemTextLiteral([]byte(content.Raw))
 	case content.IsArray():
-		for _, p := range content.Array() {
-			if t := p.Get("text"); t.Type == gjson.String {
-				s.b.systemText(t.Str)
+		content.ForEach(func(_, p gjson.Result) bool {
+			var text gjson.Result
+			p.ForEach(func(k, v gjson.Result) bool {
+				if k.Str == "text" {
+					text = v
+				}
+				return true
+			})
+			if text.Type == gjson.String {
+				s.b.systemTextLiteral([]byte(text.Raw))
 			}
-		}
+			return true
+		})
 	}
 }
 
@@ -271,11 +349,12 @@ func (s *geminiChatSource) mapSystem(content gjson.Result) {
 func (s *geminiChatSource) mapContent(content gjson.Result, assistant bool) {
 	switch {
 	case content.Type == gjson.String:
-		s.b.partText(content.Str)
+		s.b.partTextRaw([]byte(content.Raw))
 	case content.IsArray():
-		for _, p := range content.Array() {
+		content.ForEach(func(_, p gjson.Result) bool {
 			s.mapContentPart(p, assistant)
-		}
+			return true
+		})
 	}
 }
 
@@ -288,17 +367,36 @@ func (s *geminiChatSource) mapContent(content gjson.Result, assistant bool) {
 // assistant 轮里的 image_url 是**输出**图片（gemini 的 model 轮不容纳 inlineData
 // 作为历史），一律计 `part_type`。
 func (s *geminiChatSource) mapContentPart(p gjson.Result, assistant bool) {
-	switch p.Get("type").String() {
+	var typ, text, imageURL gjson.Result
+	p.ForEach(func(k, v gjson.Result) bool {
+		switch k.Str {
+		case "type":
+			typ = v
+		case "text":
+			text = v
+		case "image_url":
+			imageURL = v
+		}
+		return true
+	})
+	switch typ.Str {
 	case "text":
-		if t := p.Get("text"); t.Type == gjson.String {
-			s.b.partText(t.Str)
+		if text.Type == gjson.String {
+			s.b.partTextRaw([]byte(text.Raw))
 		}
 	case "image_url":
 		if assistant {
 			noteReqDrop(s.dir, geminiReqDropPartType)
 			return
 		}
-		s.mapImage(p.Get("image_url.url").String())
+		var url gjson.Result
+		imageURL.ForEach(func(k, v gjson.Result) bool {
+			if k.Str == "url" {
+				url = v
+			}
+			return true
+		})
+		s.mapImage(url.Str)
 	default:
 		// 音频/文件/refusal 等：gemini 的 part 无对应载体（族键，类型名不拼进键）。
 		noteReqDrop(s.dir, geminiReqDropPartType)
@@ -332,7 +430,7 @@ func (s *geminiChatSource) mapImage(url string) {
 	}
 	mime := rest[:sep]
 	payload := rest[sep+len(";base64,"):]
-	if !slicesContains(geminiInlineMimes, mime) || !isBase64ish(payload) {
+	if !slices.Contains(geminiInlineMimes, mime) || !isBase64ish(payload) {
 		noteReqDrop(s.dir, geminiReqDropImageDataMime)
 		return
 	}
@@ -345,18 +443,37 @@ func (s *geminiChatSource) mapToolCalls(tcs gjson.Result) {
 	if !tcs.IsArray() {
 		return
 	}
-	for _, tc := range tcs.Array() {
-		fn := tc.Get("function")
-		name := fn.Get("name").String()
-		if name == "" {
+	tcs.ForEach(func(_, tc gjson.Result) bool {
+		var id, fn gjson.Result
+		tc.ForEach(func(k, v gjson.Result) bool {
+			switch k.Str {
+			case "id":
+				id = v
+			case "function":
+				fn = v
+			}
+			return true
+		})
+		var name, args gjson.Result
+		fn.ForEach(func(k, v gjson.Result) bool {
+			switch k.Str {
+			case "name":
+				name = v
+			case "arguments":
+				args = v
+			}
+			return true
+		})
+		if name.Str == "" {
 			noteReqDrop(s.dir, "tool_type")
-			continue
+			return true
 		}
-		if id := tc.Get("id").String(); id != "" {
-			s.callNames[id] = name
+		if id.Str != "" {
+			s.callNames[id.Str] = name.Str
 		}
-		s.b.partFunctionCall(name, chatArgsObject(fn.Get("arguments"), s.dir))
-	}
+		s.b.partFunctionCall(name.Str, chatArgsObject(args, s.dir))
+		return true
+	})
 }
 
 // chatArgsObject chat 的 function.arguments（**JSON 字符串**）→ gemini 的 args 对象
@@ -386,14 +503,12 @@ func chatArgsObject(args gjson.Result, dir domain.ProtocolConvert) string {
 // mapToolResult role=tool 消息 → functionResponse part（函数名按 tool_call_id 回配；
 // 找不到 ⇒ 计 `tool_result_orphan` 且不发——自造函数名会让上游把结果挂到不存在的
 // 调用上，比丢掉更难排查）。
-func (s *geminiChatSource) mapToolResult(m gjson.Result) {
-	id := m.Get("tool_call_id").String()
-	name, ok := s.callNames[id]
+func (s *geminiChatSource) mapToolResult(toolCallID, content gjson.Result) {
+	name, ok := s.callNames[toolCallID.Str]
 	if !ok || name == "" {
 		noteReqDrop(s.dir, geminiReqDropToolResultOrphan)
 		return
 	}
-	content := m.Get("content")
 	// response 必须是对象：字符串内容包成 {"result": …}（gemini 的 resp 是 Struct）。
 	resp := "{}"
 	switch {

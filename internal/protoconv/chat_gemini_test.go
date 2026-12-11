@@ -279,7 +279,10 @@ func TestGeminiToChatResponseBlocked(t *testing.T) {
 	require.Equal(t, "content_filter", gjson.GetBytes(out, "choices.0.finish_reason").String())
 	require.Equal(t, "assistant", gjson.GetBytes(out, "choices.0.message.role").String())
 	require.False(t, gjson.GetBytes(out, "choices.0.message.content").Exists(), "拦下时不得伪造内容")
-	require.Equal(t, int64(9), gjson.GetBytes(out, "usage.prompt_tokens").Int())
+	// 拦截响应 = 上游没产出任何 token ⇒ 用量记 0（spec §4.3/§4.5）。
+	require.Equal(t, int64(0), gjson.GetBytes(out, "usage.prompt_tokens").Int(),
+		"promptFeedback 拦截时用量归零（不得把 promptTokenCount 当消耗）")
+	require.Equal(t, int64(0), gjson.GetBytes(out, "usage.completion_tokens").Int())
 	require.Equal(t, int64(1), drops[geminiDirKey+"|resp|prompt_feedback_block"])
 }
 
@@ -393,8 +396,9 @@ func TestGeminiChatStreamEOFWithoutFinish(t *testing.T) {
 	require.Empty(t, m.Finish(), "Finish 幂等")
 }
 
-// TestGeminiChatStreamDoneMarkerAndTerminalDrop 非规范上游的 `[DONE]` 与终态后
-// 的帧一律丢弃（并归因 done_marker / 不加计数）。
+// TestGeminiChatStreamDoneMarkerAndTerminalDrop 非规范上游的 `[DONE]`、终态后的
+// 帧、非法 JSON 帧一律丢弃，且**每类都计数**（静默丢是错的：线上无法区分「换算
+// 错」与「上游异常」）。
 func TestGeminiChatStreamDoneMarkerAndTerminalDrop(t *testing.T) {
 	ResetDropCounts()
 	m := NewStreamMapper(domain.ProtocolConvertChatToGemini)
@@ -408,6 +412,90 @@ func TestGeminiChatStreamDoneMarkerAndTerminalDrop(t *testing.T) {
 	out2, drop2 := m2.Map("", []byte(`{"candidates":[{"content":{"parts":[{"text":"late"}]},"index":0}]}`))
 	require.True(t, drop2, "终态之后的帧必须丢弃")
 	require.Empty(t, out2)
+	require.Equal(t, int64(1), DropCounts()[geminiDirKey+"|resp|frame_after_terminal"],
+		"终态后帧必须计 frame_after_terminal（不是静默丢）")
+
+	m3 := NewStreamMapper(domain.ProtocolConvertChatToGemini)
+	out3, drop3 := m3.Map("", []byte(`{"candidates":[{"content":`))
+	require.True(t, drop3)
+	require.Empty(t, out3)
+	require.Equal(t, int64(1), DropCounts()[geminiDirKey+"|resp|frame_invalid_json"],
+		"非法 JSON 帧必须计 frame_invalid_json（不得透传垃圾）")
+}
+
+// TestGeminiChatStreamUsagePartialFrames C1 回归靶：usageMetadata 是**累计值**，
+// 逐字段存在才覆盖。三种错法各一条（都是评审给出的真实输入）：
+//
+//	① 帧1 有输出 + 帧2 只回 prompt ⇒ 输出不得归零（否则少收）；
+//	② 帧1 有 cached + 帧2 无该键 ⇒ 缓存命中不得丢（否则净额回 gross，多收）；
+//	③ 任一帧 `usageMetadata:{}` ⇒ 三值不得清零。
+func TestGeminiChatStreamUsagePartialFrames(t *testing.T) {
+	t.Run("output_survives_prompt_only_frame", func(t *testing.T) {
+		m := NewStreamMapper(domain.ProtocolConvertChatToGemini)
+		_, _ = m.Map("", []byte(`{"candidates":[{"content":{"parts":[{"text":"a"}]},"index":0}],
+			"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":500}}`))
+		// 帧2：只有 promptTokenCount（上游常见的"末帧重报输入"）。
+		out, _ := m.Map("", []byte(`{"candidates":[{"finishReason":"STOP","index":0}],
+			"usageMetadata":{"promptTokenCount":1000}}`))
+		joined := string(out) + string(m.Finish())
+		require.Contains(t, joined, `"completion_tokens":500`, "帧2 只回 prompt 不得把输出清零：%s", joined)
+		require.Contains(t, joined, `"prompt_tokens":1000`)
+		require.Contains(t, joined, `"total_tokens":1500`)
+	})
+
+	t.Run("cached_survives_missing_key", func(t *testing.T) {
+		m := NewStreamMapper(domain.ProtocolConvertChatToGemini)
+		_, _ = m.Map("", []byte(`{"candidates":[{"content":{"parts":[{"text":"a"}]},"index":0}],
+			"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800}}`))
+		// 帧2 只有 prompt：cached 保持 800 ⇒ 客户端看到 gross prompt 1000 + cached 800。
+		out, _ := m.Map("", []byte(`{"candidates":[{"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":1000}}`))
+		joined := string(out) + string(m.Finish())
+		require.Contains(t, joined, `"prompt_tokens":1000`, "gross 输入不折净额（客户端面口径）")
+		require.Contains(t, joined, `"cached_tokens":800`, "缺失键保持已见命中（否则等于多收）：%s", joined)
+	})
+
+	t.Run("empty_usage_object_keeps_values", func(t *testing.T) {
+		m := NewStreamMapper(domain.ProtocolConvertChatToGemini)
+		_, _ = m.Map("", []byte(`{"candidates":[{"content":{"parts":[{"text":"a"}]},"index":0}],
+			"usageMetadata":{"promptTokenCount":70,"candidatesTokenCount":30}}`))
+		// 帧2：`usageMetadata` 是空对象（无任何键存在位）⇒ 一律保持。
+		out, _ := m.Map("", []byte(`{"candidates":[{"finishReason":"STOP","index":0}],"usageMetadata":{}}`))
+		joined := string(out) + string(m.Finish())
+		require.Contains(t, joined, `"prompt_tokens":70`, "空 usageMetadata 不得清零：%s", joined)
+		require.Contains(t, joined, `"completion_tokens":30`)
+	})
+}
+
+// TestChatToGeminiRequestParallelToolResults I1：并行工具调用的 N 条 tool 结果
+// 必须落在**同一个** user 轮（同一 turn 的多个 functionResponse part），不是 N 个
+// 连续 user 轮。
+func TestChatToGeminiRequestParallelToolResults(t *testing.T) {
+	out, err := ConvertRequest([]byte(`{"model":"m","messages":[
+		{"role":"user","content":"q"},
+		{"role":"assistant","content":"","tool_calls":[
+			{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}},
+			{"id":"c2","type":"function","function":{"name":"g","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"c1","content":"r1"},
+		{"role":"tool","tool_call_id":"c2","content":"r2"}]}`), domain.ProtocolConvertChatToGemini)
+	require.NoError(t, err)
+
+	contents := gjson.GetBytes(out, "contents").Array()
+	require.Len(t, contents, 3, "user / model / user（两条 tool 结果同一轮，不拆成 5 轮）")
+	parts := contents[2].Get("parts").Array()
+	require.Len(t, parts, 2, "同一 user 轮里的两个 functionResponse part")
+	require.Equal(t, "user", contents[2].Get("role").String())
+	require.Equal(t, "f", parts[0].Get("functionResponse.name").String())
+	require.Equal(t, "r1", parts[0].Get("functionResponse.response.result").String())
+	require.Equal(t, "g", parts[1].Get("functionResponse.name").String())
+
+	// 被夹开的工具轮：user / assistant / tool ⇒ 仍是 3 轮（不因中断而多一轮空轮）。
+	out2, err := ConvertRequest([]byte(`{"model":"m","messages":[
+		{"role":"user","content":"q"},
+		{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"c1","content":"r1"},
+		{"role":"user","content":"next"}]}`), domain.ProtocolConvertChatToGemini)
+	require.NoError(t, err)
+	require.Len(t, gjson.GetBytes(out2, "contents").Array(), 4, "user / model / user(tool) / user")
 }
 
 // TestGeminiChatStreamMultiCandidate 多候选：候选 index 原样映射 choices[].index，
@@ -436,4 +524,47 @@ func countOccurrences(s, sub string) int {
 // hasSuffix 字符串后缀判定（本文件内联，避免为一个断言引 strings）。
 func hasSuffix(s, suffix string) bool {
 	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
+}
+
+// TestGeminiSchemaWhitelistParity B4：schema 白名单有**两份**（方向不同），
+// 它们的关系必须被钉住——否则一边加键、另一边静默漂移，线上表现为「同一份 schema
+// 在两个方向被接受/拒绝不一致」。
+//
+//	出向 `geminiSchemaAllowed`（本文件方向的 chat/resp/mess → gemini）：20 键
+//	入向 `schemaKeepKeys`（gemini → chat，`gemini_chat_req.go`）：16 键
+//	差集 = 4 键（AI Studio 接受、但 T1 入向的 chat 目标不收）
+func TestGeminiSchemaWhitelistParity(t *testing.T) {
+	require.Len(t, geminiSchemaAllowed, 20, "出向白名单固定 20 键（字典序）")
+	require.Len(t, schemaKeepKeys, 16, "入向白名单固定 16 键（T1 冻结）")
+
+	// 出向 = 入向 ∪ 4 键（派生而非复制字面 ⇒ 这里能钉住关系）。
+	for k := range schemaKeepKeys {
+		require.Contains(t, geminiSchemaAllowed, k, "入向键 %q 必须也在出向白名单里", k)
+	}
+	diff := []string{}
+	for _, k := range geminiSchemaAllowed {
+		if !schemaKeepKeys[k] {
+			diff = append(diff, k)
+		}
+	}
+	require.Equal(t, geminiSchemaOutboundOnly, diff, "差集恰为这 4 键（顺序即字典序）")
+
+	// 字典序（发射键序确定的前提）不得被派生逻辑破坏。
+	for i := 1; i < len(geminiSchemaAllowed); i++ {
+		require.Less(t, geminiSchemaAllowed[i-1], geminiSchemaAllowed[i])
+	}
+	// 下标表与白名单同源同序（单次遍历按下标复位发射序）。
+	require.Len(t, geminiSchemaAllowedIdx, len(geminiSchemaAllowed))
+	for i, k := range geminiSchemaAllowed {
+		require.Equal(t, i, geminiSchemaAllowedIdx[k])
+	}
+	// 丢弃表：21 条已知键，计数键一律 `schema.<键>`（固定族键，不拼客户端字节）。
+	require.Len(t, geminiSchemaDroppedFields, 21)
+	for k, field := range geminiSchemaDroppedFields {
+		require.Equal(t, "schema."+k, field)
+	}
+	// 两份白名单**不许相交**（同一个键不能既保留又计数）。
+	for k := range geminiSchemaDroppedFields {
+		require.NotContains(t, geminiSchemaAllowed, k)
+	}
 }

@@ -32,6 +32,11 @@ const (
 	geminiRespDropDoneMarker       = "done_marker"
 	geminiRespDropToolAnomaly      = "finish_reason_tool_anomaly"
 	geminiRespDropDegraded         = "finish_reason_degraded"
+	// 帧级丢弃（同包先例：`gemini_chat_stream.go` / `gemini_resp_stream.go` 的
+	// `frame_after_terminal`）。**静默丢是错的**——线上「换算错误 vs 上游异常」
+	// 只能靠计数区分。
+	geminiRespDropFrameAfterTerminal = "frame_after_terminal"
+	geminiRespDropFrameInvalidJSON   = "frame_invalid_json"
 )
 
 // geminiPart 一个 part 的投影：文本 / 思考标记 / 函数调用（三者可同时为空 ⇒
@@ -63,6 +68,16 @@ type geminiSource struct {
 	out         int64 // candidatesTokenCount
 	thoughts    int64 // thoughtsTokenCount（并入 completion）
 	cached      int64 // cachedContentTokenCount
+	// usageMetadata 的**逐字段存在位**（不是"对象存在"一个布尔）：它是**累计值**
+	// 快照，早帧给了 prompt 而末帧只回 prompt（或整帧省略 cached）时，缺失的键
+	// 表示"本次未更新"，**不是**"归零"。用一个总布尔会把已见到输出/缓存抹掉：
+	// ① 帧1 {prompt:1000, out:500} + 帧2 {prompt:1000} ⇒ out 归零，少收 500；
+	// ② 帧1 有 cached:800、帧2 无该键 ⇒ 净额从 200 变 1000，多收 800；
+	// ③ 任一帧 `"usageMetadata":{}` ⇒ 三值全清零。
+	hasPrompt   bool
+	hasOutput   bool
+	hasCached   bool
+	hasThoughts bool
 	usageKnown  bool
 }
 
@@ -78,13 +93,33 @@ func parseGeminiSource(body []byte, dir domain.ProtocolConvert) geminiSource {
 	s.blockReason = root.Get("promptFeedback.blockReason").String()
 	if u := root.Get("usageMetadata"); u.IsObject() {
 		s.usageKnown = true
-		s.prompt = u.Get("promptTokenCount").Int()
-		s.out = u.Get("candidatesTokenCount").Int()
-		s.thoughts = u.Get("thoughtsTokenCount").Int()
-		s.cached = u.Get("cachedContentTokenCount").Int()
+		if v := u.Get("promptTokenCount"); v.Exists() {
+			s.prompt, s.hasPrompt = v.Int(), true
+		}
+		if v := u.Get("candidatesTokenCount"); v.Exists() {
+			s.out, s.hasOutput = v.Int(), true
+		}
+		if v := u.Get("thoughtsTokenCount"); v.Exists() {
+			s.thoughts, s.hasThoughts = v.Int(), true
+		}
+		if v := u.Get("cachedContentTokenCount"); v.Exists() {
+			s.cached, s.hasCached = v.Int(), true
+		}
+		// 输出是 candidates + thoughts 两个键的**联合**存在位：任一出现即本次
+		// 更新了输出侧（thoughts 单列但计入 completion）。
+		if s.hasOutput || s.hasThoughts {
+			s.hasOutput = true
+		}
 	}
 	cands := root.Get("candidates")
 	if !cands.IsArray() || len(cands.Array()) == 0 {
+		if s.blockReason != "" {
+			// 拦截响应：上游没有产出任何 token（spec §4.3/§4.5）⇒ 用量的
+			// 四个分量显式归零且保留存在位（"本帧明确声明零消耗"），否则
+			// 会把 `promptTokenCount` 当消耗报给客户端。
+			s.prompt, s.out, s.thoughts, s.cached = 0, 0, 0, 0
+			s.hasPrompt, s.hasOutput, s.hasCached = true, true, true
+		}
 		return s
 	}
 	s.hasCandidates = true
@@ -208,12 +243,37 @@ func geminiChatFinishOf(reason string, dir domain.ProtocolConvert, hasToolCall b
 	return "stop"
 }
 
-// chatUsage 投影相关：gemini usageMetadata → chat 的四分量（gross 口径）。
+// chatUsage 投影相关：gemini usageMetadata → chat 的四分量（**gross 入口**：净额
+// 折算在 proxy 的 `geminiUsage`／`chatUsage.net(dir)`，本函数只如实搬运上游值）。
 //
 // promptTokenCount 官方即"含缓存的总额"（gross）；thoughtsTokenCount 是输出的一部分
 // （官方把它单列，但 completion 语义上包含它）⇒ completion = candidates + thoughts。
+//
+// 非流式响应没有"累计覆盖"语义（一个体就是全部），故这里恒返回已解析的全部值；
+// 流式的逐字段覆盖由 `mapGeminiSourceFrame` 依 `hasPrompt/hasOutput/hasCached`
+// 施加（见 `geminiChatUsageApply`）。
 func (s geminiSource) chatTokenUsage() chatUsage {
 	return chatUsage{gross: s.prompt, cached: s.cached, out: s.out + s.thoughts}
+}
+
+// geminiChatUsageApply 把一帧的 usageMetadata 按**字段存在位**叠加到流上
+// （spec chat-to-gemini §4.6：累计值 ⇒ 后到覆盖、缺失保持）。
+//
+// 唯一实现：`mapGeminiSourceFrame` 与 T3-1/T3-2 的客户端面都调它，禁止各自写一份
+// 三行覆盖（漏一个 hasX 就是少收/多收一笔）。
+func (m *StreamMapper) geminiChatUsageApply(src geminiSource) {
+	if !src.usageKnown {
+		return
+	}
+	if src.hasPrompt {
+		m.it = src.prompt
+	}
+	if src.hasOutput {
+		m.ot = src.out + src.thoughts
+	}
+	if src.hasCached {
+		m.cached = src.cached
+	}
 }
 
 // geminiSourceToolSlot gemini 源方向的函数调用槽位分配（**本包新增单点**）。

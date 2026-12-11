@@ -260,3 +260,128 @@ func TestChatToGeminiCustomPathAndQuery(t *testing.T) {
 	require.Equal(t, "/proxy/google/models/gpt-4o:streamGenerateContent", path)
 	require.Equal(t, "x=1&alt=sse", query, "自带 query 时用 & 追加 alt=sse")
 }
+
+// TestChatToGeminiBlockedResponseBillsZero I2：`promptFeedback.blockReason` 且无
+// 候选 = 上游没产出任何 token ⇒ 客户端拿到 content_filter 空消息，**落账必须为 0**
+// （否则按 usageMetadata.promptTokenCount 收一笔不存在的消耗）。
+func TestChatToGeminiBlockedResponseBillsZero(t *testing.T) {
+	up := &geminiNativeUpstream{reply: []byte(`{"promptFeedback":{"blockReason":"SAFETY"},
+		"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":0,"totalTokenCount":9}}`)}
+	srv := up.srv(t)
+	defer srv.Close()
+	store := &captureLogStore{}
+	p := newConvertedTestProxyLogs(t, srv.URL, []domain.RequestFormat{domain.FormatGemini},
+		[]domain.ProtocolConvert{domain.ProtocolConvertChatToGemini}, store, 30*time.Second)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, "content_filter", gjson.GetBytes(rec.Body.Bytes(), "choices.0.finish_reason").String())
+	require.Equal(t, int64(0), gjson.GetBytes(rec.Body.Bytes(), "usage.prompt_tokens").Int(),
+		"客户端面用量也归零")
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1)
+	require.Zero(t, store.logs[0].InputTokens, "拦截响应不计输入")
+	require.Zero(t, store.logs[0].OutputTokens, "拦截响应不计输出")
+}
+
+// TestChatToGeminiStreamUsagePerFrame C1 落账面：usageMetadata 是**累计值**，流式
+// 必须**逐字段**覆盖——
+//
+//	① 帧2 只回 promptTokenCount ⇒ 帧1 的输出不得清零（否则少收 500）；
+//	② 帧1 有 cachedContentTokenCount、帧2 无该键 ⇒ 净额必须仍是 200（否则多收 800）。
+//
+// 两条都读 usage_logs 的落账值（不是客户端面字节）：这是计费事实。
+func TestChatToGeminiStreamUsagePerFrame(t *testing.T) {
+	cases := []struct {
+		name   string
+		frames []string
+		it, ot int64
+	}{
+		{name: "output_survives_prompt_only_frame",
+			frames: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"a"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":500}}`,
+				`{"candidates":[{"content":{"parts":[{"text":"b"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":1000}}`,
+			},
+			it: 1000, ot: 500},
+		{name: "cached_survives_missing_key",
+			frames: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"a"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":10,"cachedContentTokenCount":800}}`,
+				`{"candidates":[{"content":{"parts":[{"text":"b"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":1000}}`,
+			},
+			it: 200, ot: 10},
+		{name: "empty_usage_object_keeps_values",
+			frames: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"a"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":70,"candidatesTokenCount":30,"cachedContentTokenCount":20}}`,
+				`{"candidates":[{"content":{"parts":[{"text":"b"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{}}`,
+			},
+			it: 50, ot: 30},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &geminiNativeUpstream{frames: tc.frames}
+			srv := up.srv(t)
+			defer srv.Close()
+			store := &captureLogStore{}
+			p := newConvertedTestProxyLogs(t, srv.URL, []domain.RequestFormat{domain.FormatGemini},
+				[]domain.ProtocolConvert{domain.ProtocolConvertChatToGemini}, store, 30*time.Second)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+				`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+			req.Header.Set("Authorization", "Bearer ck-1")
+			rec := httptest.NewRecorder()
+			p.HandleChat(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+			require.NoError(t, p.rec.Close(context.Background()))
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			require.Len(t, store.logs, 1)
+			require.Equal(t, tc.it, store.logs[0].InputTokens, "净额输入")
+			require.Equal(t, tc.ot, store.logs[0].OutputTokens, "输出含 thoughts")
+		})
+	}
+}
+
+// TestGeminiUsageFieldsPerKey C1/I2 的**提取层**靶：geminiUsage 必须给逐字段存在位，
+// 否则上层无法区分"缺失"与"归零"。
+func TestGeminiUsageFieldsPerKey(t *testing.T) {
+	g := geminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":40}}`))
+	require.True(t, g.hasPrompt)
+	require.True(t, g.hasCached)
+	require.False(t, g.hasOutput, "本帧没有输出键 ⇒ 不得凭空置位")
+	it, ot, cr := g.tuple()
+	require.Equal(t, int64(60), it, "净额 = 100 − 40")
+	require.Equal(t, int64(0), ot)
+	require.Equal(t, int64(40), cr)
+
+	// 无 usageMetadata 对象 ⇒ 三个存在位全假（上层保持旧值）。
+	require.False(t, geminiUsage([]byte(`{"candidates":[]}`)).any())
+
+	// thoughtsTokenCount 单独出现也算输出更新（并入 completion）。
+	g2 := geminiUsage([]byte(`{"usageMetadata":{"thoughtsTokenCount":7}}`))
+	require.True(t, g2.hasOutput)
+	_, ot2, _ := g2.tuple()
+	require.Equal(t, int64(7), ot2)
+
+	// 拦截响应（blockReason + 无 candidates）⇒ 显式零（存在位为真、值为 0），
+	// 让流式累计状态也被清零。
+	g3 := geminiUsage([]byte(`{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":9}}`))
+	require.True(t, g3.any())
+	it3, ot3, cr3 := g3.tuple()
+	require.Zero(t, it3)
+	require.Zero(t, ot3)
+	require.Zero(t, cr3)
+
+	// 有 candidates 时 blockReason 不触发归零（候选存在 = 有产出）。
+	g4 := geminiUsage([]byte(`{"promptFeedback":{"blockReason":"OTHER"},"candidates":[{"index":0}],"usageMetadata":{"promptTokenCount":9}}`))
+	it4, _, _ := g4.tuple()
+	require.Equal(t, int64(9), it4)
+}
