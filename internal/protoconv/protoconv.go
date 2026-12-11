@@ -449,6 +449,13 @@ func (m *StreamMapper) Map(name string, data []byte) ([]byte, bool) {
 	// 裸字节透传——gemini 客户端的帧是单个 JSON 对象，透传会把 `data: [DONE]`
 	// 这类片段塞进 JSON 数组（T1/T2a 走的是前置分派，故没有这个问题）。
 	if m.dir == domain.ProtocolConvertGeminiToMess && name == "" {
+		// 缺名帧仍受"终态后一律丢弃并计数"约束（spec §4.4 的 A8）：闸门必须在
+		// 归一之前判，否则终态后的 data-only 帧会在这里被**静默**丢掉，线上看不
+		// 到 frame_after_terminal（与具名帧的口径不一致）。
+		if m.done {
+			noteRespDrop(m.dir, "frame_after_terminal")
+			return nil, true
+		}
 		if name = string(sserelay.InferEventName(data)); name == "" {
 			return nil, true
 		}
