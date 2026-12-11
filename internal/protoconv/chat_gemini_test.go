@@ -202,6 +202,18 @@ func TestChatToGeminiRequestDroppedTopKeys(t *testing.T) {
 		"metadata", "logprobs", "top_logprobs", "previous_response_id", "stream_options"} {
 		require.Equal(t, int64(1), drops[geminiDirKey+"|req|"+k], "键 %q 必须逐个归因（固定键表）", k)
 	}
+
+	// 显式 null 等于没传：不得计 drop（与 default 分支同一道空值门——否则线上
+	// 「客户端传了 null」会被误读成「网关丢了配置」）。
+	drops = dropDelta(t, func() {
+		_, err := ConvertRequest([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],
+			"stream_options":null,"user":null,"top_k":null,"metadata":null}`),
+			domain.ProtocolConvertChatToGemini)
+		require.NoError(t, err)
+	})
+	for _, k := range []string{"stream_options", "user", "top_k", "metadata"} {
+		require.Zero(t, drops[geminiDirKey+"|req|"+k], "键 %q 为 null 时不得计数", k)
+	}
 }
 
 // TestChatToGeminiRequestEmptyContents 无可承载内容 → 普通错误（不是 sentinel）。

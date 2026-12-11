@@ -261,35 +261,84 @@ func TestChatToGeminiCustomPathAndQuery(t *testing.T) {
 	require.Equal(t, "x=1&alt=sse", query, "自带 query 时用 & 追加 alt=sse")
 }
 
-// TestChatToGeminiBlockedResponseBillsZero I2：`promptFeedback.blockReason` 且无
-// 候选 = 上游没产出任何 token ⇒ 客户端拿到 content_filter 空消息，**落账必须为 0**
+// TestChatToGeminiBlockedResponseBillsZero I2：`promptFeedback.blockReason` 且**无候选**
+// = 上游没产出任何 token ⇒ 客户端拿到 content_filter 空消息，**落账必须为 0**
 // （否则按 usageMetadata.promptTokenCount 收一笔不存在的消耗）。
+//
+// 「无候选」有三种字节形状，必须**同判**（复审 Important）：键缺失、
+// `"candidates":[]`（显式空数组）、`"candidates":null`。前两者曾被 proxy 侧的
+// 「键存在性」判定漏掉 ⇒ 客户端 `usage.prompt_tokens=0` 而 `usage_logs.InputTokens=9`。
 func TestChatToGeminiBlockedResponseBillsZero(t *testing.T) {
-	up := &geminiNativeUpstream{reply: []byte(`{"promptFeedback":{"blockReason":"SAFETY"},
-		"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":0,"totalTokenCount":9}}`)}
-	srv := up.srv(t)
-	defer srv.Close()
-	store := &captureLogStore{}
-	p := newConvertedTestProxyLogs(t, srv.URL, []domain.RequestFormat{domain.FormatGemini},
-		[]domain.ProtocolConvert{domain.ProtocolConvertChatToGemini}, store, 30*time.Second)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"candidates_missing", `{"promptFeedback":{"blockReason":"SAFETY"},
+			"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":0,"totalTokenCount":9}}`},
+		{"candidates_empty_array", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[],
+			"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":0,"totalTokenCount":9}}`},
+		{"candidates_null", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":null,
+			"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":0,"totalTokenCount":9}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &geminiNativeUpstream{reply: []byte(tc.body)}
+			srv := up.srv(t)
+			defer srv.Close()
+			store := &captureLogStore{}
+			p := newConvertedTestProxyLogs(t, srv.URL, []domain.RequestFormat{domain.FormatGemini},
+				[]domain.ProtocolConvert{domain.ProtocolConvertChatToGemini}, store, 30*time.Second)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
-		`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("Authorization", "Bearer ck-1")
-	rec := httptest.NewRecorder()
-	p.HandleChat(rec, req)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+				`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Authorization", "Bearer ck-1")
+			rec := httptest.NewRecorder()
+			p.HandleChat(rec, req)
 
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	require.Equal(t, "content_filter", gjson.GetBytes(rec.Body.Bytes(), "choices.0.finish_reason").String())
-	require.Equal(t, int64(0), gjson.GetBytes(rec.Body.Bytes(), "usage.prompt_tokens").Int(),
-		"客户端面用量也归零")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, "content_filter", gjson.GetBytes(rec.Body.Bytes(), "choices.0.finish_reason").String())
+			require.Equal(t, int64(0), gjson.GetBytes(rec.Body.Bytes(), "usage.prompt_tokens").Int(),
+				"客户端面用量也归零")
 
-	require.NoError(t, p.rec.Close(context.Background()))
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	require.Len(t, store.logs, 1)
-	require.Zero(t, store.logs[0].InputTokens, "拦截响应不计输入")
-	require.Zero(t, store.logs[0].OutputTokens, "拦截响应不计输出")
+			require.NoError(t, p.rec.Close(context.Background()))
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			require.Len(t, store.logs, 1)
+			require.Zero(t, store.logs[0].InputTokens, "拦截响应不计输入（与客户端面一致）")
+			require.Zero(t, store.logs[0].OutputTokens, "拦截响应不计输出")
+		})
+	}
+}
+
+// TestGeminiUsageBlockedValueShape 上一条用例的**单元层**靶子：`geminiUsage` 对
+// 「拦截 + 三种候选形状」都必须返回显式零（存在位全真 = 本帧声明零消耗），
+// 对「有候选」则必须**如实读**（否则拦截判定把正常响应也归零）。
+func TestGeminiUsageBlockedValueShape(t *testing.T) {
+	cases := []struct {
+		name           string
+		body           string
+		blocked, plain bool // blocked: 落痕为零且存在位全真；plain: 正常读数
+	}{
+		{"missing", `{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":9}}`, true, false},
+		{"empty_array", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[],"usageMetadata":{"promptTokenCount":9}}`, true, false},
+		{"null", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":null,"usageMetadata":{"promptTokenCount":9}}`, true, false},
+		{"has_candidates", `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"content":{"parts":[{"text":"x"}]}}],"usageMetadata":{"promptTokenCount":9}}`, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := geminiUsage([]byte(tc.body))
+			it, ot, _ := f.tuple()
+			if tc.blocked {
+				require.True(t, f.hasPrompt && f.hasOutput && f.hasCached,
+					"拦截帧的存在位必须全真（本帧明确声明零消耗）")
+				require.Zero(t, it, "拦截响应必须归零")
+				require.Zero(t, ot, "拦截响应必须归零")
+				return
+			}
+			require.Equal(t, int64(9), it, "有候选 ⇒ 如实读数（拦截判定不得误伤）")
+			require.Zero(t, ot)
+		})
+	}
 }
 
 // TestChatToGeminiStreamUsagePerFrame C1 落账面：usageMetadata 是**累计值**，流式

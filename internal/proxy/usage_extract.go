@@ -640,9 +640,28 @@ var (
 	geminiCandidatesKeyBytes  = []byte("candidatesTokenCount")
 	geminiThoughtsKeyBytes    = []byte("thoughtsTokenCount")
 	geminiCachedContentKey    = []byte("cachedContentTokenCount")
-	geminiCandidatesArrKey    = []byte(`"candidates":`)
+	geminiCandidatesListKey   = []byte("candidates")
 	geminiBlockReasonKeyBytes = []byte("blockReason")
+	// geminiEmptyCandidatesLiteral 候选数组的空形态（拦截判定的值区间比较对象）。
+	geminiEmptyCandidatesLiteral = []byte("[]")
 )
+
+// geminiHasCandidates 本帧是否带了**非空**候选数组。
+//
+// 判定必须看**值形态**，不能看键存在性：`"candidates":[]`（显式拦截）与
+// `"candidates":null` 在字节上都出现了这个键，语义却是"没有候选"，必须与键缺失
+// 同判。此前用 `bytes.Contains(data, `"candidates":`)` 的写法会让 `[]`/`null` 两种
+// 形状漏判 ⇒ 客户端面用量归 0 而 `usage_logs.InputTokens` 记 9（账单与响应不一致）。
+//
+// 走既有 `usageInterval`（= `scanKeyValue` 顶层精确键 + 值区间）：缺失/null 都
+// `ok=false`（null 首字节是 `n`，不是 `{`/`[`），零分配、不引 gjson。
+func geminiHasCandidates(data []byte) bool {
+	raw, ok := usageInterval(data, geminiCandidatesListKey)
+	if !ok {
+		return false
+	}
+	return !bytes.Equal(bytes.TrimSpace(raw), geminiEmptyCandidatesLiteral)
+}
 
 // geminiUsageFields gemini 上游 `usageMetadata` 的**逐字段**提取结果。
 //
@@ -707,7 +726,7 @@ func (g geminiUsageFields) tuple() (it, ot, cr int64) {
 // chat/responses 读点保留 gjson 路径（legacy_helpers_gate_test 钉住），流式这里
 // 又是每帧热路径——`usageInterval` + `scanFieldInt64` 与 chat 流式同源、零分配。
 func geminiUsage(data []byte) geminiUsageFields {
-	if bytes.Contains(data, geminiBlockReasonKeyBytes) && !bytes.Contains(data, geminiCandidatesArrKey) {
+	if bytes.Contains(data, geminiBlockReasonKeyBytes) && !geminiHasCandidates(data) {
 		// 拦截：无候选内容，用量记 0（存在位全真 = "本帧明确声明零消耗"）。
 		return geminiUsageFields{hasPrompt: true, hasOutput: true, hasCached: true}
 	}

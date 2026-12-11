@@ -22,8 +22,8 @@ import (
 // §10 P5 把 probe 纳入同一门禁）。
 //
 // 目的：request_patch 的装饰器是**每一个**数据面出站点的必经之路。手写 call site
-// 会漂（proxy 11 个 aiclient 出站调用 + 4 个 rawJSON 第 8 参 = 15 个装饰器接线位点，
-// aiclient 侧含 rawJSON 内部的 RawPost 透传与 WS 的 ResponsesWSDial 拨号；probe 5 个
+// 会漂（proxy 12 个 aiclient 出站调用 + 4 个 rawJSON 第 8 参 = 16 个装饰器接线位点，
+// aiclient 侧含 rawJSON 内部的 RawPost 透传与 WS 的 ResponsesWSDial 拨号；probe 6 个
 // factory 调用。WS 的 clientFrameHook 面另由 relayws_call_sites_gate_test.go 钉），
 // 漏一个就是「配置对该上游静默失效」——没有任何行为测试会红。本门禁把「漏接线」
 // 变成机械红：
@@ -35,9 +35,9 @@ import (
 //     写死这两个包）：这些方法的调用 + rawJSON（第 8 参装饰器）必须传够形参，且
 //     **最后一个实参不是 nil**；
 //  3. 显式 nil 只允许白名单（文件+函数+方法）：P4 把 WS 握手装饰器转正、P5 把 probe
-//     5 个 factory 调用全部接上装饰器后**白名单为空集**——今天两个包的所有 aiclient
+//     6 个 factory 调用全部接上装饰器后**白名单为空集**——今天两个包的所有 aiclient
 //     出站接线都传非 nil 装饰器；将来若某车道确需 nil，必须在此登记并写明理由；
-//  4. 计数 golden：proxy 侧 aiclient 出站调用 11 处（a 10 + c 1）+ rawJSON 4 处、
+//  4. 计数 golden：proxy 侧 aiclient 出站调用 12 处（a 11 + c 1）+ rawJSON 4 处、
 //     probe 侧 aiclient 出站调用 6 处。新增/删除调用点必须同步改门禁（spec 明确要求
 //     「不改门禁即红」）。
 //
@@ -73,7 +73,7 @@ type nilAllowKey struct {
 }
 
 // egressNilAllowlist 是「显式 nil 允许」白名单（空集 = 全部接线点必须传装饰器）。
-// P4 把 WS 握手装饰器接上、P5 把 probe 5 个 factory 调用接上，阶段白名单条目
+// P4 把 WS 握手装饰器接上、P5 把 probe 6 个 factory 调用接上，阶段白名单条目
 // 已全部成对删除；将来若某车道确需 nil，必须在此登记 file+fn+method+**理由**
 // （空理由会被门禁判红）。
 var egressNilAllowlist = map[nilAllowKey]string{}
@@ -206,10 +206,10 @@ func TestEgressCallSitesGateRejectsBypass(t *testing.T) {
 	require.Equal(t, 1, nilCount, "非白名单函数里的 nil 实参必须可被识别（门禁不能空转）")
 	require.Equal(t, 2, decoratedCount)
 
-	// P4/P5 转正：proxy 的 WS 握手与 probe 的 5 个 factory 调用都已接非 nil 实参，
+	// P4/P5 转正：proxy 的 WS 握手与 probe 的 6 个 factory 调用都已接非 nil 实参，
 	// 阶段白名单必须清空（否则就是「白名单留着但接线已经做了」的静默漂移——门禁
 	// 会继续放行假 nil）。
-	require.Empty(t, egressNilAllowlist, "P5 接线完成后 aiclient 出站白名单必须为空集（proxy 15 接线位点 = 11 个 aiclient 出站调用 + 4 个 rawJSON 第 8 参、probe 5 个调用点，全部传装饰器）")
+	require.Empty(t, egressNilAllowlist, "P5 接线完成后 aiclient 出站白名单必须为空集（proxy 16 接线位点 = 12 个 aiclient 出站调用 + 4 个 rawJSON 第 8 参、probe 6 个调用点，全部传装饰器）")
 	_, ok := egressNilAllowlist[nilAllowKey{file: "forward.go", fn: "rawJSON", method: "RawPost"}]
 	require.False(t, ok, "rawJSON 内部 RawPost 透传不是白名单——它必须把实参原样传下去")
 
