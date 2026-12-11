@@ -1,0 +1,1 @@
+{"contents":[{"parts":[{"text":"p"}],"role":"user"}],"safetySettings":[{"category":"HARM_CATEGORY_HATE_SPEECH","threshold":"BLOCK_NONE"}],"cachedContent":"caches/1","generationConfig":{"responseModalities":["TEXT"],"imageConfig":{"aspectRatio":"1:1"},"topK":40,"candidateCount":2}}

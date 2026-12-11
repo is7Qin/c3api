@@ -1,0 +1,1 @@
+{"messages":[{"content":"s","role":"user"}],"response_format":{"json_schema":{"name":"response","schema":{"type":"object","properties":{"a":{"type":"string"}}}},"type":"json_schema"}}

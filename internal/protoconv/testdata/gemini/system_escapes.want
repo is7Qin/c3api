@@ -1,0 +1,1 @@
+{"messages":[{"content":"sys one\nsys two é / ok","role":"system"},{"content":"hi \/ there","role":"user"}],"model":"gemini-2.5-pro"}
