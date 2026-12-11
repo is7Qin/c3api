@@ -127,6 +127,8 @@ func TestMessToGeminiStreamTransport(t *testing.T) {
 	require.Equal(t, 1, strings.Count(out, "event: message_stop"), "终态必须恰好一次：%s", out)
 	require.Contains(t, out, `"input_tokens":10`, "终态 usage net（无缓存 ⇒ gross）")
 	require.Contains(t, out, `"output_tokens":6`, "输出含 thoughts")
+	require.NotContains(t, out, "thoughtsTokenCount",
+		"流式面同样不得把 gemini 的 usage 键名漏给 mess 客户端")
 
 	require.NoError(t, p.rec.Close(context.Background()))
 	store.mu.Lock()
