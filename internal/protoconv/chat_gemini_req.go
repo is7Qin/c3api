@@ -120,7 +120,11 @@ func (s *geminiChatSource) mapTop(root gjson.Result) {
 			toolChoice = v
 		case "stream_options":
 			// gemini 的流式没有 include_usage 开关（usageMetadata 恒在帧内）。
-			noteReqDrop(s.dir, geminiReqDropStreamOptions)
+			// 显式 null 等于没传（与下面 default 分支同一道空值门）：`null` 计一次
+			// drop 会让线上「客户端传了 null」看起来像「我们丢了配置」。
+			if v.Type != gjson.Null && v.Exists() {
+				noteReqDrop(s.dir, geminiReqDropStreamOptions)
+			}
 		default:
 			if geminiReqIgnoredTop[k.Str] && v.Type != gjson.Null && v.Exists() {
 				noteReqDrop(s.dir, k.Str)

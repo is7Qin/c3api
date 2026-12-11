@@ -154,9 +154,10 @@ func ResolveUpstreamPath(ct credential.Type, up *TemplateUpstream, key UpstreamP
 //   - `{action}` → `generateContent` / `streamGenerateContent`（**单点决策**：
 //     动作只在这里按 stream 选一次）；`{model}` → `url.PathEscape(model)`
 //     （客户端可控，必须转义）。注意 PathEscape 的**实际语义**：它编码 `/`、`?`、
-//     `#`、`%` 等分隔符，但**保留** `:`（以及 `@`、`+`、`$`、`&`、`=`、`'` 等
-//     sub-delims）——所以模型名 `evil:443` 转义后仍是 `evil:443`，`:` 不会被
-//     编码。「不会越出路径段」靠的是 `/` 被编码，不是靠 `:`。
+//     `#`、`%` 等分隔符，但**保留** `:`（以及 `@`、`+`、`$`、`&`、`=` 等
+//     sub-delims；`'` 与 `;` 反而**会**被编码成 `%27`/`%3B`）——所以模型名
+//     `evil:443` 转义后仍是 `evil:443`，`:` 不会被编码。「不会越出路径段」靠的
+//     是 `/` 被编码（`%2F`），不是靠 `:`。
 //
 // 无 error 出口是**契约**（spec §6.2）：模板形态已在写面（ValidateUpstreamPath）
 // 校验，PathEscape 不会失败 ⇒ 数据面不新增错误分支，datapath 门禁的
