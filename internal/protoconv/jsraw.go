@@ -179,16 +179,12 @@ func hexDigit(b byte) byte {
 }
 
 // appendField 组装顶层 "key":value（首个字段无前导逗号；key 传字符串字面量）。
+//
+// 键前缀（含「首字段无逗号」这一唯一语义）委托 `appendKey`（gemini_req.go）——
+// 全包只有那一处实现逗号，别在这里复制第二份（B 侧评审：两份实现 = 两个真相源，
+// 一处改了另一处就静默产非法 JSON）；值就地追加，0 分配与内联边界不变。
 func appendField(out []byte, first *bool, key, val string) []byte {
-	if !*first {
-		out = append(out, ',')
-	}
-	*first = false
-	out = append(out, '"')
-	out = append(out, key...)
-	out = append(out, `":`...)
-	out = append(out, val...)
-	return out
+	return append(appendKey(out, first, key), val...)
 }
 
 // appendQuoted 追加一个 JSON 字符串：值来自内容模型的目标名（常量字符串，

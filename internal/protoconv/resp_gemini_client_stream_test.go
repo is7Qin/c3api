@@ -285,3 +285,72 @@ func TestRespToGeminiStreamJSONValidAllFrames(t *testing.T) {
 	fin := m.Finish()
 	require.Empty(t, fin, "MAX_TOKENS 已终结（incomplete 终态），Finish 不补第二份")
 }
+
+// TestGeminiCandidatesNonzeroPerFrame 多候选计数口径（errata E4 / B 侧评审）：
+// **哪一个面在哪些帧出现多候选就计**，与「finishReason 帧」无关——上游可以在
+// **非终帧**回多候选、末帧只留 1 个（resp 面曾经只在 finishReason 帧计 ⇒ 漏计）。
+//
+// 三面（resp 流式 / mess 流式 / 两面非流式）口径必须一致：同一段帧序列喂给两个
+// 叶，计数必须相同。
+func TestGeminiCandidatesNonzeroPerFrame(t *testing.T) {
+	key := func(dir domain.ProtocolConvert) string {
+		return string(dir) + "|resp|candidates_nonzero"
+	}
+	// 帧序列：首帧 2 候选（无 finishReason）、次帧 1 候选（带 finishReason）。
+	// 预期恰好 1 次（多候选出现过一帧）。
+	multiFirst := []string{
+		`{"candidates":[
+			{"content":{"parts":[{"text":"a"}],"role":"model"},"index":0},
+			{"content":{"parts":[{"text":"b"}],"role":"model"},"index":1}],"responseId":"r1"}`,
+		`{"candidates":[{"content":{"parts":[{"text":"c"}],"role":"model"},"finishReason":"STOP","index":0}],"responseId":"r1"}`,
+	}
+	// 帧序列：首帧 1 候选、次帧 2 候选（带 finishReason）⇒ 同样恰好 1 次。
+	multiLast := []string{
+		`{"candidates":[{"content":{"parts":[{"text":"a"}],"role":"model"},"index":0}],"responseId":"r1"}`,
+		`{"candidates":[
+			{"content":{"parts":[{"text":"b"}],"role":"model"},"finishReason":"STOP","index":0},
+			{"content":{"parts":[{"text":"c"}],"role":"model"},"index":1}],"responseId":"r1"}`,
+	}
+	// 帧序列：两帧各 2 候选 ⇒ 计 2 次（每帧一次，不合并成一帧的"发生过"）。
+	multiTwice := []string{
+		`{"candidates":[
+			{"content":{"parts":[{"text":"a"}],"role":"model"},"index":0},
+			{"content":{"parts":[{"text":"b"}],"role":"model"},"index":1}],"responseId":"r1"}`,
+		`{"candidates":[
+			{"content":{"parts":[{"text":"c"}],"role":"model"},"finishReason":"STOP","index":0},
+			{"content":{"parts":[{"text":"d"}],"role":"model"},"index":1}],"responseId":"r1"}`,
+	}
+	cases := []struct {
+		name  string
+		frame []string
+		want  int64
+	}{
+		{"multi_in_first_frame", multiFirst, 1},
+		{"multi_in_last_frame", multiLast, 1},
+		{"multi_in_two_frames", multiTwice, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// resp 叶
+			ResetDropCounts()
+			mr := gemRespStreamGeminiMapper()
+			for _, f := range tc.frame {
+				_ = gemStreamFrame(t, mr, f)
+			}
+			_ = mr.Finish()
+			gotResp := DropCounts()[key(domain.ProtocolConvertRespToGemini)]
+
+			// mess 叶（同一段帧序列）
+			ResetDropCounts()
+			mm := gemMessStreamGeminiMapper()
+			for _, f := range tc.frame {
+				_ = gemStreamFrame(t, mm, f)
+			}
+			_ = mm.Finish()
+			gotMess := DropCounts()[key(domain.ProtocolConvertMessToGemini)]
+
+			require.Equal(t, tc.want, gotResp, "resp 面：多候选计数（出现即计，不看 finishReason 帧）")
+			require.Equal(t, gotResp, gotMess, "三面口径一致：resp 与 mess 的计数必须相同")
+		})
+	}
+}
