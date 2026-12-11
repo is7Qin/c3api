@@ -463,7 +463,7 @@ func TestChatToGeminiCustomTemplatePatchApplies(t *testing.T) {
 	tpl := customPatchTpl(t, 1, srv.URL, []domain.RequestFormat{domain.FormatGemini}, `{
 		"headers": {"X-Patch": "on"},
 		"formats": {"gemini": {
-			"headers": {"X-Goog-Api-Key": "{api_key}"},
+			"headers": {"X-Goog-Api-Key": "{api_key}", "X-Patch-Fmt": "on"},
 			"set": {"model": "patched-model", "stream": true, "custom_flag": "on"}
 		}}
 	}`)
@@ -478,8 +478,17 @@ func TestChatToGeminiCustomTemplatePatchApplies(t *testing.T) {
 	require.Equal(t, "/v1beta/models/gpt-4o:generateContent", got.Path,
 		"gemini 路径由展开器给出（模型在 URL、动作非流式）")
 	// ① 头 patch：第 8 键生效 + {api_key} = 裸 cred（自定义模板的 UpstreamKey）。
-	require.Equal(t, "sk-upstream", got.Header.Get("X-Goog-Api-Key"), "第 8 键头 patch 生效且展开为裸 cred")
-	require.Equal(t, "on", got.Header.Get("X-Patch"), "格式层头 patch 生效")
+	//
+	// **注意顺序**：`X-Goog-Api-Key` 单独断言是**恒真**的——网关的默认鉴权注入本来
+	// 就写 `x-goog-api-key: cred`（正控 `TestChatToGeminiNonStreamTransport` 无 patch
+	// 时同样断到 `sk-upstream`），把装饰器的键从 gemini 换成别的层它照样绿。所以
+	// **第 8 键头面的真凭据是 `X-Patch-Fmt`**：这个头只在 `formats.gemini.headers`
+	// 层出现（全局层是 `X-Patch`），层键选错就取不到 ⇒ 断言必红。
+	require.Equal(t, "on", got.Header.Get("X-Patch-Fmt"),
+		"第 8 键头面接线：该头只有 formats.gemini 层会注入（层键错则取不到）")
+	require.Equal(t, "on", got.Header.Get("X-Patch"), "全局层 patch 已执行（装饰器确实跑过）")
+	require.Equal(t, "sk-upstream", got.Header.Get("X-Goog-Api-Key"),
+		"{api_key} 展开为裸 cred（此项恒真，仅作文档性断言——真凭据是上一条）")
 	// ② body patch：set 生效（在转换产物之上）。
 	require.Equal(t, "on", gjson.GetBytes(got.Body, "custom_flag").String(), "gemini 键的 body set 生效: %s", got.Body)
 	// ③ 剥离在 patch 之后：patch set 的 model/stream 也必须被剥离。
