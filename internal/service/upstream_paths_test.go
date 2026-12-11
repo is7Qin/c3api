@@ -80,7 +80,7 @@ func TestValidateUpstreamPathsMatrix(t *testing.T) {
 		_, err := validateUpstreamPaths(paths)
 		require.NoError(t, err, "死配置必须可保存: %#v", paths)
 	}
-	// 未知键仍然拒（只认 7 键全集）。
+	// 未知键仍然拒（只认 8 键全集）。
 	_, err := validateUpstreamPaths(map[string]string{"bogus-key": "x"})
 	require.ErrorIs(t, err, ErrInvalidInput)
 }

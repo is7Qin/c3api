@@ -443,3 +443,51 @@ func TestGeminiUsageFieldsPerKey(t *testing.T) {
 	it4, _, _ := g4.tuple()
 	require.Equal(t, int64(9), it4)
 }
+
+// TestChatToGeminiCustomTemplatePatchApplies A12 第 8 键在**数据面**的接线点：
+// custom 模板的 `request_patch` 必须按 `gemini` 键生效（`caller_converted.go` 两条
+// gemini 分支都把 `patchKeyGemini` 传进 `headerDecorator` / `bodyPatch`）。
+//
+// 三件事一起钉：
+//
+//	① 头：`X-Goog-Api-Key: {api_key}` 展开成**裸 cred**（gemini 无 `Bearer ` 前缀；
+//	   `{api_key}` 只能来自当次 attempt 的原始凭据，不能拿 auth 反解）；
+//	② body：patch 的 `set` 生效（配置面看到的是转换产物）；
+//	③ **剥离在 patch 之后**：patch 若 `set` 了 `model`/`stream`，出网体仍不得含它们
+//	   ——剥离点是 `bodyPatch` 之后（spec §4.3 A4），顺序颠倒这条就会红。
+func TestChatToGeminiCustomTemplatePatchApplies(t *testing.T) {
+	srv, cap := newPatchUpstream(t, http.StatusOK, `{"candidates":[{"content":{"parts":[{"text":"hi"}]},
+		"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2},
+		"modelVersion":"gemini-2.5-pro"}`)
+
+	tpl := customPatchTpl(t, 1, srv.URL, []domain.RequestFormat{domain.FormatGemini}, `{
+		"headers": {"X-Patch": "on"},
+		"formats": {"gemini": {
+			"headers": {"X-Goog-Api-Key": "{api_key}"},
+			"set": {"model": "patched-model", "stream": true, "custom_flag": "on"}
+		}}
+	}`)
+	p := newPatchProxy(t, tpl, nil, []domain.ProtocolConvert{domain.ProtocolConvertChatToGemini}, nil, "", nil)
+
+	rec := postViaRouter(p, "/v1/chat/completions",
+		map[string]string{"Authorization": "Bearer ck-1"},
+		[]byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	got := cap.only(t)
+	require.Equal(t, "/v1beta/models/gpt-4o:generateContent", got.Path,
+		"gemini 路径由展开器给出（模型在 URL、动作非流式）")
+	// ① 头 patch：第 8 键生效 + {api_key} = 裸 cred（自定义模板的 UpstreamKey）。
+	require.Equal(t, "sk-upstream", got.Header.Get("X-Goog-Api-Key"), "第 8 键头 patch 生效且展开为裸 cred")
+	require.Equal(t, "on", got.Header.Get("X-Patch"), "格式层头 patch 生效")
+	// ② body patch：set 生效（在转换产物之上）。
+	require.Equal(t, "on", gjson.GetBytes(got.Body, "custom_flag").String(), "gemini 键的 body set 生效: %s", got.Body)
+	// ③ 剥离在 patch 之后：patch set 的 model/stream 也必须被剥离。
+	require.False(t, gjson.GetBytes(got.Body, "model").Exists(),
+		"剥离必须发生在 bodyPatch 之后（patch set 的 model 也不得出网）: %s", got.Body)
+	require.False(t, gjson.GetBytes(got.Body, "stream").Exists(), "同上（stream）: %s", got.Body)
+	// 转换产物本体仍在（不是把 body 整个换掉）。
+	require.Equal(t, "hi", gjson.GetBytes(got.Body, "contents.0.parts.0.text").String())
+	// 响应照常映射回 chat 契约。
+	require.Equal(t, "hi", gjson.GetBytes(rec.Body.Bytes(), "choices.0.message.content").String())
+}

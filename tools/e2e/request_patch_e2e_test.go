@@ -17,7 +17,7 @@
 //	B. Responses WS custom（尽力）：握手头 / Host / {api_key} / 格式层删网关默认
 //	   beta 头；首帧 patch、后续仅 response.create 帧 patch、response.cancel 字节不变。
 //	C. probe（account-model-test，P5 数据面）：真实管理面探测端点 → 捕获上游断言
-//	   探测请求携带 patch 握手头（Authorization/{api_key}/Host/UA）；7 键映射按出站
+//	   探测请求携带 patch 握手头（Authorization/{api_key}/Host/UA）；8 键映射按出站
 //	   格式取层（chat / responses / responses-ws 各用自己键，responses-ws 不消费
 //	   responses 层）；body set/delete 生效；images edits multipart 只头（体结构性
 //	   跳过）。另含「真实脏库 → probe 残余失败 WARN」观测：SQL 直写 template_exts.
@@ -1057,7 +1057,7 @@ func TestRequestPatchE2E(t *testing.T) {
 	// 「探测结果」不能作为配置生效的证据。本段走**真实管理面探测端点**
 	// （POST /accounts/{id}/test）→ service → prober → 捕获上游，断言探测请求实际
 	// 携带的 patch 握手头/body；并用 SQL 直写脏库触发 probe 面残余失败 WARN。
-	t.Log("C1 probe 出站报文：真实管理面探测端点 → 捕获上游断言 patch 握手头/body；7 键按出站格式取层")
+	t.Log("C1 probe 出站报文：真实管理面探测端点 → 捕获上游断言 patch 握手头/body；8 键按出站格式取层")
 	tplProbe := rpCreateCustomTemplate(t, env, "rp-tpl-probe", captureURL,
 		[]string{"openai-chat", "openai-responses", "openai-responses-ws", "openai-images"},
 		[]string{rpModelProbeChat, rpModelProbeResp, rpModelProbeWS, rpModelProbeImg})
@@ -1169,7 +1169,7 @@ func TestRequestPatchE2E(t *testing.T) {
 	rec = capture.lastHTTP(t)
 	assertProbeUpstream(rec, "/v1/rp-probe-ws", "X-RP-Probe-WS", "ws", "C1 responses-ws")
 	require.Empty(t, rec.Header.Get("X-RP-Probe-Resp"),
-		"C1 responses-ws：键是 openai-responses-ws——不消费 openai-responses 层头（7 键映射）")
+		"C1 responses-ws：键是 openai-responses-ws——不消费 openai-responses 层头（8 键映射）")
 	require.Equal(t, rpModelProbeWS, gjson.GetBytes(rec.Body, "model").String(),
 		"C1 responses-ws：未配 body 层 ⇒ 不消费 openai-responses 层 body patch")
 	require.True(t, gjson.GetBytes(rec.Body, "max_output_tokens").Exists(),

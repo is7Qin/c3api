@@ -84,10 +84,10 @@ func TestExpandUpstreamPathAllocsSingleString(t *testing.T) {
 			allocs := testing.AllocsPerRun(100, func() {
 				_ = domain.ExpandUpstreamPath(tc.ct, tc.up, "gemini-2.5-pro", false)
 			})
-			// 结果是全新字符串 ⇒ 至少 1 次分配（spec A17 的「0 alloc」对返回
-			// 字符串的纯函数不可达，见实现报告「偏离」节）：这里钉住**没有
-			// 多余分配**——默认模板走多操作数拼接（1 次）、覆盖模板走单遍
-			// Builder（1 次）。回归口径 = 新增一次分配即红。
+			// 返回字符串的纯函数**至少 1 次分配**（结果是新字符串，无法借调
+			// 用方缓冲，所以「0 alloc」对它不可达）：这里钉住的是**没有多余
+			// 分配**——默认模板走多操作数拼接（1 次）、覆盖模板走单遍 Builder
+			// （1 次）。回归口径 = 新增一次分配即红。
 			require.LessOrEqual(t, allocs, float64(1), "%s: 每次调用分配 %v，超出单次结果分配", tc.name, allocs)
 		})
 	}
