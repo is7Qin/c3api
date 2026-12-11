@@ -47,10 +47,13 @@ func TestRequestFormatValid(t *testing.T) {
 		FormatOpenAIChat, FormatOpenAIResponses, FormatOpenAIResponsesWS, FormatAnthropic,
 		FormatOpenAIImages, // spec §4.3：openai-images（images 端点落库 format）
 		FormatOpenAISearch, // spec 2026-08-13：openai-search（search 端点落库 format——本 task 只扩枚举）
+		FormatGemini,       // spec gemini-client-chat §4.1：gemini（/v1beta 客户端面落库 format）
 	} {
 		require.True(t, f.Valid(), "format %s should be valid", f)
 	}
-	require.False(t, RequestFormat("gemini").Valid())
+	// 旧的 `RequestFormat("gemini")` 负例随 FormatGemini 上线改为真值断言（A1），
+	// 保留一个形态相近的负例守住 Valid() 的枚举封闭性。
+	require.False(t, RequestFormat("gemini-extra").Valid())
 	require.False(t, RequestFormat("openai-images-extra").Valid())
 }
 

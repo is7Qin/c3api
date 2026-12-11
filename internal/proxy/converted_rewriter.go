@@ -14,7 +14,10 @@ func rewriteConvertedFrames(src []byte, model string) []byte {
 	if model == "" || len(src) == 0 {
 		return src
 	}
-	if !bytes.Contains(src, []byte(`"model"`)) {
+	// 预筛用 `modelKeyBytes`（裸键，无闭引号）：`"model"` 匹配不到
+	// `"modelVersion"`（gemini 客户端的模型名落点），复用 `model` 的预筛
+	// 是 model_rewriter 的同款判据（`scanKeyValue` 的键比较是裸字节相等）。
+	if !bytes.Contains(src, modelKeyBytes) {
 		return src
 	}
 	var out []byte

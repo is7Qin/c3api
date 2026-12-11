@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package proxy
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/tidwall/sjson"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/pkg/logx"
+)
+
+// gemini 客户端面（spec gemini-client-chat T1，方向 gemini→chat）。
+//
+// 本文件只负责**客户端面**的三件事，其余一律复用既有唯一编排
+// （`handleFormatWith` → `convertedRoute` → `convertedCaller`）：
+//  1. 鉴权归一（`normalizeGeminiAuth`）：Gemini 客户端用 `x-goog-api-key`/`?key=`；
+//  2. body 预处理（`readGeminiFormatBody`）：URL 的 `{model}` 注入 + 重复顶层键硬门；
+//  3. 响应编码（`geminiFrameWriter`）：`?alt=sse` 的 `data:` 行 vs 无 `alt=sse` 的
+//     官方 **JSON 数组**（`[`/`,`/`]`）。
+//
+// **禁止**在这里新写选号/计费/日志/失败分类（spec §2 非目标）；也**禁止**新增
+// `geminiSink`——错误信封走 errors_envelope.go 的格式感知 helper。
+
+// geminiPathPrefix /v1beta 前缀（`?key=` 只在客户端面上接受）。
+const geminiPathPrefix = "/v1beta"
+
+// geminiStreamFlags `formatParams.Stream` 的两个只读地址：用**包级常量**取址
+// 而不是每请求 `&stream`，避免每请求一次堆逃逸（四格式恒传零值 formatParams，
+// 零成本不变）。
+var geminiStreamFlags = [2]bool{false, true}
+
+// geminiStreamParam bool → formatParams.Stream 的只读指针。
+func geminiStreamParam(stream bool) *bool {
+	if stream {
+		return &geminiStreamFlags[1]
+	}
+	return &geminiStreamFlags[0]
+}
+
+// geminiAction 日志用动作词（spec §7：新增字段只允许 gemini_action /
+// gemini_alt_sse）。
+func geminiAction(stream bool) string {
+	if stream {
+		return "stream"
+	}
+	return "generate"
+}
+
+// geminiAltSSE 客户端是否要求 SSE 编码（`?alt=sse`）。缺省 = 官方 JSON 数组。
+func geminiAltSSE(r *http.Request) bool {
+	return r.URL.Query().Get("alt") == "sse"
+}
+
+// normalizeGeminiAuth Gemini 凭据归一（spec §4.3）：`Authorization: Bearer` 缺失
+// 时按 `x-goog-api-key` → `x-api-key`（由 `Authenticate` 自己的回退消费，这里只
+// 保证不被更弱的来源覆盖）→ `?key=`（**仅** `/v1beta*`）顺序补齐，最终统一成
+// `Authorization: Bearer <k>` 交给既有鉴权快照。
+//
+// **无条件** `Del("X-Goog-Api-Key")`：`pkg/aiclient` 的 `relayDeny` 不含该键，
+// 不删则网关 key 随出站头直达上游（凭据泄漏）。改 `internal/auth` 是不可接受的
+// 替代方案——那会给 `/v1/chat/completions` 也开 google 头。
+func normalizeGeminiAuth(r *http.Request) {
+	defer r.Header.Del("X-Goog-Api-Key")
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		return
+	}
+	key := r.Header.Get("X-Goog-Api-Key")
+	if key == "" {
+		// x-api-key 优先于 ?key=（更显式的来源先赢）；它由 Authenticate 的既有
+		// 回退消费，此处只需不被 query 覆盖。
+		if r.Header.Get("X-Api-Key") != "" {
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, geminiPathPrefix) {
+			key = r.URL.Query().Get("key")
+		}
+	}
+	if key == "" {
+		return
+	}
+	r.Header.Set("Authorization", "Bearer "+key)
+}
+
+// handleGemini /v1beta 两个路由的共用入口（`stream` 来自**路由后缀**，不接受
+// body 里的同名字段——Gemini 的 stream 在 URL）。
+func (p *Proxy) handleGemini(w http.ResponseWriter, r *http.Request, stream bool) {
+	normalizeGeminiAuth(r)
+	// 日志只加两个字段（spec §7：gemini_action / gemini_alt_sse）；其余沿用 routeLog。
+	p.log.Debug("gemini request",
+		logx.String("gemini_action", geminiAction(stream)),
+		logx.Bool("gemini_alt_sse", geminiAltSSE(r)))
+	p.handleFormatWith(domain.FormatGemini, formatParams{
+		Model:  chi.URLParam(r, "model"),
+		Stream: geminiStreamParam(stream),
+	}, w, r)
+}
+
+// readGeminiFormatBody gemini 请求体的读后处理（spec §4.2 第 1–4 步）：
+//
+//  1. `{model}` 来自 URL：先 `sjson.DeleteBytes` 再 `sjson.SetBytes`（URL 优先、
+//     保证单键——`ConvertRequest`/`convertedCaller` 都需要 `body.model`）；
+//  2. 重复顶层 `model`/`stream` 硬门与四格式共用（`duplicateTopLevelKey`）：
+//     防「URL 看首值 / 上游执行末值」的模型白名单绕过；
+//  3. **不跑 `scanKeys`**、不解析 `service_tier` ⇒ `rm.AffinityHash/HasAffinity/
+//     hasConv` 恒零：gemini 客户端面无亲和/会话标识（显式声明，禁顺手补扫描）。
+func (p *Proxy) readGeminiFormatBody(body []byte, fp formatParams, w http.ResponseWriter) (reqModel string, stream bool, out []byte, ok bool) {
+	if fp.Model == "" {
+		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: model is required")
+		return "", false, nil, false
+	}
+	if !json.Valid(body) {
+		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: invalid JSON")
+		return "", false, nil, false
+	}
+	if k := duplicateTopLevelKey(body, sensitiveBodyKeys); k != "" {
+		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: duplicate "+k+" key")
+		return "", false, nil, false
+	}
+	stripped, err := sjson.DeleteBytes(body, "model")
+	if err != nil {
+		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return "", false, nil, false
+	}
+	injected, err := sjson.SetBytes(stripped, "model", fp.Model)
+	if err != nil {
+		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return "", false, nil, false
+	}
+	return fp.Model, fp.Stream != nil && *fp.Stream, injected, true
+}
+
+// geminiStreamInterval 通用保活间隔的 gemini 决议：JSON 数组模式下必须为 0
+// （`: keepalive` 注释帧会破坏 JSON，spec §5.4），SSE 模式沿用既有间隔。
+func geminiStreamInterval(interval time.Duration, array bool) time.Duration {
+	if array {
+		return 0
+	}
+	return interval
+}
+
+// geminiFrameWriter gemini 客户端帧的**唯一**编码点（spec §5.4）：
+//
+//   - `?alt=sse`：每帧一行 `data: <json>` + 空行（不加 `event:` 行——Gemini 的
+//     流没有事件名）；
+//   - 缺省（官方 JSON 数组模式）：首帧前 `[`、帧间 `,`、末尾 `]`，**无** `: keepalive`
+//     注释帧（会破坏 JSON），Content-Type 由调用方设 `application/json`。
+//
+// 分隔符状态由本实例持有（StreamMapper 的 `started` 未导出，且 gemini 不需要
+// started 语义）；mapper 只产裸 JSON 对象，编码全在这里——两处各写一份分隔符
+// 必然漂移。
+type geminiFrameWriter struct {
+	array bool // JSON 数组模式（无 ?alt=sse）
+	open  bool // 数组已写出 `[`
+}
+
+// sseFrame `data: <obj>\n\n`（Gemini 的流无 event 名）。
+func (g *geminiFrameWriter) sseFrame(obj []byte) []byte {
+	out := make([]byte, 0, len(obj)+8)
+	out = append(out, "data: "...)
+	out = append(out, obj...)
+	return append(out, '\n', '\n')
+}
+
+// frame 增量帧（mapper 的非终止产出）。
+func (g *geminiFrameWriter) frame(obj []byte) []byte {
+	if !g.array {
+		return g.sseFrame(obj)
+	}
+	out := make([]byte, 0, len(obj)+2)
+	if !g.open {
+		out = append(out, '[')
+		g.open = true
+	} else {
+		out = append(out, ',')
+	}
+	return append(out, obj...)
+}
+
+// close 终止帧（`obj` 可为 nil：mapper 已在 `[DONE]` 出过终止帧时 `Finish()`
+// 返回 nil，此时数组仍必须闭合）。
+func (g *geminiFrameWriter) close(obj []byte) []byte {
+	if !g.array {
+		if len(obj) == 0 {
+			return nil
+		}
+		return g.sseFrame(obj)
+	}
+	out := make([]byte, 0, len(obj)+2)
+	if !g.open {
+		out = append(out, '[')
+		g.open = true
+	} else if len(obj) > 0 {
+		out = append(out, ',')
+	}
+	out = append(out, obj...)
+	return append(out, ']')
+}
+
+// geminiStreamErrorFrame gemini 流内错误帧（`writeClientStreamError` 的 gemini
+// 分支专用）：**data-only**（无 `event:` 行）+ google 信封。
+//
+// 不给 `buildErrorFrame` 加 gemini 分支：那个函数的 `event: error` 形态被
+// `client_error_frame_test.go` 钉住（其他客户端协议依赖它）。
+func geminiStreamErrorFrame(msg string, status int) []byte {
+	payload, err := json.Marshal(map[string]any{"error": map[string]any{
+		"code": status, "message": msg, "status": geminiStatus(status),
+	}})
+	if err != nil {
+		return nil
+	}
+	out := make([]byte, 0, len(payload)+8)
+	out = append(out, "data: "...)
+	out = append(out, payload...)
+	return append(out, '\n', '\n')
+}

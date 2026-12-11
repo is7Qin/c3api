@@ -1,7 +1,12 @@
 # internal/protoconv — 协议转换（只补差语义）
 
-> 根 `AGENTS.md` 覆盖项目级约定与六方向边界细节；`internal/AGENTS.md` 是分层地图（"协议转换"
+> 根 `AGENTS.md` 覆盖项目级约定与方向边界细节；`internal/AGENTS.md` 是分层地图（"协议转换"
 > 一行指向这里）。本文件只讲**改这个包时必须知道的结构与陷阱**。
+>
+> **方向全集 = 7**（`domain.AllProtocolConverts()`）：既有 6 方向 + `gemini_to_chat`
+> （spec `gemini-client-chat` T1，客户端 Gemini 原生 → 上游 chat；全矩阵 12 方向按里程碑
+> 分期登记）。新增方向必须同时补 `dirCaps`、`capabilityRequestBodies` 最小体夹具、
+> `convertedRoute` 匹配与 `usage`/丢弃计数的落点测试。
 
 ## 职责 / 入口
 

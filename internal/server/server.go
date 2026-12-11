@@ -158,6 +158,10 @@ func NewServer(opts Options) *Server {
 			// NotFound 子路由传播（updateSubRoutes 的 Routes 断言）失效，根 SPA
 			// fallback 永远不可达。
 			r.Handle("/v1/*", opts.AIHandler)
+			// Gemini 原生协议客户端面（spec gemini-client-chat §4.2）：`/v1beta/*`
+			// 必须挂进**同一个** inflightLimiter 组（否则绕过在途限流）。
+			// 根 NotFound 的 `strings.HasPrefix(p, "/v1")` 已覆盖 `/v1beta`，无需改。
+			r.Handle("/v1beta/*", opts.AIHandler)
 		}
 	})
 

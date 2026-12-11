@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package proxy
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/pkg/logx"
+)
+
+// --- gemini 客户端面（spec gemini-client-chat T1）端到端夹具 ---
+//
+// 与 converted_test.go 的 capturedUpstream 分开：这里**必须**记录出站头
+// （A5 的 `X-Goog-Api-Key` 删除断言 + 凭据形态断言），capturedUpstream 只记
+// path/body。
+
+// geminiUpstream chat 上游桩：记录路径/头/体，按需回非流式 JSON 或 SSE 帧。
+type geminiUpstream struct {
+	mu      sync.Mutex
+	calls   int
+	path    string
+	headers http.Header
+	body    []byte
+
+	// reply 覆盖非流式响应体（nil = 默认 chat 完成体）。
+	reply []byte
+	// frames 流式数据帧（每项是不含 "data: " 前缀的 JSON 体）。
+	frames []string
+	// noDone 流式不写 [DONE]（走 relay 的 Terminal 收尾）。
+	noDone bool
+	// status 覆盖非流式状态码（0 = 200）。
+	status int
+}
+
+func (g *geminiUpstream) srv(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := make([]byte, 0, 4096)
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Body.Read(buf)
+			raw = append(raw, buf[:n]...)
+			if err != nil {
+				break
+			}
+		}
+		g.mu.Lock()
+		g.calls++
+		g.path = r.URL.Path
+		g.headers = r.Header.Clone()
+		g.body = raw
+		reply, frames, noDone, status := g.reply, g.frames, g.noDone, g.status
+		g.mu.Unlock()
+
+		if status != 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(reply)
+			return
+		}
+		if len(frames) > 0 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl := w.(http.Flusher)
+			for _, f := range frames {
+				fmt.Fprintf(w, "data: %s\n\n", f)
+				fl.Flush()
+			}
+			if !noDone {
+				fmt.Fprint(w, "data: [DONE]\n\n")
+				fl.Flush()
+			}
+			return
+		}
+		if reply == nil {
+			reply = []byte(`{"id":"c1","object":"chat.completion","model":"up-model",` +
+				`"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],` +
+				`"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(reply)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func (g *geminiUpstream) last(t *testing.T) (string, http.Header, []byte) {
+	t.Helper()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.path, g.headers, g.body
+}
+
+// newGeminiTestProxy 组配置了 gemini_to_chat 方向的测试代理（上游只说 chat）。
+func newGeminiTestProxy(t *testing.T, upstream string) *Proxy {
+	t.Helper()
+	return newConvertedTestProxy(t, upstream, []domain.RequestFormat{domain.FormatOpenAIChat},
+		[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToChat})
+}
+
+// geminiBody 最小合法 GenerateContent 请求体。
+const geminiBody = `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+
+// geminiPost 构造一个打到 AIRouter 的 gemini 请求（路径由 path 决定）。
+func geminiPost(path, body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	return req
+}
+
+// --- A4a：路由命中 ---
+
+// TestGeminiRoutesHit 两条路由命中、`{model}` 不含 `:action`、裸路径 404。
+func TestGeminiRoutesHit(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	ai := AIRouter(p)
+
+	rec := httptest.NewRecorder()
+	ai.ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody))
+	require.Equal(t, http.StatusOK, rec.Code, "generateContent 路由必须命中：%s", rec.Body.String())
+	_, _, body := up.last(t)
+	require.Equal(t, "gemini-2.5-pro", gjson.GetBytes(body, "model").String(),
+		"URL 的 {model} 必须整段是模型名（`:action` 不得被吞进 {model}）")
+
+	// 流式路由：同样命中（数组模式，见 gemini_stream_test.go 的编码断言）。
+	rec = httptest.NewRecorder()
+	ai.ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:streamGenerateContent", geminiBody))
+	require.Equal(t, http.StatusOK, rec.Code, "streamGenerateContent 路由必须命中：%s", rec.Body.String())
+
+	// 裸 `/v1beta/models/{model}` 不注册（chi 会把 `:countTokens` 吞进 {model}）。
+	rec = httptest.NewRecorder()
+	ai.ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro", geminiBody))
+	require.Equal(t, http.StatusNotFound, rec.Code, "裸 models 路径必须 404（不得注册通配）")
+}
+
+// --- A5：鉴权归一 ---
+
+// TestGeminiAuthNormalization 四种凭据都能过；`X-Goog-Api-Key` 无条件不出网；
+// `?key=` 不进日志。
+func TestGeminiAuthNormalization(t *testing.T) {
+	cases := []struct {
+		name   string
+		path   string
+		mutate func(*http.Request)
+	}{
+		{name: "authorization_bearer", path: "/v1beta/models/m:generateContent", mutate: func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer ck-1")
+		}},
+		{name: "x_goog_api_key", path: "/v1beta/models/m:generateContent", mutate: func(r *http.Request) {
+			r.Header.Del("Authorization")
+			r.Header.Set("X-Goog-Api-Key", "ck-1")
+		}},
+		{name: "x_api_key", path: "/v1beta/models/m:generateContent", mutate: func(r *http.Request) {
+			r.Header.Del("Authorization")
+			r.Header.Set("X-Api-Key", "ck-1")
+		}},
+		{name: "query_key", path: "/v1beta/models/m:generateContent?key=ck-1", mutate: func(r *http.Request) {
+			r.Header.Del("Authorization")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &geminiUpstream{}
+			srv := up.srv(t)
+			p := newGeminiTestProxy(t, srv.URL)
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(geminiBody))
+			tc.mutate(req)
+
+			rec := httptest.NewRecorder()
+			AIRouter(p).ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, "凭据来源 %s 必须能过鉴权：%s", tc.name, rec.Body.String())
+
+			_, headers, _ := up.last(t)
+			require.Empty(t, headers.Values("X-Goog-Api-Key"),
+				"`X-Goog-Api-Key` 不得出网（relayDeny 不含该键 ⇒ 必须由 normalizeGeminiAuth 无条件删除）")
+			require.Empty(t, headers.Values("X-Api-Key"), "`X-Api-Key` 由 relayDeny 剔除")
+			require.Equal(t, "Bearer sk-upstream", headers.Get("Authorization"),
+				"上游只允许拿到模板凭据，网关 key 不得出网")
+		})
+	}
+}
+
+// TestGeminiAuthUnconditionalHeaderDrop 即使请求带 Bearer（不走归一），
+// `X-Goog-Api-Key` 也必须被删除（无条件删除，不是"只在需要时"）。
+func TestGeminiAuthUnconditionalHeaderDrop(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/m:generateContent", strings.NewReader(geminiBody))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	req.Header.Set("X-Goog-Api-Key", "leaked-key")
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	_, headers, _ := up.last(t)
+	require.Empty(t, headers.Values("X-Goog-Api-Key"), "无条件删除：Bearer 存在时也不得带 X-Goog-Api-Key 出网")
+}
+
+// TestGeminiAuthQueryKeyNotLogged `?key=` 不进日志（日志只记 query 以外的字段；
+// 可达证据 = 服务端 access log 不记录 URL query，见 server.go 的 accessLog 调用）。
+func TestGeminiAuthQueryKeyNotLogged(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	logPath := filepath.Join(t.TempDir(), "gemini.log")
+	logger, err := logx.New("debug", logPath)
+	require.NoError(t, err)
+	p.log = logger
+	t.Cleanup(func() { _ = logger.Close() })
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/m:generateContent?key=ck-1", strings.NewReader(geminiBody))
+	req.Header.Del("Authorization")
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	raw, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	out := string(raw)
+	require.Contains(t, out, `"gemini_action":"generate"`, "日志必须带 gemini_action 字段（spec §7）")
+	require.Contains(t, out, `"gemini_alt_sse":false`, "日志必须带 gemini_alt_sse 字段（spec §7）")
+	require.NotContains(t, out, "ck-1", "`?key=` 的凭据值不得进日志")
+}
+
+// --- A6：URL model 注入 ---
+
+// TestGeminiModelFromURL URL 的 `{model}` 覆盖体内同名 `model`，且只留一个键。
+func TestGeminiModelFromURL(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	req := geminiPost("/v1beta/models/gemini-2.5-pro:generateContent",
+		`{"model":"client-says-other","contents":[{"parts":[{"text":"hi"}]}]}`)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	_, _, body := up.last(t)
+	require.Equal(t, "gemini-2.5-pro", gjson.GetBytes(body, "model").String(), "URL 的模型必须赢")
+	require.Equal(t, 1, strings.Count(string(body), `"model"`), "注入后只允许一个 model 键：%s", body)
+	require.NotContains(t, string(body), "client-says-other")
+}
+
+// TestGeminiDuplicateTopLevelKeyRejected 重复顶层 `model`/`stream` 键 → 400。
+func TestGeminiDuplicateTopLevelKeyRejected(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	cases := []string{
+		`{"model":"a","model":"b","contents":[{"parts":[{"text":"hi"}]}]}`,
+		`{"stream":false,"stream":true,"contents":[{"parts":[{"text":"hi"}]}]}`,
+	}
+	for _, body := range cases {
+		rec := httptest.NewRecorder()
+		AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:generateContent", body))
+		require.Equal(t, http.StatusBadRequest, rec.Code, "重复顶层键必须拒：%s → %s", body, rec.Body.String())
+		require.Equal(t, "INVALID_ARGUMENT", gjson.GetBytes(rec.Body.Bytes(), "error.status").String())
+	}
+	require.Zero(t, up.calls, "被拒请求不得打上游")
+}
+
+// --- A12：方向配置三态 ---
+
+// TestGeminiDirectionNotConfigured 未配置方向 → 404 NOT_FOUND（既有语义，不 panic）。
+func TestGeminiDirectionNotConfigured(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newConvertedTestProxy(t, srv.URL, []domain.RequestFormat{domain.FormatOpenAIChat}, nil)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Equal(t, float64(404), gjson.GetBytes(rec.Body.Bytes(), "error.code").Float())
+	require.Equal(t, "NOT_FOUND", gjson.GetBytes(rec.Body.Bytes(), "error.status").String())
+	require.Zero(t, up.calls, "方向未配置不得打上游")
+}
+
+// TestGeminiDirectionConfigured 配置方向 → 200 + gemini 响应形态（模型名回填、
+// usageMetadata 三项、无 OpenAI 字段泄漏）。
+func TestGeminiDirectionConfigured(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	req := geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	out := rec.Body.Bytes()
+	require.Equal(t, "hi", gjson.GetBytes(out, "candidates.0.content.parts.0.text").String())
+	require.Equal(t, "model", gjson.GetBytes(out, "candidates.0.content.role").String())
+	require.Equal(t, "STOP", gjson.GetBytes(out, "candidates.0.finishReason").String())
+	// 透传模式（模板未开隐式映射）下 `modelVersion` 与 chat 的 `model` 同源 = 上游
+	// 回显值；隐式映射模式的回填见 gemini_model_test.go（A15）。
+	require.Equal(t, "up-model", gjson.GetBytes(out, "modelVersion").String())
+	require.Equal(t, float64(3), gjson.GetBytes(out, "usageMetadata.promptTokenCount").Float())
+	require.Equal(t, float64(5), gjson.GetBytes(out, "usageMetadata.candidatesTokenCount").Float())
+	require.Equal(t, float64(8), gjson.GetBytes(out, "usageMetadata.totalTokenCount").Float())
+	require.False(t, gjson.GetBytes(out, "usageMetadata.thoughtsTokenCount").Exists(), "不得下发 thoughtsTokenCount")
+	// 不得残留 OpenAI 字段。
+	require.False(t, gjson.GetBytes(out, "choices").Exists())
+	require.False(t, gjson.GetBytes(out, "object").Exists())
+}
+
+// TestGeminiUnregisteredDirectionNoPanic 组里出现**未登记**的方向值时，请求走
+// 既有 404 而不是 panic（分期登记：T1 只登记 gemini_to_chat）。
+func TestGeminiUnregisteredDirectionNoPanic(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newConvertedTestProxy(t, srv.URL,
+		[]domain.RequestFormat{domain.FormatOpenAIChat, domain.FormatGemini},
+		[]domain.ProtocolConvert{domain.ProtocolConvert("gemini_to_resp")})
+	rec := httptest.NewRecorder()
+	require.NotPanics(t, func() {
+		AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody))
+	})
+	require.Equal(t, http.StatusNotFound, rec.Code, "未登记方向 ⇒ 无匹配路由（404），不是 500：%s", rec.Body.String())
+	require.Zero(t, up.calls)
+}
+
+// TestGeminiDebugFieldsOffByDefault 日志离线（生产默认 info）时不得构造字段：
+// `gemini_action`/`gemini_alt_sse` 只在 DebugEnabled 时构造（热路径零新增分配纪律）。
+func TestGeminiDebugFieldsOffByDefault(t *testing.T) {
+	require.False(t, (*logx.Logger)(nil).DebugEnabled())
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL) // p.log == nil（测试夹具未注入 logger）
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:generateContent", geminiBody))
+	require.Equal(t, http.StatusOK, rec.Code, "nil logger 必须 nil-safe")
+}
+
+// TestGeminiRequestBodyConversions 上游收到的 chat 体是**转换后**的形态（gemini 的
+// `contents` 不泄漏，chat 的 `messages` 与 `stream` 正确）。
+func TestGeminiRequestBodyConversions(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:generateContent",
+		`{"systemInstruction":{"parts":[{"text":"sb"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	path, _, body := up.last(t)
+	require.Equal(t, "/v1/chat/completions", path)
+	require.False(t, gjson.GetBytes(body, "contents").Exists(), "gemini 字段不得泄漏给 chat 上游")
+	require.Equal(t, "system", gjson.GetBytes(body, "messages.0.role").String())
+	require.Equal(t, "sb", gjson.GetBytes(body, "messages.0.content").String())
+	require.Equal(t, "hi", gjson.GetBytes(body, "messages.1.content").String())
+	require.False(t, gjson.GetBytes(body, "stream").Bool(), "非流式请求不得带 stream:true")
+
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(body, &got))
+}

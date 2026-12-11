@@ -47,7 +47,8 @@ func (ErrLog) Fields() []ent.Field {
 		field.Int64("key_id").Optional().Nillable(),
 		field.String("model").Default(""),
 		field.Enum("format").
-			Values("openai-chat", "openai-responses", "openai-responses-ws", "openai-images", "anthropic", "openai-search"),
+			// gemini：/v1beta 客户端面拒绝/错误行同鉴（不过 validator 会静默丢行）。
+			Values("openai-chat", "openai-responses", "openai-responses-ws", "openai-images", "anthropic", "openai-search", "gemini"),
 		field.Int("status_code").Default(0),
 		field.String("error_type").Default("none"),
 		// commit_state 交付事实（spec-stream-failure-truth §5.2/§5.4，可空）：

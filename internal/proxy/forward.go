@@ -202,6 +202,10 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		// domain.AllProtocolConverts() 全覆盖。
 		domain.ProtocolConvertMessToChat: &convertedCaller{p: p, dir: domain.ProtocolConvertMessToChat},
 		domain.ProtocolConvertRespToChat: &convertedCaller{p: p, dir: domain.ProtocolConvertRespToChat},
+		// 客户端 Gemini 原生 → 上游 chat（spec gemini-client-chat T1）：与上面
+		// 两个方向共用同一个 convertedCaller（**不新写 geminiCaller**——选号/计费/
+		// 日志/失败分类只允许一套编排）。
+		domain.ProtocolConvertGeminiToChat: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToChat},
 	}
 	p.codexImagesGenerations = &codexImagesCaller{p: p}
 	p.codexImagesEdits = &codexImagesCaller{p: p}
@@ -982,16 +986,19 @@ func (p *Proxy) recordStreamAbort(ctx context.Context, reqID string, groupID int
 	p.finish(sel, l)
 }
 
-func (p *Proxy) handleSelectError(w http.ResponseWriter, err error) {
+// handleSelectError 选号失败写出（format 是**客户端**协议：gemini 走 google
+// 信封、其余四格式原样 writeErr）。哨兵必须原样透传——`writeErr` 对
+// `errBodies` 的 pointer-keyed 预编码表查表，新建指针必 miss。
+func (p *Proxy) handleSelectError(w http.ResponseWriter, err error, format domain.RequestFormat) {
 	switch {
 	case errors.Is(err, api.ErrNoAvailable), errors.Is(err, api.ErrAttemptsExhausted):
 		w.Header().Set("Retry-After", "1")
-		writeErr(w, errTooMany)
+		writeGatewayTypeError(w, format, errTooMany)
 	case errors.Is(err, api.ErrPlanNotReady):
 		w.Header().Set("Retry-After", "1")
-		writeErr(w, &formatError{status: http.StatusServiceUnavailable, msg: selectErrorMessage(err)})
+		writeGatewayTypeError(w, format, &formatError{status: http.StatusServiceUnavailable, msg: selectErrorMessage(err)})
 	default:
-		writeErr(w, &formatError{status: statusFor(err), msg: selectErrorMessage(err)})
+		writeGatewayTypeError(w, format, &formatError{status: statusFor(err), msg: selectErrorMessage(err)})
 	}
 }
 

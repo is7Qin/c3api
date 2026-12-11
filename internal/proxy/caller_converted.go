@@ -40,10 +40,11 @@ type convertedCaller struct {
 var streamSupported = protoconv.StreamSupported
 
 // isChatSource 方向的上游是否为 chat（即“上游发的帧是 chat chunk”）。
-// 仅两个新方向成立；既有四方向均为 false ⇒ 它们完全不进 chat 相关分支，
-// 字节级行为零变化。
+// 三个方向成立（mess→chat / resp→chat / gemini→chat）；既有四方向均为 false
+// ⇒ 它们完全不进 chat 相关分支，字节级行为零变化。
 func isChatSource(dir domain.ProtocolConvert) bool {
-	return dir == domain.ProtocolConvertMessToChat || dir == domain.ProtocolConvertRespToChat
+	return dir == domain.ProtocolConvertMessToChat || dir == domain.ProtocolConvertRespToChat ||
+		dir == domain.ProtocolConvertGeminiToChat
 }
 
 func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
@@ -70,7 +71,10 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		reqModel := gjson.GetBytes(body, "model").String()
 		ctx, cancel := context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)
 		defer cancel()
-		streamBody, err := setModel(body, sel.Model)
+		// gemini 的 stream 在 URL 而不在 body ⇒ 必须把 `"stream":true` 显式写进
+		// 上游体；对既有两方向字节等价（`setStreamAndModel` 在"已是 true 且 model
+		// 相同"时短路返回原切片，A13 用字节对比钉住）。
+		streamBody, err := setStreamAndModel(body, true, sel.Model)
 		if err != nil {
 			return 0, nil, false, err
 		}
@@ -97,8 +101,22 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 2xx-非-200 归一 502 再交 pipeline（attempt_outcome 拒绝 ResultFailed+2xx）。
 			return streamUpstreamStatus(resp.StatusCode), rb, false, nil
 		}
-		writeSSEHeaders(w)
-		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
+		// 客户端是 gemini 时两种编码（spec §5.4）：`?alt=sse` 走既有 SSE 车道；
+		// 缺省是官方 **JSON 数组**——Content-Type: application/json、无 keepalive
+		// 注释帧（`: keepalive` 会破坏 JSON）、首帧前 `[`、帧间 `,`、结束 `]`。
+		// 分隔符唯一归属本分支（mapper 只产裸 JSON 对象）。
+		gw := geminiFrameWriter{}
+		isGemini := client == domain.FormatGemini
+		if isGemini {
+			gw.array = !geminiAltSSE(r)
+		}
+		interval := geminiStreamInterval(p.cfg.StreamKeepaliveInterval, gw.array)
+		if gw.array {
+			w.Header().Set("Content-Type", "application/json")
+		} else {
+			writeSSEHeaders(w)
+		}
+		out := sserelay.NewOutput(w, interval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
 		mapper := protoconv.NewStreamMapper(c.dir)
 		var it, ot, cr, cc, cc1h int64
@@ -133,7 +151,18 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 而同一流前面的帧（response.created 等）已是客户端模型名，客户端读到的
 		// 模型名前后不一致。与 Mapper 分支同一处改写、同一判空。
 		var terminal func() []byte
-		if client == domain.FormatOpenAIResponses || isChatSource(c.dir) {
+		if client == domain.FormatGemini {
+			// gemini 客户端的终止帧同样是**裸 JSON 对象**（mapper 不写编码）：
+			// 模型名改写走 rewriteResponseModelJSON（`modelVersion` 路径），帧编码
+			// 交给 gw.close（数组模式下 `[DONE]` 已出终止帧时仍要闭合 `]`）。
+			terminal = func() []byte {
+				fin := mapper.Finish()
+				if len(fin) > 0 && clientModel != "" {
+					fin = rewriteResponseModelJSON(fin, clientModel)
+				}
+				return gw.close(fin)
+			}
+		} else if client == domain.FormatOpenAIResponses || isChatSource(c.dir) {
 			terminal = func() []byte {
 				fin := mapper.Finish()
 				if len(fin) == 0 || clientModel == "" {
@@ -150,6 +179,14 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				lastDrop = drop
 				if drop {
 					return nil, true
+				}
+				if client == domain.FormatGemini {
+					// 裸对象先改写 modelVersion，再按模式编码（SSE `data:` 行 /
+					// JSON 数组分隔符）。
+					if clientModel != "" {
+						mapped = rewriteResponseModelJSON(mapped, clientModel)
+					}
+					return gw.frame(mapped), false
 				}
 				if clientModel != "" {
 					mapped = rewriteConvertedFrames(mapped, clientModel)

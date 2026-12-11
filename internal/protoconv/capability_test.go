@@ -118,6 +118,11 @@ func capabilityRequestBodies(t *testing.T) map[domain.ProtocolConvert]capBody {
 			"contractFixtures 缺少夹具 %q（(c3) 必须复用 (a) 的 golden 输入体，不许现编；夹具被改名/删除时这里红）", scope)
 		return f.body
 	}
+	geminiFixture := func(scope string) string {
+		f, ok := geminiContractFixtures()[scope]
+		require.True(t, ok, "geminiContractFixtures 缺少夹具 %q", scope)
+		return f
+	}
 	return map[domain.ProtocolConvert]capBody{
 		// --- 4 个既有方向（golden 输入体逐字） ---
 		domain.ProtocolConvertChatToResp: {
@@ -214,6 +219,15 @@ func capabilityRequestBodies(t *testing.T) map[domain.ProtocolConvert]capBody {
 			req:     fixture("resp_to_chat_req_text"),
 			respSrc: "contract:chat_to_resp_resp_text",
 			resp:    fixture("chat_to_resp_resp_text"),
+		},
+		// --- gemini 客户端 → chat 上游（T1；夹具 = gemini_to_chat 的契约输入体，
+		// 与 gemini_chat_req_test.go / gemini_chat_resp_test.go 的 golden 用例共用
+		// 同一份，改一处两边一起动） ---
+		domain.ProtocolConvertGeminiToChat: {
+			reqSrc:  "gemini:geminiContractFixtures/req_text",
+			req:     geminiFixture("req_text"),
+			respSrc: "gemini:geminiContractFixtures/resp_chat",
+			resp:    geminiFixture("resp_chat"),
 		},
 	}
 }

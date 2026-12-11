@@ -8,9 +8,22 @@
 - `router.go` `AIRouter(p)` 挂 `/v1/*`；`forward_*.go` 是各格式 HTTP 面（`HandleChat` /
   `HandleResponses` / `HandleAnthropic` / `HandleImages*` / `HandleSearch` / `HandleModels`），
   `caller_responses_ws.go` `HandleResponsesWS` 是 WS 面。
+- **Gemini 原生协议客户端面**（spec `gemini-client-chat` T1）：`router.go` 只注册
+  `/v1beta/models/{model}:generateContent` 与 `:streamGenerateContent` 两条（**不注册**裸
+  `/v1beta/models/{model}`——chi v5.3.1 会把 `:countTokens` 吞进 `{model}`），
+  `internal/server` 把 `/v1beta/*` 挂进**同一个** `inflightLimiter` 组。请求一律进
+  `gemini.go handleGemini` → `normalizeGeminiAuth`（凭据归一，**无条件**删
+  `X-Goog-Api-Key`——`relayDeny` 不含该键，不删即泄凭据）→
+  `handleFormatWith(format, formatParams{Model, Stream})`（`caller.go`，**唯一编排**；
+  四格式恒传零值 `formatParams{}`）。响应编码唯一在 `geminiFrameWriter`：
+  `?alt=sse` → `data:` 行，缺省 → 官方 **JSON 数组**（`application/json` + `[`/`,`/`]`，
+  保活必须关）。错误信封唯一在 `errors_envelope.go`（6 个格式感知 helper：
+  非 gemini 原样走今天的写出函数、gemini 走 `{"error":{code,message,status}}`）；
+  **禁止**新增 `geminiCaller`/`geminiSink`/第二份字段映射或用例计算。
 - `pipeline.go`：`guardPipeline`（鉴权→quota→余额预检→两级并发门→限流）与
   `failoverLoopWithPlan`（共享 failover 骨架，`attemptState` 按值传入）。
-- `caller.go`：`handleFormat`（四种 REST 格式共享入口）→ 选号 →
+- `caller.go`：`handleFormat`（四种 REST 格式共享入口）→ `handleFormatWith`（+ `formatParams`，
+  唯一编排）→ `readAndParseFormatBody`（含 gemini 的 URL-model 注入分支）→ 选号 →
   `resolveFormatContinuation` → failover 循环；`caller_*.go` 一格式一 `UpstreamCaller`。
 - Codex 分流（按当轮 `credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex`）：
   `callCodexResponses`
@@ -235,6 +248,9 @@
 
 ```bash
 go test ./internal/proxy/ -count=1
+# gemini 客户端面（A4a/A5/A6/A10–A12/A15/A16/A18）
+go test ./internal/proxy/ -run 'TestGemini|TestEnvelope|TestSelectErrorGemini|TestConvertedStreamBody|TestModelVersionPathTable' -count=1
+go test ./internal/server/ -run TestGeminiV1Beta -count=1
 go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedContinuationNotEnqueued|TestContinuation' -count=1
 go test ./internal/proxy/ -run 'TestCodexInvalidBodyIsClientError|TestConversationWorker|TestCodexConversation|TestCodexClientIdentityNeverEgress|TestConversationIdentifierPrecedence|TestAffinityPrefersSessionHeaders|TestFormatEntryConversationNoNewAllocs|TestCodexWSPrewarmFailureIsPreCommit' -count=1
 # 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）

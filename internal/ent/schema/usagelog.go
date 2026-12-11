@@ -33,7 +33,8 @@ func (UsageLog) Fields() []ent.Field {
 			// openai-search（统一计费模型 spec 2026-08-13）：codex search 端点
 			// 落库 format——本 task 只扩枚举（search 端点接入为独立 task，消费
 			// 本枚举 + call_count 落账）。
-			Values("openai-chat", "openai-responses", "openai-responses-ws", "anthropic", "openai-images", "openai-search"),
+			// gemini（spec gemini-client-chat §4.1）：/v1beta 客户端面落库 format。
+			Values("openai-chat", "openai-responses", "openai-responses-ws", "anthropic", "openai-images", "openai-search", "gemini"),
 		// err_logs 分表设计 + 升级原则：usage_logs 瘦身去 2 留 1——
 		// status_code（成功行恒 200 无信息量）与 error_message（纯排障文本列）
 		// 移入 err_logs 独立审计表；error_type 保留（半异常计费行标记；分表后

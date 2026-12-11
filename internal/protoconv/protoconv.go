@@ -56,6 +56,10 @@ var dirCaps = map[domain.ProtocolConvert]DirectionCaps{
 	// 两个方向的请求面 / 非流式响应面 / 流式全部接线（M2 + M3）⇒ GA。
 	domain.ProtocolConvertMessToChat: {Request: true, Response: true, Stream: true},
 	domain.ProtocolConvertRespToChat: {Request: true, Response: true, Stream: true},
+	// gemini 客户端 → chat 上游（spec gemini-client-chat T1）：请求面/非流式
+	// 响应面/流式全部接线 ⇒ 三项全开。T2/T3 的其余五个方向尚未登记
+	// （未登记 = 零值三项 false = fail-closed，见 matrix D8 分期裁决）。
+	domain.ProtocolConvertGeminiToChat: {Request: true, Response: true, Stream: true},
 }
 
 // Capability 方向能力查询（未登记 → 零值，即三项 false）。
@@ -82,6 +86,8 @@ func ConvertRequest(body []byte, dir domain.ProtocolConvert) ([]byte, error) {
 		return messToChatRequest(body)
 	case domain.ProtocolConvertRespToChat:
 		return respToChatRequest(body)
+	case domain.ProtocolConvertGeminiToChat:
+		return geminiToChatRequest(body)
 	}
 	return nil, fmt.Errorf("%w: %q", ErrUnsupportedDirection, dir)
 }
@@ -101,6 +107,8 @@ func ConvertResponse(body []byte, dir domain.ProtocolConvert) ([]byte, error) {
 		return chatToMessResponse(body)
 	case domain.ProtocolConvertRespToChat:
 		return chatToRespResponse(body)
+	case domain.ProtocolConvertGeminiToChat:
+		return chatToGeminiResponse(body)
 	}
 	return nil, fmt.Errorf("%w: %q", ErrUnsupportedDirection, dir)
 }
@@ -373,6 +381,12 @@ type StreamMapper struct {
 	// 保存——mess→resp 在 message_stop 用它产出 reasoning item 与信封；
 	// resp→mess 用它判定 index 是否为 thinking 块并承接信封签名。
 	thinkBlocks map[int64]*thinkingBlock
+
+	// gemini 目标（GeminiToChat）流式专属状态：chat 的工具调用分片只能在终止帧
+	// 一次性给出（Gemini 的 functionCall 是完整对象、无 index）——见
+	// geminiToolCall 的说明。懒初始化（其余方向零成本）。
+	gemTools   []geminiToolCall
+	gemToolIdx map[int64]int
 }
 
 // Map 把一个模板协议 SSE 事件映射为客户端协议帧；drop=true 丢弃该帧。
@@ -387,6 +401,13 @@ func (m *StreamMapper) Map(name string, data []byte) ([]byte, bool) {
 	// 透传（客户端会收到一堆非本协议的字节）。故 chat 源两方向直接自解析。
 	if m.dir == domain.ProtocolConvertMessToChat || m.dir == domain.ProtocolConvertRespToChat {
 		return m.mapChatChunk(data)
+	}
+	// gemini 客户端目标（上游同样是 chat）**单独**分派：gemini 的帧契约
+	// （每帧完整 GenerateContentResponse、无 event: 行、无 [DONE]）与 mess/resp
+	// 目标都不同，不能并进上面两个 chat 目标分支（那会让既有两方向每处
+	// `if resp 否则 mess` 二分支都要长第三条腿）。
+	if m.dir == domain.ProtocolConvertGeminiToChat {
+		return m.mapChatChunkToGemini(data)
 	}
 	if name == "" {
 		name = string(sserelay.InferEventName(data))
@@ -493,6 +514,12 @@ func (m *StreamMapper) Finish() []byte {
 		// 同一条出口，靠 m.done 保证无论 [DONE] 还是 EOF 都**恰好一次**。
 		// 调用方是 sserelay.Config.Terminal（见 proxy 的 streaming 装配）。
 		return m.chatTerminal()
+	case domain.ProtocolConvertGeminiToChat:
+		// 正常 EOF（上游没发 [DONE] 就关流）时 client 侧的终态出口：与
+		// mapChatChunkToGemini 的 [DONE] 收尾同一条出口（geminiChatFinish 内部
+		// 按 m.done 去重）。**只产裸 JSON 对象**——`data:` 行（SSE）或 `[`/`,`/`]`
+		// （JSON 数组模式）由 proxy 的 gemini 写出分支决定（spec §5.4）。
+		return m.geminiChatFinish()
 	}
 	return nil
 }

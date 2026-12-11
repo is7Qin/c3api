@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package protoconv
+
+import "encoding/json"
+
+// geminiToolCall chat 分片工具调用在 gemini 目标的累积项。
+//
+// Gemini 的 `functionCall` 是**完整对象**（name + args，无 index、无 id），而 chat
+// 的 tool_calls 是分片到达（首片带 id/name，之后只带 arguments 片段）⇒ 只能攒到
+// 终止帧一次性给出（matrix D4 已记录的已知损耗）。与 mess/resp 目标的
+// chatToolBlock 不同形（那里要块 index / item id / start 帧锚点），故独立一份
+// 状态，**不并进 chatToolCall**（那会把三条目标协议的形状混成一个）。
+type geminiToolCall struct {
+	id   string // chat 的 call id（仅用于分片归并，不下发）
+	name string
+	args string
+}
+
+// mapChatChunkToGemini chat.completion.chunk → Gemini GenerateContentResponse
+// 的**裸 JSON 对象**字节（不含 `data:` 行、不含数组分隔符）。
+//
+// 帧边界由 proxy 的 gemini 写出分支决定（SSE `?alt=sse` vs 官方 JSON 数组），
+// mapper 只产对象——分隔符/`event:` 行不能出现在这里，否则"同一份帧字节两种
+// 编码"会把两处语义耦合死（spec §5.4）。
+//
+// 判据与 chat 源两方向一致（chat 帧没有 event: 行、顶层没有 type）：`[DONE]`
+// 是唯一显式终止标记；`error` 对象不在此处发明错误信封（proxy 的
+// stream_exit gemini 分支是流内错误唯一出口），丢弃并计数。
+func (m *StreamMapper) mapChatChunkToGemini(data []byte) ([]byte, bool) {
+	if m.done {
+		// 终止帧已产出（[DONE] 或 Finish）：之后的帧一律丢弃并计数。
+		noteRespDrop(geminiDir, "frame_after_terminal")
+		return nil, true
+	}
+	if string(data) == "[DONE]" {
+		return m.geminiChatFinish(), false
+	}
+	ev, err := decodeObj(data)
+	if err != nil {
+		return nil, true
+	}
+	if e, ok := ev["error"].(map[string]any); ok && e != nil {
+		noteRespDrop(geminiDir, "stream_error_chunk")
+		return nil, true
+	}
+	if model, ok := str(ev, "model"); ok && m.model == "" {
+		m.model = model
+	}
+	hasUsage := false
+	if u, ok := ev["usage"].(map[string]any); ok && u != nil {
+		m.absorbChatUsage(u)
+		hasUsage = true
+	}
+	choices, hasChoices := arr(ev, "choices")
+	if !hasChoices || len(choices) == 0 {
+		return nil, true
+	}
+	if len(choices) > 1 {
+		for i := 1; i < len(choices); i++ {
+			noteRespDrop(geminiDir, "choices_nonzero")
+		}
+	}
+	c, _ := choices[0].(map[string]any)
+	if c == nil {
+		return nil, true
+	}
+	parts := make([]any, 0, 2)
+	if d, ok := c["delta"].(map[string]any); ok && d != nil {
+		parts = m.geminiDeltaParts(d, parts)
+	}
+	// finish_reason 只记录不终止：标准帧序是 finish_reason → usage(末帧) → [DONE]，
+	// 见到它就终止会把紧随其后的真实用量丢掉（终态用量变 0）。
+	finish := ""
+	if fr, ok := str(c, "finish_reason"); ok && fr != "" {
+		m.stopReason = fr
+		finish = geminiFinishReason(fr)
+	}
+	if len(parts) == 0 && finish == "" && !hasUsage {
+		return nil, true
+	}
+	cand := map[string]any{
+		"content": map[string]any{"parts": parts, "role": "model"},
+		"index":   0,
+	}
+	if finish != "" {
+		cand["finishReason"] = finish
+	}
+	out := map[string]any{"candidates": []any{cand}}
+	if finish != "" || hasUsage {
+		out["usageMetadata"] = geminiUsageMetadata(m.it, m.ot, m.cached)
+	}
+	if m.model != "" {
+		out["modelVersion"] = m.model
+	}
+	frame, err := json.Marshal(out)
+	if err != nil {
+		return nil, true
+	}
+	return frame, false
+}
+
+// geminiDeltaParts 一个 delta → parts（thought → text → 工具调用累积）。
+//
+// 工具调用在这里**只累积不产帧**：gemini 的 functionCall 必须完整，分片写出去
+// 会让客户端每次拿到一个残缺调用。
+func (m *StreamMapper) geminiDeltaParts(d map[string]any, parts []any) []any {
+	if t, ok := str(d, "reasoning_content"); ok && t != "" {
+		parts = append(parts, map[string]any{"text": t, "thought": true})
+	}
+	if t, ok := str(d, "content"); ok && t != "" {
+		parts = append(parts, map[string]any{"text": t})
+	}
+	if tcs, ok := arr(d, "tool_calls"); ok {
+		for i, tc := range tcs {
+			tcm, ok := tc.(map[string]any)
+			if !ok {
+				continue
+			}
+			m.mergeGeminiToolCall(i, tcm)
+		}
+	}
+	return parts
+}
+
+// mergeGeminiToolCall chat 工具分片归并（键序：id 扫列表 → index 表 → 新开块）。
+// 归并规则与 chatToolCall 同语义（同一调用中途换 index / 迟到 id 都不许开新块），
+// 但作用在 gemini 专属状态上——见 geminiToolCall 的注释。
+func (m *StreamMapper) mergeGeminiToolCall(pos int, tcm map[string]any) {
+	if m.gemToolIdx == nil {
+		m.gemToolIdx = make(map[int64]int)
+	}
+	key := int64(pos)
+	if _, ok := tcm["index"]; ok {
+		key = intOr0(tcm, "index")
+	}
+	id, _ := str(tcm, "id")
+	name, args := "", ""
+	if fn, ok := tcm["function"].(map[string]any); ok && fn != nil {
+		name, _ = str(fn, "name")
+		args, _ = str(fn, "arguments")
+	}
+	bi := -1
+	if id != "" {
+		for i := range m.gemTools {
+			if m.gemTools[i].id != "" && m.gemTools[i].id == id {
+				bi = i
+				break
+			}
+		}
+	}
+	if bi < 0 {
+		if i, ok := m.gemToolIdx[key]; ok {
+			bi = i
+		}
+	}
+	if bi < 0 {
+		m.gemTools = append(m.gemTools, geminiToolCall{})
+		bi = len(m.gemTools) - 1
+	}
+	b := &m.gemTools[bi]
+	if id != "" {
+		b.id = id
+	}
+	if name != "" {
+		b.name = name
+	}
+	b.args += args
+	m.gemToolIdx[key] = bi
+}
+
+// geminiChatFinish 终止帧（裸 JSON 对象）：累积的工具调用一次性下发 +
+// finishReason + 终态 usageMetadata。`[DONE]` 与正常 EOF（sserelay.Config.Terminal）
+// 共用本出口，靠 m.done 保证恰好一次。
+func (m *StreamMapper) geminiChatFinish() []byte {
+	if m.done {
+		return nil
+	}
+	m.done = true
+	parts := make([]any, 0, len(m.gemTools))
+	for i := range m.gemTools {
+		args := map[string]any{}
+		if m.gemTools[i].args != "" {
+			if err := json.Unmarshal([]byte(m.gemTools[i].args), &args); err != nil {
+				noteRespDrop(geminiDir, "tool_arguments_nondjson")
+				args = map[string]any{}
+			}
+		}
+		parts = append(parts, map[string]any{
+			"functionCall": map[string]any{"name": m.gemTools[i].name, "args": args},
+		})
+	}
+	cand := map[string]any{
+		"content": map[string]any{"parts": parts, "role": "model"},
+		"index":   0,
+	}
+	if fr := geminiFinishReason(m.stopReason); fr != "" {
+		cand["finishReason"] = fr
+	}
+	out := map[string]any{
+		"candidates":    []any{cand},
+		"usageMetadata": geminiUsageMetadata(m.it, m.ot, m.cached),
+	}
+	if m.model != "" {
+		out["modelVersion"] = m.model
+	}
+	frame, err := json.Marshal(out)
+	if err != nil {
+		return nil
+	}
+	return frame
+}

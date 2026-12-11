@@ -34,11 +34,18 @@ const (
 	// COPY FormatValidator——不扩展则 search 行 COPY 恒失败回灌，对齐 openai-
 	// images 先例）；search 端点接入为独立 task，消费本枚举与 call_count 落账。
 	FormatOpenAISearch RequestFormat = "openai-search"
+	// FormatGemini Gemini 原生协议客户端（`/v1beta/models/{model}:generateContent` /
+	// `:streamGenerateContent`，spec gemini-client-chat §4.1）：落库 format =
+	// gemini（usage_logs.format 无 DB enum，ent 生成 FormatValidator 客户端面
+	// 校验——不扩展则 COPY 逐行校验恒失败回灌，同 openai-images/openai-search
+	// 先例）。本格式**只做客户端面**：模板 supported_formats 不含它（上游
+	// gemini 模板是 T3 范围）。
+	FormatGemini RequestFormat = "gemini"
 )
 
 func (f RequestFormat) Valid() bool {
 	switch f {
-	case FormatOpenAIChat, FormatOpenAIResponses, FormatOpenAIResponsesWS, FormatAnthropic, FormatOpenAIImages, FormatOpenAISearch:
+	case FormatOpenAIChat, FormatOpenAIResponses, FormatOpenAIResponsesWS, FormatAnthropic, FormatOpenAIImages, FormatOpenAISearch, FormatGemini:
 		return true
 	}
 	return false
@@ -620,9 +627,13 @@ const (
 	ProtocolConvertMessToChat ProtocolConvert = "mess_to_chat"
 	// ProtocolConvertRespToChat 客户端 resp → 模板 chat 协议。
 	ProtocolConvertRespToChat ProtocolConvert = "resp_to_chat"
+	// ProtocolConvertGeminiToChat 客户端 Gemini 原生协议 → 模板 chat 协议
+	// （spec gemini-client-chat；分期登记：T1 只加本方向，T2/T3 再加其余五个
+	// ——契约面只暴露已 GA 的方向，见 matrix D8 评审修订）。
+	ProtocolConvertGeminiToChat ProtocolConvert = "gemini_to_chat"
 )
 
-// AllProtocolConverts 全部非 off 方向（声明顺序：4 个既有 + 2 个新增）。
+// AllProtocolConverts 全部非 off 方向（声明顺序：4 个既有 + 2 个新增 + gemini 1）。
 // 供门禁做穷举断言（Valid/Client/Target/convCallers/Capability 都要覆盖全集），
 // 避开"新增方向忘了在某张表里加一行"这类编译器看不见的漏洞。返回新切片，
 // 调用方可随意修改。
@@ -634,6 +645,7 @@ func AllProtocolConverts() []ProtocolConvert {
 		ProtocolConvertChatToMess,
 		ProtocolConvertMessToChat,
 		ProtocolConvertRespToChat,
+		ProtocolConvertGeminiToChat,
 	}
 }
 
@@ -641,7 +653,8 @@ func (p ProtocolConvert) Valid() bool {
 	switch p {
 	case ProtocolConvertChatToResp, ProtocolConvertMessToResp,
 		ProtocolConvertRespToMess, ProtocolConvertChatToMess,
-		ProtocolConvertMessToChat, ProtocolConvertRespToChat:
+		ProtocolConvertMessToChat, ProtocolConvertRespToChat,
+		ProtocolConvertGeminiToChat:
 		return true
 	}
 	return false
@@ -656,6 +669,8 @@ func (p ProtocolConvert) Client() RequestFormat {
 		return FormatAnthropic
 	case ProtocolConvertRespToMess, ProtocolConvertRespToChat:
 		return FormatOpenAIResponses
+	case ProtocolConvertGeminiToChat:
+		return FormatGemini
 	}
 	return ""
 }
@@ -667,7 +682,7 @@ func (p ProtocolConvert) Target() RequestFormat {
 		return FormatOpenAIResponses
 	case ProtocolConvertRespToMess, ProtocolConvertChatToMess:
 		return FormatAnthropic
-	case ProtocolConvertMessToChat, ProtocolConvertRespToChat:
+	case ProtocolConvertMessToChat, ProtocolConvertRespToChat, ProtocolConvertGeminiToChat:
 		return FormatOpenAIChat
 	}
 	return ""

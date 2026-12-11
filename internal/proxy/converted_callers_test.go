@@ -27,12 +27,14 @@ func TestConvCallersComplete(t *testing.T) {
 	}
 }
 
-// TestConvertedCallerIsChatSource 上游=chat 的判定只对两个新方向成立：判错会
-// 让既有 4 方向走进 chat 分支（流式字节变化 / 用量改走 chat 解析）。
+// TestConvertedCallerIsChatSource 上游=chat 的判定只对三个方向成立（mess→chat /
+// resp→chat / gemini→chat）：判错会让既有 4 方向走进 chat 分支（流式字节变化 /
+// 用量改走 chat 解析）。
 func TestConvertedCallerIsChatSource(t *testing.T) {
 	for _, pc := range domain.AllProtocolConverts() {
 		got := isChatSource(pc)
-		want := pc == domain.ProtocolConvertMessToChat || pc == domain.ProtocolConvertRespToChat
+		want := pc == domain.ProtocolConvertMessToChat || pc == domain.ProtocolConvertRespToChat ||
+			pc == domain.ProtocolConvertGeminiToChat
 		require.Equal(t, want, got, "isChatSource(%q)", pc)
 	}
 	require.False(t, isChatSource(domain.ProtocolConvertOff))

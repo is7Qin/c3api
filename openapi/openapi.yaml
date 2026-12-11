@@ -4240,7 +4240,7 @@ components:
         deleted: { type: boolean }
     RequestFormat:
       type: string
-      enum: [openai-chat, openai-responses, openai-responses-ws, openai-images, openai-search, anthropic]
+      enum: [openai-chat, openai-responses, openai-responses-ws, openai-images, openai-search, anthropic, gemini]
     ErrorType:
       type: string
       enum: [none, "429", "4xx", "5xx", network, auth, no_account, abort, billing]
@@ -4852,8 +4852,8 @@ components:
       enum: [public, private]
     GroupProtocolConvert:
       type: string
-      enum: [chat_to_resp, mess_to_resp, resp_to_mess, chat_to_mess, mess_to_chat, resp_to_chat]
-      description: 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
+      enum: [chat_to_resp, mess_to_resp, resp_to_mess, chat_to_mess, mess_to_chat, resp_to_chat, gemini_to_chat]
+      description: 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat；gemini_to_chat = Gemini 原生协议（/v1beta/models/{model}:generateContent）→ chat。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
     GroupAssignmentsBody:
       type: object
       required: [user_ids]

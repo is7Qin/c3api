@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/api"
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 func TestSelectErrorMapping_AttemptsExhaustedDistinct(t *testing.T) {
@@ -33,7 +34,7 @@ func TestHandleSelectErrorAttemptsExhaustedRESTSearchWS(t *testing.T) {
 	for _, err := range []error{api.ErrAttemptsExhausted, api.ErrNoAvailable} {
 		rec := httptest.NewRecorder()
 		p := &Proxy{}
-		p.handleSelectError(rec, err)
+		p.handleSelectError(rec, err, domain.FormatOpenAIResponses)
 		require.Equal(t, http.StatusTooManyRequests, rec.Code)
 		require.Equal(t, "1", rec.Header().Get("Retry-After"))
 		require.Contains(t, rec.Body.String(), "no available account")
@@ -42,14 +43,14 @@ func TestHandleSelectErrorAttemptsExhaustedRESTSearchWS(t *testing.T) {
 	for _, err := range []error{api.ErrGroupNotFound} {
 		rec := httptest.NewRecorder()
 		p := &Proxy{}
-		p.handleSelectError(rec, err)
+		p.handleSelectError(rec, err, domain.FormatOpenAIResponses)
 		require.Equal(t, http.StatusNotFound, rec.Code)
 		require.Contains(t, rec.Body.String(), "group not found")
 	}
 	for _, err := range []error{api.ErrPlanNotReady} {
 		rec := httptest.NewRecorder()
 		p := &Proxy{}
-		p.handleSelectError(rec, err)
+		p.handleSelectError(rec, err, domain.FormatOpenAIResponses)
 		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 		require.Equal(t, "1", rec.Header().Get("Retry-After"))
 		require.Contains(t, rec.Body.String(), "routing plan not ready")

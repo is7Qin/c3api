@@ -37,6 +37,15 @@ func AIRouter(p *Proxy) http.Handler {
 		}
 		p.HandleResponsesWS(w, req)
 	})
+	// Gemini 原生协议客户端面（spec gemini-client-chat §4.2）：**只**注册两个带
+	// `:action` 后缀的具体路径。裸 `/v1beta/models/{model}` 实测会把 `:countTokens`
+	// 吞进 `{model}`（chi v5.3.1），故不注册——该形态落到 AIHandler 的 NotFound。
+	r.Post("/v1beta/models/{model}:generateContent", func(w http.ResponseWriter, req *http.Request) {
+		p.handleGemini(w, req, false)
+	})
+	r.Post("/v1beta/models/{model}:streamGenerateContent", func(w http.ResponseWriter, req *http.Request) {
+		p.handleGemini(w, req, true)
+	})
 	r.Post("/v1/messages", func(w http.ResponseWriter, req *http.Request) {
 		p.handleFormat(domain.FormatAnthropic, w, req)
 	})
