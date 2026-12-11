@@ -123,7 +123,9 @@
   - `gemini_source.go` 是**响应源适配器**：`parseGeminiSource`（一次 gjson 投影）+
     `decodeGeminiPart`（part 投影单点：text / `thought:true` / `functionCall` / 其余固定族键）+
     `geminiFinishToChat`（官方 **23 值**全表，`TestChatToGeminiFinishReasonTable` 钉住数量）+
-    `chatTokenUsage`（net 口径）。`geminiToChatResponse` 只做「源 → chat 契约」的字段摆放。
+    `chatTokenUsage`（**gross 入口**：只搬运上游四分量，`prompt` 含缓存、输出含 thoughts；
+    净额折算不在这里，见下面 usage 两条口径）。`geminiToChatResponse` 只做「源 → chat 契约」
+    的字段摆放。
   - **请求体照既有口径带 `model` + `stream`**（proxy 的 `reqModel`/`validateNonStreamBody` 在
     转换**之后**读它们），出网前由 `caller_converted.go` 的 gemini 传输分支剥离——不许在转换里
     "顺手"删掉（会让计费/日志拿不到模型）。这是与 §11-4 早期写法相反的事实裁决，以传输层为准。
@@ -136,15 +138,27 @@
     （同 `server_tool_use`）。
   - 响应侧丢弃键（`resp`）：`parts_inline_data` / `parts_file_data` / `parts_executable_code` /
     `parts_code_execution_result` / `thought_signature` / `prompt_feedback_block` / `done_marker`
-    / `finish_reason_tool_anomaly` / `finish_reason_degraded`。
+    / `finish_reason_tool_anomaly` / `finish_reason_degraded` + 两个帧级族键
+    `frame_after_terminal`（终态已交付后的帧）与 `frame_invalid_json`（非法 JSON 帧）——
+    **静默丢是错的**：线上「换算错误 vs 上游异常」只能靠计数区分（同包先例
+    `gemini_chat_stream.go`/`gemini_resp_stream.go`）。
   - **流式分派点是 `Map` 的前置分支**（`m.dir.Target() == domain.FormatGemini`）：gemini 帧是
     「每帧一个完整 GenerateContentResponse」，无 `event:`、无顶层 `type`、无 `[DONE]`，落到缺名
     推断必然失败并整帧透传。终态三帧序列（finish 帧 → usage-only 帧 `choices:[]` →
     `data: [DONE]`）由 `finishReason` 到达或 `Finish()` 的 EOF 收尾触发，`m.done` 保证**恰好一次**；
     多候选按 `choices[].index` 分片（`chatFrameAt` 只多一个 index 参数，既有 `chatFrame` 不动）。
-  - usage 两套口径照旧：客户端面 `usage.prompt_tokens` 是 **gross**（`geminiSource.chatTokenUsage`
-    的 `gross=prompt`），落账面走 `internal/proxy/usage_extract.go` 的 `geminiUsage`
+  - usage 两套口径照旧：客户端面 `usage.prompt_tokens` 是 **gross**（`chatTokenUsage` 原样搬运
+    `promptTokenCount`），落账面走 `internal/proxy/usage_extract.go` 的 `geminiUsage`
     （`deductCacheTokens` 折净额、输出含 `thoughtsTokenCount`、上游 `totalTokenCount` 不提取）。
+  - **`usageMetadata` 是累计值 ⇒ 逐字段存在才覆盖**（`geminiSource` 的
+    `hasPrompt/hasOutput/hasCached` + `StreamMapper.geminiChatUsageApply` 单点）。一个「对象存在」
+    开关是错的：末帧只回 `promptTokenCount` 会把已见输出清零（少收），缺
+    `cachedContentTokenCount` 会把净额还原成 gross（多收）。`promptFeedback.blockReason` 且无
+    candidates ⇒ 用量显式归零（上游没产出 token）。
+  - **schema 白名单两份、方向不同**：出向 `geminiSchemaAllowed`（20 键）= 入向 `schemaKeepKeys`
+    （16 键，T1 冻结）∪ `example/maxLength/minLength/pattern`；`TestGeminiSchemaWhitelistParity`
+    钉 20/16/差集/不相交。出向是**单次 `ForEach` + 下标复位**（不是按白名单逐键 `Get`：20 键就是
+    20 遍全对象扫描）。
 
 - **gemini 请求侧的「载体判定」只有两个实现点**（P6 A#2/B#2：此前 chat 与 resp 各一份逐字重复）：
   `gemini_in.go` 的 `geminiSchemaCarrier(gc, dir)`（`responseMimeType` 门 + 双载体优先级 +
@@ -178,7 +192,7 @@
 | `gemini_mess_req.go` | gemini 请求侧第三发射器 `geminiMessSink`（Anthropic Messages 目标；复用 `gemini_in.go` 的同一次遍历） |
 | `gemini_chat_resp.go` / `gemini_resp_resp.go` / `gemini_mess_resp.go` | gemini 方向非流式响应：上游 chat / **上游 Responses** / **上游 Messages** → GenerateContentResponse |
 | `gemini_chat_stream.go` / `gemini_resp_stream.go` / `gemini_mess_stream.go` | gemini 方向流式：chat chunk / **resp 事件** / **mess 事件** → 帧；共用 `StreamMapper` 的 `gemTools`（`key` 排序）+ `geminiChatFinish`（终态恰好一次） |
-| `gemini_req.go` / `gemini_source.go` | gemini 作为**上游**的共享基座：请求发射器（`geminiReqBuilder`，字典序发射、schema 逆变换、工具声明）+ 响应源适配器（part 投影单点、23 值 finishReason 表、usage net 口径） |
+| `gemini_req.go` / `gemini_source.go` | gemini 作为**上游**的共享基座：请求发射器（`geminiReqBuilder`，字典序发射、schema 逆变换、工具声明）+ 响应源适配器（part 投影单点、23 值 finishReason 表、usage **gross 入口**：净额折算在代理层） |
 | `chat_gemini_req.go` / `gemini_chat_client_resp.go` / `gemini_chat_client_stream.go` | `chat_to_gemini` 三面：chat 源适配器（唯一读侧）+ 非流式响应摆放 + 流式帧（终态三帧序列、多候选 index） |
 | `contentmodel.go` | 内容模型判据（`polDrop` / `polReject`） |
 | `dropsink.go` / `toolschema.go` | 丢弃与 schema 观测口径 |
