@@ -36,7 +36,12 @@ const (
 	// `frame_after_terminal`）。**静默丢是错的**——线上「换算错误 vs 上游异常」
 	// 只能靠计数区分。
 	geminiRespDropFrameAfterTerminal = "frame_after_terminal"
-	geminiRespDropFrameInvalidJSON   = "frame_invalid_json"
+	// resp / mess 客户端面（本切片新增两方向）的族键：多候选折叠（只取
+	// candidates[0]）与未登记 finishReason。`candidates_nonzero` **不复用**
+	// chat 面的 `choices_nonzero`：那一键的语义是 chat `choices` 折叠（§11-7/§11-12）。
+	geminiRespDropCandidatesNonzero = "candidates_nonzero"
+	geminiRespDropFinishUnmapped    = "finish_reason_unmapped"
+	geminiRespDropFrameInvalidJSON  = "frame_invalid_json"
 )
 
 // geminiPart 一个 part 的投影：文本 / 思考标记 / 函数调用（三者可同时为空 ⇒
@@ -62,6 +67,10 @@ type geminiSource struct {
 	candidates    []geminiCandidate
 	hasCandidates bool
 	modelVersion  string
+	// responseID 上游 `responseId`（resp 客户端面 `resp_<id>` 的来源；空 = 上游
+	// 没给，调用方按确定性常量兜底，**不**合成随机 id）。放在源投影里而不是
+	// 让各叶子再 decode 一遍整帧：投影已经读了一次根对象（spec §4.2.4）。
+	responseID string
 	// blockReason promptFeedback.blockReason（内容被策略拦下、无候选时出现）。
 	blockReason string
 	prompt      int64 // promptTokenCount（gross）
@@ -90,6 +99,7 @@ func parseGeminiSource(body []byte, dir domain.ProtocolConvert) geminiSource {
 		return s
 	}
 	s.modelVersion = root.Get("modelVersion").String()
+	s.responseID = root.Get("responseId").String()
 	s.blockReason = root.Get("promptFeedback.blockReason").String()
 	if u := root.Get("usageMetadata"); u.IsObject() {
 		s.usageKnown = true
@@ -271,6 +281,12 @@ func (m *StreamMapper) geminiChatUsageApply(src geminiSource) {
 	if src.hasOutput {
 		m.ot = src.out + src.thoughts
 	}
+	// thoughts 单列保存（resp 客户端的 output_tokens_details.reasoning_tokens）：
+	// `chatTokenUsage` 把 thoughts 并入 out 且 reasoning 恒 0 ⇒ 经它算
+	// reasoning_tokens 恒 0（spec §4.6.1，v4-I4）。零新增字段就无法回填。
+	if src.hasThoughts {
+		m.gemThoughts = src.thoughts
+	}
 	if src.hasCached {
 		m.cached = src.cached
 	}
@@ -286,9 +302,13 @@ type geminiSourceToolSlot struct {
 	n int64
 }
 
+// geminiCallID 槽位 n 的稳定 id（`call_<n>`）：**唯一**的 id 形状定义，非流式/流式、
+// resp/mess 两个客户端面都经它取 id（`next` 在流式里分配槽位，非流式按下标取）。
+func geminiCallID(n int64) string { return "call_" + strconv.FormatInt(n, 10) }
+
 // next 分配下一个槽位：返回 chat 的 tool_calls index 与稳定 id（`call_<n>`）。
 func (t *geminiSourceToolSlot) next() (int64, string) {
 	idx := t.n
 	t.n++
-	return idx, "call_" + strconv.FormatInt(idx, 10)
+	return idx, geminiCallID(idx)
 }

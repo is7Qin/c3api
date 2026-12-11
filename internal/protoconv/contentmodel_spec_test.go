@@ -419,7 +419,7 @@ var movedOutFuncs = []string{
 }
 
 // TestContentModelProdSurface contentmodel.go 的非方法函数集合**恰好等于**下面
-// 列出的 16 项：集合相等，不是"至少包含"。
+// 列出的 19 项：集合相等，不是"至少包含"。
 //
 // 为什么不是只有"生产直接调用的 lookup/mapsTo/emits"：生产除了这三个入口，
 // 还要它们脚下那张表。lookupTable 的包级初始化器 range rowsOf(d)，lookup 用
@@ -453,6 +453,10 @@ func TestContentModelProdSurface(t *testing.T) {
 		"rowsRespToChat", "rowsRespToMessResp", "rowsMessToChatResp",
 		"rowsMessToChatReq", "rowsRespToChatReq", "rowsChatToMessResp",
 		"rowsChatToRespResp",
+		// gemini 上游 → resp / mess 客户端两张**单向**表 + 它们的查表 helper
+		// （spec resp-mess-to-gemini §4.6；两张表的函数是 §2.5 点名的交付物，
+		// 数据只有一份，见 contentmodel.go 的 geminiClientFinishRows）。
+		"geminiFinishToResp", "geminiStopToMess", "geminiClientFinishRowOf",
 	}
 	sort.Strings(want)
 	require.Equal(t, want, got,

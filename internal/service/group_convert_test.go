@@ -87,12 +87,12 @@ func TestNormalizeProtocolConverts(t *testing.T) {
 // TestNormalizeProtocolConvertsCapabilityGate 能力表闸门：尚未 GA（三项未全真）
 // 的方向不允许被配置——否则会得到"能配置、首请求 500 或流式空流"的半成品窗口。
 //
-// 十个方向现在全部 GA，故拒绝分支靠**注入**一个非 GA 方向来验（能力查询走
+// 十二个方向现在全部 GA，故拒绝分支靠**注入**一个非 GA 方向来验（能力查询走
 // convertCapability 间接层，与 proxy 的 convertRequest 同款），而不是让这段
 // 判据在生产里变成死代码。
 func TestNormalizeProtocolConvertsCapabilityGate(t *testing.T) {
 	all := domain.AllProtocolConverts()
-	require.Len(t, all, 10, "方向全集变了：GA 账本必须同步")
+	require.Len(t, all, 12, "方向全集变了：GA 账本必须同步（resp_to_gemini / mess_to_gemini 已三项全开）")
 	for _, pc := range all {
 		_, err := normalizeProtocolConverts([]domain.ProtocolConvert{pc})
 		require.NoError(t, err, "已 GA 方向 %q 必须被接受", pc)

@@ -27,12 +27,20 @@
   `gw.closeArrayIfNeeded(out)` 只补 `]`、不补终止帧内容（终态已由 `[DONE]` 交付）。
   错误 `code` 由 `geminiErrorStatus` 归一
   （上游给过 4xx/5xx 原样用；`statusOf=0` 的传输层中断 → 超时 504 / 其余 502，
-  **禁止 code:0**）。三个 gemini 目标方向（`gemini_to_chat` / `gemini_to_resp` /
+  **禁止 code:0**）。三个 gemini **客户端**方向（`gemini_to_chat` / `gemini_to_resp` /
   `gemini_to_mess`）共用这一个写出器与三条闭合路径，**新增方向只加 `convertedCaller`
   注册**（外加在 `isChatSource` 里判一次：gemini 源的三个方向都必须是 **false**——
   那是"上游帧无事件名"的 chat 源判据，误判成 true 会让 gemini 帧被当 chat chunk 解析；
   `converted_callers_test.go` 的集合断言钉住），不写第二套帧编码（`internal/proxy/gemini_mess_test.go`
   是"零 proxy 改动"的证据：两种编码 + 三条收尾路径 + net/gross 双口径）。
+  gemini 作为**上游**的三个方向（`chat_to_gemini` / `resp_to_gemini` / `mess_to_gemini`，
+  后两条见 `resp_gemini_test.go` / `mess_gemini_test.go`）同样**零新增传输代码**：注册只加
+  `convCallers` 两行，wire 面（`x-goog-api-key` / 仅流式 `alt=sse` / 出网前剥离 `model`+`stream`
+  / `stripGeminiEnvelope`）由既有 `convertedCaller` 的 gemini 分支统一处理。**流末终止帧判据
+  已抽成 `needsTerminal(client, target, dir)`**（`caller_converted.go`）：它是行为面，
+  `mess_gemini_test.go` 的 `TestNeedsTerminalTable` 用 **12 方向 × {装/不装}** 真值表钉住——
+  新增方向先改这张表；**禁止**放宽成"凡是 Anthropic 客户端都装"（会给 `mess_to_resp` 双发终态），
+  `chat_to_gemini` 的「不装」是 §11-14 的**已知遗留**（修它要单独切片 + A/B）。
   HTTP 面错误信封唯一在 `errors_envelope.go`（6 个格式感知 helper：
   非 gemini 原样走今天的写出函数、gemini 走 `{"error":{code,message,status}}`）；
   **禁止**新增 `geminiCaller`/`geminiSink`/第二份字段映射或用例计算。
@@ -271,6 +279,7 @@
 go test ./internal/proxy/ -count=1
 # gemini 客户端面（A4a/A5/A6/A10–A12/A15/A16/A18）
 go test ./internal/proxy/ -run 'TestGemini|TestEnvelope|TestSelectErrorGemini|TestConvertedStreamBody|TestModelVersionPathTable' -count=1
+go test ./internal/proxy/ -run 'TestRespToGemini|TestMessToGemini|TestNeedsTerminalTable' -count=1   # gemini 作上游两方向 + 终止帧真值表
 go test ./internal/server/ -run TestGeminiV1Beta -count=1
 go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedContinuationNotEnqueued|TestContinuation' -count=1
 go test ./internal/proxy/ -run 'TestCodexInvalidBodyIsClientError|TestConversationWorker|TestCodexConversation|TestCodexClientIdentityNeverEgress|TestConversationIdentifierPrecedence|TestAffinityPrefersSessionHeaders|TestFormatEntryConversationNoNewAllocs|TestCodexWSPrewarmFailureIsPreCommit' -count=1

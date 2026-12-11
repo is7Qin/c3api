@@ -27,7 +27,7 @@
 | 值类型层（`Selection` / `AttemptPlan` 契约） | `api/AGENTS.md` |
 | 认证 / 鉴权 / ctx 里的用户 id | `auth/AGENTS.md` |
 | 计费（成本纯函数 / 余额快照 / 游标） | `billing/AGENTS.md` |
-| 协议转换（十方向 / 能力表 / 丢弃计数） | `protoconv/AGENTS.md` |
+| 协议转换（十二方向 / 能力表 / 丢弃计数） | `protoconv/AGENTS.md` |
 | 质量折叠 | `quality/AGENTS.md` |
 | 供应商收益 / 解冻 | `supplier/AGENTS.md` |
 | `usage_logs` 写入 / 分区 / 离线聚合 | `usage/AGENTS.md` |

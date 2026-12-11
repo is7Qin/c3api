@@ -36,7 +36,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 |---|---|
 | gemini 作为**上游**（chat/resp/mess → gemini） | `internal/domain/upstream_paths.go`（`ExpandUpstreamPath` 单一展开器）→ `internal/protoconv/gemini_req.go`（请求构造器）+ `gemini_source.go`（响应源适配器）→ `internal/proxy/caller_converted.go`（两条 gemini 传输分支：`x-goog-api-key` / `alt=sse` / 出网前剥离 model+stream） |
 | 改 AI 格式路径 | `internal/proxy/forward_*.go`(HTTP 面) → `caller_*.go`(上游策略) → `pipeline.go`(守卫骨架) |
-| 协议转换 | `internal/protoconv`（十方向：chat↔resp/mess 四方向 + mess→chat / resp→chat + gemini→chat / gemini→resp / gemini→mess + **chat→gemini**（gemini 首次作为上游）；请求侧全字节级，响应侧除 chat→resp 外是 map-based；gemini 请求侧是**一次映射遍历 + 每目标一个发射器**，chat→gemini 侧是**一个共享构造器 + 每源一个适配器**） |
+| 协议转换 | `internal/protoconv`（十二方向：chat↔resp/mess 四方向 + mess→chat / resp→chat + gemini→chat / gemini→resp / gemini→mess + gemini 作为**上游**的三个源 **chat→gemini / resp→gemini / mess→gemini**；请求侧全字节级，响应侧除 chat→resp 外是 map-based；gemini 请求侧是**一次映射遍历 + 每目标一个发射器**，gemini 作上游侧是**一个共享构造器（`gemini_req.go`）+ 每源一个适配器**（响应侧同理：`gemini_source.go` 共享源解码 + 每客户端一个摆放/流式叶子）） |
 | 上游客户端/鉴权注入 | `pkg/aiclient`（Factory 双缓存；`rawPostCT` 收 `in http.Header` 走 `RelayHeaders`，唯一剔除清单在 `relay.go` 的 `relayDeny`） |
 | 出站请求修饰（custom `request_patch`） | `internal/domain/request_patch.go`(唯一解析/Canonical) + `request_patch_headers.go`(头/body 选择判据，三面唯一实现) + `request_patch_apply.go`(body 执行器) → `internal/proxy/request_patch.go`(Selection 投影/WS hook/WARN 单一实现+probe 注入构造) → `pkg/aiclient`(decorate 缝) → `internal/probe`(6 个工厂调用，经 domain 核心与注入的 `PatchWarn`) |
 | 新增管理端点 | `openapi/openapi.yaml` → 重生成 → `internal/handler/*.go` 实现 → `web` 跑 `pnpm gen:api` |
@@ -58,7 +58,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | `decorate` 参数 | param | pkg/aiclient/aiclient.go / responses_ws.go | 6 个 HTTP 出站方法 + `ResponsesWSDial` 的装饰缝：在网关默认头之后、强制 `Del Accept-Encoding` 之前执行（nil = 快路径） |
 | `digestTemplateUpstream` | func | internal/scheduler/static_key.go | `TemplateUpstream`（Paths + Patch）合并进既有 32B 摘要槽（tplDigests 仍 5 项，planKey 392B 不变） |
 | `relayWS` / `wsRelayTransport` | method/iface | internal/proxy/ws_relay.go:54/:35 | WS 双向中继合一；5 方法隔离 responses vs codex |
-| `ConvertRequest`/`StreamMapper` | func/struct | internal/protoconv/protoconv.go | 请求转换十方向分发；流式逐帧零分配映射（chat 源两方向 + gemini 的帧由 `chat_stream.go`/`gemini_chat_stream.go`/`gemini_resp_stream.go`/`gemini_mess_stream.go` 自解析） |
+| `ConvertRequest`/`StreamMapper` | func/struct | internal/protoconv/protoconv.go | 请求转换十二方向分发；流式逐帧零分配映射（chat 源两方向 + gemini 的帧由 `chat_stream.go`/`gemini_chat_stream.go`/`gemini_resp_stream.go`/`gemini_mess_stream.go`/`gemini_resp_client_stream.go`（resp 客户端）/`gemini_mess_client_stream.go`（mess 客户端）自解析；`Map` 的 resp/mess 具名分派**必须在** `Target()==Gemini` 早返回之前） |
 | `Factory` / `rawPostCT` | struct/method | pkg/aiclient/aiclient.go | 模板级客户端缓存+URL 缓存；HTTP 面走 `RelayHeaders`（default-allow + `relayDeny`） |
 | `Relay`/`InferEventName` | func | pkg/sserelay/relay.go | 池化 SSE 中继；inLine 续片状态机 |
 | `Codex` | struct | internal/sdkbridge/codex.go:27 | codex SDK 适配：账号级缓存+fatal 回调+轮换；出站走 `egress.Client.Codex`（关自动 gzip）。有对话标识 → SDK 会话簿（`proxy.Deps.Conversations`，`codexRequestPrep`/`dialCodexWS`）合成身份，否则槽位身份（`Selection.IdentityFor`）；SDK 本地拒绝 `ErrInvalidRequestBody` → 客户端 400（`codex_local_reject.go`） |
@@ -66,7 +66,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 
 ## CONVENTIONS
 
-- **字节级(gjson)边界按请求/响应分开看**：**请求侧十方向全部字节级**（`internal/protoconv/req_fast.go` 的 `chatToMessRequest`/`messToRespRequest`/`respToMessRequest`，`chat_resp.go` 的 `chatToRespRequest`，`mess_chat_req.go` 的 `messToChatRequest`，`resp_chat_req.go` 的 `respToChatRequest`，`gemini_in.go` 的**一次映射遍历** + `gemini_chat_req.go` 的 `geminiChatSink` / `gemini_resp_req.go` 的 `geminiRespSink` / `gemini_mess_req.go` 的 `geminiMessSink`，以及反向共用的 `gemini_req.go` 构造器 + `chat_gemini_req.go` 的 chat 源适配器）；**响应侧只有 chat→resp 字节级**（`respToChatResponse`），`respToMessResponse`/`messToRespResponse`/`messToChatResponse`/`chatToMessResponse`/`chatToRespResponse` 仍是 `decodeObj` 的 map-based——响应侧不对称是有意的，别"统一"
+- **字节级(gjson)边界按请求/响应分开看**：**请求侧十二方向全部字节级**（`internal/protoconv/req_fast.go` 的 `chatToMessRequest`/`messToRespRequest`/`respToMessRequest`，`chat_resp.go` 的 `chatToRespRequest`，`mess_chat_req.go` 的 `messToChatRequest`，`resp_chat_req.go` 的 `respToChatRequest`，`gemini_in.go` 的**一次映射遍历** + `gemini_chat_req.go` 的 `geminiChatSink` / `gemini_resp_req.go` 的 `geminiRespSink` / `gemini_mess_req.go` 的 `geminiMessSink`，以及反向共用的 `gemini_req.go` 构造器 + `chat_gemini_req.go` / `resp_gemini_req.go` / `mess_gemini_req.go` 三个源适配器）；**响应侧只有 chat→resp 字节级**（`respToChatResponse`），`respToMessResponse`/`messToRespResponse`/`messToChatResponse`/`chatToMessResponse`/`chatToRespResponse` 仍是 `decodeObj` 的 map-based——响应侧不对称是有意的，别"统一"
 - **chat 源两方向（mess→chat / resp→chat）的丢弃必须计数**：内容模型判 `polDrop` 的块（document 非纯文本源、search_result、redacted_thinking、file 图片、input_file、加密思考）在转换里走 `noteReqDrop(dir, field)` / `noteRespDrop(dir, field)`（**按面选入口**：请求转换文件用前者、响应转换文件用后者），键是 `"<方向>|<面>|<字段>"`（面 ∈ `req`/`resp`）；有状态字段（`previous_response_id` 等）判 `polReject`，**整请求 400**，不许静默丢
 - **方向命名双轨**：`ProtocolConvertXToY`=客户端说 X 上游说 Y；转换函数按数据流命名(`respToChatResponse`)
 - **base_url 可带协议前缀**（如 `/zen`），但拒绝以 `/v1` 结尾（防 `/v1/v1/...` 404）；openai 族自动补 `/v1`

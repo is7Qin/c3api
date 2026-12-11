@@ -6,7 +6,6 @@ package protoconv
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/tidwall/gjson"
@@ -407,38 +406,12 @@ func (s *geminiChatSource) mapContentPart(p gjson.Result, assistant bool) {
 	}
 }
 
-// geminiInlineMimes gemini 原生支持的 4 种图片 mime（其余 mime 的 data URL 不发）。
-var geminiInlineMimes = []string{"image/png", "image/jpeg", "image/webp", "image/heic"}
-
 // mapImage image_url.url → inlineData。
 //
-//	data:<mime>;base64,<data>  → 4 种 image/* 接受；其它 mime → 计 image_data_mime
-//	http(s)://…                → 计 image_url_remote（需 Files API，跨上游不可移植）
-//
-// 单点：`data:` 前缀的解析与 base64 形态门都在这里，不复制到 resp/mess 源。
+// 解析/白名单/计数全部在 `geminiInlineImage`（gemini_req.go，三源唯一实现，
+// spec §4.2.1）：本函数只做「chat 源的调用点」这一件事。
 func (s *geminiChatSource) mapImage(url string) {
-	if url == "" {
-		noteReqDrop(s.dir, geminiReqDropImageURLRemote)
-		return
-	}
-	if !hasPrefixFold(url, "data:") {
-		noteReqDrop(s.dir, geminiReqDropImageURLRemote)
-		return
-	}
-	// data:<mime>;base64,<payload>
-	rest := url[len("data:"):]
-	sep := indexByte(rest, ';')
-	if sep < 0 || !hasPrefixFold(rest[sep:], ";base64,") {
-		noteReqDrop(s.dir, geminiReqDropImageDataMime)
-		return
-	}
-	mime := rest[:sep]
-	payload := rest[sep+len(";base64,"):]
-	if !slices.Contains(geminiInlineMimes, mime) || !isBase64ish(payload) {
-		noteReqDrop(s.dir, geminiReqDropImageDataMime)
-		return
-	}
-	s.b.partInline(mime, payload)
+	geminiInlineImage(s.b, s.dir, url)
 }
 
 // mapToolCalls assistant 的 tool_calls[] → functionCall parts，并登记

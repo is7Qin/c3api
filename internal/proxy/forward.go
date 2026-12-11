@@ -220,6 +220,12 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		// pathKeyAnthropic / scanAnthropicUsageFrame）覆盖它；isChatSource 必须
 		// 仍为 false。
 		domain.ProtocolConvertGeminiToMess: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToMess},
+		// resp / mess 客户端 → 上游 gemini 原生（spec resp-mess-to-gemini T3-1/T3-2）：
+		// 目标 FormatGemini ⇒ 走 caller_converted 的 gemini 传输分支
+		// （x-goog-api-key / alt=sse / 出网前剥离 model+stream / stripGeminiEnvelope），
+		// 与 chat_to_gemini 同一套编排；isChatSource 必须仍为 false。
+		domain.ProtocolConvertRespToGemini: &convertedCaller{p: p, dir: domain.ProtocolConvertRespToGemini},
+		domain.ProtocolConvertMessToGemini: &convertedCaller{p: p, dir: domain.ProtocolConvertMessToGemini},
 	}
 	p.codexImagesGenerations = &codexImagesCaller{p: p}
 	p.codexImagesEdits = &codexImagesCaller{p: p}

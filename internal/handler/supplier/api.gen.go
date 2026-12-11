@@ -84,8 +84,10 @@ const (
 	GeminiToMess GroupProtocolConvert = "gemini_to_mess"
 	GeminiToResp GroupProtocolConvert = "gemini_to_resp"
 	MessToChat   GroupProtocolConvert = "mess_to_chat"
+	MessToGemini GroupProtocolConvert = "mess_to_gemini"
 	MessToResp   GroupProtocolConvert = "mess_to_resp"
 	RespToChat   GroupProtocolConvert = "resp_to_chat"
+	RespToGemini GroupProtocolConvert = "resp_to_gemini"
 	RespToMess   GroupProtocolConvert = "resp_to_mess"
 )
 
@@ -814,7 +816,7 @@ type GroupListResponse struct {
 	Total int64   `json:"total"`
 }
 
-// GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat；gemini_to_chat = Gemini 原生协议（/v1beta/models/{model}:generateContent）→ chat；gemini_to_resp = Gemini 原生协议 → OpenAI Responses；gemini_to_mess = Gemini 原生协议 → anthropic messages；chat_to_gemini = chat → Gemini 原生协议（v1beta GenerateContent，gemini 作为**上游**）。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
+// GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat；gemini_to_chat = Gemini 原生协议（/v1beta/models/{model}:generateContent）→ chat；gemini_to_resp = Gemini 原生协议 → OpenAI Responses；gemini_to_mess = Gemini 原生协议 → anthropic messages；chat_to_gemini = chat → Gemini 原生协议（v1beta GenerateContent，gemini 作为**上游**）；resp_to_gemini = OpenAI Responses → Gemini 原生协议；mess_to_gemini = anthropic messages → Gemini 原生协议。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
 type GroupProtocolConvert string
 
 // GroupVisibility defines model for GroupVisibility.
