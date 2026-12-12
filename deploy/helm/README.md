@@ -163,6 +163,10 @@ Rolling **back** (`-migrate down -allow-destructive`) divides by 10000 again
 and truncates the sub-`1e-5` USD remainders that the new unit could express;
 only do it to go back to an old image, also with the cluster stopped.
 
+<a id="rollback"></a>
+
+#### Rollback prohibition (data migrations)
+
 > **Never roll the image back before `-migrate down`.** That includes
 > `kubectl rollout undo`, `helm rollback` (with or without `--no-hooks`), and
 > "just pin the old tag for a minute". A pre-`0016` binary (its head is 15, it
@@ -175,20 +179,32 @@ only do it to go back to an old image, also with the cluster stopped.
 > old binary reads every amount column perfectly happily, in the *old* unit.
 > That is every balance, order and cost off by 10000×, silently.
 >
-> - **Only signal that it happened**: the startup WARN
->   `schema gate: ...` with the watermark fields
->   `db_head=16`, `binary_head=15`, `binary_required=15` (`cmd/server/wiring_infra.go`;
->   binaries built from this branch additionally say *"this is NOT the
->   expand-only case"* in the `detail` field instead of *"serving on the
->   expand-only guarantee"*). `/readyz` will **not** tell you.
+> - **Only signal that it happened** — this exact startup line, from a
+>   pre-`0016` binary (`cmd/server/wiring_infra.go` on that tag):
+>
+>   ```json
+>   {"level":"warn","ts":"…","caller":"cmd/server/wiring_infra.go:193","msg":"schema gate: serving on the expand-only guarantee","detail":"database schema head 16 is ahead of this binary's head 15 (contract watermarks equal: 13); serving on the expand-only guarantee"}
+>   ```
+>
+>   `logx` renders JSON, so that tag emits exactly `msg` + one `detail` string —
+>   grep `serving on the expand-only guarantee` (or `is ahead of this binary's
+>   head` inside `detail`). **From this branch on** the same log line
+>   also carries structured `db_head` / `binary_head` / `binary_required`
+>   fields (e.g. a future `0017` rollback would print `db_head=17`,
+>   `binary_head=16`, `binary_required=16`) — useful, but it cannot help the
+>   binary that is already reading old-unit data, because that binary predates
+>   the knowledge of `0016`. `/readyz` will **not** tell you either way.
 > - **Fix, in this order**: scale to 0 → `-migrate down -allow-destructive`
 >   (divide by 10000) → bring the old image back. Or skip the rollback entirely
 >   and redeploy the newer image (fastest, and it is the only option if the
 >   truncated remainders are not acceptable).
-> - The newer-binary WARN text is only a *future* signal: the binary that is
->   already mis-reading the data predates this branch and cannot know about
->   `0016`. There is no code-level fix for the old side — the ordering above is
->   the fix.
+> - **Why there is no code-level signal**: the gate can only judge what a
+>   binary knows. `migrate.Decide` has no way to distinguish "expand-only ahead"
+>   from "data migration ahead" for versions it does not contain (that is what
+>   `db_head > binary_head` *means*), and the binary that is already mis-reading
+>   the data cannot be patched from the future. So the ordering above — a
+>   documentation/spec invariant enforced by review — is the control, not a
+>   runtime check.
 
 **What the preflight actually proves, and what it does not.** Its only source
 of truth is the Redis discovery heartbeat (`discovery.go`: `keyTTL` = 20 s,

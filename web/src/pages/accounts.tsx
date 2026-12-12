@@ -109,9 +109,10 @@ function saveHiddenCols(cols: Set<string>) {
 // —— 用量/额度概要列（0e77d2a accounts/usage 批量聚合）——
 // A = 乘倍率前原始成本（raw_cost_usd）、U = 计费成本（cost_usd）——gateway 全账号有；
 // codex 账号（upstream 非 null）追加消耗百分比条 + reset 剩余时间；upstream_error 显示失败态。
-// 金额用 `formatUSD`（`components/fmt.ts` 唯一实现）：≥$0.01 两位小数、更小六位去尾零
-// （0.0042 → $0.0042、$6e-7 → $0.0000006）；0/null 显示 —（未计费 ≠ $0）。
-// 这里曾手写 `toFixed(4)` 本地实现，新单位（1e-9 USD）下会把小额抹成 $0.0000。
+// 金额用 `formatUSD`（`components/fmt.ts` 唯一实现）：**9 位小数去尾零**
+// （0.0042 → $0.0042、$6e-7 → $0.0000006、3.25 → $3.25）；0/null 显示 —
+// （未计费 ≠ $0）。这里曾手写 `toFixed(2)/toFixed(4)` 本地实现——新单位
+// （1e-9 USD）下它会把小额抹成 $0.0000，且第二条小数规则不该存在。
 const pctColor = (p: number): string => (p < 60 ? 'bg-emerald-500' : p < 85 ? 'bg-amber-500' : 'bg-red-500')
 // reset 剩余时长紧凑格式：≥1d → "Xd Xh"，≥1h → "Xh Xm"，否则 "Xm"。
 const fmtReset = (ms: number): string => {
