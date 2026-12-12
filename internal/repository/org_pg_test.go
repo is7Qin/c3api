@@ -201,8 +201,8 @@ func TestPGOrgGrantedGroupsSemanticsA(t *testing.T) {
 	grants, err := f.repos.ListOrgGrantsForUser(ctx, member.ID)
 	require.NoError(t, err)
 	require.Equal(t, []*domain.OrgGrantedGroup{
-		{GroupID: visibleOnly.ID},
-		{GroupID: privateG.ID, PriceMultiplier: &free},
+		{GroupID: privateG.ID, PriceMultiplier: &free}, // 组 id 升序：privateG 先创建
+		{GroupID: visibleOnly.ID},                      // NULL 倍率保留为可见行
 	}, grants, "成员经组织获得两条授予（升序；NULL 倍率保留为可见行）")
 
 	// base 可见性（public/直接授予）不含组织授予——union 在 service 层（同一条
