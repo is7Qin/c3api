@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,6 +125,11 @@ func TestFailoverPipeline_handledTruePerformsNoSharedCleanup(t *testing.T) {
 // 用例构造零业务帧 + failed + status 0 + sent_ambiguous（BusinessFrameSent=false
 // ⇒ Validate 拒收），断言：记录一次 Warn（account_id/result/commit/错误文本）、
 // 不 panic、不阻断（非法丢弃不毒化观测器，随后的合法 outcome 仍正常完成）。
+//
+// 两个拒收出口都必须留下**同一份**痕迹（计数 + 同一句 Warn）：①本函数的
+// Complete 拒收；②codex 出口 emitCodexOutcome 自己的 Validate 早退——那条路径
+// 不经 AttemptObserver，过去既不计数也不 Warn，于是诊断面的 observationRejected
+// 在 codex 出口结构性恒 0（有断言、无实现）。
 func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	logOut := filepath.Join(t.TempDir(), "warn.log")
 	logger, err := logx.New("warn", logOut)
@@ -157,14 +163,22 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	require.Equal(t, "dispatch-observer", stats.Name(), "运维面的 worker 名（kebab-case，先例 auth-sync/quality-sync）")
 	require.Equal(t, int64(1), rejectedOf(stats), "被拒的尝试必须计数（/api/admin/ops/workers 可读）")
 
+	// ② codex 出口的 Validate 早退：不经 AttemptObserver，痕迹必须与上面同源。
+	emitCodexOutcome(ctx, p, &api.Selection{}, illegal, nil)
+	require.Equal(t, int64(2), rejectedOf(stats),
+		"codex 出口的 Validate 早退也必须计数（否则该出口的诊断面恒 0，承诺兑现不了）")
+	require.Empty(t, flow, "早退仍 return：不落 flow、不惊动观测器")
+
 	p.observeDispatchOutcome(ctx, wsOutcomeForSuccess(base, nil, usageTuple{}), nil)
 	require.Len(t, flow, 1, "非法丢弃不得毒化观测器：随后的合法 outcome 仍正常完成")
-	require.Equal(t, int64(1), rejectedOf(stats), "合法 outcome 不得增加被拒计数")
+	require.Equal(t, int64(2), rejectedOf(stats), "合法 outcome 不得增加被拒计数")
 
 	data, err := os.ReadFile(logOut)
 	require.NoError(t, err)
 	logged := string(data)
 	require.Contains(t, logged, "dispatch observation rejected outcome", "非法 outcome 必须留痕（不静默）")
+	require.Equal(t, 2, strings.Count(logged, "dispatch observation rejected outcome"),
+		"两处拒收共用同一份实现 ⇒ 两条 Warn 文案相同（不各写一句）")
 	require.Contains(t, logged, `"account_id":42`, "告警必须可定位到账号")
 	require.Contains(t, logged, `"result":"failed"`)
 	require.Contains(t, logged, `"commit":"sent_ambiguous"`)

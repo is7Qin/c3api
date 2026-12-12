@@ -92,8 +92,10 @@ func TestStreamBudgetCallSitesFunnelThroughSeam(t *testing.T) {
 }
 
 // TestStreamBudgetCallSitesGateRejectsBypass 门禁红/绿自证（机械可复验，不靠人手
-// 改生产代码）：合成源码覆盖四条判据——裸写回一处、默认实现跑出 forward.go、
-// seam 调用点少一处/多一处、seam 调用点落到未登记文件。
+// 改生产代码）：合成源码覆盖 5 个红例（另一出口裸写回、默认实现搬出
+// streamBudgetCtx、seam 调用点少一处、seam 落到未登记文件、零 seam 调用点）+
+// 2 个绿例（合法形态；**近似字段名** p.cfg.UpstreamTimeout 不得误伤）。两个方向
+// 都要钉住：只证「该红的红」不证「该绿的绿」，门禁就会靠放宽 golden 通过。
 func TestStreamBudgetCallSitesGateRejectsBypass(t *testing.T) {
 	base := strings.Join([]string{
 		"package proxy",
@@ -128,6 +130,21 @@ func TestStreamBudgetCallSitesGateRejectsBypass(t *testing.T) {
 	// 绿：1 处默认实现（在方法体内）+ 2 处 seam 调用。
 	bare, seam := parse(t, base)
 	require.Empty(t, checkStreamBudgetCalls(bare, seam, wantBare, allow), "合法形态（默认实现 + seam 调用）不得报违规")
+
+	// 绿②：**近似字段名不得误伤**。`context.WithTimeoutCause(ctx, p.cfg.UpstreamTimeout, …)`
+	// 是**非流式**上游超时（`UpstreamTimeout`），不是流预算（`UpstreamStreamTimeout`）：
+	// 判据只认后者这个字面选择器，前者在任何出口都合法。这条同时证明门禁没有把
+	// "所有 WithTimeoutCause" 一刀切——那种判据在真实仓库上必然红，只能靠放宽
+	// golden 消肿（正是自证矩阵要防的空转）。
+	nearName := strings.Replace(base, "func (p *Proxy) b(ctx context.Context) {\n",
+		"func (p *Proxy) b(ctx context.Context) {\n"+
+			"\tctx2, cancel2 := context.WithTimeoutCause(ctx, p.cfg.UpstreamTimeout, errGatewayUpstreamTimeout)\n"+
+			"\t_ = cancel2\n\t_ = ctx2\n", 1)
+	require.NotEqual(t, base, nearName, "绿例锚点必须命中（否则本绿例在空转）")
+	bare, seam = parse(t, nearName)
+	require.Empty(t, checkStreamBudgetCalls(bare, seam, wantBare, allow),
+		"近似字段名 p.cfg.UpstreamTimeout（非流式上游超时）不得被判成流预算构造")
+	require.Len(t, bare, 1, "近似字段名构造不得进入裸预算判据（只应剩 streamBudgetCtx 那 1 处）")
 
 	// 红①：另一个出口裸写回预算 ctx（seam 静默失效的等价形态）。
 	mutated := strings.Replace(base,

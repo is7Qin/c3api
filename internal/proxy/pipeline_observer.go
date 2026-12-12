@@ -91,15 +91,10 @@ func (p *Proxy) observeDispatchOutcome(ctx context.Context, outcome AttemptOutco
 		// 控制流不变：观测被拒仍不向上传播（观测面不是请求成败的责任人）。但
 		// **不得静默**——非法 outcome（Validate 拒收，如零业务帧的
 		// sent_ambiguous+BusinessFrameSent=false）或非派发结果会让这次尝试在
-		// quality/flow 里无声消失，事后只能靠"数字对不上"猜。计数与 Warn 同处：
-		// 计数注入前就装好（logger 可能为 nil），两者都不改变控制流。
+		// quality/flow 里无声消失，事后只能靠"数字对不上"猜。痕迹的唯一实现是
+		// noteObservationRejected（codex 出口的 Validate 早退共用同一份）。
 		if err != nil {
-			p.observationRejected.Add(1)
-			p.log.Warn("dispatch observation rejected outcome",
-				logx.Int64("account_id", outcome.AccountID),
-				logx.String("result", outcome.Result.String()),
-				logx.String("commit", outcome.Commit.String()),
-				logx.Error(err))
+			p.noteObservationRejected(outcome, err)
 		}
 	}
 	if health != nil && outcome.IsCountedForQuality() && p.sched != nil {
@@ -112,6 +107,29 @@ func (p *Proxy) observeDispatchOutcome(ctx context.Context, outcome AttemptOutco
 		}
 		p.sched.MarkResult(outcome.AccountID, health.Kind, health.ResetAt, status, health.ErrorMessage, outcome.MappedModel)
 	}
+}
+
+// noteObservationRejected 是「观测面拒收」的**唯一**实现（计数 + Warn）：一次
+// 终态 attempt 在 quality/flow 记账里无声消失之前，必须留下两处可查痕迹——
+// /api/admin/ops/workers 的 rejected 计数与一条 Warn（同一句文案、同一字段集）。
+//
+// 为什么要抽成唯一实现：拒收出口不止一个。除了本文件的 Complete/Cancel 拒收，
+// codex 出口（emitCodexOutcome，codex_responses_http.go）在交给观测面**之前**
+// 自己先 Validate 一次、失败即 return——那条路径过去既不计数也不 Warn，于是
+// 「计数 = 观测面拒收总数」这个不变量被拆散，诊断串里的 observationRejected 在
+// 该出口结构性恒 0（实现不了的承诺）。两处必须共用本函数：痕迹的口径只有一份，
+// 新增出口也必须走这里，而不是各自抄一遍计数与文案。
+//
+// 控制流不变：调用方各自 return/继续，本函数只记事实（不返回错误、不 panic、
+// 不碰 outcome 的任何字段）。logger 未装配时仍然计数（logx 的 nil 接收者安全，
+// 计数在 Warn 之前——两者的可用性不互相绑定）。
+func (p *Proxy) noteObservationRejected(outcome AttemptOutcome, err error) {
+	p.observationRejected.Add(1)
+	p.log.Warn("dispatch observation rejected outcome",
+		logx.Int64("account_id", outcome.AccountID),
+		logx.String("result", outcome.Result.String()),
+		logx.String("commit", outcome.Commit.String()),
+		logx.Error(err))
 }
 
 // dispatchObserverStats /ops/workers 观测快照（handler.StatsProvider 形态）。

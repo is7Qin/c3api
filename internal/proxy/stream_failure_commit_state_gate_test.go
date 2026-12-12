@@ -410,7 +410,10 @@ func TestStreamFailureH7ReverseCodexZeroFrameFailureOutcomeValidates(t *testing.
 
 			// 反向变异（可执行版）：同一 outcome 若按真实交付事实（零帧）写
 			// BusinessFrameSent=false，必须过不了 Validate —— 证明「退回 framesSent」
-			// 不会静默通过，只会被观测面丢弃（现已留 Warn 痕迹）。
+			// 不会静默通过。落到生产出口时它的痕迹有两处可查证据：① **落库行**
+			// （err_logs 的 commit_state=upstream_responded，交付事实不经过 outcome）；
+			// ② **observationRejected 计数**（+ 同一条 Warn，与 Complete 拒收共用
+			// noteObservationRejected）——红时的 diagnostics() 直接把这两个数打出来。
 			mutated := o
 			mutated.BusinessFrameSent = false
 			require.Error(t, mutated.Validate(), "零帧 sent_ambiguous+false 必须被 Validate 拒绝（占位不可退回真实计数）")
@@ -436,6 +439,10 @@ type h7CodexZeroFrame struct {
 	store  *captureLogStore
 	fc     *flowCapture
 	writer *h7DeadlineWriter
+	// watchdogFired 记录「5s 看门狗被用到」这个事实。它是**失败信号**，不是
+	// 余量：看门狗只兜上游永不响应（用例快速红而非挂死），正常形态必须由首帧
+	// Write 的 trigger() 让预算到期（spec §5.2.3）。
+	watchdogFired atomic.Bool
 }
 
 // newH7CodexZeroFrameBudget 建立现场。delay = 假上游首个 SSE 帧的到达延迟：
@@ -470,13 +477,10 @@ func newH7CodexZeroFrameBudget(t *testing.T, delay time.Duration) *h7CodexZeroFr
 	}
 	// 看门狗只兜「上游永不响应」（该情形由 TestTimeoutHealthSSEZeroFrameKeepsKind
 	// 覆盖未提交面）：到点触发 ⇒ 用例快速红而不是挂死，不是给竞速加余量。
-	watchdog := time.AfterFunc(5*time.Second, func() {
-		if b := slot.Load(); b != nil {
-			b.trigger()
-		}
-	})
-	t.Cleanup(func() { watchdog.Stop() })
-	return &h7CodexZeroFrame{
+	// 触发的事实记在 watchdogFired 上：用例必须证明「到期由首帧写触发」而不是
+	// 「谁兜住了都算过」——否则把首帧 Write 里的 trigger() 删掉，用例只是慢 5s/子例
+	// 然后照旧全绿（M1 断言缺口的等价形态）。
+	h := &h7CodexZeroFrame{
 		p:     p,
 		store: store,
 		fc:    fc,
@@ -486,6 +490,14 @@ func newH7CodexZeroFrameBudget(t *testing.T, delay time.Duration) *h7CodexZeroFr
 			slot:   slot,
 		},
 	}
+	watchdog := time.AfterFunc(5*time.Second, func() {
+		h.watchdogFired.Store(true)
+		if b := slot.Load(); b != nil {
+			b.trigger()
+		}
+	})
+	t.Cleanup(func() { watchdog.Stop() })
+	return h
 }
 
 // run 发一次 codex HTTP 流式请求并确认首帧写**确实发生**（事件链完整）。
@@ -517,7 +529,9 @@ func (h *h7CodexZeroFrame) flush(t *testing.T) {
 
 // diagnostics 汇总「flow 为空」时的判别信号（spec §5.2.5）：outcomes 条数、
 // 观测面拒收计数、已落库行的 error_type/commit_state（无行标 no-row）。让
-// 「走了 0a / 0c / 未提交 / Validate 拒收」四种可能下一次一眼可辨。
+// 「走了 0a / 0c / 未提交 / Validate 拒收」四种可能下一次一眼可辨——
+// `observationRejected>0` 是「Validate 早退」的**正向**信号（该出口与
+// Complete 拒收共用 noteObservationRejected，计数器不再结构性恒 0）。
 func (h *h7CodexZeroFrame) diagnostics() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "outcomes=%d observationRejected=%d",
@@ -538,13 +552,18 @@ func (h *h7CodexZeroFrame) diagnostics() string {
 }
 
 // requireH7ZeroFrameOutcome 断言 0b 出口产出了一条合法 outcome，并把出口身份
-// （观测面拒收）纳入断言：静默丢单不再只能靠「数字对不上」猜。
+// （观测面拒收）与「到期由谁触发」纳入断言：静默丢单不再只能靠「数字对不上」猜，
+// 看门狗兜底过的绿色也不算过。
 func requireH7ZeroFrameOutcome(t *testing.T, h *h7CodexZeroFrame) AttemptOutcome {
 	t.Helper()
+	// 先断「到期由首帧写触发」（M1）：把首帧 Write 里的 trigger() 删掉后，5s 看门狗
+	// 仍会把预算推到到期、outcome 照旧合法 ⇒ 只靠下面的 NotEmpty/Zero 无法发现
+	// 「用例其实没在验证事件触发」。这条断言把「走的是设计路径」变成硬判据。
+	require.False(t, h.watchdogFired.Load(), "预算到期必须由首帧写触发；看门狗兜底不得被用到")
 	outcomes := h.fc.snapshot()
 	require.NotEmpty(t, outcomes, "已提交失败出口必须产生一条 dispatched outcome（%s）", h.diagnostics())
 	require.Zero(t, h.p.observationRejected.Load(),
-		"观测面拒收 outcome：beginDispatch/Complete 的静默丢单（%s）", h.diagnostics())
+		"观测面拒收 outcome：beginDispatch/Complete/Validate 早退的静默丢单（%s）", h.diagnostics())
 	requireValidOutcomes(t, outcomes)
 	return outcomes[0]
 }
@@ -557,11 +576,21 @@ func requireH7ZeroFrameOutcome(t *testing.T, h *h7CodexZeroFrame) AttemptOutcome
 // 且只有真 cancelCtx 才能让 context.Cause(ctx) 走快路径读回**我们注入的网关
 // 哨兵**（否则 cause 取不到、归因退回 abort，红签名与 flake 一模一样）。
 //
-// Done 用**独立 channel**：到期时刻只由 trigger() 决定（不透传父 ctx 的 deadline）。
-// Err() 在 done 关闭后返回 context.DeadlineExceeded —— 与 timerCtx 到期的可观测
-// 形态一致，写失败路径因此拿到一个 deadline 错误，归因走序 0b。
+// 两条观测面**故意不一致，别"修"**：
+//   - `Deadline()` 不模拟到期——它由内层 ctx 提供，返回父 ctx 的 deadline（本用例的
+//     父是 Background ⇒ 无期限，ok=false）；
+//   - `Err()` 在 trigger 之后返回 context.DeadlineExceeded，`Cause()` 返回
+//     errGatewayUpstreamTimeout。
+//
+// 为什么安全：出口与 sserelay 消费这个预算 ctx 的唯一观测面是 `Done()`/`Err()`/
+// `Cause()`（`streamFailureOf` 只读 Err/Cause，sserelay 只等 Done），**没有任何
+// 代码读 `Deadline()`**（全包唯一的 `ctx.Deadline()` 读点在 internal/quality，且那条
+// ctx 不是预算 ctx）。所以这里不需要、也**不要**为了"保真"去合成一个假 deadline：
+// 合成 deadline 会改变子 ctx 的派生行为（任何 `context.WithDeadline(parent)`/
+// `WithTimeout` 都会继承它并提前到期），把一个只在测试里成立的时间线泄漏进被测
+// 出口。Done 用独立 channel 也是同一理由：到期时刻只由 trigger() 决定。
 type h7BudgetCtx struct {
-	context.Context // 内层 WithCancelCause(parent)：Value/Deadline 透传
+	context.Context // 内层 WithCancelCause(parent)：Value 透传；Deadline() 返回父值（无期限）
 	done            chan struct{}
 	cancel          context.CancelCauseFunc
 	once            sync.Once

@@ -81,6 +81,13 @@ func emitCodexOutcome(ctx context.Context, p *Proxy, sel *api.Selection, o Attem
 		return
 	}
 	if err := o.Validate(); err != nil {
+		// 早退照样 return（控制流不变），但**不得静默**：这条出口不产 outcome，
+		// 痕迹与 observeDispatchOutcome 的 Complete 拒收共用 noteObservationRejected
+		// （计数 + Warn），否则诊断面的 observationRejected 在本出口结构性恒 0。
+		// 本处的 Validate **必须保留**：删了就会把非法 outcome 直接交给
+		// observeDispatchOutcome，而「无 owner observation」分支（d == nil）不做
+		// Validate ⇒ 非法 outcome 会被当成健康事实 MarkResult。
+		p.noteObservationRejected(o, err)
 		return
 	}
 	if o.Result == ResultClientCancel {

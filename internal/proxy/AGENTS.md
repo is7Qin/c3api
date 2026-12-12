@@ -573,13 +573,28 @@
   取不到、`context.Cause` 也读不回网关哨兵；`Done()` 走独立 channel；`trigger()`
   幂等），因此**上游首帧延迟 0 / 20ms / 150ms 三档都必须 PASS**——「与墙钟无关」是
   可执行验收（`h7UpstreamDelays` 表驱动子用例），不是口号。
+- **「到期由谁触发」是断言，不是假设。** 5s 看门狗只兜「上游永不响应」（用例快速红
+  而不是挂死），触发时置 `h7CodexZeroFrame.watchdogFired`；`requireH7ZeroFrameOutcome`
+  在断言 outcome **之前**先断它为 false。否则把首帧 `Write` 里的 `trigger()` 删掉，
+  用例只是慢 5s/子例、看门狗照旧把预算推到到期、outcome 依旧合法 ⇒ **照旧全绿**（复审
+  M1 的断言缺口）。配套的注释纪律：`h7BudgetCtx` 的 `Deadline()` **不模拟到期**（返回
+  父 ctx 的值；本用例父是 `Background` ⇒ 无期限，`ok=false`），而 `Err()`/`Cause()`
+  在 `trigger()` 后分别是 `DeadlineExceeded`/`errGatewayUpstreamTimeout`。这个不一致是
+  安全的：出口与 `sserelay` 只消费 `Done()`/`Err()`/`Cause()`（全包唯一的
+  `ctx.Deadline()` 读点在 `internal/quality`，那条 ctx 不是预算 ctx）。**别为了"保真"
+  合成一个假 deadline**——那会改变子 ctx 的派生行为，把只在测试里成立的时间线泄漏进
+  被测出口。
 - **唯一实现是门禁，不是口头约定。** `stream_budget_call_sites_gate_test.go`（`go/parser`）
   钉住两条：① 裸 `context.WithTimeoutCause(_, p.cfg.UpstreamStreamTimeout, _)` 只允许
   1 处且在 `forward.go` 的 `streamBudgetCtx` 方法体内（测试文件可合法自建预算 ctx，
   不扫描）；② `p.streamBudgetCtx(` 调用点恰好 8 处、文件级 golden 一文件一处。裸写回
   一处就是「缝静默失效」——编译过、默认行为看起来一模一样，只有测试注入不进去，
-  没有任何行为用例会红。已知盲点（与既有 AST 门同类）：`d := p.cfg.UpstreamStreamTimeout;
-  context.WithTimeoutCause(ctx, d, …)` 可绕过。
+  没有任何行为用例会红。自证矩阵 = **5 红 + 2 绿**：红例覆盖「另一出口裸写回（裸构造
+  2 处）」「默认实现搬出 `streamBudgetCtx`」「seam 少一处」「seam 落到未登记文件」
+  「零 seam」；绿例除合法形态外还钉住**近似字段名不误伤**——`p.cfg.UpstreamTimeout`
+  （**非流式**上游超时）不得被当成流预算构造（判据只认 `UpstreamStreamTimeout` 这个
+  字面选择器；把判据放宽成"任何 `*Timeout`"会让绿例当场红）。已知盲点（与既有 AST 门
+  同类）：`d := p.cfg.UpstreamStreamTimeout; context.WithTimeoutCause(ctx, d, …)` 可绕过。
 - **残余缺口（别读成已覆盖）。** 仓内仍**没有**「生产预算到期（真 timer）+ 已提交写
   失败 ⇒ 0b 出口」的确定性用例；本次只覆盖 seam 默认分支的 ctx 语义
   （`TestStreamBudgetCtxDefaultBranch`：`Err()==DeadlineExceeded` +
@@ -588,7 +603,12 @@
 - **用例红时先读诊断**：`requireH7ZeroFrameOutcome` 的失败信息带
   `outcomes=N observationRejected=N 落库行{error_type, commit_state}`（无行标
   `no-row`），「走了 0a / 0c / 未提交 / `emitCodexOutcome` 的 Validate 早退」四种可能
-  一眼可辨——不必再靠 overlay 反推出口。
+  一眼可辨——不必再靠 overlay 反推出口。`observationRejected` 是**正向**信号：codex
+  出口的 Validate 早退（`emitCodexOutcome`）与 `observeDispatchOutcome` 的
+  Complete/Cancel 拒收共用 `(*Proxy).noteObservationRejected` 这**一个**实现（计数 +
+  同一句 `dispatch observation rejected outcome` Warn、同一字段集）——过去前者既不计数
+  也不 Warn，计数器在该出口结构性恒 0（有断言、无实现；复审 M2）。新增拒收出口必须走
+  这个函数，不许各抄一份计数/文案。
 
 ## 边界
 
