@@ -2,11 +2,13 @@
 
 package repository
 
-// **替换事务锁序门**（Y5，spec §4.3 锁序 `organizations → org_members → users`）：
-// 两个替换写（成员/授予）的**第一条语句**必须是 `lockOrganization`（`SELECT … FROM
-// organizations … FOR UPDATE`）。这是把锁序变成结构性事实的锚点——去掉它，不同成员
-// 集合并发替换会回到逐行加锁成环（R4 实测 238/300 次 40P01）；重试兜底只能降低概率，
-// 不构成无环证明，所以本门用源码形状钉住，不靠并发用例的调度运气。
+// **替换事务锁序门**（Y5）：两个替换写（成员/授予）的**第一条语句**必须是
+// `lockOrganization`（`SELECT … FROM organizations … FOR UPDATE`）。成员替换的局部序
+// `organizations → org_members → users` 是 K7′ 全序 `org_wallets → organizations(FOR KEY
+// SHARE) → org_members → users` 的子序列（不动 org_wallets ⇒ 无钱包锚；`users` 永远最后；
+// 权威序 = spec 2026-12-12-org-shared-balance §3 K7′）。这是把锁序变成结构性事实的锚点
+// ——去掉它，不同成员集合并发替换会回到逐行加锁成环（R4 实测 238/300 次 40P01）；重试
+// 兜底只能降低概率，不构成无环证明，所以本门用源码形状钉住，不靠并发用例的调度运气。
 //
 // 判据按函数边界定位（不按行号：注释/空行移动不让门假红）。
 

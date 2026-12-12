@@ -229,7 +229,9 @@ func (r *OrgRepo) PatchOrganization(ctx context.Context, id int64, name *string,
 // **第一条语句是组织行锁**（lockOrganization）：替换写会 UPDATE 多行 org_members；
 // 两个会话即使目标成员集合**不同**，只要组织相同、行集有交叠，逐行加锁的先后仍可能
 // 成环（R4 实测：不同集合并发替换 238/300 次 40P01）。先锁 organizations 行 ⇒ 同一
-// 组织的替换整体串行（锁序 organizations → org_members → users，spec §4.3 冻结的序），
+// 组织的替换整体串行（锁序 organizations → org_members → users：K7′ 全序
+// `org_wallets → organizations(FOR KEY SHARE) → org_members → users` 的子序列；本路径
+// 不动 org_wallets、故无钱包锚，权威序见 spec 2026-12-12-org-shared-balance §3 K7′），
 // 不同组织互不阻塞。这不是重试补丁，是把锁序变成结构性事实；重试只作兜底。
 //
 // 三步顺序是**必须**的，不是风格：
@@ -462,7 +464,9 @@ func (r *OrgRepo) LoadOrgGroupMultipliers(ctx context.Context) ([]domain.OrgGrou
 	return out, nil
 }
 
-// lockOrganization 替换事务的**第一条语句**：锁组织行（spec §4.3 锁序首项）。
+// lockOrganization 替换事务的**第一条语句**：锁组织行（K7′ 全序的 organizations 锚；
+// 成员替换事务不动 org_wallets ⇒ 局部序 organizations → org_members → users 是 K7′
+// 全序的子序列，权威序 = spec 2026-12-12-org-shared-balance §3 K7′）。
 // 缺失 ⇒ ErrNotFound（service 之前已有 404 前置读，这里是事务内的一致性兜底）。
 // 组织只有软状态 disabled、没有硬删，所以「行不存在」只可能是接线错误。
 func (r *OrgRepo) lockOrganization(ctx context.Context, orgID int64) error {
