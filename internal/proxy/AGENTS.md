@@ -198,8 +198,14 @@
   `handleGeminiCountTokens`、`caller_converted.go` 的 gemini 客户端分支）统一写成
   `if p.log.DebugEnabled() { p.log.Debug(...) }`；nil logger 下 `DebugEnabled()` 恒
   false（`pkg/logx` 契约）⇒ 不引入空指针风险。新增 hot-path debug 照此办理（`internal/server`
-  / `internal/scheduler` 已有同款先例）。机械面：`TestGeminiDebugFieldsOffByDefault`
-  两半——info 档零 `gemini_*` 行、debug 档四个站点各自真值（含 `gemini_lane=native`）。
+  / `internal/scheduler` 已有同款先例）。**机械面两层，缺一不可**：
+  `TestGeminiDebugFieldsOffByDefault` 证**内容语义**（info 档零 `gemini_*` 行、debug 档
+  四个站点各自真值，含 `gemini_lane=native`）——但它在 info 档看到的只是 zap 丢弃后的
+  结果，**把守卫删掉它照旧全绿**（变异验证过：守卫是性能不变量，不是日志内容不变量）；
+  守卫的**存在性**由 `TestHotPathDebugLogsAreGuarded` 用 AST 钉住（每个
+  `p.log.Debug(...)` 必须落在某个 `if … DebugEnabled() { … }` 体内；白名单只有
+  `caller_gemini.go` 的 `gemini countTokens unsupported` 这一条 fail-closed 罕见路径，
+  新增/删除站点必须同步该表）。
 - **对话标识**（入口 `reqMeta.hasConv/convHeader/convBody`）：顺序为头 `Thread-Id`、`Session-Id`、
   `X-Session-Id`（规范形键直查 `r.Header` map，不得用小写键 `Get`），然后体键
   `prompt_cache_key`、`conversation_id`、`session_id`（复用 `scanKeys` 结果；WS 取首帧）。
@@ -452,6 +458,8 @@ go test ./internal/proxy/ -run '^$' -bench 'BenchmarkGeminiNativeStream' -benchm
 go test ./internal/server/ -run TestGeminiV1Beta -count=1
 go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedContinuationNotEnqueued|TestContinuation' -count=1
 go test ./internal/proxy/ -run 'TestCodexInvalidBodyIsClientError|TestConversationWorker|TestCodexConversation|TestCodexClientIdentityNeverEgress|TestConversationIdentifierPrecedence|TestAffinityPrefersSessionHeaders|TestFormatEntryConversationNoNewAllocs|TestCodexWSPrewarmFailureIsPreCommit' -count=1
+# 热路径 debug 守卫（F2）：AST 门——每个 `p.log.Debug` 必须落在 `if … DebugEnabled()` 体内
+go test ./internal/proxy/ -run 'TestHotPathDebugLogsAreGuarded' -count=1
 # 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）
 go test ./internal/proxy/ -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' -count=1 -v
 ```
