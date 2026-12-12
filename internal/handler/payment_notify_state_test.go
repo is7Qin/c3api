@@ -377,7 +377,7 @@ func TestPaymentCloseRefusesPaidOrder(t *testing.T) {
 	require.Equal(t, domain.OrderStatusPaid, stored.Status)
 	require.NotNil(t, stored.RedemptionCodeID, "paid 订单必须有且只有 1 张到账码")
 	require.Len(t, p.store.codes, 1)
-	require.Equal(t, int64(1_000_000), balanceOf(t, p), "入账金额 = credit_milli")
+	require.Equal(t, order.CreditMilli, balanceOf(t, p), "入账金额 = 订单快照 credit_milli（不写死单位数值）")
 
 	// 已 paid 的单再关 → 409（不是"再关一次"）。
 	rec = p.do(p.admin, http.MethodPost, "/api/admin/orders/29/close", "", "")

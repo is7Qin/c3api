@@ -81,7 +81,8 @@ func TestPaymentNotifyAccountMismatchIsAccount_PG(t *testing.T) {
 		OutTradeNo: "P20260101000032ABCDEFGHJK", UserID: user.ID,
 		Provider: domain.ProviderEpayV2, AccountKey: paymentMainAccount,
 		Status: domain.OrderStatusPending,
-		// 1.00 USD @7.2：credit_milli = 100_000，pay_minor = 720（= 7.20 CNY）。
+		// credit_milli 只是快照值（单位 1e-9 USD，100_000 单位 = $0.0001）；pay_minor 才是
+		// 货币分。本用例只验「入账 = 快照值」，不依赖金额大小。
 		CreditMilli: 100_000, PayMinor: 720, Currency: "CNY",
 		RateMicro: 7_200_000, PayType: epay.PayTypeAlipay,
 		CreatedAt: now, ExpiresAt: now.Add(30 * time.Minute),

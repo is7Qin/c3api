@@ -82,3 +82,39 @@ func TestDecodeLimitStrictness(t *testing.T) {
 		require.Error(t, DecodeLimit(req, &out, limit))
 	}
 }
+
+// TestFormatUSDFromMilli 钉住支付单金额的格式化除数（spec money-unit-scale A11）。
+//
+// 事故面：单位从 1e-5 USD 抬到 1e-9 后 1 分 = `domain.MoneyUnitsPerCent`（1e7）单位，
+// 而这条 helper 曾按旧单位写死 `/1000` ⇒ 每个订单的 `amount_usd` 变成真值 ×10000
+// （$1 的订单显示 "10000.00"）。这里同时钉住「分」这条口径与 `pay_minor` 的一致性。
+func TestFormatUSDFromMilli(t *testing.T) {
+	cases := []struct {
+		name  string
+		units int64
+		want  string
+	}{
+		{"1 USD（1e9 单位）", domain.MoneyUnitsPerUSD, "1.00"},
+		{"10 USD（1e10 单位）", 10 * domain.MoneyUnitsPerUSD, "10.00"},
+		{"1 分（1e7 单位）", domain.MoneyUnitsPerCent, "0.01"},
+		{"0", 0, "0.00"},
+		{"负值（退款/冲正）", -domain.MoneyUnitsPerUSD, "-1.00"},
+		{"两位以上分（$12.34）", 1234 * domain.MoneyUnitsPerCent, "12.34"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			require.Equal(t, c.want, FormatUSDFromMilli(c.units))
+		})
+	}
+
+	// 与支付侧报价同源：pay_minor（货币分）× MoneyUnitsPerCent 必须与 credit_milli
+	// 在同一口径下格式化出同一个 USD 串——两者错位就是「收款金额 ≠ 入账金额」。
+	for _, usdCents := range []int64{0, 1, 100, 1234, 100000} {
+		creditUnits := usdCents * domain.MoneyUnitsPerCent
+		require.Equal(t, FormatMinor(usdCents), FormatUSDFromMilli(creditUnits),
+			"pay_minor=%d 与 credit_milli=%d 的 USD 串必须一致", usdCents, creditUnits)
+	}
+	// 旧实现的判别点：1 USD 若仍按 /1000 算，会格式化出 "1000000.00"。
+	require.NotEqual(t, "1000000.00", FormatUSDFromMilli(domain.MoneyUnitsPerUSD),
+		"除数必须按新单位（1 分 = 1e7 单位），不是旧的 /1000")
+}
