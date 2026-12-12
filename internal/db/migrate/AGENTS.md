@@ -92,8 +92,10 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
 - 0016（`org_policy`，**expand**）建组织政策轴三表 `organizations` / `org_members` /
   `org_group_assignments`（spec 2026-12-12-org-shared-balance §4.2，P1）。与 0007/0009
   同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
-  **为什么抬水位**：倍率装载在**启动装配期**无条件读后两张表（`billing` 的
-  `loadMultiplierView`，随 multipliers 装载路径一起跑），head<16 的库上就是 42P01 ⇒
+  **为什么抬水位**：政策域装载在**启动装配期**无条件读后两张表（`billing` 的
+  `loadMultiplierView(loadPolicy=true)`，唯一调用者是 `ReloadMultipliers`：
+  装配期显式跑一次、此后由 KindMultipliers 失效触发；既有 `Reload` 不查 org SQL），
+  head<16 的库上就是 42P01 ⇒
   政策快照 nil ⇒ 组织专属倍率静默失效（用户覆盖与组默认还在，症状是「配了但不生效」）。
   三张表都是普通表 `relkind='r'`，**不**入 `catalog.PartitionParents`。
   两个**部分**唯一索引是结构约束：`org_members_active_user`（V1 单组织——放开多组织

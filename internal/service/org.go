@@ -210,7 +210,7 @@ func (s *Service) normalizeOrgUserIDs(ctx context.Context, ownerUserID int64, us
 	}
 	for _, uid := range out {
 		if _, err := s.store.GetUser(ctx, uid); err != nil {
-			if isOrgMissing(err) {
+			if isMissingReference(err) {
 				return nil, ErrInvalidInput
 			}
 			return nil, mapRepoErr(err)
@@ -243,7 +243,7 @@ func (s *Service) normalizeOrgAssignments(ctx context.Context, assigns []*domain
 			return nil, ErrInvalidInput
 		}
 		if _, err := s.getGroupLive(ctx, a.GroupID); err != nil {
-			if isOrgMissing(err) {
+			if isMissingReference(err) {
 				return nil, ErrInvalidInput
 			}
 			return nil, mapRepoErr(err)
@@ -265,9 +265,10 @@ func (s *Service) invalidateOrgPolicy(ctx context.Context) {
 	s.publish(ctx, notify.Change{Multipliers: true})
 }
 
-// isOrgMissing 判「引用不存在」（仓储层的 ErrNotFound 与已被 getGroupLive 映射过的
-// service.ErrNotFound 两种形态都算）：组织写面把它们统一降级成 400（请求体里写了
-// 不存在的引用 = 输入错误，而不是「你要找的资源不存在」）。
-func isOrgMissing(err error) bool {
+// isMissingReference 判「请求体引用的实体不存在」（仓储层的 ErrNotFound 与已被
+// getGroupLive 映射过的 service.ErrNotFound 两种形态都算）。调用点是**用户**与**组**
+// 引用校验（与 org 无关，R2 P2-1 改名）：组织写面把它们统一降级成 400——请求体里
+// 写了不存在的引用是输入错误，而不是「你要找的资源不存在」。
+func isMissingReference(err error) bool {
 	return errors.Is(err, ErrNotFound) || errors.Is(err, storeerr.ErrNotFound)
 }

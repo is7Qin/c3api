@@ -180,8 +180,9 @@ func Head() (version int64, phase string) {
 //     `org_group_assignments` 三张表，组织政策轴）。判据与 7/8/9 同型：三张表是
 //     raw SQL 面（**不建 ent 实体**），ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
 //     请求路径的倍率装载在**启动装配期**无条件读 `org_group_assignments` /
-//     `org_members`（billing 的 multipliers 装载路径 `loadMultiplierView`，随
-//     Reload/ReloadMultipliers 一起跑），head<16 的库上就是 42P01 ⇒ 倍率快照 nil ⇒
+//     `org_members`（billing 的政策域**只在 `ReloadMultipliers` 里装载**：装配期
+//     显式调一次，此后由 KindMultipliers 失效触发；既有的 Reload 按 spec §10 不查
+//     org SQL）。head<16 的库上就是 42P01 ⇒ 政策域装载失败 ⇒ 沿用空政策视图 ⇒
 //     组织专属倍率静默失效（用户覆盖与组默认还在，症状是「配了组织倍率但一点效果
 //     没有」）。因此必须启动门拦成 readonly，而不是运行期静默降级。
 //     0016 是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、`DBHead`
