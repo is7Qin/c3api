@@ -27,7 +27,11 @@ func (BalanceLog) Fields() []ent.Field {
 		field.Int64("user_id"),       // 归属用户（普通列，无 FK 边）
 		field.Int64("amount"),        // 有符号毫分：+ 增加 / - 减少（1 USD = 100,000 毫分）
 		field.Int64("balance_after"), // 变更后 users.balance 快照（毫分）
-		field.Enum("source").Values("signup_default", "admin_create", "admin_adjust", "redemption"),
+		// P4（2026-12-12-org-shared-balance）：多一个 org_transfer 值——组织转账双分录的
+		// **用户侧**一行（in 为负、out 为正；组织侧分录在 org_balance_logs）。列是
+		// `character varying`（0001 基线无 DB enum），本枚举只约束 ent 构建器，值必须
+		// 与 domain.BalanceLogSource.Valid 的词表逐字一致（0019 不涉及本列，纯 Go 侧扩展）。
+		field.Enum("source").Values("signup_default", "admin_create", "admin_adjust", "redemption", "org_transfer"),
 		field.Int64("operator_id").Default(0),      // 0 = 系统/用户自助；>0 = platform_admin 用户 id（静态 admin token 路径 → 0）
 		field.String("note").Optional().Nillable(), // 附加说明（兑换→兑换码文本；其余可空）
 		field.Time("created_at").Default(time.Now),

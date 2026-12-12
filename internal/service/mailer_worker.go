@@ -14,7 +14,7 @@ import (
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
-// MailSendTask 邮件发送任务（明文 code 仅瞬态内存+通道，不落日志/不落库）。
+// MailSendTask 邮件发送任务（明文 code/token 仅瞬态内存+通道，不落日志/不落库）。
 type MailSendTask struct {
 	To              string
 	Purpose         domain.EmailTemplatePurpose
@@ -22,6 +22,11 @@ type MailSendTask struct {
 	TTLMin          int
 	BalanceMillis   int64
 	ThresholdMillis int64
+	// Token / OrgName / ExpiresDays 仅 EmailTemplateInvite 使用（P4）：邀请 token 是
+	// 32 字节随机的明文，只在邮件里出现一次；org_name 是被加入的组织名。
+	Token       string
+	OrgName     string
+	ExpiresDays int
 }
 
 // BalanceWarningMailTask is the low-priority mail-worker envelope.

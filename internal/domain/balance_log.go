@@ -18,13 +18,18 @@ const (
 	BalanceSourceAdminAdjust BalanceLogSource = "admin_adjust"
 	// BalanceSourceRedemption 兑换码兑换 balance 型。
 	BalanceSourceRedemption BalanceLogSource = "redemption"
+	// BalanceSourceOrgTransfer 组织转账双分录的用户侧一行（P4 owner 面）：
+	// in = 调用者个人余额减少（amount 为负）；out = 目标成员个人余额增加。
+	// org 关联写在 note（`organization #<id> transfer in|out`），组织侧分录在
+	// `org_balance_logs(kind=transfer_in|transfer_out)`，同一事务。
+	BalanceSourceOrgTransfer BalanceLogSource = "org_transfer"
 )
 
-// Valid 四值枚举校验。
+// Valid 五值枚举校验。
 func (s BalanceLogSource) Valid() bool {
 	switch s {
 	case BalanceSourceSignupDefault, BalanceSourceAdminCreate,
-		BalanceSourceAdminAdjust, BalanceSourceRedemption:
+		BalanceSourceAdminAdjust, BalanceSourceRedemption, BalanceSourceOrgTransfer:
 		return true
 	}
 	return false

@@ -25,7 +25,9 @@ type TemplateLoader interface {
 
 // RenderMailTemplate 纯渲染：缺行走编译内置默认；替换 {{code}}/{{ttl_minutes}}/{{app_name}}
 // 以及 balance_warning 专用的 {{balance}}/{{threshold}}（仅 balance_warning 目的生效，
-// 避免 register/reset 自定义模板中的字面量 {{balance}}/{{threshold}} 被意外清空）。
+// 避免 register/reset 自定义模板中的字面量 {{balance}}/{{threshold}} 被意外清空）；
+// invite 目的额外替换 {{token}}/{{org_name}}/{{expires_days}}（同理由：只有邀请邮件
+// 认识这些占位符，别的目的里的同名字面量不被清空）。
 func RenderMailTemplate(row *domain.EmailTemplate, purpose domain.EmailTemplatePurpose, vars map[string]string) (string, string) {
 	var tmpl domain.EmailTemplate
 	if row != nil {
@@ -34,7 +36,8 @@ func RenderMailTemplate(row *domain.EmailTemplate, purpose domain.EmailTemplateP
 		tmpl = domain.DefaultEmailTemplate(purpose)
 	}
 	var repl *strings.Replacer
-	if purpose == domain.EmailTemplateBalanceWarning {
+	switch purpose {
+	case domain.EmailTemplateBalanceWarning:
 		repl = strings.NewReplacer(
 			"{{code}}", vars["code"],
 			"{{ttl_minutes}}", vars["ttl_minutes"],
@@ -42,7 +45,14 @@ func RenderMailTemplate(row *domain.EmailTemplate, purpose domain.EmailTemplateP
 			"{{balance}}", vars["balance"],
 			"{{threshold}}", vars["threshold"],
 		)
-	} else {
+	case domain.EmailTemplateInvite:
+		repl = strings.NewReplacer(
+			"{{app_name}}", vars["app_name"],
+			"{{token}}", vars["token"],
+			"{{org_name}}", vars["org_name"],
+			"{{expires_days}}", vars["expires_days"],
+		)
+	default:
 		repl = strings.NewReplacer(
 			"{{code}}", vars["code"],
 			"{{ttl_minutes}}", vars["ttl_minutes"],
@@ -75,7 +85,7 @@ func (s *Service) ListMailTemplates(ctx context.Context) ([]*domain.EmailTemplat
 		byPurpose[string(r.Purpose)] = r
 	}
 	out := make([]*domain.EmailTemplate, 0, 3)
-	for _, p := range []domain.EmailTemplatePurpose{domain.EmailTemplateRegisterCode, domain.EmailTemplateResetCode, domain.EmailTemplateBalanceWarning} {
+	for _, p := range []domain.EmailTemplatePurpose{domain.EmailTemplateRegisterCode, domain.EmailTemplateResetCode, domain.EmailTemplateBalanceWarning, domain.EmailTemplateInvite} {
 		if v, ok := byPurpose[string(p)]; ok {
 			out = append(out, v)
 		} else {

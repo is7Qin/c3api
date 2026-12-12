@@ -155,9 +155,14 @@ func (w *MailWorker) deliver(ctx context.Context, t MailSendTask) error {
 		return ErrMailNotConfigured
 	}
 	vars := map[string]string{"code": t.Code, "ttl_minutes": strconv.Itoa(t.TTLMin), "app_name": domain.AppName}
-	if t.Purpose == domain.EmailTemplateBalanceWarning {
+	switch t.Purpose {
+	case domain.EmailTemplateBalanceWarning:
 		vars["balance"] = strconv.FormatFloat(float64(t.BalanceMillis)/1e5, 'f', 2, 64)
 		vars["threshold"] = strconv.FormatFloat(float64(t.ThresholdMillis)/1e5, 'f', 2, 64)
+	case domain.EmailTemplateInvite:
+		vars["token"] = t.Token
+		vars["org_name"] = t.OrgName
+		vars["expires_days"] = strconv.Itoa(t.ExpiresDays)
 	}
 	var row *domain.EmailTemplate
 	if w.templates != nil {

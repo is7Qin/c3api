@@ -12,11 +12,16 @@ const (
 	EmailTemplateRegisterCode   EmailTemplatePurpose = "register_code"
 	EmailTemplateResetCode      EmailTemplatePurpose = "reset_code"
 	EmailTemplateBalanceWarning EmailTemplatePurpose = "balance_warning"
+	// EmailTemplateInvite 组织邀请（P4）：占位符 {{token}}/{{org_name}}/
+	// {{expires_days}}/{{app_name}}。邀请邮件失败**不阻断**请求（校验/落库已完成，
+	// 由 resend 重发）——邮件只是投递面，不是邀请有效性的前置。
+	EmailTemplateInvite EmailTemplatePurpose = "invite"
 )
 
 func (p EmailTemplatePurpose) Valid() bool {
 	switch p {
-	case EmailTemplateRegisterCode, EmailTemplateResetCode, EmailTemplateBalanceWarning:
+	case EmailTemplateRegisterCode, EmailTemplateResetCode, EmailTemplateBalanceWarning,
+		EmailTemplateInvite:
 		return true
 	}
 	return false
@@ -102,6 +107,12 @@ func DefaultEmailTemplate(purpose EmailTemplatePurpose) EmailTemplate {
 			Purpose:  EmailTemplateBalanceWarning,
 			Subject:  "{{app_name}} balance warning",
 			BodyText: "Your balance ({{balance}}) has fallen to or below your warning threshold ({{threshold}}). Please top up to avoid service interruption.",
+		}
+	case EmailTemplateInvite:
+		return EmailTemplate{
+			Purpose:  EmailTemplateInvite,
+			Subject:  "{{app_name}} organization invitation",
+			BodyText: "You have been invited to join the organization \"{{org_name}}\" on {{app_name}}. Submit this invitation token in your console to accept it: {{token}} (it expires in {{expires_days}} days). If you were not expecting this invitation, please ignore this email.",
 		}
 	default:
 		return EmailTemplate{
