@@ -129,7 +129,8 @@ func buildUsageLogCreate(client *ent.Client, l *domain.UsageLog) *ent.UsageLogCr
 		SetSupplierEarnMillis(l.SupplierEarnMillis).
 		SetSupplierCredited(l.SupplierCredited).
 		// 付款主体出生快照（spec 2026-12-12-org-shared-balance §4.3/§5，K2）：
-		// 可空成对列——nil,nil = 个人付款（P2 全部行恒如此：决议未接线），
+		// 可空成对列——nil,nil = 个人付款（本函数只落**调用方给的值**；生产的
+		// 出生盖章在 proxy.logWithCtx：rm.payerID>0 才给非 nil），
 		// 非 nil = PayerKind 恒 "org" + PayerID > 0。显式 SetNillable 是 P3 的
 		// 接线点（值来自出生定态盖章 logWithCtx，**结算侧永不重写**）：nil 时
 		// ent 侧是 no-op ⇒ 本阶段 INSERT **不含**这两列（head<17 的**写面**因此

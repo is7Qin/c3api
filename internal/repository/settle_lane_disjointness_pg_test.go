@@ -42,11 +42,9 @@ func TestPGSettleLaneDisjointness(t *testing.T) {
 	require.NoError(t, repos.UpdateUserBalance(ctx, u1.ID, 1000))
 	require.NoError(t, repos.UpdateUserBalance(ctx, u2.ID, 1000))
 	require.NoError(t, repos.CreateTempBalance(ctx, u2.ID, 500, nil, nil))
-	// org 钱包充值 100（TxStore 面的资金原语：首句锁组织行，与生产同形）。
+	// org 钱包充值 100：**生产钱包事务形态**——不预锁 organizations，首锁是原语内的
+	// org_wallets 行（K7′：反序即 credit × settle 的 ABBA，见 service.orgFundWalletTx）。
 	require.NoError(t, repos.WithTx(ctx, func(tx repository.TxStore) error {
-		if e := tx.LockOrganization(ctx, org.ID); e != nil {
-			return e
-		}
 		_, _, e := tx.CreditOrgWallet(ctx, org.ID, 100, domain.OrgBalanceKindAdminCredit, nil, nil, nil)
 		return e
 	}))

@@ -6,8 +6,9 @@ package repository_test
 
 // usage_logs 付款主体契约（spec 2026-12-12-org-shared-balance §4.3/§5/K2，P2）的
 // 真库证据：
-//   - 出生写面：InsertBatch 落库行两列 NULL（P2 恒个人付款——决议未接线），ent 读面
-//     （SELECT 展开全部 schema 列）可用 ⇒ 列存在性由 head=17 保证；
+//   - 出生写面：InsertBatch 只落**调用方给的值**（本测试不盖章 ⇒ 两列 NULL；生产
+//     出生盖章在 proxy.logWithCtx：rm.payerID>0 才非 nil），ent 读面（SELECT 展开
+//     全部 schema 列）可用 ⇒ 列存在性由 head=17 保证；
 //   - 写面接线缝：值一旦非 nil 就真的落列（P3 只改取值来源、不改 SQL 面），0017 的
 //     CHECK 对新行生效（只 kind 不 id / 越域值 ⇒ 23514）；
 //   - 自举组：bootstrap（含 DROP SCHEMA 重建）必须产出这两列，否则自举库 **读面**
@@ -89,12 +90,13 @@ func TestUsageLogPayerBirthWritePathPG(t *testing.T) {
 	repos := newPGRepos(t)
 	ctx := context.Background()
 
-	// ① P2 出生行：两列 NULL（reqMeta.payerID 恒 0 ⇒ 盖章分支不可达）。
+	// ① 直调 InsertBatch（本层不盖章）：两列 NULL。生产路径的出生盖章在
+	// proxy.logWithCtx（rm.payerID>0 才写），本层只负责「给值就落列」。
 	seedUnbilled(t, repos, logFor(1, "payer-null"))
 	birthID := fetchUnbilledID(t, "payer-null")
 	kind, payerID := payerOf(t, birthID)
-	require.Nil(t, kind, "P2 出生行 payer_kind 必须 NULL（决议未接线）")
-	require.Nil(t, payerID, "P2 出生行 payer_id 必须 NULL（决议未接线）")
+	require.Nil(t, kind, "InsertBatch 未收到 PayerKind ⇒ payer_kind 必须 NULL")
+	require.Nil(t, payerID, "InsertBatch 未收到 PayerID ⇒ payer_id 必须 NULL")
 
 	// ent 读面可用（QueryUsages 的 SELECT 展开全部 schema 列——head<17 即 42703，
 	// 这正是 RequiredVersion 抬到 17 的判据）：返回行且不报错。

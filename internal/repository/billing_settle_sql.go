@@ -103,12 +103,12 @@ ORDER BY 1`
 //  3. RETURNING 的 w.balance/w.receivables 是**更新后**值 ⇒ 短缺额必须用
 //     `GREATEST(t.delta - p.old_balance, 0)`（wallet_pre 的读侧预取），
 //     不能写 `t.delta > w.balance`（读新值会误判）。
-//  4. `org_pre` 的**显式** `FOR KEY SHARE` 必须先于 `budgeted` 执行（见下方 org_pre
-//     注释）：P3 锁序裁决（K7′）真库复现——只靠 `arrears_log` 的外键取
-//     organizations 时，它由 AFTER ROW 触发器在**语句末尾**取得 ⇒ 实际锁序变成
-//     `usage_logs → org_members → org_wallets → organizations`，与 P1 替换写
+//  4. `org_lock_anchor` 的**显式** `FOR KEY SHARE` 必须先于 `budgeted` 执行（原因写在
+//     该 CTE 上方的**就地注释**里）：P3 锁序裁决（K7′）真库复现——只靠 `arrears_log`
+//     的外键取 organizations 时，它由 AFTER ROW 触发器在**语句末尾**取得 ⇒ 实际锁序
+//     变成 `usage_logs → org_members → org_wallets → organizations`，与 P1 替换写
 //     （`organizations → org_members`）构成确定性 ABBA（`settle × ReplaceOrgMembers`
-//     40P01，真函数自然并发 50/500）。删掉 org_pre 或去掉 budgeted 对它的依赖
+//     40P01，真函数自然并发 50/500）。删掉该 CTE 或去掉 `budgeted` 对它的依赖
 //     = 死锁回归。
 //
 // ghosts（钱包行缺失，只可能是数据损坏）⇒ 标记 + 计数 + WARN，**绝不**回落成员
@@ -130,7 +130,18 @@ wallet_pre AS (
 	SELECT w.org_id, w.balance AS old_balance, w.receivables AS old_receivables
 	FROM org_wallets w
 	WHERE w.org_id IN (SELECT oid FROM wallet_totals) FOR UPDATE),
-org_pre AS MATERIALIZED (
+-- K7′ 锁序锚（**名字即语义**：这不是查询条件，是 organizations 的 KEY SHARE 取锁点；
+-- anchor = 把「所有 organizations 锁先于任何 org_members 写」钉进执行计划的那块 CTE）。
+-- 为什么需要：K7′ 全序 org_wallets → organizations(KEY SHARE) → org_members；
+-- 本 CTE 依赖 wallet_pre（保证钱包先行）且必须被 budgeted 依赖（保证成员最后）。
+-- 删掉它 / 让 budgeted 不再依赖它 = org_lock_anchor 从计划消失（不再是 InitPlan）
+-- → 锁序回退 [usage_logs, org_members, org_wallets, organizations]
+-- → settle × ReplaceOrgMembers 确定性 40P01（真库 50/500 复现）。
+-- **禁止改成真 JOIN**（budgeted … FROM totals JOIN org_lock_anchor）：锁序保证会从
+-- 显式 InitPlan（One-Time Filter，计划里直接可读）降级为「MATERIALIZED CTE 首次被
+-- 扫描时整体物化」这一执行器细节；多组织批下允许「取一个 org 的锁 → 改它的成员 →
+-- 再取下一个 org 的锁」的交错，而现有确定性门只覆盖单组织，抓不到这种退化。
+org_lock_anchor AS MATERIALIZED (
 	SELECT o.id FROM public.organizations o
 	WHERE o.id IN (SELECT org_id FROM wallet_pre) FOR KEY SHARE),
 covered AS (
@@ -149,7 +160,10 @@ budgeted AS (
 		updated_at = now()
 	FROM totals t
 	WHERE m.org_id = t.oid AND m.user_id = t.uid AND m.spend_limit_millis > 0
-		AND (SELECT COUNT(*) FROM org_pre) >= 0
+		-- K7′ 锁序依赖（**恒真谓词，不改行集**）：只为造 budgeted → org_lock_anchor
+		-- 的依赖边，让 org_members 的写永远排在 organizations 取锁之后。删掉本行
+		-- = 上一段注释的 40P01 死锁回归（org_lock_anchor 从计划消失）。
+		AND (SELECT COUNT(*) FROM org_lock_anchor) >= 0
 	RETURNING m.org_id, m.user_id),
 arrears_log AS (
 	INSERT INTO org_balance_logs

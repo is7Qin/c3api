@@ -125,7 +125,7 @@ func execInTx(t *testing.T, tx pgx.Tx, what, sql string, args ...any) {
 //
 //	A: BEGIN; SELECT id FROM organizations WHERE id=… FOR UPDATE;
 //	B: SettleOrgBatch（真函数）—— 修复前：持 org_members/org_wallets 后阻塞在 arrears 的
-//	   organizations FK；修复后：持 org_wallets 后阻塞在 org_pre 的 KEY SHARE；
+//	   organizations FK；修复后：持 org_wallets 后阻塞在 org_lock_anchor 的 KEY SHARE；
 //	等 B 进入 Lock 等待后
 //	A: UPDATE org_members …（P1 替换写的第 ② 步）—— 修复前 B 已持该行 ⇒ 互等 40P01；
 //	   修复后 B 只持钱包行 ⇒ A 立即成功；
@@ -164,7 +164,7 @@ func TestPGOrgNoDeadlockSettleReplace(t *testing.T) {
 		`UPDATE public.org_members SET role = 'member', updated_at = now()
 		  WHERE org_id = $1 AND user_id = $2`, f.org.ID, f.member.ID)
 	require.NoError(t, tx.Commit(ctx), "预锁会话提交必须成功")
-	require.NoError(t, <-settleErr, "settle 在 org_pre 修复后不得死锁/失败")
+	require.NoError(t, <-settleErr, "settle 在 org_lock_anchor 修复后不得死锁/失败")
 
 	// 结算语义零改动：A′ 部分覆盖。
 	w := f.wallet(t)

@@ -778,10 +778,9 @@ type reqMeta struct {
 	HasAffinity  bool
 	clientIP     string // 客户端 IP（guardPipeline 入口鉴权前提取；401 及全部拒绝路径带）
 	// payerID 付款主体决议结果（spec 2026-12-12-org-shared-balance §5，K4/K2）：
-	// 0 = 个人付款（使用个人余额，今天的全部请求）；> 0 = 组织 id（组织共享余额）。
-	// **P2 只加契约、不接线**：没有任何代码写这个字段（决议 ResolvePayer 属 P3），
-	// 因此恒 0 ⇒ 出生盖章恒写 NULL（个人）。P3 在 guardPipeline 里每请求写一次
-	// （`rm.payerID = payerID`），出生盖章面不用改。
+	// 0 = 个人付款（使用个人余额）；> 0 = 组织 id（组织共享余额）。
+	// **唯一写点**是 guardPipeline 的 ResolvePayer（每请求恰一次）；出生盖章读它
+	// （logWithCtx 的 payer_kind/payer_id），结算侧永不重解析。
 	payerID int64
 	// 分组级 service_tier 强制覆盖决议（读请求阶段记录，与计费装配无关）：
 	// forceTier/forceWire = 命中后的计费档位与线上值；forceHit = 是否命中；
@@ -825,7 +824,8 @@ func logWithCtx(ctx context.Context, l *domain.UsageLog) *domain.UsageLog {
 		// 那一刻定一次、此后**永不重解析**（结算侧只按这两列分车道）。两列可空成对：
 		// > 0 才盖章（0 = 个人付款 ⇒ 保持 nil ⇒ SQL 落 NULL，与今天的每一行一致）。
 		// 显式判 > 0 而不是 != 0：负数/非法值绝不该被写成组织付款（0017 的 CHECK 也
-		// 会拒绝）。P2 只有契约：rm.payerID 恒 0（决议未接线）⇒ 本分支不可达。
+		// 会拒绝）。P3 已接线：rm.payerID 由 guardPipeline 的 ResolvePayer 每请求写
+		// 一次（> 0 = 组织付款），本分支是 payer_kind/payer_id 的**唯一**出生点。
 		if rm.payerID > 0 {
 			kind := payerKindOrg
 			id := rm.payerID // 拷贝：出生快照不得随 rm 后续变化

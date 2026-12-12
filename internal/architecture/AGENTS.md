@@ -131,7 +131,7 @@ var _ = pkg.T(T{})         // ❌ 假绿：defined type 与底层类型之间恒
 | `payer_write_site_gate_test.go` | 本包 | **`usage_logs.payer_kind/payer_id` 全仓只有一个出生落值点**（`proxy.logWithCtx`）：声明/赋值/取址三类形态精确相等；结算侧永不重解析（K2）。行为门抓不到「同值第二写点」，故用 AST 卡 |
 | `sentinel_single_source_gate_test.go` | 本包 | 错误哨兵单源（同一语义只许一个哨兵定义，禁止跨包复写文案） |
 | `rulepersist_edge_test.go` | 本包 | `internal/scheduler` 生产侧**不得** import `rulepersist`（`testFixtureAllow` 放宽了测试侧，矩阵看不见，必须独立读 import 块） |
-| `internal/repository/settle_org_lock_order_internal_test.go` | repository | **org 结算语句锁序形状**（K7′）：`org_pre AS MATERIALIZED … FOR KEY SHARE` 必须在 `budgeted` 之前、依赖 `wallet_pre`、且被 `budgeted` 恒真依赖；桶键 `payer_id % $2 = $3` + 白名单 `payer_kind='org'`。删任一锚 = `settle × ReplaceOrgMembers` 确定性 ABBA（真库 40P01） |
+| `internal/repository/settle_org_lock_order_internal_test.go` | repository | **org 结算语句锁序形状**（K7′）：`org_lock_anchor AS MATERIALIZED … FOR KEY SHARE` 必须在 `budgeted` 之前、依赖 `wallet_pre`、且被 `budgeted` 恒真依赖；桶键 `payer_id % $2 = $3` + 白名单 `payer_kind='org'`。删任一锚 = `settle × ReplaceOrgMembers` 确定性 ABBA（真库 40P01） |
 | `internal/repository/org_repo_lock_order_test.go` | repository | P1 替换写（members/grants）**第一条语句**必须是 `lockOrganization`（`organizations FOR UPDATE`），且该语句只许有这一次调用 |
 | `internal/service/org_fund_lock_order_test.go` | service | **资金写事务只有两种锚点形态**：`orgFundPolicyTx`（事务首语句 `LockOrganization`）与 `orgFundWalletTx`（**不得**调 `LockOrganization`，钱包先行）；写入口必须用对形态（credit/debit/write_off→wallet；reset/成员额度→policy）。禁止第三种锁序 |
 | `internal/proxy/pipeline_shortcircuit_gate_test.go` | proxy | **`EffectiveMultiplier` 在 pipeline 恰一个调用点且必须在 `if needMult` 分支体内**（K13 短路：健康用户零额外调用；放进实参位 = 急切求值，全包行为测试仍绿） |
