@@ -484,6 +484,36 @@
     客户端还会拿到原文。要按码加重惩罚请在控制台加规则。
     `streamTruncated.content/code` 字段名不可改：`statusOf` 有按字段名 `StatusCode`
     的反射兜底，改成 StatusCode 会让关闭码被当成 HTTP 状态。
+  - **in-band 输入内容类错误码 ⇒ 4xx（不换号、不冷却）**（spec
+    `inband-input-error-kind`）：上游在流内投递的载荷带**已知码**（当前 6 个输入内容
+    类码，如 `context_length_exceeded`）时，同一请求换任何账号都会同样失败，因此
+    归类 4xx/400 并放过账号。三条硬约束：
+    ① **码表只有一份**，在 SDK 的 `codexsdk.UpstreamStatusForCode`；网关唯一入口是
+    `sdkbridge.UpstreamCodeStatus`（本包**不** import SDK——`boundary_gate_test.go`
+    的门，**也禁止**在 proxy 复制码集/写第二套 switch）。
+    ② `sserelay.PayloadError` 带 `Code`（内层 `error.code` 优先，缺失回退顶层
+    `code`），只服务网关侧归类，**不进** `RawJSON`/客户端错误体（§6）。
+    ③ 归因与出口共用同一判据：`classifyStreamFailure` 序 1 **码优先于 status**
+    （命中 ⇒ `failureFromStatus(码表状态)`；未命中 ⇒ 维持 `{0,5xx,5xx}` 并**直接
+    返回，绝不回落 `statusOf`**——未知即"上游坏了"，保留换号），序 2–5 也走
+    `failureFromStatus`（状态→档的唯一映射，别新增第二套 switch）；8 处未提交出口
+    （`caller_anthropic` / `caller_chat` / `caller_converted` / `caller_gemini` /
+    `caller_images` / `caller_images_stream` / `caller_responses` /
+    `codex_responses_http`）一律 `upstreamStatusOf(err)`（码表状态，否则 `statusOf`；
+    `caller_images_stream` 外层仍经 `streamUpstreamStatus` 归一，状态来源同为
+    `upstreamStatusOf`），
+    **body 不变**（§5.4：codex 车道仍透传 `PayloadError.RawJSON`，其余仍是既有信封）。
+    用例锚：`inband_input_code_test.go` 的 `TestInbandInputCodeNoFailover`（A10 已知码
+    ⇒ 1 次尝试/4xx|400/不冷却/400+上游 message；A11 无码子用例 ⇒ 仍 5xx 且仍换号）、
+    `TestInbandInputCodeCommittedPath`（**已提交面 = 线上唯一观测形态**：spec §3 的 13 条
+    `err_logs` 全部 `commit_state=sent_ambiguous`——已提交 + 已知码 ⇒ `err_logs 4xx|400`、
+    `commit_state=sent_ambiguous` 可计费、不冷却；无 code 对照 ⇒ `5xx|0` + 仍冷却）、
+    `stream_failure_test.go` 的 `TestClassifyPayloadFailure` / `TestUpstreamStatusOf`、
+    `pkg/sserelay/payload_test.go` 的 `TestPayloadCode`。
+    **非目标**：账号/用量/容量类码（`usage_limit_reached` / `insufficient_quota` /
+    `server_is_overloaded` / `model_not_found` / workspace 类）仍走 5xx/429 现状；
+    probe 面的两张码集（`domain.declRequestCodes` / `probe.probeErrorCodes`）回答的是
+    「端点可用性/可回显白名单」，与本码表**不合并、不互相引用**。
   - `applyBilling` 的工具分量只在模型解析成功之后查（无价早退不再查表），单类工具靠
     该行价格指针、多类取均值快照；行缺失/错 mode 一律"免费 + NULL 快照"，**不做运行时兜底**。
 - **`usage_logs.total_tokens` 只有 buildLog 一个计算点**（spec `2026-12-07-stats-cache-accounting`

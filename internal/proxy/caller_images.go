@@ -134,7 +134,7 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 			if exit == streamExitUncommitted {
 				// 未提交 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
 				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
-				return statusOf(err), nil, false, markGatewayBudget(ctx, err)
+				return upstreamStatusOf(err), nil, false, markGatewayBudget(ctx, err)
 			}
 			// 已提交 / 写失败：唯一归因（§3 序 0a–0c + 1–5）。
 			f := streamFailureOf(ctx, exit, err)

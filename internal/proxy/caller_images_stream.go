@@ -150,7 +150,7 @@ func (p *Proxy) streamImageGeneration(ctx context.Context, w http.ResponseWriter
 			genErr = markGatewayBudget(ctx, genErr)
 			// 账号级终止（sdkbridge.IsFatal）不在这里特判：分类归循环的 account-fatal
 			// 分支，换不换由 typed retry matrix 裁决（零交付才允许）。
-			return streamUpstreamStatus(statusOf(genErr)), upstreamBody(genErr), false, genErr
+			return streamUpstreamStatus(upstreamStatusOf(genErr)), upstreamBody(genErr), false, genErr
 		default: // 写失败 / 已提交
 			if out.Committed() {
 				writeClientStreamError(out, domain.FormatOpenAIImages, genErr, false)

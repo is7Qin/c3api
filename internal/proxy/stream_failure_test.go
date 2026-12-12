@@ -7,6 +7,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -84,6 +85,109 @@ func TestClassifyStreamFailureFiveSteps(t *testing.T) {
 		require.Zero(t, f.Status)
 		require.Empty(t, f.Message)
 		require.Nil(t, f.message(), "空 message ⇒ NULL（不留空串）")
+	})
+}
+
+// statusFieldCarrier 只暴露 `StatusCode` **字段**（无 StatusCode() 方法）：钉住
+// statusOf 的反射兜底分支在 upstreamStatusOf 的回落路径上仍然有效（SDK 的
+// *HTTPError 就是这种"字段而非方法"的形态）。
+type statusFieldCarrier struct{ StatusCode int }
+
+func (e statusFieldCarrier) Error() string { return "upstream HTTP error" }
+
+// TestClassifyPayloadFailure 序 1 的**码优先**归类（spec-inband-input-error-kind
+// §5.2 / A8）：已知码 ⇒ 码表状态（当前码表全是输入内容类 ⇒ 400/4xx）；码缺失或未知
+// ⇒ 维持 5xx + 状态 0，且**绝不回落 statusOf**（未知即"上游坏了"，保留换号）。
+func TestClassifyPayloadFailure(t *testing.T) {
+	t.Run("已知码 context_length_exceeded ⇒ 400/4xx/4xx", func(t *testing.T) {
+		f := classifyStreamFailure(&sserelay.PayloadError{
+			Type: "server_error", Message: inbandOverloadMsg, Code: "context_length_exceeded",
+		})
+		require.Equal(t, domain.Err4xx, f.ET, "输入内容类码归 4xx（不换号、不冷却）")
+		require.Equal(t, rule.Kind4xx, f.Kind)
+		require.Equal(t, 400, f.Status, "状态来自 SDK 码表（唯一转发），不是网关臆造")
+		require.Contains(t, f.Message, inbandOverloadMsg, "message 仍取上游原文")
+	})
+
+	t.Run("已知码大小写变体 ⇒ 同一状态", func(t *testing.T) {
+		f := classifyStreamFailure(&sserelay.PayloadError{Message: "m", Code: "Content_Policy_Violation"})
+		require.Equal(t, rule.Kind4xx, f.Kind)
+		require.Equal(t, 400, f.Status, "码表大小写不敏感（SDK 侧归一）")
+	})
+
+	t.Run("码缺失 ⇒ 0/5xx/5xx（BASE 行为）", func(t *testing.T) {
+		f := classifyStreamFailure(&sserelay.PayloadError{Type: "server_error", Message: inbandOverloadMsg})
+		require.Equal(t, domain.Err5xx, f.ET)
+		require.Equal(t, rule.Kind5xx, f.Kind)
+		require.Zero(t, f.Status)
+	})
+
+	t.Run("未知码 ⇒ 0/5xx/5xx（未命中码表即上游坏了）", func(t *testing.T) {
+		f := classifyStreamFailure(&sserelay.PayloadError{Message: inbandOverloadMsg, Code: "usage_limit_reached"})
+		require.Equal(t, domain.Err5xx, f.ET, "账号/用量类码不在本切片范围内")
+		require.Equal(t, rule.Kind5xx, f.Kind)
+		require.Zero(t, f.Status)
+	})
+
+	t.Run("码缺失 + 状态载体(503) ⇒ 仍 0/5xx（不回落 statusOf）", func(t *testing.T) {
+		f := classifyStreamFailure(statusCarryingPayload{err: &sserelay.PayloadError{Message: inbandOverloadMsg}})
+		require.Equal(t, domain.Err5xx, f.ET)
+		require.Zero(t, f.Status, "序 1 未命中码表即返回：不得再问 statusOf")
+	})
+
+	t.Run("已知码 + 状态载体(503) ⇒ 400（码优先于 status）", func(t *testing.T) {
+		f := classifyStreamFailure(statusCarryingPayload{err: &sserelay.PayloadError{
+			Message: inbandOverloadMsg, Code: "context_length_exceeded",
+		}})
+		require.Equal(t, domain.Err4xx, f.ET, "码比 status 更权威：上游声明的输入类拒绝")
+		require.Equal(t, 400, f.Status)
+	})
+
+	t.Run("包装过的载荷仍能取到码", func(t *testing.T) {
+		err := fmt.Errorf("relay: %w", &sserelay.PayloadError{Message: "m", Code: "invalid_prompt"})
+		f := classifyStreamFailure(err)
+		require.Equal(t, rule.Kind4xx, f.Kind)
+		require.Equal(t, 400, f.Status)
+	})
+}
+
+// TestUpstreamStatusOf 未提交出口的状态取值（spec-inband-input-error-kind §5.4 / A9）：
+// 载荷带已知码 ⇒ 该状态；其余 ⇒ statusOf（BASE 行为）。三组对照：已知码载荷 /
+// 状态载体 / 连接级错误。
+func TestUpstreamStatusOf(t *testing.T) {
+	t.Run("已知码载荷 ⇒ 码表状态（含包装）", func(t *testing.T) {
+		pe := &sserelay.PayloadError{Message: "input too long", Code: "context_length_exceeded"}
+		require.Equal(t, 400, upstreamStatusOf(pe), "已知码 ⇒ 400（不换号、不冷却）")
+		require.Equal(t, 400, upstreamStatusOf(fmt.Errorf("relay: %w", pe)), "错误链上的载荷同样可取")
+	})
+
+	t.Run("状态载体 ⇒ 其状态（方法面与字段反射面）", func(t *testing.T) {
+		require.Equal(t, http.StatusUnprocessableEntity,
+			upstreamStatusOf(&fakeEnvelope{status: http.StatusUnprocessableEntity}), "StatusCode() 方法面")
+		require.Equal(t, http.StatusBadGateway,
+			upstreamStatusOf(&statusFieldCarrier{StatusCode: http.StatusBadGateway}),
+			"StatusCode 字段（指针形态 = SDK *HTTPError 同形：字段而非方法，靠反射兜底）")
+		require.Equal(t, http.StatusServiceUnavailable,
+			upstreamStatusOf(statusFieldCarrier{StatusCode: http.StatusServiceUnavailable}), "值形态同样命中反射兜底")
+	})
+
+	t.Run("连接级/无状态 ⇒ 0", func(t *testing.T) {
+		require.Zero(t, upstreamStatusOf(errors.New("failed to get reader: EOF")), "BASE 行为：连接级返 0")
+		require.Zero(t, upstreamStatusOf(nil), "nil ⇒ 0（不 panic）")
+	})
+
+	t.Run("载荷无码/未知码 ⇒ 回落 statusOf", func(t *testing.T) {
+		require.Zero(t, upstreamStatusOf(&sserelay.PayloadError{Message: "m"}), "无码载荷没有 StatusCode ⇒ 0")
+		require.Zero(t, upstreamStatusOf(&sserelay.PayloadError{Message: "m", Code: "usage_limit_reached"}),
+			"未知码不在表里 ⇒ 落回 statusOf")
+		require.Equal(t, http.StatusServiceUnavailable, upstreamStatusOf(statusCarryingPayload{err: errors.New("boom")}),
+			"回落路径确实在问 statusOf（载体给 503）")
+	})
+
+	t.Run("已知码 + 状态载体 ⇒ 码表状态优先", func(t *testing.T) {
+		require.Equal(t, 400, upstreamStatusOf(statusCarryingPayload{err: &sserelay.PayloadError{
+			Message: "m", Code: "cyber_policy",
+		}}), "与 classifyStreamFailure 序 1 同一判据：码优先于 status")
 	})
 }
 
