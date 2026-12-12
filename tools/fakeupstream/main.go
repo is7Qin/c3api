@@ -281,29 +281,48 @@ func splitKeys(s string) map[string]bool {
 	return out
 }
 
-// failIfInjected 命中注入 key 则直接写 400/429/500 并返回状态码（0 = 未命中）。
+// injectedStatus 注入命中的**唯一判据**（命中即记审计并返回该状态码，0 = 未命中）。
+// 形状不属于判据：同一份命中由各协议面的写手决定（`failIfInjected` = OpenAI 形状，
+// `failIfInjectedGemini` = google 信封），这样"哪个 key 注入哪个状态"只有一份实现。
 // 注入拒绝同样入审计（真实账目：该请求确实到达了本上游、由该 key 归因）。
-func failIfInjected(w http.ResponseWriter, r *http.Request, f429, f500, f400 map[string]bool) int {
+func injectedStatus(r *http.Request, f429, f500, f400 map[string]bool) int {
 	key := upstreamKey(r)
 	switch {
 	case f429[key]:
 		audit.add(r, nil, http.StatusTooManyRequests)
+		return http.StatusTooManyRequests
+	case f500[key]:
+		audit.add(r, nil, http.StatusInternalServerError)
+		return http.StatusInternalServerError
+	case f400[key]:
+		audit.add(r, nil, http.StatusBadRequest)
+		return http.StatusBadRequest
+	}
+	return 0
+}
+
+// failIfInjected 命中注入 key 则直接写 400/429/500 并返回状态码（0 = 未命中）。
+// 体是 **OpenAI 形状**（`{"error":{"message","type"}}`）——chat/responses/messages/
+// images 四个面向的既有用例依赖它。gemini 面用 `failIfInjectedGemini`：同一个状态码
+// 必须是 google 信封，否则客户端（与网关的 gemini 错误面）拿到的是别的协议的错误体。
+func failIfInjected(w http.ResponseWriter, r *http.Request, f429, f500, f400 map[string]bool) int {
+	switch code := injectedStatus(r, f429, f500, f400); code {
+	case 0:
+		return 0
+	case http.StatusTooManyRequests:
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write([]byte(`{"error":{"message":"injected 429","type":"rate_limit_error"}}`))
 		return http.StatusTooManyRequests
-	case f500[key]:
-		audit.add(r, nil, http.StatusInternalServerError)
+	case http.StatusInternalServerError:
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"error":{"message":"injected 500","type":"server_error"}}`))
 		return http.StatusInternalServerError
-	case f400[key]:
-		audit.add(r, nil, http.StatusBadRequest)
+	default:
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":{"message":"injected 400","type":"invalid_request_error"}}`))
 		return http.StatusBadRequest
 	}
-	return 0
 }

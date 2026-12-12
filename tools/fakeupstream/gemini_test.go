@@ -2,6 +2,7 @@
 package main
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -99,3 +100,73 @@ func TestGeminiHandler_rejectsUnknownActionAndInjection(t *testing.T) {
 	require.Equal(t, 429, rec.Code)
 	require.Contains(t, rec.Body.String(), "injected 429")
 }
+
+// TestGeminiHandler_injectionUsesGoogleEnvelope A8：注入的**形状按客户端协议**给
+// ——gemini 面是 google 信封（code/message/status），不是 OpenAI 的
+// `{"error":{"message","type"}}`。三态的状态词与 google 一致，且三端点（generate/
+// stream/countTokens）同形；凭据头三写法（Bearer / x-api-key / X-Goog-Api-Key）都能
+// 命中同一个注入 key（`upstreamKey` 唯一判据）。
+func TestGeminiHandler_injectionUsesGoogleEnvelope(t *testing.T) {
+	const key = "sk-bad"
+	for _, tc := range []struct {
+		status int
+		word   string
+		opts   geminiOpts
+	}{
+		{http.StatusTooManyRequests, "RESOURCE_EXHAUSTED", geminiOpts{f429: map[string]bool{key: true}}},
+		{http.StatusInternalServerError, "INTERNAL", geminiOpts{f500: map[string]bool{key: true}}},
+		{http.StatusBadRequest, "INVALID_ARGUMENT", geminiOpts{f400: map[string]bool{key: true}}},
+	} {
+		for _, path := range []string{
+			"/v1beta/models/gemini-2.5-pro:generateContent",
+			"/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+			"/models/gemini-2.5-pro:countTokens",
+		} {
+			for _, header := range []string{"Authorization", "x-api-key", "X-Goog-Api-Key"} {
+				req := httptest.NewRequest("POST", path, strings.NewReader(`{"contents":[]}`))
+				if header == "Authorization" {
+					req.Header.Set(header, "Bearer "+key)
+				} else {
+					req.Header.Set(header, key)
+				}
+				rec := httptest.NewRecorder()
+				geminiHandler(rec, req, tc.opts)
+
+				require.Equal(t, tc.status, rec.Code, "%s %s %s", path, header, rec.Body.String())
+				require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+				body := rec.Body.String()
+				require.Equal(t, tc.status, int(gjson.Get(body, "error.code").Int()), "google 信封 code：%s", body)
+				require.Equal(t, tc.word, gjson.Get(body, "error.status").String(), "google 状态词：%s", body)
+				require.NotEmpty(t, gjson.Get(body, "error.message").String(), body)
+				require.False(t, gjson.Get(body, "error.type").Exists(),
+					"gemini 面不得回 OpenAI 形状（error.type）：%s", body)
+			}
+		}
+	}
+}
+
+// TestOpenAIFacesInjectionShapeUnchanged A8 的反面：非 gemini 面（chat）的注入体
+// **逐字节不变**。既有用例只断言了状态码/片段，这里把整份 OpenAI 形状钉住——改
+// gemini 分派不许把 chat 的注入体一起换掉。
+func TestOpenAIFacesInjectionShapeUnchanged(t *testing.T) {
+	const key = "sk-bad"
+	for _, tc := range []struct {
+		status int
+		body   string
+		opts   failMaps
+	}{
+		{http.StatusTooManyRequests, `{"error":{"message":"injected 429","type":"rate_limit_error"}}`, failMaps{429: map[string]bool{key: true}}},
+		{http.StatusInternalServerError, `{"error":{"message":"injected 500","type":"server_error"}}`, failMaps{500: map[string]bool{key: true}}},
+		{http.StatusBadRequest, `{"error":{"message":"injected 400","type":"invalid_request_error"}}`, failMaps{400: map[string]bool{key: true}}},
+	} {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		require.Equal(t, tc.status, failIfInjected(rec, req, tc.opts[429], tc.opts[500], tc.opts[400]))
+		require.Equal(t, tc.status, rec.Code)
+		require.Equal(t, tc.body, rec.Body.String(), "chat 面注入体必须逐字节不变")
+	}
+}
+
+// failMaps 让上表按状态码取注入 map（三个 map 不同时非空，与 main 的 flag 同形）。
+type failMaps map[int]map[string]bool

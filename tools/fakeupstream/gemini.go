@@ -50,7 +50,7 @@ var geminiActions = map[string]bool{
 
 // geminiHandler `[v1beta/]models/{model}:{action}` 的上游实现。
 func geminiHandler(w http.ResponseWriter, r *http.Request, o geminiOpts) {
-	if code := failIfInjected(w, r, o.f429, o.f500, o.f400); code != 0 {
+	if code := failIfInjectedGemini(w, r, o.f429, o.f500, o.f400); code != 0 {
 		return
 	}
 	model, action, ok := parseGeminiPath(r.URL.Path)
@@ -165,4 +165,25 @@ func writeGeminiError(w http.ResponseWriter, status int, message, statusWord str
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]any{"code": status, "message": message, "status": statusWord},
 	})
+}
+
+// failIfInjectedGemini gemini 面的注入写手：判据复用 `injectedStatus`（同一份
+// "哪个 key 注入哪个状态"），**形状按客户端协议给 google 信封**——注入是用来模拟
+// 「上游这么答」的，google 客户端解不动 OpenAI 形状的错误体，网关的 gemini 错误面
+// 也会把它当不可解析的体透传（e2e 断言会落在错的形状上）。
+//
+// 状态词与 google 一致：429 RESOURCE_EXHAUSTED / 500 INTERNAL / 400 INVALID_ARGUMENT。
+func failIfInjectedGemini(w http.ResponseWriter, r *http.Request, f429, f500, f400 map[string]bool) int {
+	code := injectedStatus(r, f429, f500, f400)
+	switch code {
+	case 0:
+		return 0
+	case http.StatusTooManyRequests:
+		writeGeminiError(w, code, "injected 429", "RESOURCE_EXHAUSTED")
+	case http.StatusInternalServerError:
+		writeGeminiError(w, code, "injected 500", "INTERNAL")
+	default:
+		writeGeminiError(w, code, "injected 400", "INVALID_ARGUMENT")
+	}
+	return code
 }
