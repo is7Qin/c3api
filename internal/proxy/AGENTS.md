@@ -603,12 +603,23 @@
 - **用例红时先读诊断**：`requireH7ZeroFrameOutcome` 的失败信息带
   `outcomes=N observationRejected=N 落库行{error_type, commit_state}`（无行标
   `no-row`），「走了 0a / 0c / 未提交 / `emitCodexOutcome` 的 Validate 早退」四种可能
-  一眼可辨——不必再靠 overlay 反推出口。`observationRejected` 是**正向**信号：codex
-  出口的 Validate 早退（`emitCodexOutcome`）与 `observeDispatchOutcome` 的
-  Complete/Cancel 拒收共用 `(*Proxy).noteObservationRejected` 这**一个**实现（计数 +
-  同一句 `dispatch observation rejected outcome` Warn、同一字段集）——过去前者既不计数
-  也不 Warn，计数器在该出口结构性恒 0（有断言、无实现；复审 M2）。新增拒收出口必须走
-  这个函数，不许各抄一份计数/文案。
+  一眼可辨——不必再靠 overlay 反推出口。`observationRejected` 是**正向**信号。
+- **`observationRejected` = 观测面拒收总数（四个出口 + 一个实现）**：一律走
+  `(*Proxy).noteObservationRejected`（计数 + 同一句 `dispatch observation rejected
+  outcome` Warn、同一字段集），**不许**各抄一份计数/文案：① `observeDispatchOutcome`
+  （handled=true 终态的 Complete/Cancel 拒收）；② `observeDispatchFailure`
+  （handled=false 分类缝的 Complete/Cancel 拒收）；③ `emitCodexOutcome` 与
+  ④ `emitSearchOutcome` 的 Validate 早退（不经观测器、自己先校验，失败即 return）。
+  ② **今天可达、不是理论缺口**：`code` 是上游状态码原样——7 个流式站点的
+  `streamUpstreamStatus` 只归一 2xx-非-200（3xx 原样透传），images 非流式更连归一都
+  不做（`ImagesRaw` 的 `resp.StatusCode` 原样 return），而 `AttemptOutcome.Validate()`
+  拒收 1xx/3xx/>599 ⇒ `_ =` 时期这条缝既不计数也不 Warn，该尝试在 flow/quality 面上
+  直接消失（整支复审 Minor-1）。实测（整支 Minor 收口报告）：流式 chat + 上游 304 ⇒
+  `rejected=1`、flow 零行。**非流式 chat/responses 不走这条腿**：`rawJSON` 把「非 200
+  且 <400」归一到 502，那条腿的 outcome 恒合法。②的 Cancel 侧只经防御性的非法
+  carried usage 触发（提取侧已钳非负）。**边界**：`reportFormatOutcome`/
+  `reportWSOutcome` 的 Validate 早退把错误**返回给调用方**（不是观测面拒收；
+  gemini/WS 三处调用点目前 `_ =` 忽略，属既有的报告面契约缺口，不在本计数承诺内）。
 
 ## 边界
 
@@ -631,6 +642,8 @@
 
 ```bash
 go test ./internal/proxy/ -count=1
+# 观测面拒收计数（四出口同一实现：handled=true 与分类缝的 Complete/Cancel + codex/search 的 Validate 早退）
+go test ./internal/proxy/ -run 'TestPipelineObserver' -count=1
 # gemini 客户端面（A4a/A5/A6/A10–A12/A15/A16/A18）
 go test ./internal/proxy/ -run 'TestGemini|TestEnvelope|TestSelectErrorGemini|TestConvertedStreamBody|TestModelVersionPathTable' -count=1
 # gemini 原生直通车道（spec gemini-native-passthrough A1–A5/A11/A12：字节直通 + 两种编码 +

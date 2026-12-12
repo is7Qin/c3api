@@ -113,12 +113,12 @@ func (p *Proxy) observeDispatchOutcome(ctx context.Context, outcome AttemptOutco
 // 终态 attempt 在 quality/flow 记账里无声消失之前，必须留下两处可查痕迹——
 // /api/admin/ops/workers 的 rejected 计数与一条 Warn（同一句文案、同一字段集）。
 //
-// 为什么要抽成唯一实现：拒收出口不止一个。除了本文件的 Complete/Cancel 拒收，
-// codex 出口（emitCodexOutcome，codex_responses_http.go）在交给观测面**之前**
-// 自己先 Validate 一次、失败即 return——那条路径过去既不计数也不 Warn，于是
-// 「计数 = 观测面拒收总数」这个不变量被拆散，诊断串里的 observationRejected 在
-// 该出口结构性恒 0（实现不了的承诺）。两处必须共用本函数：痕迹的口径只有一份，
-// 新增出口也必须走这里，而不是各自抄一遍计数与文案。
+// 为什么要抽成唯一实现：拒收出口不止一个，**四个**都已接管——①
+// observeDispatchOutcome（handled=true 终态）；② observeDispatchFailure
+// （handled=false 分类出口：状态码原样进来，1xx/3xx/>599 会被 Validate 拒收）；
+// ③ emitCodexOutcome 与 ④ emitSearchOutcome 的 Validate 早退（不经观测器、
+// 自己先校验、失败即 return）。少一个，「计数 = 观测面拒收总数」就重新被拆散；
+// 新增拒收出口必须走这里，不许各抄一份计数与文案。
 //
 // 控制流不变：调用方各自 return/继续，本函数只记事实（不返回错误、不 panic、
 // 不碰 outcome 的任何字段）。logger 未装配时仍然计数（logx 的 nil 接收者安全，
@@ -482,16 +482,29 @@ func (p *Proxy) beginDispatch(ctx context.Context, sel *api.Selection, attempt a
 // path (rule punish gating), so health is nil here. Caller-collected usage/TTFT
 // written on the uncommitted exit (withCarriedUsage) are overlaid so a
 // pre-commit stream failure keeps the partial usage it already saw (§3.7).
+//
+// 拒收（Validate 失败）不向上传播——观测面不是请求成败的责任人——但也**不得
+// 静默**：两条出口都走 noteObservationRejected（计数 + Warn），否则「计数 =
+// 观测面拒收总数」恰好在这条缝上失效。这条缝今天可达（不是理论缺口）：code 是
+// 上游状态码原样进来——streamUpstreamStatus 只把 2xx-非-200 归一 502，其余
+// （含 1xx/3xx）原样透传，非流式 images 站点连归一都不做——而
+// AttemptOutcome.Validate 拒收 1xx/3xx/>599。
 func (p *Proxy) observeDispatchFailure(ctx context.Context, d *dispatchObservation, code int) {
 	if d == nil || d.observer == nil {
 		return
 	}
 	if dispatchClientCancel(ctx, code) {
-		_ = d.observer.Cancel(withCarriedUsage(dispatchFailureOutcome(d.base, 0, true, true), d))
+		outcome := withCarriedUsage(dispatchFailureOutcome(d.base, 0, true, true), d)
+		if err := d.observer.Cancel(outcome); err != nil {
+			p.noteObservationRejected(outcome, err)
+		}
 		return
 	}
 	terminal := code != 0 && code != http.StatusTooManyRequests
-	_ = d.observer.Complete(withCarriedUsage(dispatchFailureOutcome(d.base, code, false, terminal), d), nil)
+	outcome := withCarriedUsage(dispatchFailureOutcome(d.base, code, false, terminal), d)
+	if err := d.observer.Complete(outcome, nil); err != nil {
+		p.noteObservationRejected(outcome, err)
+	}
 }
 
 // withCarriedUsage overlays caller-collected usage/TTFT (written by the

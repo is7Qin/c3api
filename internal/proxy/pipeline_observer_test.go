@@ -15,6 +15,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -126,10 +127,12 @@ func TestFailoverPipeline_handledTruePerformsNoSharedCleanup(t *testing.T) {
 // ⇒ Validate 拒收），断言：记录一次 Warn（account_id/result/commit/错误文本）、
 // 不 panic、不阻断（非法丢弃不毒化观测器，随后的合法 outcome 仍正常完成）。
 //
-// 两个拒收出口都必须留下**同一份**痕迹（计数 + 同一句 Warn）：①本函数的
-// Complete 拒收；②codex 出口 emitCodexOutcome 自己的 Validate 早退——那条路径
-// 不经 AttemptObserver，过去既不计数也不 Warn，于是诊断面的 observationRejected
-// 在 codex 出口结构性恒 0（有断言、无实现）。
+// 四个拒收出口都必须留下**同一份**痕迹（计数 + 同一句 Warn）：①
+// observeDispatchOutcome 的 Complete 拒收；② codex 出口 emitCodexOutcome 与
+// ③ search 出口 emitSearchOutcome 自己的 Validate 早退（都不经 AttemptObserver，
+// 过去既不计数也不 Warn ⇒ 诊断面的 observationRejected 在该出口结构性恒 0，有
+// 断言、无实现）；④ observeDispatchFailure 的两条出口（handled=false 分类缝的
+// Complete/Cancel——上游状态码原样进来，1xx/3xx/>599 会被 Validate 拒收）。
 func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	logOut := filepath.Join(t.TempDir(), "warn.log")
 	logger, err := logx.New("warn", logOut)
@@ -169,20 +172,52 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 		"codex 出口的 Validate 早退也必须计数（否则该出口的诊断面恒 0，承诺兑现不了）")
 	require.Empty(t, flow, "早退仍 return：不落 flow、不惊动观测器")
 
+	// ③ search 出口的 Validate 早退：与 codex 同形（自己先 Validate 再交观测器），
+	// 同一个实现 = 同一个计数与同一句 Warn。
+	emitSearchOutcome(ctx, p, &api.Selection{}, illegal, rule.KindOK, "")
+	require.Equal(t, int64(3), rejectedOf(stats),
+		"search 出口的 Validate 早退也必须计数（否则「计数 = 观测面拒收总数」在这里开洞）")
+	require.Empty(t, flow, "早退仍 return：不落 flow、不惊动观测器")
+
+	// ④ handled=false 分类缝的两条出口（observeDispatchFailure 的 Complete/Cancel）。
+	// Complete 侧今日**可达**（不是理论缺口）：7 个流式站点的 streamUpstreamStatus 只
+	// 归一 2xx-非-200（3xx 原样透传），images 非流式更连归一都不做（ImagesRaw 的
+	// resp.StatusCode 原样 return），而 Validate 拒收 1xx/3xx/>599 ⇒ 上游一个 304
+	// 就能让该尝试在 flow/quality 面上彻底消失。（非流式 chat/responses 不走这条腿：
+	// rawJSON 把「非 200 且 <400」归一 502。）
+	p.observeDispatchFailure(ctx, &dispatchObservation{observer: obs, base: base}, http.StatusNotModified)
+	require.Equal(t, int64(4), rejectedOf(stats),
+		"分类缝的 Complete 拒收也必须计数（上游 3xx 会走到这里）")
+	require.Empty(t, flow, "拒收仍不落 flow（控制流不变：不向上传播）")
+
+	// Cancel 侧：outcome 由合法 base + 固定编码构造（client_cancel/not_sent/terminal
+	// 恒合法），唯一能让 Validate 拒收的是防御性的非法 carried usage（提取侧已钳
+	// 非负 ⇒ 这条腿是防御腿，但仍不许静默）。
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	p.observeDispatchFailure(cancelled,
+		&dispatchObservation{observer: obs, base: base, carriedUsage: AttemptUsage{InputTokens: -1}}, 0)
+	require.Equal(t, int64(5), rejectedOf(stats),
+		"分类缝的 Cancel 拒收也必须计数（不许再出现第二处 `_ =` 静默吞掉）")
+	require.Empty(t, flow, "拒收仍不落 flow")
+
 	p.observeDispatchOutcome(ctx, wsOutcomeForSuccess(base, nil, usageTuple{}), nil)
 	require.Len(t, flow, 1, "非法丢弃不得毒化观测器：随后的合法 outcome 仍正常完成")
-	require.Equal(t, int64(2), rejectedOf(stats), "合法 outcome 不得增加被拒计数")
+	require.Equal(t, int64(5), rejectedOf(stats), "合法 outcome 不得增加被拒计数")
 
 	data, err := os.ReadFile(logOut)
 	require.NoError(t, err)
 	logged := string(data)
 	require.Contains(t, logged, "dispatch observation rejected outcome", "非法 outcome 必须留痕（不静默）")
-	require.Equal(t, 2, strings.Count(logged, "dispatch observation rejected outcome"),
-		"两处拒收共用同一份实现 ⇒ 两条 Warn 文案相同（不各写一句）")
+	require.Equal(t, 5, strings.Count(logged, "dispatch observation rejected outcome"),
+		"四处拒收共用同一份实现 ⇒ 五条 Warn 文案相同（不各写一句）")
 	require.Contains(t, logged, `"account_id":42`, "告警必须可定位到账号")
 	require.Contains(t, logged, `"result":"failed"`)
+	require.Contains(t, logged, `"result":"client_cancel"`, "取消出口的 Warn 与 Complete 出口同一字段集")
 	require.Contains(t, logged, `"commit":"sent_ambiguous"`)
 	require.Contains(t, logged, "sent_ambiguous requires BusinessFrameSent", "告警必须带 Validate 的错误文本")
+	require.Contains(t, logged, "3xx status not allowed", "分类缝的 3xx 拒收带 Validate 错误文本")
+	require.Contains(t, logged, "usage tokens must be >=0", "取消出口的拒收同样带 Validate 错误文本")
 }
 
 // TestPipelineObserverRejectedCountsWithoutLogger 计数与 Warn 解耦：logger 未

@@ -57,6 +57,11 @@ func emitSearchOutcome(ctx context.Context, p *Proxy, sel *api.Selection, o Atte
 		return
 	}
 	if err := o.Validate(); err != nil {
+		// 早退照样 return（控制流不变），但**不得静默**：本出口与 codex 出口
+		// （emitCodexOutcome）同形——不经观测器、自己先 Validate，失败即丢；
+		// 痕迹同样走 noteObservationRejected，否则「计数 = 观测面拒收总数」在这里
+		// 又开一个口子（ObservationRejected 恒 0 的同类承诺）。
+		p.noteObservationRejected(o, err)
 		return
 	}
 	var health *AttemptHealthEvent
