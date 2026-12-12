@@ -127,7 +127,7 @@ go test -tags e2e -run '^TestBillingE2E$' ./tools/e2e -count=1 -v -timeout 900s
 ## 单进程全套（CI 形态）与分钟边界竞态（P1 fix2）
 
 - **CI 形态 = 单命令单进程全套**：`go test -tags e2e -count=1 -timeout 20m ./tools/e2e`
-  （6 个业务 e2e 同进程串行）。**不改为逐 Test 独立进程**——独立进程只降低分钟边界
+  （7 个业务 e2e 同进程串行）。**不改为逐 Test 独立进程**——独立进程只降低分钟边界
   竞态的触发概率，不消除 Test 内/产品视图内的竞态，还会掩盖真实缺口（诊断报告结论）。
 - P1 fix2 只做**测试侧结构性修复**（不弱化/不删断言、不用 sleep/重试掩盖）：
   `TestIntelligentRoutingE2E` 的 4a→4b 收敛链把两个质量镜像分开等待与断言
@@ -211,3 +211,13 @@ go test -tags e2e -run '^TestBillingE2E$' ./tools/e2e -count=1 -v -timeout 900s
 - **性能 1.3x 仅报告验收**（对比 06e21762 的 6 e2e 中位 294.77s），不进 CI 硬时间门禁；
   CI 只做功能 PASS。每 run 构建一次、无新增 sleep。
 - 不改生产代码/config schema；不新增外部 Go 依赖；testify 只用 `require`。
+
+## 场景清单增量（gemini 原生直通）
+
+- `gemini_native_e2e_test.go`（`TestGeminiNativePassthroughE2E`）：真实二进制 + 真实桩
+  进程对上 gemini 客户端面——`alt=sse` 帧数/末帧 `finishReason`+累计 usage、
+  `:countTokens` 的确定性 `totalTokens` 与**零 usage 行**、`X-Goog-Api-Key` 与
+  `Authorization` 等价、桩注入 400 的 google 信封与 `:countTokens` 原文透传。
+- 「零 usage 行」用**同 user 分片队列 FIFO** 证明（countTokens 之后再发一次计费调用，
+  等它的行落库后总数仍等于预期 ⇒ countTokens 若曾排队也早已落库），**不加 sleep**；
+  同理所有落库等待走 `pollUntil`。
