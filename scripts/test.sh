@@ -58,6 +58,14 @@ fi
 go test -p "$p" -timeout 20m "$@" ./...
 go test -tags perf -p 1 -timeout 20m "$@" -run '^TestPerfGateToolSchemaHotPath$' ./internal/protoconv
 
+# internal/billing 的 `perf` 资产（X5/X18：组织倍率路径 tripwire）只被这一处
+# **编译**：-run '^$' 不跑用例/基准（不付 ~17 s 的数值测量，避免机器噪声假红），但
+# 让 `go test -tags perf` 的编译面进 CI。Y1 把耗时 tripwire 移出本脚本后，唯一
+# 检查者只剩注释与手工 `-gcflags='-m=2'`；不编译 = 文件腐烂（引用消失符号/基准签名
+# 漂移）时没有任何红灯。数值判据仍只在专项/手工跑：
+#   go test -tags perf -p 1 -run '^TestO2OrgMultiplierPerfTripwire$' ./internal/billing
+go test -tags perf -timeout 5m "$@" -run '^$' ./internal/billing
+
 # TestPoolBuildPerSessionCost is the same shape for the codex session pool: the
 # per-session build cost must stay K-independent (ratio <= 2) plus a 6 us/session
 # magnitude tripwire. Its timing criteria, too, only run in the single pass below,
