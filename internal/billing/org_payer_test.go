@@ -7,7 +7,8 @@ package billing
 // 付款主体决议（K4）与 org 车道门控（K7）的单元门禁（spec 2026-12-12-org-shared-balance
 // §5/§7/§11）：
 //   - ResolvePayer 真值表逐格（含 kill switch、无钱包、余额<=0、额度两态、视图 nil
-//     的 fail-closed）；
+//     的 fail-closed；**disabled × 成员未开启组织余额 × fallback 两态**——行序要求
+//     「开关先于 kill switch」，反序会把个人付款打成 402，P3 裁决 P1-1）；
 //   - hasOrgs 语义 = 「存在任何组织记录」（**不得**收窄成「存在 active 组织」）；
 //   - SetOrg 定向刷新不污染同号 user 的余额快照（review-funds A3）；
 //   - org 是既有 drain 循环的第三个 phase，`hasOrgs=false` 时零调用（未启用零成本）。
@@ -64,6 +65,19 @@ func TestResolvePayerTruthTable(t *testing.T) {
 			name: "成员但不用组织余额", load: fakeBalLoader{
 				om: member(true), ofm: fund(false, false, 0, 0), ow: map[int64]int64{orgID: 1000}},
 			want: 0, wantOK: true, why: "use_org_balance=false ⇒ 个人（默认关）",
+		},
+		{
+			name: "disabled_成员未开启组织余额_fallback_false", load: fakeBalLoader{
+				om: member(false), ofm: fund(false, false, 0, 0), ow: map[int64]int64{orgID: 1000}},
+			want: 0, wantOK: true,
+			why: "spec §5 第 2 行（开关）先于第 3 行（kill switch）：组织 disabled 且成员从未开过组织余额 ⇒ 个人付款放行，" +
+				"kill switch 只该停组织付款，不得把成员的个人付款打成 402（P3 裁决 P1-1）",
+		},
+		{
+			name: "disabled_成员未开启组织余额_fallback_true", load: fakeBalLoader{
+				om: member(false), ofm: fund(false, true, 0, 0), ow: map[int64]int64{orgID: 1000}},
+			want: 0, wantOK: true,
+			why: "disabled + 开关关 ⇒ (0,true) 个人（fallback 只在成员已选择组织付款时才有意义）",
 		},
 		{
 			name: "正常组织付款", load: fakeBalLoader{

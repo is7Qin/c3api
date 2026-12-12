@@ -111,11 +111,17 @@ func (b *Balances) resolvePayerSlow(userID int64) (int64, bool) {
 			}
 			matched = true
 			fallback = fm[j].fallbackPersonal
-			if !ms[i].OrgActive {
-				continue // kill switch：政策域单一产出方，资金域不装 status
-			}
+			// 行序不可交换（spec §5 冻结：成员/开关 → orgActive → 钱包/余额/额度）：
+			// 「成员显式不用组织余额」必须在 kill switch **之前**判——它是成员的付款
+			// 选择权，与组织是否 disabled 无关。反序的后果：disabled 组织 + 成员从未开
+			// 过组织余额（默认 false）+ fallback_personal=false 会返回 (0,false) ⇒ 402，
+			// 而 spec 要求个人付款放行（kill switch 只该停组织付款，不该停这些成员的
+			// 个人付款；P3 真库裁决 P1-1）。
 			if !fm[j].useOrgBalance {
 				return 0, true // 成员显式不用组织余额 ⇒ 个人
+			}
+			if !ms[i].OrgActive {
+				continue // kill switch：政策域单一产出方，资金域不装 status
 			}
 			wal, ok := v.wallets[ms[i].OrgID]
 			if !ok {
