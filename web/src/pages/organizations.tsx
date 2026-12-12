@@ -17,6 +17,10 @@
 //     刷新不会覆盖用户正在编辑的草稿；
 //   - 三个 mutation 合成**一次确认 + 顺序执行 + 失败即中止**：后端没有跨端点事务，
 //     前端不许「尽力而为」地继续下一步；每步失败都带步骤名渲染错误。
+//
+// 上述四条数据安全判据的**纯逻辑与回归**已抽到 `@/lib/org-draft.ts` +
+// `org-draft.test.ts`（node --test 进 CI）：本页面只保留 React 渲染/交互，不要再把
+// 投影、就绪判据或三连写顺序写回组件（X7 的 P0 修复此前因此零自动化测试）。
 
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -34,52 +38,20 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { toast } from '@/components/ui/toast'
 import { formatDateTime } from '@/components/fmt'
+import {
+  bodyFromAssignments,
+  draftFromDetail,
+  isOrgDraftReady,
+  parseIDList,
+  runOrgSaveSequence,
+  type OrganizationDetailDraft,
+} from '@/lib/org-draft'
 import type { components } from '@/lib/api/schema'
 
 type OrganizationPatchStatus = NonNullable<components['schemas']['OrganizationPatch']['status']>
 type Organization = components['schemas']['Organization']
 
-// assignmentDraft 授予行草稿：group_id 与倍率都按文本编辑（前端只做拆分/拼接，
-// 业务校验在 service：组必须存在、倍率 0..10）。
-type assignmentDraft = { groupId: string; multiplier: string }
-
 const ORGANIZATIONS_QUERY_KEY = ['organizations'] as const
-
-// parseIDList 逗号/空白分隔的 id 文本 → 去重后的 id 数组（空文本 = 空数组）。
-const parseIDList = (text: string): number[] => {
-  const out: number[] = []
-  const seen = new Set<number>()
-  for (const part of text.split(/[\s,]+/)) {
-    if (!part) continue
-    const id = Number(part)
-    if (!Number.isFinite(id) || id <= 0 || seen.has(id)) continue
-    seen.add(id)
-    out.push(id)
-  }
-  return out
-}
-
-// draftFromAssignments 已持久化的授予 → 草稿（null 倍率 = 授予但不改价 → 空文本）。
-const draftFromAssignments = (rows: components['schemas']['OrganizationGroupAssignment'][]): assignmentDraft[] =>
-  rows.map(row => ({
-    groupId: String(row.group_id),
-    multiplier: row.price_multiplier === null || row.price_multiplier === undefined ? '' : String(row.price_multiplier),
-  }))
-
-// bodyFromAssignments 草稿 → 提交体：非法行（group_id 非正整数）直接丢弃（与后端
-// 「非法 group_id ⇒ 400」相比这里只是避免明显的手误；权威校验仍在服务端）。
-const bodyFromAssignments = (drafts: assignmentDraft[]): components['schemas']['OrganizationGroupAssignment'][] => {
-  const out: components['schemas']['OrganizationGroupAssignment'][] = []
-  const seen = new Set<number>()
-  for (const d of drafts) {
-    const id = Number(d.groupId)
-    if (!Number.isFinite(id) || id <= 0 || seen.has(id)) continue
-    seen.add(id)
-    const trimmed = d.multiplier.trim()
-    out.push({ group_id: id, price_multiplier: trimmed === '' ? null : Number(trimmed) })
-  }
-  return out
-}
 
 export default function Organizations() {
   const { t } = useTranslation()
@@ -219,16 +191,6 @@ export default function Organizations() {
   )
 }
 
-// OrganizationDetailDraft 编辑器状态：组织字段 + 成员/授予的**文本草稿**。
-// 只有详情加载成功后才存在（null = 未就绪 ⇒ 禁止编辑/保存）。
-type OrganizationDetailDraft = {
-  name: string
-  status: Organization['Status']
-  ownerText: string
-  memberText: string
-  assignments: assignmentDraft[]
-}
-
 function OrganizationEditor({
   org,
   onClose,
@@ -248,25 +210,18 @@ function OrganizationEditor({
   const [confirmOpen, setConfirmOpen] = useState(false)
 
   // 预填只做一次（useEffect，不在 render 期写状态）：详情到手 → 草稿；失败重试或
-  // 后台 revalidate 都不覆盖用户编辑。draft === null 是「未就绪」的唯一判据。
+  // 后台 revalidate 都不覆盖用户编辑。draft === null 是「未就绪」的唯一判据；
+  // 投影/加载失败判据在 @/lib/org-draft（node:test 覆盖，X7）。
   useEffect(() => {
-    if (draft !== null || !detail.data) return
-    const data = detail.data
-    const owner = data.members.find(m => m.role === 'owner' && m.status === 'active')
-    const members = data.members.filter(m => m.status === 'active').map(m => m.user_id)
-    setDraft({
-      name: data.organization.Name,
-      status: data.organization.Status,
-      ownerText: owner ? String(owner.user_id) : '',
-      memberText: members.join(', '),
-      assignments: draftFromAssignments(data.group_assignments),
-    })
+    if (draft !== null) return
+    const next = draftFromDetail(detail.data)
+    if (next !== null) setDraft(next)
   }, [detail.data, draft])
 
   // 加载失败（或详情缺失）= 禁止编辑/保存：绝不用空数组兜底——那会在保存时把
   // 该组织的成员与授予整体清空（数据丢失）。
   const loadFailed = detail.isError
-  const ready = draft !== null && !loadFailed
+  const ready = isOrgDraftReady(draft, loadFailed)
 
   const saveMut = useMutation({
     // 一次确认 = 三次写，但**顺序执行、失败即中止**（后端无跨端点事务）：
@@ -274,15 +229,20 @@ function OrganizationEditor({
     mutationFn: async (d: OrganizationDetailDraft) => {
       const uids = parseIDList(d.memberText)
       const owner = Number(d.ownerText)
-      await runOrgSaveStep(t('organizations.stepOrganization'), () =>
-        api.patchOrganization(org.ID, { name: d.name, status: d.status as OrganizationPatchStatus }),
-      )
-      await runOrgSaveStep(t('organizations.stepMembers'), () =>
-        api.setOrganizationMembers(org.ID, { owner_user_id: owner, user_ids: uids }),
-      )
-      await runOrgSaveStep(t('organizations.stepAssignments'), () =>
-        api.setOrganizationGroupAssignments(org.ID, { group_assignments: bodyFromAssignments(d.assignments) }),
-      )
+      await runOrgSaveSequence([
+        {
+          label: t('organizations.stepOrganization'),
+          run: () => api.patchOrganization(org.ID, { name: d.name, status: d.status as OrganizationPatchStatus }),
+        },
+        {
+          label: t('organizations.stepMembers'),
+          run: () => api.setOrganizationMembers(org.ID, { owner_user_id: owner, user_ids: uids }),
+        },
+        {
+          label: t('organizations.stepAssignments'),
+          run: () => api.setOrganizationGroupAssignments(org.ID, { group_assignments: bodyFromAssignments(d.assignments) }),
+        },
+      ])
     },
     onSuccess: () => {
       toast.add({ title: t('organizations.saved'), type: 'success' })
@@ -318,7 +278,7 @@ function OrganizationEditor({
               {t('organizations.retry')}
             </Button>
           </div>
-        ) : !ready ? (
+        ) : draft === null || !ready ? (
           <div className="space-y-2 py-2">
             <Skeleton className="h-8 w-full" />
             <Skeleton className="h-8 w-full" />
@@ -454,7 +414,7 @@ function OrganizationEditor({
           </Button>
           <Button
             onClick={() => setConfirmOpen(true)}
-            disabled={!ready || saveMut.isPending || draft.name.trim() === ''}
+            disabled={draft === null || !ready || saveMut.isPending || draft.name.trim() === ''}
           >
             {saveMut.isPending ? t('common.saving') : t('common.saveChanges')}
           </Button>
@@ -482,12 +442,3 @@ function OrganizationEditor({
   )
 }
 
-// runOrgSaveStep 给三连写的每一步加步骤名（失败即中止，错误里带「停在哪一步」）。
-async function runOrgSaveStep<T>(label: string, fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn()
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
-    throw new Error(`${label}: ${message}`)
-  }
-}
