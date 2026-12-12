@@ -608,7 +608,7 @@
   handled=true 的终态一律进 `(*Proxy).observeDispatchOutcome`（`pipeline_observer.go`），
   handled=false 走 `(*Proxy).observeDispatchFailure`。合法性判据与拒收痕迹**各只有一份**：
   - **判据**：`d != nil`（有 owner 观测）时由 `AttemptObserver.Complete`/`Cancel` 判
-    （两道门：`Validate` 一致性/取值范围，再是 `!IsDispatched()`）；`d == nil`（直接调
+    （**三道门**：`Validate` 一致性/取值范围 → `!IsDispatched()` → `!validHealthKind`；第三道仅 `health != nil` 时可达——收敛点与分类缝恒传 `nil`/合法 kind，故由 A1 在观察器层直接钉住）；`d == nil`（直接调
     caller、不经 loop）时**只**由 `outcome.Validate()` 判——**不新增** `IsDispatched`
     门槛，`MarkResult` 的判据集合不变。出口**禁止**自己再写
     `Validate` 早退（`emitCodexOutcome` / `emitSearchOutcome` 的历史形态已删；

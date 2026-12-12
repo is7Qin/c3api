@@ -175,8 +175,9 @@ func (p *Proxy) pipelineObserver(sel *api.Selection, attempt api.Attempt, append
 }
 
 // observerFor begins the quality AttemptContext at dispatch time and wires the
-// flow append seam. markHealth/release stay nil: failover classification and
-// lease release remain the loop's/caller's single owners.
+// flow append seam. markHealth stays nil: failover classification owns it.
+// release is unwired today (observerFor passes nil); when wired, lease
+// release stays the loop's/caller's single owner.
 func (p *Proxy) observerFor(base AttemptOutcome, appendFlow AttemptFlowAppend) *AttemptObserver {
 	var qualityContext *quality.AttemptContext
 	if p.qualityRecorder != nil {
