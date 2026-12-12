@@ -114,7 +114,11 @@ func TestFormatUSDFromMilli(t *testing.T) {
 		require.Equal(t, FormatMinor(usdCents), FormatUSDFromMilli(creditUnits),
 			"pay_minor=%d 与 credit_milli=%d 的 USD 串必须一致", usdCents, creditUnits)
 	}
-	// 旧实现的判别点：1 USD 若仍按 /1000 算，会格式化出 "1000000.00"。
-	require.NotEqual(t, "1000000.00", FormatUSDFromMilli(domain.MoneyUnitsPerUSD),
+	// 旧实现的判别点：1 USD 若仍按 /1000 算，得到的是 FormatMinor(1e6) = "10000.00"
+	// （真值 ×10000）。这里把「旧除数」这一侧**算出来**再比，别写死一个谁都不产出的
+	// 字面量——曾经写死 "1000000.00"，新旧实现都过 ⇒ 那条断言是死门禁。
+	legacyByOldDivisor := FormatMinor(domain.MoneyUnitsPerUSD / 1000)
+	require.Equal(t, "10000.00", legacyByOldDivisor, "sanity：旧除数确实会算出 10000 倍的值")
+	require.NotEqual(t, legacyByOldDivisor, FormatUSDFromMilli(domain.MoneyUnitsPerUSD),
 		"除数必须按新单位（1 分 = 1e7 单位），不是旧的 /1000")
 }

@@ -355,10 +355,12 @@ grep -q 'Additional property enable is not allowed' "$work/enable-template.txt" 
 	fail 'k) helm template on httpRoute.enable does not name the key' "$work/enable-template.txt"
 
 echo '==> l) the migration Job ceiling clears the biggest shipped migration'
-# 0016_money_unit_scale measured ~634 s on 1e6 usage_logs rows (real PostgreSQL):
-# a lower default kills the Job mid-migration, which rolls the whole transaction
-# back and leaves the pre-upgrade window down. Assert a floor, not the exact
-# number — raising the default is fine, dropping below the measurement is not.
+# 0016_money_unit_scale measured 545-1105 s on 1e6 usage_logs rows (real
+# PostgreSQL; 545 s idle, 1105 s while the instance was still chewing the
+# previous runs' dead tuples): a lower default kills the Job mid-migration,
+# which rolls the whole transaction back and leaves the pre-upgrade window down.
+# Assert a floor, not the exact number — raising the default is fine, dropping
+# below the measurement is not.
 deadline=$(awk '/^[[:space:]]*activeDeadlineSeconds:[[:space:]]*[0-9]+/ {print $2; exit}' "$work/default.yaml")
 [ -n "${deadline:-}" ] ||
 	fail 'l) no numeric activeDeadlineSeconds in the rendered migration Job' "$work/default.yaml"
