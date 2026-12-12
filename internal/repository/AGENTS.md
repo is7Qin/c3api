@@ -109,6 +109,19 @@
   到 17 的原因。列集锚：`internal/db/migrate` 的
   `TestUsageLogEntColumnsCoveredByMigrations`（`usageLogAddColumnsMigrations={15,17}`
   并集双向）与 `TestUsageLogBootstrapAltersMatchMigrations`（逐版本分组）。
+- **组织资金面（0018，P3）**：`org_wallets`/`org_balance_logs` 与成员四列是 **raw SQL
+  面**（无 ent 实体），持久面在 `org_funds_repo.go`（同一个 `*OrgRepo` 载体）：装载器
+  `LoadOrgFunds` 必须 `org_members LEFT JOIN org_wallets` + `COALESCE`（内连接会把
+  disabled/无钱包成员整行滤掉 ⇒ 组织拒付静默变成扣个人钱），`LoadOrgWallets` 是
+  「任何组织记录」的见证与 SetOrg 定向刷新源。资金写原语（credit/debit/write_off/
+  成员额度/reset）**只在 TxStore 面**：调用方事务首句 `LockOrganization`（锁序
+  organizations → org_wallets），仓储不自开事务。`org_balance_logs.amount` 一律非负
+  绝对值、方向由 `kind` 编码（词表在 `domain.OrgBalanceKind*`，DB 只有形状 CHECK ⇒
+  别处写字面量等于拼错没人拦）。**组织结算车道**（`SettleOrgBatch`）三条不可改的实测
+  约束：`covered` 的 FROM 必须 `wallet_totals t JOIN wallet_pre p ON p.org_id = t.oid`
+  （漏 JOIN = 42P01）、`wallet_pre` 必须 `FOR UPDATE`（不加锁并发 credit 造假阳
+  `settle_arrears`）、shortfall 用 `GREATEST(t.delta - p.old_balance, 0)`（RETURNING
+  的 balance 是更新后值）。幽灵（钱包行缺失）只标记+计数+WARN，绝不回落成员个人。
 - **结算车道按 payer 正面白名单取批**（K7）：`settleBalanceSQL` / `settleFefoSQL` 的
   batch 谓词都有 `payer_kind IS NULL`——用户两车道只结算个人付款行，组织付款行属 P3
   的独立 org 车道。**不要**改成 `IS DISTINCT FROM 'org'`：新 kind 出现时必须显式决定

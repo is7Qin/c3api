@@ -148,10 +148,22 @@ func (r *OrgRepo) ListOrgGroupAssignments(ctx context.Context, orgID int64) ([]*
 // --- 写面（单语句，常驻 repo） ---
 
 // CreateOrganization 建组织（name 不唯一）。返回持久化行（id/时间戳由 DB 给）。
+//
+// **钱包行必须与组织行同事务**（spec §4.4「钱包行恒存在」）：单条数据修改 CTE
+// 把 `INSERT organizations` 与 `INSERT org_wallets` 做成原子语句——分成两条语句
+// 会留下「建了组织但没有钱包」的窗口（结算侧幽灵、ResolvePayer 无钱包 ⇒ 组织
+// 拒付），而幽灵在 P3 被定义成「只剩数据损坏一种可能」，不能由正常建组织造出来。
+// CTE `wallet` 被终 SELECT 引用（同语句执行，不依赖「未被引用的 DML CTE 也会执行」
+// 这条隐式语义）。
 func (r *OrgRepo) CreateOrganization(ctx context.Context, name string, createdBy int64) (*domain.Organization, error) {
 	rows, err := r.query(ctx,
-		`INSERT INTO public.organizations (name, created_by) VALUES ($1, $2)
-		 RETURNING `+orgColumns, []any{name, createdBy})
+		`WITH org AS (
+			INSERT INTO public.organizations (name, created_by) VALUES ($1, $2)
+			RETURNING `+orgColumns+`),
+		 wallet AS (
+			INSERT INTO public.org_wallets (org_id) SELECT id FROM org
+			RETURNING org_id)
+		 SELECT `+orgColumns+` FROM org JOIN wallet w ON w.org_id = org.id`, []any{name, createdBy})
 	if err != nil {
 		return nil, orgWriteErr("create organization", err)
 	}

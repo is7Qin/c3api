@@ -72,63 +72,96 @@ func requireAllMarked(batch, marked int64) error {
 // 确定性 22xxx/23xxx 单次尝试后直接返回错误不写销；errConcurrentMark 至多重放
 // 一次，二次仍败则返回错误；瞬态/取消立即返回错误。行保持 unbilled 下周期重放。
 func (r *BillingRepo) SettleBalanceBatch(ctx context.Context, limit, k, bucket int) (domain.SettlementSummary, error) {
-	return r.settleBatch(ctx, limit, k, bucket, settleBalancePlan)
+	return settleBatch(ctx, r, limit, k, bucket, settleBalancePlan)
 }
 
 // SettleFefoBatch Temp 车道结算一个窗口（≤limit 行，temp-active 用户）：集合化
 // FEFO 消耗 + 差额透支补刀 + 标记一体。事务纪律与 SettleBalanceBatch 同
 // 失败闭合语义。
 func (r *BillingRepo) SettleFefoBatch(ctx context.Context, limit, k, bucket int) (domain.SettlementSummary, error) {
-	return r.settleBatch(ctx, limit, k, bucket, settleFefoPlan)
+	return settleBatch(ctx, r, limit, k, bucket, settleFefoPlan)
 }
 
-// settlePlan 单车道结算执行计划：语句本体 + 归因名（错误包装可读性）。
-type settlePlan struct {
+// SettleOrgBatch org 车道结算一个窗口（≤limit 行，payer_kind='org' 的组织付款行）：
+// A′ 部分覆盖（balance 扣到 0、差额进 receivables）+ settled_cost_total 累加 +
+// 成员额度累加 + 标记，单语句单事务原子。桶谓词 `payer_id % k = bucket`（与用户
+// 两车道的 `COALESCE(user_id,0) % k` 不同键：组织车道按**付款主体**分桶）。
+// 独立 summary 类型（K7：禁止把 org id 喂 Balances.Set——同号 user 会被污染）。
+//
+// **批上限 ≤8000 由编排层控制器保证**（orgMaxBatchLimit；64000 行批 = 10–21s
+// 持锁 > lock_timeout=5s，热 org 转账确定性失败），本方法只按 limit 执行。
+func (r *BillingRepo) SettleOrgBatch(ctx context.Context, limit, k, bucket int) (domain.OrgSettlementSummary, error) {
+	return settleBatch(ctx, r, limit, k, bucket, settleOrgPlan)
+}
+
+// settlePlan 单车道结算执行计划：语句本体 + 归因名（错误包装可读性）+ 结果扫描器
+// + 「取批行数/标记行数」提取器（marked==batch 守卫需要两个车道共用同一判据）。
+//
+// 泛型化的理由：org 车道的 summary 类型与用户两车道不同（K7 冻结：独立 summary、
+// 独立 SetOrg），而事务编排/重试/守卫必须**逐字相同**——抽出类型参数后
+// runSettleStmt 只有一份实现，三个车道不会各自漂移出「少一次 marked 校验」这类
+// 资金洞。
+type settlePlan[T any] struct {
 	sqlText string
 	name    string
+	scan    func(*billingRows) (T, error)
+	counts  func(T) (batch, marked int64)
 }
 
-var settleBalancePlan = settlePlan{sqlText: settleBalanceSQL, name: "balance"}
-var settleFefoPlan = settlePlan{sqlText: settleFefoSQL, name: "fefo"}
+var settleBalancePlan = settlePlan[domain.SettlementSummary]{
+	sqlText: settleBalanceSQL, name: "balance", scan: scanSettleResult,
+	counts: func(s domain.SettlementSummary) (int64, int64) { return s.BatchRows, s.Marked },
+}
+var settleFefoPlan = settlePlan[domain.SettlementSummary]{
+	sqlText: settleFefoSQL, name: "fefo", scan: scanSettleResult,
+	counts: func(s domain.SettlementSummary) (int64, int64) { return s.BatchRows, s.Marked },
+}
+var settleOrgPlan = settlePlan[domain.OrgSettlementSummary]{
+	sqlText: settleOrgSQL, name: "org", scan: scanOrgSettleResult,
+	counts: func(s domain.OrgSettlementSummary) (int64, int64) { return s.BatchRows, s.Marked },
+}
 
 // settleBatch 车道入口（失败闭合）：① 成功 → 原子扣减+标记不变；②
 // errConcurrentMark → 至多一次重放，重放成功则收敛，二次仍败返回错误不写销；
 // ③ 确定性语句错误（22xxx/23xxx）→ 单次尝试后直接返回错误不写销；④ 瞬态类
 // （锁等待 55P03/死锁/序列化/取消/非 PG 错误）→ 立即返回错误不写销。所有失败
 // 行保持 unbilled 下周期重放（可重放），MarkBilledBulk 仅保留零价行路径。
-func (r *BillingRepo) settleBatch(ctx context.Context, limit, k, bucket int, plan settlePlan) (domain.SettlementSummary, error) {
+//
+// 泛型自由函数（不是方法）：Go 方法不能带类型参数；三车道共用同一份编排。
+func settleBatch[T any](ctx context.Context, r *BillingRepo, limit, k, bucket int, plan settlePlan[T]) (T, error) {
+	var zero T
 	if limit <= 0 {
-		return domain.SettlementSummary{}, nil
+		return zero, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
-	res, err := r.settleOnce(ctx, limit, k, bucket, plan.sqlText)
+	res, err := settleOnce(ctx, r, limit, k, bucket, plan)
 	if err == nil {
 		return res, nil
 	}
 	if ctx.Err() != nil {
-		return domain.SettlementSummary{}, err
+		return zero, err
 	}
 	if errors.Is(err, errConcurrentMark) {
-		res2, err2 := r.settleOnce(ctx, limit, k, bucket, plan.sqlText)
+		res2, err2 := settleOnce(ctx, r, limit, k, bucket, plan)
 		if err2 == nil {
 			return res2, nil
 		}
 		if ctx.Err() != nil {
-			return domain.SettlementSummary{}, err2
+			return zero, err2
 		}
-		return domain.SettlementSummary{}, fmt.Errorf("billing settle %s lane: %w", plan.name, err2)
+		return zero, fmt.Errorf("billing settle %s lane: %w", plan.name, err2)
 	}
-	return domain.SettlementSummary{}, fmt.Errorf("billing settle %s lane: %w", plan.name, err)
+	return zero, fmt.Errorf("billing settle %s lane: %w", plan.name, err)
 }
 
 // settleOnce 单次尝试：按载体选事务路径（pool → pgx 直连；nil → ent txDriver
 // 回落——WithTx 嵌套 Tx 语义不变）。
-func (r *BillingRepo) settleOnce(ctx context.Context, limit, k, bucket int, sqlText string) (domain.SettlementSummary, error) {
+func settleOnce[T any](ctx context.Context, r *BillingRepo, limit, k, bucket int, plan settlePlan[T]) (T, error) {
 	if r.pool != nil {
-		return settlePGX(ctx, r.pool, limit, k, bucket, sqlText)
+		return settlePGX(ctx, r.pool, limit, k, bucket, plan)
 	}
-	return settleEnt(ctx, r.driver, limit, k, bucket, sqlText)
+	return settleEnt(ctx, r.driver, limit, k, bucket, plan)
 }
 
 // settleTx 结算事务执行面（pgx.Tx / ent txDriver 双适配；载体差异收敛到本接口，
@@ -143,61 +176,66 @@ type settleTx interface {
 
 // settlePGX pgx 直连路径：单连接 BEGIN → 结算语句 → 计数比对 → COMMIT；任一
 // 失败整体回滚（defer Rollback；行保持 unbilled 游标重放）。
-func settlePGX(ctx context.Context, pool *pgxpool.Pool, limit, k, bucket int, sqlText string) (domain.SettlementSummary, error) {
+func settlePGX[T any](ctx context.Context, pool *pgxpool.Pool, limit, k, bucket int, plan settlePlan[T]) (T, error) {
+	var zero T
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
-		return domain.SettlementSummary{}, err
+		return zero, err
 	}
 	defer conn.Release()
 	tx, err := conn.Begin(ctx)
 	if err != nil {
-		return domain.SettlementSummary{}, err
+		return zero, err
 	}
 	defer tx.Rollback(ctx) // nolint:errcheck // Commit 成功后返回 ErrTxClosed，忽略
-	res, err := runSettleStmt(ctx, &pgxSettleTx{tx: tx}, sqlText, limit, k, bucket)
+	res, err := runSettleStmt(ctx, &pgxSettleTx{tx: tx}, plan, limit, k, bucket)
 	if err != nil {
-		return domain.SettlementSummary{}, err // 回滚零移动（并发标记/语句错误）
+		return zero, err // 回滚零移动（并发标记/语句错误）
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return domain.SettlementSummary{}, err
+		return zero, err
 	}
 	return res, nil
 }
 
 // settleEnt ent 事务路径（pool == nil 回落）：txDriver 包装保证 raw SQL 与 ent
 // 构建器同事务连接（WithTx 同构）。
-func settleEnt(ctx context.Context, drv dialect.Driver, limit, k, bucket int, sqlText string) (domain.SettlementSummary, error) {
+func settleEnt[T any](ctx context.Context, drv dialect.Driver, limit, k, bucket int, plan settlePlan[T]) (T, error) {
+	var zero T
 	tx, err := drv.Tx(ctx)
 	if err != nil {
-		return domain.SettlementSummary{}, err
+		return zero, err
 	}
 	defer tx.Rollback() // nolint:errcheck // Commit 成功后 Rollback 返回 ErrTxDone，忽略
-	res, err := runSettleStmt(ctx, &entSettleTx{drv: &txDriver{tx: tx, drv: drv}}, sqlText, limit, k, bucket)
+	res, err := runSettleStmt(ctx, &entSettleTx{drv: &txDriver{tx: tx, drv: drv}}, plan, limit, k, bucket)
 	if err != nil {
-		return domain.SettlementSummary{}, err
+		return zero, err
 	}
 	if err := tx.Commit(); err != nil {
-		return domain.SettlementSummary{}, err
+		return zero, err
 	}
 	return res, nil
 }
 
-// runSettleStmt 结算语句编排（两载体单一实现）：sync_commit 让渡 → 执行（args =
-// [limit, k, bucket]——桶谓词占位 $2/$3）→ 扫描 → requireAllMarked 计数比对守卫
-// （不齐 = 他方消费者已抢标同批行 → errConcurrentMark 使整事务回滚）。
-func runSettleStmt(ctx context.Context, exe settleTx, sqlText string, limit, k, bucket int) (domain.SettlementSummary, error) {
+// runSettleStmt 结算语句编排（两载体、三车道单一实现）：sync_commit 让渡 → 执行
+// （args = [limit, k, bucket]——桶谓词占位 $2/$3）→ 车道自己的扫描器 →
+// requireAllMarked 计数比对守卫（不齐 = 他方消费者已抢标同批行 → errConcurrentMark
+// 使整事务回滚）。
+func runSettleStmt[T any](ctx context.Context, exe settleTx, plan settlePlan[T], limit, k, bucket int) (T, error) {
+	var zero T
 	if _, err := exe.ExecAffected(ctx, billingSyncCommitOffSQL, nil); err != nil {
-		return domain.SettlementSummary{}, fmt.Errorf("set synchronous_commit off: %w", err)
+		return zero, fmt.Errorf("set synchronous_commit off: %w", err)
 	}
-	rows, err := exe.QueryRows(ctx, sqlText, []any{limit, k, bucket})
+	rows, err := exe.QueryRows(ctx, plan.sqlText, []any{limit, k, bucket})
 	if err != nil {
-		return domain.SettlementSummary{}, err
+		return zero, err
 	}
-	res, err := scanSettleResult(rows)
+	res, err := plan.scan(rows)
 	if err != nil {
-		return domain.SettlementSummary{}, err
+		return zero, err
 	}
-	if err := requireAllMarked(res.BatchRows, res.Marked); err != nil {
+	batch, marked := plan.counts(res)
+	if err := requireAllMarked(batch, marked); err != nil {
 		return res, err
 	}
 	return res, nil
@@ -244,6 +282,42 @@ func scanSettleResult(rows *billingRows) (domain.SettlementSummary, error) {
 	}
 	if !seen {
 		return domain.SettlementSummary{}, errors.New("billing settle: aggregate sentinel row missing")
+	}
+	return res, nil
+}
+
+// scanOrgSettleResult org 车道终 SELECT 扫描：首行 oid=-1 聚合哨兵承载六计数
+// （batch/marked/budgeted_members/arrears_logged/ghosts），其余行为 covered 的
+// (orgID, balance_after) 定向刷新对。哨兵缺失 = 语句契约破坏（防御，上抛回滚）。
+//
+// 与用户车道的 scanSettleResult 分开是 K7 的**类型**要求（独立 summary 类型），
+// 不是复制：列语义不同（org 有余额累加器/应收流水计数，没有 debited/forced/
+// warning 三件套）。
+func scanOrgSettleResult(rows *billingRows) (domain.OrgSettlementSummary, error) {
+	defer rows.Close()
+	var res domain.OrgSettlementSummary
+	seen := false
+	for rows.Next() {
+		var oid, balanceAfter, batchN, markN, budgetedN, arrearsN, ghostN int64
+		if err := rows.Scan(&oid, &balanceAfter, &batchN, &markN, &budgetedN, &arrearsN, &ghostN); err != nil {
+			return domain.OrgSettlementSummary{}, err
+		}
+		if !seen && oid == -1 {
+			res = domain.OrgSettlementSummary{BatchRows: batchN, Marked: markN,
+				BudgetedMembers: budgetedN, ArrearsLogged: arrearsN, Quarantined: ghostN}
+			seen = true
+			continue
+		}
+		if oid <= 0 {
+			return domain.OrgSettlementSummary{}, fmt.Errorf("billing settle: invalid org row %d", oid)
+		}
+		res.Wallets = append(res.Wallets, domain.OrgWalletBalance{OrgID: oid, Balance: balanceAfter})
+	}
+	if err := rows.Err(); err != nil {
+		return domain.OrgSettlementSummary{}, err
+	}
+	if !seen {
+		return domain.OrgSettlementSummary{}, errors.New("billing settle: aggregate sentinel row missing")
 	}
 	return res, nil
 }

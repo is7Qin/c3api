@@ -83,6 +83,89 @@ SELECT uid, balance_after, 0, 0, 0, 0, 0,
 FROM changed
 ORDER BY 1`
 
+// settleOrgSQL org 车道结算语句（spec 2026-12-12-org-shared-balance §7.2，P3，
+// 形状逐字冻结）。与用户两车道同构（batch → totals → 扣减 → 标记），额外一个
+// `budgeted` CTE（成员额度累加）与两个累加器（settled_cost_total / 应收）。
+//
+// A′ 部分覆盖 + 应收：
+//
+//	covered=LEAST(balance,delta)；balance-=covered；receivables+=delta-covered
+//
+// 同语句标记 ⇒ `receivables>0 ⇒ balance==0` 恒成立；零金额行不走本车道
+// （cost>0 过滤 ⇒ 免费行不消耗额度）。
+//
+// ⚠ 三个**不可改**的实测结论（真库验证过，改一个就出资金 bug）：
+//  1. `covered` 的 FROM 必须 `wallet_totals t JOIN wallet_pre p ON p.org_id = t.oid`：
+//     漏掉这个 JOIN 会让 p 变成未定义引用，PG 直接 42P01（org 车道每次结算必败）。
+//  2. `wallet_pre` 必须 `FOR UPDATE`：不加锁时并发 credit 会让 EPQ 重评后
+//     receivables 增 0 而 shortfall 仍 >0 ⇒ **假阳 settle_arrears 流水**
+//     （实测 shortfall 150 假阳 vs 加锁 0）。
+//  3. RETURNING 的 w.balance/w.receivables 是**更新后**值 ⇒ 短缺额必须用
+//     `GREATEST(t.delta - p.old_balance, 0)`（wallet_pre 的读侧预取），
+//     不能写 `t.delta > w.balance`（读新值会误判）。
+//
+// ghosts（钱包行缺失，只可能是数据损坏）⇒ 标记 + 计数 + WARN，**绝不**回落成员
+// 个人余额（那是把组织欠款静默转嫁给个人）。
+//
+// 终 SELECT：首行 oid=-1 聚合哨兵（ORDER BY 1 恒置首）承载六计数，其余行为
+// covered 的 (oid, balance_after)——Balances.SetOrg 定向刷新预检新鲜度。
+const settleOrgSQL = `WITH batch AS (
+	SELECT id, payer_id AS oid, user_id AS uid, cost
+	FROM usage_logs
+	WHERE NOT billed AND ` + billableSQL + ` AND cost > 0 AND payer_kind = 'org'
+		AND payer_id % $2 = $3
+	ORDER BY id LIMIT $1),
+totals AS (
+	SELECT oid, uid, SUM(cost)::numeric AS delta FROM batch GROUP BY oid, uid),
+wallet_totals AS (
+	SELECT oid, SUM(delta) AS delta, COUNT(*) AS member_cnt FROM totals GROUP BY oid),
+wallet_pre AS (
+	SELECT w.org_id, w.balance AS old_balance, w.receivables AS old_receivables
+	FROM org_wallets w
+	WHERE w.org_id IN (SELECT oid FROM wallet_totals) FOR UPDATE),
+covered AS (
+	UPDATE org_wallets w
+	SET balance = w.balance - LEAST(w.balance, t.delta),
+	    receivables = w.receivables + GREATEST(t.delta - w.balance, 0),
+	    settled_cost_total = w.settled_cost_total + t.delta,
+	    updated_at = now()
+	FROM wallet_totals t JOIN wallet_pre p ON p.org_id = t.oid
+	WHERE w.org_id = t.oid
+	RETURNING w.org_id AS oid, w.balance AS balance_after,
+		w.receivables AS receivables_after, t.delta,
+		GREATEST(t.delta - p.old_balance, 0) AS shortfall),
+budgeted AS (
+	UPDATE org_members m SET spend_used_millis = m.spend_used_millis + t.delta,
+		updated_at = now()
+	FROM totals t
+	WHERE m.org_id = t.oid AND m.user_id = t.uid AND m.spend_limit_millis > 0
+	RETURNING m.org_id, m.user_id),
+arrears_log AS (
+	INSERT INTO org_balance_logs
+		(org_id, kind, amount, balance_after, receivables_after, covered, last_usage_id)
+	SELECT c.oid, 'settle_arrears', c.shortfall, c.balance_after, c.receivables_after,
+		c.delta - c.shortfall, b.last_id
+	FROM covered c
+	JOIN (SELECT oid, MAX(id) AS last_id FROM batch GROUP BY oid) b ON b.oid = c.oid
+	WHERE c.shortfall > 0
+	RETURNING org_id),
+marked AS (
+	UPDATE usage_logs l SET billed = TRUE FROM batch b
+	WHERE l.id = b.id AND NOT l.billed
+	RETURNING l.id),
+ghosts AS (
+	SELECT b.oid FROM batch b
+	WHERE NOT EXISTS (SELECT 1 FROM covered c WHERE c.oid = b.oid))
+SELECT -1::bigint, -1::bigint,
+	(SELECT COUNT(*) FROM batch)::bigint,
+	(SELECT COUNT(*) FROM marked)::bigint,
+	(SELECT COUNT(*) FROM budgeted)::bigint,
+	(SELECT COUNT(*) FROM arrears_log)::bigint,
+	(SELECT COUNT(*) FROM ghosts)::bigint
+UNION ALL
+SELECT oid, balance_after, 0, 0, 0, 0, 0 FROM covered
+ORDER BY 1`
+
 // settleFefoSQL Temp 车道集合化 FEFO 结算语句：FEFO 序（expires ASC NULLS
 // LAST）、行级条件扣（amount>=take）、部分覆盖三语义经 rn/cum 窗口函数集合化
 // 保持；cum 显式 ROWS 帧——默认 RANGE 帧在 expires_at 并列时会给并列行相同

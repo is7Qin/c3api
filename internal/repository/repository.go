@@ -381,6 +381,16 @@ type TxStore interface {
 	// 必须与调用方事务同连接（先例 SetGroupAssignments 的 applyGroupAssignments）。
 	ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserID int64, userIDs []int64) ([]*domain.OrgMember, error)
 	ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, assigns []*domain.OrgGroupAssignment) ([]*domain.OrgGroupAssignment, error)
+	// 组织资金轴写面（spec 2026-12-12-org-shared-balance P3）：多语句同事务
+	// （锁 organizations → org_wallets → 改 → 插流水），事务归属调用方。
+	// Amount 一律毫分正数；requestKey 非 nil 时幂等（重复请求返回 (钱包, false)）。
+	// LockOrganization 是**第一条语句**（锁序首项，spec §4.3 冻结）。
+	LockOrganization(ctx context.Context, orgID int64) error
+	CreditOrgWallet(ctx context.Context, orgID, amount int64, kind string, requestKey *string, actorID *int64, memo *string) (*domain.OrgWallet, bool, error)
+	DebitOrgWallet(ctx context.Context, orgID, amount int64, kind string, requestKey *string, actorID *int64, memo *string) (*domain.OrgWallet, bool, error)
+	WriteOffOrgWallet(ctx context.Context, orgID, amount int64, requestKey *string, actorID *int64, memo *string) (*domain.OrgWallet, bool, error)
+	UpdateOrgMemberFunds(ctx context.Context, p *domain.OrgMemberFundPatch) (*domain.OrgFundMember, error)
+	ResetOrgMemberBudget(ctx context.Context, orgID, userID, actorID int64) (int64, error)
 }
 
 // WithTx 在单事务内执行 fn：ent `Tx().Client()` 模式构造 tx 版 Repository
@@ -1059,6 +1069,13 @@ func (r *Repository) SettleBalanceBatch(ctx context.Context, limit, k, bucket in
 // 透支补刀 + 标记一体；桶谓词同上），见 BillingRepo（billing_settle.go）。
 func (r *Repository) SettleFefoBatch(ctx context.Context, limit, k, bucket int) (domain.SettlementSummary, error) {
 	return r.Billing.SettleFefoBatch(ctx, limit, k, bucket)
+}
+
+// SettleOrgBatch org 车道结算一个窗口（payer_kind='org'；A′ 部分覆盖 + 应收 +
+// settled_cost_total + 成员额度累加 + 标记一体；桶谓词 payer_id%k=bucket），见
+// BillingRepo（billing_settle.go）。独立 summary 类型（K7）。
+func (r *Repository) SettleOrgBatch(ctx context.Context, limit, k, bucket int) (domain.OrgSettlementSummary, error) {
+	return r.Billing.SettleOrgBatch(ctx, limit, k, bucket)
 }
 
 // FetchUnbilledBatch 取未扣账本批（冻结；游标 = 部分索引 WHERE NOT billed）。
