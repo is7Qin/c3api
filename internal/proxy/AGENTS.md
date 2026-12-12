@@ -278,9 +278,12 @@
     工具计数恒开（`TestToolCountsNotGatedByStripImageTools`）。`strip_scan.go` 的
     `scanTools` 语义不动，工具检测必须**按 `"type"` 键锚定**扫描（不能全文搜
     `web_search`——工具参数/引文里出现该词即虚高，`TestToolCountsExtractedWithoutImageSubstring`）。
-  - **流式优先级**：`respStreamCounts` 里 done 帧累加、completed 帧**取代**（仅当
-    `response.output` 定位成功；≥2 个 completed 取最后一个）；末帧无空行（`ev.Raw`）不计
-    calls（token 照计）。`round.roll` 调 `reset()` 只清轮级计数、**保留 `imgOn`**；
+  - **流式优先级**：`respStreamCounts` 里 done 帧累加、**终态帧取代**（仅当
+    `response.output` 定位成功；≥2 个终态帧取最后一个）；末帧无空行（`ev.Raw`）不计
+    calls（token 照计）。取代函数是 `counts.observeTerminal`（A 裁 A-Minor-4 的改名：
+    WS 轮的 `round.observeTerminal` 会把 **completed 与 incomplete** 两种终态帧都转发
+    进来，HTTP 车道目前只从 `onFrame` 的 `respFrameCompleted` 分支进来、incomplete 帧
+    保留 done 累加值——**改名不改行为**，两个入口的差别是既有事实）。`round.roll` 调 `reset()` 只清轮级计数、**保留 `imgOn`**；
     `usageSnapshot()` 只为 `AttemptUsage` 提供图片口径（不扩义），`buildRoundLog` 才把
     `tools` 合并进落库行。
   - **每个 `usageTuple` 字面量必须同时带 `calls:` 与 `tools:`**——**16 个**构造点

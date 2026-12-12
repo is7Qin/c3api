@@ -287,12 +287,9 @@ func appendChatInputItems(out []byte, msgs gjson.Result) []byte {
 				return true
 			}
 			if t, hasText, _ := contentTextRaw(content); hasText {
-				idRef, nameRef := "", ""
-				if legacy {
-					nameRef = m.Get("name").Str
-				} else {
-					idRef = m.Get("tool_call_id").Str
-				}
+				// 引用抽取是**单点**（`toolPairRefsOf`：tool_call_id 权威、name 是
+				// legacy 兜底——字段事实，与角色无关；三面同一实现，A-Minor-1）。
+				idRef, nameRef := toolPairRefsOf(m)
 				ref, ok := ix.pairToolResult(msgs, domain.ProtocolConvertChatToResp, idRef, nameRef)
 				if !ok {
 					return true

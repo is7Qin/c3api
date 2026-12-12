@@ -183,10 +183,10 @@ func (r *round) observeTerminal(p *Proxy, f []byte, sel *api.Selection) bool {
 	}
 	// 宿主工具/图片计数取代（spec 2026-11-29 N1）：位置 = **重复帧守卫之后、
 	// usage sniff 与 return true 之前**。这样「只发终态帧（含 2 个工具）、
-	// 没有任何 done 帧」也计到（observeCompleted 内部整体取代 done 累加值），
-	// 且恒**早于** settleRound（调用点在 observeTerminal 返回 true 之后）——
+	// 没有任何 done 帧」也计到（`counts.observeTerminal` 内部整体取代 done 累加值），
+	// 且恒**早于** settleRound（调用点在 `round.observeTerminal` 返回 true 之后）——
 	// 结算读到的 counts 一定是终态帧之后的快照。
-	r.counts.observeCompleted(f)
+	r.counts.observeTerminal(f)
 	if u, ok := responsesTerminalUsage(f); ok {
 		r.usage = u
 		r.state = RoundCompletedWithUsage

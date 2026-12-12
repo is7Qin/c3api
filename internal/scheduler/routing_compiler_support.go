@@ -43,9 +43,13 @@ var formatSpecs = map[domain.RequestFormat]formatSpec{
 	// `RouteRefFor` 也按它填 OperationTag。缺这一条 ⇒ gemini 格式不编译任何路由，
 	// 转换目标选号恒 ErrFormatUnavailable（404）。
 	//
-	// callerKind 取 CallerConverted：gemini 没有原生直通 caller（§5.3 fail-closed），
-	// 该格式只能经协议转换到达；proxy 侧 convertedCaller 记录的 CallerCategory 也是
-	// "converted"，两处一致。
+	// callerKind 取 CallerConverted：本表的 callerKind 同时是 `QualityClassID` 的
+	// caller 输入（编译身份的一部分），**不是**「这条请求有没有直通车道」的判据。
+	// gemini 有原生直通 caller（proxy 的 `geminiNativeCaller`），但 spec §5.2 冻结
+	// 「不加新 CallerCategory」⇒ 直通与转换两条车道记录同一类，车道差异只经日志字段
+	// `gemini_lane=native|converted` 表达（`caller_gemini.go` 的
+	// `geminiNativeBaseOutcome` 与本表逐字一致，由 proxy 的
+	// `TestGeminiLaneIdentityUnchanged` 遍历 12 方向钉住）。
 	domain.FormatGemini: {callerKind: domain.CallerConverted, operation: domain.OpGeminiGenerate},
 }
 

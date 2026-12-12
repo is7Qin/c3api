@@ -331,7 +331,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				cur.roll(time.Now())
 			}
 			// 宿主工具/图片计数（spec 2026-11-29 §4.3）：done 帧**逐帧累加**
-			// （completed 帧的取代在 observeCompleted 内完成）。类别来自分类器，
+			// （终态帧的取代在 `round.observeTerminal` 内完成）。类别来自分类器，
 			// 本循环不再自行扫 type。
 			if kind == respFrameItemDone {
 				cur.counts.observeItemDone(f)

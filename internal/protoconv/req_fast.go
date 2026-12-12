@@ -243,14 +243,9 @@ func appendChatMessMessages(out []byte, first *bool, msgs gjson.Result) []byte {
 			if !hasText {
 				return true
 			}
-			// 引用：`tool` 消息用 tool_call_id；legacy `function` 消息写的是**函数名**
-			// （不是 call id）⇒ 按名回配，命中后写声明里的 call id。
-			idRef, nameRef := "", ""
-			if legacy {
-				nameRef = mv.Get("name").Str
-			} else {
-				idRef = mv.Get("tool_call_id").Str
-			}
+			// 引用抽取是**单点**（`toolPairRefsOf`：tool_call_id 权威、name 是 legacy
+			// 兜底——字段事实，与角色无关；三面同一实现，A-Minor-1）。
+			idRef, nameRef := toolPairRefsOf(mv)
 			ref, ok := ix.pairToolResult(msgs, domain.ProtocolConvertChatToMess, idRef, nameRef)
 			if !ok {
 				// 孤儿 tool_result：没有对应的 tool_use 就丢弃（不合成 call，J11）。
