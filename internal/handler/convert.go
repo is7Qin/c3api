@@ -253,7 +253,7 @@ func multToNormal(v int) float64 { return httpface.MultBPToNormalValue(v) }
 // 浮点取整误差）。委托 httpface 共享实现。
 //
 // 返回 error 的唯一情形是「正但无法用 1bp 表示」（`0 < v < 0.0001`）：调用方必须
-// 冒泡成 400（7 个写面全部如此），**不得**忽略 error 或退回 NormalToMultBP（那会把
+// 冒泡成 400（7 个写面全部如此），**不得**忽略 error 或另写一个无 error 通道的换算（那会把
 // 0.00004 静默变成 0 = 免费）。
 func normalToMult(v float64) (int, error) { return httpface.NormalToMultBPChecked(v) }
 

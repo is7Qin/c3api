@@ -57,7 +57,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { toast } from '@/components/ui/toast'
-import { browserTimeZone, fmtMultiplier, fmtTokens, formatPercent, formatDateTime, formatRemaining, toRFC3339, truncate } from '@/components/fmt'
+import { browserTimeZone, fmtMultiplier, fmtTokens, formatPercent, formatDateTime, formatRemaining, formatUSD, toRFC3339, truncate } from '@/components/fmt'
 import { StatsWindowNotice } from '@/components/stats-window-notice'
 import { canFetchUpstreamModels } from '@/lib/template-extensions'
 import { compositeMaxSpanSeconds } from '@/lib/stats-capabilities'
@@ -109,8 +109,9 @@ function saveHiddenCols(cols: Set<string>) {
 // —— 用量/额度概要列（0e77d2a accounts/usage 批量聚合）——
 // A = 乘倍率前原始成本（raw_cost_usd）、U = 计费成本（cost_usd）——gateway 全账号有；
 // codex 账号（upstream 非 null）追加消耗百分比条 + reset 剩余时间；upstream_error 显示失败态。
-// 金额：≥$0.01 两位小数，更小四位保精度（0.0042 不被抹成 $0.00）；0/null 显示 —。
-const fmtUsd = (v?: number | null): string => (v == null || v <= 0 ? '$0.00' : `$${(v >= 0.01 ? v.toFixed(2) : v.toFixed(4))}`)
+// 金额用 `formatUSD`（`components/fmt.ts` 唯一实现）：≥$0.01 两位小数、更小六位去尾零
+// （0.0042 → $0.0042、$6e-7 → $0.0000006）；0/null 显示 —（未计费 ≠ $0）。
+// 这里曾手写 `toFixed(4)` 本地实现，新单位（1e-9 USD）下会把小额抹成 $0.0000。
 const pctColor = (p: number): string => (p < 60 ? 'bg-emerald-500' : p < 85 ? 'bg-amber-500' : 'bg-red-500')
 // reset 剩余时长紧凑格式：≥1d → "Xd Xh"，≥1h → "Xh Xm"，否则 "Xm"。
 const fmtReset = (ms: number): string => {
@@ -166,9 +167,9 @@ function UsageCell({ item }: { item?: components['schemas']['AccountUsageItem'] 
   return (
     <div className="space-y-1 text-xs">
       <div className="whitespace-nowrap tabular-nums text-muted-foreground">
-        A <span className="font-medium text-foreground">{fmtUsd(g?.raw_cost_usd)}</span>
+        A <span className="font-medium text-foreground">{formatUSD(g?.raw_cost_usd)}</span>
         <span className="mx-1 text-muted-foreground/40">·</span>
-        U <span className="font-medium text-foreground">{fmtUsd(g?.cost_usd)}</span>
+        U <span className="font-medium text-foreground">{formatUSD(g?.cost_usd)}</span>
       </div>
       {up && pct != null && (
         <div className="flex items-center justify-center gap-1.5">
@@ -1986,8 +1987,8 @@ export default function Accounts() {
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <UsageSummary label={t('accounts.usageDetail.rawCost')} value={fmtUsd(detailQ.data?.items?.[0]?.gateway?.raw_cost_usd)} />
-                <UsageSummary label={t('accounts.usageDetail.cost')} value={fmtUsd(detailQ.data?.items?.[0]?.gateway?.cost_usd)} />
+                <UsageSummary label={t('accounts.usageDetail.rawCost')} value={formatUSD(detailQ.data?.items?.[0]?.gateway?.raw_cost_usd)} />
+                <UsageSummary label={t('accounts.usageDetail.cost')} value={formatUSD(detailQ.data?.items?.[0]?.gateway?.cost_usd)} />
                 <UsageSummary label={t('accounts.usageDetail.requests')} value={String(detailQ.data?.items?.[0]?.gateway?.requests ?? 0)} />
                 <UsageSummary label={t('accounts.usageDetail.tokens')} value={fmtTokens(detailQ.data?.items?.[0]?.gateway?.total_tokens ?? 0)} />
               </div>
@@ -2025,8 +2026,8 @@ export default function Accounts() {
                     {shownBuckets.map((b, i) => (
                       <TableRow key={b.BucketTime ?? i}>
                         <TableCell className="whitespace-nowrap tabular-nums">{fmtBucketTime(b.BucketTime, granularity)}</TableCell>
-                        <TableCell className="text-right tabular-nums">{fmtUsd(b.RawCost)}</TableCell>
-                        <TableCell className="text-right tabular-nums">{fmtUsd(b.Cost)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatUSD(b.RawCost)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatUSD(b.Cost)}</TableCell>
                         <TableCell className="text-right tabular-nums">{b.RequestCount ?? 0}</TableCell>
                         <TableCell className="text-right tabular-nums">{b.ErrorCount ?? 0}</TableCell>
                         <TableCell className="text-right tabular-nums">{fmtTokens(b.InputTokens ?? 0)}</TableCell>
@@ -2038,8 +2039,8 @@ export default function Accounts() {
                     {tailItem && (
                       <TableRow className="text-muted-foreground">
                         <TableCell className="whitespace-nowrap">{t('accounts.usageDetail.current')}</TableCell>
-                        <TableCell className="text-right tabular-nums">{fmtUsd(tailItem.gateway?.raw_cost_usd)}</TableCell>
-                        <TableCell className="text-right tabular-nums">{fmtUsd(tailItem.gateway?.cost_usd)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatUSD(tailItem.gateway?.raw_cost_usd)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatUSD(tailItem.gateway?.cost_usd)}</TableCell>
                         <TableCell className="text-right tabular-nums">{tailItem.gateway?.requests ?? 0}</TableCell>
                         <TableCell className="text-right" colSpan={5}>—</TableCell>
                       </TableRow>

@@ -190,7 +190,16 @@ func newInfra(cfg *config.Config, log *logx.Logger) *infraFace {
 		)
 	} else {
 		for _, warning := range gate.decision.Warnings {
-			log.Warn("schema gate: serving on the expand-only guarantee", logx.String("detail", warning))
+			// 字段带上水位：运维在事故里要的是「能 grep 的那一行」（判据写在
+			// deploy/helm/README.md 的回滚禁令里）。warning 文本会区分「expand-only 保证」
+			// 与「停机型数据迁移 ⇒ 不是 expand-only」，别把这句日志降级成纯文案。
+			log.Warn("schema gate: serving ahead of this binary",
+				logx.String("detail", warning),
+				logx.Int64("db_head", verdict.DBHead),
+				logx.Int64("db_contract", verdict.DBContract),
+				logx.Int64("binary_head", verdict.BinaryHead),
+				logx.Int64("binary_required", migrate.RequiredVersion),
+			)
 		}
 		// 分区补齐（spec §2.7）：**唯一入口**，且必须早于任何写路径（worker/快照/
 		// 种子）。父表由 0001 建立；父表缺失 ⇒ 报「run `c3api -migrate up`」，
