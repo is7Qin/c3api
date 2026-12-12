@@ -4,6 +4,8 @@
 
 import { useTranslation } from 'react-i18next'
 import { Badge } from '@/components/ui/badge'
+import { fmtHitRate, fmtTps } from '@/components/fmt'
+import { latencyMetrics, type RowFields } from '@/lib/log-metrics'
 import type { components } from '@/lib/api/schema'
 
 type ErrorType = components['schemas']['ErrorType']
@@ -79,6 +81,29 @@ export const FORMAT_LABELS: Readonly<Record<string, string>> = {
 } satisfies Record<RequestFormat, string>
 
 export const fmtDuration = (ms: number): string => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`)
+
+// LatencyMetricsLine 是「用量明细」耗时格第二行的**渲染单点**（spec
+// logs-latency-tps-cache-hit §5）：判据在 `lib/log-metrics.ts`、格式化在
+// `components/fmt.ts`，段序/分隔符/i18n 标签只在这里。两个日志页只写
+// `<LatencyMetricsLine row={l} />`，页面零内联公式（源码形状由
+// `lib/log-metrics.test.ts` 的 tripwire 钉住）。
+//
+// 只用在**用量 Tab** 的耗时格：错误 Tab 的行类型没有 token 字段，两个指标都不可派生，
+// 放那儿组件恒渲染 null——交付物归零而 tsc/vite/测试全绿，正是形状门禁的右界要拦的错法。
+//
+// TPS → 命中率，` · ` 分隔；命中率段带 i18n 标签（zh `命中率 45.6%` / en `Hit rate 45.6%`），
+// TPS 段只有单位无标签。两段都为 null ⇒ 返回 null（不产生空行、不占位）；一段为 null 只
+// 跳过该段（非流式行照常有命中率）。容器 `tabular-nums` 承自所在单元格，不新增颜色、
+// 不参与 `latencyColor` 健康色（色点仍只反映 TTFT/总耗时）。
+export function LatencyMetricsLine({ row }: { row: RowFields }) {
+  const { t } = useTranslation()
+  const { tps, hitRate } = latencyMetrics(row)
+  if (tps == null && hitRate == null) return null
+  const parts: string[] = []
+  if (tps != null) parts.push(fmtTps(tps))
+  if (hitRate != null) parts.push(`${t('logs.latency.hit')} ${fmtHitRate(hitRate)}`)
+  return <div className="mt-0.5 text-[11px] text-muted-foreground/60">{parts.join(' · ')}</div>
+}
 
 // REQUEST_ID_SHOWN_CHARS 请求 ID 的短展示长度（spec 2026-11-18 §4bis：日志页两个
 // Tab 的 request_id 列都截断到约 12 字符 + title 全文）。request_id 可能带 "#rK"

@@ -1302,7 +1302,8 @@ export default {
     },
     "latency": {
       "ttft": "TTFT",
-      "total": "总耗时"
+      "total": "总耗时",
+      "hit": "命中率"
     },
     "pagination": {
       "next": "下一页",

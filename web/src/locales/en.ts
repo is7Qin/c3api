@@ -1302,7 +1302,8 @@ export default {
     },
     "latency": {
       "ttft": "TTFT",
-      "total": "Total"
+      "total": "Total",
+      "hit": "Hit rate"
     },
     "pagination": {
       "next": "Next",

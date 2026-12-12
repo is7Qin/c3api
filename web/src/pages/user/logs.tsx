@@ -11,7 +11,7 @@ import { Card } from '@/components/ui/card'
 import { DateRangePicker } from '@/components/date-range-picker'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ERROR_TYPES, FORMAT_LABELS, ErrorTypeBadge, CommitStateBadge, isStreamBroken, fmtDuration } from '@/components/log-display'
+import { ERROR_TYPES, FORMAT_LABELS, ErrorTypeBadge, CommitStateBadge, LatencyMetricsLine, isStreamBroken, fmtDuration } from '@/components/log-display'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { LogPagination } from '@/components/log-pagination'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -448,6 +448,8 @@ export default function UserLogs() {
                     ) : (
                       <span className="text-xs text-muted-foreground">—</span>
                     )}
+                    {/* 派生指标（tok/s · 命中率）：判据/格式化各只有一处实现，本格只渲染 */}
+                    <LatencyMetricsLine row={l} />
                   </TableCell>
                   {/* 客户端 IP（CF-Connecting-IP 优先；无则 RemoteAddr）；IPv6 超长 truncate */}
                   <TableCell className="max-w-36">

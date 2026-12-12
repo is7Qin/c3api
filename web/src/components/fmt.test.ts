@@ -9,7 +9,7 @@
 // 运行：`node --test`（Node 内置运行器原生跑 TS，零新依赖）。
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { defaultLogRange } from './fmt.ts'
+import { defaultLogRange, fmtHitRate, fmtTps } from './fmt.ts'
 
 // 与 internal/domain/statsplan.go 的 ceilHour 同义（整点网格向上取整；秒/毫秒分量
 // 参与进位，与 Go 侧"先按纳秒分量进位再整点取整"逐位等价）。
@@ -75,5 +75,62 @@ describe('defaultLogRange', () => {
     for (const v of [from, to]) {
       assert.match(v, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, `${v} 必须是 datetime-local 形态`)
     }
+  })
+})
+
+// ============================================================================
+// 日志耗时列的派生指标格式化（spec logs-latency-tps-cache-hit §8 A3）
+// ============================================================================
+//
+// 两条都是「先判有限性、再判范围」：`(Infinity).toFixed(1) === 'Infinity'`，把范围判断
+// 写在前面会输出 `Infinity%` / `Infinity tok/s`——兜底分支必须能接住 NaN/Infinity。
+// 下界标记（`0 < v < 0.05` → `<0.1`）是 D4 的口径：真实小值不许被抹成 `0.0`。
+describe('fmtTps：生成速率（1 位小数 + 下界标记）', () => {
+  it('12.34 ⇒ 12.3 tok/s（1 位小数）', () => {
+    assert.equal(fmtTps(12.34), '12.3 tok/s')
+  })
+
+  it('0.04 ⇒ <0.1 tok/s（下界标记，不显示 0.0）', () => {
+    assert.equal(fmtTps(0.04), '<0.1 tok/s')
+  })
+
+  it('0.06 ⇒ 0.1 tok/s（阈值取 0.05：再高就会把真实的 0.06 误标成 <0.1）', () => {
+    assert.equal(fmtTps(0.06), '0.1 tok/s')
+  })
+
+  it('0 / 负数 / NaN / Infinity ⇒ —（判据层已挡，这是防御性兜底）', () => {
+    assert.equal(fmtTps(0), '—')
+    assert.equal(fmtTps(-1), '—')
+    assert.equal(fmtTps(Number.NaN), '—')
+    // 有限性判断必须先于范围判断：否则 Infinity ≥ 0.05 会走 toFixed 分支，
+    // 渲染出 `Infinity tok/s`。
+    assert.equal(fmtTps(Infinity), '—')
+  })
+})
+
+describe('fmtHitRate：读缓存命中率（入参是百分点 0–100，不是 0–1 比率）', () => {
+  it('45.64 ⇒ 45.6%（1 位小数）', () => {
+    assert.equal(fmtHitRate(45.64), '45.6%')
+  })
+
+  it('0.04 ⇒ <0.1%（下界标记，不显示 0.0%）', () => {
+    assert.equal(fmtHitRate(0.04), '<0.1%')
+  })
+
+  it('0.85 ⇒ 0.8%（钉住「不是 formatPercent(v / 100)」：round-trip 会变 0.9%）', () => {
+    // `((0.85 / 100) * 100).toFixed(1) === '0.9'`——0–100 → 0–1 → ×100 的浮点往返改舍入，
+    // 与统计页 tooltip 的 `${Number(value).toFixed(1)}%` 不是同一个值。
+    assert.equal(fmtHitRate(0.85), '0.8%')
+  })
+
+  it('100 ⇒ 100.0%（满命中与统计页 tooltip 同口径）', () => {
+    assert.equal(fmtHitRate(100), '100.0%')
+  })
+
+  it('0 / 负数 / NaN / Infinity ⇒ —（与 fmtTps 对称的兜底）', () => {
+    assert.equal(fmtHitRate(0), '—')
+    assert.equal(fmtHitRate(-1), '—')
+    assert.equal(fmtHitRate(Number.NaN), '—')
+    assert.equal(fmtHitRate(Infinity), '—')
   })
 })

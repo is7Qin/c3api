@@ -252,3 +252,28 @@ export function fmtTTFT(value: number): string {
   if (value <= 0) return '—'
   return value >= 1000 ? `${(value / 1000).toFixed(2)} s` : `${value} ms`
 }
+
+// —— 日志耗时列的派生指标（spec logs-latency-tps-cache-hit）——
+// 这两个 formatter 是**唯一实现**：判据在 `lib/log-metrics.ts`，页面不得自己 `toFixed`。
+//
+// 生成速率：1 位小数 + `tok/s`。**非有限/≤0 先判**（判据层已挡，这是防御性兜底）：
+// `(Infinity).toFixed(1) === 'Infinity'`，范围判断写在前面会输出 `Infinity tok/s`。
+// 下界标记：`0 < v < 0.05` → `<0.1 tok/s`（不显示 `0.0`；阈值取 0.05 是因为
+// `toFixed(1)` 从 0.05 起已能显示 `0.1`，再低才需要下界标记，否则 `0.06` 会被误标）。
+export function fmtTps(v: number): string {
+  if (!Number.isFinite(v) || v <= 0) return '—'
+  if (v < 0.05) return '<0.1 tok/s'
+  return `${v.toFixed(1)} tok/s`
+}
+
+// 读缓存命中率：1 位小数 + `%`，入参是**百分点 0–100**（`cacheHitRate` 的输出域）。
+// 与同文件的 `formatPercent` 入参域不同——那是 **0–1 比率**（内部 `×100`）；本函数收的
+// 已经是百分点，**禁止**实现成 `formatPercent(v / 100)`：0–100 → 0–1 → ×100 的浮点往返
+// 会改舍入（实测 `(0.85).toFixed(1) = '0.8'`，而 `((0.85/100)*100).toFixed(1) = '0.9'`），
+// 与统计页 tooltip 的 `${Number(value).toFixed(1)}%` 不是同一个值。直接用 `v.toFixed(1)`。
+// 分档与 `fmtTps` 对称：非有限/≤0 → `—`（先判有限性，同上）；`0 < v < 0.05` → `<0.1%`。
+export function fmtHitRate(v: number): string {
+  if (!Number.isFinite(v) || v <= 0) return '—'
+  if (v < 0.05) return '<0.1%'
+  return `${v.toFixed(1)}%`
+}
