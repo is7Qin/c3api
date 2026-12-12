@@ -19,7 +19,11 @@ package repository
 // `TransferOrgFunds` 的**前两条语句**就是这条序的前缀（service 的
 // `orgFundTransferTx` 不预锁 organizations——钱包先行是 P3 真库裁决：先锁
 // organizations FOR UPDATE 会与 org 结算车道的 `org_wallets → organizations`
-// 反向成确定性 ABBA，真库复现 40P01）：
+// 反向成确定性 ABBA，真库复现 40P01；P4 锁序裁决（2026-12-12）的负对照：把本方法
+// 变异成 organizations-first 后 `transfer-in × credit` **246/500** 40P01、
+// 确定性交错 ×settle/×credit 必现死锁，K7′ 恢复后 0/500。impl-brief §五.0 里
+// 「转账首语句与 orgFundPolicyTx 同形（先 LockOrganization）」那句是错误遗留，
+// 权威是 spec §3 K7′/§9.3/§19——**不要照 policy 事务改回 O-first**）：
 //  1. `SELECT … FROM org_wallets WHERE org_id=$1 FOR UPDATE`（lockOrgWallet）；
 //  2. `SELECT id FROM organizations WHERE id=$1 FOR KEY SHARE`（本文件的
 //     lockOrganizationKeyShare——**必须在 org_members 之前**：成员行锁先于组织行

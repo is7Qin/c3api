@@ -16,8 +16,15 @@ package service
 //   - `in` 先抵 receivables 再入 balance；`out` 需 `balance >= amount`（否则 409）；
 //   - 任何路径都不得让 balance/receivables 变负（DB CHECK 兜底）。
 //
-// # 失败面 fail-closed（P3 语义在 P4 沿用）
+// # 锁序（P4 锁序裁决 2026-12-12）
 //
+// 权威序 = K7′ **钱包先行**（`org_wallets → organizations(FOR KEY SHARE) → org_members
+// → users`，由 repository.TransferOrgFunds 落序）。impl-brief §五.0「转账事务首语句
+// 必须与 orgFundPolicyTx 同形（先 LockOrganization）」是**错误遗留**：真库负对照把
+// 转账变异成 organizations-first 后 `transfer-in × credit` = 246/500 40P01、确定性
+// 交错 ×settle/×credit 必现死锁（K7′ 0/500）。别照 policy 事务改回 O-first。
+//
+// # 失败面 fail-closed（P3 语义在 P4 沿用）//
 // 资金域快照未装配（billing 关闭 / owner 命令不可用）时**直接 503**：不能按「0 余额」
 // 或「按个人」静默继续——那会把一条没有结算车道承接的转账记成成功。余额/应收的
 // 权威值在事务内从 DB 行读（锁住的那份），**不是**快照值：未装载只影响「是否允许

@@ -278,13 +278,21 @@ func (s *Service) orgFundPolicyTx(ctx context.Context, orgID int64, fn func(tx r
 //
 // orgFundPolicyTx 首语句是 `LockOrganization`（organizations FOR UPDATE）。转账若先锁
 // organizations、后锁 org_wallets，与 org 结算车道的 `org_wallets → organizations(KEY
-// SHARE)` 反向 ⇒ transfer × settle 的确定性 ABBA（P3 真库已复现同类 40P01）。所以
-// 「成员类事务」与「钱包类事务」必须是两种形态（P3 的 orgFundWalletTx /
-// orgFundPolicyTx 成对封装 + K7′ 全序）；转账是钱包类。
+// SHARE)` 反向 ⇒ transfer × settle 的确定性 ABBA。
 //
-// 结构性保证（P4 门禁）：所有 TxStore 裸原语调用点必须**词法上**落在调用了三个事务
-// 封装之一的函数内（`TestOrgRawPrimitiveCallSiteGate`）——绕过封装 = 自拼锁序 =
-// P3 实测 132/500 死锁，门禁直接红。
+// # brief §五.0「首语句先 LockOrganization」是错误遗留（P4 锁序裁决 2026-12-12）
+//
+// 同一段 brief 的第一行写的 K7′（钱包先行）才是权威序；第二行的「转账事务首语句必须
+// 与 orgFundPolicyTx 同形」**与 spec §3 K7′/§9.3/§19 矛盾**。裁决的真库负对照（不是
+// 推断）：把 `TransferOrgFunds` 变异成 organizations-first 后，自然并发
+// `transfer-in × credit` = **246/500 事务 40P01**、确定性交错 ×settle/×credit 必现
+// 死锁；恢复 K7′ 后同一压测 **0/500**。机理：settle/credit 的首个组织域资源都是
+// org_wallets（settle 实测 W→O→M），转账 O→W 就是反序 ABBA。「复用 policy 事务」不能
+// 用于任何**动钱包**的事务——policy 形态安全的前提正是它的锁集里没有 W。
+//
+// ⇒ 后人别"照 policy 事务改回 O-first"。结构性保证：所有 TxStore 裸原语调用点必须
+// 词法落在事务封装闭包内（`TestOrgRawPrimitiveCallSiteGate`，F11 硬化：按调用点父链
+// 判闭包 + store/Orgs 面 fail-closed）——绕过封装 = 自拼锁序 = P3 实测 132/500 死锁。
 func (s *Service) orgFundTransferTx(ctx context.Context, fn func(tx repository.TxStore) error) error {
 	return s.withOrgWriteRetry(ctx, func() error {
 		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
