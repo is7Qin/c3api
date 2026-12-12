@@ -43,6 +43,12 @@
   READY）。恢复/清除类动作因此只需「清空」，不需要写一条"更好"的记录。
 - `identityAny`（`"*"`）只是 `EffectiveState` 枚举通配组合用的常量；写入面仅剩
   Sync 保留转换。规则引擎的 throttle 永远写具体指纹。
+- **代际符号门禁（`generation_symbol_gate_test.go`）是「新增即失败」的相等断言**：全枚举面
+  （`scanDirs`）任何一处新增 C 字段读取（`LifecycleRevision`/`ExpectedRevision`/
+  `MaxLifecycleRevision`）都必须**有意**登记到 `cReadWhitelist`（`dir/file#func` +
+  前置条件/回显/水位 的理由）；在途包（`inFlightDirs`）的 C 读取只能等于
+  `cReadsAllowedInFlight`（编译水位）。条目变陈旧（读取被修掉）同样红——收缩也要显式改常量。
+  新增 service/repository 侧的 C 读（如导入面的复活 CAS 令牌）漏登记 = CI 红，不是"门禁太严"。
 
 - **新格式若可作「上游目标」，必须同时登记 `formatSpecs`**（`routing_compiler_support.go`）：
   该表是「格式 ⇒ caller kind + 上游动作」的唯一派发表，编译车道按它的 `operation` 扇出
