@@ -168,7 +168,8 @@ func newOrgRouteFixture(t *testing.T) *orgRouteFixture {
 	facts, err := repos.LoadOrgMemberships(ctx)
 	require.NoError(t, err)
 	memberships.Store(facts)
-	require.True(t, memberships.Loaded())
+	_, ownerIsMember := memberships.MembershipOf(owner.ID)
+	require.True(t, ownerIsMember, "membership 快照必须含 active owner 事实（RequireOrgOwner 的真实读面）")
 
 	tok := func(userID int64, email string) string {
 		s, err := iss.Issue(userID, email, string(domain.RoleUser), 0)

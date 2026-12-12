@@ -16,12 +16,18 @@ package service
 //
 // # 锁序（K7′ 扩展槽位）
 //
-// 邀请写事务一律 `orgFundPolicyTx`（首语句 LockOrganization）：
+// 邀请写事务一律 `orgFundPolicyTx`（首语句 LockOrganization = organizations 锚）：
 //
-//	organizations → org_invites → org_members → users
+//	organizations → {org_invites, org_members} → users
 //
-// accept 在 org_invites 行锁之后插/激活 org_members（users 的 FK KEY SHARE 在语句
-// 末尾 = users 最后）。没有「先锁 org_members 再锁 org_invites」的路径 ⇒ 无环。
+// **组织行锁是全序的**（同组织邀请写完全串行）；org_members 与 org_invites 的相对序
+// 按命令形态分别声明（不是一条全局序）：
+//   - accept：org_invites（LockOrgInviteByToken FOR UPDATE）→ org_members（插/激活），
+//     users 的 FK KEY SHARE 在语句末尾 = users 最后；
+//   - owner 命令（create/resend/revoke）：org_members（LockOrgOwner 复核）→ org_invites。
+//
+// 两条路径都以 organizations FOR UPDATE 开局 ⇒ 同组织不可能交错，不存在
+// 「先锁 org_members 再锁 org_invites」与反向路径并存的环。
 //
 // # 邮件失败不阻断
 //

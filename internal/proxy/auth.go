@@ -139,7 +139,8 @@ func (a *Auth) Reload(ctx context.Context) error {
 	}
 	// 组织 membership 快照（P4，K9）：与用户快照同一把 reload 一起换；装载失败
 	// Warn + 返回错误（保留上一份成功视图——fail-closed 的旧值比「清空成无组织」安全：
-	// 清空会让所有 owner 立即 404，而旧视图最多 stale ≤200ms，写命令还有事务内复核）。
+	// 清空会让所有 owner 立即 404，而旧视图会保留到**下一次成功 reload**（auth-sync
+	// 兜底周期 60s；写命令还有事务内复核，不受该窗口影响）。
 	var orgFacts []domain.OrgMembershipFact
 	if orgLoader != nil {
 		orgFacts, err = orgLoader.LoadOrgMemberships(ctx)

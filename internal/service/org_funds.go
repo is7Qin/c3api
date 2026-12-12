@@ -8,9 +8,9 @@ package service
 // 钱包 credit/debit/write_off、台账、成员付款开关/额度两态/budget reset）。
 //
 // 所有资金写都经 `withOrgWriteRetry`（55P03/40P01 有界重试，**只作兜底**），但事务
-// **锚点**按动到的资源分成两种形态（P3 锁序裁决 §8.2 / K7′）：
+// **锚点**按动到的资源分成三种形态（P3 锁序裁决 §8.2 / K7′；第三种是 P4 转账）：
 //
-//	orgFundWalletTx：动钱包的事务（credit/debit/write_off，P4 转账）
+//	orgFundWalletTx：动钱包的事务（credit/debit/write_off）
 //	    首锁 = 仓储原语里的 org_wallets 行（`SELECT … FOR UPDATE`）；**不**预锁
 //	    organizations。组织行的锁由流水插入的外键 KEY SHARE 在语句末尾取得 ⇒
 //	    实际序 org_wallets → organizations，与 org 结算车道同向。
@@ -18,12 +18,18 @@ package service
 //	    **首语句 LockOrganization**，原语随后锁 org_members 并插 org_balance_logs。
 //	    不先锁组织行 ⇒ org_members → organizations 的下行序，与 P1 替换写
 //	    （organizations → org_members）构成确定性 ABBA（真库 40P01，50/500 量级）。
+//	orgFundTransferTx：**转账专用**（同时动钱包 + 成员/用户；见 org_transfer.go）
+//	    形态与 walletTx 同构（不预锁 organizations，首锁由
+//	    repository.TransferOrgFunds 的前两条语句落成 org_wallets → organizations
+//	    KEY SHARE）。语义独立、不可与 wallet/policy 互相复用：转账不是「纯钱包写」
+//	    （还动 org_members/users），也不是 policy 形态（那是 O-first = 246/500 40P01）。
 //
 // 全局全序（K7′ 冻结，`users` 永远最后）：
 //
 //	org_wallets → organizations(FOR KEY SHARE) → org_members → users
 //
-// 两种形态都是该全序的前缀；**禁止**第三种顺序（例如钱包事务先锁 organizations）。
+// 三种形态都是该全序的前缀；**禁止**第四种顺序（例如钱包/转账事务先锁 organizations）。
+// 入口 ↔ 形态的机器判据：TestOrgFundEntryTxForms（orgWriteEntryForms）。
 // 失效通路（K11，§10 表）：
 //   - 成员开关/额度/重置 → 走 invalidateOrgPolicy（KindMultipliers ≤200ms；资金域
 //     装载器由 ReloadMultipliers 末尾的 kick 触发，仍是唯一写者）；

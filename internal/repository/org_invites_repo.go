@@ -9,10 +9,14 @@ package repository
 //
 // 与政策轴（org_repo.go）、资金轴（org_funds_repo.go）同一个 *OrgRepo 载体。
 // 写面原语只在 `repository.TxStore` 面（事务归属调用方 = service 的
-// `orgFundPolicyTx`，首语句 `LockOrganization`；K7′ 全序里 org_invites 的槽位在
-// organizations **之后**、org_members 之前——所有邀请写事务都先锁组织行，
-// accept 再插 org_members（FK 的 users KEY SHARE 在语句末尾 = users 最后），
-// 没有反向路径 ⇒ 无环）。
+// `orgFundPolicyTx`，首语句 `LockOrganization`）。K7′ 全序里 **organizations 恒为首**；
+// org_members 与 org_invites 的相对序按命令形态分别落（不是一条全局序）：
+//   - accept：org_invites（LockOrgInviteByToken FOR UPDATE）→ org_members（插/激活），
+//     users 的 FK KEY SHARE 在语句末尾 = users 最后；
+//   - owner 命令（create/resend/revoke）：org_members（LockOrgOwner 复核）→ org_invites。
+//
+// 所有邀请写事务都以 organizations FOR UPDATE 开局 ⇒ 同组织完全串行、两条形态不可能
+// 交错 ⇒ 无环（P4 设计评审 §4.5-2 的注释漂移订正）。
 //
 // **按 token** 是安全判据：token_hash 唯一索引 + 明文 token 只出现在邀请邮件里。
 // 状态机 pending → accepted|declined|revoked|expired；resend 只刷新 pending 行的

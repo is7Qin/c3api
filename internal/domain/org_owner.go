@@ -57,13 +57,6 @@ type OrgInvite struct {
 	UpdatedAt       time.Time
 }
 
-// OrgInviteSecret 服务层内部产物：新建/重发的邀请 + 明文 token（只用于邮件投递，
-// 立刻从内存丢弃；HTTP 响应只带 OrgInviteCreated.EmailSent）。
-type OrgInviteSecret struct {
-	Invite *OrgInvite
-	Token  string
-}
-
 // MyInvitation 发给当前登录用户的一条邀请（本人面视图）。**不暴露邀请 id 与 token**
 // （accept/decline 用邮件里的 token）；org_id 只用于服务层内部，不投影到契约。
 type MyInvitation struct {

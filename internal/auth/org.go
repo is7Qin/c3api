@@ -31,12 +31,6 @@ import (
 	"github.com/is7qin/c3api/internal/httpface"
 )
 
-// OrgMembershipLoader membership 快照数据源（repository.OrgRepo 实现；
-// `LoadOrgMemberships` 只返回 active 成员事实）。
-type OrgMembershipLoader interface {
-	LoadOrgMemberships(ctx context.Context) ([]domain.OrgMembershipFact, error)
-}
-
 // OrgMembership 一条会员事实（V1 单组织：同一用户 ≤1 条）。
 type OrgMembership struct {
 	OrgID int64
@@ -69,9 +63,6 @@ func (m *MembershipSnapshot) Store(facts []domain.OrgMembershipFact) {
 	}
 	m.ptr.Store(&next)
 }
-
-// Loaded 是否已有成功装载的视图（观测/诊断用）。
-func (m *MembershipSnapshot) Loaded() bool { return m.ptr.Load() != nil }
 
 // MembershipOf 用户 → 组织成员事实（无快照/非成员 → false）。
 func (m *MembershipSnapshot) MembershipOf(userID int64) (OrgMembership, bool) {
