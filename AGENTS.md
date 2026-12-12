@@ -42,7 +42,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | 出站请求修饰（custom `request_patch`） | `internal/domain/request_patch.go`(唯一解析/Canonical) + `request_patch_headers.go`(头/body 选择判据，三面唯一实现) + `request_patch_apply.go`(body 执行器) → `internal/proxy/request_patch.go`(Selection 投影/WS hook/WARN 单一实现+probe 注入构造) → `pkg/aiclient`(decorate 缝) → `internal/probe`(6 个工厂调用，经 domain 核心与注入的 `PatchWarn`) |
 | 新增管理端点 | `openapi/openapi.yaml` → 重生成 → `internal/handler/*.go` 实现 → `web` 跑 `pnpm gen:api` |
 | 扣费链路 | `internal/proxy/forward.go`(routeLog 出生定态) → `internal/repository/billing_cursor.go`(游标消费) → `internal/billing`(Cost 纯函数/Balances 快照) |
-| 定价 | `internal/pricing`（换算系 ×1e5 与 ×1e11 禁混用） |
+| 定价 | `internal/pricing`（金额单位常量唯一在 `domain.MoneyUnitsPerUSD` = 1e-9 USD；`×1e15` 只属于价/1M 的存储精度，bp 换算是 `×1e4`——三套比例禁混用，见 `internal/pricing/AGENTS.md`） |
 | 用量/统计 | `internal/usage`（日分区+watermark 离线聚合） |
 | 规则/限流/选号 | `internal/rule` + `internal/scheduler` |
 | 配置项 | `config.example.toml` + `internal/config/config.go`（fail-fast 校验） |
@@ -75,6 +75,11 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 - **测试**：testify **只 require 不 assert**；PG 测试真实 PostgreSQL（pgxmock 仅 5 个遗留/冒烟文件勿扩展：repository_test/rule_repo_test/pg_account_groups_test/signup_bootstrap_pg_test/notify publisher）；全仓 `t.Parallel()`=0 串行；固定 `time.Date(2026,8,...)` 注入时间；channel 屏障替代 sleep（参考 codex_test.go runWave）
 - **出站请求修饰（custom `request_patch`）= 可信配置面，不是入站透传**：`relayDeny` 只剔除客户端入站头；`request_patch` 执行在它之后（出网前最后一步），可覆盖网关默认头与 JSON body，唯一硬边界是出站 `Accept-Encoding`（保存期 400 + 运行期跳过——上游响应必须是明文，否则 relay/usage/转换静默拿压缩字节）。`{api_key}` 只在 header 值展开、来自当次 attempt 原始 cred（failover 每 attempt 重算）、**永不写日志/err/usage、GET 原样回显占位符**；无配置必须零新增分配（helper 返回 nil/原切片）。改出站调用点必须同步 AST 门禁（`egress_call_sites_gate_test.go` / `relayws_call_sites_gate_test.go`）。三面判据/执行核心唯一在 `internal/domain/request_patch_headers.go`（proxy/probe 禁止复制）；body sjson 残余失败 WARN 也只有一个实现（`emitBodyPatchWarn` + 共享 `template_id+format` 限频表），probe 经组合根注入 `proxy.PatchWarnFunc(log)`、自身不 import logx/不写日志。分配验收按 **forced-escape 口径**（生产路径有配置 48B/1 alloc、无配置 0；`BenchmarkRequestPatchConfiguredHeader` 的 +1 alloc 是跨包内联边界 artifact，不作回归口径）。
 - **前端**：pnpm only（本机须 `--config.node-linker=hoisted`）；schema.d.ts 由 `pnpm gen:api` 生成禁手改
+- **金额单位（spec money-unit-scale）：最小金额单位 = 1e-9 USD，常量唯一在 `domain.MoneyUnitsPerUSD`**（`1 USD = 1e9` 单位 = 100 分 × `MoneyUnitsPerCent`）。历史名字 `*_millis`/`*_milli`/`credit_milli` 与「毫分」措辞一律**按新单位解读**（列名不改，改列名是另一件事）。四条硬约束：
+  1. **禁止**在任何包内再写 `1e5`/`100_000` 做金额换算（USD ↔ 单位只走 `internal/httpface/convert.go` 的 `USDToUnits`/`UnitsToUSD`；前端只走 `web/src/components/fmt.ts`）。A4 门禁用 grep 钉住。
+  2. **单位变更只能走迁移**（`internal/db/migrate/migrations/NNNN_*`，一条 SQL 把每个金额列 ×N），**禁止**进程内启动期缩放或读路径乘系数——两个实例用不同系数读同一行就是静默错账。
+  3. **金额变更必须停机滚升**（`replicas=0` → 等心跳过期 → `helm upgrade` → 恢复）；`migrate.NeedsZeroInstances()` + `-migrate up` 的 preflight 会拒绝有心跳实例时的升级（详见 `deploy/helm/README.md` 与 `internal/db/migrate/AGENTS.md`）。
+  4. **倍率是 basis points 的业务语义（`×1e4`，10000 = ×1）与最小金额单位无关**；`0 < 倍率 < 0.0001` 无法用 bp 表示 ⇒ 400（`httpface.NormalToMultBPChecked`），**不得**静默舍成 0（0 = 免费）。
 - **commit**：标题一行英文(conventional 前缀)+正文中文；不擅自 push
 
 ## ANTI-PATTERNS（本项目明令禁止）

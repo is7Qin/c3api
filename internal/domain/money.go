@@ -11,8 +11,8 @@ package domain
 // `*_millis` / `*_milli` / `credit_milli` 等**列名与标识符沿用历史命名**，语义一律
 // 按本常量（1 USD = 1e9 单位）解读——改单位不动列名（避免 schema 大改名）。
 //
-// 不许在本包以外再写 `1e5` / `100_000` 做金额换算；USD ↔ 单位的唯一入口是
-// httpface.UnitsToUSD / httpface.USDToUnits。
+// 不许在本包以外再手写金额标度常量（旧「毫分」标度已作废）；USD ↔ 单位的唯一
+// 入口是 httpface.UnitsToUSD / httpface.USDToUnits。
 const MoneyUnitsPerUSD int64 = 1_000_000_000
 
 // MoneyUnitsPerCent 1 分（0.01 USD）对应的单位数 = MoneyUnitsPerUSD/100。

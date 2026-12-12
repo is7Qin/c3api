@@ -2751,7 +2751,7 @@ paths:
       summary: 质量-成本前沿（rollup 质量 × 当前计划候选目录连接）
       description: |
         候选按窗口聚合：Wilson95 成功区间 + TTFT 区间 + 输入侧单位采购价
-        （与 compiler 同数学核，毫分/1M 输入侧 token）。Pareto 支配只在 known 且 cost_known 候选间
+        （与 compiler 同数学核，单位/1M 输入侧 token）。Pareto 支配只在 known 且 cost_known 候选间
         扫描；unknown/成本不可知/样本不足者如实呈现但不上前沿。输出确定性
         排序（前沿 → success_lcb 降序 → 成本升序 → 指纹升序）**先排序再切片**，
         故 offset/limit 分页不改变前沿判定；total_candidates 为排序后总条数。
@@ -2816,7 +2816,7 @@ paths:
       description: |
         一站式聚合端点（dashboard 主数据；聚合结果内部 TTL 30s 缓存，键含
         days/group_id、timezone 规范名与该时区日界——跨午夜滚转）。summary =
-        今日汇总（请求浏览器时区日界，缺省 UTC；cost 毫分 /1e5 → USD，与价格
+        今日汇总（请求浏览器时区日界，缺省 UTC；cost 单位 ÷1e9 → USD，与价格
         API 口径一致）；trend = 近 N 天日桶（SQL 侧按请求时区日界分组；
         DST/半小时时区扫描原始明细、窗口超保留期支持范围 → 400；days 上限
         30）；accounts = 账号健康分布 + 并发水位（调度器快照同源）；err_top =
@@ -3990,8 +3990,8 @@ components:
       required: [created_at, cost, earn_millis]
       properties:
         created_at: { type: string, format: date-time }
-        cost: { type: integer, format: int64, description: 计价额（毫分） }
-        earn_millis: { type: integer, format: int64, description: 收益额（毫分） }
+        cost: { type: integer, format: int64, description: 计价额（单位，1e-9 USD） }
+        earn_millis: { type: integer, format: int64, description: 收益额（单位，1e-9 USD） }
         model: { type: string }
     SupplierEarningList:
       type: object
@@ -4576,10 +4576,10 @@ components:
     UsageGatewayStats:
       type: object
       required: [raw_cost_usd, cost_usd, requests, total_tokens]
-      description: 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0）
+      description: 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0）
       properties:
-        raw_cost_usd: { type: number, format: double, description: 乘倍率前原始成本（USD，毫分 /1e5） }
-        cost_usd: { type: number, format: double, description: 计费成本（USD，毫分 /1e5） }
+        raw_cost_usd: { type: number, format: double, description: 乘倍率前原始成本（USD，单位 ÷1e9） }
+        cost_usd: { type: number, format: double, description: 计费成本（USD，单位 ÷1e9） }
         requests: { type: integer, format: int64, description: 请求数（COUNT(*)） }
         total_tokens: { type: integer, format: int64, description: "总 token（SUM(usage_logs.total_tokens)）。行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
     AccountUsageItem:
@@ -4937,8 +4937,8 @@ components:
         key: { type: string, description: key 明文（长期可查看/复制；DB 泄露即暴露——自托管权衡） }
         Status: { $ref: '#/components/schemas/KeyStatus' }
         MaxConcurrency: { type: integer }
-        Quota: { type: integer, format: int64, description: "累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限" }
-        QuotaUsed: { type: integer, format: int64, description: 已消耗计费金额（毫分；后扣；无额度 key 恒 0） }
+        Quota: { type: integer, format: int64, description: "累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限" }
+        QuotaUsed: { type: integer, format: int64, description: 已消耗计费金额（单位 ÷1e9 → USD；后扣；无额度 key 恒 0） }
         CreatedAt: { type: string, format: date-time }
         UpdatedAt: { type: string, format: date-time }
         DeletedAt: { type: string, format: date-time, nullable: true, description: 软删除时间戳；null = 存活（列表/鉴权过滤已删；GET 单个可查已删项） }
@@ -4949,14 +4949,14 @@ components:
         name: { type: string }
         group_id: { type: integer, format: int64 }
         max_concurrency: { type: integer, description: 单 key 在途上限；0 = 不限 }
-        quota: { type: integer, format: int64, description: "累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限" }
+        quota: { type: integer, format: int64, description: "累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限" }
     KeyUpdate:
       type: object
       properties:
         name: { type: string }
         status: { $ref: '#/components/schemas/KeyStatus' }
         max_concurrency: { type: integer }
-        quota: { type: integer, format: int64, description: "累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限" }
+        quota: { type: integer, format: int64, description: "累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限" }
         group_id: { type: integer, format: int64, description: "切换归属分组（可选；缺省 = 不改组。可选性同创建——public 或已授予 private；缺失/软删 → 404，未授予 → 400，<=0 → 400）" }
     KeyListResponse:
       type: object
@@ -4976,8 +4976,8 @@ components:
         Name: { type: string }
         Status: { $ref: '#/components/schemas/KeyStatus' }
         MaxConcurrency: { type: integer }
-        Quota: { type: integer, format: int64, description: "累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限" }
-        QuotaUsed: { type: integer, format: int64, description: 已消耗计费金额（毫分；后扣；无额度 key 恒 0） }
+        Quota: { type: integer, format: int64, description: "累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限" }
+        QuotaUsed: { type: integer, format: int64, description: 已消耗计费金额（单位 ÷1e9 → USD；后扣；无额度 key 恒 0） }
         CreatedAt: { type: string, format: date-time }
         UpdatedAt: { type: string, format: date-time }
         DeletedAt: { type: string, format: date-time, nullable: true }
@@ -5033,7 +5033,7 @@ components:
         Role: { $ref: '#/components/schemas/UserRole' }
         Status: { $ref: '#/components/schemas/UserStatus' }
         MaxConcurrency: { type: integer }
-        Balance: { type: number, format: double, description: "余额 USD（浮点；内部存储毫分——1 USD = 100,000 毫分，API 边界换算）" }
+        Balance: { type: number, format: double, description: "余额 USD（浮点；内部存储单位——1 USD = 1,000,000,000 单位（1e-9 USD），API 边界换算）" }
         CreatedAt: { type: string, format: date-time }
         UpdatedAt: { type: string, format: date-time }
     UserAuthRegister:
@@ -5130,7 +5130,7 @@ components:
       type: object
       required: [balance_warning_threshold]
       properties:
-        balance_warning_threshold: { type: number, format: double, description: "阈值 USD；0 = 关闭；内部毫分存储（1 USD = 100,000 毫分）" }
+        balance_warning_threshold: { type: number, format: double, description: "阈值 USD；0 = 关闭；内部单位存储（1 USD = 1,000,000,000 单位（1e-9 USD））" }
     BalanceWarningThresholdResponse:
       type: object
       required: [balance_warning_threshold]
@@ -5156,14 +5156,14 @@ components:
         role: { $ref: '#/components/schemas/UserRole' }
         status: { $ref: '#/components/schemas/UserStatus' }
         max_concurrency: { type: integer, description: 用户级在途上限；0 = 不限 }
-        balance: { type: number, format: double, description: "余额 USD（浮点，≥ 0；1 USD = 100,000 毫分）" }
+        balance: { type: number, format: double, description: "余额 USD（浮点，≥ 0；1 USD = 1,000,000,000 单位（1e-9 USD））" }
     UserUpdate:
       type: object
       properties:
         role: { $ref: '#/components/schemas/UserRole' }
         status: { $ref: '#/components/schemas/UserStatus' }
         max_concurrency: { type: integer }
-        balance: { type: number, format: double, description: "余额 USD（浮点，≥ 0；1 USD = 100,000 毫分）" }
+        balance: { type: number, format: double, description: "余额 USD（浮点，≥ 0；1 USD = 1,000,000,000 单位（1e-9 USD））" }
     UserListResponse:
       type: object
       required: [total, rows]
@@ -5647,7 +5647,7 @@ components:
         ID: { type: integer, format: int64 }
         Code: { type: string, description: XXXX-XXXX-XXXX-XXXX（16 字符，生成后不可编辑，仅可失效） }
         Type: { $ref: '#/components/schemas/RedemptionType' }
-        Value: { type: number, format: double, description: 面值：balance/temp_balance = USD（1 = $1）；concurrency = 并发数（整数）。存储毫分（API 边界换算） }
+        Value: { type: number, format: double, description: 面值：balance/temp_balance = USD（1 = $1）；concurrency = 并发数（整数）。存储单位（API 边界换算） }
         Remark: { type: string, nullable: true }
         ExpiresAt: { type: string, format: date-time, nullable: true, description: 码未兑换即过期；null = 永久 }
         ResourceExpiresAt: { type: string, format: date-time, nullable: true, description: 兑换后资源到期；temp_balance 必有，其余恒 null }
@@ -5705,20 +5705,20 @@ components:
           items: { $ref: '#/components/schemas/RedemptionRecord' }
     # --- 临时额度（/api/user/temp-balances + /api/admin/temp-balances，spec 2026-08-15） ---
     # 用户侧仅有效额度（amount > 0 且未过期，FEFO 同序）；管理侧全量视角。
-    # amount_usd = 毫分 /1e5（API 边界换算，内部存储恒毫分）。
+    # amount_usd = 单位 ÷1e9（API 边界换算，内部存储恒单位，1e-9 USD）。
     TempBalanceRow:
       type: object
       required: [id, amount_usd, expires_at, note]
       properties:
         id: { type: integer, format: int64 }
-        amount_usd: { type: number, format: double, description: "金额 USD（毫分 /1e5；1 USD = 100,000 毫分）" }
+        amount_usd: { type: number, format: double, description: "金额 USD（单位 ÷1e9；1 USD = 1,000,000,000 单位（1e-9 USD））" }
         expires_at: { type: string, format: date-time, nullable: true, description: 到期时间；null = 永久额度 }
         note: { type: string, nullable: true, description: 固定系统备注（signup bonus / redemption code），无敏感信息 }
     TempBalancesResponse:
       type: object
       required: [total_usd, rows]
       properties:
-        total_usd: { type: number, format: double, description: 有效额度合计 USD（毫分 Σ /1e5；0 = 无有效额度） }
+        total_usd: { type: number, format: double, description: 有效额度合计 USD（单位 Σ ÷1e9；0 = 无有效额度） }
         rows:
           type: array
           items: { $ref: '#/components/schemas/TempBalanceRow' }
@@ -5728,7 +5728,7 @@ components:
       properties:
         id: { type: integer, format: int64 }
         user_id: { type: integer, format: int64 }
-        amount_usd: { type: number, format: double, description: "金额 USD（毫分 /1e5；1 USD = 100,000 毫分）" }
+        amount_usd: { type: number, format: double, description: "金额 USD（单位 ÷1e9；1 USD = 1,000,000,000 单位（1e-9 USD））" }
         expires_at: { type: string, format: date-time, nullable: true, description: 到期时间；null = 永久额度 }
         note: { type: string, nullable: true }
         created_at: { type: string, format: date-time }
@@ -5742,7 +5742,7 @@ components:
           items: { $ref: '#/components/schemas/AdminTempBalanceRow' }
     # --- 余额变动记录（/api/admin/users/{id}/balance-logs） ---
     # 永久余额的非 usage 变动留痕（注册默认/管理面创建/管理面调整/兑换码）；
-    # Amount/BalanceAfter = 毫分 /1e5 → USD（API 边界换算，内部存储恒毫分）。
+    # Amount/BalanceAfter = 单位 ÷1e9 → USD（API 边界换算，内部存储恒单位，1e-9 USD）。
     BalanceLogSource:
       type: string
       enum: [signup_default, admin_create, admin_adjust, redemption]
@@ -5752,8 +5752,8 @@ components:
       properties:
         ID: { type: integer, format: int64 }
         UserID: { type: integer, format: int64 }
-        Amount: { type: number, format: double, description: "变动额 USD（有符号：正=增加/负=减少；1 USD = 100,000 毫分）" }
-        BalanceAfter: { type: number, format: double, description: "变更后余额 USD（毫分快照 /1e5）" }
+        Amount: { type: number, format: double, description: "变动额 USD（有符号：正=增加/负=减少；1 USD = 1,000,000,000 单位（1e-9 USD））" }
+        BalanceAfter: { type: number, format: double, description: "变更后余额 USD（单位快照 ÷1e9）" }
         Source: { $ref: '#/components/schemas/BalanceLogSource' }
         OperatorID: { type: integer, format: int64, description: "0 = 系统/用户自助；>0 = platform_admin 用户 id" }
         Note: { type: string, nullable: true, description: "附加说明（兑换→兑换码文本；其余可空）" }
@@ -6001,20 +6001,20 @@ components:
         LatencyMS: { type: integer, format: int64 }
         TTFTMS: { type: integer, format: int64, nullable: true, description: 首 token 时间毫秒（流式首 chunk 采集）；非流式/失败/无首 token 路径 = null }
         InputTokens: { type: integer, format: int64 }
-        PriceInputMillis: { type: integer, format: int64, nullable: true, description: "输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径" }
+        PriceInputMillis: { type: integer, format: int64, nullable: true, description: "输入单价快照（每 M token 单位，1 USD = 1,000,000,000 单位（1e-9 USD）；pricing 同款单位）；null = 未计费路径" }
         OutputTokens: { type: integer, format: int64 }
-        PriceOutputMillis: { type: integer, format: int64, nullable: true, description: 输出单价快照（每 M token 毫分）；null = 未计费路径 }
+        PriceOutputMillis: { type: integer, format: int64, nullable: true, description: 输出单价快照（每 M token 单位）；null = 未计费路径 }
         TotalTokens: { type: integer, format: int64, description: "口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
         CacheReadTokens: { type: integer, format: int64 }
-        PriceCacheReadMillis: { type: integer, format: int64, nullable: true, description: "缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价 " }
+        PriceCacheReadMillis: { type: integer, format: int64, nullable: true, description: "缓存读单价快照（每 M token 单位）；null = 该请求无缓存读或无缓存价 " }
         CacheCreationTokens: { type: integer, format: int64 }
-        PriceCacheCreationMillis: { type: integer, format: int64, nullable: true, description: 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价 }
+        PriceCacheCreationMillis: { type: integer, format: int64, nullable: true, description: 缓存写单价快照（每 M token 单位）；null = 该请求无缓存写或无缓存价 }
         CacheCreation1hTokens: { type: integer, format: int64, description: "缓存写入 token 中 1h TTL 的子集（≤ CacheCreationTokens；历史行 0）；仅 Anthropic 车道有信号" }
-        PriceCacheCreation1hMillis: { type: integer, format: int64, nullable: true, description: "1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费" }
+        PriceCacheCreation1hMillis: { type: integer, format: int64, nullable: true, description: "1h 缓存写单价快照（每 M token 单位，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费" }
         CallCount: { type: integer, format: int64, description: "按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量" }
-        PricePerCallMillis: { type: integer, format: int64, nullable: true, description: "按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）" }
-        Cost: { type: integer, format: int64, description: "计费成本（毫分，1 USD = 100,000 毫分）；错误请求（402/4xx）为 0" }
-        RawCost: { type: integer, format: int64, description: "原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0" }
+        PricePerCallMillis: { type: integer, format: int64, nullable: true, description: "按单元价**生效均价**快照（单位/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）" }
+        Cost: { type: integer, format: int64, description: "计费成本（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；错误请求（402/4xx）为 0" }
+        RawCost: { type: integer, format: int64, description: "原始成本（单位，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0" }
         BillingTier: { type: string, description: 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径 }
         AboveHit: { type: boolean, description: 任一分量超 above 阈值命中分段 }
         Overdraft: { type: boolean, description: 本次扣费透支（余额不足扣为负余额） }
@@ -6039,20 +6039,20 @@ components:
         LatencyMS: { type: integer, format: int64 }
         TTFTMS: { type: integer, format: int64, nullable: true, description: 首 token 时间毫秒（流式首 chunk 采集）；非流式/失败/无首 token 路径 = null }
         InputTokens: { type: integer, format: int64 }
-        PriceInputMillis: { type: integer, format: int64, nullable: true, description: "输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径" }
+        PriceInputMillis: { type: integer, format: int64, nullable: true, description: "输入单价快照（每 M token 单位，1 USD = 1,000,000,000 单位（1e-9 USD）；pricing 同款单位）；null = 未计费路径" }
         OutputTokens: { type: integer, format: int64 }
-        PriceOutputMillis: { type: integer, format: int64, nullable: true, description: 输出单价快照（每 M token 毫分）；null = 未计费路径 }
+        PriceOutputMillis: { type: integer, format: int64, nullable: true, description: 输出单价快照（每 M token 单位）；null = 未计费路径 }
         TotalTokens: { type: integer, format: int64, description: "口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
         CacheReadTokens: { type: integer, format: int64 }
-        PriceCacheReadMillis: { type: integer, format: int64, nullable: true, description: "缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价 " }
+        PriceCacheReadMillis: { type: integer, format: int64, nullable: true, description: "缓存读单价快照（每 M token 单位）；null = 该请求无缓存读或无缓存价 " }
         CacheCreationTokens: { type: integer, format: int64 }
-        PriceCacheCreationMillis: { type: integer, format: int64, nullable: true, description: 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价 }
+        PriceCacheCreationMillis: { type: integer, format: int64, nullable: true, description: 缓存写单价快照（每 M token 单位）；null = 该请求无缓存写或无缓存价 }
         CacheCreation1hTokens: { type: integer, format: int64, description: "缓存写入 token 中 1h TTL 的子集（≤ CacheCreationTokens；历史行 0）；仅 Anthropic 车道有信号" }
-        PriceCacheCreation1hMillis: { type: integer, format: int64, nullable: true, description: "1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费" }
+        PriceCacheCreation1hMillis: { type: integer, format: int64, nullable: true, description: "1h 缓存写单价快照（每 M token 单位，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费" }
         CallCount: { type: integer, format: int64, description: "按次调用计数（图片张数 + 宿主工具调用次数 web_search/file_search/web_fetch、search = 1；不入 TotalTokens）；0 = 无按次分量" }
-        PricePerCallMillis: { type: integer, format: int64, nullable: true, description: "按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）" }
-        Cost: { type: integer, format: int64, description: "计费成本（毫分，1 USD = 100,000 毫分）；错误请求（402/4xx）为 0" }
-        RawCost: { type: integer, format: int64, description: "原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0" }
+        PricePerCallMillis: { type: integer, format: int64, nullable: true, description: "按单元价**生效均价**快照（单位/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）" }
+        Cost: { type: integer, format: int64, description: "计费成本（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；错误请求（402/4xx）为 0" }
+        RawCost: { type: integer, format: int64, description: "原始成本（单位，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0" }
         BillingTier: { type: string, description: 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径 }
         AboveHit: { type: boolean, description: 任一分量超 above 阈值命中分段 }
         Overdraft: { type: boolean, description: 本次扣费透支（余额不足扣为负余额） }
@@ -6144,8 +6144,8 @@ components:
         TotalTokens: { type: integer, format: int64, description: "日桶内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
         CacheReadTokens: { type: integer, format: int64, description: "缓存读命中 token；缓存命中率 = CacheReadTokens / (InputTokens + CacheReadTokens + CacheCreationTokens)" }
         CacheCreationTokens: { type: integer, format: int64 }
-        Cost: { type: number, format: double, description: 成本 USD（毫分 /1e5） }
-        RawCost: { type: number, format: double, description: 原始成本 USD（毫分 /1e5） }
+        Cost: { type: number, format: double, description: 成本 USD（单位 ÷1e9） }
+        RawCost: { type: number, format: double, description: 原始成本 USD（单位 ÷1e9） }
         TTFTAvgMS: { type: number, format: double, description: TTFT 平均毫秒（TTFTTotalMS/TTFTCount，无样本 0） }
         TTFTMaxMS: { type: integer, format: int64, description: TTFT 最大毫秒 }
     StatTopEntry:
@@ -6161,8 +6161,8 @@ components:
         TotalTokens: { type: integer, format: int64, description: "窗口内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
         CacheReadTokens: { type: integer, format: int64 }
         CacheCreationTokens: { type: integer, format: int64 }
-        Cost: { type: number, format: double, description: 成本 USD（毫分 /1e5） }
-        RawCost: { type: number, format: double, description: 原始成本 USD（毫分 /1e5） }
+        Cost: { type: number, format: double, description: 成本 USD（单位 ÷1e9） }
+        RawCost: { type: number, format: double, description: 原始成本 USD（单位 ÷1e9） }
         TTFTAvgMS: { type: number, format: double }
         TTFTMaxMS: { type: integer, format: int64 }
     StatTTFTSummary:
@@ -6291,7 +6291,7 @@ components:
         ttft_lcb: { type: number, format: double, description: TTFT 对数区间下界（ttft_known=false 时无意义） }
         ttft_ucb: { type: number, format: double }
         ttft_known: { type: boolean, description: 样本量足以给出区间 }
-        input_unit_cost: { type: integer, format: int64, description: "输入侧单位采购价（毫分/1M 输入侧 token，1 USD = 100,000 毫分，与 compiler 同式；cost_known=false 时无意义）" }
+        input_unit_cost: { type: integer, format: int64, description: "输入侧单位采购价（单位/1M 输入侧 token，1 USD = 1,000,000,000 单位（1e-9 USD），与 compiler 同式；cost_known=false 时无意义）" }
         cost_known: { type: boolean, description: known + 有成功样本 + 价格可解析 }
         insufficient: { type: boolean, description: 样本 <30（与 explore 同门槛） }
         on_frontier: { type: boolean, description: Pareto 非支配（仅 known 且 cost_known 间扫描） }
@@ -6664,13 +6664,13 @@ components:
     OverviewSummary:
       type: object
       required: [requests, errors, err_rate, cost_usd, raw_cost_usd, input_tokens, output_tokens, total_tokens, cache_read_tokens, call_count, ttft_avg_ms, ttft_max_ms, ttft_p50_ms, ttft_p90_ms, ttft_p95_ms, ttft_p99_ms]
-      description: 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 毫分 /1e5 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
+      description: 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 单位 ÷1e9 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
       properties:
         requests: { type: integer, format: int64 }
         errors: { type: integer, format: int64 }
         err_rate: { type: number, format: double, description: 错误率（errors / requests；无请求 = 0） }
-        cost_usd: { type: number, format: double, description: 今日成本（USD，毫分 /1e5——与价格 API 口径一致） }
-        raw_cost_usd: { type: number, format: double, description: 今日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值） }
+        cost_usd: { type: number, format: double, description: 今日成本（USD，单位 ÷1e9——与价格 API 口径一致） }
+        raw_cost_usd: { type: number, format: double, description: 今日原始成本（USD，单位 ÷1e9——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值） }
         input_tokens: { type: integer, format: int64 }
         output_tokens: { type: integer, format: int64 }
         total_tokens: { type: integer, format: int64, description: "今日 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
@@ -6690,8 +6690,8 @@ components:
         date: { type: string, format: date, description: 日桶日期（请求 timezone 的本地日期，缺省 UTC） }
         requests: { type: integer, format: int64 }
         errors: { type: integer, format: int64 }
-        cost_usd: { type: number, format: double, description: 当日成本（USD，毫分 /1e5） }
-        raw_cost_usd: { type: number, format: double, description: 当日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径） }
+        cost_usd: { type: number, format: double, description: 当日成本（USD，单位 ÷1e9） }
+        raw_cost_usd: { type: number, format: double, description: 当日原始成本（USD，单位 ÷1e9——乘倍率前"实际消耗"口径） }
         tokens: { type: integer, format: int64, description: "当日 usage_stats total_tokens 列聚合。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填" }
         call_count: { type: integer, format: int64, description: 按次调用（图片张数 + 宿主工具调用次数、search = 1） }
         ttft_avg_ms: { type: number, format: double, description: 当日 TTFT 均值（查询侧 Go 除） }
@@ -7109,7 +7109,7 @@ components:
         pay_amount: { type: string, description: 实付金额（渠道币种，%d.%02d） }
         currency: { type: string }
         rate: { type: string, description: 汇率快照（%d.%06d） }
-        credit_milli: { type: integer, format: int64, description: 入账毫分（权威账本值） }
+        credit_milli: { type: integer, format: int64, description: 入账单位（权威账本值） }
         pay_minor: { type: integer, format: int64, description: 实付最小单位（渠道币种分） }
         trade_no: { type: string, nullable: true, description: 网关流水号 }
         redemption_code_id: { type: integer, format: int64, nullable: true, description: 自动到账凭据（同一订单只入账一次） }

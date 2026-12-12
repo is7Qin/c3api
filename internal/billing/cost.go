@@ -71,13 +71,19 @@ const (
 	TierPolicyReject      TierPolicyMode = "reject"      // 直接 400 拒绝（不转发）
 )
 
-// 溢出预算：合法域单段 t×p ≤ 1e13（单位×1e6 原始单位），五分量
-// 合计 ≤ 5e13；fast 万分数 ≤ 1e5（实测 ×6.0 = 60000，留余量）→ 5e13×1e5
-// = 5e18 < MaxInt64。fast 万分数上界由钳制强制（双保险：本函数 fast
-// 分支 + pricing fetch assign 同钳 > 1e5 → 1e5——快照可经任何途径进入超界
-// 值含手动 DB 操作，钳后本预算先决条件恢复成立）。价格列已由写路径校验 ≥ 0
-// （service 校验/fetcher validCost）；负数 token 钳 0。除 1e6 在求和后一次
-// 完成（单位/1M tokens → 单位）。
+// 溢出预算（spec money-unit-scale：最小金额单位 = 1e-9 USD，价列量纲随之 ×10⁴）：
+// 合法域单段 t×p ≤ **1e17**（t ≤ 1e6 tokens/请求、p ≤ 1e11 单位/1M tokens——价列
+// 现在存的是 1e-9 USD 单位，旧口径 1e7 已作废），五分量合计 ≤ 5e17；**求和后**
+// 才除 milliPerMillion（1e6）⇒ cost ≤ 5e11 单位（= $500/请求），再乘倍率
+// （≤1e5 bp）⇒ ≤ 5e16 < MaxInt64 ≈ 9.22e18（约 184 倍余量）。
+//
+// ⚠ 不要把「合计 5e17」直接乘倍率当成上界（5e17×1e5 = 5e22 是**错的**读法）：
+// 倍率作用在**已除过 1e6** 的 cost 上，见 applyMultiplier（internal/proxy）。
+//
+// fast 万分数上界由钳制强制（双保险：本函数 fast 分支 + pricing fetch assign 同钳
+// > 1e5 → 1e5——快照可经任何途径进入超界值含手动 DB 操作，钳后本预算先决条件恢复
+// 成立）。价格列已由写路径校验 ≥ 0（service 校验/fetcher validCost）；负数 token
+// 钳 0。除 1e6 在求和后一次完成（单位/1M tokens → 单位）。
 const (
 	milliPerMillion = 1_000_000 // 单位/1M tokens → 单位的除数
 )
@@ -90,8 +96,11 @@ const segBudget = (math.MaxInt64 - milliPerMillion/2) / 8
 
 // clampToken 恶意防护：恶意/异常上游可报超大 token 数（如 9e15），t×p 会
 // 回绕成负 cost（扣费变反向入账）。乘法前把 token 钳到 segBudget/p，乘积
-// 恒 ≤ segBudget；合法输入（t ≤ 1e6、p ≤ 1e7 → 乘积 ≤ 1e13）远低于上界，
+// 恒 ≤ segBudget；合法输入（t ≤ 1e6、p ≤ 1e11 → 乘积 ≤ 1e17）远低于上界，
 // 正常路径仅一次除法一次比较，零分配。负数 token 已在 Cost 入口钳 0。
+// ⚠ 上界的"合法域"随最小金额单位变化：p 的量纲是**单位/1M tokens**，单位
+// 从 1e-5 USD 改到 1e-9 USD 后同一美元价对应的 p 大了 1e4 倍（spec
+// money-unit-scale），所以 1e17 而不是 1e13。
 func clampToken(t, p int64) int64 {
 	if p > 0 {
 		if lim := segBudget / p; t > lim {
@@ -101,6 +110,12 @@ func clampToken(t, p int64) int64 {
 	return t
 }
 
+// imageTotalCap 生图成本的天花板（溢出兜底）：单请求生图总成本 ≤ MaxInt64/100_000
+// （= 9.2e13 单位）。除数的来历是**倍率余量**：cost 之后要过 applyMultiplier
+// （≤ 100000 bp），留 1e5 的乘积空间 ⇒ 9.2e13 × 1e5 < MaxInt64。
+// 单位是**最小金额单位**（1e-9 USD）⇒ 语义天花板 = 单请求 ≤ $92,233（旧 1e-5 USD
+// 单位下同一常量 = $922M）。它只防 t×p 回绕，不是业务限额；真实上限由价表决定。
+// 单位再变（例如 1e-11）必须重算这个数，别照抄。
 const imageTotalCap = math.MaxInt64 / 100_000
 
 // CostFromResolvedCacheTTL 分 TTL 的缓存写成本（spec 2026-12-01-cache-ttl-billing

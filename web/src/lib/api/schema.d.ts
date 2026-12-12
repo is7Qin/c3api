@@ -2062,7 +2062,7 @@ export interface paths {
         /**
          * 质量-成本前沿（rollup 质量 × 当前计划候选目录连接）
          * @description 候选按窗口聚合：Wilson95 成功区间 + TTFT 区间 + 输入侧单位采购价
-         *     （与 compiler 同数学核，毫分/1M 输入侧 token）。Pareto 支配只在 known 且 cost_known 候选间
+         *     （与 compiler 同数学核，单位/1M 输入侧 token）。Pareto 支配只在 known 且 cost_known 候选间
          *     扫描；unknown/成本不可知/样本不足者如实呈现但不上前沿。输出确定性
          *     排序（前沿 → success_lcb 降序 → 成本升序 → 指纹升序）**先排序再切片**，
          *     故 offset/limit 分页不改变前沿判定；total_candidates 为排序后总条数。
@@ -2118,7 +2118,7 @@ export interface paths {
          * 管理端总览（summary USD + trend 日桶 + 账号健康 + 资源 + err_top + 计费告警）
          * @description 一站式聚合端点（dashboard 主数据；聚合结果内部 TTL 30s 缓存，键含
          *     days/group_id、timezone 规范名与该时区日界——跨午夜滚转）。summary =
-         *     今日汇总（请求浏览器时区日界，缺省 UTC；cost 毫分 /1e5 → USD，与价格
+         *     今日汇总（请求浏览器时区日界，缺省 UTC；cost 单位 ÷1e9 → USD，与价格
          *     API 口径一致）；trend = 近 N 天日桶（SQL 侧按请求时区日界分组；
          *     DST/半小时时区扫描原始明细、窗口超保留期支持范围 → 400；days 上限
          *     30）；accounts = 账号健康分布 + 并发水位（调度器快照同源）；err_top =
@@ -2982,12 +2982,12 @@ export interface components {
             created_at: string;
             /**
              * Format: int64
-             * @description 计价额（毫分）
+             * @description 计价额（单位，1e-9 USD）
              */
             cost: number;
             /**
              * Format: int64
-             * @description 收益额（毫分）
+             * @description 收益额（单位，1e-9 USD）
              */
             earn_millis: number;
             model?: string;
@@ -3491,16 +3491,16 @@ export interface components {
             used_percent: number;
             remaining_percent: number;
         };
-        /** @description 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0） */
+        /** @description 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0） */
         UsageGatewayStats: {
             /**
              * Format: double
-             * @description 乘倍率前原始成本（USD，毫分 /1e5）
+             * @description 乘倍率前原始成本（USD，单位 ÷1e9）
              */
             raw_cost_usd: number;
             /**
              * Format: double
-             * @description 计费成本（USD，毫分 /1e5）
+             * @description 计费成本（USD，单位 ÷1e9）
              */
             cost_usd: number;
             /**
@@ -3843,12 +3843,12 @@ export interface components {
             MaxConcurrency?: number;
             /**
              * Format: int64
-             * @description 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+             * @description 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
              */
             Quota?: number;
             /**
              * Format: int64
-             * @description 已消耗计费金额（毫分；后扣；无额度 key 恒 0）
+             * @description 已消耗计费金额（单位 ÷1e9 → USD；后扣；无额度 key 恒 0）
              */
             QuotaUsed?: number;
             /** Format: date-time */
@@ -3869,7 +3869,7 @@ export interface components {
             max_concurrency?: number;
             /**
              * Format: int64
-             * @description 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+             * @description 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
              */
             quota?: number;
         };
@@ -3879,7 +3879,7 @@ export interface components {
             max_concurrency?: number;
             /**
              * Format: int64
-             * @description 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+             * @description 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
              */
             quota?: number;
             /**
@@ -3907,12 +3907,12 @@ export interface components {
             MaxConcurrency?: number;
             /**
              * Format: int64
-             * @description 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+             * @description 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
              */
             Quota?: number;
             /**
              * Format: int64
-             * @description 已消耗计费金额（毫分；后扣；无额度 key 恒 0）
+             * @description 已消耗计费金额（单位 ÷1e9 → USD；后扣；无额度 key 恒 0）
              */
             QuotaUsed?: number;
             /** Format: date-time */
@@ -3971,7 +3971,7 @@ export interface components {
             MaxConcurrency?: number;
             /**
              * Format: double
-             * @description 余额 USD（浮点；内部存储毫分——1 USD = 100,000 毫分，API 边界换算）
+             * @description 余额 USD（浮点；内部存储单位——1 USD = 1,000,000,000 单位（1e-9 USD），API 边界换算）
              */
             Balance?: number;
             /** Format: date-time */
@@ -4057,7 +4057,7 @@ export interface components {
         BalanceWarningThresholdUpdate: {
             /**
              * Format: double
-             * @description 阈值 USD；0 = 关闭；内部毫分存储（1 USD = 100,000 毫分）
+             * @description 阈值 USD；0 = 关闭；内部单位存储（1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             balance_warning_threshold: number;
         };
@@ -4084,7 +4084,7 @@ export interface components {
             max_concurrency?: number;
             /**
              * Format: double
-             * @description 余额 USD（浮点，≥ 0；1 USD = 100,000 毫分）
+             * @description 余额 USD（浮点，≥ 0；1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             balance?: number;
         };
@@ -4094,7 +4094,7 @@ export interface components {
             max_concurrency?: number;
             /**
              * Format: double
-             * @description 余额 USD（浮点，≥ 0；1 USD = 100,000 毫分）
+             * @description 余额 USD（浮点，≥ 0；1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             balance?: number;
         };
@@ -4460,7 +4460,7 @@ export interface components {
             Type: components["schemas"]["RedemptionType"];
             /**
              * Format: double
-             * @description 面值：balance/temp_balance = USD（1 = $1）；concurrency = 并发数（整数）。存储毫分（API 边界换算）
+             * @description 面值：balance/temp_balance = USD（1 = $1）；concurrency = 并发数（整数）。存储单位（API 边界换算）
              */
             Value: number;
             Remark?: string | null;
@@ -4544,7 +4544,7 @@ export interface components {
             id: number;
             /**
              * Format: double
-             * @description 金额 USD（毫分 /1e5；1 USD = 100,000 毫分）
+             * @description 金额 USD（单位 ÷1e9；1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             amount_usd: number;
             /**
@@ -4558,7 +4558,7 @@ export interface components {
         TempBalancesResponse: {
             /**
              * Format: double
-             * @description 有效额度合计 USD（毫分 Σ /1e5；0 = 无有效额度）
+             * @description 有效额度合计 USD（单位 Σ ÷1e9；0 = 无有效额度）
              */
             total_usd: number;
             rows: components["schemas"]["TempBalanceRow"][];
@@ -4570,7 +4570,7 @@ export interface components {
             user_id: number;
             /**
              * Format: double
-             * @description 金额 USD（毫分 /1e5；1 USD = 100,000 毫分）
+             * @description 金额 USD（单位 ÷1e9；1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             amount_usd: number;
             /**
@@ -4596,12 +4596,12 @@ export interface components {
             UserID: number;
             /**
              * Format: double
-             * @description 变动额 USD（有符号：正=增加/负=减少；1 USD = 100,000 毫分）
+             * @description 变动额 USD（有符号：正=增加/负=减少；1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             Amount: number;
             /**
              * Format: double
-             * @description 变更后余额 USD（毫分快照 /1e5）
+             * @description 变更后余额 USD（单位快照 ÷1e9）
              */
             BalanceAfter: number;
             Source: components["schemas"]["BalanceLogSource"];
@@ -4898,14 +4898,14 @@ export interface components {
             InputTokens?: number;
             /**
              * Format: int64
-             * @description 输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径
+             * @description 输入单价快照（每 M token 单位，1 USD = 1,000,000,000 单位（1e-9 USD）；pricing 同款单位）；null = 未计费路径
              */
             PriceInputMillis?: number | null;
             /** Format: int64 */
             OutputTokens?: number;
             /**
              * Format: int64
-             * @description 输出单价快照（每 M token 毫分）；null = 未计费路径
+             * @description 输出单价快照（每 M token 单位）；null = 未计费路径
              */
             PriceOutputMillis?: number | null;
             /**
@@ -4917,14 +4917,14 @@ export interface components {
             CacheReadTokens?: number;
             /**
              * Format: int64
-             * @description 缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价
+             * @description 缓存读单价快照（每 M token 单位）；null = 该请求无缓存读或无缓存价
              */
             PriceCacheReadMillis?: number | null;
             /** Format: int64 */
             CacheCreationTokens?: number;
             /**
              * Format: int64
-             * @description 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价
+             * @description 缓存写单价快照（每 M token 单位）；null = 该请求无缓存写或无缓存价
              */
             PriceCacheCreationMillis?: number | null;
             /**
@@ -4934,7 +4934,7 @@ export interface components {
             CacheCreation1hTokens?: number;
             /**
              * Format: int64
-             * @description 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+             * @description 1h 缓存写单价快照（每 M token 单位，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
              */
             PriceCacheCreation1hMillis?: number | null;
             /**
@@ -4944,17 +4944,17 @@ export interface components {
             CallCount?: number;
             /**
              * Format: int64
-             * @description 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
+             * @description 按单元价**生效均价**快照（单位/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
              */
             PricePerCallMillis?: number | null;
             /**
              * Format: int64
-             * @description 计费成本（毫分，1 USD = 100,000 毫分）；错误请求（402/4xx）为 0
+             * @description 计费成本（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；错误请求（402/4xx）为 0
              */
             Cost?: number;
             /**
              * Format: int64
-             * @description 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
+             * @description 原始成本（单位，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
              */
             RawCost?: number;
             /** @description 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径 */
@@ -5002,14 +5002,14 @@ export interface components {
             InputTokens?: number;
             /**
              * Format: int64
-             * @description 输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径
+             * @description 输入单价快照（每 M token 单位，1 USD = 1,000,000,000 单位（1e-9 USD）；pricing 同款单位）；null = 未计费路径
              */
             PriceInputMillis?: number | null;
             /** Format: int64 */
             OutputTokens?: number;
             /**
              * Format: int64
-             * @description 输出单价快照（每 M token 毫分）；null = 未计费路径
+             * @description 输出单价快照（每 M token 单位）；null = 未计费路径
              */
             PriceOutputMillis?: number | null;
             /**
@@ -5021,14 +5021,14 @@ export interface components {
             CacheReadTokens?: number;
             /**
              * Format: int64
-             * @description 缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价
+             * @description 缓存读单价快照（每 M token 单位）；null = 该请求无缓存读或无缓存价
              */
             PriceCacheReadMillis?: number | null;
             /** Format: int64 */
             CacheCreationTokens?: number;
             /**
              * Format: int64
-             * @description 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价
+             * @description 缓存写单价快照（每 M token 单位）；null = 该请求无缓存写或无缓存价
              */
             PriceCacheCreationMillis?: number | null;
             /**
@@ -5038,7 +5038,7 @@ export interface components {
             CacheCreation1hTokens?: number;
             /**
              * Format: int64
-             * @description 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+             * @description 1h 缓存写单价快照（每 M token 单位，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
              */
             PriceCacheCreation1hMillis?: number | null;
             /**
@@ -5048,17 +5048,17 @@ export interface components {
             CallCount?: number;
             /**
              * Format: int64
-             * @description 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
+             * @description 按单元价**生效均价**快照（单位/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
              */
             PricePerCallMillis?: number | null;
             /**
              * Format: int64
-             * @description 计费成本（毫分，1 USD = 100,000 毫分）；错误请求（402/4xx）为 0
+             * @description 计费成本（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；错误请求（402/4xx）为 0
              */
             Cost?: number;
             /**
              * Format: int64
-             * @description 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
+             * @description 原始成本（单位，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
              */
             RawCost?: number;
             /** @description 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径 */
@@ -5206,12 +5206,12 @@ export interface components {
             CacheCreationTokens?: number;
             /**
              * Format: double
-             * @description 成本 USD（毫分 /1e5）
+             * @description 成本 USD（单位 ÷1e9）
              */
             Cost?: number;
             /**
              * Format: double
-             * @description 原始成本 USD（毫分 /1e5）
+             * @description 原始成本 USD（单位 ÷1e9）
              */
             RawCost?: number;
             /**
@@ -5251,12 +5251,12 @@ export interface components {
             CacheCreationTokens?: number;
             /**
              * Format: double
-             * @description 成本 USD（毫分 /1e5）
+             * @description 成本 USD（单位 ÷1e9）
              */
             Cost?: number;
             /**
              * Format: double
-             * @description 原始成本 USD（毫分 /1e5）
+             * @description 原始成本 USD（单位 ÷1e9）
              */
             RawCost?: number;
             /** Format: double */
@@ -5495,7 +5495,7 @@ export interface components {
             ttft_known: boolean;
             /**
              * Format: int64
-             * @description 输入侧单位采购价（毫分/1M 输入侧 token，1 USD = 100,000 毫分，与 compiler 同式；cost_known=false 时无意义）
+             * @description 输入侧单位采购价（单位/1M 输入侧 token，1 USD = 1,000,000,000 单位（1e-9 USD），与 compiler 同式；cost_known=false 时无意义）
              */
             input_unit_cost: number;
             /** @description known + 有成功样本 + 价格可解析 */
@@ -5689,7 +5689,7 @@ export interface components {
             truncated: boolean;
             sampling?: components["schemas"]["AttemptChainSampling"];
         };
-        /** @description 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 毫分 /1e5 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0） */
+        /** @description 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 单位 ÷1e9 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0） */
         OverviewSummary: {
             /** Format: int64 */
             requests: number;
@@ -5702,12 +5702,12 @@ export interface components {
             err_rate: number;
             /**
              * Format: double
-             * @description 今日成本（USD，毫分 /1e5——与价格 API 口径一致）
+             * @description 今日成本（USD，单位 ÷1e9——与价格 API 口径一致）
              */
             cost_usd: number;
             /**
              * Format: double
-             * @description 今日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值）
+             * @description 今日原始成本（USD，单位 ÷1e9——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值）
              */
             raw_cost_usd: number;
             /** Format: int64 */
@@ -5761,12 +5761,12 @@ export interface components {
             errors: number;
             /**
              * Format: double
-             * @description 当日成本（USD，毫分 /1e5）
+             * @description 当日成本（USD，单位 ÷1e9）
              */
             cost_usd: number;
             /**
              * Format: double
-             * @description 当日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径）
+             * @description 当日原始成本（USD，单位 ÷1e9——乘倍率前"实际消耗"口径）
              */
             raw_cost_usd: number;
             /**
@@ -6212,7 +6212,7 @@ export interface components {
             rate: string;
             /**
              * Format: int64
-             * @description 入账毫分（权威账本值）
+             * @description 入账单位（权威账本值）
              */
             credit_milli: number;
             /**
