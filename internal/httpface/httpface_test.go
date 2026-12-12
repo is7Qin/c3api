@@ -149,7 +149,8 @@ func TestWriteServiceErrWindowFields(t *testing.T) {
 // TestNormalToMultBPChecked 钉住「倍率能否用 1bp 表示」的唯一判据（spec
 // money-unit-scale §S3.3）：允许 0（免费）与 ≥0.0001，拒绝 0 < v < 0.0001。
 //
-// 为什么这条必须存在：`NormalToMultBP` 把 `0.00004` 舍成 0，而 0 的语义是"整组免费"。
+// 为什么这条必须存在：无 error 通道的换算（已删除的 `NormalToMultBP`）把 `0.00004` 舍成 0，
+// 而 0 的语义是"整组免费"。
 // 用户实测正是这么踩到的——填 0.00004 期望"几乎免费"，得到"完全免费"，没有任何错误。
 // 七个写面全部改走 Checked 之后，这条用例是"判据只有一份"的锚。
 func TestNormalToMultBPChecked(t *testing.T) {
@@ -186,11 +187,17 @@ func TestNormalToMultBPChecked(t *testing.T) {
 		require.ErrorIs(t, err, ErrMultiplierUnrepresentable, "v=%v", v)
 	}
 
-	// 与旧实现的关系：合法域内两者逐值相等（迁移期不会改变任何既有倍率的存储值）。
-	for _, v := range []float64{0, 0.0001, 0.04, 1, 1.5, 2.5, 10} {
-		want := NormalToMultBP(v)
-		got, err := NormalToMultBPChecked(v)
+	// 合法域内的取值是**显式期望值**（不再借已删除的 `NormalToMultBP` 当 oracle）：
+	// 判据只有一份，四舍五入到最近 bp 是既有存储口径，不因本次改动收紧。
+	for _, c := range []struct {
+		normal float64
+		bp     int
+	}{
+		{0, 0}, {0.0001, 1}, {0.04, 400}, {1, 10000}, {1.5, 15000},
+		{2.5, 25000}, {10, 100000}, {0.12345, 1235},
+	} {
+		got, err := NormalToMultBPChecked(c.normal)
 		require.NoError(t, err)
-		require.Equal(t, want, got, "合法域内 Checked 必须与 NormalToMultBP 同值（v=%v）", v)
+		require.Equal(t, c.bp, got, "v=%v 必须四舍五入到最近 bp", c.normal)
 	}
 }

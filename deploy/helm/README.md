@@ -163,6 +163,33 @@ Rolling **back** (`-migrate down -allow-destructive`) divides by 10000 again
 and truncates the sub-`1e-5` USD remainders that the new unit could express;
 only do it to go back to an old image, also with the cluster stopped.
 
+> **Never roll the image back before `-migrate down`.** That includes
+> `kubectl rollout undo`, `helm rollback` (with or without `--no-hooks`), and
+> "just pin the old tag for a minute". A pre-`0016` binary (its head is 15, it
+> has no `needsZeroInstances` list at all) facing a head-16 database is waved
+> through by the schema gate: `internal/db/migrate/migrate.go` only makes it
+> `readonly` when the database is *behind* the binary, and `db_head > binary_head`
+> is the "k8s rolled the Deployment back" case it deliberately serves (WARN,
+> `/readyz` stays green — `cmd/server/schema_gate.go`). Because `0016` touches
+> no DDL at all, **no 42703 / missing column / checksum error can fire**: the
+> old binary reads every amount column perfectly happily, in the *old* unit.
+> That is every balance, order and cost off by 10000×, silently.
+>
+> - **Only signal that it happened**: the startup WARN
+>   `schema gate: ...` with the watermark fields
+>   `db_head=16`, `binary_head=15`, `binary_required=15` (`cmd/server/wiring_infra.go`;
+>   binaries built from this branch additionally say *"this is NOT the
+>   expand-only case"* in the `detail` field instead of *"serving on the
+>   expand-only guarantee"*). `/readyz` will **not** tell you.
+> - **Fix, in this order**: scale to 0 → `-migrate down -allow-destructive`
+>   (divide by 10000) → bring the old image back. Or skip the rollback entirely
+>   and redeploy the newer image (fastest, and it is the only option if the
+>   truncated remainders are not acceptable).
+> - The newer-binary WARN text is only a *future* signal: the binary that is
+>   already mis-reading the data predates this branch and cannot know about
+>   `0016`. There is no code-level fix for the old side — the ordering above is
+>   the fix.
+
 **What the preflight actually proves, and what it does not.** Its only source
 of truth is the Redis discovery heartbeat (`discovery.go`: `keyTTL` = 20 s,
 `memberTTL` = 15 s). So **"Redis is empty" does not mean "nobody is writing to
@@ -177,6 +204,18 @@ flow is `kubectl scale --replicas=0` rather than "restart and hope": a scaled
 Deployment has no pod left to lose its heartbeat. If you suspect a zombie (a
 pod that lost Redis but still serves), make sure it is **gone** — not just
 quiet — before running step 3.
+
+There is a **second, quieter** shape of the same hazard, and it does *not* need
+row locks: a zombie that only **inserts** `usage_logs` rows (or writes an order /
+balance row in a table `0016` does not `UPDATE`) never blocks the scaling
+transaction, so `0016` commits normally and *succeeds* — and the rows that
+landed after 0016 committed are written in the **old** unit, into a table the
+new binary reads in the new unit. Nothing errors, nothing logs, and the Job
+looks green. Mixed-unit rows in one table are worse than a stuck Job: a stuck
+Job is visible and rolls back, while these rows are silently 10000× too small
+and only surface as an unexplainable revenue/usage gap. Same conclusion, and it
+is not about lock contention at all: **no instance may be alive while `0016`
+runs**.
 
 Two things the preflight cannot fix for you: `settings.default_user_balance` /
 `default_user_temp_balance` are scaled only when their value is an integer

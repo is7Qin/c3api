@@ -314,9 +314,12 @@ type Verdict struct {
 	// DBHead / DBContract 是库里已应用的最高版本 / 最高收缩版本。
 	DBHead     int64
 	DBContract int64
-	// Ahead 是「已应用、但本二进制没有」的版本（> BinaryHead）。这是 k8s 回退
-	// 场景下的正常状态：expand-only 保证旧二进制能跑新库，所以它是 WARN 而不是
-	// 问题。低于 BinaryHead 的未知版本仍是问题（有人删了迁移）。
+	// Ahead 是「已应用、但本二进制没有」的版本（> BinaryHead）。**纯 expand 的**
+	// 情况下这是 k8s 回退场景的正常状态（expand-only 保证旧二进制能跑新库），所以它
+	// 是 WARN 而不是问题；但若这批里含停机型数据迁移（needsZeroInstances，如 0016 的
+	// 单位缩放），旧二进制在新库上是「读得出、算错账」——Decide 的 WARN 会明确否认
+	// expand-only（判据见 aheadZeroInstanceVersions）。低于 BinaryHead 的未知版本仍是
+	// 问题（有人删了迁移）。
 	Ahead []int64
 	// Problems 非空表示不可服务（缺版本、收缩超前、checksum 不一致、未知版本）。
 	Problems []string
@@ -350,6 +353,9 @@ func (d Decision) Ready() bool { return d.Mode == ModeServe }
 //	db_head < RequiredVersion            ⇒ readonly（缺本二进制必需的列/表）
 //	contract 水位超前 / checksum 漂移     ⇒ readonly（收缩已发生，本二进制真不兼容）
 //	db_head > binary_head，contract 相同 ⇒ serve + WARN（k8s 回退靠这条）
+//	  例外：那批「已应用但本二进制不认识」的版本里有停机型数据迁移（needsZeroInstances）
+//	  ⇒ 仍 serve（schema 未变，没有可拒的依据），但 WARN **必须否认** expand-only：
+//	  旧二进制在这些数据上是读得出、算错账（见 aheadZeroInstanceVersions）
 //	相等                                 ⇒ serve
 //
 // 迁移永不在这里执行：本函数只判「能不能服务」。
@@ -368,11 +374,37 @@ func Decide(v Verdict) Decision {
 		return d
 	}
 	if v.DBHead > v.BinaryHead {
-		d.Warnings = append(d.Warnings, fmt.Sprintf(
-			"database schema head %d is ahead of this binary's head %d (contract watermarks equal: %d); serving on the expand-only guarantee",
-			v.DBHead, v.BinaryHead, v.DBContract))
+		if risky := aheadZeroInstanceVersions(v); len(risky) > 0 {
+			// **不是** expand-only：这些版本是「必须停机才能应用」的数据迁移（单位缩放
+			// 这类），旧二进制在新库上是**读得出、算错账**（每个金额列差 N 倍），而且因为
+			// schema 一字未动，没有任何 42703/checksum 报错能兜住 —— 只能靠人别回镜像。
+			d.Warnings = append(d.Warnings, fmt.Sprintf(
+				"database schema head %d is ahead of this binary's head %d (contract watermarks equal: %d), "+
+					"and it contains version(s) %v that require zero instances: this is NOT the expand-only case — "+
+					"this binary reads every amount column in the OLD unit (off by the scaling factor, silently). "+
+					"Do not roll this binary back onto that database, and do not run it there: scale to 0, run "+
+					"`c3api -migrate down` first, or deploy the newer binary instead",
+				v.DBHead, v.BinaryHead, v.DBContract, risky))
+		} else {
+			d.Warnings = append(d.Warnings, fmt.Sprintf(
+				"database schema head %d is ahead of this binary's head %d (contract watermarks equal: %d); serving on the expand-only guarantee",
+				v.DBHead, v.BinaryHead, v.DBContract))
+		}
 	}
 	return d
+}
+
+// aheadZeroInstanceVersions 返回「库已应用、本二进制不认识、且属于停机型数据迁移」的
+// 版本（升序）。判据取 (BinaryHead, DBHead] 区间与 needsZeroInstances() 的交集：Verdict.Ahead
+// 只列已应用版本，但区间判据在 Ahead 未被填充时也不会漏（Decide 是纯函数，不查库）。
+func aheadZeroInstanceVersions(v Verdict) []int64 {
+	var out []int64
+	for _, z := range needsZeroInstances() {
+		if z > v.BinaryHead && z <= v.DBHead {
+			out = append(out, z)
+		}
+	}
+	return out
 }
 
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。

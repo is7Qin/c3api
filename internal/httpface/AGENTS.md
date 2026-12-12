@@ -24,8 +24,10 @@
     标识符与列名沿用历史命名，语义按新单位解读；**任何包都不许再写 `1e5`/`100_000`
     做金额换算**。
   - 倍率：`MultBPToNormal` / `MultBPToNormalValue`（bp → 正常值）、
-    `NormalToMultBPChecked`（正常值 → bp，**唯一写面入口**）、
-    `NormalToMultBP`（Deprecated：无 error 通道）。
+    `NormalToMultBPChecked`（正常值 → bp，**唯一写面入口**）。
+    ⚠ 无 error 通道的旧 `NormalToMultBP` **已删除**（零生产调用点，只剩它自己当测试
+    oracle——那正好会让「合法域内两者相等」自证成立）：判据只能有一份，别再把它加回来，
+    也别在别处复制 `int(math.Round(v*10000))`。
     `NormalToMultBPChecked` 的判据只有一条：`v == 0` 或 `v >= MinMultiplierStep`
     （0.0001 = 1bp）合法，`0 < v < 0.0001` 返回 `ErrMultiplierUnrepresentable` ——
     它**按值判、不按 bp 判**（`0.00009` 四舍五入是 1bp，但比最小步长小 ⇒ 拒），

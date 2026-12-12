@@ -21,6 +21,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Pencil, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { ApiUnauthorized } from '@/lib/api/client'
+import { formatPricePerMillion } from '@/components/fmt'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -409,6 +410,9 @@ export function PriceVariantEditorDialog({
   // 实时预览最终价（倍率态，pricing 页口径）
   const previewMultVal = Number(multiplierStr)
   const previewMultValid = multiplierStr !== '' && Number.isFinite(previewMultVal) && previewMultVal >= 0 && previewMultVal <= 10
+  // 预览值是 **USD/1M tokens**（API 边界已由 `millisToUSDPtr` 换算），因此按该口径格式化：
+  // 手写 `toFixed(4)` 既没有 $ 也没有 /M，且小于 $0.0001/M 时一律显示 0.0000
+  // （新单位下小额是常态，spec money-unit-scale §8 的同一类显示 bug）。
   const previewInput = previewMultValid && baseEntry?.InputPerM != null ? (baseEntry.InputPerM * previewMultVal) : null
   const previewOutput = previewMultValid && baseEntry?.OutputPerM != null ? (baseEntry.OutputPerM * previewMultVal) : null
 
@@ -511,9 +515,9 @@ export function PriceVariantEditorDialog({
                   <Input id="var-multiplier" type="number" min={0} max={10} step="any" value={multiplierStr} onChange={e => { setMultiplierStr(e.target.value); setRowErr(null) }} placeholder="1.5" />
                   {(previewInput != null || previewOutput != null) && previewMultValid && (
                     <p className="text-xs text-muted-foreground">
-                      {previewInput != null && t('pricing.variants.finalInput', { value: previewInput.toFixed(4) })}
+                      {previewInput != null && t('pricing.variants.finalInput', { value: formatPricePerMillion(previewInput) })}
                       {previewInput != null && previewOutput != null && ' · '}
-                      {previewOutput != null && t('pricing.variants.finalOutput', { value: previewOutput.toFixed(4) })}
+                      {previewOutput != null && t('pricing.variants.finalOutput', { value: formatPricePerMillion(previewOutput) })}
                     </p>
                   )}
                 </div>
