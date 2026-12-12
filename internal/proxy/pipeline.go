@@ -6,6 +6,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -167,10 +168,27 @@ type upstreamAttempt interface {
 }
 
 // pipelineSink 循环收尾写出（HTTP 信封 vs WS 错误事件帧）。
+//
+// **形状差异只由 sink 回答，骨架不再做类型断言**（spec backlog-cleanup-2 §4 S1.4）：
+// 旧骨架用 `sink.(*wsSink)` 在四个耗尽分支 + 一个 4xx 分支里分派，任何新 sink
+// （`geminiCountTokensSink`）都会静默落进 HTTP 分支、把自己的协议面写坏。现在每种
+// 「上游事实」在接口上各有一个方法，HTTP/WS 各自实现；新增 sink 只需内嵌
+// `httpSink`（拿 HTTP 语义的默认实现）并覆盖真正不同的那一两个方法。
+//
+// 方法面刻意**按事实**而不是按骨架里的分支切：`writeUpstreamMessage` 同时承担
+// 「4xx 命中规则自定义文案」与「耗尽时最后一跳的错误文本」——这两处今天的写出
+// 逐字节相同，分成两个方法只会给每个 sink 增加一份无差别的实现。
 type pipelineSink interface {
 	writeUpstreamRejection(w http.ResponseWriter, st attemptState, code int, body []byte) // 4xx 确定性拒绝透传（http 原文；ws 错误帧 emOr 语义）
 	writePrecheckRejected(w http.ResponseWriter, st attemptState)                         // 缺价 402 本地拒绝（骨架 precheck 失败收尾；http writeErr / ws 错误帧）
-	writeExhausted(w http.ResponseWriter, st attemptState, status int, msg string)        // 耗尽收尾（honor status/msg，msg=="" 回退 "all upstream attempts failed"；http Retry-After 已由外层 applyPassthroughHeader 负责）
+	// writeUpstreamMessage 上游/规则文案（status 保留上游码：http upstream_error
+	// 形状 / ws 错误帧；gemini 走 google 信封）。
+	writeUpstreamMessage(w http.ResponseWriter, st attemptState, status int, msg string)
+	// writeExhaustedBody 耗尽收尾：最后一跳的上游错误体（http 原样透传、
+	// gemini 归一封套；ws 错误帧取体文本）。
+	writeExhaustedBody(w http.ResponseWriter, st attemptState, status int, body []byte)
+	// writeExhaustedGeneric 耗尽收尾兜底：既无上游体、也无任何错误文本。
+	writeExhaustedGeneric(w http.ResponseWriter, st attemptState, status int)
 }
 
 // passthroughStatus 统一公式 status=ResponseCode!=nil?*ResponseCode:upstream
@@ -305,8 +323,18 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			return // attempt 已处理完毕（成功/客户端断开/流中止已记录；本地拒绝已写出无记录）
 		}
 		latency := time.Since(callStart)
-		p.observeDispatchFailure(callCtx, dispatch, code)
-		openDispatch = nil
+		// 能力边界跳（`errCountTokensUnsupported`，spec backlog-cleanup-2 §4 S1.5）：
+		// 「这个模板承载不了这个动作」不是一次失败分发 —— 它零上游调用、零上游
+		// 字节，把 quality/flow 看板上的正常能力探测显示成「上游失败」是造事实。
+		// 因此 `observeDispatchFailure` 与 `openDispatch = nil` **整对跳过**：只跳
+		// 前者会让下方 defer 的 `openDispatch.abandon()`（:266）落空、fold settle
+		// 留悬挂 dispatch。计数只在 `cap_count_tokens_unsupported` 与 debug 日志
+		// 可见（每次客户端请求最多 +1，见 classify 的早退与耗尽分支）。
+		capabilityBoundary := errors.Is(callErr, errCountTokensUnsupported)
+		if !capabilityBoundary {
+			p.observeDispatchFailure(callCtx, dispatch, code)
+			openDispatch = nil
+		}
 		lastCode = code
 		lastErr = callErr
 		lastHdr = hdr
@@ -317,7 +345,12 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// attempt_logs 写点（唯一）：classify 之后、terminate 之前——这样落库的
 		// error_message 就是 classify 写进 err_logs/耗尽行的同一条文本（单一来源），
 		// 而终止分支（取消/fatal/4xx）也照样留下尝试明细。
-		p.recordFailedDispatch(attempt, reqID, format, code, dispatchClientCancel(callCtx, code), callErr, lastErrMsg, latency, upstreamKeyOf(sel))
+		//
+		// 能力边界跳**不落明细**：没有上游参与，attempt_logs 里的一行只会把
+		// 「客户端选错了模板」记成一次上游尝试（spec §1 目标 2 的零新增面）。
+		if !capabilityBoundary {
+			p.recordFailedDispatch(attempt, reqID, format, code, dispatchClientCancel(callCtx, code), callErr, lastErrMsg, latency, upstreamKeyOf(sel))
+		}
 		if terminate {
 			return
 		}
@@ -343,6 +376,14 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 	}
 	if !attempted {
 		lastSel.HandleOrDetached().Release()
+	}
+	// 能力边界耗尽（spec §4 S1.5 ②）：所有跳都是「模板承载不了这个动作」⇒ 一次
+	// fail-closed，**不走** writeFailoverExhausted —— 后者会 recordLog 出一条
+	// err_logs（把「端点不支持」记成上游故障）并按规则引擎重写文案。计数与日志
+	// 唯一出口 `geminiCountTokensFailClosed`（每次客户端请求恰 +1，A5②）。
+	if errors.Is(lastErr, errCountTokensUnsupported) {
+		p.geminiCountTokensFailClosed(w)
+		return
 	}
 	p.writeFailoverExhausted(w, r, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, lastCode, lastErr, lastErrMsg, lastHdr, lastBody, st, sink)
 }
@@ -460,6 +501,17 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 		} else if len(respBody) > 0 {
 			lastErrMsg = domain.TruncateErrMsg(string(respBody))
 		}
+		// 能力边界跳的早退（spec §4 S1.5）：`errCountTokensUnsupported` 是
+		// 「这个模板承载不了这个动作」的**可重试、零记录**信号，不是网络失败。
+		// 落到下面就是双重错误：`zeroStatusFailureClass(callErr)` 把它当
+		// 传输层断开 ⇒ Classify + MarkResult 给**健康账号**打 5s 冷却
+		// （seed-network），看板上一次正常的能力探测变成一次上游故障。
+		// 出口注解（withEgressNote）同样不适用：零上游调用，没有出口可标注。
+		// 返回 `lastErrMsg`（此分支上方的赋值块已跑过，它就是这跳的错误文本，
+		// 供 attempt_logs/耗尽路径复用——两者对哨兵都已短路，文本不再外流）。
+		if errors.Is(callErr, errCountTokensUnsupported) {
+			return lastErrMsg, false
+		}
 		if code == 0 {
 			// 出口注解（spec §5.1）：网络级失败已经在上面按既有写法归一，这里只
 			// 追加脱敏的出口标识（`proxy_id=7 socks5://h:p`）——代理链路失败
@@ -508,13 +560,12 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 		})
 		status := passthroughStatus(then, code)
 		applyPassthroughHeader(w, then, hdr, status)
-		// 代理日志保留原文 em，响应与 sanitize 同源 via rule.UnifiedMessage
+		// 代理日志保留原文 em，响应与 sanitize 同源 via rule.UnifiedMessage。
+		// 分派靠 sink 方法（不是 `sink.(*wsSink)` 断言，spec §4 S1.4）：命中自定义
+		// 文案走 `writeUpstreamMessage`（HTTP upstream_error / WS 错误帧），未命中
+		// 走 `writeUpstreamRejection`（HTTP 原文透传 / WS 错误帧）——两条都在 sink 里。
 		if msg, isCustom := rule.UnifiedMessage(then, string(respBody)); isCustom {
-			if _, isWS := sink.(*wsSink); isWS {
-				sink.writeUpstreamRejection(w, st, status, []byte(msg))
-			} else {
-				writeUpstreamTypeError(w, st.format, status, msg)
-			}
+			sink.writeUpstreamMessage(w, st, status, msg)
 		} else {
 			sink.writeUpstreamRejection(w, st, status, respBody)
 		}
@@ -592,36 +643,26 @@ func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, f
 	// 唯一构造点做；attempt_logs 行另在 recordFailedDispatch 内脱敏）。
 	l.ErrorMessage = redactLogKey(l.ErrorMessage, lastSel.UpstreamKey)
 	p.recordLog(l)
-	// 统一写出：via rule.UnifiedMessage，同 sanitize 同源；WS/HTTP 分流
-	// 代理日志保留原文 lastErrMsg（边界）
+	// 统一写出：via rule.UnifiedMessage，同 sanitize 同源；HTTP 信封 / WS 错误帧
+	// 的分派在 sink 里（spec §4 S1.4：接口方法取代 4 处 `sink.(*wsSink)` 断言）。
+	// 代理日志保留原文 lastErrMsg（边界）。三分支的语义：规则自定义文案 > 最后一跳
+	// 的上游错误体 > 该跳的错误文本 > 无（兜底）。前两支在 HTTP 侧形状不同
+	// （upstream_error vs 原文透传），第三支与第一支同形（`writeUpstreamMessage`），
+	// 第四支走 gateway_error 兜底——因此接口上正好三个方法。
 	if msg, isCustom := rule.UnifiedMessage(then, string(lastBody)); isCustom {
-		if _, isWS := sink.(*wsSink); isWS {
-			sink.writeExhausted(w, st, status, msg)
-		} else {
-			writeUpstreamTypeError(w, st.format, status, msg)
-		}
+		sink.writeUpstreamMessage(w, st, status, msg)
 	} else if len(lastBody) > 0 {
-		if _, isWS := sink.(*wsSink); isWS {
-			sink.writeExhausted(w, st, status, string(lastBody))
-		} else {
-			writePassthrough(w, st.format, status, lastBody, "")
-		}
+		sink.writeExhaustedBody(w, st, status, lastBody)
 	} else if lastErrMsg != "" {
-		if _, isWS := sink.(*wsSink); isWS {
-			sink.writeExhausted(w, st, status, lastErrMsg)
-		} else {
-			writeUpstreamTypeError(w, st.format, status, lastErrMsg)
-		}
+		sink.writeUpstreamMessage(w, st, status, lastErrMsg)
 	} else {
-		if _, isWS := sink.(*wsSink); isWS {
-			sink.writeExhausted(w, st, status, "all upstream attempts failed")
-		} else {
-			writeGatewayTypeError(w, st.format, &formatError{status: status, msg: "all upstream attempts failed"})
-		}
+		sink.writeExhaustedGeneric(w, st, status)
 	}
 }
 
-// httpSink HTTP 信封收尾（chat/search 共用；无状态——w 经方法参数流入）。
+// httpSink HTTP 信封收尾（chat/search/gemini countTokens 共用；无状态——w 经方法
+// 参数流入）。**三个实现都按 `st.format` 分派**（gemini → google 信封 + 上游状态码），
+// 所以内嵌它的 `geminiCountTokensSink` 只会覆盖真正不同的那个方法。
 type httpSink struct{}
 
 func (s *httpSink) writeUpstreamRejection(w http.ResponseWriter, st attemptState, code int, body []byte) {
@@ -633,19 +674,22 @@ func (s *httpSink) writePrecheckRejected(w http.ResponseWriter, st attemptState)
 	writePrecheckError(w, st.format)
 }
 
-// writeExhausted **当前没有生产调用点**：failover 的收尾分支在调用点按 sink 分派
-// （HTTP 面直接走 writePassthrough / writeUpstreamTypeError /
-// writeGatewayTypeError，WS 面走 wsSink），本方法只剩接口实现身份 + 将来复用的
-// 兜底。实现按 `st.format` 分派（而不是硬编码 OpenAI 信封），避免它一旦被接回就
-// 漏掉 gemini 的 google 信封（P6 评审 #8d）。
-func (s *httpSink) writeExhausted(w http.ResponseWriter, st attemptState, status int, msg string) {
-	if msg == "" {
-		msg = "all upstream attempts failed"
-	}
-	if status == 0 {
-		status = http.StatusBadGateway
-	}
-	writeGatewayTypeError(w, st.format, &formatError{status: status, msg: msg})
+// writeUpstreamMessage 上游/规则文案：非 gemini ⇒ `upstream_error` 形状，gemini ⇒
+// google 信封（status 保留上游码，`writeGeminiEnvelope` 自己映射状态词）。
+func (s *httpSink) writeUpstreamMessage(w http.ResponseWriter, st attemptState, status int, msg string) {
+	writeUpstreamTypeError(w, st.format, status, msg)
+}
+
+// writeExhaustedBody 耗尽面的上游错误体：非 gemini 原样透传（空体兜底
+// upstream_error），gemini 归一封套——与 4xx 分支同一份 `writePassthrough`。
+func (s *httpSink) writeExhaustedBody(w http.ResponseWriter, st attemptState, status int, body []byte) {
+	writePassthrough(w, st.format, status, body, "")
+}
+
+// writeExhaustedGeneric 耗尽兜底（既无体也无文本）：`gateway_error` 形状（与上游
+// 事实无关的网关结论，区别于 `writeUpstreamMessage` 的 upstream_error）。
+func (s *httpSink) writeExhaustedGeneric(w http.ResponseWriter, st attemptState, status int) {
+	writeGatewayTypeError(w, st.format, &formatError{status: status, msg: "all upstream attempts failed"})
 }
 
 // wsSink WS 错误事件帧收尾（WS 无 HTTP 状态码，拒绝语义经事件帧承载；无状态
@@ -660,9 +704,18 @@ func (s *wsSink) writePrecheckRejected(_ http.ResponseWriter, st attemptState) {
 	wsWriteError(st.client, errNoPrice.msg)
 }
 
-func (s *wsSink) writeExhausted(_ http.ResponseWriter, st attemptState, _ int, msg string) {
-	if msg == "" {
-		msg = "all upstream attempts failed"
-	}
-	wsWriteError(st.client, msg)
+// writeUpstreamMessage WS 没有 HTTP 状态码：文案本身就是响应（`emOr` 语义与
+// `writeUpstreamRejection` 同款——空文案回退固定上游拒绝文案）。
+func (s *wsSink) writeUpstreamMessage(_ http.ResponseWriter, st attemptState, _ int, msg string) {
+	wsWriteError(st.client, emOr(msg, "upstream rejected request"))
+}
+
+// writeExhaustedBody 耗尽面的上游错误体：WS 帧只有文本，取体文本（空体回退
+// 耗尽兜底文案——调用点保证 len(body)>0，这里只是让「WS 错误帧必有文案」成立）。
+func (s *wsSink) writeExhaustedBody(_ http.ResponseWriter, st attemptState, _ int, body []byte) {
+	wsWriteError(st.client, emOr(string(body), "all upstream attempts failed"))
+}
+
+func (s *wsSink) writeExhaustedGeneric(_ http.ResponseWriter, st attemptState, _ int) {
+	wsWriteError(st.client, "all upstream attempts failed")
 }

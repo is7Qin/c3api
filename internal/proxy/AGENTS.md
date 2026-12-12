@@ -122,27 +122,52 @@
   spec §14-E11 裁决）。**禁止**新增 `geminiCaller`/`geminiSink`/第二份
   字段映射或用例计算（历史禁令保留：唯一实现只在上面这几处；`geminiNativeCaller`
   是**传输车道**，不是第二份映射层）。
-- **Gemini `:countTokens`**（spec `gemini-native-passthrough` §5.3 S2，
-  `caller_gemini.go` 的 `handleGeminiCountTokens`）：**不走** `handleFormatWith`（那个编排
-  注 `model`、做转换兜底与 failover 分类，本端点三者都不要）。固定顺序：
+- **Gemini `:countTokens`**（spec `gemini-native-passthrough` §5.3 S2 +
+  `backlog-cleanup-2` §4 S1，`caller_gemini.go` 的 `handleGeminiCountTokens`）：
+  **不走** `handleFormatWith`（那个编排要注 `model`、还要做转换兜底，countTokens 两者都
+  不要），但**走 `failoverLoopWithPlan` 共享骨架**——与其它格式同级的换号重试（早前
+  「不走 handleFormatWith ⇒ 也不 failover」的裁决已被 `backlog-cleanup-2` §9 裁决 1
+  反转：429/5xx 不重试会让一次上游抖动直接变成客户端失败）。固定顺序：
   `normalizeGeminiAuth` → `guardPipeline`（**准入面与转发请求完全一致**：鉴权/配额/余额/
   两级并发/限流——它打真上游，不许成为免费滥用面）→ 读体 → **只做** JSON 合法性与重复
   顶层键硬门（`readGeminiCountTokensBody`，**不注入 model**：`CountTokensRequest` 无该字段）
-  → `selectWithPlan(FormatGemini)` 直连选号 → `ExpandUpstreamPathAction(...,
-  UpstreamActionCountTokens)` + `x-goog-api-key` + `p.rawJSON` → 响应字节原样写出
-  （`application/json`）。**零 usage、零计费、零 `usage_logs`**（响应无 usageMetadata，任何
+  → `selectWithPlan(FormatGemini)` → `failoverLoopWithPlan(..., attemptState{format:
+  domain.FormatGemini}, &geminiCountTokensAttempt{p}, &geminiCountTokensSink{}, false)`。
+  **`attemptState.format` 必须带**（gemini 信封完全靠它分派，零值 = chat 形状；search 的
+  `attemptState{}` 先例不可照搬）；**`precheck=false`**（零用量 ⇒ 不做缺价预检，同
+  `forward_search.go` 先例）。跳内（`geminiCountTokensAttempt.call`）：
+  `domain.UpstreamPathExpandsAction` 判定**逐跳**能力 → `credentialFor` + `p.rawJSON(...,
+  "x-goog-api-key", ...)`（凭据与 `{api_key}` 装饰**每跳重算**）→ 200 直接写出
+  （`application/json`，字节原样）。
+  **三个与其它格式不同的例外**（都只在这两处）：① 上游 4xx **原样透传**——由
+  `geminiCountTokensSink` 覆盖 `writeUpstreamRejection`（`WriteHeader(code)+Write(body)`，
+  不套信封），因为 `httpSink` 默认走 `writePassthrough` 会把 gemini 体换成固定文案、直接
+  违反 §5.3.4；② **零 usage**（见下）；③ 传输层中断与 `credentialFor` 失败保持**终态**
+  （`geminiTransportStatus` 的 504/502 与专用 502 文案逐字节不变；交给骨架会被归成
+  network ⇒ 客户端丢 504、健康账号被误冷却）。**429/5xx 可重试**，耗尽面走
+  `writeUpstreamMessage` / `writeExhaustedBody` / `writeExhaustedGeneric` ⇒ google 信封 +
+  规则表裁定后的状态码（seed-5xx 归一 502、seed-429 透 429，与 chat 同一套规则）。
+  **新写点**：每跳失败落一行 `attempt_logs`（`format=gemini`）、终止跳与耗尽各落
+  `err_logs`——今日 countTokens 失败是零记录，这是本切片的观测增量。
+  **零 usage、零计费、零 `usage_logs`**（响应无 usageMetadata，任何
   一行都只能是造数）；准入拒绝仍按既有 `recordRejected` 落 `err_logs`（§5.5 的唯一例外，
-  非本端点新行为）。上游非 200 ⇒ 状态与体**原样**透传（不重写信封，§5.3.4）。
+  非本端点新行为）。
   **fail-closed 有两条入口、一条出口**（固定 404 gemini 信封
   `countTokens is not supported for this protocol conversion` + 计数键
   `geminiCountTokensUnsupported`（键名常量 `geminiCountTokensUnsupportedKey` =
   `count_tokens_unsupported`，固定字面、客户端字节不入键、**恰计一次**）+ **零上游调用**，
-  且**不落 err_logs**——没有上游参与，端点能力边界不是上游故障）：
+  且**不落 err_logs / attempt_logs**——没有上游参与，端点能力边界不是上游故障）：
   ① 组里配了 `gemini_to_*` 方向但完全选不出 gemini 模板（`api.ErrFormatUnavailable`）；
   ② **选中账号的 gemini 模板展开不出 `{action}`**（spec §14-E10）——custom 模板把动作
   写死（`v1beta/models/{model}:generateContent`）或是静态值
   （`models/fixed:generateContent`）时，第三个动作**无处可展开**，不拦就会把 countTokens
-  展开成写死的 `:generateContent` 打到上游（客户端以为在计数、上游在做生成）。
+  展开成写死的 `:generateContent` 打到上游（客户端以为在计数、上游在做生成）。入口②
+  **逐跳判定**（`geminiCountTokensAttempt.call` 返回 `errCountTokensUnsupported`）：
+  组里混装模板时下一跳可能支持 ⇒ 哨兵是**可重试**信号而非终态（终态会在下一跳本可成功
+  时给错误 404）；骨架对哨兵**跳过 `observeDispatchFailure` + `openDispatch=nil` 整对**、
+  跳过 `recordFailedDispatch`，并在全部跳都是哨兵时改走 `geminiCountTokensFailClosed`
+  （**不**走 `writeFailoverExhausted`/`recordLog`）——计数因此是「每次客户端请求恰 +1」
+  而不是「每跳 +1」。
   判据是 `domain.UpstreamPathExpandsAction`（模板决议与唯一展开器**同源**，写面只校验
   字符集/长度、不校验占位符）；两条入口共用同一个键与同一条出口，因为客户端面是同一
   个事实。转换车道无法忠实计数 ⇒ 禁止本地估算。方向存在但当下无可用账号/计划未就绪
@@ -155,7 +180,8 @@
   不同（那条车道把模型与动作都放进 URL）；剥离要靠解析+重写，与「字节直通」相悖，且没有
   「google 会因此 400」的证据。`TestGeminiCountTokensKeepsClientModelAndStreamKeys` 钉住。
   **传输层归一唯一表**：`geminiTransportStatus(timeout bool)`（`gemini.go`）= 超时 504 /
-  其余 502，与流内错误 `geminiErrorStatus` 共用（两个调用点一份表）。
+  其余 502，与流内错误 `geminiErrorStatus` 共用（两个调用点一份表；countTokens 的非流出栈
+  是上述「例外③」的终态写出点）。
   **观测与读面（B-I4）**：计数键的导出读口 `GeminiCountTokensUnsupported()`（进程级、
   无标签、不回零）；fail-closed 的 debug 日志用既有 gemini 字段 + 固定 drop 键
   `gemini_drop=count_tokens_unsupported`——计数、**一行**日志与 404 信封同处**唯一出口**

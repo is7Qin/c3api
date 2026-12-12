@@ -289,14 +289,110 @@ func (p *Proxy) geminiCountTokensFailClosed(w http.ResponseWriter) {
 	writeGeminiEnvelope(w, http.StatusNotFound, geminiCountTokensUnsupportedMsg)
 }
 
+// errCountTokensUnsupported 「这个模板承载不了这个动作」的**可重试、零记录**信号
+// （spec backlog-cleanup-2 §4 S1.5）：attempt 返回它时 `code` 恒 0 且不带任何上游
+// 字节，骨架据此换下一跳；耗尽时改走 `geminiCountTokensFailClosed`（一次 404 +
+// 计数恰 +1），**不**落 attempt_logs / err_logs。
+//
+// 为什么不是 `handled=true` 的终态（spec §9 裁决 7）：组里可以混装模板——首个账号
+// 的 custom 模板把动作写死、第二个账号的模板带 `{action}`，真正的答案是**换一跳再
+// 试**。终态会在下一跳本可成功时给出错误 404，等于把配置问题变成用户可见失败。
+// 反过来也不能让它落进 5xx/0 分类：那会把「模板没有占位符」记成传输层断开，给
+// **健康账号**打冷却（`zeroStatusFailureClass` → seed-network）。
+var errCountTokensUnsupported = errors.New("count tokens unsupported by upstream template")
+
+// geminiCountTokensAttempt `:countTokens` 的单跳尝试（实现 `upstreamAttempt` 的
+// `call` 单方法；无状态单例）。把「逐跳重算 cred + 出网 + 结果交骨架」搬进 attempt：
+//   - `p.credentialFor(sel)` 与 `p.rawJSON(...)` 都在 attempt 内 ⇒ `{api_key}` 的
+//     headerDecorator 与凭据**每跳重算**（failover 换号换值，与其它格式同纪律）；
+//   - 上游非 200 **不写出**，交给骨架分类：4xx 终止（sink 原文透传）、429/5xx
+//     可重试（这一条就是 A1/A3/A4 的放大面：默认 3、上限 8 次上游调用）；
+//   - 模板展开不出 `{action}` ⇒ 哨兵（上面那条）；
+//   - 凭据面缺陷与传输层中断仍然是**终态**（见下方两处注释的理由）。
+type geminiCountTokensAttempt struct{ p *Proxy }
+
+func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWriter, _ *http.Request, _ string, _ int64, _ time.Time, sel *api.Selection, _ string, body []byte, _ attemptState) (int, []byte, http.Header, bool, error) {
+	// 模板级能力判定**逐跳**（spec §14-E10 + backlog-cleanup-2 §4 S1.5）：只能看
+	// 当前这一跳选中的账号模板。custom 模板可以把动作写死
+	// （`v1beta/models/{model}:generateContent`、或静态 `models/fixed:generateContent`），
+	// 写面只校验字符集/长度、不校验占位符 ⇒ 不拦的话 countTokens 会被展开成**写死
+	// 的动作**打到上游：客户端以为在计数、上游收到的是生成请求（比拒绝更坏）。
+	if !domain.UpstreamPathExpandsAction(sel.CredentialType, sel.Upstream) {
+		return 0, nil, nil, false, errCountTokensUnsupported
+	}
+	cred, err := a.p.credentialFor(sel)
+	if err != nil {
+		// 凭据面缺陷（账号配置错）：固定 502 + 固定文案，不回上游/内部原文。
+		//
+		// **不**交给骨架分类：换号换不掉模板配置错，而 `code=0 + callErr` 在
+		// 骨架里一律按 network 归类 ⇒ 给这个（本可能健康的）账号打冷却，客户端
+		// 还会从固定文案变成传输层原文。也不复用 `handleSelectError`（B-M2：
+		// 那个分类器的 default 分支给 429 + 「group not found」，状态与文案双错）。
+		writeGeminiEnvelope(w, http.StatusBadGateway, "upstream credential unavailable")
+		return 0, nil, nil, true, nil
+	}
+	// 出网：唯一展开器的 countTokens 动作 + `x-goog-api-key` + 唯一非流出栈
+	// `p.rawJSON`（保住 UpstreamTimeout 与预算归类，§5.3.2）。bodyPatch 与
+	// headerDecorator 与三条既有 gemini 出站路径同序（模板级声明，无配置时零成本）。
+	data, code, upstreamBody, err := a.p.rawJSON(ctx, sel,
+		domain.ExpandUpstreamPathAction(sel.CredentialType, sel.Upstream, sel.Model, domain.UpstreamActionCountTokens),
+		"x-goog-api-key", cred,
+		a.p.bodyPatch(sel, patchKeyGemini, body), nil,
+		headerDecorator(sel, patchKeyGemini, cred))
+	if err != nil {
+		// 传输层中断（rawJSON 已用 markGatewayBudget 打标记）：归一表与流内错误
+		// **同一份**（`geminiTransportStatus`：预算到期 504、其余 502），code 不会是 0。
+		//
+		// **有意不 failover**（与 429/5xx 不同）：骨架的耗尽面只能给
+		// `passthroughStatus(then, 0)` = 502，把「网关预算到期」的 504 丢掉是客户端
+		// 可见的行为退步，而这两种状态码的区分正是 `geminiTransportStatus` 的唯一
+		// 价值（B-M1 归一口径）。故保持终态写出、逐字节不变。
+		status := geminiTransportStatus(errors.Is(err, errGatewayUpstreamTimeout))
+		writeGeminiEnvelope(w, status, "upstream request failed")
+		return 0, nil, nil, true, nil
+	}
+	if code != 0 {
+		// 上游非 200：**不写出**，交给骨架（4xx 终止 + 原文透传；429/5xx 可重试）。
+		// `rawJSON` 对「2xx 但不是 200」的归一（502 + 空体）也落在这里 ⇒ 变成一次
+		// 可重试的 5xx（spec backlog-cleanup-2 §4 S1 的已知行为增量，见实现报告）。
+		return code, upstreamBody, nil, false, nil
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+	return 0, nil, nil, true, nil
+}
+
+// geminiCountTokensSink `:countTokens` 的 HTTP 收尾：**只**覆盖 4xx 透传
+// （spec gemini-native-passthrough §5.3.4 / A2：客户端拿到的是真实 google 错误体，
+// 不重写形状、不套信封），其余（耗尽、预检）内嵌 `httpSink` 的 `st.format=gemini`
+// 语义 —— 于是耗尽面仍是 google 信封 + **上游状态码**（A3），而不是统一 502 文本。
+//
+// 为什么必须自建 sink（spec §9 裁决 2）：`httpSink.writeUpstreamRejection` 走
+// `writePassthrough`，对 gemini 会写 `writeGeminiEnvelope(status, "upstream
+// rejected request")`——把上游 google 错误体替换成固定文案，直接违反 `:273` 的
+// 「上游错误体原样透传」契约。
+type geminiCountTokensSink struct{ httpSink }
+
+func (s *geminiCountTokensSink) writeUpstreamRejection(w http.ResponseWriter, _ attemptState, code int, body []byte) {
+	// 原样透传的唯一实现：不重新序列化、不改写状态码（`applyPassthroughHeader`
+	// 可能已按规则补 Retry-After——那是骨架的既有语义，与其它格式一致）。
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+}
+
 // handleGeminiCountTokens `POST /v1beta/models/{model}:countTokens`（spec §5.3）。
 //
 // 与 `handleGemini`（generate/stream）的分工：**不走** `handleFormatWith` 编排
-// ——它需要注入 body.model、需要转换兜底与 failover 分类，而 countTokens 三者都
-// 明确不要：
+// ——那个编排要注入 body.model、要做转换兜底，而 countTokens 两者都不要：
 //   - 不注入 model（模型只在 URL，`CountTokensRequest` 无该字段）；
-//   - 不转换（转换车道无法忠实计数 ⇒ fail-closed，禁止本地估算造数，§2.2）；
-//   - 上游非 200 原样透传状态与体（Google 只回 200，无需归一，§5.3.4）。
+//   - 不转换（转换车道无法忠实计数 ⇒ fail-closed，禁止本地估算造数，§2.2）。
+//
+// **failover 走共享骨架**（spec backlog-cleanup-2 §4 S1：与其它格式同级）：
+// `failoverLoopWithPlan` + 自建 attempt/sink。三个与其它格式不同的例外——都写在这
+// 两处的实现注释里：`precheck=false`（零用量 ⇒ 不做缺价预检）、「上游错误体原样
+// 透传」（sink 只覆盖 writeUpstreamRejection）、能力边界跳可重试零记录（哨兵）。
 //
 // 但**准入面与转发请求完全一致**：`guardPipeline` 的鉴权/配额/余额/两级并发/
 // 限流全过（它打真上游，不允许绕开准入成为免费滥用面，spec §5.3.2 `［v2］`）；
@@ -339,7 +435,7 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 
 	// 直连车道判定：能选出 gemini 模板账号 ⇒ 原生直通可用。**不**做 convertedRoute
 	// 兜底——转换车道下方 fail-closed。
-	sel, _, _, err := p.selectWithPlan(groupID, domain.FormatGemini, model,
+	sel, plan, attempt, err := p.selectWithPlan(groupID, domain.FormatGemini, model,
 		api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: true})
 	if err != nil {
 		// 集中失败（spec §5.3.3）：组里配了 gemini_to_* 方向但选不出 gemini 模板
@@ -352,70 +448,26 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 		// 「协议不支持」会让客户端放弃一个本来正确的请求。
 		if _, _, converted := convertedRoute(rm.meta.ProtocolConverts, domain.FormatGemini); converted &&
 			errors.Is(err, api.ErrFormatUnavailable) {
-			p.geminiCountTokensFailClosed(w) // 与入口②**同一个出口**（计数 + 日志 + 信封）
+			p.geminiCountTokensFailClosed(w) // 与哨兵耗尽**同一个出口**（计数 + 日志 + 信封）
 			return
 		}
 		p.handleSelectError(w, err, domain.FormatGemini)
 		return
 	}
-	// 租约释放走既有 leaseGuard（datapath 门禁的句柄/Release 计数因此不变）。
+	// 租约释放走既有 leaseGuard（datapath 门禁的句柄/Release 计数因此不变——骨架
+	// 每跳自己 Release，但**首个** sel 的 lease 已交给 leaseGuard，与其它格式入口
+	// 同形：N>=1 时骨架不会重复释放本轮之外的句柄）。
 	defer leaseGuard(sel)
 
-	// 模板级 fail-closed（spec §14-E10）：选中账号的 gemini 模板必须**能承载第三个
-	// 动作**。custom 模板可以把动作写死（`v1beta/models/{model}:generateContent`、
-	// 或静态的 `models/fixed:generateContent`），写面只校验字符集/长度、不校验占位
-	// 符 ⇒ 不拦的话 countTokens 会被展开成**写死的动作**打到上游：客户端以为在计
-	// 数、上游收到的是生成请求，网关还对外宣称支持 countTokens（比拒绝更坏）。
+	// failover 骨架（spec backlog-cleanup-2 §4 S1.2）：precheck=false ——
+	// countTokens **零用量零计费**，缺价预检在这里只会把「模型没配价」变成一次
+	// 与上游无关的 402（先例 `forward_search.go` 同款）。
 	//
-	// 与上面「选不出 gemini 模板」**同一个出口**（`geminiCountTokensFailClosed`：
-	// 同样的 404 + 同一个计数键 + 同一行日志事实），因为对客户端而言是同一个事实：
-	// 这条组/模板不支持这个动作。判据在 `domain.UpstreamPathExpandsAction`（模板
-	// 决议与展开器同源）。
-	if !domain.UpstreamPathExpandsAction(sel.CredentialType, sel.Upstream) {
-		p.geminiCountTokensFailClosed(w)
-		return
-	}
-
-	cred, err := p.credentialFor(sel)
-	if err != nil {
-		// 凭据面缺陷（账号配置错）：固定 502 + 固定文案，不回上游/内部原文。
-		//
-		// **不**复用 `handleSelectError`（B-M2 复核结论）：那个函数是**选号错误**的
-		// 分类器——它的 default 分支会 `statusFor(err)` 得 429 并把消息写成
-		// 「group not found」；这里既不是选号错误、也不该把状态压在 4xx（账号配置
-		// 缺陷是网关侧 5xx 事实）。硬塞进去会同时错状态码和错文案。
-		writeGeminiEnvelope(w, http.StatusBadGateway, "upstream credential unavailable")
-		return
-	}
-	// 出网：唯一展开器的 countTokens 动作 + `x-goog-api-key` + 唯一非流出栈
-	// `p.rawJSON`（保住 UpstreamTimeout 与预算归类，§5.3.2）。bodyPatch 与
-	// headerDecorator 与三条既有 gemini 出站路径同序（模板级声明，无配置时零成本）。
-	data, code, upstreamBody, err := p.rawJSON(r.Context(), sel,
-		domain.ExpandUpstreamPathAction(sel.CredentialType, sel.Upstream, sel.Model, domain.UpstreamActionCountTokens),
-		"x-goog-api-key", cred,
-		p.bodyPatch(sel, patchKeyGemini, body), r.Header,
-		headerDecorator(sel, patchKeyGemini, cred))
-	if err != nil {
-		// 传输层中断（rawJSON 已用 markGatewayBudget 打标记）：归一表与流内错误
-		// **同一份**（`geminiTransportStatus`：预算到期 504、其余 502），code 不会是 0。
-		status := geminiTransportStatus(errors.Is(err, errGatewayUpstreamTimeout))
-		writeGeminiEnvelope(w, status, "upstream request failed")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	if code != 0 {
-		// 上游非 200：**原样**透传状态与体（不重写形状——客户端拿到的是真实的
-		// google 错误体，§5.3.4）。
-		//
-		// 一个已知的边角（B-M6 复核）：`p.rawJSON` 对「2xx 但不是 200」的响应归一成
-		// `(nil, 502, nil, nil)`——即这里会回 502 + **空体**，不是"字节直通"。这不
-		// 是本端点的缺陷：Google 的 CountTokens 只回 200（其余都是 4xx/5xx），走不到
-		// 那条分支；真要走到，502 空体也比把 2xx 的怪响应当成功透给客户端更诚实。
-		// 该归一在 `p.rawJSON`（唯一非流出栈）里，本切片不改它的既有语义。
-		w.WriteHeader(code)
-		_, _ = w.Write(upstreamBody)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	// `attemptState` **必须**带 format：gemini 信封与 `writeGatewayTypeError`
+	// 完全靠 `st.format` 分派（`errors_envelope.go:88-89`、`pipeline.go` 的 4xx
+	// 分支）。照抄 search 的零值 `attemptState{}` 会让耗尽面退回 chat 形状
+	// （`{"error":{"message","type"}}`）——search 能照抄是因为它的客户端面就是
+	// OpenAI 形状，gemini 不是。
+	p.failoverLoopWithPlan(w, r, domain.FormatGemini, reqID, groupID, start, model, body, sel, plan, attempt,
+		attemptState{format: domain.FormatGemini}, &geminiCountTokensAttempt{p: p}, &geminiCountTokensSink{}, false)
 }
