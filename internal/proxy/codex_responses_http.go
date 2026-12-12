@@ -472,7 +472,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// 恒空（pipeline.go:355-358 从 body 取 message），"网关侧看不到为什么"的
 			// 原始症状会以"看到 429 但不知道原因"的形式残留。
 			// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
-			return statusOf(err), upstreamBody(err), false, markGatewayBudget(ctx, err)
+			return upstreamStatusOf(err), upstreamBody(err), false, markGatewayBudget(ctx, err)
 		}
 		// 已提交 / 写失败：终态归因只在这里算一次（§3 序 0b–0c + 1–5）。
 		f := streamFailureOf(ctx, exit, err)

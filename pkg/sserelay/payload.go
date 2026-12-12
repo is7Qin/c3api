@@ -10,14 +10,25 @@ import (
 )
 
 // PayloadError 是「上游在流内投递了错误载荷」这一类失败的唯一表示
-// （spec-inband-error-truth r10 §3-1）。它只承载两个字段：上游 error 对象的
-// type 与 message——**不含 status**，因为这类帧没有 HTTP 状态可言
-// （statusOf 靠"结构体没有 StatusCode 字段"返 0，落 pipeline 的 code 0 分支）。
+// （spec-inband-error-truth r10 §3-1）。它承载上游 error 对象的三个字段：
+// type / message / code。
+//
+// **不含 status**：这类帧没有 HTTP 状态可言（`statusOf` 靠"结构体没有
+// StatusCode 字段"返 0）。`Code` 不是状态码而是上游声明的**错误码**——网关侧要不要
+// 把它换算成状态，只由 `internal/proxy` 经 `internal/sdkbridge` 查 SDK 的唯一码表决定
+// （spec-inband-input-error-kind §5.1/§5.2）：本包不持有任何码集、也不合成状态。
+// 因此 `Code` 对客户端**不可见**（`RawJSON` 仍只含 type/message）。
 //
 // 生命周期：由 AsPayloadError 在帧旁路判定时构造（命中即返回，每个命中帧一次），
-// 随后作为 Relay 的返回错误向上传播；`Type`/`Message` 是解析结果的字符串拷贝，
-// 不引用 relay 的复用缓冲。
-type PayloadError struct{ Type, Message string }
+// 随后作为 Relay 的返回错误向上传播；`Type`/`Message`/`Code` 是解析结果的字符串
+// 拷贝，不引用 relay 的复用缓冲。
+type PayloadError struct {
+	Type    string
+	Message string
+	// Code 上游错误码：内层 `error.code` 优先，缺失回退顶层 `code`；两者都无 ⇒ 空串
+	// （哨兵语义 = "上游没声明码"，网关侧按未命中码表处理）。
+	Code string
+}
 
 // Error 实现 error：Message 非空 ⇒ 原样返回（让上游原文进入 last_error /
 // err_logs）；否则给一句自述文案（`event: error` + 空 data 这类无 payload 形态）。
@@ -33,7 +44,8 @@ func (e *PayloadError) Error() string {
 // streamErrMessage → buildErrorFrame）。没有它，已提交路径的客户端只会看到
 // "upstream connection error"，比修复前（至少能看到上游原文）更差。
 //
-// 只合成 type/message：上游的 param/code 等字段按 spec §6-2 舍弃。json.Marshal
+// 只合成 type/message：上游的 param/code 等字段按 spec §6-2 舍弃（`Code` 只服务
+// 网关侧归类，**不进客户端错误体**——spec-inband-input-error-kind §6）。json.Marshal
 // 生成（逃逸一次），空字段省略。
 func (e *PayloadError) RawJSON() string {
 	var out struct {
@@ -103,11 +115,14 @@ var (
 //     `item.error` 这类嵌套字段天然不命中（T-nested）。
 //   - **OR 不是 AND**：内层 type 与 message 都为空才算空对象（Azure 风格
 //     `{"error":{"message":…,"code":…}}` 无 type 也要命中）。
-//   - **取值**：内层 error.type/error.message 优先，缺失回退顶层；不取 error.code。
+//   - **取值**：内层 error.type/error.message/error.code 优先，缺失回退顶层
+//     （三个字段同一条回退口径）；不取 error.param 等其它字段。
+//   - **码不参与命中判定**：内层只有 `code`（无 type/message）仍是空对象 ⇒ nil；
+//     命中判据与 BASE 逐字一致，`Code` 只是命中后多带出来的一格事实。
 //   - 重复键按 encoding/json 后值语义（`{"type":"error","type":"message"}` ⇒ nil）。
 //
 // 不复制整帧：只有 probe.Error（error 对象大小，受 Config.MaxLineBytes 约束）
-// 与两个 string 逃逸。
+// 与三个 string 逃逸。
 func AsPayloadError(ev Event) *PayloadError {
 	if bytes.EqualFold(ev.Event, payloadEventName) {
 		if len(ev.Data) > payloadParseMax {
@@ -159,17 +174,20 @@ func payloadPrefilter(data []byte) bool {
 //
 // 只看顶层键、不看返回值、不早退；内层 error 对象只在首字节是 '{' 时解析
 // （null/字符串/缺失一律不算命中），且内层 type/message **至少一个非空**才算命中
-// （OR 不是 AND）。取内层优先、缺失回退顶层。
+// （OR 不是 AND）。取内层优先、缺失回退顶层；`code` 与 type/message 同一条回退口径
+// （spec-inband-input-error-kind §5.1），但**不参与命中判定**（内层只有 code 的空对象
+// 仍判 nil——命中判据与 BASE 逐字一致）。
 func parsePayload(data []byte, hit bool) *PayloadError {
 	var probe struct {
 		Type    string          `json:"type"`
 		Message string          `json:"message"`
+		Code    string          `json:"code"`
 		Error   json.RawMessage `json:"error"`
 	}
 	_ = json.Unmarshal(data, &probe)
 
 	hit = hit || probe.Type == "error"
-	var inner struct{ Type, Message string }
+	var inner struct{ Type, Message, Code string }
 	innerHoldsFields := false
 	if len(probe.Error) > 0 && probe.Error[0] == '{' {
 		_ = json.Unmarshal(probe.Error, &inner)
@@ -178,7 +196,7 @@ func parsePayload(data []byte, hit bool) *PayloadError {
 	if !hit && !innerHoldsFields {
 		return nil
 	}
-	pe := &PayloadError{Type: probe.Type, Message: probe.Message}
+	pe := &PayloadError{Type: probe.Type, Message: probe.Message, Code: probe.Code}
 	if innerHoldsFields { // 内层优先，缺失回退顶层
 		if inner.Type != "" {
 			pe.Type = inner.Type
@@ -186,6 +204,9 @@ func parsePayload(data []byte, hit bool) *PayloadError {
 		if inner.Message != "" {
 			pe.Message = inner.Message
 		}
+	}
+	if inner.Code != "" { // 码与 type/message 同一条回退口径
+		pe.Code = inner.Code
 	}
 	return pe
 }

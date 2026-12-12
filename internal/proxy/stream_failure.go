@@ -7,6 +7,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -223,8 +224,10 @@ func zeroStatusFailureClass(cause error) (domain.ErrorType, rule.Kind) {
 // streamFailure 一次已提交尝试的终态归因（四个字段就是各出口要写的全部结论）。
 type streamFailure struct {
 	// Status 归因状态：写日志 status_code 与规则事件 HTTPStatus。0 = 上游没给过
-	// 状态码（序 1 PayloadError / 序 5 断流）——**不是**缺失值，而是「网关不合成
-	// 上游没给过的码」这一裁决的表示（§3.1）。
+	// 状态码（序 1 未命中码表的载荷 / 序 5 断流）——**不是**缺失值，而是「网关不
+	// 合成上游没给过的码」这一裁决的表示（§3.1）。序 1 命中码表时会填码表换算出
+	// 来的状态（spec-inband-input-error-kind §5.2），那是上游声明的码的等价状态，
+	// 不是网关臆造的码。
 	Status int
 	ET     domain.ErrorType
 	Kind   rule.Kind
@@ -233,11 +236,50 @@ type streamFailure struct {
 	Message string
 }
 
+// upstreamStatusOf 取「这次失败对应的上游状态码」，供**未提交出口**（8 处
+// streamExitUncommitted）在交 pipeline 前给出状态：
+//
+//   - 错误链上的流内载荷（`*sserelay.PayloadError`）带**已知码** ⇒ 用码表换算出
+//     的状态（`sdkbridge.UpstreamCodeStatus` 唯一转发 SDK 的码表）；
+//   - 其余（无载荷 / 无码 / 未知码 / 非载荷错误）⇒ `statusOf(err)`，即 BASE 行为。
+//
+// 与 `classifyStreamFailure` 的序 1 是**同一判据、两处消费**：归类走
+// failureFromStatus，未提交出口只借状态（body 不变，§5.4）。未命中码表时这里回落
+// `statusOf` 是安全的——`PayloadError` 没有 StatusCode 字段 ⇒ 反射兜底得 0，与 BASE
+// 逐字等价（那条"序 1 不回落 statusOf"的不变量只约束归因函数，见其注释）。
+func upstreamStatusOf(err error) int {
+	if pe, ok := errors.AsType[*sserelay.PayloadError](err); ok {
+		if status, hit := sdkbridge.UpstreamCodeStatus(pe.Code); hit {
+			return status
+		}
+	}
+	return statusOf(err)
+}
+
+// failureFromStatus 是「状态码 → 归类档」的**唯一**映射（序 2–5 与序 1 的码表命中
+// 共用同一张表）：429 ⇒ 429 档；4xx ⇒ 4xx 档；5xx ⇒ 5xx 档；其余（0 = 上游没给过
+// 状态码）⇒ 连接级 network。Message 由调用方填（各入口的文案来源不同）。
+func failureFromStatus(status int) streamFailure {
+	switch {
+	case status == http.StatusTooManyRequests:
+		return streamFailure{Status: status, ET: domain.Err429, Kind: rule.Kind429}
+	case status >= 400 && status <= 499:
+		return streamFailure{Status: status, ET: domain.Err4xx, Kind: rule.Kind4xx}
+	case status >= 500 && status <= 599:
+		return streamFailure{Status: status, ET: domain.Err5xx, Kind: rule.Kind5xx}
+	default: // 序 5：关闭帧 / EOF / 读失败（statusOf == 0）
+		return streamFailure{ET: domain.ErrNetwork, Kind: rule.KindNetwork}
+	}
+}
+
 // classifyStreamFailure 唯一归因函数（spec §3 序 1–5）。序 0a–0c（客户端侧结束）
 // 由 classifyStreamExit 承担，不进入本函数——本函数返回的 ET 恒为失败类别。
 //
-// 序 1 命中时**不调用 statusOf**：PayloadError 只承载 type/message（不含 status），
-// 问它只会走一遍反射兜底拿到 0，白付一次反射。
+// 序 1 命中时**不调用 statusOf**：PayloadError 承载的是上游声明的 `code`（不是
+// status），状态只从码表换算；码未命中表 ⇒ 5xx + 状态 0 直接返回，**绝不**回落
+// statusOf——这是既有不变量（未知码即"上游坏了"，保留换号），
+// `stream_failure_test.go` 的「序 1 不调用 statusOf」子用例用带 StatusCode()=503 的
+// 载荷钉住它。
 func classifyStreamFailure(cause error) streamFailure {
 	// 序 0b'：SDK WS 读空闲超时——上游连接活着但预算内零产出（§5）。必须排在
 	// statusOf 之前：该哨兵**不**包装 any 状态（statusOf 会返 0，落到序 5 被记成
@@ -269,22 +311,26 @@ func classifyStreamFailure(cause error) streamFailure {
 	msg := failureMessage(cause)
 	// 序 1：流内错误载荷 —— 上游已明确表态。优先于客户端取消（序 1 竞态）：
 	// 上游语义权威高于客户端侧信号，归因不得被取消覆盖。
-	if _, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
+	//
+	// **码优先于 status**（spec-inband-input-error-kind §5.2）：载荷带**已知码** ⇒
+	// 用码表换算出状态归类（当前码表全是输入内容类 ⇒ 400/4xx ⇒ 不换号、不冷却，
+	// 因为同一请求换任何账号都会同样失败）；码未知/缺失 ⇒ 维持 5xx + 状态 0 并
+	// **直接返回**，绝不回落 statusOf（未知即"上游坏了"，保留换号）。状态只经
+	// failureFromStatus 这一张表，不在本函数里另写 switch。
+	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
+		if status, hit := sdkbridge.UpstreamCodeStatus(pe.Code); hit {
+			f := failureFromStatus(status)
+			f.Message = msg
+			return f
+		}
 		return streamFailure{ET: domain.Err5xx, Kind: rule.Kind5xx, Message: msg}
 	}
 	// 序 2–5：状态驱动。PayloadError.Type 不可靠（`{"type":"error","code":
 	// "invalid_request_error"}` 会退化成字面量 "error"，真类别在未捕获的 code
 	// 里）⇒ 按 error.type 分档不可行，只能按 status。
-	switch st := statusOf(cause); {
-	case st == 429: // 序 2
-		return streamFailure{Status: st, ET: domain.Err429, Kind: rule.Kind429, Message: msg}
-	case st >= 400 && st <= 499: // 序 3
-		return streamFailure{Status: st, ET: domain.Err4xx, Kind: rule.Kind4xx, Message: msg}
-	case st >= 500 && st <= 599: // 序 4
-		return streamFailure{Status: st, ET: domain.Err5xx, Kind: rule.Kind5xx, Message: msg}
-	default: // 序 5：关闭帧 / EOF / 读失败（statusOf == 0）
-		return streamFailure{ET: domain.ErrNetwork, Kind: rule.KindNetwork, Message: msg}
-	}
+	f := failureFromStatus(statusOf(cause))
+	f.Message = msg
+	return f
 }
 
 // streamFailureHealth 归因 → 健康事件（I4：chat / 入站 WS / codex HTTP 三条路径

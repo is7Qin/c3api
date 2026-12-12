@@ -44,6 +44,15 @@
   文案：StreamBodyOnce/SearchOnce 为 `response exceeds 2 MiB`，
   GenerateImageOnce 为 `response exceeds 8 MiB`。body 由 SDK 读取/关闭；调用方
   cap transport 保证对应上限（2 MiB / 8 MiB）。
+- **上游错误码 → HTTP 等价状态**（`upstream_status.go`，spec
+  `inband-input-error-kind`）：`UpstreamCodeStatus(code string) (int, bool)` 是
+  `codexsdk.UpstreamStatusForCode` 的**唯一转发入口**。本包（以及 proxy）**禁止**持有
+  任何码集副本、禁止自己写 status↔档位的第二套映射——码表只有 SDK 里的一份
+  （`upstreamInputStatusCodes`，当前 6 个输入内容类码 ⇒ 400），网关只消费结论。
+  `ok=false`（含空码、未知码、大小写不匹配的已知码以外的全部输入）是**正常返回值**，
+  调用方必须退回 BASE 口径（5xx + 保留换号），**不得**把 0 当成功状态、也不得把未知码
+  猜成 4xx。这是本包存在的结构性理由：`internal/proxy` 的 `boundary_gate_test.go` 只
+  允许本包 import `codexsdk`，proxy 要查码表只能经这里。
 
 ## BPS 文案表
 
@@ -92,4 +101,5 @@ go test ./internal/sdkbridge/ -count=1
 go test ./internal/sdkbridge/ -run TestStreamBodyOnce -count=1
 go test ./internal/sdkbridge/ -run 'TestGenerateImageOnce|TestSearchOnce|TestOneShot' -count=1
 go test ./internal/sdkbridge/ -run TestCodexEgressTransportNoAutoGzip -count=1
+go test ./internal/sdkbridge/ -run 'TestUpstreamCodeStatus' -count=1
 ```

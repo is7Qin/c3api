@@ -335,6 +335,85 @@ func TestPayloadErrorErrorAndRawJSON(t *testing.T) {
 	}
 }
 
+// --- A6：PayloadError.Code 的取值矩阵（spec-inband-input-error-kind §5.1 / A6） ---
+//
+// 判据：内层 `error.code` 优先，缺失回退顶层 `code`，两者都无 ⇒ ""。码**不参与
+// 命中判定**（内层只有 code 的空对象仍判 nil），也**不进** RawJSON（A7 的反断言）。
+func TestPayloadCode(t *testing.T) {
+	cases := []struct {
+		name string
+		ev   Event
+		want string
+	}{
+		{
+			"内层 error.code",
+			Event{Data: []byte(`{"type":"error","error":{"type":"server_error","code":"context_length_exceeded","message":"input too long"}}`)},
+			"context_length_exceeded",
+		},
+		{
+			"内层无 code ⇒ 回退顶层 code",
+			Event{Data: []byte(`{"type":"error","code":"context_length_exceeded","message":"input too long"}`)},
+			"context_length_exceeded",
+		},
+		{
+			"两层都有 ⇒ 内层优先",
+			Event{Data: []byte(`{"type":"error","code":"top_code","error":{"message":"m","code":"inner_code"}}`)},
+			"inner_code",
+		},
+		{
+			"两处都无 ⇒ 空串",
+			Event{Data: []byte(`{"type":"error","error":{"type":"server_error","message":"m"}}`)},
+			"",
+		},
+		{
+			"event: error 帧（顶层无 type:error）同样取内层 code",
+			Event{Event: []byte("error"), Data: []byte(`{"error":{"message":"m","code":"cyber_policy"}}`)},
+			"cyber_policy",
+		},
+		{
+			"内层 error 非对象（null）⇒ 不取内层，回退顶层",
+			Event{Data: []byte(`{"type":"error","code":"top_code","error":null}`)},
+			"top_code",
+		},
+		{
+			"内层 error 是字符串 ⇒ 同样回退顶层",
+			Event{Data: []byte(`{"type":"error","code":"top_code","error":"boom"}`)},
+			"top_code",
+		},
+		{
+			"内层只有 code（无 type/message）⇒ 仍判 nil（码不参与命中判定）",
+			Event{Data: []byte(`{"error":{"code":"context_length_exceeded"}}`)},
+			"",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			pe := AsPayloadError(c.ev)
+			if c.want == "" && strings.Contains(c.name, "仍判 nil") {
+				require.Nil(t, pe, "命中判据与 BASE 逐字一致：内层只有 code 不是失败载荷")
+				return
+			}
+			require.NotNil(t, pe, "必须命中：%s", c.ev.Data)
+			require.Equal(t, c.want, pe.Code, "Code 取值：%s", c.ev.Data)
+		})
+	}
+
+	// 4 KiB 解析闸不回归：`event: error` 的超长 data 只判 hit、不解析（⇒ Code 也空）。
+	t.Run("event:error 超 4 KiB ⇒ hit 但不解析码", func(t *testing.T) {
+		pe := AsPayloadError(Event{Event: []byte("error"), Data: gateFrameEventBig(t, 128<<10)})
+		require.NotNil(t, pe)
+		require.Empty(t, pe.Code, ">4 KiB 不解析 ⇒ 码为空（未知码的 fail-safe 口径）")
+	})
+
+	// A7 的反断言加固：带码的载荷合成体里**不得**出现该码（客户端错误体不扩面）。
+	t.Run("Code 不进 RawJSON", func(t *testing.T) {
+		pe := &PayloadError{Type: "server_error", Message: "input too long", Code: "context_length_exceeded"}
+		raw := pe.RawJSON()
+		require.NotContains(t, raw, "context_length_exceeded", "RawJSON 只含 type/message：%q", raw)
+		require.NotContains(t, raw, "code", "RawJSON 不得新增 code 键：%q", raw)
+	})
+}
+
 // --- 性能门禁（spec §3-5 / brief §5） ---
 
 // TestAsPayloadErrorMissAllocs 未命中路径的硬门禁：单锚点单遍、零解析、零分配。
