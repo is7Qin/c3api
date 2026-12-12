@@ -522,6 +522,19 @@ func (r *runner) adopt(ctx context.Context, opts AdoptOptions) (AdoptResult, err
 	if !ok {
 		return AdoptResult{}, fmt.Errorf("migrate: adopt snapshot tag %q is not a version (want \"0001\")", opts.Snapshot)
 	}
+	// 停机型迁移（needsZeroInstances，当前只有 0016 金额单位整体缩放）**不可被收养**：
+	// 它是纯数据迁移，catalog 指纹与前一版**逐字节相同**（0016 与 0015 的快照相同），
+	// 所以「形状对得上」根本不能证明数据已经缩放。收养到这一版会把账本记成已应用、
+	// 而数据仍是旧单位 ⇒ 之后每一次读都是 1/10000 的静默错账，且没有任何后续信号。
+	// 正确路径是收养**前一版**（0015）再 `-migrate up`，让缩放真的跑一遍。
+	//
+	// 判定放在任何 DB 写入之前（adopt 的失败面必须"一行都没动"）。
+	if zero := needsZeroInstances(); containsVersion(zero, target) {
+		return AdoptResult{}, fmt.Errorf(
+			"migrate: refusing to adopt %s: version %04d is a data migration that requires zero instances "+
+				"(adopting it would record it as applied while the data still holds the old unit) — adopt %s first, then run `-migrate up`",
+			opts.Snapshot, target, fmt.Sprintf("%04d", target-1))
+	}
 	want, err := Snapshot(opts.Snapshot)
 	if err != nil {
 		return AdoptResult{}, err
@@ -611,6 +624,16 @@ func (r *runner) adopt(ctx context.Context, opts AdoptOptions) (AdoptResult, err
 		return AdoptResult{}, err
 	}
 	return res, nil
+}
+
+// containsVersion 报告 versions 里是否有 v。
+func containsVersion(versions []int64, v int64) bool {
+	for _, x := range versions {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 // splitStaticDiff 把 want → got 的静态差异分成「命中白名单的多出行」与「真差异」。

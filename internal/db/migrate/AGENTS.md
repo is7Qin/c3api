@@ -110,12 +110,31 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
      `deploy/helm/README.md`；反例（`job-migrate.yaml` 是 pre-upgrade hook、旧 pod 仍在
      服务；`db_head > binary_head ⇒ serve + WARN` 证明旧二进制会在新库上继续写）也记在
      0016 的文件头里，别改成「启动期缩放」。
+     ⚠ **「Redis 空」≠「没人在写库」**：preflight 的唯一事实源是 discovery 心跳
+     （`keyTTL` 20s / `memberTTL` 15s），一个丢了 Redis 连接却仍在服务的实例心跳已经
+     消失、它照旧读写数据库，preflight 会放行。而 0016 刻意 `SET LOCAL lock_timeout='0'`
+     （半缩放比停机更危险），于是 `UPDATE` 会**无限期等**那个实例的行锁——实操上的表现
+     是 Job 挂到 `activeDeadlineSeconds` 被杀、单事务回滚（无半缩放），窗口一直关着。
+     所以流程要求的是 `replicas=0` 把 pod **清干净**，不是「等一会没动静」。
   8. **down** 同表同列 `/10000`：整数截断是**声明过的**损失（`ROLLBACK DROPS:` 行写明），
      只用于回滚到旧二进制且同样要求停机；`supplier_settlements`/`supplier_frozen_chunks`
      的 `CHECK (> 0)` 在 1..9999 行上会让整条 down 回滚（有意：不留 0 金额行）。
   9. 钉住它的用例：`money_unit_scale_pg_test.go`（A5/A6 逐列 ×10000、不该动的列、
      down 截断）、`runner_pg_test.go`（catalog 逐字节不变、0016 待应用清单）、
      `cmd/server/migrate_preflight_pg_test.go`（A7 退出码 + 账本不动）。
+- **0016 的耗时是外部上限的输入**（`bench_0016_pg_test.go`，`//go:build pgbench`，默认不跑）：
+  Job 的 `activeDeadlineSeconds` 与 CLI 的 `migrateTimeout` 都必须大于实测耗时，否则
+  「k8s/二进制在迁移中途杀进程」（单事务回滚、副本仍是 0 = 升级失败 + 服务不可用）。
+  报告里的数字必须是可复跑的：
+  `TEST_DATABASE_URL=… go test -tags pgbench -run TestBenchRun0016MillionRowsPG -timeout 40m -v ./internal/db/migrate`
+  → 一行 `BENCH0016 rows=… wall=… ledger_execution_ms=… max_cost_after=…`。实测 1e6 行
+  `usage_logs` = 545-634 s（两次），换算 ≈630 s/1e6 行。两个上限的一致性由
+  `cmd/server/TestDeployMigrateJobAndProbes`（CLI ≥ Job）与
+  `scripts/verify-helm-render.sh` 契约 l)（Job ≥ 3600s）钉住。
+- **adopt 不能跨停机型迁移**：0016 是纯数据迁移，catalog 指纹与 0015 **逐字节相同**
+  ⇒ 「形状对得上」证明不了数据已缩放。`adopt` 对 `needsZeroInstances()` 里的版本一律
+  拒绝（文案指向「先 adopt 前一版再 `-migrate up`」），判据在 `runner.adopt` 的最前面、
+  任何写入之前（`TestAdoptRefusesZeroInstanceDataMigration`）。
 - **`RequiredVersion` 已抬到 16**（0016 改了既有数据的**语义**：本二进制按 1e-9 解读
   全部金额列，head<16 的库上读出来是 1/10000——资损级错误，必须拦在启动门而不是运行期
   换算兜底）。`head<16` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。

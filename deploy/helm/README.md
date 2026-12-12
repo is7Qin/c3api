@@ -162,6 +162,21 @@ Rolling **back** (`-migrate down -allow-destructive`) divides by 10000 again
 and truncates the sub-`1e-5` USD remainders that the new unit could express;
 only do it to go back to an old image, also with the cluster stopped.
 
+**What the preflight actually proves, and what it does not.** Its only source
+of truth is the Redis discovery heartbeat (`discovery.go`: `keyTTL` = 20 s,
+`memberTTL` = 15 s). So **"Redis is empty" does not mean "nobody is writing to
+the database"**: a pod whose Redis connection died keeps serving writes while
+its heartbeat is gone, and the preflight will wave the migration through.
+`0016` sets `SET LOCAL lock_timeout = '0'` on purpose (atomic scaling), so the
+`UPDATE` then waits on that pod's row locks *without a timeout* — in practice
+the Job sits there until `activeDeadlineSeconds` kills it, the single
+transaction rolls back (still no half-scaled table), and the window stays down.
+That is the reason the wait in step 2 exists and the reason the documented
+flow is `kubectl scale --replicas=0` rather than "restart and hope": a scaled
+Deployment has no pod left to lose its heartbeat. If you suspect a zombie (a
+pod that lost Redis but still serves), make sure it is **gone** — not just
+quiet — before running step 3.
+
 Two things the preflight cannot fix for you: `settings.default_user_balance` /
 `default_user_temp_balance` are scaled only when their value is an integer
 string (a non-numeric value is left untouched and reported as a WARN — fix it
