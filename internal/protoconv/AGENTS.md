@@ -60,12 +60,18 @@
   真值表 = `finish_once_test.go` 的 `TestFinishOnceTwelveDirections`（12 方向 × 产/不产
   + 幂等），`TestFinishOnceIsTheOnlyGate` 钉住"Finish 不幂等"这半边。**"要不要补终态"
   不再有第二张需求表**：新增方向只在这里裁决，proxy 侧不需要改安装规则。
-  **附带效应（spec §4 S1 要求登记）**：`FinishOnce` 首调即置 `m.done` ⇒「终态已写出」与
-  「`Done()` 为真」同步成立。`chat_to_resp` / `chat_to_gemini` / `mess_to_resp` 三个方向的
-  `Finish()` 分支自己**不**置 `done`，所以若终态已写出而随后 `DrainFlush` 失败，它们从
-  「翻失败并补第二条终态」变为「已见终态不翻」——与其余 9 个自置 `done` 的方向一致；
-  **真实写失败仍走失败出口**（`WriteFailed()`，proxy 侧 `terminalCloseOut` 要求 `!writeFailed`，
-  见 `internal/proxy/AGENTS.md` 的同条）。
+  **附带效应（spec §4 S1 要求登记）**：`FinishOnce` 首调即置 `m.done`，此后 `Done()` 恒真。
+  **只有 `chat_to_resp` / `mess_to_resp` 两个方向靠这次置位才得到 `done`**——它们的
+  `Finish()` 分支不置位（`protoconv.go:619-631`：`MessToResp` 直接拼 `message_delta` +
+  `message_stop`、`ChatToResp` 无条件返回 `data: [DONE]`）；`chat_to_gemini` 虽然同样在干净
+  EOF 处才补终态（`protoconv.go:668-671`），但走的是 `geminiChatClientTerminal()`，它自己就
+  `if m.done { return nil }` + 置位（`gemini_chat_client_stream.go:144-148`）⇒ 它属那 **9 个
+  自置位方向**（`protoconv.go:696-701`），不靠 `FinishOnce` 置位。效应是：**终态已写出后
+  同一尝试再报错（`err != nil`）时，这两个方向不再按「终态未交付」处理**——不翻失败、不补
+  第二条终态，与其余方向一致。**别把 `DrainFlush` 失败当成这个场景**：`WriteFrame` /
+  `DrainFlush` 的错误都经 `failLocked` 置 `writeFailed`（`pkg/sserelay/output.go:428`），而
+  `terminalCloseOut` 的 `!writeFailed`（`internal/proxy/stream_exit.go:86`）先返回 false ⇒
+  那条路径与 `Done()` 无关、恒走失败出口。
 - **RESP 源终态判据在「chat/mess 客户端侧」唯一一处**（spec `backlog-behavior-fixes` S2；
   口径边界见末条）：上游是 Responses、
   客户端是 chat/mess 的两个方向（`chat_to_resp` / `mess_to_resp`）都要判"这一帧是不是
