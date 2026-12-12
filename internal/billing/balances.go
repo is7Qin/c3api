@@ -8,6 +8,7 @@ package billing
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -66,6 +67,13 @@ type Balances struct {
 	log    *logx.Logger
 	snap   atomic.Pointer[map[int64]*atomic.Int64]
 	mult   atomic.Pointer[multipliers]
+	// writeMu 保护 multipliers 的「读当前视图 → 改自己那部分 → Store」三步。
+	// 写这个指针的 goroutine 有两个：flusher 的周期 Reload（余额刷新）与
+	// invalidate 去抖后的 ReloadMultipliers（倍率/政策变更）。没有这把锁，
+	// Reload 会读到旧政策视图、装载完再 Store，把另一侧刚写进去的新政策覆盖掉
+	// ——丢更新窗 ≤ BalanceRefreshInterval（spec §10 单写者纪律的并发形态）。
+	// 读侧（EffectiveMultiplier/ResolvePayer）仍零锁：只有写侧串行。
+	writeMu sync.Mutex
 }
 
 // NewBalances 构造余额快照（初始空表——未 Reload 前预检全部 402 拒绝，安全侧；
@@ -82,6 +90,11 @@ func NewBalances(loader BalanceLoader, log *logx.Logger) *Balances {
 // 预检继续用旧值，条件扣 DB 兜底）。余额/组倍率/assignment 倍率三路都成功才
 // 整体换新——任一路失败三路都保留旧值（快照内自洽）。
 //
+// **组织政策域不在这里装载**（loadPolicy=false ⇒ 复用当前政策视图，零 org SQL）：
+// 这条 Reload 挂在 10s 余额刷新与 KindUsers（≤10 条/s）上，把两条 org 查询加进
+// 来就是 spec §10 明文禁止的查询放大。政策的新鲜度由 ReloadMultipliers 保证
+// （政策写 → KindMultipliers 失效 ≤200ms；启动首刷显式调一次）。
+//
 // 全新条目整体原子换（O(n) 只在 Reload——管理面变更频率，非热路径）。
 // Set×Reload 换指针竞态 = 良性丢更新：Set 持旧快照条目 Store 而 Reload 已换新
 // 指针 → 该次更新不进新快照（DB 值权威，下次 Reload 收敛；快照读本就滞后 ≤
@@ -92,7 +105,11 @@ func (b *Balances) Reload(ctx context.Context) error {
 		b.log.Warn("balance snapshot reload failed", logx.Error(err))
 		return err
 	}
-	view, err := b.loadMultiplierView(ctx)
+	// 「读当前政策视图 → 复用 → Store」必须在 writeMu 内完成：否则政策域会在
+	// 这次 Reload 与 ReloadMultipliers 之间丢更新（见 writeMu 注释）。
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	view, err := b.loadMultiplierView(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -109,10 +126,14 @@ func (b *Balances) Reload(ctx context.Context) error {
 
 // ReloadMultipliers 定向刷新倍率快照（接线矩阵：组倍率/assignment 专属倍率/
 // 组织政策变更 ≠ 余额变更，不走全量 Reload——避免 O(n) 用户余额重载）。组倍率 +
-// 用户专属倍率两路都成功才整体换新（快照内自洽）；失败 fail-safe：Warn + 保留旧
-// 倍率快照（错误 ≤ BalanceRefreshInterval ticker 兜底收敛）。
+// 用户专属倍率 + **组织政策域**三路都成功才整体换新（快照内自洽）；失败 fail-safe：
+// Warn + 保留旧倍率快照（错误 ≤ BalanceRefreshInterval ticker 兜底收敛）。
+//
+// 它是政策域的**唯一装载入口**（spec §10：政策 map 只在这里装）。
 func (b *Balances) ReloadMultipliers(ctx context.Context) error {
-	view, err := b.loadMultiplierView(ctx)
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	view, err := b.loadMultiplierView(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -121,7 +142,10 @@ func (b *Balances) ReloadMultipliers(ctx context.Context) error {
 }
 
 // loadMultiplierView 是 multipliers 快照的**唯一**装载函数（Reload 与
-// ReloadMultipliers 共用；政策域因此只有这一个写者）。
+// ReloadMultipliers 共用）。loadPolicy 决定是否装载组织政策域：
+//   - false（Reload：10s 余额刷新 / KindUsers）：**不查 org SQL**，复用当前政策
+//     视图（spec §10 的单写者 + 零放大纪律）；调用方必须持 writeMu。
+//   - true（ReloadMultipliers：KindMultipliers ≤200ms / 启动首刷）：装载政策域。
 //
 // 两域发布策略不同，这是刻意的：
 //   - 用户/组倍率（既有的两路）失败 ⇒ 返回错误、整份快照保留旧值（快照内自洽，
@@ -131,7 +155,7 @@ func (b *Balances) ReloadMultipliers(ctx context.Context) error {
 //
 // 政策域内部两路（成员 / 授予）是**一个原子单元**：任一路失败就整域沿用旧值，
 // 否则会出现「新成员集合 + 旧授予集合」这种两半拼接的中间态。
-func (b *Balances) loadMultiplierView(ctx context.Context) (*multipliers, error) {
+func (b *Balances) loadMultiplierView(ctx context.Context, loadPolicy bool) (*multipliers, error) {
 	gm, err := b.loader.LoadGroupMultipliers(ctx)
 	if err != nil {
 		b.log.Warn("group multiplier snapshot reload failed", logx.Error(err))
@@ -143,6 +167,15 @@ func (b *Balances) loadMultiplierView(ctx context.Context) (*multipliers, error)
 		return nil, err
 	}
 	view := &multipliers{assignments: am, groups: gm}
+	if !loadPolicy {
+		// 复用当前政策视图（读侧零锁；写侧由调用方持 writeMu 串行）。
+		if prev := b.mult.Load(); prev != nil {
+			view.memberOrg = prev.memberOrg
+			view.orgAssign = prev.orgAssign
+			view.hasOrgs = prev.hasOrgs
+		}
+		return view, nil
+	}
 	members, err := b.loader.LoadOrgPolicy(ctx)
 	if err == nil {
 		var assign map[domain.OrgAssignKey]int

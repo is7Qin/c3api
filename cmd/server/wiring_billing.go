@@ -175,8 +175,20 @@ func newBillingFace(d billingDeps) *billingFace {
 		billBalances := billing.NewBalances(repos, log)
 		f.billBalances = billBalances
 		f.invBalances = billBalances
-		// 首载不在此（fail-safe 语义由注册表 ReloadAll 承担：错误独立 Warn 保留
+		// 余额首载不在此（fail-safe 语义由注册表 ReloadAll 承担：错误独立 Warn 保留
 		// 空快照 → 预检全 402 拒绝，安全侧）——单一启动入口，消灭双重加载。
+		//
+		// **组织政策域**是例外：它只在 ReloadMultipliers 里装载（spec §10 禁止把
+		// org 查询挂在既有 Reload 上），所以启动装配期必须显式调一次，保证首个请求
+		// 前政策可用（否则要等第一次 KindMultipliers 失效才有组织倍率）。失败
+		// fail-safe：WARN 保留空政策视图，后续政策写触发的失效会重新装载；绝不
+		// fatal——政策域是次要事实，不能拦住余额/鉴权快照的既有启动路径。
+		initCtx, initCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := billBalances.ReloadMultipliers(initCtx); err != nil {
+			log.Warn("org policy initial load failed; empty policy until next multipliers reload",
+				logx.Error(err))
+		}
+		initCancel()
 	}
 	inv := invalidate.New(invalidate.Config{
 		Window:   invalidate.DefaultWindow, // 200ms（生效延迟语义见 invalidate 包注释）

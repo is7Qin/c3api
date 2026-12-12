@@ -62,7 +62,7 @@ func loadOrgMultState(t *testing.T, s orgMultState) *Balances {
 		loader.gm = map[int64]int{groupID: s.groupVal}
 	}
 	b := NewBalances(loader, nil)
-	require.NoError(t, b.Reload(context.Background()))
+	require.NoError(t, b.ReloadMultipliers(context.Background()))
 	return b
 }
 
@@ -127,7 +127,7 @@ func TestOrgMultiplierDisabledOrgIgnoresGrant(t *testing.T) {
 		oam: map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: groupID}: 5000},
 		gm:  map[int64]int{groupID: 15000},
 	}, nil)
-	require.NoError(t, b.Reload(context.Background()))
+	require.NoError(t, b.ReloadMultipliers(context.Background()))
 	require.Equal(t, 15000, b.EffectiveMultiplier(userID, groupID),
 		"disabled 组织的授予必须失效（回退组默认）")
 
@@ -138,7 +138,7 @@ func TestOrgMultiplierDisabledOrgIgnoresGrant(t *testing.T) {
 		oam: map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: groupID}: 5000},
 		gm:  map[int64]int{groupID: 15000},
 	}, nil)
-	require.NoError(t, b2.Reload(context.Background()))
+	require.NoError(t, b2.ReloadMultipliers(context.Background()))
 	require.Equal(t, 5000, b2.EffectiveMultiplier(userID, groupID))
 }
 
@@ -152,7 +152,7 @@ func TestOrgPolicyLoadFailureKeepsOldView(t *testing.T) {
 		oam: map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: groupID}: 5000},
 		gm:  map[int64]int{groupID: 15000},
 	}, nil)
-	require.NoError(t, b.Reload(context.Background()))
+	require.NoError(t, b.ReloadMultipliers(context.Background()))
 	require.Equal(t, 5000, b.EffectiveMultiplier(userID, groupID))
 
 	// LoadOrgPolicy 失败：用户/组倍率照常换代，政策视图沿用旧值。
@@ -161,12 +161,12 @@ func TestOrgPolicyLoadFailureKeepsOldView(t *testing.T) {
 		gm:     map[int64]int{groupID: 12000},
 		failAt: 4,
 	}
-	require.NoError(t, b.Reload(context.Background()), "policy 装载失败不得阻断 Reload")
+	require.NoError(t, b.Reload(context.Background()), "政策域不参与 Reload ⇒ 必然成功")
 	bal, ok := b.BalanceOf(userID)
 	require.True(t, ok)
 	require.Equal(t, int64(999), bal, "用户余额必须照常发布")
 	require.Equal(t, 5000, b.EffectiveMultiplier(userID, groupID),
-		"旧政策视图保留（org 授予仍生效）")
+		"Reload 不装政策 ⇒ 旧政策视图原样保留（org 授予仍生效）")
 
 	// LoadOrgGroupMultipliers 失败同样整域沿用旧值（两路是一个原子单元）。
 	b.loader = fakeBalLoader{
@@ -200,7 +200,7 @@ func TestEffectiveMultiplierNoOrgsSkipsOrgBranch(t *testing.T) {
 		oam: map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: groupID}: 0},
 		gm:  map[int64]int{groupID: 15000},
 	}, nil)
-	require.NoError(t, b.Reload(context.Background()))
+	require.NoError(t, b.ReloadMultipliers(context.Background()))
 	require.Equal(t, 15000, b.EffectiveMultiplier(userID, groupID),
 		"没有 active 成员 ⇒ hasOrgs=false ⇒ org 授予不可达（组默认生效）")
 }
