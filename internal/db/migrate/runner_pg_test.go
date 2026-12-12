@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -118,12 +119,48 @@ func appliedMigrationCount(t *testing.T, head int64) int {
 	return count
 }
 
+// migrationCountThrough 是「≤ v 的迁移条数」，用于收养到某一版之后核对账本行数。
+//
+// 不能复用 appliedMigrationCount：那条helper 顺带断言「嵌入的迁移不得高于 Head()」，
+// 传一个 < head 的版本会让它把自己的守卫当成失败（它服务的是 head 口径）。
+func migrationCountThrough(t *testing.T, v int64) int {
+	t.Helper()
+	all, err := loadMigrations(migrationFS)
+	require.NoError(t, err)
+	count := 0
+	for _, m := range all {
+		if m.Version <= v {
+			count++
+		}
+	}
+	return count
+}
+
 // headSnapshotTag 是「当前全部迁移跑完」的指纹 tag（当前 = 0015）。
 // 0001 快照仍然存在，但它是**老库收养基线**：只描述 0001 建出来的形状，
 // 新迁移会在它之上追加对象，所以空库 Up 必须与 head 快照比。
 func headSnapshotTag(t *testing.T) string {
 	t.Helper()
 	v, _ := Head()
+	return fmt.Sprintf("%04d", v)
+}
+
+// lastAdoptableTag 返回**可以被 adopt 的最大版本**的 tag：adopt 拒绝
+// `NeedsZeroInstances()` 里的版本（它们是纯数据迁移，catalog 指纹与前一版逐字节相同，
+// 收养会记账却不缩放数据），所以 head 落在那个清单里时要退一版。
+//
+// 用例凡是要「走通 adopt 正向路径」都必须用它而不是 headSnapshotTag——这是 adopt
+// 契约的一部分，不是测试的权宜：新增停机型迁移时它会自动指向新的可收养边界。
+func lastAdoptableTag(t *testing.T) string {
+	t.Helper()
+	v, _ := Head()
+	for _, z := range NeedsZeroInstances() {
+		if z == v {
+			v--
+			break
+		}
+	}
+	require.Positive(t, v, "head 前一版必须存在（否则没有可收养的版本）")
 	return fmt.Sprintf("%04d", v)
 }
 
@@ -499,22 +536,26 @@ func TestAdoptedBaselineCannotBeRolledBack(t *testing.T) {
 	_, err = db.ExecContext(ctx, `DROP TABLE public.`+catalog.ControlTable)
 	require.NoError(t, err)
 
-	head, _ := Head()
-	adopted, err := Adopt(ctx, db, AdoptOptions{Snapshot: headSnapshotTag(t)})
+	// 收养**最后一个可收养**的版本（head 是停机型数据迁移时退一版）：head 落进
+	// NeedsZeroInstances() 之后「收养 head」不再是合法正向路径，见 lastAdoptableTag。
+	tag := lastAdoptableTag(t)
+	adoptable, err := strconv.ParseInt(tag, 10, 64)
 	require.NoError(t, err)
-	require.Len(t, adopted.Adopted, appliedMigrationCount(t, head))
+	adopted, err := Adopt(ctx, db, AdoptOptions{Snapshot: tag})
+	require.NoError(t, err)
+	require.Len(t, adopted.Adopted, migrationCountThrough(t, adoptable))
 	require.Equal(t, OriginAdopted, adopted.Adopted[0].Origin)
 
 	status, err := Status(ctx, db)
 	require.NoError(t, err)
-	require.Len(t, status.Applied, appliedMigrationCount(t, head))
+	require.Len(t, status.Applied, migrationCountThrough(t, adoptable))
 	require.Equal(t, OriginAdopted, status.Applied[0].Origin)
 
 	_, err = Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.ErrorIs(t, err, ErrAdoptedBaseline)
 
 	// 账本本身还在（拒绝发生在任何 DDL 之前）。
-	require.Equal(t, appliedMigrationCount(t, head), openCount(t, db, catalog.ControlTable))
+	require.Equal(t, migrationCountThrough(t, adoptable), openCount(t, db, catalog.ControlTable))
 }
 
 // spec §2.8：账本空 + 已有 schema 时 up 必须拒绝并把运维指向 adopt（不自动收养）。
@@ -777,12 +818,15 @@ ALTER TABLE public.settings DROP COLUMN ghost;
 	require.Empty(t, diff, "DROP COLUMN must be invisible to the static fingerprint")
 
 	// Adopt 视角：账本丢了之后，这个「曾经删过列」的库必须能收养成功。
+	// 收养的是**可收养**版本（head 是停机型数据迁移时退一版），不是 head 本身。
 	_, err = db.ExecContext(ctx, `DROP TABLE public.`+catalog.ControlTable)
 	require.NoError(t, err)
-	head, _ := Head()
-	adopted, err := Adopt(ctx, db, AdoptOptions{Snapshot: headSnapshotTag(t)})
+	tag := lastAdoptableTag(t)
+	adoptable, err := strconv.ParseInt(tag, 10, 64)
+	require.NoError(t, err)
+	adopted, err := Adopt(ctx, db, AdoptOptions{Snapshot: tag})
 	require.NoError(t, err, "a DB that once dropped a column must still be adoptable")
-	require.Len(t, adopted.Adopted, appliedMigrationCount(t, head))
+	require.Len(t, adopted.Adopted, migrationCountThrough(t, adoptable))
 	require.Empty(t, adopted.Tolerated)
 }
 
@@ -934,6 +978,79 @@ func TestAdoptRefusesZeroInstanceDataMigration(t *testing.T) {
 	require.Contains(t, err.Error(), "does not exist")
 }
 
+// TestAdoptThenUpScalesMoneyUnitPG 钉住 adopt 守卫**替代路径**的完整正向链路：
+// 账本丢了 + 数据仍是旧单位时，运维必须能做到「adopt 0015 → `-migrate up`」，
+// 并且缩放真的跑一遍。这条是 `TestAdoptRefusesZeroInstanceDataMigration` 的对偶：
+// 守卫只会**拒绝** 0016，若不覆盖这条正向路径，守卫就可能退化成「谁都收养不了」。
+//
+// 库必须**只由迁移建出来**（`CloneEmpty` + `Up`），不能用 `pgtest.Clone` 的模板库：
+// 模板库的 bootstrap 会补上与快照不同名的约束（实测 `price_variants_effect_at_least_one_v2`
+// 被判成 unexpected），那是「存量库走 ent/bootstrap」的形状，adopt 本来就该拒它。
+// 也因此这里只种**非分区**表（users/price_entries/settings）：空库上没有日分区。
+func TestAdoptThenUpScalesMoneyUnitPG(t *testing.T) {
+	ctx := context.Background()
+	db := newEmptyDB(t)
+
+	// 0015 形状（0016 的前一版），数据仍是旧单位。
+	_, err := Up(ctx, db, UpOptions{Target: 15, AllowContract: true})
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `
+INSERT INTO public.users (email, password_hash, balance, balance_warning_threshold, created_at, updated_at)
+VALUES ('adopt-scale@example.com', 'x', 1, 500, now(), now());
+INSERT INTO public.price_entries (model, mode, input_per_m, output_per_m, cache_read_per_m,
+                                  cache_write_per_m, cache_write_1h_per_m, created_at, updated_at)
+VALUES ('adopt-scale-model', 'token', 600, NULL, 0, NULL, 123, now(), now());
+INSERT INTO public.settings (key, type, value, updated_at) VALUES
+        ('default_user_temp_balance', 'number', '7', now());
+`)
+	require.NoError(t, err)
+
+	// 账本丢失（存量库的形态）：schema 在、账本不在。
+	_, err = db.ExecContext(ctx, `DROP TABLE public.schema_migrations`)
+	require.NoError(t, err)
+
+	tag := lastAdoptableTag(t) // 0016 不可收养 ⇒ 可收养的最大版本是 0015
+	adopted, err := Adopt(ctx, db, AdoptOptions{Snapshot: tag})
+	require.NoError(t, err, "adopt %s 必须成功（这是 0016 唯一被允许的前置路径）", tag)
+	adoptable, err := strconv.ParseInt(tag, 10, 64)
+	require.NoError(t, err)
+	require.Len(t, adopted.Adopted, migrationCountThrough(t, adoptable), "0015 及之前的每一条迁移都被收养")
+
+	// 收养本身**不缩放**数据：负向锚，防止把「adopt 顺手跑数据」当成结论。
+	requireInt(t, db, `SELECT balance FROM public.users WHERE email = 'adopt-scale@example.com'`, 1,
+		"adopt 只记账，不动数据")
+
+	res, err := Up(ctx, db, UpOptions{Target: 16})
+	require.NoError(t, err, "adopt 0015 之后 up 必须能跑到 16")
+	require.Equal(t, int64(16), res.To)
+	require.Len(t, res.Applied, 1, "只缺 0016 一条")
+	require.Equal(t, int64(16), res.Applied[0].Version)
+
+	requireInt(t, db, `SELECT balance FROM public.users WHERE email = 'adopt-scale@example.com'`, 10_000,
+		"adopt 之后 up 必须真的把 users.balance ×10000")
+	requireInt(t, db, `SELECT input_per_m FROM public.price_entries WHERE model = 'adopt-scale-model'`, 6_000_000,
+		"价表同一条事务里一起缩放")
+	var temp string
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT value FROM public.settings WHERE key = 'default_user_temp_balance'`).Scan(&temp))
+	require.Equal(t, "70000", temp, "settings 的整数串金额键同样 ×10000")
+
+	// 账本终态：16 条、head=16（不是 adopted-only 的悬空状态）。
+	var applied, maxVersion int64
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*), max(version) FROM public.schema_migrations`).Scan(&applied, &maxVersion))
+	require.Equal(t, int64(16), maxVersion, "账本 head 必须到 16")
+	require.Equal(t, int64(adoptable)+1, applied, "收养 %d 条 + 0016 一条", adoptable)
+}
+
+// requireInt 读一列 int64 并断言（本文件的小工具，避免再引一层 helper）。
+func requireInt(t *testing.T, db *sql.DB, query string, want int64, label string) {
+	t.Helper()
+	var got int64
+	require.NoError(t, db.QueryRowContext(context.Background(), query).Scan(&got), label)
+	require.Equal(t, want, got, "%s", label)
+}
+
 // R3-Tf：账本空但 settings.schema_version 有值 ⇒ 判定「账本丢失」并拒绝，不能把
 // 一个有版本记录的库静默收养成基线。
 func TestAdoptRejectsLedgerLostSchemaVersion(t *testing.T) {
@@ -946,7 +1063,9 @@ func TestAdoptRejectsLedgerLostSchemaVersion(t *testing.T) {
 	execScript(t, db, `INSERT INTO public.settings (key, type, value, updated_at)
 VALUES ('schema_version', 'string', '1', now());`)
 
-	_, err = Adopt(ctx, db, AdoptOptions{Snapshot: headSnapshotTag(t)})
+	// 必须用**可收养**的 tag 才能走到「账本丢失」这条判据：head 若是停机型数据迁移，
+	// 会在更早的守卫处就被拒（那是另一条用例 TestAdoptRefusesZeroInstanceDataMigration）。
+	_, err = Adopt(ctx, db, AdoptOptions{Snapshot: lastAdoptableTag(t)})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "ledger lost")
 	require.Contains(t, err.Error(), `schema_version="1"`)

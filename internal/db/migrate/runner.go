@@ -532,8 +532,10 @@ func (r *runner) adopt(ctx context.Context, opts AdoptOptions) (AdoptResult, err
 	if zero := needsZeroInstances(); containsVersion(zero, target) {
 		return AdoptResult{}, fmt.Errorf(
 			"migrate: refusing to adopt %s: version %04d is a data migration that requires zero instances "+
-				"(adopting it would record it as applied while the data still holds the old unit) — adopt %s first, then run `-migrate up`",
-			opts.Snapshot, target, fmt.Sprintf("%04d", target-1))
+				"(adopting it would record it as applied while the data still holds the old unit) — adopt %s first, then run `-migrate up` "+
+				"(that path is only correct while the data is still in the OLD unit; if the ledger was lost after %04d already ran, "+
+				"restore it from backup instead — re-running up would scale an already-scaled table again)",
+			opts.Snapshot, target, fmt.Sprintf("%04d", target-1), target)
 	}
 	want, err := Snapshot(opts.Snapshot)
 	if err != nil {
