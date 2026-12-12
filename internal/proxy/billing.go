@@ -73,8 +73,12 @@ func forceServiceTier(body []byte, tier string) []byte {
 // applyMultiplier 价格倍率应用（用户拍板：整单 round-half-up）：
 // (cost×m + 5000)/10000。m==10000（×1 未设置/组默认）恒等短路——默认路径
 // 逐指令等价零 round 偏差（函数可内联）。m==0 → cost 0（免费，不扣费）。
-// 溢出安全：cost 单位正常 ≤1e7 量级（恶意 token 经 cost.go 溢出钳制后仍
-// ≤ MaxInt64/1e6）× 倍率上限 1e5 → 远小于 MaxInt64。
+// 溢出安全：token/按次分量经 `billing/cost.go` 的钳制后 cost ≤ 5e11 单位（≈$500/请求），
+// ×倍率上限 1e5 ≤ 5e16，离 MaxInt64（9.2e18）还有 ~184× 余量。**唯一贴着边的是
+// 生图路径**：它的天花板是 cost.go 的 `imageTotalCap = MaxInt64/100_000`（= 92233720368547
+// 单位），×1e5 = 9223372036854700000，距 MaxInt64 只剩 75,807；再扣掉本函数 round-half-up
+// 的 +5000 后**余量 70,807**。那个 1e5 的除数就是为这条乘积留的 ⇒ 这里的「倍率余量」与
+// cost.go 是同一个不变量，别单独改任一侧：抬高倍率上限或抬高 imageTotalCap 都必须同步重算。
 func applyMultiplier(cost int64, m int) int64 {
 	if m == 10000 {
 		return cost

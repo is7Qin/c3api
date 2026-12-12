@@ -40,7 +40,7 @@ func seedPendingOrder(t *testing.T, fs *fakeStore, userID int64) *domain.Order {
 		OutTradeNo: "P20261112010101ABCDEFGHJK", UserID: userID,
 		Provider: domain.ProviderEpayV2, AccountKey: "epay_main",
 		Status: domain.OrderStatusPending,
-		// 1.00 USD：credit_milli = 100*1000；pay_minor = 7200（@7.2）。
+		// credit_milli 是单位（1e-9 USD）快照值，pay_minor 是货币分（@7.2 ⇒ 7200 = 72.00 CNY）。
 		CreditMilli: 100_000, PayMinor: 7200, Currency: "CNY", RateMicro: 7_200_000,
 		PayType: "alipay", CreatedAt: now, ExpiresAt: now.Add(30 * time.Minute),
 	}

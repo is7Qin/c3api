@@ -39,7 +39,7 @@ func pgOrderFor(outTradeNo string, status domain.OrderStatus) *domain.Order {
 		Provider:    domain.ProviderEpayV2,
 		AccountKey:  "pg_order_account",
 		Status:      status,
-		CreditMilli: 100_000,
+		CreditMilli: 100_000, // 单位（1e-9 USD）；本用例只验读写往返
 		PayMinor:    720,
 		Currency:    "CNY",
 		RateMicro:   7_200_000,

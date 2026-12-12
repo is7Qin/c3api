@@ -26,7 +26,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList } from '@/components/ui/combobox'
-import { browserTimeZone, fmtMultiplier, fmtTTFT, formatCost, formatDateTime, localOffsetSuffix, toRFC3339, truncate } from '@/components/fmt'
+import { browserTimeZone, fmtMultiplier, fmtTTFT, formatCost, formatDateTime, formatUSD, localOffsetSuffix, toRFC3339, truncate } from '@/components/fmt'
 import { StatsWindowNotice } from '@/components/stats-window-notice'
 import { compositeMaxSpanSeconds } from '@/lib/stats-capabilities'
 import { cacheHitRate } from '@/lib/stats-cache'
@@ -378,7 +378,7 @@ export default function Stats() {
                       <TableCell className="text-right tabular-nums">{r.CacheReadTokens ?? 0}</TableCell>
                       <TableCell className="text-right tabular-nums">{r.CacheCreationTokens ?? 0}</TableCell>
                       <TableCell className="text-right tabular-nums">{r.TotalTokens ?? 0}</TableCell>
-                      <TableCell className="text-right tabular-nums">{`$${(r.Cost ?? 0).toFixed(4)}`}</TableCell>
+                      <TableCell className="text-right tabular-nums">{r.Cost ? formatUSD(r.Cost) : '$0'}</TableCell>
                     </TableRow>
                   ))}
             </TableBody>
