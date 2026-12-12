@@ -16,6 +16,11 @@
   不要在别处写第二份。
 - **`inLine` 续片状态机**：跨 chunk 的事件行拼接在这里；改了要跑全量中继测试。
 - **池化复用 buffer**，热路径零额外分配为目标。
+- **`PayloadError` 命中路径不是零增长**：新增 `Code` 字段让 `PayloadError` 结构体大
+  48 B ⇒ 命中路径 **+48 B/op**（`BenchmarkAsPayloadErrorLargeHit` 实测 8328 → 8376 B/op；
+  **分配事件数不变**，`TestAsPayloadErrorHitAllocs` 各档与 BASE 同值）。**未命中路径
+  仍是 0 B/0 allocs**（`TestAsPayloadErrorMissAllocs` 三例）——别把「热路径零额外分配」
+  读成「命中路径也零增长」。
 - **`PayloadError.Code` 只服务网关侧归类**（spec `inband-input-error-kind`）：取值是内层
   `error.code` 优先、缺失回退顶层 `code`（与 type/message 同一条回退口径），**不参与命中
   判定**（内层只有 code 的空对象仍判 nil——判据与 BASE 逐字一致）。本包**不持有任何码集**、

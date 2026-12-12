@@ -49,7 +49,9 @@
   `codexsdk.UpstreamStatusForCode` 的**唯一转发入口**。本包（以及 proxy）**禁止**持有
   任何码集副本、禁止自己写 status↔档位的第二套映射——码表只有 SDK 里的一份
   （`upstreamInputStatusCodes`，当前 6 个输入内容类码 ⇒ 400），网关只消费结论。
-  `ok=false`（含空码、未知码、大小写不匹配的已知码以外的全部输入）是**正常返回值**，
+  `ok=false` = 空码 / 未知码 / 任何不在表内的输入；**表内码的大小写变体照常命中**
+  （SDK 侧已 `strings.ToLower` 归一，别把 `ok=false` 读成「大小写不同就不命中」）。
+  `ok=false` 是**正常返回值**，
   调用方必须退回 BASE 口径（5xx + 保留换号），**不得**把 0 当成功状态、也不得把未知码
   猜成 4xx。这是本包存在的结构性理由：`internal/proxy` 的 `boundary_gate_test.go` 只
   允许本包 import `codexsdk`，proxy 要查码表只能经这里。
