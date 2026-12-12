@@ -75,9 +75,11 @@ func TestPGOrgMembersActiveUserUnique(t *testing.T) {
 
 	second, err := f.repos.CreateOrganization(ctx, "other", f.owner.ID)
 	require.NoError(t, err)
-	// 同一用户进第二个组织：部分唯一索引 org_members_active_user 结构性拒绝。
+	// 同一用户进第二个组织：部分唯一索引 org_members_active_user 结构性拒绝，
+	// 仓储把它归一成 ErrConflict（service 的 mapRepoErr 据此映射 409——绝不能
+	// 沿 raw SQL 直穿成 500）。
 	_, err = f.repos.ReplaceOrgMembers(ctx, second.ID, f.owner.ID, []int64{f.owner.ID})
-	requirePGCode(t, err, "23505", "owner 已在一个组织里 active ⇒ 不得再次 active 入组")
+	require.ErrorIs(t, err, repository.ErrConflict, "owner 已在一个组织里 active ⇒ 不得再次 active 入组（409 语义）")
 
 	// 软移除后同一用户可进第二个组织（removed 行不占名额）。
 	_, err = f.repos.ReplaceOrgMembers(ctx, f.org.ID, member.ID, []int64{member.ID})

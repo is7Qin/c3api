@@ -26,11 +26,13 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/is7qin/c3api/internal/domain"
 )
@@ -137,7 +139,7 @@ func (r *OrgRepo) CreateOrganization(ctx context.Context, name string, createdBy
 		`INSERT INTO public.organizations (name, created_by) VALUES ($1, $2)
 		 RETURNING id, name, status, created_by, created_at, updated_at`, []any{name, createdBy})
 	if err != nil {
-		return nil, fmt.Errorf("create organization: %w", err)
+		return nil, orgWriteErr("create organization", err)
 	}
 	defer rows.Close()
 	if !rows.Next() {
@@ -177,7 +179,7 @@ func (r *OrgRepo) PatchOrganization(ctx context.Context, id int64, name *string,
 			fmt.Sprintf(" WHERE o.id = $%d", len(args))+
 			` RETURNING id, name, status, created_by, created_at, updated_at`, args)
 	if err != nil {
-		return nil, fmt.Errorf("patch organization: %w", err)
+		return nil, orgWriteErr("patch organization", err)
 	}
 	defer rows.Close()
 	if !rows.Next() {
@@ -450,7 +452,29 @@ func (r *OrgRepo) query(ctx context.Context, query string, args []any) (*entsql.
 func (r *OrgRepo) exec(ctx context.Context, query string, args []any, what string) error {
 	exe := &entSettleTx{drv: r.driver}
 	if _, err := exe.ExecAffected(ctx, query, args); err != nil {
-		return fmt.Errorf("%s: %w", what, err)
+		return orgWriteErr(what, err)
 	}
 	return nil
+}
+
+// orgWriteErr 把组织写面的 PG 约束违反归一成 ErrConflict（spec §9.1「冲突 = 409」）：
+// 沿 raw SQL 直穿会让 service 的 mapRepoErr 认不出来、handler 落 500。
+//
+//   - 23505：两个部分唯一索引（`org_members_active_user` = 用户已在另一个组织里
+//     active；`org_members_one_owner` = 组织已有 active owner）与并发替换撞索引；
+//   - 23503：外键（请求体引用的 user/group 在 service 校验后消失的竞态，或
+//     `created_by` 接线错误）。对客户端同样是「与当前持久状态冲突」而不是内部错误。
+//
+// 判定复用同包的 isUniqueViolation（先例 supplier_business_repo.go），不另造一份。
+func orgWriteErr(what string, err error) error {
+	if isUniqueViolation(err) || isForeignKeyViolation(err) {
+		return fmt.Errorf("%w: %s", ErrConflict, what)
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
+// isForeignKeyViolation 判 PG 外键违反（23503）。
+func isForeignKeyViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23503"
 }
