@@ -318,13 +318,27 @@ var errCountTokensUnsupported = errors.New("count tokens unsupported by upstream
 //   - 凭据面缺陷与传输层中断仍然是**终态**（见下方两处注释的理由）。
 type geminiCountTokensAttempt struct{ p *Proxy }
 
-func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWriter, _ *http.Request, _ string, _ int64, _ time.Time, sel *api.Selection, _ string, body []byte, _ attemptState) (int, []byte, http.Header, bool, error) {
+func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Request, _ string, _ int64, _ time.Time, sel *api.Selection, _ string, body []byte, _ attemptState) (int, []byte, http.Header, bool, error) {
 	// 模板级能力判定**逐跳**（spec §14-E10 + backlog-cleanup-2 §4 S1.5）：只能看
 	// 当前这一跳选中的账号模板。custom 模板可以把动作写死
 	// （`v1beta/models/{model}:generateContent`、或静态 `models/fixed:generateContent`），
 	// 写面只校验字符集/长度、不校验占位符 ⇒ 不拦的话 countTokens 会被展开成**写死
 	// 的动作**打到上游：客户端以为在计数、上游收到的是生成请求（比拒绝更坏）。
 	if !domain.UpstreamPathExpandsAction(sel.CredentialType, sel.Upstream) {
+		// 逐跳留一行痕迹（A/B 次要 2）：哨兵跳**不落** attempt_logs/err_logs、
+		// 不加 `cap_count_tokens_unsupported`（那是「整个请求无跳可用」的计数），
+		// 于是「某个模板扛不住这个动作、每请求烧一跳」在运维面完全不可见。日志是
+		// 唯一观测点：字段沿用既有 gemini 面（`gemini_drop` 固定值），计数语义
+		// 不变（仍只在 `geminiCountTokensFailClosed` +1）。
+		if a.p.log.DebugEnabled() {
+			a.p.log.Debug("gemini countTokens unsupported hop",
+				logx.String("gemini_action", geminiActionCountTokens),
+				logx.String("gemini_drop", geminiCountTokensDropValue),
+				logx.String("gemini_lane", geminiLane(true)),
+				// 归因只到**模板**（哪个模板承载不了这个动作）——与 body sjson
+				// 残余失败的 WARN 同口径（`template_id` + 格式），不带账号/凭据。
+				logx.Int64("template_id", sel.TemplateID))
+		}
 		return 0, nil, nil, false, errCountTokensUnsupported
 	}
 	cred, err := a.p.credentialFor(sel)
@@ -336,6 +350,13 @@ func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWrit
 		// 还会从固定文案变成传输层原文。也不复用 `handleSelectError`（B-M2：
 		// 那个分类器的 default 分支给 429 + 「group not found」，状态与文案双错）。
 		writeGeminiEnvelope(w, http.StatusBadGateway, "upstream credential unavailable")
+		// 终态写出**必须**归还并发槽（A/B 阻塞 2）：首跳由 `handleGeminiCountTokens`
+		// 的 `defer leaseGuard(sel)` 兜底，但第 ≥2 跳的 sel 是本 attempt 拿到的，
+		// 骨架只在「可重试换号」与 panic 路径上释放——终态出口不释放就会每次
+		// 「失败后换跳成功/终止」永久吃掉目标账号一个槽（烧满 MaxConcurrency
+		// 即整组不可用，直到重启）。`Release` 幂等（CAS 一次），与 leaseGuard
+		// 重复是 no-op。
+		sel.HandleOrDetached().Release()
 		return 0, nil, nil, true, nil
 	}
 	// 出网：唯一展开器的 countTokens 动作 + `x-goog-api-key` + 唯一非流出栈
@@ -344,7 +365,7 @@ func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWrit
 	data, code, upstreamBody, err := a.p.rawJSON(ctx, sel,
 		domain.ExpandUpstreamPathAction(sel.CredentialType, sel.Upstream, sel.Model, domain.UpstreamActionCountTokens),
 		"x-goog-api-key", cred,
-		a.p.bodyPatch(sel, patchKeyGemini, body), nil,
+		a.p.bodyPatch(sel, patchKeyGemini, body), r.Header,
 		headerDecorator(sel, patchKeyGemini, cred))
 	if err != nil {
 		// 传输层中断（rawJSON 已用 markGatewayBudget 打标记）：归一表与流内错误
@@ -356,6 +377,7 @@ func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWrit
 		// 价值（B-M1 归一口径）。故保持终态写出、逐字节不变。
 		status := geminiTransportStatus(errors.Is(err, errGatewayUpstreamTimeout))
 		writeGeminiEnvelope(w, status, "upstream request failed")
+		sel.HandleOrDetached().Release() // 终态出口归还并发槽（同上，幂等）
 		return 0, nil, nil, true, nil
 	}
 	if code != 0 {
@@ -367,6 +389,8 @@ func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWrit
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+	// 成功出口同样归还并发槽（同上，幂等）：第 ≥2 跳成功时没人替它释放。
+	sel.HandleOrDetached().Release()
 	return 0, nil, nil, true, nil
 }
 
