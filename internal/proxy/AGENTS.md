@@ -7,7 +7,11 @@
 
 - `router.go` `AIRouter(p)` 挂 `/v1/*`；`forward_*.go` 是各格式 HTTP 面（`HandleChat` /
   `HandleResponses` / `HandleAnthropic` / `HandleImages*` / `HandleSearch` / `HandleModels`），
-  `caller_responses_ws.go` `HandleResponsesWS` 是 WS 面。
+  `caller_responses_ws.go` `HandleResponsesWS` 是 WS 面；两个模型列表端点共用
+  `models.go` 的 `lookupGroupModels`（鉴权快照 → `scheduler.GroupModels`，**零 DB 零上游**，
+  不写错误信封 ⇒ 各自按自己的格式写出），`gemini_models.go` 是 google 形状的
+  `HandleGeminiModels`（`GET /v1beta/models`）/ `HandleGeminiModel`（`GET
+  /v1beta/models/{model}`）。
 - **Gemini 原生协议客户端面**（spec `gemini-client-chat` T1）：`router.go` 只注册带
   `:action` 后缀的具体路径——`/v1beta/models/{model}:generateContent`、
   `:streamGenerateContent`（T1）与 `:countTokens`（spec `gemini-native-passthrough` §5.3 S2）
@@ -92,6 +96,20 @@
   **禁止**复制 `readGeminiFormatBody`/`geminiUpstreamPath`/`geminiUsage`/
   `geminiFrameWriter`；`count_tokens_unsupported` 也**不得**改写成 protoconv 的
   `<方向>|<面>|<字段>` 丢弃键（本切片禁止动 `internal/protoconv/**`）。
+- **Gemini 发现面**（spec `gemini-native-passthrough` §5.4 S2，`gemini_models.go`）：
+  `GET /v1beta/models`（models.list）与 `GET /v1beta/models/{model}`（models.get）。
+  数据源与 `/v1/models` **同一份**（`lookupGroupModels`：组快照 routes 去重排序，
+  A8 要求集合相同），**不按客户端格式过滤**（gemini 客户端能通过 `:generateContent`
+  到达组里的全部模型，过滤只会让 SDK 看不见它们）；**零上游、零 DB、零 usage**。
+  wire 是 google 形状：`{"models":[{name:"models/<id>",displayName:"<id>",
+  supportedGenerationMethods:["generateContent","streamGenerateContent","countTokens"]}]}`；
+  单查命中回 Model **单对象**（不包 `models`），未命中 404 google 信封
+  `model not found`；`pageSize`/`pageToken` **忽略**（内存集合有界，不回 nextPageToken）；
+  空组 200 + `models: []`；组不存在/快照未加载 404（对齐 `errGroupNotFound`）。
+  `name` 恒带 `models/` 前缀（google 资源名），入站 `{model}` 是**单段** id——
+  `/v1beta/models/models/x` 双段形态由路由层 404（不另开歧义入口）。两个端点都先过
+  `normalizeGeminiAuth`（`x-goog-api-key` / `?key=` 归一）。**禁止**改 `/v1/models`
+  的响应字节：共享内核抽取必须零行为变化（`gemini_models_test.go` 逐字节钉住）。
 - `pipeline.go`：`guardPipeline`（鉴权→quota→余额预检→两级并发门→限流）与
   `failoverLoopWithPlan`（共享 failover 骨架，`attemptState` 按值传入）。
 - `caller.go`：`handleFormat`（四种 REST 格式共享入口）→ `handleFormatWith`（+ `formatParams`，

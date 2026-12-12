@@ -57,11 +57,17 @@ func bearerKey(r *http.Request) string {
 	return strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 }
 
+// upstreamKey 取上游凭据（审计归因 + 注入面共用的唯一判据）：三类凭据头都要认。
+// gemini 车道只发 `x-goog-api-key`（既没有 Authorization 也没有 x-api-key），
+// 少了这一支它的请求在 /_audit 里会归因成空 key、注入面也永远打不中。
 func upstreamKey(r *http.Request) string {
 	if key := bearerKey(r); key != "" {
 		return key
 	}
-	return strings.TrimSpace(r.Header.Get("x-api-key"))
+	if key := strings.TrimSpace(r.Header.Get("x-api-key")); key != "" {
+		return key
+	}
+	return strings.TrimSpace(r.Header.Get("X-Goog-Api-Key"))
 }
 
 var audit auditLog

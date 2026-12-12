@@ -39,7 +39,10 @@ func AIRouter(p *Proxy) http.Handler {
 	})
 	// Gemini 原生协议客户端面（spec gemini-client-chat §4.2）：**只**注册两个带
 	// `:action` 后缀的具体路径。裸 `/v1beta/models/{model}` 实测会把 `:countTokens`
-	// 吞进 `{model}`（chi v5.3.1），故不注册——该形态落到 AIHandler 的 NotFound。
+	// 吞进 `{model}`（chi v5.3.1）——**动作面**因此绝不能注册裸路径；动作面的 404
+	// 交给 AIHandler 的 NotFound。发现面（spec gemini-native-passthrough §5.4）是
+	// 另外两条 GET（见本函数末尾）：它与动作面不冲突——`/v1beta/models/{model}`
+	// 的 GET 与 `…/{model}:generateContent` 的 POST 方法不同、尾段不同。
 	r.Post("/v1beta/models/{model}:generateContent", func(w http.ResponseWriter, req *http.Request) {
 		p.handleGemini(w, req, false)
 	})
@@ -68,5 +71,16 @@ func AIRouter(p *Proxy) http.Handler {
 	// GET /v1/models（OpenAI 兼容模型列表）：user API key 鉴权；端点冷面——
 	// 快照读零 DB（models.go）。
 	r.Get("/v1/models", p.HandleModels)
+	// Gemini 发现面（spec gemini-native-passthrough §5.4 S2，google `models.list` /
+	// `models.get`）：与 `/v1/models` 同一个快照数据源，只是 wire 形状是 google 的
+	// `models[]`。**不注册** `models/*` 双段形态（`/v1beta/models/models/x` 落到
+	// AIHandler 的 NotFound——资源名带前缀的路径在 google 里等价于单段 id，本仓
+	// 不另开一条会歧义的入口）。
+	//
+	// 注意与动作面的优先级：`GET /v1beta/models/{model}` 会匹配
+	// `/v1beta/models/gemini-2.5-pro:countTokens` 这类 GET（`{model}` 吞掉后缀），
+	// 但动作面只有 POST——GET 形态不是任何客户端的契约，按单查 404 处理即可。
+	r.Get("/v1beta/models", p.HandleGeminiModels)
+	r.Get("/v1beta/models/{model}", p.HandleGeminiModel)
 	return r
 }

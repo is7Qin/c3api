@@ -125,6 +125,13 @@ func (g *geminiUpstream) srv(t *testing.T) *httptest.Server {
 	return srv
 }
 
+// callCount 上游调用次数（S2 的「零上游」断言用；`last` 只在确有调用时可调）。
+func (g *geminiUpstream) callCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls
+}
+
 func (g *geminiUpstream) last(t *testing.T) (string, http.Header, []byte) {
 	t.Helper()
 	g.mu.Lock()
@@ -170,10 +177,15 @@ func TestGeminiRoutesHit(t *testing.T) {
 	ai.ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:streamGenerateContent", geminiBody))
 	require.Equal(t, http.StatusOK, rec.Code, "streamGenerateContent 路由必须命中：%s", rec.Body.String())
 
-	// 裸 `/v1beta/models/{model}` 不注册（chi 会把 `:countTokens` 吞进 {model}）。
+	// 裸 `/v1beta/models/{model}` **不是动作路由**：T1 时它落到 NotFound（404）；
+	// S2 注册了同路径的 GET（发现面 models.get，spec §5.4）⇒ POST 现在是 405。
+	// 两条断言等价的部分是**红线**：POST 裸路径绝不能被当成 `{model}` 通配吞下
+	// （否则 `:countTokens` 在 GET 动作面/未来动作上会被静默降级成普通生成）。
+	before := up.callCount()
 	rec = httptest.NewRecorder()
 	ai.ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro", geminiBody))
-	require.Equal(t, http.StatusNotFound, rec.Code, "裸 models 路径必须 404（不得注册通配）")
+	require.Equal(t, http.StatusMethodNotAllowed, rec.Code, "裸 models 路径的 POST 必须 405（不得注册通配）")
+	require.Equal(t, before, up.callCount(), "405 零上游调用：裸路径不得被当成动作")
 }
 
 // --- A5：鉴权归一 ---
