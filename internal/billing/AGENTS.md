@@ -55,10 +55,10 @@
 标记**同事务原子**（每窗口一次往返）。`runSettleStmt` 的 `marked == batch` 比对守卫 →
 `errConcurrentMark`，堵"锁丢失导致双扣"。计数不齐 ⇒ 整事务回滚重放。
 
-## 付款主体决议、资金域快照与第四车道（P3，spec 2026-12-12-org-shared-balance）
+## 付款主体决议、资金域快照与第三车道 phase（P3，spec 2026-12-12-org-shared-balance）
 
 - **`ResolvePayer` 是全仓唯一 payer 决议**（`payer.go`；proxy/service/handler 禁止复制这段
-  真值表）：policy 域 `hasOrgs` 闸门（一次 atomic load）→ 慢体 3 次 map 读（政策域成员 +
+  真值表）：政策域 `hasOrgPolicy` 闸门（一次 atomic load）→ 慢体 3 次 map 读（政策域成员 +
   资金域成员 + 钱包）。**行序不可交换**（spec §5 冻结）：
   ① 无组织 / 非成员 ⇒ `(0,true)` 个人；
   ② `use_org_balance==false` ⇒ `(0,true)` 个人——**这一行必须先于 kill switch**：它是成员的
@@ -68,14 +68,23 @@
   ③ `orgActive==false`（kill switch，**政策域单一产出方**）/ 无钱包 / `balance<=0` /
   `!BudgetGate` ⇒ `(0, fallback_personal)`；
   ④ 其余 ⇒ `(orgID,true)`。
-  **资金视图 nil + 成员 ⇒ fail-closed `(0,false)`**（402）：fail-open 会静默扣成员个人余额
-  （S-N2）。`BudgetGate(limit,used)`=「0=不限 / used<limit」（两态，在途允许超额）。
+  **两个视图未装载都 fail-closed**：资金视图 nil + 成员 ⇒ `(0,false)`（402，fail-open 会
+  静默扣成员个人余额）；**政策域从未成功装载**（`policyLoaded==false`）而资金域证明该用户是
+  成员 ⇒ 同样 `(0,false)`——空政策视图**不得**被读成「没有组织」（S-N2 的第二个入口）。
+  政策域首载失败更早一步：启动装配期 `ReloadMultipliersStrict` 返回 error ⇒ 组合根 fail-fast
+  拒绝启动（AX4）；运行期装载失败只 WARN + 保留上一份成功快照。
+  命名对照（AX4）：政策域谓词 = `hasOrgPolicy`（有 active 成员），资金域谓词 = `HasOrgFunds`（有
+  任何组织记录）——语义相反，**不得合并**（旧名 `hasOrgs`/`HasOrgs` 只差大小写）。
+  `BudgetGate(limit,used)`=「0=不限 / used<limit」（两态，在途允许超额）。
   `len(fm)==0`（两域快照竞态）按个人 fail-open，是已知观察项（spec 裁决记录）。
 - **两域两个指针、单写者**：政策域在既有 `multipliers` 快照里（唯一写者 =
   `ReloadMultipliers`，在 `writeMu` 内整表换指针）；资金域是独立
   `atomic.Pointer[orgFundView]`（**第三指针**），唯一写者 = `OrgFundLoader` worker
-  （`org_fund_loader.go`：10s 循环 + `ReloadMultipliers` 末尾 `orgFundKick` 单槽非阻塞触发，
-  装载失败 WARN + 保留旧视图，绝不阻塞用户余额快照发布）。`Reload`（10s 余额刷新）**不查
+  （`org_fund_loader.go`：10s 循环 + `ReloadMultipliers` 末尾 `orgFundKick` 单槽非阻塞触发 +
+  管理面钱包写成功后的显式 `RequestOrgFundReload`（AX5：把「充值后 ≤10s 仍 402」收敛到一次
+  装载），装载失败 WARN + 保留旧视图，绝不阻塞用户余额快照发布）。`Stats()` 暴露
+  `Attempts/Successes/ConsecutiveFailures/LastSuccess/LastError`（AX4，照 supplier.ViewLoadStats
+  先例：资金域装载故障从「只有一行 WARN」变成可观测事实）。`Reload`（10s 余额刷新）**不查
   org SQL**（spec §10）。
   **`SetOrg` 与 `Set` 必须分离**：`SetOrg` 只原地刷新 `wallets[orgID]` 的条目（O(1) Store，
   结算后预检新鲜度）；`Set` 只动用户余额。**禁止把 org id 喂 `Balances.Set`**——org id 与
@@ -83,19 +92,22 @@
   `TestDrainOrgSettlementRefreshesWalletNotUser`）。
 - **org 结算是 `consumeBatchFiltered` 的第三个 phase，不是第二个循环**（K7 冻结）：
   `drain.go` 的形状是 `settleLaneParallel(balance) → settleLaneParallel(fefo) →
-  if f.bal.HasOrgs() { settleOrgLaneParallel(ctx, &failedOrg) } → sweepZeroCost`，与用户两车道
+  if f.bal.HasOrgFunds() { settleOrgLaneParallel(ctx, &failedOrg) } → sweepZeroCost`，与用户两车道
   共用同一 drain 循环、`flushMu`/在途屏障、失败桶抑制（`failedOrg` 下周期重试）与
-  `batchController` 族；`hasOrgs==false` 时整段跳过（一次 atomic load ⇒ 未启用零 SQL、零
+  `batchController` 族；`HasOrgFunds()==false` 时整段跳过（一次 atomic load ⇒ 未启用零 SQL、零
   goroutine）。**禁止起第二个 drain 循环**（会复制在途屏障/失败抑制/停机排空序）。
-  `hasOrgs` 语义 = 存在**任何**组织记录（钱包行非空），**不得**收窄成「存在 active 组织」：
+  **nil 与「真空」可区分**（AX4）：`OrgFundViewLoaded()==false` = 资金域从未装载（org 车道
+  停摆，账单永远不结算）⇒ 打**一次** WARN（`orgLaneStalled` 边沿门，不刷屏）；true +
+  `HasOrgFunds()==false` = 真空（无任何组织记录）= 正常未启用路径，静默跳过。
+  `HasOrgFunds` 语义 = 存在**任何**组织记录（钱包行非空），**不得**收窄成「存在 active 组织」：
   组织全部 disabled 时存量未结算 org 行仍必须由 org 车道消费。org 车道用**独立 summary
   类型**（`domain.OrgSettlementSummary`）+ 独立并行函数 `settleOrgLaneParallel`（K7 想要
   共用 `settleLaneParallel`，实现因 summary 类型不同写成同构变体——这是已登记的 P2 结构
   偏离，不是新自由；改它必须保持桶键/失败抑制/汇总同形）。
 - **锁序（K7′，P3 真库裁决冻结）**：`org_wallets → organizations(FOR KEY SHARE) →
   org_members → users`（`users` 永远最后）。两条**成对**落地形态（缺一仍死锁）：
-  ① 结算语句 `settleOrgSQL` 里的 `org_pre AS MATERIALIZED (SELECT … FROM organizations …
-  FOR KEY SHARE)`，且 `budgeted` 必须依赖它（`AND (SELECT COUNT(*) FROM org_pre) >= 0`）；
+  ① 结算语句 `settleOrgSQL` 里的 `org_lock_anchor AS MATERIALIZED (SELECT … FROM organizations …
+  FOR KEY SHARE)`，且 `budgeted` 必须依赖它（`AND (SELECT COUNT(*) FROM org_lock_anchor) >= 0`）；
   ② 成员类资金事务首语句 `LockOrganization`（service `orgFundPolicyTx`：budget reset / 成员
   开关额度；P4 软删/邀请同形）。
   **禁止依赖外键/触发器顺带取 `organizations`**：`org_balance_logs.org_id` 的 FK 锁由 AFTER

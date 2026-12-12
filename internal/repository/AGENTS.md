@@ -127,9 +127,13 @@
   约束：`covered` 的 FROM 必须 `wallet_totals t JOIN wallet_pre p ON p.org_id = t.oid`
   （漏 JOIN = 42P01）、`wallet_pre` 必须 `FOR UPDATE`（不加锁并发 credit 造假阳
   `settle_arrears`）、shortfall 用 `GREATEST(t.delta - p.old_balance, 0)`（RETURNING
-  的 balance 是更新后值）、`org_pre AS MATERIALIZED … FOR KEY SHARE` 必须存在且被
+  的 balance 是更新后值）、`org_lock_anchor AS MATERIALIZED … FOR KEY SHARE` 必须存在且被
   `budgeted` 依赖（把 organizations 的锁提前到 members 之前 = settle × replace 无环的
   唯一落地形态）。幽灵（钱包行缺失）只标记+计数+WARN，绝不回落成员个人。
+  `writeOrgWallet` 用 `RETURNING updated_at` 回填**本次写入后**的时间（admin wallet mutation
+  响应的 `updated_at` 是 required 契约字段；exec 不 RETURNING 会让 credit 回旧值、debit 回零值）。
+  `CheckOrgRollbackPrecondition` 是 0018 down 的**可执行**前置（active 组织数 + 未结算 org 行数都必须 0；
+  只读，回滚 runbook 调用），不再是 down.sql 里的一句散文。
 - **结算车道按 payer 正面白名单取批**（K7）：`settleBalanceSQL` / `settleFefoSQL` 的
   batch 谓词都有 `payer_kind IS NULL`——用户两车道只结算个人付款行，组织付款行属 P3
   的独立 org 车道。**不要**改成 `IS DISTINCT FROM 'org'`：新 kind 出现时必须显式决定
@@ -150,4 +154,3 @@
 ```bash
 go test ./internal/repository -count=1
 ```
-

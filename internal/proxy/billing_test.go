@@ -1244,7 +1244,7 @@ func (f fakeBalanceLoader) LoadOrgGroupMultipliers(ctx context.Context) ([]domai
 }
 
 // LoadOrgFunds / LoadOrgWallets 资金域（P3）：这些用例不涉及组织付款，恒返回空
-// ⇒ 资金域视图 hasOrgs=false / 无成员 ⇒ ResolvePayer 恒 (0,true) 个人（行为与
+// ⇒ 资金域视图 HasOrgFunds()==false / 无成员 ⇒ ResolvePayer 恒 (0,true) 个人（行为与
 // P2 的「无组织部署」等价）。
 func (f fakeBalanceLoader) LoadOrgFunds(ctx context.Context) ([]domain.OrgFundMember, error) {
 	return nil, nil

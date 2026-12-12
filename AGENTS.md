@@ -62,8 +62,8 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | `Relay`/`InferEventName` | func | pkg/sserelay/relay.go | 池化 SSE 中继；inLine 续片状态机 |
 | `Codex` | struct | internal/sdkbridge/codex.go:27 | codex SDK 适配：账号级缓存+fatal 回调+轮换；出站走 `egress.Client.Codex`（关自动 gzip）。有对话标识 → SDK 会话簿（`proxy.Deps.Conversations`，`codexRequestPrep`/`dialCodexWS`）合成身份，否则槽位身份（`Selection.IdentityFor`）；SDK 本地拒绝 `ErrInvalidRequestBody` → 客户端 400（`codex_local_reject.go`） |
 | `SettleBalanceBatch` / `SettleFefoBatch` | method | internal/repository/billing_settle.go:60/:67 | 双车道语句化结算：扣减+billed 标记同事务原子（每窗口一次往返）；`runSettleStmt` 的 marked==batch 比对守卫 → `errConcurrentMark` 堵锁丢失双扣 |
-| `SettleOrgBatch` | method | internal/repository/billing_settle.go:93 | org 车道结算（K7 第四 phase，`settleOrgSQL` 唯一语句）：A′ 部分覆盖+应收、`budgeted` 成员额度累加、`settle_arrears` 欠款流水；**K7′ 锁序** `org_wallets → organizations(FOR KEY SHARE) → org_members`，`org_pre AS MATERIALIZED` 是 `settle × ReplaceOrgMembers` 无环的唯一锚（见 `internal/billing/AGENTS.md` 锁序段） |
-| `ResolvePayer` | method | internal/billing/payer.go:70 | 全仓唯一 payer 决议（`hasOrgs` 闸门 + 慢体真值表）：`(0,true)` 个人 / `(orgID,true)` 组织 / `(0,false)` 组织不可用 ⇒ 402；行序「成员开关先于 kill switch」，资金视图 nil 时成员 fail-closed |
+| `SettleOrgBatch` | method | internal/repository/billing_settle.go:93 | org 车道结算（K7 第三个 phase，`settleOrgSQL` 唯一语句）：A′ 部分覆盖+应收、`budgeted` 成员额度累加、`settle_arrears` 欠款流水；**K7′ 锁序** `org_wallets → organizations(FOR KEY SHARE) → org_members`，`org_lock_anchor AS MATERIALIZED` 是 `settle × ReplaceOrgMembers` 无环的唯一锚（见 `internal/billing/AGENTS.md` 锁序段） |
+| `ResolvePayer` | method | internal/billing/payer.go:70 | 全仓唯一 payer 决议（政策域 `hasOrgPolicy` 闸门 + 慢体真值表）：`(0,true)` 个人 / `(orgID,true)` 组织 / `(0,false)` 组织不可用 ⇒ 402；行序「成员开关先于 kill switch」；两个视图未装载都 fail-closed（政策域首载失败另由启动期 `ReloadMultipliersStrict` fail-fast） |
 
 ## CONVENTIONS
 
