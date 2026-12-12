@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package service
+
+// 组织 owner 面（P4）的真库服务层门禁：
+//   - 邀请生命周期（create/resend/revoke/accept/decline + 惰性 expired）；
+//   - **抢注用例**：他人邮箱 accept 必须 404（登录邮箱 == email_normalized 的事务内校验）；
+//   - 转账服务面：in/out 双分录、request_key 幂等、余额不足 409、**fail-closed**
+//     （资金域未装配 ⇒ 503，绝不按 0 余额/按个人静默继续）；
+//   - 成员软删/额度重置/组织改名：审计行与失效面；
+//   - 邀请邮件渲染（EmailTemplateInvite 占位符）。
+//
+// 令牌：库内只存 sha256（明文只在邮件里）⇒ 测试需要「已知 token」时用仓储原语直接
+// 播种（与服务内部生成路径同为 sha256(hashCode)），不反推哈希。
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/settingssnap"
+	"github.com/is7qin/c3api/internal/testsupport/pgtest"
+)
+
+// newOrgOwnerPGService 造一个 org owner 面可用的最小 Service：
+//   - store = 真实仓储（PG）；
+//   - orgFundReload = 计数 hook（转账 fail-closed 判据的另一面）；
+//   - settings = 空快照（mail 未配置 ⇒ email_sent=false 路径）；
+//   - inv = 既有测试替身。
+func newOrgOwnerPGService(t *testing.T) (*Service, *repository.Repository, *pgx.Conn) {
+	t.Helper()
+	s, repos := newOrgPGService(t)
+	s.log = nil
+	s.settings = settingssnap.New(nil, nil)
+	s.orgFundReload = &countingOrgFundReloader{}
+	// 直连（与仓储同一个克隆库）：只用于读审计/状态等测试夹具断言（repository PG
+	// 用例同款特权；不为断言新增生产读面）。
+	conn, err := pgx.Connect(context.Background(), pgtest.Clone(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	return s, repos, conn
+}
+
+// tokenHashOf 明文 token → 库内 sha256 hex（与 service.hashCode 逐字同源）。
+func tokenHashOf(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// seedInvite 直接用仓储原语播种一条已知 token 的邀请（policyTx 形态）。
+func seedInvite(t *testing.T, repos *repository.Repository, orgID int64, emailNormalized, token string, expiresAt time.Time) *domain.OrgInvite {
+	t.Helper()
+	var inv *domain.OrgInvite
+	require.NoError(t, repos.WithTx(context.Background(), func(tx repository.TxStore) error {
+		if err := tx.LockOrganization(context.Background(), orgID); err != nil {
+			return err
+		}
+		var err error
+		inv, err = tx.CreateOrgInvite(context.Background(), orgID, emailNormalized, tokenHashOf(token), 1, expiresAt)
+		return err
+	}))
+	return inv
+}
+
+// createOrgUser 建一个用户（email 原样存储——注册/登录不折叠邮箱，折叠只发生在邀请面）。
+func createOrgUser(t *testing.T, repos *repository.Repository, email string) *domain.User {
+	t.Helper()
+	u, err := repos.CreateUser(context.Background(), &domain.User{
+		Email: email, PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	return u
+}
+
+// ownerFixture 建 owner + 另一个用户 + 组织（owner 是 active owner 成员）。
+type ownerFixture struct {
+	owner *domain.User
+	other *domain.User
+	org   *domain.Organization
+}
+
+func newOwnerFixture(t *testing.T, s *Service, repos *repository.Repository, suffix string) ownerFixture {
+	t.Helper()
+	f := ownerFixture{
+		owner: createOrgUser(t, repos, "owner-"+suffix+"@example.com"),
+		other: createOrgUser(t, repos, "other-"+suffix+"@example.com"),
+	}
+	org, err := s.CreateOrganization(context.Background(), "org-"+suffix, f.owner.ID)
+	require.NoError(t, err)
+	f.org = org
+	_, err = s.ReplaceOrgMembers(context.Background(), org.ID, f.owner.ID, []int64{f.owner.ID})
+	require.NoError(t, err)
+	return f
+}
+
+// inviteStatus 直读邀请状态（测试夹具断言终态）。
+func inviteStatus(t *testing.T, conn *pgx.Conn, inviteID int64) string {
+	t.Helper()
+	var status string
+	require.NoError(t, conn.QueryRow(context.Background(),
+		`SELECT status FROM org_invites WHERE id = $1`, inviteID).Scan(&status))
+	return status
+}
+
+// orgAuditCount 审计行数（action="" = 全部）。
+func orgAuditCount(t *testing.T, conn *pgx.Conn, orgID int64, action string) int64 {
+	t.Helper()
+	var n int64
+	if action == "" {
+		require.NoError(t, conn.QueryRow(context.Background(),
+			`SELECT count(*) FROM org_audit_log WHERE org_id = $1`, orgID).Scan(&n))
+		return n
+	}
+	require.NoError(t, conn.QueryRow(context.Background(),
+		`SELECT count(*) FROM org_audit_log WHERE org_id = $1 AND action = $2`, orgID, action).Scan(&n))
+	return n
+}
+
+// TestPGOrgInviteLifecycle 邀请状态机：pending → accepted / declined / revoked /
+// expired；resend 复用同一 pending 行；重复邀请 409；**他人邮箱 accept 404**。
+func TestPGOrgInviteLifecycle(t *testing.T) {
+	ctx := context.Background()
+	s, repos, conn := newOrgOwnerPGService(t)
+	f := newOwnerFixture(t, s, repos, "invites")
+
+	// —— 创建（service 路径）+ 重复 409 + email_sent=false（mail 未配置）——
+	inv, sent, err := s.CreateOrgInvite(ctx, f.org.ID, f.owner.ID, "  Invitee@Example.com  ")
+	require.NoError(t, err)
+	require.False(t, sent, "mail 未配置 ⇒ email_sent=false（邀请仍有效）")
+	require.Equal(t, "invitee@example.com", inv.EmailNormalized, "email_normalized = lower(trim)")
+	require.Equal(t, domain.OrgInviteStatusPending, inv.Status)
+	require.Equal(t, int64(1), orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionInviteCreate)))
+
+	_, _, err = s.CreateOrgInvite(ctx, f.org.ID, f.owner.ID, "invitee@example.com")
+	require.ErrorIs(t, err, ErrConflict, "同组织同邮箱重复 pending ⇒ 409")
+
+	// 已在组织内的邮箱 ⇒ 409（邀请成员没有意义）。
+	_, _, err = s.CreateOrgInvite(ctx, f.org.ID, f.owner.ID, f.owner.Email)
+	require.ErrorIs(t, err, ErrConflict)
+
+	// —— 抢注用例：他人邮箱 accept ⇒ 404（登录邮箱必须等于 email_normalized）——
+	invitee := createOrgUser(t, repos, "invitee2@example.com")
+	wrong := createOrgUser(t, repos, "wrong@example.com")
+	seed := seedInvite(t, repos, f.org.ID, "invitee2@example.com", "token-accept-1", time.Now().Add(time.Hour))
+	_, err = s.AcceptInvitation(ctx, wrong.ID, "token-accept-1")
+	require.ErrorIs(t, err, ErrNotFound, "他人邮箱 accept 必须 404（不暴露邀请存在性）")
+	require.Equal(t, string(domain.OrgInviteStatusPending), inviteStatus(t, conn, seed.ID), "抢注尝试不得改状态")
+
+	// —— 正常 accept：成员落库（role=member）+ 邀请 accepted + 审计 ——
+	accepted, err := s.AcceptInvitation(ctx, invitee.ID, "token-accept-1")
+	require.NoError(t, err)
+	require.Equal(t, f.org.Name, accepted.OrgName)
+	require.Equal(t, domain.OrgRoleMember, accepted.Role)
+	me, err := s.GetMyOrgMembership(ctx, invitee.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrgRoleMember, me.Role, "邀请恒为 member")
+	require.Equal(t, string(domain.OrgInviteStatusAccepted), inviteStatus(t, conn, seed.ID))
+	require.Equal(t, int64(1), orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionInviteAccept)))
+
+	// —— 重复 accept：邀请已 accepted ⇒ 409（终态不再迁移）——
+	_, err = s.AcceptInvitation(ctx, invitee.ID, "token-accept-1")
+	require.ErrorIs(t, err, ErrConflict)
+
+	// —— 过期 accept：4xx + 惰性落 expired 终态（独立短事务，提交可见）——
+	lateUser := createOrgUser(t, repos, "late@example.com")
+	expiredInv := seedInvite(t, repos, f.org.ID, "late@example.com", "token-expired", time.Now().Add(-time.Minute))
+	_, err = s.AcceptInvitation(ctx, lateUser.ID, "token-expired")
+	require.ErrorIs(t, err, ErrInvalidInput, "过期 accept 必须 4xx")
+	require.Equal(t, string(domain.OrgInviteStatusExpired), inviteStatus(t, conn, expiredInv.ID),
+		"过期行必须落 expired 终态（惰性 expiry）")
+
+	// —— resend：复用同一 pending 行，token_hash 变化、expires 后移 ——
+	resend := seedInvite(t, repos, f.org.ID, "resend@example.com", "token-old", time.Now().Add(time.Hour))
+	refreshed, sent, err := s.ResendOrgInvite(ctx, f.org.ID, f.owner.ID, resend.ID)
+	require.NoError(t, err)
+	require.False(t, sent)
+	require.Equal(t, resend.ID, refreshed.ID, "resend 复用同一行（部分唯一索引）")
+	require.NotEqual(t, tokenHashOf("token-old"), refreshed.TokenHash)
+	require.True(t, refreshed.ExpiresAt.After(resend.ExpiresAt))
+
+	// —— revoke：pending → revoked 终态；再 accept 409 ——
+	revoke := seedInvite(t, repos, f.org.ID, "revoke@example.com", "token-revoke", time.Now().Add(time.Hour))
+	revoked, err := s.RevokeOrgInvite(ctx, f.org.ID, f.owner.ID, revoke.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrgInviteStatusRevoked, revoked.Status)
+	require.Equal(t, string(domain.OrgInviteStatusRevoked), inviteStatus(t, conn, revoke.ID))
+	revokeUser := createOrgUser(t, repos, "revoke@example.com")
+	_, err = s.AcceptInvitation(ctx, revokeUser.ID, "token-revoke")
+	require.ErrorIs(t, err, ErrConflict, "revoked 邀请不能再 accept（4xx）")
+
+	// —— decline：pending → declined 终态 ——
+	declineUser := createOrgUser(t, repos, "decline@example.com")
+	declineInv := seedInvite(t, repos, f.org.ID, "decline@example.com", "token-decline", time.Now().Add(time.Hour))
+	orgName, err := s.DeclineInvitation(ctx, declineUser.ID, "token-decline")
+	require.NoError(t, err)
+	require.Equal(t, f.org.Name, orgName)
+	require.Equal(t, string(domain.OrgInviteStatusDeclined), inviteStatus(t, conn, declineInv.ID))
+	_, err = s.DeclineInvitation(ctx, declineUser.ID, "token-decline")
+	require.ErrorIs(t, err, ErrConflict, "declined 是终态")
+
+	// —— 本人面：只回自己的 pending 邀请 ——
+	listUser := createOrgUser(t, repos, "listme@example.com")
+	seedInvite(t, repos, f.org.ID, "listme@example.com", "token-list", time.Now().Add(time.Hour))
+	my, err := s.ListMyInvitations(ctx, listUser.ID)
+	require.NoError(t, err)
+	require.Len(t, my, 1)
+	require.Equal(t, f.org.Name, my[0].OrgName)
+	require.Equal(t, domain.OrgInviteStatusPending, my[0].Status)
+}
+
+// TestPGOrgOwnerCommands 成员软删 / 额度重置 / 组织改名 / 成员资金面：审计与失效面。
+func TestPGOrgOwnerCommands(t *testing.T) {
+	ctx := context.Background()
+	s, repos, conn := newOrgOwnerPGService(t)
+	f := newOwnerFixture(t, s, repos, "owner")
+
+	// 补一个成员（替换式写面）。
+	member := createOrgUser(t, repos, "member-owner@example.com")
+	_, err := s.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
+	require.NoError(t, err)
+
+	// —— roster（service 面）——
+	roster, err := s.ListOrgRoster(ctx, f.org.ID)
+	require.NoError(t, err)
+	require.Len(t, roster, 2)
+
+	// —— 成员资金面：limit 写 0 同时清 used（K8）——
+	limit := int64(250)
+	_, err = s.UpdateOrgMemberFundsByOwner(ctx, f.org.ID, f.owner.ID, member.ID, domain.OrgMemberFundPatch{
+		UseOrgBalance: boolPtr(true), SpendLimitMillis: &limit,
+	})
+	require.NoError(t, err)
+	// 直连造「已用 77」（结算车道的累加由 P3 额度门覆盖；这里只验 K8 清零写点）。
+	_, err = conn.Exec(ctx, `UPDATE org_members SET spend_used_millis = 77 WHERE org_id = $1 AND user_id = $2`,
+		f.org.ID, member.ID)
+	require.NoError(t, err)
+	zero := int64(0)
+	got, err := s.UpdateOrgMemberFundsByOwner(ctx, f.org.ID, f.owner.ID, member.ID, domain.OrgMemberFundPatch{
+		SpendLimitMillis: &zero,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(0), got.SpendUsedMillis, "limit=0（不限）必须同时清 used")
+	require.Equal(t, int64(2), orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionMemberFunds)), "两次 PATCH 各写一行审计")
+
+	// —— 额度重置：清零 + 审计 prev_amount ——
+	_, err = conn.Exec(ctx, `UPDATE org_members SET spend_used_millis = 99 WHERE org_id = $1 AND user_id = $2`,
+		f.org.ID, member.ID)
+	require.NoError(t, err)
+	prev, err := s.ResetOrgMemberBudgetByOwner(ctx, f.org.ID, f.owner.ID, member.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(99), prev, "重置返回清零前的已用额")
+	require.Equal(t, int64(1), orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionBudgetReset)))
+	var prevAmount int64
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT prev_amount FROM org_audit_log WHERE org_id = $1 AND action = 'budget_reset'`,
+		f.org.ID).Scan(&prevAmount))
+	require.Equal(t, int64(99), prevAmount, "审计行必须记 prev_amount")
+
+	// —— 组织改名：审计 org_patch + 名称生效 ——
+	patched, err := s.PatchOwnerOrganization(ctx, f.org.ID, f.owner.ID, "renamed-org")
+	require.NoError(t, err)
+	require.Equal(t, "renamed-org", patched.Name)
+	require.Equal(t, int64(1), orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionOrgPatch)))
+
+	// —— 主人摘要：组织 + 钱包 + 成员数 + pending 邀请数 ——
+	summary, err := s.GetOrgOwnerSummary(ctx, f.org.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), summary.MemberCount)
+	require.Equal(t, f.org.ID, summary.Wallet.OrgID)
+
+	// —— 成员软删：/me 404 + 授权快照剔除 + 审计 ——
+	removal, err := s.RemoveOrgMemberByOwner(ctx, f.org.ID, f.owner.ID, member.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrgMembershipStatusRemoved, removal.Status)
+	require.Equal(t, int64(1), orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionMemberRemove)))
+	_, err = s.GetMyOrgMembership(ctx, member.ID)
+	require.ErrorIs(t, err, ErrNotFound, "removed 成员的本人面 404")
+	facts, err := repos.LoadOrgMemberships(ctx)
+	require.NoError(t, err)
+	require.Len(t, facts, 1, "授权快照只含 active 成员")
+
+	// —— 非 owner 的写命令一律 404（事务内二次校验，K9）——
+	_, err = s.PatchOwnerOrganization(ctx, f.org.ID, member.ID, "hijack")
+	require.ErrorIs(t, err, ErrNotFound)
+	_, err = s.RemoveOrgMemberByOwner(ctx, f.org.ID, member.ID, f.owner.ID)
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
+// TestPGOrgTransferService 转账服务面：双分录 + 幂等 + 余额不足 409 + **fail-closed**。
+func TestPGOrgTransferService(t *testing.T) {
+	ctx := context.Background()
+	s, repos, _ := newOrgOwnerPGService(t)
+	f := newOwnerFixture(t, s, repos, "transfer")
+	hook := s.orgFundReload.(*countingOrgFundReloader)
+	require.NoError(t, repos.UpdateUserBalance(ctx, f.owner.ID, 1000))
+
+	// in：个人余额 → 组织；成功后恰 kick 一次资金域重载。
+	res, err := s.TransferOrgFunds(ctx, f.org.ID, f.owner.ID, domain.OrgTransferRequest{
+		Direction: domain.OrgTransferDirectionIn, AmountMillis: 200, RequestKey: "svc-in",
+	})
+	require.NoError(t, err)
+	require.False(t, res.Duplicated)
+	require.Equal(t, int64(200), res.Wallet.Balance)
+	require.Equal(t, int32(1), hook.n.Load(), "转账成功后必须 kick 资金域重载（AX5）")
+
+	// 幂等重放：不重复动账、不再 kick。
+	res, err = s.TransferOrgFunds(ctx, f.org.ID, f.owner.ID, domain.OrgTransferRequest{
+		Direction: domain.OrgTransferDirectionIn, AmountMillis: 200, RequestKey: "svc-in",
+	})
+	require.NoError(t, err)
+	require.True(t, res.Duplicated)
+	require.Equal(t, int32(1), hook.n.Load(), "幂等重放不得 kick")
+
+	// out：缺省 target = 调用者自己（spec §19 允许 1:1 转给自己）。
+	res, err = s.TransferOrgFunds(ctx, f.org.ID, f.owner.ID, domain.OrgTransferRequest{
+		Direction: domain.OrgTransferDirectionOut, AmountMillis: 50, RequestKey: "svc-out-self",
+	})
+	require.NoError(t, err)
+	require.Equal(t, f.owner.ID, res.TargetUserID)
+	require.Equal(t, int64(150), res.Wallet.Balance)
+
+	// 非本组织成员不得收款（404）。
+	_, err = s.TransferOrgFunds(ctx, f.org.ID, f.owner.ID, domain.OrgTransferRequest{
+		Direction: domain.OrgTransferDirectionOut, AmountMillis: 10, RequestKey: "svc-out-other",
+		TargetUserID: f.other.ID,
+	})
+	require.ErrorIs(t, err, ErrNotFound)
+
+	// request_key 必填（400）。
+	_, err = s.TransferOrgFunds(ctx, f.org.ID, f.owner.ID, domain.OrgTransferRequest{
+		Direction: domain.OrgTransferDirectionIn, AmountMillis: 1,
+	})
+	require.ErrorIs(t, err, ErrInvalidInput, "request_key 必填幂等")
+
+	// in 余额不足 ⇒ 409（ErrConflict）。
+	_, err = s.TransferOrgFunds(ctx, f.org.ID, f.owner.ID, domain.OrgTransferRequest{
+		Direction: domain.OrgTransferDirectionIn, AmountMillis: 1_000_000, RequestKey: "svc-in-big",
+	})
+	require.ErrorIs(t, err, ErrConflict)
+
+	// out 余额不足 ⇒ 409。
+	_, err = s.TransferOrgFunds(ctx, f.org.ID, f.owner.ID, domain.OrgTransferRequest{
+		Direction: domain.OrgTransferDirectionOut, AmountMillis: 1_000_000, RequestKey: "svc-out-big",
+	})
+	require.ErrorIs(t, err, ErrConflict)
+
+	// **fail-closed**：资金域未装配（billing 关闭）⇒ 503，绝不按 0 余额/按个人继续。
+	s.orgFundReload = nil
+	_, err = s.TransferOrgFunds(ctx, f.org.ID, f.owner.ID, domain.OrgTransferRequest{
+		Direction: domain.OrgTransferDirectionIn, AmountMillis: 1, RequestKey: "svc-failclosed",
+	})
+	require.ErrorIs(t, err, ErrUnavailable)
+}
+
+// TestRenderMailTemplateInvite 邀请邮件渲染：{{token}}/{{org_name}}/{{expires_days}}/
+// {{app_name}} 全部替换；其它 purpose 的占位符集不受影响（与 balance_warning 同款
+// 「按 purpose 选占位符集」纪律）。
+func TestRenderMailTemplateInvite(t *testing.T) {
+	vars := map[string]string{
+		"app_name": "c3api", "token": "tok-123", "org_name": "Acme", "expires_days": "7",
+		"code": "123456", "ttl_minutes": "10",
+	}
+	subj, body := RenderMailTemplate(nil, domain.EmailTemplateInvite, vars)
+	require.Contains(t, subj, "c3api")
+	require.Contains(t, body, "Acme")
+	require.Contains(t, body, "tok-123")
+	require.Contains(t, body, "7 days")
+	require.NotContains(t, body, "{{")
+
+	// reset_code 的占位符集不含 token/org_name/expires_days ⇒ 它们的字面量不被替换
+	// （默认模板里没有这些占位符，渲染结果必须与「只给 code/ttl/app_name」完全一致）。
+	narrow := map[string]string{"app_name": "c3api", "code": "123456", "ttl_minutes": "10"}
+	s1, b1 := RenderMailTemplate(nil, domain.EmailTemplateResetCode, vars)
+	s2, b2 := RenderMailTemplate(nil, domain.EmailTemplateResetCode, narrow)
+	require.Equal(t, s2, s1)
+	require.Equal(t, b2, b1, "非 invite purpose 不得因新 purpose 改变替换集")
+}
+

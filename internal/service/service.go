@@ -88,6 +88,10 @@ type Store interface {
 	// OrgFundsStore 组织资金轴读面（spec 2026-12-12-org-shared-balance P3）：钱包与
 	// 台账。资金**写**在 WithTx + repository.TxStore 面（锁序 + 多语句同事务）。
 	OrgFundsStore
+	// P4 owner 面读面（组织摘要/roster/转账流水/成员本人面）+ 授权快照装载源。
+	OrgOwnerStore
+	// P4 邀请读面（邀请列表/本人邀请/按 token 读）。邀请**写**在 TxStore 面。
+	OrgInviteStore
 	// EmailCodeStore 不在复合面：验证码已迁 Redis（spec 2026-08-25-emailcode-
 	// redis-migration §2.2/§2.3），经 New 的 Deps.EmailCodeStore 独立注入，
 	// repository 实现已随 PG 验证码表卸载。

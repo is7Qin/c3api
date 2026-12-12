@@ -269,6 +269,30 @@ func (s *Service) orgFundPolicyTx(ctx context.Context, orgID int64, fn func(tx r
 	})
 }
 
+// orgFundTransferTx 动钱包**且**动成员/用户的事务形态（P4 转账专用；唯一实现）：
+// withOrgWriteRetry 包 WithTx，**不**预锁 organizations——`repository.TransferOrgFunds`
+// 的前两条语句就是 K7′ 权威序的前缀（org_wallets FOR UPDATE → organizations FOR KEY
+// SHARE），之后才 org_members → users。
+//
+// # 为什么不复用 orgFundPolicyTx（K7′ 的顺序约束，不是风格）
+//
+// orgFundPolicyTx 首语句是 `LockOrganization`（organizations FOR UPDATE）。转账若先锁
+// organizations、后锁 org_wallets，与 org 结算车道的 `org_wallets → organizations(KEY
+// SHARE)` 反向 ⇒ transfer × settle 的确定性 ABBA（P3 真库已复现同类 40P01）。所以
+// 「成员类事务」与「钱包类事务」必须是两种形态（P3 的 orgFundWalletTx /
+// orgFundPolicyTx 成对封装 + K7′ 全序）；转账是钱包类。
+//
+// 结构性保证（P4 门禁）：所有 TxStore 裸原语调用点必须**词法上**落在调用了三个事务
+// 封装之一的函数内（`TestOrgRawPrimitiveCallSiteGate`）——绕过封装 = 自拼锁序 =
+// P3 实测 132/500 死锁，门禁直接红。
+func (s *Service) orgFundTransferTx(ctx context.Context, fn func(tx repository.TxStore) error) error {
+	return s.withOrgWriteRetry(ctx, func() error {
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			return fn(tx)
+		})
+	})
+}
+
 // normalizeOrgRequestKey 幂等键三态（nil/空 = 无幂等键；去空白；≤64）。
 func normalizeOrgRequestKey(key *string) (*string, error) {
 	if key == nil {

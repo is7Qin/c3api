@@ -286,6 +286,25 @@ var allowedServiceMethods = []string{
 	"ResetOrgMemberBudget",
 	"UpdateOrgMemberFunds",
 	"WriteOffOrgWallet",
+	// 组织 owner 面（spec 2026-12-12-org-shared-balance §9.2 P4）：邀请生命周期、
+	// 转账、成员软删/资金面/额度重置、组织改名与 owner 读面。写的是组织钱包/
+	// org_members/org_invites/org_audit_log（不是账号配置，不推进账号配置/身份代际）。
+	"AcceptInvitation",
+	"CreateOrgInvite",
+	"DeclineInvitation",
+	"GetMyOrgMembership",
+	"GetOrgOwnerSummary",
+	"ListMyInvitations",
+	"ListOrgInvites",
+	"ListOrgRoster",
+	"ListOrgTransfers",
+	"PatchOwnerOrganization",
+	"RemoveOrgMemberByOwner",
+	"ResetOrgMemberBudgetByOwner",
+	"ResendOrgInvite",
+	"RevokeOrgInvite",
+	"TransferOrgFunds",
+	"UpdateOrgMemberFundsByOwner",
 }
 
 // allowedServiceAccountWrites 是 Service 上账号域写方法的显式允许集。

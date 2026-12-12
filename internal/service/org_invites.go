@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package service
+
+// 组织**邀请**服务层（spec 2026-12-12-org-shared-balance §4.5 / §9.3，P4）：
+// owner 侧创建/重发/撤销 + 本人侧列表/接受/拒绝。
+//
+// # 按 token 是安全判据（review-authz S3）
+//
+// 邀请 id 是自增的：按 id accept 等于「枚举即抢他人邀请」。因此 accept/decline 的
+// 唯一输入是**邮件里的明文 token**（库内存 sha256），且在同一事务内校验
+// 「登录邮箱 == email_normalized」，不符一律 404（不暴露邀请是否存在）。
+// accept 后的成员角色**恒为 member**（org_invites 不存 role 列）。
+//
+// # 锁序（K7′ 扩展槽位）
+//
+// 邀请写事务一律 `orgFundPolicyTx`（首语句 LockOrganization）：
+//
+//	organizations → org_invites → org_members → users
+//
+// accept 在 org_invites 行锁之后插/激活 org_members（users 的 FK KEY SHARE 在语句
+// 末尾 = users 最后）。没有「先锁 org_members 再锁 org_invites」的路径 ⇒ 无环。
+//
+// # 邮件失败不阻断
+//
+// 邀请先落库（事务提交）再投递：mail 未配置/队列满 ⇒ email_sent=false + WARN，
+// 邀请仍然有效、可 resend。邮件不是邀请有效性的前置。
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/storeerr"
+	"github.com/is7qin/c3api/pkg/logx"
+)
+
+const (
+	// orgInviteTTL 邀请默认有效期（7 天；过期后 accept 4xx，行由惰性 expiry 落终态）。
+	orgInviteTTL = 7 * 24 * time.Hour
+	// orgInviteTokenBytes 明文 token 随机字节数（32 字节 = 256 bit；hex 后 64 字符，
+	// 与 token_hash 列宽 64 一致）。
+	orgInviteTokenBytes = 32
+	// orgInviteTokenMaxLen accept/decline 入参 token 长度上限（含 hex 64 与未来格式余量）。
+	orgInviteTokenMaxLen = 128
+)
+
+// emailNormalized 邮箱折叠口径（唯一实现）：trim + 小写。注册/登录本身**不折叠**
+// （users.email 按用户输入存储），所以邀请与 accept 的比对必须两边都过这个函数；
+// `email_normalized` 列存的也是它的输出。
+func emailNormalized(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+// newOrgInviteToken 生成明文 token + 库内 sha256 hex（hashCode 是既有唯一实现）。
+func newOrgInviteToken() (plain, shaHex string, err error) {
+	buf := make([]byte, orgInviteTokenBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", err
+	}
+	plain = hex.EncodeToString(buf)
+	return plain, hashCode(plain), nil
+}
+
+// ListOrgInvites 组织邀请列表（owner 面 GET /api/user/org/invites）。
+func (s *Service) ListOrgInvites(ctx context.Context, orgID int64) ([]*domain.OrgInvite, error) {
+	if orgID <= 0 {
+		return nil, ErrNotFound
+	}
+	rows, err := s.store.ListOrgInvites(ctx, orgID)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	return rows, nil
+}
+
+// CreateOrgInvite 创建邀请（POST /api/user/org/invites）。返回 (邀请, 邮件是否投递成功)。
+//
+// 重复判定（部分唯一索引 `org_invites_pending` 兜底）：
+//   - 同组织同邮箱已有**未过期** pending ⇒ 409（幂等创建不是本端点的语义；resend 才是）；
+//   - 已有 pending 但**已过期**（惰性 expiry 还没落终态）⇒ 复用同一行刷新 token/expires
+//     （否则部分唯一索引会让它永久挡住重新邀请）;
+//   - 该邮箱已是本组织 active 成员 ⇒ 409。
+func (s *Service) CreateOrgInvite(ctx context.Context, orgID, actorID int64, email string) (*domain.OrgInvite, bool, error) {
+	if orgID <= 0 || actorID <= 0 {
+		return nil, false, ErrNotFound
+	}
+	email = strings.TrimSpace(email)
+	if !validEmail(email) {
+		return nil, false, ErrInvalidInput
+	}
+	normalized := emailNormalized(email)
+	org, err := s.organizationLive(ctx, orgID)
+	if err != nil {
+		return nil, false, err
+	}
+	plain, shaHex, err := newOrgInviteToken()
+	if err != nil {
+		return nil, false, err
+	}
+	tokenHash := shaHex
+	expiresAt := time.Now().Add(orgInviteTTL)
+	var inv *domain.OrgInvite
+	txErr := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
+		if err := tx.LockOrgOwner(ctx, orgID, actorID); err != nil {
+			return err
+		}
+		member, err := s.store.OrgMemberEmailActive(ctx, orgID, normalized)
+		if err != nil {
+			return err
+		}
+		if member {
+			return fmt.Errorf("%w: email is already an active member", ErrConflict)
+		}
+		existing, err := s.store.GetPendingOrgInvite(ctx, orgID, normalized)
+		switch {
+		case err == nil && time.Now().Before(existing.ExpiresAt):
+			return fmt.Errorf("%w: pending invitation already exists", ErrConflict)
+		case err == nil:
+			// 过期未落终态：复用同一 pending 行（部分唯一索引的唯一出路）。
+			inv, err = tx.ResendOrgInvite(ctx, orgID, existing.ID, tokenHash, expiresAt)
+		case errors.Is(err, storeerr.ErrNotFound):
+			inv, err = tx.CreateOrgInvite(ctx, orgID, normalized, tokenHash, actorID, expiresAt)
+		}
+		if err != nil {
+			return err
+		}
+		return tx.InsertOrgAudit(ctx, &domain.OrgAuditEntry{
+			OrgID: orgID, ActorID: actorID, Action: domain.OrgAuditActionInviteCreate,
+		})
+	})
+	if txErr != nil {
+		return nil, false, mapOrgWriteErr(txErr)
+	}
+	sent := s.enqueueInviteMail(ctx, inv, org.Name, plain)
+	s.log.Info("organization invite created", logx.Int64("org_id", orgID),
+		logx.Int64("invite_id", inv.ID), logx.Int64("actor_id", actorID),
+		logx.Bool("email_sent", sent))
+	return inv, sent, nil
+}
+
+// ResendOrgInvite 重发邀请（POST /api/user/org/invites/{id}/resend）：复用同一
+// pending 行刷新 token/expires（部分唯一索引的结构前提），返回 (邀请, email_sent)。
+func (s *Service) ResendOrgInvite(ctx context.Context, orgID, actorID, inviteID int64) (*domain.OrgInvite, bool, error) {
+	if orgID <= 0 || actorID <= 0 || inviteID <= 0 {
+		return nil, false, ErrNotFound
+	}
+	org, err := s.organizationLive(ctx, orgID)
+	if err != nil {
+		return nil, false, err
+	}
+	cur, err := s.store.GetOrgInvite(ctx, orgID, inviteID)
+	if err != nil {
+		return nil, false, mapRepoErr(err)
+	}
+	if cur.Status != domain.OrgInviteStatusPending {
+		return nil, false, fmt.Errorf("%w: invitation is not pending", ErrConflict)
+	}
+	plain, shaHex, err := newOrgInviteToken()
+	if err != nil {
+		return nil, false, err
+	}
+	expiresAt := time.Now().Add(orgInviteTTL)
+	var inv *domain.OrgInvite
+	txErr := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
+		if err := tx.LockOrgOwner(ctx, orgID, actorID); err != nil {
+			return err
+		}
+		var err error
+		inv, err = tx.ResendOrgInvite(ctx, orgID, inviteID, shaHex, expiresAt)
+		return err
+	})
+	if txErr != nil {
+		return nil, false, mapOrgWriteErr(txErr)
+	}
+	sent := s.enqueueInviteMail(ctx, inv, org.Name, plain)
+	s.log.Info("organization invite resent", logx.Int64("org_id", orgID),
+		logx.Int64("invite_id", inviteID), logx.Bool("email_sent", sent))
+	return inv, sent, nil
+}
+
+// RevokeOrgInvite 撤销邀请（DELETE /api/user/org/invites/{id}）：pending → revoked
+// 终态 + 审计行（invite_revoke）。已落终态的邀请 → 409。
+func (s *Service) RevokeOrgInvite(ctx context.Context, orgID, actorID, inviteID int64) (*domain.OrgInvite, error) {
+	if orgID <= 0 || actorID <= 0 || inviteID <= 0 {
+		return nil, ErrNotFound
+	}
+	var inv *domain.OrgInvite
+	txErr := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
+		if err := tx.LockOrgOwner(ctx, orgID, actorID); err != nil {
+			return err
+		}
+		var err error
+		if inv, err = tx.RevokeOrgInvite(ctx, orgID, inviteID); err != nil {
+			return err
+		}
+		return tx.InsertOrgAudit(ctx, &domain.OrgAuditEntry{
+			OrgID: orgID, ActorID: actorID, Action: domain.OrgAuditActionInviteRevoke,
+		})
+	})
+	if txErr != nil {
+		return nil, mapOrgWriteErr(txErr)
+	}
+	s.log.Info("organization invite revoked", logx.Int64("org_id", orgID),
+		logx.Int64("invite_id", inviteID), logx.Int64("actor_id", actorID))
+	return inv, nil
+}
+
+// ListMyInvitations 发给我的 pending 邀请（GET /api/user/me/invitations）。
+func (s *Service) ListMyInvitations(ctx context.Context, userID int64) ([]*domain.MyInvitation, error) {
+	user, err := s.store.GetUser(ctx, userID)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	rows, err := s.store.ListMyInvitations(ctx, emailNormalized(user.Email))
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	return rows, nil
+}
+
+// AcceptInvitation 接受邀请（POST /api/user/me/invitations/accept，**按 token**）。
+//
+// 校验顺序（全部在事务内对**锁定行**复核）：邀请存在 → 登录邮箱 == email_normalized
+// （不符 404，杜绝抢注）→ 状态 pending（否则 409）→ 未过期（否则落 expired 终态 +
+// 400）→ 成员落库（role 恒 member）→ 状态 accepted + accepted_at → 审计。
+func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token string) (*domain.MyInvitationAcceptance, error) {
+	if userID <= 0 {
+		return nil, ErrInvalidInput
+	}
+	token = strings.TrimSpace(token)
+	if token == "" || len(token) > orgInviteTokenMaxLen {
+		return nil, ErrInvalidInput
+	}
+	hash := hashCode(token)
+	// 无锁读只为定位 org_id；权威校验在事务内对 FOR UPDATE 行重做。
+	inv, err := s.store.GetOrgInviteByToken(ctx, hash)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	user, err := s.store.GetUser(ctx, userID)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	if inv.EmailNormalized != emailNormalized(user.Email) {
+		// 他人邮箱的邀请：不区分「不存在」与「不是给你的」（404，防枚举）。
+		return nil, fmt.Errorf("%w: invitation not found", ErrNotFound)
+	}
+	if inv.Status != domain.OrgInviteStatusPending {
+		return nil, fmt.Errorf("%w: invitation is no longer pending", ErrConflict)
+	}
+	if time.Now().After(inv.ExpiresAt) {
+		s.expireOrgInvite(context.WithoutCancel(ctx), inv.OrgID, inv.ID)
+		return nil, fmt.Errorf("%w: invitation expired", ErrInvalidInput)
+	}
+	org, err := s.organizationLive(ctx, inv.OrgID)
+	if err != nil {
+		return nil, err
+	}
+	txErr := s.orgFundPolicyTx(ctx, inv.OrgID, func(tx repository.TxStore) error {
+		locked, err := tx.LockOrgInviteByToken(ctx, inv.OrgID, hash)
+		if err != nil {
+			return err
+		}
+		if locked.EmailNormalized != inv.EmailNormalized {
+			return fmt.Errorf("%w: invitation not found", ErrNotFound)
+		}
+		if locked.Status != domain.OrgInviteStatusPending {
+			return fmt.Errorf("%w: invitation is no longer pending", ErrConflict)
+		}
+		if time.Now().After(locked.ExpiresAt) {
+			return fmt.Errorf("%w: invitation expired", ErrInvalidInput)
+		}
+		if _, err := tx.AcceptOrgInviteMembership(ctx, inv.OrgID, locked.ID, userID); err != nil {
+			return err
+		}
+		if _, err := tx.MarkOrgInviteStatus(ctx, inv.OrgID, locked.ID, domain.OrgInviteStatusAccepted); err != nil {
+			return err
+		}
+		return tx.InsertOrgAudit(ctx, &domain.OrgAuditEntry{
+			OrgID: inv.OrgID, ActorID: userID,
+			Action: domain.OrgAuditActionInviteAccept, TargetUserID: &userID,
+		})
+	})
+	if txErr != nil {
+		return nil, mapOrgWriteErr(txErr)
+	}
+	// 成员集合变化 ⇒ 政策域 + 授权快照（Users）双失效。
+	s.invalidateOrgMembership(ctx)
+	s.log.Info("organization invitation accepted", logx.Int64("org_id", inv.OrgID),
+		logx.Int64("user_id", userID), logx.Int64("invite_id", inv.ID))
+	return &domain.MyInvitationAcceptance{OrgName: org.Name, Role: domain.OrgRoleMember}, nil
+}
+
+// DeclineInvitation 拒绝邀请（POST /api/user/me/invitations/decline，**按 token**）：
+// 同一邮箱校验 + pending 校验，落 declined 终态；返回组织名（契约回执）。
+func (s *Service) DeclineInvitation(ctx context.Context, userID int64, token string) (string, error) {
+	if userID <= 0 {
+		return "", ErrInvalidInput
+	}
+	token = strings.TrimSpace(token)
+	if token == "" || len(token) > orgInviteTokenMaxLen {
+		return "", ErrInvalidInput
+	}
+	hash := hashCode(token)
+	inv, err := s.store.GetOrgInviteByToken(ctx, hash)
+	if err != nil {
+		return "", mapRepoErr(err)
+	}
+	user, err := s.store.GetUser(ctx, userID)
+	if err != nil {
+		return "", mapRepoErr(err)
+	}
+	if inv.EmailNormalized != emailNormalized(user.Email) {
+		return "", fmt.Errorf("%w: invitation not found", ErrNotFound)
+	}
+	if inv.Status != domain.OrgInviteStatusPending {
+		return "", fmt.Errorf("%w: invitation is no longer pending", ErrConflict)
+	}
+	if time.Now().After(inv.ExpiresAt) {
+		s.expireOrgInvite(context.WithoutCancel(ctx), inv.OrgID, inv.ID)
+		return "", fmt.Errorf("%w: invitation expired", ErrInvalidInput)
+	}
+	org, err := s.organizationLive(ctx, inv.OrgID)
+	if err != nil {
+		return "", err
+	}
+	txErr := s.orgFundPolicyTx(ctx, inv.OrgID, func(tx repository.TxStore) error {
+		locked, err := tx.LockOrgInviteByToken(ctx, inv.OrgID, hash)
+		if err != nil {
+			return err
+		}
+		if locked.EmailNormalized != inv.EmailNormalized {
+			return fmt.Errorf("%w: invitation not found", ErrNotFound)
+		}
+		if locked.Status != domain.OrgInviteStatusPending {
+			return fmt.Errorf("%w: invitation is no longer pending", ErrConflict)
+		}
+		if time.Now().After(locked.ExpiresAt) {
+			return fmt.Errorf("%w: invitation expired", ErrInvalidInput)
+		}
+		_, err = tx.MarkOrgInviteStatus(ctx, inv.OrgID, locked.ID, domain.OrgInviteStatusDeclined)
+		return err
+	})
+	if txErr != nil {
+		return "", mapOrgWriteErr(txErr)
+	}
+	s.log.Info("organization invitation declined", logx.Int64("org_id", inv.OrgID),
+		logx.Int64("user_id", userID), logx.Int64("invite_id", inv.ID))
+	return org.Name, nil
+}
+
+// expireOrgInvite 惰性 expiry（best-effort，独立短事务）：pending 且已过期 ⇒
+// status='expired'。失败只 WARN——accept 的 4xx 结论不依赖它（行仍是 pending 时
+// 下一次 create 会走 resend 复用路径）。
+func (s *Service) expireOrgInvite(ctx context.Context, orgID, inviteID int64) {
+	err := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
+		_, err := tx.MarkOrgInviteStatus(ctx, orgID, inviteID, domain.OrgInviteStatusExpired)
+		return err
+	})
+	if err != nil && !errors.Is(err, ErrConflict) {
+		s.log.Warn("organization invite expiry failed", logx.Int64("org_id", orgID),
+			logx.Int64("invite_id", inviteID), logx.Error(err))
+	}
+}
+
+// enqueueInviteMail 投递邀请邮件（best-effort）：mail 未配置/入队失败 ⇒ false + WARN，
+// **不阻断**已提交的邀请（可 resend）。明文 token 只在这里出现一次（不写日志）。
+func (s *Service) enqueueInviteMail(ctx context.Context, inv *domain.OrgInvite, orgName, token string) bool {
+	if inv == nil {
+		return false
+	}
+	if _, _, _, _, _, _, ok := s.mailConfig(); !ok {
+		return false
+	}
+	if s.mailEnqueue == nil {
+		return false
+	}
+	err := s.mailEnqueue.Enqueue(MailSendTask{
+		To:          inv.EmailNormalized,
+		Purpose:     domain.EmailTemplateInvite,
+		Token:       token,
+		OrgName:     orgName,
+		ExpiresDays: int(orgInviteTTL / (24 * time.Hour)),
+	})
+	if err != nil {
+		s.log.Warn("organization invite mail enqueue failed",
+			logx.Int64("org_id", inv.OrgID), logx.Int64("invite_id", inv.ID), logx.Error(err))
+		return false
+	}
+	return true
+}
