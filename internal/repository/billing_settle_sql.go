@@ -94,7 +94,7 @@ ORDER BY 1`
 // 同语句标记 ⇒ `receivables>0 ⇒ balance==0` 恒成立；零金额行不走本车道
 // （cost>0 过滤 ⇒ 免费行不消耗额度）。
 //
-// ⚠ 三个**不可改**的实测结论（真库验证过，改一个就出资金 bug）：
+// ⚠ 四个**不可改**的实测结论（真库验证过，改一个就出资金 bug / 死锁）：
 //  1. `covered` 的 FROM 必须 `wallet_totals t JOIN wallet_pre p ON p.org_id = t.oid`：
 //     漏掉这个 JOIN 会让 p 变成未定义引用，PG 直接 42P01（org 车道每次结算必败）。
 //  2. `wallet_pre` 必须 `FOR UPDATE`：不加锁时并发 credit 会让 EPQ 重评后
@@ -103,6 +103,13 @@ ORDER BY 1`
 //  3. RETURNING 的 w.balance/w.receivables 是**更新后**值 ⇒ 短缺额必须用
 //     `GREATEST(t.delta - p.old_balance, 0)`（wallet_pre 的读侧预取），
 //     不能写 `t.delta > w.balance`（读新值会误判）。
+//  4. `org_pre` 的**显式** `FOR KEY SHARE` 必须先于 `budgeted` 执行（见下方 org_pre
+//     注释）：P3 锁序裁决（K7′）真库复现——只靠 `arrears_log` 的外键取
+//     organizations 时，它由 AFTER ROW 触发器在**语句末尾**取得 ⇒ 实际锁序变成
+//     `usage_logs → org_members → org_wallets → organizations`，与 P1 替换写
+//     （`organizations → org_members`）构成确定性 ABBA（`settle × ReplaceOrgMembers`
+//     40P01，真函数自然并发 50/500）。删掉 org_pre 或去掉 budgeted 对它的依赖
+//     = 死锁回归。
 //
 // ghosts（钱包行缺失，只可能是数据损坏）⇒ 标记 + 计数 + WARN，**绝不**回落成员
 // 个人余额（那是把组织欠款静默转嫁给个人）。
@@ -123,6 +130,9 @@ wallet_pre AS (
 	SELECT w.org_id, w.balance AS old_balance, w.receivables AS old_receivables
 	FROM org_wallets w
 	WHERE w.org_id IN (SELECT oid FROM wallet_totals) FOR UPDATE),
+org_pre AS MATERIALIZED (
+	SELECT o.id FROM public.organizations o
+	WHERE o.id IN (SELECT org_id FROM wallet_pre) FOR KEY SHARE),
 covered AS (
 	UPDATE org_wallets w
 	SET balance = w.balance - LEAST(w.balance, t.delta),
@@ -139,6 +149,7 @@ budgeted AS (
 		updated_at = now()
 	FROM totals t
 	WHERE m.org_id = t.oid AND m.user_id = t.uid AND m.spend_limit_millis > 0
+		AND (SELECT COUNT(*) FROM org_pre) >= 0
 	RETURNING m.org_id, m.user_id),
 arrears_log AS (
 	INSERT INTO org_balance_logs

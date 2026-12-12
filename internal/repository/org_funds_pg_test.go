@@ -65,8 +65,17 @@ func newPGOrgFundsRound(t *testing.T, round int) pgOrgFunds {
 	return f
 }
 
-// tx 在调用方事务内执行 fn（资金原语的唯一合法调用形态：首句锁组织行）。
+// tx 在调用方事务内执行 fn（生产**钱包类**事务形态：不预锁组织行——首锁是原语里
+// 的 org_wallets 行，见 service.orgFundWalletTx）。
 func (f pgOrgFunds) tx(t *testing.T, fn func(tx repository.TxStore) error) {
+	t.Helper()
+	require.NoError(t, f.repos.WithTx(context.Background(), fn))
+}
+
+// policyTx 在调用方事务内执行**成员类**原语（budget reset / 成员额度）：生产形态是
+// service.orgFundPolicyTx —— **首语句** LockOrganization（organizations 锚），
+// 原语随后锁 org_members。
+func (f pgOrgFunds) policyTx(t *testing.T, fn func(tx repository.TxStore) error) {
 	t.Helper()
 	require.NoError(t, f.repos.WithTx(context.Background(), func(tx repository.TxStore) error {
 		if err := tx.LockOrganization(context.Background(), f.org.ID); err != nil {
@@ -99,9 +108,6 @@ func (f pgOrgFunds) debit(t *testing.T, amount int64, requestKey *string) (*doma
 		err error
 	)
 	txErr := f.repos.WithTx(context.Background(), func(tx repository.TxStore) error {
-		if e := tx.LockOrganization(context.Background(), f.org.ID); e != nil {
-			return e
-		}
 		w, dup, err = tx.DebitOrgWallet(context.Background(), f.org.ID, amount,
 			domain.OrgBalanceKindAdminDebit, requestKey, nil, nil)
 		return err
@@ -116,9 +122,6 @@ func (f pgOrgFunds) writeOff(t *testing.T, amount int64) (*domain.OrgWallet, err
 		err error
 	)
 	txErr := f.repos.WithTx(context.Background(), func(tx repository.TxStore) error {
-		if e := tx.LockOrganization(context.Background(), f.org.ID); e != nil {
-			return e
-		}
 		w, _, err = tx.WriteOffOrgWallet(context.Background(), f.org.ID, amount, nil, nil, nil)
 		return err
 	})
@@ -372,7 +375,7 @@ func TestPGOrgMemberBudgetLimitZeroClearsUsed(t *testing.T) {
 	f := newPGOrgFunds(t)
 	ctx := context.Background()
 	limit1, limit0 := int64(1000), int64(0)
-	f.tx(t, func(tx repository.TxStore) error {
+	f.policyTx(t, func(tx repository.TxStore) error {
 		_, err := tx.UpdateOrgMemberFunds(ctx, &domain.OrgMemberFundPatch{
 			OrgID: f.org.ID, UserID: f.member.ID, SpendLimitMillis: &limit1,
 		})
@@ -384,7 +387,7 @@ func TestPGOrgMemberBudgetLimitZeroClearsUsed(t *testing.T) {
 	require.NoError(t, err)
 
 	var m *domain.OrgFundMember
-	f.tx(t, func(tx repository.TxStore) error {
+	f.policyTx(t, func(tx repository.TxStore) error {
 		var err error
 		m, err = tx.UpdateOrgMemberFunds(ctx, &domain.OrgMemberFundPatch{
 			OrgID: f.org.ID, UserID: f.member.ID, SpendLimitMillis: &limit0,
@@ -414,7 +417,7 @@ func TestPGOrgSettleAccumulatesMemberBudget(t *testing.T) {
 
 	// 设上限后结算：used += delta。
 	limit := int64(1000)
-	f.tx(t, func(tx repository.TxStore) error {
+	f.policyTx(t, func(tx repository.TxStore) error {
 		_, e := tx.UpdateOrgMemberFunds(ctx, &domain.OrgMemberFundPatch{
 			OrgID: f.org.ID, UserID: f.member.ID, SpendLimitMillis: &limit,
 		})
@@ -439,7 +442,7 @@ func TestPGOrgBudgetResetAudit(t *testing.T) {
 		f.org.ID, f.member.ID)
 	require.NoError(t, err)
 	var prev int64
-	f.tx(t, func(tx repository.TxStore) error {
+	f.policyTx(t, func(tx repository.TxStore) error {
 		var e error
 		prev, e = tx.ResetOrgMemberBudget(ctx, f.org.ID, f.member.ID, f.owner.ID)
 		return e
@@ -520,6 +523,15 @@ func TestPGOrgFundsConservationAndReconciliation(t *testing.T) {
 // 无论两事务提交序如何，对账恒等式必须闭合、Σcost 必须被钱包面解释，且**绝不出现
 // 双重记账**（每行 cost 只被扣一次 = settled_cost_total 恰等于 Σbilled cost）。
 //
+// 锁序纪律：本用例的两路都按**生产事务序**（K7′，真库裁决）——
+//   - credit 走 orgFundWalletTx：首锁 org_wallets 行（**不** LockOrganization，
+//     组织行只由流水的 FK KEY SHARE 在语句末尾取得）；
+//   - settle 走 SettleOrgBatch：wallet_pre → org_pre(organizations KEY SHARE) → members。
+//
+// 旧版用例给 credit 加了 `LockOrganization` 首句（旧 spec 冻结序），那本身与 org 结算
+// 语句成 ABBA（40P01）——测试自己造死锁。锁序回归门在
+// `TestPGOrgNoDeadlockSettleReplace` / `TestPGOrgNoDeadlockResetReplace`（确定性交错）。
+//
 // 注：假阳 settle_arrears（并发 credit 下 shortfall 与 receivables 不同源）在**终态
 // 钱包三值上不可观测**（两个变体钱包完全相同，spec PASS 凭据已实测）——它的确定性
 // 门在 `TestOrgSettleStatementLocksWalletRow`（计划树的 LockRows 节点）。本用例守的是
@@ -537,10 +549,8 @@ func TestPGOrgFundsConcurrentSettleIdentity(t *testing.T) {
 		go func() {
 			defer func() { done <- struct{}{} }()
 			<-start
+			// 生产序：钱包先行，不预锁 organizations（orgFundWalletTx 的形态）。
 			creditErr = f.repos.WithTx(ctx, func(tx repository.TxStore) error {
-				if e := tx.LockOrganization(ctx, f.org.ID); e != nil {
-					return e
-				}
 				_, _, e := tx.CreditOrgWallet(ctx, f.org.ID, 150,
 					domain.OrgBalanceKindAdminCredit, nil, nil, nil)
 				return e

@@ -11,10 +11,16 @@ package repository
 // 「多语句同事务」的形态（锁钱包行 → 改 → 插流水），事务归属在**调用方**
 // （service.WithTx → TxStore 面），仓储不自开事务——与 ReplaceOrgMembers 同一纪律。
 //
-// 锁序（spec §4.3 冻结）：organizations → org_members → org_wallets → users。
-// 资金原语的第一条语句是 `SELECT … FOR UPDATE` 锁 org_wallets 行；调用方事务在
-// 此之前已锁 organizations（service.fundTx）。ABBA 由「所有资金事务先锁组织行、
-// 再锁钱包行」的结构性全序消除，重试（pgretry）只作兜底。
+// 锁序（K7′，P3 真库裁决冻结）：**org_wallets → organizations(FOR KEY SHARE) →
+// org_members → users**（users 永远最后）。资金写原语的**第一条语句**是
+// `SELECT … FOR UPDATE` 锁 org_wallets 行；`organizations` 的 KEY SHARE 由
+// `INSERT org_balance_logs` 的外键 AFTER ROW 触发器在该语句末尾取得，因此钱包事务
+// 的实际序是 `org_wallets → organizations` —— 与 org 结算车道同向。
+// 动成员/审计行的事务（budget reset / 成员额度）**必须**由调用方在事务首句
+// `LockOrganization` 取 organizations 锚（service.orgFundPolicyTx），否则
+// `org_members → organizations` 与 P1 替换写反向成环（真库 40P01）。
+// 资金写面**禁止**先锁 organizations 再锁钱包（那是 credit × settle 的 ABBA 形态）。
+// 重试（pgretry）只作兜底，正确性凭 K7′ 全序。
 //
 // 金额单位一律毫分（int64）；`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底
 // （不透支是结构约束，不是校验）。`org_balance_logs.amount` 一律**非负绝对值**，
@@ -160,9 +166,11 @@ func (r *OrgRepo) ListOrgBalanceLogs(ctx context.Context, orgID int64, limit int
 
 // --- 写面原语（**调用方事务内**执行；service 经 WithTx + fundTx 调用） ---
 
-// LockOrganization 资金事务的**第一条语句**：锁组织行（spec §4.3 锁序首项）。
-// 导出给 TxStore 面使用；未找到 → ErrNotFound（service 已有 404 前置读，这里是
-// 事务内一致性兜底）。
+// LockOrganization 组织锚（organizations 行的 FOR UPDATE）：**动 org_members /
+// 审计行的成员类事务**的第一条语句（budget reset、成员开关/额度、P4 软删/邀请）；
+// 动钱包的事务（credit/debit/write_off/转账）**不得**调用它（钱包必须先行，
+// 否则与 org 结算车道的 `org_wallets → organizations` 反向成环）。
+// 未找到 → ErrNotFound（service 已有 404 前置读，这里是事务内一致性兜底）。
 func (r *OrgRepo) LockOrganization(ctx context.Context, orgID int64) error {
 	return r.lockOrganization(ctx, orgID)
 }

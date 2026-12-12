@@ -382,9 +382,11 @@ type TxStore interface {
 	ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserID int64, userIDs []int64) ([]*domain.OrgMember, error)
 	ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, assigns []*domain.OrgGroupAssignment) ([]*domain.OrgGroupAssignment, error)
 	// 组织资金轴写面（spec 2026-12-12-org-shared-balance P3）：多语句同事务
-	// （锁 organizations → org_wallets → 改 → 插流水），事务归属调用方。
+	// （改 → 插流水），事务归属调用方。锁序按 K7′ 冻结：
+	// org_wallets → organizations(FOR KEY SHARE) → org_members → users。
 	// Amount 一律毫分正数；requestKey 非 nil 时幂等（重复请求返回 (钱包, false)）。
-	// LockOrganization 是**第一条语句**（锁序首项，spec §4.3 冻结）。
+	// LockOrganization 是**成员类事务**（budget reset / 成员额度 / P4 软删·邀请）的
+	// 第一条语句；**动钱包的原语不要先调它**（钱包必须先行，见 org_funds_repo.go 头注）。
 	LockOrganization(ctx context.Context, orgID int64) error
 	CreditOrgWallet(ctx context.Context, orgID, amount int64, kind string, requestKey *string, actorID *int64, memo *string) (*domain.OrgWallet, bool, error)
 	DebitOrgWallet(ctx context.Context, orgID, amount int64, kind string, requestKey *string, actorID *int64, memo *string) (*domain.OrgWallet, bool, error)

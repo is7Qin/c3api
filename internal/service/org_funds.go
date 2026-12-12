@@ -4,16 +4,26 @@
 
 package service
 
-// 组织**资金面**的服务层（spec 2026-12-12-org-shared-balance §3 K7/K8、§9.2 P3：
+// 组织**资金面**的服务层（spec 2026-12-12-org-shared-balance §3 K7′/K8、§9.2 P3：
 // 钱包 credit/debit/write_off、台账、成员付款开关/额度两态/budget reset）。
 //
-// 所有资金写都经同一个事务形态 `orgFundTx`：
+// 所有资金写都经 `withOrgWriteRetry`（55P03/40P01 有界重试，**只作兜底**），但事务
+// **锚点**按动到的资源分成两种形态（P3 锁序裁决 §8.2 / K7′）：
 //
-//	WithTx { LockOrganization → 资金原语 } + withOrgWriteRetry（55P03/40P01 有界重试）
+//	orgFundWalletTx：动钱包的事务（credit/debit/write_off，P4 转账）
+//	    首锁 = 仓储原语里的 org_wallets 行（`SELECT … FOR UPDATE`）；**不**预锁
+//	    organizations。组织行的锁由流水插入的外键 KEY SHARE 在语句末尾取得 ⇒
+//	    实际序 org_wallets → organizations，与 org 结算车道同向。
+//	orgFundPolicyTx：动成员/审计行的事务（budget reset、成员开关/额度，P4 软删/邀请）
+//	    **首语句 LockOrganization**，原语随后锁 org_members 并插 org_balance_logs。
+//	    不先锁组织行 ⇒ org_members → organizations 的下行序，与 P1 替换写
+//	    （organizations → org_members）构成确定性 ABBA（真库 40P01，50/500 量级）。
 //
-// 锁序 organizations → org_members → org_wallets（spec §4.3 冻结）由「事务第一条
-// 语句锁组织行」变成结构性事实；仓储原语再锁钱包行。45P03/40P01 只作兜底重试。
+// 全局全序（K7′ 冻结，`users` 永远最后）：
 //
+//	org_wallets → organizations(FOR KEY SHARE) → org_members → users
+//
+// 两种形态都是该全序的前缀；**禁止**第三种顺序（例如钱包事务先锁 organizations）。
 // 失效通路（K11，§10 表）：
 //   - 成员开关/额度/重置 → 走 invalidateOrgPolicy（KindMultipliers ≤200ms；资金域
 //     装载器由 ReloadMultipliers 末尾的 kick 触发，仍是唯一写者）；
@@ -111,7 +121,7 @@ func (s *Service) orgWalletWrite(ctx context.Context, orgID, amount int64, reque
 		// duplicated 是它的反面（true = request_key 命中已有流水，未再次记账）。
 		created bool
 	)
-	txErr := s.orgFundTx(ctx, orgID, func(tx repository.TxStore) error {
+	txErr := s.orgFundWalletTx(ctx, func(tx repository.TxStore) error {
 		var err error
 		wallet, created, err = op(tx, kind, key, note, actor)
 		return err
@@ -160,7 +170,7 @@ func (s *Service) UpdateOrgMemberFunds(ctx context.Context, orgID, userID int64,
 	}
 	patch.OrgID, patch.UserID = orgID, userID
 	var out *domain.OrgFundMember
-	txErr := s.orgFundTx(ctx, orgID, func(tx repository.TxStore) error {
+	txErr := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
 		var err error
 		out, err = tx.UpdateOrgMemberFunds(ctx, &patch)
 		return err
@@ -188,7 +198,7 @@ func (s *Service) ResetOrgMemberBudget(ctx context.Context, orgID, userID, actor
 		return 0, ErrInvalidInput
 	}
 	var prev int64
-	txErr := s.orgFundTx(ctx, orgID, func(tx repository.TxStore) error {
+	txErr := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
 		var err error
 		prev, err = tx.ResetOrgMemberBudget(ctx, orgID, userID, actorID)
 		return err
@@ -203,31 +213,50 @@ func (s *Service) ResetOrgMemberBudget(ctx context.Context, orgID, userID, actor
 	return prev, nil
 }
 
-// orgFundTx 资金写事务形态（唯一实现）：withOrgWriteRetry 包 WithTx，**不**预先锁
-// organizations 行——资金原语的第一条语句是它真正要改的行锁（org_wallets 行 /
-// org_members 行），见下方锁序论证。重试安全性：单事务整体重放；幂等键让重复请求收敛。
+// orgFundWalletTx 动钱包的资金写事务形态（唯一实现）：withOrgWriteRetry 包 WithTx，
+// **不**预先锁 organizations 行——资金原语的第一条语句是它真正要改的行锁
+// （`org_wallets` 行，见 repository.lockOrgWallet）。
 //
-// # 为什么资金原语不先锁 organizations（P3 真库实测修正，不是风格）
+// # 为什么钱包事不先锁 organizations（P3 真库裁决 K7′，不是风格）
 //
-// spec §4.3 冻结的锁序 organizations → org_members → org_wallets → users 针对**替换/
-// 转账事务**（多表、行集交叠、必须结构性防环）。资金原语只改钱包/成员单行 + 插一条
-// org_balance_logs；而 `org_balance_logs.org_id` 的 FK 会让**插流水**在同一事务里对
-// organizations 行取 `FOR KEY SHARE`。于是「先锁 organizations FOR UPDATE、再锁
-// org_wallets」的资金事务与 org 结算语句（先 wallet_pre FOR UPDATE、arrears_log 插入
-// 时对 organizations 取 KEY SHARE）构成 **ABBA 死锁**——P3 并发用例
-// `TestPGOrgFundsConcurrentSettleIdentity` 真库实测 40P01：
+// `org_balance_logs.org_id` 的外键会让**插流水**在同一事务里对 organizations 行取
+// `FOR KEY SHARE`（AFTER ROW 触发器，语句末尾）。若先锁 organizations FOR UPDATE，
+// 则钱包事务序变成 `organizations → org_wallets`，与 org 结算车道修复后的
+// `org_wallets → organizations(KEY SHARE)` 反向 ⇒ credit × settle 确定性 ABBA
+// （真库复现 40P01）。不预锁 ⇒ 实际序 `org_wallets → organizations`，与 K7′ 全序
+// 同向前缀。
 //
-//	credit:  LockOrganization(FOR UPDATE organizations) → lockOrgWallet → 等结算释放钱包
-//	settle:  wallet_pre FOR UPDATE(org_wallets) → arrears_log INSERT → 等 credit 释放 organizations
-//
-// 因此资金原语的**实际顺序**是：行锁（wallet/member）→ FK 的 KEY SHARE（organizations）
-// ——与结算语句同序，环不存在。替换/转账事务仍以 `LockOrganization` 开头（它们的行集
-// 交叠风险在 org_members/users，不在钱包）；P4 的转账若同时碰组织行与钱包行，也必须
-// 按「钱包 → 组织 KEY SHARE → users」落序（在 P4 的设计里再冻结）。
-func (s *Service) orgFundTx(ctx context.Context, orgID int64, fn func(tx repository.TxStore) error) error {
-	_ = orgID // 组织存在性已由调用方 organizationLive 前置（404），事务内不再取组织行锁
+// 动成员/审计行的写事务**不要**用本形态：见 orgFundPolicyTx。
+func (s *Service) orgFundWalletTx(ctx context.Context, fn func(tx repository.TxStore) error) error {
 	return s.withOrgWriteRetry(ctx, func() error {
 		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			return fn(tx)
+		})
+	})
+}
+
+// orgFundPolicyTx 动成员/审计行的资金写事务形态（唯一实现）：**首语句**
+// `LockOrganization`（organizations 锚），原语随后锁 `org_members` 行并插
+// `org_balance_logs`（外键 KEY SHARE，语句末尾）。
+//
+// 锚必须先于成员行：不先锁组织行时，事务序是 `org_members(FOR UPDATE) →
+// organizations(KEY SHARE，外键)`——与 P1 的 `ReplaceOrgMembers`
+// （`organizations FOR UPDATE → org_members`）反向 ⇒ 确定性 ABBA（P3 真库裁决：
+// reset × replace 125/500、settle × replace 50/500）。加锁后本事务序 =
+// `organizations → org_members`，落在 K7′ 全序的前缀上（与修复后的 org 结算车道
+// `org_wallets → organizations → org_members` 同向）。
+//
+// 新写路径（P4 成员软删/邀请接受/owner budget reset）必须复用本形态，不得自己
+// 拼第三份锁序；P4 转账（同时动钱包与成员）不在本形态内——它按
+// `org_wallets → organizations(KEY SHARE) → org_members → users` 单独落序。
+func (s *Service) orgFundPolicyTx(ctx context.Context, orgID int64, fn func(tx repository.TxStore) error) error {
+	return s.withOrgWriteRetry(ctx, func() error {
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			// 锁序首项必须是 organizations：本原语随后锁 org_members（budget reset 的
+			// prev FOR UPDATE / 成员额度 UPDATE），并在末尾插 org_balance_logs。
+			if err := tx.LockOrganization(ctx, orgID); err != nil {
+				return err
+			}
 			return fn(tx)
 		})
 	})
