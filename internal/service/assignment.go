@@ -5,7 +5,9 @@
 package service
 
 import (
+	"cmp"
 	"context"
+	"slices"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/notify"
@@ -117,6 +119,47 @@ func (s *Service) applyGroupAssignments(ctx context.Context, tx repository.TxSto
 
 // ListGroupsForUser 用户可选组列表（public 全部 + 已授予 private；/api/user/groups
 // 只读，key 创建时选组）。
-func (s *Service) ListGroupsForUser(ctx context.Context, userID int64) ([]*domain.Group, error) {
-	return s.store.ListGroupsForUser(ctx, userID)
+// ListGroupsForUser 用户可见组 + 每组的组织级倍率候选（**同一次 org 授予查询**）。
+//
+// 语义 A（组织授予的私有组对成员可见也可用，spec §12/P1 验收②）在这里与展示倍率
+// 候选合并：两者是同一条判据的两个投影（可见性 = 行存在、价格 = 倍率非 nil），
+// 消费方不必再查第二条 SQL（X6+X9）；org 授予为空时零额外分配、零额外查询。
+// 返回的 map 只含非 NULL 倍率的授予（nil = 授予但不改价 → 调用方回退组默认）。
+func (s *Service) ListGroupsForUser(ctx context.Context, userID int64) ([]*domain.Group, map[int64]int, error) {
+	groups, err := s.store.ListGroupsForUser(ctx, userID)
+	if err != nil {
+		return nil, nil, mapRepoErr(err)
+	}
+	grants, err := s.store.ListOrgGrantsForUser(ctx, userID)
+	if err != nil {
+		return nil, nil, mapRepoErr(err)
+	}
+	if len(grants) == 0 {
+		return groups, nil, nil
+	}
+	have := make(map[int64]struct{}, len(groups))
+	for _, g := range groups {
+		have[g.ID] = struct{}{}
+	}
+	orgMult := make(map[int64]int, len(grants))
+	missing := make([]int64, 0, len(grants))
+	for _, grant := range grants {
+		if grant.PriceMultiplier != nil {
+			orgMult[grant.GroupID] = *grant.PriceMultiplier
+		}
+		if _, ok := have[grant.GroupID]; !ok {
+			missing = append(missing, grant.GroupID)
+		}
+	}
+	if len(missing) > 0 {
+		// 组行只经既有 ent 映射批量取（不复制 "groups" 列集；grants 已由 SQL
+		// 过滤软删组）。一次 ID IN，替代逐 id GetGroup 的 N+1（X10）。
+		extra, err := s.store.GetGroupsByIDs(ctx, missing)
+		if err != nil {
+			return nil, nil, mapRepoErr(err)
+		}
+		groups = append(groups, extra...)
+		slices.SortFunc(groups, func(a, b *domain.Group) int { return cmp.Compare(a.ID, b.ID) })
+	}
+	return groups, orgMult, nil
 }

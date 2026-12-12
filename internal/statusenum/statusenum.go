@@ -115,12 +115,3 @@ const (
 	OrgMembershipStatusActive  OrgMembershipStatus = "active"
 	OrgMembershipStatusRemoved OrgMembershipStatus = "removed"
 )
-
-// Valid 报告 s 是否是已知的成员状态。
-func (s OrgMembershipStatus) Valid() bool {
-	switch s {
-	case OrgMembershipStatusActive, OrgMembershipStatusRemoved:
-		return true
-	}
-	return false
-}

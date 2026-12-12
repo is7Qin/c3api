@@ -80,3 +80,63 @@ func TestOrgPGConcurrentReplaceReversedOrderNoDeadlock(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, members, 2, "组织行/成员列表不变")
 }
+
+// TestOrgPGListGroupsForUserSemanticsA 语义 A 的展示面合并（X6+X9+X10）：
+//   - 组织授予的**私有**组经同一条 org 授予查询进入可见组列表（成员可见、非成员不可见）；
+//   - 同一次调用的 orgMult 候选只含非 NULL 倍率（nil = 授予但不改价 → 回退组默认）；
+//   - 组织 disabled ⇒ 组与候选一起消失（kill switch 同源）；
+//   - 授予组不在 base 列表时走 GetGroupsByIDs 批量取组（N+1 已消除）。
+func TestOrgPGListGroupsForUserSemanticsA(t *testing.T) {
+	ctx := context.Background()
+	s, repos := newOrgPGService(t)
+	newUser := func(email string) *domain.User {
+		u, err := repos.CreateUser(ctx, &domain.User{
+			Email: email, PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive,
+		})
+		require.NoError(t, err)
+		return u
+	}
+	owner := newUser("org-display-owner@example.com")
+	member := newUser("org-display-member@example.com")
+	outsider := newUser("org-display-outsider@example.com")
+
+	gFree, err := repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-display-free", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 15000,
+	})
+	require.NoError(t, err)
+	gKeep, err := repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-display-keep", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 15000,
+	})
+	require.NoError(t, err)
+	org, err := s.CreateOrganization(ctx, "display", owner.ID)
+	require.NoError(t, err)
+	_, err = s.ReplaceOrgMembers(ctx, org.ID, owner.ID, []int64{owner.ID, member.ID})
+	require.NoError(t, err)
+	free := 0
+	_, err = s.ReplaceOrgGroupAssignments(ctx, org.ID, []*domain.OrgGroupAssignment{
+		{GroupID: gKeep.ID},                         // 授予但不改价 → 可见、无倍率候选
+		{GroupID: gFree.ID, PriceMultiplier: &free}, // 授予 + 免费
+	})
+	require.NoError(t, err)
+
+	groups, orgMult, err := s.ListGroupsForUser(ctx, member.ID)
+	require.NoError(t, err)
+	require.Len(t, groups, 2, "两个组织授予的私有组都可见（成员本无 public/直接授予）")
+	require.Equal(t, gFree.ID, groups[0].ID, "返回按组 id 升序（批量取组后排序）")
+	require.Equal(t, gKeep.ID, groups[1].ID)
+	require.Equal(t, map[int64]int{gFree.ID: 0}, orgMult,
+		"候选只含非 NULL 倍率：gFree=0（免费）、gKeep=nil（授予不改价，回退组默认）")
+
+	groups, orgMult, err = s.ListGroupsForUser(ctx, outsider.ID)
+	require.NoError(t, err)
+	require.Empty(t, groups, "非成员看不到组织授予的私有组")
+	require.Empty(t, orgMult)
+
+	disabled := domain.OrgStatusDisabled
+	_, err = s.PatchOrganization(ctx, org.ID, nil, &disabled)
+	require.NoError(t, err)
+	groups, orgMult, err = s.ListGroupsForUser(ctx, member.ID)
+	require.NoError(t, err)
+	require.Empty(t, groups, "组织 disabled ⇒ 授予的私有组不可见")
+	require.Empty(t, orgMult)
+}

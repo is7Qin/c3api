@@ -17,17 +17,12 @@ import (
 // （UserGroup.EffectiveMultiplier = 专属覆盖 ?? 组织授予 ?? 组默认）。
 func (h *UserAPI) GetUserGroups(w http.ResponseWriter, r *http.Request) {
 	uid := currentUserID(r)
-	rows, err := h.svc.ListGroupsForUser(r.Context(), uid)
+	rows, orgOverrides, err := h.svc.ListGroupsForUser(r.Context(), uid)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
 	}
 	overrides, err := h.svc.GroupMultiplierOverrides(r.Context(), uid)
-	if err != nil {
-		httpface.WriteServiceErr(w, err)
-		return
-	}
-	orgOverrides, err := h.svc.OrgMultiplierOverrides(r.Context(), uid)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return

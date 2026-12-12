@@ -43,15 +43,6 @@ const (
 	OrgRoleMember OrgRole = "member"
 )
 
-// Valid 报告 r 是否是已知的组织成员角色。
-func (r OrgRole) Valid() bool {
-	switch r {
-	case OrgRoleOwner, OrgRoleMember:
-		return true
-	}
-	return false
-}
-
 // Organization 组织（organizations 行）。name 只做展示、**不唯一**——身份是 id。
 type Organization struct {
 	ID        int64
@@ -112,6 +103,17 @@ type OrgGroupGrant struct {
 	OrgID   int64
 	GroupID int64
 	Mult    int
+}
+
+// OrgGrantedGroup 用户经 active 组织获得的一条分组授予（**语义 A 的唯一值类型**：
+// 可见性与展示倍率都由这一份行集派生）。
+//
+// PriceMultiplier nil = 授予但**不改价格**（组仍可见，价格回退组默认）；非 nil =
+// 万分数（0 = 该组对组织成员免费）。这解决了旧实现「可见性查一条 SQL、倍率候选项
+// 再查一条同形 SQL」的双份判据（X6+X9）。
+type OrgGrantedGroup struct {
+	GroupID         int64
+	PriceMultiplier *int
 }
 
 // MultiplierCandidates 有效倍率的三层候选（万分数）：组织授予 / 用户覆盖 /

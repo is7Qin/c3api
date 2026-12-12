@@ -91,12 +91,12 @@ func (s *Service) checkGroupEligible(ctx context.Context, userID, groupID int64)
 			return g, nil
 		}
 	}
-	orgGroups, err := s.store.ListOrgGrantedGroupIDs(ctx, userID)
+	orgGrants, err := s.store.ListOrgGrantsForUser(ctx, userID)
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	for _, id := range orgGroups {
-		if id == groupID {
+	for _, grant := range orgGrants {
+		if grant.GroupID == groupID {
 			return g, nil
 		}
 	}

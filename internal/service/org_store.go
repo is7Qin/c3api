@@ -19,9 +19,12 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-// OrgStore 组织身份/成员/组织级分组授予的读面与单语句写面（三张表 raw SQL，
-// 无 ent 实体：0016 手写迁移）。
-type OrgStore interface {
+// OrgPolicyStore 组织**政策轴**的身份/成员/组织级分组授予读面与单语句写面
+// （三张表 raw SQL，无 ent 实体：0016 手写迁移）。
+//
+// 命名带 Policy 是结构性的（O4-F16）：P3 的钱包/额度（OrgFundsStore）、P4 的
+// 邀请/审计（OrgInviteStore）各自并列声明，别让这个接口长成 30 方法 God 接口。
+type OrgPolicyStore interface {
 	// ListOrganizations 全量组织（管理面列表，id 升序）。
 	ListOrganizations(ctx context.Context) ([]*domain.Organization, error)
 	// GetOrganization 单个组织（缺失 → repository.ErrNotFound ⇒ 404）。
@@ -34,10 +37,7 @@ type OrgStore interface {
 	ListOrgMembers(ctx context.Context, orgID int64) ([]*domain.OrgMember, error)
 	// ListOrgGroupAssignments 组织级分组授予（group_id 升序）。
 	ListOrgGroupAssignments(ctx context.Context, orgID int64) ([]*domain.OrgGroupAssignment, error)
-	// ListOrgGrantedGroupIDs 用户经其 active 组织获得的私有组 id（语义 A：组织
-	// 授予的私有组对成员可见也可用；组织 disabled ⇒ 不算）。
-	ListOrgGrantedGroupIDs(ctx context.Context, userID int64) ([]int64, error)
-	// ListOrgMultipliersForUser 用户经其 active 组织在各组的专属倍率（万分数；
-	// 仅非 NULL 授予）——展示面 org 候选的唯一来源。
-	ListOrgMultipliersForUser(ctx context.Context, userID int64) (map[int64]int, error)
+	// ListOrgGrantsForUser 用户经其 active 组织获得的分组授予（语义 A 的唯一
+	// 判据：组织授予的私有组对成员可见也可用、倍率候选同源；组织 disabled 不算）。
+	ListOrgGrantsForUser(ctx context.Context, userID int64) ([]*domain.OrgGrantedGroup, error)
 }

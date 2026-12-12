@@ -61,16 +61,6 @@ func (s *Service) GroupMultiplierOverrides(ctx context.Context, userID int64) (m
 	return out, nil
 }
 
-// OrgMultiplierOverrides 该用户经其 **active 组织**在各组的专属倍率（万分数；
-// 仅非 NULL 授予）。展示面的 org 候选：与 billing 的政策域快照同一条判据
-// （active 成员 + active 组织 + 非 NULL 倍率），只是这里实时查、不做快照。
-//
-// 有效倍率的三层定序只有一份实现（domain.EffectiveMultiplier）：
-// 用户覆盖 > 组织授予 > 组默认。
-func (s *Service) OrgMultiplierOverrides(ctx context.Context, userID int64) (map[int64]int, error) {
-	return s.store.ListOrgMultipliersForUser(ctx, userID)
-}
-
 // PriceDisplaysByGroup 组感知展示投影（spec §10.1/§5.4）：组 → 模型 → 展示数据。
 // **单次价格快照读 + 循环外一次 now**（展示只用无条件规则，与 tz/tier 无关）。
 //

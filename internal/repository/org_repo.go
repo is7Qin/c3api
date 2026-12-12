@@ -37,8 +37,10 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-// orgColumns 是组织行的 SELECT 列序（与 scanOrganization 逐列对应）。
-const orgColumns = `o.id, o.name, o.status, o.created_by, o.created_at, o.updated_at`
+// orgColumns 是组织行列序的**唯一**清单（SELECT 与 RETURNING 共用；单表语句里
+// 无前缀列名照样解析）。与 scanOrganization 逐列对应——加列/改序只许改这里
+// （R2 P2-4：旧实现有三份同形清单）。
+const orgColumns = `id, name, status, created_by, created_at, updated_at`
 
 // OrgRepo 组织政策轴持久面（raw SQL：无 ent 实体，见文件头）。
 type OrgRepo struct {
@@ -137,7 +139,7 @@ func (r *OrgRepo) ListOrgGroupAssignments(ctx context.Context, orgID int64) ([]*
 func (r *OrgRepo) CreateOrganization(ctx context.Context, name string, createdBy int64) (*domain.Organization, error) {
 	rows, err := r.query(ctx,
 		`INSERT INTO public.organizations (name, created_by) VALUES ($1, $2)
-		 RETURNING id, name, status, created_by, created_at, updated_at`, []any{name, createdBy})
+		 RETURNING `+orgColumns, []any{name, createdBy})
 	if err != nil {
 		return nil, orgWriteErr("create organization", err)
 	}
@@ -177,7 +179,7 @@ func (r *OrgRepo) PatchOrganization(ctx context.Context, id int64, name *string,
 	rows, err := r.query(ctx,
 		`UPDATE public.organizations o SET `+strings.Join(sets, ", ")+
 			fmt.Sprintf(" WHERE o.id = $%d", len(args))+
-			` RETURNING id, name, status, created_by, created_at, updated_at`, args)
+			` RETURNING `+orgColumns, args)
 	if err != nil {
 		return nil, orgWriteErr("patch organization", err)
 	}
@@ -300,14 +302,20 @@ func (r *OrgRepo) ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, a
 	return r.ListOrgGroupAssignments(ctx, orgID)
 }
 
-// ListOrgGrantedGroupIDs 用户经其 **active 组织**获得的私有组 id（升序，去重）。
+// ListOrgGrantsForUser 用户经其 **active 组织**获得的全部分组授予（升序）。
 //
-// 这是「语义 A」的唯一判据来源：组织授予的私有组对成员**可见也可用**（就像组被
-// 直接授予给他一样），而 `organizations.status='disabled'` 的组织授予一律不算
-// ——kill switch 在一条 JOIN 谓词里生效，不在 Go 侧再判一次。软删组不返回。
-func (r *OrgRepo) ListOrgGrantedGroupIDs(ctx context.Context, userID int64) ([]int64, error) {
+// 这是「语义 A」的**唯一判据来源**（X6+X9）：可见性 = 行存在、价格 = 倍率非 nil，
+// 两个消费面（repository 的组可见性 union 与展示面的倍率候选）都从这一份行集派生，
+// 不再有第二条同形 SQL。判据一句话：
+//   - `m.status='active' AND o.status='active'`：membership 与组织都要 active
+//     ——kill switch 在 JOIN 谓词里生效，不在 Go 侧再判一次；
+//   - `g.deleted_at IS NULL`：软删组不可见（同旧实现）；
+//   - 不滤 `a.price_multiplier IS NULL`：授予但**不改价**也要可见。
+//
+// 展示路径查询数：旧实现「可见性 + 倍率候选」两条 SQL → 本方法一条（X9）。
+func (r *OrgRepo) ListOrgGrantsForUser(ctx context.Context, userID int64) ([]*domain.OrgGrantedGroup, error) {
 	rows, err := r.query(ctx,
-		`SELECT DISTINCT a.group_id
+		`SELECT a.group_id, a.price_multiplier
 		 FROM public.org_members m
 		 JOIN public.organizations o ON o.id = m.org_id
 		 JOIN public.org_group_assignments a ON a.org_id = m.org_id
@@ -315,52 +323,23 @@ func (r *OrgRepo) ListOrgGrantedGroupIDs(ctx context.Context, userID int64) ([]i
 		 WHERE m.user_id = $1 AND m.status = 'active' AND o.status = 'active' AND g.deleted_at IS NULL
 		 ORDER BY a.group_id`, []any{userID})
 	if err != nil {
-		return nil, fmt.Errorf("list org granted groups: %w", err)
+		return nil, fmt.Errorf("list org grants: %w", err)
 	}
 	defer rows.Close()
-	out := make([]int64, 0, 8)
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("list org granted groups: %w", err)
-		}
-		out = append(out, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list org granted groups: %w", err)
-	}
-	return out, nil
-}
-
-// ListOrgMultipliersForUser 用户经其 active 组织在各组的**专属倍率**（万分数；
-// 仅 price_multiplier 非 NULL 的授予）。展示面（/api/user/groups、/api/user/models）
-// 用它喂 `domain.EffectiveMultiplier` 的 org 候选——与 billing 的装载快照同一条
-// 判据（active 成员 + active 组织 + 非 NULL 倍率），只是读面走实时查。
-func (r *OrgRepo) ListOrgMultipliersForUser(ctx context.Context, userID int64) (map[int64]int, error) {
-	rows, err := r.query(ctx,
-		`SELECT a.group_id, a.price_multiplier
-		 FROM public.org_members m
-		 JOIN public.organizations o ON o.id = m.org_id
-		 JOIN public.org_group_assignments a ON a.org_id = m.org_id
-		 WHERE m.user_id = $1 AND m.status = 'active' AND o.status = 'active'
-		   AND a.price_multiplier IS NOT NULL`, []any{userID})
-	if err != nil {
-		return nil, fmt.Errorf("list org multipliers: %w", err)
-	}
-	defer rows.Close()
-	out := make(map[int64]int, 8)
+	out := make([]*domain.OrgGrantedGroup, 0, 8)
 	for rows.Next() {
 		var (
-			groupID int64
-			mult    int64
+			grant domain.OrgGrantedGroup
+			mult  sql.NullInt64
 		)
-		if err := rows.Scan(&groupID, &mult); err != nil {
-			return nil, fmt.Errorf("list org multipliers: %w", err)
+		if err := rows.Scan(&grant.GroupID, &mult); err != nil {
+			return nil, fmt.Errorf("list org grants: %w", err)
 		}
-		out[groupID] = int(mult)
+		grant.PriceMultiplier = nullInt64IntPtr(mult)
+		out = append(out, &grant)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list org multipliers: %w", err)
+		return nil, fmt.Errorf("list org grants: %w", err)
 	}
 	return out, nil
 }

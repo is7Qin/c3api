@@ -443,3 +443,47 @@ func TestUserModelsExposeCacheWrite1h(t *testing.T) {
 	require.NotNil(t, byName["m-ttl-zero"].CacheWrite1hPerM, "显式 0 必须与 null 可判别")
 	require.Zero(t, *byName["m-ttl-zero"].CacheWrite1hPerM)
 }
+
+// TestUserGroupsOrgGrantsDisplay 语义 A + 展示倍率（X6 / R5 G5）：组织授予的私有组
+// 出现在 /api/user/groups，有效倍率取组织候选（domain.EffectiveMultiplier 定序）；
+// NULL 倍率 = 授予但不改价 → 回退组默认。此用例在「删掉展示侧 org 候选」时变红。
+func TestUserGroupsOrgGrantsDisplay(t *testing.T) {
+	doAdmin, doUser, store, _ := newModelCatalogRouters(t, nil)
+	createPrivate := func(body string) int64 {
+		rec := doAdmin(http.MethodPost, "/api/admin/groups", body, "")
+		require.Equal(t, http.StatusOK, rec.Code, "create %s: %s", body, rec.Body.String())
+		var g Group
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &g))
+		return *g.ID
+	}
+	gFree := createPrivate(`{"name":"g-org-free","visibility":"private","price_multiplier":1.5}`)
+	gKeep := createPrivate(`{"name":"g-org-keep","visibility":"private","price_multiplier":1.5}`)
+	token, uid := registerAndGet(t, doUser, "org-display@example.com")
+
+	zero := 0
+	if store.orgGrants == nil {
+		store.orgGrants = make(map[int64][]*domain.OrgGrantedGroup)
+	}
+	store.orgGrants[uid] = []*domain.OrgGrantedGroup{
+		{GroupID: gFree, PriceMultiplier: &zero}, // 0 = 免费（组织授予优先）
+		{GroupID: gKeep},                         // nil = 授予但不改价 → 组默认 1.5
+	}
+
+	rec := doUser(http.MethodGet, "/api/user/groups", "", token)
+	require.Equal(t, http.StatusOK, rec.Code, "groups: %s", rec.Body.String())
+	var groups []userapi.UserGroup
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &groups))
+	require.Len(t, groups, 2, "组织授予的私有组对成员可见（语义 A）")
+	byName := map[string]userapi.UserGroup{}
+	for _, g := range groups {
+		byName[*g.Name] = g
+	}
+	freeGroup, ok := byName["g-org-free"]
+	require.True(t, ok, "g-org-free 必须可见")
+	require.NotNil(t, freeGroup.EffectiveMultiplier)
+	require.Equal(t, 0.0, *freeGroup.EffectiveMultiplier, "组织授予 0 ⇒ 免费（展示面走 org 候选）")
+	keepGroup, ok := byName["g-org-keep"]
+	require.True(t, ok, "g-org-keep 必须可见（NULL 倍率仍授予可见性）")
+	require.NotNil(t, keepGroup.EffectiveMultiplier)
+	require.Equal(t, 1.5, *keepGroup.EffectiveMultiplier, "nil = 授予但不改价 ⇒ 回退组默认 ×1.5")
+}

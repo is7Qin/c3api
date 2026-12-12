@@ -8,7 +8,6 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"sort"
 	"strings"
 	"time"
 
@@ -774,39 +773,16 @@ func (r *Repository) ListAssignmentsByGroup(ctx context.Context, groupID int64) 
 	return r.Assignments.ListByGroup(ctx, groupID)
 }
 
+// ListGroupsForUser 用户可见组（public + 直接授予的 private）。语义 A（组织授予的
+// 私有组也可见）的 union 在 **service** 层做：它需要同一份 org 授予行集来喂展示
+// 倍率候选（X6+X9 的单条判据），放在门面里会变成第二次查询或第二套判据。
 func (r *Repository) ListGroupsForUser(ctx context.Context, userID int64) ([]*domain.Group, error) {
-	base, err := r.Assignments.ListGroupsForUser(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	// 语义 A：组织授予的私有组对成员**可见也可用**（organizations.status='disabled'
-	// 时不算——判据在 OrgRepo 的 JOIN 里，不在这里再判一次）。组织授予通常为空，
-	// 那时直接返回原切片（未启用组织的部署零额外分配）。
-	orgIDs, err := r.Orgs.ListOrgGrantedGroupIDs(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	if len(orgIDs) == 0 {
-		return base, nil
-	}
-	have := make(map[int64]struct{}, len(base))
-	for _, g := range base {
-		have[g.ID] = struct{}{}
-	}
-	for _, id := range orgIDs {
-		if _, ok := have[id]; ok {
-			continue
-		}
-		// 组行只能经既有 ent 映射取（不在这里复制 "groups" 的列集——那是第二份
-		// 真相）；orgIDs 已被 SQL 过滤掉软删组，故这里不会拿到软删行。
-		g, err := r.Groups.GetGroup(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		base = append(base, g)
-	}
-	sort.Slice(base, func(i, j int) bool { return base[i].ID < base[j].ID })
-	return base, nil
+	return r.Assignments.ListGroupsForUser(ctx, userID)
+}
+
+// GetGroupsByIDs 批量取组（语义 A union 用；一次 ID IN，替代逐 id GetGroup）。
+func (r *Repository) GetGroupsByIDs(ctx context.Context, ids []int64) ([]*domain.Group, error) {
+	return r.Groups.GetGroupsByIDs(ctx, ids)
 }
 
 // LoadGroupAccounts 单组账号（删组前组内账号校验用——含账号组显式拒绝 409；
@@ -1323,14 +1299,10 @@ func (r *Repository) ListOrgGroupAssignments(ctx context.Context, orgID int64) (
 	return r.Orgs.ListOrgGroupAssignments(ctx, orgID)
 }
 
-// ListOrgGrantedGroupIDs 用户经 active 组织获得的私有组 id（语义 A 的唯一判据）。
-func (r *Repository) ListOrgGrantedGroupIDs(ctx context.Context, userID int64) ([]int64, error) {
-	return r.Orgs.ListOrgGrantedGroupIDs(ctx, userID)
-}
-
-// ListOrgMultipliersForUser 用户经 active 组织在各组的专属倍率（展示面 org 候选）。
-func (r *Repository) ListOrgMultipliersForUser(ctx context.Context, userID int64) (map[int64]int, error) {
-	return r.Orgs.ListOrgMultipliersForUser(ctx, userID)
+// ListOrgGrantsForUser 用户经 active 组织获得的分组授予（语义 A 的唯一判据：
+// 可见性与展示倍率候选同源）。
+func (r *Repository) ListOrgGrantsForUser(ctx context.Context, userID int64) ([]*domain.OrgGrantedGroup, error) {
+	return r.Orgs.ListOrgGrantsForUser(ctx, userID)
 }
 
 // ReplaceOrgMembers 组织成员替换式写入（TxStore 面：必须由调用方事务承载——

@@ -78,6 +78,25 @@ func (r *GroupRepo) GetGroup(ctx context.Context, id int64) (*domain.Group, erro
 	return toDomainGroup(row), nil
 }
 
+// GetGroupsByIDs 批量取组（id IN 一次查询，替代逐 id GetGroup 的 N+1；先例
+// TemplateRepo.GetTemplatesByIDs）。供用户面「组可见性 union」用：org 授予的组
+// 不在 base 列表里时一次取回。调用方已由 SQL 过滤软删组，这里不过滤（与 GetGroup
+// 同口径：id 存在即返回；缺失 id 静默省略，调用方按结果集对齐）。
+func (r *GroupRepo) GetGroupsByIDs(ctx context.Context, ids []int64) ([]*domain.Group, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := r.client.Group.Query().Where(group.IDIn(ids...)).All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*domain.Group, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, toDomainGroup(row))
+	}
+	return out, nil
+}
+
 func (r *GroupRepo) ListGroups(ctx context.Context, q ListQuery) ([]*domain.Group, int64, error) {
 	// 软删除：列表默认过滤已删（count 同谓词——pred 复用）；GET 单个不过滤。
 	pred := r.client.Group.Query().Where(group.DeletedAtIsNil())

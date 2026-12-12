@@ -75,14 +75,6 @@ func TestEffectiveMultiplierMatrix(t *testing.T) {
 	}
 }
 
-// TestOrgRoleValid 角色词表只有 owner/member（DB CHECK 的 Go 侧对照）。
-func TestOrgRoleValid(t *testing.T) {
-	require.True(t, OrgRoleOwner.Valid())
-	require.True(t, OrgRoleMember.Valid())
-	require.False(t, OrgRole("admin").Valid())
-	require.False(t, OrgRole("").Valid())
-}
-
 // TestOrgStatusAliases statusenum 是唯一权威：别名必须指向同一组值。
 func TestOrgStatusAliases(t *testing.T) {
 	require.Equal(t, "active", string(OrgStatusActive))
@@ -90,6 +82,4 @@ func TestOrgStatusAliases(t *testing.T) {
 	require.True(t, OrgStatusActive.Valid())
 	require.False(t, OrgStatus("removed").Valid(), "removed 只属于成员状态")
 	require.Equal(t, "removed", string(OrgMembershipStatusRemoved))
-	require.True(t, OrgMembershipStatusRemoved.Valid())
-	require.False(t, OrgMembershipStatus("disabled").Valid(), "disabled 只属于组织状态")
 }

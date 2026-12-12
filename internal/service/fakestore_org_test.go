@@ -95,9 +95,10 @@ func (o *fakeStoreOrgs) ListOrgGroupAssignments(ctx context.Context, orgID int64
 	return cloneOrgAssigns(o.orgAssigns[orgID]), nil
 }
 
-// ListOrgGrantedGroupIDs 语义 A：active 成员 + active 组织 + 未软删组的授予。
-func (o *fakeStoreOrgs) ListOrgGrantedGroupIDs(ctx context.Context, userID int64) ([]int64, error) {
-	var out []int64
+// ListOrgGrantsForUser 语义 A 的唯一判据来源（active 成员 + active 组织 + 授予）：
+// 替身按真实 SQL 的两个投影返回（可见性 = 行存在、价格 = 倍率非 nil）。
+func (o *fakeStoreOrgs) ListOrgGrantsForUser(ctx context.Context, userID int64) ([]*domain.OrgGrantedGroup, error) {
+	var out []*domain.OrgGrantedGroup
 	for orgID, members := range o.orgMembers {
 		org, ok := o.orgs[orgID]
 		if !ok || org.Status != domain.OrgStatusActive {
@@ -114,75 +115,52 @@ func (o *fakeStoreOrgs) ListOrgGrantedGroupIDs(ctx context.Context, userID int64
 			continue
 		}
 		for _, a := range o.orgAssigns[orgID] {
-			out = append(out, a.GroupID)
+			c := *a
+			cp := c.PriceMultiplier
+			if cp != nil {
+				v := *cp
+				cp = &v
+			}
+			out = append(out, &domain.OrgGrantedGroup{GroupID: a.GroupID, PriceMultiplier: cp})
 		}
 	}
 	return out, nil
 }
 
-// ListOrgMultipliersForUser 展示面 org 候选（仅非 NULL 授予，active 组织）。
-func (o *fakeStoreOrgs) ListOrgMultipliersForUser(ctx context.Context, userID int64) (map[int64]int, error) {
-	out := make(map[int64]int, 4)
-	for orgID, members := range o.orgMembers {
-		org, ok := o.orgs[orgID]
-		if !ok || org.Status != domain.OrgStatusActive {
-			continue
-		}
-		active := false
-		for _, m := range members {
-			if m.UserID == userID && m.Status == domain.OrgMembershipStatusActive {
-				active = true
-				break
-			}
-		}
-		if !active {
-			continue
-		}
-		for _, a := range o.orgAssigns[orgID] {
-			if a.PriceMultiplier != nil {
-				out[a.GroupID] = *a.PriceMultiplier
-			}
+// GetGroupsByIDs 批量取组（语义 A union 用）。
+func (f *fakeStore) GetGroupsByIDs(ctx context.Context, ids []int64) ([]*domain.Group, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*domain.Group, 0, len(ids))
+	for _, id := range ids {
+		if g, ok := f.groups[id]; ok {
+			c := *g
+			out = append(out, &c)
 		}
 	}
 	return out, nil
 }
 
-// ReplaceOrgMembers fake 的替换语义（与 repository 同序）：未列出的 active 行标
-// removed、其余 owner 降 member、目标行 upsert 成 active。
+// ReplaceOrgMembers 替身**只做整份替换**（输入顺序保留，便于用例断言「交给仓储
+// 的顺序已排序」）：三步软移除/降 owner/upsert 的语义由 repository/org_pg_test.go
+// 对真库验证——在这里复刻第二套算法，唯一后果是造出一个只断言复刻本身的用例
+// （X11：旧 TestOrgReplaceMembersSemantics 已删）。
 func (f *fakeTx) ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserID int64, userIDs []int64) ([]*domain.OrgMember, error) {
 	f.ensureOrg()
-	want := make(map[int64]struct{}, len(userIDs))
-	for _, uid := range userIDs {
-		want[uid] = struct{}{}
+	prev := make(map[int64]*domain.OrgMember, len(f.orgMembers[orgID]))
+	for _, m := range f.orgMembers[orgID] {
+		prev[m.UserID] = m
 	}
-	cur := cloneOrgMembers(f.orgMembers[orgID])
-	byUser := make(map[int64]*domain.OrgMember, len(cur))
-	for _, m := range cur {
-		byUser[m.UserID] = m
-	}
-	for _, m := range cur {
-		if _, keep := want[m.UserID]; !keep && m.Status == domain.OrgMembershipStatusActive {
-			m.Status = domain.OrgMembershipStatusRemoved
-		}
-	}
-	for _, m := range cur {
-		if m.Role == domain.OrgRoleOwner && m.UserID != ownerUserID && m.Status == domain.OrgMembershipStatusActive {
-			m.Role = domain.OrgRoleMember
-		}
-	}
+	out := make([]*domain.OrgMember, 0, len(userIDs))
 	for _, uid := range userIDs {
 		role := domain.OrgRoleMember
 		if uid == ownerUserID {
 			role = domain.OrgRoleOwner
 		}
-		if m, ok := byUser[uid]; ok {
-			m.Role, m.Status = role, domain.OrgMembershipStatusActive
-			continue
+		m := &domain.OrgMember{OrgID: orgID, UserID: uid, Role: role, Status: domain.OrgMembershipStatusActive}
+		if old, ok := prev[uid]; ok {
+			m.CreatedAt, m.UpdatedAt = old.CreatedAt, old.UpdatedAt
 		}
-		byUser[uid] = &domain.OrgMember{OrgID: orgID, UserID: uid, Role: role, Status: domain.OrgMembershipStatusActive}
-	}
-	out := make([]*domain.OrgMember, 0, len(byUser))
-	for _, m := range byUser {
 		out = append(out, m)
 	}
 	f.orgMembers[orgID] = out
@@ -286,34 +264,6 @@ func TestOrgReplaceMembersValidation(t *testing.T) {
 	// 组织不存在
 	_, err = s.ReplaceOrgMembers(ctx, 99, 1, []int64{1})
 	require.ErrorIs(t, err, ErrNotFound, "组织不存在 ⇒ 404")
-}
-
-// TestOrgReplaceMembersSemantics 替换语义：重复 id 去重、未列出即移除、owner 唯一。
-func TestOrgReplaceMembersSemantics(t *testing.T) {
-	ctx := context.Background()
-	s := orgTestService(t)
-	org, err := s.CreateOrganization(ctx, "acme", 0)
-	require.NoError(t, err)
-
-	post, err := s.ReplaceOrgMembers(ctx, org.ID, 1, []int64{1, 2, 2})
-	require.NoError(t, err)
-	require.Len(t, post, 2, "重复 id 去重")
-	roles := map[int64]domain.OrgRole{}
-	for _, m := range post {
-		roles[m.UserID] = m.Role
-	}
-	require.Equal(t, domain.OrgRoleOwner, roles[1])
-	require.Equal(t, domain.OrgRoleMember, roles[2])
-
-	// 第二次替换：1 留任 owner、2 移除
-	post, err = s.ReplaceOrgMembers(ctx, org.ID, 1, []int64{1})
-	require.NoError(t, err)
-	require.Len(t, post, 2, "removed 行保留（软移除）")
-	for _, m := range post {
-		if m.UserID == 2 {
-			require.Equal(t, domain.OrgMembershipStatusRemoved, m.Status)
-		}
-	}
 }
 
 // TestOrgReplaceGroupAssignmentsValidation 授予替换的写面校验矩阵。

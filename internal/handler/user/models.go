@@ -24,17 +24,12 @@ import (
 // domain.EffectiveMultiplier；与 billing 热路径同源）。
 func (h *UserAPI) GetUserModels(w http.ResponseWriter, r *http.Request) {
 	uid := currentUserID(r)
-	groups, err := h.svc.ListGroupsForUser(r.Context(), uid)
+	groups, orgOverrides, err := h.svc.ListGroupsForUser(r.Context(), uid)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
 	}
 	overrides, err := h.svc.GroupMultiplierOverrides(r.Context(), uid)
-	if err != nil {
-		httpface.WriteServiceErr(w, err)
-		return
-	}
-	orgOverrides, err := h.svc.OrgMultiplierOverrides(r.Context(), uid)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return

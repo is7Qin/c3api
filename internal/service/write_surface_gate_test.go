@@ -176,7 +176,6 @@ var allowedServiceMethods = []string{
 	"LoginUser",
 	"MailConfig",
 	"OrderPayURL",
-	"OrgMultiplierOverrides",
 	"Overview",
 	"PatchAccount",
 	"PatchOrganization",

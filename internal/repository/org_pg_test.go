@@ -172,46 +172,56 @@ func TestPGOrgLoadPolicyDisabled(t *testing.T) {
 	require.False(t, policy[member.ID][0].OrgActive, "disabled 组织 ⇒ orgActive=false")
 }
 
-// TestPGOrgGrantedGroupsSemanticsA 语义 A：组织授予的私有组对成员**可见**；
-// 非成员看不到；组织 disabled 后不再可见（含展示面的倍率候选）。
+// TestPGOrgGrantedGroupsSemanticsA 语义 A 的**唯一判据来源**（X6+X9）：
+// ListOrgGrantsForUser 一条 SQL 同时给出「可见性（行存在）」与「展示倍率候选
+// （倍率非 nil）」；非成员/disabled 组织都查不到。可见性 union 在 service 层
+// （service.TestOrgPGListGroupsForUserSemanticsA 用真库覆盖）。
 func TestPGOrgGrantedGroupsSemanticsA(t *testing.T) {
 	f := newPGOrgFixture(t)
 	ctx := context.Background()
 	member := f.newUser(t, "org-member4@example.com")
 	outsider := f.newUser(t, "org-outsider@example.com")
-	g, err := f.repos.Groups.CreateGroup(ctx, &domain.Group{
+	privateG, err := f.repos.Groups.CreateGroup(ctx, &domain.Group{
 		Name: "org-private", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 10000,
+	})
+	require.NoError(t, err)
+	visibleOnly, err := f.repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-null-mult", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 10000,
 	})
 	require.NoError(t, err)
 
 	_, err = f.repos.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
 	require.NoError(t, err)
-	f.replaceAssignments(t, []*domain.OrgGroupAssignment{{GroupID: g.ID, PriceMultiplier: new(int)}})
+	free := 0
+	f.replaceAssignments(t, []*domain.OrgGroupAssignment{
+		{GroupID: visibleOnly.ID},                      // 授予但不改价：可见、不进倍率候选
+		{GroupID: privateG.ID, PriceMultiplier: &free}, // 授予 + 免费
+	})
 
-	ids, err := f.repos.ListOrgGrantedGroupIDs(ctx, member.ID)
+	grants, err := f.repos.ListOrgGrantsForUser(ctx, member.ID)
 	require.NoError(t, err)
-	require.Equal(t, []int64{g.ID}, ids, "成员经组织获得该私有组")
+	require.Equal(t, []*domain.OrgGrantedGroup{
+		{GroupID: visibleOnly.ID},
+		{GroupID: privateG.ID, PriceMultiplier: &free},
+	}, grants, "成员经组织获得两条授予（升序；NULL 倍率保留为可见行）")
 
-	// 可见性面（ListGroupsForUser）同样认这条授予
-	groups, err := f.repos.ListGroupsForUser(ctx, member.ID)
+	// base 可见性（public/直接授予）不含组织授予——union 在 service 层（同一条
+	// 行集的第二个投影），仓储这里不再写第二套判据。
+	base, err := f.repos.ListGroupsForUser(ctx, member.ID)
 	require.NoError(t, err)
-	require.Len(t, groups, 1)
-	require.Equal(t, g.ID, groups[0].ID)
+	require.Empty(t, base, "组织授予不混进 base 可见性（X6：判据只有一份）")
 
-	ids, err = f.repos.ListOrgGrantedGroupIDs(ctx, outsider.ID)
+	grants, err = f.repos.ListOrgGrantsForUser(ctx, outsider.ID)
 	require.NoError(t, err)
-	require.Empty(t, ids, "非成员看不到")
+	require.Empty(t, grants, "非成员看不到")
 
-	// disabled ⇒ 对外可见性与展示面倍率一起失效
+	// disabled ⇒ 授予整体失效（kill switch 在 JOIN 谓词里）。
 	disabled := domain.OrgStatusDisabled
 	_, err = f.repos.PatchOrganization(ctx, f.org.ID, nil, &disabled)
 	require.NoError(t, err)
-	ids, err = f.repos.ListOrgGrantedGroupIDs(ctx, member.ID)
+	grants, err = f.repos.ListOrgGrantsForUser(ctx, member.ID)
 	require.NoError(t, err)
-	require.Empty(t, ids, "组织 disabled ⇒ 授予不算")
-	mults, err := f.repos.ListOrgMultipliersForUser(ctx, member.ID)
-	require.NoError(t, err)
-	require.Empty(t, mults, "disabled 组织的倍率也不进展示面")
+	require.Empty(t, grants, "组织 disabled ⇒ 授予不算")
 }
 
 // TestPGOrgLoadersDeterministicOrder 政策域装载顺序是确定性来源（X8+X17）：
