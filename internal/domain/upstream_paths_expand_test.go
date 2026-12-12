@@ -67,6 +67,91 @@ func TestExpandUpstreamPathDefault(t *testing.T) {
 	}
 }
 
+// TestExpandUpstreamPathActionCountTokens action 参数化（spec
+// gemini-native-passthrough §5.3 S2 / §12.1）：第三个动作 `:countTokens` 由唯一
+// 展开器展开，bool 入口的行为**逐字节不变**（上面 Default 表就是它的回归锚）。
+//
+// 每行同时断言 bool 入口与 action 入口：动作参数不是"新的一条路径"，而是同一
+// 展开器的参数——两处对 model/custom/静态值的处理必须同源。
+func TestExpandUpstreamPathActionCountTokens(t *testing.T) {
+	cases := []struct {
+		name  string
+		ct    credential.Type
+		up    *domain.TemplateUpstream
+		model string
+		want  string
+	}{
+		{"默认模板", credential.TypeAPIKey, nil, "gemini-2.5-pro", "/v1beta/models/gemini-2.5-pro:countTokens"},
+		{"模型名转义", credential.TypeAPIKey, nil, "a/b:c d", "/v1beta/models/a%2Fb:c%20d:countTokens"},
+		{"覆盖模板", credential.TypeCustom, geminiUpstream(map[string]string{"gemini": "proxy/gemini/models/{model}:{action}?x=1"}), "m", "/proxy/gemini/models/m:countTokens?x=1"},
+		{"静态覆盖值原样", credential.TypeCustom, geminiUpstream(map[string]string{"gemini": "models/fixed:generateContent"}), "m", "models/fixed:generateContent"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, domain.ExpandUpstreamPathAction(tc.ct, tc.up, tc.model, domain.UpstreamActionCountTokens))
+		})
+	}
+	// 动作映射唯一性：bool 入口只经 UpstreamActionForStream 取动作。
+	require.Equal(t, domain.UpstreamActionGenerateContent, domain.UpstreamActionForStream(false))
+	require.Equal(t, domain.UpstreamActionStreamGenerateContent, domain.UpstreamActionForStream(true))
+}
+
+// TestExpandUpstreamPathActionAllocs 热路径：action 入口同样只允许「1 次结果
+// 分配」（默认模板的多操作数拼接 / 覆盖模板的单遍 Builder），与 bool 入口同口径。
+func TestExpandUpstreamPathActionAllocs(t *testing.T) {
+	up := geminiUpstream(map[string]string{"gemini": "v1beta/models/{model}:{action}"})
+	for _, tc := range []struct {
+		name string
+		ct   credential.Type
+		up   *domain.TemplateUpstream
+	}{
+		{"默认模板", credential.TypeAPIKey, nil},
+		{"覆盖模板", credential.TypeCustom, up},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(100, func() {
+				_ = domain.ExpandUpstreamPathAction(tc.ct, tc.up, "gemini-2.5-pro", domain.UpstreamActionCountTokens)
+			})
+			require.LessOrEqual(t, allocs, float64(1), "%s: action 入口分配 %v，超出单次结果分配", tc.name, allocs)
+		})
+	}
+}
+
+// BenchmarkExpandUpstreamPathAction §12.1 的 bench 证据：bool 入口（既有调用点）
+// 与 action 入口（countTokens）在同一条默认模板上应当零差异——薄包装被内联，
+// 分配面都是 1 alloc。
+func BenchmarkExpandUpstreamPathAction(b *testing.B) {
+	up := geminiUpstream(map[string]string{"gemini": "v1beta/models/{model}:{action}"})
+	entries := []struct {
+		name string
+		call func(credential.Type, *domain.TemplateUpstream, string) string
+	}{
+		{"bool-stream-false", func(ct credential.Type, u *domain.TemplateUpstream, m string) string {
+			return domain.ExpandUpstreamPath(ct, u, m, false)
+		}},
+		{"action-countTokens", func(ct credential.Type, u *domain.TemplateUpstream, m string) string {
+			return domain.ExpandUpstreamPathAction(ct, u, m, domain.UpstreamActionCountTokens)
+		}},
+	}
+	for _, e := range entries {
+		for _, tc := range []struct {
+			name string
+			ct   credential.Type
+			up   *domain.TemplateUpstream
+		}{
+			{"default-tpl", credential.TypeAPIKey, nil},
+			{"custom-tpl", credential.TypeCustom, up},
+		} {
+			b.Run(e.name+"/"+tc.name, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_ = e.call(tc.ct, tc.up, "gemini-2.5-pro")
+				}
+			})
+		}
+	}
+}
+
 // TestExpandUpstreamPathAllocsSingleString 热路径：展开器每请求调用一次（A17 要求 0 alloc）。
 func TestExpandUpstreamPathAllocsSingleString(t *testing.T) {
 	up := geminiUpstream(map[string]string{"gemini": "v1beta/models/{model}:{action}"})

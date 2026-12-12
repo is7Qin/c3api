@@ -7,9 +7,13 @@ package proxy
 import (
 	"context"
 	"encoding/hex"
+	"errors"
+	"io"
 	"net/http"
+	"sync/atomic"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/api"
@@ -252,4 +256,132 @@ func (p *Proxy) reportGeminiOutcome(ctx context.Context, outcome AttemptOutcome,
 	// 单一归属观测（quality + bounded flow）+ 健康标记；finish 释放租约恰一次。
 	p.observeDispatchOutcome(ctx, outcome, health)
 	p.finish(sel, l)
+}
+
+// --- S2：`:countTokens`（spec gemini-native-passthrough §5.3）---
+
+// geminiCountTokensUnsupportedKey 固定字面 drop 键（spec §7）：只在 fail-closed
+// 时计一次。**客户端字节不入键**（模型名/方向名/账号都不进）——键必须可聚合，
+// 按客户端输入分桶的计数表是攻击面（无界键空间）。
+//
+// 为什么不在 `internal/protoconv` 的 DropCounts 里：那张表的键是三元组
+// `<方向>|<面>|<字段>`（转换丢弃的归因面），本键是**端点能力边界**，没有方向也
+// 没有面；而且 S2 的路径所有权禁止改 `internal/protoconv/**`（spec §10）。所以
+// 它是 proxy 自己的进程级计数器（先例：`convLocalRejects`）——`geminiCountTokens`
+// 的唯一读者是验收用例与排障时的进程内读数。
+const geminiCountTokensUnsupportedKey = "count_tokens_unsupported"
+
+// geminiCountTokensUnsupported `count_tokens_unsupported` 的计数实现（键名是
+// geminiCountTokensUnsupportedKey）。
+var geminiCountTokensUnsupported atomic.Int64
+
+// geminiCountTokensUnsupportedMsg fail-closed 的固定文案（spec §5.3.3 逐字）：
+// 不带模板/方向/账号任何内部信息（§6）。
+const geminiCountTokensUnsupportedMsg = "countTokens is not supported for this protocol conversion"
+
+// handleGeminiCountTokens `POST /v1beta/models/{model}:countTokens`（spec §5.3）。
+//
+// 与 `handleGemini`（generate/stream）的分工：**不走** `handleFormatWith` 编排
+// ——它需要注入 body.model、需要转换兜底与 failover 分类，而 countTokens 三者都
+// 明确不要：
+//   - 不注入 model（模型只在 URL，`CountTokensRequest` 无该字段）；
+//   - 不转换（转换车道无法忠实计数 ⇒ fail-closed，禁止本地估算造数，§2.2）；
+//   - 上游非 200 原样透传状态与体（Google 只回 200，无需归一，§5.3.4）。
+//
+// 但**准入面与转发请求完全一致**：`guardPipeline` 的鉴权/配额/余额/两级并发/
+// 限流全过（它打真上游，不允许绕开准入成为免费滥用面，spec §5.3.2 `［v2］`）；
+// 准入拒绝按既有 `recordRejected` 落 err_logs（§5.5 的例外，非本处代码）。
+//
+// **零 usage、零计费**：本函数不调 `buildLog`/`finish`/`reportGeminiOutcome`
+// ——`CountTokensResponse` 没有 usageMetadata，任何一行 usage_logs 都只能是编造的
+// 数字（§5.5）。
+func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) {
+	normalizeGeminiAuth(r)
+	start := time.Now()
+	reqID := newReqID()
+	// 日志只加 gemini 面既有字段（spec §7）：动作词新值 + 车道恒 native（本端点
+	// 没有转换车道）。
+	p.log.Debug("gemini request",
+		logx.String("gemini_action", geminiActionCountTokens),
+		logx.String("gemini_lane", geminiLane(true)))
+	r, rm, level, ok := p.guardPipeline(w, r, domain.FormatGemini, reqID, start, true)
+	if !ok {
+		return
+	}
+	// 门禁释放顺序与 handleFormatWith 逐条一致（先释并发门禁后减 inflight）。
+	defer p.inflight.Add(-1)
+	defer p.auth.Release(rm.meta, level)
+	groupID := rm.meta.GroupID
+
+	model := chi.URLParam(r, "model")
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.cfg.MaxBodySize))
+	if err != nil {
+		// 保哨兵指针（errBodies 的预编码表按指针命中）：与 readAndParseFormatBody 同款。
+		writeGatewayTypeError(w, domain.FormatGemini, errBody)
+		return
+	}
+	body, ok = readGeminiCountTokensBody(body, model, w)
+	if !ok {
+		return
+	}
+
+	// 直连车道判定：能选出 gemini 模板账号 ⇒ 原生直通可用。**不**做 convertedRoute
+	// 兜底——转换车道下方 fail-closed。
+	sel, _, _, err := p.selectWithPlan(groupID, domain.FormatGemini, model,
+		api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: true})
+	if err != nil {
+		// 集中失败（spec §5.3.3）：组里配了 gemini_to_* 方向但选不出 gemini 模板
+		// ⇒ 客户端本以为能计数，转换车道却无法忠实计数 ⇒ 固定 404 + 计数键 +
+		// **零上游调用**（编数字比拒绝更坏）。
+		//
+		// 只认 ErrFormatUnavailable（"没有任何模板支持 gemini"）：方向存在但这
+		// 一刻没有可用账号（ErrNoAvailable/ErrAttemptsExhausted）或计划未就绪是
+		// **可重试的准入事实**，按既有 handleSelectError 回 429/503 —— 伪装成
+		// 「协议不支持」会让客户端放弃一个本来正确的请求。
+		if _, _, converted := convertedRoute(rm.meta.ProtocolConverts, domain.FormatGemini); converted &&
+			errors.Is(err, api.ErrFormatUnavailable) {
+			geminiCountTokensUnsupported.Add(1)
+			writeGeminiEnvelope(w, http.StatusNotFound, geminiCountTokensUnsupportedMsg)
+			return
+		}
+		p.handleSelectError(w, err, domain.FormatGemini)
+		return
+	}
+	// 租约释放走既有 leaseGuard（datapath 门禁的句柄/Release 计数因此不变）。
+	defer leaseGuard(sel)
+
+	cred, err := p.credentialFor(sel)
+	if err != nil {
+		// 凭据面缺陷（账号配置错）：不回上游原文，固定 502。
+		writeGeminiEnvelope(w, http.StatusBadGateway, "upstream credential unavailable")
+		return
+	}
+	// 出网：唯一展开器的 countTokens 动作 + `x-goog-api-key` + 唯一非流出栈
+	// `p.rawJSON`（保住 UpstreamTimeout 与预算归类，§5.3.2）。bodyPatch 与
+	// headerDecorator 与三条既有 gemini 出站路径同序（模板级声明，无配置时零成本）。
+	data, code, upstreamBody, err := p.rawJSON(r.Context(), sel,
+		domain.ExpandUpstreamPathAction(sel.CredentialType, sel.Upstream, sel.Model, domain.UpstreamActionCountTokens),
+		"x-goog-api-key", cred,
+		p.bodyPatch(sel, patchKeyGemini, body), r.Header,
+		headerDecorator(sel, patchKeyGemini, cred))
+	if err != nil {
+		// 传输层中断（rawJSON 已用 markGatewayBudget 打标记）：预算到期 504、
+		// 其余 502（与 geminiErrorStatus 的传输层归一同一口径，code 不会是 0）。
+		status := http.StatusBadGateway
+		if errors.Is(err, errGatewayUpstreamTimeout) {
+			status = http.StatusGatewayTimeout
+		}
+		writeGeminiEnvelope(w, status, "upstream request failed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if code != 0 {
+		// 上游非 200：**原样**透传状态与体（不重写形状——客户端拿到的是真实的
+		// google 错误体，§5.3.4）。
+		w.WriteHeader(code)
+		_, _ = w.Write(upstreamBody)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }

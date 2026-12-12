@@ -46,6 +46,10 @@ func AIRouter(p *Proxy) http.Handler {
 	r.Post("/v1beta/models/{model}:streamGenerateContent", func(w http.ResponseWriter, req *http.Request) {
 		p.handleGemini(w, req, true)
 	})
+	// :countTokens（spec gemini-native-passthrough §5.3）：同样必须是带 `:action`
+	// 后缀的具体路径；编排不经 handleFormatWith（不注入 model、不转换、不计费），
+	// 见 caller_gemini.go 的 handleGeminiCountTokens。
+	r.Post("/v1beta/models/{model}:countTokens", p.handleGeminiCountTokens)
 	r.Post("/v1/messages", func(w http.ResponseWriter, req *http.Request) {
 		p.handleFormat(domain.FormatAnthropic, w, req)
 	})

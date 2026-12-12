@@ -37,9 +37,11 @@ import (
 //  3. 显式 nil 只允许白名单（文件+函数+方法）：P4 把 WS 握手装饰器转正、P5 把 probe
 //     6 个 factory 调用全部接上装饰器后**白名单为空集**——今天两个包的所有 aiclient
 //     出站接线都传非 nil 装饰器；将来若某车道确需 nil，必须在此登记并写明理由；
-//  4. 计数 golden：proxy 侧 aiclient 出站调用 12 处（a 11 + c 1）+ rawJSON 4 处、
-//     probe 侧 aiclient 出站调用 6 处。新增/删除调用点必须同步改门禁（spec 明确要求
-//     「不改门禁即红」）。
+//  4. 计数 golden：proxy 侧 aiclient 出站调用 13 处 + rawJSON 6 处、probe 侧 aiclient
+//     出站调用 6 处。新增/删除调用点必须同步改门禁（spec 明确要求「不改门禁即红」）。
+//     演进：gemini 原生直通接线（S1）13/5；gemini `:countTokens`（S2，spec
+//     gemini-native-passthrough §5.3.2）在 `handleGeminiCountTokens` 多一个
+//     `p.rawJSON` 调用点 ⇒ 13/6（方法集合仍 7 个：countTokens 复用唯一非流出栈）。
 //
 // P5 之前 probe 的 5 处显式 nil 是"阶段内待接"记录；接线完成后该记录与对应用例
 // 成对删除——probe 从此与 proxy 同一条判据。
@@ -92,7 +94,7 @@ var expectedOutboundMethods = []string{
 // §4.3/§6.2：调用点数变、方法集合不变）。
 const (
 	wantProxyOutboundCalls = 13
-	wantProxyRawJSONCalls  = 5
+	wantProxyRawJSONCalls  = 6
 	wantProbeOutboundCalls = 6
 )
 
