@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/is7qin/c3api/internal/auth"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -31,6 +32,13 @@ type ManagementKeyLoader interface {
 	LoadManagementKeys(ctx context.Context) (map[string]domain.ManagementKeyMeta, error)
 }
 
+// OrgMembershipLoader 组织 membership 快照数据源（repository.OrgRepo 实现）：
+// P4 的 owner-only 授权读面（K9）。与 Users/Keys 同一把 reload——装载失败保留旧视图
+// （fail-closed 的旧值，绝不清空成「没有组织」）。
+type OrgMembershipLoader interface {
+	LoadOrgMemberships(ctx context.Context) ([]domain.OrgMembershipFact, error)
+}
+
 // Auth 鉴权快照：key_raw（明文）→ KeyMeta（含归属用户门禁字段）+ 用户快照表
 // （status+role）+ 两级并发/额度内存计数（gate）。热路径零 DB、零 per-request
 // 锁（RWMutex 读多写少，规格 §10.3）。用户变更（禁用/降权/并发/额度调整）
@@ -40,6 +48,8 @@ type Auth struct {
 	loader     KeyLoader
 	users      UserStatusLoader
 	mgmtLoader ManagementKeyLoader // 管理 key 数据源（NewAuth 构造注入；nil = 不加载）
+	orgLoader  OrgMembershipLoader // membership 快照数据源（NewAuthWithMembership 注入；nil = 不加载）
+	orgMembers *auth.MembershipSnapshot
 	log        *logx.Logger
 	mu         sync.RWMutex
 	keys       map[string]domain.KeyMeta
@@ -60,15 +70,27 @@ type Auth struct {
 // 入口，消灭"构造即载 + 注册表再刷"双重加载冗余；构造到首刷之间无请求流量，
 // 见 main 装配序）。
 func NewAuth(loader KeyLoader, users UserStatusLoader, mgmtLoader ManagementKeyLoader, log *logx.Logger, quotaEnabled bool) *Auth {
+	return NewAuthWithMembership(loader, users, mgmtLoader, nil, log, quotaEnabled)
+}
+
+// NewAuthWithMembership 同 NewAuth，并挂组织 membership 快照面（P4；组合根专用）：
+// orgLoader 非 nil 时 Reload 会额外装载 user → org + role 的成员事实，授权中间件
+// （auth.RequireOrgOwner）经 OrgMembership 读这份快照——**不进** UserSnapshot（K9：
+// 那个快照会被 service/user 整包替换）。nil loader = 不装载（非组织部署零额外查询）。
+func NewAuthWithMembership(loader KeyLoader, users UserStatusLoader, mgmtLoader ManagementKeyLoader, orgLoader OrgMembershipLoader, log *logx.Logger, quotaEnabled bool) *Auth {
 	a := &Auth{
 		loader:     loader,
 		users:      users,
 		mgmtLoader: mgmtLoader,
+		orgLoader:  orgLoader,
 		log:        log,
 		keys:       make(map[string]domain.KeyMeta),
 		states:     make(map[int64]domain.UserSnapshot),
 		mgmt:       make(map[string]domain.ManagementKeyMeta),
 		gate:       newConcurrencyGate(log, quotaEnabled),
+	}
+	if orgLoader != nil {
+		a.orgMembers = auth.NewMembershipSnapshot()
 	}
 	// 复核 DB 读自装配：生产 loader（repository.KeyRepo）同时实现 QuotaUsedReader；
 	// 测试 fake 未实现 → 无复核能力（预算耗尽即 429，单实例现状语义）。
@@ -92,6 +114,7 @@ func (a *Auth) Reload(ctx context.Context) error {
 	statesGen := a.statesGen
 	mgmtGen := a.mgmtGen
 	mgmtLoader := a.mgmtLoader
+	orgLoader := a.orgLoader
 	a.mu.RUnlock()
 
 	m, err := a.loader.LoadKeys(ctx)
@@ -114,6 +137,17 @@ func (a *Auth) Reload(ctx context.Context) error {
 			return err
 		}
 	}
+	// 组织 membership 快照（P4，K9）：与用户快照同一把 reload 一起换；装载失败
+	// Warn + 返回错误（保留上一份成功视图——fail-closed 的旧值比「清空成无组织」安全：
+	// 清空会让所有 owner 立即 404，而旧视图最多 stale ≤200ms，写命令还有事务内复核）。
+	var orgFacts []domain.OrgMembershipFact
+	if orgLoader != nil {
+		orgFacts, err = orgLoader.LoadOrgMemberships(ctx)
+		if err != nil {
+			a.logWarn("auth snapshot reload failed (load org memberships)", err)
+			return err
+		}
+	}
 	a.mu.Lock()
 	// 逐 map 按生成计数器判定是否换引用：仅当捕获后该 map 无本地增量变更（gen 未变）
 	// 才用 DB 快照替换；否则保留 live map。理由（评审 MAJOR，A4）：本地变更
@@ -130,6 +164,9 @@ func (a *Auth) Reload(ctx context.Context) error {
 	if mgmtLoader != nil && a.mgmtGen == mgmtGen {
 		a.mgmt = mg
 	}
+	if orgLoader != nil && a.orgMembers != nil {
+		a.orgMembers.Store(orgFacts)
+	}
 	// gate 从当前 live keys 重建（上面若已换引用则 == m，否则为含本地增量的 live
 	// map）：必须持锁——Upsert/Delete 并发写 a.keys 同 map 会触发 "concurrent map
 	// iteration and map write" fatal（上机 128 并发建用户实测崩溃；map 赋值只换引用，
@@ -141,6 +178,12 @@ func (a *Auth) Reload(ctx context.Context) error {
 
 func (a *Auth) logWarn(msg string, err error) {
 	a.log.Warn(msg, logx.Error(err))
+}
+
+// OrgMembership 组织会员事实（auth.OrgMembershipProvider 实现；P4 授权读面）：
+// 未装配 org loader（非组织部署）或快照未装载 ⇒ false（中间件 fail-closed 404）。
+func (a *Auth) OrgMembership(userID int64) (auth.OrgMembership, bool) {
+	return a.orgMembers.MembershipOf(userID)
 }
 
 // Upsert 增量刷新单个 key（key 创建/轮换/更新后调用；门禁计数器同步）。

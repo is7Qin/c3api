@@ -36,3 +36,21 @@
 ```bash
 go test ./internal/auth/ -count=1
 ```
+
+## 组织授权面（P4，spec 2026-12-12-org-shared-balance §3 K9/K10）
+
+`org.go` 是 owner-only 授权面的**唯一实现**，与 `domain.UserSnapshot` 严格分开：
+
+- **专用 membership 快照**：`MembershipSnapshot` 是独立 `atomic.Pointer` 整表换（user →
+  org + role），由 `proxy.Auth.Reload` 随既有用户快照一起装载（auth-sync 60s 兜底 +
+  invalidate Users 触发）。**不要**把成员资格塞进 `domain.UserSnapshot`——它会被
+  `service/user.go` 与 `proxy/auth.go` 的既有 reload 整包替换，组织授权会静默丢失。
+  装载失败保留旧视图（fail-closed 的旧值，绝不清空成「没有组织」）。
+- **`OrgScope` 零值 = 拒绝**（不抄 `AccountScope` 的「零值=全平台」）：字段未导出、
+  `ok` 只能由 `orgScopeFor` 置位；`Valid()/OrgID()/UserID()` 全部走同一判据。
+  AST 门禁 `TestOrgScopeOnlyConstructedInAuth` 拦外部包写 `OrgScope{}` 字面量。
+- **`RequireOrgOwner` 是整组中间件**（`/api/user/org/*`）：路径前缀即授权，零逐路由
+  白名单（K10）；越域/非 owner/快照未装载/provider 缺失一律 **404**（不 403——存在性
+  Oracle）。它必须挂在 `RequireIdentity` 之后（claim 由后者注入）。
+- **写命令还要事务内二次校验**（service 的 `tx.LockOrgOwner`）：快照最多 200ms 陈旧，
+  授权不能只靠快照（K9）。
