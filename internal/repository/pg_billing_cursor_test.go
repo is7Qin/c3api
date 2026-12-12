@@ -988,6 +988,13 @@ func TestPGBillingChunkSyncCommitOffSmoke(t *testing.T) {
 
 	// 事务作用域断言：独立连接手工复现结算事务首语句形态
 	conn := pgSharedConn(t)
+	// 会话基线显式钉成 on（确定性）：本用例只断言 SET LOCAL 不跨事务，而「tx 外
+	// 回落成什么」取决于**库默认值**——部署方把它设成 off（本机实测 off）时，原先
+	// 直接断言 `!= "off"` 的写法会常红。`pgSharedConn` 是独占连接（t.Cleanup 关闭，
+	// 不回流连接池）⇒ 会话级 SET 只影响本用例，且不掩盖被测不变量（重开事务再读
+	// 一次仍是 off 才能算泄漏）。
+	_, err := conn.Exec(ctx, `SET synchronous_commit TO on`)
+	require.NoError(t, err, "会话基线：synchronous_commit=on")
 	var setting string
 	tx, err := conn.Begin(ctx)
 	require.NoError(t, err)

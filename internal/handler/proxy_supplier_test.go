@@ -258,15 +258,20 @@ func TestSupplierProxyDeleteSoftDeletes(t *testing.T) {
 // TestSupplierProxyProbeUnreachable ⑤ 拨不通不是 API 错误：仍 200 + last_probe_ok=false
 // + 已脱敏错误文本。
 //
-// 地址取 `240.0.0.1`（Class E 保留段）：它**不在**供应商私网判据里（不是 10/8、172.16/12、
-// 192.168/16、127/8、169.254/16、100.64/10、0/8、::1、fc00::/7、fe80::/10），故供应商面
-// 允许创建；而它没有任何路由 ⇒ 拨测**确定性地**失败。刻意不用 192.0.2.0/24 之类的
-// TEST-NET：凡"可路由但无主机"的地址在会接管出栈连接的宿主/沙箱上都可能假成功
-// （连上去就 close），那样这条用例会把「拨得通」当结论。
+// 地址取 `blackhole.invalid`：RFC 6761 保留域，任何解析器都返回 NXDOMAIN ⇒ 拨测
+// **确定性地**失败（`dialProxyAddr` 只做 DialContext+Close，"连上即通"，所以判据必须是
+// 「名字解析不出来」而不是「IP 上没有主机」）。
+//
+// 曾经用 `240.0.0.1:9`（Class E 保留段）：它**不在**供应商私网判据里，曾经以为"没有
+// 路由 ⇒ 必然拨不通"，但那是一条**环境假设**而不是协议事实——在会接管出栈连接的宿主/
+// 沙箱上 SYN 被本地替身应答并 close，用例就把「拨得通」当结论（2026-12 本机复现：
+// last_probe_ok=true）。同理刻意不用 192.0.2.0/24 之类的 TEST-NET：那只是"通常"无主机。
+// 域名的判据面也顺带被证明与 IP 字面量一致：`supplierForbiddenEgressHost` 对域名放行、
+// `normalizeProxyHost` 放行 ⇒ 创建 200，拨测必失败。
 func TestSupplierProxyProbeUnreachable(t *testing.T) {
 	h := newProxySupplierHarness(t)
 	rec := h.call(t, supplierUIDM4c, http.MethodPost, "/proxies",
-		`{"name":"blackhole","scheme":"http","host":"240.0.0.1","port":9}`)
+		`{"name":"blackhole","scheme":"http","host":"blackhole.invalid","port":9}`)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	id := int64(decodeProxyBody(t, rec)["id"].(float64))
 
