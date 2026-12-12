@@ -34,6 +34,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,9 +57,18 @@ const (
 // emailNormalized 邮箱折叠口径（唯一实现）：trim + 小写。注册/登录本身**不折叠**
 // （users.email 按用户输入存储），所以邀请与 accept 的比对必须两边都过这个函数；
 // `email_normalized` 列存的也是它的输出。
+//
+// accept 面的「另一侧」由 SQL 的 `lower(btrim(email))` 表达（repository
+// UsersByNormalizedEmail）——两处是同一口径的 Go/SQL 两种书写，不是两份判据：
+// 写 `email_normalized` 的地方只有一个（本函数），读 users 的地方只有一个
+// （UsersByNormalizedEmail）。门禁：service 里 invite 面只许经这两条路径比对邮箱。
 func emailNormalized(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
+
+// errOrgInviteExpired 事务内「邀请已过期」结论：事务回滚后由 expireOrgInvite 在独立
+// 短事务里落 expired 终态；对外是 400（ErrInvalidInput）。
+var errOrgInviteExpired = fmt.Errorf("%w: invitation expired", ErrInvalidInput)
 
 // newOrgInviteToken 生成明文 token + 库内 sha256 hex（hashCode 是既有唯一实现）。
 func newOrgInviteToken() (plain, shaHex string, err error) {
@@ -233,9 +243,20 @@ func (s *Service) ListMyInvitations(ctx context.Context, userID int64) ([]*domai
 
 // AcceptInvitation 接受邀请（POST /api/user/me/invitations/accept，**按 token**）。
 //
-// 校验顺序（全部在事务内对**锁定行**复核）：邀请存在 → 登录邮箱 == email_normalized
-// （不符 404，杜绝抢注）→ 状态 pending（否则 409）→ 未过期（否则落 expired 终态 +
-// 400）→ 成员落库（role 恒 member）→ 状态 accepted + accepted_at → 审计。
+// 校验顺序（**全部在事务内**、以 `LockOrgInviteByToken` 的 FOR UPDATE 行为锚）：
+// 邀请存在 → 登录邮箱 == email_normalized（不符 404，杜绝抢注）→ 状态 pending
+// （否则 409）→ 未过期（否则落 expired 终态 + 400）→ 成员落库（role 恒 member）
+// → 状态 accepted + accepted_at → 审计。
+//
+// **登录邮箱校验必须与写在同一事务**（spec §9.3/brief §三 冻结句，复验 F3）：
+// 事务外只做「按 token 定位 org_id」的无锁读；事务内用
+// `tx.UsersByNormalizedEmail`（与锁定邀请行同一连接）把登录用户放进
+// `lower(btrim(email)) = email_normalized` 的账号集——账号集是多条 SQL 也读不到的
+// 「事务后态」判据（并发改邮箱/并发接受都在行锁之后串联）。
+//
+// ✗ 不要退回「事务外 GetUser + 比 emailNormalized」：那会让校验与写分处两个连接、
+// 校验后状态可变（复验 l 的变异就靠本注释下的 AST 门 TestAcceptEmailCheckInsideTx
+// 才拦得住）。
 func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token string) (*domain.MyInvitationAcceptance, error) {
 	if userID <= 0 {
 		return nil, ErrInvalidInput
@@ -245,25 +266,10 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token stri
 		return nil, ErrInvalidInput
 	}
 	hash := hashCode(token)
-	// 无锁读只为定位 org_id；权威校验在事务内对 FOR UPDATE 行重做。
+	// 无锁读**只**为定位 org_id；权威校验在事务内对 FOR UPDATE 行重做。
 	inv, err := s.store.GetOrgInviteByToken(ctx, hash)
 	if err != nil {
 		return nil, mapRepoErr(err)
-	}
-	user, err := s.store.GetUser(ctx, userID)
-	if err != nil {
-		return nil, mapRepoErr(err)
-	}
-	if inv.EmailNormalized != emailNormalized(user.Email) {
-		// 他人邮箱的邀请：不区分「不存在」与「不是给你的」（404，防枚举）。
-		return nil, fmt.Errorf("%w: invitation not found", ErrNotFound)
-	}
-	if inv.Status != domain.OrgInviteStatusPending {
-		return nil, fmt.Errorf("%w: invitation is no longer pending", ErrConflict)
-	}
-	if time.Now().After(inv.ExpiresAt) {
-		s.expireOrgInvite(context.WithoutCancel(ctx), inv.OrgID, inv.ID)
-		return nil, fmt.Errorf("%w: invitation expired", ErrInvalidInput)
 	}
 	org, err := s.organizationLive(ctx, inv.OrgID)
 	if err != nil {
@@ -274,14 +280,20 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token stri
 		if err != nil {
 			return err
 		}
-		if locked.EmailNormalized != inv.EmailNormalized {
+		// F3：登录邮箱校验在事务内（同一连接读 users 的折叠邮箱账号集）。不匹配 =
+		// 他人邮箱的邀请：不区分「不存在」与「不是给你的」（404，防枚举）。
+		matched, err := tx.UsersByNormalizedEmail(ctx, locked.EmailNormalized)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(matched, userID) {
 			return fmt.Errorf("%w: invitation not found", ErrNotFound)
 		}
 		if locked.Status != domain.OrgInviteStatusPending {
 			return fmt.Errorf("%w: invitation is no longer pending", ErrConflict)
 		}
 		if time.Now().After(locked.ExpiresAt) {
-			return fmt.Errorf("%w: invitation expired", ErrInvalidInput)
+			return errOrgInviteExpired
 		}
 		if _, err := tx.AcceptOrgInviteMembership(ctx, inv.OrgID, locked.ID, userID); err != nil {
 			return err
@@ -295,6 +307,10 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token stri
 		})
 	})
 	if txErr != nil {
+		if errors.Is(txErr, errOrgInviteExpired) {
+			// 过期是 4xx 结论；行落 expired 终态由独立短事务完成（本事务已回滚）。
+			s.expireOrgInvite(context.WithoutCancel(ctx), inv.OrgID, inv.ID)
+		}
 		return nil, mapOrgWriteErr(txErr)
 	}
 	// 成员集合变化 ⇒ 政策域 + 授权快照（Users）双失效。

@@ -328,6 +328,9 @@ type TxStore interface {
 	CreateUser(ctx context.Context, u *domain.User) (*domain.User, error)
 	UpdateUser(ctx context.Context, p *UserPatch) (*domain.User, error)
 	GetUser(ctx context.Context, id int64) (*domain.User, error)
+	// UsersByNormalizedEmail 折叠邮箱（lower(btrim(email))）匹配的全部账号 id：
+	// 邀请 accept 的**事务内**登录邮箱校验（spec §9.3「同一事务」）唯一读面。
+	UsersByNormalizedEmail(ctx context.Context, emailNormalized string) ([]int64, error)
 	UpdateUserMaxConcurrency(ctx context.Context, userID int64, value int) error
 	CreateTempBalance(ctx context.Context, userID int64, amount int64, expiresAt *time.Time, note *string) error
 	CreateUse(ctx context.Context, use *domain.RedemptionUse) error
@@ -676,6 +679,12 @@ func (r *Repository) GetUser(ctx context.Context, id int64) (*domain.User, error
 
 func (r *Repository) GetUserByEmail(ctx context.Context, email string) (*domain.User, error) {
 	return r.Users.GetUserByEmail(ctx, email)
+}
+
+// UsersByNormalizedEmail 折叠邮箱（lower(btrim(email))）匹配的全部账号 id：
+// 邀请 accept 的**事务内**登录邮箱校验（F3）+ 大小写变体歧义保护（F2）。
+func (r *Repository) UsersByNormalizedEmail(ctx context.Context, emailNormalized string) ([]int64, error) {
+	return r.Users.UsersByNormalizedEmail(ctx, emailNormalized)
 }
 
 // CountUsers 用户总数（注册 bootstrap：表空 = 首个注册 = platform_admin）。

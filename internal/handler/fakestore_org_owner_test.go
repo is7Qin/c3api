@@ -120,3 +120,8 @@ func (t *fakeTx) GetPendingOrgInvite(ctx context.Context, orgID int64, emailNorm
 func (t *fakeTx) OrgMemberEmailActive(ctx context.Context, orgID int64, emailNormalized string) (bool, error) {
 	return false, nil
 }
+
+// 邀请 accept 事务内的折叠邮箱账号集（F3）：handler 不转发邀请写，纯接口形状。
+func (t *fakeTx) UsersByNormalizedEmail(ctx context.Context, emailNormalized string) ([]int64, error) {
+	return nil, repository.ErrNotFound
+}

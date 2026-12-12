@@ -95,6 +95,33 @@ func (r *UserRepo) ListUserEmails(ctx context.Context, ids []int64) (map[int64]s
 	return out, nil
 }
 
+// UsersByNormalizedEmail 折叠邮箱匹配（`lower(btrim(email)) = $1`）的全部账号 id，
+// 升序。**邀请面的唯一账号匹配判据**（spec §4.5/§9.3 的 `email_normalized =
+// lower(trim(email))`）：`users.email` 的唯一键是**大小写敏感**的（0001 baseline），
+// 所以同一个 normalized 值可能对应多个大小写变体账号——accept 必须据此在事务内
+// 校验「登录邮箱 == email_normalized」，并对多账号歧义 fail-closed（不得任选其一）。
+//
+// 调用方是 `repository.TxStore`（accept 的事务内读，与 FOR UPDATE 的邀请行同一连接）；
+// 池面同样可用，但邀请写路径只许在事务闭包里读（见 service.org_invite_tx_gate_test）。
+func (r *UserRepo) UsersByNormalizedEmail(ctx context.Context, emailNormalized string) ([]int64, error) {
+	rows := &sql.Rows{}
+	if err := r.driver.Query(ctx,
+		`SELECT id FROM public.users WHERE lower(btrim(email)) = $1 ORDER BY id`,
+		[]any{emailNormalized}, rows); err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]int64, 0, 2)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // CreateTempBalance 创建临时额度行（注册赠品、兑换码兑换等）：每笔独立行、
 // 独立到期（多笔不同到期共存 FEFO 扣费）。user_id 外键必存在
 // （服务层先 CreateUser 拿到 id）。expiresAt/note 为 nil 时不落该列（nil = 永久）；

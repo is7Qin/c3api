@@ -128,3 +128,8 @@ func (t *fakeTx) GetPendingOrgInvite(ctx context.Context, orgID int64, emailNorm
 func (t *fakeTx) OrgMemberEmailActive(ctx context.Context, orgID int64, emailNormalized string) (bool, error) {
 	return false, errOrgOwnerFakeUnimplemented
 }
+
+// 邀请 accept 事务内的折叠邮箱账号集（F3）：fake 未实现（行为验收在真库）。
+func (t *fakeTx) UsersByNormalizedEmail(ctx context.Context, emailNormalized string) ([]int64, error) {
+	return nil, errOrgOwnerFakeUnimplemented
+}

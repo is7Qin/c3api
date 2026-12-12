@@ -153,3 +153,76 @@ func TestCreateOrgInvitePreChecksOnTxFace(t *testing.T) {
 	require.False(t, memberOnStore, "不得经 s.store.OrgMemberEmailActive（另取池连接，F4）")
 	require.False(t, pendingOnStore, "不得经 s.store.GetPendingOrgInvite（另取池连接，F4）")
 }
+
+// TestAcceptEmailCheckInsideTx F3 结构门：accept 的「登录邮箱 == email_normalized」
+// 校验必须在**事务闭包内**用 tx 面读（与 FOR UPDATE 的邀请行同一连接）。
+//
+// 变异锚（复验 l）：把该判定挪回事务外（s.store.GetUser + emailNormalized 比较），
+// 或整段删掉，本门即红——它是唯一能在「行为用例仍绿」时抓住位置回退的门。
+func TestAcceptEmailCheckInsideTx(t *testing.T) {
+	_, self, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	path := filepath.Join(filepath.Dir(self), "org_invites.go")
+	src, err := os.ReadFile(path)
+	require.NoError(t, err)
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, src, 0)
+	require.NoError(t, err)
+	var accept *ast.FuncDecl
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if ok && fn.Name.Name == "AcceptInvitation" && fn.Body != nil {
+			accept = fn
+		}
+	}
+	require.NotNil(t, accept, "未找到 AcceptInvitation（改名/搬文件必须同步本门）")
+	closures := txClosuresIn(accept)
+	require.Len(t, closures, 1, "AcceptInvitation 必须恰有一个事务闭包")
+
+	var matchOnTx, matchOnStore bool
+	ast.Inspect(closures[0], func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "UsersByNormalizedEmail" {
+			return true
+		}
+		if root, ok := sel.X.(*ast.Ident); ok {
+			matchOnTx = matchOnTx || root.Name == "tx"
+			matchOnStore = matchOnStore || root.Name == "s"
+		}
+		return true
+	})
+	require.True(t, matchOnTx, "登录邮箱校验必须在事务闭包内用 tx.UsersByNormalizedEmail（F3）")
+	require.False(t, matchOnStore, "不得经 s.store 读账号集（事务外/另一连接，F3）")
+
+	// 事务闭包**之外**不得再出现一遍邮箱校验（事务外校验正是 F3 要消除的 TOCTOU）。
+	skip := map[ast.Node]bool{}
+	for _, lit := range closures {
+		skip[lit] = true
+	}
+	var outside []string
+	ast.Inspect(accept.Body, func(n ast.Node) bool {
+		if n == nil || skip[n] {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fun := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			if fun.Sel.Name == "GetUser" || fun.Sel.Name == "UsersByNormalizedEmail" {
+				outside = append(outside, fset.Position(call.Pos()).String()+" "+fun.Sel.Name)
+			}
+		case *ast.Ident:
+			if fun.Name == "emailNormalized" {
+				outside = append(outside, fset.Position(call.Pos()).String()+" emailNormalized")
+			}
+		}
+		return true
+	})
+	require.Empty(t, outside, "accept 的邮箱校验只许有一处且在事务闭包内（F3）：%v", outside)
+}
