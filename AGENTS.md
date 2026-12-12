@@ -13,7 +13,7 @@
 cmd/server/       # 组合根：main.go 全部装配顺序；dispatcher(NOTIFY→invalidate)；auth_sync worker；go:embed dist
 internal/
   proxy/          # 热路径：guardPipeline→failoverLoop→caller_*；不变量：零 DB、零每请求锁
-  handler/        # /api/admin(oapi-codegen 生成路由) + /api/user(JWT)
+  handler/        # /api/admin(oapi-codegen 生成路由) + /api/user(JWT) + /api/user/org(第 6 个生成包，整组 OrgScope)
   httpface/       # HTTP 报文面收敛点：错误写出+严格解码+分页窗口参数（叶子包，三方共用）
   service/        # 业务逻辑；errors 叶子包=8 哨兵错误；publish/reload 用 WithoutCancel；探测准入+唯一期限
   probe/          # 单账号单模型探测执行：纯执行已准入 ctx；origin 锁定+不跟随重定向+2 MiB 上限+固定分类；文本/images/search 200-only 安全预览（只读）；custom request_patch 与 proxy 共用 domain 核心，残余失败 WARN 由组合根注入、自身不写日志
@@ -40,6 +40,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | 出站请求修饰（custom `request_patch`） | `internal/domain/request_patch.go`(唯一解析/Canonical) + `request_patch_headers.go`(头/body 选择判据，三面唯一实现) + `request_patch_apply.go`(body 执行器) → `internal/proxy/request_patch.go`(Selection 投影/WS hook/WARN 单一实现+probe 注入构造) → `pkg/aiclient`(decorate 缝) → `internal/probe`(5 个工厂调用，经 domain 核心与注入的 `PatchWarn`) |
 | 新增管理端点 | `openapi/openapi.yaml` → 重生成 → `internal/handler/*.go` 实现 → `web` 跑 `pnpm gen:api` |
 | 扣费链路 | `internal/proxy/pipeline.go`(guardPipeline：`ResolvePayer` 入口决议 → `rm.payerID` 唯一写点) → `internal/proxy/forward.go`(logWithCtx 出生盖章：`payer_kind/payer_id` + `billed` 定态；routeLog 分表路由) → `internal/repository/billing_cursor.go`(游标消费) → `internal/billing`(Cost 纯函数 / Balances 双域快照) + `internal/repository/billing_settle.go`(三车道语句化结算 balance/fefo/org) |
+| 组织 owner 面 | `openapi/openapi.yaml`(tag=org) → `internal/handler/org/`(第 6 个生成包，整组 `RequireOrgOwner`；`/api/user/me/*` 在 user tag) → `internal/service/org_owner.go`·`org_transfer.go`·`org_invites.go` → `internal/repository/org_*_repo.go`；成员资格是 `internal/auth` 的**独立快照**（不进 `UserSnapshot`），写命令在事务内二次校验 owner |
 | 定价 | `internal/pricing`（换算系 ×1e5 与 ×1e11 禁混用） |
 | 用量/统计 | `internal/usage`（日分区+watermark 离线聚合） |
 | 规则/限流/选号 | `internal/rule` + `internal/scheduler` |
