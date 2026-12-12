@@ -503,6 +503,9 @@
     **body 不变**（§5.4：codex 车道仍透传 `PayloadError.RawJSON`，其余仍是既有信封）。
     用例锚：`inband_input_code_test.go` 的 `TestInbandInputCodeNoFailover`（A10 已知码
     ⇒ 1 次尝试/4xx|400/不冷却/400+上游 message；A11 无码子用例 ⇒ 仍 5xx 且仍换号）、
+    `TestInbandInputCodeCommittedPath`（**已提交面 = 线上唯一观测形态**：spec §3 的 13 条
+    `err_logs` 全部 `commit_state=sent_ambiguous`——已提交 + 已知码 ⇒ `err_logs 4xx|400`、
+    `commit_state=sent_ambiguous` 可计费、不冷却；无 code 对照 ⇒ `5xx|0` + 仍冷却）、
     `stream_failure_test.go` 的 `TestClassifyPayloadFailure` / `TestUpstreamStatusOf`、
     `pkg/sserelay/payload_test.go` 的 `TestPayloadCode`。
     **非目标**：账号/用量/容量类码（`usage_limit_reached` / `insufficient_quota` /
