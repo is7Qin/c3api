@@ -28,7 +28,7 @@ func TestPriceEntryManualAPICacheWrite1h(t *testing.T) {
 		return pe
 	}
 
-	// --- PUT：USD 正常值 → 毫分落库，响应回显 USD ---
+	// --- PUT：USD 正常值 → 单位落库，响应回显 USD ---
 	rec := do(http.MethodPut, path, `{"mode":"token","input_per_m":3,"output_per_m":15,
 		"cache_read_per_m":0.3,"cache_write_per_m":3.75,"cache_write_1h_per_m":6}`)
 	require.Equal(t, http.StatusOK, rec.Code, "put: %s", rec.Body.String())
@@ -38,8 +38,8 @@ func TestPriceEntryManualAPICacheWrite1h(t *testing.T) {
 	stored := fs.priceEntries["cache-ttl-api"]
 	require.NotNil(t, stored)
 	require.NotNil(t, stored.CacheWrite1hPerM)
-	require.Equal(t, int64(600_000), *stored.CacheWrite1hPerM, "库内 = 毫分/1M（USD ×1e5）")
-	require.Equal(t, int64(375_000), *stored.CacheWritePerM, "5m 价与 1h 价互不串列")
+	require.Equal(t, int64(6_000_000_000), *stored.CacheWrite1hPerM, "库内 = 单位/1M（USD ×1e9）")
+	require.Equal(t, int64(3_750_000_000), *stored.CacheWritePerM, "5m 价与 1h 价互不串列")
 
 	// --- GET：往返读回同一 USD 值 ---
 	rec = do(http.MethodGet, path, "")
@@ -55,7 +55,7 @@ func TestPriceEntryManualAPICacheWrite1h(t *testing.T) {
 	stored = fs.priceEntries["cache-ttl-api"]
 	require.NotNil(t, stored)
 	require.NotNil(t, stored.CacheWrite1hPerM)
-	require.Equal(t, int64(600_000), *stored.CacheWrite1hPerM, "拒绝不得落库/改库")
+	require.Equal(t, int64(6_000_000_000), *stored.CacheWrite1hPerM, "拒绝不得落库/改库")
 
 	// --- 省略字段 = 清空（nil；不是 0） ---
 	rec = do(http.MethodPut, path, `{"mode":"token","input_per_m":3,"output_per_m":15}`)

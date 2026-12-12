@@ -344,7 +344,7 @@ func TestPaymentMethodsHonorsGlobalSwitch(t *testing.T) {
 	require.Equal(t, "success", rec.Body.String(), "结算面不得被总开关掐断")
 	user, err := p.store.GetUser(ctx, p.userID)
 	require.NoError(t, err)
-	require.Equal(t, int64(100_000), user.Balance, "开关关闭不影响已建单入账")
+	require.Equal(t, int64(1_000_000_000), user.Balance, "开关关闭不影响已建单入账（1 USD = 1e9 单位）")
 }
 
 // TestUserOrdersUnknownPayType 未知 pay_type → 400 + 订单表 0 行（B26/P24）。
@@ -405,7 +405,7 @@ func TestPaymentHappyPath(t *testing.T) {
 
 	user, err := p.store.GetUser(ctx, p.userID)
 	require.NoError(t, err)
-	require.Equal(t, int64(100_000), user.Balance, "1.00 USD = 100,000 毫分")
+	require.Equal(t, int64(1_000_000_000), user.Balance, "1.00 USD = 1e9 单位")
 
 	// 重复通知：幂等 success（行锁 + 条件迁移），余额只加一次。
 	rec = p.do(p.pay, http.MethodGet,
@@ -414,7 +414,7 @@ func TestPaymentHappyPath(t *testing.T) {
 	require.Equal(t, "success", rec.Body.String())
 	user, err = p.store.GetUser(ctx, p.userID)
 	require.NoError(t, err)
-	require.Equal(t, int64(100_000), user.Balance, "重复通知不得重复入账")
+	require.Equal(t, int64(1_000_000_000), user.Balance, "重复通知不得重复入账")
 }
 
 // TestPaymentAccountAdminSurface 管理面账户/渠道（§10-3）：创建 → 列表掩码 →

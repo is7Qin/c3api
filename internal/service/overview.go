@@ -37,8 +37,8 @@ type OverviewErrTop struct {
 	ErrCount int
 }
 
-// OverviewData 总览聚合结果（内部单位：cost 毫分——USD 换算在 handler 边界
-// /1e5，与价格 API 口径一致）。
+// OverviewData 总览聚合结果（内部单位：cost 单位——USD 换算在 handler 边界
+// /1e9，与价格 API 口径一致）。
 type OverviewData struct {
 	Summary   repository.StatSummary
 	Trend     []*repository.StatDayAgg

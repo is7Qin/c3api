@@ -9,21 +9,22 @@ import (
 	"math"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/httpface"
 )
 
-// redemptionValueToAPI 毫分存储 → 契约面值（与 /admin 兑换码同规则）：
-// balance/temp_balance → USD（1 USD = 100,000 毫分）；concurrency → 并发数
-// float64 直出（非货币，仅类型转换——整数精确）。
+// redemptionValueToAPI 单位存储 → 契约面值（与 /admin 兑换码同规则）：
+// balance/temp_balance → USD（1 USD = domain.MoneyUnitsPerUSD 单位）；
+// concurrency → 并发数 float64 直出（非货币，仅类型转换——整数精确）。
 func redemptionValueToAPI(typ domain.RedemptionType, millis int64) float64 {
 	if typ == domain.RedemptionTypeConcurrency {
 		return float64(millis)
 	}
-	return float64(millis) / 1e5
+	return httpface.UnitsToUSD(millis)
 }
 
-// toAPIUser 用户领域对象 → 契约类型（口令散列永不下发；Balance 毫分 → USD
-// 展示换算——1 USD = 100,000 毫分，与 /admin 用户端点同语义；价格倍率按组
-// 挂载，User 无倍率字段）。
+// toAPIUser 用户领域对象 → 契约类型（口令散列永不下发；Balance 单位 → USD
+// 展示换算——1 USD = domain.MoneyUnitsPerUSD 单位，与 /admin 用户端点同语义；
+// 价格倍率按组挂载，User 无倍率字段）。
 func toAPIUser(u *domain.User) User {
 	r := UserRole(u.Role)
 	st := UserStatus(u.Status)
@@ -33,7 +34,7 @@ func toAPIUser(u *domain.User) User {
 		Role:           &r,
 		Status:         &st,
 		MaxConcurrency: &u.MaxConcurrency,
-		Balance:        new(float64(u.Balance) / 1e5),
+		Balance:        new(httpface.UnitsToUSD(u.Balance)),
 		CreatedAt:      &u.CreatedAt,
 		UpdatedAt:      &u.UpdatedAt,
 	}
@@ -292,8 +293,8 @@ func toAPIEntityStatTrendPoint(b *domain.EntityStatBucket) StatTrendPoint {
 		TotalTokens:         &b.TotalTokens,
 		CacheReadTokens:     &b.CacheReadTokens,
 		CacheCreationTokens: &b.CacheCreationTokens,
-		Cost:                new(float64(b.Cost) / 1e5),
-		RawCost:             new(float64(b.RawCost) / 1e5),
+		Cost:                new(httpface.UnitsToUSD(b.Cost)),
+		RawCost:             new(httpface.UnitsToUSD(b.RawCost)),
 		TTFTAvgMS:           new(avg),
 		TTFTMaxMS:           &b.TTFTMaxMS,
 	}

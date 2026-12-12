@@ -12,8 +12,8 @@ import (
 )
 
 // 临时额度管理面（/api/admin/temp-balances，spec 2026-08-15）：全量视角分页列表
-// （含过期/用尽/负扣减行——与用户侧"仅有效额度"视角分明）；amount 毫分 →
-// USD 在 handler/convert 边界换算（内部毫分不动）。
+// （含过期/用尽/负扣减行——与用户侧"仅有效额度"视角分明）；amount 单位 →
+// USD 在 handler/convert 边界换算（内部单位不动）。
 
 // GetTempBalances 临时额度列表（增强分页范式 + user_id 筛选 + sort 白名单
 // expires_at/amount/created_at + order，ServerInterface）。默认排序 expires_at
@@ -53,7 +53,7 @@ func (h *AdminAPI) GetTempBalances(w http.ResponseWriter, r *http.Request, param
 	httpface.WriteJSON(w, http.StatusOK, AdminTempBalancesResponse{Total: total, Rows: out})
 }
 
-// toAPIAdminTempBalance 临时额度领域对象 → 契约类型（Amount 毫分 → USD /1e5；
+// toAPIAdminTempBalance 临时额度领域对象 → 契约类型（Amount 单位 → USD /1e9；
 // ExpiresAt nil = 永久额度）。
 func toAPIAdminTempBalance(tb *domain.TempBalance) AdminTempBalanceRow {
 	return AdminTempBalanceRow{

@@ -507,8 +507,8 @@ type StatSummary struct {
 	OutputTokens    int64
 	TotalTokens     int64
 	CacheReadTokens int64
-	Cost            int64 // 毫分
-	RawCost         int64 // 毫分（乘倍率前原始成本）
+	Cost            int64 // 单位
+	RawCost         int64 // 单位（乘倍率前原始成本）
 	CallCount       int64 // 按次调用（图片生成 = 张数、search = 1）
 	TTFTTotalMS     int64
 	TTFTCount       int64
@@ -524,8 +524,8 @@ type StatDayAgg struct {
 	Requests    int64
 	Errors      int64
 	Tokens      int64
-	Cost        int64 // 毫分
-	RawCost     int64 // 毫分（乘倍率前原始成本）
+	Cost        int64 // 单位
+	RawCost     int64 // 单位（乘倍率前原始成本）
 	CallCount   int64
 	TTFTTotalMS int64
 	TTFTCount   int64

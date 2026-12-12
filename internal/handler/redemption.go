@@ -44,8 +44,8 @@ func pageToQuery(page, pageSize *int) (inputmodel.ListQuery, error) {
 	return inputmodel.ListQuery{Limit: size, Offset: (p - 1) * size}, nil
 }
 
-// apiRedemptionValueToMillis 契约面值 → 毫分存储（API 输入边界换算，与 balance
-// 毫分↔USD 同构）：balance/temp_balance = USD（1 USD = 100,000 毫分，
+// apiRedemptionValueToMillis 契约面值 → 单位存储（API 输入边界换算，与 balance
+// 单位↔USD 同构）：balance/temp_balance = USD（1 USD = 1e9 单位，
 // math.Round 消除取整误差）；concurrency = 并发数——非货币，必须整数（小数 →
 // 400，不静默取整）；≤ 0 → 400。type 非法 → (0, nil) 原样传 service 兜底
 // validateGenerateRequest（保持既有 400 文案）。
@@ -68,8 +68,8 @@ func apiRedemptionValueToMillis(typ domain.RedemptionType, v float64) (int64, er
 	return 0, nil
 }
 
-// redemptionValueToAPI 毫分存储 → 契约面值（API 边界展示换算）：
-// balance/temp_balance → USD float64（1 USD = 100,000 毫分）；concurrency →
+// redemptionValueToAPI 单位存储 → 契约面值（API 边界展示换算）：
+// balance/temp_balance → USD float64（1 USD = 1e9 单位）；concurrency →
 // 并发数 float64 直出（非货币，仅类型转换——整数 float64 精确，JSON 序列化
 // 5.0 → "5"，无精度问题）。
 func redemptionValueToAPI(typ domain.RedemptionType, millis int64) float64 {
@@ -87,8 +87,8 @@ func (h *AdminAPI) PostRedemptionCodes(w http.ResponseWriter, r *http.Request) {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	// 面值边界换算（balance/temp_balance USD → 毫分；concurrency 整数校验）——
-	// 存储恒毫分，service 仍收 int64。
+	// 面值边界换算（balance/temp_balance USD → 单位；concurrency 整数校验）——
+	// 存储恒单位，service 仍收 int64。
 	value, err := apiRedemptionValueToMillis(domain.RedemptionType(in.Type), in.Value)
 	if err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
@@ -201,7 +201,7 @@ func (h *AdminAPI) PostRedemptionCodesBatchDeactivate(w http.ResponseWriter, r *
 	httpface.WriteJSON(w, http.StatusOK, BatchDeactivateResponse{Deactivated: int(n)})
 }
 
-// toAPIRedemptionCode 兑换码领域对象 → 契约类型（Value 毫分 → 面值换算：按
+// toAPIRedemptionCode 兑换码领域对象 → 契约类型（Value 单位 → 面值换算：按
 // type——balance/temp_balance → USD；concurrency → 并发数直出）。
 func toAPIRedemptionCode(c *domain.RedemptionCode) RedemptionCode {
 	return RedemptionCode{

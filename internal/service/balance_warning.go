@@ -13,6 +13,7 @@ import (
 	mail "github.com/wneessen/go-mail"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/httpface"
 	"github.com/is7qin/c3api/internal/notify"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -24,10 +25,10 @@ func (s *Service) UpdateBalanceWarningThreshold(ctx context.Context, userID int6
 	if thresholdUSD < 0 {
 		return nil, ErrInvalidInput
 	}
-	if thresholdUSD > float64(math.MaxInt64)/1e5 {
+	if thresholdUSD > float64(math.MaxInt64)/float64(domain.MoneyUnitsPerUSD) {
 		return nil, ErrInvalidInput
 	}
-	millis := int64(math.Round(thresholdUSD * 1e5))
+	millis := httpface.USDToUnits(thresholdUSD)
 	if thresholdUSD > 0 && millis == 0 {
 		return nil, ErrInvalidInput
 	}

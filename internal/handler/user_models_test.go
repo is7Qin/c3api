@@ -112,8 +112,8 @@ func TestUserModelsWiring(t *testing.T) {
 	_, err := store.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{
 		{
 			Model: "m-token", Mode: domain.PriceModeToken,
-			InputPerM: new(int64(250000)), OutputPerM: new(int64(1000000)),
-			CacheReadPerM: new(int64(25000)), CacheWritePerM: new(int64(125000)),
+			InputPerM: new(int64(2_500_000_000)), OutputPerM: new(int64(10_000_000_000)),
+			CacheReadPerM: new(int64(250_000_000)), CacheWritePerM: new(int64(1_250_000_000)),
 			Provider: new("openai"), SupportsPromptCaching: new(true), Source: domain.PricingSourceLitellm,
 		},
 	})
@@ -121,7 +121,7 @@ func TestUserModelsWiring(t *testing.T) {
 	// 故意乱序写入：断言返回按 Seq 升序。
 	_, err = store.ReplacePriceVariants(ctx, "m-token", []*domain.PriceVariant{
 		{Model: "m-token", Seq: 2, CtxMin: new(int64(128000)), MultBP: new(int(15000))},
-		{Model: "m-token", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(300000))},
+		{Model: "m-token", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(3_000_000_000))},
 	})
 	require.NoError(t, err)
 	require.NoError(t, svc.ReloadPricingCtx(ctx))
@@ -157,7 +157,7 @@ func TestUserModelsWiring(t *testing.T) {
 		return userapi.CatalogModel{}
 	}
 
-	// token 模型：价格毫分 → USD；Provider/SupportsPromptCaching 透出；变体升序。
+	// token 模型：价格单位 → USD；Provider/SupportsPromptCaching 透出；变体升序。
 	mt := modelByName(byName["g1"], "m-token")
 	require.Equal(t, "token", *mt.Mode)
 	require.Equal(t, 2.5, *mt.InputPerM)
@@ -266,19 +266,19 @@ func TestUserModelsGroupPriceOverride(t *testing.T) {
 	_, err := store.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{
 		{
 			Model: "m-token", Mode: domain.PriceModeToken,
-			InputPerM: new(int64(250000)), OutputPerM: new(int64(1000000)),
+			InputPerM: new(int64(2_500_000_000)), OutputPerM: new(int64(10_000_000_000)),
 			Provider: new("openai"), Source: domain.PricingSourceLitellm,
 		},
 	})
 	require.NoError(t, err)
 	_, err = store.ReplacePriceVariants(ctx, "m-token", []*domain.PriceVariant{
-		{Model: "m-token", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(300000))},
+		{Model: "m-token", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(3_000_000_000))},
 	})
 	require.NoError(t, err)
 	// 孤儿变体模型：有全局 variants、无 price_entries 行（旧实现既有形状：
 	// Entry=nil + Variants 透出；用户面 Mode=null 且价格字段全 null）。
 	_, err = store.ReplacePriceVariants(ctx, "m-orphan", []*domain.PriceVariant{
-		{Model: "m-orphan", Seq: 1, SetInputPerM: new(int64(7000))},
+		{Model: "m-orphan", Seq: 1, SetInputPerM: new(int64(70_000_000))},
 	})
 	require.NoError(t, err)
 
@@ -287,17 +287,17 @@ func TestUserModelsGroupPriceOverride(t *testing.T) {
 	//   g2：m-token = 不同覆盖价（跨组同模型不同价）。
 	store.groupPriceOverrides[g1] = map[string]*domain.GroupPriceOverride{
 		"m-token": {GroupID: g1, Model: "m-token", Rules: []*domain.PriceVariant{
-			{Model: "m-token", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(111111))},
-			{Model: "m-token", Seq: 2, MultBP: new(15000), SetInputPerM: new(int64(999000))},
+			{Model: "m-token", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(1_111_110_000))},
+			{Model: "m-token", Seq: 2, MultBP: new(15000), SetInputPerM: new(int64(9_990_000_000))},
 		}},
 		"m-standalone": {GroupID: g1, Model: "m-standalone", Mode: new(domain.PriceModeToken), Rules: []*domain.PriceVariant{
-			{Model: "m-standalone", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(111))},
-			{Model: "m-standalone", Seq: 2, SetInputPerM: new(int64(500000)), SetOutputPerM: new(int64(600000))},
+			{Model: "m-standalone", Seq: 1, ServiceTier: new("priority"), SetInputPerM: new(int64(1_110_000))},
+			{Model: "m-standalone", Seq: 2, SetInputPerM: new(int64(5_000_000_000)), SetOutputPerM: new(int64(6_000_000_000))},
 		}},
 	}
 	store.groupPriceOverrides[g2] = map[string]*domain.GroupPriceOverride{
 		"m-token": {GroupID: g2, Model: "m-token", Rules: []*domain.PriceVariant{
-			{Model: "m-token", Seq: 1, SetInputPerM: new(int64(700000))},
+			{Model: "m-token", Seq: 1, SetInputPerM: new(int64(7_000_000_000))},
 		}},
 	}
 	require.NoError(t, svc.ReloadPricingCtx(ctx))
@@ -334,8 +334,8 @@ func TestUserModelsGroupPriceOverride(t *testing.T) {
 	// 组 1：合成价 = 无条件规则（set 优先、mult 取整）；倍率 ×2 只透出、不乘。
 	m1 := modelByName(byName["gpo1"], "m-token")
 	require.Equal(t, "token", *m1.Mode)
-	require.Equal(t, 9.99, *m1.InputPerM, "g1 覆盖价（999000 毫分 → $9.99），不乘用户 ×2 倍率")
-	require.Equal(t, 15.0, *m1.OutputPerM, "全局价 ×覆盖 mult 1.5（1000000 → 1500000 毫分 → $15）")
+	require.Equal(t, 9.99, *m1.InputPerM, "g1 覆盖价（9.99e9 单位/1M → $9.99），不乘用户 ×2 倍率")
+	require.Equal(t, 15.0, *m1.OutputPerM, "全局价 ×覆盖 mult 1.5（1e10 → 1.5e10 单位/1M → $15）")
 	require.Nil(t, m1.CacheReadPerM)
 	require.Equal(t, "openai", *m1.Provider)
 	require.Equal(t, 2.0, *byName["gpo1"].Group.EffectiveMultiplier, "倍率仍单独透出（展示/计费两侧约定不变）")
@@ -348,7 +348,7 @@ func TestUserModelsGroupPriceOverride(t *testing.T) {
 
 	// 组 2：同模型不同覆盖价（不同值、无条件规则 ⇒ Variants 只有全局变体）。
 	m2 := modelByName(byName["gpo2"], "m-token")
-	require.Equal(t, 7.0, *m2.InputPerM, "g2 自己的覆盖价（700000 毫分 → $7）")
+	require.Equal(t, 7.0, *m2.InputPerM, "g2 自己的覆盖价（7e9 单位/1M → $7）")
 	require.Equal(t, 10.0, *m2.OutputPerM, "g2 无 mult ⇒ 输出继承全局价")
 	require.NotEqual(t, *m1.InputPerM, *m2.InputPerM, "同模型跨组显示价可不同（本需求）")
 	require.Len(t, m2.Variants, 1)
@@ -396,18 +396,18 @@ func TestUserModelsExposeCacheWrite1h(t *testing.T) {
 	_, err := store.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{
 		{
 			Model: "m-ttl-1h", Mode: domain.PriceModeToken,
-			InputPerM: new(int64(300000)), OutputPerM: new(int64(1500000)),
-			CacheReadPerM: new(int64(30000)), CacheWritePerM: new(int64(375000)),
-			CacheWrite1hPerM: new(int64(600000)), Source: domain.PricingSourceLitellm,
+			InputPerM: new(int64(3_000_000_000)), OutputPerM: new(int64(15_000_000_000)),
+			CacheReadPerM: new(int64(300_000_000)), CacheWritePerM: new(int64(3_750_000_000)),
+			CacheWrite1hPerM: new(int64(6_000_000_000)), Source: domain.PricingSourceLitellm,
 		},
 		{
 			Model: "m-ttl-unpublished", Mode: domain.PriceModeToken,
-			InputPerM: new(int64(100000)), OutputPerM: new(int64(400000)),
+			InputPerM: new(int64(1_000_000_000)), OutputPerM: new(int64(4_000_000_000)),
 			Source: domain.PricingSourceLitellm,
 		},
 		{
 			Model: "m-ttl-zero", Mode: domain.PriceModeToken,
-			InputPerM: new(int64(100000)), OutputPerM: new(int64(400000)),
+			InputPerM: new(int64(1_000_000_000)), OutputPerM: new(int64(4_000_000_000)),
 			CacheWrite1hPerM: new(int64(0)), Source: domain.PricingSourceLitellm,
 		},
 	})
@@ -417,7 +417,7 @@ func TestUserModelsExposeCacheWrite1h(t *testing.T) {
 	// 组覆盖：无条件规则 mult 1.5 + set input（只应改 input，不动 1h）。
 	store.groupPriceOverrides[gid] = map[string]*domain.GroupPriceOverride{
 		"m-ttl-1h": {GroupID: gid, Model: "m-ttl-1h", Rules: []*domain.PriceVariant{
-			{Model: "m-ttl-1h", Seq: 1, MultBP: new(15000), SetInputPerM: new(int64(999000))},
+			{Model: "m-ttl-1h", Seq: 1, MultBP: new(15000), SetInputPerM: new(int64(9_990_000_000))},
 		}},
 	}
 	require.NoError(t, svc.ReloadPricingCtx(ctx))
@@ -436,7 +436,7 @@ func TestUserModelsExposeCacheWrite1h(t *testing.T) {
 
 	m := byName["m-ttl-1h"]
 	require.NotNil(t, m.CacheWrite1hPerM, "1h 价必须透出（不是 —）")
-	require.Equal(t, 6.0, *m.CacheWrite1hPerM, "600000 毫分/1M → USD/1M")
+	require.Equal(t, 6.0, *m.CacheWrite1hPerM, "6e9 单位/1M → USD/1M")
 	require.Equal(t, 9.99, *m.InputPerM, "前提：组覆盖命中并改写 input")
 	require.Equal(t, 6.0, *m.CacheWrite1hPerM, "组覆盖 mult/set 不作用于 1h（N4）")
 	require.Nil(t, byName["m-ttl-unpublished"].CacheWrite1hPerM, "nil = 未发布 → null（不回退 0）")

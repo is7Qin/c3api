@@ -166,7 +166,7 @@ func parseAccountIDs(s string) ([]int64, error) {
 	return normalizeIDs(ids)
 }
 
-// toAPIAccountUsageItem 领域 item → 契约类型（毫分 → USD /1e5 展示换算——
+// toAPIAccountUsageItem 领域 item → 契约类型（单位 → USD /1e9 展示换算——
 // temp-balances 先例；upstream 快照/错误标记直透）。
 func toAPIAccountUsageItem(it domain.AccountUsage) AccountUsageItem {
 	item := AccountUsageItem{

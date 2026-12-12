@@ -554,7 +554,7 @@ func TestAdminUsers(t *testing.T) {
 func TestAdminPutUsersPatchSemantics(t *testing.T) {
 	doAdmin, doUser, store := newSharedRouters(t)
 	_, uid := registerAndGet(t, doUser, "patchb@example.com")
-	require.NoError(t, store.UpdateUserBalance(t.Context(), uid, 100000)) // 1 USD = 100,000 毫分
+	require.NoError(t, store.UpdateUserBalance(t.Context(), uid, 1_000_000_000)) // 1 USD = 1e9 单位
 
 	// 只改 balance（USD 50）：Role/Status 零值不误拒；role 不被快照写回
 	rec := doAdmin(http.MethodPut, "/api/admin/users/"+itoa(uid), `{"balance":50}`, "")
@@ -567,14 +567,14 @@ func TestAdminPutUsersPatchSemantics(t *testing.T) {
 	require.Equal(t, UserRole("platform_admin"), *updated.Role, "role 未被 GET 快照写回")
 	u2, err := store.GetUser(t.Context(), uid)
 	require.NoError(t, err)
-	require.Equal(t, int64(5000000), u2.Balance, "50 USD = 5,000,000 毫分落库")
+	require.Equal(t, int64(50_000_000_000), u2.Balance, "50 USD = 5e10 单位落库")
 
 	// 只改 role：balance 不丢
 	rec = doAdmin(http.MethodPut, "/api/admin/users/"+itoa(uid), `{"role":"platform_admin"}`, "")
 	require.Equal(t, http.StatusOK, rec.Code, "只改 role: %s", rec.Body.String())
 	u3, err := store.GetUser(t.Context(), uid)
 	require.NoError(t, err)
-	require.Equal(t, int64(5000000), u3.Balance, "只改 role 不触碰 balance（旧实现快照写回面）")
+	require.Equal(t, int64(50_000_000_000), u3.Balance, "只改 role 不触碰 balance（旧实现快照写回面）")
 	require.Equal(t, domain.RolePlatformAdmin, u3.Role)
 
 	// 空 body → 200 无副作用（全 nil patch no-op）
@@ -582,7 +582,7 @@ func TestAdminPutUsersPatchSemantics(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, "空 patch: %s", rec.Body.String())
 	u4, err := store.GetUser(t.Context(), uid)
 	require.NoError(t, err)
-	require.Equal(t, int64(5000000), u4.Balance)
+	require.Equal(t, int64(50_000_000_000), u4.Balance)
 	require.Equal(t, domain.RolePlatformAdmin, u4.Role)
 }
 
