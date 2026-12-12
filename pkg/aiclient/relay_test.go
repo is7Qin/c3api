@@ -162,6 +162,13 @@ var credentialDenyKeys = []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key"
 func TestRelayHeadersCredentialGroup(t *testing.T) {
 	require.Len(t, credentialDenyKeys, 4, "凭据组恰四项：新增凭据头必须同时改本表与 relay.go 的注释计数")
 
+	// 键总数是**与文档共用的口径**：`relay.go` 的 `relayDeny` 头注释与
+	// `pkg/aiclient/AGENTS.md` 都写着「33 键 / 7 类」。增删一个键而不改那两处，
+	// 读者按文档核对线上行为就会对不上（凭据组四项漏一项的代价见上方口径）。
+	// 逐键的剔除行为由 `TestRelayHeadersDenySide` 钉住，这里只钉「数量没漂」。
+	require.Len(t, relayDeny, 33,
+		"relayDeny 键数变了必须同批改 pkg/aiclient/AGENTS.md 的 33 键计数（relay.go 头注释的 7 类分类计数也要重算）")
+
 	for _, k := range credentialDenyKeys {
 		require.Equal(t, k, http.CanonicalHeaderKey(k), "凭据组键 %q 必须是规范形拼写", k)
 		_, present := relayDeny[k]
