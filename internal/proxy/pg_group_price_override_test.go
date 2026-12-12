@@ -49,18 +49,29 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	g2, err := repos.Groups.CreateGroup(ctx, &domain.Group{Name: "gpo-e2e-g2", Visibility: domain.GroupVisibilityPublic})
 	require.NoError(t, err)
 
-	// 全局价：token / image / 工具 / codex-search 各一行；「override-only」故意无全局行。
-	_, err = repos.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{
+	// 全局价：token / image 各真插一行；工具与 codex-search 的全局行来自模板库种子，
+	// 这里**故意尝试**用旧单位的价覆盖它们（见下）；「override-only」故意无全局行。
+	n, err := repos.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{
 		{Model: "ov-token", Mode: domain.PriceModeToken,
 			InputPerM: new(int64(1e7)), OutputPerM: new(int64(2e7)), Source: domain.PricingSourceLitellm},
 		{Model: "ov-image", Mode: domain.PriceModeImage,
 			PricePerImage: new(int64(5400)), Source: domain.PricingSourceLitellm},
-		{Model: "web_search", Mode: domain.PriceModeCall,
-			PricePerCall: new(int64(1000)), Source: domain.PricingSourceManual},
+		// 这两个保留键**故意**用旧单位的价（1000）尝试覆盖模板库的内置种子行：
+		// litellm 同步的守卫是 `ON CONFLICT (model) DO UPDATE … WHERE
+		// price_entries.source != 'manual'`，而种子行正是 manual ⇒ 整行被跳过，g2
+		// 仍读种子价。下面 g2 的两条断言因此就是这条守卫的证明：这里写进去的是
+		// 1000，读出来必须仍是种子常量（写 10_000_000 的「同值覆盖」证明不了任何事）。
+		// ⚠ `Source` 字段在这条路径上**不生效**：SQL 的 VALUES 写死 'litellm'，守卫
+		// 比对的是库里既有行的 source。别把它改成 manual 然后以为「这样就能种价」。
+		{Model: domain.ToolPriceKeyWebSearch, Mode: domain.PriceModeCall,
+			PricePerCall: new(int64(1000)), Source: domain.PricingSourceLitellm},
 		{Model: domain.CodexSearchModel, Mode: domain.PriceModeCall,
-			PricePerCall: new(int64(1000)), Source: domain.PricingSourceManual},
+			PricePerCall: new(int64(1000)), Source: domain.PricingSourceLitellm},
 	})
 	require.NoError(t, err)
+	// 4 条只落地 2 条：两个保留键的覆盖被 manual 守卫整行跳过。这是守卫的**机械**
+	// 证据（不是推理）——守卫一旦失效，这里变 4，且下面 g2 的两条断言同时红。
+	require.Equal(t, 2, n, "litellm 同步只写入 2 个新模型：web_search/codex-search 的覆盖被 manual 守卫跳过")
 
 	// g1 覆盖：token 翻倍、工具/图片/search 覆盖价、自立价 override-only。
 	replaceViaTx := func(model string, mode *domain.PriceMode, rules []*domain.PriceVariant) {
@@ -149,9 +160,10 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	price, ok = p.toolCallPrice(g2.ID, domain.ToolPriceKeyWebSearch)
 	require.True(t, ok)
 	// g2 读的是模板库启动期种下的 manual 行（EnsureToolCallPriceSeeds），期望值直接
-	// 引常量：上面 UpsertPriceEntriesFromLiteLLM 的 web_search 行被 litellm 同步守卫
-	// （`WHERE source != 'manual'`）跳过，写不进已存在的 manual 种子行。
-	require.Equal(t, domain.DefaultWebSearchToolCallPriceMillis, *price, "g2 工具键内置种子价（$0.01/次）")
+	// 引常量（数值本身由 domain 的 TestToolPriceDefaultsPinUSD 钉住）：上面的 1000
+	// 覆盖被 litellm 同步守卫（`WHERE source != 'manual'`）整行跳过，写不进种子行。
+	require.Equal(t, domain.DefaultWebSearchToolCallPriceMillis, *price,
+		"g2 工具键内置种子价（$0.01/次）——1000 的覆盖被 manual 守卫拒绝")
 
 	lt := &domain.UsageLog{Model: "ov-token", UserID: 1, GroupID: g1.ID,
 		Format: domain.FormatOpenAIChat, BillingTier: "auto",
@@ -177,8 +189,9 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	require.Equal(t, int64(500), ls.RawCost, "g1 search 覆盖价")
 	ls2 := &domain.UsageLog{UserID: 1, GroupID: g2.ID, Format: domain.FormatOpenAISearch, CallCount: 1}
 	p.applyFunctionBilling(ls2)
-	// 同上：模板库的 EnsureCodexSearchSeed 行（source=manual）挡住用例插入的同名行。
-	require.Equal(t, domain.DefaultCodexSearchPricePerCall, ls2.RawCost, "g2 search 内置种子价（$0.01/次）")
+	// 同上：模板库的 EnsureCodexSearchSeed 行（source=manual）挡住上面那条 1000 覆盖。
+	require.Equal(t, domain.DefaultCodexSearchPricePerCall, ls2.RawCost,
+		"g2 search 内置种子价（$0.01/次）——1000 的覆盖被 manual 守卫拒绝")
 
 	// --- 自立价：g1 override-only 可解析；成本面无 entry 仍 false ---
 	rp, ok := svc.ResolvePricesForGroup(g1.ID, "override-only", 0, "", at)

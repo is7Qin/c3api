@@ -56,6 +56,17 @@
   `applyEffect`、组自立价都不扩 1h**（spec `2026-12-01-cache-ttl-billing` N4 的已知
   取舍：同一混合行可能「5m 折后价 + 1h 基础价」）。`PriceVariant` 不得新增任何 1h
   `set_*` 字段。
+- **内置按次价的数值只有一个守卫**：`price_entry.go` 的
+  `DefaultWebSearchToolCallPriceMillis`（10,000,000 单位 = $0.01/次 = $10/1K）/
+  `DefaultFileSearchToolCallPriceMillis`（2,500,000 = $0.0025/次 = $2.50/1K）/
+  `DefaultWebFetchToolCallPriceMillis`（0 = 计次不收费）/
+  `DefaultCodexSearchPricePerCall`（10,000,000 = $0.01/次）由
+  `price_entry_test.go` 的 `TestToolPriceDefaultsPinUSD` **钉住数值 + USD 语义**
+  （用 `MoneyUnitsPerUSD` 做整数换算成「美分/1K 次」）。为什么必须钉在这里：
+  repository 的种子 DDL（`price_bootstrap.go` 的 `toolCallSeedsDDL`，由常量
+  `fmt.Sprintf` 出来）与 proxy 的 PG 计费用例都引同一批常量 ⇒ 只改常量**不会**
+  打红任何一处，全仓静默降价（改单位不同批改数值同理）。改这四个数必须同批改该
+  用例与 `internal/db/migrate/migrations` 里的存量缩放（若有新单位）。
 - `types.go` 的 `UsageLog`：`CacheCreation1hTokens`（1h 明细子集，≤
   `CacheCreationTokens`）与 `PriceCacheCreation1hMillis`（1h 审计价快照，NULL/0 语义见
   字段注释）——采集在 proxy、落库/读映射在 repository、投影在 handler。

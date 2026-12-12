@@ -286,6 +286,12 @@
     `WHERE source != 'manual'` 跳过既有 manual 行），实际读数来自种子——写死旧种子值
     的断言看似「用例自己插的价」，实则绑定了别人。用例自己插入的行
     （700/500/10800/5400 等非保留键、或组覆盖）仍是字面量。
+    **数值本身钉在 `internal/domain`**（`price_entry_test.go` 的
+    `TestToolPriceDefaultsPinUSD`：数值 + 用 `MoneyUnitsPerUSD` 换算的 USD 语义）；
+    引常量不替代那条钉——种子 DDL 与断言同源，只改常量全仓不会红。
+    **保留键的守卫有机械证据**：`pg_group_price_override_test.go` 故意用旧单位的
+    1000 尝试覆盖种子，并断言 `UpsertPriceEntriesFromLiteLLM` 只落地 2/4 行
+    （`WHERE source != 'manual'` 整行跳过）；删守卫即红，别把这两行当空转数据删掉。
 - 热路径零 DB、零每请求锁、**零新增分配**（`pipeline.go` `guardPipeline` 注释；不用
   release 闭包，两条 defer 展开）。入口取对话标识也不例外（`TestFormatEntryConversationNoNewAllocs`）。
 - **热路径的 debug 日志必须先判 `DebugEnabled()`**（spec `backlog-behavior-fixes` F2）：
