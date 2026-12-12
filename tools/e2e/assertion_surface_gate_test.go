@@ -50,6 +50,12 @@ const assertionBaselineRelPath = "tools/e2e/testdata/assertion_baseline.json"
 //     request_patch_e2e_test.go 的 rpProbeUsableOutput("openai-images", rpProbeRaw)
 //     承担：它直接校验上游原文里含 b64 图（可判定输出），而不是只信一个已不存在的
 //     摘要字段。
+//   - TestRequestPatchE2E / b7c1f0728c2da84a（require.Empty X-RP-Probe-Resp 的
+//     **消息字面量**：「（7 键映射）」→「（8 键映射）」）：ff6f9920 把 request_patch
+//     的映射键数从 7 补到 8，随之改了这条断言的失败文案；断言体（`require.Empty(t,
+//     rec.Header.Get("X-RP-Probe-Resp"))`）与语义**一字未动**——被「改写」的只是
+//     文案，但文案字面量进 AST 指纹 ⇒ 基线未重生成就红。此处登记为一次合法改写，
+//     不是能力退步（该断言仍在执行、仍覆盖同一契约）。
 var assertionAllowedRemovals = []assertionRemoval{
 	{
 		File:           "request_patch_e2e_test.go",
@@ -57,6 +63,13 @@ var assertionAllowedRemovals = []assertionRemoval{
 		Kind:           "require",
 		OldFingerprint: "bdafb5668acc1cd3",
 		Evidence:       "C1 images：200 回包 b64 PNG 通过校验（真实预览非空）",
+	},
+	{
+		File:           "request_patch_e2e_test.go",
+		Test:           "TestRequestPatchE2E",
+		Kind:           "require",
+		OldFingerprint: "b7c1f0728c2da84a",
+		Evidence:       "不消费 openai-responses 层头（7 键映射）",
 	},
 }
 

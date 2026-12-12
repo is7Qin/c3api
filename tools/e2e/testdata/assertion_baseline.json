@@ -735,6 +735,13 @@
       "kind": "require",
       "old_fingerprint": "bdafb5668acc1cd3",
       "evidence": "C1 images：200 回包 b64 PNG 通过校验（真实预览非空）"
+    },
+    {
+      "file": "request_patch_e2e_test.go",
+      "test": "TestRequestPatchE2E",
+      "kind": "require",
+      "old_fingerprint": "b7c1f0728c2da84a",
+      "evidence": "不消费 openai-responses 层头（7 键映射）"
     }
   ]
 }
