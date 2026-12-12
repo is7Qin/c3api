@@ -17,8 +17,8 @@ import (
 //
 // 金额最小单位 = domain.MoneyUnitsPerUSD（1e-9 USD，旧「毫分」的 1/10000）：
 // 本文件是 **USD ↔ 单位** 的唯一入口。`*_millis` / `*_milli` 标识符与列名沿用
-// 历史命名，语义按新单位解读；任何包内都不许再写 `1e5` / `100_000` 做金额换算
-// （spec money-unit-scale §4 S1）。
+// 历史命名，语义按新单位解读；任何包内都不许再手写金额标度常量（旧「毫分」标度
+// 已作废），USD ↔ 单位只能经本文件（spec money-unit-scale §4 S1）。
 //
 // 依赖仍仅 domain + service/errors 叶子集（math 为标准库），依赖图无环。
 
