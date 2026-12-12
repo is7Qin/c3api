@@ -7,18 +7,24 @@ package proxy
 // 轮状态机与每轮一次结算（spec-commit-state-and-round-billing §6，零 schema 变更）。
 //
 // 事实边界：入站 WebSocket（`/v1/responses` 长连接）一次连接可承载**多轮**——每轮
-// 一个 response.create → 上游一串事件 → 一个 response.completed。旧实现把整条连接
-// 折叠成**一行**用量（最后一次 completed 的 usage 覆盖前轮，轮 1..K 的 token 只
-// 剩下 K 的），轮级成本不可见。本文件把「轮」提升为一等对象：
+// 一个 response.create → 上游一串事件 → 一个终态帧。旧实现把整条连接折叠成**一行**
+// 用量（最后一次终态帧的 usage 覆盖前轮，轮 1..K 的 token 只剩下 K 的），轮级成本
+// 不可见。本文件把「轮」提升为一等对象：
 //
-//	RoundOpen ──(completed 且解析到 usage)──> RoundCompletedWithUsage   → 结算（含 tokens）
-//	           └(completed 但无/坏 usage)───> RoundCompletedWithoutUsage → 结算（tokens=0）
-//	           └(同一轮第二次 completed)────> RoundInvalidDuplicate       → 不重复结算，投递一次 Warn
-//	连接收尾时仍为 RoundOpen ─────────────> RoundAborted                 → 失败行（§6.3）
+//	RoundOpen ──(终态且解析到 usage)──> RoundCompletedWithUsage   → 结算（含 tokens）
+//	           └(终态但无/坏 usage)───> RoundCompletedWithoutUsage → 结算（tokens=0）
+//	           └(同一轮第二次终态)────> RoundInvalidDuplicate       → 不重复结算，投递一次 Warn
+//	连接收尾时仍为 RoundOpen ───────────> RoundAborted                 → 失败行（§6.3）
 //
-// Completed* 是**吸收态**（§6.1「completed 是终态观测，优先级最高」）：一旦本轮
-// 观测到完成帧，之后的 transport/upstream/下行写失败不得把它降级为失败，也不得
-// 二次结算——它只能影响连接级分类与客户端体验，不能回头改已经结算的那一轮。
+// **终态 = completed 或 incomplete**（spec backlog-behavior-fixes S2，判据唯一在
+// `respFrameKind.usageTerminal()`）：`response.incomplete`（max_output_tokens /
+// content_filter 截断）是客户端侧合法的一轮，它带的 usage 是这一轮**唯一**的用量；
+// 只认 completed 会把整轮记成 RoundAborted 失败行（token 全丢）。`response.failed`
+// **不是**轮终态：失败轮保持 RoundOpen ⇒ 连接收尾落 RoundAborted（语义未变）。
+//
+// Completed* 是**吸收态**（§6.1「终态是观测，优先级最高」）：一旦本轮观测到终态
+// 帧，之后的 transport/upstream/下行写失败不得把它降级为失败，也不得二次结算——
+// 它只能影响连接级分类与客户端体验，不能回头改已经结算的那一轮。
 //
 // 幂等（§6.2）：结算行以 (request_id, created_at) 为键复用 usage_logs **既有**
 // 唯一索引（repository/partition.go 的 usagelog_request_id_created_at +
@@ -121,9 +127,14 @@ func (r *round) requestID() string {
 // 同一个键，否则既有唯一索引失效（§6.2）。
 func (r *round) createdAt() time.Time { return r.StartedAt }
 
-// completed 本轮是否已观测到终态帧（CompletedWith/WithoutUsage 与
-// InvalidDuplicate 都算「已完成」——后者只是同一轮又收到一帧；只有 RoundOpen
-// 与 RoundAborted 表示本轮未完成）。
+// completed 本轮是否已观测到**终态**帧（CompletedWith/WithoutUsage 与
+// InvalidDuplicate 都算「已终态」——后者只是同一轮又收到一帧；只有 RoundOpen
+// 与 RoundAborted 表示本轮还没有终态）。
+//
+// 名字沿用 completed（状态常量 `RoundCompleted*` 同源、`ws_report.go` 也在用），
+// 但**口径已扩成** `completed` **或** `incomplete`（spec backlog-behavior-fixes
+// S2，判据唯一在 `respFrameKind.usageTerminal()`）。读它时按「已终态」理解，
+// 不要按字面理解成「只认 completed 帧」。
 func (r *round) completed() bool {
 	return r.state == RoundCompletedWithUsage ||
 		r.state == RoundCompletedWithoutUsage ||
@@ -132,9 +143,9 @@ func (r *round) completed() bool {
 
 // roll 翻到下一轮：index+1、轮起点 = now、本轮累计清零。
 //
-// 轮边界事实（§6.1）：一轮以 response.completed 收尾，下一轮以 **response.created**
-// 起头——只有「当前轮已 completed 且收到 response.created」才翻轮（编排见
-// ws_relay.go）。completed 之后的收尾杂帧（response.done / output_item.done /
+// 轮边界事实（§6.1）：一轮以终态帧收尾（completed / incomplete），下一轮以
+// **response.created** 起头——只有「当前轮已终态且收到 response.created」才翻轮
+// （编排见 ws_relay.go）。终态之后的收尾杂帧（response.done / output_item.done /
 // 心跳型事件…）仍属本轮，不构成起点：按任意帧翻轮会开出一个从未真正开始的空轮，
 // 收尾时给它写一条 none/200 的假成功行（虚增 request_count）。翻轮只重置记账状态，
 // 不改帧流——帧照旧 1:1 透传；开出的那一轮若始终没有终态帧，收尾时按 RoundAborted
@@ -151,14 +162,17 @@ func (r *round) roll(now time.Time) {
 	r.businessN = 0
 }
 
-// observeCompleted 终态帧观测（§6.1 FSM 单向迁移）：本轮 Open → Completed*
+// observeTerminal 终态帧观测（§6.1 FSM 单向迁移）：本轮 Open → Completed*
 // （带/不带 usage）；本轮已是 Completed* 的第二帧 → InvalidDuplicate（投递一次
 // Warn，不写行）；已 InvalidDuplicate → 静默吞掉（不再刷 Warn）。
-// 返回 true 表示本次观测**刚刚完成**本轮（调用方据此触发结算）。
-func (r *round) observeCompleted(p *Proxy, f []byte, sel *api.Selection) bool {
+// 返回 true 表示本次观测**刚刚终结**本轮（调用方据此触发结算）。
+//
+// 入参 f 是**终态帧字节**（completed 或 incomplete，判据由调用方给出）：
+// usage 取向走 `responsesTerminalUsage`（它自己复用帧分类器，不另比字节）。
+func (r *round) observeTerminal(p *Proxy, f []byte, sel *api.Selection) bool {
 	if r.completed() {
 		if r.state != RoundInvalidDuplicate {
-			p.log.Warn("responses round duplicate completed frame",
+			p.log.Warn("responses round duplicate terminal frame",
 				logx.String("request_id", r.requestID()),
 				logx.Int64("round_index", int64(r.index)),
 				logx.Int64("account_id", sel.AccountID),
@@ -168,12 +182,12 @@ func (r *round) observeCompleted(p *Proxy, f []byte, sel *api.Selection) bool {
 		return false
 	}
 	// 宿主工具/图片计数取代（spec 2026-11-29 N1）：位置 = **重复帧守卫之后、
-	// usage sniff 与 return true 之前**。这样「只发 completed（含 2 个工具）、
+	// usage sniff 与 return true 之前**。这样「只发终态帧（含 2 个工具）、
 	// 没有任何 done 帧」也计到（observeCompleted 内部整体取代 done 累加值），
-	// 且恒**早于** settleRound（调用点在 observeCompleted 返回 true 之后）——
+	// 且恒**早于** settleRound（调用点在 observeTerminal 返回 true 之后）——
 	// 结算读到的 counts 一定是终态帧之后的快照。
 	r.counts.observeCompleted(f)
-	if u, ok := sniffResponsesCompletedUsage(f); ok {
+	if u, ok := responsesTerminalUsage(f); ok {
 		r.usage = u
 		r.state = RoundCompletedWithUsage
 		// codex 会话轮次推进（成功取到 usage 时 Step 一次；非 codex

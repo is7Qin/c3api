@@ -708,6 +708,47 @@ func (m *StreamMapper) FinishOnce() []byte {
 	return out
 }
 
+// RespSourceStatus RESP 源流事件（`response.*`）的终态分类。
+type RespSourceStatus uint8
+
+const (
+	// RespSourceAlive 非终态事件（created / *_delta / output_item.* / in_progress…）。
+	RespSourceAlive RespSourceStatus = iota
+	// RespSourceCompleted `response.completed`：正常收尾。
+	RespSourceCompleted
+	// RespSourceIncomplete `response.incomplete`：**合法收尾**，只是被截断
+	// （max_output_tokens / content_filter / max_messages…）。它与 completed 走
+	// **同一条**收尾路径——停因由 `response.status` + `incomplete_details.reason`
+	// 决定（`chatFinishFromIncomplete` / `respToMessStopReason` 已各自处理）。
+	RespSourceIncomplete
+	// RespSourceFailed `response.failed`：错误收尾（不是正常终态）。
+	RespSourceFailed
+)
+
+// RespSourceTerminal RESP 源事件名 → 终态分类。**这是唯一判据**（spec
+// backlog-behavior-fixes S2）：`mapRespToChat`（chat 客户端）与 `mapRespToMess`
+// （mess 客户端）都只调它，两个文件里不再出现 `"response.completed"` 字面量。
+//
+// 为什么必须合一：两份字面量 switch 就是 `response.incomplete` 漏收尾的成因——
+// 上游截断时（`max_output_tokens`，客户端侧完全合法的一轮）chat / mess 客户端
+// 拿不到任何终止帧，只能等连接关闭；而 gemini 客户端侧早就在 `gemini_source.go`
+// / `gemini_resp_stream.go` 里按「两个终态值」处理了。判据归一后新增终态值只改
+// 这里一处。
+//
+// 输入是 **SSE 事件名**（`event:` 行；缺名帧由 `Map` 用
+// `sserelay.InferEventName` 从 data.type 推断后同样走这里）。零分配、可内联。
+func RespSourceTerminal(name string) RespSourceStatus {
+	switch name {
+	case "response.completed":
+		return RespSourceCompleted
+	case "response.incomplete":
+		return RespSourceIncomplete
+	case "response.failed":
+		return RespSourceFailed
+	}
+	return RespSourceAlive
+}
+
 // EncodeFrame 组装 SSE 帧字节：name 非空 → "event: name\n" 行；data 为 JSON
 // 载荷（marshal 为单行 data）。载荷不可 marshal（转换器仅产出 map/string 等
 // 可序列化值）→ 返回 nil，调用方按丢弃处理。

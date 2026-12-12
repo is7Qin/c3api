@@ -253,14 +253,30 @@
     快路 + `scanKeyValue` 回退 + 空行门 + event 名终态回退，零分配）；四个车道
     （`caller_responses` / `codex_responses_http` / `caller_converted` / `ws_relay`）
     只许接 `info.Kind` / `info.Completed` / `info.Incomplete` / `info.Terminal` /
-    `info.Content` 与 `respStreamCounts.onFrame`，**禁止**再写 `isResponses*` 逐谓词调用
-    （旧谓词只留作等价性 oracle；`isResponsesItemDone` 已删除）。空行门作用于计数与终态，
-    **不**作用于 usage 的 `Completed`/`Incomplete`（截断末帧 token 照计，#35；
-    `response.incomplete` 的 usage 是那一轮唯一用量，漏取等于计 0——spec gemini-to-resp §6.3）。
-    `Incomplete` 的**两个**消费点固定在这里，新增第三个必须同批复核计费口径：
-    `caller_converted.go:215`（转换车道）与 `codex_responses_http.go:401`（codex HTTP 车道，
-    取值走 `responsesCompletedUsage`——`sniffResponsesCompletedUsage` 的入口有
-    `completedTypeBytes` 硬门，incomplete 帧恒返 false）。
+    `info.Content` / `info.usageTerminal()` 与 `respStreamCounts.onFrame`，**禁止**再写
+    `isResponses*` 逐谓词调用（旧谓词只留作等价性 oracle；`isResponsesItemDone` 已删除）。
+    空行门作用于计数与终态，**不**作用于 usage 的 `Completed`/`Incomplete`（截断末帧
+    token 照计，#35；`response.incomplete` 的 usage 是那一轮唯一用量，漏取等于计 0——
+    spec gemini-to-resp §6.3）。
+    **终态有两条口径，别混**（spec `backlog-behavior-fixes` S2）：
+    `Terminal` = 三终态（`respFrameKind.terminal()`：completed / failed / incomplete）
+    供客户端收尾与「已到终态」判定；`usageTerminal()` = **completed | incomplete**，
+    **不含 failed**——`response.failed` 的帧体也带 `response.usage`，但那一轮没有可交付
+    产出，记账走错误行（`RoundAborted` / err_logs），不是 usage_logs。同一事实写两处
+    就会漂移（incomplete 就是这样漏了一整个切片的），所以 `usageTerminal()` 是**唯一**
+    谓词：`respFrameKind.usageTerminal()` 给只有 kind 的站点（`ws_relay` 的轮状态机），
+    `responsesFrameInfo.usageTerminal()` 给已有 info 的站点。**消费点五个**，新增第六个
+    必须同批复核计费口径：`caller_responses.go`（REST 原生透传）、`caller_converted.go`
+    （转换车道）、`codex_responses_http.go`（codex HTTP）、`ws_relay.go` 的轮终态
+    （`kind.usageTerminal()` → `round.observeTerminal`）与 `round.go` 的
+    `observeTerminal` 内部取值。
+    只有**裸字节**的站点（`round.observeTerminal(f []byte)`）走
+    `usage_extract.go` 的 `responsesTerminalUsage(data)`——它复用 `classifyResponsesData`
+    再读 `response.usage`；已有 `info`/`kind` 的站点**禁止**调它（同一帧会被分类两次）。
+    `sniffResponsesCompletedUsage` 这个名字已删除（无别名）：它的入口有
+    `completedTypeBytes` 硬门，incomplete 帧恒返 false。
+    跨包一致性（转换器的 `protoconv.RespSourceTerminal` 与本节三个读者）由
+    `resp_source_terminal_parity_test.go` 的真值表钉住。
     每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
   - **oracle 与性能门禁的独立性**（A-M4 / A-M1）：`responses_frame_test.go` 的
     `baseKindOf` / `baseItemDone` 用**测试文件自带的字面量**（`oracle*` 变量），
@@ -393,6 +409,9 @@ go test ./internal/proxy/ -run 'TestRespToGemini|TestMessToGemini' -count=1   # 
 # 流末终态（S1：安装规则已删，恒装 FinishOnce）+ 十二方向产/不产真值表
 go test ./internal/proxy/ -run 'TestConvertedCleanEOF|TestConvertedTargetProtocols' -count=1
 go test ./internal/protoconv/ -run 'TestFinishOnce' -count=1
+# 终态双口径（S2）：completed|incomplete 计费、failed 不计、跨包判据一致
+go test ./internal/proxy/ -run 'TestResponsesRESTIncompleteFrameIsBilled|TestResponsesRESTFailedFrameUsageIsNotBilled|TestRoundIncompleteFrameSettlesWithUsage|TestRoundDuplicateIncompleteSettlesOnceWithOneWarn|TestRoundFailedFrameUsageIsNotBilled|TestConvertedRespIncompleteCloses|TestRespSourceTerminal' -count=1
+go test ./internal/protoconv/ -run 'TestRespSource' -count=1
 go test ./internal/proxy/ -run '^$' -bench 'BenchmarkGeminiNativeStream' -benchmem -count=1    # 直通流式车道基准（B-M4）
 go test ./internal/server/ -run TestGeminiV1Beta -count=1
 go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedContinuationNotEnqueued|TestContinuation' -count=1

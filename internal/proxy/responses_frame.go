@@ -68,6 +68,18 @@ func (k respFrameKind) terminal() bool {
 	return k == respFrameCompleted || k == respFrameFailed || k == respFrameIncomplete
 }
 
+// usageTerminal usage 口径的终态：completed **或** incomplete，**不含 failed**
+// （spec backlog-behavior-fixes S2）。
+//
+// 为什么不是 terminal() 的三个都算：`response.failed` 的帧体（respEnvelope）也带
+// `response.usage`，但那一轮没有可交付产出、不该按正常用量计费——失败轮记账走
+// 错误行（err_logs / RoundAborted），不是 usage_logs。为什么必须加 incomplete：
+// 它带的 usage 是那一轮**唯一**的用量（`max_output_tokens` 截断是合法的一轮），
+// 漏认就等于计 0（spec gemini-to-resp §6.3）。
+func (k respFrameKind) usageTerminal() bool {
+	return k == respFrameCompleted || k == respFrameIncomplete
+}
+
 // responsesFrameInfo 一帧的分类结果。
 //
 //   - Kind：data.type 的类别（计数口径，R7.1：**以 data 为准**，空行门生效）；
@@ -88,6 +100,15 @@ type responsesFrameInfo struct {
 	Terminal   bool
 	Content    bool
 }
+
+// usageTerminal usage 口径的终态（info 版）：`Completed || Incomplete`。
+//
+// Completed / Incomplete 在分类器里**已合并两个来源**（data.type 与 event 名）
+// 且都算在空行门之前 ⇒ 本谓词就是「这一帧该不该按正常用量记账」的唯一答案。
+// 已有 info 的站点一律用它，**不要**再各自写一遍 `Completed || Incomplete`
+// （同一事实写两处就会再次漂移——incomplete 就是这样漏掉的），也不要为了拿它
+// 重新分类一次裸字节（`responsesTerminalUsage` 只服务只有字节的站点）。
+func (i responsesFrameInfo) usageTerminal() bool { return i.Completed || i.Incomplete }
 
 // respTypeWirePrefix 是 Responses 流帧 type 恒为首键时的 wire 前缀
 // （`{"type":"`，9 字节）。仅作常量判据，不参与解析。

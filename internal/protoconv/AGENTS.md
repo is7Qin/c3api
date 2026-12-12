@@ -20,6 +20,7 @@
 | `ConvertResponse(dir, body)` | `protoconv.go` | 模板协议响应 → 客户端响应（**非流式** JSON） |
 | `NewStreamMapper(dir, ...)` / `StreamMapper.Map` / `.FinishOnce` | `protoconv.go` | **流式** SSE 事件映射；`.Finish` 是纯构造、`.FinishOnce` 才算幂等门（见下"终态与幂等"） |
 | `Capability(dir)` / `dirCaps` | `protoconv.go` | 方向能力三元组 `{Request, Response, Stream}`，未登记 → 零值 → **fail-closed** |
+| `RespSourceTerminal(name)` / `RespSourceStatus` | `protoconv.go` | **RESP 源终态判据的唯一一处**（事件名 → `Alive`/`Completed`/`Incomplete`/`Failed`）；chat 与 mess 客户端的流式收尾都只问它（见下"RESP 源终态判据只有一处"） |
 | `noteReqDrop` / `noteRespDrop` | `dropsink.go` | 丢弃计数（见下"丢弃必须计数"） |
 | `SetDropSink` / `ResetDropCounts` / `DropCounts` | `dropsink.go` | 可观测面与测试复位 |
 
@@ -59,6 +60,28 @@
   真值表 = `finish_once_test.go` 的 `TestFinishOnceTwelveDirections`（12 方向 × 产/不产
   + 幂等），`TestFinishOnceIsTheOnlyGate` 钉住"Finish 不幂等"这半边。**"要不要补终态"
   不再有第二张需求表**：新增方向只在这里裁决，proxy 侧不需要改安装规则。
+- **RESP 源终态判据只有一处**（spec `backlog-behavior-fixes` S2）：上游是 Responses、
+  客户端是 chat/mess 的两个方向（`chat_to_resp` / `mess_to_resp`）都要判"这一帧是不是
+  这一轮的结尾"。判据曾是**两份字面量 switch**（`chat_resp.go` 一份、`mess_resp.go`
+  一份），`response.incomplete` 就在两份里都漏了——上游截断时
+  （`incomplete_details.reason = max_output_tokens` / `content_filter`，客户端侧完全
+  合法的一轮）两个客户端都拿不到任何终止帧，只能等连接关闭。现在
+  `RespSourceTerminal(eventName)` 是**唯一**判据，四个返回值一一对应四种处置：
+  - `RespSourceCompleted` / `RespSourceIncomplete` → **同一条收尾路径**
+    （`respTerminal`：停因按 `stopMapIncomplete` 换算，chat 侧 `length`/`content_filter`、
+    mess 侧 `max_tokens`/`refusal`；usage 照给；终态帧恰好一次）。顺序不许颠倒：
+    停因优先级 = 事件名 incomplete ＞ 帧体 `response.status` ＞ tool ＞ refusal ＞ stop
+    ——事件名是权威，帧体漏写 `status` 时也不许把截断轮退化成 `stop`/`end_turn`。
+  - `RespSourceFailed` → **语义不变**（chat 侧 data-only error 帧 + `[DONE]`；mess 侧
+    `error` 事件）。S2 只把 incomplete 挪进正常收尾，不重写失败面。
+  - `RespSourceAlive` → 逐帧映射（热路径主体）。
+  `chat_resp.go` / `mess_resp.go` 里**禁止**再出现 `"response.completed"` /
+  `"response.incomplete"` 字面量（否则又长出第二份判据）；两文的收尾分支都以
+  `switch RespSourceTerminal(name)` 开头。跨包一致性（proxy 的
+  `respFrameKind.terminal()`/`usageTerminal()` 与 `ws_relay` 的两个 oracle）由
+  `internal/proxy/resp_source_terminal_parity_test.go` 的真值表钉住——
+  注意**两条口径不同**：终态三值（含 `failed`）vs usage 两值（`completed|incomplete`，
+  `failed` 的 `response.usage` 不计费），proxy 侧见其 `AGENTS.md`。
 - **有状态字段判 `polReject` 整请求 400**（如 `previous_response_id`），不许静默丢。
 - **宿主工具 item 的丢弃单独归因**（spec `hosted-tool-call-billing` R4.8）：
   `web_search_call` / `file_search_call` / `image_generation_call` 三类 item 在目标协议
@@ -308,6 +331,7 @@ go test ./internal/protoconv/ -run 'TestChatToGemini|TestGeminiToChatResponse' -
 go test ./internal/protoconv/ -run 'TestRespToGemini' -count=1                          # resp→gemini（请求/非流式/流式 + 预算 fork + 23 值表）
 go test ./internal/protoconv/ -run 'TestMessToGemini' -count=1                          # mess→gemini（同上 + 块顺序 + thinking 不回放）
 go test ./internal/protoconv/ -run 'TestFinishOnce' -count=1                             # 终态幂等门 + 12 方向产/不产真值表
+go test ./internal/protoconv/ -run 'TestRespSource' -count=1                            # RESP 源终态判据表 + incomplete 收尾（chat/mess 两客户端，各恰好一次）
 go test ./internal/protoconv/ -run 'TestGemini(Finish|Stop)To|TestGeminiFinishTablesZeroAlloc' -count=1  # 两张单向表 + 0 alloc
 go test ./internal/protoconv/ -run 'TestGeminiToolDecl|TestGeminiReqBuilderJSONValid' -count=1  # 发射器整体 JSON 合法性（三源带 description 的工具 + 每个手写片段）
 go test ./internal/protoconv/ -run '^$' -bench 'GeminiToChatRequest|GeminiChatFinish' -benchmem  # 请求侧 + 终止帧分配面

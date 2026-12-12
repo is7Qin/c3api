@@ -397,22 +397,27 @@ func responsesBodyUsage(data []byte) (usageTuple, bool) {
 	return usageFieldsFromInterval(raw, inputTokensKeyBytes, outputTokensKeyBytes, inputTokensDetailsKeyBytes), true
 }
 
-// sniffResponsesCompletedUsage 流式热路径统一嗅探（唯一实现，resp-ws 与 codex
-// HTTP 两条路径共用）：精确匹配顶层 type 为 response.completed，再读
-// response.usage。SDK 回调没有 event 行，不能用子串预筛。missing 语义与其余
-// 提取同族：type 命中但 response.usage 缺失或为 null（error 终态形状）→
-// ok=false（调用方保留此前累积值，不用零值覆盖）。此前 resp-ws 侧独立的
-// bytes.Contains 预筛实现（ok=usage 存在）已删除合一。
-func sniffResponsesCompletedUsage(data []byte) (usageTuple, bool) {
-	start, end, ok := scanKeyValue(data, typeKeyBytes)
-	if !ok {
-		return usageTuple{}, false
-	}
-	// type 值必须为字符串字面。含 \uXXXX 转义时字节原样比较不命中，不误计。
-	if start >= len(data) || data[start] != '"' {
-		return usageTuple{}, false
-	}
-	if !bytes.Equal(data[start+1:end-1], completedTypeBytes) {
+// responsesTerminalUsage 流式热路径的**字节入口**（只有裸字节、没有帧分类结果的
+// 站点用它，例如 WS 轮的 `round.observeTerminal`）：终态帧 → 元组 + ok。
+//
+// 判据**不自己比字节**：复用 `classifyResponsesData`（帧分类唯一实现，含 wire 前缀
+// 快路），接受 `response.completed` **或** `response.incomplete`。此前这里自带一份
+// `bytes.Equal(type, completedTypeBytes)`，于是 incomplete 帧恒返 false——
+// 而 `response.incomplete` 的 usage 是那一轮**唯一**的用量（`max_output_tokens`
+// 截断是合法的一轮），漏取等于计 0（spec backlog-behavior-fixes S2）。
+//
+// **不含 failed**：`response.failed` 也带 `response.usage`，但那一轮没有可交付产出，
+// 记账走错误行（见 `respFrameKind.usageTerminal`）。
+//
+// 已有 `responsesFrameInfo` 的站点（`caller_responses` / `codex_responses_http`）与
+// 已有 `respFrameKind` 的站点（`ws_relay`）**不要**走本函数：它们各自的谓词
+// （`info.usageTerminal()` / `kind.usageTerminal()`）是同一事实的零成本形态，再调
+// 本函数等于每帧多分类一次（§10-3 的口径）。
+//
+// missing 语义与其余提取同族：终态命中但 response.usage 缺失或为 null（error 终态
+// 形状）→ ok=false（调用方保留此前累积值，不用零值覆盖）。
+func responsesTerminalUsage(data []byte) (usageTuple, bool) {
+	if !classifyResponsesData(data).usageTerminal() {
 		return usageTuple{}, false
 	}
 	return responsesCompletedUsage(data)

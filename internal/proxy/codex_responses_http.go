@@ -392,13 +392,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			}
 			// usage 只在终态帧上取：completed 与 **incomplete** 都算终态——
 			// 流式截断（response.incomplete）带的 usage 是这一轮唯一的用量，漏掉
-			// 就等于计 0（spec gemini-to-resp §6.3）。判定用 responsesFrameInfo
-			// 的两个事实（data.type 或 event 名，**不**吃空行门：截断末帧 token
-			// 照计，见 classifyResponsesFrame）。取值走 responsesCompletedUsage
-			// （无类型门）——sniffResponsesCompletedUsage 的入口有
-			// completedTypeBytes 硬门，incomplete 帧恒返 false（不改
-			// usage_extract.go）。首个命中后跳过（终态事件唯一）。
-			if !usageTaken && (info.Completed || info.Incomplete) {
+			// 就等于计 0（spec gemini-to-resp §6.3 / backlog-behavior-fixes S2）。
+			// 判定用 `info.usageTerminal()`（Completed || Incomplete；data.type 或
+			// event 名，**不**吃空行门：截断末帧 token 照计，见
+			// classifyResponsesFrame）。取值走 responsesCompletedUsage（无类型门）
+			// ——不要换成 responsesTerminalUsage：那会对同一帧再分类一次。
+			// 首个命中后跳过（终态事件唯一）。
+			if !usageTaken && info.usageTerminal() {
 				if hit, ok := responsesCompletedUsage(ev.Data); ok {
 					it, ot, cr, cc = hit.it, hit.ot, hit.cr, hit.cc
 					usageTaken = true

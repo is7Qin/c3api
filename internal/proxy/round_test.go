@@ -37,14 +37,14 @@ func TestRoundRequestIDAndCreatedAt(t *testing.T) {
 }
 
 // TestRoundFSMTransitions §6.1：Open → Completed*（带/不带 usage）；Completed* 是
-// 吸收态（第二次 completed 只进 InvalidDuplicate，不返回「刚完成」）。
+// 吸收态（第二次终态只进 InvalidDuplicate，不返回「刚终结」）。
 func TestRoundFSMTransitions(t *testing.T) {
-	p := &Proxy{} // observeCompleted 只在有 logger 时才打 Warn
+	p := &Proxy{} // observeTerminal 只在有 logger 时才打 Warn
 	sel := &api.Selection{}
 	rd := newRound("req-fsm", time.Now())
 	completed := roundWireCompleted("rsp_1", 3, 4)
 
-	require.True(t, rd.observeCompleted(p, completed, sel), "首次终态帧 ⇒ 刚完成")
+	require.True(t, rd.observeTerminal(p, completed, sel), "首次终态帧 ⇒ 刚完成")
 	require.Equal(t, RoundCompletedWithUsage, rd.state)
 	require.Equal(t, int64(3), rd.usage.it)
 	require.Equal(t, int64(4), rd.usage.ot)
@@ -57,23 +57,23 @@ func TestRoundFSMTransitions(t *testing.T) {
 	// 的 cr+cc 钉住：buildLog 写成 in+out 时这里即红（3+4 ≠ 63）。
 	require.Equal(t, int64(3+4+50+6), p.buildRoundLog(rd, 10, 1, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, usageTuple{it: 3, ot: 4, cr: 50, cc: 6}).TotalTokens, "WS 车道 total 含 cr/cc（gross 输入 + 输出）")
 
-	require.False(t, rd.observeCompleted(p, completed, sel), "同一轮第二次 ⇒ 不结算")
+	require.False(t, rd.observeTerminal(p, completed, sel), "同一轮第二次 ⇒ 不结算")
 	require.Equal(t, RoundInvalidDuplicate, rd.state)
-	require.False(t, rd.observeCompleted(p, completed, sel), "重复之后仍不结算（不再 Warn）")
+	require.False(t, rd.observeTerminal(p, completed, sel), "重复之后仍不结算（不再 Warn）")
 	require.Equal(t, RoundInvalidDuplicate, rd.state)
 
 	rd.roll(time.Now())
-	require.True(t, rd.observeCompleted(p, roundWireCompletedNoUsage("rsp_2"), sel), "新一轮的无 usage 终态帧同样「刚完成」")
+	require.True(t, rd.observeTerminal(p, roundWireCompletedNoUsage("rsp_2"), sel), "新一轮的无 usage 终态帧同样「刚完成」")
 	require.Equal(t, RoundCompletedWithoutUsage, rd.state)
 }
 
-// TestRoundObserveCompletedWithoutUsageIsCompletion G13：completed 无 usage 仍是
-// 完成（tokens=0，不伪造），且返回「刚完成」以触发结算。
-func TestRoundObserveCompletedWithoutUsageIsCompletion(t *testing.T) {
+// TestRoundObserveTerminalWithoutUsageIsCompletion G13：终态无 usage 仍是完成
+// （tokens=0，不伪造），且返回「刚终结」以触发结算。
+func TestRoundObserveTerminalWithoutUsageIsCompletion(t *testing.T) {
 	p := &Proxy{}
 	sel := &api.Selection{}
 	rd := newRound("req-nu", time.Now())
-	require.True(t, rd.observeCompleted(p, roundWireCompletedNoUsage("rsp_1"), sel))
+	require.True(t, rd.observeTerminal(p, roundWireCompletedNoUsage("rsp_1"), sel))
 	require.Equal(t, RoundCompletedWithoutUsage, rd.state)
 	require.True(t, rd.completed())
 	require.Zero(t, rd.usage.it)

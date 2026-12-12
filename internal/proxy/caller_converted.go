@@ -226,8 +226,10 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					counts.onFrame(info.Kind, ev.Data)
 					// 终态两态都取用量：`response.incomplete`（流式截断）带的
 					// usage 是这一轮**唯一**的用量，漏掉就等于计 0（spec
-					// gemini-to-resp §6.3 的既有缺陷修正）。
-					if info.Completed || info.Incomplete {
+					// gemini-to-resp §6.3；判据已归一为 `usageTerminal()`，
+					// spec backlog-behavior-fixes S2：completed|incomplete，
+					// **不含 failed**——失败轮的 usage 不入账）。
+					if info.usageTerminal() {
 						if t, ok := responsesCompletedUsage(ev.Data); ok {
 							it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 						}

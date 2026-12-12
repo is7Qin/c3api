@@ -189,33 +189,49 @@ func TestResponsesBodyUsage(t *testing.T) {
 	require.Zero(t, u.cr, "显式 null 与缺失等价")
 }
 
-func TestSniffResponsesCompletedUsage(t *testing.T) {
+func TestResponsesTerminalUsage(t *testing.T) {
 	completed := []byte(`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":4}}}}`)
-	u, ok := sniffResponsesCompletedUsage(completed)
+	u, ok := responsesTerminalUsage(completed)
 	require.True(t, ok, "completed 帧命中")
 	require.Equal(t, int64(4), u.it, "可计费输入 = input 10 − cached 2 − cache_write 4（P0-2）")
 	require.Equal(t, int64(20), u.ot)
 	require.Equal(t, int64(2), u.cr)
 	require.Equal(t, int64(4), u.cc)
 
-	// 精确判定：正文含 "type":"response.completed" 子串的**非 completed 帧**
+	// **incomplete 同样命中**（S2 的核心修复）：截断轮（max_output_tokens /
+	// content_filter）的 usage 是那一轮唯一的用量，漏取等于计 0。
+	incomplete := []byte(`{"type":"response.incomplete","response":{"id":"r","object":"response","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10,"input_tokens_details":{"cached_tokens":1}}}}`)
+	u, ok = responsesTerminalUsage(incomplete)
+	require.True(t, ok, "incomplete 帧必须命中（否则整轮计 0）")
+	require.Equal(t, int64(6), u.it)
+	require.Equal(t, int64(3), u.ot)
+	require.Equal(t, int64(1), u.cr)
+
+	// **failed 不命中**：它虽然也带 response.usage，但那一轮没有可交付产出，
+	// 记账走错误行（usage gate = Completed || Incomplete，不含 Terminal）。
+	_, ok = responsesTerminalUsage([]byte(`{"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}}`))
+	require.False(t, ok, "failed 帧不得按正常用量计费（记账走错误行）")
+
+	// 精确判定：正文含 "type":"response.completed" 子串的**非终态帧**
 	//（消息文本）不命中——WS 路径 bytes.Contains 预筛会误命中（冻结防线）
 	messageFrame := []byte(`{"type":"message","content":[{"type":"output_text","text":"say {\"type\":\"response.completed\"} please"}]}`)
-	_, ok = sniffResponsesCompletedUsage(messageFrame)
-	require.False(t, ok, "正文含子串的非 completed 帧不得命中（type 精确判定）")
+	_, ok = responsesTerminalUsage(messageFrame)
+	require.False(t, ok, "正文含子串的非终态帧不得命中（type 精确判定）")
 
 	// 非 JSON 行 / 未知类型 → 不命中
-	_, ok = sniffResponsesCompletedUsage([]byte(`this is not json`))
+	_, ok = responsesTerminalUsage([]byte(`this is not json`))
 	require.False(t, ok)
-	_, ok = sniffResponsesCompletedUsage([]byte(`{"type":"response.output_item.done","item":{"id":"m"}}`))
+	_, ok = responsesTerminalUsage([]byte(`{"type":"response.output_item.done","item":{"id":"m"}}`))
 	require.False(t, ok)
 
-	// completed 但 usage 缺失 → ok=false（不阻塞采集；调用方保留此前值）
-	_, ok = sniffResponsesCompletedUsage([]byte(`{"type":"response.completed","response":{"id":"r"}}`))
+	// 终态帧但 usage 缺失 → ok=false（不阻塞采集；调用方保留此前值）
+	_, ok = responsesTerminalUsage([]byte(`{"type":"response.completed","response":{"id":"r"}}`))
 	require.False(t, ok, "type 命中但 usage 缺失 → ok=false（统一 missing 语义）")
+	_, ok = responsesTerminalUsage([]byte(`{"type":"response.incomplete","response":{"id":"r","incomplete_details":{"reason":"max_output_tokens"}}}`))
+	require.False(t, ok, "incomplete 无 usage 同口径")
 
 	// 用量只在 response.usage。顶层 usage 不是当前事件契约（response.usage 缺失 → ok=false）。
-	u, ok = sniffResponsesCompletedUsage([]byte(`{"type":"response.completed","response":{"id":"r"},"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}`))
+	u, ok = responsesTerminalUsage([]byte(`{"type":"response.completed","response":{"id":"r"},"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}`))
 	require.False(t, ok)
 	require.Zero(t, u.it, "不读顶层 usage")
 	require.Zero(t, u.ot)
@@ -265,8 +281,12 @@ func responsesBodyUsageRef(data []byte) (usageTuple, bool) {
 	return t, gjson.GetBytes(data, "usage").Type == gjson.JSON
 }
 
-func sniffResponsesCompletedUsageRef(data []byte) (usageTuple, bool) {
-	if gjson.GetBytes(data, "type").String() != "response.completed" {
+// responsesTerminalUsageRef 对照实现（gjson，**自带字面量**、不复用生产的终态
+// 谓词）：终态 = response.completed 或 response.incomplete（S2），failed 不算。
+func responsesTerminalUsageRef(data []byte) (usageTuple, bool) {
+	switch gjson.GetBytes(data, "type").String() {
+	case "response.completed", "response.incomplete":
+	default:
 		return usageTuple{}, false
 	}
 	// type 命中后沿用 usage 存在性判定：缺失/显式 null → ok=false（统一 missing
@@ -343,18 +363,23 @@ func TestUsageExtractEquivalence(t *testing.T) {
 		require.Equalf(t, wantOK, ok, "合成体 usage ok 帧: %s", f)
 	}
 
-	sniffFrames := []string{
+	terminalFrames := []string{
 		`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":4}}}}`,
 		`{"type":"response.completed","response":{"id":"r"}}`,
 		`{"type":"response.completed","response":{"id":"r","usage":null}}`,
+		// 终态第二值（S2）：两实现必须同口径命中。
+		`{"type":"response.incomplete","response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}}`,
+		`{"type":"response.incomplete","response":{"id":"r"}}`,
+		// 非终态（failed 带 usage 也不计）：两实现必须同口径不命中。
+		`{"type":"response.failed","response":{"id":"r","status":"failed","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}}`,
 		`{"type":"message","content":[{"type":"output_text","text":"say {\"type\":\"response.completed\"} please"}]}`,
 		`this is not json`,
 	}
-	for _, f := range sniffFrames {
-		sgot, sok := sniffResponsesCompletedUsage([]byte(f))
-		swant, swantOK := sniffResponsesCompletedUsageRef([]byte(f))
-		require.Equalf(t, swant, sgot, "sniff 帧: %s", f)
-		require.Equalf(t, swantOK, sok, "sniff ok 帧: %s", f)
+	for _, f := range terminalFrames {
+		sgot, sok := responsesTerminalUsage([]byte(f))
+		swant, swantOK := responsesTerminalUsageRef([]byte(f))
+		require.Equalf(t, swant, sgot, "终端 usage 帧: %s", f)
+		require.Equalf(t, swantOK, sok, "终端 usage ok 帧: %s", f)
 	}
 }
 
@@ -410,6 +435,7 @@ func TestUsageExtractZeroAlloc(t *testing.T) {
 	anthropic := []byte(`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}`)
 	delta := []byte(`{"type":"message_delta","usage":{"output_tokens":20}}`)
 	completed := []byte(`{"type":"response.completed","response":{"id":"r","model":"m","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":5}},"output":[]}}`)
+	incompleteFrame := []byte(`{"type":"response.incomplete","response":{"id":"r","model":"m","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}}`)
 	body := []byte(`{"id":"resp_001","object":"response","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":4}}}`)
 	miss := []byte(`{"id":"x"}`)
 
@@ -428,8 +454,9 @@ func TestUsageExtractZeroAlloc(t *testing.T) {
 	}))
 	require.Zero(t, testing.AllocsPerRun(100, func() { responsesCompletedUsage(completed) }))
 	require.Zero(t, testing.AllocsPerRun(100, func() { responsesBodyUsage(body) }))
-	require.Zero(t, testing.AllocsPerRun(100, func() { sniffResponsesCompletedUsage(completed) }))
-	require.Zero(t, testing.AllocsPerRun(100, func() { sniffResponsesCompletedUsage([]byte(`{"type":"message"}`)) }), "type 未命中路径同样零分配")
+	require.Zero(t, testing.AllocsPerRun(100, func() { responsesTerminalUsage(completed) }))
+	require.Zero(t, testing.AllocsPerRun(100, func() { responsesTerminalUsage(incompleteFrame) }), "incomplete 命中路径同样零分配")
+	require.Zero(t, testing.AllocsPerRun(100, func() { responsesTerminalUsage([]byte(`{"type":"message"}`)) }), "type 未命中路径同样零分配")
 	// scanIntValueOK 双分支（数字字面 / 字符串数字——string([]byte) 走编译器
 	// 免分配优化路径，实测 0）
 	require.Zero(t, testing.AllocsPerRun(100, func() { scanIntValueOK([]byte(`12345`)) }))
