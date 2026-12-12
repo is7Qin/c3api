@@ -543,6 +543,53 @@
   `legacy_helpers_gate_test.go` 的 AST 门钉「每帧恰 1 次扫描 + anthropic 路径 0
   gjson + 9 个多遍 helper 已删」。
 
+## 测试缝与 0b 竞速
+
+**`(*Proxy).streamBudgetCtx` 是流式上游预算 ctx 的唯一构造点**（spec
+`h7-budget-determinism`）。8 个流式出口（`caller_gemini` / `caller_anthropic` /
+`caller_chat` / `caller_responses` / `caller_images` / `caller_images_stream` /
+`caller_converted` / `codex_responses_http`）一律只写
+`ctx, cancel := p.streamBudgetCtx(ctx)`；默认实现与原先逐字重复在 8 处的
+`context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)`
+逐字等价。`p.streamBudget`（包内字段，nil = 生产默认）是**测试缝**（与
+`p.pipelineFlowAppend` 同款）：测试可整体替换预算来源，把「到期」从墙钟改成事件触发。
+
+- **注入点必须在出口自己持有的那层 ctx。** 出口把这个 ctx 同时交给
+  `sserelay.NewOutput(OutputOptions{Ctx, Cancel})`，而写失败恢复路径
+  （`pkg/sserelay/output.go` 的 `failLocked`）会调 `o.cancel()`。缝与出口同层时，
+  这个 cancel 只能再次触发**同一次**到期（幂等 no-op），不存在「写失败的 cancel 与
+  预算到期抢同一个 cause」的空间。反例（**实验壳 artifact，不是生产真因**）：把预算
+  注入在比出口**高一层**（请求 ctx 层、出口再派生一层子 ctx）时，
+  `context.propagateCancel` 的 goroutine 传播会让 `o.cancel()` 的纯 `CancelFunc`
+  把子 ctx 的 cause 改写成 `context.Canceled` ⇒ `streamFailureOf` 读到非哨兵 ⇒
+  归因 abort（序 0c `ErrAbort`）⇒ 零 outcome。**别把这条写成生产缺陷**：生产形态
+  （真 timer 父 → `WithTimeoutCause` 子）父到期时子 ctx 同步取消，那条腿跑不到。
+- **失败面是「墙钟与上游首帧竞速」（生产形态的唯一失败面）。** 两条 H7 codex 零帧
+  用例过去用「请求 ctx = 80ms `WithTimeoutCause`」把预算建在**墙钟**上：上游首帧晚于
+  预算时预算先到期、代码**从未尝试写首帧** ⇒ 不进已提交失败出口 ⇒ flow 捕获为空
+  （CI 上的 `Should NOT be empty, but was []`）。现在到期由 `h7DeadlineWriter` 的
+  **首帧 `Write`** 事件触发（`stream_failure_commit_state_gate_test.go` 的
+  `h7BudgetCtx`：内层 `WithCancelCause(parent)` 是硬前提——否则 `dispatchFromContext`
+  取不到、`context.Cause` 也读不回网关哨兵；`Done()` 走独立 channel；`trigger()`
+  幂等），因此**上游首帧延迟 0 / 20ms / 150ms 三档都必须 PASS**——「与墙钟无关」是
+  可执行验收（`h7UpstreamDelays` 表驱动子用例），不是口号。
+- **唯一实现是门禁，不是口头约定。** `stream_budget_call_sites_gate_test.go`（`go/parser`）
+  钉住两条：① 裸 `context.WithTimeoutCause(_, p.cfg.UpstreamStreamTimeout, _)` 只允许
+  1 处且在 `forward.go` 的 `streamBudgetCtx` 方法体内（测试文件可合法自建预算 ctx，
+  不扫描）；② `p.streamBudgetCtx(` 调用点恰好 8 处、文件级 golden 一文件一处。裸写回
+  一处就是「缝静默失效」——编译过、默认行为看起来一模一样，只有测试注入不进去，
+  没有任何行为用例会红。已知盲点（与既有 AST 门同类）：`d := p.cfg.UpstreamStreamTimeout;
+  context.WithTimeoutCause(ctx, d, …)` 可绕过。
+- **残余缺口（别读成已覆盖）。** 仓内仍**没有**「生产预算到期（真 timer）+ 已提交写
+  失败 ⇒ 0b 出口」的确定性用例；本次只覆盖 seam 默认分支的 ctx 语义
+  （`TestStreamBudgetCtxDefaultBranch`：`Err()==DeadlineExceeded` +
+  `Cause()==errGatewayUpstreamTimeout`）、未提交面
+  （`TestTimeoutHealthSSEZeroFrameKeepsKind`）与 0c 面（`billing_test.go`）。
+- **用例红时先读诊断**：`requireH7ZeroFrameOutcome` 的失败信息带
+  `outcomes=N observationRejected=N 落库行{error_type, commit_state}`（无行标
+  `no-row`），「走了 0a / 0c / 未提交 / `emitCodexOutcome` 的 Validate 早退」四种可能
+  一眼可辨——不必再靠 overlay 反推出口。
+
 ## 边界
 
 - 选号、槽位身份、`Selection` 字段在 `internal/scheduler`；本包只读 `Selection`
@@ -585,6 +632,9 @@ go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedCon
 go test ./internal/proxy/ -run 'TestCodexInvalidBodyIsClientError|TestConversationWorker|TestCodexConversation|TestCodexClientIdentityNeverEgress|TestConversationIdentifierPrecedence|TestAffinityPrefersSessionHeaders|TestFormatEntryConversationNoNewAllocs|TestCodexWSPrewarmFailureIsPreCommit' -count=1
 # 热路径 debug 守卫（F2）：AST 门——每个 `p.log.Debug` 必须落在 `if … DebugEnabled()` 体内
 go test ./internal/proxy/ -run 'TestHotPathDebugLogsAreGuarded' -count=1
+# 流预算 ctx 测试缝（spec h7-budget-determinism）：8 调用点 AST 门 + 事件触发的 0b 出口
+go test ./internal/proxy/ -run 'TestStreamFailureH7|TestStreamBudget|TestTimeoutHealth|TestCommitStateForTruthTable' -count=1
+go test ./internal/proxy/ -run 'TestStreamFailureH7' -count=100
 # 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）
 go test ./internal/proxy/ -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' -count=1 -v
 ```

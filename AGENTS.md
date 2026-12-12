@@ -158,6 +158,7 @@ docker run --rm --entrypoint sh -v "${PWD}:/repo:ro" -w /repo alpine/helm:3.16.3
 - CI 无 `-race`、无 GOMAXPROCS——这两条是已知取舍不是遗漏；e2e 已进独立 `e2e` CI job（docker compose 前置，dependabot 由 dependabot-ci.yml 接手）
 - **`internal/proxy` 已知 flaky（2026-11-16 实测；均非某次改动引入，别为单次红灯改断言）**：
   - `TestRoundG16bNoSecondRowPerRound/unbillable_abort_is_err_only_once`——**已确定性化**（`round-billing-abort-determinism`）：测试改为先读 relay 的关闭帧（1011）再 `<-env.out`，不再用 `CloseNow` 抢先制造 clientErr/upErr 竞态。生产侧的首因竞态（`setErr` 首写生效、分类优先 clientErr）仍在，别在别处再制造同一竞态。
+  - `TestStreamFailureH7DispatchedFailureOutcomesValidate/codex_HTTP_零帧写失败（网关超时）` 与 `TestStreamFailureH7ReverseCodexZeroFrameFailureOutcomeValidates`——**已确定性化**（`h7-budget-determinism`）：原失败面是「墙钟与上游首帧竞速」（预算建在请求 ctx 的 80ms `WithTimeoutCause` 上，预算先到期 ⇒ 代码从未尝试写首帧 ⇒ flow 捕获为空，红在 `Should NOT be empty, but was []`），现改为**首帧写事件触发**、注入点下沉到生产缝 `(*Proxy).streamBudgetCtx`（出口自己持有的那层 ctx，`p.streamBudget` 包内替换），上游首帧延迟 **0/20ms/150ms 三档都必须 PASS**；缝的唯一性由 `stream_budget_call_sites_gate_test.go` 的 AST 门钉住（裸写回 `WithTimeoutCause(…, UpstreamStreamTimeout, …)` 即红）。生产行为未变（默认分支逐字等价），**别在别处再按墙钟给流预算**，也别把「goroutine 传播」当生产真因（那是实验壳 artifact）。
   - `TestFoldProducer_concurrentRequestsConserveSameMinute`——守恒 8→6/7：只在 `-race` 全量下见过（分支 2/26，main 0/32，Fisher p≈0.2 无差异证据）。`-run` 单跑 60 次不复现，吃的是包级负载。
   - `TestCodexSlotPathStillWorks`——第三个请求偶发非 200（1 次，未捕获 body）。在 `HandleResponsesWS` 收尾插 50ms 探针后第三个请求照旧 200 ⇒ **「抢账号并发槽」假设不成立**，成因仍未定。
   - `TestAnthropicErrorFrameConsumedBySDK`、`TestSessionG6LeaseExclusiveAndCancelDoesNotAdvance`、SDK 的 3 个 shape/instructions-id 用例——历史观察，本次未复测。
