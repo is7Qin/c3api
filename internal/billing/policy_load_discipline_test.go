@@ -95,6 +95,15 @@ func (l *policyRaceLoader) LoadOrgGroupMultipliers(context.Context) ([]domain.Or
 	return []domain.OrgGroupGrant{{OrgID: 7, GroupID: 1, Mult: int(l.policy.Load())}}, nil
 }
 
+// 资金域（P3）：本门禁只关心政策域装载纪律，资金域恒空（不参与计数断言）。
+func (l *policyRaceLoader) LoadOrgFunds(context.Context) ([]domain.OrgFundMember, error) {
+	return nil, nil
+}
+
+func (l *policyRaceLoader) LoadOrgWallets(context.Context) (map[int64]int64, error) {
+	return nil, nil
+}
+
 // TestConcurrentReloadAndReloadMultipliersKeepPolicy 并发写者不丢更新：每轮先
 // 把政策推进到新值，再并发跑 Reload 与 ReloadMultipliers；两者都返回后政策必须
 // 已是本轮新值。余额表刻意做大以拉宽 Reload 的临界区（写侧无锁时极易复现丢更新）。

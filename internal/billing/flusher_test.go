@@ -65,6 +65,8 @@ type fakeLedgerStore struct {
 	lockHeld  bool // 已持有 → ok=false（互斥面）
 	fetches   int
 	lagProbes int
+	// orgCalls org 车道被调用的次数（P3：hasOrgs=false 的 phase 门控断言用）。
+	orgCalls  int
 	laneCalls []laneCall
 	markCalls [][]int64
 }
@@ -166,6 +168,17 @@ func (s *fakeLedgerStore) SettleFefoBatch(ctx context.Context, limit, k, bucket 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.settleLocked(limit, k, bucket, true)
+}
+
+// SettleOrgBatch org 车道模拟：本 fake 的行模型没有 payer 字段（只服务用户两车道
+// 的单元语义），org 车道被调用时只计数 + 返回零 summary——它的用途是让
+// `TestSettleOrgPhaseGated` 断言 `hasOrgs=false ⇒ 零调用`（真正的 org 结算
+// 语义归 repository 的 PG 测试族）。
+func (s *fakeLedgerStore) SettleOrgBatch(ctx context.Context, limit, k, bucket int) (domain.OrgSettlementSummary, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.orgCalls++
+	return domain.OrgSettlementSummary{}, nil
 }
 
 func (s *fakeLedgerStore) settleLocked(limit, k, bucket int, fefo bool) (domain.SettlementSummary, error) {

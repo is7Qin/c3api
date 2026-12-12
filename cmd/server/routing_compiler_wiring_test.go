@@ -175,7 +175,7 @@ func TestRoutingCompilerWiring(t *testing.T) {
 	require.True(t, qualityArgOK, "quality source must be NewWindowedQualityProvider(qualityRecorder, ...)")
 	require.True(t, pricesArgOK, "prices source must call svc.ResolvedPricesByModel")
 	require.True(t, schedWPos.IsValid(), "schedW := schedWorker{...} not found in buildRuntime — sources hand off at Start, never via setters")
-	require.Equal(t, 4, workerSlotIndex("schedW"), "schedW must hold sched's exact position in workerOrder (index 4)")
+	require.Equal(t, 5, workerSlotIndex("schedW"), "schedW must hold sched's exact position in workerOrder (index 5; P3 在 billingWorker 后新增 orgFundLoader)")
 	require.Equal(t, "inv", workerOrder[workerSlotIndex("schedW")-1].name, "schedW predecessor must stay inv")
 	require.Equal(t, "ruleEngine", workerOrder[workerSlotIndex("schedW")+1].name, "schedW successor must stay ruleEngine")
 	require.True(t, reloadAllPos.IsValid(), "snapReg.ReloadAll not found in (*appRuntime).start")

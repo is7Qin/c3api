@@ -55,6 +55,24 @@
 标记**同事务原子**（每窗口一次往返）。`runSettleStmt` 的 `marked == batch` 比对守卫 →
 `errConcurrentMark`，堵"锁丢失导致双扣"。计数不齐 ⇒ 整事务回滚重放。
 
+## 付款主体决议与第四车道（P3，spec 2026-12-12-org-shared-balance）
+
+- **`ResolvePayer` 是全仓唯一实现**（`payer.go`）：policy 域 `hasOrgs` 闸门（一次
+  atomic load）→ 慢体 3 次 map 读（政策域成员 + 资金域成员 + 钱包）。真值表顺序
+  不可交换：无组织/非成员/不用组织余额 ⇒ 个人；`orgActive==false`（kill switch，
+  **政策域单一产出方**）/无钱包/`balance<=0`/`!BudgetGate` ⇒ `(0,fallback_personal)`；
+  其余 ⇒ `(orgID,true)`。**资金视图 nil + 成员 ⇒ fail-closed `(0,false)`**（402）：
+  fail-open 会静默扣成员个人余额。`BudgetGate(limit,used)`=「0 不限 / used<limit」。
+- **两域两个指针**：政策域在既有 `multipliers` 快照里（唯一写者 = `ReloadMultipliers`），
+  资金域是独立 `atomic.Pointer[orgFundView]`，唯一写者 = `OrgFundLoader` worker
+  （`org_fund_loader.go`，10s + `ReloadMultipliers` 末尾 kick 的单槽非阻塞触发）。
+  `Reload`（10s 余额刷新）**不查 org SQL**（spec §10）。`SetOrg` 只原地刷新钱包余额
+  条目——**绝不**改 `Balances.Set`（org id 与 user id 是两个命名空间）。
+- **第 4 车道是 `consumeBatchFiltered` 的第三个 phase**：`f.bal.HasOrgs()`（存在**任何**
+  组织记录，不得收窄成 active 组织）门控；`settleOrgLaneParallel` 用独立
+  `OrgSettlementSummary` + `SetOrg`；批控制器 `orgCtl` 封顶 `orgMaxBatchLimit=8000`
+  （64000 行 org 批 = 10–21s 持锁 > lock_timeout=5s）。**禁止起第二个 drain 循环**。
+
 ## 验证
 
 ```bash

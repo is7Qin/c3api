@@ -61,6 +61,12 @@ func (s *failingBucketStore) SettleFefoBatch(ctx context.Context, limit, k, buck
 	return s.fakeLedgerStore.SettleFefoBatch(ctx, limit, k, bucket)
 }
 
+// SettleOrgBatch 透传基座（失败闭合单测不涉及 org 车道；hasOrgs=false 时该 phase
+// 根本不会被调用）。
+func (s *failingBucketStore) SettleOrgBatch(ctx context.Context, limit, k, bucket int) (domain.OrgSettlementSummary, error) {
+	return s.fakeLedgerStore.SettleOrgBatch(ctx, limit, k, bucket)
+}
+
 func (s *failingBucketStore) callCount(bucket int) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

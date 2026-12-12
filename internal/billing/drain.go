@@ -4,13 +4,19 @@
 
 package billing
 
-// drain.go 排空消费机制面（v2 三车道拓扑，spec-f2opt-settlement §〇-b；
-// 桶级并行）：每轮顺序执行 Balance 结算 → Temp FEFO 结算 → 零价批纯
-// 标记。三车道 batch 谓词互斥（NOT-IN / IN temp-active）→ 同用户同周期不跨车道
-// （跨道并行即成环）；车道内 K 桶并行（settleLaneParallel——桶谓词
-// COALESCE(user_id,0)%K=i，桶间 uid 集合不相交 → 行锁集不相交，无死锁构造性
-// 保证）。周期编排（锁/节流/Close 协议）见 flusher.go；结算语句本体见
-// repository.BillingRepo.SettleBalanceBatch/SettleFefoBatch。
+// drain.go 排空消费机制面（v2 三车道拓扑 + P3 的 org 第四 phase，
+// spec-f2opt-settlement §〇-b；spec 2026-12-12-org-shared-balance §7 K7；桶级并行）：
+// 每轮顺序执行 Balance 结算 → Temp FEFO 结算 → **org 结算（hasOrgs 门控）** →
+// 零价批纯标记。车道 batch 谓词互斥（NOT-IN / IN temp-active / payer_kind='org'）
+// → 同用户同周期不跨车道（跨道并行即成环）；车道内 K 桶并行
+// （settleLaneParallel——用户两车道桶谓词 COALESCE(user_id,0)%K=i，org 车道
+// payer_id%K=i；桶间 uid/oid 集合不相交 → 行锁集不相交，无死锁构造性保证）。
+// 周期编排（锁/节流/Close 协议）见 flusher.go；结算语句本体见
+// repository.BillingRepo.SettleBalanceBatch/SettleFefoBatch/SettleOrgBatch。
+//
+// **org 是既有 drain 循环里的第三个 phase，不是第二个循环**（K7 冻结）：共用
+// 在途屏障/失败抑制/批控制器族/lag 观测，`hasOrgs==false` 时整段跳过（一次 atomic
+// load）⇒ 未启用组织零成本；禁止新起任何 drain 循环。
 
 import (
 	"context"
@@ -39,9 +45,10 @@ func (f *Flusher) drainLoop(ctx context.Context) int64 {
 		drained       int64
 		failedBalance [settleParallelism]bool
 		failedFefo    [settleParallelism]bool
+		failedOrg     [settleParallelism]bool
 	)
 	for ctx.Err() == nil {
-		n := f.consumeBatchFiltered(ctx, &failedBalance, &failedFefo)
+		n := f.consumeBatchFiltered(ctx, &failedBalance, &failedFefo, &failedOrg)
 		if n == 0 {
 			return drained // 三车道全零进展：本周期收尾（不空转）
 		}
@@ -65,10 +72,18 @@ type settleFn func(context.Context, int, int, int) (domain.SettlementSummary, er
 
 // consumeBatchFiltered 失败闭合：同 consumeBatch 但传入周期内已失败桶集合——
 // 失败桶在本周期内不再重试（下周期重试），健康桶继续。
-func (f *Flusher) consumeBatchFiltered(ctx context.Context, failedBalance, failedFefo *[settleParallelism]bool) int64 {
+//
+// org 车道是**第三个 phase**（K7）：`hasOrgs` 一次 atomic load 门控——没有组织记录
+// 时整段跳过（未启用 = 零 SQL、零 goroutine）。**不得**收窄成「存在 active 组织」：
+// 组织全部 disabled 时，禁用前产生的未结算 org 行仍必须被消费，否则它们既不在
+// 用户两车道（`payer_kind IS NULL` 正面白名单）也无车道可走 ⇒ 永久滞留顶住游标。
+func (f *Flusher) consumeBatchFiltered(ctx context.Context, failedBalance, failedFefo, failedOrg *[settleParallelism]bool) int64 {
 	var drained int64
 	drained += f.settleLaneParallel(ctx, "balance", f.store.SettleBalanceBatch, f.balanceCtl, failedBalance)
 	drained += f.settleLaneParallel(ctx, "fefo", f.store.SettleFefoBatch, f.fefoCtl, failedFefo)
+	if f.bal != nil && f.bal.HasOrgs() {
+		drained += f.settleOrgLaneParallel(ctx, failedOrg)
+	}
 	drained += f.sweepZeroCost(ctx)
 	return drained
 }
@@ -124,6 +139,74 @@ func (f *Flusher) settleLaneParallel(ctx context.Context, lane string, settle se
 	wg.Wait()
 	f.applySettlement(total)
 	return total.Marked
+}
+
+// settleOrgLaneParallel org 车道 K 桶并行结算（失败闭合；与 settleLaneParallel
+// 同构，唯一差异是**独立 summary 类型 + SetOrg**——K7 冻结：org id 绝不进
+// Balances.Set，否则同号 user 的个人余额快照被污染）。
+func (f *Flusher) settleOrgLaneParallel(ctx context.Context, failed *[settleParallelism]bool) int64 {
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		total domain.OrgSettlementSummary
+	)
+	for bucket := range settleParallelism {
+		if failed != nil && (*failed)[bucket] {
+			continue
+		}
+		wg.Add(1)
+		go func(bucket int) {
+			defer wg.Done()
+			defer worker.CatchPanic("billing-bucket", f.log)
+			lim := f.orgCtl.limit()
+			t0 := time.Now()
+			s, err := f.store.SettleOrgBatch(ctx, lim, settleParallelism, bucket)
+			f.orgCtl.observe(time.Since(t0), err, s.BatchRows >= int64(lim))
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if failed != nil {
+					failed[bucket] = true
+				}
+				if ctx.Err() == nil {
+					f.log.Warn("billing settle lane failed",
+						logx.String("lane", "org"),
+						logx.Int("bucket", bucket),
+						logx.String("retry_scope", "next_cycle"),
+						logx.Error(err))
+				}
+				return
+			}
+			total.Marked += s.Marked
+			total.BatchRows += s.BatchRows
+			total.Quarantined += s.Quarantined
+			total.BudgetedMembers += s.BudgetedMembers
+			total.ArrearsLogged += s.ArrearsLogged
+			total.Wallets = append(total.Wallets, s.Wallets...)
+		}(bucket)
+	}
+	wg.Wait()
+	f.applyOrgSettlement(total)
+	return total.Marked
+}
+
+// applyOrgSettlement org 车道成功收尾：(orgID,balance_after) 对 SetOrg 定向刷新
+// 钱包快照（O(1) 原地 Store——10s 装载间隙的预检新鲜度）；幽灵行（钱包行缺失 =
+// 数据损坏）计数 + WARN，**绝不**回落成员个人余额（标记行已 billed，欠款记在
+// receivables 的差额上——但钱包行不存在时连应收都无处记，所以只可能是损坏）。
+func (f *Flusher) applyOrgSettlement(s domain.OrgSettlementSummary) {
+	for _, w := range s.Wallets {
+		f.bal.SetOrg(w.OrgID, w.Balance)
+	}
+	if s.Quarantined > 0 {
+		f.quarantined.Add(s.Quarantined)
+		f.log.Warn("billing settle: org wallet rows missing, rows marked without deduction (data damage)",
+			logx.Int64("rows", s.Quarantined))
+	}
+	if s.ArrearsLogged > 0 {
+		f.log.Debug("billing settle: org arrears logged",
+			logx.Int64("rows", s.ArrearsLogged))
+	}
 }
 
 // applySettlement 结算成功收尾：(uid,balance_after) 对定向刷新余额快照（O(1)

@@ -64,6 +64,10 @@ type billingFace struct {
 	billBalances *billing.Balances
 	billFlusher  *billing.Flusher
 	billHooks    *proxy.BillingHooks
+	// orgFundLoader 组织资金域装载 worker（spec 2026-12-12-org-shared-balance §10
+	// K6）：独立 goroutine + 独立 atomic.Pointer，10s 周期 + KindMultipliers kick。
+	// billing 关闭时为 nil（资金域不存在）。
+	orgFundLoader *billing.OrgFundLoader
 	// invBalances 接口声明而非具体类型：billing 关闭时保持 nil 接口（非 typed
 	// nil）。若用 *billing.Balances 声明，关闭时接口 = (*Balances)(nil)，类型部分
 	// 非 nil → invalidate.reloadAll 的 `!= nil` 检查判 TRUE → Reload 调用 nil
@@ -188,6 +192,16 @@ func newBillingFace(d billingDeps) *billingFace {
 			log.Warn("org policy initial load failed; empty policy until next multipliers reload",
 				logx.Error(err))
 		}
+		// 资金域首载（P3）：**启动装配期同步一次**，保证首个请求前 ResolvePayer 的
+		// 资金视图非 nil（视图 nil + 成员 ⇒ fail-closed 402，见 billing/payer.go）。
+		// 失败 fail-safe：资金域为空 ⇒ 组织成员请求 402（宁拒不误扣个人），10s
+		// 装载循环兜底收敛；绝不 fatal（不能拿新特性砸既有启动路径）。
+		if err := billBalances.ReloadOrgFunds(initCtx); err != nil {
+			log.Warn("org fund initial load failed; org payers fail closed until next load",
+				logx.Error(err))
+		}
+		// 资金域装载 worker：周期 = 余额刷新周期（10s），独立 goroutine、唯一写者。
+		f.orgFundLoader = billing.NewOrgFundLoader(billBalances, cfg.Billing.BalanceRefreshInterval, log)
 		initCancel()
 	}
 	inv := invalidate.New(invalidate.Config{

@@ -21,8 +21,13 @@ type fakeBalLoader struct {
 	gm  map[int64]int                    // 组倍率
 	om  map[int64][]domain.OrgMembership // 政策域成员身份（user_id → 成员切片，V1 长度 ≤1）
 	oam []domain.OrgGroupGrant           // 组织级分组授予行（仅已设置倍率；按 org,group 升序）
+	// ofm 资金域成员事实（P3：user_id → 资金事实切片）
+	ofm []domain.OrgFundMember
+	// ow 资金域钱包余额（org_id → 毫分）
+	ow map[int64]int64
 	// failAt 注入失败点：1 = LoadBalances；2 = LoadGroupMultipliers；
-	// 3 = LoadAssignmentMultipliers；4 = LoadOrgPolicy；5 = LoadOrgGroupMultipliers。
+	// 3 = LoadAssignmentMultipliers；4 = LoadOrgPolicy；5 = LoadOrgGroupMultipliers；
+	// 6 = LoadOrgFunds；7 = LoadOrgWallets。
 	failAt int
 }
 
@@ -59,6 +64,20 @@ func (f fakeBalLoader) LoadOrgGroupMultipliers(ctx context.Context) ([]domain.Or
 		return nil, errors.New("db down")
 	}
 	return f.oam, nil
+}
+
+func (f fakeBalLoader) LoadOrgFunds(ctx context.Context) ([]domain.OrgFundMember, error) {
+	if f.failAt == 6 {
+		return nil, errors.New("db down")
+	}
+	return f.ofm, nil
+}
+
+func (f fakeBalLoader) LoadOrgWallets(ctx context.Context) (map[int64]int64, error) {
+	if f.failAt == 7 {
+		return nil, errors.New("db down")
+	}
+	return f.ow, nil
 }
 
 // TestBalancesReloadFailSafe Reload 失败 fail-safe：Warn（log 注入）+ 保留旧

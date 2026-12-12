@@ -32,6 +32,10 @@ const (
 	settleTimeBudget = 8 * time.Second
 	// maxBatchLimit 倍增封顶（8000 种子的 8 倍上限——防病态快路径无界膨胀）。
 	maxBatchLimit = 64000
+	// orgMaxBatchLimit org 车道**独立批上限**（spec §7：64000 行批在 org 车道 =
+	// 10–21s 持锁 > lock_timeout=5s ⇒ 热 org 转账确定性失败）。控制器仍在
+	// [500,8000] 内自适应，只是封顶比用户车道低一个数量级。
+	orgMaxBatchLimit = 8000
 	// minBatchLimit 减半托底（保底吞吐下限——防反复减半归零饿死游标）。
 	minBatchLimit = 500
 )
@@ -41,12 +45,22 @@ const (
 type batchController struct {
 	mu  sync.Mutex
 	cur int
+	// max 本车道的倍增/衰减封顶（用户两车道 = maxBatchLimit；org 车道 =
+	// orgMaxBatchLimit）。下限恒 minBatchLimit。
+	max int
 }
 
-// newBatchController 构造：种子取 settleBatchLimit（实测安全值）。
+// newBatchController 构造用户车道控制器（种子 settleBatchLimit，封顶 maxBatchLimit）。
 // 指针返回——内含互斥量不可拷贝。
 func newBatchController() *batchController {
-	return &batchController{cur: settleBatchLimit}
+	return &batchController{cur: settleBatchLimit, max: maxBatchLimit}
+}
+
+// newOrgBatchController 构造 org 车道控制器（同种子 8000，封顶 orgMaxBatchLimit
+// = 8000 ⇒ observe 的倍增路径对 org 车道实际是 no-op，只有减半生效——这是刻意的：
+// org SQL 每行成本（钱包行锁 + 成员额度空探针）比用户车道高）。
+func newOrgBatchController() *batchController {
+	return &batchController{cur: settleBatchLimit, max: orgMaxBatchLimit}
 }
 
 // limit 当前批规模。
@@ -75,7 +89,7 @@ func (c *batchController) observe(d time.Duration, err error, subscribed bool) {
 	// default：他错保持；慢成功保持（v2.1）；或快但未满批 = 需求不足伪健康 → 保持
 	if c.cur < minBatchLimit {
 		c.cur = minBatchLimit
-	} else if c.cur > maxBatchLimit {
-		c.cur = maxBatchLimit
+	} else if c.cur > c.max {
+		c.cur = c.max
 	}
 }

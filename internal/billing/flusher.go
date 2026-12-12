@@ -38,6 +38,10 @@ type LedgerStore interface {
 	// SettleFefoBatch Temp 车道结算一个窗口（temp-active 用户；集合化 FEFO +
 	// 差额透支补刀 + 标记一体；桶谓词同上）。事务失败保持 unbilled。
 	SettleFefoBatch(ctx context.Context, limit, k, bucket int) (domain.SettlementSummary, error)
+	// SettleOrgBatch org 车道结算一个窗口（payer_kind='org' 组织付款行；A′ 部分
+	// 覆盖 + 应收 + settled_cost_total 累加 + 成员额度累加 + 标记一体；桶谓词
+	// payer_id%k=bucket）。独立 summary 类型（K7），失败保持 unbilled。
+	SettleOrgBatch(ctx context.Context, limit, k, bucket int) (domain.OrgSettlementSummary, error)
 	// MarkBilledBulk 幂等纯标记（仅零价行快速路径）。
 	MarkBilledBulk(ctx context.Context, ids []int64) error
 	// UnbilledLag 游标积压度量（签名收缩：队头两步法取最老可结算行
@@ -124,6 +128,9 @@ type Flusher struct {
 	// 内含互斥量）。
 	balanceCtl *batchController
 	fefoCtl    *batchController
+	// orgCtl org 车道批控制器（K7：**独立**封顶 orgMaxBatchLimit=8000——64000 行
+	// org 批 = 10–21s 持锁 > lock_timeout=5s，热 org 转账确定性失败）。
+	orgCtl *batchController
 	// flushMu 单消费周期入口串行：ticker/Close 两处触发互斥；在途周期即其
 	// 持有者（Close 排空惯用法，与 usage 包各自声明——有意重复）。
 	flushMu    sync.Mutex
@@ -156,6 +163,7 @@ func NewFlusher(cfg FlushConfig, store LedgerStore, bal *Balances, log *logx.Log
 		cfg: cfg, store: store, bal: bal, log: log, warningSink: sink,
 		balanceCtl: newBatchController(),
 		fefoCtl:    newBatchController(),
+		orgCtl:     newOrgBatchController(),
 		loopDone:   make(chan struct{}),
 	}
 	f.baseCtx, f.baseCancel = context.WithCancel(context.Background())

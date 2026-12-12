@@ -62,6 +62,9 @@ var workerOrder = []workerSlot{
 	{name: "mailW"},
 	{name: "warningWorker", skipWhen: func(c *config.Config) bool { return !c.Billing.Enabled }},
 	{name: "billingWorker", skipWhen: func(c *config.Config) bool { return !c.Billing.Enabled }},
+	// orgFundLoader 组织资金域装载（P3，spec K6）：紧跟 billingWorker 登记 ⇒ 停机时
+	// 先于结算 flusher 停（只读装载器，先停无害）；billing 关闭时合法缺席。
+	{name: "orgFundLoader", skipWhen: func(c *config.Config) bool { return !c.Billing.Enabled }},
 	{name: "inv"},
 	{name: "schedW"},
 	{name: "ruleEngine"},
@@ -301,6 +304,10 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	if bl.billFlusher != nil {
 		billingWorker = bl.billFlusher
 	}
+	var orgFundLoaderWorker worker.Worker
+	if bl.orgFundLoader != nil {
+		orgFundLoaderWorker = bl.orgFundLoader
+	}
 	// health 启动适配：真 probe 在 Start 期一次性交接（位置与 Name 不变——
 	// 注册序=反序排空语义与 worker_order_test 的 ident 断言依赖）。
 	healthW := healthWorker{h: runtimeHealth, probe: probe}
@@ -378,6 +385,9 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	}
 	if billingWorker != nil {
 		byName["billingWorker"] = billingWorker
+	}
+	if orgFundLoaderWorker != nil {
+		byName["orgFundLoader"] = orgFundLoaderWorker
 	}
 	if supplierViewLoader != nil {
 		byName["supplierViewLoader"] = supplierViewLoader

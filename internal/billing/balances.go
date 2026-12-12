@@ -39,6 +39,14 @@ type BalanceLoader interface {
 	// org_group_assignments.price_multiplier 非 NULL 行；按 org_id, group_id 升序
 	// ——装载顺序是确定性的来源，见 repository.OrgRepo.LoadOrgGroupMultipliers）。
 	LoadOrgGroupMultipliers(ctx context.Context) ([]domain.OrgGroupGrant, error)
+	// LoadOrgFunds 资金域成员事实（org_members LEFT JOIN org_wallets，spec §10
+	// 冻结形状：**必须 LEFT JOIN + COALESCE**——内连接会把 disabled/无钱包成员
+	// 整行滤掉 ⇒ 组织拒付静默变成扣个人钱，review-funds S-N2）。装载失败不阻断
+	// 用户余额快照发布。
+	LoadOrgFunds(ctx context.Context) ([]domain.OrgFundMember, error)
+	// LoadOrgWallets 全量组织钱包余额（org_wallets 全表；钱包行恒存在 ⇒ 空表
+	// 等价于「没有任何组织记录」，即 org 车道门控的判据来源）。
+	LoadOrgWallets(ctx context.Context) (map[int64]int64, error)
 }
 
 // multipliers 倍率快照（价格倍率，万分数；并行快照与余额分离——Set 定向
@@ -70,6 +78,13 @@ type Balances struct {
 	log    *logx.Logger
 	snap   atomic.Pointer[map[int64]*atomic.Int64]
 	mult   atomic.Pointer[multipliers]
+	// fund 资金域快照（K6 的**第三** atomic.Pointer：钱包/开关/额度，独立装载与
+	// 独立发布）。唯一写者 = OrgFundLoader goroutine（10s + KindMultipliers 触发
+	// 的 kick）与启动装配期的一次同步首载；**policy 域不从这条路径发布**。
+	fund atomic.Pointer[orgFundView]
+	// fundKick 资金域重载触发（缓冲 1 = 单槽合并；非阻塞 send——失效路径绝不
+	// 因装载忙而阻塞）。
+	fundKick chan struct{}
 	// writeMu 保护 multipliers 的「读当前视图 → 改自己那部分 → Store」三步。
 	// 写这个指针的 goroutine 有两个：flusher 的周期 Reload（余额刷新）与
 	// invalidate 去抖后的 ReloadMultipliers（倍率/政策变更）。没有这把锁，
@@ -82,7 +97,7 @@ type Balances struct {
 // NewBalances 构造余额快照（初始空表——未 Reload 前预检全部 402 拒绝，安全侧；
 // 倍率空表 → EffectiveMultiplier 默认 10000 ×1）。
 func NewBalances(loader BalanceLoader, log *logx.Logger) *Balances {
-	b := &Balances{loader: loader, log: log}
+	b := &Balances{loader: loader, log: log, fundKick: make(chan struct{}, 1)}
 	m := make(map[int64]*atomic.Int64)
 	b.snap.Store(&m)
 	return b
@@ -141,6 +156,10 @@ func (b *Balances) ReloadMultipliers(ctx context.Context) error {
 		return err
 	}
 	b.mult.Store(view)
+	// 政策写（KindMultipliers ≤200ms）同时是成员开关/额度变更的失效通路：
+	// 触发一次资金域异步重载（非阻塞单槽合并；真正的写者是 OrgFundLoader
+	// goroutine——资金域仍只有一个写者，见 K6）。
+	b.orgFundKick()
 	return nil
 }
 

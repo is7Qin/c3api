@@ -56,7 +56,7 @@ func TestWorkerOrderSingleOwner(t *testing.T) {
 // `qualitySync` 之后、`supplierViewLoader` 之前——与其它"周期扫表"类 worker 同段，
 // 且晚于各业务 worker 注册 ⇒ 停机时先于它们停（巡检不是终态写者，先停无害）。
 var frozenWorkerOrder = []string{
-	"mailW", "warningWorker", "billingWorker", "inv", "schedW", "ruleEngine",
+	"mailW", "warningWorker", "billingWorker", "orgFundLoader", "inv", "schedW", "ruleEngine",
 	"retryWorker", "healthW", "supplierWorkers", "rec", "errlogW", "attemptlogW",
 	"contBindW", "convW", "quotaW", "pricingSync", "retention", "statsAgg",
 	"qualityFlowOwner", "qualitySync", "probeRules", "supplierViewLoader", "concSync",
@@ -79,7 +79,7 @@ func TestWorkerOrderTable(t *testing.T) {
 		}
 	}
 	require.Equal(t, frozenWorkerOrder, got, "注册序与冻结基线不一致：改顺序即改排空语义")
-	require.Equal(t, 4, skippable, "可缺席槽必须恰 4 个（warning/billing/supplierWorkers/supplierViewLoader）")
+	require.Equal(t, 5, skippable, "可缺席槽必须恰 5 个（warning/billing/orgFundLoader/supplierWorkers/supplierViewLoader）")
 	require.Equal(t, 1, expanded, "可展开槽必须恰 1 个")
 
 	// 顺序的**语义**也要显式（golden 表能拦住搬动，但说不清为什么）：
@@ -146,6 +146,7 @@ func TestAssembleWorkersAbsence(t *testing.T) {
 		set := fullWorkerSet()
 		set.byName["warningWorker"] = nil // 键在、值为 nil：关闭态的真实形状
 		set.byName["billingWorker"] = nil
+		set.byName["orgFundLoader"] = nil
 		plan := assembleWorkers(set, cfg)
 		require.NotContains(t, entryNames(plan), "warningWorker")
 		require.NotContains(t, entryNames(plan), "billingWorker")
