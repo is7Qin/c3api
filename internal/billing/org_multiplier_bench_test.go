@@ -68,3 +68,28 @@ func BenchmarkEffectiveMultiplierNoOrgs(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkEffectiveMultiplierHit 命中路径（assignment 命中即早退）：X5 同进程
+// A/B 口径的被调用函数成本——变体 B/C 是否把 cost 压回内联预算由 `-m=2` 的
+// "inlining call to (*Balances).EffectiveMultiplier" 与这里的 ns/op 共同判定。
+func BenchmarkEffectiveMultiplierHit(b *testing.B) {
+	const userID, groupID = int64(1), int64(1)
+	bal := NewBalances(fakeBalLoader{
+		m:  map[int64]int64{userID: 100},
+		gm: map[int64]int{groupID: 15000},
+		am: map[AssignmentKey]int{{UserID: userID, GroupID: groupID}: 3000},
+	}, nil)
+	if err := bal.Reload(context.Background()); err != nil {
+		b.Fatal(err)
+	}
+	if got := bal.EffectiveMultiplier(userID, groupID); got != 3000 {
+		b.Fatalf("setup: got %d", got)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := bal.EffectiveMultiplier(userID, groupID); got != 3000 {
+			b.Fatalf("unexpected multiplier %d", got)
+		}
+	}
+}

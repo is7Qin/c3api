@@ -245,19 +245,44 @@ func (b *Balances) BalanceOf(uid int64) (int64, bool) {
 	return 0, false
 }
 
-// EffectiveMultiplier 有效价格倍率（万分数 修正：按组查序）：该用户在该
-// 组的专属倍率（assignment 已设置，非 nil）→ 用户值；否则「组织授予 → 组默认」
-// 两层由 domain.EffectiveMultiplier 定序（组织是价格政策主体：组织授予作用到
-// 该组织**全部活跃成员**）。均缺 → 10000（×1）。热路径零分配无锁：一次
-// atomic.Load + 命中路径 ≤1 次 map 查找，与 BalanceOf 同级。
+// EffectiveMultiplier 有效价格倍率（万分数）：该用户在该组的专属倍率（assignment
+// 已设置，非 nil）→ 用户值；否则「组织授予 → 组默认」两层由
+// domain.EffectiveMultiplier 定序（组织是价格政策主体：组织授予作用到该组织
+// **全部活跃成员**）。均缺 → 10000（×1）。热路径零分配无锁。
 //
-// **命中路径逐字保留**（spec K5）：`assignments` 命中即返回，1 次 map 读 + 早退。
-// 只在未命中路径才去取 org/组两个候选 —— 无组织部署因此只多一次 hasOrgs 分支
-// （hasOrgs==false 时 org 分支整段跳过），不会把热路径的 map 读 1→3。
-// 组织路径是**成员 map 1 次读 + 值内短切片扫描**（授予已折进成员值，X8+X17）。
-// m==10000 的恒等短路由调用方 applyMultiplier 承担（默认路径逐指令等价）。
+// **内联形态是实测结论，不是风格（X5）**：本函数是一条**可内联的薄包装**（inline
+// cost 72 ≤ 预算 80），只做「快照 Load + 委托」；完整判定（含 assignment 命中
+// 早退、组织授予、组默认）在 `//go:noinline` 的 effectiveMultiplierFull 里。
+// 三变体同机实测（报告 X5）：
+//   - A 现状：单函数 cost 145 ⇒ `forward.go:477` 与 `pipeline.go:108` 两个热调用点
+//     退化为真实 CALL（对所有请求 +1.8–2.1ns）；Hit 16.0–16.2ns；
+//   - B 把「未命中判定」抽成 noinline、包装保留 Load + nil + assignment 命中早退
+//     （cost 102 ⇒ 仍超预算，调用点仍是真实 CALL），Hit 15.4–15.7ns；
+//   - C 进一步把 nil + assignment 也移进 noinline（cost 83 ⇒ 仍差 3 点）；
+//   - D（本实现）整体判定（含 Load 后的 nil/assignment/org/组）交给 noinline，
+//     包装只剩「Load + 委托」（cost 72 ≤ 80）：`-m=2` 实测两个调用点都出现
+//     `inlining call to (*billing.Balances).EffectiveMultiplier`；Hit 15.9ns
+//     （A/B 比值 0.99 ≤1.02）、OrgHit 8.7–9.6ns（A 10.6–11.5）、NoOrgs 5.5–5.7ns
+//     （A 6.5–7.0）——同时满足「调用点内联」与「Hit 比值 ≤1.02」。
+//
+// **K5 语义逐字保留**：assignment 命中即返回（1 次 map 读 + 早退）、组织授予优先于
+// 组默认、hasOrgs==false 时 org 分支整段跳过；组织路径是成员 map 1 次读 + 值内短
+// 切片扫描（授予已折进成员值，X8+X17）。m==10000 的恒等短路由调用方
+// applyMultiplier 承担。
 func (b *Balances) EffectiveMultiplier(userID, groupID int64) int {
-	m := b.mult.Load()
+	return effectiveMultiplierFull(b.mult.Load(), userID, groupID)
+}
+
+// effectiveMultiplierFull 完整判定（assignment 覆盖 → 组织授予 → 组默认 → ×1）。
+//
+// **必须 `//go:noinline`**：它是被包装的那一半——若允许编译器把它内联回
+// EffectiveMultiplier，包装的 inline cost 会重新超过预算（A 变体实测 145），两个热
+// 调用点又退化为真实 CALL。当前形态下包装 cost 72、调用点内联，而这条路径的
+// 「多一次真实 CALL」对所有请求等价于 A 变体在调用点付的那次 CALL（A/B/C 数据见
+// EffectiveMultiplier 注释与报告 X5）。
+//
+//go:noinline
+func effectiveMultiplierFull(m *multipliers, userID, groupID int64) int {
 	if m == nil {
 		return 10000
 	}
