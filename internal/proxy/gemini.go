@@ -121,9 +121,12 @@ func normalizeGeminiAuth(r *http.Request) {
 func (p *Proxy) handleGemini(w http.ResponseWriter, r *http.Request, stream bool) {
 	normalizeGeminiAuth(r)
 	// 日志只加两个字段（spec §7：gemini_action / gemini_alt_sse）；其余沿用 routeLog。
-	p.log.Debug("gemini request",
-		logx.String("gemini_action", geminiAction(stream)),
-		logx.Bool("gemini_alt_sse", geminiAltSSE(r)))
+	// 热路径纪律：`DebugEnabled()` 先判，info 档下 `geminiAltSSE` 与两个字段都不构造。
+	if p.log.DebugEnabled() {
+		p.log.Debug("gemini request",
+			logx.String("gemini_action", geminiAction(stream)),
+			logx.Bool("gemini_alt_sse", geminiAltSSE(r)))
+	}
 	p.handleFormatWith(domain.FormatGemini, formatParams{
 		Model:  chi.URLParam(r, "model"),
 		Stream: geminiStreamParam(stream),

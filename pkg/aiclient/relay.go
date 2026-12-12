@@ -19,8 +19,8 @@ import (
 	"github.com/is7qin/c3api/pkg/headervalid"
 )
 
-// relayDeny 是全仓唯一的剔除清单（32 键，7 类：连接级 13 + 实体级 4 + 寻址 1
-// + 凭据/多租户 3 + 传输协商 1 + 入站足迹 9 + 网关自身写入 1）。
+// relayDeny 是全仓唯一的剔除清单（33 键，7 类：连接级 13 + 实体级 4 + 寻址 1
+// + 凭据/多租户 4 + 传输协商 1 + 入站足迹 9 + 网关自身写入 1）。
 //
 // 键必须是 http.CanonicalHeaderKey 的规范形：本表是普通 map 查表（不像
 // Header.Get/Del 会规范化实参），含缩写的键写错大小写能编译、但静默永不命中。
@@ -89,9 +89,18 @@ var relayDeny = map[string]struct{}{
 	// 寻址（上游是另一个 host；Host 实测被 Go 提升为 r.Host 不在 map 里，列出为文档性防御）
 	"Host": {},
 	// 凭据/多租户（网关 key 绝不达上游；Cookie = 跨租户态泄漏）
-	"Authorization": {},
-	"X-Api-Key":     {},
-	"Cookie":        {},
+	//
+	// 凭据组是「同一事实的四种写法」，漏一个就是漏一条真实泄漏路径：
+	// `Authorization`（openai/anthropic 族）、`X-Api-Key`（anthropic 原生头）、
+	// `X-Goog-Api-Key`（google 原生头）、`Cookie`（跨租户态）。
+	// `X-Goog-Api-Key`（spec backlog-behavior-fixes F1）此前不在表里，靠
+	// `internal/proxy` 的 `normalizeGeminiAuth` 无条件 Del 兜住 gemini 路由——
+	// 而**非 gemini 路由**（如 `/v1/chat/completions`）根本不跑那个归一，客户端
+	// 塞的 google 凭据头会原样递到任何上游。证伪「只在 gemini 面删一次就够」。
+	"Authorization":  {},
+	"X-Api-Key":      {},
+	"X-Goog-Api-Key": {},
+	"Cookie":         {},
 	// 传输协商
 	"Accept-Encoding": {},
 	// 入站足迹（spec §10）：客户端 IP / 转发路径 —— 描述的是入站连接，别再说它「对网关不透明」。

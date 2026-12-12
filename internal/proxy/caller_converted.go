@@ -51,8 +51,8 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	// `geminiLane` 唯一格式化；只对 gemini 客户端记，其余 9 个方向的日志面零变化。
 	// **只加 gemini_lane**（§7 授权集的唯一新增字段）：方向名不进日志——它与
 	// gemini_action/gemini_lane 的值域不交叉，多写一个字段等于绕过 spec 的日志面
-	// 裁决（A-M4）。
-	if client == domain.FormatGemini {
+	// 裁决（A-M4）。热路径纪律：`DebugEnabled()` 先判，info 档下零字段构造。
+	if client == domain.FormatGemini && p.log.DebugEnabled() {
 		p.log.Debug("gemini converted call",
 			logx.String("gemini_lane", geminiLane(false)),
 			logx.String("gemini_action", geminiAction(stream)))

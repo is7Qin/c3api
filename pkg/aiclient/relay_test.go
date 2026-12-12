@@ -147,6 +147,47 @@ func TestRelayHeadersDenySide(t *testing.T) {
 	require.Len(t, v, 0)
 }
 
+// credentialDenyKeys 凭据组 4 键（spec `backlog-behavior-fixes` F1 / A7）：
+// `Authorization`（openai/anthropic 族）、`X-Api-Key`（anthropic 原生头）、
+// `X-Goog-Api-Key`（google 原生头）、`Cookie`（跨租户态）。
+//
+// 这四条是**同一事实的四种写法**，必须整组在表里：少一条就少一条防线，
+// 而 `pkg/aiclient` 是唯一能证明"组是整的"的地方（proxy 只能证明某条路由的
+// 出站行为）。`X-Goog-Api-Key` 是 F1 补的最后一条——此前只靠
+// `internal/proxy/normalizeGeminiAuth` 在 gemini 面 Del，非 gemini 路由完全不设防。
+var credentialDenyKeys = []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key", "Cookie"}
+
+// TestRelayHeadersCredentialGroup R4（A7 的第一半）：凭据组四项**全在** deny 表，
+// 且入站不论规范形/常见写法都不得达上游。
+func TestRelayHeadersCredentialGroup(t *testing.T) {
+	require.Len(t, credentialDenyKeys, 4, "凭据组恰四项：新增凭据头必须同时改本表与 relay.go 的注释计数")
+
+	for _, k := range credentialDenyKeys {
+		require.Equal(t, k, http.CanonicalHeaderKey(k), "凭据组键 %q 必须是规范形拼写", k)
+		_, present := relayDeny[k]
+		require.True(t, present, "凭据头 %q 必须在 relayDeny 里（少一条＝少一条真实泄漏路径）", k)
+	}
+
+	// 行为面：凭据组 + 一个见证键一起入站，只有见证键与哨兵活下来。
+	in := http.Header{"X-Opencode-Session": {"oc-1"}}
+	for _, k := range credentialDenyKeys {
+		in[k] = []string{"sk-client-secret"}
+	}
+	out := RelayHeaders(in)
+	for _, k := range credentialDenyKeys {
+		require.Empty(t, out.Get(k), "凭据头 %s 不得达上游", k)
+		_, ok := out[k]
+		require.False(t, ok, "凭据头 %s 必须整键不出现（map 槽位级断言）", k)
+	}
+	require.Equal(t, []string{"oc-1"}, out["X-Opencode-Session"], "哨兵键不得被误剔")
+	require.Len(t, out, 1)
+
+	// 非规范形入站拼写同样命中（规范化发生在查表之前）——google 客户端
+	// 常见写法是小写的 `x-goog-api-key`。
+	lower := RelayHeaders(http.Header{"x-goog-api-key": {"gk-client-secret"}})
+	require.Len(t, lower, 0, "小写拼写的 X-Goog-Api-Key 必须被规范化后命中")
+}
+
 // inboundFootprintCanonical 入站足迹 9 键（规范形，spec §10 增补裁决 + `X-Forwarded-Port`）：
 // 描述**入站**连接/对端的头，网关向上游一律剔除。
 //

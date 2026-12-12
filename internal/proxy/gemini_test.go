@@ -232,7 +232,7 @@ func TestGeminiAuthNormalization(t *testing.T) {
 
 			_, headers, _ := up.last(t)
 			require.Empty(t, headers.Values("X-Goog-Api-Key"),
-				"`X-Goog-Api-Key` 不得出网（relayDeny 不含该键 ⇒ 必须由 normalizeGeminiAuth 无条件删除）")
+				"`X-Goog-Api-Key` 不得出网（两道防线：normalizeGeminiAuth 无条件 Del + relayDeny 已收编该键，spec F1）")
 			require.Empty(t, headers.Values("X-Api-Key"), "`X-Api-Key` 由 relayDeny 剔除")
 			require.Equal(t, "Bearer sk-upstream", headers.Get("Authorization"),
 				"上游只允许拿到模板凭据，网关 key 不得出网")
@@ -254,6 +254,39 @@ func TestGeminiAuthUnconditionalHeaderDrop(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	_, headers, _ := up.last(t)
 	require.Empty(t, headers.Values("X-Goog-Api-Key"), "无条件删除：Bearer 存在时也不得带 X-Goog-Api-Key 出网")
+}
+
+// TestNonGeminiRouteDoesNotRelayGoogAPIKey A7 的第二半（spec
+// `backlog-behavior-fixes` F1）：**非 gemini 路由**带 `X-Goog-Api-Key` ⇒ 上游收不到。
+//
+// 这条用例证的是 F1 修的那条真实泄漏路径：`normalizeGeminiAuth` 只在
+// `/v1beta/*` 上跑，chat 路由根本不经过它 ⇒ 收编进 `relayDeny` 之前，客户端
+// 塞的 google 凭据头会原样递给任意上游（哪怕是 openai 兼容上游）。
+// 断言同时钉住「凭据位仍只属于模板」——去掉 deny 表项这条会红在
+// `X-Goog-Api-Key` 上，去掉模板凭据注入会红在 `Authorization` 上。
+func TestNonGeminiRouteDoesNotRelayGoogAPIKey(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	// 组里**没有**任何转换方向 ⇒ chat 客户端走直连车道（不经过 gemini 面的归一）。
+	p := newConvertedTestProxy(t, srv.URL, []domain.RequestFormat{domain.FormatOpenAIChat}, nil)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer ck-1")
+	req.Header.Set("X-Goog-Api-Key", "gk-client-secret")
+	req.Header.Set("X-Api-Key", "ak-client-secret")
+
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, "chat 直连车道必须命中上游：%s", rec.Body.String())
+
+	path, headers, _ := up.last(t)
+	require.Equal(t, "/v1/chat/completions", path, "非 gemini 路由不得改道到 /v1beta（本用例的前提）")
+	require.Empty(t, headers.Values("X-Goog-Api-Key"),
+		"`X-Goog-Api-Key` 不得随非 gemini 路由出网（与 /v1beta/* 的去向无关）")
+	require.Empty(t, headers.Values("X-Api-Key"), "`X-Api-Key` 由 relayDeny 剔除")
+	require.Equal(t, "Bearer sk-upstream", headers.Get("Authorization"),
+		"凭据位只属于模板凭据")
 }
 
 // TestGeminiAuthQueryKeyNotLogged `?key=` 不进日志（日志只记 query 以外的字段；
@@ -402,15 +435,100 @@ func TestGeminiRegisteredDirectionPositive(t *testing.T) {
 }
 
 // TestGeminiDebugFieldsOffByDefault 日志离线（生产默认 info）时不得构造字段：
-// `gemini_action`/`gemini_alt_sse` 只在 DebugEnabled 时构造（热路径零新增分配纪律）。
+// 四个 gemini 热路径调用点（`handleGemini` / `geminiNativeCaller.Call` /
+// `handleGeminiCountTokens` / `convertedCaller.Call` 的 gemini 客户端分支）都
+// 先判 `DebugEnabled()` 再调 `logx.String`/`logx.Bool`（spec
+// `backlog-behavior-fixes` F2：光调 `log.Debug` 仍会把字段值算出来）。
+//
+// 机械判据分两半，都不许省：
+//   - `DebugEnabled()` 为假 ⇒ 请求照旧 200，且日志里**一行都没有**那两条 debug 行
+//     （守卫在 info 档下真的短路）；
+//   - 为真 ⇒ 预期的行与字段**都在**（守卫没有把 debug 面也关掉——这是 F2 的
+//     回归面：把 `if` 写成恒假，上面那一半照样绿）。
+//
+// 「零字段构造」本身不是日志能观测的事实，那半由代码形态 + review 承担
+// （与 proxy `AGENTS.md` 里「机械门证不到的那半」同口径）。
 func TestGeminiDebugFieldsOffByDefault(t *testing.T) {
 	require.False(t, (*logx.Logger)(nil).DebugEnabled())
-	up := &geminiUpstream{}
-	srv := up.srv(t)
-	p := newGeminiTestProxy(t, srv.URL) // p.log == nil（测试夹具未注入 logger）
-	rec := httptest.NewRecorder()
-	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:generateContent", geminiBody))
-	require.Equal(t, http.StatusOK, rec.Code, "nil logger 必须 nil-safe")
+
+	t.Run("nil logger 必须 nil-safe", func(t *testing.T) {
+		up := &geminiUpstream{}
+		srv := up.srv(t)
+		p := newGeminiTestProxy(t, srv.URL) // p.log == nil（测试夹具未注入 logger）
+		rec := httptest.NewRecorder()
+		AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:generateContent", geminiBody))
+		require.Equal(t, http.StatusOK, rec.Code, "nil logger 必须 nil-safe")
+	})
+
+	t.Run("info 档守卫短路：转换车道零 debug 行", func(t *testing.T) {
+		up := &geminiUpstream{}
+		srv := up.srv(t)
+		p := newGeminiTestProxy(t, srv.URL) // gemini 客户端 + 转换方向 ⇒ 打两个 debug 站点
+		logPath := filepath.Join(t.TempDir(), "info.log")
+		logger, err := logx.New("info", logPath)
+		require.NoError(t, err)
+		p.log = logger
+		t.Cleanup(func() { _ = logger.Close() })
+		require.False(t, logger.DebugEnabled(), "本用例的前提：info 档下 DebugEnabled 为假")
+
+		rec := httptest.NewRecorder()
+		AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:generateContent", geminiBody))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		raw, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		out := string(raw)
+		require.NotContains(t, out, `"gemini_action"`, "info 档下 handleGemini 不得构造/写出 gemini 字段")
+		require.NotContains(t, out, `"gemini_lane"`, "info 档下 convertedCaller 不得构造/写出 gemini_lane")
+	})
+
+	t.Run("debug 档四个站点都写真值", func(t *testing.T) {
+		// 站点 ①（handleGemini）+ ④（convertedCaller 的 gemini 客户端分支）。
+		up := &geminiUpstream{}
+		srv := up.srv(t)
+		p := newGeminiTestProxy(t, srv.URL)
+		logPath := filepath.Join(t.TempDir(), "debug.log")
+		logger, err := logx.New("debug", logPath)
+		require.NoError(t, err)
+		p.log = logger
+		t.Cleanup(func() { _ = logger.Close() })
+
+		rec := httptest.NewRecorder()
+		AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/m:generateContent", geminiBody))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		raw, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		out := string(raw)
+		require.Contains(t, out, `"gemini_lane":"converted"`, "转换车道必须记 gemini_lane")
+		require.Contains(t, out, `"gemini_action":"generate"`, "动作词必须记 generate")
+		require.Contains(t, out, `"gemini_alt_sse":false`, "数组模式必须记 alt_sse=false")
+
+		// 站点 ②（geminiNativeCaller）+ ③（handleGeminiCountTokens）：同一代理，
+		// 组里有 gemini 模板 ⇒ 直通车道。
+		upNative := &geminiUpstream{}
+		srvNative := upNative.srv(t)
+		pn := newConvertedTestProxy(t, srvNative.URL, []domain.RequestFormat{domain.FormatGemini}, nil)
+		logPathNative := filepath.Join(t.TempDir(), "debug-native.log")
+		loggerNative, err := logx.New("debug", logPathNative)
+		require.NoError(t, err)
+		pn.log = loggerNative
+		t.Cleanup(func() { _ = loggerNative.Close() })
+
+		recNative := httptest.NewRecorder()
+		AIRouter(pn).ServeHTTP(recNative, geminiPost("/v1beta/models/m:generateContent", geminiBody))
+		require.Equal(t, http.StatusOK, recNative.Code, recNative.Body.String())
+		recTokens := httptest.NewRecorder()
+		AIRouter(pn).ServeHTTP(recTokens, geminiPost("/v1beta/models/m:countTokens", `{"contents":[{"parts":[{"text":"hi"}]}]}`))
+		require.Equal(t, http.StatusOK, recTokens.Code, recTokens.Body.String())
+
+		rawNative, err := os.ReadFile(logPathNative)
+		require.NoError(t, err)
+		outNative := string(rawNative)
+		require.Contains(t, outNative, `"gemini_lane":"native"`, "直通车道必须记 gemini_lane=native")
+		require.Contains(t, outNative, `"gemini_action":"countTokens"`,
+			"countTokens 站点必须记动作词第三值（spec §7 授权的唯一新增值）")
+	})
 }
 
 // TestGeminiRequestBodyConversions 上游收到的 chat 体是**转换后**的形态（gemini 的
