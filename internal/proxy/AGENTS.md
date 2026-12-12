@@ -76,6 +76,13 @@
   的 bool 形参），把它当门会让 `gw.close(nil)` 永不可达 ⇒ gemini 客户端的 JSON 数组模式
   停在不闭合的 `[{…}`（`TestConvertedCleanEOFArrayModeClosesArrayAfterUpstreamTerminal`
   三方向钉住，加门即红）。
+  **附带效应（S1，同一个 `m.done` 的另一面）**：`FinishOnce` 首调即置 `m.done` ⇒ 终态经
+  `pkg/sserelay/relay.go:350-357` 写出后若那次 `DrainFlush` 失败，`Done()` 已经是真：
+  `caller_converted.go:288` 的 `terminalCloseOut(ctx, err, mapper.Done(), out.WriteFailed())`
+  按「已见终态」处理，`chat_to_resp` / `chat_to_gemini` / `mess_to_resp` 不再「翻失败并补
+  第二条终态」，与其余 9 方向一致；**`WriteFailed()` 仍走失败出口**——`terminalCloseOut`
+  （`stream_exit.go:85-88`）要求 `!writeFailed`，而 `DrainFlush` 失败经 `output.go` 的
+  `failLocked` 置位 ⇒ err 保持、`classifyStreamExit` 归 `streamExitWriteFailed`。
   HTTP 面错误信封唯一在 `errors_envelope.go`（6 个格式感知 helper：
   非 gemini 原样走今天的写出函数、gemini 走 `{"error":{code,message,status}}`）。
 - **Gemini 原生直通车道**（spec `gemini-native-passthrough` §5.1 S1，`caller_gemini.go`

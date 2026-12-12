@@ -60,6 +60,12 @@
   真值表 = `finish_once_test.go` 的 `TestFinishOnceTwelveDirections`（12 方向 × 产/不产
   + 幂等），`TestFinishOnceIsTheOnlyGate` 钉住"Finish 不幂等"这半边。**"要不要补终态"
   不再有第二张需求表**：新增方向只在这里裁决，proxy 侧不需要改安装规则。
+  **附带效应（spec §4 S1 要求登记）**：`FinishOnce` 首调即置 `m.done` ⇒「终态已写出」与
+  「`Done()` 为真」同步成立。`chat_to_resp` / `chat_to_gemini` / `mess_to_resp` 三个方向的
+  `Finish()` 分支自己**不**置 `done`，所以若终态已写出而随后 `DrainFlush` 失败，它们从
+  「翻失败并补第二条终态」变为「已见终态不翻」——与其余 9 个自置 `done` 的方向一致；
+  **真实写失败仍走失败出口**（`WriteFailed()`，proxy 侧 `terminalCloseOut` 要求 `!writeFailed`，
+  见 `internal/proxy/AGENTS.md` 的同条）。
 - **RESP 源终态判据在「chat/mess 客户端侧」唯一一处**（spec `backlog-behavior-fixes` S2；
   口径边界见末条）：上游是 Responses、
   客户端是 chat/mess 的两个方向（`chat_to_resp` / `mess_to_resp`）都要判"这一帧是不是
