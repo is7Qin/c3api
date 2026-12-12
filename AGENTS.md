@@ -5,7 +5,7 @@
 
 ## OVERVIEW
 
-自托管 AI 网关：单 Go 二进制（内嵌 React 控制台）统一暴露七种请求格式——OpenAI Responses（REST+WS）、Anthropic Messages、Chat Completions、Images、Codex search、模型列表、Gemini（`/v1beta/models/{model}:generateContent`）。无状态网关 + 双必需依赖：PostgreSQL 18（全部持久状态）+ Redis 8（实例发现心跳 + 短时验证码 + Responses 续接绑定 + Codex 会话簿 `codex:conv:*`/`codex:turn:*`，非缓存层）；跨实例失效走 NOTIFY `c3api_invalidate`。schema/config 无迁移路径，升级=全新部署。
+自托管 AI 网关：单 Go 二进制（内嵌 React 控制台）统一暴露七种请求格式——OpenAI Responses（REST+WS）、Anthropic Messages、Chat Completions、Images、Codex search、模型列表（`/v1/models` + gemini 发现面 `/v1beta/models`、`/v1beta/models/{model}`）、Gemini（`/v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens`）。无状态网关 + 双必需依赖：PostgreSQL 18（全部持久状态）+ Redis 8（实例发现心跳 + 短时验证码 + Responses 续接绑定 + Codex 会话簿 `codex:conv:*`/`codex:turn:*`，非缓存层）；跨实例失效走 NOTIFY `c3api_invalidate`。schema/config 无迁移路径，升级=全新部署。
 
 ## STRUCTURE
 
@@ -34,7 +34,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 
 | 任务 | 位置 |
 |---|---|
-| gemini 作为**客户端**（原生直通 `/v1beta/models/{model}:generateContent`） | `internal/proxy/gemini.go`（鉴权归一 + 读后处理 + 帧编码唯一）→ `internal/proxy/caller_gemini.go`（`geminiNativeCaller`：零转换直通，复用 `geminiUpstreamPath`/`stripGeminiEnvelope`/`geminiUsage`/`geminiFrameWriter` + `p.rawJSON`（非流式）/`p.clients.RawPost`（流式））→ 车道优先级沿用 `caller.go` 的「直连优先、`convertedRoute` 只补差」（有 gemini 模板 ⇒ 直通；只有 `gemini_to_*` 方向 ⇒ 转换，日志字段 `gemini_lane=native|converted`） |
+| gemini 作为**客户端**（原生直通 `:generateContent` / `:streamGenerateContent` / `:countTokens` + 发现面 `GET /v1beta/models[/{model}]`） | `internal/proxy/gemini.go`（鉴权归一 + 读后处理 + 帧编码唯一）→ `internal/proxy/caller_gemini.go`（`geminiNativeCaller`：零转换直通，复用 `geminiUpstreamPath`/`stripGeminiEnvelope`/`geminiUsage`/`geminiFrameWriter` + `p.rawJSON`（非流式）/`p.clients.RawPost`（流式；`handleGeminiCountTokens` 也在这里——**不计费**、fail-closed 见 `count_tokens_unsupported`）→ `internal/proxy/gemini_models.go`（发现面，与 `/v1/models` 共用 `lookupGroupModels` 的内存快照数据源）→ 车道优先级沿用 `caller.go` 的「直连优先、`convertedRoute` 只补差」（有 gemini 模板 ⇒ 直通；只有 `gemini_to_*` 方向 ⇒ 转换，日志字段 `gemini_lane=native|converted`） |
 | gemini 作为**上游**（chat/resp/mess → gemini） | `internal/domain/upstream_paths.go`（`ExpandUpstreamPath` 单一展开器）→ `internal/protoconv/gemini_req.go`（请求构造器）+ `gemini_source.go`（响应源适配器）→ `internal/proxy/caller_converted.go`（两条 gemini 传输分支：`x-goog-api-key` / `alt=sse` / 出网前剥离 model+stream） |
 | 改 AI 格式路径 | `internal/proxy/forward_*.go`(HTTP 面) → `caller_*.go`(上游策略) → `pipeline.go`(守卫骨架) |
 | 协议转换 | `internal/protoconv`（十二方向：chat↔resp/mess 四方向 + mess→chat / resp→chat + gemini→chat / gemini→resp / gemini→mess + gemini 作为**上游**的三个源 **chat→gemini / resp→gemini / mess→gemini**；请求侧全字节级，响应侧除 chat→resp 外是 map-based；gemini 请求侧是**一次映射遍历 + 每目标一个发射器**，gemini 作上游侧是**一个共享构造器（`gemini_req.go`）+ 每源一个适配器**（响应侧同理：`gemini_source.go` 共享源解码 + 每客户端一个摆放/流式叶子）） |
@@ -124,6 +124,10 @@ TEST_DATABASE_URL="postgres://postgres:c3api@localhost:15432/postgres?sslmode=di
 
 # 压测三件套
 go run ./tools/fakeupstream -addr :9100 -chunks 100 -latency 20ms
+# 该桩同时模拟 chat/responses/messages/images 与 **gemini 原生端点**
+# （`[v1beta/]models/{model}:generateContent|:streamGenerateContent|:countTokens`；
+# 流式恒带 `?alt=sse` 时回 SSE 帧、否则回官方 JSON 数组；countTokens 回确定性
+# `{"totalTokens":N}`；注入面认 `Authorization`/`x-api-key`/`X-Goog-Api-Key` 三类凭据头）
 go run ./tools/loadtest/setup -addr http://127.0.0.1:8080 -admin-jwt <platform_admin JWT> -upstream http://127.0.0.1:9100 -users 5000 -accounts 5000 -groups 20 -keys-out keys.txt
 go run ./tools/loadtest -mode stream -addr http://127.0.0.1:8080 -key ck-xxx -concurrency 10000 -duration 5m
 

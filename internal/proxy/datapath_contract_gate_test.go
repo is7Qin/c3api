@@ -61,7 +61,12 @@ const (
 	// `*api.Selection` 形参位点（Call / geminiNativeBaseOutcome / reportGeminiOutcome）
 	// ⇒ 契约位点 94 → 97。租约释放仍走 pipeline 既有的 finish（caller 不直接持有
 	// 句柄）⇒ Release/句柄位点不变。
-	datapathScanFiles     = 60
+	// gemini S2（spec gemini-native-passthrough §5.4）：新增非测试源
+	// gemini_models.go（models.list / models.get）⇒ 文件 60 → 61。它只读调度器快照
+	// （与 /v1/models 共用 models.go 的 lookupGroupModels），**不碰 api.Selection /
+	// 句柄** ⇒ 契约/Release/句柄位点不变；`:countTokens`（S2 第一半）落在既有
+	// caller_gemini.go 内，用 `defer leaseGuard(sel)`（既有函数，不新增形参位点）。
+	datapathScanFiles     = 61
 	datapathContractSites = 97
 	datapathReleaseSites  = 39
 	datapathHandleCalls   = 51

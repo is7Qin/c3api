@@ -31,6 +31,15 @@ func TestUpstreamKey_acceptsAnthropicAPIKey(t *testing.T) {
 	require.Equal(t, "sk-anthropic", upstreamKey(req))
 }
 
+// TestUpstreamKey_acceptsGeminiAPIKey gemini 车道只有 x-goog-api-key（网关出站
+// 不发 Authorization）——审计归因与 429/500 注入都靠它。
+func TestUpstreamKey_acceptsGeminiAPIKey(t *testing.T) {
+	req := httptest.NewRequest("POST", "/v1beta/models/m:generateContent", nil)
+	req.Header.Set("X-Goog-Api-Key", "sk-gemini")
+
+	require.Equal(t, "sk-gemini", upstreamKey(req))
+}
+
 func TestModelsHandler_returnsHealthyResponse(t *testing.T) {
 	response := httptest.NewRecorder()
 	modelsHandler(response, httptest.NewRequest("GET", "/v1/models", nil))

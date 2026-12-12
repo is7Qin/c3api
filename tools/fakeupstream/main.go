@@ -15,6 +15,10 @@
 //     image_generation.completed data 帧 + 末帧 usage + [DONE] 终帧）。
 //   - 请求体可选字段 "chunks"（整数）：按请求覆盖 -chunks 标志（e2e 需要
 //     单个实例同时服务快速请求与长流式请求；缺省用标志值）。
+//   - gemini 原生端点 `[v1beta/]models/{model}:generateContent|:streamGenerateContent|
+//     :countTokens`（spec gemini-native-passthrough）：generateContent 回单 JSON、
+//     流式按 `?alt=sse` 回 SSE 帧（缺省回官方 JSON 数组）、countTokens 回
+//     `{"totalTokens": N}`（4 字节/token 的确定性估算）；details 见 gemini.go。
 //   - 请求审计面 GET /_audit：环形缓冲记录每请求的（path、上游 key、model、
 //     prompt_cache_key、终态码、时刻），注入失败同样如实入账——intelligent-
 //     routing e2e 据此归因"哪个账号/哪条路由真实处理了请求"。key 均为测试
@@ -204,6 +208,15 @@ func main() {
 	http.HandleFunc("/v1/images/generations", func(w http.ResponseWriter, r *http.Request) {
 		imagesHandler(w, r, imagesOpts{latency: *latency, f429: f429, f500: f500, f400: f400})
 	})
+
+	// gemini 原生端点（spec gemini-native-passthrough §5.3/§5.4）：路径是
+	// `[v1beta/]models/{model}:{action}`，标准库 mux 只按前缀匹配（冒号不是分隔符）
+	// ⇒ 注册两个前缀，动作切分在 geminiHandler 里做（细节与取舍见 gemini.go）。
+	gemini := func(w http.ResponseWriter, r *http.Request) {
+		geminiHandler(w, r, geminiOpts{latency: *latency, chunks: *chunks, f429: f429, f500: f500, f400: f400})
+	}
+	http.HandleFunc("/v1beta/models/", gemini)
+	http.HandleFunc("/models/", gemini)
 
 	log.Printf("fake upstream on %s (chunks=%d latency=%s fail429=%v fail500=%v fail400=%v)",
 		*addr, *chunks, *latency, f429, f500, f400)
