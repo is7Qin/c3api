@@ -166,8 +166,9 @@
   内容模型判 `polDrop` 的块（document 非纯文本源、search_result、redacted_thinking、file 图片、
   input_file、加密思考）走 `note*Drop`。
 - **reasoning input item 必带 `summary`**（mess→resp 请求侧回放思考块；空数组合法）：
-  `summary` 是 Responses ReasoningItem 的必填键，缺了严格上游 400
-  `missing_required_parameter: input[N].summary`（续接历史里每个 reasoning item 都撞）。
+  `summary` 是 Responses ReasoningItem 的必填键，缺了严格上游 400（code
+  `missing_required_parameter` / message `Missing required parameter: 'input[N].summary'`；
+  续接历史里每个 reasoning item 都撞）。
   本仓响应侧对 reasoning item 本就是「恒带 summary、无摘要时 `[]`」（`resp_mess.go` 的
   `reasoningSummary`：空文本 → `[]any{}`，`StreamMapper.reasoningItem` 恒写 summary；
   `chat_stream.go` 的 `"summary": []any{}`）⇒ 请求侧写它是内部一致性修正，不是新形状。
@@ -178,9 +179,11 @@
   `reasoning_response_test.go`（`TestReasoningMessToRespArmRoundTripThroughResponse`），
   外加 `contentmodel_rows_test.go` 的 `m_thinking` / `m_redacted_thinking` 行 must-contain。
   **禁止**顺手补 `id`（信封无 id 时不写）或回放摘要文本（信封不存 summary），
-  也不写 `content:[]` / `status`：仓内没有任何上游要求这两个字段的证据
-  （`resp_mess.go` 产出的 reasoning item 同样不带 `content[]`），取舍登记在
-  spec `reasoning-replay-summary` 的 §11 backlog（`content[]` 的必要性等上游实证）。
+  也不写 `content:[]`（`resp_mess.go` 产出的 reasoning item 同样不带 `content[]`）；
+  `status` 亦不写——请求侧 input item 没有上游要求该字段的证据（响应侧投影
+  `resp_mess.go` / `chat_stream.go` / `resp_gemini_client_resp.go` 写它是出站展示语义，
+  与输入 item 无关），取舍登记在 spec `reasoning-replay-summary` 的 §11 backlog
+  （`content[]` 的必要性等上游实证）。
 - **gemini→chat 的响应帧面口径（spec `gemini-client-chat` §5.4 / P6 评审）**：
   `finishReason` 与 `usageMetadata` **只在终止帧给一次**（`[DONE]` 与正常 EOF 共用
   `geminiChatFinish`）——中途的 chat `finish_reason` 帧只记 `m.stopReason`、不产帧，
