@@ -9,7 +9,7 @@ import (
 )
 
 // Order 支付订单（spec 支付网关 v2 §3-3）：网关异步通知 → 单事务内四验 + 生成
-// 一张 balance 兑换码并立即应用 → 订单置 paid。金额全整数（credit_milli 入账毫分、
+// 一张 balance 兑换码并立即应用 → 订单置 paid。金额全整数（credit_milli 入账单位、
 // pay_minor 实付渠道最小单位、rate_micro 汇率 ×1e6），**禁 float**——下单时
 // 快照账户/协议/渠道/金额四件套，之后改账户配置或汇率不影响既有订单。
 //
@@ -32,7 +32,7 @@ func (Order) Fields() []ent.Field {
 		// 「路径账户 == 订单账户」（不符 → fail + fail_reason=account）。
 		field.String("account_key"),
 		field.Enum("status").Values("pending", "paid", "closed").Default("pending"),
-		// credit_milli = usd_cents*1000（入账毫分；1 USD = 100,000 毫分）。
+		// credit_milli = usd_cents*1000（入账单位；1 USD = 1e9 单位）。
 		field.Int64("credit_milli"),
 		// pay_minor 实付渠道最小单位（分）= (credit_milli*rate_micro + 5e8)/1e9。
 		field.Int64("pay_minor"),

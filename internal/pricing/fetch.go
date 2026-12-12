@@ -133,7 +133,7 @@ func Parse(data []byte, log *logx.Logger) (*FetchResult, error) {
 }
 
 // tierVariant 构造一档 tier 变体（priority/flex/ultrafast 共用唯一实现）：
-// 各分量取有效值（validCost：非 NaN/Inf 且 > 0）换算毫分/1M；允许分量缺省
+// 各分量取有效值（validCost：非 NaN/Inf 且 > 0）换算单位/1M；允许分量缺省
 // （cache-only / input-only 变体合法）；四分量均无效 → nil（不生成变体，
 // 请求回落基础/above 价，与 litellm 分量级回落语义一致）。
 func tierVariant(model string, seq int, tier string, in, out, cacheRead, cacheCreation *float64) *domain.PriceVariant {
@@ -347,16 +347,32 @@ func validCost(v *float64) bool {
 	return v != nil && !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v > 0
 }
 
+// 三个价格换算器的量纲各不相同，混用即 1000×/1e4× 偏差（spec
+// money-unit-scale §10-5）：
+//
+//	toMilliCentsPerMillion(perTokenUSD)   USD/token   → 单位/1M tokens
+//	toMilliCentsPerImage(perImageUSD)     USD/张       → 单位/张
+//	toMilliCentsPerCall(perQueryUSD)      USD/次       → 单位/次
+//
+// 「单位」= domain.MoneyUnitsPerUSD（1e-9 USD）。函数名里的 milli 是**历史命名**
+// （旧单位「毫分」），返回值一律是新单位。
+//
+// 本包在 architecture allow 矩阵里只允许 import domain/pricingresult/service-errors/
+// worker/logx（`internal/architecture/importgraph_test.go:527`），**不允许**
+// import internal/httpface ⇒ 两个按单元价的换算器不能调 httpface.USDToUnits，
+// 而是在这里用同一个常量做同一算式（系数唯一来源仍是 domain.MoneyUnitsPerUSD，
+// 不存在第二个标度常量）。
 func toMilliCentsPerMillion(perTokenUSD float64) int64 {
-	return int64(math.Round(perTokenUSD * 1e11))
+	// 价存「单位/1M tokens」：1e6 token × MoneyUnitsPerUSD 单位/USD。
+	return int64(math.Round(perTokenUSD * float64(domain.MoneyUnitsPerUSD) * 1e6))
 }
 
 func toMilliCentsPerImage(perImageUSD float64) int64 {
-	return int64(math.Round(perImageUSD * 1e5))
+	return int64(math.Round(perImageUSD * float64(domain.MoneyUnitsPerUSD)))
 }
 
 func toMilliCentsPerCall(perQueryUSD float64) int64 {
-	return int64(math.Round(perQueryUSD * 1e5))
+	return int64(math.Round(perQueryUSD * float64(domain.MoneyUnitsPerUSD)))
 }
 
 func windowTokens(v *float64) int64 {

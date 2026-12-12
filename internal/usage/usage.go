@@ -75,7 +75,7 @@ type Recorder struct {
 	workers   int
 	mu        sync.Mutex // 保护 pending/quotaUsed（Record 与 flush 换批/回灌并发）
 	pending   []*domain.UsageLog
-	quotaUsed map[int64]int64 // key_id → 待回写计费毫分增量（仅 AddQuota 显式正 delta 写入）
+	quotaUsed map[int64]int64 // key_id → 待回写计费单位增量（仅 AddQuota 显式正 delta 写入）
 	pendingN  atomic.Int64    // pending 明细条数（水线观测 + Close Warn 单位；换批/回灌同步增减）
 	warned    atomic.Bool     // 水线越过告警边沿（回落复位，避免重复刷屏）
 	// flushMu 单 flush 入口串行：日志 flush（flushLogs）与额度回写（flushQuota）
@@ -174,7 +174,7 @@ func (r *Recorder) Record(l *domain.UsageLog) {
 
 // AddQuota 显式正 quota delta 的唯一生产入口：proxy finish 把 DeductQuota 返回的
 // 最终 Cost 实际增量并入 quotaUsed map、走同一批量回写路径（不落明细、不进统计）。
-// Record 不再从 TotalTokens 推导额度（quota 语义 = 累计计费毫分）；
+// Record 不再从 TotalTokens 推导额度（quota 语义 = 累计计费单位）；
 // keyID≤0 或非正 delta 拒绝入 map。
 func (r *Recorder) AddQuota(keyID int64, delta int64) {
 	if keyID <= 0 || delta <= 0 {

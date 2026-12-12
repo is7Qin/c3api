@@ -51,8 +51,8 @@ type Config struct {
 	// LowBalanceConcCap 低余额用户级并发上限（config.proxy.low_balance_max_concurrency
 	// 映射；0 = 关闭该特性——guardPipeline 保持逐位等价现状）。
 	LowBalanceConcCap int
-	// LowBalanceConcThresholdMilli 触发阈值（毫分；config.proxy.low_balance_threshold_usd
-	// × 1e5 取整）。余额快照存在且严格小于它时把用户级上限钳为 LowBalanceConcCap。
+	// LowBalanceConcThresholdMilli 触发阈值（单位；config.proxy.low_balance_threshold_usd
+	// × MoneyUnitsPerUSD 取整）。余额快照存在且严格小于它时把用户级上限钳为 LowBalanceConcCap。
 	LowBalanceConcThresholdMilli int64
 	// StreamKeepaliveInterval SSE 客户端保活注释间隔（config.proxy.stream_keepalive_interval
 	// 映射；默认 10s，0 = 关闭通用定时心跳）。五路 + images 经 Output 的保活由它

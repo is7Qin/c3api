@@ -180,7 +180,7 @@ func toAPIAccountHealth(v *service.AccountHealthView) *AccountHealth {
 }
 
 // toAPIGroup 分组领域对象 → 契约类型（PriceMultiplier 万分数 → 正常值
-// float64，与 balance 毫分↔USD 同构的 API 边界换算；ProtocolConverts 集合 →
+// float64，与 balance 单位↔USD 同构的 API 边界换算；ProtocolConverts 集合 →
 // 数组，空集合 = 空数组 = off 回显；ServiceTierForce 无配置 → nil（omitempty
 // 省略键），有配置 → 只输出非空档位的对象）。
 func toAPIGroup(g *domain.Group) Group {
@@ -246,7 +246,7 @@ func apiServiceTierForce(in *ServiceTierForce) map[string][]string {
 }
 
 // multToNormal 万分数 → 正常值（API 展示换算：15000 → 1.5；1 USD = 100,000
-// 毫分同构——内部存储恒万分数，仅 API 边界换算）。委托 httpface 共享实现。
+// 单位同构——内部存储恒万分数，仅 API 边界换算）。委托 httpface 共享实现。
 func multToNormal(v int) float64 { return httpface.MultBPToNormalValue(v) }
 
 // normalToMult 正常值 → 万分数（API 输入换算：1.5 → 15000；math.Round 消除
@@ -310,19 +310,19 @@ func toAPIMultipliers(m map[int64]*int) *map[string]*float64 {
 	return &out
 }
 
-// millisToUSD 毫分 → USD float64（1 USD = 100,000 毫分；handler 边界展示换算，
-// 内部存储恒毫分）。委托 httpface 共享实现（用户面模型目录同口径）。
-func millisToUSD(millis int64) float64 { return httpface.MillisToUSD(millis) }
+// millisToUSD 单位 → USD float64（1 USD = 1e9 单位；handler 边界展示换算，
+// 内部存储恒单位）。委托 httpface 共享实现（用户面模型目录同口径）。
+func millisToUSD(millis int64) float64 { return httpface.UnitsToUSD(millis) }
 
-// usdToMillis USD float64 → 毫分（math.Round 消除浮点取整误差；API 输入边界
-// 换算，内部存储恒毫分）。委托 httpface 共享实现。
-func usdToMillis(usd float64) int64 { return httpface.USDToMillis(usd) }
+// usdToMillis USD float64 → 单位（math.Round 消除浮点取整误差；API 输入边界
+// 换算，内部存储恒单位）。委托 httpface 共享实现。
+func usdToMillis(usd float64) int64 { return httpface.USDToUnits(usd) }
 
-// millisToUSDPtr *int64（毫分）→ *float64（USD）；nil 透传（价格矩阵可选列）。
+// millisToUSDPtr *int64（单位）→ *float64（USD）；nil 透传（价格矩阵可选列）。
 // 委托 httpface 共享实现。
-func millisToUSDPtr(v *int64) *float64 { return httpface.MillisToUSDPtr(v) }
+func millisToUSDPtr(v *int64) *float64 { return httpface.UnitsToUSDPtr(v) }
 
-// usdToMillisPtr *float64（USD）→ *int64（毫分）；nil 透传（缺省 = 清空该价）。
+// usdToMillisPtr *float64（USD）→ *int64（单位）；nil 透传（缺省 = 清空该价）。
 func usdToMillisPtr(v *float64) *int64 {
 	if v == nil {
 		return nil
@@ -333,33 +333,33 @@ func usdToMillisPtr(v *float64) *int64 {
 
 // --- 图片价格 API 边界换算（单位规则与 pricings 相同，独立函数自文档化） ---
 //
-// 1 USD = 100,000 毫分。token 价：USD/1M image tokens ×1e5 → 毫分/1M——与
-// pricings 的 usdToMillis ×1e5 同系数同口径，直接复用不另设函数；per-image 价：
-// USD/张 ×1e5 → 毫分/张（系数与 usdToMillis 相同但单位语义不同：按张 flat，
-// 不走 /1e6 除法，独立函数自文档化）。
+// 1 USD = domain.MoneyUnitsPerUSD（1e9）单位。token 价：USD/1M image tokens 经
+// usdToMillis（USDToUnits）→ 单位/1M——与 pricings 同系数同口径，直接复用不另设
+// 函数；per-image 价：USD/张 经同一个 USDToUnits → 单位/张（系数与 usdToMillis
+// 相同但单位语义不同：按张 flat，不走 /1e6 除法，独立函数自文档化）。
 
-// usdPerImageToMilliPtr *float64（USD/张）→ *int64（毫分/张）；nil 透传。
+// usdPerImageToMilliPtr *float64（USD/张）→ *int64（单位/张）；nil 透传。
 func usdPerImageToMilliPtr(v *float64) *int64 { return usdToMillisPtr(v) }
 
-// milliPerImageToUSDPtr *int64（毫分/张）→ *float64（USD/张）；nil 透传。
+// milliPerImageToUSDPtr *int64（单位/张）→ *float64（USD/张）；nil 透传。
 // 委托 httpface 共享实现。
-func milliPerImageToUSDPtr(v *int64) *float64 { return httpface.MillisToUSDPtr(v) }
+func milliPerImageToUSDPtr(v *int64) *float64 { return httpface.UnitsToUSDPtr(v) }
 
 // --- 按单元价 API 边界换算（价格表三件套；单位规则独立，函数自文档化） ---
 //
-// 1 USD = 100,000 毫分。按单元价：USD/次 ×1e5 → 毫分/次（litellm
-// input_cost_per_query 原生口径；系数与 usdToMillis 相同但
+// 1 USD = domain.MoneyUnitsPerUSD（1e9）单位。按单元价：USD/次 经 USDToUnits →
+// 单位/次（litellm input_cost_per_query 原生口径；系数与 usdToMillis 相同但
 // 单位语义独立——按次 flat 计费不走 /1e6 除法，独立函数防误用）。
 
-// usdPerCallToMilliPtr *float64（USD/次，litellm 原生口径）→ *int64（毫分/次）；
+// usdPerCallToMilliPtr *float64（USD/次，litellm 原生口径）→ *int64（单位/次）；
 // nil 透传。
 func usdPerCallToMilliPtr(v *float64) *int64 { return usdToMillisPtr(v) }
 
-// milliPerCallToUSDPtr *int64（毫分/次）→ *float64（USD/次）；nil 透传。
+// milliPerCallToUSDPtr *int64（单位/次）→ *float64（USD/次）；nil 透传。
 // 委托 httpface 共享实现。
-func milliPerCallToUSDPtr(v *int64) *float64 { return httpface.MillisToUSDPtr(v) }
+func milliPerCallToUSDPtr(v *int64) *float64 { return httpface.UnitsToUSDPtr(v) }
 
-// toAPIUser 用户领域对象 → 契约类型（PasswordHash 永不下发；Balance 毫分 →
+// toAPIUser 用户领域对象 → 契约类型（PasswordHash 永不下发；Balance 单位 →
 // USD 展示换算；价格倍率按组挂在 group_assignment 上，User 无
 // 倍率字段）。
 func toAPIUser(u *domain.User) User {
@@ -377,7 +377,7 @@ func toAPIUser(u *domain.User) User {
 	}
 }
 
-// toAPIBalanceLog 余额变动记录领域对象 → 契约类型（Amount/BalanceAfter 毫分 →
+// toAPIBalanceLog 余额变动记录领域对象 → 契约类型（Amount/BalanceAfter 单位 →
 // USD 展示换算；Amount 有符号——正=增加/负=减少）。
 func toAPIBalanceLog(l *domain.BalanceLog) BalanceLog {
 	return BalanceLog{

@@ -23,7 +23,7 @@ type AssignmentKey = domain.AssignmentKey
 // LoadBalances 委托 Users，LoadGroupMultipliers / LoadAssignmentMultipliers
 // 委托 Groups）。
 type BalanceLoader interface {
-	// LoadBalances 全量余额（毫分）。
+	// LoadBalances 全量余额（单位）。
 	LoadBalances(ctx context.Context) (map[int64]int64, error)
 	// LoadGroupMultipliers 全量组倍率（万分数；组默认 10000 恒在表内）。
 	LoadGroupMultipliers(ctx context.Context) (map[int64]int, error)
@@ -39,7 +39,7 @@ type multipliers struct {
 	groups      map[int64]int         // 全部组（NOT NULL 默认 10000）
 }
 
-// Balances 余额只读快照（毫分；对齐 pricing 快照模式）：atomic.Pointer 换整表，
+// Balances 余额只读快照（单位；对齐 pricing 快照模式）：atomic.Pointer 换整表，
 // 热路径零锁零分配。 优化：条目为 *atomic.Int64——Set 命中已存在条目原地
 // Store（O(1) 零拷贝，不再整表拷贝换指针）。预检读滞后 ≤ BalanceRefreshInterval
 // （多实例条件扣 DB 兜底）。
@@ -126,7 +126,7 @@ func (b *Balances) Set(uid, bal int64) {
 	}
 }
 
-// BalanceOf 快照读余额（毫分）：命中返回 (bal, true)（含 0）；缺失 → (0, false)
+// BalanceOf 快照读余额（单位）：命中返回 (bal, true)（含 0）；缺失 → (0, false)
 // （用户无快照 = 预检 402 拒绝，不按 0 放行）。
 func (b *Balances) BalanceOf(uid int64) (int64, bool) {
 	if m := b.snap.Load(); m != nil {

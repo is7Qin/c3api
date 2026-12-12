@@ -38,8 +38,8 @@ func TestPricingParseCacheWrite1h(t *testing.T) {
 			value string
 			want  int64
 		}{
-			{"3e-06", 300_000},
-			{"6e-06", 600_000},
+			{"3e-06", 3_000_000_000},
+			{"6e-06", 6_000_000_000},
 		} {
 			entry, res := parseOneEntry(t, `{"m":{"mode":"chat","input_cost_per_token":3e-06,"output_cost_per_token":1.5e-05,
 				"cache_creation_input_token_cost_above_1hr":`+tc.value+`}}`)
@@ -54,7 +54,7 @@ func TestPricingParseCacheWrite1h(t *testing.T) {
 			"cache_creation_input_token_cost":3.75e-06}}`)
 		require.Nil(t, entry.CacheWrite1hPerM)
 		require.NotNil(t, entry.CacheWritePerM, "5m 价照常")
-		require.Equal(t, int64(375_000), *entry.CacheWritePerM)
+		require.Equal(t, int64(3_750_000_000), *entry.CacheWritePerM)
 	})
 
 	t.Run("<=0 -> nil", func(t *testing.T) {
@@ -106,9 +106,9 @@ func TestPricingParseCacheWrite1h(t *testing.T) {
 		require.Empty(t, res.Variants, "fixture 无 tier/above/fast 键 ⇒ 1h 键必须不生成变体（N4）")
 		for _, e := range res.PriceEntries {
 			require.NotNil(t, e.CacheWritePerM, "%s 5m 价", e.Model)
-			require.Equal(t, int64(375_000), *e.CacheWritePerM, "%s 5m 价（1.25×基础输入）", e.Model)
+			require.Equal(t, int64(3_750_000_000), *e.CacheWritePerM, "%s 5m 价（1.25×基础输入）", e.Model)
 			require.NotNil(t, e.CacheWrite1hPerM, "%s 1h 价", e.Model)
-			require.Equal(t, int64(600_000), *e.CacheWrite1hPerM, "%s 1h 价（2×基础输入）", e.Model)
+			require.Equal(t, int64(6_000_000_000), *e.CacheWrite1hPerM, "%s 1h 价（2×基础输入）", e.Model)
 		}
 	})
 }

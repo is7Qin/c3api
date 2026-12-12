@@ -127,9 +127,9 @@ func TestGetAccountsUsageWindowFormAndOrdering(t *testing.T) {
 	h, store := newUsageTestHandler(t, now, &hUsageSnap{})
 	base := time.Date(2026, 8, 18, 9, 0, 0, 0, time.UTC) // 窗内
 	store.logs = []*domain.UsageLog{
-		{RequestID: "d1", AccountID: 3, Format: domain.FormatOpenAIChat, ErrorType: domain.ErrNone, TotalTokens: 10, Cost: 100, RawCost: 200, CreatedAt: base},
-		{RequestID: "d2", AccountID: 1, Format: domain.FormatOpenAIChat, ErrorType: domain.ErrNone, TotalTokens: 100, Cost: 1000, RawCost: 3000, CreatedAt: base},
-		{RequestID: "d3", AccountID: 1, Format: domain.FormatOpenAIChat, ErrorType: domain.ErrNone, TotalTokens: 50, Cost: 500, RawCost: 1500, CreatedAt: base.Add(2 * time.Hour)},
+		{RequestID: "d1", AccountID: 3, Format: domain.FormatOpenAIChat, ErrorType: domain.ErrNone, TotalTokens: 10, Cost: 1_000_000, RawCost: 2_000_000, CreatedAt: base},
+		{RequestID: "d2", AccountID: 1, Format: domain.FormatOpenAIChat, ErrorType: domain.ErrNone, TotalTokens: 100, Cost: 10_000_000, RawCost: 30_000_000, CreatedAt: base},
+		{RequestID: "d3", AccountID: 1, Format: domain.FormatOpenAIChat, ErrorType: domain.ErrNone, TotalTokens: 50, Cost: 5_000_000, RawCost: 15_000_000, CreatedAt: base.Add(2 * time.Hour)},
 	}
 
 	// 重复 id（3,1,2,1）→ 去重后 [3,1,2]（顺序保持首次出现序）
@@ -154,8 +154,8 @@ func TestGetAccountsUsageWindowFormAndOrdering(t *testing.T) {
 	// 聚合 + 补零：a3（1 行）、a1（2 行）、a2（无记录全 0）
 	g3 := resp.Items[0].Gateway
 	require.Equal(t, int64(1), g3.Requests)
-	require.Equal(t, float64(0.001), g3.CostUsd, "100 毫分 /1e5 = 0.001 USD")
-	require.Equal(t, float64(0.002), g3.RawCostUsd, "200 毫分 /1e5 = 0.002 USD")
+	require.Equal(t, float64(0.001), g3.CostUsd, "1e6 单位 /1e9 = 0.001 USD")
+	require.Equal(t, float64(0.002), g3.RawCostUsd, "2e6 单位 /1e9 = 0.002 USD")
 	require.Equal(t, int64(10), g3.TotalTokens)
 	g1 := resp.Items[1].Gateway
 	require.Equal(t, int64(2), g1.Requests)

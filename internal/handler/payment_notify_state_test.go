@@ -170,7 +170,7 @@ func TestPaymentNotifyExpiredOrderStillCredits(t *testing.T) {
 	require.Equal(t, domain.OrderStatusPaid, snap.Status)
 	require.True(t, snap.HasPaidAt)
 	require.True(t, snap.HasRedemptionCde)
-	require.Equal(t, int64(100_000), balanceOf(t, p))
+	require.Equal(t, int64(1_000_000_000), balanceOf(t, p))
 }
 
 // TestPaymentNotifyClosedOrderAuditsClosed P10/B11：已关单收到成功通知 → 200 fail +
@@ -338,7 +338,7 @@ func TestPaymentNotifyTransientErrorsRetried(t *testing.T) {
 
 		snap := snapshotOrder(t, p, order.ID)
 		require.Equal(t, domain.OrderStatusPaid, snap.Status)
-		require.Equal(t, int64(100_000), balanceOf(t, p), "只入账一次")
+		require.Equal(t, int64(1_000_000_000), balanceOf(t, p), "只入账一次")
 	})
 }
 
@@ -427,8 +427,8 @@ func TestPaymentMethodsOnlySellableChannels(t *testing.T) {
 	require.Contains(t, byType, epay.PayTypeAlipay, "可售渠道必须出现")
 	require.NotContains(t, byType, epay.PayTypeWxpay,
 		"停用渠道/JPY 渠道都不可售——wxpay 只有这两行，必须整项消失")
-	require.Equal(t, int64(6405119), byType[epay.PayTypeAlipay].MaxUsd,
-		"max_usd 必须是**生效**上限（配置 1e7 → 收敛到 (MaxInt64/2)/rate/1e5 = 6405119）")
+	require.Equal(t, int64(10_000_000), byType[epay.PayTypeAlipay].MaxUsd,
+		"max_usd = **配置值**（arithmeticCap 已删：用户配置即真上限，溢出由 128 位乘除兜住）")
 }
 
 // TestPaymentOrderRecordsChosenProvider P19/B45：methods 给的 pay_type 建单后，

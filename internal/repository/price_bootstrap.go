@@ -37,12 +37,15 @@ func (r *PartitionRepo) EnsurePriceVariantsEffectCheck(ctx context.Context) erro
 }
 
 const codexSearchSeedDDL = `INSERT INTO price_entries (model, mode, price_per_call, source, created_at, updated_at)
-VALUES ('codex-search', 'call', 1000, 'manual', NOW(), NOW())
+VALUES ('codex-search', 'call', 10000000, 'manual', NOW(), NOW())
 ON CONFLICT (model) DO NOTHING;`
 
 // EnsureCodexSearchSeed 幂等种子：model='codex-search', mode='call',
-// price_per_call=1000 (毫分=$0.01), source='manual'。litellm 同步守卫天然
-// 不碰 manual 行；管理员删除后内联兜底仍生效。
+// price_per_call=10000000（10,000,000 单位 = $0.01/次；单位 = 1e-9 USD），
+// source='manual'。litellm 同步守卫天然不碰 manual 行；管理员删除后内联兜底仍生效。
+//
+// 单位变更（spec money-unit-scale）必须同批改这里：空库首启的种子行若仍是旧
+// 单位，`codex-search` 会按 1/10000 的价格计费（迁移 0016 只缩放存量行）。
 func (r *PartitionRepo) EnsureCodexSearchSeed(ctx context.Context) error {
 	return r.execDDLTolerateRace(ctx, codexSearchSeedDDL)
 }

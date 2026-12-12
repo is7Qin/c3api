@@ -35,13 +35,13 @@ func TestUpdateBalanceWarningThreshold_DisableClearsOldCooldown(t *testing.T) {
 		PasswordHash:            "hash",
 		Role:                    domain.RoleUser,
 		Status:                  domain.UserStatusActive,
-		BalanceWarningThreshold: 100_000,
+		BalanceWarningThreshold: 1_000_000_000,
 	})
 	require.NoError(t, err)
 
 	cooldown := newBalanceWarningCooldown(t)
 	svc.clearBalanceWarningCooldown = cooldown
-	event := domain.BalanceWarningEvent{EntityID: created.ID, ThresholdMillis: 100_000}
+	event := domain.BalanceWarningEvent{EntityID: created.ID, ThresholdMillis: 1_000_000_000}
 	_, claimed, err := cooldown.TryClaim(ctx, event)
 	require.NoError(t, err)
 	require.True(t, claimed)
@@ -61,13 +61,13 @@ func TestUpdateBalanceWarningThreshold_ChangeClearsOnlyOldCooldown(t *testing.T)
 		PasswordHash:            "hash",
 		Role:                    domain.RoleUser,
 		Status:                  domain.UserStatusActive,
-		BalanceWarningThreshold: 100_000,
+		BalanceWarningThreshold: 1_000_000_000,
 	})
 	require.NoError(t, err)
 	cooldown := newBalanceWarningCooldown(t)
 	svc.clearBalanceWarningCooldown = cooldown
-	oldEvent := domain.BalanceWarningEvent{EntityID: created.ID, ThresholdMillis: 100_000}
-	newEvent := domain.BalanceWarningEvent{EntityID: created.ID, ThresholdMillis: 200_000}
+	oldEvent := domain.BalanceWarningEvent{EntityID: created.ID, ThresholdMillis: 1_000_000_000}
+	newEvent := domain.BalanceWarningEvent{EntityID: created.ID, ThresholdMillis: 2_000_000_000}
 	_, claimed, err := cooldown.TryClaim(ctx, oldEvent)
 	require.NoError(t, err)
 	require.True(t, claimed)
@@ -93,12 +93,12 @@ func TestUpdateBalanceWarningThreshold_SameValueKeepsCooldown(t *testing.T) {
 		PasswordHash:            "hash",
 		Role:                    domain.RoleUser,
 		Status:                  domain.UserStatusActive,
-		BalanceWarningThreshold: 100_000,
+		BalanceWarningThreshold: 1_000_000_000,
 	})
 	require.NoError(t, err)
 	cooldown := newBalanceWarningCooldown(t)
 	svc.clearBalanceWarningCooldown = cooldown
-	event := domain.BalanceWarningEvent{EntityID: created.ID, ThresholdMillis: 100_000}
+	event := domain.BalanceWarningEvent{EntityID: created.ID, ThresholdMillis: 1_000_000_000}
 	_, claimed, err := cooldown.TryClaim(ctx, event)
 	require.NoError(t, err)
 	require.True(t, claimed)
@@ -118,7 +118,7 @@ func TestUpdateBalanceWarningThreshold_CleanupFailureDoesNotFailUpdate(t *testin
 		PasswordHash:            "hash",
 		Role:                    domain.RoleUser,
 		Status:                  domain.UserStatusActive,
-		BalanceWarningThreshold: 100_000,
+		BalanceWarningThreshold: 1_000_000_000,
 	})
 	require.NoError(t, err)
 	var cleanupCalls int

@@ -98,7 +98,7 @@ func ClipLogPage[T any](page []T, limit int, id func(T) *int64) ([]T, *int64) {
 	return page, nil
 }
 
-// FormatMinor 最小单位（渠道币种分 / 余额毫分）→ 两位小数定点串（`%d.%02d`）。
+// FormatMinor 最小单位（渠道币种分 / 余额单位）→ 两位小数定点串（`%d.%02d`）。
 //
 // 支付网关契约面（spec 支付网关 §7-1）**禁止**让钱经过 float：服务端全程整数
 // 换算，只在响应边界格式化。管理面与用户面同款输出，故下沉到本包而不是各面
@@ -121,7 +121,7 @@ func FormatRateMicro(micro int64) string {
 	return fmt.Sprintf("%s%d.%06d", sign, micro/1_000_000, micro%1_000_000)
 }
 
-// FormatUSDFromMilli 余额毫分 → USD 定点串。1 USD = 100,000 毫分 = 100 分，
+// FormatUSDFromMilli 余额单位 → USD 定点串。1 USD = 1e9 单位 = 100 分，
 // 故先整除 1000 折成"分"再共用 FormatMinor（支付订单的 credit_milli 恒是
 // usd_cents*1000，整除无损；全程整数，绝不经 float）。
 func FormatUSDFromMilli(creditMilli int64) string {

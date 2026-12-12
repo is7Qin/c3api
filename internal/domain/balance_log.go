@@ -36,8 +36,8 @@ func (s BalanceLogSource) Valid() bool {
 type BalanceLog struct {
 	ID           int64
 	UserID       int64
-	Amount       int64 // 毫分，有符号：+ 增加 / - 减少
-	BalanceAfter int64 // 变更后 users.balance 快照（毫分）
+	Amount       int64 // 单位，有符号：+ 增加 / - 减少
+	BalanceAfter int64 // 变更后 users.balance 快照（单位）
 	Source       BalanceLogSource
 	OperatorID   int64   // 0 = 系统/用户自助；>0 = platform_admin 用户 id
 	Note         *string // 附加说明（兑换→兑换码文本；其余可空）

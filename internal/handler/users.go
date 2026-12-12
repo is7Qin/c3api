@@ -13,7 +13,7 @@ import (
 )
 
 // 用户管理面（/api/admin/users）：余额字段在 API 边界换算 USD float64（内部存储
-// 毫分——1 USD = 100,000 毫分；usdToMillis/millisToUSD）。价格倍率按组
+// 单位——1 USD = 1e9 单位；usdToMillis/millisToUSD）。价格倍率按组
 // 经 /api/admin/groups/{id}/assignments 的 multipliers 设置，用户
 // 本体无倍率字段。
 
@@ -42,7 +42,7 @@ func (h *AdminAPI) GetUsers(w http.ResponseWriter, r *http.Request, params GetUs
 }
 
 // PostUsers 创建用户（platform_admin 专属；email 唯一/密码长度校验在
-// service；balance 输入 USD 换算毫分，ServerInterface）。
+// service；balance 输入 USD 换算单位，ServerInterface）。
 func (h *AdminAPI) PostUsers(w http.ResponseWriter, r *http.Request) {
 	var in UserCreate
 	if err := httpface.Decode(r, &in); err != nil {

@@ -53,7 +53,7 @@ func TestPaymentPayURLVerifiesWithMerchantPublicKey(t *testing.T) {
 	require.Equal(t, paymentMainAccount, order.AccountKey)
 	require.Equal(t, "CNY", order.Currency)
 	require.Equal(t, int64(7_200_000), order.RateMicro)
-	require.Equal(t, int64(115_000), order.CreditMilli, "1.15 USD = 115 分 = 115,000 毫分")
+	require.Equal(t, int64(1_150_000_000), order.CreditMilli, "1.15 USD = 115 分 = 1.15e9 单位（1 分 = 1e7 单位）")
 	require.Equal(t, int64(828), order.PayMinor, "1.15 USD @7.2 = 8.28 CNY = 828 分（half-up）")
 	require.False(t, order.ExpiresAt.IsZero())
 	require.True(t, order.ExpiresAt.After(order.CreatedAt))
@@ -128,7 +128,7 @@ func TestPaymentNotifyExtensionFieldIsSigned(t *testing.T) {
 	stored, err := p.store.GetOrderByID(t.Context(), order.ID)
 	require.NoError(t, err)
 	require.Equal(t, domain.OrderStatusPaid, stored.Status)
-	require.Equal(t, int64(100_000), balanceOf(t, p))
+	require.Equal(t, int64(1_000_000_000), balanceOf(t, p))
 }
 
 // TestPaymentOrderSnapshotIsImmutable P13/B15：改渠道汇率后查旧单 → 快照不变
@@ -173,7 +173,7 @@ func TestPaymentCreditUsesCreditMilliNotPayMinor(t *testing.T) {
 	require.Equal(t, "success", rec.Body.String())
 
 	require.Equal(t, int64(1000), balanceOf(t, p),
-		"入账必须等于 credit_milli（1000 毫分），不是 pay_minor×rate 反算的 1059")
+		"入账必须等于订单快照 credit_milli（本夹具显式播 1000），不是 pay_minor×rate 反算的 1059")
 	require.Equal(t, int64(4), order.PayMinor)
 }
 
@@ -189,7 +189,7 @@ func TestPaymentCreditHalfUpRounding(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Equal(t, "success", rec.Body.String())
 
-	require.Equal(t, int64(16_000), balanceOf(t, p), "入账 16000 毫分（不是 115）")
+	require.Equal(t, int64(16_000), balanceOf(t, p), "入账 = 订单快照 credit_milli（本夹具显式播 16000，不是 115）")
 	stored, err := p.store.GetOrderByID(t.Context(), order.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(115), stored.PayMinor)

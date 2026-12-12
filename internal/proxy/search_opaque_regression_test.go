@@ -200,7 +200,7 @@ func TestSearchOpaqueMappingRegression(t *testing.T) {
 		require.Len(t, store.logs, 1)
 		require.Equal(t, "", store.logs[0].MappedModel, "codex 路径同样透明")
 		require.Equal(t, int64(1), store.logs[0].CallCount)
-		require.Equal(t, int64(1000), store.logs[0].Cost, "codex-search 默认按次价 1000")
+		require.Equal(t, int64(10_000_000), store.logs[0].Cost, "codex-search 默认按次价 1e7")
 	})
 
 	t.Run("billing_fixed_codex_search_never_uses_mapped_price", func(t *testing.T) {

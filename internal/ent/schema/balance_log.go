@@ -25,8 +25,8 @@ func (BalanceLog) Fields() []ent.Field {
 	return []ent.Field{
 		field.Int64("id"),
 		field.Int64("user_id"),       // 归属用户（普通列，无 FK 边）
-		field.Int64("amount"),        // 有符号毫分：+ 增加 / - 减少（1 USD = 100,000 毫分）
-		field.Int64("balance_after"), // 变更后 users.balance 快照（毫分）
+		field.Int64("amount"),        // 有符号单位：+ 增加 / - 减少（1 USD = 1e9 单位）
+		field.Int64("balance_after"), // 变更后 users.balance 快照（单位）
 		field.Enum("source").Values("signup_default", "admin_create", "admin_adjust", "redemption"),
 		field.Int64("operator_id").Default(0),      // 0 = 系统/用户自助；>0 = platform_admin 用户 id（静态 admin token 路径 → 0）
 		field.String("note").Optional().Nillable(), // 附加说明（兑换→兑换码文本；其余可空）

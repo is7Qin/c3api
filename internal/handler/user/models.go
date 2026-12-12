@@ -66,7 +66,7 @@ func (h *UserAPI) GetUserModels(w http.ResponseWriter, r *http.Request) {
 // toAPICatalogModel 模型展示数据 → 契约类型（Mode + 价格分量 + 条件变体）。
 // pd.Entry 缺（无价模型）→ Mode/价格字段全 null（前端 —）；变体仍透出（异源
 // 情形：有变体无 entry）。单位：token/图像 token 价 = USD/1M，按次 = USD/次，
-// 按张 = USD/张（毫分 → USD 经 httpface 共享换算）。
+// 按张 = USD/张（单位 → USD 经 httpface 共享换算）。
 func toAPICatalogModel(name string, pd service.PriceDisplay) CatalogModel {
 	m := CatalogModel{
 		Model:    name,
@@ -75,15 +75,15 @@ func toAPICatalogModel(name string, pd service.PriceDisplay) CatalogModel {
 	if e := pd.Entry; e != nil {
 		mode := string(e.Mode)
 		m.Mode = &mode
-		m.InputPerM = httpface.MillisToUSDPtr(e.InputPerM)
-		m.OutputPerM = httpface.MillisToUSDPtr(e.OutputPerM)
-		m.CacheReadPerM = httpface.MillisToUSDPtr(e.CacheReadPerM)
-		m.CacheWritePerM = httpface.MillisToUSDPtr(e.CacheWritePerM)
-		m.CacheWrite1hPerM = httpface.MillisToUSDPtr(e.CacheWrite1hPerM)
-		m.PricePerCall = httpface.MillisToUSDPtr(e.PricePerCall)
-		m.ImgInTokPerM = httpface.MillisToUSDPtr(e.ImgInTokPerM)
-		m.ImgOutTokPerM = httpface.MillisToUSDPtr(e.ImgOutTokPerM)
-		m.PricePerImage = httpface.MillisToUSDPtr(e.PricePerImage)
+		m.InputPerM = httpface.UnitsToUSDPtr(e.InputPerM)
+		m.OutputPerM = httpface.UnitsToUSDPtr(e.OutputPerM)
+		m.CacheReadPerM = httpface.UnitsToUSDPtr(e.CacheReadPerM)
+		m.CacheWritePerM = httpface.UnitsToUSDPtr(e.CacheWritePerM)
+		m.CacheWrite1hPerM = httpface.UnitsToUSDPtr(e.CacheWrite1hPerM)
+		m.PricePerCall = httpface.UnitsToUSDPtr(e.PricePerCall)
+		m.ImgInTokPerM = httpface.UnitsToUSDPtr(e.ImgInTokPerM)
+		m.ImgOutTokPerM = httpface.UnitsToUSDPtr(e.ImgOutTokPerM)
+		m.PricePerImage = httpface.UnitsToUSDPtr(e.PricePerImage)
 		m.Provider = e.Provider // 自由字符串，不做 enum 校验
 		m.SupportsPromptCaching = e.SupportsPromptCaching
 	}
@@ -106,13 +106,13 @@ func toAPICatalogVariant(v *domain.PriceVariant) CatalogVariant {
 		TimeEnd:              v.TimeEnd,
 		DowMask:              v.DowMask,
 		Multiplier:           httpface.MultBPToNormal(v.MultBP),
-		SetInputPerM:         httpface.MillisToUSDPtr(v.SetInputPerM),
-		SetOutputPerM:        httpface.MillisToUSDPtr(v.SetOutputPerM),
-		SetCacheReadPerM:     httpface.MillisToUSDPtr(v.SetCacheReadPerM),
-		SetCacheCreationPerM: httpface.MillisToUSDPtr(v.SetCacheCreationPerM),
-		SetPricePerCall:      httpface.MillisToUSDPtr(v.SetPricePerCall),
-		SetImgInTokPerM:      httpface.MillisToUSDPtr(v.SetImgInTokPerM),
-		SetImgOutTokPerM:     httpface.MillisToUSDPtr(v.SetImgOutTokPerM),
-		SetPricePerImage:     httpface.MillisToUSDPtr(v.SetPricePerImage),
+		SetInputPerM:         httpface.UnitsToUSDPtr(v.SetInputPerM),
+		SetOutputPerM:        httpface.UnitsToUSDPtr(v.SetOutputPerM),
+		SetCacheReadPerM:     httpface.UnitsToUSDPtr(v.SetCacheReadPerM),
+		SetCacheCreationPerM: httpface.UnitsToUSDPtr(v.SetCacheCreationPerM),
+		SetPricePerCall:      httpface.UnitsToUSDPtr(v.SetPricePerCall),
+		SetImgInTokPerM:      httpface.UnitsToUSDPtr(v.SetImgInTokPerM),
+		SetImgOutTokPerM:     httpface.UnitsToUSDPtr(v.SetImgOutTokPerM),
+		SetPricePerImage:     httpface.UnitsToUSDPtr(v.SetPricePerImage),
 	}
 }

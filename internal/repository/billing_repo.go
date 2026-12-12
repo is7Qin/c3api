@@ -29,7 +29,7 @@ import (
 const settleTimeout = 10 * time.Second
 
 // BillingRepo 计费仓库：三车道结算语句载体（SettleBalanceBatch/SettleFefoBatch，
-// 全毫分直接扣减——1 USD = 100,000 毫分，零换算零取整误差）。
+// 全单位直接扣减——1 USD = 1e9 单位，零换算零取整误差）。
 //
 // 双事务载体（形态沿袭热点修复 A，载体差异收敛到 settleTx 双适配）：
 //   - pool != nil（生产 NewWithPG 装配）→ pgx 直连事务

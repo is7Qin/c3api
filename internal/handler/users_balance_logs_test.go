@@ -56,7 +56,7 @@ func seedBalanceLogs(t *testing.T, store *fakeStore, userID, n int64) {
 	for i := int64(1); i <= n; i++ {
 		note := "n"
 		store.balanceLogs = append(store.balanceLogs, &domain.BalanceLog{
-			ID: i, UserID: userID, Amount: i * 100, BalanceAfter: i * 100,
+			ID: i, UserID: userID, Amount: i * 1_000_000, BalanceAfter: i * 1_000_000,
 			Source: domain.BalanceSourceAdminAdjust, OperatorID: 0, Note: &note,
 		})
 	}
@@ -80,7 +80,7 @@ func TestGetUsersIdBalanceLogs(t *testing.T) {
 	require.Len(t, body.Rows, 2)
 	// id DESC：id=3（amount 300）在前。
 	require.Equal(t, int64(3), body.Rows[0].ID)
-	require.InDelta(t, 0.003, body.Rows[0].Amount, 1e-12, "300 毫分 → 0.003 USD")
+	require.InDelta(t, 0.003, body.Rows[0].Amount, 1e-12, "3e6 单位 → 0.003 USD")
 
 	// offset 越界 → 空 rows，total 不变。
 	rec = do(http.MethodGet, "/api/admin/users/"+itoa(u.ID)+"/balance-logs?offset=99", "admin-tok")
@@ -107,11 +107,11 @@ func TestGetUsersIdBalanceLogs(t *testing.T) {
 	require.Equal(t, 400, rec.Code, "非法参数格式 → 400: %s", rec.Body.String())
 }
 
-// TestToAPIBalanceLog 换算：有符号毫分 → USD；Source/Note/OperatorID 透传。
+// TestToAPIBalanceLog 换算：有符号单位 → USD；Source/Note/OperatorID 透传。
 func TestToAPIBalanceLog(t *testing.T) {
 	note := "ABC-1234"
 	l := &domain.BalanceLog{
-		ID: 5, UserID: 7, Amount: -300, BalanceAfter: 700,
+		ID: 5, UserID: 7, Amount: -3_000_000, BalanceAfter: 7_000_000,
 		Source: domain.BalanceSourceRedemption, OperatorID: 42, Note: &note,
 	}
 	api := toAPIBalanceLog(l)

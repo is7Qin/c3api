@@ -333,7 +333,7 @@ func TestSearchFunctionPriceDefaultFallback(t *testing.T) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	require.Len(t, store.logs, 1)
-	require.Equal(t, int64(1000), store.logs[0].Cost, "默认兜底 1000 毫分（$0.01/次）——非 0 计费")
+	require.Equal(t, int64(10_000_000), store.logs[0].Cost, "默认兜底 1e7 单位（$0.01/次）——非 0 计费")
 }
 
 // TestProxyQuotaDeductedBySearchDefaultPrice 跨路径回归：search 端点
@@ -357,7 +357,7 @@ func TestProxyQuotaDeductedBySearchDefaultPrice(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	// Then
-	require.Equal(t, int64(1000), probe.consumed(), "search 按默认按次价 Cost 扣额度（1000 毫分）")
+	require.Equal(t, int64(10_000_000), probe.consumed(), "search 按默认按次价 Cost 扣额度（1e7 单位）")
 	require.NoError(t, p.rec.Close(context.Background()))
 }
 
@@ -402,7 +402,7 @@ func TestSearchCodexPathPassthrough(t *testing.T) {
 			require.Len(t, store.logs, 1)
 			require.Equal(t, domain.FormatOpenAISearch, store.logs[0].Format)
 			require.Equal(t, int64(1), store.logs[0].CallCount)
-			require.Equal(t, int64(1000), store.logs[0].Cost, "默认兜底按次价（SDK 路径同样落账）")
+			require.Equal(t, int64(10_000_000), store.logs[0].Cost, "默认兜底按次价（SDK 路径同样落账）")
 		})
 	}
 }

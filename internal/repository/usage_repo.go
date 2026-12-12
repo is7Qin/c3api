@@ -81,15 +81,15 @@ func mapPartitionError(err error) error {
 // buildUsageLogCreate 构建单条 usagelog 插入构建器（单写点：usage flusher
 // InsertBatch 是 usage_logs 唯一写者——计费游标消费面只翻 billed/overdraft，
 // 不再插日志）。
-// 计费列：Cost 毫分（0 = 未计费/错误路径）；BillingTier 空 = 未计费
+// 计费列：Cost 单位（0 = 未计费/错误路径）；BillingTier 空 = 未计费
 // 路径（落库 NULL）；AboveHit/Overdraft 布尔直接落。RawCost（spec 2026-08-18）
 // 乘倍率前原始成本——恒落（对齐 SetCost，ent 缺省 0 无妨），列序与 COPY
 // 列清单 usageLogCopyColumns 一致（两路径列集合锚定）。
 // 时间/价格快照列（nil = NULL 落库，SQL 不写该列）：TTFTMS 首 token 时间毫秒
-// （非流式/失败路径 nil）；Price*Millis 每 M token 毫分单价快照（未计费路径
+// （非流式/失败路径 nil）；Price*Millis 每 M token 单位单价快照（未计费路径
 // /无该分量 nil）。
 // 统一计费模型功能调用分量（spec 2026-08-13）：CallCount 直接落（0 默认——
-// 图片生成 = 张数、search = 1）；PricePerCallMillis **毫分/单元**（search 每次
+// 图片生成 = 张数、search = 1）；PricePerCallMillis **单位/单元**（search 每次
 // /图片每张，例外单位——per-call 计费不走 /1e6 除法，同原 price_per_image
 // _millis 语义）——nil = NULL 落库。原图片 6 列已删：image token 并入
 // InputTokens/OutputTokens（TotalTokens 口径见 buildLog——gross 输入 + 输出；
@@ -311,7 +311,7 @@ func (r *UsageRepo) QueryUsages(ctx context.Context, q UsageQuery) ([]*domain.Us
 // 统一 usage API spec 2026-08-18）：单连接单查询，`ANY($1)` 100 ids 参数数组
 // 规模内 + created_at 半开区间 [from, to)（分区键——RANGE 分区剪枝 + 既有
 // account_id/created_at 索引）。SQL 侧 GROUP BY 聚合（形态：服务端
-// 聚合，不拉全行客户端算）；SUM 毫分 int64 原样（USD 换算在 handler 展示
+// 聚合，不拉全行客户端算）；SUM 单位 int64 原样（USD 换算在 handler 展示
 // 边界）。返回 map[account_id]agg——无记录账号无键（补零由 service 层按 ids
 // 全量组装）。pool 未注入（New 构造）→ 显式错误（与 StatRepo 同纪律）。
 // 数量防御：>usageAggMaxAccountIDs → 显式错误（防御 handler 之外调用

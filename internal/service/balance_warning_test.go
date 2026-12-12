@@ -49,16 +49,16 @@ func TestBalanceWarningThreshold_ValidationAndConversion(t *testing.T) {
 	u, err := fs.CreateUser(ctx, &domain.User{Email: "a@example.com", PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive, MaxConcurrency: 0, Balance: 100000})
 	require.NoError(t, err)
 
-	// Positive valid: 2.5 USD => 250000 millis
+	// Positive valid: 2.5 USD => 2.5e9 单位
 	updated, err := svc.UpdateBalanceWarningThreshold(ctx, u.ID, 2.5)
 	require.NoError(t, err)
-	require.Equal(t, int64(250000), updated.BalanceWarningThreshold)
+	require.Equal(t, int64(2_500_000_000), updated.BalanceWarningThreshold)
 	require.Equal(t, 1, inv.users, "invalidate Users must be called")
 
 	// Get returns same
 	millis, err := svc.GetBalanceWarningThreshold(ctx, u.ID)
 	require.NoError(t, err)
-	require.Equal(t, int64(250000), millis)
+	require.Equal(t, int64(2_500_000_000), millis)
 
 	// Disable: 0 clears value
 	updated, err = svc.UpdateBalanceWarningThreshold(ctx, u.ID, 0)
@@ -69,7 +69,7 @@ func TestBalanceWarningThreshold_ValidationAndConversion(t *testing.T) {
 	require.Equal(t, int64(0), millis)
 
 	// Positive that rounds to zero must be rejected
-	_, err = svc.UpdateBalanceWarningThreshold(ctx, u.ID, 0.000001) // 0.1 millis => rounds to 0
+	_, err = svc.UpdateBalanceWarningThreshold(ctx, u.ID, 0.0000000001) // 0.1 单位 => rounds to 0
 	require.ErrorIs(t, err, ErrInvalidInput)
 
 	// Negative rejected
@@ -89,8 +89,8 @@ func TestBalanceWarningThreshold_ValidationAndConversion(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(0), fs.users[u.ID].BalanceWarningThreshold)
 
-	// Small positive valid that rounds to 1 millis (0.00001 USD = 1 millis)
-	updated, err = svc.UpdateBalanceWarningThreshold(ctx, u.ID, 0.00001)
+	// Small positive valid that rounds to 1 单位（1e-9 USD = 1 单位）
+	updated, err = svc.UpdateBalanceWarningThreshold(ctx, u.ID, 0.000000001)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), updated.BalanceWarningThreshold)
 }
@@ -176,12 +176,13 @@ func TestBalanceWarningThreshold_Overflow(t *testing.T) {
 	ctx := context.Background()
 	u, err := fs.CreateUser(ctx, &domain.User{Email: "ov@example.com", PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive})
 	require.NoError(t, err)
-	over := float64(math.MaxInt64)/1e5 + 100000
+	over := float64(math.MaxInt64)/float64(domain.MoneyUnitsPerUSD) + 100000
 	_, err = svc.UpdateBalanceWarningThreshold(ctx, u.ID, over)
 	require.ErrorIs(t, err, ErrInvalidInput)
 	require.NotContains(t, err.Error(), "ov@example.com")
 	// safe valid well within range
-	_, err = svc.UpdateBalanceWarningThreshold(ctx, u.ID, 1e12)
+	// 新单位下 int64 可表示范围 ≈ 9.22e9 USD —— 1e8 USD 仍安全可表示。
+	_, err = svc.UpdateBalanceWarningThreshold(ctx, u.ID, 1e8)
 	require.NoError(t, err)
 	// also check that 1e20 is rejected (far overflow)
 	_, err = svc.UpdateBalanceWarningThreshold(ctx, u.ID, 1e20)

@@ -640,7 +640,7 @@ func TestToolCountClampPerAttempt(t *testing.T) {
 			require.Equal(t, domain.MaxToolCallCountPerAttempt, l.CallCount, "每类钳到 10_000")
 			require.Equal(t, domain.MaxToolCallCountPerAttempt, l.ToolCalls.WebSearch)
 			p.applyBilling(l)
-			require.Equal(t, int64(1e7), l.Cost, "10_000 × 1000 毫分 = 1e7")
+			require.Equal(t, int64(1e11), l.Cost, "10_000 × 1e7 单位 = 1e11")
 		})
 	}
 }
@@ -657,7 +657,7 @@ func TestAnthropicToolCountClamped(t *testing.T) {
 		usageTuple{tools: domain.ToolCallCounts{WebSearch: 1e12}}, time.Now())
 	require.Equal(t, domain.MaxToolCallCountPerAttempt, l.CallCount)
 	p.applyBilling(l)
-	require.Equal(t, int64(1e7), l.Cost)
+	require.Equal(t, int64(1e11), l.Cost)
 }
 
 // --- reset 保留图片门 ---

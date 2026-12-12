@@ -424,7 +424,7 @@ type BatchRow struct {
 // UIDCredit 单供应商本批记账增量（§5.2 阶段 C 输入；uid 升序 = 锁序）。
 type UIDCredit struct {
 	UID         int64
-	Earn        int64 // Σ earn（毫分）
+	Earn        int64 // Σ earn（单位）
 	ToFrozen    int64 // 入 chunks 额（freeze_hours>0 时 = Earn；=0 时不写 chunks）
 	ToAvailable int64 // 直接入 available 额
 }

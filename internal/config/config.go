@@ -145,7 +145,7 @@ type ProxyConfig struct {
 	// 退回原 UserMaxConc）。
 	LowBalanceMaxConcurrency int `koanf:"low_balance_max_concurrency"`
 	// LowBalanceThresholdUSD 触发阈值（USD，默认 10）；余额严格小于它时把
-	// 用户级并发上限钳为 LowBalanceMaxConcurrency。派生毫分 = ×1e5 取整。
+	// 用户级并发上限钳为 LowBalanceMaxConcurrency。派生单位 = USDToUnits（×1e9）取整。
 	LowBalanceThresholdUSD float64 `koanf:"low_balance_threshold_usd"`
 	// StreamKeepaliveInterval 客户端 SSE 无业务输出时的保活注释间隔
 	// （默认 10s；0 = 关闭通用定时心跳）。仅网关新增/维护的注释受控——

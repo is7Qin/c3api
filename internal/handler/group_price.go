@@ -5,7 +5,7 @@
 package handler
 
 // group_price.go：分组级价格覆盖的管理面 4 端点（spec group-price-override §9.1 /
-// §7.5）。只做 HTTP 边界：严格解码、单位换算复用 convert.go（USD 正常值 ↔ 毫分/
+// §7.5）。只做 HTTP 边界：严格解码、单位换算复用 convert.go（USD 正常值 ↔ 单位/
 // 万分数）、响应 PascalCase 投影；判定顺序、校验矩阵、上限、404/400 语义全部在
 // service（唯一权威）。
 //
