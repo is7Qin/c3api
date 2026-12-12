@@ -162,7 +162,9 @@ export function formatUnitPriceUSD(units: number): string {
   return `$${trimZeros(usd >= 0.01 ? usd.toFixed(4) : usd.toFixed(6))}`
 }
 
-// 每 M token 单价（单位/1M）→ `$0.0060/M`。
+// 每 M token 单价（**单位**/1M）→ `$0.006/M`（口径同 `formatUnitPriceUSD`：≥$0.01 四位、
+// 否则六位，均去尾零）。与 `formatPricePerMillion` 的区别只在入参域：这里收单位，那里收
+// 已经是 USD 的 API 值。
 export function formatPerMillionPriceUSD(units: number): string {
   return `${formatUnitPriceUSD(units)}/M`
 }
@@ -225,10 +227,12 @@ export function parseQuotaUSD(raw: string): number | null {
   return Number.isSafeInteger(units) ? units : null
 }
 
-// 每百万 token 价格：USD/1M tokens 正常值直接展示（API 边界已换算，内部存储毫分），
-// 如 3.5 → $3.5000/M；空值显示 —（0 = 免费价，照常展示 $0.0000/M）。
+// 每百万 token 价格：USD/1M tokens 正常值直接展示（API 边界已换算，内部按 1e-9 USD
+// 单位存储），如 3.5 → $3.5/M、0.006 → $0.006/M、6e-7 → $0.0000006/M。
+// 口径与其它金额 formatter 一致：**9 位去尾零**（`toFixed(4)` 会把 $6e-7 抹成
+// $0.0000）；空值显示 —（0 是免费价，照常展示 $0/M）。
 export function formatPricePerMillion(c?: number | null): string {
-  return c == null ? '—' : `$${c.toFixed(4)}/M`
+  return c == null ? '—' : `$${trimZeros(c.toFixed(UNIT_DECIMALS))}/M`
 }
 
 // 行内 token 紧凑格式：K/M/B 分级（1 位小数去尾零），<1000 原始值。

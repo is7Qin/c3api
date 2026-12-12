@@ -209,9 +209,19 @@ and only then upgrade to this release. Adoption is always explicit; the process 
 a database on its own.
 
 **Rollback**: `helm rollback` / redeploying the previous image rolls back code only, never
-the schema (expand-only keeps the old binary able to read the new database). Dropping schema
-needs `-migrate down -allow-destructive` (the data goes with it), and every old pod must be
-gone first.
+the schema. For *schema* migrations that is safe: expand-only keeps the old binary able to
+read the new database. Dropping schema needs `-migrate down -allow-destructive` (the data
+goes with it), and every old pod must be gone first.
+
+> ⚠ **Data migrations are the exception — never roll the image back before `-migrate down`.**
+> A release whose migration rescales existing data (e.g. `0016_money_unit_scale`, which
+> moved every amount column from 1e-5 to 1e-9 USD) leaves the schema *byte-identical*, so
+> nothing rejects the old binary: it starts, `/readyz` is green, and it reads every amount in
+> the old unit — every balance, order and cost off by 10000×, silently. `kubectl rollout undo`
+> and `helm rollback --no-hooks` are exactly that rollback. Order matters: scale to 0 →
+> `-migrate down -allow-destructive` → old image, or simply deploy the newer image instead.
+> See [the rollback prohibition in the chart README](deploy/helm/README.md#rollback) for the
+> signal to look for and the full procedure.
 
 ### GC tuning (optional, default off)
 

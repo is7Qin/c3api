@@ -410,9 +410,10 @@ export function PriceVariantEditorDialog({
   // 实时预览最终价（倍率态，pricing 页口径）
   const previewMultVal = Number(multiplierStr)
   const previewMultValid = multiplierStr !== '' && Number.isFinite(previewMultVal) && previewMultVal >= 0 && previewMultVal <= 10
-  // 预览值是 **USD/1M tokens**（API 边界已由 `millisToUSDPtr` 换算），因此按该口径格式化：
-  // 手写 `toFixed(4)` 既没有 $ 也没有 /M，且小于 $0.0001/M 时一律显示 0.0000
-  // （新单位下小额是常态，spec money-unit-scale §8 的同一类显示 bug）。
+  // 预览值是 **USD/1M tokens**（API 的 `input_per_m` 就是 USD，服务端边界用
+  // `httpface.UnitsToUSD` 换算），因此按该口径格式化：手写 `toFixed(4)` 既没有 $
+  // 也没有 /M，且小于 $0.0001/M 时一律显示 0.0000（新单位下小额是常态，spec
+  // money-unit-scale §8 的同一类显示 bug）；`formatPricePerMillion` 是 9 位去尾零。
   const previewInput = previewMultValid && baseEntry?.InputPerM != null ? (baseEntry.InputPerM * previewMultVal) : null
   const previewOutput = previewMultValid && baseEntry?.OutputPerM != null ? (baseEntry.OutputPerM * previewMultVal) : null
 

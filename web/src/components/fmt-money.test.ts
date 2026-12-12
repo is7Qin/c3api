@@ -21,6 +21,7 @@ import {
   fmtUSD,
   formatCost,
   formatPerMillionPriceUSD,
+  formatPricePerMillion,
   formatQuotaMillis,
   formatUSD,
   formatUnitPriceUSD,
@@ -50,6 +51,16 @@ describe('金额：单位 = 1e-9 USD', () => {
     assert.equal(formatUSD(3.25), '$3.25')
     assert.equal(formatUSD(0), '—')
     assert.equal(formatUSD(null), '—')
+  })
+
+  it('★ formatPricePerMillion 同样是 9 位去尾零（$6e-7/M 不抹成 $0.0000/M）', () => {
+    assert.equal(formatPricePerMillion(3.5), '$3.5/M')
+    assert.equal(formatPricePerMillion(0.006), '$0.006/M')
+    // 旧实现 `toFixed(4)` 在这里渲染 "$0.0000/M"：小额价与「免费」不可区分。
+    assert.equal(formatPricePerMillion(0.0000006), '$0.0000006/M')
+    assert.equal(formatPricePerMillion(0), '$0/M')
+    assert.equal(formatPricePerMillion(null), '—')
+    assert.equal(formatPricePerMillion(undefined), '—')
   })
 
   it('fmtUSD 是无省略的核心（余额变动额的 +$/-$ 前缀在调用方拼）', () => {

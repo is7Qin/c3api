@@ -198,9 +198,17 @@ docker compose run --rm app -migrate adopt --snapshot 0001
 
 然后才升到本版。收养是显式动作，进程永不自动收养。
 
-**回滚**：`helm rollback` / 换回旧镜像只回代码、不回库（expand-only 保证旧代码能读新库）。
-要拆 schema 才需要 `-migrate down -allow-destructive`（数据随之丢弃），且执行前先确认旧版本
-pod 已全部退出。
+**回滚**：`helm rollback` / 换回旧镜像只回代码、不回库。对**只扩 schema** 的迁移这是
+安全的（expand-only 保证旧代码能读新库）；要拆 schema 才需要 `-migrate down
+-allow-destructive`（数据随之丢弃），且执行前先确认旧版本 pod 已全部退出。
+
+> ⚠ **数据迁移是例外：`-migrate down` 之前禁止回镜像。** 有的迁移不改变 schema、只把
+> 存量数据换算到新口径（如 `0016_money_unit_scale` 把每个金额列从 1e-5 抬到 1e-9 USD）：
+> 旧二进制不会被任何检查拦住——它照常启动、`/readyz` 绿、把每个金额按旧单位读出来，全部
+> 余额/订单/成本静默差 10000 倍。`kubectl rollout undo`、`helm rollback --no-hooks` 都算
+> 「回镜像」。顺序：缩到 0 → `-migrate down -allow-destructive` → 旧镜像；或者干脆直接上
+> 新镜像。判据与完整流程见
+> [chart README 的回滚禁令](deploy/helm/README.md#rollback)。
 
 ## 许可
 
