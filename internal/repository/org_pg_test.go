@@ -147,6 +147,58 @@ func TestPGOrgReplaceGroupAssignments(t *testing.T) {
 	require.Empty(t, mults)
 }
 
+// TestPGOrgSoftDeletedGroupAssignmentRing 软删组 × 组织授予的读写死环（Z1）：
+//   - 组软删后，管理面读面（ListOrgGroupAssignments = GET 详情的唯一授予来源）
+//     不再返回该行——否则编辑器整份回写会撞写面 getGroupLive 的 400，该组织的
+//     授予永远存不了；
+//   - 替换写的撤销差集读同一窄化集合 ⇒ 软删组的存量行**不被静默删除**（P3
+//     对账/审计需要），替换其他组、以及纯存量场景的整份保存都成功。
+func TestPGOrgSoftDeletedGroupAssignmentRing(t *testing.T) {
+	f := newPGOrgFixture(t)
+	ctx := context.Background()
+	live, err := f.repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-live", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 15000,
+	})
+	require.NoError(t, err)
+	doomed, err := f.repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-doomed", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 15000,
+	})
+	require.NoError(t, err)
+	discount := 9000
+	f.replaceAssignments(t, []*domain.OrgGroupAssignment{
+		{GroupID: live.ID}, {GroupID: doomed.ID, PriceMultiplier: &discount},
+	})
+	require.NoError(t, f.repos.Groups.DeleteGroup(ctx, doomed.ID), "组软删（行保留，授予行也不清）")
+
+	// ① 读面不返回软删组：GET 详情的授予列表因此不会把该死行带回编辑器。
+	cur, err := f.repos.ListOrgGroupAssignments(ctx, f.org.ID)
+	require.NoError(t, err)
+	require.Len(t, cur, 1, "管理面读面只给活组的授予行（与写面资格同判据）")
+	require.Equal(t, live.ID, cur[0].GroupID)
+
+	// ② 软删组存在时替换**其他**组必须成功。
+	half := 5000
+	post := f.replaceAssignments(t, []*domain.OrgGroupAssignment{{GroupID: live.ID, PriceMultiplier: &half}})
+	require.Len(t, post, 1)
+	require.Equal(t, live.ID, post[0].GroupID)
+	require.Equal(t, 5000, *post[0].PriceMultiplier)
+
+	// ③ 纯存量场景：可见授予集为空（GET 回显空列表）时保存空列表照样成功。
+	require.Empty(t, f.replaceAssignments(t, nil), "空列表 = 清空可见授予（软删组的存量行不算可见）")
+
+	// 历史行仍在：直连行数锚定「没有被 DELETE」，billing 装载器（冻结形状、不
+	// JOIN groups）是第二个观察面。
+	conn := pgSharedConn(t)
+	var n int
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT count(*) FROM public.org_group_assignments WHERE org_id = $1 AND group_id = $2`,
+		f.org.ID, doomed.ID).Scan(&n))
+	require.Equal(t, 1, n, "软删组的存量授予行必须保留（P3 对账），不得被替换写静默删除")
+	mults, err := f.repos.LoadOrgGroupMultipliers(ctx)
+	require.NoError(t, err)
+	require.Contains(t, mults, domain.OrgGroupGrant{OrgID: f.org.ID, GroupID: doomed.ID, Mult: discount})
+}
+
 // TestPGOrgLoadPolicyDisabled 装载器把 `status='active'` 折成 orgActive：组织
 // disabled ⇒ orgActive=false（kill switch 与付款决议同源）。
 func TestPGOrgLoadPolicyDisabled(t *testing.T) {

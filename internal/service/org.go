@@ -85,6 +85,11 @@ func (s *Service) ListOrganizations(ctx context.Context) ([]*domain.Organization
 // GetOrganization 组织详情（GET /api/admin/organizations/{id}）：组织行 + 成员 +
 // 组织级分组授予一次带回。管理面编辑器是**替换式**的（PUT 整份列表），所以读面
 // 必须给出同一份形状，否则前端要拼两次请求才能回显当前状态。
+//
+// 授予列表只含**活组**的行：读面判据 = 写面 normalizeOrgAssignments 的「组必须
+// 未软删」。否则 GET 会回显软删组的存量行，编辑器整份回写时该行必被写面拒 400
+// （读写不对称死环，管理员连无关的授予变更都存不了）。软删组的存量行仍在库里
+// （P3 对账/审计），但不再属于「可编辑的授予集」——见 repository.ListOrgGroupAssignments。
 func (s *Service) GetOrganization(ctx context.Context, id int64) (*domain.Organization, []*domain.OrgMember, []*domain.OrgGroupAssignment, error) {
 	org, err := s.organizationLive(ctx, id)
 	if err != nil {
@@ -268,6 +273,10 @@ func (s *Service) normalizeOrgUserIDs(ctx context.Context, ownerUserID int64, us
 
 // normalizeOrgAssignments 授予列表校验：≤100、group_id > 0 且去重（保序）、
 // 倍率 0..100000、组必须存在且未软删（软删组 → 400，与「不存在 id ⇒ 400」同口径）。
+//
+// 读写同判据：GET 详情不会回显软删组的存量行（repository.ListOrgGroupAssignments
+// 只取活组），所以编辑器整份回写不会携带它；替换写的撤销差集也读同一窄化集合，
+// 存量行原地保留、不被静默删除。
 func (s *Service) normalizeOrgAssignments(ctx context.Context, assigns []*domain.OrgGroupAssignment) ([]*domain.OrgGroupAssignment, error) {
 	if len(assigns) > orgMaxGroups {
 		return nil, ErrInvalidInput

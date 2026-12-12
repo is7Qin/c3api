@@ -110,10 +110,22 @@ func (r *OrgRepo) ListOrgMembers(ctx context.Context, orgID int64) ([]*domain.Or
 
 // ListOrgGroupAssignments 组织级分组授予（group_id 升序；NULL 倍率原样带回 =
 // 授予可见性但不改价格）。
+//
+// **只返回活组的行**（`g.deleted_at IS NULL`）：写面 normalizeOrgAssignments 对
+// 软删组返 400（引用必须存在的同一判据）。若读面把软删组的存量行原样回显，编辑器
+// 整份回写就会撞写面校验 ⇒ 该组织的授予**永远存不了**（读写不对称死环）。返回集
+// 与写面资格同判据是这条读的**契约**，不是性能过滤。
+//
+// **软删组的存量行不删**：它们仍留在 org_group_assignments 里（审计/P3 对账需要）。
+// ReplaceOrgGroupAssignments 的撤销差集正是本方法的返回集 ⇒ 不可见的行不在 `cur`
+// 里、不会被 DELETE。**不要**为了对账/回显在这里加第二份「不过滤」的读：差集一旦
+// 用全量行，下一次保存就会静默删掉历史授予行。
 func (r *OrgRepo) ListOrgGroupAssignments(ctx context.Context, orgID int64) ([]*domain.OrgGroupAssignment, error) {
 	rows, err := r.query(ctx,
 		`SELECT a.org_id, a.group_id, a.price_multiplier, a.created_at, a.updated_at
-		 FROM public.org_group_assignments a WHERE a.org_id = $1 ORDER BY a.group_id`, []any{orgID})
+		 FROM public.org_group_assignments a
+		 JOIN public."groups" g ON g.id = a.group_id
+		 WHERE a.org_id = $1 AND g.deleted_at IS NULL ORDER BY a.group_id`, []any{orgID})
 	if err != nil {
 		return nil, err
 	}
@@ -276,6 +288,11 @@ func (r *OrgRepo) ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserI
 // ReplaceOrgGroupAssignments 组织级分组授予替换式写入（tx 版，不自开事务）：
 // 列表 = 目标授予集合（未列出即撤销、空列表 = 清空），price_multiplier nil =
 // 授予但不改价格（回退组默认）、0 = 该组对组织成员免费。
+//
+// **撤销差集读 ListOrgGroupAssignments（活组行集），所以软删组的存量行使永远
+// 不在差集里、也就永不被本方法删除**——历史授予行原地保留（P3 对账/审计）。
+// 撤销一个软删组不可能（写面不接受它）；要清理历史行必须走迁移/运维，不能靠
+// 保存一次编辑器。
 //
 // 与成员替换同一条纪律：**第一条语句锁组织行**，不同授予集合并发的逐行 DELETE/
 // INSERT 因此不会成环（锁序 organizations → org_group_assignments）。

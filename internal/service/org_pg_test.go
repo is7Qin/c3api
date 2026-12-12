@@ -269,3 +269,58 @@ func TestOrgPGConcurrentReplaceCrossOrganizations(t *testing.T) {
 		mustSucceedConcurrently(t, "跨组织并发替换", fns)
 	}
 }
+
+// TestOrgPGSoftDeletedGroupAssignmentRing 管理面读写死环的端到端真库回归（Z1）：
+// 组被软删后，编辑器回显来源（GetOrganization）不再带回该授予行，因此整份保存
+// （前端三连写的最后一步：PUT group-assignments）成功——修复前该行会被回写、
+// 写面 getGroupLive 判 400，管理员连与该组无关的授予变更都存不了；而 PATCH+
+// members 可能已先落库（半保存态）。软删组的存量行原地保留（P3 对账）。
+func TestOrgPGSoftDeletedGroupAssignmentRing(t *testing.T) {
+	ctx := context.Background()
+	s, repos := newOrgPGService(t)
+	owner := seedOrgPGUser(t, repos, "org-softdel-owner@example.com")
+	org, err := s.CreateOrganization(ctx, "softdel", owner.ID)
+	require.NoError(t, err)
+	_, err = s.ReplaceOrgMembers(ctx, org.ID, owner.ID, []int64{owner.ID})
+	require.NoError(t, err)
+	live, err := repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-softdel-live", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 15000,
+	})
+	require.NoError(t, err)
+	doomed, err := repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-softdel-doomed", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 15000,
+	})
+	require.NoError(t, err)
+	discount := 8000
+	_, err = s.ReplaceOrgGroupAssignments(ctx, org.ID, []*domain.OrgGroupAssignment{
+		{GroupID: live.ID}, {GroupID: doomed.ID, PriceMultiplier: &discount},
+	})
+	require.NoError(t, err)
+	require.NoError(t, repos.Groups.DeleteGroup(ctx, doomed.ID))
+
+	// ① GET 详情（编辑器预填的唯一来源）不回显软删组。
+	_, _, assigns, err := s.GetOrganization(ctx, org.ID)
+	require.NoError(t, err)
+	require.Len(t, assigns, 1, "GET 不得回显软删组的存量授予行")
+	require.Equal(t, live.ID, assigns[0].GroupID)
+
+	// ② 软删组存在时，保存与它无关的授予成功。
+	half := 5000
+	post, err := s.ReplaceOrgGroupAssignments(ctx, org.ID, []*domain.OrgGroupAssignment{
+		{GroupID: live.ID, PriceMultiplier: &half},
+	})
+	require.NoError(t, err, "软删组存在时整份保存必须成功（否则该组织的授予永远存不了）")
+	require.Len(t, post, 1)
+	require.Equal(t, live.ID, post[0].GroupID)
+
+	// ③ 纯存量场景：可见授予集为空时保存空列表成功。
+	post, err = s.ReplaceOrgGroupAssignments(ctx, org.ID, nil)
+	require.NoError(t, err)
+	require.Empty(t, post)
+
+	// 历史行保留：billing 装载器（冻结形状）仍能看见该授予（键随组删不可达，但行
+	// 是 P3 对账依据）。
+	mults, err := repos.LoadOrgGroupMultipliers(ctx)
+	require.NoError(t, err)
+	require.Contains(t, mults, domain.OrgGroupGrant{OrgID: org.ID, GroupID: doomed.ID, Mult: discount})
+}
