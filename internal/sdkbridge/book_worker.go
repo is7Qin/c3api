@@ -17,8 +17,12 @@ import (
 
 // Codex 会话簿 worker：会话簿的轮次写经有界队列异步落 Redis，本 worker 按固定节拍
 // 调 Book.Flush 排空；停机时在预算内最后 Flush 一次（尽量不丢已入队的轮次记录）。
-// Stats() 暴露会话簿计数（conv_*）、本地拒绝计数（conv_local_rejects）与进程级整形
-// 计数（shape_*）。
+// Stats() 暴露会话簿计数（conv_*）、本地拒绝计数（conv_local_rejects）、进程级整形
+// 计数（shape_*）与能力边界拒绝计数（cap_count_tokens_unsupported）。
+//
+// 三个前缀是**语义分区**（`cmd/server/ops_stats_wiring_test.go` 的前缀门机械钉住）：
+// conv_ = 会话簿/转换面本地拒绝，shape_ = 进程级整形，cap_ = 端点能力边界拒绝（请求
+// 正确、能力不承载——不是上游故障，因此既不算 conv_ 也不算 error）。
 //
 // 为什么在 sdkbridge 而不是 proxy：它 100% 是会话簿的生命周期（Flush 节拍、写入队列
 // 的停机预算、计数器折叠），与 HTTP/WS 转发语义无关；而它的验收必须直接替换 SDK 的
@@ -43,15 +47,24 @@ type ConversationWorkerConfig struct {
 	// LocalRejects 本地拒绝计数读取口（conv_local_rejects 的唯一来源仍在 proxy：
 	// 拒绝发生在转发面，四处落点全在那里）。nil = 恒 0。
 	LocalRejects func() int64
+	// CountTokensUnsupported 能力边界拒绝计数读取口
+	// （cap_count_tokens_unsupported 的唯一来源仍在 proxy：`:countTokens` 的
+	// fail-closed 出口 `geminiCountTokensFailClosed`）。nil = 恒 0。
+	//
+	// 为什么不并进 LocalRejects：那条是「转换面拒绝」（方向配了但本请求走不了），
+	// 本键是「端点能力边界」（组里没有能承载该动作的模板），客户端的下一步动作与
+	// 运维的处置都不同——分开两个键，看板才不会把两种事实混成一条曲线。
+	CountTokensUnsupported func() int64
 }
 
 // ConversationWorker 会话簿 Flush worker（worker.Worker + handler.StatsProvider
 // 契约，Name="codex-conversation"）。
 type ConversationWorker struct {
-	book     *Book
-	log      *logx.Logger
-	interval time.Duration
-	rejects  func() int64
+	book       *Book
+	log        *logx.Logger
+	interval   time.Duration
+	rejects    func() int64
+	capRejects func() int64
 
 	// flushMu 串行化 Flush（SDK 要求同一时刻只有一个 Flush）：节拍、FlushNow 与
 	// Close 的最后一次 Flush 互斥。
@@ -71,11 +84,12 @@ func NewConversationWorker(book *Book, log *logx.Logger, cfg ConversationWorkerC
 		cfg.Interval = conversationFlushIntervalDefault
 	}
 	return &ConversationWorker{
-		book:     book,
-		log:      log,
-		interval: cfg.Interval,
-		rejects:  cfg.LocalRejects,
-		loopDone: make(chan struct{}),
+		book:       book,
+		log:        log,
+		interval:   cfg.Interval,
+		rejects:    cfg.LocalRejects,
+		capRejects: cfg.CountTokensUnsupported,
+		loopDone:   make(chan struct{}),
 	}
 }
 
@@ -159,11 +173,12 @@ func (w *ConversationWorker) Close(ctx context.Context) error {
 // conversationWorkerStats /ops/workers 观测快照（handler.StatsProvider 形态）。
 // json 键清单同步义务：openapi.yaml WorkerStatus.stats description + web locales
 // ops.stats.*（前端缺 key 兜底显示原始字段名）。conv_* = 会话簿计数 + 本地拒绝；
-// shape_* = 进程级整形计数。
+// shape_* = 进程级整形计数；cap_* = 端点能力边界拒绝计数。
 type conversationWorkerStats struct {
 	BookStats
 	ShapeStats
-	ConvLocalRejects int64 `json:"conv_local_rejects"`
+	ConvLocalRejects          int64 `json:"conv_local_rejects"`
+	CapCountTokensUnsupported int64 `json:"cap_count_tokens_unsupported"`
 }
 
 // Stats handler.StatsProvider 契约：原子读组装（零锁）。
@@ -172,9 +187,14 @@ func (w *ConversationWorker) Stats() any {
 	if w.rejects != nil {
 		rejects = w.rejects()
 	}
+	capRejects := int64(0)
+	if w.capRejects != nil {
+		capRejects = w.capRejects()
+	}
 	return conversationWorkerStats{
-		BookStats:        w.book.Stats(),
-		ShapeStats:       ShapeStatsSnapshot(),
-		ConvLocalRejects: rejects,
+		BookStats:                 w.book.Stats(),
+		ShapeStats:                ShapeStatsSnapshot(),
+		ConvLocalRejects:          rejects,
+		CapCountTokensUnsupported: capRejects,
 	}
 }

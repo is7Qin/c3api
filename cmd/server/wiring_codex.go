@@ -139,6 +139,9 @@ func newCodexFace(d codexDeps) *codexFace {
 	// 纳管紧跟 contBindW（managedWorkers 下方统一 wm.Register）。
 	convW := sdkbridge.NewConversationWorker(convBook, log, sdkbridge.ConversationWorkerConfig{
 		LocalRejects: proxy.ConvLocalRejects,
+		// 能力边界拒绝（cap_ 前缀）：`:countTokens` 的 fail-closed 出口计数，读口在
+		// proxy（计数所有权随拒绝发生地），本处只接线（backlog-cleanup-2 §4 S2）。
+		CountTokensUnsupported: proxy.GeminiCountTokensUnsupported,
 	})
 	f.convW = convW
 	// codex SDK 适配层装配（§3——统一失效回调先落生图路径；全量）：

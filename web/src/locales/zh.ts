@@ -2301,6 +2301,7 @@ export default {
       "conv_sweep_deleted": "清扫删除",
       "conv_sweep_nanos": "清扫耗时（ns）",
       "conv_local_rejects": "本地拒绝（请求体无效）",
+      "cap_count_tokens_unsupported": "能力边界拒绝（countTokens 不支持）",
       "shape_anonymous": "匿名请求",
       "shape_partial_identity": "身份残缺",
       "shape_duplicate_keys": "重复键丢弃",

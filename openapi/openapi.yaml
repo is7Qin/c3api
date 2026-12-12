@@ -6464,6 +6464,10 @@ components:
         #     conv_ws_late_turn_states, conv_sweeps, conv_sweep_deleted,
         #     conv_sweep_nanos（清扫累计耗时 ns）, conv_local_rejects（SDK 本地拒绝
         #     ErrInvalidRequestBody 累计——HTTP/WS 四落点合计，按客户端 400 处理）;
+        #     能力边界拒绝计数（cap_ 前缀，spec backlog-cleanup-2 §4 S2）:
+        #     cap_count_tokens_unsupported（gemini `:countTokens` 的 fail-closed 累计
+        #     ——组里没有能承载该动作的模板 / 选中模板展开不出 `{action}`，客户端得
+        #     固定 404 google 信封；每次客户端请求最多 +1，`countTokens` 不计费）;
         #     进程级整形计数: shape_anonymous, shape_partial_identity,
         #     shape_duplicate_keys, shape_non_string_instructions,
         #     shape_dual_tool_sources, shape_unknown_models,

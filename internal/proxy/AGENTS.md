@@ -154,8 +154,10 @@
   非本端点新行为）。
   **fail-closed 有两条入口、一条出口**（固定 404 gemini 信封
   `countTokens is not supported for this protocol conversion` + 计数键
-  `geminiCountTokensUnsupported`（键名常量 `geminiCountTokensUnsupportedKey` =
-  `count_tokens_unsupported`，固定字面、客户端字节不入键、**恰计一次**）+ **零上游调用**，
+  `GeminiCountTokensUnsupported()`（键名常量 `geminiCountTokensUnsupportedKey` =
+  **`cap_count_tokens_unsupported`**——`/ops/workers` 的统计键，`cap_` 是「端点能力
+  边界拒绝」前缀，与 `conv_`/`shape_` 并列；固定字面、客户端字节不入键、**恰计一次**）
+  + **零上游调用**，
   且**不落 err_logs / attempt_logs**——没有上游参与，端点能力边界不是上游故障）：
   ① 组里配了 `gemini_to_*` 方向但完全选不出 gemini 模板（`api.ErrFormatUnavailable`）；
   ② **选中账号的 gemini 模板展开不出 `{action}`**（spec §14-E10）——custom 模板把动作
@@ -183,11 +185,15 @@
   其余 502，与流内错误 `geminiErrorStatus` 共用（两个调用点一份表；countTokens 的非流出栈
   是上述「例外③」的终态写出点）。
   **观测与读面（B-I4）**：计数键的导出读口 `GeminiCountTokensUnsupported()`（进程级、
-  无标签、不回零）；fail-closed 的 debug 日志用既有 gemini 字段 + 固定 drop 键
-  `gemini_drop=count_tokens_unsupported`——计数、**一行**日志与 404 信封同处**唯一出口**
-  `geminiCountTokensFailClosed`，**两条入口各写一次**（入口①不再只计数不记日志）。**`/ops/workers` 接线
-  是待办**（照 `conv_local_rejects` 的同构路径要同时动 `internal/sdkbridge`、组合根、
-  `openapi.yaml`、web locales——跨包 + 生成物，独立切片）。
+  无标签、不回零），经 `sdkbridge.ConversationWorkerConfig.CountTokensUnsupported`
+  （组合根 `cmd/server/wiring_codex.go` 注入）进 `/ops/workers` 的
+  `stats.cap_count_tokens_unsupported`——与 `conv_local_rejects` 同一条接线，四处同步
+  （sdkbridge / 组合根 / `openapi.yaml` 注释 / web locales）。fail-closed 的 debug
+  日志用既有 gemini 字段 + 固定 drop 值
+  `gemini_drop=count_tokens_unsupported`（**统计键名与日志值故意不同名**：日志面是既有
+  排障口径、告警按它检索，统计键名要服从 `ops.stats.*` 的前缀分区）——计数、**一行**
+  日志与 404 信封同处**唯一出口** `geminiCountTokensFailClosed`，**两条入口各写一次**
+  （入口①不再只计数不记日志；入口②逐跳判定，全部跳失败也只由耗尽路径调用一次）。
   **准入/并发面（§14 复核）**：本端点**不新增**任何并发闸——`guardPipeline` 的既有两级
   并发门（key 级 + 用户级）与 `internal/server` 把 `/v1beta/*` 挂进同一个
   `inflightLimiter` 组就是全部；零 usage ⇒ **配额/余额不被消耗**（不扣费、不写

@@ -2301,6 +2301,7 @@ export default {
       "conv_sweep_deleted": "Sweep deleted",
       "conv_sweep_nanos": "Sweep time (ns)",
       "conv_local_rejects": "Local rejects (invalid body)",
+      "cap_count_tokens_unsupported": "Capability-boundary rejects (countTokens unsupported)",
       "shape_anonymous": "Anonymous requests",
       "shape_partial_identity": "Partial identities",
       "shape_duplicate_keys": "Duplicate keys dropped",
