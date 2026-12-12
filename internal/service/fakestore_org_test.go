@@ -31,6 +31,12 @@ type fakeStoreOrgs struct {
 	orgWallets     map[int64]*domain.OrgWallet
 	orgLedger      map[int64][]*domain.OrgBalanceLog
 	orgFundMembers map[int64]map[int64]*domain.OrgFundMember
+	// 组织报表轴（P5）：对账事实 + 组织×分组×小时桶（方法见
+	// fakestore_org_report_test.go）。组织/模型的用量桶复用 fakeStore.entityStats
+	// （entity_type='org' / 'key'）——与真实读面同源，不另造一份 `map[org]daily`
+	// 的平行事实（那会让「桶读面」与「日报表」在 fake 里分叉）。
+	orgWalletFacts map[int64]*domain.OrgWalletFacts
+	orgGroupHourly []*domain.OrgGroupHourlyBucket
 }
 
 func (o *fakeStoreOrgs) ensure() {

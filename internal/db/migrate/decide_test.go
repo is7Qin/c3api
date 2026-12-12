@@ -91,7 +91,7 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
 	// 理由都写在这里，是因为水位是**累积**的：升到 17 的二进制同时需要 2..17。
-	require.Equal(t, int64(19), RequiredVersion,
+	require.Equal(t, int64(20), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
@@ -128,6 +128,10 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"0019 = org_invites/org_audit_log 两表 + 三个索引"+
 			"（raw SQL 面、无 ent 实体 ⇒ 水位是唯一保证；owner 面邀请生命周期读写 org_invites，"+
 			"转账/软删/额度重置/组织改名在事务内写 org_audit_log，head<19 的库上就是 42P01）。"+
+			"0020 = usage_org_group_hourly **分区父表**（PARTITION BY RANGE (bucket_time)，按天分区；"+
+			"日分区由 EnsureAllTablePartitions 预建）+ org_balance_logs/org_audit_log 的 (org_id) 索引"+
+			"（raw SQL 面、无 ent 实体 ⇒ 水位是唯一保证；组织用量报表 by-group 与 owner usage 读该表，"+
+			"head<20 的库上就是 42P01；写入方是 stats-agg worker 的前向聚合，不回填）。"+
 			"（迁移号全局串行：同一个 version 在 ledger 里只能对应一种 schema 变更，"+
 			"所以在多个分支并行加迁移时，后落地的一条必须让位到下一个号）")
 }

@@ -66,3 +66,24 @@ func TestToAPIUsageLogCallComponent(t *testing.T) {
 	require.NotNil(t, dto.PricePerCallMillis)
 	require.Equal(t, int64(0), *dto.PricePerCallMillis)
 }
+
+// TestToAPIUsageLogPayerIsOrg P5 组织付款徽标（spec §9.3）：只投影布尔
+// payer_is_org，**绝不**透出 payer_id（"不泄露 org id"）；个人付款行恒 false。
+func TestToAPIUsageLogPayerIsOrg(t *testing.T) {
+	personal := toAPIUsageLog(&domain.UsageLog{ID: 1})
+	require.NotNil(t, personal.PayerIsOrg)
+	require.False(t, *personal.PayerIsOrg, "PayerKind=nil ⇒ 个人付款（false，不是缺键）")
+	raw, err := json.Marshal(personal)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"payer_is_org":false`)
+
+	kind, orgID := domain.PayerKindOrg, int64(77)
+	org := toAPIUsageLog(&domain.UsageLog{ID: 2, PayerKind: &kind, PayerID: &orgID})
+	require.NotNil(t, org.PayerIsOrg)
+	require.True(t, *org.PayerIsOrg)
+	raw, err = json.Marshal(org)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"payer_is_org":true`)
+	require.NotContains(t, string(raw), "payer_id", "徽标绝不透出组织 id（只显示「组织」）")
+	require.NotContains(t, string(raw), `"77"`, "组织 id 不得出现在响应字节里")
+}

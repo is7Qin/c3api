@@ -801,9 +801,12 @@ type reqMeta struct {
 
 // payerKindOrg 是 usage_logs.payer_kind 的**唯一非 NULL 值**（spec 2026-12-12
 // §3 K2 冻结值域：NULL = 个人付款，'org' = 组织付款）。值域本身由 0017 的
-// usage_logs_payer_check 在 DB 侧收死（第三条值会让行永久滞留未结算），这里是
-// Go 侧写点的同一个字面量——别在别处再造第二份。
-const payerKindOrg = "org"
+// usage_logs_payer_check 在 DB 侧收死（第三条值会让行永久滞留未结算）。
+//
+// P5 起这个字面量上提到 `domain.PayerKindOrg`（报表徽标 `domain.UsageLog.PayerIsOrg`
+// 与读面共用同一份词表）；本别名只为守住「proxy 只有这一个写点」的既有可读性，
+// **不是**第二份定义——别在别处再造一个 "org" 字面量。
+const payerKindOrg = domain.PayerKindOrg
 
 // logWithCtx 从 ctx 读请求元数据填日志归属（user_id/key_id；context 传递
 // ——不改变 Call/buildLog 签名；无 KeyMeta 的路径保持 0）+ 客户端 IP

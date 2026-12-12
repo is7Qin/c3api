@@ -133,6 +133,9 @@ type errBody struct {
 	EffectiveTo   string `json:"effective_to,omitempty"`
 	// RetentionDays 覆盖判定所依据的最保守保留天数（仅 `*_horizon`）。
 	RetentionDays int `json:"retention_days,omitempty"`
+	// MaxDays 报表 `days` 参数的运行时上限（仅 K17 的「天数超限」400；= 运行时
+	// usage.stats_retention_days）。前端据此收敛天数选择器（禁前端写死天数）。
+	MaxDays int `json:"max_days,omitempty"`
 }
 
 // writeInvalidInput 400 路径：先按哨兵判（不变），再以 errors.As 取统计窗口
@@ -141,6 +144,12 @@ type errBody struct {
 // 引入前逐字节一致。
 func writeInvalidInput(w http.ResponseWriter, err error) {
 	body := errBody{Error: err.Error()}
+	// P5 K17：报表 days 超运行时上限 ⇒ 错误体回带 max_days（前端收敛选择器）。
+	// 与统计窗口载体是**两个独立类型**（一个是 from/to 窗口判定、一个是天数上限），
+	// 各自 errors.As，不互相借用字段。
+	if derr, ok := errors.AsType[*serviceerr.StatsDaysError](err); ok {
+		body.MaxDays = derr.MaxDays
+	}
 	if werr, ok := errors.AsType[*serviceerr.StatsWindowError](err); ok {
 		// reason 词汇表以 §4.4(d) 映射表为唯一来源，此处不重复枚举。
 		body.Reason = werr.Reject.String()

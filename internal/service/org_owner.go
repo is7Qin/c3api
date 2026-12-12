@@ -29,6 +29,16 @@ import (
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
+// orgRosterDefaultLimit / orgRosterMaxLimit 成员 roster 的分页边界（P5 S2）。
+//
+// 上限 200 与 `httpface.ClampLimit(200)` 是同一个契约（service 是权威，handler
+// 解析 query 后原样交给这里；两边都钳不改变语义）。缺省 100：1k 成员的响应也只在
+// 1k/10k 规模下翻页取 100 行，响应大小有界。
+const (
+	orgRosterDefaultLimit = 100
+	orgRosterMaxLimit     = 200
+)
+
 // GetOrgOwnerSummary owner 组织摘要（GET /api/user/org）。
 func (s *Service) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.OrgOwnerSummary, error) {
 	if orgID <= 0 {
@@ -41,16 +51,27 @@ func (s *Service) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.
 	return out, nil
 }
 
-// ListOrgRoster 成员 roster（GET /api/user/org/members）：用量只聚合 org 付款行。
-func (s *Service) ListOrgRoster(ctx context.Context, orgID int64) ([]*domain.OrgRosterMember, error) {
+// ListOrgRoster 成员 roster（GET /api/user/org/members）：**O(成员) 分页读面**，
+// 只返回额度计数器（P5 规模硬化 S1/S2）。limit 缺省 100 / 上限 200（ClampLimit 同源
+// 的边界在这里再兜一层：service 是权威，handler 只搬运）；offset 负数归零。
+func (s *Service) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
 	if orgID <= 0 {
-		return nil, ErrNotFound
+		return nil, 0, ErrNotFound
 	}
-	rows, err := s.store.ListOrgRoster(ctx, orgID)
+	switch {
+	case limit <= 0:
+		limit = orgRosterDefaultLimit
+	case limit > orgRosterMaxLimit:
+		limit = orgRosterMaxLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, total, err := s.store.ListOrgRoster(ctx, orgID, limit, offset)
 	if err != nil {
-		return nil, mapRepoErr(err)
+		return nil, 0, mapRepoErr(err)
 	}
-	return rows, nil
+	return rows, total, nil
 }
 
 // ListOrgTransfers 转账记录（GET /api/user/org/transfers；id 降序，limit 钳 [1,200]）。

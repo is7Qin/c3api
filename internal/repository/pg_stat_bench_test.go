@@ -46,7 +46,7 @@ func BenchmarkStatsTrendPushdown(b *testing.B) {
 			}
 		}
 	}
-	require.NoError(b, repos.Stats.AggregateRange(ctx, base.Add(-29*24*time.Hour), base.Add(24*time.Hour), base.Add(time.Hour), cube, nil))
+	require.NoError(b, repos.Stats.AggregateRange(ctx, base.Add(-29*24*time.Hour), base.Add(24*time.Hour), base.Add(time.Hour), cube, nil, nil))
 
 	from := base.Add(-29 * 24 * time.Hour)
 	to := base.Add(24 * time.Hour)
@@ -72,7 +72,7 @@ func BenchmarkStatsTop(b *testing.B) {
 			RequestCount: id % 50, Cost: id * 7 % 100000, TotalTokens: id * 13 % 999999,
 		})
 	}
-	require.NoError(b, repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), bucket.Add(30*time.Minute), nil, entity))
+	require.NoError(b, repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), bucket.Add(30*time.Minute), nil, entity, nil))
 
 	from, to := bucket, bucket.Add(time.Hour)
 	b.ResetTimer()

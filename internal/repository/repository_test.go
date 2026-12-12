@@ -684,7 +684,9 @@ func TestLogsAndStats(t *testing.T) {
 	bucket := time.Now().Truncate(time.Hour)
 	require.Error(t, tr.repos.Stats.AggregateRange(ctx(), bucket, bucket.Add(time.Hour), bucket.Add(30*time.Minute), []*domain.StatBucket{
 		{BucketTime: bucket, GroupID: 1, Model: "m", RequestCount: 2, ErrorCount: 1, TotalTokens: 100, CacheReadTokens: 4, CacheCreationTokens: 2},
-	}, nil), "未注入 pgx 池（New）→ 显式错误")
+	}, nil, nil),
+
+		"未注入 pgx 池（New）→ 显式错误")
 
 	logs := []*domain.UsageLog{
 		{RequestID: "r1", GroupID: 1, AccountID: 2, TemplateID: 3, Model: "m", Format: domain.FormatOpenAIChat, StatusCode: 200, ErrorType: domain.ErrNone, LatencyMS: 10, TotalTokens: 100, CacheReadTokens: 4, CacheCreationTokens: 2, CacheCreation1hTokens: 1,
@@ -731,7 +733,7 @@ func TestLogsAndStats(t *testing.T) {
 	// Stats 读取面走 pgx 直查（ent carve-out——ttft_hist 数组列 ent 无类型）：
 	// pgxmock 的 Acquire 未实现 → New 未注入池时返回显式错误，不静默降级。
 	// 真实查询语义在 PG 套件（pg_stat_query_test.go 下推金标准对照）。
-	_, _, _, err = tr.repos.Stats.LoadAggRange(ctx(), bucket, bucket.Add(time.Hour))
+	_, _, _, _, err = tr.repos.Stats.LoadAggRange(ctx(), bucket, bucket.Add(time.Hour))
 	require.Error(t, err, "未注入 pgx 池（New）→ 显式错误")
 	tr.expectDone(t)
 }

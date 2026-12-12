@@ -88,41 +88,65 @@ func (r *OrgRepo) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.
 	return out, nil
 }
 
-// ListOrgRoster 成员 roster（只列 active 成员；owner 排前，其余按 user_id）。
+// orgRosterSQL 成员 roster 的**唯一**语句（P5 规模硬化 S1：O(成员)、分页）。
 //
-// **用量聚合只统计 `payer_kind='org' AND payer_id=本组织` 的行**——成员的个人消费
-// 绝不进这份投影（spec §9.3 硬约束）。usage_logs 是日分区，窗口 = 现存分区
-// （保留期默认 30d）；`cost` 是毫分 int64，SUM 在 PG 侧是 numeric ⇒ 显式 ::bigint
-// 回到毫分整数。
-func (r *OrgRepo) ListOrgRoster(ctx context.Context, orgID int64) ([]*domain.OrgRosterMember, error) {
-	rows, err := r.query(ctx,
-		`SELECT m.user_id, u.email, m.role, m.use_org_balance, m.fallback_personal,
-		        m.spend_limit_millis, m.spend_used_millis,
-		        COALESCE(a.usage_count, 0), COALESCE(a.spent_millis, 0)
-		 FROM public.org_members m
-		 JOIN public.users u ON u.id = m.user_id
-		 LEFT JOIN (
-		     SELECT user_id, COUNT(*) AS usage_count, COALESCE(SUM(cost), 0)::bigint AS spent_millis
-		     FROM public.usage_logs
-		     WHERE payer_kind = 'org' AND payer_id = $1
-		     GROUP BY user_id
-		 ) a ON a.user_id = m.user_id
-		 WHERE m.org_id = $1 AND m.status = 'active'
-		 ORDER BY (m.role = 'owner') DESC, m.user_id`, []any{orgID})
+// **绝不 JOIN/子查询 usage_logs**：用量是 30d 日分区表（1k 成员 × 100 请求/天 ≈
+// 300 万行/30d），在 roster 里对全员聚合会把每次翻页变成 30 分区的全量扫（P4 遗留
+// 缺陷）。用量走独立的组织报表端点（读聚合桶，K15）。旧方案依赖的
+// `usagelog_org_payer_created_at` 部分索引**已删除**（0020 明确不建），不要把它当
+// 现有索引引用。门禁：TestOrgRosterPlanTouchesNoUsageLogs（真库 EXPLAIN：计划里不得
+// 出现 usage_logs）。
+//
+// 排序：owner 排前、其余按 user_id（与分页的稳定顺序同源）。
+const orgRosterSQL = `SELECT m.user_id, u.email, m.role, m.use_org_balance, m.fallback_personal,
+        m.spend_limit_millis, m.spend_used_millis
+   FROM public.org_members m
+   JOIN public.users u ON u.id = m.user_id
+  WHERE m.org_id = $1 AND m.status = 'active'
+  ORDER BY (m.role = 'owner') DESC, m.user_id
+  LIMIT $2 OFFSET $3`
+
+// orgRosterCountSQL 成员总数（只数不扫行）：org_members 的 PK (org_id,user_id) 提供
+// org_id 前缀范围扫描，status 在索引行上过滤 ⇒ O(该组织成员数)。
+const orgRosterCountSQL = `SELECT COUNT(*)::bigint
+   FROM public.org_members
+  WHERE org_id = $1 AND status = 'active'`
+
+// ListOrgRoster 成员 roster（只列 active 成员；owner 排前，其余按 user_id）。
+// 返回当前页与**总数**（分页响应需要 total；`limit/offset` 由 service 钳制）。
+func (r *OrgRepo) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+	rows, err := r.query(ctx, orgRosterSQL, []any{orgID, limit, offset})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
-	out := make([]*domain.OrgRosterMember, 0, 16)
+	out := make([]*domain.OrgRosterMember, 0, limit)
 	for rows.Next() {
 		var m domain.OrgRosterMember
 		if err := rows.Scan(&m.UserID, &m.Email, &m.Role, &m.UseOrgBalance, &m.FallbackPersonal,
-			&m.SpendLimitMillis, &m.SpendUsedMillis, &m.UsageCount, &m.SpentMillis); err != nil {
-			return nil, err
+			&m.SpendLimitMillis, &m.SpendUsedMillis); err != nil {
+			return nil, 0, err
 		}
 		out = append(out, &m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	countRows, err := r.query(ctx, orgRosterCountSQL, []any{orgID})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer countRows.Close()
+	var total int64
+	if countRows.Next() {
+		if err := countRows.Scan(&total); err != nil {
+			return nil, 0, err
+		}
+	}
+	if err := countRows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
 }
 
 // ListOrgTransferLogs 转账流水（org_balance_logs 里 transfer_in/transfer_out 的行，
@@ -632,8 +656,8 @@ func (r *Repository) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*doma
 	return r.Orgs.GetOrgOwnerSummary(ctx, orgID)
 }
 
-func (r *Repository) ListOrgRoster(ctx context.Context, orgID int64) ([]*domain.OrgRosterMember, error) {
-	return r.Orgs.ListOrgRoster(ctx, orgID)
+func (r *Repository) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+	return r.Orgs.ListOrgRoster(ctx, orgID, limit, offset)
 }
 
 func (r *Repository) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {

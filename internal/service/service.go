@@ -92,6 +92,8 @@ type Store interface {
 	OrgOwnerStore
 	// P4 邀请读面（邀请列表/本人邀请/按 token 读）。邀请**写**在 TxStore 面。
 	OrgInviteStore
+	// P5 报表读面（对账恒等式事实 + 30d 用量日聚合）。纯只读：**没有** TxStore 面。
+	OrgReportStore
 	// EmailCodeStore 不在复合面：验证码已迁 Redis（spec 2026-08-25-emailcode-
 	// redis-migration §2.2/§2.3），经 New 的 Deps.EmailCodeStore 独立注入，
 	// repository 实现已随 PG 验证码表卸载。
@@ -425,6 +427,21 @@ type StatStore interface {
 	StatsEntityTrendRaw(ctx context.Context, from, to time.Time, unit string, entityType string, entityID int64, model string, zone *time.Location) ([]*domain.EntityStatBucket, error)
 	StatsTTFTSketch(ctx context.Context, from, to time.Time, model string) (*domain.TTFTSummary, error)
 	StatsTTFTExact(ctx context.Context, from, to time.Time, entityType string, entityID int64, model string) (*domain.TTFTSummary, error)
+	// —— P5 组织/用户报表的**聚合桶**读面（K15：只读 usage_entity_stats 与
+	// usage_org_group_hourly，绝不触达 usage_logs）——
+	//
+	// OrgUsageByDayAndModel 组织用量（entity_type='org' 桶）按 UTC 日折算 + 按模型
+	// 汇总；model 非空 = 只统计该模型。
+	OrgUsageByDayAndModel(ctx context.Context, orgID int64, from, to time.Time, model string) ([]domain.OrgUsageDay, []domain.OrgUsageModel, error)
+	// OrgUsageByGroup 组织×分组用量（usage_org_group_hourly）有界读面：groupID == 0
+	// ⇒ 窗口内**按组聚合**（≤100 行，daily 为空）；groupID > 0 ⇒ 该组的逐日序列
+	// （≤ 窗口覆盖的 UTC 日数）+ 一行窗口汇总。**永不返回天×组全交叉**（F2）。
+	// 第三个返回值是 **LIMIT 之前**的精确窗口总量（含分组总数）——默认模式总额不得
+	// 由截断后的各行相加（G3：静默少算）。
+	OrgUsageByGroup(ctx context.Context, orgID int64, from, to time.Time, groupID int64) ([]domain.OrgUsageGroupDay, []domain.OrgUsageGroup, domain.OrgUsageGroupWindow, error)
+	// UserKeyUsageByDayAndKey 用户自己的 key 用量（entity_type='key' 桶）；keyIDs
+	// 必须先经服务层用当前用户名下的 key 元数据填充（授权收死点在 service）。
+	UserKeyUsageByDayAndKey(ctx context.Context, keyIDs []int64, from, to time.Time, model string) ([]domain.UserKeyUsageDay, []domain.UserKeyUsage, error)
 }
 
 // Invalidator 管理面变更的去抖定向失效回调（接线矩阵）：

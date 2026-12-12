@@ -222,6 +222,24 @@ func Head() (version int64, phase string) {
 //     head<19 的库上就是 42P01 ⇒ 必须启动门拦成 readonly。
 //     0019 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
 //     `DBHead` 前进到 19；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
+//   - 20 = `0020_org_reports`（`usage_org_group_hourly` 组织×分组×UTC 小时桶 +
+//     `org_balance_logs` / `org_audit_log` 的普通 `(org_id)` 索引；
+//     spec 2026-12-12-org-shared-balance §4.1 / §12-P5）。
+//     判据与 7/8/9/16/18/19 同型：新表是 **raw SQL 面（不建 ent 实体）**，ent 自动
+//     迁移看不到它 ⇒ 水位是唯一保证。请求路径真的读写它：组织用量报表
+//     （admin `/organizations/{id}/usage/by-group`、owner `/api/user/org/usage`）读
+//     `usage_org_group_hourly`，head<20 的库上就是 42P01 ⇒ 必须启动门拦成 readonly。
+//     写入方是 stats-agg worker（每周期聚合，与水面无关；本迁移**也**只加对象）。
+//     `usage_org_group_hourly` **按天分区**（PARTITION BY RANGE (bucket_time)；P5 fix
+//     round1 F1）：保留期由 retention worker 按 `usage.stats_retention_days` DROP
+//     过期日分区（O(1)，与 usage_stats/usage_entity_stats 同一循环）——非分区 +
+//     有界 DELETE 的旧方案删除吞吐只有 12 万行/天，约 50 个满活跃组织处饱和。
+//     迁移只建**父表**，日分区由启动/迁移后的 `EnsureAllTablePartitions` 预建
+//     （父表已登记 `partPartitionedParents` 与 `catalog.PartitionParents`）。
+//     两个索引只影响查询延迟，
+//     但**随表一起**抬水位（同一条迁移）：报表是请求路径的一部分，缺表的后果是 42P01。
+//     0020 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
+//     `DBHead` 前进到 20；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -230,7 +248,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 19
+const RequiredVersion int64 = 20
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -263,8 +281,12 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0018" 是 0018 跑完时的历史冻结 shape（0001 … 0018：0018 的组织资金面两表
 //     org_wallets / org_balance_logs + org_members 的付款开关/额度四列 + 组织车道
 //     部分索引 usagelog_org_unbilled_id + 0017 那条 CHECK 已 VALIDATE）。
-//   - "0019" 是当前 head 的完整 shape（0001 … 0019：0019 的组织邀请
+//   - "0019" 是 0019 跑完时的历史冻结 shape（0001 … 0019：0019 的组织邀请
 //     org_invites + 组织审计 org_audit_log 两表与三个索引）。
+//   - "0020" 是当前 head 的完整 shape（0001 … 0020：0020 的组织报表面
+//     usage_org_group_hourly 的**分区父表**（relkind=p，PARTITION BY RANGE
+//     (bucket_time)，不含具体日分区——分区实例走 Dynamic 视图）+
+//     org_balance_logs_org_id / org_audit_log_org_id 两个 `(org_id)` 索引）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -424,7 +446,7 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0013" 历史冻结、"0015" … "0018" 历史冻结、"0019" 当前 head；
+	// "0003" … "0013" 历史冻结、"0015" … "0019" 历史冻结、"0020" 当前 head；
 	// "0012"/"0014" 不冻结快照文件，中间形状由 runner_pg_test 的
 	// `Up(Target:12)` / `Up(Target:14)` 捕获）：账本空 + 有 schema 时，当前 catalog
 	// 必须与该快照逐对象相等。

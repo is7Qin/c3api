@@ -347,7 +347,7 @@ func TestPGStatsAggregateRangeInsert(t *testing.T) {
 		TTFTTotalMS: 240, TTFTCount: 6, TTFTMaxMS: 150,
 	}}
 	wmTo := bucket.Add(20 * time.Minute)
-	require.NoError(t, repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), wmTo, cube, entity))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), wmTo, cube, entity, nil))
 
 	// watermark 与落库同事务推进
 	gotWm, err := repos.Stats.LoadStatsAggWatermark(ctx)
@@ -404,7 +404,7 @@ func TestPGStatsRawCostRoundtrip(t *testing.T) {
 	require.NoError(t, repos.Usages.InsertBatch(ctx, logs))
 	require.NoError(t, repos.ErrLogs.InsertBatch(ctx, errLogs))
 
-	rows, _, detail, err := repos.Stats.LoadAggRange(ctx, h, h.Add(time.Hour))
+	rows, _, _, detail, err := repos.Stats.LoadAggRange(ctx, h, h.Add(time.Hour))
 	require.NoError(t, err)
 	require.Equal(t, int64(5), detail)
 
@@ -427,7 +427,7 @@ func TestPGStatsRawCostRoundtrip(t *testing.T) {
 	require.Equal(t, int64(0), b2.RawCost, "纯 err 桶 raw 恒 0")
 
 	// 落盘 → overview 幸存读取面
-	require.NoError(t, repos.Stats.AggregateRange(ctx, h, h.Add(time.Hour), h.Add(30*time.Minute), rows, nil))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, h, h.Add(time.Hour), h.Add(30*time.Minute), rows, nil, nil))
 	sum, err := repos.Stats.SummarizeStatsCube(ctx, h, h.Add(time.Hour), 0, time.UTC)
 	require.NoError(t, err)
 	require.Equal(t, int64(840), sum.RawCost, "summary SUM(raw_cost)（840+0）")
@@ -437,8 +437,8 @@ func TestPGStatsRawCostRoundtrip(t *testing.T) {
 	require.Equal(t, int64(840), days[0].RawCost, "日桶 SUM(raw_cost)")
 
 	// 重算幂等：二次 AggregateRange（同 rows）→ 桶值不变（DELETE+INSERT 覆盖）
-	require.NoError(t, repos.Stats.AggregateRange(ctx, h, h.Add(time.Hour), h.Add(30*time.Minute), rows, nil))
-	rows2, _, detail2, err := repos.Stats.LoadAggRange(ctx, h, h.Add(time.Hour))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, h, h.Add(time.Hour), h.Add(30*time.Minute), rows, nil, nil))
+	rows2, _, _, detail2, err := repos.Stats.LoadAggRange(ctx, h, h.Add(time.Hour))
 	require.NoError(t, err)
 	require.Equal(t, detail, detail2)
 	require.Len(t, rows2, 2)
@@ -510,7 +510,7 @@ func TestPGStatsAggV2CubeEquivalence(t *testing.T) {
 	require.NoError(t, repos.Usages.InsertBatch(ctx, logs))
 	require.NoError(t, repos.ErrLogs.InsertBatch(ctx, errLogs))
 
-	cube, entity, detail, err := repos.Stats.LoadAggRange(ctx, h, h.Add(3*time.Hour))
+	cube, entity, _, detail, err := repos.Stats.LoadAggRange(ctx, h, h.Add(3*time.Hour))
 	require.NoError(t, err)
 
 	want := expCubeOf(logs, errLogs)
@@ -581,7 +581,7 @@ func TestPGStatsAggV2EntityEquivalence(t *testing.T) {
 	require.NoError(t, repos.Usages.InsertBatch(ctx, logs))
 	require.NoError(t, repos.ErrLogs.InsertBatch(ctx, errLogs))
 
-	_, entities, _, err := repos.Stats.LoadAggRange(ctx, h, h.Add(3*time.Hour))
+	_, entities, _, _, err := repos.Stats.LoadAggRange(ctx, h, h.Add(3*time.Hour))
 	require.NoError(t, err)
 
 	for _, etype := range []string{"account", "user", "key"} {
@@ -655,7 +655,7 @@ func TestPGStatsAbortSplitNoDoubleCount(t *testing.T) {
 			CommitState: testCommitState("not_sent"), CreatedAt: h.Add(4 * time.Minute)},
 	}))
 
-	rows, _, detail, err := repos.Stats.LoadAggRange(ctx, h, h.Add(time.Hour))
+	rows, _, _, detail, err := repos.Stats.LoadAggRange(ctx, h, h.Add(time.Hour))
 	require.NoError(t, err)
 	require.Len(t, rows, 1, "同维度 v2 合并单桶")
 	b := rows[0]
@@ -769,8 +769,8 @@ func TestPGStatsAggDualTableTxRollback(t *testing.T) {
 		EntityID: 43, Model: "m", RequestCount: 1}
 
 	// 方向 A：坏 cube 行 → entity 也必须回滚
-	err := repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), wmTo,
-		[]*domain.StatBucket{goodCube, badCube}, []*domain.EntityStatBucket{goodEntity})
+	err := repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), wmTo, []*domain.StatBucket{goodCube, badCube}, []*domain.EntityStatBucket{goodEntity}, nil)
+
 	require.Error(t, err, "无分区 bucket_time 使 cube INSERT 失败（整事务回滚）")
 	require.Zero(t, pgCount(t, pool, `SELECT COUNT(*) FROM usage_stats`), "cube 无部分行")
 	require.Zero(t, pgCount(t, pool, `SELECT COUNT(*) FROM usage_entity_stats`), "entity 随同回滚")
@@ -779,8 +779,8 @@ func TestPGStatsAggDualTableTxRollback(t *testing.T) {
 	require.True(t, gotWm.IsZero(), "事务回滚 → 游标不动")
 
 	// 方向 B：坏 entity 行 → cube 也必须回滚
-	err = repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), wmTo,
-		[]*domain.StatBucket{goodCube}, []*domain.EntityStatBucket{goodEntity, badEntity})
+	err = repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), wmTo, []*domain.StatBucket{goodCube}, []*domain.EntityStatBucket{goodEntity, badEntity}, nil)
+
 	require.Error(t, err, "无分区 bucket_time 使 entity INSERT 失败（整事务回滚）")
 	require.Zero(t, pgCount(t, pool, `SELECT COUNT(*) FROM usage_stats`), "cube 随同回滚")
 	require.Zero(t, pgCount(t, pool, `SELECT COUNT(*) FROM usage_entity_stats`), "entity 无部分行")
@@ -789,8 +789,7 @@ func TestPGStatsAggDualTableTxRollback(t *testing.T) {
 	require.True(t, gotWm.IsZero(), "事务回滚 → 游标不动")
 
 	// 修复后重跑成功（重算恢复不双计）
-	require.NoError(t, repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), wmTo,
-		[]*domain.StatBucket{goodCube}, []*domain.EntityStatBucket{goodEntity}))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), wmTo, []*domain.StatBucket{goodCube}, []*domain.EntityStatBucket{goodEntity}, nil))
 	gotWm, err = repos.Stats.LoadStatsAggWatermark(ctx)
 	require.NoError(t, err)
 	require.True(t, gotWm.Equal(wmTo), "修复后重跑成功")
@@ -829,9 +828,9 @@ func TestPGStatsAggIdempotentDoubleRun(t *testing.T) {
 	}
 
 	run := func() {
-		cube, entity, _, err := repos.Stats.LoadAggRange(ctx, h, h.Add(time.Hour))
+		cube, entity, _, _, err := repos.Stats.LoadAggRange(ctx, h, h.Add(time.Hour))
 		require.NoError(t, err)
-		require.NoError(t, repos.Stats.AggregateRange(ctx, h, h.Add(time.Hour), h.Add(30*time.Minute), cube, entity))
+		require.NoError(t, repos.Stats.AggregateRange(ctx, h, h.Add(time.Hour), h.Add(30*time.Minute), cube, entity, nil))
 	}
 
 	run()
@@ -903,13 +902,12 @@ func TestPGStatsSummarizeTTFT(t *testing.T) {
 	//   p50 rank=5 → 桶0 → 0 + 5/12×50 ≈ 20；p90 rank=9 → 0 + 9/12×50 ≈ 37；
 	//   p95/p99 rank=10 → 0 + 10/12×50 ≈ 41。
 	hist := []int64{6, 4, 0, 0, 0, 0, 0, 0, 0, 0}
-	require.NoError(t, repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), bucket.Add(30*time.Minute),
-		[]*domain.StatBucket{
-			{BucketTime: bucket, GroupID: 1, Model: "m", RequestCount: 5, CallCount: 3,
-				Cost: 100, RawCost: 300, TTFTTotalMS: 300, TTFTCount: 5, TTFTMaxMS: 90, TTFTHist: hist},
-			{BucketTime: bucket, GroupID: 2, Model: "m", RequestCount: 5, CallCount: 2,
-				Cost: 50, RawCost: 150, TTFTTotalMS: 180, TTFTCount: 5, TTFTMaxMS: 60, TTFTHist: hist},
-		}, nil))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), bucket.Add(30*time.Minute), []*domain.StatBucket{
+		{BucketTime: bucket, GroupID: 1, Model: "m", RequestCount: 5, CallCount: 3,
+			Cost: 100, RawCost: 300, TTFTTotalMS: 300, TTFTCount: 5, TTFTMaxMS: 90, TTFTHist: hist},
+		{BucketTime: bucket, GroupID: 2, Model: "m", RequestCount: 5, CallCount: 2,
+			Cost: 50, RawCost: 150, TTFTTotalMS: 180, TTFTCount: 5, TTFTMaxMS: 60, TTFTHist: hist},
+	}, nil, nil))
 
 	sum, err := repos.Stats.SummarizeStatsCube(ctx, bucket, bucket.Add(time.Hour), 0, time.UTC)
 	require.NoError(t, err)

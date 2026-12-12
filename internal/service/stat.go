@@ -13,11 +13,13 @@ package service
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/inputmodel"
 	serviceerr "github.com/is7qin/c3api/internal/service/errors"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -234,6 +236,64 @@ func (s *Service) UserStatsTTFT(ctx context.Context, userID int64, q TTFTQuery) 
 	return s.QueryStatsTTFT(ctx, q)
 }
 
+// UserKeyUsage 用户「自己的 key」用量（GET /api/user/stats/keys，P5 spec §9.2）：
+//
+//   - **授权收死点**：key id 集合只来自 `ListKeysByUser(userID)`（当前用户名下的
+//     key，软删过滤由仓储的列表查询负责）；请求里不接受任何 key id 参数——越权在
+//     构造上不可能，不靠二次校验。
+//   - 数据源 = 既有 `usage_entity_stats` 的 `entity_type='key'` 桶（零 DDL、零新
+//     基数，K16-②：key 属高基数轴，故只与 model 同桶、不与 org/group 交叉）。
+//   - 窗口 = K17 口径（days 缺省 30、上限 = 运行时 usage.stats_retention_days；
+//     超限 400 回带 max_days），与 org 报表共用 `orgReportWindow` 唯一入口。
+//   - 逐 key 名称由 key 元数据回填（桶里只有 id）；结果按成本降序（再按 id）——
+//     展示面稳定，与 /stats/top 的排序语义一致。
+func (s *Service) UserKeyUsage(ctx context.Context, userID int64, days *int, model string) (*domain.UserKeyUsageReport, error) {
+	if userID <= 0 {
+		return nil, ErrNotFound
+	}
+	// key 列表上限与统计面列表钳制同值（MaxStatsListLimit=200）：单用户 key 数
+	// 可能超过它（CreateKey 没有每用户 key 数上限）⇒ 超出部分是**显式截断**：
+	// 回执带 `keys_total`（该用户名下 key 总数）与 `keys_truncated=true`，前端提示；
+	// 禁止静默假装覆盖全部（D4：静默少算 = 报表数字变小而被误读成业务下降）。
+	keys, total, err := s.store.ListKeysByUser(ctx, userID, inputmodel.ListQuery{Limit: MaxStatsListLimit})
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	ids := make([]int64, 0, len(keys))
+	nameByID := make(map[int64]string, len(keys))
+	for _, k := range keys {
+		ids = append(ids, k.ID)
+		nameByID[k.ID] = k.Name
+	}
+	from, to, effective, err := s.orgReportWindow(days)
+	if err != nil {
+		return nil, err
+	}
+	daily, perKey, err := s.store.UserKeyUsageByDayAndKey(ctx, ids, from, to, model)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	out := &domain.UserKeyUsageReport{
+		Days: effective, From: from, To: to, Model: model,
+		Daily: daily, Keys: perKey,
+		KeysTotal:     total,
+		KeysTruncated: total > int64(len(keys)),
+	}
+	for i := range out.Keys {
+		out.Keys[i].Name = nameByID[out.Keys[i].KeyID]
+	}
+	sort.SliceStable(out.Keys, func(i, j int) bool {
+		if out.Keys[i].Cost != out.Keys[j].Cost {
+			return out.Keys[i].Cost > out.Keys[j].Cost
+		}
+		return out.Keys[i].KeyID < out.Keys[j].KeyID
+	})
+	for _, d := range daily {
+		out.OrgUsageMeasures.Add(d.OrgUsageMeasures)
+	}
+	return out, nil
+}
+
 // StatsCapabilities 能力端点（spec §4.4(a)）的数据面：把 domain 的
 // StatsKinds × Retention 机械投影回传。保留期取自本 Service 注入的那一份
 // ——与 admitStats 传给 domain.Admit 的是**同一份内存**，故报告与实际判定不会
@@ -250,6 +310,10 @@ func (s *Service) StatsCapabilities() domain.Capabilities {
 // httpface 可见：httpface 不能 import internal/service（service → auth →
 // httpface 已成环），详见该类型注释。
 type StatsWindowError = serviceerr.StatsWindowError
+
+// StatsDaysError 报表 `days` 上限拒绝的线缆载体（P5 spec K17）——同上手法：
+// 类型别名指向 serviceerr.StatsDaysError，httpface 用 errors.As 取 max_days。
+type StatsDaysError = serviceerr.StatsDaysError
 
 // statsWindowErr domain 判定结果 → 线缆错误（nil 透传）。
 func statsWindowErr(err *domain.StatsWindowError) error {

@@ -195,6 +195,11 @@ var PartitionParents = []string{
 	"routing_quality_fact",
 	"routing_flow_fact",
 	"attempt_logs",
+	// usage_org_group_hourly（0020，P5 fix round1 F1）：组织×分组×UTC 小时桶
+	// 由非分区普通表改为按天分区（retention = DROP 分区 O(1)）。漏登记会让
+	// 日分区进静态指纹/被 adopt 报 unexpected——登记它同时是「新增分区父表必须
+	// 走登记」的现成先例。
+	"usage_org_group_hourly",
 }
 
 // partitionInstanceSQL 构造「该关系是已知父表的按日分区」判定。父归属取自

@@ -394,9 +394,14 @@ func toAPIBalanceLog(l *domain.BalanceLog) BalanceLog {
 
 // toAPIUsageLog 用量日志领域对象 → 契约类型（err_logs 分表后 usage_logs 无
 // status_code/error_message——响应不含该两字段）。
+//
+// `payer_is_org` 是 P5 的**组织付款徽标**：只投影布尔（真值 = 出生定态
+// `payer_kind='org'`），**绝不**透出 `payer_id`——徽标只显示「组织」（spec §9.3
+// 「不泄露 org id」）。恒投影布尔（false 也落 JSON）：前端不需要三态。
 func toAPIUsageLog(l *domain.UsageLog) UsageLog {
 	f := RequestFormat(l.Format)
 	et := ErrorType(l.ErrorType)
+	payerIsOrg := l.PayerIsOrg()
 	return UsageLog{
 		ID:                         &l.ID,
 		RequestID:                  l.RequestID,
@@ -431,6 +436,7 @@ func toAPIUsageLog(l *domain.UsageLog) UsageLog {
 		BillingTier:                &l.BillingTier,
 		AboveHit:                   &l.AboveHit,
 		Overdraft:                  &l.Overdraft,
+		PayerIsOrg:                 &payerIsOrg,
 		CreatedAt:                  &l.CreatedAt,
 	}
 }

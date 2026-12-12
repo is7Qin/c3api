@@ -970,6 +970,21 @@ func (r *Repository) StatsTTFTExact(ctx context.Context, from, to time.Time, ent
 	return r.Stats.StatsTTFTExact(ctx, from, to, entityType, entityID, model)
 }
 
+// --- P5 组织/用户报表的聚合桶读面委托（K15：只读 usage_entity_stats 与
+// usage_org_group_hourly，绝不触达 usage_logs；SQL 与判据在 stat_org_query_repo.go） ---
+
+func (r *Repository) OrgUsageByDayAndModel(ctx context.Context, orgID int64, from, to time.Time, model string) ([]domain.OrgUsageDay, []domain.OrgUsageModel, error) {
+	return r.Stats.OrgUsageByDayAndModel(ctx, orgID, from, to, model)
+}
+
+func (r *Repository) OrgUsageByGroup(ctx context.Context, orgID int64, from, to time.Time, groupID int64) ([]domain.OrgUsageGroupDay, []domain.OrgUsageGroup, domain.OrgUsageGroupWindow, error) {
+	return r.Stats.OrgUsageByGroup(ctx, orgID, from, to, groupID)
+}
+
+func (r *Repository) UserKeyUsageByDayAndKey(ctx context.Context, keyIDs []int64, from, to time.Time, model string) ([]domain.UserKeyUsageDay, []domain.UserKeyUsage, error) {
+	return r.Stats.UserKeyUsageByDayAndKey(ctx, keyIDs, from, to, model)
+}
+
 // --- 兑换码（计费前基础设施） ---
 
 func (r *Repository) CreateCodes(ctx context.Context, codes []*domain.RedemptionCode) error {
@@ -1279,6 +1294,29 @@ func (r *Repository) DropUsageEntityStatsPartitionsBefore(ctx context.Context, c
 // redemptionUseRetentionDays 调）。
 func (r *Repository) DeleteRedemptionUsesBefore(ctx context.Context, cutoff time.Time) (int, error) {
 	return r.Partitions.DeleteRedemptionUsesBefore(ctx, cutoff)
+}
+
+// EnsureUsageOrgGroupPartitioned usage_org_group_hourly 分区 bootstrap（P5 fix
+// round1 F1 起按天分区；幂等，**test/bootstrap-only**——生产建表只走 0020 迁移，
+// 启动/迁移后的分区预建走 EnsureAllTablePartitions）。与 usage_entity_stats 同一
+// 路线，差异是该表无 id 列/无专用序列（见 partition.go 的列事实源）。
+func (r *Repository) EnsureUsageOrgGroupPartitioned(ctx context.Context, now time.Time) error {
+	return r.Partitions.EnsureUsageOrgGroupPartitioned(ctx, now)
+}
+
+// EnsureUsageOrgGroupPartitions usage_org_group_hourly 预建
+// [trunc(now), trunc(until)] 每日分区（retention worker 防日界竞态；分区键
+// bucket_time，幂等；与 usage_stats/usage_entity_stats 共用 StatsRetentionDays
+// 同一循环 DROP+预建）。
+func (r *Repository) EnsureUsageOrgGroupPartitions(ctx context.Context, now, until time.Time) error {
+	return r.Partitions.EnsureUsageOrgGroupPartitions(ctx, now, until)
+}
+
+// DropUsageOrgGroupPartitionsBefore usage_org_group_hourly DROP 分区下界 < cutoff
+// 的分区（P5 结构性修复：非分区表的有界 DELETE 吞吐会在约 50 个满活跃组织处
+// 饱和 ⇒ 保留期改成分区 DROP O(1)；cutoff 与两套统计桶同源）。
+func (r *Repository) DropUsageOrgGroupPartitionsBefore(ctx context.Context, cutoff time.Time) (int, error) {
+	return r.Partitions.DropUsageOrgGroupPartitionsBefore(ctx, cutoff)
 }
 
 func (r *Repository) EnsureRoutingFactPartitions(ctx context.Context, now, until time.Time) error {

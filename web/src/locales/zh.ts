@@ -16,11 +16,40 @@ export default {
     "logout": "退出",
     "back": "返回",
     "close": "关闭",
+    "loading": "加载中…",
     "relative": {
       "now": "刚刚",
       "minutes": "{{count}} 分钟前",
       "hours": "{{count}} 小时前",
       "days": "{{count}} 天前"
+    }
+  },
+  "orgUsage": {
+    "title": "用量",
+    "titleFor": "{{name}} · 用量",
+    "window": "窗口",
+    "windowDays": "最近 {{days}} 天",
+    "daysOption": "{{days}} 天",
+    "requests": "请求数",
+    "errors": "错误数",
+    "tokens": "Tokens",
+    "cost": "成本",
+    "day": "日期 (UTC)",
+    "model": "模型",
+    "group": "分组",
+    "key": "Key",
+    "daily": "逐日明细",
+    "byModel": "按模型",
+    "byGroup": "按分组",
+    "byKey": "按 Key",
+    "groupDaily": "按分组逐日",
+    "empty": "该窗口内没有用量",
+    "emptyKey": "该窗口内没有 key 用量",
+    "truncatedGroups": "分组过多，仅列出前 {{shown}} 个（窗口内共 {{total}} 个分组）；汇总数字是全部 {{total}} 个分组的合计。",
+    "groupsTruncated": "分组过多，仅列出前 {{shown}} 个（窗口内共 {{total}} 个分组）。",
+    "truncatedKeys": "Key 过多，仅列出前 {{shown}} 个（名下共 {{total}} 个 key）；汇总只含这 {{shown}} 个 key。",
+    "myKeys": {
+      "title": "我的 Key 用量"
     }
   },
   "probeConditions": {
@@ -1022,7 +1051,8 @@ export default {
         "signup_default": "注册默认",
         "admin_create": "管理面创建",
         "admin_adjust": "管理面调整",
-        "redemption": "兑换码"
+        "redemption": "兑换码",
+        "org_transfer": "组织转账"
       }
     },
     "new": "新建用户",
@@ -1267,6 +1297,7 @@ export default {
       "billingTier": "计费档",
       "aboveHit": "超档",
       "overdraft": "透支",
+      "payerOrg": "组织",
       "latency": "耗时",
       "tokens": "Token",
       "title": "共 {{total}} 条记录",
@@ -2314,6 +2345,7 @@ export default {
       "last_dropped_log_partitions": "DROP 日志分区",
       "last_dropped_errlog_partitions": "DROP 错误分区",
       "last_dropped_entity_stats_partitions": "DROP 实体统计分区",
+      "last_dropped_org_group_partitions": "DROP 组织分组分区",
       "last_dropped_stats_partitions": "DROP 统计分区",
       "log_retention_days": "日志保留 (天)",
       "errlog_retention_days": "错误日志保留 (天)",
@@ -2528,12 +2560,47 @@ export default {
       "overview": "总览",
       "profile": "个人中心",
       "keys": "Keys",
+      "organization": "组织",
       "models": "模型",
       "managementKeys": "管理密钥",
       "logs": "日志",
       "stats": "统计",
       "wallet": "钱包",
       "supplierSection": "供应商"
+    },
+    "organization": {
+      "title": "组织",
+      "subtitle": "你的成员资格与额度用量；owner 额外可见组织卡、对账与用量（窗口由部署的统计保留期决定）",
+      "emptyTitle": "未加入任何组织",
+      "emptyDesc": "你目前不是任何组织的成员。请联系组织 owner 邀请你；加入后这里会显示你的额度进度。",
+      "role": {
+        "owner": "Owner",
+        "member": "成员"
+      },
+      "memberCard": {
+        "title": "我的额度"
+      },
+      "budget": "额度",
+      "unlimited": "不限",
+      "usedOf": "{{used}} / {{limit}}",
+      "remaining": "剩余 {{amount}}",
+      "overspent": "已超 {{amount}}",
+      "overLimitHint": "额度已用尽：组织付款在 owner 提高额度或重置用量前会被拦截。",
+      "useOrgBalance": "使用组织余额付费",
+      "fallbackPersonal": "组织不可用时回落个人余额",
+      "on": "开",
+      "off": "关",
+      "ownerCard": {
+        "title": "组织卡"
+      },
+      "balance": "总余额",
+      "receivables": "应收",
+      "reconciliation": {
+        "title": "对账",
+        "ok": "对账成立",
+        "broken": "偏差 {{delta}}",
+        "identity": "封账累计 {{settled}} vs 应得 {{expected}}（I − O − W + R + WO）"
+      }
     },
     "common": {
       "loading": "加载中…",
@@ -3206,3 +3273,4 @@ export default {
     "widgetBlocked": "人机验证组件不可用，请按上方提示处理后重试"
   }
 } as const;
+

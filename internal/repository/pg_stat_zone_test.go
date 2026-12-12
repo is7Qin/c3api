@@ -107,9 +107,9 @@ func TestPGRawKolkataHourAndDay(t *testing.T) {
 
 	// 对照：同数据入 cube 后 zone=UTC → 整点界（证明 IST :30 界是请求时区驱动
 	// 的 raw 精确形态，非恒 UTC 假象）。
-	cube, entity, _, err := repos.Stats.LoadAggRange(ctx, base, base.Add(4*time.Hour))
+	cube, entity, _, _, err := repos.Stats.LoadAggRange(ctx, base, base.Add(4*time.Hour))
 	require.NoError(t, err)
-	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(4*time.Hour), base.Add(4*time.Hour), cube, entity))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(4*time.Hour), base.Add(4*time.Hour), cube, entity, nil))
 	hourlyUTC, err := repos.Stats.StatsTrendCube(ctx, base, base.Add(4*time.Hour), "hour", 0, "", time.UTC)
 	require.NoError(t, err)
 	require.Equal(t, map[string]int64{"09:00": 2, "10:00": 2}, hourKey(hourlyUTC),
@@ -180,12 +180,10 @@ func TestPGShanghaiCubeAndEntityDayGrouping(t *testing.T) {
 	seedAggWindow(t, repos, dayStartUTC, dayStartUTC.Add(48*time.Hour))
 	b1 := overviewCubeBucket(dayStartUTC.Add(15*time.Hour), 3)
 	b2 := overviewCubeBucket(dayStartUTC.Add(16*time.Hour), 5)
-	require.NoError(t, repos.Stats.AggregateRange(ctx, dayStartUTC, dayStartUTC.Add(48*time.Hour),
-		dayStartUTC.Add(17*time.Hour), []*domain.StatBucket{b1, b2},
-		[]*domain.EntityStatBucket{
-			{BucketTime: dayStartUTC.Add(15 * time.Hour), EntityType: "user", EntityID: 42, Model: "m", RequestCount: 3},
-			{BucketTime: dayStartUTC.Add(16 * time.Hour), EntityType: "user", EntityID: 42, Model: "m", RequestCount: 5},
-		}))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, dayStartUTC, dayStartUTC.Add(48*time.Hour), dayStartUTC.Add(17*time.Hour), []*domain.StatBucket{b1, b2}, []*domain.EntityStatBucket{
+		{BucketTime: dayStartUTC.Add(15 * time.Hour), EntityType: "user", EntityID: 42, Model: "m", RequestCount: 3},
+		{BucketTime: dayStartUTC.Add(16 * time.Hour), EntityType: "user", EntityID: 42, Model: "m", RequestCount: 5},
+	}, nil))
 	from, to := dayStartUTC.Add(-24*time.Hour), dayStartUTC.Add(48*time.Hour)
 
 	// UTC 缺省（cube 现状路径）。
@@ -330,9 +328,7 @@ func TestPGStatsZoneSessionPoison(t *testing.T) {
 	require.NoError(t, err)
 	dayStartUTC := time.Date(2026, 8, 15, 0, 0, 0, 0, time.UTC)
 	seedAggWindow(t, repos, dayStartUTC, dayStartUTC.Add(24*time.Hour))
-	require.NoError(t, repos.Stats.AggregateRange(ctx, dayStartUTC, dayStartUTC.Add(24*time.Hour),
-		dayStartUTC.Add(17*time.Hour),
-		[]*domain.StatBucket{overviewCubeBucket(dayStartUTC.Add(16*time.Hour), 4)}, nil))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, dayStartUTC, dayStartUTC.Add(24*time.Hour), dayStartUTC.Add(17*time.Hour), []*domain.StatBucket{overviewCubeBucket(dayStartUTC.Add(16*time.Hour), 4)}, nil, nil))
 	seedRawRows(t, repos, []*domain.UsageLog{
 		usageLogRow("sp-u1", dayStartUTC.Add(13*time.Hour), domain.ErrNone, 1, 5, 42, 9, "m", 1, 1, 0, 0, 2, 4, 0, nil),
 	}, nil)
@@ -406,9 +402,9 @@ func TestPGRawConcurrentDistinctZones(t *testing.T) {
 		usageLogRow("cc-2", base.Add(30*time.Minute), domain.ErrNone, 1, 5, 42, 9, "m", 1, 1, 0, 0, 1, 1, 0, nil),
 	}, nil)
 	// 构 cube（UTC-carry 写路径）：cube 路径的 zone 才有数据可读。
-	cube, entity, _, err := repos.Stats.LoadAggRange(ctx, base.Add(-time.Hour), base.Add(2*time.Hour))
+	cube, entity, _, _, err := repos.Stats.LoadAggRange(ctx, base.Add(-time.Hour), base.Add(2*time.Hour))
 	require.NoError(t, err)
-	require.NoError(t, repos.Stats.AggregateRange(ctx, base.Add(-time.Hour), base.Add(2*time.Hour), base.Add(2*time.Hour), cube, entity))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, base.Add(-time.Hour), base.Add(2*time.Hour), base.Add(2*time.Hour), cube, entity, nil))
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	type res struct {
@@ -482,9 +478,9 @@ func TestPGRawTTFTHistAndCubeRangeEquivalence(t *testing.T) {
 	// cube 构建后：同绝对区间 [base, base+4h) 的 SummarizeStats 数值与时区无关
 	// ——CST（整点界 → cube 路径）与 IST（:30 界 → raw 路径）扫的是同源两行，
 	// 区间求和恒 2（绝对区间谓词一致，仅分组面不同）。
-	cube, entity, _, err := repos.Stats.LoadAggRange(ctx, base, base.Add(4*time.Hour))
+	cube, entity, _, _, err := repos.Stats.LoadAggRange(ctx, base, base.Add(4*time.Hour))
 	require.NoError(t, err)
-	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(4*time.Hour), base.Add(4*time.Hour), cube, entity))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(4*time.Hour), base.Add(4*time.Hour), cube, entity, nil))
 	sSpan, err := repos.Stats.SummarizeStatsCube(ctx, base, base.Add(4*time.Hour), 0, cst)
 	require.NoError(t, err)
 	sSpanRaw, err := repos.Stats.SummarizeStatsRaw(ctx, base, base.Add(4*time.Hour), 0, ist)
@@ -523,9 +519,9 @@ func TestPGRawEmptyWindowAndUnalignedBoundary(t *testing.T) {
 	}))
 	// 同窗 cube 落盘（12:00Z 整行）——若误走 cube 路径，[12:30,13:30) 谓词
 	// 排除该行、结果为零桶；raw 逐行则计入。
-	cube, entity, _, err := repos.Stats.LoadAggRange(ctx, base, base.Add(24*time.Hour))
+	cube, entity, _, _, err := repos.Stats.LoadAggRange(ctx, base, base.Add(24*time.Hour))
 	require.NoError(t, err)
-	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(24*time.Hour), base.Add(24*time.Hour), cube, entity))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(24*time.Hour), base.Add(24*time.Hour), cube, entity, nil))
 
 	bs, err := repos.Stats.StatsTrendRaw(ctx, base.Add(12*time.Hour+30*time.Minute), base.Add(13*time.Hour+30*time.Minute), "hour", 0, "", time.UTC)
 	require.NoError(t, err)

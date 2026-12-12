@@ -24,7 +24,7 @@
 
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Building2, Pencil, Plus, X } from 'lucide-react'
+import { Building2, ChartNoAxesCombined, Pencil, Plus, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
 import { Badge } from '@/components/ui/badge'
@@ -38,6 +38,16 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { toast } from '@/components/ui/toast'
 import { formatDateTime } from '@/components/fmt'
+import {
+  OrgUsageDailyTable,
+  OrgUsageGroupDayTable,
+  OrgUsageGroupTable,
+  OrgUsageModelTable,
+  OrgUsageSummaryCards,
+  StatsDaysSelect,
+  TruncationHint,
+} from '@/components/org-usage'
+import { clampStatsDays, maxDaysFromError } from '@/lib/stats-days'
 import {
   bodyFromAssignments,
   draftFromDetail,
@@ -59,6 +69,7 @@ export default function Organizations() {
   const [createOpen, setCreateOpen] = useState(false)
   const [newName, setNewName] = useState('')
   const [editing, setEditing] = useState<Organization | null>(null)
+  const [usageOrg, setUsageOrg] = useState<Organization | null>(null)
 
   const orgs = useQuery({
     queryKey: ORGANIZATIONS_QUERY_KEY,
@@ -140,6 +151,10 @@ export default function Organizations() {
                   </TableCell>
                   <TableCell className="text-muted-foreground text-xs">{formatDateTime(org.CreatedAt)}</TableCell>
                   <TableCell className="text-right">
+                    <Button variant="ghost" size="sm" onClick={() => setUsageOrg(org)}>
+                      <ChartNoAxesCombined className="mr-2 h-4 w-4" />
+                      {t('orgUsage.title')}
+                    </Button>
                     <Button variant="ghost" size="sm" onClick={() => setEditing(org)}>
                       <Pencil className="mr-2 h-4 w-4" />
                       {t('common.edit')}
@@ -187,7 +202,161 @@ export default function Organizations() {
           }}
         />
       )}
+
+      {usageOrg && <OrganizationUsageDialog org={usageOrg} onClose={() => setUsageOrg(null)} />}
     </div>
+  )
+}
+
+// OrganizationUsageDialog 组织用量（P5，spec §五）：读**聚合桶**的只读报表
+// （admin `/organizations/{id}/usage` + `/usage/by-group`）——不读 usage_logs（K15）。
+// 窗口天数由 capabilities.max_days 派生（K17：不写死天数；选项生成在 lib/stats-days）。
+// by-group 是**有界读面**（F2）：默认只取「按组窗口汇总」（≤100 行）；按天明细必须
+// 显式选择某个分组（`?group_id=`）才请求——绝不请求「天 × 组」全交叉。
+// 空数据按空数据渲染（K18：**不提示**「自上线起」）。
+function OrganizationUsageDialog({ org, onClose }: { org: Organization; onClose: () => void }) {
+  const { t } = useTranslation()
+  const capsQ = useQuery({
+    queryKey: ['stats', 'capabilities'],
+    queryFn: () => api.getStatsCapabilities(),
+    staleTime: Infinity,
+  })
+  const maxDays = capsQ.data?.max_days ?? 0
+  const [days, setDays] = useState(30)
+  useEffect(() => {
+    if (capsQ.data) setDays(prev => clampStatsDays(prev, maxDays))
+  }, [capsQ.data, maxDays])
+  const usageQ = useQuery({
+    queryKey: ['organizations', org.ID, 'usage', { days }],
+    queryFn: () => api.getOrganizationUsage(org.ID, { days }),
+    enabled: capsQ.isSuccess,
+  })
+  // K17 错误路径闭环：capabilities 还没到/缓存过期时仍可能发出超限请求；服务端
+  // 400 回带 max_days ⇒ 据此收敛选择器（错误照常展示，不静默裁剪）。
+  useEffect(() => {
+    const errMaxDays = maxDaysFromError(usageQ.error)
+    if (errMaxDays !== undefined) setDays(prev => clampStatsDays(prev, errMaxDays))
+  }, [usageQ.error])
+  // 默认模式：按组窗口汇总（≤100 行）。
+  const groupQ = useQuery({
+    queryKey: ['organizations', org.ID, 'usage', 'by-group', { days }],
+    queryFn: () => api.getOrganizationUsageByGroup(org.ID, { days }),
+    enabled: capsQ.isSuccess,
+  })
+  useEffect(() => {
+    const errMaxDays = maxDaysFromError(groupQ.error)
+    if (errMaxDays !== undefined) setDays(prev => clampStatsDays(prev, errMaxDays))
+  }, [groupQ.error])
+  // 可选模式：选中分组的按天序列（`?group_id=`；行数 ≤ 窗口日数）。
+  const [groupID, setGroupID] = useState(0)
+  useEffect(() => {
+    const gs = groupQ.data?.groups ?? []
+    if (gs.length === 0) {
+      if (groupID !== 0) setGroupID(0)
+      return
+    }
+    if (!gs.some(g => g.group_id === groupID)) setGroupID(gs[0].group_id)
+  }, [groupQ.data, groupID])
+  const groupDayQ = useQuery({
+    queryKey: ['organizations', org.ID, 'usage', 'by-group-daily', { days, groupID }],
+    queryFn: () => api.getOrganizationUsageByGroup(org.ID, { days, group_id: groupID }),
+    enabled: capsQ.isSuccess && groupID > 0,
+  })
+  const groupOptions = groupQ.data?.groups ?? []
+  const groupItems = Object.fromEntries(groupOptions.map(g => [String(g.group_id), `#${g.group_id}`]))
+
+  return (
+    <Dialog open onOpenChange={open => !open && onClose()}>
+      <DialogContent className="max-w-4xl">
+        <DialogHeader>
+          <DialogTitle>
+            {t('orgUsage.titleFor', { name: org.Name })} <span className="font-mono text-xs text-muted-foreground">#{org.ID}</span>
+          </DialogTitle>
+          <DialogDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              {usageQ.data
+                ? t('orgUsage.windowDays', { days: usageQ.data.days })
+                : t('common.loading')}
+            </span>
+            <StatsDaysSelect maxDays={maxDays} days={days} onChange={setDays} />
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-6">
+          {usageQ.isError ? (
+            <p className="text-sm text-destructive">{(usageQ.error as Error).message}</p>
+          ) : usageQ.isLoading || !usageQ.data ? (
+            <Skeleton className="h-40" />
+          ) : (
+            <>
+              <OrgUsageSummaryCards report={usageQ.data} />
+              <div>
+                <h3 className="mb-2 text-sm font-medium">{t('orgUsage.daily')}</h3>
+                <OrgUsageDailyTable daily={usageQ.data.daily} />
+              </div>
+              <div>
+                <h3 className="mb-2 text-sm font-medium">{t('orgUsage.byModel')}</h3>
+                <OrgUsageModelTable models={usageQ.data.models} />
+              </div>
+              <div>
+                <h3 className="mb-2 text-sm font-medium">{t('orgUsage.byGroup')}</h3>
+                {groupQ.isError ? (
+                  <p className="text-sm text-destructive">{(groupQ.error as Error).message}</p>
+                ) : groupQ.data ? (
+                  <>
+                    <OrgUsageGroupTable groups={groupQ.data.groups} />
+                    {groupQ.data.truncated && (
+                      <TruncationHint
+                        message={t('orgUsage.truncatedGroups', {
+                          shown: groupQ.data.groups.length,
+                          total: groupQ.data.total_groups,
+                        })}
+                      />
+                    )}
+                    {groupOptions.length > 0 && (
+                      <>
+                        <div className="mt-4 flex items-center justify-between gap-2">
+                          <h3 className="text-sm font-medium">{t('orgUsage.groupDaily')}</h3>
+                          <Select
+                            items={groupItems}
+                            value={String(groupID)}
+                            onValueChange={v => setGroupID(Number(v))}
+                          >
+                            <SelectTrigger size="sm" aria-label={t('orgUsage.group')}>
+                              <SelectValue placeholder={t('orgUsage.group')} />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {groupOptions.map(g => (
+                                <SelectItem key={g.group_id} value={String(g.group_id)} label={`#${g.group_id}`}>
+                                  {`#${g.group_id}`}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        {groupDayQ.isError ? (
+                          <p className="text-sm text-destructive">{(groupDayQ.error as Error).message}</p>
+                        ) : groupDayQ.data ? (
+                          <OrgUsageGroupDayTable report={groupDayQ.data} />
+                        ) : (
+                          <Skeleton className="h-20" />
+                        )}
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <Skeleton className="h-20" />
+                )}
+              </div>
+            </>
+          )}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            {t('common.close')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

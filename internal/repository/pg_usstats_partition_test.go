@@ -45,7 +45,7 @@ func statBucketFor(at time.Time, req int64) *domain.StatBucket {
 // bucket 同小时对齐）。
 func writeRange(t *testing.T, repos *repository.Repository, from, to time.Time, buckets ...*domain.StatBucket) {
 	t.Helper()
-	require.NoError(t, repos.Stats.AggregateRange(context.Background(), from, to, to.Add(-time.Minute), buckets, nil))
+	require.NoError(t, repos.Stats.AggregateRange(context.Background(), from, to, to.Add(-time.Minute), buckets, nil, nil))
 }
 
 // pgUsageStatsPartitionNames 当前 usage_stats 分区名列表（pgPartitionNames

@@ -171,3 +171,83 @@ go test ./internal/repository -count=1
   `balance_logs` 的 `org_transfer` 分录仍经 ent 构建器（`OrgRepo.client`，同一事务
   client）：列是 `character varying`，ent 侧枚举值必须与 `domain.BalanceLogSource`
   词表逐字一致。
+
+## 组织报表与统计面规模（P5，spec K15–K18 / §12-P5）
+
+- **报表是纯只读派生，用量读聚合桶（K15）**：
+  - 对账（R4 恒等式，`org_reports_repo.go`）只读 `org_wallets` + `org_balance_logs`；
+    **对账不读 usage_logs**（30d 日分区会被 retention DROP ⇒ Σcost 从结构上不可对）——
+    形状门 `TestOrgReportSQLKeepsOrgPayerFilter` 直接钉住 `orgReconciliationSQL` 不含
+    `usage_logs` 字样。
+  - 组织用量（`stat_org_query_repo.go`）读 **`usage_entity_stats` 的
+    `entity_type='org'` 桶**（总量 + 按模型，读时折 UTC 日）与
+    **`usage_org_group_hourly`**（组织×分组×UTC 小时桶；0020 新表，**按天分区**，读时合成日）；用户 key 用量读既有
+    `entity_type='key'` 桶。**任何用量查询都不触达 `usage_logs`**（单组织独占 300 万行时
+    现聚合实测 0.88–1.08s/请求，spec K15 的裁决依据）。
+  - **K15 门禁**：`TestStatsSurfacesIgnoreUsageLogs`（AST：统计面查询文件的字符串字面量
+    不得出现 usage_logs；豁免清单只有写侧聚合源 `stat_repo.go`/`stat_entity_agg.go`、
+    存量 raw 降级 `stat_raw_read.go`/`stat_raw_expr.go` 与 P1–P4 的
+    `stat_ttft_exact.go`，每项都带理由且必须真的仍引用它）+ 
+    `TestOrgUsageReportPlanUsesEntityStatsPartitions`（真库 EXPLAIN：relation 集只含
+    usage_entity_stats 分区、窗口外分区被裁掉、不出现 usage_logs）。
+  - 报表查询各自带**查询级** deadline（`orgReportQueryTimeout=5s`，
+    `context.WithTimeout`；**不是**全局 `statement_timeout`——那会杀 admin 面 ScanStats
+    大窗口聚合）。
+- **roster 是 O(成员) 分页读面，绝不聚合 usage_logs**（P5 S1/S2）：`ListOrgRoster` 的
+  计划门 `TestOrgRosterPlanTouchesNoUsageLogs`（真库 EXPLAIN 遍历 relation 名：出现
+  `usage_logs*` 即红）。1k 成员实测（LIMIT 100）：planning 0.50ms / execution 0.73ms
+  （`Limit → Sort → Hash Join(org_members, users)`）。P4 的「全员 30d 用量聚合」= 每次
+  翻页扫 30 分区（1k 成员 × 100 请求/天 ≈ 300 万行）——**不要再加回来**；用量走
+  `/api/user/org/usage`（单组织窗口报表）。`total` 用 `COUNT(*)` 走 `org_members`
+  PK `(org_id,user_id)` 前缀范围（只数不扫行）。
+- **写侧：stats-agg 三桶同事务（P5）**：`LoadAggRange` 返回 cube + entity（含新
+  `entity_type='org'`）+ 组织**小时**桶三份结果；`AggregateRange` 在**同一事务**里
+  DELETE+INSERT 三张表并推进 watermark（失败整体回滚 ⇒ 重算不双计）。三张桶表的
+  DELETE 范围都是**聚合窗口 `[delFrom, delTo)`**（`aggOrgGroupHourlySQL` 的桶表达式与
+  `aggEntityDimCols` 同形：`date_trunc('hour', created_at AT TIME ZONE 'UTC')`）⇒ 每轮
+  成本有界、增量可重算；写入用 `INSERT … ON CONFLICT (org_id, bucket_time, group_id)
+  DO UPDATE` **覆盖**（= EXCLUDED.\*，不是累加）⇒ 幂等门
+  `TestOrgGroupHourlyAggregateIdempotent`。
+  **round-1 修正（必读）**：写侧**不得**存日桶——日桶一行汇总整天、部分日无法被
+  DELETE+INSERT 覆盖 ⇒ 每轮必须重算「今天 00:00 → now」（20:00 时 20 小时/轮，
+  288 轮/天 ≈ **240× 当日数据重复扫描**）。K16-③ 的「组织切片用日聚合」落点是
+  **读时对 ≤24 个小时桶求和**（`OrgUsageByGroup` / `TestOrgUsageByGroupFoldsUTCDays`），
+  不是写侧存日。**成本门** `TestOrgGroupHourlyAggregateWindowBounded`：输入的桶时间
+  必须恰是窗口覆盖的那个小时桶、桶值只含窗口内行（把 loader/删除范围扩成整天 ⇒ 红）；
+  **基数上界门** `TestOrgStatsBucketCardinalityBound`（100 组 × 24 小时 ⇒ 小时桶行数
+  ≤ 活跃组合 × **24 × 天数**（K16-④ 小时桶公式）、org 实体桶 ≤ 模型数×小时数；结构上
+  无 model/key/user 列、`bucket_time` 是 timestamptz 且整点对齐、
+  PK = (org_id,bucket_time,group_id)）。
+- **`usage_org_group_hourly` 只收真实分组行**：`group_id → groups(id)` 外键 ⇒ 写侧
+  `group_id IS NOT NULL` 且不 COALESCE 成 0（未分组请求不出现在「按分组」切片；组织
+  总量/按模型仍由 entity 桶全量覆盖）。groups 是软删（行恒在）⇒ 外键成立。
+- **保留期**：`usage.stats_retention_days` 同时决定三张统计桶（`usage_stats` /
+  `usage_entity_stats` / `usage_org_group_hourly`）的**分区 DROP**，同一个 retention
+  循环、逐表错误隔离——P5 r2 的「新表非分区 + 有界 DELETE」已删除（F1：删除吞吐上限
+  12 万行/天会在约 50 个满活跃组织处饱和，保留期配置再调大也挡不住无界增长）——
+  报表窗口上限 `max_days` 与桶清理水位同源（K17）。
+- **迁移 `0020_org_reports`**：`usage_org_group_hourly` 的**分区父表**（PARTITION BY
+  RANGE (bucket_time)，按天分区；迁移只建父表、日分区由 `EnsureAllTablePartitions`
+  预建）+ 两个 `(org_id)` 索引，**抬 `RequiredVersion` 到 20**（报表读新表，raw SQL
+  面无 ent 兜底）；已登记 `catalog.PartitionParents` 与 `partPartitionedParents`。
+- **有界读面的截断必须显式（P5 G3/D4）**：by-group 默认读面 `ORDER BY group_id LIMIT
+  100`，窗口总额由 SQL 窗口函数 `SUM(SUM(x)) OVER ()` 在 **LIMIT 之前**求精确值 +
+  `count(*) OVER ()` 求分组总数（`domain.OrgUsageGroupWindow`）；`?group_id=` 模式由
+  同一份日行折叠。**禁止**「LIMIT 后各行相加当总额」（窗口内历史分组累积 >100 时会
+  静默少算）。my-key 的 >200 key 由 service 用 `ListKeysByUser` 的 total 显式标记。
+- **组织授予规模上限唯一事实源 = `domain.OrgMaxGroups`（100）**：service 写面校验
+  （`PUT group-assignments` 整体替换超限 400）与这里 by-group 读面的防御性 `LIMIT`
+  引用同一常量；**不得**再定义第二份（曾有 `orgReportMaxGroupRows`/`orgMaxGroups`
+  双份）。门禁：`domain.TestOrgMaxGroupsSingleSource`（全仓仅 1 处定义）。
+- **K16 维度预算的通用结构门（P5 G2）**：`pg_stats_bucket_budget_internal_test.go` 的
+  `statsBucketAllowlist` 是「桶表允许清单」——新桶表必须登记维度集 + 基数用例名，
+  否则 `TestStatsBucketDimensionBudget` 红；同时断言每桶业务维度 ≤2、高基数轴
+  （user/key/entity_id）不互交、列必须被分类为度量/维度。新增一张桶表的完整固定税
+  （bootstrap/retention/adopt/快照/pgtest 夹具）与「读切片 vs 桶表」文件清单见
+  `internal/usage/AGENTS.md` 的「统计面设计原则」节。
+- **口径备忘**（细节与出处见 `internal/usage/AGENTS.md`）：聚合扫描放大**均值 13×**
+  （312 窗口小时/天 ÷ 24h）、**24× 只是每轮都 2h 的最坏上界**；`GROUPING SETS` 合并
+  实测更慢 8% ⇒ **不合并**，保留两条独立查询；`error_count` = 已交付失败子集
+  （`count(*) FILTER (error_type <> 'none')`），组织桶只有 usage_logs 源（err_logs 无
+  payer 列，纯拒绝行不可归属组织）；日桶 = UTC 日历日，读面对 ≤24 个小时桶求和合成。
+

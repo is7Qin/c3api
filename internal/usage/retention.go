@@ -35,10 +35,10 @@ func NewDiskProbe(path string) DiskProbe {
 
 // PartitionManager 分区管理面（repository.Repository 实现）：保留策略只需
 // DROP 过期分区 + 预建未来分区，不感知分区表内部 DDL。now/until 由调用方
-// 传入（start 边界由 now 推导，测试可注入时钟）。五表各自独立调度（保留期
+// 传入（start 边界由 now 推导，测试可注入时钟）。各表独立调度（保留期
 // 独立：LogRetentionDays / ErrLogRetentionDays / AttemptRetentionDays /
-// StatsRetentionDays——最后一项由 usage_stats 与 usage_entity_stats 共用，
-// 同一循环 DROP+预建）。
+// StatsRetentionDays——最后一项由 usage_stats / usage_entity_stats /
+// usage_org_group_hourly 三张统计桶共用，同一循环 DROP+预建）。
 // DeleteRedemptionUsesBefore 是普通表（redemption_uses 无分区可 DROP）的
 // 有界批删路径——同为保留策略的周期清理手段，归口本接口。
 type PartitionManager interface {
@@ -55,6 +55,13 @@ type PartitionManager interface {
 	DropUsageStatsPartitionsBefore(ctx context.Context, cutoff time.Time) (int, error)
 	EnsureUsageEntityStatsPartitions(ctx context.Context, now, until time.Time) error
 	DropUsageEntityStatsPartitionsBefore(ctx context.Context, cutoff time.Time) (int, error)
+	// EnsureUsageOrgGroupPartitions / DropUsageOrgGroupPartitionsBefore 组织×分组×
+	// UTC 小时桶（usage_org_group_hourly，P5）：**按天分区**（F1 结构性修复）——
+	// 保留期 = O(1) DROP 分区，与 usage_stats/usage_entity_stats 共用
+	// StatsRetentionDays（同源同循环、错误隔离）。非分区 + 有界批删的旧路径已
+	// 删除：删除吞吐上限 12 万行/天会在约 50 个满活跃组织处饱和。
+	EnsureUsageOrgGroupPartitions(ctx context.Context, now, until time.Time) error
+	DropUsageOrgGroupPartitionsBefore(ctx context.Context, cutoff time.Time) (int, error)
 	EnsureRoutingFactPartitions(ctx context.Context, now, until time.Time) error
 	DropRoutingQualityFactBefore(ctx context.Context, cutoff time.Time) (int, error)
 	DropRoutingFlowFactBefore(ctx context.Context, cutoff time.Time) (int, error)
@@ -101,13 +108,15 @@ type RetentionConfig struct {
 }
 
 // RetentionWorker 按日分区保留 worker（worker.Worker 契约，Name="retention"）：
-// 每小时巡检一次——五表各自独立调度（usage_logs 按 LogRetentionDays、err_logs
+// 每小时巡检一次——各表独立调度（usage_logs 按 LogRetentionDays、err_logs
 // 按 ErrLogRetentionDays、attempt_logs 按 AttemptRetentionDays、
-// usage_stats/usage_entity_stats 共用 StatsRetentionDays
+// usage_stats/usage_entity_stats/usage_org_group_hourly 共用 StatsRetentionDays
 // （同一循环 DROP+预建，180d），同一循环无新增 goroutine）：
 //   - DROP 分区下界 < now - 保留天数的分区（DROP TABLE O(1)，比逐行 DELETE
 //     快 5~6 个量级；按分区名日期判定，无需查元数据——usage_stats 保留清理
-//     PG DELETE 不释放空间，必须分区 DROP）
+//     PG DELETE 不释放空间，必须分区 DROP）。三张统计桶（含 P5 的
+//     usage_org_group_hourly）**一律走 DROP 分区**：P5 r2 曾用「非分区 + 有界
+//     批删」，删除吞吐上限 12 万行/天会在约 50 个满活跃组织处饱和（F1）。
 //   - 预建 当日 + 未来 1 天 分区（PG 无自动建分区，防日界跨区插入失败）
 //   - redemption_uses 有界批删：普通表无分区可 DROP，同一循环内每轮
 //     DELETE 至多 5000 行超窗行（TTL 定死 90 天，见 redemptionUseRetentionDays）
@@ -129,8 +138,8 @@ type RetentionWorker struct {
 	// 观测面（/ops/workers；runOnce 收尾原子写，零新增 DB）：lastPatrol 最近
 	// 一次巡检完成时刻（UnixMilli；0 = 尚未巡检）；lastDrop* 最近成功轮各表
 	// DROP 分区数（失败轮保留上轮值——缓存 runOnce 现有返回值，DROP 的 n 即
-	// 真实 DB 答案）；usage_entity_stats 与 usage_stats 共用 StatsRetentionDays，
-	// 独立计数 lastDropEntityStats。
+	// 真实 DB 答案）；三张统计桶（usage_stats/usage_entity_stats/
+	// usage_org_group_hourly）共用 StatsRetentionDays，各自独立计数。
 	lastPatrol   atomic.Int64
 	lastDropLogs atomic.Int64
 	// lastBlockedLogs 最近一轮 usage_logs 分区退休屏障挡下的分区数（§3.11 应用
@@ -142,6 +151,9 @@ type RetentionWorker struct {
 	lastDropAttemptLogs atomic.Int64
 	lastDropStats       atomic.Int64
 	lastDropEntityStats atomic.Int64
+	// lastDropOrgGroupStats 最近成功轮 usage_org_group_hourly DROP 分区数
+	// （P5 F1 起该表按天分区；与两套统计桶同 StatsRetentionDays，失败轮保留上轮值）。
+	lastDropOrgGroupStats atomic.Int64
 	// 路由观测面 DROP 计数（与 lastDrop* 同纪律：失败轮保留上轮值）。0 且分区
 	// 未减 ≠ 失败——无过期分区时 DROP 本就返回 0；是否失败看 Warn 日志。
 	lastDropRoutingQuality atomic.Int64
@@ -247,12 +259,12 @@ func (w *RetentionWorker) loop(ctx context.Context) {
 	}
 }
 
-// runOnce 单轮巡检：三表各自 DROP 过期分区（独立 cutoff）+ 预建未来分区 +
+// runOnce 单轮巡检：各表各自 DROP 过期分区（独立 cutoff）+ 预建未来分区 +
 // redemption_uses 有界批删（TTL 定死 90 天）；失败 Warn 不中断循环（下一
 // 轮重试）。now 现取一次，cutoff/ensure 边界共用同一时钟（边界由调用
 // 方 now 推导，不各取各的）。逐表错误隔离（一表失败不影响他表：
 // usage_stats 180 天 DROP 失败不连带明细表清理；redemption_uses 批删失败不
-// 影响分区三表，反之亦然）。
+// 影响分区表，反之亦然）。
 func (w *RetentionWorker) runOnce() {
 	now := time.Now()
 	ctx := context.Background()
@@ -329,6 +341,20 @@ func (w *RetentionWorker) runOnce() {
 				w.log.Info("retention dropped usage_entity_stats partitions", logx.Int("count", m))
 			}
 		}
+		// 组织×分组×UTC 小时桶（P5，F1 起按天分区）：**同一 DROP 路径**——保留期
+		// 不是「12 万行/天的有界 DELETE」，而是分区 DROP O(1)（非分区方案会在约
+		// 50 个满活跃组织处饱和，保留期配置再调大也挡不住无界增长）。cutoff 与
+		// 两套统计桶同源（usage.stats_retention_days）——报表窗口上限与清理水位来
+		// 自同一份配置，K17 的 `max_days` 不会承诺数据仍在。失败独立 Warn 不连带
+		// 前两步。
+		if d, err3 := w.parts.DropUsageOrgGroupPartitionsBefore(ctx, cutoff); err3 != nil {
+			w.log.Warn("retention drop usage_org_group_hourly partitions failed", logx.Error(err3))
+		} else {
+			w.lastDropOrgGroupStats.Store(int64(d))
+			if d > 0 {
+				w.log.Info("retention dropped usage_org_group_hourly partitions", logx.Int("count", d))
+			}
+		}
 	}
 	// 路由观测面保留：**独立 cutoff**（routing.observation_retention_days，默认
 	// 7 天），不再搭 usage_stats 的 180 天车——观测深度是可配运维参数，而
@@ -383,6 +409,9 @@ func (w *RetentionWorker) runOnce() {
 	}
 	if err := w.parts.EnsureUsageEntityStatsPartitions(ctx, now, now.AddDate(0, 0, 1)); err != nil {
 		w.log.Warn("retention pre-create usage_entity_stats partitions failed", logx.Error(err))
+	}
+	if err := w.parts.EnsureUsageOrgGroupPartitions(ctx, now, now.AddDate(0, 0, 1)); err != nil {
+		w.log.Warn("retention pre-create usage_org_group_hourly partitions failed", logx.Error(err))
 	}
 	if err := w.parts.EnsureRoutingFactPartitions(ctx, now, now.AddDate(0, 0, 1)); err != nil {
 		w.log.Warn("retention pre-create routing fact partitions failed", logx.Error(err))

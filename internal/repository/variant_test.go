@@ -38,10 +38,10 @@ func TestVariantAggregateRangeOverwrite(t *testing.T) {
 		buckets = append(buckets, mk(g, 1))
 	}
 	// 第一跑：全新范围（DELETE 空）→ 全 INSERT
-	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(time.Hour), base.Add(30*time.Minute), buckets, nil))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(time.Hour), base.Add(30*time.Minute), buckets, nil, nil))
 
 	// 第二跑：同范围同值 → DELETE 后全量覆盖，结果一致（幂等重放）
-	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(time.Hour), base.Add(30*time.Minute), buckets, nil))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(time.Hour), base.Add(30*time.Minute), buckets, nil, nil))
 	total, err := repos.Client.UsageStat.Query().Count(ctx)
 	require.NoError(t, err)
 	require.Equal(t, n, total, "重放同范围不重复计（覆盖语义）")
@@ -51,7 +51,7 @@ func TestVariantAggregateRangeOverwrite(t *testing.T) {
 	for g := int64(1); g <= n; g++ {
 		changed = append(changed, mk(g, 3))
 	}
-	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(time.Hour), base.Add(30*time.Minute), changed, nil))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, base, base.Add(time.Hour), base.Add(30*time.Minute), changed, nil, nil))
 	g1, err := repos.Client.UsageStat.Query().Where(usagestat.GroupIDEQ(1)).Only(ctx)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), g1.RequestCount, "重跑同范围覆盖为新值（非累加）")

@@ -746,6 +746,10 @@ type ErrorResponse struct {
 	// LimitSeconds 成本上限秒数（`window_too_long` 携带；0 = 无上限）
 	LimitSeconds *int64 `json:"limit_seconds,omitempty"`
 
+	// MaxDays 报表 `days` 参数的运行时上限（仅「天数超限」400 携带）= 运行时
+	// `usage.stats_retention_days`（K17）。前端据此收敛天数选择器，**禁写死天数**。
+	MaxDays *int `json:"max_days,omitempty"`
+
 	// Reason 统计窗口被拒的机读原因（仅统计端点可能携带）。取值词表取自规划层原因与
 	// 拒绝原因的**全量映射表**（唯一来源），本版实际会发出的有五个：
 	// raw_horizon/cube_horizon = 起点早于所要读表的保留截止；

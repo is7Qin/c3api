@@ -82,15 +82,45 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   当前形状由 `repository/partition.go` 的 bootstrap-only 幂等 ALTER 补齐，与迁移文本
   逐字互锚在 `TestUsageLogBootstrapAltersMatchMigrations`）。原编号 0013，同样因撞车
   重编号为 0015（内容不变）。
-- **`RequiredVersion` 已抬到 19**（0014 的 price_entries 列 + 0015 的 usage_logs 两列 +
+- **`RequiredVersion` 已抬到 20**（0014 的 price_entries 列 + 0015 的 usage_logs 两列 +
   0016 的组织政策轴三表 + 0017 的 usage_logs 付款主体两列 + 0018 的组织资金面两表/
-  成员四列/组织车道索引 + 0019 的组织邀请/审计两表都是请求路径/启动装配期真的读写）。
-  `head<19` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
-  **`DBContract` 停在 13**：0014/0015/0016/0017/0018/0019 都是 0013 contract 之后的连续
-  expand ⇒ `DBContract=13 ≠ DBHead=19`，兼容判定 `db_contract == binary_contract` 不变；
-  head 快照是 `testdata/0019.catalog.txt`（0014 的中间形状不冻结文件，由
-  `runner_pg_test.go` 的 `Up(Target:14)` 捕获；0015/0016/0017/0018 的形状自本版起成为
+  成员四列/组织车道索引 + 0019 的组织邀请/审计两表 + 0020 的 `usage_org_group_hourly`
+  都是请求路径/启动装配期真的读写）。
+  `head<20` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
+  **`DBContract` 停在 13**：0014…0020 都是 0013 contract 之后的连续
+  expand ⇒ `DBContract=13 ≠ DBHead=20`，兼容判定 `db_contract == binary_contract` 不变；
+  head 快照是 `testdata/0020.catalog.txt`（0014 的中间形状不冻结文件，由
+  `runner_pg_test.go` 的 `Up(Target:14)` 捕获；0015…0019 的形状自本版起成为
   **历史冻结**快照，down 链按它们比对）。
+- 0020（`org_reports`，**expand**）建 `usage_org_group_hourly` 的**分区父表**
+  （组织 × 分组 × UTC **小时**；PARTITION BY RANGE (bucket_time)，按天分区；spec
+  2026-12-12-org-shared-balance §4.1 / §12-P5，P5）+
+  `org_balance_logs` / `org_audit_log` 的普通 `(org_id)` 索引。与 0007/0009/0016/… 同型：
+  **raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它 ⇒ 水位是唯一保证。**为什么抬水位**：
+  组织用量报表（admin `/organizations/{id}/usage/by-group`、owner `/api/user/org/usage`）
+  读该表，head<20 的库上就是 42P01。**为什么是一张新表**：两套既有桶都装不下
+  「组织×分组」——`usage_stats` 无 payer、`usage_entity_stats` 只有一条实体轴（无
+  group 列），而 `(org, model, group)` 三维交叉是 K16-① 明令禁止的爆炸形态；把
+  `(org, group)` 编码进 `entity_id` 是 K16-⑤ 的禁止写法。
+  **为什么是小时桶（「小时存、日读」，K16-③；round-1 修正）**：写侧必须与
+  `usage_stats` / `usage_entity_stats` 同形——DELETE+INSERT 范围 = 聚合窗口
+  `[delFrom, delTo)`（默认 5 分钟一轮只重算 `[trunc_hour(W), trunc_hour(T)+1h)`，
+  每轮成本有界、增量可重算、崩溃重放幂等）；**日粒度只在读取面**由 ≤24 个小时桶求和
+  合成（谓词写在小时间列上、`::date` 只做输出分组）。若写日桶，部分日无法被
+  DELETE+INSERT 覆盖 ⇒ 每轮必须重算「今天 00:00 → now」（20:00 时每轮 20 小时，
+  288 轮/天 ≈ **240× 当日数据重复扫描**，round-1 评审否决的形态）。
+  行数上界 = 活跃 (org,group) 组合 × **24 × 天数**（≤100 组来自 `PUT group-assignments`
+  的结构性上限，K16-④；GROUP BY 天然稀疏，不是笛卡尔积）。**为什么按天分区（P5 fix
+  round1 F1）**：非分区 + 有界 DELETE 的删除吞吐上限只有 12 万行/天（5000 行/时 ×
+  1 轮/时），约 50 个满活跃组织（×100 组）即饱和，`stats_retention_days` 调 7 或 400
+  都挡不住无界增长；分区后保留 = **O(1) DROP 过期日分区**（与 `usage_stats` /
+  `usage_entity_stats` 同一 `StatsRetentionDays` 循环 DROP+预建）。迁移**只建父表**，
+  日分区由 `EnsureAllTablePartitions` 预建；父表已登记 `catalog.PartitionParents`
+  与 `repository.partPartitionedParents`。本表**无 id 列/序列**（唯一键就是业务键
+  `(org_id, bucket_time, group_id)`，已含分区键）。`group_id` 有
+  `→ groups(id)` 外键 ⇒ 写侧只收 `group_id IS NOT NULL` 的真实分组行（不 COALESCE
+  成 0）；组织/组都是软删（行恒在）⇒ 外键成立。**不回填**（K18）：桶是前向聚合，
+  组织分组统计自上线起；UI 不提示该事实。
 - 0019（`org_invites`，**expand**）建组织 owner 面全量的两张 raw SQL 表
   `org_invites` / `org_audit_log`（spec 2026-12-12-org-shared-balance §4.5 / §9.3，P4）。
   与 0007/0009/0016/0018 同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒

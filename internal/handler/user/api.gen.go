@@ -338,6 +338,10 @@ type ErrorResponse struct {
 	// LimitSeconds 成本上限秒数（`window_too_long` 携带；0 = 无上限）
 	LimitSeconds *int64 `json:"limit_seconds,omitempty"`
 
+	// MaxDays 报表 `days` 参数的运行时上限（仅「天数超限」400 携带）= 运行时
+	// `usage.stats_retention_days`（K17）。前端据此收敛天数选择器，**禁写死天数**。
+	MaxDays *int `json:"max_days,omitempty"`
+
 	// Reason 统计窗口被拒的机读原因（仅统计端点可能携带）。取值词表取自规划层原因与
 	// 拒绝原因的**全量映射表**（唯一来源），本版实际会发出的有五个：
 	// raw_horizon/cube_horizon = 起点早于所要读表的保留截止；
@@ -569,6 +573,18 @@ type MyOrgMembershipRole string
 // OrderStatus 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
 type OrderStatus string
 
+// OrgStatsDims 组织统计维度的可用性（P5）：前端据此显示/隐藏维度，不写死清单。
+type OrgStatsDims struct {
+	// KeyUsage 用户自己的 key 用量（usage_entity_stats 的 entity_type='key' 桶）
+	KeyUsage bool `json:"key_usage"`
+
+	// OrgGroup 组织×分组（usage_org_group_hourly 小时桶，读时合成 UTC 日）
+	OrgGroup bool `json:"org_group"`
+
+	// OrgModel 组织总量 + 按模型（usage_entity_stats 的 entity_type='org' 桶）
+	OrgModel bool `json:"org_model"`
+}
+
 // PaymentMethod defines model for PaymentMethod.
 type PaymentMethod struct {
 	// Currency 渠道结算币种（两位小数白名单）
@@ -704,8 +720,17 @@ type StatsCapabilities struct {
 	// BucketGridSeconds 卷积表桶网格单位（秒；恒 3600 = 1 小时）
 	BucketGridSeconds int `json:"bucket_grid_seconds"`
 
+	// Dims 组织统计维度的可用性（P5）：前端据此显示/隐藏维度，不写死清单。
+	Dims OrgStatsDims `json:"dims"`
+
 	// Kinds 键 = 读形状标识（trend/entity_trend/summary/days/top/ttft_sketch/ttft_exact/usage_agg/usage_list/errlog_list）
 	Kinds map[string]StatsKindCapability `json:"kinds"`
+
+	// MaxDays 报表 `days` 参数的**运行时**上限 = `usage.stats_retention_days`（默认 180，
+	// env 可覆盖；与 retention worker 同一事实源，K17）。0 = 保留期关闭（按天数
+	// 不裁桶）⇒ 无上限。前端与 i18n 的「最近 N 天」文案一律由本字段派生，
+	// **禁止**写死 14/30/180 之类天数。
+	MaxDays int `json:"max_days"`
 }
 
 // StatsKindCapability defines model for StatsKindCapability.
@@ -861,6 +886,65 @@ type UserGroup struct {
 	Visibility       *GroupVisibility  `json:"Visibility,omitempty"`
 }
 
+// UserKeyUsage 我的某个 key 的窗口汇总（key 集合只来自当前用户名下的 key——越权在构造上不可能）。
+type UserKeyUsage struct {
+	// Cost 计费成本（毫分）
+	Cost        int64 `json:"cost"`
+	Errors      int64 `json:"errors"`
+	InputTokens int64 `json:"input_tokens"`
+	KeyId       int64 `json:"key_id"`
+
+	// Name 用户面 key 名称（桶里只有 id，名称由 key 元数据回填）
+	Name         string `json:"name"`
+	OutputTokens int64  `json:"output_tokens"`
+	Requests     int64  `json:"requests"`
+	TotalTokens  int64  `json:"total_tokens"`
+}
+
+// UserKeyUsageDay 我的 key 用量的逐日一行（全部 key 合计；UTC 日历日）。
+type UserKeyUsageDay struct {
+	// Cost 计费成本（毫分）
+	Cost int64 `json:"cost"`
+
+	// Day UTC 日历日（当天 00:00:00Z）
+	Day          time.Time `json:"day"`
+	Errors       int64     `json:"errors"`
+	InputTokens  int64     `json:"input_tokens"`
+	OutputTokens int64     `json:"output_tokens"`
+	Requests     int64     `json:"requests"`
+	TotalTokens  int64     `json:"total_tokens"`
+}
+
+// UserKeyUsageReport 我的 key 用量报表（GET /api/user/stats/keys，P5）。数据源 = 既有 `usage_entity_stats` 的 `entity_type='key'` 桶（零 DDL、零新基数；K16-②）。 窗口上限 = 运行时 `usage.stats_retention_days`（K17；超出 ⇒ 400 + max_days）。
+// key 列表上限 200（`MaxStatsListLimit`，单用户 key 数本身无上限）： `keys_total` = 该用户名下 key 总数、`keys_truncated = keys_total > len(keys)`。 超出部分是**显式截断**（前端提示），禁止静默少算。
+type UserKeyUsageReport struct {
+	// Cost 计费成本（毫分）
+	Cost int64 `json:"cost"`
+
+	// Daily 逐日明细（UTC 日历日升序；无用量的日子不出现）
+	Daily       []UserKeyUsageDay `json:"daily"`
+	Days        int64             `json:"days"`
+	Errors      int64             `json:"errors"`
+	From        time.Time         `json:"from"`
+	InputTokens int64             `json:"input_tokens"`
+
+	// Keys 逐 key 汇总（按成本降序、再按 key_id 升序；只列有桶行的 key，最多 200 个；截断由 keys_truncated 显式标记）
+	Keys []UserKeyUsage `json:"keys"`
+
+	// KeysTotal 该用户名下（未软删）key 总数（keys 数组的截断前总数）
+	KeysTotal int64 `json:"keys_total"`
+
+	// KeysTruncated true = 只有前 200 个 key 进了报表/汇总（显式截断，禁止静默）
+	KeysTruncated bool `json:"keys_truncated"`
+
+	// Model 生效的模型过滤（空串 = 全模型）
+	Model        string    `json:"model"`
+	OutputTokens int64     `json:"output_tokens"`
+	Requests     int64     `json:"requests"`
+	To           time.Time `json:"to"`
+	TotalTokens  int64     `json:"total_tokens"`
+}
+
 // UserLogsResponse defines model for UserLogsResponse.
 type UserLogsResponse struct {
 	// NextCursor 下一页游标（本页最后一条 id）；null = 无更多行
@@ -978,6 +1062,9 @@ type UserUsageLog struct {
 
 	// CommitState 交付状态（spec-stream-failure-truth §5.2）；取值域 not_sent/sent_ambiguous/upstream_responded/response_started；null = 未知（历史行或未经该路径），不得解释为 not_sent/upstream_responded；历史行可能带已退役的第五值（已并入 response_started）——按未知处理，不回填、不重判
 	CommitState *string `json:"commit_state"`
+
+	// PayerIsOrg 组织付款徽标（出生定态：payer_kind='org'；P5）。**只投影布尔**——组织 id（payer_id）不透出，徽标只显示「组织」（spec §9.3）；缺省/false = 个人付款
+	PayerIsOrg *bool `json:"payer_is_org,omitempty"`
 }
 
 // StatsTimezone defines model for StatsTimezone.
@@ -1072,6 +1159,15 @@ type GetUserStatsParams struct {
 
 // GetUserStatsParamsGranularity defines parameters for GetUserStats.
 type GetUserStatsParamsGranularity string
+
+// GetUserStatsKeysParams defines parameters for GetUserStatsKeys.
+type GetUserStatsKeysParams struct {
+	// Days 窗口天数（缺省 30）；上限 = 运行时 usage.stats_retention_days（超出 ⇒ 400 + max_days）
+	Days *int `form:"days,omitempty" json:"days,omitempty"`
+
+	// Model 可选模型过滤（空 = 全模型）
+	Model *string `form:"model,omitempty" json:"model,omitempty"`
+}
 
 // GetUserStatsTTFTParams defines parameters for GetUserStatsTTFT.
 type GetUserStatsTTFTParams struct {
@@ -1277,6 +1373,9 @@ type ServerInterface interface {
 	// 统计能力（本部署能查多久——与 /api/admin/stats/capabilities 同一投影）
 	// (GET /api/user/stats/capabilities)
 	GetUserStatsCapabilities(w http.ResponseWriter, r *http.Request)
+	// 我的 key 用量（强制 key 集合 = 当前用户名下的 key）：聚合桶读面，按 UTC 日 + 按 key
+	// (GET /api/user/stats/keys)
+	GetUserStatsKeys(w http.ResponseWriter, r *http.Request, params GetUserStatsKeysParams)
 	// 我的 TTFT 聚合（强制 user_id = 当前用户）
 	// (GET /api/user/stats/ttft)
 	GetUserStatsTTFT(w http.ResponseWriter, r *http.Request, params GetUserStatsTTFTParams)
@@ -1511,6 +1610,12 @@ func (_ Unimplemented) GetUserStats(w http.ResponseWriter, r *http.Request, para
 // 统计能力（本部署能查多久——与 /api/admin/stats/capabilities 同一投影）
 // (GET /api/user/stats/capabilities)
 func (_ Unimplemented) GetUserStatsCapabilities(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 我的 key 用量（强制 key 集合 = 当前用户名下的 key）：聚合桶读面，按 UTC 日 + 按 key
+// (GET /api/user/stats/keys)
+func (_ Unimplemented) GetUserStatsKeys(w http.ResponseWriter, r *http.Request, params GetUserStatsKeysParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2399,6 +2504,41 @@ func (siw *ServerInterfaceWrapper) GetUserStatsCapabilities(w http.ResponseWrite
 	handler.ServeHTTP(w, r)
 }
 
+// GetUserStatsKeys operation middleware
+func (siw *ServerInterfaceWrapper) GetUserStatsKeys(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetUserStatsKeysParams
+
+	// ------------- Optional query parameter "days" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "days", r.URL.Query(), &params.Days)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "days", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "model" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "model", r.URL.Query(), &params.Model)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "model", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserStatsKeys(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetUserStatsTTFT operation middleware
 func (siw *ServerInterfaceWrapper) GetUserStatsTTFT(w http.ResponseWriter, r *http.Request) {
 
@@ -2800,6 +2940,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/stats/capabilities", wrapper.GetUserStatsCapabilities)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/stats/keys", wrapper.GetUserStatsKeys)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/stats/ttft", wrapper.GetUserStatsTTFT)

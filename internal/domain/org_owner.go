@@ -112,9 +112,10 @@ type OrgAuditEntry struct {
 
 // OrgRosterMember 成员 roster 行（owner 面）。
 //
-// **UsageCount / SpentMillis 只聚合 `payer_kind='org' AND payer_id=本组织` 的行**——
-// 绝不暴露成员个人消费（spec §9.3 硬约束）。usage_logs 是日分区，窗口 = 现存分区
-// （保留期，默认 30d）。
+// **只有额度计数器**（P5 规模硬化，S1）：roster 是 O(成员) 的读面，**不含任何用量
+// 聚合**——`usage_logs` 是 30d 日分区（1k 成员 × 100 请求/天 ≈ 300 万行），在 roster
+// 里对全员聚合会让每次翻页都全量扫 30 个分区（P4 遗留缺陷）。用量走独立的组织报表端点
+// （`/api/user/org/usage`：读聚合桶，不触达 usage_logs）；**不得把用量字段加回本结构**。
 type OrgRosterMember struct {
 	UserID           int64
 	Email            string
@@ -123,8 +124,6 @@ type OrgRosterMember struct {
 	FallbackPersonal bool
 	SpendLimitMillis int64
 	SpendUsedMillis  int64
-	UsageCount       int64
-	SpentMillis      int64
 }
 
 // OrgOwnerSummary owner 可见的组织摘要（GET /api/user/org）：组织行 + 钱包 +

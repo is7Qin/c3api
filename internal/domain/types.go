@@ -1044,6 +1044,35 @@ type EntityStatBucket struct {
 	TTFTMaxMS           int64
 }
 
+// OrgGroupHourlyBucket 组织×分组×UTC 小时卷积桶（`usage_org_group_hourly` 行语义，
+// P5 spec §4.1 / §12-P5，K16-③「小时存、日读」）：维度恰两个（org × group）——
+// `model` 不进本桶，`(org, model, group)` 三维交叉会爆炸（K16-①）；高基数轴
+// （user/key）永不与本桶相交（K16-②）。**写小时桶**的理由：与既有
+// usage_stats/usage_entity_stats 完全同形——DELETE+INSERT 范围 = 聚合窗口
+// `[delFrom, delTo)`，增量可重算、崩溃重放幂等、每轮成本有界（默认 5m 周期只重算
+// 1–2 小时窗口）。**日粒度只在读取面**由 ≤24 个小时桶求和合成：若写日桶，部分日
+// 无法被 DELETE+INSERT 覆盖 ⇒ 每轮必须重算「今天 00:00 → now」（20:00 时每轮 20
+// 小时，288 轮/天 ≈ 240× 当日数据重复扫描——round-1 评审否决的形态）。
+// 行数上界 = **活跃 (org,group) 组合 × 24 × 保留天数**（小时桶；≤100 组来自
+// PUT group-assignments 的结构性上限，K16-④ 的正确公式——旧文本「组织数 × 100 ×
+// 天数」漏了小时粒度）。`BucketTime` 恒为 UTC 整点（与
+// usage_stats/usage_entity_stats 的 bucket_time 同一套口径；浏览器时区只活在读取面）。
+//
+// 写入由 stats-agg worker 与 cube/entity 两桶**同事务**完成；桶是前向聚合
+// （watermark 只推进），上线前无 `payer_kind='org'` 行 ⇒ 组织分组统计自上线起，
+// **不回填**（K18：空数据按空数据渲染，UI 不出「自上线起」提示）。
+type OrgGroupHourlyBucket struct {
+	BucketTime   time.Time // 对齐到 UTC 整点
+	OrgID        int64
+	GroupID      int64
+	RequestCount int64
+	ErrorCount   int64
+	InputTokens  int64
+	OutputTokens int64
+	TotalTokens  int64
+	Cost         int64 // 毫分（计费预聚合成本）
+}
+
 // TTFTSummary TTFT 卡片聚合（/stats/ttft 与 /api/user/stats/ttft 响应内核）。
 // Source 恒标分支身份："exact"（usage_logs percentile_cont 精确）或 "sketch"
 // （cube hist 服务端合并插值）；空窗 = 零值结构（Count:0），Source 仍标分支

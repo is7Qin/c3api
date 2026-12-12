@@ -15,6 +15,23 @@ export function formatDateTime(iso?: string): string {
   return d.toLocaleString('zh-CN', { hour12: false })
 }
 
+// formatUTCDate 报表**日桶**的日期格式化（P5 G3：UTC 日界展示）。
+//
+// 语义分野（有意两套，注释钉住别再"统一"）：
+//   - 既有 `/stats` 的桶是**浏览器时区**桶：请求携带 timezone，服务端按该时区聚合、
+//     桶时间是绝对时刻 ⇒ 前端用 `new Date(...)` 本地渲染恰一次（见 browserTimeZone）；
+//   - 组织报表的日桶是 **UTC 日历日**（后端 `bucket_time AT TIME ZONE 'UTC'` 的日期，
+//     `00:00:00Z`）：它不是"某个时刻"，语义就是 UTC 那一天 ⇒ 必须按 UTC 渲染。
+//     用浏览器时区格式化会让负偏移时区（如 UTC-5）把 `2026-08-24T00:00:00Z` 显示成
+//     `8/23/2026 19:00`——日期错一天。所以这里只输出 `YYYY-MM-DD`（locale 无关、
+//     与后端 `::date` 逐字同形），并在表格表头标注「UTC」。
+export function formatUTCDate(iso?: string): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '—'
+  return d.toISOString().slice(0, 10)
+}
+
 // 浏览器 IANA 时区名（request-browser-timezone-stats）：全部统计/概览/账号
 // 用量请求统一携带 `timezone` 参数，服务端按该时区聚合分组桶与缺省"当天"
 // 日界；返回桶为本地桶起点的绝对时刻，前端用 new Date 浏览器本地渲染恰一次

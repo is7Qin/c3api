@@ -30,12 +30,11 @@ import (
 // KindMultipliers，**不新增** `Change.Orgs`（多一个 Kind 就多一条装载路径与一份
 // 广播矩阵，而载荷完全相同）。
 
-// orgMaxMembers / orgMaxGroups 单次替换的上限（与 SetGroupAssignments 的 100
-// 同量级）：管理面 PUT 是**整体替换**，列表长度就是组织的成员/授予规模上限。
-const (
-	orgMaxMembers = 100
-	orgMaxGroups  = 100
-)
+// orgMaxMembers 单次成员替换的成员数上限（与 SetGroupAssignments 的 100 同量级）：
+// 管理面 PUT 是**整体替换**，列表长度就是组织的成员规模上限。
+// 分组授予的规模上限**不在这里**：唯一事实源是 `domain.OrgMaxGroups`（service 写面
+// 校验与 repository by-group 读面的防御性 LIMIT 共用同一常量，禁止再定义第二份 100）。
+const orgMaxMembers = 100
 
 // orgMultiplierMax 倍率上限（万分数，= ×10，与 SetGroupAssignments 逐字一致；
 // API 边界的正常值 0~10 换算成 0~100000）。
@@ -284,7 +283,7 @@ func (s *Service) normalizeOrgUserIDs(ctx context.Context, ownerUserID int64, us
 // 只取活组），所以编辑器整份回写不会携带它；替换写的撤销差集也读同一窄化集合，
 // 存量行原地保留、不被静默删除。
 func (s *Service) normalizeOrgAssignments(ctx context.Context, assigns []*domain.OrgGroupAssignment) ([]*domain.OrgGroupAssignment, error) {
-	if len(assigns) > orgMaxGroups {
+	if len(assigns) > domain.OrgMaxGroups {
 		return nil, ErrInvalidInput
 	}
 	out := make([]*domain.OrgGroupAssignment, 0, len(assigns))

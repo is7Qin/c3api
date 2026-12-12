@@ -813,6 +813,63 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/organizations/{id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 组织用量报表（platform_admin）：聚合桶读面——按 UTC 日 + 按模型，只统计本组织付款 */
+        get: operations["GetOrganizationsIdUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organizations/{id}/usage/by-group": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 组织×分组用量（platform_admin，**有界读面**）：默认按组聚合 ≤100 行；`?group_id=` 才返回该组的按天序列 */
+        get: operations["GetOrganizationsIdUsageByGroup"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organizations/{id}/reconciliation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 组织对账报表（platform_admin）：R4 恒等式（settled_cost_total == I − O − W + R + WO） */
+        get: operations["GetOrganizationsIdReconciliation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/settings": {
         parameters: {
             query?: never;
@@ -1694,6 +1751,39 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/user/stats/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 我的 key 用量（强制 key 集合 = 当前用户名下的 key）：聚合桶读面，按 UTC 日 + 按 key
+         * @description 数据源 = 既有 `usage_entity_stats` 的 `entity_type='key'` 桶（零 DDL、零新基数；
+         *     key 属高基数轴，只与 model 同桶、不与 org/group 交叉 —— K16-②）。key id 集合
+         *     **只**来自 `ListKeysByUser(当前用户)`，请求里不接受任何 key id 参数 —— 授权在
+         *     构造上收死，不靠二次校验。
+         *
+         *     窗口上限 = **运行时** `usage.stats_retention_days`（与 retention worker 同源，
+         *     默认 180、env 可覆盖）；超出 ⇒ 400 且错误体回带 `max_days`。前端天数选择器由
+         *     `/api/user/stats/capabilities` 的 `max_days` 派生 —— **禁写死天数**（K17）。
+         *
+         *     **成本口径（P5 裁决实测，接受现状、不动结构）**：查询按 `key_id = ANY($ids)`
+         *     走 `usage_entity_stats` 的 `(entity_type, entity_id, bucket_time)` 索引，
+         *     180 天 × 50 个 key ≈ 216k 桶行 / DB ~241ms（本机 Docker 口径），响应只有
+         *     ≤180 日行 + ≤key 数 行 ⇒ **有界且可接受**，不加窗口默认值、不改桶结构。
+         *     该读数随 `days × key 数` 线性增长（key 数被用户自身 key 列表收死）。
+         */
+        get: operations["GetUserStatsKeys"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/user/features": {
         parameters: {
             query?: never;
@@ -1843,8 +1933,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 成员 roster（owner）：角色/付款开关/额度两态 + **只统计 payer_kind='org' 的用量**
-         * @description 聚合口径是硬约束：`usage_count` / `spent_millis` 只汇总该成员在**本组织付款** （`usage_logs.payer_kind='org' AND payer_id=本组织`）的行——**绝不**暴露成员个人 消费（K7/§9.3）。usage_logs 是日分区（保留期内），roster 的用量窗口 = 现存分区。
+         * 成员 roster（owner）：分页只读额度计数器（O(成员)，**不含任何用量聚合**）
+         * @description P5 规模硬化（S1/S2）：roster 是 O(成员) 的读面，**不**聚合 `usage_logs` （1k 成员 × 100 请求/天 ≈ 300 万行/30d；P4 把它放进 roster 会让每次翻页全量扫 30 个分区）。行内只有额度计数器；组织用量走 `GET /api/user/org/usage?days=N` （单组织窗口报表，读聚合桶——K15 后统计面不触达 `usage_logs`，r1 的
+         *     分页：`limit` 缺省 100 / 上限 200（服务端权威钳制）；`offset` 缺省 0。 响应带 `total`（active 成员总数，`org_members` PK 前缀范围内只数不扫行）。
+         *     ⚠ **破坏性 API 变更（发布说明，P5）**：行字段 `usage_count` / `spent_millis` 已删除、新增分页参数与 `total`（详见 `OrgRosterMember` 描述）；外部调用方需适配。
          */
         get: operations["GetUserOrgMembers"];
         put?: never;
@@ -1980,6 +2072,60 @@ export interface paths {
         };
         /** 组织资金台账（owner；id 降序，最多 200 行） */
         get: operations["GetUserOrgLedger"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 本组织用量报表（owner）：聚合桶读面——按 UTC 日 + 按模型 + 按分组，强制本组织 */
+        get: operations["GetUserOrgUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org/usage/by-group": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 本组织×分组用量（owner，**有界读面**）：默认按组聚合 ≤100 行；`?group_id=` 才返回该组的按天序列
+         * @description owner 版 by-group（spec §9.2 owner 行）：与 admin `GET /organizations/{id}/usage/by-group` **同一个服务实现**（`GetOrgUsageByGroupReport` 的共享内核），组织 id 来自 `OrgScope`（强制本组织，不从请求读）。读 `usage_org_group_hourly` 的小时桶并在读时合成 UTC 日——**不读 usage_logs**（K15）。 两种互斥模式：缺省 = 按组聚合窗口汇总（≤100 行，daily 恒空）；给出 `group_id` = 该组逐日序列（≤ 窗口日数）。任何模式都不返回「天 × 组」全交叉（F2）。
+         */
+        get: operations["GetUserOrgUsageByGroup"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org/reconciliation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 本组织对账报表（owner）：R4 恒等式（settled_cost_total == I − O − W + R + WO） */
+        get: operations["GetUserOrgReconciliation"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3595,6 +3741,11 @@ export interface components {
             effective_to?: string;
             /** @description 覆盖判定所依据的最保守保留天数（`*_horizon` 携带） */
             retention_days?: number;
+            /**
+             * @description 报表 `days` 参数的运行时上限（仅「天数超限」400 携带）= 运行时
+             *     `usage.stats_retention_days`（K17）。前端据此收敛天数选择器，**禁写死天数**。
+             */
+            max_days?: number;
         };
         StatsCapabilities: {
             /** @description 卷积表桶网格单位（秒；恒 3600 = 1 小时） */
@@ -3603,6 +3754,23 @@ export interface components {
             kinds: {
                 [key: string]: components["schemas"]["StatsKindCapability"];
             };
+            /**
+             * @description 报表 `days` 参数的**运行时**上限 = `usage.stats_retention_days`（默认 180，
+             *     env 可覆盖；与 retention worker 同一事实源，K17）。0 = 保留期关闭（按天数
+             *     不裁桶）⇒ 无上限。前端与 i18n 的「最近 N 天」文案一律由本字段派生，
+             *     **禁止**写死 14/30/180 之类天数。
+             */
+            max_days: number;
+            dims: components["schemas"]["OrgStatsDims"];
+        };
+        /** @description 组织统计维度的可用性（P5）：前端据此显示/隐藏维度，不写死清单。 */
+        OrgStatsDims: {
+            /** @description 组织总量 + 按模型（usage_entity_stats 的 entity_type='org' 桶） */
+            org_model: boolean;
+            /** @description 组织×分组（usage_org_group_hourly 小时桶，读时合成 UTC 日） */
+            org_group: boolean;
+            /** @description 用户自己的 key 用量（usage_entity_stats 的 entity_type='key' 桶） */
+            key_usage: boolean;
         };
         StatsKindCapability: {
             /**
@@ -5340,6 +5508,8 @@ export interface components {
             AboveHit?: boolean;
             /** @description 本次扣费透支（余额不足扣为负余额） */
             Overdraft?: boolean;
+            /** @description 组织付款徽标（出生定态：payer_kind='org'；P5）。**只投影布尔**——组织 id（payer_id）不透出，徽标只显示「组织」（spec §9.3）；缺省/false = 个人付款 */
+            payer_is_org?: boolean;
             /** Format: date-time */
             CreatedAt?: string;
         };
@@ -5441,6 +5611,8 @@ export interface components {
             AboveHit?: boolean;
             /** @description 本次扣费透支（余额不足扣为负余额） */
             Overdraft?: boolean;
+            /** @description 组织付款徽标（出生定态：payer_kind='org'；P5）。**只投影布尔**——组织 id（payer_id）不透出，徽标只显示「组织」（spec §9.3）；缺省/false = 个人付款 */
+            payer_is_org?: boolean;
             /** Format: date-time */
             CreatedAt?: string;
         };
@@ -7103,6 +7275,354 @@ export interface components {
              */
             prev_used_millis: number;
         };
+        /**
+         * @description 组织对账报表（R4 恒等式，spec 2026-12-12 §7.3）：金额一律毫分。
+         *     `expected = credits − debits − balance + receivables + write_offs`； `delta = settled_cost_total − expected`；`ok = delta == 0`。
+         *     **不依赖 usage_logs**：usage_logs 是 30d 日分区表（超保留期的分区会被 retention DROP ⇒ Σcost 从结构上不可对），权威事实是钱包行的封账累加器 `settled_cost_total` 与 `org_balance_logs` 按 kind 的三面求和。 credits = Σ(admin_credit, transfer_in)、debits = Σ(admin_debit, transfer_out)、 write_offs = Σ(write_off)；`settle_arrears` 与 `budget_reset` 不属于任何一面。
+         */
+        OrganizationReconciliation: {
+            /**
+             * Format: int64
+             * @description I = Σ(admin_credit, transfer_in) 入金
+             */
+            credits: number;
+            /**
+             * Format: int64
+             * @description O = Σ(admin_debit, transfer_out) 出金
+             */
+            debits: number;
+            /**
+             * Format: int64
+             * @description WO = Σ(write_off) 核销
+             */
+            write_offs: number;
+            /**
+             * Format: int64
+             * @description W = 钱包当前余额
+             */
+            balance: number;
+            /**
+             * Format: int64
+             * @description R = 当前应收
+             */
+            receivables: number;
+            /**
+             * Format: int64
+             * @description 封账累加器（组织结算累计成本，只增不改）
+             */
+            settled_cost_total: number;
+            /**
+             * Format: int64
+             * @description I − O − W + R + WO
+             */
+            expected: number;
+            /**
+             * Format: int64
+             * @description settled_cost_total − expected（0 = 对账成立）
+             */
+            delta: number;
+            /** @description delta == 0 */
+            ok: boolean;
+        };
+        /**
+         * @description 组织用量报表的一行（按 **UTC 日历日**聚合）。读 `usage_entity_stats` 的
+         *     `entity_type='org'` 小时桶，读时对 ≤24 个桶求和（K16-③ 粒度分级）——
+         *     **不读 usage_logs**（K15）。
+         */
+        OrganizationUsageDay: {
+            /**
+             * Format: date-time
+             * @description UTC 日历日（当天 00:00:00Z）
+             */
+            day: string;
+            /**
+             * Format: int64
+             * @description 组织付款的请求数
+             */
+            requests: number;
+            /**
+             * Format: int64
+             * @description 组织付款行里的已交付失败子集（err_logs 无 payer ⇒ 纯拒绝行无法归属，契约事实）
+             */
+            errors: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            total_tokens: number;
+            /**
+             * Format: int64
+             * @description 计费成本（毫分）
+             */
+            cost: number;
+        };
+        /**
+         * @description 组织用量「按模型」的窗口汇总行。桶维度 = org × model（K16-②：两者都不是
+         *     高基数互交禁区）；`model` 是客户端请求模型（usage_logs.model 口径）。
+         */
+        OrganizationUsageModel: {
+            /** @description 客户端请求模型（空串 = 未标注模型的历史行） */
+            model: string;
+            /** Format: int64 */
+            requests: number;
+            /** Format: int64 */
+            errors: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            total_tokens: number;
+            /**
+             * Format: int64
+             * @description 计费成本（毫分）
+             */
+            cost: number;
+        };
+        /**
+         * @description 组织用量「按分组」的窗口汇总行（读 `usage_org_group_hourly` 的小时桶，读时先合成 UTC 日再折窗口）。
+         *     桶维度 = org × group（K16：单桶两维；100 组上限来自 PUT group-assignments）。
+         *     **只覆盖有分组的请求**（写侧 `group_id IS NOT NULL`）：未分组请求计入组织总量/按模型，
+         *     不出现本数组（因此不存在 group_id = 0 的行）。
+         */
+        OrganizationUsageGroup: {
+            /**
+             * Format: int64
+             * @description 分组 id（真实分组；未分组请求不进本表）
+             */
+            group_id: number;
+            /** Format: int64 */
+            requests: number;
+            /** Format: int64 */
+            errors: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            total_tokens: number;
+            /**
+             * Format: int64
+             * @description 计费成本（毫分）
+             */
+            cost: number;
+        };
+        /** @description 组织×分组×UTC 日的一行。**只在 `?group_id=` 模式出现**（该组的按天序列； `usage_org_group_hourly` 的小时桶读时按 UTC 日求和，日粒度不是写侧桶）； 默认按组聚合模式下 `daily` 恒为空数组。 */
+        OrganizationUsageGroupDay: {
+            /**
+             * Format: date-time
+             * @description UTC 日历日（当天 00:00:00Z）
+             */
+            day: string;
+            /**
+             * Format: int64
+             * @description 分组 id（该组由请求的 group_id 收死；未分组不进本表）
+             */
+            group_id: number;
+            /** Format: int64 */
+            requests: number;
+            /** Format: int64 */
+            errors: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            total_tokens: number;
+            /**
+             * Format: int64
+             * @description 计费成本（毫分）
+             */
+            cost: number;
+        };
+        /**
+         * @description 组织用量报表（spec 2026-12-12 §9.2 / §12-P5）。窗口 = 请求时刻往前 `days` 天 （半开区间 [from, to)）；**只统计本组织付款**（聚合桶的 entity_type='org' / org_id 收死 —— 成员个人消费绝不进报表，§9.3）。
+         *     数据源 = 聚合桶（K15）：`daily`/`models`/汇总读 `usage_entity_stats` 的 `entity_type='org'` 小时桶（读时折 UTC 日）；`groups` 读 `usage_org_group_hourly` （按天分区的小时桶，读时先合成 UTC 日再折窗口；**按组聚合 ≤100 行**；仅 owner 面 与 by-group 请求填充，admin `/usage` 恒空数组）。
+         *     窗口上限（K17）：`days` 上限 = **运行时** `usage.stats_retention_days`（与 retention worker 同源，默认 180）；超出 ⇒ **400** 且错误体回带 `max_days` （不静默裁剪成「看起来少用量」）。`days` 缺省 30，且缺省值 ≤ 上限。
+         *     **不回填（K18）**：桶是前向聚合，上线前的组织用量不存在；空数组按空数据渲染， UI **不得**出现「自上线起/数据从某日开始」之类提示。
+         */
+        OrganizationUsageReport: {
+            /**
+             * Format: int64
+             * @description 实际生效的窗口天数（≤ 运行时上限；缺省 30）
+             */
+            days: number;
+            /**
+             * Format: date-time
+             * @description 窗口下界（含）
+             */
+            from: string;
+            /**
+             * Format: date-time
+             * @description 窗口上界（不含），= 请求时刻
+             */
+            to: string;
+            /** @description 生效的模型过滤（空串 = 全模型）；按模型分组恒回带 */
+            model: string;
+            /**
+             * Format: int64
+             * @description 窗口内组织付款请求数（= Σ daily.requests）
+             */
+            requests: number;
+            /** Format: int64 */
+            errors: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            total_tokens: number;
+            /**
+             * Format: int64
+             * @description 窗口内组织计费成本（毫分）
+             */
+            cost: number;
+            /** @description 逐日明细（UTC 日历日升序；无用量的日子不出现） */
+            daily: components["schemas"]["OrganizationUsageDay"][];
+            /** @description 按模型分组（模型名升序；model 过滤时只有一项） */
+            models: components["schemas"]["OrganizationUsageModel"][];
+            /** @description 按分组窗口汇总（按 group_id 升序；**按组聚合 ≤100 行**，天×组全交叉不出现；admin `/usage` 恒空数组 = 未请求该维度，非「无分组用量」） */
+            groups: components["schemas"]["OrganizationUsageGroup"][];
+            /**
+             * Format: int64
+             * @description 窗口内分组总数（`groups` 数组的 **LIMIT 之前**总数；0 = 无分组用量）。`groups` 被截断时据此判读
+             */
+            groups_total: number;
+            /** @description true = `groups` 只含前 100 个分组（显式截断，禁止静默）；顶层 requests/cost 等汇总来自日粒度桶、**不受分组截断影响** */
+            groups_truncated: boolean;
+        };
+        /**
+         * @description 组织×分组用量（GET /organizations/{id}/usage/by-group 与 owner 版 GET /api/user/org/usage/by-group）——**有界读面（F2）**，两种互斥模式。 读 `usage_org_group_hourly`（**按天分区**）的小时桶并在读时合成 UTC 日—— **不读 usage_logs**（K15）。
+         *     默认（无 group_id）：`groups` = 窗口内**按组聚合**（每组件一行，≤100 行； 行数上界来自 `PUT group-assignments` 的分组数上限，服务端另有防御性 LIMIT）， `daily` 恒空数组。
+         *     `?group_id=X`：`daily` = 该组的逐日序列（行数 ≤ 窗口覆盖的 UTC 日数）， `groups` = 该组**一行**窗口汇总（由同一份日行折叠）。
+         *     **窗口汇总恒为精确值**：默认模式的 requests/errors/tokens/cost 由 SQL 窗口函数 在 LIMIT **之前**求和（= 窗口内**全部**分组之和），**不是**截断后各行相加； `total_groups` = 窗口内分组总数（LIMIT 前）、`truncated = total_groups > len(groups)`。 禁止「LIMIT 100 后再各自求和当总额」（会静默少算）。
+         *     **任何模式都不返回「天 × 组」全交叉**（裁决实测 180d/100 组 = 18,000 行 / 2.3MB、无分页）。窗口上限同 K17。
+         */
+        OrganizationUsageGroupReport: {
+            /** Format: int64 */
+            days: number;
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            /**
+             * Format: int64
+             * @description 生效的分组过滤（0 = 默认按组聚合模式；>0 = 该组按天序列模式）
+             */
+            group_id: number;
+            /** Format: int64 */
+            requests: number;
+            /** Format: int64 */
+            errors: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            total_tokens: number;
+            /**
+             * Format: int64
+             * @description 计费成本（毫分）
+             */
+            cost: number;
+            /** @description 该分组的逐日明细（按 day 升序；无用量的日子不出现）。**仅 `?group_id=` 模式填充**；默认按组聚合模式恒为空数组（不再返回天×组全交叉）。 */
+            daily: components["schemas"]["OrganizationUsageGroupDay"][];
+            /** @description 按分组窗口汇总（按 group_id 升序；默认模式 ≤100 行；`?group_id=` 模式只有 该组一行） */
+            groups: components["schemas"]["OrganizationUsageGroup"][];
+            /**
+             * Format: int64
+             * @description 窗口内分组总数（默认模式 = LIMIT 之前的分组数；`?group_id=` 模式 = 1/0）。`groups` 被 LIMIT 截断时据此判读
+             */
+            total_groups: number;
+            /** @description true = `groups` 只含前 100 个分组（显式截断，禁止静默）；requests/cost 等汇总仍是 LIMIT 前**全部**分组的精确值 */
+            truncated: boolean;
+        };
+        /** @description 我的 key 用量的逐日一行（全部 key 合计；UTC 日历日）。 */
+        UserKeyUsageDay: {
+            /**
+             * Format: date-time
+             * @description UTC 日历日（当天 00:00:00Z）
+             */
+            day: string;
+            /** Format: int64 */
+            requests: number;
+            /** Format: int64 */
+            errors: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            total_tokens: number;
+            /**
+             * Format: int64
+             * @description 计费成本（毫分）
+             */
+            cost: number;
+        };
+        /** @description 我的某个 key 的窗口汇总（key 集合只来自当前用户名下的 key——越权在构造上不可能）。 */
+        UserKeyUsage: {
+            /** Format: int64 */
+            key_id: number;
+            /** @description 用户面 key 名称（桶里只有 id，名称由 key 元数据回填） */
+            name: string;
+            /** Format: int64 */
+            requests: number;
+            /** Format: int64 */
+            errors: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            total_tokens: number;
+            /**
+             * Format: int64
+             * @description 计费成本（毫分）
+             */
+            cost: number;
+        };
+        /**
+         * @description 我的 key 用量报表（GET /api/user/stats/keys，P5）。数据源 = 既有 `usage_entity_stats` 的 `entity_type='key'` 桶（零 DDL、零新基数；K16-②）。 窗口上限 = 运行时 `usage.stats_retention_days`（K17；超出 ⇒ 400 + max_days）。
+         *     key 列表上限 200（`MaxStatsListLimit`，单用户 key 数本身无上限）： `keys_total` = 该用户名下 key 总数、`keys_truncated = keys_total > len(keys)`。 超出部分是**显式截断**（前端提示），禁止静默少算。
+         */
+        UserKeyUsageReport: {
+            /** Format: int64 */
+            days: number;
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            /** @description 生效的模型过滤（空串 = 全模型） */
+            model: string;
+            /** Format: int64 */
+            requests: number;
+            /** Format: int64 */
+            errors: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            total_tokens: number;
+            /**
+             * Format: int64
+             * @description 计费成本（毫分）
+             */
+            cost: number;
+            /** @description 逐日明细（UTC 日历日升序；无用量的日子不出现） */
+            daily: components["schemas"]["UserKeyUsageDay"][];
+            /** @description 逐 key 汇总（按成本降序、再按 key_id 升序；只列有桶行的 key，最多 200 个；截断由 keys_truncated 显式标记） */
+            keys: components["schemas"]["UserKeyUsage"][];
+            /**
+             * Format: int64
+             * @description 该用户名下（未软删）key 总数（keys 数组的截断前总数）
+             */
+            keys_total: number;
+            /** @description true = 只有前 200 个 key 进了报表/汇总（显式截断，禁止静默） */
+            keys_truncated: boolean;
+        };
         /** @description owner 可见的组织摘要：组织行 + 钱包（余额/应收）+ 成员数与 pending 邀请数。 **成员面看不到这些**（`/api/user/me/org` 的字段白名单是结构性的，K10）。 */
         OrgOwnerSummary: {
             organization: components["schemas"]["Organization"];
@@ -7122,7 +7642,11 @@ export interface components {
         OrgPatch: {
             name: string;
         };
-        /** @description 成员 roster 行。`usage_count`/`spent_millis` **只统计该成员在本组织的付款** （`payer_kind='org' AND payer_id=本组织`）——绝不暴露成员个人消费。 */
+        /**
+         * @description 成员 roster 行（P5 S1：**只有额度计数器**，不含任何用量字段）。
+         *     ⚠ **破坏性 API 变更（发布说明，P5）**：P4 的 roster 行字段 `usage_count` 与 `spent_millis` 已被**删除**（不再返回，也不保留 deprecated 别名）；同时 `GET /api/user/org/members` 新增 `limit`/`offset` 查询参数与响应 `total`。 删除原因是 P4 的「全员 30d 用量聚合」= 每次翻页扫 30 个 usage_logs 分区 （1k 成员 × 100 请求/天 ≈ 300 万行，S1 缺陷）；用量改看独立报表 `GET /api/user/org/usage?days=N`（聚合桶，K15）。前端本仓库无该字段消费者 （P4 只加了 client 方法），但外部调用方需要按此说明适配。
+         *     `usage_logs` 是 30d 日分区（1k 成员 × 100 请求/天 ≈ 300 万行），在 roster 里 聚合全员用量 = 每次翻页全量扫 30 分区（P4 遗留缺陷）；用量看 `GET /api/user/org/usage?days=N`。**不得把 usage_count/spent_millis 加回本结构。**
+         */
         OrgRosterMember: {
             /** Format: int64 */
             user_id: number;
@@ -7138,19 +7662,15 @@ export interface components {
             spend_limit_millis: number;
             /** Format: int64 */
             spend_used_millis: number;
-            /**
-             * Format: int64
-             * @description 组织付款的用量行数（现存分区）
-             */
-            usage_count: number;
-            /**
-             * Format: int64
-             * @description 组织付款的累计成本（毫分，现存分区）
-             */
-            spent_millis: number;
         };
+        /** @description roster 当前页 + active 成员总数（分页响应；total 只数不扫行）。 */
         OrgRosterResponse: {
             members: components["schemas"]["OrgRosterMember"][];
+            /**
+             * Format: int64
+             * @description active 成员总数（与分页无关）
+             */
+            total: number;
         };
         OrgMemberRemoval: {
             /** Format: int64 */
@@ -8927,6 +9447,85 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    GetOrganizationsIdUsage: {
+        parameters: {
+            query?: {
+                /** @description 窗口天数（缺省 30）；上限 = **运行时** `usage.stats_retention_days`（与 retention worker 同源，默认 180、env 可覆盖），超出 ⇒ 400 且错误体回带 `max_days`（不静默裁剪） */
+                days?: number;
+                /** @description 可选模型过滤（空 = 全模型）；按模型分组恒回带 */
+                model?: string;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 逐日明细 + 按模型汇总 + 窗口汇总（读聚合桶，最长 180d） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationUsageReport"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetOrganizationsIdUsageByGroup: {
+        parameters: {
+            query?: {
+                /** @description 窗口天数（缺省 30）；上限 = 运行时 usage.stats_retention_days（超出 ⇒ 400 + max_days） */
+                days?: number;
+                /** @description 可选分组过滤：缺省 = **按组聚合**模式（窗口内每组件一行，≤100 行； 行数上界来自 `PUT group-assignments` 的分组数上限，服务端另有防御性 LIMIT）；给出时才返回**该组**的按天序列（行数 ≤ 窗口覆盖的 UTC 日数）。 **显式 0 或负数 ⇒ 400**（与 `minimum: 1` 一致；响应里的 `group_id=0` 只是 「未指定」哨兵，不是合法请求值）。**任何模式都不返回「天 × 组」全交叉** （F2：裁决实测 180d/100 组 = 18,000 行 / 2.3MB、无分页）。 */
+                group_id?: number;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 默认模式 = 按分组窗口汇总（≤100 行，daily 为空）；group_id 模式 = 该组逐日序列 + 该组汇总 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationUsageGroupReport"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetOrganizationsIdReconciliation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 对账事实与恒等式结论（delta != 0 ⇒ ok=false） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationReconciliation"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     GetAdminSettings: {
         parameters: {
             query?: never;
@@ -10509,6 +11108,32 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    GetUserStatsKeys: {
+        parameters: {
+            query?: {
+                /** @description 窗口天数（缺省 30）；上限 = 运行时 usage.stats_retention_days（超出 ⇒ 400 + max_days） */
+                days?: number;
+                /** @description 可选模型过滤（空 = 全模型） */
+                model?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 逐日明细 + 逐 key 汇总 + 窗口汇总 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserKeyUsageReport"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     GetUserFeatures: {
         parameters: {
             query?: never;
@@ -10765,14 +11390,17 @@ export interface operations {
     };
     GetUserOrgMembers: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description 成员 roster（owner 排前，其余按 user_id） */
+            /** @description 成员 roster 当前页（owner 排前，其余按 user_id）+ 总数 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -11015,6 +11643,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OrganizationLedgerResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserOrgUsage: {
+        parameters: {
+            query?: {
+                /** @description 窗口天数（缺省 30）；上限 = **运行时** `usage.stats_retention_days`（与 retention worker 同源，默认 180、env 可覆盖），超出 ⇒ 400 且错误体回带 `max_days`（不静默裁剪） */
+                days?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 逐日明细 + 按模型汇总 + 按分组汇总 + 窗口汇总（读聚合桶，最长 180d） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationUsageReport"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserOrgUsageByGroup: {
+        parameters: {
+            query?: {
+                /** @description 窗口天数（缺省 30）；上限 = **运行时** `usage.stats_retention_days`（与 retention worker 同源，默认 180、env 可覆盖），超出 ⇒ 400 且错误体回带 `max_days`（不静默裁剪） */
+                days?: number;
+                /** @description 可选分组过滤（缺省 = 按组聚合模式；给出时只返回该组的按天序列）。 **显式 0/负数 ⇒ 400**（`minimum: 1`；响应里的 group_id=0 只是「未指定」哨兵）。 */
+                group_id?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 默认模式 = 按分组窗口汇总（≤100 行，daily 为空）；group_id 模式 = 该组逐日序列 + 该组汇总 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationUsageGroupReport"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserOrgReconciliation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 对账事实与恒等式结论（delta != 0 ⇒ ok=false） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationReconciliation"];
                 };
             };
             default: components["responses"]["Error"];

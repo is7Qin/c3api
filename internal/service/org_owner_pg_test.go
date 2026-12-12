@@ -228,10 +228,28 @@ func TestPGOrgOwnerCommands(t *testing.T) {
 	_, err := s.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
 	require.NoError(t, err)
 
-	// —— roster（service 面）——
-	roster, err := s.ListOrgRoster(ctx, f.org.ID)
+	// —— roster（service 面：O(成员) 分页读面，只回额度计数器；P5 S1/S2）——
+	roster, total, err := s.ListOrgRoster(ctx, f.org.ID, 0, 0)
 	require.NoError(t, err)
 	require.Len(t, roster, 2)
+	require.Equal(t, int64(2), total, "total = active 成员总数（与分页无关）")
+	require.Equal(t, domain.OrgRoleOwner, roster[0].Role, "owner 排前")
+
+	// 分页：limit 钳制到 200、offset 生效；页大小与 total 解耦。
+	page, total, err := s.ListOrgRoster(ctx, f.org.ID, 1, 0)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, int64(2), total)
+	require.Equal(t, f.owner.ID, page[0].UserID)
+	page2, total, err := s.ListOrgRoster(ctx, f.org.ID, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, page2, 1)
+	require.Equal(t, int64(2), total)
+	require.NotEqual(t, page[0].UserID, page2[0].UserID, "offset 翻页不得重复同一行")
+	oversized, total, err := s.ListOrgRoster(ctx, f.org.ID, 999, 0)
+	require.NoError(t, err)
+	require.Len(t, oversized, 2, "limit 超上限按 200 钳制（service 权威）")
+	require.Equal(t, int64(2), total)
 
 	// —— 成员资金面：limit 写 0 同时清 used（K8）——
 	limit := int64(250)

@@ -193,6 +193,11 @@ func TestStatsCapabilitiesShape(t *testing.T) {
 
 	want := domain.StatsCapabilities(domain.Retention{Log: logDays, ErrLog: errlogDays, Stats: statsDays})
 	require.Equal(t, len(want.Kinds), len(got.Kinds), "kind 数不得丢")
+	// P5 K17：max_days = 运行时 stats_retention_days（与 kinds 同一份投影），
+	// 组织三维度可用性随版本同批交付。
+	require.Equal(t, statsDays, got.MaxDays, "max_days 必须 = 注入的运行时保留期（禁写死天数）")
+	require.True(t, got.Dims.OrgModel && got.Dims.OrgGroup && got.Dims.KeyUsage,
+		"P5 的组织维度可用性也必须随投影下发")
 	for id, wk := range want.Kinds {
 		gk, ok := got.Kinds[string(id)]
 		require.True(t, ok, "kind %s 必须出现在响应中", id)
@@ -246,12 +251,38 @@ func TestStatsCapabilitiesGoldenShape(t *testing.T) {
 		`"usage_agg":` + rawOnly(int64Text(cubeCap), logDays) + `,` +
 		`"usage_list":` + rawOnly("0", logDays) + `,` +
 		`"errlog_list":` + rawOnly("0", errlogDays) +
-		`}}`
+		`},` +
+		// P5 K17：报表天数上限 = 运行时 stats_retention_days（此处 180；**不是**写死
+		// 天数——值来自注入的 domain.Retention{Stats: statsDays}）。
+		`"max_days":` + int64Text(int64(statsDays)) + `,` +
+		`"dims":{"org_model":true,"org_group":true,"key_usage":true}}`
 	require.JSONEq(t, golden, rec.Body.String())
 
 	// ttft_exact 的 raw 上限 = 前端 TTFT_MAX_SPAN 的唯一来源（spec §4.4(a) 前端用途）。
 	require.EqualValues(t, exactCap, 168*3600, "实体级精确 TTFT 上限 = 168h")
 }
+
+// TestStatsCapabilitiesMaxDaysFollowsRuntimeConfig（P5 K17 的**配置门**）：把运行时
+// `usage.stats_retention_days` 配成非默认值 7 与 400，capabilities 的 `max_days` 必须
+// 逐一跟随（证明没有写死 30/180——写死任何值都会让其中一格红）。前端的天数选择器
+// 与 i18n 文案都从本字段派生，因此这也是「前端不写死天数」的服务端锚。
+func TestStatsCapabilitiesMaxDaysFollowsRuntimeConfig(t *testing.T) {
+	read := func(statsDays int) StatsCapabilities {
+		rec := getStats(capsHandler(t, domain.Retention{Log: 30, ErrLog: 7, Stats: statsDays}), "stats/capabilities")
+		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+		var got StatsCapabilities
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+		return got
+	}
+	require.Equal(t, 7, read(7).MaxDays, "非默认配置 7 ⇒ max_days 必须跟随")
+	require.Equal(t, 400, read(400).MaxDays, "非默认配置 400 ⇒ max_days 必须跟随")
+	require.Equal(t, statsDaysDisabledMaxDays, read(0).MaxDays,
+		"保留期关闭 ⇒ 0（无上限）—— 0 是语义值，不是「只能查 0 天」")
+}
+
+// statsDaysDisabledMaxDays 保留期关闭时 capabilities 报出的 max_days 值（0 = 无上限）。
+// 单独起名只是为了让上面那条断言读起来像契约，不是第二份实现。
+const statsDaysDisabledMaxDays = 0
 
 // TestStatsCapabilitiesCostIndependentOfRetention（A16'③）双配置注入：
 // coverage_days 随保留期变，cost_cap_seconds **不变**（cost 与 coverage 解耦）。

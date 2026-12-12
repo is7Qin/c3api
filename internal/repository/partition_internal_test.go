@@ -342,20 +342,32 @@ func TestAttemptLogIndexDDLs(t *testing.T) {
 }
 
 // TestPartitionedParentsPutAttemptLogsLast 父表清单的顺序是**迁移顺序**（0001
-// 的六张在前，0003 的 attempt_logs 在最后）：报错时运维看到的第一张表就是最早
-// 该存在的表；顺序被打乱会让「先跑哪个迁移」这件事从错误信息里消失。
+// 的六张在前，0003 的 attempt_logs、0020 的 usage_org_group_hourly 依次在后）：
+// 报错时运维看到的第一张表就是最早该存在的表；顺序被打乱会让「先跑哪个迁移」
+// 这件事从错误信息里消失。
 func TestPartitionedParentsPutAttemptLogsLast(t *testing.T) {
-	require.Len(t, partPartitionedParents, 7, "六张 0001 分区父表 + 0003 的 attempt_logs")
+	require.Len(t, partPartitionedParents, 8,
+		"六张 0001 分区父表 + 0002 的 routing 两张（实际在 0001/0002 面）+ 0003 的 attempt_logs + 0020 的 usage_org_group_hourly")
 	last := partPartitionedParents[len(partPartitionedParents)-1]
-	require.Equal(t, "attempt_logs", last.table, "attempt_logs 属 0003，排在最后")
-	require.Equal(t, "created_at", last.partition)
+	require.Equal(t, "usage_org_group_hourly", last.table,
+		"usage_org_group_hourly 属 0020（P5 F1 起按天分区），排在最后")
+	require.Equal(t, "bucket_time", last.partition)
 	var seen int
-	for _, p := range partPartitionedParents {
-		if p.table == "attempt_logs" {
+	for i, p := range partPartitionedParents {
+		if p.table == "usage_org_group_hourly" {
 			seen++
+			require.Equal(t, len(partPartitionedParents)-1, i, "usage_org_group_hourly 必须在清单末尾")
 		}
 	}
-	require.Equal(t, 1, seen, "attempt_logs 只登记一次（重复登记会重复建分区）")
+	require.Equal(t, 1, seen, "usage_org_group_hourly 只登记一次（重复登记会重复建分区）")
+	// 迁移顺序的其余部分保留：attempt_logs（0003）仍排在 0001 六张之后。
+	attempt := -1
+	for i, p := range partPartitionedParents {
+		if p.table == "attempt_logs" {
+			attempt = i
+		}
+	}
+	require.Equal(t, 6, attempt, "attempt_logs（0003）排在第 7 位，usage_org_group_hourly（0020）在其后")
 }
 
 // TestEnsureAllTablePartitionsSingleEntryList 「补齐按日分区的唯一入口」必须真的

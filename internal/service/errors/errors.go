@@ -12,6 +12,7 @@ package serviceerr
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/is7qin/c3api/internal/domain"
 )
@@ -92,3 +93,26 @@ func (e *StatsWindowError) CarriesWindowFields() bool {
 	}
 	return false
 }
+
+// StatsDaysError 报表 `days` 上限拒绝的线缆载体（P5，spec K17）：报表窗口
+// `days` 的天数上限 = **运行时** `usage.stats_retention_days`（与 retention worker
+// 同一事实源），超限 ⇒ 400，且错误体必须回带 `max_days` 让前端收敛选择器
+// （httpface 用 errors.As 取值，禁字符串嗅探）。
+//
+// 与 StatsWindowError 的分工：那个承载 from/to 窗口判定的机读字段
+// （storage/limit_seconds/retention_days/effective_*），本类型只承载报表的
+// 「天数上限」语义（`days` 是端点的天数参数，不是统计窗口形态）——两者不互相
+// 复用字段，避免把「days 上限」伪装成「窗口跨度上限」。
+type StatsDaysError struct {
+	// Days 请求的天数（回显用于错误文案，不含内部细节）。
+	Days int
+	// MaxDays 运行时上限（= usage.stats_retention_days；> 0 —— 0 = 无上限时不产生本错误）。
+	MaxDays int
+}
+
+func (e *StatsDaysError) Error() string {
+	return fmt.Sprintf("service: report days %d exceeds max_days %d (usage.stats_retention_days)", e.Days, e.MaxDays)
+}
+
+// Unwrap 同 StatsWindowError：拒绝一律映射既有校验哨兵（400 映射的唯一依据）。
+func (e *StatsDaysError) Unwrap() error { return ErrInvalidInput }

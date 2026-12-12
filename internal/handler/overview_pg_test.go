@@ -78,7 +78,7 @@ func overviewSeedBuckets(t *testing.T, repos *repository.Repository, buckets ...
 	for _, b := range buckets {
 		require.NoError(t, repos.Stats.AggregateRange(context.Background(),
 			b.BucketTime, b.BucketTime.Add(time.Hour), b.BucketTime.Add(30*time.Minute),
-			[]*domain.StatBucket{b}, nil))
+			[]*domain.StatBucket{b}, nil, nil))
 	}
 }
 

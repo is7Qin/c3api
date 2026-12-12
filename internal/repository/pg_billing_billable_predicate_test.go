@@ -123,7 +123,7 @@ func TestPGBillablePredicateG0cStatsMutualExclusion(t *testing.T) {
 		errLogRow("g0c-not-sent", h.Add(time.Hour+time.Minute), domain.Err5xx, 0, 2, 42, 3, "gpt-4o"),
 	}))
 
-	rows, _, detail, err := repos.Stats.LoadAggRange(ctx, h, h.Add(2*time.Hour))
+	rows, _, _, detail, err := repos.Stats.LoadAggRange(ctx, h, h.Add(2*time.Hour))
 	require.NoError(t, err)
 	require.Len(t, rows, 2, "两小时各一桶")
 	require.Equal(t, int64(2), detail, "usage 可计费 1 行 + err 不可计费 1 行（两源互补，双计行只扫一次）")
@@ -169,7 +169,7 @@ func TestPGBillablePredicateG0dNullCommitStateConservative(t *testing.T) {
 	require.False(t, usageLogByID(t, repos, seeded.ID).Billed,
 		"历史 NULL 行不被账本消费（不回填、不重判）")
 
-	rows, _, _, err := repos.Stats.LoadAggRange(ctx, h, h.Add(time.Hour))
+	rows, _, _, _, err := repos.Stats.LoadAggRange(ctx, h, h.Add(time.Hour))
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(1), rows[0].RequestCount, "统计侧归 err 源恰一次")

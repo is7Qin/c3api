@@ -4,9 +4,10 @@
 
 package repository_test
 
-// 组织 **owner 面**（P4）的真库门禁：转账双分录/幂等/余额约束、roster 的 payer 过滤、
-// 成员软删与授权快照装载、以及 **K7′ 锁序**的自然并发（transfer × settle /
-// transfer × credit / in × out / transfer × 软删，0×40P01）。
+// 组织 **owner 面**（P4）的真库门禁：转账双分录/幂等/余额约束、roster 的
+// O(成员) 分页与「不聚合 usage_logs」（P5 S1/S2）、成员软删与授权快照装载、以及
+// **K7′ 锁序**的自然并发（transfer × settle / transfer × credit / in × out /
+// transfer × 软删，0×40P01）。
 //
 // 事务形态与生产一致：转账走「钱包类」形态（WithTx 后**不**预锁 organizations，首锁
 // 在原语里 = org_wallets）；成员/邀请类走 policyTx（首语句 LockOrganization）。
@@ -225,35 +226,61 @@ func TestPGOrgTransferInCoversReceivables(t *testing.T) {
 	require.Equal(t, int64(40), res.Wallet.Receivables)
 }
 
-// TestPGOrgRosterAggregatesOnlyOrgPayerRows roster 的用量聚合只统计 `payer_kind='org'`
-// 的行：同一成员的个人消费行（payer NULL）不得计入（spec §9.3 硬约束）。
-func TestPGOrgRosterAggregatesOnlyOrgPayerRows(t *testing.T) {
+// TestPGOrgRosterPaginationAndNoUsageAggregation roster 是 P5 规模硬化后的
+// **O(成员) 分页读面**（S1/S2）：
+//   - 行内只有额度计数器（用量字段已从契约与结构删除 —— 编译期事实）；
+//   - limit/offset 稳定分页，owner 排前；total = active 成员数（只数不扫行）；
+//   - 造了 org 付款行与个人付款行也**不改变** roster 的任何字段（不再有 usage_logs
+//     子查询）。「计划里不得出现 usage_logs」的机械门在 internal package 的
+//     TestOrgRosterPlanTouchesNoUsageLogs（EXPLAIN 事实）。
+func TestPGOrgRosterPaginationAndNoUsageAggregation(t *testing.T) {
 	ctx := context.Background()
 	f := newPGOrgFunds(t)
-	// 2 行组织付款（payer org）+ 1 行个人付款（payer NULL，50 毫分）。
+	// 2 行组织付款（payer org）+ 1 行个人付款（payer NULL，50 毫分）——若 roster 仍在
+	// 聚合 usage_logs，这些行会让计划/结果出现 usage 足迹；本用例只断言额度计数器。
 	f.seedOrgRows(t, 2, 40)
 	personal := cursorLog(f.member.ID, 50)
 	require.NoError(t, f.repos.Usages.InsertBatch(ctx, []*domain.UsageLog{personal}))
 
-	roster, err := f.repos.ListOrgRoster(ctx, f.org.ID)
+	// 直连写额度计数器（结算车道累加由 P3 门禁覆盖；这里只验 roster 的列搬运）。
+	_, err := f.conn.Exec(ctx,
+		`UPDATE public.org_members SET spend_limit_millis = 1000, spend_used_millis = 250 WHERE org_id = $1 AND user_id = $2`,
+		f.org.ID, f.member.ID)
+	require.NoError(t, err)
+
+	roster, total, err := f.repos.ListOrgRoster(ctx, f.org.ID, 100, 0)
 	require.NoError(t, err)
 	require.Len(t, roster, 2, "只列 active 成员（owner + member）")
+	require.Equal(t, int64(2), total)
+	require.Equal(t, domain.OrgRoleOwner, roster[0].Role, "owner 排前")
 
-	var memberRow, ownerRow *domain.OrgRosterMember
+	var memberRow *domain.OrgRosterMember
 	for _, m := range roster {
-		switch m.UserID {
-		case f.member.ID:
+		if m.UserID == f.member.ID {
 			memberRow = m
-		case f.owner.ID:
-			ownerRow = m
 		}
 	}
 	require.NotNil(t, memberRow)
-	require.NotNil(t, ownerRow)
-	require.Equal(t, int64(2), memberRow.UsageCount, "只统计 org 付款行（个人行 1 条不计）")
-	require.Equal(t, int64(80), memberRow.SpentMillis, "只统计 org 付款成本（个人 50 不计）")
-	require.Equal(t, int64(0), ownerRow.UsageCount)
-	require.Equal(t, domain.OrgRoleOwner, ownerRow.Role, "owner 排前")
+	require.Equal(t, int64(1000), memberRow.SpendLimitMillis)
+	require.Equal(t, int64(250), memberRow.SpendUsedMillis, "额度计数器来自 org_members 列（与 usage_logs 无关）")
+
+	// 分页：limit=1/offset=1 取到第二行；total 恒为 2。
+	page2, total, err := f.repos.ListOrgRoster(ctx, f.org.ID, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, page2, 1)
+	require.Equal(t, int64(2), total)
+	require.Equal(t, f.member.ID, page2[0].UserID, "offset=1 越过 owner")
+
+	// 成员软删后不再计入 roster 与 total。
+	require.NoError(t, f.repos.WithTx(ctx, func(tx repository.TxStore) error {
+		_, err := tx.RemoveOrgMember(ctx, f.org.ID, f.member.ID, f.owner.ID)
+		return err
+	}))
+	roster, total, err = f.repos.ListOrgRoster(ctx, f.org.ID, 100, 0)
+	require.NoError(t, err)
+	require.Len(t, roster, 1)
+	require.Equal(t, int64(1), total)
+	require.Equal(t, f.owner.ID, roster[0].UserID)
 }
 
 // TestPGOrgMemberRemovalAndMembershipSnapshot 成员软删：行保留 status=removed + 审计；

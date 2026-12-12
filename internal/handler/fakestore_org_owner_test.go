@@ -22,8 +22,8 @@ func (f *fakeStore) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domai
 	return nil, repository.ErrNotFound
 }
 
-func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64) ([]*domain.OrgRosterMember, error) {
-	return nil, nil
+func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+	return nil, 0, nil
 }
 
 func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
@@ -52,6 +52,25 @@ func (f *fakeStore) GetOrgInviteByToken(ctx context.Context, tokenHash string) (
 
 func (f *fakeStore) GetOrgInvite(ctx context.Context, orgID, inviteID int64) (*domain.OrgInvite, error) {
 	return nil, repository.ErrNotFound
+}
+
+// --- P5 报表读面占位（handler 的 fakeStore 只满足接口形状；桶读面行为验收在真库
+// service/repository 用例里，handler 层另有 organization_reports_test.go 的契约搬运） ---
+
+func (f *fakeStore) GetOrgWalletFacts(ctx context.Context, orgID int64) (*domain.OrgWalletFacts, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (f *fakeStore) OrgUsageByDayAndModel(ctx context.Context, orgID int64, from, to time.Time, model string) ([]domain.OrgUsageDay, []domain.OrgUsageModel, error) {
+	return nil, nil, nil
+}
+
+func (f *fakeStore) OrgUsageByGroup(ctx context.Context, orgID int64, from, to time.Time, groupID int64) ([]domain.OrgUsageGroupDay, []domain.OrgUsageGroup, domain.OrgUsageGroupWindow, error) {
+	return nil, nil, domain.OrgUsageGroupWindow{}, nil
+}
+
+func (f *fakeStore) UserKeyUsageByDayAndKey(ctx context.Context, keyIDs []int64, from, to time.Time, model string) ([]domain.UserKeyUsageDay, []domain.UserKeyUsage, error) {
+	return nil, nil, nil
 }
 
 // --- handler fakeTx 的 P4 TxStore 占位（同 service 侧纪律：行为验收在真库） ---

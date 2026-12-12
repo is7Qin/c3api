@@ -96,13 +96,20 @@ func (h *API) PatchUserOrg(w http.ResponseWriter, r *http.Request) {
 	httpface.WriteJSON(w, http.StatusOK, toAPIOrganization(org))
 }
 
-// GetUserOrgMembers 成员 roster（用量只统计 org 付款行）。
-func (h *API) GetUserOrgMembers(w http.ResponseWriter, r *http.Request) {
+// GetUserOrgMembers 成员 roster（分页；只回额度计数器，不聚合 usage_logs —— P5 S1/S2）。
+func (h *API) GetUserOrgMembers(w http.ResponseWriter, r *http.Request, params GetUserOrgMembersParams) {
 	orgID, _, ok := scope(w, r)
 	if !ok {
 		return
 	}
-	rows, err := h.svc.ListOrgRoster(r.Context(), orgID)
+	limit, offset := 0, 0 // 0 = 未提供（service 用缺省 100 / 0）
+	if params.Limit != nil {
+		limit = *params.Limit
+	}
+	if params.Offset != nil {
+		offset = *params.Offset
+	}
+	rows, total, err := h.svc.ListOrgRoster(r.Context(), orgID, limit, offset)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -117,11 +124,9 @@ func (h *API) GetUserOrgMembers(w http.ResponseWriter, r *http.Request) {
 			FallbackPersonal: m.FallbackPersonal,
 			SpendLimitMillis: m.SpendLimitMillis,
 			SpendUsedMillis:  m.SpendUsedMillis,
-			UsageCount:       m.UsageCount,
-			SpentMillis:      m.SpentMillis,
 		})
 	}
-	httpface.WriteJSON(w, http.StatusOK, OrgRosterResponse{Members: out})
+	httpface.WriteJSON(w, http.StatusOK, OrgRosterResponse{Members: out, Total: total})
 }
 
 // DeleteUserOrgMembersUserId 成员软删（status='removed'，保留历史与在途结算）。

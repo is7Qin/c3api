@@ -432,11 +432,33 @@ type KindCapability struct {
 	CoverageDays map[StatsStorage]int
 }
 
-// Capabilities 能力端点响应的数据面（bucket_grid_seconds + kinds）。
+// OrgStatsDims 组织统计维度的可用性（P5 spec §12-P5 / K17）：能力端点下发给前端，
+// 前端据此决定显示哪些维度，**不写死**任何天数或维度清单。
+//
+// 语义：本二进制是否**提供**该维度的桶读面（不是「当前有没有数据」）。P5 起三个
+// 维度随版本同批交付 ⇒ 恒 true；将来若某维度被配置关闭（例如统计聚合停摆时的
+// 只读降级），改这里是唯一开关（能力端点与前端同时跟随）。
+type OrgStatsDims struct {
+	// OrgModel 组织总量 + 按模型（usage_entity_stats 的 entity_type='org' 桶）。
+	OrgModel bool
+	// OrgGroup 组织×分组（usage_org_group_hourly 小时桶；读时合成 UTC 日）。
+	OrgGroup bool
+	// KeyUsage 用户自己的 key 用量（usage_entity_stats 的 entity_type='key' 桶）。
+	KeyUsage bool
+}
+
+// Capabilities 能力端点响应的数据面（bucket_grid_seconds + kinds + K17 的
+// max_days / 组织维度可用性）。
 type Capabilities struct {
 	// BucketGridSeconds 卷积表桶网格单位（秒）：恒 1 小时（判定里的对齐单位）。
 	BucketGridSeconds int64
 	Kinds             map[StatsKindID]KindCapability
+	// MaxDays 报表 `days` 参数的**运行时**上限 = `usage.stats_retention_days`
+	// （默认 180，env 可覆盖；与 retention worker 同一事实源）。0 = 保留期关闭
+	// （不按天数裁桶）⇒ 无上限；前端与 i18n 的天数一律由本字段派生，禁写死（K17）。
+	MaxDays int
+	// Dims 组织维度可用性（P5；前端据此显示/隐藏维度，不写死清单）。
+	Dims OrgStatsDims
 }
 
 // StatsCapabilities 把 StatsKinds 矩阵与部署保留期投影成能力报告。
@@ -445,10 +467,16 @@ type Capabilities struct {
 //
 // cost 与 coverage 在此处**各自独立投影**（正是 §4.5 拆两步的可见后果）：
 // 保留期调短只改 CoverageDays，CostCapSeconds 恒为常量。
+//
+// P5 追加两项（K17）：`MaxDays = ret.Stats`（与 retention worker 的分区保留配置同源，
+// 因此「报表承诺能查的天数」不会超过「桶真的还在的天数」）+ 三个组织维度恒可用
+// （见 OrgStatsDims 语义）。**这里不写任何天数常量**——max_days 只从 ret 来。
 func StatsCapabilities(ret Retention) Capabilities {
 	out := Capabilities{
 		BucketGridSeconds: int64(time.Hour / time.Second),
 		Kinds:             make(map[StatsKindID]KindCapability, len(StatsKinds)),
+		MaxDays:           ret.Stats,
+		Dims:              OrgStatsDims{OrgModel: true, OrgGroup: true, KeyUsage: true},
 	}
 	for id, k := range StatsKinds {
 		kc := KindCapability{

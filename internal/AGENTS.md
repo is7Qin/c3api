@@ -93,8 +93,8 @@ chi(internal/server/server.go)
 | cont-bind | 批节奏内部默认(2ms 凑批/256 条) | REST 流式续接异步绑定；停机先禁入队再排空 |
 | codex-conversation | 50ms 节拍(内部默认，无配置键) | Codex 会话簿 `book.Flush` 批量落 Redis；紧跟 cont-bind 注册，停机预算内最后 Flush 一次；Stats 暴露 conv_*/shape_* |
 | pricing-sync | settings `price_sync_cron`(默认 0 3 * * *) | 启动即拉一次+gronx cron |
-| retention | 每小时 | DROP 过期日分区+预建今明；redemption_uses 有界 DELETE≤5000/轮 TTL 固定 90d |
-| stats-agg | `usage.stats_agg_interval`(5m，0=禁用) | 双区间分离：watermark 只推进到 T=now−lag，绝不推进到重算上界 R1；advisory lock 单写者 |
+| retention | 每小时 | DROP 过期日分区+预建今明；redemption_uses 有界 DELETE≤5000/轮 TTL 固定 90d；P5 起 `usage_org_group_hourly` **按天分区**（F1），与 usage_stats/usage_entity_stats 共用 `stats_retention_days` cutoff 走**分区 DROP+预建**（同一循环、逐表错误隔离） |
+| stats-agg | `usage.stats_agg_interval`(5m，0=禁用) | 双区间分离：watermark 只推进到 T=now−lag，绝不推进到重算上界 R1；advisory lock 单写者；P5 起同一事务写三桶（cube + entity 含 `entity_type='org'` + 组织×分组×UTC 小时桶，与 cube/entity 同一窗口/覆盖写入幂等；日粒度读时合成） |
 | billing(条件) | `billing.flush_interval`(1s)+`balance_refresh_interval`(10s) | 账本游标消费（三语句结算车道）：排空式循环+单取批面（零价行内存路由）；`consumeBatchFiltered` 依次跑 Balance/Fefo **两用户车道** + **org 车道（第三 phase，`HasOrgFunds()` 门控，未启用零成本；视图 nil = 停摆打一次 WARN）** + 零价扫；每车道 K=4 桶级并行（桶键 `user_id%K` / `payer_id%K`，`SET LOCAL sync_commit=off`）；org 车道独立 summary/`SetOrg`、`orgCtl` 封顶 **8000**（64000 行 org 批 = 10–21s 持锁 > lock_timeout=5s）；**K7′ 锁序** `org_wallets → organizations(FOR KEY SHARE) → org_members → users`（详见 `internal/billing/AGENTS.md`）；batchController 以实测语句时长自适应批规模（[500,64000]，种子 8000，时间预算 8s=0.8×repo settleTimeout，见 batch_controller.go）；结算失败保持 unbilled，失败桶本周期抑制、下周期重放；lag ≥1s 节流（Close 排空绕过） |
 | notify | 阻塞 LISTEN | **专用 pgx.Conn 非池连接**(池回收会静默丢订阅)；断线退避 1s→30s，重连必 FullRefresh |
 | auth-sync | 60s 兜底 Auth.Reload | cmd/server/auth_sync.go |

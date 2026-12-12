@@ -22,9 +22,10 @@ import (
 
 var errBoom = errors.New("boom")
 
-// fakePartitionManager 四表计数 fake（usage_logs / err_logs / usage_stats /
-// usage_entity_stats 各自独立计数——四表独立调度断言：cutoff 独立、失败隔离；
-// entity_stats 与 usage_stats 共用 StatsRetentionDays 同一循环 DROP+预建）。
+// fakePartitionManager 各表计数 fake（usage_logs / err_logs / attempt_logs /
+// usage_stats / usage_entity_stats / usage_org_group_hourly 各自独立计数——各表
+// 独立调度断言：cutoff 独立、失败隔离；三张统计桶共用 StatsRetentionDays 同一循环
+// DROP+预建）。
 type fakePartitionManager struct {
 	mu        sync.Mutex
 	drops     []time.Time               // usage_logs cutoff 参数
@@ -42,6 +43,9 @@ type fakePartitionManager struct {
 	esdrops   []time.Time               // usage_entity_stats cutoff 参数（与 usage_stats 同 StatsRetentionDays）
 	esnows    []time.Time               // usage_entity_stats ensure 的 now 参数
 	esensures []time.Time               // usage_entity_stats ensure 的 until 参数
+	ogdrops   []time.Time               // usage_org_group_hourly DROP cutoff 参数（P5 F1 起按天分区，同 StatsRetentionDays）
+	ognnows   []time.Time               // usage_org_group_hourly ensure 的 now 参数
+	ogensures []time.Time               // usage_org_group_hourly ensure 的 until 参数
 	rdeletes  []time.Time               // redemption_uses 批删 cutoff 参数
 	rdrops    []time.Time               // routing 观测分区 drops（quality fact / flow fact 同一 cutoff）
 	rstateDel []time.Time               // routing_flow_snapshot_state 有界删 cutoff 参数
@@ -53,6 +57,7 @@ type fakePartitionManager struct {
 	adropErr  error                     // attempt_logs drop 失败注入（失败隔离断言）
 	sdropErr  error                     // usage_stats drop 失败注入（失败隔离断言）
 	esdropErr error                     // usage_entity_stats drop 失败注入（失败隔离断言，与 sdrop 独立）
+	ogdropErr error                     // usage_org_group_hourly drop 失败注入（P5 F1 失败隔离断言）
 	rdelErr   error                     // redemption_uses 批删失败注入（失败隔离断言）
 	ensureErr error
 
@@ -146,6 +151,26 @@ func (f *fakePartitionManager) DeleteRedemptionUsesBefore(ctx context.Context, c
 	return 0, f.rdelErr
 }
 
+// DropUsageOrgGroupPartitionsBefore 组织×分组×小时桶（P5 F1 起按天分区）的
+// DROP 过期分区：记录 cutoff（与 usage_stats/usage_entity_stats 的 DROP cutoff
+// 同源断言面；非分区 + 有界 DELETE 的旧路径已删除——分区表上逐行 DELETE 不是
+// O(1) 且不是保留期语义）。
+func (f *fakePartitionManager) DropUsageOrgGroupPartitionsBefore(ctx context.Context, cutoff time.Time) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ogdrops = append(f.ogdrops, cutoff)
+	return 0, f.ogdropErr
+}
+
+// EnsureUsageOrgGroupPartitions 组织小时桶的每日分区预建（与两套统计桶同循环）。
+func (f *fakePartitionManager) EnsureUsageOrgGroupPartitions(ctx context.Context, now, until time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ognnows = append(f.ognnows, now)
+	f.ogensures = append(f.ogensures, until)
+	return f.ensureErr
+}
+
 func (f *fakePartitionManager) EnsureRoutingFactPartitions(ctx context.Context, now, until time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -198,6 +223,14 @@ func (f *fakePartitionManager) entityStatsCounts() (int, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.esdrops), len(f.esensures)
+}
+
+// orgGroupCounts usage_org_group_hourly 的 drop/ensure 计数（P5 F1 起按天分区，
+// 与 usage_stats/usage_entity_stats 同一 StatsRetentionDays 循环）。
+func (f *fakePartitionManager) orgGroupCounts() (int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.ogdrops), len(f.ogensures)
 }
 
 // waitCounts 轮询直到 drops/ensures 达到目标（短 ticker 调度断言）。
@@ -281,6 +314,12 @@ func TestRetentionWorkerTicks(t *testing.T) {
 	esgot := pm.esdrops[0].UTC().Truncate(24 * time.Hour)
 	require.True(t, scut.Equal(esgot) || scut.Add(-24*time.Hour).Equal(esgot) || scut.Add(24*time.Hour).Equal(esgot),
 		"usage_entity_stats cutoff = now-180d 与 usage_stats 共用 StatsRetentionDays，got=%v want≈%v", pm.esdrops[0], scut)
+	// usage_org_group_hourly（P5 F1 起按天分区）：同一 StatsRetentionDays DROP 路径
+	// （非分区 + 有界 DELETE 的旧方案已删除——按天分区后保留 = O(1) DROP）。
+	require.Len(t, pm.ogdrops, len(pm.sdrops), "usage_org_group_hourly 与 usage_stats 同 StatsRetentionDays 各自 DROP 分区")
+	oggot := pm.ogdrops[0].UTC().Truncate(24 * time.Hour)
+	require.True(t, scut.Equal(oggot) || scut.Add(-24*time.Hour).Equal(oggot) || scut.Add(24*time.Hour).Equal(oggot),
+		"usage_org_group_hourly cutoff = now-180d 与 usage_stats 共用 StatsRetentionDays，got=%v want≈%v", pm.ogdrops[0], scut)
 	// until 语义：now + 1 天（预建当日/明日分区）
 	until := pm.ensures[0]
 	require.WithinDuration(t, time.Now().AddDate(0, 0, 1), until, 2*time.Second)
@@ -290,8 +329,10 @@ func TestRetentionWorkerTicks(t *testing.T) {
 	require.Len(t, pm.eensures, len(pm.ensures), "四表各自预建分区（usage_logs/err_logs/stats/entity）")
 	require.Len(t, pm.sensures, len(pm.ensures), "usage_stats 独立预建分区")
 	require.Len(t, pm.esensures, len(pm.sensures), "usage_entity_stats 独立预建分区（与 usage_stats 同循环）")
+	require.Len(t, pm.ogensures, len(pm.sensures), "usage_org_group_hourly 独立预建分区（F1 起与 stats/entity 同循环）")
 	require.WithinDuration(t, time.Now(), pm.snows[0], 2*time.Second)
 	require.WithinDuration(t, time.Now(), pm.esnows[0], 2*time.Second)
+	require.WithinDuration(t, time.Now(), pm.ognnows[0], 2*time.Second)
 }
 
 // TestRetentionWorkerStartsWithImmediateRun 启动即巡检（不等到第一个 tick）。
@@ -325,6 +366,8 @@ func TestRetentionWorkerZeroRetentionSkipsDrop(t *testing.T) {
 	require.NotEmpty(t, pm.sensures, "usage_stats 仍预建分区（保留期仅管删除）")
 	require.Empty(t, pm.esdrops, "usage_entity_stats 未配置保留天数 → 不删除（与 usage_stats 共用 StatsRetentionDays）")
 	require.NotEmpty(t, pm.esensures, "usage_entity_stats 仍预建分区（保留期仅管删除，与 usage_stats 同循环）")
+	require.Empty(t, pm.ogdrops, "usage_org_group_hourly 未配置保留天数 → 不 DROP 分区（共用 StatsRetentionDays）")
+	require.NotEmpty(t, pm.ogensures, "usage_org_group_hourly 仍预建分区（保留期仅管删除，与 usage_stats 同循环）")
 }
 
 // TestRetentionWorkerStatsFailureIsolated 扩展：usage_stats DROP 失败不影响
@@ -336,7 +379,7 @@ func TestRetentionWorkerStatsFailureIsolated(t *testing.T) {
 	w := NewRetention(RetentionConfig{LogRetentionDays: 30, ErrLogRetentionDays: 7, StatsRetentionDays: 180, TickerInterval: 20 * time.Millisecond}, pm, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	require.NoError(t, w.Start(ctx))
-	waitTableCounts(t, 2, pm.counts, pm.errCounts, pm.statsCounts, pm.entityStatsCounts)
+	waitTableCounts(t, 2, pm.counts, pm.errCounts, pm.statsCounts, pm.entityStatsCounts, pm.orgGroupCounts)
 	sd, se := pm.statsCounts()
 	require.GreaterOrEqual(t, sd, 2, "usage_stats drop 失败仍每轮重试")
 	require.GreaterOrEqual(t, se, 2, "usage_stats ensure 不受 drop 失败影响")
@@ -414,7 +457,7 @@ func TestRetentionWorkerEntityStatsFailureIsolated(t *testing.T) {
 	w := NewRetention(RetentionConfig{LogRetentionDays: 30, ErrLogRetentionDays: 7, StatsRetentionDays: 180, TickerInterval: 20 * time.Millisecond}, pm, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	require.NoError(t, w.Start(ctx))
-	waitTableCounts(t, 2, pm.counts, pm.errCounts, pm.statsCounts, pm.entityStatsCounts)
+	waitTableCounts(t, 2, pm.counts, pm.errCounts, pm.statsCounts, pm.entityStatsCounts, pm.orgGroupCounts)
 	esd, ese := pm.entityStatsCounts()
 	require.GreaterOrEqual(t, esd, 2, "usage_entity_stats drop 失败仍每轮重试")
 	require.GreaterOrEqual(t, ese, 2, "usage_entity_stats ensure 不受 drop 失败影响")
@@ -452,6 +495,66 @@ func TestRetentionWorkerStartTwiceFails(t *testing.T) {
 	ctx := t.Context()
 	require.NoError(t, w.Start(ctx))
 	require.Error(t, w.Start(ctx))
+}
+
+// TestRetentionWorkerDropsOrgGroupPartitions 组织×分组×小时桶（P5，F1 起按天分区）：
+// 保留期并入**统计保留期分支**——每轮巡检都 DROP 过期分区 + 预建今明分区，
+// cutoff = now − `usage.stats_retention_days`（与 usage_stats/usage_entity_stats 的
+// DROP cutoff **同源**——报表窗口上限 max_days 与桶清理水位必须来自同一份配置，K17）。
+//
+// 判据形态与旧「有界批删」用例的差别是结构性的：旧路径断言的是 DELETE cutoff，
+// 新路径断言的是**分区 DROP**（cutoff 语义相同、机制不同）——非分区 + 12 万行/天
+// 的删除吞吐在约 50 个满活跃组织处饱和，F1 把它换成 O(1) DROP。
+func TestRetentionWorkerDropsOrgGroupPartitions(t *testing.T) {
+	pm := &fakePartitionManager{}
+	w := NewRetention(RetentionConfig{
+		LogRetentionDays: 30, StatsRetentionDays: 180, TickerInterval: 20 * time.Millisecond,
+	}, pm, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, w.Start(ctx))
+
+	waitTableCounts(t, 2, pm.statsCounts, pm.orgGroupCounts)
+	cancel()
+	require.NoError(t, w.Close(ctx))
+
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	require.GreaterOrEqual(t, len(pm.ogdrops), 2, "每轮巡检都对组织小时桶 DROP 过期分区")
+	require.NotEmpty(t, pm.sdrops, "前提：统计保留期分支真的跑了（否则本用例是空话）")
+	// 同源口径：与 usage_stats 的 DROP cutoff 逐值相等（同 now、同天数、同换算）。
+	require.Equal(t, pm.sdrops[0], pm.ogdrops[0],
+		"usage_org_group_hourly 分区 DROP cutoff 必须与 usage_stats DROP cutoff 同源（stats_retention_days）")
+	// 日粒度容忍 ±1 天边界（跨零点巡检）。
+	now := time.Now().UTC()
+	cut := now.AddDate(0, 0, -180).Truncate(24 * time.Hour)
+	got := pm.ogdrops[0].UTC().Truncate(24 * time.Hour)
+	require.True(t, cut.Equal(got) || cut.Add(-24*time.Hour).Equal(got) || cut.Add(24*time.Hour).Equal(got),
+		"usage_org_group_hourly cutoff = now-180d，got=%v want≈%v", pm.ogdrops[0], cut)
+	// 预建同循环：每轮 DROP 之后都预建今明两天分区（跨日不重启的实例靠它拿明日分区）。
+	require.Len(t, pm.ogensures, len(pm.ogdrops), "usage_org_group_hourly 每轮 DROP 后都预建分区")
+	require.WithinDuration(t, time.Now().AddDate(0, 0, 1), pm.ogensures[0], 2*time.Second)
+}
+
+// TestRetentionWorkerOrgGroupDropFailureIsolated：组织小时桶分区 DROP 失败**只**
+// 影响它自己的计数/日志，不连带两套统计分区 DROP 与 redemption_uses 批删。
+func TestRetentionWorkerOrgGroupDropFailureIsolated(t *testing.T) {
+	pm := &fakePartitionManager{ogdropErr: errBoom}
+	w := NewRetention(RetentionConfig{
+		LogRetentionDays: 30, ErrLogRetentionDays: 7, StatsRetentionDays: 180,
+		TickerInterval: 20 * time.Millisecond,
+	}, pm, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, w.Start(ctx))
+	waitCounts(t, pm, 2, 2)
+	cancel()
+	require.NoError(t, w.Close(ctx))
+
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	require.GreaterOrEqual(t, len(pm.ogdrops), 2, "分区 DROP 失败仍每轮重试")
+	require.NotEmpty(t, pm.sdrops, "usage_stats DROP 不受组织小时桶分区 DROP 失败影响")
+	require.NotEmpty(t, pm.esdrops, "usage_entity_stats DROP 不受组织小时桶分区 DROP 失败影响")
+	require.NotEmpty(t, pm.rdeletes, "redemption_uses 批删不受组织小时桶分区 DROP 失败影响")
 }
 
 // TestRetentionWorkerDeletesRedemptionUses：redemption_uses 批删并入周期
@@ -503,7 +606,8 @@ func TestRetentionWorkerRedemptionDeleteFailureIsolated(t *testing.T) {
 	require.GreaterOrEqual(t, len(pm.rdeletes), 2, "批删失败仍每轮重试")
 	require.Len(t, pm.edrops, len(pm.drops), "err_logs 不受 redemption_uses 批删失败影响")
 	require.Len(t, pm.sdrops, len(pm.drops), "usage_stats 不受 redemption_uses 批删失败影响")
-	require.Len(t, pm.esdrops, len(pm.drops), "usage_entity_stats 不受 redemption_uses 批删失败影响（四表同一循环）")
+	require.Len(t, pm.esdrops, len(pm.drops), "usage_entity_stats 不受 redemption_uses 批删失败影响（同一循环）")
+	require.Len(t, pm.ogdrops, len(pm.drops), "usage_org_group_hourly 不受 redemption_uses 批删失败影响（同一循环）")
 }
 
 // TestRetentionRoutingPartitionBackstop 保留期兜底（spec §6 / 判据 A17）：路由两张

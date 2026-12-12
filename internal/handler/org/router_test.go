@@ -56,6 +56,10 @@ var orgOwnerPaths = []string{
 	"/api/user/org/invites/7/resend",
 	"/api/user/org/transfers",
 	"/api/user/org/ledger",
+	// P5 报表（纯只读 owner 面；整组同一鉴权模型）。
+	"/api/user/org/reconciliation",
+	"/api/user/org/usage",
+	"/api/user/org/usage/by-group",
 }
 
 // TestOrgRouterEveryRouteIs404ForNonOwner 非 owner / 无快照 / 缺身份：整组前置拒绝，

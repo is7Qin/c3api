@@ -42,7 +42,8 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | 扣费链路 | `internal/proxy/pipeline.go`(guardPipeline：`ResolvePayer` 入口决议 → `rm.payerID` 唯一写点) → `internal/proxy/forward.go`(logWithCtx 出生盖章：`payer_kind/payer_id` + `billed` 定态；routeLog 分表路由) → `internal/repository/billing_cursor.go`(游标消费) → `internal/billing`(Cost 纯函数 / Balances 双域快照) + `internal/repository/billing_settle.go`(三车道语句化结算 balance/fefo/org) |
 | 组织 owner 面 | `openapi/openapi.yaml`(tag=org) → `internal/handler/org/`(第 6 个生成包，整组 `RequireOrgOwner`；`/api/user/me/*` 在 user tag) → `internal/service/org_owner.go`·`org_transfer.go`·`org_invites.go` → `internal/repository/org_*_repo.go`；成员资格是 `internal/auth` 的**独立快照**（不进 `UserSnapshot`），写命令在事务内二次校验 owner |
 | 定价 | `internal/pricing`（换算系 ×1e5 与 ×1e11 禁混用） |
-| 用量/统计 | `internal/usage`（日分区+watermark 离线聚合） |
+| 用量/统计（写侧） | `internal/usage`：`usage_logs` 唯一写点 `InsertBatch` + 日分区 + watermark 离线聚合；stats-agg 每周期**同一事务**写三张桶 `usage_stats` / `usage_entity_stats` / `usage_org_group_hourly`（小时存、日读） |
+| 统计面/报表（读侧，**K15–K18**） | 只读**聚合桶**（不触达 `usage_logs`）：`internal/repository/stat_org_query_repo.go`（org/key 报表）·`stat_repo.go`/`stat_entity_agg.go`（cube/entity 写侧）·`org_reports_repo.go`（对账）→ `internal/service/stat.go`·`org_reports.go`（**唯一窗口入口 `orgReportWindow`**，上限 = 运行时 `usage.stats_retention_days`）→ `internal/handler/stat.go`·`organization_reports.go` + `handler/org/api_reports.go` + `handler/user/stats.go` → `web` 统计页（选择器从 capabilities 的 `max_days` 派生）。**K15 只读聚合桶 / K16 维度预算（单桶≤2 维、高基数不互交、新桶必须登记+基数用例）/ K17 窗口来自配置 / K18 不回填**；**新增一个统计切片要改哪些文件（读切片 ≈12–16 / 新桶表 ≈23）、门禁地图与分区固定税**见 `internal/usage/AGENTS.md`「统计面设计原则」节 |
 | 规则/限流/选号 | `internal/rule` + `internal/scheduler` |
 | 配置项 | `config.example.toml` + `internal/config/config.go`（fail-fast 校验） |
 
@@ -137,7 +138,8 @@ docker run --rm --entrypoint sh -v "${PWD}:/repo:ro" -w /repo alpine/helm:3.16.3
 - **worker 注册序=反序排空语义**：billFlusher 在 listener/authSync 之前注册（main.go:485-491：首位注册→停机最后扫游标），动顺序前读注释
 - **typed-nil 陷阱**：invBalances 声明为接口类型非具体指针（main.go:233，2026-08-10 真实 panic 事故）
 - **禁止新增事后回填（owner 2026-09-14 纪律）**：构造环必须结构性消除——把能力抽成独立组件按序构造，或走既有直连路径（dispatcher 直连 svc.ReloadSettings/ReloadPricingCtx；settings 本地生效走 invalidate KindSettings）。`svc.SetLocalDispatcher` 已按此拆除；存量 Set* 回填在清理队列
-- **ent 迁移跳过 3 张分区表**（atlas 无法 diff），分区由幂等 bootstrap 负责、失败即 fatal
+- **ent 迁移跳过 4 张「有 ent 实体的分区父表」**（`usage_logs` / `err_logs` / `usage_stats` / `usage_entity_stats`——atlas 无法 diff 分区键），分区由幂等 bootstrap 负责、失败即 fatal。**全仓按日分区父表共 8 张**：另 4 张没有 ent 实体（`routing_quality_fact` / `routing_flow_fact` / `attempt_logs` / `usage_org_group_hourly`）⇒ 不进该过滤集。两份 allowlist 必须同步：`repository/partition.go` 的 `partPartitionedParents`（bootstrap）与 `db/migrate/catalog/catalog.go` 的 `PartitionParents`（静态指纹/adopt）；漏登记 ⇒ 日分区进静态指纹 / adopt 报 unexpected
+- **统计面（P5 K15–K18）**：报表的**任何**查询不得触达 `usage_logs`（只读聚合桶；现聚合实测单组织 300 万行时 0.88–1.08s/请求）；单桶 ≤2 个业务维度且高基数轴（user/key/entity_id）不互交——新桶表必须在 `repository/pg_stats_bucket_budget_internal_test.go` 的允许清单登记维度 + 基数用例（`TestStatsBucketDimensionBudget`）；窗口上限 = **运行时** `usage.stats_retention_days`（超限 400 回带 `max_days`，前端选择器从 capabilities 的 `max_days` 派生，禁写死天数）；**不回填**且 UI 不提示数据起点；日桶是 UTC 日历日（展示按 UTC 格式化）；有界读面（by-group ≤100 组 / my-key ≤200 key）的截断必须显式回传 `truncated`/`total`，禁止静默少算
 - **chi v5.3.1 双 Mount panic**：/api/admin 用 Handle 不用 Mount；SPA NotFound 会传播进子路由需自行 404 API 前缀
 - **http.Server 无 WriteTimeout**（SSE 保护）；上游传输 Proxy:nil 显式直连（HTTP_PROXY 防劫持）
 - **env 覆盖只替换第一个下划线**：C3API_DB_DSN→db.dsn；前缀必须大写

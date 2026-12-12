@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/db/migrate/catalog"
 	"github.com/is7qin/c3api/internal/ent/usagelog"
 	"github.com/is7qin/c3api/internal/repository"
 )
@@ -202,6 +203,10 @@ const (
 	// orgFundsMigrationVersion 0018（组织资金面：org_wallets / org_balance_logs /
 	// org_members 四列 / 组织车道部分索引；P3）。
 	orgFundsMigrationVersion int64 = 18
+	// orgReportsMigrationVersion 0020（组织报表：usage_org_group_hourly 表 + 两张
+	// org 表的普通 (org_id) 索引；P5）。**抬水位到 20**：报表端点读该表，
+	// raw SQL 面无 ent 自动迁移兜底 ⇒ head<20 的库上就是 42P01。
+	orgReportsMigrationVersion int64 = 20
 )
 
 // usageLogAddColumnsMigrations 是「给分区父表 usage_logs ADD COLUMN」的全部迁移
@@ -471,6 +476,85 @@ func TestUsageLogOrgIndexMatchesBootstrap(t *testing.T) {
 	}
 	require.Equal(t, norm(fromMigration), norm(got),
 		"迁移里的组织车道索引与 usageLogExpandIndexDDLs 必须逐字同源")
+}
+
+// Test0020UpDownSQLPinned 钉住 0020（组织报表，P5）的**语句集合与顺序**：
+//   - 两条纯 CREATE INDEX：org_balance_logs / org_audit_log 的普通 (org_id) 索引；
+//   - 一张新表 `usage_org_group_hourly` 的**分区父表**（组织×分组×UTC **小时**桶，
+//     PARTITION BY RANGE (bucket_time)；K16 的唯一新结构）；
+//   - 0020 **不加列、不 VALIDATE、不 DROP 既有对象**（纯 expand）；
+//   - down 逆序 DROP 表与两个索引（IF EXISTS 幂等；表是派生数据，索引无事实可丢）。
+//
+// 为什么表 DDL 也要逐字钉住：这张表的形状直接承载 K16 的维度预算——单桶 ≤2 维、
+// **写小时桶（`bucket_time timestamptz`、读时合成日，K16-③「小时存、日读」）**、
+// 唯一键 (org_id, bucket_time, group_id)、**按天分区**（P5 fix round1 F1：保留期 =
+// DROP 分区 O(1)，非分区的有界 DELETE 吞吐在约 50 个满活跃组织处饱和）。加一列
+// model 是维度爆炸、把 bucket_time 换成日粒度列则是 round-1 评审否决的「每轮整天
+// 重算 ≈240× 重复扫描」——两者行为断言（报表数字）都抓不到，只会「顺便变慢」，
+// 故在此逐字冻结。
+func Test0020UpDownSQLPinned(t *testing.T) {
+	up := migrationBody(t, orgReportsMigrationVersion, true)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"CREATE INDEX IF NOT EXISTS org_balance_logs_org_id ON public.org_balance_logs (org_id);",
+		"CREATE INDEX IF NOT EXISTS org_audit_log_org_id ON public.org_audit_log (org_id);",
+		`CREATE TABLE public.usage_org_group_hourly ( org_id bigint NOT NULL, bucket_time timestamptz NOT NULL, group_id bigint NOT NULL, request_count bigint NOT NULL DEFAULT 0, error_count bigint NOT NULL DEFAULT 0, cost bigint NOT NULL DEFAULT 0, input_tokens bigint NOT NULL DEFAULT 0, output_tokens bigint NOT NULL DEFAULT 0, total_tokens bigint NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (org_id, bucket_time, group_id), CONSTRAINT usage_org_group_hourly_org_fk FOREIGN KEY (org_id) REFERENCES public.organizations (id), CONSTRAINT usage_org_group_hourly_group_fk FOREIGN KEY (group_id) REFERENCES public."groups" (id) ) PARTITION BY RANGE (bucket_time);`,
+	}, sqlStatements(t, up),
+		"0020 只允许两个 (org_id) 索引 + 一张组织×分组×小时桶**分区父表**（顺序即 up 顺序：两个索引、然后新表）")
+
+	// 纯 expand：不得加列/加约束到既有表（那属于别的阶段），也不得 VALIDATE。
+	upSQL := commentLineRE.ReplaceAllString(up, "")
+	require.NotContains(t, upSQL, "ALTER TABLE", "0020 不给既有表加列/加约束（纯 expand + 新表）")
+	require.NotContains(t, upSQL, "VALIDATE", "0020 没有可校验的约束")
+	require.Contains(t, upSQL, "usage_org_group_hourly", "0020 必须建组织小时桶表")
+	require.Contains(t, upSQL, "PARTITION BY RANGE (bucket_time)",
+		"0020 必须建**分区父表**（P5 F1：保留期 = DROP 过期日分区 O(1)，不是有界 DELETE）")
+	require.NotContains(t, upSQL, "CREATE TABLE public.usage_org_group_hourly_",
+		"迁移只建父表；具体日分区由 EnsureAllTablePartitions 预建（与 usage_stats 同一机制）")
+	require.NotContains(t, upSQL, "model", "组织小时桶不得含 model 维：org×model×group 三维交叉会爆炸（K16-①）")
+	require.Contains(t, upSQL, "bucket_time timestamptz",
+		"组织桶是**小时**桶（K16-③「小时存、日读」）；日粒度列会把写侧变成整日重算（round-1 否决）")
+	require.NotContains(t, upSQL, "bucket_day", "不得回到日桶列（round-1 修复点）")
+	require.NotContains(t, upSQL, "payer", "组织桶的键是 org_id（不是 usage_logs 的 payer_kind/payer_id）")
+
+	down := migrationBody(t, orgReportsMigrationVersion, false)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"DROP TABLE IF EXISTS public.usage_org_group_hourly;",
+		"DROP INDEX IF EXISTS public.org_audit_log_org_id;",
+		"DROP INDEX IF EXISTS public.org_balance_logs_org_id;",
+	}, sqlStatements(t, down),
+		"down 必须按 up 的逆序拆：先表、再两个索引（IF EXISTS 幂等）")
+	requireRollbackMarker(t, down, "表", "索引")
+}
+
+// TestOrgGroupHourlyTableIsPartitioned 组织小时桶表**按天分区**（P5 fix round1 F1
+// 的结构性修复：非分区 + 12 万行/天的有界 DELETE 吞吐在约 50 个满活跃组织处饱和，
+// 保留期配置再调大也挡不住无界增长）：
+//   - 迁移 DDL 必须是 `PARTITION BY RANGE (bucket_time)`，且只建父表；
+//   - 必须登记 `catalog.PartitionParents`（漏登记 ⇒ 日分区进静态指纹 / adopt 报
+//     unexpected；gen 侧 unregisteredPartitionParent 也会红）；
+//   - 必须是 retention 的 DROP 分区路径（bounded-DELETE 函数已删除——DML 路径
+//     不得复活：分区表上逐行 DELETE 既不 O(1) 也不再是保留期语义）。
+func TestOrgGroupHourlyTableIsPartitioned(t *testing.T) {
+	up := commentLineRE.ReplaceAllString(migrationBody(t, orgReportsMigrationVersion, true), "")
+	require.Contains(t, up, "PARTITION BY RANGE (bucket_time)",
+		"usage_org_group_hourly 必须按 bucket_time 按天分区（F1：保留 = O(1) DROP 分区）")
+
+	registered := false
+	for _, parent := range catalog.PartitionParents {
+		if parent == "usage_org_group_hourly" {
+			registered = true
+			break
+		}
+	}
+	require.True(t, registered,
+		"usage_org_group_hourly 必须登记进 catalog.PartitionParents（与 usage_stats/usage_entity_stats 同一分区父表机制）")
+
+	// 分区父表的 down 是 DROP TABLE（连带所有日分区）；不得留任何 DELETE 路径。
+	down := commentLineRE.ReplaceAllString(migrationBody(t, orgReportsMigrationVersion, false), "")
+	require.NotContains(t, down, "DELETE FROM usage_org_group_hourly",
+		"保留期只走 DROP 分区；分区表上逐行 DELETE 不是 O(1) 且不是保留期语义")
 }
 
 // TestUsageLogBootstrapAltersMatchMigrations 自举路径（EnsureUsageLogPartitioned）

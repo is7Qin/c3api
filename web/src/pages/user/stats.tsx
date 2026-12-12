@@ -2,9 +2,9 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { BarChart3 } from 'lucide-react'
+import { BarChart3, KeyRound } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Line, XAxis, YAxis } from 'recharts'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -18,7 +18,15 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { browserTimeZone, fmtTTFT, formatDateTime, localOffsetSuffix, toRFC3339 } from '@/components/fmt'
 import { StatsWindowNotice } from '@/components/stats-window-notice'
+import {
+  OrgUsageDailyTable,
+  OrgUsageSummaryCards,
+  StatsDaysSelect,
+  TruncationHint,
+  UserKeyUsageTable,
+} from '@/components/org-usage'
 import { compositeMaxSpanSeconds, kindCostCapSeconds } from '@/lib/stats-capabilities'
+import { clampStatsDays, maxDaysFromError } from '@/lib/stats-days'
 import { userApi } from '@/lib/api/client'
 import { useDebounced } from '@/lib/use-debounced'
 
@@ -109,6 +117,22 @@ export default function UserStats() {
     queryFn: () => userApi.getMyStatsCapabilities(),
     staleTime: Infinity,
   })
+  // 我的 key 用量（P5）：窗口天数由 capabilities.max_days 派生（K17，不写死天数）。
+  const keyMaxDays = capsQ.data?.max_days ?? 0
+  const [keyDays, setKeyDays] = useState(30)
+  useEffect(() => {
+    if (capsQ.data) setKeyDays(prev => clampStatsDays(prev, keyMaxDays))
+  }, [capsQ.data, keyMaxDays])
+  const keyUsageQ = useQuery({
+    queryKey: ['user', 'stats-keys', { days: keyDays }],
+    queryFn: () => userApi.getMyStatsKeys({ days: keyDays }),
+    enabled: capsQ.isSuccess,
+  })
+  // K17 错误路径闭环（capabilities 未到/缓存过期时的 400 仍要收敛选择器）。
+  useEffect(() => {
+    const errMaxDays = maxDaysFromError(keyUsageQ.error)
+    if (errMaxDays !== undefined) setKeyDays(prev => clampStatsDays(prev, errMaxDays))
+  }, [keyUsageQ.error])
   // 挂载时固定一次（渲染期不读时钟——与 defaultRange 同纪律）。
   const [mountedMs] = useState(() => Date.now())
   // TTFT 卡片上限 = kinds.ttft_exact 的成本上限（原先硬编码 7d——能力上移到唯一
@@ -390,6 +414,52 @@ export default function UserStats() {
           </Table>
           </ScrollArea>
         )}
+      </Card>
+
+      {/* 我的 key 用量（P5）：key 集合由后端用当前用户名下的 key 收死（请求不接受
+          key id 参数）；数据源 = entity_type='key' 聚合桶。窗口天数由 capabilities
+          的 max_days 派生（K17：不写死天数；超限 400 由后端回带 max_days）。 */}
+      <Card>
+        <CardHeader>
+          <CardDescription className="flex items-center gap-1.5">
+            <KeyRound className="size-4" /> {t('orgUsage.myKeys.title')}
+          </CardDescription>
+          <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-lg">
+            <span className="text-sm font-normal text-muted-foreground">
+              {keyUsageQ.isError
+                ? (keyUsageQ.error as Error).message
+                : keyUsageQ.data
+                  ? t('orgUsage.windowDays', { days: keyUsageQ.data.days })
+                  : '—'}
+            </span>
+            <StatsDaysSelect maxDays={keyMaxDays} days={keyDays} onChange={setKeyDays} />
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-5">
+          {keyUsageQ.isLoading ? (
+            <Skeleton className="h-24" />
+          ) : keyUsageQ.data && !keyUsageQ.isError ? (
+            <>
+              <OrgUsageSummaryCards report={keyUsageQ.data} />
+              <div>
+                <h3 className="mb-2 text-sm font-medium">{t('orgUsage.byKey')}</h3>
+                <UserKeyUsageTable keys={keyUsageQ.data.keys} />
+                {keyUsageQ.data.keys_truncated && (
+                  <TruncationHint
+                    message={t('orgUsage.truncatedKeys', {
+                      shown: keyUsageQ.data.keys.length,
+                      total: keyUsageQ.data.keys_total,
+                    })}
+                  />
+                )}
+              </div>
+              <div>
+                <h3 className="mb-2 text-sm font-medium">{t('orgUsage.daily')}</h3>
+                <OrgUsageDailyTable daily={keyUsageQ.data.daily} />
+              </div>
+            </>
+          ) : null}
+        </CardContent>
       </Card>
     </div>
   )

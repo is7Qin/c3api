@@ -41,13 +41,18 @@ import (
 //   - usage_entity_stats 实体小时卷积（分区键 bucket_time——小时桶聚合；默认
 //     180 天保留，与 usage_stats 共用 StatsRetentionDays；
 //     v2.1：实体视角专属卷积表）
+//   - usage_org_group_hourly 组织×分组×UTC 小时卷积（P5，0020；分区键
+//     bucket_time；默认 180 天保留，与 usage_stats/usage_entity_stats 共用
+//     StatsRetentionDays。父表由迁移建、分区由本文件补建——它不是 bootstrap-only
+//     的边界内表，故没有 id 列/专用序列：业务键 (org_id,bucket_time,group_id)
+//     即分区表主键）
 //
 // 主键 (id, 分区键)（分区表硬约束：主键必须含分区键）；id 由专用序列
 // {table}_id_seq 生成（ent 生成的 INSERT 不带 id 列 → 走 DEFAULT nextval，
 // 与普通表 bigserial 语义一致，插入自动路由到分区键所在分区）。序列 OWNED BY
-// 表列 → DROP TABLE 级联回收。
+// 表列 → DROP TABLE 级联回收（usage_org_group_hourly 例外：无 id 列，见上）。
 //
-// Ensure/Drop 均按表参数化（表名 + 分区键 + 日期）——四表共用一套实现（单一
+// Ensure/Drop 均按表参数化（表名 + 分区键 + 日期）——各表共用一套实现（单一
 // 实现防漂移，教训同款）；幂等语义全表通用（IF NOT EXISTS / IF EXISTS、
 // 42P07/duplicate_object 容忍、并发实例安全）。升级策略：
 // beta 全新库自举，无迁移，bootstrap 对已分区表 no-op 预期。
@@ -268,6 +273,10 @@ func UsageLogExpandIndexDDLs() []string {
 	return append([]string(nil), usageLogExpandIndexDDLs...)
 }
 
+// usageLogReportIndexDDLs 已删除（P5 r2，spec K15）：报表不再读 usage_logs（组织
+// 用量改读聚合桶），r1 的 `usagelog_org_payer_created_at` 部分索引与它的自举通道
+// 一并作废——索引只服务被作废的现聚合端点，留着只是写放大。
+//
 // usageLogIndexDDLs 对齐 ent schema Indexes（同名同列；分区表父表索引为
 // 分区索引，子分区自动继承）。唯一索引含分区键 created_at（分区表硬约束，
 // 见本文件头注释）：request_id 幂等键——COMMIT
@@ -523,6 +532,49 @@ var usageEntityStatsIndexDDLs = []string{
 	`CREATE INDEX usageentity_entity_type_entity_id_bucket_time ON usage_entity_stats (entity_type, entity_id, bucket_time)`,
 }
 
+// usageOrgGroupHourlyColumnDefs 组织×分组×UTC 小时桶分区父表（usage_org_group_hourly，
+// 0020_org_reports，P5）的列定义（单一事实源：迁移 DDL 与本表 bootstrap 共用同一份列
+// 事实）。锚点：迁移侧 `TestOrgGroupHourlyTableIsPartitioned` / `Test0020UpDownSQLPinned`
+// （db/migrate）；真库逐字列集/PK 见 `TestOrgGroupHourlyDimensionWhitelist` 与
+// `TestStatsBucketDimensionBudget`（本包内部测试）。
+//
+// **无 `id` 列**：这张表不需要代理键——唯一键就是业务键
+// `(org_id, bucket_time, group_id)`，且业务键已含分区键 `bucket_time`（分区表唯一
+// 约束必须含分区键）。既有的四张日分区表都有 `id`+序列，是因为 ent 实体/主键契约
+// 要求；本表是 raw SQL 面（无 ent 实体），多一列 id 只会增宽每行（≈152 B/行 的
+// 实测口径里 id 是纯税）。
+var usageOrgGroupHourlyColumnDefs = []string{
+	`org_id bigint NOT NULL`,
+	`bucket_time timestamptz NOT NULL`,
+	`group_id bigint NOT NULL`,
+	`request_count bigint NOT NULL DEFAULT 0`,
+	`error_count bigint NOT NULL DEFAULT 0`,
+	`cost bigint NOT NULL DEFAULT 0`,
+	`input_tokens bigint NOT NULL DEFAULT 0`,
+	`output_tokens bigint NOT NULL DEFAULT 0`,
+	`total_tokens bigint NOT NULL DEFAULT 0`,
+	`updated_at timestamptz NOT NULL DEFAULT now()`,
+}
+
+// usageOrgGroupHourlyCreateDDL 分区父表建表语句（由列事实源生成；分区键
+// bucket_time ⇒ 每日一分区，保留期用 O(1) DROP 分区而不是有界 DELETE）。
+//
+// 两个外键保留 0020 的语义：组织/分组都是软删（行恒在）⇒ 非 NULL 的 id 必然满足
+// 外键；写侧只收真实分组行（`group_id IS NOT NULL`，见 aggOrgGroupHourlySQL）。
+// 表是 raw SQL 面、无 ent 实体；migrate hook 不会 diff 它（ent 不建它）。
+var usageOrgGroupHourlyCreateDDL = "CREATE TABLE usage_org_group_hourly (\n\t" +
+	strings.Join(usageOrgGroupHourlyColumnDefs, ",\n\t") + ",\n\t" +
+	"PRIMARY KEY (org_id, bucket_time, group_id),\n\t" +
+	`CONSTRAINT usage_org_group_hourly_org_fk FOREIGN KEY (org_id) REFERENCES public.organizations (id),` + "\n\t" +
+	`CONSTRAINT usage_org_group_hourly_group_fk FOREIGN KEY (group_id) REFERENCES public."groups" (id)` + "\n" +
+	") PARTITION BY RANGE (bucket_time)"
+
+// usageOrgGroupHourlyIndexDDLs 本表**无二级索引**：唯一索引即 PK
+// `(org_id, bucket_time, group_id)`——读侧谓词恒带 org_id + bucket_time 窗口
+// （选择性收敛后走 PK 前缀），写侧 ON CONFLICT 目标也是它。分区后 DROP 分区是
+// 保留期唯一路径，不需要 bucket_time 单列索引（那正是非分区方案的补丁）。
+var usageOrgGroupHourlyIndexDDLs = []string{}
+
 // IsTablePartitioned 查 pg_partitioned_table（pg_class.relkind='p'）判断指定
 // 表是否已是分区表（bootstrap 幂等判定）。
 func (r *PartitionRepo) IsTablePartitioned(ctx context.Context, table string) (bool, error) {
@@ -556,6 +608,12 @@ func (r *PartitionRepo) IsUsageStatsPartitioned(ctx context.Context) (bool, erro
 // IsUsageEntityStatsPartitioned usage_entity_stats 是否分区表（bootstrap 幂等判定）。
 func (r *PartitionRepo) IsUsageEntityStatsPartitioned(ctx context.Context) (bool, error) {
 	return r.IsTablePartitioned(ctx, "usage_entity_stats")
+}
+
+// IsUsageOrgGroupHourlyPartitioned usage_org_group_hourly 是否分区表（P5，0020；
+// bootstrap 幂等判定 + 迁移/门禁用例的「父表必须 PARTITION BY RANGE」锚）。
+func (r *PartitionRepo) IsUsageOrgGroupHourlyPartitioned(ctx context.Context) (bool, error) {
+	return r.IsTablePartitioned(ctx, "usage_org_group_hourly")
 }
 
 // partitionExists 分区表是否存在（幂等预建判定；pgx 下 to_regclass 错误处理
@@ -652,6 +710,15 @@ func (r *PartitionRepo) execDDLTolerateRace(ctx context.Context, query string) e
 // 侧 OWNED BY/索引/分区短暂撞 42P01——同样容忍（isBootstrapRaceError 完整覆
 // 盖），由"最后执行 DROP 的实例"补建，最终状态一致（对象集合收敛）。
 func (r *PartitionRepo) ensureTablePartitioned(ctx context.Context, table, partitionCol string, columnDefs, indexDDLs []string, now time.Time) error {
+	return r.ensurePartitionedTable(ctx, table, partitionedCreateDDL(table, partitionCol, columnDefs), table+"_id_seq", indexDDLs, now)
+}
+
+// ensurePartitionedTable 是分区父表 bootstrap 的**核心唯一实现**（幂等语义见
+// ensureTablePartitioned）：createDDL 由调用方给出（列事实源生成，或本文件里的
+// 具名 DDL 常量），seqName 非空时补「序列 + OWNED BY <table>.id」两步（只有带
+// `id bigint DEFAULT nextval(...)` 的表需要；usage_org_group_hourly 无 id 列 ⇒
+// 传空串跳过）。
+func (r *PartitionRepo) ensurePartitionedTable(ctx context.Context, table, createDDL, seqName string, indexDDLs []string, now time.Time) error {
 	parted, err := r.IsTablePartitioned(ctx, table)
 	if err != nil {
 		return err
@@ -665,15 +732,18 @@ func (r *PartitionRepo) ensureTablePartitioned(ctx context.Context, table, parti
 		// 仍可能 23505（catalog 唯一索引竞态，实测），同样容忍。全步骤走
 		// execDDLTolerateRace（撞名 + stale-DROP 窗口缺失 42P01——OWNED BY 目
 		// 标表/索引父表/级联删的序列都可能短暂缺失，见 isMissingObject 注释）。
-		seqName := table + "_id_seq"
-		if err := r.execDDLTolerateRace(ctx, `CREATE SEQUENCE IF NOT EXISTS `+seqName); err != nil {
-			return fmt.Errorf("create %s: %w", seqName, err)
+		if seqName != "" {
+			if err := r.execDDLTolerateRace(ctx, `CREATE SEQUENCE IF NOT EXISTS `+seqName); err != nil {
+				return fmt.Errorf("create %s: %w", seqName, err)
+			}
 		}
-		if err := r.execDDLTolerateRace(ctx, partitionedCreateDDL(table, partitionCol, columnDefs)); err != nil {
+		if err := r.execDDLTolerateRace(ctx, createDDL); err != nil {
 			return fmt.Errorf("create partitioned %s: %w", table, err)
 		}
-		if err := r.execDDLTolerateRace(ctx, `ALTER SEQUENCE `+seqName+` OWNED BY `+table+`.id`); err != nil {
-			return fmt.Errorf("own sequence: %w", err)
+		if seqName != "" {
+			if err := r.execDDLTolerateRace(ctx, `ALTER SEQUENCE `+seqName+` OWNED BY `+table+`.id`); err != nil {
+				return fmt.Errorf("own sequence: %w", err)
+			}
 		}
 		for _, idx := range indexDDLs {
 			if err := r.execDDLTolerateRace(ctx, idx); err != nil {
@@ -684,9 +754,16 @@ func (r *PartitionRepo) ensureTablePartitioned(ctx context.Context, table, parti
 	return r.EnsureTablePartitions(ctx, table, now, now.AddDate(0, 0, 1))
 }
 
-// partPartitionedParents 是「按日分区的父表」清单与顺序（spec §2.7 八组的前七组）：
-// 顺序 = 迁移顺序，别按字母重排——报错时运维看到的第一张表就是最早该存在的表。
-// attempt_logs 在最后：它属 0003，其余六张属 0001。
+// partPartitionedParents 是「按日分区的父表」清单与顺序（spec §2.7 九组中的**八组**
+// 按日分区父表；第九组是静态表 routing_flow_snapshot_state，见
+// staticPartitionCycleTable）。顺序 = 迁移顺序，别按字母重排——报错时运维看到的第一张
+// 表就是最早该存在的表。
+//
+// 八个父表的来源（逐字）：0001 六张（usage_logs / err_logs / usage_stats /
+// usage_entity_stats / routing_quality_fact / routing_flow_fact）+ 0003 一张
+// （attempt_logs）+ 0020 一张（usage_org_group_hourly，P5）。登记同一集合的另一个
+// allowlist 是 `db/migrate/catalog.PartitionParents`（静态指纹/adopt 用）——**两处必须
+// 同步**，漏登记会让日分区进静态指纹/被 adopt 报 unexpected。
 var partPartitionedParents = []struct {
 	table     string
 	partition string // 分区键（仅作文档与错误信息，建分区由 EnsureTablePartitions 负责）
@@ -698,18 +775,20 @@ var partPartitionedParents = []struct {
 	{"routing_quality_fact", "bucket_minute"},
 	{"routing_flow_fact", "terminal_minute"},
 	{"attempt_logs", "created_at"},
+	{"usage_org_group_hourly", "bucket_time"},
 }
 
-// staticPartitionCycleTable 是八组的最后一组：静态表（不分区，没有按日实例），
+// staticPartitionCycleTable 是九组的最后一组：静态表（不分区，没有按日实例），
 // 唯一建表点是 0001，这里只校验它存在（spec §2.7：运行时不得再 CREATE 它）。
 const staticPartitionCycleTable = "routing_flow_snapshot_state"
 
 // EnsureAllTablePartitions 是**补齐按日分区的唯一入口**（spec §2.7）。
 //
 // 调用点只有两个：`-migrate up` 退出前、正常启动在版本门通过后且任何写 worker
-// 之前。父表由迁移建立（0001 六张 + 0003 的 attempt_logs）；本函数只做两件事：
+// 之前。父表由迁移建立（0001 六张 + 0003 的 attempt_logs + 0020 的
+// usage_org_group_hourly = 共 **8 张**）；本函数只做两件事：
 //
-//  1. 七张分区父表：校验父表存在，再建 [from, to] 内的按日分区；
+//  1. 八张分区父表：校验父表存在，再建 [from, to] 内的按日分区；
 //  2. routing_flow_snapshot_state：校验静态表存在（不建表）。
 //
 // 父表缺失 ⇒ 直接报错指向 `c3api -migrate up`。启动期建父表是第二建表真相，
@@ -903,6 +982,28 @@ func (r *PartitionRepo) EnsureUsageEntityStatsPartitioned(ctx context.Context, n
 // 同 retention 窗口 StatsRetentionDays 180d）。
 func (r *PartitionRepo) EnsureUsageEntityStatsPartitions(ctx context.Context, now, until time.Time) error {
 	return r.EnsureTablePartitions(ctx, "usage_entity_stats", now, until)
+}
+
+// EnsureUsageOrgGroupPartitioned usage_org_group_hourly 分区 bootstrap（P5，
+// 0020）：与 usage_entity_stats 同一机制——幂等；已是分区表时只补当日→明日分区。
+//
+// 🚨 **test/bootstrap-only，不是生产 schema 通道**：生产建表只走
+// `c3api -migrate up`（0020 建分区父表）；`cmd/server` 里出现本函数名会被
+// TestCmdServerOwnsNoBootstrapSchema 判红。启动/迁移后的分区预建走
+// EnsureAllTablePartitions（父表已在 partPartitionedParents 登记）。
+//
+// 与四张既有分区表不同：本表**无 id 列/无专用序列**（列事实源见
+// usageOrgGroupHourlyColumnDefs），所以走 ensurePartitionedTable 的 seqName="" 分支。
+func (r *PartitionRepo) EnsureUsageOrgGroupPartitioned(ctx context.Context, now time.Time) error {
+	return r.ensurePartitionedTable(ctx, "usage_org_group_hourly",
+		usageOrgGroupHourlyCreateDDL, "", usageOrgGroupHourlyIndexDDLs, now)
+}
+
+// EnsureUsageOrgGroupPartitions usage_org_group_hourly 每日分区预建（retention
+// worker 共用；分区键 bucket_time——日界分区从 now 当日零点起；与 usage_stats /
+// usage_entity_stats 同 retention 窗口 StatsRetentionDays 180d）。
+func (r *PartitionRepo) EnsureUsageOrgGroupPartitions(ctx context.Context, now, until time.Time) error {
+	return r.EnsureTablePartitions(ctx, "usage_org_group_hourly", now, until)
 }
 
 // DropTablePartitionsBefore DROP 指定表分区下界日期早于 cutoff 的分区（O(1)，
@@ -1221,6 +1322,15 @@ func (r *PartitionRepo) DropUsageEntityStatsPartitionsBefore(ctx context.Context
 	return r.DropTablePartitionsBefore(ctx, "usage_entity_stats", cutoff)
 }
 
+// DropUsageOrgGroupPartitionsBefore usage_org_group_hourly DROP 分区下界早于
+// cutoff 的分区（P5 的结构性修复：非分区表的有界 DELETE 吞吐上限 = 12 万行/天，
+// 约 50 个满活跃组织（×100 组）即饱和，保留期配置再调大也挡不住无界增长；
+// 分区后保留 = O(1) DROP，无扫描/无删除速率问题）。cutoff 与
+// usage_stats/usage_entity_stats 共用 StatsRetentionDays（同一循环、错误隔离）。
+func (r *PartitionRepo) DropUsageOrgGroupPartitionsBefore(ctx context.Context, cutoff time.Time) (int, error) {
+	return r.DropTablePartitionsBefore(ctx, "usage_org_group_hourly", cutoff)
+}
+
 // redemptionUsesDeleteBatchLimit redemption_uses 每轮批删上限（批删有界：
 // 普通表无分区可 DROP，不能对齐分区表 O(1) DROP 形态——有界 DELETE 防长事务
 // 持锁；低频表单轮即清，超大批多轮收敛）。
@@ -1246,8 +1356,22 @@ func (r *PartitionRepo) DeleteRedemptionUsesBefore(ctx context.Context, cutoff t
 	return int(n), nil
 }
 
-// migrateHookExcludesPartitioned 让 ent migrate 跳过分区表（usage_logs +
-// err_logs + usage_stats + usage_entity_stats）——分区表 DDL 由 ensureTablePartitioned 独占管理。
+// orgGroupHourlyDeleteBatchLimit / DeleteUsageOrgGroupHourlyBefore 已删除
+// （P5 fix round1，F1）：非分区 + 有界 DELETE 的吞吐上限（5000 行/时 × 1/时 =
+// 12 万行/天）会在约 50 个满活跃组织（×100 组）处饱和，保留期配置再调大也挡不住
+// 无界增长。该表改为**按天分区**，保留期 = O(1) DROP 分区（见
+// DropUsageOrgGroupPartitionsBefore / EnsureUsageOrgGroupPartitions），不再有
+// 任何逐行 DELETE 路径。
+
+// migrateHookExcludesPartitioned 让 ent migrate 跳过**有 ent 实体的 4 张分区父表**
+// （`usage_logs` + `err_logs` + `usage_stats` + `usage_entity_stats`）——分区表 DDL
+// 由 ensureTablePartitioned 独占管理。
+//
+// 注意另外 4 张按日分区父表**不在本过滤集里、也不需要**：`routing_quality_fact` /
+// `routing_flow_fact` / `attempt_logs` / `usage_org_group_hourly` 都没有 ent 实体
+// （前两张与 attempt_logs 是 raw SQL/手写迁移，最后一张是 0020 的 raw SQL 表），
+// ent 的 Tables 里根本没有它们。所以「ent 迁移跳过的分区表」= 4 张；全仓按日分区父表
+// = 8 张（见 partPartitionedParents / catalog.PartitionParents）。
 // 真实 PG 实测
 // 结论（2026-08-09，ent v0.14.6 + atlas v0.36.2 + PostgreSQL 18）：atlas 能
 // 识别已存在的分区表（分区键属性），与 ent schema 的普通表定义 diff 时在规划

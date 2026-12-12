@@ -152,6 +152,18 @@ func (c *countingPartitionManager) DeleteRoutingFlowSnapshotStateBefore(ctx cont
 func (c *countingPartitionManager) DeleteRedemptionUsesBefore(ctx context.Context, cutoff time.Time) (int, error) {
 	return 0, nil
 }
+
+// DropUsageOrgGroupPartitionsBefore 组织×分组×小时桶（P5 F1 起按天分区）的
+// DROP 过期分区（本 fake 只满足接口形状——cutoff 与失败隔离由 retention_test.go 的
+// fakePartitionManager 覆盖）。
+func (c *countingPartitionManager) DropUsageOrgGroupPartitionsBefore(ctx context.Context, cutoff time.Time) (int, error) {
+	return 0, nil
+}
+
+// EnsureUsageOrgGroupPartitions 组织小时桶的每日分区预建（与两套统计桶同循环）。
+func (c *countingPartitionManager) EnsureUsageOrgGroupPartitions(ctx context.Context, now, until time.Time) error {
+	return nil
+}
 func (c *countingPartitionManager) RoutingFactPartitionStats(ctx context.Context) (repository.RoutingFactStats, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

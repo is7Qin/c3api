@@ -16,11 +16,40 @@ export default {
     "logout": "Log out",
     "back": "Back",
     "close": "Close",
+    "loading": "Loading…",
     "relative": {
       "now": "just now",
       "minutes": "{{count}} min ago",
       "hours": "{{count}} h ago",
       "days": "{{count}} d ago"
+    }
+  },
+  "orgUsage": {
+    "title": "Usage",
+    "titleFor": "{{name}} · usage",
+    "window": "Window",
+    "windowDays": "Last {{days}} days",
+    "daysOption": "{{days}}d",
+    "requests": "Requests",
+    "errors": "Errors",
+    "tokens": "Tokens",
+    "cost": "Cost",
+    "day": "Day (UTC)",
+    "model": "Model",
+    "group": "Group",
+    "key": "Key",
+    "daily": "Daily",
+    "byModel": "By model",
+    "byGroup": "By group",
+    "byKey": "By key",
+    "groupDaily": "Daily by group",
+    "empty": "No usage in this window",
+    "emptyKey": "No key usage in this window",
+    "truncatedGroups": "Too many groups: showing the first {{shown}} of {{total}} in this window. Totals still cover all {{total}} groups.",
+    "groupsTruncated": "Too many groups: showing the first {{shown}} of {{total}} in this window.",
+    "truncatedKeys": "Too many keys: showing the first {{shown}} of {{total}} keys. Totals cover only these {{shown}} keys.",
+    "myKeys": {
+      "title": "My key usage"
     }
   },
   "probeConditions": {
@@ -1022,7 +1051,8 @@ export default {
         "signup_default": "Signup default",
         "admin_create": "Admin create",
         "admin_adjust": "Admin adjust",
-        "redemption": "Redemption"
+        "redemption": "Redemption",
+        "org_transfer": "Organization transfer"
       }
     },
     "new": "New user",
@@ -1267,6 +1297,7 @@ export default {
       "billingTier": "Billing tier",
       "aboveHit": "Over limit",
       "overdraft": "Overdraft",
+      "payerOrg": "Organization",
       "latency": "Latency",
       "tokens": "Tokens",
       "title": "{{total}} records",
@@ -2314,6 +2345,7 @@ export default {
       "last_dropped_log_partitions": "Dropped log partitions",
       "last_dropped_errlog_partitions": "Dropped errlog partitions",
       "last_dropped_entity_stats_partitions": "Dropped entity-stats partitions",
+      "last_dropped_org_group_partitions": "Dropped org-group partitions",
       "last_dropped_stats_partitions": "Dropped stats partitions",
       "log_retention_days": "Log retention (days)",
       "errlog_retention_days": "Errlog retention (days)",
@@ -2528,12 +2560,47 @@ export default {
       "overview": "Overview",
       "profile": "Profile",
       "keys": "Keys",
+      "organization": "Organization",
       "models": "Models",
       "managementKeys": "Management Keys",
       "logs": "Logs",
       "stats": "Stats",
       "wallet": "Wallet",
       "supplierSection": "Supplier"
+    },
+    "organization": {
+      "title": "Organization",
+      "subtitle": "Your membership and budget usage; owners also see the organization card, reconciliation, and usage (the window is derived from the deployment's stats retention)",
+      "emptyTitle": "No organization membership",
+      "emptyDesc": "You are not a member of any organization. Ask an organization owner to invite you; once you join, your budget progress appears here.",
+      "role": {
+        "owner": "Owner",
+        "member": "Member"
+      },
+      "memberCard": {
+        "title": "My budget"
+      },
+      "budget": "Budget",
+      "unlimited": "Unlimited",
+      "usedOf": "{{used}} / {{limit}}",
+      "remaining": "{{amount}} left",
+      "overspent": "{{amount}} over",
+      "overLimitHint": "Budget exhausted: organization payments are blocked until an owner raises the limit or resets usage.",
+      "useOrgBalance": "Pay with organization balance",
+      "fallbackPersonal": "Fall back to personal balance",
+      "on": "On",
+      "off": "Off",
+      "ownerCard": {
+        "title": "Organization card"
+      },
+      "balance": "Total balance",
+      "receivables": "Receivables",
+      "reconciliation": {
+        "title": "Reconciliation",
+        "ok": "Reconciled",
+        "broken": "Delta {{delta}}",
+        "identity": "Settled {{settled}} vs expected {{expected}} (I − O − W + R + WO)"
+      }
     },
     "common": {
       "loading": "Loading…",
@@ -3206,3 +3273,4 @@ export default {
     "widgetBlocked": "Human verification is unavailable; follow the message above and retry"
   }
 } as const;
+

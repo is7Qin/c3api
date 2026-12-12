@@ -15,7 +15,7 @@ import { DateRangePicker } from '@/components/date-range-picker'
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuGroup, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ERROR_TYPES, FORMAT_LABELS, ErrorTypeBadge, CommitStateBadge, RequestIdCell, isStreamBroken, fmtDuration } from '@/components/log-display'
+import { ERROR_TYPES, FORMAT_LABELS, ErrorTypeBadge, CommitStateBadge, PayerOrgBadge, RequestIdCell, isStreamBroken, fmtDuration } from '@/components/log-display'
 import { AttemptChainDialog, attemptChainTarget } from '@/components/attempt-chain-dialog'
 import type { AttemptChainTarget } from '@/components/attempt-chain-dialog'
 import { LogPagination } from '@/components/log-pagination'
@@ -674,7 +674,11 @@ export default function Logs() {
                   )}
                   {isColVisible('format') && (
                   <TableCell>
-                    {l.Format ? <Badge variant="outline">{FORMAT_LABELS[l.Format]}</Badge> : <span className="text-xs text-muted-foreground">—</span>}
+                    <span className="inline-flex items-center gap-1.5">
+                      {l.Format ? <Badge variant="outline">{FORMAT_LABELS[l.Format]}</Badge> : <span className="text-xs text-muted-foreground">—</span>}
+                      {/* P5 组织付款徽标：只显示「组织」，不透出 org id（后端只给布尔） */}
+                      <PayerOrgBadge isOrg={l.payer_is_org} />
+                    </span>
                   </TableCell>
                   )}
                   {isColVisible('errorType') && <TableCell><ErrorTypeBadge type={l.ErrorType} /></TableCell>}
@@ -962,3 +966,4 @@ export default function Logs() {
     </div>
   )
 }
+

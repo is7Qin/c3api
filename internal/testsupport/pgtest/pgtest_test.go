@@ -151,11 +151,11 @@ func TestCloneTopsUpDayPartitionsFromStaleTemplate(t *testing.T) {
 	ctx := context.Background()
 	m := openMaint(t)
 
-	// Build a template that is already a couple of days old: all six partitioned
+	// Build a template that is already a couple of days old: all eight partitioned
 	// parents carry partitions for (now-2) and (now-1) only, never today's. This
 	// stands in for a reusable template whose source hash has not changed since it
 	// was built. The fixture must be faithful: production tops a clone up through
-	// the single entry, which refuses to run when any of the seven groups is
+	// the single entry, which refuses to run when any of the registered parents is
 	// missing (spec §2.7), so a template with only four groups would be a shape
 	// production can never produce.
 	staleName := "c3api_test_template_staleprobe"
@@ -176,6 +176,20 @@ func TestCloneTopsUpDayPartitionsFromStaleTemplate(t *testing.T) {
 	require.NoError(t, repo.EnsureErrLogPartitioned(ctx, past))
 	require.NoError(t, repo.EnsureUsageStatsPartitioned(ctx, past))
 	require.NoError(t, repo.EnsureUsageEntityStatsPartitioned(ctx, past))
+	// usage_org_group_hourly（P5 fix round1 F1 起按天分区；父表由 0020 迁移建）也在
+	// `EnsureAllTablePartitions` 的巡检清单里，所以「完整旧模板」必须带上它。它的两个
+	// FK 指向 organizations / "groups"，而本夹具是手搭的分区表集合、没有这两张业务
+	// 基表 ⇒ 先建两张 **stub** 基表（只有被引用的 id 列，恰好满足 FK），再用测试自举
+	// 入口建它与它的历史分区。本用例只证明「克隆时补建当日分区」，业务表形状不在此
+	// 断言（0020 的分区父表形状由 Test0020UpDownSQLPinned + runner_pg_test 钉住）。
+	for _, stub := range []string{
+		`CREATE TABLE public.organizations (id bigint PRIMARY KEY)`,
+		`CREATE TABLE public."groups" (id bigint PRIMARY KEY)`,
+	} {
+		_, err = sqlDB.ExecContext(ctx, stub)
+		require.NoError(t, err)
+	}
+	require.NoError(t, repo.EnsureUsageOrgGroupPartitioned(ctx, past))
 	// attempt_logs 的**父表**在生产里由 0003 迁移建（bootstrap 不建它：父表只
 	// 能来自迁移，见 partition.go 的 EnsureAllTablePartitions 注释）。夹具执行
 	// 那份迁移文件的建表/序列/索引文本——本用例要证明的是「克隆时的日分区补建」，
@@ -219,7 +233,7 @@ func TestCloneTopsUpDayPartitionsFromStaleTemplate(t *testing.T) {
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
 	today := time.Now().UTC().Format("20060102")
-	for _, tbl := range []string{"usage_logs", "err_logs", "attempt_logs", "usage_stats", "usage_entity_stats", "routing_quality_fact", "routing_flow_fact"} {
+	for _, tbl := range []string{"usage_logs", "err_logs", "attempt_logs", "usage_stats", "usage_entity_stats", "routing_quality_fact", "routing_flow_fact", "usage_org_group_hourly"} {
 		var ok bool
 		require.NoError(t, conn.QueryRow(ctx,
 			`SELECT to_regclass($1) IS NOT NULL`, "public."+tbl+"_"+today).Scan(&ok))

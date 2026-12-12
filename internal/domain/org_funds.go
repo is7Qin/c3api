@@ -96,6 +96,19 @@ var OrgFundsInflowKinds = []string{OrgBalanceKindAdminCredit, OrgBalanceKindTran
 // OrgFundsOutflowKinds 对账恒等式的 O 面（出金）。
 var OrgFundsOutflowKinds = []string{OrgBalanceKindAdminDebit, OrgBalanceKindTransferOut}
 
+// PayerKindOrg 是 `usage_logs.payer_kind` 的**唯一非 NULL 值**（spec 2026-12-12
+// §4.3 K2：0017 的 CHECK 只允许它）。出生盖章在 `internal/proxy`，报表徽标
+// （`PayerIsOrg`）与读取面都消费本常量——别处写 "org" 字面量 = 第二份词表。
+const PayerKindOrg = "org"
+
+// PayerIsOrg 该用量行是否为**组织付款**（出生定态；结算侧不重解析）。
+//
+// 只投影**布尔**：组织 id（PayerID）不得出现在用户面/日志面的任何响应里
+// （spec §9.3「不泄露 org id」——徽标只显示「组织」）。
+func (l *UsageLog) PayerIsOrg() bool {
+	return l.PayerKind != nil && *l.PayerKind == PayerKindOrg
+}
+
 // OrgSettlementSummary 组织车道结算语句结果（K7：**独立 summary 类型**，禁止把
 // org id 喂 `Balances.Set`——那会污染同号 user 的余额快照）。
 //

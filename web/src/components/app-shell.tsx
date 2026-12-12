@@ -43,6 +43,9 @@ type StaticNavItem = NavItem & { key: PlainKey }
 const userNav: readonly StaticNavItem[] = [
   { to: '/user', key: 'user.nav.overview', icon: LayoutDashboard, end: true },
   { to: '/user/keys', key: 'user.nav.keys', icon: KeyRound, end: false },
+  // 组织（P5）：成员额度进度条 + owner 组织卡/对账/30d 用量（只在有组织成员资格时有内容，
+  // 非成员如实显示空态——不隐藏入口，否则成员无从发现组织额度）。
+  { to: '/user/organization', key: 'user.nav.organization', icon: Building2, end: false },
   { to: '/user/models', key: 'user.nav.models', icon: Boxes, end: false },
   { to: '/user/logs', key: 'user.nav.logs', icon: FileText, end: false },
   { to: '/user/stats', key: 'user.nav.stats', icon: BarChart3, end: false },

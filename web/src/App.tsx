@@ -24,6 +24,7 @@ import UserLogs from '@/pages/user/logs'
 import UserStats from '@/pages/user/stats'
 import UserWallet from '@/pages/user/wallet'
 import UserProfile from '@/pages/user/profile'
+import UserOrganization from '@/pages/user/organization'
 import Forbidden from '@/pages/forbidden'
 import NotFound from '@/pages/not-found'
 import Dashboard from '@/pages/dashboard'
@@ -131,6 +132,8 @@ const router = createBrowserRouter([
         children: [
           { index: true, element: <UserOverview /> },
           { path: 'profile', element: <UserProfile /> },
+          // 组织（P5 展示收敛）：成员看自己的额度进度条；owner 额外看组织卡/对账/30d 用量。
+          { path: 'organization', element: <UserOrganization /> },
           { path: 'keys', element: <UserKeys /> },
           { path: 'models', element: <UserModels /> },
           { path: 'management-keys', element: <UserManagementKeys /> },

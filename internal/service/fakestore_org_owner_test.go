@@ -30,8 +30,10 @@ func (f *fakeStore) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domai
 	return nil, repository.ErrNotFound
 }
 
-func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64) ([]*domain.OrgRosterMember, error) {
-	return nil, nil
+// ListOrgRoster roster 替身：分页读面（只回额度计数器；P5 S1/S2）。fake 不模拟
+// usage_logs 聚合——那正是被删除的缺陷；总量按传入 limit/offset 截断以保留分页语义。
+func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+	return nil, 0, nil
 }
 
 func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {

@@ -41,11 +41,13 @@ import (
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/auth"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/handler"
 	orgapi "github.com/is7qin/c3api/internal/handler/org"
 	userapi "github.com/is7qin/c3api/internal/handler/user"
 	"github.com/is7qin/c3api/internal/repository"
@@ -106,6 +108,7 @@ type orgRouteFixture struct {
 	srv        *Server
 	svc        *service.Service
 	repos      *repository.Repository
+	pool       *pgxpool.Pool
 	iss        *auth.Issuer
 	orgHandler http.Handler
 	orgID      int64
@@ -115,6 +118,7 @@ type orgRouteFixture struct {
 	ownerTok   string
 	memberTok  string
 	outsiderTk string
+	adminTok   string
 }
 
 // newOrgRouteFixture 建库/用户/组织（owner + member 两个 active 成员，外加一个
@@ -135,6 +139,10 @@ func newOrgRouteFixture(t *testing.T) *orgRouteFixture {
 		Invalidate:     service.NopInvalidator{},
 		EmailCodeStore: routeEmailCodeStore{},
 		OrgFundReload:  routeOrgFundReloader{},
+		// P5 报表的 `days` 上限来自 Deps.Retention（= 配置 usage.stats_retention_days，
+		// 与 retention worker 同源；K17）：路由矩阵里的 usage 端点要 200，必须有可依据
+		// 的保留期；这里固定 30 且报表读聚合桶（不再依赖 usage_logs 保留期）。
+		Retention: domain.Retention{Stats: 30},
 	})
 
 	newUser := func(email string) *domain.User {
@@ -157,12 +165,16 @@ func newOrgRouteFixture(t *testing.T) *orgRouteFixture {
 	require.NoError(t, err)
 
 	// auth 面：用户快照（RequireIdentity 的 status/token_version 判据）+ 独立
-	// membership 快照（RequireOrgOwner 的真实读面，K9）。
+	// membership 快照（RequireOrgOwner 的真实读面，K9）。另加一个**无 DB 行**的
+	// 合成 platform_admin（admin 端点的 adminAuth 只读快照 role/status，不查库）：
+	// 「owner 端点 ↔ admin 端点同数据对拍」需要真实管理面路由。
+	const adminUserID = int64(990001)
 	iss := auth.NewIssuer("org-route-matrix-secret")
 	prov := routeSnapshotProvider{
 		owner.ID:    {Status: domain.UserStatusActive, Role: domain.RoleUser},
 		member.ID:   {Status: domain.UserStatusActive, Role: domain.RoleUser},
 		outsider.ID: {Status: domain.UserStatusActive, Role: domain.RoleUser},
+		adminUserID: {Status: domain.UserStatusActive, Role: domain.RolePlatformAdmin},
 	}
 	memberships := auth.NewMembershipSnapshot()
 	facts, err := repos.LoadOrgMemberships(ctx)
@@ -183,13 +195,17 @@ func newOrgRouteFixture(t *testing.T) *orgRouteFixture {
 		Auth:        prov,
 		MaxInflight: 1024,
 		OrgHandler:  orgHandler,
-		UserHandler: userapi.Router(svc, iss, prov, nil, nil, userapi.Features{}),
+		// 管理面（真生成包 + 同一 svc）：owner 报表端点与 admin 报表端点的**同数据对拍**
+		// 必须走两条真实路由 + 两种真实鉴权模型（同 service 内核 ⇒ 数据层同源）。
+		AdminHandler: handler.New(svc).Router(),
+		UserHandler:  userapi.Router(svc, iss, prov, nil, nil, userapi.Features{}),
 	})
 	return &orgRouteFixture{
-		srv: srv, svc: svc, repos: repos, iss: iss, orgHandler: orgHandler,
+		srv: srv, svc: svc, repos: repos, pool: pool, iss: iss, orgHandler: orgHandler,
 		orgID: org.ID, ownerID: owner.ID, memberID: member.ID, outsiderID: outsider.ID,
 		ownerTok: tok(owner.ID, owner.Email), memberTok: tok(member.ID, member.Email),
 		outsiderTk: tok(outsider.ID, outsider.Email),
+		adminTok:   tok(adminUserID, "route-admin@example.com"),
 	}
 }
 
@@ -265,13 +281,33 @@ func TestOrgOwnerSurfaceRouteMatrix(t *testing.T) {
 		require.Equal(t, f.orgID, patched.ID)
 		require.Equal(t, "route-renamed", patched.Name)
 
-		// GET /api/user/org/members
+		// GET /api/user/org/members（P5 S1/S2：O(成员) 分页 + total；行内无用量字段）
 		rec = f.do(t, http.MethodGet, "/api/user/org/members", f.ownerTok, nil)
 		require.Equal(t, http.StatusOK, rec.Code, "GET /api/user/org/members 必须 200：%s", rec.Body.String())
 		roster := jsonObject(t, rec)
-		var members []json.RawMessage
+		require.ElementsMatch(t, []string{"members", "total"}, keys(roster), "roster 回执 = {members:[...], total}")
+		var members []map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(roster["members"], &members))
 		require.Len(t, members, 2, "roster 只列 active 成员（owner + member）")
+		require.ElementsMatch(t, []string{
+			"user_id", "email", "role", "use_org_balance", "fallback_personal",
+			"spend_limit_millis", "spend_used_millis",
+		}, keys(members[0]), "roster 行**只有额度计数器**：出现 usage_count/spent_millis 即红（P5 S1）")
+		var rosterTotal int64
+		require.NoError(t, json.Unmarshal(roster["total"], &rosterTotal))
+		require.Equal(t, int64(2), rosterTotal)
+
+		// 分页：limit=1 ⇒ 1 行 + total 仍 2；超上限 999 由服务端钳到 200。
+		rec = f.do(t, http.MethodGet, "/api/user/org/members?limit=1&offset=0", f.ownerTok, nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		page := jsonObject(t, rec)
+		var pageMembers []json.RawMessage
+		require.NoError(t, json.Unmarshal(page["members"], &pageMembers))
+		require.Len(t, pageMembers, 1)
+		require.NoError(t, json.Unmarshal(page["total"], &rosterTotal))
+		require.Equal(t, int64(2), rosterTotal, "分页不改变 total")
+		rec = f.do(t, http.MethodGet, "/api/user/org/members?limit=999", f.ownerTok, nil)
+		require.Equal(t, http.StatusOK, rec.Code, "limit 超上限由服务端钳制（不是 400/%s）", rec.Body.String())
 
 		// GET /api/user/org/ledger（F8：路由可达 + 分页结构 = entries 数组）
 		rec = f.do(t, http.MethodGet, "/api/user/org/ledger?limit=10", f.ownerTok, nil)
@@ -293,6 +329,90 @@ func TestOrgOwnerSurfaceRouteMatrix(t *testing.T) {
 		require.ElementsMatch(t, []string{
 			"role", "use_org_balance", "fallback_personal", "spend_limit_millis", "spend_used_millis",
 		}, keys(me), "K10 字段白名单：出现 org_id / 组织余额 / 应收 / 其它成员任一键即红（F10）")
+
+		// GET /api/user/org/reconciliation（P5：R4 恒等式；fixture 已充 5000 ⇒ ok=true）
+		rec = f.do(t, http.MethodGet, "/api/user/org/reconciliation", f.ownerTok, nil)
+		require.Equal(t, http.StatusOK, rec.Code, "GET /api/user/org/reconciliation 必须 200：%s", rec.Body.String())
+		recon := jsonObject(t, rec)
+		require.ElementsMatch(t, []string{
+			"credits", "debits", "write_offs", "balance", "receivables",
+			"settled_cost_total", "expected", "delta", "ok",
+		}, keys(recon), "对账回执键集是契约")
+		var reconOK bool
+		require.NoError(t, json.Unmarshal(recon["ok"], &reconOK))
+		require.True(t, reconOK, "只充过一笔 admin_credit 且未结算 ⇒ 恒等式必须成立")
+		var reconCredits, reconBalance, reconExpected int64
+		require.NoError(t, json.Unmarshal(recon["credits"], &reconCredits))
+		require.NoError(t, json.Unmarshal(recon["balance"], &reconBalance))
+		require.NoError(t, json.Unmarshal(recon["expected"], &reconExpected))
+		require.Equal(t, int64(5000), reconCredits)
+		require.Equal(t, int64(5000), reconBalance)
+		require.Equal(t, int64(0), reconExpected, "expected = I − O − W + R + WO = 5000 − 5000")
+
+		// GET /api/user/org/usage?days=30（P5：聚合桶读面；fixture 无 org 用量行 ⇒ 空报表）
+		rec = f.do(t, http.MethodGet, "/api/user/org/usage?days=30", f.ownerTok, nil)
+		require.Equal(t, http.StatusOK, rec.Code, "GET /api/user/org/usage 必须 200：%s", rec.Body.String())
+		usage := jsonObject(t, rec)
+		require.ElementsMatch(t, []string{
+			"days", "from", "to", "model", "requests", "errors", "input_tokens", "output_tokens",
+			"total_tokens", "cost", "daily", "models", "groups", "groups_total", "groups_truncated",
+		}, keys(usage), "用量回执键集是契约")
+		var usageDays int64
+		require.NoError(t, json.Unmarshal(usage["days"], &usageDays))
+		require.Equal(t, int64(30), usageDays, "days 原样回显")
+		for _, arr := range []string{"daily", "models", "groups"} {
+			var rows []json.RawMessage
+			require.NoError(t, json.Unmarshal(usage[arr], &rows), "%s 必须是数组（不是 null）", arr)
+			require.Empty(t, rows, "fixture 无 org 用量行 ⇒ %s 为空数组（K18：空数据按空数据渲染）", arr)
+		}
+
+		// GET /api/user/org/usage?days=31（超运行时上限 stats_retention_days=30）⇒ 400，
+		// 且错误体回带 max_days（K17：前端据此收敛选择器，不静默裁剪）。
+		rec = f.do(t, http.MethodGet, "/api/user/org/usage?days=31", f.ownerTok, nil)
+		require.Equal(t, http.StatusBadRequest, rec.Code,
+			"days 超 usage.stats_retention_days ⇒ 400（静默裁剪 = 把业务下降藏起来）：%s", rec.Body.String())
+		var usageErr map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &usageErr))
+		var errMaxDays int
+		require.NoError(t, json.Unmarshal(usageErr["max_days"], &errMaxDays), "K17：400 必须携带 max_days")
+		require.Equal(t, 30, errMaxDays, "max_days = 运行时 stats_retention_days")
+
+		// GET /api/user/org/usage/by-group?days=30（合并前裁决 G1：owner 必须有分组×按天
+		// 序列能力，形状与 admin by-group 完全同构；越域拒绝由整组 OrgScope 承担）。
+		rec = f.do(t, http.MethodGet, "/api/user/org/usage/by-group?days=30", f.ownerTok, nil)
+		require.Equal(t, http.StatusOK, rec.Code, "GET /api/user/org/usage/by-group 必须 200：%s", rec.Body.String())
+		byGroup := jsonObject(t, rec)
+		require.ElementsMatch(t, []string{
+			"days", "from", "to", "group_id", "requests", "errors", "input_tokens", "output_tokens",
+			"total_tokens", "cost", "daily", "groups", "total_groups", "truncated",
+		}, keys(byGroup), "owner by-group 回执键集是契约（与 admin 同一 schema）")
+		for _, arr := range []string{"daily", "groups"} {
+			var rows []json.RawMessage
+			require.NoError(t, json.Unmarshal(byGroup[arr], &rows), "%s 必须是数组（不是 null）", arr)
+			require.Empty(t, rows, "fixture 无 org×group 桶行 ⇒ %s 为空数组（K18：空数据按空数据渲染）", arr)
+		}
+		var byGroupTotal int64
+		var byGroupTruncated bool
+		require.NoError(t, json.Unmarshal(byGroup["total_groups"], &byGroupTotal))
+		require.NoError(t, json.Unmarshal(byGroup["truncated"], &byGroupTruncated))
+		require.Zero(t, byGroupTotal)
+		require.False(t, byGroupTruncated, "无分组桶行 ⇒ truncated=false（有数据且 >100 才 true）")
+		// group_id 模式：query 参数原样透传（负值由 service 判 400）。
+		rec = f.do(t, http.MethodGet, "/api/user/org/usage/by-group?days=30&group_id=1", f.ownerTok, nil)
+		require.Equal(t, http.StatusOK, rec.Code, "owner by-group?group_id 必须 200：%s", rec.Body.String())
+		var byGroupOne struct {
+			GroupId int64 `json:"group_id"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &byGroupOne))
+		require.Equal(t, int64(1), byGroupOne.GroupId, "group_id 必须原样回显")
+		// 显式 group_id = 0 / 负数 ⇒ 400（与 openapi `minimum: 1` 一致；0 只是响应里的
+		// 「未指定」哨兵，不是合法请求值——不靠「负值才拒」的模糊口径）。
+		for _, invalidGroup := range []string{"0", "-1"} {
+			rec = f.do(t, http.MethodGet,
+				"/api/user/org/usage/by-group?days=30&group_id="+invalidGroup, f.ownerTok, nil)
+			require.Equal(t, http.StatusBadRequest, rec.Code,
+				"显式 group_id=%s 必须 400（openapi minimum: 1）：%s", invalidGroup, rec.Body.String())
+		}
 	})
 
 	// —— 非 owner：org 面所有路径 404（不 403，避免存在性 Oracle）——
@@ -302,6 +422,9 @@ func TestOrgOwnerSurfaceRouteMatrix(t *testing.T) {
 			{http.MethodPatch, "/api/user/org"},
 			{http.MethodGet, "/api/user/org/members"},
 			{http.MethodGet, "/api/user/org/ledger"},
+			{http.MethodGet, "/api/user/org/reconciliation"},
+			{http.MethodGet, "/api/user/org/usage?days=30"},
+			{http.MethodGet, "/api/user/org/usage/by-group?days=30"},
 		}
 		for _, p := range orgPaths {
 			var rec *httptest.ResponseRecorder
@@ -324,6 +447,9 @@ func TestOrgOwnerSurfaceRouteMatrix(t *testing.T) {
 			{http.MethodPatch, "/api/user/org"},
 			{http.MethodGet, "/api/user/org/members"},
 			{http.MethodGet, "/api/user/org/ledger"},
+			{http.MethodGet, "/api/user/org/reconciliation"},
+			{http.MethodGet, "/api/user/org/usage?days=30"},
+			{http.MethodGet, "/api/user/org/usage/by-group?days=30"},
 			{http.MethodGet, "/api/user/me/org"},
 		} {
 			rec := f.do(t, p.method, p.path, "", nil)

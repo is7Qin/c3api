@@ -11,6 +11,7 @@ package usage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -32,7 +33,10 @@ type fakeStatsAggStore struct {
 	initCalls  []time.Time
 	rows       []*domain.StatBucket
 	entityRows []*domain.EntityStatBucket
-	detail     int64
+	// orgGroupRows 组织×分组×小时桶（P5）：worker 必须把它原样传给 AggregateRange
+	// （同事务三写；落盘正确性在 repository 真库用例，本 fake 只钉「没丢/没串」）。
+	orgGroupRows []*domain.OrgGroupHourlyBucket
+	detail       int64
 }
 
 type blockingStatsAggStore struct {
@@ -72,19 +76,23 @@ func (s *fakeStatsAggStore) AcquireStatsAggLock(ctx context.Context) (func(), bo
 	return func() {}, true, nil
 }
 
-func (s *fakeStatsAggStore) LoadAggRange(ctx context.Context, from, to time.Time) ([]*domain.StatBucket, []*domain.EntityStatBucket, int64, error) {
+func (s *fakeStatsAggStore) LoadAggRange(ctx context.Context, from, to time.Time) ([]*domain.StatBucket, []*domain.EntityStatBucket, []*domain.OrgGroupHourlyBucket, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, aggCall{from, to})
-	return s.rows, s.entityRows, s.detail, nil
+	return s.rows, s.entityRows, s.orgGroupRows, s.detail, nil
 }
 
-func (s *fakeStatsAggStore) AggregateRange(ctx context.Context, delFrom, delTo, wmTo time.Time, cube []*domain.StatBucket, entity []*domain.EntityStatBucket) error {
+func (s *fakeStatsAggStore) AggregateRange(ctx context.Context, delFrom, delTo, wmTo time.Time, cube []*domain.StatBucket, entity []*domain.EntityStatBucket, orgGroup []*domain.OrgGroupHourlyBucket) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.aggrCalls = append(s.aggrCalls, aggCall{delFrom, delTo})
 	if s.aggErr != nil {
 		return s.aggErr
+	}
+	if len(orgGroup) != len(s.orgGroupRows) {
+		// 三写同事务：组织日桶必须在同一次调用里原样送到（丢了它 = 静默少写一张表）。
+		return fmt.Errorf("agg range: org group buckets len %d != loaded %d", len(orgGroup), len(s.orgGroupRows))
 	}
 	s.wm = wmTo // 成功 → watermark 推进（与 DELETE+INSERT 同事务的观测等价）
 	return nil

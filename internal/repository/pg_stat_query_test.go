@@ -25,9 +25,9 @@ func aggregateSeed(t *testing.T, repos *repository.Repository, from, to time.Tim
 	ctx := context.Background()
 	require.NoError(t, repos.Usages.InsertBatch(ctx, logs))
 	require.NoError(t, repos.ErrLogs.InsertBatch(ctx, errLogs))
-	cube, entity, _, err := repos.Stats.LoadAggRange(ctx, from, to)
+	cube, entity, _, _, err := repos.Stats.LoadAggRange(ctx, from, to)
 	require.NoError(t, err)
-	require.NoError(t, repos.Stats.AggregateRange(ctx, from, to, to.Add(-time.Minute), cube, entity))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, from, to, to.Add(-time.Minute), cube, entity, nil))
 }
 
 // foldExpTrend 参照桶按 period 折叠（unit=day 折到 UTC 日界；过滤参数与
@@ -145,7 +145,7 @@ func TestPGStatsTopPushdown(t *testing.T) {
 			RequestCount: p.req, Cost: p.cost, TotalTokens: p.tokens,
 		})
 	}
-	require.NoError(t, repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), bucket.Add(30*time.Minute), nil, entity))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, bucket, bucket.Add(time.Hour), bucket.Add(30*time.Minute), nil, entity, nil))
 
 	from, to := bucket, bucket.Add(time.Hour)
 	idsOf := func(bs []*domain.EntityStatBucket) []int64 {
@@ -211,7 +211,7 @@ func TestPGStatsEntityTrendAndModelSplit(t *testing.T) {
 		// 干扰项：他实体不入选
 		{BucketTime: h, EntityType: "user", EntityID: 7, Model: "m1", RequestCount: 99},
 	}
-	require.NoError(t, repos.Stats.AggregateRange(ctx, h, h.Add(2*time.Hour), h.Add(90*time.Minute), nil, entity))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, h, h.Add(2*time.Hour), h.Add(90*time.Minute), nil, entity, nil))
 
 	from, to := h, h.Add(2*time.Hour)
 

@@ -98,7 +98,7 @@ func TestMigrateFlagGates(t *testing.T) {
 // 「**空库也会被拒**」在真实迁移集上唯一的 bearer（spec probe-facts-only §8.2 F5）：
 //
 //	① 空库 + 普通 up ⇒ 非 0 退出、错误含 -allow-contract、业务表 0、账本表不存在；
-//	② 空库 + 带 -allow-contract ⇒ 全部迁移落地 = 48 张业务表 + 账本 19 行 + 七张
+//	② 空库 + 带 -allow-contract ⇒ 全部迁移落地 = 49 张业务表 + 账本 20 行 + 七张
 //	   父表的当日/明日分区；再跑一次不产生任何变化。
 //
 // 为什么 ① 必须在前：head 里有本树两条 contract（0011、0013），contract 闸门在**任何
@@ -129,20 +129,20 @@ func TestMigrateUpBootstrapsEmptyDatabasePG(t *testing.T) {
 	require.Equal(t, 0, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp, AllowContract: true}))
 
 	head, _ := migrate.Head()
-	require.Equal(t, 48, countBusinessTables(t, db),
-		"全部迁移建 48 张业务表（27 ent + 7 分区父表 + 2 静态表 + 0007 的 probe_rules/probe_rule_state（+2）+ 0008 的 account_conditions（+1）+ 0009 的 group_price_overrides/group_price_override_rules（+2）+ 0016 的 organizations/org_members/org_group_assignments（+3）+ 0018 的 org_wallets/org_balance_logs（+2）+ 0019 的 org_invites/org_audit_log（+2）；0002 只拆索引、0004/0005/0006/0008/0010/0012/0014/0015/0017/0018/0019 的加列与 0011/0013 的删列都不改表数）")
-	require.Equal(t, 19, countRows(t, db, catalog.ControlTable),
-		"账本恰 19 行（0001/0002/0003/0004/0005/0006 tier-force/0007 probe_rules/0008 probe_observer/0009 group_price_overrides/0010 probe_rule_threshold/0011 probe_legacy_contract/0012 probe_rule_labels/0013 probe_threshold_contract/0014 price_cache_ttl/0015 usage_log_cache_ttl/0016 org_policy/0017 usage_log_payer/0018 org_funds/0019 org_invites）")
+	require.Equal(t, 49, countBusinessTables(t, db),
+		"全部迁移建 49 张业务表（27 ent + 8 分区父表（含 0020 的 usage_org_group_hourly 分区父表）+ 2 静态表 + 0007 的 probe_rules/probe_rule_state（+2）+ 0008 的 account_conditions（+1）+ 0009 的 group_price_overrides/group_price_override_rules（+2）+ 0016 的 organizations/org_members/org_group_assignments（+3）+ 0018 的 org_wallets/org_balance_logs（+2）+ 0019 的 org_invites/org_audit_log（+2）；0002 只拆索引、0004/0005/0006/0008/0010/0012/0014/0015/0017/0018/0019 的加列与 0011/0013 的删列都不改表数，分区实例不计入本数）")
+	require.Equal(t, 20, countRows(t, db, catalog.ControlTable),
+		"账本恰 20 行（0001/0002/0003/0004/0005/0006 tier-force/0007 probe_rules/0008 probe_observer/0009 group_price_overrides/0010 probe_rule_threshold/0011 probe_legacy_contract/0012 probe_rule_labels/0013 probe_threshold_contract/0014 price_cache_ttl/0015 usage_log_cache_ttl/0016 org_policy/0017 usage_log_payer/0018 org_funds/0019 org_invites/0020 org_reports）")
 	requirePartitionHorizon(t, db)
 
 	// 幂等：第二次 up 不应用任何版本，也不改变对象数（已应用的 contract 不再拦）。
 	require.Equal(t, 0, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp}))
-	require.Equal(t, 48, countBusinessTables(t, db))
-	require.Equal(t, 19, countRows(t, db, catalog.ControlTable))
+	require.Equal(t, 49, countBusinessTables(t, db))
+	require.Equal(t, 20, countRows(t, db, catalog.ControlTable))
 
 	ledger, err := migrate.Status(ctx, db)
 	require.NoError(t, err)
-	require.Len(t, ledger.Applied, 19, "账本必须覆盖全部嵌入迁移（版本号最高的那行就是 head）")
+	require.Len(t, ledger.Applied, 20, "账本必须覆盖全部嵌入迁移（版本号最高的那行就是 head）")
 	require.Equal(t, head, ledger.Applied[len(ledger.Applied)-1].Version, "最后一行就是 head")
 	require.Empty(t, ledger.Pending)
 	require.Empty(t, ledger.Mismatches)
@@ -274,13 +274,16 @@ func countRows(t *testing.T, db *sql.DB, table string) int {
 	return n
 }
 
-// requirePartitionHorizon 断言八组的当日/明日分区齐备（七张父表按日，静态表不过日）。
+// requirePartitionHorizon 断言各组的当日/明日分区齐备（八张父表按日；静态表不过日）。
+// usage_org_group_hourly（P5 fix round1 F1 起按天分区）与 usage_stats/
+// usage_entity_stats 同一机制：父表由 0020 迁移建，日分区由 up 退出前的
+// EnsureAllTablePartitions 预建。
 func requirePartitionHorizon(t *testing.T, db *sql.DB) {
 	t.Helper()
 	now := time.Now().UTC()
 	for _, table := range []string{
 		"usage_logs", "err_logs", "attempt_logs", "usage_stats", "usage_entity_stats",
-		"routing_quality_fact", "routing_flow_fact",
+		"routing_quality_fact", "routing_flow_fact", "usage_org_group_hourly",
 	} {
 		for _, day := range []time.Time{now, now.Add(24 * time.Hour)} {
 			name := "public." + table + "_" + day.Format("20060102")

@@ -77,6 +77,9 @@ type fakeStore struct {
 	logs           []*domain.UsageLog
 	stats          []*domain.StatBucket
 	entityStats    []*domain.EntityStatBucket
+	// orgGroupHourly 组织×分组×小时桶（P5 usage_org_group_hourly 的替身；方法与形态
+	// 见 fakestore_org_owner_test.go，桶事实复用 entityStats 的 'org'/'key' 轴）。
+	orgGroupHourly []*domain.OrgGroupHourlyBucket
 	// lastTrendZone/lastEntityTrendZone/lastSummaryZone/lastDaysZone 统计读族
 	// 最近一次收到的请求时区（request-tz 透传断言面；fake 分组模拟恒 UTC，
 	// cube/raw 路由与时区桶界真实性由 repository PG 测试钉）。

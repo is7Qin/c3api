@@ -10,6 +10,17 @@
 // 拒绝行随 err_logs 采样队列丢样（口径注释见 proxy/forward.go recordRejected）。
 // 统计分钟级陈旧（接受，不加 hot counter）；quota 回写在线保留（Recorder
 // flushQuota，独立于本 worker）。
+//
+// # 成本口径（P5 裁决实测更正，禁再引用旧数字）
+//
+// 每轮重算窗口 = `[trunc_hour(W), trunc_hour(T)+1h)`：同小时内 1h、跨小时那一轮 2h
+// ⇒ 平均 1.083h/轮 × 288 轮/天 = 312 窗口小时/天 ⇒ **日均扫描放大 13×**（相对
+// 「每行每小时只扫一次」）。旧实现报告里的「≈24×」是**最坏上界**（每轮都 2h），
+// 不是实测均值，别把它当成本口径。P5 新增两条 org 查询把每轮聚合从 8 条加到 10 条
+// （usage_logs 扫描 4→6 次，+29.6% 耗时），整轮 ≈0.14% 单核。
+// **GROUPING SETS 合并实测更慢**（107ms vs 分开 99ms，+8%）：两个 grouping set 各算
+// 一套聚合列 + 分组集 hash agg 的开销超过省下的那次扫描 ⇒ **不合并**，保留两条独立
+// 查询（各自可裁剪测量列）。这是实测否决，不是没试过。
 package usage
 
 import (
@@ -31,13 +42,17 @@ type StatsAggStore interface {
 	// AcquireStatsAggLock 抢占会话级 advisory lock（专用连接持有到 release；
 	// 抢锁失败 ok=false——其他实例在聚合，本轮跳过）。
 	AcquireStatsAggLock(ctx context.Context) (release func(), ok bool, err error)
-	// LoadAggRange 重算范围 [from,to) 双结果集全量重建：cube 两查询 +
-	// entity 六查询（含消费明细行数——cube 两查询 count(*) 合计）。
-	LoadAggRange(ctx context.Context, from, to time.Time) ([]*domain.StatBucket, []*domain.EntityStatBucket, int64, error)
+	// LoadAggRange 重算范围 [from,to) 全量重建：cube 两查询 + entity 七查询
+	// （account/user/key 三实体 × 两源 + P5 的 entity_type='org' 单源；含消费明细
+	// 行数——cube 两查询 count(*) 合计）+ 组织×分组×UTC **小时**桶（P5；与 cube/entity
+	// 同一窗口 `[from,to)`，不扩窗——日粒度只在读取面由 ≤24 个小时桶求和合成，
+	// 见 spec K16-③ / repository.aggOrgGroupHourlySQL 的「小时存、日读」注释）。
+	LoadAggRange(ctx context.Context, from, to time.Time) ([]*domain.StatBucket, []*domain.EntityStatBucket, []*domain.OrgGroupHourlyBucket, int64, error)
 	// AggregateRange 单事务 DELETE cube [delFrom,delTo) + INSERT cube +
-	// DELETE entity [同范围] + INSERT entity + watermark 推进 wmTo（= 读窗口 T，
-	// ≠ 重算范围上界——两范围分离；双表同一事务原子回滚）。
-	AggregateRange(ctx context.Context, delFrom, delTo, wmTo time.Time, cube []*domain.StatBucket, entity []*domain.EntityStatBucket) error
+	// DELETE entity [同范围] + INSERT entity + DELETE/INSERT 组织小时桶 [**同一范围**]
+	// + watermark 推进 wmTo（= 读窗口 T，≠ 重算范围上界——两范围分离；三表同一
+	// 事务原子回滚）。三张桶表 DELETE 范围相同 ⇒ 每轮成本有界、增量可重算。
+	AggregateRange(ctx context.Context, delFrom, delTo, wmTo time.Time, cube []*domain.StatBucket, entity []*domain.EntityStatBucket, orgGroup []*domain.OrgGroupHourlyBucket) error
 	LoadStatsAggWatermark(ctx context.Context) (time.Time, error)
 	InitStatsAggWatermark(ctx context.Context, t time.Time) error
 }
@@ -229,22 +244,23 @@ func (w *StatsAggWorker) runOnce(ctx context.Context) {
 	r0 := wm.UTC().Truncate(time.Hour)
 	r1 := t.UTC().Truncate(time.Hour).Add(time.Hour)
 
-	cube, entity, detailRows, err := w.store.LoadAggRange(ctx, r0, r1)
+	cube, entity, orgGroup, detailRows, err := w.store.LoadAggRange(ctx, r0, r1)
 	if err != nil {
 		w.warnErr("load agg range", err)
 		return
 	}
-	if err := w.store.AggregateRange(ctx, r0, r1, t, cube, entity); err != nil {
+	if err := w.store.AggregateRange(ctx, r0, r1, t, cube, entity, orgGroup); err != nil {
 		w.warnErr("aggregate range", err)
 		return
 	}
 	// 观测面收尾原子写（成功轮才推进；失败轮保留上轮值）。
 	w.lastWatermark.Store(t.UnixMilli())
-	w.lastBuckets.Store(int64(len(cube) + len(entity)))
+	w.lastBuckets.Store(int64(len(cube) + len(entity) + len(orgGroup)))
 	w.lastRows.Store(detailRows)
 	w.lastDuration.Store(time.Since(start).Milliseconds())
 	w.log.Info("stats agg cycle complete",
 		logx.Int("cube_buckets", len(cube)), logx.Int("entity_buckets", len(entity)),
+		logx.Int("org_group_buckets", len(orgGroup)),
 		logx.Int64("rows", detailRows),
 		logx.Int64("watermark_ms", t.UnixMilli()),
 		logx.String("range", r0.UTC().Format("2006-01-02T15:04Z")+".."+r1.UTC().Format("2006-01-02T15:04Z")))

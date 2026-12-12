@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/httpface"
 	"github.com/is7qin/c3api/internal/service"
 )
@@ -71,8 +72,74 @@ func (h *UserAPI) GetUserStats(w http.ResponseWriter, r *http.Request, params Ge
 // 同一份服务端投影——service.StatsCapabilities 是唯一来源，本层只做形状映射，
 // 零字面量）。存在的理由：用户台的选择器裁剪与 TTFT 窗口上限同样需要按部署
 // 取值，而 /api/admin/* 只接受 platform_admin 凭据（普通用户拿不到）。
+//
+// P5 起同一投影还下发 `max_days`（K17：报表天数上限）与组织维度可用性——
+// 前端据此派生天数选择器，**不写死天数**。
 func (h *UserAPI) GetUserStatsCapabilities(w http.ResponseWriter, r *http.Request) {
 	httpface.WriteJSON(w, http.StatusOK, toAPIStatsCapabilities(h.svc.StatsCapabilities()))
+}
+
+// GetUserStatsKeys 我的 key 用量（P5 spec §9.2）：key 集合在 service 里用
+// `ListKeysByUser(当前用户)` 收死（请求不接受 key id 参数 ⇒ 越权在构造上不可能），
+// 数据源 = `entity_type='key'` 聚合桶（K15：不触达 usage_logs）。
+// days 缺省 30、上限 = 运行时 usage.stats_retention_days（超出 ⇒ 400 + max_days）；
+// 生成的 `*int` 原样下沉：nil = 未提供（service 取缺省），显式 <=0 ⇒ 400。
+func (h *UserAPI) GetUserStatsKeys(w http.ResponseWriter, r *http.Request, params GetUserStatsKeysParams) {
+	model := ""
+	if params.Model != nil {
+		model = *params.Model
+	}
+	rep, err := h.svc.UserKeyUsage(r.Context(), currentUserID(r), params.Days, model)
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	httpface.WriteJSON(w, http.StatusOK, toAPIUserKeyUsageReport(rep))
+}
+
+// toAPIUserKeyUsageReport domain → 契约（逐日 + 逐 key + 汇总；数组恒非 nil）。
+func toAPIUserKeyUsageReport(rep *domain.UserKeyUsageReport) UserKeyUsageReport {
+	daily := make([]UserKeyUsageDay, 0, len(rep.Daily))
+	for _, d := range rep.Daily {
+		daily = append(daily, UserKeyUsageDay{
+			Day:          d.Day,
+			Requests:     d.Requests,
+			Errors:       d.Errors,
+			InputTokens:  d.InputTokens,
+			OutputTokens: d.OutputTokens,
+			TotalTokens:  d.TotalTokens,
+			Cost:         d.Cost,
+		})
+	}
+	keys := make([]UserKeyUsage, 0, len(rep.Keys))
+	for _, k := range rep.Keys {
+		keys = append(keys, UserKeyUsage{
+			KeyId:        k.KeyID,
+			Name:         k.Name,
+			Requests:     k.Requests,
+			Errors:       k.Errors,
+			InputTokens:  k.InputTokens,
+			OutputTokens: k.OutputTokens,
+			TotalTokens:  k.TotalTokens,
+			Cost:         k.Cost,
+		})
+	}
+	return UserKeyUsageReport{
+		Days:          int64(rep.Days),
+		From:          rep.From,
+		To:            rep.To,
+		Model:         rep.Model,
+		Requests:      rep.Requests,
+		Errors:        rep.Errors,
+		InputTokens:   rep.InputTokens,
+		OutputTokens:  rep.OutputTokens,
+		TotalTokens:   rep.TotalTokens,
+		Cost:          rep.Cost,
+		Daily:         daily,
+		Keys:          keys,
+		KeysTotal:     rep.KeysTotal,
+		KeysTruncated: rep.KeysTruncated,
+	}
 }
 
 // GetUserStatsTTFT 我的 TTFT 聚合（强制 user_id = 当前用户）。数值与

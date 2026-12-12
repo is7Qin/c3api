@@ -107,3 +107,18 @@ export function RequestIdCell({ id, onOpen }: { id?: string; onOpen?: (requestID
     </button>
   )
 }
+
+// PayerOrgBadge 组织付款徽标（P5，spec 2026-12-12 §9.3）：**只显示「组织」**。
+//
+// 数据只有布尔 `payer_is_org`（出生定态 payer_kind='org'）——后端**不投影 payer_id**
+// （组织 id 属 owner 面隐私，日志面不泄露）。`isOrg` 假/缺省时不渲染（个人付款没有徽标，
+// 与「有徽标 = 组织付款」互逆）。管理面与用户面日志页共用本组件。
+export function PayerOrgBadge({ isOrg }: { isOrg?: boolean }) {
+  const { t } = useTranslation()
+  if (!isOrg) return null
+  return (
+    <Badge className="bg-violet-500/10 text-violet-600 dark:bg-violet-400/10 dark:text-violet-400">
+      {t('logs.table.payerOrg')}
+    </Badge>
+  )
+}

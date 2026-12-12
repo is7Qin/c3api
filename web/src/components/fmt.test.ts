@@ -9,7 +9,7 @@
 // 运行：`node --test`（Node 内置运行器原生跑 TS，零新依赖）。
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { defaultLogRange } from './fmt.ts'
+import { defaultLogRange, formatUTCDate } from './fmt.ts'
 
 // 与 internal/domain/statsplan.go 的 ceilHour 同义（整点网格向上取整；秒/毫秒分量
 // 参与进位，与 Go 侧"先按纳秒分量进位再整点取整"逐位等价）。
@@ -75,5 +75,30 @@ describe('defaultLogRange', () => {
     for (const v of [from, to]) {
       assert.match(v, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, `${v} 必须是 datetime-local 形态`)
     }
+  })
+})
+
+describe('formatUTCDate', () => {
+  // 报表日桶 = UTC 日历日（后端 `bucket_time AT TIME ZONE 'UTC'`）。用浏览器时区
+  // 格式化在负偏移时区会错一天（UTC-5 把 00:00Z 显示成前一天 19:00）——本用例必须
+  // **与进程时区无关**地恒得 UTC 日期（node --test 在任意时区跑都成立）。
+  it('恒按 UTC 渲染，日期不随时区漂移', () => {
+    for (const iso of [
+      '2026-08-24T00:00:00Z',
+      '2026-08-24T00:00:00.000Z',
+      '2026-12-31T00:00:00Z',
+    ]) {
+      assert.equal(formatUTCDate(iso), iso.slice(0, 10), `${iso} 必须渲染成 UTC 日期`)
+    }
+    // 负偏移时区的经典反例：UTC 日界在本地是前一天晚上。
+    assert.equal(formatUTCDate('2026-08-24T00:00:00Z'), '2026-08-24')
+    // 跨年日界同样不回到上一年。
+    assert.equal(formatUTCDate('2027-01-01T00:00:00Z'), '2027-01-01')
+  })
+
+  it('空值/非法值给占位符（不抛错、不渲染 NaN）', () => {
+    assert.equal(formatUTCDate(undefined), '—')
+    assert.equal(formatUTCDate(''), '—')
+    assert.equal(formatUTCDate('not-a-date'), '—')
   })
 })

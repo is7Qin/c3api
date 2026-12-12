@@ -99,9 +99,9 @@ func TestPGStatsTTFTExactVsSeed(t *testing.T) {
 	require.Error(t, err)
 
 	// —— sketch：先聚合落盘（同批数据全量入 cube），平台级合并对照 ——
-	cube, _, _, err := repos.Stats.LoadAggRange(ctx, from, to)
+	cube, _, _, _, err := repos.Stats.LoadAggRange(ctx, from, to)
 	require.NoError(t, err)
-	require.NoError(t, repos.Stats.AggregateRange(ctx, from, to, to.Add(-time.Minute), cube, nil))
+	require.NoError(t, repos.Stats.AggregateRange(ctx, from, to, to.Add(-time.Minute), cube, nil, nil))
 
 	s, err = repos.Stats.StatsTTFTSketch(ctx, from, to, "")
 	require.NoError(t, err)

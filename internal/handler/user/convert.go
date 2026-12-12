@@ -97,9 +97,14 @@ func toAPIKey(k *domain.Key) Key {
 // toAPIUsageLog 用量日志领域对象 → 用户面契约类型（/api/user/usage_logs；
 // UserUsageLog 无 AccountID/TemplateID——用户无上游账号拓扑概念；err_logs
 // 分表后无 status_code/error_message 字段）。
+//
+// `payer_is_org` 是 P5 的**组织付款徽标**：只投影布尔（真值 = 出生定态
+// `payer_kind='org'`），**绝不**透出 `payer_id`——徽标只显示「组织」（spec §9.3
+// 「不泄露 org id」）。恒投影布尔（false 也落 JSON）：前端不需要三态。
 func toAPIUsageLog(l *domain.UsageLog) UserUsageLog {
 	f := RequestFormat(l.Format)
 	et := ErrorType(l.ErrorType)
+	payerIsOrg := l.PayerIsOrg()
 	return UserUsageLog{
 		ID:                         &l.ID,
 		RequestID:                  &l.RequestID,
@@ -132,6 +137,7 @@ func toAPIUsageLog(l *domain.UsageLog) UserUsageLog {
 		BillingTier:                &l.BillingTier,
 		AboveHit:                   &l.AboveHit,
 		Overdraft:                  &l.Overdraft,
+		PayerIsOrg:                 &payerIsOrg,
 		CreatedAt:                  &l.CreatedAt,
 	}
 }
@@ -274,7 +280,18 @@ func toAPIStatsCapabilities(c domain.Capabilities) StatsCapabilities {
 			CoverageDays:   days,
 		}
 	}
-	return StatsCapabilities{BucketGridSeconds: int(c.BucketGridSeconds), Kinds: kinds}
+	return StatsCapabilities{
+		BucketGridSeconds: int(c.BucketGridSeconds),
+		Kinds:             kinds,
+		// P5 K17：报表天数上限（运行时 usage.stats_retention_days）与组织维度可用性
+		// ——与 admin 面同一份投影、逐字段搬运，本层零数字。
+		MaxDays: c.MaxDays,
+		Dims: OrgStatsDims{
+			OrgModel: c.Dims.OrgModel,
+			OrgGroup: c.Dims.OrgGroup,
+			KeyUsage: c.Dims.KeyUsage,
+		},
+	}
 }
 
 func toAPIEntityStatTrendPoint(b *domain.EntityStatBucket) StatTrendPoint {

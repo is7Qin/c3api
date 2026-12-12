@@ -23,6 +23,9 @@ export class ApiError extends Error {
   effectiveTo?: string
   limitSeconds?: number
   retentionDays?: number
+  // 报表 days 超运行时上限（K17）时服务端回带的 max_days：**前端据此收敛天数
+  // 选择器**（clampStatsDays），不让选择器停在非法值。可选（仅此类 400 才有）。
+  maxDays?: number
   constructor(status: number, message: string, detail?: { [K in keyof components['schemas']['ErrorResponse']]?: components['schemas']['ErrorResponse'][K] }) {
     super(message)
     this.status = status
@@ -32,6 +35,7 @@ export class ApiError extends Error {
     this.effectiveTo = detail?.effective_to
     this.limitSeconds = detail?.limit_seconds
     this.retentionDays = detail?.retention_days
+    this.maxDays = detail?.max_days
   }
 }
 
@@ -300,6 +304,12 @@ export class ApiClient {
   patchOrganization = (id: number, b: components['schemas']['OrganizationPatch']) => this.request<components['schemas']['Organization']>(`/organizations/${id}`, { method: 'PATCH', body: JSON.stringify(b) })
   setOrganizationMembers = (id: number, b: components['schemas']['OrganizationMembersBody']) => this.request<components['schemas']['OrganizationMembersResponse']>(`/organizations/${id}/members`, { method: 'PUT', body: JSON.stringify(b) })
   setOrganizationGroupAssignments = (id: number, b: components['schemas']['OrganizationGroupAssignmentsBody']) => this.request<components['schemas']['OrganizationGroupAssignmentsResponse']>(`/organizations/${id}/group-assignments`, { method: 'PUT', body: JSON.stringify(b) })
+  // —— 组织报表（P5；纯只读、聚合桶读面）——
+  // days 上限 = 运行时 stats_retention_days（K17）：选择器由 stats/capabilities 的
+  // max_days 派生，超限 400 的错误体带 max_days（前端不写死天数）。
+  getOrganizationReconciliation = (id: number) => this.request<components['schemas']['OrganizationReconciliation']>(`/organizations/${id}/reconciliation`)
+  getOrganizationUsage = (id: number, p?: { days?: number; model?: string }) => this.request<components['schemas']['OrganizationUsageReport']>(`/organizations/${id}/usage`, { params: toQuery(p) })
+  getOrganizationUsageByGroup = (id: number, p?: { days?: number; group_id?: number }) => this.request<components['schemas']['OrganizationUsageGroupReport']>(`/organizations/${id}/usage/by-group`, { params: toQuery(p) })
   // —— 密钥（管理端脱敏搜索列表——不含 key 明文；/app/logs 筛选候选消费；
   //     user_id/group_id 关联收窄：已选筛选条件下候选限缩到该用户/分组）——
   listKeys = (p?: { limit?: number; offset?: number; name?: string; user_id?: number; group_id?: number; sort?: string; order?: 'asc' | 'desc' }) => this.request<components['schemas']['AdminKeyListResponse']>('/keys', { params: toQuery(p) })
@@ -390,6 +400,11 @@ export class ApiClient {
   // 凭据，普通用户只能走本端点（与 /stats/ttft ↔ /api/user/stats/ttft 同惯例）。
   getMyStatsCapabilities = () =>
     this.request<components['schemas']['StatsCapabilities']>('/stats/capabilities')
+  // 我的 key 用量（P5）：key 集合由后端用当前用户名下的 key 收死（请求不接受 key id
+  // 参数 ⇒ 越权在构造上不可能）；数据源 = entity_type='key' 聚合桶（不读 usage_logs）。
+  // days 上限 = 运行时 stats_retention_days（K17；超限 400 + max_days）。
+  getMyStatsKeys = (p?: { days?: number; model?: string }) =>
+    this.request<components['schemas']['UserKeyUsageReport']>('/stats/keys', { params: toQuery(p) })
   redeem = (code: string) => this.request<components['schemas']['RedeemResponse']>('/redemptions', { method: 'POST', body: JSON.stringify({ code }) })
   listUserRedemptions = (p?: { page?: number; page_size?: number; sort?: string; order?: 'asc' | 'desc' }) => this.request<components['schemas']['RedemptionRecordListResponse']>('/redemptions', { params: toQuery(p) })
   getTempBalances = () => this.request<components['schemas']['TempBalancesResponse']>('/temp-balances')
@@ -492,6 +507,18 @@ export class ApiClient {
   // 签名/连通性自检（§5-4：上线前对备用账户跑一次，是唯一探活手段）。
   testPaymentAccount = (key: string) =>
     this.request<components['schemas']['PaymentAccountTestResponse']>(`/payment/accounts/${key}/test`, { method: 'POST' })
+  // —— 组织面（userApi；base '/api/user'；P4 owner/本人面 + P5 报表）——
+  // 本人面 /me/org：字段白名单（role/付款开关/额度两态），**不含 org_id/组织余额**（K10）。
+  getMyOrgMembership = () => this.request<components['schemas']['MyOrgMembership']>('/me/org')
+  // owner 面（整组 OrgScope：非 owner/非成员一律 404，前端按 404 收敛空态）。
+  getUserOrgSummary = () => this.request<components['schemas']['OrgOwnerSummary']>('/org')
+  // roster 是 O(成员) 分页读面（P5 S1/S2）：**不含用量字段**，用量走下面的 30d 报表。
+  listUserOrgMembers = (p?: { limit?: number; offset?: number }) =>
+    this.request<components['schemas']['OrgRosterResponse']>('/org/members', { params: toQuery(p) })
+  // 对账（R4 恒等式）与 30d 用量（保留期感知：days 超保留期 ⇒ 400，前端如实展示错误）。
+  getUserOrgReconciliation = () => this.request<components['schemas']['OrganizationReconciliation']>('/org/reconciliation')
+  getUserOrgUsage = (p?: { days?: number }) =>
+    this.request<components['schemas']['OrganizationUsageReport']>('/org/usage', { params: toQuery(p) })
 }
 
 export class ApiUnauthorized extends Error {

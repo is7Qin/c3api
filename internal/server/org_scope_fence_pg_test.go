@@ -118,13 +118,17 @@ func walkRegisteredRoutes(t *testing.T, h http.Handler) []string {
 }
 
 // TestOrgScopeFenceSiteListFullyRegistered 清单 ↔ 注册表双向闭合：
-// openapi tag=org 的 13 条操作必须与 org 生成包**实际注册**的路由逐条相等。
-// 删除/新增任何一条（如复验变异 k：删 ledger 路由）都会在这里红。
+// spec §9.2 冻结的 13 条 owner 端点 + P5 的三条只读报表端点
+// （`/api/user/org/reconciliation`、`/api/user/org/usage`、
+// `/api/user/org/usage/by-group`）= 16 条 tag=org 操作，
+// 必须与 org 生成包**实际注册**的路由逐条相等。删除/新增任何一条（如复验变异 k：
+// 删 ledger 路由）都会在这里红；新增 P5 报表端点而不同步本清单同样红（有意摩擦）。
 func TestOrgScopeFenceSiteListFullyRegistered(t *testing.T) {
 	f := newOrgRouteFixture(t)
 
 	declared := openAPIRoutesWithTag(t, "org", "/api/user/org")
-	require.Len(t, declared, 13, "spec §9.2 冻结 13 条 owner 端点（清单必须完整）")
+	require.Len(t, declared, 16,
+		"spec §9.2 冻结 13 条 owner 端点 + P5 报表三条（reconciliation/usage/usage-by-group）= 16 条；清单必须完整")
 	want := make([]string, 0, len(declared))
 	for _, r := range declared {
 		want = append(want, r.method+" "+r.path)

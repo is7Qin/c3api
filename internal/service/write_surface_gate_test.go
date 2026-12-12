@@ -305,6 +305,20 @@ var allowedServiceMethods = []string{
 	"RevokeOrgInvite",
 	"TransferOrgFunds",
 	"UpdateOrgMemberFundsByOwner",
+	// 组织报表读面（spec 2026-12-12-org-shared-balance §9.2 / §12-P5，P5）：对账
+	// （R4 恒等式）与用量（聚合桶读面，K15）。**纯只读**——不写任何 org 表、不推进
+	// 账号配置/身份代际；方法面登记在此是为了让未来任何新增写面方法仍必须有意改表。
+	"GetMyOrgReconciliation",
+	"GetMyOrgUsageReport",
+	// owner 版 by-group（P5 G1：spec §9.2 owner 行；与 admin 同一 service 内核）：
+	// 只读聚合桶、组织 id 来自 OrgScope，不写任何 org 表。
+	"GetMyOrgUsageByGroupReport",
+	"GetOrgReconciliation",
+	"GetOrgUsageByGroupReport",
+	"GetOrgUsageReport",
+	// 用户自己的 key 用量（P5，/api/user/stats/keys）：key 集合由后端用当前用户
+	// 名下的 key 收死；只读聚合桶（entity_type='key'）。
+	"UserKeyUsage",
 }
 
 // allowedServiceAccountWrites 是 Service 上账号域写方法的显式允许集。

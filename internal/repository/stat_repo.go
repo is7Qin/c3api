@@ -213,26 +213,33 @@ func aggKeyOf(b *domain.StatBucket) aggRowKey {
 	return aggRowKey{bucketTime: b.BucketTime, groupID: b.GroupID, model: b.Model}
 }
 
-// LoadAggRange 离线聚合双结果集重建（spec 2026-08-23 §3）：重算范围 [from,to)
-// 的小时桶全量重建——cube 两查询（usage_logs 可计费行全字段 + err_logs 不可计费
-// 错误行的计数补充，见 aggUsageSQL/aggErrLogSQL）+ 实体六查询（三实体类型 ×
-// usage/errlog 两源，见 stat_entity_agg.go）。合并语义：跨源同 key 测量列累加
-// （cube：usage_logs 行 vs err_logs 行；entity 同理——两源谓词互斥，同一 attempt
-// 不会两边都计）。返回：cube 桶 + entity 桶（各自按键排序——确定性，重放同
-// 范围结果一致）+ 消费的明细行数
-// （= cube 两查询 count(*) 合计；实体六查询扫的是同两表的同批行，不重复计数
+// LoadAggRange 离线聚合结果集重建（spec 2026-08-23 §3 + P5 组织维度）：重算范围
+// [from,to) 的桶全量重建——
+//
+//   - cube 两查询（usage_logs 可计费行全字段 + err_logs 不可计费错误行的计数补充，
+//     见 aggUsageSQL/aggErrLogSQL）；
+//   - 实体七查询（account/user/key 三实体 × 两源 = 六条 + P5 的
+//     `entity_type='org'` 单源一条，见 stat_entity_agg.go）；
+//   - 组织×分组×小时桶（usage_org_group_hourly，K16-③ 小时存、日读）：与 cube/entity
+//     **同一窗口** `[from,to)` 的过滤扫描（不扩窗——日粒度只在读取面合成；整日重算
+//     是日桶写法的 240× 重复扫描，round-1 评审已否决）。
+//
+// 合并语义：跨源同 key 测量列累加（cube：usage_logs 行 vs err_logs 行；entity
+// 同理——两源谓词互斥，同一 attempt 不会两边都计）。返回：cube 桶 + entity 桶 +
+// 组织小时桶（各自按键排序——确定性，重放同范围结果一致）+ 消费的明细行数
+// （= cube 两查询 count(*) 合计；实体/组织查询扫的是同两表的同批行，不重复计数
 // ——观测面"上轮行数"口径）。覆盖语义：SELECT 覆盖已消费行无害（DELETE 先清、
 // INSERT 全量覆盖，幂等）。
-func (r *StatRepo) LoadAggRange(ctx context.Context, from, to time.Time) ([]*domain.StatBucket, []*domain.EntityStatBucket, int64, error) {
+func (r *StatRepo) LoadAggRange(ctx context.Context, from, to time.Time) ([]*domain.StatBucket, []*domain.EntityStatBucket, []*domain.OrgGroupHourlyBucket, int64, error) {
 	if r.pool == nil {
-		return nil, nil, 0, fmt.Errorf("stat repo: pgx pool not configured (repository.NewWithPG); cannot aggregate offline range")
+		return nil, nil, nil, 0, fmt.Errorf("stat repo: pgx pool not configured (repository.NewWithPG); cannot aggregate offline range")
 	}
 	merged := make(map[aggRowKey]*domain.StatBucket)
 	var detailRows int64
 	for _, sql := range []string{aggUsageSQL, aggErrLogSQL} {
 		rows, err := r.pool.Query(ctx, sql, from, to)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 		for rows.Next() {
 			// 每行独立扫描目标（pgx Scan 需逐行独立地址；列序 = aggDimCols +
@@ -248,11 +255,11 @@ func (r *StatRepo) LoadAggRange(ctx context.Context, from, to time.Time) ([]*dom
 			if err := rows.Scan(&bt, &g, &m, &req, &errN, &in,
 				&out, &tot, &cr, &cc, &cost, &raw, &call, &ttftS, &ttftC, &ttftM, &hist); err != nil {
 				rows.Close()
-				return nil, nil, 0, err
+				return nil, nil, nil, 0, err
 			}
 			if len(hist) != len(ttftHistBounds) { // 防御：直方图档位漂移即刻显形
 				rows.Close()
-				return nil, nil, 0, fmt.Errorf("stat repo: agg hist len %d != %d (bucket %s)", len(hist), len(ttftHistBounds), bt)
+				return nil, nil, nil, 0, fmt.Errorf("stat repo: agg hist len %d != %d (bucket %s)", len(hist), len(ttftHistBounds), bt)
 			}
 			b := &domain.StatBucket{
 				BucketTime: bt, GroupID: g, Model: m,
@@ -271,7 +278,7 @@ func (r *StatRepo) LoadAggRange(ctx context.Context, from, to time.Time) ([]*dom
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 		rows.Close()
 	}
@@ -282,9 +289,14 @@ func (r *StatRepo) LoadAggRange(ctx context.Context, from, to time.Time) ([]*dom
 	sort.Slice(cube, func(i, j int) bool { return lessStatBucket(cube[i], cube[j]) })
 	entity, err := r.loadEntityAggRange(ctx, from, to)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
-	return cube, entity, detailRows, nil
+	// 组织×分组×小时桶：与 cube/entity 同一重算窗口 `[from,to)`（小时桶可增量覆盖）。
+	orgGroup, err := r.loadOrgGroupHourlyRange(ctx, from, to)
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	return cube, entity, orgGroup, detailRows, nil
 }
 
 // mergeAggRow 跨源同 key 桶测量列累加（cube 双源合并；TTFT max 取大）。
@@ -348,15 +360,17 @@ func statsAggRowArgs(b *domain.StatBucket, now time.Time) []any {
 }
 
 // AggregateRange 单事务覆盖落盘（spec 2026-08-14 §3.3 + spec 2026-08-23 §3.3
-// 双表扩展）：DELETE cube [range] → INSERT cube → DELETE entity [range] →
-// INSERT entity → watermark 推进 wmTo。**同一事务**——任一步失败整体回滚 →
-// 游标不动 → 重算恢复不双计（双表原子：cube 失败则 entity 同回滚，反之亦然）；
-// 重复执行同范围结果一致（覆盖语义，issue 教训：修正/补账通过重算 bucket
-// 实现，非累加）。**wmTo = 读窗口 T（≠ 重算范围上界 delTo）**——watermark 推进
-// 到 delTo 会永久跳过 [T, delTo) 的行（要防的错误形态）；两范围分离由
-// 调用方 worker 执行（见 usage/stats_agg.go）。Upsert（COPY+ON CONFLICT 累加）
-// 语义不适用（覆盖语义，无双写者），已删除。
-func (r *StatRepo) AggregateRange(ctx context.Context, delFrom, delTo, wmTo time.Time, cube []*domain.StatBucket, entity []*domain.EntityStatBucket) error {
+// 双表扩展 + P5 组织小时桶）：DELETE cube [range] → INSERT cube → DELETE entity
+// [range] → INSERT entity → DELETE 组织小时桶 [**同一范围**] → INSERT 组织小时桶
+// （ON CONFLICT DO UPDATE 覆盖） → watermark 推进 wmTo。**同一事务**——任一步失败
+// 整体回滚 → 游标不动 → 重算恢复不双计（三表原子：任何一张失败其余同回滚）；重复
+// 执行同范围结果一致（覆盖语义）。**wmTo = 读窗口 T（≠ 重算范围上界 delTo）**——
+// watermark 推进到 delTo 会永久跳过 [T, delTo) 的行（要防的错误形态）；两范围
+// 分离由调用方 worker 执行（见 usage/stats_agg.go）。三张桶表的 DELETE 范围都是
+// `[delFrom, delTo)`（组织桶也是**小时桶**：与 cube/entity 同范围 ⇒ 每轮成本有界、
+// 增量可重算；日粒度只在读取面合成）。组织小时桶的 DO UPDATE 是**覆盖**
+// （`= EXCLUDED.*`，不是累加），只为幂等重放。
+func (r *StatRepo) AggregateRange(ctx context.Context, delFrom, delTo, wmTo time.Time, cube []*domain.StatBucket, entity []*domain.EntityStatBucket, orgGroup []*domain.OrgGroupHourlyBucket) error {
 	if r.pool == nil {
 		return fmt.Errorf("stat repo: pgx pool not configured (repository.NewWithPG); cannot aggregate offline range")
 	}
@@ -389,6 +403,17 @@ func (r *StatRepo) AggregateRange(ctx context.Context, delFrom, delTo, wmTo time
 			return err
 		}
 	}
+	// 组织×分组×小时桶：**与 cube/entity 同一范围** `[delFrom, delTo)`（小时桶可
+	// 增量覆盖；删/写共界，否则删一半写一半会留下幽灵行）。
+	if _, err := tx.Exec(ctx, `DELETE FROM "usage_org_group_hourly" WHERE "bucket_time" >= $1 AND "bucket_time" < $2`, delFrom, delTo); err != nil {
+		return err
+	}
+	for start := 0; start < len(orgGroup); start += statsAggBatchSize {
+		end := min(start+statsAggBatchSize, len(orgGroup))
+		if err := insertOrgGroupHourlyBuckets(ctx, tx, orgGroup[start:end], now); err != nil {
+			return err
+		}
+	}
 	// watermark 推进与 DELETE+INSERT 同一事务（单行表恒 id=1；UPSERT 形态——
 	// 行缺失（初始化竞态窗口）也直接落位，不依赖 InitStatsAggWatermark 先行）。
 	if _, err := tx.Exec(ctx, `INSERT INTO stats_agg_watermark (id, watermark) VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET watermark = EXCLUDED.watermark`, wmTo); err != nil {
@@ -400,6 +425,12 @@ func (r *StatRepo) AggregateRange(ctx context.Context, delFrom, delTo, wmTo time
 // batchInsertExec 单条多值参数化 INSERT（占位符按行列动态构建；调用方保证单批
 // ≤ statsAggBatchSize 行——18 列 × 500 ≈ 9k 参数，PG 参数上限 65535 安全）。
 func batchInsertExec(ctx context.Context, tx pgx.Tx, table string, cols []string, argRows [][]any) error {
+	return batchInsertExecOnConflict(ctx, tx, table, cols, argRows, "")
+}
+
+// batchInsertExecOnConflict 同 batchInsertExec，尾部追加 conflict 子句（空串 =
+// 无冲突子句）。组织×日×组桶的唯一写路径用它做 `DO UPDATE` 覆盖（P5 幂等门）。
+func batchInsertExecOnConflict(ctx context.Context, tx pgx.Tx, table string, cols []string, argRows [][]any, conflict string) error {
 	var b strings.Builder
 	b.WriteString(`INSERT INTO "`)
 	b.WriteString(table)
@@ -428,6 +459,7 @@ func batchInsertExec(ctx context.Context, tx pgx.Tx, table string, cols []string
 		b.WriteString(`)`)
 		args = append(args, rowArgs...)
 	}
+	b.WriteString(conflict)
 	_, err := tx.Exec(ctx, b.String(), args...)
 	return err
 }

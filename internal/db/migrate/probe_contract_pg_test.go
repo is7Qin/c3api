@@ -213,11 +213,28 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	at0018, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
+	_, err = Up(ctx, db, UpOptions{Target: 19})
+	require.NoError(t, err)
+	at0019, err := Inspect(ctx, db)
+	require.NoError(t, err)
+
 	_, err = Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	require.NotEmpty(t, catalog.Missing(atExpand12, atHead), "前提：0013 真的删了对象")
+	require.NotEmpty(t, catalog.Missing(atHead, at0019), "前提：0020 真的加了一张表 + 两个索引")
+
+	// —— down 段（负四）：回滚 0020（组织日桶表 + 两个 (org_id) 索引，纯 expand）⇒
+	// 逐字节回到 at0019 ——
+	rolled20, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled20.Rolled, 1)
+	require.Equal(t, int64(20), rolled20.Rolled[0].Version, "回滚的是 0020")
+	after0020, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, at0019.Static, after0020.Static,
+		"0020 的 down 必须把 catalog 逐字节复原到 at0019（DROP TABLE + DROP INDEX）")
 
 	// —— down 段（负三）：回滚 0019（组织邀请/审计两表，纯 expand）⇒ 逐字节回到 at0018
 	// （down 只 DROP 表，索引/序列随表消失，既有对象一个都不动）——

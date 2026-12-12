@@ -194,7 +194,18 @@ func toAPIStatsCapabilities(c domain.Capabilities) StatsCapabilities {
 			CoverageDays:   days,
 		}
 	}
-	return StatsCapabilities{BucketGridSeconds: int(c.BucketGridSeconds), Kinds: kinds}
+	return StatsCapabilities{
+		BucketGridSeconds: int(c.BucketGridSeconds),
+		Kinds:             kinds,
+		// P5 K17：报表天数上限（运行时 usage.stats_retention_days）与组织维度可用性
+		// ——逐字段搬运，本层零数字。前端据此派生天数选择器（禁写死天数）。
+		MaxDays: c.MaxDays,
+		Dims: OrgStatsDims{
+			OrgModel: c.Dims.OrgModel,
+			OrgGroup: c.Dims.OrgGroup,
+			KeyUsage: c.Dims.KeyUsage,
+		},
+	}
 }
 
 func toAPIStatTrendPoint(b *domain.StatBucket) StatTrendPoint {

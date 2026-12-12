@@ -91,6 +91,10 @@ type ErrorResponse struct {
 	// LimitSeconds 成本上限秒数（`window_too_long` 携带；0 = 无上限）
 	LimitSeconds *int64 `json:"limit_seconds,omitempty"`
 
+	// MaxDays 报表 `days` 参数的运行时上限（仅「天数超限」400 携带）= 运行时
+	// `usage.stats_retention_days`（K17）。前端据此收敛天数选择器，**禁写死天数**。
+	MaxDays *int `json:"max_days,omitempty"`
+
 	// Reason 统计窗口被拒的机读原因（仅统计端点可能携带）。取值词表取自规划层原因与
 	// 拒绝原因的**全量映射表**（唯一来源），本版实际会发出的有五个：
 	// raw_horizon/cube_horizon = 起点早于所要读表的保留截止；
@@ -191,7 +195,9 @@ type OrgPatch struct {
 	Name string `json:"name"`
 }
 
-// OrgRosterMember 成员 roster 行。`usage_count`/`spent_millis` **只统计该成员在本组织的付款** （`payer_kind='org' AND payer_id=本组织`）——绝不暴露成员个人消费。
+// OrgRosterMember 成员 roster 行（P5 S1：**只有额度计数器**，不含任何用量字段）。
+// ⚠ **破坏性 API 变更（发布说明，P5）**：P4 的 roster 行字段 `usage_count` 与 `spent_millis` 已被**删除**（不再返回，也不保留 deprecated 别名）；同时 `GET /api/user/org/members` 新增 `limit`/`offset` 查询参数与响应 `total`。 删除原因是 P4 的「全员 30d 用量聚合」= 每次翻页扫 30 个 usage_logs 分区 （1k 成员 × 100 请求/天 ≈ 300 万行，S1 缺陷）；用量改看独立报表 `GET /api/user/org/usage?days=N`（聚合桶，K15）。前端本仓库无该字段消费者 （P4 只加了 client 方法），但外部调用方需要按此说明适配。
+// `usage_logs` 是 30d 日分区（1k 成员 × 100 请求/天 ≈ 300 万行），在 roster 里 聚合全员用量 = 每次翻页全量扫 30 分区（P4 遗留缺陷）；用量看 `GET /api/user/org/usage?days=N`。**不得把 usage_count/spent_millis 加回本结构。**
 type OrgRosterMember struct {
 	Email            string              `json:"email"`
 	FallbackPersonal bool                `json:"fallback_personal"`
@@ -200,22 +206,19 @@ type OrgRosterMember struct {
 	// SpendLimitMillis 额度上限（毫分；0 = 不限）
 	SpendLimitMillis int64 `json:"spend_limit_millis"`
 	SpendUsedMillis  int64 `json:"spend_used_millis"`
-
-	// SpentMillis 组织付款的累计成本（毫分，现存分区）
-	SpentMillis int64 `json:"spent_millis"`
-
-	// UsageCount 组织付款的用量行数（现存分区）
-	UsageCount    int64 `json:"usage_count"`
-	UseOrgBalance bool  `json:"use_org_balance"`
-	UserId        int64 `json:"user_id"`
+	UseOrgBalance    bool  `json:"use_org_balance"`
+	UserId           int64 `json:"user_id"`
 }
 
 // OrgRosterMemberRole defines model for OrgRosterMember.Role.
 type OrgRosterMemberRole string
 
-// OrgRosterResponse defines model for OrgRosterResponse.
+// OrgRosterResponse roster 当前页 + active 成员总数（分页响应；total 只数不扫行）。
 type OrgRosterResponse struct {
 	Members []OrgRosterMember `json:"members"`
+
+	// Total active 成员总数（与分页无关）
+	Total int64 `json:"total"`
 }
 
 // OrgTransferRequest defines model for OrgTransferRequest.
@@ -354,6 +357,183 @@ type OrganizationMemberFundsPatch struct {
 	UseOrgBalance    *bool  `json:"use_org_balance"`
 }
 
+// OrganizationReconciliation 组织对账报表（R4 恒等式，spec 2026-12-12 §7.3）：金额一律毫分。
+// `expected = credits − debits − balance + receivables + write_offs`； `delta = settled_cost_total − expected`；`ok = delta == 0`。
+// **不依赖 usage_logs**：usage_logs 是 30d 日分区表（超保留期的分区会被 retention DROP ⇒ Σcost 从结构上不可对），权威事实是钱包行的封账累加器 `settled_cost_total` 与 `org_balance_logs` 按 kind 的三面求和。 credits = Σ(admin_credit, transfer_in)、debits = Σ(admin_debit, transfer_out)、 write_offs = Σ(write_off)；`settle_arrears` 与 `budget_reset` 不属于任何一面。
+type OrganizationReconciliation struct {
+	// Balance W = 钱包当前余额
+	Balance int64 `json:"balance"`
+
+	// Credits I = Σ(admin_credit, transfer_in) 入金
+	Credits int64 `json:"credits"`
+
+	// Debits O = Σ(admin_debit, transfer_out) 出金
+	Debits int64 `json:"debits"`
+
+	// Delta settled_cost_total − expected（0 = 对账成立）
+	Delta int64 `json:"delta"`
+
+	// Expected I − O − W + R + WO
+	Expected int64 `json:"expected"`
+
+	// Ok delta == 0
+	Ok bool `json:"ok"`
+
+	// Receivables R = 当前应收
+	Receivables int64 `json:"receivables"`
+
+	// SettledCostTotal 封账累加器（组织结算累计成本，只增不改）
+	SettledCostTotal int64 `json:"settled_cost_total"`
+
+	// WriteOffs WO = Σ(write_off) 核销
+	WriteOffs int64 `json:"write_offs"`
+}
+
+// OrganizationUsageDay 组织用量报表的一行（按 **UTC 日历日**聚合）。读 `usage_entity_stats` 的
+// `entity_type='org'` 小时桶，读时对 ≤24 个桶求和（K16-③ 粒度分级）——
+// **不读 usage_logs**（K15）。
+type OrganizationUsageDay struct {
+	// Cost 计费成本（毫分）
+	Cost int64 `json:"cost"`
+
+	// Day UTC 日历日（当天 00:00:00Z）
+	Day time.Time `json:"day"`
+
+	// Errors 组织付款行里的已交付失败子集（err_logs 无 payer ⇒ 纯拒绝行无法归属，契约事实）
+	Errors       int64 `json:"errors"`
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+
+	// Requests 组织付款的请求数
+	Requests    int64 `json:"requests"`
+	TotalTokens int64 `json:"total_tokens"`
+}
+
+// OrganizationUsageGroup 组织用量「按分组」的窗口汇总行（读 `usage_org_group_hourly` 的小时桶，读时先合成 UTC 日再折窗口）。
+// 桶维度 = org × group（K16：单桶两维；100 组上限来自 PUT group-assignments）。
+// **只覆盖有分组的请求**（写侧 `group_id IS NOT NULL`）：未分组请求计入组织总量/按模型，
+// 不出现本数组（因此不存在 group_id = 0 的行）。
+type OrganizationUsageGroup struct {
+	// Cost 计费成本（毫分）
+	Cost   int64 `json:"cost"`
+	Errors int64 `json:"errors"`
+
+	// GroupId 分组 id（真实分组；未分组请求不进本表）
+	GroupId      int64 `json:"group_id"`
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+	Requests     int64 `json:"requests"`
+	TotalTokens  int64 `json:"total_tokens"`
+}
+
+// OrganizationUsageGroupDay 组织×分组×UTC 日的一行。**只在 `?group_id=` 模式出现**（该组的按天序列； `usage_org_group_hourly` 的小时桶读时按 UTC 日求和，日粒度不是写侧桶）； 默认按组聚合模式下 `daily` 恒为空数组。
+type OrganizationUsageGroupDay struct {
+	// Cost 计费成本（毫分）
+	Cost int64 `json:"cost"`
+
+	// Day UTC 日历日（当天 00:00:00Z）
+	Day    time.Time `json:"day"`
+	Errors int64     `json:"errors"`
+
+	// GroupId 分组 id（该组由请求的 group_id 收死；未分组不进本表）
+	GroupId      int64 `json:"group_id"`
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+	Requests     int64 `json:"requests"`
+	TotalTokens  int64 `json:"total_tokens"`
+}
+
+// OrganizationUsageGroupReport 组织×分组用量（GET /organizations/{id}/usage/by-group 与 owner 版 GET /api/user/org/usage/by-group）——**有界读面（F2）**，两种互斥模式。 读 `usage_org_group_hourly`（**按天分区**）的小时桶并在读时合成 UTC 日—— **不读 usage_logs**（K15）。
+// 默认（无 group_id）：`groups` = 窗口内**按组聚合**（每组件一行，≤100 行； 行数上界来自 `PUT group-assignments` 的分组数上限，服务端另有防御性 LIMIT）， `daily` 恒空数组。
+// `?group_id=X`：`daily` = 该组的逐日序列（行数 ≤ 窗口覆盖的 UTC 日数）， `groups` = 该组**一行**窗口汇总（由同一份日行折叠）。
+// **窗口汇总恒为精确值**：默认模式的 requests/errors/tokens/cost 由 SQL 窗口函数 在 LIMIT **之前**求和（= 窗口内**全部**分组之和），**不是**截断后各行相加； `total_groups` = 窗口内分组总数（LIMIT 前）、`truncated = total_groups > len(groups)`。 禁止「LIMIT 100 后再各自求和当总额」（会静默少算）。
+// **任何模式都不返回「天 × 组」全交叉**（裁决实测 180d/100 组 = 18,000 行 / 2.3MB、无分页）。窗口上限同 K17。
+type OrganizationUsageGroupReport struct {
+	// Cost 计费成本（毫分）
+	Cost int64 `json:"cost"`
+
+	// Daily 该分组的逐日明细（按 day 升序；无用量的日子不出现）。**仅 `?group_id=` 模式填充**；默认按组聚合模式恒为空数组（不再返回天×组全交叉）。
+	Daily  []OrganizationUsageGroupDay `json:"daily"`
+	Days   int64                       `json:"days"`
+	Errors int64                       `json:"errors"`
+	From   time.Time                   `json:"from"`
+
+	// GroupId 生效的分组过滤（0 = 默认按组聚合模式；>0 = 该组按天序列模式）
+	GroupId int64 `json:"group_id"`
+
+	// Groups 按分组窗口汇总（按 group_id 升序；默认模式 ≤100 行；`?group_id=` 模式只有 该组一行）
+	Groups       []OrganizationUsageGroup `json:"groups"`
+	InputTokens  int64                    `json:"input_tokens"`
+	OutputTokens int64                    `json:"output_tokens"`
+	Requests     int64                    `json:"requests"`
+	To           time.Time                `json:"to"`
+
+	// TotalGroups 窗口内分组总数（默认模式 = LIMIT 之前的分组数；`?group_id=` 模式 = 1/0）。`groups` 被 LIMIT 截断时据此判读
+	TotalGroups int64 `json:"total_groups"`
+	TotalTokens int64 `json:"total_tokens"`
+
+	// Truncated true = `groups` 只含前 100 个分组（显式截断，禁止静默）；requests/cost 等汇总仍是 LIMIT 前**全部**分组的精确值
+	Truncated bool `json:"truncated"`
+}
+
+// OrganizationUsageModel 组织用量「按模型」的窗口汇总行。桶维度 = org × model（K16-②：两者都不是
+// 高基数互交禁区）；`model` 是客户端请求模型（usage_logs.model 口径）。
+type OrganizationUsageModel struct {
+	// Cost 计费成本（毫分）
+	Cost        int64 `json:"cost"`
+	Errors      int64 `json:"errors"`
+	InputTokens int64 `json:"input_tokens"`
+
+	// Model 客户端请求模型（空串 = 未标注模型的历史行）
+	Model        string `json:"model"`
+	OutputTokens int64  `json:"output_tokens"`
+	Requests     int64  `json:"requests"`
+	TotalTokens  int64  `json:"total_tokens"`
+}
+
+// OrganizationUsageReport 组织用量报表（spec 2026-12-12 §9.2 / §12-P5）。窗口 = 请求时刻往前 `days` 天 （半开区间 [from, to)）；**只统计本组织付款**（聚合桶的 entity_type='org' / org_id 收死 —— 成员个人消费绝不进报表，§9.3）。
+// 数据源 = 聚合桶（K15）：`daily`/`models`/汇总读 `usage_entity_stats` 的 `entity_type='org'` 小时桶（读时折 UTC 日）；`groups` 读 `usage_org_group_hourly` （按天分区的小时桶，读时先合成 UTC 日再折窗口；**按组聚合 ≤100 行**；仅 owner 面 与 by-group 请求填充，admin `/usage` 恒空数组）。
+// 窗口上限（K17）：`days` 上限 = **运行时** `usage.stats_retention_days`（与 retention worker 同源，默认 180）；超出 ⇒ **400** 且错误体回带 `max_days` （不静默裁剪成「看起来少用量」）。`days` 缺省 30，且缺省值 ≤ 上限。
+// **不回填（K18）**：桶是前向聚合，上线前的组织用量不存在；空数组按空数据渲染， UI **不得**出现「自上线起/数据从某日开始」之类提示。
+type OrganizationUsageReport struct {
+	// Cost 窗口内组织计费成本（毫分）
+	Cost int64 `json:"cost"`
+
+	// Daily 逐日明细（UTC 日历日升序；无用量的日子不出现）
+	Daily []OrganizationUsageDay `json:"daily"`
+
+	// Days 实际生效的窗口天数（≤ 运行时上限；缺省 30）
+	Days   int64 `json:"days"`
+	Errors int64 `json:"errors"`
+
+	// From 窗口下界（含）
+	From time.Time `json:"from"`
+
+	// Groups 按分组窗口汇总（按 group_id 升序；**按组聚合 ≤100 行**，天×组全交叉不出现；admin `/usage` 恒空数组 = 未请求该维度，非「无分组用量」）
+	Groups []OrganizationUsageGroup `json:"groups"`
+
+	// GroupsTotal 窗口内分组总数（`groups` 数组的 **LIMIT 之前**总数；0 = 无分组用量）。`groups` 被截断时据此判读
+	GroupsTotal int64 `json:"groups_total"`
+
+	// GroupsTruncated true = `groups` 只含前 100 个分组（显式截断，禁止静默）；顶层 requests/cost 等汇总来自日粒度桶、**不受分组截断影响**
+	GroupsTruncated bool  `json:"groups_truncated"`
+	InputTokens     int64 `json:"input_tokens"`
+
+	// Model 生效的模型过滤（空串 = 全模型）；按模型分组恒回带
+	Model string `json:"model"`
+
+	// Models 按模型分组（模型名升序；model 过滤时只有一项）
+	Models       []OrganizationUsageModel `json:"models"`
+	OutputTokens int64                    `json:"output_tokens"`
+
+	// Requests 窗口内组织付款请求数（= Σ daily.requests）
+	Requests int64 `json:"requests"`
+
+	// To 窗口上界（不含），= 请求时刻
+	To          time.Time `json:"to"`
+	TotalTokens int64     `json:"total_tokens"`
+}
+
 // OrganizationWallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
 type OrganizationWallet struct {
 	// Balance 可用余额（毫分，>= 0）
@@ -376,9 +556,30 @@ type GetUserOrgLedgerParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// GetUserOrgMembersParams defines parameters for GetUserOrgMembers.
+type GetUserOrgMembersParams struct {
+	Limit  *int `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
+}
+
 // GetUserOrgTransfersParams defines parameters for GetUserOrgTransfers.
 type GetUserOrgTransfersParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// GetUserOrgUsageParams defines parameters for GetUserOrgUsage.
+type GetUserOrgUsageParams struct {
+	// Days 窗口天数（缺省 30）；上限 = **运行时** `usage.stats_retention_days`（与 retention worker 同源，默认 180、env 可覆盖），超出 ⇒ 400 且错误体回带 `max_days`（不静默裁剪）
+	Days *int `form:"days,omitempty" json:"days,omitempty"`
+}
+
+// GetUserOrgUsageByGroupParams defines parameters for GetUserOrgUsageByGroup.
+type GetUserOrgUsageByGroupParams struct {
+	// Days 窗口天数（缺省 30）；上限 = **运行时** `usage.stats_retention_days`（与 retention worker 同源，默认 180、env 可覆盖），超出 ⇒ 400 且错误体回带 `max_days`（不静默裁剪）
+	Days *int `form:"days,omitempty" json:"days,omitempty"`
+
+	// GroupId 可选分组过滤（缺省 = 按组聚合模式；给出时只返回该组的按天序列）。 **显式 0/负数 ⇒ 400**（`minimum: 1`；响应里的 group_id=0 只是「未指定」哨兵）。
+	GroupId *int64 `form:"group_id,omitempty" json:"group_id,omitempty"`
 }
 
 // PatchUserOrgJSONRequestBody defines body for PatchUserOrg for application/json ContentType.
@@ -416,9 +617,9 @@ type ServerInterface interface {
 	// 组织资金台账（owner；id 降序，最多 200 行）
 	// (GET /api/user/org/ledger)
 	GetUserOrgLedger(w http.ResponseWriter, r *http.Request, params GetUserOrgLedgerParams)
-	// 成员 roster（owner）：角色/付款开关/额度两态 + **只统计 payer_kind='org' 的用量**
+	// 成员 roster（owner）：分页只读额度计数器（O(成员)，**不含任何用量聚合**）
 	// (GET /api/user/org/members)
-	GetUserOrgMembers(w http.ResponseWriter, r *http.Request)
+	GetUserOrgMembers(w http.ResponseWriter, r *http.Request, params GetUserOrgMembersParams)
 	// 成员软删（owner）：status='removed'，保留历史与在途结算（不硬删）
 	// (DELETE /api/user/org/members/{userId})
 	DeleteUserOrgMembersUserId(w http.ResponseWriter, r *http.Request, userId int64)
@@ -428,12 +629,21 @@ type ServerInterface interface {
 	// 成员额度重置（owner）：清零累计已用 + org_audit_log(prev_amount)
 	// (POST /api/user/org/members/{userId}/budget/reset)
 	PostUserOrgMembersUserIdBudgetReset(w http.ResponseWriter, r *http.Request, userId int64)
+	// 本组织对账报表（owner）：R4 恒等式（settled_cost_total == I − O − W + R + WO）
+	// (GET /api/user/org/reconciliation)
+	GetUserOrgReconciliation(w http.ResponseWriter, r *http.Request)
 	// 转账记录（owner）：org_balance_logs 里 transfer_in/transfer_out 的行（id 降序）
 	// (GET /api/user/org/transfers)
 	GetUserOrgTransfers(w http.ResponseWriter, r *http.Request, params GetUserOrgTransfersParams)
 	// 转账（owner）：in = 个人余额 → 组织（先抵应收）；out = 组织 → 成员/自己（balance>=amount 否则 409）
 	// (POST /api/user/org/transfers)
 	PostUserOrgTransfers(w http.ResponseWriter, r *http.Request)
+	// 本组织用量报表（owner）：聚合桶读面——按 UTC 日 + 按模型 + 按分组，强制本组织
+	// (GET /api/user/org/usage)
+	GetUserOrgUsage(w http.ResponseWriter, r *http.Request, params GetUserOrgUsageParams)
+	// 本组织×分组用量（owner，**有界读面**）：默认按组聚合 ≤100 行；`?group_id=` 才返回该组的按天序列
+	// (GET /api/user/org/usage/by-group)
+	GetUserOrgUsageByGroup(w http.ResponseWriter, r *http.Request, params GetUserOrgUsageByGroupParams)
 }
 
 // Unimplemented server implementation that returns http.StatusNotImplemented for each endpoint.
@@ -482,9 +692,9 @@ func (_ Unimplemented) GetUserOrgLedger(w http.ResponseWriter, r *http.Request, 
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 成员 roster（owner）：角色/付款开关/额度两态 + **只统计 payer_kind='org' 的用量**
+// 成员 roster（owner）：分页只读额度计数器（O(成员)，**不含任何用量聚合**）
 // (GET /api/user/org/members)
-func (_ Unimplemented) GetUserOrgMembers(w http.ResponseWriter, r *http.Request) {
+func (_ Unimplemented) GetUserOrgMembers(w http.ResponseWriter, r *http.Request, params GetUserOrgMembersParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -506,6 +716,12 @@ func (_ Unimplemented) PostUserOrgMembersUserIdBudgetReset(w http.ResponseWriter
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// 本组织对账报表（owner）：R4 恒等式（settled_cost_total == I − O − W + R + WO）
+// (GET /api/user/org/reconciliation)
+func (_ Unimplemented) GetUserOrgReconciliation(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // 转账记录（owner）：org_balance_logs 里 transfer_in/transfer_out 的行（id 降序）
 // (GET /api/user/org/transfers)
 func (_ Unimplemented) GetUserOrgTransfers(w http.ResponseWriter, r *http.Request, params GetUserOrgTransfersParams) {
@@ -515,6 +731,18 @@ func (_ Unimplemented) GetUserOrgTransfers(w http.ResponseWriter, r *http.Reques
 // 转账（owner）：in = 个人余额 → 组织（先抵应收）；out = 组织 → 成员/自己（balance>=amount 否则 409）
 // (POST /api/user/org/transfers)
 func (_ Unimplemented) PostUserOrgTransfers(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 本组织用量报表（owner）：聚合桶读面——按 UTC 日 + 按模型 + 按分组，强制本组织
+// (GET /api/user/org/usage)
+func (_ Unimplemented) GetUserOrgUsage(w http.ResponseWriter, r *http.Request, params GetUserOrgUsageParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 本组织×分组用量（owner，**有界读面**）：默认按组聚合 ≤100 行；`?group_id=` 才返回该组的按天序列
+// (GET /api/user/org/usage/by-group)
+func (_ Unimplemented) GetUserOrgUsageByGroup(w http.ResponseWriter, r *http.Request, params GetUserOrgUsageByGroupParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -663,8 +891,29 @@ func (siw *ServerInterfaceWrapper) GetUserOrgLedger(w http.ResponseWriter, r *ht
 // GetUserOrgMembers operation middleware
 func (siw *ServerInterfaceWrapper) GetUserOrgMembers(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetUserOrgMembersParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.GetUserOrgMembers(w, r)
+		siw.Handler.GetUserOrgMembers(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -749,6 +998,20 @@ func (siw *ServerInterfaceWrapper) PostUserOrgMembersUserIdBudgetReset(w http.Re
 	handler.ServeHTTP(w, r)
 }
 
+// GetUserOrgReconciliation operation middleware
+func (siw *ServerInterfaceWrapper) GetUserOrgReconciliation(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserOrgReconciliation(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetUserOrgTransfers operation middleware
 func (siw *ServerInterfaceWrapper) GetUserOrgTransfers(w http.ResponseWriter, r *http.Request) {
 
@@ -781,6 +1044,68 @@ func (siw *ServerInterfaceWrapper) PostUserOrgTransfers(w http.ResponseWriter, r
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PostUserOrgTransfers(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetUserOrgUsage operation middleware
+func (siw *ServerInterfaceWrapper) GetUserOrgUsage(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetUserOrgUsageParams
+
+	// ------------- Optional query parameter "days" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "days", r.URL.Query(), &params.Days)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "days", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserOrgUsage(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetUserOrgUsageByGroup operation middleware
+func (siw *ServerInterfaceWrapper) GetUserOrgUsageByGroup(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetUserOrgUsageByGroupParams
+
+	// ------------- Optional query parameter "days" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "days", r.URL.Query(), &params.Days)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "days", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "group_id" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "group_id", r.URL.Query(), &params.GroupId)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "group_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserOrgUsageByGroup(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -937,10 +1262,19 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Post(options.BaseURL+"/api/user/org/members/{userId}/budget/reset", wrapper.PostUserOrgMembersUserIdBudgetReset)
 	})
 	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/org/reconciliation", wrapper.GetUserOrgReconciliation)
+	})
+	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/org/transfers", wrapper.GetUserOrgTransfers)
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/user/org/transfers", wrapper.PostUserOrgTransfers)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/org/usage", wrapper.GetUserOrgUsage)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/org/usage/by-group", wrapper.GetUserOrgUsageByGroup)
 	})
 
 	return r

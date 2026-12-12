@@ -33,6 +33,16 @@ const (
 	OrgMembershipStatusRemoved = statusenum.OrgMembershipStatusRemoved
 )
 
+// OrgMaxGroups 单个组织可被授予的分组数上限（`PUT group-assignments` 是**整体替换**
+// 语义 ⇒ 列表长度就是组织的授予规模上限）。这是**跨层唯一事实源**：service 的写面
+// 校验（超限 400）与 repository 的 by-group 读面防御性 `LIMIT` 都引用本常量——
+// 别再在 service/repository 各定义一份 100（曾经双份：orgMaxGroups /
+// orgReportMaxGroupRows；门禁 TestOrgMaxGroupsSingleSource 钉住只此一处）。
+//
+// 为什么 100：spec K16-④ 的行数上界 `活跃 (org,group) 组合 × 24 × 天数` 直接由它派生；
+// 它同时让「按组聚合」读面天然 ≤100 行（F2 有界读面的结构性前提）。
+const OrgMaxGroups = 100
+
 // OrgRole 组织成员角色（org_members.role）。owner = 组织控制者（V1 恰好一个）；
 // member = 普通成员。角色词表**不是**状态枚举（不进 statusenum），它与
 // `org_members_one_owner` 的部分唯一索引一起构成「一个组织一个 active owner」。

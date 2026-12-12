@@ -58,6 +58,7 @@ type RetentionWorkerStats struct {
 	LastDroppedErrLogPartitions      int64 `json:"last_dropped_errlog_partitions"`          // 最近成功轮 err_logs DROP 分区数（失败轮保留上轮值）
 	LastDroppedStatsPartitions       int64 `json:"last_dropped_stats_partitions"`           // 最近成功轮 usage_stats DROP 分区数（失败轮保留上轮值）
 	LastDroppedEntityStatsPartitions int64 `json:"last_dropped_entity_stats_partitions"`    // 最近成功轮 usage_entity_stats DROP 分区数（与 stats 同 StatsRetentionDays，失败轮保留上轮值）
+	LastDroppedOrgGroupPartitions    int64 `json:"last_dropped_org_group_partitions"`       // 最近成功轮 usage_org_group_hourly DROP 分区数（P5 F1 起按天分区；与 stats 同 StatsRetentionDays，失败轮保留上轮值）
 	LastDroppedRoutingQualityParts   int64 `json:"last_dropped_routing_quality_partitions"` // 最近成功轮 routing_quality_fact DROP 分区数（失败轮保留上轮值；0 也可能=无过期分区，是否失败看 Warn 日志）
 	LastDroppedRoutingFlowParts      int64 `json:"last_dropped_routing_flow_partitions"`    // 最近成功轮 routing_flow_fact DROP 分区数（失败轮保留上轮值；口径同上）
 	OldestPartitionUnixMs            int64 `json:"oldest_partition_unix_ms"`                // 路由两张事实表最老分区下界（UnixMilli；0 = 无分区）。早于观测保留 cutoff ⇒ Warn：保留 worker 停摆的兜底观测
@@ -96,6 +97,7 @@ func (w *RetentionWorker) Stats() any {
 		LastDroppedAttemptLogPartitions:  w.lastDropAttemptLogs.Load(),
 		LastDroppedStatsPartitions:       w.lastDropStats.Load(),
 		LastDroppedEntityStatsPartitions: w.lastDropEntityStats.Load(),
+		LastDroppedOrgGroupPartitions:    w.lastDropOrgGroupStats.Load(),
 		LastDroppedRoutingQualityParts:   w.lastDropRoutingQuality.Load(),
 		LastDroppedRoutingFlowParts:      w.lastDropRoutingFlow.Load(),
 		OldestPartitionUnixMs:            w.oldestPartition.Load(),
