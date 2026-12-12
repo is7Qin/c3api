@@ -72,7 +72,8 @@
   CallerCategory）冻结表钉住零漂移。日志字段值域汇总：`gemini_action ∈
   {generate, stream, countTokens}`（第三值只由 `handleGeminiCountTokens` 写，常量
   `geminiActionCountTokens`；`geminiAction(stream bool)` 仍只映射前两值）+ `gemini_alt_sse`
-  + `gemini_lane`。**禁止**新增 `geminiCaller`/`geminiSink`/第二份
+  + `gemini_lane` + `gemini_drop`（值域单值 `count_tokens_unsupported`，只在 countTokens
+  fail-closed 时写；常量 `geminiCountTokensUnsupportedKey`）。**禁止**新增 `geminiCaller`/`geminiSink`/第二份
   字段映射或用例计算（历史禁令保留：唯一实现只在上面这几处；`geminiNativeCaller`
   是**传输车道**，不是第二份映射层）。
 - **Gemini `:countTokens`**（spec `gemini-native-passthrough` §5.3 S2，
@@ -86,13 +87,38 @@
   （`application/json`）。**零 usage、零计费、零 `usage_logs`**（响应无 usageMetadata，任何
   一行都只能是造数）；准入拒绝仍按既有 `recordRejected` 落 `err_logs`（§5.5 的唯一例外，
   非本端点新行为）。上游非 200 ⇒ 状态与体**原样**透传（不重写信封，§5.3.4）。
-  **fail-closed**：组里配了 `gemini_to_*` 方向但完全选不出 gemini 模板
-  （`api.ErrFormatUnavailable`）⇒ 固定 404 gemini 信封
-  `countTokens is not supported for this protocol conversion` +
+  **fail-closed 有两条入口、一条出口**（固定 404 gemini 信封
+  `countTokens is not supported for this protocol conversion` + 计数键
   `geminiCountTokensUnsupported`（键名常量 `geminiCountTokensUnsupportedKey` =
-  `count_tokens_unsupported`，固定字面、客户端字节不入键、**恰计一次**）+ **零上游调用**；
-  转换车道无法忠实计数 ⇒ 禁止本地估算。方向存在但当下无可用账号/计划未就绪仍走
-  `handleSelectError`（429/503 是可重试事实，伪装成「协议不支持」会让客户端放弃正确请求）。
+  `count_tokens_unsupported`，固定字面、客户端字节不入键、**恰计一次**）+ **零上游调用**，
+  且**不落 err_logs**——没有上游参与，端点能力边界不是上游故障）：
+  ① 组里配了 `gemini_to_*` 方向但完全选不出 gemini 模板（`api.ErrFormatUnavailable`）；
+  ② **选中账号的 gemini 模板展开不出 `{action}`**（spec §14-E10）——custom 模板把动作
+  写死（`v1beta/models/{model}:generateContent`）或是静态值
+  （`models/fixed:generateContent`）时，第三个动作**无处可展开**，不拦就会把 countTokens
+  展开成写死的 `:generateContent` 打到上游（客户端以为在计数、上游在做生成）。
+  判据是 `domain.UpstreamPathExpandsAction`（模板决议与唯一展开器**同源**，写面只校验
+  字符集/长度、不校验占位符）；两条入口共用同一个键与同一条出口，因为客户端面是同一
+  个事实。转换车道无法忠实计数 ⇒ 禁止本地估算。方向存在但当下无可用账号/计划未就绪
+  仍走 `handleSelectError`（429/503 是可重试事实，伪装成「协议不支持」会让客户端放弃
+  正确请求）；`credentialFor` 失败也**不**复用 `handleSelectError`（那个分类器的
+  default 分支会给 429 + 「group not found」：状态与文案双错），保持专用 502 +
+  `upstream credential unavailable`。
+  **体原样出网（§14-E9）**：不注入 `model`（`CountTokensRequest` 无该字段），也**不剥离**
+  客户端多给的 `model`/`stream` 键——与 generateContent 出网前的 `stripGeminiEnvelope`
+  不同（那条车道把模型与动作都放进 URL）；剥离要靠解析+重写，与「字节直通」相悖，且没有
+  「google 会因此 400」的证据。`TestGeminiCountTokensKeepsClientModelAndStreamKeys` 钉住。
+  **传输层归一唯一表**：`geminiTransportStatus(timeout bool)`（`gemini.go`）= 超时 504 /
+  其余 502，与流内错误 `geminiErrorStatus` 共用（两个调用点一份表）。
+  **观测与读面（B-I4）**：计数键的导出读口 `GeminiCountTokensUnsupported()`（进程级、
+  无标签、不回零）；fail-closed 的 debug 日志用既有 gemini 字段 + 固定 drop 键
+  `gemini_drop=count_tokens_unsupported`（值域单值、机器可聚合）。**`/ops/workers` 接线
+  是待办**（照 `conv_local_rejects` 的同构路径要同时动 `internal/sdkbridge`、组合根、
+  `openapi.yaml`、web locales——跨包 + 生成物，独立切片）。
+  **准入/并发面（§14 复核）**：本端点**不新增**任何并发闸——`guardPipeline` 的既有两级
+  并发门（key 级 + 用户级）与 `internal/server` 把 `/v1beta/*` 挂进同一个
+  `inflightLimiter` 组就是全部；零 usage ⇒ **配额/余额不被消耗**（不扣费、不写
+  `usage_logs`），但配额耗尽/余额不足的准入判定照旧先行（429）。
   **禁止**复制 `readGeminiFormatBody`/`geminiUpstreamPath`/`geminiUsage`/
   `geminiFrameWriter`；`count_tokens_unsupported` 也**不得**改写成 protoconv 的
   `<方向>|<面>|<字段>` 丢弃键（本切片禁止动 `internal/protoconv/**`）。
@@ -352,6 +378,7 @@ go test ./internal/proxy/ -run 'TestGemini|TestEnvelope|TestSelectErrorGemini|Te
 go test ./internal/proxy/ -run 'TestGeminiNative|TestGeminiLane|TestGeminiRoutableWithCallerPassesThrough' -count=1
 # gemini S2 新端点（A6–A10）：`:countTokens` 直通/准入/零计费/fail-closed + models 列表/单查
 go test ./internal/proxy/ -run 'TestGeminiCountTokens|TestGeminiModels|TestGeminiModel' -count=1
+go test ./internal/domain/ -run 'TestUpstreamPathExpandsAction|TestExpandUpstreamPathAction' -count=1   # §14-E10 判据面
 go test ./internal/proxy/ -run 'TestRespToGemini|TestMessToGemini|TestNeedsTerminalTable' -count=1   # gemini 作上游两方向 + 终止帧真值表
 go test ./internal/proxy/ -run '^$' -bench 'BenchmarkGeminiNativeStream' -benchmem -count=1    # 直通流式车道基准（B-M4）
 go test ./internal/server/ -run TestGeminiV1Beta -count=1

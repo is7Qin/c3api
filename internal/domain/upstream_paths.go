@@ -184,6 +184,36 @@ func ExpandUpstreamPath(ct credential.Type, up *TemplateUpstream, model string, 
 	return ExpandUpstreamPathAction(ct, up, model, UpstreamActionForStream(stream))
 }
 
+// geminiPathTemplate gemini 上游路径**模板决议的唯一实现**（custom 门 + 键名都在
+// 这里，`ExpandUpstreamPathAction` 与 `UpstreamPathExpandsAction` 共用）：覆盖值
+// 非空则用它，否则用默认模板。调用面不得自取 `up.Paths["gemini"]`——那会变成第二
+// 份模板决议，两份判据漂移时「展开到什么」与「能不能展开这个动作」会互相矛盾。
+func geminiPathTemplate(ct credential.Type, up *TemplateUpstream) string {
+	if ct == credential.TypeCustom && up != nil && up.Paths != nil {
+		if v := up.Paths[string(UpstreamPathGemini)]; v != "" {
+			return v
+		}
+	}
+	return UpstreamDefaultTplGemini
+}
+
+// UpstreamPathExpandsAction 报告 gemini 上游路径模板里**有没有** `{action}` 占位符
+// （spec gemini-native-passthrough §14-E10）。
+//
+// 用途是 `:countTokens` 的 fail-closed 判据：custom 模板可以把动作写死
+// （`v1beta/models/{model}:generateContent` 或静态的 `models/fixed:generateContent`），
+// 这时第三个动作**根本无处可展开**——展开器会返回写死动作的路径，请求被当成
+// generateContent 打到上游，而网关还在对外宣称支持 countTokens。模板形态在写面
+// （ValidateUpstreamPath）只校验字符集/长度，不校验占位符，所以在数据面必须由调用
+// 方按本谓词 fail-closed（404 + `count_tokens_unsupported`，与「组里没有 gemini
+// 模板」同一条路径），**不得**退化成"按写死的动作发出去"。
+//
+// 判据与 `ExpandUpstreamPathAction` **同源**（同一个 `geminiPathTemplate`）：模板
+// 决议只有一处，谓词不会与展开器读到不同的模板。
+func UpstreamPathExpandsAction(ct credential.Type, up *TemplateUpstream) bool {
+	return strings.Contains(geminiPathTemplate(ct, up), "{action}")
+}
+
 // ExpandUpstreamPathAction 取 gemini 上游最终拼进 URL 的路径（spec chat-to-gemini
 // §4.1/§4.3 + spec gemini-native-passthrough §5.3，**全仓唯一展开器**：proxy 热
 // 路径、探测执行共用本函数）。动作由调用方显式给出（三个 `UpstreamAction*` 值）。
@@ -209,12 +239,7 @@ func ExpandUpstreamPath(ct credential.Type, up *TemplateUpstream, model string, 
 // 校验，PathEscape 不会失败 ⇒ 数据面不新增错误分支，datapath 门禁的
 // Release 计数因此保持不变。
 func ExpandUpstreamPathAction(ct credential.Type, up *TemplateUpstream, model string, action UpstreamAction) string {
-	tpl := UpstreamDefaultTplGemini
-	if ct == credential.TypeCustom && up != nil && up.Paths != nil {
-		if v := up.Paths[string(UpstreamPathGemini)]; v != "" {
-			tpl = v
-		}
-	}
+	tpl := geminiPathTemplate(ct, up)
 	hasModel := strings.Contains(tpl, "{model}")
 	hasAction := strings.Contains(tpl, "{action}")
 	if !hasModel && !hasAction {

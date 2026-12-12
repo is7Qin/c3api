@@ -10,12 +10,14 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/usage"
 )
 
 // gemini 发现面（spec gemini-native-passthrough §5.4/§5.6 S2，验收 A8 / A9 / A10）：
@@ -51,6 +53,14 @@ func (m *modelsUpstream) callCount() int {
 // route 键带模型名，`GroupModels` 非空）。
 func geminiModelsProxy(t *testing.T, upstream string) *Proxy {
 	t.Helper()
+	return geminiModelsProxyLogs(t, upstream, noopLogStore{})
+}
+
+// geminiModelsProxyLogs 同 geminiModelsProxy，但注入 LogInserter（B-M3）：
+// 「发现面零 usage 行」要断言在**真实接上的落库面**上——配一个没接进 proxy 的
+// `captureLogStore` 再断言它为空，是同义反复（空的水桶当然是空的）。
+func geminiModelsProxyLogs(t *testing.T, upstream string, logs usage.LogInserter) *Proxy {
+	t.Helper()
 	tpl := &domain.Template{
 		ID: 1, Name: "t", BaseURL: upstream,
 		CredentialType:   credential.TypeAPIKey,
@@ -61,7 +71,7 @@ func geminiModelsProxy(t *testing.T, upstream string) *Proxy {
 		ID: 1, TemplateID: 1, Template: tpl, UpstreamKey: "sk-upstream",
 		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4,
 	}}}
-	return newConvertedTestProxyAccs(t, accs, nil)
+	return newConvertedTestProxyAccsLogs(t, accs, nil, logs, 30*time.Second)
 }
 
 // geminiModelsRequest GET 请求（auth: goog / query / bearer / none）。
@@ -88,7 +98,7 @@ func TestGeminiModelsList(t *testing.T) {
 	srv := up.srv(t)
 	defer srv.Close()
 	store := &captureLogStore{}
-	p := geminiModelsProxy(t, srv.URL)
+	p := geminiModelsProxyLogs(t, srv.URL, store)
 
 	// 基线：既有 OpenAI 面的**字节**不变（抽出共享内核 `lookupGroupModels` 后必须
 	// 逐字节相同——`owned_by` 仍是组 ID、字段序不变）。
@@ -113,7 +123,6 @@ func TestGeminiModelsList(t *testing.T) {
 		rec.Body.String(), "google wire：models[] + name 带 models/ 前缀 + 三条方法（含 S2 的 countTokens）")
 	require.Zero(t, up.callCount(), "发现面零上游调用")
 	require.Zero(t, p.rec.Pending(), "发现面零 usage 行")
-	require.Empty(t, store.logs)
 
 	// A8 的集合断言（不依赖上面的字面量）：两端的模型 id 集合逐项相同。
 	got := map[string]bool{}
@@ -127,6 +136,14 @@ func TestGeminiModelsList(t *testing.T) {
 		want[id.String()] = true
 	}
 	require.Equal(t, want, got, "/v1beta/models 与 /v1/models 必须是同一集合")
+
+	// 落库面真的是空的（B-M3）：`store` 是**真实注入**的 LogInserter，flush 之后
+	// 仍为空才叫"零 usage 行"；上面的 `Pending()` 只证明队列里没有待落行
+	// （队列与 store 是两个面）。
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Empty(t, store.logs, "两个发现端点都不写 usage_logs")
 }
 
 // TestGeminiModelsListEmptyGroup 空组（模板未声明 Models）⇒ 200 + **空数组**

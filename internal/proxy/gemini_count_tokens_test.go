@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/usage"
 )
@@ -177,11 +178,17 @@ func TestGeminiCountTokensFailClosedOnConvertedGroup(t *testing.T) {
 	up := &capturedUpstream{}
 	srv := up.srv(t)
 	defer srv.Close()
+	// err_logs 面也接上（B-M6）：fail-closed 是**端点能力边界**，不是"上游拒绝了
+	// 一个请求"——它既不该记 usage、也不该记错误明细（没有上游参与，记一行
+	// err_logs 只会让错误面统计把"客户端用错端点"算成上游故障）。
+	store := &captureLogStore{}
 	// 模板只支持 chat（gemini 无直连模板），组配了 gemini→chat 方向：这正是
 	// generateContent 会走转换、countTokens 必须 fail-closed 的组合。
 	p := newConvertedTestProxy(t, srv.URL,
 		[]domain.RequestFormat{domain.FormatOpenAIChat},
 		[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToChat})
+	errlog := usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, BatchSize: 64, FlushInterval: time.Hour}, store, nil)
+	p.errlog = errlog
 	before := geminiCountTokensUnsupported.Load()
 
 	rec := httptest.NewRecorder()
@@ -195,6 +202,10 @@ func TestGeminiCountTokensFailClosedOnConvertedGroup(t *testing.T) {
 		"drop 键 count_tokens_unsupported 恰计一次（键名固定字面，客户端字节不入键）")
 	require.False(t, up.called(), "fail-closed 必须零上游调用")
 	require.Zero(t, p.rec.Pending(), "fail-closed 不计费")
+	require.NoError(t, errlog.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Empty(t, store.logs, "fail-closed 也**不落 err_logs**：没有上游参与，端点能力边界不是上游故障")
 }
 
 // TestGeminiCountTokensFailClosedOnlyWhenDirectionConfigured A7 的反面：无 gemini
@@ -301,4 +312,108 @@ func TestGeminiCountTokensAuthSurfaces(t *testing.T) {
 	require.Equal(t, 1, up.callCount(), "401 不得触达上游（只有上一条成功请求打过上游）")
 
 	// `X-Goog-Api-Key` 形态已有 TestGeminiCountTokensPassthrough 覆盖。
+}
+
+// TestGeminiCountTokensFailClosedOnStaticActionTemplate A7/S2 第三半（spec §14-E10）：
+// custom 模板把动作**写死**（只有 `{model}` 或干脆是静态值）⇒ `{action}` 无处展开，
+// 第三个动作必须 fail-closed——固定 404 gemini 信封 + 同一个计数键（恰计一次）+
+// **零上游调用**，不得把 countTokens 展开成写死的 `:generateContent` 打出去。
+//
+// 两行覆盖两种"写死"形态：模板里带 `{model}`（展开器会替换模型、动作原样）与纯静态
+// 值（展开器原样返回）。判据与展开器同源（`domain.UpstreamPathExpandsAction`）。
+func TestGeminiCountTokensFailClosedOnStaticActionTemplate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tpl  string
+	}{
+		{"写死动作（只有 {model}）", "v1beta/models/{model}:generateContent"},
+		{"静态值", "models/fixed:generateContent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &geminiNativeUpstream{reply: []byte(geminiCountTokensReply)}
+			srv := up.srv(t)
+			defer srv.Close()
+			tpl := &domain.Template{
+				ID: 1, Name: "t", BaseURL: srv.URL,
+				CredentialType:   credential.TypeCustom,
+				SupportedFormats: []domain.RequestFormat{domain.FormatGemini},
+				Models:           []string{"gemini-2.5-pro"},
+				Upstream:         domain.NewTemplateUpstream(map[string]string{"gemini": tc.tpl}, nil),
+			}
+			p := newTestProxyTplTimeoutLogs(t, tpl, 1, true, 30*time.Second, &captureLogStore{}, nil)
+			before := GeminiCountTokensUnsupported()
+
+			rec := httptest.NewRecorder()
+			AIRouter(p).ServeHTTP(rec, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
+
+			require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			body := rec.Body.String()
+			require.Equal(t, 404, int(gjson.Get(body, "error.code").Int()), "gemini 信封：%s", body)
+			require.Equal(t, "NOT_FOUND", gjson.Get(body, "error.status").String(), body)
+			require.Equal(t, geminiCountTokensUnsupportedMsg, gjson.Get(body, "error.message").String(),
+				"固定文案（§5.3.3 逐字）：%s", body)
+			require.Zero(t, up.callCount(), "模板无法承载动作 ⇒ 零上游调用（不许发成写死的动作）")
+			require.Zero(t, p.rec.Pending(), "fail-closed 不产生 usage 行")
+			require.Equal(t, before+1, GeminiCountTokensUnsupported(),
+				"`%s` 恰计一次（与「组里没有 gemini 模板」同一个键）", geminiCountTokensUnsupportedKey)
+		})
+	}
+}
+
+// TestGeminiCountTokensUnsupportedAccessorReadable B-I4：计数键有**导出读口**
+// （`GeminiCountTokensUnsupported`），不是只写不读的私有原子量。这条用例把读口本身
+// 钉成可观测事实：fail-closed 后读口递增，且键仍是固定字面（客户端输入不入键）。
+func TestGeminiCountTokensUnsupportedAccessorReadable(t *testing.T) {
+	up := &capturedUpstream{}
+	srv := up.srv(t)
+	defer srv.Close()
+	p := newConvertedTestProxy(t, srv.URL, []domain.RequestFormat{domain.FormatOpenAIChat},
+		[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToChat})
+
+	before := GeminiCountTokensUnsupported()
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Equal(t, before+1, GeminiCountTokensUnsupported())
+	require.Equal(t, "count_tokens_unsupported", geminiCountTokensUnsupportedKey,
+		"键是固定字面：客户端模型名/方向名/账号都不进键（无界键空间是攻击面）")
+}
+
+// TestGeminiCountTokensTransportStatusTable geminiTransportStatus 是传输层归一表的
+// **唯一实现**（B-M1）：`geminiErrorStatus`（流内错误）与 `:countTokens` 的非流出栈
+// 共用它。三条断言把表本身钉死（超时 504 / 其余 502 / 两个调用点同源）。
+func TestGeminiCountTokensTransportStatusTable(t *testing.T) {
+	require.Equal(t, http.StatusGatewayTimeout, geminiTransportStatus(true))
+	require.Equal(t, http.StatusBadGateway, geminiTransportStatus(false))
+	// 流内错误的 4xx/5xx 原样优先（上游给过状态码就不是"传输层中断"）。
+	require.Equal(t, 429, geminiErrorStatus(streamFailure{Status: 429, ET: domain.Err429}))
+	require.Equal(t, http.StatusGatewayTimeout, geminiErrorStatus(streamFailure{ET: domain.ErrTimeout}))
+	require.Equal(t, http.StatusBadGateway, geminiErrorStatus(streamFailure{ET: domain.ErrNetwork}))
+}
+
+// TestGeminiCountTokensKeepsClientModelAndStreamKeys E9（spec §14）：`:countTokens`
+// 的请求体**原样出网**——不注入 model（`CountTokensRequest` 无该字段），也**不
+// 剥离**客户端多给的 `model`/`stream` 键。
+//
+// 为什么与 generateContent 不同：那条车道出网前经 `stripGeminiEnvelope` 剥
+// `model`/`stream`（模型在 URL、动作在 URL），因为 gemini 上游不接受这两个键；
+// countTokens 走的是 `CountTokensRequest` 形态，本端点**不做任何体改写**（读后
+// 硬门只校验 JSON 合法性与重复顶层键）。剥离要靠解析+重写，与「字节直通」相悖；
+// 谁要剥谁就得证明 google 真会因此 400（目前没有证据），所以选**保留**并钉住。
+func TestGeminiCountTokensKeepsClientModelAndStreamKeys(t *testing.T) {
+	up := &geminiNativeUpstream{reply: []byte(geminiCountTokensReply)}
+	srv := up.srv(t)
+	defer srv.Close()
+	p := geminiNativeProxy(t, srv.URL, nil)
+
+	// 客户端多给两个键（SDK 不会发，但同一份 body 复用到两个端点时会带上）。
+	const body = `{"model":"gemini-2.5-pro","stream":true,"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiCountTokensRequest(t, "bearer", "", body))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, geminiCountTokensReply, rec.Body.String(), "响应字节原样")
+
+	_, _, _, got := up.captured(t)
+	require.Equal(t, body, string(got), "countTokens 的体**逐字节**原样出网（不注入、不剥离 model/stream）")
+	require.True(t, gjson.GetBytes(got, "stream").Bool(), "`stream` 键必须仍在（不得被当成流式开关处理）")
 }

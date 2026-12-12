@@ -335,7 +335,16 @@ func geminiErrorStatus(f streamFailure) int {
 	if f.Status >= http.StatusBadRequest {
 		return f.Status
 	}
-	if f.ET == domain.ErrTimeout {
+	return geminiTransportStatus(f.ET == domain.ErrTimeout)
+}
+
+// geminiTransportStatus 传输层中断的 google `code` **唯一**归一表（B-M1）：
+// 超时类 504、其余 502。两个调用点共用它——流内错误（`geminiErrorStatus`，事实
+// 由 `streamFailure.ET` 提供）与 `:countTokens` 的非流出栈（事实由
+// `errors.Is(err, errGatewayUpstreamTimeout)` 提供）。两处曾经各写一份三元分支，
+// 改一处漏一处会让同一个上游中断在两个端点上回不同的码。
+func geminiTransportStatus(timeout bool) int {
+	if timeout {
 		return http.StatusGatewayTimeout
 	}
 	return http.StatusBadGateway
