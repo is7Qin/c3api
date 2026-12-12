@@ -190,10 +190,10 @@ func newInfra(cfg *config.Config, log *logx.Logger) *infraFace {
 		)
 	} else {
 		for _, warning := range gate.decision.Warnings {
-			// 字段带上水位：运维在事故里要的是「能 grep 的那一行」（判据写在
-			// deploy/helm/README.md 的回滚禁令里）。warning 文本会区分「expand-only 保证」
-			// 与「停机型数据迁移 ⇒ 不是 expand-only」，别把这句日志降级成纯文案。
-			log.Warn("schema gate: serving ahead of this binary",
+			// 消息保持旧二进制就在打的这一行（事故判据写在 deploy/helm/README.md 的
+			// 「Rollback prohibition」：旧二进制只打这一行 + detail，grep 水位字段是
+			// **本分支起**才有）；水位字段是对事故排查的增补，别删。
+			log.Warn("schema gate: serving on the expand-only guarantee",
 				logx.String("detail", warning),
 				logx.Int64("db_head", verdict.DBHead),
 				logx.Int64("db_contract", verdict.DBContract),

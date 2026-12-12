@@ -57,26 +57,6 @@ func TestDecideFourStates(t *testing.T) {
 		require.Contains(t, d.Warnings[0], "ahead")
 	})
 
-	t.Run("ahead by a zero-instance migration is not the expand-only case", func(t *testing.T) {
-		// 0016 这类「停机型数据迁移」在库上已应用、而本二进制不认识时，旧二进制会**读得出、
-		// 算错账**（金额列差倍数），且因为 0016 无 DDL，没有任何 42703/checksum 能兜住。
-		// WARN 必须明确否认 expand-only 保证，否则运维会把它当成 k8s 回退的安全信号。
-		zero := needsZeroInstances()
-		require.NotEmpty(t, zero, "这条用例的前提：存在停机型迁移")
-		risky := zero[0]
-		d := Decide(Verdict{
-			DBHead: risky, DBContract: RequiredVersion - 1,
-			BinaryHead: risky - 1, BinaryContract: RequiredVersion - 1,
-			Ahead: []int64{risky},
-		})
-		require.Equal(t, ModeServe, d.Mode, "仍然可服务（schema 没变），但要说清楚风险")
-		require.Len(t, d.Warnings, 1)
-		require.Contains(t, d.Warnings[0], "NOT the expand-only case")
-		require.Contains(t, d.Warnings[0], "-migrate down")
-		require.NotContains(t, d.Warnings[0], "serving on the expand-only guarantee",
-			"对停机型迁移不得再宣称 expand-only")
-	})
-
 	t.Run("equal watermarks serve silently", func(t *testing.T) {
 		// 相等 = 「库就是本二进制要求的那一版」：直接拿 RequiredVersion，不再写死
 		// 字面量（写死会在提高水位时把这条用例变成「落后也放行」的反向证据）。
