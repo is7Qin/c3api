@@ -29,8 +29,10 @@ import (
 //     SetAccountGroups 可选——任一步失败整体回滚，无孤儿）；
 //   - 存在且类型匹配 → updated：**只更新凭据列**（oauth 三列 / pat 单列——
 //     identity/并发/权重/归属零触碰；全量 UpsertAccountExt 的 ClearX 清 NULL
-//     面禁用）；
-//   - 存在但类型不匹配 → 行级 failed（不跨类型混写）。
+//     面禁用）；命中**已软删**账号时先换凭据、再复活它（清 deleted_at，见
+//     undeleteCodexAccount）——重新导入就是重新接管的意图，不再是行级 failed；
+//   - 存在但类型不匹配 → 行级 failed（不跨类型混写；软删行同样不复活——凭据
+//     组都不同，复活一个装不上本次凭据的账号没有意义）。
 //
 // 不调 service.CreateAccount（带 invalidate/publish 副作用面——事务回滚时副作用
 // 已发）——直调 tx 版 repo 原始方法；invalidate/publish 事务提交后批末一次。
@@ -296,17 +298,18 @@ type codexImportOutcome struct {
 }
 
 // conflictErr 行级写入冲突：Error() 保持既有文案（批量 failed[] 契约不变），
-// Unwrap 到 ErrConflict —— 单行消费方（设备码登录）据此把「键冲突/已删除」与
-// 「存储故障」分开映射状态，而不是把所有行级失败折叠成 409。
+// Unwrap 到 ErrConflict —— 单行消费方（设备码登录）据此把「键冲突/跨类型冲突」
+// 与「存储故障」分开映射状态，而不是把所有行级失败折叠成 409。
 type conflictErr string
 
 func (e conflictErr) Error() string { return string(e) }
 func (e conflictErr) Unwrap() error { return ErrConflict }
 
 // importCodexAccounts 共享落库核心：逐行 查重 → imported（单行事务）/ updated
-// （仅凭据列）/ 跨类型行级 failed；返回**逐行结果**（成功行带账号定位）。批末
-// 一次 invalidate + publish；供应商面的财务视图换代（§4.6.3 发布屏障）同属写
-// 核心——放在这里，新增入口（设备码登录）不可能漏掉；放在某个入口之后则必然漏。
+// （仅凭据列，命中软删行时再复活）/ 跨类型行级 failed；返回**逐行结果**（成功行
+// 带账号定位）。批末一次 invalidate + publish；供应商面的财务视图换代（§4.6.3
+// 发布屏障）同属写核心——放在这里，新增入口（设备码登录）不可能漏掉；放在某个
+// 入口之后则必然漏。
 func (s *Service) importCodexAccounts(ctx context.Context, rows []codexImportRow, tplID int64, groupID *int64, credType credential.Type, cfg domain.CodexImportConfig) []codexImportOutcome {
 	outcomes := make([]codexImportOutcome, 0, len(rows))
 	var gids []int64
@@ -357,18 +360,21 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 		if cur.CredentialType != credType {
 			return codexImportOutcome{}, conflictErr(fmt.Sprintf("凭据类型不匹配：已存在 %s 账号（codex_email=%q codex_account_id=%q）", cur.CredentialType, row.email, row.accountID))
 		}
-		// 软删账号不自动复活（task review Minor 1——删除意图权威，凭据更新
-		// 无意义）：updated 只对存活账号；命中已软删 → 行级 failed（管理面
-		// 恢复后重新导入）。
 		acc, err := s.store.GetAccount(ctx, cur.AccountID)
 		if err != nil {
 			return codexImportOutcome{}, err
 		}
-		if acc.DeletedAt != nil {
-			return codexImportOutcome{}, conflictErr(fmt.Sprintf("账号已删除（codex_email=%q codex_account_id=%q）——管理面恢复后重新导入", row.email, row.accountID))
-		}
 		if err := s.updateCodexCredentials(ctx, cur.AccountID, row, credType); err != nil {
 			return codexImportOutcome{}, err
+		}
+		// 软删账号：重新导入 = 明确的「重新接管」意图（凭据刚刚换新），所以是
+		// 更新 + 复活，不是整行 failed。顺序**先凭据、后复活**不是风格问题：
+		// 复活让删除标记不再否决这个账号，而凭据写失败时账号必须仍处于软删
+		// ——先复活后写就是"把一个还带着旧凭据的账号放回候选"。
+		if acc.DeletedAt != nil {
+			if err := s.undeleteCodexAccount(ctx, cur.AccountID); err != nil {
+				return codexImportOutcome{}, err
+			}
 		}
 		return codexImportOutcome{AccountID: cur.AccountID, AccountName: acc.Name}, nil
 	}
@@ -453,6 +459,31 @@ func (s *Service) updateCodexCredentials(ctx context.Context, accountID int64, r
 		return mapRepoErr(s.store.AdminWriteOAuthRotationCAS(ctx, accountID, expected, row.oauthToken, row.oauthRT, row.oauthExpires))
 	}
 	return mapRepoErr(s.store.AdminWritePATKeyCAS(ctx, accountID, expected, row.patKey))
+}
+
+// undeleteCodexAccount updated 路径的复活步骤（命中**已软删**账号时）：清掉删除
+// 标记，让刚换完凭据的账号重新成为存活账号（enabled/失效等其余门禁照旧）。软删
+// 判据由调用方从行内 deleted_at 取（accountExtQuery 不额外过滤软删，正是为了让
+// 这里能看见它）。
+//
+// 为什么先重读账号再 CAS：updateCodexCredentials 的三个分支都**无条件推进 C**
+// （写面水位），拿进入本行时那次读到的旧 C 去 CAS 必然 stale。重读与 CAS 之间
+// 夹进并发写（管理员改配置/另一行同键导入）时 CAS 失败 → 本行 failed、账号保持
+// 软删：宁可让操作者重试，也不复活"自己没见过的那一版"。对方已经复活时
+// deleted_at 为 nil ⇒ 幂等成功（不重复推进 C）。
+//
+// 只清删除标记：failed_at/last_error/failure_source 一律不动——失效恢复的唯一
+// 入口仍是 /accounts/{id}/recover（复活与恢复是两条轴，见 repository.
+// UndeleteAccountCAS 的注释）。
+func (s *Service) undeleteCodexAccount(ctx context.Context, accountID int64) error {
+	acc, err := s.store.GetAccount(ctx, accountID)
+	if err != nil {
+		return mapRepoErr(err)
+	}
+	if acc.DeletedAt == nil {
+		return nil
+	}
+	return mapRepoErr(s.store.UndeleteAccountCAS(ctx, accountID, acc.LifecycleRevision))
 }
 
 // importKeyConflictErr 唯一索引冲突 → 行级 failed 文案（并发同键兜底面；

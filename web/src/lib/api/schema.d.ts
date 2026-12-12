@@ -4227,7 +4227,7 @@ export interface components {
             /** @description 可选；缺省 25（导入面裁决）；<1 → 归 25 */
             max_concurrency?: number;
         };
-        /** @description 批量导入 codex-oauth 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-oauth——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed） */
+        /** @description 批量导入 codex-oauth 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-oauth——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建）） */
         CodexOAuthImportBody: {
             items: components["schemas"]["CodexOAuthImportItem"][];
             /**
@@ -4260,7 +4260,7 @@ export interface components {
              */
             supplier_user_id?: number | null;
         };
-        /** @description 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed） */
+        /** @description 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建）） */
         CodexPATImportBody: {
             items: components["schemas"]["CodexPATImportItem"][];
             /**
@@ -4368,7 +4368,7 @@ export interface components {
         ImportResult: {
             /** @description 新建账号数 */
             imported: number;
-            /** @description 键存在更新凭据数 */
+            /** @description 键存在更新凭据数（含命中已软删账号：换凭据 + 复活，同样计这里） */
             updated: number;
             failed: components["schemas"]["ImportFailedItem"][];
         };
@@ -8446,7 +8446,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 导入结果（imported 新建 / updated 键存在更新凭据 / failed 行级 index+error——有失败行也 200） */
+            /** @description 导入结果（imported 新建 / updated 键存在更新凭据——命中**已软删**账号时更新凭据并复活（清 deleted_at，失效字段不动）/ failed 行级 index+error——有失败行也 200） */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -8471,7 +8471,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 导入结果（imported 新建 / updated 键存在更新凭据 / failed 行级 index+error——有失败行也 200） */
+            /** @description 导入结果（imported 新建 / updated 键存在更新凭据——命中**已软删**账号时更新凭据并复活（清 deleted_at，失效字段不动）/ failed 行级 index+error——有失败行也 200） */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -13165,7 +13165,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 导入结果（imported 新建 / updated 键存在更新凭据 / failed 行级 index+error——有失败行也 200） */
+            /** @description 导入结果（imported 新建 / updated 键存在更新凭据——命中**已软删**账号时更新凭据并复活（清 deleted_at，失效字段不动）/ failed 行级 index+error——有失败行也 200） */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -13190,7 +13190,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 导入结果（imported 新建 / updated 键存在更新凭据 / failed 行级 index+error——有失败行也 200） */
+            /** @description 导入结果（imported 新建 / updated 键存在更新凭据——命中**已软删**账号时更新凭据并复活（清 deleted_at，失效字段不动）/ failed 行级 index+error——有失败行也 200） */
             200: {
                 headers: {
                     [name: string]: unknown;

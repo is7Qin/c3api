@@ -28,6 +28,8 @@ import (
 //     三个字段，不推进任何代际。
 //   - 软删除 DeleteAccount 与 DeleteAccountsBatch 只写删除标记，不推进代际，
 //     不是配置或身份写入。
+//   - 软删复活 UndeleteAccountCAS 是**删除标记的撤销**（不是失效恢复：不碰
+//     failed_at/E），它推进 C 但与 RecoverAccountCAS 分属两条轴，故单列。
 //   - 其余四项是读。
 var allowedAccountRepoMethods = []string{
 	"CreateAccount",
@@ -42,6 +44,7 @@ var allowedAccountRepoMethods = []string{
 	"RecoverAccountCAS",
 	"SetAccountFailed",
 	"SetAccountGroups",
+	"UndeleteAccountCAS",
 	"UpdateAccountsBatch",
 }
 
@@ -75,6 +78,7 @@ var repositoryAccountSurface = []string{
 	"SetAccountGroups",
 	"SoftDeletePaymentAccount",
 	"TryInsertAccountExt",
+	"UndeleteAccountCAS",
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",
@@ -87,7 +91,8 @@ var repositoryAccountSurface = []string{
 // AdminWritePATKeyCAS）、事务内导入动词（UpsertAccountExt、
 // TryInsertAccountExt）、分组归属（SetAccountGroups）、软删除（DeleteAccount、
 // DeleteAccountsBatch）。豁免：WriteOAuthRotation 是运行时凭据刷新，只写扩展
-// 表三列，不触账号行；FailAccountCAS 与 RecoverAccountCAS 是运行时失效动词。
+// 表三列，不触账号行；FailAccountCAS 与 RecoverAccountCAS 是运行时失效动词；
+// UndeleteAccountCAS 只清删除标记（导入面复活），不碰失效三列。
 var allowedRepositoryAccountWrites = []string{
 	"AdminUpsertAccountExtCAS",
 	"AdminWriteOAuthRotationCAS",
@@ -101,6 +106,7 @@ var allowedRepositoryAccountWrites = []string{
 	"SetAccountGroups",
 	"SoftDeletePaymentAccount",
 	"TryInsertAccountExt",
+	"UndeleteAccountCAS",
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",
@@ -157,6 +163,7 @@ var managementWriteVerbs = []string{
 	"SetAccountGroups",
 	"SoftDeletePaymentAccount",
 	"TryInsertAccountExt",
+	"UndeleteAccountCAS",
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",

@@ -438,6 +438,8 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 
 把 codex 凭据批量灌入账号表。**幂等组合键 = `codex_email` + `codex_account_id`**：键已存在 → 只更新凭据列（计入 `updated`），不存在 → 新建账号（计入 `imported`）。**行级失败不毁整批**——有失败行仍返回 `200`，明细在 `failed[]`（`index` = `items` 原始下标）。
 
+> **命中已软删账号 = 更新 + 复活**：同键账号被 `DELETE /accounts/{id}` 软删后再导入，本行按 `updated` 计——先换凭据列，再清 `deleted_at` 让账号重新成为存活账号（`enabled` / 失效等其余门禁照旧生效；顺序有契约意义：凭据写失败时账号**仍保持软删**，绝不带着旧凭据回到候选）。复活**不碰** `failed_at` / `last_error` / `failure_source`：失效恢复的唯一入口仍是 `POST /accounts/{id}/recover`（复活与恢复是两条轴）。跨类型同键（例如 oauth 导入撞上 pat 行）不复活，仍是行级 failed。
+
 请求体（两端点同构，只有 `items[]` 的元素类型不同）：
 
 | 字段 | 类型 | 必填 | 说明 |

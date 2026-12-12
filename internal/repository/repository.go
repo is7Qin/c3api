@@ -554,6 +554,14 @@ func (r *Repository) RecoverAccountCAS(ctx context.Context, id int64, expectedRe
 	return r.Accounts.RecoverAccountCAS(ctx, id, expectedRevision)
 }
 
+// UndeleteAccountCAS 软删账号复活（codex 凭据导入命中已软删账号的唯一入口）：
+// CAS expectedRevision 并推进 C，清 deleted_at。stale/越域 → ErrStaleRevision
+// （是 ErrConflict 的 %w 派生）。与 RecoverAccountCAS 是两条轴——它清删除标记，
+// 不碰 failed_at。
+func (r *Repository) UndeleteAccountCAS(ctx context.Context, id int64, expectedRevision int64) error {
+	return r.Accounts.UndeleteAccountCAS(ctx, id, expectedRevision)
+}
+
 func (r *Repository) DeleteAccount(ctx context.Context, id int64) error {
 	return r.Accounts.DeleteAccount(ctx, id)
 }

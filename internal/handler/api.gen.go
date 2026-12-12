@@ -1216,7 +1216,7 @@ type CodexIdentity struct {
 	InstallationId *string `json:"installation_id,omitempty"`
 }
 
-// CodexOAuthImportBody 批量导入 codex-oauth 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-oauth——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed）
+// CodexOAuthImportBody 批量导入 codex-oauth 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-oauth——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建））
 type CodexOAuthImportBody struct {
 	// CacheDomain 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）
 	CacheDomain *string `json:"cache_domain,omitempty"`
@@ -1262,7 +1262,7 @@ type CodexOAuthImportItem struct {
 	MaxConcurrency *int `json:"max_concurrency,omitempty"`
 }
 
-// CodexPATImportBody 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed）
+// CodexPATImportBody 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建））
 type CodexPATImportBody struct {
 	// CacheDomain 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）
 	CacheDomain *string `json:"cache_domain,omitempty"`
@@ -1587,7 +1587,7 @@ type ImportResult struct {
 	// Imported 新建账号数
 	Imported int `json:"imported"`
 
-	// Updated 键存在更新凭据数
+	// Updated 键存在更新凭据数（含命中已软删账号：换凭据 + 复活，同样计这里）
 	Updated int `json:"updated"`
 }
 

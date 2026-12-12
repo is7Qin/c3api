@@ -199,8 +199,9 @@ func TestImportCodexTemplateTypeMismatchPG(t *testing.T) {
 	require.ErrorIs(t, err, repository.ErrNotFound, "错配批零写入")
 }
 
-// TestImportCodexSoftDeletedPG 软删账号重导入（task review Minor 1）：命中已
-// 软删账号 → 行级 failed + 账号仍软删 + 凭据不更新（updated 只对存活账号）。
+// TestImportCodexSoftDeletedPG 软删账号重导入（真实 PG）：命中已软删账号 → 更新
+// 凭据 + 复活（清 deleted_at，计入 updated），账号重新回到存活账号列表（选号面
+// 读面谓词）；失效三列不动（复活不是失效恢复）。
 func TestImportCodexSoftDeletedPG(t *testing.T) {
 	svc, repos := newCodexImportPG(t)
 	ctx := context.Background()
@@ -217,23 +218,35 @@ func TestImportCodexSoftDeletedPG(t *testing.T) {
 
 	// 真实软删（deleted_at 置值）
 	require.NoError(t, repos.Accounts.DeleteAccount(ctx, ext.AccountID))
+	gone, err := repos.Accounts.GetAccount(ctx, ext.AccountID)
+	require.NoError(t, err)
+	require.NotNil(t, gone.DeletedAt)
 
 	res, err = svc.ImportCodexOAuthAccounts(ctx, []domain.CodexOAuthImportItem{
 		{CodexEmail: "sd@example.com", CodexAccountID: "sd",
 			CodexOAuthToken: "at-2", CodexOAuthRefreshToken: "rt-2"},
 	}, &oauthTpl, nil, domain.CodexImportConfig{})
 	require.NoError(t, err)
-	require.Equal(t, 0, res.Imported)
-	require.Equal(t, 0, res.Updated)
-	require.Len(t, res.Failed, 1)
-	require.Contains(t, res.Failed[0].Error, "账号已删除")
+	require.Equal(t, 0, res.Imported, "软删命中不是新建")
+	require.Equal(t, 1, res.Updated, "软删命中计入 updated")
+	require.Empty(t, res.Failed)
 
 	acc, err := repos.Accounts.GetAccount(ctx, ext.AccountID)
 	require.NoError(t, err)
-	require.NotNil(t, acc.DeletedAt, "账号仍软删（不自动复活）")
+	require.Nil(t, acc.DeletedAt, "账号已复活（deleted_at 清空）")
+	require.Greater(t, acc.LifecycleRevision, gone.LifecycleRevision, "复活推进 C")
+	require.Nil(t, acc.FailedAt, "复活不写失效字段")
+
 	ext2, err := repos.AccountExts.FindAccountExtByCodexKey(ctx, "sd@example.com", "sd", credential.TypeCodexOAuth)
 	require.NoError(t, err)
-	require.Equal(t, "at-1", *ext2.CodexOAuthToken, "凭据未更新（updated 只对存活账号）")
+	require.Equal(t, "at-2", *ext2.CodexOAuthToken, "凭据已换新")
+	require.Equal(t, "rt-2", *ext2.CodexOAuthRefreshToken, "refresh 同步换新")
+
+	// 复活 = 回到存活账号列表（列表/选号面谓词 deleted_at IS NULL）。
+	accs, total, err := repos.Accounts.ListAccounts(ctx, repository.ListQuery{Name: "sd@example.com"})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total, "复活后重新出现在存活账号列表")
+	require.Len(t, accs, 1)
 }
 
 // TestImportCodexTxRollbackPG 单行事务回滚（真实 PG）：group_id 不存在 →

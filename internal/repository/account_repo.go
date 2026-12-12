@@ -533,3 +533,36 @@ func (r *AccountRepo) RecoverAccountCAS(ctx context.Context, id int64, expectedR
 	}
 	return nil
 }
+
+// UndeleteAccountCAS 软删账号复活（**唯一入口**：codex 凭据导入命中已软删账号）：
+// CAS expectedRevision 并置 C = expected+1，清 deleted_at。
+//
+// 与 RecoverAccountCAS 是**两条互不蕴含的轴**，不要混用：recover 清的是运行时失效
+// （failed_at/last_error/failure_source，判死之后的恢复）；本方法清的是**删除标记**
+// （deleted_at）。二者都不代表另一条：一个账号可以被软删而从未失效，也可以失效而
+// 未被删；复活后的账号若仍处于失效态，恢复失效仍只能走 /accounts/{id}/recover
+// （这里不碰 failed_at、不推 E——失效字段的唯一恢复入口不许有第二个）。
+//
+// 为什么本方法 CAS 而 DeleteAccount 不 CAS（非对称是有意的）：删除是「撤销意图」的
+// 标记位（一票否决，谁删都一样，不推进任何代际）；复活则让账号**重新成为存活账号**
+// （删除标记不再否决；enabled / failed_at 等其余门禁照旧生效），它必须与调用方读到
+// 的这一版对齐——否则「A 读到已删 → B 改了配置 → A 复活」会让 A 复活一个自己没见
+// 过的版本。导入面的凭据写入同为 CAS 围栏，两段共用同一条令牌。
+//
+// 0 行 → ErrStaleRevision（revision 陈旧或越域；与 RecoverAccountCAS 同款两义合一，
+// 不区分以免泄漏他人行存在性）。
+func (r *AccountRepo) UndeleteAccountCAS(ctx context.Context, id int64, expectedRevision int64) error {
+	n, err := r.client.Account.Update().
+		Where(account.IDEQ(id), account.LifecycleRevisionEQ(expectedRevision)).
+		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
+		SetLifecycleRevision(expectedRevision + 1).
+		ClearDeletedAt().
+		Save(ctx)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: id=%d expected revision %d stale", ErrStaleRevision, id, expectedRevision)
+	}
+	return nil
+}

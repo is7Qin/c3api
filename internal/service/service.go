@@ -231,6 +231,11 @@ type AccountStore interface {
 	ListAccounts(ctx context.Context, q inputmodel.ListQuery) ([]*domain.Account, int64, error)
 	FailAccountCAS(ctx context.Context, id int64, expectedRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error
 	RecoverAccountCAS(ctx context.Context, id int64, expectedRevision int64) error
+	// UndeleteAccountCAS 软删复活（CAS 当前 C，清 deleted_at）：codex 凭据导入
+	// 命中已软删账号时的唯一复活入口。与 RecoverAccountCAS 是两条轴——它不碰
+	// failed_at/E（失效恢复仍只有 /accounts/{id}/recover 一条）。陈旧/越域 →
+	// repository.ErrStaleRevision（ErrConflict 的派生）。
+	UndeleteAccountCAS(ctx context.Context, id int64, expectedRevision int64) error
 	DeleteAccount(ctx context.Context, id int64) error
 	DeleteAccountsBatch(ctx context.Context, ids []int64) error
 	UpdateAccountsBatch(ctx context.Context, ids []int64, p inputmodel.AccountPatch) ([]repository.AccountWriteResult, error)

@@ -531,7 +531,7 @@ func validateAccountExtTemplate(ctx context.Context, client *ent.Client, ext *do
 // 到他人 ext，违反 spec S:139/S:826）。
 //
 // **与账号单读同谓词**：不额外过滤软删——软删判据由调用方按行内 `deleted_at` 自行
-// 决定（导入路径据此给出「账号已删除」的明确行级文案，而不是把已删行伪装成键冲突）。
+// 决定（导入路径据 hit 行决定「换凭据 + 复活」，而不是把已删行伪装成键冲突）。
 func (r *AccountExtRepo) accountExtQuery(ctx context.Context) *ent.AccountExtQuery {
 	q := r.client.AccountExt.Query()
 	s := domain.AccountScopeFrom(ctx)

@@ -567,6 +567,23 @@ func (f *fakeStore) RecoverAccountCAS(ctx context.Context, id int64, expectedRev
 	return nil
 }
 
+// UndeleteAccountCAS 软删复活镜像（fenced）：CAS C 并置 expected+1，清 DeletedAt。
+// 只清删除标记——失效三列不动（与生产同语义：复活不是失效恢复）。
+func (f *fakeStore) UndeleteAccountCAS(ctx context.Context, id int64, expectedRevision int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.accs[id]
+	if !ok {
+		return missingErr(id)
+	}
+	if cur.LifecycleRevision != expectedRevision {
+		return fmt.Errorf("%w: id=%d expected revision %d stale", repository.ErrStaleRevision, id, expectedRevision)
+	}
+	cur.DeletedAt = nil
+	cur.LifecycleRevision = expectedRevision + 1
+	return nil
+}
+
 func (f *fakeStore) DeleteAccount(ctx context.Context, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -213,6 +213,12 @@ var ownerSites = []ownerSite{
 		kind: kindEntHelper, witness: "accountOwnerPred(", entry: "RecoverAccountCAS", want: wantUnchanged, singleRow: true,
 	},
 	{
+		// 软删复活：谓词与 DeleteAccount 同源、CAS 形态与 RecoverAccountCAS 同源。
+		// 越域 ⇒ 0 行 ⇒ ErrStaleRevision（与「不存在」单值合一，不泄漏他人行存在性）。
+		id: "account_repo.UndeleteAccountCAS/ent", file: "account_repo.go", method: "UndeleteAccountCAS",
+		kind: kindEntHelper, witness: "accountOwnerPred(", entry: "UndeleteAccountCAS", want: wantUnchanged, singleRow: true,
+	},
+	{
 		// 降级装配的唯一持久化出口：**无 K/E guard**（那是它的语义），但它仍是**写面**
 		// （写 failed_at / last_error / E）。作用域与围栏是两件事——越域 id 必须 0 行，
 		// 否则供应商面能改写不属于自己的账号（R2 补的正是这个缺口）。
@@ -1618,6 +1624,48 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				before := f.accountRow(t, fenceAbsentID)
 				err := f.repos.Accounts.RecoverAccountCAS(ctx, fenceAbsentID, 1)
+				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, fenceAbsentID))}
+			},
+		},
+
+		// ---------- UndeleteAccountCAS：清删除标记是写面（越域 ⇒ 0 行 ⇒ stale） ----------
+		{
+			label: "admin", site: "account_repo.UndeleteAccountCAS/ent", scope: asAdmin, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				acc := f.account(t, 0, nil, "undel-admin")
+				require.NoError(t, f.repos.Accounts.DeleteAccount(context.Background(), acc.ID))
+				st := f.accountState(t, acc.ID)
+				err := f.repos.Accounts.UndeleteAccountCAS(ctx, acc.ID, st.lifecycle)
+				return fenceOutcome{err: err, present: err == nil && !f.accountState(t, acc.ID).deleted}
+			},
+		},
+		{
+			label: "owner", site: "account_repo.UndeleteAccountCAS/ent", scope: asOwner, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				acc := f.account(t, f.owner.ID, nil, "undel-owner")
+				require.NoError(t, f.repos.Accounts.DeleteAccount(context.Background(), acc.ID))
+				st := f.accountState(t, acc.ID)
+				err := f.repos.Accounts.UndeleteAccountCAS(ctx, acc.ID, st.lifecycle)
+				return fenceOutcome{err: err, present: err == nil && !f.accountState(t, acc.ID).deleted}
+			},
+		},
+		{
+			label: "foreign", site: "account_repo.UndeleteAccountCAS/ent", scope: asForeign, want: wantUnchanged,
+			wantErr: repository.ErrStaleRevision,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				acc := f.account(t, f.other.ID, nil, "undel-foreign")
+				require.NoError(t, f.repos.Accounts.DeleteAccount(context.Background(), acc.ID))
+				before := f.accountRow(t, acc.ID)
+				err := f.repos.Accounts.UndeleteAccountCAS(ctx, acc.ID, before.LifecycleRevision)
+				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, acc.ID))}
+			},
+		},
+		{
+			label: "nonexistent", site: "account_repo.UndeleteAccountCAS/ent", scope: asForeign, want: wantUnchanged,
+			wantErr: repository.ErrStaleRevision, compare: "foreign",
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				before := f.accountRow(t, fenceAbsentID)
+				err := f.repos.Accounts.UndeleteAccountCAS(ctx, fenceAbsentID, 1)
 				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, fenceAbsentID))}
 			},
 		},

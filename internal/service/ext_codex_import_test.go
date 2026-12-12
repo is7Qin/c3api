@@ -337,8 +337,9 @@ func TestImportCodexTemplateTypeMismatch(t *testing.T) {
 	})
 }
 
-// TestImportCodexSoftDeletedAccount 软删账号重导入 → 行级 failed + 账号仍软删
-// （task review Minor 1——删除意图权威，不自动复活；updated 只对存活账号）。
+// TestImportCodexSoftDeletedAccount 软删账号重导入 → 更新凭据 + 复活（清
+// deleted_at，计入 updated）：重新导入 = 重新接管的明确意图，删除标记不再是否决
+// 凭据更新的权威。
 func TestImportCodexSoftDeletedAccount(t *testing.T) {
 	ctx := context.Background()
 	svc, store, _ := importFixture(t)
@@ -358,24 +359,73 @@ func TestImportCodexSoftDeletedAccount(t *testing.T) {
 	now := time.Now()
 	store.mu.Lock()
 	store.accs[ext.AccountID].DeletedAt = &now
+	revBefore := store.accs[ext.AccountID].LifecycleRevision
 	store.mu.Unlock()
 
-	// 重导 → 行级 failed + 账号仍软删（凭据不更新）
+	// 重导 → updated + 复活 + 凭据换新
 	res, err = svc.ImportCodexOAuthAccounts(ctx, []domain.CodexOAuthImportItem{
 		{CodexEmail: "del@example.com", CodexAccountID: "del",
 			CodexOAuthToken: "at-2", CodexOAuthRefreshToken: "rt-2"},
 	}, &tplID, nil, domain.CodexImportConfig{})
 	require.NoError(t, err)
-	require.Equal(t, 0, res.Imported)
-	require.Equal(t, 0, res.Updated)
-	require.Len(t, res.Failed, 1)
-	require.Contains(t, res.Failed[0].Error, "账号已删除")
+	require.Equal(t, 0, res.Imported, "软删命中不是新建")
+	require.Equal(t, 1, res.Updated, "软删命中计入 updated")
+	require.Empty(t, res.Failed)
+
 	acc, err := store.GetAccount(ctx, ext.AccountID)
 	require.NoError(t, err)
-	require.NotNil(t, acc.DeletedAt, "账号仍软删（不自动复活）")
+	require.Nil(t, acc.DeletedAt, "账号已复活（deleted_at 清空）")
+	require.Equal(t, revBefore+2, acc.LifecycleRevision, "凭据写与复活各自推进一次 C")
 	ext2, err := store.FindAccountExtByCodexKey(ctx, "del@example.com", "del", credential.TypeCodexOAuth)
 	require.NoError(t, err)
-	require.Equal(t, "at-1", *ext2.CodexOAuthToken, "凭据未更新（updated 只对存活账号）")
+	require.Equal(t, "at-2", *ext2.CodexOAuthToken, "凭据已换新")
+	require.Equal(t, "rt-2", *ext2.CodexOAuthRefreshToken, "refresh 同步换新")
+}
+
+// failCredentialWriteStore 凭据写入故障注入（其余方法沿用 fakeStore）。
+type failCredentialWriteStore struct{ *fakeStore }
+
+func (failCredentialWriteStore) AdminWriteOAuthRotationCAS(context.Context, int64, int64, string, string, *time.Time) error {
+	return errors.New("credentials write failed")
+}
+
+// TestImportCodexSoftDeletedAccountCredentialFailureKeepsDeleted 凭据写失败 ⇒
+// 账号**保持软删**：顺序契约（先凭据、后复活）要求账号绝不带着旧凭据回到选号面。
+// 行级 failed 可重试，重试收敛（下一次导入先写凭据、成功后才复活）。
+func TestImportCodexSoftDeletedAccountCredentialFailureKeepsDeleted(t *testing.T) {
+	ctx := context.Background()
+	store := newFakeStore()
+	store.tpls[1] = &domain.Template{ID: 1, Name: "t", CredentialType: credential.TypeCodexOAuth}
+	svc := New(Deps{Store: failCredentialWriteStore{store}, Invalidate: &invRecorder{}, EmailCodeStore: testEmailCodes})
+	tplID := int64(1)
+
+	res, err := svc.ImportCodexOAuthAccounts(ctx, []domain.CodexOAuthImportItem{
+		{CodexEmail: "keep@example.com", CodexAccountID: "keep",
+			CodexOAuthToken: "at-1", CodexOAuthRefreshToken: "rt-1"},
+	}, &tplID, nil, domain.CodexImportConfig{})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Imported)
+	ext, err := store.FindAccountExtByCodexKey(ctx, "keep@example.com", "keep", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+
+	now := time.Now()
+	store.mu.Lock()
+	store.accs[ext.AccountID].DeletedAt = &now
+	revBefore := store.accs[ext.AccountID].LifecycleRevision
+	store.mu.Unlock()
+
+	res, err = svc.ImportCodexOAuthAccounts(ctx, []domain.CodexOAuthImportItem{
+		{CodexEmail: "keep@example.com", CodexAccountID: "keep",
+			CodexOAuthToken: "at-2", CodexOAuthRefreshToken: "rt-2"},
+	}, &tplID, nil, domain.CodexImportConfig{})
+	require.NoError(t, err)
+	require.Equal(t, 0, res.Updated)
+	require.Len(t, res.Failed, 1)
+
+	acc, err := store.GetAccount(ctx, ext.AccountID)
+	require.NoError(t, err)
+	require.NotNil(t, acc.DeletedAt, "凭据写失败 ⇒ 不复活（不可路由，不回到选号面）")
+	require.Equal(t, revBefore, acc.LifecycleRevision, "失败行零推进")
 }
 
 // TestImportCodexTopLevelValidation template_id 缺/不存在 → 400/404；invalidate/

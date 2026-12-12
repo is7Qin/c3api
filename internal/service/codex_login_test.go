@@ -371,29 +371,26 @@ func (errTxStore) WithTx(ctx context.Context, _ func(repository.TxStore) error) 
 }
 
 // TestCompleteCodexOAuthDeviceLoginRowErrorClassification 行级落库失败要区分
-// **冲突**（键/软删——可操作，409）与**存储故障**（500，细节只进日志）：上游
+// **冲突**（跨类型同键——可操作，409）与**存储故障**（500，细节只进日志）：上游
 // 授权码已被消费，两者都要求重新登录，但状态码不能折叠成一个。
+// （软删同键不在此列：它是"重新接管"，落库成功并复活账号——见下一个用例。）
 func TestCompleteCodexOAuthDeviceLoginRowErrorClassification(t *testing.T) {
 	ctx := context.Background()
-	store := newFakeStore()
-	store.tpls[1] = &domain.Template{ID: 1, Name: "t", CredentialType: credential.TypeCodexOAuth}
 	provider := &fakeCodexLoginProvider{status: domain.CodexLoginAuthorized,
 		tokens: &domain.CodexLoginTokens{AccessToken: "at", RefreshToken: "rt", AccountID: "acc-c", Email: "c@example.com"}}
-	svc := New(Deps{Store: store, Invalidate: &invRecorder{}, EmailCodeStore: testEmailCodes, CodexLogin: provider})
 
-	// 首次成功（建立同键账号）
-	_, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, nil)
+	// 冲突面：同键已存在**不同类型**的账号（codex-pat）⇒ oauth 登录行级 failed。
+	conflictStore := newFakeStore()
+	conflictStore.tpls[1] = &domain.Template{ID: 1, Name: "t", CredentialType: credential.TypeCodexOAuth}
+	conflictStore.tpls[2] = &domain.Template{ID: 2, Name: "pat", CredentialType: credential.TypeCodexPAT}
+	conflictSvc := New(Deps{Store: conflictStore, Invalidate: &invRecorder{}, EmailCodeStore: testEmailCodes, CodexLogin: provider})
+	patTpl := int64(2)
+	_, err := conflictSvc.ImportCodexPATAccounts(ctx, []domain.CodexPATImportItem{
+		{CodexEmail: "c@example.com", CodexAccountID: "acc-c", CodexPATKey: "pat-1"},
+	}, &patTpl, nil, domain.CodexImportConfig{})
 	require.NoError(t, err)
-	ext, err := store.FindAccountExtByCodexKey(ctx, "c@example.com", "acc-c", credential.TypeCodexOAuth)
-	require.NoError(t, err)
-	now := time.Now()
-	store.mu.Lock()
-	store.accs[ext.AccountID].DeletedAt = &now
-	store.mu.Unlock()
-
-	// 软删同键 → 冲突（WriteServiceErr 映射 409），不是 500。
-	_, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, nil)
-	require.ErrorIs(t, err, ErrConflict, "软删同键是可操作冲突：%v", err)
+	_, err = conflictSvc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, nil)
+	require.ErrorIs(t, err, ErrConflict, "跨类型同键是可操作冲突：%v", err)
 	require.NotContains(t, err.Error(), "db down")
 
 	// 存储故障 → 非冲突（500 语义；文案只进日志，不回显给客户端）。
@@ -403,6 +400,40 @@ func TestCompleteCodexOAuthDeviceLoginRowErrorClassification(t *testing.T) {
 	_, err = brokenSvc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, nil)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrConflict)
+}
+
+// TestCompleteCodexOAuthDeviceLoginRestoresSoftDeletedAccount 软删同键再登录 =
+// 重新接管：落库成功（不是 409）并复活账号、换上新凭据。设备码登录与批量导入
+// 共用落库核心，故软删语义只有一份（两条入口分叉才是缺陷）。
+func TestCompleteCodexOAuthDeviceLoginRestoresSoftDeletedAccount(t *testing.T) {
+	ctx := context.Background()
+	store := newFakeStore()
+	store.tpls[1] = &domain.Template{ID: 1, Name: "t", CredentialType: credential.TypeCodexOAuth}
+	provider := &fakeCodexLoginProvider{status: domain.CodexLoginAuthorized,
+		tokens: &domain.CodexLoginTokens{AccessToken: "at-1", RefreshToken: "rt-1", AccountID: "acc-r", Email: "r@example.com"}}
+	svc := New(Deps{Store: store, Invalidate: &invRecorder{}, EmailCodeStore: testEmailCodes, CodexLogin: provider})
+
+	res, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, nil)
+	require.NoError(t, err)
+	require.True(t, res.Imported)
+	ext, err := store.FindAccountExtByCodexKey(ctx, "r@example.com", "acc-r", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+	now := time.Now()
+	store.mu.Lock()
+	store.accs[ext.AccountID].DeletedAt = &now
+	store.mu.Unlock()
+
+	provider.tokens = &domain.CodexLoginTokens{AccessToken: "at-2", RefreshToken: "rt-2", AccountID: "acc-r", Email: "r@example.com"}
+	res, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, nil)
+	require.NoError(t, err, "软删同键是重新接管，不是冲突")
+	require.False(t, res.Imported, "复活计入 updated 面（Imported=false）")
+
+	acc, err := store.GetAccount(ctx, ext.AccountID)
+	require.NoError(t, err)
+	require.Nil(t, acc.DeletedAt, "账号已复活")
+	ext2, err := store.FindAccountExtByCodexKey(ctx, "r@example.com", "acc-r", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+	require.Equal(t, "at-2", *ext2.CodexOAuthToken, "凭据已换新")
 }
 
 // TestBPSLoginCoexistsWithCodexAccountForSameUpstreamIdentity 同一个 ChatGPT

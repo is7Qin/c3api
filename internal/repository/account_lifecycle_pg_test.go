@@ -197,6 +197,48 @@ func TestPGAccountRevisionStaleReject(t *testing.T) {
 	require.Equal(t, gotK.IdentityRevision, got2.IdentityRevision, "恢复不改 K")
 }
 
+// TestPGUndeleteAccountCAS 软删复活（fenced）：清 deleted_at、推进 C、不改 K；
+// 陈旧 C 拒绝、越域 0 行 ⇒ ErrStaleRevision（不复活他人账号）。复活与失效恢复是
+// 两条轴——本方法**不碰** failed_at/E。
+func TestPGUndeleteAccountCAS(t *testing.T) {
+	repos := newPGRepos(t)
+	ctx := context.Background()
+	tpl := seedPGTemplate(t, repos)
+	a, err := repos.Accounts.CreateAccount(ctx, &domain.Account{Name: "undelete", TemplateID: tpl.ID, UpstreamKey: "sk-x", MaxConcurrency: 8, Enabled: true})
+	require.NoError(t, err)
+	// 先判死再软删：复活只清删除标记，失效字段必须原样保留（恢复失效的唯一入口
+	// 仍是 RecoverAccountCAS）。
+	failedAt := time.Date(2026, 8, 28, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision, a.FailureEpoch, "rule", failedAt, "boom"))
+	require.NoError(t, repos.Accounts.DeleteAccount(ctx, a.ID))
+	deleted, err := repos.Accounts.GetAccount(ctx, a.ID)
+	require.NoError(t, err)
+	require.NotNil(t, deleted.DeletedAt, "软删后 deleted_at 置值")
+
+	// 陈旧 C 拒绝（删除不推进 C，这里用比当前更旧的 C 必然 stale）。
+	err = repos.Accounts.UndeleteAccountCAS(ctx, a.ID, deleted.LifecycleRevision-1)
+	require.ErrorIs(t, err, repository.ErrStaleRevision, "陈旧 C 必须拒绝")
+	require.ErrorIs(t, err, repository.ErrConflict, "ErrStaleRevision 是 ErrConflict 的派生")
+
+	// 越域（供应商面）：owner 谓词 AND 进 UPDATE ⇒ 0 行 ⇒ 同一错误分支，不写他人行。
+	supplierCtx := domain.WithAccountScope(ctx, domain.SupplierAccountScope(42))
+	err = repos.Accounts.UndeleteAccountCAS(supplierCtx, a.ID, deleted.LifecycleRevision)
+	require.ErrorIs(t, err, repository.ErrStaleRevision, "越域 id 不复活他人账号")
+	stillGone, err := repos.Accounts.GetAccount(ctx, a.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stillGone.DeletedAt, "越域调用零写入")
+
+	// 当前 C 复活成功：清 deleted_at、推进 C、不改 K/失效字段。
+	require.NoError(t, repos.Accounts.UndeleteAccountCAS(ctx, a.ID, deleted.LifecycleRevision))
+	after, err := repos.Accounts.GetAccount(ctx, a.ID)
+	require.NoError(t, err)
+	require.Nil(t, after.DeletedAt, "复活：deleted_at 清空")
+	require.Equal(t, deleted.LifecycleRevision+1, after.LifecycleRevision, "复活推进 C")
+	require.Equal(t, a.IdentityRevision, after.IdentityRevision, "复活不是身份写入 ⇒ K 不变")
+	require.NotNil(t, after.FailedAt, "复活不清失效三列（那是 recover 的职责）")
+	require.Equal(t, "rule", *after.FailureSource)
+}
+
 // TestPGFailAccountCASIdempotent 幂等：已失效账号同 K 再次判死 → no-op（nil、
 // C 不再增长、失败字段保持首次）；K 陈旧仍拒绝（旧判决作废语义不变）。
 func TestPGFailAccountCASIdempotent(t *testing.T) {
