@@ -70,11 +70,23 @@ func chatOutcomeForAbort(base AttemptOutcome, sent bool, u usageTuple, ttft *int
 	return o
 }
 
-// reportChatOutcome chat 车道的唯一记录点。归因（error_type / status_code /
-// error_message / 健康事件）全部来自 f——出口不再自拼类别（旧实现把「上游流内
-// 声明失败」和「客户端断开」都写成 abort）；commit 是交付事实（计费资格），由
-// 调用方按 Output 的写出事实给出。
+// reportChatOutcome chat 车道的唯一记录点（薄包装：共用体在 reportFormatOutcome，
+// 与 gemini 原生直通车道同源）。
 func (p *Proxy) reportChatOutcome(ctx context.Context, outcome AttemptOutcome, sel *api.Selection, reqID string, groupID int64, reqModel string, start time.Time, f streamFailure, commit CommitState) error {
+	return p.reportFormatOutcome(ctx, domain.FormatOpenAIChat, outcome, sel, reqID, groupID, reqModel, start, f, commit)
+}
+
+// reportFormatOutcome 客户端协议面的**唯一**尝试记录体（chat 与 gemini 两条原生
+// 车道共用；它们曾经各有一份逐行同构的 36 行副本——计费/健康/commit 决策树改一处
+// 漏一处不会有编译错误，只会静默少收或多冷却一个账号）。
+//
+// format 是**客户端协议**（`usage_logs.format` 的取值），与上游协议无关；这也是
+// 两个调用点之间唯一的差异。
+//
+// 归因（error_type / status_code / error_message / 健康事件）全部来自 f——出口不再
+// 自拼类别（旧实现把「上游流内声明失败」和「客户端断开」都写成 abort）；commit 是
+// 交付事实（计费资格），由调用方按写出事实给出。
+func (p *Proxy) reportFormatOutcome(ctx context.Context, format domain.RequestFormat, outcome AttemptOutcome, sel *api.Selection, reqID string, groupID int64, reqModel string, start time.Time, f streamFailure, commit CommitState) error {
 	if err := outcome.Validate(); err != nil {
 		return err
 	}
@@ -92,11 +104,19 @@ func (p *Proxy) reportChatOutcome(ctx context.Context, outcome AttemptOutcome, s
 		// BusinessFrameSent（chatOutcomeForAbort 的 sent 形参），不另造计数器。
 		status, et, health = f.Status, f.ET, timeoutHealth(f, outcome.BusinessFrameSent)
 	}
-	u := usageTuple{it: outcome.Usage.InputTokens, ot: outcome.Usage.OutputTokens, cr: outcome.Usage.CacheReadTokens, cc: outcome.Usage.CacheCreationTokens}
+	// **显式零值**：chat 与 gemini 两条客户端协议车道的提取函数都不产图片张数
+	// （`calls`）与宿主工具拆分（`tools`），`outcome.Usage.CallCount` 在这两条车道
+	// 恒 0；四个 token 分量与 cc1h 之外的字段必须继续为 0（`usageTuple` 门禁要求
+	// 构造点同时给出 calls/tools，见 usage_tuple_gate_test.go）。
+	u := usageTuple{
+		it: outcome.Usage.InputTokens, ot: outcome.Usage.OutputTokens,
+		cr: outcome.Usage.CacheReadTokens, cc: outcome.Usage.CacheCreationTokens,
+		cc1h: 0, calls: 0, tools: domain.ToolCallCounts{},
+	}
 	if outcome.Timing.TTFTMS != nil {
 		ctx = context.WithValue(ctx, ctxKeyTTFT{}, outcome.Timing.TTFTMS)
 	}
-	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIChat, status, et, u, start)), commit)
+	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, status, et, u, start)), commit)
 	// 中止/失败行必须留因：取归因文本（上游信封原文优先）。成功行 f 为零值 ⇒ NULL。
 	l.ErrorMessage = f.message()
 	// Single owner observation (quality + bounded flow) + health marking; the
