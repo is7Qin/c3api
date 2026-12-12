@@ -834,6 +834,7 @@ func TestConvertRequestChatToRespArrayContent(t *testing.T) {
 		"messages": [
 			{"role": "system", "content": [{"type": "text", "text": "rule A"}, {"type": "text", "text": "rule \"B\""}]},
 			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": "x", "tool_calls": [{"id": "call_1", "function": {"name": "f", "arguments": "{}"}}]},
 			{"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "{\"temp\": 20}"}]}
 		]
 	}`)
@@ -841,12 +842,12 @@ func TestConvertRequestChatToRespArrayContent(t *testing.T) {
 	require.NoError(t, err)
 	m := obj(t, out)
 	input := arrOf(t, m, "input")
-	require.Len(t, input, 3)
+	require.Len(t, input, 5)
 	dev := input[0].(map[string]any)
 	require.Equal(t, "developer", dev["role"])
 	dc := arrOf(t, dev, "content")[0].(map[string]any)
 	require.Equal(t, "rule A\nrule \"B\"", dc["text"], "数组 content 文本以 \n 拼接")
-	fco := input[2].(map[string]any)
+	fco := input[4].(map[string]any)
 	require.Equal(t, "{\"temp\": 20}", fco["output"], "tool 数组 content 文本")
 }
 

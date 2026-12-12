@@ -82,6 +82,28 @@
   `internal/proxy/resp_source_terminal_parity_test.go` 的真值表钉住——
   注意**两条口径不同**：终态三值（含 `failed`）vs usage 两值（`completed|incomplete`，
   `failed` 的 `response.usage` 不计费），proxy 侧见其 `AGENTS.md`。
+- **工具结果配对只有一个裁决点**（spec `backlog-behavior-fixes` S4）：三条 chat→X 请求路径
+  （`chat_to_resp` / `chat_to_mess` / `chat_to_gemini`）共用 `toolpair.go` 的
+  `toolPairIndex` + `pairToolResult`。chat 的 tool 消息只有**引用**
+  （`tool_call_id`，或 legacy `role:"function"` 的 `name`＝**函数名**），函数名/id 在
+  **前面的** assistant `tool_calls[]` 里。
+  - **索引是请求级的**：**每请求至多一次**扫 `messages`（`walkToolDecls`，唯一抽取点），
+    与工具结果条数无关；**惰性**——没有工具结果的请求一次都不扫、也不额外分配
+    （索引是**值**，跟着遍历闭包的环境走）。三条路径**禁止**各写一份配对逻辑：
+    此前 chat→gemini 有 `callNames` map、chat→mess 每条结果重扫一遍
+    （`chatDeclaresToolCall`，O(n²)）、chat→resp 根本不查。
+  - **未声明的引用（孤儿）三面一致**：丢弃 + 计**请求面** `tool_result_orphan`
+    （`toolResultOrphanKey` = `geminiReqDropToolResultOrphan` 同一个字面）。此前 mess 静默丢、
+    resp 照发引用原文（legacy 时写的是函数名 ⇒ 上游 400）、gemini 自算一份。
+  - **legacy `role:"function"` 按名字回配**：`name` 是函数名（不是 call id）⇒ 命中后写
+    **声明里的** call id（mess `tool_use_id` / resp `call_id`）或**声明里的**函数名
+    （gemini `functionResponse.name`，gemini 没有 call id 载体）。
+  - **配对是整请求视图**：结果出现在声明**之前**也配上（不回退成"只看前面的消息"）。
+  - **声明没有 call id ⇒ 不进索引**（三个目标协议的引用位都是 id，无法被引用）；
+    **没有函数名的声明在 gemini 面同样无载体**（按 name 回配）⇒ 计同一个键，mess/resp 照常按 id 配对。
+  - **不做 assistant 侧 `function_call` 兼容（档 A，有意不做）**：只认 chat 规范的
+    `tool_calls[]`；chat 客户端若把调用写成 assistant 的 `function_call` 字段（既有协议残留），
+    其结果仍是孤儿——补兼容会引入第二套声明形状，与"配对单点"直接冲突。
 - **有状态字段判 `polReject` 整请求 400**（如 `previous_response_id`），不许静默丢。
 - **宿主工具 item 的丢弃单独归因**（spec `hosted-tool-call-billing` R4.8）：
   `web_search_call` / `file_search_call` / `image_generation_call` 三类 item 在目标协议
@@ -316,6 +338,7 @@
 | 文件 | 内容 |
 |---|---|
 | `req_fast.go` | 请求侧字节级：`chatToMessRequest` / `messToRespRequest` / `respToMessRequest` |
+| `toolpair.go` | 三个 chat→X 请求路径共用的**工具结果配对索引**（`toolPairIndex` + 唯一裁决点 `pairToolResult`；未声明的引用丢弃 + 计 `tool_result_orphan`） |
 | `chat_resp.go` | `chatToRespRequest`（请求侧字节级） |
 | `mess_chat_req.go` / `resp_chat_req.go` | chat 源两方向的请求侧 |
 | `chat_upstream_resp.go` | `respToChatResponse`（**唯一**字节级响应转换） |
@@ -343,6 +366,7 @@ go test ./internal/protoconv/ -run 'TestGeminiToMess|TestGeminiNewDropKeys' -cou
 go test ./internal/protoconv/ -run 'TestChatToGemini|TestGeminiToChatResponse' -count=1   # chat→gemini（三面 + 23 值停因表 + 丢弃归因）
 go test ./internal/protoconv/ -run 'TestRespToGemini' -count=1                          # resp→gemini（请求/非流式/流式 + 预算 fork + 23 值表）
 go test ./internal/protoconv/ -run 'TestMessToGemini' -count=1                          # mess→gemini（同上 + 块顺序 + thinking 不回放）
+go test ./internal/protoconv/ -run 'TestToolPair' -count=1                               # 工具结果配对：索引语义 / legacy 三面 / 孤儿丢弃计数 / 分配不高于 BASE
 go test ./internal/protoconv/ -run 'TestFinishOnce' -count=1                             # 终态幂等门 + 12 方向产/不产真值表
 go test ./internal/protoconv/ -run 'TestRespSource' -count=1                            # RESP 源终态判据表 + incomplete 收尾（chat/mess 两客户端，各恰好一次）
 go test ./internal/protoconv/ -run 'TestGemini(Finish|Stop)To|TestGeminiFinishTablesZeroAlloc|TestGeminiFinishFacesBaseParity' -count=1  # 唯一一张 23 值表 + 三投影（A5 BASE 对照）+ 0 alloc
