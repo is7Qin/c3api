@@ -137,16 +137,24 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 			meta.UserMaxConc = capLowBalanceUserConc(meta.UserMaxConc, capConc)
 		}
 		needMult := precheckNeedsMultiplier(payerID, payerOK, precheckBalance, haveBal, bal)
-		if precheckRejects(needMult, p.bill.Balances.EffectiveMultiplier(meta.UserID, groupID)) {
-			p.inflight.Add(-1)
-			if payerOK {
-				writeErr(w, errInsufficientBalance)
-				p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errInsufficientBalance.msg)
-			} else {
-				writeErr(w, errOrgPayerUnavailable)
-				p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errOrgPayerUnavailable.msg)
+		// 短路不可破（spec §5/K13）：**先判条件再求值**。把 EffectiveMultiplier 放进
+		// precheckRejects 的实参位会让它在实参求值阶段就被调用（内联不改变实参求值
+		// 时机），健康用户（无组织 / 余额充足 ⇒ needMult=false）每计费请求白算一次
+		// ~15ns 热调用。健康路径必须零额外调用：EffectiveMultiplier 只出现在
+		// `if needMult` 分支体内（源码形状门 TestEffectiveMultiplierOnlyWhenNeeded）。
+		if needMult {
+			// 分支内仍走统一判据 precheckRejects（拒绝判定的唯一实现）。
+			if precheckRejects(needMult, p.bill.Balances.EffectiveMultiplier(meta.UserID, groupID)) {
+				p.inflight.Add(-1)
+				if payerOK {
+					writeErr(w, errInsufficientBalance)
+					p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errInsufficientBalance.msg)
+				} else {
+					writeErr(w, errOrgPayerUnavailable)
+					p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errOrgPayerUnavailable.msg)
+				}
+				return nil, nil, 0, false
 			}
-			return nil, nil, 0, false
 		}
 	}
 	// 两级并发门禁（user → key；两步回滚由 gate 内部完成；level 仅含已
