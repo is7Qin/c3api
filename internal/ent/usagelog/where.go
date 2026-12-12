@@ -229,6 +229,16 @@ func SupplierCredited(v bool) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldSupplierCredited, v))
 }
 
+// PayerKind applies equality check predicate on the "payer_kind" field. It's identical to PayerKindEQ.
+func PayerKind(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldPayerKind, v))
+}
+
+// PayerID applies equality check predicate on the "payer_id" field. It's identical to PayerIDEQ.
+func PayerID(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldPayerID, v))
+}
+
 // CreatedAt applies equality check predicate on the "created_at" field. It's identical to CreatedAtEQ.
 func CreatedAt(v time.Time) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldCreatedAt, v))
@@ -1877,6 +1887,131 @@ func SupplierCreditedEQ(v bool) predicate.UsageLog {
 // SupplierCreditedNEQ applies the NEQ predicate on the "supplier_credited" field.
 func SupplierCreditedNEQ(v bool) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldNEQ(FieldSupplierCredited, v))
+}
+
+// PayerKindEQ applies the EQ predicate on the "payer_kind" field.
+func PayerKindEQ(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldPayerKind, v))
+}
+
+// PayerKindNEQ applies the NEQ predicate on the "payer_kind" field.
+func PayerKindNEQ(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldPayerKind, v))
+}
+
+// PayerKindIn applies the In predicate on the "payer_kind" field.
+func PayerKindIn(vs ...string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldPayerKind, vs...))
+}
+
+// PayerKindNotIn applies the NotIn predicate on the "payer_kind" field.
+func PayerKindNotIn(vs ...string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldPayerKind, vs...))
+}
+
+// PayerKindGT applies the GT predicate on the "payer_kind" field.
+func PayerKindGT(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldPayerKind, v))
+}
+
+// PayerKindGTE applies the GTE predicate on the "payer_kind" field.
+func PayerKindGTE(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldPayerKind, v))
+}
+
+// PayerKindLT applies the LT predicate on the "payer_kind" field.
+func PayerKindLT(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldPayerKind, v))
+}
+
+// PayerKindLTE applies the LTE predicate on the "payer_kind" field.
+func PayerKindLTE(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldPayerKind, v))
+}
+
+// PayerKindContains applies the Contains predicate on the "payer_kind" field.
+func PayerKindContains(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldContains(FieldPayerKind, v))
+}
+
+// PayerKindHasPrefix applies the HasPrefix predicate on the "payer_kind" field.
+func PayerKindHasPrefix(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldHasPrefix(FieldPayerKind, v))
+}
+
+// PayerKindHasSuffix applies the HasSuffix predicate on the "payer_kind" field.
+func PayerKindHasSuffix(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldHasSuffix(FieldPayerKind, v))
+}
+
+// PayerKindIsNil applies the IsNil predicate on the "payer_kind" field.
+func PayerKindIsNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIsNull(FieldPayerKind))
+}
+
+// PayerKindNotNil applies the NotNil predicate on the "payer_kind" field.
+func PayerKindNotNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotNull(FieldPayerKind))
+}
+
+// PayerKindEqualFold applies the EqualFold predicate on the "payer_kind" field.
+func PayerKindEqualFold(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEqualFold(FieldPayerKind, v))
+}
+
+// PayerKindContainsFold applies the ContainsFold predicate on the "payer_kind" field.
+func PayerKindContainsFold(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldContainsFold(FieldPayerKind, v))
+}
+
+// PayerIDEQ applies the EQ predicate on the "payer_id" field.
+func PayerIDEQ(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldPayerID, v))
+}
+
+// PayerIDNEQ applies the NEQ predicate on the "payer_id" field.
+func PayerIDNEQ(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldPayerID, v))
+}
+
+// PayerIDIn applies the In predicate on the "payer_id" field.
+func PayerIDIn(vs ...int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldPayerID, vs...))
+}
+
+// PayerIDNotIn applies the NotIn predicate on the "payer_id" field.
+func PayerIDNotIn(vs ...int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldPayerID, vs...))
+}
+
+// PayerIDGT applies the GT predicate on the "payer_id" field.
+func PayerIDGT(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldPayerID, v))
+}
+
+// PayerIDGTE applies the GTE predicate on the "payer_id" field.
+func PayerIDGTE(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldPayerID, v))
+}
+
+// PayerIDLT applies the LT predicate on the "payer_id" field.
+func PayerIDLT(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldPayerID, v))
+}
+
+// PayerIDLTE applies the LTE predicate on the "payer_id" field.
+func PayerIDLTE(v int64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldPayerID, v))
+}
+
+// PayerIDIsNil applies the IsNil predicate on the "payer_id" field.
+func PayerIDIsNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIsNull(FieldPayerID))
+}
+
+// PayerIDNotNil applies the NotNil predicate on the "payer_id" field.
+func PayerIDNotNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotNull(FieldPayerID))
 }
 
 // CreatedAtEQ applies the EQ predicate on the "created_at" field.

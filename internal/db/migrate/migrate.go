@@ -187,6 +187,18 @@ func Head() (version int64, phase string) {
 //     没有」）。因此必须启动门拦成 readonly，而不是运行期静默降级。
 //     0016 是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、`DBHead`
 //     前进到 16；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
+//   - 17 = `0017_usage_log_payer`（`usage_logs.payer_kind` / `payer_id` 两列 +
+//     一条合并的 NOT VALID CHECK；spec 2026-12-12-org-shared-balance §4.3，P2）。
+//     判据与 4/5/6/14 同型（ent client 恒带该列）：usage_logs 是 0001 的分区父表，
+//     列由 0017 + bootstrap-only 幂等 ALTER 提供；ent 生成的 UsageLog 实体的 SELECT
+//     展开**全部** schema 列 ⇒ head<17 的库上 QueryUsages / 任何 ent UsageLog 查询
+//     都是 42703（写面 buildUsageLogCreate 显式 SetNillable 两列，P2 值为 nil ⇒
+//     列不落库 = NULL）。这是请求路径真的依赖新列，必须在启动期拦成 readonly。
+//     0017 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
+//     `DBHead` 前进到 17；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
+//     两列在 P2 恒 NULL（组织付款决议 P3 才接线）；结算侧的用户两车道已按
+//     `payer_kind IS NULL` 正面白名单取批——滚动窗口内 P2 实例只会让 org 行滞留
+//     未结算（不会错扣到成员个人余额），见 spec §14 残余风险。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -195,7 +207,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 16
+const RequiredVersion int64 = 17
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -220,8 +232,10 @@ const LegacyFixture = "aba8042e.sql"
 //     价列 + 0015 的 usage_logs 两列 1h 缓存写事实）。0014 没有独立快照：纯 expand 的
 //     形状由 0015 的历史快照反向覆盖（0014 的 down 链回到 0013 时按 atHead13 运行期
 //     捕获比对，见 runner_pg_test.go）。
-//   - "0016" 是当前 head 的完整 shape（0001 … 0016：0016 的组织政策轴三表
+//   - "0016" 是 0016 跑完时的历史冻结 shape（0001 … 0016：0016 的组织政策轴三表
 //     organizations / org_members / org_group_assignments + 两个部分唯一索引）。
+//   - "0017" 是当前 head 的完整 shape（0001 … 0017：0017 的 usage_logs 付款主体两列
+//     payer_kind / payer_id + 一条合并的 NOT VALID CHECK usage_logs_payer_check）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -381,9 +395,10 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0013" 历史冻结、"0015" 0015 形状、"0016" 当前 head；"0012"/"0014"
-	// 不冻结快照文件，中间形状由 runner_pg_test 的 `Up(Target:12)` / `Up(Target:14)`
-	// 捕获）：账本空 + 有 schema 时，当前 catalog 必须与该快照逐对象相等。
+	// "0003" … "0013" 历史冻结、"0015"/"0016" 历史冻结、"0017" 当前 head；
+	// "0012"/"0014" 不冻结快照文件，中间形状由 runner_pg_test 的
+	// `Up(Target:12)` / `Up(Target:14)` 捕获）：账本空 + 有 schema 时，当前 catalog
+	// 必须与该快照逐对象相等。
 	Snapshot string
 	// SchemaVersion 是 settings.schema_version 的期望值。非空且库里存了别的值
 	// 即判定「账本丢失」并拒绝。

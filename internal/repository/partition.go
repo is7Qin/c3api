@@ -189,7 +189,7 @@ var usageLogCreateDDL = partitionedCreateDDL("usage_logs", "created_at", usageLo
 // usageLogColumnDefs 冻结在 0001，多出的两列由这两条语句补。文本与
 // 0015_usage_log_cache_ttl.up.sql 的同名语句逐字同源（唯一差异是这里的
 // IF NOT EXISTS 幂等修饰），锚在 internal/db/migrate 的
-// TestUsageLogCacheTTLAlterMatchesMigration。
+// TestUsageLogBootstrapAltersMatchMigrations。
 //
 // 为什么不让它们进 usageLogColumnDefs：那份清单是 0001 的**生成器输入**，加列就是
 // 重新生成已冻结的 0001（账本 checksum 漂移 ⇒ 所有已发布库启动门 NotReady）。
@@ -203,11 +203,47 @@ var usageLogCacheTTLDDLs = []string{
 	"ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS price_cache_creation_1h_millis bigint NULL",
 }
 
-// UsageLogCacheTTLAlters 导出上面两条自举 ALTER（按 0013 up 的列序），仅供
+// usageLogPayerDDLs usage_logs 的 0017 增量列（**test/bootstrap-only**）。
+//
+// 同 usageLogCacheTTLDDLs 判例（0015）：冻结的 usageLogColumnDefs 是 0001 的生成器
+// 输入，0017 的两列由这两条幂等 ALTER 在 bootstrap 建表后补——测试夹具会
+// `DROP SCHEMA` 重建（pg_image_logcols_test 等），缺这组就是写入面 42703
+// （buildUsageLogCreate 恒显式 SetNillable 两列）。文本与
+// 0017_usage_log_payer.up.sql 逐字同源（唯一差异是 IF NOT EXISTS），锚在
+// TestUsageLogBootstrapAltersMatchMigrations。
+//
+// 为什么**不带** 0017 的 CHECK 约束：约束是**迁移专属**的形状（NOT VALID 建、
+// VALIDATE 在 0018）；bootstrap 只负责「建表即可写入」的列形状，否则自举库与迁移
+// 库会在约束状态上分叉（convalidated 判据会被自举悄悄改变）。
+var usageLogPayerDDLs = []string{
+	"ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS payer_kind character varying(8) NULL",
+	"ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS payer_id bigint NULL",
+}
+
+// UsageLogExpandAlterGroup 一个「迁移版本 → 该版本给 usage_logs 加列的 bootstrap-only
+// 幂等 ALTER 组」。Version 让「迁移 ↔ 运行时」互锁能逐版本分组锚定（0015、0017
+// 各一组），从而 P3/P4 再加列时只追加一组、只改测试里的版本清单，不再改判据形状。
+type UsageLogExpandAlterGroup struct {
+	Version int64
+	DDLs    []string
+}
+
+// usageLogExpandAlterGroups 是 usage_logs 全部 bootstrap-only 加列组，按迁移版本序。
+// 新增一组 = 新迁移 + 这里追加一行（顺序即版本序，测试按版本号配对）。
+var usageLogExpandAlterGroups = []UsageLogExpandAlterGroup{
+	{Version: 15, DDLs: usageLogCacheTTLDDLs},
+	{Version: 17, DDLs: usageLogPayerDDLs},
+}
+
+// UsageLogExpandAlters 按版本序导出全部 bootstrap-only 加列组（深拷贝），仅供
 // 「迁移 ↔ 运行时」逐字锚（internal/db/migrate）读取。生产路径不得调用——列的存在性
-// 只由 0013 与 EnsureUsageLogPartitioned 决定。
-func UsageLogCacheTTLAlters() []string {
-	return append([]string(nil), usageLogCacheTTLDDLs...)
+// 只由版本化迁移与 EnsureUsageLogPartitioned 决定。
+func UsageLogExpandAlters() []UsageLogExpandAlterGroup {
+	out := make([]UsageLogExpandAlterGroup, len(usageLogExpandAlterGroups))
+	for i, g := range usageLogExpandAlterGroups {
+		out[i] = UsageLogExpandAlterGroup{Version: g.Version, DDLs: append([]string(nil), g.DDLs...)}
+	}
+	return out
 }
 
 // usageLogIndexDDLs 对齐 ent schema Indexes（同名同列；分区表父表索引为
@@ -688,19 +724,21 @@ func (r *PartitionRepo) EnsureAllTablePartitions(ctx context.Context, from, to t
 // 警告——`cmd/server` 里出现本函数名会被 TestCmdServerOwnsNoBootstrapSchema 判红。
 //
 // **bootstrap 必须产出当前形状，不是 0001 的形状**：usageLogColumnDefs 冻结成 0001
-// 的生成器输入，而 0013 之后 usage_logs 的当前形状 = 0001 + 两列 1h 缓存写事实。
-// 建表后逐条补幂等 ALTER（与 0013 逐字同源，见 usageLogCacheTTLDDLs），否则写入面
-// （buildUsageLogCreate 的两个 Set）在自举库上直接 42703——同
-// err_logs.attempt_ordinal 的既有判例。
+// 的生成器输入，而 0013 之后 usage_logs 的当前形状 = 0001 + 两列 1h 缓存写事实
+// （0015）+ 两列付款主体归属（0017）。建表后逐条补幂等 ALTER（与迁移文本逐字同源，
+// 见 usageLogCacheTTLDDLs / usageLogPayerDDLs），否则写入面（buildUsageLogCreate 的
+// Set/SetNillable）在自举库上直接 42703——同 err_logs.attempt_ordinal 的既有判例。
 func (r *PartitionRepo) EnsureUsageLogPartitioned(ctx context.Context, now time.Time) error {
 	if err := r.ensureTablePartitioned(ctx, "usage_logs", "created_at", usageLogColumnDefs, usageLogIndexDDLs, now); err != nil {
 		return err
 	}
 	// 已建表（含迁移建好的）走 IF NOT EXISTS 无副作用；并发自举由 tolerate-race
-	// 收敛（与其余 bootstrap 步骤同一语义）。
-	for _, ddl := range usageLogCacheTTLDDLs {
-		if err := r.execDDLTolerateRace(ctx, ddl); err != nil {
-			return fmt.Errorf("add usage_logs cache-ttl column: %w", err)
+	// 收敛（与其余 bootstrap 步骤同一语义）。按版本序执行各加列组。
+	for _, group := range usageLogExpandAlterGroups {
+		for _, ddl := range group.DDLs {
+			if err := r.execDDLTolerateRace(ctx, ddl); err != nil {
+				return fmt.Errorf("add usage_logs %04d column: %w", group.Version, err)
+			}
 		}
 	}
 	return nil

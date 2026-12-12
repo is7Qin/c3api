@@ -905,6 +905,8 @@ var (
 		{Name: "supplier_user_id", Type: field.TypeInt64, Nullable: true},
 		{Name: "supplier_earn_millis", Type: field.TypeInt64, Default: 0},
 		{Name: "supplier_credited", Type: field.TypeBool, Default: false},
+		{Name: "payer_kind", Type: field.TypeString, Nullable: true},
+		{Name: "payer_id", Type: field.TypeInt64, Nullable: true},
 		{Name: "created_at", Type: field.TypeTime},
 	}
 	// UsageLogsTable holds the schema information for the "usage_logs" table.
@@ -916,32 +918,32 @@ var (
 			{
 				Name:    "usagelog_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[37]},
+				Columns: []*schema.Column{UsageLogsColumns[39]},
 			},
 			{
 				Name:    "usagelog_group_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[3], UsageLogsColumns[37]},
+				Columns: []*schema.Column{UsageLogsColumns[3], UsageLogsColumns[39]},
 			},
 			{
 				Name:    "usagelog_account_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[4], UsageLogsColumns[37]},
+				Columns: []*schema.Column{UsageLogsColumns[4], UsageLogsColumns[39]},
 			},
 			{
 				Name:    "usagelog_user_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[6], UsageLogsColumns[37]},
+				Columns: []*schema.Column{UsageLogsColumns[6], UsageLogsColumns[39]},
 			},
 			{
 				Name:    "usagelog_key_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[7], UsageLogsColumns[37]},
+				Columns: []*schema.Column{UsageLogsColumns[7], UsageLogsColumns[39]},
 			},
 			{
 				Name:    "usagelog_request_id_created_at",
 				Unique:  true,
-				Columns: []*schema.Column{UsageLogsColumns[1], UsageLogsColumns[37]},
+				Columns: []*schema.Column{UsageLogsColumns[1], UsageLogsColumns[39]},
 			},
 		},
 	}

@@ -89,6 +89,10 @@ type UsageLog struct {
 	SupplierEarnMillis int64 `json:"supplier_earn_millis,omitempty"`
 	// SupplierCredited holds the value of the "supplier_credited" field.
 	SupplierCredited bool `json:"supplier_credited,omitempty"`
+	// PayerKind holds the value of the "payer_kind" field.
+	PayerKind *string `json:"payer_kind,omitempty"`
+	// PayerID holds the value of the "payer_id" field.
+	PayerID *int64 `json:"payer_id,omitempty"`
 	// CreatedAt holds the value of the "created_at" field.
 	CreatedAt    time.Time `json:"created_at,omitempty"`
 	selectValues sql.SelectValues
@@ -101,9 +105,9 @@ func (*UsageLog) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case usagelog.FieldAboveHit, usagelog.FieldOverdraft, usagelog.FieldBilled, usagelog.FieldSupplierCredited:
 			values[i] = new(sql.NullBool)
-		case usagelog.FieldID, usagelog.FieldGroupID, usagelog.FieldAccountID, usagelog.FieldTemplateID, usagelog.FieldUserID, usagelog.FieldKeyID, usagelog.FieldLatencyMs, usagelog.FieldTtftMs, usagelog.FieldInputTokens, usagelog.FieldPriceInputMillis, usagelog.FieldOutputTokens, usagelog.FieldPriceOutputMillis, usagelog.FieldTotalTokens, usagelog.FieldCacheReadTokens, usagelog.FieldPriceCacheReadMillis, usagelog.FieldCacheCreation1hTokens, usagelog.FieldCacheCreationTokens, usagelog.FieldPriceCacheCreationMillis, usagelog.FieldPriceCacheCreation1hMillis, usagelog.FieldCallCount, usagelog.FieldPricePerCallMillis, usagelog.FieldCost, usagelog.FieldRawCost, usagelog.FieldSupplierUserID, usagelog.FieldSupplierEarnMillis:
+		case usagelog.FieldID, usagelog.FieldGroupID, usagelog.FieldAccountID, usagelog.FieldTemplateID, usagelog.FieldUserID, usagelog.FieldKeyID, usagelog.FieldLatencyMs, usagelog.FieldTtftMs, usagelog.FieldInputTokens, usagelog.FieldPriceInputMillis, usagelog.FieldOutputTokens, usagelog.FieldPriceOutputMillis, usagelog.FieldTotalTokens, usagelog.FieldCacheReadTokens, usagelog.FieldPriceCacheReadMillis, usagelog.FieldCacheCreation1hTokens, usagelog.FieldCacheCreationTokens, usagelog.FieldPriceCacheCreationMillis, usagelog.FieldPriceCacheCreation1hMillis, usagelog.FieldCallCount, usagelog.FieldPricePerCallMillis, usagelog.FieldCost, usagelog.FieldRawCost, usagelog.FieldSupplierUserID, usagelog.FieldSupplierEarnMillis, usagelog.FieldPayerID:
 			values[i] = new(sql.NullInt64)
-		case usagelog.FieldRequestID, usagelog.FieldClientIP, usagelog.FieldModel, usagelog.FieldMappedModel, usagelog.FieldFormat, usagelog.FieldErrorType, usagelog.FieldCommitState, usagelog.FieldBillingTier:
+		case usagelog.FieldRequestID, usagelog.FieldClientIP, usagelog.FieldModel, usagelog.FieldMappedModel, usagelog.FieldFormat, usagelog.FieldErrorType, usagelog.FieldCommitState, usagelog.FieldBillingTier, usagelog.FieldPayerKind:
 			values[i] = new(sql.NullString)
 		case usagelog.FieldCreatedAt:
 			values[i] = new(sql.NullTime)
@@ -361,6 +365,20 @@ func (_m *UsageLog) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.SupplierCredited = value.Bool
 			}
+		case usagelog.FieldPayerKind:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field payer_kind", values[i])
+			} else if value.Valid {
+				_m.PayerKind = new(string)
+				*_m.PayerKind = value.String
+			}
+		case usagelog.FieldPayerID:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field payer_id", values[i])
+			} else if value.Valid {
+				_m.PayerID = new(int64)
+				*_m.PayerID = value.Int64
+			}
 		case usagelog.FieldCreatedAt:
 			if value, ok := values[i].(*sql.NullTime); !ok {
 				return fmt.Errorf("unexpected type %T for field created_at", values[i])
@@ -544,6 +562,16 @@ func (_m *UsageLog) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("supplier_credited=")
 	builder.WriteString(fmt.Sprintf("%v", _m.SupplierCredited))
+	builder.WriteString(", ")
+	if v := _m.PayerKind; v != nil {
+		builder.WriteString("payer_kind=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.PayerID; v != nil {
+		builder.WriteString("payer_id=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
 	builder.WriteString(", ")
 	builder.WriteString("created_at=")
 	builder.WriteString(_m.CreatedAt.Format(time.ANSIC))

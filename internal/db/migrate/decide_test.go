@@ -90,8 +90,8 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 16 的二进制同时需要 2..16。
-	require.Equal(t, int64(16), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 17 的二进制同时需要 2..17。
+	require.Equal(t, int64(17), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
@@ -117,7 +117,10 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"0015 = usage_logs.cache_creation_1h_tokens/price_cache_creation_1h_millis（写入面恒落两列、读面恒映射，"+
 			"head=14 的库插入即 42703；分区父表的列走迁移 + bootstrap-only 幂等 ALTER，0003 判例）；"+
 			"0016 = organizations/org_members/org_group_assignments（raw SQL 面、无 ent 实体 ⇒ 水位是唯一保证；"+
-			"倍率装载在启动装配期无条件读后两张表，head<16 的库 42P01 ⇒ 组织专属倍率静默失效，必须拦成 readonly）。"+
+			"倍率装载在启动装配期无条件读后两张表，head<16 的库 42P01 ⇒ 组织专属倍率静默失效，必须拦成 readonly）；"+
+			"0017 = usage_logs.payer_kind/payer_id（ent client 恒带两列——SELECT 展开全部 schema 列，"+
+			"head<17 的库 QueryUsages/任何 ent UsageLog 查询即 42703；写面 SetNillable 两列在 P2 值为 nil ⇒ 列不落库 = NULL；"+
+			"该两列是 P2 的付款主体契约，组织车道属 P3；分区父表的列走迁移 + bootstrap-only 幂等 ALTER，0003/0015 判例）。"+
 			"（迁移号全局串行：同一个 version 在 ledger 里只能对应一种 schema 变更，"+
 			"所以在多个分支并行加迁移时，后落地的一条必须让位到下一个号）")
 }

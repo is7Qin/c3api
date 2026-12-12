@@ -80,15 +80,16 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   （可空）。与 0014 拆成两条是因为两种互锁不同：前者走 baseline 裁列清单，后者走
   0003 判例（列**不进** `PostBaselineColumns`、迁移**不**登记 `postBaselineUpFiles`；
   当前形状由 `repository/partition.go` 的 bootstrap-only 幂等 ALTER 补齐，与迁移文本
-  逐字互锚在 `TestUsageLogCacheTTLAlterMatchesMigration`）。原编号 0013，同样因撞车
+  逐字互锚在 `TestUsageLogBootstrapAltersMatchMigrations`）。原编号 0013，同样因撞车
   重编号为 0015（内容不变）。
-- **`RequiredVersion` 已抬到 16**（0014 的 price_entries 列 + 0015 的 usage_logs 两列 +
-  0016 的组织政策轴三表都是请求路径/启动装配期真的读写）。`head<16` 的库一律启动门判
-  readonly（安全态，`-migrate up` 重跑补齐）。**`DBContract` 停在 13**：0014/0015/0016
-  都是 0013 contract 之后的连续 expand ⇒ `DBContract=13 ≠ DBHead=16`，兼容判定
-  `db_contract == binary_contract` 不变；head 快照是 `testdata/0016.catalog.txt`
-  （0014 的中间形状不冻结文件，由 `runner_pg_test.go` 的 `Up(Target:14)` 捕获；0015 的
-  形状自本版起成为**历史冻结**快照，down 链按它逐字节比对）。
+- **`RequiredVersion` 已抬到 17**（0014 的 price_entries 列 + 0015 的 usage_logs 两列 +
+  0016 的组织政策轴三表 + 0017 的 usage_logs 付款主体两列都是请求路径/启动装配期真的
+  读写）。`head<17` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
+  **`DBContract` 停在 13**：0014/0015/0016/0017 都是 0013 contract 之后的连续 expand ⇒
+  `DBContract=13 ≠ DBHead=17`，兼容判定 `db_contract == binary_contract` 不变；head
+  快照是 `testdata/0017.catalog.txt`（0014 的中间形状不冻结文件，由
+  `runner_pg_test.go` 的 `Up(Target:14)` 捕获；0015/0016 的形状自本版起成为**历史冻结**
+  快照，down 链按它们逐字节比对）。
 - 0016（`org_policy`，**expand**）建组织政策轴三表 `organizations` / `org_members` /
   `org_group_assignments`（spec 2026-12-12-org-shared-balance §4.2，P1）。与 0007/0009
   同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
@@ -104,4 +105,27 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   ⚠ `"status"` 列名**必须带双引号**：`internal/ent/schema/status_literal_gate_test.go`
   的 `gateStatusDefaultRe` 逐字要求引号形态，登记进 `gateStatusEntities`（新增
   `statusenum.OrgStatus{active,disabled}` / `OrgMembershipStatus{active,removed}`）之后
-  不带引号「登记即红」；`gateAlterStatusDefaultRe` 用的是可选引号形态，两者别混。
+  不带引号「登记即红」；`gateAlterStatusDefaultRe` 用的是可选形态，两者别混。
+- 0017（`usage_log_payer`，**expand**）给**分区父表** `usage_logs` 加付款主体两列
+  `payer_kind character varying(8) NULL` / `payer_id bigint NULL` + **一条合并的**
+  `NOT VALID` CHECK `usage_logs_payer_check`（成对 `(payer_kind IS NULL) =
+  (payer_id IS NULL)` + 值域 `payer_kind='org'` + `payer_id > 0`；spec
+  2026-12-12-org-shared-balance §4.3，K2 冻结形状）。
+  **为什么抬水位**：ent 生成的 `UsageLog` 实体恒带这两列——读面（QueryUsages/计数/
+  任何 ent 查询）的 SELECT 展开全部 schema 列，head<17 的库上触达即 42703；写面
+  `repository.buildUsageLogCreate` 也显式声明 SetNillable 两列（P2 值为 nil ⇒ 列不落库
+  = DB NULL，所以本阶段**写入**在 head<17 上不报错、但**读面**会）。两列在 P2 恒 NULL
+  （组织付款决议 P3 才接线），本阶段**零行为差异**。
+  **为什么只 `NOT VALID` 不 VALIDATE**：`ADD COLUMN` 已在分区父表持
+  AccessExclusive，同事务 `ADD CONSTRAINT`（不带 NOT VALID）会立即全表校验、把锁持到
+  commit（1.2 亿行 ≈28s，连 SELECT 都堵）；NOT VALID 只写目录。`VALIDATE CONSTRAINT`
+  在 **0018**（独立事务只持 ShareUpdateExclusive）。**当前阶段验收判据 =
+  `convalidated = false`**（`runner_pg_test` 的 `TestUpToHeadIsBaselineSupersetAndHeadRollsBack`
+  + `cache_ttl_pg_test` 同族的列/约束断言钉住），提前 VALIDATE 即红。
+  **不建索引**：P2 两列无消费者（用户两车道用 `payer_kind IS NULL` 正面白名单，谓词由
+  既有 `usagelog_unbilled_id` 承担）；org 车道的部分索引属 P3。
+  自举侧：`repository.usageLogPayerDDLs`（在 `usageLogCacheTTLDDLs` 之后执行）+ 迁移
+  **不**登记 `postBaselineUpFiles`（分区父表加列走 0003/0015 判例）。门禁泛化：
+  `usageLogAddColumnsMigrations = []int64{15, 17}` 驱动
+  `TestUsageLogEntColumnsCoveredByMigrations`（并集双向覆盖）与
+  `TestUsageLogBootstrapAltersMatchMigrations`（逐版本分组锚定）。

@@ -128,6 +128,14 @@ func buildUsageLogCreate(client *ent.Client, l *domain.UsageLog) *ent.UsageLogCr
 		// 先例 SetBilled）。
 		SetSupplierEarnMillis(l.SupplierEarnMillis).
 		SetSupplierCredited(l.SupplierCredited).
+		// 付款主体出生快照（spec 2026-12-12-org-shared-balance §4.3/§5，K2）：
+		// 可空成对列——nil,nil = 个人付款（P2 全部行恒如此：决议未接线），
+		// 非 nil = PayerKind 恒 "org" + PayerID > 0。显式 SetNillable 而不是
+		// 省略：省略依赖 ent 的「未 Set 不落列」隐式正确性，写出来才能让 0017
+		// 的 42703（迁移缺列）在写面就暴露；值来自出生定态盖章（proxy.routeLog
+		// 邻域），**结算侧永不重写**。
+		SetNillablePayerKind(l.PayerKind).
+		SetNillablePayerID(l.PayerID).
 		SetCreatedAt(l.CreatedAt)
 	// client_ip（S-E 2026-08-17）：非空才 Set（ent 只落被 Set 的列——空 = NULL
 	// 不写该列，与 usageLogCopyColumns 的列定义一致）。

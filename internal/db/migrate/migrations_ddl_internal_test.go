@@ -197,7 +197,19 @@ func TestAttemptLogDownSQLDropsWhatUpCreates(t *testing.T) {
 const (
 	priceCacheTTLMigrationVersion    int64 = 14
 	usageLogCacheTTLMigrationVersion int64 = 15
+	// usageLogPayerMigrationVersion 0017（usage_logs 付款主体两列，P2）。
+	usageLogPayerMigrationVersion int64 = 17
 )
+
+// usageLogAddColumnsMigrations 是「给分区父表 usage_logs ADD COLUMN」的全部迁移
+// （按版本序，**唯一清单**）：0015 的 1h 缓存写两列、0017 的付款主体两列。
+//
+// 它泛化掉原来只认 0015 的单点判据（spec 2026-12-12 §4.6-7）：usage_logs 的
+// 「当前形状 = 0001 + 这些迁移的 ADD COLUMN 并集」这条事实以后每阶段只改本清单，
+// 判据形状不再随每次加列重写（P3/P4 再加列时零改动）。注意它**不登记**
+// postBaselineUpFiles / PostBaselineColumns——那是 baseline 表加列的机制，而
+// usage_logs 是分区父表（0003/0015 判例）。
+var usageLogAddColumnsMigrations = []int64{usageLogCacheTTLMigrationVersion, usageLogPayerMigrationVersion}
 
 // migrationBody 取内嵌迁移的 up/down 正文（缺失即失败：文件被删/改名）。
 func migrationBody(t *testing.T, version int64, up bool) string {
@@ -298,32 +310,87 @@ func Test0015UpDownSQLPinned(t *testing.T) {
 	requireRollbackMarker(t, down, "usage_logs", "1h")
 }
 
-// TestUsageLogCacheTTLAlterMatchesMigration 自举路径（EnsureUsageLogPartitioned）补的
-// 两条 ALTER 必须与 0015 的迁移语句同源——否则「跑过迁移的库」与「从零自举的库」在
-// usage_logs 上会有两种形状，而写入面（buildUsageLogCreate）只认后者（同 0003/err_logs
-// 的既有判例）。
-//
-// 允许且仅允许两处约定差异：迁移侧全量限定 `public.`（防 search_path 被改）、自举侧
-// `IF NOT EXISTS` 幂等修饰（bootstrap 会被重复调用）。
-func TestUsageLogCacheTTLAlterMatchesMigration(t *testing.T) {
-	up := migrationBody(t, usageLogCacheTTLMigrationVersion, true)
-	var fromMigration []string
+// Test0017UpDownSQLPinned 钉住 0017（usage_logs 付款主体契约）的形状：
+// 两列可空（NULL 成对语义的一部分）、一条合并的 CHECK 且**必须 NOT VALID**
+// （VALIDATE 属 0018——同事务 VALIDATE 会把 ACCESS EXCLUSIVE 持到 commit），
+// down 只拆 up 建的两列。
+func Test0017UpDownSQLPinned(t *testing.T) {
+	up := migrationBody(t, usageLogPayerMigrationVersion, true)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"ALTER TABLE public.usage_logs ADD COLUMN payer_kind character varying(8) NULL;",
+		"ALTER TABLE public.usage_logs ADD COLUMN payer_id bigint NULL;",
+		"ALTER TABLE public.usage_logs ADD CONSTRAINT usage_logs_payer_check CHECK ( (payer_kind IS NULL) = (payer_id IS NULL) AND (payer_kind IS NULL OR payer_kind = 'org') AND (payer_id IS NULL OR payer_id > 0)) NOT VALID;",
+	}, sqlStatements(t, up),
+		"0017 = 两列可空 + 一条合并 CHECK（成对/值域/正 id 三者合一）+ NOT VALID")
+
+	// 值域收死：'org' 是唯一非 NULL kind（第三个值会让行在两条用户车道上永久滞留）。
+	require.Contains(t, up, "payer_kind = 'org'", "payer_kind 值域必须只有 'org'（K2 冻结）")
+	// 判据只看 SQL 本体（剥行注释）：文件头解释「为什么 NOT VALID」时天然会提到
+	// VALIDATE CONSTRAINT 这个词。
+	upSQL := commentLineRE.ReplaceAllString(up, "")
+	require.Contains(t, upSQL, "NOT VALID",
+		"CHECK 只允许 NOT VALID：VALIDATE 属 0018（独立事务、只持 ShareUpdateExclusive）")
+	require.NotContains(t, upSQL, "VALIDATE CONSTRAINT",
+		"0017 绝不 VALIDATE——ADD COLUMN 已持 ACCESS EXCLUSIVE，同事务校验让三次全表扫描全在锁内")
+
+	// 两列互不牵连：up 只允许动 usage_logs（分区父表），且只加列/加约束。
 	for _, stmt := range sqlStatements(t, up) {
-		if !strings.HasPrefix(stmt, "ALTER TABLE ") {
+		if strings.HasPrefix(stmt, "SET ") {
 			continue
 		}
-		require.True(t, strings.HasSuffix(stmt, ";"))
-		fromMigration = append(fromMigration, strings.TrimSuffix(strings.ReplaceAll(stmt, "public.", ""), ";"))
+		require.Contains(t, stmt, "ALTER TABLE public.usage_logs ",
+			"0017 只允许动 usage_logs（别的表属于别的迁移）")
+		require.NotContains(t, stmt, "CREATE INDEX",
+			"不建索引：P2 该两列无消费者，组织车道部分索引属 P3")
 	}
-	require.Len(t, fromMigration, 2, "0015 只有两条 ALTER（两列）")
 
-	bootstrap := repository.UsageLogCacheTTLAlters()
-	require.Len(t, bootstrap, len(fromMigration), "每列恰一条 bootstrap-only ALTER")
-	for i, ddl := range bootstrap {
-		require.Contains(t, ddl, "IF NOT EXISTS", "自举语句必须幂等（bootstrap 会被重复调用）")
-		require.NotContains(t, ddl, "public.", "自举语句与 errLogAttemptOrdinalDDL 同形：不带 schema 限定")
-		require.Equal(t, fromMigration[i], strings.Replace(ddl, " IF NOT EXISTS", "", 1),
-			"自举 ALTER 与 0015 的迁移语句必须同源（除 public. 限定与 IF NOT EXISTS 幂等修饰）")
+	down := migrationBody(t, usageLogPayerMigrationVersion, false)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"ALTER TABLE public.usage_logs DROP COLUMN IF EXISTS payer_id;",
+		"ALTER TABLE public.usage_logs DROP COLUMN IF EXISTS payer_kind;",
+	}, sqlStatements(t, down),
+		"down 按 up 的逆序拆两列（IF EXISTS 幂等）；约束随列自动消失")
+	requireRollbackMarker(t, down, "usage_logs", "payer")
+}
+
+// TestUsageLogBootstrapAltersMatchMigrations 自举路径（EnsureUsageLogPartitioned）
+// 按版本组的每条 ALTER 必须与同名迁移的 ADD COLUMN 语句同源——否则「跑过迁移的库」
+// 与「从零自举的库」在 usage_logs 上会有两种形状，而写入面（buildUsageLogCreate）
+// 只认后者（同 0003/err_logs 的既有判例）。
+//
+// 逐版本分组锚定（0015 / 0017 各一组）：新迁移只追加一组，本判据形状不变。
+// 允许且仅允许两处约定差异：迁移侧全量限定 `public.`（防 search_path 被改）、自举侧
+// `IF NOT EXISTS` 幂等修饰（bootstrap 会被重复调用）。
+func TestUsageLogBootstrapAltersMatchMigrations(t *testing.T) {
+	groups := repository.UsageLogExpandAlters()
+	require.Len(t, groups, len(usageLogAddColumnsMigrations),
+		"「给 usage_logs 加列」的每个迁移恰对应一组 bootstrap-only ALTER")
+
+	for i, version := range usageLogAddColumnsMigrations {
+		require.Equal(t, version, groups[i].Version,
+			"bootstrap 组必须按迁移版本序排列，并与 usageLogAddColumnsMigrations 逐一配对")
+
+		up := migrationBody(t, version, true)
+		var fromMigration []string
+		for _, stmt := range sqlStatements(t, up) {
+			if !strings.Contains(stmt, "ADD COLUMN") {
+				continue // 0017 的 ADD CONSTRAINT 不是加列组的一部分（约束是迁移专属形状）
+			}
+			require.True(t, strings.HasSuffix(stmt, ";"))
+			fromMigration = append(fromMigration, strings.TrimSuffix(strings.ReplaceAll(stmt, "public.", ""), ";"))
+		}
+		require.NotEmpty(t, fromMigration, "%04d 必须给 usage_logs 加列（否则 bootstrap 组是空话）", version)
+
+		ddls := groups[i].DDLs
+		require.Len(t, ddls, len(fromMigration), "%04d 每列恰一条 bootstrap-only ALTER", version)
+		for j, ddl := range ddls {
+			require.Contains(t, ddl, "IF NOT EXISTS", "自举语句必须幂等（bootstrap 会被重复调用）")
+			require.NotContains(t, ddl, "public.", "自举语句与 errLogAttemptOrdinalDDL 同形：不带 schema 限定")
+			require.Equal(t, fromMigration[j], strings.Replace(ddl, " IF NOT EXISTS", "", 1),
+				"%04d 第 %d 条自举 ALTER 与迁移语句必须同源（除 public. 限定与 IF NOT EXISTS 幂等修饰）", version, j+1)
+		}
 	}
 }
 
@@ -347,24 +414,30 @@ func createDDLColumnNames(t *testing.T, ddl string) []string {
 	return names
 }
 
-// TestUsageLogEntColumnsCoveredBy0015 是 ent↔0015 的**双向**覆盖门（spec R5.4）。
+// TestUsageLogEntColumnsCoveredByMigrations 是 ent ↔「迁增加列」的**双向**覆盖门
+// （spec R5.4 的泛化版）。
 //
-// 期望集**从 0015 UpSQL 解析**（迁移文本是物理列的唯一来源，不手写字面量）；baseline
-// 列集经已导出入口 repository.MigrationBaselineDDLs() 取 usage_logs 的 Create DDL
-// （不引用 repository 未导出的 usageLogColumnDefs）。断言：
+// 期望集**从 usageLogAddColumnsMigrations 的 UpSQL 解析**（迁移文本是物理列的唯一
+// 来源，不手写字面量）；baseline 列集经已导出入口 repository.MigrationBaselineDDLs()
+// 取 usage_logs 的 Create DDL（不引用 repository 未导出的 usageLogColumnDefs）。断言：
 //
-//	ent usagelog.Columns − 0001 baseline 列集 == 0015 的 ADD COLUMN 集 == 两列
+//	ent usagelog.Columns − 0001 baseline 列集 == ∪(migrations.ADD COLUMN) == 四列
 //
 // 漏一列 = 写入面 42703（迁移没加而 ent 想写）或列静默缺失；多一列 = ent 能写但没有任何
 // 迁移建它（自举库/迁移库都 42703）。两个方向都必须红，不能只断言「⊆」。
-func TestUsageLogEntColumnsCoveredBy0015(t *testing.T) {
-	up := migrationBody(t, usageLogCacheTTLMigrationVersion, true)
+// 加新列只改 usageLogAddColumnsMigrations（判据形状不变）。
+func TestUsageLogEntColumnsCoveredByMigrations(t *testing.T) {
 	var fromMigration []string
-	for _, match := range usageLogAddColumnRE.FindAllStringSubmatch(commentLineRE.ReplaceAllString(up, ""), -1) {
-		fromMigration = append(fromMigration, match[1])
+	for _, version := range usageLogAddColumnsMigrations {
+		up := migrationBody(t, version, true)
+		for _, match := range usageLogAddColumnRE.FindAllStringSubmatch(commentLineRE.ReplaceAllString(up, ""), -1) {
+			fromMigration = append(fromMigration, match[1])
+		}
 	}
-	require.Equal(t, []string{"cache_creation_1h_tokens", "price_cache_creation_1h_millis"}, fromMigration,
-		"0015 的 ADD COLUMN 集就是这两列（改迁移文本必须同步这条锚）")
+	require.Equal(t,
+		[]string{"cache_creation_1h_tokens", "price_cache_creation_1h_millis", "payer_kind", "payer_id"},
+		fromMigration,
+		"0001 之后给 usage_logs 加列的迁移并集就是这四列（改迁移文本必须同步这条锚）")
 
 	var create string
 	for _, table := range repository.MigrationBaselineDDLs() {
@@ -385,6 +458,7 @@ func TestUsageLogEntColumnsCoveredBy0015(t *testing.T) {
 			added = append(added, col)
 		}
 	}
-	require.Equal(t, fromMigration, added,
-		"ent 比 0001 baseline 多出的列必须恰为 0015 的 ADD COLUMN 集（双向覆盖：漏列 = 迁移缺列，多列 = 迁移没建却想写）")
+	// added 是 ent 字段名字母序，fromMigration 是迁移文本序——两份清单的**集合**必须相等。
+	require.ElementsMatch(t, fromMigration, added,
+		"ent 比 0001 baseline 多出的列必须恰为全部迁移的 ADD COLUMN 集（双向覆盖：漏列 = 迁移缺列，多列 = 迁移没建却想写）")
 }

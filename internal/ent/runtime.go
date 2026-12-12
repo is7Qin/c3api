@@ -553,7 +553,7 @@ func init() {
 	// usagelog.DefaultSupplierCredited holds the default value on creation for the supplier_credited field.
 	usagelog.DefaultSupplierCredited = usagelogDescSupplierCredited.Default.(bool)
 	// usagelogDescCreatedAt is the schema descriptor for created_at field.
-	usagelogDescCreatedAt := usagelogFields[37].Descriptor()
+	usagelogDescCreatedAt := usagelogFields[39].Descriptor()
 	// usagelog.DefaultCreatedAt holds the default value on creation for the created_at field.
 	usagelog.DefaultCreatedAt = usagelogDescCreatedAt.Default.(func() time.Time)
 	usagestatFields := schema.UsageStat{}.Fields()

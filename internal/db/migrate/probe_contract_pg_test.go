@@ -207,6 +207,20 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	require.NoError(t, err)
 	require.NotEmpty(t, catalog.Missing(atExpand12, atHead), "前提：0013 真的删了对象")
 
+	// —— down 段（负一）：回滚 head 上的最后一条纯 expand（0017，usage_logs 付款主体两列
+	// + NOT VALID CHECK）⇒ 逐字节回到 **0016 冻结快照**（down 只 DROP COLUMN，不重建列
+	// ⇒ 剩余 attnum 不漂移）——
+	rolled17, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled17.Rolled, 1)
+	require.Equal(t, int64(17), rolled17.Rolled[0].Version, "回滚的是 0017")
+	after0017, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	frozen0016, err := Snapshot("0016")
+	require.NoError(t, err)
+	require.Equal(t, frozen0016.Static, after0017.Static,
+		"0017 的 down 必须把 catalog 逐字节复原到 0016 冻结快照")
+
 	// —— down 段零：回滚 head 上的最后一条纯 expand（0016，组织政策轴三表）⇒
 	// 逐字节回到 **0015 冻结快照**（down 只 DROP 表，不重建列 ⇒ 剩余 attnum 不漂移）——
 	rolled16, err := Down(ctx, db, DownOptions{AllowDestructive: true})
@@ -274,7 +288,7 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM public.probe_rules`).Scan(&n))
 	require.Equal(t, 1, n)
 
-	// 回滚之后还能再升上去（contract 可重复执行，0012/0014/0015 的加列也随之重放）。
+	// 回滚之后还能再升上去（contract 可重复执行，0012/0014/0015/0016/0017 的加列也随之重放）。
 	_, err = Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	again, err := Inspect(ctx, db)

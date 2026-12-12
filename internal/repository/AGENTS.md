@@ -97,6 +97,18 @@
   **不**登记 usage_logs 两列。pgxmock 的 INSERT 位置参数按 ent 字母序
   （`price_cache_creation_1h_millis` 在 `price_cache_creation_millis` 之前），由
   `repository_test.go` fail-loud 正锚。
+- **`usage_logs` 付款主体两列（spec `2026-12-12-org-shared-balance` §4.3，K2）**：
+  `payer_kind varchar(8) NULL` / `payer_id bigint NULL`，可空**成对**（NULL=个人付款，
+  `'org'`+组织 id=组织付款），值域/成对性由 `0017_usage_log_payer` 的一条合并
+  **NOT VALID** CHECK 承载（VALIDATE 属 0018）。列由迁移 + `usageLogPayerDDLs`
+  （bootstrap-only 幂等 ALTER，紧跟 0015 组之后执行）提供；冻结的
+  `usageLogColumnDefs` / `usageLogCopyColumns` 一个字不动。写面
+  `buildUsageLogCreate` 用 `SetNillablePayerKind/PayerID` 显式声明这两列（nil ⇒ ent
+  不落该列 = DB NULL；值只来自出生定态盖章 `proxy.logWithCtx`，P2 恒 nil）；**结算侧
+  永不重写**（K2）。ent 实体的 SELECT 展开全部 schema 列 ⇒ 这两列也是抬 `RequiredVersion`
+  到 17 的原因。列集锚：`internal/db/migrate` 的
+  `TestUsageLogEntColumnsCoveredByMigrations`（`usageLogAddColumnsMigrations={15,17}`
+  并集双向）与 `TestUsageLogBootstrapAltersMatchMigrations`（逐版本分组）。
 - 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents`。
 - **价格种子只 INSERT + `ON CONFLICT (model) DO NOTHING`**（`EnsureCodexSearchSeed`、
   `EnsureToolCallPriceSeeds`）：保留键（`codex-search` / `web_search` / `file_search` /

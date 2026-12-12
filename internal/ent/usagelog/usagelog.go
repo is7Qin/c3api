@@ -86,6 +86,10 @@ const (
 	FieldSupplierEarnMillis = "supplier_earn_millis"
 	// FieldSupplierCredited holds the string denoting the supplier_credited field in the database.
 	FieldSupplierCredited = "supplier_credited"
+	// FieldPayerKind holds the string denoting the payer_kind field in the database.
+	FieldPayerKind = "payer_kind"
+	// FieldPayerID holds the string denoting the payer_id field in the database.
+	FieldPayerID = "payer_id"
 	// FieldCreatedAt holds the string denoting the created_at field in the database.
 	FieldCreatedAt = "created_at"
 	// Table holds the table name of the usagelog in the database.
@@ -131,6 +135,8 @@ var Columns = []string{
 	FieldSupplierUserID,
 	FieldSupplierEarnMillis,
 	FieldSupplierCredited,
+	FieldPayerKind,
+	FieldPayerID,
 	FieldCreatedAt,
 }
 
@@ -396,6 +402,16 @@ func BySupplierEarnMillis(opts ...sql.OrderTermOption) OrderOption {
 // BySupplierCredited orders the results by the supplier_credited field.
 func BySupplierCredited(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSupplierCredited, opts...).ToFunc()
+}
+
+// ByPayerKind orders the results by the payer_kind field.
+func ByPayerKind(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldPayerKind, opts...).ToFunc()
+}
+
+// ByPayerID orders the results by the payer_id field.
+func ByPayerID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldPayerID, opts...).ToFunc()
 }
 
 // ByCreatedAt orders the results by the created_at field.

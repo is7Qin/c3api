@@ -70,7 +70,7 @@ func (UsageLog) Fields() []ent.Field {
 		// （spec 2026-12-01-cache-ttl-billing R4.1）。它是 cache_creation_tokens
 		// （扁平总量）的**子集**，恒 ≤ 该列；5m/未归属部分 = 总量 − 本列。
 		// ⚠ 物理列由 0015_usage_log_cache_ttl ADD COLUMN 建立，**不得**回流到冻结的
-		// usageLogColumnDefs/0001 baseline（列集锚见 TestUsageLogEntColumnsCoveredBy0015）。
+		// usageLogColumnDefs/0001 baseline（列集锚见 TestUsageLogEntColumnsCoveredByMigrations）。
 		field.Int64("cache_creation_1h_tokens").Default(0),
 		field.Int64("cache_creation_tokens").Default(0),
 		field.Int64("price_cache_creation_millis").Optional().Nillable(),
@@ -119,6 +119,19 @@ func (UsageLog) Fields() []ent.Field {
 		field.Int64("supplier_user_id").Optional().Nillable(),
 		field.Int64("supplier_earn_millis").Default(0),
 		field.Bool("supplier_credited").Default(false),
+		// 付款主体出生快照（spec 2026-12-12-org-shared-balance §4.3，K2）：
+		// 两列可空**成对**——NULL = 个人付款（P2 的全部行）；非 NULL =
+		// `payer_kind='org'` + `payer_id` = 组织 id（P3 起由付款决议接线）。
+		// 出生冻结：唯一写点是 proxy 的请求元数据盖章（routeLog 出生定态邻域），
+		// 结算侧**永不重解析**（K2）。值域/成对性由 0017 的一条合并 CHECK 承载
+		// （NOT VALID 建、VALIDATE 在 0018）——**不要**在这里加 Index/Default：
+		// 两列在 P2 没有消费者，组织车道部分索引属 P3。
+		// ⚠ 物理列由 0017_usage_log_payer ADD COLUMN 建立（分区父表 ⇒ bootstrap
+		// 幂等 ALTER 组 repository.usageLogPayerDDLs 同步补），**不得**回流到冻结的
+		// usageLogColumnDefs/0001 baseline（列集锚见
+		// TestUsageLogEntColumnsCoveredByMigrations）。
+		field.String("payer_kind").Optional().Nillable(),
+		field.Int64("payer_id").Optional().Nillable(),
 		field.Time("created_at").Default(time.Now),
 	}
 }

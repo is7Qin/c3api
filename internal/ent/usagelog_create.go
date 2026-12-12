@@ -510,6 +510,34 @@ func (_c *UsageLogCreate) SetNillableSupplierCredited(v *bool) *UsageLogCreate {
 	return _c
 }
 
+// SetPayerKind sets the "payer_kind" field.
+func (_c *UsageLogCreate) SetPayerKind(v string) *UsageLogCreate {
+	_c.mutation.SetPayerKind(v)
+	return _c
+}
+
+// SetNillablePayerKind sets the "payer_kind" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillablePayerKind(v *string) *UsageLogCreate {
+	if v != nil {
+		_c.SetPayerKind(*v)
+	}
+	return _c
+}
+
+// SetPayerID sets the "payer_id" field.
+func (_c *UsageLogCreate) SetPayerID(v int64) *UsageLogCreate {
+	_c.mutation.SetPayerID(v)
+	return _c
+}
+
+// SetNillablePayerID sets the "payer_id" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillablePayerID(v *int64) *UsageLogCreate {
+	if v != nil {
+		_c.SetPayerID(*v)
+	}
+	return _c
+}
+
 // SetCreatedAt sets the "created_at" field.
 func (_c *UsageLogCreate) SetCreatedAt(v time.Time) *UsageLogCreate {
 	_c.mutation.SetCreatedAt(v)
@@ -882,6 +910,14 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.SupplierCredited(); ok {
 		_spec.SetField(usagelog.FieldSupplierCredited, field.TypeBool, value)
 		_node.SupplierCredited = value
+	}
+	if value, ok := _c.mutation.PayerKind(); ok {
+		_spec.SetField(usagelog.FieldPayerKind, field.TypeString, value)
+		_node.PayerKind = &value
+	}
+	if value, ok := _c.mutation.PayerID(); ok {
+		_spec.SetField(usagelog.FieldPayerID, field.TypeInt64, value)
+		_node.PayerID = &value
 	}
 	if value, ok := _c.mutation.CreatedAt(); ok {
 		_spec.SetField(usagelog.FieldCreatedAt, field.TypeTime, value)
@@ -1614,6 +1650,48 @@ func (u *UsageLogUpsert) SetSupplierCredited(v bool) *UsageLogUpsert {
 // UpdateSupplierCredited sets the "supplier_credited" field to the value that was provided on create.
 func (u *UsageLogUpsert) UpdateSupplierCredited() *UsageLogUpsert {
 	u.SetExcluded(usagelog.FieldSupplierCredited)
+	return u
+}
+
+// SetPayerKind sets the "payer_kind" field.
+func (u *UsageLogUpsert) SetPayerKind(v string) *UsageLogUpsert {
+	u.Set(usagelog.FieldPayerKind, v)
+	return u
+}
+
+// UpdatePayerKind sets the "payer_kind" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdatePayerKind() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldPayerKind)
+	return u
+}
+
+// ClearPayerKind clears the value of the "payer_kind" field.
+func (u *UsageLogUpsert) ClearPayerKind() *UsageLogUpsert {
+	u.SetNull(usagelog.FieldPayerKind)
+	return u
+}
+
+// SetPayerID sets the "payer_id" field.
+func (u *UsageLogUpsert) SetPayerID(v int64) *UsageLogUpsert {
+	u.Set(usagelog.FieldPayerID, v)
+	return u
+}
+
+// UpdatePayerID sets the "payer_id" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdatePayerID() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldPayerID)
+	return u
+}
+
+// AddPayerID adds v to the "payer_id" field.
+func (u *UsageLogUpsert) AddPayerID(v int64) *UsageLogUpsert {
+	u.Add(usagelog.FieldPayerID, v)
+	return u
+}
+
+// ClearPayerID clears the value of the "payer_id" field.
+func (u *UsageLogUpsert) ClearPayerID() *UsageLogUpsert {
+	u.SetNull(usagelog.FieldPayerID)
 	return u
 }
 
@@ -2465,6 +2543,55 @@ func (u *UsageLogUpsertOne) SetSupplierCredited(v bool) *UsageLogUpsertOne {
 func (u *UsageLogUpsertOne) UpdateSupplierCredited() *UsageLogUpsertOne {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.UpdateSupplierCredited()
+	})
+}
+
+// SetPayerKind sets the "payer_kind" field.
+func (u *UsageLogUpsertOne) SetPayerKind(v string) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetPayerKind(v)
+	})
+}
+
+// UpdatePayerKind sets the "payer_kind" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdatePayerKind() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdatePayerKind()
+	})
+}
+
+// ClearPayerKind clears the value of the "payer_kind" field.
+func (u *UsageLogUpsertOne) ClearPayerKind() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearPayerKind()
+	})
+}
+
+// SetPayerID sets the "payer_id" field.
+func (u *UsageLogUpsertOne) SetPayerID(v int64) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetPayerID(v)
+	})
+}
+
+// AddPayerID adds v to the "payer_id" field.
+func (u *UsageLogUpsertOne) AddPayerID(v int64) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddPayerID(v)
+	})
+}
+
+// UpdatePayerID sets the "payer_id" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdatePayerID() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdatePayerID()
+	})
+}
+
+// ClearPayerID clears the value of the "payer_id" field.
+func (u *UsageLogUpsertOne) ClearPayerID() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearPayerID()
 	})
 }
 
@@ -3484,6 +3611,55 @@ func (u *UsageLogUpsertBulk) SetSupplierCredited(v bool) *UsageLogUpsertBulk {
 func (u *UsageLogUpsertBulk) UpdateSupplierCredited() *UsageLogUpsertBulk {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.UpdateSupplierCredited()
+	})
+}
+
+// SetPayerKind sets the "payer_kind" field.
+func (u *UsageLogUpsertBulk) SetPayerKind(v string) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetPayerKind(v)
+	})
+}
+
+// UpdatePayerKind sets the "payer_kind" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdatePayerKind() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdatePayerKind()
+	})
+}
+
+// ClearPayerKind clears the value of the "payer_kind" field.
+func (u *UsageLogUpsertBulk) ClearPayerKind() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearPayerKind()
+	})
+}
+
+// SetPayerID sets the "payer_id" field.
+func (u *UsageLogUpsertBulk) SetPayerID(v int64) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetPayerID(v)
+	})
+}
+
+// AddPayerID adds v to the "payer_id" field.
+func (u *UsageLogUpsertBulk) AddPayerID(v int64) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddPayerID(v)
+	})
+}
+
+// UpdatePayerID sets the "payer_id" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdatePayerID() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdatePayerID()
+	})
+}
+
+// ClearPayerID clears the value of the "payer_id" field.
+func (u *UsageLogUpsertBulk) ClearPayerID() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearPayerID()
 	})
 }
 

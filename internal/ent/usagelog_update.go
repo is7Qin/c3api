@@ -802,6 +802,53 @@ func (_u *UsageLogUpdate) SetNillableSupplierCredited(v *bool) *UsageLogUpdate {
 	return _u
 }
 
+// SetPayerKind sets the "payer_kind" field.
+func (_u *UsageLogUpdate) SetPayerKind(v string) *UsageLogUpdate {
+	_u.mutation.SetPayerKind(v)
+	return _u
+}
+
+// SetNillablePayerKind sets the "payer_kind" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillablePayerKind(v *string) *UsageLogUpdate {
+	if v != nil {
+		_u.SetPayerKind(*v)
+	}
+	return _u
+}
+
+// ClearPayerKind clears the value of the "payer_kind" field.
+func (_u *UsageLogUpdate) ClearPayerKind() *UsageLogUpdate {
+	_u.mutation.ClearPayerKind()
+	return _u
+}
+
+// SetPayerID sets the "payer_id" field.
+func (_u *UsageLogUpdate) SetPayerID(v int64) *UsageLogUpdate {
+	_u.mutation.ResetPayerID()
+	_u.mutation.SetPayerID(v)
+	return _u
+}
+
+// SetNillablePayerID sets the "payer_id" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillablePayerID(v *int64) *UsageLogUpdate {
+	if v != nil {
+		_u.SetPayerID(*v)
+	}
+	return _u
+}
+
+// AddPayerID adds value to the "payer_id" field.
+func (_u *UsageLogUpdate) AddPayerID(v int64) *UsageLogUpdate {
+	_u.mutation.AddPayerID(v)
+	return _u
+}
+
+// ClearPayerID clears the value of the "payer_id" field.
+func (_u *UsageLogUpdate) ClearPayerID() *UsageLogUpdate {
+	_u.mutation.ClearPayerID()
+	return _u
+}
+
 // SetCreatedAt sets the "created_at" field.
 func (_u *UsageLogUpdate) SetCreatedAt(v time.Time) *UsageLogUpdate {
 	_u.mutation.SetCreatedAt(v)
@@ -1100,6 +1147,21 @@ func (_u *UsageLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.SupplierCredited(); ok {
 		_spec.SetField(usagelog.FieldSupplierCredited, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.PayerKind(); ok {
+		_spec.SetField(usagelog.FieldPayerKind, field.TypeString, value)
+	}
+	if _u.mutation.PayerKindCleared() {
+		_spec.ClearField(usagelog.FieldPayerKind, field.TypeString)
+	}
+	if value, ok := _u.mutation.PayerID(); ok {
+		_spec.SetField(usagelog.FieldPayerID, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedPayerID(); ok {
+		_spec.AddField(usagelog.FieldPayerID, field.TypeInt64, value)
+	}
+	if _u.mutation.PayerIDCleared() {
+		_spec.ClearField(usagelog.FieldPayerID, field.TypeInt64)
 	}
 	if value, ok := _u.mutation.CreatedAt(); ok {
 		_spec.SetField(usagelog.FieldCreatedAt, field.TypeTime, value)
@@ -1898,6 +1960,53 @@ func (_u *UsageLogUpdateOne) SetNillableSupplierCredited(v *bool) *UsageLogUpdat
 	return _u
 }
 
+// SetPayerKind sets the "payer_kind" field.
+func (_u *UsageLogUpdateOne) SetPayerKind(v string) *UsageLogUpdateOne {
+	_u.mutation.SetPayerKind(v)
+	return _u
+}
+
+// SetNillablePayerKind sets the "payer_kind" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillablePayerKind(v *string) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetPayerKind(*v)
+	}
+	return _u
+}
+
+// ClearPayerKind clears the value of the "payer_kind" field.
+func (_u *UsageLogUpdateOne) ClearPayerKind() *UsageLogUpdateOne {
+	_u.mutation.ClearPayerKind()
+	return _u
+}
+
+// SetPayerID sets the "payer_id" field.
+func (_u *UsageLogUpdateOne) SetPayerID(v int64) *UsageLogUpdateOne {
+	_u.mutation.ResetPayerID()
+	_u.mutation.SetPayerID(v)
+	return _u
+}
+
+// SetNillablePayerID sets the "payer_id" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillablePayerID(v *int64) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetPayerID(*v)
+	}
+	return _u
+}
+
+// AddPayerID adds value to the "payer_id" field.
+func (_u *UsageLogUpdateOne) AddPayerID(v int64) *UsageLogUpdateOne {
+	_u.mutation.AddPayerID(v)
+	return _u
+}
+
+// ClearPayerID clears the value of the "payer_id" field.
+func (_u *UsageLogUpdateOne) ClearPayerID() *UsageLogUpdateOne {
+	_u.mutation.ClearPayerID()
+	return _u
+}
+
 // SetCreatedAt sets the "created_at" field.
 func (_u *UsageLogUpdateOne) SetCreatedAt(v time.Time) *UsageLogUpdateOne {
 	_u.mutation.SetCreatedAt(v)
@@ -2226,6 +2335,21 @@ func (_u *UsageLogUpdateOne) sqlSave(ctx context.Context) (_node *UsageLog, err 
 	}
 	if value, ok := _u.mutation.SupplierCredited(); ok {
 		_spec.SetField(usagelog.FieldSupplierCredited, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.PayerKind(); ok {
+		_spec.SetField(usagelog.FieldPayerKind, field.TypeString, value)
+	}
+	if _u.mutation.PayerKindCleared() {
+		_spec.ClearField(usagelog.FieldPayerKind, field.TypeString)
+	}
+	if value, ok := _u.mutation.PayerID(); ok {
+		_spec.SetField(usagelog.FieldPayerID, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedPayerID(); ok {
+		_spec.AddField(usagelog.FieldPayerID, field.TypeInt64, value)
+	}
+	if _u.mutation.PayerIDCleared() {
+		_spec.ClearField(usagelog.FieldPayerID, field.TypeInt64)
 	}
 	if value, ok := _u.mutation.CreatedAt(); ok {
 		_spec.SetField(usagelog.FieldCreatedAt, field.TypeTime, value)

@@ -946,7 +946,17 @@ type UsageLog struct {
 	SupplierUserID     int64
 	SupplierEarnMillis int64
 	SupplierCredited   bool
-	CreatedAt          time.Time
+	// 付款主体出生快照（spec 2026-12-12-org-shared-balance §4.3/§5，K2）：
+	// `usage_logs.payer_kind` / `payer_id` 的可空成对列。nil,nil = 个人付款
+	// （P2 的全部行；组织付款在 P3 才存在）；非 nil = PayerKind 恒 "org"（唯一
+	// 值域，0017 的 CHECK 承载）、PayerID = 组织 id（> 0）。
+	//
+	// **出生冻结**：唯一写点 = proxy 请求元数据盖章（logWithCtx 出生定态，
+	// routeLog 之前的同一行构造面）；结算侧**永不重解析**（K2）——组织付款不是
+	// 结算时从 membership/钱包倒推的事实，而是请求出生那一刻的决定。
+	PayerKind *string
+	PayerID   *int64
+	CreatedAt time.Time
 }
 
 // LedgerRow 计费游标消费行（usage_logs 未扣子集的瘦身投影；spec-f2-ledger-cursor
