@@ -71,8 +71,15 @@ const (
 	// `*api.Selection` 形参位点（97 → 98）；两个薄包装各自仍带 1 个位点，故净增 1。
 	// 不新增文件（共用体落在既有的 caller_chat_outcome.go）⇒ 扫描文件数仍 61；
 	// 租约/句柄调用面零变化。
+	// backlog-cleanup-2 S1（`:countTokens` 走 failover 骨架）：新增
+	// `geminiCountTokensAttempt.call`（`caller_gemini.go`，`upstreamAttempt` 的
+	// `call` 单方法）⇒ 再 +1 个 `*api.Selection` 形参位点（98 → 99）。attempt 只读
+	// `sel`（凭据/模板/租约都由骨架持有），不新增 `...HandleOrDetached()` 调用、
+	// 也不持有句柄 ⇒ Release/句柄位点不变；首个 sel 的释放仍是入口的
+	// `defer leaseGuard(sel)`，每跳由骨架自己 Release（既有两个位点不变）。
+	// 不新增文件（attempt/sink 都在既有的 caller_gemini.go）⇒ 扫描文件数仍 61。
 	datapathScanFiles     = 61
-	datapathContractSites = 98
+	datapathContractSites = 99
 	datapathReleaseSites  = 39
 	datapathHandleCalls   = 51
 	datapathContractFloor = 84 // V0 下限
