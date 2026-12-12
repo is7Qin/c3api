@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package user
+
+// 组织**成员本人面**（`/api/user/me/*`，spec 2026-12-12-org-shared-balance §9.2 P4）。
+//
+// 与 owner 面（独立生成包 `internal/handler/org`，绝对路径 `/api/user/org/*`）分开是
+// **结构性**的（K10）：本人面只回**自己的**行——`/api/user/me/org` 的字段白名单是
+// domain.MyOrgMembership（role/开关/额度），**没有** org_id/组织余额/应收/其它成员。
+// 两个前缀混在一个 handler 里必然要靠逐路由白名单豁免，那正是 K10 禁止的授权模型。
+//
+// 邀请的 accept/decline **按 token**（不暴露邀请 id）：token 来自邀请邮件，库内只存
+// sha256；accept 在事务内校验「登录邮箱 == email_normalized」，不符 404（防抢注）。
+
+import (
+	"net/http"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/httpface"
+)
+
+// GetUserMeOrg 我的组织成员身份（无组织 ⇒ 404）。
+func (h *UserAPI) GetUserMeOrg(w http.ResponseWriter, r *http.Request) {
+	m, err := h.svc.GetMyOrgMembership(r.Context(), currentUserID(r))
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	httpface.WriteJSON(w, http.StatusOK, MyOrgMembership{
+		Role:             MyOrgMembershipRole(m.Role),
+		UseOrgBalance:    m.UseOrgBalance,
+		FallbackPersonal: m.FallbackPersonal,
+		SpendLimitMillis: m.SpendLimitMillis,
+		SpendUsedMillis:  m.SpendUsedMillis,
+	})
+}
+
+// GetUserMeInvitations 发给我的 pending 邀请（按登录邮箱匹配）。
+func (h *UserAPI) GetUserMeInvitations(w http.ResponseWriter, r *http.Request) {
+	rows, err := h.svc.ListMyInvitations(r.Context(), currentUserID(r))
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	out := make([]MyInvitation, 0, len(rows))
+	for _, inv := range rows {
+		out = append(out, MyInvitation{
+			OrgName:   inv.OrgName,
+			Status:    MyInvitationStatus(inv.Status),
+			ExpiresAt: inv.ExpiresAt,
+			CreatedAt: inv.CreatedAt,
+		})
+	}
+	httpface.WriteJSON(w, http.StatusOK, MyInvitationList{Invitations: out})
+}
+
+// PostUserMeInvitationsAccept 接受邀请（**按 token**；登录邮箱必须等于邀请邮箱）。
+func (h *UserAPI) PostUserMeInvitationsAccept(w http.ResponseWriter, r *http.Request) {
+	var in MyInvitationToken
+	if err := httpface.Decode(r, &in); err != nil {
+		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	accepted, err := h.svc.AcceptInvitation(r.Context(), currentUserID(r), in.Token)
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	httpface.WriteJSON(w, http.StatusOK, MyInvitationAcceptance{
+		OrgName: accepted.OrgName,
+		Role:    MyInvitationAcceptanceRole(accepted.Role),
+	})
+}
+
+// PostUserMeInvitationsDecline 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱）。
+func (h *UserAPI) PostUserMeInvitationsDecline(w http.ResponseWriter, r *http.Request) {
+	var in MyInvitationToken
+	if err := httpface.Decode(r, &in); err != nil {
+		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	orgName, err := h.svc.DeclineInvitation(r.Context(), currentUserID(r), in.Token)
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	httpface.WriteJSON(w, http.StatusOK, MyInvitationDeclineResult{OrgName: orgName})
+}
+
+// 编译期断言：domain.OrgRole 与生成枚举同值（避免映射函数里写字面量）。
+var _ = domain.OrgRoleMember

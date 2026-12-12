@@ -697,6 +697,122 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/organizations/{id}/wallet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 组织钱包（platform_admin）：余额/应收/封账累加器（金额一律毫分） */
+        get: operations["GetOrganizationsIdWallet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organizations/{id}/wallet/credit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 组织钱包充值（platform_admin；先抵应收再入余额；request_key 幂等） */
+        post: operations["PostOrganizationsIdWalletCredit"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organizations/{id}/wallet/debit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 组织钱包扣款（platform_admin；balance >= amount 否则 409；request_key 幂等） */
+        post: operations["PostOrganizationsIdWalletDebit"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organizations/{id}/ledger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 组织资金台账（platform_admin；id 降序，最多 200 行） */
+        get: operations["GetOrganizationsIdLedger"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organizations/{id}/members/{userId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+                userId: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** 成员资金面（platform_admin）：付款开关 + 额度两态（0 = 不限；写 0 同时清已用） */
+        patch: operations["PatchOrganizationsIdMembersUserId"];
+        trace?: never;
+    };
+    "/organizations/{id}/members/{userId}/budget/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+                userId: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 成员额度重置（platform_admin）：清零累计已用 + 写审计行（kind=budget_reset） */
+        post: operations["PostOrganizationsIdMembersUserIdBudgetReset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/settings": {
         parameters: {
             query?: never;
@@ -754,7 +870,7 @@ export interface paths {
             query?: never;
             header?: never;
             path: {
-                purpose: "register_code" | "reset_code" | "balance_warning";
+                purpose: "register_code" | "reset_code" | "balance_warning" | "invite";
             };
             cookie?: never;
         };
@@ -1695,6 +1811,245 @@ export interface paths {
         get: operations["GetUserOrdersId"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 组织摘要（owner）：组织行 + 钱包（余额/应收）+ 成员数 + pending 邀请数 */
+        get: operations["GetUserOrg"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** 组织可编辑字段（owner；当前只有 name，last-write-wins + 审计行） */
+        patch: operations["PatchUserOrg"];
+        trace?: never;
+    };
+    "/api/user/org/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 成员 roster（owner）：角色/付款开关/额度两态 + **只统计 payer_kind='org' 的用量**
+         * @description 聚合口径是硬约束：`usage_count` / `spent_millis` 只汇总该成员在**本组织付款** （`usage_logs.payer_kind='org' AND payer_id=本组织`）的行——**绝不**暴露成员个人 消费（K7/§9.3）。usage_logs 是日分区（保留期内），roster 的用量窗口 = 现存分区。
+         */
+        get: operations["GetUserOrgMembers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org/members/{userId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                userId: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** 成员软删（owner）：status='removed'，保留历史与在途结算（不硬删） */
+        delete: operations["DeleteUserOrgMembersUserId"];
+        options?: never;
+        head?: never;
+        /** 成员资金面（owner）：付款开关 + 额度两态（写 0 同时清已用） */
+        patch: operations["PatchUserOrgMembersUserId"];
+        trace?: never;
+    };
+    "/api/user/org/members/{userId}/budget/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                userId: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 成员额度重置（owner）：清零累计已用 + org_audit_log(prev_amount) */
+        post: operations["PostUserOrgMembersUserIdBudgetReset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org/invites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 邀请列表（owner）：status/email/过期时刻；**永不回显 token** */
+        get: operations["GetUserOrgInvites"];
+        put?: never;
+        /** 创建邀请（owner）：邮箱折叠 + pending 部分唯一（重复 ⇒ 409）；邮件失败不阻断 */
+        post: operations["PostUserOrgInvites"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org/invites/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** 撤销邀请（owner）：status='revoked'（pending → revoked 终态） */
+        delete: operations["DeleteUserOrgInvitesId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org/invites/{id}/resend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 重发邀请（owner）：复用同一 pending 行，刷新 token/expires_at */
+        post: operations["PostUserOrgInvitesIdResend"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org/transfers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 转账记录（owner）：org_balance_logs 里 transfer_in/transfer_out 的行（id 降序） */
+        get: operations["GetUserOrgTransfers"];
+        put?: never;
+        /**
+         * 转账（owner）：in = 个人余额 → 组织（先抵应收）；out = 组织 → 成员/自己（balance>=amount 否则 409）
+         * @description `request_key` **必填幂等**（作用域 org_id；重放返回原结果且不双记）。 in 从调用者**个人余额**转出（余额不足 ⇒ 409）；out 从组织钱包转给 `target_user_id` （缺省 = 调用者自己；目标必须是本组织 active 成员，否则 404）。双分录： `org_balance_logs(kind=transfer_in|transfer_out)` + 用户侧 `balance_logs` （source=org_transfer，note 带 org id），两行同事务；`org_audit_log` 记 actor/target/prev_amount。锁序按 K7′ 冻结全序 `org_wallets → organizations(FOR KEY SHARE) → org_members → users`（users 最后）。
+         */
+        post: operations["PostUserOrgTransfers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org/ledger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 组织资金台账（owner；id 降序，最多 200 行） */
+        get: operations["GetUserOrgLedger"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/me/org": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 我的组织成员身份（字段白名单；无组织 ⇒ 404） */
+        get: operations["GetUserMeOrg"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/me/invitations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 发给我的 pending 邀请（按登录邮箱匹配；含 org_name/过期时刻） */
+        get: operations["GetUserMeInvitations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/me/invitations/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404） */
+        post: operations["PostUserMeInvitationsAccept"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/me/invitations/decline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404） */
+        post: operations["PostUserMeInvitationsDecline"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4076,7 +4431,7 @@ export interface components {
         };
         MailTemplate: {
             /** @enum {string} */
-            purpose: "register_code" | "reset_code" | "balance_warning";
+            purpose: "register_code" | "reset_code" | "balance_warning" | "invite";
             subject: string;
             body_text: string;
             /** Format: date-time */
@@ -4613,7 +4968,7 @@ export interface components {
             rows: components["schemas"]["AdminTempBalanceRow"][];
         };
         /** @enum {string} */
-        BalanceLogSource: "signup_default" | "admin_create" | "admin_adjust" | "redemption";
+        BalanceLogSource: "signup_default" | "admin_create" | "admin_adjust" | "redemption" | "org_transfer";
         BalanceLog: {
             /** Format: int64 */
             ID: number;
@@ -6624,6 +6979,298 @@ export interface components {
         OrganizationGroupAssignmentsResponse: {
             group_assignments: components["schemas"]["OrganizationGroupAssignment"][];
         };
+        /** @description 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。 */
+        OrganizationWallet: {
+            /** Format: int64 */
+            org_id: number;
+            /**
+             * Format: int64
+             * @description 可用余额（毫分，>= 0）
+             */
+            balance: number;
+            /**
+             * Format: int64
+             * @description 应收（已结算未付的欠款，毫分，>= 0）
+             */
+            receivables: number;
+            /**
+             * Format: int64
+             * @description 已结算成本累加（毫分，只增；DROP 分区后仍可对账）
+             */
+            settled_cost_total: number;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        OrganizationWalletMutation: {
+            wallet: components["schemas"]["OrganizationWallet"];
+            /** @description true = request_key 命中已有流水，本次未再次入账/出账（幂等重放） */
+            duplicated: boolean;
+        };
+        OrganizationWalletCreditRequest: {
+            /**
+             * Format: int64
+             * @description 充值金额（毫分，> 0）；先抵应收、余量入余额
+             */
+            amount_millis: number;
+            /** @description 幂等键（org 作用域）；重复请求返回原结果且不二次入账 */
+            request_key?: string | null;
+            memo?: string | null;
+        };
+        OrganizationWalletDebitRequest: {
+            /**
+             * Format: int64
+             * @description 扣款金额（毫分，> 0）；balance < amount ⇒ 409
+             */
+            amount_millis: number;
+            /** @description 幂等键（org 作用域） */
+            request_key?: string | null;
+            memo?: string | null;
+        };
+        /** @description 组织资金流水行（`org_balance_logs`）。`kind` 是**形状**词表（DB 只兜形状 CHECK，词表收敛在 Go 常量）：admin_credit/admin_debit/write_off/ transfer_in/transfer_out/settle_arrears/budget_reset。`amount` 是**非负 绝对值**，方向由 kind 编码。 */
+        OrganizationLedgerEntry: {
+            /** Format: int64 */
+            id: number;
+            /** @enum {string} */
+            kind: "admin_credit" | "admin_debit" | "write_off" | "transfer_in" | "transfer_out" | "settle_arrears" | "budget_reset";
+            /**
+             * Format: int64
+             * @description 非负绝对值（毫分；direction 由 kind 编码）
+             */
+            amount: number;
+            /** Format: int64 */
+            balance_after: number;
+            /** Format: int64 */
+            receivables_after: number;
+            /**
+             * Format: int64
+             * @description 仅 settle_arrears：本批实际覆盖额（delta - shortfall）
+             */
+            covered?: number | null;
+            /**
+             * Format: int64
+             * @description 仅 settle_arrears：本批最大 usage id（按区间重放归属）
+             */
+            last_usage_id?: number | null;
+            request_key?: string | null;
+            /**
+             * Format: int64
+             * @description 操作者 user_id（0/静态 admin token = null）
+             */
+            actor_id?: number | null;
+            memo?: string | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        OrganizationLedgerResponse: {
+            entries: components["schemas"]["OrganizationLedgerEntry"][];
+        };
+        /** @description 成员资金事实（`org_members` 的资金面列）。额度两态：`spend_limit_millis` = 0 表示不限、> 0 表示上限；没有组织级默认额度、没有继承（K8）。 */
+        OrganizationMemberFunds: {
+            /** Format: int64 */
+            org_id: number;
+            /** Format: int64 */
+            user_id: number;
+            /** @description true = 该成员用组织共享余额付款（默认 false = 个人余额） */
+            use_org_balance: boolean;
+            /** @description true = 组织不可用（禁用/无钱包/余额<=0/额度用尽）时回落个人余额；false = 直接 402 */
+            fallback_personal: boolean;
+            /**
+             * Format: int64
+             * @description 额度上限（毫分；0 = 不限）
+             */
+            spend_limit_millis: number;
+            /**
+             * Format: int64
+             * @description 已累计消费（毫分；org 车道结算时累加；额度重置清零）
+             */
+            spend_used_millis: number;
+        };
+        /** @description 三态（缺省 = 不改）。写 spend_limit_millis = 0（改为不限）时服务端**同时清零** spend_used_millis。 */
+        OrganizationMemberFundsPatch: {
+            use_org_balance?: boolean | null;
+            fallback_personal?: boolean | null;
+            /** Format: int64 */
+            spend_limit_millis?: number | null;
+        };
+        OrganizationMemberBudgetResetResponse: {
+            /** Format: int64 */
+            org_id: number;
+            /** Format: int64 */
+            user_id: number;
+            /**
+             * Format: int64
+             * @description 重置前累计已用额（毫分；审计行 amount 记此值）
+             */
+            prev_used_millis: number;
+        };
+        /** @description owner 可见的组织摘要：组织行 + 钱包（余额/应收）+ 成员数与 pending 邀请数。 **成员面看不到这些**（`/api/user/me/org` 的字段白名单是结构性的，K10）。 */
+        OrgOwnerSummary: {
+            organization: components["schemas"]["Organization"];
+            wallet: components["schemas"]["OrganizationWallet"];
+            /**
+             * Format: int64
+             * @description active 成员数（不含 removed 行）
+             */
+            member_count: number;
+            /**
+             * Format: int64
+             * @description pending 邀请数（含已过期但未落终态的行）
+             */
+            pending_invites: number;
+        };
+        /** @description owner 可编辑字段（当前只有 name）。**故意不含 status**——禁停/启用是管理面 kill switch，不是 owner 权限。 */
+        OrgPatch: {
+            name: string;
+        };
+        /** @description 成员 roster 行。`usage_count`/`spent_millis` **只统计该成员在本组织的付款** （`payer_kind='org' AND payer_id=本组织`）——绝不暴露成员个人消费。 */
+        OrgRosterMember: {
+            /** Format: int64 */
+            user_id: number;
+            email: string;
+            /** @enum {string} */
+            role: "owner" | "member";
+            use_org_balance: boolean;
+            fallback_personal: boolean;
+            /**
+             * Format: int64
+             * @description 额度上限（毫分；0 = 不限）
+             */
+            spend_limit_millis: number;
+            /** Format: int64 */
+            spend_used_millis: number;
+            /**
+             * Format: int64
+             * @description 组织付款的用量行数（现存分区）
+             */
+            usage_count: number;
+            /**
+             * Format: int64
+             * @description 组织付款的累计成本（毫分，现存分区）
+             */
+            spent_millis: number;
+        };
+        OrgRosterResponse: {
+            members: components["schemas"]["OrgRosterMember"][];
+        };
+        OrgMemberRemoval: {
+            /** Format: int64 */
+            user_id: number;
+            /**
+             * @description 软删后行仍在（保留历史与在途结算）
+             * @enum {string}
+             */
+            status: "removed";
+        };
+        /** @description 邀请行（`org_invites`）。**永不回显 token**——库内只有 sha256 哈希，明文只在邮件里。 */
+        OrgInvite: {
+            /** Format: int64 */
+            id: number;
+            /** @description email_normalized（折叠后的登录邮箱） */
+            email: string;
+            /** @enum {string} */
+            status: "pending" | "accepted" | "declined" | "revoked" | "expired";
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: date-time */
+            accepted_at?: string | null;
+            /**
+             * Format: int64
+             * @description 发起邀请的 owner user_id
+             */
+            invited_by?: number;
+            /** Format: date-time */
+            created_at: string;
+        };
+        OrgInviteList: {
+            invites: components["schemas"]["OrgInvite"][];
+        };
+        OrgInviteCreate: {
+            /** @description 被邀请邮箱（服务端折叠存储；未注册邮箱也可邀请） */
+            email: string;
+        };
+        OrgInviteCreated: {
+            invite: components["schemas"]["OrgInvite"];
+            /** @description false = 邮件投递失败（邀请仍有效，可 resend；请求不阻断） */
+            email_sent: boolean;
+        };
+        OrgTransferRequest: {
+            /**
+             * @description in = 个人余额 → 组织（先抵应收）；out = 组织 → 成员/自己
+             * @enum {string}
+             */
+            direction: "in" | "out";
+            /**
+             * Format: int64
+             * @description 金额（毫分，> 0）
+             */
+            amount_millis: number;
+            /** @description 幂等键（**必填**；作用域 org_id；重放返回原结果且不双记） */
+            request_key: string;
+            /**
+             * Format: int64
+             * @description out 的收款成员（缺省 = 调用者自己；必须是本组织 active 成员，否则 404）；in 忽略（只允许缺省/调用者自己）
+             */
+            target_user_id?: number | null;
+            memo?: string | null;
+        };
+        OrgTransferResult: {
+            /** @enum {string} */
+            direction: "in" | "out";
+            /** Format: int64 */
+            amount_millis: number;
+            /**
+             * Format: int64
+             * @description out = 收款成员；in = 调用者自己
+             */
+            target_user_id: number;
+            org_wallet: components["schemas"]["OrganizationWallet"];
+            /**
+             * Format: int64
+             * @description 被改动的**个人**余额后态（in = 调用者；out = 目标成员）
+             */
+            user_balance_millis: number;
+            /** @description true = request_key 重放，本次未动账 */
+            duplicated: boolean;
+        };
+        /** @description 成员**本人面**的字段白名单（K10）：只有 role 与自己的付款/额度事实。 **不含** org_id、组织余额、应收、其它成员、owner 的审计/邀请。 */
+        MyOrgMembership: {
+            /** @enum {string} */
+            role: "owner" | "member";
+            use_org_balance: boolean;
+            fallback_personal: boolean;
+            /** Format: int64 */
+            spend_limit_millis: number;
+            /** Format: int64 */
+            spend_used_millis: number;
+        };
+        /** @description 发给我的邀请（不暴露邀请 id 与 token；accept/decline 用邮件里的 token）。 */
+        MyInvitation: {
+            org_name: string;
+            /** @enum {string} */
+            status: "pending" | "accepted" | "declined" | "revoked" | "expired";
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: date-time */
+            created_at: string;
+        };
+        MyInvitationList: {
+            invitations: components["schemas"]["MyInvitation"][];
+        };
+        MyInvitationToken: {
+            /** @description 邀请邮件里的明文 token（库内只存 sha256） */
+            token: string;
+        };
+        MyInvitationAcceptance: {
+            org_name: string;
+            /**
+             * @description 邀请恒为 member（邀请表不存 role 列）
+             * @enum {string}
+             */
+            role: "member";
+        };
+        MyInvitationDeclineResult: {
+            org_name: string;
+        };
     };
     responses: {
         /** @description 错误响应 */
@@ -8111,6 +8758,160 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    GetOrganizationsIdWallet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 组织钱包行（钱包行恒存在；缺失 = 数据损坏/未迁移 ⇒ 404） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationWallet"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostOrganizationsIdWalletCredit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationWalletCreditRequest"];
+            };
+        };
+        responses: {
+            /** @description 充值后的钱包（duplicated=true = 幂等重放，未再次入账） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationWalletMutation"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostOrganizationsIdWalletDebit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationWalletDebitRequest"];
+            };
+        };
+        responses: {
+            /** @description 扣款后的钱包（duplicated=true = 幂等重放，未再次出账） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationWalletMutation"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetOrganizationsIdLedger: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 资金流水（含 settle_arrears 欠款行与 budget_reset 审计行） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationLedgerResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PatchOrganizationsIdMembersUserId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+                userId: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationMemberFundsPatch"];
+            };
+        };
+        responses: {
+            /** @description 变更后的成员资金事实 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationMemberFunds"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostOrganizationsIdMembersUserIdBudgetReset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+                userId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 重置结果（清零前的累计已用额） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationMemberBudgetResetResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     GetAdminSettings: {
         parameters: {
             query?: never;
@@ -8208,7 +9009,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                purpose: "register_code" | "reset_code" | "balance_warning";
+                purpose: "register_code" | "reset_code" | "balance_warning" | "invite";
             };
             cookie?: never;
         };
@@ -9896,6 +10697,401 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserOrder"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserOrg: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 组织摘要（org_id 由 OrgScope 给出，恒为调用者所属组织） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgOwnerSummary"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PatchUserOrg: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrgPatch"];
+            };
+        };
+        responses: {
+            /** @description 变更后的组织 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Organization"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserOrgMembers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成员 roster（owner 排前，其余按 user_id） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgRosterResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    DeleteUserOrgMembersUserId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                userId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 移除结果（行仍在，status=removed） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgMemberRemoval"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PatchUserOrgMembersUserId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                userId: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationMemberFundsPatch"];
+            };
+        };
+        responses: {
+            /** @description 变更后的成员资金事实 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationMemberFunds"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostUserOrgMembersUserIdBudgetReset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                userId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 重置结果（清零前的累计已用额） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationMemberBudgetResetResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserOrgInvites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 邀请列表（id 降序） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgInviteList"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostUserOrgInvites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrgInviteCreate"];
+            };
+        };
+        responses: {
+            /** @description 邀请（email_sent=false = 邮件投递失败，邀请仍有效、可 resend） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgInviteCreated"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    DeleteUserOrgInvitesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 撤销后的邀请 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgInvite"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostUserOrgInvitesIdResend: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 刷新后的邀请（email_sent=false = 邮件投递失败） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgInviteCreated"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserOrgTransfers: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 转账流水 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationLedgerResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostUserOrgTransfers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrgTransferRequest"];
+            };
+        };
+        responses: {
+            /** @description 转账结果（duplicated=true = request_key 重放，本次未动账） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgTransferResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserOrgLedger: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 资金流水（含 settle_arrears 欠款行与转账/重置审计行） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationLedgerResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserMeOrg: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 我的成员资金事实（不含 org_id，不含组织余额/应收） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyOrgMembership"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserMeInvitations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 我的邀请列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyInvitationList"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostUserMeInvitationsAccept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MyInvitationToken"];
+            };
+        };
+        responses: {
+            /** @description 已加入的组织（role 恒为 member） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyInvitationAcceptance"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostUserMeInvitationsDecline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MyInvitationToken"];
+            };
+        };
+        responses: {
+            /** @description 拒绝结果 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyInvitationDeclineResult"];
                 };
             };
             default: components["responses"]["Error"];

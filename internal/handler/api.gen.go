@@ -60,6 +60,7 @@ const (
 const (
 	AdminAdjust   BalanceLogSource = "admin_adjust"
 	AdminCreate   BalanceLogSource = "admin_create"
+	OrgTransfer   BalanceLogSource = "org_transfer"
 	Redemption    BalanceLogSource = "redemption"
 	SignupDefault BalanceLogSource = "signup_default"
 )
@@ -148,6 +149,7 @@ const (
 // Defines values for MailTemplatePurpose.
 const (
 	BalanceWarning MailTemplatePurpose = "balance_warning"
+	Invite         MailTemplatePurpose = "invite"
 	RegisterCode   MailTemplatePurpose = "register_code"
 	ResetCode      MailTemplatePurpose = "reset_code"
 )

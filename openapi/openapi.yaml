@@ -1194,7 +1194,7 @@ paths:
           $ref: '#/components/responses/Error'
   /mail/templates/{purpose}:
     parameters:
-      - { name: purpose, in: path, required: true, schema: { type: string, enum: [register_code, reset_code, balance_warning] } }
+      - { name: purpose, in: path, required: true, schema: { type: string, enum: [register_code, reset_code, balance_warning, invite] } }
     put:
       operationId: PutMailTemplate
       tags: [templates]
@@ -2374,6 +2374,288 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/UserOrder' }
+        default:
+          $ref: '#/components/responses/Error'
+  # ---- 组织 owner 面（spec 2026-12-12-org-shared-balance §9.1/§9.2 P4，tag org）----
+  # 独立生成包（`internal/handler/org`，第 6 个生成包）：paths 一律写**绝对**路径
+  # `/api/user/org/*`（无 BaseURL），整组一个鉴权模型 = `auth.OrgScope`（零值拒绝；
+  # 路径前缀即授权，零逐路由白名单）。越域（非 owner / 组织缺失）一律 **404**
+  # （不 403，避免存在性 Oracle）；mutation 在事务内二次校验 owner（K9）。
+  # 金额单位一律毫分（int64）；余额不足/冲突 = 409，校验 = 400。
+  /api/user/org:
+    get:
+      operationId: GetUserOrg
+      tags: [org]
+      summary: 组织摘要（owner）：组织行 + 钱包（余额/应收）+ 成员数 + pending 邀请数
+      responses:
+        '200':
+          description: 组织摘要（org_id 由 OrgScope 给出，恒为调用者所属组织）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgOwnerSummary' }
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: PatchUserOrg
+      tags: [org]
+      summary: 组织可编辑字段（owner；当前只有 name，last-write-wins + 审计行）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrgPatch' }
+      responses:
+        '200':
+          description: 变更后的组织
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/org/members:
+    get:
+      operationId: GetUserOrgMembers
+      tags: [org]
+      summary: 成员 roster（owner）：角色/付款开关/额度两态 + **只统计 payer_kind='org' 的用量**
+      description: >-
+        聚合口径是硬约束：`usage_count` / `spent_millis` 只汇总该成员在**本组织付款**
+        （`usage_logs.payer_kind='org' AND payer_id=本组织`）的行——**绝不**暴露成员个人
+        消费（K7/§9.3）。usage_logs 是日分区（保留期内），roster 的用量窗口 = 现存分区。
+      responses:
+        '200':
+          description: 成员 roster（owner 排前，其余按 user_id）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgRosterResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/org/members/{userId}:
+    parameters:
+      - { name: userId, in: path, required: true, schema: { type: integer, format: int64 } }
+    delete:
+      operationId: DeleteUserOrgMembersUserId
+      tags: [org]
+      summary: 成员软删（owner）：status='removed'，保留历史与在途结算（不硬删）
+      responses:
+        '200':
+          description: 移除结果（行仍在，status=removed）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgMemberRemoval' }
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: PatchUserOrgMembersUserId
+      tags: [org]
+      summary: 成员资金面（owner）：付款开关 + 额度两态（写 0 同时清已用）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationMemberFundsPatch' }
+      responses:
+        '200':
+          description: 变更后的成员资金事实
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMemberFunds' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/org/members/{userId}/budget/reset:
+    parameters:
+      - { name: userId, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostUserOrgMembersUserIdBudgetReset
+      tags: [org]
+      summary: 成员额度重置（owner）：清零累计已用 + org_audit_log(prev_amount)
+      responses:
+        '200':
+          description: 重置结果（清零前的累计已用额）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMemberBudgetResetResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/org/invites:
+    get:
+      operationId: GetUserOrgInvites
+      tags: [org]
+      summary: 邀请列表（owner）：status/email/过期时刻；**永不回显 token**
+      responses:
+        '200':
+          description: 邀请列表（id 降序）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgInviteList' }
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: PostUserOrgInvites
+      tags: [org]
+      summary: 创建邀请（owner）：邮箱折叠 + pending 部分唯一（重复 ⇒ 409）；邮件失败不阻断
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrgInviteCreate' }
+      responses:
+        '200':
+          description: 邀请（email_sent=false = 邮件投递失败，邀请仍有效、可 resend）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgInviteCreated' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/org/invites/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    delete:
+      operationId: DeleteUserOrgInvitesId
+      tags: [org]
+      summary: 撤销邀请（owner）：status='revoked'（pending → revoked 终态）
+      responses:
+        '200':
+          description: 撤销后的邀请
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgInvite' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/org/invites/{id}/resend:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostUserOrgInvitesIdResend
+      tags: [org]
+      summary: 重发邀请（owner）：复用同一 pending 行，刷新 token/expires_at
+      responses:
+        '200':
+          description: 刷新后的邀请（email_sent=false = 邮件投递失败）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgInviteCreated' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/org/transfers:
+    get:
+      operationId: GetUserOrgTransfers
+      tags: [org]
+      summary: 转账记录（owner）：org_balance_logs 里 transfer_in/transfer_out 的行（id 降序）
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses:
+        '200':
+          description: 转账流水
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationLedgerResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: PostUserOrgTransfers
+      tags: [org]
+      summary: 转账（owner）：in = 个人余额 → 组织（先抵应收）；out = 组织 → 成员/自己（balance>=amount 否则 409）
+      description: >-
+        `request_key` **必填幂等**（作用域 org_id；重放返回原结果且不双记）。
+        in 从调用者**个人余额**转出（余额不足 ⇒ 409）；out 从组织钱包转给 `target_user_id`
+        （缺省 = 调用者自己；目标必须是本组织 active 成员，否则 404）。双分录：
+        `org_balance_logs(kind=transfer_in|transfer_out)` + 用户侧 `balance_logs`
+        （source=org_transfer，note 带 org id），两行同事务；`org_audit_log` 记
+        actor/target/prev_amount。锁序按 K7′ 冻结全序
+        `org_wallets → organizations(FOR KEY SHARE) → org_members → users`（users 最后）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrgTransferRequest' }
+      responses:
+        '200':
+          description: 转账结果（duplicated=true = request_key 重放，本次未动账）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgTransferResult' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/org/ledger:
+    get:
+      operationId: GetUserOrgLedger
+      tags: [org]
+      summary: 组织资金台账（owner；id 降序，最多 200 行）
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses:
+        '200':
+          description: 资金流水（含 settle_arrears 欠款行与转账/重置审计行）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationLedgerResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  # ---- 组织成员本人面（spec §9.2 P4，tag user）：/api/user/me/* 只回**自己的**行 ----
+  # 和 owner 面分开是结构性的（K10）：它不是「同一 handler 的白名单豁免」，而是另一组
+  # 由既有 user tag 承载的端点（`internal/handler/user`）。字段白名单：
+  # role/use_org_balance/fallback_personal/spend_limit_millis/spend_used_millis——
+  # **禁** org_id/组织余额/应收/其它成员。
+  /api/user/me/org:
+    get:
+      operationId: GetUserMeOrg
+      tags: [user]
+      summary: 我的组织成员身份（字段白名单；无组织 ⇒ 404）
+      responses:
+        '200':
+          description: 我的成员资金事实（不含 org_id，不含组织余额/应收）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MyOrgMembership' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/me/invitations:
+    get:
+      operationId: GetUserMeInvitations
+      tags: [user]
+      summary: 发给我的 pending 邀请（按登录邮箱匹配；含 org_name/过期时刻）
+      responses:
+        '200':
+          description: 我的邀请列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MyInvitationList' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/me/invitations/accept:
+    post:
+      operationId: PostUserMeInvitationsAccept
+      tags: [user]
+      summary: 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MyInvitationToken' }
+      responses:
+        '200':
+          description: 已加入的组织（role 恒为 member）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MyInvitationAcceptance' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/me/invitations/decline:
+    post:
+      operationId: PostUserMeInvitationsDecline
+      tags: [user]
+      summary: 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MyInvitationToken' }
+      responses:
+        '200':
+          description: 拒绝结果
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MyInvitationDeclineResult' }
         default:
           $ref: '#/components/responses/Error'
   # ---- 公开回调面（spec v2 §6-1，tag payment）：网关无 JWT，挂载 /api/payment/*
@@ -5253,7 +5535,7 @@ components:
       type: object
       required: [purpose, subject, body_text]
       properties:
-        purpose: { type: string, enum: [register_code, reset_code, balance_warning] }
+        purpose: { type: string, enum: [register_code, reset_code, balance_warning, invite] }
         subject: { type: string }
         body_text: { type: string }
         updated_at: { type: string, format: date-time, nullable: true }
@@ -5865,7 +6147,7 @@ components:
     # Amount/BalanceAfter = 毫分 /1e5 → USD（API 边界换算，内部存储恒毫分）。
     BalanceLogSource:
       type: string
-      enum: [signup_default, admin_create, admin_adjust, redemption]
+      enum: [signup_default, admin_create, admin_adjust, redemption, org_transfer]
     BalanceLog:
       type: object
       required: [ID, UserID, Amount, BalanceAfter, Source, OperatorID, CreatedAt]
@@ -7944,3 +8226,144 @@ components:
         org_id: { type: integer, format: int64 }
         user_id: { type: integer, format: int64 }
         prev_used_millis: { type: integer, format: int64, description: 重置前累计已用额（毫分；审计行 amount 记此值） }
+
+    # ---- 组织 owner 面（P4）与成员本人面（P4）----
+    OrgOwnerSummary:
+      type: object
+      required: [organization, wallet, member_count, pending_invites]
+      description: >-
+        owner 可见的组织摘要：组织行 + 钱包（余额/应收）+ 成员数与 pending 邀请数。
+        **成员面看不到这些**（`/api/user/me/org` 的字段白名单是结构性的，K10）。
+      properties:
+        organization: { $ref: '#/components/schemas/Organization' }
+        wallet: { $ref: '#/components/schemas/OrganizationWallet' }
+        member_count: { type: integer, format: int64, description: active 成员数（不含 removed 行） }
+        pending_invites: { type: integer, format: int64, description: pending 邀请数（含已过期但未落终态的行） }
+    OrgPatch:
+      type: object
+      required: [name]
+      description: owner 可编辑字段（当前只有 name）。**故意不含 status**——禁停/启用是管理面 kill switch，不是 owner 权限。
+      properties:
+        name: { type: string, minLength: 1, maxLength: 64 }
+    OrgRosterMember:
+      type: object
+      required: [user_id, email, role, use_org_balance, fallback_personal, spend_limit_millis, spend_used_millis, usage_count, spent_millis]
+      description: >-
+        成员 roster 行。`usage_count`/`spent_millis` **只统计该成员在本组织的付款**
+        （`payer_kind='org' AND payer_id=本组织`）——绝不暴露成员个人消费。
+      properties:
+        user_id: { type: integer, format: int64 }
+        email: { type: string }
+        role: { type: string, enum: [owner, member] }
+        use_org_balance: { type: boolean }
+        fallback_personal: { type: boolean }
+        spend_limit_millis: { type: integer, format: int64, minimum: 0, description: 额度上限（毫分；0 = 不限） }
+        spend_used_millis: { type: integer, format: int64, minimum: 0 }
+        usage_count: { type: integer, format: int64, description: 组织付款的用量行数（现存分区） }
+        spent_millis: { type: integer, format: int64, description: 组织付款的累计成本（毫分，现存分区） }
+    OrgRosterResponse:
+      type: object
+      required: [members]
+      properties:
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/OrgRosterMember' }
+    OrgMemberRemoval:
+      type: object
+      required: [user_id, status]
+      properties:
+        user_id: { type: integer, format: int64 }
+        status: { type: string, enum: [removed], description: 软删后行仍在（保留历史与在途结算） }
+    OrgInvite:
+      type: object
+      required: [id, email, status, expires_at, created_at]
+      description: 邀请行（`org_invites`）。**永不回显 token**——库内只有 sha256 哈希，明文只在邮件里。
+      properties:
+        id: { type: integer, format: int64 }
+        email: { type: string, description: email_normalized（折叠后的登录邮箱） }
+        status: { type: string, enum: [pending, accepted, declined, revoked, expired] }
+        expires_at: { type: string, format: date-time }
+        accepted_at: { type: string, format: date-time, nullable: true }
+        invited_by: { type: integer, format: int64, description: 发起邀请的 owner user_id }
+        created_at: { type: string, format: date-time }
+    OrgInviteList:
+      type: object
+      required: [invites]
+      properties:
+        invites:
+          type: array
+          items: { $ref: '#/components/schemas/OrgInvite' }
+    OrgInviteCreate:
+      type: object
+      required: [email]
+      properties:
+        email: { type: string, maxLength: 254, description: 被邀请邮箱（服务端折叠存储；未注册邮箱也可邀请） }
+    OrgInviteCreated:
+      type: object
+      required: [invite, email_sent]
+      properties:
+        invite: { $ref: '#/components/schemas/OrgInvite' }
+        email_sent: { type: boolean, description: false = 邮件投递失败（邀请仍有效，可 resend；请求不阻断） }
+    OrgTransferRequest:
+      type: object
+      required: [direction, amount_millis, request_key]
+      properties:
+        direction: { type: string, enum: [in, out], description: in = 个人余额 → 组织（先抵应收）；out = 组织 → 成员/自己 }
+        amount_millis: { type: integer, format: int64, minimum: 1, description: 金额（毫分，> 0） }
+        request_key: { type: string, minLength: 1, maxLength: 64, description: 幂等键（**必填**；作用域 org_id；重放返回原结果且不双记） }
+        target_user_id: { type: integer, format: int64, nullable: true, description: out 的收款成员（缺省 = 调用者自己；必须是本组织 active 成员，否则 404）；in 忽略（只允许缺省/调用者自己） }
+        memo: { type: string, nullable: true, maxLength: 200 }
+    OrgTransferResult:
+      type: object
+      required: [direction, amount_millis, target_user_id, org_wallet, user_balance_millis, duplicated]
+      properties:
+        direction: { type: string, enum: [in, out] }
+        amount_millis: { type: integer, format: int64 }
+        target_user_id: { type: integer, format: int64, description: out = 收款成员；in = 调用者自己 }
+        org_wallet: { $ref: '#/components/schemas/OrganizationWallet' }
+        user_balance_millis: { type: integer, format: int64, description: 被改动的**个人**余额后态（in = 调用者；out = 目标成员） }
+        duplicated: { type: boolean, description: true = request_key 重放，本次未动账 }
+    MyOrgMembership:
+      type: object
+      required: [role, use_org_balance, fallback_personal, spend_limit_millis, spend_used_millis]
+      description: >-
+        成员**本人面**的字段白名单（K10）：只有 role 与自己的付款/额度事实。
+        **不含** org_id、组织余额、应收、其它成员、owner 的审计/邀请。
+      properties:
+        role: { type: string, enum: [owner, member] }
+        use_org_balance: { type: boolean }
+        fallback_personal: { type: boolean }
+        spend_limit_millis: { type: integer, format: int64, minimum: 0 }
+        spend_used_millis: { type: integer, format: int64, minimum: 0 }
+    MyInvitation:
+      type: object
+      required: [org_name, status, expires_at, created_at]
+      description: 发给我的邀请（不暴露邀请 id 与 token；accept/decline 用邮件里的 token）。
+      properties:
+        org_name: { type: string }
+        status: { type: string, enum: [pending, accepted, declined, revoked, expired] }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+    MyInvitationList:
+      type: object
+      required: [invitations]
+      properties:
+        invitations:
+          type: array
+          items: { $ref: '#/components/schemas/MyInvitation' }
+    MyInvitationToken:
+      type: object
+      required: [token]
+      properties:
+        token: { type: string, minLength: 1, maxLength: 128, description: 邀请邮件里的明文 token（库内只存 sha256） }
+    MyInvitationAcceptance:
+      type: object
+      required: [org_name, role]
+      properties:
+        org_name: { type: string }
+        role: { type: string, enum: [member], description: 邀请恒为 member（邀请表不存 role 列） }
+    MyInvitationDeclineResult:
+      type: object
+      required: [org_name]
+      properties:
+        org_name: { type: string }

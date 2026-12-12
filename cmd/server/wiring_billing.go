@@ -128,7 +128,9 @@ func newBillingFace(d billingDeps) *billingFace {
 	bwCooldown, mailW := d.cooldown, d.mailW
 	f := &billingFace{}
 
-	auth := proxy.NewAuth(repos.Keys, repos.Users, repos.ManagementKeys, log, cfg.Billing.Enabled)
+	// P4：同时注入组织 membership 装载源（membership 快照随既有 Auth.Reload 刷新；
+	// K9 的授权读面零 DB）。非组织部署也照常装载（空表 = 空快照，零额外语义）。
+	auth := proxy.NewAuthWithMembership(repos.Keys, repos.Users, repos.ManagementKeys, repos.Orgs, log, cfg.Billing.Enabled)
 	f.auth = auth
 	clients := aiclient.NewFactory(hc, aiclient.Config{
 		UpstreamTimeout:       cfg.Proxy.UpstreamTimeout,

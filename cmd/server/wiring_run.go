@@ -26,6 +26,7 @@ import (
 	"github.com/is7qin/c3api/internal/config"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/handler"
+	orgapi "github.com/is7qin/c3api/internal/handler/org"
 	paymentapi "github.com/is7qin/c3api/internal/handler/payment"
 	"github.com/is7qin/c3api/internal/handler/paymentadmin"
 	userapi "github.com/is7qin/c3api/internal/handler/user"
@@ -285,6 +286,10 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	// （errlog_classifier_wiring_test.go 把它钉成结构事实）。
 	var errLogRules userapi.ErrLogClassifier = errLogClassifier{engine: ruleEngine}
 	userHandler := userapi.Router(svc, iss, auth, errLogRules, log, userapi.Features{Supplier: cfg.Supplier.Enabled})
+	// 组织 owner 面（P4，第 6 个生成包）：绝对路径 /api/user/org/*，整组 RequireIdentity +
+	// RequireOrgOwner（零值 OrgScope 拒绝；越域 404）。`auth` 同时实现 SnapshotProvider
+	// 与 OrgMembershipProvider（membership 快照随既有 Auth.Reload 刷新，K9 读路径零 DB）。
+	orgHandler := orgapi.Router(svc, iss, auth, auth)
 	// 支付公开回调面（/api/payment/*，spec §7-2）：**无身份鉴权**（网关不带 JWT），
 	// 由 server.go 挂在非 admin 鉴权组；协议真伪由 provider 验签判定，入账只经
 	// svc.CompleteOrder。同一份 providers 装配同时给 service（注册表）与本包
@@ -466,6 +471,7 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 		MaxHeaderBytes:      cfg.Server.MaxHeaderBytes,
 		AdminHandler:        h.Router(),
 		UserHandler:         userHandler,
+		OrgHandler:          orgHandler,
 		SupplierHandler:     supplierHandler,
 		PaymentHandler:      paymentHandler,
 		PaymentAdminHandler: paymentAdminHandler,

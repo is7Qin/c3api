@@ -69,6 +69,9 @@ var cmdServerInternalImports = []string{
 	wiringModulePath + "/internal/discovery",
 	wiringModulePath + "/internal/domain",
 	wiringModulePath + "/internal/handler",
+	// P4：组织 owner 面是第 6 个 oapi-codegen 生成包（整组 OrgScope，绝对路径
+	// /api/user/org/*）；装配根构造它并交给 server.Options.OrgHandler。
+	wiringModulePath + "/internal/handler/org",
 	wiringModulePath + "/internal/handler/payment",
 	wiringModulePath + "/internal/handler/paymentadmin",
 	wiringModulePath + "/internal/handler/user",

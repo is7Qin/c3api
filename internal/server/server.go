@@ -38,6 +38,10 @@ type Options struct {
 	Ready        ReadyFunc
 	AdminHandler http.Handler // 已挂 /api/admin/* 路由
 	UserHandler  http.Handler // 已挂 /api/user/* 路由（内部完成公开/身份分流）
+	// OrgHandler 组织 owner 面（/api/user/org/*，spec 2026-12-12-org-shared-balance
+	// §9.1 P4）：独立生成包（tag org）+ 整组 OrgScope（RequireIdentity → RequireOrgOwner，
+	// 越域 404）。path 是**绝对**路径、无 BaseURL。nil = 不挂载。
+	OrgHandler http.Handler
 	// SupplierHandler 供应商面（/api/user/supplier/*）：RequireJWT + 快照基
 	// RequireRole(supplier|platform_admin) + 作用域注入 + **契约生成路由**
 	// （openapi 里 tag `supplier` 的 path；未登记者未注册 ⇒ 404），账号/分组(只读)/
@@ -141,6 +145,12 @@ func NewServer(opts Options) *Server {
 	// （handler.NewSupplierSurface）。
 	if opts.SupplierHandler != nil {
 		r.Handle("/api/user/supplier/*", opts.SupplierHandler)
+	}
+	// 组织 owner 面（/api/user/org/*，P4）：比 /api/user/* 更具体的静态前缀（chi 路由树
+	// 最长静态优先；仍按 supplier 先例**先**注册，不靠隐式树语义）。整组鉴权在
+	// OrgHandler 内部完成（RequireIdentity → RequireOrgOwner）。
+	if opts.OrgHandler != nil {
+		r.Handle("/api/user/org/*", opts.OrgHandler)
 	}
 	// /api/user 组：内部完成公开（register/login）与 JWT 保护分流。
 	if opts.UserHandler != nil {

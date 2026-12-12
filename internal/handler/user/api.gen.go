@@ -77,6 +77,26 @@ const (
 	ManagementKeyStatusDisabled ManagementKeyStatus = "disabled"
 )
 
+// Defines values for MyInvitationStatus.
+const (
+	MyInvitationStatusAccepted MyInvitationStatus = "accepted"
+	MyInvitationStatusDeclined MyInvitationStatus = "declined"
+	MyInvitationStatusExpired  MyInvitationStatus = "expired"
+	MyInvitationStatusPending  MyInvitationStatus = "pending"
+	MyInvitationStatusRevoked  MyInvitationStatus = "revoked"
+)
+
+// Defines values for MyInvitationAcceptanceRole.
+const (
+	MyInvitationAcceptanceRoleMember MyInvitationAcceptanceRole = "member"
+)
+
+// Defines values for MyOrgMembershipRole.
+const (
+	MyOrgMembershipRoleMember MyOrgMembershipRole = "member"
+	MyOrgMembershipRoleOwner  MyOrgMembershipRole = "owner"
+)
+
 // Defines values for OrderStatus.
 const (
 	OrderStatusClosed  OrderStatus = "closed"
@@ -134,9 +154,9 @@ const (
 
 // Defines values for GetUserOrdersParamsStatus.
 const (
-	GetUserOrdersParamsStatusClosed  GetUserOrdersParamsStatus = "closed"
-	GetUserOrdersParamsStatusPaid    GetUserOrdersParamsStatus = "paid"
-	GetUserOrdersParamsStatusPending GetUserOrdersParamsStatus = "pending"
+	Closed  GetUserOrdersParamsStatus = "closed"
+	Paid    GetUserOrdersParamsStatus = "paid"
+	Pending GetUserOrdersParamsStatus = "pending"
 )
 
 // Defines values for GetUserRedemptionsParamsOrder.
@@ -495,6 +515,56 @@ type ManagementKeyUpdate struct {
 	Name   *string              `json:"name,omitempty"`
 	Status *ManagementKeyStatus `json:"status,omitempty"`
 }
+
+// MyInvitation 发给我的邀请（不暴露邀请 id 与 token；accept/decline 用邮件里的 token）。
+type MyInvitation struct {
+	CreatedAt time.Time          `json:"created_at"`
+	ExpiresAt time.Time          `json:"expires_at"`
+	OrgName   string             `json:"org_name"`
+	Status    MyInvitationStatus `json:"status"`
+}
+
+// MyInvitationStatus defines model for MyInvitation.Status.
+type MyInvitationStatus string
+
+// MyInvitationAcceptance defines model for MyInvitationAcceptance.
+type MyInvitationAcceptance struct {
+	OrgName string `json:"org_name"`
+
+	// Role 邀请恒为 member（邀请表不存 role 列）
+	Role MyInvitationAcceptanceRole `json:"role"`
+}
+
+// MyInvitationAcceptanceRole 邀请恒为 member（邀请表不存 role 列）
+type MyInvitationAcceptanceRole string
+
+// MyInvitationDeclineResult defines model for MyInvitationDeclineResult.
+type MyInvitationDeclineResult struct {
+	OrgName string `json:"org_name"`
+}
+
+// MyInvitationList defines model for MyInvitationList.
+type MyInvitationList struct {
+	Invitations []MyInvitation `json:"invitations"`
+}
+
+// MyInvitationToken defines model for MyInvitationToken.
+type MyInvitationToken struct {
+	// Token 邀请邮件里的明文 token（库内只存 sha256）
+	Token string `json:"token"`
+}
+
+// MyOrgMembership 成员**本人面**的字段白名单（K10）：只有 role 与自己的付款/额度事实。 **不含** org_id、组织余额、应收、其它成员、owner 的审计/邀请。
+type MyOrgMembership struct {
+	FallbackPersonal bool                `json:"fallback_personal"`
+	Role             MyOrgMembershipRole `json:"role"`
+	SpendLimitMillis int64               `json:"spend_limit_millis"`
+	SpendUsedMillis  int64               `json:"spend_used_millis"`
+	UseOrgBalance    bool                `json:"use_org_balance"`
+}
+
+// MyOrgMembershipRole defines model for MyOrgMembership.Role.
+type MyOrgMembershipRole string
 
 // OrderStatus 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
 type OrderStatus string
@@ -1082,6 +1152,12 @@ type PostUserManagementKeysJSONRequestBody = ManagementKeyCreate
 // PutUserManagementKeysIdJSONRequestBody defines body for PutUserManagementKeysId for application/json ContentType.
 type PutUserManagementKeysIdJSONRequestBody = ManagementKeyUpdate
 
+// PostUserMeInvitationsAcceptJSONRequestBody defines body for PostUserMeInvitationsAccept for application/json ContentType.
+type PostUserMeInvitationsAcceptJSONRequestBody = MyInvitationToken
+
+// PostUserMeInvitationsDeclineJSONRequestBody defines body for PostUserMeInvitationsDecline for application/json ContentType.
+type PostUserMeInvitationsDeclineJSONRequestBody = MyInvitationToken
+
 // PostUserOrdersJSONRequestBody defines body for PostUserOrders for application/json ContentType.
 type PostUserOrdersJSONRequestBody = CreateOrderRequest
 
@@ -1162,6 +1238,18 @@ type ServerInterface interface {
 	// 更新管理 key（name/status；仅本人；disabled 即时 401 可再启用）
 	// (PUT /api/user/management-keys/{id})
 	PutUserManagementKeysId(w http.ResponseWriter, r *http.Request, id int64)
+	// 发给我的 pending 邀请（按登录邮箱匹配；含 org_name/过期时刻）
+	// (GET /api/user/me/invitations)
+	GetUserMeInvitations(w http.ResponseWriter, r *http.Request)
+	// 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404）
+	// (POST /api/user/me/invitations/accept)
+	PostUserMeInvitationsAccept(w http.ResponseWriter, r *http.Request)
+	// 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404）
+	// (POST /api/user/me/invitations/decline)
+	PostUserMeInvitationsDecline(w http.ResponseWriter, r *http.Request)
+	// 我的组织成员身份（字段白名单；无组织 ⇒ 404）
+	// (GET /api/user/me/org)
+	GetUserMeOrg(w http.ResponseWriter, r *http.Request)
 	// 可见分组的可路由模型及其价格（只读快照投影；展示基底价与全部条件变体，最终价由用户按有效倍率自算）
 	// (GET /api/user/models)
 	GetUserModels(w http.ResponseWriter, r *http.Request)
@@ -1345,6 +1433,30 @@ func (_ Unimplemented) DeleteUserManagementKeysId(w http.ResponseWriter, r *http
 // 更新管理 key（name/status；仅本人；disabled 即时 401 可再启用）
 // (PUT /api/user/management-keys/{id})
 func (_ Unimplemented) PutUserManagementKeysId(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 发给我的 pending 邀请（按登录邮箱匹配；含 org_name/过期时刻）
+// (GET /api/user/me/invitations)
+func (_ Unimplemented) GetUserMeInvitations(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404）
+// (POST /api/user/me/invitations/accept)
+func (_ Unimplemented) PostUserMeInvitationsAccept(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404）
+// (POST /api/user/me/invitations/decline)
+func (_ Unimplemented) PostUserMeInvitationsDecline(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 我的组织成员身份（字段白名单；无组织 ⇒ 404）
+// (GET /api/user/me/org)
+func (_ Unimplemented) GetUserMeOrg(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -1975,6 +2087,62 @@ func (siw *ServerInterfaceWrapper) PutUserManagementKeysId(w http.ResponseWriter
 	handler.ServeHTTP(w, r)
 }
 
+// GetUserMeInvitations operation middleware
+func (siw *ServerInterfaceWrapper) GetUserMeInvitations(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserMeInvitations(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostUserMeInvitationsAccept operation middleware
+func (siw *ServerInterfaceWrapper) PostUserMeInvitationsAccept(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostUserMeInvitationsAccept(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostUserMeInvitationsDecline operation middleware
+func (siw *ServerInterfaceWrapper) PostUserMeInvitationsDecline(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostUserMeInvitationsDecline(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetUserMeOrg operation middleware
+func (siw *ServerInterfaceWrapper) GetUserMeOrg(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserMeOrg(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetUserModels operation middleware
 func (siw *ServerInterfaceWrapper) GetUserModels(w http.ResponseWriter, r *http.Request) {
 
@@ -2593,6 +2761,18 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Put(options.BaseURL+"/api/user/management-keys/{id}", wrapper.PutUserManagementKeysId)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/me/invitations", wrapper.GetUserMeInvitations)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/user/me/invitations/accept", wrapper.PostUserMeInvitationsAccept)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/user/me/invitations/decline", wrapper.PostUserMeInvitationsDecline)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/me/org", wrapper.GetUserMeOrg)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/models", wrapper.GetUserModels)

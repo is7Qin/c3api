@@ -4,10 +4,12 @@
 
 package handler
 
-// 管理面（/admin）：排除 user / supplier / payment / payment-admin 四个**非本包**
+// 管理面（/admin）：排除 user / supplier / payment / payment-admin / org 五个**非本包**
 // 的 tag（/ops/workers 运维观测并入管理面，tags: [ops] 正常生成；支付订单 tags:
 // [orders] 也属于管理面——paths 不带 /api/admin 前缀——故正常生成）。生成到本包。
-//go:generate go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.4.1 -generate types,chi-server -exclude-tags user,supplier,payment,payment-admin -package handler -o api.gen.go ../../openapi/openapi.yaml
+// ⚠ 排除表漏一个 non-admin tag ⇒ 该 tag 的端点被生成进本包（编译期缺实现 / 管理面
+// 静默多出非管理端点）。`org` 是 P4 的第 6 个生成包（只装 /api/user/org/*），必须排除。
+//go:generate go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.4.1 -generate types,chi-server -exclude-tags user,supplier,payment,payment-admin,org -package handler -o api.gen.go ../../openapi/openapi.yaml
 // 用户面（/user）：仅 user tag；独立包（共享 schema 类型在各自包内不冲突）。
 //go:generate go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.4.1 -generate types,chi-server -include-tags user -package user -o user/api.gen.go ../../openapi/openapi.yaml
 // 供应商面（/api/user/supplier）：仅 supplier tag；独立包——该 tag 的 path 一律写
@@ -27,3 +29,11 @@ package handler
 // **不带** /api/admin 前缀（同 orders），但账户/渠道 CRUD 与订单运维面解耦，故单独
 // 生成到 paymentadmin 包（server.go 以管理面鉴权组挂载；默认不进主 handler 包）。
 //go:generate go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.4.1 -generate types,chi-server -include-tags payment-admin -package paymentadmin -o paymentadmin/api.gen.go ../../openapi/openapi.yaml
+// 组织 owner 面（/api/user/org/*）：仅 org tag；独立包（第 6 个生成包）——该 tag 的
+// path 一律写**绝对路径**（无独立 BaseURL，HandlerWithOptions 直接用 spec 路径，与
+// user 面包同款）。**结构边界**：一个 handler 一个鉴权模型——整组 `auth.OrgScope`
+// （零值拒绝 + 路径前缀即授权，零逐路由白名单；K10）。成员本人面 `/api/user/me/*`
+// **不**进本包（进既有 user tag）：两个前缀分开是结构性的，混在一起必然要靠白名单豁免。
+// 管理面组织端点（tags: [organizations]）留在 admin tag/包，**不要**塞进来——相对路径
+// 与绝对路径不能同包共存。
+//go:generate go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.4.1 -generate types,chi-server -include-tags org -package org -o org/api.gen.go ../../openapi/openapi.yaml
