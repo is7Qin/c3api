@@ -213,6 +213,15 @@ func Head() (version int64, phase string) {
 //     一个部分索引。0018 同样是 0013 contract 之后的连续 expand ⇒ `DBContract`
 //     仍停在 13、`DBHead` 前进到 18；兼容判定 `db_contract == binary_contract`
 //     不变（见 Verify）。
+//   - 19 = `0019_org_invites`（`org_invites` / `org_audit_log` 两表 + 三个索引；
+//     spec 2026-12-12-org-shared-balance §4.5，P4）。判据与 7/8/9/16 同型：两表是
+//     raw SQL 面（**不建 ent 实体**），ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
+//     请求路径真的读写这些结构：`/api/user/org/invites*` 与
+//     `/api/user/me/invitations*` 读写 `org_invites`；转账/成员软删/额度重置/
+//     组织改名在事务内写 `org_audit_log`（审计行是资金命令的唯一 actor 事实）。
+//     head<19 的库上就是 42P01 ⇒ 必须启动门拦成 readonly。
+//     0019 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
+//     `DBHead` 前进到 19；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -221,7 +230,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 18
+const RequiredVersion int64 = 19
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -251,9 +260,11 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0017" 是 0017 跑完时的历史冻结 shape（0001 … 0017：0017 的 usage_logs 付款
 //     主体两列 payer_kind / payer_id + 一条合并的 NOT VALID CHECK
 //     usage_logs_payer_check）。
-//   - "0018" 是当前 head 的完整 shape（0001 … 0018：0018 的组织资金面两表
+//   - "0018" 是 0018 跑完时的历史冻结 shape（0001 … 0018：0018 的组织资金面两表
 //     org_wallets / org_balance_logs + org_members 的付款开关/额度四列 + 组织车道
 //     部分索引 usagelog_org_unbilled_id + 0017 那条 CHECK 已 VALIDATE）。
+//   - "0019" 是当前 head 的完整 shape（0001 … 0019：0019 的组织邀请
+//     org_invites + 组织审计 org_audit_log 两表与三个索引）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -413,7 +424,7 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0013" 历史冻结、"0015"/"0016" 历史冻结、"0017" 当前 head；
+	// "0003" … "0013" 历史冻结、"0015" … "0018" 历史冻结、"0019" 当前 head；
 	// "0012"/"0014" 不冻结快照文件，中间形状由 runner_pg_test 的
 	// `Up(Target:12)` / `Up(Target:14)` 捕获）：账本空 + 有 schema 时，当前 catalog
 	// 必须与该快照逐对象相等。

@@ -206,11 +206,32 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	at0017, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
+	// 再升一步到 **Target=18**（组织资金面：两表 + 成员四列 + 组织车道部分索引 + 0017
+	// 那条 CHECK 的 VALIDATE）：at0018 是 0019 的 down 唯一可比的锚。
+	_, err = Up(ctx, db, UpOptions{Target: 18})
+	require.NoError(t, err)
+	at0018, err := Inspect(ctx, db)
+	require.NoError(t, err)
+
 	_, err = Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	require.NotEmpty(t, catalog.Missing(atExpand12, atHead), "前提：0013 真的删了对象")
+
+	// —— down 段（负三）：回滚 0019（组织邀请/审计两表，纯 expand）⇒ 逐字节回到 at0018
+	// （down 只 DROP 表，索引/序列随表消失，既有对象一个都不动）——
+	rolled19, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled19.Rolled, 1)
+	require.Equal(t, int64(19), rolled19.Rolled[0].Version, "回滚的是 0019")
+	for _, table := range []string{"org_invites", "org_audit_log"} {
+		require.False(t, relationExists(t, db, table), "0019 的 down 必须删掉 %s", table)
+	}
+	after0019, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, at0018.Static, after0019.Static,
+		"0019 的 down 必须把 catalog 逐字节复原到 at0018")
 
 	// —— down 段（负二）：回滚 0018（组织资金面）⇒ 与 at0017 **同形**（VALIDATE 不可逆，
 	// 只忽略 validated= 位：0018 的 VALIDATE 让 usage_logs_payer_check 的 convalidated
@@ -306,7 +327,7 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM public.probe_rules`).Scan(&n))
 	require.Equal(t, 1, n)
 
-	// 回滚之后还能再升上去（contract 可重复执行，0012/0014/0015/0016/0017/0018 的加列也随之重放）。
+	// 回滚之后还能再升上去（contract 可重复执行，0012/0014/0015/0016/0017/0018/0019 的加列也随之重放）。
 	_, err = Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	again, err := Inspect(ctx, db)

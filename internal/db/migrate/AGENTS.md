@@ -82,15 +82,31 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   当前形状由 `repository/partition.go` 的 bootstrap-only 幂等 ALTER 补齐，与迁移文本
   逐字互锚在 `TestUsageLogBootstrapAltersMatchMigrations`）。原编号 0013，同样因撞车
   重编号为 0015（内容不变）。
-- **`RequiredVersion` 已抬到 18**（0014 的 price_entries 列 + 0015 的 usage_logs 两列 +
+- **`RequiredVersion` 已抬到 19**（0014 的 price_entries 列 + 0015 的 usage_logs 两列 +
   0016 的组织政策轴三表 + 0017 的 usage_logs 付款主体两列 + 0018 的组织资金面两表/
-  成员四列/组织车道索引都是请求路径/启动装配期真的读写）。`head<18` 的库一律启动门判
-  readonly（安全态，`-migrate up` 重跑补齐）。
-  **`DBContract` 停在 13**：0014/0015/0016/0017/0018 都是 0013 contract 之后的连续
-  expand ⇒ `DBContract=13 ≠ DBHead=18`，兼容判定 `db_contract == binary_contract` 不变；
-  head 快照是 `testdata/0018.catalog.txt`（0014 的中间形状不冻结文件，由
-  `runner_pg_test.go` 的 `Up(Target:14)` 捕获；0015/0016/0017 的形状自本版起成为
+  成员四列/组织车道索引 + 0019 的组织邀请/审计两表都是请求路径/启动装配期真的读写）。
+  `head<19` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
+  **`DBContract` 停在 13**：0014/0015/0016/0017/0018/0019 都是 0013 contract 之后的连续
+  expand ⇒ `DBContract=13 ≠ DBHead=19`，兼容判定 `db_contract == binary_contract` 不变；
+  head 快照是 `testdata/0019.catalog.txt`（0014 的中间形状不冻结文件，由
+  `runner_pg_test.go` 的 `Up(Target:14)` 捕获；0015/0016/0017/0018 的形状自本版起成为
   **历史冻结**快照，down 链按它们比对）。
+- 0019（`org_invites`，**expand**）建组织 owner 面全量的两张 raw SQL 表
+  `org_invites` / `org_audit_log`（spec 2026-12-12-org-shared-balance §4.5 / §9.3，P4）。
+  与 0007/0009/0016/0018 同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒
+  水位是唯一保证。**为什么抬水位**：`/api/user/org/invites*` 与
+  `/api/user/me/invitations*` 读写 `org_invites`；转账/成员软删/额度重置/组织改名在
+  事务内写 `org_audit_log`（资金命令的唯一 actor 事实）。head<19 的库上就是 42P01。
+  三条结构约束：`org_invites_token_hash` 唯一索引（**按 token accept** —— 按自增 id
+  accept 等于枚举即抢他人邀请，review-authz S3）；部分唯一
+  `org_invites_pending (org_id, email_normalized) WHERE status='pending'`（resend 复用
+  行、并发重复邀请撞 23505 ⇒ 409）；`org_audit_log_request_key` 部分唯一
+  （`(org_id, request_key) WHERE request_key IS NOT NULL`，转账幂等作用域）。
+  `org_invites` **不存 role 列**（邀请恒为 member：消灭「造 owner 邀请」的越权面，
+  也免掉一个值域枚举的 contract 债）；`org_audit_log.action` 是**形状** CHECK
+  （`^[a-z_]{1,32}$`），词表由 `domain.OrgAuditAction*` 常量收敛（与
+  `org_balance_logs.kind` 同一纪律）。两表都是普通表 `relkind='r'`，**不**入
+  `catalog.PartitionParents`。
 - 0016（`org_policy`，**expand**）建组织政策轴三表 `organizations` / `org_members` /
   `org_group_assignments`（spec 2026-12-12-org-shared-balance §4.2，P1）。与 0007/0009
   同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
