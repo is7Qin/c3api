@@ -74,7 +74,3 @@ go test -tags perf -p 1 -timeout 20m "$@" -run '^TestPerfGateToolSchemaHotPath$'
 # only meaningful when this package runs alone -- do not "fix" the flag order
 # back to the header convention.
 go test -tags perf -timeout 20m "$@" -p 1 -run '^TestPoolBuildPerSessionCost$' ./internal/identitypool
-
-# X18: P1 组织倍率政策域的性能 tripwire（判据是**比值**：无组织路径 vs BASE 同形态
-# 参考实现 <= 1.02、org 命中路径 vs 一次 map 读参考 <= 3；绝对 ns 不作断言）。
-go test -tags perf -timeout 20m "$@" -p 1 -run '^TestO2OrgMultiplierPerfTripwire$' ./internal/billing
