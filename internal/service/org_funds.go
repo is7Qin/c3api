@@ -46,11 +46,17 @@ import (
 )
 
 const (
-	// orgFundsAmountMax 单笔资金操作上限（**单位**，1e12 单位 = $1000：单位变更
-	// 1e-5 → 1e-9 USD 后同一数字的美元语义小了 1e4 倍，而本常量刻意不改数值——
-	// 它的作用只是防溢出/手滑巨款，不是业务额度；收紧一侧是 fail-closed）。
-	// balance/amount 在 int64 内安全相加（1e12 + 1e12 ≪ MaxInt64）。
-	orgFundsAmountMax int64 = 1_000_000_000_000
+	// orgFundsAmountMax 单笔资金操作 / 转账金额 / 成员额度上限（**单位**）：
+	// 10_000_000_000_000_000 单位 ÷ domain.MoneyUnitsPerUSD(1e9) = **$10,000,000**。
+	// 美元语义随单位变更恢复：旧毫分口径 1e12 毫分 = $1e7；单位从 1e-5 USD 抬到
+	// 1e-9 USD 后，同一 USD 金额的数字大了 1e4 倍，所以上限从 1e12 抬到 1e16
+	// （保持数值不动会把单笔上限悄悄压到 $1000 = 功能退化，不是 fail-closed 安全）。
+	// 作用只是防手滑巨款 / 防溢出，**不是业务额度**（不是单笔限额策略）。
+	// 四个校验点共用（钱包 credit/debit/write-off、转账金额、成员 SpendLimitMillis
+	// 两处）：语义相同 —— 都是「钱/额度必须落在 int64 可安全相加的量级」，
+	// 拆成两个常量只会多出一处需要同步的真相。
+	// int64 安全：1e16 + 1e16 = 2e16 ≪ MaxInt64 ≈ 9.22e18（约 460 倍余量）。
+	orgFundsAmountMax int64 = 10_000_000_000_000_000 // = 1e16 单位 = $10,000,000
 	// orgFundsRequestKeyMax / orgFundsMemoMax 与 org_balance_logs 列宽一致。
 	orgFundsRequestKeyMax = 64
 	orgFundsMemoMax       = 200

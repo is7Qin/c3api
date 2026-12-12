@@ -15,7 +15,7 @@ package org
 // 非成员 / 未登录）在到达本文件之前就是 404/401（`auth.OrgScope` 零值拒绝，
 // 没有逐路由白名单）。组织 id 来自 OrgScope，**不**从请求里读——owner 只能看自己的组织。
 //
-// 本层只做搬运：金额一律毫分（int64）；`days` 的运行时上限判定在 service
+// 本层只做搬运：金额一律「单位」（int64，1 USD = 1e9 单位）；`days` 的运行时上限判定在 service
 // （超 `usage.stats_retention_days` ⇒ 400 + `max_days`，K17）。用量读聚合桶
 // （K15：不触达 usage_logs）。报表纯只读，不写任何 org 表。
 //

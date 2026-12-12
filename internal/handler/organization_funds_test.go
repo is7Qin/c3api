@@ -39,7 +39,7 @@ func TestAdminOrganizationFundsHTTP(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, "create: %s", rec.Body.String())
 	seedOrgFunds(store)
 
-	// ① 钱包读：200 + 金额原样（毫分，不做换算）；组织缺失 → 404。
+	// ① 钱包读：200 + 金额原样（单位，不做换算）；组织缺失 → 404。
 	rec = do(http.MethodGet, "/api/admin/organizations/1/wallet", "")
 	require.Equal(t, http.StatusOK, rec.Code, "wallet: %s", rec.Body.String())
 	var wallet OrganizationWallet
@@ -68,8 +68,12 @@ func TestAdminOrganizationFundsHTTP(t *testing.T) {
 	require.Equal(t, int64(130), mut.Wallet.Balance, "重放不得二次入账")
 	rec = do(http.MethodPost, "/api/admin/organizations/1/wallet/credit", `{"amount_millis":0}`)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
-	rec = do(http.MethodPost, "/api/admin/organizations/1/wallet/credit", `{"amount_millis":999999999999999}`)
-	require.Equal(t, http.StatusBadRequest, rec.Code, "超过单笔上限 ⇒ 400")
+	// 单笔上限 = $10,000,000 = 1e16 单位（money-unit-scale 后同一 USD 金额的数字 ×1e4）。
+	// 旧用例的 999999999999999（≈$1,000,000 单位）在新口径下是**合法金额**——它只
+	// 能证明「旧上限还在」，正是本单要消灭的功能退化，所以这里改成真正的越界值。
+	rec = do(http.MethodPost, "/api/admin/organizations/1/wallet/credit",
+		`{"amount_millis":10000000000000001}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, "超过单笔上限（1e16 单位 = $10M）⇒ 400")
 
 	// ③ 扣款：余额不足 → 409；足额 → 200。
 	rec = do(http.MethodPost, "/api/admin/organizations/1/wallet/debit", `{"amount_millis":999999}`)

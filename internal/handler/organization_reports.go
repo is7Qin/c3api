@@ -10,7 +10,7 @@ package handler
 // 本层只做「严格 decode（query 参数）→ service → WriteJSON」：
 //   - `days` 的运行时上限判定在 service（`usage.stats_retention_days` 同源，超出 ⇒ 400
 //     且错误体回带 `max_days`，K17）；
-//   - 金额一律毫分（int64）原样搬运，不做换算；
+//   - 金额一律「单位」（int64，1 USD = 1e9 单位）原样搬运，不做换算；
 //   - 对账/用量都是**纯只读**（service 层不写任何 org 表）。
 //
 // 契约数组字段**恒输出数组**（nil → 空数组）：required 数组不得是 null（前端直接

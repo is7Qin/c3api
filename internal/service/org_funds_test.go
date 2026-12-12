@@ -11,6 +11,7 @@ package service
 
 import (
 	"context"
+	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -83,6 +84,45 @@ func TestOrgWalletWriteValidation(t *testing.T) {
 	// 组织不存在 ⇒ 404（校验顺序：存在性在前）。
 	_, _, err = s.CreditOrgWallet(ctx, 999, 10, nil, nil, 0)
 	require.ErrorIs(t, err, ErrNotFound)
+}
+
+// TestOrgFundsAmountMaxKeepsTenMillionUSDSemantics 钉住「单笔上限随单位变更恢复
+// $10,000,000 语义」（owner 2026-12-12 裁定）：
+//
+// 远端 money-unit-scale 把最小单位从 1e-5 USD 抬到 1e-9 USD ⇒ 同一 USD 金额的数字
+// 大 1e4 倍，旧口径的 `1e12 毫分 = $1e7` 必须换成 `1e16 单位`。保持 1e12 不变会把
+// 单笔上限悄悄压成 $1000——$5,000/$50,000 级的合法组织充值/转账会被 400 挡住，
+// 那是**功能退化**，不是 fail-closed 安全。
+//
+// 判据走**真实服务路径**（不复制判据表达式）：
+//   - `$10,000 = 1e13 单位` 必须被接受（$1000 上限会误拒这种常态充值）；
+//   - `$10,000,001 > $10M` 必须在「钱」与「成员额度上限」两处都被 400 拒绝；
+//   - 上限自身远离 int64 边界（它防的是溢出，不能变成溢出源）。
+func TestOrgFundsAmountMaxKeepsTenMillionUSDSemantics(t *testing.T) {
+	ctx := context.Background()
+	require.Equal(t, int64(10_000_000), orgFundsAmountMax/domain.MoneyUnitsPerUSD,
+		"单笔上限必须等于 $10,000,000（1e16 单位 ÷ MoneyUnitsPerUSD=1e9）")
+	require.Less(t, orgFundsAmountMax+orgFundsAmountMax, int64(math.MaxInt64),
+		"上限自身必须远离 int64 边界（1e16+1e16 ≪ MaxInt64）")
+
+	// $10,000（1e13 单位）：旧口径下合法，新单位下必须仍然合法。
+	s := orgFundsTestService(t)
+	tenThousandUSD := int64(10_000) * domain.MoneyUnitsPerUSD
+	_, _, err := s.CreditOrgWallet(ctx, 1, tenThousandUSD, nil, nil, 0)
+	require.NoError(t, err, "$10,000 = 1e13 单位必须通过（$1000 上限会误拒）")
+
+	// $10,000,001（1.0000001e16 单位）> $10M：钱包写面与成员额度上限都必须 400。
+	tenMillionAndOne := int64(10_000_001) * domain.MoneyUnitsPerUSD
+	require.Greater(t, tenMillionAndOne, orgFundsAmountMax, "前提：$10,000,001 越过上限")
+	for _, amount := range []int64{tenMillionAndOne, orgFundsAmountMax + 1} {
+		s := orgFundsTestService(t)
+		_, _, err := s.CreditOrgWallet(ctx, 1, amount, nil, nil, 0)
+		require.ErrorIsf(t, err, ErrInvalidInput, "credit amount=%d（> $10M）必须 400", amount)
+	}
+	s = orgFundsTestService(t)
+	limit := tenMillionAndOne
+	_, err = s.UpdateOrgMemberFunds(ctx, 1, 2, domain.OrgMemberFundPatch{SpendLimitMillis: &limit})
+	require.ErrorIs(t, err, ErrInvalidInput, "成员额度上限与钱共用同一个 $10M 判据 ⇒ 超界 400")
 }
 
 // TestOrgWalletCreditAndReplay 充值 + request_key 幂等 + 先抵应收（fake 语义与真库同形）。

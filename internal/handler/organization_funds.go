@@ -8,7 +8,7 @@ package handler
 // §9.2 P3 行）：钱包读 / 充值 / 扣款 / 台账 / 成员开关+额度 / 额度重置。
 //
 // 本层只做「严格 decode → service → WriteJSON」，与 organizations.go 同一纪律：
-// 金额单位一律毫分（int64）原样搬运，不做任何换算（换算面只有倍率的万分数一处）。
+// 金额单位一律「单位」（int64，1 USD = 1e9 单位）原样搬运，不做任何换算（换算面只有倍率的万分数一处）。
 // 余额不足/核销超额 = 409（service.ErrConflict 经 WriteServiceErr），不新增 402
 // 哨兵（402 只存在于网关 /v1 面）。
 

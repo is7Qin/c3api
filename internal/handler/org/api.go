@@ -14,7 +14,7 @@
 // # 本层只做搬运
 //
 // 严格 decode → service → WriteJSON；余额不足/冲突 = 409、校验 = 400、越域 = 404
-// 全部来自 service 哨兵（WriteServiceErr）。金额一律毫分（int64）原样搬运。
+// 全部来自 service 哨兵（WriteServiceErr）。金额一律「单位」（int64，1 USD = 1e9 单位）原样搬运。
 package org
 
 import (
