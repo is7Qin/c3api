@@ -40,7 +40,6 @@ func chatToGeminiRequest(body []byte) ([]byte, error) {
 		dir: domain.ProtocolConvertChatToGemini,
 		b: newGeminiReq(domain.ProtocolConvertChatToGemini,
 			root.Get("model").String(), root.Get("stream").Type == gjson.True),
-		callNames: map[string]string{},
 	}
 	s.mapTop(root)
 	if err := s.mapMessages(s.messages); err != nil {
@@ -61,8 +60,10 @@ type geminiChatSource struct {
 	toolTurn bool
 	dir      domain.ProtocolConvert
 	b        *geminiReqBuilder
-	// callNames tool_call_id → 函数名（回配 functionResponse 用；唯一的配对单点）。
-	callNames map[string]string
+	// ix 工具配对索引（toolpair.go）：tool 结果 → 声明的函数名。**唯一的配对单点**，
+	// 与 chat→resp / chat→mess 共用同一实现（spec S4）；惰性构建，没有工具结果的
+	// 请求一次都不额外扫 messages。
+	ix toolPairIndex
 	// messages 顶层 `messages` 数组（mapTop 的单次遍历顺手摘出，避免再扫一遍）。
 	messages gjson.Result
 }
@@ -280,8 +281,9 @@ func (s *geminiChatSource) mapMessage(m gjson.Result) error {
 	if !m.IsObject() {
 		return nil
 	}
-	// **一次遍历**取四个键（不是四次 `Get`：每次 Get 都要把该对象重扫一遍）。
-	var role, content, toolCalls, toolCallID gjson.Result
+	// **一次遍历**取五个键（不是五次 `Get`：每次 Get 都要把该对象重扫一遍）。
+	// `name` 只有 legacy `role:"function"` 消息才有（它写的是**函数名**，不是 call id）。
+	var role, content, toolCalls, toolCallID, name gjson.Result
 	m.ForEach(func(k, v gjson.Result) bool {
 		switch k.Str {
 		case "role":
@@ -292,6 +294,8 @@ func (s *geminiChatSource) mapMessage(m gjson.Result) error {
 			toolCalls = v
 		case "tool_call_id":
 			toolCallID = v
+		case "name":
+			name = v
 		}
 		return true
 	})
@@ -318,7 +322,7 @@ func (s *geminiChatSource) mapMessage(m gjson.Result) error {
 			s.b.turn(`"user"`)
 			s.toolTurn = true
 		}
-		s.mapToolResult(toolCallID, content)
+		s.mapToolResult(toolCallID, name, content)
 		return nil
 	}
 	s.toolTurn = false
@@ -414,19 +418,18 @@ func (s *geminiChatSource) mapImage(url string) {
 	geminiInlineImage(s.b, s.dir, url)
 }
 
-// mapToolCalls assistant 的 tool_calls[] → functionCall parts，并登记
-// tool_call_id → 函数名（供后续 tool 消息回配）。
+// mapToolCalls assistant 的 tool_calls[] → functionCall parts。配对信息由
+// `toolPairIndex` 自己从 messages 里收（同一份数据只读一处，spec S4），本函数
+// **不再**顺手登记回配表。
 func (s *geminiChatSource) mapToolCalls(tcs gjson.Result) {
 	if !tcs.IsArray() {
 		return
 	}
 	tcs.ForEach(func(_, tc gjson.Result) bool {
-		var id, fn gjson.Result
+		// 只读 `function`（id 不用：配对由 toolPairIndex 统一从 messages 建）。
+		var fn gjson.Result
 		tc.ForEach(func(k, v gjson.Result) bool {
-			switch k.Str {
-			case "id":
-				id = v
-			case "function":
+			if k.Str == "function" {
 				fn = v
 			}
 			return true
@@ -444,9 +447,6 @@ func (s *geminiChatSource) mapToolCalls(tcs gjson.Result) {
 		if name.Str == "" {
 			noteReqDrop(s.dir, "tool_type")
 			return true
-		}
-		if id.Str != "" {
-			s.callNames[id.Str] = name.Str
 		}
 		s.b.partFunctionCall(name.Str, chatArgsObject(args, s.dir))
 		return true
@@ -477,12 +477,18 @@ func chatArgsObject(args gjson.Result, dir domain.ProtocolConvert) string {
 	return "{}"
 }
 
-// mapToolResult role=tool 消息 → functionResponse part（函数名按 tool_call_id 回配；
-// 找不到 ⇒ 计 `tool_result_orphan` 且不发——自造函数名会让上游把结果挂到不存在的
-// 调用上，比丢掉更难排查）。
-func (s *geminiChatSource) mapToolResult(toolCallID, content gjson.Result) {
-	name, ok := s.callNames[toolCallID.Str]
-	if !ok || name == "" {
+// mapToolResult role=tool/function 消息 → functionResponse part（函数名按
+// `tool_call_id` 回配，legacy `function` 消息按 `name`＝函数名回配；@toolpair.go）。
+//
+// 回配不到 ⇒ 计 `tool_result_orphan` 且不发——自造函数名会让上游把结果挂到不存在的
+// 调用上，比丢掉更难排查。**声明了 id 却没有函数名**的调用在 gemini 面同样无载体
+// （functionResponse 按 name 回配，不是 id），计同一个键。
+func (s *geminiChatSource) mapToolResult(toolCallID, name, content gjson.Result) {
+	ref, ok := s.ix.pairToolResult(s.messages, s.dir, toolCallID.Str, name.Str)
+	if !ok {
+		return // 未声明：已由唯一裁决点计 `tool_result_orphan`
+	}
+	if ref.name == "" {
 		noteReqDrop(s.dir, geminiReqDropToolResultOrphan)
 		return
 	}
@@ -502,7 +508,7 @@ func (s *geminiChatSource) mapToolResult(toolCallID, content gjson.Result) {
 		buf = append(buf, content.Raw...)
 		resp = string(append(buf, '}'))
 	}
-	s.b.partFunctionResponse(name, resp)
+	s.b.partFunctionResponse(ref.name, resp)
 }
 
 // hasPrefixFold ASCII 大小写无关的前缀判定（mime 与 data URL 前缀的大小写不敏感）。

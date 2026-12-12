@@ -173,6 +173,10 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 func appendChatInputItems(out []byte, msgs gjson.Result) []byte {
 	out = append(out, '[')
 	n := 0
+	// 工具配对索引（toolpair.go，spec S4）：**每请求至多一次**扫 messages，惰性——
+	// 没有工具结果的请求一次都不扫。声明在这里（而不是调用方）是为了让它跟着
+	// 遍历闭包的环境走：值语义零额外分配，`TestHotPathAllocs` 钉住。
+	var ix toolPairIndex
 	msgs.ForEach(func(_, mv gjson.Result) bool {
 		m := mv
 		if !m.IsObject() {
@@ -269,25 +273,35 @@ func appendChatInputItems(out []byte, msgs gjson.Result) []byte {
 				})
 			}
 		case r == roleTool:
-			// tool/function 消息 → function_call_output 项（call_id 取
-			// tool_call_id / name，与 map 版一致）
+			// tool/function 消息 → function_call_output 项。`call_id` 必须是**声明的**
+			// 调用 id：`tool` 消息用 tool_call_id 回配，legacy `function` 消息写的是
+			// 函数名（不是 call id）⇒ 按名回配后写声明里的 id。回配不到 ⇒ 丢弃并
+			// 计 `tool_result_orphan`（此前照发引用原文：legacy 时写的是函数名，
+			// 上游 400）。
+			legacy := rawStrEq(role.Raw, "function")
 			sh := shCToolMsg
-			if rawStrEq(role.Raw, "function") {
+			if legacy {
 				sh = shCFunctionMsg
 			}
 			if _, ok := mapsTo(dirChatToResp, sh, r); !ok {
 				return true
 			}
 			if t, hasText, _ := contentTextRaw(content); hasText {
+				idRef, nameRef := "", ""
+				if legacy {
+					nameRef = m.Get("name").Str
+				} else {
+					idRef = m.Get("tool_call_id").Str
+				}
+				ref, ok := ix.pairToolResult(msgs, domain.ProtocolConvertChatToResp, idRef, nameRef)
+				if !ok {
+					return true
+				}
 				if n > 0 {
 					out = append(out, ',')
 				}
 				n++
-				callID := strOrEmpty(m.Get("tool_call_id"))
-				if rawStrEq(role.Raw, "function") {
-					callID = strOrEmpty(m.Get("name"))
-				}
-				out = appendToolResult(out, tgtResp, callID, t, true)
+				out = appendToolResult(out, tgtResp, ref.idRaw, t, true)
 			}
 		}
 		return true

@@ -69,10 +69,17 @@ func rowCases(t *testing.T) map[direction][]rowCase {
 				[]string{`"type":"function_call"`, `"call_id":"c1"`}, nil},
 			{"c_asst_tool_custom", lit(`{"messages":[{"role":"assistant","content":"x","tool_calls":[{"id":"c1","type":"custom","custom":{"name":"CZ1","input":"i"}}]}]}`),
 				nil, []string{`CZ1`}},
-			{"c_tool_msg", lit(`{"messages":[{"role":"tool","tool_call_id":"c1","content":"OK1"}]}`),
+			// 工具结果必须配对到**前面声明过的** call（spec backlog-behavior-fixes S4）：
+			// 单条 tool 消息是孤儿 ⇒ 丢弃并计数，故夹具带上声明它的 assistant。孤儿
+			// 三面一致的行为在 `toolpair_test.go` 里单独钉（本表一行一成员，不能重复
+			// 列同一个成员）。
+			{"c_tool_msg", lit(`{"messages":[{"role":"assistant","content":"x","tool_calls":[{"id":"c1","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"OK1"}]}`),
 				[]string{`"call_id":"c1"`, `"output":"OK1"`, `"type":"function_call_output"`}, nil},
-			{"c_function_msg", lit(`{"messages":[{"role":"function","name":"g","content":"OK2"}]}`),
-				[]string{`"call_id":"g"`, `"output":"OK2"`}, nil},
+			// legacy `role:"function"` 的 `name` 是**函数名**（不是 call id）：按名回配
+			// 到声明里的 `c9`，写出去的 `call_id` 是**声明的 id**（此前写的是函数名
+			// `g` ⇒ 上游 400）。
+			{"c_function_msg", lit(`{"messages":[{"role":"assistant","content":"x","tool_calls":[{"id":"c9","function":{"name":"g","arguments":"{}"}}]},{"role":"function","name":"g","content":"OK2"}]}`),
+				[]string{`"call_id":"c9"`, `"output":"OK2"`}, []string{`"call_id":"g"`}},
 			{"c_tail", lit(`{"messages":[{"role":"user","content":[{"type":"unknown_part","text":"ZZZ"}]}]}`),
 				nil, []string{`ZZZ`}},
 		},
@@ -105,7 +112,10 @@ func rowCases(t *testing.T) map[direction][]rowCase {
 				nil, []string{`CZ1`}},
 			{"cm_tool_msg", lit(`{"messages":[{"role":"assistant","content":"x","tool_calls":[{"id":"c1","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"OK1"}]}`),
 				[]string{`{"content":"OK1","tool_use_id":"c1","type":"tool_result"}`}, nil},
-			{"cm_function_msg", lit(`{"messages":[{"role":"assistant","content":"x","tool_calls":[{"id":"g","function":{"name":"f","arguments":"{}"}}]},{"role":"function","name":"g","content":"OK2"}]}`),
+			// 同上（mess 面）：legacy 消息的 `name` 写**函数名** `f` ⇒ 回配到声明里的
+			// id `g`，`tool_use_id` 写 `g`（此前夹具把 `name` 写成 `g`＝id，按新裁决
+			// 那正是"按名找不到的孤儿"，会被丢弃并计数）。
+			{"cm_function_msg", lit(`{"messages":[{"role":"assistant","content":"x","tool_calls":[{"id":"g","function":{"name":"f","arguments":"{}"}}]},{"role":"function","name":"f","content":"OK2"}]}`),
 				[]string{`{"content":"OK2","tool_use_id":"g","type":"tool_result"}`}, nil},
 			{"cm_tail", lit(`{"messages":[{"role":"user","content":[{"type":"unknown_part","text":"ZZZ"}]}]}`),
 				nil, []string{`ZZZ`}},

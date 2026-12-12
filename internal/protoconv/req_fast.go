@@ -10,6 +10,7 @@ package protoconv
 import (
 	"strings"
 
+	"github.com/is7qin/c3api/internal/domain"
 	"github.com/tidwall/gjson"
 )
 
@@ -137,6 +138,8 @@ func chatSystemRaw(msgs gjson.Result) string {
 
 // appendChatMessMessages messages → Messages 消息数组（dirChatToMess 表分派）。
 // system/developer 已折叠进顶层 system（cm_sysdev_text = polOmit），此处不写。
+// tool 消息的函数名/配对键只在**前面的** assistant `tool_calls[]` 里，由请求级
+// 工具配对索引回答（toolpair.go，spec S4；此前每条结果重扫一遍 messages）。
 func appendChatMessMessages(out []byte, first *bool, msgs gjson.Result) []byte {
 	if !*first {
 		out = append(out, ',')
@@ -144,6 +147,9 @@ func appendChatMessMessages(out []byte, first *bool, msgs gjson.Result) []byte {
 	*first = false
 	out = append(out, `"messages":[`...)
 	n := 0
+	// 工具配对索引：**每请求至多一次**扫 messages，惰性（没有工具结果就不扫）。
+	// 声明在这里是为了让它跟着遍历闭包的环境走：值语义零额外分配。
+	var ix toolPairIndex
 	msgs.ForEach(func(_, mv gjson.Result) bool {
 		if !mv.IsObject() {
 			return true
@@ -225,8 +231,9 @@ func appendChatMessMessages(out []byte, first *bool, msgs gjson.Result) []byte {
 			}
 			out = appendAssistantTurn(out, roleAssistant, true)
 		case r == roleTool:
+			legacy := rawStrEq(role.Raw, "function")
 			sh := shCMToolMsg
-			if rawStrEq(role.Raw, "function") {
+			if legacy {
 				sh = shCMFunctionMsg
 			}
 			if _, ok := mapsTo(dirChatToMess, sh, r); !ok {
@@ -236,16 +243,22 @@ func appendChatMessMessages(out []byte, first *bool, msgs gjson.Result) []byte {
 			if !hasText {
 				return true
 			}
-			id := strOrEmpty(mv.Get("tool_call_id"))
-			if rawStrEq(role.Raw, "function") {
-				id = strOrEmpty(mv.Get("name"))
+			// 引用：`tool` 消息用 tool_call_id；legacy `function` 消息写的是**函数名**
+			// （不是 call id）⇒ 按名回配，命中后写声明里的 call id。
+			idRef, nameRef := "", ""
+			if legacy {
+				nameRef = mv.Get("name").Str
+			} else {
+				idRef = mv.Get("tool_call_id").Str
 			}
-			if !chatDeclaresToolCall(msgs, id) {
-				// 孤儿 tool_result：没有对应的 tool_use 就丢弃（不合成 call，J11）
+			ref, ok := ix.pairToolResult(msgs, domain.ProtocolConvertChatToMess, idRef, nameRef)
+			if !ok {
+				// 孤儿 tool_result：没有对应的 tool_use 就丢弃（不合成 call，J11）。
+				// 丢弃已由唯一裁决点计 `tool_result_orphan`（此前是静默丢）。
 				return true
 			}
 			out, n = appendComma(out, n)
-			out = appendToolResult(out, tgtMess, id, t, true)
+			out = appendToolResult(out, tgtMess, ref.idRaw, t, true)
 		}
 		return true
 	})
@@ -339,35 +352,6 @@ func chatMessPartShape(r role, p gjson.Result) shape {
 		return shCMUserFileData
 	}
 	return shCMTail
-}
-
-// chatDeclaresToolCall 请求里是否有 assistant 消息声明了该 tool 调用
-// （J11：不合成 call，孤儿 tool_result 丢弃）。消息数很小，逐条比对即可；
-// gjson.Parse 只去引号，零分配。
-func chatDeclaresToolCall(msgs gjson.Result, callID string) bool {
-	if !msgs.IsArray() {
-		return false
-	}
-	want := gjson.Parse(callID).Str
-	found := false
-	msgs.ForEach(func(_, mv gjson.Result) bool {
-		if !rawStrEq(mv.Get("role").Raw, "assistant") {
-			return true
-		}
-		tcs := mv.Get("tool_calls")
-		if !tcs.IsArray() {
-			return true
-		}
-		tcs.ForEach(func(_, tc gjson.Result) bool {
-			if gjson.Parse(strOrEmpty(tc.Get("id"))).Str == want {
-				found = true
-				return false
-			}
-			return true
-		})
-		return !found
-	})
-	return found
 }
 
 // respDeclaresCall resp 请求的 input 里是否有 function_call 项声明了该调用
