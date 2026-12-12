@@ -128,7 +128,10 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   报告里的数字必须是可复跑的：
   `TEST_DATABASE_URL=… go test -tags pgbench -run TestBenchRun0016MillionRowsPG -timeout 40m -v ./internal/db/migrate`
   → 一行 `BENCH0016 rows=… wall=… ledger_execution_ms=… max_cost_after=…`。实测 1e6 行
-  `usage_logs` = 545-634 s（两次），换算 ≈630 s/1e6 行。两个上限的一致性由
+  `usage_logs` = 545/634 s（空闲 PG）与 1083/1105 s（同一实例还在清上一轮 1e6 死元组，
+  autovacuum 抢 I/O），故预算按 **630–1100 s/1e6 行**。harness 会先关掉 `usage_logs`
+  各分区的 autovacuum 再测（否则测的是 autovacuum 调度，且它的连接会让 pgtest 的
+  `DROP ... WITH (FORCE)` 撞 55006），跑完恢复。两个上限的一致性由
   `cmd/server/TestDeployMigrateJobAndProbes`（CLI ≥ Job）与
   `scripts/verify-helm-render.sh` 契约 l)（Job ≥ 3600s）钉住。
 - **adopt 不能跨停机型迁移**：0016 是纯数据迁移，catalog 指纹与 0015 **逐字节相同**

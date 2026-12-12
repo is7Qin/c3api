@@ -24,9 +24,9 @@
 #      the key (the guard is the values schema, not the template)
 #   l) the migration Job ceiling covers the biggest migration this repo ships:
 #      0016_money_unit_scale is a single-transaction full-table UPDATE and takes
-#      ~634 s on 1e6 `usage_logs` rows, so the default must be well above the
-#      old 600 s — a ceiling below the real runtime kills the Job mid-migration
-#      and rolls back (window stays down)
+#      545-1105 s on 1e6 `usage_logs` rows (measured), so the default must be
+#      well above the old 600 s — a ceiling below the real runtime kills the Job
+#      mid-migration and rolls back (window stays down)
 #
 # Idempotent and read-only: it only runs helm/grep/awk and writes nothing but the
 # mktemp directory below. It must pass when the checkout is mounted read-only —
@@ -363,6 +363,6 @@ deadline=$(awk '/^[[:space:]]*activeDeadlineSeconds:[[:space:]]*[0-9]+/ {print $
 [ -n "${deadline:-}" ] ||
 	fail 'l) no numeric activeDeadlineSeconds in the rendered migration Job' "$work/default.yaml"
 [ "$deadline" -ge 3600 ] ||
-	fail "l) migrations.job.activeDeadlineSeconds=$deadline is below the measured need (1e6 usage_logs rows ~= 634 s; floor 3600)" "$work/default.yaml"
+	fail "l) migrations.job.activeDeadlineSeconds=$deadline is below the measured need (1e6 usage_logs rows = 545-1105 s; floor 3600)" "$work/default.yaml"
 
 echo '==> all chart contracts hold'
