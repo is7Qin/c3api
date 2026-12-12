@@ -212,23 +212,21 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		// 日志/失败分类只允许一套编排）。
 		domain.ProtocolConvertGeminiToChat: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToChat},
 		// 客户端 Gemini 原生 → 上游 Responses（spec gemini-to-resp T2a）：目标
-		// FormatOpenAIResponses，convertedCaller 的默认（resp）分支覆盖它；
-		// isChatSource 必须仍为 false（resp 用法解析在 caller_converted 的
-		// responses 分支）。
+		// FormatOpenAIResponses，convertedCaller 的默认（resp）分支覆盖它
+		// （帧分类走 classifyResponsesFrame、用量走 responsesTerminalUsage）。
 		// 客户端 chat → 上游 gemini 原生（spec chat-to-gemini，全仓第 10 个方向；
-		// gemini 首次作为**上游**）。目标 FormatGemini，故 isChatSource 必须仍为
-		// false（上游帧是 gemini 的完整 GenerateContentResponse，不是 chat chunk）。
+		// gemini 首次作为**上游**）。目标 FormatGemini ⇒ 上游帧是 gemini 的完整
+		// GenerateContentResponse，走 gemini 帧解码分支（不是 chat chunk 解析）。
 		domain.ProtocolConvertChatToGemini: &convertedCaller{p: p, dir: domain.ProtocolConvertChatToGemini},
 		domain.ProtocolConvertGeminiToResp: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToResp},
 		// 客户端 Gemini 原生 → 上游 Messages（spec gemini-to-mess T2b）：目标
 		// FormatAnthropic，convertedCaller 的 anthropic 分支（AnthMessageRaw /
-		// pathKeyAnthropic / scanAnthropicUsageFrame）覆盖它；isChatSource 必须
-		// 仍为 false。
+		// pathKeyAnthropic / scanAnthropicUsageFrame）覆盖它。
 		domain.ProtocolConvertGeminiToMess: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToMess},
 		// resp / mess 客户端 → 上游 gemini 原生（spec resp-mess-to-gemini T3-1/T3-2）：
 		// 目标 FormatGemini ⇒ 走 caller_converted 的 gemini 传输分支
 		// （x-goog-api-key / alt=sse / 出网前剥离 model+stream / stripGeminiEnvelope），
-		// 与 chat_to_gemini 同一套编排；isChatSource 必须仍为 false。
+		// 与 chat_to_gemini 同一套编排。
 		domain.ProtocolConvertRespToGemini: &convertedCaller{p: p, dir: domain.ProtocolConvertRespToGemini},
 		domain.ProtocolConvertMessToGemini: &convertedCaller{p: p, dir: domain.ProtocolConvertMessToGemini},
 	}

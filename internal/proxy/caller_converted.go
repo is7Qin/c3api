@@ -42,48 +42,6 @@ type convertedCaller struct {
 // fail-closed 成 400，而不是放行后给客户端一个 200 + 空流。
 var streamSupported = protoconv.StreamSupported
 
-// isChatSource 方向的上游是否为 chat（即“上游发的帧是 chat chunk”）。
-// 三个方向成立（mess→chat / resp→chat / gemini→chat）；既有四方向均为 false
-// ⇒ 它们完全不进 chat 相关分支，字节级行为零变化。
-func isChatSource(dir domain.ProtocolConvert) bool {
-	return dir == domain.ProtocolConvertMessToChat || dir == domain.ProtocolConvertRespToChat ||
-		dir == domain.ProtocolConvertGeminiToChat
-}
-
-// needsTerminal 流末是否需要注入「终止帧」（sserelay 只在 cfg.Terminal != nil 时
-// 才在干净 EOF 调它；源码在 `relay.go` 的 Terminal 分支）。
-//
-// 抽成命名函数只为**可断言**：这张布尔表决定"客户端在干净 EOF 能不能拿到终态"，
-// 它是行为面而不是实现细节（spec resp-mess-to-gemini §4.8.2 / A9 用 12 方向 ×
-// {装/不装} 的集合断言钉住它）。
-//
-// 四个条件，**逐条都有主**：
-//   - `client == FormatGemini`：gemini 客户端方向（T1/T2a/T2b）的终态是 mapper 产
-//     的裸 JSON 对象（含 JSON 数组模式的闭合），finishReason 缺席时必须补。**调用点
-//     实际由前置的 `if client == FormatGemini` 分支安装**（那里还要 `gw.close` 与
-//     `modelVersion` 改写）；本函数保留这条腿只是让谓词自洽（"客户端是否需要终态"
-//     的完整真值），不表示走这条 else 分支；
-//   - `client == FormatOpenAIResponses`：Responses 客户端方向（resp→mess /
-//     resp→chat）的 response.completed 是唯一终态出口；
-//   - `isChatSource(dir)`：chat 上游三方向的 `[DONE]`（上游可能不发就关流）；
-//   - `client == Anthropic && target == Gemini`：**本切片新增**的两方向之一
-//     （mess_to_gemini）。上游 gemini 的末帧不一定带 finishReason ⇒ 干净 EOF 时
-//     message_stop 只能靠 Finish 补（缺了它客户端只看到半截流）。
-//
-// **禁止**放宽成"凡是 Anthropic 客户端都装"：那会给既有 `mess_to_resp` 新装
-// terminal，而它的 Finish 分支没有 `m.done` 守卫、sserelay 调前也不查 `Done()`
-// ⇒ 正常完成后 EOF 再发一遍 message_delta + message_stop（spec §13-C2）。
-//
-// 已知遗留（**本切片不修**，spec §11-14）：`chat_to_gemini`（client=chat、
-// isChatSource=false）恒不装 ⇒ 干净 EOF 不补 finish/usage/[DONE]；修它会改 T3-0
-// 已合入方向的流式尾部行为，需要单独切片 + A/B。
-func needsTerminal(client domain.RequestFormat, target domain.RequestFormat, dir domain.ProtocolConvert) bool {
-	return client == domain.FormatGemini ||
-		client == domain.FormatOpenAIResponses ||
-		isChatSource(dir) ||
-		(client == domain.FormatAnthropic && target == domain.FormatGemini)
-}
-
 func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
 	p := c.p
 	client, target := clientAndTargetOf(c.dir)
@@ -194,40 +152,39 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 一次。id 由 mapper 显式返回（BindableID），不从映射帧机械解析。
 		var contEnqueued bool
 		var lastDrop bool
-		// 正常 EOF 的终止帧：chat 上游**可能不发 `data: [DONE]`** 就关流（截断、
-		// 或某些实现在最后一帧后直接 FIN）。不给客户端补终止帧的后果：mess 侧
-		// 永远收不到 message_stop、resp 侧永远收不到 response.completed，客户端
-		// 只能靠超时判死。Finish 内部按 m.done 去重 ⇒ 与 [DONE] 恰好二选一。
+		// 正常 EOF 的终止帧：上游**可能不发**协议终态就关流（chat 不发
+		// `data: [DONE]`、resp 不发 response.completed、mess 不发 message_stop、
+		// gemini 末帧不带 finishReason）。不给客户端补的后果：客户端只能靠超时
+		// 判死（反应式的半截流）。
 		//
-		// 客户端是 Responses 的方向（RespToMess：上游 Anthropic）**同样必须**注入：
-		// Anthropic 干净 EOF 且没发 message_stop 时，转换车道之外没有任何兜底 ⇒
-		// 客户端零终态（spec-responses-terminal-truth F3）。Finish 对不支持的方向
-		// 返回 nil，多注入一个方向是安全的。
+		// **转换车道恒装** `sserelay.Config.Terminal`——「某方向有没有终态」只由
+		// `protoconv.StreamMapper.FinishOnce()` 的返回值回答（本就无所产的方向返回
+		// nil ⇒ 写出零字节），**没有第二张"安装规则"表**：新增方向不需要来这里裁决。
+		// 直通流式车道（responses / anthropic / gemini native）仍**不装**终态
+		// （终态 = 上游 EOF），两条不变量并存，别混。
 		//
-		// I1：终止帧同样要过 rewriteConvertedFrames —— 它内部是
+		// 幂等门唯一在 protoconv（FinishOnce）。**禁止**在这里再写
+		// `if mapper.Done()`：gemini 客户端的 JSON 数组模式收尾 `]` 只能由
+		// `gw.close(nil)` 写出，提前返回会把数组留在未闭合状态。
+		//
+		// I1：终态帧同样要过模型名改写——rewriteConvertedFrames 内部是
 		// `response.completed.response.model`，不过这里就会被写成**上游**模型名，
-		// 而同一流前面的帧（response.created 等）已是客户端模型名，客户端读到的
-		// 模型名前后不一致。与 Mapper 分支同一处改写、同一判空。
-		var terminal func() []byte
-		if client == domain.FormatGemini {
-			// gemini 客户端的终止帧同样是**裸 JSON 对象**（mapper 不写编码）：
-			// 模型名改写走 rewriteResponseModelJSON（`modelVersion` 路径），帧编码
-			// 交给 gw.close（数组模式下 `[DONE]` 已出终止帧时仍要闭合 `]`）。
-			terminal = func() []byte {
-				fin := mapper.Finish()
+		// 而同一流前面的帧（response.created 等）已是客户端模型名。
+		terminal := func() []byte {
+			fin := mapper.FinishOnce()
+			if client == domain.FormatGemini {
+				// gemini 客户端的终止帧是**裸 JSON 对象**（mapper 不写编码）：模型名
+				// 改写走 rewriteResponseModelJSON（`modelVersion` 路径），帧编码交给
+				// gw.close —— `fin` 为 nil 时它仍要闭合 `]`（既有不变量）。
 				if len(fin) > 0 && clientModel != "" {
 					fin = rewriteResponseModelJSON(fin, clientModel)
 				}
 				return gw.close(fin)
 			}
-		} else if needsTerminal(client, target, c.dir) {
-			terminal = func() []byte {
-				fin := mapper.Finish()
-				if len(fin) == 0 || clientModel == "" {
-					return fin
-				}
-				return rewriteConvertedFrames(fin, clientModel)
+			if len(fin) == 0 || clientModel == "" {
+				return fin
 			}
+			return rewriteConvertedFrames(fin, clientModel)
 		}
 		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
 			Output:   out,
@@ -323,6 +280,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 已见客户端终态（mapper 自产的 completed/failed）后上游尾块读错/多垃圾：
 		// 客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态（§3.3；写失败是客户端侧
 		// 事实，仍走失败出口）。
+		//
+		// `mapper.Done()` 在这里是**谓词用途**（"客户端已收到过终态"，terminalCloseOut
+		// 的形参是 bool），**不是幂等门**：幂等门唯一在 protoconv 的 FinishOnce。
 		if terminalCloseOut(ctx, err, mapper.Done(), out.WriteFailed()) {
 			// 【P6b】这是**第三个收尾点**：relay 只在 `err == nil` 时调
 			// `cfg.Terminal`，所以「已发 `[DONE]` + 上游非常规终止」既没走
@@ -378,6 +338,8 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					// err != nil 时不会被调用，闭合只能在这一步完成。
 					geminiWriteStreamError(out, &gw, streamErrMessage(err), geminiErrorStatus(f))
 				} else {
+					// 同上：Done() 是 bool 谓词（writeClientStreamError 形参
+					// clientTerminalSeen），不是幂等门。
 					writeClientStreamError(out, client, err, mapper.Done())
 				}
 			}

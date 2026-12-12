@@ -609,7 +609,11 @@ func (m *StreamMapper) Done() bool { return m.done }
 //   - RespToMess（client=Responses）→ mirror mapMessToResp 的 message_stop 收尾
 //     （respTerminal：response.completed + 累计 output/usage，m.done 去重）。
 //
-// 其余方向 → nil。调用方须先查 Done()，仅在目标终止帧尚未产生时补发。
+// 其余方向 → nil。
+//
+// **Finish 不承担幂等**：部分分支自身不置 m.done（ChatToResp 无条件返回
+// `data: [DONE]`、MessToResp 不查 done），连调两次就会重复产出收尾帧。补发终态
+// 一律调 `FinishOnce`（唯一幂等门）；`Done()` 只是"已交付过终态"的谓词，不是门。
 func (m *StreamMapper) Finish() []byte {
 	switch m.dir {
 	case domain.ProtocolConvertMessToResp:
@@ -650,13 +654,13 @@ func (m *StreamMapper) Finish() []byte {
 	case domain.ProtocolConvertMessToGemini:
 		// mess 客户端 + gemini 上游（T3-2）：干净 EOF 时补未闭合块的
 		// content_block_stop + message_delta + message_stop（同一出口、m.done 去重）。
-		// 缺了它客户端只看到半截流（sserelay 仅 cfg.Terminal != nil 才调 Finish）。
+		// 缺了它客户端只看到半截流（sserelay 仅在 cfg.Terminal != nil 时补，转换车道恒装）。
 		return m.geminiMessClientTerminal()
 	case domain.ProtocolConvertGeminiToResp:
 		// resp 源：上游既没发 response.completed 也没发 response.incomplete 就
 		// 关流（截断/只发部分事件）时，用累计 usage + 已知/缺省 finishReason 补
-		// 一次终态。已收过终态（m.done）时 Finish 不会被调用（sserelay 先查
-		// Done()），故这里不会重复；`response.failed` 也已置 m.done（不补假成功）。
+		// 一次终态。已收过终态（m.done）时 FinishOnce 直接返回 nil（幂等门在此），
+		// 故这里不会重复；`response.failed` 也已置 m.done（不补假成功）。
 		if m.gemFinish == "" {
 			m.gemFinish = geminiFinishFromIncomplete("")
 		}
@@ -667,7 +671,7 @@ func (m *StreamMapper) Finish() []byte {
 		return m.geminiChatClientTerminal()
 	case domain.ProtocolConvertGeminiToMess:
 		// Mess 源：上游既没发 `message_stop`（截断/只发部分事件）也没发 `error`
-		// 就关流（m.done 时 sserelay 不会调 Finish）⇒ 用累计 usage + 已知/缺省
+		// 就关流（m.done 时 FinishOnce 不会再调 Finish）⇒ 用累计 usage + 已知/缺省
 		// finishReason 补一次终态；缺 finishReason 落 OTHER（不冒充 STOP）。
 		// `error` 已置 m.done，故不会补假成功终态。
 		if m.gemFinish == "" {
@@ -676,6 +680,32 @@ func (m *StreamMapper) Finish() []byte {
 		return m.geminiChatFinish()
 	}
 	return nil
+}
+
+// FinishOnce 是流末补发终态的**唯一幂等门**：首次调用置位并返回 Finish() 的
+// 结果，其后恒 nil。
+//
+// **幂等只在这里**（Finish 是纯构造，见它的注释）：ChatToResp 无条件返回
+// `data: [DONE]`、MessToResp 自身不置 m.done ⇒ 直接连调 Finish 会重复产出收尾帧。
+// 调用方（代理的 `sserelay.Config.Terminal` 装配点、codex 转换适配层）一律接本
+// 方法，**不得**各自再写一版 `if Done() { return nil }`：`Done()` 是谓词
+// （"已交付过终态"，`terminalCloseOut` / `writeClientStreamError` 的 bool 形参
+// 用途），不是幂等门；把它当门用会连"没产过终态"的方向一起跳过（例如 gemini
+// 客户端的 JSON 数组模式要靠终止帧路径闭合 `]`）。
+//
+// 置位**必须在 Finish() 之后**：resp/chat/gemini 收尾族的 9 个分支自己以
+// `if m.done { return nil }` 去重（`respTerminal` / `chatTerminal` /
+// `geminiChatFinish` / `geminiChatClientTerminal` / `geminiRespClientTerminal` /
+// `geminiMessClientTerminal`），提前置位会让它们当场返回 nil ⇒ 9 个方向在干净
+// EOF 处一个终态字节都产不出来。`Finish` 各分支语义因此一字不改，只有
+// MessToResp / ChatToResp 这两个不自置位的分支靠这里的置位获得幂等。
+func (m *StreamMapper) FinishOnce() []byte {
+	if m.done {
+		return nil
+	}
+	out := m.Finish()
+	m.done = true // 必须置位：MessToResp / ChatToResp 分支自身不置 done
+	return out
 }
 
 // EncodeFrame 组装 SSE 帧字节：name 非空 → "event: name\n" 行；data 为 JSON

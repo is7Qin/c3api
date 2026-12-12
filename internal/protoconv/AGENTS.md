@@ -18,7 +18,7 @@
 |---|---|---|
 | `ConvertRequest(dir, body)` | `protoconv.go` | 客户端协议请求体 → 模板协议请求体 |
 | `ConvertResponse(dir, body)` | `protoconv.go` | 模板协议响应 → 客户端响应（**非流式** JSON） |
-| `NewStreamMapper(dir, ...)` / `StreamMapper.Map` / `.Finish` | `protoconv.go` | **流式** SSE 事件映射 |
+| `NewStreamMapper(dir, ...)` / `StreamMapper.Map` / `.FinishOnce` | `protoconv.go` | **流式** SSE 事件映射；`.Finish` 是纯构造、`.FinishOnce` 才算幂等门（见下"终态与幂等"） |
 | `Capability(dir)` / `dirCaps` | `protoconv.go` | 方向能力三元组 `{Request, Response, Stream}`，未登记 → 零值 → **fail-closed** |
 | `noteReqDrop` / `noteRespDrop` | `dropsink.go` | 丢弃计数（见下"丢弃必须计数"） |
 | `SetDropSink` / `ResetDropCounts` / `DropCounts` | `dropsink.go` | 可观测面与测试复位 |
@@ -44,6 +44,21 @@
   - 编译器只能强制"必须二选一"，**拦不住选错面** ⇒ 真正的守卫是文件归属 + 落点测试
     （`dropsink_test.go` 的 `|req|` / `usageclamp_test.go` 的 `|resp|` 断言）。
   - 计数键用**可比较的事件值**而不是拼接字符串（逐块热路径，拼串每次都要分配）。
+- **终态与幂等：门只有 `FinishOnce` 一处**（spec `backlog-behavior-fixes` S1）。
+  `Finish()` 是**纯构造**：按方向产一次收尾字节（12 方向中 11 条非 nil，
+  `chat_to_mess` 恒 nil），**不承担幂等**——`ChatToResp` 无条件返回 `data: [DONE]`、
+  `MessToResp` 自身不置 `m.done`，连调两次就产两帧。`FinishOnce()` =
+  `if m.done { return nil }` + `Finish()` + 置位，是**唯一**幂等门：代理的
+  `sserelay.Config.Terminal` 装配点与 codex 转换适配层一律接它，
+  **禁止**各写一版 `if Done() { return nil }`。`Done()` 只是谓词（"已交付过终态"，
+  `terminalCloseOut` / `writeClientStreamError` 的 bool 形参用途），不是门。
+  置位**必须在 `Finish()` 之后**：resp/chat/gemini 收尾族的 9 个分支自己以
+  `if m.done { return nil }` 去重（`respTerminal` / `chatTerminal` / `geminiChatFinish` /
+  `geminiChatClientTerminal` / `geminiRespClientTerminal` / `geminiMessClientTerminal`），
+  提前置位会让它们在干净 EOF 处一律返回 nil（9 个方向掉终态）。
+  真值表 = `finish_once_test.go` 的 `TestFinishOnceTwelveDirections`（12 方向 × 产/不产
+  + 幂等），`TestFinishOnceIsTheOnlyGate` 钉住"Finish 不幂等"这半边。**"要不要补终态"
+  不再有第二张需求表**：新增方向只在这里裁决，proxy 侧不需要改安装规则。
 - **有状态字段判 `polReject` 整请求 400**（如 `previous_response_id`），不许静默丢。
 - **宿主工具 item 的丢弃单独归因**（spec `hosted-tool-call-billing` R4.8）：
   `web_search_call` / `file_search_call` / `image_generation_call` 三类 item 在目标协议
@@ -292,6 +307,7 @@ go test ./internal/protoconv/ -run 'TestGeminiToMess|TestGeminiNewDropKeys' -cou
 go test ./internal/protoconv/ -run 'TestChatToGemini|TestGeminiToChatResponse' -count=1   # chat→gemini（三面 + 23 值停因表 + 丢弃归因）
 go test ./internal/protoconv/ -run 'TestRespToGemini' -count=1                          # resp→gemini（请求/非流式/流式 + 预算 fork + 23 值表）
 go test ./internal/protoconv/ -run 'TestMessToGemini' -count=1                          # mess→gemini（同上 + 块顺序 + thinking 不回放）
+go test ./internal/protoconv/ -run 'TestFinishOnce' -count=1                             # 终态幂等门 + 12 方向产/不产真值表
 go test ./internal/protoconv/ -run 'TestGemini(Finish|Stop)To|TestGeminiFinishTablesZeroAlloc' -count=1  # 两张单向表 + 0 alloc
 go test ./internal/protoconv/ -run 'TestGeminiToolDecl|TestGeminiReqBuilderJSONValid' -count=1  # 发射器整体 JSON 合法性（三源带 description 的工具 + 每个手写片段）
 go test ./internal/protoconv/ -run '^$' -bench 'GeminiToChatRequest|GeminiChatFinish' -benchmem  # 请求侧 + 终止帧分配面
