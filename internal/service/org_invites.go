@@ -55,13 +55,14 @@ const (
 )
 
 // emailNormalized 邮箱折叠口径（唯一实现）：trim + 小写。注册/登录本身**不折叠**
-// （users.email 按用户输入存储），所以邀请与 accept 的比对必须两边都过这个函数；
-// `email_normalized` 列存的也是它的输出。
+// （users.email 按用户输入存储），所以邀请与收件人校验（accept/decline）必须两边都过
+// 这个函数；`email_normalized` 列存的也是它的输出。
 //
-// accept 面的「另一侧」由 SQL 的 `lower(btrim(email))` 表达（repository
-// UsersByNormalizedEmail）——两处是同一口径的 Go/SQL 两种书写，不是两份判据：
-// 写 `email_normalized` 的地方只有一个（本函数），读 users 的地方只有一个
-// （UsersByNormalizedEmail）。门禁：service 里 invite 面只许经这两条路径比对邮箱。
+// 收件人面的「另一侧」由 SQL 的 `lower(btrim(email))` 表达（repository
+// UsersByNormalizedEmail，读点唯一在 orgInviteRecipient）——两处是同一口径的
+// Go/SQL 两种书写，不是两份判据：写 `email_normalized` 的地方只有一个（本函数），
+// 读 users 的地方只有一个（UsersByNormalizedEmail）。门禁：service 里 invite 面只许
+// 经这两条路径比对邮箱。
 func emailNormalized(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
@@ -69,6 +70,34 @@ func emailNormalized(email string) string {
 // errOrgInviteExpired 事务内「邀请已过期」结论：事务回滚后由 expireOrgInvite 在独立
 // 短事务里落 expired 终态；对外是 400（ErrInvalidInput）。
 var errOrgInviteExpired = fmt.Errorf("%w: invitation expired", ErrInvalidInput)
+
+// orgInviteRecipient 校验「按 token 锁定的邀请」的收件人 = 当前登录用户——accept 与
+// decline **共用**的唯一判据（禁止在任一端复制第二份邮箱比较）：
+//
+//   - 账号集经 `tx.UsersByNormalizedEmail` 读（`lower(btrim(email))`，与 FOR UPDATE
+//     的邀请行同一事务连接；事务后态，并发改邮箱/并发接受都在行锁之后串联）；
+//   - 不含当前用户 ⇒ 404「invitation not found」（不区分「不存在」与「不是给你的」，
+//     防枚举）；
+//   - 含**多个**账号 ⇒ 409 歧义 fail-closed：`users.email` 唯一键大小写敏感，注册
+//     验证关闭时任何人都能注册大小写变体；歧义是数据/身份面事实，交给管理员清理，
+//     不按 id/时间任选其一（F2）。
+//
+// 为什么 decline 也要同一判据（N1）：decline 不授予任何权限、不建成员行，但会把邀请
+// 落到 declined 终态——大小写变体账号因此可以「拒掉别人邮箱的邀请」（griefing：无
+// 数据授权，但影响可用性，原收件人无法再接受）。accept/decline 在收件人身份上必须同构。
+func orgInviteRecipient(ctx context.Context, tx repository.TxStore, inv *domain.OrgInvite, userID int64) error {
+	matched, err := tx.UsersByNormalizedEmail(ctx, inv.EmailNormalized)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(matched, userID) {
+		return fmt.Errorf("%w: invitation not found", ErrNotFound)
+	}
+	if len(matched) > 1 {
+		return fmt.Errorf("%w: 邮箱歧义，请联系管理员（多个账号使用同一邮箱的大小写变体）", ErrConflict)
+	}
+	return nil
+}
 
 // newOrgInviteToken 生成明文 token + 库内 sha256 hex（hashCode 是既有唯一实现）。
 func newOrgInviteToken() (plain, shaHex string, err error) {
@@ -258,12 +287,13 @@ func (s *Service) ListMyInvitations(ctx context.Context, userID int64) ([]*domai
 // 校验后状态可变（复验 l 的变异就靠本注释下的 AST 门 TestAcceptEmailCheckInsideTx
 // 才拦得住）。
 //
-// # 大小写变体歧义 = 409 fail-closed（F2）
+// # 收件人判据 = orgInviteRecipient（accept/decline 唯一实现）
 //
-// 匹配口径是 `lower(btrim(email))`，而 `users.email` 的唯一键**大小写敏感** ⇒ 同一
-// email_normalized 可能对应多个账号（注册验证关闭时任何人都能注册大小写变体）。
+// 匹配口径是 `lower(btrim(users.email))`，而 `users.email` 的唯一键**大小写敏感** ⇒
+// 同一 email_normalized 可能对应多个账号（注册验证关闭时任何人都能注册大小写变体）。
 // 这种歧义下 accept **409**（"邮箱歧义，请联系管理员"），不得按 id/时间任选其一；
-// 本人面列表仍按折叠口径照常展示（可见 ≠ 可抢注）。
+// 本人面列表仍按折叠口径照常展示（可见 ≠ 可抢注）。decline 用**同一** helper（F2 的
+// 抢注保护 + N1 的 griefing 保护），不得各写一份比较。
 func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token string) (*domain.MyInvitationAcceptance, error) {
 	if userID <= 0 {
 		return nil, ErrInvalidInput
@@ -287,21 +317,10 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token stri
 		if err != nil {
 			return err
 		}
-		// F3：登录邮箱校验在事务内（同一连接读 users 的折叠邮箱账号集）。不匹配 =
-		// 他人邮箱的邀请：不区分「不存在」与「不是给你的」（404，防枚举）。
-		matched, err := tx.UsersByNormalizedEmail(ctx, locked.EmailNormalized)
-		if err != nil {
+		// F3 + F2：事务内收件人判据（折叠邮箱账号集 + 歧义 409），与 decline 共用
+		// orgInviteRecipient——不在这里再写一份比较（结构门 TestAcceptEmailCheckInsideTx）。
+		if err := orgInviteRecipient(ctx, tx, locked, userID); err != nil {
 			return err
-		}
-		if !slices.Contains(matched, userID) {
-			return fmt.Errorf("%w: invitation not found", ErrNotFound)
-		}
-		if len(matched) > 1 {
-			// F2：`users.email` 的唯一键大小写敏感，而邀请匹配口径是 lower(trim)。
-			// 多个大小写变体账号折叠到同一 email_normalized 时**不得任选其一**——
-			// 否则大小写变体账号（注册验证关闭时任何邮箱都能注册）能 accept 别人
-			// 账号的邀请。歧义是数据/身份面事实，交给管理员清理，不猜。
-			return fmt.Errorf("%w: 邮箱歧义，请联系管理员（多个账号使用同一邮箱的大小写变体）", ErrConflict)
 		}
 		if locked.Status != domain.OrgInviteStatusPending {
 			return fmt.Errorf("%w: invitation is no longer pending", ErrConflict)
@@ -335,7 +354,13 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token stri
 }
 
 // DeclineInvitation 拒绝邀请（POST /api/user/me/invitations/decline，**按 token**）：
-// 同一邮箱校验 + pending 校验，落 declined 终态；返回组织名（契约回执）。
+// pending → declined 终态；返回组织名（契约回执）。
+//
+// 形状与 AcceptInvitation 同构（事务外只按 token 定位 org_id，权威校验全部在
+// orgFundPolicyTx 闭包内、以 FOR UPDATE 邀请行为锚）：收件人判据 = **同一** helper
+// `orgInviteRecipient`（折叠邮箱账号集 + 大小写变体歧义 409）。decline 不授权、不建
+// 成员行，但「把别人邀请拒掉」是大小写变体账号可用的 griefing（邀请落终态后原收件人
+// 无法再接受），所以收件人校验必须与 accept 一样 fail-closed（N1）。
 func (s *Service) DeclineInvitation(ctx context.Context, userID int64, token string) (string, error) {
 	if userID <= 0 {
 		return "", ErrInvalidInput
@@ -345,23 +370,10 @@ func (s *Service) DeclineInvitation(ctx context.Context, userID int64, token str
 		return "", ErrInvalidInput
 	}
 	hash := hashCode(token)
+	// 无锁读**只**为定位 org_id；权威校验在事务内对 FOR UPDATE 行重做。
 	inv, err := s.store.GetOrgInviteByToken(ctx, hash)
 	if err != nil {
 		return "", mapRepoErr(err)
-	}
-	user, err := s.store.GetUser(ctx, userID)
-	if err != nil {
-		return "", mapRepoErr(err)
-	}
-	if inv.EmailNormalized != emailNormalized(user.Email) {
-		return "", fmt.Errorf("%w: invitation not found", ErrNotFound)
-	}
-	if inv.Status != domain.OrgInviteStatusPending {
-		return "", fmt.Errorf("%w: invitation is no longer pending", ErrConflict)
-	}
-	if time.Now().After(inv.ExpiresAt) {
-		s.expireOrgInvite(context.WithoutCancel(ctx), inv.OrgID, inv.ID)
-		return "", fmt.Errorf("%w: invitation expired", ErrInvalidInput)
 	}
 	org, err := s.organizationLive(ctx, inv.OrgID)
 	if err != nil {
@@ -372,19 +384,24 @@ func (s *Service) DeclineInvitation(ctx context.Context, userID int64, token str
 		if err != nil {
 			return err
 		}
-		if locked.EmailNormalized != inv.EmailNormalized {
-			return fmt.Errorf("%w: invitation not found", ErrNotFound)
+		// N1：与 accept 同一收件人判据（不得复制第二份邮箱比较）。
+		if err := orgInviteRecipient(ctx, tx, locked, userID); err != nil {
+			return err
 		}
 		if locked.Status != domain.OrgInviteStatusPending {
 			return fmt.Errorf("%w: invitation is no longer pending", ErrConflict)
 		}
 		if time.Now().After(locked.ExpiresAt) {
-			return fmt.Errorf("%w: invitation expired", ErrInvalidInput)
+			return errOrgInviteExpired
 		}
 		_, err = tx.MarkOrgInviteStatus(ctx, inv.OrgID, locked.ID, domain.OrgInviteStatusDeclined)
 		return err
 	})
 	if txErr != nil {
+		if errors.Is(txErr, errOrgInviteExpired) {
+			// 与 accept 同形：事务已回滚，过期终态由独立短事务落库。
+			s.expireOrgInvite(context.WithoutCancel(ctx), inv.OrgID, inv.ID)
+		}
 		return "", mapOrgWriteErr(txErr)
 	}
 	s.log.Info("organization invitation declined", logx.Int64("org_id", inv.OrgID),
