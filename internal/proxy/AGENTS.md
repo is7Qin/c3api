@@ -610,16 +610,35 @@
   （handled=true 终态的 Complete/Cancel 拒收）；② `observeDispatchFailure`
   （handled=false 分类缝的 Complete/Cancel 拒收）；③ `emitCodexOutcome` 与
   ④ `emitSearchOutcome` 的 Validate 早退（不经观测器、自己先校验，失败即 return）。
-  ② **今天可达、不是理论缺口**：`code` 是上游状态码原样——7 个流式站点的
-  `streamUpstreamStatus` 只归一 2xx-非-200（3xx 原样透传），images 非流式更连归一都
-  不做（`ImagesRaw` 的 `resp.StatusCode` 原样 return），而 `AttemptOutcome.Validate()`
-  拒收 1xx/3xx/>599 ⇒ `_ =` 时期这条缝既不计数也不 Warn，该尝试在 flow/quality 面上
-  直接消失（整支复审 Minor-1）。实测（整支 Minor 收口报告）：流式 chat + 上游 304 ⇒
+  ② **今天可达、不是理论缺口**：`code` 是上游状态码原样——流式站点共 **10 处 / 8 个
+  文件**调 `streamUpstreamStatus`（`caller_anthropic` / `caller_chat` / `caller_converted`
+  / `caller_gemini` / `caller_images` / `caller_images_stream` / `caller_responses` 各 1 处，
+  另有 `codex_responses_http` 3 处；与 `stream_budget_call_sites_gate_test.go` 打印的
+  「8 个 文件|函数」同一集合，`grep -rn 'return streamUpstreamStatus(' --include='*.go'
+  internal/proxy | wc -l` = **10**），它只归一
+  2xx-非-200（3xx 原样透传）；images 非流式更连归一都不做（`ImagesRaw` 的
+  `resp.StatusCode` 原样 return）。`AttemptOutcome.Validate()` 拒收 1xx/3xx/>599，其中
+  **今天可达的只有 3xx（如 304）与 >599**：前者由上游直接回（`streamUpstreamStatus`
+  原样透传）；后者只需上游发三位非标准码——net/http 服务端 `checkWriteHeaderCode`
+  只要求三位数（源码注释：「In the future we might block things over 599 … But for now
+  any three digits」），客户端 `Transport` 也照收，于是 `resp.StatusCode=600` 原样到
+  这条缝；**1xx 不可达是判据、不是免责**——net/http 的 `Transport` 把非终态 1xx 在
+  **读响应头循环里直接 `continue` 丢弃**（只剩 101
+  Switching Protocols 是终态，而本缝拿到的是普通 JSON/SSE 请求的 `resp.StatusCode`，
+  协议升级不在这条路上；见 `$GOROOT/src/net/http/transport.go` 的 doc 段「Responses
+  with status codes in the 1xx range are either handled automatically (100
+  expect-continue) or ignored」与 `is1xxNonTerminal` 分支）⇒ `Validate` 的 1xx 半边是
+  **防御腿**。⇒ `_ =` 时期这条缝既不计数也不 Warn，该尝试在 flow/quality 面上直接消失
+  （整支复审 Minor-1）。实测（整支 Minor 收口报告）：流式 chat + 上游 304 ⇒
   `rejected=1`、flow 零行。**非流式 chat/responses 不走这条腿**：`rawJSON` 把「非 200
   且 <400」归一到 502，那条腿的 outcome 恒合法。②的 Cancel 侧只经防御性的非法
   carried usage 触发（提取侧已钳非负）。**边界**：`reportFormatOutcome`/
-  `reportWSOutcome` 的 Validate 早退把错误**返回给调用方**（不是观测面拒收；
-  gemini/WS 三处调用点目前 `_ =` 忽略，属既有的报告面契约缺口，不在本计数承诺内）。
+  `reportChatOutcome`/`reportWSOutcome` 的 Validate 早退把错误**返回给调用方**（不是
+  观测面拒收；调用点目前 **7 处 `_ =` 忽略**——`caller_chat.go` **3 处**（流式
+  **中止/失败两态**共一处 `caller_chat.go:118`，`chatOutcomeForAbort` 同时覆盖
+  `streamExitClientCancel` 与其余失败出口、另加流式成功/非流式成功）、`caller_gemini.go`
+  1 处、`ws_relay.go` **3 处**（成功/客户端中止/上游错误），属既有的报告面契约缺口，
+  **不在本计数承诺内**；要收口得先裁决「报告失败算不算观测面拒收」）。
 
 ## 边界
 

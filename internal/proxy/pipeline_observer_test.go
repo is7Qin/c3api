@@ -180,11 +180,14 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	require.Empty(t, flow, "早退仍 return：不落 flow、不惊动观测器")
 
 	// ④ handled=false 分类缝的两条出口（observeDispatchFailure 的 Complete/Cancel）。
-	// Complete 侧今日**可达**（不是理论缺口）：7 个流式站点的 streamUpstreamStatus 只
-	// 归一 2xx-非-200（3xx 原样透传），images 非流式更连归一都不做（ImagesRaw 的
-	// resp.StatusCode 原样 return），而 Validate 拒收 1xx/3xx/>599 ⇒ 上游一个 304
-	// 就能让该尝试在 flow/quality 面上彻底消失。（非流式 chat/responses 不走这条腿：
-	// rawJSON 把「非 200 且 <400」归一 502。）
+	// Complete 侧今日**可达**（不是理论缺口）：流式站点共 10 处 / 8 个文件调
+	// streamUpstreamStatus，它只归一 2xx-非-200（3xx 原样透传），images 非流式更连归一
+	// 都不做（ImagesRaw 的 resp.StatusCode 原样 return），而 Validate 拒收 1xx/3xx/>599
+	// ⇒ 今天可达的只有 3xx（如 304）与 >599，上游一个 304 就能让该尝试在 flow/quality
+	// 面上彻底消失。**1xx 不可达是判据、不是免责**：net/http 的 Transport 把非终态 1xx
+	// 在读响应头循环里直接丢弃（只剩 101 是终态，协议升级不在这条路上）⇒ Validate 的
+	// 1xx 半边是防御腿。（非流式 chat/responses 不走这条腿：rawJSON 把「非 200 且 <400」
+	// 归一 502。）
 	p.observeDispatchFailure(ctx, &dispatchObservation{observer: obs, base: base}, http.StatusNotModified)
 	require.Equal(t, int64(4), rejectedOf(stats),
 		"分类缝的 Complete 拒收也必须计数（上游 3xx 会走到这里）")
