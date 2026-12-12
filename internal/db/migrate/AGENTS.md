@@ -9,6 +9,12 @@
 ## 不变量
 
 - 已应用的 `migrations/*.sql` **不可变**（含注释），漂移会让二进制 NotReady。
+  **唯一例外 = 尚未发布的迁移**：判据是「这条文件是否已存在于 `main`」（`git ls-tree
+  main -- internal/db/migrate/migrations/ | grep <NNNN>`）；查不到就说明它只活在分支上、
+  任何部署都不会被它的漂移伤到，此时可以改（本次 `money-unit-scale` 就据此刻改了 0016
+  的 down：`trunc(...)::bigint` → `trunc(...)`，见下文 0016 第 8 条）。**发布之后**（文件
+  进了 `main`）不得再改，只能新增迁移补偿——把「还没发布」当通例是最容易踩的坑：一个
+  已上线库里那条迁移的 checksum 已经被记进账本，改一个字节就是 not ready。
 - `testdata/0001.catalog.txt` 由 `gen` 重写；当前 head 的 `testdata/<tag>.catalog.txt`
   由 `-snapshot-head` 重写，禁止手改。历史版本（如 0002）已冻结，不随 head 重生成。
 - 新增运行时分区父表必须登记 `catalog.PartitionParents`，否则真实库 adopt 会把分区
@@ -129,10 +135,11 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   `TEST_DATABASE_URL=… go test -tags pgbench -run TestBenchRun0016MillionRowsPG -timeout 40m -v ./internal/db/migrate`
   → 一行 `BENCH0016 rows=… wall=… ledger_execution_ms=… max_cost_after=…`。实测 1e6 行
   `usage_logs` = 545/634 s（空闲 PG）与 1083/1105 s（同一实例还在清上一轮 1e6 死元组，
-  autovacuum 抢 I/O），故预算按 **630–1100 s/1e6 行**。harness 会先关掉 `usage_logs`
+  autovacuum 抢 I/O），故预算按 **545–1105 s/1e6 行**（Job 默认 3600 s ⇒ 最差 ~3.3e6 行、
+  最好 ~6.6e6 行；CLI 的 2h ⇒ ~6.5e6–1.3e7 行）。harness 会先关掉 `usage_logs`
   各分区的 autovacuum 再测（否则测的是 autovacuum 调度，且它的连接会让 pgtest 的
   `DROP ... WITH (FORCE)` 撞 55006），跑完恢复。两个上限的一致性由
-  `cmd/server/TestDeployMigrateJobAndProbes`（CLI ≥ Job）与
+  `cmd/server/TestDeployMigrateJobAndProbes`（CLI ≥ Job，两边任何一个改小都会红）与
   `scripts/verify-helm-render.sh` 契约 l)（Job ≥ 3600s）钉住。
 - **adopt 不能跨停机型迁移**：0016 是纯数据迁移，catalog 指纹与 0015 **逐字节相同**
   ⇒ 「形状对得上」证明不了数据已缩放。`adopt` 对 `needsZeroInstances()` 里的版本一律
