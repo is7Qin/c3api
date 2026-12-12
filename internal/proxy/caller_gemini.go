@@ -47,9 +47,13 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 	p := c.p
 	// 车道可观测（spec §5.2）：唯一格式化函数 + 每个调用器各调用一次。
 	// 只记动作词与车道，不记模型/凭据（凭据永不出日志）。
-	p.log.Debug("gemini native call",
-		logx.String("gemini_lane", geminiLane(true)),
-		logx.String("gemini_action", geminiAction(stream)))
+	// 热路径纪律：字段只在 debug 生效时构造（`DebugEnabled()` 先判，info 档
+	// 下连 `logx.String` 的调用与字符串都不产生）。
+	if p.log.DebugEnabled() {
+		p.log.Debug("gemini native call",
+			logx.String("gemini_lane", geminiLane(true)),
+			logx.String("gemini_action", geminiAction(stream)))
+	}
 	// 客户端请求模型：URL 的 `{model}` 已由 readGeminiFormatBody 注入 body（单键）。
 	reqModel := gjson.GetBytes(body, "model").String()
 
@@ -306,10 +310,12 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 	start := time.Now()
 	reqID := newReqID()
 	// 日志只加 gemini 面既有字段（spec §7）：动作词新值 + 车道恒 native（本端点
-	// 没有转换车道）。
-	p.log.Debug("gemini request",
-		logx.String("gemini_action", geminiActionCountTokens),
-		logx.String("gemini_lane", geminiLane(true)))
+	// 没有转换车道）。热路径纪律：`DebugEnabled()` 先判，info 档下零字段构造。
+	if p.log.DebugEnabled() {
+		p.log.Debug("gemini request",
+			logx.String("gemini_action", geminiActionCountTokens),
+			logx.String("gemini_lane", geminiLane(true)))
+	}
 	r, rm, level, ok := p.guardPipeline(w, r, domain.FormatGemini, reqID, start, true)
 	if !ok {
 		return
