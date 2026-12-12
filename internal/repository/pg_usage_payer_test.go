@@ -10,8 +10,9 @@ package repository_test
 //     （SELECT 展开全部 schema 列）可用 ⇒ 列存在性由 head=17 保证；
 //   - 写面接线缝：值一旦非 nil 就真的落列（P3 只改取值来源、不改 SQL 面），0017 的
 //     CHECK 对新行生效（只 kind 不 id / 越域值 ⇒ 23514）；
-//   - 自举组：bootstrap（含 DROP SCHEMA 重建）必须产出这两列，否则自举库写入面/
-//     读面 42703（同 0015 判例）；
+//   - 自举组：bootstrap（含 DROP SCHEMA 重建）必须产出这两列，否则自举库 **读面**
+//     42703（ent SELECT 展开全列；写面 SetNillable(nil) 是 no-op，不触发写面报错；同
+//     0015 判例）；
 //   - 车道互斥门（spec §4.6 测试项 2）：P2 阶段 org 行恒不存在（写面产不出来），
 //     手工直插 `payer_kind='org'` 行 —— 两条用户车道都不许取它（正面白名单），
 //     零价扫只按 cost 过滤（cost>0 的 org 行不碰）。

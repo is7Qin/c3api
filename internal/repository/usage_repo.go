@@ -130,10 +130,11 @@ func buildUsageLogCreate(client *ent.Client, l *domain.UsageLog) *ent.UsageLogCr
 		SetSupplierCredited(l.SupplierCredited).
 		// 付款主体出生快照（spec 2026-12-12-org-shared-balance §4.3/§5，K2）：
 		// 可空成对列——nil,nil = 个人付款（P2 全部行恒如此：决议未接线），
-		// 非 nil = PayerKind 恒 "org" + PayerID > 0。显式 SetNillable 而不是
-		// 省略：省略依赖 ent 的「未 Set 不落列」隐式正确性，写出来才能让 0017
-		// 的 42703（迁移缺列）在写面就暴露；值来自出生定态盖章（proxy.routeLog
-		// 邻域），**结算侧永不重写**。
+		// 非 nil = PayerKind 恒 "org" + PayerID > 0。显式 SetNillable 是 P3 的
+		// 接线点（值来自出生定态盖章 logWithCtx，**结算侧永不重写**）：nil 时
+		// ent 侧是 no-op ⇒ 本阶段 INSERT **不含**这两列（head<17 的**写面**因此
+		// 不会 42703；抬水位到 17 的真实判据是 ent 的 **读面 SELECT 展开全部
+		// schema 列**，head<17 上 QueryUsages/任何 ent 查询即 42703）。
 		SetNillablePayerKind(l.PayerKind).
 		SetNillablePayerID(l.PayerID).
 		SetCreatedAt(l.CreatedAt)
