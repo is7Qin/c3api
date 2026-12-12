@@ -18,6 +18,31 @@
   `PostAccountsIdTest` 使用 `httpface.DecodeLimit(..., domain.ProbeMaxRequestBytes)`
   （8 MiB），并把 `nullable.Nullable[string]` 的 `input/image_mode/image_url`
   按三态投影成 `*string`：缺席/null → nil，显式值（含空串）→ 非 nil。
+
+### 生成面边界（P4 起 tag **携带鉴权模型**，不是命名偏好）
+
+`go generate` 在本目录产出**六个独立包**（`generate.go` 的 directive 是唯一事实源）：
+
+| 包 | directive | 装什么 / 鉴权模型 |
+|---|---|---|
+| `handler`（本包） | `-exclude-tags user,supplier,payment,payment-admin,org` | 管理面（`/api/admin/*`，`BaseURL=/api/admin`）+ `organizations`/`orders`/`ops` 等相对路径 tag；adminAuth |
+| `user/` | `-include-tags user` | `/api/user/*` 含 `/api/user/me/*`；register/login 公开，其余 RequireJWT |
+| `supplier/` | `-include-tags supplier` | `/api/user/supplier/*`；RequireJWT + RequireRole |
+| `payment/` | `-include-tags payment` | `/api/payment/*` 公开回调（无鉴权） |
+| `paymentadmin/` | `-include-tags payment-admin` | `/api/admin/payment/*`（挂 admin 鉴权组） |
+| `org/` | `-include-tags org -package org -o org/api.gen.go` | **只装** `/api/user/org/*`（绝对 spec path、无独立 BaseURL）；整组 `RequireIdentity → RequireOrgOwner` |
+
+- **admin 排除表必须含 `org`**：漏加 ⇒ owner 端点混进 admin 生成物（编译期缺实现，
+  或管理面静默多出非管理端点）。**admin 组织端点留在 `organizations` tag**：相对路径
+  （`/organizations…`）+ `BaseURL=/api/admin`；绝对路径的 owner 面是**另一个包/另一种
+  鉴权模型**，不得合并（相对与绝对路径不能同包共存）。
+- **`/api/user/me/*` 进既有 user tag**（4 op，JWT-only 本人面）：它不需要 owner 门，
+  混进 org tag 会逼出逐路由白名单。
+- **服务级路由矩阵必须走真 `server.NewServer`**：`org/router_test.go` 直调
+  `orgapi.Router(...)`，绕过 server 的挂载层（P4 的精确路径 `/api/user/org` 不可达
+  缺陷正是这样漏掉的）。装配级矩阵在 `internal/server/org_routes_pg_test.go` +
+  `org_scope_fence_pg_test.go`；路径前缀 ↔ tag ↔ 生成包的**无 PG** 对拍门是
+  `internal/server/org_authz_boundary_test.go`（P5 新端点按前缀规则自动纳入）。
 - `codex_account_id.go`：**codex account id 派生策略的唯一实现**（`deriveAccountID`）
   + 在线查询端口 `AccountIDResolver`。
   - `func (h *AdminAPI) deriveAccountID(ctx, typ credential.Type, oauthTok, patKey string) string`

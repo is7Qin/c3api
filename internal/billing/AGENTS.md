@@ -105,11 +105,20 @@
   共用 `settleLaneParallel`，实现因 summary 类型不同写成同构变体——这是已登记的 P2 结构
   偏离，不是新自由；改它必须保持桶键/失败抑制/汇总同形）。
 - **锁序（K7′，P3 真库裁决冻结）**：`org_wallets → organizations(FOR KEY SHARE) →
-  org_members → users`（`users` 永远最后）。两条**成对**落地形态（缺一仍死锁）：
+  org_members → users`（`users` 永远最后）。**按动到的资源分族**（两种形态，不可互相复用）：
   ① 结算语句 `settleOrgSQL` 里的 `org_lock_anchor AS MATERIALIZED (SELECT … FROM organizations …
   FOR KEY SHARE)`，且 `budgeted` 必须依赖它（`AND (SELECT COUNT(*) FROM org_lock_anchor) >= 0`）；
-  ② 成员类资金事务首语句 `LockOrganization`（service `orgFundPolicyTx`：budget reset / 成员
-  开关额度；P4 软删/邀请同形）。
+  ② **成员类资金事务**首语句 `LockOrganization`（service `orgFundPolicyTx`：budget reset / 成员
+  开关额度；P4 软删/邀请同形）——动成员/审计行，锁集里**没有钱包**；
+  ③ **钱包类 / 转账 = 钱包先行**：`repository.TransferOrgFunds` 的前两条语句就是
+  `org_wallets(FOR UPDATE) → organizations(FOR KEY SHARE)`（service `orgFundTransferTx`
+  **不**预锁 organizations；credit/debit/write_off 的首锁同样是 `lockOrgWallet`）。
+  **不要照 policyTx 的 O-first 改回转账**（P4 锁序裁决真库负对照：转账变异成
+  organizations-first 后 `transfer-in × credit` = **246/500** 事务 40P01、确定性交错 ×settle/×credit
+  必现死锁；K7′ 恢复后 0/500）。成员类事务安全的前提正是它的锁集里没有 W；钱包/转账先锁 W
+  才能与结算车道同向。入口↔形态的机器判据在 service 的 `TestOrgFundEntryTxForms`
+  （`orgWriteEntryForms`），原语↔封装配对在 `TestOrgRawPrimitiveCallSiteGate`
+  （`orgWrapperAllowedPrimitives`）。
   **禁止依赖外键/触发器顺带取 `organizations`**：`org_balance_logs.org_id` 的 FK 锁由 AFTER
   ROW 触发器在**语句末尾**取得 ⇒ 只靠 FK 时 organizations 永远排在同一语句所有显式锁之后
   （HEAD 的 settle 因此把 org_members 排到了 organizations 之前，与 P1 替换写

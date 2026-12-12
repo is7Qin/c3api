@@ -133,7 +133,8 @@ var _ = pkg.T(T{})         // ❌ 假绿：defined type 与底层类型之间恒
 | `rulepersist_edge_test.go` | 本包 | `internal/scheduler` 生产侧**不得** import `rulepersist`（`testFixtureAllow` 放宽了测试侧，矩阵看不见，必须独立读 import 块） |
 | `internal/repository/settle_org_lock_order_internal_test.go` | repository | **org 结算语句锁序形状**（K7′）：`org_lock_anchor AS MATERIALIZED … FOR KEY SHARE` 必须在 `budgeted` 之前、依赖 `wallet_pre`、且被 `budgeted` 恒真依赖；桶键 `payer_id % $2 = $3` + 白名单 `payer_kind='org'`。删任一锚 = `settle × ReplaceOrgMembers` 确定性 ABBA（真库 40P01） |
 | `internal/repository/org_repo_lock_order_test.go` | repository | P1 替换写（members/grants）**第一条语句**必须是 `lockOrganization`（`organizations FOR UPDATE`），且该语句只许有这一次调用 |
-| `internal/service/org_fund_lock_order_test.go` | service | **资金写事务只有两种锚点形态**：`orgFundPolicyTx`（事务首语句 `LockOrganization`）与 `orgFundWalletTx`（**不得**调 `LockOrganization`，钱包先行）；写入口必须用对形态（credit/debit/write_off→wallet；reset/成员额度→policy）。禁止第三种锁序 |
+| `internal/service/org_fund_lock_order_test.go` | service | **资金写事务有三种锚点形态**（P4 起）：`orgFundPolicyTx`（事务首语句 `LockOrganization`）与 `orgFundWalletTx`（**不得**调 `LockOrganization`，钱包先行）与 `orgFundTransferTx`（转账；**不得**预锁 organizations，首锁由 `repository.TransferOrgFunds` 落成 `org_wallets → organizations FOR KEY SHARE`）。入口→形态是**表驱动判据**（`orgWriteEntryForms`）：每个写入口恰一次目标封装 + 零次其它形态，且「调用事务封装的 service 函数集合 ≡ 表键集合」（新增写入口必须登记）。禁止第四种锁序；`orgWalletWrite` 只是钱包分派器（不自开事务） |
+| `internal/service/org_primitive_gate_test.go` | service | **primitive ↔ wrapper 配对**（P4）：每个 TxStore 组织写原语只许出现在语义对应封装的**入口闭包**里（`orgWrapperAllowedPrimitives`；转账原语进 policy 闭包 = O-first 246/500 40P01，成员写进 transfer 闭包 = M→O ABBA），封装**实现体**闭包另表（只许首锁锚）。错配在编译/单事务语义上都正常，只有并发死锁罚 |
 | `internal/proxy/pipeline_shortcircuit_gate_test.go` | proxy | **`EffectiveMultiplier` 在 pipeline 恰一个调用点且必须在 `if needMult` 分支体内**（K13 短路：健康用户零额外调用；放进实参位 = 急切求值，全包行为测试仍绿） |
 | `internal/billing/effective_multiplier_call_sites_test.go` | billing | `EffectiveMultiplier` 的**热调用点点集**冻结（BASE 两处：计费盖章 + 402 预检），多一处就是绕过快照的热路径 |
 | `internal/billing/effective_multiplier_inline_shape_test.go` | billing | `EffectiveMultiplier` 的 inline 形状（包装可内联、慢体 `//go:noinline`；形态退化会让两个热调用点变成真实 CALL） |
@@ -146,6 +147,28 @@ var _ = pkg.T(T{})         // ❌ 假绿：defined type 与底层类型之间恒
 ② 先写一条**变异验证**证明门非空转（改坏实现 → 门红 → 还原 → SHA256 一致），把变异写进
 提交/报告；③ 门禁自测文件必须在「改坏就红」的意义上可执行——不要写"断言源码里存在某个
 字符串"这种同义反复（除非字符串本身就是冻结契约的逐字锚）。
+
+### P4 授权快照锚点（与上面的锁序锚点无关，别混）
+
+owner-only 授权面（`/api/user/org/*`）的读侧事实是 `auth.MembershipSnapshot`：
+**独立 `atomic.Pointer[map[int64]auth.OrgMembership]`**，语义是「零值 = 拒绝」（`RequireOrgOwner`
+对未装载/非 owner 一律 404）。三个结构性约束（P4 设计评审 §1.3 / D2）：
+
+1. **不进 `domain.UserSnapshot`**：那个快照会被 `service/user.go` 与 `proxy/auth.go` 的
+   reload **整包替换**（`a.states = u` 换引用）——成员资格塞进去必然在第一次用户快照刷新时
+   静默丢失（全 owner 404）。成员资格因此是**第二个原子指针**，只是与用户快照共用同一把
+   `Auth.Reload` 的装载/发布时序。
+2. **发布点唯一**：装载（`LoadOrgMemberships`，SQL 里 `status='active'` 过滤）→ 发布
+   （`proxy/auth.go` 的 `a.orgMembers.Store(orgFacts)`）都在 `Auth.Reload` 内；装载失败
+   保留上一份成功视图（fail-closed 的旧值，绝不 Store 空表）。这条生产接缝由
+   `internal/proxy/auth_membership_test.go` 钉住（纯单测 + 真库：owner 200 / 非 owner 404 /
+   removed 404 / nil loader fail-closed），**不要**再用 server 级夹具里手工灌的
+   `auth.MembershipSnapshot` 替身证明这条链路。
+3. **写命令仍要事务内二次校验**（`tx.LockOrgOwner`）：快照允许 stale 到下一次成功 reload
+   （auth-sync 兜底 60s），授权不能只靠它。
+
+`OrgScope` 的零值=拒绝是**类型层**事实（字段未导出 + `ok` 只由 `orgScopeFor` 置位，
+`TestOrgScopeOnlyConstructedInAuth` 拦外部复合字面量），不依赖上面任何装载时序。
 
 ## 验证
 
