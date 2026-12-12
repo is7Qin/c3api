@@ -327,6 +327,9 @@ func TestPaymentMethodsHonorsGlobalSwitch(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var created userapi.CreateOrderResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	// 下单响应的 amount_usd 是回显，不是重算：单位(1e-9 USD) → 分的除数写作
+	// MoneyUnitsPerCent（1e7）。写死 /1000（旧单位）会在这里显示 "10000.00"。
+	require.Equal(t, "1.00", created.AmountUsd, "下单回显金额 = $1.00（不是真值 ×10000）")
 
 	// 关开关（读路径走内存快照，必须 Reload 才生效）。
 	_, err := p.store.SetSetting(ctx, domain.SettingPaymentEnabled, domain.SettingTypeSwitch, "false")
@@ -539,7 +542,7 @@ func TestAdminOrdersSurface(t *testing.T) {
 	order := &domain.Order{
 		ID: 1, OutTradeNo: testOrderNo, UserID: p.userID, Provider: domain.ProviderEpayV2,
 		AccountKey: paymentMainAccount,
-		Status:     domain.OrderStatusPending, CreditMilli: 1_000_000, PayMinor: 7200,
+		Status:     domain.OrderStatusPending, CreditMilli: 10 * domain.MoneyUnitsPerUSD, PayMinor: 7200,
 		Currency: "CNY", RateMicro: 7_200_000, PayType: epay.PayTypeAlipay,
 		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(30 * time.Minute),
 	}
@@ -553,7 +556,7 @@ func TestAdminOrdersSurface(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
 	require.Equal(t, testOrderNo, detail.OrderNo)
 	require.Equal(t, paymentMainAccount, detail.AccountKey)
-	require.Equal(t, "10.00", detail.AmountUsd, "金额必须走定点字符串（毫分 → USD）")
+	require.Equal(t, "10.00", detail.AmountUsd, "金额必须走定点字符串（单位 → USD；$10 = 1e10 单位）")
 	require.Equal(t, "72.00", detail.PayAmount)
 	require.Equal(t, "7.200000", detail.Rate)
 
@@ -598,7 +601,7 @@ func seedOrder(t *testing.T, p *paymentHarness, id int64, outTradeNo, accountKey
 	o := &domain.Order{
 		ID: id, OutTradeNo: outTradeNo, UserID: p.userID, Provider: domain.ProviderEpayV2,
 		AccountKey: accountKey, Status: domain.OrderStatusPending,
-		CreditMilli: 1_000_000, PayMinor: 7200, Currency: "CNY",
+		CreditMilli: 10 * domain.MoneyUnitsPerUSD, PayMinor: 7200, Currency: "CNY",
 		RateMicro: 7_200_000, PayType: epay.PayTypeAlipay,
 		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(30 * time.Minute),
 	}
