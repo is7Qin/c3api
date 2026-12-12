@@ -76,7 +76,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			return http.StatusBadRequest, nil, true, nil
 		}
 		reqModel := gjson.GetBytes(body, "model").String()
-		ctx, cancel := context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)
+		ctx, cancel := p.streamBudgetCtx(ctx)
 		defer cancel()
 		// gemini 的 stream 在 URL 而不在 body ⇒ 必须把 `"stream":true` 显式写进
 		// 上游体；对既有两方向字节等价（`setStreamAndModel` 在"已是 true 且 model

@@ -84,7 +84,7 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 	// generations 与 edits 共用图像计费口径，但 operation tag 必须保持独立，避免质量数据碰撞。
 
 	if stream {
-		ctx, cancel := context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)
+		ctx, cancel := p.streamBudgetCtx(ctx)
 		defer cancel()
 		// request_patch：multipart 的 body 结构性跳过（非 JSON，只注入头）；
 		// JSON body 照常 splice（spec §3 矩阵）。

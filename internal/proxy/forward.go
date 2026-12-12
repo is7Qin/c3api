@@ -60,6 +60,14 @@ type Config struct {
 	StreamKeepaliveInterval time.Duration
 }
 
+// streamBudgetFunc 是「流式上游预算 ctx」的构造缝（包内类型；nil = 生产默认）。
+// 生产代码只经 (*Proxy).streamBudgetCtx 取预算 ctx，默认实现建在**出口自己持有
+// 的那层 ctx** 上（cfg.UpstreamStreamTimeout + errGatewayUpstreamTimeout 哨兵）；
+// 测试经 p.streamBudget 替换预算的来源（spec h7-budget-determinism §5.2.1/§5.2.2：
+// 注入点必须与出口持有的 ctx 同层，否则写失败恢复路径的 o.cancel() 会与到期
+// 争抢同一个 cause）。调用点由 stream_budget_call_sites_gate_test.go 的 AST 门钉住。
+type streamBudgetFunc func(context.Context) (context.Context, context.CancelFunc)
+
 type Proxy struct {
 	cfg     Config
 	sched   *scheduler.Scheduler
@@ -81,6 +89,10 @@ type Proxy struct {
 	// Owned by main, reachable via composition; hot path not yet wired.
 	qualityRecorder    *quality.Recorder
 	pipelineFlowAppend AttemptFlowAppend
+	// streamBudget 是流式预算 ctx 的测试缝（nil = 生产默认，见 streamBudgetCtx）。
+	// 与 pipelineFlowAppend 同款：包内字段、构造期不赋值、测试按需覆盖；生产
+	// 代码只在 streamBudgetCtx 里读它一次——不存在第二套预算来源。
+	streamBudget streamBudgetFunc
 	// cont is the hard-continuation binding store (internal/continuation,
 	// main 经 Deps.Continuation 注入；nil = 未装配——Responses 请求零
 	// Redis，previous_response_id 请求 fail-closed）。
@@ -240,6 +252,27 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 	p.httpSink = &httpSink{}
 	p.wsSink = &wsSink{}
 	return p
+}
+
+// streamBudgetCtx 是流式上游预算 ctx 的**唯一**构造点（spec h7-budget-determinism
+// §5.2.1）。默认实现与原先散在 8 个流式出口里的
+// `context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)`
+// 逐字等价：到期用 errGatewayUpstreamTimeout 哨兵表达 cause（序 0b 归因只认它，
+// 见 streamFailureOf），取消走标准 CancelFunc。
+//
+// 为什么必须收敛成一个方法：调用点下沉到「出口自己持有的那层 ctx」是 0b 出口的
+// 结构性前提——预算 ctx 与交给 sserelay 的 Output 是同一个对象时，写失败恢复路径
+// 的 o.cancel() 只可能再次触发同一次到期（幂等），不存在「谁先把 cause 改成
+// Canceled」的空间。散写就退回「靠人记得改 8 处」，所以由
+// stream_budget_call_sites_gate_test.go 的 AST 门机械钉住。
+//
+// 测试缝：p.streamBudget 非 nil 时**完全替换**预算来源（_test.go 用它把「到期」
+// 从墙钟改成首帧写失败事件触发）。
+func (p *Proxy) streamBudgetCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if p.streamBudget != nil {
+		return p.streamBudget(ctx)
+	}
+	return context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)
 }
 
 // QualityRecorder returns the dormant quality recorder (may be nil in tests).

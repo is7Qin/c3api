@@ -30,7 +30,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 		// 客户端请求模型：流式无完整 params 解析，gjson 顶层
 		// 提取（1 次分配，远低于旧的完整参数解析）。ChatModel 即 string 别名。
 		reqModel := gjson.GetBytes(body, "model").String()
-		ctx, cancel := context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)
+		ctx, cancel := p.streamBudgetCtx(ctx)
 		defer cancel()
 		// SDK NewStreaming 会在请求层注入 "stream": true；原始请求必须显式注入，
 		// 否则上游按非流式响应，relay 收不到 SSE。注入后仍需发送原始 body。

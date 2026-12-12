@@ -58,7 +58,7 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 	reqModel := gjson.GetBytes(body, "model").String()
 
 	if stream {
-		ctx, cancel := context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)
+		ctx, cancel := p.streamBudgetCtx(ctx)
 		defer cancel()
 		// 出网顺序与 T3 的三个 gemini 上游方向逐条一致：bodyPatch → 剥离 → 出栈。
 		// 模型在 URL、流式在 URL 动作 ⇒ 出网体不得带 model/stream（A1/A5）。

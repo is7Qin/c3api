@@ -27,7 +27,7 @@ var errStreamWriteFailed = errors.New("image stream write failed")
 
 func (p *Proxy) streamImageGeneration(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, params *domain.ImageGenParams, gen imageStreamGenerator) (int, []byte, bool, error) {
 	// 首事件前保留 HTTP 错误语义；首事件后只能写 SSE error 帧，计费使用已收集的图片和令牌。
-	ctx, cancel := context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)
+	ctx, cancel := p.streamBudgetCtx(ctx)
 	defer cancel()
 
 	opTag := OperationTag(domain.OpImagesGenerations)
