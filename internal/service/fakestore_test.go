@@ -90,6 +90,12 @@ type fakeStore struct {
 	// groupPriceCallOrder 记录写事务内组价调用的**先后序**（lock/get/count/replace/
 	// delete；fakeTx 记录、WithTx 回写）——断言 spec §4.5「事务内按序执行」。
 	groupPriceCallOrder []string
+	// orgFundTxErrs 组织资金事务的整事务错误注入（**共享指针**：重试跨多次 WithTx
+	// 仍按 FIFO 消费）——P3 pgretry 用例（40P01/55P03 → 有界重试 → 409）。
+	orgFundTxErrs *errQueue
+	// orgFundTxOps 组织资金事务内的语句先后序（lock/wallet/member/reset；fakeTx 记录、
+	// WithTx 回写）——断言「成员类事务首语句是 LockOrganization」「钱包类事务不锁组织行」。
+	orgFundTxOps []string
 	// priceEntryErr 注入 GetPriceEntry 普通错误（500 透传用例：写面 ④ 读基底失败
 	// 不得退化成 400/无基底）。
 	priceEntryErr error
@@ -1821,6 +1827,12 @@ func (f *fakeStore) UpdateUserBalanceWarningThreshold(ctx context.Context, userI
 func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// 组织资金事务整事务错误注入（P3 pgretry 用例）：错误在 fn 之前返回 = 事务在
+	// 第一条语句/提交处被 PG 判 40P01/55P03 的形态；重试由 withOrgWriteRetry 驱动，
+	// 注入队列跨多次 WithTx 按 FIFO 消费。
+	if err := f.orgFundTxErrs.next(); err != nil {
+		return err
+	}
 	tx := &fakeTx{
 		codes:  cloneCodeMap(f.codes),
 		uses:   cloneUseMap(f.uses),
@@ -1865,6 +1877,7 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 	// Lock/调用序观测回写（提交/回滚都记录——断言「事务内按序执行」不依赖提交）。
 	f.groupPriceLockOrder = append(f.groupPriceLockOrder, tx.groupPriceLockOrder...)
 	f.groupPriceCallOrder = append(f.groupPriceCallOrder, tx.groupPriceCallOrder...)
+	f.orgFundTxOps = append(f.orgFundTxOps, tx.orgFundTxOps...)
 	if fnErr != nil {
 		return fnErr // 回滚：暂存丢弃
 	}
@@ -2077,6 +2090,9 @@ type fakeTx struct {
 	// groupPriceCallOrder 记录事务内组价调用先后序（lock/get/count/replace/delete；
 	// WithTx 回写到 store 供用例断言「按序执行」）。
 	groupPriceCallOrder []string
+	// orgFundTxOps 组织资金事务内的语句先后序（lock/credit_wallet/update_member/
+	// reset_budget；WithTx 回写到 store 供 pgretry/锁序形态用例断言）。
+	orgFundTxOps []string
 	// 支付订单暂存（行锁读单 + 条件迁移置 paid；提交/回滚同 WithTx）。
 	orders map[int64]*domain.Order
 	// orderErrs 与 fakeStore **共享指针**（重试编排跨多次事务）；markPaidErr 单点注入。

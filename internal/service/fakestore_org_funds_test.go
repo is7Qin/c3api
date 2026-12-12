@@ -105,7 +105,11 @@ func (o *fakeStoreOrgs) ListOrgBalanceLogs(ctx context.Context, orgID int64, lim
 
 // --- fakeTx（资金原语；WithTx 暂存） ---
 
+// recordOp 记录事务内语句先后序（锁序形态/pgretry 用例观测面；WithTx 提交/回滚后回写）。
+func (f *fakeTx) recordOp(op string) { f.orgFundTxOps = append(f.orgFundTxOps, op) }
+
 func (f *fakeTx) LockOrganization(ctx context.Context, orgID int64) error {
+	f.recordOp("lock_organization")
 	f.orgLockOrder = append(f.orgLockOrder, orgID)
 	if _, ok := f.orgWallets[orgID]; ok {
 		return nil
@@ -151,6 +155,7 @@ func (f *fakeTx) appendOrgLog(orgID int64, kind string, amount int64, w *domain.
 }
 
 func (f *fakeTx) CreditOrgWallet(ctx context.Context, orgID, amount int64, kind string, requestKey *string, actorID *int64, memo *string) (*domain.OrgWallet, bool, error) {
+	f.recordOp("credit_wallet")
 	if amount <= 0 {
 		return nil, false, fmt.Errorf("%w: credit amount must be positive", repository.ErrInvalidInput)
 	}
@@ -172,6 +177,7 @@ func (f *fakeTx) CreditOrgWallet(ctx context.Context, orgID, amount int64, kind 
 }
 
 func (f *fakeTx) DebitOrgWallet(ctx context.Context, orgID, amount int64, kind string, requestKey *string, actorID *int64, memo *string) (*domain.OrgWallet, bool, error) {
+	f.recordOp("debit_wallet")
 	if amount <= 0 {
 		return nil, false, fmt.Errorf("%w: debit amount must be positive", repository.ErrInvalidInput)
 	}
@@ -194,6 +200,7 @@ func (f *fakeTx) DebitOrgWallet(ctx context.Context, orgID, amount int64, kind s
 }
 
 func (f *fakeTx) WriteOffOrgWallet(ctx context.Context, orgID, amount int64, requestKey *string, actorID *int64, memo *string) (*domain.OrgWallet, bool, error) {
+	f.recordOp("write_off_wallet")
 	if amount <= 0 {
 		return nil, false, fmt.Errorf("%w: write-off amount must be positive", repository.ErrInvalidInput)
 	}
@@ -216,6 +223,7 @@ func (f *fakeTx) WriteOffOrgWallet(ctx context.Context, orgID, amount int64, req
 }
 
 func (f *fakeTx) UpdateOrgMemberFunds(ctx context.Context, p *domain.OrgMemberFundPatch) (*domain.OrgFundMember, error) {
+	f.recordOp("update_member_funds")
 	m, ok := f.orgFundMembers[p.OrgID][p.UserID]
 	if !ok {
 		return nil, fmt.Errorf("%w: org member org=%d user=%d", repository.ErrNotFound, p.OrgID, p.UserID)
@@ -237,6 +245,7 @@ func (f *fakeTx) UpdateOrgMemberFunds(ctx context.Context, p *domain.OrgMemberFu
 }
 
 func (f *fakeTx) ResetOrgMemberBudget(ctx context.Context, orgID, userID, actorID int64) (int64, error) {
+	f.recordOp("reset_member_budget")
 	m, ok := f.orgFundMembers[orgID][userID]
 	if !ok {
 		return 0, fmt.Errorf("%w: org member org=%d user=%d", repository.ErrNotFound, orgID, userID)
