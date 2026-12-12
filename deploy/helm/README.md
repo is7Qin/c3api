@@ -98,6 +98,56 @@ Three consequences to plan for:
    *shape* only (and needs `-allow-destructive`), so do not plan a rollback to a
    pre-contract image.
 
+### One-time stop-the-world step (money unit 1e-9 release)
+
+This release carries `0016_money_unit_scale` (`migrate.RequiredVersion` **16**).
+It is a **data-only** migration with no DDL: it multiplies every amount column
+in place by 10000, because the minimum money unit goes from `1e-5` USD ("毫分")
+to `1e-9` USD. From this release on, one unit is `1e-9` USD
+(`domain.MoneyUnitsPerUSD`); column names such as `*_millis` / `credit_milli`
+are unchanged.
+
+Unlike a contract migration this one is **not** opt-in: a plain `-migrate up`
+applies it. What it needs instead is a **stopped cluster**, because a
+mixed-version window cannot be told apart afterwards (an old pod reads the new
+units as `x10000` balance, a new pod reads old units as `1/10000`). The migrate
+Job therefore runs a preflight: it reads the discovery heartbeat set
+(`c3api:cluster:members`) and **refuses** while any member is alive:
+
+```
+migrate up: preflight: refusing to apply [16] while 1 instance(s) are still heartbeating: [...]
+金额单位变更必须先把实例缩到 0: scale to replicas=0, wait >= 20s ...
+```
+
+So the upgrade window is:
+
+1. **Scale to 0**: `kubectl scale deploy/<release>-c3api --replicas=0` (or
+   `docker compose down` for compose deployments).
+2. **Wait at least 20 s** so the discovery key expires (`discovery.go` `keyTTL`
+   = 20 s; members are pruned after `memberTTL` = 15 s of silence).
+3. **`helm upgrade`** — the pre-upgrade Job runs `-migrate up`, the preflight
+   sees no live member and the scaling transaction runs.
+4. **Scale back up** (the Deployment that comes with the release does this).
+
+"Automatic" still means *no hand-written SQL*: the Job runs by itself, but the
+window is down. If you know the heartbeats are stale (a killed pod, still
+inside the 20 s key TTL) you can skip the wait: run the migration by hand with
+`-migrate up -allow-live-members` (same `kubectl run` shape as the contract
+step below) and let the Job find nothing left to apply. That flag is the only
+way past the gate and it is deliberately **not** wired into the chart's Job. If
+Redis is unreachable the preflight fails closed for the same reason — you
+cannot prove "nobody is serving" without it.
+
+Rolling **back** (`-migrate down -allow-destructive`) divides by 10000 again
+and truncates the sub-`1e-5` USD remainders that the new unit could express;
+only do it to go back to an old image, also with the cluster stopped.
+
+Two things the preflight cannot fix for you: `settings.default_user_balance` /
+`default_user_temp_balance` are scaled only when their value is an integer
+string (a non-numeric value is left untouched and reported as a WARN — fix it
+by hand to the new unit), and any hand-built reporting query outside this repo
+that assumed 1 USD = 100000 units must be updated.
+
 ## Uninstalling
 
 ```bash

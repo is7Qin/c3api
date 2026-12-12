@@ -7,6 +7,12 @@
 `discovery.go` 的 `Discovery` / `New` / `Stats` / `RendezvousOwner`：
 单 ZSET 心跳成员协议替换手工 `cluster.instances` 设置——实例心跳注册、活体计数即多实例预算分摊基数 N。
 
+`LiveMembers`（`discovery.go`）是无状态一次性读取：返回 score 严格晚于 `now-memberTTL`
+的 member 列表，**与 tick 的剪除口径逐字相同**（同一截止线、同一开闭区间）。唯一调用点是
+`cmd/server/migrate_preflight.go` 的停机闸门（金额单位迁移前判「还有没有别人在跑」），
+它只读不写、不注册、不碰本地 `Discovery` 状态；不要把「读心跳」做成 `Discovery` 的方法，
+那会把一次性命令行诊断拖进常驻对象的生命周期。
+
 ## 协议
 
 - key `c3api:cluster:members`
