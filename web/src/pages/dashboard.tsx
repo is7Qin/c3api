@@ -16,7 +16,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Skeleton } from '@/components/ui/skeleton'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { StatusBadge } from '@/components/status-badge'
-import { browserTimeZone, fmtTTFT, formatPercent, truncate } from '@/components/fmt'
+import { browserTimeZone, fmtTTFT, formatPercent, formatUSD, truncate } from '@/components/fmt'
 
 const fadeUp = {
   initial: { opacity: 0, y: 12 },
@@ -95,12 +95,14 @@ export default function Dashboard() {
     { key: 'disabled', icon: PowerOff, descKey: 'dashboard.statusCards.disabled' },
   ] as const satisfies readonly { key: keyof typeof statusCounts; icon: typeof Activity; descKey: DynamicKey }[]
 
-  // 今日汇总卡（USD 口径——API 边界已 /1e5 换算；spec 2026-08-14：call_count
-  // 按次调用与 requests 并列——图片生成 = 张数、search = 1）。
+  // 今日汇总卡（USD 口径——API 边界已按 domain.MoneyUnitsPerUSD（1e9 单位/USD）
+  // 换算；spec 2026-08-14：call_count 按次调用与 requests 并列——图片生成 = 张数、
+  // search = 1）。金额一律走 `formatUSD`：手写 `toFixed(4)` 会把 $6e-7 抹成 $0.0000
+  // （新单位下小额是常态，见 spec money-unit-scale §8）。
   const summaryCards = [
     { key: 'requests', icon: Activity, labelKey: 'dashboard.summaryCards.requests', value: ov?.summary.requests ?? 0 },
     { key: 'callCount', icon: Boxes, labelKey: 'dashboard.summaryCards.callCount', value: ov?.summary.call_count ?? 0 },
-    { key: 'cost', icon: Coins, labelKey: 'dashboard.summaryCards.cost', value: `$${(ov?.summary.cost_usd ?? 0).toFixed(4)}` },
+    { key: 'cost', icon: Coins, labelKey: 'dashboard.summaryCards.cost', value: ov?.summary.cost_usd ? formatUSD(ov.summary.cost_usd) : '$0' },
     { key: 'tokens', icon: Zap, labelKey: 'dashboard.summaryCards.tokens', value: formatCompact(ov?.summary.total_tokens ?? 0) },
   ] as const
 
@@ -282,7 +284,7 @@ export default function Dashboard() {
                                         <span className="flex w-full justify-between text-muted-foreground">
                                           <span>{t('dashboard.tableCost')}</span>
                                           <span className="font-mono font-medium text-foreground tabular-nums">
-                                            ${row.cost_usd.toFixed(4)}
+                                            {formatUSD(row.cost_usd)}
                                           </span>
                                         </span>
                                         <span className="flex w-full justify-between text-muted-foreground">

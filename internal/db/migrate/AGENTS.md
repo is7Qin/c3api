@@ -122,6 +122,22 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
      （半缩放比停机更危险），于是 `UPDATE` 会**无限期等**那个实例的行锁——实操上的表现
      是 Job 挂到 `activeDeadlineSeconds` 被杀、单事务回滚（无半缩放），窗口一直关着。
      所以流程要求的是 `replicas=0` 把 pod **清干净**，不是「等一会没动静」。
+     第二种（更安静）的半缩放面不需要行锁：僵尸实例只 **INSERT** `usage_logs` / 只写
+     `0016` 不 UPDATE 的行时不会阻塞缩放事务 ⇒ 0016 正常提交并「成功」，而 0016 提交
+     之后落进来的行是**旧单位**写进新单位表（同一张表混两种单位）。这种行没有任何错误
+     信号，只在日后变成解释不清的营收缺口——所以前置条件与锁无关，是「不许有活实例」。
+     ⚠ **禁止在 `-migrate down` 之前回旧镜像**（含 `kubectl rollout undo`、
+     `helm rollback --no-hooks`）：0016 之前的二进制 head=15、**根本没有
+     `needsZeroInstances` 这个概念**，而 `Decide`（`migrate.go`）只在「库落后于二进制」
+     时判 readonly；`db_head > binary_head` 恰恰是它**故意放行**的 k8s 回退态
+     （WARN + `/readyz` 绿）。又因 0016 无 DDL，**没有任何 42703/checksum 报错能拦** ⇒
+     旧二进制照常把每个金额列读成 1/10000。唯一判据是启动日志
+     `schema gate: …` 行的 `db_head=16` / `binary_head=15` / `binary_required=15`
+     （`cmd/server/wiring_infra.go`；本分支起的二进制还会在 `detail` 里把
+     「serving on the expand-only guarantee」换成 **"this is NOT the expand-only
+     case"**，`Decide` 的 `aheadZeroInstanceVersions` 判 (binary_head, db_head] 是否含
+     停机型版本）——但那对**已在跑的旧二进制无效**，只是给将来同类迁移留正确信号。
+     处置：立刻缩 0 → `-migrate down` → 旧镜像；或直接上新镜像。
   8. **down** 同表同列 `/10000`：整数截断是**声明过的**损失（`ROLLBACK DROPS:` 行写明），
      只用于回滚到旧二进制且同样要求停机；`supplier_settlements`/`supplier_frozen_chunks`
      的 `CHECK (> 0)` 在 1..9999 行上会让整条 down 回滚（有意：不留 0 金额行）。
