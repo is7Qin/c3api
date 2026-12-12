@@ -206,7 +206,8 @@ func (r *OrgRepo) CreditOrgWallet(ctx context.Context, orgID, amount int64, kind
 	if err := r.insertOrgBalanceLog(ctx, orgID, kind, amount, next, requestKey, actorID, memo); err != nil {
 		return nil, false, err
 	}
-	next.UpdatedAt = w.UpdatedAt
+	// next.UpdatedAt 已由 writeOrgWallet 用 RETURNING 回填为**本次写入后**的值
+	// （此前这里写 `next.UpdatedAt = w.UpdatedAt` 回填旧值——AX7 修掉的失真源）。
 	return next, true, nil
 }
 
@@ -367,6 +368,55 @@ func (r *OrgRepo) ResetOrgMemberBudget(ctx context.Context, orgID, userID, actor
 	return prev, nil
 }
 
+// --- 回滚前置（0018 down 的**可执行**判据，spec §14） ---
+
+// OrgRollbackPrecondition 0018 回滚前置的两项计数（spec §14 / 0018 down.sql）：
+//   - ActiveOrgs：仍有 active 组织 ⇒ 它们仍可能产生 payer_kind='org' 的待结算行；
+//   - UnsettledOrgRows：`usage_logs` 里未结算的组织付款行数 ⇒ 回滚后 org 车道不存在，
+//     这些行会**永久滞留**（用户两车道是 `payer_kind IS NULL` 正面白名单，不会收编）。
+//
+// 两项都必须是 0 才允许回滚 0018（先 disable 全部组织、等结算排空）。
+// 这是把 down.sql 里的一段散文变成可执行检查：回滚前跑它，非 0 就别回滚。
+type OrgRollbackPrecondition struct {
+	ActiveOrgs       int64
+	UnsettledOrgRows int64
+}
+
+// OK 两项计数都为 0 = 回滚前置满足。
+func (p OrgRollbackPrecondition) OK() bool { return p.ActiveOrgs == 0 && p.UnsettledOrgRows == 0 }
+
+// Err 前置不满足时返回可读错误（含分项计数；满足时 nil）。
+func (p OrgRollbackPrecondition) Err() error {
+	if p.OK() {
+		return nil
+	}
+	return fmt.Errorf("org rollback precondition not met: active_orgs=%d unsettled_org_rows=%d (disable all organizations and drain the org settle lane first)",
+		p.ActiveOrgs, p.UnsettledOrgRows)
+}
+
+// CheckOrgRollbackPrecondition 统计 0018 回滚前置（只读；回滚 runbook 用）。
+func (r *OrgRepo) CheckOrgRollbackPrecondition(ctx context.Context) (OrgRollbackPrecondition, error) {
+	rows, err := r.query(ctx,
+		`SELECT
+			(SELECT COUNT(*) FROM public.organizations WHERE "status" = 'active'),
+			(SELECT COUNT(*) FROM public.usage_logs WHERE NOT billed AND payer_kind = 'org')`, nil)
+	if err != nil {
+		return OrgRollbackPrecondition{}, fmt.Errorf("check org rollback precondition: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return OrgRollbackPrecondition{}, fmt.Errorf("check org rollback precondition: %w", err)
+		}
+		return OrgRollbackPrecondition{}, fmt.Errorf("check org rollback precondition: empty result")
+	}
+	var p OrgRollbackPrecondition
+	if err := rows.Scan(&p.ActiveOrgs, &p.UnsettledOrgRows); err != nil {
+		return OrgRollbackPrecondition{}, fmt.Errorf("check org rollback precondition: %w", err)
+	}
+	return p, nil
+}
+
 // --- 内部辅助 ---
 
 // lockOrgWallet 锁组织钱包行（FOR UPDATE）并返回当前值；缺失 → ErrNotFound。
@@ -403,11 +453,32 @@ func (r *OrgRepo) orgFundReplay(ctx context.Context, orgID int64, requestKey *st
 	return rows.Next(), rows.Err()
 }
 
-// writeOrgWallet 写钱包绝对值（调用方已持钱包行锁）。
+// writeOrgWallet 写钱包绝对值（调用方已持钱包行锁），并把**写入后**的 `updated_at`
+// 回填到 w（`RETURNING updated_at`）。
+//
+// 为什么必须 RETURNING：`org_wallets.updated_at = now()` 是 DB 侧写的值，Go 侧没有
+// 第二份来源。此前这里是 `exec`（无 RETURNING）+ 调用方不赋值 ⇒ 管理面 mutation
+// 响应契约（OrganizationWallet.updated_at 是 required date-time）返回失真时间：
+// credit 回填「更新前」值、debit/write_off 回填零值 `0001-01-01T00:00:00Z`
+// （真库探针实测，见 fix-round2 AX7）。时间戳不是安全判据，但它是对外契约字段，
+// 失真会让「充值真的生效了吗」这类排查失去唯一的时间锚。
 func (r *OrgRepo) writeOrgWallet(ctx context.Context, w *domain.OrgWallet) error {
-	if err := r.exec(ctx,
+	rows, err := r.query(ctx,
 		`UPDATE public.org_wallets SET balance = $2, receivables = $3, updated_at = now()
-		 WHERE org_id = $1`, []any{w.OrgID, w.Balance, w.Receivables}, "update org wallet"); err != nil {
+		 WHERE org_id = $1 RETURNING updated_at`,
+		[]any{w.OrgID, w.Balance, w.Receivables})
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		// 调用方已持钱包行锁（lockOrgWallet 命中）⇒ 这里只可能是并发删行（数据损坏）。
+		return fmt.Errorf("%w: org wallet id=%d", ErrNotFound, w.OrgID)
+	}
+	if err := rows.Scan(&w.UpdatedAt); err != nil {
 		return err
 	}
 	return nil
@@ -546,4 +617,9 @@ func (r *Repository) UpdateOrgMemberFunds(ctx context.Context, p *domain.OrgMemb
 
 func (r *Repository) ResetOrgMemberBudget(ctx context.Context, orgID, userID, actorID int64) (int64, error) {
 	return r.Orgs.ResetOrgMemberBudget(ctx, orgID, userID, actorID)
+}
+
+// CheckOrgRollbackPrecondition 0018 回滚前置（只读；见 OrgRollbackPrecondition）。
+func (r *Repository) CheckOrgRollbackPrecondition(ctx context.Context) (OrgRollbackPrecondition, error) {
+	return r.Orgs.CheckOrgRollbackPrecondition(ctx)
 }

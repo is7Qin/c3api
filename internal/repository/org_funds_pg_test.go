@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -526,7 +527,7 @@ func TestPGOrgFundsConservationAndReconciliation(t *testing.T) {
 // 锁序纪律：本用例的两路都按**生产事务序**（K7′，真库裁决）——
 //   - credit 走 orgFundWalletTx：首锁 org_wallets 行（**不** LockOrganization，
 //     组织行只由流水的 FK KEY SHARE 在语句末尾取得）；
-//   - settle 走 SettleOrgBatch：wallet_pre → org_pre(organizations KEY SHARE) → members。
+//   - settle 走 SettleOrgBatch：wallet_pre → org_lock_anchor(organizations KEY SHARE) → members。
 //
 // 旧版用例给 credit 加了 `LockOrganization` 首句（旧 spec 冻结序），那本身与 org 结算
 // 语句成 ABBA（40P01）——测试自己造死锁。锁序回归门在
@@ -588,4 +589,92 @@ func TestPGOrgFundsMathClamp(t *testing.T) {
 	w := f.wallet(t)
 	require.Zero(t, w.Balance)
 	require.Zero(t, w.Receivables)
+}
+
+// TestPGOrgWalletMutationUpdatedAt AX7（整支评审 N1 真库实测的失真回归门）：
+// admin wallet mutation 的响应 `updated_at` 必须是**本次写入后**的 DB 值。
+//
+// 修前实测：credit 返回更新前时间（仓储把旧 `w.UpdatedAt` 回填）、debit/write_off 返回
+// 零值 `0001-01-01T00:00:00Z`（`writeOrgWallet` 用 exec 不 RETURNING、调用方也不赋值）。
+// 根因是**写入路径不取回 DB 侧 now()**，与时区截断无关；契约字段
+// （OrganizationWallet.updated_at required date-time）不能拿一个不存在的时刻。
+func TestPGOrgWalletMutationUpdatedAt(t *testing.T) {
+	ctx := context.Background()
+	f := newPGOrgFunds(t)
+
+	// 判据：响应值非零且与写入后的 DB 行**同一时刻**（Equal 用 Instant 比较，不做
+	// 时区/struct 逐字段比较——driver 扫描 tz 表达不该让门抖动）。
+	assertEchoesDB := func(label string, resp *domain.OrgWallet) {
+		t.Helper()
+		require.NotNil(t, resp)
+		require.False(t, resp.UpdatedAt.IsZero(), "%s 响应的 updated_at 不得为零值", label)
+		db, err := f.repos.GetOrgWallet(ctx, f.org.ID)
+		require.NoError(t, err)
+		require.True(t, db.UpdatedAt.Equal(resp.UpdatedAt),
+			"%s 响应的 updated_at 必须是写入后的 DB 值（resp=%s db=%s）",
+			label, resp.UpdatedAt.Format(time.RFC3339Nano), db.UpdatedAt.Format(time.RFC3339Nano))
+	}
+
+	creditW, _ := f.credit(t, 100, nil)
+	assertEchoesDB("credit", creditW)
+
+	debitW, _, err := f.debit(t, 40, nil)
+	require.NoError(t, err)
+	assertEchoesDB("debit", debitW)
+
+	// write_off 的入口条件是 receivables >= amount：直插应收（结算欠款之外的第二条
+	// 造应收路径），核销后同样必须回显写入后的 updated_at。
+	_, err = f.conn.Exec(ctx,
+		`UPDATE public.org_wallets SET receivables = receivables + 50 WHERE org_id = $1`, f.org.ID)
+	require.NoError(t, err)
+	writeOffW, err := f.writeOff(t, 30)
+	require.NoError(t, err)
+	assertEchoesDB("write_off", writeOffW)
+}
+
+// TestPGOrgRollbackPrecondition spec §14 / 0018 down.sql 的**可执行**前置
+// （fix-round2 AX6-3）：回滚 0018 前必须满足「所有组织 disabled」且「没有未结算
+// 的 org 行」。修前只有 down.sql 里的一句散文，没有测试也没有可执行检查——
+// 真实回滚时漏一步就会让 org 行永久滞留（用户两车道是 payer_kind IS NULL 正面
+// 白名单，不会收编它们）。
+func TestPGOrgRollbackPrecondition(t *testing.T) {
+	ctx := context.Background()
+	f := newPGOrgFunds(t)
+
+	// ① 初始：组织 active ⇒ 不通过（即便没有未结算 org 行）。
+	pre, err := f.repos.CheckOrgRollbackPrecondition(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), pre.ActiveOrgs)
+	require.Zero(t, pre.UnsettledOrgRows)
+	require.False(t, pre.OK())
+	require.Error(t, pre.Err())
+
+	// ② disabled 但仍有未结算 org 行 ⇒ 仍不通过（行会永久滞留）。
+	//    先把组织 disable，再落一条未结算 org 账单。
+	disabled := domain.OrgStatusDisabled
+	_, err = f.repos.PatchOrganization(ctx, f.org.ID, nil, &disabled)
+	require.NoError(t, err)
+	_ = f.seedOrgRows(t, 1, 10)
+	pre, err = f.repos.CheckOrgRollbackPrecondition(ctx)
+	require.NoError(t, err)
+	require.Zero(t, pre.ActiveOrgs)
+	require.Equal(t, int64(1), pre.UnsettledOrgRows)
+	require.False(t, pre.OK())
+	require.Error(t, pre.Err())
+
+	// ③ 结算排空 ⇒ 通过（两项计数都归零才算满足）。
+	_, err = f.repos.SettleOrgBatch(ctx, 100, 1, 0)
+	require.NoError(t, err)
+	pre, err = f.repos.CheckOrgRollbackPrecondition(ctx)
+	require.NoError(t, err)
+	require.True(t, pre.OK(), "所有组织 disabled + 无未结算 org 行 ⇒ 回滚前置通过")
+	require.NoError(t, pre.Err())
+
+	// ④ 反向：重新出现 active 组织 ⇒ 立刻报错（前置不是一次性的快照）。
+	active := domain.OrgStatusActive
+	_, err = f.repos.PatchOrganization(ctx, f.org.ID, nil, &active)
+	require.NoError(t, err)
+	pre, err = f.repos.CheckOrgRollbackPrecondition(ctx)
+	require.NoError(t, err)
+	require.Error(t, pre.Err())
 }
