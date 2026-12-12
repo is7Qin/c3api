@@ -26,7 +26,7 @@ import { StatusBadge } from '@/components/status-badge'
 import { Badge } from '@/components/ui/badge'
 import { toast } from '@/components/ui/toast'
 import { cn } from '@/lib/utils'
-import { formatDateTime, formatUSD } from '@/components/fmt'
+import { MIN_MULTIPLIER_STEP, fmtUSD, formatDateTime, formatUSD } from '@/components/fmt'
 import { formatGroupMultiplier as formatMultiplier } from '@/components/group-option'
 import { assignableRoles, filterableRoles } from '@/lib/supplier-visibility'
 import { useFeatures } from '@/lib/use-features'
@@ -47,8 +47,9 @@ const STATUSES: UserStatus[] = ['active', 'disabled']
 const formatBalance = (b?: number): string => (b == null ? '—' : `$${b.toFixed(2)}`)
 
 // 余额变动额（有符号 USD）→ +$X / -$X；变更后余额 → $X（可合法为 0）。
-const formatLogAmount = (v: number): string => `${v < 0 ? '-' : '+'}$${Math.abs(v).toFixed(5)}`
-const formatLogBalance = (v: number): string => `$${v.toFixed(5)}`
+// 9 位去尾零：`toFixed(5)` 会把 `$6e-7`（1e-9 单位下真实存在的余额变动）抹成 $0。
+const formatLogAmount = (v: number): string => `${v < 0 ? '-' : '+'}${fmtUSD(Math.abs(v))}`
+const formatLogBalance = (v: number): string => fmtUSD(v)
 
 // 角色徽章：platform_admin 蓝点（管理面）/ supplier 绿点（供应商面）/
 // user 灰点（普通用户，与 groups VisibilityBadge 同风格）。
@@ -705,7 +706,7 @@ export default function Users() {
                         type="number"
                         min={0}
                         max={10}
-                        step={0.1}
+                        step={MIN_MULTIPLIER_STEP}
                         value={row?.mult ?? ''}
                         placeholder={t('groups.assignMultiplierPlaceholder')}
                         onChange={e => setGroupMult(g.ID!, e.target.value)}

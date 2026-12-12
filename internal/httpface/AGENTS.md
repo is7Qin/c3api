@@ -18,6 +18,19 @@
 - `HasJSONKey` / `DecodeRaw`：需要「键存在性（含显式 null）」判据的端点先读原始
   JSON 再走严格结构校验（`DecodeRaw` 仍 1 MiB）。
 - `Deref` / `Ptr` / `ClampLimit` / `LogLimit` / `ClipLogPage`：分页与指针小工具。
+- `convert.go`：**API 边界的单位换算唯一入口**（spec money-unit-scale）。
+  - 金额：`UnitsToUSD` / `UnitsToUSDPtr` / `USDToUnits` —— 1 USD =
+    `domain.MoneyUnitsPerUSD`（1e9，即旧「毫分」的 1/10000）。`*_millis`/`*_milli`
+    标识符与列名沿用历史命名，语义按新单位解读；**任何包都不许再写 `1e5`/`100_000`
+    做金额换算**。
+  - 倍率：`MultBPToNormal` / `MultBPToNormalValue`（bp → 正常值）、
+    `NormalToMultBPChecked`（正常值 → bp，**唯一写面入口**）、
+    `NormalToMultBP`（Deprecated：无 error 通道）。
+    `NormalToMultBPChecked` 的判据只有一条：`v == 0` 或 `v >= MinMultiplierStep`
+    （0.0001 = 1bp）合法，`0 < v < 0.0001` 返回 `ErrMultiplierUnrepresentable` ——
+    它**按值判、不按 bp 判**（`0.00009` 四舍五入是 1bp，但比最小步长小 ⇒ 拒），
+    且**不得**静默舍成 0（0 的语义是「免费」，把 0.00004 变免费是资损错误）。
+    上界（>10）与文案是各写面自己的前置检查，不在这里判。
 
 ## 不变量
 
@@ -37,4 +50,5 @@
 ```bash
 go test ./internal/httpface/ -count=1
 go test ./internal/httpface/ -run TestDecodeLimit -count=1
+go test ./internal/httpface/ -run TestNormalToMultBPChecked -count=1   # 倍率可表示性判据
 ```

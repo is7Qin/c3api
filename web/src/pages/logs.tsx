@@ -26,7 +26,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useCursorLogs } from '@/components/use-cursor-logs'
-import { defaultLogRange, fmtTokens, formatCost, formatDateTime, toRFC3339 } from '@/components/fmt'
+import { defaultLogRange, fmtTokens, formatCost, formatDateTime, formatPerMillionPriceUSD, formatUnitPriceUSD, toRFC3339 } from '@/components/fmt'
 import { cacheWriteDisplay, cacheWritePriceSegments } from '@/lib/cache-write-display'
 import { useDebounced } from '@/lib/use-debounced'
 import { cn } from '@/lib/utils'
@@ -57,20 +57,6 @@ function latencyColor(ms: number): string {
   if (ms < 5000) return 'bg-amber-500'
   if (ms < 15000) return 'bg-orange-500'
   return 'bg-red-500'
-}
-
-// 单价格式化：每 M token 毫分 → USD/M（≥0.01 四位小数，否则六位，去尾零）。
-const fmtPricePerM = (millis: number): string => {
-  const usd = millis / 100_000
-  const s = (usd >= 0.01 ? usd.toFixed(4) : usd.toFixed(6)).replace(/\.?0+$/, '')
-  return `$${s}/M`
-}
-
-// 按次/按张单价：毫分/单元 → USD/单元（≥0.01 四位小数，否则六位，去尾零；0 = 免费，显示 $0）。
-const fmtPricePerUnit = (millis: number): string => {
-  const usd = millis / 100_000
-  if (usd === 0) return '$0'
-  return `$${(usd >= 0.01 ? usd.toFixed(4) : usd.toFixed(6)).replace(/0+$/, '').replace(/\.$/, '')}`
 }
 
 // token 四件套全 0（openai-search 恒如此；上游未报 usage 的图片行亦然）时，
@@ -720,14 +706,14 @@ export default function Logs() {
                                 <span className="text-muted-foreground">{t('logs.tokens.input')}</span>
                                 <span className="flex items-baseline gap-2">
                                   <span className="font-medium tabular-nums">{(l.InputTokens ?? 0).toLocaleString()}</span>
-                                  {l.PriceInputMillis != null && <span className="text-[11px] tabular-nums text-muted-foreground">{fmtPricePerM(l.PriceInputMillis)}</span>}
+                                  {l.PriceInputMillis != null && <span className="text-[11px] tabular-nums text-muted-foreground">{formatPerMillionPriceUSD(l.PriceInputMillis)}</span>}
                                 </span>
                               </div>
                               <div className="flex items-center justify-between gap-6">
                                 <span className="text-muted-foreground">{t('logs.tokens.output')}</span>
                                 <span className="flex items-baseline gap-2">
                                   <span className="font-medium tabular-nums">{(l.OutputTokens ?? 0).toLocaleString()}</span>
-                                  {l.PriceOutputMillis != null && <span className="text-[11px] tabular-nums text-muted-foreground">{fmtPricePerM(l.PriceOutputMillis)}</span>}
+                                  {l.PriceOutputMillis != null && <span className="text-[11px] tabular-nums text-muted-foreground">{formatPerMillionPriceUSD(l.PriceOutputMillis)}</span>}
                                 </span>
                               </div>
                               {l.CacheReadTokens ? (
@@ -735,7 +721,7 @@ export default function Logs() {
                                   <span className="text-muted-foreground">{t('logs.tokens.cacheRead')}</span>
                                   <span className="flex items-baseline gap-2">
                                     <span className="font-medium tabular-nums">{l.CacheReadTokens.toLocaleString()}</span>
-                                    {l.PriceCacheReadMillis != null && <span className="text-[11px] tabular-nums text-muted-foreground">{fmtPricePerM(l.PriceCacheReadMillis)}</span>}
+                                    {l.PriceCacheReadMillis != null && <span className="text-[11px] tabular-nums text-muted-foreground">{formatPerMillionPriceUSD(l.PriceCacheReadMillis)}</span>}
                                   </span>
                                 </div>
                               ) : null}
@@ -759,12 +745,12 @@ export default function Logs() {
                                           {i > 0 && <span className="text-muted-foreground/40">·</span>}
                                           <span className="text-[11px] tabular-nums text-muted-foreground">
                                             {seg.kind === 'bare'
-                                              ? fmtPricePerM(seg.millis)
+                                              ? formatPerMillionPriceUSD(seg.millis)
                                               : seg.kind === 'avg'
-                                                ? t('logs.tokens.cacheWriteAvg', { price: fmtPricePerM(seg.millis) })
+                                                ? t('logs.tokens.cacheWriteAvg', { price: formatPerMillionPriceUSD(seg.millis) })
                                                 : seg.kind === 'fallback'
                                                   ? t('logs.tokens.cacheWriteOneHourFallback')
-                                                  : t('logs.tokens.cacheWriteOneHourUnit', { price: fmtPricePerM(seg.millis) })}
+                                                  : t('logs.tokens.cacheWriteOneHourUnit', { price: formatPerMillionPriceUSD(seg.millis) })}
                                           </span>
                                         </Fragment>
                                       ))}
@@ -777,7 +763,7 @@ export default function Logs() {
                                 <div className="flex items-center justify-between gap-6">
                                   <span className="text-muted-foreground">{t('logs.tokens.calls')}</span>
                                   <span className="font-medium tabular-nums">
-                                    {l.CallCount.toLocaleString()} × {fmtPricePerUnit(l.PricePerCallMillis)}/{t(l.Format === 'openai-search' ? 'logs.tokens.unitCall' : 'logs.tokens.unitImage')}
+                                    {l.CallCount.toLocaleString()} × {formatUnitPriceUSD(l.PricePerCallMillis)}/{t(l.Format === 'openai-search' ? 'logs.tokens.unitCall' : 'logs.tokens.unitImage')}
                                   </span>
                                 </div>
                               )}

@@ -3342,7 +3342,7 @@ export interface components {
             IdentityRevision?: number;
             /**
              * Format: double
-             * @description 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）
+             * @description 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
              */
             UpstreamCostMultiplier?: number;
             /** @description 共享缓存域（null = 账号私有域；软亲和一致性哈希的域标识；写面 PATCH /accounts/{id} 的 cache_domain 字段） */
@@ -3647,7 +3647,7 @@ export interface components {
             cache_domain?: string;
             /**
              * Format: double
-             * @description 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）
+             * @description 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
              */
             upstream_cost_multiplier?: number;
             /**
@@ -3680,7 +3680,7 @@ export interface components {
             cache_domain?: string;
             /**
              * Format: double
-             * @description 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）
+             * @description 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
              */
             upstream_cost_multiplier?: number;
             /**
@@ -4128,7 +4128,7 @@ export interface components {
             visibility?: components["schemas"]["GroupVisibility"];
             /**
              * Format: double
-             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0）
+             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
              */
             price_multiplier?: number | null;
             /** @description 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对 / gemini 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向 */
@@ -4762,7 +4762,7 @@ export interface components {
             DowMask?: number | null;
             /**
              * Format: double
-             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）
+             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
              */
             multiplier?: number | null;
             /** Format: double */
@@ -4797,7 +4797,7 @@ export interface components {
             dow_mask?: number | null;
             /**
              * Format: double
-             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）
+             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
              */
             multiplier?: number | null;
             /** Format: double */

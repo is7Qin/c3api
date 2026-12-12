@@ -57,7 +57,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { toast } from '@/components/ui/toast'
-import { browserTimeZone, fmtTokens, formatPercent, formatDateTime, formatRemaining, toRFC3339, truncate } from '@/components/fmt'
+import { browserTimeZone, fmtMultiplier, fmtTokens, formatPercent, formatDateTime, formatRemaining, toRFC3339, truncate } from '@/components/fmt'
 import { StatsWindowNotice } from '@/components/stats-window-notice'
 import { canFetchUpstreamModels } from '@/lib/template-extensions'
 import { compositeMaxSpanSeconds } from '@/lib/stats-capabilities'
@@ -188,7 +188,8 @@ function UsageCell({ item }: { item?: components['schemas']['AccountUsageItem'] 
 }
 
 // —— 生命周期展示（fenced 端点为唯一写面；倍率/缓存域校验见 lib/account-config）——
-const fmtMult = (v?: number | null): string => (v == null ? '—' : `×${Number(v.toFixed(4))}`)
+// 未设置 = —；其余走 fmt.ts 的 `fmtMultiplier`（`×1`/`×1.25`/`×0.04`，唯一实现）。
+const fmtMult = (v?: number | null): string => (v == null ? '—' : fmtMultiplier(v))
 
 // 生命周期状态徽章：管理面 enabled（契约恒回显；缺失按禁用展示——fail-closed）
 // + 运行时失效（failed_at 置位即标红，tooltip 携带来源/时刻）

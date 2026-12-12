@@ -10,6 +10,9 @@
 // price-variant-editor-dialog 适配器使用），见文件末尾。
 import type { TFunction } from 'i18next'
 import type { components } from '@/lib/api/schema'
+// 相对路径 + 显式 .ts：本文件被 `node --test src/lib/price-variant.test.ts` 直接跑（Node 的
+// TS 类型剥离不认 `@/` 别名）。同款先例见 lib/routing-plan.ts 的 fmt 导入。
+import { fmtMultiplier } from '../components/fmt.ts'
 
 // 服务端条件变体行（GET /prices/variants 或 GET /groups/{id}/prices/entry 的
 // Rules；PascalCase）与写面行（snake_case）。
@@ -29,12 +32,10 @@ export const boolsToDowMask = (bools: boolean[]): number | undefined => {
   return m === 0 ? undefined : m
 }
 
-// 倍率（正常值）→ 展示串：null/undefined → 空串；整数省略小数，非整数去尾零
-// （×1 → "×1"、×1.5 → "×1.5"、×0 → "×0"）。
-export const fmtMult = (m: number | null | undefined): string => {
-  if (m == null) return ''
-  return `×${Number.isInteger(m) ? String(m) : m.toFixed(4).replace(/\.?0+$/, '')}`
-}
+// 倍率展示：唯一实现在 fmt.ts 的 `fmtMultiplier`（`×1`/`×1.5`/`×0.04`，最多 4 位小数
+// 去尾零）。这里保留旧名 `fmtMult` 只为不动本文件与 pricing 页的 20+ 处调用点——
+// 它是别名，不是第二份实现；改口径请改 fmt.ts。
+export const fmtMult = fmtMultiplier
 
 // 变体条件字段（snake_case，与管理面 PriceVariantUpsert 同形；用户面
 // CatalogVariant 经 adapter 归一后同用）。

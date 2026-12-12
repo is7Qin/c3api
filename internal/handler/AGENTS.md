@@ -119,6 +119,18 @@
 - 生成物 `api.gen.go` 不手改；schema/required/nullable/enum/maxLength 变更只能
   通过 `openapi/openapi.yaml` + `go generate`。
 - handler 只搬运请求/响应，不做业务校验；400 的字段语义由 service 决定。
+  **唯一例外是单位/可表示性换算**（它不是业务规则，是边界语法）：倍率写面的
+  「能不能用 1bp 表示」判据必须在 `handler/convert.go` 的 `apiMultiplierToMillis` →
+  `httpface.NormalToMultBPChecked` 这一条链上，**七个写面一律冒泡成 400**：
+  `POST /groups`、`PUT /groups/{id}`、`PATCH /accounts/{id}`、
+  `PUT /prices/variants`、`PUT /groups/{id}/prices/entry`、
+  `POST /accounts/batch-import-codex-{oauth,pat}`（body 级，`codexImportConfigFromBody`
+  因此**带 error 返回值**）、`PUT /users/{id}/groups` 与 `PUT /groups/{id}/assignments`
+  的 `multipliers` map。判据：`v == 0` 或 `v >= 0.0001` 合法，`0 < v < 0.0001` → 400；
+  **禁止**在任何写面自写 `int(math.Round(v*10000))`（`PUT /groups/{id}` 曾如此，
+  `0.00004` 静默变 0 = 整组免费，是用户实测故障的根因）。门禁：
+  `TestMultiplierWriteSurfacesRejectUnrepresentable`（七个入口逐个走 HTTP，
+  少一个就红）。
 - 探测端点一次请求只调用一次 `svc.ProbeAccountRaw`（其余全部调用方只用
   `svc.ProbeAccount`）；不写库、不计费、不改账号状态。
 - 错误响应不得包含上游 body、URL、内部 ID、key/签名或凭据（根反模式 7）。
@@ -156,6 +168,7 @@
 ```bash
 go generate ./internal/handler/
 go test ./internal/handler/ ./internal/httpface/ -count=1
+go test -count=1 -run TestMultiplierWriteSurfacesRejectUnrepresentable ./internal/handler/
 
 # P6-2 相关：派生策略 + nil 降级 + 错误分类口径
 go test -count=1 -run 'TestDeriveAccountIDTypes|NilResolverDegrades|UsageClassificationByKind' ./internal/handler/
