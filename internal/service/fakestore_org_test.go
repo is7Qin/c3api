@@ -414,3 +414,44 @@ func TestOrgCreateValidation(t *testing.T) {
 	_, err = s.CreateOrganization(ctx, string(long), 0)
 	require.ErrorIs(t, err, ErrInvalidInput)
 }
+
+// TestOrgReplaceMembersSortedInput 替换写的成员列表在**入口**按 user_id 排序后
+// 才交给仓储（X4：并发会话必须按同一全序加锁，否则反序会 ABBA 死锁）。替身按
+// 收到的顺序回显 active 成员，因此回显顺序就是交给仓储的顺序。
+func TestOrgReplaceMembersSortedInput(t *testing.T) {
+	ctx := context.Background()
+	s := orgTestService(t)
+	org, err := s.CreateOrganization(ctx, "acme", 0)
+	require.NoError(t, err)
+
+	// owner_user_id=2（较大），输入刻意降序。
+	_, err = s.ReplaceOrgMembers(ctx, org.ID, 2, []int64{2, 1})
+	require.NoError(t, err)
+	got, err := s.store.ListOrgMembers(ctx, org.ID)
+	require.NoError(t, err)
+	ids := make([]int64, 0, len(got))
+	for _, m := range got {
+		if m.Status == domain.OrgMembershipStatusActive {
+			ids = append(ids, m.UserID)
+		}
+	}
+	require.Equal(t, []int64{1, 2}, ids, "交给仓储的成员顺序必须升序（反序 ⇒ 死锁窗）")
+}
+
+// TestOrgReplaceGroupAssignmentsSortedInput 同上：组织授予按 group_id 排序。
+func TestOrgReplaceGroupAssignmentsSortedInput(t *testing.T) {
+	ctx := context.Background()
+	s := orgTestService(t)
+	org, err := s.CreateOrganization(ctx, "acme", 0)
+	require.NoError(t, err)
+
+	_, err = s.ReplaceOrgGroupAssignments(ctx, org.ID, []*domain.OrgGroupAssignment{{GroupID: 2}, {GroupID: 1}})
+	require.NoError(t, err)
+	got, err := s.store.ListOrgGroupAssignments(ctx, org.ID)
+	require.NoError(t, err)
+	ids := make([]int64, 0, len(got))
+	for _, a := range got {
+		ids = append(ids, a.GroupID)
+	}
+	require.Equal(t, []int64{1, 2}, ids, "交给仓储的授予顺序必须按 group_id 升序（反序 ⇒ 死锁窗）")
+}

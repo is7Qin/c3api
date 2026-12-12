@@ -5,8 +5,10 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -214,6 +216,10 @@ func (s *Service) normalizeOrgUserIDs(ctx context.Context, ownerUserID int64, us
 			return nil, mapRepoErr(err)
 		}
 	}
+	// **排序是并发正确性要求，不是展示偏好**：替换写按列表顺序逐行 upsert，
+	// 两个会话若按相反顺序更新同一对成员行就会 ABBA 死锁（40P01 ⇒ 500）。
+	// 入口排序 ⇒ 所有事务按同一全序加锁（X4，零 DDL）。
+	slices.Sort(out)
 	return out, nil
 }
 
@@ -244,6 +250,11 @@ func (s *Service) normalizeOrgAssignments(ctx context.Context, assigns []*domain
 		}
 		out = append(out, &domain.OrgGroupAssignment{GroupID: a.GroupID, PriceMultiplier: a.PriceMultiplier})
 	}
+	// 同成员面：授予替换写同样按列表顺序逐行 upsert，入口按 group_id 排序保证
+	// 并发会话共用同一加锁全序（X4，防 40P01）。
+	slices.SortFunc(out, func(a, b *domain.OrgGroupAssignment) int {
+		return cmp.Compare(a.GroupID, b.GroupID)
+	})
 	return out, nil
 }
 
