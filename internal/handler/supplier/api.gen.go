@@ -442,7 +442,7 @@ type AccountTestResult struct {
 type AccountUsageItem struct {
 	AccountId int64 `json:"account_id"`
 
-	// Gateway 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0）
+	// Gateway 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0）
 	Gateway  UsageGatewayStats   `json:"gateway"`
 	Upstream *CodexUsageSnapshot `json:"upstream"`
 
@@ -1220,11 +1220,11 @@ type SupplierChunkList struct {
 
 // SupplierEarning defines model for SupplierEarning.
 type SupplierEarning struct {
-	// Cost 计价额（毫分）
+	// Cost 计价额（单位，1e-9 USD）
 	Cost      int64     `json:"cost"`
 	CreatedAt time.Time `json:"created_at"`
 
-	// EarnMillis 收益额（毫分）
+	// EarnMillis 收益额（单位，1e-9 USD）
 	EarnMillis int64   `json:"earn_millis"`
 	Model      *string `json:"model,omitempty"`
 }
@@ -1341,12 +1341,12 @@ type TemplateListResponse struct {
 	Total int64      `json:"total"`
 }
 
-// UsageGatewayStats 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0）
+// UsageGatewayStats 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0）
 type UsageGatewayStats struct {
-	// CostUsd 计费成本（USD，毫分 /1e5）
+	// CostUsd 计费成本（USD，单位 ÷1e9）
 	CostUsd float64 `json:"cost_usd"`
 
-	// RawCostUsd 乘倍率前原始成本（USD，毫分 /1e5）
+	// RawCostUsd 乘倍率前原始成本（USD，单位 ÷1e9）
 	RawCostUsd float64 `json:"raw_cost_usd"`
 
 	// Requests 请求数（COUNT(*)）

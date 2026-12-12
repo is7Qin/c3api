@@ -835,7 +835,7 @@ type AccountTestResult struct {
 type AccountUsageItem struct {
 	AccountId int64 `json:"account_id"`
 
-	// Gateway 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0）
+	// Gateway 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0）
 	Gateway  UsageGatewayStats   `json:"gateway"`
 	Upstream *CodexUsageSnapshot `json:"upstream"`
 
@@ -918,10 +918,10 @@ type AdminKey struct {
 	MaxConcurrency *int    `json:"MaxConcurrency,omitempty"`
 	Name           *string `json:"Name,omitempty"`
 
-	// Quota 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+	// Quota 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
 	Quota *int64 `json:"Quota,omitempty"`
 
-	// QuotaUsed 已消耗计费金额（毫分；后扣；无额度 key 恒 0）
+	// QuotaUsed 已消耗计费金额（单位 ÷1e9 → USD；后扣；无额度 key 恒 0）
 	QuotaUsed *int64     `json:"QuotaUsed,omitempty"`
 	Status    *KeyStatus `json:"Status,omitempty"`
 	UpdatedAt *time.Time `json:"UpdatedAt,omitempty"`
@@ -949,7 +949,7 @@ type AdminRequestSettlementBody struct {
 
 // AdminTempBalanceRow defines model for AdminTempBalanceRow.
 type AdminTempBalanceRow struct {
-	// AmountUsd 金额 USD（毫分 /1e5；1 USD = 100,000 毫分）
+	// AmountUsd 金额 USD（单位 ÷1e9；1 USD = 1,000,000,000 单位（1e-9 USD））
 	AmountUsd float64   `json:"amount_usd"`
 	CreatedAt time.Time `json:"created_at"`
 
@@ -1034,10 +1034,10 @@ type AttemptChainSource string
 
 // BalanceLog defines model for BalanceLog.
 type BalanceLog struct {
-	// Amount 变动额 USD（有符号：正=增加/负=减少；1 USD = 100,000 毫分）
+	// Amount 变动额 USD（有符号：正=增加/负=减少；1 USD = 1,000,000,000 单位（1e-9 USD））
 	Amount float64 `json:"Amount"`
 
-	// BalanceAfter 变更后余额 USD（毫分快照 /1e5）
+	// BalanceAfter 变更后余额 USD（单位快照 ÷1e9）
 	BalanceAfter float64   `json:"BalanceAfter"`
 	CreatedAt    time.Time `json:"CreatedAt"`
 	ID           int64     `json:"ID"`
@@ -1622,7 +1622,7 @@ type OrderDetail struct {
 	AmountUsd string    `json:"amount_usd"`
 	CreatedAt time.Time `json:"created_at"`
 
-	// CreditMilli 入账毫分（权威账本值）
+	// CreditMilli 入账单位（权威账本值）
 	CreditMilli int64     `json:"credit_milli"`
 	Currency    string    `json:"currency"`
 	ExpiresAt   time.Time `json:"expires_at"`
@@ -1753,19 +1753,19 @@ type OverviewResponse struct {
 	// Resources 资源计数（冷面 count；模板/分组排除软删）
 	Resources OverviewResources `json:"resources"`
 
-	// Summary 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 毫分 /1e5 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
+	// Summary 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 单位 ÷1e9 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
 	Summary OverviewSummary `json:"summary"`
 	Trend   []OverviewTrend `json:"trend"`
 }
 
-// OverviewSummary 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 毫分 /1e5 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
+// OverviewSummary 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 单位 ÷1e9 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
 type OverviewSummary struct {
 	CacheReadTokens int64 `json:"cache_read_tokens"`
 
 	// CallCount 按次调用（图片张数 + 宿主工具调用次数、search = 1；usage_logs call_count 离线聚合 sum）
 	CallCount int64 `json:"call_count"`
 
-	// CostUsd 今日成本（USD，毫分 /1e5——与价格 API 口径一致）
+	// CostUsd 今日成本（USD，单位 ÷1e9——与价格 API 口径一致）
 	CostUsd float64 `json:"cost_usd"`
 
 	// ErrRate 错误率（errors / requests；无请求 = 0）
@@ -1774,7 +1774,7 @@ type OverviewSummary struct {
 	InputTokens  int64   `json:"input_tokens"`
 	OutputTokens int64   `json:"output_tokens"`
 
-	// RawCostUsd 今日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值）
+	// RawCostUsd 今日原始成本（USD，单位 ÷1e9——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值）
 	RawCostUsd float64 `json:"raw_cost_usd"`
 	Requests   int64   `json:"requests"`
 
@@ -1799,14 +1799,14 @@ type OverviewTrend struct {
 	// CallCount 按次调用（图片张数 + 宿主工具调用次数、search = 1）
 	CallCount int64 `json:"call_count"`
 
-	// CostUsd 当日成本（USD，毫分 /1e5）
+	// CostUsd 当日成本（USD，单位 ÷1e9）
 	CostUsd float64 `json:"cost_usd"`
 
 	// Date 日桶日期（请求 timezone 的本地日期，缺省 UTC）
 	Date   openapi_types.Date `json:"date"`
 	Errors int64              `json:"errors"`
 
-	// RawCostUsd 当日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径）
+	// RawCostUsd 当日原始成本（USD，单位 ÷1e9——乘倍率前"实际消耗"口径）
 	RawCostUsd float64 `json:"raw_cost_usd"`
 	Requests   int64   `json:"requests"`
 
@@ -2342,7 +2342,7 @@ type RedemptionCode struct {
 	// UsedCount 已兑换次数
 	UsedCount int `json:"UsedCount"`
 
-	// Value 面值：balance/temp_balance = USD（1 = $1）；concurrency = 并发数（整数）。存储毫分（API 边界换算）
+	// Value 面值：balance/temp_balance = USD（1 = $1）；concurrency = 并发数（整数）。存储单位（API 边界换算）
 	Value float64 `json:"Value"`
 }
 
@@ -2511,7 +2511,7 @@ type RoutingFrontierCandidate struct {
 	// IdentityRevision 候选内容代际 K（identity_revision）——非客户端 CAS 令牌 C（lifecycle_revision）；C 只围栏管理员写入
 	IdentityRevision int64 `json:"identity_revision"`
 
-	// InputUnitCost 输入侧单位采购价（毫分/1M 输入侧 token，1 USD = 100,000 毫分，与 compiler 同式；cost_known=false 时无意义）
+	// InputUnitCost 输入侧单位采购价（单位/1M 输入侧 token，1 USD = 1,000,000,000 单位（1e-9 USD），与 compiler 同式；cost_known=false 时无意义）
 	InputUnitCost int64 `json:"input_unit_cost"`
 
 	// Insufficient 样本 <30（与 explore 同门槛）
@@ -2925,7 +2925,7 @@ type StatTopEntry struct {
 	CacheReadTokens     *int64 `json:"CacheReadTokens,omitempty"`
 	CallCount           *int64 `json:"CallCount,omitempty"`
 
-	// Cost 成本 USD（毫分 /1e5）
+	// Cost 成本 USD（单位 ÷1e9）
 	Cost         *float64                `json:"Cost,omitempty"`
 	EntityID     *int64                  `json:"EntityID,omitempty"`
 	EntityType   *StatTopEntryEntityType `json:"EntityType,omitempty"`
@@ -2933,7 +2933,7 @@ type StatTopEntry struct {
 	InputTokens  *int64                  `json:"InputTokens,omitempty"`
 	OutputTokens *int64                  `json:"OutputTokens,omitempty"`
 
-	// RawCost 原始成本 USD（毫分 /1e5）
+	// RawCost 原始成本 USD（单位 ÷1e9）
 	RawCost      *float64 `json:"RawCost,omitempty"`
 	RequestCount *int64   `json:"RequestCount,omitempty"`
 	TTFTAvgMS    *float64 `json:"TTFTAvgMS,omitempty"`
@@ -2955,7 +2955,7 @@ type StatTrendPoint struct {
 	CacheReadTokens *int64 `json:"CacheReadTokens,omitempty"`
 	CallCount       *int64 `json:"CallCount,omitempty"`
 
-	// Cost 成本 USD（毫分 /1e5）
+	// Cost 成本 USD（单位 ÷1e9）
 	Cost       *float64 `json:"Cost,omitempty"`
 	ErrorCount *int64   `json:"ErrorCount,omitempty"`
 
@@ -2963,7 +2963,7 @@ type StatTrendPoint struct {
 	InputTokens  *int64 `json:"InputTokens,omitempty"`
 	OutputTokens *int64 `json:"OutputTokens,omitempty"`
 
-	// RawCost 原始成本 USD（毫分 /1e5）
+	// RawCost 原始成本 USD（单位 ÷1e9）
 	RawCost      *float64 `json:"RawCost,omitempty"`
 	RequestCount *int64   `json:"RequestCount,omitempty"`
 
@@ -3206,12 +3206,12 @@ type UpstreamModelsResponse struct {
 	Truncated bool `json:"truncated"`
 }
 
-// UsageGatewayStats 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0）
+// UsageGatewayStats 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0）
 type UsageGatewayStats struct {
-	// CostUsd 计费成本（USD，毫分 /1e5）
+	// CostUsd 计费成本（USD，单位 ÷1e9）
 	CostUsd float64 `json:"cost_usd"`
 
-	// RawCostUsd 乘倍率前原始成本（USD，毫分 /1e5）
+	// RawCostUsd 乘倍率前原始成本（USD，单位 ÷1e9）
 	RawCostUsd float64 `json:"raw_cost_usd"`
 
 	// Requests 请求数（COUNT(*)）
@@ -3241,7 +3241,7 @@ type UsageLog struct {
 	// ClientIP 客户端 IP（CF-Connecting-IP / True-Client-IP / X-Real-IP 按序识别；无则 RemoteAddr 剥端口）；空 = 无
 	ClientIP *string `json:"ClientIP,omitempty"`
 
-	// Cost 计费成本（毫分，1 USD = 100,000 毫分）；错误请求（402/4xx）为 0
+	// Cost 计费成本（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；错误请求（402/4xx）为 0
 	Cost        *int64         `json:"Cost,omitempty"`
 	CreatedAt   *time.Time     `json:"CreatedAt,omitempty"`
 	ErrorType   *ErrorType     `json:"ErrorType,omitempty"`
@@ -3260,25 +3260,25 @@ type UsageLog struct {
 	// Overdraft 本次扣费透支（余额不足扣为负余额）
 	Overdraft *bool `json:"Overdraft,omitempty"`
 
-	// PriceCacheCreation1hMillis 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+	// PriceCacheCreation1hMillis 1h 缓存写单价快照（每 M token 单位，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
 	PriceCacheCreation1hMillis *int64 `json:"PriceCacheCreation1hMillis"`
 
-	// PriceCacheCreationMillis 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价
+	// PriceCacheCreationMillis 缓存写单价快照（每 M token 单位）；null = 该请求无缓存写或无缓存价
 	PriceCacheCreationMillis *int64 `json:"PriceCacheCreationMillis"`
 
-	// PriceCacheReadMillis 缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价
+	// PriceCacheReadMillis 缓存读单价快照（每 M token 单位）；null = 该请求无缓存读或无缓存价
 	PriceCacheReadMillis *int64 `json:"PriceCacheReadMillis"`
 
-	// PriceInputMillis 输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径
+	// PriceInputMillis 输入单价快照（每 M token 单位，1 USD = 1,000,000,000 单位（1e-9 USD）；pricing 同款单位）；null = 未计费路径
 	PriceInputMillis *int64 `json:"PriceInputMillis"`
 
-	// PriceOutputMillis 输出单价快照（每 M token 毫分）；null = 未计费路径
+	// PriceOutputMillis 输出单价快照（每 M token 单位）；null = 未计费路径
 	PriceOutputMillis *int64 `json:"PriceOutputMillis"`
 
-	// PricePerCallMillis 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
+	// PricePerCallMillis 按单元价**生效均价**快照（单位/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
 	PricePerCallMillis *int64 `json:"PricePerCallMillis"`
 
-	// RawCost 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
+	// RawCost 原始成本（单位，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
 	RawCost   *int64 `json:"RawCost,omitempty"`
 	RequestID string `json:"RequestID"`
 
@@ -3298,7 +3298,7 @@ type UsageLog struct {
 
 // User defines model for User.
 type User struct {
-	// Balance 余额 USD（浮点；内部存储毫分——1 USD = 100,000 毫分，API 边界换算）
+	// Balance 余额 USD（浮点；内部存储单位——1 USD = 1,000,000,000 单位（1e-9 USD），API 边界换算）
 	Balance        *float64    `json:"Balance,omitempty"`
 	CreatedAt      *time.Time  `json:"CreatedAt,omitempty"`
 	Email          *string     `json:"Email,omitempty"`
@@ -3311,7 +3311,7 @@ type User struct {
 
 // UserCreate defines model for UserCreate.
 type UserCreate struct {
-	// Balance 余额 USD（浮点，≥ 0；1 USD = 100,000 毫分）
+	// Balance 余额 USD（浮点，≥ 0；1 USD = 1,000,000,000 单位（1e-9 USD））
 	Balance *float64 `json:"balance,omitempty"`
 	Email   string   `json:"email"`
 
@@ -3353,7 +3353,7 @@ type UserStatus string
 
 // UserUpdate defines model for UserUpdate.
 type UserUpdate struct {
-	// Balance 余额 USD（浮点，≥ 0；1 USD = 100,000 毫分）
+	// Balance 余额 USD（浮点，≥ 0；1 USD = 1,000,000,000 单位（1e-9 USD））
 	Balance        *float64    `json:"balance,omitempty"`
 	MaxConcurrency *int        `json:"max_concurrency,omitempty"`
 	Role           *UserRole   `json:"role,omitempty"`

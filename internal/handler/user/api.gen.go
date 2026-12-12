@@ -166,7 +166,7 @@ type BalanceWarningThresholdResponse struct {
 
 // BalanceWarningThresholdUpdate defines model for BalanceWarningThresholdUpdate.
 type BalanceWarningThresholdUpdate struct {
-	// BalanceWarningThreshold 阈值 USD；0 = 关闭；内部毫分存储（1 USD = 100,000 毫分）
+	// BalanceWarningThreshold 阈值 USD；0 = 关闭；内部单位存储（1 USD = 1,000,000,000 单位（1e-9 USD））
 	BalanceWarningThreshold float64 `json:"balance_warning_threshold"`
 }
 
@@ -420,10 +420,10 @@ type Key struct {
 	MaxConcurrency *int    `json:"MaxConcurrency,omitempty"`
 	Name           *string `json:"Name,omitempty"`
 
-	// Quota 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+	// Quota 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
 	Quota *int64 `json:"Quota,omitempty"`
 
-	// QuotaUsed 已消耗计费金额（毫分；后扣；无额度 key 恒 0）
+	// QuotaUsed 已消耗计费金额（单位 ÷1e9 → USD；后扣；无额度 key 恒 0）
 	QuotaUsed *int64     `json:"QuotaUsed,omitempty"`
 	Status    *KeyStatus `json:"Status,omitempty"`
 	UpdatedAt *time.Time `json:"UpdatedAt,omitempty"`
@@ -441,7 +441,7 @@ type KeyCreate struct {
 	MaxConcurrency *int   `json:"max_concurrency,omitempty"`
 	Name           string `json:"name"`
 
-	// Quota 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+	// Quota 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
 	Quota *int64 `json:"quota,omitempty"`
 }
 
@@ -461,7 +461,7 @@ type KeyUpdate struct {
 	MaxConcurrency *int    `json:"max_concurrency,omitempty"`
 	Name           *string `json:"name,omitempty"`
 
-	// Quota 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+	// Quota 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
 	Quota  *int64     `json:"quota,omitempty"`
 	Status *KeyStatus `json:"status,omitempty"`
 }
@@ -620,7 +620,7 @@ type StatTrendPoint struct {
 	CacheReadTokens *int64 `json:"CacheReadTokens,omitempty"`
 	CallCount       *int64 `json:"CallCount,omitempty"`
 
-	// Cost 成本 USD（毫分 /1e5）
+	// Cost 成本 USD（单位 ÷1e9）
 	Cost       *float64 `json:"Cost,omitempty"`
 	ErrorCount *int64   `json:"ErrorCount,omitempty"`
 
@@ -628,7 +628,7 @@ type StatTrendPoint struct {
 	InputTokens  *int64 `json:"InputTokens,omitempty"`
 	OutputTokens *int64 `json:"OutputTokens,omitempty"`
 
-	// RawCost 原始成本 USD（毫分 /1e5）
+	// RawCost 原始成本 USD（单位 ÷1e9）
 	RawCost      *float64 `json:"RawCost,omitempty"`
 	RequestCount *int64   `json:"RequestCount,omitempty"`
 
@@ -674,7 +674,7 @@ type StatsKindCapabilityStorages string
 
 // TempBalanceRow defines model for TempBalanceRow.
 type TempBalanceRow struct {
-	// AmountUsd 金额 USD（毫分 /1e5；1 USD = 100,000 毫分）
+	// AmountUsd 金额 USD（单位 ÷1e9；1 USD = 1,000,000,000 单位（1e-9 USD））
 	AmountUsd float64 `json:"amount_usd"`
 
 	// ExpiresAt 到期时间；null = 永久额度
@@ -689,13 +689,13 @@ type TempBalanceRow struct {
 type TempBalancesResponse struct {
 	Rows []TempBalanceRow `json:"rows"`
 
-	// TotalUsd 有效额度合计 USD（毫分 Σ /1e5；0 = 无有效额度）
+	// TotalUsd 有效额度合计 USD（单位 Σ ÷1e9；0 = 无有效额度）
 	TotalUsd float64 `json:"total_usd"`
 }
 
 // User defines model for User.
 type User struct {
-	// Balance 余额 USD（浮点；内部存储毫分——1 USD = 100,000 毫分，API 边界换算）
+	// Balance 余额 USD（浮点；内部存储单位——1 USD = 1,000,000,000 单位（1e-9 USD），API 边界换算）
 	Balance        *float64    `json:"Balance,omitempty"`
 	CreatedAt      *time.Time  `json:"CreatedAt,omitempty"`
 	Email          *string     `json:"Email,omitempty"`
@@ -871,7 +871,7 @@ type UserUsageLog struct {
 	// ClientIP 客户端 IP（CF-Connecting-IP / True-Client-IP / X-Real-IP 按序识别；无则 RemoteAddr 剥端口）；空 = 无
 	ClientIP *string `json:"ClientIP,omitempty"`
 
-	// Cost 计费成本（毫分，1 USD = 100,000 毫分）；错误请求（402/4xx）为 0
+	// Cost 计费成本（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；错误请求（402/4xx）为 0
 	Cost        *int64         `json:"Cost,omitempty"`
 	CreatedAt   *time.Time     `json:"CreatedAt,omitempty"`
 	ErrorType   *ErrorType     `json:"ErrorType,omitempty"`
@@ -890,25 +890,25 @@ type UserUsageLog struct {
 	// Overdraft 本次扣费透支（余额不足扣为负余额）
 	Overdraft *bool `json:"Overdraft,omitempty"`
 
-	// PriceCacheCreation1hMillis 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+	// PriceCacheCreation1hMillis 1h 缓存写单价快照（每 M token 单位，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
 	PriceCacheCreation1hMillis *int64 `json:"PriceCacheCreation1hMillis"`
 
-	// PriceCacheCreationMillis 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价
+	// PriceCacheCreationMillis 缓存写单价快照（每 M token 单位）；null = 该请求无缓存写或无缓存价
 	PriceCacheCreationMillis *int64 `json:"PriceCacheCreationMillis"`
 
-	// PriceCacheReadMillis 缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价
+	// PriceCacheReadMillis 缓存读单价快照（每 M token 单位）；null = 该请求无缓存读或无缓存价
 	PriceCacheReadMillis *int64 `json:"PriceCacheReadMillis"`
 
-	// PriceInputMillis 输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径
+	// PriceInputMillis 输入单价快照（每 M token 单位，1 USD = 1,000,000,000 单位（1e-9 USD）；pricing 同款单位）；null = 未计费路径
 	PriceInputMillis *int64 `json:"PriceInputMillis"`
 
-	// PriceOutputMillis 输出单价快照（每 M token 毫分）；null = 未计费路径
+	// PriceOutputMillis 输出单价快照（每 M token 单位）；null = 未计费路径
 	PriceOutputMillis *int64 `json:"PriceOutputMillis"`
 
-	// PricePerCallMillis 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
+	// PricePerCallMillis 按单元价**生效均价**快照（单位/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
 	PricePerCallMillis *int64 `json:"PricePerCallMillis"`
 
-	// RawCost 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
+	// RawCost 原始成本（单位，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
 	RawCost   *int64  `json:"RawCost,omitempty"`
 	RequestID *string `json:"RequestID,omitempty"`
 

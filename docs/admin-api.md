@@ -11,7 +11,8 @@
 - **ID**：路径参数 `{id}` 为模板/账号/分组的整数 ID。
 - **更新语义**：`PUT` 为**全量替换**——请求体中的字段整体覆盖，未提供的字段清零（仅提供部分字段的 `PUT` 会把缺失字段重置为空/零值）。批量 `batch-update` 为**部分更新**（只改 `fields` 中提供的字段）。
 - **列表响应**：templates / accounts / groups 三个旧端点统一返回 `{"total": <满足筛选的总数>, "rows": [...]}`，支持 `limit` / `offset` 分页、筛选参数与白名单 `sort` / `order` 排序（非法 `sort` / `order` → `400`）。兑换码与模型价格为**增强分页范式**（`page` / `page_size`，1-based），见对应章节。
-- **金额单位（两个面，勿混）**：**明细/计数面恒为毫分整数**（1 USD = 100,000 毫分）——`usage_logs` 的 `Cost` / `RawCost`、价格快照 `Price*Millis`（**token 侧**每 M token 毫分；`PricePerCallMillis` 例外——**毫分/单元**：search 每次 / 图片每张，**不除 1e6**）、key 的 `Quota` / `QuotaUsed`、`/routing/frontier` 的 `input_unit_cost`（毫分/1M 输入侧 token）；这些字段在 API 边界**原样下发，不做换算**。**聚合/账户面恒为 USD float64**——`users.balance`、`temp_balances.amount_usd` / `total_usd`、兑换码 `value`、`/stats/*` 与 `/overview` 的 `Cost` / `cost_usd` / `raw_cost_usd`；这些字段由服务端按 `毫分 / 1e5` 换算后下发。同一含义在两面的类型与量纲不同（如 `usage_logs.Cost` 是毫分 int64，`/stats/trend` 的 `Cost` 是 USD float64），客户端不得跨面直接比较或相加。
+- **金额单位（两个面，勿混）**：**明细/计数面恒为整数「单位」**（`1 USD = 1,000,000,000 单位`，即 **1 单位 = 1e-9 USD**；常量唯一在 `domain.MoneyUnitsPerUSD`）——`usage_logs` 的 `Cost` / `RawCost`、价格快照 `Price*Millis`（**token 侧**每 M token 单位；`PricePerCallMillis` 例外——**单位/单元**：search 每次 / 图片每张，**不除 1e6**）、key 的 `Quota` / `QuotaUsed`、`/routing/frontier` 的 `input_unit_cost`（单位/1M 输入侧 token）；这些字段在 API 边界**原样下发，不做换算**。**聚合/账户面恒为 USD float64**——`users.balance`、`temp_balances.amount_usd` / `total_usd`、兑换码 `value`、`/stats/*` 与 `/overview` 的 `Cost` / `cost_usd` / `raw_cost_usd`；这些字段由服务端按 `单位 ÷ 1e9` 换算后下发。同一含义在两面的类型与量纲不同（如 `usage_logs.Cost` 是整数单位 int64，`/stats/trend` 的 `Cost` 是 USD float64），客户端不得跨面直接比较或相加。
+- **历史命名**：列名/字段名里的 `*_millis` / `*_milli` / `credit_milli` 与旧文档的「毫分」措辞，一律**按新单位（1e-9 USD）解读**——列名不改，改列名是另一件事。⚠ 单位变更（1e-5 → 1e-9 USD，spec `money-unit-scale`）由迁移 `0016_money_unit_scale` 一次性把每个金额列 ×10000 完成，**必须先停机滚升**（`replicas=0` → 等心跳过期 → `helm upgrade` → 恢复；preflight 会拒绝有心跳实例时的升级）。
 
 ## 枚举值
 
@@ -320,7 +321,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | `max_concurrency` | int | 否 | 账号并发上限；创建时缺省取服务端配置 `scheduler.default_max_concurrency`（显式提供则用之）。写入期**不做静默钳制**——`0` 会让该账号恒不可被选中，属误配置 |
 | `group_ids` | int[] / null | 否 | 所属分组；缺省/`null`/`[]` = 不归组（不归组的账号不进任何组路由，但账号本身可被直接管理） |
 | `enabled` | bool | 否 | 管理端启停；创建缺省 `true`，**显式 `false` 生效**（创建即为禁用态） |
-| `upstream_cost_multiplier` | number / null | 否 | 采购成本倍率；创建缺省 ×1（存储 `10000` bp），**显式 `0` 生效**（创建即为免费账号，不被缺省 ×1 吞掉）。正常值 `1` = ×1、`0` = 免费、上限 `10` = ×10；边界换算 basis points（存储 `25000` ↔ 显示 `2.5`），越界 → `400`。与租户/组计费倍率（`price_multiplier`）完全独立，永不互串 |
+| `upstream_cost_multiplier` | number / null | 否 | 采购成本倍率；创建缺省 ×1（存储 `10000` bp），**显式 `0` 生效**（创建即为免费账号，不被缺省 ×1 吞掉）。正常值 `1` = ×1、`0` = 免费、上限 `10` = ×10；边界换算 basis points（存储 `25000` ↔ 显示 `2.5`），越界 → `400`；**非零值最小 `0.0001`（1bp）**：`0 < v < 0.0001` 无法用 basis point 表示 ⇒ `400`（不静默舍成 0 = 免费）。与租户/组计费倍率（`price_multiplier`）完全独立，永不互串 |
 | `proxy_id` | int / null | 否 | 出口代理绑定（spec-proxy-pool §3.6）。创建缺省/`0` = 直连；`>0` = 绑定该代理；`<0` → `400`。绑定谓词与 `PATCH` 同源：平台代理仅管理员可分配、私池代理只能承载其主的账号，越界（含不可见）→ `404`。**创建时就该用它**——先建后补绑会让账号的头几个请求走直连 |
 
 创建体是**同一个字段模型** `AccountConfigPatch` 加上必需性投影（`required[name, template_id]`），故上表与 `PATCH /accounts/{id}` 的字段逐一对应；三态规则（可空标量 `null` = 清空、缺席 = 不变、不可空标量 `null` 或可空标量 `""` → `400`）对创建与 `PATCH` 一致。
@@ -555,7 +556,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `account_id` | int64 | 账号 id |
-| `gateway` | object | 网关侧聚合（`usage_logs` 实时明细）：`request_count` / `error_count` / token 计数 / `cost_usd` / `raw_cost_usd`（**USD float64**，毫分 /1e5）；无记录账号全 0 |
+| `gateway` | object | 网关侧聚合（`usage_logs` 实时明细）：`request_count` / `error_count` / token 计数 / `cost_usd` / `raw_cost_usd`（**USD float64**，单位 ÷1e9）；无记录账号全 0 |
 | `upstream` | object / null | **codex 上游额度快照**（上游账号的用量与重置时间，百分比口径）——**不是本网关的计费**；`api-key` / 无凭据账号恒 `null` |
 | `upstream_error` | string / null | 上游快照失败分类：`auth_expired`（凭据 fatal）/ `upstream_unavailable`（网络/5xx）；`null` = 无上游能力或快照成功 |
 
@@ -587,7 +588,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `name` | string | ✅ | 分组名（唯一） |
-| `price_multiplier` | number / null | 否 | **价格倍率**（正常值：`1` = ×1、`0` = 免费、上限 `10` = ×10；API 边界与万分数换算——内部存储恒万分数）。缺省/`null` = 不设置（×1）；**显式 `0` = 免费组（创建路径即可设置）**。超界 → `400` |
+| `price_multiplier` | number / null | 否 | **价格倍率**（正常值：`1` = ×1、`0` = 免费、上限 `10` = ×10；API 边界与万分数换算——内部存储恒万分数）。缺省/`null` = 不设置（×1）；**显式 `0` = 免费组（创建路径即可设置）**。超界 → `400`；**非零值最小 `0.0001`（1bp）**：`0 < v < 0.0001` 无法用 basis point 表示 ⇒ `400`（不静默舍成 0 = 免费） |
 | `service_tier_force` | object / null | 否 | **分组级强制 service tier**：`{ultrafast?: string[], priority?: string[], flex?: string[]}`，值为精确模型名 allowlist。创建：缺省/`null`/`{}` = 无配置；非空对象落库。更新（PUT）：缺省/`null` = 保持原值、非空对象 = 全量替换、显式 `{}` = 清空。档位键的大小写变体按 JSON 字段名折叠等价接受（如 `Priority`）；未知键/别名/含空白键、非数组值、空白或控制字节的模型名、跨档重复、总数超 1000 → `400`（见「强制 service tier（组级）」） |
 
 响应 `200`：创建后的分组对象：
@@ -718,7 +719,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 
 ## 用户 Users
 
-用户是鉴权与计费的顶层实体（标识 = 邮箱）。**余额字段在 API 边界统一换算 USD float64**——内部存储恒为毫分（1 USD = 100,000 毫分 = 10⁻⁵ USD 精度，扣费零换算零取整误差）；输入 `math.Round(usd × 1e5)`、展示 `毫分 / 1e5`（如 `1.5` = $1.50 = 150,000 毫分）。
+用户是鉴权与计费的顶层实体（标识 = 邮箱）。**余额字段在 API 边界统一换算 USD float64**——内部存储恒为「单位」（1 USD = 1,000,000,000 单位 = **1e-9 USD 精度**，扣费零换算零取整误差）；输入 `math.Round(usd × 1e9)`、展示 `单位 ÷ 1e9`（如 `1.5` = $1.50 = 1,500,000,000 单位）。
 
 ### 创建用户
 
@@ -740,7 +741,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | `role` | `platform_admin` / `user` | 否 | 缺省 `user` |
 | `status` | `active` / `disabled` | 否 | 缺省 `active` |
 | `max_concurrency` | int | 否 | 用户级在途上限；0 = 不限 |
-| `balance` | number（USD） | 否 | 余额 USD float64（≥ 0；`10` = $10 = 1,000,000 毫分） |
+| `balance` | number（USD） | 否 | 余额 USD float64（≥ 0；`10` = $10 = 10,000,000,000 单位） |
 
 > **价格倍率按组**：用户本体无倍率字段——专属倍率挂在该用户与组的授予关系上（`PUT /api/admin/groups/{id}/assignments` 的 `multipliers`），用户在不同组可有不同倍率。
 
@@ -796,7 +797,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 - `GET|POST|PUT|DELETE /api/user/keys*`：我的密钥（列表/创建/更新/删除/轮换），含 `quota` 额度语义，见「密钥 Keys」章节。
 - `GET /user/temp-balances`：我的临时额度（仅有效额度：未过期且正余额，`expires_at` 升序 FEFO 同序、永久最后；`total_usd` 合计 USD），见「临时额度 Temp Balances」章节。
 - `GET|PUT /api/user/balance-warning-threshold`：读取或设置我的永久余额预警阈值，body/响应为 `{"balance_warning_threshold": 5}`，单位 USD；`0` 关闭，负值、非有限值和正值换算后为 `0` 均为 `400`。
-- 兑换码（`/user/redemptions`）：`balance` / `temp_balance` 类型向毫分余额/临时额度充值，见「兑换码 Redemption Codes」章节。
+- 兑换码（`/user/redemptions`）：`balance` / `temp_balance` 类型向单位余额/临时额度充值，见「兑换码 Redemption Codes」章节。
 
 ### 用户面：修改密码
 
@@ -856,7 +857,7 @@ SMTP 连接参数（host/port/username/password/from/tls）同为运行时设置
 2. 否则 `groups.price_multiplier`（组默认 `10000` = ×1）；
 3. 两者均未设置 → ×1 原价。
 
-`0` = **免费**（cost = 0 不扣费；请求仍须有价格，否则 402）；上限 `100000` = ×10。倍率预检：免费用户/组余额为 0 不 402。
+`0` = **免费**（cost = 0 不扣费；请求仍须有价格，否则 402）；上限 `100000` = ×10。**最小值**：非零倍率最小 `0.0001`（= 1bp = 存储 `1`）——`0 < 倍率 < 0.0001` 无法用 basis point 表示，七个倍率写面（创建/更新组、PATCH 账号、价格变体、组价格覆盖、两条 codex 批量导入、`multipliers` map）一律返回 `400`，**不**四舍五入成 0（0 的语义是「免费」，把 `0.00004` 变成免费是资损）。倍率预检：免费用户/组余额为 0 不 402。
 
 ---
 
@@ -868,8 +869,8 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `Quota` | int64 | **累计最终计费金额上限，毫分**（1 USD = 100,000 毫分）；`0` = **不限**（且此时 `QuotaUsed` 恒 `0`） |
-| `QuotaUsed` | int64 | **已消耗计费金额，毫分**（后扣：请求完成后由 Recorder 周期增量回写，DB 滞后 ≤ `quota_flush_interval`） |
+| `Quota` | int64 | **累计最终计费金额上限，单位**（1 USD = 1,000,000,000 单位）；`0` = **不限**（且此时 `QuotaUsed` 恒 `0`） |
+| `QuotaUsed` | int64 | **已消耗计费金额，单位**（后扣：请求完成后由 Recorder 周期增量回写，DB 滞后 ≤ `quota_flush_interval`） |
 
 - **上限**：`quota` ∈ `[0, 9007199254740991]`（= JavaScript `Number.MAX_SAFE_INTEGER`，2^53−1）——上限按 UI 承载能力裁定，负数或超上限 → `400`。
 - **`quota = 0` 会同时清零 `quota_used`**：显式把额度设为 `0`（= 不限）时，服务端在同一个 UPDATE 里把累计消耗一并归零。两条理由：① 不限额度下"已用"没有意义，留着只会让 UI 显示"已用 $X / 不限"；② 它是**累计**上限，不清零则历史消耗会带进下一次设额（用户刚设好额度就被旧消耗挡住）。
@@ -891,14 +892,14 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 
 响应 `200`：`{"total": N, "rows": [AdminKey...]}`。**脱敏——响应不含 key 明文**（密钥明文绝不下发管理端）。
 
-`AdminKey` 字段：`ID` / `UserID` / `GroupID` / `Name` / `Status`（`active` / `disabled`）/ `MaxConcurrency` / `Quota`（毫分）/ `QuotaUsed`（毫分）/ `CreatedAt` / `UpdatedAt` / `DeletedAt`（软删除时间戳，`null` = 存活）。
+`AdminKey` 字段：`ID` / `UserID` / `GroupID` / `Name` / `Status`（`active` / `disabled`）/ `MaxConcurrency` / `Quota`（单位）/ `QuotaUsed`（单位）/ `CreatedAt` / `UpdatedAt` / `DeletedAt`（软删除时间戳，`null` = 存活）。
 
 ### 用户面：我的密钥
 
 | 方法/路径 | 说明 |
 |---|---|
 | `GET /api/user/keys` | 我的 key 列表（`limit` 上限 200 / `offset` / `name` / `sort` / `order`）；**key 明文长期可查看/复制** |
-| `POST /api/user/keys` | 创建 key（body：`name`✅ / `group_id`✅ / `max_concurrency`（`0` = 不限）/ `quota`（毫分，`0` = 不限））；组须为 `public` 或已授予本人的 `private`，否则 `400` |
+| `POST /api/user/keys` | 创建 key（body：`name`✅ / `group_id`✅ / `max_concurrency`（`0` = 不限）/ `quota`（单位，`0` = 不限））；组须为 `public` 或已授予本人的 `private`，否则 `400` |
 | `GET /api/user/keys/{id}` | key 详情（仅本人；他人 key → `404`） |
 | `PUT /api/user/keys/{id}` | 更新（`name` / `status` / `max_concurrency` / `quota`；**字段缺省 = 不变**，`nil` 不落值）；仅本人 |
 | `DELETE /api/user/keys/{id}` | 删除（软删除；Auth 快照增量移除——**立即失效**） |
@@ -910,7 +911,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 
 ## 临时额度 Temp Balances
 
-临时额度（`temp_balances` 表）是与 `users.balance` 分离的**限时消费额度**：扣费先扣临时额度（FEFO——最早到期先扣，永久最后），剩余再扣余额（见「计费 Billing」章节）。来源两路：注册赠金（`signup bonus`，受 `default_user_temp_balance` / `default_user_temp_balance_ttl_days` 设置）与兑换码（`redemption code`，`type=temp_balance`）。金额内部恒为**毫分整数**存储，API 边界统一换算 USD float64（`毫分 / 1e5`，1 USD = 100,000 毫分）——与 `users.balance` 同构。两个视角分明：**管理面全量**（含过期/用尽/负扣减行），**用户面仅有效额度**。
+临时额度（`temp_balances` 表）是与 `users.balance` 分离的**限时消费额度**：扣费先扣临时额度（FEFO——最早到期先扣，永久最后），剩余再扣余额（见「计费 Billing」章节）。来源两路：注册赠金（`signup bonus`，受 `default_user_temp_balance` / `default_user_temp_balance_ttl_days` 设置）与兑换码（`redemption code`，`type=temp_balance`）。金额内部恒为**整数单位**存储（1 单位 = 1e-9 USD），API 边界统一换算 USD float64（`单位 ÷ 1e9`）——与 `users.balance` 同构。两个视角分明：**管理面全量**（含过期/用尽/负扣减行），**用户面仅有效额度**。
 
 ### 管理面：临时额度列表
 
@@ -938,7 +939,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 }
 ```
 
-`amount_usd` 为 USD float64（内部毫分 /1e5）；`expires_at` 为 `null` = **永久额度**；`note` 为固定系统备注（`signup bonus` / `redemption code`），无敏感信息。
+`amount_usd` 为 USD float64（内部单位 ÷1e9）；`expires_at` 为 `null` = **永久额度**；`note` 为固定系统备注（`signup bonus` / `redemption code`），无敏感信息。
 
 | 状态码 | 场景 |
 |---|---|
@@ -964,7 +965,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 }
 ```
 
-`total_usd` 为有效额度合计（**毫分 Σ 后一次性 /1e5**——避免逐行浮点累加误差；无有效额度 = `0`）。
+`total_usd` 为有效额度合计（**单位 Σ 后一次性 ÷1e9**——避免逐行浮点累加误差；无有效额度 = `0`）。
 
 | 状态码 | 场景 |
 |---|---|
@@ -1030,10 +1031,10 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `TotalTokens` | int64 | **gross 输入 + 输出** = `InputTokens` + `CacheReadTokens` + `CacheCreationTokens` + `OutputTokens`（`InputTokens` 是净额）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），**不回填** |
-| `Cost` | int64 | 计费成本（**毫分**，1 USD = 100,000 毫分）；放行路径行可为 0（免费分组/0 token） |
-| `RawCost` | int64 | 原始成本（**毫分**，乘倍率前——免费组 `Cost`=0 但 `RawCost` 有值，"实际消耗"口径）；bill 未装配/无价防御路径恒 0 |
+| `Cost` | int64 | 计费成本（**单位**，1 USD = 1e9 单位 = 1e-9 USD）；放行路径行可为 0（免费分组/0 token，或真值不足 1 单位） |
+| `RawCost` | int64 | 原始成本（**单位**，乘倍率前——免费组 `Cost`=0 但 `RawCost` 有值，"实际消耗"口径）；bill 未装配/无价防御路径恒 0 |
 | `CallCount` | int64 | 按次分量计数：图片生成 = 张数、search = 1；**不入** `TotalTokens`；0 = 无按次分量 |
-| `PricePerCallMillis` | int64 (null) | 按单元价快照（**毫分/单元**——search 每次 / 图片每张，**不按**每 M token 口径除 1e6）；null = 无按单元分量 |
+| `PricePerCallMillis` | int64 (null) | 按单元价快照（**单位/单元**——search 每次 / 图片每张，**不按**每 M token 口径除 1e6）；null = 无按单元分量 |
 | `BillingTier` | string | 请求 `service_tier` 归一化值：`priority` / `flex` / `fast` / `ultrafast` / `auto`（未知/空值归一 auto）；空 = 未计费路径（billing 关闭或未鉴权） |
 | `AboveHit` | bool | 任一分量超 `above_threshold` 命中分段计价 |
 | `Overdraft` | bool | 本次扣费透支（余额不足扣为负余额；`[billing]` 开启且允许透支时可能为 true） |
@@ -1120,7 +1121,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 
 `StatTrendPoint` 字段：`BucketTime` / `RequestCount` / `ErrorCount` / `CallCount` / `InputTokens` / `OutputTokens` / `TotalTokens` / `CacheReadTokens` / `CacheCreationTokens` / `Cost` / `RawCost` / `TTFTAvgMS` / `TTFTMaxMS`。
 
-- `Cost` / `RawCost`（float64 **USD**）= 内部毫分 /1e5，与价格 API、`/api/admin/overview` 口径一致（破坏性变更：旧版为毫分 int64）。`RawCost` 是乘倍率前的"实际消耗"口径（免费组 `Cost` 为 0 但 `RawCost` 有值）。
+- `Cost` / `RawCost`（float64 **USD**）= 内部单位 ÷1e9，与价格 API、`/api/admin/overview` 口径一致（破坏性变更：旧版为毫分 int64）。`RawCost` 是乘倍率前的"实际消耗"口径（免费组 `Cost` 为 0 但 `RawCost` 有值）。
 - `CallCount` = 按次调用计数（图片生成张数 / search 次数；**不入** `TotalTokens`）。
 - `TotalTokens` = **gross 输入 + 输出** = `InputTokens` + `CacheReadTokens` + `CacheCreationTokens` + `OutputTokens`（`InputTokens` 是**净额**，不是总输入）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），**不回填**，故本序列存在跨期跳变。
 - 缓存命中率 = `CacheReadTokens / (InputTokens + CacheReadTokens + CacheCreationTokens)`（分母是**总输入**，不是 `InputTokens`；前端派生量，契约无此字段）。
@@ -1173,7 +1174,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 }
 ```
 
-- `summary`：今日汇总（请求 `timezone` 时区日界，缺省 = UTC），`cost_usd` 为 USD（毫分 /1e5），`ttft_*` 口径同 `/api/admin/stats/ttft`
+- `summary`：今日汇总（请求 `timezone` 时区日界，缺省 = UTC），`cost_usd` 为 USD（单位 ÷1e9），`ttft_*` 口径同 `/api/admin/stats/ttft`
 - `trend`：近 N 天日桶（SQL 侧按请求时区日界聚合；`tokens` = input+output+cache 合并；DST/半小时偏移时区扫原始明细，超上限 = 400——上限见 `/api/admin/stats/capabilities` 的 `summary`/`days`）
 - `accounts`：账号健康分布（两轴三桶：`active`=正常服务 / `failed`=运行时失效（`failed_at` 置位）/ `disabled`=手动停用（`enabled=false`））+ 并发水位（**调度器快照同源**——与账号列表运行时视图一致；运行时状态只在内存，DB 无第二份）
 - `err_top`：账号维度错误率 Top5（调度器 EWMA，`name` = 账号名）
@@ -1372,7 +1373,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 | 方法/路径 | 说明 |
 |---|---|
 | `GET /api/admin/routing/plan` | 当前发布路由计划解释：generation + 全路由 primary/explore/degraded 候选发布序 + explore 权重/累积表 + 候选静态身份。空视图 = generation 0 空计划（`routes: []`），不是错误。稳态探索份额 ExploreBP（无 Primary=10000bp；否则 100+min(400, ⌈400×unknown/eligible⌉)bp，上限 500bp）编入计划，请求侧按 canonical 哈希 + 该份额每请求定车道。每路由附带事故状态 `incident`（`active/kind{domain|model|both}/comparable/degraded/domains/evaluated_minute`，detect+surface——不改车道、不节流、不探针；ops `scheduler` 卡 `active_incidents` 计数）。**查询参数**：`search`（标签模糊匹配，大小写不敏感；匹配 `model` / `format` / `operation_tag` / `group_id` 十进制串）、`route`（64-hex；给定则**优先于 `search`**，只返回该路由；非法 hex → `400`，未知 → `404`）、`offset`/`limit`（路由分页，缺省 0/20，上限 200）、`candidates_offset`/`candidates_limit`（**每个返回路由各自**的候选分页，缺省 0/20，上限 200；**显式 `0` = 不返回候选**）。**响应新增** `total_routes`（`search` 过滤后总数）与每路由 `candidates_total`（切片前总数） |
-| `GET /api/admin/routing/frontier?route=<64hex>&from&to&offset&limit` | 质量-成本前沿（窗口 rollup × 当前计划候选连接）：Wilson95 成功区间 + TTFT 区间 + 输入侧单位采购价，Pareto 前沿标记；窗口 ≤90 天，`offset`/`limit` 缺省 0/20、上限 200（超出钳制）。**排序与前沿标记在切片之前**，故分页不改变前沿判定；响应含 `total_candidates`（完整候选数，不受分页影响）。TTFT 区间仅由流式首 token 样本贡献（非流式/失败不计入 `ttft_n`）。**`input_unit_cost` 的单位是毫分/1M 输入侧 token**（1 USD = 100,000 毫分，与 compiler 同式；属明细/计数面，API 边界不做 USD 换算，`cost_known=false` 时无意义） |
+| `GET /api/admin/routing/frontier?route=<64hex>&from&to&offset&limit` | 质量-成本前沿（窗口 rollup × 当前计划候选连接）：Wilson95 成功区间 + TTFT 区间 + 输入侧单位采购价，Pareto 前沿标记；窗口 ≤90 天，`offset`/`limit` 缺省 0/20、上限 200（超出钳制）。**排序与前沿标记在切片之前**，故分页不改变前沿判定；响应含 `total_candidates`（完整候选数，不受分页影响）。TTFT 区间仅由流式首 token 样本贡献（非流式/失败不计入 `ttft_n`）。**`input_unit_cost` 的单位是「单位/1M 输入侧 token」**（1 USD = 1e9 单位，与 compiler 同式；属明细/计数面，API 边界不做 USD 换算，`cost_known=false` 时无意义） |
 | `GET /api/admin/routing/flow?route=<64hex>&from&to&offset&limit&accounts` | 路由 flow 聚合（Sankey 数据）：RouteClass → (ordinal, lane) → Account → Outcome 完整链边，按 terminal_at 归属；窗口 ≤90 天。`offset`/`limit`（缺省 0/20，上限 200）**只作用于边表分页**；`accounts`（缺省 20，上限 200）**只作用于桑基每层保留账号数**（其余折叠为 `folded=true` 的占位节点）。**`lanes` 只是完整边集的一页**；守恒计数、`total_edges`、`stale_generation_present` 与 `sankey` 恒在**完整边集**上算，与当前页无关。响应：`total_edges`（完整边**行**数，驱动前端翻页器）、`stale_generation_present`（布尔：完整边集内是否存在 `min_generation != plan_generation` 的边行）、`sankey`（服务端折叠后的 `RoutingFlowGraph`：`edges`/`account_limit`/`folded_accounts`/`folded`）。`folded_accounts` 是**各 `(ordinal,lane)` 层被折叠账号数之和**（同账号两层都折叠则计两次），故**不是**去重账号数 |
 
 **缓存亲和（请求级软亲和，非硬钉位）**：请求携带 `prompt_cache_key` / `conversation_id` / `session_id`（按此优先级取首个非空字符串；REST 面单遍提体扫描、responses-ws 从首帧提取，search 不参与）时，键值经 FNV-1a 哈希在一致性哈希环（每域 32 虚拟节点）上定位属主缓存域，计划内属主域候选整体前置、其余候选按原相对顺序顺延——候选集合与 1–8 次尝试上界不变。账号 `cache_domain` 相同 = 共享域（互相亲和命中），`null` = 账号私有域（仅自身可被亲和命中）。无亲和键 = 严格按计划编译原序执行。跨轮次硬续聊钉位（continuation pinning）见对应 continuation 接口与行为约束。
@@ -1408,7 +1409,7 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `type` | string | ✅ | 枚举：`balance` / `concurrency` / `temp_balance`；非法 → `400` |
-| `value` | double | ✅ | 面值：`balance`/`temp_balance` = **USD**（如 `10` = $10；`concurrency` = 并发数，必须整数否则 `400`）；`> 0`，否则 `400`（存储毫分，API 边界换算） |
+| `value` | double | ✅ | 面值：`balance`/`temp_balance` = **USD**（如 `10` = $10；`concurrency` = 并发数，必须整数否则 `400`）；`> 0`，否则 `400`（存储单位，API 边界换算） |
 | `remark` | string | 否 | 备注 |
 | `expires_at` | datetime | 否 | 码**未兑换即过期**；缺省 = 永久；必须晚于当前时间（过去时间 → `400`） |
 | `resource_expires_at` | datetime | 否 | 兑换后**资源到期**；`temp_balance` 必填且必须晚于当前时间，其余类型恒为 `null` |
@@ -1543,7 +1544,7 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 
 ## 模型价格 Model Pricing
 
-模型计费价格表（`price_entries` + `price_variants` 双表）：`price_entries` 每模型一行，`mode` 声明主计费方式（`token`/`call`/`image`），但价格分量跨模式可选配——token 行可携带 image/call 分量治 resp 图片旁路归零盲区；`price_variants` 条件变体首中即停（seq 升序，条件 AND 组合，效果为万分数整单倍率或绝对覆盖）。价格内部以**毫分**整数存储（1 USD = 100,000 毫分），**API 边界一律以 USD 正常值（float64）收发**——与 balance 同构：token 价内部 `math.Round(usd*1e11)`（USD/token ×1e6×1e5）/ 展示 `millis/1e5` per 1M tokens，image 每张/次价 `math.Round(usd*1e5)`；入参 `≥0`（负数 → 400），`nil` = 无该分量（回退）。
+模型计费价格表（`price_entries` + `price_variants` 双表）：`price_entries` 每模型一行，`mode` 声明主计费方式（`token`/`call`/`image`），但价格分量跨模式可选配——token 行可携带 image/call 分量治 resp 图片旁路归零盲区；`price_variants` 条件变体首中即停（seq 升序，条件 AND 组合，效果为万分数整单倍率或绝对覆盖）。价格内部以**整数单位**存储（1 单位 = 1e-9 USD），**API 边界一律以 USD 正常值（float64）收发**——与 balance 同构：token 价内部 `math.Round(usd*1e6*MoneyUnitsPerUSD)` = `math.Round(usd*1e15)`（USD/token ×1e6 token ×1e9 单位）/ 展示 `单位 ÷1e9` per 1M tokens，image 每张/次价 `math.Round(usd*1e9)`；**`×1e15` 只属于「价/1M」的存储精度，与金额单位的 `×1e9` 和倍率的 `×1e4` 是三套比例，禁混用**；入参 `≥0`（负数 → 400），`nil` = 无该分量（回退）。
 
 价格来源分两路，**行级互斥**：
 
@@ -1654,7 +1655,7 @@ flow 守恒与丢失口径（三者独立，不得混为上游失败）：`incom
 
 ## 计费 Billing
 
-计费链路：请求前**预检**（价格快照缺价 / 余额快照 <0 → `402`；余额 0 放行——临时额度由 FEFO 扣费消化）→ 请求完成聚合计费（`internal/billing` 纯函数：tier 选价 + above 分段 + fast 倍率 + 价格倍率）→ 内存聚合、周期批量**条件扣费**（毫分直接扣减，零换算）→ 明细落 `usage_logs`（cost/tier/above_hit/overdraft 列）。
+计费链路：请求前**预检**（价格快照缺价 / 余额快照 <0 → `402`；余额 0 放行——临时额度由 FEFO 扣费消化）→ 请求完成聚合计费（`internal/billing` 纯函数：tier 选价 + above 分段 + fast 倍率 + 价格倍率）→ 内存聚合、周期批量**条件扣费**（单位直接扣减，零换算）→ 明细落 `usage_logs`（cost/tier/above_hit/overdraft 列）。
 
 ### 启用顺序（config.toml）
 
@@ -1686,8 +1687,8 @@ balance_refresh_interval = "10s"
 ### 扣费与明细
 
 - **临时额度 FEFO**：未过期 `temp_balances` 按 `expires_at` 升序逐行扣至 0（最早到期先扣，永久额度最后），剩余扣 `users.balance`（数据面端点见「临时额度 Temp Balances」章节）。
-- **key 额度后扣**：`keys.quota` / `quota_used` 同为毫分；请求热路径读内存预算快照，耗尽才回 DB 复核认领，实际累计由 Recorder 周期增量回写（内存权威，DB 滞后 ≤ `quota_flush_interval`）。无额度 key（`quota = 0`）恒不累计——回写 SQL 带 `WHERE "quota" > 0` 守卫。详见「密钥 Keys」。
-- **全毫分直接扣减**：1 USD = 100,000 毫分，cost/balance/temp_balance/兑换码 Value 同单位，无换算无取整。
+- **key 额度后扣**：`keys.quota` / `quota_used` 同为整数单位；请求热路径读内存预算快照，耗尽才回 DB 复核认领，实际累计由 Recorder 周期增量回写（内存权威，DB 滞后 ≤ `quota_flush_interval`）。无额度 key（`quota = 0`）恒不累计——回写 SQL 带 `WHERE "quota" > 0` 守卫。详见「密钥 Keys」。
+- **全单位直接扣减**：1 USD = 1e9 单位（1e-9 USD），cost/balance/temp_balance/兑换码 Value 同单位，无换算无取整。
 - **优雅停机**：SIGTERM → 2s 优雅窗口 → 强断长连接（在途流式按已累积 token 计费）→ 等在途归零 → 排空扣费（计费 flusher 最先排空，日志 cost 不丢）。崩溃丢 ≤ 1 flush 窗口（接受）。
 - 管理面余额 API 均以 USD float64 输入/展示（换算见「用户 Users」章节）。
 
