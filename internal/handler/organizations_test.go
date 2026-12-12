@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package handler
+
+// 管理面组织端点（/api/admin/organizations*）的 **HTTP 用例**（X13 / R2 F21）：
+// 6 个端点各一条成功路径 + 404/409/400 代表各一条。语义矩阵在 service 层
+// （fakestore_org_test.go）、错误收敛在 repository 的 PG 门禁——这里只钉
+// 「路由 + 严格 decode + 状态码映射 + 契约字段搬运」。
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/service"
+)
+
+// newOrgAdminRouter 管理面路由（无中间件：鉴权在 server 层，本层只验 HTTP 语义）。
+func newOrgAdminRouter(t *testing.T) (*fakeStore, func(method, path, body string) *httptest.ResponseRecorder) {
+	t.Helper()
+	store := newFakeStore()
+	svc := service.New(service.Deps{
+		Store: store, Invalidate: service.NopInvalidator{}, Auth: &fakeKeys{}, EmailCodeStore: store,
+	})
+	adminH := New(svc)
+	r := chi.NewRouter()
+	r.Mount("/", adminH.Router())
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	return store, do
+}
+
+// TestAdminOrganizationsHTTP 组织管理面 6 端点的 HTTP 契约（X13）。
+func TestAdminOrganizationsHTTP(t *testing.T) {
+	store, do := newOrgAdminRouter(t)
+	// 成员替换会校验 user 引用存在性（缺失 → 400），需要真实 user 行。
+	store.mu.Lock()
+	store.users[1] = &domain.User{ID: 1, Email: "org-http-a@example.com", Status: domain.UserStatusActive}
+	store.users[2] = &domain.User{ID: 2, Email: "org-http-b@example.com", Status: domain.UserStatusActive}
+	store.mu.Unlock()
+
+	// ① 列表：空表 → 200 []。
+	rec := do(http.MethodGet, "/api/admin/organizations", "")
+	require.Equal(t, http.StatusOK, rec.Code, "list: %s", rec.Body.String())
+	var list []Organization
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
+	require.Empty(t, list)
+
+	// ② 创建：200 + 回显；空名 → 400。
+	rec = do(http.MethodPost, "/api/admin/organizations", `{"name":"acme"}`)
+	require.Equal(t, http.StatusOK, rec.Code, "create: %s", rec.Body.String())
+	var org Organization
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &org))
+	require.NotZero(t, org.ID)
+	require.Equal(t, "acme", org.Name)
+	require.Equal(t, OrganizationStatusActive, org.Status)
+	rec = do(http.MethodPost, "/api/admin/organizations", `{"name":"   "}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, "空名 ⇒ 400")
+
+	// ③ 详情：200（成员/授予同帧）；缺失 id → 404。
+	rec = do(http.MethodGet, fmt.Sprintf("/api/admin/organizations/%d", org.ID), "")
+	require.Equal(t, http.StatusOK, rec.Code, "detail: %s", rec.Body.String())
+	var detail OrganizationDetail
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+	require.Equal(t, org.ID, detail.Organization.ID)
+	require.Empty(t, detail.Members)
+	require.Empty(t, detail.GroupAssignments)
+	rec = do(http.MethodGet, "/api/admin/organizations/999", "")
+	require.Equal(t, http.StatusNotFound, rec.Code, "缺失组织 ⇒ 404")
+
+	// ④ 改名/禁停：200；非法状态 → 400。
+	rec = do(http.MethodPatch, fmt.Sprintf("/api/admin/organizations/%d", org.ID),
+		`{"name":"acme-renamed","status":"disabled"}`)
+	require.Equal(t, http.StatusOK, rec.Code, "patch: %s", rec.Body.String())
+	var patched Organization
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &patched))
+	require.Equal(t, "acme-renamed", patched.Name)
+	require.Equal(t, OrganizationStatusDisabled, patched.Status)
+	rec = do(http.MethodPatch, fmt.Sprintf("/api/admin/organizations/%d", org.ID), `{"status":"nope"}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, "非法状态 ⇒ 400")
+
+	// ⑤ 成员替换：200 + owner 角色；owner 不在列表 → 400；仓储冲突 → 409；
+	// 组织不存在 → 404。
+	rec = do(http.MethodPut, fmt.Sprintf("/api/admin/organizations/%d/members", org.ID),
+		`{"owner_user_id":1,"user_ids":[2,1]}`)
+	require.Equal(t, http.StatusOK, rec.Code, "put members: %s", rec.Body.String())
+	var membersResp OrganizationMembersResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &membersResp))
+	require.Len(t, membersResp.Members, 2)
+	for _, m := range membersResp.Members {
+		if m.UserId == 1 {
+			require.Equal(t, OrganizationMemberRole("owner"), m.Role)
+		} else {
+			require.Equal(t, OrganizationMemberRole("member"), m.Role)
+		}
+	}
+	rec = do(http.MethodPut, fmt.Sprintf("/api/admin/organizations/%d/members", org.ID),
+		`{"owner_user_id":1,"user_ids":[2]}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, "owner 不在列表 ⇒ 400")
+	store.mu.Lock()
+	store.orgReplaceErr = fmt.Errorf("%w: user is already active in another organization", repository.ErrConflict)
+	store.mu.Unlock()
+	rec = do(http.MethodPut, fmt.Sprintf("/api/admin/organizations/%d/members", org.ID),
+		`{"owner_user_id":1,"user_ids":[1,2]}`)
+	require.Equal(t, http.StatusConflict, rec.Code, "仓储冲突（23505→ErrConflict）⇒ 409: %s", rec.Body.String())
+	store.mu.Lock()
+	store.orgReplaceErr = nil
+	store.mu.Unlock()
+	rec = do(http.MethodPut, "/api/admin/organizations/999/members", `{"owner_user_id":1,"user_ids":[1]}`)
+	require.Equal(t, http.StatusNotFound, rec.Code, "组织不存在 ⇒ 404")
+
+	// ⑥ 组织级分组授予替换：200（正常值→万分数→正常值往返）；非法组 → 400；
+	// 组织不存在 → 404。
+	rec = do(http.MethodPost, "/api/admin/groups", `{"name":"org-http-g","price_multiplier":1.5}`)
+	require.Equal(t, http.StatusOK, rec.Code, "create group: %s", rec.Body.String())
+	var g Group
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &g))
+	rec = do(http.MethodPut, fmt.Sprintf("/api/admin/organizations/%d/group-assignments", org.ID),
+		fmt.Sprintf(`{"group_assignments":[{"group_id":%d,"price_multiplier":0.5}]}`, *g.ID))
+	require.Equal(t, http.StatusOK, rec.Code, "put assignments: %s", rec.Body.String())
+	var assignsResp OrganizationGroupAssignmentsResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &assignsResp))
+	require.Len(t, assignsResp.GroupAssignments, 1)
+	require.Equal(t, *g.ID, assignsResp.GroupAssignments[0].GroupId)
+	require.NotNil(t, assignsResp.GroupAssignments[0].PriceMultiplier)
+	require.Equal(t, 0.5, *assignsResp.GroupAssignments[0].PriceMultiplier, "正常值往返（万分数只在内部）")
+	rec = do(http.MethodPut, fmt.Sprintf("/api/admin/organizations/%d/group-assignments", org.ID),
+		`{"group_assignments":[{"group_id":999,"price_multiplier":1}]}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, "不存在的组 ⇒ 400")
+	rec = do(http.MethodPut, "/api/admin/organizations/999/group-assignments",
+		`{"group_assignments":[]}`)
+	require.Equal(t, http.StatusNotFound, rec.Code, "组织不存在 ⇒ 404")
+}

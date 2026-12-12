@@ -2075,6 +2075,10 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		markPaidErr: f.markPaidErr,
 		mgmtKeys:    cloneMgmtKeyMap(f.mgmtKeys),
 		balanceLogs: slices.Clone(f.balanceLogs),
+		// 组织政策轴替换写（暂存后随事务提交/回滚；commit 时写回 fakeStore）。
+		orgMembers:    cloneOrgMemberMap(f.orgMembers),
+		orgAssigns:    cloneOrgAssignMap(f.orgAssigns),
+		orgReplaceErr: f.orgReplaceErr,
 		// 授予面（assignment 替换循环入事务）
 		assign:     cloneAssignMap(f.assign),
 		assignMult: maps.Clone(f.assignMult),
@@ -2091,6 +2095,7 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		return err // 回滚：暂存丢弃
 	}
 	f.codes, f.uses, f.users, f.temps, f.orders, f.nextID = tx.codes, tx.uses, tx.users, tx.temps, tx.orders, tx.nextID
+	f.orgMembers, f.orgAssigns = tx.orgMembers, tx.orgAssigns
 	f.balanceLogs = tx.balanceLogs
 	f.assign, f.assignMult = tx.assign, tx.assignMult
 	f.accs, f.accExts, f.accGroups = tx.accs, tx.accExts, tx.accGroups
@@ -2197,6 +2202,9 @@ type fakeTx struct {
 	// 组织政策轴替换写（暂存；方法见 faktx_org_test.go）。
 	orgMembers map[int64][]*domain.OrgMember
 	orgAssigns map[int64][]*domain.OrgGroupAssignment
+	// orgReplaceErr 注入组织替换写错误（handler 用例只验状态码映射；真实仓储的
+	// 23505/23503→ErrConflict 由 repository 的 PG 门禁钉住）。
+	orgReplaceErr error
 	// mgmtKeys 管理 API key 暂存（创建随外层事务提交/回滚，spec 2026-10-09）。
 	mgmtKeys map[int64]*domain.ManagementKey
 	// balanceLogs 余额变动记录暂存（提交/回滚同 WithTx）。
