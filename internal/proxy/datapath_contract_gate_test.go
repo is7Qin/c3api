@@ -66,8 +66,13 @@ const (
 	// （与 /v1/models 共用 models.go 的 lookupGroupModels），**不碰 api.Selection /
 	// 句柄** ⇒ 契约/Release/句柄位点不变；`:countTokens`（S2 第一半）落在既有
 	// caller_gemini.go 内，用 `defer leaseGuard(sel)`（既有函数，不新增形参位点）。
+	// P6 修复轮（B-I3）：`reportGeminiOutcome` 与 `reportChatOutcome` 的逐行同构体抽成
+	// 共用 `reportFormatOutcome`（caller_chat_outcome.go，带 `format` 形参）⇒ 新增 1 个
+	// `*api.Selection` 形参位点（97 → 98）；两个薄包装各自仍带 1 个位点，故净增 1。
+	// 不新增文件（共用体落在既有的 caller_chat_outcome.go）⇒ 扫描文件数仍 61；
+	// 租约/句柄调用面零变化。
 	datapathScanFiles     = 61
-	datapathContractSites = 97
+	datapathContractSites = 98
 	datapathReleaseSites  = 39
 	datapathHandleCalls   = 51
 	datapathContractFloor = 84 // V0 下限

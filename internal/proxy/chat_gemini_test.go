@@ -59,8 +59,37 @@ func TestGeminiRoutableWithCallerPassesThrough(t *testing.T) {
 	require.False(t, gjson.GetBytes(out, "model").Exists(), "出网体不含 model：%s", out)
 }
 
-// TestGeminiClientFormatDoesNotStealOtherFormats gemini 进 RoutableFormats 后，
-// 四格式的客户端面零变化：模板只支持 chat 时，chat 请求照旧直连（不是被 gemini
+// TestAllHTTPFormatsHaveDirectCaller A12 的结构前提（A-M5 / B-I1）：`caller.go` 的
+// `route.caller == nil` 守卫已是**未来格式的 fail-closed 防御**——5 个 HTTP 格式
+// （chat / responses / anthropic / images / gemini）在 `p.callers` 里都有非 nil
+// 条目，所以它在既有格式上不可达。本用例把那半个防御变成**可证事实**：可路由格式
+// 的集合与直连调用器的集合同步漂移时这里先红，而不是等到线上拿到 404 或 nil 接口
+// panic。
+//
+// 遍历 `domain.RoutableFormats()` 而不是写死清单：新格式进表就必须同时注册调用器。
+// `FormatOpenAIResponsesWS` 是唯一例外——WS 面复用 responses 的调用器、不经
+// `p.callers`（见 `caller_responses_ws.go`），故显式跳过并在此写明理由。
+func TestAllHTTPFormatsHaveDirectCaller(t *testing.T) {
+	up := &geminiNativeUpstream{}
+	srv := up.srv(t)
+	defer srv.Close()
+	p := newConvertedTestProxy(t, srv.URL, []domain.RequestFormat{domain.FormatGemini}, nil)
+
+	checked := 0
+	for _, f := range domain.RoutableFormats() {
+		if f == domain.FormatOpenAIResponsesWS {
+			require.Nilf(t, p.callers[f], "%s 不经 p.callers（WS 面复用 responses 调用器），这里不该有键", f)
+			continue
+		}
+		require.NotNilf(t, p.callers[f],
+			"%s 可路由却没有直连 caller：route.caller==nil 守卫会把它 fail-closed 成 404（新格式必须同时注册调用器）", f)
+		checked++
+	}
+	require.Equal(t, 5, checked,
+		"HTTP 面应为 5 个格式（chat/responses/anthropic/images/gemini）：RoutableFormats 变了要同步本断言与 forward.go 的注册表")
+}
+
+// TestGeminiClientFormatDoesNotStealOtherFormats gemini 进 RoutableFormats 后，// 四格式的客户端面零变化：模板只支持 chat 时，chat 请求照旧直连（不是被 gemini
 // 的路径分支配走）。
 func TestGeminiClientFormatDoesNotStealOtherFormats(t *testing.T) {
 	up := &capturedUpstream{}

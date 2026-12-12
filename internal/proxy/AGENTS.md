@@ -205,8 +205,10 @@
     calls（token 照计）。`round.roll` 调 `reset()` 只清轮级计数、**保留 `imgOn`**；
     `usageSnapshot()` 只为 `AttemptUsage` 提供图片口径（不扩义），`buildRoundLog` 才把
     `tools` 合并进落库行。
-  - **每个 `usageTuple` 字面量必须同时带 `calls:` 与 `tools:`**——13 个构造点由
-    `usage_tuple_gate_test.go` 的 AST 门禁钉死（新增构造点要同步 `usageTupleLiteralCount`）。
+  - **每个 `usageTuple` 字面量必须同时带 `calls:` 与 `tools:`**——**16 个**构造点
+    由 `usage_tuple_gate_test.go` 的 AST 门禁钉死（新增构造点要同步
+    `usageTupleLiteralCount` 与白名单；gemini 原生直通使 `caller_gemini.go`（2）与
+    chat/gemini 共用记录体所在的 `caller_chat_outcome.go`（1）一并纳入 ⇒ 13 → 16）。
   - 提取函数与帧入口必须 `AllocsPerRun==0`（`TestOutputCountsZeroAllocs` /
     `TestStreamCountsOnFrameZeroAlloc` / `TestClassifyResponsesFrameZeroAlloc`；
     `BenchmarkRespOutputCounts` / `BenchmarkClassifyResponsesFrame` 是验收基准）。
@@ -351,9 +353,21 @@ go test ./internal/proxy/ -run 'TestGeminiNative|TestGeminiLane|TestGeminiRoutab
 # gemini S2 新端点（A6–A10）：`:countTokens` 直通/准入/零计费/fail-closed + models 列表/单查
 go test ./internal/proxy/ -run 'TestGeminiCountTokens|TestGeminiModels|TestGeminiModel' -count=1
 go test ./internal/proxy/ -run 'TestRespToGemini|TestMessToGemini|TestNeedsTerminalTable' -count=1   # gemini 作上游两方向 + 终止帧真值表
+go test ./internal/proxy/ -run '^$' -bench 'BenchmarkGeminiNativeStream' -benchmem -count=1    # 直通流式车道基准（B-M4）
 go test ./internal/server/ -run TestGeminiV1Beta -count=1
 go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedContinuationNotEnqueued|TestContinuation' -count=1
 go test ./internal/proxy/ -run 'TestCodexInvalidBodyIsClientError|TestConversationWorker|TestCodexConversation|TestCodexClientIdentityNeverEgress|TestConversationIdentifierPrecedence|TestAffinityPrefersSessionHeaders|TestFormatEntryConversationNoNewAllocs|TestCodexWSPrewarmFailureIsPreCommit' -count=1
 # 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）
 go test ./internal/proxy/ -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' -count=1 -v
 ```
+
+**机械门证不到的那半（A4 的「不合成终态帧」，spec §14-E5）**：直通流式**不传**
+`sserelay.Config.Terminal`（终态 = 上游 EOF）。但「不传 Terminal」与「显式写一个
+close 字节」在**两种客户端编码下都同形**——`?alt=sse` 收尾是空的（没有终态帧就是
+什么都不写），JSON 数组模式的收尾 `]` 由调用器在干净 EOF 后经 `closeArrayIfNeeded`
+补一次，二者与「Terminal 恰好写出同样字节」无法区分。因此
+`TestGeminiNativeStreamSSEEncoding` / `...ArrayEncoding` 的**机械判据只能证「无额外
+帧」**（帧序列逐字节等于上游帧的重新编码 + 恰好一个 `]`），证不到「代码里没有
+Terminal」。这半条由**代码评审**承担：`caller_gemini.go` 的 `sserelay.NewOutput`
+调用点必须保持 `OutputOptions` 里没有任何 `Terminal` 字段，且将来要改成合成终态
+时必须单独走 spec 修订 + A/B（不是"补个断言"就完事）。

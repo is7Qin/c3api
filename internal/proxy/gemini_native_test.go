@@ -295,6 +295,13 @@ var geminiIdentityByFormat = map[domain.RequestFormat]geminiIdentityWant{
 // 逐项相同——直通调用器的加入**不动**任何既有方向的编译身份（spec §5.2：不加新
 // CallerCategory、`formatSpecs` 不改）。
 //
+// `［§14-E4］` 为什么是「4 行身份 × 12 方向子测试」而不是 12 行独立身份：
+// `RouteClassID`/`QualityClassID` 都是 **per-format** 函数（`domain/routing.go`
+// 的入参是 (groupID, clientFormat, model, opTag) / (callerKind, upstreamFormat,
+// model, opTag)），12 个方向只落 4 个目标格式 ⇒ 冻结表按**目标格式**列 4 行，
+// 子测试才按方向展开（12 个子测试复用 4 行）。信息量等价：任何方向的目标格式
+// 换了、或哈希入参口径变了，对应行仍会红。
+//
 // 两条腿各有主：
 //   - 计划腿（路由三元组）取 `p.selectWithPlan` 的真实预留结果（与转换回退
 //     `caller.go` 的 `selectWithPlan(groupID, tgt, …)` 同一入口）；
@@ -397,7 +404,10 @@ func TestGeminiLaneLogFields(t *testing.T) {
 		require.NoError(t, err)
 		out := string(raw)
 		require.Contains(t, out, `"gemini_lane":"converted"`, "转换车道必须写 gemini_lane=converted")
-		require.Contains(t, out, `"protocol_convert":"gemini_to_chat"`)
+		require.Contains(t, out, `"gemini_action":"generate"`, "转换车道沿用既有 gemini_action 字段")
+		// §14-E3 / A-M4：转换车道**只**新增 gemini_lane 一个字段。方向名不再写进
+		// 日志（spec §7 授权的字段集不含它），这条断言防它被顺手加回来。
+		require.NotContains(t, out, `"protocol_convert"`, "转换车道不得新增 gemini_lane 之外的日志字段")
 		require.NotContains(t, out, `"gemini_lane":"native"`)
 	})
 }
@@ -405,24 +415,49 @@ func TestGeminiLaneLogFields(t *testing.T) {
 // A12 车道优先级（spec §5.1 沿用既有「直连优先、转换只补差」）：
 //
 //  1. 组里**同时**有 gemini 模板与 `gemini_to_chat` 方向 ⇒ 直通胜出（上游收到的是
-//     gemini 端点，不是 chat 端点）；
+//     gemini 端点，**chat 上游零调用**）；
 //  2. 组里**只有**方向、没有 gemini 模板 ⇒ 走转换（字节形态与 T1 一致）。
 func TestGeminiLanePrecedence(t *testing.T) {
 	t.Run("gemini_template_and_direction_prefers_native", func(t *testing.T) {
-		up := &geminiNativeUpstream{reply: []byte(geminiNativeReply)}
-		srv := up.srv(t)
-		defer srv.Close()
-		p := newConvertedTestProxy(t, srv.URL, []domain.RequestFormat{domain.FormatGemini},
-			[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToChat})
+		// 双账号（A-I1 / 评审 A-I1）：一个模板支持 gemini（直连计划能选中它）、另一个
+		// 只支持 chat（转换车道的落点）。**两组账号 + 两个上游桩**才证明得了「直通胜出」
+		// ——单模板且只声明 gemini 时转换车道本就不可达（`convertedRoute` 找不到 chat
+		// 账号），那样的用例等于什么都没证。
+		gemUp := &geminiNativeUpstream{reply: []byte(geminiNativeReply)}
+		gemSrv := gemUp.srv(t)
+		defer gemSrv.Close()
+		chatUp := &geminiUpstream{}
+		chatSrv := chatUp.srv(t)
+
+		mk := func(id int64, f domain.RequestFormat, base string) *domain.Account {
+			tpl := &domain.Template{
+				ID: id, Name: string(f), BaseURL: base,
+				CredentialType:   credential.TypeAPIKey,
+				SupportedFormats: []domain.RequestFormat{f},
+			}
+			return &domain.Account{
+				ID: id, TemplateID: id, Template: tpl, UpstreamKey: "sk-upstream",
+				Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4,
+			}
+		}
+		accs := map[int64][]*domain.Account{10: {
+			mk(1, domain.FormatGemini, gemSrv.URL),
+			mk(2, domain.FormatOpenAIChat, chatSrv.URL),
+		}}
+		p := newConvertedTestProxyAccs(t, accs, []domain.ProtocolConvert{domain.ProtocolConvertGeminiToChat})
+		// 转换车道**确实可达**（chat 模板在位 + 方向已注册）：场景 1 因此不是
+		// 「转换不可达」的假绿。
+		require.NotNil(t, p.convCallers[domain.ProtocolConvertGeminiToChat])
 
 		rec := httptest.NewRecorder()
 		AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody))
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		require.Equal(t, geminiNativeReply, rec.Body.String(), "直通：响应字节原样（未经转换）")
 
-		path, _, _, _ := up.captured(t)
+		path, _, _, _ := gemUp.captured(t)
 		require.Equal(t, "/v1beta/models/gemini-2.5-pro:generateContent", path,
 			"有 gemini 模板 ⇒ 直通胜出（不得被方向拉去 chat 端点）")
+		require.Zero(t, chatUp.callCount(), "直通胜出 ⇒ chat 侧上游一次都不该被调用")
 	})
 
 	t.Run("direction_only_falls_back_to_converted", func(t *testing.T) {
@@ -443,4 +478,85 @@ func TestGeminiLanePrecedence(t *testing.T) {
 		// 响应是 gemini 形状（T1 的转换产物）。
 		require.Equal(t, "hi", gjson.GetBytes(rec.Body.Bytes(), "candidates.0.content.parts.0.text").String())
 	})
+}
+
+// --- 直通车道的错误面（A-I2 / 评审 A-I2）---
+
+// TestGeminiNativeUpstream5xxGeminiEnvelope 上游 5xx（非流式直通）：
+//
+//  1. 客户端拿到 **gemini 信封**（`error.code`/`error.status`），不是上游原文、
+//     也不是 OpenAI 的 `error.type` 形态；上游原文（"boom"）不透给客户端。
+//  2. 落账状态是失败（`Err5xx` + 上游状态码），**不因重试被记成成功**——重试的
+//     每一次都失败，耗尽行只有一行且状态非 200。
+func TestGeminiNativeUpstream5xxGeminiEnvelope(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"code":500,"message":"boom","status":"INTERNAL"}}`))
+	}))
+	defer srv.Close()
+	store := &captureLogStore{}
+	p := geminiNativeProxy(t, srv.URL, store)
+	errlog := usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, BatchSize: 64, FlushInterval: time.Hour}, store, nil)
+	p.errlog = errlog
+
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody))
+
+	// 客户端面状态由规则引擎的 seed-5xx 规则改写（502 + 统一文案），账本仍保上游
+	// 事实（见下面的 StatusCode 断言）——这里只钉「非 200 + 信封自洽」。
+	require.NotEqual(t, http.StatusOK, rec.Code, rec.Body.String())
+	body := rec.Body.String()
+	require.Equal(t, rec.Code, int(gjson.Get(body, "error.code").Int()), "gemini 信封的 code 必须与 HTTP 状态一致：%s", body)
+	require.NotEmpty(t, gjson.Get(body, "error.status").String(), "google status 词表必须给出：%s", body)
+	require.False(t, gjson.Get(body, "error.type").Exists(), "不得退化成 OpenAI 信封（type 键）：%s", body)
+	require.NotContains(t, body, "boom", "上游错误原文不透给客户端：%s", body)
+	require.Positive(t, calls, "上游确实被调用过（否则本用例证的是另一件事）")
+
+	// 落账面：耗尽行的交付事实是 upstream_responded（首字节前失败）⇒ routeLog 判
+	// 不可计费 ⇒ 只落 **err_logs**，usage_logs 零行。这就是「不重试成功」的证据：
+	// 没有可计费行，且错误行的状态/类别是上游事实（500 / 5xx）。
+	require.Zero(t, p.rec.Pending(), "失败尝试不得产生 usage_logs 行（不可计费）")
+	require.NoError(t, errlog.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1, "耗尽恰落一行 err_logs")
+	lg := store.logs[0]
+	require.Equal(t, http.StatusInternalServerError, lg.StatusCode, "落账状态 = 上游 500，不是 200（重试不得把失败记成成功）")
+	require.Equal(t, domain.Err5xx, lg.ErrorType)
+	require.Equal(t, domain.FormatGemini, lg.Format, "落账 format = 客户端协议")
+}
+
+// TestGeminiNativeUpstream200NonJSONVerbatim 上游 200 但响应体不是 JSON：
+//
+// 直通**不解析、不重序列化** ⇒ 客户端拿到的是原样字节（后端日志/计费面只关心
+// 能否取到 `usageMetadata`）；取不到用量 ⇒ 一行全 0 的成功落账，且**不 panic**。
+func TestGeminiNativeUpstream200NonJSONVerbatim(t *testing.T) {
+	const notJSON = `<html><body>upstream says hi</body></html>`
+	up := &geminiNativeUpstream{reply: []byte(notJSON)}
+	srv := up.srv(t)
+	defer srv.Close()
+	store := &captureLogStore{}
+	p := geminiNativeProxy(t, srv.URL, store)
+
+	rec := httptest.NewRecorder()
+	require.NotPanics(t, func() {
+		AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody))
+	})
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, notJSON, rec.Body.String(), "非 JSON 响应体也原样写出（直通不解析、不重序列化）")
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1, "成功尝试照常落一行（用量全 0）")
+	lg := store.logs[0]
+	require.Equal(t, http.StatusOK, lg.StatusCode)
+	require.Zero(t, lg.InputTokens, "取不到 usageMetadata ⇒ 净输入 0")
+	require.Zero(t, lg.OutputTokens)
+	require.Zero(t, lg.CacheReadTokens)
+	require.Zero(t, lg.TotalTokens, "gross total 同样为 0（不造数）")
 }

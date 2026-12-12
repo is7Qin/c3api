@@ -18,7 +18,6 @@ import (
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
-	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/pkg/logx"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
@@ -214,48 +213,16 @@ func geminiNativeBaseOutcome(groupID int64, sel *api.Selection, reqID, reqModel 
 // reportGeminiOutcome gemini 客户端面的**唯一**记录点（三条出口都走这里：
 // 流式成功 / 流式中止或失败 / 非流式成功）——计费落账恰一次、释放租约恰一次。
 //
-// 为什么不复用 `reportChatOutcome`：那个函数的 `buildLog` 的 Format 列写死
-// `FormatOpenAIChat`（下写点 = 客户端协议，gemini 客户端的 usage_logs.format 必须
-// 是 gemini）。归因/健康/commit 语义与它逐条一致（同一 `streamFailure`、
-// 同一 `timeoutHealth`、同一 `commitStateFor`），差异只有 Format 列。
+// 记录体与 chat 车道**同一份**（`reportFormatOutcome`，形参 `format` 是唯一的
+// 差异：gemini 客户端的 `usage_logs.format` 必须是 gemini）。归因/健康/commit
+// 语义因此不可能在两条车道之间漂移。
 //
 // 用量维度：gemini 上游没有缓存写（cc/cc1h）与宿主工具（calls/tools）信号 ⇒
-// 显式零值；`total_tokens` 仍由 `buildLog` 单一计算点合成。
+// 共用体写显式零值；`total_tokens` 仍由 `buildLog` 单一计算点合成。
 func (p *Proxy) reportGeminiOutcome(ctx context.Context, outcome AttemptOutcome, sel *api.Selection, reqID string, groupID int64, reqModel string, start time.Time, f streamFailure, commit CommitState) {
-	if err := outcome.Validate(); err != nil {
-		// 观测面不是请求成败的责任人（与 chat 同口径）：非法 outcome 不落行、
-		// 不释放租约以外的控制流变化——lease 由 failover 循环的 leaseGuard 收口。
-		return
-	}
-	status, et := http.StatusOK, domain.ErrNone
-	var health *AttemptHealthEvent
-	switch {
-	case outcome.Result == ResultSuccess:
-		health = &AttemptHealthEvent{Kind: rule.KindOK}
-	case f.ET == domain.ErrAbort:
-		// 客户端侧结束（序 0a/0c）：200 + abort，不投递健康事件（不惩罚账号）；
-		// 上游可能已消费请求，token 照常落账。
-		et = domain.ErrAbort
-	default:
-		// timeout 仅零业务帧时冷却（§5）：交付事实取 outcome 已确认的
-		// BusinessFrameSent，不另造计数器。
-		status, et, health = f.Status, f.ET, timeoutHealth(f, outcome.BusinessFrameSent)
-	}
-	u := usageTuple{
-		it: outcome.Usage.InputTokens, ot: outcome.Usage.OutputTokens,
-		cr: outcome.Usage.CacheReadTokens, cc: outcome.Usage.CacheCreationTokens,
-		cc1h: 0, calls: 0, tools: domain.ToolCallCounts{},
-	}
-	if outcome.Timing.TTFTMS != nil {
-		ctx = context.WithValue(ctx, ctxKeyTTFT{}, outcome.Timing.TTFTMS)
-	}
-	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel,
-		sel.LogMappedModel(reqModel), domain.FormatGemini, status, et, u, start)), commit)
-	// 中止/失败行必须留因：取归因文本（成功行 f 为零值 ⇒ NULL）。
-	l.ErrorMessage = f.message()
-	// 单一归属观测（quality + bounded flow）+ 健康标记；finish 释放租约恰一次。
-	p.observeDispatchOutcome(ctx, outcome, health)
-	p.finish(sel, l)
+	// 观测面不是请求成败的责任人（与 chat 同口径）：非法 outcome 不落行、
+	// 不释放租约以外的控制流变化——lease 由 failover 循环的 leaseGuard 收口。
+	_ = p.reportFormatOutcome(ctx, domain.FormatGemini, outcome, sel, reqID, groupID, reqModel, start, f, commit)
 }
 
 // --- S2：`:countTokens`（spec gemini-native-passthrough §5.3）---

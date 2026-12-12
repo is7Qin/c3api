@@ -87,15 +87,17 @@ func needsTerminal(client domain.RequestFormat, target domain.RequestFormat, dir
 func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
 	p := c.p
 	client, target := clientAndTargetOf(c.dir)
-	// 车道可观测（spec gemini-native-passthrough §5.2）：gemini 客户端面走的是
-	// **转换**车道（组里没有可用 gemini 模板，原生直通选号失败后才兜底到这里），
-	// 与 caller_gemini.go 的 `gemini_lane=native` 成对。字段值由 `geminiLane`
-	// 唯一格式化；只对 gemini 客户端记，其余 9 个方向的日志面零变化。
+	// 车道可观测（spec gemini-native-passthrough §5.2 / §14-E3）：gemini 客户端面
+	// 走的是**转换**车道（组里没有可用 gemini 模板，原生直通选号失败后才兜底到
+	// 这里），与 caller_gemini.go 的 `gemini_lane=native` 成对。字段值由
+	// `geminiLane` 唯一格式化；只对 gemini 客户端记，其余 9 个方向的日志面零变化。
+	// **只加 gemini_lane**（§7 授权集的唯一新增字段）：方向名不进日志——它与
+	// gemini_action/gemini_lane 的值域不交叉，多写一个字段等于绕过 spec 的日志面
+	// 裁决（A-M4）。
 	if client == domain.FormatGemini {
 		p.log.Debug("gemini converted call",
 			logx.String("gemini_lane", geminiLane(false)),
-			logx.String("gemini_action", geminiAction(stream)),
-			logx.String("protocol_convert", string(c.dir)))
+			logx.String("gemini_action", geminiAction(stream)))
 	}
 	opTag := convertedOpTag(c.dir)
 	// 转换路径按目标上游协议记录用量和质量，响应再反向转换回客户端协议。
