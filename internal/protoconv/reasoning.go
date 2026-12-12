@@ -431,14 +431,20 @@ func appendThinkingBlock(out []byte, b thinkingBlock) []byte {
 }
 
 // appendReasoningRefItem 把 reasoning_ref 臂还原成 Responses reasoning item
-// 字面量：只写 encrypted_content 与 type，id 仅在信封里有值时写，**不写 summary**
-// （臂里只有加密内容）。
+// 字面量：encrypted_content + 空 summary + type，id 仅在信封里有值时写。
+//
+// summary 是 ReasoningItem 的必填键（空数组合法）：本仓响应侧对 reasoning item
+// 的形状就是「恒带 summary、无摘要时 []」（resp_mess.go 的 reasoningSummary 对
+// 空文本返回 []any{}、reasoningItem 恒写 summary；chat_stream.go 的
+// `"summary": []any{}`），严格上游缺该键会 400
+// `Missing required parameter: 'input[N].summary'`。臂里没有摘要文本（信封只装
+// encrypted_content 与可选 id），故这里恒写空数组。
 //
 // 与官方输入 schema 的差异（如实记录，不宣称合规）：ReasoningItem 的 required
-// 是 id / summary / type，而这里 (a) 信封没有 id 时不写 id、(b) 从不写 summary。
-// id 由产出该信封的上游决定（OpenAI 是 rs_…，其它 Responses 兼容实现不保证
-// 前缀），本网关无法凭空合成一个"合法"的 rs_ id；summary 缺失、以及这种形状
-// 是否被上游接受，均**未验证**。跨厂商回放（A 家信封发给 B 家）同理。
+// 是 id / summary / type，而这里信封没有 id 时不写 id——id 由产出该信封的上游
+// 决定（OpenAI 是 rs_…，其它 Responses 兼容实现不保证前缀），本网关无法凭空
+// 合成一个"合法"的 rs_ id；id 是否同样被严格上游视为 required 属未验证观察项。
+// 跨厂商回放（A 家信封发给 B 家）同理。
 func appendReasoningRefItem(out []byte, r reasoningRef) []byte {
 	out = append(out, `{"encrypted_content":`...)
 	out = appendJSONString(out, r.EncryptedContent)
@@ -446,7 +452,7 @@ func appendReasoningRefItem(out []byte, r reasoningRef) []byte {
 		out = append(out, `,"id":`...)
 		out = appendJSONString(out, r.ID)
 	}
-	return append(out, `,"type":"reasoning"}`...)
+	return append(out, `,"summary":[],"type":"reasoning"}`...)
 }
 
 // appendReasoningStripes Responses reasoning item 的文本以「去引号片段」形式

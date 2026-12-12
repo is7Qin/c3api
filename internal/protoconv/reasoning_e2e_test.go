@@ -177,7 +177,7 @@ func TestReasoningE2ERound3StreamEnvelope(t *testing.T) {
 	assertReplayedThinking(t, blocks, streamSig, streamText)
 }
 
-// --- §6.4 #36：mess_to_resp —— 臂往返后上游收到原样 reasoning item ---
+// --- §6.4 #36：mess_to_resp —— 臂往返后上游收到语义等价的 reasoning item ---
 
 func TestReasoningE2ERound4ArmReplay(t *testing.T) {
 	upstreamResp := `{"id":"rsp_1","object":"response","status":"completed","model":"gpt","output":[` +
@@ -211,10 +211,11 @@ func TestReasoningE2ERound4ArmReplay(t *testing.T) {
 	input := arrOf(t, out, "input")
 	require.GreaterOrEqual(t, len(input), 2)
 
-	// 上游收到**原样**的 reasoning item（键序无关，但键集合与值都必须一致）
+	// 上游收到的 reasoning item 与原 item **语义等价**：id / encrypted_content
+	// 逐字节相等、summary 为空数组（信封不存摘要文本 ⇒ 回放不带摘要），无多余键。
 	require.Equal(t, map[string]any{
-		"type": "reasoning", "id": "rs_9", "encrypted_content": "opaque-abc",
-	}, input[1], "臂回放后与原 reasoning item 逐字节相等（无 summary、无多余键）")
+		"type": "reasoning", "id": "rs_9", "encrypted_content": "opaque-abc", "summary": []any{},
+	}, input[1], "语义等价：summary 为空数组，id/encrypted_content 逐字节相等，不携带摘要文本")
 
 	// 该轮余下的 tool_use 仍按原顺序跟在后面
 	var sawToolUse bool

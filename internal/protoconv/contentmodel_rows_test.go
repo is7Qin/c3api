@@ -161,10 +161,10 @@ func rowCases(t *testing.T) map[direction][]rowCase {
 				[]string{`"output":""`}, nil},
 			{"m_thinking", func(*testing.T) string {
 				return `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"think","signature":"` + sig + `"}]}]}`
-			}, []string{`"type":"reasoning"`, `"encrypted_content":`}, nil},
+			}, []string{`"type":"reasoning"`, `"encrypted_content":`, `"summary":[]`}, nil},
 			{"m_redacted_thinking", func(*testing.T) string {
 				return `{"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"` + sig + `"}]}]}`
-			}, []string{`"type":"reasoning"`, `"encrypted_content":`}, nil},
+			}, []string{`"type":"reasoning"`, `"encrypted_content":`, `"summary":[]`}, nil},
 			{"m_tail", lit(`{"messages":[{"role":"user","content":[{"type":"unknown_block","text":"ZZZ"}]}]}`),
 				nil, []string{`ZZZ`}},
 			{"m_top_system", lit(`{"system":"SYS1","messages":[{"role":"user","content":"u"}]}`),

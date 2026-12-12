@@ -257,9 +257,11 @@ func TestReasoningMessToRespArmRoundTripThroughResponse(t *testing.T) {
 		`{"role":"user","content":"接着来"}]}`
 	input := arrOf(t, requestOf(t, domain.ProtocolConvertMessToResp, reqBody), "input")
 	require.Len(t, input, 4)
+	// 语义等价：id / encrypted_content 逐字节相等，summary 为空数组（信封不存
+	// 摘要文本 ⇒ 响应侧那段摘要文本不回放）。
 	require.Equal(t, map[string]any{
-		"type": "reasoning", "id": "rs_up", "encrypted_content": opaque,
-	}, input[1], "臂回放后与原 reasoning item 逐字节相等（含 id，无 summary）")
+		"type": "reasoning", "id": "rs_up", "encrypted_content": opaque, "summary": []any{},
+	}, input[1], "语义等价：summary 为空数组，id/encrypted_content 逐字节相等，不携带摘要文本")
 }
 
 // TestReasoningRespToMessEnvelopeRoundTripThroughResponse 上游 thinking 块 → 客户端

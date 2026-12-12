@@ -165,6 +165,19 @@
   `mess_resp.go` 的 `respOutputToMessBlocks` default + done 分支。
   内容模型判 `polDrop` 的块（document 非纯文本源、search_result、redacted_thinking、file 图片、
   input_file、加密思考）走 `note*Drop`。
+- **reasoning input item 必带 `summary`**（mess→resp 请求侧回放思考块；空数组合法）：
+  `summary` 是 Responses ReasoningItem 的必填键，缺了严格上游 400
+  `missing_required_parameter: input[N].summary`（续接历史里每个 reasoning item 都撞）。
+  本仓响应侧对 reasoning item 本就是「恒带 summary、无摘要时 `[]`」（`resp_mess.go` 的
+  `reasoningSummary`：空文本 → `[]any{}`，`StreamMapper.reasoningItem` 恒写 summary；
+  `chat_stream.go` 的 `"summary": []any{}`）⇒ 请求侧写它是内部一致性修正，不是新形状。
+  **唯一点是 `reasoning.go` 的 `appendReasoningRefItem`**（`req_fast.go` 的
+  `appendMessInput` assistant 分支是唯一调用点）；改它必须同步改三个测试文件的 input
+  item 期望：`reasoning_test.go`（`TestReasoningMessToRespArmRoundTrip` /
+  `TestReasoningRefItemSummary`）、`reasoning_e2e_test.go`（`TestReasoningE2ERound4ArmReplay`）、
+  `reasoning_response_test.go`（`TestReasoningMessToRespArmRoundTripThroughResponse`），
+  外加 `contentmodel_rows_test.go` 的 `m_thinking` / `m_redacted_thinking` 行 must-contain。
+  **禁止**顺手补 `id`（信封无 id 时不写）或回放摘要文本（信封不存 summary）。
 - **gemini→chat 的响应帧面口径（spec `gemini-client-chat` §5.4 / P6 评审）**：
   `finishReason` 与 `usageMetadata` **只在终止帧给一次**（`[DONE]` 与正常 EOF 共用
   `geminiChatFinish`）——中途的 chat `finish_reason` 帧只记 `m.stopReason`、不产帧，

@@ -641,7 +641,7 @@ func TestReasoningMessToRespArmRoundTrip(t *testing.T) {
 	require.Equal(t, "reasoning", rs["type"], "reasoning item 排在该轮内容之前")
 	require.Equal(t, opaque, rs["encrypted_content"], "encrypted_content 逐字节往返")
 	require.Equal(t, "rs_upstream_1", rs["id"], "id 一并还原")
-	require.NotContains(t, rs, "summary", "臂里没有 summary，不得凭空补")
+	require.Equal(t, []any{}, arrOf(t, rs, "summary"), "语义等价：summary 为空数组（信封不存摘要文本）")
 
 	msg := input[2].(map[string]any)
 	require.Equal(t, "assistant", msg["role"])
@@ -649,14 +649,83 @@ func TestReasoningMessToRespArmRoundTrip(t *testing.T) {
 	require.Len(t, content, 1, "thinking 块不外泄成 Anthropic 块")
 	require.Equal(t, "output_text", content[0].(map[string]any)["type"])
 
-	// id 为空 → 不写 id 键
+	// id 为空 → 不写 id 键（summary 仍恒写空数组）
 	noID := armOf(opaque, "")
 	body = `{"model":"m","max_tokens":32000,"messages":[` + messUserMsg + `,` +
 		`{"role":"assistant","content":[{"type":"thinking","thinking":"想","signature":"` + noID + `"}]}]}`
 	input = arrOf(t, requestOf(t, domain.ProtocolConvertMessToResp, body), "input")
 	require.Len(t, input, 2)
-	require.Equal(t, map[string]any{"type": "reasoning", "encrypted_content": opaque}, input[1],
-		"id 为空则不写该键")
+	require.Equal(t, map[string]any{"type": "reasoning", "encrypted_content": opaque, "summary": []any{}},
+		input[1], "语义等价：id 为空则不写该键，summary 恒为空数组")
+}
+
+// TestReasoningRefItemSummary 写入器必写 summary（空数组合法）：缺该键时严格
+// 上游从第 2 回合起 400 `Missing required parameter: 'input[N].summary'`。
+//
+// 前四个子用例直接钉写入器的键集合与空数组形态（thinking / redacted_thinking
+// 两臂 × 有/无 id）。写入器拿到的已是解码后的臂，两种臂在此没有分叉
+// （thinking 的 signature 与 redacted_thinking 的 data 走同一个 openReasoningRef
+// 口径），子用例按臂名分开是为了钉住两个调用点的形状；最后一个子用例是转换级
+// 不变量：只有 reasoning 项带 summary，同产物里的 message / function_call /
+// function_call_output 项都不得多出该键。
+func TestReasoningRefItemSummary(t *testing.T) {
+	const opaque = "gAAAA-warden-opaque"
+	writerCases := []struct {
+		name     string
+		ref      reasoningRef
+		wantKeys []string
+	}{
+		{"thinking_with_id", reasoningRef{EncryptedContent: opaque, ID: "rs_1"},
+			[]string{"encrypted_content", "id", "summary", "type"}},
+		{"thinking_without_id", reasoningRef{EncryptedContent: opaque},
+			[]string{"encrypted_content", "summary", "type"}},
+		{"redacted_with_id", reasoningRef{EncryptedContent: opaque, ID: "rs_2"},
+			[]string{"encrypted_content", "id", "summary", "type"}},
+		{"redacted_without_id", reasoningRef{EncryptedContent: opaque},
+			[]string{"encrypted_content", "summary", "type"}},
+	}
+	for _, c := range writerCases {
+		t.Run(c.name, func(t *testing.T) {
+			item := obj(t, appendReasoningRefItem(nil, c.ref))
+			require.Equal(t, c.wantKeys, keySetOf(item), "键集合恰好是这些（不写 content / status）")
+			require.Equal(t, opaque, item["encrypted_content"], "encrypted_content 逐字节透传")
+			require.Equal(t, "reasoning", item["type"])
+			require.Empty(t, arrOf(t, item, "summary"), "臂里没有摘要文本 → 空数组")
+			if c.ref.ID == "" {
+				require.NotContains(t, item, "id", "信封无 id → 不写该键")
+			}
+		})
+	}
+
+	// 转换级：mess→resp 产物里只有 reasoning 项带 summary。
+	t.Run("conversion_only_reasoning_has_summary", func(t *testing.T) {
+		arm := armOf(opaque, "rs_conv")
+		body := `{"model":"m","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":16384},` +
+			`"messages":[` + messUserMsg + `,` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"想","signature":"` + arm + `"},` +
+			`{"type":"text","text":"答"},` +
+			`{"type":"tool_use","id":"toolu_1","name":"f","input":{}}]},` +
+			`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}]}`
+		input := arrOf(t, requestOf(t, domain.ProtocolConvertMessToResp, body), "input")
+
+		seen := map[string]int{}
+		for i, it := range input {
+			item, ok := it.(map[string]any)
+			require.True(t, ok, "input[%d] 非对象", i)
+			typ, _ := item["type"].(string)
+			seen[typ]++
+			switch typ {
+			case "reasoning":
+				require.Empty(t, arrOf(t, item, "summary"), "input[%d] 摘要为空数组", i)
+			case "message", "function_call", "function_call_output":
+				require.NotContains(t, item, "summary", "input[%d] %s 项不得有 summary", i, typ)
+			}
+		}
+		require.Equal(t, 1, seen["reasoning"], "夹具里必须有 reasoning 项，否则本用例空转")
+		require.Equal(t, 1, seen["function_call"])
+		require.Equal(t, 1, seen["function_call_output"])
+		require.GreaterOrEqual(t, seen["message"], 1)
+	})
 }
 
 func TestReasoningMessToRespDropsNonArmSignatures(t *testing.T) {
