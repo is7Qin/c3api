@@ -177,15 +177,20 @@ func TestGeminiRoutesHit(t *testing.T) {
 	ai.ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:streamGenerateContent", geminiBody))
 	require.Equal(t, http.StatusOK, rec.Code, "streamGenerateContent 路由必须命中：%s", rec.Body.String())
 
-	// 裸 `/v1beta/models/{model}` **不是动作路由**：T1 时它落到 NotFound（404）；
-	// S2 注册了同路径的 GET（发现面 models.get，spec §5.4）⇒ POST 现在是 405。
-	// 两条断言等价的部分是**红线**：POST 裸路径绝不能被当成 `{model}` 通配吞下
-	// （否则 `:countTokens` 在 GET 动作面/未来动作上会被静默降级成普通生成）。
+	// 裸 `/v1beta/models/{model}` **不是动作路由**（chi v5.3.1 会把 `:countTokens`
+	// 吞进 `{model}`，所以 T1/S2 都不注册通配）。
+	//
+	// 断言只钉**红线**、不钉具体状态码（B-M5）：T1 时它是 404（未注册），S2 注册了
+	// 同路径的 GET（发现面 models.get）后 POST 变成 405——两者都合法，钉死其中一个
+	// 等于把「路由表恰好长什么样」当契约，加一条路由就要改用例。红线是：**POST 裸
+	// 路径不得成功、不得被当成动作（该请求零上游调用）**。
 	before := up.callCount()
 	rec = httptest.NewRecorder()
 	ai.ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro", geminiBody))
-	require.Equal(t, http.StatusMethodNotAllowed, rec.Code, "裸 models 路径的 POST 必须 405（不得注册通配）")
-	require.Equal(t, before, up.callCount(), "405 零上游调用：裸路径不得被当成动作")
+	require.NotEqual(t, http.StatusOK, rec.Code, "裸 models 路径的 POST 不得成功：%s", rec.Body.String())
+	require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest,
+		"必须是错误面（404 未注册 / 405 方法不符都算过，不钉具体码）：%d", rec.Code)
+	require.Equal(t, before, up.callCount(), "裸路径不计入动作：该请求的上游调用数不得变化")
 }
 
 // --- A5：鉴权归一 ---

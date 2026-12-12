@@ -96,6 +96,49 @@ func TestExpandUpstreamPathActionCountTokens(t *testing.T) {
 	require.Equal(t, domain.UpstreamActionStreamGenerateContent, domain.UpstreamActionForStream(true))
 }
 
+// TestUpstreamPathExpandsAction 模板是否可承载第三个动作（spec §14-E10 的判据面）。
+//
+// 每行同时钉住**展开器的实际产物**：`{action}` 缺失时展开器原样返回写死的动作
+// （静态值）、或只替换 `{model}`（`:generateContent` 写死）——说明「能展开」与
+// 「展开成什么」不是同一件事，countTokens 必须靠本谓词 fail-closed 而不是看展开
+// 结果。默认模板与非 custom 覆盖一律可展开（custom 门与展开器同源）。
+func TestUpstreamPathExpandsAction(t *testing.T) {
+	cases := []struct {
+		name   string
+		ct     credential.Type
+		up     *domain.TemplateUpstream
+		want   bool
+		expand string // 同一模板上 countTokens 的展开产物（证明「不可展开」的形态）
+	}{
+		{"默认模板（非 custom）", credential.TypeAPIKey, nil, true,
+			"/v1beta/models/m:countTokens"},
+		{"非 custom 忽略覆盖值", credential.TypeAPIKey,
+			geminiUpstream(map[string]string{"gemini": "x/{model}:generateContent"}), true,
+			"/v1beta/models/m:countTokens"},
+		{"覆盖模板带 {action}", credential.TypeCustom,
+			geminiUpstream(map[string]string{"gemini": "proxy/gemini/models/{model}:{action}"}), true,
+			"/proxy/gemini/models/m:countTokens"},
+		{"覆盖模板写死动作（只有 {model}）", credential.TypeCustom,
+			geminiUpstream(map[string]string{"gemini": "v1beta/models/{model}:generateContent"}), false,
+			"/v1beta/models/m:generateContent"},
+		{"覆盖模板是静态值", credential.TypeCustom,
+			geminiUpstream(map[string]string{"gemini": "models/fixed:generateContent"}), false,
+			"models/fixed:generateContent"},
+		{"custom 未配置 gemini 键", credential.TypeCustom,
+			geminiUpstream(map[string]string{"chat": "x/y"}), true,
+			"/v1beta/models/m:countTokens"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, domain.UpstreamPathExpandsAction(tc.ct, tc.up),
+				"模板能否展开 {action}")
+			require.Equal(t, tc.expand,
+				domain.ExpandUpstreamPathAction(tc.ct, tc.up, "m", domain.UpstreamActionCountTokens),
+				"同一模板上 countTokens 的展开产物（证明谓词与展开器读到同一份模板）")
+		})
+	}
+}
+
 // TestExpandUpstreamPathActionAllocs 热路径：action 入口同样只允许「1 次结果
 // 分配」（默认模板的多操作数拼接 / 覆盖模板的单遍 Builder），与 bool 入口同口径。
 func TestExpandUpstreamPathActionAllocs(t *testing.T) {

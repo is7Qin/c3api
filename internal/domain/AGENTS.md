@@ -30,7 +30,11 @@
   模板 `v1beta/models/{model}:{action}`、`ExpandUpstreamPathAction`（模板形态的单一
   展开器，动作由参数显式给出；无 error 返回 ⇒ 数据面 Release 计数不变）、
   `ExpandUpstreamPath`（既有 bool 入口，只做 `stream ⇒ UpstreamAction*` 归一后委托，
-  保留是为了既有调用点零行为变化；热路径 1 次结果分配的口径不变）与写面校验
+  保留是为了既有调用点零行为变化；热路径 1 次结果分配的口径不变）、
+  `UpstreamPathExpandsAction`（模板里**有没有** `{action}`——countTokens 的 fail-closed
+  判据，spec §14-E10：custom 模板写死动作/静态值时第三个动作无处展开，调用面必须
+  拒绝而不是发成写死的动作；与展开器共用同一个私有模板决议 `geminiPathTemplate`，
+  两份判据不可能读到不同模板）与写面校验
   `ValidateUpstreamPath`（长度上限 + 模板变量白名单「只许 {model}/{action}」+
   不覆盖 `alt=`）。**动作值域唯一声明**：`UpstreamActionGenerateContent`（默认）/
   `UpstreamActionStreamGenerateContent`（流式，`alt=sse` 仍由 proxy 追加）/

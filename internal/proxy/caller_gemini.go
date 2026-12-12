@@ -234,13 +234,35 @@ func (p *Proxy) reportGeminiOutcome(ctx context.Context, outcome AttemptOutcome,
 // 为什么不在 `internal/protoconv` 的 DropCounts 里：那张表的键是三元组
 // `<方向>|<面>|<字段>`（转换丢弃的归因面），本键是**端点能力边界**，没有方向也
 // 没有面；而且 S2 的路径所有权禁止改 `internal/protoconv/**`（spec §10）。所以
-// 它是 proxy 自己的进程级计数器（先例：`convLocalRejects`）——`geminiCountTokens`
-// 的唯一读者是验收用例与排障时的进程内读数。
+// 它是 proxy 自己的进程级计数器。
+//
+// 先例 `convLocalRejects`（`codex_local_reject.go`）**有**对外读口——它经
+// `sdkbridge.ConversationWorker` 的 `LocalRejects` 选项进 `/ops/workers` 的
+// `conv_local_rejects`（要同步 `openapi.yaml` 的 `WorkerStatus.stats` 注释与
+// `web/src/locales/{en,zh}.ts` 的 `ops.stats.*`）。本键同构但**尚未接线**
+// （接线待办，见 `GeminiCountTokensUnsupported`）：先有下面这个导出 accessor，
+// `/ops/workers` 的读口按 spec §14-E8 留待独立切片（跨 sdkbridge/openapi/web
+// 四处，超出本修复轮的最小改动面）。
 const geminiCountTokensUnsupportedKey = "count_tokens_unsupported"
 
 // geminiCountTokensUnsupported `count_tokens_unsupported` 的计数实现（键名是
 // geminiCountTokensUnsupportedKey）。
 var geminiCountTokensUnsupported atomic.Int64
+
+// GeminiCountTokensUnsupported 返回进程内 `count_tokens_unsupported` 的累计值
+// （B-I4）：fail-closed 的次数读口，供排障与验收用例使用。
+//
+// 进程级、无标签、不回零：键是固定字面（客户端模型名/方向/账号都不进键），所以
+// 它可聚合、无界键空间风险为零。
+//
+// **接线待办**（spec §14-E8：本切片只给读面，不改生成物）：按 `conv_local_rejects`
+// 的同构路径接进 `/ops/workers` 需要同时改四处——`internal/sdkbridge` 的
+// ConversationWorker 选项与 stats 结构、组合根
+// （`cmd/server/wiring_codex.go`）、`openapi/openapi.yaml` 的
+// `WorkerStatus.stats` 描述、`web/src/locales/{en,zh}.ts` 的 `ops.stats.*`
+// （并有 `book_stats_contract_test.go` 对齐）。跨包 + 生成物 ⇒ 独立切片，不塞进
+// 修复轮。
+func GeminiCountTokensUnsupported() int64 { return geminiCountTokensUnsupported.Load() }
 
 // geminiCountTokensUnsupportedMsg fail-closed 的固定文案（spec §5.3.3 逐字）：
 // 不带模板/方向/账号任何内部信息（§6）。
@@ -317,9 +339,34 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 	// 租约释放走既有 leaseGuard（datapath 门禁的句柄/Release 计数因此不变）。
 	defer leaseGuard(sel)
 
+	// 模板级 fail-closed（spec §14-E10）：选中账号的 gemini 模板必须**能承载第三个
+	// 动作**。custom 模板可以把动作写死（`v1beta/models/{model}:generateContent`、
+	// 或静态的 `models/fixed:generateContent`），写面只校验字符集/长度、不校验占位
+	// 符 ⇒ 不拦的话 countTokens 会被展开成**写死的动作**打到上游：客户端以为在计
+	// 数、上游收到的是生成请求，网关还对外宣称支持 countTokens（比拒绝更坏）。
+	//
+	// 与上面「选不出 gemini 模板」**同一条出口**（同样的 404 + 同一个计数键），因为
+	// 对客户端而言是同一个事实：这条组/模板不支持这个动作。判据在
+	// `domain.UpstreamPathExpandsAction`（模板决议与展开器同源）。
+	if !domain.UpstreamPathExpandsAction(sel.CredentialType, sel.Upstream) {
+		geminiCountTokensUnsupported.Add(1)
+		// 观测面沿用既有 gemini 字段 + 固定 drop 键（§7）：值域有界、机器可聚合。
+		p.log.Debug("gemini countTokens unsupported",
+			logx.String("gemini_action", geminiActionCountTokens),
+			logx.String("gemini_drop", geminiCountTokensUnsupportedKey),
+			logx.String("gemini_lane", geminiLane(true)))
+		writeGeminiEnvelope(w, http.StatusNotFound, geminiCountTokensUnsupportedMsg)
+		return
+	}
+
 	cred, err := p.credentialFor(sel)
 	if err != nil {
-		// 凭据面缺陷（账号配置错）：不回上游原文，固定 502。
+		// 凭据面缺陷（账号配置错）：固定 502 + 固定文案，不回上游/内部原文。
+		//
+		// **不**复用 `handleSelectError`（B-M2 复核结论）：那个函数是**选号错误**的
+		// 分类器——它的 default 分支会 `statusFor(err)` 得 429 并把消息写成
+		// 「group not found」；这里既不是选号错误、也不该把状态压在 4xx（账号配置
+		// 缺陷是网关侧 5xx 事实）。硬塞进去会同时错状态码和错文案。
 		writeGeminiEnvelope(w, http.StatusBadGateway, "upstream credential unavailable")
 		return
 	}
@@ -332,12 +379,9 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 		p.bodyPatch(sel, patchKeyGemini, body), r.Header,
 		headerDecorator(sel, patchKeyGemini, cred))
 	if err != nil {
-		// 传输层中断（rawJSON 已用 markGatewayBudget 打标记）：预算到期 504、
-		// 其余 502（与 geminiErrorStatus 的传输层归一同一口径，code 不会是 0）。
-		status := http.StatusBadGateway
-		if errors.Is(err, errGatewayUpstreamTimeout) {
-			status = http.StatusGatewayTimeout
-		}
+		// 传输层中断（rawJSON 已用 markGatewayBudget 打标记）：归一表与流内错误
+		// **同一份**（`geminiTransportStatus`：预算到期 504、其余 502），code 不会是 0。
+		status := geminiTransportStatus(errors.Is(err, errGatewayUpstreamTimeout))
 		writeGeminiEnvelope(w, status, "upstream request failed")
 		return
 	}
@@ -345,6 +389,12 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 	if code != 0 {
 		// 上游非 200：**原样**透传状态与体（不重写形状——客户端拿到的是真实的
 		// google 错误体，§5.3.4）。
+		//
+		// 一个已知的边角（B-M6 复核）：`p.rawJSON` 对「2xx 但不是 200」的响应归一成
+		// `(nil, 502, nil, nil)`——即这里会回 502 + **空体**，不是"字节直通"。这不
+		// 是本端点的缺陷：Google 的 CountTokens 只回 200（其余都是 4xx/5xx），走不到
+		// 那条分支；真要走到，502 空体也比把 2xx 的怪响应当成功透给客户端更诚实。
+		// 该归一在 `p.rawJSON`（唯一非流出栈）里，本切片不改它的既有语义。
 		w.WriteHeader(code)
 		_, _ = w.Write(upstreamBody)
 		return
