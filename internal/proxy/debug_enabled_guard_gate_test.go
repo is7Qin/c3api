@@ -32,6 +32,11 @@ import (
 // 那一条失败即返回，不在每请求热路径上。`caller.go` 的 `service_tier forced` 不在
 // 本表（该文件不属 F2 授权面），本门禁只扫三个 gemini 面文件。
 //
+// **接收者链允许 `p.log` 与 `x.p.log` 两种拼写**（后者的代表是
+// `geminiCountTokensAttempt.call` 里的 `a.p.log.Debug`）：哨兵跳的逐跳日志
+// （A/B 次要 2）就在 attempt 里，必须同样受守卫约束——否则「热路径 debug 先判
+// `DebugEnabled()`」这条不变量会在 attempt 形态的站点上留一个洞。
+//
 // **新增/删除 debug 站点必须同步 `wantSites`**（多一条就红，逼你显式回答"它守不守"）。
 func TestHotPathDebugLogsAreGuarded(t *testing.T) {
 	// file → 日志文案 → 是否必须被 `if … DebugEnabled()` 包住。
@@ -40,9 +45,10 @@ func TestHotPathDebugLogsAreGuarded(t *testing.T) {
 			"gemini request": true,
 		},
 		"caller_gemini.go": {
-			"gemini native call":             true,
-			"gemini request":                 true,
-			"gemini countTokens unsupported": false, // 白名单：fail-closed 罕见路径，见上
+			"gemini native call":                 true,
+			"gemini request":                     true,
+			"gemini countTokens unsupported hop": true,  // 哨兵跳（逐跳，attempt 形态）
+			"gemini countTokens unsupported":     false, // 白名单：fail-closed 罕见路径，见上
 		},
 		"caller_converted.go": {
 			"gemini converted call": true,
@@ -120,7 +126,9 @@ func condCallsDebugEnabled(cond ast.Expr) bool {
 	return found
 }
 
-// isProxyLogDebug 判断是否 `p.log.Debug(...)`（接收者链恰为 `p.log`）。
+// isProxyLogDebug 判断是否 `<recv>.log.Debug(...)`，`<recv>` ∈ {`p`, `<x>.p`}：
+// 前者是 Proxy 方法里的常见拼写，后者是 attempt/sink 之类单例结构体上的拼写
+// （`a.p.log.Debug`）。两种都必须被守卫，否则门禁可以被「换个接收者」绕过。
 func isProxyLogDebug(call *ast.CallExpr) bool {
 	outer, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok || outer.Sel.Name != "Debug" {
@@ -130,6 +138,13 @@ func isProxyLogDebug(call *ast.CallExpr) bool {
 	if !ok || inner.Sel.Name != "log" {
 		return false
 	}
-	id, ok := inner.X.(*ast.Ident)
-	return ok && id.Name == "p"
+	switch recv := inner.X.(type) {
+	case *ast.Ident:
+		return recv.Name == "p"
+	case *ast.SelectorExpr:
+		id, ok := recv.X.(*ast.Ident)
+		return ok && recv.Sel.Name == "p" && id.Name != ""
+	default:
+		return false
+	}
 }

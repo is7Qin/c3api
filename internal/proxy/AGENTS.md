@@ -166,10 +166,16 @@
   展开成写死的 `:generateContent` 打到上游（客户端以为在计数、上游在做生成）。入口②
   **逐跳判定**（`geminiCountTokensAttempt.call` 返回 `errCountTokensUnsupported`）：
   组里混装模板时下一跳可能支持 ⇒ 哨兵是**可重试**信号而非终态（终态会在下一跳本可成功
-  时给错误 404）；骨架对哨兵**跳过 `observeDispatchFailure` + `openDispatch=nil` 整对**、
-  跳过 `recordFailedDispatch`，并在全部跳都是哨兵时改走 `geminiCountTokensFailClosed`
-  （**不**走 `writeFailoverExhausted`/`recordLog`）——计数因此是「每次客户端请求恰 +1」
-  而不是「每跳 +1」。
+  时给错误 404）；骨架对哨兵**逐跳 `dispatch.abandon()`**（跳过 `observeDispatchFailure`
+  这个「记一次失败分发」的动作，`openDispatch = nil`，两者**必须成对**——只置空不收尾会
+  泄漏 `AttemptContext`）、跳过 `recordFailedDispatch`，且**只有每一跳都是哨兵**（`attempted
+  && allSentinel`，不是「末跳是哨兵」）才改走 `geminiCountTokensFailClosed`（**不**走
+  `writeFailoverExhausted`/`recordLog`）——计数因此是「每次客户端请求恰 +1」而不是「每跳
+  +1」。混装组里「前跳真 5xx + 末跳哨兵」必须照旧走耗尽面（502 + 一条 `err_logs`）：真实
+  上游故障不许被改写成「配置不支持」，所以哨兵跳**不覆写** `lastCode/lastErr/exhaustSel`
+  （耗尽面用最后一跳**真失败**的事实；`exhaustSel` 专供 `writeFailoverExhausted` 归因，
+  `lastSel` 仍每跳更新、服务 panic/兜底释放路径——两个语义不合并），
+  `TestGeminiCountTokensMixedSentinelKeepsUpstreamFailure` 钉住。
   判据是 `domain.UpstreamPathExpandsAction`（模板决议与唯一展开器**同源**，写面只校验
   字符集/长度、不校验占位符）；两条入口共用同一个键与同一条出口，因为客户端面是同一
   个事实。转换车道无法忠实计数 ⇒ 禁止本地估算。方向存在但当下无可用账号/计划未就绪
@@ -194,6 +200,14 @@
   排障口径、告警按它检索，统计键名要服从 `ops.stats.*` 的前缀分区）——计数、**一行**
   日志与 404 信封同处**唯一出口** `geminiCountTokensFailClosed`，**两条入口各写一次**
   （入口①不再只计数不记日志；入口②逐跳判定，全部跳失败也只由耗尽路径调用一次）。
+  **哨兵跳的观测缺口（有意，别"补上"）**：它**不落** `attempt_logs`/`err_logs`、不
+  `observeDispatchFailure`、不计数（计数在出口）——「模板承载不了这个动作」不是上游尝试，
+  写进那两张表就等于把配置事实记成故障。代价有两处**已知限制**：① attempt/err 面对这
+  一跳零痕迹（唯一观测是逐跳 debug 日志
+  `gemini countTokens unsupported hop` + `gemini_drop` 固定值 + `template_id`，配合出口
+  日志可算「每请求白烧几跳」）；② flow 面该跳 `foldOwner.arm` 了却不 append（`abandon`
+  不产 outcome），于是后续边的 `ordinal≥2`/`hasPrev` 指向一个没有前驱的边——已知失真，
+  要修得先给 flow 面定义「无结果边」的语义（跨 quality/看板，超出本切片）。
   **准入/并发面（§14 复核）**：本端点**不新增**任何并发闸——`guardPipeline` 的既有两级
   并发门（key 级 + 用户级）与 `internal/server` 把 `/v1beta/*` 挂进同一个
   `inflightLimiter` 组就是全部；零 usage ⇒ **配额/余额不被消耗**（不扣费、不写

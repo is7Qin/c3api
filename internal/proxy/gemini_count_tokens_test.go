@@ -37,6 +37,18 @@ import (
 // （spec §14-E11：`gemini_drop ∈ {count_tokens_unsupported}`，两条入口各写一次）。
 const geminiCountTokensLogLine = `"gemini_drop":"count_tokens_unsupported"`
 
+// 两条日志的**文案**锚（`gemini_drop` 字段两侧共用，所以按 msg 计数才分得开）：
+//   - `geminiCountTokensDropLogMsg`：fail-closed 唯一出口，**每客户端请求一条**；
+//   - `geminiCountTokensHopLogMsg`：哨兵跳的逐跳留痕（A/B 双裁次要 2），**每跳一条**
+//     ——计数语义不变（`cap_count_tokens_unsupported` 仍只在出口 +1）。
+const (
+	geminiCountTokensDropLogMsg = "gemini countTokens unsupported"
+	geminiCountTokensHopLogMsg  = "gemini countTokens unsupported hop"
+)
+
+// countLogMsg 统计日志全文里某条 msg 的出现次数（logx 的 JSON 里 `msg` 是唯一文案锚）。
+func countLogMsg(log, msg string) int { return strings.Count(log, `"msg":"`+msg+`"`) }
+
 // captureGeminiLog 把 `p.log` 换成落临时文件的 debug logger，返回「读回全文」的闭包
 // （与 `TestGeminiLaneLogFields` 同一抓日志手法：logger 同步写、请求返回即可读）。
 func captureGeminiLog(t *testing.T, p *Proxy) func() string {
@@ -224,8 +236,10 @@ func TestGeminiCountTokensFailClosedOnConvertedGroup(t *testing.T) {
 		rec.Body.String(), "文案逐字固定（不带方向/模板/账号等内部信息）")
 	require.Equal(t, before+1, geminiCountTokensUnsupported.Load(),
 		"drop 键 count_tokens_unsupported 恰计一次（键名固定字面，客户端字节不入键）")
-	require.Equal(t, 1, strings.Count(readLog(), geminiCountTokensLogLine),
+	require.Equal(t, 1, countLogMsg(readLog(), geminiCountTokensDropLogMsg),
 		"入口①（选不出 gemini 模板）也写**恰好一行** drop 日志：两条入口的观测面对称")
+	require.Zero(t, countLogMsg(readLog(), geminiCountTokensHopLogMsg),
+		"入口①没有跳（选不出模板）⇒ 零哨兵跳日志")
 	require.False(t, up.called(), "fail-closed 必须零上游调用")
 	require.Zero(t, p.rec.Pending(), "fail-closed 不计费")
 	require.NoError(t, errlog.Close(context.Background()))
@@ -383,8 +397,10 @@ func TestGeminiCountTokensFailClosedOnStaticActionTemplate(t *testing.T) {
 			require.Zero(t, p.rec.Pending(), "fail-closed 不产生 usage 行")
 			require.Equal(t, before+1, GeminiCountTokensUnsupported(),
 				"`%s` 恰计一次（与「组里没有 gemini 模板」同一个键）", geminiCountTokensUnsupportedKey)
-			require.Equal(t, 1, strings.Count(readLog(), geminiCountTokensLogLine),
+			require.Equal(t, 1, countLogMsg(readLog(), geminiCountTokensDropLogMsg),
 				"入口②（模板展开不出 {action}）写**恰好一行** drop 日志")
+			require.Equal(t, 1, countLogMsg(readLog(), geminiCountTokensHopLogMsg),
+				"哨兵跳逐跳留痕：单账号单跳 = 1 行（不落 attempt_logs/err_logs 时的唯一观测点）")
 			require.Contains(t, readLog(), `"gemini_action":"countTokens"`,
 				"日志沿用具名动作词（值域三值之一，§14-E11）")
 		})

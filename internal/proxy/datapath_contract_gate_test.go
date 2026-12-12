@@ -78,10 +78,15 @@ const (
 	// 也不持有句柄 ⇒ Release/句柄位点不变；首个 sel 的释放仍是入口的
 	// `defer leaseGuard(sel)`，每跳由骨架自己 Release（既有两个位点不变）。
 	// 不新增文件（attempt/sink 都在既有的 caller_gemini.go）⇒ 扫描文件数仍 61。
+	// A/B 修复轮（阻塞 2）：`geminiCountTokensAttempt.call` 的三个终态出口各补一次
+	// `sel.HandleOrDetached().Release()`（并发槽归还；首跳仍由入口的 `defer
+	// leaseGuard(sel)` 兜底，`Release` 幂等 ⇒ 重复是 no-op）⇒ Release 位点 39 → 42、
+	// 句柄调用 51 → 54。形参位点不变（attempt 本来就是唯一读点）⇒ 契约位点仍 99；
+	// 无新文件 ⇒ 扫描文件数仍 61。
 	datapathScanFiles     = 61
 	datapathContractSites = 99
-	datapathReleaseSites  = 39
-	datapathHandleCalls   = 51
+	datapathReleaseSites  = 42
+	datapathHandleCalls   = 54
 	datapathContractFloor = 84 // V0 下限
 	datapathReleaseFloor  = 33 // V0 下限
 )
