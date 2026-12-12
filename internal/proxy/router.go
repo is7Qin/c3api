@@ -6,7 +6,6 @@ package proxy
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -83,46 +82,38 @@ func AIRouter(p *Proxy) http.Handler {
 	// 但动作面只有 POST——GET 形态不是任何客户端的契约，按单查 404 处理即可。
 	r.Get("/v1beta/models", p.HandleGeminiModels)
 	r.Get("/v1beta/models/{model}", p.HandleGeminiModel)
-	// 未注册动作的 404（spec `backlog-behavior-fixes` F4）：`/v1beta/*` 是 google
-	// 客户端面，未注册动作（`:predict` / `:embedContent`）与未注册形态（双段
-	// `models/x/y`）都必须回 **google 信封**，否则 google SDK 拿到的是
-	// `text/plain`（或空体）——它按 `error.code`/`error.status` 解析，失败后只能报
-	// 「unmarshal」这种与真实原因无关的错。
+	// 未注册路径的 404（spec `backlog-behavior-fixes` F4）：`/v1beta/*` 是 google
+	// 客户端面，未注册动作（`:predict` / `:embedContent`）、未注册形态（双段
+	// `models/x/y`）**与方法不符的形态**都必须回 **google 信封**，否则 google SDK
+	// 拿到的是 `text/plain`（或空体）——它按 `error.code`/`error.status` 解析，
+	// 失败后只能报「unmarshal」这种与真实原因无关的错。
 	//
-	// **为什么不能只靠 `r.NotFound`**（F4 的原文假设在这里不成立，实测见
-	// `TestGeminiV1BetaUnknownPathIsGoogleEnvelope`）：`GET /v1beta/models/{model}`
-	// 的 `{model}` 是单段通配，会吞掉 POST 的整段 `gemini-2.5-pro:predict` ⇒ chi 认为
-	// 「路径匹配、方法不符」，走 MethodNotAllowedHandler（**405 + 空体**，chi 的默认
-	// 形态），`NotFound` 根本轮不到。所以这条 `Handle` 通配是「动作面的 404」：
-	// 只在**没有**更具体的路由时命中（实测 `:generateContent` / `:countTokens` 等
-	// 具体路由优先），对任意方法生效——`GET` 落到这里的形态（今天已是 404）与
-	// `POST :predict` 共用同一个信封。
+	// **为什么是整个面（含方法不符）一律 404，而不是「404 + 405 混用」**
+	// （B 裁 I1 的裁决，实测见 `TestGeminiV1BetaUnknownPathIsGoogleEnvelope`）：
+	//   - `GET /v1beta/models/{model}` 的 `{model}` 是单段通配，会吞掉 POST 的整段
+	//     `gemini-2.5-pro:predict` ⇒ chi 认为「路径匹配、方法不符」，本来会走
+	//     MethodNotAllowedHandler（**405 + 空体**，chi 的默认形态），`NotFound` 轮不到；
+	//   - 这条 `Handle` 通配对**任意方法**生效，于是 `PUT …:generateContent` /
+	//     `PUT /v1beta/models/{model}` / `DELETE /v1beta/models` 也落到这里，
+	//     拿到 404 + google 信封（BASE 是 405 + 空体 ⇒ **可观测的行为变更**，
+	//     A8 逐条钉住）；
+	//   - 「方法不符」在 google 客户端眼里没有独立语义：动作面的路径存在性本来就
+	//     由方法决定（`POST …:generateContent`），同路径的 `PUT` 没有任何契约；
+	//     405 既不在 google 的错误码词汇里，空体又要客户端先按 wire 判状态码再
+	//     放弃解析——统一成它能解析的 404 信封才是可诊断的答案。
 	//
-	// 边界：**只统一 404 体形状**，不改状态码语义——chi 真正判 405 的形态（例如
-	// `PUT /v1beta/models/{model}:generateContent`，路径命中具体路由但方法不符）
-	// 仍走它的默认 405，本切片不动（google 客户端只发 POST/GET）。
+	// 这条通配是「`/v1beta` 面 404 体形状」的**唯一**承载点（`r.NotFound` 里不再有
+	// gemini 分支：它被本通配完全遮蔽 ⇒ 死代码，B 裁已删；别再加回来）。若将来为
+	// 别的目的收窄/删除本通配，**必须同批复核**这条契约与 A8 用例——那时上层
+	// `MethodNotAllowedHandler` 会重新暴露 405 + 空体。
+	//
+	// 非 gemini 前缀不注册 `NotFound` ⇒ chi 默认 `http.NotFound`（openai/anthropic
+	// 的 404 形状契约不变；A8 的 `/v1/nope` 对照组钉住）。
+	//
+	// 可达性前提：`internal/server` 用 `r.Handle("/v1beta/*", opts.AIHandler)` 静态
+	// 前缀挂载（不是 `Mount`），未匹配路径会带着**完整**路径进本 mux。
 	r.Handle("/v1beta/*", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		writeGeminiEnvelope(w, http.StatusNotFound, "unsupported gemini action or path")
 	}))
-	// 兜底 404：形状按**前缀**分流，非 gemini 前缀保持 `http.NotFound`（openai/
-	// anthropic 客户端的既有契约不变）。
-	//
-	// **两层是刻意冗余**（别删任一层）：上面那条 `/v1beta/*` 通配把 `/v1beta/` 下的
-	// 全部未匹配路径都接走了，所以本函数的 gemini 分支今天**在生产里被遮蔽**
-	// （`GET /v1beta` 这种无尾斜杠路径连外层 `/v1beta/*` 挂载都不匹配，到不了这里）。
-	// 保留它是因为「404 体形状」这个契约不该只由一个通配承载：有人为了别的目的收窄
-	// 或删掉通配时，前缀分流仍然在。测试覆盖的是**mux 直挂**语义
-	// （`TestGeminiV1BetaUnknownPathIsGoogleEnvelope` 的 `GET /v1beta` 一支）。
-	//
-	// 可达性前提：`internal/server` 用 `r.Handle("/v1beta/*", opts.AIHandler)` 静态
-	// 前缀挂载（不是 `Mount`），未匹配路径会带着**完整**路径进本 mux ⇒ 这里的
-	// `r.URL.Path` 仍带 `/v1beta` 前缀，前缀判据成立。
-	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
-		if strings.HasPrefix(req.URL.Path, geminiPathPrefix) {
-			writeGeminiEnvelope(w, http.StatusNotFound, "unsupported gemini action or path")
-			return
-		}
-		http.NotFound(w, req)
-	})
 	return r
 }

@@ -333,18 +333,18 @@ func TestGeminiFrameWriterCloseIdempotent(t *testing.T) {
 	require.Nil(t, sse.close(nil))
 }
 
-// TestGeminiV1BetaUnknownPathIsGoogleEnvelope A8（spec `backlog-behavior-fixes` F4）：
-// `/v1beta/*` 的 404 统一 google 信封，**两种**未注册形态都覆盖：
+// TestGeminiV1BetaUnknownPathIsGoogleEnvelope A8（spec `backlog-behavior-fixes` F4，
+// B 裁 I1 扩到方法面）：`/v1beta/*` 的 404 统一 google 信封，覆盖**三族**形态：
 //
-//	① 未注册动作 `:predict`（`{model}` 单段通配会吞掉 `:action`，见 router.go 注释）；
-//	② 双段资源名 `models/x/y`（发现面刻意不注册双段入口）。
+//	① 未注册动作（`:predict` 等）与未注册形态（双段 `models/x/y`）；
+//	② **方法不符**：`PUT …:generateContent` / `PUT /v1beta/models/{model}` /
+//	   `DELETE /v1beta/models`——`/v1beta/*` 通配对任意方法生效，BASE 是 405 + 空体，
+//	   现在是 404 + google 信封（**已声明的行为变更**，见 router.go 的裁决注释）；
+//	③ 动作面的 GET 形态（`GET /v1beta/models/models/x` 这类，`{model}` 吞掉动作段）。
 //
-// 外加两个 GET 形态与 `/v1beta` 裸前缀：`/v1beta/*` 通配接动作面（POST/GET 都算），
-// `r.NotFound` 的 gemini 分支接**裸前缀**——它在生产里被通配遮蔽（见 router.go 的
-// 注释），本用例钉的是 mux 直挂语义 + 「非 gemini 前缀仍是纯文本」这条对照。
-//
-// 对照组 `/v1/nope`：非 gemini 前缀必须仍是 `http.NotFound` 的纯文本。**对照组不
-// 可省**——只断言 `/v1beta` 那几条，无法区分「按前缀分流」与「所有未匹配路径都换
+// 对照组 `/v1/nope`：非 gemini 前缀必须仍是 `http.NotFound` 的纯文本（`r.NotFound`
+// 里的 gemini 分支已随 B 裁删除，非 gemini 前缀走 chi 的默认 404）。**对照组不可
+// 省**——只断言 `/v1beta` 那几条，无法区分「按前缀分流」与「所有未匹配路径都换
 // 信封」，而后者会悄悄改掉 openai/anthropic 客户端的既有契约。
 func TestGeminiV1BetaUnknownPathIsGoogleEnvelope(t *testing.T) {
 	up := &geminiUpstream{}
@@ -362,15 +362,19 @@ func TestGeminiV1BetaUnknownPathIsGoogleEnvelope(t *testing.T) {
 		// 动作面的 GET 形态（今天已按 404 处理，见 router.go 的发现面注释）。
 		{http.MethodGet, "/v1beta/models/models/x"},
 		{http.MethodGet, "/v1beta/cachedContents"},
-		// 裸前缀（不匹配 `/v1beta/*`）⇒ 只能由 `r.NotFound` 的 gemini 分支接住。
-		{http.MethodGet, "/v1beta"},
+		// 方法不符（B 裁 I1）：BASE = 405 + 空体；现在 = 404 + google 信封。
+		// 动作用例（路径命中具体路由、方法不符）与发现面用例（路径命中 GET 路由）
+		// 分开列，两条走的是 chi 的不同回溯路径。
+		{http.MethodPut, "/v1beta/models/gemini-2.5-pro:generateContent"},
+		{http.MethodPut, "/v1beta/models/gemini-2.5-pro"},
+		{http.MethodDelete, "/v1beta/models"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			before := up.callCount()
 			rec := httptest.NewRecorder()
 			ai.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(geminiBody)))
-			require.Equal(t, http.StatusNotFound, rec.Code, "未注册路径必须 404：%s", rec.Body.String())
+			require.Equal(t, http.StatusNotFound, rec.Code, "未注册路径/方法必须 404：%s", rec.Body.String())
 			require.Equal(t, "application/json", rec.Header().Get("Content-Type"),
 				"google 客户端按 JSON 解析错误体，text/plain 会让它报 unmarshal 错")
 			var env geminiEnvelope
