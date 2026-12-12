@@ -73,8 +73,8 @@ func TestRequireOrgOwner(t *testing.T) {
 		2: {OrgID: 11, Role: domain.OrgRoleMember},
 	}
 	users := fakeUsers{
-		1: {Status: domain.UserStatusActive, Role: domain.RoleUser},
-		2: {Status: domain.UserStatusActive, Role: domain.RoleUser},
+		1:  {Status: domain.UserStatusActive, Role: domain.RoleUser},
+		2:  {Status: domain.UserStatusActive, Role: domain.RoleUser},
 		99: {Status: domain.UserStatusActive, Role: domain.RoleUser},
 	}
 	iss := auth.NewIssuer("org-scope-test-secret")

@@ -384,4 +384,3 @@ func TestRenderMailTemplateInvite(t *testing.T) {
 	require.Equal(t, s2, s1)
 	require.Equal(t, b2, b1, "非 invite purpose 不得因新 purpose 改变替换集")
 }
-
