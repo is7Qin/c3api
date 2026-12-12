@@ -68,22 +68,47 @@ func (k respFrameKind) terminal() bool {
 	return k == respFrameCompleted || k == respFrameFailed || k == respFrameIncomplete
 }
 
+// usageTerminal usage 口径的终态：completed **或** incomplete，**不含 failed**
+// （spec backlog-behavior-fixes S2）。
+//
+// 为什么不是 terminal() 的三个都算：`response.failed` 的帧体（respEnvelope）也带
+// `response.usage`，但那一轮没有可交付产出、不该按正常用量计费——失败轮记账走
+// 错误行（err_logs / RoundAborted），不是 usage_logs。为什么必须加 incomplete：
+// 它带的 usage 是那一轮**唯一**的用量（`max_output_tokens` 截断是合法的一轮），
+// 漏认就等于计 0（spec gemini-to-resp §6.3）。
+func (k respFrameKind) usageTerminal() bool {
+	return k == respFrameCompleted || k == respFrameIncomplete
+}
+
 // responsesFrameInfo 一帧的分类结果。
 //
 //   - Kind：data.type 的类别（计数口径，R7.1：**以 data 为准**，空行门生效）；
 //   - Completed：usage 嗅探口径 = data.type 或 event 名为 response.completed；
 //     空行门**不作用**于它——截断末帧的 token 仍要计（Q9/#35）；
+//   - Incomplete：同口径的 usage 嗅探门 = data.type 或 event 名为
+//     response.incomplete（spec gemini-to-resp §6.3：流式截断也是终态，它带的
+//     usage 是这一轮**唯一**的用量，漏掉就等于计 0）；
 //   - Terminal：终态观测口径 = data.type 三终态之一或 event 名三终态之一，
 //     空行门生效（半截帧不算已终态）；
 //   - Content：**是否已交付过真实内容**（spec ws-close-truth §3 D1）——由**源**
 //     分类（空行门之前）派生，因此截断的内容帧仍算内容、截断的结构帧仍不算。
 //     它不属于 Kind 的谓词，也不参与门体内任何写回。
 type responsesFrameInfo struct {
-	Kind      respFrameKind
-	Completed bool
-	Terminal  bool
-	Content   bool
+	Kind       respFrameKind
+	Completed  bool
+	Incomplete bool
+	Terminal   bool
+	Content    bool
 }
+
+// usageTerminal usage 口径的终态（info 版）：`Completed || Incomplete`。
+//
+// Completed / Incomplete 在分类器里**已合并两个来源**（data.type 与 event 名）
+// 且都算在空行门之前 ⇒ 本谓词就是「这一帧该不该按正常用量记账」的唯一答案。
+// 已有 info 的站点一律用它，**不要**再各自写一遍 `Completed || Incomplete`
+// （同一事实写两处就会再次漂移——incomplete 就是这样漏掉的），也不要为了拿它
+// 重新分类一次裸字节（`responsesTerminalUsage` 只服务只有字节的站点）。
+func (i responsesFrameInfo) usageTerminal() bool { return i.Completed || i.Incomplete }
 
 // respTypeWirePrefix 是 Responses 流帧 type 恒为首键时的 wire 前缀
 // （`{"type":"`，9 字节）。仅作常量判据，不参与解析。
@@ -98,12 +123,13 @@ func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
 	// event 名（`event:` 行）带来的两个事实一次算完（spec ws-close-truth §3 D1b-1）：
 	// BASE 为 Completed 付一次 bytes.Equal、为 Terminal 再付三次，而热路径主体
 	// （delta）的 event 名是 26 字节 ⇒ 一次长度 switch 就落 default，全假。
-	eventCompleted, eventTerminal := eventNameFacts(ev.Event)
+	eventCompleted, eventIncomplete, eventTerminal := eventNameFacts(ev.Event)
 	info := responsesFrameInfo{
 		Kind: kind,
-		// Completed **必须门前算**（#35：截断 completed 帧的 token 照计）。
-		Completed: kind == respFrameCompleted || eventCompleted,
-		Terminal:  kind.terminal() || eventTerminal,
+		// Completed / Incomplete **必须门前算**（#35：截断终态帧的 token 照计）。
+		Completed:  kind == respFrameCompleted || eventCompleted,
+		Incomplete: kind == respFrameIncomplete || eventIncomplete,
+		Terminal:   kind.terminal() || eventTerminal,
 		// Content 由**源** kind 派生（门前，spec §3 D1）：截断的内容帧仍是内容、
 		// 截断的结构帧仍不是内容。未知字符串 type 落 respFrameOther ⇒ 算内容
 		// （fail-safe 方向：宁可少一次冷却，不可错罚健康账号；见 I7）。
@@ -125,25 +151,26 @@ func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
 	return info
 }
 
-// eventNameFacts `event:` 行 ⇒ (Completed, Terminal) 两个事实。单次长度分支：
-// 长度不命中即两个事实都假（主流 delta 事件名 26 字节，一次 switch 落 default）。
-// 语义与 BASE 的 `event == completed` + isResponsesTerminalType(event) 一致。
-func eventNameFacts(event []byte) (completed, terminal bool) {
+// eventNameFacts `event:` 行 ⇒ (Completed, Incomplete, Terminal) 三个事实。单次
+// 长度分支：长度不命中即三个事实都假（主流 delta 事件名 26 字节，一次 switch
+// 落 default）。语义与 BASE 的 `event == completed` + isResponsesTerminalType(event)
+// 一致；Incomplete 只多认出 `response.incomplete`（终态 + 用量门）。
+func eventNameFacts(event []byte) (completed, incomplete, terminal bool) {
 	switch len(event) {
 	case len(completedTypeBytes): // 18 = "response.completed"
 		if bytes.Equal(event, completedTypeBytes) {
-			return true, true
+			return true, false, true
 		}
 	case len(failedTypeBytes): // 15 = "response.failed"
 		if bytes.Equal(event, failedTypeBytes) {
-			return false, true
+			return false, false, true
 		}
 	case len(incompleteTypeBytes): // 19 = "response.incomplete"
 		if bytes.Equal(event, incompleteTypeBytes) {
-			return false, true
+			return false, true, true
 		}
 	}
-	return false, false
+	return false, false, false
 }
 
 // classifyResponsesData WS 裸 data 版（无 event 名、无 Raw 空行语义——WS 帧本身

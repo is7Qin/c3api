@@ -43,13 +43,22 @@ func TestCapabilityExistingDirectionsGA(t *testing.T) {
 	}
 }
 
-// TestCapabilityNewDirections 两个新方向三项全真（M2 请求/响应面 + M3 流式）。
-// 这张表是"接线进度"的显式账本：任何一项回到 false 都必须同步改这里（并说明
-// 为什么退回去），不是恒真断言。
+// TestCapabilityNewDirections 里程碑阶段接入的方向三项全真（mess→chat /
+// resp→chat 于 M2/M3，gemini→chat 于 spec gemini-client-chat T1，gemini→resp 于
+// spec gemini-to-resp T2a，gemini→mess 于 spec gemini-to-mess T2b，chat→gemini 于
+// spec chat-to-gemini——gemini 首次作为**上游**）。这张表是
+// "接线进度"的显式账本：任何一项回到 false 都必须同步改这里（并说明为什么退回
+// 去），**不是恒真断言**——把新方向加进来才让它对新方向有鉴别力。
 func TestCapabilityNewDirections(t *testing.T) {
 	for _, pc := range []domain.ProtocolConvert{
 		domain.ProtocolConvertMessToChat,
 		domain.ProtocolConvertRespToChat,
+		domain.ProtocolConvertGeminiToChat,
+		domain.ProtocolConvertGeminiToResp,
+		domain.ProtocolConvertGeminiToMess,
+		domain.ProtocolConvertChatToGemini,
+		domain.ProtocolConvertRespToGemini,
+		domain.ProtocolConvertMessToGemini,
 	} {
 		c := Capability(pc)
 		require.Equal(t, DirectionCaps{Request: true, Response: true, Stream: true}, c,
@@ -101,7 +110,7 @@ type capBody struct {
 	reqSrc, respSrc string
 }
 
-// capabilityRequestBodies 6 个方向 × 两面的最小合法体。
+// capabilityRequestBodies 全方向 × 两面的最小合法体。
 //
 // 夹具纪律（§8 c3 原文："取该方向的最小合法体，复用 (a) 的 golden 输入体"）：
 // **不许现编**。两个新方向直接用 contract_client_to_chat_test.go 的 contractFixtures()
@@ -117,6 +126,11 @@ func capabilityRequestBodies(t *testing.T) map[domain.ProtocolConvert]capBody {
 		require.True(t, ok,
 			"contractFixtures 缺少夹具 %q（(c3) 必须复用 (a) 的 golden 输入体，不许现编；夹具被改名/删除时这里红）", scope)
 		return f.body
+	}
+	geminiFixture := func(scope string) string {
+		f, ok := geminiContractFixtures()[scope]
+		require.True(t, ok, "geminiContractFixtures 缺少夹具 %q", scope)
+		return f
 	}
 	return map[domain.ProtocolConvert]capBody{
 		// --- 4 个既有方向（golden 输入体逐字） ---
@@ -215,8 +229,73 @@ func capabilityRequestBodies(t *testing.T) map[domain.ProtocolConvert]capBody {
 			respSrc: "contract:chat_to_resp_resp_text",
 			resp:    fixture("chat_to_resp_resp_text"),
 		},
+		// --- gemini 客户端 → chat 上游（T1；夹具 = gemini_to_chat 的契约输入体，
+		// 与 gemini_chat_req_test.go / gemini_chat_resp_test.go 的 golden 用例共用
+		// 同一份，改一处两边一起动） ---
+		domain.ProtocolConvertGeminiToChat: {
+			reqSrc:  "gemini:geminiContractFixtures/req_text",
+			req:     geminiFixture("req_text"),
+			respSrc: "gemini:geminiContractFixtures/resp_chat",
+			resp:    geminiFixture("resp_chat"),
+		},
+		// --- gemini 客户端 → Responses 上游（T2a）：请求面复用同一份 gemini 契约
+		// 输入体；响应面的输入是**模板协议**（resp）的典型非流式体，故只能在这里
+		// 现写（gemini 契约夹具是客户端协议侧的，不能拿来当上游响应）。 ---
+		domain.ProtocolConvertGeminiToResp: {
+			reqSrc:  "gemini:geminiContractFixtures/req_text",
+			req:     geminiFixture("req_text"),
+			respSrc: "literal:resp_typical_completed",
+			resp: `{"id":"resp_1","object":"response","created_at":1750000000,"status":"completed","model":"gpt-4o",
+				"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],
+				"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14}}`,
+		},
+		// --- gemini 客户端 → Messages 上游（T2b）：请求面同样复用 gemini 契约输入体
+		// （同一份映射遍历 ⇒ 同一份夹具）；响应面的输入是**模板协议**（mess）的
+		// 非流式体，只能现写（gemini 契约夹具是客户端协议侧，不能当上游响应用）。 ---
+		domain.ProtocolConvertGeminiToMess: {
+			reqSrc:  "gemini:geminiContractFixtures/req_text",
+			req:     geminiFixture("req_text"),
+			respSrc: "literal:mess_typical_end_turn",
+			resp: `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5",
+				"content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn",
+				"usage":{"input_tokens":10,"output_tokens":4}}`,
+		},
+		// --- chat 客户端 → gemini 原生上游（spec chat-to-gemini）：请求面复用既有
+		// chat 输入体（与 ChatToResp 同一份 `golden:chat_to_resp_typical`，两方向
+		// 客户端协议相同 ⇒ 同一份夹具）；响应面的输入是**模板协议**（gemini）的
+		// 典型非流式体，只能现写——gemini 契约夹具是**客户端**协议侧的，方向相反
+		// 不能当上游响应用。 ---
+		// --- resp / mess 客户端 → gemini 原生上游（spec resp-mess-to-gemini T3-1/T3-2）：
+		// 请求面复用**同一客户端协议**的既有最小体（resp_to_gemini ↔ resp_to_chat、
+		// mess_to_gemini ↔ mess_to_chat），响应面是**模板协议**（gemini）⇒ 与
+		// chat_to_gemini 共用同一份 gemini 典型非流式体（三方向同一份上游夹具，
+		// 改一处三处一起动）。 ---
+		domain.ProtocolConvertRespToGemini: {
+			reqSrc:  "contract:resp_to_chat_req_text",
+			req:     fixture("resp_to_chat_req_text"),
+			respSrc: "literal:gemini_typical_candidate",
+			resp:    geminiTypicalCandidate,
+		},
+		domain.ProtocolConvertMessToGemini: {
+			reqSrc:  "contract:mess_to_chat_req_text",
+			req:     fixture("mess_to_chat_req_text"),
+			respSrc: "literal:gemini_typical_candidate",
+			resp:    geminiTypicalCandidate,
+		},
+		domain.ProtocolConvertChatToGemini: {
+			reqSrc:  "golden:chat_to_resp_typical",
+			req:     `{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"max_tokens":10}`,
+			respSrc: "literal:gemini_typical_candidate",
+			resp:    geminiTypicalCandidate,
+		},
 	}
 }
+
+// geminiTypicalCandidate gemini 作为**上游**的典型非流式响应体（三个
+// `*_to_gemini` 方向共用同一份：它们的模板协议都是 gemini，夹具不该各写一遍）。
+const geminiTypicalCandidate = `{"candidates":[{"content":{"parts":[{"text":"hello"}],"role":"model"},"finishReason":"STOP","index":0}],
+	"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"totalTokenCount":14},
+	"modelVersion":"gemini-2.5-pro","responseId":"r1"}`
 
 // capBadBody 明确不是 JSON 的输入：用它证明"普通错误"（输入非法）不会被伪装成
 // ErrUnsupportedDirection —— 调用方对后者的反应是"去查配置/部署"，对前者是"回 400"。

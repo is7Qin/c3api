@@ -8,15 +8,18 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/protoconv"
 	"github.com/is7qin/c3api/internal/rule"
+	"github.com/is7qin/c3api/pkg/logx"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -39,16 +42,21 @@ type convertedCaller struct {
 // fail-closed 成 400，而不是放行后给客户端一个 200 + 空流。
 var streamSupported = protoconv.StreamSupported
 
-// isChatSource 方向的上游是否为 chat（即“上游发的帧是 chat chunk”）。
-// 仅两个新方向成立；既有四方向均为 false ⇒ 它们完全不进 chat 相关分支，
-// 字节级行为零变化。
-func isChatSource(dir domain.ProtocolConvert) bool {
-	return dir == domain.ProtocolConvertMessToChat || dir == domain.ProtocolConvertRespToChat
-}
-
 func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
 	p := c.p
 	client, target := clientAndTargetOf(c.dir)
+	// 车道可观测（spec gemini-native-passthrough §5.2 / §14-E3）：gemini 客户端面
+	// 走的是**转换**车道（组里没有可用 gemini 模板，原生直通选号失败后才兜底到
+	// 这里），与 caller_gemini.go 的 `gemini_lane=native` 成对。字段值由
+	// `geminiLane` 唯一格式化；只对 gemini 客户端记，其余 9 个方向的日志面零变化。
+	// **只加 gemini_lane**（§7 授权集的唯一新增字段）：方向名不进日志——它与
+	// gemini_action/gemini_lane 的值域不交叉，多写一个字段等于绕过 spec 的日志面
+	// 裁决（A-M4）。热路径纪律：`DebugEnabled()` 先判，info 档下零字段构造。
+	if client == domain.FormatGemini && p.log.DebugEnabled() {
+		p.log.Debug("gemini converted call",
+			logx.String("gemini_lane", geminiLane(false)),
+			logx.String("gemini_action", geminiAction(stream)))
+	}
 	opTag := convertedOpTag(c.dir)
 	// 转换路径按目标上游协议记录用量和质量，响应再反向转换回客户端协议。
 	// codex 凭证分流：目标协议 = openai-responses 且账号为 codex 类型 → 上游走
@@ -70,7 +78,10 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		reqModel := gjson.GetBytes(body, "model").String()
 		ctx, cancel := context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)
 		defer cancel()
-		streamBody, err := setModel(body, sel.Model)
+		// gemini 的 stream 在 URL 而不在 body ⇒ 必须把 `"stream":true` 显式写进
+		// 上游体；对既有两方向字节等价（`setStreamAndModel` 在"已是 true 且 model
+		// 相同"时短路返回原切片，A13 用字节对比钉住）。
+		streamBody, err := setStreamAndModel(body, true, sel.Model)
 		if err != nil {
 			return 0, nil, false, err
 		}
@@ -87,6 +98,13 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		case domain.FormatOpenAIChat:
 			streamBody = p.bodyPatch(sel, patchKeyChat, streamBody)
 			resp, err = p.clients.ChatCompletionRaw(ctx, sel.TemplateID, sel.BaseURL, targetPath(sel, pathKeyChat, defaultPathChat), cred, streamBody, r.Header, sel.Egress.HTTP(), headerDecorator(sel, patchKeyChat, cred))
+		case domain.FormatGemini:
+			// gemini 原生上游（spec chat-to-gemini §4.3）：路径由单一展开器生成
+			// （`v1beta/models/{model}:streamGenerateContent`，流式追加 `alt=sse`），
+			// 凭据只走 `x-goog-api-key`（**不用** `?key=`）；转换体里的 model/stream
+			// 在 bodyPatch 之后、出网之前剥离（模型在 URL、流式在 URL 动作）。
+			streamBody = stripGeminiEnvelope(p.bodyPatch(sel, patchKeyGemini, streamBody))
+			resp, err = p.clients.RawPost(ctx, sel.TemplateID, sel.BaseURL, geminiUpstreamPath(sel.CredentialType, sel.Upstream, sel.Model, true), "x-goog-api-key", cred, streamBody, r.Header, sel.Egress.HTTP(), headerDecorator(sel, patchKeyGemini, cred))
 		}
 		if err != nil {
 			return statusOf(err), upstreamBody(err), false, err
@@ -97,11 +115,27 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 2xx-非-200 归一 502 再交 pipeline（attempt_outcome 拒绝 ResultFailed+2xx）。
 			return streamUpstreamStatus(resp.StatusCode), rb, false, nil
 		}
-		writeSSEHeaders(w)
-		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
+		// 客户端是 gemini 时两种编码（spec §5.4）：`?alt=sse` 走既有 SSE 车道；
+		// 缺省是官方 **JSON 数组**——Content-Type: application/json、无 keepalive
+		// 注释帧（`: keepalive` 会破坏 JSON）、首帧前 `[`、帧间 `,`、结束 `]`。
+		// 分隔符唯一归属本分支（mapper 只产裸 JSON 对象）。
+		gw := geminiFrameWriter{}
+		isGemini := client == domain.FormatGemini
+		if isGemini {
+			gw.array = !geminiAltSSE(r)
+		}
+		interval := geminiStreamInterval(p.cfg.StreamKeepaliveInterval, gw.array)
+		if gw.array {
+			w.Header().Set("Content-Type", "application/json")
+		} else {
+			writeSSEHeaders(w)
+		}
+		out := sserelay.NewOutput(w, interval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
 		mapper := protoconv.NewStreamMapper(c.dir)
-		var it, ot, tt, cr, cc, cc1h int64
+		var it, ot, cr, cc, cc1h int64
+		// gemini 上游的累计用量状态（逐字段覆盖；其它目标不用它）。
+		var gusage geminiUsageFields
 		// 缓存写 TTL 跨帧状态（spec 2026-12-01-cache-ttl-billing R1.2，仅 Anthropic
 		// target 有信号；其余 target finalize 恒 0）：明细只在 message_start，
 		// delta 只有扁平 total → 帧内只合并，出口 finalize 一次。
@@ -118,29 +152,39 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 一次。id 由 mapper 显式返回（BindableID），不从映射帧机械解析。
 		var contEnqueued bool
 		var lastDrop bool
-		// 正常 EOF 的终止帧：chat 上游**可能不发 `data: [DONE]`** 就关流（截断、
-		// 或某些实现在最后一帧后直接 FIN）。不给客户端补终止帧的后果：mess 侧
-		// 永远收不到 message_stop、resp 侧永远收不到 response.completed，客户端
-		// 只能靠超时判死。Finish 内部按 m.done 去重 ⇒ 与 [DONE] 恰好二选一。
+		// 正常 EOF 的终止帧：上游**可能不发**协议终态就关流（chat 不发
+		// `data: [DONE]`、resp 不发 response.completed、mess 不发 message_stop、
+		// gemini 末帧不带 finishReason）。不给客户端补的后果：客户端只能靠超时
+		// 判死（反应式的半截流）。
 		//
-		// 客户端是 Responses 的方向（RespToMess：上游 Anthropic）**同样必须**注入：
-		// Anthropic 干净 EOF 且没发 message_stop 时，转换车道之外没有任何兜底 ⇒
-		// 客户端零终态（spec-responses-terminal-truth F3）。Finish 对不支持的方向
-		// 返回 nil，多注入一个方向是安全的。
+		// **转换车道恒装** `sserelay.Config.Terminal`——「某方向有没有终态」只由
+		// `protoconv.StreamMapper.FinishOnce()` 的返回值回答（本就无所产的方向返回
+		// nil ⇒ 写出零字节），**没有第二张"安装规则"表**：新增方向不需要来这里裁决。
+		// 直通流式车道（responses / anthropic / gemini native）仍**不装**终态
+		// （终态 = 上游 EOF），两条不变量并存，别混。
 		//
-		// I1：终止帧同样要过 rewriteConvertedFrames —— 它内部是
+		// 幂等门唯一在 protoconv（FinishOnce）。**禁止**在这里再写
+		// `if mapper.Done()`：gemini 客户端的 JSON 数组模式收尾 `]` 只能由
+		// `gw.close(nil)` 写出，提前返回会把数组留在未闭合状态。
+		//
+		// I1：终态帧同样要过模型名改写——rewriteConvertedFrames 内部是
 		// `response.completed.response.model`，不过这里就会被写成**上游**模型名，
-		// 而同一流前面的帧（response.created 等）已是客户端模型名，客户端读到的
-		// 模型名前后不一致。与 Mapper 分支同一处改写、同一判空。
-		var terminal func() []byte
-		if client == domain.FormatOpenAIResponses || isChatSource(c.dir) {
-			terminal = func() []byte {
-				fin := mapper.Finish()
-				if len(fin) == 0 || clientModel == "" {
-					return fin
+		// 而同一流前面的帧（response.created 等）已是客户端模型名。
+		terminal := func() []byte {
+			fin := mapper.FinishOnce()
+			if client == domain.FormatGemini {
+				// gemini 客户端的终止帧是**裸 JSON 对象**（mapper 不写编码）：模型名
+				// 改写走 rewriteResponseModelJSON（`modelVersion` 路径），帧编码交给
+				// gw.close —— `fin` 为 nil 时它仍要闭合 `]`（既有不变量）。
+				if len(fin) > 0 && clientModel != "" {
+					fin = rewriteResponseModelJSON(fin, clientModel)
 				}
-				return rewriteConvertedFrames(fin, clientModel)
+				return gw.close(fin)
 			}
+			if len(fin) == 0 || clientModel == "" {
+				return fin
+			}
+			return rewriteConvertedFrames(fin, clientModel)
 		}
 		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
 			Output:   out,
@@ -150,6 +194,14 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				lastDrop = drop
 				if drop {
 					return nil, true
+				}
+				if client == domain.FormatGemini {
+					// 裸对象先改写 modelVersion，再按模式编码（SSE `data:` 行 /
+					// JSON 数组分隔符）。
+					if clientModel != "" {
+						mapped = rewriteResponseModelJSON(mapped, clientModel)
+					}
+					return gw.frame(mapped), false
 				}
 				if clientModel != "" {
 					mapped = rewriteConvertedFrames(mapped, clientModel)
@@ -172,9 +224,14 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					// type 判据。
 					info := classifyResponsesFrame(ev)
 					counts.onFrame(info.Kind, ev.Data)
-					if info.Completed {
+					// 终态两态都取用量：`response.incomplete`（流式截断）带的
+					// usage 是这一轮**唯一**的用量，漏掉就等于计 0（spec
+					// gemini-to-resp §6.3；判据已归一为 `usageTerminal()`，
+					// spec backlog-behavior-fixes S2：completed|incomplete，
+					// **不含 failed**——失败轮的 usage 不入账）。
+					if info.usageTerminal() {
 						if t, ok := responsesCompletedUsage(ev.Data); ok {
-							it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
+							it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 						}
 					}
 				case domain.FormatAnthropic:
@@ -201,8 +258,15 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					// chat 用量只在末帧（choices:[] + usage 对象）出现；中间帧的
 					// usage 键存在但值为 null —— chatStreamUsage 已内建存在判定。
 					if t, ok := chatStreamUsage(ev.Data); ok {
-						it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
+						it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 					}
+				case domain.FormatGemini:
+					// gemini 的 usageMetadata 是**累计值**：**逐字段**存在才覆盖、
+					// 缺失保持（spec §4.6）。用一个"对象存在"开关是错的：末帧只回
+					// promptTokenCount 会把已见到的输出清零（少收），缺
+					// cachedContentTokenCount 会把净额还原成 gross（多收）。
+					gusage.merge(geminiUsage(ev.Data))
+					it, ot, cr = gusage.tuple()
 				}
 				// 续接入队（W4）：Codex 凭据在上方已分流到 callConvertedCodexResponses，
 				// 此处只有 API key 账号；Codex 不绑定续接。
@@ -218,7 +282,19 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 已见客户端终态（mapper 自产的 completed/failed）后上游尾块读错/多垃圾：
 		// 客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态（§3.3；写失败是客户端侧
 		// 事实，仍走失败出口）。
+		//
+		// `mapper.Done()` 在这里是**谓词用途**（"客户端已收到过终态"，terminalCloseOut
+		// 的形参是 bool），**不是幂等门**：幂等门唯一在 protoconv 的 FinishOnce。
 		if terminalCloseOut(ctx, err, mapper.Done(), out.WriteFailed()) {
+			// 【P6b】这是**第三个收尾点**：relay 只在 `err == nil` 时调
+			// `cfg.Terminal`，所以「已发 `[DONE]` + 上游非常规终止」既没走
+			// `gw.close` 也没走 `errFrame` ⇒ gemini 数组模式少收尾 `]`
+			// （体成 `[{…},{…}` 且 200，`json.Valid=false`；A/B 各自实测复现）。
+			// 只补分隔符、不补终止帧内容（终态已由 `[DONE]` 那帧交付），
+			// `close` 的 `closed` 位保证与正常路径不会各写一次 `]`。
+			if isGemini {
+				gw.closeArrayIfNeeded(out)
+			}
 			err = nil
 		}
 		if ttft != nil {
@@ -226,9 +302,10 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		}
 		img := counts.imageCount()
 		tools := counts.toolCounts()
-		// TTL 归一前的 tt 口径：成功/失败出口的 usageTuple 都用 it+ot（原实现两处
-		// 各自赋值，现统一在构造前归一，出口共用同一个元组）。
-		tt = it + ot
+		// total 不在此处算（spec 2026-12-07-stats-cache-accounting §2）：usageTuple
+		// 不带 total 字段，唯一计算点在 buildLog（(it + ii) + cr + cc + (ot + io)，
+		// 即 gross 输入 + 输出）。本车道的 it/cr/cc/ot 分量原样交给它合成——
+		// 成功/失败出口共用下面同一个元组。
 		// 缓存写 TTL 明细只在 Anthropic target 有信号（spec R1.9 形式）：非 Anthropic
 		// target 显式写 cc1h: 0，Anthropic target 写 finalize 后的变量——两分支各自
 		// 构造，不用一个共享字面量 `cc1h: cc1h`（否则未来重构失去「显式 0」保护）。
@@ -238,9 +315,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 车道出口唯一一次归一（R1.2/R1.8）：失败/中止与流式成功出口共用同一
 			// 状态。
 			cc, cc1h = cache.finalize()
-			u = usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
+			u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
 		} else {
-			u = usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: 0, calls: img, tools: tools}
+			u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: 0, calls: img, tools: tools}
 		}
 		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
 		timing := AttemptTiming{LatencyMS: time.Since(start).Milliseconds(), TTFTMS: ttft}
@@ -258,7 +335,15 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
 			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
 			if exit != streamExitClientCancel && out.Committed() {
-				writeClientStreamError(out, client, err, mapper.Done())
+				if client == domain.FormatGemini {
+					// 编码（含数组模式闭合 `]`）必须在 gw 实例上做：Terminal 在
+					// err != nil 时不会被调用，闭合只能在这一步完成。
+					geminiWriteStreamError(out, &gw, streamErrMessage(err), geminiErrorStatus(f))
+				} else {
+					// 同上：Done() 是 bool 谓词（writeClientStreamError 形参
+					// clientTerminalSeen），不是幂等门。
+					writeClientStreamError(out, client, err, mapper.Done())
+				}
 			}
 			// 客户端取消与上游中断区分：取消不计健康惩罚，两者都仍需计费落账。
 			var outcome AttemptOutcome
@@ -287,26 +372,28 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		outcome := mergeDispatchBase(ctx, convertedOutcome(reqID, sel, reqModel, opTag, timing, usage, ResultSuccess, 200, CommitResponseStarted, true, true, false))
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, outcome, health)
-		// 成功出口复用同一元组（tt 已在构造前归一为 it+ot）。
+		// 成功出口复用同一元组（total 由 buildLog 按分量合成，见上）。
 		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, u, start)), CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 
 	reqModel := gjson.GetBytes(body, "model").String()
 	var data []byte
-	var it, ot, tt, cr, cc, cc1h int64
+	var it, ot, cr, cc, cc1h int64
 	// 注：这里校验的是**转换后**的请求体（caller.go 先 ConvertRequest 再派发）。
 	// 客户端原始体里的重复 model 键由转换器按 last-wins 收敛成单键，随后必然经过
 	// setModel 改写成路由选定的 sel.Model（两者不同则改写，相同则本就一致），因此
 	// 不存在「路由看首个、上游执行末个」的分叉；原生格式则在校验里直接拒掉重复键。
 	if err := validateNonStreamBody(body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
+		// 客户端协议感知的错误信封（gemini → google 信封；其余与 BASE 逐字节
+		// 相同）——spec gemini-to-resp §5.6 的 T1 遗留①。
+		writeMessageOnlyError(w, client, http.StatusBadRequest, "invalid request body: "+err.Error())
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
 	upBody, setErr := setModel(body, sel.Model)
 	if setErr != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + setErr.Error()}})
+		writeMessageOnlyError(w, client, http.StatusBadRequest, "invalid request body: "+setErr.Error())
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
@@ -325,13 +412,23 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	case domain.FormatOpenAIChat:
 		path, authHeader, auth = targetPath(sel, pathKeyChat, defaultPathChat), "Authorization", "Bearer "+cred
 		patchKey = patchKeyChat
+	case domain.FormatGemini:
+		// gemini 原生上游（非流式 `:generateContent`）：路径走同一展开器（stream=false），
+		// 鉴权头 `x-goog-api-key`（原值，无 Bearer 前缀）。
+		path, authHeader, auth = geminiUpstreamPath(sel.CredentialType, sel.Upstream, sel.Model, false), "x-goog-api-key", cred
+		patchKey = patchKeyGemini
 	default:
 		// 未接线的目标协议：显式拒绕（不得带空 path 去拼 URL）。
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"message": "protocol conversion target is not wired"}})
+		writeMessageOnlyError(w, client, http.StatusInternalServerError, "protocol conversion target is not wired")
 		sel.HandleOrDetached().Release()
 		return http.StatusInternalServerError, nil, true, nil
 	}
 	upBody = p.bodyPatch(sel, patchKey, upBody)
+	if target == domain.FormatGemini {
+		// gemini 的模型在 URL、流式开关在 URL 动作：出网体不得带 model/stream
+		// （spec §4.3 A4）。剥离必须在 bodyPatch **之后**（配置面看到的是完整体）。
+		upBody = stripGeminiEnvelope(upBody)
+	}
 	data, code, errBody, upstreamErr := p.rawJSON(ctx, sel, path, authHeader, auth, upBody, r.Header, headerDecorator(sel, patchKey, cred))
 	if upstreamErr != nil {
 		return statusOf(upstreamErr), nil, false, upstreamErr
@@ -347,11 +444,14 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	switch target {
 	case domain.FormatAnthropic:
 		au = anthropicUsageFromResponse(data)
-		it, ot, tt, cr, cc, cc1h = au.it, au.ot, au.tt, au.cr, au.cc, au.cc1h
+		it, ot, cr, cc, cc1h = au.it, au.ot, au.cr, au.cc, au.cc1h
 	case domain.FormatOpenAIChat:
-		it, ot, tt, cr, cc = chatUsageFromResponse(data)
+		it, ot, cr, cc = chatUsageFromResponse(data)
+	case domain.FormatGemini:
+		// 非流式：一个体就是全部 → 直接取归一结果（拦截响应已在提取层记 0）。
+		it, ot, cr = geminiUsage(data).tuple()
 	default:
-		it, ot, tt, cr, cc = responsesUsageFromResponse(data)
+		it, ot, cr, cc = responsesUsageFromResponse(data)
 	}
 	// 宿主工具/图片计数（非流式按 target，与流式同源）：Responses 目标过 imgOn 门；
 	// Anthropic 目标取同帧 scanning 的 tools；chat 目标没有宿主工具信号。
@@ -371,9 +471,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	// 绑定失败与成功出口共用本构造点（两次 finish 之间这些分量不变）。
 	var u usageTuple
 	if target == domain.FormatAnthropic {
-		u = usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
+		u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
 	} else {
-		u = usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, cc1h: 0, calls: img, tools: tools}
+		u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: 0, calls: img, tools: tools}
 	}
 	conv, err := protoconv.ConvertResponse(data, c.dir)
 	if err != nil {
@@ -470,4 +570,47 @@ func clientAndTargetOf(dir domain.ProtocolConvert) (domain.RequestFormat, domain
 
 func convertedOutcome(reqID string, sel *api.Selection, reqModel string, op OperationTag, timing AttemptTiming, usage AttemptUsage, result AttemptResult, status AttemptStatus, commit CommitState, businessSent, terminal, malformed bool) AttemptOutcome {
 	return syntheticOutcome(CallerConverted, reqID, sel, reqModel, op, timing, usage, result, status, commit, businessSent, terminal, malformed)
+}
+
+// geminiUpstreamPath gemini 上游路径：单一展开器 + 流式 `alt=sse` 拼接（唯一实现）。
+//
+// 拼接判据是 `strings.Contains(path, "?")` 选 `&`/`?`：`parseFullURL` 在第一个 `?`
+// 切分，直接拼 `?alt=sse` 会得到 `…?x=1?alt=sse`（写面已拒绝覆盖值里自带 `alt=`）。
+//
+// 形参用展开器的原语（凭据类型 / 出站修饰 / 模型 / 流式）而不是 *api.Selection：
+// 数据面契约位点（api.Selection 选择器数）由 spec §6.2 冻结为 94，新增泛型签名
+// 会把锚点顶成 95——判据是"谁消费契约"必须可见，纯投影 helper 不该长一个位点。
+func geminiUpstreamPath(ct credential.Type, up *domain.TemplateUpstream, model string, stream bool) string {
+	path := domain.ExpandUpstreamPath(ct, up, model, stream)
+	if !stream {
+		return path
+	}
+	if strings.Contains(path, "?") {
+		return path + "&alt=sse"
+	}
+	return path + "?alt=sse"
+}
+
+// stripGeminiEnvelope 出网前剥离 model/stream（gemini 的模型与流式开关都在 URL）。
+//
+// 转换体必须先带这两个字段：`reqModel`（日志/计费模型）与 `validateNonStreamBody`
+// 都在**转换后**的体上读它们（spec §4.3 根因）；剥离点因此固定在两个 gemini 传输
+// case 内部、`bodyPatch` 之后、出站调用之前。
+func stripGeminiEnvelope(body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	// 两次 `sjson.DeleteBytes` = 两次整 body 复制（大 image_url data URL 时会到 MB
+	// 级）。**为什么接受**：① sjson 没有多路径删除的公开 API，`{"a","b"}` / `|` 都不是
+	// 它的路径语法（手写顶层键过滤就是热路径上的 JSON 手术，比两次复制更容易出错）；
+	// ② 这份 body 本来就在内存里（转换产物），复制是 O(n) 常数因子的搬运，不是放大；
+	// ③ 第一次删除后的 body 更短，第二次复制更小。若将来出现超大请求的实测证据，
+	// 再在 domain 层抽一个「顶层键过滤器」单点（三向共用），不要在传输层就地手写。
+	if out, err := sjson.DeleteBytes(body, "model"); err == nil {
+		body = out
+	}
+	if out, err := sjson.DeleteBytes(body, "stream"); err == nil {
+		body = out
+	}
+	return body
 }

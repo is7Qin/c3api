@@ -23,6 +23,7 @@ const (
 // Defines values for AccountTestRequestFormat.
 const (
 	AccountTestRequestFormatAnthropic         AccountTestRequestFormat = "anthropic"
+	AccountTestRequestFormatGemini            AccountTestRequestFormat = "gemini"
 	AccountTestRequestFormatOpenaiChat        AccountTestRequestFormat = "openai-chat"
 	AccountTestRequestFormatOpenaiImages      AccountTestRequestFormat = "openai-images"
 	AccountTestRequestFormatOpenaiResponses   AccountTestRequestFormat = "openai-responses"
@@ -76,12 +77,18 @@ const (
 
 // Defines values for GroupProtocolConvert.
 const (
-	ChatToMess GroupProtocolConvert = "chat_to_mess"
-	ChatToResp GroupProtocolConvert = "chat_to_resp"
-	MessToChat GroupProtocolConvert = "mess_to_chat"
-	MessToResp GroupProtocolConvert = "mess_to_resp"
-	RespToChat GroupProtocolConvert = "resp_to_chat"
-	RespToMess GroupProtocolConvert = "resp_to_mess"
+	ChatToGemini GroupProtocolConvert = "chat_to_gemini"
+	ChatToMess   GroupProtocolConvert = "chat_to_mess"
+	ChatToResp   GroupProtocolConvert = "chat_to_resp"
+	GeminiToChat GroupProtocolConvert = "gemini_to_chat"
+	GeminiToMess GroupProtocolConvert = "gemini_to_mess"
+	GeminiToResp GroupProtocolConvert = "gemini_to_resp"
+	MessToChat   GroupProtocolConvert = "mess_to_chat"
+	MessToGemini GroupProtocolConvert = "mess_to_gemini"
+	MessToResp   GroupProtocolConvert = "mess_to_resp"
+	RespToChat   GroupProtocolConvert = "resp_to_chat"
+	RespToGemini GroupProtocolConvert = "resp_to_gemini"
+	RespToMess   GroupProtocolConvert = "resp_to_mess"
 )
 
 // Defines values for GroupVisibility.
@@ -169,6 +176,7 @@ const (
 // Defines values for TemplateSupportedFormats.
 const (
 	Anthropic         TemplateSupportedFormats = "anthropic"
+	Gemini            TemplateSupportedFormats = "gemini"
 	OpenaiChat        TemplateSupportedFormats = "openai-chat"
 	OpenaiImages      TemplateSupportedFormats = "openai-images"
 	OpenaiResponses   TemplateSupportedFormats = "openai-responses"
@@ -235,7 +243,7 @@ type Account struct {
 	TemplateID        *int64     `json:"TemplateID,omitempty"`
 	UpdatedAt         *time.Time `json:"UpdatedAt,omitempty"`
 
-	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）
+	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	UpstreamCostMultiplier *float64 `json:"UpstreamCostMultiplier,omitempty"`
 	UpstreamKey            *string  `json:"UpstreamKey,omitempty"`
 
@@ -343,9 +351,9 @@ type AccountRevision struct {
 	LifecycleRevision int64 `json:"lifecycle_revision"`
 }
 
-// AccountTestRequest 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受六种可探测格式； openai-responses-ws 表示按 HTTP responses 探测。可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。
+// AccountTestRequest 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受七种可探测格式； openai-responses-ws 表示按 HTTP responses 探测；gemini 表示按 `/v1beta/models/{model}:generateContent` 探测（鉴权头 x-goog-api-key，URL 不含密钥）。 可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。
 type AccountTestRequest struct {
-	// Format 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search。
+	// Format 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
 	Format AccountTestRequestFormat `json:"format"`
 
 	// ImageMode 仅 openai-images 有效。缺省/null → generations；出现空串/非法值 → 400。 其他格式出现任何非 null 值（含空串）→ 400。edits 必须提供 image_url； generations 不得携带非空 image_url。
@@ -361,7 +369,7 @@ type AccountTestRequest struct {
 	Model string `json:"model"`
 }
 
-// AccountTestRequestFormat 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search。
+// AccountTestRequestFormat 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
 type AccountTestRequestFormat string
 
 // AccountTestRequestEcho 回显实际发出的请求参数（排障用；不含凭据、不含 URL/host/路径）
@@ -434,7 +442,7 @@ type AccountTestResult struct {
 type AccountUsageItem struct {
 	AccountId int64 `json:"account_id"`
 
-	// Gateway 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0）
+	// Gateway 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0）
 	Gateway  UsageGatewayStats   `json:"gateway"`
 	Upstream *CodexUsageSnapshot `json:"upstream"`
 
@@ -480,7 +488,7 @@ type AccountView struct {
 	TemplateID        *int64     `json:"TemplateID,omitempty"`
 	UpdatedAt         *time.Time `json:"UpdatedAt,omitempty"`
 
-	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）
+	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	UpstreamCostMultiplier *float64 `json:"UpstreamCostMultiplier,omitempty"`
 	UpstreamKey            *string  `json:"UpstreamKey,omitempty"`
 	Concurrency            *int64   `json:"concurrency,omitempty"`
@@ -627,7 +635,7 @@ type CodexOAuthImportBody struct {
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-oauth）
 	TemplateId int64 `json:"template_id"`
 
-	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）
+	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
 	UpstreamCostMultiplier *float64 `json:"upstream_cost_multiplier,omitempty"`
 }
 
@@ -673,7 +681,7 @@ type CodexPATImportBody struct {
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-pat）
 	TemplateId int64 `json:"template_id"`
 
-	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）
+	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
 	UpstreamCostMultiplier *float64 `json:"upstream_cost_multiplier,omitempty"`
 }
 
@@ -812,7 +820,7 @@ type GroupListResponse struct {
 	Total int64   `json:"total"`
 }
 
-// GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
+// GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat；gemini_to_chat = Gemini 原生协议（/v1beta/models/{model}:generateContent）→ chat；gemini_to_resp = Gemini 原生协议 → OpenAI Responses；gemini_to_mess = Gemini 原生协议 → anthropic messages；chat_to_gemini = chat → Gemini 原生协议（v1beta GenerateContent，gemini 作为**上游**）；resp_to_gemini = OpenAI Responses → Gemini 原生协议；mess_to_gemini = anthropic messages → Gemini 原生协议。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
 type GroupProtocolConvert string
 
 // GroupVisibility defines model for GroupVisibility.
@@ -1216,11 +1224,11 @@ type SupplierChunkList struct {
 
 // SupplierEarning defines model for SupplierEarning.
 type SupplierEarning struct {
-	// Cost 计价额（毫分）
+	// Cost 计价额（单位，1e-9 USD）
 	Cost      int64     `json:"cost"`
 	CreatedAt time.Time `json:"created_at"`
 
-	// EarnMillis 收益额（毫分）
+	// EarnMillis 收益额（单位，1e-9 USD）
 	EarnMillis int64   `json:"earn_millis"`
 	Model      *string `json:"model,omitempty"`
 }
@@ -1337,18 +1345,18 @@ type TemplateListResponse struct {
 	Total int64      `json:"total"`
 }
 
-// UsageGatewayStats 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0）
+// UsageGatewayStats 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0）
 type UsageGatewayStats struct {
-	// CostUsd 计费成本（USD，毫分 /1e5）
+	// CostUsd 计费成本（USD，单位 ÷1e9）
 	CostUsd float64 `json:"cost_usd"`
 
-	// RawCostUsd 乘倍率前原始成本（USD，毫分 /1e5）
+	// RawCostUsd 乘倍率前原始成本（USD，单位 ÷1e9）
 	RawCostUsd float64 `json:"raw_cost_usd"`
 
 	// Requests 请求数（COUNT(*)）
 	Requests int64 `json:"requests"`
 
-	// TotalTokens 总 token（SUM(total_tokens)）
+	// TotalTokens 总 token（SUM(usage_logs.total_tokens)）。行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens int64 `json:"total_tokens"`
 }
 

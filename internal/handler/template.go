@@ -15,6 +15,7 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/httpface"
 	"github.com/is7qin/c3api/internal/inputmodel"
+	"github.com/is7qin/c3api/internal/service"
 )
 
 func decodeBody(r *http.Request, v any) ([]byte, error) {
@@ -295,4 +296,49 @@ func templatePatchFromBody(f *TemplatePatch) (inputmodel.TemplatePatch, error) {
 		return inputmodel.TemplatePatch{}, errors.New("fields must contain at least one field")
 	}
 	return p, nil
+}
+
+// PostTemplatesUpstreamModels 预览上游模型目录（现填 base_url + key，ServerInterface）。
+// 只读：不落库、不需要模板存在；key 只在本次请求体内出现（不进日志/错误文本/响应）。
+func (h *AdminAPI) PostTemplatesUpstreamModels(w http.ResponseWriter, r *http.Request) {
+	var in UpstreamModelsPreviewBody
+	if _, err := decodeBody(r, &in); err != nil {
+		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	out, err := h.svc.FetchUpstreamModelsPreview(r.Context(), service.UpstreamModelsPreviewInput{
+		BaseURL: in.BaseUrl,
+		APIKey:  in.ApiKey,
+	})
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	httpface.WriteJSON(w, http.StatusOK, upstreamModelsResponse(out))
+}
+
+// PostTemplatesIdUpstreamModels 用该模板下已保存的账号密钥拉取上游模型目录
+// （ServerInterface）。只读：不落库、不选号、不推进任何代际。
+func (h *AdminAPI) PostTemplatesIdUpstreamModels(w http.ResponseWriter, r *http.Request, id int64) {
+	out, err := h.svc.FetchTemplateUpstreamModels(r.Context(), id)
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	httpface.WriteJSON(w, http.StatusOK, upstreamModelsResponse(out))
+}
+
+// upstreamModelsResponse 领域结论 → 线缆响应（count 是 len(models)，与 models 同源，
+// 不让调用方自己数）。
+func upstreamModelsResponse(out domain.UpstreamModels) UpstreamModelsResponse {
+	models := out.Models
+	if models == nil {
+		models = []string{}
+	}
+	return UpstreamModelsResponse{
+		Models:    models,
+		Endpoint:  out.Endpoint,
+		Count:     len(models),
+		Truncated: out.Truncated,
+	}
 }

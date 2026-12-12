@@ -23,7 +23,7 @@ type fakeBalLoader struct {
 	oam []domain.OrgGroupGrant           // 组织级分组授予行（仅已设置倍率；按 org,group 升序）
 	// ofm 资金域成员事实（P3：user_id → 资金事实切片）
 	ofm []domain.OrgFundMember
-	// ow 资金域钱包余额（org_id → 毫分）
+	// ow 资金域钱包余额（org_id → 单位）
 	ow map[int64]int64
 	// failAt 注入失败点：1 = LoadBalances；2 = LoadGroupMultipliers；
 	// 3 = LoadAssignmentMultipliers；4 = LoadOrgPolicy；5 = LoadOrgGroupMultipliers；

@@ -48,29 +48,65 @@ func TestQuoteMoney(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.want, got, "%d 分 @%d", tc.usdCents, tc.rate)
 	}
-	// credit_milli = usd_cents*1000（F13：差 10 倍是最容易犯的错）。
-	require.Equal(t, int64(1000), quoteCreditMilli(1))
-	require.Equal(t, int64(1_000_000), quoteCreditMilli(1000))
+	// credit_milli = usd_cents * milliPerCent（F13：差 10 倍是最容易犯的错）。
+	// 单位是 1e-9 USD ⇒ 1 分 = 1e7 单位，1 USD = 1e9 单位。
+	require.Equal(t, int64(10_000_000), quoteCreditMilli(1))
+	require.Equal(t, int64(10_000_000_000), quoteCreditMilli(1000))
 
 	// 汇率非正 → 不可表示（渠道不可用）。
 	_, err := quotePayMinor(1000, 0)
 	require.ErrorIs(t, err, errAmountOverflow)
-	// 溢出判据：credit_milli 超过 (MaxInt64/2)/rate → 拒绝（不做乘法）。
-	_, err = quotePayMinor(math.MaxInt64/2+1, 2)
-	require.ErrorIs(t, err, errAmountOverflow)
+	// **128 位精确乘除**（spec money-unit-scale §4 S1.4）：旧实现的
+	// `(MaxInt64/2)/rate` 除法判据在这里返回 errAmountOverflow，128 位下这一档
+	// 是完全可表示的精确值 —— (MaxInt64/2+1)×2+5e12 再 /1e13 = 922337 分。
+	got, err := quotePayMinor(math.MaxInt64/2+1, 2)
+	require.NoError(t, err, "128 位下不再溢出（溢出分支只剩 rate_micro <= 0）")
+	require.Equal(t, int64(922337), got)
 }
 
-// TestEffectiveMaxUSD F46：生效上限 = min(配置, (MaxInt64/2)/rate_micro/100000)。
+// TestEffectiveMaxUSD F46：生效上限 = **用户配置值**（算术天花板已删除）。
+//
+// 旧口径 min(配置, (MaxInt64/2)/rate_micro/100000) 在金额单位升到 1e-9 后会把
+// rate 7.2e6 的合法配置 1000 静默收窄到 640（spec money-unit-scale §4 S1.4 明令
+// 删除该天花板）；溢出改由 quotePayMinor 的 128 位乘除与 amountExceedsMaxUSD 的
+// 无上界判据杜绝。
 func TestEffectiveMaxUSD(t *testing.T) {
 	rate := int64(7_200_000)
-	capByRate := (maxInt64 / 2) / rate / milliPerUSD
-	require.Equal(t, capByRate, effectiveMaxUSD(10_000_000, rate),
-		"配置 1e7 超出汇率可表示范围 → 收敛到算术上限（B19 的 400 依据）")
-	require.Equal(t, int64(1000), effectiveMaxUSD(1000, rate), "配置低于算术上限 → 取配置值")
+	require.Equal(t, int64(10_000_000), effectiveMaxUSD(10_000_000, rate),
+		"大配置不再被收敛——用户配置即真上限")
+	require.Equal(t, int64(1000), effectiveMaxUSD(1000, rate), "配置即上限")
 	require.Equal(t, int64(0), effectiveMaxUSD(1000, 0), "汇率非正 → 0（渠道不可用）")
 	require.Equal(t, int64(0), effectiveMaxUSD(0, rate), "配置非正 → 0")
-	// 极小汇率（rate_micro=1）时算术上限远大于配置值 → 仍取配置值（不误伤）。
 	require.Equal(t, int64(10_000_000), effectiveMaxUSD(10_000_000, 1))
+	// 大额档（§10-10 第三档）：max_usd=5000 @ rate 1.5e8 精确无溢出。
+	require.Equal(t, int64(5000), effectiveMaxUSD(5000, 150_000_000))
+	credit := quoteCreditMilli(5000 * 100) // 5000 USD 的分 → 单位
+	minor, err := quotePayMinor(credit, 150_000_000)
+	require.NoError(t, err)
+	// 5000 USD × rate_micro/1e6 = 5000 × 150 = 750,000 货币单位 = 75,000,000 分。
+	require.Equal(t, int64(75_000_000), minor)
+}
+
+// TestChannelAmountRange §10-10 第四档：`max_usd*100` 不再参与乘法回绕。
+//
+// 旧写法在 max_usd=1e17 时 `maxUSD*100` 回绕成负数 ⇒ 任何金额都「超过上限」⇒
+// 渠道被静默跳过（今天只有 arithmeticCap 挡住）。新判据把「上限大到不可达」
+// 归为无上界，金额比较本身仍在 int64 内。
+func TestChannelAmountRange(t *testing.T) {
+	// 无上界档：回绕前后都不会误伤。
+	for _, maxUSD := range []int64{100_000_000_000_000_000, 1_000_000_000_000_000_000} {
+		require.False(t, amountExceedsMaxUSD(999_999_900, maxUSD), "max_usd=%d 视为无上界", maxUSD)
+		require.True(t, channelAmountInRange(999_999_900, 1, maxUSD), "仍可售")
+	}
+	// 正常档：边界两侧。
+	require.False(t, amountExceedsMaxUSD(100_000, 1000), "1000 USD 恰好等于上限")
+	require.True(t, amountExceedsMaxUSD(100_001, 1000), "超过 1 分即超上限")
+	require.True(t, channelAmountInRange(100_000, 1, 1000))
+	require.False(t, channelAmountInRange(99, 1, 1000), "0.99 USD 低于 min_usd=1")
+	require.False(t, channelAmountInRange(100_001, 1, 1000))
+	// 巨大 min_usd：`minUSD*100` 会回绕，除法判据必须仍然拒绝。
+	require.False(t, channelAmountInRange(100_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000),
+		"min_usd 巨大 ⇒ 金额在下限之下，必须跳过（不是通过）")
 }
 
 // TestParseUSDAmount B1：`^\d{1,7}(\.\d{1,2})?$` 且 > 0。
@@ -545,16 +581,17 @@ func TestPaymentMethodsOmitsUnavailable(t *testing.T) {
 	}
 }
 
-// TestResolveChannelClampsOverflowingMaxUSD §7：max_usd 配得比可表示范围大时，
-// 生效上限收敛后必须**仍然可售**（不是整条渠道失效）；且收敛只发生在比较处，
-// 不改写行数据（effectiveMaxUSD 由调用方算，Channel.MaxUSD 仍是配置原值）。
+// TestResolveChannelClampsOverflowingMaxUSD §7：max_usd 配得比可表示分数大时，
+// 渠道必须**仍然可售**（不是整条渠道失效）——**语义已从「收敛」改为「比较不
+// 溢出」**（spec money-unit-scale §4 S1.4 / §10-10：arithmeticCap 已删除，
+// 用户配置即真上限）。
 //
 // 两张 max_usd 钉住两个不同的失效面（`max_usd*100` 是 int64 回绕，符号取决于
 // 模 2^64 的余数，不是"只要大于 MaxInt64/100 就必为负"）：
 //   - 1e17：乘积回绕成**负数**（-8446744073709551616）→ 裸比较 `amountCents >
-//     负数` 恒真 → 渠道被跳过 → 未修版本上必红（ErrNoEligibleAccount）。
+//     负数` 恒真 → 渠道被跳过 → 旧版本上必红（ErrNoEligibleAccount）。
 //   - 1e18：乘积回绕后仍是**正数**（7766279631452241920）→ 单靠它不会红；
-//     它钉住另一侧：收敛不得落到行数据上。
+//     它钉住另一侧：上限不得被改写到行数据上（effectiveMaxUSD = 配置原值）。
 func TestResolveChannelClampsOverflowingMaxUSD(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -574,9 +611,9 @@ func TestResolveChannelClampsOverflowingMaxUSD(t *testing.T) {
 
 			res, err := newPaymentMethodsSvc(t, accounts, channels).
 				ResolveChannel(context.Background(), testPayTypeAlipay, 1)
-			require.NoError(t, err, "生效上限收敛后必须可售（不是 ErrNoEligibleAccount）")
+			require.NoError(t, err, "超出可表示分数的上限视为无上界 ⇒ 仍可售（不是 ErrNoEligibleAccount）")
 			require.Equal(t, tc.maxUSD, res.Channel.MaxUSD,
-				"收敛发生在比较处，不得改写行数据")
+				"上限不再是算术收敛值，配置原样透出")
 		})
 	}
 }

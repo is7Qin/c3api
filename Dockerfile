@@ -19,7 +19,7 @@ RUN pnpm build
 # C3API_VERSION（默认 "dev"）：版本注入点——-ldflags -X 把版本写进二进制 version
 # 变量（cmd/server/main.go 的 -version 输出，REL spec 2026-08-15）。release 流水线
 # （.github/workflows/release.yml）构建镜像时经 build-args 传 tag 值（如
-# v0.0.1-beta.1）；本地 dev 构建不传 ARG = 默认 "dev"（dev 构建自报版本不被置空——
+# v0.0.1）；本地 dev 构建不传 ARG = 默认 "dev"（dev 构建自报版本不被置空——
 # 若无默认值，空 ARG 会注入 "-X main.version=" 空串，语义漂移）。
 # TARGETOS/TARGETARCH（buildx 自动注入）：CGO_ENABLED=0 静态二进制**交叉编译**
 # 在构建机原生执行（Go 交叉编译无需目标平台模拟）——与 web 阶段合计，QEMU

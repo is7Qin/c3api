@@ -1,0 +1,1 @@
+{"messages":[{"content":"w","role":"user"}],"tool_choice":{"function":{"name":"get_weather"},"type":"function"},"tools":[{"function":{"name":"get_weather"},"type":"function"}]}

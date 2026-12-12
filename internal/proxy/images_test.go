@@ -485,7 +485,7 @@ func TestImagesStreamDirectBilling(t *testing.T) {
 	require.Equal(t, int64(2), l.CallCount, "count = completed 帧数累积（partial/DONE 不计）")
 	require.Equal(t, int64(2000), l.InputTokens, "usage 取末个 completed 帧（覆盖语义）")
 	require.Equal(t, int64(8000), l.OutputTokens)
-	require.Equal(t, int64(10000), l.TotalTokens, "tt = image tokens 之和（张数不入）")
+	require.Equal(t, int64(10000), l.TotalTokens, "total = image tokens 之和（张数不入）")
 	require.Equal(t, int64(2*5400), l.Cost, "per-image 分量照算（修复前恒 0——整单免费）")
 	require.NotNil(t, l.PricePerCallMillis)
 	require.Equal(t, int64(5400), *l.PricePerCallMillis)

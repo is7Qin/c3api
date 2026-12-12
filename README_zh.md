@@ -19,14 +19,6 @@
 
 **c3api** 是自托管的 AI 网关，用一个统一入口对接多个上游供应商。它原生支持六种请求格式——OpenAI Responses API（含 WebSocket 变体）、Anthropic Messages API、OpenAI Chat Completions API、OpenAI Images API、Codex 网页搜索与 OpenAI 兼容模型列表——并映射到所配置的上游账号，提供模型路由、配额、用量计费与内嵌管理台。
 
-## 状态：Beta
-
-c3api 处于 **beta**：功能齐全，但破坏性变更自由。
-
-- **不向后兼容**——数据库表结构与配置**不向后兼容**，且**不提供迁移路径**。
-- **升级 = 全新建**——从早期版本升级需全新创建数据库、从零核对配置。
-- 发布说明见 [CHANGELOG.md](./CHANGELOG.md)。
-
 ## 特性
 
 | | |
@@ -75,7 +67,7 @@ docker compose up -d --build
 
 **首个 admin 用户（bootstrap）**——新库上第一个注册的用户自动成为 `platform_admin`，启动后即可登录管理台（`/app`）；之后的注册都是普通 `user` 角色。
 
-预构建镜像发布在 GHCR（`ghcr.io/is7qin/c3api`）：`:beta` 跟随最新 beta 版本，另有版本固定 tag（如 `:v0.0.1-beta.1`）。单独拉取：`docker pull ghcr.io/is7qin/c3api:beta`。
+预构建镜像发布在 GHCR（`ghcr.io/is7qin/c3api`）：`:latest` 跟随最新正式版本，另有版本固定 tag（如 `:v0.0.1`）。单独拉取：`docker pull ghcr.io/is7qin/c3api:latest`。
 
 ### 方式 B：本地开发
 
@@ -206,9 +198,17 @@ docker compose run --rm app -migrate adopt --snapshot 0001
 
 然后才升到本版。收养是显式动作，进程永不自动收养。
 
-**回滚**：`helm rollback` / 换回旧镜像只回代码、不回库（expand-only 保证旧代码能读新库）。
-要拆 schema 才需要 `-migrate down -allow-destructive`（数据随之丢弃），且执行前先确认旧版本
-pod 已全部退出。
+**回滚**：`helm rollback` / 换回旧镜像只回代码、不回库。对**只扩 schema** 的迁移这是
+安全的（expand-only 保证旧代码能读新库）；要拆 schema 才需要 `-migrate down
+-allow-destructive`（数据随之丢弃），且执行前先确认旧版本 pod 已全部退出。
+
+> ⚠ **数据迁移是例外：`-migrate down` 之前禁止回镜像。** 有的迁移不改变 schema、只把
+> 存量数据换算到新口径（如 `0016_money_unit_scale` 把每个金额列从 1e-5 抬到 1e-9 USD）：
+> 旧二进制不会被任何检查拦住——它照常启动、`/readyz` 绿、把每个金额按旧单位读出来，全部
+> 余额/订单/成本静默差 10000 倍。`kubectl rollout undo`、`helm rollback --no-hooks` 都算
+> 「回镜像」。顺序：缩到 0 → `-migrate down -allow-destructive` → 旧镜像；或者干脆直接上
+> 新镜像。判据与完整流程见
+> [chart README 的回滚禁令](deploy/helm/README.md#rollback)。
 
 ## 许可
 

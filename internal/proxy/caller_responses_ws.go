@@ -40,11 +40,12 @@ var wsDialTimeout = 15 * time.Second
 // 只在传输面（WS 升级 + 双向事件帧转发 + usage 嗅探 + 心跳）。
 //
 // 热路径纪律（架构定稿 §5）：流式中间帧零解析直转——账目分层：网关层零解析
-// 零分配（仅嗅探 response.completed 帧，走 usage_extract.go
-// sniffResponsesCompletedUsage 的 scanKeyValue 单遍字节扫描——精确 type
-// 判定，无子串预筛）；库层（coder/websocket）每帧 io.ReadAll 物化 +
-// permessage-deflate 往返属库内账目，非网关责任。只嗅探 response.completed
-// 帧（命中才最小字节扫描）；首帧（response.create = 请求帧）才做模型改写
+// 零分配（帧分类只走 `responses_frame.go` 的 `classifyResponsesFrame`——
+// wire 前缀快路 + `scanKeyValue` 回退的单遍字节扫描、精确 type 判定，无子串
+// 预筛；用量只认 `usageTerminal()` = completed|incomplete）；库层
+// （coder/websocket）每帧 io.ReadAll 物化 + permessage-deflate 往返属库内
+// 账目，非网关责任。终态帧（completed/incomplete/failed）才触发轮收尾；
+// 首帧（response.create = 请求帧）才做模型改写
 // （ModelMapping 语义，与 setModel 同构）——也是 图像剥离的帧级预处理点。
 
 const (

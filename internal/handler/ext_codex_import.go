@@ -7,6 +7,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/is7qin/c3api/internal/credential"
@@ -61,7 +62,12 @@ func (h *AdminAPI) PostAccountsBatchImportCodexOauth(w http.ResponseWriter, r *h
 			MaxConcurrency:         it.MaxConcurrency,
 		}
 	}
-	res, err := h.svc.ImportCodexOAuthAccounts(r.Context(), items, &in.TemplateId, in.GroupId, codexImportConfigFromBody(in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId))
+	codexCfg, err := codexImportConfigFromBody(in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId)
+	if err != nil {
+		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := h.svc.ImportCodexOAuthAccounts(r.Context(), items, &in.TemplateId, in.GroupId, codexCfg)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -106,7 +112,12 @@ func (h *AdminAPI) PostAccountsBatchImportCodexPat(w http.ResponseWriter, r *htt
 			MaxConcurrency: it.MaxConcurrency,
 		}
 	}
-	res, err := h.svc.ImportCodexPATAccounts(r.Context(), items, &in.TemplateId, in.GroupId, codexImportConfigFromBody(in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId))
+	codexCfg, err := codexImportConfigFromBody(in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId)
+	if err != nil {
+		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := h.svc.ImportCodexPATAccounts(r.Context(), items, &in.TemplateId, in.GroupId, codexCfg)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -136,13 +147,19 @@ func rejectSupplierUserIDOnSupplierSurface(ctx context.Context, raw []byte, msg 
 // codexImportConfigFromBody body 级账号配置 → 领域配置（倍率走 normalToMult
 // 换算为 basis points；nil 透传 = 取创建默认）。语义判定（边界/域名语法/proxy_id
 // 值域）不在此处——唯一权威是 service.validateCodexImportConfig。
-func codexImportConfigFromBody(enabled *bool, cacheDomain *string, mult *float64, proxyID *int64) domain.CodexImportConfig {
+//
+// 返回 error 只为「倍率正但无法用 1bp 表示」（`0 < mult < 0.0001`）：导入面有两个
+// （OAuth / PAT），两边都必须 400 而不是把 0.00004 静默当 0（= 该账号全免费）。
+func codexImportConfigFromBody(enabled *bool, cacheDomain *string, mult *float64, proxyID *int64) (domain.CodexImportConfig, error) {
 	cfg := domain.CodexImportConfig{Enabled: enabled, CacheDomain: cacheDomain, ProxyID: proxyID}
 	if mult != nil {
-		bp := normalToMult(*mult)
+		bp, err := normalToMult(*mult)
+		if err != nil {
+			return cfg, fmt.Errorf("upstream_cost_multiplier: %w", err)
+		}
 		cfg.UpstreamCostMultiplierBp = &bp
 	}
-	return cfg
+	return cfg, nil
 }
 
 // toAPIImportResult 领域结果 → 契约类型（行级 failed 直透 index/error）。

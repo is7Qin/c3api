@@ -31,11 +31,22 @@ const (
 	OpImagesGenerations OperationTag = "images_generations"
 	OpImagesEdits       OperationTag = "images_edits"
 	OpSearch            OperationTag = "search"
+	// OpGeminiGenerate gemini 原生 `generateContent`（spec chat-to-gemini）。
+	// gemini **既是**客户端协议（`/v1beta/models/{model}:{action}`，spec
+	// gemini-client-chat / gemini-native-passthrough，原生直通已实现）**也是**上游
+	// 目标；本 op 是「格式 ⇒ 上游动作」派发表（`scheduler/routing_compiler_support.go`
+	// 的 `formatSpecs`）给 `FormatGemini` 的动作用词，两类用法共用同一个值：
+	// ① 三个转换方向（chat/resp/mess → gemini）的目标动作；② gemini 作客户端时的
+	// 车道记录（`caller_gemini.go` 的 `geminiNativeCaller` 记 `gemini_generate`）。
+	// 它描述的是**上游动作**，不是客户端动作，所以不能借用 OpChatCompletions
+	// （T3-1/T3-2 的客户端不是 chat，而这种借用会让 route/quality class 的分桶
+	// 把「谁在说协议」和「打到什么端点」混成一个维度）。
+	OpGeminiGenerate OperationTag = "gemini_generate"
 )
 
 func (o OperationTag) Valid() bool {
 	switch o {
-	case OpChatCompletions, OpResponses, OpResponsesWS, OpAnthropicMessages, OpImagesGenerations, OpImagesEdits, OpSearch:
+	case OpChatCompletions, OpResponses, OpResponsesWS, OpAnthropicMessages, OpImagesGenerations, OpImagesEdits, OpSearch, OpGeminiGenerate:
 		return true
 	}
 	return false

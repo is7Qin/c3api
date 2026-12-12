@@ -337,25 +337,25 @@ func TestRedemptionUsesAndHistory(t *testing.T) {
 	require.Equal(t, 200, rec.Code, "paged: %s", rec.Body.String())
 }
 
-// TestRedemptionValueUSDConversion 面值 API 边界换算（存储毫分不变）：
-// balance/temp_balance 入参 USD → 存储毫分（1 USD = 100,000 毫分）；concurrency
-// 并发数直存直出；出参回显换算（10 USD ↔ 1,000,000 毫分 roundtrip）。
+// TestRedemptionValueUSDConversion 面值 API 边界换算（存储单位不变）：
+// balance/temp_balance 入参 USD → 存储单位（1 USD = domain.MoneyUnitsPerUSD = 1e9
+// 单位）；concurrency 并发数直存直出；出参回显换算（10 USD ↔ 1e10 单位 roundtrip）。
 func TestRedemptionValueUSDConversion(t *testing.T) {
 	doAdmin, _, store := newSharedRouters(t)
 
-	// balance：入参 10 USD → 存储 1,000,000 毫分；出参回显 10
+	// balance：入参 10 USD → 存储 1e10 单位；出参回显 10
 	gen := genCodes(t, doAdmin, `{"type":"balance","value":10}`)
 	require.Equal(t, 10.0, gen.Codes[0].Value, "出参 USD 回显")
 	stored, err := store.GetCode(context.Background(), gen.Codes[0].ID)
 	require.NoError(t, err)
-	require.Equal(t, int64(1000000), stored.Value, "存储恒毫分（API 边界换算）")
+	require.Equal(t, int64(10_000_000_000), stored.Value, "存储恒单位（API 边界换算）")
 
-	// temp_balance：入参 0.005 USD（= 500 毫分）→ 存储 500；出参回显 0.005
+	// temp_balance：入参 0.005 USD（= 5,000,000 单位）→ 存储 5e6；出参回显 0.005
 	gen = genCodes(t, doAdmin, `{"type":"temp_balance","value":0.005,"resource_expires_at":"2030-01-01T00:00:00Z"}`)
 	require.Equal(t, 0.005, gen.Codes[0].Value, "出参 USD 回显")
 	stored, err = store.GetCode(context.Background(), gen.Codes[0].ID)
 	require.NoError(t, err)
-	require.Equal(t, int64(500), stored.Value, "存储恒毫分")
+	require.Equal(t, int64(5_000_000), stored.Value, "存储恒单位")
 
 	// concurrency：整数并发数直存直出（非货币，不换算）
 	gen = genCodes(t, doAdmin, `{"type":"concurrency","value":5}`)

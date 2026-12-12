@@ -5,7 +5,7 @@
 
 ## OVERVIEW
 
-自托管 AI 网关：单 Go 二进制（内嵌 React 控制台）统一暴露六种请求格式——OpenAI Responses（REST+WS）、Anthropic Messages、Chat Completions、Images、Codex search、模型列表。无状态网关 + 双必需依赖：PostgreSQL 18（全部持久状态）+ Redis 8（实例发现心跳 + 短时验证码 + Responses 续接绑定 + Codex 会话簿 `codex:conv:*`/`codex:turn:*`，非缓存层）；跨实例失效走 NOTIFY `c3api_invalidate`。Beta 状态：schema/config 无迁移路径，升级=全新部署。
+自托管 AI 网关：单 Go 二进制（内嵌 React 控制台）统一暴露七种请求格式——OpenAI Responses（REST+WS）、Anthropic Messages、Chat Completions、Images、Codex search、模型列表（`/v1/models` + gemini 发现面 `/v1beta/models`、`/v1beta/models/{model}`）、Gemini（`/v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens`）。无状态网关 + 双必需依赖：PostgreSQL 18（全部持久状态）+ Redis 8（实例发现心跳 + 短时验证码 + Responses 续接绑定 + Codex 会话簿 `codex:conv:*`/`codex:turn:*`，非缓存层）；跨实例失效走 NOTIFY `c3api_invalidate`。schema/config 无迁移路径，升级=全新部署。
 
 ## STRUCTURE
 
@@ -34,14 +34,16 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 
 | 任务 | 位置 |
 |---|---|
+| gemini 作为**客户端**（原生直通 `:generateContent` / `:streamGenerateContent` / `:countTokens` + 发现面 `GET /v1beta/models[/{model}]`） | `internal/proxy/gemini.go`（鉴权归一 + 读后处理 + 帧编码唯一）→ `internal/proxy/caller_gemini.go`（`geminiNativeCaller`：零转换直通，复用 `geminiUpstreamPath`/`stripGeminiEnvelope`/`geminiUsage`/`geminiFrameWriter` + `p.rawJSON`（非流式）/`p.clients.RawPost`（流式；`handleGeminiCountTokens` 也在这里——**不计费**、走 failover 骨架、fail-closed 计数见 `cap_count_tokens_unsupported`（日志值仍是 `count_tokens_unsupported`））→ `internal/proxy/gemini_models.go`（发现面，与 `/v1/models` 共用 `lookupGroupModels` 的内存快照数据源）→ 车道优先级沿用 `caller.go` 的「直连优先、`convertedRoute` 只补差」（有 gemini 模板 ⇒ 直通；只有 `gemini_to_*` 方向 ⇒ 转换，日志字段 `gemini_lane=native|converted`） |
+| gemini 作为**上游**（chat/resp/mess → gemini） | `internal/domain/upstream_paths.go`（`ExpandUpstreamPath` 单一展开器）→ `internal/protoconv/gemini_req.go`（请求构造器）+ `gemini_source.go`（响应源适配器）→ `internal/proxy/caller_converted.go`（两条 gemini 传输分支：`x-goog-api-key` / `alt=sse` / 出网前剥离 model+stream） |
 | 改 AI 格式路径 | `internal/proxy/forward_*.go`(HTTP 面) → `caller_*.go`(上游策略) → `pipeline.go`(守卫骨架) |
-| 协议转换 | `internal/protoconv`（六方向：chat↔resp/mess 四方向 + mess→chat / resp→chat；请求侧全字节级，响应侧除 chat→resp 外是 map-based） |
+| 协议转换 | `internal/protoconv`（十二方向：chat↔resp/mess 四方向 + mess→chat / resp→chat + gemini→chat / gemini→resp / gemini→mess + gemini 作为**上游**的三个源 **chat→gemini / resp→gemini / mess→gemini**；请求侧全字节级，响应侧除 chat→resp 外是 map-based；gemini 请求侧是**一次映射遍历 + 每目标一个发射器**，gemini 作上游侧是**一个共享构造器（`gemini_req.go`）+ 每源一个适配器**（响应侧同理：`gemini_source.go` 共享源解码 + 每客户端一个摆放/流式叶子）） |
 | 上游客户端/鉴权注入 | `pkg/aiclient`（Factory 双缓存；`rawPostCT` 收 `in http.Header` 走 `RelayHeaders`，唯一剔除清单在 `relay.go` 的 `relayDeny`） |
-| 出站请求修饰（custom `request_patch`） | `internal/domain/request_patch.go`(唯一解析/Canonical) + `request_patch_headers.go`(头/body 选择判据，三面唯一实现) + `request_patch_apply.go`(body 执行器) → `internal/proxy/request_patch.go`(Selection 投影/WS hook/WARN 单一实现+probe 注入构造) → `pkg/aiclient`(decorate 缝) → `internal/probe`(5 个工厂调用，经 domain 核心与注入的 `PatchWarn`) |
+| 出站请求修饰（custom `request_patch`） | `internal/domain/request_patch.go`(唯一解析/Canonical) + `request_patch_headers.go`(头/body 选择判据，三面唯一实现) + `request_patch_apply.go`(body 执行器) → `internal/proxy/request_patch.go`(Selection 投影/WS hook/WARN 单一实现+probe 注入构造) → `pkg/aiclient`(decorate 缝) → `internal/probe`(6 个工厂调用，经 domain 核心与注入的 `PatchWarn`) |
 | 新增管理端点 | `openapi/openapi.yaml` → 重生成 → `internal/handler/*.go` 实现 → `web` 跑 `pnpm gen:api` |
 | 扣费链路 | `internal/proxy/pipeline.go`(guardPipeline：`ResolvePayer` 入口决议 → `rm.payerID` 唯一写点) → `internal/proxy/forward.go`(logWithCtx 出生盖章：`payer_kind/payer_id` + `billed` 定态；routeLog 分表路由) → `internal/repository/billing_cursor.go`(游标消费) → `internal/billing`(Cost 纯函数 / Balances 双域快照) + `internal/repository/billing_settle.go`(三车道语句化结算 balance/fefo/org) |
 | 组织 owner 面 | `openapi/openapi.yaml`(tag=org) → `internal/handler/org/`(第 6 个生成包，整组 `RequireOrgOwner`；`/api/user/me/*` 在 user tag) → `internal/service/org_owner.go`·`org_transfer.go`·`org_invites.go` → `internal/repository/org_*_repo.go`；成员资格是 `internal/auth` 的**独立快照**（不进 `UserSnapshot`），写命令在事务内二次校验 owner |
-| 定价 | `internal/pricing`（换算系 ×1e5 与 ×1e11 禁混用） |
+| 定价 | `internal/pricing`（金额单位常量唯一在 `domain.MoneyUnitsPerUSD` = 1e-9 USD；`×1e15` 只属于价/1M 的存储精度，bp 换算是 `×1e4`——三套比例禁混用，见 `internal/pricing/AGENTS.md`） |
 | 用量/统计（写侧） | `internal/usage`：`usage_logs` 唯一写点 `InsertBatch` + 日分区 + watermark 离线聚合；stats-agg 每周期**同一事务**写三张桶 `usage_stats` / `usage_entity_stats` / `usage_org_group_hourly`（小时存、日读） |
 | 统计面/报表（读侧，**K15–K18**） | 只读**聚合桶**（不触达 `usage_logs`）：`internal/repository/stat_org_query_repo.go`（org/key 报表）·`stat_repo.go`/`stat_entity_agg.go`（cube/entity 写侧）·`org_reports_repo.go`（对账）→ `internal/service/stat.go`·`org_reports.go`（**唯一窗口入口 `orgReportWindow`**，上限 = 运行时 `usage.stats_retention_days`）→ `internal/handler/stat.go`·`organization_reports.go` + `handler/org/api_reports.go` + `handler/user/stats.go` → `web` 统计页（选择器从 capabilities 的 `max_days` 派生）。**K15 只读聚合桶 / K16 维度预算（单桶≤2 维、高基数不互交、新桶必须登记+基数用例）/ K17 窗口来自配置 / K18 不回填**；**新增一个统计切片要改哪些文件（读切片 ≈12–16 / 新桶表 ≈23）、门禁地图与分区固定税**见 `internal/usage/AGENTS.md`「统计面设计原则」节 |
 | 规则/限流/选号 | `internal/rule` + `internal/scheduler` |
@@ -54,12 +56,12 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | `guardPipeline` | method | internal/proxy/pipeline.go:43 | auth→quota→余额预检→两级并发门→限流 骨架 |
 | `handleFormat` | method | internal/proxy/caller.go:126 | 4 种 REST 格式共享入口（scanKeys 单遍提取） |
 | `UpstreamCaller` | iface | internal/proxy/caller.go:98 | 一格式一实现； owns 记录/failover 分类 |
-| `RequestPatch` / `TemplateUpstream` | struct | internal/domain/request_patch.go / request_patch_headers.go / template_upstream.go | custom 出站修饰值类型（头 + 七键 body 面）+ **数据面执行核心**（`RequestPatchHeaderLayers`/`ApplyRequestPatchHeaderLayers`/`RequestPatchHeaderDecorator`/`RequestPatchFormat`/`ApplyRequestPatch`，HTTP/WS/probe 三面唯一实现）；`ParseRequestPatch` 唯一 wire 入口；快照里只读共享指针 |
+| `RequestPatch` / `TemplateUpstream` | struct | internal/domain/request_patch.go / request_patch_headers.go / template_upstream.go | custom 出站修饰值类型（头 + 八键 body 面）+ **数据面执行核心**（`RequestPatchHeaderLayers`/`ApplyRequestPatchHeaderLayers`/`RequestPatchHeaderDecorator`/`RequestPatchFormat`/`ApplyRequestPatch`，HTTP/WS/probe 三面唯一实现）；`ParseRequestPatch` 唯一 wire 入口；快照里只读共享指针 |
 | `headerDecorator` / `bodyPatch` / `wsHeaderDecorator` / `wsClientFrameHook` / `PatchWarnFunc` | func/method | internal/proxy/request_patch.go | Selection 形态薄适配（判据全在 domain）+ proxy 独有 WARN 单一实现：`emitBodyPatchWarn` + `bodyPatchWarnGate`（template+format 1min）+ 导出 `PatchWarnFunc(log)` 供 probe 注入；无配置 nil/原切片（生产口径 0 alloc，有配置 forced-escape 48B/1） |
 | `decorate` 参数 | param | pkg/aiclient/aiclient.go / responses_ws.go | 6 个 HTTP 出站方法 + `ResponsesWSDial` 的装饰缝：在网关默认头之后、强制 `Del Accept-Encoding` 之前执行（nil = 快路径） |
 | `digestTemplateUpstream` | func | internal/scheduler/static_key.go | `TemplateUpstream`（Paths + Patch）合并进既有 32B 摘要槽（tplDigests 仍 5 项，planKey 392B 不变） |
 | `relayWS` / `wsRelayTransport` | method/iface | internal/proxy/ws_relay.go:54/:35 | WS 双向中继合一；5 方法隔离 responses vs codex |
-| `ConvertRequest`/`StreamMapper` | func/struct | internal/protoconv/protoconv.go | 请求转换六方向分发；流式逐帧零分配映射（chat 源两方向的帧由 `chat_stream.go` 自解析） |
+| `ConvertRequest`/`StreamMapper` | func/struct | internal/protoconv/protoconv.go | 请求转换十二方向分发；流式逐帧零分配映射（chat 源两方向 + gemini 的帧由 `chat_stream.go`/`gemini_chat_stream.go`/`gemini_resp_stream.go`/`gemini_mess_stream.go`/`resp_gemini_client_stream.go`（resp 客户端）/`mess_gemini_client_stream.go`（mess 客户端）自解析；`Map` 的 resp/mess 具名分派**必须在** `Target()==Gemini` 早返回之前） |
 | `Factory` / `rawPostCT` | struct/method | pkg/aiclient/aiclient.go | 模板级客户端缓存+URL 缓存；HTTP 面走 `RelayHeaders`（default-allow + `relayDeny`） |
 | `Relay`/`InferEventName` | func | pkg/sserelay/relay.go | 池化 SSE 中继；inLine 续片状态机 |
 | `Codex` | struct | internal/sdkbridge/codex.go:27 | codex SDK 适配：账号级缓存+fatal 回调+轮换；出站走 `egress.Client.Codex`（关自动 gzip）。有对话标识 → SDK 会话簿（`proxy.Deps.Conversations`，`codexRequestPrep`/`dialCodexWS`）合成身份，否则槽位身份（`Selection.IdentityFor`）；SDK 本地拒绝 `ErrInvalidRequestBody` → 客户端 400（`codex_local_reject.go`） |
@@ -69,7 +71,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 
 ## CONVENTIONS
 
-- **字节级(gjson)边界按请求/响应分开看**：**请求侧六方向全部字节级**（`internal/protoconv/req_fast.go` 的 `chatToMessRequest`/`messToRespRequest`/`respToMessRequest`，`chat_resp.go` 的 `chatToRespRequest`，`mess_chat_req.go` 的 `messToChatRequest`，`resp_chat_req.go` 的 `respToChatRequest`）；**响应侧只有 chat→resp 字节级**（`respToChatResponse`），`respToMessResponse`/`messToRespResponse`/`messToChatResponse`/`chatToMessResponse`/`chatToRespResponse` 仍是 `decodeObj` 的 map-based——响应侧不对称是有意的，别"统一"
+- **字节级(gjson)边界按请求/响应分开看**：**请求侧十二方向全部字节级**（`internal/protoconv/req_fast.go` 的 `chatToMessRequest`/`messToRespRequest`/`respToMessRequest`，`chat_resp.go` 的 `chatToRespRequest`，`mess_chat_req.go` 的 `messToChatRequest`，`resp_chat_req.go` 的 `respToChatRequest`，`gemini_in.go` 的**一次映射遍历** + `gemini_chat_req.go` 的 `geminiChatSink` / `gemini_resp_req.go` 的 `geminiRespSink` / `gemini_mess_req.go` 的 `geminiMessSink`，以及反向共用的 `gemini_req.go` 构造器 + `chat_gemini_req.go` / `resp_gemini_req.go` / `mess_gemini_req.go` 三个源适配器）；**响应侧只有 chat→resp 字节级**（`respToChatResponse`），`respToMessResponse`/`messToRespResponse`/`messToChatResponse`/`chatToMessResponse`/`chatToRespResponse` 仍是 `decodeObj` 的 map-based——响应侧不对称是有意的，别"统一"
 - **chat 源两方向（mess→chat / resp→chat）的丢弃必须计数**：内容模型判 `polDrop` 的块（document 非纯文本源、search_result、redacted_thinking、file 图片、input_file、加密思考）在转换里走 `noteReqDrop(dir, field)` / `noteRespDrop(dir, field)`（**按面选入口**：请求转换文件用前者、响应转换文件用后者），键是 `"<方向>|<面>|<字段>"`（面 ∈ `req`/`resp`）；有状态字段（`previous_response_id` 等）判 `polReject`，**整请求 400**，不许静默丢
 - **方向命名双轨**：`ProtocolConvertXToY`=客户端说 X 上游说 Y；转换函数按数据流命名(`respToChatResponse`)
 - **base_url 可带协议前缀**（如 `/zen`），但拒绝以 `/v1` 结尾（防 `/v1/v1/...` 404）；openai 族自动补 `/v1`
@@ -77,12 +79,17 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 - **测试**：testify **只 require 不 assert**；PG 测试真实 PostgreSQL（pgxmock 仅 5 个遗留/冒烟文件勿扩展：repository_test/rule_repo_test/pg_account_groups_test/signup_bootstrap_pg_test/notify publisher）；全仓 `t.Parallel()`=0 串行；固定 `time.Date(2026,8,...)` 注入时间；channel 屏障替代 sleep（参考 codex_test.go runWave）
 - **出站请求修饰（custom `request_patch`）= 可信配置面，不是入站透传**：`relayDeny` 只剔除客户端入站头；`request_patch` 执行在它之后（出网前最后一步），可覆盖网关默认头与 JSON body，唯一硬边界是出站 `Accept-Encoding`（保存期 400 + 运行期跳过——上游响应必须是明文，否则 relay/usage/转换静默拿压缩字节）。`{api_key}` 只在 header 值展开、来自当次 attempt 原始 cred（failover 每 attempt 重算）、**永不写日志/err/usage、GET 原样回显占位符**；无配置必须零新增分配（helper 返回 nil/原切片）。改出站调用点必须同步 AST 门禁（`egress_call_sites_gate_test.go` / `relayws_call_sites_gate_test.go`）。三面判据/执行核心唯一在 `internal/domain/request_patch_headers.go`（proxy/probe 禁止复制）；body sjson 残余失败 WARN 也只有一个实现（`emitBodyPatchWarn` + 共享 `template_id+format` 限频表），probe 经组合根注入 `proxy.PatchWarnFunc(log)`、自身不 import logx/不写日志。分配验收按 **forced-escape 口径**（生产路径有配置 48B/1 alloc、无配置 0；`BenchmarkRequestPatchConfiguredHeader` 的 +1 alloc 是跨包内联边界 artifact，不作回归口径）。
 - **前端**：pnpm only（本机须 `--config.node-linker=hoisted`）；schema.d.ts 由 `pnpm gen:api` 生成禁手改
+- **金额单位（spec money-unit-scale）：最小金额单位 = 1e-9 USD，常量唯一在 `domain.MoneyUnitsPerUSD`**（`1 USD = 1e9` 单位 = 100 分 × `MoneyUnitsPerCent`）。历史名字 `*_millis`/`*_milli`/`credit_milli` 与「毫分」措辞一律**按新单位解读**（列名不改，改列名是另一件事）。四条硬约束：
+  1. **禁止**在任何包内再写 `1e5`/`100_000` 做金额换算（USD ↔ 单位只走 `internal/httpface/convert.go` 的 `USDToUnits`/`UnitsToUSD`；前端只走 `web/src/components/fmt.ts`）。A4 门禁用 grep 钉住。
+  2. **单位变更只能走迁移**（`internal/db/migrate/migrations/NNNN_*`，一条 SQL 把每个金额列 ×N），**禁止**进程内启动期缩放或读路径乘系数——两个实例用不同系数读同一行就是静默错账。
+  3. **金额变更必须停机滚升**（`replicas=0` → 等心跳过期 → `helm upgrade` → 恢复）；`migrate.NeedsZeroInstances()` + `-migrate up` 的 preflight 会拒绝有心跳实例时的升级（详见 `deploy/helm/README.md` 与 `internal/db/migrate/AGENTS.md`）。迁移 Job 的 ceiling 按**数据量**定，不按「卡锁」定：0016 是单事务全表 UPDATE，1e6 行 `usage_logs` 实测 545/634 s（空闲实例）到 1083/1105 s（实例仍在清理上一轮死元组时），预算按 **545–1105 s/1e6 行**，默认 `migrations.job.activeDeadlineSeconds=3600` 在**最差**速率下覆盖 ~3.3e6 行、最好速率下 ~6.6e6 行（CLI 自己的 2h 上限对应 ~6.5e6–1.3e7 行），大库 `--set migrations.job.activeDeadlineSeconds=<更大>`；超时**只回滚不半缩放**，脚本契约 `verify-helm-render.sh` 的 l) 钉住下限。
+  4. **倍率是 basis points 的业务语义（`×1e4`，10000 = ×1）与最小金额单位无关**；`0 < 倍率 < 0.0001` 无法用 bp 表示 ⇒ 400（`httpface.NormalToMultBPChecked`），**不得**静默舍成 0（0 = 免费）。
 - **commit**：标题一行英文(conventional 前缀)+正文中文；不擅自 push
 
 ## ANTI-PATTERNS（本项目明令禁止）
 
 1. 业务代码直接 import zap——日志只走 `pkg/logx`（logx.go:5）
-2. 网关做**配置驱动**的「客户端头→上游头」映射——透传 = default-allow + 全仓唯一一份 `relayDeny`（详见 `pkg/aiclient/relay.go`，不可被配置穿透，扩容须过同级评审）；必剔 `Authorization`/`X-Api-Key`/`Cookie`/`Accept-Encoding`（凭据/跨租户态/gzip 漏计费）与入站足迹族（`X-Forwarded-*`/`Forwarded`/`Via` 等——描述**入站**连接，网关亦不追加自身观测；写清单须用规范形 `X-Real-Ip`/`Cf-Connecting-Ip`/`True-Client-Ip`，常见写法能编译但永不命中）及 `Expect`（入站 100-continue 协商，客户端可注入的延迟放大器）/`X-Request-Id`（网关自己写过，递上游=泄漏内部关联 id 或让客户端注入未校验值）。deny-list 不是安全边界（`X-Client-IP` 等自定义键照旧达上游，不得宣传为「防 IP 泄漏」）。codex WS 面不喂任何客户端头（握手头仅来自 SDK，spec §12）。**例外边界**：custom 模板的 `request_patch` 是可信配置面的出站声明（不读客户端输入、无 passthrough 规则），执行在 `relayDeny` 之后，不属于本条禁止的「客户端头→上游头映射」（见 #12）。
+2. 网关做**配置驱动**的「客户端头→上游头」映射——透传 = default-allow + 全仓唯一一份 `relayDeny`（详见 `pkg/aiclient/relay.go`，不可被配置穿透，扩容须过同级评审）；必剔**凭据组四种写法** `Authorization`/`X-Api-Key`/`X-Goog-Api-Key`/`Cookie`（凭据/跨租户态）+ `Accept-Encoding`（gzip 漏计费）与入站足迹族（`X-Forwarded-*`/`Forwarded`/`Via` 等——描述**入站**连接，网关亦不追加自身观测；写清单须用规范形 `X-Real-Ip`/`Cf-Connecting-Ip`/`True-Client-Ip`，常见写法能编译但永不命中）及 `Expect`（入站 100-continue 协商，客户端可注入的延迟放大器）/`X-Request-Id`（网关自己写过，递上游=泄漏内部关联 id 或让客户端注入未校验值）。凭据组**只能靠这份清单收口**：gemini 面的 `normalizeGeminiAuth` 只覆盖 `/v1beta/*`，非 gemini 路由上没有第二道删除（`X-Goog-Api-Key` 就是这样漏了整整一个切片）。deny-list 不是安全边界（`X-Client-IP` 等自定义键照旧达上游，不得宣传为「防 IP 泄漏」）。codex WS 面不喂任何客户端头（握手头仅来自 SDK，spec §12）。**例外边界**：custom 模板的 `request_patch` 是可信配置面的出站声明（不读客户端输入、无 passthrough 规则），执行在 `relayDeny` 之后，不属于本条禁止的「客户端头→上游头映射」（见 #12）。
 3. 未知账号类型静默 fallback 到 api_key——显式报错（forward.go:736）
 4. 裸写 scheduler 已发布快照视图——必须 copy-modify-Store（scheduler.go:921）；disabled 账号不得被在途事件复活
 5. 响应后副作用跑在请求 ctx 上——NOTIFY 发布/规则重载必须 `context.WithoutCancel`；但裸 WithoutCancel 无界，本地 Apply 包 30s 超时（setting.go:79）
@@ -126,6 +133,10 @@ TEST_DATABASE_URL="postgres://postgres:c3api@localhost:15432/postgres?sslmode=di
 
 # 压测三件套
 go run ./tools/fakeupstream -addr :9100 -chunks 100 -latency 20ms
+# 该桩同时模拟 chat/responses/messages/images 与 **gemini 原生端点**
+# （`[v1beta/]models/{model}:generateContent|:streamGenerateContent|:countTokens`；
+# 流式恒带 `?alt=sse` 时回 SSE 帧、否则回官方 JSON 数组；countTokens 回确定性
+# `{"totalTokens":N}`；注入面认 `Authorization`/`x-api-key`/`X-Goog-Api-Key` 三类凭据头）
 go run ./tools/loadtest/setup -addr http://127.0.0.1:8080 -admin-jwt <platform_admin JWT> -upstream http://127.0.0.1:9100 -users 5000 -accounts 5000 -groups 20 -keys-out keys.txt
 go run ./tools/loadtest -mode stream -addr http://127.0.0.1:8080 -key ck-xxx -concurrency 10000 -duration 5m
 

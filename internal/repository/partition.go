@@ -41,7 +41,7 @@ import (
 //   - usage_entity_stats 实体小时卷积（分区键 bucket_time——小时桶聚合；默认
 //     180 天保留，与 usage_stats 共用 StatsRetentionDays；
 //     v2.1：实体视角专属卷积表）
-//   - usage_org_group_hourly 组织×分组×UTC 小时卷积（P5，0020；分区键
+//   - usage_org_group_hourly 组织×分组×UTC 小时卷积（P5，0021；分区键
 //     bucket_time；默认 180 天保留，与 usage_stats/usage_entity_stats 共用
 //     StatsRetentionDays。父表由迁移建、分区由本文件补建——它不是 bootstrap-only
 //     的边界内表，故没有 id 列/专用序列：业务键 (org_id,bucket_time,group_id)
@@ -158,14 +158,15 @@ var usageLogColumnDefs = []string{
 	`price_cache_creation_millis bigint NULL`,
 	// 统一计费模型功能调用分量（spec 2026-08-13）：call_count 功能调用计数
 	// （图片生成 = 张数/data 长/completed 事件数、search = 1；不入 TotalTokens）
-	// + price_per_call_millis 按单元价快照（**毫分/单元**——search 每次/图片每张，
-	// 例外于本表其余 price_*_millis 列的"毫分/1M tokens"口径——per-call 计费
+	// + price_per_call_millis 按单元价快照（**单位/单元**——search 每次/图片每张，
+	// 例外于本表其余 price_*_millis 列的"单位/1M tokens"口径——per-call 计费
 	// 不走 /1e6 除法，spec §4.2 例外说明）。原图片 6 专列已删（image token 并
-	// 入 input/output_tokens——TotalTokens 口径不变）。
+	// 入 input/output_tokens——TotalTokens 口径见 buildLog，即 gross 输入 + 输出；
+	// 本 DDL 只提供列，不承载口径）。
 	`call_count bigint NOT NULL DEFAULT 0`,
 	`price_per_call_millis bigint NULL`,
 	`cost bigint NOT NULL DEFAULT 0`,
-	// raw_cost（spec 2026-08-18）：乘倍率前的原始成本（毫分）——免费组
+	// raw_cost（spec 2026-08-18）：乘倍率前的原始成本（单位）——免费组
 	// cost=0 但 raw 有值（"实际消耗"可见）；历史行/缺省 = 0（fresh setup
 	// 不迁移）。
 	`raw_cost bigint NOT NULL DEFAULT 0`,
@@ -177,7 +178,7 @@ var usageLogColumnDefs = []string{
 	// 扣费事务内原子标记，或关闭计费/匿名行的出生吸收态）。
 	`billed boolean NOT NULL DEFAULT false`,
 	// 供应商收益快照（spec 2026-10-09 §3.3）：三列——归属 uid 快照（请求时点，
-	// NULL = 平台自有/未归属）、收益额快照（毫分）、记账游标（出生定态）。
+	// NULL = 平台自有/未归属）、收益额快照（单位）、记账游标（出生定态）。
 	// **无 supplier_share_bp**（分成率不落列，§2.3）。新列仅全新部署（分区表
 	// 首次创建）时建立——升级路径见 §3.3，已装库不补齐（beta 哲学）。
 	`supplier_user_id bigint NULL`,
@@ -208,17 +209,17 @@ var usageLogCacheTTLDDLs = []string{
 	"ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS price_cache_creation_1h_millis bigint NULL",
 }
 
-// usageLogPayerDDLs usage_logs 的 0017 增量列（**test/bootstrap-only**）。
+// usageLogPayerDDLs usage_logs 的 0018 增量列（**test/bootstrap-only**）。
 //
 // 同 usageLogCacheTTLDDLs 判例（0015）：冻结的 usageLogColumnDefs 是 0001 的生成器
-// 输入，0017 的两列由这两条幂等 ALTER 在 bootstrap 建表后补——测试夹具会
+// 输入，0018 的两列由这两条幂等 ALTER 在 bootstrap 建表后补——测试夹具会
 // `DROP SCHEMA` 重建（pg_image_logcols_test 等），缺这组就是写入面 42703
 // （buildUsageLogCreate 恒显式 SetNillable 两列）。文本与
-// 0017_usage_log_payer.up.sql 逐字同源（唯一差异是 IF NOT EXISTS），锚在
+// 0018_usage_log_payer.up.sql 逐字同源（唯一差异是 IF NOT EXISTS），锚在
 // TestUsageLogBootstrapAltersMatchMigrations。
 //
-// 为什么**不带** 0017 的 CHECK 约束：约束是**迁移专属**的形状（NOT VALID 建、
-// VALIDATE 在 0018）；bootstrap 只负责「建表即可写入」的列形状，否则自举库与迁移
+// 为什么**不带** 0018 的 CHECK 约束：约束是**迁移专属**的形状（NOT VALID 建、
+// VALIDATE 在 0019）；bootstrap 只负责「建表即可写入」的列形状，否则自举库与迁移
 // 库会在约束状态上分叉（convalidated 判据会被自举悄悄改变）。
 var usageLogPayerDDLs = []string{
 	"ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS payer_kind character varying(8) NULL",
@@ -226,7 +227,7 @@ var usageLogPayerDDLs = []string{
 }
 
 // UsageLogExpandAlterGroup 一个「迁移版本 → 该版本给 usage_logs 加列的 bootstrap-only
-// 幂等 ALTER 组」。Version 让「迁移 ↔ 运行时」互锁能逐版本分组锚定（0015、0017
+// 幂等 ALTER 组」。Version 让「迁移 ↔ 运行时」互锁能逐版本分组锚定（0015、0018
 // 各一组），从而 P3/P4 再加列时只追加一组、只改测试里的版本清单，不再改判据形状。
 type UsageLogExpandAlterGroup struct {
 	Version int64
@@ -237,7 +238,7 @@ type UsageLogExpandAlterGroup struct {
 // 新增一组 = 新迁移 + 这里追加一行（顺序即版本序，测试按版本号配对）。
 var usageLogExpandAlterGroups = []UsageLogExpandAlterGroup{
 	{Version: 15, DDLs: usageLogCacheTTLDDLs},
-	{Version: 17, DDLs: usageLogPayerDDLs},
+	{Version: 18, DDLs: usageLogPayerDDLs},
 }
 
 // UsageLogExpandAlters 按版本序导出全部 bootstrap-only 加列组（深拷贝），仅供
@@ -251,14 +252,14 @@ func UsageLogExpandAlters() []UsageLogExpandAlterGroup {
 	return out
 }
 
-// usageLogExpandIndexDDLs usage_logs 的**迁移后置**部分索引组（0018，**test/bootstrap-only**）。
+// usageLogExpandIndexDDLs usage_logs 的**迁移后置**部分索引组（0019，**test/bootstrap-only**）。
 //
 // 与 usageLogIndexDDLs 的分工是**通道**而不是风格：那份清单是冻结 0001 的生成器
-// 输入（checksum 漂移 = 所有已发布库启动门 NotReady），0017 之后新增的列/索引一律
+// 输入（checksum 漂移 = 所有已发布库启动门 NotReady），0018 之后新增的列/索引一律
 // 走「新迁移 + 本清单」。本组必须在 usageLogExpandAlterGroups（加列组）**之后**
-// 执行——0017 补列之后谓词 `payer_kind='org'` 才可解析（先建索引后补列 = 42703）。
+// 执行——0018 补列之后谓词 `payer_kind='org'` 才可解析（先建索引后补列 = 42703）。
 //
-// 文本与 0018_org_funds.up.sql 的同名语句逐字同源（唯一差异是 IF NOT EXISTS 与
+// 文本与 0019_org_funds.up.sql 的同名语句逐字同源（唯一差异是 IF NOT EXISTS 与
 // `public.` 前缀），锚在 internal/db/migrate 的 TestUsageLogOrgIndexMatchesBootstrap。
 var usageLogExpandIndexDDLs = []string{
 	`CREATE INDEX IF NOT EXISTS usagelog_org_unbilled_id ON usage_logs (id)
@@ -459,7 +460,7 @@ var usageStatsColumnDefs = []string{
 	`cache_read_tokens bigint NOT NULL DEFAULT 0`,
 	`cache_creation_tokens bigint NOT NULL DEFAULT 0`,
 	`cost bigint NOT NULL DEFAULT 0`,
-	// raw_cost（spec 2026-08-19）：乘倍率前的原始成本（毫分）——离线聚合
+	// raw_cost（spec 2026-08-19）：乘倍率前的原始成本（单位）——离线聚合
 	// SUM(raw_cost)（usage_logs 同源口径）；历史桶/缺省 = 0（fresh setup
 	// 不迁移，重算即填）。
 	`raw_cost bigint NOT NULL DEFAULT 0`,
@@ -533,8 +534,8 @@ var usageEntityStatsIndexDDLs = []string{
 }
 
 // usageOrgGroupHourlyColumnDefs 组织×分组×UTC 小时桶分区父表（usage_org_group_hourly，
-// 0020_org_reports，P5）的列定义（单一事实源：迁移 DDL 与本表 bootstrap 共用同一份列
-// 事实）。锚点：迁移侧 `TestOrgGroupHourlyTableIsPartitioned` / `Test0020UpDownSQLPinned`
+// 0021_org_reports，P5）的列定义（单一事实源：迁移 DDL 与本表 bootstrap 共用同一份列
+// 事实）。锚点：迁移侧 `TestOrgGroupHourlyTableIsPartitioned` / `Test0021UpDownSQLPinned`
 // （db/migrate）；真库逐字列集/PK 见 `TestOrgGroupHourlyDimensionWhitelist` 与
 // `TestStatsBucketDimensionBudget`（本包内部测试）。
 //
@@ -559,7 +560,7 @@ var usageOrgGroupHourlyColumnDefs = []string{
 // usageOrgGroupHourlyCreateDDL 分区父表建表语句（由列事实源生成；分区键
 // bucket_time ⇒ 每日一分区，保留期用 O(1) DROP 分区而不是有界 DELETE）。
 //
-// 两个外键保留 0020 的语义：组织/分组都是软删（行恒在）⇒ 非 NULL 的 id 必然满足
+// 两个外键保留 0021 的语义：组织/分组都是软删（行恒在）⇒ 非 NULL 的 id 必然满足
 // 外键；写侧只收真实分组行（`group_id IS NOT NULL`，见 aggOrgGroupHourlySQL）。
 // 表是 raw SQL 面、无 ent 实体；migrate hook 不会 diff 它（ent 不建它）。
 var usageOrgGroupHourlyCreateDDL = "CREATE TABLE usage_org_group_hourly (\n\t" +

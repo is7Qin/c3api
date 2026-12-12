@@ -127,7 +127,7 @@ go test -tags e2e -run '^TestBillingE2E$' ./tools/e2e -count=1 -v -timeout 900s
 ## 单进程全套（CI 形态）与分钟边界竞态（P1 fix2）
 
 - **CI 形态 = 单命令单进程全套**：`go test -tags e2e -count=1 -timeout 20m ./tools/e2e`
-  （6 个业务 e2e 同进程串行）。**不改为逐 Test 独立进程**——独立进程只降低分钟边界
+  （7 个业务 e2e 同进程串行）。**不改为逐 Test 独立进程**——独立进程只降低分钟边界
   竞态的触发概率，不消除 Test 内/产品视图内的竞态，还会掩盖真实缺口（诊断报告结论）。
 - P1 fix2 只做**测试侧结构性修复**（不弱化/不删断言、不用 sleep/重试掩盖）：
   `TestIntelligentRoutingE2E` 的 4a→4b 收敛链把两个质量镜像分开等待与断言
@@ -166,6 +166,12 @@ go test -tags e2e -run '^TestBillingE2E$' ./tools/e2e -count=1 -v -timeout 900s
 - 断言删除/改写白名单唯一事实源是 gate 源码 `assertionAllowedRemovals`（JSON 必须逐项一致），
   只允许作用于场景 `*_test.go`（harness/gate 文件不得自我豁免），每条须附 BASE evidence 且与
   被移除断言调用相关；「明显恒真/不可达补偿」会被反空断言/不可达检测拦下。
+- **期望值换算 = 改写，必须登记**：金额单位切片（spec money-unit-scale）把
+  `TestBillingE2E` 的 16 条期望值 ×10000（`$10` 余额 1,000,000 → 10,000,000,000 单位、
+  `cost 250` → `2,500,000`），断言体与语义一字未动但字面量进 AST 指纹 ⇒ 全部登记在
+  `assertionAllowedRemovals`（gate 源码注释里逐条说明）。**基线本身不重生成**
+  （`source_commit` 仍是 BASE、`tests` 面逐字节不变，重生成只多出白名单段）——下次改
+  单位/改价先问「这条期望值是从哪来的」，再决定「改场景」还是「登记改写」。
 - 反空断言检测是「明显恒真兜底」，不宣称机械完备；新增断言请写成有期望值的 require。
 
 ## 已知残余与人工清理（不宣称完备）
@@ -211,3 +217,13 @@ go test -tags e2e -run '^TestBillingE2E$' ./tools/e2e -count=1 -v -timeout 900s
 - **性能 1.3x 仅报告验收**（对比 06e21762 的 6 e2e 中位 294.77s），不进 CI 硬时间门禁；
   CI 只做功能 PASS。每 run 构建一次、无新增 sleep。
 - 不改生产代码/config schema；不新增外部 Go 依赖；testify 只用 `require`。
+
+## 场景清单增量（gemini 原生直通）
+
+- `gemini_native_e2e_test.go`（`TestGeminiNativePassthroughE2E`）：真实二进制 + 真实桩
+  进程对上 gemini 客户端面——`alt=sse` 帧数/末帧 `finishReason`+累计 usage、
+  `:countTokens` 的确定性 `totalTokens` 与**零 usage 行**、`X-Goog-Api-Key` 与
+  `Authorization` 等价、桩注入 400 的 google 信封与 `:countTokens` 原文透传。
+- 「零 usage 行」用**同 user 分片队列 FIFO** 证明（countTokens 之后再发一次计费调用，
+  等它的行落库后总数仍等于预期 ⇒ countTokens 若曾排队也早已落库），**不加 sleep**；
+  同理所有落库等待走 `pollUntil`。

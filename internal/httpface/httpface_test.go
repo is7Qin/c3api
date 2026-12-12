@@ -7,6 +7,7 @@ package httpface
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -142,5 +143,61 @@ func TestWriteServiceErrWindowFields(t *testing.T) {
 			require.Equal(t, http.StatusBadRequest, rec.Code)
 			require.Equal(t, tc.body, rec.Body.String(), "响应体必须逐字节精确")
 		})
+	}
+}
+
+// TestNormalToMultBPChecked 钉住「倍率能否用 1bp 表示」的唯一判据（spec
+// money-unit-scale §S3.3）：允许 0（免费）与 ≥0.0001，拒绝 0 < v < 0.0001。
+//
+// 为什么这条必须存在：无 error 通道的换算（已删除的 `NormalToMultBP`）把 `0.00004` 舍成 0，
+// 而 0 的语义是"整组免费"。
+// 用户实测正是这么踩到的——填 0.00004 期望"几乎免费"，得到"完全免费"，没有任何错误。
+// 七个写面全部改走 Checked 之后，这条用例是"判据只有一份"的锚。
+func TestNormalToMultBPChecked(t *testing.T) {
+	for _, tc := range []struct {
+		in   float64
+		want int
+	}{
+		{0, 0},          // 0 = 免费（合法）
+		{0.0001, 1},     // 1bp = 最小非零倍率
+		{0.0004, 4},     // 4bp
+		{0.04, 400},     // 用户实测档位（旧前端显示成 ×0.0）
+		{0.01, 100},     //
+		{1, 10000},      // ×1
+		{1.5, 15000},    //
+		{2.5, 25000},    // 采购成本倍率常见值
+		{10, 100000},    // 上限
+		{0.12345, 1235}, // 四舍五入到最近 bp（0.12345*10000 = 1234.5）
+	} {
+		got, err := NormalToMultBPChecked(tc.in)
+		require.NoError(t, err, "v=%v 必须可用 bp 表示", tc.in)
+		require.Equal(t, tc.want, got, "v=%v", tc.in)
+	}
+
+	// 0 < v < 0.0001：无法用 bp 表示 ⇒ 必须报错，绝不静默舍成 0。
+	for _, v := range []float64{0.00004, 0.00009, 1e-9, 4.9e-5} {
+		got, err := NormalToMultBPChecked(v)
+		require.ErrorIs(t, err, ErrMultiplierUnrepresentable, "v=%v 必须被拒", v)
+		require.Zero(t, got, "被拒时不得返回一个可用的 0（那就是静默免费）")
+	}
+
+	// 非数值（NaN/Inf）同样拒绝：它们乘出来是 NaN，落库前必须挡住。
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		_, err := NormalToMultBPChecked(v)
+		require.ErrorIs(t, err, ErrMultiplierUnrepresentable, "v=%v", v)
+	}
+
+	// 合法域内的取值是**显式期望值**（不再借已删除的 `NormalToMultBP` 当 oracle）：
+	// 判据只有一份，四舍五入到最近 bp 是既有存储口径，不因本次改动收紧。
+	for _, c := range []struct {
+		normal float64
+		bp     int
+	}{
+		{0, 0}, {0.0001, 1}, {0.04, 400}, {1, 10000}, {1.5, 15000},
+		{2.5, 25000}, {10, 100000}, {0.12345, 1235},
+	} {
+		got, err := NormalToMultBPChecked(c.normal)
+		require.NoError(t, err)
+		require.Equal(t, c.bp, got, "v=%v 必须四舍五入到最近 bp", c.normal)
 	}
 }

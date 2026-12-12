@@ -975,7 +975,7 @@ func TestPGSettlementFailureStates(t *testing.T) {
 
 // TestPGBillingChunkSyncCommitOffSmoke sync_commit 会话级让渡冒烟：SET
 // LOCAL synchronous_commit TO off 事务作用域生效（tx 内 current_setting=off）、
-// 连接归还即失效（tx 外回落库默认 on——零泄漏面）；结算事务含 SET LOCAL 首
+// 回滚后即失效（tx 外回到本用例设的**会话基线** on——零泄漏面）；结算事务含 SET LOCAL 首
 // 语句正常提交（SET 失败 = 回滚重放的安全缺省由既有回滚族覆盖）。
 func TestPGBillingChunkSyncCommitOffSmoke(t *testing.T) {
 	repos := newPGReposShared(t)
@@ -988,6 +988,13 @@ func TestPGBillingChunkSyncCommitOffSmoke(t *testing.T) {
 
 	// 事务作用域断言：独立连接手工复现结算事务首语句形态
 	conn := pgSharedConn(t)
+	// 会话基线显式钉成 on（确定性）：本用例只断言 SET LOCAL 不跨事务，而「tx 外
+	// 回落成什么」取决于**库默认值**——部署方把它设成 off（本机实测 off）时，原先
+	// 直接断言 `!= "off"` 的写法会常红。`pgSharedConn` 是独占连接（t.Cleanup 关闭，
+	// 不回流连接池）⇒ 会话级 SET 只影响本用例，且不掩盖被测不变量（重开事务再读
+	// 一次仍是 off 才能算泄漏）。
+	_, err := conn.Exec(ctx, `SET synchronous_commit TO on`)
+	require.NoError(t, err, "会话基线：synchronous_commit=on")
 	var setting string
 	tx, err := conn.Begin(ctx)
 	require.NoError(t, err)
@@ -997,7 +1004,9 @@ func TestPGBillingChunkSyncCommitOffSmoke(t *testing.T) {
 	require.Equal(t, "off", setting, "事务作用域内让渡生效")
 	require.NoError(t, tx.Rollback(ctx))
 	require.NoError(t, conn.QueryRow(ctx, `SELECT current_setting('synchronous_commit')`).Scan(&setting))
-	require.NotEqual(t, "off", setting, "连接归还即失效（tx 外回落库默认 on——零泄漏面）")
+	// 收紧成 Equal("on")：会话基线已由 :996 显式钉成 on，回滚后必须逐字回到它
+	// （`NotEqual("off")` 会让「回落成 auto/off 的兄弟值」也过——那就不是零泄漏了）。
+	require.Equal(t, "on", setting, "事务作用域外回到会话基线 on（SET LOCAL 不跨事务——零泄漏面）")
 
 	// 行为级冒烟：结算事务含 SET LOCAL 首语句正常提交
 	rows := fetchAllUnbilled(t, repos)

@@ -7,7 +7,7 @@ package repository
 // org_repo.go 是组织政策轴（spec 2026-12-12-org-shared-balance P1）的持久面：
 // 组织身份 / 成员 / 组织级分组授予 + 两个装载器。
 //
-// **raw SQL，无 ent 实体。** 理由与 0007/0009 同款：三张表是手写迁移 0016 建的
+// **raw SQL，无 ent 实体。** 理由与 0007/0009 同款：三张表是手写迁移 0017 建的
 // （引 ent schema 要重生成冻结的 0001，见该迁移文件头），而 `cmd.server` 的
 // 装配与 billing 的装载都只经 repository 的窄接口，不需要 ent 构建器。
 //

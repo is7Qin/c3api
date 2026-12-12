@@ -9,7 +9,7 @@
 // 本项目的能力范围内，而门禁/组装判断错了会静默清空配置或静默跳过 409 门。
 
 /**
- * custom 类型的逐格式路径键（与后端 service / openapi 键集合一致）。
+ * custom 类型的逐格式路径键（与后端 service / openapi 的**八键**集合一致）。
  *
  * 输入框里的值会**原样**拼到模板 base_url 之后（不做任何补全：写 chat/completions
  * 就打 /chat/completions，写 v1/chat/completions 就打 /v1/chat/completions）。
@@ -24,11 +24,37 @@ export const CUSTOM_PATH_FIELDS: { key: string; placeholder: string }[] = [
   { key: 'openai-search', placeholder: 'v1/alpha/search' },
   { key: 'openai-images.generations', placeholder: 'v1/images/generations' },
   { key: 'openai-images.edits', placeholder: 'v1/images/edits' },
+  // gemini 是唯一**带占位符**的键：模型名与动作都在路径里（后端
+  // `domain.ExpandUpstreamPath` 展开，`{action}` = generateContent /
+  // streamGenerateContent）。placeholder 仍是可直接照抄的相对尾段。
+  { key: 'gemini', placeholder: 'v1beta/models/{model}:{action}' },
 ]
 
 /** codex 号池类型：ext 的 codex_* 列组归属（PAT/OAuth 回显等）。 */
 export function isCodexCredentialType(credentialType: string): boolean {
   return credentialType === 'codex-oauth' || credentialType === 'codex-pat'
+}
+
+/**
+ * 静态通道的凭据类型：**恰好这三个**，多一个就等于把需要交换流程的类型当静态 key 用
+ * （后端 `CredentialType.UsesStaticKey()` 是权威定义，本常量是它的前端镜像）。
+ */
+const STATIC_KEY_CREDENTIAL_TYPES: readonly string[] = ['api_key', 'responses-special', 'custom']
+
+/**
+ * 凭据类型是否走**静态通道**（= 密钥可直接用于出站 `Authorization: Bearer`）。
+ *
+ * 静态通道 = 密钥直接可用；`codex-oauth`/`codex-pat`/`bps` 需要交换流程（SDK 登录 /
+ * BPS 设备码），拿不到可直接请求的 bearer，所以既不能替账号探测、也不能拿它拉上游
+ * 模型目录。判据的**唯一**前端实现就在这里：账号页的 `upstream_key` 必填门禁与模板页
+ * 的候选/上游来源都引用它，不在页面里各写一份（`node --test` 的形状哨兵盯着）。
+ *
+ * `null`/`undefined`（模板未解析、表单未选类型）一律 false：fail-closed，宁可不提供
+ * 上游来源，也不对不认识（或还没确定）的类型发请求。
+ */
+export function canFetchUpstreamModels(credentialType?: string | null): boolean {
+  if (credentialType == null) return false
+  return STATIC_KEY_CREDENTIAL_TYPES.includes(credentialType)
 }
 
 /**

@@ -402,6 +402,10 @@ func TestConvertedCodexStepIdentityDrivesWindow(t *testing.T) {
 	// windowSpan ∈ [48,96]（codexsdk/windowSpan），100 次成功推进必跨至少一窗。
 	const n = 100
 	for i := range n {
+		// **非流式**请求（BASE 原形，P7 评审 #1）：本用例钉的是非流式 codex 聚合
+		// 路径上的身份/退休推进（codex_responses_http.go 的 StepIdentity 调用点），
+		// 而 A9 的流式面另有 `TestConvertedCodexIncompleteStepsIdentity` 覆盖
+		// ——改成流式会让这条既有覆盖归零。
 		rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`, nil)
 		require.Equal(t, http.StatusOK, rec.Code, "第 %d 次请求 body=%s", i, rec.Body.String())
 	}
@@ -411,6 +415,52 @@ func TestConvertedCodexStepIdentityDrivesWindow(t *testing.T) {
 		seen[gjson.GetBytes(upc.body(i), "client_metadata").Get("x-codex-window-id").String()] = struct{}{}
 	}
 	require.GreaterOrEqual(t, len(seen), 2, "成功轮推进 → window_id 递增（未推进则恒为同一值）")
+}
+
+// TestConvertedCodexIncompleteStepsIdentity spec gemini-to-resp §6.3 的**连带面**
+// （P5 B#5，显式裁决 + 钉住）：`StepIdentity` 的门是 `err == nil && usageTaken`，
+// 而 `usageTaken` 现在也会被 `response.incomplete` 置位 ⇒ **流式截断轮同样推进
+// 身份/轮次**（此前视为"没拿到用量"⇒ 不推进）。
+//
+// 语义上这是对的：§3.3 的顺序契约要求的是「relay 读到**终态**」，不是「读到成功
+// 终态」；incomplete 是上游明确宣告的终态（带这一轮唯一的 usage），与把「上游断流
+// 无终态」当失败收口（那条仍不推进，见同文件 `terminalCloseOut` 之前的截断判定）
+// 是两件事。若未来把门收回 `Completed` 单条，本用例会红（window 恒为初始值）。
+func TestConvertedCodexIncompleteStepsIdentity(t *testing.T) {
+	up, upc := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{
+		convCodexRespCreated, convCodexRespDelta, convCodexRespIncomplete,
+	}})
+	defer up.Close()
+	tpl := &domain.Template{
+		ID: 1, Name: "t", BaseURL: "",
+		CredentialType:   credential.TypeCodexOAuth,
+		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses},
+		Models:           []string{"gpt-4o"},
+	}
+	accs := map[int64][]*domain.Account{10: {{
+		ID: 10, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "",
+		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1,
+		MaxConcurrency: 1, // 单槽：window 槽位推进才可观测
+		Ext:            codexOAuthExt(10, "at-10", "rt-10"),
+	}}}
+	key := activeKey(1, 1, 10)
+	key.ProtocolConverts = []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}
+	p := newConvertedCodexTestProxyAccs(t, accs, key, up.URL)
+
+	const n = 100 // windowSpan ∈ [48,96]：100 轮必跨至少一窗
+	for i := range n {
+		// **流式**请求：A9 的 usage 门与 StepIdentity 都在流式收尾路径上
+		// （非流式 codex 车道是另一条聚合路径，见报告影响面）。
+		rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`, nil)
+		require.Equal(t, http.StatusOK, rec.Code, "第 %d 次请求 body=%s", i, rec.Body.String())
+	}
+	require.Equal(t, n, upc.callsN())
+	seen := map[string]struct{}{}
+	for i := 0; i < upc.callsN(); i++ {
+		seen[gjson.GetBytes(upc.body(i), "client_metadata").Get("x-codex-window-id").String()] = struct{}{}
+	}
+	require.GreaterOrEqual(t, len(seen), 2,
+		"incomplete 终态也推进身份（门收回 Completed 单条 ⇒ window 恒为初始值）")
 }
 
 // newConvertedCodexTestProxyAccs 单槽/自定义并发变体（成功轮推进用例用）：
@@ -440,4 +490,36 @@ func newConvertedCodexTestProxyAccs(t *testing.T, accs map[int64][]*domain.Accou
 	failure := sdkbridge.NewFailureHandler(sdkbridge.FailureDeps{Store: store, Failer: sched, Log: nil})
 	codex := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{})
 	return New(cfg, sched, rec, clients, auth, nil, nil, nil, Deps{Codex: codex})
+}
+
+// convCodexRespIncomplete 终态为 response.incomplete 的 codex 事件（流式截断：
+// 上游把 usage 挂在这个终态事件上，之后不再有 completed）。
+const convCodexRespIncomplete = `{"type":"response.incomplete","response":{"id":"resp_cc","object":"response","status":"incomplete","model":"gpt-5.6","incomplete_details":{"reason":"max_output_tokens"},"usage":` + convCodexRespUsage + `}}`
+
+// TestConvertedCodexIncompleteUsageRecorded spec gemini-to-resp §6.3（A9 第二车道）：
+// `response.incomplete` 是终态，它的 usage 是这一轮**唯一**的用量——codex HTTP 车道
+// 的 it/ot 必须非零（修复前 `info.Completed` 单条判据会把它整条漏掉，等于计 0）。
+func TestConvertedCodexIncompleteUsageRecorded(t *testing.T) {
+	up, upc := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{
+		convCodexRespCreated, convCodexRespDelta, convCodexRespIncomplete,
+	}})
+	defer up.Close()
+	store := &captureLogStore{}
+	p, _ := newConvertedCodexTestProxy(t, credential.TypeCodexOAuth,
+		map[int64]*domain.AccountExt{10: codexOAuthExt(10, "at-10", "rt-10")},
+		up.URL, nil, []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}, store)
+
+	rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`, nil)
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	require.Equal(t, 1, upc.callsN())
+
+	require.NoError(t, p.rec.Close(context.Background()))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1, "用量必须落账")
+	// 记账口径：InputTokens 是**净额**（10 - cached 2 - cache_write 4），输出原样。
+	require.EqualValues(t, 4, store.logs[0].InputTokens, "incomplete 的 input 必须落账（净额）")
+	require.EqualValues(t, 2, store.logs[0].CacheReadTokens)
+	require.EqualValues(t, 4, store.logs[0].CacheCreationTokens)
+	require.EqualValues(t, 20, store.logs[0].OutputTokens, "incomplete 的 output 必须落账")
 }

@@ -43,19 +43,19 @@ func toolBillingPrices(t *testing.T) map[string]*domain.PriceEntry {
 	}
 }
 
-// --- #20 工具分量聚合（2×web 1000 + 1×file 250 = 2250） ---
+// --- #20 工具分量聚合（2×web 1e7 + 1×file 2.5e6 = 2.25e7） ---
 
 func TestApplyBillingToolCallComponent(t *testing.T) {
 	p := toolTestProxy(t, toolBillingPrices(t), nil)
 	l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 2, FileSearch: 1})
 	p.applyBilling(l)
 
-	require.Equal(t, int64(2380), l.Cost, "130（token）+ 2250（工具）")
-	require.Equal(t, int64(2250), l.Cost-130, "工具分量 = 2×1000 + 1×250")
+	require.Equal(t, int64(22_500_130), l.Cost, "130（token）+ 2.25e7（工具）")
+	require.Equal(t, int64(22_500_000), l.Cost-130, "工具分量 = 2×1e7 + 1×2.5e6")
 	require.Equal(t, int64(3), l.CallCount)
 	require.NotNil(t, l.PricePerCallMillis)
-	require.Equal(t, int64(750), *l.PricePerCallMillis, "生效均价 = (2250 + 3/2) / 3 = 750")
-	require.Equal(t, int64(2380), l.RawCost, "倍率 ×1 → raw == cost")
+	require.Equal(t, int64(7_500_000), *l.PricePerCallMillis, "生效均价 = (2.25e7 + 3/2) / 3 = 7.5e6")
+	require.Equal(t, int64(22_500_130), l.RawCost, "倍率 ×1 → raw == cost")
 }
 
 // --- #21 web_fetch 默认价 0：分量 0、快照 0（非 nil） ---
@@ -113,7 +113,7 @@ func TestApplyBillingMultiKindAllMissingSnapshotNull(t *testing.T) {
 	require.Nil(t, l.PricePerCallMillis, "多类全无价 ⇒ NULL（component==0 分支）")
 }
 
-// --- #25 图片 + 工具混合：11800 分量 / 3933 生效均价 ---
+// --- #25 图片 + 工具混合：1.00108e7 分量 / 3336933 生效均价 ---
 
 func TestApplyBillingImageAndToolSplit(t *testing.T) {
 	entries := toolBillingPrices(t)
@@ -123,12 +123,12 @@ func TestApplyBillingImageAndToolSplit(t *testing.T) {
 	l := toolBillingLog(2, domain.ToolCallCounts{WebSearch: 1})
 	p.applyBilling(l)
 
-	// imageComp = 2×5400 = 10800；toolComp = 1000 → component = 11800
-	require.Equal(t, int64(11930), l.Cost, "130 + 11800")
-	require.Equal(t, int64(11800), l.Cost-130, "混合分量")
+	// imageComp = 2×5400 = 10800；toolComp = 1e7 → component = 10_010_800
+	require.Equal(t, int64(10_010_930), l.Cost, "130 + 10_010_800")
+	require.Equal(t, int64(10_010_800), l.Cost-130, "混合分量")
 	require.Equal(t, int64(3), l.CallCount)
 	require.NotNil(t, l.PricePerCallMillis)
-	require.Equal(t, int64(3933), *l.PricePerCallMillis, "(11800 + 3/2) / 3")
+	require.Equal(t, int64(3_336_933), *l.PricePerCallMillis, "(10_010_800 + 3/2) / 3")
 }
 
 // --- #26 图片无按张价 → 快照 NULL（纯图分支别名 nil） ---
@@ -152,7 +152,7 @@ func TestApplyBillingToolComponentOnAbortRow(t *testing.T) {
 	l.StatusCode = 200
 	p.applyBilling(l)
 
-	require.Equal(t, int64(1130), l.Cost, "abort 行 = token + 工具（已交付 attempt 照常计费）")
+	require.Equal(t, int64(10_000_130), l.Cost, "abort 行 = token + 工具（已交付 attempt 照常计费）")
 	require.Equal(t, int64(1), l.CallCount)
 }
 
@@ -179,14 +179,14 @@ func TestApplyBillingToolMultiplier(t *testing.T) {
 	p := toolTestProxy(t, toolBillingPrices(t), map[int64]int{10: 15000}) // 组 10 ×1.5
 	l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 2, FileSearch: 1})
 	p.applyBilling(l)
-	require.Equal(t, int64(3570), l.Cost, "(130 + 2250) × 1.5")
-	require.Equal(t, int64(2380), l.RawCost, "raw 保留乘前值（免费组也能看实际消耗）")
+	require.Equal(t, int64(33_750_195), l.Cost, "(130 + 2.25e7) × 1.5")
+	require.Equal(t, int64(22_500_130), l.RawCost, "raw 保留乘前值（免费组也能看实际消耗）")
 
 	free := toolTestProxy(t, toolBillingPrices(t), map[int64]int{10: 0})
 	lf := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 2, FileSearch: 1})
 	free.applyBilling(lf)
 	require.Zero(t, lf.Cost, "免费组 cost=0")
-	require.Equal(t, int64(2380), lf.RawCost, "免费组 raw 仍为实际消耗")
+	require.Equal(t, int64(22_500_130), lf.RawCost, "免费组 raw 仍为实际消耗")
 }
 
 // --- #30 快照分支分配：纯图/纯工具单类 0，混合 1 ---

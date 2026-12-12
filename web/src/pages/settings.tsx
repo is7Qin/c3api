@@ -23,12 +23,12 @@ import { MailChannelTestCard } from '@/components/mail-channel-test-card'
 import { CustomPagesEditor } from '@/components/custom-pages-editor'
 import { CaptchaEditor } from '@/components/captcha-editor'
 import { toast } from '@/components/ui/toast'
+import { parseQuotaUSD, quotaMillisToInput } from '@/components/fmt'
 import type { components } from '@/lib/api/schema'
 
 type Setting = components['schemas']['Setting']
 type MailTemplate = components['schemas']['MailTemplate']
 
-const MILLI_PER_USD = 100_000
 const USD_KEYS = new Set(['default_user_balance', 'default_user_temp_balance'])
 const TIER_KEYS = new Set(['service_tier_policy_priority', 'service_tier_policy_flex', 'service_tier_policy_fast', 'service_tier_policy_ultrafast'])
 const TIER_VALUES = ['passthrough', 'strip', 'reject'] as const
@@ -70,7 +70,6 @@ const GROUPED_KEYS = new Set<string>(GROUPS.flatMap(g => g.keys))
 const PAYMENT_SWITCH_KEY = 'payment.enabled'
 
 const isPlainInt = (v: string) => /^\d+$/.test(v)
-const isUsdText = (v: string) => v.trim() !== '' && Number.isFinite(Number(v)) && Number(v) >= 0
 
 function SettingRow({ setting }: { setting: Setting }) {
   const { t } = useTranslation()
@@ -82,9 +81,13 @@ function SettingRow({ setting }: { setting: Setting }) {
   const isTier = TIER_KEYS.has(key)
   const isPassword = PASSWORD_KEYS.has(key)
   const isTls = key === TLS_KEY
+  // 金额设置项在库里是**整数单位串**（1e-9 USD 为单位）：展示/回写都走 fmt.ts 的
+  // 精确整数缩放——`Number(v)/1e9` 带浮点尾差、`Math.round(x*1e9)` 会静默改值 1 单位。
+  // 非整数串（迁移有意跳过的脏值）原样回显，交给用户手改，不在这里猜。
   const toInput = (v: string) => {
-    if (isUsd) return String(Number(v) / MILLI_PER_USD)
-    return v
+    if (!isUsd) return v
+    const units = Number(v)
+    return Number.isFinite(units) ? quotaMillisToInput(units) : v
   }
   const [draft, setDraft] = useState(() => toInput(current))
   const pendingRef = useRef<string | null>(null)
@@ -122,8 +125,9 @@ function SettingRow({ setting }: { setting: Setting }) {
   const submitValue = (): string | null => {
     if (typ !== 'number') return draft.trim()
     if (isUsd) {
-      if (!isUsdText(draft)) { setErr(t('settings.invalidUsd')); return null }
-      return String(Math.round(Number(draft) * MILLI_PER_USD))
+      const units = parseQuotaUSD(draft)
+      if (units == null) { setErr(t('settings.invalidUsd')); return null }
+      return String(units)
     }
     if (!isPlainInt(draft)) { setErr(t('settings.invalidNumber')); return null }
     return draft

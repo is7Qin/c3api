@@ -46,9 +46,10 @@ import (
 )
 
 const (
-	// orgFundsAmountMax 单笔资金操作上限（毫分；1e12 毫分 = 10 亿分 = 1000 万元…
-	// 按本项目口径 1 USD = 100000 毫分 ⇒ 1e12 毫分 = 1000 万美元量级）。作用只是
-	// 防溢出/手滑巨款，不是业务额度：balance/amount 在 int64 内安全相加。
+	// orgFundsAmountMax 单笔资金操作上限（**单位**，1e12 单位 = $1000：单位变更
+	// 1e-5 → 1e-9 USD 后同一数字的美元语义小了 1e4 倍，而本常量刻意不改数值——
+	// 它的作用只是防溢出/手滑巨款，不是业务额度；收紧一侧是 fail-closed）。
+	// balance/amount 在 int64 内安全相加（1e12 + 1e12 ≪ MaxInt64）。
 	orgFundsAmountMax int64 = 1_000_000_000_000
 	// orgFundsRequestKeyMax / orgFundsMemoMax 与 org_balance_logs 列宽一致。
 	orgFundsRequestKeyMax = 64

@@ -106,12 +106,12 @@ func TestPGAdminTempBalances(t *testing.T) {
 			amount    int64
 			expiresAt *time.Time
 			note      *string
-		}{amount: 300000, expiresAt: new(now.AddDate(0, 0, 5)), note: &noteBonus},
+		}{amount: 3_000_000_000, expiresAt: new(now.AddDate(0, 0, 5)), note: &noteBonus},
 		struct {
 			amount    int64
 			expiresAt *time.Time
 			note      *string
-		}{amount: 200000, expiresAt: new(now.AddDate(0, 0, -1)), note: &noteRedeem}, // 已过期
+		}{amount: 2_000_000_000, expiresAt: new(now.AddDate(0, 0, -1)), note: &noteRedeem}, // 已过期
 		struct {
 			amount    int64
 			expiresAt *time.Time
@@ -123,18 +123,18 @@ func TestPGAdminTempBalances(t *testing.T) {
 			amount    int64
 			expiresAt *time.Time
 			note      *string
-		}{amount: 50000, expiresAt: nil, note: &noteRedeem}, // 永久
+		}{amount: 500_000_000, expiresAt: nil, note: &noteRedeem}, // 永久
 	)
 
 	// 全量视角：两用户 4 行全可见（含过期/用尽）；默认 expires_at asc（FEFO
-	// 同序）→ 已过期(-1d) 先、永久最后；amount_usd = 毫分/1e5。
+	// 同序）→ 已过期(-1d) 先、永久最后；amount_usd = 单位/1e9。
 	rec := do(http.MethodGet, "/api/admin/temp-balances", "")
 	require.Equal(t, http.StatusOK, rec.Code, "list: %s", rec.Body.String())
 	var resp AdminTempBalancesResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	require.Equal(t, int64(4), resp.Total)
 	require.Len(t, resp.Rows, 4)
-	require.Equal(t, float64(2.0), resp.Rows[0].AmountUsd, "过期行可见且最早到期在前（毫分 200000 → USD 2.0）")
+	require.Equal(t, float64(2.0), resp.Rows[0].AmountUsd, "过期行可见且最早到期在前（2e9 单位 → USD 2.0）")
 	require.Equal(t, float64(3.0), resp.Rows[1].AmountUsd)
 	require.Equal(t, float64(0.0), resp.Rows[2].AmountUsd, "用尽行可见")
 	require.Nil(t, resp.Rows[3].ExpiresAt, "永久最后")

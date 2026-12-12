@@ -81,11 +81,14 @@ func TestParsePriceEntryVariants(t *testing.T) {
 // fixture#1（复合形态）的 priority/flex golden 值——Edge ④ 引用同一组期望，
 // 不重复造断言（真实主键模型无 flex/无 provider_specific_entry，此处合成只为
 // 把 4 档 + above 的顺序一起钉住）。
+//
+// 标度 = 单价「单位/1M tokens」：单位 = 1e-9 USD ⇒ USD/token × 1e15
+// （toMilliCentsPerMillion 的系数；spec money-unit-scale §4 S1.3）。
 var (
-	ultrafastGoldenPriorityIn  = int64(400000)
-	ultrafastGoldenPriorityOut = int64(2000000)
-	ultrafastGoldenFlexIn      = int64(100000)
-	ultrafastGoldenFlexOut     = int64(500000)
+	ultrafastGoldenPriorityIn  = int64(4_000_000_000)  // 4e-06 USD/token
+	ultrafastGoldenPriorityOut = int64(20_000_000_000) // 2e-05
+	ultrafastGoldenFlexIn      = int64(1_000_000_000)  // 1e-06
+	ultrafastGoldenFlexOut     = int64(5_000_000_000)  // 5e-06
 )
 
 // requireTierVariant 按档位取变体（缺失 → Fail）。
@@ -172,16 +175,16 @@ func TestParsePriceEntryUltrafastVariant(t *testing.T) {
 
 	// ultrafast：4 分量全映射
 	ultra := requireTierVariant(t, res.Variants, "ultrafast")
-	require.Equal(t, int64(600000), *ultra.SetInputPerM)
-	require.Equal(t, int64(3000000), *ultra.SetOutputPerM)
-	require.Equal(t, int64(30000), *ultra.SetCacheReadPerM, "cache read 3e-07 → 30000")
-	require.Equal(t, int64(750000), *ultra.SetCacheCreationPerM, "cache creation 7.5e-06 → 750000")
+	require.Equal(t, int64(6_000_000_000), *ultra.SetInputPerM)
+	require.Equal(t, int64(30_000_000_000), *ultra.SetOutputPerM)
+	require.Equal(t, int64(300_000_000), *ultra.SetCacheReadPerM, "cache read 3e-07 → 3e8 单位/1M")
+	require.Equal(t, int64(7_500_000_000), *ultra.SetCacheCreationPerM, "cache creation 7.5e-06 → 7.5e9 单位/1M")
 
 	// above：阈值 + 值
 	above := ordered[3]
 	require.Equal(t, int64(272000), *above.CtxMin)
-	require.Equal(t, int64(400000), *above.SetInputPerM)
-	require.Equal(t, int64(1500000), *above.SetOutputPerM)
+	require.Equal(t, int64(4_000_000_000), *above.SetInputPerM)
+	require.Equal(t, int64(15_000_000_000), *above.SetOutputPerM)
 
 	// provider fast：倍率万分数
 	require.Equal(t, 20000, *ordered[4].MultBP, "fast 2.0 → MultBP 20000")
@@ -209,8 +212,8 @@ func TestParsePriceEntryUltrafastVariantWithoutPriorityFlex(t *testing.T) {
 	require.Equal(t, "ultrafast", *ordered[0].ServiceTier)
 	require.Nil(t, ordered[1].ServiceTier, "above 变体")
 	ultra := ordered[0]
-	require.Equal(t, int64(2640000), *ultra.SetInputPerM)
-	require.Equal(t, int64(13200000), *ultra.SetOutputPerM)
+	require.Equal(t, int64(26_400_000_000), *ultra.SetInputPerM)
+	require.Equal(t, int64(132_000_000_000), *ultra.SetOutputPerM)
 }
 
 // TestParsePriceEntryUltrafastVariantPriorityOnly fixture#3 priority-only 真实
@@ -258,8 +261,8 @@ func TestParsePriceEntryUltrafastEdgeValues(t *testing.T) {
 				ordered := requireOrderedVariants(t, vars, 1)
 				require.Nil(t, ordered[0].SetInputPerM)
 				require.Nil(t, ordered[0].SetOutputPerM)
-				require.Equal(t, int64(30000), *ordered[0].SetCacheReadPerM)
-				require.Equal(t, int64(750000), *ordered[0].SetCacheCreationPerM)
+				require.Equal(t, int64(300_000_000), *ordered[0].SetCacheReadPerM)
+				require.Equal(t, int64(7_500_000_000), *ordered[0].SetCacheCreationPerM)
 			},
 		},
 		{
@@ -268,7 +271,7 @@ func TestParsePriceEntryUltrafastEdgeValues(t *testing.T) {
 			  "input_cost_per_token_ultrafast": 6e-06}}`,
 			check: func(t *testing.T, vars []*domain.PriceVariant) {
 				ordered := requireOrderedVariants(t, vars, 1)
-				require.Equal(t, int64(600000), *ordered[0].SetInputPerM)
+				require.Equal(t, int64(6_000_000_000), *ordered[0].SetInputPerM)
 				require.Nil(t, ordered[0].SetOutputPerM)
 				require.Nil(t, ordered[0].SetCacheReadPerM)
 				require.Nil(t, ordered[0].SetCacheCreationPerM)

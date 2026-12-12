@@ -26,9 +26,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList } from '@/components/ui/combobox'
-import { browserTimeZone, fmtTTFT, formatCost, formatDateTime, localOffsetSuffix, toRFC3339, truncate } from '@/components/fmt'
+import { browserTimeZone, fmtMultiplier, fmtTTFT, formatCost, formatDateTime, formatUSD, localOffsetSuffix, toRFC3339, truncate } from '@/components/fmt'
 import { StatsWindowNotice } from '@/components/stats-window-notice'
 import { compositeMaxSpanSeconds } from '@/lib/stats-capabilities'
+import { cacheHitRate } from '@/lib/stats-cache'
 
 type Metric = 'requests' | 'tokens'
 type Granularity = 'hour' | 'day'
@@ -141,7 +142,8 @@ export default function Stats() {
         cacheRead,
         output: r.OutputTokens ?? 0,
         cacheWrite: r.CacheCreationTokens ?? 0,
-        hitRate: cacheRead + input > 0 ? (cacheRead / (cacheRead + input)) * 100 : 0,
+        // 命中率判据唯一在 lib/stats-cache：分母含 cache_creation（净额 input + 缓存读 + 缓存写）。
+        hitRate: cacheHitRate(input, cacheRead, r.CacheCreationTokens ?? 0),
       }
     }),
     [labeledRows]
@@ -376,7 +378,7 @@ export default function Stats() {
                       <TableCell className="text-right tabular-nums">{r.CacheReadTokens ?? 0}</TableCell>
                       <TableCell className="text-right tabular-nums">{r.CacheCreationTokens ?? 0}</TableCell>
                       <TableCell className="text-right tabular-nums">{r.TotalTokens ?? 0}</TableCell>
-                      <TableCell className="text-right tabular-nums">{`$${(r.Cost ?? 0).toFixed(4)}`}</TableCell>
+                      <TableCell className="text-right tabular-nums">{r.Cost ? formatUSD(r.Cost) : '$0'}</TableCell>
                     </TableRow>
                   ))}
             </TableBody>
@@ -1054,8 +1056,9 @@ function PlanCard({ route, generation, candidates, candidatesTotal, candidatesLo
                   <TableCell className="font-mono text-xs" title={c.quality_class_id}>{truncate(c.quality_class_id, 12)}</TableCell>
                   {/* bp 是 basis points：10000 = ×1（见 openapi upstream_cost_multiplier_bp 与
                       account-config.ts 的 normalToMult）。除 100 会整整放大 100 倍——
-                      默认 ×1 的账号会显示成 100.00×。 */}
-                  <TableCell className="text-right font-mono tabular-nums">{`${(c.upstream_cost_multiplier_bp / 10000).toFixed(2)}×`}</TableCell>
+                      默认 ×1 的账号会显示成 100.00×。展示走 fmt.ts 的唯一倍率 formatter
+                      （去尾零，不再把 ×1 印成 1.00×）。 */}
+                  <TableCell className="text-right font-mono tabular-nums">{fmtMultiplier(c.upstream_cost_multiplier_bp / 10000)}</TableCell>
                   <TableCell className="font-mono text-xs" title={c.fingerprint || c.identity_fingerprint}>{truncate(c.fingerprint || c.identity_fingerprint, 12)}</TableCell>
                 </TableRow>
               ))}

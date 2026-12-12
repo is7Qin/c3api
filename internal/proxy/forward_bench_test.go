@@ -66,10 +66,16 @@ func benchUpstream() *httptest.Server {
 
 // benchProxy 构造完整 Proxy（与 newTestProxyTplTimeoutLogs 同构；tb 供测试车道发布）。
 func benchProxy(tb testing.TB, upstream string) *Proxy {
+	return benchProxyFormats(tb, upstream, []domain.RequestFormat{domain.FormatOpenAIChat}, []string{"gpt-4o"})
+}
+
+// benchProxyFormats 同 benchProxy，但模板格式/模型可指定（gemini 原生直通车道的
+// 基准用：组里只有 gemini 模板 ⇒ 选中直连计划，不经转换）。
+func benchProxyFormats(tb testing.TB, upstream string, formats []domain.RequestFormat, models []string) *Proxy {
 	tpl := &domain.Template{
 		ID: 1, Name: "t", BaseURL: upstream,
 		CredentialType:   credential.TypeAPIKey,
-		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat}, Models: []string{"gpt-4o"},
+		SupportedFormats: formats, Models: models,
 	}
 	accs := map[int64][]*domain.Account{10: {{
 		ID: 1, TemplateID: 1, Template: tpl, UpstreamKey: "sk-upstream",
@@ -132,3 +138,48 @@ func benchForwardChat(b *testing.B, streaming bool) {
 
 func BenchmarkForwardChatNonStreaming(b *testing.B) { benchForwardChat(b, false) }
 func BenchmarkForwardChatStreaming(b *testing.B)    { benchForwardChat(b, true) }
+
+// benchGeminiNativeUpstream gemini 原生上游（`v1beta/models/{model}:{action}`）。
+// 流式恒被网关以 `?alt=sse` 请求 ⇒ 回 SSE 帧（末帧带累计 usageMetadata，与
+// 真实 GenerateContentResponse 同形）；非流式回单 JSON 体。
+func benchGeminiNativeUpstream() *httptest.Server {
+	const frame = `{"candidates":[{"content":{"parts":[{"text":"hi"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":7,"totalTokenCount":12}}`
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("alt") != "sse" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(frame))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fl := w.(http.Flusher)
+		fmt.Fprintf(w, "data: %s\n\n", frame)
+		fl.Flush()
+	}))
+}
+
+// BenchmarkGeminiNativeStream gemini 原生直通**流式**车道的基准（B-M4，与上面
+// `BenchmarkForwardChatStreaming` 同口径：完整 Proxy + fake 上游 + 固定 body，
+// 经 AIRouter 走生产分发路径；alloc/op 是回归口径）。
+//
+// 覆盖的是**新车道**最贵的一段：读后（URL 模型注入）→ `stripGeminiEnvelope` →
+// `p.clients.RawPost`（`alt=sse`）→ `sserelay.Relay` 逐帧 → `geminiFrameWriter`
+// 重编码（客户端缺省 JSON 数组模式）→ 收尾 `]` → 记录出口。
+func BenchmarkGeminiNativeStream(b *testing.B) {
+	up := benchGeminiNativeUpstream()
+	defer up.Close()
+	p := benchProxyFormats(b, up.URL, []domain.RequestFormat{domain.FormatGemini}, []string{"gemini-2.5-pro"})
+	r := AIRouter(p)
+	payload := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:streamGenerateContent", bytes.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer ck-1")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+}

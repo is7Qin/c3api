@@ -5,8 +5,8 @@
 #   cp .env.example .env（并填写 AUTH_JWT_SECRET 等，见文件内注释）
 #   docker compose up -d --build
 #
-# GHCR 快速上手（预构建镜像，release 流水线发布）：docker pull ghcr.io/is7qin/c3api:beta
-#   （:beta 为浮动 tag = 最新 beta；版本固定用 ghcr.io/is7qin/c3api:v0.0.1-beta.1）
+# GHCR 快速上手（预构建镜像，release 流水线发布）：docker pull ghcr.io/is7qin/c3api:latest
+#   （:latest 为浮动 tag = 最新正式版本；生产建议钉不可变版本，如 ghcr.io/is7qin/c3api:v0.0.1）
 
 services:
   db:
@@ -42,7 +42,7 @@ services:
     # 镜像双形态（REL spec 2026-08-15）：本地开发/自建用 build（下方 build 块；
     # compose 语义 image+build 并存时 build 优先）；生产用 pull——删除 build 块、
     # 保留 image 即直接跑 GHCR 预构建镜像（docker compose pull && up -d）。
-    image: ghcr.io/is7qin/c3api:beta
+    image: ghcr.io/is7qin/c3api:latest
     build:
       context: .
       dockerfile: Dockerfile

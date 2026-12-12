@@ -39,7 +39,7 @@ func parseEntry(t *testing.T, body string, hdr map[string]string) *reqMeta {
 	p := &Proxy{cfg: Config{MaxBodySize: 1 << 20}}
 	r, _ := entryRequest(body, hdr)
 	rm := &reqMeta{}
-	_, _, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIResponses, httptest.NewRecorder(), r, rm, "rid", 1, time.Time{})
+	_, _, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIResponses, formatParams{}, httptest.NewRecorder(), r, rm, "rid", 1, time.Time{})
 	require.True(t, ok)
 	return rm
 }
@@ -159,7 +159,7 @@ func TestFormatEntryConversationNoNewAllocs(t *testing.T) {
 			rm := &reqMeta{}
 			n := testing.AllocsPerRun(200, func() {
 				_, _ = rd.Seek(0, 0)
-				if _, _, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIResponses, w, r, rm, "rid", 1, time.Time{}); !ok {
+				if _, _, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIResponses, formatParams{}, w, r, rm, "rid", 1, time.Time{}); !ok {
 					panic("entry rejected")
 				}
 			})

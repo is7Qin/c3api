@@ -56,6 +56,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/templates/upstream-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 预览上游模型目录（现填 base_url + key；不落库、不回显 key） */
+        post: operations["PostTemplatesUpstreamModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/templates/{id}": {
         parameters: {
             query?: never;
@@ -69,6 +86,25 @@ export interface paths {
         put: operations["PutTemplatesId"];
         post?: never;
         delete: operations["DeleteTemplatesId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/templates/{id}/upstream-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 用该模板下已保存的账号密钥拉取上游模型目录（读 `/v1/models`） */
+        post: operations["PostTemplatesIdUpstreamModels"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -706,7 +742,7 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 组织钱包（platform_admin）：余额/应收/封账累加器（金额一律毫分） */
+        /** 组织钱包（platform_admin）：余额/应收/封账累加器（金额一律单位） */
         get: operations["GetOrganizationsIdWallet"];
         put?: never;
         post?: never;
@@ -2603,7 +2639,7 @@ export interface paths {
         /**
          * 质量-成本前沿（rollup 质量 × 当前计划候选目录连接）
          * @description 候选按窗口聚合：Wilson95 成功区间 + TTFT 区间 + 输入侧单位采购价
-         *     （与 compiler 同数学核，毫分/1M 输入侧 token）。Pareto 支配只在 known 且 cost_known 候选间
+         *     （与 compiler 同数学核，单位/1M 输入侧 token）。Pareto 支配只在 known 且 cost_known 候选间
          *     扫描；unknown/成本不可知/样本不足者如实呈现但不上前沿。输出确定性
          *     排序（前沿 → success_lcb 降序 → 成本升序 → 指纹升序）**先排序再切片**，
          *     故 offset/limit 分页不改变前沿判定；total_candidates 为排序后总条数。
@@ -2659,7 +2695,7 @@ export interface paths {
          * 管理端总览（summary USD + trend 日桶 + 账号健康 + 资源 + err_top + 计费告警）
          * @description 一站式聚合端点（dashboard 主数据；聚合结果内部 TTL 30s 缓存，键含
          *     days/group_id、timezone 规范名与该时区日界——跨午夜滚转）。summary =
-         *     今日汇总（请求浏览器时区日界，缺省 UTC；cost 毫分 /1e5 → USD，与价格
+         *     今日汇总（请求浏览器时区日界，缺省 UTC；cost 单位 ÷1e9 → USD，与价格
          *     API 口径一致）；trend = 近 N 天日桶（SQL 侧按请求时区日界分组；
          *     DST/半小时时区扫描原始明细、窗口超保留期支持范围 → 400；days 上限
          *     30）；accounts = 账号健康分布 + 并发水位（调度器快照同源）；err_top =
@@ -3523,12 +3559,12 @@ export interface components {
             created_at: string;
             /**
              * Format: int64
-             * @description 计价额（毫分）
+             * @description 计价额（单位，1e-9 USD）
              */
             cost: number;
             /**
              * Format: int64
-             * @description 收益额（毫分）
+             * @description 收益额（单位，1e-9 USD）
              */
             earn_millis: number;
             model?: string;
@@ -3812,7 +3848,7 @@ export interface components {
             deleted: boolean;
         };
         /** @enum {string} */
-        RequestFormat: "openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic";
+        RequestFormat: "openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic" | "gemini";
         /** @enum {string} */
         ErrorType: "none" | "429" | "4xx" | "5xx" | "network" | "auth" | "no_account" | "abort" | "billing";
         TemplateCreate: {
@@ -3824,7 +3860,7 @@ export interface components {
              * @enum {string}
              */
             credential_type: "api_key" | "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps";
-            supported_formats: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic")[];
+            supported_formats: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic" | "gemini")[];
             models?: string[];
             format_models?: {
                 [key: string]: string[];
@@ -3849,7 +3885,7 @@ export interface components {
              * @enum {string}
              */
             CredentialType?: "api_key" | "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps";
-            SupportedFormats: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic")[];
+            SupportedFormats: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic" | "gemini")[];
             Models?: string[];
             FormatModels?: {
                 [key: string]: string[];
@@ -3905,7 +3941,7 @@ export interface components {
             IdentityRevision?: number;
             /**
              * Format: double
-             * @description 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）
+             * @description 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
              */
             UpstreamCostMultiplier?: number;
             /** @description 共享缓存域（null = 账号私有域；软亲和一致性哈希的域标识；写面 PATCH /accounts/{id} 的 cache_domain 字段） */
@@ -3958,15 +3994,15 @@ export interface components {
              */
             expected_revision: number;
         };
-        /** @description 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受六种可探测格式； openai-responses-ws 表示按 HTTP responses 探测。可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。 */
+        /** @description 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受七种可探测格式； openai-responses-ws 表示按 HTTP responses 探测；gemini 表示按 `/v1beta/models/{model}:generateContent` 探测（鉴权头 x-goog-api-key，URL 不含密钥）。 可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。 */
         AccountTestRequest: {
             /** @description 客户端模型名（须非空，且满足模板格式/模型空间资格） */
             model: string;
             /**
-             * @description 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search。
+             * @description 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
              * @enum {string}
              */
-            format: "openai-chat" | "openai-responses" | "openai-responses-ws" | "anthropic" | "openai-images" | "openai-search";
+            format: "openai-chat" | "openai-responses" | "openai-responses-ws" | "anthropic" | "openai-images" | "openai-search" | "gemini";
             /** @description 自定输入（UTF-8 字节 ≤8192；出现时先 TrimSpace，为空/超长 → 400）。 缺省/null 按格式默认值：文本四格式 hi、images generations 「A simple red apple on a white table」、images edits 「Turn this image into a watercolor painting」、openai-search OpenAI。 */
             input?: string | null;
             /**
@@ -4054,16 +4090,16 @@ export interface components {
             used_percent: number;
             remaining_percent: number;
         };
-        /** @description 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0） */
+        /** @description 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0） */
         UsageGatewayStats: {
             /**
              * Format: double
-             * @description 乘倍率前原始成本（USD，毫分 /1e5）
+             * @description 乘倍率前原始成本（USD，单位 ÷1e9）
              */
             raw_cost_usd: number;
             /**
              * Format: double
-             * @description 计费成本（USD，毫分 /1e5）
+             * @description 计费成本（USD，单位 ÷1e9）
              */
             cost_usd: number;
             /**
@@ -4073,7 +4109,7 @@ export interface components {
             requests: number;
             /**
              * Format: int64
-             * @description 总 token（SUM(total_tokens)）
+             * @description 总 token（SUM(usage_logs.total_tokens)）。行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
              */
             total_tokens: number;
         };
@@ -4105,7 +4141,7 @@ export interface components {
             strip_image_tools?: boolean | null;
             /** @description Responses 出站传输：""（默认=http）/"http"/"ws"。全列替换语义：缺省或 null 即清空为默认面。codex-oauth/codex-pat/bps 可配非空值；ws = 上游 WebSocket，HTTP 客户端仍收 SSE。 */
             codex_responses_transport?: string | null;
-            /** @description custom 专用逐格式路径（原样拼到 base_url 之后，不补 /v1）。PUT 为全列替换：**缺省或 null 即清空**（与 strip_image_tools 同语义），要保留请原样带回已读取的值。键见描述；未配置的键回落该格式默认端点。 */
+            /** @description custom 专用逐格式路径（原样拼到 base_url 之后，不补 /v1）。PUT 为全列替换：**缺省或 null 即清空**（与 strip_image_tools 同语义），要保留请原样带回已读取的值。键见描述（八键，gemini 键支持 {model}/{action} 占位符）；未配置的键回落该格式默认端点。 */
             upstream_paths?: {
                 [key: string]: string;
             } | null;
@@ -4117,7 +4153,7 @@ export interface components {
             headers?: {
                 [key: string]: string;
             };
-            /** @description 格式层：键 ∈ {openai-chat, openai-responses, openai-responses-ws, anthropic, openai-search, openai-images.generations, openai-images.edits}；未知键 400。格式层同名头覆盖全局层（值 "" = 删除，即覆盖为 Del）；层为 null/空对象 = 该层未配置。 */
+            /** @description 格式层：键 ∈ {openai-chat, openai-responses, openai-responses-ws, anthropic, openai-search, openai-images.generations, openai-images.edits, gemini}；未知键 400。格式层同名头覆盖全局层（值 "" = 删除，即覆盖为 Del）；层为 null/空对象 = 该层未配置。 */
             formats?: {
                 [key: string]: components["schemas"]["TemplateFormatPatch"];
             };
@@ -4210,7 +4246,7 @@ export interface components {
             cache_domain?: string;
             /**
              * Format: double
-             * @description 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）
+             * @description 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
              */
             upstream_cost_multiplier?: number;
             /**
@@ -4243,7 +4279,7 @@ export interface components {
             cache_domain?: string;
             /**
              * Format: double
-             * @description 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）
+             * @description 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
              */
             upstream_cost_multiplier?: number;
             /**
@@ -4354,10 +4390,10 @@ export interface components {
         /** @enum {string} */
         GroupVisibility: "public" | "private";
         /**
-         * @description 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
+         * @description 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat；gemini_to_chat = Gemini 原生协议（/v1beta/models/{model}:generateContent）→ chat；gemini_to_resp = Gemini 原生协议 → OpenAI Responses；gemini_to_mess = Gemini 原生协议 → anthropic messages；chat_to_gemini = chat → Gemini 原生协议（v1beta GenerateContent，gemini 作为**上游**）；resp_to_gemini = OpenAI Responses → Gemini 原生协议；mess_to_gemini = anthropic messages → Gemini 原生协议。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
          * @enum {string}
          */
-        GroupProtocolConvert: "chat_to_resp" | "mess_to_resp" | "resp_to_mess" | "chat_to_mess" | "mess_to_chat" | "resp_to_chat";
+        GroupProtocolConvert: "chat_to_resp" | "mess_to_resp" | "resp_to_mess" | "chat_to_mess" | "mess_to_chat" | "resp_to_chat" | "gemini_to_chat" | "gemini_to_resp" | "gemini_to_mess" | "chat_to_gemini" | "resp_to_gemini" | "mess_to_gemini";
         GroupAssignmentsBody: {
             /** @description 替换语义：完整授予列表（未列出即撤销；空数组 = 清空） */
             user_ids: number[];
@@ -4406,12 +4442,12 @@ export interface components {
             MaxConcurrency?: number;
             /**
              * Format: int64
-             * @description 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+             * @description 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
              */
             Quota?: number;
             /**
              * Format: int64
-             * @description 已消耗计费金额（毫分；后扣；无额度 key 恒 0）
+             * @description 已消耗计费金额（单位 ÷1e9 → USD；后扣；无额度 key 恒 0）
              */
             QuotaUsed?: number;
             /** Format: date-time */
@@ -4432,7 +4468,7 @@ export interface components {
             max_concurrency?: number;
             /**
              * Format: int64
-             * @description 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+             * @description 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
              */
             quota?: number;
         };
@@ -4442,7 +4478,7 @@ export interface components {
             max_concurrency?: number;
             /**
              * Format: int64
-             * @description 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+             * @description 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
              */
             quota?: number;
             /**
@@ -4470,12 +4506,12 @@ export interface components {
             MaxConcurrency?: number;
             /**
              * Format: int64
-             * @description 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+             * @description 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
              */
             Quota?: number;
             /**
              * Format: int64
-             * @description 已消耗计费金额（毫分；后扣；无额度 key 恒 0）
+             * @description 已消耗计费金额（单位 ÷1e9 → USD；后扣；无额度 key 恒 0）
              */
             QuotaUsed?: number;
             /** Format: date-time */
@@ -4534,7 +4570,7 @@ export interface components {
             MaxConcurrency?: number;
             /**
              * Format: double
-             * @description 余额 USD（浮点；内部存储毫分——1 USD = 100,000 毫分，API 边界换算）
+             * @description 余额 USD（浮点；内部存储单位——1 USD = 1,000,000,000 单位（1e-9 USD），API 边界换算）
              */
             Balance?: number;
             /** Format: date-time */
@@ -4620,7 +4656,7 @@ export interface components {
         BalanceWarningThresholdUpdate: {
             /**
              * Format: double
-             * @description 阈值 USD；0 = 关闭；内部毫分存储（1 USD = 100,000 毫分）
+             * @description 阈值 USD；0 = 关闭；内部单位存储（1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             balance_warning_threshold: number;
         };
@@ -4647,7 +4683,7 @@ export interface components {
             max_concurrency?: number;
             /**
              * Format: double
-             * @description 余额 USD（浮点，≥ 0；1 USD = 100,000 毫分）
+             * @description 余额 USD（浮点，≥ 0；1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             balance?: number;
         };
@@ -4657,7 +4693,7 @@ export interface components {
             max_concurrency?: number;
             /**
              * Format: double
-             * @description 余额 USD（浮点，≥ 0；1 USD = 100,000 毫分）
+             * @description 余额 USD（浮点，≥ 0；1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             balance?: number;
         };
@@ -4691,10 +4727,10 @@ export interface components {
             visibility?: components["schemas"]["GroupVisibility"];
             /**
              * Format: double
-             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0）
+             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
              */
             price_multiplier?: number | null;
-            /** @description 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向 */
+            /** @description 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对 / gemini 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向 */
             protocol_convert?: components["schemas"]["GroupProtocolConvert"][];
             /** @description 分组级强制 service tier 配置。POST：缺省/null 与 {} 同义（无配置）；显式对象 = 落库。PUT：缺省/null = 保持原值，显式 {} = 清空，非空对象 = 全量替换。 */
             service_tier_force?: components["schemas"]["ServiceTierForce"];
@@ -4939,7 +4975,7 @@ export interface components {
             name?: string;
             /** @description credential-type conditional: codex-oauth/codex-pat must be empty (non-empty forbidden); api_key/responses-special optional override, protocol prefix allowed, must not end in /v1 */
             base_url?: string;
-            supported_formats?: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic")[];
+            supported_formats?: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic" | "gemini")[];
             models?: string[];
             format_models?: {
                 [key: string]: string[];
@@ -4996,6 +5032,21 @@ export interface components {
         BatchUpdateResponse: {
             updated: number;
         };
+        UpstreamModelsPreviewBody: {
+            /** @description 必填；可解析且有 scheme/host，路径不得以 /v1 结尾；拼成 {base_url}/v1/models 的长度上限 2048 字节 */
+            base_url: string;
+            /** @description 必填；只用于本次出站的 Authorization: Bearer，不落库、不写日志、不回显；上限 8192 字节 */
+            api_key: string;
+        };
+        UpstreamModelsResponse: {
+            /** @description 去重后升序的模型名（精确去重） */
+            models: string[];
+            /** @description 实际请求的完整上游 URL（{base_url}/v1/models） */
+            endpoint: string;
+            count: number;
+            /** @description 模型数超过 2000 时为 true（只保留前 2000 条） */
+            truncated: boolean;
+        };
         /** @enum {string} */
         RedemptionType: "balance" | "concurrency" | "temp_balance";
         /** @enum {string} */
@@ -5008,7 +5059,7 @@ export interface components {
             Type: components["schemas"]["RedemptionType"];
             /**
              * Format: double
-             * @description 面值：balance/temp_balance = USD（1 = $1）；concurrency = 并发数（整数）。存储毫分（API 边界换算）
+             * @description 面值：balance/temp_balance = USD（1 = $1）；concurrency = 并发数（整数）。存储单位（API 边界换算）
              */
             Value: number;
             Remark?: string | null;
@@ -5092,7 +5143,7 @@ export interface components {
             id: number;
             /**
              * Format: double
-             * @description 金额 USD（毫分 /1e5；1 USD = 100,000 毫分）
+             * @description 金额 USD（单位 ÷1e9；1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             amount_usd: number;
             /**
@@ -5106,7 +5157,7 @@ export interface components {
         TempBalancesResponse: {
             /**
              * Format: double
-             * @description 有效额度合计 USD（毫分 Σ /1e5；0 = 无有效额度）
+             * @description 有效额度合计 USD（单位 Σ ÷1e9；0 = 无有效额度）
              */
             total_usd: number;
             rows: components["schemas"]["TempBalanceRow"][];
@@ -5118,7 +5169,7 @@ export interface components {
             user_id: number;
             /**
              * Format: double
-             * @description 金额 USD（毫分 /1e5；1 USD = 100,000 毫分）
+             * @description 金额 USD（单位 ÷1e9；1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             amount_usd: number;
             /**
@@ -5144,12 +5195,12 @@ export interface components {
             UserID: number;
             /**
              * Format: double
-             * @description 变动额 USD（有符号：正=增加/负=减少；1 USD = 100,000 毫分）
+             * @description 变动额 USD（有符号：正=增加/负=减少；1 USD = 1,000,000,000 单位（1e-9 USD））
              */
             Amount: number;
             /**
              * Format: double
-             * @description 变更后余额 USD（毫分快照 /1e5）
+             * @description 变更后余额 USD（单位快照 ÷1e9）
              */
             BalanceAfter: number;
             Source: components["schemas"]["BalanceLogSource"];
@@ -5310,7 +5361,7 @@ export interface components {
             DowMask?: number | null;
             /**
              * Format: double
-             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）
+             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
              */
             multiplier?: number | null;
             /** Format: double */
@@ -5345,7 +5396,7 @@ export interface components {
             dow_mask?: number | null;
             /**
              * Format: double
-             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）
+             * @description 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
              */
             multiplier?: number | null;
             /** Format: double */
@@ -5446,30 +5497,33 @@ export interface components {
             InputTokens?: number;
             /**
              * Format: int64
-             * @description 输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径
+             * @description 输入单价快照（每 M token 单位，1 USD = 1,000,000,000 单位（1e-9 USD）；pricing 同款单位）；null = 未计费路径
              */
             PriceInputMillis?: number | null;
             /** Format: int64 */
             OutputTokens?: number;
             /**
              * Format: int64
-             * @description 输出单价快照（每 M token 毫分）；null = 未计费路径
+             * @description 输出单价快照（每 M token 单位）；null = 未计费路径
              */
             PriceOutputMillis?: number | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+             */
             TotalTokens?: number;
             /** Format: int64 */
             CacheReadTokens?: number;
             /**
              * Format: int64
-             * @description 缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价
+             * @description 缓存读单价快照（每 M token 单位）；null = 该请求无缓存读或无缓存价
              */
             PriceCacheReadMillis?: number | null;
             /** Format: int64 */
             CacheCreationTokens?: number;
             /**
              * Format: int64
-             * @description 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价
+             * @description 缓存写单价快照（每 M token 单位）；null = 该请求无缓存写或无缓存价
              */
             PriceCacheCreationMillis?: number | null;
             /**
@@ -5479,7 +5533,7 @@ export interface components {
             CacheCreation1hTokens?: number;
             /**
              * Format: int64
-             * @description 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+             * @description 1h 缓存写单价快照（每 M token 单位，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
              */
             PriceCacheCreation1hMillis?: number | null;
             /**
@@ -5489,17 +5543,17 @@ export interface components {
             CallCount?: number;
             /**
              * Format: int64
-             * @description 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
+             * @description 按单元价**生效均价**快照（单位/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
              */
             PricePerCallMillis?: number | null;
             /**
              * Format: int64
-             * @description 计费成本（毫分，1 USD = 100,000 毫分）；错误请求（402/4xx）为 0
+             * @description 计费成本（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；错误请求（402/4xx）为 0
              */
             Cost?: number;
             /**
              * Format: int64
-             * @description 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
+             * @description 原始成本（单位，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
              */
             RawCost?: number;
             /** @description 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径 */
@@ -5549,30 +5603,33 @@ export interface components {
             InputTokens?: number;
             /**
              * Format: int64
-             * @description 输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径
+             * @description 输入单价快照（每 M token 单位，1 USD = 1,000,000,000 单位（1e-9 USD）；pricing 同款单位）；null = 未计费路径
              */
             PriceInputMillis?: number | null;
             /** Format: int64 */
             OutputTokens?: number;
             /**
              * Format: int64
-             * @description 输出单价快照（每 M token 毫分）；null = 未计费路径
+             * @description 输出单价快照（每 M token 单位）；null = 未计费路径
              */
             PriceOutputMillis?: number | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+             */
             TotalTokens?: number;
             /** Format: int64 */
             CacheReadTokens?: number;
             /**
              * Format: int64
-             * @description 缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价
+             * @description 缓存读单价快照（每 M token 单位）；null = 该请求无缓存读或无缓存价
              */
             PriceCacheReadMillis?: number | null;
             /** Format: int64 */
             CacheCreationTokens?: number;
             /**
              * Format: int64
-             * @description 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价
+             * @description 缓存写单价快照（每 M token 单位）；null = 该请求无缓存写或无缓存价
              */
             PriceCacheCreationMillis?: number | null;
             /**
@@ -5582,7 +5639,7 @@ export interface components {
             CacheCreation1hTokens?: number;
             /**
              * Format: int64
-             * @description 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+             * @description 1h 缓存写单价快照（每 M token 单位，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
              */
             PriceCacheCreation1hMillis?: number | null;
             /**
@@ -5592,17 +5649,17 @@ export interface components {
             CallCount?: number;
             /**
              * Format: int64
-             * @description 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
+             * @description 按单元价**生效均价**快照（单位/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
              */
             PricePerCallMillis?: number | null;
             /**
              * Format: int64
-             * @description 计费成本（毫分，1 USD = 100,000 毫分）；错误请求（402/4xx）为 0
+             * @description 计费成本（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；错误请求（402/4xx）为 0
              */
             Cost?: number;
             /**
              * Format: int64
-             * @description 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
+             * @description 原始成本（单位，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
              */
             RawCost?: number;
             /** @description 请求 service_tier 归一化值（priority/flex/fast/ultrafast/auto）；空 = 未计费路径 */
@@ -5731,24 +5788,33 @@ export interface components {
             ErrorCount?: number;
             /** Format: int64 */
             CallCount?: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 净额输入（不含缓存读/写）——不是总输入；总输入（gross）= InputTokens + CacheReadTokens + CacheCreationTokens，缓存命中率分母即它三者之和
+             */
             InputTokens?: number;
             /** Format: int64 */
             OutputTokens?: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 日桶内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+             */
             TotalTokens?: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 缓存读命中 token；缓存命中率 = CacheReadTokens / (InputTokens + CacheReadTokens + CacheCreationTokens)
+             */
             CacheReadTokens?: number;
             /** Format: int64 */
             CacheCreationTokens?: number;
             /**
              * Format: double
-             * @description 成本 USD（毫分 /1e5）
+             * @description 成本 USD（单位 ÷1e9）
              */
             Cost?: number;
             /**
              * Format: double
-             * @description 原始成本 USD（毫分 /1e5）
+             * @description 原始成本 USD（单位 ÷1e9）
              */
             RawCost?: number;
             /**
@@ -5777,7 +5843,10 @@ export interface components {
             InputTokens?: number;
             /** Format: int64 */
             OutputTokens?: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 窗口内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+             */
             TotalTokens?: number;
             /** Format: int64 */
             CacheReadTokens?: number;
@@ -5785,12 +5854,12 @@ export interface components {
             CacheCreationTokens?: number;
             /**
              * Format: double
-             * @description 成本 USD（毫分 /1e5）
+             * @description 成本 USD（单位 ÷1e9）
              */
             Cost?: number;
             /**
              * Format: double
-             * @description 原始成本 USD（毫分 /1e5）
+             * @description 原始成本 USD（单位 ÷1e9）
              */
             RawCost?: number;
             /** Format: double */
@@ -6029,7 +6098,7 @@ export interface components {
             ttft_known: boolean;
             /**
              * Format: int64
-             * @description 输入侧单位采购价（毫分/1M 输入侧 token，1 USD = 100,000 毫分，与 compiler 同式；cost_known=false 时无意义）
+             * @description 输入侧单位采购价（单位/1M 输入侧 token，1 USD = 1,000,000,000 单位（1e-9 USD），与 compiler 同式；cost_known=false 时无意义）
              */
             input_unit_cost: number;
             /** @description known + 有成功样本 + 价格可解析 */
@@ -6223,7 +6292,7 @@ export interface components {
             truncated: boolean;
             sampling?: components["schemas"]["AttemptChainSampling"];
         };
-        /** @description 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 毫分 /1e5 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0） */
+        /** @description 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 单位 ÷1e9 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0） */
         OverviewSummary: {
             /** Format: int64 */
             requests: number;
@@ -6236,19 +6305,22 @@ export interface components {
             err_rate: number;
             /**
              * Format: double
-             * @description 今日成本（USD，毫分 /1e5——与价格 API 口径一致）
+             * @description 今日成本（USD，单位 ÷1e9——与价格 API 口径一致）
              */
             cost_usd: number;
             /**
              * Format: double
-             * @description 今日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值）
+             * @description 今日原始成本（USD，单位 ÷1e9——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值）
              */
             raw_cost_usd: number;
             /** Format: int64 */
             input_tokens: number;
             /** Format: int64 */
             output_tokens: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 今日 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+             */
             total_tokens: number;
             /** Format: int64 */
             cache_read_tokens: number;
@@ -6292,17 +6364,17 @@ export interface components {
             errors: number;
             /**
              * Format: double
-             * @description 当日成本（USD，毫分 /1e5）
+             * @description 当日成本（USD，单位 ÷1e9）
              */
             cost_usd: number;
             /**
              * Format: double
-             * @description 当日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径）
+             * @description 当日原始成本（USD，单位 ÷1e9——乘倍率前"实际消耗"口径）
              */
             raw_cost_usd: number;
             /**
              * Format: int64
-             * @description 当日总 token（usage_stats total_tokens 列聚合）
+             * @description 当日 usage_stats total_tokens 列聚合。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
              */
             tokens: number;
             /**
@@ -6743,7 +6815,7 @@ export interface components {
             rate: string;
             /**
              * Format: int64
-             * @description 入账毫分（权威账本值）
+             * @description 入账单位（权威账本值）
              */
             credit_milli: number;
             /**
@@ -7151,23 +7223,23 @@ export interface components {
         OrganizationGroupAssignmentsResponse: {
             group_assignments: components["schemas"]["OrganizationGroupAssignment"][];
         };
-        /** @description 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。 */
+        /** @description 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律「单位」 （1 USD = 1e9 单位，见 `domain.MoneyUnitsPerUSD`；列名沿用历史 `*_millis`，语义按新单位）。 `balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。 */
         OrganizationWallet: {
             /** Format: int64 */
             org_id: number;
             /**
              * Format: int64
-             * @description 可用余额（毫分，>= 0）
+             * @description 可用余额（单位，>= 0）
              */
             balance: number;
             /**
              * Format: int64
-             * @description 应收（已结算未付的欠款，毫分，>= 0）
+             * @description 应收（已结算未付的欠款，单位，>= 0）
              */
             receivables: number;
             /**
              * Format: int64
-             * @description 已结算成本累加（毫分，只增；DROP 分区后仍可对账）
+             * @description 已结算成本累加（单位，只增；DROP 分区后仍可对账）
              */
             settled_cost_total: number;
             /** Format: date-time */
@@ -7181,7 +7253,7 @@ export interface components {
         OrganizationWalletCreditRequest: {
             /**
              * Format: int64
-             * @description 充值金额（毫分，> 0）；先抵应收、余量入余额
+             * @description 充值金额（单位，> 0）；先抵应收、余量入余额
              */
             amount_millis: number;
             /** @description 幂等键（org 作用域）；重复请求返回原结果且不二次入账 */
@@ -7191,7 +7263,7 @@ export interface components {
         OrganizationWalletDebitRequest: {
             /**
              * Format: int64
-             * @description 扣款金额（毫分，> 0）；balance < amount ⇒ 409
+             * @description 扣款金额（单位，> 0）；balance < amount ⇒ 409
              */
             amount_millis: number;
             /** @description 幂等键（org 作用域） */
@@ -7206,7 +7278,7 @@ export interface components {
             kind: "admin_credit" | "admin_debit" | "write_off" | "transfer_in" | "transfer_out" | "settle_arrears" | "budget_reset";
             /**
              * Format: int64
-             * @description 非负绝对值（毫分；direction 由 kind 编码）
+             * @description 非负绝对值（单位；direction 由 kind 编码）
              */
             amount: number;
             /** Format: int64 */
@@ -7248,12 +7320,12 @@ export interface components {
             fallback_personal: boolean;
             /**
              * Format: int64
-             * @description 额度上限（毫分；0 = 不限）
+             * @description 额度上限（单位；0 = 不限）
              */
             spend_limit_millis: number;
             /**
              * Format: int64
-             * @description 已累计消费（毫分；org 车道结算时累加；额度重置清零）
+             * @description 已累计消费（单位；org 车道结算时累加；额度重置清零）
              */
             spend_used_millis: number;
         };
@@ -7271,12 +7343,12 @@ export interface components {
             user_id: number;
             /**
              * Format: int64
-             * @description 重置前累计已用额（毫分；审计行 amount 记此值）
+             * @description 重置前累计已用额（单位；审计行 amount 记此值）
              */
             prev_used_millis: number;
         };
         /**
-         * @description 组织对账报表（R4 恒等式，spec 2026-12-12 §7.3）：金额一律毫分。
+         * @description 组织对账报表（R4 恒等式，spec 2026-12-12 §7.3）：金额一律单位。
          *     `expected = credits − debits − balance + receivables + write_offs`； `delta = settled_cost_total − expected`；`ok = delta == 0`。
          *     **不依赖 usage_logs**：usage_logs 是 30d 日分区表（超保留期的分区会被 retention DROP ⇒ Σcost 从结构上不可对），权威事实是钱包行的封账累加器 `settled_cost_total` 与 `org_balance_logs` 按 kind 的三面求和。 credits = Σ(admin_credit, transfer_in)、debits = Σ(admin_debit, transfer_out)、 write_offs = Σ(write_off)；`settle_arrears` 与 `budget_reset` 不属于任何一面。
          */
@@ -7353,7 +7425,7 @@ export interface components {
             total_tokens: number;
             /**
              * Format: int64
-             * @description 计费成本（毫分）
+             * @description 计费成本（单位）
              */
             cost: number;
         };
@@ -7376,7 +7448,7 @@ export interface components {
             total_tokens: number;
             /**
              * Format: int64
-             * @description 计费成本（毫分）
+             * @description 计费成本（单位）
              */
             cost: number;
         };
@@ -7404,7 +7476,7 @@ export interface components {
             total_tokens: number;
             /**
              * Format: int64
-             * @description 计费成本（毫分）
+             * @description 计费成本（单位）
              */
             cost: number;
         };
@@ -7432,7 +7504,7 @@ export interface components {
             total_tokens: number;
             /**
              * Format: int64
-             * @description 计费成本（毫分）
+             * @description 计费成本（单位）
              */
             cost: number;
         };
@@ -7475,7 +7547,7 @@ export interface components {
             total_tokens: number;
             /**
              * Format: int64
-             * @description 窗口内组织计费成本（毫分）
+             * @description 窗口内组织计费成本（单位）
              */
             cost: number;
             /** @description 逐日明细（UTC 日历日升序；无用量的日子不出现） */
@@ -7523,7 +7595,7 @@ export interface components {
             total_tokens: number;
             /**
              * Format: int64
-             * @description 计费成本（毫分）
+             * @description 计费成本（单位）
              */
             cost: number;
             /** @description 该分组的逐日明细（按 day 升序；无用量的日子不出现）。**仅 `?group_id=` 模式填充**；默认按组聚合模式恒为空数组（不再返回天×组全交叉）。 */
@@ -7557,7 +7629,7 @@ export interface components {
             total_tokens: number;
             /**
              * Format: int64
-             * @description 计费成本（毫分）
+             * @description 计费成本（单位）
              */
             cost: number;
         };
@@ -7579,7 +7651,7 @@ export interface components {
             total_tokens: number;
             /**
              * Format: int64
-             * @description 计费成本（毫分）
+             * @description 计费成本（单位）
              */
             cost: number;
         };
@@ -7608,7 +7680,7 @@ export interface components {
             total_tokens: number;
             /**
              * Format: int64
-             * @description 计费成本（毫分）
+             * @description 计费成本（单位）
              */
             cost: number;
             /** @description 逐日明细（UTC 日历日升序；无用量的日子不出现） */
@@ -7657,7 +7729,7 @@ export interface components {
             fallback_personal: boolean;
             /**
              * Format: int64
-             * @description 额度上限（毫分；0 = 不限）
+             * @description 额度上限（单位；0 = 不限）
              */
             spend_limit_millis: number;
             /** Format: int64 */
@@ -7721,7 +7793,7 @@ export interface components {
             direction: "in" | "out";
             /**
              * Format: int64
-             * @description 金额（毫分，> 0）
+             * @description 金额（单位，> 0）
              */
             amount_millis: number;
             /** @description 幂等键（**必填**；作用域 org_id；重放返回原结果且不双记） */
@@ -7733,7 +7805,7 @@ export interface components {
             target_user_id?: number | null;
             memo?: string | null;
         };
-        /** @description 本次转账目标成员（out = 收款成员；in = 调用者自己）的**额度与用量**事实，与 roster 白名单同一集合。**不含任何个人余额**：转出回执曾回显目标成员的个人 钱包余额（owner 转 1 毫分即可逐成员枚举他人余额，F6 已删除该字段）。 */
+        /** @description 本次转账目标成员（out = 收款成员；in = 调用者自己）的**额度与用量**事实，与 roster 白名单同一集合。**不含任何个人余额**：转出回执曾回显目标成员的个人 钱包余额（owner 转 1 单位即可逐成员枚举他人余额，F6 已删除该字段）。 */
         OrgTransferTarget: {
             /** Format: int64 */
             user_id: number;
@@ -7743,12 +7815,12 @@ export interface components {
             fallback_personal: boolean;
             /**
              * Format: int64
-             * @description 额度上限（毫分；0 = 不限）
+             * @description 额度上限（单位；0 = 不限）
              */
             spend_limit_millis: number;
             /**
              * Format: int64
-             * @description 已累计消费（毫分；org 车道结算时累加）
+             * @description 已累计消费（单位；org 车道结算时累加）
              */
             spend_used_millis: number;
         };
@@ -7979,6 +8051,49 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    PostTemplatesUpstreamModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpstreamModelsPreviewBody"];
+            };
+        };
+        responses: {
+            /** @description 上游模型目录（截断时 truncated=true） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamModelsResponse"];
+                };
+            };
+            /** @description 输入非法（base_url 空/不可解析/以 /v1 结尾/超长；api_key 空/超长） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 并发闸满（upstream models fetch busy） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     GetTemplatesId: {
         parameters: {
             query?: never;
@@ -8047,6 +8162,56 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeletedResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostTemplatesIdUpstreamModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 上游模型目录（截断时 truncated=true） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamModelsResponse"];
+                };
+            };
+            /** @description 凭据类型不走静态密钥 / 生效 base_url 为空 / 没有已保存密钥的账号 / 账号出口绑定不可用 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 模板不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 并发闸满（upstream models fetch busy） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             default: components["responses"]["Error"];

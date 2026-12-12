@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 // Decode 管理面/用户面共享的严格 JSON 解码：未知字段 → 错误（拼错字段名从
@@ -98,7 +100,7 @@ func ClipLogPage[T any](page []T, limit int, id func(T) *int64) ([]T, *int64) {
 	return page, nil
 }
 
-// FormatMinor 最小单位（渠道币种分 / 余额毫分）→ 两位小数定点串（`%d.%02d`）。
+// FormatMinor 最小单位（渠道币种分 / 余额单位）→ 两位小数定点串（`%d.%02d`）。
 //
 // 支付网关契约面（spec 支付网关 §7-1）**禁止**让钱经过 float：服务端全程整数
 // 换算，只在响应边界格式化。管理面与用户面同款输出，故下沉到本包而不是各面
@@ -121,9 +123,13 @@ func FormatRateMicro(micro int64) string {
 	return fmt.Sprintf("%s%d.%06d", sign, micro/1_000_000, micro%1_000_000)
 }
 
-// FormatUSDFromMilli 余额毫分 → USD 定点串。1 USD = 100,000 毫分 = 100 分，
-// 故先整除 1000 折成"分"再共用 FormatMinor（支付订单的 credit_milli 恒是
-// usd_cents*1000，整除无损；全程整数，绝不经 float）。
+// FormatUSDFromMilli 余额单位 → USD 定点串。1 USD = domain.MoneyUnitsPerUSD
+// （1e9）单位 = 100 分，故先整除 `domain.MoneyUnitsPerCent`（1e7 单位/分）折成
+// "分"再共用 FormatMinor（支付订单的 credit_milli 恒是 usd_cents×1e7，整除无损；
+// 全程整数，绝不经 float）。
+//
+// **除数必须是常量而不是 1000**：单位从 1e-5 USD 抬到 1e-9 后，1 分 = 1e7 单位，
+// 写死 1000 会让每个订单的 `amount_usd` 变成真值的 10000 倍（$1 单显示 "10000.00"）。
 func FormatUSDFromMilli(creditMilli int64) string {
-	return FormatMinor(creditMilli / 1000)
+	return FormatMinor(creditMilli / domain.MoneyUnitsPerCent)
 }

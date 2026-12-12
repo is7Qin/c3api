@@ -1,0 +1,1 @@
+{"contents":[{"parts":[{"text":"q"}],"role":"user"},{"parts":[{"text":"a1","mediaResolution":"MEDIA_RESOLUTION_HIGH"}],"role":"model"},{"parts":[{"text":"a2"}],"role":"model"},{"parts":[{"text":"q2"}]},{"parts":[{"text":"q3"},{"text":"q4"}],"role":"user"}],"systemInstruction":{"parts":[{"text":"sys"}]}}

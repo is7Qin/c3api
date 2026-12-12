@@ -162,7 +162,7 @@ func TestUsageLogCallColumnsRoundtripPG(t *testing.T) {
 	require.Equal(t, domain.FormatOpenAIImages, got.Format, "format=openai-images 落库读回")
 	require.Equal(t, int64(5000), got.InputTokens, "image token 并入 input_tokens")
 	require.Equal(t, int64(20000), got.OutputTokens, "image token 并入 output_tokens")
-	require.Equal(t, int64(25000), got.TotalTokens, "TotalTokens 含 image tokens（口径不变）")
+	require.Equal(t, int64(25000), got.TotalTokens, "TotalTokens 含 image tokens（口径见 proxy.buildLog）")
 	require.Equal(t, int64(2), got.CallCount, "张数入 call_count")
 	require.Equal(t, int64(5_400), *got.PricePerCallMillis, "每张价入 price_per_call_millis")
 

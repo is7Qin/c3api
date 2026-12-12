@@ -11,7 +11,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"math"
 	"net/http"
 
 	"github.com/redis/go-redis/v9"
@@ -21,6 +20,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/discovery"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/httpface"
 	"github.com/is7qin/c3api/internal/latch"
 	"github.com/is7qin/c3api/internal/notify"
 	"github.com/is7qin/c3api/internal/pricing"
@@ -139,6 +139,9 @@ func newCodexFace(d codexDeps) *codexFace {
 	// 纳管紧跟 contBindW（managedWorkers 下方统一 wm.Register）。
 	convW := sdkbridge.NewConversationWorker(convBook, log, sdkbridge.ConversationWorkerConfig{
 		LocalRejects: proxy.ConvLocalRejects,
+		// 能力边界拒绝（cap_ 前缀）：`:countTokens` 的 fail-closed 出口计数，读口在
+		// proxy（计数所有权随拒绝发生地），本处只接线（backlog-cleanup-2 §4 S2）。
+		CountTokensUnsupported: proxy.GeminiCountTokensUnsupported,
 	})
 	f.convW = convW
 	// codex SDK 适配层装配（§3——统一失效回调先落生图路径；全量）：
@@ -210,10 +213,10 @@ func newCodexFace(d codexDeps) *codexFace {
 		UsageCapture:          cfg.Proxy.UsageCapture,
 		BillingCapture:        cfg.Billing.Enabled,
 		BehindCDN:             cfg.Proxy.BehindCDN, // client_ip 供应商头识别开关（true = 采信供应商头，默认；false = 直取 RemoteAddr）
-		// 低余额用户级并发钳制：cap 直通；阈值 USD → 毫分（×1e5 取整，与
-		// convert.go 余额毫分单位一致）。
+		// 低余额用户级并发钳制：cap 直通；阈值 USD → 单位（domain.MoneyUnitsPerUSD，
+		// 与 httpface 余额单位一致）。
 		LowBalanceConcCap:            cfg.Proxy.LowBalanceMaxConcurrency,
-		LowBalanceConcThresholdMilli: int64(math.Round(cfg.Proxy.LowBalanceThresholdUSD * 1e5)),
+		LowBalanceConcThresholdMilli: httpface.USDToUnits(cfg.Proxy.LowBalanceThresholdUSD),
 		StreamKeepaliveInterval:      cfg.Proxy.StreamKeepaliveInterval,
 	}, sched, rec, clients, auth, log, d.billHooks, errlogW, proxy.Deps{
 		Codex:         codexAdapter,

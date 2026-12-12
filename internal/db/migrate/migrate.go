@@ -176,59 +176,69 @@ func Head() (version int64, phase string) {
 //     迁移号让位说明：本功能原编号 0012/0013 与远端已发布的 probe 迁移撞车，合并时
 //     统一重编号为 0014/0015（内容不变）——迁移号全局串行，同一个 version 在 ledger
 //     里只能对应一种 schema 变更。
-//   - 16 = `0016_org_policy`（`organizations` / `org_members` /
+//   - 16 = `0016_money_unit_scale`（**纯数据迁移**：金额最小单位 1e-5 USD → 1e-9 USD，
+//     全部金额列原地 ×10000）。判据与前 15 条不同一档：它不改 schema，但**改了既有
+//     数据的语义**——本二进制（S1 起）把 `users.balance` 等列按 1e-9 解读，head=15 的
+//     库上这些列还是 1e-5 口径 ⇒ 读出来的余额/价格/成本全部是 **1/10000**。那是资损
+//     级错误，所以必须拦在启动门（`db_head < 16` ⇒ readonly + 打印 run `-migrate up`），
+//     不能靠运行期换算兜底（双单位并存会污染每一处聚合 SQL，spec §4 S2.6）。
+//     这条迁移是**唯一**的单位升级动作：不允许进程内启动期回填，也不允许靠
+//     `pricing sync` 重放替代（手工价 `source='manual'` 永不被覆盖、落榜模型不更新）。
+//     发布顺序：`replicas=0` → 等 ≥20s（discovery keyTTL）→ `-migrate up`（preflight
+//     拒绝活跃 member）→ 恢复副本，见 deploy/helm/README.md 与 internal/db/migrate/AGENTS.md。
+//   - 17 = `0017_org_policy`（`organizations` / `org_members` /
 //     `org_group_assignments` 三张表，组织政策轴）。判据与 7/8/9 同型：三张表是
 //     raw SQL 面（**不建 ent 实体**），ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
 //     请求路径的倍率装载在**启动装配期**无条件读 `org_group_assignments` /
 //     `org_members`（billing 的政策域**只在 `ReloadMultipliers` 里装载**：装配期
 //     显式调一次，此后由 KindMultipliers 失效触发；既有的 Reload 按 spec §10 不查
-//     org SQL）。head<16 的库上就是 42P01 ⇒ 政策域装载失败 ⇒ 沿用空政策视图 ⇒
+//     org SQL）。head<17 的库上就是 42P01 ⇒ 政策域装载失败 ⇒ 沿用空政策视图 ⇒
 //     组织专属倍率静默失效（用户覆盖与组默认还在，症状是「配了组织倍率但一点效果
 //     没有」）。因此必须启动门拦成 readonly，而不是运行期静默降级。
-//     0016 是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、`DBHead`
-//     前进到 16；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
-//   - 17 = `0017_usage_log_payer`（`usage_logs.payer_kind` / `payer_id` 两列 +
+//     0017 是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、`DBHead`
+//     前进到 17；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
+//   - 18 = `0018_usage_log_payer`（`usage_logs.payer_kind` / `payer_id` 两列 +
 //     一条合并的 NOT VALID CHECK；spec 2026-12-12-org-shared-balance §4.3，P2）。
 //     判据与 4/5/6/14 同型（ent client 恒带该列）：usage_logs 是 0001 的分区父表，
-//     列由 0017 + bootstrap-only 幂等 ALTER 提供；ent 生成的 UsageLog 实体的 SELECT
-//     展开**全部** schema 列 ⇒ head<17 的库上 QueryUsages / 任何 ent UsageLog 查询
+//     列由 0018 + bootstrap-only 幂等 ALTER 提供；ent 生成的 UsageLog 实体的 SELECT
+//     展开**全部** schema 列 ⇒ head<18 的库上 QueryUsages / 任何 ent UsageLog 查询
 //     都是 42703（写面 buildUsageLogCreate 显式 SetNillable 两列，P2 值为 nil ⇒
 //     列不落库 = NULL）。这是请求路径真的依赖新列，必须在启动期拦成 readonly。
-//     0017 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
-//     `DBHead` 前进到 17；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
+//     0018 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
+//     `DBHead` 前进到 18；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
 //     两列在 P2 恒 NULL（组织付款决议 P3 才接线）；结算侧的用户两车道已按
 //     `payer_kind IS NULL` 正面白名单取批——滚动窗口内 P2 实例只会让 org 行滞留
 //     未结算（不会错扣到成员个人余额），见 spec §14 残余风险。
-//   - 18 = `0018_org_funds`（`org_wallets` / `org_balance_logs` 两表 +
+//   - 19 = `0019_org_funds`（`org_wallets` / `org_balance_logs` 两表 +
 //     `org_members` 的付款开关/额度四列 + 组织车道部分索引；spec
-//     2026-12-12-org-shared-balance §4.4，P3）。判据与 7/8/9/16 同型：两表是 raw
+//     2026-12-12-org-shared-balance §4.4，P3）。判据与 7/8/9/17 同型：两表是 raw
 //     SQL 面（**不建 ent 实体**），ent 自动迁移看不到它们 ⇒ 水位是唯一保证。请求
 //     路径真的读写这些结构：资金域装载器（`LoadOrgFunds` / `LoadOrgWallets`）在
 //     启动装配期无条件读两表与四个新列（此后 10s 独立循环 + KindMultipliers
 //     触发）；credit/debit/write_off 与 admin 资金面写两表；org 结算车道写
-//     `org_wallets` / `org_balance_logs` / 成员额度列。head<18 的库上就是
+//     `org_wallets` / `org_balance_logs` / 成员额度列。head<19 的库上就是
 //     42P01/42703 ⇒ 必须启动门拦成 readonly。
-//     本条迁移**不再对 usage_logs 取 AccessExclusive**：只做 0017 的
+//     本条迁移**不再对 usage_logs 取 AccessExclusive**：只做 0018 的
 //     `VALIDATE CONSTRAINT`（第一条语句，独立事务只持 ShareUpdateExclusive）+
-//     一个部分索引。0018 同样是 0013 contract 之后的连续 expand ⇒ `DBContract`
-//     仍停在 13、`DBHead` 前进到 18；兼容判定 `db_contract == binary_contract`
+//     一个部分索引。0019 同样是 0013 contract 之后的连续 expand ⇒ `DBContract`
+//     仍停在 13、`DBHead` 前进到 19；兼容判定 `db_contract == binary_contract`
 //     不变（见 Verify）。
-//   - 19 = `0019_org_invites`（`org_invites` / `org_audit_log` 两表 + 三个索引；
-//     spec 2026-12-12-org-shared-balance §4.5，P4）。判据与 7/8/9/16 同型：两表是
+//   - 20 = `0020_org_invites`（`org_invites` / `org_audit_log` 两表 + 三个索引；
+//     spec 2026-12-12-org-shared-balance §4.5，P4）。判据与 7/8/9/17 同型：两表是
 //     raw SQL 面（**不建 ent 实体**），ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
 //     请求路径真的读写这些结构：`/api/user/org/invites*` 与
 //     `/api/user/me/invitations*` 读写 `org_invites`；转账/成员软删/额度重置/
 //     组织改名在事务内写 `org_audit_log`（审计行是资金命令的唯一 actor 事实）。
-//     head<19 的库上就是 42P01 ⇒ 必须启动门拦成 readonly。
-//     0019 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
-//     `DBHead` 前进到 19；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
-//   - 20 = `0020_org_reports`（`usage_org_group_hourly` 组织×分组×UTC 小时桶 +
+//     head<20 的库上就是 42P01 ⇒ 必须启动门拦成 readonly。
+//     0020 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
+//     `DBHead` 前进到 20；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
+//   - 21 = `0021_org_reports`（`usage_org_group_hourly` 组织×分组×UTC 小时桶 +
 //     `org_balance_logs` / `org_audit_log` 的普通 `(org_id)` 索引；
 //     spec 2026-12-12-org-shared-balance §4.1 / §12-P5）。
-//     判据与 7/8/9/16/18/19 同型：新表是 **raw SQL 面（不建 ent 实体）**，ent 自动
+//     判据与 7/8/9/17/19/20 同型：新表是 **raw SQL 面（不建 ent 实体）**，ent 自动
 //     迁移看不到它 ⇒ 水位是唯一保证。请求路径真的读写它：组织用量报表
 //     （admin `/organizations/{id}/usage/by-group`、owner `/api/user/org/usage`）读
-//     `usage_org_group_hourly`，head<20 的库上就是 42P01 ⇒ 必须启动门拦成 readonly。
+//     `usage_org_group_hourly`，head<21 的库上就是 42P01 ⇒ 必须启动门拦成 readonly。
 //     写入方是 stats-agg worker（每周期聚合，与水面无关；本迁移**也**只加对象）。
 //     `usage_org_group_hourly` **按天分区**（PARTITION BY RANGE (bucket_time)；P5 fix
 //     round1 F1）：保留期由 retention worker 按 `usage.stats_retention_days` DROP
@@ -238,8 +248,8 @@ func Head() (version int64, phase string) {
 //     （父表已登记 `partPartitionedParents` 与 `catalog.PartitionParents`）。
 //     两个索引只影响查询延迟，
 //     但**随表一起**抬水位（同一条迁移）：报表是请求路径的一部分，缺表的后果是 42P01。
-//     0020 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
-//     `DBHead` 前进到 20；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
+//     0021 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
+//     `DBHead` 前进到 21；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -248,7 +258,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 20
+const RequiredVersion int64 = 21
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -269,21 +279,15 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0013" 是 0013 跑完时的历史冻结 shape（0001 … 0013，labels 落库 + 阈值列已被
 //     contract 删除）。0012 没有独立快照：它是纯 expand，形状由 0013 的历史快照反向
 //     覆盖（0013 的 down 链回到 0012 时按 atExpand12 运行期捕获比对，见 runner_pg_test.go）。
-//   - "0015" 是 0015 跑完时的历史冻结 shape（0001 … 0015：0014 的 price_entries 1h
-//     价列 + 0015 的 usage_logs 两列 1h 缓存写事实）。0014 没有独立快照：纯 expand 的
-//     形状由 0015 的历史快照反向覆盖（0014 的 down 链回到 0013 时按 atHead13 运行期
-//     捕获比对，见 runner_pg_test.go）。
-//   - "0016" 是 0016 跑完时的历史冻结 shape（0001 … 0016：0016 的组织政策轴三表
-//     organizations / org_members / org_group_assignments + 两个部分唯一索引）。
-//   - "0017" 是 0017 跑完时的历史冻结 shape（0001 … 0017：0017 的 usage_logs 付款
-//     主体两列 payer_kind / payer_id + 一条合并的 NOT VALID CHECK
-//     usage_logs_payer_check）。
-//   - "0018" 是 0018 跑完时的历史冻结 shape（0001 … 0018：0018 的组织资金面两表
-//     org_wallets / org_balance_logs + org_members 的付款开关/额度四列 + 组织车道
-//     部分索引 usagelog_org_unbilled_id + 0017 那条 CHECK 已 VALIDATE）。
-//   - "0019" 是 0019 跑完时的历史冻结 shape（0001 … 0019：0019 的组织邀请
-//     org_invites + 组织审计 org_audit_log 两表与三个索引）。
-//   - "0020" 是当前 head 的完整 shape（0001 … 0020：0020 的组织报表面
+//   - "0016" 是 0016 跑完时的历史冻结 shape，与 "0015" **逐字节相同**：0016 是纯数据
+//     迁移（金额最小单位 1e-5 USD → 1e-9 USD，全部金额列原地 ×10000），不产生任何
+//     DDL 对象。两个文件都必须在——「0016 与 0015 逐字节相同」本身就是它的判据（有人
+//     往 0016 里混进一条 ALTER，这里立刻红）。
+//   - 本分支的组织功能五条迁移（0017_org_policy / 0018_usage_log_payer /
+//     0019_org_funds / 0020_org_invites / 0021_org_reports）**没有独立快照**：它们是
+//     尚未随任一发布冻结的连续 expand，中间形状由 runner_pg_test 的 `Up(Target:17..20)`
+//     运行期捕获、down 链按捕获的形状比对；只有当前 head 有快照。
+//   - "0021" 是当前 head 的完整 shape（0001 … 0021：0021 的组织报表面
 //     usage_org_group_hourly 的**分区父表**（relkind=p，PARTITION BY RANGE
 //     (bucket_time)，不含具体日分区——分区实例走 Dynamic 视图）+
 //     org_balance_logs_org_id / org_audit_log_org_id 两个 `(org_id)` 索引）。
@@ -383,8 +387,10 @@ type Verdict struct {
 	DBHead     int64
 	DBContract int64
 	// Ahead 是「已应用、但本二进制没有」的版本（> BinaryHead）。这是 k8s 回退
-	// 场景下的正常状态：expand-only 保证旧二进制能跑新库，所以它是 WARN 而不是
+	// 场景下的正常状态（expand-only 保证旧二进制能跑新库），所以它是 WARN 而不是
 	// 问题。低于 BinaryHead 的未知版本仍是问题（有人删了迁移）。
+	// ⚠ 含停机型数据迁移（如 0016 的单位缩放）时「expand-only」不成立，但那在本层
+	// 判不出来也救不了：见 Decide 的注释。
 	Ahead []int64
 	// Problems 非空表示不可服务（缺版本、收缩超前、checksum 不一致、未知版本）。
 	Problems []string
@@ -418,6 +424,9 @@ func (d Decision) Ready() bool { return d.Mode == ModeServe }
 //	db_head < RequiredVersion            ⇒ readonly（缺本二进制必需的列/表）
 //	contract 水位超前 / checksum 漂移     ⇒ readonly（收缩已发生，本二进制真不兼容）
 //	db_head > binary_head，contract 相同 ⇒ serve + WARN（k8s 回退靠这条）
+//	  这条 WARN 只对**纯 expand** 成立；停机型数据迁移（0016 的单位缩放）不在此列，
+//	  而代码层无法补救（旧二进制不含该迁移的知识）⇒ 见下面 Decide 里的注释与
+//	  deploy/helm/README.md 的「Rollback prohibition」
 //	相等                                 ⇒ serve
 //
 // 迁移永不在这里执行：本函数只判「能不能服务」。
@@ -436,6 +445,13 @@ func Decide(v Verdict) Decision {
 		return d
 	}
 	if v.DBHead > v.BinaryHead {
+		// 注意：判据是「纯 expand」——本函数**不**排除停机型数据迁移（0016 这类）。
+		// 为什么不做代码层信号：旧二进制不含未来迁移的知识（它连 needsZeroInstances
+		// 这个概念都没有），任何在这里写的判断都只对本分支之后的二进制生效，救不了
+		// 已经跑在错单位数据上的那一版。唯一的防线是发布/回滚顺序，写在
+		// deploy/helm/README.md 的「Rollback prohibition」与 internal/db/migrate/AGENTS.md。
+		// （本分支起的二进制会给这条 WARN 附带 db_head/binary_head/binary_required 字段，
+		// 便于事故中 grep；旧二进制只打 WARN 那一行 + detail。）
 		d.Warnings = append(d.Warnings, fmt.Sprintf(
 			"database schema head %d is ahead of this binary's head %d (contract watermarks equal: %d); serving on the expand-only guarantee",
 			v.DBHead, v.BinaryHead, v.DBContract))
@@ -446,9 +462,9 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0013" 历史冻结、"0015" … "0019" 历史冻结、"0020" 当前 head；
-	// "0012"/"0014" 不冻结快照文件，中间形状由 runner_pg_test 的
-	// `Up(Target:12)` / `Up(Target:14)` 捕获）：账本空 + 有 schema 时，当前 catalog
+	// "0003" … "0016" 历史冻结、"0021" 当前 head；"0012"/"0014" 与
+	// "0017"…"0020" 不冻结快照文件，中间形状由 runner_pg_test 的
+	// `Up(Target:…)` 捕获）：账本空 + 有 schema 时，当前 catalog
 	// 必须与该快照逐对象相等。
 	Snapshot string
 	// SchemaVersion 是 settings.schema_version 的期望值。非空且库里存了别的值
@@ -537,6 +553,26 @@ func Inspect(ctx context.Context, db *sql.DB) (catalog.Manifest, error) {
 func Verify(ctx context.Context, db *sql.DB) (Verdict, error) {
 	return newRunner(db, migrationFS, LockOptions{}).verify(ctx)
 }
+
+// needsZeroInstances 是「必须先把所有实例缩到 0 才能应用」的版本清单（当前只有
+// 0016 金额单位整体缩放）。
+//
+// 为什么是代码常量而不是从迁移文件头推断：与 RequiredVersion 同一条纪律——「这条
+// 迁移要求在线实例数为 0」不是 schema 的形状，把它编码进文件名/SQL 注释只会多出一处
+// 需要同步的真相；它必须与迁移实现同一处被评审。
+//
+// 为什么 0016 在内：它把**每一个金额列**原地 ×10000，而混合版本窗口不可事后区分
+// （旧二进制把新单位读成 ×10000 的余额、新二进制把旧单位读成 1/10000）。Redis 心跳
+// member 不带版本（discovery.go 的 hostname-pid-nonce），所以「有没有别人在跑」是
+// 唯一可判的前置条件，由 cmd/server 的 `-migrate up` preflight 读 Redis 判定。
+//
+// 新增一条这样的迁移 = 在这里加一行 + 在 cmd/server/migrate_preflight.go 写明理由；
+// TestNeedsZeroInstances 会钉住「清单里的版本真的存在、且不高于 head」。
+func needsZeroInstances() []int64 { return []int64{16} }
+
+// NeedsZeroInstances 返回「必须先把实例缩到 0 才能应用」的版本清单（拷贝，防调用方
+// 改到内部清单）。给 `-migrate up` 的 preflight 用（cmd/server）。
+func NeedsZeroInstances() []int64 { return append([]int64(nil), needsZeroInstances()...) }
 
 // Adopt 把「账本空 + 已有 schema」的库收养为 baseline 版本。
 func Adopt(ctx context.Context, db *sql.DB, opts AdoptOptions) (AdoptResult, error) {

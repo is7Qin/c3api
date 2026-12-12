@@ -509,7 +509,7 @@ func TestImagesCodexStreamSSE(t *testing.T) {
 	require.Equal(t, int64(2), l.CallCount, "流终张数 = completed 数（入 call_count）")
 	require.Equal(t, int64(1), l.InputTokens, "usage 平铺 image tokens 落账（并入 in）")
 	require.Equal(t, int64(2), l.OutputTokens)
-	require.Equal(t, int64(3), l.TotalTokens, "tt = image tokens 之和（张数不入）")
+	require.Equal(t, int64(3), l.TotalTokens, "total = image tokens 之和（张数不入）")
 	require.Equal(t, int64(5400), *l.PricePerCallMillis, "per-image 快照列")
 	require.Equal(t, int64(10800), l.Cost, "2 张 × 5400 ×1 倍率")
 	require.Equal(t, "auto", l.BillingTier, "有价行 → 归一化照常")

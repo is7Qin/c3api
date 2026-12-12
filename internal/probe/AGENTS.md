@@ -16,24 +16,53 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
 - 静态 key 族（`api_key` / `responses-special` / `custom`）：`pkg/aiclient.Factory` 的
   `ChatCompletionRaw` / `ResponseRaw` / `AnthMessageRaw` / `ImagesRaw` / `SearchRaw`，
   路径来自 `domain.ResolveUpstreamPath`（与 proxy 热路径同一份键表/默认端点），
-  `RelayHeaders(nil)`。
+  `RelayHeaders(nil)`。**gemini 例外且是唯一例外**：`RawPost`（复用 authHeader 形参面，
+  不新增导出方法）+ 路径 `domain.ExpandUpstreamPath`（`v1beta/models/{model}:{action}`
+  模板，生成式动作因此固定 `generateContent`）+ 鉴权头 `x-goog-api-key`（URL **不含**
+  `?key=`）；它仍走 `probeStatic` 这一个出口函数（成功判定的两个常量不许长到新函数里，
+  见不变量 15 的 AST 允许名单门）。
 - codex 族（`codex-pat` / 未过期 `codex-oauth`）：`internal/sdkbridge.StreamBodyOnce`
   （文本四格式）、`sdkbridge.GenerateImageOnce`（images）、`sdkbridge.SearchOnce`
   （search）；只搬运 SDK 机制。请求体、200 body 读取、SSE 终态、成功判定与预览
   全部在本包。**不走**生产 `sdkbridge.Codex` 条目/Auth/失败回调/轮转。
-- custom 模板的静态 key 族同时消费模板 `request_patch`（spec `custom-request-patch` §7.3/§7.4）：`ProbeSpec.Upstream` 由 service 与逐格式路径同一处装填；5 个 factory 调用（`probe.go` 的 `ChatCompletionRaw`/`ResponseRaw`/`AnthMessageRaw` + `content.go` 的 `ImagesRaw`/`SearchRaw`）的头装饰器由 `domain.RequestPatchHeaderDecorator` 构造（`probeHeaderDecorator` 零逻辑投影，apiKey 固定取 `spec.Credential` **原始裸 key**），body 经 `(*Prober).applyBodyPatch` → `domain.ApplyRequestPatch` 在既有合成体之后、出站之前应用——层选择/逐层判据/执行器全部与 proxy 共用**唯一实现**，本包只做零逻辑委托，不复制判据。格式键与上游路径同键（`openai-responses-ws` 探测实际走 HTTP responses 语义但键与 path 一致）；images 按 `ProbeSpec.ImageMode` 取 `openai-images.generations` / `.edits`，edits multipart **只注入头**（非 JSON 结构性跳过、不触告警）；无配置 ⇒ nil 装饰器 / 原 slice（0 alloc，注入回调的生产形态下同样硬断言）。
+- custom 模板的静态 key 族同时消费模板 `request_patch`（spec `custom-request-patch` §7.3/§7.4）：`ProbeSpec.Upstream` 由 service 与逐格式路径同一处装填；6 个 factory 调用（`probe.go` 的 `ChatCompletionRaw`/`ResponseRaw`/`AnthMessageRaw`/`RawPost`(gemini) + `content.go` 的 `ImagesRaw`/`SearchRaw`）的头装饰器由 `domain.RequestPatchHeaderDecorator` 构造（`probeHeaderDecorator` 零逻辑投影，apiKey 固定取 `spec.Credential` **原始裸 key**），body 经 `(*Prober).applyBodyPatch` → `domain.ApplyRequestPatch` 在既有合成体之后、出站之前应用——层选择/逐层判据/执行器全部与 proxy 共用**唯一实现**，本包只做零逻辑委托，不复制判据。格式键与上游路径同键（`openai-responses-ws` 探测实际走 HTTP responses 语义但键与 path 一致）；images 按 `ProbeSpec.ImageMode` 取 `openai-images.generations` / `.edits`，edits multipart **只注入头**（非 JSON 结构性跳过、不触告警）；无配置 ⇒ nil 装饰器 / 原 slice（0 alloc，注入回调的生产形态下同样硬断言）。
 - **残余失败可观测性（P5 fix1，spec §7.4/§8）**：JSON body 但 sjson 残余失败（保存期已拦，只可能是手工改库的脏值）⇒ 原 body 裸透传、探测不中止、不分类为 probe 失败，并调用构造期注入的 `Options.PatchWarn(templateID, format)` **恰好一次**（nil = 静默）。该回调由组合根（`cmd/server/wiring_billing.go`）注入 `proxy.PatchWarnFunc(log)`——HTTP/WS 面同一份固定文案 + 同一张 `template_id+format` 1min 限频表的**单一实现**（见 `internal/proxy/request_patch.go` 的 `emitBodyPatchWarn`/`bodyPatchWarnGate`）。**probe 包自身仍不写日志、不 import logx、不新增架构边**，只把「残余失败发生了」这一事实交给注入的 func；成功/结构性跳过/无配置路径都不触回调。
 - 不落库、不计费、不改账号状态、不进调度/规则/失败统计。
 
+`Prober.ListModels(ctx, domain.UpstreamModelsRequest)` 是本包**唯一**的管理面只读
+出站面：用调用方拼好的完整 URL 与出口发一条 `GET {base_url}/v1/models`，返回
+`domain.UpstreamModels`（解析后的模型名 + 实际 endpoint + 截断位）。它与探测车道
+的边界：
+
+- **不写日志**（本包不 import logx）；日志面在 service（`upstream_models` 一条）。
+- **不组请求体、不走 `pkg/aiclient.Factory`、不消费 `request_patch`**：模型目录是
+  只读目录查询，没有请求格式；custom 模板若要求该 GET 带 patch 头，本包不会失败在
+  patch 上，而是由上游返回 4xx ⇒ 固定 502（显式失败，不静默失效，也不为此手写第二
+  份头装饰）。头只有 `Authorization: Bearer <key>` 与 `Accept: application/json`。
+- **守卫三件事全部来自 `guardedClient`**（origin 锁定 / 不跟随重定向 / 2 MiB 上限），
+  不复制任何一份；本函数自己判出口未装配（pool/client 为 nil）而不让调用方先 `For`。
+- 失败只有一种类型 `*domain.UpstreamModelsStatusError`：`Status` 只装上游状态码，
+  `Reason` 只装本地固定原因（体超限 / 非 JSON / 非模型目录），文本由 `domain` 常量
+  拼出；底层传输错误文本、上游响应体、URL 与 APIKey 都不进入错误文本（管理面 502
+  body 直接取 `err.Error()`）。ctx 取消原样透传，其余传输失败一律状态 0 的固定文案。
+  **合法空目录（`{"data":[]}`）不是失败**：返回成功 + 非 nil 空切片（`[]` 而非
+  `null`），`Reason` 只在形状不对时出现——空目录 ≠ 形状不对，把它当失败会让管理面
+  把一个合法的空目录报成上游 502。
+- 并发准入与期限**不在本包**：service 用独立的 `modelsLimiter`（2 执行 + 8 等待，
+  与探测闸容量独立）在存储读取之前准入，并给一次 `context.WithTimeout`
+  （`domain.UpstreamModelsTimeout`）。
+
 ## 格式与输入（account-probe-content）
 
-- `format` 六值：`openai-chat` / `openai-responses` / `openai-responses-ws` /
-  `anthropic` / `openai-images` / `openai-search`。`openai-images` 由 `ProbeSpec.ImageMode`
-  （`generations`/`edits`）选端点；`openai-search` 走 `/v1/alpha/search`。
+- `format` 七值：`openai-chat` / `openai-responses` / `openai-responses-ws` /
+  `anthropic` / `openai-images` / `openai-search` / `gemini`。`openai-images` 由
+  `ProbeSpec.ImageMode`（`generations`/`edits`）选端点；`openai-search` 走
+  `/v1/alpha/search`；`gemini` 走 `/v1beta/models/{model}:generateContent`（模型名**只在
+  路径里**，请求体无 `model`/`stream`；custom 模板可用 `upstream_paths` 第 8 键覆盖模板）。
 - `ProbeSpec.Input` 已由 service 按格式填好缺省值并 trim/按 UTF-8 字节校验；本包
   **不提供第二份默认值**，只把它写入对应 wire 字段（chat `messages[].content`、
   responses `input[].content[].text`、anthropic `messages[].content`、images
-  `prompt`、search `queries[]`）。
+  `prompt`、search `queries[]`、gemini `contents[0].parts[0].text` + `generationConfig.maxOutputTokens`）。
 - images generations（静态族）：JSON `{model,prompt}`；`response_format` 仅
   `dall-e-*` 携带（dall-e 默认返回 url、探测需要 b64；gpt-image 系不接受该参数，
   部分上游返回 400）。
@@ -59,7 +88,8 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    malformed Location / redirect 解析错误归一为 `probe blocked cross-origin redirect`
    （status 0），不回显 Location/URL。
 4. **响应体硬上限：文本/SSE/search 2 MiB，images 8 MiB**：静态族文本用
-   `newCappedTransport` 对非 2xx 截断到 2 MiB、2xx 允许读到 2 MiB+1；images
+   `guardedClient(..., ProbeMaxBodyBytes, ProbeMaxBodyBytes, false)` 对非 2xx 与
+   2xx 都截断到 2 MiB（2xx 允许读到 2 MiB+1，多出的那一个字节是溢出证据）；images
    静态族用 `newCappedTransportLimit(..., ProbeMaxImageResponseBytes,
    ProbeMaxBodyBytes, true)`（**只有 200** 允许 8 MiB+1；非 200 恰好 2 MiB）。
    search 用 `newCappedTransportLimit(..., ProbeMaxBodyBytes, ProbeMaxBodyBytes,
@@ -78,10 +108,15 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    新增字节（2 MiB 单行分 1 KiB 到达不会 O(n²) 重扫）；停在终态空行时只返回
    `[:lineEnd]`，不带同一次 read 的预读尾巴。单行 data 直接引用 body 切片，只有
    多行 data 才写复用缓冲，2 MiB 的 `data:0\n\n` 微事件洪泛分配为 O(body)。
-   cap 构造私有；生产只经 `guardedHTTPClient` / `guardedHTTPClient200Only` /
-   `guardedCodexTransport`。`guardedCodexTransport` 包的是出口的 `eg.Codex.Transport`
-   （关闭自动压缩的 Codex 底座，与生产 sdkbridge 同源）；`eg.Codex == nil` 只有测试
-   字面量，回退 `eg.HTTP.Transport`。
+   **三件守卫（origin 锁定 + no-redirect + 体积上限）的唯一构造器是
+   `guardedClient`**：`guardedHTTPClient`（文本族）/ `guardedHTTPClient200Only`
+   （images/search）二者是它的薄包装，`ListModels` 也直接走它。`guardedCodexTransport`
+   因 origin 固定（`codexOrigin*`，不是调用方给的 base_url）而**自建** `originGuard`
+   + cap（底座是出口的 `eg.NoCompression().Transport`，关闭自动压缩，与生产
+   sdkbridge 同源）：判据与 `guardedClient` 同源（同一个 `originGuard`/`capTransport`
+   类型、同一份上限判据），但它**不是** `guardedClient` 的包装，别把三个探测适配器
+   的「薄包装」清单扩大到四个。`eg.NoCompression() == nil` 只有测试字面量，回退
+   `eg.HTTP.Transport`。
 5. **期限/准入边界在 service**：本包只读 `ctx.Err()` 并映射状态 0 的固定文案；
    任何超时/取消（含响应头已到但 body 未读完、SDK 吞掉非 200/401 预读 body
    错误、以及图片取图阶段）必须优先于真实 HTTP 状态、响应体上限溢出与状态分类。
@@ -97,7 +132,7 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    **守卫必须长在「调 gjson 的那个函数」里，不在调用方**。校验面折叠进抽取面
    （成功 ⇔ 抽到非空可展示输出）之后，`validateStatic`/`validateSearch` 都只是
    一行包装，守卫若留在调用方一侧会随折叠蒸发。当前各入口的守卫位置：
-   `extractStaticPreview`（覆盖 chat/responses/anthropic 三格式）与
+   `extractStaticPreview`（覆盖 chat/responses/anthropic/gemini 四格式）与
    `extractSearchPreview`（search）各自在首行守卫；`errorCodeDetail`、`validateCodexSSE`
    在切片前自行守卫。
    ⚠ 这条曾经漏过：`validateSearch` 被折成一行后守卫没跟着搬进
@@ -146,7 +181,8 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
 13. **安全预览（唯一窄例外）**：成功判定通过后抽取（与不变量 11 同一元素）。文本四
     格式按确定性字段路径（chat choices/message.content + tool_calls.arguments +
     reasoning_content；responses output_text→output[].content[].output_text；
-    anthropic content[]text；codex SSE 终态 `response.completed` 的
+    anthropic content[]text；gemini candidates[].content.parts[].text（跳过
+    `thought:true`）+ functionCall `name(args)`；codex SSE 终态 `response.completed` 的
     `data.response`）；search 只取 `output` 字符串，为空
     时按顺序取 `results[].web_search.title/content`（**url 永不投影**）；images
     的 `output_preview` 恒为空，`image_previews` 只取 `data[].b64_json`。先抽取、
@@ -195,8 +231,9 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    - codex 族的「原文」是**到首个终态事件为止的 SSE 文本**，**不是完整连接字节流**：
      扫描在终态处停止读入（spec-probe-dataplane §11 已裁决不做 drain）。
      这一点必须在 UI 与契约注释里写清楚。
-14. **输出 token 上限 = `domain.ProbeDefaultOutputTokens`（32000）**：静态文本三格式
-    （chat/responses/anthropic）都请求该值；16 会让任何需要推理的问题在推理阶段就被
+14. **输出 token 上限 = `domain.ProbeDefaultOutputTokens`（32000）**：静态文本四格式
+    （chat/responses/anthropic/gemini）都请求该值（gemini 是
+    `generationConfig.maxOutputTokens`）；16 会让任何需要推理的问题在推理阶段就被
     截断，健康账号因此被判失败。search 的 `max_output_tokens: 256` 是自己的 wire
     形状，不改。codex 族**无法**设该值（SDK 白名单不含 `max_output_tokens`，非白名单
     键被丢弃）：**codex 单次探测的输出成本只受 `ProbeTimeout` 约束**。

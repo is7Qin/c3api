@@ -174,6 +174,12 @@ func finalizeResult(spec domain.ProbeSpec, res domain.ProbeResult) domain.ProbeR
 // probeStatic 静态 key 族（api_key / responses-special / custom）：aiclient
 // Factory 的原始方法 + 账号出口 client（克隆后替换 Transport = cap∘guard）。
 //
+// 文本四格式（chat / responses / anthropic / gemini）共用本函数作为**唯一出口**：
+// 响应判定（原文 + 「抽到非空可展示输出」）逐字相同，只有出站形态不同（payload、
+// 鉴权头、路径展开各一个 switch 分支）。成功判定的两个常量必须留在出口函数里
+// （probe_decl_truth_test.go 的 D8 允许名单门），所以 gemini 也走这里而不是
+// 另开一个 lane 函数。
+//
 // 第二个返回值是上游响应体原文（readLimitedBody 的既有结果，不新增读取/分配）；
 // 传输层失败或 body 溢出上限时为零值——那两种情况下没有可呈现的完整原文。
 func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain.ProbeResult, domain.ProbeRawBody) {
@@ -184,7 +190,13 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain
 	if !ok {
 		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
+	// 路径：gemini 是**模板键**（`v1beta/models/{model}:{action}`），没有静态尾段
+	// ——ResolveUpstreamPath 会拼出 "/v1/" + 空尾段，故走唯一展开器
+	// （spec chat-to-gemini §4.7）。其余四格式逐字节不变。
 	path := domain.ResolveUpstreamPath(spec.CredentialType, spec.Upstream, key, domain.UpstreamDefaultTail(key))
+	if spec.Format == domain.FormatGemini {
+		path = domain.ExpandUpstreamPath(spec.CredentialType, spec.Upstream, spec.UpstreamModel, false)
+	}
 	hc, err := p.guardedHTTPClient(spec)
 	if err != nil {
 		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
@@ -207,13 +219,18 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain
 		resp, call = p.factory.ResponseRaw(ctx, spec.TemplateID, spec.BaseURL, path, spec.Credential, payload, nil, hc, decorate)
 	case domain.FormatAnthropic:
 		resp, call = p.factory.AnthMessageRaw(ctx, spec.TemplateID, spec.BaseURL, path, spec.Credential, payload, nil, hc, decorate)
+	case domain.FormatGemini:
+		// 鉴权头是 `x-goog-api-key`（不是 Authorization/x-api-key），URL 不含
+		// `?key=`——与数据面同一条判据。复用 Factory.RawPost 的 authHeader 参数面：
+		// **不新增导出方法**（egress 门禁的出站方法集合因此不变，只有调用点数变）。
+		resp, call = p.factory.RawPost(ctx, spec.TemplateID, spec.BaseURL, path,
+			"x-goog-api-key", spec.Credential, payload, nil, hc, decorate)
 	default:
 		return domain.ProbeResult{Error: domain.ProbeErrorRequestFailed}, domain.ProbeRawBody{}
 	}
 	if call != nil {
 		return domain.ProbeResult{Error: classifyTransportError(call)}, domain.ProbeRawBody{}
 	}
-
 	res := domain.ProbeResult{StatusCode: resp.StatusCode}
 	body, overflow, readErr := readLimitedBody(resp.Body, domain.ProbeMaxBodyBytes)
 	_ = resp.Body.Close() // 恰好一次（body 归本函数）
@@ -391,30 +408,61 @@ func (p *Prober) guardedHTTPClient200Only(spec domain.ProbeSpec) (*http.Client, 
 
 func (p *Prober) guardedHTTPClientWith(spec domain.ProbeSpec, onlyOKOverflow bool) (*http.Client, error) {
 	if p.pool == nil {
-		return nil, errors.New("egress pool not configured")
+		return nil, errEgressPoolNotConfigured
 	}
 	eg := p.pool.For(spec.Egress)
 	if eg == nil || eg.HTTP() == nil {
-		return nil, errors.New("egress client not configured")
+		return nil, errEgressClientNotConfigured
 	}
 	u, err := url.Parse(spec.BaseURL)
 	if err != nil || u.Scheme == "" || u.Hostname() == "" {
 		return nil, fmt.Errorf("invalid base_url %q", spec.BaseURL)
 	}
+	if onlyOKOverflow {
+		okMax, errorMax := probeResponseLimits(spec)
+		return p.guardedClient(u, eg, okMax, errorMax, true)
+	}
+	// 文本族：2xx 与非 2xx 都恰好 2 MiB，2xx 允许读到 +1 用于发现溢出——不走
+	// probeResponseLimits，那条按格式选 8 MiB 的判据只属于 200-only 车道。
+	return p.guardedClient(u, eg, domain.ProbeMaxBodyBytes, domain.ProbeMaxBodyBytes, false)
+}
+
+// guardedClient 是**三件守卫的唯一构造器**（origin 锁定 + 不跟随重定向 + 响应体硬
+// 上限）：克隆出口 client 并替换 Transport 为 capTransport(originGuard(出口
+// Transport))，同时关掉重定向跟随。三件事一次都不少。
+//
+// 生产入口：guardedHTTPClient / guardedHTTPClient200Only（文本族与 images/search 的
+// 静态族 client，二者都是本函数的**薄包装**）与 ListModels。任何新出站面都必须从
+// 这里拿 client，不得自建第二份。
+//
+// 唯一例外是 guardedCodexTransport：它的 origin 固定（codexOrigin*，不是调用方给的
+// base_url）、底座是出口的 NoCompression transport，因此**自建** originGuard + cap。
+// 判据与这里同源（同一个 originGuard/capTransport 类型、同一份上限判据），但它不是
+// 本函数的包装——别把它算进「薄包装」清单。
+//
+// okMax/errorMax 是成功/非成功响应体上限，onlyOKOverflow = true 时只有 200 允许
+// okMax+1（images/search 语义），否则全部 2xx 允许 +1（文本族溢出探测语义）。
+// 调用方先做**出口池**判空（`p.pool == nil` 属调用面）；`eg` 的判空在本函数保留
+// 一份参数防御（与 `guardedCodexTransport` 共用同一文案）——两个生产调用点虽然都
+// 已先判过，删掉这一份会让未来的调用点直接 nil-deref。
+//
+// target **必须非 nil**：两个生产入口（guardedHTTPClientWith 与 ListModels）都在
+// 调用前校验已解析 URL 的 Scheme/Hostname，解析失败/空值在调用面就已经返回，本
+// 函数不重复判。nil 在这里既不可达也不可观测，加一条判据只会多一个谁都不该看到
+// 的错误文案（本包不写固定文案字面量，词表在 internal/domain）。
+func (p *Prober) guardedClient(target *url.URL, eg *egress.Client, okMax, errorMax int64, onlyOKOverflow bool) (*http.Client, error) {
+	if eg == nil || eg.HTTP() == nil {
+		return nil, errEgressClientNotConfigured
+	}
 	hc := *eg.HTTP()
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	guard := &originGuard{
 		next:   transportOrDefault(eg.HTTP().Transport),
-		scheme: strings.ToLower(u.Scheme),
-		host:   strings.ToLower(u.Hostname()),
-		port:   effectivePort(u),
+		scheme: strings.ToLower(target.Scheme),
+		host:   strings.ToLower(target.Hostname()),
+		port:   effectivePort(target),
 	}
-	if onlyOKOverflow {
-		okMax, errorMax := probeResponseLimits(spec)
-		hc.Transport = newCappedTransportLimit(guard, okMax, errorMax, true)
-	} else {
-		hc.Transport = newCappedTransport(guard)
-	}
+	hc.Transport = newCappedTransportLimit(guard, okMax, errorMax, onlyOKOverflow)
 	return &hc, nil
 }
 
@@ -431,11 +479,11 @@ func probeResponseLimits(spec domain.ProbeSpec) (okMax, errorMax int64) {
 // 出口的 Codex 底座（关闭自动压缩）。
 func (p *Prober) guardedCodexTransport(spec domain.ProbeSpec) (http.RoundTripper, error) {
 	if p.pool == nil {
-		return nil, errors.New("egress pool not configured")
+		return nil, errEgressPoolNotConfigured
 	}
 	eg := p.pool.For(spec.Egress)
 	if eg == nil || eg.HTTP() == nil {
-		return nil, errors.New("egress client not configured")
+		return nil, errEgressClientNotConfigured
 	}
 	// Codex 出站用出口的"关闭自动压缩"底座（egress.Client.NoCompression()）；Codex
 	// 为 nil 只出现在测试里手写的出口字面量，回退 HTTP 面 transport。
@@ -458,6 +506,13 @@ func transportOrDefault(rt http.RoundTripper) http.RoundTripper {
 	}
 	return rt
 }
+
+// 出口未装配的装配错误（探测与上游模型目录两个执行面共用同一份文案）：值放在
+// 变量里而不是逐个 errors.New 字面量，免得同一个装配判据在包里出现两份拼写。
+var (
+	errEgressPoolNotConfigured   = errors.New("egress pool not configured")
+	errEgressClientNotConfigured = errors.New("egress client not configured")
+)
 
 // errBlockedOrigin 是 originGuard 的拒绝哨兵：classifyTransportError 用
 // errors.Is 识别（而不是匹配错误文本），普通传输失败不会因 host/URL 文本
@@ -501,15 +556,6 @@ func effectivePort(u *url.URL) string {
 		return "80"
 	}
 	return ""
-}
-
-// newCappedTransport 给响应体加硬上限：非 2xx 截断到 2 MiB（SDK 内部对非 200 的
-// io.ReadAll 也只能拿到 ≤2 MiB）；静态族 2xx 允许读到 2 MiB+1（多一个字节用于
-// 发现溢出——调用方读到第 2 MiB+1 字节即判失败）。
-//
-// 私有测试 seam：生产装配只经 guardedHTTPClient 构造本类型。
-func newCappedTransport(next http.RoundTripper) http.RoundTripper {
-	return newCappedTransportLimit(next, domain.ProbeMaxBodyBytes, domain.ProbeMaxBodyBytes, false)
 }
 
 // newCappedTransportLimit 是 capTransport 的唯一构造：okMax 是成功响应
@@ -742,9 +788,41 @@ func staticPayload(format domain.RequestFormat, model, input string) []byte {
 			Messages:  []probeMessage{{Role: "user", Content: input}},
 		})
 		return b
+	case domain.FormatGemini:
+		// 模型名**不进** body（在路径里，由 ExpandUpstreamPath 展开）：这是 gemini
+		// 与其余三格式的唯一形态差异。
+		b, _ := json.Marshal(geminiProbePayload{
+			Contents: []geminiProbeContent{{
+				Role:  "user",
+				Parts: []geminiProbePart{{Text: input}},
+			}},
+			GenerationConfig: geminiProbeConfig{MaxOutputTokens: domain.ProbeDefaultOutputTokens},
+		})
+		return b
 	default:
 		return nil
 	}
+}
+
+// geminiProbePayload gemini 探测体的最小形态（spec §4.7）：单条 user text +
+// 输出上限。不含 system/tools/thinking——探测只判「这个模型在这个账号上能不能
+// 给出可展示输出」。
+type geminiProbePayload struct {
+	Contents         []geminiProbeContent `json:"contents"`
+	GenerationConfig geminiProbeConfig    `json:"generationConfig"`
+}
+
+type geminiProbeContent struct {
+	Role  string            `json:"role"`
+	Parts []geminiProbePart `json:"parts"`
+}
+
+type geminiProbePart struct {
+	Text string `json:"text"`
+}
+
+type geminiProbeConfig struct {
+	MaxOutputTokens int `json:"maxOutputTokens"`
 }
 
 // ---- 成功判定（spec §5.2；与抽取面同一份判据） ----

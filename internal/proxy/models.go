@@ -17,24 +17,39 @@ import (
 // 空 data 数组（200 不 404）；组不存在/快照未加载 → 404（对齐 Select 的
 // ErrGroupNotFound 语义——鉴权已过但组失效）。
 func (p *Proxy) HandleModels(w http.ResponseWriter, r *http.Request) {
-	meta, ok := p.auth.Authenticate(r)
-	if !ok {
-		writeErr(w, errInvalidKey)
-		return
-	}
-	models, ok := p.sched.GroupModels(meta.GroupID)
-	if !ok {
-		writeErr(w, errGroupNotFound)
+	groupID, models, fail := p.lookupGroupModels(r)
+	if fail != nil {
+		writeErr(w, fail)
 		return
 	}
 	data := make([]modelInfo, 0, len(models))
 	for _, m := range models {
 		data = append(data, modelInfo{
 			ID: m, Object: "model", Created: 0,
-			OwnedBy: strconv.FormatInt(meta.GroupID, 10),
+			OwnedBy: strconv.FormatInt(groupID, 10),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+// lookupGroupModels 两个模型列表端点（`/v1/models` 与 `/v1beta/models*`）的共享
+// 内核：鉴权快照 → 组模型列表（调度器内存快照，**零 DB 零上游**）。
+//
+// **不含错误写出**：两端的错误信封不同（OpenAI wire vs google envelope），失败返回
+// 哨兵指针（`errInvalidKey` / `errGroupNotFound`），调用方各按自己的格式写出——只有
+// 数据源与判定顺序一处，信封各一份（`writeErr` / `writeGatewayTypeError`）。
+// 失败语义与既有 `/v1/models` 逐字一致：鉴权失败 → 401；组不存在/快照未加载 →
+// 404（对齐 Select 的 ErrGroupNotFound）；空组 → 空列表（不是错误）。
+func (p *Proxy) lookupGroupModels(r *http.Request) (groupID int64, models []string, fail *formatError) {
+	meta, ok := p.auth.Authenticate(r)
+	if !ok {
+		return 0, nil, errInvalidKey
+	}
+	models, ok = p.sched.GroupModels(meta.GroupID)
+	if !ok {
+		return 0, nil, errGroupNotFound
+	}
+	return meta.GroupID, models, nil
 }
 
 // modelInfo OpenAI /v1/models 的 data[] 元素（OpenAI 标准 wire）：id = 模型

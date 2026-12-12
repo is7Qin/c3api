@@ -406,8 +406,8 @@ func TestRoundG14DuplicateCompletedSettlesOnceWithOneWarn(t *testing.T) {
 
 	data, rerr := os.ReadFile(logOut)
 	require.NoError(t, rerr)
-	require.Equal(t, 1, strings.Count(string(data), "responses round duplicate completed frame"),
-		"重复 completed 投递一次 Warn（warn=%s）", string(data))
+	require.Equal(t, 1, strings.Count(string(data), "responses round duplicate terminal frame"),
+		"重复终态帧投递一次 Warn（文案见 round.observeTerminal；warn=%s）", string(data))
 }
 
 // --- G15：release-once 四路径（panic / 客户端断开 / 上游超时 / 完成后立即断） ---

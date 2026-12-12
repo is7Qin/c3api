@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"math/bits"
 	"regexp"
 	"slices"
 	"sort"
@@ -114,16 +115,24 @@ const secretPlaceholder = "***"
 
 // 金额换算常量（§4-3，全整数）：
 //
-//	credit_milli = usd_cents * 1000
-//	pay_minor    = (credit_milli*rate_micro + 5e8) / 1e9   // half-up
+//	credit_milli = usd_cents * milliPerCent
+//	pay_minor    = (credit_milli*rate_micro + feeHalfUnit) / rateMicroPerUnit  // half-up
+//
+// **四个常量必须同步**（spec money-unit-scale §4 S1.4）：金额最小单位是
+// domain.MoneyUnitsPerUSD（1e-9 USD）。milliPerCent 与 milliPerUSD 严格按 1 USD =
+// 1e9 单位 / 1 分 = 1e7 单位；feeHalfUnit 与 rateMicroPerUnit 是
+// credit_milli ↔ pay_minor 的换算对（1e13 = 1e9 单位/USD × 1e4（rate_micro 是
+// 万分之一），half-up 偏移 = 1e13/2）。漏改其中任何一个都是 1000×/1e4× 的**支付
+// 金额偏差**，不是展示问题。
 const (
-	milliPerCent = int64(1000)
-	// feeHalfUnit half-up 的进位偏移 = 1e9/2。
-	feeHalfUnit      = int64(500_000_000)
-	rateMicroPerUnit = int64(1_000_000_000)
-	// milliPerUSD 1 USD = 100,000 毫分（= 100 分 × 1000）。
-	milliPerUSD = int64(100_000)
-	// maxInt64 溢出判据用（除法形式，绝不做乘法比较）。
+	// milliPerCent 1 分对应的单位数（1 USD = 100 分 = 1e9 单位）。
+	milliPerCent = domain.MoneyUnitsPerCent
+	// feeHalfUnit half-up 的进位偏移 = rateMicroPerUnit/2。
+	feeHalfUnit      = int64(5_000_000_000_000)
+	rateMicroPerUnit = int64(10_000_000_000_000)
+	// milliPerUSD 1 USD 对应的单位数（= 100 分 × milliPerCent）。
+	milliPerUSD = domain.MoneyUnitsPerUSD
+	// maxInt64 边界判据用（除法形式，绝不做乘法比较）。
 	maxInt64 = int64(^uint64(0) >> 1)
 )
 
@@ -423,7 +432,7 @@ func (s *Service) resolveChannelIn(ctx context.Context, cand paymentCandidates, 
 		if maxUSD <= 0 {
 			continue // 汇率不可表示 → 与 ⑥ 同口径不可售
 		}
-		if amountCents < channel.MinUSD*100 || amountCents > maxUSD*100 {
+		if !channelAmountInRange(amountCents, channel.MinUSD, maxUSD) {
 			continue // ⑦
 		}
 		return Resolved{
@@ -631,7 +640,7 @@ func (s *Service) CreateOrder(ctx context.Context, userID int64, in CreateOrderI
 	ch := resolved.Channel
 	// ④ 生效上限（F46：汇率可表示范围）+ 整数换算。
 	maxUSD := effectiveMaxUSD(ch.MaxUSD, ch.RateMicro)
-	if maxUSD <= 0 || usdCents > maxUSD*100 {
+	if maxUSD <= 0 || amountExceedsMaxUSD(usdCents, maxUSD) {
 		return nil, fmt.Errorf("%w: amount_usd exceeds the channel representable range (max %d USD)",
 			ErrInvalidInput, maxUSD)
 	}
@@ -1634,17 +1643,42 @@ func mergeSecretPlaceholders(secretFields []string, oldRaw, newRaw json.RawMessa
 
 // ---------- 金额与纯函数（§7） ----------
 
-// effectiveMaxUSD 生效上限（纯函数，便于单测）：min(配置上限,
-// (MaxInt64/2)/rate_micro/100000)。除法形式，绝不做乘法比较。
+// effectiveMaxUSD 生效上限（纯函数，便于单测）：**用户配置即真上限**。
+//
+// 只保留「渠道是否可售」的两条必要条件：汇率非正 / 配置非正 ⇒ 0（渠道不可用）。
+// 旧实现的 `arithmeticCap = (MaxInt64/2)/rate_micro/milliPerUSD` 是一道**人工
+// 天花板**——金额单位从毫分（1e-5 USD）升到 1e-9 USD 后它会从 ~$6.4M 掉到 rate 7.2e6 ⇒ $640，
+// 把合法配置静默收窄（spec money-unit-scale §4 S1.4 明令删除）。溢出不再靠它挡：
+// 报价走 quotePayMinor 的**128 位精确乘除**，比较走 amountExceedsMaxUSD 的
+// 「无上界」判据。**不得**在这里或别处复活第二个上限判据。
 func effectiveMaxUSD(maxUSD, rateMicro int64) int64 {
 	if rateMicro <= 0 || maxUSD <= 0 {
 		return 0
 	}
-	arithmeticCap := (maxInt64 / 2) / rateMicro / milliPerUSD
-	if maxUSD > arithmeticCap {
-		return arithmeticCap
-	}
 	return maxUSD
+}
+
+// amountExceedsMaxUSD 报告金额（USD 分）是否超过渠道上限 maxUSD（整数 USD）。
+//
+// 乘法写法 `amountCents > maxUSD*100` 在 maxUSD > MaxInt64/100 时**回绕**
+// （旧 bug：1e17*100 变负数 ⇒ 渠道被静默跳过），今天只有靠已删除的
+// arithmeticCap 才没暴露。这里先判「配置上限超出可表示分数 ⇒ 视为无上界」，
+// 再做乘法——比较语义不变，且不再有回绕面。
+func amountExceedsMaxUSD(amountCents, maxUSD int64) bool {
+	if maxUSD > maxInt64/100 {
+		return false // 上限大到任何金额都不可能触达 ⇒ 无上界
+	}
+	return amountCents > maxUSD*100
+}
+
+// channelAmountInRange 报告金额（USD 分）是否落在渠道的 [min_usd, max_usd] 内。
+// 下限走**除法**形式（min_usd 同样可能巨大 ⇒ `minUSD*100` 也会回绕），上限走
+// amountExceedsMaxUSD。判定只有这一份，ResolveChannel 与 CreateOrder 共用。
+func channelAmountInRange(amountCents, minUSD, maxUSD int64) bool {
+	if amountCents/100 < minUSD {
+		return false
+	}
+	return !amountExceedsMaxUSD(amountCents, maxUSD)
 }
 
 // PaymentEnabled 支付网关总开关（运行时设置 payment.enabled，读内存设置快照，缺省关）。
@@ -1703,23 +1737,41 @@ func parseUSDAmount(amount string) (int64, error) {
 // errAmountOverflow 金额在该渠道汇率下不可表示（→ 400；B19）。
 var errAmountOverflow = errors.New("payment: amount overflows channel rate range")
 
-// quoteCreditMilli USD 分 → 入账毫分：credit_milli = usd_cents * 1000
-// （1 USD = 100,000 毫分；§4-3）。
+// quoteCreditMilli USD 分 → 入账单位：credit_milli = usd_cents * milliPerCent
+// （1 分 = 1e7 单位 ⇒ 1 USD = 1e9 单位；§4-3）。
+//
+// 上界：usd_cents 受 usdAmountPattern 限在 1e9 内 ⇒ 乘积 ≤1e16，int64 安全
+// （这里不需要 128 位）。
 func quoteCreditMilli(usdCents int64) int64 { return usdCents * milliPerCent }
 
 // quotePayMinor 实付最小单位（half-up，**全整数**，M8 的判别点）：
 //
-//	pay_minor = (credit_milli*rate_micro + 500_000_000) / 1_000_000_000
+//	pay_minor = (credit_milli*rate_micro + feeHalfUnit) / rateMicroPerUnit
 //
-// 溢出判据用**除法**（F14：乘法判据自身会溢出）；rate_micro <= 0 → 渠道不可用。
+// **128 位精确乘除**（spec money-unit-scale §4 S1.4）：金额单位升到 1e-9 后
+// credit_milli×rate_micro 可达 ~1e23，int64 乘法会回绕；旧实现的
+// `(maxInt64/2)/rateMicro` 除法判据只是「提前拒绝」，不是精确值。订单报价不是
+// 热路径 ⇒ bits.Mul64/Add64/Div64（无分配）足够，且不用为它保留人工上限。
+//
+// 溢出语义收窄为「只剩 rate_micro <= 0」（渠道不可用）+ 商本身超 int64：
+// 商 = 积/1e13，积 > MaxInt64×1e13 ≈ 9.2e31 才真正不可表示（rate_micro 需 >1e16，
+// 配置面 `rate_micro` 是万分之一为单位的汇率，现实中不可能触达）。
 func quotePayMinor(creditMilli, rateMicro int64) (int64, error) {
-	if rateMicro <= 0 {
+	if rateMicro <= 0 || creditMilli < 0 {
 		return 0, errAmountOverflow
 	}
-	if creditMilli > (maxInt64/2)/rateMicro {
+	hi, lo := bits.Mul64(uint64(creditMilli), uint64(rateMicro))
+	// half-up：加 feeHalfUnit（远小于 2^64，只需向上带一次进位）。
+	lo, carry := bits.Add64(lo, uint64(feeHalfUnit), 0)
+	hi += carry
+	if hi >= uint64(rateMicroPerUnit) {
+		return 0, errAmountOverflow // 商 ≥ 2^64 ⇒ 必然超 int64
+	}
+	q, _ := bits.Div64(hi, lo, uint64(rateMicroPerUnit))
+	if q > uint64(maxInt64) {
 		return 0, errAmountOverflow
 	}
-	return (creditMilli*rateMicro + feeHalfUnit) / rateMicroPerUnit, nil
+	return int64(q), nil
 }
 
 // formatMinor 最小单位 → 两位小数（`%d.%02d`，不经 float）。

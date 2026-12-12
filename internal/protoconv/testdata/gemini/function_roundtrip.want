@@ -1,0 +1,1 @@
+{"messages":[{"content":"call it","role":"user"},{"role":"assistant","tool_calls":[{"function":{"arguments":"{\"city\":\"SH\",\"n\":1}","name":"get_weather"},"id":"call_1","type":"function"}]},{"content":"{\"temp\":21}","role":"tool","tool_call_id":"call_1"},{"content":"thanks","role":"user"},{"content":"{\"x\":1}","role":"tool","tool_call_id":"call_2"}]}

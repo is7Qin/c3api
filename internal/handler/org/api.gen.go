@@ -186,7 +186,7 @@ type OrgOwnerSummary struct {
 	// PendingInvites pending 邀请数（含已过期但未落终态的行）
 	PendingInvites int64 `json:"pending_invites"`
 
-	// Wallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
+	// Wallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律「单位」 （1 USD = 1e9 单位，见 `domain.MoneyUnitsPerUSD`；列名沿用历史 `*_millis`，语义按新单位）。 `balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
 	Wallet OrganizationWallet `json:"wallet"`
 }
 
@@ -203,7 +203,7 @@ type OrgRosterMember struct {
 	FallbackPersonal bool                `json:"fallback_personal"`
 	Role             OrgRosterMemberRole `json:"role"`
 
-	// SpendLimitMillis 额度上限（毫分；0 = 不限）
+	// SpendLimitMillis 额度上限（单位；0 = 不限）
 	SpendLimitMillis int64 `json:"spend_limit_millis"`
 	SpendUsedMillis  int64 `json:"spend_used_millis"`
 	UseOrgBalance    bool  `json:"use_org_balance"`
@@ -223,7 +223,7 @@ type OrgRosterResponse struct {
 
 // OrgTransferRequest defines model for OrgTransferRequest.
 type OrgTransferRequest struct {
-	// AmountMillis 金额（毫分，> 0）
+	// AmountMillis 金额（单位，> 0）
 	AmountMillis int64 `json:"amount_millis"`
 
 	// Direction in = 个人余额 → 组织（先抵应收）；out = 组织 → 成员/自己
@@ -248,10 +248,10 @@ type OrgTransferResult struct {
 	// Duplicated true = request_key 重放，本次未动账，target/org_wallet 为当前快照
 	Duplicated bool `json:"duplicated"`
 
-	// OrgWallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
+	// OrgWallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律「单位」 （1 USD = 1e9 单位，见 `domain.MoneyUnitsPerUSD`；列名沿用历史 `*_millis`，语义按新单位）。 `balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
 	OrgWallet OrganizationWallet `json:"org_wallet"`
 
-	// Target 本次转账目标成员（out = 收款成员；in = 调用者自己）的**额度与用量**事实，与 roster 白名单同一集合。**不含任何个人余额**：转出回执曾回显目标成员的个人 钱包余额（owner 转 1 毫分即可逐成员枚举他人余额，F6 已删除该字段）。
+	// Target 本次转账目标成员（out = 收款成员；in = 调用者自己）的**额度与用量**事实，与 roster 白名单同一集合。**不含任何个人余额**：转出回执曾回显目标成员的个人 钱包余额（owner 转 1 单位即可逐成员枚举他人余额，F6 已删除该字段）。
 	Target OrgTransferTarget `json:"target"`
 
 	// TargetUserId out = 收款成员；in = 调用者自己
@@ -261,15 +261,15 @@ type OrgTransferResult struct {
 // OrgTransferResultDirection defines model for OrgTransferResult.Direction.
 type OrgTransferResultDirection string
 
-// OrgTransferTarget 本次转账目标成员（out = 收款成员；in = 调用者自己）的**额度与用量**事实，与 roster 白名单同一集合。**不含任何个人余额**：转出回执曾回显目标成员的个人 钱包余额（owner 转 1 毫分即可逐成员枚举他人余额，F6 已删除该字段）。
+// OrgTransferTarget 本次转账目标成员（out = 收款成员；in = 调用者自己）的**额度与用量**事实，与 roster 白名单同一集合。**不含任何个人余额**：转出回执曾回显目标成员的个人 钱包余额（owner 转 1 单位即可逐成员枚举他人余额，F6 已删除该字段）。
 type OrgTransferTarget struct {
 	// FallbackPersonal true = 组织不可用时回落个人余额
 	FallbackPersonal bool `json:"fallback_personal"`
 
-	// SpendLimitMillis 额度上限（毫分；0 = 不限）
+	// SpendLimitMillis 额度上限（单位；0 = 不限）
 	SpendLimitMillis int64 `json:"spend_limit_millis"`
 
-	// SpendUsedMillis 已累计消费（毫分；org 车道结算时累加）
+	// SpendUsedMillis 已累计消费（单位；org 车道结算时累加）
 	SpendUsedMillis int64 `json:"spend_used_millis"`
 
 	// UseOrgBalance true = 该成员用组织共享余额付款
@@ -299,7 +299,7 @@ type OrganizationLedgerEntry struct {
 	// ActorId 操作者 user_id（0/静态 admin token = null）
 	ActorId *int64 `json:"actor_id"`
 
-	// Amount 非负绝对值（毫分；direction 由 kind 编码）
+	// Amount 非负绝对值（单位；direction 由 kind 编码）
 	Amount       int64 `json:"amount"`
 	BalanceAfter int64 `json:"balance_after"`
 
@@ -328,7 +328,7 @@ type OrganizationLedgerResponse struct {
 type OrganizationMemberBudgetResetResponse struct {
 	OrgId int64 `json:"org_id"`
 
-	// PrevUsedMillis 重置前累计已用额（毫分；审计行 amount 记此值）
+	// PrevUsedMillis 重置前累计已用额（单位；审计行 amount 记此值）
 	PrevUsedMillis int64 `json:"prev_used_millis"`
 	UserId         int64 `json:"user_id"`
 }
@@ -339,10 +339,10 @@ type OrganizationMemberFunds struct {
 	FallbackPersonal bool  `json:"fallback_personal"`
 	OrgId            int64 `json:"org_id"`
 
-	// SpendLimitMillis 额度上限（毫分；0 = 不限）
+	// SpendLimitMillis 额度上限（单位；0 = 不限）
 	SpendLimitMillis int64 `json:"spend_limit_millis"`
 
-	// SpendUsedMillis 已累计消费（毫分；org 车道结算时累加；额度重置清零）
+	// SpendUsedMillis 已累计消费（单位；org 车道结算时累加；额度重置清零）
 	SpendUsedMillis int64 `json:"spend_used_millis"`
 
 	// UseOrgBalance true = 该成员用组织共享余额付款（默认 false = 个人余额）
@@ -357,7 +357,7 @@ type OrganizationMemberFundsPatch struct {
 	UseOrgBalance    *bool  `json:"use_org_balance"`
 }
 
-// OrganizationReconciliation 组织对账报表（R4 恒等式，spec 2026-12-12 §7.3）：金额一律毫分。
+// OrganizationReconciliation 组织对账报表（R4 恒等式，spec 2026-12-12 §7.3）：金额一律单位。
 // `expected = credits − debits − balance + receivables + write_offs`； `delta = settled_cost_total − expected`；`ok = delta == 0`。
 // **不依赖 usage_logs**：usage_logs 是 30d 日分区表（超保留期的分区会被 retention DROP ⇒ Σcost 从结构上不可对），权威事实是钱包行的封账累加器 `settled_cost_total` 与 `org_balance_logs` 按 kind 的三面求和。 credits = Σ(admin_credit, transfer_in)、debits = Σ(admin_debit, transfer_out)、 write_offs = Σ(write_off)；`settle_arrears` 与 `budget_reset` 不属于任何一面。
 type OrganizationReconciliation struct {
@@ -393,7 +393,7 @@ type OrganizationReconciliation struct {
 // `entity_type='org'` 小时桶，读时对 ≤24 个桶求和（K16-③ 粒度分级）——
 // **不读 usage_logs**（K15）。
 type OrganizationUsageDay struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost int64 `json:"cost"`
 
 	// Day UTC 日历日（当天 00:00:00Z）
@@ -414,7 +414,7 @@ type OrganizationUsageDay struct {
 // **只覆盖有分组的请求**（写侧 `group_id IS NOT NULL`）：未分组请求计入组织总量/按模型，
 // 不出现本数组（因此不存在 group_id = 0 的行）。
 type OrganizationUsageGroup struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost   int64 `json:"cost"`
 	Errors int64 `json:"errors"`
 
@@ -428,7 +428,7 @@ type OrganizationUsageGroup struct {
 
 // OrganizationUsageGroupDay 组织×分组×UTC 日的一行。**只在 `?group_id=` 模式出现**（该组的按天序列； `usage_org_group_hourly` 的小时桶读时按 UTC 日求和，日粒度不是写侧桶）； 默认按组聚合模式下 `daily` 恒为空数组。
 type OrganizationUsageGroupDay struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost int64 `json:"cost"`
 
 	// Day UTC 日历日（当天 00:00:00Z）
@@ -449,7 +449,7 @@ type OrganizationUsageGroupDay struct {
 // **窗口汇总恒为精确值**：默认模式的 requests/errors/tokens/cost 由 SQL 窗口函数 在 LIMIT **之前**求和（= 窗口内**全部**分组之和），**不是**截断后各行相加； `total_groups` = 窗口内分组总数（LIMIT 前）、`truncated = total_groups > len(groups)`。 禁止「LIMIT 100 后再各自求和当总额」（会静默少算）。
 // **任何模式都不返回「天 × 组」全交叉**（裁决实测 180d/100 组 = 18,000 行 / 2.3MB、无分页）。窗口上限同 K17。
 type OrganizationUsageGroupReport struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost int64 `json:"cost"`
 
 	// Daily 该分组的逐日明细（按 day 升序；无用量的日子不出现）。**仅 `?group_id=` 模式填充**；默认按组聚合模式恒为空数组（不再返回天×组全交叉）。
@@ -479,7 +479,7 @@ type OrganizationUsageGroupReport struct {
 // OrganizationUsageModel 组织用量「按模型」的窗口汇总行。桶维度 = org × model（K16-②：两者都不是
 // 高基数互交禁区）；`model` 是客户端请求模型（usage_logs.model 口径）。
 type OrganizationUsageModel struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost        int64 `json:"cost"`
 	Errors      int64 `json:"errors"`
 	InputTokens int64 `json:"input_tokens"`
@@ -496,7 +496,7 @@ type OrganizationUsageModel struct {
 // 窗口上限（K17）：`days` 上限 = **运行时** `usage.stats_retention_days`（与 retention worker 同源，默认 180）；超出 ⇒ **400** 且错误体回带 `max_days` （不静默裁剪成「看起来少用量」）。`days` 缺省 30，且缺省值 ≤ 上限。
 // **不回填（K18）**：桶是前向聚合，上线前的组织用量不存在；空数组按空数据渲染， UI **不得**出现「自上线起/数据从某日开始」之类提示。
 type OrganizationUsageReport struct {
-	// Cost 窗口内组织计费成本（毫分）
+	// Cost 窗口内组织计费成本（单位）
 	Cost int64 `json:"cost"`
 
 	// Daily 逐日明细（UTC 日历日升序；无用量的日子不出现）
@@ -534,16 +534,16 @@ type OrganizationUsageReport struct {
 	TotalTokens int64     `json:"total_tokens"`
 }
 
-// OrganizationWallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
+// OrganizationWallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律「单位」 （1 USD = 1e9 单位，见 `domain.MoneyUnitsPerUSD`；列名沿用历史 `*_millis`，语义按新单位）。 `balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
 type OrganizationWallet struct {
-	// Balance 可用余额（毫分，>= 0）
+	// Balance 可用余额（单位，>= 0）
 	Balance int64 `json:"balance"`
 	OrgId   int64 `json:"org_id"`
 
-	// Receivables 应收（已结算未付的欠款，毫分，>= 0）
+	// Receivables 应收（已结算未付的欠款，单位，>= 0）
 	Receivables int64 `json:"receivables"`
 
-	// SettledCostTotal 已结算成本累加（毫分，只增；DROP 分区后仍可对账）
+	// SettledCostTotal 已结算成本累加（单位，只增；DROP 分区后仍可对账）
 	SettledCostTotal int64     `json:"settled_cost_total"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }

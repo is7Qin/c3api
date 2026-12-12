@@ -20,9 +20,12 @@ const PAGES = [
 const OLD_GATE = '{l.InputTokens || l.OutputTokens || l.CacheReadTokens || l.CacheCreationTokens ? ('
 const NEW_GATE = /\{hasTokenUsage\(l\)\s*\|\|\s*\(\(l\.CallCount \?\? 0\) > 0 && l\.PricePerCallMillis != null\)\s*\?\s*\(/
 // 行内容形状：数量不带单位，单位只随单价出现一次（`2 × $0.054/张`）。
-const PER_CALL_LINE = /\{l\.CallCount\.toLocaleString\(\)\} × \{fmtPricePerUnit\(l\.PricePerCallMillis\)\}\/\{t\(/
-// 去尾零必须顺序无关：先 /0+$/ 再 /\.$/（`/\.?0+$/` 作用在 '100' 上会削成 '1'）。
-const TRIM_ZERO = /\.replace\(\/0\+\$\/, ''\)\.replace\(\/\\\.\$\/, ''\)/
+// 单价格式化自 spec money-unit-scale 起只在 `components/fmt.ts`（单位常量唯一在那里），
+// 本文件钉的是「页面**调用**共享 formatter」，不钉它的实现。
+const PER_CALL_LINE = /\{l\.CallCount\.toLocaleString\(\)\} × \{formatUnitPriceUSD\(l\.PricePerCallMillis\)\}\/\{t\(/
+// 页面里不得再出现金额换算字面量：`/ 100_000`（旧毫分）与 `/ 1e5` 在单位改 1e-9 后
+// 会静默把金额算小 10000 倍，且没有任何类型/测试能发现（这正是本次事故形态）。
+const STRAY_SCALE = /[*/]\s*(1e5|100_000|100000)\b/
 
 describe('用量明细的按次分量（源码形状）', () => {
   it('★ 外层门必须认按次：旧 token-only 门已绝迹（新行可达性的唯一自动化防线）', () => {
@@ -68,9 +71,11 @@ describe('用量明细的按次分量（源码形状）', () => {
     }
   })
 
-  it('fmtPricePerUnit 去尾零顺序无关', () => {
+  it('★ 单价格式化只在 fmt.ts：页面调用共享 formatter 且无金额换算字面量', () => {
     for (const { name, src } of PAGES) {
-      assert.match(src, TRIM_ZERO, `${name}去尾零仍是 /\\.?0+$/`)
+      assert.match(src, /formatUnitPriceUSD\(/, `${name}没调用 fmt.ts 的 formatUnitPriceUSD`)
+      assert.match(src, /formatPerMillionPriceUSD\(/, `${name}没调用 fmt.ts 的 formatPerMillionPriceUSD`)
+      assert.equal(STRAY_SCALE.test(src), false, `${name}仍自己写金额换算（1e-9 单位下会算小 10000 倍）`)
     }
   })
 

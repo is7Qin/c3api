@@ -19,14 +19,6 @@
 
 **c3api** is a self-hosted AI gateway that fronts multiple upstream providers with one unified entry point. It speaks all six request formats — OpenAI Responses API (including its WebSocket variant), Anthropic Messages API, OpenAI Chat Completions API, OpenAI Images API, Codex web search, and an OpenAI-compatible model list — and maps them onto your configured upstream accounts with model routing, quotas, usage accounting, and an embedded admin console.
 
-## Status: Beta
-
-c3api is in **beta**: feature-complete, but breaking changes are free to happen.
-
-- **Not backward-compatible** — database schemas and configuration are **not** backward-compatible across versions, and **no migration path** is provided.
-- **Upgrade = fresh setup** — upgrading from an earlier version means provisioning a brand-new database and re-checking your configuration from scratch.
-- See [CHANGELOG.md](./CHANGELOG.md) for release notes.
-
 ## Features
 
 | | |
@@ -75,7 +67,7 @@ The gateway listens on `http://127.0.0.1:18080` — admin console at `/app`, use
 
 **First admin user (bootstrap)** — the first user to register on a fresh database automatically becomes a `platform_admin` and can sign into the admin console (`/app`) right after startup; later signups get the regular `user` role.
 
-Prebuilt images are published to GHCR (`ghcr.io/is7qin/c3api`): `:beta` tracks the latest beta release, and version-pinned tags such as `:v0.0.1-beta.1` are also available. Pull standalone: `docker pull ghcr.io/is7qin/c3api:beta`.
+Prebuilt images are published to GHCR (`ghcr.io/is7qin/c3api`): `:latest` tracks the most recent release, and version-pinned tags such as `:v0.0.1` are also available. Pull standalone: `docker pull ghcr.io/is7qin/c3api:latest`.
 
 ### Option B: Local development
 
@@ -217,9 +209,19 @@ and only then upgrade to this release. Adoption is always explicit; the process 
 a database on its own.
 
 **Rollback**: `helm rollback` / redeploying the previous image rolls back code only, never
-the schema (expand-only keeps the old binary able to read the new database). Dropping schema
-needs `-migrate down -allow-destructive` (the data goes with it), and every old pod must be
-gone first.
+the schema. For *schema* migrations that is safe: expand-only keeps the old binary able to
+read the new database. Dropping schema needs `-migrate down -allow-destructive` (the data
+goes with it), and every old pod must be gone first.
+
+> ⚠ **Data migrations are the exception — never roll the image back before `-migrate down`.**
+> A release whose migration rescales existing data (e.g. `0016_money_unit_scale`, which
+> moved every amount column from 1e-5 to 1e-9 USD) leaves the schema *byte-identical*, so
+> nothing rejects the old binary: it starts, `/readyz` is green, and it reads every amount in
+> the old unit — every balance, order and cost off by 10000×, silently. `kubectl rollout undo`
+> and `helm rollback --no-hooks` are exactly that rollback. Order matters: scale to 0 →
+> `-migrate down -allow-destructive` → old image, or simply deploy the newer image instead.
+> See [the rollback prohibition in the chart README](deploy/helm/README.md#rollback) for the
+> signal to look for and the full procedure.
 
 ### GC tuning (optional, default off)
 

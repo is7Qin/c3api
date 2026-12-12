@@ -189,8 +189,8 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
         '{"probe.quality":{"value":"degraded","when":{"min_consecutive_answer_failures":7}}}'::jsonb);
 `)
 
-	// up 段分三段捕获（0013 是 contract，必须显式 AllowContract；0014/0015 是它之后
-	// 的连续 expand）：atHead13 是 0014 的 down 的锚、at0014 是 0015 的 down 的锚。
+	// up 段分步捕获（0013 是 contract，必须显式 AllowContract；0014…0021 是它之后的
+	// 连续 expand）：每个中间形状都是下一条迁移 down 的唯一可比的锚。
 	_, err = Up(ctx, db, UpOptions{Target: 13, AllowContract: true})
 	require.NoError(t, err)
 	atHead13, err := Inspect(ctx, db)
@@ -201,13 +201,27 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	at0014, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
+	// 0015 加 1h 缓存写两列；0016 是**纯数据**迁移（金额单位整体缩放）——at0016 既是
+	// 0017 的 down 锚，也是「0016 不改形状」的本地证据。
+	_, err = Up(ctx, db, UpOptions{Target: 15})
+	require.NoError(t, err)
+	_, err = Up(ctx, db, UpOptions{Target: 16})
+	require.NoError(t, err)
+	at0016, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	frozen0016Up, err := Snapshot("0016")
+	require.NoError(t, err)
+	require.Equal(t, frozen0016Up.Static, at0016.Static,
+		"0016 是纯数据迁移：catalog 必须与 0016 冻结快照逐字节相同（= 0015 快照）")
+
+	// 0017 组织政策轴三表；0018 usage_logs 付款主体两列 + NOT VALID CHECK；
+	// 0019 组织资金面（两表 + 四列 + 组织车道索引 + 0018 的 VALIDATE）；
+	// 0020 组织邀请/审计两表；0021 组织报表面（分区父表 + 两个索引 = head）。
 	_, err = Up(ctx, db, UpOptions{Target: 17})
 	require.NoError(t, err)
 	at0017, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
-	// 再升一步到 **Target=18**（组织资金面：两表 + 成员四列 + 组织车道部分索引 + 0017
-	// 那条 CHECK 的 VALIDATE）：at0018 是 0019 的 down 唯一可比的锚。
 	_, err = Up(ctx, db, UpOptions{Target: 18})
 	require.NoError(t, err)
 	at0018, err := Inspect(ctx, db)
@@ -218,54 +232,70 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	at0019, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
+	_, err = Up(ctx, db, UpOptions{Target: 20})
+	require.NoError(t, err)
+	at0020, err := Inspect(ctx, db)
+	require.NoError(t, err)
+
 	_, err = Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	require.NotEmpty(t, catalog.Missing(atExpand12, atHead), "前提：0013 真的删了对象")
-	require.NotEmpty(t, catalog.Missing(atHead, at0019), "前提：0020 真的加了一张表 + 两个索引")
+	require.NotEmpty(t, catalog.Missing(atHead, at0020), "前提：0021 真的加了一张表 + 两个索引")
 
-	// —— down 段（负四）：回滚 0020（组织日桶表 + 两个 (org_id) 索引，纯 expand）⇒
-	// 逐字节回到 at0019 ——
+	// —— down 段（负五）：回滚 0021（组织日桶分区父表 + 两个 (org_id) 索引，纯 expand）⇒
+	// 逐字节回到 at0020 ——
+	rolled21, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled21.Rolled, 1)
+	require.Equal(t, int64(21), rolled21.Rolled[0].Version, "回滚的是 0021")
+	after0021, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, at0020.Static, after0021.Static,
+		"0021 的 down 必须把 catalog 逐字节复原到 at0020（DROP TABLE + DROP INDEX）")
+
+	// —— down 段（负四）：回滚 0020（组织邀请/审计两表，纯 expand）⇒ 逐字节回到 at0019
+	// （down 只 DROP 表，索引/序列随表消失，既有对象一个都不动）——
 	rolled20, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled20.Rolled, 1)
 	require.Equal(t, int64(20), rolled20.Rolled[0].Version, "回滚的是 0020")
+	for _, table := range []string{"org_invites", "org_audit_log"} {
+		require.False(t, relationExists(t, db, table), "0020 的 down 必须删掉 %s", table)
+	}
 	after0020, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	require.Equal(t, at0019.Static, after0020.Static,
-		"0020 的 down 必须把 catalog 逐字节复原到 at0019（DROP TABLE + DROP INDEX）")
+		"0020 的 down 必须把 catalog 逐字节复原到 at0019")
 
-	// —— down 段（负三）：回滚 0019（组织邀请/审计两表，纯 expand）⇒ 逐字节回到 at0018
-	// （down 只 DROP 表，索引/序列随表消失，既有对象一个都不动）——
+	// —— down 段（负三）：回滚 0019（组织资金面）⇒ 与 at0018 **同形**（VALIDATE 不可逆，
+	// 只忽略 validated= 位：0019 的 VALIDATE 让 usage_logs_payer_check 的 convalidated
+	// 从 false 变 true，down 没有逆操作）——
 	rolled19, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled19.Rolled, 1)
 	require.Equal(t, int64(19), rolled19.Rolled[0].Version, "回滚的是 0019")
-	for _, table := range []string{"org_invites", "org_audit_log"} {
-		require.False(t, relationExists(t, db, table), "0019 的 down 必须删掉 %s", table)
-	}
 	after0019, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	require.Equal(t, at0018.Static, after0019.Static,
-		"0019 的 down 必须把 catalog 逐字节复原到 at0018")
+	requireSameShapeIgnoringConstraintValidation(t, at0018, after0019,
+		"0019 的 down 必须把 catalog 复原到 at0018（VALIDATE 不可逆 ⇒ 只忽略 validated= 位）")
+	require.False(t, relationColumnExists(t, db, "org_wallets", "settled_cost_total"),
+		"0019 的 down 必须删掉 org_wallets（整表消失）")
 
-	// —— down 段（负二）：回滚 0018（组织资金面）⇒ 与 at0017 **同形**（VALIDATE 不可逆，
-	// 只忽略 validated= 位：0018 的 VALIDATE 让 usage_logs_payer_check 的 convalidated
-	// 从 false 变 true，down 没有逆操作）——
+	// —— down 段（负二）：回滚 0018（usage_logs 付款主体两列 + NOT VALID CHECK）⇒
+	// 逐字节回到 at0017（down 只 DROP COLUMN，不重建列 ⇒ 剩余 attnum 不漂移）——
 	rolled18, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled18.Rolled, 1)
 	require.Equal(t, int64(18), rolled18.Rolled[0].Version, "回滚的是 0018")
 	after0018, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	requireSameShapeIgnoringConstraintValidation(t, at0017, after0018,
-		"0018 的 down 必须把 catalog 复原到 at0017（VALIDATE 不可逆 ⇒ 只忽略 validated= 位）")
-	require.False(t, relationColumnExists(t, db, "org_wallets", "settled_cost_total"),
-		"0018 的 down 必须删掉 org_wallets（整表消失）")
+	require.Equal(t, at0017.Static, after0018.Static,
+		"0018 的 down 必须把 catalog 逐字节复原到 at0017")
 
-	// —— down 段（负一）：回滚 0017（usage_logs 付款主体两列 + NOT VALID CHECK）⇒
-	// 逐字节回到 **0016 冻结快照**（down 只 DROP COLUMN，不重建列 ⇒ 剩余 attnum 不漂移）——
+	// —— down 段（负一）：回滚 0017（组织政策轴三表）⇒ 逐字节回到 **0016 冻结快照**
+	// （= at0016；down 只 DROP 表，不重建列 ⇒ 剩余 attnum 不漂移）——
 	rolled17, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled17.Rolled, 1)
@@ -277,20 +307,17 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	require.Equal(t, frozen0016.Static, after0017.Static,
 		"0017 的 down 必须把 catalog 逐字节复原到 0016 冻结快照")
 
-	// —— down 段零：回滚 head 上的最后一条纯 expand（0016，组织政策轴三表）⇒
-	// 逐字节回到 **0015 冻结快照**（down 只 DROP 表，不重建列 ⇒ 剩余 attnum 不漂移）——
+	// —— down 段零：回滚 0016（纯数据：金额单位缩放）⇒ catalog 必须逐字节不变 ——
 	rolled16, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled16.Rolled, 1)
 	require.Equal(t, int64(16), rolled16.Rolled[0].Version, "回滚的是 0016")
 	after0016, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	frozen0015, err := Snapshot("0015")
-	require.NoError(t, err)
-	require.Equal(t, frozen0015.Static, after0016.Static,
-		"0016 的 down 必须把 catalog 逐字节复原到 0015 冻结快照")
+	require.Equal(t, at0016.Static, after0016.Static,
+		"0016 是纯数据迁移，down 不得改动 catalog")
 
-	// —— down 段一：回滚 0015（usage_logs 表尾两列）⇒ 逐字节回到 at0014 ——
+	// —— down 段一：再回滚 0015（usage_logs 表尾两列）⇒ 逐字节回到 at0014 ——
 	rolled15, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled15.Rolled, 1)
@@ -344,7 +371,7 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM public.probe_rules`).Scan(&n))
 	require.Equal(t, 1, n)
 
-	// 回滚之后还能再升上去（contract 可重复执行，0012/0014/0015/0016/0017/0018/0019 的加列也随之重放）。
+	// 回滚之后还能再升上去（contract 可重复执行，0012/0014…0021 的加列也随之重放）。
 	_, err = Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	again, err := Inspect(ctx, db)

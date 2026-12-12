@@ -17,7 +17,7 @@ func (h *UserAPI) GetUserBalanceWarningThreshold(w http.ResponseWriter, r *http.
 		return
 	}
 	httpface.WriteJSON(w, http.StatusOK, BalanceWarningThresholdResponse{
-		BalanceWarningThreshold: float64(millis) / 1e5,
+		BalanceWarningThreshold: httpface.UnitsToUSD(millis),
 	})
 }
 
@@ -33,6 +33,6 @@ func (h *UserAPI) PutUserBalanceWarningThreshold(w http.ResponseWriter, r *http.
 		return
 	}
 	httpface.WriteJSON(w, http.StatusOK, BalanceWarningThresholdResponse{
-		BalanceWarningThreshold: float64(updated.BalanceWarningThreshold) / 1e5,
+		BalanceWarningThreshold: httpface.UnitsToUSD(updated.BalanceWarningThreshold),
 	})
 }

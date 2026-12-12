@@ -34,11 +34,18 @@ const (
 	// COPY FormatValidator——不扩展则 search 行 COPY 恒失败回灌，对齐 openai-
 	// images 先例）；search 端点接入为独立 task，消费本枚举与 call_count 落账。
 	FormatOpenAISearch RequestFormat = "openai-search"
+	// FormatGemini Gemini 原生协议客户端（`/v1beta/models/{model}:generateContent` /
+	// `:streamGenerateContent`，spec gemini-client-chat §4.1）：落库 format =
+	// gemini（usage_logs.format 无 DB enum，ent 生成 FormatValidator 客户端面
+	// 校验——不扩展则 COPY 逐行校验恒失败回灌，同 openai-images/openai-search
+	// 先例）。本格式**只做客户端面**：模板 supported_formats 不含它（上游
+	// gemini 模板是 T3 范围）。
+	FormatGemini RequestFormat = "gemini"
 )
 
 func (f RequestFormat) Valid() bool {
 	switch f {
-	case FormatOpenAIChat, FormatOpenAIResponses, FormatOpenAIResponsesWS, FormatAnthropic, FormatOpenAIImages, FormatOpenAISearch:
+	case FormatOpenAIChat, FormatOpenAIResponses, FormatOpenAIResponsesWS, FormatAnthropic, FormatOpenAIImages, FormatOpenAISearch, FormatGemini:
 		return true
 	}
 	return false
@@ -536,13 +543,13 @@ type CodexSpendControl struct {
 }
 
 // UsageAgg 账号 usage_logs 区间聚合行（ScanUsageAgg 行形态——统一 usage API
-// 查询面 spec 2026-08-18）：毫分 int64 原样聚合（USD 换算在 handler 展示边界
-// /1e5，temp-balances 先例），不做逐行事后计算。
+// 查询面 spec 2026-08-18）：单位 int64 原样聚合（USD 换算在 handler 展示边界
+// /1e9，temp-balances 先例），不做逐行事后计算。
 type UsageAgg struct {
 	AccountID   int64
 	Requests    int64 // COUNT(*)
-	Cost        int64 // SUM(cost)，毫分（计费成本）
-	RawCost     int64 // SUM(raw_cost)，毫分（乘倍率前原始成本）
+	Cost        int64 // SUM(cost)，单位（计费成本）
+	RawCost     int64 // SUM(raw_cost)，单位（乘倍率前原始成本）
 	TotalTokens int64 // SUM(total_tokens)
 }
 
@@ -620,9 +627,32 @@ const (
 	ProtocolConvertMessToChat ProtocolConvert = "mess_to_chat"
 	// ProtocolConvertRespToChat 客户端 resp → 模板 chat 协议。
 	ProtocolConvertRespToChat ProtocolConvert = "resp_to_chat"
+	// ProtocolConvertGeminiToChat 客户端 Gemini 原生协议 → 模板 chat 协议
+	// （spec gemini-client-chat；分期登记：T1 只加本方向，T2/T3 再加其余五个
+	// ——契约面只暴露已 GA 的方向，见 matrix D8 评审修订）。
+	ProtocolConvertGeminiToChat ProtocolConvert = "gemini_to_chat"
+	// ProtocolConvertGeminiToResp 客户端 Gemini 原生协议 → 模板 resp 协议
+	// （spec gemini-to-resp T2a：同一客户端格式的第二方向）。
+	ProtocolConvertGeminiToResp ProtocolConvert = "gemini_to_resp"
+	// ProtocolConvertGeminiToMess 客户端 Gemini 原生协议 → 模板 Messages
+	// （anthropic）协议（spec gemini-to-mess T2b：gemini 客户端的第三个目标，
+	// 也是全仓第 9 个方向）。
+	ProtocolConvertGeminiToMess ProtocolConvert = "gemini_to_mess"
+	// ProtocolConvertChatToGemini 客户端 chat → 模板 Gemini 原生协议
+	// （spec chat-to-gemini：gemini 首次作为**上游**出现，也是全仓第 10 个方向）。
+	// 反方向不在本切片（T3-1/T3-2 的 resp_to_gemini / mess_to_gemini 共用本
+	// 切片的 gemini 发射基座 `gemini_req.go` + 响应源适配器 `gemini_source.go`）。
+	ProtocolConvertChatToGemini ProtocolConvert = "chat_to_gemini"
+	// ProtocolConvertRespToGemini 客户端 Responses → 模板 Gemini 原生协议
+	// （spec resp-mess-to-gemini T3-1：与 chat_to_gemini 共用 gemini 上游基座）。
+	ProtocolConvertRespToGemini ProtocolConvert = "resp_to_gemini"
+	// ProtocolConvertMessToGemini 客户端 Anthropic Messages → 模板 Gemini 原生协议
+	// （spec resp-mess-to-gemini T3-2：第三个 gemini 上游源，全仓第 12 个方向）。
+	ProtocolConvertMessToGemini ProtocolConvert = "mess_to_gemini"
 )
 
-// AllProtocolConverts 全部非 off 方向（声明顺序：4 个既有 + 2 个新增）。
+// AllProtocolConverts 全部非 off 方向（声明顺序：4 个既有 + 2 个新增 + gemini 3
+// + gemini 作为上游的三个源：chat→gemini / resp→gemini / mess→gemini）。
 // 供门禁做穷举断言（Valid/Client/Target/convCallers/Capability 都要覆盖全集），
 // 避开"新增方向忘了在某张表里加一行"这类编译器看不见的漏洞。返回新切片，
 // 调用方可随意修改。
@@ -634,6 +664,12 @@ func AllProtocolConverts() []ProtocolConvert {
 		ProtocolConvertChatToMess,
 		ProtocolConvertMessToChat,
 		ProtocolConvertRespToChat,
+		ProtocolConvertGeminiToChat,
+		ProtocolConvertGeminiToResp,
+		ProtocolConvertGeminiToMess,
+		ProtocolConvertChatToGemini,
+		ProtocolConvertRespToGemini,
+		ProtocolConvertMessToGemini,
 	}
 }
 
@@ -641,7 +677,10 @@ func (p ProtocolConvert) Valid() bool {
 	switch p {
 	case ProtocolConvertChatToResp, ProtocolConvertMessToResp,
 		ProtocolConvertRespToMess, ProtocolConvertChatToMess,
-		ProtocolConvertMessToChat, ProtocolConvertRespToChat:
+		ProtocolConvertMessToChat, ProtocolConvertRespToChat,
+		ProtocolConvertGeminiToChat, ProtocolConvertGeminiToResp,
+		ProtocolConvertGeminiToMess, ProtocolConvertChatToGemini,
+		ProtocolConvertRespToGemini, ProtocolConvertMessToGemini:
 		return true
 	}
 	return false
@@ -650,12 +689,14 @@ func (p ProtocolConvert) Valid() bool {
 // Client 方向的客户端协议格式（未知/off 方向 → 零值 ""，仅防御）。
 func (p ProtocolConvert) Client() RequestFormat {
 	switch p {
-	case ProtocolConvertChatToResp, ProtocolConvertChatToMess:
+	case ProtocolConvertChatToResp, ProtocolConvertChatToMess, ProtocolConvertChatToGemini:
 		return FormatOpenAIChat
-	case ProtocolConvertMessToResp, ProtocolConvertMessToChat:
+	case ProtocolConvertMessToResp, ProtocolConvertMessToChat, ProtocolConvertMessToGemini:
 		return FormatAnthropic
-	case ProtocolConvertRespToMess, ProtocolConvertRespToChat:
+	case ProtocolConvertRespToMess, ProtocolConvertRespToChat, ProtocolConvertRespToGemini:
 		return FormatOpenAIResponses
+	case ProtocolConvertGeminiToChat, ProtocolConvertGeminiToResp, ProtocolConvertGeminiToMess:
+		return FormatGemini
 	}
 	return ""
 }
@@ -663,19 +704,21 @@ func (p ProtocolConvert) Client() RequestFormat {
 // Target 方向映射的模板（上游）协议格式（未知/off 方向 → 零值 ""，仅防御）。
 func (p ProtocolConvert) Target() RequestFormat {
 	switch p {
-	case ProtocolConvertChatToResp, ProtocolConvertMessToResp:
+	case ProtocolConvertChatToResp, ProtocolConvertMessToResp, ProtocolConvertGeminiToResp:
 		return FormatOpenAIResponses
-	case ProtocolConvertRespToMess, ProtocolConvertChatToMess:
+	case ProtocolConvertRespToMess, ProtocolConvertChatToMess, ProtocolConvertGeminiToMess:
 		return FormatAnthropic
-	case ProtocolConvertMessToChat, ProtocolConvertRespToChat:
+	case ProtocolConvertMessToChat, ProtocolConvertRespToChat, ProtocolConvertGeminiToChat:
 		return FormatOpenAIChat
+	case ProtocolConvertChatToGemini, ProtocolConvertRespToGemini, ProtocolConvertMessToGemini:
+		return FormatGemini
 	}
 	return ""
 }
 
 // User 用户（顶层实体，无租户）。标识 = 邮箱；PasswordHash 为 bcrypt
 // DefaultCost(10)（与 sub2api 同参数，存量 hash 可迁移验证）。
-// Balance 最小单位（毫分；1 USD = 100,000 毫分 计费统一单位，
+// Balance 以**金额最小单位**存储（1 单位 = 1e-9 USD，见 domain.MoneyUnitsPerUSD；
 // 管理面 API 展示/输入换算 USD）。
 // 价格倍率按组：挂在 group_assignment 上（GroupAssignment.
 // PriceMultiplier），用户不同组可有不同倍率——User 无倍率字段。
@@ -707,8 +750,8 @@ type Key struct {
 	KeyRaw         string // 明文常驻（长期可查看/复制；DB 泄露即明文暴露——自托管权衡）
 	Status         KeyStatus
 	MaxConcurrency int
-	Quota          int64 // 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
-	QuotaUsed      int64 // 已消耗计费金额（毫分；后扣；无额度 key 恒 0）
+	Quota          int64 // 累计最终计费金额上限（单位，1 USD = 1e9 单位）；0 = 不限
+	QuotaUsed      int64 // 已消耗计费金额（单位；后扣；无额度 key 恒 0）
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
 	DeletedAt      *time.Time // 软删除时间戳；nil = 存活（鉴权/列表过滤；GET 单个可查已删）
@@ -791,8 +834,8 @@ type KeyMeta struct {
 	UserStatus  UserStatus
 	UserMaxConc int
 	HasQuota    bool
-	Quota       int64 // 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
-	QuotaUsed   int64 // 快照值（已消耗计费金额毫分，reload 时从 DB 读）；在途扣减走内存计数
+	Quota       int64 // 累计最终计费金额上限（单位，1 USD = 1e9 单位）；0 = 不限
+	QuotaUsed   int64 // 快照值（已消耗计费金额单位，reload 时从 DB 读）；在途扣减走内存计数
 	// ProtocolConverts 组级协议转换方向集合快照值：空 = 不转换（热路径
 	// 分支零开销）；元素 = 客户端协议 → 模板协议（补差语义，转换器
 	// internal/protoconv；多方向按客户端格式命中，同客户端格式多方向已被
@@ -839,19 +882,19 @@ type ToolCallCounts struct {
 func (c ToolCallCounts) Total() int64 { return c.WebSearch + c.FileSearch + c.WebFetch }
 
 // UsageLog 用量日志：user_id/key_id 为鉴权归属（context 传递，0 = 无）。
-// 计费列：Cost 毫分（1 USD = 100,000 毫分）；BillingTier 请求
+// 计费列：Cost 单位（1 USD = 1e9 单位）；BillingTier 请求
 // service_tier 归一化值（priority/flex/fast/ultrafast/auto，空 = 未计费路径）；AboveHit
 // 任一分量超 above 阈值命中分段；Overdraft 本次扣费透支（负余额）。
 // ErrorMessage 错误文本（部署故障修复）：连接级 err.Error() / 4xx+ 上游 body，
 // 域内截断 500 字符（TruncateErrMsg）；nil = 无错误文本（成功路径恒空）。
 // 时间/价格快照（字段序对齐 ent schema）：TTFTMS 首 token 时间毫秒（流式首
-// chunk 采集；非流式/失败/无首 token 路径 = nil）；Price*Millis 每 M token 毫分
-// 单价快照（1 USD = 100,000 毫分，pricing 同款单位；applyBilling 填充，零额外
+// chunk 采集；非流式/失败/无首 token 路径 = nil）；Price*Millis 每 M token 单位
+// 单价快照（1 USD = 1e9 单位，pricing 同款单位；applyBilling 填充，零额外
 // 查找）——nil = 未计费路径（no_price 防御）；缓存价 nil = 该请求无缓存读或
 // 无缓存价。
 // 统一计费模型（spec 2026-08-13）：功能调用分量 = CallCount（图片生成 = 张数
 // data 长/completed 事件数、search = 1）+ PricePerCallMillis 按单元价快照
-// （毫分/单元——search 每次 / 图片每张）。**call_count 不入 TotalTokens**
+// （单位/单元——search 每次 / 图片每张）。**call_count 不入 TotalTokens**
 // （功能调用非 token——对齐原 image_count 语义；离线聚合 sum(call_count) = 功能
 // 调用量，进 StatBucket.CallCount——spec 2026-08-14 按次调用入桶与展示）。
 // 扩义（spec 2026-11-29 hosted-tool-call-billing R6.1）：call_count = **图片张数
@@ -898,10 +941,10 @@ type UsageLog struct {
 	LatencyMS                int64
 	TTFTMS                   *int64 // 首 token 时间毫秒；非流式/失败/无首 token 路径 = nil
 	InputTokens              int64  // 输入 token（图片生成含 image input tokens——已并入）
-	PriceInputMillis         *int64 // 输入单价快照（每 M token 毫分）
+	PriceInputMillis         *int64 // 输入单价快照（每 M token 单位）
 	OutputTokens             int64  // 输出 token（图片生成含 image output tokens——已并入）
-	PriceOutputMillis        *int64 // 输出单价快照（每 M token 毫分）
-	TotalTokens              int64  // 含 image tokens、不含 call_count（口径不变）
+	PriceOutputMillis        *int64 // 输出单价快照（每 M token 单位）
+	TotalTokens              int64  // 含 image tokens、不含 call_count；口径见 proxy.buildLog（gross 输入 + 输出，缓存分量在解析处归一非负）
 	CacheReadTokens          int64  // 缓存读取 token（跨协议归一化，sub2api 计费语义）
 	PriceCacheReadMillis     *int64 // 缓存读单价快照；nil = 无缓存读或无缓存价
 	CacheCreationTokens      int64  // 缓存写入 token（OpenAI ephemeral 5m/1h 聚合）
@@ -910,13 +953,13 @@ type UsageLog struct {
 	// 2026-12-01-cache-ttl-billing R1.7）：≤ CacheCreationTokens，NOT NULL DEFAULT 0；
 	// 历史行为 0。采集唯一来源 = Anthropic usage.cache_creation.ephemeral_1h_input_tokens。
 	CacheCreation1hTokens int64
-	// PriceCacheCreation1hMillis 1h 缓存写单价快照（毫分/1M，**未打折**的价表解析值）。
+	// PriceCacheCreation1hMillis 1h 缓存写单价快照（单位/1M，**未打折**的价表解析值）。
 	// nil 语义 = 本行无 1h 用量 **或** 价表未发布 1h 价（成本已按 5m 价回退）；
 	// 0 = 手工显式免费。混合 TTL 行的 PriceCacheCreationMillis 是**生效均价**，
 	// 不能用两列逐分量复算 cost——Cost 权威（spec R3.5）。
 	PriceCacheCreation1hMillis *int64
 	CallCount                  int64  // 功能调用计数：图片张数 + 宿主工具调用次数（web_search/file_search/web_fetch）、search = 1；不入 TotalTokens（功能调用非 token）
-	PricePerCallMillis         *int64 // 按单元价**生效均价**快照（**毫分/单元**——例外单位，例外于上文"毫分/1M"口径——per-call 计费不走 /1e6 除法）；nil = 无按单元分量（含多类工具全部无价）
+	PricePerCallMillis         *int64 // 按单元价**生效均价**快照（**单位/单元**——例外单位，例外于上文"单位/1M"口径——per-call 计费不走 /1e6 除法）；nil = 无按单元分量（含多类工具全部无价）
 	// ToolCalls 宿主工具调用拆分（计费中间态，**不落库**；先例 AttemptOrdinal——
 	// usage_logs 没有对应列，只在 buildLog→applyBilling 的内存行上存在）。
 	// 唯一的落值派生点 = buildLog（CallCount = ImageCalls + ToolCalls.Total()）。
@@ -924,11 +967,11 @@ type UsageLog struct {
 	// ImageCalls 图片张数（计费中间态，**不落库**；= usageTuple.calls）。
 	// 与 ToolCalls 一起把 CallCount 的组成拆成两个可独立计价的单元。
 	ImageCalls int64
-	Cost       int64 // 毫分；错误请求（402/4xx）为 0
-	// RawCost 乘倍率前的原始成本（毫分；免费组 cost=0 但 raw 有值——"实际消耗"
+	Cost       int64 // 单位；错误请求（402/4xx）为 0
+	// RawCost 乘倍率前的原始成本（单位；免费组 cost=0 但 raw 有值——"实际消耗"
 	// 只有 raw 能看）。回显面投影（本字段无 json tag，对齐 domain 全
 	// 结构惯例）。
-	RawCost     int64  // 毫分；bill 未装配/无价防御路径恒 0
+	RawCost     int64  // 单位；bill 未装配/无价防御路径恒 0
 	BillingTier string // priority/flex/fast/ultrafast/auto；空 = 未计费路径
 	AboveHit    bool
 	Overdraft   bool
@@ -939,7 +982,7 @@ type UsageLog struct {
 	Billed bool
 	// 供应商收益快照（spec 2026-10-09 §3.3，三列，**无 share_bp**）：
 	//   - SupplierUserID：归属 uid 快照（请求选中账号时点捕获），NULL = 平台自有；
-	//   - SupplierEarnMillis：收益额快照（毫分），floor(cost × share_bp / 10000)；
+	//   - SupplierEarnMillis：收益额快照（单位），floor(cost × share_bp / 10000)；
 	//   - SupplierCredited：记账游标出生定态——earn<=0 出生 true（不入消费游标），
 	//     否则 false（唯一消费者在自己事务内翻 true）。
 	// 归属随选中固定（"归属随选中固定"，非收尾重查）——转属/删除不改在途请求归属。
@@ -1014,8 +1057,8 @@ type StatBucket struct {
 	TotalTokens         int64
 	CacheReadTokens     int64   // 缓存读取 token
 	CacheCreationTokens int64   // 缓存写入 token
-	Cost                int64   // 毫分（计费预聚合，花费统计不扫明细）
-	RawCost             int64   // 毫分（乘倍率前原始成本——免费组 cost=0 但 raw 有值）
+	Cost                int64   // 单位（计费预聚合，花费统计不扫明细）
+	RawCost             int64   // 单位（乘倍率前原始成本——免费组 cost=0 但 raw 有值）
 	CallCount           int64   // 按次调用：图片生成 = 张数、search = 1（离线聚合 sum(call_count) 直取）
 	TTFTTotalMS         int64   // TTFT sum（avg = 查询侧 Go 除 TTFTCount）
 	TTFTCount           int64   // TTFT 样本数（仅首 token 流式请求；abort 行含 TTFT 也计入其桶）
@@ -1070,7 +1113,7 @@ type OrgGroupHourlyBucket struct {
 	InputTokens  int64
 	OutputTokens int64
 	TotalTokens  int64
-	Cost         int64 // 毫分（计费预聚合成本）
+	Cost         int64 // 单位（计费预聚合成本）
 }
 
 // TTFTSummary TTFT 卡片聚合（/stats/ttft 与 /api/user/stats/ttft 响应内核）。

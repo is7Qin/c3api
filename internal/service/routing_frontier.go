@@ -150,7 +150,7 @@ func (s *Service) QueryRoutingFrontier(ctx context.Context, q RoutingFrontierQue
 }
 
 // frontierCost 输入侧单位采购价，与 compiler 的 inputUnitPurchaseCost 同式：
-// 毫分 / 1M 输入侧 token。输出 token 与缓存写不单独计价。输入侧合计为 0、
+// 单位 / 1M 输入侧 token。输出 token 与缓存写不单独计价。输入侧合计为 0、
 // 价格不可解析或无成功样本 → costKnown=false。价格取 promptTokens=0 的基底价。
 func (s *Service) frontierCost(requestedModel string, row repository.RoutingQualityStat, multBp int, at time.Time) (int64, bool) {
 	if row.Successes <= 0 {

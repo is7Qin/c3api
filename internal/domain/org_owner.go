@@ -11,7 +11,7 @@ package domain
 // 结算主体（钱包/流水/额度），本文件是 P4 的**授权与资金命令面**值类型。三者共享的只有
 // org id 与 org_members 行。
 //
-// 金额单位一律毫分（int64）；`OrgAuditAction*` 与 `OrgBalanceKind*` 是同一纪律下的
+// 金额单位一律单位（int64）；`OrgAuditAction*` 与 `OrgBalanceKind*` 是同一纪律下的
 // **Go 侧词表唯一来源**（DB 只有形状 CHECK ⇒ 别处写字面量 = 拼错了没人拦）。
 
 import "time"
@@ -167,7 +167,7 @@ type OrgTransferRequest struct {
 //
 // TargetFunds 是**目标成员**（out ⇒ 收款成员；in ⇒ 调用者自己）的额度与用量事实
 // （与 roster 白名单同一集合）。**没有个人余额字段**：转出回执曾回显 targets 的
-// users.balance（owner 转 1 毫分即可逐成员/随时间枚举他人钱包余额，F6 已删除）；
+// users.balance（owner 转 1 单位即可逐成员/随时间枚举他人钱包余额，F6 已删除）；
 // 组织侧余额/应收由 Wallet 承载（owner 可见）。Duplicated = request_key 命中已有
 // 流水（本次未动账，返回当前快照——与 P3 的 credit/debit 幂等重放语义逐字一致）。
 type OrgTransferResult struct {

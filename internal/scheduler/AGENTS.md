@@ -44,6 +44,18 @@
 - `identityAny`（`"*"`）只是 `EffectiveState` 枚举通配组合用的常量；写入面仅剩
   Sync 保留转换。规则引擎的 throttle 永远写具体指纹。
 
+- **新格式若可作「上游目标」，必须同时登记 `formatSpecs`**（`routing_compiler_support.go`）：
+  该表是「格式 ⇒ caller kind + 上游动作」的唯一派发表，编译车道按它的 `operation` 扇出
+  route class，选号时 `RouteRefFor` 也按它填 `OperationTag`。缺条目 ⇒ 该格式不编译任何路由、
+  且 `selectSessionForView` 因 `OperationTag == ""` 恒返 `ErrFormatUnavailable`（404）。
+  先例：`chat_to_gemini` 的 gemini 目标 —— `{callerKind: CallerConverted, operation: OpGeminiGenerate}`
+  （`callerKind` 是**编译身份**的一部分：它同时喂 `QualityClassID` 的 caller 输入，
+  **不是**「有没有直通车道」的判据。gemini 有原生直通 caller（proxy 的
+  `geminiNativeCaller`），但 spec §5.2 冻结「不加新 CallerCategory」⇒ 直通车道与转换
+  车道记同一类，车道差异只在日志字段 `gemini_lane=native|converted`；proxy 的
+  `geminiNativeBaseOutcome` 与本表逐字一致，`TestGeminiLaneIdentityUnchanged` 遍历
+  12 方向钉住）。
+
 ## 边界
 
 - 会话簿（Redis 共享的对话身份）在 SDK 与 proxy，不在本包；本包只给出“是否走会话路径”

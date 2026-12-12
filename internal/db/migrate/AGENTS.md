@@ -9,6 +9,12 @@
 ## 不变量
 
 - 已应用的 `migrations/*.sql` **不可变**（含注释），漂移会让二进制 NotReady。
+  **唯一例外 = 尚未发布的迁移**：判据是「这条文件是否已存在于 `main`」（`git ls-tree
+  main -- internal/db/migrate/migrations/ | grep <NNNN>`）；查不到就说明它只活在分支上、
+  任何部署都不会被它的漂移伤到，此时可以改（本次 `money-unit-scale` 就据此刻改了 0016
+  的 down：`trunc(...)::bigint` → `trunc(...)`，见下文 0016 第 8 条）。**发布之后**（文件
+  进了 `main`）不得再改，只能新增迁移补偿——把「还没发布」当通例是最容易踩的坑：一个
+  已上线库里那条迁移的 checksum 已经被记进账本，改一个字节就是 not ready。
 - `testdata/0001.catalog.txt` 由 `gen` 重写；当前 head 的 `testdata/<tag>.catalog.txt`
   由 `-snapshot-head` 重写，禁止手改。历史版本（如 0002）已冻结，不随 head 重生成。
 - 新增运行时分区父表必须登记 `catalog.PartitionParents`，否则真实库 adopt 会把分区
@@ -82,23 +88,175 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   当前形状由 `repository/partition.go` 的 bootstrap-only 幂等 ALTER 补齐，与迁移文本
   逐字互锚在 `TestUsageLogBootstrapAltersMatchMigrations`）。原编号 0013，同样因撞车
   重编号为 0015（内容不变）。
-- **`RequiredVersion` 已抬到 20**（0014 的 price_entries 列 + 0015 的 usage_logs 两列 +
-  0016 的组织政策轴三表 + 0017 的 usage_logs 付款主体两列 + 0018 的组织资金面两表/
-  成员四列/组织车道索引 + 0019 的组织邀请/审计两表 + 0020 的 `usage_org_group_hourly`
-  都是请求路径/启动装配期真的读写）。
-  `head<20` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
-  **`DBContract` 停在 13**：0014…0020 都是 0013 contract 之后的连续
-  expand ⇒ `DBContract=13 ≠ DBHead=20`，兼容判定 `db_contract == binary_contract` 不变；
-  head 快照是 `testdata/0020.catalog.txt`（0014 的中间形状不冻结文件，由
-  `runner_pg_test.go` 的 `Up(Target:14)` 捕获；0015…0019 的形状自本版起成为
-  **历史冻结**快照，down 链按它们比对）。
-- 0020（`org_reports`，**expand**）建 `usage_org_group_hourly` 的**分区父表**
+- 0016（`money_unit_scale`，**纯数据迁移、无 DDL**）把金额最小单位从 1e-5 USD 抬到
+  1e-9 USD：spec §3.2 表里每一列 `UPDATE … SET col = col * 10000`（NOT NULL 列用
+  `col <> 0` 跳零值、NULL 列用 `col IS NOT NULL` 保「未发布 ≠ 0 价」）。要点：
+  1. **手写文件、不改 0001**：它不是 schema 变更，`gen` 的产物（0001 与 head 快照）
+     只需要重跑 `-snapshot-head` 得到 `testdata/0016.catalog.txt`——它与 0015 快照
+     **逐字节相同**（数据迁移不产生新对象），这正是「0016 里混进一条 ALTER 就红」的判据。
+  2. **`SET LOCAL lock_timeout = '0'` 覆盖 runner 的 3s**：单位缩放必须原子，半缩放比
+     停机更危险——拿不到锁就无限等，宁可让 Job 挂着也不允许「超时回滚后部分成功」。
+     整条迁移仍是单事务（DDL/DML/账本行同进同退）。
+  3. **顺序有意义**：先 `usage_logs` 再 `supplier_reconciliation`——后者是供应商一致性
+     校验的对照组，两张表不同单位会把「单位不一致」报成「差额」。
+  4. **分区父表 UPDATE**（`usage_logs`/`usage_stats`/`usage_entity_stats`）自动覆盖既有
+     与未来分区；`usage_stats`/`usage_entity_stats` 保留 180d > logs 30d ⇒ 源分区可能
+     已被 DROP，**不可重算**，只能原地缩放。
+  5. **`redemption_uses` 没有 `type` 列** ⇒ 用 `EXISTS (… redemption_codes … type IN
+     ('balance','temp_balance'))` 限类型；`concurrency` 是计数，永远不缩放。
+  6. **`settings` 两个金额键**按整数串 ×10000（`numeric` 中转，避免超界脏值 22003 拖垮
+     整条迁移）；非整数串**一个字节都不改**。迁移里**不能** `RAISE NOTICE`——迁移文本
+     lint 禁 `DO $…`（见下一节），提示改由 `-migrate up` 的 preflight 在 Go 侧打印。
+  7. **停机 preflight**：`migrate.NeedsZeroInstances()` 列出「必须先把实例缩到 0」的版本
+     （当前只有 16），`cmd/server/migrate_preflight.go` 读 Redis discovery 心跳
+     （`discovery.LiveMembers`，与剪除同口径）并拒绝活跃 member，除非显式
+     `-allow-live-members`；Redis 不可达 fail-closed。这是 `-migrate up`「只开 DB：不连
+     Redis」不变式的**唯一**破例（且只在「0016 待应用 + 未承认」时发生）。
+     发布流程（`replicas=0` → 等 ≥20s → `helm upgrade` → 恢复）写在
+     `deploy/helm/README.md`；反例（`job-migrate.yaml` 是 pre-upgrade hook、旧 pod 仍在
+     服务；`db_head > binary_head ⇒ serve + WARN` 证明旧二进制会在新库上继续写）也记在
+     0016 的文件头里，别改成「启动期缩放」。
+     ⚠ **「Redis 空」≠「没人在写库」**：preflight 的唯一事实源是 discovery 心跳
+     （`keyTTL` 20s / `memberTTL` 15s），一个丢了 Redis 连接却仍在服务的实例心跳已经
+     消失、它照旧读写数据库，preflight 会放行。而 0016 刻意 `SET LOCAL lock_timeout='0'`
+     （半缩放比停机更危险），于是 `UPDATE` 会**无限期等**那个实例的行锁——实操上的表现
+     是 Job 挂到 `activeDeadlineSeconds` 被杀、单事务回滚（无半缩放），窗口一直关着。
+     所以流程要求的是 `replicas=0` 把 pod **清干净**，不是「等一会没动静」。
+     第二种（更安静）的半缩放面不需要行锁：僵尸实例只 **INSERT** `usage_logs` / 只写
+     `0016` 不 UPDATE 的行时不会阻塞缩放事务 ⇒ 0016 正常提交并「成功」，而 0016 提交
+     之后落进来的行是**旧单位**写进新单位表（同一张表混两种单位）。这种行没有任何错误
+     信号，只在日后变成解释不清的营收缺口——所以前置条件与锁无关，是「不许有活实例」。
+     ⚠ **禁止在 `-migrate down` 之前回旧镜像**（含 `kubectl rollout undo`、
+     `helm rollback --no-hooks`）：0016 之前的二进制 head=15、**根本没有
+     `needsZeroInstances` 这个概念**，而 `Decide`（`migrate.go`）只在「库落后于二进制」
+     时判 readonly；`db_head > binary_head` 恰恰是它**故意放行**的 k8s 回退态
+     （WARN + `/readyz` 绿）。又因 0016 无 DDL，**没有任何 42703/checksum 报错能拦** ⇒
+     旧二进制照常把每个金额列读成 1/10000。**唯一判据是启动日志那一行**：
+
+     ```json
+     {"level":"warn","msg":"schema gate: serving on the expand-only guarantee","detail":"database schema head 16 is ahead of this binary's head 15 (contract watermarks equal: 13); serving on the expand-only guarantee"}
+     ```
+     （旧二进制只打 `msg` + 一个 `detail` 串——`logx` 是 JSON 编码，没有别的字段。
+     **本分支起**这条日志额外带 `db_head`/`binary_head`/`binary_required` 结构化字段，
+     但那对已在跑的旧二进制无效。）
+     **为什么不做代码层信号**：`Decide` 判不出「库领先的版本是纯 expand 还是停机型
+     数据迁移」——不知道那个版本就意味着不知道它改了什么；而已经跑在错单位数据上的
+     那一版二进制更不可能被将来的代码救。所以控制点是发布/回滚顺序本身
+     （`deploy/helm/README.md` 的 Rollback prohibition + 本节），不是运行期检查。
+     处置：立刻缩 0 → `-migrate down` → 旧镜像；或直接上新镜像。
+  8. **down** 同表同列 `/10000`：整数截断是**声明过的**损失（`ROLLBACK DROPS:` 行写明），
+     只用于回滚到旧二进制且同样要求停机；`supplier_settlements`/`supplier_frozen_chunks`
+     的 `CHECK (> 0)` 在 1..9999 行上会让整条 down 回滚（有意：不留 0 金额行）。
+  9. 钉住它的用例：`money_unit_scale_pg_test.go`（A5/A6 逐列 ×10000、不该动的列、
+     down 截断）、`runner_pg_test.go`（catalog 逐字节不变、0016 待应用清单）、
+     `cmd/server/migrate_preflight_pg_test.go`（A7 退出码 + 账本不动）。
+- **0016 的耗时是外部上限的输入**（`bench_0016_pg_test.go`，`//go:build pgbench`，默认不跑）：
+  Job 的 `activeDeadlineSeconds` 与 CLI 的 `migrateTimeout` 都必须大于实测耗时，否则
+  「k8s/二进制在迁移中途杀进程」（单事务回滚、副本仍是 0 = 升级失败 + 服务不可用）。
+  报告里的数字必须是可复跑的：
+  `TEST_DATABASE_URL=… go test -tags pgbench -run TestBenchRun0016MillionRowsPG -timeout 40m -v ./internal/db/migrate`
+  → 一行 `BENCH0016 rows=… wall=… ledger_execution_ms=… max_cost_after=…`。**这条带 DSN 的
+  命令只能写在这里**：`TestPGTestsReadDSNOnlyThroughPgtest` 禁止任何 `*_test.go`（含注释）
+  拼写那个环境变量名，所以 `bench_0016_pg_test.go` 的注释只写 `go test …` 并指回本节；
+  用例本身经 `pgtest.Clone(t)` 取库（模板库已迁移 + 已种子，无需自读 DSN）。实测 1e6 行
+  `usage_logs` = 545/634 s（空闲 PG）与 1083/1105 s（同一实例还在清上一轮 1e6 死元组，
+  autovacuum 抢 I/O），故预算按 **545–1105 s/1e6 行**（Job 默认 3600 s ⇒ 最差 ~3.3e6 行、
+  最好 ~6.6e6 行；CLI 的 2h ⇒ ~6.5e6–1.3e7 行）。harness 会先关掉 `usage_logs`
+  各分区的 autovacuum 再测（否则测的是 autovacuum 调度，且它的连接会让 pgtest 的
+  `DROP ... WITH (FORCE)` 撞 55006），跑完恢复。两个上限的一致性由
+  `cmd/server/TestDeployMigrateJobAndProbes`（CLI ≥ Job，两边任何一个改小都会红）与
+  `scripts/verify-helm-render.sh` 契约 l)（Job ≥ 3600s）钉住。
+- **adopt 不能跨停机型迁移**：0016 是纯数据迁移，catalog 指纹与 0015 **逐字节相同**
+  ⇒ 「形状对得上」证明不了数据已缩放。`adopt` 对 `needsZeroInstances()` 里的版本一律
+  拒绝（文案指向「先 adopt 前一版再 `-migrate up`」），判据在 `runner.adopt` 的最前面、
+  任何写入之前（`TestAdoptRefusesZeroInstanceDataMigration`）。
+- 0017（`org_policy`，**expand**）建组织政策轴三表 `organizations` / `org_members` /
+  `org_group_assignments`（spec 2026-12-12-org-shared-balance §4.2，P1）。与 0007/0009
+  同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
+  **为什么抬水位**：政策域装载在**启动装配期**无条件读后两张表（`billing` 的
+  `loadMultiplierView(loadPolicy=true)`，唯一调用者是 `ReloadMultipliers`：
+  装配期显式跑一次、此后由 KindMultipliers 失效触发；既有 `Reload` 不查 org SQL），
+  head<17 的库上就是 42P01 ⇒
+  政策快照 nil ⇒ 组织专属倍率静默失效（用户覆盖与组默认还在，症状是「配了但不生效」）。
+  三张表都是普通表 `relkind='r'`，**不**入 `catalog.PartitionParents`。
+  两个**部分**唯一索引是结构约束：`org_members_active_user`（V1 单组织——放开多组织
+  只能走 `_contract` 删索引，部分唯一索引不是 expand 变更）与 `org_members_one_owner`
+  （一个组织同时只有一个 active owner）；两个 PK 是表约束，不另建索引。
+  ⚠ `"status"` 列名**必须带双引号**：`internal/ent/schema/status_literal_gate_test.go`
+  的 `gateStatusDefaultRe` 逐字要求引号形态，登记进 `gateStatusEntities`（新增
+  `statusenum.OrgStatus{active,disabled}` / `OrgMembershipStatus{active,removed}`）之后
+  不带引号「登记即红」；`gateAlterStatusDefaultRe` 用的是可选形态，两者别混。
+- 0018（`usage_log_payer`，**expand**）给**分区父表** `usage_logs` 加付款主体两列
+  `payer_kind character varying(8) NULL` / `payer_id bigint NULL` + **一条合并的**
+  `NOT VALID` CHECK `usage_logs_payer_check`（成对 `(payer_kind IS NULL) =
+  (payer_id IS NULL)` + 值域 `payer_kind='org'` + `payer_id > 0`；spec
+  2026-12-12-org-shared-balance §4.3，K2 冻结形状）。
+  **为什么抬水位**：ent 生成的 `UsageLog` 实体恒带这两列——读面（QueryUsages/计数/
+  任何 ent 查询）的 SELECT 展开全部 schema 列，head<18 的库上触达即 42703；写面
+  `repository.buildUsageLogCreate` 也显式声明 SetNillable 两列（P2 值为 nil ⇒ 列不落库
+  = DB NULL，所以本阶段**写入**在 head<18 上不报错、但**读面**会）。两列在 P2 恒 NULL
+  （组织付款决议 P3 才接线），本阶段**零行为差异**。
+  **为什么只 `NOT VALID` 不 VALIDATE**：`ADD COLUMN` 已在分区父表持
+  AccessExclusive，同事务 `ADD CONSTRAINT`（不带 NOT VALID）会立即全表校验、把锁持到
+  commit（1.2 亿行 ≈28s，连 SELECT 都堵）；NOT VALID 只写目录。`VALIDATE CONSTRAINT`
+  在 **0019**（独立事务只持 ShareUpdateExclusive）。**当前阶段验收判据 =
+  `convalidated = false`**（`runner_pg_test` 的 `TestUpToHeadIsBaselineSupersetAndHeadRollsBack`
+  + `cache_ttl_pg_test` 同族的列/约束断言钉住），提前 VALIDATE 即红。
+  **不建索引**：P2 两列无消费者（用户两车道用 `payer_kind IS NULL` 正面白名单，谓词由
+  既有 `usagelog_unbilled_id` 承担）；org 车道的部分索引属 P3。
+  自举侧：`repository.usageLogPayerDDLs`（在 `usageLogCacheTTLDDLs` 之后执行）+ 迁移
+  **不**登记 `postBaselineUpFiles`（分区父表加列走 0003/0015 判例）。门禁泛化：
+  `usageLogAddColumnsMigrations = []int64{15, 18}` 驱动
+  `TestUsageLogEntColumnsCoveredByMigrations`（并集双向覆盖）与
+  `TestUsageLogBootstrapAltersMatchMigrations`（逐版本分组锚定）。
+- 0019（`org_funds`，**expand**）建组织资金面：`org_wallets`（钱包行恒存在，迁移末尾
+  回填存量组织 + P3 起建组织同事务插入）、`org_balance_logs`（资金流水；`settle_arrears`
+  是结算路径唯一写入，`request_key` 唯一索引幂等）、`org_members` 的付款开关/额度四列、
+  组织车道部分索引 `usagelog_org_unbilled_id`。**第一条语句必须是**
+  `ALTER TABLE public.usage_logs VALIDATE CONSTRAINT usage_logs_payer_check`（0018 的
+  NOT VALID 在此补校验）。**为什么必须在这里且必须是首句**：0018 的 `ADD COLUMN` 在分区
+  父表上持 `AccessExclusive` 并**持到 commit**（所以 0018 只敢 `NOT VALID`，校验会全表扫
+  1.2 亿行）；0019 若先做任何持强锁的 DDL 再 `VALIDATE`，`VALIDATE` 的
+  `ShareUpdateExclusive` 锁请求会排在已持强锁之后（同事务内锁升级/排队语义），相当于再把
+  强锁拖到 COMMIT、把 `lock_timeout=5s` 打穿。首句 `VALIDATE` 则只持 ShareUpdateExclusive，
+  `ADD COLUMN` 的强锁早已在 0018 的独立事务里释放。本迁移**不再对 usage_logs 取
+  AccessExclusive**。
+  钱包回填：`INSERT INTO public.org_wallets (org_id) SELECT id FROM public.organizations
+  ON CONFLICT DO NOTHING`（存量组织在升级瞬间就有钱包行——否则 org 车道把它们当幽灵、
+  资金域预检读到「无钱包」⇒ 组织付款 fail-closed）；P3 起 `CreateOrganization` 在同一
+  数据修改 CTE 里插入钱包行，回填只服务升级前的存量行。
+  水位 18→19 的判据：资金域装载器在启动装配期无条件读两表与四个新列（此后 10s 独立
+  循环 + KindMultipliers kick）、credit/debit/write_off 与 org 结算车道写它们，head<19
+  就是 42P01/42703。**down 不还原 VALIDATE**（PG 没有 un-validate）——down 文件头注明，
+  down 链对该步用「剥 validated= 位 + NOT VALID 后缀」的行集合比较（runner_pg_test 的
+  `requireSameShapeIgnoringConstraintValidation`）。自举侧与冻结清单的边界：
+  **新索引**走 `usageLogExpandIndexDDLs`（在 `usageLogPayerDDLs` 之后执行——先补列后建
+  索引，否则 42703），**新列**走 `usageLogPayerDDLs`；冻结的
+  `usageLogColumnDefs` / `usageLogCopyColumns` / `usageLogIndexDDLs` 一个字不动
+  （`TestUsageLogOrgIndexMatchesBootstrap` 钉迁移↔自举逐字同源）。
+- 0020（`org_invites`，**expand**）建组织 owner 面全量的两张 raw SQL 表
+  `org_invites` / `org_audit_log`（spec 2026-12-12-org-shared-balance §4.5 / §9.3，P4）。
+  与 0007/0009/0017/0019 同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒
+  水位是唯一保证。**为什么抬水位**：`/api/user/org/invites*` 与
+  `/api/user/me/invitations*` 读写 `org_invites`；转账/成员软删/额度重置/组织改名在
+  事务内写 `org_audit_log`（资金命令的唯一 actor 事实）。head<20 的库上就是 42P01。
+  三条结构约束：`org_invites_token_hash` 唯一索引（**按 token accept** —— 按自增 id
+  accept 等于枚举即抢他人邀请，review-authz S3）；部分唯一
+  `org_invites_pending (org_id, email_normalized) WHERE status='pending'`（resend 复用
+  行、并发重复邀请撞 23505 ⇒ 409）；`org_audit_log_request_key` 部分唯一
+  （`(org_id, request_key) WHERE request_key IS NOT NULL`，转账幂等作用域）。
+  `org_invites` **不存 role 列**（邀请恒为 member：消灭「造 owner 邀请」的越权面，
+  也免掉一个值域枚举的 contract 债）；`org_audit_log.action` 是**形状** CHECK
+  （`^[a-z_]{1,32}$`），词表由 `domain.OrgAuditAction*` 常量收敛（与
+  `org_balance_logs.kind` 同一纪律）。两表都是普通表 `relkind='r'`，**不**入
+  `catalog.PartitionParents`。
+- 0021（`org_reports`，**expand**）建 `usage_org_group_hourly` 的**分区父表**
   （组织 × 分组 × UTC **小时**；PARTITION BY RANGE (bucket_time)，按天分区；spec
   2026-12-12-org-shared-balance §4.1 / §12-P5，P5）+
-  `org_balance_logs` / `org_audit_log` 的普通 `(org_id)` 索引。与 0007/0009/0016/… 同型：
+  `org_balance_logs` / `org_audit_log` 的普通 `(org_id)` 索引。与 0007/0009/0017/… 同型：
   **raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它 ⇒ 水位是唯一保证。**为什么抬水位**：
   组织用量报表（admin `/organizations/{id}/usage/by-group`、owner `/api/user/org/usage`）
-  读该表，head<20 的库上就是 42P01。**为什么是一张新表**：两套既有桶都装不下
+  读该表，head<21 的库上就是 42P01。**为什么是一张新表**：两套既有桶都装不下
   「组织×分组」——`usage_stats` 无 payer、`usage_entity_stats` 只有一条实体轴（无
   group 列），而 `(org, model, group)` 三维交叉是 K16-① 明令禁止的爆炸形态；把
   `(org, group)` 编码进 `entity_id` 是 K16-⑤ 的禁止写法。
@@ -116,88 +274,32 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   都挡不住无界增长；分区后保留 = **O(1) DROP 过期日分区**（与 `usage_stats` /
   `usage_entity_stats` 同一 `StatsRetentionDays` 循环 DROP+预建）。迁移**只建父表**，
   日分区由 `EnsureAllTablePartitions` 预建；父表已登记 `catalog.PartitionParents`
-  与 `repository.partPartitionedParents`。本表**无 id 列/序列**（唯一键就是业务键
+  与 `repository.partPartitionedParents`——**allowlist 现为 8 张**（4 张有 ent 实体的
+  分区父表 + 4 张 raw SQL 面：`routing_quality_fact` / `routing_flow_fact` /
+  `attempt_logs` / 本表），本表属后者。本表**无 id 列/序列**（唯一键就是业务键
   `(org_id, bucket_time, group_id)`，已含分区键）。`group_id` 有
   `→ groups(id)` 外键 ⇒ 写侧只收 `group_id IS NOT NULL` 的真实分组行（不 COALESCE
   成 0）；组织/组都是软删（行恒在）⇒ 外键成立。**不回填**（K18）：桶是前向聚合，
   组织分组统计自上线起；UI 不提示该事实。
-- 0019（`org_invites`，**expand**）建组织 owner 面全量的两张 raw SQL 表
-  `org_invites` / `org_audit_log`（spec 2026-12-12-org-shared-balance §4.5 / §9.3，P4）。
-  与 0007/0009/0016/0018 同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒
-  水位是唯一保证。**为什么抬水位**：`/api/user/org/invites*` 与
-  `/api/user/me/invitations*` 读写 `org_invites`；转账/成员软删/额度重置/组织改名在
-  事务内写 `org_audit_log`（资金命令的唯一 actor 事实）。head<19 的库上就是 42P01。
-  三条结构约束：`org_invites_token_hash` 唯一索引（**按 token accept** —— 按自增 id
-  accept 等于枚举即抢他人邀请，review-authz S3）；部分唯一
-  `org_invites_pending (org_id, email_normalized) WHERE status='pending'`（resend 复用
-  行、并发重复邀请撞 23505 ⇒ 409）；`org_audit_log_request_key` 部分唯一
-  （`(org_id, request_key) WHERE request_key IS NOT NULL`，转账幂等作用域）。
-  `org_invites` **不存 role 列**（邀请恒为 member：消灭「造 owner 邀请」的越权面，
-  也免掉一个值域枚举的 contract 债）；`org_audit_log.action` 是**形状** CHECK
-  （`^[a-z_]{1,32}$`），词表由 `domain.OrgAuditAction*` 常量收敛（与
-  `org_balance_logs.kind` 同一纪律）。两表都是普通表 `relkind='r'`，**不**入
-  `catalog.PartitionParents`。
-- 0016（`org_policy`，**expand**）建组织政策轴三表 `organizations` / `org_members` /
-  `org_group_assignments`（spec 2026-12-12-org-shared-balance §4.2，P1）。与 0007/0009
-  同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
-  **为什么抬水位**：政策域装载在**启动装配期**无条件读后两张表（`billing` 的
-  `loadMultiplierView(loadPolicy=true)`，唯一调用者是 `ReloadMultipliers`：
-  装配期显式跑一次、此后由 KindMultipliers 失效触发；既有 `Reload` 不查 org SQL），
-  head<16 的库上就是 42P01 ⇒
-  政策快照 nil ⇒ 组织专属倍率静默失效（用户覆盖与组默认还在，症状是「配了但不生效」）。
-  三张表都是普通表 `relkind='r'`，**不**入 `catalog.PartitionParents`。
-  两个**部分**唯一索引是结构约束：`org_members_active_user`（V1 单组织——放开多组织
-  只能走 `_contract` 删索引，部分唯一索引不是 expand 变更）与 `org_members_one_owner`
-  （一个组织同时只有一个 active owner）；两个 PK 是表约束，不另建索引。
-  ⚠ `"status"` 列名**必须带双引号**：`internal/ent/schema/status_literal_gate_test.go`
-  的 `gateStatusDefaultRe` 逐字要求引号形态，登记进 `gateStatusEntities`（新增
-  `statusenum.OrgStatus{active,disabled}` / `OrgMembershipStatus{active,removed}`）之后
-  不带引号「登记即红」；`gateAlterStatusDefaultRe` 用的是可选形态，两者别混。
-- 0018（`org_funds`，**expand**）建组织资金面：`org_wallets`（钱包行恒存在，迁移末尾
-  回填存量组织 + P3 起建组织同事务插入）、`org_balance_logs`（资金流水；`settle_arrears`
-  是结算路径唯一写入，`request_key` 唯一索引幂等）、`org_members` 的付款开关/额度四列、
-  组织车道部分索引 `usagelog_org_unbilled_id`。**第一条语句必须是**
-  `ALTER TABLE public.usage_logs VALIDATE CONSTRAINT usage_logs_payer_check`（0017 的
-  NOT VALID 在此补校验）。**为什么必须在这里且必须是首句**：0017 的 `ADD COLUMN` 在分区
-  父表上持 `AccessExclusive` 并**持到 commit**（所以 0017 只敢 `NOT VALID`，校验会全表扫
-  1.2 亿行）；0018 若先做任何持强锁的 DDL 再 `VALIDATE`，`VALIDATE` 的
-  `ShareUpdateExclusive` 锁请求会排在已持强锁之后（同事务内锁升级/排队语义），相当于再把
-  强锁拖到 COMMIT、把 `lock_timeout=5s` 打穿。首句 `VALIDATE` 则只持 ShareUpdateExclusive，
-  `ADD COLUMN` 的强锁早已在 0017 的独立事务里释放。本迁移**不再对 usage_logs 取
-  AccessExclusive**。
-  钱包回填：`INSERT INTO public.org_wallets (org_id) SELECT id FROM public.organizations
-  ON CONFLICT DO NOTHING`（存量组织在升级瞬间就有钱包行——否则 org 车道把它们当幽灵、
-  资金域预检读到「无钱包」⇒ 组织付款 fail-closed）；P3 起 `CreateOrganization` 在同一
-  数据修改 CTE 里插入钱包行，回填只服务升级前的存量行。
-  水位 17→18 的判据：资金域装载器在启动装配期无条件读两表与四个新列（此后 10s 独立
-  循环 + KindMultipliers kick）、credit/debit/write_off 与 org 结算车道写它们，head<18
-  就是 42P01/42703。**down 不还原 VALIDATE**（PG 没有 un-validate）——down 文件头注明，
-  down 链对该步用「剥 validated= 位 + NOT VALID 后缀」的行集合比较（runner_pg_test 的
-  `requireSameShapeIgnoringConstraintValidation`）。自举侧与冻结清单的边界：
-  **新索引**走 `usageLogExpandIndexDDLs`（在 `usageLogPayerDDLs` 之后执行——先补列后建
-  索引，否则 42703），**新列**走 `usageLogPayerDDLs`；冻结的
-  `usageLogColumnDefs` / `usageLogCopyColumns` / `usageLogIndexDDLs` 一个字不动
-  （`TestUsageLogOrgIndexMatchesBootstrap` 钉迁移↔自举逐字同源）。
-- 0017（`usage_log_payer`，**expand**）给**分区父表** `usage_logs` 加付款主体两列
-  `payer_kind character varying(8) NULL` / `payer_id bigint NULL` + **一条合并的**
-  `NOT VALID` CHECK `usage_logs_payer_check`（成对 `(payer_kind IS NULL) =
-  (payer_id IS NULL)` + 值域 `payer_kind='org'` + `payer_id > 0`；spec
-  2026-12-12-org-shared-balance §4.3，K2 冻结形状）。
-  **为什么抬水位**：ent 生成的 `UsageLog` 实体恒带这两列——读面（QueryUsages/计数/
-  任何 ent 查询）的 SELECT 展开全部 schema 列，head<17 的库上触达即 42703；写面
-  `repository.buildUsageLogCreate` 也显式声明 SetNillable 两列（P2 值为 nil ⇒ 列不落库
-  = DB NULL，所以本阶段**写入**在 head<17 上不报错、但**读面**会）。两列在 P2 恒 NULL
-  （组织付款决议 P3 才接线），本阶段**零行为差异**。
-  **为什么只 `NOT VALID` 不 VALIDATE**：`ADD COLUMN` 已在分区父表持
-  AccessExclusive，同事务 `ADD CONSTRAINT`（不带 NOT VALID）会立即全表校验、把锁持到
-  commit（1.2 亿行 ≈28s，连 SELECT 都堵）；NOT VALID 只写目录。`VALIDATE CONSTRAINT`
-  在 **0018**（独立事务只持 ShareUpdateExclusive）。**当前阶段验收判据 =
-  `convalidated = false`**（`runner_pg_test` 的 `TestUpToHeadIsBaselineSupersetAndHeadRollsBack`
-  + `cache_ttl_pg_test` 同族的列/约束断言钉住），提前 VALIDATE 即红。
-  **不建索引**：P2 两列无消费者（用户两车道用 `payer_kind IS NULL` 正面白名单，谓词由
-  既有 `usagelog_unbilled_id` 承担）；org 车道的部分索引属 P3。
-  自举侧：`repository.usageLogPayerDDLs`（在 `usageLogCacheTTLDDLs` 之后执行）+ 迁移
-  **不**登记 `postBaselineUpFiles`（分区父表加列走 0003/0015 判例）。门禁泛化：
-  `usageLogAddColumnsMigrations = []int64{15, 17}` 驱动
-  `TestUsageLogEntColumnsCoveredByMigrations`（并集双向覆盖）与
-  `TestUsageLogBootstrapAltersMatchMigrations`（逐版本分组锚定）。
+- **`RequiredVersion` 已抬到 21**（0016 改了既有金额数据的**语义**——本二进制按 1e-9
+  解读全部金额列，head<16 的库上读出来是 1/10000，资损级错误必须拦在启动门而不是运行期
+  换算兜底；0017–0021 的组织面五条同样是请求路径/启动装配期真的读写的连续 expand）。
+  `head<21` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
+  **`DBContract` 停在 13**：0014…0021 都是 0013 contract 之后的连续 expand ⇒
+  `DBContract=13 ≠ DBHead=21`，兼容判定 `db_contract == binary_contract` 不变。
+  head 快照是 `testdata/0021.catalog.txt`。**快照文件保留判据**（见上文第 2 条不变量：
+  只有「当前 head」与「曾随发布冻结的历史版本」各留一份）：0015 快照是历史冻结，
+  0016 是纯数据迁移、快照与 0015 **逐字节相同**（两个都留——「相同」本身就是它的判据）；
+  本分支的组织五条 0017–0021 尚未随任何发布冻结 ⇒ **不生成中间快照文件**，中间形状由
+  `runner_pg_test.go` 的 `Up(Target:17..20)` 运行期捕获、down 链按捕获的形状比对
+  （0014 的中间形状同理，由 `Up(Target:14)` 捕获）。
+
+## 迁移文本禁用构造（`migrate.go` 的 `forbiddenSQLPattern`）
+
+所有 phase 的 **up.sql** 都禁 `DO $…` 块与 `CREATE INDEX CONCURRENTLY`：前者让文本
+lint 出现盲区，后者与「单事务」互斥。**后果**：`RAISE NOTICE/EXCEPTION`（只有 PL/pgSQL
+才有）在 up 迁移里不可用——需要「迁移时告诉运维一件事」时，正确做法是 Go 侧打印（先例：
+0016 的 settings 提示在 `cmd/server/migrate_preflight.go`）。
+`validateSQL` 只看 `m.UpSQL`（`forbiddenSQLPattern` 是对 up 文件跑的），所以 0002 的
+**down** 至今保留着 `DO $$ … RAISE EXCEPTION` 的前置检查——那是合法的，别把它当成
+「up 也能写 DO 块」的先例。

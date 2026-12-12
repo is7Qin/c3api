@@ -31,7 +31,10 @@ func TestBookStatsKeysMatchSDK(t *testing.T) {
 	var got map[string]int64
 	require.NoError(t, json.Unmarshal(raw, &got))
 
-	want := map[string]bool{"conv_local_rejects": true}
+	// 两个「进程级读口」键不是 SDK 结构体字段（计数所有权在 proxy 的转发面）：
+	// conv_local_rejects（转换面本地拒绝）与 cap_count_tokens_unsupported
+	// （`:countTokens` 的能力边界拒绝）。键表因此是 SDK 字段数 + 2。
+	want := map[string]bool{"conv_local_rejects": true, "cap_count_tokens_unsupported": true}
 	for _, f := range reflect.VisibleFields(reflect.TypeFor[codexsdk.ConversationStats]()) {
 		want["conv_"+snakeCase(f.Name)] = true
 	}
@@ -51,6 +54,30 @@ func TestBookStatsKeysMatchSDK(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(raw, &got))
 	require.Equal(t, before+1, got["conv_local_rejects"])
+
+	// 能力边界键同构：注入的读口 +1 ⇒ 快照 +1（不是常量、不是漏接线）。
+	var caps atomic.Int64
+	w2 := NewConversationWorker(book, nil, ConversationWorkerConfig{
+		LocalRejects: n.Load, CountTokensUnsupported: caps.Load,
+	})
+	raw2, err := json.Marshal(w2.Stats())
+	require.NoError(t, err)
+	var capsGot map[string]int64
+	require.NoError(t, json.Unmarshal(raw2, &capsGot))
+	require.Zero(t, capsGot["cap_count_tokens_unsupported"])
+	caps.Add(3)
+	raw2, err = json.Marshal(w2.Stats())
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw2, &capsGot))
+	require.Equal(t, int64(3), capsGot["cap_count_tokens_unsupported"],
+		"cap_count_tokens_unsupported 必须读注入的读口（nil = 恒 0，非零 = 透传）")
+
+	// nil 读口（未接线形态）恒 0，不得 panic。
+	raw3, err := json.Marshal(NewConversationWorker(book, nil, ConversationWorkerConfig{}).Stats())
+	require.NoError(t, err)
+	var nilGot map[string]int64
+	require.NoError(t, json.Unmarshal(raw3, &nilGot))
+	require.Zero(t, nilGot["cap_count_tokens_unsupported"])
 }
 
 var snakeBoundary = regexp.MustCompile(`([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])`)
@@ -76,6 +103,7 @@ func TestOpsWorkerStatsExactKeys(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &got))
 
 	want := []string{
+		"cap_count_tokens_unsupported",
 		"conv_advance_failures",
 		"conv_advances",
 		"conv_breaker_opens",
@@ -119,7 +147,7 @@ func TestOpsWorkerStatsExactKeys(t *testing.T) {
 		"shape_prewarms",
 		"shape_unknown_models",
 	}
-	require.Len(t, want, 42)
+	require.Len(t, want, 43, "cap_ 前缀新增一键（spec backlog-cleanup-2 §4 S2）")
 	require.Equal(t, len(want), len(got), "键数变了：新增/删除统计必须同步 openapi 与 web locales")
 	for _, k := range want {
 		_, ok := got[k]

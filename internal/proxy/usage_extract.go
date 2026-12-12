@@ -193,7 +193,10 @@ func scanAnthropicUsageFrame(data []byte, inMessage bool) (anthropicUsageFrame, 
 		case 23: // cache_read_input_tokens
 			if seen&seenCacheRead == 0 && bytes.Equal(key, cacheReadInputTokensKeyBytes) {
 				seen |= seenCacheRead
-				f.cr, _ = scanIntValueOK(val)
+				// 读点 2/4：缓存读在这里归一非负（cc 不走这里——扁平 total 由
+				// mergeCacheState 只增不减吸收，明细负值由 finalize 吞掉）。
+				v, _ := scanIntValueOK(val)
+				f.cr = clampCacheCount(v)
 			}
 		case 27: // cache_creation_input_tokens（扁平 total）
 			if seen&seenCacheCreate == 0 && bytes.Equal(key, cacheCreationInputTokensKeyBytes) {
@@ -394,22 +397,27 @@ func responsesBodyUsage(data []byte) (usageTuple, bool) {
 	return usageFieldsFromInterval(raw, inputTokensKeyBytes, outputTokensKeyBytes, inputTokensDetailsKeyBytes), true
 }
 
-// sniffResponsesCompletedUsage 流式热路径统一嗅探（唯一实现，resp-ws 与 codex
-// HTTP 两条路径共用）：精确匹配顶层 type 为 response.completed，再读
-// response.usage。SDK 回调没有 event 行，不能用子串预筛。missing 语义与其余
-// 提取同族：type 命中但 response.usage 缺失或为 null（error 终态形状）→
-// ok=false（调用方保留此前累积值，不用零值覆盖）。此前 resp-ws 侧独立的
-// bytes.Contains 预筛实现（ok=usage 存在）已删除合一。
-func sniffResponsesCompletedUsage(data []byte) (usageTuple, bool) {
-	start, end, ok := scanKeyValue(data, typeKeyBytes)
-	if !ok {
-		return usageTuple{}, false
-	}
-	// type 值必须为字符串字面。含 \uXXXX 转义时字节原样比较不命中，不误计。
-	if start >= len(data) || data[start] != '"' {
-		return usageTuple{}, false
-	}
-	if !bytes.Equal(data[start+1:end-1], completedTypeBytes) {
+// responsesTerminalUsage 流式热路径的**字节入口**（只有裸字节、没有帧分类结果的
+// 站点用它，例如 WS 轮的 `round.observeTerminal`）：终态帧 → 元组 + ok。
+//
+// 判据**不自己比字节**：复用 `classifyResponsesData`（帧分类唯一实现，含 wire 前缀
+// 快路），接受 `response.completed` **或** `response.incomplete`。此前这里自带一份
+// `bytes.Equal(type, completedTypeBytes)`，于是 incomplete 帧恒返 false——
+// 而 `response.incomplete` 的 usage 是那一轮**唯一**的用量（`max_output_tokens`
+// 截断是合法的一轮），漏取等于计 0（spec backlog-behavior-fixes S2）。
+//
+// **不含 failed**：`response.failed` 也带 `response.usage`，但那一轮没有可交付产出，
+// 记账走错误行（见 `respFrameKind.usageTerminal`）。
+//
+// 已有 `responsesFrameInfo` 的站点（`caller_responses` / `codex_responses_http`）与
+// 已有 `respFrameKind` 的站点（`ws_relay`）**不要**走本函数：它们各自的谓词
+// （`info.usageTerminal()` / `kind.usageTerminal()`）是同一事实的零成本形态，再调
+// 本函数等于每帧多分类一次（§10-3 的口径）。
+//
+// missing 语义与其余提取同族：终态命中但 response.usage 缺失或为 null（error 终态
+// 形状）→ ok=false（调用方保留此前累积值，不用零值覆盖）。
+func responsesTerminalUsage(data []byte) (usageTuple, bool) {
+	if !classifyResponsesData(data).usageTerminal() {
 		return usageTuple{}, false
 	}
 	return responsesCompletedUsage(data)
@@ -434,6 +442,34 @@ func usageInterval(data []byte, usageKey []byte) ([]byte, bool) {
 	return raw, true
 }
 
+// clampCacheCount 缓存分量的**唯一非负归一实现**（spec 2026-12-07-stats-cache-backlog
+// D9）：上游可下发负的 `cached_tokens` / `cache_write_tokens` /
+// `cache_read_input_tokens`（`scanIntValueOK` 与 gjson 都接受 `-N`），而
+// `AttemptOutcome.Validate()` 要求 token 分量 ≥0——负缓存值会让 chat 车道
+// （`caller_chat_outcome.go`）与 WS 轮（`ws_report.go`）在 `buildLog` 之前就
+// 报错、**整行 usage_logs 不落**（codex HTTP 的错误被丢弃，行照落但列仍为负）。
+// 因此归一必须发生在 token 解析处，且只在**四个读点**发生：
+//
+//  1. `usageFieldsFromInterval` 的 cr/cc（流式 chat/responses 共用）；
+//  2. `scanAnthropicUsageFrame` 的 case 23（cache_read_input_tokens）；
+//  3. `chatUsageFromResponse` 的 cr/cc（非流式）；
+//  4. `responsesUsageFromResponse` 的 cr/cc（非流式）。
+//
+// **禁止**在 `buildLog`、`usageTuple` 构造点或 `AttemptUsage` 再加第二处钳制：
+// 与提取同源才能保住恒等式
+// `TotalTokens = InputTokens + CacheReadTokens + CacheCreationTokens + OutputTokens`
+// （`buildLog` 只合成）。热路径零分配（一次整数比较，可内联）。
+//
+// 名字刻意**不叫** `nonNeg`：`internal/service/pricing.go` 有一个同名但签名/语义
+// 完全不同（`func(v *int64, name string) error`）的局部闭包，两者无关，
+// `grep nonNeg` 会歧义。
+func clampCacheCount(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
 // deductCacheTokens OpenAI 族输入归一（spec 2026-08-25；2026-09-29 P0-2 纳入
 // cache_write）：OpenAI 语义 input_tokens 为 gross，cached_tokens ⊆ input_tokens
 // 且 cache_write_tokens ⊆ input_tokens（唯一口径见 internal/protoconv/protoconv.go
@@ -442,6 +478,11 @@ func usageInterval(data []byte, usageKey []byte) ([]byte, bool) {
 // 重复计费）。Anthropic 语义 cache_read ∉ input_tokens（net），不经本函数。
 // 病态上游 cr+cc > it → 钳 0 防负车道（cr/cc 原样保留）。cr/cc 均缺失或 ≤0 →
 // 恒等（负值视同缺失）。
+//
+// **职责不变**：本函数只算净额。函数体里的 cr/cc 非负钳制是**防御性副本**
+// ——调用方现在一律传入已归一的非负值（见 clampCacheCount 的四个读点），这里再钳一次
+// 只是为了让「净额计算」本身对任意入参成立（`cache = cr + cc` 不会因负值
+// 反向放大 it）；**不是**归一入口，别把它当唯一钳点。
 func deductCacheTokens(it, cr, cc int64) int64 {
 	if cr < 0 {
 		cr = 0
@@ -459,7 +500,7 @@ func deductCacheTokens(it, cr, cc int64) int64 {
 	return it - cache
 }
 
-// usageFieldsFromInterval 从 usage 值区间提取五计数元组（chat/responses 两协议
+// usageFieldsFromInterval 从 usage 值区间提取四计数元组（chat/responses 两协议
 // 共用——字段名按协议经参数注入：chat 为 prompt_tokens/completion_tokens/
 // prompt_tokens_details.cached_tokens，responses 为 input_tokens/output_tokens/
 // input_tokens_details.cached_tokens；cr/cc 在 crKey 对象内，cc 取
@@ -469,17 +510,20 @@ func deductCacheTokens(it, cr, cc int64) int64 {
 // cache_read_input_tokens）。键名不匹配/缺失
 // → 0（与 gjson 缺失 = 0 等价）。
 // 出口施加 deductCacheTokens 归一——it 为可计费输入（uncached = input − cr − cc，
-// spec 2026-08-25 + P0-2）；tt 保持
-// 线上原值（数值不变量：归一只迁移组成，不改 total——配额扣减按 TotalTokens，
-// 数值恒等）。
+// spec 2026-08-25 + P0-2）。
+// **不提取上游 `total_tokens`**（spec 2026-12-07-stats-cache-accounting §2）：
+// total 是派生量，唯一计算点在 buildLog（`(it + ii) + cr + cc + (ot + io)`，即
+// gross 输入 + 输出）。额度也不看 total——扣减走 `DeductQuota(l.KeyID, l.Cost)`
+// （forward.go:260 附近），故上游 total 与本算式的关系无需保持数值恒等。
 func usageFieldsFromInterval(raw []byte, itKey, otKey, crKey []byte) usageTuple {
 	var u usageTuple
 	u.it = scanFieldInt64(raw, itKey)
 	u.ot = scanFieldInt64(raw, otKey)
-	u.tt = scanFieldInt64(raw, totalTokensKeyBytes)
 	if s, e, ok := scanKeyValue(raw, crKey); ok {
-		u.cr = scanFieldInt64(raw[s:e], cachedTokensKeyBytes)
-		u.cc = scanFieldInt64(raw[s:e], cacheWriteTokensKeyBytes)
+		// 读点 1/4（流式共用）：**赋值即钳后值**——返回值就是归一结果，下游
+		// （含 deductCacheTokens 与 buildLog）不再有第二处钳制。
+		u.cr = clampCacheCount(scanFieldInt64(raw[s:e], cachedTokensKeyBytes))
+		u.cc = clampCacheCount(scanFieldInt64(raw[s:e], cacheWriteTokensKeyBytes))
 	}
 	u.it = deductCacheTokens(u.it, u.cr, u.cc)
 	return u
@@ -578,33 +622,161 @@ func parseStrictIntToken(raw []byte) (int64, bool) {
 // （去 SDK 后不再有结构体/RawJSON 之分）——cr = prompt_tokens_details.cached_tokens、
 // cc = prompt_tokens_details.cache_write_tokens。调用方已保证 200 响应体是 JSON。
 // 出口施加 deductCacheTokens 归一（spec 2026-08-25 + P0-2）——it 为可计费输入
-// （input − cached − cache_write）；tt 信任
-// 上游 TotalTokens 原值（数值不变量：归一不改 total）。上游 total 与 in+out 的
-// 既有分歧维持现状（不收敛也不扩大）。
-func chatUsageFromResponse(data []byte) (it, ot, tt, cr, cc int64) {
+// （input − cached − cache_write）。
+// **不提取上游 `total_tokens`**（spec 2026-12-07-stats-cache-accounting §2）：
+// total 是派生量，唯一计算点在 buildLog（gross 输入 + 输出）。上游 total 与
+// in+out 的历史分歧因此不再有承载面。
+func chatUsageFromResponse(data []byte) (it, ot, cr, cc int64) {
 	u := gjson.GetBytes(data, "usage")
 	if u.Type != gjson.JSON {
-		return 0, 0, 0, 0, 0
+		return 0, 0, 0, 0
 	}
-	it, ot, tt = u.Get("prompt_tokens").Int(), u.Get("completion_tokens").Int(), u.Get("total_tokens").Int()
-	cr, cc = u.Get("prompt_tokens_details.cached_tokens").Int(), u.Get("prompt_tokens_details.cache_write_tokens").Int()
-	return deductCacheTokens(it, cr, cc), ot, tt, cr, cc
+	it, ot = u.Get("prompt_tokens").Int(), u.Get("completion_tokens").Int()
+	// 读点 3/4（非流式 chat）：gjson 直读的缓存分量在这里归一，钳后值即返回。
+	cr = clampCacheCount(u.Get("prompt_tokens_details.cached_tokens").Int())
+	cc = clampCacheCount(u.Get("prompt_tokens_details.cache_write_tokens").Int())
+	return deductCacheTokens(it, cr, cc), ot, cr, cc
+}
+
+// gemini 用量键（spec chat-to-gemini §4.3/§4.6）
+var (
+	geminiUsageKeyBytes       = []byte("usageMetadata")
+	geminiPromptKeyBytes      = []byte("promptTokenCount")
+	geminiCandidatesKeyBytes  = []byte("candidatesTokenCount")
+	geminiThoughtsKeyBytes    = []byte("thoughtsTokenCount")
+	geminiCachedContentKey    = []byte("cachedContentTokenCount")
+	geminiCandidatesListKey   = []byte("candidates")
+	geminiBlockReasonKeyBytes = []byte("blockReason")
+)
+
+// geminiHasCandidates 本帧是否带了**非空**候选数组。
+//
+// 判定必须看**值形态**，不能看键存在性：`"candidates":[]`（显式拦截）与
+// `"candidates":null` 在字节上都出现了这个键，语义却是"没有候选"，必须与键缺失
+// 同判。此前用 `bytes.Contains(data, `"candidates":`)` 的写法会让 `[]`/`null` 两种
+// 形状漏判 ⇒ 客户端面用量归 0 而 `usage_logs.InputTokens` 记 9（账单与响应不一致）。
+//
+// 走既有 `usageInterval`（= `scanKeyValue` 顶层精确键 + 值区间）：缺失/null 都
+// `ok=false`（null 首字节是 `n`，不是 `{`/`[`），零分配、不引 gjson。
+//
+// 空数组判定按**形态**而不是字节比较 `[]`：上游/中间层会发出带空白的非规范形态
+// （`[ ]`、`[\n]`、`[ \n ]`），与 protoconv 侧的 `len(cands.Array()) == 0`
+// 必须同判——否则同一种"没有候选"在两边一个是 0 一个是 9（账单与响应不一致）。
+func geminiHasCandidates(data []byte) bool {
+	raw, ok := usageInterval(data, geminiCandidatesListKey)
+	if !ok {
+		return false
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return true // 非数组形态（异常/非规范值）：按"有候选"处理，不冒误计 0 的险
+	}
+	// 方括号内除空白外还有内容 ⇒ 非空数组。
+	return skipSpace(raw, 1) != len(raw)-1
+}
+
+// geminiUsageFields gemini 上游 `usageMetadata` 的**逐字段**提取结果。
+//
+// 为什么不是 `(it, ot, cr, ok)`：`usageMetadata` 是**累计值快照**，流式每帧只带
+// 变化的键。用"对象存在"当开关会把缺失键读成归零：
+//   - 帧1 `{prompt:1000, candidates:500}` + 帧2 `{prompt:1000}` ⇒ 少收 500 输出；
+//   - 帧1 带 `cachedContentTokenCount:800`、帧2 无该键 ⇒ 净额 200 变 1000（多收 800 输入）；
+//   - 任一帧 `"usageMetadata":{}` ⇒ 三值全清零。
+//
+// 因此提取层给"存在位"，由调用方决定叠加语义：非流式直接 `tuple()`；流式用
+// `merge` 逐字段覆盖（见 `caller_converted.go` 的 gemini case）。
+type geminiUsageFields struct {
+	prompt int64 // promptTokenCount（gross）
+	out    int64 // candidatesTokenCount + thoughtsTokenCount
+	cached int64 // cachedContentTokenCount
+
+	hasPrompt bool
+	hasOutput bool
+	hasCached bool
+}
+
+// any 是否提到了任何用量字段（流式据此决定要不要赋值）。
+func (g geminiUsageFields) any() bool {
+	return g.hasPrompt || g.hasOutput || g.hasCached
+}
+
+// merge 把一帧的用量**按字段**叠加进累计状态（存在才覆盖，缺失保持）。
+func (g *geminiUsageFields) merge(next geminiUsageFields) {
+	if next.hasPrompt {
+		g.prompt, g.hasPrompt = next.prompt, true
+	}
+	if next.hasOutput {
+		g.out, g.hasOutput = next.out, true
+	}
+	if next.hasCached {
+		g.cached, g.hasCached = next.cached, true
+	}
+}
+
+// tuple 出口归一：输入折净额（input − cached），输出与缓存分量原样返回。
+func (g geminiUsageFields) tuple() (it, ot, cr int64) {
+	cr = clampCacheCount(g.cached)
+	return deductCacheTokens(g.prompt, cr, 0), g.out, cr
+}
+
+// geminiUsage 是 gemini 上游用量的**唯一**提取实现（非流式与流式同一个函数：
+// 两者读的是同一个 `usageMetadata` 对象，差别只在调用点是否逐字段覆盖）。
+//
+// 口径（三条反向共用）：
+//   - `promptTokenCount` 是 **gross**（官方注释即"含缓存"）⇒ `tuple()` 用
+//     `deductCacheTokens` 折成净额，缓存分量另行返回；
+//   - 输出 = `candidatesTokenCount + thoughtsTokenCount`（思考 token 是输出的
+//     一部分，上游单列但计费口径包含它）；
+//   - `cachedContentTokenCount` 是缓存命中（`clampCacheCount` 归一）；
+//   - 上游 `totalTokenCount` **不提取**（total 唯一计算点在 buildLog，见报告 D8）。
+//
+// **拦截响应计 0**（spec §4.3/§4.5）：`promptFeedback.blockReason` 存在且整包无
+// `candidates` ⇒ 上游没产出任何 token，返回"显式零"（三个存在位都置真但值为 0），
+// 让流式累计状态也被清零；否则会把 `usageMetadata.promptTokenCount` 当消耗收钱。
+//
+// 用字节扫描而不是 gjson：本文件的不变量是「Anthropic 路径零 gjson」且只有两个
+// chat/responses 读点保留 gjson 路径（legacy_helpers_gate_test 钉住），流式这里
+// 又是每帧热路径——`usageInterval` + `scanFieldInt64` 与 chat 流式同源、零分配。
+func geminiUsage(data []byte) geminiUsageFields {
+	if bytes.Contains(data, geminiBlockReasonKeyBytes) && !geminiHasCandidates(data) {
+		// 拦截：无候选内容，用量记 0（存在位全真 = "本帧明确声明零消耗"）。
+		return geminiUsageFields{hasPrompt: true, hasOutput: true, hasCached: true}
+	}
+	raw, ok := usageInterval(data, geminiUsageKeyBytes)
+	if !ok {
+		return geminiUsageFields{}
+	}
+	var g geminiUsageFields
+	if bytes.Contains(raw, geminiPromptKeyBytes) {
+		g.prompt, g.hasPrompt = scanFieldInt64(raw, geminiPromptKeyBytes), true
+	}
+	if bytes.Contains(raw, geminiCandidatesKeyBytes) {
+		g.out, g.hasOutput = scanFieldInt64(raw, geminiCandidatesKeyBytes), true
+	}
+	if bytes.Contains(raw, geminiThoughtsKeyBytes) {
+		g.out += scanFieldInt64(raw, geminiThoughtsKeyBytes)
+		g.hasOutput = true
+	}
+	if bytes.Contains(raw, geminiCachedContentKey) {
+		g.cached, g.hasCached = scanFieldInt64(raw, geminiCachedContentKey), true
+	}
+	return g
 }
 
 // responsesUsageFromResponse 非流式 Responses 响应用量：读上游原始 JSON 字节
 // （input_tokens_details.cached_tokens / cache_write_tokens）。出口施加
-// deductCacheTokens 归一（spec 2026-08-25 + P0-2）——tt 先按原始 in+out 定值
-// 再归一 it
-// （数值不变量：归一不改 total）。
-func responsesUsageFromResponse(data []byte) (it, ot, tt, cr, cc int64) {
+// deductCacheTokens 归一（spec 2026-08-25 + P0-2）。
+// 上游 `total_tokens` 同样不提取（total 唯一计算点在 buildLog）。
+func responsesUsageFromResponse(data []byte) (it, ot, cr, cc int64) {
 	u := gjson.GetBytes(data, "usage")
 	if u.Type != gjson.JSON {
-		return 0, 0, 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	it, ot = u.Get("input_tokens").Int(), u.Get("output_tokens").Int()
-	tt = it + ot
-	cr, cc = u.Get("input_tokens_details.cached_tokens").Int(), u.Get("input_tokens_details.cache_write_tokens").Int()
-	return deductCacheTokens(it, cr, cc), ot, tt, cr, cc
+	// 读点 4/4（非流式 responses）：同上，归一在读取处、返回钳后值。
+	cr = clampCacheCount(u.Get("input_tokens_details.cached_tokens").Int())
+	cc = clampCacheCount(u.Get("input_tokens_details.cache_write_tokens").Int())
+	return deductCacheTokens(it, cr, cc), ot, cr, cc
 }
 
 // anthropicUsageFromResponse 非流式 Anthropic 响应用量 → usageTuple（**与流式
@@ -627,7 +799,7 @@ func anthropicUsageFromResponse(data []byte) usageTuple {
 	var st anthropicCacheState
 	f.mergeCacheState(&st)
 	cc, cc1h := st.finalize()
-	u := usageTuple{it: f.it, ot: f.ot, tt: f.it + f.ot, cr: f.cr, cc: cc, cc1h: cc1h}
+	u := usageTuple{it: f.it, ot: f.ot, cr: f.cr, cc: cc, cc1h: cc1h}
 	f.mergeToolUse(&u.tools)
 	return u
 }
@@ -971,7 +1143,7 @@ func (c *respStreamCounts) onFrame(kind respFrameKind, data []byte) {
 	case respFrameItemDone:
 		c.observeItemDone(data)
 	case respFrameCompleted:
-		c.observeCompleted(data)
+		c.observeTerminal(data)
 	}
 }
 
@@ -984,9 +1156,17 @@ func (c *respStreamCounts) observeItemDone(data []byte) {
 	c.doneImg += oc.Img
 }
 
-// observeCompleted completed 帧取代：**仅当 response.output 定位成功**（R2.2
+// observeTerminal 终态帧取代 done 累加值：**仅当 response.output 定位成功**（R2.2
 // 无环退化方向②/③/④的根因守卫）。
-func (c *respStreamCounts) observeCompleted(data []byte) {
+//
+// 名字是 terminal 而不是 completed（A 裁 A-Minor-4）：WS 轮由
+// `round.observeTerminal` 转发，那里喂进来的终态帧**可以是 completed 也可以是
+// incomplete**（上游截断）——两者都带完整 `output[]`，都该作权威值（见 round.go
+// 的 `observeTerminal` 头注释）。HTTP 车道目前只经 `onFrame` 的
+// `respFrameCompleted` 分支进来（分类器把 incomplete 单列，未走本函数 ⇒ 该车道
+// 保留 done 累加值）。改名不改行为，四个调用面（HTTP onFrame / WS round /
+// 两处测试）同名同义。
+func (c *respStreamCounts) observeTerminal(data []byte) {
 	raw, ok := completedOutputInterval(data)
 	if !ok {
 		return // output 缺失/非数组：不取代（保留 done 累加值）

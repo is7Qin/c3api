@@ -219,7 +219,7 @@ func TestPaymentAccountDisabledStillCredits(t *testing.T) {
 	require.NotNil(t, stored.RedemptionCodeID)
 	user, err := p.store.GetUser(ctx, p.userID)
 	require.NoError(t, err)
-	require.Equal(t, int64(100_000), user.Balance)
+	require.Equal(t, int64(1_000_000_000), user.Balance)
 }
 
 // TestPaymentMethodsSurviveSamePriority P38（杀 M33）：三账户 priority 全相同 →

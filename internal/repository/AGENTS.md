@@ -99,8 +99,8 @@
   `repository_test.go` fail-loud 正锚。
 - **`usage_logs` 付款主体两列（spec `2026-12-12-org-shared-balance` §4.3，K2）**：
   `payer_kind varchar(8) NULL` / `payer_id bigint NULL`，可空**成对**（NULL=个人付款，
-  `'org'`+组织 id=组织付款），值域/成对性由 `0017_usage_log_payer` 的一条合并
-  **NOT VALID** CHECK 承载（VALIDATE 属 0018）。列由迁移 + `usageLogPayerDDLs`
+  `'org'`+组织 id=组织付款），值域/成对性由 `0018_usage_log_payer` 的一条合并
+  **NOT VALID** CHECK 承载（VALIDATE 属 0019）。列由迁移 + `usageLogPayerDDLs`
   （bootstrap-only 幂等 ALTER，紧跟 0015 组之后执行）提供；冻结的
   `usageLogColumnDefs` / `usageLogCopyColumns` 一个字不动。写面
   `buildUsageLogCreate` 用 `SetNillablePayerKind/PayerID` 显式声明这两列（nil ⇒ ent
@@ -109,7 +109,7 @@
   到 17 的原因。列集锚：`internal/db/migrate` 的
   `TestUsageLogEntColumnsCoveredByMigrations`（`usageLogAddColumnsMigrations={15,17}`
   并集双向）与 `TestUsageLogBootstrapAltersMatchMigrations`（逐版本分组）。
-- **组织资金面（0018，P3）**：`org_wallets`/`org_balance_logs` 与成员四列是 **raw SQL
+- **组织资金面（0019，P3）**：`org_wallets`/`org_balance_logs` 与成员四列是 **raw SQL
   面**（无 ent 实体），持久面在 `org_funds_repo.go`（同一个 `*OrgRepo` 载体）：装载器
   `LoadOrgFunds` 必须 `org_members LEFT JOIN org_wallets` + `COALESCE`（内连接会把
   disabled/无钱包成员整行滤掉 ⇒ 组织拒付静默变成扣个人钱），`LoadOrgWallets` 是
@@ -132,7 +132,7 @@
   唯一落地形态）。幽灵（钱包行缺失）只标记+计数+WARN，绝不回落成员个人。
   `writeOrgWallet` 用 `RETURNING updated_at` 回填**本次写入后**的时间（admin wallet mutation
   响应的 `updated_at` 是 required 契约字段；exec 不 RETURNING 会让 credit 回旧值、debit 回零值）。
-  `CheckOrgRollbackPrecondition` 是 0018 down 的**可执行**前置（active 组织数 + 未结算 org 行数都必须 0；
+  `CheckOrgRollbackPrecondition` 是 0019 down 的**可执行**前置（active 组织数 + 未结算 org 行数都必须 0；
   只读，回滚 runbook 调用），不再是 down.sql 里的一句散文。
 - **结算车道按 payer 正面白名单取批**（K7）：`settleBalanceSQL` / `settleFefoSQL` 的
   batch 谓词都有 `payer_kind IS NULL`——用户两车道只结算个人付款行，组织付款行属 P3
@@ -155,7 +155,7 @@
 go test ./internal/repository -count=1
 ```
 
-- **组织 owner 面（0019，P4）**：`org_invites` / `org_audit_log` 是 raw SQL 面（无 ent
+- **组织 owner 面（0020，P4）**：`org_invites` / `org_audit_log` 是 raw SQL 面（无 ent
   实体），持久面在 `org_invites_repo.go`（邀请 + 审计写点）与 `org_owner_repo.go`
   （组织摘要/roster/成员软删/成员本人面/授权快照装载/转账）。三条结构约束：
   **按 token accept**（`token_hash` 唯一索引；明文 token 只在邮件里，service 生成
@@ -181,7 +181,7 @@ go test ./internal/repository -count=1
     `usage_logs` 字样。
   - 组织用量（`stat_org_query_repo.go`）读 **`usage_entity_stats` 的
     `entity_type='org'` 桶**（总量 + 按模型，读时折 UTC 日）与
-    **`usage_org_group_hourly`**（组织×分组×UTC 小时桶；0020 新表，**按天分区**，读时合成日）；用户 key 用量读既有
+    **`usage_org_group_hourly`**（组织×分组×UTC 小时桶；0021 新表，**按天分区**，读时合成日）；用户 key 用量读既有
     `entity_type='key'` 桶。**任何用量查询都不触达 `usage_logs`**（单组织独占 300 万行时
     现聚合实测 0.88–1.08s/请求，spec K15 的裁决依据）。
   - **K15 门禁**：`TestStatsSurfacesIgnoreUsageLogs`（AST：统计面查询文件的字符串字面量
@@ -226,7 +226,7 @@ go test ./internal/repository -count=1
   循环、逐表错误隔离——P5 r2 的「新表非分区 + 有界 DELETE」已删除（F1：删除吞吐上限
   12 万行/天会在约 50 个满活跃组织处饱和，保留期配置再调大也挡不住无界增长）——
   报表窗口上限 `max_days` 与桶清理水位同源（K17）。
-- **迁移 `0020_org_reports`**：`usage_org_group_hourly` 的**分区父表**（PARTITION BY
+- **迁移 `0021_org_reports`**：`usage_org_group_hourly` 的**分区父表**（PARTITION BY
   RANGE (bucket_time)，按天分区；迁移只建父表、日分区由 `EnsureAllTablePartitions`
   预建）+ 两个 `(org_id)` 索引，**抬 `RequiredVersion` 到 20**（报表读新表，raw SQL
   面无 ent 兜底）；已登记 `catalog.PartitionParents` 与 `partPartitionedParents`。

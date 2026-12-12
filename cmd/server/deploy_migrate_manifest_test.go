@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -114,8 +115,20 @@ func TestDeployMigrateJobAndProbes(t *testing.T) {
 	require.Zero(t, *values.Migrations.Job.BackoffLimit,
 		"backoffLimit 必须是 0：迁移不是可重试任务，失败就停在这里让人看日志")
 	require.NotNil(t, values.Migrations.Job.ActiveDeadlineSeconds, "values.yaml 必须显式给出 activeDeadlineSeconds")
-	require.Equal(t, 600, *values.Migrations.Job.ActiveDeadlineSeconds,
-		"activeDeadlineSeconds 必须是 600：跑十分钟的迁移是在等锁，不是在干活")
+	jobCeiling := time.Duration(*values.Migrations.Job.ActiveDeadlineSeconds) * time.Second
+	// 这条 ceiling 是**数据量**预算，不是等锁预算：0016 金额单位缩放是单事务全表
+	// UPDATE（每列 ×10000），实测 1e6 行 usage_logs 545-634 s。曾经默认 600s 正好
+	// 落在实测区间里 ⇒ 大库上 Job 会在迁移中途被 kill（事务回滚、副本仍是 0）。
+	// 断言下限而不是精确值：允许调大，掉回实测线下不行。
+	require.GreaterOrEqual(t, *values.Migrations.Job.ActiveDeadlineSeconds, 3600,
+		"activeDeadlineSeconds 必须 ≥ 3600：0016 实测 1e6 行 usage_logs 要 545-634 s，"+
+			"低于它的 ceiling 会把迁移砍在中途")
+	// 另一半契约：**二进制自己的上限**不能比 Job 紧。Job 侧写着 3600s 而 CLI 写死
+	// 10 分钟时，k8s 还没到 deadline，`-migrate up` 已经 context deadline exceeded
+	// 自杀 —— 前一版 R1 修复对 ≥1e6 行的库就是因此无效的。
+	require.GreaterOrEqual(t, migrateTimeout, jobCeiling,
+		"cmd/server 的 migrateTimeout (%s) 必须 ≥ Helm Job 的 activeDeadlineSeconds (%s)："+
+			"更紧的 CLI 上限会在 Job 活着时先把迁移砍掉", migrateTimeout, jobCeiling)
 	require.NotNil(t, values.App.Strategy.MaxUnavailable, "values.yaml 必须显式给出 app.strategy.maxUnavailable")
 	require.Zero(t, *values.App.Strategy.MaxUnavailable,
 		"滚动升级必须 maxUnavailable: 0：宁可多起一个 pod，也不要先杀掉还能服务的旧副本")

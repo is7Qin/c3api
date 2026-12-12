@@ -26,14 +26,47 @@
   `OutputPreview`（≤64 KiB 脱敏文本）、`PreviewTruncated`（该 64 KiB 截断是否真的
   发生：规则据此降级为「不可判定」，与「body 溢出 2/8 MiB」无关）与
   `ImagePreviews`（校验后的 data URL 列表）。
-- `template_upstream.go` / `request_patch.go` / `request_patch_apply.go` / `request_patch_headers.go`：custom 模板出站请求修饰器的**值类型与唯一实现**——`TemplateUpstream{Paths, Patch}`（`NewTemplateUpstream` 是唯一装配/归一入口；custom 门内一次构造，非 custom ⇒ nil）、`RequestPatch` / `FormatPatch`、`ParseRequestPatch`（wire 唯一解析入口：头名规范形/同层歧义/`Accept-Encoding` 硬拒/七键/path 文法/三态归一并保留大整数）、`CanonicalBytes`（写库与 scheduler digest 共用的确定性字节；digest 必须用**读回/解析后**的值）、`ApplyRequestBodyPatch`（纯函数执行器：delete 排序 → set 排序、非 JSON 结构性跳过、失败原 body 返回）。**数据面执行核心**（`request_patch_headers.go`，P5 起 HTTP/WS/probe 三面唯一实现）：`RequestPatchHeaderLayers`（层选择）、`ApplyRequestPatchHeaderLayers`（两层 Set/Del + Host 三态 + 运行期跳 `Accept-Encoding` + `{api_key}` 展开）、`RequestPatchHeaderDecorator`（HTTP 装饰器唯一构造，proxy 与 probe 共用）、`RequestPatchFormat`（值拷贝取格式层）、`ApplyRequestPatch`（body 选择+执行唯一入口；返回 err 由调用面处理）。本包只做保存期校验与纯数据变换（不写日志/不做 IO）：残余失败的固定文案限频 WARN 是 `internal/proxy` 的实现，HTTP/WS 直接调用、probe 由组合根注入 `proxy.PatchWarnFunc`——**domain 不 import logx、不认识「日志」**；头 wire 判据在 `pkg/headervalid`（全仓单源）。
+- `upstream_paths.go`：出站路径的**唯一**权威——第 8 个键 `UpstreamPathGemini`、
+  模板 `v1beta/models/{model}:{action}`、`ExpandUpstreamPathAction`（模板形态的单一
+  展开器，动作由参数显式给出；无 error 返回 ⇒ 数据面 Release 计数不变）、
+  `ExpandUpstreamPath`（既有 bool 入口，只做 `stream ⇒ UpstreamAction*` 归一后委托，
+  保留是为了既有调用点零行为变化；热路径 1 次结果分配的口径不变）、
+  `UpstreamPathExpandsAction`（模板里**有没有** `{action}`——countTokens 的 fail-closed
+  判据，spec §14-E10：custom 模板写死动作/静态值时第三个动作无处展开，调用面必须
+  拒绝而不是发成写死的动作；与展开器共用同一个私有模板决议 `geminiPathTemplate`，
+  两份判据不可能读到不同模板）与写面校验
+  `ValidateUpstreamPath`（长度上限 + 模板变量白名单「只许 {model}/{action}」+
+  不覆盖 `alt=`）。**动作值域唯一声明**：`UpstreamActionGenerateContent`（默认）/
+  `UpstreamActionStreamGenerateContent`（流式，`alt=sse` 仍由 proxy 追加）/
+  `UpstreamActionCountTokens`（spec gemini-native-passthrough §5.3 的第三动作；
+  不要给 bool 入口再加布尔——新动作直接调 action 入口）。
+- `format_policy.go` 的两视图不可混用：`FormatsAllowedFor`（fail-closed，写面/校验用）与
+  `FormatAllowedFor`（表外类型放行，路由用）；`RoutableFormats()` 是「可作路由格式」的全集
+  （含 gemini——它既能是客户端协议也能是**上游**目标）。
+- `routing.go` 的 `OperationTag` 是上游动作词表：gemini 既作**客户端协议**（原生直通
+  `caller_gemini.go` 记录的就是这个词）也作**上游目标**（T3-1/T3-2/T3-3 三个转换方向），
+  两处都用 `OpGeminiGenerate`（不借 `OpChatCompletions`——客户端不是 chat）。同时它是
+  `formatSpecs[FormatGemini]` 的 operation（编译期身份），`route.caller == nil` 那条
+  fail-closed 守卫只是通用防御，不再是「gemini 没有原生 caller」的断言。
+- `template_upstream.go` / `request_patch.go` / `request_patch_apply.go` / `request_patch_headers.go`：custom 模板出站请求修饰器的**值类型与唯一实现**——`TemplateUpstream{Paths, Patch}`（`NewTemplateUpstream` 是唯一装配/归一入口；custom 门内一次构造，非 custom ⇒ nil）、`RequestPatch` / `FormatPatch`、`ParseRequestPatch`（wire 唯一解析入口：头名规范形/同层歧义/`Accept-Encoding` 硬拒/八键/path 文法/三态归一并保留大整数）、`CanonicalBytes`（写库与 scheduler digest 共用的确定性字节；digest 必须用**读回/解析后**的值）、`ApplyRequestBodyPatch`（纯函数执行器：delete 排序 → set 排序、非 JSON 结构性跳过、失败原 body 返回）。**数据面执行核心**（`request_patch_headers.go`，P5 起 HTTP/WS/probe 三面唯一实现）：`RequestPatchHeaderLayers`（层选择）、`ApplyRequestPatchHeaderLayers`（两层 Set/Del + Host 三态 + 运行期跳 `Accept-Encoding` + `{api_key}` 展开）、`RequestPatchHeaderDecorator`（HTTP 装饰器唯一构造，proxy 与 probe 共用）、`RequestPatchFormat`（值拷贝取格式层）、`ApplyRequestPatch`（body 选择+执行唯一入口；返回 err 由调用面处理）。本包只做保存期校验与纯数据变换（不写日志/不做 IO）：残余失败的固定文案限频 WARN 是 `internal/proxy` 的实现，HTTP/WS 直接调用、probe 由组合根注入 `proxy.PatchWarnFunc`——**domain 不 import logx、不认识「日志」**；头 wire 判据在 `pkg/headervalid`（全仓单源）。
 - `price_entry.go` / `price_resolve.go`：`PriceEntry.CacheWrite1hPerM` 与
-  `ResolvedPrices.CacheWrite1hPerM` 是 Anthropic **1h 缓存写价**（毫分/1M tokens，
+  `ResolvedPrices.CacheWrite1hPerM` 是 Anthropic **1h 缓存写价**（单位（1e-9 USD）/1M tokens，
   `nil` = 未发布 → 成本回退 5m 价；`0` = 手工显式免费）。解析核只在
   `ResolveEntryPrices` 的基座字面量复制它；**变体 `applyMult`/`set_*`、组覆盖
   `applyEffect`、组自立价都不扩 1h**（spec `2026-12-01-cache-ttl-billing` N4 的已知
   取舍：同一混合行可能「5m 折后价 + 1h 基础价」）。`PriceVariant` 不得新增任何 1h
   `set_*` 字段。
+- **内置按次价的数值只有一个守卫**：`price_entry.go` 的
+  `DefaultWebSearchToolCallPriceMillis`（10,000,000 单位 = $0.01/次 = $10/1K）/
+  `DefaultFileSearchToolCallPriceMillis`（2,500,000 = $0.0025/次 = $2.50/1K）/
+  `DefaultWebFetchToolCallPriceMillis`（0 = 计次不收费）/
+  `DefaultCodexSearchPricePerCall`（10,000,000 = $0.01/次）由
+  `price_entry_test.go` 的 `TestToolPriceDefaultsPinUSD` **钉住数值 + USD 语义**
+  （用 `MoneyUnitsPerUSD` 做整数换算成「美分/1K 次」）。为什么必须钉在这里：
+  repository 的种子 DDL（`price_bootstrap.go` 的 `toolCallSeedsDDL`，由常量
+  `fmt.Sprintf` 出来）与 proxy 的 PG 计费用例都引同一批常量 ⇒ 只改常量**不会**
+  打红任何一处，全仓静默降价（改单位不同批改数值同理）。改这四个数必须同批改该
+  用例与 `internal/db/migrate/migrations` 里的存量缩放（若有新单位）。
 - `types.go` 的 `UsageLog`：`CacheCreation1hTokens`（1h 明细子集，≤
   `CacheCreationTokens`）与 `PriceCacheCreation1hMillis`（1h 审计价快照，NULL/0 语义见
   字段注释）——采集在 proxy、落库/读映射在 repository、投影在 handler。

@@ -198,19 +198,19 @@ func TestAttemptLogDownSQLDropsWhatUpCreates(t *testing.T) {
 const (
 	priceCacheTTLMigrationVersion    int64 = 14
 	usageLogCacheTTLMigrationVersion int64 = 15
-	// usageLogPayerMigrationVersion 0017（usage_logs 付款主体两列，P2）。
-	usageLogPayerMigrationVersion int64 = 17
-	// orgFundsMigrationVersion 0018（组织资金面：org_wallets / org_balance_logs /
+	// usageLogPayerMigrationVersion 0018（usage_logs 付款主体两列，P2）。
+	usageLogPayerMigrationVersion int64 = 18
+	// orgFundsMigrationVersion 0019（组织资金面：org_wallets / org_balance_logs /
 	// org_members 四列 / 组织车道部分索引；P3）。
-	orgFundsMigrationVersion int64 = 18
-	// orgReportsMigrationVersion 0020（组织报表：usage_org_group_hourly 表 + 两张
-	// org 表的普通 (org_id) 索引；P5）。**抬水位到 20**：报表端点读该表，
-	// raw SQL 面无 ent 自动迁移兜底 ⇒ head<20 的库上就是 42P01。
-	orgReportsMigrationVersion int64 = 20
+	orgFundsMigrationVersion int64 = 19
+	// orgReportsMigrationVersion 0021（组织报表：usage_org_group_hourly 表 + 两张
+	// org 表的普通 (org_id) 索引；P5）。**抬水位到 21**：报表端点读该表，
+	// raw SQL 面无 ent 自动迁移兜底 ⇒ head<21 的库上就是 42P01。
+	orgReportsMigrationVersion int64 = 21
 )
 
 // usageLogAddColumnsMigrations 是「给分区父表 usage_logs ADD COLUMN」的全部迁移
-// （按版本序，**唯一清单**）：0015 的 1h 缓存写两列、0017 的付款主体两列。
+// （按版本序，**唯一清单**）：0015 的 1h 缓存写两列、0018 的付款主体两列。
 //
 // 它泛化掉原来只认 0015 的单点判据（spec 2026-12-12 §4.6-7）：usage_logs 的
 // 「当前形状 = 0001 + 这些迁移的 ADD COLUMN 并集」这条事实以后每阶段只改本清单，
@@ -318,11 +318,11 @@ func Test0015UpDownSQLPinned(t *testing.T) {
 	requireRollbackMarker(t, down, "usage_logs", "1h")
 }
 
-// Test0017UpDownSQLPinned 钉住 0017（usage_logs 付款主体契约）的形状：
+// Test0018UpDownSQLPinned 钉住 0018（usage_logs 付款主体契约）的形状：
 // 两列可空（NULL 成对语义的一部分）、一条合并的 CHECK 且**必须 NOT VALID**
 // （VALIDATE 属 0018——同事务 VALIDATE 会把 ACCESS EXCLUSIVE 持到 commit），
 // down 只拆 up 建的两列。
-func Test0017UpDownSQLPinned(t *testing.T) {
+func Test0018UpDownSQLPinned(t *testing.T) {
 	up := migrationBody(t, usageLogPayerMigrationVersion, true)
 	require.Equal(t, []string{
 		"SET search_path = public;",
@@ -330,7 +330,7 @@ func Test0017UpDownSQLPinned(t *testing.T) {
 		"ALTER TABLE public.usage_logs ADD COLUMN payer_id bigint NULL;",
 		"ALTER TABLE public.usage_logs ADD CONSTRAINT usage_logs_payer_check CHECK ( (payer_kind IS NULL) = (payer_id IS NULL) AND (payer_kind IS NULL OR payer_kind = 'org') AND (payer_id IS NULL OR payer_id > 0)) NOT VALID;",
 	}, sqlStatements(t, up),
-		"0017 = 两列可空 + 一条合并 CHECK（成对/值域/正 id 三者合一）+ NOT VALID")
+		"0018 = 两列可空 + 一条合并 CHECK（成对/值域/正 id 三者合一）+ NOT VALID")
 
 	// 值域收死：'org' 是唯一非 NULL kind（第三个值会让行在两条用户车道上永久滞留）。
 	require.Contains(t, up, "payer_kind = 'org'", "payer_kind 值域必须只有 'org'（K2 冻结）")
@@ -340,7 +340,7 @@ func Test0017UpDownSQLPinned(t *testing.T) {
 	require.Contains(t, upSQL, "NOT VALID",
 		"CHECK 只允许 NOT VALID：VALIDATE 属 0018（独立事务、只持 ShareUpdateExclusive）")
 	require.NotContains(t, upSQL, "VALIDATE CONSTRAINT",
-		"0017 绝不 VALIDATE——ADD COLUMN 已持 ACCESS EXCLUSIVE，同事务校验让三次全表扫描全在锁内")
+		"0018 绝不 VALIDATE——ADD COLUMN 已持 ACCESS EXCLUSIVE，同事务校验让三次全表扫描全在锁内")
 
 	// 两列互不牵连：up 只允许动 usage_logs（分区父表），且只加列/加约束。
 	for _, stmt := range sqlStatements(t, up) {
@@ -348,7 +348,7 @@ func Test0017UpDownSQLPinned(t *testing.T) {
 			continue
 		}
 		require.Contains(t, stmt, "ALTER TABLE public.usage_logs ",
-			"0017 只允许动 usage_logs（别的表属于别的迁移）")
+			"0018 只允许动 usage_logs（别的表属于别的迁移）")
 		require.NotContains(t, stmt, "CREATE INDEX",
 			"不建索引：P2 该两列无消费者，组织车道部分索引属 P3")
 	}
@@ -363,7 +363,7 @@ func Test0017UpDownSQLPinned(t *testing.T) {
 	requireRollbackMarker(t, down, "usage_logs", "payer")
 }
 
-// Test0018UpDownSQLPinned 钉住 0018（组织资金面）的形状与**语句顺序**：
+// Test0019UpDownSQLPinned 钉住 0019（组织资金面）的形状与**语句顺序**：
 //   - 第一条语句必须是 `ALTER TABLE public.usage_logs VALIDATE CONSTRAINT
 //     usage_logs_payer_check`（锁语义：VALIDATE 只持 ShareUpdateExclusive；一旦排在
 //     任何已持强锁的 DDL 之后，事务内锁升级会把它拖到 COMMIT）；
@@ -371,7 +371,7 @@ func Test0017UpDownSQLPinned(t *testing.T) {
 //     （不 ADD COLUMN、不 ADD CONSTRAINT）；
 //   - 两表/四列/索引全部落地，且 `down` 里**不得**出现 VALIDATE（PG 没有 un-validate，
 //     回滚刻意不改校验状态，见 down 文件头）。
-func Test0018UpDownSQLPinned(t *testing.T) {
+func Test0019UpDownSQLPinned(t *testing.T) {
 	up := migrationBody(t, orgFundsMigrationVersion, true)
 	stmts := sqlStatements(t, up)
 	require.NotEmpty(t, stmts)
@@ -478,11 +478,11 @@ func TestUsageLogOrgIndexMatchesBootstrap(t *testing.T) {
 		"迁移里的组织车道索引与 usageLogExpandIndexDDLs 必须逐字同源")
 }
 
-// Test0020UpDownSQLPinned 钉住 0020（组织报表，P5）的**语句集合与顺序**：
+// Test0021UpDownSQLPinned 钉住 0021（组织报表，P5）的**语句集合与顺序**：
 //   - 两条纯 CREATE INDEX：org_balance_logs / org_audit_log 的普通 (org_id) 索引；
 //   - 一张新表 `usage_org_group_hourly` 的**分区父表**（组织×分组×UTC **小时**桶，
 //     PARTITION BY RANGE (bucket_time)；K16 的唯一新结构）；
-//   - 0020 **不加列、不 VALIDATE、不 DROP 既有对象**（纯 expand）；
+//   - 0021 **不加列、不 VALIDATE、不 DROP 既有对象**（纯 expand）；
 //   - down 逆序 DROP 表与两个索引（IF EXISTS 幂等；表是派生数据，索引无事实可丢）。
 //
 // 为什么表 DDL 也要逐字钉住：这张表的形状直接承载 K16 的维度预算——单桶 ≤2 维、
@@ -492,7 +492,7 @@ func TestUsageLogOrgIndexMatchesBootstrap(t *testing.T) {
 // model 是维度爆炸、把 bucket_time 换成日粒度列则是 round-1 评审否决的「每轮整天
 // 重算 ≈240× 重复扫描」——两者行为断言（报表数字）都抓不到，只会「顺便变慢」，
 // 故在此逐字冻结。
-func Test0020UpDownSQLPinned(t *testing.T) {
+func Test0021UpDownSQLPinned(t *testing.T) {
 	up := migrationBody(t, orgReportsMigrationVersion, true)
 	require.Equal(t, []string{
 		"SET search_path = public;",
@@ -500,15 +500,15 @@ func Test0020UpDownSQLPinned(t *testing.T) {
 		"CREATE INDEX IF NOT EXISTS org_audit_log_org_id ON public.org_audit_log (org_id);",
 		`CREATE TABLE public.usage_org_group_hourly ( org_id bigint NOT NULL, bucket_time timestamptz NOT NULL, group_id bigint NOT NULL, request_count bigint NOT NULL DEFAULT 0, error_count bigint NOT NULL DEFAULT 0, cost bigint NOT NULL DEFAULT 0, input_tokens bigint NOT NULL DEFAULT 0, output_tokens bigint NOT NULL DEFAULT 0, total_tokens bigint NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (org_id, bucket_time, group_id), CONSTRAINT usage_org_group_hourly_org_fk FOREIGN KEY (org_id) REFERENCES public.organizations (id), CONSTRAINT usage_org_group_hourly_group_fk FOREIGN KEY (group_id) REFERENCES public."groups" (id) ) PARTITION BY RANGE (bucket_time);`,
 	}, sqlStatements(t, up),
-		"0020 只允许两个 (org_id) 索引 + 一张组织×分组×小时桶**分区父表**（顺序即 up 顺序：两个索引、然后新表）")
+		"0021 只允许两个 (org_id) 索引 + 一张组织×分组×小时桶**分区父表**（顺序即 up 顺序：两个索引、然后新表）")
 
 	// 纯 expand：不得加列/加约束到既有表（那属于别的阶段），也不得 VALIDATE。
 	upSQL := commentLineRE.ReplaceAllString(up, "")
-	require.NotContains(t, upSQL, "ALTER TABLE", "0020 不给既有表加列/加约束（纯 expand + 新表）")
-	require.NotContains(t, upSQL, "VALIDATE", "0020 没有可校验的约束")
-	require.Contains(t, upSQL, "usage_org_group_hourly", "0020 必须建组织小时桶表")
+	require.NotContains(t, upSQL, "ALTER TABLE", "0021 不给既有表加列/加约束（纯 expand + 新表）")
+	require.NotContains(t, upSQL, "VALIDATE", "0021 没有可校验的约束")
+	require.Contains(t, upSQL, "usage_org_group_hourly", "0021 必须建组织小时桶表")
 	require.Contains(t, upSQL, "PARTITION BY RANGE (bucket_time)",
-		"0020 必须建**分区父表**（P5 F1：保留期 = DROP 过期日分区 O(1)，不是有界 DELETE）")
+		"0021 必须建**分区父表**（P5 F1：保留期 = DROP 过期日分区 O(1)，不是有界 DELETE）")
 	require.NotContains(t, upSQL, "CREATE TABLE public.usage_org_group_hourly_",
 		"迁移只建父表；具体日分区由 EnsureAllTablePartitions 预建（与 usage_stats 同一机制）")
 	require.NotContains(t, upSQL, "model", "组织小时桶不得含 model 维：org×model×group 三维交叉会爆炸（K16-①）")
@@ -562,7 +562,7 @@ func TestOrgGroupHourlyTableIsPartitioned(t *testing.T) {
 // 与「从零自举的库」在 usage_logs 上会有两种形状，而写入面（buildUsageLogCreate）
 // 只认后者（同 0003/err_logs 的既有判例）。
 //
-// 逐版本分组锚定（0015 / 0017 各一组）：新迁移只追加一组，本判据形状不变。
+// 逐版本分组锚定（0015 / 0018 各一组）：新迁移只追加一组，本判据形状不变。
 // 允许且仅允许两处约定差异：迁移侧全量限定 `public.`（防 search_path 被改）、自举侧
 // `IF NOT EXISTS` 幂等修饰（bootstrap 会被重复调用）。
 func TestUsageLogBootstrapAltersMatchMigrations(t *testing.T) {
@@ -578,7 +578,7 @@ func TestUsageLogBootstrapAltersMatchMigrations(t *testing.T) {
 		var fromMigration []string
 		for _, stmt := range sqlStatements(t, up) {
 			if !strings.Contains(stmt, "ADD COLUMN") {
-				continue // 0017 的 ADD CONSTRAINT 不是加列组的一部分（约束是迁移专属形状）
+				continue // 0018 的 ADD CONSTRAINT 不是加列组的一部分（约束是迁移专属形状）
 			}
 			require.True(t, strings.HasSuffix(stmt, ";"))
 			fromMigration = append(fromMigration, strings.TrimSuffix(strings.ReplaceAll(stmt, "public.", ""), ";"))

@@ -20,7 +20,7 @@ autoscaling:
 
 image:
   repository: ghcr.io/is7qin/c3api
-  tag: beta            # production: pin an immutable version, e.g. v1.2.3
+  tag: v0.0.1          # production: pin an immutable version, e.g. v1.2.3
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -65,7 +65,17 @@ migrations:
   job:
     enabled: true
     backoffLimit: 0            # a migration is not a retryable task
-    activeDeadlineSeconds: 600 # hard ceiling; a migration that runs 10 minutes is stuck on a lock
+    # Hard ceiling for the migration Job, in seconds. Sized for the biggest migration
+    # this repo ships: 0016_money_unit_scale is a single-transaction full-table UPDATE
+    # (every amount column x10000). Measured on real PostgreSQL, 1e6 `usage_logs` rows
+    # took 545 s / 634 s on a quiet instance and 1083 s / 1105 s while the same instance
+    # was still digesting the previous runs' dead tuples (9-18 minutes) — so budget
+    # ~545 s per 1e6 rows at best and ~1105 s at worst. That is DATA VOLUME, not a
+    # stuck lock — lock waits are the runner's job (advisory lock + `SET LOCAL
+    # lock_timeout`, and 0016 deliberately raises it to 0 so the scaling stays atomic),
+    # never this ceiling's. Do not read a long run as a hang and shrink this back; the
+    # default covers ~3.3e6 rows at the worst rate and ~6.6e6 at the best.
+    activeDeadlineSeconds: 3600
 
 # --- Application configuration ---
 config:

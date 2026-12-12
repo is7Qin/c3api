@@ -173,10 +173,10 @@ VALUES (0, 'huge-label', 'm', 'p', 60, 'answer', 3,
 		_, err = Up(ctx, db, UpOptions{AllowContract: true})
 		require.NoError(t, err, "0013 必须能删掉带存量数据的列")
 
-		// head 是 20：先回滚 0020/0019/0018/0017/0016/0015/0014 七条 contract 之后的
-		// expand（只删自己建的索引/列/表，与本用例无关），才轮到 0013 的 down 面对
-		// 「label 阈值 = 1e11」这个合法输入。
-		for _, want := range []int64{20, 19, 18, 17, 16, 15, 14} {
+		// head 是 21：先回滚 0021/0020/0019/0018/0017/0016/0015/0014 八条 contract 之后的
+		// expand（0016 是纯数据迁移、其余只删自己建的索引/列/表，与本用例无关），才轮到
+		// 0013 的 down 面对「label 阈值 = 1e11」这个合法输入。
+		for _, want := range []int64{21, 20, 19, 18, 17, 16, 15, 14} {
 			rolledExpand, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 			require.NoError(t, err)
 			require.Len(t, rolledExpand.Rolled, 1)

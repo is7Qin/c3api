@@ -96,6 +96,13 @@ func BenchmarkConvertRequestRespToMess(b *testing.B) {
 	benchReq(b, []byte(benchRespReqBody), domain.ProtocolConvertRespToMess)
 }
 
+// BenchmarkChatToGeminiRequest 同一份 chat 请求体（与 ChatToMess 同源夹具）走
+// gemini 目标：A17 的分配/字节证据——gemini 请求侧是**一个共享构造器**，多个
+// 目标只在读侧不同，故这里只钉这一条（T3-1/T3-2 的源适配器另计）。
+func BenchmarkChatToGeminiRequest(b *testing.B) {
+	benchReq(b, []byte(benchChatReqBody), domain.ProtocolConvertChatToGemini)
+}
+
 func BenchmarkConvertRequestChatToResp(b *testing.B) {
 	body := []byte(benchChatReqBody)
 	b.ReportAllocs()

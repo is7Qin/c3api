@@ -56,7 +56,7 @@ type orgFundMember struct {
 // orgFundView 资金域快照（K6：**第三** atomic.Pointer，独立发布）。
 //
 //   - members：userID → 成员资金事实切片（use_org_balance / fallback / 额度两态）。
-//   - wallets：orgID → *atomic.Int64 余额（毫分）。条目是原子指针：结算车道成功
+//   - wallets：orgID → *atomic.Int64 余额（单位）。条目是原子指针：结算车道成功
 //     后 `SetOrg` **原地 Store**（O(1) 零拷贝，10s 装载间隙的预检新鲜度靠它）。
 //   - hasOrgFunds：「存在**任何**组织记录」的闸门（= 钱包表非空；钱包行恒存在 ⇒
 //     任何组织都有一行）。**不得收窄成「存在 active 组织」**：组织全部 disabled 时

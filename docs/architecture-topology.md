@@ -93,7 +93,7 @@ flowchart LR
 | `internal/usage` | 明细 Recorder、err_logs 落盘 worker、retention worker、**stats-agg 离线聚合 worker** | proxy/billing/repository |
 | `internal/notify` | 多实例 NOTIFY 发布/监听（`Change` 载荷 + Dispatcher 接口） | main 装配（service/scheduler 发布） |
 | `internal/invalidate` | 管理面变更去抖定向失效（Debouncer） | main 装配；service 作 Invalidator |
-| `internal/pricing` | litellm 价格表拉取 + cron 同步 worker（落 `price_entries` + `price_variants` 双表；换算系 ×1e5 与 ×1e11 **禁混用**） | service/repository |
+| `internal/pricing` | litellm 价格表拉取 + cron 同步 worker（落 `price_entries` + `price_variants` 双表；换算系 `×1e9`（金额单位）与 `×1e15`（价/1M 精度）**禁混用**，见 `internal/pricing/AGENTS.md`） | service/repository |
 | `internal/protoconv` | 协议转换（六方向，纯标准库） | proxy（convertedCaller） |
 | `internal/worker` | worker.Worker 契约 + Manager（顺序启动/反向排空/panic 栈日志/Go 托管） | cmd/server 装配 |
 | `internal/snapshot` | 快照注册表（已合并）：Registry/ReloadAll/Status + scope 精确分发 | cmd/server 装配（dispatcher 消费） |
@@ -172,7 +172,7 @@ pkg 职责边界：
 
 **出站请求修饰器 request_patch（custom 专用）**（历史 spec `custom-request-patch`；契约见 `docs/admin-api.md`）
 
-- 配置面：`template_exts.request_patch`（可空 jsonb）承载全局头 + 七键格式层的头/body `set`/`delete`；wire 合法性唯一入口 `domain.ParseRequestPatch`（头名规范形、同层歧义、`Accept-Encoding` 硬拒、七键、path 文法、三态归一、set 值深归一保大整数），service 只补 custom-only 策略面。读路径脏值视为未配置。
+- 配置面：`template_exts.request_patch`（可空 jsonb）承载全局头 + 八键格式层的头/body `set`/`delete`；wire 合法性唯一入口 `domain.ParseRequestPatch`（头名规范形、同层歧义、`Accept-Encoding` 硬拒、八键、path 文法、三态归一、set 值深归一保大整数），service 只补 custom-only 策略面。读路径脏值视为未配置。
 - 快照面：repository 的 custom 门一次构造 `domain.TemplateUpstream{Paths, Patch}`（非 custom 或无 ext 行 ⇒ nil，Paths 与 Patch 同门）；`scheduler.digestTemplateUpstream` 把二者拼进既有 `upstreamPathsKey` 32B 槽（tplDigests 仍 5 项）⇒ 配置任一变化换 planKey 叶子；`api.Selection.Upstream` 是同一 8B 指针（Selection 仍 264B），数据面只读不复制不修改。
 - HTTP 数据面：`pkg/aiclient` 6 个 HTTP 出站方法 + `ResponsesWSDial` 末参是 decorate 装饰缝（nil = 快路径）；`rawPostCT` 的顺序为 `RelayHeaders → Content-Type → 鉴权头 → 缺省 Accept / Anthropic-Version → decorate → 强制 Del Accept-Encoding`。proxy 15 个接线位点（11 个 aiclient 出站调用 + 4 个 `rawJSON` 第 8 参；`rawJSON` 内部的 `RawPost` 原样透传装饰器、计入前述 11 个接线点）全部传非 nil 装饰器（`egress_call_sites_gate_test.go` 按「方法枚举 + 计数 golden」机械钉住）。body 面唯一入口 `domain.ApplyRequestPatch`（选择 + 执行；域内执行器仍是 `ApplyRequestBodyPatch`：sjson 字节级 splice、delete 排序 → set 排序、set 胜、非 JSON 结构性跳过、残余失败原 body 返回），在既有变换之后最后一步。头装饰的**唯一构造**是 `domain.RequestPatchHeaderDecorator`——proxy 的 `headerDecorator` 只是一行 `api.Selection` → `*domain.TemplateUpstream` 投影，与 probe 共用同一份两层/Host/Del/AE/`{api_key}` 判据。
 - WS 数据面：握手装饰 `wsHeaderDecorator`（两层头 + Host + `{api_key}`）在网关写完 Authorization / Responses-Websockets 之后执行；`relayWS` 增加 `clientFrameHook`，仅 patch 客户端→上游的 `response.create` 帧（零分配首键扫描），`response.cancel` 等控制帧原样转发；静态车道首帧只经 `relayWS` 写出。生产 3 个 `relayWS` 调用点显式 nil/hook，由 `relayws_call_sites_gate_test.go` 钉住。
@@ -208,7 +208,7 @@ pkg 职责边界：
 | groups | group.go | 组（倍率、protocol_convert、key 限制） |
 | group_assignments | group_assignment.go | 用户-组关联（专属倍率） |
 | keys | key.go | 网关 key（key_raw/quota/quota_used/max_concurrency） |
-| **price_entries** | priceentry.go | 模型价格主表（model 唯一 + `mode` token/call/image + 各分量毫分列 + source 行级互斥 manual > litellm） |
+| **price_entries** | priceentry.go | 模型价格主表（model 唯一 + `mode` token/call/image + 各分量单位列（1e-9 USD，列名历史 `*_per_m` 不表单位）+ source 行级互斥 manual > litellm） |
 | price_variants | pricevariant.go | 条件价格变体（seq 升序首中即停；`mult_bp` 整单倍率或绝对覆盖列） |
 | redemption_codes / redemption_uses | redemption_code.go / redemption_use.go | 兑换码 + 使用记录（`(code_id,user_id)` 唯一 + user_id 前缀索引；90 天 TTL 有界批删 ≤5000 行/轮，`internal/usage/retention.go` + `internal/repository/partition.go`） |
 | rules | rule.go | 规则引擎表（种子 + 自定义） |
@@ -247,12 +247,12 @@ pkg 职责边界：
 - **0014/0015 是 0013 之后的连续 expand**（cache-TTL 分价，spec `2026-12-01-cache-ttl-billing`；原编号 0012/0013 与上面两条 probe 迁移撞车，合入时让位重编号，**SQL 内容不变**）：0014 给 ent baseline 表 `price_entries` 加 `cache_write_1h_per_m bigint NULL`（baseline 表加列 ⇒ 列登记 `repository.PostBaselineColumns()`）；0015 给**分区父表** `usage_logs` 加 `cache_creation_1h_tokens bigint NOT NULL DEFAULT 0` 与 `price_cache_creation_1h_millis bigint NULL`（列由迁移 + bootstrap-only 幂等 ALTER 提供，**不**进 baseline 裁列清单）。两条都是纯 expand ⇒ `migrate.RequiredVersion` 最终抬到 **15**、`DBContract` 停在 **13**；head 快照是 `testdata/0015.catalog.txt`（0014 的中间形状不冻结文件，由 `runner_pg_test.go` 的 `Up(Target:14)` 捕获），0013 快照保持冻结。
 
 **金额单位（两个面，勿混）**：
-- **明细/计数面恒为毫分整数**（1 USD = 100,000 毫分）——`usage_logs.cost` / `raw_cost`、`price_*_millis` 价格快照列（每 M token 毫分）、`keys.quota` / `quota_used`、routing frontier 的 `input_unit_cost`（毫分/1M 输入侧 token）；API 边界**原样下发不换算**。
-- **聚合/账户面恒为 USD float64**——`users.balance` / `balance_warning_threshold`、`temp_balances.amount`、兑换码 `value`、`/stats/*` 与 `/overview` 的 cost 族；由 handler 按 `毫分 / 1e5` 换算（单一换算点 `internal/handler/convert.go:215` `millisToUSD`，反向 `:219` `usdToMillis`）。
-- 换算系三处并存、**禁混用**：余额/成本 `×1e5`（毫分）；token 单价 `×1e11`（毫分/1M token，即 USD/token × 1e6 × 1e5）；出参 `/1e5`。
+- **明细/计数面恒为整数「单位」**（1 USD = `domain.MoneyUnitsPerUSD` = **1e9 单位** = **1e-9 USD**；spec `money-unit-scale` 后旧「毫分」口径作废，`*_millis`/`*_milli` 列名沿用历史命名）——`usage_logs.cost` / `raw_cost`、`price_*_millis` 价格快照列（每 M token 单位）、`keys.quota` / `quota_used`、routing frontier 的 `input_unit_cost`（单位/1M 输入侧 token）；API 边界**原样下发不换算**。
+- **聚合/账户面分为两种**：`users.balance` / `balance_warning_threshold`、`temp_balances.amount`、兑换码 `value` 与新单位同样落库（**整数单位**）；只有 `/stats/*` 与 `/overview` 的 cost 族是 **USD float64**，由 handler 按 `单位 / 1e9` 换算（单一换算点 `internal/httpface/convert.go` 的 `UnitsToUSD`，handler 侧包装为 `internal/handler/convert.go:323` `millisToUSD`，反向 `:327` `usdToMillis`）。
+- 换算系三处并存、**禁混用**：余额/成本 `×1e9`（金额单位）；token 单价 `×1e15`（单位/1M token，即 USD/token × 1e6 × 1e9 —— 只属「价 / 1M」这条存储精度）；倍率 `×1e4`（basis points，`10000 = ×1`，与金额单位无关）。出参 `/1e9`。
 
 **key 额度语义**（`internal/repository/key_repo.go` + `internal/service/key.go`）：
-- `quota` / `quota_used` 均毫分 int64；`quota = 0` = **不限**（此时 `quota_used` 恒 0）；上限 `9007199254740991`（2^53−1 = JS `Number.MAX_SAFE_INTEGER`，按 UI 承载能力裁定；越界 → 400，`internal/service/key.go:25`）。
+- `quota` / `quota_used` 均为单位（1e-9 USD）int64；`quota = 0` = **不限**（此时 `quota_used` 恒 0）；上限 `9007199254740991`（2^53−1 = JS `Number.MAX_SAFE_INTEGER`，按 UI 承载能力裁定；越界 → 400，`internal/service/key.go:25`）。
 - **`quota` 显式设为 `0` 会在同一 UPDATE 内清零 `quota_used`**（`key_repo.go:192-204`）——不限额度下"已用"无意义（否则 UI 显示"已用 $X / 不限"），且它是**累计**上限，不清零则历史消耗会带进下一次设额。这是 `quota_used` 的唯一服务端写点。
 - 增量回写 `AddQuotaUsed` 带 `WHERE "quota" > 0` 守卫（`key_repo.go:347-351`）：无额度 key 恒不累计，同时封死"额度刚被清零、本实例或他实例在途的迟到回写把已用量带回来"的复活路径。
 
@@ -336,7 +336,7 @@ flowchart LR
 
 ## 10. 多实例一致性
 
-- **并发扣费（v2 三车道结算）**（`internal/repository/billing_settle.go` + `billing_cursor.go`）：扣减与标记由**结算语句一体完成**（每窗口一次往返）——`SettleBalanceBatch`（Balance 车道：余额-only 用户，batch 谓词 NOT-IN temp-active）与 `SettleFefoBatch`（Temp 车道：temp-active 用户，集合化 FEFO + 差额透支补刀 + 标记一体，谓词 IN temp-active）。两车道 batch 谓词**互斥** → 同用户同周期不跨车道；车道间在会话锁内**顺序**执行（跨道并行即成环），车道内 **K 桶并行**。结算失败按 lane/bucket 独立闭合：失败桶本周期跳过、下周期重放（at-least-once，行保持 unbilled）。全毫分直接扣减（1 USD = 100,000 毫分，零换算零取整）。游标取批/纯标记/lag/会话锁见 `billing_cursor.go`（`FetchUnbilledBatch` / `MarkBilledBulk` / `UnbilledLag` / `AcquireBillingLock`）。`usage_logs` 明细的唯一写者仍是 usage flusher（`InsertBatch`），billing 只标记/消费、不插日志。
+- **并发扣费（v2 三车道结算）**（`internal/repository/billing_settle.go` + `billing_cursor.go`）：扣减与标记由**结算语句一体完成**（每窗口一次往返）——`SettleBalanceBatch`（Balance 车道：余额-only 用户，batch 谓词 NOT-IN temp-active）与 `SettleFefoBatch`（Temp 车道：temp-active 用户，集合化 FEFO + 差额透支补刀 + 标记一体，谓词 IN temp-active）。两车道 batch 谓词**互斥** → 同用户同周期不跨车道；车道间在会话锁内**顺序**执行（跨道并行即成环），车道内 **K 桶并行**。结算失败按 lane/bucket 独立闭合：失败桶本周期跳过、下周期重放（at-least-once，行保持 unbilled）。全按单位直接扣减（1 USD = 1e9 单位，零换算零取整）。游标取批/纯标记/lag/会话锁见 `billing_cursor.go`（`FetchUnbilledBatch` / `MarkBilledBulk` / `UnbilledLag` / `AcquireBillingLock`）。`usage_logs` 明细的唯一写者仍是 usage flusher（`InsertBatch`），billing 只标记/消费、不插日志。
 - **多实例取批互斥**：`AcquireBillingLock` 会话级 advisory lock 是**唯一防线**——整周期（含全部车道结算事务 COMMIT）后解锁释放。行锁仲裁跨实例天然串行（`历史 spec 2026-08-10-multi-instance-design` §1 表）。
 - **NOTIFY 跨实例**（§9 全链）：实例 ID = **hostname-pid-nonce**（crypto/rand 6B 随机，`cmd/server/main.go` 装配 + `instanceSrc`）——修复：容器化多实例同 hostname、pid namespace 各自 pid 1 → 纯 hostname-pid 互相碰撞 → 互把对方 NOTIFY 当自播跳过 → 失效静默全灭；自播判等 = 全串相等 `ch.Src == l.cfg.Src`（`internal/notify/listener.go` 注释）。**同一 `instanceSrc` 也是 discovery 心跳与 concSync 的 self 标识**（不自造第二套 ID）。
 - **额度预算分摊**（`internal/proxy/gate.go:434-447` `allocBudget`）：`budget = consumed + ceil(remaining_eff/N)`，**N = Redis 心跳活体实例数**——`internal/discovery` 实现 `InstancesProvider.ClusterInstances()`，gate 与 scheduler 在**每次预算分配时现读** provider，心跳计数变化 ≤1 tick 天然生效，**无需任何 reload 触发**。N **不是配置项**（config 文件可漂移，Redis 心跳是唯一共识源）。并发份额（`concShare`）同源同 N（gate.go:282,291）。
@@ -398,7 +398,7 @@ flowchart LR
 8. **usage_logs 瘦身**——去 error_message + status_code（保留 error_type，值域收敛 none/abort）。为什么：错误排障列由 err_logs 承载（status_code integer + error_message），明细表瘦身降写放大。**无"存量库"概念**——schema 变更即全新建库，bootstrap 不做增量补列。来源：`internal/ent/schema/usagelog.go:33-39` + `internal/ent/schema/errlog.go:12,35`。
 9. **锁顺序一致化防死锁**——批量 upsert 批内按 model 排序 + 40P01 重试。为什么：多实例并发同批 model 取锁顺序交错 → deadlock detected（压测启动期偶发）；排序消除主因，重试兜底残余。来源：`internal/repository/price_entry_repo.go:38`（sort.SliceStable）+ `internal/repository/litellm_upsert.go:94,103`（isDeadlock / litellmExecBatchWithRetry）。
 10. **ent migrate 跳过分区表**——分区 DDL 由 bootstrap 独占管理。为什么：atlas 对分区表 diff 规划期必失败（真实 PG 实测，ent v0.14.6 + atlas v0.36.2 + PG18）。来源：`internal/repository/partition.go:660-676`。
-11. **2026-08-14/15 批次裁决**——① billing 默认开启；② 使用量统计走离线聚合（stats-agg worker + stats_agg_watermark 表）；③ 价格内部统一按 per-million 毫分口径；④ 额度回写周期键为 `quota_flush_interval`；⑤ `/stats` + `/user/stats` 计费字段以 USD 下发、TTFT 指标重写；⑥ 账号级 `base_url`。
+11. **2026-08-14/15 批次裁决**——① billing 默认开启；② 使用量统计走离线聚合（stats-agg worker + stats_agg_watermark 表）；③ 价格内部统一按 per-million 毫分口径（**已被 `money-unit-scale` 取代**：最小金额单位 = 1e-9 USD，per-million 存储精度不变，口径见下文「金额单位」三条）；④ 额度回写周期键为 `quota_flush_interval`；⑤ `/stats` + `/user/stats` 计费字段以 USD 下发、TTFT 指标重写；⑥ 账号级 `base_url`。
 12. **2026-08-23 ~ 09-23 批次裁决**——① **Redis 是必需依赖**：实例发现心跳 + 短时验证码，**非缓存层**；实例数 N 由心跳活体数提供；② `usage_entity_stats` 分区表承载实体维度 trend/top；③ 价格面为 `price_entries` + `price_variants` 双表；④ 计费结算为 **v2 三车道拓扑**（Balance/Temp 双车道语句化结算，扣减与标记一体）；⑤ 统计查询按形状分四个端点：`/stats/trend|top|entity-trend|ttft`；⑥ `upstream_cost_multiplier_bp` 用 `*int` 承载，以区分**显式 ×0** 与未提供；⑦ codex 批量导入支持 body 级账号配置（`enabled`/`cache_domain`/`upstream_cost_multiplier`，仅新建行生效）；⑧ key 额度设为 `0` 同步清零 `quota_used`（`AddQuotaUsed` 带 `WHERE "quota" > 0` 守卫）。
 13. **2026-10-09/10 批次裁决 —— SSE 统一输出 + 续接异步绑定 + codex raw relay**：① 客户端 SSE 静默保活——无业务输出时网关按 `proxy.stream_keepalive_interval`（默认 10s）写心跳注释，字节恒 `: keepalive\n`（单换行，规避上层 SDK 对 `\n\n` 的解码错误）；② REST Responses 续接取消 **ACK-before-visible 闸门**：首个有效响应 id 在写出前 seam 快照、经常驻 worker 有界队列**异步绑定**（业务帧即刻可见；绑定失败仅观测，不回写当前响应）；WS 保留同步 ACK 门、非流式 Responses 保留同步绑定；③ 采样与出口统一——所有流式 caller 的 TTFT/usage/图像计数/轮次钩子收敛到**唯一写出前 seam**（`sserelay.Config.OnEvent`，取代 post-write `Observer`；drop 帧也采），出口判定收敛为单一 `classifyStreamExit`（取消/写失败不补写、未提交交 pipeline、已提交补客户端协议 error 帧）；④ codex responses 改由 SDK 返回 **raw body**（`StreamBody`：仅 200 接受、非 200 读尽关闭返 `*HTTPError`、禁跟随重定向、turn-state 取本次响应头），复用 native responses 流式（直连 verbatim / converted 经 `StreamMapper` 适配），删净流式手写重帧、保留非流式 renderer 与 codex 身份/轮次 hooks；⑤ `pkg/redisx` 启用 `ContextTimeoutEnabled`（Redis 超时硬生效）。来源：`pkg/sserelay/output.go`、`pkg/sserelay/relay.go`、`internal/proxy/stream_exit.go`、`internal/proxy/continuation_bind.go`、`internal/proxy/codex_responses_http.go`、`internal/sdkbridge/codex.go`、`pkg/redisx`。
 

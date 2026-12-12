@@ -37,36 +37,43 @@ func TestRoundRequestIDAndCreatedAt(t *testing.T) {
 }
 
 // TestRoundFSMTransitions §6.1：Open → Completed*（带/不带 usage）；Completed* 是
-// 吸收态（第二次 completed 只进 InvalidDuplicate，不返回「刚完成」）。
+// 吸收态（第二次终态只进 InvalidDuplicate，不返回「刚终结」）。
 func TestRoundFSMTransitions(t *testing.T) {
-	p := &Proxy{} // observeCompleted 只在有 logger 时才打 Warn
+	p := &Proxy{} // observeTerminal 只在有 logger 时才打 Warn
 	sel := &api.Selection{}
 	rd := newRound("req-fsm", time.Now())
 	completed := roundWireCompleted("rsp_1", 3, 4)
 
-	require.True(t, rd.observeCompleted(p, completed, sel), "首次终态帧 ⇒ 刚完成")
+	require.True(t, rd.observeTerminal(p, completed, sel), "首次终态帧 ⇒ 刚完成")
 	require.Equal(t, RoundCompletedWithUsage, rd.state)
 	require.Equal(t, int64(3), rd.usage.it)
 	require.Equal(t, int64(4), rd.usage.ot)
-	require.Equal(t, int64(7), rd.usage.tt)
+	// total 由 buildLog 单点合成（spec 2026-12-07-stats-cache-accounting §2）：WS 车道
+	// 的 usage 也必须落到这个唯一计算点，不能只信 round 里的分量。上一版断言的
+	// it+cr+cc+ot 被上面两行完全蕴含（本用例 cr/cc 恒 0）⇒ 零判别力，且标签名不符实。
+	require.Equal(t, int64(7), p.buildRoundLog(rd, 10, 1, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, rd.usage).TotalTokens, "WS 车道 total = gross 输入 + 输出")
+	// rd.usage 的 cr/cc 恒 0（completed 帧只有 input/output）⇒ gross 与 in+out 同值，
+	// 上一行看不见「漏加缓存分量」。同一单点再喂一份带缓存分量的 WS usage，把算式里
+	// 的 cr+cc 钉住：buildLog 写成 in+out 时这里即红（3+4 ≠ 63）。
+	require.Equal(t, int64(3+4+50+6), p.buildRoundLog(rd, 10, 1, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, usageTuple{it: 3, ot: 4, cr: 50, cc: 6}).TotalTokens, "WS 车道 total 含 cr/cc（gross 输入 + 输出）")
 
-	require.False(t, rd.observeCompleted(p, completed, sel), "同一轮第二次 ⇒ 不结算")
+	require.False(t, rd.observeTerminal(p, completed, sel), "同一轮第二次 ⇒ 不结算")
 	require.Equal(t, RoundInvalidDuplicate, rd.state)
-	require.False(t, rd.observeCompleted(p, completed, sel), "重复之后仍不结算（不再 Warn）")
+	require.False(t, rd.observeTerminal(p, completed, sel), "重复之后仍不结算（不再 Warn）")
 	require.Equal(t, RoundInvalidDuplicate, rd.state)
 
 	rd.roll(time.Now())
-	require.True(t, rd.observeCompleted(p, roundWireCompletedNoUsage("rsp_2"), sel), "新一轮的无 usage 终态帧同样「刚完成」")
+	require.True(t, rd.observeTerminal(p, roundWireCompletedNoUsage("rsp_2"), sel), "新一轮的无 usage 终态帧同样「刚完成」")
 	require.Equal(t, RoundCompletedWithoutUsage, rd.state)
 }
 
-// TestRoundObserveCompletedWithoutUsageIsCompletion G13：completed 无 usage 仍是
-// 完成（tokens=0，不伪造），且返回「刚完成」以触发结算。
-func TestRoundObserveCompletedWithoutUsageIsCompletion(t *testing.T) {
+// TestRoundObserveTerminalWithoutUsageIsCompletion G13：终态无 usage 仍是完成
+// （tokens=0，不伪造），且返回「刚终结」以触发结算。
+func TestRoundObserveTerminalWithoutUsageIsCompletion(t *testing.T) {
 	p := &Proxy{}
 	sel := &api.Selection{}
 	rd := newRound("req-nu", time.Now())
-	require.True(t, rd.observeCompleted(p, roundWireCompletedNoUsage("rsp_1"), sel))
+	require.True(t, rd.observeTerminal(p, roundWireCompletedNoUsage("rsp_1"), sel))
 	require.Equal(t, RoundCompletedWithoutUsage, rd.state)
 	require.True(t, rd.completed())
 	require.Zero(t, rd.usage.it)
@@ -114,7 +121,7 @@ func TestRoundG16dSettleTwiceIsIdempotent(t *testing.T) {
 	ctx := context.WithValue(context.Background(), ctxKeyReqMeta{}, rm)
 
 	rd := newRound(newReqID(), time.Now())
-	l := withCommit(logWithCtx(ctx, p.buildRoundLog(rd, 10, sel.AccountID, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, usageTuple{it: 2, ot: 2, tt: 4})), CommitResponseStarted)
+	l := withCommit(logWithCtx(ctx, p.buildRoundLog(rd, 10, sel.AccountID, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, usageTuple{it: 2, ot: 2})), CommitResponseStarted)
 
 	rd.settle(p, sel, l)
 	require.True(t, rd.billingSettled, "首次结算置位")

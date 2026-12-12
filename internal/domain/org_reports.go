@@ -19,7 +19,7 @@ import "time"
 // `usage_org_group_hourly`（小时桶，读时按 UTC 日求和，K16-③）。统计面的任何查询都不得触达 `usage_logs`
 // ——实测单组织独占 300 万行时现聚合走 parallel Seq Scan ×30，0.88–1.08s/请求。
 //
-// 金额单位一律毫分（int64）；kind 词表**只**取自 org_funds.go 的常量
+// 金额单位一律单位（int64）；kind 词表**只**取自 org_funds.go 的常量
 // （`OrgFundsInflowKinds` / `OrgFundsOutflowKinds` / `OrgBalanceKindWriteOff`）——
 // `org_balance_logs.kind` 是形状 CHECK 不是值域枚举，拼写错误 DB 不拦。
 
@@ -84,7 +84,7 @@ type OrgUsageMeasures struct {
 	InputTokens  int64
 	OutputTokens int64
 	TotalTokens  int64
-	Cost         int64 // 毫分
+	Cost         int64 // 单位
 }
 
 // Add 测量列逐项累加（读时把小时桶折成日行、把日行折成窗口汇总的唯一实现）。

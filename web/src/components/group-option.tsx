@@ -4,6 +4,7 @@
 
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
+import { fmtMultiplier } from '@/components/fmt'
 import { cn } from '@/lib/utils'
 
 // 组选项展示数据（用户面 key 选组：创建下拉/编辑下拉/就地切组 Popover 共用）。
@@ -16,12 +17,15 @@ export interface GroupChoice {
 }
 
 // 组价格倍率（正常值，API 边界已换算）→ 展示：null/undefined = 未设置（—）；
-// 0 = 免费（t('groups.free')）；其余 ×N（1 = ×1.0，1.5 = ×1.5）。单一来源
-// （groups.tsx / users.tsx / keys.tsx 共用，避免多份重复漂移）。
+// 0 = 免费（t('groups.free')）；其余走 fmt.ts 的 `fmtMultiplier`（`×1`/`×1.5`/`×0.04`）。
+// 单一来源（groups.tsx / users.tsx / keys.tsx 共用，避免多份重复漂移）。
+//
+// 这里曾写死 `toFixed(1)`：`0.04` 于是显示成 `×0.0`（用户实测反馈②）——倍率精度必须与
+// 最小金额单位解耦，恒 ≤4 位小数（bp 对齐），而不是"看起来够用"的位数。
 export function formatGroupMultiplier(m: number | null | undefined, t: TFunction): string {
   if (m == null) return '—'
   if (m === 0) return t('groups.free')
-  return `×${m.toFixed(1)}`
+  return fmtMultiplier(m)
 }
 
 // 组选项展示：名称 + 价格倍率（右）+ 描述次行（muted，空/纯空白描述隐藏）。

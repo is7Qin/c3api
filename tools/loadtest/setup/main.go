@@ -62,7 +62,7 @@ var (
 	userBalUsd  = flag.String("user-balance-usd", "0", "user balance USD random interval like 1-100 (0 = don't fill)")
 	userMaxCC   = flag.String("user-max-concurrency", "0", "user max_concurrency random interval like 4-16 (0 = don't set)")
 	keyMaxCC    = flag.String("key-max-concurrency", "0", "key max_concurrency random interval (0 = don't set)")
-	keyQuota    = flag.String("key-quota", "0", "key quota random interval, accumulated billed cost in 毫分 (1 USD = 100,000 毫分); random 0 = that key unlimited")
+	keyQuota    = flag.String("key-quota", "0", "key quota random interval, accumulated billed cost in units (1 USD = 1e9 units); random 0 = that key unlimited")
 	priceModels = flag.Int("price-models", 0, "random N models from the pool get manual pricing (0 = none)")
 	billingOn   = flag.Bool("billing-enabled", false, "fill user balances (default 10-100 USD) + price the whole model pool (billing loadtest)")
 	// intelligent-routing 新契约（无旧 weight/status）：账号采购成本倍率 + 共享
@@ -447,9 +447,9 @@ func modelsForFormat(rng *rand.Rand, format string) []string {
 }
 
 // randomPricingBody token 档基础价（input_per_m/output_per_m，USD/1M tokens——
-// API 契约 float 直发，handler usdToMillis ×1e5 落库毫分）+ 随机 1-2 个可选
+// API 契约 float 直发，handler USDToUnits 落库单位）+ 随机 1-2 个可选
 // 缓存字段（cache_read/cache_write，真实模型常见有价）。注意：主价单位 USD
-// 非毫分——旧 int 50000-500000 会被当 $50k-500k/1M，×1e5 落库后单请求扣
+// 非单位——旧 int 50000-500000 会被当 $50k-500k/1M，×1e9（USDToUnits）落库后单请求扣
 // 巨款余额秒光（402），压测数据全废。
 func randomPricingBody(rng *rand.Rand) map[string]any {
 	prompt := 0.5 + rng.Float64()*4.5 // 0.5-5 USD/1M tokens
@@ -551,7 +551,7 @@ func randIntRange(rng *rand.Rand, s string) (int64, bool) {
 }
 
 // randUSD 同 randIntRange，返回 2 位小数 USD（int 区间 ×100 后 /100，
-// 如 "1-100" → $1.00-$100.00，毫分换算无精度损失）。
+// 如 "1-100" → $1.00-$100.00，单位换算无精度损失）。
 func randUSD(rng *rand.Rand, s string) (float64, bool) {
 	min, max, ok := parseRange(s)
 	if !ok || max == 0 {

@@ -540,8 +540,9 @@ func TestConvertedUnconvertibleBodyFailsClosedNoSlot(t *testing.T) {
 }
 
 // TestConvertedChatToMessStreamingLogTotalTokens 转换流（chat→anthropic）流式
-// 成功路径 tt 断言（spec 2026-08-16）：message_start（it/cr）+ message_delta
-// （ot）→ usage_logs.TotalTokens = it + ot（修复前恒 0 → 额度恒不扣）。
+// 成功路径 total 断言（spec 2026-08-16；口径 2026-12-07 收敛）：message_start
+// （it/cr）+ message_delta（ot）→ usage_logs.TotalTokens = buildLog 按分量合成
+// = (it) + cr + cc + (ot) = 10 + 3 + 0 + 20 = 33（旧口径 it+ot = 30，漏计 cr）。
 func TestConvertedChatToMessStreamingLogTotalTokens(t *testing.T) {
 	up := &capturedUpstream{}
 	srv := up.srv(t)
@@ -564,13 +565,14 @@ func TestConvertedChatToMessStreamingLogTotalTokens(t *testing.T) {
 	require.Equal(t, domain.ErrNone, lg.ErrorType)
 	require.Equal(t, int64(10), lg.InputTokens, "it 来自 message_start")
 	require.Equal(t, int64(20), lg.OutputTokens, "ot 来自 message_delta")
-	require.Equal(t, int64(30), lg.TotalTokens, "流式成功 tt = it + ot（native 同式）")
+	require.Equal(t, int64(33), lg.TotalTokens, "流式成功 total = gross 输入 + 输出 = 10 + 3 + 0 + 20（buildLog 单点合成）")
 	require.Equal(t, int64(3), lg.CacheReadTokens, "cr 来自 message_start")
 }
 
 // TestConvertedChatToMessStreamingAbortNoDelta 转换流缺 message_delta 中止路径
 // （message_start 后上游停滞 → UpstreamStreamTimeout → recordStreamAbort）：
-// TotalTokens = it（native 同式——不是 0，delta 处赋值会欠扣残留）。
+// TotalTokens = 输入分量和 = it + cr = 13（不是 0：缺 output ⇒ total 只含输入，
+// buildLog 按分量合成，中止语义不变）。
 func TestConvertedChatToMessStreamingAbortNoDelta(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -601,11 +603,12 @@ func TestConvertedChatToMessStreamingAbortNoDelta(t *testing.T) {
 		"停滞超时（网关 UpstreamStreamTimeout）⇒ timeout（序 0b）；旧实现记 abort/network 是误标")
 	require.Equal(t, int64(10), lg.InputTokens, "中止前已收到的 message_start 不丢")
 	require.Zero(t, lg.OutputTokens, "缺 message_delta → ot 0")
-	require.Equal(t, int64(10), lg.TotalTokens, "缺 delta 中止 → tt = it（native 同式，非 0）")
+	require.Equal(t, int64(13), lg.TotalTokens, "缺 delta 中止 → total = 输入分量和 = 10 + 3（非 0）")
 }
 
 // TestConvertedChatToMessNonStreamingLogTotalTokens 转换非流式（chat→anthropic）
-// tt 验证：anthropicUsageFromResponse 自带 tt = it + ot（改动范围外，回归验证）。
+// total 验证：fixture 无 cr/cc ⇒ total = it + ot = 8（buildLog 口径下与旧值相同，
+// 是「公式改动不改无缓存行」的回归锚点）。
 func TestConvertedChatToMessNonStreamingLogTotalTokens(t *testing.T) {
 	up := &capturedUpstream{}
 	srv := up.srv(t)
@@ -628,7 +631,7 @@ func TestConvertedChatToMessNonStreamingLogTotalTokens(t *testing.T) {
 	require.Equal(t, domain.ErrNone, lg.ErrorType)
 	require.Equal(t, int64(3), lg.InputTokens)
 	require.Equal(t, int64(5), lg.OutputTokens)
-	require.Equal(t, int64(8), lg.TotalTokens, "非流式 tt 由 anthropicUsageFromResponse 自带（it + ot）")
+	require.Equal(t, int64(8), lg.TotalTokens, "非流式 total = it 3 + ot 5（fixture 无 cr/cc 分量）")
 }
 
 // 转换车道（chat → Anthropic target）非流式长请求同样一律转发：已删除的本地

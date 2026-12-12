@@ -86,7 +86,7 @@ func TestStartupReloadAllPG(t *testing.T) {
 	u, err := repos.CreateUser(ctx, &domain.User{
 		Email: "startup@example.com", PasswordHash: "bcrypt-hash",
 		Role: domain.RoleUser, Status: domain.UserStatusActive, MaxConcurrency: 8,
-		Balance: 123_456, // 毫分
+		Balance: 123_456, // 单位
 	})
 	require.NoError(t, err)
 	g, err := repos.Groups.CreateGroup(ctx, &domain.Group{

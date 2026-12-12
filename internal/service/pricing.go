@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/is7qin/c3api/internal/billing"
@@ -415,6 +416,12 @@ func (s *Service) ListPriceEntries(ctx context.Context, q inputmodel.ListQuery, 
 	}
 	if err := validateListQuery(q, listSortFields["price_entries"]); err != nil {
 		return nil, 0, err
+	}
+	// sort=relevance 只在有搜索词时有意义（相关性阶梯的分母就是那个词）。这里只判
+	// 「有没有词」，不算排序——阶梯的唯一实现在 repository（service 复制一份就是第
+	// 二套打分）。
+	if q.Sort == "relevance" && strings.TrimSpace(model) == "" {
+		return nil, 0, fmt.Errorf("%w: sort=relevance requires a model filter", ErrInvalidInput)
 	}
 	return s.store.ListPriceEntries(ctx, q, source, mode, provider, model)
 }

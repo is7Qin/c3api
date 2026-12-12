@@ -96,5 +96,8 @@ func terminalCloseOut(ctx context.Context, err error, terminalSeen, writeFailed 
 // 时不再追加 response.failed 第二条终态——一条流两个终态会让客户端与记账自相
 // 矛盾（spec-responses-terminal-truth §3.3/§3.4）。
 func writeClientStreamError(out *sserelay.Output, format domain.RequestFormat, err error, clientTerminalSeen bool) {
+	// gemini 客户端**不在这里**：它的错误帧必须经 `geminiFrameWriter` 编码
+	// （JSON 数组模式还要在本步闭合 `]`，编码状态在转换车道的 gw 实例里）⇒
+	// 唯一写出点是 `geminiWriteStreamError`，由 caller_converted 调用点分派。
 	_ = out.WriteError(buildErrorFrame(format, streamErrMessage(err), !clientTerminalSeen))
 }

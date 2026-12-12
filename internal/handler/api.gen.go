@@ -30,6 +30,7 @@ const (
 // Defines values for AccountTestRequestFormat.
 const (
 	AccountTestRequestFormatAnthropic         AccountTestRequestFormat = "anthropic"
+	AccountTestRequestFormatGemini            AccountTestRequestFormat = "gemini"
 	AccountTestRequestFormatOpenaiChat        AccountTestRequestFormat = "openai-chat"
 	AccountTestRequestFormatOpenaiImages      AccountTestRequestFormat = "openai-images"
 	AccountTestRequestFormatOpenaiResponses   AccountTestRequestFormat = "openai-responses"
@@ -126,12 +127,18 @@ const (
 
 // Defines values for GroupProtocolConvert.
 const (
-	ChatToMess GroupProtocolConvert = "chat_to_mess"
-	ChatToResp GroupProtocolConvert = "chat_to_resp"
-	MessToChat GroupProtocolConvert = "mess_to_chat"
-	MessToResp GroupProtocolConvert = "mess_to_resp"
-	RespToChat GroupProtocolConvert = "resp_to_chat"
-	RespToMess GroupProtocolConvert = "resp_to_mess"
+	ChatToGemini GroupProtocolConvert = "chat_to_gemini"
+	ChatToMess   GroupProtocolConvert = "chat_to_mess"
+	ChatToResp   GroupProtocolConvert = "chat_to_resp"
+	GeminiToChat GroupProtocolConvert = "gemini_to_chat"
+	GeminiToMess GroupProtocolConvert = "gemini_to_mess"
+	GeminiToResp GroupProtocolConvert = "gemini_to_resp"
+	MessToChat   GroupProtocolConvert = "mess_to_chat"
+	MessToGemini GroupProtocolConvert = "mess_to_gemini"
+	MessToResp   GroupProtocolConvert = "mess_to_resp"
+	RespToChat   GroupProtocolConvert = "resp_to_chat"
+	RespToGemini GroupProtocolConvert = "resp_to_gemini"
+	RespToMess   GroupProtocolConvert = "resp_to_mess"
 )
 
 // Defines values for GroupVisibility.
@@ -323,6 +330,7 @@ const (
 // Defines values for RequestFormat.
 const (
 	RequestFormatAnthropic         RequestFormat = "anthropic"
+	RequestFormatGemini            RequestFormat = "gemini"
 	RequestFormatOpenaiChat        RequestFormat = "openai-chat"
 	RequestFormatOpenaiImages      RequestFormat = "openai-images"
 	RequestFormatOpenaiResponses   RequestFormat = "openai-responses"
@@ -384,6 +392,7 @@ const (
 // Defines values for TemplateSupportedFormats.
 const (
 	TemplateSupportedFormatsAnthropic         TemplateSupportedFormats = "anthropic"
+	TemplateSupportedFormatsGemini            TemplateSupportedFormats = "gemini"
 	TemplateSupportedFormatsOpenaiChat        TemplateSupportedFormats = "openai-chat"
 	TemplateSupportedFormatsOpenaiImages      TemplateSupportedFormats = "openai-images"
 	TemplateSupportedFormatsOpenaiResponses   TemplateSupportedFormats = "openai-responses"
@@ -404,6 +413,7 @@ const (
 // Defines values for TemplateCreateSupportedFormats.
 const (
 	TemplateCreateSupportedFormatsAnthropic         TemplateCreateSupportedFormats = "anthropic"
+	TemplateCreateSupportedFormatsGemini            TemplateCreateSupportedFormats = "gemini"
 	TemplateCreateSupportedFormatsOpenaiChat        TemplateCreateSupportedFormats = "openai-chat"
 	TemplateCreateSupportedFormatsOpenaiImages      TemplateCreateSupportedFormats = "openai-images"
 	TemplateCreateSupportedFormatsOpenaiResponses   TemplateCreateSupportedFormats = "openai-responses"
@@ -423,6 +433,7 @@ const (
 // Defines values for TemplatePatchSupportedFormats.
 const (
 	Anthropic         TemplatePatchSupportedFormats = "anthropic"
+	Gemini            TemplatePatchSupportedFormats = "gemini"
 	OpenaiChat        TemplatePatchSupportedFormats = "openai-chat"
 	OpenaiImages      TemplatePatchSupportedFormats = "openai-images"
 	OpenaiResponses   TemplatePatchSupportedFormats = "openai-responses"
@@ -627,7 +638,7 @@ type Account struct {
 	TemplateID        *int64     `json:"TemplateID,omitempty"`
 	UpdatedAt         *time.Time `json:"UpdatedAt,omitempty"`
 
-	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）
+	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	UpstreamCostMultiplier *float64 `json:"UpstreamCostMultiplier,omitempty"`
 	UpstreamKey            *string  `json:"UpstreamKey,omitempty"`
 
@@ -770,9 +781,9 @@ type AccountRevision struct {
 	LifecycleRevision int64 `json:"lifecycle_revision"`
 }
 
-// AccountTestRequest 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受六种可探测格式； openai-responses-ws 表示按 HTTP responses 探测。可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。
+// AccountTestRequest 单账号单模型探测请求。**不含 URL/host/路径字段**：出站目标（base_url + 上游路径） 只能来自已存储的账号/模板配置。format 接受七种可探测格式； openai-responses-ws 表示按 HTTP responses 探测；gemini 表示按 `/v1beta/models/{model}:generateContent` 探测（鉴权头 x-goog-api-key，URL 不含密钥）。 可选 input/image_mode/image_url 均为 nullable：缺省与显式 null 同义（input 用格式默认值；image_mode 在 images 下默认 generations；image_url 视为空）。input 运行时按 UTF-8 **字节** 8192 校验， image_url 运行时按 UTF-8 **字节** 6 MiB 校验。
 type AccountTestRequest struct {
-	// Format 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search。
+	// Format 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
 	Format AccountTestRequestFormat `json:"format"`
 
 	// ImageMode 仅 openai-images 有效。缺省/null → generations；出现空串/非法值 → 400。 其他格式出现任何非 null 值（含空串）→ 400。edits 必须提供 image_url； generations 不得携带非空 image_url。
@@ -788,7 +799,7 @@ type AccountTestRequest struct {
 	Model string `json:"model"`
 }
 
-// AccountTestRequestFormat 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search。
+// AccountTestRequestFormat 探测格式（与 domain.RequestFormat 同名）。openai-images 由 image_mode 选择 generations/edits（缺省 generations）；openai-search 探测 /v1/alpha/search；gemini 探测 /v1beta/models/{model}:generateContent （custom 模板可用 upstream_paths 的第 8 键覆盖路径模板）。
 type AccountTestRequestFormat string
 
 // AccountTestRequestEcho 回显实际发出的请求参数（排障用；不含凭据、不含 URL/host/路径）
@@ -861,7 +872,7 @@ type AccountTestResult struct {
 type AccountUsageItem struct {
 	AccountId int64 `json:"account_id"`
 
-	// Gateway 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0）
+	// Gateway 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0）
 	Gateway  UsageGatewayStats   `json:"gateway"`
 	Upstream *CodexUsageSnapshot `json:"upstream"`
 
@@ -907,7 +918,7 @@ type AccountView struct {
 	TemplateID        *int64     `json:"TemplateID,omitempty"`
 	UpdatedAt         *time.Time `json:"UpdatedAt,omitempty"`
 
-	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）
+	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	UpstreamCostMultiplier *float64 `json:"UpstreamCostMultiplier,omitempty"`
 	UpstreamKey            *string  `json:"UpstreamKey,omitempty"`
 	Concurrency            *int64   `json:"concurrency,omitempty"`
@@ -944,10 +955,10 @@ type AdminKey struct {
 	MaxConcurrency *int    `json:"MaxConcurrency,omitempty"`
 	Name           *string `json:"Name,omitempty"`
 
-	// Quota 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+	// Quota 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
 	Quota *int64 `json:"Quota,omitempty"`
 
-	// QuotaUsed 已消耗计费金额（毫分；后扣；无额度 key 恒 0）
+	// QuotaUsed 已消耗计费金额（单位 ÷1e9 → USD；后扣；无额度 key 恒 0）
 	QuotaUsed *int64     `json:"QuotaUsed,omitempty"`
 	Status    *KeyStatus `json:"Status,omitempty"`
 	UpdatedAt *time.Time `json:"UpdatedAt,omitempty"`
@@ -975,7 +986,7 @@ type AdminRequestSettlementBody struct {
 
 // AdminTempBalanceRow defines model for AdminTempBalanceRow.
 type AdminTempBalanceRow struct {
-	// AmountUsd 金额 USD（毫分 /1e5；1 USD = 100,000 毫分）
+	// AmountUsd 金额 USD（单位 ÷1e9；1 USD = 1,000,000,000 单位（1e-9 USD））
 	AmountUsd float64   `json:"amount_usd"`
 	CreatedAt time.Time `json:"created_at"`
 
@@ -1060,10 +1071,10 @@ type AttemptChainSource string
 
 // BalanceLog defines model for BalanceLog.
 type BalanceLog struct {
-	// Amount 变动额 USD（有符号：正=增加/负=减少；1 USD = 100,000 毫分）
+	// Amount 变动额 USD（有符号：正=增加/负=减少；1 USD = 1,000,000,000 单位（1e-9 USD））
 	Amount float64 `json:"Amount"`
 
-	// BalanceAfter 变更后余额 USD（毫分快照 /1e5）
+	// BalanceAfter 变更后余额 USD（单位快照 ÷1e9）
 	BalanceAfter float64   `json:"BalanceAfter"`
 	CreatedAt    time.Time `json:"CreatedAt"`
 	ID           int64     `json:"ID"`
@@ -1226,7 +1237,7 @@ type CodexOAuthImportBody struct {
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-oauth）
 	TemplateId int64 `json:"template_id"`
 
-	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）
+	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
 	UpstreamCostMultiplier *float64 `json:"upstream_cost_multiplier,omitempty"`
 }
 
@@ -1272,7 +1283,7 @@ type CodexPATImportBody struct {
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-pat）
 	TemplateId int64 `json:"template_id"`
 
-	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）
+	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
 	UpstreamCostMultiplier *float64 `json:"upstream_cost_multiplier,omitempty"`
 }
 
@@ -1505,10 +1516,10 @@ type GroupCreate struct {
 	Description *string `json:"description"`
 	Name        string  `json:"name"`
 
-	// PriceMultiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0）
+	// PriceMultiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	PriceMultiplier *float64 `json:"price_multiplier"`
 
-	// ProtocolConvert 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向
+	// ProtocolConvert 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对 / gemini 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向
 	ProtocolConvert *[]GroupProtocolConvert `json:"protocol_convert,omitempty"`
 
 	// ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。档位键的大小写变体按 JSON 字段名折叠等价接受（如 Priority）；未知键/别名/含空白键 → 400。跨档位唯一、总数 ≤1000；非数组值/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
@@ -1554,7 +1565,7 @@ type GroupPriceOverrideUpsert struct {
 // GroupPriceOverrideUpsertMode 自立价基底 mode：仅当全局 price_entries 无该模型时允许非空，且要求恰好一条完整的无条件规则（排最后）；有全局基底时传值会被归一为 null（不报错）
 type GroupPriceOverrideUpsertMode string
 
-// GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
+// GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat；gemini_to_chat = Gemini 原生协议（/v1beta/models/{model}:generateContent）→ chat；gemini_to_resp = Gemini 原生协议 → OpenAI Responses；gemini_to_mess = Gemini 原生协议 → anthropic messages；chat_to_gemini = chat → Gemini 原生协议（v1beta GenerateContent，gemini 作为**上游**）；resp_to_gemini = OpenAI Responses → Gemini 原生协议；mess_to_gemini = anthropic messages → Gemini 原生协议。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
 type GroupProtocolConvert string
 
 // GroupVisibility defines model for GroupVisibility.
@@ -1652,7 +1663,7 @@ type OrderDetail struct {
 	AmountUsd string    `json:"amount_usd"`
 	CreatedAt time.Time `json:"created_at"`
 
-	// CreditMilli 入账毫分（权威账本值）
+	// CreditMilli 入账单位（权威账本值）
 	CreditMilli int64     `json:"credit_milli"`
 	Currency    string    `json:"currency"`
 	ExpiresAt   time.Time `json:"expires_at"`
@@ -1795,7 +1806,7 @@ type OrganizationLedgerEntry struct {
 	// ActorId 操作者 user_id（0/静态 admin token = null）
 	ActorId *int64 `json:"actor_id"`
 
-	// Amount 非负绝对值（毫分；direction 由 kind 编码）
+	// Amount 非负绝对值（单位；direction 由 kind 编码）
 	Amount       int64 `json:"amount"`
 	BalanceAfter int64 `json:"balance_after"`
 
@@ -1842,7 +1853,7 @@ type OrganizationMemberStatus string
 type OrganizationMemberBudgetResetResponse struct {
 	OrgId int64 `json:"org_id"`
 
-	// PrevUsedMillis 重置前累计已用额（毫分；审计行 amount 记此值）
+	// PrevUsedMillis 重置前累计已用额（单位；审计行 amount 记此值）
 	PrevUsedMillis int64 `json:"prev_used_millis"`
 	UserId         int64 `json:"user_id"`
 }
@@ -1853,10 +1864,10 @@ type OrganizationMemberFunds struct {
 	FallbackPersonal bool  `json:"fallback_personal"`
 	OrgId            int64 `json:"org_id"`
 
-	// SpendLimitMillis 额度上限（毫分；0 = 不限）
+	// SpendLimitMillis 额度上限（单位；0 = 不限）
 	SpendLimitMillis int64 `json:"spend_limit_millis"`
 
-	// SpendUsedMillis 已累计消费（毫分；org 车道结算时累加；额度重置清零）
+	// SpendUsedMillis 已累计消费（单位；org 车道结算时累加；额度重置清零）
 	SpendUsedMillis int64 `json:"spend_used_millis"`
 
 	// UseOrgBalance true = 该成员用组织共享余额付款（默认 false = 个人余额）
@@ -1896,7 +1907,7 @@ type OrganizationPatch struct {
 // OrganizationPatchStatus disabled 即 kill switch（授予与倍率权益整体失效）
 type OrganizationPatchStatus string
 
-// OrganizationReconciliation 组织对账报表（R4 恒等式，spec 2026-12-12 §7.3）：金额一律毫分。
+// OrganizationReconciliation 组织对账报表（R4 恒等式，spec 2026-12-12 §7.3）：金额一律单位。
 // `expected = credits − debits − balance + receivables + write_offs`； `delta = settled_cost_total − expected`；`ok = delta == 0`。
 // **不依赖 usage_logs**：usage_logs 是 30d 日分区表（超保留期的分区会被 retention DROP ⇒ Σcost 从结构上不可对），权威事实是钱包行的封账累加器 `settled_cost_total` 与 `org_balance_logs` 按 kind 的三面求和。 credits = Σ(admin_credit, transfer_in)、debits = Σ(admin_debit, transfer_out)、 write_offs = Σ(write_off)；`settle_arrears` 与 `budget_reset` 不属于任何一面。
 type OrganizationReconciliation struct {
@@ -1932,7 +1943,7 @@ type OrganizationReconciliation struct {
 // `entity_type='org'` 小时桶，读时对 ≤24 个桶求和（K16-③ 粒度分级）——
 // **不读 usage_logs**（K15）。
 type OrganizationUsageDay struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost int64 `json:"cost"`
 
 	// Day UTC 日历日（当天 00:00:00Z）
@@ -1953,7 +1964,7 @@ type OrganizationUsageDay struct {
 // **只覆盖有分组的请求**（写侧 `group_id IS NOT NULL`）：未分组请求计入组织总量/按模型，
 // 不出现本数组（因此不存在 group_id = 0 的行）。
 type OrganizationUsageGroup struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost   int64 `json:"cost"`
 	Errors int64 `json:"errors"`
 
@@ -1967,7 +1978,7 @@ type OrganizationUsageGroup struct {
 
 // OrganizationUsageGroupDay 组织×分组×UTC 日的一行。**只在 `?group_id=` 模式出现**（该组的按天序列； `usage_org_group_hourly` 的小时桶读时按 UTC 日求和，日粒度不是写侧桶）； 默认按组聚合模式下 `daily` 恒为空数组。
 type OrganizationUsageGroupDay struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost int64 `json:"cost"`
 
 	// Day UTC 日历日（当天 00:00:00Z）
@@ -1988,7 +1999,7 @@ type OrganizationUsageGroupDay struct {
 // **窗口汇总恒为精确值**：默认模式的 requests/errors/tokens/cost 由 SQL 窗口函数 在 LIMIT **之前**求和（= 窗口内**全部**分组之和），**不是**截断后各行相加； `total_groups` = 窗口内分组总数（LIMIT 前）、`truncated = total_groups > len(groups)`。 禁止「LIMIT 100 后再各自求和当总额」（会静默少算）。
 // **任何模式都不返回「天 × 组」全交叉**（裁决实测 180d/100 组 = 18,000 行 / 2.3MB、无分页）。窗口上限同 K17。
 type OrganizationUsageGroupReport struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost int64 `json:"cost"`
 
 	// Daily 该分组的逐日明细（按 day 升序；无用量的日子不出现）。**仅 `?group_id=` 模式填充**；默认按组聚合模式恒为空数组（不再返回天×组全交叉）。
@@ -2018,7 +2029,7 @@ type OrganizationUsageGroupReport struct {
 // OrganizationUsageModel 组织用量「按模型」的窗口汇总行。桶维度 = org × model（K16-②：两者都不是
 // 高基数互交禁区）；`model` 是客户端请求模型（usage_logs.model 口径）。
 type OrganizationUsageModel struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost        int64 `json:"cost"`
 	Errors      int64 `json:"errors"`
 	InputTokens int64 `json:"input_tokens"`
@@ -2035,7 +2046,7 @@ type OrganizationUsageModel struct {
 // 窗口上限（K17）：`days` 上限 = **运行时** `usage.stats_retention_days`（与 retention worker 同源，默认 180）；超出 ⇒ **400** 且错误体回带 `max_days` （不静默裁剪成「看起来少用量」）。`days` 缺省 30，且缺省值 ≤ 上限。
 // **不回填（K18）**：桶是前向聚合，上线前的组织用量不存在；空数组按空数据渲染， UI **不得**出现「自上线起/数据从某日开始」之类提示。
 type OrganizationUsageReport struct {
-	// Cost 窗口内组织计费成本（毫分）
+	// Cost 窗口内组织计费成本（单位）
 	Cost int64 `json:"cost"`
 
 	// Daily 逐日明细（UTC 日历日升序；无用量的日子不出现）
@@ -2073,23 +2084,23 @@ type OrganizationUsageReport struct {
 	TotalTokens int64     `json:"total_tokens"`
 }
 
-// OrganizationWallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
+// OrganizationWallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律「单位」 （1 USD = 1e9 单位，见 `domain.MoneyUnitsPerUSD`；列名沿用历史 `*_millis`，语义按新单位）。 `balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
 type OrganizationWallet struct {
-	// Balance 可用余额（毫分，>= 0）
+	// Balance 可用余额（单位，>= 0）
 	Balance int64 `json:"balance"`
 	OrgId   int64 `json:"org_id"`
 
-	// Receivables 应收（已结算未付的欠款，毫分，>= 0）
+	// Receivables 应收（已结算未付的欠款，单位，>= 0）
 	Receivables int64 `json:"receivables"`
 
-	// SettledCostTotal 已结算成本累加（毫分，只增；DROP 分区后仍可对账）
+	// SettledCostTotal 已结算成本累加（单位，只增；DROP 分区后仍可对账）
 	SettledCostTotal int64     `json:"settled_cost_total"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // OrganizationWalletCreditRequest defines model for OrganizationWalletCreditRequest.
 type OrganizationWalletCreditRequest struct {
-	// AmountMillis 充值金额（毫分，> 0）；先抵应收、余量入余额
+	// AmountMillis 充值金额（单位，> 0）；先抵应收、余量入余额
 	AmountMillis int64   `json:"amount_millis"`
 	Memo         *string `json:"memo"`
 
@@ -2099,7 +2110,7 @@ type OrganizationWalletCreditRequest struct {
 
 // OrganizationWalletDebitRequest defines model for OrganizationWalletDebitRequest.
 type OrganizationWalletDebitRequest struct {
-	// AmountMillis 扣款金额（毫分，> 0）；balance < amount ⇒ 409
+	// AmountMillis 扣款金额（单位，> 0）；balance < amount ⇒ 409
 	AmountMillis int64   `json:"amount_millis"`
 	Memo         *string `json:"memo"`
 
@@ -2112,7 +2123,7 @@ type OrganizationWalletMutation struct {
 	// Duplicated true = request_key 命中已有流水，本次未再次入账/出账（幂等重放）
 	Duplicated bool `json:"duplicated"`
 
-	// Wallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
+	// Wallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律「单位」 （1 USD = 1e9 单位，见 `domain.MoneyUnitsPerUSD`；列名沿用历史 `*_millis`，语义按新单位）。 `balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
 	Wallet OrganizationWallet `json:"wallet"`
 }
 
@@ -2174,19 +2185,19 @@ type OverviewResponse struct {
 	// Resources 资源计数（冷面 count；模板/分组排除软删）
 	Resources OverviewResources `json:"resources"`
 
-	// Summary 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 毫分 /1e5 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
+	// Summary 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 单位 ÷1e9 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
 	Summary OverviewSummary `json:"summary"`
 	Trend   []OverviewTrend `json:"trend"`
 }
 
-// OverviewSummary 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 毫分 /1e5 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
+// OverviewSummary 今日汇总（请求 timezone 时区日界，缺省 UTC；cost_usd/raw_cost_usd = 单位 ÷1e9 → USD；TTFT 指标仅含首 token 流式请求样本，无样本 = 0）
 type OverviewSummary struct {
 	CacheReadTokens int64 `json:"cache_read_tokens"`
 
 	// CallCount 按次调用（图片张数 + 宿主工具调用次数、search = 1；usage_logs call_count 离线聚合 sum）
 	CallCount int64 `json:"call_count"`
 
-	// CostUsd 今日成本（USD，毫分 /1e5——与价格 API 口径一致）
+	// CostUsd 今日成本（USD，单位 ÷1e9——与价格 API 口径一致）
 	CostUsd float64 `json:"cost_usd"`
 
 	// ErrRate 错误率（errors / requests；无请求 = 0）
@@ -2195,10 +2206,12 @@ type OverviewSummary struct {
 	InputTokens  int64   `json:"input_tokens"`
 	OutputTokens int64   `json:"output_tokens"`
 
-	// RawCostUsd 今日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值）
-	RawCostUsd  float64 `json:"raw_cost_usd"`
-	Requests    int64   `json:"requests"`
-	TotalTokens int64   `json:"total_tokens"`
+	// RawCostUsd 今日原始成本（USD，单位 ÷1e9——乘倍率前"实际消耗"口径；免费组 cost 为 0 但 raw 有值）
+	RawCostUsd float64 `json:"raw_cost_usd"`
+	Requests   int64   `json:"requests"`
+
+	// TotalTokens 今日 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+	TotalTokens int64 `json:"total_tokens"`
 
 	// TtftAvgMs TTFT 均值（ttft_total_ms / ttft_count，查询侧 Go 除）
 	TtftAvgMs float64 `json:"ttft_avg_ms"`
@@ -2218,18 +2231,18 @@ type OverviewTrend struct {
 	// CallCount 按次调用（图片张数 + 宿主工具调用次数、search = 1）
 	CallCount int64 `json:"call_count"`
 
-	// CostUsd 当日成本（USD，毫分 /1e5）
+	// CostUsd 当日成本（USD，单位 ÷1e9）
 	CostUsd float64 `json:"cost_usd"`
 
 	// Date 日桶日期（请求 timezone 的本地日期，缺省 UTC）
 	Date   openapi_types.Date `json:"date"`
 	Errors int64              `json:"errors"`
 
-	// RawCostUsd 当日原始成本（USD，毫分 /1e5——乘倍率前"实际消耗"口径）
+	// RawCostUsd 当日原始成本（USD，单位 ÷1e9——乘倍率前"实际消耗"口径）
 	RawCostUsd float64 `json:"raw_cost_usd"`
 	Requests   int64   `json:"requests"`
 
-	// Tokens 当日总 token（usage_stats total_tokens 列聚合）
+	// Tokens 当日 usage_stats total_tokens 列聚合。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	Tokens int64 `json:"tokens"`
 
 	// TtftAvgMs 当日 TTFT 均值（查询侧 Go 除）
@@ -2311,7 +2324,7 @@ type PriceVariant struct {
 	TimeStart            *string   `json:"TimeStart"`
 	UpdatedAt            time.Time `json:"UpdatedAt"`
 
-	// Multiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）
+	// Multiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	Multiplier *float64 `json:"multiplier"`
 }
 
@@ -2331,7 +2344,7 @@ type PriceVariantUpsert struct {
 	CtxMin  *int64 `json:"ctx_min"`
 	DowMask *int   `json:"dow_mask"`
 
-	// Multiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）
+	// Multiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	Multiplier           *float64 `json:"multiplier"`
 	Seq                  *int     `json:"seq,omitempty"`
 	ServiceTier          *string  `json:"service_tier"`
@@ -2761,7 +2774,7 @@ type RedemptionCode struct {
 	// UsedCount 已兑换次数
 	UsedCount int `json:"UsedCount"`
 
-	// Value 面值：balance/temp_balance = USD（1 = $1）；concurrency = 并发数（整数）。存储毫分（API 边界换算）
+	// Value 面值：balance/temp_balance = USD（1 = $1）；concurrency = 并发数（整数）。存储单位（API 边界换算）
 	Value float64 `json:"Value"`
 }
 
@@ -2930,7 +2943,7 @@ type RoutingFrontierCandidate struct {
 	// IdentityRevision 候选内容代际 K（identity_revision）——非客户端 CAS 令牌 C（lifecycle_revision）；C 只围栏管理员写入
 	IdentityRevision int64 `json:"identity_revision"`
 
-	// InputUnitCost 输入侧单位采购价（毫分/1M 输入侧 token，1 USD = 100,000 毫分，与 compiler 同式；cost_known=false 时无意义）
+	// InputUnitCost 输入侧单位采购价（单位/1M 输入侧 token，1 USD = 1,000,000,000 单位（1e-9 USD），与 compiler 同式；cost_known=false 时无意义）
 	InputUnitCost int64 `json:"input_unit_cost"`
 
 	// Insufficient 样本 <30（与 explore 同门槛）
@@ -3344,7 +3357,7 @@ type StatTopEntry struct {
 	CacheReadTokens     *int64 `json:"CacheReadTokens,omitempty"`
 	CallCount           *int64 `json:"CallCount,omitempty"`
 
-	// Cost 成本 USD（毫分 /1e5）
+	// Cost 成本 USD（单位 ÷1e9）
 	Cost         *float64                `json:"Cost,omitempty"`
 	EntityID     *int64                  `json:"EntityID,omitempty"`
 	EntityType   *StatTopEntryEntityType `json:"EntityType,omitempty"`
@@ -3352,12 +3365,14 @@ type StatTopEntry struct {
 	InputTokens  *int64                  `json:"InputTokens,omitempty"`
 	OutputTokens *int64                  `json:"OutputTokens,omitempty"`
 
-	// RawCost 原始成本 USD（毫分 /1e5）
+	// RawCost 原始成本 USD（单位 ÷1e9）
 	RawCost      *float64 `json:"RawCost,omitempty"`
 	RequestCount *int64   `json:"RequestCount,omitempty"`
 	TTFTAvgMS    *float64 `json:"TTFTAvgMS,omitempty"`
 	TTFTMaxMS    *int64   `json:"TTFTMaxMS,omitempty"`
-	TotalTokens  *int64   `json:"TotalTokens,omitempty"`
+
+	// TotalTokens 窗口内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
+	TotalTokens *int64 `json:"TotalTokens,omitempty"`
 }
 
 // StatTopEntryEntityType defines model for StatTopEntry.EntityType.
@@ -3367,16 +3382,20 @@ type StatTopEntryEntityType string
 type StatTrendPoint struct {
 	BucketTime          *time.Time `json:"BucketTime,omitempty"`
 	CacheCreationTokens *int64     `json:"CacheCreationTokens,omitempty"`
-	CacheReadTokens     *int64     `json:"CacheReadTokens,omitempty"`
-	CallCount           *int64     `json:"CallCount,omitempty"`
 
-	// Cost 成本 USD（毫分 /1e5）
-	Cost         *float64 `json:"Cost,omitempty"`
-	ErrorCount   *int64   `json:"ErrorCount,omitempty"`
-	InputTokens  *int64   `json:"InputTokens,omitempty"`
-	OutputTokens *int64   `json:"OutputTokens,omitempty"`
+	// CacheReadTokens 缓存读命中 token；缓存命中率 = CacheReadTokens / (InputTokens + CacheReadTokens + CacheCreationTokens)
+	CacheReadTokens *int64 `json:"CacheReadTokens,omitempty"`
+	CallCount       *int64 `json:"CallCount,omitempty"`
 
-	// RawCost 原始成本 USD（毫分 /1e5）
+	// Cost 成本 USD（单位 ÷1e9）
+	Cost       *float64 `json:"Cost,omitempty"`
+	ErrorCount *int64   `json:"ErrorCount,omitempty"`
+
+	// InputTokens 净额输入（不含缓存读/写）——不是总输入；总输入（gross）= InputTokens + CacheReadTokens + CacheCreationTokens，缓存命中率分母即它三者之和
+	InputTokens  *int64 `json:"InputTokens,omitempty"`
+	OutputTokens *int64 `json:"OutputTokens,omitempty"`
+
+	// RawCost 原始成本 USD（单位 ÷1e9）
 	RawCost      *float64 `json:"RawCost,omitempty"`
 	RequestCount *int64   `json:"RequestCount,omitempty"`
 
@@ -3384,7 +3403,9 @@ type StatTrendPoint struct {
 	TTFTAvgMS *float64 `json:"TTFTAvgMS,omitempty"`
 
 	// TTFTMaxMS TTFT 最大毫秒
-	TTFTMaxMS   *int64 `json:"TTFTMaxMS,omitempty"`
+	TTFTMaxMS *int64 `json:"TTFTMaxMS,omitempty"`
+
+	// TotalTokens 日桶内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens *int64 `json:"TotalTokens,omitempty"`
 }
 
@@ -3555,7 +3576,7 @@ type TemplateExt struct {
 	StripImageTools *bool  `json:"strip_image_tools"`
 	TemplateId      *int64 `json:"template_id,omitempty"`
 
-	// UpstreamPaths custom 专用逐格式路径（原样拼到 base_url 之后，不补 /v1）。PUT 为全列替换：**缺省或 null 即清空**（与 strip_image_tools 同语义），要保留请原样带回已读取的值。键见描述；未配置的键回落该格式默认端点。
+	// UpstreamPaths custom 专用逐格式路径（原样拼到 base_url 之后，不补 /v1）。PUT 为全列替换：**缺省或 null 即清空**（与 strip_image_tools 同语义），要保留请原样带回已读取的值。键见描述（八键，gemini 键支持 {model}/{action} 占位符）；未配置的键回落该格式默认端点。
 	UpstreamPaths *map[string]string `json:"upstream_paths"`
 }
 
@@ -3596,25 +3617,48 @@ type TemplatePatchSupportedFormats string
 
 // TemplateRequestPatch custom 模板出站请求修饰器。只校验 wire 合法性，不限制可改的头/path；运行期在网关全部变换之后、真正出网前应用。jsonb 数字规范化：GET 回显会把指数写法展开成十进制（1e18 → 1000000000000000000，语义/精度不变），>2^53 整数字面量逐字保留；web 编辑器对不能安全表示的整数会阻止保存并提示改用管理 API。
 type TemplateRequestPatch struct {
-	// Formats 格式层：键 ∈ {openai-chat, openai-responses, openai-responses-ws, anthropic, openai-search, openai-images.generations, openai-images.edits}；未知键 400。格式层同名头覆盖全局层（值 "" = 删除，即覆盖为 Del）；层为 null/空对象 = 该层未配置。
+	// Formats 格式层：键 ∈ {openai-chat, openai-responses, openai-responses-ws, anthropic, openai-search, openai-images.generations, openai-images.edits, gemini}；未知键 400。格式层同名头覆盖全局层（值 "" = 删除，即覆盖为 Del）；层为 null/空对象 = 该层未配置。
 	Formats *map[string]TemplateFormatPatch `json:"formats,omitempty"`
 
 	// Headers 全局层头：键为 HTTP 头名（服务端先按 http.CanonicalHeaderKey 归一；同层归一后同名 → 400）；值 "" = 删除该头；值可含 {api_key} 占位符（运行期用当前账号上游 key 替换，配置只存占位符原文）。Host 可覆盖：只改 Host 请求头，不改连接目标/TLS SNI。Accept-Encoding 非空值保存期 400（响应编码不变量，空值/Del 允许）。
 	Headers *map[string]string `json:"headers,omitempty"`
 }
 
-// UsageGatewayStats 账号网关计费聚合（usage_logs 实时明细；毫分 /1e5 → USD；无记录账号全 0）
+// UpstreamModelsPreviewBody defines model for UpstreamModelsPreviewBody.
+type UpstreamModelsPreviewBody struct {
+	// ApiKey 必填；只用于本次出站的 Authorization: Bearer，不落库、不写日志、不回显；上限 8192 字节
+	ApiKey string `json:"api_key"`
+
+	// BaseUrl 必填；可解析且有 scheme/host，路径不得以 /v1 结尾；拼成 {base_url}/v1/models 的长度上限 2048 字节
+	BaseUrl string `json:"base_url"`
+}
+
+// UpstreamModelsResponse defines model for UpstreamModelsResponse.
+type UpstreamModelsResponse struct {
+	Count int `json:"count"`
+
+	// Endpoint 实际请求的完整上游 URL（{base_url}/v1/models）
+	Endpoint string `json:"endpoint"`
+
+	// Models 去重后升序的模型名（精确去重）
+	Models []string `json:"models"`
+
+	// Truncated 模型数超过 2000 时为 true（只保留前 2000 条）
+	Truncated bool `json:"truncated"`
+}
+
+// UsageGatewayStats 账号网关计费聚合（usage_logs 实时明细；单位 ÷1e9 → USD；无记录账号全 0）
 type UsageGatewayStats struct {
-	// CostUsd 计费成本（USD，毫分 /1e5）
+	// CostUsd 计费成本（USD，单位 ÷1e9）
 	CostUsd float64 `json:"cost_usd"`
 
-	// RawCostUsd 乘倍率前原始成本（USD，毫分 /1e5）
+	// RawCostUsd 乘倍率前原始成本（USD，单位 ÷1e9）
 	RawCostUsd float64 `json:"raw_cost_usd"`
 
 	// Requests 请求数（COUNT(*)）
 	Requests int64 `json:"requests"`
 
-	// TotalTokens 总 token（SUM(total_tokens)）
+	// TotalTokens 总 token（SUM(usage_logs.total_tokens)）。行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens int64 `json:"total_tokens"`
 }
 
@@ -3638,7 +3682,7 @@ type UsageLog struct {
 	// ClientIP 客户端 IP（CF-Connecting-IP / True-Client-IP / X-Real-IP 按序识别；无则 RemoteAddr 剥端口）；空 = 无
 	ClientIP *string `json:"ClientIP,omitempty"`
 
-	// Cost 计费成本（毫分，1 USD = 100,000 毫分）；错误请求（402/4xx）为 0
+	// Cost 计费成本（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；错误请求（402/4xx）为 0
 	Cost        *int64         `json:"Cost,omitempty"`
 	CreatedAt   *time.Time     `json:"CreatedAt,omitempty"`
 	ErrorType   *ErrorType     `json:"ErrorType,omitempty"`
@@ -3657,31 +3701,33 @@ type UsageLog struct {
 	// Overdraft 本次扣费透支（余额不足扣为负余额）
 	Overdraft *bool `json:"Overdraft,omitempty"`
 
-	// PriceCacheCreation1hMillis 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+	// PriceCacheCreation1hMillis 1h 缓存写单价快照（每 M token 单位，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
 	PriceCacheCreation1hMillis *int64 `json:"PriceCacheCreation1hMillis"`
 
-	// PriceCacheCreationMillis 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价
+	// PriceCacheCreationMillis 缓存写单价快照（每 M token 单位）；null = 该请求无缓存写或无缓存价
 	PriceCacheCreationMillis *int64 `json:"PriceCacheCreationMillis"`
 
-	// PriceCacheReadMillis 缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价
+	// PriceCacheReadMillis 缓存读单价快照（每 M token 单位）；null = 该请求无缓存读或无缓存价
 	PriceCacheReadMillis *int64 `json:"PriceCacheReadMillis"`
 
-	// PriceInputMillis 输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径
+	// PriceInputMillis 输入单价快照（每 M token 单位，1 USD = 1,000,000,000 单位（1e-9 USD）；pricing 同款单位）；null = 未计费路径
 	PriceInputMillis *int64 `json:"PriceInputMillis"`
 
-	// PriceOutputMillis 输出单价快照（每 M token 毫分）；null = 未计费路径
+	// PriceOutputMillis 输出单价快照（每 M token 单位）；null = 未计费路径
 	PriceOutputMillis *int64 `json:"PriceOutputMillis"`
 
-	// PricePerCallMillis 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
+	// PricePerCallMillis 按单元价**生效均价**快照（单位/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
 	PricePerCallMillis *int64 `json:"PricePerCallMillis"`
 
-	// RawCost 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
+	// RawCost 原始成本（单位，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
 	RawCost   *int64 `json:"RawCost,omitempty"`
 	RequestID string `json:"RequestID"`
 
 	// TTFTMS 首 token 时间毫秒（流式首 chunk 采集）；非流式/失败/无首 token 路径 = null
-	TTFTMS      *int64 `json:"TTFTMS"`
-	TemplateID  *int64 `json:"TemplateID,omitempty"`
+	TTFTMS     *int64 `json:"TTFTMS"`
+	TemplateID *int64 `json:"TemplateID,omitempty"`
+
+	// TotalTokens 口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens *int64 `json:"TotalTokens,omitempty"`
 
 	// UserID 鉴权归属用户；0 = 无
@@ -3696,7 +3742,7 @@ type UsageLog struct {
 
 // User defines model for User.
 type User struct {
-	// Balance 余额 USD（浮点；内部存储毫分——1 USD = 100,000 毫分，API 边界换算）
+	// Balance 余额 USD（浮点；内部存储单位——1 USD = 1,000,000,000 单位（1e-9 USD），API 边界换算）
 	Balance        *float64    `json:"Balance,omitempty"`
 	CreatedAt      *time.Time  `json:"CreatedAt,omitempty"`
 	Email          *string     `json:"Email,omitempty"`
@@ -3709,7 +3755,7 @@ type User struct {
 
 // UserCreate defines model for UserCreate.
 type UserCreate struct {
-	// Balance 余额 USD（浮点，≥ 0；1 USD = 100,000 毫分）
+	// Balance 余额 USD（浮点，≥ 0；1 USD = 1,000,000,000 单位（1e-9 USD））
 	Balance *float64 `json:"balance,omitempty"`
 	Email   string   `json:"email"`
 
@@ -3751,7 +3797,7 @@ type UserStatus string
 
 // UserUpdate defines model for UserUpdate.
 type UserUpdate struct {
-	// Balance 余额 USD（浮点，≥ 0；1 USD = 100,000 毫分）
+	// Balance 余额 USD（浮点，≥ 0；1 USD = 1,000,000,000 单位（1e-9 USD））
 	Balance        *float64    `json:"balance,omitempty"`
 	MaxConcurrency *int        `json:"max_concurrency,omitempty"`
 	Role           *UserRole   `json:"role,omitempty"`
@@ -4545,6 +4591,9 @@ type PostTemplatesBatchDeleteJSONRequestBody = BatchDeleteBody
 // PostTemplatesBatchUpdateJSONRequestBody defines body for PostTemplatesBatchUpdate for application/json ContentType.
 type PostTemplatesBatchUpdateJSONRequestBody = BatchUpdateTemplatesBody
 
+// PostTemplatesUpstreamModelsJSONRequestBody defines body for PostTemplatesUpstreamModels for application/json ContentType.
+type PostTemplatesUpstreamModelsJSONRequestBody = UpstreamModelsPreviewBody
+
 // PutTemplatesIdJSONRequestBody defines body for PutTemplatesId for application/json ContentType.
 type PutTemplatesIdJSONRequestBody = TemplateCreate
 
@@ -4727,7 +4776,7 @@ type ServerInterface interface {
 	// 组织×分组用量（platform_admin，**有界读面**）：默认按组聚合 ≤100 行；`?group_id=` 才返回该组的按天序列
 	// (GET /organizations/{id}/usage/by-group)
 	GetOrganizationsIdUsageByGroup(w http.ResponseWriter, r *http.Request, id int64, params GetOrganizationsIdUsageByGroupParams)
-	// 组织钱包（platform_admin）：余额/应收/封账累加器（金额一律毫分）
+	// 组织钱包（platform_admin）：余额/应收/封账累加器（金额一律单位）
 	// (GET /organizations/{id}/wallet)
 	GetOrganizationsIdWallet(w http.ResponseWriter, r *http.Request, id int64)
 	// 组织钱包充值（platform_admin；先抵应收再入余额；request_key 幂等）
@@ -4913,6 +4962,9 @@ type ServerInterface interface {
 	// 批量更新模板（fields 为任意字段子集）
 	// (POST /templates/batch-update)
 	PostTemplatesBatchUpdate(w http.ResponseWriter, r *http.Request)
+	// 预览上游模型目录（现填 base_url + key；不落库、不回显 key）
+	// (POST /templates/upstream-models)
+	PostTemplatesUpstreamModels(w http.ResponseWriter, r *http.Request)
 
 	// (DELETE /templates/{id})
 	DeleteTemplatesId(w http.ResponseWriter, r *http.Request, id int64)
@@ -4928,6 +4980,9 @@ type ServerInterface interface {
 	// 幂等写入模板类型化扩展（Create/Update 合一；全列更新含 NULL 清空）
 	// (PUT /templates/{id}/ext)
 	PutTemplatesIdExt(w http.ResponseWriter, r *http.Request, id int64, params PutTemplatesIdExtParams)
+	// 用该模板下已保存的账号密钥拉取上游模型目录（读 `/v1/models`）
+	// (POST /templates/{id}/upstream-models)
+	PostTemplatesIdUpstreamModels(w http.ResponseWriter, r *http.Request, id int64)
 	// 用量明细分页查询（usage_logs 放行路径明细——成功 none + abort 半异常，cost 不限；失败行（4xx/5xx/拒绝）归 /err_logs）
 	// (GET /usage_logs)
 	GetUsageLogs(w http.ResponseWriter, r *http.Request, params GetUsageLogsParams)
@@ -5283,7 +5338,7 @@ func (_ Unimplemented) GetOrganizationsIdUsageByGroup(w http.ResponseWriter, r *
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 组织钱包（platform_admin）：余额/应收/封账累加器（金额一律毫分）
+// 组织钱包（platform_admin）：余额/应收/封账累加器（金额一律单位）
 // (GET /organizations/{id}/wallet)
 func (_ Unimplemented) GetOrganizationsIdWallet(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -5654,6 +5709,12 @@ func (_ Unimplemented) PostTemplatesBatchUpdate(w http.ResponseWriter, r *http.R
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// 预览上游模型目录（现填 base_url + key；不落库、不回显 key）
+// (POST /templates/upstream-models)
+func (_ Unimplemented) PostTemplatesUpstreamModels(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // (DELETE /templates/{id})
 func (_ Unimplemented) DeleteTemplatesId(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -5678,6 +5739,12 @@ func (_ Unimplemented) GetTemplatesIdExt(w http.ResponseWriter, r *http.Request,
 // 幂等写入模板类型化扩展（Create/Update 合一；全列更新含 NULL 清空）
 // (PUT /templates/{id}/ext)
 func (_ Unimplemented) PutTemplatesIdExt(w http.ResponseWriter, r *http.Request, id int64, params PutTemplatesIdExtParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 用该模板下已保存的账号密钥拉取上游模型目录（读 `/v1/models`）
+// (POST /templates/{id}/upstream-models)
+func (_ Unimplemented) PostTemplatesIdUpstreamModels(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -9589,6 +9656,20 @@ func (siw *ServerInterfaceWrapper) PostTemplatesBatchUpdate(w http.ResponseWrite
 	handler.ServeHTTP(w, r)
 }
 
+// PostTemplatesUpstreamModels operation middleware
+func (siw *ServerInterfaceWrapper) PostTemplatesUpstreamModels(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostTemplatesUpstreamModels(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // DeleteTemplatesId operation middleware
 func (siw *ServerInterfaceWrapper) DeleteTemplatesId(w http.ResponseWriter, r *http.Request) {
 
@@ -9716,6 +9797,31 @@ func (siw *ServerInterfaceWrapper) PutTemplatesIdExt(w http.ResponseWriter, r *h
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PutTemplatesIdExt(w, r, id, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostTemplatesIdUpstreamModels operation middleware
+func (siw *ServerInterfaceWrapper) PostTemplatesIdUpstreamModels(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostTemplatesIdUpstreamModels(w, r, id)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -10546,6 +10652,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Post(options.BaseURL+"/templates/batch-update", wrapper.PostTemplatesBatchUpdate)
 	})
 	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/templates/upstream-models", wrapper.PostTemplatesUpstreamModels)
+	})
+	r.Group(func(r chi.Router) {
 		r.Delete(options.BaseURL+"/templates/{id}", wrapper.DeleteTemplatesId)
 	})
 	r.Group(func(r chi.Router) {
@@ -10559,6 +10668,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Put(options.BaseURL+"/templates/{id}/ext", wrapper.PutTemplatesIdExt)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/templates/{id}/upstream-models", wrapper.PostTemplatesIdUpstreamModels)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/usage_logs", wrapper.GetUsageLogs)

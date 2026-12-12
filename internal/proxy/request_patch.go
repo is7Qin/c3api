@@ -38,7 +38,7 @@ import (
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
-// patchKey* 是 request_patch 消费的七个格式键（typed；值与 upstream_paths.go
+// patchKey* 是 request_patch 消费的八个格式键（typed；值与 upstream_paths.go
 // 的 string 别名同源——upstreamPath 仍收 string 的既有签名不动，装饰器/bodyPatch
 // 收 typed 键以避免调用点散落类型转换）。
 const (
@@ -49,6 +49,9 @@ const (
 	patchKeySearch      = domain.UpstreamPathSearch
 	patchKeyImagesGen   = domain.UpstreamPathImagesGen
 	patchKeyImagesEdits = domain.UpstreamPathImagesEdits
+	// patchKeyGemini gemini 上游（spec chat-to-gemini）：第八个键、模板形态，
+	// request_patch 的 PatchFormat 归属 FormatGemini。
+	patchKeyGemini = domain.UpstreamPathGemini
 )
 
 // redactedPatchKey 是日志面脱敏后的替换文本（spec §8：精确字符串替换）。

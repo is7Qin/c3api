@@ -98,6 +98,147 @@ Three consequences to plan for:
    *shape* only (and needs `-allow-destructive`), so do not plan a rollback to a
    pre-contract image.
 
+### One-time stop-the-world step (money unit 1e-9 release)
+
+This release carries `0016_money_unit_scale` (`migrate.RequiredVersion` **16**).
+It is a **data-only** migration with no DDL: it multiplies every amount column
+in place by 10000, because the minimum money unit goes from `1e-5` USD ("毫分")
+to `1e-9` USD. From this release on, one unit is `1e-9` USD
+(`domain.MoneyUnitsPerUSD`); column names such as `*_millis` / `credit_milli`
+are unchanged.
+
+Unlike a contract migration this one is **not** opt-in: a plain `-migrate up`
+applies it. What it needs instead is a **stopped cluster**, because a
+mixed-version window cannot be told apart afterwards (an old pod reads the new
+units as `x10000` balance, a new pod reads old units as `1/10000`). The migrate
+Job therefore runs a preflight: it reads the discovery heartbeat set
+(`c3api:cluster:members`) and **refuses** while any member is alive:
+
+```
+migrate up: preflight: refusing to apply [16] while 1 instance(s) are still heartbeating: [...]
+金额单位变更必须先把实例缩到 0: scale to replicas=0, wait >= 20s ...
+```
+
+So the upgrade window is:
+
+1. **Scale to 0**: `kubectl scale deploy/<release>-c3api --replicas=0` (or
+   `docker compose down` for compose deployments).
+2. **Wait at least 20 s** so the discovery key expires (`discovery.go` `keyTTL`
+   = 20 s; members are pruned after `memberTTL` = 15 s of silence).
+3. **`helm upgrade`** — the pre-upgrade Job runs `-migrate up`, the preflight
+   sees no live member and the scaling transaction runs.
+4. **Scale back up** (the Deployment that comes with the release does this).
+
+"Automatic" still means *no hand-written SQL*: the Job runs by itself, but the
+window is down. If you know the heartbeats are stale (a killed pod, still
+inside the 20 s key TTL) you can skip the wait: run the migration by hand with
+`-migrate up -allow-live-members` (same `kubectl run` shape as the contract
+step below) and let the Job find nothing left to apply. That flag is the only
+way past the gate and it is deliberately **not** wired into the chart's Job. If
+Redis is unreachable the preflight fails closed for the same reason — you
+cannot prove "nobody is serving" without it.
+
+**How long step 3 takes, and what to do about the ceiling.** `0016` is a
+single-transaction `UPDATE` over every amount column, so its cost is the table
+size, not the lock: measured on real PostgreSQL, **1e6 `usage_logs` rows took
+545 s / 634 s** on a quiet instance and **1083 s / 1105 s** while that instance
+was still chewing the previous runs' dead tuples. So budget **~545-1105 s per 1e6
+`usage_logs` rows** (1e6 rows ≈ a month of traffic at ~33k requests/day). Raise
+the Job ceiling if your table is bigger:
+
+```bash
+helm upgrade … --set migrations.job.activeDeadlineSeconds=7200
+```
+
+The default `3600` covers ~3.3e6 rows at the worst observed rate (~6.6e6 at the
+best); the CLI's own 2 h cap covers ~6.5e6-1.3e7. Timing out is **safe but
+unhelpful**: the whole migration is one transaction, so a `DeadlineExceeded`
+kill rolls back cleanly — no half-scaled table, no "some columns x10000 and
+some not". What it does leave you with is the pre-upgrade hook failed and the
+replicas still at 0, i.e. the window stays down until you raise the ceiling and
+re-run `helm upgrade`. Watch the Job (`kubectl logs job/<release>-migrate -f`)
+rather than assuming silence means a stuck lock.
+
+Rolling **back** (`-migrate down -allow-destructive`) divides by 10000 again
+and truncates the sub-`1e-5` USD remainders that the new unit could express;
+only do it to go back to an old image, also with the cluster stopped.
+
+<a id="rollback"></a>
+
+#### Rollback prohibition (data migrations)
+
+> **Never roll the image back before `-migrate down`.** That includes
+> `kubectl rollout undo`, `helm rollback` (with or without `--no-hooks`), and
+> "just pin the old tag for a minute". A pre-`0016` binary (its head is 15, it
+> has no `needsZeroInstances` list at all) facing a head-16 database is waved
+> through by the schema gate: `internal/db/migrate/migrate.go` only makes it
+> `readonly` when the database is *behind* the binary, and `db_head > binary_head`
+> is the "k8s rolled the Deployment back" case it deliberately serves (WARN,
+> `/readyz` stays green — `cmd/server/schema_gate.go`). Because `0016` touches
+> no DDL at all, **no 42703 / missing column / checksum error can fire**: the
+> old binary reads every amount column perfectly happily, in the *old* unit.
+> That is every balance, order and cost off by 10000×, silently.
+>
+> - **Only signal that it happened** — this exact startup line, from a
+>   pre-`0016` binary (`cmd/server/wiring_infra.go` on that tag):
+>
+>   ```json
+>   {"level":"warn","ts":"…","caller":"cmd/server/wiring_infra.go:193","msg":"schema gate: serving on the expand-only guarantee","detail":"database schema head 16 is ahead of this binary's head 15 (contract watermarks equal: 13); serving on the expand-only guarantee"}
+>   ```
+>
+>   `logx` renders JSON, so that tag emits exactly `msg` + one `detail` string —
+>   grep `serving on the expand-only guarantee` (or `is ahead of this binary's
+>   head` inside `detail`). **From this branch on** the same log line
+>   also carries structured `db_head` / `binary_head` / `binary_required`
+>   fields (e.g. a future `0017` rollback would print `db_head=17`,
+>   `binary_head=16`, `binary_required=16`) — useful, but it cannot help the
+>   binary that is already reading old-unit data, because that binary predates
+>   the knowledge of `0016`. `/readyz` will **not** tell you either way.
+> - **Fix, in this order**: scale to 0 → `-migrate down -allow-destructive`
+>   (divide by 10000) → bring the old image back. Or skip the rollback entirely
+>   and redeploy the newer image (fastest, and it is the only option if the
+>   truncated remainders are not acceptable).
+> - **Why there is no code-level signal**: the gate can only judge what a
+>   binary knows. `migrate.Decide` has no way to distinguish "expand-only ahead"
+>   from "data migration ahead" for versions it does not contain (that is what
+>   `db_head > binary_head` *means*), and the binary that is already mis-reading
+>   the data cannot be patched from the future. So the ordering above — a
+>   documentation/spec invariant enforced by review — is the control, not a
+>   runtime check.
+
+**What the preflight actually proves, and what it does not.** Its only source
+of truth is the Redis discovery heartbeat (`discovery.go`: `keyTTL` = 20 s,
+`memberTTL` = 15 s). So **"Redis is empty" does not mean "nobody is writing to
+the database"**: a pod whose Redis connection died keeps serving writes while
+its heartbeat is gone, and the preflight will wave the migration through.
+`0016` sets `SET LOCAL lock_timeout = '0'` on purpose (atomic scaling), so the
+`UPDATE` then waits on that pod's row locks *without a timeout* — in practice
+the Job sits there until `activeDeadlineSeconds` kills it, the single
+transaction rolls back (still no half-scaled table), and the window stays down.
+That is the reason the wait in step 2 exists and the reason the documented
+flow is `kubectl scale --replicas=0` rather than "restart and hope": a scaled
+Deployment has no pod left to lose its heartbeat. If you suspect a zombie (a
+pod that lost Redis but still serves), make sure it is **gone** — not just
+quiet — before running step 3.
+
+There is a **second, quieter** shape of the same hazard, and it does *not* need
+row locks: a zombie that only **inserts** `usage_logs` rows (or writes an order /
+balance row in a table `0016` does not `UPDATE`) never blocks the scaling
+transaction, so `0016` commits normally and *succeeds* — and the rows that
+landed after 0016 committed are written in the **old** unit, into a table the
+new binary reads in the new unit. Nothing errors, nothing logs, and the Job
+looks green. Mixed-unit rows in one table are worse than a stuck Job: a stuck
+Job is visible and rolls back, while these rows are silently 10000× too small
+and only surface as an unexplainable revenue/usage gap. Same conclusion, and it
+is not about lock contention at all: **no instance may be alive while `0016`
+runs**.
+
+Two things the preflight cannot fix for you: `settings.default_user_balance` /
+`default_user_temp_balance` are scaled only when their value is an integer
+string (a non-numeric value is left untouched and reported as a WARN — fix it
+by hand to the new unit), and any hand-built reporting query outside this repo
+that assumed 1 USD = 100000 units must be updated.
+
 ## Uninstalling
 
 ```bash
@@ -188,7 +329,7 @@ silent is the wrong failure mode for an ingress path.
 | `autoscaling.targetCPUUtilizationPercentage` | HPA CPU target (needs CPU requests) | `80` |
 | `autoscaling.targetMemoryUtilizationPercentage` | HPA memory target; `0` disables the metric (needs memory requests) | `0` |
 | `image.repository` | Image repository | `ghcr.io/is7qin/c3api` |
-| `image.tag` | Image tag (pin a version in production) | `beta` |
+| `image.tag` | Image tag (pin a version in production) | `v0.0.1` |
 | `image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `imagePullSecrets` | Pull secrets for the image | `[]` |
 | `nameOverride` | Override chart name | `""` |
@@ -214,7 +355,7 @@ silent is the wrong failure mode for an ingress path.
 | `app.securityContext` | Non-root / dropped caps | see `values.yaml` |
 | `migrations.job.enabled` | Render the `pre-install,pre-upgrade` migration Job (`-migrate up`); disable only if you run the migration yourself | `true` |
 | `migrations.job.backoffLimit` | Job retries — a migration is not retryable | `0` |
-| `migrations.job.activeDeadlineSeconds` | Hard ceiling for the migration Job | `600` |
+| `migrations.job.activeDeadlineSeconds` | Hard ceiling for the migration Job. Default sized for `0016_money_unit_scale` (single-transaction full-table UPDATE: 545/634 s quiet, 1083/1105 s loaded, on 1e6 `usage_logs` rows). Lock waits are the runner's business (advisory lock + `lock_timeout`, 0016 raises it to 0 to stay atomic) — a long run is data volume, not a hang. Covers ~3.3e6 rows at the worst rate, ~6.6e6 at the best; raise it for bigger tables (~545-1105 s per 1e6 rows) | `3600` |
 | `app.probes.*` | startup/liveness probes on `/healthz`; readiness on `/readyz` | enabled |
 | `app.terminationGracePeriodSeconds` | Graceful shutdown budget — must be >= `server.shutdown_drain` + 11s (8s main tail + 3s independent tail); e.g. drain `2s` => 13s | `60` |
 | `app.lifecycle` | Container `lifecycle` block rendered verbatim (e.g. `preStop` sleep so endpoints drain before SIGTERM). Counted **inside** the grace period | `{}` |

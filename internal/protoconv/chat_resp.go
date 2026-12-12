@@ -173,6 +173,10 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 func appendChatInputItems(out []byte, msgs gjson.Result) []byte {
 	out = append(out, '[')
 	n := 0
+	// 工具配对索引（toolpair.go，spec S4）：**每请求至多一次**扫 messages，惰性——
+	// 没有工具结果的请求一次都不扫。声明在这里（而不是调用方）是为了让它跟着
+	// 遍历闭包的环境走：值语义零额外分配，`TestHotPathAllocs` 钉住。
+	var ix toolPairIndex
 	msgs.ForEach(func(_, mv gjson.Result) bool {
 		m := mv
 		if !m.IsObject() {
@@ -269,25 +273,32 @@ func appendChatInputItems(out []byte, msgs gjson.Result) []byte {
 				})
 			}
 		case r == roleTool:
-			// tool/function 消息 → function_call_output 项（call_id 取
-			// tool_call_id / name，与 map 版一致）
+			// tool/function 消息 → function_call_output 项。`call_id` 必须是**声明的**
+			// 调用 id：`tool` 消息用 tool_call_id 回配，legacy `function` 消息写的是
+			// 函数名（不是 call id）⇒ 按名回配后写声明里的 id。回配不到 ⇒ 丢弃并
+			// 计 `tool_result_orphan`（此前照发引用原文：legacy 时写的是函数名，
+			// 上游 400）。
+			legacy := rawStrEq(role.Raw, "function")
 			sh := shCToolMsg
-			if rawStrEq(role.Raw, "function") {
+			if legacy {
 				sh = shCFunctionMsg
 			}
 			if _, ok := mapsTo(dirChatToResp, sh, r); !ok {
 				return true
 			}
 			if t, hasText, _ := contentTextRaw(content); hasText {
+				// 引用抽取是**单点**（`toolPairRefsOf`：tool_call_id 权威、name 是
+				// legacy 兜底——字段事实，与角色无关；三面同一实现，A-Minor-1）。
+				idRef, nameRef := toolPairRefsOf(m)
+				ref, ok := ix.pairToolResult(msgs, domain.ProtocolConvertChatToResp, idRef, nameRef)
+				if !ok {
+					return true
+				}
 				if n > 0 {
 					out = append(out, ',')
 				}
 				n++
-				callID := strOrEmpty(m.Get("tool_call_id"))
-				if rawStrEq(role.Raw, "function") {
-					callID = strOrEmpty(m.Get("name"))
-				}
-				out = appendToolResult(out, tgtResp, callID, t, true)
+				out = appendToolResult(out, tgtResp, ref.idRaw, t, true)
 			}
 		}
 		return true
@@ -876,6 +887,9 @@ func appendChatPromptDetails(buf []byte, cr, cc int64) []byte {
 //	response.function_call_arguments.delta → tool_calls arguments delta
 //	response.completed                → 收尾 chunk（finish_reason，usage 省略）
 //	                                  + 单独 usage 帧（choices 为空）+ [DONE]
+//	response.incomplete               → **同一条收尾路径**（S2）：finish_reason 由
+//	                                  incomplete_details.reason 决定（length /
+//	                                  content_filter…），usage 帧与 [DONE] 照发
 //	response.failed                   → data-only {"error":{...}} 帧 + [DONE]
 //	                                  （无 error 时只写 [DONE]）
 //	其余（in_progress/output_item.done/content_part.* 等）→ 丢弃
@@ -974,29 +988,46 @@ func (m *StreamMapper) mapRespToChat(name string, data []byte) ([]byte, bool) {
 		// **禁止改 added 分支**：同一 item 在 added+done 各归因一次就是双计。
 		noteToolItemDrop(m.dir, ev.Get("item.type").Str)
 		return nil, true
-	case "response.completed":
+	}
+	// 终态事件：判据唯一在 `RespSourceTerminal`（S2），本文件不写字面量。
+	// completed 与 **incomplete 同一条收尾路径**——差别只在停因：
+	// `response.status == "incomplete"` 时由 incomplete_details.reason 查
+	// `chatFinishFromIncomplete`（length / content_filter / stop），其余照旧。
+	// 漏认 incomplete = 截断轮客户端拿不到终止帧（只能等连接关闭），且该轮
+	// usage 帧、[DONE] 一并丢失。
+	status := RespSourceTerminal(name)
+	switch status {
+	case RespSourceCompleted, RespSourceIncomplete:
 		if m.done {
 			return nil, true
 		}
 		m.done = true
+		// 停因优先级（S2）：**事件名** `response.incomplete` ＞ 帧体
+		// `response.status == "incomplete"` ＞ 工具调用 ＞ 拒答 ＞ stop。
+		// 事件名是权威终态的载体：帧体漏写 status 的非规范上游也不许把截断轮
+		// 退化成 stop（客户端会以为模型自然收尾）。
+		resp := ev.Get("response")
+		incomplete := status == RespSourceIncomplete ||
+			rawStrEq(resp.Get("status").Raw, "incomplete")
 		finish := stopFinish
+		switch {
+		case incomplete:
+			finish = finishQuoted(chatFinishFromIncomplete(resp.Get("incomplete_details.reason").Str))
+		case hasRespFunctionCall(resp.Get("output")):
+			finish = toolFinish
+		case hasRespRefusal(resp.Get("output")):
+			finish = filtFinish
+		}
 		var usage []byte
-		if resp := ev.Get("response"); resp.IsObject() {
-			if rawStrEq(resp.Get("status").Raw, "incomplete") {
-				finish = finishQuoted(chatFinishFromIncomplete(resp.Get("incomplete_details.reason").Str))
-			} else if hasRespFunctionCall(resp.Get("output")) {
-				finish = toolFinish
-			} else if hasRespRefusal(resp.Get("output")) {
-				finish = filtFinish
-			}
-			// 上游 usage 存在时单独成帧（choices 为空）。finish 帧省略 usage
-			// （不是 null）。中间 delta 不写 usage:null。usage 先写入 ubuf，
-			// chatChunkFrame 会覆盖 dbuf。
-			if u := resp.Get("usage"); u.IsObject() {
-				m.dbuf = appendChatUsage(m.dbuf[:0], u)
-				usage = append(m.ubuf[:0], m.dbuf...)
-				m.ubuf = usage
-			}
+		// 上游 usage 存在时单独成帧（choices 为空）。finish 帧省略 usage
+		// （不是 null）。中间 delta 不写 usage:null。usage 先写入 ubuf，
+		// chatChunkFrame 会覆盖 dbuf。
+		//
+		// 截断轮的 usage 同样取（S2）：它是那一轮**唯一**的用量。
+		if u := resp.Get("usage"); u.IsObject() {
+			m.dbuf = appendChatUsage(m.dbuf[:0], u)
+			usage = append(m.ubuf[:0], m.dbuf...)
+			m.ubuf = usage
 		}
 		m.buf = m.chatChunkFrame([]byte(`{}`), finish, nil)
 		if usage != nil {
@@ -1005,7 +1036,7 @@ func (m *StreamMapper) mapRespToChat(name string, data []byte) ([]byte, bool) {
 		m.buf = append(m.buf, `data: [DONE]`...)
 		m.buf = append(m.buf, '\n', '\n')
 		return m.buf, false
-	case "response.failed":
+	case RespSourceFailed:
 		if m.done {
 			return nil, true
 		}

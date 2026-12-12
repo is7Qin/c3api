@@ -598,9 +598,9 @@ func TestCodexWSMockRotateRefreshSuccess(t *testing.T) {
 		cm.ForEach(func(k, _ gjson.Result) bool { keys = append(keys, k.String()); return true })
 		require.ElementsMatch(t, []string{
 			"session_id", "thread_id", "x-codex-window-id", "x-codex-installation-id",
-			"turn_id", "root_turn_id", "x-codex-turn-metadata", "mcp_attribution",
+			"turn_id", "root_turn_id", "x-codex-turn-metadata",
 			"guardian_credits_requested", "x-codex-ws-stream-request-start-ms",
-		}, keys, "WS 真实帧 client_metadata 键集（槽位路径无 turn-state；非 lite；无 trace）")
+		}, keys, "WS 真实帧 client_metadata 键集（槽位路径无 turn-state；非 lite；无 trace；官方 0.177.3 起无 mcp_attribution）")
 		require.Equal(t, "inst-00000000000000000000000000000000", cm.Get("x-codex-installation-id").String())
 		require.Equal(t, sid, cm.Get("session_id").String())
 		require.Equal(t, sid, cm.Get("thread_id").String(), "槽内 session==thread")
@@ -608,7 +608,10 @@ func TestCodexWSMockRotateRefreshSuccess(t *testing.T) {
 		require.True(t, isUUIDv7(cm.Get("turn_id").String()))
 		require.Equal(t, cm.Get("turn_id").String(), cm.Get("root_turn_id").String())
 		require.Regexp(t, `^[0-9]{13}$`, cm.Get("x-codex-ws-stream-request-start-ms").String(), "发送时刻毫秒（13 位）")
-		require.Equal(t, "turn", gjson.Parse(cm.Get("x-codex-turn-metadata").String()).Get("request_kind").String())
+		tm := gjson.Parse(cm.Get("x-codex-turn-metadata").String())
+		require.Equal(t, "turn", tm.Get("request_kind").String())
+		require.Equal(t, "projectless", tm.Get("workspace_kind").String(),
+			"turn 形态末位带 workspace_kind=projectless（SDK 线程无 Codex project 归属）")
 		threadKeys[sid] = true
 	}
 	require.Len(t, threadKeys, 1, "同一连接三帧同一会话身份")

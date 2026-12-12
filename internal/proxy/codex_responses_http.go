@@ -252,16 +252,16 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		return http.StatusInternalServerError, nil, false, err
 	}
 	// 合成体顶层 usage：缺失/显式 null → ok=false → 恒 0。
-	var it, ot, tt, cr, cc int64
+	var it, ot, cr, cc int64
 	if t, ok := responsesBodyUsage(raw); ok {
-		it, ot, tt, cr, cc = t.it, t.ot, t.tt, t.cr, t.cc
+		it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 		// 推进（§3.3）：SDK 的聚合臂在返回前已 Close（连接同步归还进 idle 表），
 		// 所以此刻推进/退休看得见那条连接。仅"成功取到 usage"才推进。
 		sel.HandleOrDetached().StepIdentity()
 	}
 	// 宿主工具/图片计数（非流式：合成体 output 顶层；同一 imgOn 门）。
 	oc := respOutputCountsBody(raw, respImageDetectOn(sel))
-	ut := usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: oc.Img, tools: oc.toolCounts()}
+	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: oc.Img, tools: oc.toolCounts()}
 	o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, nil))
 	o.Result = ResultSuccess
 	o.HTTPStatus = AttemptStatus(http.StatusOK)
@@ -344,7 +344,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 	defer out.Release()
 	var (
-		it, ot, tt, cr, cc int64
+		it, ot, cr, cc int64
 		// counts 宿主工具/图片计数（spec 2026-11-29 §4.3）：单一帧入口，**采集在
 		// `if !usageTaken` 之外**——usage 只读一次，但工具/图片计数要逐帧累计。
 		counts     respStreamCounts
@@ -390,12 +390,17 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				ms := time.Since(start).Milliseconds()
 				ttft = &ms
 			}
-			// usage 只在 completed 帧上取（Completed 口径 = data.type 或 event 名，
-			// **不**吃空行门：截断末帧 token 照计，见 classifyResponsesFrame）；
-			// 首个命中后跳过（终态事件唯一）。非 completed 帧零扫描。
-			if !usageTaken && info.Completed {
-				if hit, ok := sniffResponsesCompletedUsage(ev.Data); ok {
-					it, ot, tt, cr, cc = hit.it, hit.ot, hit.tt, hit.cr, hit.cc
+			// usage 只在终态帧上取：completed 与 **incomplete** 都算终态——
+			// 流式截断（response.incomplete）带的 usage 是这一轮唯一的用量，漏掉
+			// 就等于计 0（spec gemini-to-resp §6.3 / backlog-behavior-fixes S2）。
+			// 判定用 `info.usageTerminal()`（Completed || Incomplete；data.type 或
+			// event 名，**不**吃空行门：截断末帧 token 照计，见
+			// classifyResponsesFrame）。取值走 responsesCompletedUsage（无类型门）
+			// ——不要换成 responsesTerminalUsage：那会对同一帧再分类一次。
+			// 首个命中后跳过（终态事件唯一）。
+			if !usageTaken && info.usageTerminal() {
+				if hit, ok := responsesCompletedUsage(ev.Data); ok {
+					it, ot, cr, cc = hit.it, hit.ot, hit.cr, hit.cc
 					usageTaken = true
 				}
 			}
@@ -435,7 +440,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if ttft != nil {
 		ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
 	}
-	ut := usageTuple{it: it, ot: ot, tt: tt, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
+	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
 		// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 		exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
@@ -643,11 +648,10 @@ func (a *codexConvertedStreamMapper) mapEvent(ev sserelay.Event) ([]byte, bool) 
 }
 
 // finish 流末补发（目标终止帧尚未产生时）：镜像目标 mapper 自产终止帧。
+// 幂等门唯一在 protoconv（FinishOnce：首调置位后恒 nil）——本适配层不再自带
+// 一版 `if Done() { return nil }`（与 FinishOnce 逐字等价，重复副本会随演进漂移）。
 func (a *codexConvertedStreamMapper) finish() []byte {
-	if a.mapper.Done() {
-		return nil
-	}
-	return a.mapper.Finish()
+	return a.mapper.FinishOnce()
 }
 
 // isSourceSSEDone 判定帧是否为源协议 [DONE]（data 载荷命中；event 名无关）。

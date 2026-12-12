@@ -51,8 +51,8 @@ type Config struct {
 	// LowBalanceConcCap 低余额用户级并发上限（config.proxy.low_balance_max_concurrency
 	// 映射；0 = 关闭该特性——guardPipeline 保持逐位等价现状）。
 	LowBalanceConcCap int
-	// LowBalanceConcThresholdMilli 触发阈值（毫分；config.proxy.low_balance_threshold_usd
-	// × 1e5 取整）。余额快照存在且严格小于它时把用户级上限钳为 LowBalanceConcCap。
+	// LowBalanceConcThresholdMilli 触发阈值（单位；config.proxy.low_balance_threshold_usd
+	// × MoneyUnitsPerUSD 取整）。余额快照存在且严格小于它时把用户级上限钳为 LowBalanceConcCap。
 	LowBalanceConcThresholdMilli int64
 	// StreamKeepaliveInterval SSE 客户端保活注释间隔（config.proxy.stream_keepalive_interval
 	// 映射；默认 10s，0 = 关闭通用定时心跳）。五路 + images 经 Output 的保活由它
@@ -185,6 +185,11 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		domain.FormatOpenAIChat:      &chatCaller{p: p},
 		domain.FormatOpenAIResponses: &responsesCaller{p: p},
 		domain.FormatAnthropic:       &anthropicCaller{p: p},
+		// gemini **原生直通**（spec gemini-native-passthrough §5.1 S1）：客户端说
+		// Gemini 原生协议 + 组里有可用 gemini 模板 ⇒ 零转换直通（caller_gemini.go）。
+		// 车道优先级仍是既有的「直连优先、`convertedRoute` 只补差」（caller.go），
+		// 本行只是让 gemini 有了直连资格——**不新增第二套优先级**。
+		domain.FormatGemini: &geminiNativeCaller{p: p},
 	}
 	p.imageGenerations = &imagesCaller{p: p, path: defaultPathImagesGen, op: domain.OpImagesGenerations}
 	p.imageEdits = &imagesCaller{p: p, path: defaultPathImagesEdits, op: domain.OpImagesEdits}
@@ -202,6 +207,28 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		// domain.AllProtocolConverts() 全覆盖。
 		domain.ProtocolConvertMessToChat: &convertedCaller{p: p, dir: domain.ProtocolConvertMessToChat},
 		domain.ProtocolConvertRespToChat: &convertedCaller{p: p, dir: domain.ProtocolConvertRespToChat},
+		// 客户端 Gemini 原生 → 上游 chat（spec gemini-client-chat T1）：与上面
+		// 两个方向共用同一个 convertedCaller（**不新写 geminiCaller**——选号/计费/
+		// 日志/失败分类只允许一套编排）。
+		domain.ProtocolConvertGeminiToChat: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToChat},
+		// 客户端 Gemini 原生 → 上游 Responses（spec gemini-to-resp T2a）：目标
+		// FormatOpenAIResponses，convertedCaller 的默认（resp）分支覆盖它
+		// （帧分类走 classifyResponsesFrame、用量走 responsesTerminalUsage）。
+		// 客户端 chat → 上游 gemini 原生（spec chat-to-gemini，全仓第 10 个方向；
+		// gemini 首次作为**上游**）。目标 FormatGemini ⇒ 上游帧是 gemini 的完整
+		// GenerateContentResponse，走 gemini 帧解码分支（不是 chat chunk 解析）。
+		domain.ProtocolConvertChatToGemini: &convertedCaller{p: p, dir: domain.ProtocolConvertChatToGemini},
+		domain.ProtocolConvertGeminiToResp: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToResp},
+		// 客户端 Gemini 原生 → 上游 Messages（spec gemini-to-mess T2b）：目标
+		// FormatAnthropic，convertedCaller 的 anthropic 分支（AnthMessageRaw /
+		// pathKeyAnthropic / scanAnthropicUsageFrame）覆盖它。
+		domain.ProtocolConvertGeminiToMess: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToMess},
+		// resp / mess 客户端 → 上游 gemini 原生（spec resp-mess-to-gemini T3-1/T3-2）：
+		// 目标 FormatGemini ⇒ 走 caller_converted 的 gemini 传输分支
+		// （x-goog-api-key / alt=sse / 出网前剥离 model+stream / stripGeminiEnvelope），
+		// 与 chat_to_gemini 同一套编排。
+		domain.ProtocolConvertRespToGemini: &convertedCaller{p: p, dir: domain.ProtocolConvertRespToGemini},
+		domain.ProtocolConvertMessToGemini: &convertedCaller{p: p, dir: domain.ProtocolConvertMessToGemini},
 	}
 	p.codexImagesGenerations = &codexImagesCaller{p: p}
 	p.codexImagesEdits = &codexImagesCaller{p: p}
@@ -540,9 +567,39 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 // 传 mappedFor(reqModel, sel.Model)（既有语义不变），本地预选中拒绝传空。
 // buildLog 不再自行推断。u 传值（GC 削减 指针逃逸 1 alloc；零值 = 无用量）。
 // 统一计费模型（spec 2026-08-13）：image token 分量（ii/io，images 格式专用，
-// resp 路径恒 0）并入 Input/OutputTokens（TotalTokens 口径不变）；功能调用
+// resp 路径恒 0）并入 Input/OutputTokens；功能调用
 // 计数（calls = 图片张数：resp 检测旁路计数 先行 / images 格式直连与
 // codex 路径 data 数组长 / 流式 completed 事件数）落 CallCount（不入 TotalTokens）。
+//
+// **TotalTokens 的唯一计算点**（spec 2026-12-07-stats-cache-accounting D2/D3）：
+// 分解式（in/out 是函数体里的局部量）与下面的规范串等价，二者同值：
+//
+//	in, out := it + ii, ot + io
+//	TotalTokens = in + cr + cc + out
+//	            = (it + ii) + cr + cc + (ot + io)
+//	            = gross 输入分量（净输入 + 缓存读 + 缓存写）+ 输出分量
+//
+// 六种格式**同义**——anthropic/chat/responses 的 it 都是净额（Anthropic 语义
+// cache_read ∉ input_tokens；chat/responses 经 deductCacheTokens 归一），
+// 所以 gross 输入必须在这里补回 cr/cc；images 车道的 image token 分量（ii/io）
+// 已并入 in/out，随同一算式计入。上游下发的 `total_tokens` **一律不落库**
+// （usageTuple 无该字段：口径唯一 ⇒ 不存第二份真相）。历史行（2026-12-07 之前）
+// 按旧口径保留，**不回填**——读面存在跨期跳变，见 openapi 契约描述。
+//
+// **缓存分量的非负归一发生在 token 解析处**（spec 2026-12-07-stats-cache-backlog
+// D9，逆转上一单 D7 的钳点结论）：`usage_extract.go` 的四个读点——流式共用的
+// `usageFieldsFromInterval`（cr/cc）、`scanAnthropicUsageFrame` 的
+// `cache_read_input_tokens`（cr）、非流式的 `chatUsageFromResponse` 与
+// `responsesUsageFromResponse`（cr/cc）——读完即用 `clampCacheCount` 钳非负，**返回值就是
+// 钳后值**。`TotalTokens` 因此不含负缓存分量；本函数只做合成，**不**再钳 cr/cc
+// （第二处钳制会让日志面的语义与提取面分叉，并留下「日志=0、outcome 仍为负」
+// 的双份真相）。归一必须留在这里之前的原因：`AttemptOutcome.Validate()` 要求
+// token 分量 ≥0，chat 车道与 WS 轮在 `buildLog` 之前就会因负值返回错误而**整行
+// usage_logs 不落**（codex HTTP 的错误被丢弃，行照落但列仍为负）。钳制与落库
+// 同源 ⇒ 恒等式 `TotalTokens = InputTokens + CacheReadTokens +
+// CacheCreationTokens + OutputTokens` 在所有新行成立。计费与额度本就钳到同值
+// （`billing.CostFromResolvedCacheTTL` 入口按分量钳 0，额度只吃 `Cost`），
+// 成本零变化。（同函数仍钳 `cc1h` 与 `clampToolCounts`，不属此列。）
 //
 // 宿主工具调用（spec 2026-11-29 §4.1）：**唯一落值点**——
 //
@@ -559,11 +616,16 @@ func (p *Proxy) buildLog(reqID string, groupID, accountID int64, reqModel, mappe
 	// CacheCreationTokens 保持原始落值行为（u.cc 原样）；cc1h 是 cc 的子集，
 	// u.cc<0 时新列也不得为负。
 	cc1h := min(max(u.cc1h, 0), max(u.cc, 0))
+	// 同一子表达式只写一次：in/out 既是 InputTokens/OutputTokens 的落值，也是
+	// TotalTokens 算式的两个输入（零分配，纯局部量）。
+	in, out := u.it+u.ii, u.ot+u.io
 	return &domain.UsageLog{
 		RequestID: reqID, GroupID: groupID, AccountID: accountID,
 		Model: reqModel, MappedModel: mappedModel, Format: format, StatusCode: status, ErrorType: et,
-		LatencyMS:   time.Since(start).Milliseconds(),
-		InputTokens: u.it + u.ii, OutputTokens: u.ot + u.io, TotalTokens: u.tt,
+		LatencyMS: time.Since(start).Milliseconds(),
+		// TotalTokens 的唯一计算点（见本函数 doc）：gross 输入 + 输出。
+		InputTokens: in, OutputTokens: out,
+		TotalTokens:     in + u.cr + u.cc + out,
 		CacheReadTokens: u.cr, CacheCreationTokens: u.cc, CacheCreation1hTokens: cc1h,
 		CallCount:  u.calls + tools.Total(),
 		ImageCalls: u.calls,
@@ -918,10 +980,17 @@ func writeErr(w http.ResponseWriter, e *formatError) {
 
 // usageTuple 单次尝试的用量元组（统一计费模型输入）。字段逐项具名带注释——
 // 原名 it/ot/tt/cr/cc/ii/io 单字母连排，读者无从辨认，勿再吞回连排。
+//
+// **没有 total 字段**（spec 2026-12-07-stats-cache-accounting §2）：total 是
+// 派生量，唯一计算点在 buildLog（gross 输入 + 输出）。上游下发的 `total_tokens`
+// 一律丢弃——同列不同义的历史缺陷就是「透传 vs 自算」并存造成的。
 type usageTuple struct {
-	it int64 // input tokens（mess 侧为未含缓存的 input_tokens；resp 侧出口按 gross 归一）
+	// it 净额输入（mess 侧 = 未含缓存的 input_tokens；chat/responses 侧经
+	// deductCacheTokens 归一回净）。gross（含缓存读/写）只在 buildLog 合成 total
+	// 时用 cr/cc 还原；只有 protoconv **出站**的 resp input_tokens 是 gross
+	// （gross↔net 的协议口径段见 internal/protoconv/protoconv.go）。
+	it int64
 	ot int64 // output tokens
-	tt int64 // total tokens
 	cr int64 // cache read tokens（cache_read_input_tokens / cached_tokens；缺失 = 0）
 	cc int64 // cache write tokens（cache_creation_input_tokens / cache_write_tokens；缺失 = 0）
 	// cc1h 缓存写入中 1h TTL 的子集（spec 2026-12-01-cache-ttl-billing R1.7；
@@ -939,8 +1008,10 @@ type usageTuple struct {
 	tools domain.ToolCallCounts
 	// 图片生成分量（images 格式）：ii/io = image token 分量
 	// （input/output_tokens_details.image_tokens）；text token 分量恒 0——
-	// images 请求只计 image 分量。tt 含 image tokens 不含张数（
-	// quota 口径：张数不入 TotalTokens）。resp 检测路径 ii/io 恒 0（
+	// images 请求只计 image 分量。total 由 buildLog 按规范串
+	// `(it + ii) + cr + cc + (ot + io)` 合成（= gross 输入 + 输出；image tokens
+	// 计入、张数不计）；quota 口径：张数不入 TotalTokens。
+	// resp 检测路径 ii/io 恒 0（
 	// 实证 responses 路径无 image_tokens）。ii/io 由 buildLog 并入 in/out。
 	ii int64 // image input tokens 分量
 	io int64 // image output tokens 分量
@@ -972,16 +1043,19 @@ func (p *Proxy) recordStreamAbort(ctx context.Context, reqID string, groupID int
 	p.finish(sel, l)
 }
 
-func (p *Proxy) handleSelectError(w http.ResponseWriter, err error) {
+// handleSelectError 选号失败写出（format 是**客户端**协议：gemini 走 google
+// 信封、其余四格式原样 writeErr）。哨兵必须原样透传——`writeErr` 对
+// `errBodies` 的 pointer-keyed 预编码表查表，新建指针必 miss。
+func (p *Proxy) handleSelectError(w http.ResponseWriter, err error, format domain.RequestFormat) {
 	switch {
 	case errors.Is(err, api.ErrNoAvailable), errors.Is(err, api.ErrAttemptsExhausted):
 		w.Header().Set("Retry-After", "1")
-		writeErr(w, errTooMany)
+		writeGatewayTypeError(w, format, errTooMany)
 	case errors.Is(err, api.ErrPlanNotReady):
 		w.Header().Set("Retry-After", "1")
-		writeErr(w, &formatError{status: http.StatusServiceUnavailable, msg: selectErrorMessage(err)})
+		writeGatewayTypeError(w, format, &formatError{status: http.StatusServiceUnavailable, msg: selectErrorMessage(err)})
 	default:
-		writeErr(w, &formatError{status: statusFor(err), msg: selectErrorMessage(err)})
+		writeGatewayTypeError(w, format, &formatError{status: statusFor(err), msg: selectErrorMessage(err)})
 	}
 }
 

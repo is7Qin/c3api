@@ -28,6 +28,14 @@ func TestProtocolConvertDirectionMethods(t *testing.T) {
 		{"chat_to_mess", ProtocolConvertChatToMess, FormatOpenAIChat, FormatAnthropic},
 		{"mess_to_chat", ProtocolConvertMessToChat, FormatAnthropic, FormatOpenAIChat},
 		{"resp_to_chat", ProtocolConvertRespToChat, FormatOpenAIResponses, FormatOpenAIChat},
+		{"gemini_to_chat", ProtocolConvertGeminiToChat, FormatGemini, FormatOpenAIChat},
+		{"gemini_to_resp", ProtocolConvertGeminiToResp, FormatGemini, FormatOpenAIResponses},
+		{"gemini_to_mess", ProtocolConvertGeminiToMess, FormatGemini, FormatAnthropic},
+		// gemini 首次作为**上游**（spec chat-to-gemini）：客户端 chat、目标 gemini。
+		{"chat_to_gemini", ProtocolConvertChatToGemini, FormatOpenAIChat, FormatGemini},
+		// gemini 作为上游的另外两个源（spec resp-mess-to-gemini T3-1/T3-2）。
+		{"resp_to_gemini", ProtocolConvertRespToGemini, FormatOpenAIResponses, FormatGemini},
+		{"mess_to_gemini", ProtocolConvertMessToGemini, FormatAnthropic, FormatGemini},
 		{"off", ProtocolConvertOff, "", ""},
 		{"unknown", ProtocolConvert("bogus"), "", ""},
 		{"empty", ProtocolConvert(""), "", ""},
@@ -43,7 +51,7 @@ func TestProtocolConvertDirectionMethods(t *testing.T) {
 // 门禁（convCallers / Capability / openapi 同源）都会静默漏掉它。
 func TestAllProtocolConverts(t *testing.T) {
 	all := AllProtocolConverts()
-	require.Len(t, all, 6, "方向全集 = 4 既有 + 2 新增")
+	require.Len(t, all, 12, "方向全集 = 4 既有 + 2 新增 + gemini 3（T1/T2a/T2b）+ chat_to_gemini（spec chat-to-gemini）+ resp_to_gemini / mess_to_gemini（spec resp-mess-to-gemini T3-1/T3-2）")
 	seen := make(map[ProtocolConvert]struct{}, len(all))
 	for _, pc := range all {
 		require.True(t, pc.Valid(), "AllProtocolConverts 含非法方向 %q", pc)

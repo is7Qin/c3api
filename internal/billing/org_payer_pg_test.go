@@ -10,7 +10,7 @@ package billing
 // 搬到**真实装载 SQL**上：用户与组织真的同号（organization.id = user.id），
 // LoadBalances → 个人余额快照、LoadOrgWallets → 组织钱包快照，两个命名空间在真实
 // 数据形状下也必须隔离。判据：结算后的定向刷新 `SetOrg(orgID, balance)` 只动
-// 钱包条目，`BalanceOf(userID)` 逐毫分不变（A3 硬门）。
+// 钱包条目，`BalanceOf(userID)` 逐单位不变（A3 硬门）。
 
 import (
 	"context"

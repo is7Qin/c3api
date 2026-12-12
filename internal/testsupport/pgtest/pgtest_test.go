@@ -181,7 +181,7 @@ func TestCloneTopsUpDayPartitionsFromStaleTemplate(t *testing.T) {
 	// FK 指向 organizations / "groups"，而本夹具是手搭的分区表集合、没有这两张业务
 	// 基表 ⇒ 先建两张 **stub** 基表（只有被引用的 id 列，恰好满足 FK），再用测试自举
 	// 入口建它与它的历史分区。本用例只证明「克隆时补建当日分区」，业务表形状不在此
-	// 断言（0020 的分区父表形状由 Test0020UpDownSQLPinned + runner_pg_test 钉住）。
+	// 断言（0021 的分区父表形状由 Test0021UpDownSQLPinned + runner_pg_test 钉住）。
 	for _, stub := range []string{
 		`CREATE TABLE public.organizations (id bigint PRIMARY KEY)`,
 		`CREATE TABLE public."groups" (id bigint PRIMARY KEY)`,

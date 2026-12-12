@@ -164,23 +164,6 @@ column|orders|attnum=6|name=status|type=character varying|notnull=true|identity=
 column|orders|attnum=7|name=credit_milli|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|orders|attnum=8|name=pay_minor|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|orders|attnum=9|name=currency|type=character varying|notnull=true|identity=|generated=|collation=|default=
-column|org_group_assignments|attnum=1|name=org_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
-column|org_group_assignments|attnum=2|name=group_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
-column|org_group_assignments|attnum=3|name=price_multiplier|type=bigint|notnull=false|identity=|generated=|collation=|default=
-column|org_group_assignments|attnum=4|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
-column|org_group_assignments|attnum=5|name=updated_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
-column|org_members|attnum=1|name=org_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
-column|org_members|attnum=2|name=user_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
-column|org_members|attnum=3|name=role|type=character varying(16)|notnull=true|identity=|generated=|collation=|default='member'::character varying
-column|org_members|attnum=4|name=status|type=character varying(16)|notnull=true|identity=|generated=|collation=|default='active'::character varying
-column|org_members|attnum=5|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
-column|org_members|attnum=6|name=updated_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
-column|organizations|attnum=1|name=id|type=bigint|notnull=true|identity=d|generated=|collation=|default=
-column|organizations|attnum=2|name=name|type=character varying(64)|notnull=true|identity=|generated=|collation=|default=
-column|organizations|attnum=3|name=status|type=character varying(16)|notnull=true|identity=|generated=|collation=|default='active'::character varying
-column|organizations|attnum=4|name=created_by|type=bigint|notnull=true|identity=|generated=|collation=|default=
-column|organizations|attnum=5|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
-column|organizations|attnum=6|name=updated_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=now()
 column|payment_accounts|attnum=10|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
 column|payment_accounts|attnum=11|name=updated_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
 column|payment_accounts|attnum=1|name=id|type=bigint|notnull=true|identity=d|generated=|collation=|default=
@@ -559,18 +542,6 @@ constraint|keys|name=keys_users_keys|type=f|validated=true|def=FOREIGN KEY (user
 constraint|management_keys|name=management_keys_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|management_keys|name=management_keys_users_management_keys|type=f|validated=true|def=FOREIGN KEY (user_id) REFERENCES users(id)
 constraint|orders|name=orders_pkey|type=p|validated=true|def=PRIMARY KEY (id)
-constraint|org_group_assignments|name=org_group_assignments_group_fk|type=f|validated=true|def=FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE
-constraint|org_group_assignments|name=org_group_assignments_mult_range|type=c|validated=true|def=CHECK (((price_multiplier IS NULL) OR ((price_multiplier >= 0) AND (price_multiplier <= 100000))))
-constraint|org_group_assignments|name=org_group_assignments_org_fk|type=f|validated=true|def=FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE
-constraint|org_group_assignments|name=org_group_assignments_pkey|type=p|validated=true|def=PRIMARY KEY (org_id, group_id)
-constraint|org_members|name=org_members_org_fk|type=f|validated=true|def=FOREIGN KEY (org_id) REFERENCES organizations(id)
-constraint|org_members|name=org_members_pkey|type=p|validated=true|def=PRIMARY KEY (org_id, user_id)
-constraint|org_members|name=org_members_role_check|type=c|validated=true|def=CHECK (((role)::text = ANY ((ARRAY['owner'::character varying, 'member'::character varying])::text[])))
-constraint|org_members|name=org_members_status_check|type=c|validated=true|def=CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'removed'::character varying])::text[])))
-constraint|org_members|name=org_members_user_fk|type=f|validated=true|def=FOREIGN KEY (user_id) REFERENCES users(id)
-constraint|organizations|name=organizations_created_by_fk|type=f|validated=true|def=FOREIGN KEY (created_by) REFERENCES users(id)
-constraint|organizations|name=organizations_pkey|type=p|validated=true|def=PRIMARY KEY (id)
-constraint|organizations|name=organizations_status_check|type=c|validated=true|def=CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'disabled'::character varying])::text[])))
 constraint|payment_accounts|name=payment_accounts_pkey|type=p|validated=true|def=PRIMARY KEY (id)
 constraint|payment_channels|name=payment_channels_payment_accounts_channels|type=f|validated=true|def=FOREIGN KEY (account_id) REFERENCES payment_accounts(id) ON DELETE CASCADE
 constraint|payment_channels|name=payment_channels_pkey|type=p|validated=true|def=PRIMARY KEY (id)
@@ -682,11 +653,6 @@ index|order_user_id_id|table=orders|unique=false|primary=false|nkeyatts=2|indkey
 index|orders_out_trade_no_key|table=orders|unique=true|primary=false|nkeyatts=1|indkey=2|predicate=|options=|def=CREATE UNIQUE INDEX orders_out_trade_no_key ON public.orders USING btree (out_trade_no)
 index|orders_pkey|table=orders|unique=true|primary=true|nkeyatts=1|indkey=1|predicate=|options=|def=CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)
 index|orders_redemption_code_id_key|table=orders|unique=true|primary=false|nkeyatts=1|indkey=13|predicate=|options=|def=CREATE UNIQUE INDEX orders_redemption_code_id_key ON public.orders USING btree (redemption_code_id)
-index|org_group_assignments_pkey|table=org_group_assignments|unique=true|primary=true|nkeyatts=2|indkey=1 2|predicate=|options=|def=CREATE UNIQUE INDEX org_group_assignments_pkey ON public.org_group_assignments USING btree (org_id, group_id)
-index|org_members_active_user|table=org_members|unique=true|primary=false|nkeyatts=1|indkey=2|predicate=((status)::text = 'active'::text)|options=|def=CREATE UNIQUE INDEX org_members_active_user ON public.org_members USING btree (user_id) WHERE ((status)::text = 'active'::text)
-index|org_members_one_owner|table=org_members|unique=true|primary=false|nkeyatts=1|indkey=1|predicate=(((role)::text = 'owner'::text) AND ((status)::text = 'active'::text))|options=|def=CREATE UNIQUE INDEX org_members_one_owner ON public.org_members USING btree (org_id) WHERE (((role)::text = 'owner'::text) AND ((status)::text = 'active'::text))
-index|org_members_pkey|table=org_members|unique=true|primary=true|nkeyatts=2|indkey=1 2|predicate=|options=|def=CREATE UNIQUE INDEX org_members_pkey ON public.org_members USING btree (org_id, user_id)
-index|organizations_pkey|table=organizations|unique=true|primary=true|nkeyatts=1|indkey=1|predicate=|options=|def=CREATE UNIQUE INDEX organizations_pkey ON public.organizations USING btree (id)
 index|payment_accounts_key_key|table=payment_accounts|unique=true|primary=false|nkeyatts=1|indkey=2|predicate=|options=|def=CREATE UNIQUE INDEX payment_accounts_key_key ON public.payment_accounts USING btree (key)
 index|payment_accounts_pkey|table=payment_accounts|unique=true|primary=true|nkeyatts=1|indkey=1|predicate=|options=|def=CREATE UNIQUE INDEX payment_accounts_pkey ON public.payment_accounts USING btree (id)
 index|payment_channels_pkey|table=payment_channels|unique=true|primary=true|nkeyatts=1|indkey=1|predicate=|options=|def=CREATE UNIQUE INDEX payment_channels_pkey ON public.payment_channels USING btree (id)
@@ -778,7 +744,6 @@ sequence|groups_id_seq|type=bigint|start=1|increment=1|min=1|max=922337203685477
 sequence|keys_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=keys.id
 sequence|management_keys_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=management_keys.id
 sequence|orders_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=orders.id
-sequence|organizations_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=organizations.id
 sequence|payment_accounts_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=payment_accounts.id
 sequence|payment_channels_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=payment_channels.id
 sequence|price_entries_id_seq|type=bigint|start=1|increment=1|min=1|max=9223372036854775807|cache=1|cycle=false|owned=price_entries.id
@@ -817,9 +782,6 @@ table|groups|relkind=r|persistence=p|tablespace=|options=
 table|keys|relkind=r|persistence=p|tablespace=|options=
 table|management_keys|relkind=r|persistence=p|tablespace=|options=
 table|orders|relkind=r|persistence=p|tablespace=|options=
-table|org_group_assignments|relkind=r|persistence=p|tablespace=|options=
-table|org_members|relkind=r|persistence=p|tablespace=|options=
-table|organizations|relkind=r|persistence=p|tablespace=|options=
 table|payment_accounts|relkind=r|persistence=p|tablespace=|options=
 table|payment_channels|relkind=r|persistence=p|tablespace=|options=
 table|price_entries|relkind=r|persistence=p|tablespace=|options=

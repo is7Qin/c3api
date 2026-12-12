@@ -214,3 +214,34 @@ func TestFreezeOnRedisOutageThenRecover(t *testing.T) {
 			sa.ConsecutiveErrors == 0 && sb.ConsecutiveErrors == 0
 	}, 8*time.Second, 20*time.Millisecond, "恢复后自动续跳，双方 ≤ 数 tick 重新收敛 N=2")
 }
+
+// TestLiveMembers 钉住 LiveMembers 与心跳剪除的**同一口径**：只有 score 严格晚于
+// cutoff（now-memberTTL）的成员算活着。边界三条一起测（新鲜/恰好在 cutoff/早已过期）
+// ——`-migrate up` 的停机 preflight 靠它判「还有没有别人在跑」，偏一毫秒就会把
+// 「刚好过期」的旧 pod 当成活实例（拒绝升级）或把活实例当成已死（混合版本升级）。
+func TestLiveMembers(t *testing.T) {
+	mr, c := newTestRedis(t)
+	_ = mr
+
+	now := time.Date(2026, 8, 20, 10, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-memberTTL)
+	require.NoError(t, c.ZAdd(t.Context(), MembersKey, []redis.Z{
+		{Score: float64(now.UnixMilli()), Member: "fresh-a"},
+		{Score: float64(now.Add(-time.Second).UnixMilli()), Member: "fresh-b"},
+		// score 恰好等于 cutoff：tick 的 ZREMRANGEBYSCORE max 是闭区间 ⇒ 这一条会被
+		// 剪掉，因此它**不是**活成员。
+		{Score: float64(cutoff.UnixMilli()), Member: "on-the-edge"},
+		{Score: float64(cutoff.Add(-time.Millisecond).UnixMilli()), Member: "stale"},
+	}...).Err())
+
+	got, err := LiveMembers(t.Context(), c, now)
+	require.NoError(t, err)
+	require.Equal(t, []string{"fresh-a", "fresh-b"}, got,
+		"只有 score 严格晚于 now-memberTTL 的成员算活着（与 tick 的剪除口径一致）")
+
+	// 空集 = 「可以把实例缩到 0 了」的信号：键不存在时也不得报错（首次部署/键已过期）。
+	require.NoError(t, c.Del(t.Context(), MembersKey).Err())
+	got, err = LiveMembers(t.Context(), c, now)
+	require.NoError(t, err)
+	require.Empty(t, got, "键不存在 = 没有实例在跑，不是错误")
+}

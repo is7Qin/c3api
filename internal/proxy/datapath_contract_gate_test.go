@@ -52,10 +52,41 @@ const (
 	// 宿主工具计费性能精化（spec 2026-11-29 §4.10）：新增非测试源
 	// responses_frame.go（帧分类器唯一实现，纯字节判据、不碰 api.Selection/句柄）
 	// ⇒ 文件 56 → 57；契约/句柄位点不变。
-	datapathScanFiles     = 57
-	datapathContractSites = 94
-	datapathReleaseSites  = 39
-	datapathHandleCalls   = 51
+	// gemini 客户端面（spec gemini-client-chat §4.4/§4.2）：新增非测试源
+	// gemini.go（鉴权归一 + body 预处理 + 帧编码）与 errors_envelope.go（格式感知
+	// 信封的唯一写出层）⇒ 文件 57 → 59；两者都不碰 api.Selection/句柄，契约/句柄
+	// 位点不变。
+	// gemini 原生直通（spec gemini-native-passthrough §5.1 S1）：新增非测试源
+	// caller_gemini.go（原生直通调用器 + 唯一记录点）⇒ 文件 59 → 60；它带 3 个
+	// `*api.Selection` 形参位点（Call / geminiNativeBaseOutcome / reportGeminiOutcome）
+	// ⇒ 契约位点 94 → 97。租约释放仍走 pipeline 既有的 finish（caller 不直接持有
+	// 句柄）⇒ Release/句柄位点不变。
+	// gemini S2（spec gemini-native-passthrough §5.4）：新增非测试源
+	// gemini_models.go（models.list / models.get）⇒ 文件 60 → 61。它只读调度器快照
+	// （与 /v1/models 共用 models.go 的 lookupGroupModels），**不碰 api.Selection /
+	// 句柄** ⇒ 契约/Release/句柄位点不变；`:countTokens`（S2 第一半）落在既有
+	// caller_gemini.go 内，用 `defer leaseGuard(sel)`（既有函数，不新增形参位点）。
+	// P6 修复轮（B-I3）：`reportGeminiOutcome` 与 `reportChatOutcome` 的逐行同构体抽成
+	// 共用 `reportFormatOutcome`（caller_chat_outcome.go，带 `format` 形参）⇒ 新增 1 个
+	// `*api.Selection` 形参位点（97 → 98）；两个薄包装各自仍带 1 个位点，故净增 1。
+	// 不新增文件（共用体落在既有的 caller_chat_outcome.go）⇒ 扫描文件数仍 61；
+	// 租约/句柄调用面零变化。
+	// backlog-cleanup-2 S1（`:countTokens` 走 failover 骨架）：新增
+	// `geminiCountTokensAttempt.call`（`caller_gemini.go`，`upstreamAttempt` 的
+	// `call` 单方法）⇒ 再 +1 个 `*api.Selection` 形参位点（98 → 99）。attempt 只读
+	// `sel`（凭据/模板/租约都由骨架持有），不新增 `...HandleOrDetached()` 调用、
+	// 也不持有句柄 ⇒ Release/句柄位点不变；首个 sel 的释放仍是入口的
+	// `defer leaseGuard(sel)`，每跳由骨架自己 Release（既有两个位点不变）。
+	// 不新增文件（attempt/sink 都在既有的 caller_gemini.go）⇒ 扫描文件数仍 61。
+	// A/B 修复轮（阻塞 2）：`geminiCountTokensAttempt.call` 的三个终态出口各补一次
+	// `sel.HandleOrDetached().Release()`（并发槽归还；首跳仍由入口的 `defer
+	// leaseGuard(sel)` 兜底，`Release` 幂等 ⇒ 重复是 no-op）⇒ Release 位点 39 → 42、
+	// 句柄调用 51 → 54。形参位点不变（attempt 本来就是唯一读点）⇒ 契约位点仍 99；
+	// 无新文件 ⇒ 扫描文件数仍 61。
+	datapathScanFiles     = 61
+	datapathContractSites = 99
+	datapathReleaseSites  = 42
+	datapathHandleCalls   = 54
 	datapathContractFloor = 84 // V0 下限
 	datapathReleaseFloor  = 33 // V0 下限
 )

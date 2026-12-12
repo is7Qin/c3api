@@ -51,12 +51,18 @@ const (
 
 // Defines values for GroupProtocolConvert.
 const (
-	ChatToMess GroupProtocolConvert = "chat_to_mess"
-	ChatToResp GroupProtocolConvert = "chat_to_resp"
-	MessToChat GroupProtocolConvert = "mess_to_chat"
-	MessToResp GroupProtocolConvert = "mess_to_resp"
-	RespToChat GroupProtocolConvert = "resp_to_chat"
-	RespToMess GroupProtocolConvert = "resp_to_mess"
+	ChatToGemini GroupProtocolConvert = "chat_to_gemini"
+	ChatToMess   GroupProtocolConvert = "chat_to_mess"
+	ChatToResp   GroupProtocolConvert = "chat_to_resp"
+	GeminiToChat GroupProtocolConvert = "gemini_to_chat"
+	GeminiToMess GroupProtocolConvert = "gemini_to_mess"
+	GeminiToResp GroupProtocolConvert = "gemini_to_resp"
+	MessToChat   GroupProtocolConvert = "mess_to_chat"
+	MessToGemini GroupProtocolConvert = "mess_to_gemini"
+	MessToResp   GroupProtocolConvert = "mess_to_resp"
+	RespToChat   GroupProtocolConvert = "resp_to_chat"
+	RespToGemini GroupProtocolConvert = "resp_to_gemini"
+	RespToMess   GroupProtocolConvert = "resp_to_mess"
 )
 
 // Defines values for GroupVisibility.
@@ -114,6 +120,7 @@ const (
 // Defines values for RequestFormat.
 const (
 	Anthropic         RequestFormat = "anthropic"
+	Gemini            RequestFormat = "gemini"
 	OpenaiChat        RequestFormat = "openai-chat"
 	OpenaiImages      RequestFormat = "openai-images"
 	OpenaiResponses   RequestFormat = "openai-responses"
@@ -179,7 +186,7 @@ type BalanceWarningThresholdResponse struct {
 
 // BalanceWarningThresholdUpdate defines model for BalanceWarningThresholdUpdate.
 type BalanceWarningThresholdUpdate struct {
-	// BalanceWarningThreshold 阈值 USD；0 = 关闭；内部毫分存储（1 USD = 100,000 毫分）
+	// BalanceWarningThreshold 阈值 USD；0 = 关闭；内部单位存储（1 USD = 1,000,000,000 单位（1e-9 USD））
 	BalanceWarningThreshold float64 `json:"balance_warning_threshold"`
 }
 
@@ -417,7 +424,7 @@ type Group struct {
 	Visibility       *GroupVisibility  `json:"Visibility,omitempty"`
 }
 
-// GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
+// GroupProtocolConvert 分组级协议转换方向（只补差，网关 internal/protoconv 消费）：chat_to_resp = 客户端 chat → 模板 resp；mess_to_resp = anthropic messages → resp；resp_to_mess = resp → anthropic messages；chat_to_mess = chat → anthropic messages；mess_to_chat = anthropic messages → chat；resp_to_chat = resp → chat；gemini_to_chat = Gemini 原生协议（/v1beta/models/{model}:generateContent）→ chat；gemini_to_resp = Gemini 原生协议 → OpenAI Responses；gemini_to_mess = Gemini 原生协议 → anthropic messages；chat_to_gemini = chat → Gemini 原生协议（v1beta GenerateContent，gemini 作为**上游**）；resp_to_gemini = OpenAI Responses → Gemini 原生协议；mess_to_gemini = anthropic messages → Gemini 原生协议。off 不在枚举内——不转换 = 空数组（见 protocol_convert 字段说明）。方向是否可用还取决于网关能力表（未 GA 的方向配置即 400）
 type GroupProtocolConvert string
 
 // GroupVisibility defines model for GroupVisibility.
@@ -437,10 +444,10 @@ type Key struct {
 	MaxConcurrency *int    `json:"MaxConcurrency,omitempty"`
 	Name           *string `json:"Name,omitempty"`
 
-	// Quota 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+	// Quota 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
 	Quota *int64 `json:"Quota,omitempty"`
 
-	// QuotaUsed 已消耗计费金额（毫分；后扣；无额度 key 恒 0）
+	// QuotaUsed 已消耗计费金额（单位 ÷1e9 → USD；后扣；无额度 key 恒 0）
 	QuotaUsed *int64     `json:"QuotaUsed,omitempty"`
 	Status    *KeyStatus `json:"Status,omitempty"`
 	UpdatedAt *time.Time `json:"UpdatedAt,omitempty"`
@@ -458,7 +465,7 @@ type KeyCreate struct {
 	MaxConcurrency *int   `json:"max_concurrency,omitempty"`
 	Name           string `json:"name"`
 
-	// Quota 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+	// Quota 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
 	Quota *int64 `json:"quota,omitempty"`
 }
 
@@ -478,7 +485,7 @@ type KeyUpdate struct {
 	MaxConcurrency *int    `json:"max_concurrency,omitempty"`
 	Name           *string `json:"name,omitempty"`
 
-	// Quota 累计最终计费金额上限（毫分，1 USD = 100,000 毫分）；0 = 不限
+	// Quota 累计最终计费金额上限（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；0 = 不限
 	Quota  *int64     `json:"quota,omitempty"`
 	Status *KeyStatus `json:"status,omitempty"`
 }
@@ -694,16 +701,20 @@ type StatTTFTSummarySource string
 type StatTrendPoint struct {
 	BucketTime          *time.Time `json:"BucketTime,omitempty"`
 	CacheCreationTokens *int64     `json:"CacheCreationTokens,omitempty"`
-	CacheReadTokens     *int64     `json:"CacheReadTokens,omitempty"`
-	CallCount           *int64     `json:"CallCount,omitempty"`
 
-	// Cost 成本 USD（毫分 /1e5）
-	Cost         *float64 `json:"Cost,omitempty"`
-	ErrorCount   *int64   `json:"ErrorCount,omitempty"`
-	InputTokens  *int64   `json:"InputTokens,omitempty"`
-	OutputTokens *int64   `json:"OutputTokens,omitempty"`
+	// CacheReadTokens 缓存读命中 token；缓存命中率 = CacheReadTokens / (InputTokens + CacheReadTokens + CacheCreationTokens)
+	CacheReadTokens *int64 `json:"CacheReadTokens,omitempty"`
+	CallCount       *int64 `json:"CallCount,omitempty"`
 
-	// RawCost 原始成本 USD（毫分 /1e5）
+	// Cost 成本 USD（单位 ÷1e9）
+	Cost       *float64 `json:"Cost,omitempty"`
+	ErrorCount *int64   `json:"ErrorCount,omitempty"`
+
+	// InputTokens 净额输入（不含缓存读/写）——不是总输入；总输入（gross）= InputTokens + CacheReadTokens + CacheCreationTokens，缓存命中率分母即它三者之和
+	InputTokens  *int64 `json:"InputTokens,omitempty"`
+	OutputTokens *int64 `json:"OutputTokens,omitempty"`
+
+	// RawCost 原始成本 USD（单位 ÷1e9）
 	RawCost      *float64 `json:"RawCost,omitempty"`
 	RequestCount *int64   `json:"RequestCount,omitempty"`
 
@@ -711,7 +722,9 @@ type StatTrendPoint struct {
 	TTFTAvgMS *float64 `json:"TTFTAvgMS,omitempty"`
 
 	// TTFTMaxMS TTFT 最大毫秒
-	TTFTMaxMS   *int64 `json:"TTFTMaxMS,omitempty"`
+	TTFTMaxMS *int64 `json:"TTFTMaxMS,omitempty"`
+
+	// TotalTokens 日桶内 usage_stats 离线聚合的 total_tokens 之和。聚合行口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens *int64 `json:"TotalTokens,omitempty"`
 }
 
@@ -756,7 +769,7 @@ type StatsKindCapabilityStorages string
 
 // TempBalanceRow defines model for TempBalanceRow.
 type TempBalanceRow struct {
-	// AmountUsd 金额 USD（毫分 /1e5；1 USD = 100,000 毫分）
+	// AmountUsd 金额 USD（单位 ÷1e9；1 USD = 1,000,000,000 单位（1e-9 USD））
 	AmountUsd float64 `json:"amount_usd"`
 
 	// ExpiresAt 到期时间；null = 永久额度
@@ -771,13 +784,13 @@ type TempBalanceRow struct {
 type TempBalancesResponse struct {
 	Rows []TempBalanceRow `json:"rows"`
 
-	// TotalUsd 有效额度合计 USD（毫分 Σ /1e5；0 = 无有效额度）
+	// TotalUsd 有效额度合计 USD（单位 Σ ÷1e9；0 = 无有效额度）
 	TotalUsd float64 `json:"total_usd"`
 }
 
 // User defines model for User.
 type User struct {
-	// Balance 余额 USD（浮点；内部存储毫分——1 USD = 100,000 毫分，API 边界换算）
+	// Balance 余额 USD（浮点；内部存储单位——1 USD = 1,000,000,000 单位（1e-9 USD），API 边界换算）
 	Balance        *float64    `json:"Balance,omitempty"`
 	CreatedAt      *time.Time  `json:"CreatedAt,omitempty"`
 	Email          *string     `json:"Email,omitempty"`
@@ -888,7 +901,7 @@ type UserGroup struct {
 
 // UserKeyUsage 我的某个 key 的窗口汇总（key 集合只来自当前用户名下的 key——越权在构造上不可能）。
 type UserKeyUsage struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost        int64 `json:"cost"`
 	Errors      int64 `json:"errors"`
 	InputTokens int64 `json:"input_tokens"`
@@ -903,7 +916,7 @@ type UserKeyUsage struct {
 
 // UserKeyUsageDay 我的 key 用量的逐日一行（全部 key 合计；UTC 日历日）。
 type UserKeyUsageDay struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost int64 `json:"cost"`
 
 	// Day UTC 日历日（当天 00:00:00Z）
@@ -918,7 +931,7 @@ type UserKeyUsageDay struct {
 // UserKeyUsageReport 我的 key 用量报表（GET /api/user/stats/keys，P5）。数据源 = 既有 `usage_entity_stats` 的 `entity_type='key'` 桶（零 DDL、零新基数；K16-②）。 窗口上限 = 运行时 `usage.stats_retention_days`（K17；超出 ⇒ 400 + max_days）。
 // key 列表上限 200（`MaxStatsListLimit`，单用户 key 数本身无上限）： `keys_total` = 该用户名下 key 总数、`keys_truncated = keys_total > len(keys)`。 超出部分是**显式截断**（前端提示），禁止静默少算。
 type UserKeyUsageReport struct {
-	// Cost 计费成本（毫分）
+	// Cost 计费成本（单位）
 	Cost int64 `json:"cost"`
 
 	// Daily 逐日明细（UTC 日历日升序；无用量的日子不出现）
@@ -1012,7 +1025,7 @@ type UserUsageLog struct {
 	// ClientIP 客户端 IP（CF-Connecting-IP / True-Client-IP / X-Real-IP 按序识别；无则 RemoteAddr 剥端口）；空 = 无
 	ClientIP *string `json:"ClientIP,omitempty"`
 
-	// Cost 计费成本（毫分，1 USD = 100,000 毫分）；错误请求（402/4xx）为 0
+	// Cost 计费成本（单位，1 USD = 1,000,000,000 单位（1e-9 USD））；错误请求（402/4xx）为 0
 	Cost        *int64         `json:"Cost,omitempty"`
 	CreatedAt   *time.Time     `json:"CreatedAt,omitempty"`
 	ErrorType   *ErrorType     `json:"ErrorType,omitempty"`
@@ -1031,30 +1044,32 @@ type UserUsageLog struct {
 	// Overdraft 本次扣费透支（余额不足扣为负余额）
 	Overdraft *bool `json:"Overdraft,omitempty"`
 
-	// PriceCacheCreation1hMillis 1h 缓存写单价快照（每 M token 毫分，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
+	// PriceCacheCreation1hMillis 1h 缓存写单价快照（每 M token 单位，未打折的价表解析值）；null = 本行无 1h 用量或价表未发布 1h 价（成本已回退 5m 价）；0 = 手工显式免费
 	PriceCacheCreation1hMillis *int64 `json:"PriceCacheCreation1hMillis"`
 
-	// PriceCacheCreationMillis 缓存写单价快照（每 M token 毫分）；null = 该请求无缓存写或无缓存价
+	// PriceCacheCreationMillis 缓存写单价快照（每 M token 单位）；null = 该请求无缓存写或无缓存价
 	PriceCacheCreationMillis *int64 `json:"PriceCacheCreationMillis"`
 
-	// PriceCacheReadMillis 缓存读单价快照（每 M token 毫分）；null = 该请求无缓存读或无缓存价
+	// PriceCacheReadMillis 缓存读单价快照（每 M token 单位）；null = 该请求无缓存读或无缓存价
 	PriceCacheReadMillis *int64 `json:"PriceCacheReadMillis"`
 
-	// PriceInputMillis 输入单价快照（每 M token 毫分，1 USD = 100,000 毫分；pricing 同款单位）；null = 未计费路径
+	// PriceInputMillis 输入单价快照（每 M token 单位，1 USD = 1,000,000,000 单位（1e-9 USD）；pricing 同款单位）；null = 未计费路径
 	PriceInputMillis *int64 `json:"PriceInputMillis"`
 
-	// PriceOutputMillis 输出单价快照（每 M token 毫分）；null = 未计费路径
+	// PriceOutputMillis 输出单价快照（每 M token 单位）；null = 未计费路径
 	PriceOutputMillis *int64 `json:"PriceOutputMillis"`
 
-	// PricePerCallMillis 按单元价**生效均价**快照（毫分/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
+	// PricePerCallMillis 按单元价**生效均价**快照（单位/单元——search 每次 / 图片每张 / 工具每次；per-call 计费不走 /1e6 除法）；null = 无按单元分量（含多类工具全部无价）
 	PricePerCallMillis *int64 `json:"PricePerCallMillis"`
 
-	// RawCost 原始成本（毫分，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
+	// RawCost 原始成本（单位，乘倍率前——免费组 cost=0 但 raw 有值，实际消耗口径）；bill 未装配/无价防御路径恒 0
 	RawCost   *int64  `json:"RawCost,omitempty"`
 	RequestID *string `json:"RequestID,omitempty"`
 
 	// TTFTMS 首 token 时间毫秒（流式首 chunk 采集）；非流式/失败/无首 token 路径 = null
-	TTFTMS      *int64 `json:"TTFTMS"`
+	TTFTMS *int64 `json:"TTFTMS"`
+
+	// TotalTokens 口径 = 输入 + 缓存读 + 缓存写 + 输出（gross 输入 + 输出）；2026-12-07 之前的历史行按旧口径（部分格式为净输入+输出），不回填
 	TotalTokens *int64 `json:"TotalTokens,omitempty"`
 
 	// UserID 鉴权归属用户；0 = 无

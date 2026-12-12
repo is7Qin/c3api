@@ -146,6 +146,16 @@ export class ApiClient {
       `/templates/${id}/ext${opts?.confirm ? `?confirm=${encodeURIComponent(opts.confirm)}` : ''}`,
       { method: 'PUT', body: JSON.stringify(b) },
     )
+  // —— 上游模型目录（只读预览；不落库）——
+  // 已存账号路径：用该模板下已保存账号的密钥（服务端选号，前端不传任何 base_url/key）。
+  // **该 op 契约里没有请求体，服务端不读 body**：这里发 `{}` 只为与其它 POST 调用
+  // 形状一致（不是解码要求——只有预览那个 `POST /templates/upstream-models` 走
+  // `decodeBody` 严格解码）。
+  fetchTemplateUpstreamModels = (id: number) =>
+    this.request<components['schemas']['UpstreamModelsResponse']>(`/templates/${id}/upstream-models`, { method: 'POST', body: '{}' })
+  // 预览路径：现填 base_url + key（key 只活在这一条请求体里，服务端不落库、不回显）。
+  fetchUpstreamModels = (b: components['schemas']['UpstreamModelsPreviewBody']) =>
+    this.request<components['schemas']['UpstreamModelsResponse']>('/templates/upstream-models', { method: 'POST', body: JSON.stringify(b) })
   // —— 账号 ——
   listAccounts = (p?: AccountListParams) => this.request<components['schemas']['AccountListResponse']>('/accounts', { params: toQuery(p) })
   // 单查（同上：选择器名字回显；404 只是名字未知，不是删除证据）。

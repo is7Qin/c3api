@@ -33,7 +33,7 @@ type OrgFundMember struct {
 }
 
 // OrgWallet 组织钱包行（org_wallets，**每组织恒有一行**——迁移回填 + 建组织同事务
-// 插入；缺行只剩数据损坏一种可能）。金额单位一律毫分。
+// 插入；缺行只剩数据损坏一种可能）。金额单位一律单位。
 //
 // balance/receivables 由 DB CHECK 保证 >= 0（不透支是结构约束，不是校验）；
 // settled_cost_total 是封账累加器（只增），对账主判据用它而不是 Σusage_logs.cost
