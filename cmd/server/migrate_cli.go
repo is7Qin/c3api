@@ -349,9 +349,9 @@ func runMigrateVerify(ctx context.Context, db *sql.DB) int {
 	fmt.Printf("db_head=%04d db_contract=%04d binary_head=%04d binary_contract=%04d required=%04d mode=%s\n",
 		verdict.DBHead, verdict.DBContract, verdict.BinaryHead, verdict.BinaryContract, migrate.RequiredVersion, decision.Mode)
 	if len(verdict.Ahead) > 0 {
-		// 别断言「expand-only 兼容」：ahead 里可能是停机型数据迁移（见 migrate.Decide 的
-		// aheadZeroInstanceVersions），那种情况下「兼容」是错的信号，细节由下一段的
-		// `decision.Warnings` 给出（它会明确否认 expand-only）。
+		// 别断言「expand-only 兼容」：ahead 里可能是停机型数据迁移（0016 这类），那时
+		// 「兼容」是错的信号——但本层判不出来（不知道领先的版本改了什么），所以只报事实，
+		// 风险与处置写在 deploy/helm/README.md 的「Rollback prohibition」。
 		fmt.Printf("WARN: database is ahead of this binary: versions %v\n", verdict.Ahead)
 	}
 	for _, warning := range decision.Warnings {

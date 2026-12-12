@@ -131,12 +131,18 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
      `needsZeroInstances` 这个概念**，而 `Decide`（`migrate.go`）只在「库落后于二进制」
      时判 readonly；`db_head > binary_head` 恰恰是它**故意放行**的 k8s 回退态
      （WARN + `/readyz` 绿）。又因 0016 无 DDL，**没有任何 42703/checksum 报错能拦** ⇒
-     旧二进制照常把每个金额列读成 1/10000。唯一判据是启动日志
-     `schema gate: …` 行的 `db_head=16` / `binary_head=15` / `binary_required=15`
-     （`cmd/server/wiring_infra.go`；本分支起的二进制还会在 `detail` 里把
-     「serving on the expand-only guarantee」换成 **"this is NOT the expand-only
-     case"**，`Decide` 的 `aheadZeroInstanceVersions` 判 (binary_head, db_head] 是否含
-     停机型版本）——但那对**已在跑的旧二进制无效**，只是给将来同类迁移留正确信号。
+     旧二进制照常把每个金额列读成 1/10000。**唯一判据是启动日志那一行**：
+
+     ```json
+     {"level":"warn","msg":"schema gate: serving on the expand-only guarantee","detail":"database schema head 16 is ahead of this binary's head 15 (contract watermarks equal: 13); serving on the expand-only guarantee"}
+     ```
+     （旧二进制只打 `msg` + 一个 `detail` 串——`logx` 是 JSON 编码，没有别的字段。
+     **本分支起**这条日志额外带 `db_head`/`binary_head`/`binary_required` 结构化字段，
+     但那对已在跑的旧二进制无效。）
+     **为什么不做代码层信号**：`Decide` 判不出「库领先的版本是纯 expand 还是停机型
+     数据迁移」——不知道那个版本就意味着不知道它改了什么；而已经跑在错单位数据上的
+     那一版二进制更不可能被将来的代码救。所以控制点是发布/回滚顺序本身
+     （`deploy/helm/README.md` 的 Rollback prohibition + 本节），不是运行期检查。
      处置：立刻缩 0 → `-migrate down` → 旧镜像；或直接上新镜像。
   8. **down** 同表同列 `/10000`：整数截断是**声明过的**损失（`ROLLBACK DROPS:` 行写明），
      只用于回滚到旧二进制且同样要求停机；`supplier_settlements`/`supplier_frozen_chunks`
