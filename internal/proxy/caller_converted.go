@@ -19,6 +19,7 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/protoconv"
 	"github.com/is7qin/c3api/internal/rule"
+	"github.com/is7qin/c3api/pkg/logx"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -86,6 +87,16 @@ func needsTerminal(client domain.RequestFormat, target domain.RequestFormat, dir
 func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
 	p := c.p
 	client, target := clientAndTargetOf(c.dir)
+	// 车道可观测（spec gemini-native-passthrough §5.2）：gemini 客户端面走的是
+	// **转换**车道（组里没有可用 gemini 模板，原生直通选号失败后才兜底到这里），
+	// 与 caller_gemini.go 的 `gemini_lane=native` 成对。字段值由 `geminiLane`
+	// 唯一格式化；只对 gemini 客户端记，其余 9 个方向的日志面零变化。
+	if client == domain.FormatGemini {
+		p.log.Debug("gemini converted call",
+			logx.String("gemini_lane", geminiLane(false)),
+			logx.String("gemini_action", geminiAction(stream)),
+			logx.String("protocol_convert", string(c.dir)))
+	}
 	opTag := convertedOpTag(c.dir)
 	// 转换路径按目标上游协议记录用量和质量，响应再反向转换回客户端协议。
 	// codex 凭证分流：目标协议 = openai-responses 且账号为 codex 类型 → 上游走

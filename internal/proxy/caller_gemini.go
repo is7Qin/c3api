@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package proxy
+
+import (
+	"context"
+	"encoding/hex"
+	"net/http"
+	"time"
+
+	"github.com/tidwall/gjson"
+
+	"github.com/is7qin/c3api/internal/api"
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/rule"
+	"github.com/is7qin/c3api/pkg/logx"
+	"github.com/is7qin/c3api/pkg/sserelay"
+)
+
+// geminiNativeCaller 是 gemini **原生直通**的 UpstreamCaller（spec
+// gemini-native-passthrough §5.1 S1）：客户端说 Gemini 原生协议 + 组里有可用
+// gemini 模板 ⇒ 零转换直通，不经过 internal/protoconv。
+//
+// 与 convertedCaller 的分工（**不要合并**）：
+//   - 本文件只做「读后（已由 readGeminiFormatBody 完成）→ 出网 → 原样写出 →
+//     用量/日志/失败分类」，复用既有唯一实现；
+//   - 三条既有唯一实现的复用点（禁在这里复制）：
+//     1. 请求体后处理 `readGeminiFormatBody`（模型 URL 注入 + 重复顶层键硬门）；
+//     2. 出网面 `geminiUpstreamPath` / `stripGeminiEnvelope` / `x-goog-api-key`
+//     （与 T3 的三个 gemini 上游方向同一份）；
+//     3. 用量 `geminiUsage`（唯一提取实现；净额 `prompt-cached`、输出含 thoughts）、
+//     帧编码 `geminiFrameWriter`（两种编码的唯一写出点）、错误帧
+//     `geminiWriteStreamError`。
+//
+// 车道优先级沿用既有语义（`caller.go` 直连优先、`convertedRoute` 只补差）：
+// 本调用器注册进 `p.callers[domain.FormatGemini]` 就有资格被选中，**不新增第二套
+// 优先级判定**。车道差异只经 debug 字段 `gemini_lane` 表达（`gemini.go` 的
+// `geminiLane` 是唯一格式化点，spec §5.2）。
+type geminiNativeCaller struct{ p *Proxy }
+
+func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
+	p := c.p
+	// 车道可观测（spec §5.2）：唯一格式化函数 + 每个调用器各调用一次。
+	// 只记动作词与车道，不记模型/凭据（凭据永不出日志）。
+	p.log.Debug("gemini native call",
+		logx.String("gemini_lane", geminiLane(true)),
+		logx.String("gemini_action", geminiAction(stream)))
+	// 客户端请求模型：URL 的 `{model}` 已由 readGeminiFormatBody 注入 body（单键）。
+	reqModel := gjson.GetBytes(body, "model").String()
+
+	if stream {
+		ctx, cancel := context.WithTimeoutCause(ctx, p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout)
+		defer cancel()
+		// 出网顺序与 T3 的三个 gemini 上游方向逐条一致：bodyPatch → 剥离 → 出栈。
+		// 模型在 URL、流式在 URL 动作 ⇒ 出网体不得带 model/stream（A1/A5）。
+		streamBody := stripGeminiEnvelope(p.bodyPatch(sel, patchKeyGemini, body))
+		// 上游恒 `alt=sse`：客户端编码（`data:` 行 vs JSON 数组）与上游无关，
+		// 由 geminiFrameWriter 唯一决定（spec §5.1.4）。
+		resp, err := p.clients.RawPost(ctx, sel.TemplateID, sel.BaseURL,
+			geminiUpstreamPath(sel.CredentialType, sel.Upstream, sel.Model, true),
+			"x-goog-api-key", cred, streamBody, r.Header, sel.Egress.HTTP(),
+			headerDecorator(sel, patchKeyGemini, cred))
+		if err != nil {
+			return statusOf(err), upstreamBody(err), false, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			rb := readUpstreamBody(resp)
+			resp.Body.Close()
+			// 2xx-非-200 归一 502 再交 pipeline（attempt_outcome 拒绝 ResultFailed+2xx）。
+			return streamUpstreamStatus(resp.StatusCode), rb, false, nil
+		}
+		gw := geminiFrameWriter{array: !geminiAltSSE(r)}
+		if gw.array {
+			w.Header().Set("Content-Type", "application/json")
+		} else {
+			writeSSEHeaders(w)
+		}
+		// 数组模式必须关通用保活（`: keepalive` 会破坏 JSON），与转换车道的
+		// `geminiStreamInterval` 同一决议函数。
+		out := sserelay.NewOutput(w, geminiStreamInterval(p.cfg.StreamKeepaliveInterval, gw.array),
+			sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
+		defer out.Release()
+		// gemini 的 usageMetadata 是**累计值快照**：逐字段 presence 覆盖（T3-0
+		// 冻结口径），缺失键保持——不能用"对象存在"当开关。
+		var gusage geminiUsageFields
+		// TTFT（首 token 毫秒）：首个 SSE 帧到达时间，写出前 seam 记录。
+		var ttft *int64
+		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
+			Output: out,
+			// 流内错误载荷 = 本流失败（与其余车道同一判据：gemini 错误信封是
+			// `{"error":{…}}`，命中即停流，不当作普通帧转发）。
+			FailOnErrorPayload: true,
+			// **不传 cfg.Terminal**（spec A4）：原生路径不合成任何终态帧。终态
+			// 就是上游 EOF；数组模式的收尾 `]` 是**帧外框**，见下方显式补写。
+			// Mapper 是恒等的——payload 字节原样交给 geminiFrameWriter 编码
+			// （不改写 modelVersion：直通=字节级，A1/A2/A4）。
+			Mapper: func(ev sserelay.Event) ([]byte, bool) { return gw.frame(ev.Data), false },
+			OnEvent: func(ev sserelay.Event) {
+				if ttft == nil {
+					ms := time.Since(start).Milliseconds()
+					ttft = &ms
+				}
+				gusage.merge(geminiUsage(ev.Data))
+			},
+		})
+		resp.Body.Close()
+		if err == nil {
+			// 干净 EOF：数组模式的 `]` 与首 `[`、帧间 `,` 同层，是**帧外框**而不是
+			// 终态帧。没有 Terminal 钩子之后这一步归调用器自己补（spec §5.1.5 /
+			// 评审 R1）。`closeArrayIfNeeded` 自带写 + flush，并以 `g.open` 为门 ⇒
+			// 零帧流不产孤立括号；`closed` 位保证与错误出口不会各写一次。
+			gw.closeArrayIfNeeded(out)
+		}
+		it, ot, cr := gusage.tuple()
+		// gemini 上游没有缓存写（cc）/宿主工具（calls/tools）信号：显式零值。
+		u := usageTuple{it: it, ot: ot, cr: cr, cc: 0, cc1h: 0, calls: 0, tools: domain.ToolCallCounts{}}
+		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr}
+		if ttft != nil {
+			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
+		}
+		base := mergeDispatchBase(ctx, geminiNativeBaseOutcome(groupID, sel, reqID, reqModel, start))
+		if err != nil {
+			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交
+			// 写客户端协议的 error 帧。**不新造退出判定**，与 chat 原生车道同源。
+			exit := classifyStreamExit(ctx, out, err, usage, ttft)
+			if exit == streamExitUncommitted {
+				// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；
+				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
+				return statusOf(err), nil, false, markGatewayBudget(ctx, err)
+			}
+			// 已提交 / 写失败：唯一归因只在这里算一次（§3 序 0a–0c + 1–5）。
+			f := streamFailureOf(ctx, exit, err)
+			// 交付事实快照（必须在补写错误帧之前）：补写失败会把 WriteFailed
+			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
+			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
+			if exit != streamExitClientCancel && out.Committed() {
+				// gemini 客户端的错误帧**必须**经 gw 编码（数组模式还要闭合 `]`）：
+				// 唯一写出点是 geminiWriteStreamError，不是 writeClientStreamError。
+				geminiWriteStreamError(out, &gw, streamErrMessage(err), geminiErrorStatus(f))
+			}
+			// 中止/失败都保留已采集的 usage/TTFT（成功请求丢日志防线）。
+			outcome := chatOutcomeForAbort(base, framesSent, u, ttft, exit == streamExitClientCancel)
+			p.reportGeminiOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, f,
+				commitStateFor(framesSent, writeFailed, clientEnded(exit, f)))
+			return 0, nil, true, nil
+		}
+		// 流式成功：TTFT + 已聚合 usage 经 typed outcome 统一记录（恰一次）。
+		outcome := chatOutcomeForSuccess(base, ttft, u)
+		p.reportGeminiOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, streamFailure{}, outcome.Commit)
+		return 200, nil, true, nil
+	}
+
+	// 非流式：唯一的非流出栈 `p.rawJSON`（保住 UpstreamTimeout 与
+	// markGatewayBudget 归类，spec §5.1.2）。出网顺序同上：bodyPatch → 剥离 → 出栈。
+	upBody := stripGeminiEnvelope(p.bodyPatch(sel, patchKeyGemini, body))
+	data, code, errBody, err := p.rawJSON(ctx, sel,
+		geminiUpstreamPath(sel.CredentialType, sel.Upstream, sel.Model, false),
+		"x-goog-api-key", cred, upBody, r.Header, headerDecorator(sel, patchKeyGemini, cred))
+	if err != nil {
+		return statusOf(err), nil, false, err
+	}
+	if code != 0 {
+		return code, errBody, false, nil
+	}
+	// 上游字节**原样写出**：不重新序列化、不改写 modelVersion（A1 的字节级直通）。
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+	// 非流式：一个体就是全部用量（缺失/非 JSON ⇒ 全 0，spec §5.6）。
+	it, ot, cr := geminiUsage(data).tuple()
+	u := usageTuple{it: it, ot: ot, cr: cr, cc: 0, cc1h: 0, calls: 0, tools: domain.ToolCallCounts{}}
+	base := mergeDispatchBase(ctx, geminiNativeBaseOutcome(groupID, sel, reqID, reqModel, start))
+	outcome := chatOutcomeForSuccess(base, nil, u)
+	p.reportGeminiOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, streamFailure{}, outcome.Commit)
+	return 200, nil, true, nil
+}
+
+// geminiNativeBaseOutcome 原生直通车道的派发身份骨架（三条出口共用一份投影）。
+//
+// RouteClassID / QualityClassID / Fingerprint / CallerCategory 与**计划规范身份**
+// 同源：`formatSpecs` 把 FormatGemini 映射到 `callerKind=converted` +
+// `op=gemini_generate`，spec §5.2 冻结「不加新 CallerCategory」，所以直通车道
+// 记录的就是编译期已有的那一类——车道差异只经日志字段 `gemini_lane` 表达。
+// 生产路径上 `mergeDispatchBase` 会用 plan-canonical 的
+// RouteClassID/QualityClassID/Fingerprint/Ordinal/Lane/Generation 覆盖本函数的
+// 投影值；这里的值只在「无 owner 观测」的直接调用（单测）里可见，与
+// `anthropicBaseOutcome` 的写法同款（route/quality 走 domain 唯一构造函数）。
+func geminiNativeBaseOutcome(groupID int64, sel *api.Selection, reqID, reqModel string, start time.Time) AttemptOutcome {
+	routeID, _ := domain.RouteClassID(groupID, domain.FormatGemini, reqModel, domain.OpGeminiGenerate)
+	qualityID, _ := domain.QualityClassID(domain.CallerConverted, domain.FormatGemini, sel.Model, domain.OpGeminiGenerate)
+	fp := sel.CandidateFingerprint
+	if fp == "" {
+		fp = hex.EncodeToString(routeID[:8])
+	}
+	return buildOutcome(CallerConverted, OperationTag(domain.OpGeminiGenerate), outcomeParams{
+		reqID:          AttemptID(reqID),
+		routeClassID:   RouteClassID(hex.EncodeToString(routeID[:])),
+		qualityClassID: QualityClassID(hex.EncodeToString(qualityID[:])),
+		fingerprint:    CandidateFingerprint(fp),
+		templateID:     sel.TemplateID,
+		accountID:      sel.AccountID,
+		requestedModel: reqModel,
+		mappedModel:    sel.Model,
+		timing:         AttemptTiming{LatencyMS: max(time.Since(start).Milliseconds(), 0)},
+	})
+}
+
+// reportGeminiOutcome gemini 客户端面的**唯一**记录点（三条出口都走这里：
+// 流式成功 / 流式中止或失败 / 非流式成功）——计费落账恰一次、释放租约恰一次。
+//
+// 为什么不复用 `reportChatOutcome`：那个函数的 `buildLog` 的 Format 列写死
+// `FormatOpenAIChat`（下写点 = 客户端协议，gemini 客户端的 usage_logs.format 必须
+// 是 gemini）。归因/健康/commit 语义与它逐条一致（同一 `streamFailure`、
+// 同一 `timeoutHealth`、同一 `commitStateFor`），差异只有 Format 列。
+//
+// 用量维度：gemini 上游没有缓存写（cc/cc1h）与宿主工具（calls/tools）信号 ⇒
+// 显式零值；`total_tokens` 仍由 `buildLog` 单一计算点合成。
+func (p *Proxy) reportGeminiOutcome(ctx context.Context, outcome AttemptOutcome, sel *api.Selection, reqID string, groupID int64, reqModel string, start time.Time, f streamFailure, commit CommitState) {
+	if err := outcome.Validate(); err != nil {
+		// 观测面不是请求成败的责任人（与 chat 同口径）：非法 outcome 不落行、
+		// 不释放租约以外的控制流变化——lease 由 failover 循环的 leaseGuard 收口。
+		return
+	}
+	status, et := http.StatusOK, domain.ErrNone
+	var health *AttemptHealthEvent
+	switch {
+	case outcome.Result == ResultSuccess:
+		health = &AttemptHealthEvent{Kind: rule.KindOK}
+	case f.ET == domain.ErrAbort:
+		// 客户端侧结束（序 0a/0c）：200 + abort，不投递健康事件（不惩罚账号）；
+		// 上游可能已消费请求，token 照常落账。
+		et = domain.ErrAbort
+	default:
+		// timeout 仅零业务帧时冷却（§5）：交付事实取 outcome 已确认的
+		// BusinessFrameSent，不另造计数器。
+		status, et, health = f.Status, f.ET, timeoutHealth(f, outcome.BusinessFrameSent)
+	}
+	u := usageTuple{
+		it: outcome.Usage.InputTokens, ot: outcome.Usage.OutputTokens,
+		cr: outcome.Usage.CacheReadTokens, cc: outcome.Usage.CacheCreationTokens,
+		cc1h: 0, calls: 0, tools: domain.ToolCallCounts{},
+	}
+	if outcome.Timing.TTFTMS != nil {
+		ctx = context.WithValue(ctx, ctxKeyTTFT{}, outcome.Timing.TTFTMS)
+	}
+	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel,
+		sel.LogMappedModel(reqModel), domain.FormatGemini, status, et, u, start)), commit)
+	// 中止/失败行必须留因：取归因文本（成功行 f 为零值 ⇒ NULL）。
+	l.ErrorMessage = f.message()
+	// 单一归属观测（quality + bounded flow）+ 健康标记；finish 释放租约恰一次。
+	p.observeDispatchOutcome(ctx, outcome, health)
+	p.finish(sel, l)
+}

@@ -46,13 +46,33 @@ func geminiStreamParam(stream bool) *bool {
 	return &geminiStreamFlags[0]
 }
 
-// geminiAction 日志用动作词（spec §7：新增字段只允许 gemini_action /
-// gemini_alt_sse）。
+// geminiAction 日志用动作词（spec §7：gemini 客户端面的日志字段只允许
+// gemini_action / gemini_alt_sse / gemini_lane）。
+//
+// **值域（唯一声明处）**：`generate`（`:generateContent`，原生直通与转换两条
+// 车道共用）/ `stream`（`:streamGenerateContent`，同上）/ `countTokens`
+// （`:countTokens`，spec gemini-native-passthrough S2 的新增值，**本切片不产生**
+// ——S1 不注册该端点）。三个值都由调用点按请求的 URL 动作给出，不由本函数推导：
+// 本函数只映射 stream 布尔，countTokens 是独立端点、不经过这里。
 func geminiAction(stream bool) string {
 	if stream {
 		return "stream"
 	}
 	return "generate"
+}
+
+// geminiLane 车道标签（spec §5.2）：`native` = 原生直通调用器（caller_gemini.go），
+// `converted` = 协议转换调用器（caller_converted.go）。
+//
+// **格式化逻辑唯一**：两个调用器各调用一次 `geminiLane(...)` 写进自己的 debug
+// 日志字段 `gemini_lane`。不引入新 CallerCategory、不在投递期改类别
+// （`formatSpecs` 把 FormatGemini 映射到 `converted`，编译期身份零漂移——车道差异
+// 只经本字段表达，见 spec §5.2 裁决与 A11）。
+func geminiLane(native bool) string {
+	if native {
+		return "native"
+	}
+	return "converted"
 }
 
 // geminiAltSSE 客户端是否要求 SSE 编码（`?alt=sse`）。缺省 = 官方 JSON 数组。
