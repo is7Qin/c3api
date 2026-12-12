@@ -112,15 +112,26 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   是结算路径唯一写入，`request_key` 唯一索引幂等）、`org_members` 的付款开关/额度四列、
   组织车道部分索引 `usagelog_org_unbilled_id`。**第一条语句必须是**
   `ALTER TABLE public.usage_logs VALIDATE CONSTRAINT usage_logs_payer_check`（0017 的
-  NOT VALID 在此补校验；VALIDATE 只持 ShareUpdateExclusive——放在任何已持强锁的 DDL
-  之后，事务内锁升级会把它拖到 COMMIT）。本迁移**不再对 usage_logs 取 AccessExclusive**。
+  NOT VALID 在此补校验）。**为什么必须在这里且必须是首句**：0017 的 `ADD COLUMN` 在分区
+  父表上持 `AccessExclusive` 并**持到 commit**（所以 0017 只敢 `NOT VALID`，校验会全表扫
+  1.2 亿行）；0018 若先做任何持强锁的 DDL 再 `VALIDATE`，`VALIDATE` 的
+  `ShareUpdateExclusive` 锁请求会排在已持强锁之后（同事务内锁升级/排队语义），相当于再把
+  强锁拖到 COMMIT、把 `lock_timeout=5s` 打穿。首句 `VALIDATE` 则只持 ShareUpdateExclusive，
+  `ADD COLUMN` 的强锁早已在 0017 的独立事务里释放。本迁移**不再对 usage_logs 取
+  AccessExclusive**。
+  钱包回填：`INSERT INTO public.org_wallets (org_id) SELECT id FROM public.organizations
+  ON CONFLICT DO NOTHING`（存量组织在升级瞬间就有钱包行——否则 org 车道把它们当幽灵、
+  资金域预检读到「无钱包」⇒ 组织付款 fail-closed）；P3 起 `CreateOrganization` 在同一
+  数据修改 CTE 里插入钱包行，回填只服务升级前的存量行。
   水位 17→18 的判据：资金域装载器在启动装配期无条件读两表与四个新列（此后 10s 独立
   循环 + KindMultipliers kick）、credit/debit/write_off 与 org 结算车道写它们，head<18
   就是 42P01/42703。**down 不还原 VALIDATE**（PG 没有 un-validate）——down 文件头注明，
   down 链对该步用「剥 validated= 位 + NOT VALID 后缀」的行集合比较（runner_pg_test 的
-  `requireSameShapeIgnoringConstraintValidation`）。自举侧：`usageLogExpandIndexDDLs`
-  在 `usageLogPayerDDLs` 之后执行（先补列后建索引，否则 42703），冻结的
-  `usageLogIndexDDLs` 一个字不动。
+  `requireSameShapeIgnoringConstraintValidation`）。自举侧与冻结清单的边界：
+  **新索引**走 `usageLogExpandIndexDDLs`（在 `usageLogPayerDDLs` 之后执行——先补列后建
+  索引，否则 42703），**新列**走 `usageLogPayerDDLs`；冻结的
+  `usageLogColumnDefs` / `usageLogCopyColumns` / `usageLogIndexDDLs` 一个字不动
+  （`TestUsageLogOrgIndexMatchesBootstrap` 钉迁移↔自举逐字同源）。
 - 0017（`usage_log_payer`，**expand**）给**分区父表** `usage_logs` 加付款主体两列
   `payer_kind character varying(8) NULL` / `payer_id bigint NULL` + **一条合并的**
   `NOT VALID` CHECK `usage_logs_payer_check`（成对 `(payer_kind IS NULL) =

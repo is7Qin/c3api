@@ -117,6 +117,36 @@ var _ = pkg.T(T{})         // ❌ 假绿：defined type 与底层类型之间恒
 **实测**：named type（漏 `=`）**且**在跨包边界补一处转换后，整棵树只有这条赋值断言能拦下——
 `go build` 全绿。所以这类断言文件是**承重结构**，不是装饰。
 
+## 源码形状门登记表（AST / 文本锚，跨包不变量）
+
+`importgraph_test.go` 只看得见**包级**依赖边。有一整类不变量在包级图上不可见——「唯一实现」
+「锁序锚点」「热调用点/短路形状」——它们由**源码形状门**机械钉住（解析 AST 或文本锚，
+不连库、不看行号、按函数边界定位）。本目录的 `payer_write_site_gate_test.go` /
+`sentinel_single_source_gate_test.go` / `rulepersist_edge_test.go` 是跨包门；P3 之后
+**必须知道的全部形状门**如下（新增写路径/热路径时先读对应那一行的「守什么」）：
+
+| 门 | 位置 | 守的不变量 |
+|---|---|---|
+| `importgraph_test.go` | 本包 | 包级 allow 矩阵 + 债务账本 + 指纹（本文件主文） |
+| `payer_write_site_gate_test.go` | 本包 | **`usage_logs.payer_kind/payer_id` 全仓只有一个出生落值点**（`proxy.logWithCtx`）：声明/赋值/取址三类形态精确相等；结算侧永不重解析（K2）。行为门抓不到「同值第二写点」，故用 AST 卡 |
+| `sentinel_single_source_gate_test.go` | 本包 | 错误哨兵单源（同一语义只许一个哨兵定义，禁止跨包复写文案） |
+| `rulepersist_edge_test.go` | 本包 | `internal/scheduler` 生产侧**不得** import `rulepersist`（`testFixtureAllow` 放宽了测试侧，矩阵看不见，必须独立读 import 块） |
+| `internal/repository/settle_org_lock_order_internal_test.go` | repository | **org 结算语句锁序形状**（K7′）：`org_pre AS MATERIALIZED … FOR KEY SHARE` 必须在 `budgeted` 之前、依赖 `wallet_pre`、且被 `budgeted` 恒真依赖；桶键 `payer_id % $2 = $3` + 白名单 `payer_kind='org'`。删任一锚 = `settle × ReplaceOrgMembers` 确定性 ABBA（真库 40P01） |
+| `internal/repository/org_repo_lock_order_test.go` | repository | P1 替换写（members/grants）**第一条语句**必须是 `lockOrganization`（`organizations FOR UPDATE`），且该语句只许有这一次调用 |
+| `internal/service/org_fund_lock_order_test.go` | service | **资金写事务只有两种锚点形态**：`orgFundPolicyTx`（事务首语句 `LockOrganization`）与 `orgFundWalletTx`（**不得**调 `LockOrganization`，钱包先行）；写入口必须用对形态（credit/debit/write_off→wallet；reset/成员额度→policy）。禁止第三种锁序 |
+| `internal/proxy/pipeline_shortcircuit_gate_test.go` | proxy | **`EffectiveMultiplier` 在 pipeline 恰一个调用点且必须在 `if needMult` 分支体内**（K13 短路：健康用户零额外调用；放进实参位 = 急切求值，全包行为测试仍绿） |
+| `internal/billing/effective_multiplier_call_sites_test.go` | billing | `EffectiveMultiplier` 的**热调用点点集**冻结（BASE 两处：计费盖章 + 402 预检），多一处就是绕过快照的热路径 |
+| `internal/billing/effective_multiplier_inline_shape_test.go` | billing | `EffectiveMultiplier` 的 inline 形状（包装可内联、慢体 `//go:noinline`；形态退化会让两个热调用点变成真实 CALL） |
+| `internal/service/write_surface_gate_test.go` | service | **`Service` 全部导出方法的显式允许集**：新增/删除/改名任何导出方法都必须有意改表——它同时是"薄封装门"：禁止为透传某个仓储原语而偷偷加一个 Service 方法，新写面必须登记语义与失效义务 |
+| `internal/proxy/credential_channel_gate_test.go` | proxy | 凭据分发只许 `credential.ChannelOf`（禁止 `IsCodex`/`IsBPS` 判定与类型字面量散落调用点） |
+| `internal/proxy/egress_call_sites_gate_test.go` / `relayws_call_sites_gate_test.go` | proxy | 出站调用点点集（改 request_patch 接线必须同步） |
+| `internal/proxy/usage_tuple_gate_test.go` | proxy | 每个 `usageTuple` 字面量必须同时带 `calls:`/`tools:`（宿主工具计数口径） |
+
+**加新形状门的三条纪律**：① 判据按**函数/结构边界**或文本锚定位（行号门必假红）；
+② 先写一条**变异验证**证明门非空转（改坏实现 → 门红 → 还原 → SHA256 一致），把变异写进
+提交/报告；③ 门禁自测文件必须在「改坏就红」的意义上可执行——不要写"断言源码里存在某个
+字符串"这种同义反复（除非字符串本身就是冻结契约的逐字锚）。
+
 ## 验证
 
 ```bash

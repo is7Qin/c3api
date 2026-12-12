@@ -39,7 +39,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | 上游客户端/鉴权注入 | `pkg/aiclient`（Factory 双缓存；`rawPostCT` 收 `in http.Header` 走 `RelayHeaders`，唯一剔除清单在 `relay.go` 的 `relayDeny`） |
 | 出站请求修饰（custom `request_patch`） | `internal/domain/request_patch.go`(唯一解析/Canonical) + `request_patch_headers.go`(头/body 选择判据，三面唯一实现) + `request_patch_apply.go`(body 执行器) → `internal/proxy/request_patch.go`(Selection 投影/WS hook/WARN 单一实现+probe 注入构造) → `pkg/aiclient`(decorate 缝) → `internal/probe`(5 个工厂调用，经 domain 核心与注入的 `PatchWarn`) |
 | 新增管理端点 | `openapi/openapi.yaml` → 重生成 → `internal/handler/*.go` 实现 → `web` 跑 `pnpm gen:api` |
-| 扣费链路 | `internal/proxy/forward.go`(routeLog 出生定态) → `internal/repository/billing_cursor.go`(游标消费) → `internal/billing`(Cost 纯函数/Balances 快照) |
+| 扣费链路 | `internal/proxy/pipeline.go`(guardPipeline：`ResolvePayer` 入口决议 → `rm.payerID` 唯一写点) → `internal/proxy/forward.go`(logWithCtx 出生盖章：`payer_kind/payer_id` + `billed` 定态；routeLog 分表路由) → `internal/repository/billing_cursor.go`(游标消费) → `internal/billing`(Cost 纯函数 / Balances 双域快照) + `internal/repository/billing_settle.go`(三车道语句化结算 balance/fefo/org) |
 | 定价 | `internal/pricing`（换算系 ×1e5 与 ×1e11 禁混用） |
 | 用量/统计 | `internal/usage`（日分区+watermark 离线聚合） |
 | 规则/限流/选号 | `internal/rule` + `internal/scheduler` |
@@ -62,6 +62,8 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | `Relay`/`InferEventName` | func | pkg/sserelay/relay.go | 池化 SSE 中继；inLine 续片状态机 |
 | `Codex` | struct | internal/sdkbridge/codex.go:27 | codex SDK 适配：账号级缓存+fatal 回调+轮换；出站走 `egress.Client.Codex`（关自动 gzip）。有对话标识 → SDK 会话簿（`proxy.Deps.Conversations`，`codexRequestPrep`/`dialCodexWS`）合成身份，否则槽位身份（`Selection.IdentityFor`）；SDK 本地拒绝 `ErrInvalidRequestBody` → 客户端 400（`codex_local_reject.go`） |
 | `SettleBalanceBatch` / `SettleFefoBatch` | method | internal/repository/billing_settle.go:60/:67 | 双车道语句化结算：扣减+billed 标记同事务原子（每窗口一次往返）；`runSettleStmt` 的 marked==batch 比对守卫 → `errConcurrentMark` 堵锁丢失双扣 |
+| `SettleOrgBatch` | method | internal/repository/billing_settle.go:93 | org 车道结算（K7 第四 phase，`settleOrgSQL` 唯一语句）：A′ 部分覆盖+应收、`budgeted` 成员额度累加、`settle_arrears` 欠款流水；**K7′ 锁序** `org_wallets → organizations(FOR KEY SHARE) → org_members`，`org_pre AS MATERIALIZED` 是 `settle × ReplaceOrgMembers` 无环的唯一锚（见 `internal/billing/AGENTS.md` 锁序段） |
+| `ResolvePayer` | method | internal/billing/payer.go:70 | 全仓唯一 payer 决议（`hasOrgs` 闸门 + 慢体真值表）：`(0,true)` 个人 / `(orgID,true)` 组织 / `(0,false)` 组织不可用 ⇒ 402；行序「成员开关先于 kill switch」，资金视图 nil 时成员 fail-closed |
 
 ## CONVENTIONS
 
@@ -87,7 +89,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 8. 复用缓冲切片跨帧/跨回调保留——scanner/relay 缓冲仅回调期内有效（relay.go:23、codex.go:232）
 9. 测试 time.Sleep 掩盖竞态——用屏障/watchdog；CI 无 -race，别赌
 10. 手改生成物：`internal/ent/**`、`handler/*/api.gen.go`、`web/src/lib/api/schema.d.ts`
-11. 破坏 usage_logs 单写点——INSERT 仅 usage flusher InsertBatch（billing worker 只 UPDATE 标记）；billed 出生定态仅 routeLog 一处判定（forward.go:420-425）；扣费标记必经结算语句的 marked==batch 比对守卫（`errConcurrentMark`，billing_settle.go:174-188），绕开=丢并发双扣防御
+11. 破坏 usage_logs 单写点——INSERT 仅 usage flusher InsertBatch（billing worker 只 UPDATE 标记）；`billed` 出生定态仅 `proxy.routeLog` 一处判定（forward.go:663-670），**付款主体出生盖章仅 `proxy.logWithCtx` 一处**（forward.go:816+：`rm.payerID > 0` 才写 `payer_kind='org'`+`payer_id`，结算侧永不重解析）；`rm.payerID` 的唯一写点是 `guardPipeline`（`ResolvePayer` 每请求恰一次）；扣费标记必经结算语句的 marked==batch 比对守卫（`errConcurrentMark`，billing_settle.go:222-240），绕开=丢并发双扣防御
 12. 把入站 `relayDeny` 与出站 `request_patch` 混为一谈，或把 `request_patch` 当「客户端头→上游头」透传 DSL——前者约束客户端头（不可被配置穿透），后者是可信配置面的模板声明（执行在 deny 之后；无客户端数据、无 passthrough/表达式规则，`{api_key}` 是唯一占位符）。同样禁止：热路径打印 patch 的 key/value/body、把 `{api_key}` 展开值或上游回显 key 写进日志/`err_logs`/`usage_logs`、无配置路径新增分配、出站 `Accept-Encoding` 放行（响应编码不变量，保存期必须 400）。也不得在 probe/service/其它包复制 request_patch 的头/body 判据或 WARN 文案/限频表（判据唯一在 `internal/domain/request_patch_headers.go`、WARN 唯一在 `internal/proxy`），不得为让 bench 数字复现把装饰器构造复制回 proxy；probe 的「不 import logx/不写日志」不变量不得被 WARN 需求打破。
 
 ## COMMANDS

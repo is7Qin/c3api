@@ -55,23 +55,58 @@
 标记**同事务原子**（每窗口一次往返）。`runSettleStmt` 的 `marked == batch` 比对守卫 →
 `errConcurrentMark`，堵"锁丢失导致双扣"。计数不齐 ⇒ 整事务回滚重放。
 
-## 付款主体决议与第四车道（P3，spec 2026-12-12-org-shared-balance）
+## 付款主体决议、资金域快照与第四车道（P3，spec 2026-12-12-org-shared-balance）
 
-- **`ResolvePayer` 是全仓唯一实现**（`payer.go`）：policy 域 `hasOrgs` 闸门（一次
-  atomic load）→ 慢体 3 次 map 读（政策域成员 + 资金域成员 + 钱包）。真值表顺序
-  不可交换：无组织/非成员/不用组织余额 ⇒ 个人；`orgActive==false`（kill switch，
-  **政策域单一产出方**）/无钱包/`balance<=0`/`!BudgetGate` ⇒ `(0,fallback_personal)`；
-  其余 ⇒ `(orgID,true)`。**资金视图 nil + 成员 ⇒ fail-closed `(0,false)`**（402）：
-  fail-open 会静默扣成员个人余额。`BudgetGate(limit,used)`=「0 不限 / used<limit」。
-- **两域两个指针**：政策域在既有 `multipliers` 快照里（唯一写者 = `ReloadMultipliers`），
-  资金域是独立 `atomic.Pointer[orgFundView]`，唯一写者 = `OrgFundLoader` worker
-  （`org_fund_loader.go`，10s + `ReloadMultipliers` 末尾 kick 的单槽非阻塞触发）。
-  `Reload`（10s 余额刷新）**不查 org SQL**（spec §10）。`SetOrg` 只原地刷新钱包余额
-  条目——**绝不**改 `Balances.Set`（org id 与 user id 是两个命名空间）。
-- **第 4 车道是 `consumeBatchFiltered` 的第三个 phase**：`f.bal.HasOrgs()`（存在**任何**
-  组织记录，不得收窄成 active 组织）门控；`settleOrgLaneParallel` 用独立
-  `OrgSettlementSummary` + `SetOrg`；批控制器 `orgCtl` 封顶 `orgMaxBatchLimit=8000`
-  （64000 行 org 批 = 10–21s 持锁 > lock_timeout=5s）。**禁止起第二个 drain 循环**。
+- **`ResolvePayer` 是全仓唯一 payer 决议**（`payer.go`；proxy/service/handler 禁止复制这段
+  真值表）：policy 域 `hasOrgs` 闸门（一次 atomic load）→ 慢体 3 次 map 读（政策域成员 +
+  资金域成员 + 钱包）。**行序不可交换**（spec §5 冻结）：
+  ① 无组织 / 非成员 ⇒ `(0,true)` 个人；
+  ② `use_org_balance==false` ⇒ `(0,true)` 个人——**这一行必须先于 kill switch**：它是成员的
+  付款选择权，与组织是否 disabled 无关。反序会让「disabled 组织 + 成员从未开过组织余额 +
+  fallback_personal=false」返回 `(0,false)` ⇒ 402，把个人付款打死（P3 裁决 P1-1，矩阵格
+  `disabled_成员未开启组织余额_fallback_false`）；
+  ③ `orgActive==false`（kill switch，**政策域单一产出方**）/ 无钱包 / `balance<=0` /
+  `!BudgetGate` ⇒ `(0, fallback_personal)`；
+  ④ 其余 ⇒ `(orgID,true)`。
+  **资金视图 nil + 成员 ⇒ fail-closed `(0,false)`**（402）：fail-open 会静默扣成员个人余额
+  （S-N2）。`BudgetGate(limit,used)`=「0=不限 / used<limit」（两态，在途允许超额）。
+  `len(fm)==0`（两域快照竞态）按个人 fail-open，是已知观察项（spec 裁决记录）。
+- **两域两个指针、单写者**：政策域在既有 `multipliers` 快照里（唯一写者 =
+  `ReloadMultipliers`，在 `writeMu` 内整表换指针）；资金域是独立
+  `atomic.Pointer[orgFundView]`（**第三指针**），唯一写者 = `OrgFundLoader` worker
+  （`org_fund_loader.go`：10s 循环 + `ReloadMultipliers` 末尾 `orgFundKick` 单槽非阻塞触发，
+  装载失败 WARN + 保留旧视图，绝不阻塞用户余额快照发布）。`Reload`（10s 余额刷新）**不查
+  org SQL**（spec §10）。
+  **`SetOrg` 与 `Set` 必须分离**：`SetOrg` 只原地刷新 `wallets[orgID]` 的条目（O(1) Store，
+  结算后预检新鲜度）；`Set` 只动用户余额。**禁止把 org id 喂 `Balances.Set`**——org id 与
+  user id 是两个命名空间，同号会污染个人余额快照（A3 硬门；接线门
+  `TestDrainOrgSettlementRefreshesWalletNotUser`）。
+- **org 结算是 `consumeBatchFiltered` 的第三个 phase，不是第二个循环**（K7 冻结）：
+  `drain.go` 的形状是 `settleLaneParallel(balance) → settleLaneParallel(fefo) →
+  if f.bal.HasOrgs() { settleOrgLaneParallel(ctx, &failedOrg) } → sweepZeroCost`，与用户两车道
+  共用同一 drain 循环、`flushMu`/在途屏障、失败桶抑制（`failedOrg` 下周期重试）与
+  `batchController` 族；`hasOrgs==false` 时整段跳过（一次 atomic load ⇒ 未启用零 SQL、零
+  goroutine）。**禁止起第二个 drain 循环**（会复制在途屏障/失败抑制/停机排空序）。
+  `hasOrgs` 语义 = 存在**任何**组织记录（钱包行非空），**不得**收窄成「存在 active 组织」：
+  组织全部 disabled 时存量未结算 org 行仍必须由 org 车道消费。org 车道用**独立 summary
+  类型**（`domain.OrgSettlementSummary`）+ 独立并行函数 `settleOrgLaneParallel`（K7 想要
+  共用 `settleLaneParallel`，实现因 summary 类型不同写成同构变体——这是已登记的 P2 结构
+  偏离，不是新自由；改它必须保持桶键/失败抑制/汇总同形）。
+- **锁序（K7′，P3 真库裁决冻结）**：`org_wallets → organizations(FOR KEY SHARE) →
+  org_members → users`（`users` 永远最后）。两条**成对**落地形态（缺一仍死锁）：
+  ① 结算语句 `settleOrgSQL` 里的 `org_pre AS MATERIALIZED (SELECT … FROM organizations …
+  FOR KEY SHARE)`，且 `budgeted` 必须依赖它（`AND (SELECT COUNT(*) FROM org_pre) >= 0`）；
+  ② 成员类资金事务首语句 `LockOrganization`（service `orgFundPolicyTx`：budget reset / 成员
+  开关额度；P4 软删/邀请同形）。
+  **禁止依赖外键/触发器顺带取 `organizations`**：`org_balance_logs.org_id` 的 FK 锁由 AFTER
+  ROW 触发器在**语句末尾**取得 ⇒ 只靠 FK 时 organizations 永远排在同一语句所有显式锁之后
+  （HEAD 的 settle 因此把 org_members 排到了 organizations 之前，与 P1 替换写
+  `organizations → org_members` 成确定性 ABBA 40P01）。`users` 禁止 `FOR UPDATE`（用条件
+  `UPDATE` = NO KEY UPDATE，与 FK 的 KEY SHARE 兼容）。`pgretry` 只是兜底：正确性凭 K7′
+  全序 + repository 的确定性交错门（`TestPGOrgNoDeadlockSettleReplace` /
+  `TestPGOrgNoDeadlockResetReplace`）。
+  **org 批上限 `orgMaxBatchLimit=8000`**：64000 行 org 批实测 10–21s 持锁 > `lock_timeout=5s`
+  ⇒ 结算事务被锁超时打断；org 批每行最多锁 1 个钱包 + 1 个成员 +（欠款时）1 条流水。
 
 ## 验证
 

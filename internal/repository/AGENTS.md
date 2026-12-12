@@ -114,14 +114,22 @@
   `LoadOrgFunds` 必须 `org_members LEFT JOIN org_wallets` + `COALESCE`（内连接会把
   disabled/无钱包成员整行滤掉 ⇒ 组织拒付静默变成扣个人钱），`LoadOrgWallets` 是
   「任何组织记录」的见证与 SetOrg 定向刷新源。资金写原语（credit/debit/write_off/
-  成员额度/reset）**只在 TxStore 面**：调用方事务首句 `LockOrganization`（锁序
-  organizations → org_wallets），仓储不自开事务。`org_balance_logs.amount` 一律非负
+  成员额度/reset）**只在 TxStore 面**：仓储不自开事务，锁序按 **K7′ 全序**
+  `org_wallets → organizations(FOR KEY SHARE) → org_members → users`（P3 真库裁决，
+  `users` 永远最后）。两种事务形态（service 层 `orgFundWalletTx` /
+  `orgFundPolicyTx`）：动钱包的（credit/debit/write_off）**首锁钱包行**、organizations
+  只靠流水外键在语句末尾取 KEY SHARE；动成员/审计行的（budget reset / 成员额度）
+  **首语句 `LockOrganization`**，否则 `org_members → organizations` 与 P1 替换写
+  （`organizations → org_members`）确定性 ABBA（真库 40P01）。**禁止**钱包事务先锁
+  organizations（那是 credit × settle 的 ABBA 形态）。`org_balance_logs.amount` 一律非负
   绝对值、方向由 `kind` 编码（词表在 `domain.OrgBalanceKind*`，DB 只有形状 CHECK ⇒
-  别处写字面量等于拼错没人拦）。**组织结算车道**（`SettleOrgBatch`）三条不可改的实测
+  别处写字面量等于拼错没人拦）。**组织结算车道**（`SettleOrgBatch`）四条不可改的实测
   约束：`covered` 的 FROM 必须 `wallet_totals t JOIN wallet_pre p ON p.org_id = t.oid`
   （漏 JOIN = 42P01）、`wallet_pre` 必须 `FOR UPDATE`（不加锁并发 credit 造假阳
   `settle_arrears`）、shortfall 用 `GREATEST(t.delta - p.old_balance, 0)`（RETURNING
-  的 balance 是更新后值）。幽灵（钱包行缺失）只标记+计数+WARN，绝不回落成员个人。
+  的 balance 是更新后值）、`org_pre AS MATERIALIZED … FOR KEY SHARE` 必须存在且被
+  `budgeted` 依赖（把 organizations 的锁提前到 members 之前 = settle × replace 无环的
+  唯一落地形态）。幽灵（钱包行缺失）只标记+计数+WARN，绝不回落成员个人。
 - **结算车道按 payer 正面白名单取批**（K7）：`settleBalanceSQL` / `settleFefoSQL` 的
   batch 谓词都有 `payer_kind IS NULL`——用户两车道只结算个人付款行，组织付款行属 P3
   的独立 org 车道。**不要**改成 `IS DISTINCT FROM 'org'`：新 kind 出现时必须显式决定
