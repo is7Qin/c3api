@@ -39,7 +39,7 @@ func (e *e2eEnv) adminURL(p string) string { return "http://" + e.addr + "/api/a
 func (e *e2eEnv) aiURL(p string) string    { return "http://" + e.addr + p }
 
 // pricesFixture 本地 litellm 价格表（fakeupstream 之外的独立 httptest 服务；
-// 矩阵字段与 fetcher 精确 key 对齐，换算 ×1e11 毫分/1M tokens）。
+// 矩阵字段与 fetcher 精确 key 对齐，换算 ×1e15 单位/1M tokens（1e-9 USD 单位）。
 const pricesFixture = `{
   "e2e-litellm-model": {
     "litellm_provider": "anthropic",
@@ -160,7 +160,7 @@ func (e *e2eEnv) dbInt(query string, args ...any) (int64, error) {
 	return v, err
 }
 
-// balance 用户余额（毫分）。
+// balance 用户余额（单位 = 1e-9 USD，1 USD = 1e9 单位）。
 func (e *e2eEnv) balance(userID int64) int64 {
 	e.t.Helper()
 	v, err := e.dbInt(`SELECT balance FROM users WHERE id=$1`, userID)

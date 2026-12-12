@@ -20,7 +20,7 @@
 //	  go test -tags e2e -run TestBillingE2E ./tools/e2e -v -timeout 600s
 //
 // 覆盖：manual 设价（含 priority/fast/above 矩阵）→ usagelog cost 断言 +
-// 余额毫分扣减 + FEFO 临时额度优先扣；余额不足/未设价 402；tier strip/reject
+// 余额单位扣减 + FEFO 临时额度优先扣；余额不足/未设价 402；tier strip/reject
 // 策略；组价格倍率 + 用户-组专属倍率（按组挂载，含 0 = 免费不扣费）；sync 后
 // litellm 行矩阵填充且 manual 不被覆盖；usagelog 按日分区写入；SIGTERM 优雅
 // 停机（流式中断 → 日志 cost 不丢，扣费完整 flush）；辅助实例 billing off /
@@ -74,7 +74,7 @@ billing = { enabled = %v, flush_interval = "300ms", balance_refresh_interval = "
 `, in.Addr, jwtSecret, in.DSN, in.RedisAddr, in.RedisDB, usageCaptureOn, billingOn)
 }
 
-// pollBalance 轮询用户余额至期望毫分值。余额收敛蕴含对应 usage_logs 行已落库
+// pollBalance 轮询用户余额至期望单位值（1 单位 = 1e-9 USD）。余额收敛蕴含对应 usage_logs 行已落库
 // 且被 billing 消费——其后的 lastLogFor 断言无需再等落库。
 func pollBalance(t *testing.T, env *e2eEnv, userID, want int64) {
 	t.Helper()
@@ -158,7 +158,7 @@ func TestBillingE2E(t *testing.T) {
 	})
 
 	// --- 3. manual 设价（e2e-model 基础 + fast；e2e-matrix-model 全矩阵；
-	// e2e-mult-model 基础；API 输入 USD/1M 正常值，存储毫分）---
+	// e2e-mult-model 基础；API 输入 USD/1M 正常值，存储「单位」（1e-9 USD））---
 	// 统一价格表契约：基础价 PUT /prices/entry?model=（token 档 input_per_m/
 	// output_per_m），矩阵档 PUT /prices/variants?model=（service_tier 替换档 /
 	// ctx_min 分段 / multiplier 倍数 0..10）。模型 ID 含 "/"，一律查询参数。
@@ -191,14 +191,14 @@ func TestBillingE2E(t *testing.T) {
 	})
 
 	// --- 4. 用户/密钥 ---
-	u1 := createUser(t, env, "e2e-user@example.com", 10.0) // 1,000,000 毫分
+	u1 := createUser(t, env, "e2e-user@example.com", 10.0) // $10 = 1e10 单位（1e-9 USD）
 	_, u1Key := userKey(t, env, u1, g1)
 	// 去抖：u1 须在余额快照中才能通过计费预检（窗口 200ms + 重载）。
 	waitSnapshot(t, env)
 
-	// ============ 场景 1：矩阵计费 + 余额毫分扣减 ============
-	t.Log("场景 1：manual 矩阵设价 → usagelog cost 断言 + 余额毫分扣减")
-	bal := int64(1000000)
+	// ============ 场景 1：矩阵计费 + 余额单位扣减 ============
+	t.Log("场景 1：manual 矩阵设价 → usagelog cost 断言 + 余额单位扣减")
+	bal := int64(10000000000)
 	chatReq := func(model string, extra map[string]any) int {
 		body := map[string]any{"model": model, "stream": true,
 			"messages": []any{map[string]any{"role": "user", "content": "hi"}}}
@@ -212,45 +212,45 @@ func TestBillingE2E(t *testing.T) {
 
 	// auto：cost 250（首中通配 ctx 变体，整单切换）
 	chatReq("e2e-matrix-model", nil)
-	bal -= 250
+	bal -= 2500000
 	pollBalance(t, env, u1, bal) // 余额收敛蕴含日志行已落库且被 billing 消费
 	r := env.lastLogFor("e2e-matrix-model")
-	require.Equal(t, int64(250), r.Cost, "auto 档矩阵计费")
+	require.Equal(t, int64(2500000), r.Cost, "auto 档矩阵计费")
 	require.Equal(t, "auto", r.Tier)
 	require.False(t, r.AboveHit, "above 分段已退役 → 恒 false")
 	require.False(t, r.Overdraft)
 
 	// priority：cost 650
 	chatReq("e2e-matrix-model", map[string]any{"service_tier": "priority"})
-	bal -= 650
+	bal -= 6500000
 	pollBalance(t, env, u1, bal)
 	r = env.lastLogFor("e2e-matrix-model")
-	require.Equal(t, int64(650), r.Cost, "priority 档计费")
+	require.Equal(t, int64(6500000), r.Cost, "priority 档计费")
 	require.Equal(t, "priority", r.Tier)
 
 	// flex：cost 480
 	chatReq("e2e-matrix-model", map[string]any{"service_tier": "flex"})
-	bal -= 480
+	bal -= 4800000
 	pollBalance(t, env, u1, bal)
 	r = env.lastLogFor("e2e-matrix-model")
-	require.Equal(t, int64(480), r.Cost, "flex 档计费")
+	require.Equal(t, int64(4800000), r.Cost, "flex 档计费")
 	require.Equal(t, "flex", r.Tier)
 
 	// fast：基础档 × fast 变体 multiplier 2（×2）→ 1000
 	chatReq("e2e-matrix-model", map[string]any{"service_tier": "fast"})
-	bal -= 1000
+	bal -= 10000000
 	pollBalance(t, env, u1, bal)
 	r = env.lastLogFor("e2e-matrix-model")
-	require.Equal(t, int64(1000), r.Cost, "fast 倍率计费")
+	require.Equal(t, int64(10000000), r.Cost, "fast 倍率计费")
 	require.Equal(t, "fast", r.Tier)
 
 	// ============ 场景 2：FEFO 临时额度优先扣 + 余额不足 402 ============
 	t.Log("场景 2：FEFO 临时额度优先扣；余额不足 402")
-	u2 := createUser(t, env, "fefo@example.com", 0.01) // 1,000 毫分
+	u2 := createUser(t, env, "fefo@example.com", 0.01) // $0.01 = 10,000,000 单位
 	u2Token, u2Key := userKey(t, env, u2, g1)
 	// 去抖：u2 须在余额快照中（下方首个请求的计费预检依赖）。
 	waitSnapshot(t, env)
-	// temp_balance 兑换码 500 毫分（API 面值 USD：0.005 = $0.005 = 500 毫分）
+	// temp_balance 兑换码 5,000,000 单位（API 面值 USD：0.005 = $0.005 = 5,000,000 单位）
 	codeResp, respBody := env.admin(http.MethodPost, "/redemption-codes", map[string]any{
 		"type": "temp_balance", "value": 0.005, "resource_expires_at": "2030-01-01T00:00:00Z", "count": 1,
 	})
@@ -259,7 +259,7 @@ func TestBillingE2E(t *testing.T) {
 	rec, rb := env.req(http.MethodPost, env.aiURL("/api/user/redemptions"), "Bearer "+u2Token, map[string]any{"code": code})
 	require.Equal(t, 200, rec, "redeem: %s", rb)
 
-	// 请求 cost 500：临时额度优先扣（temp 500 → 0，余额不动）
+	// 请求 cost 5,000,000 单位（= $0.005）：临时额度优先扣（temp → 0，余额不动）
 	code2, resp2 := env.aiReq(http.MethodPost, "/v1/chat/completions", u2Key, map[string]any{
 		"model": "e2e-model", "stream": true,
 		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
@@ -273,12 +273,12 @@ func TestBillingE2E(t *testing.T) {
 		}
 		return left == 0, fmt.Sprintf("temp_left=%d", left)
 	})
-	require.Equal(t, int64(1000), env.balance(u2), "余额未被临时额度请求消耗")
+	require.Equal(t, int64(10000000), env.balance(u2), "余额未被临时额度请求消耗")
 	r = env.lastLogFor("e2e-model")
-	require.Equal(t, int64(500), r.Cost)
+	require.Equal(t, int64(5000000), r.Cost)
 
-	// 第二笔：余额 1000 → 500；第三笔：500 → 0；第四笔：余额 0 预检 402（余额 ≤0 拒绝）
-	for _, want := range []int64{500, 0} {
+	// 第二笔：余额 10,000,000 → 5,000,000；第三笔：→ 0；第四笔：余额 0 预检 402（余额 ≤0 拒绝）
+	for _, want := range []int64{5000000, 0} {
 		c, rb2 := env.aiReq(http.MethodPost, "/v1/chat/completions", u2Key, map[string]any{
 			"model": "e2e-model", "stream": true,
 			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
@@ -351,11 +351,11 @@ func TestBillingE2E(t *testing.T) {
 		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 	})
 	require.Equal(t, 200, c, "strip must forward: %s", rb8)
-	bal -= 650
+	bal -= 6500000
 	pollBalance(t, env, u1, bal)
 	r = env.lastLogFor("e2e-matrix-model")
 	require.Equal(t, "priority", r.Tier, "strip 照常计费 priority 档")
-	require.Equal(t, int64(650), r.Cost)
+	require.Equal(t, int64(6500000), r.Cost)
 	// 恢复 passthrough
 	c, rb9 := env.admin(http.MethodPut, "/settings", map[string]any{
 		"key": "service_tier_policy_priority", "value": "passthrough",
@@ -384,11 +384,11 @@ func TestBillingE2E(t *testing.T) {
 		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 	})
 	require.Equal(t, 200, c, "fast strip must forward: %s", rbd)
-	bal -= 1000
+	bal -= 10000000
 	pollBalance(t, env, u1, bal)
 	r = env.lastLogFor("e2e-matrix-model")
 	require.Equal(t, "fast", r.Tier, "strip 照常计费 fast 档")
-	require.Equal(t, int64(1000), r.Cost, "fast ×2：500×2 = 1000")
+	require.Equal(t, int64(10000000), r.Cost, "fast ×2：5,000,000×2")
 	// 恢复 passthrough
 	c, rbe := env.admin(http.MethodPut, "/settings", map[string]any{
 		"key": "service_tier_policy_fast", "value": "passthrough",
@@ -397,7 +397,7 @@ func TestBillingE2E(t *testing.T) {
 
 	// ============ 场景 5：价格倍率（组倍率 / 用户-组专属倍率覆盖 / 0 免费） ============
 	t.Log("场景 5：组倍率 ×2 → 扣费 ×2；用户-组专属倍率覆盖组（按组挂载）；0 = 免费不扣费")
-	u4 := createUser(t, env, "mult@example.com", 10.0) // grp2 倍率 2.0
+	u4 := createUser(t, env, "mult@example.com", 10.0) // grp2 倍率 2.0；$10 = 1e10 单位
 	_, u4Key := userKey(t, env, u4, g2)
 	// 去抖：u4 须在余额快照中（下方首个请求的计费预检依赖）。
 	waitSnapshot(t, env)
@@ -408,22 +408,22 @@ func TestBillingE2E(t *testing.T) {
 		})
 		require.Equal(t, 200, c, "chat: %s", rb)
 	}
-	// 组倍率 2.0 → 500×2 = 1000
+	// 组倍率 2.0 → 5,000,000×2 = 10,000,000 单位
 	chat(u4Key, "e2e-mult-model")
-	pollBalance(t, env, u4, 1000000-1000)
+	pollBalance(t, env, u4, 10000000000-10000000)
 	r = env.lastLogFor("e2e-mult-model")
-	require.Equal(t, int64(1000), r.Cost, "组倍率 ×2")
+	require.Equal(t, int64(10000000), r.Cost, "组倍率 ×2")
 
 	// 用户-组专属倍率覆盖组（按组挂载，经 assignments 的 multipliers）：
-	// 0.5 → 500×0.5 = 250
+	// 0.5 → 5,000,000×0.5 = 2,500,000 单位
 	c, rb10 := env.admin(http.MethodPut, "/groups/"+strconv.FormatInt(g2, 10)+"/assignments",
 		map[string]any{"user_ids": []int64{u4}, "multipliers": map[string]any{strconv.FormatInt(u4, 10): 0.5}})
 	require.Equal(t, 200, c, "set assignment mult: %s", rb10)
 	waitSnapshot(t, env) // 去抖：新倍率须已进快照（请求按快照计费）
 	chat(u4Key, "e2e-mult-model")
-	pollBalance(t, env, u4, 1000000-1000-250)
+	pollBalance(t, env, u4, 10000000000-10000000-2500000)
 	r = env.lastLogFor("e2e-mult-model")
-	require.Equal(t, int64(250), r.Cost, "用户-组专属倍率覆盖组倍率")
+	require.Equal(t, int64(2500000), r.Cost, "用户-组专属倍率覆盖组倍率")
 
 	// 专属倍率 0 = 免费：cost 0 不扣费
 	c, _ = env.admin(http.MethodPut, "/groups/"+strconv.FormatInt(g2, 10)+"/assignments",
@@ -434,7 +434,7 @@ func TestBillingE2E(t *testing.T) {
 	pollUserLastLogCost(t, env, u4, 0) // cost=0 余额不动：以最新行落库为收敛信号
 	r = env.lastLogFor("e2e-mult-model")
 	require.Equal(t, int64(0), r.Cost, "0 = 免费（cost 0）")
-	require.Equal(t, int64(1000000-1000-250), env.balance(u4), "免费不扣费")
+	require.Equal(t, int64(10000000000-10000000-2500000), env.balance(u4), "免费不扣费")
 
 	// 组倍率 0 = 免费 + 余额 0 预检放行（免费用户不 402）
 	u5 := createUser(t, env, "free@example.com", 0.0) // 余额 0
@@ -496,8 +496,8 @@ func TestBillingE2E(t *testing.T) {
 		"OutputPerM":     float64(10.0),
 		"CacheReadPerM":  float64(0.25),
 		"CacheWritePerM": float64(1.25),
-		// spec 2026-12-01-cache-ttl-billing：1h 键 5e-6 USD/token ×1e11 = 500000 毫分
-		// → API 回显 5.0 USD/1M。它**不**生成变体（下面仍断言恰 4 条）。
+		// spec 2026-12-01-cache-ttl-billing：1h 键 5e-6 USD/token ×1e6 token ×1e9 单位
+		// = 5e9 单位/1M → API 回显 5.0 USD/1M。它**不**生成变体（下面仍断言恰 4 条）。
 		"CacheWrite1hPerM": float64(5.0),
 	} {
 		got, ok := row[field]
@@ -559,7 +559,7 @@ func TestBillingE2E(t *testing.T) {
 	// 建用户 → 立即请求（<0.5s）→ 200：新用户必须在去抖窗口 + 一次重载后
 	// 即刻进入余额快照（防 ≤10s BalanceRefreshInterval 402 窗口）。
 	t.Log("场景 8：建用户 → 立即请求（<0.5s）→ 200（去抖窗口内余额快照收敛）")
-	uNew := createUser(t, env, "fresh-e2e@example.com", 10.0) // 1,000,000 毫分
+	uNew := createUser(t, env, "fresh-e2e@example.com", 10.0) // $10 = 1e10 单位（1e-9 USD）
 	waitSnapshot(t, env)                                      // 去抖窗口（200ms）+ 重载；随后请求须落在重载之后
 	_, uNewKey := userKey(t, env, uNew, g1)
 	// t0 从 userKey 返回后起算（用户已就绪、密钥已取）——createUser/
@@ -572,9 +572,9 @@ func TestBillingE2E(t *testing.T) {
 	require.Equal(t, 200, c, "新用户立即请求必须 200（余额快照未收敛 → 402）: %s", rbNew)
 	require.Less(t, time.Since(t0), 500*time.Millisecond,
 		"userKey 后 <0.5s（去抖窗口 200ms + 一次重载 + 请求余量；若 invalidate 未按矩阵去抖合并会超时或 402）")
-	pollBalance(t, env, uNew, 1000000-500)
+	pollBalance(t, env, uNew, 10000000000-5000000)
 	r = env.lastLogFor("e2e-model")
-	require.Equal(t, int64(500), r.Cost, "新用户计费正常（快照内余额扣减）")
+	require.Equal(t, int64(5000000), r.Cost, "新用户计费正常（快照内余额扣减）")
 
 	// ============ 场景 8.5：上游 4xx 错误文本落盘（部署故障修复） ============
 	// 独立模板/账号/组：上游 key = fail400-key → fakeupstream 注入 400（透传，
@@ -622,33 +622,33 @@ func TestBillingE2E(t *testing.T) {
 
 	// ============ 场景 10：Key quota（billing on 按最终 Cost 后扣并耗尽；quota=0 零回写） ============
 	t.Log("场景 10：Key quota 按最终 Cost 后扣至耗尽 429；quota=0 不产生 quota 回写")
-	uQ := createUser(t, env, "quota-on@example.com", 10.0) // 1,000,000 毫分（余额远大于 quota，拦截点必在 quota）
-	qToken, qKey := userKeyQuota(t, env, uQ, g1, 1000)     // e2e-model 每请求 Cost=500 → 两笔耗尽
+	uQ := createUser(t, env, "quota-on@example.com", 10.0) // $10 = 1e10 单位（余额远大于 quota，拦截点必在 quota）
+	qToken, qKey := userKeyQuota(t, env, uQ, g1, 10000000) // e2e-model 每请求 Cost=5,000,000 → 两笔耗尽
 	waitSnapshot(t, env)                                   // 去抖：key 入鉴权快照
 	chat(qKey, "e2e-model")
 	chat(qKey, "e2e-model")
-	pollQuotaUsed(t, env, qKey, 1000) // DB 回写收敛（quota_flush_interval=5s，有界轮询）
+	pollQuotaUsed(t, env, qKey, 10000000) // DB 回写收敛（quota_flush_interval=5s，有界轮询）
 	c, rbQ := env.aiReq(http.MethodPost, "/v1/chat/completions", qKey, map[string]any{
 		"model": "e2e-model", "stream": true,
 		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 	})
 	require.Equal(t, 429, c, "quota 耗尽必须 429: %s", rbQ)
 	require.Contains(t, rbQ, "key quota exhausted", "429 文案 = quota 耗尽（非并发/余额）")
-	require.Equal(t, int64(1000), env.quotaUsed(qKey), "429 拒绝不产生新 delta（quota_used 恒 1000）")
-	pollBalance(t, env, uQ, 1000000-1000) // 用户余额照常结算（quota 与余额两线独立）
+	require.Equal(t, int64(10000000), env.quotaUsed(qKey), "429 拒绝不产生新 delta（quota_used 恒 10,000,000）")
+	pollBalance(t, env, uQ, 10000000000-10000000) // 用户余额照常结算（quota 与余额两线独立）
 
 	// quota=0（不限）零回写：kZero 请求放行；kProbe（quota>0）随后正常回写——
 	// kProbe 的 DB 收敛即"quota flush 窗口已过"的正向屏障，此时 kZero 仍 0
 	// 才证明"无回写"而非"尚未回写"（负断言不盲等）。
 	_, kZero := userKeyQuota(t, env, uQ, g1, 0)
-	_, kProbe := userKeyQuota(t, env, uQ, g1, 100000)
+	_, kProbe := userKeyQuota(t, env, uQ, g1, 1000000000)
 	waitSnapshot(t, env)
 	chat(kZero, "e2e-model") // 放行（quota=0 不拦截）
 	chat(kProbe, "e2e-model")
-	pollQuotaUsed(t, env, kProbe, 500) // 屏障：flush 已把 kProbe 的 500 落库
+	pollQuotaUsed(t, env, kProbe, 5000000) // 屏障：flush 已把 kProbe 的 5,000,000 落库
 	require.Equal(t, int64(0), env.quotaUsed(kZero), "quota=0 不产生 quota 回写（同窗口 kProbe 已回写）")
 
-	// 额度**设为 0**（= 不限）→ 同步清零 quota_used（不是"只停累积"）：已用 1000 归零，
+	// 额度**设为 0**（= 不限）→ 同步清零 quota_used（不是"只停累积"）：已用 10,000,000 归零，
 	// 且 key 立刻恢复放行（此前 429）。清零是同步写（同一 UPDATE），无异步窗口。
 	qID := env.keyID(qKey)
 	keyURL := env.aiURL(fmt.Sprintf("/api/user/keys/%d", qID))
@@ -660,19 +660,19 @@ func TestBillingE2E(t *testing.T) {
 	// 无额度 key 恒 0：迟到的增量回写被 "quota" > 0 守卫跳过（不等 flush 窗口）。
 	require.Equal(t, int64(0), env.quotaUsed(qKey), "不限额度下不再累积")
 
-	// 重新设额 → 从零起算（不被历史消耗挡住）：quota=500 恰好再放行一笔
-	c, rbR = env.req(http.MethodPut, keyURL, "Bearer "+qToken, map[string]any{"quota": 500})
-	require.Equal(t, 200, c, "quota→500: %s", rbR)
+	// 重新设额 → 从零起算（不被历史消耗挡住）：quota=5,000,000 恰好再放行一笔
+	c, rbR = env.req(http.MethodPut, keyURL, "Bearer "+qToken, map[string]any{"quota": 5000000})
+	require.Equal(t, 200, c, "quota→5,000,000: %s", rbR)
 	waitSnapshot(t, env)
 	chat(qKey, "e2e-model")
-	pollQuotaUsed(t, env, qKey, 500) // 回写恢复生效（守卫只对 quota=0 生效）
+	pollQuotaUsed(t, env, qKey, 5000000) // 回写恢复生效（守卫只对 quota=0 生效）
 
 	// ============ 场景 9：SIGTERM 优雅停机（流式中断 → 日志 cost 不丢） ============
 	t.Log("场景 9：优雅停机——流式中断计费完整 flush")
 	balBefore := env.balance(u1)
 	// anthropic 长流（chunks 1000 × 5ms ≈ 5s > Shutdown 2s 优雅窗口：强断发生
 	// 时流仍在途）：message_start 已带 pt=10，停机强断后按已累积 token 计费：
-	// auto 档首中通配 ctx 变体 → 整单 10×5 = 50 毫分
+	// auto 档首中通配 ctx 变体 → 整单 10×5 = 500,000 单位
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -694,12 +694,12 @@ func TestBillingE2E(t *testing.T) {
 	}
 	// 流式中断日志：cost 完整（不丢计费）+ 余额扣减（排空落库）。停机后排空是
 	// 一次性终态：轮询至余额收敛——数据缺失时 10s 超时带最后观测值失败，而非盲等。
-	pollBalance(t, env, u1, balBefore-50)
+	pollBalance(t, env, u1, balBefore-500000)
 	r = env.lastLogFor("e2e-matrix-model")
-	require.Equal(t, int64(50), r.Cost, "优雅停机后流式中断日志 cost 不丢")
+	require.Equal(t, int64(500000), r.Cost, "优雅停机后流式中断日志 cost 不丢")
 	require.Equal(t, "auto", r.Tier)
 	require.False(t, r.AboveHit)
-	require.Equal(t, balBefore-50, env.balance(u1), "优雅停机排空扣费完整")
+	require.Equal(t, balBefore-500000, env.balance(u1), "优雅停机排空扣费完整")
 
 	// R3-I1：abort 双轨关联——同一 request_id 在 usage_logs（计费明细）与
 	// err_logs（错误审计）各一行（豁免队列恒落盘，停机排空后可见）
@@ -721,7 +721,7 @@ func TestBillingE2E(t *testing.T) {
 	require.Greater(t, dbSC, 0, "err_logs 双轨行含 status_code 全值（错误审计面）")
 
 	// ============ 场景 11：billing off——Key quota 链路全短路（独立配置/独立端口） ============
-	// 主实例已停机；辅助实例同库同 Redis，仅 billing.enabled=false。quota=1 毫分
+	// 主实例已停机；辅助实例同库同 Redis，仅 billing.enabled=false。quota=10000（最小单位）
 	// 的 key 两笔请求均 200（gate 不建条目、不检查、不扣减、无回写）。
 	t.Log("场景 11：billing off——quota 不拒绝、不回写（独立进程验证）")
 	gw2 := run.gateway(t, gatewaySpec{
@@ -730,12 +730,12 @@ func TestBillingE2E(t *testing.T) {
 	})
 	env2 := run.env(gw2)
 	uOff := createUser(t, env2, "quota-off@example.com", 0.0) // 余额 0：billing off 连余额预检一并短路
-	_, offKey := userKeyQuota(t, env2, uOff, g1, 1)           // quota=1 毫分：门禁若生效第二笔必 429
+	_, offKey := userKeyQuota(t, env2, uOff, g1, 10000)       // quota 极小：门禁若生效第二笔必 429
 	// 等待对象必须是紧随其后发请求的实例：主实例（env）已在场景 9 停机，
 	// 写也是经 env2 落的（同库同 Redis，但去抖重载/发布计划在目标实例上）。
 	waitSnapshot(t, env2)
 	chatOn(t, env2, offKey, "e2e-model")
-	chatOn(t, env2, offKey, "e2e-model") // 两笔 200（不因 quota=1 拒绝；Cost 亦不产生）
+	chatOn(t, env2, offKey, "e2e-model") // 两笔 200（不因极小 quota 拒绝；Cost 亦不产生）
 	// usage 明细正常落库（UsageCapture 语义不被破坏）→ 证明 Recorder 在跑
 	pollUntil(t, "billing-off usage 明细落库", func() (bool, string) {
 		n, err := env2.dbInt(`SELECT count(*) FROM usage_logs WHERE user_id=$1`, uOff)
@@ -761,11 +761,11 @@ func TestBillingE2E(t *testing.T) {
 	})
 	env3 := run.env(gw3)
 	uCap := createUser(t, env3, "quota-cap@example.com", 10.0)
-	_, capKey := userKeyQuota(t, env3, uCap, g1, 100000)
+	_, capKey := userKeyQuota(t, env3, uCap, g1, 1000000000)
 	waitSnapshot(t, env3) // 同上：主实例已停机，等 env3 自己的收敛
 	chatOn(t, env3, capKey, "e2e-model")
-	pollQuotaUsed(t, env3, capKey, 500) // quota 独立回写收敛（flush 1s 节奏）
-	time.Sleep(1 * time.Second)         // 明细 flush（300ms）若有行早已落库——settle 后仍 0 = 恒跳过
+	pollQuotaUsed(t, env3, capKey, 5000000) // quota 独立回写收敛（flush 1s 节奏）
+	time.Sleep(1 * time.Second)             // 明细 flush（300ms）若有行早已落库——settle 后仍 0 = 恒跳过
 	nCap, err := env3.dbInt(`SELECT count(*) FROM usage_logs WHERE user_id=$1`, uCap)
 	require.NoError(t, err)
 	require.Zero(t, nCap, "UsageCapture=false 普通 usage 明细不落库")
@@ -782,7 +782,7 @@ func putVariants(t *testing.T, env *e2eEnv, model string, variants []map[string]
 	require.Equal(t, 200, c, "put variants %s: %s", model, rb)
 }
 
-// userKeyQuota 组内建带额度 key（quota = 累计最终计费金额上限，毫分；0 = 不限），
+// userKeyQuota 组内建带额度 key（quota = 累计最终计费金额上限，单位 = 1e-9 USD；0 = 不限），
 // 返回 (token, key 明文)。
 func userKeyQuota(t *testing.T, env *e2eEnv, userID, groupID, quota int64) (string, string) {
 	t.Helper()
@@ -819,7 +819,7 @@ func (e *e2eEnv) keyID(keyRaw string) int64 {
 	return v
 }
 
-// quotaUsed key 的 DB quota_used（毫分）。
+// quotaUsed key 的 DB quota_used（单位 = 1e-9 USD）。
 func (e *e2eEnv) quotaUsed(keyRaw string) int64 {
 	e.t.Helper()
 	v, err := e.dbInt(`SELECT quota_used FROM keys WHERE key_raw=$1`, keyRaw)
