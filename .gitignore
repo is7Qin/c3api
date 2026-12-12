@@ -22,10 +22,13 @@ cmd/server/dist/*
 .omo/
 .crushrc
 .crush/
+.omp/
+.sdd/
 
 # 设计文档仅存本地，不进 git
 docs/superpowers/
 docs/review/
+docs/
 !deploy/config.toml
 
 # 本地演示环境（依赖 compose + 示例数据 + 验收脚本 + 本地配置备份）
