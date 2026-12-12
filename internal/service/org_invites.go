@@ -257,6 +257,13 @@ func (s *Service) ListMyInvitations(ctx context.Context, userID int64) ([]*domai
 // ✗ 不要退回「事务外 GetUser + 比 emailNormalized」：那会让校验与写分处两个连接、
 // 校验后状态可变（复验 l 的变异就靠本注释下的 AST 门 TestAcceptEmailCheckInsideTx
 // 才拦得住）。
+//
+// # 大小写变体歧义 = 409 fail-closed（F2）
+//
+// 匹配口径是 `lower(btrim(email))`，而 `users.email` 的唯一键**大小写敏感** ⇒ 同一
+// email_normalized 可能对应多个账号（注册验证关闭时任何人都能注册大小写变体）。
+// 这种歧义下 accept **409**（"邮箱歧义，请联系管理员"），不得按 id/时间任选其一；
+// 本人面列表仍按折叠口径照常展示（可见 ≠ 可抢注）。
 func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token string) (*domain.MyInvitationAcceptance, error) {
 	if userID <= 0 {
 		return nil, ErrInvalidInput
@@ -288,6 +295,13 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token stri
 		}
 		if !slices.Contains(matched, userID) {
 			return fmt.Errorf("%w: invitation not found", ErrNotFound)
+		}
+		if len(matched) > 1 {
+			// F2：`users.email` 的唯一键大小写敏感，而邀请匹配口径是 lower(trim)。
+			// 多个大小写变体账号折叠到同一 email_normalized 时**不得任选其一**——
+			// 否则大小写变体账号（注册验证关闭时任何邮箱都能注册）能 accept 别人
+			// 账号的邀请。歧义是数据/身份面事实，交给管理员清理，不猜。
+			return fmt.Errorf("%w: 邮箱歧义，请联系管理员（多个账号使用同一邮箱的大小写变体）", ErrConflict)
 		}
 		if locked.Status != domain.OrgInviteStatusPending {
 			return fmt.Errorf("%w: invitation is no longer pending", ErrConflict)

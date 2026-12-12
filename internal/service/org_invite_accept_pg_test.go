@@ -104,3 +104,50 @@ func TestPGOrgInviteAcceptEmailChangedInsideTx(t *testing.T) {
 		f.org.ID, user.ID).Scan(&memberRows))
 	require.Zero(t, memberRows, "校验失败不得建成员行")
 }
+
+// TestPGOrgInviteAcceptCaseVariantAmbiguity 复验 F2：`users.email` 唯一键大小写
+// 敏感 + 邀请匹配口径 lower(trim) ⇒ 同一 email_normalized 可能对应多个账号。
+//
+// 结论矩阵（真库）：
+//   - 两个大小写变体账号都能在「我的邀请」里看到该邀请（折叠口径，可接受）；
+//   - **accept 一律 409**（不得任选其一），状态保持 pending、不建成员行；
+//   - 只有单账号时 accept 正常（歧义保护不误伤正常路径）。
+func TestPGOrgInviteAcceptCaseVariantAmbiguity(t *testing.T) {
+	ctx := context.Background()
+	s, repos, conn := newOrgOwnerPGService(t)
+	f := newOwnerFixture(t, s, repos, "accept-ambiguity")
+
+	// 两个大小写变体账号（PG 唯一键大小写敏感 ⇒ 可共存）。
+	upper := createOrgUser(t, repos, "Amb@example.com")
+	lower := createOrgUser(t, repos, "amb@example.com")
+	inv := seedInvite(t, repos, f.org.ID, "amb@example.com", "token-ambiguous", time.Now().Add(time.Hour))
+
+	// 列表两者都能看到（折叠口径；可见 ≠ 可抢注）。
+	for _, u := range []*domain.User{upper, lower} {
+		my, err := s.ListMyInvitations(ctx, u.ID)
+		require.NoError(t, err)
+		require.Len(t, my, 1, "%s：大小写变体账号都能看到该 pending 邀请（折叠口径）", u.Email)
+	}
+
+	// accept：两个变体都必须 409（歧义），且状态/成员行不变。
+	for _, u := range []*domain.User{upper, lower} {
+		_, err := s.AcceptInvitation(ctx, u.ID, "token-ambiguous")
+		require.ErrorIs(t, err, ErrConflict, "%s：歧义邮箱 accept 必须 409", u.Email)
+		require.Contains(t, err.Error(), "邮箱歧义", "409 文案必须写明歧义（请联系管理员）")
+	}
+	require.Equal(t, string(domain.OrgInviteStatusPending), inviteStatus(t, conn, inv.ID),
+		"歧义拒绝不得改邀请状态")
+	var memberRows int64
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT count(*) FROM org_members WHERE org_id = $1 AND user_id = ANY($2)`,
+		f.org.ID, []int64{upper.ID, lower.ID}).Scan(&memberRows))
+	require.Zero(t, memberRows, "歧义拒绝不得建成员行（不得任选其一）")
+
+	// 对照：单账号时 accept 正常（歧义保护不误伤）。
+	solo := createOrgUser(t, repos, "solo-target@example.com")
+	soloInv := seedInvite(t, repos, f.org.ID, "solo-target@example.com", "token-solo", time.Now().Add(time.Hour))
+	accepted, err := s.AcceptInvitation(ctx, solo.ID, "token-solo")
+	require.NoError(t, err)
+	require.Equal(t, domain.OrgRoleMember, accepted.Role)
+	require.Equal(t, string(domain.OrgInviteStatusAccepted), inviteStatus(t, conn, soloInv.ID))
+}
