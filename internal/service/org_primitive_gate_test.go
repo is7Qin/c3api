@@ -35,10 +35,21 @@ package service
 // 合法例外（不是原语调用）：`h.svc.<同名方法>` 是 **service 方法**（内部必然走封装），
 // 名字与 TxStore 原语重合但接收者是 service 门面 ⇒ 不归本门管。
 //
+// # 判据二：primitive ↔ wrapper **配对**（P4 设计评审 D1 的机器版）
+//
+// 「在任一封装闭包内」还不够：两个封装形态的首锁资源不同（policy = organizations、
+// transfer/wallet = org_wallets），把原语塞进**语义不对**的闭包，编译/语义都正常，
+// 只有并发下的 ABBA 会罚（P4 真库负对照：转账变异成 organizations-first ⇒
+// transfer-in × credit 246/500 40P01；成员写进钱包/转账闭包 ⇒ org_members →
+// organizations 下行序，与 P1 替换写反向）。因此每个原语只允许出现在
+// orgWrapperAllowedPrimitives 登记的那个封闭包内（实现体闭包另表：只允许首锁锚）。
+// 映射表是**故意 friction**：新增原语/封装/写入口必须同时登记，否则真实树门红。
+//
 // 原语实现方（internal/repository）与生成代码不在扫描范围；测试文件不扫。
 // 新增原语必须登记进 orgRawPrimitiveNames。
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -103,9 +114,85 @@ type orgPrimitiveCallSite struct {
 	Func     string
 	Prim     string
 	Receiver string // 扁平化后的接收者链（"tx" / "s.store" / "h.svc" …）
-	Legal    bool   // 调用点位于允许的事务闭包内（或合法的 service 门面同名方法）
+	// Wrapper 该调用点所在事务闭包的归属封装名（orgTxWrapperNames 词表；
+	// 空 = 不在任何事务闭包内——含 service 门面同名方法这一合法例外）。
+	Wrapper string
+	// InWrapperImpl true = 所在闭包是封装**实现体**内 store.WithTx 的闭包
+	// （首锁锚的唯一落点：允许集合与入口闭包不同）。
+	InWrapperImpl bool
+	Legal         bool // 调用点位于允许的事务闭包内（或合法的 service 门面同名方法）
 	// Reason 非法原因（Legal=false 时非空）。
 	Reason string
+}
+
+// orgTxClosure 一个允许的事务闭包及其归属。
+type orgTxClosure struct {
+	wrapper string // orgTxWrapperNames 之一，或封装实现函数名（impl=true 时）
+	impl    bool   // 封装实现体内 store.WithTx 的闭包（首语句锚落点）
+}
+
+// orgWrapperAllowedPrimitives **入口闭包**（写入口传给封装的那个 func）里允许出现的
+// 原语：primitive ↔ wrapper 的语义对应关系（反向校验的唯一事实源）。
+//
+// 错配的实测后果（P4 锁序裁决）：
+//   - TransferOrgFunds 进 policy 闭包 ⇒ 事务首锁 organizations（O→W），与结算/credit 的
+//     W→O 反向 = 246/500 40P01（真库负对照）；
+//   - 成员/邀请/审计原语进 transfer 闭包 ⇒ org_members → organizations 下行序，与 P1
+//     替换写（organizations → org_members）成确定性 ABBA（50/500 量级）。
+//
+// 判据是「允许集合」而非「必现集合」：必现由 orgWrapperRequiredPrimitives 单独钉
+// （扫描器坏掉时不能两边同时静默）。
+var orgWrapperAllowedPrimitives = map[string]map[string]bool{
+	// 成员/审计/邀请族：首锁 organizations（organizations 锚先行）。
+	"orgFundPolicyTx": {
+		"LockOrgOwner":              true,
+		"LockOrgMember":             true,
+		"RemoveOrgMember":           true,
+		"InsertOrgAudit":            true,
+		"PatchOrganizationAudited":  true,
+		"UpdateOrgMemberFunds":      true,
+		"ResetOrgMemberBudget":      true,
+		"CreateOrgInvite":           true,
+		"ResendOrgInvite":           true,
+		"RevokeOrgInvite":           true,
+		"LockOrgInviteByToken":      true,
+		"MarkOrgInviteStatus":       true,
+		"AcceptOrgInviteMembership": true,
+	},
+	// 转账：唯一原语 TransferOrgFunds（钱包先行由 repository 语句序落地）。
+	"orgFundTransferTx": {"TransferOrgFunds": true},
+	// 钱包族：credit/debit/write_off（首锁 org_wallets 由 repository 原语内部落地）。
+	"orgFundWalletTx": {
+		"CreditOrgWallet":   true,
+		"DebitOrgWallet":    true,
+		"WriteOffOrgWallet": true,
+	},
+	// 钱包分派器：把入口闭包交给 orgFundWalletTx 执行，闭包内容同钱包族。
+	"orgWalletWrite": {
+		"CreditOrgWallet":   true,
+		"DebitOrgWallet":    true,
+		"WriteOffOrgWallet": true,
+	},
+}
+
+// orgWrapperImplAllowedPrimitives **封装实现体** WithTx 闭包里允许出现的原语：
+// policy 只允许首语句锚 LockOrganization（resources 锚），wallet/transfer 闭合里
+// 零原语——真正的锁序由 repository 原语内部落（service 层不在这里自拼）。
+var orgWrapperImplAllowedPrimitives = map[string]map[string]bool{
+	"orgFundPolicyTx":   {"LockOrganization": true},
+	"orgFundWalletTx":   {},
+	"orgFundTransferTx": {},
+}
+
+// orgWrapperRequiredPrimitives 每个封装的**入口闭包**里必须真实见到的签名原语
+// （覆盖证据：没有它，允许集合写错/扫描器空转时本门是空话）。
+var orgWrapperRequiredPrimitives = map[string][]string{
+	"orgFundPolicyTx": {
+		"LockOrgOwner", "RemoveOrgMember", "InsertOrgAudit",
+		"CreateOrgInvite", "MarkOrgInviteStatus", "AcceptOrgInviteMembership",
+	},
+	"orgFundTransferTx": {"TransferOrgFunds"},
+	"orgWalletWrite":    {"CreditOrgWallet", "DebitOrgWallet", "WriteOffOrgWallet"},
 }
 
 // orgCloneExpr 把接收者表达式扁平化成点链（调用表达式以 () 结尾，便于 fail-closed
@@ -156,11 +243,11 @@ func orgLitTxParams(lit *ast.FuncLit) map[string]bool {
 	return out
 }
 
-// orgSanctionedLits 计算文件内**允许的事务闭包**集合：
-//  1. 作为 orgTxWrapperNames 之一调用实参的 FuncLit；
-//  2. 位于三个封装实现函数体内、作为 `store.WithTx` 实参的 FuncLit。
-func orgSanctionedLits(f *ast.File) map[*ast.FuncLit]bool {
-	out := map[*ast.FuncLit]bool{}
+// orgSanctionedLits 计算文件内**允许的事务闭包**集合及其归属（封装名 + 是否实现体）：
+//  1. 作为 orgTxWrapperNames 之一调用实参的 FuncLit（写入口闭包 / 分派器闭包）；
+//  2. 位于三个封装实现函数体内、作为 `store.WithTx` 实参的 FuncLit（首语句锚落点）。
+func orgSanctionedLits(f *ast.File) map[*ast.FuncLit]orgTxClosure {
+	out := map[*ast.FuncLit]orgTxClosure{}
 	for _, decl := range f.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
@@ -176,18 +263,81 @@ func orgSanctionedLits(f *ast.File) map[*ast.FuncLit]bool {
 			if !ok {
 				return true
 			}
-			sanctioned := orgTxWrapperNames[sel.Sel.Name] ||
-				(implWrapper && sel.Sel.Name == "WithTx")
-			if !sanctioned {
+			closure := orgTxClosure{}
+			switch {
+			case implWrapper && sel.Sel.Name == "WithTx":
+				closure = orgTxClosure{wrapper: fn.Name.Name, impl: true}
+			case orgTxWrapperNames[sel.Sel.Name]:
+				closure = orgTxClosure{wrapper: sel.Sel.Name}
+			default:
 				return true
 			}
 			for _, arg := range call.Args {
 				if lit, ok := arg.(*ast.FuncLit); ok {
-					out[lit] = true
+					out[lit] = closure
 				}
 			}
 			return true
 		})
+	}
+	return out
+}
+
+// orgWrapperPrimitiveMismatches primitive ↔ wrapper **配对**反向校验：每个原语只许
+// 出现在语义对应封装的闭包里（入口闭包看 orgWrapperAllowedPrimitives，实现体闭包看
+// orgWrapperImplAllowedPrimitives）。返回人类可读的违规清单（门自测可喂合成站点）。
+func orgWrapperPrimitiveMismatches(sites []orgPrimitiveCallSite) []string {
+	var out []string
+	for _, s := range sites {
+		if s.Wrapper == "" {
+			continue // 不在事务闭包内：合法性由调用点门判，配对不是它的事
+		}
+		if s.InWrapperImpl {
+			allowed, ok := orgWrapperImplAllowedPrimitives[s.Wrapper]
+			if !ok {
+				out = append(out, fmt.Sprintf("%s:%d %s：未登记封装实现体 %s 的允许原语表（新增封装必须登记）",
+					s.File, s.Line, s.Func, s.Wrapper))
+				continue
+			}
+			if !allowed[s.Prim] {
+				out = append(out, fmt.Sprintf("%s:%d %s：原语 %s 不得出现在 %s 实现体的 WithTx 闭包里（实现体只允许首锁锚；钱包/转账的锁序在 repository 原语内部）",
+					s.File, s.Line, s.Func, s.Prim, s.Wrapper))
+			}
+			continue
+		}
+		allowed, ok := orgWrapperAllowedPrimitives[s.Wrapper]
+		if !ok {
+			out = append(out, fmt.Sprintf("%s:%d %s：未登记入口封装 %s 的允许原语表（新增封装必须登记）",
+				s.File, s.Line, s.Func, s.Wrapper))
+			continue
+		}
+		if !allowed[s.Prim] {
+			out = append(out, fmt.Sprintf("%s:%d %s：原语 %s 与封装 %s 语义错配（该原语只许出现在语义对应形态的闭包里）",
+				s.File, s.Line, s.Func, s.Prim, s.Wrapper))
+		}
+	}
+	return out
+}
+
+// orgWrapperCoverageGaps 覆盖证据：每个封装的入口闭包里必须真实出现签名原语。
+func orgWrapperCoverageGaps(sites []orgPrimitiveCallSite) []string {
+	seen := map[string]map[string]bool{}
+	for _, s := range sites {
+		if s.Wrapper == "" || s.InWrapperImpl {
+			continue
+		}
+		if seen[s.Wrapper] == nil {
+			seen[s.Wrapper] = map[string]bool{}
+		}
+		seen[s.Wrapper][s.Prim] = true
+	}
+	var out []string
+	for wrapper, prims := range orgWrapperRequiredPrimitives {
+		for _, prim := range prims {
+			if !seen[wrapper][prim] {
+				out = append(out, fmt.Sprintf("封装 %s 的入口闭包里没见到签名原语 %s（扫描器/映射表漂移？）", wrapper, prim))
+			}
+		}
 	}
 	return out
 }
@@ -276,12 +426,16 @@ func collectOrgPrimitiveCallSites(fset *token.FileSet, files map[string]*ast.Fil
 							break
 						}
 					}
-					if binding == nil {
+					closure, sanctioned := sanctioned[binding]
+					switch {
+					case binding == nil:
 						site.Reason = "tx 原语调用点不在任何事务闭包内（自拼锁序）"
-					} else if !sanctioned[binding] {
+					case !sanctioned:
 						site.Reason = "tx 原语调用点所在闭包不是事务封装的实参（自拼 store.WithTx/裸连接）"
-					} else {
+					default:
 						site.Legal = true
+						site.Wrapper = closure.wrapper
+						site.InWrapperImpl = closure.impl
 					}
 				case orgLegalServiceFacade(recv):
 					// service 方法同名转发（方法体内走封装），不是 TxStore 原语。
@@ -358,6 +512,14 @@ func TestOrgRawPrimitiveCallSiteGate(t *testing.T) {
 	for _, prim := range []string{"LockOrganization", "CreditOrgWallet", "ResetOrgMemberBudget", "TransferOrgFunds", "CreateOrgInvite", "LockOrgOwner"} {
 		require.True(t, seenPrims[prim], "关键原语 %s 应被真实调用（扫描器/封装名写错？）", prim)
 	}
+	// 判据二：primitive ↔ wrapper **配对**（反向校验）。允许集合之外的配对 = 语义错配
+	// 的锁序形态：转账原语进 policy 闭包 ⇒ organizations-first（246/500 40P01）；
+	// 成员/邀请原语进 transfer 闭包 ⇒ org_members → organizations 下行序（与 P1 替换写
+	// 反向的确定性 ABBA）。这两条真库负对照正是本门存在的理由。
+	require.Empty(t, orgWrapperPrimitiveMismatches(sites),
+		"原语只许出现在语义对应封装的事务闭包里（primitive↔wrapper 配对；错配 = 上面两种真库 ABBA 形态）")
+	require.Empty(t, orgWrapperCoverageGaps(sites),
+		"每个封装的入口闭包里必须见到签名原语（扫描器/映射表漂移会让配对判据变成空话）")
 }
 
 // orgGateMustCollect 自测夹具：解析合成源码并收集调用点。
@@ -527,4 +689,131 @@ func orgGateRepoRoot(t *testing.T) string {
 	_, file, _, ok := runtime.Caller(0)
 	require.True(t, ok)
 	return filepath.Dir(filepath.Dir(filepath.Dir(file)))
+}
+
+// TestOrgRawPrimitiveGateWrapperPairing 配对判据的自测（正反例都是 AST）：允许集合
+// 之外的封装 × 原语组合必须被点名，语义对应的组合必须放行；实现体闭包另有一套允许
+// 集合（只许首锁锚）。这是 D1「primitive↔wrapper 反例检测」的机器版。
+func TestOrgRawPrimitiveGateWrapperPairing(t *testing.T) {
+	t.Run("transfer inside policy closure is rejected", func(t *testing.T) {
+		// 变异①的形态：转账复用 policy 形态（organizations-first）。
+		sites := orgGateMustCollect(t, "evil.go", `package service
+
+import "context"
+
+func (s *Service) TransferOrgFunds(ctx context.Context, orgID int64) error {
+	return s.orgFundPolicyTx(ctx, orgID, func(tx TX) error {
+		_, err := tx.TransferOrgFunds(ctx, nil)
+		return err
+	})
+}
+`)
+		require.Len(t, sites, 1)
+		require.True(t, sites[0].Legal, "调用点本身在封装闭包内（配对判据独立成一层）")
+		require.Equal(t, "orgFundPolicyTx", sites[0].Wrapper)
+		mismatches := orgWrapperPrimitiveMismatches(sites)
+		require.Len(t, mismatches, 1, "TransferOrgFunds 出现在 policy 闭包必须被点名：%v", mismatches)
+		require.Contains(t, mismatches[0], "TransferOrgFunds")
+		require.Contains(t, mismatches[0], "orgFundPolicyTx")
+	})
+
+	t.Run("member write inside transfer closure is rejected", func(t *testing.T) {
+		// 变异②的形态：成员软删改走 transfer 形态（org_members → organizations 下行序）。
+		sites := orgGateMustCollect(t, "evil.go", `package service
+
+import "context"
+
+func (s *Service) RemoveOrgMemberByOwner(ctx context.Context, orgID int64) error {
+	return s.orgFundTransferTx(ctx, func(tx TX) error {
+		_, err := tx.RemoveOrgMember(ctx, orgID, 1, 2)
+		return err
+	})
+}
+`)
+		require.Len(t, sites, 1)
+		require.True(t, sites[0].Legal)
+		require.Equal(t, "orgFundTransferTx", sites[0].Wrapper)
+		mismatches := orgWrapperPrimitiveMismatches(sites)
+		require.Len(t, mismatches, 1, "RemoveOrgMember 出现在 transfer 闭包必须被点名：%v", mismatches)
+		require.Contains(t, mismatches[0], "RemoveOrgMember")
+	})
+
+	t.Run("semantic pairs pass", func(t *testing.T) {
+		sites := orgGateMustCollect(t, "good.go", `package service
+
+import "context"
+
+func (s *Service) orgFundPolicyTx(ctx context.Context, orgID int64, fn func(tx TX) error) error {
+	return s.store.WithTx(ctx, func(tx TX) error {
+		if err := tx.LockOrganization(ctx, orgID); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
+func (s *Service) RemoveOrgMemberByOwner(ctx context.Context, orgID int64, fn func(tx TX) error) error {
+	return s.orgFundPolicyTx(ctx, orgID, func(tx TX) error {
+		if err := tx.LockOrgOwner(ctx, orgID, 1); err != nil {
+			return err
+		}
+		_, err := tx.RemoveOrgMember(ctx, orgID, 2, 1)
+		return err
+	})
+}
+
+func (s *Service) TransferOrgFunds(ctx context.Context) error {
+	return s.orgFundTransferTx(ctx, func(tx TX) error {
+		_, err := tx.TransferOrgFunds(ctx, nil)
+		return err
+	})
+}
+
+func (s *Service) CreditOrgWallet(ctx context.Context, orgID int64) (*W, bool, error) {
+	return s.orgWalletWrite(ctx, orgID, 1, nil, nil, 0,
+		func(tx TX, kind string, key, note *string, actor *int64) (*W, bool, error) {
+			return tx.CreditOrgWallet(ctx, orgID, 1, kind, key, actor, note)
+		}, "admin_credit", "credited")
+}
+`)
+		require.NotEmpty(t, sites)
+		require.Empty(t, orgWrapperPrimitiveMismatches(sites), "语义对应的配对必须放行（否则门只会误杀）")
+	})
+
+	t.Run("wallet primitive inside policy closure is rejected", func(t *testing.T) {
+		sites := orgGateMustCollect(t, "evil.go", `package service
+
+import "context"
+
+func (s *Service) ResetOrgMemberBudget(ctx context.Context, orgID int64) error {
+	return s.orgFundPolicyTx(ctx, orgID, func(tx TX) error {
+		_, err := tx.CreditOrgWallet(ctx, orgID, 1, "admin_credit", nil, nil, nil)
+		return err
+	})
+}
+`)
+		mismatches := orgWrapperPrimitiveMismatches(sites)
+		require.Len(t, mismatches, 1)
+		require.Contains(t, mismatches[0], "CreditOrgWallet")
+	})
+
+	t.Run("impl body only allows first-lock anchor", func(t *testing.T) {
+		// 实现体闭包不是入口闭包：钱包/转账实现体里出现任何原语都是自拼锁序的起点。
+		sites := orgGateMustCollect(t, "evil.go", `package service
+
+import "context"
+
+func (s *Service) orgFundWalletTx(ctx context.Context, fn func(tx TX) error) error {
+	return s.store.WithTx(ctx, func(tx TX) error {
+		_, _, err := tx.CreditOrgWallet(ctx, 1, 1, "admin_credit", nil, nil, nil)
+		return err
+	})
+}
+`)
+		require.Len(t, sites, 1)
+		require.True(t, sites[0].InWrapperImpl, "store.WithTx 闭包必须被归因为实现体")
+		mismatches := orgWrapperPrimitiveMismatches(sites)
+		require.Len(t, mismatches, 1, "钱包实现体里直接点原语必须红：%v", mismatches)
+		require.Contains(t, mismatches[0], "实现体")
+	})
 }
