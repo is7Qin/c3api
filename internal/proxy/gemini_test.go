@@ -354,8 +354,10 @@ func TestGeminiDirectionConfigured(t *testing.T) {
 func TestGeminiUnregisteredDirectionNoPanic(t *testing.T) {
 	up := &geminiUpstream{}
 	srv := up.srv(t)
+	// 模板声明支持 gemini 会让直通胜出（spec §5.1 直连优先）；本用例要测的是
+	// 方向登记的正/负例，故只声明 chat ⇒ 转换车道可达。
 	p := newConvertedTestProxy(t, srv.URL,
-		[]domain.RequestFormat{domain.FormatOpenAIChat, domain.FormatGemini},
+		[]domain.RequestFormat{domain.FormatOpenAIChat},
 		[]domain.ProtocolConvert{domain.ProtocolConvert("bogus_direction")})
 	rec := httptest.NewRecorder()
 	require.NotPanics(t, func() {
@@ -371,8 +373,10 @@ func TestGeminiUnregisteredDirectionNoPanic(t *testing.T) {
 func TestGeminiRegisteredDirectionPositive(t *testing.T) {
 	up := &geminiUpstream{}
 	srv := up.srv(t)
+	// 同上：模板不声明 gemini，方向才有机会被选（否则直通胜出，本用例会退化成
+	// "直通撞上 chat 上游桩也 200" 的空转）。负例见上一个用例。
 	p := newConvertedTestProxy(t, srv.URL,
-		[]domain.RequestFormat{domain.FormatOpenAIChat, domain.FormatGemini},
+		[]domain.RequestFormat{domain.FormatOpenAIChat},
 		[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToChat})
 	rec := httptest.NewRecorder()
 	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody))

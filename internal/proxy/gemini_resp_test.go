@@ -32,16 +32,20 @@ import (
 // 上游 resp），组级方向 = gemini_to_resp。
 func newGeminiRespTestProxy(t *testing.T, upstream string) *Proxy {
 	t.Helper()
+	// 模板**不支持** gemini：本轮起 gemini 有原生直通调用器，模板若声明
+	// 支持 gemini 就会直通胜出（spec §5.1 直连优先），转换车道将不可达。
 	return newConvertedTestProxy(t, upstream,
-		[]domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatGemini},
+		[]domain.RequestFormat{domain.FormatOpenAIResponses},
 		[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToResp})
 }
 
 // newGeminiRespTestProxyLogs 同上，但注入用量捕获。
 func newGeminiRespTestProxyLogs(t *testing.T, upstream string, logs *captureLogStore) *Proxy {
 	t.Helper()
+	// 模板**不支持** gemini：本轮起 gemini 有原生直通调用器，模板若声明
+	// 支持 gemini 就会直通胜出（spec §5.1 直连优先），转换车道将不可达。
 	return newConvertedTestProxyLogs(t, upstream,
-		[]domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatGemini},
+		[]domain.RequestFormat{domain.FormatOpenAIResponses},
 		[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToResp}, logs, 30*time.Second)
 }
 
@@ -302,8 +306,9 @@ func TestGeminiRespNonStreamFailedFailover(t *testing.T) {
 	defer srv.Close()
 	tpl := &domain.Template{
 		ID: 1, Name: "t", BaseURL: srv.URL,
-		CredentialType:   credential.TypeAPIKey,
-		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatGemini},
+		CredentialType: credential.TypeAPIKey,
+		// 支持 gemini 会让直通胜出 ⇒ 本用例的转换车道不可达，故只声明 resp。
+		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses},
 	}
 	accs := map[int64][]*domain.Account{10: {
 		{ID: 1, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "sk-1", Enabled: true,

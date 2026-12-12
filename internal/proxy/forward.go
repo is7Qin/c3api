@@ -185,6 +185,11 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		domain.FormatOpenAIChat:      &chatCaller{p: p},
 		domain.FormatOpenAIResponses: &responsesCaller{p: p},
 		domain.FormatAnthropic:       &anthropicCaller{p: p},
+		// gemini **原生直通**（spec gemini-native-passthrough §5.1 S1）：客户端说
+		// Gemini 原生协议 + 组里有可用 gemini 模板 ⇒ 零转换直通（caller_gemini.go）。
+		// 车道优先级仍是既有的「直连优先、`convertedRoute` 只补差」（caller.go），
+		// 本行只是让 gemini 有了直连资格——**不新增第二套优先级**。
+		domain.FormatGemini: &geminiNativeCaller{p: p},
 	}
 	p.imageGenerations = &imagesCaller{p: p, path: defaultPathImagesGen, op: domain.OpImagesGenerations}
 	p.imageEdits = &imagesCaller{p: p, path: defaultPathImagesEdits, op: domain.OpImagesEdits}

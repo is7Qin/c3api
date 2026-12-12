@@ -36,16 +36,20 @@ import (
 // gemini、上游 anthropic），组级方向 = gemini_to_mess。
 func newGeminiMessTestProxy(t *testing.T, upstream string) *Proxy {
 	t.Helper()
+	// 模板**不支持** gemini：本轮起 gemini 有原生直通调用器，模板若声明
+	// 支持 gemini 就会直通胜出（spec §5.1 直连优先），转换车道将不可达。
 	return newConvertedTestProxy(t, upstream,
-		[]domain.RequestFormat{domain.FormatAnthropic, domain.FormatGemini},
+		[]domain.RequestFormat{domain.FormatAnthropic},
 		[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToMess})
 }
 
 // newGeminiMessTestProxyLogs 同上，但注入用量捕获。
 func newGeminiMessTestProxyLogs(t *testing.T, upstream string, logs *captureLogStore) *Proxy {
 	t.Helper()
+	// 模板**不支持** gemini：本轮起 gemini 有原生直通调用器，模板若声明
+	// 支持 gemini 就会直通胜出（spec §5.1 直连优先），转换车道将不可达。
 	return newConvertedTestProxyLogs(t, upstream,
-		[]domain.RequestFormat{domain.FormatAnthropic, domain.FormatGemini},
+		[]domain.RequestFormat{domain.FormatAnthropic},
 		[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToMess}, logs, 30*time.Second)
 }
 

@@ -34,6 +34,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 
 | 任务 | 位置 |
 |---|---|
+| gemini 作为**客户端**（原生直通 `/v1beta/models/{model}:generateContent`） | `internal/proxy/gemini.go`（鉴权归一 + 读后处理 + 帧编码唯一）→ `internal/proxy/caller_gemini.go`（`geminiNativeCaller`：零转换直通，复用 `geminiUpstreamPath`/`stripGeminiEnvelope`/`geminiUsage`/`geminiFrameWriter` + `p.rawJSON`（非流式）/`p.clients.RawPost`（流式））→ 车道优先级沿用 `caller.go` 的「直连优先、`convertedRoute` 只补差」（有 gemini 模板 ⇒ 直通；只有 `gemini_to_*` 方向 ⇒ 转换，日志字段 `gemini_lane=native|converted`） |
 | gemini 作为**上游**（chat/resp/mess → gemini） | `internal/domain/upstream_paths.go`（`ExpandUpstreamPath` 单一展开器）→ `internal/protoconv/gemini_req.go`（请求构造器）+ `gemini_source.go`（响应源适配器）→ `internal/proxy/caller_converted.go`（两条 gemini 传输分支：`x-goog-api-key` / `alt=sse` / 出网前剥离 model+stream） |
 | 改 AI 格式路径 | `internal/proxy/forward_*.go`(HTTP 面) → `caller_*.go`(上游策略) → `pipeline.go`(守卫骨架) |
 | 协议转换 | `internal/protoconv`（十二方向：chat↔resp/mess 四方向 + mess→chat / resp→chat + gemini→chat / gemini→resp / gemini→mess + gemini 作为**上游**的三个源 **chat→gemini / resp→gemini / mess→gemini**；请求侧全字节级，响应侧除 chat→resp 外是 map-based；gemini 请求侧是**一次映射遍历 + 每目标一个发射器**，gemini 作上游侧是**一个共享构造器（`gemini_req.go`）+ 每源一个适配器**（响应侧同理：`gemini_source.go` 共享源解码 + 每客户端一个摆放/流式叶子）） |

@@ -26,32 +26,37 @@ import (
 // 这里钉「某客户端 => gemini 上游」以及 gemini 从「不可路由」变成「可路由」后
 // 必须仍然 fail-closed 的那一格。
 
-// TestGeminiRoutableWithoutCallerFailsClosed A10 的结构前提 + 行为结论：
+// TestGeminiRoutableWithCallerPassesThrough A12 的接线前提 + 行为结论（spec
+// gemini-native-passthrough v2.1 改写；旧版断言「可路由但无 caller ⇒ 404」的那一
+// 格随原生直通落地而消失）：
 //
-// gemini 进了 `RoutableFormats()` 之后，`supported_formats` 含 gemini 的模板
-// **能选出账号**，但 `p.callers` 里没有 gemini 键（原生直通未实现）——
-// `route.caller` 为 nil。若不做守卫，pipeline 会走到 `caller.Call(...)` 的 nil
-// 接口调用 panic（500/崩溃）；守卫把它归到 `api.ErrFormatUnavailable`，再由既有
-// 转换回退 + `statusFor` 落到 **404**（与「方向未配置」同一个客户端面语义）。
+// gemini 早就进了 `RoutableFormats()`（`supported_formats` 含 gemini 的模板能选出
+// 账号），本轮又填上了 `p.callers[domain.FormatGemini]` ⇒ **有 caller 即直通**：
+// 请求打到上游 gemini 端点，既不 404 也不经协议转换。
 //
-// 断言顺序刻意是先结构、后行为：`p.callers[gemini] == nil` 一旦将来被填上
-// （真做了原生直通），本用例的鉴别力就归零，必须在这里红而不是静默通过。
-func TestGeminiRoutableWithoutCallerFailsClosed(t *testing.T) {
-	up := &geminiUpstream{}
+// 断言顺序刻意是先结构、后行为：`p.callers[gemini] != nil` 是"直通真的接线了"的
+// 前提，一旦有人把注册行删掉（回退成 404 兜底），本用例必须在这里红，而不是靠
+// 「恰好没崩」通过。
+func TestGeminiRoutableWithCallerPassesThrough(t *testing.T) {
+	up := &geminiNativeUpstream{}
 	srv := up.srv(t)
+	defer srv.Close()
+	// 组里**没有**任何协议转换方向：直通不需要方向（与 T1 的「无原生 caller ⇒ 404」
+	// 相反，A12 的第一半）。
 	p := newConvertedTestProxy(t, srv.URL, []domain.RequestFormat{domain.FormatGemini}, nil)
 
-	require.Nil(t, p.callers[domain.FormatGemini], "gemini 没有原生直通 caller：本用例的前提")
+	require.NotNil(t, p.callers[domain.FormatGemini], "gemini 必须有原生直通 caller：本用例的前提")
 	require.Contains(t, domain.RoutableFormats(), domain.FormatGemini, "gemini 必须可路由（否则本用例在测另一件事）")
 
 	rec := httptest.NewRecorder()
 	require.NotPanics(t, func() {
 		AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:generateContent", geminiBody))
 	})
-	require.Equal(t, http.StatusNotFound, rec.Code, "可路由但无 caller ⇒ fail-closed 404（不是 panic/500）：%s", rec.Body.String())
-	require.Equal(t, float64(404), gjson.GetBytes(rec.Body.Bytes(), "error.code").Float())
-	require.Equal(t, "NOT_FOUND", gjson.GetBytes(rec.Body.Bytes(), "error.status").String())
-	require.Zero(t, up.calls, "选号被整段跳过：一次上游都不打")
+	require.Equal(t, http.StatusOK, rec.Code, "有 caller ⇒ 直通（不是 404、不是转换）：%s", rec.Body.String())
+	path, _, _, out := up.captured(t)
+	require.Equal(t, "/v1beta/models/gemini-2.5-pro:generateContent", path,
+		"直通命中 gemini 原生上游（模型在 URL、动作为 generateContent）")
+	require.False(t, gjson.GetBytes(out, "model").Exists(), "出网体不含 model：%s", out)
 }
 
 // TestGeminiClientFormatDoesNotStealOtherFormats gemini 进 RoutableFormats 后，

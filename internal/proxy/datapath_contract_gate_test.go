@@ -56,8 +56,13 @@ const (
 	// gemini.go（鉴权归一 + body 预处理 + 帧编码）与 errors_envelope.go（格式感知
 	// 信封的唯一写出层）⇒ 文件 57 → 59；两者都不碰 api.Selection/句柄，契约/句柄
 	// 位点不变。
-	datapathScanFiles     = 59
-	datapathContractSites = 94
+	// gemini 原生直通（spec gemini-native-passthrough §5.1 S1）：新增非测试源
+	// caller_gemini.go（原生直通调用器 + 唯一记录点）⇒ 文件 59 → 60；它带 3 个
+	// `*api.Selection` 形参位点（Call / geminiNativeBaseOutcome / reportGeminiOutcome）
+	// ⇒ 契约位点 94 → 97。租约释放仍走 pipeline 既有的 finish（caller 不直接持有
+	// 句柄）⇒ Release/句柄位点不变。
+	datapathScanFiles     = 60
+	datapathContractSites = 97
 	datapathReleaseSites  = 39
 	datapathHandleCalls   = 51
 	datapathContractFloor = 84 // V0 下限
