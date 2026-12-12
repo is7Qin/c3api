@@ -69,7 +69,7 @@ func TestConversationWorkerSatisfiesStatsProvider(t *testing.T) {
 		require.True(t, present, "codex-conversation stats must expose %q", k)
 	}
 	for k, v := range m {
-		// 三个语义前缀（budget-cleanup-2 §4 S2 新增 `cap_`）：conv_ = 会话簿/转换面
+		// 三个语义前缀（backlog-cleanup-2 §4 S2 新增 `cap_`）：conv_ = 会话簿/转换面
 		// 本地拒绝，shape_ = 进程级整形，cap_ = 端点能力边界拒绝。新键必须落进这三族
 		// 之一（否则前端 locale 表与 openapi 注释没有归属可写）。
 		require.True(t, strings.HasPrefix(k, "conv_") || strings.HasPrefix(k, "shape_") || strings.HasPrefix(k, "cap_"),

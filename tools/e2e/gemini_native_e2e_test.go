@@ -185,7 +185,7 @@ func TestGeminiNativePassthroughE2E(t *testing.T) {
 	// --- ⑤ `:countTokens`：确定性 totalTokens、无 usageMetadata、**零 usage 行** ---
 	code, ctBody1 := gpPost(t, env, ctPath, "X-Goog-Api-Key", keyOK, ctBody)
 	require.Equal(t, http.StatusOK, code, "countTokens 必须 200：%s", ctBody1)
-	require.Positive(t, gjson.Get(ctBody1, "totalTokens").Int(), "totalTokens 必须必出：%s", ctBody1)
+	require.Positive(t, gjson.Get(ctBody1, "totalTokens").Int(), "totalTokens 必须出现：%s", ctBody1)
 	require.False(t, gjson.Get(ctBody1, "usageMetadata").Exists(), "countTokens 无 usageMetadata：%s", ctBody1)
 	code, ctBody2 := gpPost(t, env, ctPath, "Authorization", "Bearer "+keyOK, ctBody)
 	require.Equal(t, http.StatusOK, code, ctBody2)

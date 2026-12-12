@@ -500,6 +500,64 @@ func TestGeminiCountTokensMixedSentinelKeepsUpstreamFailure(t *testing.T) {
 	require.NotNil(t, errRows[0].AttemptOrdinal, "耗尽面的 err_logs 必须带尝试序号（S3 去重锚）")
 	require.Equal(t, int16(1), *errRows[0].AttemptOrdinal,
 		"尝试序号也取真失败那一跳（5xx 账号 1 是第 1 跳），不是哨兵跳的序号（第 2 跳）")
+	// 文案面（A/B 三裁阻塞 1）：`lastErrMsg` 与 lastCode/lastErr 同族——哨兵跳的
+	// `classifyFailoverAttempt` 返回值是**哨兵自己的 err.Error()**，不许顶掉上游
+	// 事实。它会同时污染两处：`writeFailoverExhausted` 的 `error_message_contains`
+	// 规则匹配，以及落库的 `err_logs.error_message`。
+	require.NotNil(t, errRows[0].ErrorMessage, "err_logs 必须带上游文案")
+	require.Equal(t, "upstream says INTERNAL", *errRows[0].ErrorMessage,
+		"落库文案必须是**上游那一跳**的（末跳哨兵的 \"count tokens unsupported …\" 不算）")
+}
+
+// TestGeminiCountTokensSentinelFirstKeepsUpstreamFailureAttribution A/B 三裁覆盖缺口：
+// **哨兵在前、真失败在后**（`attempts` 用尽前 2 跳：哨兵 → 5xx）。
+//
+// 为什么必须补这一条：`exhaustSel` 的初值是**首跳的 sel**。上一个用例把真失败排在
+// 首跳，于是「删掉 `exhaustSel = sel`」这个变异照样绿（初值恰好就是真失败账号）——
+// 归因正确性没有被钉住。这里让真失败落在**第 2 跳**：只有那句赋值真的执行，
+// `err_logs` 的 account/ordinal 才是 2；赋值被删 ⇒ 归因退回哨兵账号 1 ⇒ 红。
+//
+// 顺带把「末跳是哨兵」的反向序也覆盖掉：旧实现（判据只看末跳）在这一序下不退化成
+// 404（末跳是真 5xx），所以它的红点是文案与归因，与上一个用例互补。
+func TestGeminiCountTokensSentinelFirstKeepsUpstreamFailureAttribution(t *testing.T) {
+	up := &geminiCountTokensUpstream{steps: []int{http.StatusInternalServerError}}
+	srv := up.srv(t)
+	// 账号编号让**哨兵在前**（候选按 AccountID 升序，见 `classifyRouteCandidates`）。
+	staticTpl := geminiCountTokensTpl(1, srv.URL, "v1beta/models/{model}:generateContent")
+	okTpl := geminiCountTokensTpl(2, srv.URL, "")
+	accStatic := geminiCountTokensAcc(1, 1, staticTpl, "sk-a")
+	accOK := geminiCountTokensAcc(2, 2, okTpl, "sk-b")
+	p, _, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{accStatic, accOK}, 3)
+	obs, _ := wireObserverHarness(t, p)
+	readLog := captureGeminiLog(t, p)
+	before := GeminiCountTokensUnsupported()
+
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
+
+	body := rec.Body.String()
+	require.Equal(t, http.StatusBadGateway, rec.Code,
+		"前跳哨兵 + 后跳真 5xx ⇒ 照旧耗尽的 502 面：%s", body)
+	require.Equal(t, "UNAVAILABLE", gjson.Get(body, "error.status").String(), body)
+	require.Equal(t, "Upstream request failed", gjson.Get(body, "error.message").String(), body)
+	require.Equal(t, 1, up.count(), "哨兵跳零上游：只有第 2 跳出网")
+	require.Equal(t, before, GeminiCountTokensUnsupported(), "不是「全跳哨兵」⇒ 不计数")
+	require.Equal(t, 1, countLogMsg(readLog(), geminiCountTokensHopLogMsg), "哨兵那一跳留一行")
+	require.Zero(t, countLogMsg(readLog(), geminiCountTokensDropLogMsg), "不写 fail-closed 日志")
+	require.Zero(t, obs.GlobalInflight(), "两跳的 dispatch 都必须收尾（哨兵那一跳靠 abandon）")
+
+	usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
+	require.Empty(t, usageRows)
+	require.Len(t, errRows, 1, "真实上游故障必须落一条 err_logs")
+	require.Equal(t, http.StatusInternalServerError, errRows[0].StatusCode)
+	require.Equal(t, int64(2), errRows[0].AccountID,
+		"归因 = 第 2 跳那个**真失败**的账号；`exhaustSel = sel` 缺失时这里会退回哨兵账号 1")
+	require.NotNil(t, errRows[0].AttemptOrdinal)
+	require.Equal(t, int16(2), *errRows[0].AttemptOrdinal,
+		"序号同样是 2：耗尽面的事实成组取自同一跳（account/ordinal/code/message）")
+	require.NotNil(t, errRows[0].ErrorMessage)
+	require.Equal(t, "upstream says INTERNAL", *errRows[0].ErrorMessage,
+		"上游文案原样落库（前跳哨兵的文案不许冒名）")
 }
 
 // TestCountTokensAttemptAndSinkInterfaces S1 结构断言（spec §10.1）：attempt 只要

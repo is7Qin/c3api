@@ -975,7 +975,7 @@ func TestPGSettlementFailureStates(t *testing.T) {
 
 // TestPGBillingChunkSyncCommitOffSmoke sync_commit 会话级让渡冒烟：SET
 // LOCAL synchronous_commit TO off 事务作用域生效（tx 内 current_setting=off）、
-// 连接归还即失效（tx 外回落库默认 on——零泄漏面）；结算事务含 SET LOCAL 首
+// 回滚后即失效（tx 外回到本用例设的**会话基线** on——零泄漏面）；结算事务含 SET LOCAL 首
 // 语句正常提交（SET 失败 = 回滚重放的安全缺省由既有回滚族覆盖）。
 func TestPGBillingChunkSyncCommitOffSmoke(t *testing.T) {
 	repos := newPGReposShared(t)
@@ -1004,7 +1004,9 @@ func TestPGBillingChunkSyncCommitOffSmoke(t *testing.T) {
 	require.Equal(t, "off", setting, "事务作用域内让渡生效")
 	require.NoError(t, tx.Rollback(ctx))
 	require.NoError(t, conn.QueryRow(ctx, `SELECT current_setting('synchronous_commit')`).Scan(&setting))
-	require.NotEqual(t, "off", setting, "连接归还即失效（tx 外回落库默认 on——零泄漏面）")
+	// 收紧成 Equal("on")：会话基线已由 :996 显式钉成 on，回滚后必须逐字回到它
+	// （`NotEqual("off")` 会让「回落成 auto/off 的兄弟值」也过——那就不是零泄漏了）。
+	require.Equal(t, "on", setting, "事务作用域外回到会话基线 on（SET LOCAL 不跨事务——零泄漏面）")
 
 	// 行为级冒烟：结算事务含 SET LOCAL 首语句正常提交
 	rows := fetchAllUnbilled(t, repos)

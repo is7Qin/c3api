@@ -172,10 +172,16 @@
   && allSentinel`，不是「末跳是哨兵」）才改走 `geminiCountTokensFailClosed`（**不**走
   `writeFailoverExhausted`/`recordLog`）——计数因此是「每次客户端请求恰 +1」而不是「每跳
   +1」。混装组里「前跳真 5xx + 末跳哨兵」必须照旧走耗尽面（502 + 一条 `err_logs`）：真实
-  上游故障不许被改写成「配置不支持」，所以哨兵跳**不覆写** `lastCode/lastErr/exhaustSel`
-  （耗尽面用最后一跳**真失败**的事实；`exhaustSel` 专供 `writeFailoverExhausted` 归因，
-  `lastSel` 仍每跳更新、服务 panic/兜底释放路径——两个语义不合并），
-  `TestGeminiCountTokensMixedSentinelKeepsUpstreamFailure` 钉住。
+  上游故障不许被改写成「配置不支持」，所以哨兵跳**不覆写** `lastCode/lastErr/lastErrMsg/
+  exhaustSel`（耗尽面用最后一跳**真失败**的事实；`exhaustSel` 专供 `writeFailoverExhausted`
+  归因，`lastSel` 仍每跳更新、服务 panic/兜底释放路径——两个语义不合并）。**`lastErrMsg`
+  同样在这族里**（`classifyFailoverAttempt` 对哨兵的返回值是哨兵自己的 `err.Error()`，
+  即 `count tokens unsupported by upstream template`）：它同时喂 `writeFailoverExhausted`
+  的 `error_message_contains` 规则匹配与落库的 `err_logs.error_message`，被顶掉就是
+  **排障面造假**（上游真实体 `upstream says INTERNAL` 被哨兵文案替换）。
+  `TestGeminiCountTokensMixedSentinelKeepsUpstreamFailure`（失败在前）钉文案与 404 面，
+  `TestGeminiCountTokensSentinelFirstKeepsUpstreamFailureAttribution`（哨兵在前）钉
+  account/ordinal 归因与「删掉 `exhaustSel = sel` 即红」的缺口。
   判据是 `domain.UpstreamPathExpandsAction`（模板决议与唯一展开器**同源**，写面只校验
   字符集/长度、不校验占位符）；两条入口共用同一个键与同一条出口，因为客户端面是同一
   个事实。转换车道无法忠实计数 ⇒ 禁止本地估算。方向存在但当下无可用账号/计划未就绪
