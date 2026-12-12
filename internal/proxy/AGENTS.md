@@ -196,9 +196,14 @@
 - 计费/用量记录单写点在 usage；本包只经 `routeLog`/`recordRejected`/`finish` 出生定态。
   **付款主体出生快照**（`usage_logs.payer_kind/payer_id`，K2）：唯一写点是 `logWithCtx`
   （`forward.go`，全部日志构造的 ctx 盖章点，`routeLog` 之前）——`reqMeta.payerID > 0`
-  才写 `'org'` + 拷贝 id，否则保持 nil（SQL 落 NULL）。P2 只加契约：`reqMeta.payerID`
-  **恒 0**（无任何写者；决议 `ResolvePayer` 属 P3），所以两列恒 NULL、零行为差异。
-  结算侧**永不重解析**（K2）；两条用户结算车道用 `payer_kind IS NULL` 正面白名单取批。
+  才写 `'org'` + 拷贝 id，否则保持 nil（SQL 落 NULL）。`reqMeta.payerID` 的唯一写点是
+  `guardPipeline`（P3 起 `rm.payerID = ResolvePayer(...)`，每请求恰一次）。**预检判据**
+  （spec §5）也在 `guardPipeline`：`!ok`（组织拒付）**任何车道都判**（含 search 的
+  `precheckBalance=false`），个人余额不足只在 `precheckBalance` 时判；`payerID>0` 不参与
+  402 判定；免费优先（`EffectiveMultiplier==0` 放行）。判据抽成纯函数
+  `precheckNeedsMultiplier`/`precheckRejects`（矩阵门在 `payer_decision_test.go`）。
+  结算侧**永不重解析**（K2）；用户两车道用 `payer_kind IS NULL` 正面白名单取批，org
+  车道（`payer_kind='org'`）在 billing 的 drain 第三个 phase 消费。
 
 ## 验证
 

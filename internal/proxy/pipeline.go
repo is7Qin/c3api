@@ -37,6 +37,24 @@ func capLowBalanceUserConc(cur, cap int) int {
 	return cur
 }
 
+// precheckNeedsMultiplier 预检「必须判倍率」判据（spec 2026-12-12 §5，**唯一实现**）：
+//
+//	!payerOK（组织拒付：任何车道都判，含 search 的 precheckBalance=false）
+//	|| (precheckBalance && payerID == 0 && 个人余额缺失/非正)
+//
+// 抽成纯函数而不是留在 guardPipeline 内联：真值矩阵（含 search 车道、org 不可用、
+// 个人余额边界）要能穷举断言，而那段的 ctx/响应写出无法在单测里铺开。调用点仍只有
+// 一处（guardPipeline），行为逐字等价。
+func precheckNeedsMultiplier(payerID int64, payerOK, precheckBalance, haveBal bool, bal int64) bool {
+	return !payerOK || (precheckBalance && payerID == 0 && (!haveBal || bal <= 0))
+}
+
+// precheckRejects 预检拒绝判据（K3 免费优先）：需要判倍率**且**有效倍率非 0。
+// 组织拒付 + 倍率 0 ⇒ 免费放行（payer 照常盖章），这是 spec §5 ② 的固定语义。
+func precheckRejects(needMult bool, mult int) bool {
+	return needMult && mult != 0
+}
+
 // guardPipeline 鉴权 → reqMeta ctx 注入 → quota → 余额预检/低余额钳制(可选) → 两级并发
 // 门禁 → 限流；任一失败已写响应并记录，返回 ok=false（失败路径 inflight 减量
 // 由内部完成——等价现状各失败分支 return 时 defer 已生效；401/429/402 无并发
@@ -87,28 +105,47 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 		p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusTooManyRequests, domain.Err429, 0, usageTuple{}, start, errQuotaExhausted.msg)
 		return nil, nil, 0, false
 	}
-	// 余额预检 + 低余额用户级并发钳制（计费；无槽位问题）：快照读零 DB（滞后 ≤
-	// BalanceRefreshInterval，多实例条件扣 DB 兜底）。单次快照读——钳制判定与
-	// 预检共用同一读值，不二次读。快照缺失或 ≤0 → 402 errInsufficientBalance，
-	// 但免费放行：
-	// 有效倍率 0 = 免费用户/组 → 缺失/非正余额不 402（与 applyBilling 同一快照
-	// 同一判定；cost 0 只记日志不扣费）。余额 ≤0 拒绝——预检不读临时额度
-	// （临时额度由结算时 FEFO 消化），故余额非正的临时额度用户在预检即被拒。
-	// 快照缺失窗口内免费组照常放行；缺失且非免费 → 仍 402（用户不在快照 =
-	// 无余额记录）。在 Acquire 前 → 不占用并发槽。
-	// 低余额钳制（cap>0 且余额快照存在且余额严格小于阈值）→ 就地替换
-	// meta.UserMaxConc 为有效上限，再交 Acquire；快照缺失不钳（无法判定，保守）。
-	// cap==0（关闭）→ 条件化简为 precheckBalance，读点/分支与现状逐位一致。
+	// 余额预检 + 付款主体决议 + 低余额用户级并发钳制（计费；无槽位问题）：快照读
+	// 零 DB（滞后 ≤ BalanceRefreshInterval，多实例条件扣 DB 兜底）。**单次**快照
+	// 读——钳制判定与预检共用同一读值，不二次读（payerID>0 或 capConc==0 时不读）。
+	//
+	// 顺序不可交换（spec 2026-12-12-org-shared-balance §5 冻结）：
+	//  ① `ResolvePayer` 每请求**恰一次**（K4；0 个人 / orgID 组织 / ok=false 组织
+	//     不可用），结果写 `rm.payerID`（K2 唯一写点；出生盖章在 logWithCtx，不改）。
+	//  ② 需判倍率的两条路：组织拒付（`!payerOK`，**任何车道**都判——含 search 的
+	//     `precheckBalance=false`，否则组织拒付静默退化成扣成员个人余额）与个人付款
+	//     且余额不足（仅 `precheckBalance` 时判）。
+	//  ③ `EffectiveMultiplier` 在整个 pipeline **只有这一处调用点**；mult==0 ⇒ 免费
+	//     放行（K3 免费优先：无视组织拒付与余额不足，payer 照常盖章）。
+	//  ④ payerID>0 时**不参与 402 判定**（不等于「不读个人余额」：capConc>0 的钳制
+	//     仍读它）。
+	//
+	// 必须在 `if p.cfg.BillingCapture && p.bill != nil` 内：关计费时既无 payer 决议
+	// 也无 402（ok 默认 true 等价形态）。
 	capConc := p.cfg.LowBalanceConcCap
-	if p.cfg.BillingCapture && p.bill != nil && (precheckBalance || capConc > 0) {
-		bal, ok := p.bill.Balances.BalanceOf(meta.UserID)
-		if capConc > 0 && ok && bal < p.cfg.LowBalanceConcThresholdMilli {
+	if p.cfg.BillingCapture && p.bill != nil {
+		payerID, payerOK := p.bill.Balances.ResolvePayer(meta.UserID)
+		rm.payerID = payerID // K2：guardPipeline 是 reqMeta.payerID 的唯一写点
+		// 条件读纪律与现状逐字一致：只有 precheckBalance 或钳制开启时才读个人余额。
+		needBal := precheckBalance || capConc > 0
+		var bal int64
+		var haveBal bool
+		if needBal {
+			bal, haveBal = p.bill.Balances.BalanceOf(meta.UserID)
+		}
+		if capConc > 0 && haveBal && bal < p.cfg.LowBalanceConcThresholdMilli {
 			meta.UserMaxConc = capLowBalanceUserConc(meta.UserMaxConc, capConc)
 		}
-		if precheckBalance && (!ok || bal <= 0) && p.bill.Balances.EffectiveMultiplier(meta.UserID, groupID) != 0 {
+		needMult := precheckNeedsMultiplier(payerID, payerOK, precheckBalance, haveBal, bal)
+		if precheckRejects(needMult, p.bill.Balances.EffectiveMultiplier(meta.UserID, groupID)) {
 			p.inflight.Add(-1)
-			writeErr(w, errInsufficientBalance)
-			p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errInsufficientBalance.msg)
+			if payerOK {
+				writeErr(w, errInsufficientBalance)
+				p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errInsufficientBalance.msg)
+			} else {
+				writeErr(w, errOrgPayerUnavailable)
+				p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errOrgPayerUnavailable.msg)
+			}
 			return nil, nil, 0, false
 		}
 	}

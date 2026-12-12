@@ -1243,6 +1243,17 @@ func (f fakeBalanceLoader) LoadOrgGroupMultipliers(ctx context.Context) ([]domai
 	return nil, nil
 }
 
+// LoadOrgFunds / LoadOrgWallets 资金域（P3）：这些用例不涉及组织付款，恒返回空
+// ⇒ 资金域视图 hasOrgs=false / 无成员 ⇒ ResolvePayer 恒 (0,true) 个人（行为与
+// P2 的「无组织部署」等价）。
+func (f fakeBalanceLoader) LoadOrgFunds(ctx context.Context) ([]domain.OrgFundMember, error) {
+	return nil, nil
+}
+
+func (f fakeBalanceLoader) LoadOrgWallets(ctx context.Context) (map[int64]int64, error) {
+	return nil, nil
+}
+
 // newTestProxyBillingT3Logs 构造注入计费钩子（Prices+Balances）的测试代理：
 // BillingCapture 开（余额预检生效）。 单写点：billable 行一律经 rec 落库
 // （无 flusher 分流），rec 为调用方构造的 Recorder（落库单面可观测）。

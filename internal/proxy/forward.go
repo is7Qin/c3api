@@ -856,7 +856,13 @@ var (
 	errUpgradeRequired = &formatError{status: http.StatusBadRequest, msg: "websocket upgrade required"}
 	// errGroupNotFound 404：组不存在/快照未加载（GET /v1/models——鉴权已过但
 	// 组失效；对齐 Select 的 ErrGroupNotFound 语义）。
-	errGroupNotFound = &formatError{status: http.StatusNotFound, msg: "group not found"}
+	// errOrgPayerUnavailable 402：组织付款不可用（kill switch/无钱包/余额<=0/
+	// 成员额度用尽且 fallback_personal=false）。与余额不足共用 402 状态，**文案
+	// 区分**（客户端据此知道该找组织 owner 充值/调额度，而不是自己充值）。
+	// 任何车道（含 search 的 precheckBalance=false）都走这一路——组织拒付绝不
+	// 能静默退化成扣成员个人余额（spec §5 S-N2）。
+	errOrgPayerUnavailable = &formatError{status: http.StatusPaymentRequired, msg: "organization balance unavailable"}
+	errGroupNotFound       = &formatError{status: http.StatusNotFound, msg: "group not found"}
 )
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -891,6 +897,7 @@ var errBodies = func() map[*formatError]encodedError {
 		errServiceTierRejected: enc(errServiceTierRejected),
 		errUpgradeRequired:     enc(errUpgradeRequired),
 		errGroupNotFound:       enc(errGroupNotFound),
+		errOrgPayerUnavailable: enc(errOrgPayerUnavailable),
 	}
 }()
 
