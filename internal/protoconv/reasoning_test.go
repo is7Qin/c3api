@@ -662,10 +662,11 @@ func TestReasoningMessToRespArmRoundTrip(t *testing.T) {
 // TestReasoningRefItemSummary 写入器必写 summary（空数组合法）：缺该键时严格
 // 上游从第 2 回合起 400 `Missing required parameter: 'input[N].summary'`。
 //
-// 前四个子用例直接钉写入器的键集合与空数组形态（thinking / redacted_thinking
-// 两臂 × 有/无 id）。写入器拿到的已是解码后的臂，两种臂在此没有分叉
-// （thinking 的 signature 与 redacted_thinking 的 data 走同一个 openReasoningRef
-// 口径），子用例按臂名分开是为了钉住两个调用点的形状；最后一个子用例是转换级
+// 前四个子用例是 spec §8 要求的取证名（不是两条不同的代码路径）：写入器拿到的
+// 已是 openReasoningRef 解码后的臂，thinking 的 signature 与 redacted_thinking
+// 的 data 在这一层**无分叉**，故四例在写入器层的判据等价（键集合 + 空数组）——
+// 真实的 redacted_thinking（data 字段）路径由 contentmodel_rows_test.go 的
+// m_redacted_thinking 行 + TestRowCoverage 端到端覆盖。最后一个子用例是转换级
 // 不变量：只有 reasoning 项带 summary，同产物里的 message / function_call /
 // function_call_output 项都不得多出该键。
 func TestReasoningRefItemSummary(t *testing.T) {

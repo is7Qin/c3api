@@ -177,7 +177,10 @@
   `TestReasoningRefItemSummary`）、`reasoning_e2e_test.go`（`TestReasoningE2ERound4ArmReplay`）、
   `reasoning_response_test.go`（`TestReasoningMessToRespArmRoundTripThroughResponse`），
   外加 `contentmodel_rows_test.go` 的 `m_thinking` / `m_redacted_thinking` 行 must-contain。
-  **禁止**顺手补 `id`（信封无 id 时不写）或回放摘要文本（信封不存 summary）。
+  **禁止**顺手补 `id`（信封无 id 时不写）或回放摘要文本（信封不存 summary），
+  也不写 `content:[]` / `status`：仓内没有任何上游要求这两个字段的证据
+  （`resp_mess.go` 产出的 reasoning item 同样不带 `content[]`），取舍登记在
+  spec `reasoning-replay-summary` 的 §11 backlog（`content[]` 的必要性等上游实证）。
 - **gemini→chat 的响应帧面口径（spec `gemini-client-chat` §5.4 / P6 评审）**：
   `finishReason` 与 `usageMetadata` **只在终止帧给一次**（`[DONE]` 与正常 EOF 共用
   `geminiChatFinish`）——中途的 chat `finish_reason` 帧只记 `m.stopReason`、不产帧，
