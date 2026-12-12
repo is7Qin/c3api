@@ -15,6 +15,9 @@
 /api/admin/*        → adminAuth（静态 token 已删；platform_admin JWT 或 platform_admin 管理 key）
 /api/user/org       → org.Router（精确路径；GET/PATCH 组织摘要/改名 —— **必须单独挂**：
                        chi 的 "/api/user/org/*" 不匹配无子路径的精确路径）
+/api/user/org/      → canonicalOrgRoot 归一为 /api/user/org 后交给同一 org.Router
+                       （组根 + 尾斜杠与 canonical **同 200**，不重定向；子路径尾斜杠
+                       仍 chi 默认 404，不给子树造隐式别名）
 /api/user/org/*     → org.Router（RequireIdentity → RequireOrgOwner，整组 owner-only）
 /api/user/*         → user.Router（register/login 公开，其余 RequireJWT；含 /api/user/me/* 本人面）
 /api/payment/*      → 支付网关公开回调，**无鉴权**（网关不带 JWT）

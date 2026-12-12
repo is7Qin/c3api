@@ -16,6 +16,12 @@
   不按固定间隔 throttle——不与长 reload 重叠。
 - **接线矩阵**（定稿）：用户 CRUD/余额变更 → auth + 余额快照全量；模板变更 → sched 全量 +
   clients 失效；settings → `ScopeSettings`；规则 → rule reload。
+- **组织成员集合变更（成员替换 / 撤权 / 软删 / 邀请接受）→ `inv.Multipliers()` +
+  `inv.Users()` + `publish(Change{Multipliers:true, Users:true})`**（service
+  `invalidateOrgMembership`，spec §10 表）。**必须带 Users**：`Users` 才触发
+  `Auth.Reload` 重装 owner 读面的 membership 快照（`auth.MembershipSnapshot`）；只发
+  Multipliers 时该快照不重载，被撤权者要等 auth-sync 兜底周期（60s）才失去读面——
+  端到端窗口以 auth reload 实际周期为准，别写成固定毫秒数（复验 F5 / N2）。
 - **本包不 import 业务包**：五个 reloader 都是窄接口，由 `main` 注入。
 
 ## 验证

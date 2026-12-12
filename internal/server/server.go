@@ -155,9 +155,15 @@ func NewServer(opts Options) *Server {
 	// 落到后面的 `/api/user/*` 的 user handler 上（user 生成包没有该路由 ⇒ 纯文本 404），
 	// 即 13 条 owner 路由里 2 条结构性不可达（P4 裁决 P1）。用 Handle 不用 Mount：
 	// chi v5.3.1 对同一 pattern 重复 Mount 会 panic（见 admin 组注释），Handle 不剥离前缀。
+	//
+	// 组根 + 尾斜杠 `/api/user/org/`（复验 P3-N3）：chi 的 `/*` 通配可匹配空剩余段 ⇒ 该
+	// 请求会进 org handler，但生成包的精确路由不认尾斜杠 ⇒ 落 chi 兜底纯文本 404。
+	// 用 canonicalOrgRoot 把它归一到 canonical 路径，与 `/api/user/org` **同 200**
+	// （不引入 301/307：仓里零重定向中间件，且 301 会把 PATCH 降级成 GET/丢 body）。
 	if opts.OrgHandler != nil {
-		r.Handle("/api/user/org", opts.OrgHandler)
-		r.Handle("/api/user/org/*", opts.OrgHandler)
+		orgHandler := canonicalOrgRoot(opts.OrgHandler)
+		r.Handle("/api/user/org", orgHandler)
+		r.Handle("/api/user/org/*", orgHandler)
 	}
 	// /api/user 组：内部完成公开（register/login）与 JWT 保护分流。
 	if opts.UserHandler != nil {
@@ -226,6 +232,34 @@ func NewServer(opts Options) *Server {
 }
 
 func (s *Server) Handler() http.Handler { return s.handler }
+
+// canonicalOrgRoot 把组织组根的尾斜杠形态 `/api/user/org/` 归一到 canonical
+// `/api/user/org`（复验 P3-N3）：与 canonical **同 200**，不重定向。
+//
+// 为什么需要它：org 面必须两条 pattern（精确 + `/*`），而 chi 的 `/*` 通配能匹配空
+// 剩余段 ⇒ 尾斜杠请求被送进 org handler；但生成包的精确路由不认尾斜杠 ⇒ 落 chi 的
+// 纯文本 404（既不是契约 JSON 404，也不是「落 user handler」）。
+//
+// 为什么是「同 200」而不是 301/307：仓里没有 RedirectSlashes/重定向中间件（唯一的
+// http.Redirect 在支付跳转面），给单个精确路径引入新的重定向语义会改客户端可见行为，
+// 且 301/302 会让 PATCH 在部分客户端被降级成 GET、body 丢失。归一后 GET/PATCH 与
+// canonical 完全同构。**只归一组根**：子路径的尾斜杠（如 `/api/user/org/members/`）
+// 不是契约面，仍按 chi 默认 404——不给整棵子树造隐式别名。
+//
+// 请求级浅拷贝（req.Clone）而不是原地改 URL：access log/下游看到的是原始请求行，
+// 只有交给 org handler 的那一份路径被归一。
+func canonicalOrgRoot(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/api/user/org/" {
+			h.ServeHTTP(w, req)
+			return
+		}
+		canonical := req.Clone(req.Context())
+		canonical.URL.Path = "/api/user/org"
+		canonical.URL.RawPath = "" // RawPath 与新 Path 不一致会干扰下游 EscapedPath 路由
+		h.ServeHTTP(w, canonical)
+	})
+}
 
 // webFSNoDirs 包装 fs.FS：目录请求返回 fs.ErrNotExist（404）。/assets/* 若裸用
 // http.FileServerFS，目录会被渲染成 HTML 目录列表（go:embed all:dist 全部内容

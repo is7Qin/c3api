@@ -117,7 +117,8 @@ func (s *Service) PatchOwnerOrganization(ctx context.Context, orgID, actorID int
 // status='removed'（保留历史与在途结算归属）+ 审计行（member_remove）。
 //
 // 成员集合变化 ⇒ 政策域与**授权快照**都要失效（invalidateOrgMembership：Users
-// 触发 Auth.Reload 重装 membership 快照 ≤200ms）。
+// 触发 Auth.Reload 重装 membership 快照；端到端窗口取决于 auth_sync/reload 周期，
+// 见该函数注释）。
 func (s *Service) RemoveOrgMemberByOwner(ctx context.Context, orgID, actorID, targetUserID int64) (*domain.OrgMemberRemoval, error) {
 	if orgID <= 0 || actorID <= 0 || targetUserID <= 0 {
 		return nil, ErrNotFound
@@ -221,9 +222,16 @@ func (s *Service) ResetOrgMemberBudgetByOwner(ctx context.Context, orgID, actorI
 }
 
 // invalidateOrgMembership 成员集合变化后的失效（与 invalidateOrgPolicy 的差别：
-// 额外发 Users——授权快照（auth.MembershipProvider）随既有 Auth.Reload 刷新；
-// 只发 Multipliers 会让「被移除的 owner」在 ≤200ms 内仍能通过 OrgScope 中间件，
-// 虽然写命令的事务内复核仍会 404，但读面会短暂泄漏组织数据）。
+// **额外发 Users**——授权快照（auth.MembershipProvider）随既有 Auth.Reload 重装；
+// accept / owner 软删 / admin 替换成员都走这一条）。
+//
+// 为什么必须发 Users（F5 的修复点）：只发 Multipliers 时 membership 快照**不会重载**
+// （Multipliers 只喂政策域/资金域），被移除的 owner 仍能通过 OrgScope 中间件读组织
+// 数据，直到 auth-sync 兜底周期（cmd/server/auth_sync.go 默认 60s）才收敛。接上
+// Users 后走既有 Auth.Reload：端到端撤权窗口 = invalidate 去抖触发（
+// invalidate.DefaultWindow ≤200ms）+ 一次 Auth.Reload 的实际时长，**以 auth_sync /
+// reload 的实际周期为准**，这里不承诺固定毫秒数（F5 修的是「接了 Users 失效」，
+// 不是把窗口钉死）。写命令另有事务内 owner 复核（K9），不受本窗口影响。
 func (s *Service) invalidateOrgMembership(ctx context.Context) {
 	s.inv.Multipliers()
 	s.inv.Users()
