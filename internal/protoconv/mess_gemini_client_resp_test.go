@@ -26,11 +26,25 @@ func TestGeminiStopToMessTable(t *testing.T) {
 			require.Equal(t, o.drop, drop)
 		})
 	}
-	// 有 functionCall ⇒ `tool_use` 优先（写 end_turn 会让客户端丢掉工具语义）。
-	for _, gem := range []string{"STOP", "MAX_TOKENS", "SAFETY", "NO_SUCH_REASON", ""} {
-		stop, drop := geminiStopToMess(gem, true)
-		require.Equal(t, "tool_use", stop, "%q + 有工具调用 ⇒ tool_use", gem)
-		require.Empty(t, drop, "%q：tool_use 优先时不再落族计数", gem)
+	// 有 functionCall ⇒ `tool_use` 优先（写 end_turn 会让客户端丢掉工具语义），
+	// 但**计数在覆盖之前**（spec `backlog-behavior-fixes` S3）：drop 照表返回，
+	// 调用方无条件计数。此前 hasToolCall 前置返回会把族计数整个吞掉。
+	toolCallCases := []struct {
+		gem  string
+		drop string
+	}{
+		{"STOP", ""},
+		{"MAX_TOKENS", ""},
+		{"SAFETY", ""},
+		{"MALFORMED_FUNCTION_CALL", geminiRespDropToolAnomaly},
+		{"MISSING_THOUGHT_SIGNATURE", geminiRespDropDegraded},
+		{"NO_SUCH_REASON", geminiRespDropFinishUnmapped},
+		{"", ""}, // 空串：上游没给停因，不是"未知枚举"⇒ 不计数
+	}
+	for _, tc := range toolCallCases {
+		stop, drop := geminiStopToMess(tc.gem, true)
+		require.Equal(t, "tool_use", stop, "%q + 有工具调用 ⇒ tool_use", tc.gem)
+		require.Equal(t, tc.drop, drop, "%q：覆盖可见值不得吞掉族计数", tc.gem)
 	}
 	// 未登记值 / 空值（上游没给 finishReason）。
 	stop, drop := geminiStopToMess("NO_SUCH_REASON", false)

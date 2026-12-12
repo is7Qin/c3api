@@ -198,66 +198,34 @@ func decodeGeminiPart(p gjson.Result, dir domain.ProtocolConvert) geminiPart {
 	return part
 }
 
-// geminiFinishRow 停因表一行：gemini finishReason → chat finish_reason（+ 可选丢弃
-// 计数键——被降级/异常归因的停因必须可见，否则线上只看到"莫名 stop"）。
-type geminiFinishRow struct {
-	gem  string
-	chat string
-	drop string
-}
-
-// geminiFinishToChat gemini 官方 `Candidate.finishReason` 枚举**全 23 值**登记
-// （来源：discovery `Candidate.finishReason.enum`；spec §4.5 逐值裁决）。
-// 未登记值 → stop（不计数）。
-var geminiFinishToChat = []geminiFinishRow{
-	{"STOP", "stop", ""},
-	{"MAX_TOKENS", "length", ""},
-	// 策略拦截族：内容被安全/版权/语言/名单/版权/隐私/图片策略拦下 ⇒ 客户端侧的
-	// 语义是 content_filter（不是正常结束，也不是上游故障）。
-	{"SAFETY", "content_filter", ""},
-	{"RECITATION", "content_filter", ""},
-	{"LANGUAGE", "content_filter", ""},
-	{"BLOCKLIST", "content_filter", ""},
-	{"PROHIBITED_CONTENT", "content_filter", ""},
-	{"SPII", "content_filter", ""},
-	{"IMAGE_SAFETY", "content_filter", ""},
-	{"IMAGE_PROHIBITED_CONTENT", "content_filter", ""},
-	{"IMAGE_RECITATION", "content_filter", ""},
-	{"PUP_LIMITED_DISABLED", "content_filter", ""},
-	// 工具调用异常族：上游承认这轮工具调用坏了 ⇒ 不能标 tool_calls（假成功），
-	// 落 stop 并计数（客户端至少能渲染已产出的内容）。
-	{"MALFORMED_FUNCTION_CALL", "stop", geminiRespDropToolAnomaly},
-	{"UNEXPECTED_TOOL_CALL", "stop", geminiRespDropToolAnomaly},
-	{"TOO_MANY_TOOL_CALLS", "stop", geminiRespDropToolAnomaly},
-	// 降级族：模型侧产出异常/能力性无图/续写未完成/签名缺失——都不是拦截，
-	// 落 stop 并计数。
-	{"MALFORMED_RESPONSE", "stop", geminiRespDropDegraded},
-	{"ESCALATION", "stop", geminiRespDropDegraded},
-	{"IMAGE_OTHER", "stop", geminiRespDropDegraded},
-	{"NO_IMAGE", "stop", geminiRespDropDegraded},
-	{"CONTINUATION", "stop", geminiRespDropDegraded},
-	{"MISSING_THOUGHT_SIGNATURE", "stop", geminiRespDropDegraded},
-	{"OTHER", "stop", ""},
-	{"FINISH_REASON_UNSPECIFIED", "stop", ""},
-}
-
-// geminiChatFinishOf finishReason → chat finish_reason（唯一翻译点）。
-// hasToolCall=true 时优先 tool_calls：parts 里有 functionCall 说明这轮真给出了调用，
-// 停因写 stop 会让客户端丢掉"要执行工具"的语义。
+// geminiChatFinishOf finishReason → chat finish_reason（chat 面的**唯一**投影，
+// spec `backlog-behavior-fixes` S3）。表只有一张：`contentmodel.go` 的
+// `geminiFinishRows`（23 值 × 五列，三面同源）；本函数只查它的 `chat` 列。
+//
+// 两处覆盖顺序是本切片的修复点：
+//   - **计数在覆盖之前**：先按表的 `drop` 计数，`hasToolCall=true` 再把客户端可见值
+//     覆盖成 `tool_calls`（parts 里真有 functionCall ⇒ 停因写 stop 会让客户端丢掉
+//     "要执行工具"的语义）。此前是 hasToolCall 前置返回，把工具异常族 3 行 + 降级族
+//     6 行的计数整个吞掉（spec §3.3）。
+//   - **空串不计数**：上游没给 finishReason（截断流）不等于"未知枚举"，冒充 unmapped
+//     会让每次上游截断都进告警。未登记值才计 `finish_reason_unmapped`（三面统一）。
 func geminiChatFinishOf(reason string, dir domain.ProtocolConvert, hasToolCall bool) string {
-	if hasToolCall {
-		return "tool_calls"
-	}
-	for _, r := range geminiFinishToChat {
-		if r.gem == reason {
+	finish := "stop"
+	if reason != "" {
+		if r, ok := geminiClientFinishRowOf(reason); ok {
 			if r.drop != "" {
 				noteRespDrop(dir, r.drop)
 			}
-			return r.chat
+			finish = r.chat
+		} else {
+			// 未登记值：不冒充 content_filter，也不虚构 reason（stop = 正常结束）。
+			noteRespDrop(dir, geminiRespDropFinishUnmapped)
 		}
 	}
-	// 未登记值：不冒充 content_filter，也不虚构 reason（stop = 正常结束）。
-	return "stop"
+	if hasToolCall {
+		return "tool_calls"
+	}
+	return finish
 }
 
 // chatUsage 投影相关：gemini usageMetadata → chat 的四分量（**gross 入口**：净额
