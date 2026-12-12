@@ -90,8 +90,8 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 15 的二进制同时需要 2..15。
-	require.Equal(t, int64(15), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 16 的二进制同时需要 2..16。
+	require.Equal(t, int64(16), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
@@ -115,7 +115,38 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"0014 = price_entries.cache_write_1h_per_m（ent client 恒带该列，定价快照装载/手工价读写都展开全部"+
 			"schema 列，head=13 的库触达 price_entries 即 42703——这是 0013 contract 之后的 expand）；"+
 			"0015 = usage_logs.cache_creation_1h_tokens/price_cache_creation_1h_millis（写入面恒落两列、读面恒映射，"+
-			"head=14 的库插入即 42703；分区父表的列走迁移 + bootstrap-only 幂等 ALTER，0003 判例）。"+
+			"head=14 的库插入即 42703；分区父表的列走迁移 + bootstrap-only 幂等 ALTER，0003 判例）；"+
+			"0016 = money_unit_scale（**纯数据迁移**：金额最小单位 1e-5 → 1e-9 USD，全部金额列原地 ×10000。"+
+			"判据与前 15 条不同一档：它不改 schema，但改了既有数据的**语义**——本二进制按 1e-9 解读这些列，"+
+			"head=15 的库上读出来的余额/价格/成本全是 1/10000，属资损级错误，必须拦在启动门而不是运行期换算兜底）。"+
 			"（迁移号全局串行：同一个 version 在 ledger 里只能对应一种 schema 变更，"+
 			"所以在多个分支并行加迁移时，后落地的一条必须让位到下一个号）")
+}
+
+// TestNeedsZeroInstances 钉住「停机清单」的两条底账：清单里的版本必须真的存在（否
+// 则 preflight 在等一个永远不来的迁移，`-migrate up` 会在每次部署时白拒），且必须
+// 是 expand 阶段（contract 走的是 `-allow-contract` 的显式承认，不是停机闸门；
+// 混在一起会让「为什么这次升级要停」变得不可读）。
+func TestNeedsZeroInstances(t *testing.T) {
+	all, err := loadMigrations(migrationFS)
+	require.NoError(t, err)
+	byVersion := make(map[int64]Migration, len(all))
+	for _, m := range all {
+		byVersion[m.Version] = m
+	}
+	head, _ := Head()
+	for _, v := range NeedsZeroInstances() {
+		m, ok := byVersion[v]
+		require.True(t, ok, "停机清单里的 %04d 必须是本二进制真的有的迁移", v)
+		require.LessOrEqual(t, v, head, "停机清单里的版本不能超过 head")
+		require.Equal(t, PhaseExpand, m.Phase,
+			"%04d 是停机清单里的迁移，阶段必须是 expand（contract 的闸门是 -allow-contract）", v)
+	}
+	// 0016 是当前唯一一条：它整体缩放全部金额列，混合版本窗口不可事后区分。
+	require.Equal(t, []int64{16}, NeedsZeroInstances())
+
+	// 拷贝语义：调用方改返回值不得影响内部清单（preflight 每次部署都会读它）。
+	got := NeedsZeroInstances()
+	got[0] = 999
+	require.Equal(t, []int64{16}, NeedsZeroInstances(), "NeedsZeroInstances 必须返回拷贝")
 }

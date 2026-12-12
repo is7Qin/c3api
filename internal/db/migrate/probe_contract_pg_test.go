@@ -207,7 +207,17 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	require.NoError(t, err)
 	require.NotEmpty(t, catalog.Missing(atExpand12, atHead), "前提：0013 真的删了对象")
 
-	// —— down 段一：回滚 0015（usage_logs 表尾两列）⇒ 逐字节回到 at0014 ——
+	// —— down 段零：回滚 0016（纯数据：金额单位缩放）⇒ catalog 必须逐字节不变 ——
+	rolled16, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled16.Rolled, 1)
+	require.Equal(t, int64(16), rolled16.Rolled[0].Version, "回滚的是 0016")
+	after0016, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, atHead.Static, after0016.Static,
+		"0016 是纯数据迁移，down 不得改动 catalog")
+
+	// —— down 段一：再回滚 0015（usage_logs 表尾两列）⇒ 逐字节回到 at0014 ——
 	rolled15, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled15.Rolled, 1)

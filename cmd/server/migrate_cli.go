@@ -55,6 +55,7 @@ type migrateFlags struct {
 	target           int64
 	allowContract    bool
 	allowDestructive bool
+	allowLiveMembers bool
 	snapshot         string
 }
 
@@ -69,6 +70,8 @@ func registerMigrateFlags(fs *flag.FlagSet) *migrateFlags {
 		"with -migrate up: also apply *_contract migrations (destructive, irreversible)")
 	fs.BoolVar(&m.allowDestructive, "allow-destructive", false,
 		"with -migrate down: confirm that dropping what the migration created also drops the data")
+	fs.BoolVar(&m.allowLiveMembers, "allow-live-members", false,
+		"with -migrate up: apply migrations that need zero serving instances even though Redis discovery still lists live members (scale to replicas=0 instead when you can)")
 	fs.StringVar(&m.snapshot, "snapshot", "",
 		"with -migrate adopt: fingerprint tag of the last released schema (e.g. 0002; 0001 = legacy baseline)")
 	return m
@@ -80,6 +83,10 @@ type migrateOptions struct {
 	Target           int64
 	AllowContract    bool
 	AllowDestructive bool
+	// AllowLiveMembers 显式承认「我知道现在有实例在跑/拿不到在线实例清单，但我要照升」。
+	// 只有 up 认这个 flag（其余子命令传它报错）：它是停机闸门的唯一逃生口，混进
+	// down/status 只会让「为什么这次要停」变得不可读。
+	AllowLiveMembers bool
 	Snapshot         string
 }
 
@@ -107,6 +114,7 @@ func (m *migrateFlags) options() (migrateOptions, error) {
 			{m.target != 0, "-target"},
 			{m.allowContract, "-allow-contract"},
 			{m.allowDestructive, "-allow-destructive"},
+			{m.allowLiveMembers, "-allow-live-members"},
 			{m.snapshot != "", "-snapshot"},
 		} {
 			if err := exclusive("", check.set, check.name); err != nil {
@@ -121,6 +129,7 @@ func (m *migrateFlags) options() (migrateOptions, error) {
 		if err := exclusive(migrateCmdUp, m.allowDestructive, "-allow-destructive"); err != nil {
 			return migrateOptions{}, err
 		}
+		opt.AllowLiveMembers = m.allowLiveMembers
 		if err := exclusive(migrateCmdUp, m.snapshot != "", "-snapshot"); err != nil {
 			return migrateOptions{}, err
 		}
@@ -138,6 +147,9 @@ func (m *migrateFlags) options() (migrateOptions, error) {
 		if err := exclusive(migrateCmdDown, m.snapshot != "", "-snapshot"); err != nil {
 			return migrateOptions{}, err
 		}
+		if err := exclusive(migrateCmdDown, m.allowLiveMembers, "-allow-live-members"); err != nil {
+			return migrateOptions{}, err
+		}
 		if !m.allowDestructive {
 			return migrateOptions{}, errors.New("`-migrate down` drops what the migration created, data included; pass -allow-destructive to confirm (the migration's `-- ROLLBACK DROPS:` line says what goes)")
 		}
@@ -152,6 +164,9 @@ func (m *migrateFlags) options() (migrateOptions, error) {
 		if err := exclusive(migrateCmdAdopt, m.allowDestructive, "-allow-destructive"); err != nil {
 			return migrateOptions{}, err
 		}
+		if err := exclusive(migrateCmdAdopt, m.allowLiveMembers, "-allow-live-members"); err != nil {
+			return migrateOptions{}, err
+		}
 		if strings.TrimSpace(m.snapshot) == "" {
 			return migrateOptions{}, errors.New("`-migrate adopt` requires -snapshot <tag>: the fingerprint of the last released schema (e.g. -snapshot 0002; 0001 = legacy baseline). Adoption is never automatic")
 		}
@@ -164,6 +179,7 @@ func (m *migrateFlags) options() (migrateOptions, error) {
 			{m.target != 0, "-target"},
 			{m.allowContract, "-allow-contract"},
 			{m.allowDestructive, "-allow-destructive"},
+			{m.allowLiveMembers, "-allow-live-members"},
 			{m.snapshot != "", "-snapshot"},
 		} {
 			if err := exclusive(command, check.set, check.name); err != nil {
@@ -178,8 +194,17 @@ func (m *migrateFlags) options() (migrateOptions, error) {
 
 // runMigrate 执行子命令并返回进程退出码（0 = 成功）。
 //
-// 只开 DB：不连 Redis、不装配仓库图、不起监听端口。配置仍由 config.Load 校验
-// （与 serve 同一份文件），所以 `-migrate up` 的失败面就只有"配置错"与"迁移错"。
+// 默认只开 DB：不连 Redis、不装配仓库图、不起监听端口。配置仍由 config.Load 校验
+// （与 serve 同一份文件），所以迁移子命令的失败面就只有"配置错"与"迁移错"。
+//
+// **不变式破例（0016 起，spec money-unit-scale §4 S2.4）**：`-migrate up` 在**确实**
+// 有待应用的停机迁移（migrate.NeedsZeroInstances，当前只有 0016 金额单位缩放）且未传
+// `-allow-live-members` 时，会连一次 Redis 读 discovery 心跳（exclusiveUpPreflight，
+// 见 migrate_preflight.go）。理由：这是「必须先把实例缩到 0」的唯一可判前置条件——
+// 混合单位窗口不可事后区分（旧实例继续按旧单位写、新实例按新单位读），而 SQL 侧看不见
+// 「还有谁在跑」。破例被压到最小：唯一开 Redis 的路径是「有停机迁移待应用 + 未显式
+// 承认」；status/verify/down/adopt 与「没有待应用迁移的 up」仍然零 Redis 依赖。
+// 也不要把它挪进 serve 的启动路径：启动期缩放/放行正是本 spec 明令禁止的替代方案。
 func runMigrate(cfg *config.Config, opt migrateOptions) int {
 	ctx, cancel := context.WithTimeout(context.Background(), migrateTimeout)
 	defer cancel()
@@ -194,6 +219,11 @@ func runMigrate(cfg *config.Config, opt migrateOptions) int {
 
 	switch opt.Command {
 	case migrateCmdUp:
+		// preflight 必须在**任何写入之前**：它是 0016 的停机闸门，跟 contract 的
+		// -allow-contract 同一位置同一语义（拒绝时账本一行都不动）。
+		if err := exclusiveUpPreflight(ctx, cfg, db, opt); err != nil {
+			return migrateFail(opt.Command, "preflight", err)
+		}
 		return runMigrateUp(ctx, db, pool, nil, opt)
 	case migrateCmdDown:
 		return runMigrateDown(ctx, db, opt)

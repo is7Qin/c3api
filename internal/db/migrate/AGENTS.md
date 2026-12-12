@@ -82,9 +82,54 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   当前形状由 `repository/partition.go` 的 bootstrap-only 幂等 ALTER 补齐，与迁移文本
   逐字互锚在 `TestUsageLogCacheTTLAlterMatchesMigration`）。原编号 0013，同样因撞车
   重编号为 0015（内容不变）。
-- **`RequiredVersion` 已抬到 15**（0014 的 price_entries 列 + 0015 的 usage_logs 两列都是
-  请求路径真的读写）。`head<15` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑
-  补齐）。**`DBContract` 停在 13**：0014/0015 都是 0013 contract 之后的连续 expand ⇒
-  `DBContract=13 ≠ DBHead=15`，兼容判定 `db_contract == binary_contract` 不变；head 快照
-  是 `testdata/0015.catalog.txt`（0014 的中间形状不冻结文件，由 `runner_pg_test.go` 的
-  `Up(Target:14)` 捕获）。
+- 0016（`money_unit_scale`，**纯数据迁移、无 DDL**）把金额最小单位从 1e-5 USD 抬到
+  1e-9 USD：spec §3.2 表里每一列 `UPDATE … SET col = col * 10000`（NOT NULL 列用
+  `col <> 0` 跳零值、NULL 列用 `col IS NOT NULL` 保「未发布 ≠ 0 价」）。要点：
+  1. **手写文件、不改 0001**：它不是 schema 变更，`gen` 的产物（0001 与 head 快照）
+     只需要重跑 `-snapshot-head` 得到 `testdata/0016.catalog.txt`——它与 0015 快照
+     **逐字节相同**（数据迁移不产生新对象），这正是「0016 里混进一条 ALTER 就红」的判据。
+  2. **`SET LOCAL lock_timeout = '0'` 覆盖 runner 的 3s**：单位缩放必须原子，半缩放比
+     停机更危险——拿不到锁就无限等，宁可让 Job 挂着也不允许「超时回滚后部分成功」。
+     整条迁移仍是单事务（DDL/DML/账本行同进同退）。
+  3. **顺序有意义**：先 `usage_logs` 再 `supplier_reconciliation`——后者是供应商一致性
+     校验的对照组，两张表不同单位会把「单位不一致」报成「差额」。
+  4. **分区父表 UPDATE**（`usage_logs`/`usage_stats`/`usage_entity_stats`）自动覆盖既有
+     与未来分区；`usage_stats`/`usage_entity_stats` 保留 180d > logs 30d ⇒ 源分区可能
+     已被 DROP，**不可重算**，只能原地缩放。
+  5. **`redemption_uses` 没有 `type` 列** ⇒ 用 `EXISTS (… redemption_codes … type IN
+     ('balance','temp_balance'))` 限类型；`concurrency` 是计数，永远不缩放。
+  6. **`settings` 两个金额键**按整数串 ×10000（`numeric` 中转，避免超界脏值 22003 拖垮
+     整条迁移）；非整数串**一个字节都不改**。迁移里**不能** `RAISE NOTICE`——迁移文本
+     lint 禁 `DO $…`（见下一节），提示改由 `-migrate up` 的 preflight 在 Go 侧打印。
+  7. **停机 preflight**：`migrate.NeedsZeroInstances()` 列出「必须先把实例缩到 0」的版本
+     （当前只有 16），`cmd/server/migrate_preflight.go` 读 Redis discovery 心跳
+     （`discovery.LiveMembers`，与剪除同口径）并拒绝活跃 member，除非显式
+     `-allow-live-members`；Redis 不可达 fail-closed。这是 `-migrate up`「只开 DB：不连
+     Redis」不变式的**唯一**破例（且只在「0016 待应用 + 未承认」时发生）。
+     发布流程（`replicas=0` → 等 ≥20s → `helm upgrade` → 恢复）写在
+     `deploy/helm/README.md`；反例（`job-migrate.yaml` 是 pre-upgrade hook、旧 pod 仍在
+     服务；`db_head > binary_head ⇒ serve + WARN` 证明旧二进制会在新库上继续写）也记在
+     0016 的文件头里，别改成「启动期缩放」。
+  8. **down** 同表同列 `/10000`：整数截断是**声明过的**损失（`ROLLBACK DROPS:` 行写明），
+     只用于回滚到旧二进制且同样要求停机；`supplier_settlements`/`supplier_frozen_chunks`
+     的 `CHECK (> 0)` 在 1..9999 行上会让整条 down 回滚（有意：不留 0 金额行）。
+  9. 钉住它的用例：`money_unit_scale_pg_test.go`（A5/A6 逐列 ×10000、不该动的列、
+     down 截断）、`runner_pg_test.go`（catalog 逐字节不变、0016 待应用清单）、
+     `cmd/server/migrate_preflight_pg_test.go`（A7 退出码 + 账本不动）。
+- **`RequiredVersion` 已抬到 16**（0016 改了既有数据的**语义**：本二进制按 1e-9 解读
+  全部金额列，head<16 的库上读出来是 1/10000——资损级错误，必须拦在启动门而不是运行期
+  换算兜底）。`head<16` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
+  **`DBContract` 停在 13**：0014/0015/0016 都是 0013 contract 之后的连续 expand ⇒
+  `DBContract=13 ≠ DBHead=16`，兼容判定 `db_contract == binary_contract` 不变；head 快照
+  是 `testdata/0016.catalog.txt`（= 0015 快照；0014 的中间形状不冻结文件，由
+  `runner_pg_test.go` 的 `Up(Target:14)` 捕获，0016 的形状判据是「与 at0015 逐字节相同」）。
+
+## 迁移文本禁用构造（`migrate.go` 的 `forbiddenSQLPattern`）
+
+所有 phase 的 **up.sql** 都禁 `DO $…` 块与 `CREATE INDEX CONCURRENTLY`：前者让文本
+lint 出现盲区，后者与「单事务」互斥。**后果**：`RAISE NOTICE/EXCEPTION`（只有 PL/pgSQL
+才有）在 up 迁移里不可用——需要「迁移时告诉运维一件事」时，正确做法是 Go 侧打印（先例：
+0016 的 settings 提示在 `cmd/server/migrate_preflight.go`）。
+`validateSQL` 只看 `m.UpSQL`（`forbiddenSQLPattern` 是对 up 文件跑的），所以 0002 的
+**down** 至今保留着 `DO $$ … RAISE EXCEPTION` 的前置检查——那是合法的，别把它当成
+「up 也能写 DO 块」的先例。

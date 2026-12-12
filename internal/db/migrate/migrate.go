@@ -176,6 +176,16 @@ func Head() (version int64, phase string) {
 //     迁移号让位说明：本功能原编号 0012/0013 与远端已发布的 probe 迁移撞车，合并时
 //     统一重编号为 0014/0015（内容不变）——迁移号全局串行，同一个 version 在 ledger
 //     里只能对应一种 schema 变更。
+//   - 16 = `0016_money_unit_scale`（**纯数据迁移**：金额最小单位 1e-5 USD → 1e-9 USD，
+//     全部金额列原地 ×10000）。判据与前 15 条不同一档：它不改 schema，但**改了既有
+//     数据的语义**——本二进制（S1 起）把 `users.balance` 等列按 1e-9 解读，head=15 的
+//     库上这些列还是 1e-5 口径 ⇒ 读出来的余额/价格/成本全部是 **1/10000**。那是资损
+//     级错误，所以必须拦在启动门（`db_head < 16` ⇒ readonly + 打印 run `-migrate up`），
+//     不能靠运行期换算兜底（双单位并存会污染每一处聚合 SQL，spec §4 S2.6）。
+//     这条迁移是**唯一**的单位升级动作：不允许进程内启动期回填，也不允许靠
+//     `pricing sync` 重放替代（手工价 `source='manual'` 永不被覆盖、落榜模型不更新）。
+//     发布顺序：`replicas=0` → 等 ≥20s（discovery keyTTL）→ `-migrate up`（preflight
+//     拒绝活跃 member）→ 恢复副本，见 deploy/helm/README.md 与 internal/db/migrate/AGENTS.md。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -184,7 +194,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 15
+const RequiredVersion int64 = 16
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -458,6 +468,26 @@ func Inspect(ctx context.Context, db *sql.DB) (catalog.Manifest, error) {
 func Verify(ctx context.Context, db *sql.DB) (Verdict, error) {
 	return newRunner(db, migrationFS, LockOptions{}).verify(ctx)
 }
+
+// needsZeroInstances 是「必须先把所有实例缩到 0 才能应用」的版本清单（当前只有
+// 0016 金额单位整体缩放）。
+//
+// 为什么是代码常量而不是从迁移文件头推断：与 RequiredVersion 同一条纪律——「这条
+// 迁移要求在线实例数为 0」不是 schema 的形状，把它编码进文件名/SQL 注释只会多出一处
+// 需要同步的真相；它必须与迁移实现同一处被评审。
+//
+// 为什么 0016 在内：它把**每一个金额列**原地 ×10000，而混合版本窗口不可事后区分
+// （旧二进制把新单位读成 ×10000 的余额、新二进制把旧单位读成 1/10000）。Redis 心跳
+// member 不带版本（discovery.go 的 hostname-pid-nonce），所以「有没有别人在跑」是
+// 唯一可判的前置条件，由 cmd/server 的 `-migrate up` preflight 读 Redis 判定。
+//
+// 新增一条这样的迁移 = 在这里加一行 + 在 cmd/server/migrate_preflight.go 写明理由；
+// TestNeedsZeroInstances 会钉住「清单里的版本真的存在、且不高于 head」。
+func needsZeroInstances() []int64 { return []int64{16} }
+
+// NeedsZeroInstances 返回「必须先把实例缩到 0 才能应用」的版本清单（拷贝，防调用方
+// 改到内部清单）。给 `-migrate up` 的 preflight 用（cmd/server）。
+func NeedsZeroInstances() []int64 { return append([]int64(nil), needsZeroInstances()...) }
 
 // Adopt 把「账本空 + 已有 schema」的库收养为 baseline 版本。
 func Adopt(ctx context.Context, db *sql.DB, opts AdoptOptions) (AdoptResult, error) {
