@@ -777,6 +777,12 @@ type reqMeta struct {
 	AffinityHash uint64
 	HasAffinity  bool
 	clientIP     string // 客户端 IP（guardPipeline 入口鉴权前提取；401 及全部拒绝路径带）
+	// payerID 付款主体决议结果（spec 2026-12-12-org-shared-balance §5，K4/K2）：
+	// 0 = 个人付款（使用个人余额，今天的全部请求）；> 0 = 组织 id（组织共享余额）。
+	// **P2 只加契约、不接线**：没有任何代码写这个字段（决议 ResolvePayer 属 P3），
+	// 因此恒 0 ⇒ 出生盖章恒写 NULL（个人）。P3 在 guardPipeline 里每请求写一次
+	// （`rm.payerID = payerID`），出生盖章面不用改。
+	payerID int64
 	// 分组级 service_tier 强制覆盖决议（读请求阶段记录，与计费装配无关）：
 	// forceTier/forceWire = 命中后的计费档位与线上值；forceHit = 是否命中；
 	// forceDefer = 命中且最终可能落在 responses 且全局策略非空 —— policy 延迟到
@@ -794,11 +800,18 @@ type reqMeta struct {
 	convBody   []byte
 }
 
+// payerKindOrg 是 usage_logs.payer_kind 的**唯一非 NULL 值**（spec 2026-12-12
+// §3 K2 冻结值域：NULL = 个人付款，'org' = 组织付款）。值域本身由 0017 的
+// usage_logs_payer_check 在 DB 侧收死（第三条值会让行永久滞留未结算），这里是
+// Go 侧写点的同一个字面量——别在别处再造第二份。
+const payerKindOrg = "org"
+
 // logWithCtx 从 ctx 读请求元数据填日志归属（user_id/key_id；context 传递
 // ——不改变 Call/buildLog 签名；无 KeyMeta 的路径保持 0）+ 客户端 IP
 // （client_ip——guardPipeline 入口提取，全部日志路径恒带）+ service_tier
 // 归一化值填 BillingTier（计费启用路径；无 tier 的路径保持空）+ TTFT（流式
-// 首 chunk 采集；非流式/失败路径无值 → nil）。rm 为指针（handleFormat 原地补
+// 首 chunk 采集；非流式/失败路径无值 → nil）+ **付款主体出生快照**
+// （payer_kind/payer_id，K2：唯一写点）。rm 为指针（handleFormat 原地补
 // tier，单次 context 写入；全程请求 goroutine 内同步访问）。
 func logWithCtx(ctx context.Context, l *domain.UsageLog) *domain.UsageLog {
 	if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok {
@@ -807,6 +820,17 @@ func logWithCtx(ctx context.Context, l *domain.UsageLog) *domain.UsageLog {
 		l.ClientIP = rm.clientIP
 		if rm.hasTier {
 			l.BillingTier = rm.tier.String()
+		}
+		// 付款主体出生冻结（spec 2026-12-12-org-shared-balance §5，K2）：请求出生
+		// 那一刻定一次、此后**永不重解析**（结算侧只按这两列分车道）。两列可空成对：
+		// > 0 才盖章（0 = 个人付款 ⇒ 保持 nil ⇒ SQL 落 NULL，与今天的每一行一致）。
+		// 显式判 > 0 而不是 != 0：负数/非法值绝不该被写成组织付款（0017 的 CHECK 也
+		// 会拒绝）。P2 只有契约：rm.payerID 恒 0（决议未接线）⇒ 本分支不可达。
+		if rm.payerID > 0 {
+			kind := payerKindOrg
+			id := rm.payerID // 拷贝：出生快照不得随 rm 后续变化
+			l.PayerKind = &kind
+			l.PayerID = &id
 		}
 	}
 	if ttft, ok := ctx.Value(ctxKeyTTFT{}).(*int64); ok {

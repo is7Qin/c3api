@@ -194,6 +194,11 @@
   （`Conversation`/`CacheDomain`/`InstallationID`），不读未导出的槽位会话。
 - 续接存储实现在 `internal/continuation`（不在本包改）；SDK 请求整形与会话簿实现在 codex-sdk。
 - 计费/用量记录单写点在 usage；本包只经 `routeLog`/`recordRejected`/`finish` 出生定态。
+  **付款主体出生快照**（`usage_logs.payer_kind/payer_id`，K2）：唯一写点是 `logWithCtx`
+  （`forward.go`，全部日志构造的 ctx 盖章点，`routeLog` 之前）——`reqMeta.payerID > 0`
+  才写 `'org'` + 拷贝 id，否则保持 nil（SQL 落 NULL）。P2 只加契约：`reqMeta.payerID`
+  **恒 0**（无任何写者；决议 `ResolvePayer` 属 P3），所以两列恒 NULL、零行为差异。
+  结算侧**永不重解析**（K2）；两条用户结算车道用 `payer_kind IS NULL` 正面白名单取批。
 
 ## 验证
 
