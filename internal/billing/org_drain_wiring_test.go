@@ -52,7 +52,7 @@ func TestDrainOrgSettlementRefreshesWalletNotUser(t *testing.T) {
 	require.NoError(t, bal.Reload(ctx))
 	require.NoError(t, bal.ReloadMultipliers(ctx))
 	require.NoError(t, bal.ReloadOrgFunds(ctx))
-	require.True(t, bal.HasOrgs(), "有组织记录 ⇒ org phase 开")
+	require.True(t, bal.HasOrgFunds(), "有组织记录 ⇒ org phase 开")
 
 	f := NewFlusher(FlushConfig{
 		FlushInterval:          time.Hour,

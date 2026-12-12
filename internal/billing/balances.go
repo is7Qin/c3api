@@ -8,6 +8,7 @@ package billing
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -63,10 +64,19 @@ type multipliers struct {
 	// 组织授予不再是一张独立 map（X8+X17）：那会让 org 路径变成 2 次 map 读，且
 	// 多组织放开后 (user, 单组织值) 的形状根本装不下第二个组织。
 	memberOrg map[int64][]domain.OrgMembership
-	// hasOrgs 闸门：没有任何 active 成员时有效倍率完全跳过 org 分支（无组织部署
-	// = 今天的行为，1 个分支的代价）。宁可少一次 map 读，也不要让未启用该特性的
-	// 部署为它付钱。
-	hasOrgs bool
+	// hasOrgPolicy 政策域闸门：没有任何 active 成员时有效倍率完全跳过 org 分支
+	// （无组织部署 = 今天的行为，1 个分支的代价）。宁可少一次 map 读，也不要让
+	// 未启用该特性的部署为它付钱。
+	//
+	// 命名是语义的一部分（AX4）：政策域谓词 =「有 active 成员」（hasOrgPolicy），
+	// 资金域谓词 =「有任何组织记录」（HasOrgFunds）——两者语义相反，**不得**合并。
+	hasOrgPolicy bool
+	// policyLoaded 政策域是否**成功装载过**（AX4：nil 视图与「装载了但真空」的
+	// 区分器）。false = 从未装载成功（首载失败/未装配），此时 hasOrgPolicy 的
+	// false **不代表没有组织**，ResolvePayer 不许据此判个人（见 payer.go）。
+	// 运行期装载失败沿用旧视图时保持 prev.policyLoaded 不变（旧视图仍是已装载
+	// 的已知正确快照）。
+	policyLoaded bool
 }
 
 // Balances 余额只读快照（毫分；对齐 pricing 快照模式）：atomic.Pointer 换整表，
@@ -127,7 +137,7 @@ func (b *Balances) Reload(ctx context.Context) error {
 	// 这次 Reload 与 ReloadMultipliers 之间丢更新（见 writeMu 注释）。
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
-	view, err := b.loadMultiplierView(ctx, false)
+	view, _, err := b.loadMultiplierView(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -144,14 +154,18 @@ func (b *Balances) Reload(ctx context.Context) error {
 
 // ReloadMultipliers 定向刷新倍率快照（接线矩阵：组倍率/assignment 专属倍率/
 // 组织政策变更 ≠ 余额变更，不走全量 Reload——避免 O(n) 用户余额重载）。组倍率 +
-// 用户专属倍率 + **组织政策域**三路都成功才整体换新（快照内自洽）；失败 fail-safe：
-// Warn + 保留旧倍率快照（错误 ≤ BalanceRefreshInterval ticker 兜底收敛）。
+// 用户专属倍率 + **组织政策域**三路都成功才整体换新（快照内自洽）；**运行期**政策
+// 域失败 fail-safe：WARN + 保留旧政策视图（旧视图是一份已知正确的快照），错误由
+// 下一次政策写/KindMultipliers 失效收敛。
+//
+// 首载**不**走这条：政策域首载失败必须 fail-fast（见 ReloadMultipliersStrict），
+// 因为「空政策视图」会被 ResolvePayer 读成「没有组织」⇒ 成员静默按个人扣费。
 //
 // 它是政策域的**唯一装载入口**（spec §10：政策 map 只在这里装）。
 func (b *Balances) ReloadMultipliers(ctx context.Context) error {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
-	view, err := b.loadMultiplierView(ctx, true)
+	view, _, err := b.loadMultiplierView(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -163,55 +177,86 @@ func (b *Balances) ReloadMultipliers(ctx context.Context) error {
 	return nil
 }
 
-// loadMultiplierView 是 multipliers 快照的**唯一**装载函数（Reload 与
-// ReloadMultipliers 共用）。loadPolicy 决定是否装载组织政策域：
+// ReloadMultipliersStrict **政策域首载**（启动装配期）：与 ReloadMultipliers 同形态，
+// 但政策域装载失败 ⇒ 返回 error（调用方拒绝启动），而不是沿用（空的）旧视图。
+//
+// 为什么首载必须炸（AX4）：P3 之后政策域决定「谁付钱」——空视图会让 ResolvePayer
+// 第 1 行判「无组织 ⇒ 个人」，有个人余额的组织成员就被静默按个人扣费（S-N2 形态，
+// 且无任何报错）。运行期失败保留旧视图则不同：旧视图是上一轮**成功装载**的已知
+// 正确快照，最多陈旧一个周期。
+func (b *Balances) ReloadMultipliersStrict(ctx context.Context) error {
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	view, policyErr, err := b.loadMultiplierView(ctx, true)
+	if err != nil {
+		return err
+	}
+	if policyErr != nil {
+		return fmt.Errorf("org policy initial load: %w", policyErr)
+	}
+	b.mult.Store(view)
+	b.orgFundKick()
+	return nil
+}
+
+// loadMultiplierView 是 multipliers 快照的**唯一**装载函数（Reload /
+// ReloadMultipliers / ReloadMultipliersStrict 共用）。loadPolicy 决定是否装载组织
+// 政策域：
 //   - false（Reload：10s 余额刷新 / KindUsers）：**不查 org SQL**，复用当前政策
 //     视图（spec §10 的单写者 + 零放大纪律）；调用方必须持 writeMu。
-//   - true（ReloadMultipliers：KindMultipliers ≤200ms / 启动首刷）：装载政策域。
+//   - true（ReloadMultipliers：KindMultipliers ≤200ms；ReloadMultipliersStrict：
+//     启动首载）：装载政策域。
+//
+// 返回值：view + policyErr（仅政策域失败）+ err（组/assignment 倍率失败）。把
+// policyErr 单独返回是 AX4 的收敛点：**运行期**失败只 WARN + 沿用旧政策视图，
+// 而**首载**失败返回给 ReloadMultipliersStrict ⇒ 启动装配期 fail-fast。
 //
 // 两域发布策略不同，这是刻意的：
 //   - 用户/组倍率（既有的两路）失败 ⇒ 返回错误、整份快照保留旧值（快照内自洽，
 //     三路混新旧比整份旧值更危险）；
-//   - 组织政策域失败 ⇒ **只 WARN + 沿用旧政策视图**，绝不阻断余额/users 发布：
-//     组织是新增的次要事实，让它冻结余额快照是拿新特性去砸既有功能。
+//   - 组织政策域失败 ⇒ **运行期**只 WARN + 沿用旧政策视图，绝不冻结余额/users
+//     发布（旧视图是已知正确快照；拿新增事实去砸既有功能没有收益）。
 //
 // 政策域内部两路（成员 / 授予）是**一个原子单元**：任一路失败就整域沿用旧值，
 // 否则会出现「新成员集合 + 旧授予集合」这种两半拼接的中间态。
-func (b *Balances) loadMultiplierView(ctx context.Context, loadPolicy bool) (*multipliers, error) {
+func (b *Balances) loadMultiplierView(ctx context.Context, loadPolicy bool) (*multipliers, error, error) {
 	gm, err := b.loader.LoadGroupMultipliers(ctx)
 	if err != nil {
 		b.log.Warn("group multiplier snapshot reload failed", logx.Error(err))
-		return nil, err
+		return nil, nil, err
 	}
 	am, err := b.loader.LoadAssignmentMultipliers(ctx)
 	if err != nil {
 		b.log.Warn("assignment multiplier snapshot reload failed", logx.Error(err))
-		return nil, err
+		return nil, nil, err
 	}
 	view := &multipliers{assignments: am, groups: gm}
 	if !loadPolicy {
 		// 复用当前政策视图（读侧零锁；写侧由调用方持 writeMu 串行）。
 		if prev := b.mult.Load(); prev != nil {
 			view.memberOrg = prev.memberOrg
-			view.hasOrgs = prev.hasOrgs
+			view.hasOrgPolicy = prev.hasOrgPolicy
+			view.policyLoaded = prev.policyLoaded
 		}
-		return view, nil
+		return view, nil, nil
 	}
-	members, err := b.loader.LoadOrgPolicy(ctx)
-	if err == nil {
+	members, policyErr := b.loader.LoadOrgPolicy(ctx)
+	if policyErr == nil {
 		var grants []domain.OrgGroupGrant
-		if grants, err = b.loader.LoadOrgGroupMultipliers(ctx); err == nil {
+		if grants, policyErr = b.loader.LoadOrgGroupMultipliers(ctx); policyErr == nil {
 			view.memberOrg = foldOrgGrants(members, grants)
-			view.hasOrgs = len(members) > 0
-			return view, nil
+			view.hasOrgPolicy = len(members) > 0
+			view.policyLoaded = true
+			return view, nil, nil
 		}
 	}
-	b.log.Warn("org policy snapshot reload failed; keeping previous policy view", logx.Error(err))
+	b.log.Warn("org policy snapshot reload failed; keeping previous policy view", logx.Error(policyErr))
 	if prev := b.mult.Load(); prev != nil {
 		view.memberOrg = prev.memberOrg
-		view.hasOrgs = prev.hasOrgs
+		view.hasOrgPolicy = prev.hasOrgPolicy
+		view.policyLoaded = prev.policyLoaded
 	}
-	return view, nil
+	return view, policyErr, nil
 }
 
 // foldOrgGrants 把组织授予**折进**成员值（X8+X17，spec K6 政策域形状）：
@@ -285,7 +330,7 @@ func (b *Balances) BalanceOf(uid int64) (int64, bool) {
 //     （A 6.5–7.0）——同时满足「调用点内联」与「Hit 比值 ≤1.02」。
 //
 // **K5 语义逐字保留**：assignment 命中即返回（1 次 map 读 + 早退）、组织授予优先于
-// 组默认、hasOrgs==false 时 org 分支整段跳过；组织路径是成员 map 1 次读 + 值内短
+// 组默认、hasOrgPolicy==false 时 org 分支整段跳过；组织路径是成员 map 1 次读 + 值内短
 // 切片扫描（授予已折进成员值，X8+X17）。m==10000 的恒等短路由调用方
 // applyMultiplier 承担。
 func (b *Balances) EffectiveMultiplier(userID, groupID int64) int {
@@ -309,7 +354,7 @@ func effectiveMultiplierFull(m *multipliers, userID, groupID int64) int {
 		return am
 	}
 	var c domain.MultiplierCandidates
-	if m.hasOrgs {
+	if m.hasOrgPolicy {
 		// 组织被 disabled ⇒ 授予不算（kill switch 与倍率权益同源；orgActive 由
 		// 政策域装载时折进成员值，不在这里查第二份状态）。
 		//

@@ -9,9 +9,9 @@ package billing
 //   - ResolvePayer 真值表逐格（含 kill switch、无钱包、余额<=0、额度两态、视图 nil
 //     的 fail-closed；**disabled × 成员未开启组织余额 × fallback 两态**——行序要求
 //     「开关先于 kill switch」，反序会把个人付款打成 402，P3 裁决 P1-1）；
-//   - hasOrgs 语义 = 「存在任何组织记录」（**不得**收窄成「存在 active 组织」）；
+//   - HasOrgFunds 语义 = 「存在任何组织记录」（**不得**收窄成「存在 active 组织」）；
 //   - SetOrg 定向刷新不污染同号 user 的余额快照（review-funds A3）；
-//   - org 是既有 drain 循环的第三个 phase，`hasOrgs=false` 时零调用（未启用零成本）。
+//   - org 是既有 drain 循环的第三个 phase，`HasOrgFunds()==false` 时零调用（未启用零成本）。
 
 import (
 	"context"
@@ -55,7 +55,7 @@ func TestResolvePayerTruthTable(t *testing.T) {
 	}{
 		{
 			name: "无组织部署_闸门短路", load: fakeBalLoader{m: map[int64]int64{userID: 5}},
-			want: 0, wantOK: true, why: "hasOrgs=false ⇒ 个人（0.96ns 闸门）",
+			want: 0, wantOK: true, why: "hasOrgPolicy=false ⇒ 个人（约 1ns 闸门）",
 		},
 		{
 			name: "非成员", load: fakeBalLoader{m: map[int64]int64{}, om: map[int64][]domain.OrgMembership{99: {{OrgID: orgID, OrgActive: true}}}},
@@ -167,18 +167,18 @@ func TestSetOrgDoesNotPolluteUserBalance(t *testing.T) {
 	require.True(t, payerOK)
 }
 
-// TestHasOrgsMeansAnyOrgRecord hasOrgs 语义 = **存在任何组织记录**（钱包行恒存在
+// TestHasOrgFundsMeansAnyOrgRecord HasOrgFunds 语义 = **存在任何组织记录**（钱包行恒存在
 // ⇒ org_wallets 非空即可证）：不得收窄成「存在 active 组织」——组织全部 disabled 时
 // 仍可能有存量未结算 org 行，org 车道必须继续跑。
-func TestHasOrgsMeansAnyOrgRecord(t *testing.T) {
+func TestHasOrgFundsMeansAnyOrgRecord(t *testing.T) {
 	b := NewBalances(fakeBalLoader{}, nil)
 	require.NoError(t, b.ReloadOrgFunds(context.Background()))
-	require.False(t, b.HasOrgs(), "空库：没有组织记录 ⇒ org phase 整段跳过")
+	require.False(t, b.HasOrgFunds(), "空库：没有组织记录 ⇒ org phase 整段跳过")
 
 	// 只有一个 disabled 组织（无 active 成员、无资金事实）：钱包行仍在。
 	b2 := NewBalances(fakeBalLoader{ow: map[int64]int64{7: 0}}, nil)
 	require.NoError(t, b2.ReloadOrgFunds(context.Background()))
-	require.True(t, b2.HasOrgs(), "存在组织记录（钱包行）⇒ hasOrgs 必须为真（不得收窄成 active 组织）")
+	require.True(t, b2.HasOrgFunds(), "存在组织记录（钱包行）⇒ HasOrgFunds 必须为真（不得收窄成 active 组织）")
 }
 
 // TestBudgetGate K8 两态判据。
@@ -190,7 +190,7 @@ func TestBudgetGate(t *testing.T) {
 	require.False(t, BudgetGate(100, 101))
 }
 
-// TestSettleOrgPhaseGated org phase 的 hasOrgs 门控：未启用组织时**零调用**（一次
+// TestSettleOrgPhaseGated org phase 的 HasOrgFunds 门控：未启用组织时**零调用**（一次
 // atomic load 门控），启用后走到 SettleOrgBatch（K7「未启用零成本」的结构证据）。
 func TestSettleOrgPhaseGated(t *testing.T) {
 	store := newFakeLedgerStore()
@@ -198,14 +198,69 @@ func TestSettleOrgPhaseGated(t *testing.T) {
 
 	var failedB, failedF, failedO [settleParallelism]bool
 	f.consumeBatchFiltered(context.Background(), &failedB, &failedF, &failedO)
-	require.Zero(t, store.orgCalls, "hasOrgs=false ⇒ org phase 整段跳过（不发 SQL、不建 goroutine）")
+	require.Zero(t, store.orgCalls, "HasOrgFunds()==false ⇒ org phase 整段跳过（不发 SQL、不建 goroutine）")
 
 	// 载入一个组织钱包 ⇒ 门开（即便没有 org 行，也会调用一次语句，返回 0 行进）。
 	require.NoError(t, f.bal.ReloadOrgFunds(context.Background()))
 	// 用只含钱包的组织 loader：直接替换视图（fakeBalLoader 的 ow）。
 	f.bal = NewBalances(fakeBalLoader{ow: map[int64]int64{7: 0}}, nil)
 	require.NoError(t, f.bal.ReloadOrgFunds(context.Background()))
-	require.True(t, f.bal.HasOrgs())
+	require.True(t, f.bal.HasOrgFunds())
 	f.consumeBatchFiltered(context.Background(), &failedB, &failedF, &failedO)
-	require.Equal(t, settleParallelism, store.orgCalls, "hasOrgs=true ⇒ K 桶各调用一次 org 车道")
+	require.Equal(t, settleParallelism, store.orgCalls, "HasOrgFunds()==true ⇒ K 桶各调用一次 org 车道")
+}
+
+// TestResolvePayerPolicyUnloadedFailsClosedForMembers（AX4）：「政策域空」不得被
+// 读成「没有组织」⇒ 组织成员静默按个人扣费（S-N2 形态）。
+//
+// 关键格：余额刷新（Reload，loadPolicy=false）会**发布**一份空政策视图（指针非
+// nil、policyLoaded=false）。修前 ResolvePayer 只看 hasOrgs「false ⇒ 个人」，
+// 这个窗口里成员会被静默扣个人余额；修后 policyLoaded=false 走保守决议，资金域
+// 已证明成员 ⇒ fail-closed (0,false) ⇒ 402。
+func TestResolvePayerPolicyUnloadedFailsClosedForMembers(t *testing.T) {
+	const (
+		userID = int64(11)
+		orgID  = int64(7)
+	)
+	b := NewBalances(fakeBalLoader{
+		failAt: 4, // LoadOrgPolicy 失败（政策域从未装载成功）
+		m:      map[int64]int64{userID: 500},
+		ofm:    []domain.OrgFundMember{{OrgID: orgID, UserID: userID, UseOrgBalance: true}},
+		ow:     map[int64]int64{orgID: 1000},
+	}, nil)
+	// 余额刷新先行：即使政策域没装载，Reload 也会发布「空政策视图」指针。
+	require.NoError(t, b.Reload(context.Background()))
+	require.NoError(t, b.ReloadOrgFunds(context.Background()))
+	snap := b.mult.Load()
+	require.NotNil(t, snap)
+	require.False(t, snap.policyLoaded, "政策域装载失败 ⇒ policyLoaded 必须为 false")
+	require.False(t, snap.hasOrgPolicy)
+
+	_, ok := b.ResolvePayer(userID)
+	require.False(t, ok,
+		"政策域未装载 + 资金域证明成员 ⇒ 不得静默按个人结算（必须 fail-closed ⇒ 402）")
+
+	// 非成员不受影响：两域都没有它的组织证据 ⇒ 个人（既有语义）。
+	got, ok := b.ResolvePayer(999)
+	require.Zero(t, got)
+	require.True(t, ok)
+}
+
+// TestReloadMultipliersStrictFailsOnPolicyLoad（AX4）启动首载：政策域失败必须
+// 返回 error（装配层据此拒绝启动）；运行期版本则 WARN + 保留旧视图、返回 nil。
+// 两条路径的差异就是「首载没有旧视图可保留」这一个事实。
+func TestReloadMultipliersStrictFailsOnPolicyLoad(t *testing.T) {
+	ctx := context.Background()
+	b := NewBalances(fakeBalLoader{failAt: 4}, nil)
+
+	err := b.ReloadMultipliersStrict(ctx)
+	require.Error(t, err, "启动首载：政策域失败必须 fail-fast（返回 error）")
+	require.Contains(t, err.Error(), "org policy initial load")
+	require.Nil(t, b.mult.Load(), "fail-fast 路径不得发布任何政策视图")
+
+	// 运行期版本：同一失败只 WARN（保留旧视图），返回 nil —— 不得把稳态抖动放大成启动级。
+	require.NoError(t, b.ReloadMultipliers(ctx))
+	snap := b.mult.Load()
+	require.NotNil(t, snap)
+	require.False(t, snap.policyLoaded, "运行期失败也没有成功装载过 ⇒ policyLoaded 仍为 false")
 }

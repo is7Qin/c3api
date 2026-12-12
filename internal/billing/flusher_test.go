@@ -65,7 +65,7 @@ type fakeLedgerStore struct {
 	lockHeld  bool // 已持有 → ok=false（互斥面）
 	fetches   int
 	lagProbes int
-	// orgCalls org 车道被调用的次数（P3：hasOrgs=false 的 phase 门控断言用）。
+	// orgCalls org 车道被调用的次数（P3：hasOrgFunds=false 的 phase 门控断言用）。
 	orgCalls int
 	// orgSummary org 车道返回值注入（drain 收尾接线测试：非空 Wallets ⇒ SetOrg 定向刷新）。
 	orgSummary domain.OrgSettlementSummary
@@ -174,7 +174,7 @@ func (s *fakeLedgerStore) SettleFefoBatch(ctx context.Context, limit, k, bucket 
 
 // SettleOrgBatch org 车道模拟：本 fake 的行模型没有 payer 字段（只服务用户两车道
 // 的单元语义），org 车道被调用时只计数 + 返回注入的 summary——`TestSettleOrgPhaseGated`
-// 用它断言 `hasOrgs=false ⇒ 零调用`；`TestDrainOrgSettlementRefreshesWalletNotUser` 用
+// 用它断言 `hasOrgFunds=false ⇒ 零调用`；`TestDrainOrgSettlementRefreshesWalletNotUser` 用
 // `orgSummary` 注入非空 Wallets，断言 drain 收尾把 summary 接到 `bal.SetOrg`
 // （**不得**走 `bal.Set`：同号 user 的余额快照会被污染）。真正的 org 结算语义归
 // repository 的 PG 测试族。

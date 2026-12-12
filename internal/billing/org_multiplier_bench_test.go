@@ -49,7 +49,7 @@ func BenchmarkEffectiveMultiplierOrgHit(b *testing.B) {
 	}
 }
 
-// BenchmarkEffectiveMultiplierNoOrgs 无组织部署（hasOrgs=false 闸门）：与命中
+// BenchmarkEffectiveMultiplierNoOrgs 无组织部署（hasOrgPolicy=false 闸门）：与命中
 // assignment 的路径同级。
 func BenchmarkEffectiveMultiplierNoOrgs(b *testing.B) {
 	const userID, groupID = int64(1), int64(1)

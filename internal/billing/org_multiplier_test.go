@@ -9,7 +9,7 @@ package billing
 //     （参考实现）在 16 格上逐值相等；
 //   - **A 层性能门**：命中路径 AllocsPerRun==0（只放确定性判据，绝对 ns 不进默认
 //     测试——本仓已因绝对 ns 假红多次）；
-//   - 无组织部署的闸门（hasOrgs==false ⇒ org 分支整段跳过）与 policy 装载失败的
+//   - 无组织部署的闸门（hasOrgPolicy==false ⇒ org 分支整段跳过）与 policy 装载失败的
 //     fail-safe（保留旧政策视图、绝不阻断用户倍率）。
 
 import (
@@ -179,7 +179,7 @@ func TestOrgPolicyLoadFailureKeepsOldView(t *testing.T) {
 }
 
 // TestEffectiveMultiplierNoAllocs 命中路径 0 alloc（A 层确定性判据）：无组织部署
-// 只多一次 hasOrgs 分支，命中路径仍是 1 次 map 读 + 早退。
+// 只多一次 hasOrgPolicy 分支，命中路径仍是 1 次 map 读 + 早退。
 func TestEffectiveMultiplierNoAllocs(t *testing.T) {
 	b := loadOrgMultState(t, orgMultState{userSet: true, userVal: 3000})
 	allocs := testing.AllocsPerRun(100, func() {
@@ -190,7 +190,7 @@ func TestEffectiveMultiplierNoAllocs(t *testing.T) {
 	require.Zero(t, allocs, "EffectiveMultiplier 命中路径必须 0 分配")
 }
 
-// TestEffectiveMultiplierNoOrgsSkipsOrgBranch hasOrgs==false 时 org 分支整段跳过：
+// TestEffectiveMultiplierNoOrgsSkipsOrgBranch hasOrgPolicy==false 时 org 分支整段跳过：
 // 用一个「成员表为空但授予表有行」的快照证明授予行**不可达**（没有成员就没
 // 组织归属，orgAssign 不该被查）。
 func TestEffectiveMultiplierNoOrgsSkipsOrgBranch(t *testing.T) {
@@ -202,7 +202,7 @@ func TestEffectiveMultiplierNoOrgsSkipsOrgBranch(t *testing.T) {
 	}, nil)
 	require.NoError(t, b.ReloadMultipliers(context.Background()))
 	require.Equal(t, 15000, b.EffectiveMultiplier(userID, groupID),
-		"没有 active 成员 ⇒ hasOrgs=false ⇒ org 授予不可达（组默认生效）")
+		"没有 active 成员 ⇒ hasOrgPolicy=false ⇒ org 授予不可达（组默认生效）")
 }
 
 // TestEffectiveMultiplierNoNewAllocsWithoutOrgs 无组织部署的分配不变（回归口径）：
@@ -245,11 +245,11 @@ func TestOrgMultiplierMultipleGrantsAndMemberships(t *testing.T) {
 	require.Equal(t, 10000, b.EffectiveMultiplier(userID, 9), "无授予无组默认 ⇒ ×1")
 }
 
-// TestHasOrgsGateReadByHotPath hasOrgs==false 时 org 分支**整段跳过**。生产里
-// hasOrgs 由 len(memberOrg)>0 推出，这里刻意构造「hasOrgs=false 但成员表非空」的
+// TestHasOrgPolicyGateReadByHotPath hasOrgPolicy==false 时 org 分支**整段跳过**。生产里
+// hasOrgPolicy 由 len(memberOrg)>0 推出，这里刻意构造「hasOrgPolicy=false 但成员表非空」的
 // 不可能态：若热路径删掉闸门改为直接查成员表，本用例立刻红（R5 变异实证：删闸门
 // 后原测试全绿）。
-func TestHasOrgsGateReadByHotPath(t *testing.T) {
+func TestHasOrgPolicyGateReadByHotPath(t *testing.T) {
 	b := NewBalances(fakeBalLoader{m: map[int64]int64{}}, nil)
 	b.mult.Store(&multipliers{
 		assignments: map[AssignmentKey]int{},
@@ -257,16 +257,16 @@ func TestHasOrgsGateReadByHotPath(t *testing.T) {
 		memberOrg: map[int64][]domain.OrgMembership{1: {{
 			OrgID: 7, OrgActive: true, Grants: []domain.OrgGrant{{GroupID: 1, Mult: 5000}},
 		}}},
-		hasOrgs: false,
+		hasOrgPolicy: false,
 	})
 	require.Equal(t, 15000, b.EffectiveMultiplier(1, 1),
-		"hasOrgs=false ⇒ org 分支不可达（组默认生效）")
+		"hasOrgPolicy=false ⇒ org 分支不可达（组默认生效）")
 }
 
-// TestHasOrgsIncludesDisabledOrgs hasOrgs 的语义是「存在任何成员记录」，**不得**
+// TestHasOrgPolicyIncludesDisabledOrgs hasOrgPolicy 的语义是「存在任何成员记录」，**不得**
 // 收窄成「存在 active 组织」：否则组织被 disabled 后，其成员在 P3 会静默走个人
 // 余额而不是 (0,false)（spec K14 kill switch / O4-F15 设计红线）。
-func TestHasOrgsIncludesDisabledOrgs(t *testing.T) {
+func TestHasOrgPolicyIncludesDisabledOrgs(t *testing.T) {
 	const userID = int64(1)
 	b := NewBalances(fakeBalLoader{
 		m:  map[int64]int64{},
@@ -276,5 +276,5 @@ func TestHasOrgsIncludesDisabledOrgs(t *testing.T) {
 	require.NoError(t, b.ReloadMultipliers(context.Background()))
 	snap := b.mult.Load()
 	require.NotNil(t, snap)
-	require.True(t, snap.hasOrgs, "只有 disabled 组织成员时 hasOrgs 仍必须为 true（不得按 status 收窄）")
+	require.True(t, snap.hasOrgPolicy, "只有 disabled 组织成员时 hasOrgPolicy 仍必须为 true（不得按 status 收窄）")
 }

@@ -4,9 +4,9 @@
 
 package billing
 
-// drain.go 排空消费机制面（v2 三车道拓扑 + P3 的 org 第四 phase，
+// drain.go 排空消费机制面（v2 三车道拓扑 + P3 的 org 第三个 phase，
 // spec-f2opt-settlement §〇-b；spec 2026-12-12-org-shared-balance §7 K7；桶级并行）：
-// 每轮顺序执行 Balance 结算 → Temp FEFO 结算 → **org 结算（hasOrgs 门控）** →
+// 每轮顺序执行 Balance 结算 → Temp FEFO 结算 → **org 结算（HasOrgFunds 门控）** →
 // 零价批纯标记。车道 batch 谓词互斥（NOT-IN / IN temp-active / payer_kind='org'）
 // → 同用户同周期不跨车道（跨道并行即成环）；车道内 K 桶并行
 // （settleLaneParallel——用户两车道桶谓词 COALESCE(user_id,0)%K=i，org 车道
@@ -15,8 +15,8 @@ package billing
 // repository.BillingRepo.SettleBalanceBatch/SettleFefoBatch/SettleOrgBatch。
 //
 // **org 是既有 drain 循环里的第三个 phase，不是第二个循环**（K7 冻结）：共用
-// 在途屏障/失败抑制/批控制器族/lag 观测，`hasOrgs==false` 时整段跳过（一次 atomic
-// load）⇒ 未启用组织零成本；禁止新起任何 drain 循环。
+// 在途屏障/失败抑制/批控制器族/lag 观测，`HasOrgFunds()==false` 时整段跳过（一次
+// atomic load）⇒ 未启用组织零成本；禁止新起任何 drain 循环。
 
 import (
 	"context"
@@ -73,16 +73,29 @@ type settleFn func(context.Context, int, int, int) (domain.SettlementSummary, er
 // consumeBatchFiltered 失败闭合：同 consumeBatch 但传入周期内已失败桶集合——
 // 失败桶在本周期内不再重试（下周期重试），健康桶继续。
 //
-// org 车道是**第三个 phase**（K7）：`hasOrgs` 一次 atomic load 门控——没有组织记录
-// 时整段跳过（未启用 = 零 SQL、零 goroutine）。**不得**收窄成「存在 active 组织」：
+// org 车道是**第三个 phase**（K7）：`HasOrgFunds()` 一次 atomic load 门控——没有组织
+// 记录时整段跳过（未启用 = 零 SQL、零 goroutine）。**不得**收窄成「存在 active 组织」：
 // 组织全部 disabled 时，禁用前产生的未结算 org 行仍必须被消费，否则它们既不在
 // 用户两车道（`payer_kind IS NULL` 正面白名单）也无车道可走 ⇒ 永久滞留顶住游标。
+//
+// 门控的 nil 与「真空」必须可区分（AX4）：
+//   - 视图已装载 + 无组织记录 ⇒ 未启用，正常路径，静默跳过；
+//   - 视图**从未装载**（nil：首载失败/worker 未起）⇒ org 车道停摆，打**一次** WARN
+//     并置边沿（不每周期刷屏），视图装载成功后复位。
 func (f *Flusher) consumeBatchFiltered(ctx context.Context, failedBalance, failedFefo, failedOrg *[settleParallelism]bool) int64 {
 	var drained int64
 	drained += f.settleLaneParallel(ctx, "balance", f.store.SettleBalanceBatch, f.balanceCtl, failedBalance)
 	drained += f.settleLaneParallel(ctx, "fefo", f.store.SettleFefoBatch, f.fefoCtl, failedFefo)
-	if f.bal != nil && f.bal.HasOrgs() {
+	switch {
+	case f.bal == nil:
+		// 未装配余额快照（测试/降级）：org 车道不可达，历史行为保持。
+	case f.bal.HasOrgFunds():
+		f.orgLaneStalled.Store(false)
 		drained += f.settleOrgLaneParallel(ctx, failedOrg)
+	case !f.bal.OrgFundViewLoaded() && f.orgLaneStalled.CompareAndSwap(false, true):
+		// 资金域视图 nil ⇒ 无法判断「是否有组织记录」，org 行会一直不结算。
+		// 这不是未启用（真空），是停摆：唯一信号只在这里，必须打出来（一次）。
+		f.log.Warn("billing org settle lane stalled: org fund snapshot never loaded (nil view); payer_kind='org' rows stay unbilled until the next successful load")
 	}
 	drained += f.sweepZeroCost(ctx)
 	return drained

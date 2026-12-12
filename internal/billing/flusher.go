@@ -154,6 +154,10 @@ type Flusher struct {
 	lastLag     atomic.Int64
 	lagSlowCnt  int // 精确探针低频计数（仅 flushMu 内读写——consumeCycle 收尾串行）
 	lagWarned   atomic.Bool
+	// orgLaneStalled org 车道「停摆」告警边沿（AX4）：资金域视图**从未装载**而
+	// org 车道因此整段跳过时打一次 WARN；视图成功装载后复位（防每周期刷屏）。
+	// 注意与「真空」区分：视图已装载但确无组织记录 = 未启用，正常路径，不告警。
+	orgLaneStalled atomic.Bool
 }
 
 // NewFlusher 构造游标消费者（store = repository 门面；bal 余额快照定向刷新面；
