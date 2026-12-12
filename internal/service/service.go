@@ -515,6 +515,18 @@ type SupplierViewReloader interface {
 	Reload(ctx context.Context) bool
 }
 
+// OrgFundReloader 资金域快照重载触发面（*billing.Balances 实现，调用即
+// `RequestOrgFundReload`：非阻塞、单槽合并、真正的写者是 OrgFundLoader worker）。
+//
+// 用途（AX5）：管理面钱包 credit/debit/write_off 成功后请求一次资金域异步重载，
+// 把「充值后 ≤10s 仍 402」收敛到一次装载（毫秒级），而不是等 10s 周期。
+// service 不 import billing（方向固定：实现 → 契约），由组合根注入。
+// nil = billing 关闭/未装配（no-op）。**注意 typed-nil**：调用方须传真 nil 接口，
+// 不得把 nil *billing.Balances 装箱（否则写面 kick 会打到 nil receiver）。
+type OrgFundReloader interface {
+	RequestOrgFundReload()
+}
+
 type Service struct {
 	store Store
 	// emailCodes 验证码存储（Redis 实现，spec 2026-08-25-emailcode-redis-migration
@@ -540,6 +552,9 @@ type Service struct {
 	// supplierViewReload 财务视图装载面（账号归属/启用写成功后本地 Reload；
 	// §4.6.3 发布屏障）。nil = 功能关闭/未装配（见 Deps.SupplierViewReload）。
 	supplierViewReload SupplierViewReloader
+	// orgFundReload 资金域快照重载触发面（管理面钱包写成功后 kick；AX5）。nil =
+	// billing 关闭/未装配（no-op，见 Deps.OrgFundReload）。
+	orgFundReload OrgFundReloader
 	// paymentRegistry 支付协议注册表（spec 支付网关 v2 §4，N53–N55）：元素非 nil /
 	// 名字唯一 / name 升序三条不变量由 domain.ProviderRegistry 在构造期定死。
 	// **协议清单只增不减**：下线协议也必须保留实现与公钥，才能对历史订单 sync、
@@ -686,6 +701,10 @@ type Deps struct {
 	// nil = 功能关闭/未装配（no-op）。**注意 typed-nil**：调用方须传真 nil 接口，
 	// 不得把 nil *ViewLoader 装箱（否则写面 Reload 会打到 nil receiver）。
 	SupplierViewReload SupplierViewReloader
+	// OrgFundReload 资金域快照重载触发面（*billing.Balances 实现；AX5：管理面钱包
+	// credit/debit/write_off 成功后 kick 一次装载）。nil = billing 关闭/未装配。
+	// **注意 typed-nil**：调用方须传真 nil 接口（组合根用 orgFundReloader 转换）。
+	OrgFundReload OrgFundReloader
 	// Log 面日志（nil = 静默）。
 	Log *logx.Logger
 
@@ -887,6 +906,7 @@ func New(deps Deps) *Service {
 		inv: deps.Invalidate, pub: deps.Publisher,
 		ruleReload: deps.RuleReload, keys: deps.Auth, mgmtKeys: deps.Auth, log: deps.Log,
 		supplierViewReload: deps.SupplierViewReload,
+		orgFundReload:      deps.OrgFundReload,
 		emailCodes:         deps.EmailCodeStore, tzLoc: deps.TimeLocation,
 		captchaTokens: deps.CaptchaTokens,
 		recoverLatch:  deps.RecoverLatch, recoverHealthClear: deps.RecoverHealthClear,

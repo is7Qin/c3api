@@ -184,13 +184,16 @@ func newBillingFace(d billingDeps) *billingFace {
 		//
 		// **组织政策域**是例外：它只在 ReloadMultipliers 里装载（spec §10 禁止把
 		// org 查询挂在既有 Reload 上），所以启动装配期必须显式调一次，保证首个请求
-		// 前政策可用（否则要等第一次 KindMultipliers 失效才有组织倍率）。失败
-		// fail-safe：WARN 保留空政策视图，后续政策写触发的失效会重新装载；绝不
-		// fatal——政策域是次要事实，不能拦住余额/鉴权快照的既有启动路径。
+		// 前政策可用（否则要等第一次 KindMultipliers 失效才有组织倍率/正确 payer）。
+		//
+		// 失败 **fail-fast**（AX4，P3 之后它不再是「次要事实」）：政策域决定「谁
+		// 付钱」——空政策视图 = ResolvePayer 判「无组织 ⇒ 个人」，有个人余额的组织
+		// 成员会被静默按个人扣费（S-N2）。运行期装载失败保留旧视图 + WARN 尚可
+		// （旧视图是已知正确快照），首载没有旧视图可保留，只能拒绝启动。
 		initCtx, initCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		if err := billBalances.ReloadMultipliers(initCtx); err != nil {
-			log.Warn("org policy initial load failed; empty policy until next multipliers reload",
-				logx.Error(err))
+		if err := initOrgPolicy(initCtx, billBalances); err != nil {
+			initCancel()
+			fatalf("%v", err)
 		}
 		// 资金域首载（P3）：**启动装配期同步一次**，保证首个请求前 ResolvePayer 的
 		// 资金视图非 nil（视图 nil + 成员 ⇒ fail-closed 402，见 billing/payer.go）。
@@ -322,7 +325,10 @@ func newBillingFace(d billingDeps) *billingFace {
 		RawProber:          accountProber,
 		BPSProbe:           bpsProbe,
 		SupplierViewReload: supplierViewReloader(f.supplierViewLoader),
-		TimeLocation:       svcLoc,
+		// AX5：钱包写后触发一次资金域重载（service 不 import billing，接口注入）。
+		// billing 关闭时 f.billBalances=nil ⇒ orgFundReloader 返回真 nil 接口。
+		OrgFundReload: orgFundReloader(f.billBalances),
+		TimeLocation:  svcLoc,
 		// Retention 三表原件（不预先折 min：读 N 张表取最保守 floor 是
 		// domain.StatsKinds 的 Tables 推论，spec §4.5）。
 		Retention: domain.Retention{
@@ -462,4 +468,31 @@ func (p *bpsProber) ProbeAccount(ctx context.Context, in service.BPSAccountProbe
 		return domain.ProbeResult{}, err
 	}
 	return res, nil
+}
+
+// orgFundReloader 把 *billing.Balances 转成 service.OrgFundReloader（AX5：钱包
+// credit/debit/write_off 成功后 kick 一次资金域异步重载，缩短「充值后 ≤10s 仍
+// 402」窗口）。nil Balances（billing.enabled=false）返回**真 nil 接口**——nil
+// *billing.Balances 装箱成非 nil 接口会让 Service 的 nil 守卫失效 ⇒ 写面 kick
+// 打到 nil receiver panic（typed-nil 教训同 supplierViewReloader / invBalances）。
+func orgFundReloader(b *billing.Balances) service.OrgFundReloader {
+	if b == nil {
+		return nil
+	}
+	return b
+}
+
+// initOrgPolicy 组织政策域**启动首载**（AX4）：返回 error 而不是直接 fatalf——
+// 调用点（newBillingFace）的既有纪律是「装配期校验失败即 fatalf」
+// （deps.Validate / snapshot register 同款）；抽成函数让「政策域首载失败 ⇒
+// 返回 error」这条判据可以直接单测（TestInitOrgPolicyFailsOnPolicyLoad）。
+//
+// 为什么必须 fail-fast：政策视图决定谁付钱。首载失败若继续启动，ResolvePayer 会
+// 把空政策视图读成「没有组织」⇒ 有个人余额的组织成员被静默按个人扣费（S-N2）。
+// 运行期装载失败是另一回事：保留上一份成功快照 + WARN（ReloadMultipliers）。
+func initOrgPolicy(ctx context.Context, bal *billing.Balances) error {
+	if err := bal.ReloadMultipliersStrict(ctx); err != nil {
+		return fmt.Errorf("org policy initial load failed (startup fail-fast: the policy view decides who pays; an empty view would silently charge org members personally): %w", err)
+	}
+	return nil
 }

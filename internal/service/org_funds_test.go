@@ -12,6 +12,7 @@ package service
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -154,4 +155,46 @@ func TestOrgMemberBudgetReset(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound)
 	_, err = s.ResetOrgMemberBudget(ctx, 999, 2, 1)
 	require.ErrorIs(t, err, ErrNotFound)
+}
+
+// countingOrgFundReloader 计数版资金域重载钩子（AX5 接线断言：请求次数）。
+type countingOrgFundReloader struct{ n atomic.Int32 }
+
+func (c *countingOrgFundReloader) RequestOrgFundReload() { c.n.Add(1) }
+
+// TestOrgWalletWriteKicksFundReload AX5：钱包写**提交成功后**恰 kick 一次资金域
+// 异步重载（把「充值后 ≤10s 仍 402」收敛到一次装载）；校验失败（事务之前）与
+// 幂等重放（未改库）都不 kick。
+func TestOrgWalletWriteKicksFundReload(t *testing.T) {
+	ctx := context.Background()
+	s := orgFundsTestService(t)
+	hook := &countingOrgFundReloader{}
+	s.orgFundReload = hook
+
+	_, dup, err := s.CreditOrgWallet(ctx, 1, 10, nil, nil, 0)
+	require.NoError(t, err)
+	require.False(t, dup)
+	require.Equal(t, int32(1), hook.n.Load(), "credit 提交成功后必须 kick 一次资金域重载")
+
+	// 400 面（事务之前拒绝）：绝不 kick。
+	_, _, err = s.DebitOrgWallet(ctx, 1, 0, nil, nil, 0)
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.Equal(t, int32(1), hook.n.Load(), "校验失败不得触发重载")
+
+	_, dup, err = s.DebitOrgWallet(ctx, 1, 5, nil, nil, 0)
+	require.NoError(t, err)
+	require.False(t, dup)
+	require.Equal(t, int32(2), hook.n.Load(), "debit 提交成功后必须 kick")
+
+	// 幂等重放：request_key 命中已有流水（repo 返回 created=false）⇒ 未改库 ⇒ 不 kick。
+	key := "ax5-replay-key"
+	_, dup, err = s.CreditOrgWallet(ctx, 1, 10, &key, nil, 0)
+	require.NoError(t, err)
+	require.False(t, dup)
+	require.Equal(t, int32(3), hook.n.Load())
+
+	_, dup, err = s.CreditOrgWallet(ctx, 1, 10, &key, nil, 0)
+	require.NoError(t, err)
+	require.True(t, dup)
+	require.Equal(t, int32(3), hook.n.Load(), "幂等重放未改库，不得重复 kick")
 }

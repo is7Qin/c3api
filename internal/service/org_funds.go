@@ -92,7 +92,8 @@ func (s *Service) WriteOffOrgWallet(ctx context.Context, orgID, amount int64, re
 }
 
 // orgWalletWrite 资金写公共路径：组织存在（404）→ 金额/幂等键/备注校验（400）→
-// 事务（锁组织 → 原语）→ 日志。kind 由调用点给出（白名单常量，不接受来电字符串）。
+// 事务（**首锁钱包行** → 原语；不预锁 organizations，见 orgFundWalletTx）→ 日志。
+// kind 由调用点给出（白名单常量，不接受来电字符串）。
 func (s *Service) orgWalletWrite(ctx context.Context, orgID, amount int64, requestKey, memo *string, actorID int64,
 	op func(tx repository.TxStore, kind string, key, note *string, actor *int64) (*domain.OrgWallet, bool, error),
 	kind, logMsg string) (*domain.OrgWallet, bool, error) {
@@ -130,6 +131,12 @@ func (s *Service) orgWalletWrite(ctx context.Context, orgID, amount int64, reque
 		return nil, false, mapOrgWriteErr(txErr)
 	}
 	duplicated := !created
+	if !duplicated && s.orgFundReload != nil {
+		// 钱包写已提交 ⇒ 请求一次资金域异步重载（AX5）：把「充值后 ≤10s 仍 402」
+		// 收敛到一次装载（毫秒级）。幂等重放没有改库，不触发（0 成本）。
+		// 非阻塞单槽合并；唯一的资金域写者仍是 OrgFundLoader worker（K6）。
+		s.orgFundReload.RequestOrgFundReload()
+	}
 	s.log.Info(logMsg, logx.Int64("org_id", orgID), logx.Int64("amount_millis", amount),
 		logx.String("kind", kind), logx.Bool("duplicated", duplicated),
 		logx.Int64("actor_id", actorID))
