@@ -246,6 +246,28 @@ func UsageLogExpandAlters() []UsageLogExpandAlterGroup {
 	return out
 }
 
+// usageLogExpandIndexDDLs usage_logs 的**迁移后置**部分索引组（0018，**test/bootstrap-only**）。
+//
+// 与 usageLogIndexDDLs 的分工是**通道**而不是风格：那份清单是冻结 0001 的生成器
+// 输入（checksum 漂移 = 所有已发布库启动门 NotReady），0017 之后新增的列/索引一律
+// 走「新迁移 + 本清单」。本组必须在 usageLogExpandAlterGroups（加列组）**之后**
+// 执行——0017 补列之后谓词 `payer_kind='org'` 才可解析（先建索引后补列 = 42703）。
+//
+// 文本与 0018_org_funds.up.sql 的同名语句逐字同源（唯一差异是 IF NOT EXISTS 与
+// `public.` 前缀），锚在 internal/db/migrate 的 TestUsageLogOrgIndexMatchesBootstrap。
+var usageLogExpandIndexDDLs = []string{
+	`CREATE INDEX IF NOT EXISTS usagelog_org_unbilled_id ON usage_logs (id)
+	WHERE NOT billed AND payer_kind = 'org'`,
+}
+
+// UsageLogExpandIndexDDLs 按序导出迁移后置索引组（深拷贝），仅供
+// 「迁移 ↔ 自举」逐字锚（internal/db/migrate 的 TestUsageLogOrgIndexMatchesBootstrap）
+// 读取。生产路径不得调用——索引的存在性只由版本化迁移与 EnsureUsageLogPartitioned
+// 决定。
+func UsageLogExpandIndexDDLs() []string {
+	return append([]string(nil), usageLogExpandIndexDDLs...)
+}
+
 // usageLogIndexDDLs 对齐 ent schema Indexes（同名同列；分区表父表索引为
 // 分区索引，子分区自动继承）。唯一索引含分区键 created_at（分区表硬约束，
 // 见本文件头注释）：request_id 幂等键——COMMIT
@@ -739,6 +761,13 @@ func (r *PartitionRepo) EnsureUsageLogPartitioned(ctx context.Context, now time.
 			if err := r.execDDLTolerateRace(ctx, ddl); err != nil {
 				return fmt.Errorf("add usage_logs %04d column: %w", group.Version, err)
 			}
+		}
+	}
+	// 加列组全部落地后才建**依赖新列谓词**的部分索引（0018 之后；顺序是结构性的，
+	// 见 usageLogExpandIndexDDLs 注释——先建索引后补列 = 42703）。
+	for _, ddl := range usageLogExpandIndexDDLs {
+		if err := r.execDDLTolerateRace(ctx, ddl); err != nil {
+			return fmt.Errorf("add usage_logs expand index: %w", err)
 		}
 	}
 	return nil

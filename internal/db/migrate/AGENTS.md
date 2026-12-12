@@ -82,14 +82,15 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   当前形状由 `repository/partition.go` 的 bootstrap-only 幂等 ALTER 补齐，与迁移文本
   逐字互锚在 `TestUsageLogBootstrapAltersMatchMigrations`）。原编号 0013，同样因撞车
   重编号为 0015（内容不变）。
-- **`RequiredVersion` 已抬到 17**（0014 的 price_entries 列 + 0015 的 usage_logs 两列 +
-  0016 的组织政策轴三表 + 0017 的 usage_logs 付款主体两列都是请求路径/启动装配期真的
-  读写）。`head<17` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
-  **`DBContract` 停在 13**：0014/0015/0016/0017 都是 0013 contract 之后的连续 expand ⇒
-  `DBContract=13 ≠ DBHead=17`，兼容判定 `db_contract == binary_contract` 不变；head
-  快照是 `testdata/0017.catalog.txt`（0014 的中间形状不冻结文件，由
-  `runner_pg_test.go` 的 `Up(Target:14)` 捕获；0015/0016 的形状自本版起成为**历史冻结**
-  快照，down 链按它们逐字节比对）。
+- **`RequiredVersion` 已抬到 18**（0014 的 price_entries 列 + 0015 的 usage_logs 两列 +
+  0016 的组织政策轴三表 + 0017 的 usage_logs 付款主体两列 + 0018 的组织资金面两表/
+  成员四列/组织车道索引都是请求路径/启动装配期真的读写）。`head<18` 的库一律启动门判
+  readonly（安全态，`-migrate up` 重跑补齐）。
+  **`DBContract` 停在 13**：0014/0015/0016/0017/0018 都是 0013 contract 之后的连续
+  expand ⇒ `DBContract=13 ≠ DBHead=18`，兼容判定 `db_contract == binary_contract` 不变；
+  head 快照是 `testdata/0018.catalog.txt`（0014 的中间形状不冻结文件，由
+  `runner_pg_test.go` 的 `Up(Target:14)` 捕获；0015/0016/0017 的形状自本版起成为
+  **历史冻结**快照，down 链按它们比对）。
 - 0016（`org_policy`，**expand**）建组织政策轴三表 `organizations` / `org_members` /
   `org_group_assignments`（spec 2026-12-12-org-shared-balance §4.2，P1）。与 0007/0009
   同型：**raw SQL 面、不建 ent 实体**，ent 自动迁移看不到它们 ⇒ 水位是唯一保证。
@@ -106,6 +107,20 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   的 `gateStatusDefaultRe` 逐字要求引号形态，登记进 `gateStatusEntities`（新增
   `statusenum.OrgStatus{active,disabled}` / `OrgMembershipStatus{active,removed}`）之后
   不带引号「登记即红」；`gateAlterStatusDefaultRe` 用的是可选形态，两者别混。
+- 0018（`org_funds`，**expand**）建组织资金面：`org_wallets`（钱包行恒存在，迁移末尾
+  回填存量组织 + P3 起建组织同事务插入）、`org_balance_logs`（资金流水；`settle_arrears`
+  是结算路径唯一写入，`request_key` 唯一索引幂等）、`org_members` 的付款开关/额度四列、
+  组织车道部分索引 `usagelog_org_unbilled_id`。**第一条语句必须是**
+  `ALTER TABLE public.usage_logs VALIDATE CONSTRAINT usage_logs_payer_check`（0017 的
+  NOT VALID 在此补校验；VALIDATE 只持 ShareUpdateExclusive——放在任何已持强锁的 DDL
+  之后，事务内锁升级会把它拖到 COMMIT）。本迁移**不再对 usage_logs 取 AccessExclusive**。
+  水位 17→18 的判据：资金域装载器在启动装配期无条件读两表与四个新列（此后 10s 独立
+  循环 + KindMultipliers kick）、credit/debit/write_off 与 org 结算车道写它们，head<18
+  就是 42P01/42703。**down 不还原 VALIDATE**（PG 没有 un-validate）——down 文件头注明，
+  down 链对该步用「剥 validated= 位 + NOT VALID 后缀」的行集合比较（runner_pg_test 的
+  `requireSameShapeIgnoringConstraintValidation`）。自举侧：`usageLogExpandIndexDDLs`
+  在 `usageLogPayerDDLs` 之后执行（先补列后建索引，否则 42703），冻结的
+  `usageLogIndexDDLs` 一个字不动。
 - 0017（`usage_log_payer`，**expand**）给**分区父表** `usage_logs` 加付款主体两列
   `payer_kind character varying(8) NULL` / `payer_id bigint NULL` + **一条合并的**
   `NOT VALID` CHECK `usage_logs_payer_check`（成对 `(payer_kind IS NULL) =

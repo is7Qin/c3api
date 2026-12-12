@@ -199,6 +199,9 @@ const (
 	usageLogCacheTTLMigrationVersion int64 = 15
 	// usageLogPayerMigrationVersion 0017（usage_logs 付款主体两列，P2）。
 	usageLogPayerMigrationVersion int64 = 17
+	// orgFundsMigrationVersion 0018（组织资金面：org_wallets / org_balance_logs /
+	// org_members 四列 / 组织车道部分索引；P3）。
+	orgFundsMigrationVersion int64 = 18
 )
 
 // usageLogAddColumnsMigrations 是「给分区父表 usage_logs ADD COLUMN」的全部迁移
@@ -353,6 +356,121 @@ func Test0017UpDownSQLPinned(t *testing.T) {
 	}, sqlStatements(t, down),
 		"down 按 up 的逆序拆两列（IF EXISTS 幂等）；约束随列自动消失")
 	requireRollbackMarker(t, down, "usage_logs", "payer")
+}
+
+// Test0018UpDownSQLPinned 钉住 0018（组织资金面）的形状与**语句顺序**：
+//   - 第一条语句必须是 `ALTER TABLE public.usage_logs VALIDATE CONSTRAINT
+//     usage_logs_payer_check`（锁语义：VALIDATE 只持 ShareUpdateExclusive；一旦排在
+//     任何已持强锁的 DDL 之后，事务内锁升级会把它拖到 COMMIT）；
+//   - 0018 只对 usage_logs 做 VALIDATE + 建一个部分索引，**不得**再取 AccessExclusive
+//     （不 ADD COLUMN、不 ADD CONSTRAINT）；
+//   - 两表/四列/索引全部落地，且 `down` 里**不得**出现 VALIDATE（PG 没有 un-validate，
+//     回滚刻意不改校验状态，见 down 文件头）。
+func Test0018UpDownSQLPinned(t *testing.T) {
+	up := migrationBody(t, orgFundsMigrationVersion, true)
+	stmts := sqlStatements(t, up)
+	require.NotEmpty(t, stmts)
+	// 剥掉 SET search_path 之后的第一条语句必须是 VALIDATE。
+	var first string
+	for _, stmt := range stmts {
+		if strings.HasPrefix(stmt, "SET ") {
+			continue
+		}
+		first = stmt
+		break
+	}
+	require.Contains(t, first, "ALTER TABLE public.usage_logs VALIDATE CONSTRAINT usage_logs_payer_check",
+		"0018 的第一条 DDL 必须是 VALIDATE CONSTRAINT（锁语义；见迁移文件头）")
+
+	// 0018 对 usage_logs 只允许 VALIDATE（不夺 AccessExclusive）。
+	var alterUsageLogs int
+	for _, stmt := range stmts {
+		if strings.Contains(stmt, "CREATE INDEX") {
+			continue // 部分索引不是 ALTER（锁等级不同：ShareLock，不夺 AccessExclusive）
+		}
+		if !strings.Contains(stmt, "ALTER TABLE public.usage_logs") {
+			continue
+		}
+		alterUsageLogs++
+		require.Contains(t, stmt, "VALIDATE CONSTRAINT",
+			"0018 对 usage_logs 只做 VALIDATE：不得 ADD COLUMN/ADD CONSTRAINT（那会重新夺 AccessExclusive）")
+	}
+	require.Equal(t, 1, alterUsageLogs, "0018 对 usage_logs 恰一条 ALTER（VALIDATE）")
+
+	// 结构落地（逐项断言而不是只数一次：拼错一个表名/列名，raw SQL 面要到运行期才 42P01/42703）。
+	for _, frag := range []string{
+		"CREATE TABLE public.org_wallets",
+		"CREATE TABLE public.org_balance_logs",
+		"CONSTRAINT org_wallets_balance_nonneg CHECK (balance >= 0)",
+		"CONSTRAINT org_wallets_receivables_nonneg CHECK (receivables >= 0)",
+		"CREATE UNIQUE INDEX org_balance_logs_request_key",
+		"spend_limit_millis bigint NOT NULL DEFAULT 0",
+		"spend_used_millis bigint NOT NULL DEFAULT 0",
+		"use_org_balance boolean NOT NULL DEFAULT false",
+		"fallback_personal boolean NOT NULL DEFAULT false",
+		"INSERT INTO public.org_wallets (org_id) SELECT id FROM public.organizations ON CONFLICT DO NOTHING",
+		"CREATE INDEX IF NOT EXISTS usagelog_org_unbilled_id ON public.usage_logs (id)",
+		"WHERE NOT billed AND payer_kind = 'org'",
+	} {
+		require.Contains(t, up, frag, "0018 必须包含：%s", frag)
+	}
+
+	down := migrationBody(t, orgFundsMigrationVersion, false)
+	require.NotContains(t, commentLineRE.ReplaceAllString(down, ""), "VALIDATE",
+		"down 不得出现 VALIDATE：PG 没有 un-validate，回滚刻意保留 convalidated=true")
+	downStmts := sqlStatements(t, down)
+	var dropIdx, dropCols, dropTables int
+	for _, stmt := range downStmts {
+		switch {
+		case strings.HasPrefix(stmt, "DROP INDEX"):
+			dropIdx++
+		case strings.HasPrefix(stmt, "ALTER TABLE public.org_members DROP COLUMN"):
+			dropCols++
+		case strings.HasPrefix(stmt, "DROP TABLE"):
+			dropTables++
+		}
+	}
+	require.Equal(t, 1, dropIdx, "down 必须删组织车道部分索引")
+	require.Equal(t, 4, dropCols, "down 必须删成员四个资金列（逆序）")
+	require.Equal(t, 2, dropTables, "down 必须删两表（逆序：先 org_balance_logs 后 org_wallets）")
+	requireRollbackMarker(t, down, "org_wallets", "VALIDATE")
+}
+
+// TestUsageLogOrgIndexMatchesBootstrap 组织车道部分索引的「迁移 ↔ 自举」同源锚
+// （与 0015 列锚同构，spec §11 显式要求的门）：迁移文本与
+// repository.usageLogExpandIndexDDLs 必须逐字同源，唯一允许的差异是
+// `public.` 限定与 `IF NOT EXISTS` 幂等修饰。
+//
+// 为什么必须单独一条：`usageLogIndexDDLs` 是**冻结 0001 的生成器输入**，P3 的新索引
+// 只能走 `usageLogExpandIndexDDLs`（在补列之后执行）；两条清单一旦漂移，自举库
+// （测试夹具/legacy 生成器）与迁移库就会在「组织车道有没有索引」上分叉——那是
+// 查询计划退化，不是报错，没人会注意到。
+func TestUsageLogOrgIndexMatchesBootstrap(t *testing.T) {
+	up := migrationBody(t, orgFundsMigrationVersion, true)
+	var fromMigration string
+	for _, stmt := range sqlStatements(t, up) {
+		if strings.Contains(stmt, "usagelog_org_unbilled_id") {
+			fromMigration = stmt
+			break
+		}
+	}
+	require.NotEmpty(t, fromMigration, "0018 必须建组织车道部分索引")
+
+	bootstrap := repository.UsageLogExpandIndexDDLs()
+	require.Len(t, bootstrap, 1, "组织车道是 usageLogExpandIndexDDLs 的唯一条目（P3）")
+	got := bootstrap[0]
+	require.Contains(t, got, "IF NOT EXISTS", "自举语句必须幂等（bootstrap 会被重复调用）")
+	require.NotContains(t, got, "public.", "自举语句与 errLogAttemptOrdinalDDL 同形：不带 schema 限定")
+	// 归一化：两侧都去掉 `public.` 与 `IF NOT EXISTS`、折叠空白（迁移侧经
+	// sqlStatements 已折叠；自举侧保留文件里的换行/制表）后必须逐字相等。
+	norm := func(s string) string {
+		s = strings.ReplaceAll(s, "public.", "")
+		s = strings.ReplaceAll(s, "IF NOT EXISTS ", "")
+		s = strings.TrimSuffix(strings.TrimSpace(s), ";")
+		return strings.Join(strings.Fields(s), " ")
+	}
+	require.Equal(t, norm(fromMigration), norm(got),
+		"迁移里的组织车道索引与 usageLogExpandIndexDDLs 必须逐字同源")
 }
 
 // TestUsageLogBootstrapAltersMatchMigrations 自举路径（EnsureUsageLogPartitioned）

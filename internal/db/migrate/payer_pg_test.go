@@ -10,10 +10,13 @@ package migrate
 // 另外两半：
 //   - 迁移真的把两列建到物理表上（类型/可空性/无默认值），down 真的拆干净
 //     （down 链的逐字节复原在 runner_pg_test.go）；
-//   - 那条合并 CHECK **必须仍是 NOT VALID**（`convalidated = false`）。VALIDATE 属
-//     0018（独立事务只持 ShareUpdateExclusive）；在 0017 里提前 VALIDATE = 三次全表
-//     扫描全程被 ADD COLUMN 的 ACCESS EXCLUSIVE 罩住。这条断言是本阶段唯一的
+//   - 那条合并 CHECK 在 **0017 落地时**必须仍是 NOT VALID（`convalidated = false`）。
+//     VALIDATE 属 0018（独立事务只持 ShareUpdateExclusive）；在 0017 里提前 VALIDATE =
+//     三次全表扫描全程被 ADD COLUMN 的 ACCESS EXCLUSIVE 罩住。这条断言是 0017 唯一的
 //     防提前 VALIDATE 门——把它写成 true 就等于把 0018 的职责挪进 0017。
+//   - 反过来，**0018 必须把同一约束 VALIDATE 掉**（`convalidated = true`）：否则 0018
+//     的第一条语句就丢了，NOT VALID 会永远留在生产库上（新行合法、存量行从未被校验）。
+//     两半合起来才是完整门：0017 不许 VALIDATE，0018 必须 VALIDATE。
 
 import (
 	"context"
@@ -27,7 +30,8 @@ func TestUsageLogPayerExpandShapePG(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
 
-	_, err := Up(ctx, db, UpOptions{AllowContract: true})
+	// 先升到 0017 单独验证「只建 NOT VALID」这一半。
+	_, err := Up(ctx, db, UpOptions{Target: 17, AllowContract: true})
 	require.NoError(t, err)
 
 	// 两列：可空成对语义 ⇒ 必须 NULL 可空；**无默认值**（NULL = 个人付款，不能靠
@@ -59,7 +63,7 @@ func TestUsageLogPayerExpandShapePG(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexdef ILIKE '%payer_kind%')`).
 		Scan(&payerIndexExists))
-	require.False(t, payerIndexExists, "P2 不建 payer 索引（组织车道部分索引属 P3，届时也要先有消费者）")
+	require.False(t, payerIndexExists, "0017 不建 payer 索引（组织车道部分索引属 0018，有消费者才建）")
 
 	// 合并 CHECK：一条、命名、**NOT VALID**、三条判据齐备。
 	var (
@@ -80,6 +84,23 @@ func TestUsageLogPayerExpandShapePG(t *testing.T) {
 	require.Contains(t, def, "payer_id IS NULL")
 	require.Contains(t, def, "'org'::text", "值域必须是 'org'")
 	require.Contains(t, def, "payer_id > 0", "payer_id 必须 > 0")
+
+	// 0018 的另一半：升到 head 后同一约束必须被 VALIDATE（见文件头两半合并的判据）。
+	_, err = Up(ctx, db, UpOptions{AllowContract: true})
+	require.NoError(t, err)
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT convalidated FROM pg_constraint WHERE conname = 'usage_logs_payer_check'`).
+		Scan(&validated))
+	require.True(t, validated, "0018 必须 VALIDATE usage_logs_payer_check（独立事务只持 ShareUpdateExclusive）")
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conname = 'usage_logs_payer_check'`).Scan(&def))
+	require.NotContains(t, def, "NOT VALID", "VALIDATE 之后 pg_get_constraintdef 不得再报 NOT VALID")
+	// 0018 建的正是组织车道部分索引（此前断言「不建」的那条在 head 上必然为真了）。
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public'
+		                 AND indexname = 'usagelog_org_unbilled_id')`).
+		Scan(&payerIndexExists))
+	require.True(t, payerIndexExists, "0018 必须建组织车道部分索引 usagelog_org_unbilled_id")
 
 	// 一条合并不是三条：同名 CHECK 只能有一行（三条会让 ADD COLUMN 的锁多扫两遍）。
 	var checkCount int

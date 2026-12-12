@@ -199,6 +199,20 @@ func Head() (version int64, phase string) {
 //     两列在 P2 恒 NULL（组织付款决议 P3 才接线）；结算侧的用户两车道已按
 //     `payer_kind IS NULL` 正面白名单取批——滚动窗口内 P2 实例只会让 org 行滞留
 //     未结算（不会错扣到成员个人余额），见 spec §14 残余风险。
+//   - 18 = `0018_org_funds`（`org_wallets` / `org_balance_logs` 两表 +
+//     `org_members` 的付款开关/额度四列 + 组织车道部分索引；spec
+//     2026-12-12-org-shared-balance §4.4，P3）。判据与 7/8/9/16 同型：两表是 raw
+//     SQL 面（**不建 ent 实体**），ent 自动迁移看不到它们 ⇒ 水位是唯一保证。请求
+//     路径真的读写这些结构：资金域装载器（`LoadOrgFunds` / `LoadOrgWallets`）在
+//     启动装配期无条件读两表与四个新列（此后 10s 独立循环 + KindMultipliers
+//     触发）；credit/debit/write_off 与 admin 资金面写两表；org 结算车道写
+//     `org_wallets` / `org_balance_logs` / 成员额度列。head<18 的库上就是
+//     42P01/42703 ⇒ 必须启动门拦成 readonly。
+//     本条迁移**不再对 usage_logs 取 AccessExclusive**：只做 0017 的
+//     `VALIDATE CONSTRAINT`（第一条语句，独立事务只持 ShareUpdateExclusive）+
+//     一个部分索引。0018 同样是 0013 contract 之后的连续 expand ⇒ `DBContract`
+//     仍停在 13、`DBHead` 前进到 18；兼容判定 `db_contract == binary_contract`
+//     不变（见 Verify）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -207,7 +221,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 17
+const RequiredVersion int64 = 18
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -234,8 +248,12 @@ const LegacyFixture = "aba8042e.sql"
 //     捕获比对，见 runner_pg_test.go）。
 //   - "0016" 是 0016 跑完时的历史冻结 shape（0001 … 0016：0016 的组织政策轴三表
 //     organizations / org_members / org_group_assignments + 两个部分唯一索引）。
-//   - "0017" 是当前 head 的完整 shape（0001 … 0017：0017 的 usage_logs 付款主体两列
-//     payer_kind / payer_id + 一条合并的 NOT VALID CHECK usage_logs_payer_check）。
+//   - "0017" 是 0017 跑完时的历史冻结 shape（0001 … 0017：0017 的 usage_logs 付款
+//     主体两列 payer_kind / payer_id + 一条合并的 NOT VALID CHECK
+//     usage_logs_payer_check）。
+//   - "0018" 是当前 head 的完整 shape（0001 … 0018：0018 的组织资金面两表
+//     org_wallets / org_balance_logs + org_members 的付款开关/额度四列 + 组织车道
+//     部分索引 usagelog_org_unbilled_id + 0017 那条 CHECK 已 VALIDATE）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {

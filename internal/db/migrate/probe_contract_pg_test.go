@@ -201,15 +201,33 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	at0014, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
+	_, err = Up(ctx, db, UpOptions{Target: 17})
+	require.NoError(t, err)
+	at0017, err := Inspect(ctx, db)
+	require.NoError(t, err)
+
 	_, err = Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	require.NotEmpty(t, catalog.Missing(atExpand12, atHead), "前提：0013 真的删了对象")
 
-	// —— down 段（负一）：回滚 head 上的最后一条纯 expand（0017，usage_logs 付款主体两列
-	// + NOT VALID CHECK）⇒ 逐字节回到 **0016 冻结快照**（down 只 DROP COLUMN，不重建列
-	// ⇒ 剩余 attnum 不漂移）——
+	// —— down 段（负二）：回滚 0018（组织资金面）⇒ 与 at0017 **同形**（VALIDATE 不可逆，
+	// 只忽略 validated= 位：0018 的 VALIDATE 让 usage_logs_payer_check 的 convalidated
+	// 从 false 变 true，down 没有逆操作）——
+	rolled18, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled18.Rolled, 1)
+	require.Equal(t, int64(18), rolled18.Rolled[0].Version, "回滚的是 0018")
+	after0018, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	requireSameShapeIgnoringConstraintValidation(t, at0017, after0018,
+		"0018 的 down 必须把 catalog 复原到 at0017（VALIDATE 不可逆 ⇒ 只忽略 validated= 位）")
+	require.False(t, relationColumnExists(t, db, "org_wallets", "settled_cost_total"),
+		"0018 的 down 必须删掉 org_wallets（整表消失）")
+
+	// —— down 段（负一）：回滚 0017（usage_logs 付款主体两列 + NOT VALID CHECK）⇒
+	// 逐字节回到 **0016 冻结快照**（down 只 DROP COLUMN，不重建列 ⇒ 剩余 attnum 不漂移）——
 	rolled17, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
 	require.Len(t, rolled17.Rolled, 1)
@@ -288,7 +306,7 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM public.probe_rules`).Scan(&n))
 	require.Equal(t, 1, n)
 
-	// 回滚之后还能再升上去（contract 可重复执行，0012/0014/0015/0016/0017 的加列也随之重放）。
+	// 回滚之后还能再升上去（contract 可重复执行，0012/0014/0015/0016/0017/0018 的加列也随之重放）。
 	_, err = Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	again, err := Inspect(ctx, db)
