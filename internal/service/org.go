@@ -181,7 +181,13 @@ func (s *Service) ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserI
 	if txErr != nil {
 		return nil, mapOrgWriteErr(txErr)
 	}
-	s.invalidateOrgPolicy(ctx)
+	// 成员/角色集合变化 ⇒ 政策域 **与授权快照** 双失效（invalidateOrgMembership）。
+	// 只发 Multipliers 会让「被 admin 撤掉 owner / 移出组织」的用户继续通过
+	// RequireOrgOwner 的**读面**最多一个 auth-sync 周期（60s）——写命令有事务内
+	// 二次校验（K9），读面没有。这正是裁决 P2-6 / 复验 F5 指的授权窗口：
+	// 接上 Users ⇒ 走既有 Auth.Reload（去抖 ≤200ms），与 P4 owner 面的
+	// accept/软删失效通路同一条。
+	s.invalidateOrgMembership(ctx)
 	s.log.Info("organization members set", logx.Int64("org_id", orgID),
 		logx.Int64("count", int64(len(want))), logx.Int64("owner_user_id", ownerUserID))
 	return post, nil
