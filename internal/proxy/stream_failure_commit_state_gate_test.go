@@ -6,10 +6,13 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,42 +324,22 @@ func TestStreamFailureH7DispatchedFailureOutcomesValidate(t *testing.T) {
 	t.Run("codex HTTP 零帧写失败（网关超时）", func(t *testing.T) {
 		// 回归点：codex_responses_http.go 曾把 out.BusinessFrameSent() 直接写进
 		// outcome，零帧时 sent_ambiguous+false 过不了 Validate 并被静默丢弃。
-		// 现场：首帧写被阻塞到请求 ctx deadline（序 0b：网关超时、零业务帧）。
-		testHealthSink.reset()
-		up, _ := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{t6RespCreated}})
-		defer up.Close()
-		store := &captureLogStore{}
-		p, _ := newTestCodexRespProxy(t, credential.TypeCodexPAT,
-			map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-1")}, up.URL, nil, nil, store)
-		_, fc := wireObserverHarness(t, p)
-		// deadline 必须携带**网关预算哨兵**（§3.1）：客户端自己的 deadline 现在归
-		// abort（不产出失败 outcome，§3 归因表第二行），只有网关预算到期才是 0b 出口。
-		// 生产路径上这条 cause 由 caller 的 WithTimeoutCause(ctx,
-		// p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout) 注入。
-		ctx, cancel := context.WithTimeoutCause(context.Background(), 80*time.Millisecond, errGatewayUpstreamTimeout)
-		defer cancel()
-		w := &h7DeadlineWriter{header: make(http.Header), ctx: ctx, first: make(chan struct{})}
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses",
-			strings.NewReader(`{"model":"gpt-4o","stream":true}`)).WithContext(ctx)
-		req.Header.Set("Authorization", "Bearer ck-1")
-		req.Header.Set("Content-Type", "application/json")
-		p.HandleResponses(w, req)
-		select {
-		case <-w.first:
-		default:
-			t.Fatal("首帧写未发生——零帧写失败场景未建立")
+		// 现场（序 0b：网关超时、零业务帧）：**首帧写**把网关预算推到到期，出口
+		// 走已提交失败面；上游首帧到达时刻（= 延迟）与断言无关（spec §5.2.6）。
+		for _, delay := range h7UpstreamDelays {
+			t.Run("上游延迟="+delay.String(), func(t *testing.T) {
+				h := newH7CodexZeroFrameBudget(t, delay)
+				h.run(t)
+				h.flush(t) // 零业务帧 ⇒ 只有 err_logs 一行（先落袋，红时诊断才有行可读）
+				o := requireH7ZeroFrameOutcome(t, h)
+				require.True(t, o.BusinessFrameSent, "类型层占位编码：Validate 要求 sent_ambiguous 带 BusinessFrameSent")
+				require.Equal(t, CommitSentAmbiguous, o.Commit)
+
+				row := failureRow(t, storeRows(h.store))
+				require.Equal(t, domain.ErrTimeout, row.ErrorType, "序 0b：网关预算到期（sentinel）⇒ timeout")
+				requireCommitState(t, row, CommitUpstreamResponded)
+			})
 		}
-
-		outcomes := fc.snapshot()
-		requireValidOutcomes(t, outcomes)
-		require.True(t, outcomes[0].BusinessFrameSent, "类型层占位编码：Validate 要求 sent_ambiguous 带 BusinessFrameSent")
-		require.Equal(t, CommitSentAmbiguous, outcomes[0].Commit)
-
-		require.NoError(t, p.rec.Close(context.Background()))
-		waitStoreLogs(t, store, 1) // 零业务帧 ⇒ 只有 err_logs 一行
-		row := failureRow(t, storeRows(store))
-		require.Equal(t, domain.ErrTimeout, row.ErrorType, "序 0b：网关预算到期（sentinel）⇒ timeout")
-		requireCommitState(t, row, CommitUpstreamResponded)
 	})
 
 	t.Run("inbound WS upstream error", func(t *testing.T) {
@@ -397,72 +380,232 @@ func TestStreamFailureH7DispatchedFailureOutcomesValidate(t *testing.T) {
 //
 // 变异检验（把注释里的口头约定变成红绿灯）：
 //   - 若有人把占位退回 `o.BusinessFrameSent = framesSent`（零帧 ⇒ false），
-//     Validate 拒收 → emitCodexOutcome 丢弃 → flow 捕获为空 → 本用例红；
-//   - 若有人删掉 helper 或让某个出口自拼常量，helper 断言 + ws_report_test
-//     的哨兵同时红。
+//     Validate 拒收 → emitCodexOutcome 丢弃 → flow 捕获为空 → 本用例红
+//     （已用 `-overlay` 实测：三条延迟子例全红）；
+//   - 若有人让**这个出口**自拼常量（与 helper 不一致），下面的 want* 比对直接红；
+//     WS 出口的同一契约由 ws_report_test.go:78 的同款比对钉住。
+//   - 别当同义反复读：want* 取自 helper 本身，所以「改 helper 的返回值」不会让
+//     这两处红——helper 的唯一性靠 ws_report.go 的注释与评审，不靠这条比对。
 //
 // 场景说明：codex HTTP 的「零业务帧 + 已提交失败」只能由**上游失败在下行首帧
 // 暴露**（序 0b：网关 UpstreamStreamTimeout 到期，归因 timeout）建立——纯流内
 // 错误载荷在零帧时 Committed()=false，走 streamExitUncommitted 交 pipeline
 // （stream_exit.go 的未提交分支），根本不进本出口、也不产出 AttemptOutcome。
-// 故这里用 deadlineWriter 精确复现该出口（与 §5 H7 同一现场）。
+// 故这里用 h7DeadlineWriter 精确复现该出口（与 §5 H7 同一现场、同一份 helper）。
 func TestStreamFailureH7ReverseCodexZeroFrameFailureOutcomeValidates(t *testing.T) {
+	// 上游首帧延迟三档都必须 PASS（spec §5.2.6）：预算由**首帧写**事件触发，
+	// 因此轮不到「墙钟先到期 ⇒ 从未尝试写首帧 ⇒ 不进已提交出口」的旧形态。
+	for _, delay := range h7UpstreamDelays {
+		t.Run("上游延迟="+delay.String(), func(t *testing.T) {
+			h := newH7CodexZeroFrameBudget(t, delay)
+			h.run(t)
+			h.flush(t)
+			o := requireH7ZeroFrameOutcome(t, h)
+			wantCommit, wantSent := typeLayerTerminalFailure()
+			require.Equal(t, wantCommit, o.Commit, "codex 已提交失败出口必须用类型层唯一编码")
+			require.Equal(t, wantSent, o.BusinessFrameSent)
+			require.Equal(t, ResultFailed, o.Result)
+			require.Equal(t, AttemptStatus(0), o.HTTPStatus)
+			require.True(t, o.Terminal)
+
+			// 反向变异（可执行版）：同一 outcome 若按真实交付事实（零帧）写
+			// BusinessFrameSent=false，必须过不了 Validate —— 证明「退回 framesSent」
+			// 不会静默通过，只会被观测面丢弃（现已留 Warn 痕迹）。
+			mutated := o
+			mutated.BusinessFrameSent = false
+			require.Error(t, mutated.Validate(), "零帧 sent_ambiguous+false 必须被 Validate 拒绝（占位不可退回真实计数）")
+
+			// 交付事实不经过 outcome：零业务帧 ⇒ 持久化 upstream_responded（不可计费）。
+			row := failureRow(t, storeRows(h.store))
+			require.Equal(t, domain.ErrTimeout, row.ErrorType, "序 0b：网关预算到期（sentinel）⇒ timeout")
+			requireCommitState(t, row, CommitUpstreamResponded)
+		})
+	}
+}
+
+// h7UpstreamDelays 是「延迟无关性」验收的三档上游首帧延迟（spec §5.2.6）：预算
+// 由首帧写事件触发 ⇒ 三档都必须 PASS；旧写法（请求 ctx 自带 80ms 墙钟）在
+// 延迟 ≥ 预算时必红（那次根本没尝试写首帧，flow 捕获为空）。
+var h7UpstreamDelays = []time.Duration{0, 20 * time.Millisecond, 150 * time.Millisecond}
+
+// h7CodexZeroFrame 是两条 H7 codex 零帧用例的共享现场（spec §5.2.4）：一次构造
+// 出「延迟假上游 + codex PAT Proxy + 观测 harness + 事件触发的预算 ctx + 首帧写
+// 失败 writer」。两条用例只经本类型取现场，h7DeadlineWriter 也只此一份定义。
+type h7CodexZeroFrame struct {
+	p      *Proxy
+	store  *captureLogStore
+	fc     *flowCapture
+	writer *h7DeadlineWriter
+}
+
+// newH7CodexZeroFrameBudget 建立现场。delay = 假上游首个 SSE 帧的到达延迟：
+// 在允许文件内用 up.Config.Handler 包一层（不改 harness 文件），客户端先取消
+// （r.Context().Done）时不再发帧。
+func newH7CodexZeroFrameBudget(t *testing.T, delay time.Duration) *h7CodexZeroFrame {
+	t.Helper()
 	testHealthSink.reset()
 	up, _ := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{t6RespCreated}})
-	defer up.Close()
+	inner := up.Config.Handler
+	up.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		inner.ServeHTTP(w, r)
+	})
 	store := &captureLogStore{}
 	p, _ := newTestCodexRespProxy(t, credential.TypeCodexPAT,
 		map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-1")}, up.URL, nil, nil, store)
 	_, fc := wireObserverHarness(t, p)
-	// deadline 必须携带**网关预算哨兵**（§3.1）：客户端自己的 deadline 现在归
-	// abort（不产出失败 outcome，§3 归因表第二行），只有网关预算到期才是 0b 出口。
-	// 生产路径上这条 cause 由 caller 的 WithTimeoutCause(ctx,
-	// p.cfg.UpstreamStreamTimeout, errGatewayUpstreamTimeout) 注入。
-	ctx, cancel := context.WithTimeoutCause(context.Background(), 80*time.Millisecond, errGatewayUpstreamTimeout)
-	defer cancel()
-	w := &h7DeadlineWriter{header: make(http.Header), ctx: ctx, first: make(chan struct{})}
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
-		strings.NewReader(`{"model":"gpt-4o","stream":true}`)).WithContext(ctx)
-	req.Header.Set("Authorization", "Bearer ck-1")
-	req.Header.Set("Content-Type", "application/json")
-	p.HandleResponses(w, req)
-	select {
-	case <-w.first:
-	default:
-		t.Fatal("首帧写未发生——零帧上游失败出口未建立")
+	// 预算 ctx 由出口自己那层建（seam 收口）：内层 WithCancelCause 保证 dispatch
+	// 观测可达、context.Cause 读到网关哨兵；到期只由 trigger 事件决定。
+	slot := &atomic.Pointer[h7BudgetCtx]{}
+	p.streamBudget = func(parent context.Context) (context.Context, context.CancelFunc) {
+		b := newH7BudgetCtx(parent)
+		slot.Store(b)
+		return b, b.trigger
 	}
-
-	outcomes := fc.snapshot()
-	requireValidOutcomes(t, outcomes)
-	o := outcomes[0]
-	wantCommit, wantSent := typeLayerTerminalFailure()
-	require.Equal(t, wantCommit, o.Commit, "codex 已提交失败出口必须用类型层唯一编码")
-	require.Equal(t, wantSent, o.BusinessFrameSent)
-	require.Equal(t, ResultFailed, o.Result)
-	require.Equal(t, AttemptStatus(0), o.HTTPStatus)
-	require.True(t, o.Terminal)
-
-	// 反向变异（可执行版）：同一 outcome 若按真实交付事实（零帧）写
-	// BusinessFrameSent=false，必须过不了 Validate —— 证明「退回 framesSent」
-	// 不会静默通过，只会被观测面丢弃（现已留 Warn 痕迹）。
-	mutated := o
-	mutated.BusinessFrameSent = false
-	require.Error(t, mutated.Validate(), "零帧 sent_ambiguous+false 必须被 Validate 拒绝（占位不可退回真实计数）")
-
-	// 交付事实不经过 outcome：零业务帧 ⇒ 持久化 upstream_responded（不可计费）。
-	require.NoError(t, p.rec.Close(context.Background()))
-	waitStoreLogs(t, store, 1)
-	row := failureRow(t, storeRows(store))
-	require.Equal(t, domain.ErrTimeout, row.ErrorType, "序 0b：网关预算到期（sentinel）⇒ timeout")
-	requireCommitState(t, row, CommitUpstreamResponded)
+	// 看门狗只兜「上游永不响应」（该情形由 TestTimeoutHealthSSEZeroFrameKeepsKind
+	// 覆盖未提交面）：到点触发 ⇒ 用例快速红而不是挂死，不是给竞速加余量。
+	watchdog := time.AfterFunc(5*time.Second, func() {
+		if b := slot.Load(); b != nil {
+			b.trigger()
+		}
+	})
+	t.Cleanup(func() { watchdog.Stop() })
+	return &h7CodexZeroFrame{
+		p:     p,
+		store: store,
+		fc:    fc,
+		writer: &h7DeadlineWriter{
+			header: make(http.Header),
+			first:  make(chan struct{}),
+			slot:   slot,
+		},
+	}
 }
 
-// h7DeadlineWriter 首帧 Write 阻塞到请求 ctx deadline 后返回 deadline 错误：
-// 复现「零业务帧 + 网关超时」写失败出口（序 0b）。
+// run 发一次 codex HTTP 流式请求并确认首帧写**确实发生**（事件链完整）。
+//
+// 请求 ctx 不再自带墙钟 deadline：预算到期由首帧写事件触发（旧写法用 80ms 的
+// 请求 ctx 与首帧竞速——延迟 ≫ 预算时预算先到期、代码从未尝试写首帧，flow 为空
+// 而红，正是本切片消灭的 flake 形态）。
+func (h *h7CodexZeroFrame) run(t *testing.T) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
+		strings.NewReader(`{"model":"gpt-4o","stream":true}`)).WithContext(context.Background())
+	req.Header.Set("Authorization", "Bearer ck-1")
+	req.Header.Set("Content-Type", "application/json")
+	h.p.HandleResponses(h.writer, req)
+	select {
+	case <-h.writer.first:
+	default:
+		t.Fatal("首帧写未发生——零帧写失败场景未建立")
+	}
+}
+
+// flush 排空 recorder 并等第一行落袋（usage/errlog 双轨异步；禁 time.Sleep）。
+// 放在 outcome 断言**之前**：红时诊断信息才有「已落库行」可读（spec §5.2.5）。
+func (h *h7CodexZeroFrame) flush(t *testing.T) {
+	t.Helper()
+	require.NoError(t, h.p.rec.Close(context.Background()), "Recorder 手动 flush")
+	waitStoreLogs(t, h.store, 1) // 零业务帧 ⇒ 只有 err_logs 一行
+}
+
+// diagnostics 汇总「flow 为空」时的判别信号（spec §5.2.5）：outcomes 条数、
+// 观测面拒收计数、已落库行的 error_type/commit_state（无行标 no-row）。让
+// 「走了 0a / 0c / 未提交 / Validate 拒收」四种可能下一次一眼可辨。
+func (h *h7CodexZeroFrame) diagnostics() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "outcomes=%d observationRejected=%d",
+		len(h.fc.snapshot()), h.p.observationRejected.Load())
+	rows := storeRows(h.store)
+	if len(rows) == 0 {
+		b.WriteString(" 落库行=no-row")
+		return b.String()
+	}
+	for _, row := range rows {
+		commitState := "nil"
+		if row.CommitState != nil {
+			commitState = *row.CommitState
+		}
+		fmt.Fprintf(&b, " 落库行{error_type=%s commit_state=%s}", row.ErrorType, commitState)
+	}
+	return b.String()
+}
+
+// requireH7ZeroFrameOutcome 断言 0b 出口产出了一条合法 outcome，并把出口身份
+// （观测面拒收）纳入断言：静默丢单不再只能靠「数字对不上」猜。
+func requireH7ZeroFrameOutcome(t *testing.T, h *h7CodexZeroFrame) AttemptOutcome {
+	t.Helper()
+	outcomes := h.fc.snapshot()
+	require.NotEmpty(t, outcomes, "已提交失败出口必须产生一条 dispatched outcome（%s）", h.diagnostics())
+	require.Zero(t, h.p.observationRejected.Load(),
+		"观测面拒收 outcome：beginDispatch/Complete 的静默丢单（%s）", h.diagnostics())
+	requireValidOutcomes(t, outcomes)
+	return outcomes[0]
+}
+
+// h7BudgetCtx 是「网关流预算」的测试实现：到期由**事件**触发，不建在墙钟上
+// （spec h7-budget-determinism §5.2.2）。
+//
+// 硬前提：内层必须是 context.WithCancelCause(parent)——出口把 ctx 交给 sserelay，
+// 写失败的恢复路径与 dispatch 观测都靠 ctx 的 Value 链（dispatchFromContext）；
+// 且只有真 cancelCtx 才能让 context.Cause(ctx) 走快路径读回**我们注入的网关
+// 哨兵**（否则 cause 取不到、归因退回 abort，红签名与 flake 一模一样）。
+//
+// Done 用**独立 channel**：到期时刻只由 trigger() 决定（不透传父 ctx 的 deadline）。
+// Err() 在 done 关闭后返回 context.DeadlineExceeded —— 与 timerCtx 到期的可观测
+// 形态一致，写失败路径因此拿到一个 deadline 错误，归因走序 0b。
+type h7BudgetCtx struct {
+	context.Context // 内层 WithCancelCause(parent)：Value/Deadline 透传
+	done            chan struct{}
+	cancel          context.CancelCauseFunc
+	once            sync.Once
+}
+
+// newH7BudgetCtx 建一个「未到期」的预算 ctx（到期只由 trigger 触发）。
+func newH7BudgetCtx(parent context.Context) *h7BudgetCtx {
+	inner, cancel := context.WithCancelCause(parent)
+	return &h7BudgetCtx{Context: inner, done: make(chan struct{}), cancel: cancel}
+}
+
+// Done 返回独立 channel（不随父 ctx 关闭：本切片的到期是事件，不是父期限）。
+func (b *h7BudgetCtx) Done() <-chan struct{} { return b.done }
+
+// Err 只在 trigger 之后返回 DeadlineExceeded。
+func (b *h7BudgetCtx) Err() error {
+	select {
+	case <-b.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// trigger 是幂等的「预算到期」事件：先写 cause（网关哨兵）再关 done，因此
+// Err()=DeadlineExceeded 与 Cause()=errGatewayUpstreamTimeout 必然同时成立。
+// sserelay 的写失败恢复路径会对 Output 的 cancel 再调一次（同一个 trigger）——
+// no-op，不存在「谁先把 cause 改成 Canceled」的空间（spec §5.1 失败面 (ii)）。
+func (b *h7BudgetCtx) trigger() {
+	b.once.Do(func() {
+		b.cancel(errGatewayUpstreamTimeout)
+		close(b.done)
+	})
+}
+
+// h7DeadlineWriter 把「首帧写」变成预算到期的触发器（spec §5.2.3）：首次 Write
+// 依次 关闭 first（测试屏障：确认已进入写路径）→ trigger（预算到期）→ 阻塞到
+// 预算 ctx 的 Done 关闭 → 返回 ctx.Err()（DeadlineExceeded）。之后 relay 侧的
+// 再次写（补写 error 帧 / flush）同样立即失败——同一事实，不制造第二条时间线。
 type h7DeadlineWriter struct {
 	header http.Header
-	ctx    context.Context
 	first  chan struct{}
+	once   sync.Once
+	slot   *atomic.Pointer[h7BudgetCtx] // seam 建出的预算 ctx（闭包 Store / Write Load）
 }
 
 func (w *h7DeadlineWriter) Header() http.Header { return w.header }
@@ -470,13 +613,34 @@ func (w *h7DeadlineWriter) WriteHeader(int)     {}
 func (w *h7DeadlineWriter) Flush()              {}
 
 func (w *h7DeadlineWriter) Write([]byte) (int, error) {
-	select {
-	case <-w.first:
-	default:
-		close(w.first)
+	b := w.slot.Load()
+	if b == nil {
+		return 0, fmt.Errorf("h7DeadlineWriter: 预算 ctx 未建立（p.streamBudget 未被出口调用）")
 	}
-	<-w.ctx.Done()
-	return 0, w.ctx.Err()
+	w.once.Do(func() {
+		close(w.first)
+		b.trigger()
+	})
+	<-b.Done()
+	return 0, b.Err()
+}
+
+// TestStreamBudgetCtxDefaultBranch 断言 streamBudgetCtx 的**默认分支**
+// （p.streamBudget == nil）与生产今天的语义逐字等价：到期后 Err()==
+// context.DeadlineExceeded 且 context.Cause 是网关哨兵（序 0b 归因的唯一判据）。
+// 只断言到期后的两个事实，不与任何 goroutine 竞速。
+//
+// 残余缺口（spec §11 登记不阻断）：生产预算到期 + 已提交写失败 ⇒ 0b 出口仍无
+// 确定性用例——本用例只覆盖 seam 默认分支的 ctx 语义。
+func TestStreamBudgetCtxDefaultBranch(t *testing.T) {
+	p := &Proxy{cfg: Config{UpstreamStreamTimeout: 5 * time.Millisecond}}
+	ctx, cancel := p.streamBudgetCtx(context.Background())
+	t.Cleanup(cancel)
+
+	<-ctx.Done() // 5ms 预算到期（屏障即 Done 本身，无 sleep）
+	require.Equal(t, context.DeadlineExceeded, ctx.Err())
+	require.ErrorIs(t, context.Cause(ctx), errGatewayUpstreamTimeout,
+		"预算到期的 cause 必须是 errGatewayUpstreamTimeout（序 0b 归因只认它）")
 }
 
 // requireValidOutcomes 断言捕获到的每个 dispatched outcome 都通过 Validate。
