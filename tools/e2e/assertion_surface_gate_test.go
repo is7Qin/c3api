@@ -56,6 +56,28 @@ const assertionBaselineRelPath = "tools/e2e/testdata/assertion_baseline.json"
 //     rec.Header.Get("X-RP-Probe-Resp"))`）与语义**一字未动**——被「改写」的只是
 //     文案，但文案字面量进 AST 指纹 ⇒ 基线未重生成就红。此处登记为一次合法改写，
 //     不是能力退步（该断言仍在执行、仍覆盖同一契约）。
+//
+// 金额单位切片（spec money-unit-scale，2026-12）批次：**16 条 TestBillingE2E 断言**
+// 登记为一次合法改写。最小金额单位从 1e-5 USD 改为 1e-9 USD（`domain.MoneyUnitsPerUSD`），
+// 场景里**期望值**必须跟着放大 ×10000（`$10` 余额 1,000,000 → 10,000,000,000 单位、
+// `cost 250` → `2,500,000` 等），而断言体（`require.Equal(t, <期望>, <读数>, <文案>)`）
+// 与语义**一字未动**：它们仍在同一条请求后校验同一份读数、失败文案仍指向同一契约。
+// 数值字面量进 AST 指纹 ⇒ 单位换算是「改写」，基线未重生成必红。逐条 evidence 均取
+// BASE 原文的整条断言调用（`git show <source_commit>:tools/e2e/billing_e2e_test.go`），
+// 十六条全部 1:1 对应下面 16 个旧指纹；没有一条是真删除：
+//   - 金额读数/余额/配额（15 条）：`auto 档矩阵计费`(250)、`priority 档计费`(650)、
+//     `flex 档计费`(480)、`fast 倍率计费`(1000)、`余额未被临时额度请求消耗`(1000)、
+//     FEFO 单笔 cost(500)、strip 后 cost(650)、`fast ×2：500×2 = 1000`（新文案只把
+//     500 写成 5,000,000）、`组倍率 ×2`(1000)、`用户-组专属倍率覆盖组倍率`(250)、
+//     `免费不扣费` 余额算式、`新用户计费正常`(500)、`429 拒绝不产生新 delta`（quota
+//     1000 → 10,000,000，文案里的数字同步）、`优雅停机后流式中断日志 cost 不丢`(50)、
+//     `优雅停机排空扣费完整`(`balBefore-50` → `balBefore-500000`)。
+//   - 1 条非金额断言 `quota→500: %s`（HTTP 200，`700e88caf7eda0c1`）：被改的只是
+//     **失败文案**（`quota→500` → `quota→5,000,000`，同一笔 quota 设额），状态码断言
+//     与语义不动。
+//
+// 口径：`assertionBaselineSourceCommit` 仍是 BASE（baseline 从 BASE 机械生成，本切片
+// **不**重生成、**不**动 `tests` 面），因此这里只登记改写、不新增/删除 Test。
 var assertionAllowedRemovals = []assertionRemoval{
 	{
 		File:           "request_patch_e2e_test.go",
@@ -70,6 +92,120 @@ var assertionAllowedRemovals = []assertionRemoval{
 		Kind:           "require",
 		OldFingerprint: "b7c1f0728c2da84a",
 		Evidence:       "不消费 openai-responses 层头（7 键映射）",
+	},
+	// --- 金额单位切片（spec money-unit-scale）：TestBillingE2E 的 16 条断言基数
+	// ×10000，语义不变。evidence = BASE 原文的整条调用（见上方批次说明）。 ---
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "ca475bc0f0861765",
+		Evidence:       `require.Equal(t, int64(250), r.Cost, "auto 档矩阵计费")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "9dc271993f00cb98",
+		Evidence:       `require.Equal(t, int64(650), r.Cost, "priority 档计费")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "553ecf404ef3deed",
+		Evidence:       `require.Equal(t, int64(480), r.Cost, "flex 档计费")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "64f9ec96a1b7890f",
+		Evidence:       `require.Equal(t, int64(1000), r.Cost, "fast 倍率计费")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "b32f2a708340fcf8",
+		Evidence:       `require.Equal(t, int64(1000), env.balance(u2), "余额未被临时额度请求消耗")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "bbf56de16b2f8186",
+		Evidence:       `require.Equal(t, int64(500), r.Cost)`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "7d9cfe83d9f55777",
+		Evidence:       `require.Equal(t, int64(650), r.Cost)`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "863f2f688c3a60d6",
+		Evidence:       `require.Equal(t, int64(1000), r.Cost, "fast ×2：500×2 = 1000")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "dc67f47d65e90037",
+		Evidence:       `require.Equal(t, int64(1000), r.Cost, "组倍率 ×2")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "8ad9d29a6b250f5f",
+		Evidence:       `require.Equal(t, int64(250), r.Cost, "用户-组专属倍率覆盖组倍率")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "1adbaa150d7690b4",
+		Evidence:       `require.Equal(t, int64(1000000-1000-250), env.balance(u4), "免费不扣费")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "7026f873629ecb59",
+		Evidence:       `require.Equal(t, int64(500), r.Cost, "新用户计费正常（快照内余额扣减）")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "a8eb011add5d6a83",
+		Evidence:       `require.Equal(t, int64(1000), env.quotaUsed(qKey), "429 拒绝不产生新 delta（quota_used 恒 1000）")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "700e88caf7eda0c1",
+		Evidence:       `require.Equal(t, 200, c, "quota→500: %s", rbR)`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "3faca5ef41342894",
+		Evidence:       `require.Equal(t, int64(50), r.Cost, "优雅停机后流式中断日志 cost 不丢")`,
+	},
+	{
+		File:           "billing_e2e_test.go",
+		Test:           "TestBillingE2E",
+		Kind:           "require",
+		OldFingerprint: "e31ce5eb94ca5db7",
+		Evidence:       `require.Equal(t, balBefore-50, env.balance(u1), "优雅停机排空扣费完整")`,
 	},
 }
 

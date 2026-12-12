@@ -166,6 +166,12 @@ go test -tags e2e -run '^TestBillingE2E$' ./tools/e2e -count=1 -v -timeout 900s
 - 断言删除/改写白名单唯一事实源是 gate 源码 `assertionAllowedRemovals`（JSON 必须逐项一致），
   只允许作用于场景 `*_test.go`（harness/gate 文件不得自我豁免），每条须附 BASE evidence 且与
   被移除断言调用相关；「明显恒真/不可达补偿」会被反空断言/不可达检测拦下。
+- **期望值换算 = 改写，必须登记**：金额单位切片（spec money-unit-scale）把
+  `TestBillingE2E` 的 16 条期望值 ×10000（`$10` 余额 1,000,000 → 10,000,000,000 单位、
+  `cost 250` → `2,500,000`），断言体与语义一字未动但字面量进 AST 指纹 ⇒ 全部登记在
+  `assertionAllowedRemovals`（gate 源码注释里逐条说明）。**基线本身不重生成**
+  （`source_commit` 仍是 BASE、`tests` 面逐字节不变，重生成只多出白名单段）——下次改
+  单位/改价先问「这条期望值是从哪来的」，再决定「改场景」还是「登记改写」。
 - 反空断言检测是「明显恒真兜底」，不宣称机械完备；新增断言请写成有期望值的 require。
 
 ## 已知残余与人工清理（不宣称完备）

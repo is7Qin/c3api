@@ -742,6 +742,118 @@
       "kind": "require",
       "old_fingerprint": "b7c1f0728c2da84a",
       "evidence": "不消费 openai-responses 层头（7 键映射）"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "ca475bc0f0861765",
+      "evidence": "require.Equal(t, int64(250), r.Cost, \"auto 档矩阵计费\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "9dc271993f00cb98",
+      "evidence": "require.Equal(t, int64(650), r.Cost, \"priority 档计费\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "553ecf404ef3deed",
+      "evidence": "require.Equal(t, int64(480), r.Cost, \"flex 档计费\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "64f9ec96a1b7890f",
+      "evidence": "require.Equal(t, int64(1000), r.Cost, \"fast 倍率计费\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "b32f2a708340fcf8",
+      "evidence": "require.Equal(t, int64(1000), env.balance(u2), \"余额未被临时额度请求消耗\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "bbf56de16b2f8186",
+      "evidence": "require.Equal(t, int64(500), r.Cost)"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "7d9cfe83d9f55777",
+      "evidence": "require.Equal(t, int64(650), r.Cost)"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "863f2f688c3a60d6",
+      "evidence": "require.Equal(t, int64(1000), r.Cost, \"fast ×2：500×2 = 1000\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "dc67f47d65e90037",
+      "evidence": "require.Equal(t, int64(1000), r.Cost, \"组倍率 ×2\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "8ad9d29a6b250f5f",
+      "evidence": "require.Equal(t, int64(250), r.Cost, \"用户-组专属倍率覆盖组倍率\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "1adbaa150d7690b4",
+      "evidence": "require.Equal(t, int64(1000000-1000-250), env.balance(u4), \"免费不扣费\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "7026f873629ecb59",
+      "evidence": "require.Equal(t, int64(500), r.Cost, \"新用户计费正常（快照内余额扣减）\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "a8eb011add5d6a83",
+      "evidence": "require.Equal(t, int64(1000), env.quotaUsed(qKey), \"429 拒绝不产生新 delta（quota_used 恒 1000）\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "700e88caf7eda0c1",
+      "evidence": "require.Equal(t, 200, c, \"quota→500: %s\", rbR)"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "3faca5ef41342894",
+      "evidence": "require.Equal(t, int64(50), r.Cost, \"优雅停机后流式中断日志 cost 不丢\")"
+    },
+    {
+      "file": "billing_e2e_test.go",
+      "test": "TestBillingE2E",
+      "kind": "require",
+      "old_fingerprint": "e31ce5eb94ca5db7",
+      "evidence": "require.Equal(t, balBefore-50, env.balance(u1), \"优雅停机排空扣费完整\")"
     }
   ]
 }
