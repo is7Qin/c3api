@@ -52,6 +52,10 @@ const (
 	orgInviteTokenBytes = 32
 	// orgInviteTokenMaxLen accept/decline 入参 token 长度上限（含 hex 64 与未来格式余量）。
 	orgInviteTokenMaxLen = 128
+	// orgInviteExpireBudget 惰性 expiry 事务的**时限预算**（AGENTS 反模式 #5：裸
+	// `context.WithoutCancel` 无界——本地写路径必须包上限）。与 OpenPG 注入的
+	// lock_timeout=5s 同量级：锁等待/慢查询不会长期占住连接与 goroutine。
+	orgInviteExpireBudget = 5 * time.Second
 )
 
 // emailNormalized 邮箱折叠口径（唯一实现）：trim + 小写。注册/登录本身**不折叠**
@@ -341,8 +345,9 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token stri
 	})
 	if txErr != nil {
 		if errors.Is(txErr, errOrgInviteExpired) {
-			// 过期是 4xx 结论；行落 expired 终态由独立短事务完成（本事务已回滚）。
-			s.expireOrgInvite(context.WithoutCancel(ctx), inv.OrgID, inv.ID)
+			// 过期是 4xx 结论；行落 expired 终态由独立短事务完成（本事务已回滚，
+			// 见 expireOrgInvite：脱离请求取消 + 5s 预算）。
+			s.expireOrgInvite(ctx, inv.OrgID, inv.ID)
 		}
 		return nil, mapOrgWriteErr(txErr)
 	}
@@ -399,8 +404,9 @@ func (s *Service) DeclineInvitation(ctx context.Context, userID int64, token str
 	})
 	if txErr != nil {
 		if errors.Is(txErr, errOrgInviteExpired) {
-			// 与 accept 同形：事务已回滚，过期终态由独立短事务落库。
-			s.expireOrgInvite(context.WithoutCancel(ctx), inv.OrgID, inv.ID)
+			// 与 accept 同形：事务已回滚，过期终态由独立短事务落库（脱离请求取消 +
+			// 5s 预算，见 expireOrgInvite）。
+			s.expireOrgInvite(ctx, inv.OrgID, inv.ID)
 		}
 		return "", mapOrgWriteErr(txErr)
 	}
@@ -412,7 +418,13 @@ func (s *Service) DeclineInvitation(ctx context.Context, userID int64, token str
 // expireOrgInvite 惰性 expiry（best-effort，独立短事务）：pending 且已过期 ⇒
 // status='expired'。失败只 WARN——accept 的 4xx 结论不依赖它（行仍是 pending 时
 // 下一次 create 会走 resend 复用路径）。
+//
+// ctx 纪律（AGENTS 反模式 #5）：调用点的事务**已回滚**、行终态仍要落 ⇒ 先脱离请求
+// 取消（客户端断连不该让状态机停在中态）；但裸 WithoutCancel 是无界的——本地写路径
+// 一律包预算（orgInviteExpireBudget=5s，与 lock_timeout 同量级）。
 func (s *Service) expireOrgInvite(ctx context.Context, orgID, inviteID int64) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orgInviteExpireBudget)
+	defer cancel()
 	err := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
 		_, err := tx.MarkOrgInviteStatus(ctx, orgID, inviteID, domain.OrgInviteStatusExpired)
 		return err
