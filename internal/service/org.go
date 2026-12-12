@@ -12,6 +12,7 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/notify"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/storeerr"
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
@@ -257,5 +258,5 @@ func (s *Service) invalidateOrgPolicy(ctx context.Context) {
 // service.ErrNotFound 两种形态都算）：组织写面把它们统一降级成 400（请求体里写了
 // 不存在的引用 = 输入错误，而不是「你要找的资源不存在」）。
 func isOrgMissing(err error) bool {
-	return errors.Is(err, ErrNotFound) || errors.Is(err, repository.ErrNotFound)
+	return errors.Is(err, ErrNotFound) || errors.Is(err, storeerr.ErrNotFound)
 }
