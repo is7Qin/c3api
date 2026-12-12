@@ -16,71 +16,180 @@ import (
 // gemini 上游 → resp 客户端的**非流式响应面**（spec resp-mess-to-gemini §4.6.1 / A6）。
 
 // geminiFinishOracle 23 值停因表的**独立预言机**（测试侧逐字重写一遍，不复用生产
-// 表）：respStatus/respIncomplete 是 resp 面的语义，drop 是族计数键。
+// 表）：chat/respStatus/respIncomplete/messStop 是三面的语义，drop 是族计数键。
 //
 // 与生产表分开写是**故意**的：两边都错才算漏（同表自测等于没测）。生产表的
 // gem 集合与本表必须一一对应（TestGeminiFinishTableShape 钉住）。
+//
+// **这是 A5 的 BASE 对照表**：`chat` 列的 23 个值逐字抄自合并前 `gemini_source.go`
+// 的 `geminiFinishToChat`（BASE `5604d131`），resp/mess 两列抄自 BASE 的
+// `contentmodel.go` `geminiClientFinishRows`。合并后三面**逐值**与本表相同，唯一
+// 允许的差异是「有 functionCall 时现在会计数」（值不变、计数新增）。
 var geminiFinishOracle = []struct {
 	gem        string
+	chat       string
 	respStatus string
 	respIncomp string
 	messStop   string
 	drop       string
 }{
-	{"STOP", "completed", "", "end_turn", ""},
-	{"MAX_TOKENS", "incomplete", "max_output_tokens", "max_tokens", ""},
-	// 策略拦截族（10）：resp = incomplete/content_filter，mess = refusal。
-	{"SAFETY", "incomplete", "content_filter", "refusal", ""},
-	{"RECITATION", "incomplete", "content_filter", "refusal", ""},
-	{"LANGUAGE", "incomplete", "content_filter", "refusal", ""},
-	{"BLOCKLIST", "incomplete", "content_filter", "refusal", ""},
-	{"PROHIBITED_CONTENT", "incomplete", "content_filter", "refusal", ""},
-	{"SPII", "incomplete", "content_filter", "refusal", ""},
-	{"IMAGE_SAFETY", "incomplete", "content_filter", "refusal", ""},
-	{"IMAGE_PROHIBITED_CONTENT", "incomplete", "content_filter", "refusal", ""},
-	{"IMAGE_RECITATION", "incomplete", "content_filter", "refusal", ""},
-	{"PUP_LIMITED_DISABLED", "incomplete", "content_filter", "refusal", ""},
-	// 工具异常族（3）：落 completed/end_turn **并计数**（不冒充成功也不冒充拦截）。
-	{"MALFORMED_FUNCTION_CALL", "completed", "", "end_turn", geminiRespDropToolAnomaly},
-	{"UNEXPECTED_TOOL_CALL", "completed", "", "end_turn", geminiRespDropToolAnomaly},
-	{"TOO_MANY_TOOL_CALLS", "completed", "", "end_turn", geminiRespDropToolAnomaly},
+	{"STOP", "stop", "completed", "", "end_turn", ""},
+	{"MAX_TOKENS", "length", "incomplete", "max_output_tokens", "max_tokens", ""},
+	// 策略拦截族（10）：chat = content_filter，resp = incomplete/content_filter，mess = refusal。
+	{"SAFETY", "content_filter", "incomplete", "content_filter", "refusal", ""},
+	{"RECITATION", "content_filter", "incomplete", "content_filter", "refusal", ""},
+	{"LANGUAGE", "content_filter", "incomplete", "content_filter", "refusal", ""},
+	{"BLOCKLIST", "content_filter", "incomplete", "content_filter", "refusal", ""},
+	{"PROHIBITED_CONTENT", "content_filter", "incomplete", "content_filter", "refusal", ""},
+	{"SPII", "content_filter", "incomplete", "content_filter", "refusal", ""},
+	{"IMAGE_SAFETY", "content_filter", "incomplete", "content_filter", "refusal", ""},
+	{"IMAGE_PROHIBITED_CONTENT", "content_filter", "incomplete", "content_filter", "refusal", ""},
+	{"IMAGE_RECITATION", "content_filter", "incomplete", "content_filter", "refusal", ""},
+	{"PUP_LIMITED_DISABLED", "content_filter", "incomplete", "content_filter", "refusal", ""},
+	// 工具异常族（3）：落正常完结值 **并计数**（不冒充成功也不冒充拦截）。
+	{"MALFORMED_FUNCTION_CALL", "stop", "completed", "", "end_turn", geminiRespDropToolAnomaly},
+	{"UNEXPECTED_TOOL_CALL", "stop", "completed", "", "end_turn", geminiRespDropToolAnomaly},
+	{"TOO_MANY_TOOL_CALLS", "stop", "completed", "", "end_turn", geminiRespDropToolAnomaly},
 	// 降级族（6）：同上，另一个族键。
-	{"MALFORMED_RESPONSE", "completed", "", "end_turn", geminiRespDropDegraded},
-	{"ESCALATION", "completed", "", "end_turn", geminiRespDropDegraded},
-	{"IMAGE_OTHER", "completed", "", "end_turn", geminiRespDropDegraded},
-	{"NO_IMAGE", "completed", "", "end_turn", geminiRespDropDegraded},
-	{"CONTINUATION", "completed", "", "end_turn", geminiRespDropDegraded},
-	{"MISSING_THOUGHT_SIGNATURE", "completed", "", "end_turn", geminiRespDropDegraded},
-	{"FINISH_REASON_UNSPECIFIED", "completed", "", "end_turn", ""},
-	{"OTHER", "completed", "", "end_turn", ""},
+	{"MALFORMED_RESPONSE", "stop", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"ESCALATION", "stop", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"IMAGE_OTHER", "stop", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"NO_IMAGE", "stop", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"CONTINUATION", "stop", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"MISSING_THOUGHT_SIGNATURE", "stop", "completed", "", "end_turn", geminiRespDropDegraded},
+	{"FINISH_REASON_UNSPECIFIED", "stop", "completed", "", "end_turn", ""},
+	{"OTHER", "stop", "completed", "", "end_turn", ""},
 }
 
-// TestGeminiFinishTableShape 生产表恰好 23 行、gem 集合与预言机一致、与 chat 面的
-// 23 值表**同集合**（三张表同源枚举，任何一侧增删都要同步）。
+// TestGeminiFinishTableShape S3：**只有一张**表（23 行），gem 集合与预言机一一
+// 对应，且每个 gem 都能被 `geminiClientFinishRowOf` 按**键**查到（行序无语义）。
 func TestGeminiFinishTableShape(t *testing.T) {
-	require.Len(t, geminiClientFinishRows, 23, "官方枚举 23 值")
+	require.Len(t, geminiFinishRows, 23, "官方枚举 23 值（唯一一张表，chat/resp/mess 三面共用）")
 	require.Len(t, geminiFinishOracle, 23)
 
 	prod := map[string]bool{}
-	for _, r := range geminiClientFinishRows {
+	for _, r := range geminiFinishRows {
+		require.False(t, prod[r.gem], "重复登记的 finishReason：%q", r.gem)
 		prod[r.gem] = true
 	}
 	for _, o := range geminiFinishOracle {
 		require.True(t, prod[o.gem], "生产表缺 %q", o.gem)
+		rw, ok := geminiClientFinishRowOf(o.gem)
+		require.True(t, ok, "%q 必须能按键查到", o.gem)
+		require.Equal(t, o.gem, rw.gem)
+	}
+	require.Len(t, prod, 23, "生产表恰好 23 个不同 gem")
+}
+
+// TestGeminiFinishFacesBaseParity A5：23 值 × 三面输出与 **BASE 逐项相同**
+// （BASE 值见 `geminiFinishOracle` 的注释），外加三条口径断言：
+//
+//  1. 未知值 ⇒ 三面都计 `finish_reason_unmapped` 且各落默认值
+//     （chat stop / resp completed / mess end_turn）；
+//  2. `MALFORMED_FUNCTION_CALL` + hasToolCall ⇒ chat `tool_calls` / mess `tool_use`
+//     **且** `finish_reason_tool_anomaly` 各计 1（修复点：覆盖在计数之后）；
+//  3. 空串（上游没给 finishReason）⇒ 三面都**不计数**。
+func TestGeminiFinishFacesBaseParity(t *testing.T) {
+	chatDir := domain.ProtocolConvertChatToGemini
+	respDir := domain.ProtocolConvertRespToGemini
+	messDir := domain.ProtocolConvertMessToGemini
+	countOf := func(dir domain.ProtocolConvert, key string) int64 {
+		if key == "" {
+			return 0
+		}
+		return DropCounts()[string(dir)+"|resp|"+key]
 	}
 
-	// chat 面（T3-0）的 23 值表必须同集合：三面（chat/resp/mess）共用一套枚举。
-	chat := map[string]bool{}
-	for _, r := range geminiFinishToChat {
-		chat[r.gem] = true
+	for _, o := range geminiFinishOracle {
+		t.Run(o.gem, func(t *testing.T) {
+			// chat 面：值 + 计数（BASE 值不变）。
+			want := int64(0)
+			if o.drop != "" {
+				want = 1
+			}
+			ResetDropCounts()
+			require.Equal(t, o.chat, geminiChatFinishOf(o.gem, chatDir, false))
+			require.Equal(t, want, countOf(chatDir, o.drop), "chat 面计数与表同源")
+
+			// resp 面：值 + 计数（调用方无条件计 drop）。
+			ResetDropCounts()
+			status, incomp, drop := geminiFinishToResp(o.gem)
+			require.Equal(t, o.respStatus, status)
+			require.Equal(t, o.respIncomp, incomp)
+			require.Equal(t, o.drop, drop)
+
+			// mess 面（无工具调用）：值 + 计数与表同源。mess 面的计数点在**调用方**
+			// （`gin` 的两个叶子都写 `if drop != "" { noteRespDrop(...) }`），这里照抄。
+			countMessDrop := func(drop string) int64 {
+				if drop != "" {
+					noteRespDrop(messDir, drop)
+				}
+				return countOf(messDir, drop)
+			}
+			ResetDropCounts()
+			stop, mdrop := geminiStopToMess(o.gem, false)
+			require.Equal(t, o.messStop, stop)
+			require.Equal(t, o.drop, mdrop)
+			require.Equal(t, want, countMessDrop(mdrop))
+
+			// 有工具调用：客户端可见值被覆盖，**drop 照表返回**（三面统一计数）。
+			ResetDropCounts()
+			stop, mdrop = geminiStopToMess(o.gem, true)
+			require.Equal(t, "tool_use", stop)
+			require.Equal(t, o.drop, mdrop, "覆盖在计数之后：drop 不许被吞")
+			require.Equal(t, want, countMessDrop(mdrop))
+
+			// chat 面同样覆盖但计数不变（A5 修复点的另一面）。
+			ResetDropCounts()
+			require.Equal(t, "tool_calls", geminiChatFinishOf(o.gem, chatDir, true))
+			require.Equal(t, want, countOf(chatDir, o.drop), "chat 面有工具调用时同样计数")
+		})
 	}
-	require.Len(t, chat, 23, "chat 面也是 23 值")
-	for gem := range chat {
-		require.True(t, prod[gem], "resp/mess 表缺 chat 面已登记的 %q", gem)
-	}
-	for gem := range prod {
-		require.True(t, chat[gem], "resp/mess 表有 chat 面没有的 %q", gem)
-	}
+
+	t.Run("unknown", func(t *testing.T) {
+		ResetDropCounts()
+		require.Equal(t, "stop", geminiChatFinishOf("NO_SUCH_REASON", chatDir, false))
+		status, incomp, drop := geminiFinishToResp("NO_SUCH_REASON")
+		require.Equal(t, "completed", status)
+		require.Empty(t, incomp)
+		require.Equal(t, geminiRespDropFinishUnmapped, drop)
+		stop, mdrop := geminiStopToMess("NO_SUCH_REASON", false)
+		require.Equal(t, "end_turn", stop)
+		require.Equal(t, geminiRespDropFinishUnmapped, mdrop)
+
+		// chat 面内部计数 + resp/mess 由调用方计数 ⇒ 三面各 1。
+		require.Equal(t, int64(1), countOf(chatDir, geminiRespDropFinishUnmapped))
+		noteRespDrop(respDir, drop)
+		noteRespDrop(messDir, mdrop)
+		require.Equal(t, int64(1), countOf(respDir, geminiRespDropFinishUnmapped))
+		require.Equal(t, int64(1), countOf(messDir, geminiRespDropFinishUnmapped))
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		ResetDropCounts()
+		require.Equal(t, "stop", geminiChatFinishOf("", chatDir, false))
+		require.Equal(t, "tool_calls", geminiChatFinishOf("", chatDir, true))
+		status, incomp, drop := geminiFinishToResp("")
+		require.Equal(t, "completed", status)
+		require.Empty(t, incomp)
+		require.Empty(t, drop)
+		stop, mdrop := geminiStopToMess("", false)
+		require.Equal(t, "end_turn", stop)
+		require.Empty(t, mdrop)
+		require.Empty(t, DropCounts(), "空 finishReason 三面都不计数")
+	})
+
+	t.Run("tool_anomaly_counts_after_override", func(t *testing.T) {
+		ResetDropCounts()
+		require.Equal(t, "tool_calls", geminiChatFinishOf("MALFORMED_FUNCTION_CALL", chatDir, true))
+		require.Equal(t, int64(1), countOf(chatDir, geminiRespDropToolAnomaly))
+		stop, drop := geminiStopToMess("MALFORMED_FUNCTION_CALL", true)
+		require.Equal(t, "tool_use", stop)
+		require.Equal(t, geminiRespDropToolAnomaly, drop)
+		noteRespDrop(messDir, drop)
+		require.Equal(t, int64(1), countOf(messDir, geminiRespDropToolAnomaly))
+		require.Len(t, DropCounts(), 2, "两面各一个键，其余不计数")
+	})
 }
 
 // TestGeminiFinishToRespTable A6：逐 23 值断言 `geminiFinishToResp` 的两个返回值

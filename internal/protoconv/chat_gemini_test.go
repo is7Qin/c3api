@@ -342,11 +342,52 @@ func TestChatToGeminiFinishReasonTable(t *testing.T) {
 		// tool_calls 优先（上游给了 STOP 但发过 functionCall）。
 		{"STOP", "tool_calls", true},
 		{"SAFETY", "tool_calls", true},
+		// A5 修复点：工具异常族 + 有 functionCall ⇒ 值仍然覆盖成 tool_calls，
+		// 但 `drop` **必须**照表计数（此前 hasToolCall 前置返回把计数吞掉）。
+		{"MALFORMED_FUNCTION_CALL", "tool_calls", true},
 	}
-	require.Len(t, geminiFinishToChat, 23, "官方 23 个 finishReason 值必须全在表里")
+	require.Len(t, geminiFinishRows, 23, "官方 23 个 finishReason 值必须全在表里（唯一一张表）")
 	for _, tc := range cases {
 		require.Equal(t, tc.chat, geminiChatFinishOf(tc.gem, domain.ProtocolConvertChatToGemini, tc.toolCall),
 			"finishReason %q（hasToolCall=%v）", tc.gem, tc.toolCall)
+	}
+}
+
+// TestGeminiChatFinishOfDropCounts A5（chat 面）：计数规则与另两面**同口径**——
+// 表里的族键恒计一次、未知值计 `finish_reason_unmapped`、空串（上游没给）不计数，
+// 且计数与 `hasToolCall` 覆盖无关（覆盖在计数之后）。
+func TestGeminiChatFinishOfDropCounts(t *testing.T) {
+	const key = "|resp|"
+	cases := []struct {
+		reason string
+		tool   bool
+		want   string // 期望的计数键（"" = 不计数）
+	}{
+		{"STOP", false, ""},
+		{"STOP", true, ""},
+		{"SAFETY", true, ""},
+		{"MALFORMED_FUNCTION_CALL", false, geminiRespDropToolAnomaly},
+		{"MALFORMED_FUNCTION_CALL", true, geminiRespDropToolAnomaly}, // 修复点：覆盖后仍计数
+		{"TOO_MANY_TOOL_CALLS", true, geminiRespDropToolAnomaly},
+		{"MALFORMED_RESPONSE", true, geminiRespDropDegraded},
+		{"MISSING_THOUGHT_SIGNATURE", true, geminiRespDropDegraded},
+		// 未知值：三面统一 `finish_reason_unmapped`（chat 面此前静默落 stop）。
+		{"NO_SUCH_REASON", false, geminiRespDropFinishUnmapped},
+		{"NO_SUCH_REASON", true, geminiRespDropFinishUnmapped},
+		// 空串：上游没给停因，不是"未知枚举"⇒ 不计数。
+		{"", false, ""},
+		{"", true, ""},
+	}
+	for _, tc := range cases {
+		ResetDropCounts()
+		geminiChatFinishOf(tc.reason, domain.ProtocolConvertChatToGemini, tc.tool)
+		if tc.want == "" {
+			require.Empty(t, DropCounts(), "finishReason %q（hasToolCall=%v）：不该计数", tc.reason, tc.tool)
+			continue
+		}
+		require.Equal(t, int64(1),
+			DropCounts()[string(domain.ProtocolConvertChatToGemini)+key+tc.want],
+			"finishReason %q（hasToolCall=%v）", tc.reason, tc.tool)
 	}
 }
 

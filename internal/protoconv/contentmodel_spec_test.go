@@ -453,9 +453,9 @@ func TestContentModelProdSurface(t *testing.T) {
 		"rowsRespToChat", "rowsRespToMessResp", "rowsMessToChatResp",
 		"rowsMessToChatReq", "rowsRespToChatReq", "rowsChatToMessResp",
 		"rowsChatToRespResp",
-		// gemini 上游 → resp / mess 客户端两张**单向**表 + 它们的查表 helper
-		// （spec resp-mess-to-gemini §4.6；两张表的函数是 §2.5 点名的交付物，
-		// 数据只有一份，见 contentmodel.go 的 geminiClientFinishRows）。
+		// gemini 上游 → 三个客户端面（chat/resp/mess）**唯一一张表**的三个单向投影
+		// + 查表 helper（spec `backlog-behavior-fixes` S3 合并；表只有一份，见
+		// contentmodel.go 的 geminiFinishRows，chat 面的投影在 gemini_source.go）。
 		"geminiFinishToResp", "geminiStopToMess", "geminiClientFinishRowOf",
 	}
 	sort.Strings(want)
