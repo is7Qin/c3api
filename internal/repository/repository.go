@@ -408,6 +408,12 @@ type TxStore interface {
 	InsertOrgAudit(ctx context.Context, e *domain.OrgAuditEntry) error
 	CreateOrgInvite(ctx context.Context, orgID int64, emailNormalized, tokenHash string, invitedBy int64, expiresAt time.Time) (*domain.OrgInvite, error)
 	ResendOrgInvite(ctx context.Context, orgID, inviteID int64, tokenHash string, expiresAt time.Time) (*domain.OrgInvite, error)
+	// GetPendingOrgInvite / OrgMemberEmailActive 是邀请创建事务内的**同连接**读面：
+	// 事务已持 organizations 行锁时若经 service.store 的池面再申请第二个连接，
+	// MaxConns 打满时会与等这把行锁的会话互等（PG 死锁检测看不见的 Go 侧死锁，
+	// 至多耗到 ctx/lock_timeout）。二者与写原语同事务 ⇒ 判定是事务权威读。
+	GetPendingOrgInvite(ctx context.Context, orgID int64, emailNormalized string) (*domain.OrgInvite, error)
+	OrgMemberEmailActive(ctx context.Context, orgID int64, emailNormalized string) (bool, error)
 	RevokeOrgInvite(ctx context.Context, orgID, inviteID int64) (*domain.OrgInvite, error)
 	LockOrgInviteByToken(ctx context.Context, orgID int64, tokenHash string) (*domain.OrgInvite, error)
 	MarkOrgInviteStatus(ctx context.Context, orgID, inviteID int64, status domain.OrgInviteStatus) (*domain.OrgInvite, error)

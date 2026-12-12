@@ -54,14 +54,6 @@ func (f *fakeStore) GetOrgInvite(ctx context.Context, orgID, inviteID int64) (*d
 	return nil, repository.ErrNotFound
 }
 
-func (f *fakeStore) GetPendingOrgInvite(ctx context.Context, orgID int64, emailNormalized string) (*domain.OrgInvite, error) {
-	return nil, repository.ErrNotFound
-}
-
-func (f *fakeStore) OrgMemberEmailActive(ctx context.Context, orgID int64, emailNormalized string) (bool, error) {
-	return false, nil
-}
-
 // --- handler fakeTx 的 P4 TxStore 占位（同 service 侧纪律：行为验收在真库） ---
 
 func (t *fakeTx) LockOrgWallet(ctx context.Context, orgID int64) (*domain.OrgWallet, error) {
@@ -118,4 +110,13 @@ func (t *fakeTx) MarkOrgInviteStatus(ctx context.Context, orgID, inviteID int64,
 
 func (t *fakeTx) AcceptOrgInviteMembership(ctx context.Context, orgID, inviteID, userID int64) (*domain.OrgMember, error) {
 	return nil, repository.ErrNotFound
+}
+
+// 邀请创建的事务内同连接读面（F4）：handler 不转发邀请写，纯接口形状。
+func (t *fakeTx) GetPendingOrgInvite(ctx context.Context, orgID int64, emailNormalized string) (*domain.OrgInvite, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (t *fakeTx) OrgMemberEmailActive(ctx context.Context, orgID int64, emailNormalized string) (bool, error) {
+	return false, nil
 }

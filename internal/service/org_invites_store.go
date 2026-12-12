@@ -29,9 +29,8 @@ type OrgInviteStore interface {
 	GetOrgInviteByToken(ctx context.Context, tokenHash string) (*domain.OrgInvite, error)
 	// GetOrgInvite 单条邀请（owner 面：resend/revoke 前的存在性与状态读；不属于该组织 → ErrNotFound）。
 	GetOrgInvite(ctx context.Context, orgID, inviteID int64) (*domain.OrgInvite, error)
-	// GetPendingOrgInvite 同组织同邮箱的 pending 邀请（create 前判定重复/复用；缺失 → ErrNotFound）。
-	GetPendingOrgInvite(ctx context.Context, orgID int64, emailNormalized string) (*domain.OrgInvite, error)
-	// OrgMemberEmailActive 该邮箱是否已是本组织 active 成员（create 邀请的 409 判据：
-	// 邀请一个已在组织里的人没有意义；不依赖 org_members 的唯一索引反查）。
-	OrgMemberEmailActive(ctx context.Context, orgID int64, emailNormalized string) (bool, error)
+	// ⚠ 「重复 pending / 已是成员」的两个判定读（GetPendingOrgInvite /
+	// OrgMemberEmailActive）**不在本读面**：它们必须在 CreateOrgInvite 的事务闭包内
+	// 用**同一连接**读（`repository.TxStore` 面）——经本面会另取池连接，事务持
+	// organizations 行锁时与等锁方互等（F4）。
 }

@@ -113,14 +113,18 @@ func (s *Service) CreateOrgInvite(ctx context.Context, orgID, actorID int64, ema
 		if err := tx.LockOrgOwner(ctx, orgID, actorID); err != nil {
 			return err
 		}
-		member, err := s.store.OrgMemberEmailActive(ctx, orgID, normalized)
+		// F4：重复/已成员判定必须走**同一事务连接**（tx 面）。经 s.store 的池面会
+		// 在事务已持 organizations 行锁时申请第二个池连接 ⇒ MaxConns 打满时与等锁
+		// 方互等（PG 死锁检测看不见的 Go 侧死锁）。tx 面读到的是本事务快照，
+		// 兜底仍是 org_invites_pending 部分唯一索引（23505 ⇒ 409）。
+		member, err := tx.OrgMemberEmailActive(ctx, orgID, normalized)
 		if err != nil {
 			return err
 		}
 		if member {
 			return fmt.Errorf("%w: email is already an active member", ErrConflict)
 		}
-		existing, err := s.store.GetPendingOrgInvite(ctx, orgID, normalized)
+		existing, err := tx.GetPendingOrgInvite(ctx, orgID, normalized)
 		switch {
 		case err == nil && time.Now().Before(existing.ExpiresAt):
 			return fmt.Errorf("%w: pending invitation already exists", ErrConflict)

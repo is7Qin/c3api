@@ -330,7 +330,7 @@ func (r *OrgRepo) OrgMemberEmailActive(ctx context.Context, orgID int64, emailNo
 	return exists, nil
 }
 
-// --- Repository 门面转发（service.OrgInviteStore 的新增读面） ---
+// --- Repository 门面转发（repository.TxStore 的邀请创建判定读；事务内同连接） ---
 
 func (r *Repository) GetPendingOrgInvite(ctx context.Context, orgID int64, emailNormalized string) (*domain.OrgInvite, error) {
 	return r.Orgs.GetPendingOrgInvite(ctx, orgID, emailNormalized)

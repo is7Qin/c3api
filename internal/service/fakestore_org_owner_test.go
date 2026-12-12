@@ -62,14 +62,6 @@ func (f *fakeStore) GetOrgInvite(ctx context.Context, orgID, inviteID int64) (*d
 	return nil, repository.ErrNotFound
 }
 
-func (f *fakeStore) GetPendingOrgInvite(ctx context.Context, orgID int64, emailNormalized string) (*domain.OrgInvite, error) {
-	return nil, repository.ErrNotFound
-}
-
-func (f *fakeStore) OrgMemberEmailActive(ctx context.Context, orgID int64, emailNormalized string) (bool, error) {
-	return false, nil
-}
-
 // --- fakeTx（repository.TxStore 写面） ---
 
 func (t *fakeTx) LockOrgWallet(ctx context.Context, orgID int64) (*domain.OrgWallet, error) {
@@ -126,4 +118,13 @@ func (t *fakeTx) MarkOrgInviteStatus(ctx context.Context, orgID, inviteID int64,
 
 func (t *fakeTx) AcceptOrgInviteMembership(ctx context.Context, orgID, inviteID, userID int64) (*domain.OrgMember, error) {
 	return nil, errOrgOwnerFakeUnimplemented
+}
+
+// 邀请创建的事务内同连接读面（F4）：fake 未实现（行为验收在真库）。
+func (t *fakeTx) GetPendingOrgInvite(ctx context.Context, orgID int64, emailNormalized string) (*domain.OrgInvite, error) {
+	return nil, errOrgOwnerFakeUnimplemented
+}
+
+func (t *fakeTx) OrgMemberEmailActive(ctx context.Context, orgID int64, emailNormalized string) (bool, error) {
+	return false, errOrgOwnerFakeUnimplemented
 }
