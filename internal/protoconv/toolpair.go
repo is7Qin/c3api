@@ -9,7 +9,7 @@ package protoconv
 //
 // 问题：chat 的 tool 消息只有**引用**（`tool_call_id`，或 legacy `role:"function"`
 // 的 `name`＝函数名），函数名/id 在**前面的** assistant `tool_calls[]` 里。三条路径
-// 此前各自为政：
+// 此前各自为政（前两份实现**均已删除**，别按名字去找）：
 //   - chat→gemini 维护一份 `callNames` map（声明时登记 id→name）；
 //   - chat→mess 每条 tool 消息都把整个 `messages` 重扫一遍（`chatDeclaresToolCall`，
 //     O(n²)），且丢了就**悄悄丢**（无计数）；

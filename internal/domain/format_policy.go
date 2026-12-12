@@ -132,9 +132,13 @@ func BPSFormatsOnly(formats []RequestFormat) bool {
 // responses 桶（见 internal/scheduler/search_opaque_topology_test.go）。
 //
 // gemini（spec chat-to-gemini §4.2 第 6 个）**必须**进本表：上游侧一切选号/路由/
-// 账号并发都按「请求格式」分桶，gemini 上游若不可路由就永远选不到账号。进表后
-// 原生 gemini **客户端**直通会拿到 nil caller（p.callers 无 gemini），由
-// `caller.go` 的 `route.caller == nil` 守卫 fail-closed 到既有的转换回退/404。
+// 账号并发都按「请求格式」分桶，gemini 上游若不可路由就永远选不到账号。
+//
+// gemini **同时**是客户端协议：`/v1beta/models/{model}:{action}`（spec
+// gemini-client-chat T1 + gemini-native-passthrough §5.1）与本表这一项是同一个
+// 格式值，所以「gemini 作客户端」的直通选号也走这里。`p.callers[FormatGemini]`
+// 已有原生直通调用器，`caller.go` 的 `route.caller == nil` fail-closed 守卫仍在
+// （通用防线，防将来新增格式漏注册），但**不再是** gemini 客户端的常规路径。
 func RoutableFormats() []RequestFormat {
 	return []RequestFormat{
 		FormatOpenAIChat,

@@ -15,8 +15,8 @@ import (
 //
 // 结构：`candidates[i]` → `choices[i]`（index 原样、message.role=assistant），
 // part 投影唯一实现取自 `gemini_source.go`（text / thought / functionCall，其余
-// part 计入固定键）。停因走 `geminiFinishToChat` 全 23 值表；parts 里有
-// functionCall 时停因优先 `tool_calls`。
+// part 计入固定键）。停因走 `geminiChatFinishOf`（唯一表 `geminiFinishRows`
+// 的 `chat` 列投影）；parts 里有 functionCall 时停因优先 `tool_calls`。
 //
 // 0 候选 + `promptFeedback.blockReason` ⇒ 200 + 单条 `finish_reason:"content_filter"`
 // 的空消息（**不伪造内容**，只把「请求被拦」这一事实上报）+ 计

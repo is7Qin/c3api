@@ -24,7 +24,7 @@ import (
 // 面现在只经 sdkbridge —— 本包不再 import codex-sdk）。与 aiclient 路径同构的编
 // 排（合一骨架 relayWS + 传输适配抽 5 方法传输接口
 // wsRelayTransport，见 ws_relay.go）：双向帧中继（客户端帧经 SDK 按 codex
-// 形状归一）/ usage 嗅探（response.completed——sniffResponsesCompletedUsage
+// 形状归一）/ 帧分类与 usage 嗅探（`classifyResponsesFrame` + `responsesTerminalUsage`
 // 复用）/ 关闭分类（relayClassify/recordClose 复用）/ 心跳（30s Ping + 10s
 // pong 超时同款）——
 // 差异收口在本文件：传输面 = *sdkbridge.Stream（具体薄壳，五方法纯转发，
