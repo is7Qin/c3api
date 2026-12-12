@@ -366,30 +366,35 @@ func (r *OrgRepo) ListOrgMultipliersForUser(ctx context.Context, userID int64) (
 }
 
 // --- 装载器（billing 政策域数据源） ---
-// LoadOrgPolicy 政策域成员快照（user_id → {org_id, org_active}）。SQL 形状冻结
+// LoadOrgPolicy 政策域成员快照（user_id → 成员身份切片）。SQL 形状冻结
 // （spec §10）：**内连接合法**——成员行必然有组织行，且 `org_active` 必须在装载期
 // 折进值里（kill switch 与倍率权益同源，不允许资金域再给第二份）。
 // 只装 active 成员（removed 行不算成员）。
-func (r *OrgRepo) LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMemberPolicy, error) {
+//
+// **返回值是切片**（V1 长度 ≤1）：多组织放开只需删 `org_members_active_user`
+// 部分唯一索引，政策域形状与热路径都不用重开（O5/O3）。`ORDER BY user_id, org_id`
+// 让同一用户的成员顺序确定（切片后写顺序 = 装载顺序，不是 map 迭代序）。
+func (r *OrgRepo) LoadOrgPolicy(ctx context.Context) (map[int64][]domain.OrgMembership, error) {
 	rows, err := r.query(ctx,
 		`SELECT m.user_id, m.org_id, (o.status = 'active') AS org_active
 		 FROM public.org_members m
 		 JOIN public.organizations o ON o.id = m.org_id
-		 WHERE m.status = 'active'`, nil)
+		 WHERE m.status = 'active'
+		 ORDER BY m.user_id, m.org_id`, nil)
 	if err != nil {
 		return nil, fmt.Errorf("load org policy: %w", err)
 	}
 	defer rows.Close()
-	out := make(map[int64]domain.OrgMemberPolicy, 64)
+	out := make(map[int64][]domain.OrgMembership, 64)
 	for rows.Next() {
 		var (
 			userID int64
-			policy domain.OrgMemberPolicy
+			ms     domain.OrgMembership
 		)
-		if err := rows.Scan(&userID, &policy.OrgID, &policy.OrgActive); err != nil {
+		if err := rows.Scan(&userID, &ms.OrgID, &ms.OrgActive); err != nil {
 			return nil, fmt.Errorf("load org policy: %w", err)
 		}
-		out[userID] = policy
+		out[userID] = append(out[userID], ms)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("load org policy: %w", err)
@@ -397,29 +402,36 @@ func (r *OrgRepo) LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMember
 	return out, nil
 }
 
-// LoadOrgGroupMultipliers 组织级分组专属倍率（(org_id, group_id) → 万分数）。
+// LoadOrgGroupMultipliers 组织级分组专属倍率行（org_id, group_id → 万分数）。
 // SQL 形状冻结（spec §10）：读全表，`price_multiplier IS NULL` 的行（授予但不改
 // 价格）在这里被丢弃 —— 缺失即「未设置」，查表落空后回退组默认。
-func (r *OrgRepo) LoadOrgGroupMultipliers(ctx context.Context) (map[domain.OrgAssignKey]int, error) {
+//
+// **ORDER BY org_id, group_id 是确定性来源**（X8+X17）：billing 把授予折进成员值
+// 时按 org 分桶，同一切片的顺序就是这里的行序——没有它，多组织/多授予下快照内容
+// 随数据库返回顺序漂移。返回切片而不是 map：顺序是契约的一部分。
+func (r *OrgRepo) LoadOrgGroupMultipliers(ctx context.Context) ([]domain.OrgGroupGrant, error) {
 	rows, err := r.query(ctx,
-		`SELECT org_id, group_id, price_multiplier FROM public.org_group_assignments`, nil)
+		`SELECT org_id, group_id, price_multiplier
+		 FROM public.org_group_assignments
+		 ORDER BY org_id, group_id`, nil)
 	if err != nil {
 		return nil, fmt.Errorf("load org group multipliers: %w", err)
 	}
 	defer rows.Close()
-	out := make(map[domain.OrgAssignKey]int, 64)
+	out := make([]domain.OrgGroupGrant, 0, 64)
 	for rows.Next() {
 		var (
-			key  domain.OrgAssignKey
+			g    domain.OrgGroupGrant
 			mult sql.NullInt64
 		)
-		if err := rows.Scan(&key.OrgID, &key.GroupID, &mult); err != nil {
+		if err := rows.Scan(&g.OrgID, &g.GroupID, &mult); err != nil {
 			return nil, fmt.Errorf("load org group multipliers: %w", err)
 		}
 		if !mult.Valid {
 			continue
 		}
-		out[key] = int(mult.Int64)
+		g.Mult = int(mult.Int64)
+		out = append(out, g)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("load org group multipliers: %w", err)

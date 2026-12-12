@@ -138,9 +138,8 @@ func TestPGOrgReplaceGroupAssignments(t *testing.T) {
 
 	mults, err := f.repos.LoadOrgGroupMultipliers(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 0, mults[domain.OrgAssignKey{OrgID: f.org.ID, GroupID: g2.ID}], "0 = 免费被装载")
-	_, ok := mults[domain.OrgAssignKey{OrgID: f.org.ID, GroupID: g1.ID}]
-	require.False(t, ok, "NULL 倍率不装载（缺失 = 未设置 → 回退组默认）")
+	require.Equal(t, []domain.OrgGroupGrant{{OrgID: f.org.ID, GroupID: g2.ID, Mult: 0}}, mults,
+		"0 = 免费被装载；NULL 倍率不装载（缺失 = 未设置 → 回退组默认）")
 
 	require.Empty(t, f.replaceAssignments(t, nil), "空列表 = 清空授予")
 	mults, err = f.repos.LoadOrgGroupMultipliers(ctx)
@@ -159,8 +158,9 @@ func TestPGOrgLoadPolicyDisabled(t *testing.T) {
 
 	policy, err := f.repos.LoadOrgPolicy(ctx)
 	require.NoError(t, err)
-	require.Equal(t, f.org.ID, policy[member.ID].OrgID)
-	require.True(t, policy[member.ID].OrgActive, "active 组织 ⇒ orgActive=true")
+	require.Len(t, policy[member.ID], 1, "V1 单组织：成员身份切片长度 1")
+	require.Equal(t, f.org.ID, policy[member.ID][0].OrgID)
+	require.True(t, policy[member.ID][0].OrgActive, "active 组织 ⇒ orgActive=true")
 	require.Len(t, policy, 2, "两个 active 成员都在快照里")
 
 	disabled := domain.OrgStatusDisabled
@@ -169,7 +169,7 @@ func TestPGOrgLoadPolicyDisabled(t *testing.T) {
 
 	policy, err = f.repos.LoadOrgPolicy(ctx)
 	require.NoError(t, err)
-	require.False(t, policy[member.ID].OrgActive, "disabled 组织 ⇒ orgActive=false")
+	require.False(t, policy[member.ID][0].OrgActive, "disabled 组织 ⇒ orgActive=false")
 }
 
 // TestPGOrgGrantedGroupsSemanticsA 语义 A：组织授予的私有组对成员**可见**；
@@ -212,4 +212,52 @@ func TestPGOrgGrantedGroupsSemanticsA(t *testing.T) {
 	mults, err := f.repos.ListOrgMultipliersForUser(ctx, member.ID)
 	require.NoError(t, err)
 	require.Empty(t, mults, "disabled 组织的倍率也不进展示面")
+}
+
+// TestPGOrgLoadersDeterministicOrder 政策域装载顺序是确定性来源（X8+X17）：
+//   - 授予装载必须 `ORDER BY org_id, group_id`——billing 把授予折进成员值时按
+//     org 分桶、切片顺序 = 行序，没有 ORDER BY 时多授予的顺序随堆序漂移；
+//   - 成员装载必须 `ORDER BY user_id, org_id`——成员身份是切片，顺序不能靠 map
+//     迭代序。
+//
+// 构造方式：**降序**写入授予（组 id 升序创建），若 SQL 少了 ORDER BY，PG 对小表
+// 通常按插入顺序返回 ⇒ 断言直接红。
+func TestPGOrgLoadersDeterministicOrder(t *testing.T) {
+	f := newPGOrgFixture(t)
+	ctx := context.Background()
+	member := f.newUser(t, "org-order@example.com")
+	_, err := f.repos.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
+	require.NoError(t, err)
+
+	groups := make([]*domain.Group, 0, 3)
+	for i := 1; i <= 3; i++ {
+		g, err := f.repos.Groups.CreateGroup(ctx, &domain.Group{
+			Name: "org-order-g" + string(rune('0'+i)), Visibility: domain.GroupVisibilityPrivate,
+			PriceMultiplier: 10000,
+		})
+		require.NoError(t, err)
+		groups = append(groups, g)
+	}
+	free, five := 0, 5000
+	// 降序写入：g3(NULL) → g2(0) → g1(5000)。写入序与 (group_id) 升序相反。
+	f.replaceAssignments(t, []*domain.OrgGroupAssignment{
+		{GroupID: groups[2].ID}, {GroupID: groups[1].ID, PriceMultiplier: &free}, {GroupID: groups[0].ID, PriceMultiplier: &five},
+	})
+
+	grants, err := f.repos.LoadOrgGroupMultipliers(ctx)
+	require.NoError(t, err)
+	require.Len(t, grants, 2, "NULL 倍率的授予不装载")
+	require.Equal(t, []domain.OrgGroupGrant{
+		{OrgID: f.org.ID, GroupID: groups[0].ID, Mult: 5000},
+		{OrgID: f.org.ID, GroupID: groups[1].ID, Mult: 0},
+	}, grants, "授予行必须按 (org_id, group_id) 升序——折进成员值的切片顺序靠它")
+	again, err := f.repos.LoadOrgGroupMultipliers(ctx)
+	require.NoError(t, err)
+	require.Equal(t, grants, again, "两次装载逐值相同")
+
+	policy, err := f.repos.LoadOrgPolicy(ctx)
+	require.NoError(t, err)
+	for uid, ms := range policy {
+		require.Len(t, ms, 1, "V1 单组织：用户 %d 恰一个成员身份", uid)
+	}
 }

@@ -85,24 +85,33 @@ type OrgGroupAssignment struct {
 	UpdatedAt       time.Time
 }
 
-// OrgAssignKey 组织-组关联键（组织专属倍率按 (org, group) 挂载）。
-//
-// 与 AssignmentKey 分开是**结构性**的：后者的 UserID 装的是真正的用户 id，把
-// org id 塞进 UserID 会让「用户 7」与「组织 7」在同一条查表路径上撞车，而两组
-// 数据的语义（用户覆盖 vs 组织授予）完全不同。字段顺序同样有语义（位置字面量
-// 不会因对调而编译报错），不得重排。
-type OrgAssignKey struct {
-	OrgID   int64
+// OrgGrant 一条组织级分组授予（组 id + 万分数倍率）：装载期折进成员值
+// （spec K6 政策域），热路径只做值内短切片扫描，不再有第二张 map。
+type OrgGrant struct {
 	GroupID int64
+	Mult    int
 }
 
-// OrgMemberPolicy 政策域的成员条目：成员所属组织 + 该组织**当前是否 active**。
+// OrgMembership 政策域的一条成员身份：组织 id + 该组织**当前是否 active**
+// （kill switch）+ 该组织的组织级分组授予（按 group_id 升序——装载 SQL 的
+// ORDER BY org_id, group_id 保证，见 repository.OrgRepo.LoadOrgGroupMultipliers）。
 //
-// orgActive 折进这里（而不是等资金域给）是因为 kill switch 与倍率权益必须同源
-// ——双源会在边界上分叉（spec §5）。成员行必然有组织行（装载 SQL 用内连接）。
-type OrgMemberPolicy struct {
+// 成员身份是**切片**而不是单值（V1 部分唯一索引 org_members_active_user 保证长度
+// ≤1）：未来放开多组织只需删那条部分唯一索引，政策域形状与热路径都不用重开
+// （O5/O3 的「多组织形状阻碍」由本形状结构性消除）。grants 切片在同一组织的
+// 多个成员间共享（只读，不复制）。
+type OrgMembership struct {
 	OrgID     int64
 	OrgActive bool
+	Grants    []OrgGrant
+}
+
+// OrgGroupGrant 装载器返回的一条组织级分组授予行（org_id + 组 + 万分数；
+// 装载顺序由 SQL 的 ORDER BY org_id, group_id 保证）。
+type OrgGroupGrant struct {
+	OrgID   int64
+	GroupID int64
+	Mult    int
 }
 
 // MultiplierCandidates 有效倍率的三层候选（万分数）：组织授予 / 用户覆盖 /

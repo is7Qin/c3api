@@ -1235,11 +1235,11 @@ func (f fakeBalanceLoader) LoadAssignmentMultipliers(ctx context.Context) (map[b
 
 // LoadOrgPolicy / LoadOrgGroupMultipliers 组织政策域（P1）：proxy 的车道测试不涉
 // 组织付款与组织倍率，恒返回空 —— 「无组织部署」正是这些用例的前提。
-func (f fakeBalanceLoader) LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMemberPolicy, error) {
+func (f fakeBalanceLoader) LoadOrgPolicy(ctx context.Context) (map[int64][]domain.OrgMembership, error) {
 	return nil, nil
 }
 
-func (f fakeBalanceLoader) LoadOrgGroupMultipliers(ctx context.Context) (map[domain.OrgAssignKey]int, error) {
+func (f fakeBalanceLoader) LoadOrgGroupMultipliers(ctx context.Context) ([]domain.OrgGroupGrant, error) {
 	return nil, nil
 }
 

@@ -26,12 +26,12 @@ type countingBalLoader struct {
 	orgGrantCalls  atomic.Int64 // LoadOrgGroupMultipliers 调用数
 }
 
-func (l *countingBalLoader) LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMemberPolicy, error) {
+func (l *countingBalLoader) LoadOrgPolicy(ctx context.Context) (map[int64][]domain.OrgMembership, error) {
 	l.orgPolicyCalls.Add(1)
 	return l.fakeBalLoader.LoadOrgPolicy(ctx)
 }
 
-func (l *countingBalLoader) LoadOrgGroupMultipliers(ctx context.Context) (map[domain.OrgAssignKey]int, error) {
+func (l *countingBalLoader) LoadOrgGroupMultipliers(ctx context.Context) ([]domain.OrgGroupGrant, error) {
 	l.orgGrantCalls.Add(1)
 	return l.fakeBalLoader.LoadOrgGroupMultipliers(ctx)
 }
@@ -43,8 +43,8 @@ func TestPolicyOnlyLoadedByReloadMultipliers(t *testing.T) {
 	loader := &countingBalLoader{fakeBalLoader: fakeBalLoader{
 		m:   map[int64]int64{userID: 100},
 		gm:  map[int64]int{groupID: 15000},
-		om:  map[int64]domain.OrgMemberPolicy{userID: {OrgID: 7, OrgActive: true}},
-		oam: map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: groupID}: 5000},
+		om:  map[int64][]domain.OrgMembership{userID: {{OrgID: 7, OrgActive: true}}},
+		oam: []domain.OrgGroupGrant{{OrgID: 7, GroupID: groupID, Mult: 5000}},
 	}}
 	b := NewBalances(loader, nil)
 
@@ -87,12 +87,12 @@ func (l *policyRaceLoader) LoadAssignmentMultipliers(context.Context) (map[Assig
 	return nil, nil
 }
 
-func (l *policyRaceLoader) LoadOrgPolicy(context.Context) (map[int64]domain.OrgMemberPolicy, error) {
-	return map[int64]domain.OrgMemberPolicy{1: {OrgID: 7, OrgActive: true}}, nil
+func (l *policyRaceLoader) LoadOrgPolicy(context.Context) (map[int64][]domain.OrgMembership, error) {
+	return map[int64][]domain.OrgMembership{1: {{OrgID: 7, OrgActive: true}}}, nil
 }
 
-func (l *policyRaceLoader) LoadOrgGroupMultipliers(context.Context) (map[domain.OrgAssignKey]int, error) {
-	return map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: 1}: int(l.policy.Load())}, nil
+func (l *policyRaceLoader) LoadOrgGroupMultipliers(context.Context) ([]domain.OrgGroupGrant, error) {
+	return []domain.OrgGroupGrant{{OrgID: 7, GroupID: 1, Mult: int(l.policy.Load())}}, nil
 }
 
 // TestConcurrentReloadAndReloadMultipliersKeepPolicy 并发写者不丢更新：每轮先

@@ -55,8 +55,8 @@ func loadOrgMultState(t *testing.T, s orgMultState) *Balances {
 		loader.am = map[AssignmentKey]int{{UserID: userID, GroupID: groupID}: s.userVal}
 	}
 	if s.orgSet {
-		loader.om = map[int64]domain.OrgMemberPolicy{userID: {OrgID: 7, OrgActive: true}}
-		loader.oam = map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: groupID}: s.orgVal}
+		loader.om = map[int64][]domain.OrgMembership{userID: {{OrgID: 7, OrgActive: true}}}
+		loader.oam = []domain.OrgGroupGrant{{OrgID: 7, GroupID: groupID, Mult: s.orgVal}}
 	}
 	if s.groupSet {
 		loader.gm = map[int64]int{groupID: s.groupVal}
@@ -123,8 +123,8 @@ func TestOrgMultiplierDisabledOrgIgnoresGrant(t *testing.T) {
 	const userID, groupID = int64(1), int64(1)
 	b := NewBalances(fakeBalLoader{
 		m:   map[int64]int64{},
-		om:  map[int64]domain.OrgMemberPolicy{userID: {OrgID: 7, OrgActive: false}},
-		oam: map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: groupID}: 5000},
+		om:  map[int64][]domain.OrgMembership{userID: {{OrgID: 7, OrgActive: false}}},
+		oam: []domain.OrgGroupGrant{{OrgID: 7, GroupID: groupID, Mult: 5000}},
 		gm:  map[int64]int{groupID: 15000},
 	}, nil)
 	require.NoError(t, b.ReloadMultipliers(context.Background()))
@@ -134,8 +134,8 @@ func TestOrgMultiplierDisabledOrgIgnoresGrant(t *testing.T) {
 	// 组织 active 时同一份授予必须生效（证明上一格不是「授予没装进去」）
 	b2 := NewBalances(fakeBalLoader{
 		m:   map[int64]int64{},
-		om:  map[int64]domain.OrgMemberPolicy{userID: {OrgID: 7, OrgActive: true}},
-		oam: map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: groupID}: 5000},
+		om:  map[int64][]domain.OrgMembership{userID: {{OrgID: 7, OrgActive: true}}},
+		oam: []domain.OrgGroupGrant{{OrgID: 7, GroupID: groupID, Mult: 5000}},
 		gm:  map[int64]int{groupID: 15000},
 	}, nil)
 	require.NoError(t, b2.ReloadMultipliers(context.Background()))
@@ -148,8 +148,8 @@ func TestOrgPolicyLoadFailureKeepsOldView(t *testing.T) {
 	const userID, groupID = int64(1), int64(1)
 	b := NewBalances(fakeBalLoader{
 		m:   map[int64]int64{userID: 100},
-		om:  map[int64]domain.OrgMemberPolicy{userID: {OrgID: 7, OrgActive: true}},
-		oam: map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: groupID}: 5000},
+		om:  map[int64][]domain.OrgMembership{userID: {{OrgID: 7, OrgActive: true}}},
+		oam: []domain.OrgGroupGrant{{OrgID: 7, GroupID: groupID, Mult: 5000}},
 		gm:  map[int64]int{groupID: 15000},
 	}, nil)
 	require.NoError(t, b.ReloadMultipliers(context.Background()))
@@ -171,7 +171,7 @@ func TestOrgPolicyLoadFailureKeepsOldView(t *testing.T) {
 	// LoadOrgGroupMultipliers 失败同样整域沿用旧值（两路是一个原子单元）。
 	b.loader = fakeBalLoader{
 		m:      map[int64]int64{userID: 111},
-		om:     map[int64]domain.OrgMemberPolicy{userID: {OrgID: 9, OrgActive: true}},
+		om:     map[int64][]domain.OrgMembership{userID: {{OrgID: 9, OrgActive: true}}},
 		failAt: 5,
 	}
 	require.NoError(t, b.ReloadMultipliers(context.Background()))
@@ -197,7 +197,7 @@ func TestEffectiveMultiplierNoOrgsSkipsOrgBranch(t *testing.T) {
 	const userID, groupID = int64(1), int64(1)
 	b := NewBalances(fakeBalLoader{
 		m:   map[int64]int64{},
-		oam: map[domain.OrgAssignKey]int{{OrgID: 7, GroupID: groupID}: 0},
+		oam: []domain.OrgGroupGrant{{OrgID: 7, GroupID: groupID, Mult: 0}},
 		gm:  map[int64]int{groupID: 15000},
 	}, nil)
 	require.NoError(t, b.ReloadMultipliers(context.Background()))
@@ -215,4 +215,66 @@ func TestEffectiveMultiplierNoNewAllocsWithoutOrgs(t *testing.T) {
 		}
 	})
 	require.Zero(t, allocs, "未命中路径也必须 0 分配")
+}
+
+// TestOrgMultiplierMultipleGrantsAndMemberships 折叠形状（X8+X17）的两条需求：
+//  1. 一个组织多条授予 ⇒ 值内短切片按 group_id 精确命中（不再有第二张 map）；
+//  2. 成员身份是切片 ⇒ 未来多组织放开后，disabled 组织在前、active 组织在后时
+//     仍能取到 active 组织的授予（V1 单组织只是长度为 1 的特例）。
+func TestOrgMultiplierMultipleGrantsAndMemberships(t *testing.T) {
+	const userID = int64(1)
+	loader := fakeBalLoader{
+		m:  map[int64]int64{},
+		gm: map[int64]int{1: 15000, 2: 12000, 3: 9000},
+		om: map[int64][]domain.OrgMembership{userID: {
+			// 第一个组织已 disabled：它的授予必须整体失效（kill switch）。
+			{OrgID: 7, OrgActive: false, Grants: []domain.OrgGrant{{GroupID: 1, Mult: 5000}, {GroupID: 2, Mult: 100}}},
+			// 第二个组织 active：命中它的授予。
+			{OrgID: 8, OrgActive: true, Grants: []domain.OrgGrant{{GroupID: 2, Mult: 3000}, {GroupID: 3, Mult: 0}}},
+		}},
+		oam: []domain.OrgGroupGrant{
+			{OrgID: 7, GroupID: 1, Mult: 5000}, {OrgID: 7, GroupID: 2, Mult: 100},
+			{OrgID: 8, GroupID: 2, Mult: 3000}, {OrgID: 8, GroupID: 3, Mult: 0},
+		},
+	}
+	b := NewBalances(loader, nil)
+	require.NoError(t, b.ReloadMultipliers(context.Background()))
+	require.Equal(t, 15000, b.EffectiveMultiplier(userID, 1), "disabled 组织的授予不算（组默认）")
+	require.Equal(t, 3000, b.EffectiveMultiplier(userID, 2), "命中 active 组织的第二条授予")
+	require.Equal(t, 0, b.EffectiveMultiplier(userID, 3), "org 授予 0 = 免费")
+	require.Equal(t, 10000, b.EffectiveMultiplier(userID, 9), "无授予无组默认 ⇒ ×1")
+}
+
+// TestHasOrgsGateReadByHotPath hasOrgs==false 时 org 分支**整段跳过**。生产里
+// hasOrgs 由 len(memberOrg)>0 推出，这里刻意构造「hasOrgs=false 但成员表非空」的
+// 不可能态：若热路径删掉闸门改为直接查成员表，本用例立刻红（R5 变异实证：删闸门
+// 后原测试全绿）。
+func TestHasOrgsGateReadByHotPath(t *testing.T) {
+	b := NewBalances(fakeBalLoader{m: map[int64]int64{}}, nil)
+	b.mult.Store(&multipliers{
+		assignments: map[AssignmentKey]int{},
+		groups:      map[int64]int{1: 15000},
+		memberOrg: map[int64][]domain.OrgMembership{1: {{
+			OrgID: 7, OrgActive: true, Grants: []domain.OrgGrant{{GroupID: 1, Mult: 5000}},
+		}}},
+		hasOrgs: false,
+	})
+	require.Equal(t, 15000, b.EffectiveMultiplier(1, 1),
+		"hasOrgs=false ⇒ org 分支不可达（组默认生效）")
+}
+
+// TestHasOrgsIncludesDisabledOrgs hasOrgs 的语义是「存在任何成员记录」，**不得**
+// 收窄成「存在 active 组织」：否则组织被 disabled 后，其成员在 P3 会静默走个人
+// 余额而不是 (0,false)（spec K14 kill switch / O4-F15 设计红线）。
+func TestHasOrgsIncludesDisabledOrgs(t *testing.T) {
+	const userID = int64(1)
+	b := NewBalances(fakeBalLoader{
+		m:  map[int64]int64{},
+		gm: map[int64]int{1: 15000},
+		om: map[int64][]domain.OrgMembership{userID: {{OrgID: 7, OrgActive: false}}},
+	}, nil)
+	require.NoError(t, b.ReloadMultipliers(context.Background()))
+	snap := b.mult.Load()
+	require.NotNil(t, snap)
+	require.True(t, snap.hasOrgs, "只有 disabled 组织成员时 hasOrgs 仍必须为 true（不得按 status 收窄）")
 }

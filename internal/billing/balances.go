@@ -31,12 +31,14 @@ type BalanceLoader interface {
 	// LoadAssignmentMultipliers 全量用户-组专属倍率（万分数；仅
 	// group_assignments.price_multiplier 非 NULL 行——缺失 = 未设置 → 用组倍率）。
 	LoadAssignmentMultipliers(ctx context.Context) (map[AssignmentKey]int, error)
-	// LoadOrgPolicy 政策域成员快照（user_id → 所属组织 + 该组织是否 active）。
-	// 组织是**政策主体**：成员集合决定谁能享受组织级分组倍率。
-	LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMemberPolicy, error)
-	// LoadOrgGroupMultipliers 全量组织-组专属倍率（万分数；仅
-	// org_group_assignments.price_multiplier 非 NULL 行）。
-	LoadOrgGroupMultipliers(ctx context.Context) (map[domain.OrgAssignKey]int, error)
+	// LoadOrgPolicy 政策域成员快照（user_id → 成员身份切片；V1 长度 ≤1，
+	// 每个成员身份内含 org_id 与 org_active）。组织是**政策主体**：成员集合决定
+	// 谁能享受组织级分组倍率。
+	LoadOrgPolicy(ctx context.Context) (map[int64][]domain.OrgMembership, error)
+	// LoadOrgGroupMultipliers 全量组织-组专属倍率行（仅
+	// org_group_assignments.price_multiplier 非 NULL 行；按 org_id, group_id 升序
+	// ——装载顺序是确定性的来源，见 repository.OrgRepo.LoadOrgGroupMultipliers）。
+	LoadOrgGroupMultipliers(ctx context.Context) ([]domain.OrgGroupGrant, error)
 }
 
 // multipliers 倍率快照（价格倍率，万分数；并行快照与余额分离——Set 定向
@@ -48,11 +50,12 @@ type BalanceLoader interface {
 type multipliers struct {
 	assignments map[AssignmentKey]int // 仅设置了专属倍率的用户-组（存在 = 已设置）
 	groups      map[int64]int         // 全部组（NOT NULL 默认 10000）
-	// memberOrg 政策域成员条目（值内含 orgActive：kill switch 与倍率权益同源）。
-	memberOrg map[int64]domain.OrgMemberPolicy
-	// orgAssign 组织级分组专属倍率；缺失 = 未设置 → 回退组默认。
-	orgAssign map[domain.OrgAssignKey]int
-	// hasOrgs 闸门：没有 active 成员时有效倍率完全跳过 org 分支（无组织部署
+	// memberOrg 政策域成员条目（值 = 成员身份切片，每项内含 orgActive 与**该组织
+	// 的授予小切片**：kill switch 与倍率权益同源，且热路径只有 1 次 map 读。
+	// 组织授予不再是一张独立 map（X8+X17）：那会让 org 路径变成 2 次 map 读，且
+	// 多组织放开后 (user, 单组织值) 的形状根本装不下第二个组织。
+	memberOrg map[int64][]domain.OrgMembership
+	// hasOrgs 闸门：没有任何 active 成员时有效倍率完全跳过 org 分支（无组织部署
 	// = 今天的行为，1 个分支的代价）。宁可少一次 map 读，也不要让未启用该特性的
 	// 部署为它付钱。
 	hasOrgs bool
@@ -171,17 +174,15 @@ func (b *Balances) loadMultiplierView(ctx context.Context, loadPolicy bool) (*mu
 		// 复用当前政策视图（读侧零锁；写侧由调用方持 writeMu 串行）。
 		if prev := b.mult.Load(); prev != nil {
 			view.memberOrg = prev.memberOrg
-			view.orgAssign = prev.orgAssign
 			view.hasOrgs = prev.hasOrgs
 		}
 		return view, nil
 	}
 	members, err := b.loader.LoadOrgPolicy(ctx)
 	if err == nil {
-		var assign map[domain.OrgAssignKey]int
-		if assign, err = b.loader.LoadOrgGroupMultipliers(ctx); err == nil {
-			view.memberOrg = members
-			view.orgAssign = assign
+		var grants []domain.OrgGroupGrant
+		if grants, err = b.loader.LoadOrgGroupMultipliers(ctx); err == nil {
+			view.memberOrg = foldOrgGrants(members, grants)
 			view.hasOrgs = len(members) > 0
 			return view, nil
 		}
@@ -189,10 +190,36 @@ func (b *Balances) loadMultiplierView(ctx context.Context, loadPolicy bool) (*mu
 	b.log.Warn("org policy snapshot reload failed; keeping previous policy view", logx.Error(err))
 	if prev := b.mult.Load(); prev != nil {
 		view.memberOrg = prev.memberOrg
-		view.orgAssign = prev.orgAssign
 		view.hasOrgs = prev.hasOrgs
 	}
 	return view, nil
+}
+
+// foldOrgGrants 把组织授予**折进**成员值（X8+X17，spec K6 政策域形状）：
+//   - 热路径从「成员 map 读 + (org, group) 二次 map 读」降为「1 次成员 map 读 +
+//     值内短切片扫描」；
+//   - 多组织放开后成员值是切片（V1 长度 ≤1），第二个组织天然装得下；
+//   - 同一组织的授予切片被该组织的所有成员共享（只读、不复制）。
+//
+// grants 已按 SQL 的 ORDER BY org_id, group_id 有序 ⇒ 同一组织的切片天然按
+// group_id 升序，这里只分桶、不排序（确定性来自装载顺序，见仓库装载器）。
+func foldOrgGrants(members map[int64][]domain.OrgMembership, grants []domain.OrgGroupGrant) map[int64][]domain.OrgMembership {
+	if len(members) == 0 || len(grants) == 0 {
+		return members
+	}
+	byOrg := make(map[int64][]domain.OrgGrant, 8)
+	for _, g := range grants {
+		byOrg[g.OrgID] = append(byOrg[g.OrgID], domain.OrgGrant{GroupID: g.GroupID, Mult: g.Mult})
+	}
+	for uid, ms := range members {
+		for i := range ms {
+			if gs, ok := byOrg[ms[i].OrgID]; ok {
+				ms[i].Grants = gs
+			}
+		}
+		members[uid] = ms
+	}
+	return members
 }
 
 // Set 扣费后定向刷新单用户余额（结算语句成功后调用）：已存在条目原地
@@ -227,6 +254,7 @@ func (b *Balances) BalanceOf(uid int64) (int64, bool) {
 // **命中路径逐字保留**（spec K5）：`assignments` 命中即返回，1 次 map 读 + 早退。
 // 只在未命中路径才去取 org/组两个候选 —— 无组织部署因此只多一次 hasOrgs 分支
 // （hasOrgs==false 时 org 分支整段跳过），不会把热路径的 map 读 1→3。
+// 组织路径是**成员 map 1 次读 + 值内短切片扫描**（授予已折进成员值，X8+X17）。
 // m==10000 的恒等短路由调用方 applyMultiplier 承担（默认路径逐指令等价）。
 func (b *Balances) EffectiveMultiplier(userID, groupID int64) int {
 	m := b.mult.Load()
@@ -239,10 +267,24 @@ func (b *Balances) EffectiveMultiplier(userID, groupID int64) int {
 	var c domain.MultiplierCandidates
 	if m.hasOrgs {
 		// 组织被 disabled ⇒ 授予不算（kill switch 与倍率权益同源；orgActive 由
-		// 政策域装载时折进 memberOrg 的值，不在这里查第二份状态）。
-		if p, ok := m.memberOrg[userID]; ok && p.OrgActive {
-			if v, ok := m.orgAssign[domain.OrgAssignKey{OrgID: p.OrgID, GroupID: groupID}]; ok {
-				c.OrgMult, c.OrgSet = v, true
+		// 政策域装载时折进成员值，不在这里查第二份状态）。
+		//
+		// V1 成员身份 ≤1（org_members_active_user 部分唯一索引），授予切片通常
+		// 1–3 项 ⇒ 短切片线性扫描，不做第二张 map（X8+X17：org 路径 1 次 map 读）。
+		if ms, ok := m.memberOrg[userID]; ok {
+			for i := range ms {
+				if !ms[i].OrgActive {
+					continue
+				}
+				for j := range ms[i].Grants {
+					if ms[i].Grants[j].GroupID == groupID {
+						c.OrgMult, c.OrgSet = ms[i].Grants[j].Mult, true
+						break
+					}
+				}
+				if c.OrgSet {
+					break
+				}
 			}
 		}
 	}

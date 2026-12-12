@@ -1281,15 +1281,15 @@ func (r *Repository) LoadAssignmentMultipliers(ctx context.Context) (map[domain.
 	return r.Groups.LoadAssignmentMultipliers(ctx)
 }
 
-// LoadOrgPolicy 组织政策域快照（user_id → {org_id, org_active}）。与上面两条
-// 倍率装载同属 billing 的 multipliers 快照（唯一写者 = 既有 multipliers 装载路径
+// LoadOrgPolicy 组织政策域快照（user_id → 成员身份切片；V1 每用户 ≤1）。与上面两条
+// 倍率装载同属 billing 的 multipliers 快照（政策域只在 ReloadMultipliers 装载
 // ——**不要**再加第二个 goroutine 写同一个 atomic.Pointer）。
-func (r *Repository) LoadOrgPolicy(ctx context.Context) (map[int64]domain.OrgMemberPolicy, error) {
+func (r *Repository) LoadOrgPolicy(ctx context.Context) (map[int64][]domain.OrgMembership, error) {
 	return r.Orgs.LoadOrgPolicy(ctx)
 }
 
-// LoadOrgGroupMultipliers 组织级分组专属倍率快照（(org_id, group_id) → 万分数）。
-func (r *Repository) LoadOrgGroupMultipliers(ctx context.Context) (map[domain.OrgAssignKey]int, error) {
+// LoadOrgGroupMultipliers 组织级分组专属倍率行（按 org_id, group_id 升序）。
+func (r *Repository) LoadOrgGroupMultipliers(ctx context.Context) ([]domain.OrgGroupGrant, error) {
 	return r.Orgs.LoadOrgGroupMultipliers(ctx)
 }
 
