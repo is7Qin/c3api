@@ -499,7 +499,9 @@
     `failureFromStatus`（状态→档的唯一映射，别新增第二套 switch）；8 处未提交出口
     （`caller_anthropic` / `caller_chat` / `caller_converted` / `caller_gemini` /
     `caller_images` / `caller_images_stream` / `caller_responses` /
-    `codex_responses_http`）一律 `upstreamStatusOf(err)`（码表状态，否则 `statusOf`），
+    `codex_responses_http`）一律 `upstreamStatusOf(err)`（码表状态，否则 `statusOf`；
+    `caller_images_stream` 外层仍经 `streamUpstreamStatus` 归一，状态来源同为
+    `upstreamStatusOf`），
     **body 不变**（§5.4：codex 车道仍透传 `PayloadError.RawJSON`，其余仍是既有信封）。
     用例锚：`inband_input_code_test.go` 的 `TestInbandInputCodeNoFailover`（A10 已知码
     ⇒ 1 次尝试/4xx|400/不冷却/400+上游 message；A11 无码子用例 ⇒ 仍 5xx 且仍换号）、

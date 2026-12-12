@@ -17,8 +17,8 @@
 - **`inLine` 续片状态机**：跨 chunk 的事件行拼接在这里；改了要跑全量中继测试。
 - **池化复用 buffer**，热路径零额外分配为目标。
 - **`PayloadError` 命中路径不是零增长**：新增 `Code` 字段让 `PayloadError` 结构体
-  **32 → 48 B**（`unsafe.Sizeof` 实测；**+16 B/次分配**）。命中路径的每 op 增量 = 该路径上的
-  分配次数 × 16 B ⇒ **+32…+48 B/op**（实测 `Nested`/`Empty`/`Nested4K` **+32**、
+  **32 → 48 B**（`unsafe.Sizeof` 实测；**+16 B/次分配**）。命中路径的每 op 增量 = 该路径上
+  **发生尺寸增长的那几次**分配 × 16 B ⇒ **+32…+48 B/op**（实测 `Nested`/`Empty`/`Nested4K` **+32**、
   `TopLevelType`/`AzureMessageOnly`/`LargeHit` **+48**；以
   `BenchmarkAsPayloadErrorLargeHit` 为锚：8328 → 8376 B/op）。
   **分配事件数不变**（`TestAsPayloadErrorHitAllocs` 五档 BASE=HEAD=`2/3/3/4/5`）。
