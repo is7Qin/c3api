@@ -11,16 +11,23 @@
 | 文件 | 内容 |
 |---|---|
 | `aiclient.go` | `Factory` / `NewFactory` / `Config`（模板级客户端**双缓存**：client + URL；URL 缓存键含 base_url + path，**每模板有 `urlCacheMaxPerTemplate`=256 条上限**——gemini 的 path 按模型分桶，条目数客户端可控，超限时在 COW 写入处丢掉该模板的旧键重建） |
-| `relay.go` | `RelayHeaders` + **唯一一份** `relayDeny` |
+| `relay.go` | `RelayHeaders` + **唯一一份** `relayDeny`（33 键 / 7 类：连接级 13 + 实体级 4 + 寻址 1 + 凭据/多租户 4 + 传输协商 1 + 入站足迹 9 + 网关自身写入 1） |
 | `responses_ws.go` | `AcceptResponsesWS`（WS 升级判定）+ `ResponsesWSDial`（上游拨号，含 request_patch 的握手装饰缝） |
 
 ## 不变量
 
 - **透传 = default-allow + 全仓唯一 `relayDeny`**：网关**不做**配置驱动的"客户端头 → 上游头"映射。
   `relayDeny` 不可被配置穿透，扩容须过同级评审。
-- **必剔清单**：`Authorization` / `X-Api-Key` / `Cookie` / `Accept-Encoding`（凭据 / 跨租户态 /
-  gzip 漏计费）+ 入站足迹族（`X-Forwarded-*` / `Forwarded` / `Via` 等——描述**入站**连接，网关亦
-  不追加自身观测）+ `Expect`（入站 100-continue 协商，客户端可注入的延迟放大器）+
+- **凭据组是同一事实的四种写法，必须整组在本表里**（spec `backlog-behavior-fixes` F1）：
+  `Authorization`（openai/anthropic 族）/ `X-Api-Key`（anthropic 原生头）/
+  `X-Goog-Api-Key`（google 原生头）/ `Cookie`（跨租户态）。**别指望上游面自己删**：
+  `internal/proxy` 的 `normalizeGeminiAuth` 只在 `/v1beta/*` 上无条件 `Del` 掉
+  `X-Goog-Api-Key`，非 gemini 路由根本没有那一步——`X-Goog-Api-Key` 因此整整漏了一个
+  切片（chat 路由会把客户端塞的 google 凭据原样递给任意上游）。整组的机器防线是
+  `relay_test.go` 的 `TestRelayHeadersCredentialGroup`（存在性 + 行为面 + 小写拼写）。
+- **必剔清单**：上述凭据组 4 键 + `Accept-Encoding`（gzip 漏计费）+ 入站足迹族
+  （`X-Forwarded-*` / `Forwarded` / `Via` 等——描述**入站**连接，网关亦不追加自身观测）+
+  `Expect`（入站 100-continue 协商，客户端可注入的延迟放大器）+
   `X-Request-Id`（网关自己写过，递上游 = 泄漏内部关联 id 或让客户端注入未校验值）。
 - **写清单须用规范形**：`X-Real-Ip` / `Cf-Connecting-Ip` / `True-Client-Ip` 这类；常见写法能编译
   但**永不命中**。

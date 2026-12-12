@@ -91,7 +91,9 @@
     与工具结果条数无关；**惰性**——没有工具结果的请求一次都不扫、也不额外分配
     （索引是**值**，跟着遍历闭包的环境走）。三条路径**禁止**各写一份配对逻辑：
     此前 chat→gemini 有 `callNames` map、chat→mess 每条结果重扫一遍
-    （`chatDeclaresToolCall`，O(n²)）、chat→resp 根本不查。
+    （`chatDeclaresToolCall`，O(n²)）、chat→resp 根本不查——**前两份实现已删除**
+    （名字只作历史，别按它们去找代码）；chat→resp 的「发 `call_id` = 引用原文」也
+    一并消失。
   - **未声明的引用（孤儿）三面一致**：丢弃 + 计**请求面** `tool_result_orphan`
     （`toolResultOrphanKey` = `geminiReqDropToolResultOrphan` 同一个字面）。此前 mess 静默丢、
     resp 照发引用原文（legacy 时写的是函数名 ⇒ 上游 400）、gemini 自算一份。
@@ -358,7 +360,7 @@
 ## 验证
 
 ```bash
-go test ./internal/protoconv/ -count=1                       # 49 个测试文件，全量
+go test ./internal/protoconv/ -count=1                       # 全量（测试文件数不写死——增删文件不该改文档）
 go test ./internal/protoconv/ -run "TestDropsAreVisible|TestNoteDrop" -count=1   # 丢弃计数落点
 go test ./internal/protoconv/ -run "TestCapability|TestUnsupportedDirection" -count=1  # 方向能力表
 go test ./internal/protoconv/ -run 'TestGemini|TestChatToGemini' -count=1             # gemini 请求/响应/流式（含三个目标）
