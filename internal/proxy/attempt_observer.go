@@ -56,7 +56,7 @@ func NewAttemptObserver(qualityContext *quality.AttemptContext, markHealth Attem
 // 永远借走一个（见 abandonPin）。错误仍原样返回，调用方照旧计数/返回，控制流
 // 不变（不向上传播、不 panic）。
 //
-// release 仍只在成功终态执行（lease 归 loop/caller，见 observerFor）。
+// release 当前未接线（observerFor 恒传 nil）；将来接线时 lease 归 loop/caller，故拒绝路径也不调它。
 func (o *AttemptObserver) Complete(outcome AttemptOutcome, health *AttemptHealthEvent) error {
 	if err := outcome.Validate(); err != nil {
 		o.abandonPin()

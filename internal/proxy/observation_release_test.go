@@ -292,7 +292,7 @@ func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 		p.observeDispatchOutcome(callCtx, outcome,
 			&AttemptHealthEvent{Kind: rule.Kind5xx, ErrorMessage: "local reject"})
 		require.Equal(t, int64(1), rejectedOf(NewDispatchObserverStats(p)),
-			"第二道门（!IsDispatched）拒收也恰计数一次（BASE 静默、只留 pin 泄漏）")
+			"第二道门（!IsDispatched）拒收也恰计数一次（BASE 只留 pin 泄漏）")
 		requireRejectionIsNotAnObservation(t, p, flow, rec)
 	})
 
