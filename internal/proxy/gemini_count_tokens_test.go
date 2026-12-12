@@ -8,6 +8,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/usage"
+	"github.com/is7qin/c3api/pkg/logx"
 )
 
 // gemini `:countTokens`（spec gemini-native-passthrough §5.3/§5.6 S2 行，验收
@@ -29,6 +32,26 @@ import (
 //     usage_logs 都只能是编造的数字），但**准入面完整**（配额耗尽 429、零上游）；
 //   - 直连车道不可用 + 组配了 gemini_to_* ⇒ 固定 404 + 计数键 + 零上游（不估算、
 //     不转换）。
+
+// geminiCountTokensLogLine `:countTokens` fail-closed 的**唯一**日志事实的固定片段
+// （spec §14-E11：`gemini_drop ∈ {count_tokens_unsupported}`，两条入口各写一次）。
+const geminiCountTokensLogLine = `"gemini_drop":"count_tokens_unsupported"`
+
+// captureGeminiLog 把 `p.log` 换成落临时文件的 debug logger，返回「读回全文」的闭包
+// （与 `TestGeminiLaneLogFields` 同一抓日志手法：logger 同步写、请求返回即可读）。
+func captureGeminiLog(t *testing.T, p *Proxy) func() string {
+	t.Helper()
+	logPath := filepath.Join(t.TempDir(), "gemini-counttokens.log")
+	logger, err := logx.New("debug", logPath)
+	require.NoError(t, err)
+	p.log = logger
+	t.Cleanup(func() { _ = logger.Close() })
+	return func() string {
+		raw, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		return string(raw)
+	}
+}
 
 // geminiCountTokensReply 上游 CountTokensResponse：只带 discovery 承诺必出的
 // `totalTokens`（§4）。
@@ -189,6 +212,7 @@ func TestGeminiCountTokensFailClosedOnConvertedGroup(t *testing.T) {
 		[]domain.ProtocolConvert{domain.ProtocolConvertGeminiToChat})
 	errlog := usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, BatchSize: 64, FlushInterval: time.Hour}, store, nil)
 	p.errlog = errlog
+	readLog := captureGeminiLog(t, p)
 	before := geminiCountTokensUnsupported.Load()
 
 	rec := httptest.NewRecorder()
@@ -200,6 +224,8 @@ func TestGeminiCountTokensFailClosedOnConvertedGroup(t *testing.T) {
 		rec.Body.String(), "文案逐字固定（不带方向/模板/账号等内部信息）")
 	require.Equal(t, before+1, geminiCountTokensUnsupported.Load(),
 		"drop 键 count_tokens_unsupported 恰计一次（键名固定字面，客户端字节不入键）")
+	require.Equal(t, 1, strings.Count(readLog(), geminiCountTokensLogLine),
+		"入口①（选不出 gemini 模板）也写**恰好一行** drop 日志：两条入口的观测面对称")
 	require.False(t, up.called(), "fail-closed 必须零上游调用")
 	require.Zero(t, p.rec.Pending(), "fail-closed 不计费")
 	require.NoError(t, errlog.Close(context.Background()))
@@ -341,6 +367,7 @@ func TestGeminiCountTokensFailClosedOnStaticActionTemplate(t *testing.T) {
 				Upstream:         domain.NewTemplateUpstream(map[string]string{"gemini": tc.tpl}, nil),
 			}
 			p := newTestProxyTplTimeoutLogs(t, tpl, 1, true, 30*time.Second, &captureLogStore{}, nil)
+			readLog := captureGeminiLog(t, p)
 			before := GeminiCountTokensUnsupported()
 
 			rec := httptest.NewRecorder()
@@ -356,6 +383,10 @@ func TestGeminiCountTokensFailClosedOnStaticActionTemplate(t *testing.T) {
 			require.Zero(t, p.rec.Pending(), "fail-closed 不产生 usage 行")
 			require.Equal(t, before+1, GeminiCountTokensUnsupported(),
 				"`%s` 恰计一次（与「组里没有 gemini 模板」同一个键）", geminiCountTokensUnsupportedKey)
+			require.Equal(t, 1, strings.Count(readLog(), geminiCountTokensLogLine),
+				"入口②（模板展开不出 {action}）写**恰好一行** drop 日志")
+			require.Contains(t, readLog(), `"gemini_action":"countTokens"`,
+				"日志沿用具名动作词（值域三值之一，§14-E11）")
 		})
 	}
 }

@@ -268,6 +268,23 @@ func GeminiCountTokensUnsupported() int64 { return geminiCountTokensUnsupported.
 // 不带模板/方向/账号任何内部信息（§6）。
 const geminiCountTokensUnsupportedMsg = "countTokens is not supported for this protocol conversion"
 
+// geminiCountTokensFailClosed `:countTokens` fail-closed 的**唯一出口**：两条入口
+// （① 组里选不出 gemini 模板；② 选中模板展开不出 `{action}`，spec §14-E10）都只做
+// 判定，事实面全部收在这里——计数恰一次 + **一行** debug 日志 + 固定 404 信封。
+//
+// 对称性是刻意的：两条入口对客户端是同一个事实，观测面也必须同形（否则入口①在
+// 日志里完全隐形，排障时只能看到一个「不明 404」）。日志键与值域由 spec §14-E11
+// 裁决：`gemini_drop ∈ {count_tokens_unsupported}`（固定字面、客户端字节不入键），
+// 另带既有 `gemini_action`/`gemini_lane`。
+func (p *Proxy) geminiCountTokensFailClosed(w http.ResponseWriter) {
+	geminiCountTokensUnsupported.Add(1)
+	p.log.Debug("gemini countTokens unsupported",
+		logx.String("gemini_action", geminiActionCountTokens),
+		logx.String("gemini_drop", geminiCountTokensUnsupportedKey),
+		logx.String("gemini_lane", geminiLane(true)))
+	writeGeminiEnvelope(w, http.StatusNotFound, geminiCountTokensUnsupportedMsg)
+}
+
 // handleGeminiCountTokens `POST /v1beta/models/{model}:countTokens`（spec §5.3）。
 //
 // 与 `handleGemini`（generate/stream）的分工：**不走** `handleFormatWith` 编排
@@ -329,8 +346,7 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 		// 「协议不支持」会让客户端放弃一个本来正确的请求。
 		if _, _, converted := convertedRoute(rm.meta.ProtocolConverts, domain.FormatGemini); converted &&
 			errors.Is(err, api.ErrFormatUnavailable) {
-			geminiCountTokensUnsupported.Add(1)
-			writeGeminiEnvelope(w, http.StatusNotFound, geminiCountTokensUnsupportedMsg)
+			p.geminiCountTokensFailClosed(w) // 与入口②**同一个出口**（计数 + 日志 + 信封）
 			return
 		}
 		p.handleSelectError(w, err, domain.FormatGemini)
@@ -345,17 +361,12 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 	// 符 ⇒ 不拦的话 countTokens 会被展开成**写死的动作**打到上游：客户端以为在计
 	// 数、上游收到的是生成请求，网关还对外宣称支持 countTokens（比拒绝更坏）。
 	//
-	// 与上面「选不出 gemini 模板」**同一条出口**（同样的 404 + 同一个计数键），因为
-	// 对客户端而言是同一个事实：这条组/模板不支持这个动作。判据在
-	// `domain.UpstreamPathExpandsAction`（模板决议与展开器同源）。
+	// 与上面「选不出 gemini 模板」**同一个出口**（`geminiCountTokensFailClosed`：
+	// 同样的 404 + 同一个计数键 + 同一行日志事实），因为对客户端而言是同一个事实：
+	// 这条组/模板不支持这个动作。判据在 `domain.UpstreamPathExpandsAction`（模板
+	// 决议与展开器同源）。
 	if !domain.UpstreamPathExpandsAction(sel.CredentialType, sel.Upstream) {
-		geminiCountTokensUnsupported.Add(1)
-		// 观测面沿用既有 gemini 字段 + 固定 drop 键（§7）：值域有界、机器可聚合。
-		p.log.Debug("gemini countTokens unsupported",
-			logx.String("gemini_action", geminiActionCountTokens),
-			logx.String("gemini_drop", geminiCountTokensUnsupportedKey),
-			logx.String("gemini_lane", geminiLane(true)))
-		writeGeminiEnvelope(w, http.StatusNotFound, geminiCountTokensUnsupportedMsg)
+		p.geminiCountTokensFailClosed(w)
 		return
 	}
 
