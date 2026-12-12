@@ -38,8 +38,8 @@ import (
 //
 // 独立 schema（c3api_test_search）避共享库并发踩踏。断言面：SDK Search 透传
 // （opaque 响应原样）+ 2xx 按次计费落库（format=openai-search + call_count=1
-// + price_per_call_millis=1000 + cost=1000——applyBilling search 分支）+ cred
-// 传递（Bearer pat-pg-s 直供适配层）。
+// + price_per_call_millis/cost = 内置种子价 domain.DefaultCodexSearchPricePerCall
+// ——applyBilling search 分支）+ cred 传递（Bearer pat-pg-s 直供适配层）。
 
 func TestSearchEndpointBillingPG(t *testing.T) {
 	dsn := pgtest.Clone(t)
@@ -144,8 +144,10 @@ func TestSearchEndpointBillingPG(t *testing.T) {
 		Scan(&callCount, &pricePerCall, &cost, &format, &et, &model)
 	require.NoError(t, err, "usage_logs 必须有 openai-search 计费行（COPY 落库）")
 	require.Equal(t, int64(1), callCount, "call_count=1（按次计费）")
-	require.Equal(t, int64(1000), pricePerCall, "price_per_call_millis = GetFunctionPrice 默认兜底 1000 毫分")
-	require.Equal(t, int64(1000), cost, "cost = 按次价 × call_count（非 0 计费断言）")
+	require.Equal(t, domain.DefaultCodexSearchPricePerCall, pricePerCall,
+		"price_per_call_millis = 内置种子价（$0.01/次，单位 1e-9 USD）")
+	require.Equal(t, domain.DefaultCodexSearchPricePerCall, cost,
+		"cost = 按次价 × call_count（非 0 计费断言）")
 	require.Equal(t, "openai-search", format)
 	require.Equal(t, "none", et)
 	require.Equal(t, "gpt-4o", model)

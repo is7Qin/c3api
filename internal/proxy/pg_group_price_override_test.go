@@ -142,13 +142,16 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	require.Equal(t, wantGlobal, l2.RawCost, "g2 无覆盖 ⇒ 全局价（回归等价）")
 	require.Equal(t, wantGlobal, l2.Cost, "g2 无专属倍率 ×1")
 
-	// --- 工具价：g1 覆盖按次价，g2 全局价 ---
+	// --- 工具价：g1 覆盖按次价，g2 内置种子价 ---
 	price, ok := p.toolCallPrice(g1.ID, domain.ToolPriceKeyWebSearch)
 	require.True(t, ok)
 	require.Equal(t, int64(700), *price, "g1 工具键覆盖价")
 	price, ok = p.toolCallPrice(g2.ID, domain.ToolPriceKeyWebSearch)
 	require.True(t, ok)
-	require.Equal(t, int64(1000), *price, "g2 工具键全局价")
+	// g2 读的是模板库启动期种下的 manual 行（EnsureToolCallPriceSeeds），期望值直接
+	// 引常量：上面 UpsertPriceEntriesFromLiteLLM 的 web_search 行被 litellm 同步守卫
+	// （`WHERE source != 'manual'`）跳过，写不进已存在的 manual 种子行。
+	require.Equal(t, domain.DefaultWebSearchToolCallPriceMillis, *price, "g2 工具键内置种子价（$0.01/次）")
 
 	lt := &domain.UsageLog{Model: "ov-token", UserID: 1, GroupID: g1.ID,
 		Format: domain.FormatOpenAIChat, BillingTier: "auto",
@@ -168,13 +171,14 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	p.applyImageBilling(li2)
 	require.Equal(t, int64(2*5400), li2.RawCost, "g2 图片全局价")
 
-	// --- search 按次：g1 覆盖 500，g2 全局 1000 ---
+	// --- search 按次：g1 覆盖 500，g2 内置种子价（codex-search 的 manual 行） ---
 	ls := &domain.UsageLog{UserID: 1, GroupID: g1.ID, Format: domain.FormatOpenAISearch, CallCount: 1}
 	p.applyFunctionBilling(ls)
 	require.Equal(t, int64(500), ls.RawCost, "g1 search 覆盖价")
 	ls2 := &domain.UsageLog{UserID: 1, GroupID: g2.ID, Format: domain.FormatOpenAISearch, CallCount: 1}
 	p.applyFunctionBilling(ls2)
-	require.Equal(t, int64(1000), ls2.RawCost, "g2 search 全局价")
+	// 同上：模板库的 EnsureCodexSearchSeed 行（source=manual）挡住用例插入的同名行。
+	require.Equal(t, domain.DefaultCodexSearchPricePerCall, ls2.RawCost, "g2 search 内置种子价（$0.01/次）")
 
 	// --- 自立价：g1 override-only 可解析；成本面无 entry 仍 false ---
 	rp, ok := svc.ResolvePricesForGroup(g1.ID, "override-only", 0, "", at)

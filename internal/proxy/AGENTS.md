@@ -277,6 +277,15 @@
   - `imageTotalCap = MaxInt64 / 100_000` 的**语义**天花板：单请求生图成本
     ≤ **$92,233**（同一常量在旧 1e-5 USD 单位下是 $922M）——它只是溢出兜底，
     不是业务限额；改单位必须重算。
+  - **测试期望值不写金额字面量**：凡是「从内置种子取值」的断言（模板库启动期种下的
+    `web_search`/`file_search`/`web_fetch` 三行 + `codex-search` 一行，`source=manual`）
+    一律引 `domain.DefaultWebSearchToolCallPriceMillis` / `DefaultCodexSearchPricePerCall`
+    等常量（先例：`pg_group_price_override_test.go`、`pg_search_endpoint_test.go`）。
+    原因有两层：① 单位若再动，字面量必然漂成假绿/假红；② 用例自己
+    `UpsertPriceEntriesFromLiteLLM` 的同名行**写不进去**（litellm 同步守卫
+    `WHERE source != 'manual'` 跳过既有 manual 行），实际读数来自种子——写死旧种子值
+    的断言看似「用例自己插的价」，实则绑定了别人。用例自己插入的行
+    （700/500/10800/5400 等非保留键、或组覆盖）仍是字面量。
 - 热路径零 DB、零每请求锁、**零新增分配**（`pipeline.go` `guardPipeline` 注释；不用
   release 闭包，两条 defer 展开）。入口取对话标识也不例外（`TestFormatEntryConversationNoNewAllocs`）。
 - **热路径的 debug 日志必须先判 `DebugEnabled()`**（spec `backlog-behavior-fixes` F2）：
