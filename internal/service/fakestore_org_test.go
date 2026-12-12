@@ -251,13 +251,13 @@ func TestOrgReplaceMembersValidation(t *testing.T) {
 	// 空列表
 	_, err = s.ReplaceOrgMembers(ctx, org.ID, 1, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "空成员列表 ⇒ 400")
-	// 上限 100
-	tooMany := make([]int64, 0, orgMaxMembers+1)
-	for i := 1; i <= orgMaxMembers+1; i++ {
+	// 上限 100（需求字面量：spec §9.2 冻结形状；不引用实现常量，常量漂移时本断言仍守需求）
+	tooMany := make([]int64, 0, 101)
+	for i := 1; i <= 101; i++ {
 		tooMany = append(tooMany, int64(i))
 	}
 	_, err = s.ReplaceOrgMembers(ctx, org.ID, 1, tooMany)
-	require.ErrorIs(t, err, ErrInvalidInput, ">100 成员 ⇒ 400")
+	require.ErrorIs(t, err, ErrInvalidInput, "101 名成员 ⇒ 400")
 	// 不存在的用户
 	_, err = s.ReplaceOrgMembers(ctx, org.ID, 1, []int64{1, 42})
 	require.ErrorIs(t, err, ErrInvalidInput, "不存在的 user id ⇒ 400")
@@ -274,7 +274,7 @@ func TestOrgReplaceGroupAssignmentsValidation(t *testing.T) {
 	require.NoError(t, err)
 
 	neg := -1
-	over := orgMultiplierMax + 1
+	over := 100001 // 倍率上界 = 100000 万分数（需求字面量，不引用实现常量）
 	cases := []struct {
 		name string
 		in   []*domain.OrgGroupAssignment
@@ -290,12 +290,12 @@ func TestOrgReplaceGroupAssignmentsValidation(t *testing.T) {
 			require.ErrorIs(t, err, ErrInvalidInput)
 		})
 	}
-	tooMany := make([]*domain.OrgGroupAssignment, 0, orgMaxGroups+1)
-	for i := 0; i <= orgMaxGroups; i++ {
+	tooMany := make([]*domain.OrgGroupAssignment, 0, 101)
+	for i := 0; i <= 100; i++ {
 		tooMany = append(tooMany, &domain.OrgGroupAssignment{GroupID: int64(i + 1)})
 	}
 	_, err = s.ReplaceOrgGroupAssignments(ctx, org.ID, tooMany)
-	require.ErrorIs(t, err, ErrInvalidInput, ">100 授予 ⇒ 400")
+	require.ErrorIs(t, err, ErrInvalidInput, "101 条授予 ⇒ 400")
 }
 
 // TestOrgReplaceGroupAssignmentsSemantics 授予替换：去重、nil = 授予不改价、0 = 免费。
@@ -404,4 +404,116 @@ func TestOrgReplaceGroupAssignmentsSortedInput(t *testing.T) {
 		ids = append(ids, a.GroupID)
 	}
 	require.Equal(t, []int64{1, 2}, ids, "交给仓储的授予顺序必须按 group_id 升序（反序 ⇒ 死锁窗）")
+}
+
+// TestOrgReplaceBoundsByRequirement 上下界按**需求字面量**断言（Y2 / R5 G8）：
+// 成员恰好 100 名可写入、101 名拒绝；授予恰好 100 条可写入、101 条拒绝；倍率恰好
+// 100000 可写入、100001 拒绝（万分数 = ×10 的上界）。不引用实现常量——常量漂移时
+// 本用例仍按需求判定（R5：旧断言是「自指」）。
+func TestOrgReplaceBoundsByRequirement(t *testing.T) {
+	ctx := context.Background()
+	s := orgTestService(t)
+	f := s.store.(*fakeStore)
+	// 100 个用户 + 组织
+	for i := int64(1); i <= 100; i++ {
+		f.users[i] = &domain.User{ID: i, Email: "u" + string(rune('0'+i%10)) + "@example.com"}
+	}
+	org, err := s.CreateOrganization(ctx, "acme", 1)
+	require.NoError(t, err)
+	// 成员上界：恰好 100 名可写。
+	ids100 := make([]int64, 0, 100)
+	for i := int64(1); i <= 100; i++ {
+		ids100 = append(ids100, i)
+	}
+	post, err := s.ReplaceOrgMembers(ctx, org.ID, 1, ids100)
+	require.NoError(t, err, "恰好 100 名成员是允许的（上界含端点）")
+	active := 0
+	for _, m := range post {
+		if m.Status == domain.OrgMembershipStatusActive {
+			active++
+		}
+	}
+	require.Equal(t, 100, active)
+	// 101 名（第 101 个用户存在）⇒ 400。
+	f.users[101] = &domain.User{ID: 101, Email: "u101@example.com"}
+	ids101 := append(append([]int64{}, ids100...), 101)
+	_, err = s.ReplaceOrgMembers(ctx, org.ID, 1, ids101)
+	require.ErrorIs(t, err, ErrInvalidInput, "101 名成员超过上界 ⇒ 400")
+
+	// 授予上界：100 个组；100 条可写、101 条拒绝。
+	for i := int64(1); i <= 101; i++ {
+		f.groups[i] = &domain.Group{ID: i, Name: "g", Visibility: domain.GroupVisibilityPublic, PriceMultiplier: 10000}
+	}
+	assigns100 := make([]*domain.OrgGroupAssignment, 0, 100)
+	for i := int64(1); i <= 100; i++ {
+		assigns100 = append(assigns100, &domain.OrgGroupAssignment{GroupID: i})
+	}
+	_, err = s.ReplaceOrgGroupAssignments(ctx, org.ID, assigns100)
+	require.NoError(t, err, "恰好 100 条授予是允许的（上界含端点）")
+	assigns101 := append(append([]*domain.OrgGroupAssignment{}, assigns100...), &domain.OrgGroupAssignment{GroupID: 101})
+	_, err = s.ReplaceOrgGroupAssignments(ctx, org.ID, assigns101)
+	require.ErrorIs(t, err, ErrInvalidInput, "101 条授予超过上界 ⇒ 400")
+
+	// 倍率上界（万分数）：100000 允许、100001 拒绝、负数拒绝。
+	maxMult := 100000
+	_, err = s.ReplaceOrgGroupAssignments(ctx, org.ID, []*domain.OrgGroupAssignment{{GroupID: 1, PriceMultiplier: &maxMult}})
+	require.NoError(t, err, "倍率上界 100000（=×10）含端点")
+	overMult := 100001
+	_, err = s.ReplaceOrgGroupAssignments(ctx, org.ID, []*domain.OrgGroupAssignment{{GroupID: 1, PriceMultiplier: &overMult}})
+	require.ErrorIs(t, err, ErrInvalidInput, "100001 > 上界 ⇒ 400")
+	negMult := -1
+	_, err = s.ReplaceOrgGroupAssignments(ctx, org.ID, []*domain.OrgGroupAssignment{{GroupID: 1, PriceMultiplier: &negMult}})
+	require.ErrorIs(t, err, ErrInvalidInput, "负数倍率 ⇒ 400")
+}
+
+// TestOrgCheckGroupEligibleSemanticsA 语义 A **可用性**（Y2 / R5 G4）：组织授予的私有
+// 组对成员可用（checkGroupEligible 是 key 创建/更新时的唯一资格判据）。非成员、disabled
+// 组织、无授予都不通过。
+func TestOrgCheckGroupEligibleSemanticsA(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeStore()
+	f.users[1] = &domain.User{ID: 1, Email: "member@example.com"}
+	f.groups[2] = &domain.Group{ID: 2, Name: "private-g", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 10000}
+	f.ensure()
+	f.orgs[7] = &domain.Organization{ID: 7, Name: "acme", Status: domain.OrgStatusActive}
+	f.orgMembers[7] = []*domain.OrgMember{{OrgID: 7, UserID: 1, Role: domain.OrgRoleMember, Status: domain.OrgMembershipStatusActive}}
+	f.orgAssigns[7] = []*domain.OrgGroupAssignment{{GroupID: 2}}
+	s := &Service{store: f, inv: &invRecorder{}, log: nil}
+
+	g, err := s.checkGroupEligible(ctx, 1, 2)
+	require.NoError(t, err, "组织授予的私有组对成员可用（语义 A）")
+	require.Equal(t, int64(2), g.ID)
+
+	// 非成员不可用
+	f.users[9] = &domain.User{ID: 9, Email: "outsider@example.com"}
+	_, err = s.checkGroupEligible(ctx, 9, 2)
+	require.ErrorIs(t, err, ErrGroupNotEligible, "非成员不可用")
+
+	// disabled 组织 ⇒ 授予不算
+	f.orgs[7].Status = domain.OrgStatusDisabled
+	_, err = s.checkGroupEligible(ctx, 1, 2)
+	require.ErrorIs(t, err, ErrGroupNotEligible, "组织 disabled ⇒ 授予不算")
+
+	// 无授予（active 组织但该组未被授予）⇒ 不可用
+	f.orgs[7].Status = domain.OrgStatusActive
+	f.orgAssigns[7] = nil
+	_, err = s.checkGroupEligible(ctx, 1, 2)
+	require.ErrorIs(t, err, ErrGroupNotEligible, "无组织授予 ⇒ 私有组不可用")
+}
+
+// TestOrgReplaceMembersDedupe 成员去重（Y2/R5）：重复 id 是集合语义而非错误，且交给
+// 仓储的是去重后的集合（与排序后的顺序断言互补）。
+func TestOrgReplaceMembersDedupe(t *testing.T) {
+	ctx := context.Background()
+	s := orgTestService(t)
+	org, err := s.CreateOrganization(ctx, "acme", 0)
+	require.NoError(t, err)
+
+	_, err = s.ReplaceOrgMembers(ctx, org.ID, 2, []int64{2, 1, 2, 1})
+	require.NoError(t, err, "重复 id 去重后合法")
+	got, ok := s.store.(*fakeStore)
+	require.True(t, ok)
+	members, err := got.ListOrgMembers(ctx, org.ID)
+	require.NoError(t, err)
+	require.Len(t, members, 2, "重复 id 不得在仓储面产生多行")
 }

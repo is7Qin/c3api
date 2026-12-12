@@ -271,3 +271,51 @@ func TestPGOrgLoadersDeterministicOrder(t *testing.T) {
 		require.Len(t, ms, 1, "V1 单组织：用户 %d 恰一个成员身份", uid)
 	}
 }
+
+// TestPGOrgRemovedMemberFiltered 政策域装载必须过滤 `status='removed'` 的成员
+// （Y2 / R5 G3）：软移除后
+//   - LoadOrgPolicy 不再返回该成员（否则 disabled/kill switch 之外的旧成员会继续
+//     享受组织倍率）；
+//   - ListOrgGrantsForUser 不再返回该组织的授予（语义 A 的可见性/倍率候选同源失效）；
+//   - 重新入组（removed 行可再激活）后恢复。
+func TestPGOrgRemovedMemberFiltered(t *testing.T) {
+	f := newPGOrgFixture(t)
+	ctx := context.Background()
+	member := f.newUser(t, "org-removed@example.com")
+	g, err := f.repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "org-removed-g", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 10000,
+	})
+	require.NoError(t, err)
+	_, err = f.repos.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
+	require.NoError(t, err)
+	free := 0
+	f.replaceAssignments(t, []*domain.OrgGroupAssignment{{GroupID: g.ID, PriceMultiplier: &free}})
+
+	grants, err := f.repos.ListOrgGrantsForUser(ctx, member.ID)
+	require.NoError(t, err)
+	require.Len(t, grants, 1, "在组时可见")
+
+	// 软移除：成员行保留（removed），但不再算成员。
+	_, err = f.repos.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID})
+	require.NoError(t, err)
+
+	policy, err := f.repos.LoadOrgPolicy(ctx)
+	require.NoError(t, err)
+	_, ok := policy[member.ID]
+	require.False(t, ok, "removed 成员不得进政策域装载")
+	require.Contains(t, policy, f.owner.ID, "active 成员仍在")
+
+	grants, err = f.repos.ListOrgGrantsForUser(ctx, member.ID)
+	require.NoError(t, err)
+	require.Empty(t, grants, "removed 成员不再获得组织授予（可见性与倍率一起失效）")
+
+	// 重新入组：removed 行可再激活 ⇒ 恢复授予与装载。
+	_, err = f.repos.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
+	require.NoError(t, err)
+	policy, err = f.repos.LoadOrgPolicy(ctx)
+	require.NoError(t, err)
+	require.Contains(t, policy, member.ID, "重新入组后恢复")
+	grants, err = f.repos.ListOrgGrantsForUser(ctx, member.ID)
+	require.NoError(t, err)
+	require.Len(t, grants, 1, "重新入组后授予恢复")
+}
