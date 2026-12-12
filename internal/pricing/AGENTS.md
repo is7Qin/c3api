@@ -40,7 +40,8 @@
   `err.Error()`（含上游 fetch 原文）——功能性回归 + 信息泄漏，见 `price_entry.go` 的注释。
 - **LiteLLM 1h 缓存写价键 = `cache_creation_input_token_cost_above_1hr`**（spec
   `2026-12-01-cache-ttl-billing` R2）：`fetch.go` 的 `cacheCost()` 把它经
-  `toMilliCentsPerMillion`（×1e11）落到 `PriceEntry.CacheWrite1hPerM`；≤0/NaN/Inf →
+  `toMilliCentsPerMillion`（`USD × domain.MoneyUnitsPerUSD(1e9) × 1e6 tokens` = **×1e15**）
+  落到 `PriceEntry.CacheWrite1hPerM`；≤0/NaN/Inf →
   **nil**（未发布 → 计费回退 5m 价，不是 0 免费）。**不生成任何变体**：tier/above/
   fast 的 1h 键在 LiteLLM 模型表里不存在（N4），手工价无 `set_cache_creation_1h_per_m`，
   组覆盖/组自立价也不扩 1h——这些渠道的 1h 行一律用基底价（或无价回退）。
