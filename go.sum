@@ -112,8 +112,8 @@ github.com/invopop/jsonschema v0.14.0 h1:MHQqLhvpNUZfw+hM3AZDYK7jxO8FZoQeQM77g8i
 github.com/invopop/jsonschema v0.14.0/go.mod h1:ygm6C2EaVNMBDPpaPlnOA2pFAxBnxGjFlMZABxm9n2I=
 github.com/is7Qin/bps-sdk v0.0.0-20261119124833-91c0da6ff1ae h1:Sy1828GtYzFk6HXB3RURY/2+b0OOEsTEbJ6QqsbFXiQ=
 github.com/is7Qin/bps-sdk v0.0.0-20261119124833-91c0da6ff1ae/go.mod h1:KkxtPluhg+Heu5fpbWo+TdYSZY3lfcVqfYat3TyDMxw=
-github.com/is7Qin/codex-sdk v0.0.0-20261203115159-be1578122336 h1:W0LUSST9vuaL/8RWEkasIOeb4zy5Gjn+7qTkvxokAMA=
-github.com/is7Qin/codex-sdk v0.0.0-20261203115159-be1578122336/go.mod h1:O+OpbrNhAHkAxdrAyaRwBwFd3FSMl4b9aSmd/0giIj4=
+github.com/is7Qin/codex-sdk v0.0.0-20261212071128-bba526eb2c21 h1:15MKmfKrp/JVnl/hLMDrkXDDQdjO3Plo5wK/Pp5jUck=
+github.com/is7Qin/codex-sdk v0.0.0-20261212071128-bba526eb2c21/go.mod h1:O+OpbrNhAHkAxdrAyaRwBwFd3FSMl4b9aSmd/0giIj4=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
 github.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=
 github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=

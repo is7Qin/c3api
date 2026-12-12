@@ -833,10 +833,11 @@ func TestCodexResponsesAggregateNonstream(t *testing.T) {
 }
 
 // TestCodexResponsesIdentityMetadata 伪装身份注入（SDK 整形 §5.3 HTTP 列）：
-// Responses 传 Identity → 上游请求体 client_metadata 恰为官方 9 键（身份四键 +
-// turn_id/root_turn_id 同一 UUIDv7 + turn 形态 turn-metadata + mcp_attribution +
-// guardian_credits_requested）；HTTP 面不在体里写 turn-state / ws 专属键；
-// prompt_cache_key = SessionID；客户端 input 原样。
+// Responses 传 Identity → 上游请求体 client_metadata 恰为官方 8 键（身份四键 +
+// turn_id/root_turn_id 同一 UUIDv7 + turn 形态 turn-metadata + guardian_credits_requested；
+// 官方 0.177.3 起该键集不含 mcp_attribution）；turn 形态 turn-metadata 末位带
+// workspace_kind=projectless（SDK 线程没有 Codex project 归属，官方普通本地会话同值）；
+// HTTP 面不在体里写 turn-state / ws 专属键；prompt_cache_key = SessionID；客户端 input 原样。
 func TestCodexResponsesIdentityMetadata(t *testing.T) {
 	up, c := newCodexRespUpstream(t, codexRespStep{status: 200, events: []string{t6RespCreated, t6RespItemEv, t6RespDone}})
 	defer up.Close()
@@ -859,17 +860,19 @@ func TestCodexResponsesIdentityMetadata(t *testing.T) {
 	turnID := cm.Get("turn_id").String()
 	require.True(t, isUUIDv7(turnID), "turn_id 自动 UUIDv7（Turn.ID 为空）")
 	require.Equal(t, turnID, cm.Get("root_turn_id").String(), "root_turn_id 与 turn_id 同值")
-	require.Equal(t, `{"status":"none"}`, cm.Get("mcp_attribution").String())
+	require.False(t, cm.Get("mcp_attribution").Exists(), "官方 0.177.3 起 client_metadata 无 mcp_attribution")
 	require.Equal(t, "true", cm.Get("guardian_credits_requested").String())
 	tm := gjson.Parse(cm.Get("x-codex-turn-metadata").String())
 	require.Equal(t, "turn", tm.Get("request_kind").String(), "HTTP 带 turn 形态 turn-metadata")
 	require.Equal(t, turnID, tm.Get("turn_id").String())
 	require.Equal(t, "sess-1", tm.Get("session_id").String())
+	require.Equal(t, "projectless", tm.Get("workspace_kind").String(),
+		"turn 形态末位带 workspace_kind=projectless（SDK 线程无 Codex project 归属）")
 	var keys []string
 	cm.ForEach(func(k, _ gjson.Result) bool { keys = append(keys, k.String()); return true })
 	require.ElementsMatch(t, []string{
 		"session_id", "thread_id", "x-codex-window-id", "x-codex-installation-id",
-		"turn_id", "root_turn_id", "x-codex-turn-metadata", "mcp_attribution", "guardian_credits_requested",
+		"turn_id", "root_turn_id", "x-codex-turn-metadata", "guardian_credits_requested",
 	}, keys, "HTTP client_metadata 恰为官方键集（turn-state/ws 专属键不在体里）")
 	require.Equal(t, "sess-1", gjson.GetBytes(c.body(0), "prompt_cache_key").String(), "prompt_cache_key = SessionID")
 	require.JSONEq(t, `[{"role":"user","content":"hi"}]`, gjson.GetBytes(c.body(0), "input").Raw, "客户端 input 元素原样")
