@@ -171,6 +171,17 @@ const (
 	OrganizationStatusDisabled OrganizationStatus = "disabled"
 )
 
+// Defines values for OrganizationLedgerEntryKind.
+const (
+	AdminCredit   OrganizationLedgerEntryKind = "admin_credit"
+	AdminDebit    OrganizationLedgerEntryKind = "admin_debit"
+	BudgetReset   OrganizationLedgerEntryKind = "budget_reset"
+	SettleArrears OrganizationLedgerEntryKind = "settle_arrears"
+	TransferIn    OrganizationLedgerEntryKind = "transfer_in"
+	TransferOut   OrganizationLedgerEntryKind = "transfer_out"
+	WriteOff      OrganizationLedgerEntryKind = "write_off"
+)
+
 // Defines values for OrganizationMemberRole.
 const (
 	Member OrganizationMemberRole = "member"
@@ -1761,6 +1772,36 @@ type OrganizationGroupAssignmentsResponse struct {
 	GroupAssignments []OrganizationGroupAssignment `json:"group_assignments"`
 }
 
+// OrganizationLedgerEntry 组织资金流水行（`org_balance_logs`）。`kind` 是**形状**词表（DB 只兜形状 CHECK，词表收敛在 Go 常量）：admin_credit/admin_debit/write_off/ transfer_in/transfer_out/settle_arrears/budget_reset。`amount` 是**非负 绝对值**，方向由 kind 编码。
+type OrganizationLedgerEntry struct {
+	// ActorId 操作者 user_id（0/静态 admin token = null）
+	ActorId *int64 `json:"actor_id"`
+
+	// Amount 非负绝对值（毫分；direction 由 kind 编码）
+	Amount       int64 `json:"amount"`
+	BalanceAfter int64 `json:"balance_after"`
+
+	// Covered 仅 settle_arrears：本批实际覆盖额（delta - shortfall）
+	Covered   *int64                      `json:"covered"`
+	CreatedAt time.Time                   `json:"created_at"`
+	Id        int64                       `json:"id"`
+	Kind      OrganizationLedgerEntryKind `json:"kind"`
+
+	// LastUsageId 仅 settle_arrears：本批最大 usage id（按区间重放归属）
+	LastUsageId      *int64  `json:"last_usage_id"`
+	Memo             *string `json:"memo"`
+	ReceivablesAfter int64   `json:"receivables_after"`
+	RequestKey       *string `json:"request_key"`
+}
+
+// OrganizationLedgerEntryKind defines model for OrganizationLedgerEntry.Kind.
+type OrganizationLedgerEntryKind string
+
+// OrganizationLedgerResponse defines model for OrganizationLedgerResponse.
+type OrganizationLedgerResponse struct {
+	Entries []OrganizationLedgerEntry `json:"entries"`
+}
+
 // OrganizationMember defines model for OrganizationMember.
 type OrganizationMember struct {
 	CreatedAt *time.Time             `json:"created_at,omitempty"`
@@ -1778,6 +1819,39 @@ type OrganizationMemberRole string
 
 // OrganizationMemberStatus removed = 软移除（行保留，不再算成员）
 type OrganizationMemberStatus string
+
+// OrganizationMemberBudgetResetResponse defines model for OrganizationMemberBudgetResetResponse.
+type OrganizationMemberBudgetResetResponse struct {
+	OrgId int64 `json:"org_id"`
+
+	// PrevUsedMillis 重置前累计已用额（毫分；审计行 amount 记此值）
+	PrevUsedMillis int64 `json:"prev_used_millis"`
+	UserId         int64 `json:"user_id"`
+}
+
+// OrganizationMemberFunds 成员资金事实（`org_members` 的资金面列）。额度两态：`spend_limit_millis` = 0 表示不限、> 0 表示上限；没有组织级默认额度、没有继承（K8）。
+type OrganizationMemberFunds struct {
+	// FallbackPersonal true = 组织不可用（禁用/无钱包/余额<=0/额度用尽）时回落个人余额；false = 直接 402
+	FallbackPersonal bool  `json:"fallback_personal"`
+	OrgId            int64 `json:"org_id"`
+
+	// SpendLimitMillis 额度上限（毫分；0 = 不限）
+	SpendLimitMillis int64 `json:"spend_limit_millis"`
+
+	// SpendUsedMillis 已累计消费（毫分；org 车道结算时累加；额度重置清零）
+	SpendUsedMillis int64 `json:"spend_used_millis"`
+
+	// UseOrgBalance true = 该成员用组织共享余额付款（默认 false = 个人余额）
+	UseOrgBalance bool  `json:"use_org_balance"`
+	UserId        int64 `json:"user_id"`
+}
+
+// OrganizationMemberFundsPatch 三态（缺省 = 不改）。写 spend_limit_millis = 0（改为不限）时服务端**同时清零** spend_used_millis。
+type OrganizationMemberFundsPatch struct {
+	FallbackPersonal *bool  `json:"fallback_personal"`
+	SpendLimitMillis *int64 `json:"spend_limit_millis"`
+	UseOrgBalance    *bool  `json:"use_org_balance"`
+}
 
 // OrganizationMembersBody defines model for OrganizationMembersBody.
 type OrganizationMembersBody struct {
@@ -1803,6 +1877,49 @@ type OrganizationPatch struct {
 
 // OrganizationPatchStatus disabled 即 kill switch（授予与倍率权益整体失效）
 type OrganizationPatchStatus string
+
+// OrganizationWallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
+type OrganizationWallet struct {
+	// Balance 可用余额（毫分，>= 0）
+	Balance int64 `json:"balance"`
+	OrgId   int64 `json:"org_id"`
+
+	// Receivables 应收（已结算未付的欠款，毫分，>= 0）
+	Receivables int64 `json:"receivables"`
+
+	// SettledCostTotal 已结算成本累加（毫分，只增；DROP 分区后仍可对账）
+	SettledCostTotal int64     `json:"settled_cost_total"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// OrganizationWalletCreditRequest defines model for OrganizationWalletCreditRequest.
+type OrganizationWalletCreditRequest struct {
+	// AmountMillis 充值金额（毫分，> 0）；先抵应收、余量入余额
+	AmountMillis int64   `json:"amount_millis"`
+	Memo         *string `json:"memo"`
+
+	// RequestKey 幂等键（org 作用域）；重复请求返回原结果且不二次入账
+	RequestKey *string `json:"request_key"`
+}
+
+// OrganizationWalletDebitRequest defines model for OrganizationWalletDebitRequest.
+type OrganizationWalletDebitRequest struct {
+	// AmountMillis 扣款金额（毫分，> 0）；balance < amount ⇒ 409
+	AmountMillis int64   `json:"amount_millis"`
+	Memo         *string `json:"memo"`
+
+	// RequestKey 幂等键（org 作用域）
+	RequestKey *string `json:"request_key"`
+}
+
+// OrganizationWalletMutation defines model for OrganizationWalletMutation.
+type OrganizationWalletMutation struct {
+	// Duplicated true = request_key 命中已有流水，本次未再次入账/出账（幂等重放）
+	Duplicated bool `json:"duplicated"`
+
+	// Wallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
+	Wallet OrganizationWallet `json:"wallet"`
+}
 
 // OverviewAccounts 账号健康分布（两轴三桶：手动停用 / 运行时失效 / 正常服务；调度器快照同源——与账号列表运行时视图一致）+ 并发水位
 type OverviewAccounts struct {
@@ -3651,6 +3768,11 @@ type GetOrdersParams struct {
 // GetOrdersParamsStatus defines parameters for GetOrders.
 type GetOrdersParamsStatus string
 
+// GetOrganizationsIdLedgerParams defines parameters for GetOrganizationsIdLedger.
+type GetOrganizationsIdLedgerParams struct {
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // GetAdminOverviewParams defines parameters for GetAdminOverview.
 type GetAdminOverviewParams struct {
 	Days    *int   `form:"days,omitempty" json:"days,omitempty"`
@@ -4114,6 +4236,15 @@ type PutOrganizationsIdGroupAssignmentsJSONRequestBody = OrganizationGroupAssign
 // PutOrganizationsIdMembersJSONRequestBody defines body for PutOrganizationsIdMembers for application/json ContentType.
 type PutOrganizationsIdMembersJSONRequestBody = OrganizationMembersBody
 
+// PatchOrganizationsIdMembersUserIdJSONRequestBody defines body for PatchOrganizationsIdMembersUserId for application/json ContentType.
+type PatchOrganizationsIdMembersUserIdJSONRequestBody = OrganizationMemberFundsPatch
+
+// PostOrganizationsIdWalletCreditJSONRequestBody defines body for PostOrganizationsIdWalletCredit for application/json ContentType.
+type PostOrganizationsIdWalletCreditJSONRequestBody = OrganizationWalletCreditRequest
+
+// PostOrganizationsIdWalletDebitJSONRequestBody defines body for PostOrganizationsIdWalletDebit for application/json ContentType.
+type PostOrganizationsIdWalletDebitJSONRequestBody = OrganizationWalletDebitRequest
+
 // PutPriceEntryJSONRequestBody defines body for PutPriceEntry for application/json ContentType.
 type PutPriceEntryJSONRequestBody = PriceEntryUpsert
 
@@ -4350,9 +4481,27 @@ type ServerInterface interface {
 	// 替换组织级分组授予（platform_admin；未列出即撤销，空数组 = 清空）
 	// (PUT /organizations/{id}/group-assignments)
 	PutOrganizationsIdGroupAssignments(w http.ResponseWriter, r *http.Request, id int64)
+	// 组织资金台账（platform_admin；id 降序，最多 200 行）
+	// (GET /organizations/{id}/ledger)
+	GetOrganizationsIdLedger(w http.ResponseWriter, r *http.Request, id int64, params GetOrganizationsIdLedgerParams)
 	// 替换成员（platform_admin；未列出即移除，owner 必须在列表内且唯一）
 	// (PUT /organizations/{id}/members)
 	PutOrganizationsIdMembers(w http.ResponseWriter, r *http.Request, id int64)
+	// 成员资金面（platform_admin）：付款开关 + 额度两态（0 = 不限；写 0 同时清已用）
+	// (PATCH /organizations/{id}/members/{userId})
+	PatchOrganizationsIdMembersUserId(w http.ResponseWriter, r *http.Request, id int64, userId int64)
+	// 成员额度重置（platform_admin）：清零累计已用 + 写审计行（kind=budget_reset）
+	// (POST /organizations/{id}/members/{userId}/budget/reset)
+	PostOrganizationsIdMembersUserIdBudgetReset(w http.ResponseWriter, r *http.Request, id int64, userId int64)
+	// 组织钱包（platform_admin）：余额/应收/封账累加器（金额一律毫分）
+	// (GET /organizations/{id}/wallet)
+	GetOrganizationsIdWallet(w http.ResponseWriter, r *http.Request, id int64)
+	// 组织钱包充值（platform_admin；先抵应收再入余额；request_key 幂等）
+	// (POST /organizations/{id}/wallet/credit)
+	PostOrganizationsIdWalletCredit(w http.ResponseWriter, r *http.Request, id int64)
+	// 组织钱包扣款（platform_admin；balance >= amount 否则 409；request_key 幂等）
+	// (POST /organizations/{id}/wallet/debit)
+	PostOrganizationsIdWalletDebit(w http.ResponseWriter, r *http.Request, id int64)
 	// 管理端总览（summary USD + trend 日桶 + 账号健康 + 资源 + err_top + 计费告警）
 	// (GET /overview)
 	GetAdminOverview(w http.ResponseWriter, r *http.Request, params GetAdminOverviewParams)
@@ -4858,9 +5007,45 @@ func (_ Unimplemented) PutOrganizationsIdGroupAssignments(w http.ResponseWriter,
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// 组织资金台账（platform_admin；id 降序，最多 200 行）
+// (GET /organizations/{id}/ledger)
+func (_ Unimplemented) GetOrganizationsIdLedger(w http.ResponseWriter, r *http.Request, id int64, params GetOrganizationsIdLedgerParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // 替换成员（platform_admin；未列出即移除，owner 必须在列表内且唯一）
 // (PUT /organizations/{id}/members)
 func (_ Unimplemented) PutOrganizationsIdMembers(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 成员资金面（platform_admin）：付款开关 + 额度两态（0 = 不限；写 0 同时清已用）
+// (PATCH /organizations/{id}/members/{userId})
+func (_ Unimplemented) PatchOrganizationsIdMembersUserId(w http.ResponseWriter, r *http.Request, id int64, userId int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 成员额度重置（platform_admin）：清零累计已用 + 写审计行（kind=budget_reset）
+// (POST /organizations/{id}/members/{userId}/budget/reset)
+func (_ Unimplemented) PostOrganizationsIdMembersUserIdBudgetReset(w http.ResponseWriter, r *http.Request, id int64, userId int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 组织钱包（platform_admin）：余额/应收/封账累加器（金额一律毫分）
+// (GET /organizations/{id}/wallet)
+func (_ Unimplemented) GetOrganizationsIdWallet(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 组织钱包充值（platform_admin；先抵应收再入余额；request_key 幂等）
+// (POST /organizations/{id}/wallet/credit)
+func (_ Unimplemented) PostOrganizationsIdWalletCredit(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 组织钱包扣款（platform_admin；balance >= amount 否则 409；request_key 幂等）
+// (POST /organizations/{id}/wallet/debit)
+func (_ Unimplemented) PostOrganizationsIdWalletDebit(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -6770,6 +6955,42 @@ func (siw *ServerInterfaceWrapper) PutOrganizationsIdGroupAssignments(w http.Res
 	handler.ServeHTTP(w, r)
 }
 
+// GetOrganizationsIdLedger operation middleware
+func (siw *ServerInterfaceWrapper) GetOrganizationsIdLedger(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetOrganizationsIdLedgerParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetOrganizationsIdLedger(w, r, id, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // PutOrganizationsIdMembers operation middleware
 func (siw *ServerInterfaceWrapper) PutOrganizationsIdMembers(w http.ResponseWriter, r *http.Request) {
 
@@ -6786,6 +7007,149 @@ func (siw *ServerInterfaceWrapper) PutOrganizationsIdMembers(w http.ResponseWrit
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PutOrganizationsIdMembers(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PatchOrganizationsIdMembersUserId operation middleware
+func (siw *ServerInterfaceWrapper) PatchOrganizationsIdMembersUserId(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "userId" -------------
+	var userId int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "userId", chi.URLParam(r, "userId"), &userId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "userId", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PatchOrganizationsIdMembersUserId(w, r, id, userId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostOrganizationsIdMembersUserIdBudgetReset operation middleware
+func (siw *ServerInterfaceWrapper) PostOrganizationsIdMembersUserIdBudgetReset(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "userId" -------------
+	var userId int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "userId", chi.URLParam(r, "userId"), &userId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "userId", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostOrganizationsIdMembersUserIdBudgetReset(w, r, id, userId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetOrganizationsIdWallet operation middleware
+func (siw *ServerInterfaceWrapper) GetOrganizationsIdWallet(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetOrganizationsIdWallet(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostOrganizationsIdWalletCredit operation middleware
+func (siw *ServerInterfaceWrapper) PostOrganizationsIdWalletCredit(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostOrganizationsIdWalletCredit(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostOrganizationsIdWalletDebit operation middleware
+func (siw *ServerInterfaceWrapper) PostOrganizationsIdWalletDebit(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostOrganizationsIdWalletDebit(w, r, id)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -9610,7 +9974,25 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Put(options.BaseURL+"/organizations/{id}/group-assignments", wrapper.PutOrganizationsIdGroupAssignments)
 	})
 	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/organizations/{id}/ledger", wrapper.GetOrganizationsIdLedger)
+	})
+	r.Group(func(r chi.Router) {
 		r.Put(options.BaseURL+"/organizations/{id}/members", wrapper.PutOrganizationsIdMembers)
+	})
+	r.Group(func(r chi.Router) {
+		r.Patch(options.BaseURL+"/organizations/{id}/members/{userId}", wrapper.PatchOrganizationsIdMembersUserId)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/organizations/{id}/members/{userId}/budget/reset", wrapper.PostOrganizationsIdMembersUserIdBudgetReset)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/organizations/{id}/wallet", wrapper.GetOrganizationsIdWallet)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/organizations/{id}/wallet/credit", wrapper.PostOrganizationsIdWalletCredit)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/organizations/{id}/wallet/debit", wrapper.PostOrganizationsIdWalletDebit)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/overview", wrapper.GetAdminOverview)

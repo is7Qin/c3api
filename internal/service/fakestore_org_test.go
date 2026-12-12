@@ -26,6 +26,11 @@ type fakeStoreOrgs struct {
 	orgMembers map[int64][]*domain.OrgMember
 	orgAssigns map[int64][]*domain.OrgGroupAssignment
 	nextOrgID  int64
+	// 组织资金轴（P3）：钱包 / 台账 / 成员资金事实（方法见
+	// fakestore_org_funds_test.go；事务暂存见 fakeTx 同名三字段）。
+	orgWallets     map[int64]*domain.OrgWallet
+	orgLedger      map[int64][]*domain.OrgBalanceLog
+	orgFundMembers map[int64]map[int64]*domain.OrgFundMember
 }
 
 func (o *fakeStoreOrgs) ensure() {

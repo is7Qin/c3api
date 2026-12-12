@@ -29,6 +29,11 @@ type fakeStoreOrgs struct {
 	// 23505/23503→ErrConflict 由 repository 的 PG 门禁钉住）。
 	orgReplaceErr error
 	nextOrgID     int64
+	// 组织资金轴（P3）：钱包 / 台账 / 成员资金事实（方法见
+	// fakestore_org_funds_test.go；事务暂存见 fakeTx 同名三字段）。
+	orgWallets     map[int64]*domain.OrgWallet
+	orgLedger      map[int64][]*domain.OrgBalanceLog
+	orgFundMembers map[int64]map[int64]*domain.OrgFundMember
 }
 
 func (o *fakeStoreOrgs) ensureOrgs() {

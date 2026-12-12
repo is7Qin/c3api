@@ -1856,6 +1856,10 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		// 组织政策轴（成员/授予替换暂存；提交写回、回滚丢弃）。
 		orgMembers: cloneOrgMemberMap(f.orgMembers),
 		orgAssigns: cloneOrgAssignMap(f.orgAssigns),
+		// 组织资金轴（P3）：钱包/台账/成员资金事实同事务暂存。
+		orgWallets:     cloneOrgWalletMap(f.orgWallets),
+		orgLedger:      cloneOrgLedgerMap(f.orgLedger),
+		orgFundMembers: cloneOrgFundMemberMap(f.orgFundMembers),
 	}
 	fnErr := fn(tx)
 	// Lock/调用序观测回写（提交/回滚都记录——断言「事务内按序执行」不依赖提交）。
@@ -1872,6 +1876,7 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 	f.groupPriceOverrides = tx.groupPriceOverrides
 	f.mgmtKeys = tx.mgmtKeys
 	f.orgMembers, f.orgAssigns = tx.orgMembers, tx.orgAssigns
+	f.orgWallets, f.orgLedger, f.orgFundMembers = tx.orgWallets, tx.orgLedger, tx.orgFundMembers
 	return nil
 }
 
@@ -2028,6 +2033,12 @@ type fakeTx struct {
 	// 组织政策轴替换写（暂存；提交写回 fakeStoreOrgs、回滚丢弃）。
 	orgMembers map[int64][]*domain.OrgMember
 	orgAssigns map[int64][]*domain.OrgGroupAssignment
+	// 组织资金轴暂存（P3；提交写回 fakeStore、回滚丢弃）。
+	orgWallets     map[int64]*domain.OrgWallet
+	orgLedger      map[int64][]*domain.OrgBalanceLog
+	orgFundMembers map[int64]map[int64]*domain.OrgFundMember
+	// orgLockOrder 记录事务内 LockOrganization 的调用序（断言「锁组织是第一句」）。
+	orgLockOrder []int64
 	// mgmtKeys 管理 API key 暂存（创建随外层事务提交/回滚，spec 2026-10-09）。
 	mgmtKeys map[int64]*domain.ManagementKey
 	// 余额变动记录（暂存；balanceLogErr 注入 CreateBalanceLog 失败 → 回滚断言）

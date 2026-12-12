@@ -1015,6 +1015,116 @@ paths:
               schema: { $ref: '#/components/schemas/OrganizationGroupAssignmentsResponse' }
         default:
           $ref: '#/components/responses/Error'
+  # ---- 组织资金面（spec 2026-12-12-org-shared-balance §9.2 P3 行）----
+  /organizations/{id}/wallet:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: GetOrganizationsIdWallet
+      tags: [organizations]
+      summary: 组织钱包（platform_admin）：余额/应收/封账累加器（金额一律毫分）
+      responses:
+        '200':
+          description: 组织钱包行（钱包行恒存在；缺失 = 数据损坏/未迁移 ⇒ 404）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationWallet' }
+        default:
+          $ref: '#/components/responses/Error'
+  /organizations/{id}/wallet/credit:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostOrganizationsIdWalletCredit
+      tags: [organizations]
+      summary: 组织钱包充值（platform_admin；先抵应收再入余额；request_key 幂等）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationWalletCreditRequest' }
+      responses:
+        '200':
+          description: 充值后的钱包（duplicated=true = 幂等重放，未再次入账）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationWalletMutation' }
+        default:
+          $ref: '#/components/responses/Error'
+  /organizations/{id}/wallet/debit:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostOrganizationsIdWalletDebit
+      tags: [organizations]
+      summary: 组织钱包扣款（platform_admin；balance >= amount 否则 409；request_key 幂等）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationWalletDebitRequest' }
+      responses:
+        '200':
+          description: 扣款后的钱包（duplicated=true = 幂等重放，未再次出账）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationWalletMutation' }
+        default:
+          $ref: '#/components/responses/Error'
+  /organizations/{id}/ledger:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: GetOrganizationsIdLedger
+      tags: [organizations]
+      summary: 组织资金台账（platform_admin；id 降序，最多 200 行）
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses:
+        '200':
+          description: 资金流水（含 settle_arrears 欠款行与 budget_reset 审计行）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationLedgerResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  /organizations/{id}/members/{userId}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+      - { name: userId, in: path, required: true, schema: { type: integer, format: int64 } }
+    patch:
+      operationId: PatchOrganizationsIdMembersUserId
+      tags: [organizations]
+      summary: 成员资金面（platform_admin）：付款开关 + 额度两态（0 = 不限；写 0 同时清已用）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationMemberFundsPatch' }
+      responses:
+        '200':
+          description: 变更后的成员资金事实
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMemberFunds' }
+        default:
+          $ref: '#/components/responses/Error'
+  /organizations/{id}/members/{userId}/budget/reset:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+      - { name: userId, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostOrganizationsIdMembersUserIdBudgetReset
+      tags: [organizations]
+      summary: 成员额度重置（platform_admin）：清零累计已用 + 写审计行（kind=budget_reset）
+      responses:
+        '200':
+          description: 重置结果（清零前的累计已用额）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMemberBudgetResetResponse' }
+        default:
+          $ref: '#/components/responses/Error'
   /settings:
     get:
       operationId: GetAdminSettings
@@ -7744,3 +7854,93 @@ components:
         group_assignments:
           type: array
           items: { $ref: '#/components/schemas/OrganizationGroupAssignment' }
+    OrganizationWallet:
+      type: object
+      required: [org_id, balance, receivables, settled_cost_total, updated_at]
+      description: >-
+        组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分
+        （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK
+        兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器，
+        对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
+      properties:
+        org_id: { type: integer, format: int64 }
+        balance: { type: integer, format: int64, description: 可用余额（毫分，>= 0） }
+        receivables: { type: integer, format: int64, description: 应收（已结算未付的欠款，毫分，>= 0） }
+        settled_cost_total: { type: integer, format: int64, description: 已结算成本累加（毫分，只增；DROP 分区后仍可对账） }
+        updated_at: { type: string, format: date-time }
+    OrganizationWalletMutation:
+      type: object
+      required: [wallet, duplicated]
+      properties:
+        wallet: { $ref: '#/components/schemas/OrganizationWallet' }
+        duplicated: { type: boolean, description: true = request_key 命中已有流水，本次未再次入账/出账（幂等重放） }
+    OrganizationWalletCreditRequest:
+      type: object
+      required: [amount_millis]
+      properties:
+        amount_millis: { type: integer, format: int64, minimum: 1, description: 充值金额（毫分，> 0）；先抵应收、余量入余额 }
+        request_key: { type: string, nullable: true, maxLength: 64, description: 幂等键（org 作用域）；重复请求返回原结果且不二次入账 }
+        memo: { type: string, nullable: true, maxLength: 200 }
+    OrganizationWalletDebitRequest:
+      type: object
+      required: [amount_millis]
+      properties:
+        amount_millis: { type: integer, format: int64, minimum: 1, description: 扣款金额（毫分，> 0）；balance < amount ⇒ 409 }
+        request_key: { type: string, nullable: true, maxLength: 64, description: 幂等键（org 作用域） }
+        memo: { type: string, nullable: true, maxLength: 200 }
+    OrganizationLedgerEntry:
+      type: object
+      required: [id, kind, amount, balance_after, receivables_after, created_at]
+      description: >-
+        组织资金流水行（`org_balance_logs`）。`kind` 是**形状**词表（DB 只兜形状
+        CHECK，词表收敛在 Go 常量）：admin_credit/admin_debit/write_off/
+        transfer_in/transfer_out/settle_arrears/budget_reset。`amount` 是**非负
+        绝对值**，方向由 kind 编码。
+      properties:
+        id: { type: integer, format: int64 }
+        kind:
+          type: string
+          enum: [admin_credit, admin_debit, write_off, transfer_in, transfer_out, settle_arrears, budget_reset]
+        amount: { type: integer, format: int64, description: 非负绝对值（毫分；direction 由 kind 编码） }
+        balance_after: { type: integer, format: int64 }
+        receivables_after: { type: integer, format: int64 }
+        covered: { type: integer, format: int64, nullable: true, description: 仅 settle_arrears：本批实际覆盖额（delta - shortfall） }
+        last_usage_id: { type: integer, format: int64, nullable: true, description: 仅 settle_arrears：本批最大 usage id（按区间重放归属） }
+        request_key: { type: string, nullable: true }
+        actor_id: { type: integer, format: int64, nullable: true, description: 操作者 user_id（0/静态 admin token = null） }
+        memo: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+    OrganizationLedgerResponse:
+      type: object
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationLedgerEntry' }
+    OrganizationMemberFunds:
+      type: object
+      required: [org_id, user_id, use_org_balance, fallback_personal, spend_limit_millis, spend_used_millis]
+      description: >-
+        成员资金事实（`org_members` 的资金面列）。额度两态：`spend_limit_millis`
+        = 0 表示不限、> 0 表示上限；没有组织级默认额度、没有继承（K8）。
+      properties:
+        org_id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        use_org_balance: { type: boolean, description: true = 该成员用组织共享余额付款（默认 false = 个人余额） }
+        fallback_personal: { type: boolean, description: true = 组织不可用（禁用/无钱包/余额<=0/额度用尽）时回落个人余额；false = 直接 402 }
+        spend_limit_millis: { type: integer, format: int64, minimum: 0, description: 额度上限（毫分；0 = 不限） }
+        spend_used_millis: { type: integer, format: int64, minimum: 0, description: 已累计消费（毫分；org 车道结算时累加；额度重置清零） }
+    OrganizationMemberFundsPatch:
+      type: object
+      description: 三态（缺省 = 不改）。写 spend_limit_millis = 0（改为不限）时服务端**同时清零** spend_used_millis。
+      properties:
+        use_org_balance: { type: boolean, nullable: true }
+        fallback_personal: { type: boolean, nullable: true }
+        spend_limit_millis: { type: integer, format: int64, minimum: 0, nullable: true }
+    OrganizationMemberBudgetResetResponse:
+      type: object
+      required: [org_id, user_id, prev_used_millis]
+      properties:
+        org_id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        prev_used_millis: { type: integer, format: int64, description: 重置前累计已用额（毫分；审计行 amount 记此值） }

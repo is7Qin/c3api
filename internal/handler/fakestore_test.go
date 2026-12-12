@@ -2079,6 +2079,10 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		orgMembers:    cloneOrgMemberMap(f.orgMembers),
 		orgAssigns:    cloneOrgAssignMap(f.orgAssigns),
 		orgReplaceErr: f.orgReplaceErr,
+		// 组织资金轴（P3）：钱包/台账/成员资金事实同事务暂存。
+		orgWallets:     cloneOrgWalletMap(f.orgWallets),
+		orgLedger:      cloneOrgLedgerMap(f.orgLedger),
+		orgFundMembers: cloneOrgFundMemberMap(f.orgFundMembers),
 		// 授予面（assignment 替换循环入事务）
 		assign:     cloneAssignMap(f.assign),
 		assignMult: maps.Clone(f.assignMult),
@@ -2096,6 +2100,7 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 	}
 	f.codes, f.uses, f.users, f.temps, f.orders, f.nextID = tx.codes, tx.uses, tx.users, tx.temps, tx.orders, tx.nextID
 	f.orgMembers, f.orgAssigns = tx.orgMembers, tx.orgAssigns
+	f.orgWallets, f.orgLedger, f.orgFundMembers = tx.orgWallets, tx.orgLedger, tx.orgFundMembers
 	f.balanceLogs = tx.balanceLogs
 	f.assign, f.assignMult = tx.assign, tx.assignMult
 	f.accs, f.accExts, f.accGroups = tx.accs, tx.accExts, tx.accGroups
@@ -2205,6 +2210,10 @@ type fakeTx struct {
 	// orgReplaceErr 注入组织替换写错误（handler 用例只验状态码映射；真实仓储的
 	// 23505/23503→ErrConflict 由 repository 的 PG 门禁钉住）。
 	orgReplaceErr error
+	// 组织资金轴暂存（P3；提交写回 fakeStore、回滚丢弃）。
+	orgWallets     map[int64]*domain.OrgWallet
+	orgLedger      map[int64][]*domain.OrgBalanceLog
+	orgFundMembers map[int64]map[int64]*domain.OrgFundMember
 	// mgmtKeys 管理 API key 暂存（创建随外层事务提交/回滚，spec 2026-10-09）。
 	mgmtKeys map[int64]*domain.ManagementKey
 	// balanceLogs 余额变动记录暂存（提交/回滚同 WithTx）。

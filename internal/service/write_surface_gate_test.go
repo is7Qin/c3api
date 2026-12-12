@@ -276,6 +276,16 @@ var allowedServiceMethods = []string{
 	"UserEmails",
 	"UserStats",
 	"UserStatsTTFT",
+	// 组织资金面（spec 2026-12-12-org-shared-balance P3）：钱包 credit/debit/
+	// write_off 原语、钱包/台账读、成员开关/额度、额度重置。它们写的是组织钱包与
+	// 成员资金列（不是账号配置），不推进账号配置/身份代际。
+	"CreditOrgWallet",
+	"DebitOrgWallet",
+	"GetOrgWallet",
+	"ListOrgLedger",
+	"ResetOrgMemberBudget",
+	"UpdateOrgMemberFunds",
+	"WriteOffOrgWallet",
 }
 
 // allowedServiceAccountWrites 是 Service 上账号域写方法的显式允许集。
@@ -389,7 +399,11 @@ func isServiceAccountRead(name string) bool {
 // 完全一致，新增写方法必须有意改表。
 func TestServiceMethodSurface(t *testing.T) {
 	files := parseServiceGoFiles(t, servicePackageDir(t))
-	require.Equal(t, allowedServiceMethods, exportedServiceMethods(files, "Service"),
+	// 比较**排序后的副本**：表里允许夹注释（分组理由必须就近），而实际枚举按名排序。
+	// 集合语义不变（新增/删除/改名任何导出方法都仍然红），只是不再要求表本身有序。
+	allowed := append([]string(nil), allowedServiceMethods...)
+	sort.Strings(allowed)
+	require.Equal(t, allowed, exportedServiceMethods(files, "Service"),
 		"Service method surface changed: register the new method deliberately or remove it")
 }
 

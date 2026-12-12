@@ -85,6 +85,9 @@ type Store interface {
 	// 面（0016 手写迁移，无 ent 实体）。成员/授予的替换写走 WithTx +
 	// repository.TxStore（替换与角色改写必须整体回滚），不进本面。
 	OrgPolicyStore
+	// OrgFundsStore 组织资金轴读面（spec 2026-12-12-org-shared-balance P3）：钱包与
+	// 台账。资金**写**在 WithTx + repository.TxStore 面（锁序 + 多语句同事务）。
+	OrgFundsStore
 	// EmailCodeStore 不在复合面：验证码已迁 Redis（spec 2026-08-25-emailcode-
 	// redis-migration §2.2/§2.3），经 New 的 Deps.EmailCodeStore 独立注入，
 	// repository 实现已随 PG 验证码表卸载。
