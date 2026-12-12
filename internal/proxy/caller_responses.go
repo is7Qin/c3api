@@ -130,10 +130,12 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					ms := time.Since(start).Milliseconds()
 					ttft = &ms
 				}
-				// 协议用量：仅 response.completed 帧携带 usage（Completed 口径 =
-				// data.type 或 event 名；空行门**不**作用于 token——#35 截断末帧
-				// token 照计，故 Completed 在分类器的空行门之前计算）。
-				if info.Completed {
+				// 协议用量：**终态**帧携带 usage（`completed` 或 `incomplete`——
+				// info.usageTerminal()，spec backlog-behavior-fixes S2）。
+				// Completed / Incomplete 口径 = data.type 或 event 名；空行门**不**
+				// 作用于 token（#35 截断末帧 token 照计，故两者都在分类器的空行门
+				// 之前计算）。复用 info 的判定 ⇒ 不再重新分类一次裸字节。
+				if info.usageTerminal() {
 					if t, ok := responsesCompletedUsage(ev.Data); ok {
 						it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 					}

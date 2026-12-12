@@ -59,8 +59,9 @@ type wsRelayTransport interface {
 //     车道的 request_patch 帧 hook 即挂此处（仅 response.create 帧 body patch，
 //     spec §7.2；response.cancel 等控制帧原样）。codex/BPS 车道显式 nil。
 //   - frameHook：上游→客户端方向，**读帧成功后、usage 嗅探
-//     （sniffResponsesCompletedUsage）与 client.Write 之前调用**——codex 路径的
-//     判死帧 FatalAuth 钩子即挂此处（客户端写失败时判死帧仍触发 FatalAuth）。
+//     （responsesTerminalUsage / info.usageTerminal）与 client.Write 之前调用**——
+//     codex 路径的判死帧 FatalAuth 钩子即挂此处（客户端写失败时判死帧仍触发
+//     FatalAuth）。
 func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrameHook func([]byte) []byte, frameHook func([]byte), r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, firstTyp websocket.MessageType, first []byte) (handled bool, fwErr error) {
 	// first == nil：首个客户端帧**已由调用方转发**（codex 分支的"首帧判死预读"
 	// 需要先转发再预读——上游只有收到 create 才会回第一帧；见 wsAttempt）。
@@ -297,26 +298,33 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			// 净亏。删掉它不改变判定：分类器要求顶层 type 的**裸字节**等于
 			// response.completed，成立即意味着这 18 字节在帧内出现 ⇒ 预筛恒真。
 			//
-			// 轮边界 = **当前轮已 completed 且收到 response.created**——每轮真正的
+			// 轮边界 = **当前轮已到终态且收到 response.created**——每轮真正的
 			// 开始必然伴随上游的 created 帧（带新 response id），不是任意帧：
 			//   - 本轮 Open → CompletedWith/WithoutUsage，**当场结算本轮**（轮边界只
 			//     做「取常量 + 一次 INSERT 入队 + 一次内存扣减」）；
 			//   - 本轮已是 Completed* ⇒ 同一轮的第二个终态帧 = 协议违规，
 			//     InvalidDuplicate：只 Warn、不结算、不写行（§6.2.2）；
-			//   - completed 之后的**非 created 杂帧**（response.done /
+			//   - 终态之后的**非 created 杂帧**（response.done /
 			//     output_item.done / 心跳型事件 / 回声…）= 本轮的收尾帧，**不翻轮**：
 			//     否则会开出一个从未真正开始的空轮，收尾时给它写一条
 			//     error_type=none / 200 的假成功行（进 usage_logs、虚增
 			//     request_count，BillingCapture 开启时还白扣一条零价行）；
-			//   - completed 之后的 response.created = 下一轮起点 ⇒ 翻轮（起点前移、
+			//   - 终态之后的 response.created = 下一轮起点 ⇒ 翻轮（起点前移、
 			//     用量/帧数清零）。正常轮开始时 created 也会到达，但那时
 			//     cur.completed() 为 false，不会误 roll。
 			// 杂帧照旧 1:1 透传，只是记账仍归本轮。
 			// 只在 up-loop 内写，编排在 `<-upLoopDone` 之后读（close 建
 			// happens-before），与 upPayloadErr 同款纪律。
-			completed := kind == respFrameCompleted
-			if completed {
-				if cur.observeCompleted(p, f, sel) {
+			// 轮终态 = usage 口径的终态：completed **或** incomplete（S2）。
+			// `response.incomplete` 是合法的一轮（max_output_tokens / content_filter
+			// 截断），它带的 usage 是这一轮**唯一**的用量——只认 completed 就是
+			// 把整轮记成 RoundAborted 失败行（token 全丢、客户端已正常收流）。
+			// `failed` 仍**不算**轮终态：失败轮保持 RoundOpen ⇒ 连接收尾时落
+			// RoundAborted（RoundAborted 语义未变，S2 只把 incomplete 从失败侧
+			// 挪到成功侧）。
+			roundTerminal := kind.usageTerminal()
+			if roundTerminal {
+				if cur.observeTerminal(p, f, sel) {
 					p.settleRound(relayCtx, cur, sel, reqModel, groupID)
 				}
 			} else if cur.completed() && kind == respFrameCreated {
@@ -488,10 +496,12 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 // （spec §4.10；本函数不再被生产代码调用），保留为**等价性 oracle** 与既有调用
 // 点/测试的判据（responses_frame_test.go 逐项对照）。
 //
-// 不复用 sniffResponsesCompletedUsage：它的 ok 是"是 completed 帧**且**解析到
-// usage"（usage_extract.go:111-126）——无 usage 的 completed 会返 false，挂它
-// 等于把清零条件收窄成"带 usage 的 completed"。这里照抄它 :117-119 的两道守卫
-// （ok/越界/首字节必须是引号），否则非字符串值时 data[start+1:end-1] 会越界。
+// 不复用 responsesTerminalUsage：它的 ok 是
+// "是终态帧**且**解析到 usage"——无 usage 的终态帧会返 false，挂它等于把清零条件
+// 收窄成"带 usage 的终态"。这里自己走 scanKeyValue 的两道守卫（ok/越界/首字节必须
+// 是引号），否则非字符串值时 data[start+1:end-1] 会越界。**本方向只管 completed**
+// （oracle 语义冻结）：`incomplete` 的清算口径是 usage 面（kind.usageTerminal），
+// 不是这个错误清零 oracle。
 func isResponsesCompleted(data []byte) bool {
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
 	if !ok || start >= len(data) || data[start] != '"' {

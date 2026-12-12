@@ -737,27 +737,36 @@ func TestResponsesWSDial5xxNormalized(t *testing.T) {
 	require.Equal(t, "upstream rejected", *lg.ErrorMessage, "错误文本 = 上游 body message")
 }
 
-// --- unit：completed 嗅探（热路径纪律，与 usage_extract.go 单实现共用） ---
+// --- unit：终态 usage 嗅探（热路径纪律，与 usage_extract.go 单实现共用） ---
 
-func TestSniffResponsesCompletedUnified(t *testing.T) {
+func TestResponsesTerminalUsageUnified(t *testing.T) {
 	// 命中：completed 帧完整 usage → 5 计数正确
-	u, ok := sniffResponsesCompletedUsage([]byte(responsesWSCompletedFrame))
+	u, ok := responsesTerminalUsage([]byte(responsesWSCompletedFrame))
 	require.True(t, ok)
 	require.Equal(t, usageTuple{it: 2, ot: 5, cr: 1, cc: 3}, u, "it'=线上 input 6−cached 1−cache_write 3（归一后）；total 由 buildLog 合成")
 
 	// 未命中：流式中间帧零解析直转
-	_, ok = sniffResponsesCompletedUsage([]byte(`{"type":"response.output_text.delta","delta":"hi"}`))
+	_, ok = responsesTerminalUsage([]byte(`{"type":"response.output_text.delta","delta":"hi"}`))
 	require.False(t, ok)
 
-	// 非 completed 帧：顶层 type 精确判定——正文/嵌套对象含 "response.completed"
+	// 非终态帧：顶层 type 精确判定——正文/嵌套对象含 "response.completed"
 	// 也不命中（无子串预筛，杜绝误命中）。
-	u, ok = sniffResponsesCompletedUsage([]byte(`{"type":"response.output_text.delta","delta":"hi","meta":{"type":"response.completed"}}`))
+	u, ok = responsesTerminalUsage([]byte(`{"type":"response.output_text.delta","delta":"hi","meta":{"type":"response.completed"}}`))
 	require.False(t, ok)
 	require.Zero(t, u, "ok=false 返回零值元组（调用方不更新）")
 
-	// completed 帧但 usage 缺失（error 终态形状）→ ok=false 不更新（调用方保留
+	// **incomplete 命中**（S2）：WS 裸 data 帧（无 event 行）同样按终端 usage 采。
+	u, ok = responsesTerminalUsage([]byte(`{"type":"response.incomplete","response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":6,"output_tokens":5,"input_tokens_details":{"cached_tokens":1,"cache_write_tokens":3}}}}`))
+	require.True(t, ok, "incomplete 帧必须命中（截断轮的唯一用量）")
+	require.Equal(t, usageTuple{it: 2, ot: 5, cr: 1, cc: 3}, u)
+
+	// **failed 不命中**：帧体也带 response.usage，但失败轮记账走错误行。
+	_, ok = responsesTerminalUsage([]byte(`{"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":6,"output_tokens":5}}}`))
+	require.False(t, ok, "failed 不得按正常用量计费")
+
+	// 终态帧但 usage 缺失（error 终态形状）→ ok=false 不更新（调用方保留
 	// 此前值，不用零值覆盖——统一 missing 语义）。
-	u, ok = sniffResponsesCompletedUsage([]byte(`{"type":"response.completed","response":{"id":"r"}}`))
+	u, ok = responsesTerminalUsage([]byte(`{"type":"response.completed","response":{"id":"r"}}`))
 	require.False(t, ok)
 	require.Zero(t, u)
 }

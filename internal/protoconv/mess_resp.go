@@ -281,6 +281,8 @@ func (m *StreamMapper) stopBlock(index int64) []byte {
 //	response.function_call_arguments.delta → content_block_delta(input_json_delta)
 //	response.function_call_arguments.done  → content_block_stop(同一 content index)
 //	response.completed               → message_delta（stop_reason + 按 P1-3 换算的 usage）
+//	response.incomplete              → **同一条收尾路径**（S2）：stop_reason 由
+//	                                  response.status/incomplete_details.reason 决定（max_tokens 等）
 //	                                  + message_stop；未收尾的 thinking 块补 stop
 //	response.failed                  → error 事件（无 error 时 message 为空字符串）
 //	其余 → 丢弃
@@ -487,16 +489,35 @@ func (m *StreamMapper) mapRespToMess(name string, data []byte) ([]byte, bool) {
 			return f, false
 		}
 		return nil, true
-	case "response.completed":
+	}
+	// 终态事件：判据唯一在 `RespSourceTerminal`（S2），本文件不写字面量。
+	// completed 与 **incomplete 同一条收尾路径**（`content_block_stop` 兜底 +
+	// message_delta + message_stop）：差别只在 stop_reason——由帧体
+	// `response.status` / `incomplete_details.reason` 决定（`respToMessStopReason`
+	// 已含 incomplete 分支）。漏认 incomplete = 截断轮客户端拿不到 message_stop
+	// 与该轮 usage（只能等连接关闭）。
+	status := RespSourceTerminal(name)
+	switch status {
+	case RespSourceCompleted, RespSourceIncomplete:
 		if m.done {
 			return nil, true
 		}
 		m.done = true
 		var reason string
 		usage := respUsageToMess(nil)
-		if resp, ok := ev["response"].(map[string]any); ok {
+		resp, hasResp := ev["response"].(map[string]any)
+		if hasResp {
 			usage = respUsageToMess(resp)
 			reason = respToMessStopReason(resp)
+		}
+		// 停因（S2）：**事件名** `response.incomplete` 是权威终态的载体——帧体
+		// 漏写 status 的非规范上游也不许退化成 end_turn（截断轮必须给
+		// max_tokens / refusal 等停因）。帧体 status 已命中时上面那行即同值。
+		if status == RespSourceIncomplete {
+			if bodyStatus, _ := str(resp, "status"); bodyStatus != "incomplete" {
+				r, _ := str(mapOrEmpty(resp["incomplete_details"]), "reason")
+				reason = messStopFromIncomplete(r)
+			}
 		}
 		f := m.closeOpenBlocks() // 兜底：上游未发 *␣*.done 时补 stop（全部块类型）
 		f = append(f, EncodeFrame("message_delta", map[string]any{
@@ -505,7 +526,7 @@ func (m *StreamMapper) mapRespToMess(name string, data []byte) ([]byte, bool) {
 			"usage": usage,
 		})...)
 		return append(f, EncodeFrame("message_stop", map[string]any{"type": "message_stop"})...), false
-	case "response.failed":
+	case RespSourceFailed:
 		if m.done {
 			return nil, true
 		}
