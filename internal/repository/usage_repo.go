@@ -299,7 +299,16 @@ func (r *UsageRepo) QueryUsages(ctx context.Context, q UsageQuery) ([]*domain.Us
 			Billed:                     row.Billed,
 			SupplierEarnMillis:         row.SupplierEarnMillis,
 			SupplierCredited:           row.SupplierCredited,
-			CreatedAt:                  row.CreatedAt,
+			// 付款主体出生快照（spec 2026-12-12-org-shared-balance §4.3/§5，K2）：
+			// ent 行 → domain 行的**显式读面映射**。漏映射 = 报表/对账/徽标静默拿到
+			// nil（无编译错、无查询错误——同 0015 两列的历史教训），所以必须有真库
+			// 回填锚（pg_usage_payer_test.go 的 TestUsageLogPayerReadBackPG）。
+			//
+			// 这是**投影不是写点**：值原样来自该行出生时刻定态（proxy.logWithCtx 是
+			// 唯一出生写点，K2）；读面只搬运，绝不重解析/重判 payer 归属。
+			PayerKind: row.PayerKind,
+			PayerID:   row.PayerID,
+			CreatedAt: row.CreatedAt,
 		}
 		l.GroupID = logValueOrZero(row.GroupID)
 		l.AccountID = logValueOrZero(row.AccountID)

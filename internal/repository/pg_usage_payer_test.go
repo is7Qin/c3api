@@ -148,6 +148,49 @@ func TestUsageLogPayerBirthWritePathPG(t *testing.T) {
 	}
 }
 
+// TestUsageLogPayerReadBackPG 读面回填锚（momus FG1 缺测）：QueryUsages 必须把 ent
+// 行的 payer_kind/payer_id 显式映射回 domain.UsageLog。
+//
+// 漏映射是**静默 nil**——没有编译错、没有查询错误：写面值已经落库，读面却丢掉，
+// P3 的报表/对账/`payer_is_org` 徽标一旦读它就会把组织付款记成个人付款（或反过来
+// 读不到）。本用例用两条真库行钉住两个方向：
+//   - org 行（P2 写面产不出来 ⇒ payerOrgRow 直插 'org'/7）⇒ 读回 ("org", 7)；
+//   - 个人行（InsertBatch 出生行，两列 NULL）⇒ 读回 (nil, nil)。
+//
+// 变异验证：删掉 QueryUsages 的 PayerKind/PayerID 两行映射 ⇒ 本用例红（org 行读回
+// nil）。
+func TestUsageLogPayerReadBackPG(t *testing.T) {
+	repos := newPGRepos(t)
+	ctx := context.Background()
+
+	orgID := payerOrgRow(t, 1, "payer-read-org", 130)
+	seedUnbilled(t, repos, logFor(1, "payer-read-personal"))
+
+	rows, err := repos.QueryUsages(ctx, repository.UsageQuery{UserID: 1, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 2, "同一用户的两行都必须被读面返回")
+
+	byRequestID := make(map[string]*domain.UsageLog, len(rows))
+	for _, row := range rows {
+		byRequestID[row.RequestID] = row
+	}
+
+	// ① org 行：两列必须原样回填（值域与写入值逐字相等）。
+	org, ok := byRequestID["payer-read-org"]
+	require.True(t, ok, "org 行必须被 QueryUsages 返回")
+	require.Equal(t, orgID, org.ID)
+	require.NotNil(t, org.PayerKind, "读面必须回填 payer_kind（漏映射 = 静默 nil）")
+	require.Equal(t, "org", *org.PayerKind)
+	require.NotNil(t, org.PayerID, "读面必须回填 payer_id（漏映射 = 静默 nil）")
+	require.Equal(t, int64(7), *org.PayerID)
+
+	// ② 个人行：两列 NULL ⇒ domain 两字段 nil（不是空串/0——NULL 与零值不可混）。
+	personal, ok := byRequestID["payer-read-personal"]
+	require.True(t, ok, "个人行必须被 QueryUsages 返回")
+	require.Nil(t, personal.PayerKind, "个人付款行 payer_kind 必须读回 nil")
+	require.Nil(t, personal.PayerID, "个人付款行 payer_id 必须读回 nil")
+}
+
 // TestUsageLogPayerBootstrapColumnsPG 自举组（**只服务测试夹具/生成器**）必须产出
 // 0017 的两列：两条路径（分区 bootstrap 建表 / DROP SCHEMA 后普通表→重建）都要有，
 // 类型与可空性对齐 0017 迁移（varchar(8) NULL / bigint NULL）。
@@ -195,4 +238,3 @@ SELECT data_type, is_nullable FROM information_schema.columns
 	require.Nil(t, k, "自举重建后出生行 payer_kind 仍 NULL")
 	require.Nil(t, p, "自举重建后出生行 payer_id 仍 NULL")
 }
-
