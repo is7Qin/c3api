@@ -109,6 +109,12 @@
   到 17 的原因。列集锚：`internal/db/migrate` 的
   `TestUsageLogEntColumnsCoveredByMigrations`（`usageLogAddColumnsMigrations={15,17}`
   并集双向）与 `TestUsageLogBootstrapAltersMatchMigrations`（逐版本分组）。
+- **结算车道按 payer 正面白名单取批**（K7）：`settleBalanceSQL` / `settleFefoSQL` 的
+  batch 谓词都有 `payer_kind IS NULL`——用户两车道只结算个人付款行，组织付款行属 P3
+  的独立 org 车道。**不要**改成 `IS DISTINCT FROM 'org'`：新 kind 出现时必须显式决定
+  归属，宁滞留未结算也不错扣成员个人余额。`billableSQL` / 零价扫（`FetchUnbilledBatch`
+  + `MarkBilledBulk`，按 `cost<=0` 过滤）不动。标记守卫 `requireAllMarked(batch, marked)`
+  是两车道**共用唯一实现**（`errConcurrentMark`），P3 的 org 车道复用同一守卫。
 - 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents`。
 - **价格种子只 INSERT + `ON CONFLICT (model) DO NOTHING`**（`EnsureCodexSearchSeed`、
   `EnsureToolCallPriceSeeds`）：保留键（`codex-search` / `web_search` / `file_search` /

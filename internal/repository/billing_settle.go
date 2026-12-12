@@ -51,6 +51,20 @@ const billingSyncCommitOffSQL = `SET LOCAL synchronous_commit TO off`
 // 重放恰扣一次。
 var errConcurrentMark = errors.New("billing: concurrent mark detected")
 
+// requireAllMarked 结算语句标记守卫（**单一实现**，两车道共用；K7 冻结契约：
+// P3 的 org 车道复用同一守卫）：标记行数必须等于取批行数，否则说明同批行已被
+// 他方消费者抢先标记（EPQ 重评跳过）——整事务回滚 + errConcurrentMark，让本批
+// 下周期重放恰扣一次。返回的 res 仍原样返回（调用方在错误里带上计数语义）。
+//
+// 抽成具名函数而不是留在 runSettleStmt 内联：P3 的 org 车道是独立语句 + 独立
+// 执行函数，"marked==batch" 一旦出现第二份实现，两车道的锁丢失防御就分叉了。
+func requireAllMarked(batch, marked int64) error {
+	if marked != batch {
+		return fmt.Errorf("%w: marked %d/%d rows in settle stmt", errConcurrentMark, marked, batch)
+	}
+	return nil
+}
+
 // SettleBalanceBatch Balance 车道结算一个窗口（≤limit 行，余额-only 用户）：
 // 单语句单事务原子完成 取批→条件扣→透支补刀→标记。桶谓词 COALESCE(user_id,0)
 // % k = bucket（桶级并行——K 由调用方编排层给定，本包保持 policy-free；
@@ -169,8 +183,8 @@ func settleEnt(ctx context.Context, drv dialect.Driver, limit, k, bucket int, sq
 }
 
 // runSettleStmt 结算语句编排（两载体单一实现）：sync_commit 让渡 → 执行（args =
-// [limit, k, bucket]——桶谓词占位 $2/$3）→ 扫描 → marked==batch 计数
-// 比对守卫（不齐 = 他方消费者已抢标同批行 → errConcurrentMark 使整事务回滚）。
+// [limit, k, bucket]——桶谓词占位 $2/$3）→ 扫描 → requireAllMarked 计数比对守卫
+// （不齐 = 他方消费者已抢标同批行 → errConcurrentMark 使整事务回滚）。
 func runSettleStmt(ctx context.Context, exe settleTx, sqlText string, limit, k, bucket int) (domain.SettlementSummary, error) {
 	if _, err := exe.ExecAffected(ctx, billingSyncCommitOffSQL, nil); err != nil {
 		return domain.SettlementSummary{}, fmt.Errorf("set synchronous_commit off: %w", err)
@@ -183,8 +197,8 @@ func runSettleStmt(ctx context.Context, exe settleTx, sqlText string, limit, k, 
 	if err != nil {
 		return domain.SettlementSummary{}, err
 	}
-	if res.Marked != res.BatchRows {
-		return res, fmt.Errorf("%w: marked %d/%d rows in settle stmt", errConcurrentMark, res.Marked, res.BatchRows)
+	if err := requireAllMarked(res.BatchRows, res.Marked); err != nil {
+		return res, err
 	}
 	return res, nil
 }

@@ -19,10 +19,16 @@ package repository
 // 定向余额对（Balances.Set 预检新鲜度）。batch 谓词 = NOT billed + billableSQL
 // （与 forward.go:463 逐字对应，见 billable_sql.go）+ cost > 0（零价行由
 // sweepZeroCost 纯标记退出索引，不走结算车道）。
+//
+// payer_kind IS NULL 是**正面白名单**（spec 2026-12-12-org-shared-balance §3 K7）：
+// 用户车道只结算个人付款行；组织付款行（payer_kind='org'）由 P3 的独立 org 车道
+// 消费。写成 `IS DISTINCT FROM 'org'` 会让将来任何第三个 kind 静默落进用户车道
+// （扣成员个人余额）——新 kind 出现时必须显式决定归属，宁滞留不错扣。
 const settleBalanceSQL = `WITH batch AS (
 	SELECT id, COALESCE(user_id, 0) AS uid, cost
 	FROM usage_logs
 	WHERE NOT billed AND ` + billableSQL + ` AND cost > 0
+		AND payer_kind IS NULL
 		AND COALESCE(user_id, 0) % $2 = $3
 		AND COALESCE(user_id, 0) NOT IN (
 			SELECT user_id FROM temp_balances
@@ -83,10 +89,12 @@ ORDER BY 1`
 // cum，边界部分扣公式失真（少扣差额误入余额），ROWS 帧逐行累加消除并列歧义。
 // spill>0 用户进余额条件扣→透支补刀→幽灵隔离，链形与 Balance 车道同构；
 // Σdrawn 一致性结构性成立（spill 由实际 drawn 推导，条件扣丢行自动并入 spill）。
+// batch 谓词与 Balance 车道逐字同谱系：payer_kind IS NULL 正面白名单（见上）。
 const settleFefoSQL = `WITH batch AS (
 	SELECT id, COALESCE(user_id, 0) AS uid, cost
 	FROM usage_logs
 	WHERE NOT billed AND ` + billableSQL + ` AND cost > 0
+		AND payer_kind IS NULL
 		AND COALESCE(user_id, 0) % $2 = $3
 		AND COALESCE(user_id, 0) IN (
 			SELECT user_id FROM temp_balances
