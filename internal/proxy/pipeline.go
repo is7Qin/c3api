@@ -233,7 +233,7 @@ func applyPassthroughHeader(w http.ResponseWriter, then domain.RuleThen, hdr htt
 // precheckPrice(开关) → attempt.call → 分类（429 MarkResult / 5xx、0
 // MarkResult / 4xx finish+透传）→ Release → attempted 防呆 → 尾部计划推进
 // （最后一轮不预选——防并发槽泄漏）→ 耗尽记录（et 分类 + recordLog + 防呆释
-// 放）→ sink.writeExhausted。任一终态（handled/4xx/499/预检失败）已收尾，
+// 放）→ sink.writeExhausted{Body,Generic}。任一终态（handled/4xx/499/预检失败）已收尾，
 // 返回即请求结束。format 用于记录（客户端协议——WS 现状 sel.Format 与
 // format 恒等，统一用 format）。precheck=false 跳过缺价预检（search——现状
 // 无预检语义）。
@@ -360,8 +360,16 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			lastOrdinal = attempt.Ordinal
 			exhaustSel = sel
 		}
-		var terminate bool
-		lastErrMsg, terminate = p.classifyFailoverAttempt(w, r, format, reqID, groupID, start, reqModel, mapped, sel, attempt, code, respBody, hdr, callErr, st, sink)
+		// classify 的返回文本属于**本跳**：哨兵跳的文本是哨兵自己的 err.Error()
+		// （"count tokens unsupported by upstream template"），**不是**上游事实。
+		// 让它进 lastErrMsg 会污染耗尽面两处（A/B 三裁阻塞 1）：`writeFailoverExhausted`
+		// 的规则匹配（`error_message_contains` 类规则会按哨兵文本裁定）与落库的
+		// `err_logs.error_message`（实测把真 5xx 的上游体改成哨兵文案 ⇒ 排障面造假）。
+		// 故只有非哨兵跳才更新 lastErrMsg；terminate 仍取返回值（哨兵恒 false）。
+		hopErrMsg, terminate := p.classifyFailoverAttempt(w, r, format, reqID, groupID, start, reqModel, mapped, sel, attempt, code, respBody, hdr, callErr, st, sink)
+		if !capabilityBoundary {
+			lastErrMsg = hopErrMsg
+		}
 		// attempt_logs 写点（唯一）：classify 之后、terminate 之前——这样落库的
 		// error_message 就是 classify 写进 err_logs/耗尽行的同一条文本（单一来源），
 		// 而终止分支（取消/fatal/4xx）也照样留下尝试明细。
