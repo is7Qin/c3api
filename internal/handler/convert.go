@@ -251,7 +251,11 @@ func multToNormal(v int) float64 { return httpface.MultBPToNormalValue(v) }
 
 // normalToMult 正常值 → 万分数（API 输入换算：1.5 → 15000；math.Round 消除
 // 浮点取整误差）。委托 httpface 共享实现。
-func normalToMult(v float64) int { return httpface.NormalToMultBP(v) }
+//
+// 返回 error 的唯一情形是「正但无法用 1bp 表示」（`0 < v < 0.0001`）：调用方必须
+// 冒泡成 400（7 个写面全部如此），**不得**忽略 error 或退回 NormalToMultBP（那会把
+// 0.00004 静默变成 0 = 免费）。
+func normalToMult(v float64) (int, error) { return httpface.NormalToMultBPChecked(v) }
 
 // apiMultiplierToMillis 生成类型倍率（正常值 *float64，nil = 未指定）→ 万分数
 // *int；越界（<0 或 >10）→ 错误（400 文案）。
@@ -262,7 +266,10 @@ func apiMultiplierToMillis(v *float64) (*int, error) {
 	if *v < 0 || *v > 10 {
 		return nil, errors.New("price_multiplier must be in [0, 10]")
 	}
-	m := normalToMult(*v)
+	m, err := normalToMult(*v)
+	if err != nil {
+		return nil, fmt.Errorf("price_multiplier: %w", err)
+	}
 	return &m, nil
 }
 
@@ -286,7 +293,10 @@ func apiMultiplierMap(in map[string]*float64) (map[int64]*int, error) {
 		if *v < 0 || *v > 10 {
 			return nil, fmt.Errorf("multipliers: price_multiplier must be in [0, 10] for id %d", id)
 		}
-		m := normalToMult(*v)
+		m, err := normalToMult(*v)
+		if err != nil {
+			return nil, fmt.Errorf("multipliers: id %d: %w", id, err)
+		}
 		out[id] = &m
 	}
 	return out, nil

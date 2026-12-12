@@ -601,7 +601,7 @@ type Account struct {
 	TemplateID        *int64     `json:"TemplateID,omitempty"`
 	UpdatedAt         *time.Time `json:"UpdatedAt,omitempty"`
 
-	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）
+	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	UpstreamCostMultiplier *float64 `json:"UpstreamCostMultiplier,omitempty"`
 	UpstreamKey            *string  `json:"UpstreamKey,omitempty"`
 
@@ -881,7 +881,7 @@ type AccountView struct {
 	TemplateID        *int64     `json:"TemplateID,omitempty"`
 	UpdatedAt         *time.Time `json:"UpdatedAt,omitempty"`
 
-	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）
+	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	UpstreamCostMultiplier *float64 `json:"UpstreamCostMultiplier,omitempty"`
 	UpstreamKey            *string  `json:"UpstreamKey,omitempty"`
 	Concurrency            *int64   `json:"concurrency,omitempty"`
@@ -1200,7 +1200,7 @@ type CodexOAuthImportBody struct {
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-oauth）
 	TemplateId int64 `json:"template_id"`
 
-	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）
+	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
 	UpstreamCostMultiplier *float64 `json:"upstream_cost_multiplier,omitempty"`
 }
 
@@ -1246,7 +1246,7 @@ type CodexPATImportBody struct {
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-pat）
 	TemplateId int64 `json:"template_id"`
 
-	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）
+	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
 	UpstreamCostMultiplier *float64 `json:"upstream_cost_multiplier,omitempty"`
 }
 
@@ -1475,7 +1475,7 @@ type GroupCreate struct {
 	Description *string `json:"description"`
 	Name        string  `json:"name"`
 
-	// PriceMultiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0）
+	// PriceMultiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	PriceMultiplier *float64 `json:"price_multiplier"`
 
 	// ProtocolConvert 协议转换方向集合（多方向并存，**同一客户端格式至多一个方向**——按 Client() 派生判定：chat 请求走 chat_to_*、anthropic 请求走 mess_to_*、resp 请求走 resp_to_*）。空数组/缺省 = off = 不转换；同客户端格式多方向（chat 对 / mess 对 / resp 对 / gemini 对任一并存）→ 400；方向尚未 GA（网关能力表三项未全真）→ 400。PUT 语义：缺省（null/省略）= 保持原值；显式空数组 = 清空既有方向
@@ -1892,7 +1892,7 @@ type PriceVariant struct {
 	TimeStart            *string   `json:"TimeStart"`
 	UpdatedAt            time.Time `json:"UpdatedAt"`
 
-	// Multiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）
+	// Multiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	Multiplier *float64 `json:"multiplier"`
 }
 
@@ -1912,7 +1912,7 @@ type PriceVariantUpsert struct {
 	CtxMin  *int64 `json:"ctx_min"`
 	DowMask *int   `json:"dow_mask"`
 
-	// Multiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）
+	// Multiplier 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	Multiplier           *float64 `json:"multiplier"`
 	Seq                  *int     `json:"seq,omitempty"`
 	ServiceTier          *string  `json:"service_tier"`

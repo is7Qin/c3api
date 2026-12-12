@@ -128,7 +128,12 @@ func (h *AdminAPI) PutPriceVariants(w http.ResponseWriter, r *http.Request, para
 			pv.TimeEnd = v.TimeEnd
 			pv.DowMask = v.DowMask
 			if v.Multiplier != nil {
-				m := normalToMult(*v.Multiplier)
+				m, err := normalToMult(*v.Multiplier)
+				if err != nil {
+					// 变体循环内也必须冒泡成 400（吞掉 = 该变体静默变免费）。
+					httpface.WriteErr(w, http.StatusBadRequest, "variants: "+err.Error())
+					return
+				}
 				pv.MultBP = &m
 			}
 			pv.SetInputPerM = usdToMillisPtr(v.SetInputPerM)

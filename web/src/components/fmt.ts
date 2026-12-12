@@ -110,55 +110,119 @@ export function commaList(items: string[] | undefined, max = 3): { text: string;
   return { text, full }
 }
 
-// 金额格式化（毫分）：后端计费以毫分为单位，1 USD = 100,000 毫分。
-// 空/0 → null，调用方统一显示 —（未计费路径 Cost 为 0/空，与真实 $0.0000 无法区分，直接省略）。
-const MILLI_CENTS_PER_USD = 100_000
-function usdText(c?: number | null): string | null {
-  if (c == null || c <= 0) return null
-  return `$${(c / MILLI_CENTS_PER_USD).toFixed(5)}`
+// —— 金额（最小单位 1e-9 USD）——
+//
+// 后端计费以「单位」为单位：1 USD = 1,000,000,000 单位（`internal/domain/money.go`
+// 的 `MoneyUnitsPerUSD`）。**这个常量是全前端唯一一份**：任何页面都不得再写
+// `1e5`/`100000`/`100_000` 之类换算——旧单位是毫分（1e-5 USD），×10000 之后旧字面量
+// 会静默把金额算小 10000 倍（余额 $1 显示成 $0.0001），而且不报错。
+//
+// 显示口径：9 位小数**去尾零**。5 位定点会把 `$6e-7`（1× 下 100 token × $0.0060/M 的
+// 真值）抹成 `$0.00000`，这正是本次要修的「小额归零」在前端的一半。
+const UNITS_PER_USD = 1_000_000_000
+const UNIT_DECIMALS = 9
+
+// 定点小数去尾零（整数位保留；`0.000000600` → `0.0000006`、`3.250000000` → `3.25`）。
+const trimZeros = (fixed: string): string => {
+  const trimmed = fixed.replace(/\.?0+$/, '')
+  return trimmed === '' || trimmed === '-' ? '0' : trimmed
 }
 
-// 计费成本：毫分 → USD 字符串，如 $3.25000 / $0.00001（5 位保 1 毫分可见）；空值或 0 显示 —。
+// 单位 → USD 数字串（9 位去尾零，不带 `$`）。
+export function unitsToUSDText(units: number): string {
+  return trimZeros((units / UNITS_PER_USD).toFixed(UNIT_DECIMALS))
+}
+
+// USD 金额 → 展示串（9 位去尾零，带 `$`）。*已经*是 USD 的量（API 边界换算过的统计面
+// 值、余额变动额）走这里——不要把 USD 浮点再当单位换算一次。
+export function fmtUSD(v: number): string {
+  return `$${trimZeros(v.toFixed(UNIT_DECIMALS))}`
+}
+
+// 计费成本：单位 → USD 串，如 $3.25 / $0.0000006；空值或 0 显示 —（未计费路径 Cost 为
+// 0/空，与真实的 $0 无法区分，直接省略）。
 export function formatCost(c?: number | null): string {
-  return usdText(c) ?? '—'
+  if (c == null || c <= 0) return '—'
+  return fmtUSD(c / UNITS_PER_USD)
 }
 
-// Key 额度（毫分 int64 ↔ USD 十进制字符串）。API 恒为整数毫分，UI 恒为 USD；
-// 转换只走十进制字符串 + 精确整数缩放，原始输入绝不先过 Number()。
-
-// 毫分 → USD 数字串（精确整数运算，无浮点除法）：125000 → "1.25000"。
-function quotaUsdDigits(millis: number): string {
-  const m = Math.trunc(millis)
-  return `${Math.floor(m / MILLI_CENTS_PER_USD)}.${String(m % MILLI_CENTS_PER_USD).padStart(5, '0')}`
-}
-
-// 毫分 → USD 展示串：100000 → "$1.00000"、0 → "$0.00000"（额度用量恒要展示，
-// 与 formatCost 的"0 显示 —"语义不同）。
-export function formatQuotaMillis(millis: number): string {
-  return `$${quotaUsdDigits(millis)}`
-}
-
-// 毫分 → USD 输入框预填（去尾零）：125000 → "1.25"、100000 → "1"、0 → "0"。
-export function quotaMillisToInput(millis: number): string {
-  return quotaUsdDigits(millis).replace(/\.?0+$/, '') || '0'
-}
-
-// USD 输入 → 毫分整数（int64 契约，JS 安全整数范围内）；非法返回 null（不提交）。
-// 只接受非负十进制串、最多 5 位小数；指数记法/Infinity/NaN/负数/空串全拒。
-// ≤5 位小数时 ×100000 是精确整数缩放，round-half-up 退化为无损精确乘法——
-// 正数不可能舍入为 0；缩放后超 Number.MAX_SAFE_INTEGER 拒绝。
-export function parseQuotaUSD(raw: string): number | null {
-  const m = /^(\d+)(?:\.(\d{1,5}))?$/.exec(raw.trim())
-  if (!m) return null
-  const millis = Number(m[1] + (m[2] ?? '').padEnd(5, '0'))
-  return Number.isSafeInteger(millis) ? millis : null
-}
-
-// USD 金额直接展示（API 已换算的统计面值，如 /stats、/overview 的 Cost/cost_usd）：
-// $3.25000；空值或 0 显示 —。与 formatCost（毫分语义）并存——两单位各有明确消费面。
+// USD 金额直接展示（API 已换算成 USD 的统计面值，如 /stats、/overview 的 Cost/cost_usd）：
+// $3.25 / $0.0000006；空值或 0 显示 —。
 export function formatUSD(c?: number | null): string {
   if (c == null || c <= 0) return '—'
-  return `$${c.toFixed(5)}`
+  return fmtUSD(c)
+}
+
+// 单价（单位/1M token 或 单位/单元）→ USD 串：≥$0.01 四位小数，否则六位，均去尾零。
+// 管理面与用户面日志页曾各写一份 `millis / 100000`（单位改成 1e-9 后会静默算小
+// 10000 倍），唯一实现在这里；`$0` 恒显示为 `$0`（免费价照常展示）。
+export function formatUnitPriceUSD(units: number): string {
+  const usd = units / UNITS_PER_USD
+  if (usd === 0) return '$0'
+  return `$${trimZeros(usd >= 0.01 ? usd.toFixed(4) : usd.toFixed(6))}`
+}
+
+// 每 M token 单价（单位/1M）→ `$0.0060/M`。
+export function formatPerMillionPriceUSD(units: number): string {
+  return `${formatUnitPriceUSD(units)}/M`
+}
+
+// 倍率（正常值 = bp/10000）：`×1`、`×1.5`、`×0.04`、`×0`（最多 4 位小数去尾零）。
+// **倍率与最小金额单位无关**——它是万分数 bp 的业务语义，别在这里乘/除 10000。
+// 唯一实现：pricing 变体、分组倍率（组选项/分组表单/用户分组）、账号成本倍率、
+// 路由候选表共用，避免出现 `×1.0`（把 0.04 显示成 `×0.0`）或多一份四舍五入。
+export function fmtMultiplier(m: number | null | undefined): string {
+  if (m == null) return ''
+  if (Number.isInteger(m)) return `×${m}`
+  return `×${trimZeros(m.toFixed(4))}`
+}
+
+// 倍率输入的最小非零步长 = 1bp（万分数一格）。与后端 `NormalToMultBPChecked` 同判据：
+// `0 < v < 0.0001` 无法用 bp 表示，提交后被 400 拒绝——前端**直接拦**，不做「四舍五入
+// 到 0」（那会把用户的 0.00004 静默变成免费）。
+export const MIN_MULTIPLIER_STEP = 0.0001
+export const MAX_MULTIPLIER = 10
+
+// 倍率输入（表单文本）→ 数字；空串/非法返回 null。判据唯一：
+// 允许 0（免费）与 [0.0001, 10]，其余（含 0 < v < 0.0001、>10、非数字）一律 null。
+export function parseMultiplierInput(raw: string): number | null {
+  const s = raw.trim()
+  if (s === '') return null
+  const n = Number(s)
+  if (!Number.isFinite(n) || n < 0 || n > MAX_MULTIPLIER) return null
+  if (n > 0 && n < MIN_MULTIPLIER_STEP) return null
+  return n
+}
+
+// Key 额度（单位 int64 ↔ USD 十进制字符串）。API 恒为整数单位，UI 恒为 USD；
+// 转换只走十进制字符串 + 精确整数缩放，原始输入绝不先过 Number()。
+
+// 单位 → USD 数字串（精确整数运算，无浮点除法）：1250000000 → "1.250000000"。
+function quotaUsdDigits(units: number): string {
+  const m = Math.trunc(units)
+  return `${Math.floor(m / UNITS_PER_USD)}.${String(m % UNITS_PER_USD).padStart(UNIT_DECIMALS, '0')}`
+}
+
+// 单位 → USD 展示串：1000000000 → "$1.000000000"、0 → "$0.000000000"（额度用量恒要
+// 展示全精度，与 formatCost 的"0 显示 —"语义不同）。
+export function formatQuotaMillis(units: number): string {
+  return `$${quotaUsdDigits(units)}`
+}
+
+// 单位 → USD 输入框预填（去尾零）：1250000000 → "1.25"、1000000000 → "1"、0 → "0"。
+export function quotaMillisToInput(units: number): string {
+  return trimZeros(quotaUsdDigits(units))
+}
+
+// USD 输入 → 单位整数（int64 契约，JS 安全整数范围内）；非法返回 null（不提交）。
+// 只接受非负十进制串、最多 9 位小数；指数记法/Infinity/NaN/负数/空串全拒。
+// ≤9 位小数时 ×1e9 是精确整数缩放，round-half-up 退化为无损精确乘法——
+// 正数不可能舍入为 0；缩放后超 Number.MAX_SAFE_INTEGER 拒绝。
+export function parseQuotaUSD(raw: string): number | null {
+  const m = /^(\d+)(?:\.(\d{1,9}))?$/.exec(raw.trim())
+  if (!m) return null
+  const units = Number(m[1] + (m[2] ?? '').padEnd(UNIT_DECIMALS, '0'))
+  return Number.isSafeInteger(units) ? units : null
 }
 
 // 每百万 token 价格：USD/1M tokens 正常值直接展示（API 边界已换算，内部存储毫分），

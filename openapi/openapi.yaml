@@ -4335,7 +4335,7 @@ components:
         health: { $ref: '#/components/schemas/AccountHealth' }
         LifecycleRevision: { type: integer, format: int64, description: "配置代际 C（客户端 CAS 令牌 + DB 变更水位）：每次写面落库无条件 +1；PATCH 以 If-Match 作前置条件（陈旧 → 412），recover 以 body expected_revision（陈旧 → 409）" }
         IdentityRevision: { type: integer, format: int64, description: "身份代际 K：仅身份类字段（template_id/base_url/upstream_key 及可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进" }
-        UpstreamCostMultiplier: { type: number, format: double, description: "采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）" }
+        UpstreamCostMultiplier: { type: number, format: double, description: "采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）" }
         CacheDomain: { type: string, nullable: true, description: "共享缓存域（null = 账号私有域；软亲和一致性哈希的域标识；写面 PATCH /accounts/{id} 的 cache_domain 字段）" }
         # 归属（spec 2026-10-09 §2.5）：只读回显当前归属（管理面列表可展示/清空入口依赖它）；
         # null = 平台自有；写面走 PATCH /accounts/{id} 的 supplier_user_id 字段。
@@ -4744,7 +4744,7 @@ components:
         # 与 max_concurrency 同款"仅创建生效"语义）。缺省 = 创建默认。
         enabled: { type: boolean, description: "可选：新建账号的管理面启停（缺省 true = 启用；仅新建行生效）" }
         cache_domain: { type: string, description: "可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）" }
-        upstream_cost_multiplier: { type: number, format: double, minimum: 0, maximum: 10, description: "可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）" }
+        upstream_cost_multiplier: { type: number, format: double, minimum: 0, maximum: 10, description: "可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））" }
         # 出口代理绑定（仅**新建行**生效，与 enabled/cache_domain 同款）：导入面没有
         # 「解绑」语义，故不是三态——缺省/0 = 直连，>0 = 绑定，<0 → 400 整批拒绝。
         # 谓词与创建面同源（spec-proxy-pool §3.6）：不可见/不可绑 → 404，整批一行不落库。
@@ -4768,7 +4768,7 @@ components:
         # 与 max_concurrency 同款"仅创建生效"语义）。缺省 = 创建默认。
         enabled: { type: boolean, description: "可选：新建账号的管理面启停（缺省 true = 启用；仅新建行生效）" }
         cache_domain: { type: string, description: "可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）" }
-        upstream_cost_multiplier: { type: number, format: double, minimum: 0, maximum: 10, description: "可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝）" }
+        upstream_cost_multiplier: { type: number, format: double, minimum: 0, maximum: 10, description: "可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））" }
         # 出口代理绑定（同上：仅新建行生效、非三态、谓词与创建面同源）。
         proxy_id: { type: integer, format: int64, description: "可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）" }
         supplier_user_id: { type: integer, format: int64, nullable: true, description: "保留：供应商面出现 ⇒ 400（归属恒为 JWT 本人；导入不分配归属）" }
@@ -5205,7 +5205,7 @@ components:
         name: { type: string }
         description: { type: string, nullable: true, description: 分组描述（可选）。POST：缺省/null = 空；PUT：缺省/null = 保持原值，显式空串 = 清空 }
         visibility: { $ref: '#/components/schemas/GroupVisibility' }
-        price_multiplier: { type: number, format: double, minimum: 0, maximum: 10, nullable: true, description: 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0） }
+        price_multiplier: { type: number, format: double, minimum: 0, maximum: 10, nullable: true, description: 价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与万分数换算——存储 15000 ↔ 显示 1.5）。缺省/null = 不设置（×1）；显式 0 = 免费组；PUT 显式写（含 0）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费） }
         protocol_convert:
           type: array
           items: { $ref: '#/components/schemas/GroupProtocolConvert' }
@@ -5519,6 +5519,8 @@ components:
           x-go-type-import: { path: github.com/oapi-codegen/nullable }
           x-go-type-skip-optional-pointer: true
         # 不可空标量（×0–×10，API 边界与 basis points 换算）：缺省 = 不变；null = 400。
+        # 非零值最小 0.0001（1bp）：0 < v < 0.0001 无法用 basis point 表示 → 400
+        # （不静默舍成 0 = 免费，spec money-unit-scale §S3.3）。
         upstream_cost_multiplier:
           x-omitempty: true
           type: number
@@ -5890,7 +5892,7 @@ components:
         TimeStart: { type: string, nullable: true }
         TimeEnd: { type: string, nullable: true }
         DowMask: { type: integer, nullable: true }
-        multiplier: { type: number, format: double, minimum: 0, maximum: 10, nullable: true, description: "价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）" }
+        multiplier: { type: number, format: double, minimum: 0, maximum: 10, nullable: true, description: "价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）" }
         SetInputPerM: { type: number, format: double, nullable: true }
         SetOutputPerM: { type: number, format: double, nullable: true }
         SetCacheReadPerM: { type: number, format: double, nullable: true }
@@ -5910,7 +5912,7 @@ components:
         time_start: { type: string, nullable: true }
         time_end: { type: string, nullable: true }
         dow_mask: { type: integer, nullable: true }
-        multiplier: { type: number, format: double, minimum: 0, maximum: 10, nullable: true, description: "价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）" }
+        multiplier: { type: number, format: double, minimum: 0, maximum: 10, nullable: true, description: "价格倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界倍数小数——存储 mult_bp 万分：存储 15000 ↔ 显示 1.5）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）" }
         set_input_per_m: { type: number, format: double, nullable: true }
         set_output_per_m: { type: number, format: double, nullable: true }
         set_cache_read_per_m: { type: number, format: double, nullable: true }

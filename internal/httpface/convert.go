@@ -5,6 +5,7 @@
 package httpface
 
 import (
+	"errors"
 	"math"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -60,3 +61,38 @@ func MultBPToNormalValue(v int) float64 { return float64(v) / 10000.0 }
 // Deprecated: 没有 error 通道 ⇒ 无法拒绝「正但不可表示」的倍率（`0.00004`
 // 会被静默舍成 0 = 免费）。写面一律改用 NormalToMultBPChecked。
 func NormalToMultBP(v float64) int { return int(math.Round(v * 10000)) }
+
+// ErrMultiplierUnrepresentable 是「倍率合法域内无法用 bp 表示」的唯一哨兵：
+// `0 < v < 0.0001`（即 `0 < v*10000 < 1`）。调用方（7 个写面）一律冒泡成 400，
+// **不得**静默舍成 0（0 的语义是"免费"，把 0.00004 变成免费是资损级错误）。
+var ErrMultiplierUnrepresentable = errors.New("multiplier must be 0 or >= 0.0001 (1 basis point)")
+
+// MinMultiplierStep 是倍率的最小非零步长 = 1bp = 0.0001（万分数一格）。倍率是
+// 万分数 bp 的业务语义，与金额最小单位无关。
+const MinMultiplierStep = 0.0001
+
+// NormalToMultBPChecked 正常值 → 万分数 int（四舍五入到最近 bp），**允许 0 与
+// [0.0001, +∞)**，拒绝 `0 < v < 0.0001`（返回 ErrMultiplierUnrepresentable）。
+//
+// 判据按**值**不按 bp：`0.00009` 四舍五入是 1bp，但它比最小步长还小 ⇒ 拒绝（spec
+// §S3.3「允许 v == 0 与 v ≥ 0.0001，其余报错」）。≥0.0001 的值照旧四舍五入到最近 bp
+// （`0.12345` → 1235），这是既有的存储精度口径，不因本次改动收紧。
+//
+// 为什么需要它：`NormalToMultBP` 把 `0.00004` 舍成 0，而 0 的语义是"这个组免费"——
+// 用户填 0.00004 期望的是"几乎免费"，拿到的是"完全免费"，且没有任何错误可见。判据
+// 只能是「能不能被 1bp 精确表示」，因此放在换算函数里（唯一入口），而不是散在 7 个
+// 写面的 if 里（那正是用户实测踩到的 `PUT /api/admin/groups/{id}` 漏判的原因）。
+//
+// 上界（>10）不在这里判：它是业务上限、错误文案是各写面自己的（含 id/字段名），
+// 由调用方的前置检查负责；这里只管"能不能表示"。
+func NormalToMultBPChecked(v float64) (int, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, ErrMultiplierUnrepresentable
+	}
+	// 判据按**值**而不是按 bp：`0.00009` 四舍五入后是 1bp，但它比最小步长还小，
+	// 属「正但不可表示」——spec §S3.3 的口径是「允许 0 与 ≥0.0001，其余报错」。
+	if v > 0 && v < MinMultiplierStep {
+		return 0, ErrMultiplierUnrepresentable
+	}
+	return int(math.Round(v * 10000)), nil
+}

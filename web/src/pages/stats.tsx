@@ -26,7 +26,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList } from '@/components/ui/combobox'
-import { browserTimeZone, fmtTTFT, formatCost, formatDateTime, localOffsetSuffix, toRFC3339, truncate } from '@/components/fmt'
+import { browserTimeZone, fmtMultiplier, fmtTTFT, formatCost, formatDateTime, localOffsetSuffix, toRFC3339, truncate } from '@/components/fmt'
 import { StatsWindowNotice } from '@/components/stats-window-notice'
 import { compositeMaxSpanSeconds } from '@/lib/stats-capabilities'
 import { cacheHitRate } from '@/lib/stats-cache'
@@ -1056,8 +1056,9 @@ function PlanCard({ route, generation, candidates, candidatesTotal, candidatesLo
                   <TableCell className="font-mono text-xs" title={c.quality_class_id}>{truncate(c.quality_class_id, 12)}</TableCell>
                   {/* bp 是 basis points：10000 = ×1（见 openapi upstream_cost_multiplier_bp 与
                       account-config.ts 的 normalToMult）。除 100 会整整放大 100 倍——
-                      默认 ×1 的账号会显示成 100.00×。 */}
-                  <TableCell className="text-right font-mono tabular-nums">{`${(c.upstream_cost_multiplier_bp / 10000).toFixed(2)}×`}</TableCell>
+                      默认 ×1 的账号会显示成 100.00×。展示走 fmt.ts 的唯一倍率 formatter
+                      （去尾零，不再把 ×1 印成 1.00×）。 */}
+                  <TableCell className="text-right font-mono tabular-nums">{fmtMultiplier(c.upstream_cost_multiplier_bp / 10000)}</TableCell>
                   <TableCell className="font-mono text-xs" title={c.fingerprint || c.identity_fingerprint}>{truncate(c.fingerprint || c.identity_fingerprint, 12)}</TableCell>
                 </TableRow>
               ))}

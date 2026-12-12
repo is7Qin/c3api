@@ -74,7 +74,11 @@ func (h *AdminAPI) PutGroupPriceOverride(w http.ResponseWriter, r *http.Request,
 		pv.TimeEnd = v.TimeEnd
 		pv.DowMask = v.DowMask
 		if v.Multiplier != nil {
-			m := normalToMult(*v.Multiplier)
+			m, err := normalToMult(*v.Multiplier)
+			if err != nil {
+				httpface.WriteErr(w, http.StatusBadRequest, "rules: "+err.Error())
+				return
+			}
 			pv.MultBP = &m
 		}
 		pv.SetInputPerM = usdToMillisPtr(v.SetInputPerM)

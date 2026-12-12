@@ -27,6 +27,10 @@ pnpm gen:api        # openapi/openapi.yaml 变更后必跑，重生成 src/lib/a
 
 - **base-ui 只在 `components/ui/` 层**：`@base-ui/react/*` 只允许在 `components/ui/**` 里 import（现存 importer 全部在该层），页面与业务组件只能消费 `components/ui/*` 的封装（如 `combobox.tsx` 的 `Combobox*`、`select.tsx` 的 `Select*`）。需要新交互形态时先用既有封装的**受控 API**（`value`/`onValueChange`、`open`/`onOpenChange`）组合；给公共组件增导出（如 `multiple`/chips 家族）等于变更组件层，须先过 spec 评审，不在页面里就地补一个
 - **schema.d.ts 是生成物**：改 API 后不跑 gen:api = 类型静默漂移；导入带显式扩展名 `from './schema.d.ts'`
+- **金额/倍率的格式化只在 `components/fmt.ts`**（spec money-unit-scale）：后端最小金额单位是 **1e-9 USD**（`domain.MoneyUnitsPerUSD`，旧「毫分」1e-5 的 1/10000），所以 `100_000`（旧毫分）与 5 位定点全部作废——`/ 1e5` 漏改 = 金额算小 10000 倍，`toFixed(5)` 漏改 = `$6e-7` 这类真实小额显示成 `$0.00000`，两者都**没有类型错误**，只有 `src/lib/usage-log-call-component.test.ts` 的形状门（页面不得出现 `[*/] (1e5|100_000|100000)`）+ `components/fmt-money.test.ts` 的行为门能发现。分工钉死：
+  - 金额：`fmtUSD(v)`（已是 USD 的浮点）与 `formatCost/formatQuotaMillis`（整数单位）→ **9 位小数去尾零**；`≤0` 在 `formatCost/formatUSD` 里是 `—`（未计费），`fmtUSD` 是**无省略的核心**（`+$/-$` 前缀由调用方拼）。单价 `formatUnitPriceUSD`（≥$0.01 四位小数、否则六位，`$0` 特例）与 `formatPerMillionPriceUSD`（`…/M`）各自只有一个实现，日志两页共用。
+  - 额度输入：`quotaMillisToInput` / `parseQuotaUSD`（正则 `^(\d+)(\.(\d{1,9}))?$`，超 9 位小数拒绝）——设置页与 Key 额度都走这一对，**不要**再写 `Math.round(x*1e9)`。
+  - 倍率：`fmtMultiplier`（`×1`/`×1.5`/`×0.04`，最多 4 位小数去尾零，`null ⇒ ''`）是**唯一实现**；`lib/price-variant.ts` 的 `fmtMult` 只是它的别名（保留旧名不动 20+ 调用点），不要再写 `toFixed(1)`（`0.04` 会变 `×0.0`，是用户实测故障）。输入侧 `parseMultiplierInput` + `MIN_MULTIPLIER_STEP`（0.0001 = 1bp）是唯一判据，与后端 `httpface.NormalToMultBPChecked` 同口径：`0 < v < 0.0001` **拦下**（后端 400），不允许四舍五入成 0；表单 `step` 必须用该常量，不能写 `0.1`。
 - **协议转换方向列表是「前后端同源」的源码 tripwire**（`pages/groups-protocol-converts.test.ts`）：`pages/groups.tsx`
   的 `PROTOCOL_CONVERTS` 必须与 `schema.d.ts` 的 `GroupProtocolConvert` union **同序同集合**（数量/顺序/无重复/
   `off` 不出现），且 `locales/{en,zh}.ts` 的 `protocolConvert` + `protocolConvertShort` 两表都为每个方向给了文案。
