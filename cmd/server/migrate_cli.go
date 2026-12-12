@@ -47,9 +47,11 @@ const migrateCmdNames = migrateCmdUp + "|" + migrateCmdDown + "|" + migrateCmdSt
 
 // migrateTimeout 是一次子命令的硬上限，**必须 ≥ Helm Job 的 activeDeadlineSeconds**
 // （`deploy/helm/values.yaml`，默认 3600s），否则 Job 还活着、二进制先自杀：
-// 0016 金额单位缩放是单事务全表 UPDATE，实测 1e6 行 `usage_logs` 545-634 s，
-// 10 分钟的上限会在 1e6 行量级上把迁移砍在中途（单事务回滚，窗口仍是关的）。
-// 取 2 小时 = 2×3600，覆盖到 ~1.1e7 行；再大的库得同时抬 values 与本常量。
+// 0016 金额单位缩放是单事务全表 UPDATE，实测 1e6 行 `usage_logs` **545-1105 s**
+// （空闲 PG 545 s；实例还在清上一轮 1e6 死元组时 1105 s），10 分钟的上限会在 1e6
+// 行量级上把迁移砍在中途（单事务回滚，窗口仍是关的）。
+// 取 2 小时 = 2×3600：按**最差**速率（~1105 s/1e6 行）覆盖 ~6.5e6 行，按最好速率
+// （~545 s/1e6 行）覆盖 ~1.3e7 行；再大的库得同时抬 values 与本常量。
 // 本地裸跑时它仍然兜住"挂住的 DDL"不至于永远占着终端。两者的一致性由
 // `TestDeployMigrateJobAndProbes`（cmd/server）钉住，别只改一边。
 const migrateTimeout = 2 * time.Hour

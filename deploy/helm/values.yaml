@@ -70,11 +70,11 @@ migrations:
     # (every amount column x10000). Measured on real PostgreSQL, 1e6 `usage_logs` rows
     # took 545 s / 634 s on a quiet instance and 1083 s / 1105 s while the same instance
     # was still digesting the previous runs' dead tuples (9-18 minutes) — so budget
-    # ~630 s per 1e6 rows at best and ~1.1e3 s at worst. That is DATA VOLUME, not a
+    # ~545 s per 1e6 rows at best and ~1105 s at worst. That is DATA VOLUME, not a
     # stuck lock — lock waits are the runner's job (advisory lock + `SET LOCAL
     # lock_timeout`, and 0016 deliberately raises it to 0 so the scaling stays atomic),
     # never this ceiling's. Do not read a long run as a hang and shrink this back; the
-    # default covers ~3.3e6 rows at the worst rate and ~5.7e6 at the best.
+    # default covers ~3.3e6 rows at the worst rate and ~6.6e6 at the best.
     activeDeadlineSeconds: 3600
 
 # --- Application configuration ---
