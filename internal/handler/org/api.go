@@ -289,12 +289,18 @@ func (h *API) PostUserOrgTransfers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpface.WriteJSON(w, http.StatusOK, OrgTransferResult{
-		Direction:         OrgTransferResultDirection(res.Direction),
-		AmountMillis:      res.AmountMillis,
-		TargetUserId:      res.TargetUserID,
-		OrgWallet:         toAPIOrgWallet(res.Wallet),
-		UserBalanceMillis: res.UserBalanceMillis,
-		Duplicated:        res.Duplicated,
+		Direction:    OrgTransferResultDirection(res.Direction),
+		AmountMillis: res.AmountMillis,
+		TargetUserId: res.TargetUserID,
+		OrgWallet:    toAPIOrgWallet(res.Wallet),
+		Target: OrgTransferTarget{
+			UserId:           res.TargetFunds.UserID,
+			UseOrgBalance:    res.TargetFunds.UseOrgBalance,
+			FallbackPersonal: res.TargetFunds.FallbackPersonal,
+			SpendLimitMillis: res.TargetFunds.SpendLimitMillis,
+			SpendUsedMillis:  res.TargetFunds.SpendUsedMillis,
+		},
+		Duplicated: res.Duplicated,
 	})
 }
 

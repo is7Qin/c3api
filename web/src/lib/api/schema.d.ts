@@ -7213,6 +7213,25 @@ export interface components {
             target_user_id?: number | null;
             memo?: string | null;
         };
+        /** @description 本次转账目标成员（out = 收款成员；in = 调用者自己）的**额度与用量**事实，与 roster 白名单同一集合。**不含任何个人余额**：转出回执曾回显目标成员的个人 钱包余额（owner 转 1 毫分即可逐成员枚举他人余额，F6 已删除该字段）。 */
+        OrgTransferTarget: {
+            /** Format: int64 */
+            user_id: number;
+            /** @description true = 该成员用组织共享余额付款 */
+            use_org_balance: boolean;
+            /** @description true = 组织不可用时回落个人余额 */
+            fallback_personal: boolean;
+            /**
+             * Format: int64
+             * @description 额度上限（毫分；0 = 不限）
+             */
+            spend_limit_millis: number;
+            /**
+             * Format: int64
+             * @description 已累计消费（毫分；org 车道结算时累加）
+             */
+            spend_used_millis: number;
+        };
         OrgTransferResult: {
             /** @enum {string} */
             direction: "in" | "out";
@@ -7224,12 +7243,8 @@ export interface components {
              */
             target_user_id: number;
             org_wallet: components["schemas"]["OrganizationWallet"];
-            /**
-             * Format: int64
-             * @description 被改动的**个人**余额后态（in = 调用者；out = 目标成员）
-             */
-            user_balance_millis: number;
-            /** @description true = request_key 重放，本次未动账 */
+            target: components["schemas"]["OrgTransferTarget"];
+            /** @description true = request_key 重放，本次未动账，target/org_wallet 为当前快照 */
             duplicated: boolean;
         };
         /** @description 成员**本人面**的字段白名单（K10）：只有 role 与自己的付款/额度事实。 **不含** org_id、组织余额、应收、其它成员、owner 的审计/邀请。 */

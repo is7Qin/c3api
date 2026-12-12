@@ -242,21 +242,37 @@ type OrgTransferResult struct {
 	AmountMillis int64                      `json:"amount_millis"`
 	Direction    OrgTransferResultDirection `json:"direction"`
 
-	// Duplicated true = request_key 重放，本次未动账
+	// Duplicated true = request_key 重放，本次未动账，target/org_wallet 为当前快照
 	Duplicated bool `json:"duplicated"`
 
 	// OrgWallet 组织钱包行（`org_wallets`，**每组织恒有一行**）。金额单位一律毫分 （1 USD = 100000 毫分）。`balance >= 0` / `receivables >= 0` 由 DB CHECK 兜底（不透支是结构约束）；`settled_cost_total` 是只增的封账累加器， 对账恒等式 `settled_cost_total == I − O − W + R + WO` 的主判据。
 	OrgWallet OrganizationWallet `json:"org_wallet"`
 
+	// Target 本次转账目标成员（out = 收款成员；in = 调用者自己）的**额度与用量**事实，与 roster 白名单同一集合。**不含任何个人余额**：转出回执曾回显目标成员的个人 钱包余额（owner 转 1 毫分即可逐成员枚举他人余额，F6 已删除该字段）。
+	Target OrgTransferTarget `json:"target"`
+
 	// TargetUserId out = 收款成员；in = 调用者自己
 	TargetUserId int64 `json:"target_user_id"`
-
-	// UserBalanceMillis 被改动的**个人**余额后态（in = 调用者；out = 目标成员）
-	UserBalanceMillis int64 `json:"user_balance_millis"`
 }
 
 // OrgTransferResultDirection defines model for OrgTransferResult.Direction.
 type OrgTransferResultDirection string
+
+// OrgTransferTarget 本次转账目标成员（out = 收款成员；in = 调用者自己）的**额度与用量**事实，与 roster 白名单同一集合。**不含任何个人余额**：转出回执曾回显目标成员的个人 钱包余额（owner 转 1 毫分即可逐成员枚举他人余额，F6 已删除该字段）。
+type OrgTransferTarget struct {
+	// FallbackPersonal true = 组织不可用时回落个人余额
+	FallbackPersonal bool `json:"fallback_personal"`
+
+	// SpendLimitMillis 额度上限（毫分；0 = 不限）
+	SpendLimitMillis int64 `json:"spend_limit_millis"`
+
+	// SpendUsedMillis 已累计消费（毫分；org 车道结算时累加）
+	SpendUsedMillis int64 `json:"spend_used_millis"`
+
+	// UseOrgBalance true = 该成员用组织共享余额付款
+	UseOrgBalance bool  `json:"use_org_balance"`
+	UserId        int64 `json:"user_id"`
+}
 
 // Organization 组织（workspace-lite 政策轴；spec 2026-12-12-org-shared-balance P1）。name 只做展示、**不唯一**——身份是 id。
 type Organization struct {

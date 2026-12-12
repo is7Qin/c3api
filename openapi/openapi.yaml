@@ -8313,16 +8313,29 @@ components:
         request_key: { type: string, minLength: 1, maxLength: 64, description: 幂等键（**必填**；作用域 org_id；重放返回原结果且不双记） }
         target_user_id: { type: integer, format: int64, nullable: true, description: out 的收款成员（缺省 = 调用者自己；必须是本组织 active 成员，否则 404）；in 忽略（只允许缺省/调用者自己） }
         memo: { type: string, nullable: true, maxLength: 200 }
+    OrgTransferTarget:
+      type: object
+      required: [user_id, use_org_balance, fallback_personal, spend_limit_millis, spend_used_millis]
+      description: >-
+        本次转账目标成员（out = 收款成员；in = 调用者自己）的**额度与用量**事实，与
+        roster 白名单同一集合。**不含任何个人余额**：转出回执曾回显目标成员的个人
+        钱包余额（owner 转 1 毫分即可逐成员枚举他人余额，F6 已删除该字段）。
+      properties:
+        user_id: { type: integer, format: int64 }
+        use_org_balance: { type: boolean, description: true = 该成员用组织共享余额付款 }
+        fallback_personal: { type: boolean, description: true = 组织不可用时回落个人余额 }
+        spend_limit_millis: { type: integer, format: int64, minimum: 0, description: 额度上限（毫分；0 = 不限） }
+        spend_used_millis: { type: integer, format: int64, minimum: 0, description: 已累计消费（毫分；org 车道结算时累加） }
     OrgTransferResult:
       type: object
-      required: [direction, amount_millis, target_user_id, org_wallet, user_balance_millis, duplicated]
+      required: [direction, amount_millis, target_user_id, org_wallet, target, duplicated]
       properties:
         direction: { type: string, enum: [in, out] }
         amount_millis: { type: integer, format: int64 }
         target_user_id: { type: integer, format: int64, description: out = 收款成员；in = 调用者自己 }
         org_wallet: { $ref: '#/components/schemas/OrganizationWallet' }
-        user_balance_millis: { type: integer, format: int64, description: 被改动的**个人**余额后态（in = 调用者；out = 目标成员） }
-        duplicated: { type: boolean, description: true = request_key 重放，本次未动账 }
+        target: { $ref: '#/components/schemas/OrgTransferTarget' }
+        duplicated: { type: boolean, description: true = request_key 重放，本次未动账，target/org_wallet 为当前快照 }
     MyOrgMembership:
       type: object
       required: [role, use_org_balance, fallback_personal, spend_limit_millis, spend_used_millis]

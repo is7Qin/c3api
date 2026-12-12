@@ -162,27 +162,29 @@ func (d OrgTransferDirection) Valid() bool {
 // RequestKey **必填**（p2 幂等作用域 org_id）；TargetUserID 0 = 缺省（in ⇒ 调用者
 // 自己；out ⇒ 调用者自己）。
 type OrgTransferRequest struct {
-	OrgID         int64
-	ActorID       int64
-	Direction     OrgTransferDirection
-	AmountMillis  int64
-	RequestKey    string
-	TargetUserID  int64
-	Memo          *string
+	OrgID        int64
+	ActorID      int64
+	Direction    OrgTransferDirection
+	AmountMillis int64
+	RequestKey   string
+	TargetUserID int64
+	Memo         *string
 }
 
 // OrgTransferResult 转账结果。
 //
-// UserBalanceMillis 是「本次被改动的那个**个人**余额」的后态：in ⇒ 调用者（付款方）；
-// out ⇒ TargetUserID（收款方）。Duplicated = request_key 命中已有流水（本次未动账，
-// 返回当前快照——与 P3 的 credit/debit 幂等重放语义逐字一致）。
+// TargetFunds 是**目标成员**（out ⇒ 收款成员；in ⇒ 调用者自己）的额度与用量事实
+// （与 roster 白名单同一集合）。**没有个人余额字段**：转出回执曾回显 targets 的
+// users.balance（owner 转 1 毫分即可逐成员/随时间枚举他人钱包余额，F6 已删除）；
+// 组织侧余额/应收由 Wallet 承载（owner 可见）。Duplicated = request_key 命中已有
+// 流水（本次未动账，返回当前快照——与 P3 的 credit/debit 幂等重放语义逐字一致）。
 type OrgTransferResult struct {
-	Direction         OrgTransferDirection
-	AmountMillis      int64
-	TargetUserID      int64
-	Wallet            *OrgWallet
-	UserBalanceMillis int64
-	Duplicated        bool
+	Direction    OrgTransferDirection
+	AmountMillis int64
+	TargetUserID int64
+	Wallet       *OrgWallet
+	TargetFunds  OrgFundMember
+	Duplicated   bool
 }
 
 // OrgMemberRemoval 成员软删结果（行保留，status=removed）。

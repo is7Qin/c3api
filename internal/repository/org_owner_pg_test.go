@@ -62,6 +62,19 @@ func (f pgOrgFunds) userBalance(t *testing.T, userID int64) int64 {
 	return v
 }
 
+// memberFunds 读 org_members 的额度/用量事实（转账回执的白名单，F6）。
+func (f pgOrgFunds) memberFunds(t *testing.T, userID int64) domain.OrgFundMember {
+	t.Helper()
+	var m domain.OrgFundMember
+	require.NoError(t, f.conn.QueryRow(context.Background(),
+		`SELECT org_id, user_id, use_org_balance, fallback_personal,
+		        spend_limit_millis, spend_used_millis
+		 FROM org_members WHERE org_id = $1 AND user_id = $2`, f.org.ID, userID).
+		Scan(&m.OrgID, &m.UserID, &m.UseOrgBalance, &m.FallbackPersonal,
+			&m.SpendLimitMillis, &m.SpendUsedMillis))
+	return m
+}
+
 // orgAuditCount 组织审计行数（按 action 过滤；"" = 全部）。
 func (f pgOrgFunds) orgAuditCount(t *testing.T, action string) int64 {
 	t.Helper()
@@ -109,7 +122,9 @@ func TestPGOrgTransferInOutDoubleEntry(t *testing.T) {
 	res, err := f.transfer(t, in)
 	require.NoError(t, err)
 	require.False(t, res.Duplicated)
-	require.Equal(t, int64(700), res.UserBalanceMillis)
+	require.Equal(t, f.owner.ID, res.TargetFunds.UserID, "in 的目标 = 调用者本人")
+	require.Equal(t, f.memberFunds(t, f.owner.ID), res.TargetFunds,
+		"回执 target 只含目标成员的额度/用量事实（F6：无个人余额字段）")
 	require.Equal(t, int64(700), f.userBalance(t, f.owner.ID), "in 扣调用者个人余额")
 	require.Equal(t, int64(300), res.Wallet.Balance, "in 入组织余额")
 	require.Equal(t, int64(0), res.Wallet.Receivables)
@@ -124,6 +139,7 @@ func TestPGOrgTransferInOutDoubleEntry(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, again.Duplicated, "request_key 重放必须返回 duplicated=true")
 	require.Equal(t, int64(300), again.Wallet.Balance)
+	require.Equal(t, f.owner.ID, again.TargetFunds.UserID, "重放同样只回目标成员的额度/用量事实")
 	require.Equal(t, int64(700), f.userBalance(t, f.owner.ID))
 	require.Equal(t, int64(1), f.countOrgLedgerKind(t, domain.OrgBalanceKindTransferIn), "重放不得双记 org 流水")
 	require.Equal(t, int64(1), f.orgAuditCount(t, string(domain.OrgAuditActionTransferIn)), "重放不得双写审计")
@@ -140,7 +156,9 @@ func TestPGOrgTransferInOutDoubleEntry(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, res.Duplicated)
 	require.Equal(t, int64(180), res.Wallet.Balance, "out 扣组织余额")
-	require.Equal(t, int64(120), res.UserBalanceMillis)
+	require.Equal(t, f.member.ID, res.TargetFunds.UserID, "out 的目标 = 收款成员")
+	require.Equal(t, f.memberFunds(t, f.member.ID), res.TargetFunds,
+		"out 回执 target = 收款成员的额度/用量事实（F6：不含其个人余额）")
 	require.Equal(t, int64(120), f.userBalance(t, f.member.ID), "out 入目标成员个人余额")
 	require.Equal(t, int64(1), f.countOrgLedgerKind(t, domain.OrgBalanceKindTransferOut))
 	require.Equal(t, int64(1), f.orgAuditCount(t, string(domain.OrgAuditActionTransferOut)))

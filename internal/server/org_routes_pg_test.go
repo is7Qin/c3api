@@ -94,6 +94,12 @@ func (p routeMembershipProvider) OrgMembership(userID int64) (auth.OrgMembership
 	return p.snap.MembershipOf(userID)
 }
 
+// routeOrgFundReloader 资金域重载 kick 的空实现（生产是 *billing.Balances）：
+// 转账服务的 fail-closed 判据是「资金域是否装配」，装配一个 no-op 即代表性装配。
+type routeOrgFundReloader struct{}
+
+func (routeOrgFundReloader) RequestOrgFundReload() {}
+
 // orgRouteFixture 一份生产形态装配：真库 + 真 service + 真 org/user 生成包
 // router + 真 server.NewServer。
 type orgRouteFixture struct {
@@ -128,6 +134,7 @@ func newOrgRouteFixture(t *testing.T) *orgRouteFixture {
 		Store:          repos,
 		Invalidate:     service.NopInvalidator{},
 		EmailCodeStore: routeEmailCodeStore{},
+		OrgFundReload:  routeOrgFundReloader{},
 	})
 
 	newUser := func(email string) *domain.User {
@@ -322,4 +329,56 @@ func TestOrgOwnerSurfaceRouteMatrix(t *testing.T) {
 			require.Equal(t, http.StatusUnauthorized, rec.Code, "%s %s：未登录必须 401", p.method, p.path)
 		}
 	})
+}
+
+// TestOrgTransferReceiptContractF6 转账回执的信息边界（裁决 P2-7 / 复验 F6）：
+// 回执只含组织侧余额/应收 + 目标成员的**额度与用量**（roster 白名单同集合），
+// 不得出现任何个人余额字段（尤其 out 的目标成员个人余额——owner 转 1 毫分即可
+// 逐成员枚举他人钱包余额的那条披露面）。
+func TestOrgTransferReceiptContractF6(t *testing.T) {
+	f := newOrgRouteFixture(t)
+
+	// owner 向 member 转出（组织已由 fixture 充入 5000 毫分）。
+	body := map[string]any{
+		"direction":      "out",
+		"amount_millis":  120,
+		"request_key":    "f6-out-1",
+		"target_user_id": f.memberID,
+	}
+	rec := f.do(t, http.MethodPost, "/api/user/org/transfers", f.ownerTok, body)
+	require.Equal(t, http.StatusOK, rec.Code, "POST /api/user/org/transfers：%s", rec.Body.String())
+
+	// ① 顶层键集 = 契约（没有 user_balance_millis）。
+	res := jsonObject(t, rec)
+	require.ElementsMatch(t, []string{
+		"direction", "amount_millis", "target_user_id", "org_wallet", "target", "duplicated",
+	}, keys(res), "回执顶层键集是契约：出现任何 user_balance_millis/目标余额字段即红")
+	require.NotContains(t, rec.Body.String(), "balance_millis",
+		"回执不得出现任何 *balance_millis 字段（个人余额披露面）")
+
+	// ② target 键集 = 额度与用量五字段（roster 白名单同集合），无个人余额。
+	var target map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(res["target"], &target))
+	require.ElementsMatch(t, []string{
+		"user_id", "use_org_balance", "fallback_personal", "spend_limit_millis", "spend_used_millis",
+	}, keys(target), "target 只含额度/用量事实（F6）")
+	var targetUserID int64
+	require.NoError(t, json.Unmarshal(target["user_id"], &targetUserID))
+	require.Equal(t, f.memberID, targetUserID, "out 的 target = 收款成员")
+
+	// ③ 组织侧余额/应收仍可见（owner 合法可见面）+ 幂等重放同形。
+	var wallet map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(res["org_wallet"], &wallet))
+	require.Contains(t, wallet, "balance", "组织余额由 org_wallet 承载")
+	require.Contains(t, wallet, "receivables")
+
+	rec = f.do(t, http.MethodPost, "/api/user/org/transfers", f.ownerTok, body)
+	require.Equal(t, http.StatusOK, rec.Code)
+	replay := jsonObject(t, rec)
+	require.ElementsMatch(t, []string{
+		"direction", "amount_millis", "target_user_id", "org_wallet", "target", "duplicated",
+	}, keys(replay), "重放回执形状与首次一致")
+	var duplicated bool
+	require.NoError(t, json.Unmarshal(replay["duplicated"], &duplicated))
+	require.True(t, duplicated, "同 request_key 重放必须 duplicated=true")
 }

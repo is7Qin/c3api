@@ -440,9 +440,13 @@ func (r *OrgRepo) transferIn(ctx context.Context, req *domain.OrgTransferRequest
 	}); err != nil {
 		return nil, err
 	}
+	targetFunds, err := r.getOrgMemberFunds(ctx, req.OrgID, target)
+	if err != nil {
+		return nil, err
+	}
 	return &domain.OrgTransferResult{
 		Direction: req.Direction, AmountMillis: req.AmountMillis, TargetUserID: target,
-		Wallet: next, UserBalanceMillis: newBalance,
+		Wallet: next, TargetFunds: *targetFunds,
 	}, nil
 }
 
@@ -490,14 +494,21 @@ func (r *OrgRepo) transferOut(ctx context.Context, req *domain.OrgTransferReques
 	}); err != nil {
 		return nil, err
 	}
+	targetFunds, err := r.getOrgMemberFunds(ctx, req.OrgID, target)
+	if err != nil {
+		return nil, err
+	}
 	return &domain.OrgTransferResult{
 		Direction: req.Direction, AmountMillis: req.AmountMillis, TargetUserID: target,
-		Wallet: next, UserBalanceMillis: newBalance,
+		Wallet: next, TargetFunds: *targetFunds,
 	}, nil
 }
 
-// orgTransferReplay 幂等重放的返回：**不动账**，读当前钱包与目标个人余额快照
+// orgTransferReplay 幂等重放的返回：**不动账**，读当前钱包与目标成员资金事实
 // （与 P3 credit/debit 的重放语义逐字一致：返回现状 + duplicated=true）。
+//
+// **不回显目标成员的 users.balance**（F6）：个人余额是跨用户钱包披露面，回执只给
+// 组织侧余额/应收 + 目标成员的额度与用量（roster 白名单同集合）。
 func (r *OrgRepo) orgTransferReplay(ctx context.Context, req *domain.OrgTransferRequest) (*domain.OrgTransferResult, error) {
 	target := req.TargetUserID
 	if target == 0 {
@@ -507,20 +518,13 @@ func (r *OrgRepo) orgTransferReplay(ctx context.Context, req *domain.OrgTransfer
 	if err != nil {
 		return nil, err
 	}
-	var balance int64
-	rows, err := r.query(ctx, `SELECT balance FROM users WHERE id = $1`, []any{target})
+	targetFunds, err := r.getOrgMemberFunds(ctx, req.OrgID, target)
 	if err != nil {
 		return nil, err
 	}
-	func() {
-		defer rows.Close()
-		if rows.Next() {
-			_ = rows.Scan(&balance)
-		}
-	}()
 	return &domain.OrgTransferResult{
 		Direction: req.Direction, AmountMillis: req.AmountMillis, TargetUserID: target,
-		Wallet: cur, UserBalanceMillis: balance, Duplicated: true,
+		Wallet: cur, TargetFunds: *targetFunds, Duplicated: true,
 	}, nil
 }
 
