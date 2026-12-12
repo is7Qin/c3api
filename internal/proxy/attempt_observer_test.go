@@ -95,16 +95,28 @@ func TestAttemptObserver_retryableHealthUsesTypedRetryMatrix(t *testing.T) {
 	require.True(t, gotHealth.Retryable)
 }
 
-func TestAttemptObserver_rejectsInvalidFactsBeforeCompleting(t *testing.T) {
-	ctx := newObserverQualityContext(t)
+// TestAttemptObserver_rejectionConsumesThePinBeforeCompleting 是 spec
+// `dispatch-observation-release` A1 的**反向改写**（原
+// `TestAttemptObserver_rejectsInvalidFactsBeforeCompleting` 断言
+// `require.False(ctx.IsCompleted())`，与 D1 的新不变量不可共存）：拒收一次即
+// 收尾——pin 恰好消费一次、不 release、之后合法 `Complete` 是 no-op。
+//
+// 改写而不是删除：原用例的判别力（拒收要返回错误、不静默失败）仍在，只是「拒收
+// 之后 pin 还悬着」这条旧事实被反转成了 D1 的不变量。
+func TestAttemptObserver_rejectionConsumesThePinBeforeCompleting(t *testing.T) {
+	rec, ctx := newReleaseObserverFixture(t)
 	var releaseCalls atomic.Int32
 	observer := NewAttemptObserver(ctx, nil, nil, func() { releaseCalls.Add(1) })
 	invalid := validBase()
 	invalid.Commit = CommitNotSent
 	invalid.BusinessFrameSent = false
-	require.Error(t, observer.Complete(invalid, nil))
-	require.False(t, ctx.IsCompleted())
-	require.Equal(t, int32(0), releaseCalls.Load())
+	require.Error(t, observer.Complete(invalid, nil), "非法事实仍然返回错误（控制流不变）")
+	require.True(t, ctx.IsCompleted(), "D1：拒收也消费 pin")
+	require.EqualValues(t, 0, rec.GlobalInflight(), "pin 归还，GlobalInflight 归零")
+	require.Equal(t, int32(0), releaseCalls.Load(), "拒收不调 releaseOnce（lease 归 loop/caller）")
+	// 同一次 dispatch 的终态只能有一个：pin 已被拒收消费 ⇒ 后续合法 Complete 是 no-op
+	// （若仍允许它生效，pin 会被第二次归还 ⇒ GlobalInflight 变成负数）。
 	require.NoError(t, observer.Complete(validBase(), nil))
-	require.Equal(t, int32(1), releaseCalls.Load())
+	require.EqualValues(t, 0, rec.GlobalInflight(), "二次终态 no-op：pin 不会被消费两次")
+	require.Equal(t, int32(0), releaseCalls.Load(), "no-op 终态同样不 release")
 }
