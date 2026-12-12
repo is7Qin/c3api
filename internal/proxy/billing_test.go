@@ -1418,6 +1418,101 @@ func TestApplyMultiplier(t *testing.T) {
 	}
 }
 
+// TestApplyMultiplierMinimumUnit spec money-unit-scale A1：最小金额单位 = 1e-9 USD
+// 后 applyMultiplier 的取值表（函数本身是纯 bp 算术，量纲由 cost 入参决定；
+// 这里钉住的是**新单位下的具体数值**）。
+//
+// 语义不变：round-half-up，m == 10000 恒等短路。`{12,400} → 0` 是「真值
+// 0.48 单位不足半个最小单位」的**必然结果，不是 bug**（$4.8e-10 无法入账到
+// 1e-9 USD 的账本；spec §9-3 明确不采用 floor-at-one——那会把 $6e-9 的真值
+// 按 1 单位收成 6 倍溢价）。
+func TestApplyMultiplierMinimumUnit(t *testing.T) {
+	cases := []struct {
+		name string
+		cost int64
+		m    int
+		want int64
+	}{
+		{"12 单位 ×0.04 → 0（真值 0.48 单位，不足半个最小单位）", 12, 400, 0},
+		{"13 单位 ×0.04 → 1（half-up 进到最小单位）", 13, 400, 1},
+		{"600 单位 ×0.04 → 24（$0.0000006 ×0.04 = $2.4e-8，精确）", 600, 400, 24},
+		{"600 单位 ×0.01 → 6（$6e-9，精确）", 600, 100, 6},
+		{"0 单位 ×0.04 → 0（0 成本恒 0，免费组）", 0, 400, 0},
+		{"600 单位 ×1 → 600（m==10000 短路）", 600, 10000, 600},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			require.Equal(t, c.want, applyMultiplier(c.cost, c.m))
+		})
+	}
+}
+
+// TestProxyBillingMinimumUnitE2E spec money-unit-scale A2/A3：端到端钉住「小额
+// 不再归零」。
+//
+// 例子（用户实测）：缓存价 $0.0060/1M tokens、100 个 token、0.04× 的组。
+//   - 原始成本 = 100 × $0.0060/1e6 = $6e-7 = **600 单位**（1 单位 = 1e-9 USD）
+//   - 倍率后 = $2.4e-8 = **24 单位**
+//
+// 旧单位（1e-5 USD）下这两个值都是 **0**——这就是「用户看到的小额归零」。
+// 0.01× 同例 ⇒ cost 6 / raw 600；0 倍率 ⇒ cost 0（免费不扣费）。
+func TestProxyBillingMinimumUnitE2E(t *testing.T) {
+	// 价：$0.0060 / 1M tokens。存储单位是 1e-9 USD ⇒ 0.006 × 1e9 = 6e6 单位/1M。
+	const priceInputPerM = int64(6_000_000)
+	const rawWant = int64(600) // 100 token × 6e6 单位/1M ÷ 1e6 = 600 单位
+	cases := []struct {
+		name     string
+		groupBP  int
+		wantCost int64
+	}{
+		{"0.04× 组 ⇒ cost 24（精确）", 400, 24},
+		{"0.01× 组 ⇒ cost 6（精确）", 100, 6},
+		{"0 倍率 ⇒ cost 0（免费）", 0, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			up := &capturedUpstream{usage: map[string]any{
+				"prompt_tokens": 100, "completion_tokens": 0, "total_tokens": 100,
+			}}
+			srv := up.srv(t)
+			defer srv.Close()
+			store := &captureLogStore{}
+			rec := usage.New(usage.UsageConfig{
+				BatchSize: 100, FlushInterval: time.Hour,
+				QuotaFlushInterval: time.Hour,
+			}, store, nil)
+			bal := billing.NewBalances(fakeBalanceLoader{
+				m:  map[int64]int64{1: 10_000_000_000}, // $10
+				gm: map[int64]int{10: c.groupBP},       // ck-1 → groupID 10
+			}, nil)
+			require.NoError(t, bal.Reload(context.Background()), "快照加载（余额 $10 + 组倍率）")
+			entry := &domain.PriceEntry{
+				Model: "gpt-4o", Mode: domain.PriceModeToken,
+				InputPerM: new(priceInputPerM),
+				Source:    domain.PricingSourceManual,
+			}
+			p := newTestProxyBillingT3Logs(t, srv.URL,
+				&fakePriceLookup{entries: map[string]*domain.PriceEntry{"gpt-4o": entry}},
+				bal, rec)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"gpt-4o","messages":[]}`))
+			req.Header.Set("Authorization", "Bearer ck-1")
+			recw := httptest.NewRecorder()
+			p.HandleChat(recw, req)
+			require.Equal(t, 200, recw.Code, "body=%s", recw.Body.String())
+
+			require.NoError(t, rec.Close(context.Background()))
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			require.Len(t, store.logs, 1)
+			require.Equal(t, rawWant, store.logs[0].RawCost,
+				"原始成本 = 600 单位（$6e-7；旧单位 1e-5 USD 下这里是 0）")
+			require.Equal(t, c.wantCost, store.logs[0].Cost, "倍率后成本")
+		})
+	}
+}
+
 // TestProxyBillingMultiplierAssignment 用户-组专属倍率（按组挂载，
 // 用户覆盖组）：(1,10) ×2 → cost 翻倍（130×2 = 260），单写点落 rec + Billed
 // 出生标记照常。
