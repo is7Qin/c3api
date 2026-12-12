@@ -154,3 +154,20 @@
 ```bash
 go test ./internal/repository -count=1
 ```
+
+- **组织 owner 面（0019，P4）**：`org_invites` / `org_audit_log` 是 raw SQL 面（无 ent
+  实体），持久面在 `org_invites_repo.go`（邀请 + 审计写点）与 `org_owner_repo.go`
+  （组织摘要/roster/成员软删/成员本人面/授权快照装载/转账）。三条结构约束：
+  **按 token accept**（`token_hash` 唯一索引；明文 token 只在邮件里，service 生成
+  `sha256` 后落库——`org_invites` **不存 role 列**，邀请恒为 member）；部分唯一
+  `(org_id, email_normalized) WHERE status='pending'` 让 resend 复用同一行、并发重复
+  邀请撞 23505 ⇒ 409；`org_audit_log.action` 是形状 CHECK（词表在
+  `domain.OrgAuditAction*`），`(org_id, request_key)` 部分唯一承载转账幂等。
+  **转账锁序（K7′ 权威序）**：`TransferOrgFunds` 的前两条语句就是
+  `org_wallets(FOR UPDATE) → organizations(FOR KEY SHARE)`（之后才 `org_members →
+  users`）；**不预锁 organizations**（钱包类事务先锁组织行会与结算车道反向成环）。
+  `LockOrgOwner` 是写命令的事务内二次校验（非 owner = ErrNotFound ⇒ 404）；
+  `RemoveOrgMember` 软删 + 审计、`AcceptOrgInviteMembership` removed 行原地再激活。
+  `balance_logs` 的 `org_transfer` 分录仍经 ent 构建器（`OrgRepo.client`，同一事务
+  client）：列是 `character varying`，ent 侧枚举值必须与 `domain.BalanceLogSource`
+  词表逐字一致。

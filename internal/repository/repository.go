@@ -149,7 +149,7 @@ func newRepository(client *ent.Client, drv dialect.Driver, pool *pgxpool.Pool) *
 		Keys:                &KeyRepo{client: client, driver: drv},
 		ManagementKeys:      &ManagementKeyRepo{client: client},
 		Assignments:         &GroupAssignmentRepo{client: client},
-		Orgs:                &OrgRepo{driver: drv},
+		Orgs:                &OrgRepo{driver: drv, client: client},
 		Settings:            &SettingRepo{client: client},
 		Usages:              &UsageRepo{client: client, pool: pool},
 		ErrLogs:             &ErrLogRepo{client: client},
@@ -393,6 +393,28 @@ type TxStore interface {
 	WriteOffOrgWallet(ctx context.Context, orgID, amount int64, requestKey *string, actorID *int64, memo *string) (*domain.OrgWallet, bool, error)
 	UpdateOrgMemberFunds(ctx context.Context, p *domain.OrgMemberFundPatch) (*domain.OrgFundMember, error)
 	ResetOrgMemberBudget(ctx context.Context, orgID, userID, actorID int64) (int64, error)
+	// 组织 owner 面（spec 2026-12-12-org-shared-balance §9.2/§19，P4）。
+	// **转账锁序**（K7′ 权威序）：TransferOrgFunds 的前两条语句就是
+	// org_wallets(FOR UPDATE) → organizations(FOR KEY SHARE)，之后才 org_members → users；
+	// 调用方只许用 service.orgFundTransferTx 包住（**不**预锁 organizations）。
+	// 其余写原语（LockOrgOwner/RemoveOrgMember/邀请生命周期/InsertOrgAudit）与
+	// 成员类事务同形：调用方事务首语句 LockOrganization（service.orgFundPolicyTx）。
+	LockOrgWallet(ctx context.Context, orgID int64) (*domain.OrgWallet, error)
+	LockOrganizationKeyShare(ctx context.Context, orgID int64) error
+	LockOrgOwner(ctx context.Context, orgID, userID int64) error
+	LockOrgMember(ctx context.Context, orgID, userID int64) (*domain.OrgMember, error)
+	TransferOrgFunds(ctx context.Context, req *domain.OrgTransferRequest) (*domain.OrgTransferResult, error)
+	RemoveOrgMember(ctx context.Context, orgID, targetUserID, actorID int64) (*domain.OrgMember, error)
+	InsertOrgAudit(ctx context.Context, e *domain.OrgAuditEntry) error
+	CreateOrgInvite(ctx context.Context, orgID int64, emailNormalized, tokenHash string, invitedBy int64, expiresAt time.Time) (*domain.OrgInvite, error)
+	ResendOrgInvite(ctx context.Context, orgID, inviteID int64, tokenHash string, expiresAt time.Time) (*domain.OrgInvite, error)
+	RevokeOrgInvite(ctx context.Context, orgID, inviteID int64) (*domain.OrgInvite, error)
+	LockOrgInviteByToken(ctx context.Context, orgID int64, tokenHash string) (*domain.OrgInvite, error)
+	MarkOrgInviteStatus(ctx context.Context, orgID, inviteID int64, status domain.OrgInviteStatus) (*domain.OrgInvite, error)
+	AcceptOrgInviteMembership(ctx context.Context, orgID, inviteID, userID int64) (*domain.OrgMember, error)
+	// PatchOrganizationAudited owner 改名 + 审计（单语句 CTE；调用方事务已持
+	// organizations 锚与 owner 复核）。管理面的 PatchOrganization 保持不变。
+	PatchOrganizationAudited(ctx context.Context, orgID int64, name string, actorID int64, action domain.OrgAuditAction) (*domain.Organization, error)
 }
 
 // WithTx 在单事务内执行 fn：ent `Tx().Client()` 模式构造 tx 版 Repository

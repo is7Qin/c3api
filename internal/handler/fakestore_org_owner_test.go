@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package handler
+
+// handler 侧 fakeStore 的 P4 owner 面占位（让 *fakeStore 继续满足 service.Store）。
+//
+// 与 service 侧同纪律：P4 的行为验收在**真库**（owner 面端点用 httptest + 真
+// service/repository 的 PG 用例覆盖路由与 404 语义），handler 单测只在这里满足
+// 接口形状——不复制一套内存锁序/双分录语义（那会是第三套实现）。
+
+import (
+	"context"
+	"time"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/repository"
+)
+
+func (f *fakeStore) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.OrgOwnerSummary, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64) ([]*domain.OrgRosterMember, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) GetMyOrgMembership(ctx context.Context, userID int64) (*domain.MyOrgMembership, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (f *fakeStore) LoadOrgMemberships(ctx context.Context) ([]domain.OrgMembershipFact, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) ListOrgInvites(ctx context.Context, orgID int64) ([]*domain.OrgInvite, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) ListMyInvitations(ctx context.Context, emailNormalized string) ([]*domain.MyInvitation, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) GetOrgInviteByToken(ctx context.Context, tokenHash string) (*domain.OrgInvite, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (f *fakeStore) GetOrgInvite(ctx context.Context, orgID, inviteID int64) (*domain.OrgInvite, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (f *fakeStore) GetPendingOrgInvite(ctx context.Context, orgID int64, emailNormalized string) (*domain.OrgInvite, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (f *fakeStore) OrgMemberEmailActive(ctx context.Context, orgID int64, emailNormalized string) (bool, error) {
+	return false, nil
+}
+
+// --- handler fakeTx 的 P4 TxStore 占位（同 service 侧纪律：行为验收在真库） ---
+
+func (t *fakeTx) LockOrgWallet(ctx context.Context, orgID int64) (*domain.OrgWallet, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (t *fakeTx) LockOrganizationKeyShare(ctx context.Context, orgID int64) error {
+	return repository.ErrNotFound
+}
+
+func (t *fakeTx) LockOrgOwner(ctx context.Context, orgID, userID int64) error {
+	return repository.ErrNotFound
+}
+
+func (t *fakeTx) LockOrgMember(ctx context.Context, orgID, userID int64) (*domain.OrgMember, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (t *fakeTx) TransferOrgFunds(ctx context.Context, req *domain.OrgTransferRequest) (*domain.OrgTransferResult, error) {
+	return nil, repository.ErrConflict
+}
+
+func (t *fakeTx) RemoveOrgMember(ctx context.Context, orgID, targetUserID, actorID int64) (*domain.OrgMember, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (t *fakeTx) InsertOrgAudit(ctx context.Context, e *domain.OrgAuditEntry) error {
+	return nil
+}
+
+func (t *fakeTx) PatchOrganizationAudited(ctx context.Context, orgID int64, name string, actorID int64, action domain.OrgAuditAction) (*domain.Organization, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (t *fakeTx) CreateOrgInvite(ctx context.Context, orgID int64, emailNormalized, tokenHash string, invitedBy int64, expiresAt time.Time) (*domain.OrgInvite, error) {
+	return nil, repository.ErrConflict
+}
+
+func (t *fakeTx) ResendOrgInvite(ctx context.Context, orgID, inviteID int64, tokenHash string, expiresAt time.Time) (*domain.OrgInvite, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (t *fakeTx) RevokeOrgInvite(ctx context.Context, orgID, inviteID int64) (*domain.OrgInvite, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (t *fakeTx) LockOrgInviteByToken(ctx context.Context, orgID int64, tokenHash string) (*domain.OrgInvite, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (t *fakeTx) MarkOrgInviteStatus(ctx context.Context, orgID, inviteID int64, status domain.OrgInviteStatus) (*domain.OrgInvite, error) {
+	return nil, repository.ErrNotFound
+}
+
+func (t *fakeTx) AcceptOrgInviteMembership(ctx context.Context, orgID, inviteID, userID int64) (*domain.OrgMember, error) {
+	return nil, repository.ErrNotFound
+}

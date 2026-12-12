@@ -35,6 +35,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/ent"
 )
 
 // orgColumns 是组织行列序的**唯一**清单（SELECT 与 RETURNING 共用；单表语句里
@@ -47,6 +48,11 @@ type OrgRepo struct {
 	// driver 为 raw SQL 入口（dialect.Driver；WithTx 内为 txDriver，替换写因此与
 	// 调用方事务同连接）。
 	driver dialect.Driver
+	// client 是 ent 客户端（WithTx 内为 tx client）。org 面本身是 raw SQL，**唯一**
+	// 用途是 P4 转账双分录的用户侧 `balance_logs` 行：那必须与 users.balance 变更
+	// 同事务，且 balance_logs 的写入语义（created_at 等）仍只经 ent 构建器一处
+	// （先例 repository.BalanceLogRepo）。nil = 测试构造的裸 OrgRepo（转账报装配错误）。
+	client *ent.Client
 }
 
 // --- 读面（常驻 repo） ---
