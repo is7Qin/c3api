@@ -51,15 +51,21 @@ func geminiStreamParam(stream bool) *bool {
 //
 // **值域（唯一声明处）**：`generate`（`:generateContent`，原生直通与转换两条
 // 车道共用）/ `stream`（`:streamGenerateContent`，同上）/ `countTokens`
-// （`:countTokens`，spec gemini-native-passthrough S2 的新增值，**本切片不产生**
-// ——S1 不注册该端点）。三个值都由调用点按请求的 URL 动作给出，不由本函数推导：
-// 本函数只映射 stream 布尔，countTokens 是独立端点、不经过这里。
+// （`:countTokens`，spec gemini-native-passthrough §5.3 S2 的新增值，只在
+// `handleGeminiCountTokens` 写）。前两个值由调用点按请求的 URL 动作给出：
+// 本函数只映射 stream 布尔；countTokens 是独立端点、不经过这里（用
+// geminiActionCountTokens 常量）。
 func geminiAction(stream bool) string {
 	if stream {
 		return "stream"
 	}
 	return "generate"
 }
+
+// geminiActionCountTokens `:countTokens` 的动作词（值域第三值；不经过
+// geminiAction——那个函数只映射 stream 布尔，硬塞第三个分支会让两个既有动作的
+// 判据与 countTokens 混在一起）。
+const geminiActionCountTokens = "countTokens"
 
 // geminiLane 车道标签（spec §5.2）：`native` = 原生直通调用器（caller_gemini.go），
 // `converted` = 协议转换调用器（caller_converted.go）。
@@ -156,6 +162,31 @@ func (p *Proxy) readGeminiFormatBody(body []byte, fp formatParams, w http.Respon
 		return "", false, nil, false
 	}
 	return fp.Model, fp.Stream != nil && *fp.Stream, injected, true
+}
+
+// readGeminiCountTokensBody `:countTokens` 的读后处理（spec
+// gemini-native-passthrough §5.3.2）：URL 的 `{model}` 必填、body 只做
+// **JSON 合法性与重复顶层键硬门**，**不注入 model**。
+//
+// 与 `readGeminiFormatBody` 的唯一差别就是"不注入"：`CountTokensRequest` 没有
+// `model` 字段（模型在 URL 里），注入会往上游发一个它不认识的顶层键，且出网体的
+// 「除 model 外零改动」不再成立。重复键硬门仍然保留——`model`/`stream` 重复会
+// 让「网关看到的」与「上游执行的」分叉，虽然本端点不消费它们（防御一致性，
+// 判据与四条转发面同一份 `duplicateTopLevelKey`）。
+func readGeminiCountTokensBody(body []byte, model string, w http.ResponseWriter) ([]byte, bool) {
+	if model == "" {
+		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: model is required")
+		return nil, false
+	}
+	if !json.Valid(body) {
+		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: invalid JSON")
+		return nil, false
+	}
+	if k := duplicateTopLevelKey(body, sensitiveBodyKeys); k != "" {
+		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: duplicate "+k+" key")
+		return nil, false
+	}
+	return body, true
 }
 
 // geminiStreamInterval 通用保活间隔的 gemini 决议：JSON 数组模式下必须为 0

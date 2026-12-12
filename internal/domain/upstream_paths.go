@@ -138,8 +138,55 @@ func ResolveUpstreamPath(ct credential.Type, up *TemplateUpstream, key UpstreamP
 	return "/v1/" + defaultTail
 }
 
-// ExpandUpstreamPath 取 gemini 上游最终拼进 URL 的路径（spec chat-to-gemini
-// §4.1/§4.3，**全仓唯一展开器**：proxy 热路径、探测执行共用本函数）。
+// UpstreamAction gemini 上游路径的 `{action}` 展开值（spec gemini-native-passthrough
+// §5.3 S2 的 action 参数化）。
+//
+// 为什么不是 `stream bool`：`{action}` 的值域今天是三值，而布尔只能表达两值——
+// `:countTokens` 不是"流式的变体"，它是第三个**动作**（非流式、不追加 `alt=sse`、
+// 响应无 usageMetadata）。用布尔编码会让调用点把 countTokens 硬塞进
+// `stream=false` 分支、把动作决策从展开器漏到每个调用点（spec §5.3.2 要求动作在
+// 唯一展开器里展开）。
+type UpstreamAction string
+
+const (
+	// UpstreamActionGenerateContent `:generateContent`（非流式）。
+	UpstreamActionGenerateContent UpstreamAction = "generateContent"
+	// UpstreamActionStreamGenerateContent `:streamGenerateContent`（流式；`alt=sse`
+	// 由 proxy 的 geminiUpstreamPath 追加，不是本值的一部分）。
+	UpstreamActionStreamGenerateContent UpstreamAction = "streamGenerateContent"
+	// UpstreamActionCountTokens `:countTokens`（spec gemini-native-passthrough §5.3：
+	// 直通真上游真 tokenizer；非流式、无 alt=sse）。
+	UpstreamActionCountTokens UpstreamAction = "countTokens"
+)
+
+// UpstreamActionForStream 流式布尔 → 动作（**唯一**映射点）：既有 bool 入口
+// `ExpandUpstreamPath` 只经这里取动作，别处不得再写一份 stream?stream:generate。
+func UpstreamActionForStream(stream bool) UpstreamAction {
+	if stream {
+		return UpstreamActionStreamGenerateContent
+	}
+	return UpstreamActionGenerateContent
+}
+
+// ExpandUpstreamPath 既有 bool 入口：把 stream 归一成动作后委托**唯一展开器**
+// `ExpandUpstreamPathAction`。
+//
+// 它保留的唯一理由是「既有调用点零行为变化」（spec gemini-native-passthrough
+// §10/§12.1）：proxy 的三个 gemini 上游方向与探测执行都传 `stream bool`，改签名
+// 会把动作决策的改动扩散到它们（probe 不在本切片路径所有权内）。薄包装只做一次
+// `UpstreamActionForStream`，被内联后热路径的分配面与参数化之前逐位相同
+// （`TestExpandUpstreamPathAllocsSingleString` 的「1 次结果分配」口径不变，
+// `BenchmarkExpandUpstreamPathAction` 给出两个入口的 ns/alloc 对照）。
+//
+// 需要第三个动作（`:countTokens`）时**直接**调 `ExpandUpstreamPathAction`，
+// 不要给本函数再加一个布尔。
+func ExpandUpstreamPath(ct credential.Type, up *TemplateUpstream, model string, stream bool) string {
+	return ExpandUpstreamPathAction(ct, up, model, UpstreamActionForStream(stream))
+}
+
+// ExpandUpstreamPathAction 取 gemini 上游最终拼进 URL 的路径（spec chat-to-gemini
+// §4.1/§4.3 + spec gemini-native-passthrough §5.3，**全仓唯一展开器**：proxy 热
+// 路径、探测执行共用本函数）。动作由调用方显式给出（三个 `UpstreamAction*` 值）。
 //
 // 与 ResolveUpstreamPath 的区别只有两点，都是为了 gemini 的路径形态：
 //   - 默认值是**模板**（`UpstreamDefaultTplGemini`，带 `{model}`/`{action}`）
@@ -151,18 +198,17 @@ func ResolveUpstreamPath(ct credential.Type, up *TemplateUpstream, key UpstreamP
 //   - 其余（非 custom / 未配置 / up == nil / Paths == nil）→ 默认模板；
 //   - 覆盖值里既无 `{model}` 也无 `{action}` ⇒ **原样返回**（静态路径：允许
 //     运维指向代理前缀或固定端点，展开器不猜也不补斜杠）；
-//   - `{action}` → `generateContent` / `streamGenerateContent`（**单点决策**：
-//     动作只在这里按 stream 选一次）；`{model}` → `url.PathEscape(model)`
-//     （客户端可控，必须转义）。注意 PathEscape 的**实际语义**：它编码 `/`、`?`、
-//     `#`、`%` 等分隔符，但**保留** `:`（以及 `@`、`+`、`$`、`&`、`=` 等
-//     sub-delims；`'` 与 `;` 反而**会**被编码成 `%27`/`%3B`）——所以模型名
-//     `evil:443` 转义后仍是 `evil:443`，`:` 不会被编码。「不会越出路径段」靠的
-//     是 `/` 被编码（`%2F`），不是靠 `:`。
+//   - `{action}` → 调用方给的 `UpstreamAction`（**单点决策**：动作只在这里按参数
+//     选一次）；`{model}` → `url.PathEscape(model)`（客户端可控，必须转义）。
+//     注意 PathEscape 的**实际语义**：它编码 `/`、`?`、`#`、`%` 等分隔符，但
+//     **保留** `:`（以及 `@`、`+`、`$`、`&`、`=` 等 sub-delims；`'` 与 `;` 反而
+//     **会**被编码成 `%27`/`%3B`）——所以模型名 `evil:443` 转义后仍是 `evil:443`，
+//     `:` 不会被编码。「不会越出路径段」靠的是 `/` 被编码（`%2F`），不是靠 `:`。
 //
 // 无 error 出口是**契约**（spec §6.2）：模板形态已在写面（ValidateUpstreamPath）
 // 校验，PathEscape 不会失败 ⇒ 数据面不新增错误分支，datapath 门禁的
 // Release 计数因此保持不变。
-func ExpandUpstreamPath(ct credential.Type, up *TemplateUpstream, model string, stream bool) string {
+func ExpandUpstreamPathAction(ct credential.Type, up *TemplateUpstream, model string, action UpstreamAction) string {
 	tpl := UpstreamDefaultTplGemini
 	if ct == credential.TypeCustom && up != nil && up.Paths != nil {
 		if v := up.Paths[string(UpstreamPathGemini)]; v != "" {
@@ -174,15 +220,11 @@ func ExpandUpstreamPath(ct credential.Type, up *TemplateUpstream, model string, 
 	if !hasModel && !hasAction {
 		return tpl // 静态覆盖值：原样使用（与 ResolveUpstreamPath 的 custom 透传同义）
 	}
-	action := "generateContent"
-	if stream {
-		action = "streamGenerateContent"
-	}
 	// 热路径专项（占绝大多数请求）：默认模板 = 一次多操作数拼接（单次分配）+
 	// PathEscape（干净模型名零分配），比通用单遍展开少 1 次分配。语义与下面的
 	// 通用分支逐字节等价（`UpstreamDefaultTplGemini` 就是这个字面量）。
 	if tpl == UpstreamDefaultTplGemini {
-		return "/v1beta/models/" + url.PathEscape(model) + ":" + action
+		return "/v1beta/models/" + url.PathEscape(model) + ":" + string(action)
 	}
 	// 通用模板：单遍展开（一次 Grow + 一次 String ⇒ 1 次结果分配），不引入
 	// strings.Replacer（每请求构造会多 2 次分配）。
@@ -205,7 +247,7 @@ func ExpandUpstreamPath(ct credential.Type, up *TemplateUpstream, model string, 
 			b.WriteString(url.PathEscape(model))
 			rest = rest[len("{model}"):]
 		case strings.HasPrefix(rest, "{action}") && hasAction:
-			b.WriteString(action)
+			b.WriteString(string(action))
 			rest = rest[len("{action}"):]
 		default:
 			// 未展开的花括号：写面已拒（ValidateUpstreamPath 的段白名单），这里

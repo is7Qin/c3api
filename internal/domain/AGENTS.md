@@ -27,9 +27,15 @@
   发生：规则据此降级为「不可判定」，与「body 溢出 2/8 MiB」无关）与
   `ImagePreviews`（校验后的 data URL 列表）。
 - `upstream_paths.go`：出站路径的**唯一**权威——第 8 个键 `UpstreamPathGemini`、
-  模板 `v1beta/models/{model}:{action}`、`ExpandUpstreamPath`（模板形态的单一展开器，
-  无 error 返回 ⇒ 数据面 Release 计数不变）与写面校验 `ValidateUpstreamPath`
-  （长度上限 + 模板变量白名单「只许 {model}/{action}」+ 不覆盖 `alt=`）。
+  模板 `v1beta/models/{model}:{action}`、`ExpandUpstreamPathAction`（模板形态的单一
+  展开器，动作由参数显式给出；无 error 返回 ⇒ 数据面 Release 计数不变）、
+  `ExpandUpstreamPath`（既有 bool 入口，只做 `stream ⇒ UpstreamAction*` 归一后委托，
+  保留是为了既有调用点零行为变化；热路径 1 次结果分配的口径不变）与写面校验
+  `ValidateUpstreamPath`（长度上限 + 模板变量白名单「只许 {model}/{action}」+
+  不覆盖 `alt=`）。**动作值域唯一声明**：`UpstreamActionGenerateContent`（默认）/
+  `UpstreamActionStreamGenerateContent`（流式，`alt=sse` 仍由 proxy 追加）/
+  `UpstreamActionCountTokens`（spec gemini-native-passthrough §5.3 的第三动作；
+  不要给 bool 入口再加布尔——新动作直接调 action 入口）。
 - `format_policy.go` 的两视图不可混用：`FormatsAllowedFor`（fail-closed，写面/校验用）与
   `FormatAllowedFor`（表外类型放行，路由用）；`RoutableFormats()` 是「可作路由格式」的全集
   （含 gemini——它既能是客户端协议也能是**上游**目标）。
