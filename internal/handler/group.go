@@ -6,7 +6,6 @@ package handler
 
 import (
 	"errors"
-	"math"
 	"net/http"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -124,7 +123,16 @@ func (h *AdminAPI) PutGroupsId(w http.ResponseWriter, r *http.Request, id int64)
 			httpface.WriteErr(w, http.StatusBadRequest, "price_multiplier must be in [0, 10]")
 			return
 		}
-		g.PriceMultiplier = int(math.Round(*in.PriceMultiplier * 10000))
+		// 换算与「能否用 1bp 表示」的判据只有一处（handler/convert.go 的
+		// apiMultiplierToMillis → httpface.NormalToMultBPChecked）。这里曾自写
+		// `int(math.Round(v*10000))`：`0.00004` 于是静默变成 0 = 整组免费，而
+		// PUT /api/admin/groups/{id} 正是用户实际踩到的入口（spec §S3.3 第 7 个写面）。
+		bp, err := apiMultiplierToMillis(in.PriceMultiplier)
+		if err != nil {
+			httpface.WriteErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		g.PriceMultiplier = *bp
 	}
 	// protocol_convert 缺省（null/省略）= 保持原值（读改写路径携带原值自然
 	// 保留）；显式数组（含空数组 = 清空既有方向）→ 覆盖。

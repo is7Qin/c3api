@@ -266,7 +266,10 @@ func accountPatchFromBody(ctx context.Context, f *AccountConfigPatch) (inputmode
 		if f.UpstreamCostMultiplier.IsNull() {
 			return p, errors.New("upstream_cost_multiplier must not be null")
 		}
-		bp := normalToMult(f.UpstreamCostMultiplier.MustGet())
+		bp, err := normalToMult(f.UpstreamCostMultiplier.MustGet())
+		if err != nil {
+			return p, err
+		}
 		p.UpstreamCostMultiplierBp = &bp
 	}
 	if v, err := nullableScalar(f.BaseUrl, "base_url"); err != nil {

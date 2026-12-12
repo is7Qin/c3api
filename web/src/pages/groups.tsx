@@ -27,7 +27,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Badge } from '@/components/ui/badge'
 import { toast } from '@/components/ui/toast'
-import { formatDateTime } from '@/components/fmt'
+import { MIN_MULTIPLIER_STEP, formatDateTime, parseMultiplierInput } from '@/components/fmt'
 import { formatGroupMultiplier as formatMultiplier } from '@/components/group-option'
 import { cn } from '@/lib/utils'
 import type { TFunction } from 'i18next'
@@ -199,13 +199,14 @@ function ServiceTierForceSection({ open, onToggle, value, onChange, summary, sho
 // 「清除为未设置」（提交 null）；勾选留空且未清除 = 省略键（沿用当前值）。
 interface AssignRowMult { mult: string; cleared: boolean }
 
-// 倍率输入归一（创建/编辑共用）：空 = undefined（省略键）；非数字/越界抛错；
-// 正常值返回数字（0 = 免费组，1 = ×1，上限 10）。
+// 倍率输入归一（创建/编辑共用）：空 = undefined（省略键）；非数字/越界/`0<v<0.0001`
+// 抛错；正常值返回数字（0 = 免费组，1 = ×1，上限 10）。判据唯一在 fmt.ts 的
+// `parseMultiplierInput`（与后端 `NormalToMultBPChecked` 同口径，别在这里再写一份）。
 const normalizeMultiplierInput = (v: string, invalidMsg: string): number | undefined => {
   const m = v.trim()
   if (m === '') return undefined
-  const n = Number(m)
-  if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error(invalidMsg)
+  const n = parseMultiplierInput(m)
+  if (n == null) throw new Error(invalidMsg)
   return n
 }
 
@@ -242,7 +243,7 @@ function AssignUserRow({ uid, label, checked, row, onToggle, onMult, onClear, t 
             type="number"
             min={0}
             max={10}
-            step={0.1}
+            step={MIN_MULTIPLIER_STEP}
             value={row?.mult ?? ''}
             placeholder={t('groups.assignMultiplierPlaceholder')}
             onChange={e => onMult(uid, e.target.value)}
@@ -464,8 +465,8 @@ export default function Groups() {
         const row = assignMult[uid]
         const v = row?.mult.trim()
         if (v !== undefined && v !== '') {
-          const n = Number(v)
-          if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error(t('groups.multiplierInvalid'))
+          const n = parseMultiplierInput(v)
+          if (n == null) throw new Error(t('groups.multiplierInvalid'))
           muls[String(uid)] = n
         } else if (row?.cleared) {
           muls[String(uid)] = null
@@ -491,10 +492,9 @@ export default function Groups() {
   const clearRowMult = (uid: number) => setAssignMult(m => ({ ...m, [uid]: { mult: '', cleared: true } }))
   // 批量倍率：勾选 2+ 用户时整行统一设置/清除（对所有勾选用户生效，覆盖其行内值）
   const applyBatchMult = () => {
-    const v = assignBatchMult.trim()
-    if (v === '' || assignChecked.length < 2) return
-    const n = Number(v)
-    if (!Number.isFinite(n) || n < 0 || n > 10) {
+    if (assignBatchMult.trim() === '' || assignChecked.length < 2) return
+    const n = parseMultiplierInput(assignBatchMult)
+    if (n == null) {
       toast.add({ title: t('groups.multiplierInvalid'), type: 'error' })
       return
     }
@@ -783,7 +783,7 @@ export default function Groups() {
                   type="number"
                   min={0}
                   max={10}
-                  step={0.1}
+                  step={MIN_MULTIPLIER_STEP}
                   value={createMultiplier}
                   placeholder="1"
                   onChange={e => setCreateMultiplier(e.target.value)}
@@ -862,7 +862,7 @@ export default function Groups() {
                   type="number"
                   min={0}
                   max={10}
-                  step={0.1}
+                  step={MIN_MULTIPLIER_STEP}
                   value={editMultiplier}
                   onChange={e => setEditMultiplier(e.target.value)}
                   onKeyDown={e => { if (e.key === 'Enter' && editName.trim() && !rename.isPending) rename.mutate() }}
@@ -984,7 +984,7 @@ export default function Groups() {
                   type="number"
                   min={0}
                   max={10}
-                  step={0.1}
+                  step={MIN_MULTIPLIER_STEP}
                   value={assignBatchMult}
                   placeholder={t('groups.assignBatchPlaceholder')}
                   onChange={e => setAssignBatchMult(e.target.value)}
