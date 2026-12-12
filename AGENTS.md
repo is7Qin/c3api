@@ -78,7 +78,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 - **金额单位（spec money-unit-scale）：最小金额单位 = 1e-9 USD，常量唯一在 `domain.MoneyUnitsPerUSD`**（`1 USD = 1e9` 单位 = 100 分 × `MoneyUnitsPerCent`）。历史名字 `*_millis`/`*_milli`/`credit_milli` 与「毫分」措辞一律**按新单位解读**（列名不改，改列名是另一件事）。四条硬约束：
   1. **禁止**在任何包内再写 `1e5`/`100_000` 做金额换算（USD ↔ 单位只走 `internal/httpface/convert.go` 的 `USDToUnits`/`UnitsToUSD`；前端只走 `web/src/components/fmt.ts`）。A4 门禁用 grep 钉住。
   2. **单位变更只能走迁移**（`internal/db/migrate/migrations/NNNN_*`，一条 SQL 把每个金额列 ×N），**禁止**进程内启动期缩放或读路径乘系数——两个实例用不同系数读同一行就是静默错账。
-  3. **金额变更必须停机滚升**（`replicas=0` → 等心跳过期 → `helm upgrade` → 恢复）；`migrate.NeedsZeroInstances()` + `-migrate up` 的 preflight 会拒绝有心跳实例时的升级（详见 `deploy/helm/README.md` 与 `internal/db/migrate/AGENTS.md`）。迁移 Job 的 ceiling 按**数据量**定，不按「卡锁」定：0016 是单事务全表 UPDATE，1e6 行 `usage_logs` 实测 545-634 s（≈630 s/1e6 行），默认 `migrations.job.activeDeadlineSeconds=3600`（覆盖 ~5.7e6 行），大库 `--set migrations.job.activeDeadlineSeconds=<更大>`；超时**只回滚不半缩放**，脚本契约 `verify-helm-render.sh` 的 l) 钉住下限。
+  3. **金额变更必须停机滚升**（`replicas=0` → 等心跳过期 → `helm upgrade` → 恢复）；`migrate.NeedsZeroInstances()` + `-migrate up` 的 preflight 会拒绝有心跳实例时的升级（详见 `deploy/helm/README.md` 与 `internal/db/migrate/AGENTS.md`）。迁移 Job 的 ceiling 按**数据量**定，不按「卡锁」定：0016 是单事务全表 UPDATE，1e6 行 `usage_logs` 实测 545/634 s（空闲实例）到 1083/1105 s（实例仍在清理上一轮死元组时），预算 ≈630–1100 s/1e6 行，默认 `migrations.job.activeDeadlineSeconds=3600`（覆盖 ~3.3e6 行起），大库 `--set migrations.job.activeDeadlineSeconds=<更大>`；超时**只回滚不半缩放**，脚本契约 `verify-helm-render.sh` 的 l) 钉住下限。
   4. **倍率是 basis points 的业务语义（`×1e4`，10000 = ×1）与最小金额单位无关**；`0 < 倍率 < 0.0001` 无法用 bp 表示 ⇒ 400（`httpface.NormalToMultBPChecked`），**不得**静默舍成 0（0 = 免费）。
 - **commit**：标题一行英文(conventional 前缀)+正文中文；不擅自 push
 

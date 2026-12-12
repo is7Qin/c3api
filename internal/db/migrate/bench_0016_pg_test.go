@@ -86,6 +86,28 @@ func TestBenchRun0016MillionRowsPG(t *testing.T) {
 	seedElapsed := time.Since(seedStart)
 	t.Logf("SEED rows=%d elapsed=%s", bench0016Rows, seedElapsed.Round(time.Millisecond))
 
+	// 关掉 usage_logs 各分区的 autovacuum：一次 1e6 行的 UPDATE 立刻产生 1e6 死元组，
+	// autovacuum 会与迁移抢 I/O（实测能把 545 s 拖到 1105 s，且它的连接会让 pgtest 的
+	// `DROP ... WITH (FORCE)` 撞 55006）。关掉后测的是迁移本身，不是 autovacuum 的调度。
+	// 这是**测量夹具**的开关，不改任何被测语义；结束后恢复。
+	var benchTables []string
+	rows, err := db.QueryContext(ctx,
+		`SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		  WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname LIKE 'usage_logs\_%'`)
+	require.NoError(t, err)
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		benchTables = append(benchTables, name)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	for _, name := range benchTables {
+		_, err = db.ExecContext(ctx, `ALTER TABLE public."`+name+`" SET (autovacuum_enabled = false)`)
+		require.NoError(t, err)
+	}
+	t.Logf("autovacuum off on %d usage_logs partitions", len(benchTables))
+
 	// 真迁移：只升一步到 16（就是 Job 跑的那一步）。
 	start := time.Now()
 	up, err := migrate.Up(ctx, db, migrate.UpOptions{Target: 16})
@@ -99,6 +121,12 @@ func TestBenchRun0016MillionRowsPG(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT max(cost) FROM public.usage_logs WHERE request_id LIKE 'bench16-%'`).Scan(&maxCost))
 	require.Equal(t, int64(99999*10000), maxCost, "种子最大成本必须被 ×10000")
+
+	for _, name := range benchTables {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE public."`+name+`" RESET (autovacuum_enabled)`); err != nil {
+			t.Logf("restore autovacuum on %s: %v", name, err)
+		}
+	}
 
 	fmt.Printf("BENCH0016 rows=%d wall=%s ledger_execution_ms=%d max_cost_after=%d\n",
 		bench0016Rows, wall.Round(time.Millisecond), up.Applied[0].ExecutionMS, maxCost)
