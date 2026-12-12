@@ -35,18 +35,25 @@
   （上游给过 4xx/5xx 原样用；`statusOf=0` 的传输层中断 → 超时 504 / 其余 502，
   **禁止 code:0**）。三个 gemini **客户端**方向（`gemini_to_chat` / `gemini_to_resp` /
   `gemini_to_mess`）共用这一个写出器与三条闭合路径，**新增方向只加 `convertedCaller`
-  注册**（外加在 `isChatSource` 里判一次：gemini 源的三个方向都必须是 **false**——
-  那是"上游帧无事件名"的 chat 源判据，误判成 true 会让 gemini 帧被当 chat chunk 解析；
-  `converted_callers_test.go` 的集合断言钉住），不写第二套帧编码（`internal/proxy/gemini_mess_test.go`
+  注册**（「上游帧是不是 chat chunk」只由 `dir.Target() == FormatOpenAIChat` 决定——
+  `StreamMapper.Map` 的 chat 源自解析分支用同一判据，误判会让 gemini 帧被当 chat chunk
+  解析；`converted_callers_test.go` 的 `TestConvertedTargetProtocols` 用集合断言钉住），
+  不写第二套帧编码（`internal/proxy/gemini_mess_test.go`
   是"零 proxy 改动"的证据：两种编码 + 三条收尾路径 + net/gross 双口径）。
   gemini 作为**上游**的三个方向（`chat_to_gemini` / `resp_to_gemini` / `mess_to_gemini`，
   后两条见 `resp_gemini_test.go` / `mess_gemini_test.go`）同样**零新增传输代码**：注册只加
   `convCallers` 两行，wire 面（`x-goog-api-key` / 仅流式 `alt=sse` / 出网前剥离 `model`+`stream`
-  / `stripGeminiEnvelope`）由既有 `convertedCaller` 的 gemini 分支统一处理。**流末终止帧判据
-  已抽成 `needsTerminal(client, target, dir)`**（`caller_converted.go`）：它是行为面，
-  `mess_gemini_test.go` 的 `TestNeedsTerminalTable` 用 **12 方向 × {装/不装}** 真值表钉住——
-  新增方向先改这张表；**禁止**放宽成"凡是 Anthropic 客户端都装"（会给 `mess_to_resp` 双发终态），
-  `chat_to_gemini` 的「不装」是 §11-14 的**已知遗留**（修它要单独切片 + A/B）。
+  / `stripGeminiEnvelope`）由既有 `convertedCaller` 的 gemini 分支统一处理。**流末终止帧
+  没有安装规则**（spec `backlog-behavior-fixes` S1，`needsTerminal`/`isChatSource` 已删）：
+  转换车道**恒装** `sserelay.Config.Terminal`，「这个方向有没有终态」只由
+  `protoconv.StreamMapper.FinishOnce()` 的返回值回答（本就无所产的方向返回 nil ⇒ 零字节，
+  `TestConvertedCleanEOFNoTerminalDirectionAppendsNothing`）；新增方向不再需要来这里裁决
+  （十二方向产/不产的真值表在 `internal/protoconv/finish_once_test.go`）。
+  **幂等门唯一在 protoconv**：代理侧**禁止**再写 `if mapper.Done()` 守卫——
+  `Done()` 只是谓词（"客户端已收到过终态"，`terminalCloseOut` / `writeClientStreamError`
+  的 bool 形参），把它当门会让 `gw.close(nil)` 永不可达 ⇒ gemini 客户端的 JSON 数组模式
+  停在不闭合的 `[{…}`（`TestConvertedCleanEOFArrayModeClosesArrayAfterUpstreamTerminal`
+  三方向钉住，加门即红）。
   HTTP 面错误信封唯一在 `errors_envelope.go`（6 个格式感知 helper：
   非 gemini 原样走今天的写出函数、gemini 走 `{"error":{code,message,status}}`）。
 - **Gemini 原生直通车道**（spec `gemini-native-passthrough` §5.1 S1，`caller_gemini.go`
@@ -382,7 +389,10 @@ go test ./internal/proxy/ -run 'TestGeminiNative|TestGeminiLane|TestGeminiRoutab
 # gemini S2 新端点（A6–A10）：`:countTokens` 直通/准入/零计费/fail-closed + models 列表/单查
 go test ./internal/proxy/ -run 'TestGeminiCountTokens|TestGeminiModels|TestGeminiModel' -count=1
 go test ./internal/domain/ -run 'TestUpstreamPathExpandsAction|TestExpandUpstreamPathAction' -count=1   # §14-E10 判据面
-go test ./internal/proxy/ -run 'TestRespToGemini|TestMessToGemini|TestNeedsTerminalTable' -count=1   # gemini 作上游两方向 + 终止帧真值表
+go test ./internal/proxy/ -run 'TestRespToGemini|TestMessToGemini' -count=1   # gemini 作上游两方向
+# 流末终态（S1：安装规则已删，恒装 FinishOnce）+ 十二方向产/不产真值表
+go test ./internal/proxy/ -run 'TestConvertedCleanEOF|TestConvertedTargetProtocols' -count=1
+go test ./internal/protoconv/ -run 'TestFinishOnce' -count=1
 go test ./internal/proxy/ -run '^$' -bench 'BenchmarkGeminiNativeStream' -benchmem -count=1    # 直通流式车道基准（B-M4）
 go test ./internal/server/ -run TestGeminiV1Beta -count=1
 go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedContinuationNotEnqueued|TestContinuation' -count=1

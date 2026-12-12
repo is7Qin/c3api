@@ -27,28 +27,24 @@ func TestConvCallersComplete(t *testing.T) {
 	}
 }
 
-// TestConvertedCallerIsChatSource 上游=chat 的判定只对三个方向成立（mess→chat /
-// resp→chat / gemini→chat）：判错会让既有 4 方向走进 chat 分支（流式字节变化 /
-// 用量改走 chat 解析）。
-func TestConvertedCallerIsChatSource(t *testing.T) {
-	for _, pc := range domain.AllProtocolConverts() {
-		got := isChatSource(pc)
-		want := pc == domain.ProtocolConvertMessToChat || pc == domain.ProtocolConvertRespToChat ||
-			pc == domain.ProtocolConvertGeminiToChat
-		require.Equal(t, want, got, "isChatSource(%q)", pc)
-	}
-	require.False(t, isChatSource(domain.ProtocolConvertOff))
-}
-
-// TestConvertedTargetProtocols 目标协议派生：chat 目标只应由两个新方向产生
-// （既有方向不得因为改动而改指 chat）。
+// TestConvertedTargetProtocols 目标协议派生：chat 目标只应由 mess/resp/gemini 三个
+// 源方向产生（既有方向不得因为改动而改指 chat）。
+//
+// S1 删掉了 `isChatSource` 谓词：**「上游帧是不是 chat chunk」就是
+// `dir.Target() == FormatOpenAIChat`**（`StreamMapper.Map` 的 chat 源自解析分支用的
+// 正是这个判据），不再有第二份方向白名单。集合在这里显式钉住，新增方向若指向 chat
+// 就必须同批复核那三个解析点（chat chunk 无 `event:`、无顶层 type）。
 func TestConvertedTargetProtocols(t *testing.T) {
+	chatTargets := map[domain.ProtocolConvert]bool{
+		domain.ProtocolConvertMessToChat:   true,
+		domain.ProtocolConvertRespToChat:   true,
+		domain.ProtocolConvertGeminiToChat: true,
+	}
 	for _, pc := range domain.AllProtocolConverts() {
 		tgt := pc.Target()
 		require.NotEqual(t, domain.RequestFormat(""), tgt, "方向 %q 缺目标协议", pc)
-		if tgt == domain.FormatOpenAIChat {
-			require.True(t, isChatSource(pc), "目标 chat 的方向 %q 必须是 chat 源（convertedCaller 的 chat 分支依赖它）", pc)
-		}
+		require.Equal(t, chatTargets[pc], tgt == domain.FormatOpenAIChat,
+			"目标 chat 的方向集合变了（%q）：chat 源自解析分支依赖这个判据", pc)
 	}
 	_ = credential.TypeAPIKey // 保持 import 一致（helper 依赖 credential 类型）
 }

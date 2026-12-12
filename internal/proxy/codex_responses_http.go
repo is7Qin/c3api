@@ -648,11 +648,10 @@ func (a *codexConvertedStreamMapper) mapEvent(ev sserelay.Event) ([]byte, bool) 
 }
 
 // finish 流末补发（目标终止帧尚未产生时）：镜像目标 mapper 自产终止帧。
+// 幂等门唯一在 protoconv（FinishOnce：首调置位后恒 nil）——本适配层不再自带
+// 一版 `if Done() { return nil }`（与 FinishOnce 逐字等价，重复副本会随演进漂移）。
 func (a *codexConvertedStreamMapper) finish() []byte {
-	if a.mapper.Done() {
-		return nil
-	}
-	return a.mapper.Finish()
+	return a.mapper.FinishOnce()
 }
 
 // isSourceSSEDone 判定帧是否为源协议 [DONE]（data 载荷命中；event 名无关）。

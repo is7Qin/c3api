@@ -22,9 +22,11 @@ import (
 // `resp_gemini_test.go`：映射语义在 internal/protoconv，这里只判 wire 面、客户端
 // 形态与落账。
 //
-// 额外一条（A9 的收尾裁决）：`needsTerminal` 的**十二方向 × 装/不装**表——它决定
-// 代理在上游流末是否补发目标协议的终止帧；判宽会双发终态（客户端 SDK 直接报错），
-// 判窄会让客户端永远等不到 `message_stop`。
+// 上游流末的终态补发**不再有代理侧真值表**（`needsTerminal` 已删，spec
+// backlog-behavior-fixes S1）：转换车道恒装 `sserelay.Config.Terminal`，"某方向有没有
+// 终态"只由 `protoconv.StreamMapper.FinishOnce()` 回答（判宽会双发终态、客户端 SDK
+// 直接报错，判窄会让客户端永远等不到 `message_stop`——后半句现在由 protoconv 的
+// `finish_once_test.go` 与 proxy 的 `converted_terminal_install_test.go` 共同钉住）。
 
 // newMessGeminiTestProxyLogs 模板支持 gemini（上游），组级方向 = mess_to_gemini。
 func newMessGeminiTestProxyLogs(t *testing.T, upstream string, store *captureLogStore) *Proxy {
@@ -162,52 +164,11 @@ func TestMessToGeminiBlockedBillsZero(t *testing.T) {
 	require.Zero(t, store.logs[0].OutputTokens)
 }
 
-// TestNeedsTerminalTable A9 的收尾裁决：**十二方向 × 装/不装**的完整真值表。
-//
-// `needsTerminal` 决定「上游流已结束但目标 mapper 没产终止帧」时代理补不补。判据
-// 只有三条腿（`caller_converted.go`）：客户端是 gemini / 客户端是 resp / 客户端是
-// mess 且上游是 gemini。**刻意不写成「客户端是 mess 就装」**：mess 客户端 + 非
-// gemini 上游（`mess_to_resp` 等）由目标 mapper 自己产终态，判宽会双发
-// `message_delta`+`message_stop`（§13-C2）。
-func TestNeedsTerminalTable(t *testing.T) {
-	want := map[domain.ProtocolConvert]bool{
-		// gemini 客户端三方向：终态由前置 if 分支安装（裸 JSON + gw.close），
-		// 谓词本身恒 true（"客户端需要终态"）。
-		domain.ProtocolConvertGeminiToChat: true,
-		domain.ProtocolConvertGeminiToResp: true,
-		domain.ProtocolConvertGeminiToMess: true,
-		// chat 客户端三方向：上游自带的终态（chat 的 [DONE] / resp 的
-		// response.completed / mess 的 message_stop）已映射成 [DONE] ⇒ 不装。
-		domain.ProtocolConvertChatToResp:   false,
-		domain.ProtocolConvertChatToMess:   false,
-		domain.ProtocolConvertChatToGemini: false, // §11-14 遗留豁免（本切片不修）
-		// 上游是 chat 的另两方向：chat 上游可能不发 [DONE] 就关流 ⇒ 必须补。
-		domain.ProtocolConvertMessToChat: true,
-		domain.ProtocolConvertRespToChat: true,
-		// resp 客户端另两方向：response.completed 是唯一终态出口 ⇒ 补。
-		domain.ProtocolConvertMessToResp: false, // 客户端是 mess：目标 mapper 自产终态（§13-C2）
-		domain.ProtocolConvertRespToMess: true,
-		// 上游 gemini + 非 gemini 客户端（本切片）：上游末帧不一定带 finishReason。
-		domain.ProtocolConvertRespToGemini: true,
-		domain.ProtocolConvertMessToGemini: true,
-	}
-	all := domain.AllProtocolConverts()
-	require.Len(t, want, len(all), "真值表必须覆盖方向全集（新增方向先来这里裁决）")
-	for _, dir := range all {
-		w, ok := want[dir]
-		require.True(t, ok, "方向 %q 未裁决", dir)
-		got := needsTerminal(dir.Client(), dir.Target(), dir)
-		require.Equal(t, w, got, "needsTerminal(%q)", dir)
-	}
-
-	// 三条腿各自的判据（与上面的表互为交叉验证）。
-	require.True(t, needsTerminal(domain.FormatOpenAIResponses, domain.FormatGemini, domain.ProtocolConvertRespToGemini))
-	require.True(t, needsTerminal(domain.FormatAnthropic, domain.FormatGemini, domain.ProtocolConvertMessToGemini))
-	require.False(t, needsTerminal(domain.FormatAnthropic, domain.FormatOpenAIResponses, domain.ProtocolConvertMessToResp),
-		"mess 客户端 + resp 上游不装（§13-C2：目标 mapper 自产终态，判宽=双发）")
-	require.True(t, needsTerminal(domain.FormatGemini, domain.FormatOpenAIResponses, domain.ProtocolConvertGeminiToResp))
-	require.True(t, needsTerminal(domain.FormatGemini, domain.FormatOpenAIChat, domain.ProtocolConvertGeminiToChat))
-}
+// 关于「流末要不要补终态」：**安装规则表已删除**（spec backlog-behavior-fixes S1）。
+// 转换车道恒装 `sserelay.Config.Terminal`，「某方向有没有终态」只由
+// `protoconv.StreamMapper.FinishOnce()` 的返回值回答（十二方向的产/不产真值表在
+// `internal/protoconv/finish_once_test.go` 的 `TestFinishOnceTwelveDirections`），
+// 干净 EOF 的三条新行为端到端钉在 `converted_terminal_install_test.go`。
 
 // TestMessToGeminiCustomTemplatePatchApplies A10 的 patch load-bearing 格（mess 面），
 // 同构于 `TestRespToGeminiCustomTemplatePatchApplies`。
