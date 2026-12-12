@@ -89,7 +89,8 @@ func TestAllHTTPFormatsHaveDirectCaller(t *testing.T) {
 		"HTTP 面应为 5 个格式（chat/responses/anthropic/images/gemini）：RoutableFormats 变了要同步本断言与 forward.go 的注册表")
 }
 
-// TestGeminiClientFormatDoesNotStealOtherFormats gemini 进 RoutableFormats 后，// 四格式的客户端面零变化：模板只支持 chat 时，chat 请求照旧直连（不是被 gemini
+// TestGeminiClientFormatDoesNotStealOtherFormats gemini 进 RoutableFormats 后，
+// 四格式的客户端面零变化：模板只支持 chat 时，chat 请求照旧直连（不是被 gemini
 // 的路径分支配走）。
 func TestGeminiClientFormatDoesNotStealOtherFormats(t *testing.T) {
 	up := &capturedUpstream{}

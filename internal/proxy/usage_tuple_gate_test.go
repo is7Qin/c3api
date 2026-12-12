@@ -65,7 +65,7 @@ var usageTupleTTLGateFiles = map[string]bool{
 // 覆盖面反向漂移（数量不变、某车道失去门禁），所以两处断言都改。
 const usageTupleLiteralCount = 16
 
-// TestUsageTupleConstructorsCarryTools AST 门禁：白名单四文件的每个字段化
+// TestUsageTupleConstructorsCarryTools AST 门禁：白名单六文件的每个字段化
 // `usageTuple{...}` 字面量必须同时出现 `calls:` 与 `tools:`。
 //
 // 零值字面量 `usageTuple{}`（本地拒绝/未消费路径，spec §5.1 的「非构造点」）

@@ -72,8 +72,10 @@
   CallerCategory）冻结表钉住零漂移。日志字段值域汇总：`gemini_action ∈
   {generate, stream, countTokens}`（第三值只由 `handleGeminiCountTokens` 写，常量
   `geminiActionCountTokens`；`geminiAction(stream bool)` 仍只映射前两值）+ `gemini_alt_sse`
-  + `gemini_lane` + `gemini_drop`（值域单值 `count_tokens_unsupported`，只在 countTokens
-  fail-closed 时写；常量 `geminiCountTokensUnsupportedKey`）。**禁止**新增 `geminiCaller`/`geminiSink`/第二份
+  + `gemini_lane` + `gemini_drop`（`gemini_drop ∈ {count_tokens_unsupported}`——值域单值、
+  固定字面（常量 `geminiCountTokensUnsupportedKey`），**两条 fail-closed 入口各写一次**：
+  唯一出口 `geminiCountTokensFailClosed`（计数 + 一行日志 + 404 信封同处），
+  spec §14-E11 裁决）。**禁止**新增 `geminiCaller`/`geminiSink`/第二份
   字段映射或用例计算（历史禁令保留：唯一实现只在上面这几处；`geminiNativeCaller`
   是**传输车道**，不是第二份映射层）。
 - **Gemini `:countTokens`**（spec `gemini-native-passthrough` §5.3 S2，
@@ -112,7 +114,8 @@
   其余 502，与流内错误 `geminiErrorStatus` 共用（两个调用点一份表）。
   **观测与读面（B-I4）**：计数键的导出读口 `GeminiCountTokensUnsupported()`（进程级、
   无标签、不回零）；fail-closed 的 debug 日志用既有 gemini 字段 + 固定 drop 键
-  `gemini_drop=count_tokens_unsupported`（值域单值、机器可聚合）。**`/ops/workers` 接线
+  `gemini_drop=count_tokens_unsupported`——计数、**一行**日志与 404 信封同处**唯一出口**
+  `geminiCountTokensFailClosed`，**两条入口各写一次**（入口①不再只计数不记日志）。**`/ops/workers` 接线
   是待办**（照 `conv_local_rejects` 的同构路径要同时动 `internal/sdkbridge`、组合根、
   `openapi.yaml`、web locales——跨包 + 生成物，独立切片）。
   **准入/并发面（§14 复核）**：本端点**不新增**任何并发闸——`guardPipeline` 的既有两级
