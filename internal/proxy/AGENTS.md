@@ -42,16 +42,26 @@
   解析；`converted_callers_test.go` 的 `TestConvertedTargetProtocols` 用集合断言钉住），
   不写第二套帧编码（`internal/proxy/gemini_mess_test.go`
   是"零 proxy 改动"的证据：两种编码 + 三条收尾路径 + net/gross 双口径）。
-  **未注册路径的 404 = google 信封**（spec `backlog-behavior-fixes` F4）：`AIRouter`
-  末尾的 `/v1beta/*` 通配 + `r.NotFound` 的前缀分支都走
-  `writeGeminiEnvelope(404, "unsupported gemini action or path")`，其余前缀保持
-  `http.NotFound`（openai/anthropic 契约不变）。**两条都要有**：`GET
-  /v1beta/models/{model}` 的 `{model}` 是单段通配、会吞掉 `:predict` 这类动作段 ⇒
-  chi 认为「路径匹配/方法不符」，走 `MethodNotAllowedHandler`（405 + **空体**），
-  `NotFound` 轮不到；所以动作面的 404 由那条通配接（具体路由优先，实测
-  `TestGeminiV1BetaUnknownPathIsGoogleEnvelope` 六种形态）。
-  只统一 **404 体形状**：chi 真正判 405 的形态（路径命中具体路由但方法不符，例如
-  `PUT …:generateContent`）保持它的默认 405，本切片不改。
+  **`/v1beta` 面的 404 = google 信封，且「整个面」含方法不符**（spec
+  `backlog-behavior-fixes` F4；方法面是 B 裁 I1 的裁决）：`AIRouter` 末尾的
+  `/v1beta/*` 通配是**唯一**承载点，未匹配的路径**与任意方法**都走
+  `writeGeminiEnvelope(404, "unsupported gemini action or path")`。非 gemini 前缀
+  不注册 `NotFound` ⇒ chi 默认 `http.NotFound`（openai/anthropic 契约不变）。
+  **为什么不能只靠 `r.NotFound`**：`GET /v1beta/models/{model}` 的 `{model}` 是单段
+  通配、会吞掉 `:predict` 这类动作段 ⇒ chi 认为「路径匹配/方法不符」，本来走
+  `MethodNotAllowedHandler`（405 + **空体**），`NotFound` 轮不到。所以动作面/方法
+  面的 404 只能由那条通配接（具体路由优先，实测
+  `TestGeminiV1BetaUnknownPathIsGoogleEnvelope`：未注册动作 × 双段 × 动作面 GET ×
+  **方法不符** `PUT/PUT/DELETE` 共八形态 + `/v1/nope` 对照）。
+  **`r.NotFound` 里不再有 gemini 分支**（B 裁删的死代码：被通配完全遮蔽；别再加回来
+  ——「两层冗余」是错的，那份分支只会在 mux 直挂的测试里伪装成「契约的第二个承载
+  点」）。**方法不符也是 404，不是 405**：`PUT …:generateContent` /
+  `PUT /v1beta/models/{model}` / `DELETE /v1beta/models` 在 BASE 是 405 + 空体，
+  现在是 404 + google 信封——**这是已声明的行为变更**（与「动作面只注册两条具体
+  路径、其余交给 404」同一裁决）。理由：动作面的路径存在性本来就由方法决定（同路径
+  的 `PUT` 没有任何 google 契约），而 405 既不在 google 的错误码词汇里、空体又要
+  客户端先按 wire 判状态码再放弃解析；统一给它一个能解析的信封是可诊断的那一边。
+  若将来收窄/删除那条通配，**必须同批复核**本契约与 A8（上层 405 + 空体会重新暴露）。
   gemini 作为**上游**的三个方向（`chat_to_gemini` / `resp_to_gemini` / `mess_to_gemini`，
   后两条见 `resp_gemini_test.go` / `mess_gemini_test.go`）同样**零新增传输代码**：注册只加
   `convCallers` 两行，wire 面（`x-goog-api-key` / 仅流式 `alt=sse` / 出网前剥离 `model`+`stream`
@@ -319,6 +329,15 @@
     帧分类器。跨包一致性（转换器的 `RespSourceTerminal` 与本节三个读者）由
     `resp_source_terminal_parity_test.go` 的真值表钉住——防词汇再次漂移（incomplete
     漏了一整个切片就是漂移的代价）。
+    **边界：畸形帧（`event:` 名 ≠ `data.type`）两侧本就不同值，不作一致性断言**
+    （B 裁 B-Minor-3）：分类器**合取两个来源**（`Completed/Incomplete/Terminal` =
+    `data.type` 或 event 名，任一命中即真）——它服务计数/用量门，宁可多认一次终态；
+    `RespSourceTerminal` **只看事件名**（SSE 语义的源事件投影，一帧一个终态）。
+    于是 `event: response.incomplete` + `data: {"type":"response.completed"}` 在
+    分类器里 `Completed` 与 `Incomplete` **同真**（`Kind` = completed），在投影里
+    只有一个答案。这不是漂移，是「合取的事实 vs 源事件语义」两个用途的固有差异；
+    parity 用例因此**只喂规范帧**（event 名 == data.type）。要新增终态值仍必须两处
+    同批改——**别为了让畸形帧同值而改任一侧**。
     每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
   - **oracle 与性能门禁的独立性**（A-M4 / A-M1）：`responses_frame_test.go` 的
     `baseKindOf` / `baseItemDone` 用**测试文件自带的字面量**（`oracle*` 变量），
