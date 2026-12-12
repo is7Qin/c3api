@@ -146,10 +146,17 @@ func NewServer(opts Options) *Server {
 	if opts.SupplierHandler != nil {
 		r.Handle("/api/user/supplier/*", opts.SupplierHandler)
 	}
-	// 组织 owner 面（/api/user/org/*，P4）：比 /api/user/* 更具体的静态前缀（chi 路由树
+	// 组织 owner 面（/api/user/org*，P4）：比 /api/user/* 更具体的静态前缀（chi 路由树
 	// 最长静态优先；仍按 supplier 先例**先**注册，不靠隐式树语义）。整组鉴权在
 	// OrgHandler 内部完成（RequireIdentity → RequireOrgOwner）。
+	//
+	// **必须两条 pattern**：`/api/user/org/*` 只匹配带尾斜杠的子路径，不匹配无尾斜杠的
+	// 精确路径 `/api/user/org`（spec §9.2 冻结的 GET/PATCH）——只挂通配时这两条请求会
+	// 落到后面的 `/api/user/*` 的 user handler 上（user 生成包没有该路由 ⇒ 纯文本 404），
+	// 即 13 条 owner 路由里 2 条结构性不可达（P4 裁决 P1）。用 Handle 不用 Mount：
+	// chi v5.3.1 对同一 pattern 重复 Mount 会 panic（见 admin 组注释），Handle 不剥离前缀。
 	if opts.OrgHandler != nil {
+		r.Handle("/api/user/org", opts.OrgHandler)
 		r.Handle("/api/user/org/*", opts.OrgHandler)
 	}
 	// /api/user 组：内部完成公开（register/login）与 JWT 保护分流。
