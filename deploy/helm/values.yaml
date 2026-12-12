@@ -65,7 +65,15 @@ migrations:
   job:
     enabled: true
     backoffLimit: 0            # a migration is not a retryable task
-    activeDeadlineSeconds: 600 # hard ceiling; a migration that runs 10 minutes is stuck on a lock
+    # Hard ceiling for the migration Job, in seconds. Sized for the biggest migration
+    # this repo ships: 0016_money_unit_scale is a single-transaction full-table UPDATE
+    # (every amount column x10000), and 1e6 `usage_logs` rows alone measured 545-634 s
+    # across two runs on real PostgreSQL (9-11 minutes). That is DATA VOLUME, not a
+    # stuck lock — lock waits are the runner's job (advisory lock + `SET LOCAL
+    # lock_timeout`, and 0016 deliberately raises it to 0 so the scaling stays atomic),
+    # never this ceiling's. Do not read a long run as a hang and shrink this back; the
+    # default covers ~5.7e6 rows, raise it for bigger tables (~630 s per 1e6 rows).
+    activeDeadlineSeconds: 3600
 
 # --- Application configuration ---
 config:
