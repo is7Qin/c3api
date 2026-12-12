@@ -60,9 +60,15 @@ func newReleaseObserverFixture(t *testing.T) (*quality.Recorder, *quality.Attemp
 }
 
 // illegalZeroFrameOutcome 是「零业务帧 + sent_ambiguous」的非法 outcome（H7 现场
-// 的同型事实）：Validate 在提交态一致性检查就拒收（`sent_ambiguous requires
+// 的同型事实）：Validate 在**提交态一致性检查**处拒收（`sent_ambiguous requires
 // BusinessFrameSent`），而 `IsCountedForQuality()` 仍为真——这正是 BASE 上
 // 「非法 outcome 照样 MarkResult、冷却账号」的入口。
+//
+// 边界（B3）：这个组合本身**不是**真实车道会产出的形状——类型层的零业务帧终态失败
+// 固定是 `sent_ambiguous + BusinessFrameSent=true`（`typeLayerTerminalFailure`，
+// 提交已发生就不可能是「没写过业务帧」）。所以它只覆盖判据链的**一致性检查**那一半；
+// 另一半（`Validate` 全放行、由 `!IsDispatched()` 拒收）由 `nonDispatchedOutcome`
+// 承担。两个 fixture 缺一条，判据链就有一半没人钉。
 func illegalZeroFrameOutcome() AttemptOutcome {
 	o := validBase()
 	o.Result = ResultFailed
@@ -73,12 +79,34 @@ func illegalZeroFrameOutcome() AttemptOutcome {
 	return o
 }
 
+// nonDispatchedOutcome 是「契约层合法、但**不是**一次派发」的真实形状：本地/预留
+// 拒绝没有派发元数据（not_sent、status 0、非终态），`Validate()` 完全放行，
+// 而 `IsCountedForQuality()` 为假（它本身就以 `IsDispatched()` 为前提）。
+//
+// 它补上 `illegalZeroFrameOutcome` 覆盖不到的判据链第二道门
+// （`AttemptObserver.Complete` 的 `!IsDispatched()`）：没有它，把非派发 outcome
+// 当合法观测收下也没有用例会红。顺带钉住 `MarkResult` 的**真实触达条件**
+// （`health != nil && IsCountedForQuality() && p.sched != nil`，`pipeline_observer.go`）：
+// 本形状即使喂非 nil health 也永不冷却账号，所以 BASE 上「非法 outcome 照样
+// MarkResult」只能发生在 **counted** 的非法 outcome 上——那条由 A2(d) 的真实车道
+// （负 token 用量）承担，本形状是它的边界对照。
+func nonDispatchedOutcome() AttemptOutcome {
+	return AttemptOutcome{ID: "a1", Commit: CommitNotSent, Result: ResultLocalReject}
+}
+
 // requireRejectionIsNotAnObservation 断言一次拒收没有留下任何观测面事实。
-func requireRejectionIsNotAnObservation(t *testing.T, flow *flowCapture, rec *quality.Recorder, healthCalls *atomic.Int32) {
+//
+// health 的判据用真 sink（`testHealthSink.throttles()`）而不是测试自建的计数器：
+// 生产装配的 observer 恒 `markHealth == nil`（`observerFor` 的
+// `NewAttemptObserver(qualityContext, nil, appendFlow, nil)`），健康事实只经
+// `p.sched.MarkResult` 走 rule → sink——自建计数器永真为 0，是**空转断言**
+// （F2：删掉它不改变任何用例的结论）。
+func requireRejectionIsNotAnObservation(t *testing.T, p *Proxy, flow *flowCapture, rec *quality.Recorder) {
 	t.Helper()
 	require.Empty(t, flow.snapshot(), "拒收不产 flow 事实（已知限制，本切片不动）")
 	require.Zero(t, snapshotQualityAttempts(rec), "拒收不进 quality 观测")
-	require.Zero(t, healthCalls.Load(), "非法 outcome 永不触发 MarkResult（health sink 0 次）")
+	p.sched.FlushRules()
+	require.Empty(t, testHealthSink.throttles(), "非法 outcome 永不触发 MarkResult（health sink 0 次）")
 	require.Zero(t, rec.GlobalInflight(), "拒收也必须消费 pin：GlobalInflight 归零且不为负")
 }
 
@@ -201,11 +229,11 @@ func TestAttemptObserverAbandonSharesTheSingleTail(t *testing.T) {
 // 整块跳过）。
 func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 	t.Run("classification seam rejects illegal upstream status", func(t *testing.T) {
+		testHealthSink.reset()
 		up := fakeOpenAI(t, "")
 		defer up.Close()
 		p := newTestProxy(t, up.URL, 1)
 		rec, flow := wireObserverHarness(t, p)
-		var healthCalls atomic.Int32
 		sel, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
 			scheduler.AttemptPlanIdentity{RequestID: "req-304", UserID: 1})
 		require.NoError(t, err)
@@ -215,7 +243,7 @@ func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 		p.observeDispatchFailure(callCtx, dispatch, http.StatusNotModified)
 		require.Equal(t, int64(1), rejectedOf(NewDispatchObserverStats(p)),
 			"分类缝的 Complete 拒收恰计数一次（上游 304 可达）")
-		requireRejectionIsNotAnObservation(t, flow, rec, &healthCalls)
+		requireRejectionIsNotAnObservation(t, p, flow, rec)
 		// pipeline 在这里会把 openDispatch 置空 ⇒ deferred abandon 成 no-op：
 		// BASE 上这一位永远借走（GlobalInflight=1）。
 		dispatch.abandon()
@@ -228,7 +256,6 @@ func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 		defer up.Close()
 		p := newTestProxy(t, up.URL, 1)
 		rec, flow := wireObserverHarness(t, p)
-		var healthCalls atomic.Int32
 		sel, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
 			scheduler.AttemptPlanIdentity{RequestID: "req-owner", UserID: 1})
 		require.NoError(t, err)
@@ -238,9 +265,35 @@ func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 
 		p.observeDispatchOutcome(callCtx, illegalZeroFrameOutcome(), &AttemptHealthEvent{Kind: rule.Kind5xx, ErrorMessage: "zero frame"})
 		require.Equal(t, int64(1), rejectedOf(NewDispatchObserverStats(p)), "拒收恰计数一次")
-		p.sched.FlushRules()
-		require.Empty(t, testHealthSink.throttles(), "非法 outcome 永不 MarkResult（health sink 0 次）")
-		requireRejectionIsNotAnObservation(t, flow, rec, &healthCalls)
+		requireRejectionIsNotAnObservation(t, p, flow, rec)
+	})
+
+	t.Run("non-dispatched outcome rejected by the dispatch gate", func(t *testing.T) {
+		// B3 的负例腿：`Validate` 放行、`IsCountedForQuality()` 为假（非派发）的
+		// 真实形状经 `d != nil` 必须被第二道门拒收——pin 照样消费、计数照样 +1、
+		// 即使 health 非 nil 也永不 MarkResult。没有这条腿，「把非派发 outcome 当
+		// 合法观测收下」不会有用例红（`illegalZeroFrameOutcome` 在一致性检查处就
+		// 被拒，走不到这道门）。
+		testHealthSink.reset()
+		up := fakeOpenAI(t, "")
+		defer up.Close()
+		p := newTestProxy(t, up.URL, 1)
+		rec, flow := wireObserverHarness(t, p)
+		sel, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
+			scheduler.AttemptPlanIdentity{RequestID: "req-nondispatched", UserID: 1})
+		require.NoError(t, err)
+		callCtx, dispatch := p.beginDispatch(context.Background(), sel, attempt, nil)
+		require.NotNil(t, dispatch)
+		require.EqualValues(t, 1, rec.GlobalInflight(), "派发时 pin 已借出")
+
+		outcome := nonDispatchedOutcome()
+		require.NoError(t, outcome.Validate(), "前提：契约层合法（毛病只在于「不是派发」）")
+		require.False(t, outcome.IsCountedForQuality(), "前提：非派发 ⇒ 不计 quality")
+		p.observeDispatchOutcome(callCtx, outcome,
+			&AttemptHealthEvent{Kind: rule.Kind5xx, ErrorMessage: "local reject"})
+		require.Equal(t, int64(1), rejectedOf(NewDispatchObserverStats(p)),
+			"第二道门（!IsDispatched）拒收也恰计数一次（BASE 静默、只留 pin 泄漏）")
+		requireRejectionIsNotAnObservation(t, p, flow, rec)
 	})
 
 	t.Run("no owner observation validates before marking", func(t *testing.T) {
@@ -248,14 +301,24 @@ func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 		up := fakeOpenAI(t, "")
 		defer up.Close()
 		p := newTestProxy(t, up.URL, 1)
-		var healthCalls atomic.Int32
 		// d == nil 形态：直接调 caller、不经 loop（无 owner 观测）。
 		p.observeDispatchOutcome(context.Background(), illegalZeroFrameOutcome(), &AttemptHealthEvent{Kind: rule.Kind5xx, ErrorMessage: "zero frame"})
 		require.Equal(t, int64(1), rejectedOf(NewDispatchObserverStats(p)),
 			"无 owner 观测时由 Validate 拒收并计数（BASE 这里整块跳过：既不计数也照样 MarkResult）")
 		p.sched.FlushRules()
 		require.Empty(t, testHealthSink.throttles(), "非法 outcome 永不 MarkResult（health sink 0 次）")
-		require.Zero(t, healthCalls.Load())
+
+		// F3：`d == nil` 腿只做 `Validate`，**不新增** `IsDispatched` 门槛
+		// （spec §5.2 末条）。这里喂一条合法但非派发的 outcome：它必须既不拒收、
+		// 也不改计数。去掉这条断言，给 `d == nil` 分支加一句
+		// `if err == nil && !outcome.IsDispatched() { err = ErrAttemptObserverNotDispatched }`
+		// 也照样全绿（判据集合被悄悄收窄却无人红）。
+		nonDispatched := nonDispatchedOutcome()
+		require.NoError(t, nonDispatched.Validate(), "前提：契约层合法")
+		require.False(t, nonDispatched.IsCountedForQuality(), "前提：非派发 ⇒ 不计 quality")
+		p.observeDispatchOutcome(context.Background(), nonDispatched, nil)
+		require.Equal(t, int64(1), rejectedOf(NewDispatchObserverStats(p)),
+			"d == nil 只做 Validate：合法但非派发的 outcome 不得被拒收（不新增 IsDispatched 门槛）")
 	})
 }
 

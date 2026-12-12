@@ -101,10 +101,12 @@ func TestObservationOutletSingleSeam(t *testing.T) {
 }
 
 // TestObservationOutletGateRejectsBypass 门禁红/绿自证（机械可复验，不靠人手改生产
-// 代码）：合成源码覆盖 2 个红例（任一出口的 Validate 早退改回；把计数点复制一份）+
-// 3 个绿例（合法形态；`d == nil` 的 Validate 只在收敛点里出现不算违例；出口多一次
-// 收敛点调用只在文件级 golden 上判）。两个方向都要钉住：只证「该红的红」不证「该
-// 绿的绿」，门禁就会靠放宽 golden 通过。
+// 代码）：一串 `green` 合成源码覆盖 **1 个绿例 + 3 个红例**——绿例是合法形态（出口只调
+// 收敛点，`d == nil` 的 Validate 只在收敛点自身出现不算违例），红例是它的三处变异：
+// 红①任一出口把 Validate 早退改回（判据重新变成两份）、红②把计数点复制一份
+// （`noteObservationRejected` 4 处）、红③出口旁路收敛点（观测事实静默消失，文件级
+// seam golden 不符）。两个方向都要钉住：只证「该红的红」不证「该绿的绿」，门禁就会
+// 靠放宽 golden 通过。
 func TestObservationOutletGateRejectsBypass(t *testing.T) {
 	green := strings.Join([]string{
 		"package proxy",

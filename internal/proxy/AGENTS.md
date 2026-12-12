@@ -607,11 +607,17 @@
 - **观测面收敛（spec `dispatch-observation-release`）：一个收敛点 + 分类出口两条腿。**
   handled=true 的终态一律进 `(*Proxy).observeDispatchOutcome`（`pipeline_observer.go`），
   handled=false 走 `(*Proxy).observeDispatchFailure`。合法性判据与拒收痕迹**各只有一份**：
-  - **判据**：`d != nil`（有 owner 观测）时由 `AttemptObserver.Complete`/`Cancel` 判；
-    `d == nil`（直接调 caller、不经 loop）时由 `outcome.Validate()` 判——**不新增**
-    `IsDispatched` 门槛，`MarkResult` 的判据集合不变。出口**禁止**自己再写
+  - **判据**：`d != nil`（有 owner 观测）时由 `AttemptObserver.Complete`/`Cancel` 判
+    （两道门：`Validate` 一致性/取值范围，再是 `!IsDispatched()`）；`d == nil`（直接调
+    caller、不经 loop）时**只**由 `outcome.Validate()` 判——**不新增** `IsDispatched`
+    门槛，`MarkResult` 的判据集合不变。出口**禁止**自己再写
     `Validate` 早退（`emitCodexOutcome` / `emitSearchOutcome` 的历史形态已删；
     `observation_outlet_gate_test.go` 的 AST 门钉住「出口函数体内无 Validate 调用」）。
+    两道门各有一个 fixture 钉住（`illegalZeroFrameOutcome` 走一致性检查，
+    `nonDispatchedOutcome` 走 `!IsDispatched`——后者 `Validate` 全放行、只因为「不是派发」
+    被拒）；`d == nil` 不新增门槛由 `TestObservationRejectionReleasesQualityPin` 的
+    `no owner observation` 腿用「合法但非派发」的 outcome 钉住（给它加 `IsDispatched`
+    门槛即红）。
   - **计数**：唯一 `if err != nil { p.noteObservationRejected(...); return }` 出口，
     `MarkResult` 严格在其后 ⇒ **非法 outcome 在所有车道都永不触发 `MarkResult`**
     （这是本切片的有意的行为变更：BASE 上 20+ 未前置校验的车道会把非法 outcome
@@ -620,12 +626,14 @@
   - **pin 不变量（D1）**：`quality.AttemptContext` 的 pin 在 `beginDispatch` 借出，
     **四种终态各消费恰一次**——`Complete` 成功、`Cancel` 成功、`Abandon`、**任意拒绝**。
     拒绝分支在 `return err` 前走与 `Abandon` **共用**的私有收尾 `abandonPin()`
-    （`completed.CompareAndSwap` + `quality.Cancel()`），**不调** `releaseOnce`
-    （lease 归 loop/caller）；原错误原样返回，控制流不变。`attempt_observer.go`
-    的注释是唯一说明点，别在别处补第二份收尾。
-    为什么这层不变量必须下沉：handled=true 今天「不泄漏」靠的是 loop 的 deferred
-    `abandon()` 兜底，而分类缝拒绝后 `pipeline.go` 会把 `openDispatch` 置空 ⇒ 兜底
-    成 no-op ⇒ 无人收尾（上游 304 可达）。
+    （`completed.CompareAndSwap` + `quality.Cancel()`），**不调** `releaseOnce`——
+    `release` **当前未接线**（`observerFor` 恒传 nil，`pipeline.go` 也没有任何车道调
+    它），所以拒绝路径不调它**不改变任何行为**，别把这句读成「loop/caller 已经接了
+    lease 释放」；将来若接线，分工仍是「lease 归 loop/caller」。原错误原样返回，
+    控制流不变。`attempt_observer.go` 的注释是唯一说明点，别在别处补第二份收尾。
+    为什么这层不变量必须下沉：**本切片之前** handled=true「不泄漏」靠的是 loop 的
+    deferred `abandon()` 兜底，而分类缝拒绝后 `pipeline.go` 会把 `openDispatch` 置空
+    ⇒ 兜底成 no-op ⇒ 无人收尾（上游 304 可达）。
 - **`observationRejected` = 观测面拒收总数（两条腿 + 一个实现）**：一律走
   `(*Proxy).noteObservationRejected`（计数 + 同一句 `dispatch observation rejected
   outcome` Warn、同一字段集），**不许**各抄一份计数/文案：① `observeDispatchOutcome`
