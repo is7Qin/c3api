@@ -202,6 +202,12 @@ func (r *OrgRepo) PatchOrganization(ctx context.Context, id int64, name *string,
 // ReplaceOrgMembers 成员替换式写入（tx 版，不自开事务）：列表 = 目标成员集合
 // （未列出即移除、空列表 = 清空），ownerUserID 必在列表内且是唯一 owner。
 //
+// **第一条语句是组织行锁**（lockOrganization）：替换写会 UPDATE 多行 org_members；
+// 两个会话即使目标成员集合**不同**，只要组织相同、行集有交叠，逐行加锁的先后仍可能
+// 成环（R4 实测：不同集合并发替换 238/300 次 40P01）。先锁 organizations 行 ⇒ 同一
+// 组织的替换整体串行（锁序 organizations → org_members → users，spec §4.3 冻结的序），
+// 不同组织互不阻塞。这不是重试补丁，是把锁序变成结构性事实；重试只作兜底。
+//
 // 三步顺序是**必须**的，不是风格：
 //  1. 不在列表的 active 行 → status='removed'（软移除：行保留，重新入组可再激活
 //     ——`org_members_active_user` 是部分唯一索引，removed 行不占名额）；
@@ -212,6 +218,9 @@ func (r *OrgRepo) PatchOrganization(ctx context.Context, id int64, name *string,
 // 「用户同时在两个组织里 active」由 `org_members_active_user` 结构性拒绝（23505）
 // ——service 把它映射成 409，而不是在 Go 侧再做一次判据（那会与索引分叉）。
 func (r *OrgRepo) ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserID int64, userIDs []int64) ([]*domain.OrgMember, error) {
+	if err := r.lockOrganization(ctx, orgID); err != nil {
+		return nil, err
+	}
 	cur, err := r.ListOrgMembers(ctx, orgID)
 	if err != nil {
 		return nil, err
@@ -267,7 +276,13 @@ func (r *OrgRepo) ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserI
 // ReplaceOrgGroupAssignments 组织级分组授予替换式写入（tx 版，不自开事务）：
 // 列表 = 目标授予集合（未列出即撤销、空列表 = 清空），price_multiplier nil =
 // 授予但不改价格（回退组默认）、0 = 该组对组织成员免费。
+//
+// 与成员替换同一条纪律：**第一条语句锁组织行**，不同授予集合并发的逐行 DELETE/
+// INSERT 因此不会成环（锁序 organizations → org_group_assignments）。
 func (r *OrgRepo) ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, assigns []*domain.OrgGroupAssignment) ([]*domain.OrgGroupAssignment, error) {
+	if err := r.lockOrganization(ctx, orgID); err != nil {
+		return nil, err
+	}
 	cur, err := r.ListOrgGroupAssignments(ctx, orgID)
 	if err != nil {
 		return nil, err
@@ -416,6 +431,25 @@ func (r *OrgRepo) LoadOrgGroupMultipliers(ctx context.Context) ([]domain.OrgGrou
 		return nil, fmt.Errorf("load org group multipliers: %w", err)
 	}
 	return out, nil
+}
+
+// lockOrganization 替换事务的**第一条语句**：锁组织行（spec §4.3 锁序首项）。
+// 缺失 ⇒ ErrNotFound（service 之前已有 404 前置读，这里是事务内的一致性兜底）。
+// 组织只有软状态 disabled、没有硬删，所以「行不存在」只可能是接线错误。
+func (r *OrgRepo) lockOrganization(ctx context.Context, orgID int64) error {
+	rows, err := r.query(ctx,
+		`SELECT id FROM public.organizations WHERE id = $1 FOR UPDATE`, []any{orgID})
+	if err != nil {
+		return fmt.Errorf("lock organization: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("lock organization: %w", err)
+		}
+		return fmt.Errorf("%w: organization id=%d", ErrNotFound, orgID)
+	}
+	return nil
 }
 
 // scanOrganization 按 orgColumns 列序读一行。

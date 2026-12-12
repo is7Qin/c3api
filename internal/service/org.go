@@ -8,11 +8,14 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/notify"
+	"github.com/is7qin/c3api/internal/pgretry"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/storeerr"
 	"github.com/is7qin/c3api/pkg/logx"
@@ -37,6 +40,42 @@ const (
 // orgMultiplierMax 倍率上限（万分数，= ×10，与 SetGroupAssignments 逐字一致；
 // API 边界的正常值 0~10 换算成 0~100000）。
 const orgMultiplierMax = 100000
+
+// orgWriteRetryAttempts 替换事务的**兜底**重试次数：结构上同组织替换已由「组织行锁 +
+// 统一入参排序」串行化（锁序 organizations → org_members → users），这里只兜 PG 仍
+// 可能给出的 40P01/55P03（跨组织多语句、多实例同 org 行锁竞争超 lock_timeout 等）。
+// 有界重试后仍冲突 ⇒ 映射 409（ErrConflict），绝不 500。
+const orgWriteRetryAttempts = 3
+
+// withOrgWriteRetry 执行组织替换事务：40P01/55P03 是有界可重试的事务级冲突
+// （先例 `supplier` 的 applyWithRetry；替换式写入是集合语义，重放安全）。
+// 退避 20ms×attempt；ctx 取消立即退出、不吞错。
+func (s *Service) withOrgWriteRetry(ctx context.Context, fn func() error) error {
+	var err error
+	for attempt := 0; attempt < orgWriteRetryAttempts; attempt++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if !pgretry.IsRetryableTxErr(err) || ctx.Err() != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * 20 * time.Millisecond):
+		}
+	}
+	return err
+}
+
+// mapOrgWriteErr 组织替换事务的错误面：可重试事务冲突（重试耗尽）⇒ ErrConflict（409）；
+// 其余走既有仓储错误映射。
+func mapOrgWriteErr(err error) error {
+	if pgretry.IsRetryableTxErr(err) {
+		return fmt.Errorf("%w: concurrent organization write, retry", ErrConflict)
+	}
+	return mapRepoErr(err)
+}
 
 // ListOrganizations 组织列表（管理面 GET /api/admin/organizations）。
 func (s *Service) ListOrganizations(ctx context.Context) ([]*domain.Organization, error) {
@@ -127,13 +166,15 @@ func (s *Service) ReplaceOrgMembers(ctx context.Context, orgID int64, ownerUserI
 		return nil, err
 	}
 	var post []*domain.OrgMember
-	txErr := s.store.WithTx(ctx, func(tx repository.TxStore) error {
-		var err error
-		post, err = tx.ReplaceOrgMembers(ctx, orgID, ownerUserID, want)
-		return err
+	txErr := s.withOrgWriteRetry(ctx, func() error {
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			var err error
+			post, err = tx.ReplaceOrgMembers(ctx, orgID, ownerUserID, want)
+			return err
+		})
 	})
 	if txErr != nil {
-		return nil, mapRepoErr(txErr)
+		return nil, mapOrgWriteErr(txErr)
 	}
 	s.invalidateOrgPolicy(ctx)
 	s.log.Info("organization members set", logx.Int64("org_id", orgID),
@@ -154,13 +195,15 @@ func (s *Service) ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, a
 		return nil, err
 	}
 	var post []*domain.OrgGroupAssignment
-	txErr := s.store.WithTx(ctx, func(tx repository.TxStore) error {
-		var err error
-		post, err = tx.ReplaceOrgGroupAssignments(ctx, orgID, want)
-		return err
+	txErr := s.withOrgWriteRetry(ctx, func() error {
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			var err error
+			post, err = tx.ReplaceOrgGroupAssignments(ctx, orgID, want)
+			return err
+		})
 	})
 	if txErr != nil {
-		return nil, mapRepoErr(txErr)
+		return nil, mapOrgWriteErr(txErr)
 	}
 	s.invalidateOrgPolicy(ctx)
 	s.log.Info("organization group assignments set", logx.Int64("org_id", orgID),

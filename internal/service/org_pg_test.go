@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/pgretry"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/testsupport/pgtest"
 )
@@ -139,4 +140,132 @@ func TestOrgPGListGroupsForUserSemanticsA(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, groups, "组织 disabled ⇒ 授予的私有组不可见")
 	require.Empty(t, orgMult)
+}
+
+// seedOrgPGUser 建一个 active 用户（并发用例共用）。
+func seedOrgPGUser(t *testing.T, repos *repository.Repository, email string) *domain.User {
+	t.Helper()
+	u, err := repos.CreateUser(context.Background(), &domain.User{
+		Email: email, PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	return u
+}
+
+// mustSucceedConcurrently 并发跑 n 个写入并断言：**没有任何一个以 PG 事务级冲突
+// （40P01/55P03）收场**，且返回值只有 nil 或 service.ErrConflict（重试兜底耗尽）。
+// 组织行锁生效时应全部为 nil；万一兜底重试也耗尽，409 是可接受的上界（绝不 500）。
+func mustSucceedConcurrently(t *testing.T, what string, fns []func() error) []error {
+	t.Helper()
+	start := make(chan struct{})
+	errs := make([]error, len(fns))
+	var wg sync.WaitGroup
+	for i, fn := range fns {
+		i, fn := i, fn
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs[i] = fn()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		require.False(t, pgretry.IsRetryableTxErr(err),
+			"%s：第 %d 路仍以事务级冲突（40P01/55P03）收场 ⇒ 组织行锁未生效", what, i)
+		if err != nil {
+			require.ErrorIs(t, err, ErrConflict,
+				"%s：第 %d 路错误必须是 409 语义（可重试冲突耗尽），实际 %v", what, i, err)
+		}
+	}
+	return errs
+}
+
+// TestOrgPGConcurrentReplaceDifferentMemberSets 同组织、**不同成员集合**并发替换：
+// 两个事务的行集不同（交集只有 owner），逐行加锁的先后会成环（R4 实测 238/300 次
+// 40P01）。组织行锁把它们串行化 ⇒ 20 轮 ×2 路零事务级冲突。
+func TestOrgPGConcurrentReplaceDifferentMemberSets(t *testing.T) {
+	ctx := context.Background()
+	s, repos := newOrgPGService(t)
+	owner := seedOrgPGUser(t, repos, "race-set-owner@example.com")
+	m1 := seedOrgPGUser(t, repos, "race-set-m1@example.com")
+	m2 := seedOrgPGUser(t, repos, "race-set-m2@example.com")
+	org, err := s.CreateOrganization(ctx, "race-member-sets", owner.ID)
+	require.NoError(t, err)
+
+	for round := 0; round < 20; round++ {
+		fns := []func() error{
+			func() error {
+				_, err := s.ReplaceOrgMembers(ctx, org.ID, owner.ID, []int64{owner.ID, m1.ID})
+				return err
+			},
+			func() error {
+				_, err := s.ReplaceOrgMembers(ctx, org.ID, owner.ID, []int64{owner.ID, m2.ID})
+				return err
+			},
+		}
+		mustSucceedConcurrently(t, "不同成员集合并发替换", fns)
+	}
+}
+
+// TestOrgPGConcurrentReplaceDifferentAssignmentSets 同组织、不同授予集合并发替换。
+func TestOrgPGConcurrentReplaceDifferentAssignmentSets(t *testing.T) {
+	ctx := context.Background()
+	s, repos := newOrgPGService(t)
+	owner := seedOrgPGUser(t, repos, "race-asg-owner@example.com")
+	org, err := s.CreateOrganization(ctx, "race-assignment-sets", owner.ID)
+	require.NoError(t, err)
+	g1, err := repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "race-asg-g1", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 10000,
+	})
+	require.NoError(t, err)
+	g2, err := repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "race-asg-g2", Visibility: domain.GroupVisibilityPrivate, PriceMultiplier: 10000,
+	})
+	require.NoError(t, err)
+	free := 0
+	for round := 0; round < 20; round++ {
+		fns := []func() error{
+			func() error {
+				_, err := s.ReplaceOrgGroupAssignments(ctx, org.ID, []*domain.OrgGroupAssignment{
+					{GroupID: g1.ID, PriceMultiplier: &free},
+				})
+				return err
+			},
+			func() error {
+				_, err := s.ReplaceOrgGroupAssignments(ctx, org.ID, []*domain.OrgGroupAssignment{
+					{GroupID: g2.ID},
+				})
+				return err
+			},
+		}
+		mustSucceedConcurrently(t, "不同授予集合并发替换", fns)
+	}
+}
+
+// TestOrgPGConcurrentReplaceCrossOrganizations 跨组织并发替换：锁不同 organizations
+// 行 ⇒ 互不阻塞，两路都成功（锁粒度不能退化成全库串行）。
+func TestOrgPGConcurrentReplaceCrossOrganizations(t *testing.T) {
+	ctx := context.Background()
+	s, repos := newOrgPGService(t)
+	ownerA := seedOrgPGUser(t, repos, "race-cross-owner-a@example.com")
+	ownerB := seedOrgPGUser(t, repos, "race-cross-owner-b@example.com")
+	orgA, err := s.CreateOrganization(ctx, "race-cross-a", ownerA.ID)
+	require.NoError(t, err)
+	orgB, err := s.CreateOrganization(ctx, "race-cross-b", ownerB.ID)
+	require.NoError(t, err)
+	for round := 0; round < 10; round++ {
+		fns := []func() error{
+			func() error {
+				_, err := s.ReplaceOrgMembers(ctx, orgA.ID, ownerA.ID, []int64{ownerA.ID})
+				return err
+			},
+			func() error {
+				_, err := s.ReplaceOrgMembers(ctx, orgB.ID, ownerB.ID, []int64{ownerB.ID})
+				return err
+			},
+		}
+		mustSucceedConcurrently(t, "跨组织并发替换", fns)
+	}
 }
