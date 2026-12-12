@@ -19,7 +19,9 @@
   `{model}`），
   `internal/server` 把 `/v1beta/*` 挂进**同一个** `inflightLimiter` 组。请求一律进
   `gemini.go handleGemini` → `normalizeGeminiAuth`（凭据归一，**无条件**删
-  `X-Goog-Api-Key`——`relayDeny` 不含该键，不删即泄凭据）→
+  `X-Goog-Api-Key`——网关卡就在这里被读成 `Authorization: Bearer`，`Del` 是让它
+  只剩一种写法的**第一道**；`relayDeny` 已收编该键（spec `backlog-behavior-fixes`
+  F1：二道防线，且是**非 gemini 路由**上唯一的那道）→
   `handleFormatWith(format, formatParams{Model, Stream})`（`caller.go`，**唯一编排**；
   四格式恒传零值 `formatParams{}`）。响应编码唯一在 `geminiFrameWriter`：
   `?alt=sse` → `data:` 行，缺省 → 官方 **JSON 数组**（`application/json` + `[`/`,`/`]`，
@@ -40,6 +42,16 @@
   解析；`converted_callers_test.go` 的 `TestConvertedTargetProtocols` 用集合断言钉住），
   不写第二套帧编码（`internal/proxy/gemini_mess_test.go`
   是"零 proxy 改动"的证据：两种编码 + 三条收尾路径 + net/gross 双口径）。
+  **未注册路径的 404 = google 信封**（spec `backlog-behavior-fixes` F4）：`AIRouter`
+  末尾的 `/v1beta/*` 通配 + `r.NotFound` 的前缀分支都走
+  `writeGeminiEnvelope(404, "unsupported gemini action or path")`，其余前缀保持
+  `http.NotFound`（openai/anthropic 契约不变）。**两条都要有**：`GET
+  /v1beta/models/{model}` 的 `{model}` 是单段通配、会吞掉 `:predict` 这类动作段 ⇒
+  chi 认为「路径匹配/方法不符」，走 `MethodNotAllowedHandler`（405 + **空体**），
+  `NotFound` 轮不到；所以动作面的 404 由那条通配接（具体路由优先，实测
+  `TestGeminiV1BetaUnknownPathIsGoogleEnvelope` 六种形态）。
+  只统一 **404 体形状**：chi 真正判 405 的形态（路径命中具体路由但方法不符，例如
+  `PUT …:generateContent`）保持它的默认 405，本切片不改。
   gemini 作为**上游**的三个方向（`chat_to_gemini` / `resp_to_gemini` / `mess_to_gemini`，
   后两条见 `resp_gemini_test.go` / `mess_gemini_test.go`）同样**零新增传输代码**：注册只加
   `convCallers` 两行，wire 面（`x-goog-api-key` / 仅流式 `alt=sse` / 出网前剥离 `model`+`stream`
@@ -68,7 +80,12 @@
   `x-goog-api-key`（wire 面，与 T3 的三个 gemini 上游方向同源）、`geminiUsage`（用量）、
   `geminiFrameWriter`（两种编码 + 帧外框）、`geminiWriteStreamError`（错误帧）、
   `p.rawJSON`（唯一非流出栈）/`p.clients.RawPost`（唯一流式出栈）。流式**不传**
-  `sserelay.Config.Terminal`（终态 = 上游 EOF，不合成终态帧）；数组模式的收尾 `]` 是
+  `sserelay.Config.Terminal`（终态 = 上游 EOF，不合成终态帧）——与上面 S1 那条
+  「转换车道**恒装** `Terminal`」是**两条并列不变量、互不覆盖**：直通车道零转换 ⇒
+  上游帧本身就是客户端 wire，合成终态等于造上游没发过的字节；转换车道必须恒装，
+  因为终态字节归 `FinishOnce()` 裁决。**别把一条推广到另一条**（历史上就是因为
+  只有一条含糊的「要不要终态」规则，`needsTerminal` 才被当成通用判据）。
+  数组模式的收尾 `]` 是
   **帧外框**，由调用器在干净 EOF 后经 `closeArrayIfNeeded` 补一次（零帧流不产孤立括号）；
   `Mapper` 恒等（payload 字节原样，不改写 `modelVersion`）。
   **车道可观测**：debug 日志字段 `gemini_lane`，值域 `native`/`converted`
@@ -174,6 +191,15 @@
 
 - 热路径零 DB、零每请求锁、**零新增分配**（`pipeline.go` `guardPipeline` 注释；不用
   release 闭包，两条 defer 展开）。入口取对话标识也不例外（`TestFormatEntryConversationNoNewAllocs`）。
+- **热路径的 debug 日志必须先判 `DebugEnabled()`**（spec `backlog-behavior-fixes` F2）：
+  `p.log.Debug(...)` 的实参在 info 档下**照样求值**（`logx.String`/`logx.Bool` 的构造与
+  格式化），一条未设防的 debug 就是每请求白付的分配。四个 gemini 站点
+  （`gemini.go` `handleGemini`、`caller_gemini.go` 的 `Call` 与
+  `handleGeminiCountTokens`、`caller_converted.go` 的 gemini 客户端分支）统一写成
+  `if p.log.DebugEnabled() { p.log.Debug(...) }`；nil logger 下 `DebugEnabled()` 恒
+  false（`pkg/logx` 契约）⇒ 不引入空指针风险。新增 hot-path debug 照此办理（`internal/server`
+  / `internal/scheduler` 已有同款先例）。机械面：`TestGeminiDebugFieldsOffByDefault`
+  两半——info 档零 `gemini_*` 行、debug 档四个站点各自真值（含 `gemini_lane=native`）。
 - **对话标识**（入口 `reqMeta.hasConv/convHeader/convBody`）：顺序为头 `Thread-Id`、`Session-Id`、
   `X-Session-Id`（规范形键直查 `r.Header` map，不得用小写键 `Get`），然后体键
   `prompt_cache_key`、`conversation_id`、`session_id`（复用 `scanKeys` 结果；WS 取首帧）。
@@ -265,18 +291,28 @@
     产出，记账走错误行（`RoundAborted` / err_logs），不是 usage_logs。同一事实写两处
     就会漂移（incomplete 就是这样漏了一整个切片的），所以 `usageTerminal()` 是**唯一**
     谓词：`respFrameKind.usageTerminal()` 给只有 kind 的站点（`ws_relay` 的轮状态机），
-    `responsesFrameInfo.usageTerminal()` 给已有 info 的站点。**消费点五个**，新增第六个
+    `responsesFrameInfo.usageTerminal()` 给已有 info 的站点。**`Terminal` 永远不能当用量门**（拿它当门会把 `failed` 帧的 `response.usage` 计进 usage_logs，或把 `incomplete` 漏成 0）：问「这一轮该不该记账」只许问 `usageTerminal()`。**消费点五个**，新增第六个
     必须同批复核计费口径：`caller_responses.go`（REST 原生透传）、`caller_converted.go`
     （转换车道）、`codex_responses_http.go`（codex HTTP）、`ws_relay.go` 的轮终态
     （`kind.usageTerminal()` → `round.observeTerminal`）与 `round.go` 的
     `observeTerminal` 内部取值。
+    **重复终态三面口径有意不同，别统一**：WS 轮只在**首个**终态结算，第二次终态
+    落 `RoundInvalidDuplicate` → 不重复结算、投递**一条** Warn、之后静默（`round.go`
+    `observeTerminal`）；REST 原生透传**后到覆盖**（每帧命中就覆写 `it/ot/cr/cc`，
+    最后一次赢，无守卫）；codex HTTP **取首个**（`usageTaken` 置位后不再读）。
+    三条车道的账目点不同（轮终态 / 字节流 / 会话），统一任一口径都会造出第二份判据。
     只有**裸字节**的站点（`round.observeTerminal(f []byte)`）走
     `usage_extract.go` 的 `responsesTerminalUsage(data)`——它复用 `classifyResponsesData`
     再读 `response.usage`；已有 `info`/`kind` 的站点**禁止**调它（同一帧会被分类两次）。
     `sniffResponsesCompletedUsage` 这个名字已删除（无别名）：它的入口有
     `completedTypeBytes` 硬门，incomplete 帧恒返 false。
-    跨包一致性（转换器的 `protoconv.RespSourceTerminal` 与本节三个读者）由
-    `resp_source_terminal_parity_test.go` 的真值表钉住。
+    **边界：两套词汇、两个用途，都不许改成对方**——`responses_frame.go` 是**逐帧字节
+    分类器**（零分配热路径，吃 data 字节 + event 名，服务计数/长度桶/`Content`/终态）；
+    `protoconv.RespSourceTerminal` 是**源事件语义投影**（服务转换，吃 SSE event 名 + 源
+    适配器解码后的语义，输出四态）。依赖方向仍是 proxy → protoconv，转换侧不 import
+    帧分类器。跨包一致性（转换器的 `RespSourceTerminal` 与本节三个读者）由
+    `resp_source_terminal_parity_test.go` 的真值表钉住——防词汇再次漂移（incomplete
+    漏了一整个切片就是漂移的代价）。
     每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
   - **oracle 与性能门禁的独立性**（A-M4 / A-M1）：`responses_frame_test.go` 的
     `baseKindOf` / `baseItemDone` 用**测试文件自带的字面量**（`oracle*` 变量），
