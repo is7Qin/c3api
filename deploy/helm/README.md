@@ -138,6 +138,26 @@ way past the gate and it is deliberately **not** wired into the chart's Job. If
 Redis is unreachable the preflight fails closed for the same reason — you
 cannot prove "nobody is serving" without it.
 
+**How long step 3 takes, and what to do about the ceiling.** `0016` is a
+single-transaction `UPDATE` over every amount column, so its cost is the table
+size, not the lock: measured on real PostgreSQL, **1e6 `usage_logs` rows takes
+545-634 s** (two runs; 9-11 minutes). Budget roughly **630 s per 1e6
+`usage_logs` rows** (a month of traffic at ~33k requests/day) — use the upper
+end, since a production table has every price-snapshot column populated. Raise
+the Job ceiling if your table is bigger:
+
+```bash
+helm upgrade … --set migrations.job.activeDeadlineSeconds=7200
+```
+
+The default `3600` covers up to ~5.7e6 rows. Timing out is **safe but
+unhelpful**: the whole migration is one transaction, so a `DeadlineExceeded`
+kill rolls back cleanly — no half-scaled table, no "some columns x10000 and
+some not". What it does leave you with is the pre-upgrade hook failed and the
+replicas still at 0, i.e. the window stays down until you raise the ceiling and
+re-run `helm upgrade`. Watch the Job (`kubectl logs job/<release>-migrate -f`)
+rather than assuming silence means a stuck lock.
+
 Rolling **back** (`-migrate down -allow-destructive`) divides by 10000 again
 and truncates the sub-`1e-5` USD remainders that the new unit could express;
 only do it to go back to an old image, also with the cluster stopped.
@@ -264,7 +284,7 @@ silent is the wrong failure mode for an ingress path.
 | `app.securityContext` | Non-root / dropped caps | see `values.yaml` |
 | `migrations.job.enabled` | Render the `pre-install,pre-upgrade` migration Job (`-migrate up`); disable only if you run the migration yourself | `true` |
 | `migrations.job.backoffLimit` | Job retries — a migration is not retryable | `0` |
-| `migrations.job.activeDeadlineSeconds` | Hard ceiling for the migration Job | `600` |
+| `migrations.job.activeDeadlineSeconds` | Hard ceiling for the migration Job. Default sized for `0016_money_unit_scale` (single-transaction full-table UPDATE: 545-634 s measured on 1e6 `usage_logs` rows, two runs). Lock waits are the runner's business (advisory lock + `lock_timeout`, 0016 raises it to 0 to stay atomic) — a long run is data volume, not a hang. Covers ~5.7e6 rows; raise it for bigger tables (~630 s per 1e6 rows) | `3600` |
 | `app.probes.*` | startup/liveness probes on `/healthz`; readiness on `/readyz` | enabled |
 | `app.terminationGracePeriodSeconds` | Graceful shutdown budget — must be >= `server.shutdown_drain` + 11s (8s main tail + 3s independent tail); e.g. drain `2s` => 13s | `60` |
 | `app.lifecycle` | Container `lifecycle` block rendered verbatim (e.g. `preStop` sleep so endpoints drain before SIGTERM). Counted **inside** the grace period | `{}` |

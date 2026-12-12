@@ -22,6 +22,11 @@
 #   j) `ingress` and `httpRoute` can be enabled at the same time
 #   k) an undeclared key below `httpRoute` fails both lint and rendering, naming
 #      the key (the guard is the values schema, not the template)
+#   l) the migration Job ceiling covers the biggest migration this repo ships:
+#      0016_money_unit_scale is a single-transaction full-table UPDATE and takes
+#      ~634 s on 1e6 `usage_logs` rows, so the default must be well above the
+#      old 600 s — a ceiling below the real runtime kills the Job mid-migration
+#      and rolls back (window stays down)
 #
 # Idempotent and read-only: it only runs helm/grep/awk and writes nothing but the
 # mktemp directory below. It must pass when the checkout is mounted read-only —
@@ -348,5 +353,16 @@ grep -q 'Additional property' "$work/enable-template.txt" ||
 	fail 'k) helm template on httpRoute.enable does not report an additional property' "$work/enable-template.txt"
 grep -q 'Additional property enable is not allowed' "$work/enable-template.txt" ||
 	fail 'k) helm template on httpRoute.enable does not name the key' "$work/enable-template.txt"
+
+echo '==> l) the migration Job ceiling clears the biggest shipped migration'
+# 0016_money_unit_scale measured ~634 s on 1e6 usage_logs rows (real PostgreSQL):
+# a lower default kills the Job mid-migration, which rolls the whole transaction
+# back and leaves the pre-upgrade window down. Assert a floor, not the exact
+# number — raising the default is fine, dropping below the measurement is not.
+deadline=$(awk '/^[[:space:]]*activeDeadlineSeconds:[[:space:]]*[0-9]+/ {print $2; exit}' "$work/default.yaml")
+[ -n "${deadline:-}" ] ||
+	fail 'l) no numeric activeDeadlineSeconds in the rendered migration Job' "$work/default.yaml"
+[ "$deadline" -ge 3600 ] ||
+	fail "l) migrations.job.activeDeadlineSeconds=$deadline is below the measured need (1e6 usage_logs rows ~= 634 s; floor 3600)" "$work/default.yaml"
 
 echo '==> all chart contracts hold'
