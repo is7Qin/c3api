@@ -16,10 +16,13 @@
 // 副本仍是 0 = 升级失败 + 服务不可用）。所以「实测」必须是可复跑的东西，不能只是
 // 报告里的一句话。
 //
-// 默认不跑（`//go:build pgbench`；耗时 ~10 分钟、要占 1e6 行 → 需要真 PG）：
+// 默认不跑（`//go:build pgbench`；耗时 ~10 分钟、要占 1e6 行 → 需要真 PG）。PG 测试
+// DSN 走 pgtest（`Clone` 建库 + 建库模板已有 0015/0016 两个方向所需的全部结构），
+// **本文件不读也拼写环境变量名**（`TestPGTestsReadDSNOnlyThroughPgtest` 禁止 `*_test.go`
+// 出现它，注释也算）——导出方式见 `internal/testsupport/pgtest/AGENTS.md` 的「正确用法」，
+// 带 DSN 前缀的完整命令抄在 `internal/db/migrate/AGENTS.md` 的「验证」节：
 //
-//	TEST_DATABASE_URL="postgres://postgres:c3api@localhost:15432/postgres?sslmode=disable" \
-//	  go test -tags pgbench -run TestBenchRun0016MillionRowsPG -timeout 40m -v ./internal/db/migrate
+//	go test -tags pgbench -run TestBenchRun0016MillionRowsPG -timeout 40m -v ./internal/db/migrate
 //
 // 输出一行机读结果（`BENCH0016 …`）：`wall` 是整条 `Up(Target:16)` 的墙钟，
 // `ledger_execution_ms` 是迁移账本里记的执行毫秒（两者应接近），

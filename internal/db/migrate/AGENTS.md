@@ -155,7 +155,10 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   「k8s/二进制在迁移中途杀进程」（单事务回滚、副本仍是 0 = 升级失败 + 服务不可用）。
   报告里的数字必须是可复跑的：
   `TEST_DATABASE_URL=… go test -tags pgbench -run TestBenchRun0016MillionRowsPG -timeout 40m -v ./internal/db/migrate`
-  → 一行 `BENCH0016 rows=… wall=… ledger_execution_ms=… max_cost_after=…`。实测 1e6 行
+  → 一行 `BENCH0016 rows=… wall=… ledger_execution_ms=… max_cost_after=…`。**这条带 DSN 的
+  命令只能写在这里**：`TestPGTestsReadDSNOnlyThroughPgtest` 禁止任何 `*_test.go`（含注释）
+  拼写那个环境变量名，所以 `bench_0016_pg_test.go` 的注释只写 `go test …` 并指回本节；
+  用例本身经 `pgtest.Clone(t)` 取库（模板库已迁移 + 已种子，无需自读 DSN）。实测 1e6 行
   `usage_logs` = 545/634 s（空闲 PG）与 1083/1105 s（同一实例还在清上一轮 1e6 死元组，
   autovacuum 抢 I/O），故预算按 **545–1105 s/1e6 行**（Job 默认 3600 s ⇒ 最差 ~3.3e6 行、
   最好 ~6.6e6 行；CLI 的 2h ⇒ ~6.5e6–1.3e7 行）。harness 会先关掉 `usage_logs`
