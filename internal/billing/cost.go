@@ -71,15 +71,15 @@ const (
 	TierPolicyReject      TierPolicyMode = "reject"      // 直接 400 拒绝（不转发）
 )
 
-// 溢出预算：合法域单段 t×p ≤ 1e13（毫分×1e6 原始单位），五分量
+// 溢出预算：合法域单段 t×p ≤ 1e13（单位×1e6 原始单位），五分量
 // 合计 ≤ 5e13；fast 万分数 ≤ 1e5（实测 ×6.0 = 60000，留余量）→ 5e13×1e5
 // = 5e18 < MaxInt64。fast 万分数上界由钳制强制（双保险：本函数 fast
 // 分支 + pricing fetch assign 同钳 > 1e5 → 1e5——快照可经任何途径进入超界
 // 值含手动 DB 操作，钳后本预算先决条件恢复成立）。价格列已由写路径校验 ≥ 0
 // （service 校验/fetcher validCost）；负数 token 钳 0。除 1e6 在求和后一次
-// 完成（毫分/1M tokens → 毫分）。
+// 完成（单位/1M tokens → 单位）。
 const (
-	milliPerMillion = 1_000_000 // 毫分/1M tokens → 毫分的除数
+	milliPerMillion = 1_000_000 // 单位/1M tokens → 单位的除数
 )
 
 // segBudget 单乘积上界（溢出钳制）：成本函数当前 5 个乘积分量（in/out/

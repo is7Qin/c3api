@@ -118,12 +118,12 @@ func TestGroupPriceOverrideContract(t *testing.T) {
 	require.Equal(t, 1.5, *created.Rules[0].SetInputPerM)
 	require.Equal(t, 3.0, *created.Rules[0].SetOutputPerM)
 
-	// 库内：USD → 毫分 ×1e5 换算正确。
+	// 库内：USD → 单位（×domain.MoneyUnitsPerUSD）换算正确。
 	stored, err := fs.GetGroupPriceOverride(context.Background(), gid, "gpo-new")
 	require.NoError(t, err)
 	require.NotNil(t, stored.Mode)
 	require.Equal(t, domain.PriceModeToken, *stored.Mode)
-	require.Equal(t, int64(150000), *stored.Rules[0].SetInputPerM)
+	require.Equal(t, int64(1_500_000_000), *stored.Rules[0].SetInputPerM, "1.5 USD/1M → 1.5e9 单位/1M")
 	// I1：PUT 响应是持久化回读（repository.Replace 同事务回读），规则时间戳非零。
 	require.False(t, created.Rules[0].CreatedAt.IsZero(), "PUT 回显 created_at 不得为零值（I1）")
 	require.False(t, created.Rules[0].UpdatedAt.IsZero(), "PUT 回显 updated_at 不得为零值（I1）")

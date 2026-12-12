@@ -14,6 +14,7 @@ import (
 	mail "github.com/wneessen/go-mail"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/httpface"
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
@@ -156,8 +157,8 @@ func (w *MailWorker) deliver(ctx context.Context, t MailSendTask) error {
 	}
 	vars := map[string]string{"code": t.Code, "ttl_minutes": strconv.Itoa(t.TTLMin), "app_name": domain.AppName}
 	if t.Purpose == domain.EmailTemplateBalanceWarning {
-		vars["balance"] = strconv.FormatFloat(float64(t.BalanceMillis)/1e5, 'f', 2, 64)
-		vars["threshold"] = strconv.FormatFloat(float64(t.ThresholdMillis)/1e5, 'f', 2, 64)
+		vars["balance"] = strconv.FormatFloat(httpface.UnitsToUSD(t.BalanceMillis), 'f', 2, 64)
+		vars["threshold"] = strconv.FormatFloat(httpface.UnitsToUSD(t.ThresholdMillis), 'f', 2, 64)
 	}
 	var row *domain.EmailTemplate
 	if w.templates != nil {

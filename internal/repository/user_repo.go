@@ -417,7 +417,7 @@ func (r *UserRepo) LoadUsers(ctx context.Context) (map[int64]domain.UserSnapshot
 	return out, nil
 }
 
-// LoadBalances 全量余额快照（id → balance 毫分； 计费余额预检数据源，
+// LoadBalances 全量余额快照（id → balance 单位； 计费余额预检数据源，
 // billing.Balances.Reload 调用）。失败返回错误——调用方 fail-safe 保留旧快照。
 // 用户专属倍率按组挂在 group_assignments 上，不在此查询
 // （见 GroupRepo.LoadAssignmentMultipliers）。

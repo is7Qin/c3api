@@ -26,7 +26,7 @@ func (UsageStat) Fields() []ent.Field {
 		field.Int64("total_tokens").Default(0),
 		field.Int64("cache_read_tokens").Default(0),
 		field.Int64("cache_creation_tokens").Default(0),
-		field.Int64("cost").Default(0), // 毫分（1 USD = 100,000 毫分）；计费预聚合
+		field.Int64("cost").Default(0), // 单位（1 USD = 1e9 单位）；计费预聚合
 		field.Int64("raw_cost").Default(0),
 		// 按次调用：图片生成 = 张数、search = 1
 		field.Int64("call_count").Default(0),

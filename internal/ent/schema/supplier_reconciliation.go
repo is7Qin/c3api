@@ -27,8 +27,8 @@ func (SupplierReconciliation) Fields() []ent.Field {
 		// 跨日/停摆追赶不并日（§3.10）。ent Time 默认 timestamptz，此处显式
 		// SchemaType 落 date。
 		field.Time("source_day").SchemaType(map[string]string{dialect.Postgres: "date"}),
-		field.Int64("gross_cost").Default(0), // 该源日正收益债权行的 Σ cost（毫分）
-		field.Int64("earned").Default(0),     // 该源日行的 Σ earn（毫分）
+		field.Int64("gross_cost").Default(0), // 该源日正收益债权行的 Σ cost（单位）
+		field.Int64("earned").Default(0),     // 该源日行的 Σ earn（单位）
 		field.Int64("row_count").Default(0),  // 该源日行数
 		field.Enum("state").Values("open", "closed").Default("open"),
 		field.Int64("closed_revision").Optional().Nillable(), // 封账版本/批号（open 为 NULL）

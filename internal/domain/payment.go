@@ -251,7 +251,7 @@ func (s OrderStatus) Valid() bool {
 	return false
 }
 
-// Order 支付订单（spec v2 §3-3）。金额字段全是整数：CreditMilli 入账毫分
+// Order 支付订单（spec v2 §3-3）。金额字段全是整数：CreditMilli 入账单位
 // （credit_milli = usd_cents*1000），PayMinor 实付渠道最小单位，
 // RateMicro 下单时的汇率快照（×1e6）——下单后改汇率不影响既有订单（B15）。
 //

@@ -16,7 +16,7 @@ import (
 )
 
 // GET /api/admin/overview 管理端总览（spec 2026-08-14）：一站式聚合端点——
-// summary（今日请求浏览器时区日界，cost 毫分 /1e5 → USD）+ trend（近 N 天日
+// summary（今日请求浏览器时区日界，cost 单位 /1e9 → USD）+ trend（近 N 天日
 // 桶，SQL 侧按请求时区分组）+ accounts（调度器快照健康分布/并发水位）+
 // resources（三表冷面 count）+ err_top（账号维度 EWMA Top5）+ alerts（billing
 // 游标积压 lag 族注入面）。全冷面（聚合查询 + 快照遍历）；内部 TTL 30s 缓存，
@@ -53,8 +53,8 @@ func (h *AdminAPI) GetAdminOverview(w http.ResponseWriter, r *http.Request, para
 	httpface.WriteJSON(w, http.StatusOK, resp)
 }
 
-// overviewResponse 服务端聚合结果 → 契约类型（cost 毫分 /1e5 → USD——API
-// 边界换算，内部毫分不动；err_rate = errors/requests，无请求 = 0；TTFT 指标 =
+// overviewResponse 服务端聚合结果 → 契约类型（cost 单位 /1e9 → USD——API
+// 边界换算，内部单位不动；err_rate = errors/requests，无请求 = 0；TTFT 指标 =
 // 查询侧 Go 除/直方图插值——SQL 只 sum/count/max，spec 2026-08-14 §4）。
 func overviewResponse(d *service.OverviewData, alerts func() BillingAlerts) OverviewResponse {
 	summary := OverviewSummary{

@@ -277,9 +277,9 @@ func TestProxyResponsesToolCallsCompletedReplacesDone(t *testing.T) {
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(1), rows[0].CallCount, "done(1) + completed 同一 item → 1（取代）")
-	require.Equal(t, int64(1130), rows[0].Cost, "130 token + 1×1000")
+	require.Equal(t, int64(10_000_130), rows[0].Cost, "130 token + 1×1e7（web_search 内置价）")
 	require.NotNil(t, rows[0].PricePerCallMillis)
-	require.Equal(t, int64(1000), *rows[0].PricePerCallMillis, "纯工具单类 → 该行价格指针")
+	require.Equal(t, int64(10_000_000), *rows[0].PricePerCallMillis, "纯工具单类 → 该行价格指针")
 }
 
 // --- #33 客户端在 completed 之前切断：done 计数保留 ---
@@ -315,7 +315,7 @@ func TestProxyResponsesToolCallsStreamCutBeforeCompleted(t *testing.T) {
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1, "已交付 attempt 的中止行必须落账")
 	require.Equal(t, int64(1), rows[0].CallCount, "断流保留已观测的 done 计数")
-	require.Equal(t, int64(1000), rows[0].Cost, "无 completed → 无 token，只有工具分量")
+	require.Equal(t, int64(10_000_000), rows[0].Cost, "无 completed → 无 token，只有工具分量")
 	require.Equal(t, domain.ErrAbort, rows[0].ErrorType)
 }
 
@@ -397,9 +397,9 @@ func TestProxyResponsesFileSearchCall(t *testing.T) {
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(1), rows[0].CallCount)
-	require.Equal(t, int64(380), rows[0].Cost, "130 + 250（file_search 内置价）")
+	require.Equal(t, int64(2_500_130), rows[0].Cost, "130 + 2.5e6（file_search 内置价）")
 	require.NotNil(t, rows[0].PricePerCallMillis)
-	require.Equal(t, int64(250), *rows[0].PricePerCallMillis)
+	require.Equal(t, int64(2_500_000), *rows[0].PricePerCallMillis)
 }
 
 // --- #37 工具计数不受 strip_image_tools 影响（流式 + 非流式） ---
@@ -425,7 +425,7 @@ func TestToolCountsNotGatedByStripImageTools(t *testing.T) {
 		rows := drainRows(t, p, store)
 		require.Len(t, rows, 1)
 		require.Equal(t, int64(1), rows[0].CallCount, "图片不数，工具照数（R2.6）")
-		require.Equal(t, int64(1130), rows[0].Cost, "130 + 1000（无图分量）")
+		require.Equal(t, int64(10_000_130), rows[0].Cost, "130 + 1e7（无图分量）")
 	})
 
 	t.Run("stream", func(t *testing.T) {
@@ -441,7 +441,7 @@ func TestToolCountsNotGatedByStripImageTools(t *testing.T) {
 		rows := drainRows(t, p, store)
 		require.Len(t, rows, 1)
 		require.Equal(t, int64(1), rows[0].CallCount)
-		require.Equal(t, int64(1130), rows[0].Cost)
+		require.Equal(t, int64(10_000_130), rows[0].Cost)
 	})
 }
 
@@ -461,9 +461,9 @@ func TestProxyAnthropicServerToolUseStream(t *testing.T) {
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(3), rows[0].CallCount, "web 2 + fetch 1")
-	require.Equal(t, int64(2130), rows[0].Cost, "130 + 2×1000 + 1×0")
+	require.Equal(t, int64(20_000_130), rows[0].Cost, "130 + 2×1e7 + 1×0")
 	require.NotNil(t, rows[0].PricePerCallMillis)
-	require.Equal(t, int64(667), *rows[0].PricePerCallMillis, "多类均价 (2000 + 3/2) / 3")
+	require.Equal(t, int64(6_666_667), *rows[0].PricePerCallMillis, "多类均价 (2e7 + 3/2) / 3")
 }
 
 func TestProxyAnthropicServerToolUseNonStream(t *testing.T) {
@@ -480,8 +480,8 @@ func TestProxyAnthropicServerToolUseNonStream(t *testing.T) {
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(2), rows[0].CallCount)
-	require.Equal(t, int64(1130), rows[0].Cost, "130 + 1000 + 0")
-	require.Equal(t, int64(500), *rows[0].PricePerCallMillis, "(1000 + 2/2) / 2")
+	require.Equal(t, int64(10_000_130), rows[0].Cost, "130 + 1e7 + 0")
+	require.Equal(t, int64(5_000_000), *rows[0].PricePerCallMillis, "(1e7 + 2/2) / 2")
 }
 
 // --- #40 转换车道：上游 Responses 的 item 计数 ---
@@ -510,7 +510,7 @@ func TestProxyConvertedCountsUpstreamTools(t *testing.T) {
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(1), rows[0].CallCount, "转换车道同样计上游宿主工具")
-	require.Equal(t, int64(1130), rows[0].Cost)
+	require.Equal(t, int64(10_000_130), rows[0].Cost)
 }
 
 // --- #41 转换车道：Anthropic server_tool_use ---
@@ -532,7 +532,7 @@ func TestProxyConvertedCountsUpstreamServerToolUse(t *testing.T) {
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(2), rows[0].CallCount, "转换车道同样读 server_tool_use")
-	require.Equal(t, int64(2130), rows[0].Cost, "130 + 2×1000")
+	require.Equal(t, int64(20_000_130), rows[0].Cost, "130 + 2×1e7")
 }
 
 // --- #42 codex 直连流式计数 ---
@@ -561,7 +561,7 @@ func TestCodexDirectToolCallsStream(t *testing.T) {
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(1), rows[0].CallCount, "codex 直连流式同样计 done 帧")
-	require.Equal(t, int64(1500), rows[0].Cost, "500（10/20 token）+ 1000")
+	require.Equal(t, int64(10_000_500), rows[0].Cost, "500（10/20 token）+ 1e7")
 }
 
 // --- #43 codex 转换车道：completed 之前截断只保留 done 计数 ---
@@ -587,7 +587,7 @@ func TestCodexConvertedToolCallsStreamCutBeforeCompleted(t *testing.T) {
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(1), rows[0].CallCount, "截断 completed 不计 calls，done 的 1 保留")
-	require.Equal(t, int64(1500), rows[0].Cost, "token（残帧照计）+ 工具")
+	require.Equal(t, int64(10_000_500), rows[0].Cost, "token（残帧照计）+ 工具")
 }
 
 // --- WS 轮车道 env（工具价版 roundBillingProxy） ---
@@ -773,7 +773,7 @@ func TestProxyWSCompletedFrameOnlyCountsTools(t *testing.T) {
 	rows := env.drain(t)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(2), rows[0].CallCount, "无 done 帧，completed 的 output 直接计 2（N1）")
-	require.Equal(t, int64(1280), rows[0].Cost, "token（1×10 + 1×20 = 30）+ 1000 + 250")
+	require.Equal(t, int64(12_500_030), rows[0].Cost, "token（1×10 + 1×20 = 30）+ 1e7 + 2.5e6")
 }
 
 // --- #45 done 帧后 RoundAborted：2 工具 + 1 图 → 3 ---
@@ -796,7 +796,7 @@ func TestProxyWSRoundCountsDoneFrames(t *testing.T) {
 	rows := env.drain(t)
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(3), rows[0].CallCount, "2 工具 + 1 图（图片门默认开）")
-	require.Equal(t, int64(7400), rows[0].Cost, "2×1000 + 5400（无 token）")
+	require.Equal(t, int64(20_005_400), rows[0].Cost, "2×1e7 + 5400（无 token）")
 	// 用例名声称的「done 后 RoundAborted」必须有**直接断言**，不能只靠 Cost 反推
 	// （quality M-5）。注意：RoundAborted 是**轮状态机**（rd.state，无终态帧），
 	// 不是 error_type——上游以正常关闭码（1000）收尾时 relayClassify 判
@@ -957,7 +957,7 @@ func TestProxyFailoverFirstHopNoFramesSecondHopCounts(t *testing.T) {
 	rows := drainRows(t, p, store)
 	require.Len(t, rows, 1, "零帧失败不写行，只有第二跳的计费行")
 	require.Equal(t, int64(1), rows[0].CallCount)
-	require.Equal(t, int64(1130), rows[0].Cost)
+	require.Equal(t, int64(10_000_130), rows[0].Cost)
 }
 
 // --- #51 /v1/alpha/search 与 /v1/images/* 口径不变 ---
@@ -981,9 +981,9 @@ func TestProxySearchEndpointUnchanged(t *testing.T) {
 	require.Zero(t, l.ToolCalls.Total(), "search 行 ToolCalls 恒 0（无工具车道）")
 	require.Equal(t, int64(1), l.ImageCalls, "buildLog 唯一落值：ImageCalls = usageTuple.calls")
 	p.applyBilling(l)
-	require.Equal(t, int64(1000), l.Cost, "search 恒 1 次 × 1000")
+	require.Equal(t, int64(10_000_000), l.Cost, "search 恒 1 次 × 1e7")
 	require.NotNil(t, l.PricePerCallMillis)
-	require.Equal(t, int64(1000), *l.PricePerCallMillis)
+	require.Equal(t, int64(10_000_000), *l.PricePerCallMillis)
 }
 
 // TestProxyImagesFormatUnchanged /v1/images/* 仍走 applyImageBilling：只有图片

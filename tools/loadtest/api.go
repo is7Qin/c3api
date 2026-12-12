@@ -244,7 +244,7 @@ func adminScenarios() []apiScenario {
 			return "/api/admin/prices/entry?model=" + url.QueryEscape(fillModels[r.IntN(len(fillModels))])
 		}, func(r *rand.Rand, _ string) any {
 			// 单位契约：token 档 input_per_m/output_per_m 为 USD/百万 token
-			// （×1e5 存毫分），量级对齐真实价
+			// （USDToUnits 存单位），量级对齐真实价
 			return map[string]any{"mode": "token",
 				"input_per_m": 20 + r.Int64N(180), "output_per_m": 60 + r.Int64N(540)}
 		}),

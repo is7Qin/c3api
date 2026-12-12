@@ -153,15 +153,15 @@ var usageLogColumnDefs = []string{
 	`price_cache_creation_millis bigint NULL`,
 	// 统一计费模型功能调用分量（spec 2026-08-13）：call_count 功能调用计数
 	// （图片生成 = 张数/data 长/completed 事件数、search = 1；不入 TotalTokens）
-	// + price_per_call_millis 按单元价快照（**毫分/单元**——search 每次/图片每张，
-	// 例外于本表其余 price_*_millis 列的"毫分/1M tokens"口径——per-call 计费
+	// + price_per_call_millis 按单元价快照（**单位/单元**——search 每次/图片每张，
+	// 例外于本表其余 price_*_millis 列的"单位/1M tokens"口径——per-call 计费
 	// 不走 /1e6 除法，spec §4.2 例外说明）。原图片 6 专列已删（image token 并
 	// 入 input/output_tokens——TotalTokens 口径见 buildLog，即 gross 输入 + 输出；
 	// 本 DDL 只提供列，不承载口径）。
 	`call_count bigint NOT NULL DEFAULT 0`,
 	`price_per_call_millis bigint NULL`,
 	`cost bigint NOT NULL DEFAULT 0`,
-	// raw_cost（spec 2026-08-18）：乘倍率前的原始成本（毫分）——免费组
+	// raw_cost（spec 2026-08-18）：乘倍率前的原始成本（单位）——免费组
 	// cost=0 但 raw 有值（"实际消耗"可见）；历史行/缺省 = 0（fresh setup
 	// 不迁移）。
 	`raw_cost bigint NOT NULL DEFAULT 0`,
@@ -173,7 +173,7 @@ var usageLogColumnDefs = []string{
 	// 扣费事务内原子标记，或关闭计费/匿名行的出生吸收态）。
 	`billed boolean NOT NULL DEFAULT false`,
 	// 供应商收益快照（spec 2026-10-09 §3.3）：三列——归属 uid 快照（请求时点，
-	// NULL = 平台自有/未归属）、收益额快照（毫分）、记账游标（出生定态）。
+	// NULL = 平台自有/未归属）、收益额快照（单位）、记账游标（出生定态）。
 	// **无 supplier_share_bp**（分成率不落列，§2.3）。新列仅全新部署（分区表
 	// 首次创建）时建立——升级路径见 §3.3，已装库不补齐（beta 哲学）。
 	`supplier_user_id bigint NULL`,
@@ -393,7 +393,7 @@ var usageStatsColumnDefs = []string{
 	`cache_read_tokens bigint NOT NULL DEFAULT 0`,
 	`cache_creation_tokens bigint NOT NULL DEFAULT 0`,
 	`cost bigint NOT NULL DEFAULT 0`,
-	// raw_cost（spec 2026-08-19）：乘倍率前的原始成本（毫分）——离线聚合
+	// raw_cost（spec 2026-08-19）：乘倍率前的原始成本（单位）——离线聚合
 	// SUM(raw_cost)（usage_logs 同源口径）；历史桶/缺省 = 0（fresh setup
 	// 不迁移，重算即填）。
 	`raw_cost bigint NOT NULL DEFAULT 0`,

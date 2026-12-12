@@ -25,7 +25,7 @@ func (PriceEntry) Fields() []ent.Field {
 		field.Int64("output_per_m").Optional().Nillable(),
 		field.Int64("cache_read_per_m").Optional().Nillable(),
 		field.Int64("cache_write_per_m").Optional().Nillable(),
-		// cache_write_1h_per_m：Anthropic 缓存写入 1h TTL 单价（毫分/1M tokens，
+		// cache_write_1h_per_m：Anthropic 缓存写入 1h TTL 单价（单位/1M tokens，
 		// spec 2026-12-01-cache-ttl-billing R2.1）。5m 写入用 cache_write_per_m（基础
 		// 输入价 ×1.25）、1h 写入用本列（×2）。NULL = 价表未发布 1h 价（成本按 5m 价
 		// 回退）；0 = 手工价显式免费（不触发回退）。

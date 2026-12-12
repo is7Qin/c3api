@@ -85,7 +85,7 @@ func TestUserBalanceWarningThreshold_Handler(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 
 	// Rounds to zero
-	req = httptest.NewRequest(http.MethodPut, "/api/user/balance-warning-threshold", strings.NewReader(`{"balance_warning_threshold":0.000001}`))
+	req = httptest.NewRequest(http.MethodPut, "/api/user/balance-warning-threshold", strings.NewReader(`{"balance_warning_threshold":0.0000000001}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	authed.ServeHTTP(rec, req)
@@ -135,7 +135,7 @@ func TestMailChannelTest_IsolationAndAuth(t *testing.T) {
 	store := newFakeStore()
 	svc := service.New(service.Deps{Store: store, Scheduler: nil, Invalidate: service.NopInvalidator{}, Publisher: nil, RuleReload: nil, Auth: nil, Log: nil, EmailCodeStore: store})
 	adminAPI := New(svc)
-	u, err := store.CreateUser(nil, &domain.User{Email: "u2@example.com", PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive, Balance: 50000, BalanceWarningThreshold: 100000})
+	u, err := store.CreateUser(nil, &domain.User{Email: "u2@example.com", PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive, Balance: 50_000_000, BalanceWarningThreshold: 1_000_000_000})
 	require.NoError(t, err)
 	// Not configured => 500
 	req := httptest.NewRequest(http.MethodPost, "/api/admin/mail/channel-test", strings.NewReader(`{"email":"to@example.com"}`))
@@ -147,7 +147,7 @@ func TestMailChannelTest_IsolationAndAuth(t *testing.T) {
 	// Ensure threshold untouched
 	got, err := store.GetUser(nil, u.ID)
 	require.NoError(t, err)
-	require.Equal(t, int64(100000), got.BalanceWarningThreshold)
+	require.Equal(t, int64(1_000_000_000), got.BalanceWarningThreshold)
 
 	// Invalid email => 400
 	req = httptest.NewRequest(http.MethodPost, "/api/admin/mail/channel-test", strings.NewReader(`{"email":"not-an-email"}`))
@@ -166,13 +166,13 @@ func TestMailChannelTest_IsolationAndAuth(t *testing.T) {
 	// Ensure threshold still untouched after all channel-test attempts
 	got, err = store.GetUser(nil, u.ID)
 	require.NoError(t, err)
-	require.Equal(t, int64(100000), got.BalanceWarningThreshold)
+	require.Equal(t, int64(1_000_000_000), got.BalanceWarningThreshold)
 }
 
 func TestUserBalanceWarningThreshold_OverflowViaHandler(t *testing.T) {
 	store := newFakeStore()
 	svc := service.New(service.Deps{Store: store, Scheduler: nil, Invalidate: service.NopInvalidator{}, Publisher: nil, RuleReload: nil, Auth: nil, Log: nil, EmailCodeStore: store})
-	u, err := store.CreateUser(nil, &domain.User{Email: "ovh@example.com", PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive, BalanceWarningThreshold: 500000})
+	u, err := store.CreateUser(nil, &domain.User{Email: "ovh@example.com", PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive, BalanceWarningThreshold: 5_000_000_000})
 	require.NoError(t, err)
 	iss := auth.NewIssuer("test-secret-bw")
 	provider := &fakeUserProviderBW{users: map[int64]domain.UserSnapshot{u.ID: {Status: domain.UserStatusActive, Role: domain.RoleUser, TokenVersion: 0}}}
@@ -180,7 +180,7 @@ func TestUserBalanceWarningThreshold_OverflowViaHandler(t *testing.T) {
 	require.NoError(t, err)
 	router := handleruser.Router(svc, iss, provider, nil, nil, handleruser.Features{})
 	authed := &bwAuthedHandler{r: router, token: token}
-	overflow := float64(math.MaxInt64)/1e5 + 10000
+	overflow := float64(math.MaxInt64)/float64(domain.MoneyUnitsPerUSD) + 10000
 	body := strings.NewReader(`{"balance_warning_threshold":` + jsonNumber(overflow) + `}`)
 	req := httptest.NewRequest(http.MethodPut, "/api/user/balance-warning-threshold", body)
 	req.Header.Set("Content-Type", "application/json")
@@ -189,7 +189,7 @@ func TestUserBalanceWarningThreshold_OverflowViaHandler(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code, "overflow must 400: %s", rec.Body.String())
 	got, err := store.GetUser(nil, u.ID)
 	require.NoError(t, err)
-	require.Equal(t, int64(500000), got.BalanceWarningThreshold, "overflow must not mutate threshold")
+	require.Equal(t, int64(5_000_000_000), got.BalanceWarningThreshold, "overflow must not mutate threshold")
 	req = httptest.NewRequest(http.MethodGet, "/api/user/balance-warning-threshold", nil)
 	rec = httptest.NewRecorder()
 	authed.ServeHTTP(rec, req)

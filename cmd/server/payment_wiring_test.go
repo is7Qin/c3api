@@ -72,6 +72,10 @@ var cmdServerInternalImports = []string{
 	wiringModulePath + "/internal/handler/payment",
 	wiringModulePath + "/internal/handler/paymentadmin",
 	wiringModulePath + "/internal/handler/user",
+	// 金额换算（`UnitsToUSD`/`USDToUnits`）的唯一定义在 httpface：codex search 的
+	// 价格上限校验在装配期就把 `domain` 单位换成 USD 传给 SDK，装配根因此多读一个
+	// 叶子包（spec money-unit-scale §S1.3：三个转换器收敛到一处，不给 pricing 造第二份）。
+	wiringModulePath + "/internal/httpface",
 	// P5-2b：装配点的轮换策略默认值随所有权搬到会话池（identitypool.DefaultPolicy），
 	// 于是装配根多读一个包。这不是新耦合的方向——identitypool 本来就在装配面的
 	// 下游（scheduler 经 Spec 用它），这里只是把"默认值从哪来"从 SDK 桥换成了所有者。
