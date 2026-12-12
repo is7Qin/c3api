@@ -384,3 +384,44 @@ func TestRenderMailTemplateInvite(t *testing.T) {
 	require.Equal(t, s2, s1)
 	require.Equal(t, b2, b1, "非 invite purpose 不得因新 purpose 改变替换集")
 }
+
+// TestPGOrgInviteLazyExpiryKeepsResentInvite 惰性 expired 迁移的**时间谓词**（D3 竞态）：
+//
+// 真实交错（accept 事务因「已过期」回滚 → 并发 resend 先把同一行续期到未来 →
+// accept 的失败侧再用独立短事务落 expired）无法在单进程里确定性复现，但它的**判定点**
+// 只有一个：expireOrgInvite 的迁移语句。本用例把那一刻的状态造出来（行已续期到未来），
+// 再跑同一实现：
+//   - 续期到未来的 pending 行**不得**被迁成 expired（本修复前：会被误杀 ⇒ 用户拿新
+//     token accept 得 409）；
+//   - 对照：真正过期的 pending 行仍必须落 expired（时间谓词不得把惰性 expiry 关掉）。
+func TestPGOrgInviteLazyExpiryKeepsResentInvite(t *testing.T) {
+	ctx := context.Background()
+	s, repos, conn := newOrgOwnerPGService(t)
+	f := newOwnerFixture(t, s, repos, "invite-expiry-race")
+
+	// ① 播种一条**已过期但仍是 pending** 的邀请（惰性 expiry 还没落终态）。
+	inv := seedInvite(t, repos, f.org.ID, "race@example.com", "token-race", time.Now().Add(-time.Minute))
+
+	// ② 并发 resend 先赢：同一行续期到 +7 天（旧 token 失效、新 token 未来才过期）。
+	refreshed, _, err := s.ResendOrgInvite(ctx, f.org.ID, f.owner.ID, inv.ID)
+	require.NoError(t, err)
+	require.Equal(t, inv.ID, refreshed.ID)
+	require.True(t, refreshed.ExpiresAt.After(time.Now().Add(6*24*time.Hour)), "resend 必须把 expires_at 刷到未来")
+
+	// ③ accept 的失败侧：按 errOrgInviteExpired 走独立短事务落终态（就是生产那条路径）。
+	s.expireOrgInvite(ctx, f.org.ID, inv.ID)
+
+	// ④ 行必须仍是 pending，且 expires_at 不被改写（新 token 仍然有效）。
+	require.Equal(t, string(domain.OrgInviteStatusPending), inviteStatus(t, conn, inv.ID),
+		"刚 resend 到未来的邀请不得被惰性 expiry 误杀（D3 竞态）")
+	var expiresAt time.Time
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT expires_at FROM org_invites WHERE id = $1`, inv.ID).Scan(&expiresAt))
+	require.True(t, expiresAt.After(time.Now()), "误迁移不得改动 expires_at")
+
+	// ⑤ 对照：真过期的 pending 行仍会被迁成 expired（时间谓词只挡「未过期」）。
+	stillExpired := seedInvite(t, repos, f.org.ID, "still-expired@example.com", "token-still", time.Now().Add(-time.Minute))
+	s.expireOrgInvite(ctx, f.org.ID, stillExpired.ID)
+	require.Equal(t, string(domain.OrgInviteStatusExpired), inviteStatus(t, conn, stillExpired.ID),
+		"真过期行必须照旧落 expired 终态（惰性 expiry 语义不变）")
+}

@@ -186,6 +186,18 @@ func (r *OrgRepo) LockOrgInviteByToken(ctx context.Context, orgID int64, tokenHa
 // MarkOrgInviteStatus 状态迁移（终态）：accepted 时同时写 accepted_at。
 // caller 已持行锁并校验过 pending，所以这里的 `status='pending'` 是纵深防御；
 // 0 行 ⇒ ErrConflict（并发重复 accept/decline 的输家）。
+//
+// **expired 的判据下沉到语句**（P4 设计评审 D3 的竞态修复）：惰性 expiry 跑在
+// accept/decline 事务**回滚之后**的独立短事务里，而同一行可能已被并发的 resend /
+// create 的「过期 pending 复用」路径续期到未来——只按 `status='pending'` 迁移会把一条
+// **刚续期有效**的邀请标成 expired（用户拿新 token accept 得 409，owner 只能再
+// resend）。因此 expired 分支多一个时间谓词 `expires_at <= now()`：0 行 ⇒ ErrConflict，
+// service 的 expireOrgInvite 把它当良性 no-op（行已续期或已落终态）。
+//
+// 时间谓词用 `now()`（事务开始时刻）而不是 clock_timestamp()：等待 organizations 行锁
+// 期间 `now()` 可能早于并发 resend 的提交时间 ⇒ 谓词只可能**偏保守**（不误杀），
+// 代价是极端交错下真过期行留到下一次 accept 再落终态——正是我们要的方向。
+// accepted/declined 不受影响（expired 分支以外的迁移不附加时间条件）。
 func (r *OrgRepo) MarkOrgInviteStatus(ctx context.Context, orgID, inviteID int64, status domain.OrgInviteStatus) (*domain.OrgInvite, error) {
 	if status == domain.OrgInviteStatusPending || !status.Valid() {
 		return nil, fmt.Errorf("%w: invalid invite status transition", ErrInvalidInput)
@@ -194,6 +206,7 @@ func (r *OrgRepo) MarkOrgInviteStatus(ctx context.Context, orgID, inviteID int64
 		`UPDATE public.org_invites
 		 SET status = $3, accepted_at = CASE WHEN $3::varchar = 'accepted' THEN now() ELSE accepted_at END, updated_at = now()
 		 WHERE org_id = $1 AND id = $2 AND status = 'pending'
+		   AND ($3::varchar <> 'expired' OR expires_at <= now())
 		 RETURNING `+orgInviteColumns, []any{orgID, inviteID, string(status)})
 	if err != nil {
 		return nil, orgWriteErr("mark org invite status", err)
