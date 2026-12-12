@@ -332,3 +332,62 @@ func TestGeminiFrameWriterCloseIdempotent(t *testing.T) {
 	require.Equal(t, "data: {\"a\":1}\n\n", string(sse.close([]byte(`{"a":1}`))))
 	require.Nil(t, sse.close(nil))
 }
+
+// TestGeminiV1BetaUnknownPathIsGoogleEnvelope A8（spec `backlog-behavior-fixes` F4）：
+// `/v1beta/*` 的 404 统一 google 信封，**两种**未注册形态都覆盖：
+//
+//	① 未注册动作 `:predict`（`{model}` 单段通配会吞掉 `:action`，见 router.go 注释）；
+//	② 双段资源名 `models/x/y`（发现面刻意不注册双段入口）。
+//
+// 外加两个 GET 形态与 `/v1beta` 裸前缀：`/v1beta/*` 通配接动作面（POST/GET 都算），
+// `r.NotFound` 的 gemini 分支接**裸前缀**——它在生产里被通配遮蔽（见 router.go 的
+// 注释），本用例钉的是 mux 直挂语义 + 「非 gemini 前缀仍是纯文本」这条对照。
+//
+// 对照组 `/v1/nope`：非 gemini 前缀必须仍是 `http.NotFound` 的纯文本。**对照组不
+// 可省**——只断言 `/v1beta` 那几条，无法区分「按前缀分流」与「所有未匹配路径都换
+// 信封」，而后者会悄悄改掉 openai/anthropic 客户端的既有契约。
+func TestGeminiV1BetaUnknownPathIsGoogleEnvelope(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	ai := AIRouter(p)
+
+	cases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/v1beta/models/gemini-2.5-pro:predict"},
+		{http.MethodPost, "/v1beta/models/models/x"},
+		{http.MethodPost, "/v1beta/cachedContents"},
+		// 动作面的 GET 形态（今天已按 404 处理，见 router.go 的发现面注释）。
+		{http.MethodGet, "/v1beta/models/models/x"},
+		{http.MethodGet, "/v1beta/cachedContents"},
+		// 裸前缀（不匹配 `/v1beta/*`）⇒ 只能由 `r.NotFound` 的 gemini 分支接住。
+		{http.MethodGet, "/v1beta"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			before := up.callCount()
+			rec := httptest.NewRecorder()
+			ai.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(geminiBody)))
+			require.Equal(t, http.StatusNotFound, rec.Code, "未注册路径必须 404：%s", rec.Body.String())
+			require.Equal(t, "application/json", rec.Header().Get("Content-Type"),
+				"google 客户端按 JSON 解析错误体，text/plain 会让它报 unmarshal 错")
+			var env geminiEnvelope
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env),
+				"404 体必须是 google 信封，实际：%s", rec.Body.String())
+			require.Equal(t, http.StatusNotFound, env.Error.Code, "`error.code` 必须是 HTTP 码")
+			require.Equal(t, "NOT_FOUND", env.Error.Status, "`error.status` 必须是 google 词")
+			require.NotEmpty(t, env.Error.Message)
+			require.Equal(t, before, up.callCount(), "未注册路径不得拨上游")
+		})
+	}
+
+	// 对照组：非 gemini 前缀的 404 形状不变（openai/anthropic 契约）。
+	rec := httptest.NewRecorder()
+	ai.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/nope", strings.NewReader("{}")))
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	require.NotEqual(t, "application/json", rec.Header().Get("Content-Type"),
+		"非 gemini 前缀不得套 google 信封（这就是分流判据的对照面）")
+	require.Contains(t, rec.Body.String(), "404 page not found", "非 gemini 前缀保持 http.NotFound")
+}

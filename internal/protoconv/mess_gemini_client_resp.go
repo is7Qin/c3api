@@ -14,7 +14,8 @@ import (
 // （非流式，spec resp-mess-to-gemini §4.6.2，T3-2）。
 //
 // 与流式叶子（`mess_gemini_client_stream.go`）共用：
-//   - 停因表 `geminiStopToMess`（contentmodel.go 的 23 值单向表，`tool_use` 优先）；
+//   - 停因 `geminiStopToMess`（唯一表 `geminiFinishRows` 的 `messStop` 列投影，
+//     `tool_use` 优先）；
 //   - content 块构造（`geminiMessBlocks`：thinking → text → tool_use，与流式块序
 //     一致）；块级 unsupported part 的计数也在那里（**不得静默跳过**）；
 //   - usage 走既有 `messUsageOf`（net 口径，**字段集合唯一实现**，§11-3）。

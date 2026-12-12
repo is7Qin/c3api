@@ -267,7 +267,8 @@ func gemRespItemOf(it *gemRespStreamItem, status string) map[string]any {
 // （顺序与 `added` 一致）+ `response.completed`。首行 `m.done` 守卫 + 置位 ⇒
 // 上游发不发 finishReason 都**恰好一次**（`Finish()` 的 EOF 收尾共用本出口）。
 //
-// `status` / `incomplete_details` 走 `geminiFinishToResp`（23 值单向表）；
+// `status` / `incomplete_details` 走 `geminiFinishToResp`（唯一表 `geminiFinishRows`
+// 的 resp 两列投影）；
 // `m.reason` 为空（流被截断、上游没给停因）⇒ completed 且不计数。
 func (m *StreamMapper) geminiRespClientTerminal() []byte {
 	if m.done {

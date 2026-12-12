@@ -14,7 +14,7 @@ import (
 // spec resp-mess-to-gemini §4.6.1，T3-1）。
 //
 // 与流式叶子（`resp_gemini_client_stream.go`）**共用**：
-//   - 停因表（`geminiFinishToResp`，contentmodel.go 的 23 值单向表）；
+//   - 停因（`geminiFinishToResp`，唯一表 `geminiFinishRows` 的两个 resp 列投影）；
 //   - 输出项构造（`geminiRespItems`：reasoning → message → function_call，与流式
 //     `output_item.done` 的顺序一致 ⇒ 同一请求两次响应字节可比）；
 //   - usage 组合点（`geminiUsageToResp`）。

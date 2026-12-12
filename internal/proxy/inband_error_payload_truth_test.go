@@ -610,8 +610,9 @@ func TestInbandTurnResetOnCompleted(t *testing.T) {
 	testHealthSink.reset()
 	hr := newHealthReadback(t)
 	// ① 非致命错误帧（invalid_request_error）→ ② **无 usage 的** completed → ③ 1000。
-	// 必须用无 usage 帧：带 usage 的 completed 会让"挂 sniffResponsesCompletedUsage
-	// 的 ok 分支"这种错实现也绿。
+	// 必须用无 usage 帧：带 usage 的 completed 会让"挂 responsesTerminalUsage
+	// 的 ok 分支来判终态"这种错实现也绿（那一层的 ok 是「终态帧且解析到 usage」，
+	// 不是「这一轮结束了」）。
 	up, _ := fakeResponsesWSScript(t,
 		`{"type":"error","code":"invalid_request_error","message":"x"}`,
 		`{"type":"response.completed","response":{"id":"r"}}`)
@@ -689,8 +690,9 @@ func gjsonString(body []byte, path string) string {
 // --- isResponsesCompleted 单测（轮级清零判据；api 面见 ws_relay.go） ---
 
 func TestIsResponsesCompleted(t *testing.T) {
-	// 无 usage 的 completed 必须 true：这正是不能复用 sniffResponsesCompletedUsage
-	// （ok = "是 completed 且解析到 usage"）的理由。
+	// 无 usage 的 completed 必须 true：这正是不能复用 `responsesTerminalUsage`
+	// （ok = "是终态帧（completed|incomplete）**且**解析到 usage"）的理由——
+	// 轮级清零问的是「这一轮结束了吗」，与用量的存在性无关。
 	require.True(t, isResponsesCompleted([]byte(`{"type":"response.completed","response":{"id":"r"}}`)),
 		"无 usage 的 completed 也是完成帧")
 	require.False(t, isResponsesCompleted(

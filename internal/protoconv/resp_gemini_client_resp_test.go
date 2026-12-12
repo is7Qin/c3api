@@ -21,8 +21,9 @@ import (
 // 与生产表分开写是**故意**的：两边都错才算漏（同表自测等于没测）。生产表的
 // gem 集合与本表必须一一对应（TestGeminiFinishTableShape 钉住）。
 //
-// **这是 A5 的 BASE 对照表**：`chat` 列的 23 个值逐字抄自合并前 `gemini_source.go`
-// 的 `geminiFinishToChat`（BASE `5604d131`），resp/mess 两列抄自 BASE 的
+// **这是 A5 的 BASE 对照表**：`chat` 列的 23 个值逐字抄自 BASE `5604d131` 的
+// `gemini_source.go` 的 `geminiFinishToChat`（**该函数与它的表已随 S3 删除**，
+// 现在只有一个 `geminiFinishRows` + 三个投影），resp/mess 两列抄自 BASE 的
 // `contentmodel.go` `geminiClientFinishRows`。合并后三面**逐值**与本表相同，唯一
 // 允许的差异是「有 functionCall 时现在会计数」（值不变、计数新增）。
 var geminiFinishOracle = []struct {
@@ -359,9 +360,9 @@ func TestRespToGeminiResponseFinishAnomaly(t *testing.T) {
 	})
 }
 
-// TestGeminiFinishTablesZeroAlloc A17 的分配面：两张单向表的查表（终止帧/非流式收尾
-// 各查一次）**不许分配**——`geminiClientFinishRowOf` 是线性字符串比较 + 值类型返回；
-// 一旦有人改成 map 或返回指针，逐流一次的查表就开始逃逸。
+// TestGeminiFinishTablesZeroAlloc A17 的分配面：唯一表 `geminiFinishRows` 的三投影
+// 查表（终止帧/非流式收尾各查一次）**不许分配**——`geminiClientFinishRowOf` 是线性
+// 字符串比较 + 值类型返回；一旦有人改成 map 或返回指针，逐流一次的查表就开始逃逸。
 func TestGeminiFinishTablesZeroAlloc(t *testing.T) {
 	require.Zero(t, testing.AllocsPerRun(100, func() { _, _, _ = geminiFinishToResp("MALFORMED_FUNCTION_CALL") }))
 	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = geminiStopToMess("SAFETY", false) }))
