@@ -173,9 +173,9 @@ VALUES (0, 'huge-label', 'm', 'p', 60, 'answer', 3,
 		_, err = Up(ctx, db, UpOptions{AllowContract: true})
 		require.NoError(t, err, "0013 必须能删掉带存量数据的列")
 
-		// head 是 15：先回滚 0015/0014 两条 contract 之后的 expand（只删自己加的列，
-		// 与本用例无关），才轮到 0013 的 down 面对「label 阈值 = 1e11」这个合法输入。
-		for _, want := range []int64{15, 14} {
+		// head 是 16：先回滚 0016/0015/0014（0016 是纯数据、0015/0014 只删自己加的列，
+		// 都与本用例无关），才轮到 0013 的 down 面对「label 阈值 = 1e11」这个合法输入。
+		for _, want := range []int64{16, 15, 14} {
 			rolledExpand, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 			require.NoError(t, err)
 			require.Len(t, rolledExpand.Rolled, 1)

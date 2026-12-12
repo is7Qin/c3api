@@ -164,6 +164,32 @@ func (d *Discovery) Close(ctx context.Context) error {
 	return nil
 }
 
+// LiveMembers 返回「还活着」的成员 ID（升序）：score 严格晚于 now-memberTTL 的那些。
+//
+// 它与心跳 tick 的剪除口径**同一判据**（tick 的 cutoff 是 now-memberTTL，且
+// ZREMRANGEBYSCORE 的 max 是闭区间 ⇒ 存活 = score > cutoff，这里用 `(` 前缀表达开
+// 区间），所以「这里返回空」等价于「下一个 tick 之后 ZSET 里也不会有别人」。
+//
+// 存在的唯一理由：需要问「现在还有谁在跑」而不是「本实例看到的 N」。当前唯一调用方
+// 是 `-migrate up` 的混合版本 preflight（cmd/server/migrate_preflight.go）——金额单位
+// 整体缩放必须先把所有实例缩到 0，而 Redis 心跳是仓库里唯一的在线实例事实源（没有
+// 版本注册表：main.go 的 version 不进 /healthz，心跳 member 也不带版本）。
+//
+// 只读、无副作用；Redis 错误原样返回（由调用方决定 fail-open 还是 fail-closed——
+// 迁移场景必须 fail-closed，理由见调用点注释）。
+func LiveMembers(ctx context.Context, client *redis.Client, now time.Time) ([]string, error) {
+	cutoff := now.UnixMilli() - int64(memberTTL/time.Millisecond)
+	ids, err := client.ZRangeByScore(ctx, MembersKey, &redis.ZRangeBy{
+		Min: "(" + strconv.FormatInt(cutoff, 10),
+		Max: "+inf",
+	}).Result()
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
 // ClusterInstances 当前活体实例数 N（proxy.InstancesProvider 形态）。首个 tick 前
 // 与故障冻结期恒 ≥1（consumer spec §2.3 永不返回 0；首个 tick 前返回 1 =
 // 单实例语义，Redis 必选后无"未配置"分支）。
