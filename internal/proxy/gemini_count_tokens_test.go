@@ -406,8 +406,8 @@ func TestGeminiCountTokensUnsupportedAccessorReadable(t *testing.T) {
 	AIRouter(p).ServeHTTP(rec, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
 	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 	require.Equal(t, before+1, GeminiCountTokensUnsupported())
-	require.Equal(t, "count_tokens_unsupported", geminiCountTokensUnsupportedKey,
-		"键是固定字面：客户端模型名/方向名/账号都不进键（无界键空间是攻击面）")
+	require.Equal(t, "cap_count_tokens_unsupported", geminiCountTokensUnsupportedKey,
+		"键是固定字面：客户端模型名/方向名/账号都不进键（无界键空间是攻击面）；\n`cap_` 前缀 = 能力边界拒绝（backlog-cleanup-2 §4 S2）")
 }
 
 // TestGeminiCountTokensTransportStatusTable geminiTransportStatus 是传输层归一表的

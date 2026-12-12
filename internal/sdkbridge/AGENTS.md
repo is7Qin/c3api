@@ -55,6 +55,25 @@
   sentinel）；适配器不再为它们保留文案。`ErrUnsupportedInput` 仍可能来自 malformed
   输入（非对象 item/part、非 string/array content、保留 part 缺 text）。
 
+## worker 统计键分区（`/ops/workers` 契约）
+
+- `ConversationWorker.Stats()` 是 `handler.StatsProvider` 形态的**扁平数值快照**，
+  json 键即前端 `ops.stats.<键>` 的 i18n key（缺 key 兜底显示原始字段名），也写在
+  `openapi/openapi.yaml` 的 `WorkerStatus.stats` 注释里——三处必须同时更新。
+- **三个语义前缀**（`cmd/server/ops_stats_wiring_test.go` 的前缀门机械钉住，新键必须
+  落进其中之一）：
+  - `conv_*` = SDK 会话簿计数（`BookStats`）+ `conv_local_rejects`（转换面本地拒绝，
+    计数所有权在 proxy 的转发面，经 `ConversationWorkerConfig.LocalRejects` 注入）；
+  - `shape_*` = 进程级整形计数（`ShapeStats`）；
+  - `cap_*` = **端点能力边界拒绝**（spec `backlog-cleanup-2` §4 S2）：
+    `cap_count_tokens_unsupported` 来自 `ConversationWorkerConfig.
+    CountTokensUnsupported`（读口 `proxy.GeminiCountTokensUnsupported`），表示
+    「请求正确、组里没有能承载该动作的模板」——既不是转换面拒绝（`conv_`），也不是
+    上游故障（`error`）。
+- 键集合由 `book_stats_contract_test.go` 的**集合相等**门钉死（`want` 表里每个键
+  都要在，多一个少一个都红）；新增计数器必须同时改 `want` 表、openapi 注释与
+  `web/src/locales/{en,zh}.ts`。
+
 ## 不变量
 
 - 不记录/不回显 token、payload、上游原文；SDK error 文本不进入结果。

@@ -240,32 +240,39 @@ func (p *Proxy) reportGeminiOutcome(ctx context.Context, outcome AttemptOutcome,
 // 没有面；而且 S2 的路径所有权禁止改 `internal/protoconv/**`（spec §10）。所以
 // 它是 proxy 自己的进程级计数器。
 //
-// 先例 `convLocalRejects`（`codex_local_reject.go`）**有**对外读口——它经
+// 先例 `convLocalRejects`（`codex_local_reject.go`）：它经
 // `sdkbridge.ConversationWorker` 的 `LocalRejects` 选项进 `/ops/workers` 的
-// `conv_local_rejects`（要同步 `openapi.yaml` 的 `WorkerStatus.stats` 注释与
-// `web/src/locales/{en,zh}.ts` 的 `ops.stats.*`）。本键同构但**尚未接线**
-// （接线待办，见 `GeminiCountTokensUnsupported`）：先有下面这个导出 accessor，
-// `/ops/workers` 的读口按 spec §14-E8 留待独立切片（跨 sdkbridge/openapi/web
-// 四处，超出本修复轮的最小改动面）。
-const geminiCountTokensUnsupportedKey = "count_tokens_unsupported"
+// `conv_local_rejects`。本键走**同一条**接线（`ConversationWorkerConfig.
+// CountTokensUnsupported` → `conversationWorkerStats.CapCountTokensUnsupported`），
+// 四个同步点：`internal/sdkbridge/book_worker.go`、组合根
+// （`cmd/server/wiring_codex.go`）、`openapi/openapi.yaml` 的
+// `WorkerStatus.stats` 注释、`web/src/locales/{en,zh}.ts` 的 `ops.stats.*`。
+//
+// 键名 = `cap_count_tokens_unsupported`（spec backlog-cleanup-2 §4 S2）：`cap_` 是
+// 第三个语义前缀（能力边界拒绝）。`conv_` 与 `shape_` 都不对——fail-closed 判定在
+// native 车道同样触发（模板是纯 native `SupportedFormats:[gemini]` 时就可能命中），
+// 而 `conv_` 表示转换面本地拒绝。
+//
+// **日志面的值不同名**：debug 日志仍写 `gemini_drop=count_tokens_unsupported`
+// （spec §4 S2 的兼容裁决：日志面与统计面是两套名字，别混）。
+const geminiCountTokensUnsupportedKey = "cap_count_tokens_unsupported"
 
-// geminiCountTokensUnsupported `count_tokens_unsupported` 的计数实现（键名是
+// geminiCountTokensDropValue 日志面 `gemini_drop` 的固定值（与统计键名**故意**不同：
+// 日志面是既有排障口径，改名会破坏已有告警/检索；统计键名要服从 `/ops/workers` 的
+// 前缀分区门）。
+const geminiCountTokensDropValue = "count_tokens_unsupported"
+
+// geminiCountTokensUnsupported `cap_count_tokens_unsupported` 的计数实现（键名是
 // geminiCountTokensUnsupportedKey）。
 var geminiCountTokensUnsupported atomic.Int64
 
-// GeminiCountTokensUnsupported 返回进程内 `count_tokens_unsupported` 的累计值
-// （B-I4）：fail-closed 的次数读口，供排障与验收用例使用。
+// GeminiCountTokensUnsupported 返回进程内 `cap_count_tokens_unsupported` 的累计值
+// （B-I4）：fail-closed 的次数读口，组合根把它作为
+// `ConversationWorkerConfig.CountTokensUnsupported` 注入 → `/ops/workers` 的
+// `stats.cap_count_tokens_unsupported`。
 //
 // 进程级、无标签、不回零：键是固定字面（客户端模型名/方向/账号都不进键），所以
 // 它可聚合、无界键空间风险为零。
-//
-// **接线待办**（spec §14-E8：本切片只给读面，不改生成物）：按 `conv_local_rejects`
-// 的同构路径接进 `/ops/workers` 需要同时改四处——`internal/sdkbridge` 的
-// ConversationWorker 选项与 stats 结构、组合根
-// （`cmd/server/wiring_codex.go`）、`openapi/openapi.yaml` 的
-// `WorkerStatus.stats` 描述、`web/src/locales/{en,zh}.ts` 的 `ops.stats.*`
-// （并有 `book_stats_contract_test.go` 对齐）。跨包 + 生成物 ⇒ 独立切片，不塞进
-// 修复轮。
 func GeminiCountTokensUnsupported() int64 { return geminiCountTokensUnsupported.Load() }
 
 // geminiCountTokensUnsupportedMsg fail-closed 的固定文案（spec §5.3.3 逐字）：
@@ -284,7 +291,7 @@ func (p *Proxy) geminiCountTokensFailClosed(w http.ResponseWriter) {
 	geminiCountTokensUnsupported.Add(1)
 	p.log.Debug("gemini countTokens unsupported",
 		logx.String("gemini_action", geminiActionCountTokens),
-		logx.String("gemini_drop", geminiCountTokensUnsupportedKey),
+		logx.String("gemini_drop", geminiCountTokensDropValue),
 		logx.String("gemini_lane", geminiLane(true)))
 	writeGeminiEnvelope(w, http.StatusNotFound, geminiCountTokensUnsupportedMsg)
 }
