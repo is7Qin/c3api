@@ -6,6 +6,7 @@ package protoconv
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -216,4 +217,65 @@ func TestGeminiStreamZeroUsageStreamOmitsMetadata(t *testing.T) {
 	require.Equal(t, int64(0), gjson.GetBytes(frame, "candidates.0.index").Int())
 	require.False(t, gjson.GetBytes(frame, "candidates.0.content").Exists())
 	require.True(t, gjson.GetBytes(frame, "candidates.0.index").Exists(), "零用量终止帧也必须保留 index：%s", frame)
+}
+
+// TestGeminiStreamTerminalFinishReasonDefault A7（S3）：干净 EOF / `[DONE]` 而 chat
+// 上游**没给** finish_reason（截断流、只有正文/用量帧、或客户端就在 `[DONE]` 结束）
+// 时，终止帧仍必须带 `finishReason`，缺省是 **OTHER** —— 「上游没给原因」不是
+// 「正常结束」，冒充 STOP 会让客户端把截断当成功（与 `gemini_to_resp` 的
+// `geminiFinishFromIncomplete("")`、`gemini_to_mess` 的 `messStopToGeminiDefault`
+// 同口径）。上游给了的照旧换算：STOP / MAX_TOKENS / SAFETY 一个都不许被覆盖。
+func TestGeminiStreamTerminalFinishReasonDefault(t *testing.T) {
+	const (
+		textChunk  = `{"choices":[{"delta":{"content":"hi"},"index":0}],"id":"c1","model":"up"}`
+		usageChunk = `{"choices":[],"usage":{"completion_tokens":4,"prompt_tokens":10,"total_tokens":14},"id":"c1","model":"up"}`
+	)
+	// run 跑完前缀帧（正文帧产帧、finish_reason/纯 usage 帧不产帧），返回已就绪的 mapper。
+	run := func(t *testing.T, chunks ...string) *StreamMapper {
+		t.Helper()
+		m := NewStreamMapper(domain.ProtocolConvertGeminiToChat)
+		for _, chunk := range chunks {
+			frame, dropped := m.Map("", []byte(chunk))
+			if strings.Contains(chunk, `"delta":{"content"`) {
+				require.False(t, dropped, "正文帧必须产帧：%s", chunk)
+				require.NotEmpty(t, frame)
+				continue
+			}
+			require.True(t, dropped, "finish_reason/纯 usage 帧不产帧（终态只在终止帧出一次）：%s", chunk)
+			require.Nil(t, frame)
+		}
+		return m
+	}
+	finishReasonOf := func(t *testing.T, frame []byte) string {
+		t.Helper()
+		require.NotEmpty(t, frame, "终止帧必须产出")
+		var got geminiResp
+		require.NoError(t, json.Unmarshal(frame, &got), "终止帧是完整 GenerateContentResponse：%s", frame)
+		require.Len(t, got.Candidates, 1)
+		return got.Candidates[0].FinishReason
+	}
+
+	// ① `[DONE]` 路径：上游只发了正文 + 用量，没有 finish_reason 帧。
+	frame, dropped := run(t, textChunk, usageChunk).Map("", []byte("[DONE]"))
+	require.False(t, dropped, "[DONE] 产出终止帧")
+	require.Equal(t, "OTHER", finishReasonOf(t, frame), "[DONE] 缺省停因")
+
+	// ② 干净 EOF 路径（sserelay.Config.Terminal）：同一个出口、同一个默认。
+	require.Equal(t, "OTHER", finishReasonOf(t, run(t, textChunk, usageChunk).Finish()), "EOF 缺省停因")
+
+	// ③ 空流 EOF：连正文都没有，终态仍要有原因（否则客户端只看到半截流）。
+	require.Equal(t, "OTHER", finishReasonOf(t, run(t).Finish()), "空流 EOF 也必须有 finishReason")
+
+	// ④ 上游给了的照旧换算——判据落在**换算后**的 fr 上：写成 `m.gemFinish == ""`
+	// 会把合法 STOP 覆盖成 OTHER。
+	stopChunk := `{"choices":[{"delta":{},"finish_reason":"stop","index":0}],"id":"c1","model":"up"}`
+	frame, dropped = run(t, textChunk, stopChunk, usageChunk).Map("", []byte("[DONE]"))
+	require.False(t, dropped)
+	require.Equal(t, "STOP", finishReasonOf(t, frame), "上游 stop 不得被兜底覆盖")
+	require.Equal(t, "MAX_TOKENS", finishReasonOf(t, run(t, textChunk,
+		`{"choices":[{"delta":{},"finish_reason":"length","index":0}],"id":"c1","model":"up"}`,
+		usageChunk).Finish()), "上游 length ⇒ MAX_TOKENS（chat 词表换算不变）")
+	require.Equal(t, "SAFETY", finishReasonOf(t, run(t, textChunk,
+		`{"choices":[{"delta":{},"finish_reason":"content_filter","index":0}],"id":"c1","model":"up"}`).Finish()),
+		"上游 content_filter ⇒ SAFETY")
 }

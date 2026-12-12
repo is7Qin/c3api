@@ -242,6 +242,16 @@ func (m *StreamMapper) geminiChatFinish() []byte {
 	if fr == "" {
 		fr = geminiFinishReason(m.stopReason)
 	}
+	// 干净 EOF / `[DONE]` 而 chat 上游**没给** finish_reason（截断、只发 data 帧、
+	// 或客户端就在 `[DONE]` 处结束）：`geminiFinishReason("")` 回空串 = 省略字段，
+	// 终端帧就缺 `finishReason` 了。gemini Chat API 的终态候选恒有它（缺省 `OTHER`
+	// ——「上游没给原因」不是「正常结束」，冒充 STOP 更坏），与同包另两方向同口径
+	// （`gemini_to_resp` 的 `geminiFinishFromIncomplete("")`、`gemini_to_mess` 的
+	// `messStopToGeminiDefault`）。判据必须落在**换算后**的 `fr` 上：写成
+	// `if m.gemFinish == ""` 会把合法的 STOP/MAX_TOKENS 覆盖成 OTHER。
+	if fr == "" {
+		fr = geminiFinishFromIncomplete("")
+	}
 	if fr != "" {
 		cand["finishReason"] = fr
 	}
