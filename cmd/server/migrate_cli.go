@@ -45,9 +45,14 @@ const (
 // migrateCmdNames 是 usage/错误文案里的一行清单。
 const migrateCmdNames = migrateCmdUp + "|" + migrateCmdDown + "|" + migrateCmdStatus + "|" + migrateCmdVerify + "|" + migrateCmdAdopt
 
-// migrateTimeout 是一次子命令的硬上限。Helm Job 侧还有 activeDeadlineSeconds
-// （600s）兜底；本地裸跑时这个上限保证"挂住的 DDL"不会永远占着终端。
-const migrateTimeout = 10 * time.Minute
+// migrateTimeout 是一次子命令的硬上限，**必须 ≥ Helm Job 的 activeDeadlineSeconds**
+// （`deploy/helm/values.yaml`，默认 3600s），否则 Job 还活着、二进制先自杀：
+// 0016 金额单位缩放是单事务全表 UPDATE，实测 1e6 行 `usage_logs` 545-634 s，
+// 10 分钟的上限会在 1e6 行量级上把迁移砍在中途（单事务回滚，窗口仍是关的）。
+// 取 2 小时 = 2×3600，覆盖到 ~1.1e7 行；再大的库得同时抬 values 与本常量。
+// 本地裸跑时它仍然兜住"挂住的 DDL"不至于永远占着终端。两者的一致性由
+// `TestDeployMigrateJobAndProbes`（cmd/server）钉住，别只改一边。
+const migrateTimeout = 2 * time.Hour
 
 // migrateFlags 是 `-migrate` 与其子命令参数的绑定（默认全空 = 现在的 serve 路径）。
 type migrateFlags struct {

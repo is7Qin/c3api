@@ -904,6 +904,36 @@ func TestAdoptRejectsMissingBaselineTable(t *testing.T) {
 	require.Contains(t, err.Error(), "missing: table|stats_agg_watermark|")
 }
 
+// TestAdoptRefusesZeroInstanceDataMigration：**形状相同 ≠ 数据已缩放**。
+//
+// 0016 是纯数据迁移（每个金额列 ×10000），catalog 指纹与 0015 **逐字节相同** ⇒ 收养
+// 的「①逐对象相等」判据对它完全失效。收养到 0016 会把账本记成已应用、数据仍是旧单位，
+// 之后每一次读都是 1/10000 的静默错账（且没有任何后续信号会提示）。
+//
+// 判据必须是「目标版本在 needsZeroInstances 里 ⇒ 拒绝」，且拒绝发生在**任何写入之前**：
+// 账本必须一行都没有（否则运维会以为收养成功一半）。
+func TestAdoptRefusesZeroInstanceDataMigration(t *testing.T) {
+	ctx := context.Background()
+	db := newEmptyDB(t)
+	// 走到 0015 的形状（0016 的前一版），账本清空以模拟「已有库、账本丢失」。
+	_, err := Up(ctx, db, UpOptions{Target: 15, AllowContract: true})
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `DROP TABLE public.`+catalog.ControlTable)
+	require.NoError(t, err)
+
+	for _, tag := range []string{"0016", headSnapshotTag(t)} {
+		_, err = Adopt(ctx, db, AdoptOptions{Snapshot: tag})
+		require.Error(t, err, "收养 %s 必须被拒：它是停机型数据迁移，形状对得上不代表数据已缩放", tag)
+		require.Contains(t, err.Error(), "requires zero instances")
+		require.Contains(t, err.Error(), "adopt 0015 first")
+	}
+
+	// 拒绝发生在写入之前：账本仍不存在（或为空），数据一个字节都没动。
+	_, err = db.ExecContext(ctx, `SELECT count(*) FROM public.`+catalog.ControlTable)
+	require.Error(t, err, "拒绝路径不得创建账本行")
+	require.Contains(t, err.Error(), "does not exist")
+}
+
 // R3-Tf：账本空但 settings.schema_version 有值 ⇒ 判定「账本丢失」并拒绝，不能把
 // 一个有版本记录的库静默收养成基线。
 func TestAdoptRejectsLedgerLostSchemaVersion(t *testing.T) {

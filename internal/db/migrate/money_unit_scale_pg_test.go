@@ -192,7 +192,8 @@ func TestMoneyUnitScaleScalesEveryAmountColumnPG(t *testing.T) {
 
 	// settings：整数串 ×10000；非法值原样保留（迁移里那条 NOTICE 由 CLI 侧打印）
 	require.Equal(t, "5000000000", settingValue(t, db, "default_user_balance"))
-	require.Equal(t, "30000000", settingValue(t, db, "default_user_temp_balance"))
+	require.Equal(t, "999999999999999999990000", settingValue(t, db, "default_user_temp_balance"),
+		"超界数字串也必须缩放（numeric 中转，不落 int64）")
 	require.Equal(t, "not-a-number", settingValue(t, db, "scale-other"))
 	// settings 里与金额无关的键（不在迁移范围）也必须原样。
 	require.Equal(t, "30", settingValue(t, db, "default_user_temp_balance_ttl_days"))
@@ -226,6 +227,8 @@ func TestMoneyUnitScaleScalesEveryAmountColumnPG(t *testing.T) {
 	require.Equal(t, int64(3), scanInt(t, db, `SELECT value FROM public.redemption_codes WHERE code = 'scale-concurrency'`),
 		"非金额类型的兑换码值在 down 里也不许动")
 	require.Equal(t, "500000", settingValue(t, db, "default_user_balance"))
+	require.Equal(t, "99999999999999999999", settingValue(t, db, "default_user_temp_balance"),
+		"down 也不许 ::bigint：超界脏值必须除回原值而不是 22003 回滚整条 down")
 	require.Equal(t, "not-a-number", settingValue(t, db, "scale-other"), "非法值 up/down 都不许动")
 
 	// 声明过的损失（down 文件头 ROLLBACK DROPS 里写着）：新单位下的尾数在 /10000 时被
@@ -372,10 +375,12 @@ func seedLegacyUnitRows(t *testing.T, db *sql.DB) {
 	exec(`INSERT INTO public.redemption_uses (user_id, value, code_id, created_at)
 	      VALUES (43, 3, (SELECT id FROM public.redemption_codes WHERE code = 'scale-concurrency'), now())`)
 
-	// settings：两个金额默认值（整数串）+ 一个非法值 + 一个与金额无关的键
+	// settings：两个金额默认值（整数串）+ 一个非法值 + 一个与金额无关的键。
+	// `default_user_temp_balance` 刻意播**超出 int64 的合法数字串**：中途 `::bigint`
+	// 会 22003 让整条迁移回滚（up 与 down 都曾有此风险），必须靠 numeric 中转通过。
 	exec(`INSERT INTO public.settings (key, type, value, updated_at) VALUES
 	        ('default_user_balance', 'number', '500000', now()),
-	        ('default_user_temp_balance', 'number', '3000', now()),
+	        ('default_user_temp_balance', 'number', '99999999999999999999', now()),
 	        ('scale-other', 'number', 'not-a-number', now()),
 	        ('default_user_temp_balance_ttl_days', 'number', '30', now())`)
 }

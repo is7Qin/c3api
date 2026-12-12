@@ -96,8 +96,13 @@ UPDATE public.redemption_uses
           AND c.type IN ('balance', 'temp_balance')
    );
 
+-- 与 up 同一条纪律：`numeric` 中转，**不要**在中途 `::bigint`。值形如
+-- "5000000000"，但运维可能把它改成超出 int64 的合法数字串；`::bigint` 会在这种
+-- 脏值上抛 22003 让整条 down 回滚——up 侧已刻意规避这个失败面（见 up 的第 15 段），
+-- down 若把它请回来，rollback 会卡在一行运维手改过的设置上。trunc 保持 up 的
+-- `col * 10000` 整数语义（除回来仍是整数，非整数串按下面的 WHERE 原样跳过）。
 UPDATE public.settings
-   SET value = trunc(value::numeric / 10000)::bigint::text,
+   SET value = trunc(value::numeric / 10000)::text,
        updated_at = now()
  WHERE key IN ('default_user_balance', 'default_user_temp_balance')
    AND value ~ '^-?[0-9]+$';

@@ -115,8 +115,9 @@ func liveMembers(ctx context.Context, cfg *config.Config) ([]string, error) {
 		return nil, err
 	}
 	defer func() { _ = redisx.Close(client) }()
-	// 独立短预算：preflight 不该把迁移 Job（activeDeadlineSeconds=600s）的时间耗在
-	// 一个挂住的 Redis 上；5s 与 redisx 的 pingTimeout 同量级。
+	// 独立短预算：preflight 不该把迁移 Job 的时间（`deploy/helm/values.yaml` 的
+	// migrations.job.activeDeadlineSeconds）耗在一个挂住的 Redis 上；5s 与 redisx 的
+	// pingTimeout 同量级。
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return discovery.LiveMembers(rctx, client, time.Now())
