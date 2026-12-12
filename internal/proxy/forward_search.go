@@ -52,16 +52,12 @@ func searchDispatchBase(sel *api.Selection, reqModel, reqID string, start time.T
 	})
 }
 
+// emitSearchOutcome 是 codex search 车道的观测出口：只把本车道特有的
+// (healthKind, healthMsg) 装箱成健康事件、客户端取消不投递健康事实，**合法性
+// 判据与拒收痕迹一律交给收敛点** observeDispatchOutcome（D2；与 emitCodexOutcome
+// 同形——两条出口曾经各抄一份 `Validate` 早退，既重复判据又在 d == nil 时不设防）。
 func emitSearchOutcome(ctx context.Context, p *Proxy, sel *api.Selection, o AttemptOutcome, healthKind rule.Kind, healthMsg string) {
 	if sel == nil {
-		return
-	}
-	if err := o.Validate(); err != nil {
-		// 早退照样 return（控制流不变），但**不得静默**：本出口与 codex 出口
-		// （emitCodexOutcome）同形——不经观测器、自己先 Validate，失败即丢；
-		// 痕迹同样走 noteObservationRejected，否则「计数 = 观测面拒收总数」在这里
-		// 又开一个口子（ObservationRejected 恒 0 的同类承诺）。
-		p.noteObservationRejected(o, err)
 		return
 	}
 	var health *AttemptHealthEvent

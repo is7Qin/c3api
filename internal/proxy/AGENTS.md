@@ -602,14 +602,37 @@
   （`TestTimeoutHealthSSEZeroFrameKeepsKind`）与 0c 面（`billing_test.go`）。
 - **用例红时先读诊断**：`requireH7ZeroFrameOutcome` 的失败信息带
   `outcomes=N observationRejected=N 落库行{error_type, commit_state}`（无行标
-  `no-row`），「走了 0a / 0c / 未提交 / `emitCodexOutcome` 的 Validate 早退」四种可能
+  `no-row`），「走了 0a / 0c / 未提交 / 收敛点的非法 outcome 拒收」四种可能
   一眼可辨——不必再靠 overlay 反推出口。`observationRejected` 是**正向**信号。
-- **`observationRejected` = 观测面拒收总数（四个出口 + 一个实现）**：一律走
+- **观测面收敛（spec `dispatch-observation-release`）：一个收敛点 + 分类出口两条腿。**
+  handled=true 的终态一律进 `(*Proxy).observeDispatchOutcome`（`pipeline_observer.go`），
+  handled=false 走 `(*Proxy).observeDispatchFailure`。合法性判据与拒收痕迹**各只有一份**：
+  - **判据**：`d != nil`（有 owner 观测）时由 `AttemptObserver.Complete`/`Cancel` 判；
+    `d == nil`（直接调 caller、不经 loop）时由 `outcome.Validate()` 判——**不新增**
+    `IsDispatched` 门槛，`MarkResult` 的判据集合不变。出口**禁止**自己再写
+    `Validate` 早退（`emitCodexOutcome` / `emitSearchOutcome` 的历史形态已删；
+    `observation_outlet_gate_test.go` 的 AST 门钉住「出口函数体内无 Validate 调用」）。
+  - **计数**：唯一 `if err != nil { p.noteObservationRejected(...); return }` 出口，
+    `MarkResult` 严格在其后 ⇒ **非法 outcome 在所有车道都永不触发 `MarkResult`**
+    （这是本切片的有意的行为变更：BASE 上 20+ 未前置校验的车道会把非法 outcome
+    当健康事实冷却账号，如 `caller_anthropic.go` / `caller_images.go` /
+    `caller_converted.go` 的非流式成功出口）。
+  - **pin 不变量（D1）**：`quality.AttemptContext` 的 pin 在 `beginDispatch` 借出，
+    **四种终态各消费恰一次**——`Complete` 成功、`Cancel` 成功、`Abandon`、**任意拒绝**。
+    拒绝分支在 `return err` 前走与 `Abandon` **共用**的私有收尾 `abandonPin()`
+    （`completed.CompareAndSwap` + `quality.Cancel()`），**不调** `releaseOnce`
+    （lease 归 loop/caller）；原错误原样返回，控制流不变。`attempt_observer.go`
+    的注释是唯一说明点，别在别处补第二份收尾。
+    为什么这层不变量必须下沉：handled=true 今天「不泄漏」靠的是 loop 的 deferred
+    `abandon()` 兜底，而分类缝拒绝后 `pipeline.go` 会把 `openDispatch` 置空 ⇒ 兜底
+    成 no-op ⇒ 无人收尾（上游 304 可达）。
+- **`observationRejected` = 观测面拒收总数（两条腿 + 一个实现）**：一律走
   `(*Proxy).noteObservationRejected`（计数 + 同一句 `dispatch observation rejected
   outcome` Warn、同一字段集），**不许**各抄一份计数/文案：① `observeDispatchOutcome`
-  （handled=true 终态的 Complete/Cancel 拒收）；② `observeDispatchFailure`
-  （handled=false 分类缝的 Complete/Cancel 拒收）；③ `emitCodexOutcome` 与
-  ④ `emitSearchOutcome` 的 Validate 早退（不经观测器、自己先校验，失败即 return）。
+  （handled=true 收敛点：Complete/Cancel 拒收，或 `d == nil` 的 Validate 拒收）；
+  ② `observeDispatchFailure`（handled=false 分类缝的 Complete/Cancel 拒收，Complete 与
+  Cancel 各一处 ⇒ 非测试源里 `p.noteObservationRejected(` 恰 **3 处**，
+  `observation_outlet_gate_test.go` 用 AST 门钉住总数与函数级分布）。
   ② **今天可达、不是理论缺口**：`code` 是上游状态码原样——流式站点共 **10 处 / 8 个
   文件**调 `streamUpstreamStatus`（`caller_anthropic` / `caller_chat` / `caller_converted`
   / `caller_gemini` / `caller_images` / `caller_images_stream` / `caller_responses` 各 1 处，
@@ -639,6 +662,8 @@
   `streamExitClientCancel` 与其余失败出口、另加流式成功/非流式成功）、`caller_gemini.go`
   1 处、`ws_relay.go` **3 处**（成功/客户端中止/上游错误），属既有的报告面契约缺口，
   **不在本计数承诺内**；要收口得先裁决「报告失败算不算观测面拒收」）。
+  **拒收仍不产 flow 事实**（已知限制，本切片未动）：`Abandon`/拒绝路径只消费 pin，
+  不 append outcome。
 
 ## 边界
 
@@ -661,8 +686,8 @@
 
 ```bash
 go test ./internal/proxy/ -count=1
-# 观测面拒收计数（四出口同一实现：handled=true 与分类缝的 Complete/Cancel + codex/search 的 Validate 早退）
-go test ./internal/proxy/ -run 'TestPipelineObserver' -count=1
+# 观测面：拒收也消费 pin（四类观察器拒绝 + 出口四条腿 + 端到端 304）、唯一计数与出口单点
+go test ./internal/proxy/ -run 'TestAttemptObserver|TestPipelineObserver|TestObservationRejectionReleasesQualityPin|TestObservationRejectionSkipsHealthMarking|TestRejectedDispatchDoesNotPinTheRecorder|TestObservationOutletSingleSeam' -count=1
 # gemini 客户端面（A4a/A5/A6/A10–A12/A15/A16/A18）
 go test ./internal/proxy/ -run 'TestGemini|TestEnvelope|TestSelectErrorGemini|TestConvertedStreamBody|TestModelVersionPathTable' -count=1
 # gemini 原生直通车道（spec gemini-native-passthrough A1–A5/A11/A12：字节直通 + 两种编码 +

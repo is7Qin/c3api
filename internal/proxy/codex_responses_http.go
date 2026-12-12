@@ -76,18 +76,14 @@ func codexDispatchBase(sel *api.Selection, reqModel, reqID string, start time.Ti
 	}
 }
 
+// emitCodexOutcome 是 codex HTTP 车道的观测出口：只做本车道特有的 health
+// 归一（客户端取消不投递健康事实），**合法性判据与拒收痕迹一律交给收敛点**
+// observeDispatchOutcome（D2）。这里曾自带一份 `Validate` 早退——它与收敛点的
+// 判据是同一条规则的第二份实现，而「无 owner observation」分支当时又不校验，
+// 于是同一份早退既是重复又是唯一防线；现在 `d == nil` 由收敛点自己 Validate，
+// 出口不再需要（也不再允许）前置校验（`observation_outlet_gate_test.go` 钉住）。
 func emitCodexOutcome(ctx context.Context, p *Proxy, sel *api.Selection, o AttemptOutcome, health *AttemptHealthEvent) {
 	if sel == nil {
-		return
-	}
-	if err := o.Validate(); err != nil {
-		// 早退照样 return（控制流不变），但**不得静默**：这条出口不产 outcome，
-		// 痕迹与 observeDispatchOutcome 的 Complete 拒收共用 noteObservationRejected
-		// （计数 + Warn），否则诊断面的 observationRejected 在本出口结构性恒 0。
-		// 本处的 Validate **必须保留**：删了就会把非法 outcome 直接交给
-		// observeDispatchOutcome，而「无 owner observation」分支（d == nil）不做
-		// Validate ⇒ 非法 outcome 会被当成健康事实 MarkResult。
-		p.noteObservationRejected(o, err)
 		return
 	}
 	if o.Result == ResultClientCancel {

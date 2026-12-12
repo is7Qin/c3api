@@ -125,14 +125,18 @@ func TestFailoverPipeline_handledTruePerformsNoSharedCleanup(t *testing.T) {
 //
 // 用例构造零业务帧 + failed + status 0 + sent_ambiguous（BusinessFrameSent=false
 // ⇒ Validate 拒收），断言：记录一次 Warn（account_id/result/commit/错误文本）、
-// 不 panic、不阻断（非法丢弃不毒化观测器，随后的合法 outcome 仍正常完成）。
+// 不 panic、不阻断。
 //
-// 四个拒收出口都必须留下**同一份**痕迹（计数 + 同一句 Warn）：①
-// observeDispatchOutcome 的 Complete 拒收；② codex 出口 emitCodexOutcome 与
-// ③ search 出口 emitSearchOutcome 自己的 Validate 早退（都不经 AttemptObserver，
-// 过去既不计数也不 Warn ⇒ 诊断面的 observationRejected 在该出口结构性恒 0，有
-// 断言、无实现）；④ observeDispatchFailure 的两条出口（handled=false 分类缝的
-// Complete/Cancel——上游状态码原样进来，1xx/3xx/>599 会被 Validate 拒收）。
+// 拒收出口在本切片（spec `dispatch-observation-release` D2）收敛成**一个点 + 一条
+// 分类缝**，痕迹仍是**同一份**计数与 Warn：① `observeDispatchOutcome`（handled=true
+// 终态的收敛点：有 owner 观测走 Complete/Cancel 裁决，无 owner 观测走 Validate）；
+// ② `observeDispatchFailure` 的两条出口（handled=false 分类缝的 Complete/Cancel——
+// 上游状态码原样进来，1xx/3xx/>599 会被 Validate 拒收）。codex / search 出口不再
+// 自带 Validate 早退，它们进 ① 并被 `observation_outlet_gate_test.go` 的 AST 门钉住。
+//
+// D1 之后「拒收」也是收尾：同一次 dispatch 的 pin 被消费 ⇒ 同一 observer 上再来一个
+// 合法终态是 no-op（旧用例末尾断言的「随后合法 outcome 仍正常完成」因此按 dispatch
+// 语义改写为「新的 dispatch 照旧完整记录」）。
 func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	logOut := filepath.Join(t.TempDir(), "warn.log")
 	logger, err := logx.New("warn", logOut)
@@ -166,18 +170,19 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	require.Equal(t, "dispatch-observer", stats.Name(), "运维面的 worker 名（kebab-case，先例 auth-sync/quality-sync）")
 	require.Equal(t, int64(1), rejectedOf(stats), "被拒的尝试必须计数（/api/admin/ops/workers 可读）")
 
-	// ② codex 出口的 Validate 早退：不经 AttemptObserver，痕迹必须与上面同源。
+	// ② codex 出口：本切片起它**不再**自带 Validate 早退，直接进收敛点（D2）；
+	// 痕迹与上面同源（计数 + 同一句 Warn）。
 	emitCodexOutcome(ctx, p, &api.Selection{}, illegal, nil)
 	require.Equal(t, int64(2), rejectedOf(stats),
-		"codex 出口的 Validate 早退也必须计数（否则该出口的诊断面恒 0，承诺兑现不了）")
-	require.Empty(t, flow, "早退仍 return：不落 flow、不惊动观测器")
+		"codex 出口的拒收也必须计数（否则该出口的诊断面恒 0，承诺兑现不了）")
+	require.Empty(t, flow, "拒收仍 return：不落 flow、不惊动观测器")
 
-	// ③ search 出口的 Validate 早退：与 codex 同形（自己先 Validate 再交观测器），
+	// ③ search 出口：与 codex 同形（不经自己的前置校验，交收敛点裁决），
 	// 同一个实现 = 同一个计数与同一句 Warn。
 	emitSearchOutcome(ctx, p, &api.Selection{}, illegal, rule.KindOK, "")
 	require.Equal(t, int64(3), rejectedOf(stats),
-		"search 出口的 Validate 早退也必须计数（否则「计数 = 观测面拒收总数」在这里开洞）")
-	require.Empty(t, flow, "早退仍 return：不落 flow、不惊动观测器")
+		"search 出口的拒收也必须计数（否则「计数 = 观测面拒收总数」在这里开洞）")
+	require.Empty(t, flow, "拒收仍 return：不落 flow、不惊动观测器")
 
 	// ④ handled=false 分类缝的两条出口（observeDispatchFailure 的 Complete/Cancel）。
 	// Complete 侧今日**可达**（不是理论缺口）：流式站点共 10 处 / 8 个文件调
@@ -204,8 +209,18 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 		"分类缝的 Cancel 拒收也必须计数（不许再出现第二处 `_ =` 静默吞掉）")
 	require.Empty(t, flow, "拒收仍不落 flow")
 
+	// D1：上面每条拒收都已把该 dispatch 的 pin 消费掉 ⇒ 同一个 observer 上再来一个
+	// 合法终态是 no-op（pin 恰好一次，否则 GlobalInflight 会被减成负数）。
 	p.observeDispatchOutcome(ctx, wsOutcomeForSuccess(base, nil, usageTuple{}), nil)
-	require.Len(t, flow, 1, "非法丢弃不得毒化观测器：随后的合法 outcome 仍正常完成")
+	require.Empty(t, flow, "同一 dispatch 的 pin 已被拒收消费：后续合法终态是 no-op")
+	require.Equal(t, int64(5), rejectedOf(stats), "no-op 终态不得计数")
+
+	// 拒收不毒化观测面本身：**新的** dispatch 照旧完整记录（「恰好一次」按 dispatch
+	// 计价，不是按 observer 实例计价）。
+	fresh := NewAttemptObserver(nil, nil, func(o AttemptOutcome) { flow = append(flow, o) }, nil)
+	freshCtx := context.WithValue(context.Background(), ctxKeyDispatch{}, &dispatchObservation{observer: fresh, base: base})
+	p.observeDispatchOutcome(freshCtx, wsOutcomeForSuccess(base, nil, usageTuple{}), nil)
+	require.Len(t, flow, 1, "新的 dispatch 照旧完整记录（拒收只收尾自己那一次）")
 	require.Equal(t, int64(5), rejectedOf(stats), "合法 outcome 不得增加被拒计数")
 
 	data, err := os.ReadFile(logOut)
@@ -213,7 +228,7 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	logged := string(data)
 	require.Contains(t, logged, "dispatch observation rejected outcome", "非法 outcome 必须留痕（不静默）")
 	require.Equal(t, 5, strings.Count(logged, "dispatch observation rejected outcome"),
-		"四处拒收共用同一份实现 ⇒ 五条 Warn 文案相同（不各写一句）")
+		"拒收共用同一份实现 ⇒ 五条 Warn 文案相同（不各写一句）")
 	require.Contains(t, logged, `"account_id":42`, "告警必须可定位到账号")
 	require.Contains(t, logged, `"result":"failed"`)
 	require.Contains(t, logged, `"result":"client_cancel"`, "取消出口的 Warn 与 Complete 出口同一字段集")

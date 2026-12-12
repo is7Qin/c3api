@@ -77,25 +77,32 @@ func mergeDispatchBase(ctx context.Context, own AttemptOutcome) AttemptOutcome {
 // observeDispatchOutcome is the single caller-side completion seam for
 // handled=true terminals: it completes the owner dispatch observation (quality
 // + bounded flow) exactly once and applies health marking. Client cancel is
-// flow-only (no health, quality context cancelled). When no owner observation
-// exists (direct caller invocation outside the loop) health marking still
-// runs — observation ownership belongs to the dispatch owner.
+// flow-only (no health, quality context cancelled).
+//
+// **拒收判据与计数各只有一份**（D2）：有 owner 观测时（`d != nil`）合法性由
+// AttemptObserver.Complete/Cancel 判（D1 保证拒收也消费 pin），无 owner 观测时
+// （直接调 caller、不经 loop）由 outcome.Validate 判——不新增 IsDispatched 门槛，
+// MarkResult 的判据集合不变。两条腿共用**唯一**的 `if err != nil` 出口，
+// MarkResult 严格排在它之后：非法 outcome 永不进观测面、永不冷却账号。
 func (p *Proxy) observeDispatchOutcome(ctx context.Context, outcome AttemptOutcome, health *AttemptHealthEvent) {
+	var err error
 	if d := dispatchFromContext(ctx); d != nil {
-		var err error
 		if outcome.Result == ResultClientCancel {
 			err = d.observer.Cancel(outcome)
 		} else {
 			err = d.observer.Complete(outcome, nil)
 		}
-		// 控制流不变：观测被拒仍不向上传播（观测面不是请求成败的责任人）。但
-		// **不得静默**——非法 outcome（Validate 拒收，如零业务帧的
-		// sent_ambiguous+BusinessFrameSent=false）或非派发结果会让这次尝试在
-		// quality/flow 里无声消失，事后只能靠"数字对不上"猜。痕迹的唯一实现是
-		// noteObservationRejected（codex 出口的 Validate 早退共用同一份）。
-		if err != nil {
-			p.noteObservationRejected(outcome, err)
-		}
+	} else {
+		// 无 owner 观测时的唯一合法性判据（与出口原先的前置校验等价）。
+		err = outcome.Validate()
+	}
+	// 控制流不变：观测被拒仍不向上传播（观测面不是请求成败的责任人）。但
+	// **不得静默**——非法 outcome（如零业务帧的 sent_ambiguous +
+	// BusinessFrameSent=false）或非派发结果会让这次尝试在 quality/flow 里无声
+	// 消失，事后只能靠"数字对不上"猜。痕迹的唯一实现是 noteObservationRejected。
+	if err != nil {
+		p.noteObservationRejected(outcome, err)
+		return
 	}
 	if health != nil && outcome.IsCountedForQuality() && p.sched != nil {
 		// 状态口径（§4）：归因状态优先，0 回落 outcome.HTTPStatus。已提交失败
@@ -113,12 +120,14 @@ func (p *Proxy) observeDispatchOutcome(ctx context.Context, outcome AttemptOutco
 // 终态 attempt 在 quality/flow 记账里无声消失之前，必须留下两处可查痕迹——
 // /api/admin/ops/workers 的 rejected 计数与一条 Warn（同一句文案、同一字段集）。
 //
-// 为什么要抽成唯一实现：拒收出口不止一个，**四个**都已接管——①
-// observeDispatchOutcome（handled=true 终态）；② observeDispatchFailure
-// （handled=false 分类出口：状态码原样进来，1xx/3xx/>599 会被 Validate 拒收）；
-// ③ emitCodexOutcome 与 ④ emitSearchOutcome 的 Validate 早退（不经观测器、
-// 自己先校验、失败即 return）。少一个，「计数 = 观测面拒收总数」就重新被拆散；
-// 新增拒收出口必须走这里，不许各抄一份计数与文案。
+// 为什么要抽成唯一实现：拒收出口不止一个，**两条腿**都已接管，且调用点收敛为
+// 三行（D2 之后 exit 不再各写前置校验）：① observeDispatchOutcome（handled=true
+// 终态的收敛点：有 owner 观测走 Complete/Cancel 裁决，无 owner 观测走 Validate）；
+// ② observeDispatchFailure（handled=false 分类出口的 Complete/Cancel：状态码
+// 原样进来，1xx/3xx/>599 会被 Validate 拒收）。`emitCodexOutcome` /
+// `emitSearchOutcome` **不再**自己 Validate——它们直接进 ①（D2），少一处复制，
+// 「计数 = 观测面拒收总数」才重新是一句可验证的话；新增拒收出口必须走这里，
+// 不许各抄一份计数与文案（`observation_outlet_gate_test.go` 用 AST 钉住这 3 处）。
 //
 // 控制流不变：调用方各自 return/继续，本函数只记事实（不返回错误、不 panic、
 // 不碰 outcome 的任何字段）。logger 未装配时仍然计数（logx 的 nil 接收者安全，
