@@ -481,7 +481,7 @@ func TestRespStreamCountsDoneThenCompleted(t *testing.T) {
 	c.observeItemDone(respToolItemDoneFrame(`{"type":"file_search_call","id":"f1","status":"completed"}`))
 	require.Equal(t, int64(2), c.toolCounts().Total(), "done 两帧累加")
 
-	c.observeCompleted(respToolCompletedFrame(
+	c.observeTerminal(respToolCompletedFrame(
 		`[{"type":"web_search_call","id":"w1","status":"completed"},{"type":"web_search_call","id":"w2","status":"completed"}]`))
 	require.Equal(t, int64(2), c.toolCounts().Total(), "completed 定位成功 → 整体取代（2，不是 2+2）")
 	require.Equal(t, int64(2), c.toolCounts().WebSearch)
@@ -494,7 +494,7 @@ func TestRespStreamCountsDoneThenCompleted(t *testing.T) {
 // 夹具只含工具：图片的 completed 取代语义由 #12/#55 覆盖。
 func TestRespStreamCountsCompletedOnly(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
-	c.observeCompleted(respToolCompletedFrame(
+	c.observeTerminal(respToolCompletedFrame(
 		`[{"type":"web_search_call","id":"w1","status":"completed"},` +
 			`{"type":"file_search_call","id":"f1","status":"completed"}]`))
 	require.Equal(t, int64(2), c.toolCounts().Total(), "只发 completed（2 个工具）→ 2")
@@ -514,7 +514,7 @@ func TestRespStreamCountsDoneOnly(t *testing.T) {
 func TestRespStreamCountsCompletedWithoutOutputKeepsDone(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
 	c.observeItemDone(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
-	c.observeCompleted([]byte(`{"type":"response.completed","response":{"id":"rsp_1","status":"completed"}}`))
+	c.observeTerminal([]byte(`{"type":"response.completed","response":{"id":"rsp_1","status":"completed"}}`))
 	require.Equal(t, int64(1), c.toolCounts().WebSearch, "output 缺失 → 不取代")
 	require.False(t, c.hasCompleted, "hasCompleted 仅当 response.output 定位成功")
 
@@ -522,14 +522,15 @@ func TestRespStreamCountsCompletedWithoutOutputKeepsDone(t *testing.T) {
 	// （R2.2；旧实现把非数组当定位成功，会把 done 计数清零——少计方向）。
 	c2 := respStreamCounts{imgOn: true}
 	c2.observeItemDone(respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`))
-	c2.observeCompleted([]byte(`{"type":"response.completed","response":{"id":"rsp_1","output":null}}`))
+	c2.observeTerminal([]byte(`{"type":"response.completed","response":{"id":"rsp_1","output":null}}`))
 	require.Equal(t, int64(1), c2.toolCounts().WebSearch, "output:null → 不取代（保留 done 的 1）")
 	require.False(t, c2.hasCompleted)
 }
 
 // TestCompletedNonArrayOutputDoesNotReplace R2.2：response.output 存在但非数组
 // （null / 对象 / 字符串）一律不得取代 done 累加值。HTTP 车道（respStreamCounts.
-// observeCompleted）与 WS 轮（同函数）共用本判据；completed 提取入口同时受影响。
+// observeTerminal）与 WS 轮（`round.observeTerminal` 转发同一个函数）共用本判据；
+// 两侧的终态帧提取入口同时受影响。
 func TestCompletedNonArrayOutputDoesNotReplace(t *testing.T) {
 	doneItem := respToolItemDoneFrame(`{"type":"web_search_call","id":"w1","status":"completed"}`)
 	for _, tc := range []struct {
@@ -546,7 +547,7 @@ func TestCompletedNonArrayOutputDoesNotReplace(t *testing.T) {
 			// HTTP/WS 共用入口：done 已计 1，completed 非数组 → 仍为 1。
 			c := respStreamCounts{imgOn: true}
 			c.observeItemDone(doneItem)
-			c.observeCompleted(frame)
+			c.observeTerminal(frame)
 			require.Equal(t, int64(1), c.toolCounts().WebSearch, "非数组 output 不得取代 done")
 			require.Zero(t, c.toolCounts().FileSearch)
 			require.Equal(t, int64(0), c.imageCount())
@@ -560,7 +561,7 @@ func TestCompletedNonArrayOutputDoesNotReplace(t *testing.T) {
 	// 空数组是数组：定位成功 → 取代为 0、hasCompleted=true（与 null 区分）。
 	c := respStreamCounts{imgOn: true}
 	c.observeItemDone(doneItem)
-	c.observeCompleted([]byte(`{"type":"response.completed","response":{"id":"rsp_1","output":[]}}`))
+	c.observeTerminal([]byte(`{"type":"response.completed","response":{"id":"rsp_1","output":[]}}`))
 	require.Zero(t, c.toolCounts().Total(), "空数组 = 定位成功 → 取代为 0")
 	require.True(t, c.hasCompleted)
 }
@@ -578,10 +579,10 @@ func TestRespStreamCountsIgnoresCreated(t *testing.T) {
 
 func TestRespStreamCountsTwoCompletedLastWins(t *testing.T) {
 	c := respStreamCounts{imgOn: true}
-	c.observeCompleted(respToolCompletedFrame(
+	c.observeTerminal(respToolCompletedFrame(
 		`[{"type":"web_search_call","id":"w1","status":"completed"},{"type":"web_search_call","id":"w2","status":"completed"}]`))
 	require.Equal(t, int64(2), c.toolCounts().Total())
-	c.observeCompleted(respToolCompletedFrame(
+	c.observeTerminal(respToolCompletedFrame(
 		`[{"type":"file_search_call","id":"f1","status":"completed"}]`))
 	require.Equal(t, int64(1), c.toolCounts().Total(), "最后一次 completed 取代（2 → 1）")
 	require.Equal(t, int64(1), c.toolCounts().FileSearch)
@@ -618,7 +619,7 @@ func TestToolCountClampPerAttempt(t *testing.T) {
 	}{
 		{name: "completed 10001 项", tools: func() domain.ToolCallCounts {
 			c := respStreamCounts{imgOn: true}
-			c.observeCompleted(respToolCompletedFrame(string(manyWebItems(10001))))
+			c.observeTerminal(respToolCompletedFrame(string(manyWebItems(10001))))
 			return c.toolCounts()
 		}()},
 		{name: "循环 observeItemDone 10001 次", tools: func() domain.ToolCallCounts {
@@ -664,7 +665,7 @@ func TestAnthropicToolCountClamped(t *testing.T) {
 func TestRoundCountResetKeepsImageGate(t *testing.T) {
 	r := newRound("req-1", time.Now())
 	r.counts.imgOn = true
-	r.counts.observeCompleted(respToolCompletedFrame(
+	r.counts.observeTerminal(respToolCompletedFrame(
 		`[{"type":"image_generation_call","id":"i1","result":"x"}]`))
 	require.Equal(t, int64(1), r.counts.imageCount())
 
@@ -674,7 +675,7 @@ func TestRoundCountResetKeepsImageGate(t *testing.T) {
 	require.Zero(t, r.counts.toolCounts().Total())
 
 	// 翻轮后 completed 仍按门计数（门还在）
-	r.counts.observeCompleted(respToolCompletedFrame(
+	r.counts.observeTerminal(respToolCompletedFrame(
 		`[{"type":"image_generation_call","id":"i2","result":"x"}]`))
 	require.Equal(t, int64(1), r.counts.imageCount(), "第 2 轮门仍生效")
 }

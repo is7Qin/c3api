@@ -49,8 +49,12 @@
   route class，选号时 `RouteRefFor` 也按它填 `OperationTag`。缺条目 ⇒ 该格式不编译任何路由、
   且 `selectSessionForView` 因 `OperationTag == ""` 恒返 `ErrFormatUnavailable`（404）。
   先例：`chat_to_gemini` 的 gemini 目标 —— `{callerKind: CallerConverted, operation: OpGeminiGenerate}`
-  （gemini 没有原生直通 caller，只能经转换到达；proxy 侧 convertedCaller 报的
-  `CallerCategory` 同样是 "converted"，两处必须一致）。
+  （`callerKind` 是**编译身份**的一部分：它同时喂 `QualityClassID` 的 caller 输入，
+  **不是**「有没有直通车道」的判据。gemini 有原生直通 caller（proxy 的
+  `geminiNativeCaller`），但 spec §5.2 冻结「不加新 CallerCategory」⇒ 直通车道与转换
+  车道记同一类，车道差异只在日志字段 `gemini_lane=native|converted`；proxy 的
+  `geminiNativeBaseOutcome` 与本表逐字一致，`TestGeminiLaneIdentityUnchanged` 遍历
+  12 方向钉住）。
 
 ## 边界
 

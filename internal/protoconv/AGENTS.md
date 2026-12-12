@@ -20,7 +20,7 @@
 | `ConvertResponse(dir, body)` | `protoconv.go` | 模板协议响应 → 客户端响应（**非流式** JSON） |
 | `NewStreamMapper(dir, ...)` / `StreamMapper.Map` / `.FinishOnce` | `protoconv.go` | **流式** SSE 事件映射；`.Finish` 是纯构造、`.FinishOnce` 才算幂等门（见下"终态与幂等"） |
 | `Capability(dir)` / `dirCaps` | `protoconv.go` | 方向能力三元组 `{Request, Response, Stream}`，未登记 → 零值 → **fail-closed** |
-| `RespSourceTerminal(name)` / `RespSourceStatus` | `protoconv.go` | **RESP 源终态判据的唯一一处**（事件名 → `Alive`/`Completed`/`Incomplete`/`Failed`）；chat 与 mess 客户端的流式收尾都只问它（见下"RESP 源终态判据只有一处"） |
+| `RespSourceTerminal(name)` / `RespSourceStatus` | `protoconv.go` | **RESP 源终态判据在 chat/mess 客户端侧的唯一一处**（事件名 → `Alive`/`Completed`/`Incomplete`/`Failed`）；这两个方向的流式收尾都只问它（见下"RESP 源终态判据在「chat/mess 客户端侧」唯一一处"；`gemini_to_resp` 自持一份，见那里的口径边界） |
 | `noteReqDrop` / `noteRespDrop` | `dropsink.go` | 丢弃计数（见下"丢弃必须计数"） |
 | `SetDropSink` / `ResetDropCounts` / `DropCounts` | `dropsink.go` | 可观测面与测试复位 |
 
@@ -60,13 +60,14 @@
   真值表 = `finish_once_test.go` 的 `TestFinishOnceTwelveDirections`（12 方向 × 产/不产
   + 幂等），`TestFinishOnceIsTheOnlyGate` 钉住"Finish 不幂等"这半边。**"要不要补终态"
   不再有第二张需求表**：新增方向只在这里裁决，proxy 侧不需要改安装规则。
-- **RESP 源终态判据只有一处**（spec `backlog-behavior-fixes` S2）：上游是 Responses、
+- **RESP 源终态判据在「chat/mess 客户端侧」唯一一处**（spec `backlog-behavior-fixes` S2；
+  口径边界见末条）：上游是 Responses、
   客户端是 chat/mess 的两个方向（`chat_to_resp` / `mess_to_resp`）都要判"这一帧是不是
   这一轮的结尾"。判据曾是**两份字面量 switch**（`chat_resp.go` 一份、`mess_resp.go`
   一份），`response.incomplete` 就在两份里都漏了——上游截断时
   （`incomplete_details.reason = max_output_tokens` / `content_filter`，客户端侧完全
   合法的一轮）两个客户端都拿不到任何终止帧，只能等连接关闭。现在
-  `RespSourceTerminal(eventName)` 是**唯一**判据，四个返回值一一对应四种处置：
+  `RespSourceTerminal(eventName)` 是这两个客户端面的**唯一**判据，四个返回值一一对应四种处置：
   - `RespSourceCompleted` / `RespSourceIncomplete` → **同一条收尾路径**
     （`respTerminal`：停因按 `stopMapIncomplete` 换算，chat 侧 `length`/`content_filter`、
     mess 侧 `max_tokens`/`refusal`；usage 照给；终态帧恰好一次）。顺序不许颠倒：
@@ -82,11 +83,26 @@
   `internal/proxy/resp_source_terminal_parity_test.go` 的真值表钉住——
   注意**两条口径不同**：终态三值（含 `failed`）vs usage 两值（`completed|incomplete`，
   `failed` 的 `response.usage` 不计费），proxy 侧见其 `AGENTS.md`。
+  **口径边界（别读成"全包唯一"）**：`gemini` 作为**客户端**的两个方向
+  （`gemini_to_resp` 的 `gemini_resp_stream.go:120/127/139`）仍自持一份
+  `response.completed/incomplete/failed` 字面量 `switch`——那是**后续项**
+  （本条只覆盖 chat/mess 两个客户端方向；Gemini 客户端的终态词汇由它自己的源事件
+  语义决定，不在本切片的授权路径内）。跨端一致性因此**只**由上面那条真值表承担，
+  `gemini_to_*` 不在表里。
 - **工具结果配对只有一个裁决点**（spec `backlog-behavior-fixes` S4）：三条 chat→X 请求路径
   （`chat_to_resp` / `chat_to_mess` / `chat_to_gemini`）共用 `toolpair.go` 的
-  `toolPairIndex` + `pairToolResult`。chat 的 tool 消息只有**引用**
+  `toolPairIndex` + `toolPairRefsOf` + `pairToolResult`。chat 的 tool 消息只有**引用**
   （`tool_call_id`，或 legacy `role:"function"` 的 `name`＝**函数名**），函数名/id 在
   **前面的** assistant `tool_calls[]` 里。
+  - **引用抽取是单点 `toolPairRefsOf(msg)`**（B 裁 A-Minor-1）：返回
+    `(tool_call_id, name)` 两个**字段**，三条路径都只调它。引用是**字段事实、与角色无关**：
+    `tool_call_id` 权威、`name` legacy 兜底，两者都有时 id 优先且**不**回退按名查。
+    此前三面各判一次（gemini 无条件传两个字段、mess/resp 按 `role == "function"` 二选一）
+    ⇒ 混合形状（`role:"tool"` 带 `name` 无 id、`role:"function"` 带 `tool_call_id` 无 name）
+    在同一份请求上三面行为不同。按角色收窄会更糟：客户端明确给出的引用被判孤儿
+    （计 `tool_result_orphan` 且丢弃），而引用唯一的验证点是"是否已声明过"——字段来自
+    哪一行不改变这条安全属性。`TestToolPairRefsOfShapes` 用 **3 种引用形状 × 3 面**
+    （+ 未声明对照）钉住逐格同值。
   - **索引是请求级的**：**每请求至多一次**扫 `messages`（`walkToolDecls`，唯一抽取点），
     与工具结果条数无关；**惰性**——没有工具结果的请求一次都不扫、也不额外分配
     （索引是**值**，跟着遍历闭包的环境走）。三条路径**禁止**各写一份配对逻辑：
@@ -94,6 +110,25 @@
     （`chatDeclaresToolCall`，O(n²)）、chat→resp 根本不查——**前两份实现已删除**
     （名字只作历史，别按它们去找代码）；chat→resp 的「发 `call_id` = 引用原文」也
     一并消失。
+  - **声明数 > 内联容量（8）只搬存储、不搬查询方式**（B 裁 I2）：第 9 条起进 `spill`
+    切片（**首次溢出才分配**，首块容量 = 内联容量），`refByID`/`refByName` 扫
+    inline + spill。**两条禁令**：① **不许**回退成"查不到就重扫 `messages`"——那是每条
+    工具结果重扫一遍声明（BASE 的 O(n²) 形态），实测让 k=8/50/100/200 从
+    19.2µs/322µs/1.15ms/4.32ms 涨到 474µs/1.63ms/6.24ms+，比 BASE 更慢而头注释还写着
+    "与条数无关"；② **不许**把内联数组取切片（`inline[:n]`）——那会让整个索引被判
+    「内容逃逸」⇒ 单独上一次堆 ⇒ 热路径 +1 分配（`TestHotPathAllocs` 会红）。
+    结构面判据：`TestToolPairIndexOverflowSpill` 传**零值** `gjson.Result` 仍能配对
+    （证明 `build` 之后不再读 messages）；耗时面判据是一对基准
+    `BenchmarkToolPairDeclScale`（k=8/50/100/200，**同一份夹具**在 BASE 与 HEAD 上跑，
+    只比数字）。实测（三次中位数；夹具 = k 条声明 + k 条结果，`-benchmem -count=3`）：
+    `chat_to_mess` 19.3µs/325µs/1.155ms/4.33ms → 13.9µs/92µs/189µs/355µs（0.72×→0.08×）；
+    `chat_to_gemini` 13.5µs/104µs/181µs/404µs → 18.5µs/95µs/209µs/342µs（≈1×）；
+    `chat_to_resp` 10.4µs/58µs/107µs/225µs → 13.8µs/84µs/176µs/313µs（**+33%~64%**）。
+    resp 这个方向**不可能** ≤ BASE：BASE 的 chat→resp 根本不做配对（它把引用原文照写成
+    `call_id`，正是 S4 修掉的缺陷），任何正确实现都要付一遍索引；两个 k 下的绝对量
+    （≤313µs @ k=200，病理请求）与"没有 gjson 重解析"是这条的取舍说明。**别把
+    「每请求一遍」读成「总成本与 k 无关」**：查找是线性扫，k 极大时是 O(k²) 次**短字符串
+    比较**（alloc 面：k=200 多 6 次 spill 增长，`chat_to_resp` 3→9）。
   - **未声明的引用（孤儿）三面一致**：丢弃 + 计**请求面** `tool_result_orphan`
     （`toolResultOrphanKey` = `geminiReqDropToolResultOrphan` 同一个字面）。此前 mess 静默丢、
     resp 照发引用原文（legacy 时写的是函数名 ⇒ 上游 400）、gemini 自算一份。
@@ -340,7 +375,7 @@
 | 文件 | 内容 |
 |---|---|
 | `req_fast.go` | 请求侧字节级：`chatToMessRequest` / `messToRespRequest` / `respToMessRequest` |
-| `toolpair.go` | 三个 chat→X 请求路径共用的**工具结果配对索引**（`toolPairIndex` + 唯一裁决点 `pairToolResult`；未声明的引用丢弃 + 计 `tool_result_orphan`） |
+| `toolpair.go` | 三个 chat→X 请求路径共用的**工具结果配对索引**（`toolPairIndex`（内联 8 + 溢出 `spill` 切片）+ **引用抽取单点** `toolPairRefsOf` + 唯一裁决点 `pairToolResult`；未声明的引用丢弃 + 计 `tool_result_orphan`） |
 | `chat_resp.go` | `chatToRespRequest`（请求侧字节级） |
 | `mess_chat_req.go` / `resp_chat_req.go` | chat 源两方向的请求侧 |
 | `chat_upstream_resp.go` | `respToChatResponse`（**唯一**字节级响应转换） |
@@ -368,7 +403,8 @@ go test ./internal/protoconv/ -run 'TestGeminiToMess|TestGeminiNewDropKeys' -cou
 go test ./internal/protoconv/ -run 'TestChatToGemini|TestGeminiToChatResponse' -count=1   # chat→gemini（三面 + 23 值停因表 + 丢弃归因）
 go test ./internal/protoconv/ -run 'TestRespToGemini' -count=1                          # resp→gemini（请求/非流式/流式 + 预算 fork + 23 值表）
 go test ./internal/protoconv/ -run 'TestMessToGemini' -count=1                          # mess→gemini（同上 + 块顺序 + thinking 不回放）
-go test ./internal/protoconv/ -run 'TestToolPair' -count=1                               # 工具结果配对：索引语义 / legacy 三面 / 孤儿丢弃计数 / 分配不高于 BASE
+go test ./internal/protoconv/ -run 'TestToolPair' -count=1                               # 工具结果配对：索引语义 / 溢出 spill / 引用抽取 3 形状 × 3 面 / legacy 三面 / 孤儿丢弃计数 / 分配不高于 BASE
+go test ./internal/protoconv/ -run '^$' -bench 'BenchmarkToolPairDeclScale' -benchmem -count=3   # B 裁 I2 验收：k=8/50/100/200 耗时 ≤ BASE（同一夹具在 5604d131 上跑同一条命令）
 go test ./internal/protoconv/ -run 'TestFinishOnce' -count=1                             # 终态幂等门 + 12 方向产/不产真值表
 go test ./internal/protoconv/ -run 'TestRespSource' -count=1                            # RESP 源终态判据表 + incomplete 收尾（chat/mess 两客户端，各恰好一次）
 go test ./internal/protoconv/ -run 'TestGemini(Finish|Stop)To|TestGeminiFinishTablesZeroAlloc|TestGeminiFinishFacesBaseParity' -count=1  # 唯一一张 23 值表 + 三投影（A5 BASE 对照）+ 0 alloc

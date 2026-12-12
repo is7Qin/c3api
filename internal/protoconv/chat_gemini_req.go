@@ -23,7 +23,8 @@ import (
 //   - assistant → `role:"model"`；`tool_calls[].function` → `functionCall{name,args}`
 //     （`arguments` 非对象 ⇒ `{}` + 计 `tool_arguments_nonjson`）；
 //   - `role=tool` → `functionResponse{name,response}`：按 `tool_call_id` 回配函数名
-//     （**本文件单点**；找不到 ⇒ 计 `tool_result_orphan` 且不发）；
+//     （引用抽取与配对都**不在本文件**：`toolPairRefsOf` + `toolPairIndex`，与
+//     chat→resp / chat→mess 同一实现；找不到 ⇒ 计 `tool_result_orphan` 且不发）；
 //   - `image_url` 只接受 4 种 `image/*` 的 data URL（剥 `data:` 前缀 → inlineData）；
 //     http(s) 需 Files API ⇒ 计 `image_url_remote`；其它 mime ⇒ 计 `image_data_mime`；
 //   - 目标协议无载体的顶层参数逐个计数（固定键表，**禁止**拼客户端字节）。
@@ -281,9 +282,10 @@ func (s *geminiChatSource) mapMessage(m gjson.Result) error {
 	if !m.IsObject() {
 		return nil
 	}
-	// **一次遍历**取五个键（不是五次 `Get`：每次 Get 都要把该对象重扫一遍）。
-	// `name` 只有 legacy `role:"function"` 消息才有（它写的是**函数名**，不是 call id）。
-	var role, content, toolCalls, toolCallID, name gjson.Result
+	// **一次遍历**取三个键（不是三次 `Get`：每次 Get 都要把该对象重扫一遍）。
+	// 工具结果的**引用位**不在这里读——`toolPairRefsOf` 是唯一抽取实现
+	// （`tool_call_id` 权威、`name` legacy 兜底；A-Minor-1），三面同一份。
+	var role, content, toolCalls gjson.Result
 	m.ForEach(func(k, v gjson.Result) bool {
 		switch k.Str {
 		case "role":
@@ -292,10 +294,6 @@ func (s *geminiChatSource) mapMessage(m gjson.Result) error {
 			content = v
 		case "tool_calls":
 			toolCalls = v
-		case "tool_call_id":
-			toolCallID = v
-		case "name":
-			name = v
 		}
 		return true
 	})
@@ -322,7 +320,7 @@ func (s *geminiChatSource) mapMessage(m gjson.Result) error {
 			s.b.turn(`"user"`)
 			s.toolTurn = true
 		}
-		s.mapToolResult(toolCallID, name, content)
+		s.mapToolResult(m, content)
 		return nil
 	}
 	s.toolTurn = false
@@ -477,14 +475,16 @@ func chatArgsObject(args gjson.Result, dir domain.ProtocolConvert) string {
 	return "{}"
 }
 
-// mapToolResult role=tool/function 消息 → functionResponse part（函数名按
-// `tool_call_id` 回配，legacy `function` 消息按 `name`＝函数名回配；@toolpair.go）。
+// mapToolResult role=tool/function 消息 → functionResponse part（引用位由
+// `toolPairRefsOf` 单点抽取：`tool_call_id` 权威、`name` 是 legacy 兜底；
+// @toolpair.go，与 chat→resp / chat→mess 同一实现）。
 //
 // 回配不到 ⇒ 计 `tool_result_orphan` 且不发——自造函数名会让上游把结果挂到不存在的
 // 调用上，比丢掉更难排查。**声明了 id 却没有函数名**的调用在 gemini 面同样无载体
 // （functionResponse 按 name 回配，不是 id），计同一个键。
-func (s *geminiChatSource) mapToolResult(toolCallID, name, content gjson.Result) {
-	ref, ok := s.ix.pairToolResult(s.messages, s.dir, toolCallID.Str, name.Str)
+func (s *geminiChatSource) mapToolResult(m, content gjson.Result) {
+	idRef, nameRef := toolPairRefsOf(m)
+	ref, ok := s.ix.pairToolResult(s.messages, s.dir, idRef, nameRef)
 	if !ok {
 		return // 未声明：已由唯一裁决点计 `tool_result_orphan`
 	}

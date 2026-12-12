@@ -1143,7 +1143,7 @@ func (c *respStreamCounts) onFrame(kind respFrameKind, data []byte) {
 	case respFrameItemDone:
 		c.observeItemDone(data)
 	case respFrameCompleted:
-		c.observeCompleted(data)
+		c.observeTerminal(data)
 	}
 }
 
@@ -1156,9 +1156,17 @@ func (c *respStreamCounts) observeItemDone(data []byte) {
 	c.doneImg += oc.Img
 }
 
-// observeCompleted completed 帧取代：**仅当 response.output 定位成功**（R2.2
+// observeTerminal 终态帧取代 done 累加值：**仅当 response.output 定位成功**（R2.2
 // 无环退化方向②/③/④的根因守卫）。
-func (c *respStreamCounts) observeCompleted(data []byte) {
+//
+// 名字是 terminal 而不是 completed（A 裁 A-Minor-4）：WS 轮由
+// `round.observeTerminal` 转发，那里喂进来的终态帧**可以是 completed 也可以是
+// incomplete**（上游截断）——两者都带完整 `output[]`，都该作权威值（见 round.go
+// 的 `observeTerminal` 头注释）。HTTP 车道目前只经 `onFrame` 的
+// `respFrameCompleted` 分支进来（分类器把 incomplete 单列，未走本函数 ⇒ 该车道
+// 保留 done 累加值）。改名不改行为，四个调用面（HTTP onFrame / WS round /
+// 两处测试）同名同义。
+func (c *respStreamCounts) observeTerminal(data []byte) {
 	raw, ok := completedOutputInterval(data)
 	if !ok {
 		return // output 缺失/非数组：不取代（保留 done 累加值）

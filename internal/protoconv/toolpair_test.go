@@ -57,8 +57,9 @@ func TestToolPairIndexSemantics(t *testing.T) {
 
 	var ix toolPairIndex
 	ix.build(msgs)
+	require.True(t, ix.built)
 	require.Equal(t, 3, ix.n, "三条声明有 id（缺 id 的那条不可配对，必须不收）")
-	require.False(t, ix.overflow)
+	require.Empty(t, ix.spill, "未溢出 ⇒ spill 不分配")
 
 	ref, ok := ix.refByID("c1")
 	require.True(t, ok)
@@ -76,9 +77,13 @@ func TestToolPairIndexSemantics(t *testing.T) {
 	require.False(t, ok)
 }
 
-// TestToolPairIndexOverflowFallback 声明数超过内联容量：内联部分仍命中，溢出的
-// 部分靠**回退重扫**命中（语义与内联路径一致，只是慢一点）。
-func TestToolPairIndexOverflowFallback(t *testing.T) {
+// TestToolPairIndexOverflowSpill 声明数超过内联容量：第 9 条起进 `spill` 切片，
+// **全部**声明都可配对，且 `build` 之后**不再读 `messages`**。
+//
+// 后半条是 B 裁 I2 的结构面判据：溢出**不许**回退成"查不到就重扫 messages"——那是
+// 每条工具结果重扫一遍声明（BASE 的 O(n²) 形态），实测让 k>8 比 BASE 更慢。传一个
+// 零值 `gjson.Result` 仍能配对，就证明查询路径里没有第二次扫描。
+func TestToolPairIndexOverflowSpill(t *testing.T) {
 	var decls []string
 	for i := 1; i <= toolPairInlineCap+3; i++ {
 		decls = append(decls, `{"id":"c`+pairNum(i)+`","type":"function","function":{"name":"f`+pairNum(i)+`","arguments":"{}"}}`)
@@ -87,18 +92,107 @@ func TestToolPairIndexOverflowFallback(t *testing.T) {
 
 	var ix toolPairIndex
 	ix.build(msgs)
-	require.True(t, ix.overflow, "声明数 %d > 内联容量 %d ⇒ 置溢出", len(decls), toolPairInlineCap)
 	require.Equal(t, toolPairInlineCap, ix.n, "内联部分只存到容量上限")
+	require.Len(t, ix.spill, 3, "第 9 条起的声明进 spill（首次溢出才分配）")
 
 	ResetDropCounts()
 	t.Cleanup(ResetDropCounts)
+	// 零值 msgs：`built` 已置位 ⇒ 不再扫 messages（回退重扫已删除）。
+	none := gjson.Result{}
 	for i := 1; i <= len(decls); i++ {
 		id := "c" + pairNum(i)
-		ref, ok := ix.pairToolResult(msgs, domain.ProtocolConvertChatToResp, id, "")
-		require.True(t, ok, "第 %d 条声明必须配对成功（内联或回退）", i)
+		ref, ok := ix.pairToolResult(none, domain.ProtocolConvertChatToResp, id, "")
+		require.True(t, ok, "第 %d 条声明必须配对成功（内联或 spill）", i)
 		require.Equal(t, "f"+pairNum(i), ref.name)
 	}
 	require.Empty(t, DropCounts(), "全部命中 ⇒ 一次都不计数")
+}
+
+// TestToolPairRefsOfShapes A-Minor-1 的引用抽取表：**3 种引用形状 × 3 面**同解。
+//
+// 三种形状 = 两种引用字段的组合（只有 `tool_call_id` / 只有 `name` / 两者都有）；
+// `pairToolResult` 让 id 优先且不回退按名查，所以"两者都有"与"只有 id"同结果。
+// 三面此前各判一次：gemini 无条件传两个字段，mess/resp 按 `role=="function"` 二选一
+// ⇒ 混合形状（`role:"tool"` 带 name 无 id、`role:"function"` 带 id 无 name）在同一份
+// 请求上三面行为不同。现在抽取只在 `toolPairRefsOf` 一处，三面必须逐格同值。
+func TestToolPairRefsOfShapes(t *testing.T) {
+	// 声明的 id 与函数名**故意不同**：c1 是 id、f 是函数名 —— 于是"按 id 配上"与
+	// "按名配上"在输出里可区分，形状判据不会因为两者同形而互相冒充。
+	decl := `{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}`
+
+	for _, c := range []struct {
+		name     string
+		msg      string // 工具结果消息字面
+		wantKeep bool   // 三面是否都保留结果
+		wantID   string // 保留时目标面必须写**声明的**引用（mess/resp 是 id）
+		wantName string // 保留时 gemini 面必须写**声明的**函数名
+	}{
+		{
+			name:     "tool_call_id_only",
+			msg:      `{"role":"tool","tool_call_id":"c1","content":"R"}`,
+			wantKeep: true, wantID: "c1", wantName: "f",
+		},
+		{
+			name:     "name_only",
+			msg:      `{"role":"function","name":"f","content":"R"}`,
+			wantKeep: true, wantID: "c1", wantName: "f",
+		},
+		{
+			name:     "both_fields",
+			msg:      `{"role":"tool","tool_call_id":"c1","name":"f","content":"R"}`,
+			wantKeep: true, wantID: "c1", wantName: "f",
+		},
+		{
+			// 混合形状 ①：`tool` 行只给了 `name`（没有 id）。字段是引用 ⇒ 按名配上。
+			// 按角色收窄的旧实现会把它判成孤儿（计 `tool_result_orphan` 并丢弃）。
+			name:     "mixed_name_on_tool_role",
+			msg:      `{"role":"tool","name":"f","content":"R"}`,
+			wantKeep: true, wantID: "c1", wantName: "f",
+		},
+		{
+			// 混合形状 ②：`function` 行只给了 `tool_call_id`。同上，按 id 配上。
+			name:     "mixed_id_on_function_role",
+			msg:      `{"role":"function","tool_call_id":"c1","content":"R"}`,
+			wantKeep: true, wantID: "c1", wantName: "f",
+		},
+		{
+			// 对照：两种引用都**没声明过** ⇒ 三面一致丢弃 + 各计一次。
+			name:     "undeclared_both_fields",
+			msg:      `{"role":"tool","tool_call_id":"cX","name":"nope","content":"R"}`,
+			wantKeep: false,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			body := toolPairBody(decl, c.msg)
+			// idRaw 写成 `"c1"`（带引号）——mess 的 `tool_use_id` / resp 的 `call_id`
+			// 都是原字面照写，所以断言里带引号。
+			for _, dir := range []domain.ProtocolConvert{
+				domain.ProtocolConvertChatToMess,
+				domain.ProtocolConvertChatToResp,
+				domain.ProtocolConvertChatToGemini,
+			} {
+				ResetDropCounts()
+				out, err := ConvertRequest(body, dir)
+				require.NoError(t, err)
+				if !c.wantKeep {
+					require.NotContains(t, string(out), `"R"`, "%s：未声明的引用必须丢弃", dir)
+					require.Equal(t, int64(1), DropCounts()[toolPairKey(dir)],
+						"%s：孤儿恰好计一次（方向 + 请求面 + 同一个键）", dir)
+					continue
+				}
+				require.Contains(t, string(out), "R", "%s：已声明的工具结果不得丢失", dir)
+				require.Empty(t, DropCounts(), "%s：命中就不计数", dir)
+				if dir == domain.ProtocolConvertChatToGemini {
+					require.Contains(t, string(out), `"functionResponse":{"name":"`+c.wantName+`"`,
+						"%s：gemini 面写**声明的**函数名", dir)
+					continue
+				}
+				require.Contains(t, string(out), c.wantID,
+					"%s：目标面写**声明的** call id（不是引用原文）", dir)
+			}
+		})
+	}
+	ResetDropCounts()
 }
 
 // TestToolPairResultBindsWholeRequest 工具结果的配对是**整请求视图**：结果出现在
@@ -227,10 +321,14 @@ func TestToolPairNamelessDeclarationGeminiOnly(t *testing.T) {
 //	k=2 : chat_to_resp 3 / chat_to_mess 4 / chat_to_gemini 16
 //	k=8 : chat_to_resp 3 / chat_to_mess 11 / chat_to_gemini 30
 //
-// 两条断言：
+// 三条断言：
 //  1. 不高于上表（配对索引没有把分配放大）；
 //  2. chat_to_resp 在 k=1..8 上**恒定**——一份工具结果再多也不多分配，证明配对
-//     是"每请求一次"而不是"每条结果一次"（旧的 chat→mess 实现是每条结果重扫）。
+//     是"每请求一次"而不是"每条结果一次"（旧的 chat→mess 实现是每条结果重扫）；
+//  3. **溢出面的分配是"存储"而不是"查询"**（B 裁 I2 的取舍记账）：k>8 时第 9 条起进
+//     `spill`，每涨一次容量才多 1 次分配——`chat_to_resp` 实测（HEAD）k=9/16 都是 4、
+//     k=24 是 5、k=50 是 7、k=200 是 9（= 基线的 3 + ⌈log2(k/8)⌉+1 次增长）。**只要
+//     还有结果再查一次就多一次分配，这条就会红**（那是"每条结果重扫/重建"的形状）。
 func TestToolPairAllocsNotAboveBase(t *testing.T) {
 	base := map[domain.ProtocolConvert]map[int]float64{
 		domain.ProtocolConvertChatToResp:   {1: 3, 2: 3, 8: 3},
@@ -251,6 +349,21 @@ func TestToolPairAllocsNotAboveBase(t *testing.T) {
 				require.Equal(t, byK[1], allocs, "%s k=%d：分配数必须与 k=1 相同（每请求一次配对）", dir, k)
 			}
 		}
+	}
+
+	// 溢出面：chat_to_resp 的分配数 = 基线 3 + spill 的**容量增长次数**（不是配对次数）。
+	// 数字是 HEAD 实测值（k=9/16 共用首块 cap 8；24 涨到 16；50 → 32/64；200 → 128/256）。
+	spillBlocks := map[int]float64{9: 4, 16: 4, 24: 5, 50: 7, 100: 8, 200: 9}
+	for _, k := range []int{9, 16, 24, 50, 100, 200} {
+		body := toolPairBody(strings.Join(toolPairDecls(k), ","), strings.Join(toolPairResults(k), ","))
+		allocs := testing.AllocsPerRun(20, func() {
+			out, err := ConvertRequest(body, domain.ProtocolConvertChatToResp)
+			require.NoError(t, err)
+			benchSink = out
+		})
+		require.Equal(t, spillBlocks[k], allocs,
+			"chat_to_resp k=%d：%.1f allocs/op ≠ 基线 3 + spill 容量增长 %.0f（多出来的是按结果分配）",
+			k, allocs, spillBlocks[k]-3)
 	}
 }
 
