@@ -14,6 +14,15 @@
   - 每请求身份由 proxy 给出：`ResponsesPrepared`/`StreamBodyPrepared` 收 `codexsdk.Identity`
     （会话路径由 SDK 会话簿 `Prepare` 合成，槽位路径为 `Selection.IdentityFor`）；WS 拨号
     `DialPrepared` 透传 `WithConversation(book, req, frame)` 或 `WithFirstFrame(frame)`。
+  - **SIWC 豁免会话簿**（`Prepared.IgnoresConversationBook()`）：proxy 的身份装配点只判
+    「这是不是会话路径 ∧ 有没有对话标识」，**不**判凭据类型（`internal/proxy` 由 AST
+    门禁禁止凭据类型分支）⇒ 带 `Session-Id`/`Thread-Id`/`prompt_cache_key` 的 SIWC 请求
+    也会被装上 `CallRequest.Book`。而 SIWC 打平台面（`store=false`，没有平台侧的会话
+    概念），SDK 对「平台面 + WithConversation」是**显式拒绝**（`ErrSIWCProfileUnsupported`），
+    且那个错误不是 `*DialError` ⇒ 分类读成连接级失败 ⇒ 客户端 5xx。豁免只能落在身份装配
+    点：`wsIdentity` 只给 `WithFirstFrame`、`httpIdentity` 连 `Book.Prepare` 都不调
+    （零存储往返）。门禁：`TestCodexSIWCIgnoresConversationBook` /
+    `TestCodexSIWCConversationBookHTTPIgnoresPrepare`（同输入 codex-oauth 对照臂仍走会话簿）。
     `translateError`/`translateDialError` 保留错误链（`EnvelopeError`、`DialError` 都实现
     `Unwrap`），proxy 才能 `errors.Is(err, codexsdk.ErrInvalidRequestBody)` 做本地拒绝。
   - WS 空闲连接上限 `codexWSConnCacheCapacity = 256`（每个 HTTPClient = 账号 × 出口；
@@ -125,6 +134,10 @@
   `*SIWCError` 只留 Op/StatusCode/RequestID）。门禁：
   `TestCodexSIWCLoginStartAndAuthorizeURL` / `TestCodexSIWCLoginCompleteCallbackShape` /
   `TestMapSIWCLoginError` / `TestSIWCCredentialFromSDKKeepsEveryField`。
+- 2026-12（`codex-siwc-login` P6-F1）：`Prepared` 增 `credType` + `IgnoresConversationBook()`；
+  `wsIdentity`/`httpIdentity` 收 `Prepared` 并在 SIWC 上跳过会话簿（平台面 `store=false`，
+  SDK 会以 `ErrSIWCProfileUnsupported` 拒绝「平台面 + WithConversation」⇒ 非 `*DialError`
+  ⇒ 5xx）。判据只在适配层：`internal/proxy` 的类型分支被 AST 门禁禁止。
 
 ## 不变量
 

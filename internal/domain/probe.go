@@ -120,6 +120,22 @@ const (
 	ProbeErrorImageURLTooLarge    = "probe image url exceeds 6 MiB"
 )
 
+// ProbeTokenExpiredError 是「本地过期列已过期」这条结论的**唯一投影点**：登录专属的
+// 两条通道（codex-oauth / siwc）静态探测同形——凭据材料同为 oauth 列组、同样不能
+// 刷新（刷新会轮换 RT 而探测不落库）——只有固定文案不同，因为续期动作不同
+// （codex 重跑设备码，siwc 重新登录）。
+//
+// 为什么投影放在 domain 而不是调用方：`internal/service` 与 `internal/probe` 都要给
+// 这条结论取文案，各自写一次 `if t == TypeSIWC { … }` 就是第二份判据；词表本来就在
+// 本文件，投影与词表同行才不会分叉。非登录专属类型不会走到这里（service 的凭据分支
+// 只对 codex 族展开），返回 codex 文案是保守方向：它描述的是"该凭据已过期"。
+func ProbeTokenExpiredError(t credential.Type) string {
+	if t == credential.TypeSIWC {
+		return ProbeErrorSIWCTokenExpired
+	}
+	return ProbeErrorCodexTokenExpired
+}
+
 // ProbeErrorAvailability 把固定错误分类映射成 availability 三态（spec §5.2）。
 //
 // 口径是「**确定性、重试也不会变的账号/端点事实**」：

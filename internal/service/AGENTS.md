@@ -184,19 +184,36 @@
   code/verifier/callback_url 一律不进日志、不进响应文案**。
 - **落库复用批量导入核心**：`siwcImportRow` → `newSIWCOAuthRow` → `importCodexAccounts
   (..., TypeSIWC, config)`；幂等键 `(codex_email, codex_account_id=id_token.sub)`。
-  新建 = 导入缺省配置；已存在 = `updateCodexCredentials` 的 SIWC 分支，**一次
-  `AdminUpsertAccountExtCAS`** 整体替换 oauth 三列 + `codex_identity.siwc` 子树。
+  新建 = 导入缺省配置（凭据列组判据读能力位 `credType.UsesOAuthColumns()`）；已存在 =
+  `updateCodexCredentials` 的 **BPS/SIWC 共用**分支，**一次 `AdminUpsertAccountExtCAS`**
+  整体替换 oauth 三列 + 该类型自己的 profile 子树（`BPSProfile` / `SIWCProfile`）。
   为什么不用 `AdminWriteOAuthRotationCAS`：它只写三列，会把**旧 `client_id` 留在
   子树上** ⇒ 下次刷新 `invalid_grant` ⇒ 判死。`client_id` 与新 RT 必须同源替换。
+  codex-oauth 仍走 `AdminWriteOAuthRotationCAS`（行为不变）；"填哪棵 profile 树"用
+  **类型字面量**比较而不是 `IsBPS()`——谓词预算只许收小，且写哪棵树不是可复用的能力位。
   `CodexIdentity` 传 nil（repository 的 `mergeIdentityForWrite` 对 SIWC 豁免 ⇒ 安装位
   不被清掉）。
 - **创建面**：`CreateAccount` 对 `tpl.CredentialType.LoginOnly()`（BPS/SIWC）一律 400，
   判据读能力位而不是类型字面量（谓词预算因此收缩：`service/account.go` 5→4、全局 55→54）。
+  **文案按类型分流**：BPS 那句 `use device login to create a BPS account` 是既有契约
+  （spec F18 逐字引用），SIWC 给 `use siwc login to create a siwc account`；表外/未来
+  登录专属类型落到通用文案。两类共用一句会把操作者指向错误的续期动作（门禁：
+  `TestSIWCLoginCreateAccountRejectsGenericCreate` 同时断言两侧文案 +
+  `TestCreateAccountRejectsBPSTemplate` 钉住 BPS 原文）。
+- **模板切换围栏**（F4）：`PatchAccount` 与批量面（`repository.batch.go`）判据是
+  `LoginOnly() != LoginOnly()`——BPS 与 SIWC 都是登录专属，只比 BPS 位会让
+  `siwc ↔ codex-oauth` 从服务端漏过去（前端已对称过滤，服务端不能更弱）。同列组内
+  `oauth ↔ pat` 照旧放行；`BPS ↔ SIWC` 两侧都是登录专属 ⇒ 这条围栏放行，形状差异由
+  repository 的 `assertExtCredentialType`（只比 BPS 位）在读面判成凭据类型不一致。
+  门禁：`TestTemplateSwitchLoginOnly*`（PATCH 两方向、批量两方向（真库）、同列组放行）。
 - **列组校验**：`validateAccountExt` 的 `case credential.TypeSIWC` 只允许 oauth 列组
   （禁 `codex_pat_key`、要 `codex_oauth_token`），与 oauth/BPS 分支同形；安装位非空是
   全局域不变量（SIWC 照常生成，只是不发送）。
-- **探测**：`ProbeAccount` 的 SIWC 分支与 oauth 同形但固定文案是
-  `domain.ProbeErrorSIWCTokenExpired`（两条通道续期方式不同），过期早退不发网络请求。
+- **探测**：`ProbeAccount` 的凭据分支是**合并的** `case credential.TypeCodexOAuth,
+  credential.TypeSIWC`（两者同 oauth 列组、同样不能刷新），过期文案由
+  `domain.ProbeTokenExpiredError(tpl.CredentialType)` 一处投影（codex 文案 /
+  `domain.ProbeErrorSIWCTokenExpired`），过期早退不发网络请求。不要在 service 里再写
+  `if t == TypeSIWC { … }` 的第二份投影：`TestProbeSIWC` 的 codex 对照子用例会红。
 - 门禁：`TestSIWCLogin*`（fake provider，编排/幂等/冲突）、`TestSIWCLoginPgRelogin...`
   （真库：client_id 与新 RT 同源、pat 恒空、installation_id 不变）、`TestProbeSIWC`、
   `TestAccountExtSIWCValidation`、`TestSIWCWiring`（未装配 ⇒ 503 + `Features()` 含
@@ -210,6 +227,14 @@
 - 写库后的 publish/reload 副作用必须 `context.WithoutCancel`；不得跑在请求 ctx 上。
 - 禁止新增 `Set*` 事后回填；构造环结构性消除。
 
+## 最近变更
+
+- 2026-12（`codex-siwc-login` P6）：创建面文案按类型分流（BPS 原文逐字保留）；探测的
+  SIWC 分支与 codex-oauth 合并（文案投影唯一在 `domain.ProbeTokenExpiredError`）；模板
+  切换围栏改读 `LoginOnly()`（单条 PATCH + 批量同一条判据，谓词预算
+  `service/account.go` 2 处、全局 50 处）；SIWC 的 CAS 写面与 BPS 合并为一次
+  `AdminUpsertAccountExtCAS`（profile 树按类型选）。
+
 ## 验证
 
 ```bash
@@ -218,6 +243,7 @@ go test ./internal/service/ -run 'TestProbeLimiter|TestProbeDeadline|TestProbeLo
 go test ./internal/service/ -run 'TestProbeOptional|TestProbeImage|TestProbeMultibyte|TestProbeImagesSearch' -count=1
 # SIWC 登录（fake provider 编排 + 真库重登 + 探测面）
 go test ./internal/service/ -run 'TestSIWCLogin|TestSIWCWiring' -count=1
+go test ./internal/service/ -run 'TestTemplateSwitchLoginOnly' -count=1
 TEST_DATABASE_URL="postgres://postgres:c3api@localhost:15432/c3api_test" \
   go test ./internal/service -run 'TestSIWCLoginPg' -count=1
 go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -count=1 -v

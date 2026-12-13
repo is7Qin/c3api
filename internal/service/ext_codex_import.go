@@ -458,7 +458,7 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 			// 三列一起落库：两者必须同源（旧 client_id 配新 RT 刷新会 invalid_grant）。
 			ext.SIWCProfile = append([]byte(nil), row.siwcProfile...)
 		}
-		if credType == credential.TypeCodexOAuth || credType == credential.TypeBPS || credType == credential.TypeSIWC {
+		if credType.UsesOAuthColumns() {
 			ext.CodexOAuthToken = &row.oauthToken
 			ext.CodexOAuthRefreshToken = &row.oauthRT
 			ext.CodexOAuthExpiresAt = row.oauthExpires
@@ -488,35 +488,51 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 // identity/email/并发/权重/归属零触碰），管理员 fenced：CAS expectedRevision +1。
 // SDK 内部刷新继续使用 WriteOAuthRotation（unfenced）。
 //
-// SIWC 走 **AdminUpsertAccountExtCAS**（一次 CAS 写 oauth 三列 + `siwc` 子树）：
-// client_id 与 refresh_token 必须同源整体替换，`AdminWriteOAuthRotationCAS` 只写
-// 三列、会把旧 client_id 留在子树上（下次刷新 invalid_grant 判死）。**绝不**走
-// `AdminWritePATKeyCAS`——SIWC 没有 pat 列语义。
+// 三个写入口的选择是**列组 + 是否带 profile 子树**：
+//
+//   - codex-oauth → `AdminWriteOAuthRotationCAS`（只写三列，行为不变）；
+//   - BPS / SIWC → **共用一条** `AdminUpsertAccountExtCAS`（oauth 三列 + 各自的
+//     profile 子树，一次 CAS 整体替换）；
+//   - codex-pat → `AdminWritePATKeyCAS`。
+//
+// 为什么 SIWC 必须带子树：`client_id` 与 refresh_token 必须同源整体替换，
+// `AdminWriteOAuthRotationCAS` 只写三列、会把旧 client_id 留在 `siwc` 子树上
+// （下次刷新 invalid_grant 判死）。**绝不**走 `AdminWritePATKeyCAS`——SIWC/BPS
+// 都没有 pat 列语义。
 func (s *Service) updateCodexCredentials(ctx context.Context, accountID int64, row codexImportRow, credType credential.Type) error {
 	acc, err := s.store.GetAccount(ctx, accountID)
 	if err != nil {
 		return mapRepoErr(err)
 	}
 	expected := acc.LifecycleRevision
-	if credType == credential.TypeBPS {
-		_, err := s.store.AdminUpsertAccountExtCAS(ctx, &domain.AccountExt{
-			AccountID: accountID, CredentialType: credential.TypeBPS,
-			CodexEmail: &row.email, CodexAccountID: &row.accountID,
-			CodexOAuthToken: &row.oauthToken, CodexOAuthRefreshToken: &row.oauthRT,
-			CodexOAuthExpiresAt: row.oauthExpires, BPSProfile: append([]byte(nil), row.bpsProfile...),
-		}, expected)
-		return mapRepoErr(err)
-	}
-	if credType == credential.TypeSIWC {
+	if credType == credential.TypeBPS || credType == credential.TypeSIWC {
+		// BPS 与 SIWC 共用一条 CAS 形状：oauth 三列 + **各自**的 profile 子树，一次
+		// `AdminUpsertAccountExtCAS` 整体替换。差别只在填哪棵树——所以合成一处，
+		// 避免两段近乎逐字相同的写面各自漂移（新增一个 oauth 列组类型时只有
+		// profile 的选择需要分支）。
+		//
+		// 为什么 SIWC 不能走 `AdminWriteOAuthRotationCAS`：它只写三列，会把旧
+		// `client_id` 留在 `codex_identity.siwc` 子树上 ⇒ 下次刷新 invalid_grant ⇒
+		// 判死。client_id 与新 RT 必须同源替换（spec §4.3）。
+		//
 		// CodexIdentity 留 nil：安装位不在本次写入的语义里，repository 的
-		// mergeIdentityForWrite 对 SIWC 免于「nil 即删除 installation_id」，
-		// 因此重登不会静默丢掉安装位（spec §4.3）。
-		_, err := s.store.AdminUpsertAccountExtCAS(ctx, &domain.AccountExt{
-			AccountID: accountID, CredentialType: credential.TypeSIWC,
+		// mergeIdentityForWrite 对 SIWC/BPS 免于「nil 即删除 installation_id」，
+		// 因此重登不会静默丢掉安装位。
+		ext := &domain.AccountExt{
+			AccountID: accountID, CredentialType: credType,
 			CodexEmail: &row.email, CodexAccountID: &row.accountID,
 			CodexOAuthToken: &row.oauthToken, CodexOAuthRefreshToken: &row.oauthRT,
-			CodexOAuthExpiresAt: row.oauthExpires, SIWCProfile: append([]byte(nil), row.siwcProfile...),
-		}, expected)
+			CodexOAuthExpiresAt: row.oauthExpires,
+		}
+		if credType == credential.TypeBPS {
+			// profile 子树是**逐类型**的列数据，不是能力位：BPS 与 SIWC 各有一棵树，
+			// 这里只能按类型选。不要为这两行引入 `IsBPS()` 谓词调用——谓词预算只许
+			// 收小，且「写哪棵树」本来就不是可复用的能力问题。
+			ext.BPSProfile = append([]byte(nil), row.bpsProfile...)
+		} else {
+			ext.SIWCProfile = append([]byte(nil), row.siwcProfile...)
+		}
+		_, err := s.store.AdminUpsertAccountExtCAS(ctx, ext, expected)
 		return mapRepoErr(err)
 	}
 	if credType == credential.TypeCodexOAuth {

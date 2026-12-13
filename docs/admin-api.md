@@ -561,7 +561,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 响应 `200`：
 
 ```json
-{ "authorize_url": "https://auth.openai.com/oauth/authorize?...",
+{ "authorize_url": "https://auth.openai.com/api/accounts/authorize?...",
   "pending": { "state": "...", "nonce": "...", "verifier": "...", "device_id": "...",
                "redirect_uri": "http://127.0.0.1:1455/auth/callback",
                "client_id": "", "agent_name": "c3api" } }

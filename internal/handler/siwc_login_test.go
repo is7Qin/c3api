@@ -112,9 +112,9 @@ func siwcCompleteBody(tplID int64, p domain.SIWCPending) string {
 	}`, tplID, p.State, p.State, p.Nonce, p.Verifier, p.DeviceID, p.RedirectURI, p.ClientID, p.AgentName)
 }
 
-// TestPostAccountsCodexSiwcLogin 发起：返回 authorize URL + pending（含 verifier），
+// TestSIWCLoginStart 发起：返回 authorize URL + pending（含 verifier），
 // 不落库；缺 template_id / 未知字段 / 非 SIWC 模板都是 400。
-func TestPostAccountsCodexSiwcLogin(t *testing.T) {
+func TestSIWCLoginStart(t *testing.T) {
 	const path = "/api/admin/accounts/codex-siwc-login"
 	store, provider, do := newSIWCLoginRouter(t)
 
@@ -148,9 +148,9 @@ func TestPostAccountsCodexSiwcLogin(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "模板类型不匹配")
 }
 
-// TestPostAccountsCodexSiwcLoginComplete 完成：authorized 当场落库并回账号定位；
+// TestSIWCLoginComplete 完成：authorized 当场落库并回账号定位；
 // denied / reauth_required 都是 200 结果；伪造 state 400；上游缺 scope 502。
-func TestPostAccountsCodexSiwcLoginComplete(t *testing.T) {
+func TestSIWCLoginComplete(t *testing.T) {
 	const path = "/api/admin/accounts/codex-siwc-login/complete"
 	store, provider, do := newSIWCLoginRouter(t)
 	p := provider.pending
@@ -233,9 +233,9 @@ func TestPostAccountsCodexSiwcLoginComplete(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code, "畸形 JSON: %s", rec.Body.String())
 }
 
-// TestPostAccountsCodexSiwcLoginUnavailable 未装配协议面 ⇒ 503（两个端点一致），
+// TestSIWCLoginUnavailable 未装配协议面 ⇒ 503（两个端点一致），
 // 不 500、不静默成功。
-func TestPostAccountsCodexSiwcLoginUnavailable(t *testing.T) {
+func TestSIWCLoginUnavailable(t *testing.T) {
 	store := newFakeStore()
 	store.tpls[1] = &domain.Template{ID: 1, Name: "siwc", CredentialType: credential.TypeSIWC}
 	svc := service.New(service.Deps{

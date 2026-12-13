@@ -398,6 +398,35 @@ func TestProbeSIWC(t *testing.T) {
 		require.Zero(t, prober.calls, "过期凭据不得发网络请求")
 	})
 
+	// 同一分支的**反向对照**：登录专属两类的静态探测同形，文案由
+	// `domain.ProbeTokenExpiredError` 一处投影——codex-oauth 过期的文案不许被 SIWC
+	// 顶替（合并分支时最容易的错法就是把两条文案写成一条）。
+	t.Run("codex expiry keeps the codex wording", func(t *testing.T) {
+		codexTpl := &domain.Template{
+			ID:               9,
+			CredentialType:   credential.TypeCodexOAuth,
+			SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses},
+			Models:           []string{"gpt-5"},
+		}
+		codexAcc := &domain.Account{ID: 42, TemplateID: codexTpl.ID, Template: codexTpl, Enabled: true}
+		past := time.Now().Add(-time.Minute)
+		store := &probeReadOnlyStore{
+			acc:  codexAcc,
+			cred: &domain.AccountCredential{AccountID: codexAcc.ID, CredentialType: credential.TypeCodexOAuth, OAuthToken: "expired-at", OAuthExpiresAt: &past},
+		}
+		prober := &fakeAccountProber{result: domain.ProbeResult{Success: true, StatusCode: 200}}
+		svc := newProbeSvc(store, prober, nil)
+
+		res, err := svc.ProbeAccount(context.Background(), codexAcc.ID, req)
+		require.NoError(t, err)
+		require.False(t, res.Success)
+		require.Equal(t, domain.ProbeErrorCodexTokenExpired, res.Error,
+			"codex-oauth 过期必须给 codex 文案（投影唯一在 domain）")
+		require.NotEqual(t, domain.ProbeErrorSIWCTokenExpired, res.Error,
+			"合并分支不得把两种续期动作的文案并成一条")
+		require.Zero(t, prober.calls, "过期凭据不得发网络请求")
+	})
+
 	t.Run("fresh token probes the platform face", func(t *testing.T) {
 		future := time.Now().Add(time.Hour)
 		store := &probeReadOnlyStore{

@@ -153,6 +153,10 @@
 - **凭据边界**：`callback_url`（含一次性 code）与 `pending.verifier` 只搬运，
   不写日志、不进错误文案、不回显；错误由 `httpface.WriteServiceErr` 归一成固定文案。
 - 空请求体容忍（`io.EOF`）只针对发起端点：`template_id` 缺失由 service 归 400。
+- **用例名是门禁契约**（P6-F5）：三个 SIWC 用例叫 `TestSIWCLoginStart` /
+  `TestSIWCLoginComplete` / `TestSIWCLoginUnavailable`，验收命令
+  `-run 'TestSIWCLogin|TestSupplierSurfaceRegisteredRoutes'` 才命中得到。改名要同步
+  A13 的验收命令与本文件的「验证」段，否则门禁静默假绿。
 
 ## 不变量
 
@@ -221,7 +225,9 @@ go test -count=1 -run TestProbeRuleLabelsCorrupt ./internal/handler/
 go test -count=1 -run TestProbeRuleRunRejectsLabelsUnreadable ./internal/handler/
 go test -count=1 -run TestProbeRuleStatesLabelParamInvalid ./internal/handler/
 # SIWC 登录两端点（线缆契约 + 三终态投影 + 未装配 503）
-go test -count=1 -run 'TestPostAccountsCodexSiwcLogin' ./internal/handler/
+# 前缀必须是 TestSIWCLogin（spec A13）：旧名 TestPostAccountsCodexSiwcLogin* 的 -run
+# 只命中生成的 operationId 语义、命中不到这里的用例，属「门禁假绿」。
+go test -count=1 -run 'TestSIWCLogin|TestSupplierSurfaceRegisteredRoutes' ./internal/handler/
 # 直接 import 必须为空（传递依赖见上文说明）
 go list -f '{{join .Imports "\n"}}' ./internal/handler | rg -x 'github.com/is7qin/c3api/internal/sdkbridge'
 ```

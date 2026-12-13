@@ -277,8 +277,11 @@ func (r *AccountRepo) updateAccountsBatch(ctx context.Context, ids []int64, p Ac
 				if p.TemplateID != nil {
 					templateID = *p.TemplateID
 				}
-				if templates[row.TemplateID].CredentialType.IsBPS() != templates[templateID].CredentialType.IsBPS() {
-					return fmt.Errorf("%w: cannot change an account to or from BPS", ErrInvalidInput)
+				// 登录专属边界（与 service 的 PATCH 判据**同一条**能力位）：BPS 与
+				// SIWC 的凭据材料由各自的登录流程签发，跨边界换模板会留下与模板
+				// 矛盾的 account_ext 行。只比 BPS 位会漏掉 siwc ↔ codex-oauth。
+				if templates[row.TemplateID].CredentialType.LoginOnly() != templates[templateID].CredentialType.LoginOnly() {
+					return fmt.Errorf("%w: cannot change an account to or from a login-only credential type (BPS/SIWC): credentials are issued by their own login flows", ErrInvalidInput)
 				}
 				key := row.UpstreamKey
 				if p.UpstreamKey != nil {

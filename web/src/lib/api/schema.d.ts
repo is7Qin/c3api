@@ -3966,7 +3966,7 @@ export interface components {
             /** @description credential-type conditional: codex-oauth/codex-pat always empty (non-empty forbidden); api_key/responses-special may include a protocol prefix such as /zen but must not end in /v1 (non-empty override, or empty for default/route failure) */
             BaseURL: string;
             /**
-             * @description 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点；siwc 只支持 Responses HTTP（平台面 api.openai.com/v1，账号只能由 SIWC 登录创建）。
+             * @description 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点；siwc 只支持 Responses HTTP/WS（平台面 api.openai.com/v1；BPS 同形的双格式，账号只能由 SIWC 登录创建）。
              * @enum {string}
              */
             CredentialType?: "api_key" | "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps" | "siwc";

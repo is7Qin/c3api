@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/inputmodel"
 	"github.com/is7qin/c3api/internal/notify"
@@ -51,7 +52,18 @@ func (s *Service) CreateAccount(ctx context.Context, p inputmodel.AccountPatch) 
 		// 建出的行没有任何可用凭据。判据读 credential 的能力位，**不写**
 		// `t == TypeBPS || t == TypeSIWC` 的字面量分支（新增登录专属类型时这里
 		// 不该再有第二处编辑点）。
-		return nil, fmt.Errorf("%w: use the %s login flow to create a %s account (BPS: device login, SIWC: siwc login)", ErrInvalidInput, tpl.CredentialType, tpl.CredentialType)
+		//
+		// 文案按类型分流：BPS 那一句是既有契约（spec F18 逐字引用），SIWC 必须指向
+		// 自己的登录入口——两类共用一句会把操作者指向错误的续期动作。表外/未来
+		// 登录专属类型落到通用文案（仍然点名该类型的登录流程）。
+		switch tpl.CredentialType {
+		case credential.TypeBPS:
+			return nil, fmt.Errorf("%w: use device login to create a BPS account", ErrInvalidInput)
+		case credential.TypeSIWC:
+			return nil, fmt.Errorf("%w: use siwc login to create a siwc account", ErrInvalidInput)
+		default:
+			return nil, fmt.Errorf("%w: use the %s login flow to create a %s account", ErrInvalidInput, tpl.CredentialType, tpl.CredentialType)
+		}
 	}
 	if tpl.CredentialType.IsCodex() && p.BaseURL != nil && *p.BaseURL != "" {
 		return nil, ErrInvalidInput
@@ -207,16 +219,21 @@ func (s *Service) PatchAccount(ctx context.Context, id int64, p inputmodel.Accou
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	// 模板切换不得跨 BPS 边界：两边账号行结构不同（凭据列组/identity envelope/
-	// 端点归属），跨边界切换会留下与模板矛盾的 account_ext 行。批量面已在
-	// repository 层拒绝；单条 PATCH 在同一处收口，不能只靠前端下拉过滤。
+	// 模板切换不得跨**登录专属**边界：两边的账号行结构不同（凭据列组/identity
+	// envelope/端点归属），跨边界切换会留下与模板矛盾的 account_ext 行。判据读能力位
+	// `LoginOnly()`——BPS 与 SIWC 都是登录专属（凭据材料由各自的登录流程签发），
+	// 只比 BPS 位会让 siwc ↔ codex-oauth 这类切换从服务端漏过去，服务端反而弱于
+	// 前端下拉过滤。同列组内 oauth ↔ pat 切换照旧放行。
+	//
+	// 批量面在 repository 层用**同一条**判据拒绝（batch.go）；单条 PATCH 在同一处
+	// 收口，不能只靠前端下拉过滤。
 	if p.TemplateID != nil && *p.TemplateID != cur.TemplateID {
 		curTpl, cerr := s.store.GetTemplate(ctx, cur.TemplateID)
 		if cerr != nil {
 			return nil, mapRepoErr(cerr)
 		}
-		if curTpl.CredentialType.IsBPS() != tpl.CredentialType.IsBPS() {
-			return nil, fmt.Errorf("%w: cannot switch an account to or from BPS", ErrInvalidInput)
+		if curTpl.CredentialType.LoginOnly() != tpl.CredentialType.LoginOnly() {
+			return nil, fmt.Errorf("%w: cannot switch an account to or from a login-only credential type (BPS/SIWC): credentials are issued by their own login flows", ErrInvalidInput)
 		}
 	}
 	key := cur.UpstreamKey

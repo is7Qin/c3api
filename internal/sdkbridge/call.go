@@ -63,8 +63,13 @@ type CallRequest struct {
 // 都由它按首帧算，SDK 也靠它在拨号阶段就整形并拒绝非法首帧（少了它，本地拒绝会从
 // Dial 推迟到第一次 Send，客户端的 400 语义与"未发送"事实都会变）。会话路径由
 // WithConversation 承担同一职责（两者不可同设，SDK 会拒绝）。
-func (r CallRequest) wsIdentity() (codexsdk.Identity, []codexsdk.Option) {
-	if r.Book != nil {
+//
+// `p` 只回答一个问题：本句柄的凭据是否**永不**参与会话簿（SIWC——见
+// Prepared.IgnoresConversationBook）。它必须在这里读，不能在调用方读：`internal/proxy`
+// 按 spec §3 禁止按凭据类型分支（AST 门禁），而"哪些类型有会话簿语义"是适配层的
+// 知识。
+func (r CallRequest) wsIdentity(p Prepared) (codexsdk.Identity, []codexsdk.Option) {
+	if r.Book != nil && !p.IgnoresConversationBook() {
 		return codexsdk.Identity{}, []codexsdk.Option{r.Book.option(r.Frame)}
 	}
 	return r.Thread.identity(r.Frame), []codexsdk.Option{codexsdk.WithFirstFrame(r.Frame)}
@@ -76,8 +81,12 @@ func (r CallRequest) wsIdentity() (codexsdk.Identity, []codexsdk.Option) {
 // 同一次尝试、同一个 ctx 上只调一次，紧邻 SDK 调用。因此唯一可观察的差别是：若 ctx
 // 在进入本函数前已被取消，错误由 `Prepare` 而不是 SDK 调用报出——两者都会让这次尝试
 // 失败，分类同属"未发送/上游失败"，不改变重试决策。
-func (r CallRequest) httpIdentity(ctx context.Context) codexsdk.Identity {
-	if r.Book != nil {
+//
+// 会话簿的**豁免**与 wsIdentity 同源（`p.IgnoresConversationBook()`）：被豁免的类型
+// 连 `Prepare` 都不调——既不只读也不推进会话簿（SIWC 的请求不该在共享存储上留下
+// 任何足迹）。
+func (r CallRequest) httpIdentity(ctx context.Context, p Prepared) codexsdk.Identity {
+	if r.Book != nil && !p.IgnoresConversationBook() {
 		return r.Book.prepare(ctx)
 	}
 	return r.Thread.identity(r.Frame)
@@ -88,7 +97,7 @@ func (r CallRequest) httpIdentity(ctx context.Context) codexsdk.Identity {
 // 心跳单源：SDK 内部心跳恒关（WithPingInterval(0)，且该选项已被 SDK 标记为无效果），
 // 由编排层 30s Ping + 10s pong 超时单一负责。
 func (a *Codex) DialCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest) (*Stream, error) {
-	id, opts := r.wsIdentity()
+	id, opts := r.wsIdentity(p)
 	c, err := a.DialPrepared(ctx, p, eg, id, append(opts, codexsdk.WithPingInterval(0))...)
 	if err != nil {
 		return nil, err
@@ -98,7 +107,7 @@ func (a *Codex) DialCall(ctx context.Context, p Prepared, eg *egress.Client, r C
 
 // ResponsesCall 非流式 responses（返回合成体原始字节：直连 = 原样转发、转换 = 反向映射）。
 func (a *Codex) ResponsesCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport) ([]byte, error) {
-	resp, err := a.ResponsesPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport)
+	resp, err := a.ResponsesPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx, p), transport)
 	if err != nil {
 		return nil, err
 	}
@@ -109,5 +118,5 @@ func (a *Codex) ResponsesCall(ctx context.Context, p Prepared, eg *egress.Client
 // proxy 经 sserelay 消费后恰好关闭一次）。返回值是标准库类型，不是 SDK 类型——调用方
 // 要读 StatusCode 与 Body，这两件都在 http.Response 上。
 func (a *Codex) StreamBodyCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport) (*http.Response, error) {
-	return a.StreamBodyPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport)
+	return a.StreamBodyPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx, p), transport)
 }

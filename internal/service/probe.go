@@ -359,12 +359,15 @@ func (s *Service) probeAccountWith(ctx context.Context, id int64, req AccountPro
 			return nil, domain.ProbeRawBody{}, domain.ProbeEcho{}, cerr
 		}
 		switch tpl.CredentialType {
-		case credential.TypeCodexOAuth:
+		// 登录专属两类的静态探测同形（凭据同为 oauth 列组：at 在 `codex_oauth_token`，
+		// 期限在 `codex_oauth_expires_at`），只有过期文案不同——投影唯一在 domain 的
+		// `ProbeTokenExpiredError`。静态探测不能刷新：过期直接给出结论（刷新会轮换 RT
+		// 且本切片不落库 ⇒ 会毁掉账号），绝不发网络请求。期限优先：超时不得被早退
+		// 文案掩盖。
+		case credential.TypeCodexOAuth, credential.TypeSIWC:
 			if cred.OAuthToken == "" {
 				return nil, domain.ProbeRawBody{}, domain.ProbeEcho{}, fmt.Errorf("%w: 账号缺少 codex 凭据", ErrInvalidInput)
 			}
-			// 静态探测不能刷新：过期直接给出结论（刷新会轮换 RT 且本切片不落库
-			// ⇒ 会毁掉账号），绝不发网络请求。期限优先：超时不得被早退文案掩盖。
 			if pctx.Err() != nil {
 				return ctxResult(pctx.Err()), domain.ProbeRawBody{}, echoSnapshot(), nil
 			}
@@ -373,7 +376,7 @@ func (s *Service) probeAccountWith(ctx context.Context, id int64, req AccountPro
 					Format:         format,
 					RequestedModel: model,
 					UpstreamModel:  upstreamModel,
-					Error:          domain.ProbeErrorCodexTokenExpired,
+					Error:          domain.ProbeTokenExpiredError(tpl.CredentialType),
 				}
 				s.logProbe(id, res)
 				return &res, domain.ProbeRawBody{}, echoSnapshot(), nil
@@ -384,28 +387,6 @@ func (s *Service) probeAccountWith(ctx context.Context, id int64, req AccountPro
 				return nil, domain.ProbeRawBody{}, domain.ProbeEcho{}, fmt.Errorf("%w: 账号缺少 codex 凭据", ErrInvalidInput)
 			}
 			token = cred.PATKey
-		case credential.TypeSIWC:
-			// SIWC 与 oauth 同列组：at 在 `codex_oauth_token`，期限在
-			// `codex_oauth_expires_at`。静态探测不能刷新（刷新会轮换 RT 且本切片
-			// 不落库 ⇒ 毁掉账号），所以过期早退与 oauth 分支逐字同形——只是固定
-			// 文案换成 SIWC 的那条（两条通道的续期方式不同，运维要能一眼分清）。
-			if cred.OAuthToken == "" {
-				return nil, domain.ProbeRawBody{}, domain.ProbeEcho{}, fmt.Errorf("%w: 账号缺少 codex 凭据", ErrInvalidInput)
-			}
-			if pctx.Err() != nil {
-				return ctxResult(pctx.Err()), domain.ProbeRawBody{}, echoSnapshot(), nil
-			}
-			if cred.OAuthExpiresAt != nil && !cred.OAuthExpiresAt.After(time.Now()) {
-				res := domain.ProbeResult{
-					Format:         format,
-					RequestedModel: model,
-					UpstreamModel:  upstreamModel,
-					Error:          domain.ProbeErrorSIWCTokenExpired,
-				}
-				s.logProbe(id, res)
-				return &res, domain.ProbeRawBody{}, echoSnapshot(), nil
-			}
-			token = cred.OAuthToken
 		default:
 			return nil, domain.ProbeRawBody{}, domain.ProbeEcho{}, fmt.Errorf("%w: unsupported credential type for probe", ErrInvalidInput)
 		}

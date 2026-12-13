@@ -147,13 +147,20 @@ func accountExtColumns(e *ent.AccountExt) *domain.AccountExt {
 	}
 }
 
-// ErrCredentialTypeMismatch 模板与 account_ext 行的 BPS 位不一致——一致性判据里
-// **唯一有行为意义**的那一位（spec §0）。导出：PG 用例多在 repository_test 包，
+// ErrCredentialTypeMismatch 模板与 account_ext 行的 BPS 位不一致——**行/模板一致性
+// 判据**里唯一有行为意义的那一位（spec §0）。导出：PG 用例多在 repository_test 包，
 // service 也用它把账号分流成"该账号不可用"。
+//
+// 「唯一有行为意义」是对**一致性断言**说的，不是对所有判据说的：模板切换围栏读的是
+// 另一条轴（`credential.Type.LoginOnly()`，见 batch.go 与 service 的 PatchAccount）
+// ——它问「这两个模板之间能不能换」，与「这一行的 ext 与它的模板是否同族」是两个
+// 问题。把后者放宽成 LoginOnly（或把前者收窄成 BPS 位）都会各错一边。
 var ErrCredentialTypeMismatch = errors.New("repository: account_ext credential type does not match the template")
 
 // assertExtCredentialType 比较模板类型与 ext 行的凭据类型：**只比 BPS 位**
-// （同通道内 codex-oauth ↔ codex-pat 在身份投影上行为等价，见 spec §0）。
+// （同通道内 codex-oauth ↔ codex-pat ↔ siwc 在身份投影上行为等价——三者同为 oauth
+// 列组，见 spec §0）。不要在这里加 LoginOnly 判据：那会把"行与模板同族"与"两个模板
+// 之间能不能切换"焊成同一条，siwc 行在 codex-oauth 模板下会被误判成不一致。
 //
 // 它是全仓唯一允许在 ext 行类型上调用 IsBPS/IsCodex 的地方（门禁 G-B 的注册表
 // 只有这一行）。account_id 由调用方用 %w 包装补上（本函数只拿得到两侧类型）。

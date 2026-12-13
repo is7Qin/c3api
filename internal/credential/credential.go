@@ -138,6 +138,21 @@ func (t Type) LoginOnly() bool {
 	return ok && c.loginOnly
 }
 
+// UsesOAuthColumns reports whether this type keeps its account credential in the
+// oauth three columns (`codex_oauth_token` / `codex_oauth_refresh_token` /
+// `codex_oauth_expires_at`) instead of the `codex_pat_key` column.
+//
+// 与 LoginOnly 同形：先查存在性，再投影 typeCaps 的列。**不得**写成
+// `t == TypeCodexOAuth || t == TypeBPS || t == TypeSIWC` 的字面量分支——新增一个
+// oauth 列组类型时，漏改那条 OR 链会把 oauth 材料静默写进 `codex_pat_key`。
+//
+// 表外类型 → false（`ok &&` 守卫，与其余谓词同契约）：未知类型既不会被当成 oauth
+// 列组，也不会被当成 pat 列组，由调用方先按 Valid() 显式报错。
+func (t Type) UsesOAuthColumns() bool {
+	c, ok := typeCapsTable[t]
+	return ok && c.oauthColumns
+}
+
 // IdentityGroup returns the credential types that share one upstream identity
 // namespace with t. Codex OAuth, Codex PAT and SIWC all authenticate the same
 // upstream ChatGPT identity (SIWC 的账号身份是 id_token `sub`，与 codex 的

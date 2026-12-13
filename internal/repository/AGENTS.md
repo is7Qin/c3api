@@ -18,6 +18,11 @@
   模板（api_key/custom/responses-special）下的 ext 行是遗留行，读面不断言、不改行为。
   `ext.CredentialType` 始终是列布局的权威（同通道内 oauth/pat 取不同的凭据列）。
   BPS 行 `upstream_key` 恒为空。
+  「只比 BPS 位」是对**行/模板一致性**说的，不是对所有判据：模板切换围栏（`batch.go`
+  的 `UpdateAccountsBatch` 与 service 的 `PatchAccount`）读的是另一条轴
+  `credential.Type.LoginOnly()`——它问「这两个模板之间能不能换」。把一致性断言放宽成
+  `LoginOnly` 会把「行与模板同族」与「模板之间能否切换」焊成一条（siwc 行在 codex-oauth
+  模板下会被误判成一致）；把围栏收窄成 BPS 位则会漏掉 `siwc ↔ codex-oauth`。
 - **`codex_identity` 的写入只有一个合并点**：`mergeIdentityForWrite(cur, next)`，四步
   **独立应用**（不是 else-if 链）：① BPS 合并 `bps` 子树；② SIWC 合并 `siwc` 子树
   （`next.SIWCProfile == nil` ⇒ 保留存量）；③ `next.CodexIdentity != nil` ⇒ 合并
@@ -163,10 +168,19 @@
   `WHERE source != 'manual'` 保护这些行不被整批覆盖；模板库（`testsupport/pgtest`）与
   `cmd/server` 启动都会调用，**两处必须同时存在**，否则新库与既有库的价格面分叉。
 
+## 最近变更
+
+- 2026-12（`codex-siwc-login` P6-F4）：`UpdateAccountsBatch` 的模板切换围栏从
+  `IsBPS() != IsBPS()` 改为 `LoginOnly() != LoginOnly()`（BPS 与 SIWC 都是登录专属），
+  错误文案点名登录专属类型；`mapping.go` 的「只比 BPS 位…唯一有行为意义的那一位」注释
+  补上「这是行/模板一致性轴，不是模板切换轴」。谓词预算因这对成对调用消掉 2 处选择器
+  而收缩（`batch.go` 6→4、`internal/repository` 28→26、全局 54→50）。
+
 ## 验证
 
 ```bash
 go test ./internal/repository -count=1
+go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 ```
 
 - **组织 owner 面（0020，P4）**：`org_invites` / `org_audit_log` 是 raw SQL 面（无 ent

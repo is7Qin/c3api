@@ -453,6 +453,18 @@ func TestSIWCLoginCreateAccountRejectsGenericCreate(t *testing.T) {
 	_, err = svc.CreateAccount(ctx, repository.AccountPatch{Name: &name, TemplateID: &siwcTpl.ID})
 	require.ErrorIs(t, err, ErrInvalidInput, "siwc 账号只能由 SIWC 登录创建")
 	require.Contains(t, err.Error(), "siwc login", "文案要指出该走 SIWC 登录（不是笼统的 BPS 提示）")
+	require.NotContains(t, err.Error(), "device login", "SIWC 的续期动作不是设备码，文案不得指向它")
+
+	// 同一围栏对 BPS 的文案必须是**原文**（spec F18 逐字）：按类型分流的唯一目的就是
+	// 不让 SIWC 的需求改写既有提示。
+	bpsTpl, err := svc.CreateTemplate(ctx, &domain.Template{
+		Name: "bps", CredentialType: credential.TypeBPS, SupportedFormats: bpsShapedFormats(),
+	})
+	require.NoError(t, err)
+	bpsName := "bps-acc"
+	_, err = svc.CreateAccount(ctx, repository.AccountPatch{Name: &bpsName, TemplateID: &bpsTpl.ID})
+	require.ErrorIs(t, err, ErrInvalidInput, "BPS 同样是登录专属类型")
+	require.Contains(t, err.Error(), "use device login to create a BPS account", "BPS 文案逐字不变")
 
 	_, total, err := svc.ListAccounts(ctx, repository.ListQuery{})
 	require.NoError(t, err)

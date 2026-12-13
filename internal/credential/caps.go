@@ -32,8 +32,8 @@ const (
 // 为什么还要拆成两张：一张 `map[Type]caps` 允许每个类型各自声明一个「账号 ext 是否可用」
 // 位，于是「通道是 static、却声称账号 ext 可用」这种自相矛盾的行在类型上是**可写**的，
 // 只能靠逐行肉眼核对。把这一列搬到 `map[Channel]…` 之后，同一通道的全部类型共用一格，
-// 矛盾状态不可表达；剩下的三列（validTplExt / supportsContinuation / loginOnly）与
-// 通道无函数关系，才是真正需要逐类型声明的东西。
+// 矛盾状态不可表达；剩下的四列（validTplExt / supportsContinuation / loginOnly /
+// oauthColumns）与通道无函数关系，才是真正需要逐类型声明的东西。
 //
 // 加列前先回答：它是否由通道唯一决定？是 ⇒ 进 channelCapsTable；否 ⇒ 进 typeCapsTable。
 //
@@ -92,6 +92,20 @@ type typeCaps struct {
 	// 消费点（service 的 CreateAccount）读 `Type.LoginOnly()`，**不得**在调用方写
 	// `t == TypeBPS || t == TypeSIWC` 的字面量分支。
 	loginOnly bool
+
+	// oauthColumns 该类型的账号凭据存在 **oauth 三列**（`codex_oauth_token` /
+	// `codex_oauth_refresh_token` / `codex_oauth_expires_at`）里，而不是 `codex_pat_key`。
+	//
+	// 它与通道**几乎**相关但不是通道投影：ChannelCodex 的 codex-pat 就是反例（同通道、
+	// 却是 pat 单列），ChannelBPS 的 bps 又是另一个通道里的 oauth 列组类型 ⇒ 只能逐
+	// 类型声明。原先的写法是 `t == TypeCodexOAuth || t == TypeBPS || t == TypeSIWC`
+	// 三元 OR 链（批量导入的凭据列分支），新增一个 oauth 列组类型时漏改会静默把 oauth
+	// 材料写进 pat 列。消费点读 `Type.UsesOAuthColumns()`。
+	//
+	// 注意它不是「能不能刷新」：轮转写回（SDK 面）只对 codex-oauth 走
+	// `AdminWriteOAuthRotationCAS`，SIWC 必须连 `codex_identity.siwc` 子树一起写
+	// （client_id 与 RT 同源）——那由 repository 的 CAS 入口区分，不读这一列。
+	oauthColumns bool
 }
 
 // typeCapsTable 是类型级事实的唯一真相：类型集合与这些列只在这里声明一次，方法只做
@@ -108,11 +122,11 @@ var typeCapsTable = map[Type]typeCaps{
 	TypeAPIKey:           {ch: ChannelStaticKey},
 	TypeResponsesSpecial: {ch: ChannelStaticKey, validTplExt: true},
 	TypeCustom:           {ch: ChannelStaticKey, validTplExt: true},
-	TypeCodexOAuth:       {ch: ChannelCodex, validTplExt: true, supportsContinuation: true},
+	TypeCodexOAuth:       {ch: ChannelCodex, validTplExt: true, supportsContinuation: true, oauthColumns: true},
 	TypeCodexPAT:         {ch: ChannelCodex, validTplExt: true, supportsContinuation: true},
 	// SIWC 是 codex 通道的**能力反例**：登录专属 + 不支持续接（平台面 store=false）。
-	TypeSIWC: {ch: ChannelCodex, validTplExt: true, loginOnly: true},
-	TypeBPS:  {ch: ChannelBPS, validTplExt: true, loginOnly: true},
+	TypeSIWC: {ch: ChannelCodex, validTplExt: true, loginOnly: true, oauthColumns: true},
+	TypeBPS:  {ch: ChannelBPS, validTplExt: true, loginOnly: true, oauthColumns: true},
 }
 
 // ChannelOf 返回该类型走的执行通道。

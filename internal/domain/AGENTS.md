@@ -9,8 +9,10 @@
   路由与模型映射、`ShallowJSON`、额度 admission 等）。
 - **不做 IO**、不持有连接/缓存、不 import service/repository/probe。
 - 探测固定结果词表：`ProbeError*` 常量是唯一来源；`ProbeContextError` 只把
-  `context.Canceled/DeadlineExceeded` 归一到固定文案，其余返回 request failed。
-  openapi 描述不是完整词表，不得作为第二份定义。
+  `context.Canceled/DeadlineExceeded` 归一到固定文案，其余返回 request failed；
+  `ProbeTokenExpiredError(t)` 是「本地过期列已过期」这条结论的**唯一文案投影**
+  （codex-oauth 与 siwc 静态探测同形、只有续期动作不同）。openapi 描述不是完整词表，
+  不得作为第二份定义。
 - 探测硬上限集中在 `domain/probe.go`：`ProbeMaxBodyBytes`（2 MiB 文本/SSE/search
   上游体）、`ProbeMaxImageResponseBytes`（8 MiB images 上游体；b64_json 正常结果
   会超过 2 MiB）、`ProbeMaxRequestBytes`（8 MiB 探测请求体）、`ProbeMaxInputLen`（8192 字节）、
@@ -109,6 +111,11 @@
   false 集合 7→8 条，与 `ProbeErrorCodexTokenExpired` 等长 47 字节，`ProbeRuleReasonMaxLen`
   口径不变）；`allowedFormats` 加 `siwc` 行；新增 `siwc_login.go`；`AccountExt.SIWCProfile`
   + `CredentialFromExt` 的 SIWC 分支。
+- 2026-12（`codex-siwc-login` P6-F3）：新增 `ProbeTokenExpiredError(t credential.Type)
+  string`——登录专属两类的过期文案投影唯一在这里（`service` 的凭据分支因此合并成一个
+  `case TypeCodexOAuth, TypeSIWC`）。返回 `string` 而不是新类型：`ProbeResult.Error`
+  是 `string`，仓内没有 `ProbeErrorCode` 这样的类型，新增它会要求调用面转换（偏离
+  任务书的 `ProbeErrorCode` 签名，理由记录在 P6 报告里）。
 
 ## 验证
 

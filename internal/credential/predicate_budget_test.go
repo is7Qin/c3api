@@ -87,14 +87,14 @@ var predicateBudgetDirs = []string{
 var predicateBudgetSites = map[string]map[string]int{
 	"internal/repository": {
 		"account_repo.go":   1,
-		"batch.go":          6,
+		"batch.go":          4,
 		"codex_write.go":    7,
 		"ext_codex_repo.go": 4,
 		"mapping.go":        6,
 		"template_repo.go":  4,
 	},
 	"internal/service": {
-		"account.go":   4,
+		"account.go":   2,
 		"ext_codex.go": 5,
 		"probe.go":     2,
 		"service.go":   2,
@@ -124,12 +124,19 @@ var predicateBudgetSites = map[string]map[string]int{
 // （`projectExtIdentity`）。同一提交把 `ext_codex_repo.go` 写面原本内联的两处 ext 类型判定
 // 收敛进 `assertExtCredentialType`（净 0），因此 repository 只净增 1。此后仍只许改小。
 //
-// 只许改小。今天的数字就是全部现状：54 处（siwc 切片把 service 的 account.go 从 5
-// 收紧到 4：创建面的「登录专属」判据改读 `credential.Type.LoginOnly()`，`IsBPS()` 的
-// 字面量分支消失；同一提交把 service ceiling 16 → 15、总数 55 → 54）。
+// 只许改小。今天的数字就是全部现状：50 处。
+//
+//   - siwc 切片：service 的 account.go 从 5 收紧到 4（创建面的「登录专属」判据改读
+//     `credential.Type.LoginOnly()`，`IsBPS()` 的字面量分支消失），service ceiling
+//     16 → 15、总数 55 → 54。
+//   - P6 修复（模板切换判据）：两处 `IsBPS() != IsBPS()` 的**成对**调用改读
+//     `LoginOnly()` ⇒ 每对消掉 2 处选择器。repository 的 batch.go 6 → 4（ceiling
+//     28 → 26）、service 的 account.go 4 → 2（ceiling 15 → 13）、总数 54 → 50。
+//     判据从「BPS 边界」变成「登录专属边界」是 spec F4 的契约对称要求：服务端不能
+//     比前端下拉过滤更弱（siwc ↔ codex-oauth 的切换必须也 400）。
 var predicateBudgetCeiling = map[string]int{
-	"internal/repository": 28,
-	"internal/service":    15,
+	"internal/repository": 26,
+	"internal/service":    13,
 	"internal/domain":     8,
 	"internal/sdkbridge":  2,
 	"internal/probe":      1,
@@ -140,7 +147,7 @@ var predicateBudgetCeiling = map[string]int{
 // 删一处调用至少要改两处：任何单边修改都在 diff 里显形，而不是静默漂移。
 //
 // 只许改小。
-const predicateBudgetTotal = 54
+const predicateBudgetTotal = 50
 
 // predicateSite 是一处谓词选择器：文件名（目录由调用方的 map 键携带）、行号、谓词名。
 type predicateSite struct {

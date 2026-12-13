@@ -3629,7 +3629,7 @@ type Template struct {
 	BaseURL   string    `json:"BaseURL"`
 	CreatedAt time.Time `json:"CreatedAt"`
 
-	// CredentialType 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点；siwc 只支持 Responses HTTP（平台面 api.openai.com/v1，账号只能由 SIWC 登录创建）。
+	// CredentialType 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点；siwc 只支持 Responses HTTP/WS（平台面 api.openai.com/v1；BPS 同形的双格式，账号只能由 SIWC 登录创建）。
 	CredentialType *TemplateCredentialType `json:"CredentialType,omitempty"`
 
 	// DeletedAt 软删除时间戳；null = 存活（列表过滤已删；GET 单个可查已删项）
@@ -3643,7 +3643,7 @@ type Template struct {
 	UpdatedAt        time.Time                     `json:"UpdatedAt"`
 }
 
-// TemplateCredentialType 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点；siwc 只支持 Responses HTTP（平台面 api.openai.com/v1，账号只能由 SIWC 登录创建）。
+// TemplateCredentialType 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点；siwc 只支持 Responses HTTP/WS（平台面 api.openai.com/v1；BPS 同形的双格式，账号只能由 SIWC 登录创建）。
 type TemplateCredentialType string
 
 // TemplateSupportedFormats defines model for Template.SupportedFormats.

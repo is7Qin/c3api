@@ -43,8 +43,9 @@ func TestCreateAccountRejectsBPSTemplate(t *testing.T) {
 	name := "bps-acc"
 	_, err = svc.CreateAccount(ctx, repository.AccountPatch{Name: &name, TemplateID: &tpl.ID})
 	require.ErrorIs(t, err, ErrInvalidInput)
-	require.Contains(t, err.Error(), "bps login flow", "文案要点明唯一合法入口，否则调用方无从修复")
-	require.Contains(t, err.Error(), "device login", "并说明该入口就是设备码登录")
+	require.Contains(t, err.Error(), "use device login to create a BPS account",
+		"BPS 文案逐字不变（spec F18 引用原文）：登录入口与称呼都不得被后来的类型顺带改写")
+	require.NotContains(t, err.Error(), "siwc", "BPS 的提示不得被 SIWC 的文案顶替")
 
 	accs, total, err := svc.ListAccounts(ctx, repository.ListQuery{})
 	require.NoError(t, err)

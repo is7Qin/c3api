@@ -40,7 +40,11 @@ type wantBehavior struct {
 	// loginOnly 是**创建面**轴（只能由专属登录流程创建）：与通道轴同样必须能分开
 	// 漂移——ChannelCodex 里 codex-oauth/codex-pat 可批量导入、siwc 只能登录创建。
 	loginOnly bool
-	group     []Type
+	// oauthColumns 是**凭据列组**轴（oauth 三列 vs `codex_pat_key`）：同样与通道轴
+	// 分开手抄——ChannelCodex 的 codex-pat 是反例（同通道、pat 单列），ChannelBPS 的
+	// bps 是另一个方向的反例（异通道、oauth 列组）。
+	oauthColumns bool
+	group        []Type
 }
 
 // typeBehaviorGolden 是 7 个类型的 13 项行为 + 身份组的手抄矩阵，也是本包**唯一的
@@ -51,31 +55,31 @@ var typeBehaviorGolden = map[Type]wantBehavior{
 	TypeAPIKey: {
 		valid: true, validTplExt: false, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
-		usesStaticKey: true, supportsContinuation: false, loginOnly: false,
+		usesStaticKey: true, supportsContinuation: false, loginOnly: false, oauthColumns: false,
 		group: []Type{TypeAPIKey},
 	},
 	TypeResponsesSpecial: {
 		valid: true, validTplExt: true, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
-		usesStaticKey: true, supportsContinuation: false, loginOnly: false,
+		usesStaticKey: true, supportsContinuation: false, loginOnly: false, oauthColumns: false,
 		group: []Type{TypeResponsesSpecial},
 	},
 	TypeCustom: {
 		valid: true, validTplExt: true, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
-		usesStaticKey: true, supportsContinuation: false, loginOnly: false,
+		usesStaticKey: true, supportsContinuation: false, loginOnly: false, oauthColumns: false,
 		group: []Type{TypeCustom},
 	},
 	TypeCodexOAuth: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
-		usesStaticKey: false, supportsContinuation: true, loginOnly: false,
+		usesStaticKey: false, supportsContinuation: true, loginOnly: false, oauthColumns: true,
 		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	TypeCodexPAT: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
-		usesStaticKey: false, supportsContinuation: true, loginOnly: false,
+		usesStaticKey: false, supportsContinuation: true, loginOnly: false, oauthColumns: false,
 		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	// SIWC：codex 通道 + **不支持续接** + 登录专属。它与上面两行的差异是本 golden
@@ -83,18 +87,18 @@ var typeBehaviorGolden = map[Type]wantBehavior{
 	TypeSIWC: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
-		usesStaticKey: false, supportsContinuation: false, loginOnly: true,
+		usesStaticKey: false, supportsContinuation: false, loginOnly: true, oauthColumns: true,
 		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	TypeBPS: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: false, isBPS: true, isRespProvider: true,
-		usesStaticKey: false, supportsContinuation: false, loginOnly: true,
+		usesStaticKey: false, supportsContinuation: false, loginOnly: true, oauthColumns: true,
 		group: []Type{TypeBPS},
 	},
 }
 
-// TestTypeBehaviorFrozen 冻结 7 个类型的 13 项行为 + 身份组。
+// TestTypeBehaviorFrozen 冻结 7 个类型的 14 项行为 + 身份组。
 //
 // 为什么断言方法而不是表本身：今天比较表，明天表和 golden 一起改就全绿——
 // 而且那样锁的是实现面，不是调用方消费面。改表若不同步改这里，diff 会落在两种形状上
@@ -115,6 +119,7 @@ func TestTypeBehaviorFrozen(t *testing.T) {
 		require.Equal(t, w.usesStaticKey, typ.UsesStaticKey(), "%q.UsesStaticKey", typ)
 		require.Equal(t, w.supportsContinuation, typ.SupportsContinuation(), "%q.SupportsContinuation", typ)
 		require.Equal(t, w.loginOnly, typ.LoginOnly(), "%q.LoginOnly", typ)
+		require.Equal(t, w.oauthColumns, typ.UsesOAuthColumns(), "%q.UsesOAuthColumns", typ)
 		require.Equal(t, w.group, typ.IdentityGroup(), "%q.IdentityGroup：身份组决定账号查重作用域，不能按名称猜", typ)
 	}
 }
@@ -266,14 +271,16 @@ func TestCapsTablesSplitByAxis(t *testing.T) {
 //
 // S3b 拆两表后，这条的替代品**不是**又一条跨列不变量，而是结构：validAcctExt 已搬进
 // `map[Channel]channelCaps`，「通道是 static、却声明账号 ext 可用」在类型上不可表达
-// （见 TestCapsTablesSplitByAxis）；剩下三列（ch / validTplExt /
-// supportsContinuation）之间仍然没有函数关系，不复活那条断言。
+// （见 TestCapsTablesSplitByAxis）；剩下的列（ch / validTplExt /
+// supportsContinuation / loginOnly / oauthColumns）之间仍然没有函数关系，不复活那条
+// 断言（例如 codex-pat 与 codex-oauth 同通道、同 validTplExt，却一个 pat 单列、一个
+// oauth 三列）。
 //
 // 代价与接受理由：**golden 是唯一的跨类型锁**——表与 golden 被同步改错时不再有第二
 // 把锁。补偿它的是 TestPredicatesOnUnknownType：那条锁的是表外语义（golden 不覆盖
 // 的维度），恰是通道派生最容易翻车的地方。
 
-// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**9 个布尔谓词全部必须
+// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**10 个布尔谓词全部必须
 // false**——逐谓词显式枚举，不写「全部谓词」的模糊断言。
 //
 // 为什么单独锁：拆表后通道轴谓词仍全部由 typeCapsTable 的 ch 派生，而 ChannelOf 的零值
@@ -282,6 +289,8 @@ func TestCapsTablesSplitByAxis(t *testing.T) {
 // UsesStaticKey() 对非法类型从 false 翻成 true；而 service/account.go:45,221 拿它决定
 // upstream_key 是否必填，**没有** Valid() 前置守卫，是真实的行为变化。LoginOnly 同一条
 // 契约：表外类型一旦被判成「登录专属」，通用创建面会对未知类型给出错误的 400 文案。
+// UsesOAuthColumns 同理：表外类型一旦被判成「oauth 列组」，批量导入会把 oauth 材料写进
+// `codex_pat_key`（或反过来把 pat 写进 oauth 三列），而两侧都不报错。
 // golden 只覆盖表内 7 个类型，抓不到这一类。
 func TestPredicatesOnUnknownType(t *testing.T) {
 	predicates := []struct {
@@ -297,6 +306,7 @@ func TestPredicatesOnUnknownType(t *testing.T) {
 		{"UsesStaticKey", Type.UsesStaticKey},
 		{"SupportsContinuation", Type.SupportsContinuation},
 		{"LoginOnly", Type.LoginOnly},
+		{"UsesOAuthColumns", Type.UsesOAuthColumns},
 	}
 	for _, unknown := range []Type{"", "bogus", "codex_oauth"} {
 		for _, p := range predicates {
