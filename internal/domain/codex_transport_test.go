@@ -104,3 +104,47 @@ func TestCodexResponsesTransportAllowedForBPS(t *testing.T) {
 	require.True(t, CodexResponsesTransportWS.AllowedFor(credential.TypeBPS))
 	require.False(t, CodexResponsesTransport("WS").AllowedFor(credential.TypeBPS))
 }
+
+// TestCodexResponsesTransportAllowedForSIWC 钉死 SIWC 账号的 HTTP→WS 车道：
+// `siwc` 与 codex-oauth/codex-pat 一样经过 Responses 出站传输面，因此 "ws" 与
+// "http" 都必须被放行（SIWC 的上游是 OpenAI 平台面，但**通道**仍是 codex）。
+//
+// 判据是「通道 = codex」，**不是**「类型名以 codex 开头」，也不是任何按字面量
+// 拼的类型清单：`credential.TypeSIWC` 的值是 "siwc"，任何写成
+// `strings.HasPrefix(string(ct), "codex")` 或 `ct == TypeCodexOAuth || ct == TypeCodexPAT`
+// 的实现都会把 SIWC 的 WS 车道关掉——那在编译期完全合法，线上只表现为"模板保存
+// 报 400"或"两条实验臂都落 http"（读数一致地看不出差别）。所以本用例只读
+// `AllowedFor` 这个公开判据，不复制判据本身，并在第一步就把"通道是 codex"钉住，
+// 让失败点直接指向结论而不是某个 OR 链。
+func TestCodexResponsesTransportAllowedForSIWC(t *testing.T) {
+	// 判据（不是类型名）：SIWC 的通道必须是 codex，且 IsCodex 就是 AllowedFor 的输入。
+	require.Equal(t, credential.ChannelCodex, credential.ChannelOf(credential.TypeSIWC),
+		"siwc 必须落在 codex 通道（AllowedFor 的唯一正向判据）")
+	require.True(t, credential.TypeSIWC.IsCodex(), "siwc.IsCodex() 必须为真（通道投影，非类型名匹配）")
+
+	// 正向：两个非空值都放行，空值（未配置）也放行。
+	require.True(t, CodexResponsesTransportDefault.AllowedFor(credential.TypeSIWC),
+		"siwc 接受空值（未配置 = 默认 http）")
+	require.True(t, CodexResponsesTransportHTTP.AllowedFor(credential.TypeSIWC),
+		"siwc 接受显式 http")
+	require.True(t, CodexResponsesTransportWS.AllowedFor(credential.TypeSIWC),
+		"siwc 接受 ws（账号的 HTTP→WS 车道）")
+
+	// 值域校验先于类型判定：非法字面量对 siwc 仍不放行（新增类型不放松 fail-closed）。
+	for _, bad := range []CodexResponsesTransport{"WS", "websocket", " "} {
+		require.False(t, bad.AllowedFor(credential.TypeSIWC),
+			"siwc 不接受非法字面量 %q（值域校验先行）", string(bad))
+	}
+
+	// 反向：静态 Key 通道的三个类型对 ws/http 恒 false（空值仍放行）。
+	// TestCodexResponsesTransportAllowedForNonCodex 是这条清单的既有主人，此处
+	// 重述是为了让「SIWC 放行」与「静态通道不放行」成对出现——只钉正向的话，
+	// 把 AllowedFor 改成恒 true 那种退化会静默通过。
+	for _, ct := range []credential.Type{
+		credential.TypeAPIKey, credential.TypeCustom, credential.TypeResponsesSpecial,
+	} {
+		require.True(t, CodexResponsesTransportDefault.AllowedFor(ct), "%s 接受空值（未配置）", ct)
+		require.False(t, CodexResponsesTransportWS.AllowedFor(ct), "%s 不接受 ws", ct)
+		require.False(t, CodexResponsesTransportHTTP.AllowedFor(ct), "%s 不接受显式 http", ct)
+	}
+}
