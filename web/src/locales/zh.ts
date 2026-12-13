@@ -699,7 +699,7 @@ export default {
       "done": "登录成功，账号已写入号池",
       "doneEmail": "登录成功：{{email}} 已写入号池",
       "denied": "你在授权页拒绝了本次登录",
-      "errorInvalidCallback": "回调链接无效（可能已过期或已用过）。请重新打开授权页，复制新的回调链接。",
+      "errorInvalidCallback": "回调链接不合法（形状或 state 不匹配）。服务端未消费授权码——修正链接后可重试，或重新打开授权页复制新的回调链接。",
       "errorUpstream": "上游拒绝了本次请求。若反复出现，请确认该 ChatGPT 账号已开启「计划用量」授权后再试。",
       "errorUnavailable": "本部署未启用 SIWC 登录，请联系管理员。",
       "errorGeneric": "登录失败，请重试",
