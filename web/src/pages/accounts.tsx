@@ -24,6 +24,7 @@ import {
   proxySelectValue,
 } from '@/lib/account-proxy'
 import { isCooling } from '@/lib/account-health'
+import { isSIWCCredentialType } from '@/lib/siwc-login'
 import {
   assertCreate,
   defaults,
@@ -83,9 +84,14 @@ type AccountConfigPatch = components['schemas']['AccountConfigPatch']
 type AccountExt = components['schemas']['AccountExt']
 type Group = components['schemas']['Group']
 
-// codex 生态账号（AccountExt 仅支持 codex-oauth/codex-pat）：凭据走扩展配置，列表上游 key 不承载凭据
-const isCodexTemplate = (a: AccountView) =>
-  a.Template?.CredentialType === 'codex-oauth' || a.Template?.CredentialType === 'codex-pat'
+// 两种判据必须分开（spec codex-siwc-login §4.2）：
+// - **端点/凭据形态**（isCodexCt）：codex-oauth / codex-pat / siwc 都是「凭据不在
+//   account.upstream_key、BaseURL 由 SDK 拥有」的 Codex 平台面类型；
+// - **account_ext 写面**（isCodexExtCt）：只有 oauth/pat 的 ext 行存凭据。SIWC 的凭据
+//   只由登录流程产生，通用写面会带上 credential_type=siwc + 空 token ⇒ 后端 400，
+//   因此扩展配置入口与链式 ext 写都必须按 isCodexExtCt 判，不能按 isCodexCt。
+const isCodexExtCt = (ct?: string | null) => ct === 'codex-oauth' || ct === 'codex-pat'
+const isCodexTemplate = (a: AccountView) => isCodexExtCt(a.Template?.CredentialType)
 
 // —— 列设置（logs 同款模式）：可隐藏列 + localStorage 持久化；usage 列懒加载——
 // 隐藏选择持久化（accounts-hidden-columns）；勾选/ID/操作恒显。
@@ -251,7 +257,9 @@ function toLocalDT(iso: string): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
-function isCodexCt(ct?: string | null) { return ct === 'codex-oauth' || ct === 'codex-pat' }
+// Codex 平台面类型：凭据不在 upstream_key、BaseURL 由 SDK 拥有（oauth/pat/siwc）。
+// SIWC 在这里必须为真——否则编辑一个 siwc 账号会渲染出 Upstream Key 输入框。
+function isCodexCt(ct?: string | null) { return isCodexExtCt(ct) || isSIWCCredentialType(ct) }
 function isBpsCt(ct?: string | null) { return ct === 'bps' }
 // 只有这三类把上游 Key 存进 account.upstream_key；codex/bps 的凭据在 account_ext，
 // 账号行必须保持 upstream_key 为空（BPS 非空会被 service 直接拒绝）。
@@ -340,8 +348,12 @@ export default function Accounts() {
   const templatesQ = useQuery({ queryKey: ['templates'], queryFn: () => api.listTemplates({ limit: 100 }) })
   // 稳定引用：未加载时的 [] 不能每帧换身份（batchTplCtx 的 useMemo 依赖它）
   const templates = useMemo(() => templatesQ.data?.rows ?? [], [templatesQ.data])
-  // Shared device login accepts Codex OAuth and BPS templates.
-  const hasLoginTemplates = useMemo(() => templates.some(tp => deviceLoginProvider(tp.CredentialType) !== null), [templates])
+  // Shared login accepts Codex OAuth / BPS device-code templates and SIWC templates
+  // (SIWC 是两段式授权，但入口是同一个「登录」按钮）。
+  const hasLoginTemplates = useMemo(
+    () => templates.some(tp => deviceLoginProvider(tp.CredentialType) !== null || isSIWCCredentialType(tp.CredentialType)),
+    [templates],
+  )
   const groupsQ = useQuery({ queryKey: ['groups'], queryFn: () => api.listGroups({ limit: 100 }) })
   const groups = groupsQ.data?.rows ?? []
   // 分组筛选的选项：复用上面这一份分组查询（不新开请求）；空列表仍有「全部/未分组」。
@@ -653,9 +665,16 @@ export default function Accounts() {
     () => selected.length > 0 && selected.every(id => isBpsCt(batchCtOf(rows.find(r => r.ID === id)))),
     [selected, rows, batchCtOf],
   )
+  // SIWC 同理（spec codex-siwc-login）：siwc 账号的凭据只能由登录流程写入，
+  // 把别的账号批量换到 siwc 模板会留下「模板说 siwc、ext 里还是旧 oauth/pat」的行。
+  const batchAllSiwc = useMemo(
+    () => selected.length > 0 && selected.every(id => isSIWCCredentialType(batchCtOf(rows.find(r => r.ID === id)))),
+    [selected, rows, batchCtOf],
+  )
   const batchTemplateChoices = useMemo(
-    () => templates.filter(tp => isBpsCt(tp.CredentialType) === batchAllBps),
-    [templates, batchAllBps],
+    () => templates.filter(tp => isBpsCt(tp.CredentialType) === batchAllBps)
+      .filter(tp => isSIWCCredentialType(tp.CredentialType) === batchAllSiwc),
+    [templates, batchAllBps, batchAllSiwc],
   )
   // 「清空分组」只由 []（明确的空集合）表达；选了具体分组时勾选框必须是未勾选
   // （否则文案说「清空」、实际是替换，用户取消勾选还会把变更丢掉）。
@@ -845,7 +864,9 @@ export default function Accounts() {
       // 有效凭据（未改模板时以嵌入 Template 为准；未解析 = fail-closed 视为 codex）
       const ct = effectiveSelCt
       const saveCodexExt = async (id: number) => {
-        if (!(id && isCodexCt(ct))) return
+        // 只有 oauth/pat 的 ext 行存凭据：SIWC 账号的凭据来自登录流程，这里必须
+        // 早退（否则 PUT 会带上 credential_type=siwc + 空 token ⇒ 后端 400）。
+        if (!(id && isCodexExtCt(ct))) return
         const cur = extEcho.data
         const extBody: AccountExt = {
           account_id: id,
@@ -987,8 +1008,8 @@ export default function Accounts() {
     // 只有静态 key 类型要求 upstream_key；codex/bps 的凭据在 account_ext，
     // 账号行必须为空（BPS 非空会被 service 拒绝）。判据与按钮完全一致。
     if (usesStaticKeyCt(ct) && !view.upstream_key.trim()) return
-    // BPS 账号只能由共享设备码登录创建（service 拒绝通用 create）。
-    if (!editing && isBpsCt(ct)) return
+    // BPS / SIWC 账号只能由登录流程创建（service 拒绝通用 create）。
+    if (!editing && (isBpsCt(ct) || isSIWCCredentialType(ct))) return
     save.mutate()
   }
 
@@ -1076,17 +1097,21 @@ export default function Accounts() {
   const isSelCodex = isCodexCt(effectiveSelCt) || isSelUnresolved
   // 固定端点类型（codex/bps）：BaseURL 由 SDK 拥有，控件隐藏、保存落 null
   const isSelFixedEndpoint = isCodexCt(effectiveSelCt) || isBpsCt(effectiveSelCt) || isSelUnresolved
-  // 模板切换不得跨 BPS 边界：两边的账号行结构不同（凭据在 ext、端点归 SDK），
-  // 跨边界切换会留下与模板矛盾的 ext 行（批量面已同样拒绝）。新建走同一判据：
-  // BPS 只能由共享登录创建，通用新建不提供 BPS 模板。
+  // 模板切换不得跨 BPS / SIWC 边界：两边的账号行结构不同（凭据在 ext 或由登录
+  // 流程写入、端点归 SDK），跨边界切换会留下与模板矛盾的 ext 行（批量面已同样
+  // 拒绝）。新建走同一判据：BPS/SIWC 只能由登录流程创建，通用新建不提供这些模板。
   const templateChoices = useMemo(() => {
     // 编辑时以「账号真实模板」为准（列表行可能没有内嵌 Template，按 TemplateID 回查）。
     const editingCt = editing
       ? ((editing.Template?.CredentialType as string | undefined) ?? (templates.find(tp => tp.ID === editing.TemplateID)?.CredentialType as string | undefined))
       : undefined
     return templates.filter(tp => isBpsCt(tp.CredentialType) === isBpsCt(editingCt))
+      .filter(tp => isSIWCCredentialType(tp.CredentialType) === isSIWCCredentialType(editingCt))
   }, [templates, editing])
-  const creatableTemplateCount = useMemo(() => templates.filter(tp => !isBpsCt(tp.CredentialType)).length, [templates])
+  const creatableTemplateCount = useMemo(
+    () => templates.filter(tp => !isBpsCt(tp.CredentialType)).filter(tp => !isSIWCCredentialType(tp.CredentialType)).length,
+    [templates],
+  )
   // 切模板**不碰** base_url 草稿（codex 约束在投影期施加：保存时落 null，
   // 切回非 codex 时输入框仍显示原值，用户没表态就不写）。
 
@@ -1417,7 +1442,7 @@ export default function Accounts() {
                   {templateChoices.map(tp => <SelectItem key={tp.ID} value={String(tp.ID)} label={tp.Name ?? `#${tp.ID}`}>{tp.Name ?? `#${tp.ID}`}</SelectItem>)}
                 </SelectContent>
               </Select>
-              {isCodexCt(effectiveSelCt) && (
+              {isCodexExtCt(effectiveSelCt) && (
                 <p className="text-xs text-muted-foreground">{t('accounts.ext.credHint')}</p>
               )}
             </div>
@@ -1485,6 +1510,18 @@ export default function Accounts() {
                   />
                 </div>
               </div>
+            ) : isSIWCCredentialType(effectiveSelCt) ? (
+              <div className="space-y-1.5">
+                <Label>{t('accounts.ext.credentialType')}</Label>
+                <div className="flex items-center gap-2">
+                  {/* 只读徽标：SIWC 凭据由「登录」流程写入账号行，表单里没有任何可编辑
+                      的凭据字段（编辑时保留原值，保存不碰 account_ext）。 */}
+                  <Badge variant="outline" className="font-mono">SIWC</Badge>
+                  <span className="text-xs text-muted-foreground">
+                    {editing ? t('accounts.siwcCredentialsHint') : t('accounts.siwcCreateHint')}
+                  </span>
+                </div>
+              </div>
             ) : isBpsCt(effectiveSelCt) ? (
               <p className="text-xs text-muted-foreground">
                 {editing ? t('accounts.bpsCredentialsHint') : t('accounts.bpsCreateHint')}
@@ -1495,7 +1532,9 @@ export default function Accounts() {
                 <Input id="acc-key" type="password" value={view.upstream_key} placeholder="sk-..." onChange={e => update('upstream_key', e.target.value)} />
               </div>
             )}
-            {isCodexCt(effectiveSelCt) && (
+            {/* codex_account_id 只属于 ext 凭据行（oauth/pat 手填）；SIWC 的账号 id 由
+                登录流程从 id_token 取回，不在这里手填。 */}
+            {isCodexExtCt(effectiveSelCt) && (
               <div className="space-y-1.5">
                 <Label htmlFor="acc-account-id">{t('accounts.ext.accountId')}</Label>
                 <Input
@@ -1509,7 +1548,13 @@ export default function Accounts() {
             {/* Codex 不可配置 BaseURL：控件隐藏，约束在投影期施加（保存时落 null）；
                 切回非 codex 时草稿仍在，用户没表态就不写 */}
             {isSelFixedEndpoint ? (
-              <p className="text-xs text-muted-foreground">{isBpsCt(effectiveSelCt) ? t('accounts.bpsBaseUrlHidden') : t('accounts.baseUrlCodexHidden')}</p>
+              <p className="text-xs text-muted-foreground">
+                {isBpsCt(effectiveSelCt)
+                  ? t('accounts.bpsBaseUrlHidden')
+                  : isSIWCCredentialType(effectiveSelCt)
+                    ? t('accounts.siwcBaseUrlHidden')
+                    : t('accounts.baseUrlCodexHidden')}
+              </p>
             ) : (
               <div className="space-y-1.5">
                 <Label htmlFor="acc-base-url">Base URL</Label>
@@ -1625,6 +1670,8 @@ export default function Accounts() {
                 (effectiveSelCt === 'codex-pat' && !codexFields.codex_pat_key.trim()) ||
                 (usesStaticKeyCt(effectiveSelCt) && !view.upstream_key.trim()) ||
                 (!editing && isBpsCt(effectiveSelCt)) ||
+                // SIWC 账号也只能由登录流程创建（service 拒绝通用 create）。
+                (!editing && isSIWCCredentialType(effectiveSelCt)) ||
                 // 分组回显未到不再阻塞保存：写入侧「没表态 = 不发键」，不会清空。
                 // codex 编辑时 ext 回显未到先禁用保存：echo 行 cur 为 undefined
                 // 会使 account id 回退到 null，PUT 全列更新将清空已存值。

@@ -247,6 +247,15 @@ export class ApiClient {
   )
   completeCodexDeviceLogin = (b: components['schemas']['CodexDeviceLoginCompleteBody'] & DeviceLoginCompleteFields) =>
     this.request<components['schemas']['CodexDeviceLoginResult']>('/accounts/codex-device-login/complete', { method: 'POST', body: JSON.stringify(b) })
+  // —— SIWC 登录（Sign in with ChatGPT，spec codex-siwc-login §4.2）——
+  // 与设备码登录**不同**：两段式（发起拿授权页 URL + 待授权状态 → 用户在新窗口授权
+  // → 把浏览器地址栏的回调链接粘回来换码）。服务端不存登录会话：`pending` 由浏览器
+  // 持有并原样回传，因此 start 的响应就是 complete 的入参来源。
+  // 两个 API base 共用这一对相对路径（'/api/admin' ↔ '/api/user/supplier'）。
+  startCodexSIWCLogin = (b: components['schemas']['SIWCLoginStart']) =>
+    this.request<components['schemas']['SIWCLoginResult']>('/accounts/codex-siwc-login', { method: 'POST', body: JSON.stringify(b) })
+  completeCodexSIWCLogin = (b: components['schemas']['SIWCLoginCompleteBody']) =>
+    this.request<components['schemas']['SIWCLoginResult']>('/accounts/codex-siwc-login/complete', { method: 'POST', body: JSON.stringify(b) })
   // —— 规则 ——
   listRules = (p?: { enabled?: boolean }) => this.request<components['schemas']['RuleListResponse']>('/rules', { params: toQuery(p) })
   createRule = (b: components['schemas']['RuleCreate']) => this.request<components['schemas']['Rule']>('/rules', { method: 'POST', body: JSON.stringify(b) })

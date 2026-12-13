@@ -31,6 +31,7 @@ import {
   type RequestPatchForm,
   type TemplateRequestPatch,
 } from '@/lib/template-extensions'
+import { isSIWCCredentialType } from '@/lib/siwc-login'
 import { BatchBar } from '@/components/batch-bar'
 import { commaList, formatDateTime, truncate } from '@/components/fmt'
 import { ModelListInput } from '@/components/model-list-input'
@@ -80,13 +81,18 @@ const FORMAT_LABELS: Record<TemplateFormat, string> = {
 const FORMATS = Object.keys(FORMAT_LABELS) as TemplateFormat[]
 
 // 凭据类型（模板级：一个模板 = 一种号池，账号继承）
-const CREDENTIAL_TYPES: TemplateCredentialType[] = ['api_key', 'responses-special', 'codex-oauth', 'codex-pat', 'bps', 'custom']
+const CREDENTIAL_TYPES: TemplateCredentialType[] = ['api_key', 'responses-special', 'codex-oauth', 'codex-pat', 'bps', 'siwc', 'custom']
 // Type-specific SDK formats. BPS deliberately excludes Images/Search: its login
 // and data plane are Responses HTTP/WS only in this UI contract.
 const ECO_CREDENTIAL_TYPES: TemplateCredentialType[] = ['responses-special', 'codex-oauth', 'codex-pat']
 const ECO_FORMATS: TemplateFormat[] = ['openai-responses', 'openai-responses-ws', 'openai-images', 'openai-search']
 const BPS_FORMATS: TemplateFormat[] = ['openai-responses', 'openai-responses-ws']
 const isBPSCredential = (credentialType?: string | null): credentialType is 'bps' => credentialType === 'bps'
+// SIWC（Sign in with ChatGPT）与 BPS 同款白名单（后端 domain.allowedFormats 的 siwc 行：
+// Responses HTTP/WS 两支）；跑在 OpenAI 平台面固定端点，账号只能由 SIWC 登录创建
+// （credential_type 是 loginOnly 类型 ⇒ 通用创建面 400）。
+const SIWC_FORMATS: TemplateFormat[] = ['openai-responses', 'openai-responses-ws']
+const isSIWCCredential = (credentialType?: string | null): boolean => isSIWCCredentialType(credentialType)
 // 有 template_ext 行的类型（后端 ValidTemplateExt）：api_key 没有 ext 行，其余都有。
 // 扩展配置按钮与主表单链式写都用它——BPS 也要能打开弹窗配置出站传输。
 const hasTemplateExt = (credentialType?: string | null): boolean => credentialType != null && credentialType !== 'api_key'
@@ -97,6 +103,9 @@ const CREDENTIAL_BADGE_STYLES: Partial<Record<TemplateCredentialType, string>> =
   'codex-oauth': 'bg-sky-500/10 text-sky-600 dark:bg-sky-400/10 dark:text-sky-400',
   'codex-pat': 'bg-amber-500/10 text-amber-600 dark:bg-amber-400/10 dark:text-amber-400',
   bps: 'bg-emerald-500/10 text-emerald-600 dark:bg-emerald-400/10 dark:text-emerald-400',
+  // SIWC 与 BPS 同为「登录型」凭据（loginOnly），但视觉上必须能分开：
+  // 两者的账号都来自登录流程，看错模板 = 选错号池。
+  siwc: 'bg-rose-500/10 text-rose-600 dark:bg-rose-400/10 dark:text-rose-400',
 }
 
 type MappingMode = components['schemas']['ModelMappingEntry']['mode']
@@ -169,7 +178,7 @@ function toForm(t: Template): FormState {
   const ct = t.CredentialType ?? ''
   return {
     name: t.Name ?? '',
-    base_url: isCodexCredential(ct) || isBPSCredential(ct) ? '' : (t.BaseURL ?? ''),
+    base_url: isCodexCredential(ct) || isBPSCredential(ct) || isSIWCCredential(ct) ? '' : (t.BaseURL ?? ''),
     credential_type: ct,
     supported_formats: [...(t.SupportedFormats ?? [])],
     modelsText: (t.Models ?? []).join(', '),
@@ -232,7 +241,7 @@ function toBody(f: FormState): TemplateCreate {
   const ct = (f.credential_type || 'api_key') as string
   return {
     name: f.name.trim(),
-    base_url: isCodexCredential(ct) || isBPSCredential(ct) ? '' : f.base_url.trim(),
+    base_url: isCodexCredential(ct) || isBPSCredential(ct) || isSIWCCredential(ct) ? '' : f.base_url.trim(),
     credential_type: ct as TemplateCreate['credential_type'],
     supported_formats: f.supported_formats,
     models: splitList(f.modelsText),
@@ -425,8 +434,14 @@ function FormFields({
             <p className="text-xs text-muted-foreground">{t('templates.baseUrlOptional')}</p>
           </div>
         )
-      ) : isCodexCredential(form.credential_type) || isBPSCredential(form.credential_type) ? (
-        <p className="text-xs text-muted-foreground">{isBPSCredential(form.credential_type) ? t('templates.baseUrlBPSHidden') : t('templates.baseUrlCodexHidden')}</p>
+      ) : isCodexCredential(form.credential_type) || isBPSCredential(form.credential_type) || isSIWCCredential(form.credential_type) ? (
+        <p className="text-xs text-muted-foreground">
+          {isBPSCredential(form.credential_type)
+            ? t('templates.baseUrlBPSHidden')
+            : isSIWCCredential(form.credential_type)
+              ? t('templates.baseUrlSIWCHidden')
+              : t('templates.baseUrlCodexHidden')}
+        </p>
       ) : (
         <div className="space-y-1.5">
           <Label htmlFor="tpl-base">BaseURL</Label>
@@ -451,14 +466,17 @@ function FormFields({
             onValueChange={v => setForm(f => {
               const isCodex = isCodexCredential(v)
               const isBPS = isBPSCredential(v)
-              if (!isBPS && !ECO_CREDENTIAL_TYPES.includes(v as TemplateCredentialType)) return { ...f, credential_type: v, base_url: f.base_url }
-              const allowed = isBPS ? BPS_FORMATS : ECO_FORMATS
+              const isSIWC = isSIWCCredential(v)
+              if (!isBPS && !isSIWC && !ECO_CREDENTIAL_TYPES.includes(v as TemplateCredentialType)) return { ...f, credential_type: v, base_url: f.base_url }
+              const allowed = isBPS ? BPS_FORMATS : isSIWC ? SIWC_FORMATS : ECO_FORMATS
               const supported_formats = f.supported_formats.filter(x => allowed.includes(x))
               const format_models = f.format_models.filter(r => allowed.includes(r.format))
               return {
                 ...f,
                 credential_type: v,
-                base_url: isCodex || isBPS ? '' : f.base_url,
+                // SIWC 也跑固定端点（后端 validateTemplate 对 IsCodex() 拒绝非空
+                // BaseURL ⇒ 一律清空，与 codex/bps 同款处理）。
+                base_url: isCodex || isBPS || isSIWC ? '' : f.base_url,
                 supported_formats: supported_formats.length ? supported_formats : [...allowed],
                 format_models,
               }
@@ -473,6 +491,8 @@ function FormFields({
           </Select>
           {isBPSCredential(form.credential_type) ? (
             <p className="text-xs text-muted-foreground">{t('templates.bpsFormatHint')}</p>
+          ) : isSIWCCredential(form.credential_type) ? (
+            <p className="text-xs text-muted-foreground">{t('templates.siwcFormatHint')}</p>
           ) : ECO_CREDENTIAL_TYPES.includes(form.credential_type as TemplateCredentialType) && (
             <p className="text-xs text-muted-foreground">{t('templates.ecoFormatHint')}</p>
           )}
@@ -673,7 +693,7 @@ function FormFields({
       <div className="space-y-1.5">
         <Label>{t('templates.supportedFormatsLabel')}</Label>
         <div className="flex flex-wrap gap-1.5">
-          {(isBPSCredential(form.credential_type) ? BPS_FORMATS : ECO_CREDENTIAL_TYPES.includes(form.credential_type as TemplateCredentialType) ? ECO_FORMATS : FORMATS).map(f => {
+          {(isBPSCredential(form.credential_type) ? BPS_FORMATS : isSIWCCredential(form.credential_type) ? SIWC_FORMATS : ECO_CREDENTIAL_TYPES.includes(form.credential_type as TemplateCredentialType) ? ECO_FORMATS : FORMATS).map(f => {
             const on = form.supported_formats.includes(f)
             return (
               <Button
@@ -892,7 +912,7 @@ export default function Templates() {
     return selected.some(id => {
       const t = rows.find(r => r.ID === id)
       if (!t) return true
-      return isCodexCredential(t.CredentialType as string) || isBPSCredential(t.CredentialType as string)
+      return isCodexCredential(t.CredentialType as string) || isBPSCredential(t.CredentialType as string) || isSIWCCredential(t.CredentialType as string)
     })
   }, [selected, rows])
   useEffect(() => {

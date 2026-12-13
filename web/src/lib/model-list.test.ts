@@ -234,8 +234,8 @@ describe('filterModelList：大小写不敏感子串、保序、空词原样返�
 })
 
 describe('canFetchUpstreamModels：静态通道恰好三个类型', () => {
-  // 与 templates.tsx 的 CREDENTIAL_TYPES 同一份六值列表（下方形状断言钉住数组本体）。
-  const CREDENTIAL_TYPES = ['api_key', 'responses-special', 'codex-oauth', 'codex-pat', 'bps', 'custom']
+  // 与 templates.tsx 的 CREDENTIAL_TYPES 同一份七值列表（下方形状断言钉住数组本体）。
+  const CREDENTIAL_TYPES = ['api_key', 'responses-special', 'codex-oauth', 'codex-pat', 'bps', 'siwc', 'custom']
 
   it('三真：api_key / responses-special / custom', () => {
     for (const ct of ['api_key', 'responses-special', 'custom']) {
@@ -243,13 +243,13 @@ describe('canFetchUpstreamModels：静态通道恰好三个类型', () => {
     }
   })
 
-  it('三假：codex-oauth / codex-pat / bps（凭据在 ext，需要交换流程）', () => {
-    for (const ct of ['codex-oauth', 'codex-pat', 'bps']) {
+  it('四假：codex-oauth / codex-pat / bps / siwc（凭据在 ext 或由登录产生）', () => {
+    for (const ct of ['codex-oauth', 'codex-pat', 'bps', 'siwc']) {
       assert.equal(canFetchUpstreamModels(ct), false, `${ct} 拿不到可直接请求的 bearer，必须为假`)
     }
   })
 
-  it('六个值里恰好三个为真（多一个就说明判据集合被放宽）', () => {
+  it('七个值里恰好三个为真（多一个就说明判据集合被放宽）', () => {
     assert.deepEqual(CREDENTIAL_TYPES.filter(canFetchUpstreamModels), ['api_key', 'responses-special', 'custom'])
   })
 
@@ -479,11 +479,11 @@ describe('静态通道判据在生产源码里恰好一处（形状）', () => {
     assert.match(accounts, /const usesStaticKeyCt = canFetchUpstreamModels/)
   })
 
-  it('templates.tsx 的六值 CREDENTIAL_TYPES 仍在此处（上面单测的六值清单依托它）', () => {
+  it('templates.tsx 的七值 CREDENTIAL_TYPES 仍在此处（上面单测的七值清单依托它）', () => {
     const groups = literalGroups(page)
-    const six = groups.find(g => sameSet(g, ['api_key', 'responses-special', 'codex-oauth', 'codex-pat', 'bps', 'custom']))
-    assert.ok(six, 'templates.tsx 的 CREDENTIAL_TYPES 六值数组不见了（凭据类型的 UI 集合是它）')
-    assert.equal(six.length, 6)
+    const seven = groups.find(g => sameSet(g, ['api_key', 'responses-special', 'codex-oauth', 'codex-pat', 'bps', 'siwc', 'custom']))
+    assert.ok(seven, 'templates.tsx 的 CREDENTIAL_TYPES 七值数组不见了（凭据类型的 UI 集合是它）')
+    assert.equal(seven.length, 7)
   })
 })
 
