@@ -116,6 +116,10 @@
   `case TypeCodexOAuth, TypeSIWC`）。返回 `string` 而不是新类型：`ProbeResult.Error`
   是 `string`，仓内没有 `ProbeErrorCode` 这样的类型，新增它会要求调用面转换（偏离
   任务书的 `ProbeErrorCode` 签名，理由记录在 P6 报告里）。
+- 2026-12（`codex-siwc-login` P6e）：新增 `probe_token_expired_test.go` 的
+  `TestProbeTokenExpiredProjection`——钉住 `ProbeTokenExpiredError` 的**分支形状**
+  （只有 `siwc` 走自己那句；codex-oauth / codex-pat 与表外类型都落 codex 文案）与
+  两句文案等长 47 字节这个前提（`ProbeRuleReasonMaxLen` 的最长一条口径）。
 
 ## 验证
 

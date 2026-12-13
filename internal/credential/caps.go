@@ -70,7 +70,7 @@ const FaceBoundaryHint = "static-key / codex backend / BPS / SIWC platform"
 // 为什么还要拆成两张：一张 `map[Type]caps` 允许每个类型各自声明一个「账号 ext 是否可用」
 // 位，于是「通道是 static、却声称账号 ext 可用」这种自相矛盾的行在类型上是**可写**的，
 // 只能靠逐行肉眼核对。把这一列搬到 `map[Channel]…` 之后，同一通道的全部类型共用一格，
-// 矛盾状态不可表达；剩下的四列（validTplExt / supportsContinuation / loginOnly /
+// 矛盾状态不可表达；剩下的五列（face / validTplExt / supportsContinuation / loginOnly /
 // oauthColumns）与通道无函数关系，才是真正需要逐类型声明的东西。
 //
 // 加列前先回答：它是否由通道唯一决定？是 ⇒ 进 channelCapsTable；否 ⇒ 进 typeCapsTable。

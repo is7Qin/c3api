@@ -149,14 +149,16 @@
   完成（生成物字段名是 `Id`/`Uri`）；隐式转换会在字段集合变化时静默丢数据。
 - 响应形状：发起 = `{authorize_url, pending}`（**没有** `status`）；完成 = 三态共用
   `SIWCLoginResult`（`status` 恒非空）。`authorized` 才带账号字段；`reauth_required`
-  带新 `authorize_url` + 新 pending；`denied` 只有 `status`。
+  带新 `authorize_url` + 新 pending；`denied` 时只有 `status` 有意义，其余账号字段为
+  `null`（openapi 四列 nullable，前端也只读 `status`）。
 - **凭据边界**：`callback_url`（含一次性 code）与 `pending.verifier` 只搬运，
   不写日志、不进错误文案、不回显；错误由 `httpface.WriteServiceErr` 归一成固定文案。
 - 空请求体容忍（`io.EOF`）只针对发起端点：`template_id` 缺失由 service 归 400。
-- **用例名是门禁契约**（P6-F5）：三个 SIWC 用例叫 `TestSIWCLoginStart` /
-  `TestSIWCLoginComplete` / `TestSIWCLoginUnavailable`，验收命令
-  `-run 'TestSIWCLogin|TestSupplierSurfaceRegisteredRoutes'` 才命中得到。改名要同步
-  A13 的验收命令与本文件的「验证」段，否则门禁静默假绿。
+- **用例名是门禁契约**（P6-F5）：四个 SIWC 用例叫 `TestSIWCLoginStart` /
+  `TestSIWCLoginComplete` / `TestSIWCLoginUnavailable` / `TestSIWCLoginSupplierScope`
+  （最后一条钉**供应商面**：落库归属必须是 JWT 本人，无 JWT → 401、越域 → 404），
+  验收命令 `-run 'TestSIWCLogin|TestSupplierSurfaceRegisteredRoutes'` 才命中得到。
+  改名要同步 A13 的验收命令与本文件的「验证」段，否则门禁静默假绿。
 
 ## 不变量
 

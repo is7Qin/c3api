@@ -73,8 +73,10 @@ func (h *AdminAPI) PostAccountsCodexSiwcLogin(w http.ResponseWriter, r *http.Req
 // PostAccountsCodexSiwcLoginComplete 完成一轮 SIWC 登录（单次换码）。
 //
 // 三种状态共用同一响应形状：authorized 带账号字段、reauth_required 带第二轮
-// authorize_url + pending、denied 只有 status。**无 status 字段的响应只可能是发起**，
-// 因此这里 status 恒非空（service 只返回三个终态或错误）。
+// authorize_url + pending、denied 时只有 status 有意义——其余账号字段仍在线缆上
+// 序列化为 null（openapi 里那四列都是 nullable，前端也只读 status）。
+// **无 status 字段的响应只可能是发起**，因此这里 status 恒非空（service 只返回
+// 三个终态或错误）。
 func (h *AdminAPI) PostAccountsCodexSiwcLoginComplete(w http.ResponseWriter, r *http.Request) {
 	var in SIWCLoginCompleteBody
 	if err := httpface.Decode(r, &in); err != nil {

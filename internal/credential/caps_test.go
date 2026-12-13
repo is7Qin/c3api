@@ -415,7 +415,7 @@ func TestCapsTablesSplitByAxis(t *testing.T) {
 //
 // S3b 拆两表后，这条的替代品**不是**又一条跨列不变量，而是结构：validAcctExt 已搬进
 // `map[Channel]channelCaps`，「通道是 static、却声明账号 ext 可用」在类型上不可表达
-// （见 TestCapsTablesSplitByAxis）；剩下的列（ch / validTplExt /
+// （见 TestCapsTablesSplitByAxis）；剩下的列（ch / face / validTplExt /
 // supportsContinuation / loginOnly / oauthColumns）之间仍然没有函数关系，不复活那条
 // 断言（例如 codex-pat 与 codex-oauth 同通道、同 validTplExt，却一个 pat 单列、一个
 // oauth 三列）。

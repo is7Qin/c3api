@@ -16,9 +16,11 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/auth"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/httpface"
+	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/service"
 )
 
@@ -256,4 +258,128 @@ func TestSIWCLoginUnavailable(t *testing.T) {
 		r.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusServiceUnavailable, rec.Code, "%s: %s", tc.path, rec.Body.String())
 	}
+}
+
+// siwcSupplierHarness 供应商面同构端点的夹具：**同一份** fake 协议面 + fakeStore
+// （见 newSIWCLoginRouter），只是外层换成真实链路 NewSupplierSurface
+// （RequireIdentity → RequireRole → SupplierScopeInject → 生成路由 → 类型化直调
+// 管理面 handler）。JWT 由 iss 真签，作用域由中间件注入——落库归属因此不是本用例
+// 能「摆」出来的，只能被验证。
+type siwcSupplierHarness struct {
+	store    *fakeStore
+	provider *handlerSIWCProvider
+	supplier http.Handler
+	iss      *auth.Issuer
+}
+
+func newSIWCSupplierHarness(t *testing.T) *siwcSupplierHarness {
+	t.Helper()
+	store := newFakeStore()
+	store.tpls[1] = &domain.Template{ID: 1, Name: "siwc", CredentialType: credential.TypeSIWC}
+	store.groups[7] = &domain.Group{ID: 7, Name: "g", Visibility: domain.GroupVisibilityPublic}
+	provider := &handlerSIWCProvider{pending: domain.SIWCPending{
+		State: "state-1", Nonce: "nonce-1", Verifier: "verifier-1", DeviceID: "device-1",
+		RedirectURI: "http://127.0.0.1:1455/auth/callback", AgentName: "c3api",
+	}}
+	svc := service.New(service.Deps{
+		Store: store, Scheduler: fakeSched{}, Invalidate: service.NopInvalidator{},
+		Auth: &fakeKeys{}, EmailCodeStore: store, SIWCLogin: provider,
+	})
+	iss := auth.NewIssuer("s")
+	users := fakeUsers{sn: domain.UserSnapshot{Status: domain.UserStatusActive, Role: domain.RoleSupplier}}
+	return &siwcSupplierHarness{
+		store: store, provider: provider, iss: iss,
+		supplier: NewSupplierSurface(New(svc), iss, fakeSnapshot{fakeUsers: users, fakeMgmt: fakeMgmt{}}),
+	}
+}
+
+// call 以某个供应商的身份打一次供应商面（路径不含 SupplierSurfaceBaseURL）。
+func (h *siwcSupplierHarness) call(t *testing.T, uid int64, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	tok, err := h.iss.Issue(uid, "s@example.com", string(domain.RoleSupplier), 0)
+	require.NoError(t, err)
+	req := httptest.NewRequest(method, SupplierSurfaceBaseURL+path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	h.supplier.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestSIWCLoginSupplierScope 供应商面同构端点（P7 评审 F3）：两段式登录走完整链路，
+// 落库归属**恒为 JWT 本人**；无 JWT → 401，越域读 ext / 绑别人的私池代理 → 404
+// （不泄露「别人有这条账号/代理」，且越域在换码之前拒绝、不消费授权码）。
+//
+// 为什么这条必须在供应商面而不是管理面：两条路由是**同一批** AdminAPI 实现的类型化
+// 直调，唯一差别是 ctx 作用域。管理面用例（TestSIWCLoginComplete）已经是无作用域
+// （= 平台自有），所以「归属恒为 JWT 本人」这句话只有走供应商面中间件才可证伪——
+// 若哪天 wrapper 漏了 SupplierScopeInject，账号会静默建成平台自有。
+func TestSIWCLoginSupplierScope(t *testing.T) {
+	h := newSIWCSupplierHarness(t)
+	p := h.provider.pending
+
+	// ① 发起：authorize_url + pending（七字段里 verifier 是浏览器持有的那半份）。
+	rec := h.call(t, supplierUIDM4c, http.MethodPost, "/accounts/codex-siwc-login",
+		`{"template_id":1,"group_id":7}`)
+	require.Equal(t, http.StatusOK, rec.Code, "start: %s", rec.Body.String())
+	var started SIWCLoginResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &started))
+	require.NotNil(t, started.AuthorizeUrl)
+	require.NotNil(t, started.Pending)
+	require.Equal(t, p.Verifier, started.Pending.Verifier)
+	require.Empty(t, h.store.accs, "发起不落库")
+
+	// ② 完成：authorized 当场落库并回账号定位。
+	h.provider.status = domain.SIWCLoginAuthorized
+	h.provider.cred = &domain.SIWCCredential{
+		ClientID: "oaiapp_issued", DeviceID: "device-1", Scope: "openid chatgpt.tokens.use.direct",
+		RedirectURI: "http://127.0.0.1:1455/auth/callback", IDToken: "id-token-1",
+		AccessToken: "at-1", RefreshToken: "rt-1",
+		Subject: "sub-1", Email: "siwc@example.com",
+	}
+	rec = h.call(t, supplierUIDM4c, http.MethodPost, "/accounts/codex-siwc-login/complete",
+		siwcCompleteBody(1, p))
+	require.Equal(t, http.StatusOK, rec.Code, "complete: %s", rec.Body.String())
+	var done SIWCLoginResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &done))
+	require.Equal(t, SIWCLoginResultStatus(domain.SIWCLoginAuthorized), *done.Status)
+	require.NotNil(t, done.AccountId)
+
+	// ③ 归属**只由作用域决定**：落库行 owner = JWT 本人（body 无法指定）。
+	require.Len(t, h.store.accs, 1)
+	stored := h.store.accs[*done.AccountId]
+	require.NotNil(t, stored)
+	require.Equal(t, supplierUIDM4c, stored.SupplierUserID, "落库 owner 必须是 JWT 本人")
+	require.Equal(t, int64(1), stored.TemplateID)
+	ext, err := h.store.FindAccountExtByCodexKey(context.Background(), "siwc@example.com", "sub-1", credential.TypeSIWC)
+	require.NoError(t, err)
+	require.Equal(t, credential.TypeSIWC, ext.CredentialType)
+
+	// ④ 越域读：另一个供应商读这一行的 ext ⇒ 404（不是 403——不泄露存在性；
+	// 读面谓词在仓储，替身按同一谓词实现）。
+	rec = h.call(t, otherUIDM4c, http.MethodGet, fmt.Sprintf("/accounts/%d/ext", *done.AccountId), "")
+	require.Equal(t, http.StatusNotFound, rec.Code, "越域读: %s", rec.Body.String())
+
+	// ⑤ 越域绑：把别人的私池代理写进登录请求 ⇒ 404，且**在换码之前**拒绝
+	// （授权码一次性，不产生授权态、不烧用户刚批准的授权）。
+	otherProxyID, err := h.store.CreateProxy(supplierCtx(otherUIDM4c), repository.ProxyCreate{
+		ProxyFields: repository.ProxyFields{
+			Name: "other-px", Scheme: domain.ProxySchemeSOCKS5, Host: "px.example.com", Port: 1080, Enabled: true,
+		},
+	})
+	require.NoError(t, err)
+	rec = h.call(t, supplierUIDM4c, http.MethodPost, "/accounts/codex-siwc-login/complete",
+		fmt.Sprintf(`{"template_id":1,"proxy_id":%d,"callback_url":"http://127.0.0.1:1455/auth/callback?code=one-time-code&state=%s","pending":{"state":%q,"nonce":%q,"verifier":%q,"device_id":%q,"redirect_uri":%q,"client_id":%q,"agent_name":%q}}`,
+			otherProxyID, p.State, p.State, p.Nonce, p.Verifier, p.DeviceID, p.RedirectURI, p.ClientID, p.AgentName))
+	require.Equal(t, http.StatusNotFound, rec.Code, "越域绑: %s", rec.Body.String())
+	require.Equal(t, 1, h.provider.completeHits, "越域必须在换码之前拒绝（不消费授权码）")
+
+	// ⑥ 无 JWT：401，且不产生授权态（鉴权在 handler 之前）。
+	req := httptest.NewRequest(http.MethodPost, SupplierSurfaceBaseURL+"/accounts/codex-siwc-login",
+		strings.NewReader(`{"template_id":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.supplier.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusUnauthorized, rec.Code, "无 JWT: %s", rec.Body.String())
+	require.Equal(t, 1, h.provider.startHits, "未鉴权请求不得生成授权态")
 }

@@ -43,7 +43,7 @@ import (
 //
 //	① 只扫「**包** import 了 internal/credential」的目录。注意粒度必须是包而不是文件：
 //	   `tpl.CredentialType.IsBPS()` 不需要在调用文件 import credential（类型来自
-//	   domain），repository/service 里 27/16 处调用分别只有 13/9 处落在 import 了
+//	   domain），repository/service 里 23/13 处调用分别只有 13/9 处落在 import 了
 //	   credential 的文件里——按文件过滤会静默漏掉一半以上。
 //	② 伴随断言 assertOnlyCredentialTypeDeclaresPredicates：仓库内**只有**
 //	   credential.Type 声明这三个方法名（receiver 方法、接口方法、函数类型字段都扫）。
