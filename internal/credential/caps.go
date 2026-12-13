@@ -32,11 +32,11 @@ const (
 // 为什么还要拆成两张：一张 `map[Type]caps` 允许每个类型各自声明一个「账号 ext 是否可用」
 // 位，于是「通道是 static、却声称账号 ext 可用」这种自相矛盾的行在类型上是**可写**的，
 // 只能靠逐行肉眼核对。把这一列搬到 `map[Channel]…` 之后，同一通道的全部类型共用一格，
-// 矛盾状态不可表达；剩下的两列（validTplExt / supportsContinuation）与通道无函数关系，
-// 才是真正需要逐类型声明的东西。
+// 矛盾状态不可表达；剩下的三列（validTplExt / supportsContinuation / loginOnly）与
+// 通道无函数关系，才是真正需要逐类型声明的东西。
 //
 // 加列前先回答：它是否由通道唯一决定？是 ⇒ 进 channelCapsTable；否 ⇒ 进 typeCapsTable。
-
+//
 // channelCaps 是**通道级**事实：键就是 Channel，每个通道恰好一格。
 //
 // 今天只有一列；它的存在本身就是「通道决定的位不许逐类型声明」这条规则的载体。
@@ -72,19 +72,29 @@ type typeCaps struct {
 	// supportsContinuation 该类型能否用 previous_response_id 做**服务端**续接。
 	//
 	// 它是**逐 Type 能力位，不是通道投影**：通道回答「这个类型由谁鉴权」，能力回答
-	// 「这个类型能不能续接」。今天两者取值恰好一致（codex 通道 = true，其余 = false），
-	// 但那是当前事实，不是不变量——一个未来的 codex 通道类型（换一种上游鉴权、
-	// 却读不回 response id）必须能把这一列单独设成 false。调度层的计划判定读的正是
-	// 这一列（见 scheduler.PlanContinuationIncompatible），任何把它写成
+	// 「这个类型能不能续接」。今天 codex 通道里已经有一个反例——`TypeSIWC` 走 OpenAI
+	// 平台面（`store=false`，上游读不回 response id）⇒ false；其余 codex 类型为 true、
+	// 其他通道为 false。这些是**当前取值**，不是不变量：未来的 codex 通道类型（换一种
+	// 上游鉴权、却读不回 response id）同样必须能把这一列单独设成 false。调度层的计划
+	// 判定读的正是这一列（见 scheduler.PlanContinuationIncompatible），任何把它写成
 	// `ChannelOf(t) == ChannelCodex` 的「简化」都会把两条轴重新焊死。
 	//
 	// 迁到拆分后的表里时它**留在 typeCapsTable**：deliberate——放进 channelCapsTable
 	// 就等于承认「能力 = 通道」，而 TestContinuationCapabilityIsNotChannel 用一个
-	// codex 通道 + 不支持续接的替身把这条路堵死。
+	// codex 通道 + 不支持续接的替身把这条路堵死（TypeSIWC 是第二个真实反例）。
 	supportsContinuation bool
+
+	// loginOnly 该类型只能由**专属登录流程**创建（device code / SIWC），通用创建面
+	// 必须拒绝：通用创建会建出一行没有任何可用凭据的账号（F18 的历史缺口）。
+	//
+	// 它同样与通道无函数关系：ChannelBPS 的 bps 与 ChannelCodex 的 siwc 都是登录专属，
+	// 而同一通道内的 codex-oauth/codex-pat 可以用批量导入创建 ⇒ 只能逐类型声明。
+	// 消费点（service 的 CreateAccount）读 `Type.LoginOnly()`，**不得**在调用方写
+	// `t == TypeBPS || t == TypeSIWC` 的字面量分支。
+	loginOnly bool
 }
 
-// typeCapsTable 是类型级事实的唯一真相：类型集合与这两列只在这里声明一次，方法只做
+// typeCapsTable 是类型级事实的唯一真相：类型集合与这些列只在这里声明一次，方法只做
 // 只读投影。包级只读表 ⇒ 热路径纯查表，无构造、无新增分配。
 //
 // **unknown 语义**：表外类型（含空串）在两张表里都查不到 ⇒ `ok` 为 false ⇒ 全部布尔
@@ -100,7 +110,9 @@ var typeCapsTable = map[Type]typeCaps{
 	TypeCustom:           {ch: ChannelStaticKey, validTplExt: true},
 	TypeCodexOAuth:       {ch: ChannelCodex, validTplExt: true, supportsContinuation: true},
 	TypeCodexPAT:         {ch: ChannelCodex, validTplExt: true, supportsContinuation: true},
-	TypeBPS:              {ch: ChannelBPS, validTplExt: true},
+	// SIWC 是 codex 通道的**能力反例**：登录专属 + 不支持续接（平台面 store=false）。
+	TypeSIWC: {ch: ChannelCodex, validTplExt: true, loginOnly: true},
+	TypeBPS:  {ch: ChannelBPS, validTplExt: true, loginOnly: true},
 }
 
 // ChannelOf 返回该类型走的执行通道。

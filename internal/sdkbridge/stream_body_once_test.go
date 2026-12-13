@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 )
 
@@ -44,7 +45,7 @@ func TestStreamBodyOnceSuccessClosesOnce(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body}, nil
 	})
 	status, got, _, err := sdkbridge.StreamBodyOnce(
-		context.Background(), "pat", "acct", tr, testPayload(), readAllBody,
+		context.Background(), credential.TypeCodexPAT, "pat", "acct", tr, testPayload(), readAllBody,
 	)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
@@ -58,7 +59,7 @@ func TestStreamBodyOnceReadErrorClosesOnce(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body}, nil
 	})
 	status, _, _, err := sdkbridge.StreamBodyOnce(
-		context.Background(), "pat", "acct", tr, testPayload(),
+		context.Background(), credential.TypeCodexPAT, "pat", "acct", tr, testPayload(),
 		func(rc io.ReadCloser) ([]byte, error) {
 			_, _ = io.Copy(io.Discard, rc)
 			return nil, io.ErrUnexpectedEOF
@@ -78,7 +79,7 @@ func TestStreamBodyOnceNon200ReturnsStatusAndRaw(t *testing.T) {
 			})
 			readCalled := false
 			gotStatus, raw, _, err := sdkbridge.StreamBodyOnce(
-				context.Background(), "pat", "acct", tr, testPayload(),
+				context.Background(), credential.TypeCodexPAT, "pat", "acct", tr, testPayload(),
 				func(io.ReadCloser) ([]byte, error) {
 					readCalled = true
 					return nil, nil
@@ -98,19 +99,19 @@ func TestStreamBodyOnceTransportErrors(t *testing.T) {
 		return nil, errors.New("dial failed")
 	})
 	status, body, _, err := sdkbridge.StreamBodyOnce(
-		context.Background(), "pat", "acct", base, testPayload(), readAllBody,
+		context.Background(), credential.TypeCodexPAT, "pat", "acct", base, testPayload(), readAllBody,
 	)
 	require.Error(t, err)
 	require.Zero(t, status)
 	require.Nil(t, body)
 
 	// nil transport / nil reader 是装配错误，不 panic。
-	status, body, _, err = sdkbridge.StreamBodyOnce(context.Background(), "pat", "acct", nil, testPayload(), readAllBody)
+	status, body, _, err = sdkbridge.StreamBodyOnce(context.Background(), credential.TypeCodexPAT, "pat", "acct", nil, testPayload(), readAllBody)
 	require.Error(t, err)
 	require.Zero(t, status)
 	require.Nil(t, body)
 
-	status, body, _, err = sdkbridge.StreamBodyOnce(context.Background(), "pat", "acct", base, testPayload(), nil)
+	status, body, _, err = sdkbridge.StreamBodyOnce(context.Background(), credential.TypeCodexPAT, "pat", "acct", base, testPayload(), nil)
 	require.Error(t, err)
 	require.Zero(t, status)
 	require.Nil(t, body)
@@ -122,7 +123,7 @@ func TestStreamBodyOnceRevoked401(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: body}, nil
 	})
 	status, raw, _, err := sdkbridge.StreamBodyOnce(
-		context.Background(), "pat-bad", "acct", tr, testPayload(), readAllBody,
+		context.Background(), credential.TypeCodexPAT, "pat-bad", "acct", tr, testPayload(), readAllBody,
 	)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusUnauthorized, status)
@@ -137,7 +138,7 @@ func TestStreamBodyOnceCanceledPrefersTransportError(t *testing.T) {
 		<-req.Context().Done()
 		return nil, req.Context().Err()
 	})
-	status, body, _, err := sdkbridge.StreamBodyOnce(ctx, "pat", "acct", tr, testPayload(), readAllBody)
+	status, body, _, err := sdkbridge.StreamBodyOnce(ctx, credential.TypeCodexPAT, "pat", "acct", tr, testPayload(), readAllBody)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, status)
 	require.Nil(t, body)

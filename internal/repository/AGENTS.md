@@ -4,7 +4,7 @@
 
 - 所有 SQL/PG 访问的唯一入口；service/proxy 只拿 Repository 或窄接口。
 - 账号身份组查重：`FindAccountExtByCodexKey(..., credType)` 按 `credential.IdentityGroup`
-  限定作用域，codex-oauth/codex-pat 同组、BPS 独立；越组即视为不存在。
+  限定作用域，codex-oauth/codex-pat/siwc 同组、BPS 独立；越组即视为不存在。
 - 版本化 schema 变更只走 `internal/db/migrate`；运行时的幂等分区/价格 bootstrap DDL
   （`partition.go`、`price_bootstrap.go`）是本目录的既有例外，不 auto-migrate。
 
@@ -18,6 +18,20 @@
   模板（api_key/custom/responses-special）下的 ext 行是遗留行，读面不断言、不改行为。
   `ext.CredentialType` 始终是列布局的权威（同通道内 oauth/pat 取不同的凭据列）。
   BPS 行 `upstream_key` 恒为空。
+- **`codex_identity` 的写入只有一个合并点**：`mergeIdentityForWrite(cur, next)`，四步
+  **独立应用**（不是 else-if 链）：① BPS 合并 `bps` 子树；② SIWC 合并 `siwc` 子树
+  （`next.SIWCProfile == nil` ⇒ 保留存量）；③ `next.CodexIdentity != nil` ⇒ 合并
+  `installation_id`；④ 否则**仅当类型既非 BPS 也非 SIWC** 才删除 `installation_id`。
+  第 ④ 步的 SIWC/BPS 豁免不是优化：重登时调用方可能传 nil `CodexIdentity`
+  （登录材料在 `siwc` 子树里），而 `validateAccountExtTemplate` **不拦**空
+  `installation_id`——少了豁免，一次重登就静默删掉安装位（域不变量）。落盘判据是
+  **合并后的 envelope**（`identity != nil` 才 Set，否则 Clear），不是
+  `next.CodexIdentity`；两个写入口（`UpsertAccountExt` / `AdminUpsertAccountExtCAS`）
+  都把它交给 `upsertAccountExtRow`。门禁：`TestMergeIdentityForWriteSIWC*`。
+- **`identityenv` 子树的投影是纯读**：`projectCodexIdentity` 把 `installation_id` 与
+  `siwc` 子树一起投影到 `domain.AccountExt`（`SIWCProfile` 保留原始字节，结构校验留到
+  `domain.CredentialFromExt`）。脏 `siwc` 值的表现是「登录材料缺失 ⇒ 凭据不完整」，
+  与 BPS 的 fail-closed（profile 是唯一凭据来源，直接报错）不同——别把两者统一。
 - **服务域基座谓词只有一处实现**：`probeBaseAccountPredicate(alias)`（未导出，返回
   `enabled AND deleted_at IS NULL AND failed_at IS NULL`）是「探测目标集 = 服务域 ∩
   选择器」的唯一来源，`DueAndMissing` 与 `CountProbeTargetMatches` 都**渲染**它

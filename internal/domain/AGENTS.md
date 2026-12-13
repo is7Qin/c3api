@@ -42,7 +42,19 @@
   不要给 bool 入口再加布尔——新动作直接调 action 入口）。
 - `format_policy.go` 的两视图不可混用：`FormatsAllowedFor`（fail-closed，写面/校验用）与
   `FormatAllowedFor`（表外类型放行，路由用）；`RoutableFormats()` 是「可作路由格式」的全集
-  （含 gemini——它既能是客户端协议也能是**上游**目标）。
+  （含 gemini——它既能是客户端协议也能是**上游**目标）。`siwc` 行只有 Responses 两种格式
+  （平台面 `api.openai.com/v1` 没有 images/search 端点语义），由本表在**选号阶段**挡掉，
+  而不是等上游 404。
+- `siwc_login.go`：SIWC 登录的跨层契约（`SIWCPending` / `SIWCCredential` /
+  `SIWCLoginStatus` / `SIWCError` + 两个哨兵）。**无服务端会话**——pending（含 PKCE
+  verifier）由浏览器持有并回传，网关不落中转状态（所以没有 Redis 依赖/TTL/跨实例原子
+  消费）。状态走返回值（`authorized` / `reauth_required` / `denied`），`error` 只承载三类
+  真实失败（回调非法 400 / scope 缺 502+提示 / 上游 502+status+request_id）；
+  `SIWCError` **不含 body**（凭据边界 §6）。
+- `AccountExt.SIWCProfile`（`json:"-"`）是 `codex_identity.siwc` 子树的**原始投影**，
+  解码点唯一在 `CredentialFromExt`（⇒ `AccountCredential.SIWC`）。at/rt/expires_at 的运行时
+  真值在 oauth 三列，子树里的同名字段只是登录当次材料——两边**不许**都当真值
+  （映射点唯一在 `sdkbridge/siwc_cred.go`）。
 - `routing.go` 的 `OperationTag` 是上游动作词表：gemini 既作**客户端协议**（原生直通
   `caller_gemini.go` 记录的就是这个词）也作**上游目标**（T3-1/T3-2/T3-3 三个转换方向），
   两处都用 `OpGeminiGenerate`（不借 `OpChatCompletions`——客户端不是 chat）。同时它是
@@ -70,7 +82,7 @@
 - `types.go` 的 `UsageLog`：`CacheCreation1hTokens`（1h 明细子集，≤
   `CacheCreationTokens`）与 `PriceCacheCreation1hMillis`（1h 审计价快照，NULL/0 语义见
   字段注释）——采集在 proxy、落库/读映射在 repository、投影在 handler。
-- `probe_rule.go`：探测规则的**共享类型与唯一判定实现**——`ProbeTargets`+`ParseTargets`+`CanonicalTargets`+`MarshalTargets`（三维选择器的解析/规范形/落库字节；空维度省略键，绝不写 `null`；**未知键与类型错误都算脏值**，解析失败必须上报而不是折成「全部账号」）、`Observe(rule,res,prev) Observation`（**唯一**判定：availability/assertion 事实 + `error_class` + `preview_truncated` + 两个计数；**没有** outcome/reason——`0011_probe_legacy_contract` 删了那两列；`Observation.ApplyTo` 是唯一投影，**不**产出 label——结论在读取时由规则声明的 label 派生）、`ProbeErrorAvailability`（26 条固定错误分类 → availability 三态；`false` 集合只装「确定性账号/端点事实」，表外一律 `unknown`）、`ProbeKind*`（answer/reachability/latency）、`ProbeConditionType*`/`ProbeConditionStatus*`（账号级条件词表 = 迁移 CHECK 的 Go 侧唯一来源）、`AccountCondition`。`domain.Judge`/`ProbeVerdict` 已删除，**不得复活**（会造出与 Observe 分叉的第二条判定路径）。
+- `probe_rule.go`：探测规则的**共享类型与唯一判定实现**——`ProbeTargets`+`ParseTargets`+`CanonicalTargets`+`MarshalTargets`（三维选择器的解析/规范形/落库字节；空维度省略键，绝不写 `null`；**未知键与类型错误都算脏值**，解析失败必须上报而不是折成「全部账号」）、`Observe(rule,res,prev) Observation`（**唯一**判定：availability/assertion 事实 + `error_class` + `preview_truncated` + 两个计数；**没有** outcome/reason——`0011_probe_legacy_contract` 删了那两列；`Observation.ApplyTo` 是唯一投影，**不**产出 label——结论在读取时由规则声明的 label 派生）、`ProbeErrorAvailability`（27 条固定错误分类 → availability 三态；`false` 集合只装「确定性账号/端点事实」，表外一律 `unknown`）、`ProbeKind*`（answer/reachability/latency）、`ProbeConditionType*`/`ProbeConditionStatus*`（账号级条件词表 = 迁移 CHECK 的 Go 侧唯一来源）、`AccountCondition`。`domain.Judge`/`ProbeVerdict` 已删除，**不得复活**（会造出与 Observe 分叉的第二条判定路径）。
 - `probe_label.go`（spec probe-labels-picker）：**规则声明的 label** 的共享类型与两个唯一实现。`ProbeLabels`（key → `ProbeLabelSpec{Value, When}`，key 文法 `^[a-z][a-z0-9]*(\.[a-z0-9]+)+$`、value `^[a-z][a-z0-9_-]{0,31}$`、≤ 8 条）、`ProbeLabelWhen`（**封闭词表**三条事实，AND 关系，1..3 条，阈值 `int64` ≥ 1：`min_consecutive_failures` / **`min_consecutive_answer_failures`（判据带 `kind = 'answer'` 前置项——非 answer 规则上该计数**保持前值**，缺前置项陈旧计数就命中）** / `min_latency_ms`）。`ParseLabels` 是**唯一** wire 解析/校验入口（fail-closed：非 object、未知事实、未知字段、阈值 < 1 或非整数、非法 key/value、`when` 空或非 object、> 8 条一律报错，**绝不**折成 `{}`）；`MarshalLabels` 是落库规范形（空声明写 `{}`，绝不写 `null`）；`NormalizeLabels` = Marshal+Parse 往返（写面校验）；`ParseLabelKeyValue` 是 states 过滤参数 `key=value` 的唯一解析（与声明面**同一份正则**）；`ProbeLabels.Match(state)` 是**唯一**求值实现（SQL 侧有两段等价表述，见 repository）。**不得**在别处复制「事实比较」或「kind 前置项」——那是第二份判据。
 - `service_tier_force.go`：分组级 service_tier 强制覆盖的值类型与唯一 matcher——`ServiceTierForce`（档位 → 精确模型名 allowlist；nil/空 = 无配置）与 `ServiceTierForceMatcher`（`Compile` 按固定顺序 priority→ultrafast→flex 建 map，DB 手改跨档重复时确定性首中；`Resolve` 精确匹配、nil receiver 不命中、热路径零分配）。`Group.ServiceTierForce` 是配置值、`KeyMeta.ServiceTierForce` 是只读编译产物（快照内共享指针）；档位词表/模型名合法性校验在 service 层，domain 只承载纯查找。
 
@@ -91,10 +103,18 @@
   等于改线缆/日志格式。
 - 文案变更属于 API 契约变更；必须逐字保留既有值，除非用户明确裁决。
 
+## 最近变更
+
+- 2026-12（`codex-siwc-login` S2a）：`ProbeErrorSIWCTokenExpired` 进词表（26→27 条；
+  false 集合 7→8 条，与 `ProbeErrorCodexTokenExpired` 等长 47 字节，`ProbeRuleReasonMaxLen`
+  口径不变）；`allowedFormats` 加 `siwc` 行；新增 `siwc_login.go`；`AccountExt.SIWCProfile`
+  + `CredentialFromExt` 的 SIWC 分支。
+
 ## 验证
 
 ```bash
 go test ./internal/domain/ -count=1
+go test ./internal/domain/ -run 'TestObserveCoversProbeErrorVocabulary|TestFormatPolicyMatrix|TestEveryKnownTypeHasFormatPolicyRow' -count=1
 go test ./internal/probe/ ./internal/service/ -run TestProbe -count=1
 ```
 

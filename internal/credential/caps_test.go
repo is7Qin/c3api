@@ -33,13 +33,17 @@ type wantBehavior struct {
 	isCodex, isBPS, isRespProvider   bool
 	usesStaticKey                    bool
 	// supportsContinuation 是**能力**轴（能不能用 previous_response_id 续接），
-	// 与上面的 isCodex/isBPS（通道轴）分开手抄：两列今天取值一致，而 golden 必须
-	// 能分开漂移，否则「能力 = 通道」这个错误假设没有任何一格钉得住。
+	// 与上面的 isCodex/isBPS（通道轴）分开手抄：两列今天取值不再一致（TypeSIWC 是
+	// codex 通道 + 不能续接），而 golden 必须能分开漂移，否则「能力 = 通道」这个
+	// 错误假设没有任何一格钉得住。
 	supportsContinuation bool
-	group                []Type
+	// loginOnly 是**创建面**轴（只能由专属登录流程创建）：与通道轴同样必须能分开
+	// 漂移——ChannelCodex 里 codex-oauth/codex-pat 可批量导入、siwc 只能登录创建。
+	loginOnly bool
+	group     []Type
 }
 
-// typeBehaviorGolden 是 6 个类型的 12 项行为 + 身份组的手抄矩阵，也是本包**唯一的
+// typeBehaviorGolden 是 7 个类型的 13 项行为 + 身份组的手抄矩阵，也是本包**唯一的
 // 跨类型锁**：表里加/删行而漏改这里 → 红。它提升成包级变量（不是留在用例里）是为了
 // 让 TestCapsTablesSplitByAxis 能拿它做**键集合**断言：拆表后的类型集合必须与这份
 // golden 恰好相同，而不是「表自己和自己相等」。
@@ -47,42 +51,50 @@ var typeBehaviorGolden = map[Type]wantBehavior{
 	TypeAPIKey: {
 		valid: true, validTplExt: false, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
-		usesStaticKey: true, supportsContinuation: false,
+		usesStaticKey: true, supportsContinuation: false, loginOnly: false,
 		group: []Type{TypeAPIKey},
 	},
 	TypeResponsesSpecial: {
 		valid: true, validTplExt: true, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
-		usesStaticKey: true, supportsContinuation: false,
+		usesStaticKey: true, supportsContinuation: false, loginOnly: false,
 		group: []Type{TypeResponsesSpecial},
 	},
 	TypeCustom: {
 		valid: true, validTplExt: true, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
-		usesStaticKey: true, supportsContinuation: false,
+		usesStaticKey: true, supportsContinuation: false, loginOnly: false,
 		group: []Type{TypeCustom},
 	},
 	TypeCodexOAuth: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
-		usesStaticKey: false, supportsContinuation: true,
-		group: []Type{TypeCodexOAuth, TypeCodexPAT},
+		usesStaticKey: false, supportsContinuation: true, loginOnly: false,
+		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	TypeCodexPAT: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
-		usesStaticKey: false, supportsContinuation: true,
-		group: []Type{TypeCodexOAuth, TypeCodexPAT},
+		usesStaticKey: false, supportsContinuation: true, loginOnly: false,
+		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
+	},
+	// SIWC：codex 通道 + **不支持续接** + 登录专属。它与上面两行的差异是本 golden
+	// 里唯一同时证明「能力 ≠ 通道」与「创建面 ≠ 通道」的一格。
+	TypeSIWC: {
+		valid: true, validTplExt: true, validAcctExt: true,
+		isCodex: true, isBPS: false, isRespProvider: true,
+		usesStaticKey: false, supportsContinuation: false, loginOnly: true,
+		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	TypeBPS: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: false, isBPS: true, isRespProvider: true,
-		usesStaticKey: false, supportsContinuation: false,
+		usesStaticKey: false, supportsContinuation: false, loginOnly: true,
 		group: []Type{TypeBPS},
 	},
 }
 
-// TestTypeBehaviorFrozen 冻结 6 个类型的 12 项行为 + 身份组。
+// TestTypeBehaviorFrozen 冻结 7 个类型的 13 项行为 + 身份组。
 //
 // 为什么断言方法而不是表本身：今天比较表，明天表和 golden 一起改就全绿——
 // 而且那样锁的是实现面，不是调用方消费面。改表若不同步改这里，diff 会落在两种形状上
@@ -102,6 +114,7 @@ func TestTypeBehaviorFrozen(t *testing.T) {
 		require.Equal(t, w.isRespProvider, typ.IsResponsesProvider(), "%q.IsResponsesProvider", typ)
 		require.Equal(t, w.usesStaticKey, typ.UsesStaticKey(), "%q.UsesStaticKey", typ)
 		require.Equal(t, w.supportsContinuation, typ.SupportsContinuation(), "%q.SupportsContinuation", typ)
+		require.Equal(t, w.loginOnly, typ.LoginOnly(), "%q.LoginOnly", typ)
 		require.Equal(t, w.group, typ.IdentityGroup(), "%q.IdentityGroup：身份组决定账号查重作用域，不能按名称猜", typ)
 	}
 }
@@ -109,10 +122,10 @@ func TestTypeBehaviorFrozen(t *testing.T) {
 // TestContinuationCapabilityIsNotChannel 钉住「能力 ≠ 通道」：表内一个**未来类型**
 // 的替身——通道是 codex、但 supportsContinuation=false。
 //
-// 为什么需要它：今天 codex 通道恰好全都支持续接，于是
-// `SupportsContinuation() ≡ ChannelOf(t)==ChannelCodex` 这个等价式在**每一个**真实
-// 类型上成立，任何把它写成通道投影的实现都会全绿通过。这条测试把两列拆开，等价式
-// 当场失效——调度层的计划判定依赖的正是这个分叉（它读能力位，不读通道）。
+// 为什么需要它：替身证明「codex 通道 + 不支持续接」在**表结构上**可表达；真实类型
+// TypeSIWC 是同一个分叉的现场证据（平台面 store=false ⇒ 读不回 response id）。任何把
+// 这一位写成 `ChannelOf(t)==ChannelCodex` 通道投影的实现都会在这两处红——调度层的
+// 计划判定依赖的正是这个分叉（它读能力位，不读通道）。
 //
 // 注册方式：typeCapsTable 是包私有的，所以替身只能在这里临时插入并在 Cleanup 里删除；
 // 表键集合的相等断言（TestTypeBehaviorFrozen / TestChannelFrozen）在删除后照旧成立
@@ -137,8 +150,12 @@ func TestContinuationCapabilityIsNotChannel(t *testing.T) {
 	// 反向对照：真实 codex 类型的能力位为真——上面那条 false 不是「表外零值兜底」。
 	require.True(t, TypeCodexOAuth.SupportsContinuation())
 	require.True(t, TypeCodexPAT.SupportsContinuation())
+	// TypeSIWC 是真实类型里的第二个反例：同一通道（codex）、能力为 false。
+	require.Equal(t, ChannelCodex, ChannelOf(TypeSIWC))
+	require.False(t, TypeSIWC.SupportsContinuation(),
+		"codex 通道 + 不支持续接的真实反例：能力位不是通道投影")
 	for _, typ := range []Type{TypeAPIKey, TypeResponsesSpecial, TypeCustom, TypeBPS} {
-		require.False(t, typ.SupportsContinuation(), "%q：今天只有 codex 族支持续接", typ)
+		require.False(t, typ.SupportsContinuation(), "%q：codex 通道内只有 oauth/pat 支持续接", typ)
 	}
 }
 
@@ -179,6 +196,7 @@ func TestChannelFrozen(t *testing.T) {
 		TypeCustom:           ChannelStaticKey,
 		TypeCodexOAuth:       ChannelCodex,
 		TypeCodexPAT:         ChannelCodex,
+		TypeSIWC:             ChannelCodex,
 		TypeBPS:              ChannelBPS,
 	}
 	require.Len(t, typeCapsTable, len(want), "typeCapsTable 与 Channel golden 的类型集合必须一致")
@@ -255,15 +273,16 @@ func TestCapsTablesSplitByAxis(t *testing.T) {
 // 把锁。补偿它的是 TestPredicatesOnUnknownType：那条锁的是表外语义（golden 不覆盖
 // 的维度），恰是通道派生最容易翻车的地方。
 
-// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**8 个布尔谓词全部必须
+// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**9 个布尔谓词全部必须
 // false**——逐谓词显式枚举，不写「全部谓词」的模糊断言。
 //
 // 为什么单独锁：拆表后通道轴谓词仍全部由 typeCapsTable 的 ch 派生，而 ChannelOf 的零值
 // 正是 ChannelStaticKey（它在 channelCapsTable 里有一行真实记录，不是「查不到」）。
 // 最容易的错法是把 ok 守卫丢掉、写成 ChannelOf(t) == ChannelStaticKey——那会让
 // UsesStaticKey() 对非法类型从 false 翻成 true；而 service/account.go:45,221 拿它决定
-// upstream_key 是否必填，**没有** Valid() 前置守卫，是真实的行为变化。golden 只覆盖
-// 表内 6 个类型，抓不到这一类。
+// upstream_key 是否必填，**没有** Valid() 前置守卫，是真实的行为变化。LoginOnly 同一条
+// 契约：表外类型一旦被判成「登录专属」，通用创建面会对未知类型给出错误的 400 文案。
+// golden 只覆盖表内 7 个类型，抓不到这一类。
 func TestPredicatesOnUnknownType(t *testing.T) {
 	predicates := []struct {
 		name string
@@ -277,6 +296,7 @@ func TestPredicatesOnUnknownType(t *testing.T) {
 		{"IsResponsesProvider", Type.IsResponsesProvider},
 		{"UsesStaticKey", Type.UsesStaticKey},
 		{"SupportsContinuation", Type.SupportsContinuation},
+		{"LoginOnly", Type.LoginOnly},
 	}
 	for _, unknown := range []Type{"", "bogus", "codex_oauth"} {
 		for _, p := range predicates {

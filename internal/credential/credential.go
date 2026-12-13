@@ -42,6 +42,13 @@ const (
 	// TypeBPS BPS desktop OAuth account. BPS owns its endpoint, profile and
 	// OAuth credential through account_ext; it is deliberately not Codex.
 	TypeBPS Type = "bps"
+	// TypeSIWC Sign in with ChatGPT（SIWC）account. It shares ChannelCodex with
+	// codex-oauth/codex-pat (same upstream ChatGPT identity namespace, same
+	// account_ext column group) but authenticates the **OpenAI platform面**
+	// (api.openai.com) through the SDK instead of the codex backend面. The
+	// credential materials live in account_ext (oauth columns + the
+	// codex_identity.siwc subtree); it is login-only like BPS.
+	TypeSIWC Type = "siwc"
 )
 
 // Valid 类型是否在能力表内（模板主列 credential_type 全量：api_key 四格式任意；
@@ -103,10 +110,11 @@ func (t Type) IsResponsesProvider() bool {
 // **server-side** continuation.
 //
 // 这是**逐 Type 能力位**，不是通道投影：通道回答「由谁鉴权」，能力回答「能不能续接」。
-// 今天 codex 通道恰好为 true、其余 false，但那是当前取值，不是不变量——未来的 codex
-// 通道类型可以不支持续接（换一种鉴权方式、上游读不回 response id）。调度层的计划判定
-// 读的正是这一位（scheduler 的续接前置判定），任何把它改回 `ChannelOf(t)==ChannelCodex`
-// 的「简化」都会把两条轴重新焊死，见 caps.go 的 supportsContinuation 注释。
+// codex 通道里恰好有一个反例（`TypeSIWC`：平台面 `store=false` 读不回 response id），
+// 其余 codex 类型为 true、其他类型 false——这些是当前取值，不是不变量。未来的 codex
+// 通道类型同样可以不支持续接。调度层的计划判定读的正是这一位（scheduler 的续接前置
+// 判定），任何把它改回 `ChannelOf(t)==ChannelCodex` 的「简化」都会把两条轴重新焊死，
+// 见 caps.go 的 supportsContinuation 注释。
 //
 // 表外类型 → false（`ok &&` 守卫，与其余谓词同契约，见 TestPredicatesOnUnknownType）。
 // 该取值在调度层是**保守方向**：未知类型被当作"可能不支持续接" ⇒ 计划进入 fail-closed
@@ -116,19 +124,38 @@ func (t Type) SupportsContinuation() bool {
 	return ok && c.supportsContinuation
 }
 
+// LoginOnly reports whether this type may only be created through a dedicated
+// login flow (device code / SIWC) instead of the generic account-creation
+// surface. Generic creation would produce a row with no usable credential.
+//
+// 与 SupportsContinuation 同形：先查存在性，再投影 typeCaps 的列。**不得**写成
+// `t == TypeBPS || t == TypeSIWC` 的字面量分支——那会把「哪些类型只能登录创建」
+// 这条事实复制到方法体里，新增类型时漏改不会红。
+//
+// 表外类型 → false（`ok &&` 守卫，与其余谓词同契约）。
+func (t Type) LoginOnly() bool {
+	c, ok := typeCapsTable[t]
+	return ok && c.loginOnly
+}
+
 // IdentityGroup returns the credential types that share one upstream identity
-// namespace with t. Codex OAuth and PAT authenticate the same upstream Codex
-// account, so they remain one dedup group (a second row for the other Codex
-// credential type is a conflict). BPS is an independent provider with its own
-// endpoint, quota and device profile: the same ChatGPT e-mail/account may
-// legitimately exist as both a Codex account and a BPS account, so BPS only
-// deduplicates against BPS.
+// namespace with t. Codex OAuth, Codex PAT and SIWC all authenticate the same
+// upstream ChatGPT identity (SIWC 的账号身份是 id_token `sub`，与 codex 的
+// `codex_account_id` 同源), so they remain one dedup group (a second row for
+// another credential type of that group is a conflict). BPS is an independent
+// provider with its own endpoint, quota and device profile: the same ChatGPT
+// e-mail/account may legitimately exist as both a Codex account and a BPS
+// account, so BPS only deduplicates against BPS.
 // 表外类型（非法）走 default：ChannelOf 的零值是 ChannelStaticKey，所以它们只与
 // 自己同组——身份去重不会把非法类型并进任何真实类型。
+//
+// 0002 的部分唯一索引（`WHERE credential_type <> 'bps'`）天然覆盖新成员，故新增
+// 同组类型**不需要**迁移；本函数是查重作用域的唯一来源，别在 service/repository
+// 里另写一份类型判断。
 func (t Type) IdentityGroup() []Type {
 	switch ChannelOf(t) {
 	case ChannelCodex:
-		return []Type{TypeCodexOAuth, TypeCodexPAT}
+		return []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC}
 	case ChannelBPS:
 		return []Type{TypeBPS}
 	default:

@@ -878,7 +878,7 @@ func TestProbeCodexNon200CappedWiring(t *testing.T) {
 			transport, err := p.guardedCodexTransport(spec)
 			require.NoError(t, err)
 			gotStatus, body, _, callErr := sdkbridge.StreamBodyOnce(
-				context.Background(), spec.Credential, spec.CodexAccountID, transport,
+				context.Background(), spec.CredentialType, spec.Credential, spec.CodexAccountID, transport,
 				codexProbePayload(spec.UpstreamModel, domain.ProbeDefaultInputText),
 				func(rc io.ReadCloser) ([]byte, error) { return io.ReadAll(rc) },
 			)
@@ -918,6 +918,68 @@ func TestProbeCodexSSE(t *testing.T) {
 	require.Equal(t, "user", gjson.GetBytes(c.body, "input.0.role").String())
 	require.Equal(t, "input_text", gjson.GetBytes(c.body, "input.0.content.0.type").String())
 	require.Equal(t, "hi", gjson.GetBytes(c.body, "input.0.content.0.text").String())
+}
+
+// TestProbeSIWCPlatformFace A13/A15：`siwc` 凭据的探测走 **OpenAI 平台面**——
+// origin 派生为 api.openai.com（不是 chatgpt.com）、路径 `/v1/responses`（不是
+// `/backend-api/codex/responses`）、鉴权入口是 `SIWCToken`（**不发**
+// `Chatgpt-Account-Id`，即使 spec 里带了 codex 账号标识）。这三条一起证明「origin 按
+// 凭据类型派生」与「StreamBodyOnce 传凭据类型」不会各自漂移。
+func TestProbeSIWCPlatformFace(t *testing.T) {
+	got := captureChan()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := readFakeUpstreamBody(r)
+		got <- capturedReq{
+			method: r.Method, path: r.URL.Path,
+			auth: r.Header.Get("Authorization"), accountID: r.Header.Get("ChatGPT-Account-ID"),
+			body: body,
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"}]}}\n\n"))
+	}))
+	defer up.Close()
+
+	spec := staticSpec("")
+	spec.CredentialType = credential.TypeSIWC
+	spec.Format = domain.FormatOpenAIResponses
+	spec.Credential = "siwc-at"
+	// codex 账号标识在平台面上没有意义：传了也不得变成 Chatgpt-Account-Id。
+	spec.CodexAccountID = "acct-1"
+
+	origins := make(chan string, 1)
+	p := newTestProber(t, &originCaptureTransport{next: &rewriteTransport{target: up.URL}, origins: origins})
+	res := p.Probe(context.Background(), spec)
+	require.True(t, res.Success)
+	require.Empty(t, res.Error)
+	require.Empty(t, res.Detail)
+
+	require.Equal(t, "api.openai.com:443", <-origins, "siwc 的 origin 必须是平台面")
+	c := <-got
+	require.Equal(t, "/v1/responses", c.path, "平台面路径（不是 /backend-api/codex/responses）")
+	require.Equal(t, "Bearer siwc-at", c.auth)
+	require.Empty(t, c.accountID, "平台面不发 Chatgpt-Account-Id（身份是 id_token sub）")
+	require.Equal(t, "upstream-model", gjson.GetBytes(c.body, "model").String())
+	require.True(t, gjson.GetBytes(c.body, "store").Exists(), "平台面体规则生效（store=false）")
+	require.False(t, gjson.GetBytes(c.body, "store").Bool())
+}
+
+// originCaptureTransport 在改写/发网之前记录 SDK 构造出的**原始目标 origin**
+// （生产装配里 originGuard 就在这一层之前完成校验；这里记的是守卫放行的那个目标）。
+type originCaptureTransport struct {
+	next    http.RoundTripper
+	origins chan string
+}
+
+func (t *originCaptureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.origins != nil {
+		host := req.URL.Hostname()
+		port := effectivePort(req.URL)
+		select {
+		case t.origins <- host + ":" + port:
+		default:
+		}
+	}
+	return t.next.RoundTrip(req)
 }
 
 // TestProbeCodexMultilineEvent A20：response.completed 被拆成多行 data:，按事件块
@@ -1216,6 +1278,41 @@ func TestProbeOriginGuard(t *testing.T) {
 		require.ErrorContains(t, err, "probe blocked request to")
 	}
 	require.Equal(t, 1, pass.calls, "被拒绝的请求不得触达下游 transport")
+
+	// 凭据类型派生（A13/A15）：siwc → 平台面 api.openai.com:443，其余 → chatgpt.com:443。
+	// 派生点唯一在 codexProbeOrigin——guardedCodexTransport 与 StreamBodyOnce 的
+	// 凭据类型入参同源，因此这一格红了就说明"面"与"鉴权入口"已经分叉。
+	scheme, host, port := codexProbeOrigin(credential.TypeSIWC)
+	require.Equal(t, "https", scheme)
+	require.Equal(t, "api.openai.com", host)
+	require.Equal(t, "443", port)
+	for _, typ := range []credential.Type{
+		credential.TypeCodexOAuth, credential.TypeCodexPAT,
+		// 表外类型走 codex 面（与 IsCodex 的零值语义一致，由 probeWithRaw 另行拒绝）。
+		credential.Type(""), credential.Type("bogus"),
+	} {
+		scheme, host, port = codexProbeOrigin(typ)
+		require.Equal(t, "https", scheme, "%q", typ)
+		require.Equal(t, "chatgpt.com", host, "%q 必须打 codex 后端面", typ)
+		require.Equal(t, "443", port, "%q", typ)
+	}
+
+	// 同一个 originGuard 类型，平台面守卫只放行 api.openai.com——siwc 请求打到
+	// codex 面（或反之）必须被拒，不允许"跨面"复用守卫。
+	siwcPass := &stubTransport{}
+	scheme, host, port = codexProbeOrigin(credential.TypeSIWC)
+	siwcGuard := &originGuard{next: siwcPass, scheme: scheme, host: host, port: port}
+	req, err = http.NewRequest(http.MethodPost, "https://api.openai.com/v1/responses", http.NoBody)
+	require.NoError(t, err)
+	_, err = siwcGuard.RoundTrip(req)
+	require.NoError(t, err)
+	require.Equal(t, 1, siwcPass.calls)
+
+	req, err = http.NewRequest(http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", http.NoBody)
+	require.NoError(t, err)
+	_, err = siwcGuard.RoundTrip(req)
+	require.ErrorContains(t, err, "probe blocked request to", "平台面守卫不得放行 codex 后端面")
+	require.Equal(t, 1, siwcPass.calls, "被拒绝的请求不得触达下游 transport")
 }
 
 type stubTransport struct{ calls int }

@@ -213,7 +213,14 @@ func projectBPSIdentity(ext *domain.AccountExt, env *domain.IdentityEnvelope) er
 	return nil
 }
 
-// projectCodexIdentity codex 身份投影：只取 installation_id 一个字段。
+// projectCodexIdentity codex 通道（含 SIWC）的身份投影：installation_id + siwc 子树。
+//
+// 两支都是「信封里有就投影」的**纯读**：codex-oauth/codex-pat 行不会有 `siwc` 键
+// （⇒ SIWCProfile 为 nil），SIWC 行一定有 installation_id（域不变量）与 siwc 子树。
+// `siwc` 子树按原始字节投影（`SIWCProfile` 是 `json.RawMessage`，解码留到
+// `domain.CredentialFromExt` 的唯一投影入口），因此这里不做结构校验——脏值在那里
+// 表现为「材料缺失 ⇒ 凭据不完整」，与 BPS 的 fail-closed 不同（BPS 这里直接报错，
+// 因为 profile 是 BPS 的**唯一**凭据来源）。
 func projectCodexIdentity(ext *domain.AccountExt, env *domain.IdentityEnvelope) error {
 	if env == nil {
 		return nil
@@ -225,6 +232,7 @@ func projectCodexIdentity(ext *domain.AccountExt, env *domain.IdentityEnvelope) 
 		}
 	}
 	ext.CodexIdentity = id
+	ext.SIWCProfile = (*env).SIWC()
 	return nil
 }
 

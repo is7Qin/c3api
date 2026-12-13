@@ -435,14 +435,38 @@ func (r *AccountExtRepo) FindAccountExtByCodexKey(ctx context.Context, codexEmai
 
 var errInvalidBPSAccountExt = errors.New("repository: invalid stored BPS credentials")
 
-// mergeIdentityForWrite mutates only the field owned by this credential type.
+// mergeIdentityForWrite mutates only the fields owned by this credential type.
 // Read the original envelope under the account lock, not from caller projections.
+//
+// **四步独立应用**（spec §4.3；不是 else-if 链）：每个写入者的字段各自合并一次，
+// 于是「BPS 写 profile」与「SIWC 写子树」都不会顺手吃掉别人的字段，任何一步都不
+// 依赖另一部的分支结果：
+//
+//  1. BPS：合并 `bps` 子树（既有语义；nil profile = 沿用存量 profile，仍要过
+//     validateBPSExt 的活性校验）；
+//  2. SIWC：合并 `siwc` 子树（新；nil profile = 沿用存量子树，非 nil 才替换）；
+//  3. installation_id：`next.CodexIdentity != nil` 时合并（既有语义）；
+//  4. 否则（identity 为 nil）：**仅当类型既非 BPS 也非 SIWC** 才删除 installation_id。
+//
+// 第 4 步的 SIWC 豁免不是可选优化：SIWC 重登时调用方传的 CodexIdentity 可能为 nil
+// （登录材料来自 siwc 子树，安装位不在本次写入的语义里），而 `validateAccountExtTemplate`
+// **不拦** 空 installation_id——少了这条豁免，一次重登就会静默删掉安装位（域不变量
+// 要求 codex 通道账号非空）。BPS 侧同理（既有 `else if` 顺序已经隐含了这一点，
+// 这里显式写出来，避免"顺序依赖"再一次成为隐式契约）。
+//
+// 落盘判据是**合并后的 envelope**（返回值），不是 `next.CodexIdentity`：调用方
+// （upsertAccountExtRow）据此决定 Set/Clear，见 UpsertAccountExt 的两个写入口。
 func mergeIdentityForWrite(cur *ent.AccountExt, next *domain.AccountExt) (*domain.IdentityEnvelope, error) {
 	var env domain.IdentityEnvelope
 	if cur != nil && cur.CodexIdentity != nil {
 		env = *cur.CodexIdentity
 	}
-	if next.CredentialType.IsBPS() {
+	// isBPS 只求值一次：谓词预算门禁按**调用点**计数（ext_codex_repo.go 4 处），
+	// 本函数里的两步共用同一个布尔值——多余的一次调用会让门禁红，而那正是"这个
+	// 文件多了一处类型判断"的信号，不该靠调预算表糊过去。
+	isBPS := next.CredentialType.IsBPS()
+	// ① BPS 子树（独立应用）。
+	if isBPS {
 		profile := next.BPSProfile
 		if profile == nil {
 			profile = env.BPSProfile()
@@ -454,21 +478,37 @@ func mergeIdentityForWrite(cur *ent.AccountExt, next *domain.AccountExt) (*domai
 		}
 		if next.BPSProfile != nil {
 			merged, err := env.ReplaceBPSProfile(profile)
-			return &merged, err
-		}
-	} else if next.CodexIdentity != nil {
-		merged, err := env.MergeCodexInstallation(next.CodexIdentity.InstallationID)
-		return &merged, err
-	} else if _, present := env["installation_id"]; present {
-		// Keep the existing nil-CodexIdentity clear contract, but clear only
-		// the Codex-owned field, never BPS or future keys.
-		env = env.Clone()
-		delete(env, "installation_id")
-		if len(env) == 0 {
-			return nil, nil
+			if err != nil {
+				return nil, err
+			}
+			env = merged
 		}
 	}
-	if env == nil {
+	// ② SIWC 子树（独立应用，不与 installation 互斥）。nil profile = 保留存量子树
+	// （spec §4.3："nil 写 = 保留"）；值的规范化/对象校验在 identityenv 的唯一实现里。
+	if next.CredentialType == credential.TypeSIWC && next.SIWCProfile != nil {
+		merged, err := env.ReplaceSIWCProfile(next.SIWCProfile)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
+		}
+		env = merged
+	}
+	// ③ installation_id（独立应用）。
+	if next.CodexIdentity != nil {
+		merged, err := env.MergeCodexInstallation(next.CodexIdentity.InstallationID)
+		if err != nil {
+			return nil, err
+		}
+		env = merged
+	} else if !isBPS && next.CredentialType != credential.TypeSIWC {
+		// ④ 既有 nil-CodexIdentity 清空契约，但只清 **Codex 专有**字段，且 BPS/SIWC
+		// 豁免：这两类的凭据材料不在 installation_id 里，传 nil 不代表"要清安装位"。
+		if _, present := env["installation_id"]; present {
+			env = env.Clone()
+			delete(env, "installation_id")
+		}
+	}
+	if len(env) == 0 {
 		return nil, nil
 	}
 	return &env, nil

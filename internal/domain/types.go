@@ -427,16 +427,23 @@ type CodexIdentity struct {
 }
 
 // AccountExt 账号类型化鉴权扩展（account_ext 子表，1:1）：credential_type
-// ∈ {codex-oauth, codex-pat, bps}。BPS 复用 OAuth 列组并携带 opaque profile
-// projection；不使用 Codex installation。字段按作用分组：
-// 标识 → 身份（codex_identity jsonb 单列）→ 凭据 → 管理标识。身份只含安装级
+// ∈ {codex-oauth, codex-pat, siwc, bps}。BPS 复用 OAuth 列组并携带 opaque profile
+// projection；不使用 Codex installation。SIWC 同样复用 OAuth 列组，但它的协议材料
+// （client_id / device_id / redirect_uri / scope / id_token / earliest_refresh_at）
+// 落在 `codex_identity.siwc` 子树里（见下 Identity 段）。字段按作用分组：
+// 标识 → 身份（codex_identity jsonb 单列）→ 凭据 → 管理标识。身份含安装级
 // InstallationID（UUIDv4 安装级永久；导入时 service NewCodexIdentity() 自动
-// 生成并持久化、账号存在期间稳定）；会话级 session/thread/window 已退役为
-// 运行时槽状态（不再持久化）。nil = 未配置。
-// 凭据列组按类型约束（service 校验）：oauth 只允许 CodexOAuth* 列组；pat
-// 只允许 CodexPATKey。CodexAccountID 为上游账号/空间标识（可留空：导入/单账号
-// 保存时自动识别——OAuth token claims 离线解析 / PAT whoami；识别失败时导入行
-// 拒绝、单账号保存留空并下次重试）。
+// 生成并持久化、账号存在期间稳定）与（仅 SIWC）`siwc` 子树；会话级
+// session/thread/window 已退役为运行时槽状态（不再持久化）。nil = 未配置。
+// 凭据列组按类型约束（service 校验）：oauth 只允许 CodexOAuth* 列组（codex-oauth /
+// bps / siwc）；pat 只允许 CodexPATKey。CodexAccountID 为上游账号/空间标识（可留空：
+// 导入/单账号保存时自动识别——OAuth token claims 离线解析 / PAT whoami；识别失败时
+// 导入行拒绝、单账号保存留空并下次重试）；SIWC 的它就是 id_token 的 `sub`。
+//
+// SIWC 的两个身份槽不要混用：`installation_id` 是 **codex 通道**的安装身份（域不变量
+// 要求非空，SIWC 请求从不发送它）；`siwc.device_id` 才是 SIWC 自己的 host 身份
+// （= 上游 agent_host_id）。重登时 device_id 随新授权整体替换，installation_id 则由
+// repository.mergeIdentityForWrite 的 SIWC 豁免保住不变。
 type AccountExt struct {
 	AccountID              int64
 	CredentialType         credential.Type
@@ -450,6 +457,12 @@ type AccountExt struct {
 	// BPSProfile is the opaque bps-sdk DeviceProfile JSON stored in the identity
 	// envelope. A nil write retains the stored profile; it is not an API response.
 	BPSProfile json.RawMessage `json:"-"`
+	// SIWCProfile is the opaque `codex_identity.siwc` subtree (client_id /
+	// device_id / redirect_uri / scope / subject / id_token / earliest_refresh_at)
+	// projected verbatim from the envelope. A nil write retains the stored
+	// subtree (spec §4.3); 空树 = 没有 SIWC 登录材料 ⇒ CredentialFromExt 的
+	// SIWC 投影为 nil。它不参与任何 API 响应（`json:"-"`）。
+	SIWCProfile json.RawMessage `json:"-"`
 }
 
 // CodexImportConfig 导入面 body 级账号配置（作用于本次**新建**账号——已存在

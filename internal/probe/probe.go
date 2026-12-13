@@ -36,13 +36,33 @@ import (
 	"github.com/is7qin/c3api/pkg/egress"
 )
 
-// codexOrigin 是 codex SDK 固定官方端点 origin（spec §5.1：codex 固定
-// https://chatgpt.com；base_url 不参与）。
+// codex 通道的固定官方端点 origin（spec §5.1：base_url 不参与）。两套按**凭据类型**
+// 派生——不是两个探测实现：codex-oauth/codex-pat 打 codex 后端面（chatgpt.com），
+// siwc 打 OpenAI 平台面（api.openai.com，`/v1/responses`）。派生点唯一在
+// `codexProbeOrigin`，`guardedCodexTransport` 与 `StreamBodyOnce` 的凭据类型入参
+// 必须同源（同一次 spec）。
 const (
 	codexOriginScheme = "https"
 	codexOriginHost   = "chatgpt.com"
 	codexOriginPort   = "443"
+
+	siwcOriginScheme = "https"
+	siwcOriginHost   = "api.openai.com"
+	siwcOriginPort   = "443"
 )
+
+// codexProbeOrigin 按凭据类型派生探测的固定 origin。
+//
+// 为什么按类型而不是按 format：同一个 Responses 请求在两个面上是不同的上游
+// （不同 URL、不同头、不同体规则），决定面的是**凭据**（SDK 的 upstreamProfile 由
+// Auth 决定），格式在两边相同。非法/表外类型走 codex 面（与 IsCodex 的零值语义一致：
+// 它们本来就在 `probeWithRaw` 的分支里被拒）。
+func codexProbeOrigin(cred credential.Type) (scheme, host, port string) {
+	if cred == credential.TypeSIWC {
+		return siwcOriginScheme, siwcOriginHost, siwcOriginPort
+	}
+	return codexOriginScheme, codexOriginHost, codexOriginPort
+}
 
 // Prober 是探测执行器：aiclient Factory（静态族原始请求）+ 出口池（账号出口）。
 // 准入（4 执行 + 16 等待）与 30s 总期限由 service 拥有；本包只执行调用方
@@ -280,8 +300,10 @@ func (p *Prober) probeStatic(ctx context.Context, spec domain.ProbeSpec) (domain
 	return res, raw
 }
 
-// probeCodex codex 族（codex-pat / codex-oauth）：SDK HTTP arm（StreamBody），
-// origin 固定 https://chatgpt.com；200 体由本包扫描器读取到终态/上限。不经过
+// probeCodex codex 通道（codex-oauth / codex-pat / siwc）：SDK HTTP arm
+// （StreamBody），origin 按凭据类型派生（codex 后端面 https://chatgpt.com；SIWC 平台面
+// https://api.openai.com）；鉴权入口同样按凭据类型选（PAT vs SIWCToken，见
+// sdkbridge.StreamBodyOnce）；200 体由本包扫描器读取到终态/上限。不经过
 // sdkbridge.Codex 条目/回调/轮转。准入/期限已在 service 完成。
 //
 // 第二个返回值的原文是 scan.body，即**到首个终态事件为止**的 SSE 文本——不是
@@ -294,7 +316,7 @@ func (p *Prober) probeCodex(ctx context.Context, spec domain.ProbeSpec) (domain.
 	}
 	var scan codexBodyScan
 	status, body, hdr, callErr := sdkbridge.StreamBodyOnce(
-		ctx, spec.Credential, spec.CodexAccountID, transport,
+		ctx, spec.CredentialType, spec.Credential, spec.CodexAccountID, transport,
 		codexProbePayload(spec.UpstreamModel, spec.Input),
 		func(rc io.ReadCloser) ([]byte, error) {
 			scan = scanCodexBody(rc)
@@ -435,8 +457,9 @@ func (p *Prober) guardedHTTPClientWith(spec domain.ProbeSpec, onlyOKOverflow boo
 // 静态族 client，二者都是本函数的**薄包装**）与 ListModels。任何新出站面都必须从
 // 这里拿 client，不得自建第二份。
 //
-// 唯一例外是 guardedCodexTransport：它的 origin 固定（codexOrigin*，不是调用方给的
-// base_url）、底座是出口的 NoCompression transport，因此**自建** originGuard + cap。
+// 唯一例外是 guardedCodexTransport：它的 origin 是**固定派生值**（codexOrigin* /
+// siwcOrigin*，不是调用方给的 base_url）、底座是出口的 NoCompression transport，
+// 因此**自建** originGuard + cap。
 // 判据与这里同源（同一个 originGuard/capTransport 类型、同一份上限判据），但它不是
 // 本函数的包装——别把它算进「薄包装」清单。
 //
@@ -475,8 +498,8 @@ func probeResponseLimits(spec domain.ProbeSpec) (okMax, errorMax int64) {
 	return domain.ProbeMaxBodyBytes, domain.ProbeMaxBodyBytes
 }
 
-// guardedCodexTransport 构造 codex 的传输守卫（origin 固定 chatgpt.com），下层是
-// 出口的 Codex 底座（关闭自动压缩）。
+// guardedCodexTransport 构造 codex 通道的传输守卫（origin 按凭据类型派生：codex 面
+// chatgpt.com / SIWC 面 api.openai.com），下层是出口的 Codex 底座（关闭自动压缩）。
 func (p *Prober) guardedCodexTransport(spec domain.ProbeSpec) (http.RoundTripper, error) {
 	if p.pool == nil {
 		return nil, errEgressPoolNotConfigured
@@ -492,11 +515,12 @@ func (p *Prober) guardedCodexTransport(spec domain.ProbeSpec) (http.RoundTripper
 		next = eg.NoCompression().Transport
 	}
 	okMax, errorMax := probeResponseLimits(spec)
+	scheme, host, port := codexProbeOrigin(spec.CredentialType)
 	return newCappedTransportLimit(&originGuard{
 		next:   transportOrDefault(next),
-		scheme: codexOriginScheme,
-		host:   codexOriginHost,
-		port:   codexOriginPort,
+		scheme: scheme,
+		host:   host,
+		port:   port,
 	}, okMax, errorMax, true), nil
 }
 

@@ -102,6 +102,10 @@ const (
 	ProbeErrorBodyTooLarge      = "response exceeds 2 MiB"
 	ProbeErrorImageBodyTooLarge = "response exceeds 8 MiB"
 	ProbeErrorCodexTokenExpired = "codex access token expired; re-run device login"
+	// ProbeErrorSIWCTokenExpired 与上一条同族：本地 `codex_oauth_expires_at` 是**唯一**
+	// 过期判据（§5.3），到期即返回、不发网络请求。文案与上一条等长（47 字节），
+	// 因此 ProbeRuleReasonMaxLen 的「最长一条」口径不变。
+	ProbeErrorSIWCTokenExpired = "siwc access token expired; re-login the account"
 	// 图片取图/输入校验固定文案（不得拼入 image_url/原始值——错误路径绝不回显
 	// 请求字段）。取图失败时 status_code=0。
 	ProbeErrorImageFetchFailed    = "probe image fetch failed"
@@ -124,7 +128,8 @@ const (
 //	           凭据过期/upstream error。这些事实换一次重试也一样，可以据此说
 //	           「这个账号此刻不能当这个端点用」。BlockedRedirect 与
 //	           UpstreamRedirect 同族，都是 base_url 配错的确定性症状；
-//	           CodexTokenExpired 是确定性凭据事实。upstream error 的**输入面**
+//	           CodexTokenExpired / SIWCTokenExpired 都是确定性凭据事实（本地过期列
+//	           已过期，重试不会变）。upstream error 的**输入面**
 //	           由 UpstreamDecl.Class() 序 11/13/15 决定：5xx（无族键、无时间界）、
 //	           2xx≠200 / 1xx、裸声明（无族键、无时间界）、服务端故障族命中
 //	           （未被前序状态/族键/时间界命中时）。
@@ -145,7 +150,8 @@ func ProbeErrorAvailability(class string) string {
 		ProbeErrorUpstream,
 		ProbeErrorUpstreamRedirect,
 		ProbeErrorBlockedRedirect,
-		ProbeErrorCodexTokenExpired:
+		ProbeErrorCodexTokenExpired,
+		ProbeErrorSIWCTokenExpired:
 		return ProbeConditionStatusFalse
 	case ProbeErrorRequestFailed,
 		ProbeErrorTimedOut,

@@ -22,7 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// policyGolden 是 6 类型 × 6 格式的**手抄**期望（规范序）。刻意不从 allowedFormats
+// policyGolden 是 7 类型 × 7 格式的**手抄**期望（规范序）。刻意不从 allowedFormats
 // 反推：表整体改错时反推会一起错，测试照绿；手抄的 golden 与表是两种形状，diff
 // 落在两处，review 才看得见。
 //
@@ -68,6 +68,12 @@ var policyGolden = map[credential.Type][]RequestFormat{
 		FormatOpenAIResponses,
 		FormatOpenAIResponsesWS,
 	},
+	// SIWC 只跑平台面的 Responses 两种格式：images/search 在平台面（api.openai.com/v1）
+	// 上没有同构端点，由本表挡在选号阶段。
+	credential.TypeSIWC: {
+		FormatOpenAIResponses,
+		FormatOpenAIResponsesWS,
+	},
 }
 
 // allRequestFormats 是 RequestFormat 的全集（规范序）。
@@ -81,7 +87,7 @@ var allRequestFormats = []RequestFormat{
 	FormatGemini,
 }
 
-// TestFormatPolicyMatrix 逐格断言 6 类型 × 7 格式：期望值全部来自 policyGolden，
+// TestFormatPolicyMatrix 逐格断言 7 类型 × 7 格式：期望值全部来自 policyGolden，
 // 不看 allowedFormats。类型集合与格式集合也必须与 golden 完全对齐——加一行类型
 // 或一个格式而漏改 golden → 红。
 func TestFormatPolicyMatrix(t *testing.T) {

@@ -12,7 +12,7 @@
 | `handler/` | 根包=管理面(/api/admin, oapi-codegen)；`user/`=用户面(/api/user)；`org/`=组织 owner 面(/api/user/org, 第 6 个生成包，整组 OrgScope)。**没有 v1 子包——/v1 在 proxy** |
 | `httpface/` | HTTP 报文面收敛点：错误信封/JSON 写出 + 分页与统计窗口参数解析。叶子级（只依赖 `domain` 与 `service/errors`），由 handler、server、auth 三方共用 |
 | `service/` | 一资源一文件；`errors/` 叶子包 8 哨兵；探测准入（4 执行+16 等待）与唯一 30s 期限在本层 |
-| `probe/` | 单账号单模型探测执行（account-model-test/account-probe-content）：纯执行已准入 ctx；origin 锁定、不跟随重定向、2 MiB 响应体上限、固定分类+有限错误码；文本/images（generations/edits）/search 200-only 安全预览（output_preview/image_previews）、图片取图与脱敏；只读 |
+| `probe/` | 单账号单模型探测执行（account-model-test/account-probe-content）：纯执行已准入 ctx；origin 锁定（codex 通道按凭据类型派生 chatgpt.com / api.openai.com）、不跟随重定向、2 MiB 响应体上限、固定分类+有限错误码；文本/images（generations/edits）/search 200-only 安全预览（output_preview/image_previews）、图片取图与脱敏；只读 |
 | `codexproto/` | codex 协议的**纯数据与纯解析**（零内部依赖叶子包）：`DeriveAccountID`（JWT claims → `chatgpt_account_id`）+ 用量查询失败的类型化分类 `Error{Kind, Err}`。让 handler 解 account id、认用量错误而不必 import `sdkbridge` |
 | 领域件：`billing` `scheduler` `domain` `rule` `usage` `protoconv` `sdkbridge` `pricing` `notify` `server` `auth` `invalidate` `credential` `config` `snapshot` `worker` | 各自职责见上表与包内 AGENTS.md |
 
@@ -60,10 +60,25 @@
 - **独立 provider**：BPS 的端点、凭据、device profile、Responses/WS 车道全归 `bps-sdk`；c3api 只在 `internal/sdkbridge` 适配。`boundary_gate_test.go` 守门：proxy/service/repository 不得直接 import SDK。
 - **Redis 归 SDK**：`NewBPS(rdb, failureHandler)` 只接收现有 `redis.Client`；token record、key hashing、CAS/fence 在 `bps-sdk/redisstore`。c3api 不写 BPS token key，也不保存登录会话。
 - **profile 只写**：授权成功后由 SDK 生成并随 identity envelope 持久化；请求、响应、日志都没有 raw profile。
-- **身份组**：`credential.Type.IdentityGroup()` 是查重作用域的唯一来源（codex-oauth/codex-pat 同组，bps 独立）；`account_ext` 的唯一性由 `migrations/0002_account_ext_identity_group` 的部分唯一索引承载，Go 侧不再复制第二套类型判断。
+- **身份组**：`credential.Type.IdentityGroup()` 是查重作用域的唯一来源（codex-oauth/codex-pat/siwc 同组，bps 独立）；`account_ext` 的唯一性由 `migrations/0002_account_ext_identity_group` 的部分唯一索引承载，Go 侧不再复制第二套类型判断。
 - **迁移**：已应用迁移不可变；schema 变更只新增 `internal/db/migrate/migrations/NNNN_*`，版本水位与 head 快照以迁移包自身为准，不在别处复写。**baseline 表加列**还要登记 `repository.PostBaselineColumns()`（gen 的 `MigrateHookForBaseline` 据此从 0001 生成物裁列，物理列由新 NNNN 迁移 ADD COLUMN 补——0001 不重生成、runtime automigrate 仍建全列），并随依赖一起抬 `migrate.RequiredVersion`；先例见 `template_exts.request_patch` / `0004_custom_request_patch`（架构文档 §6）。
 - **出站传输**：`template_ext.codex_responses_transport` 对 Responses 原生 provider（codex/bps）同义；`ws` 只改上游车道，客户端 HTTP 仍收 SSE；catalog 恒为 HTTP，不是传输的前置条件。
 - **本地拒绝**：`sdkbridge.BPSLocalRejectMessage` 是唯一文案映射；只输出固定句或字段名，SDK 错误原文与上游 body 不出适配器。
+
+## SIWC（`siwc`）接入边界
+
+- **第四种 codex 通道类型**：`siwc` 与 codex-oauth/codex-pat 同一身份组（同一上游 ChatGPT
+  身份命名空间）、同一 `account_ext` 列组，但打 **OpenAI 平台面**（`api.openai.com/v1`）而不是
+  codex 后端面；平台面由 SDK 的 Auth 自报 profile（`codexsdk.SIWCWithRotation` /
+  `SIWCToken`），网关不传 URL/头。
+- **数据面全在 SDK**：authorize URL / 回调校验 / 换码 / 再授权 / 刷新 / 轮转 / 判死分类都在
+  `codex-sdk`；c3api 只做端点、持久化（oauth 三列 + `codex_identity.siwc` 子树）、控制台与调度。
+  `internal/sdkbridge/siwc_cred.go` 是 domain→SDK 材料的**唯一**映射点。
+- **无服务端登录会话**：pending（含 PKCE verifier）由浏览器持有并回传，网关不落中转状态
+  （因此不需要 Redis/TTL）；登录状态走返回值（`authorized`/`reauth_required`/`denied`）。
+- **能力与创建面**：`siwc` 在 `credential.typeCapsTable` 里是 `loginOnly=true` +
+  `supportsContinuation=false` 的**反例**（平台面 `store=false`）——任何"能力=通道"或
+  "创建面=通道"的推导都会在 `TestTypeBehaviorFrozen` / `TestContinuationCapabilityIsNotChannel` 上红。
 
 ## 分层与请求流
 

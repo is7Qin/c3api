@@ -41,8 +41,9 @@ const (
 	ProbeReasonLatencyBudgetExceeded = "latency budget exceeded"
 
 	// ProbeRuleReasonMaxLen 是 reason 落库前的截断上限（与迁移里的
-	// reason varchar(64) 同值）。reason 取自 domain.ProbeError* 白名单（最长
-	// 的一条是 ProbeErrorCodexTokenExpired），截断只是防御，不改变白名单语义。
+	// reason varchar(64) 同值）。reason 取自 domain.ProbeError* 白名单；最长的两条
+	// 是 ProbeErrorCodexTokenExpired 与 ProbeErrorSIWCTokenExpired（等长，各 47 字节），
+	// 截断只是防御，不改变白名单语义。
 	ProbeRuleReasonMaxLen = 64
 	// ProbeRuleNameMaxLen / ProbeRuleModelMaxLen / ProbeRuleRegexMaxLen 是规则字段
 	// 的长度上限（与迁移的 varchar 宽度同值；expect_regex 在 SQL 里是 text，

@@ -42,11 +42,19 @@ import (
 type IdentityEnvelope map[string]json.RawMessage
 
 // IdentityPatch describes fields owned by a writer. A nil InstallationID means
-// "leave it untouched"; SetBPSProfile with a nil/empty profile removes bps.
+// "leave it untouched"; SetBPSProfile / SetSIWC with a nil/empty profile removes
+// that subtree.
+//
+// 两个子树字段是**互相独立**的：调用方一次可以只声明其中一个（另一个零值 =
+// 不动）。合并语义是 merge-on-write——未知键与未声明的子树一律原样保留。
 type IdentityPatch struct {
 	InstallationID *string
 	BPSProfile     json.RawMessage
 	SetBPSProfile  bool
+	// SIWC 是 `codex_identity.siwc` 子树的写入值（spec §4.3）。SetSIWC 且
+	// SIWC 为空/null ⇒ 删除该键；nil 写 + SetSIWC=false ⇒ 完全不动。
+	SIWC    json.RawMessage
+	SetSIWC bool
 }
 
 // ParseIdentityEnvelope accepts only a JSON object. SQL NULL and JSON null are
@@ -154,12 +162,25 @@ func (e IdentityEnvelope) BPSProfile() json.RawMessage {
 	return append(json.RawMessage(nil), e["bps"]...)
 }
 
+// SIWC 返回 `siwc` 子树的**副本**（空缺 ⇒ nil）。副本语义与 BPSProfile 一致：调用方
+// 改不动 envelope 里的原始字节；nil 表示「没有 SIWC 登录材料」，不是空对象。
+func (e IdentityEnvelope) SIWC() json.RawMessage {
+	return append(json.RawMessage(nil), e["siwc"]...)
+}
+
 func (e IdentityEnvelope) MergeCodexInstallation(id string) (IdentityEnvelope, error) {
 	return MergeIdentityEnvelope(e, IdentityPatch{InstallationID: &id})
 }
 
 func (e IdentityEnvelope) ReplaceBPSProfile(profile json.RawMessage) (IdentityEnvelope, error) {
 	return MergeIdentityEnvelope(e, IdentityPatch{BPSProfile: profile, SetBPSProfile: true})
+}
+
+// ReplaceSIWCProfile 只写 `siwc` 子树（其余键保留）。它与 ReplaceBPSProfile 是同一份
+// 合并语义的薄入口——规范化与校验的唯一实现在 MergeIdentityEnvelope，不许在这里
+// 复制第二份。
+func (e IdentityEnvelope) ReplaceSIWCProfile(profile json.RawMessage) (IdentityEnvelope, error) {
+	return MergeIdentityEnvelope(e, IdentityPatch{SIWC: profile, SetSIWC: true})
 }
 
 // MergeIdentityEnvelope applies a writer-owned patch to a copy of e, leaving
@@ -179,21 +200,43 @@ func MergeIdentityEnvelope(e IdentityEnvelope, patch IdentityPatch) (IdentityEnv
 		out["installation_id"] = b
 	}
 	if patch.SetBPSProfile {
-		if len(bytes.TrimSpace(patch.BPSProfile)) == 0 || bytes.Equal(bytes.TrimSpace(patch.BPSProfile), []byte("null")) {
-			delete(out, "bps")
-		} else {
-			canonical, err := CanonicalJSON(patch.BPSProfile)
-			if err != nil {
-				return nil, fmt.Errorf("identityenv: invalid BPS profile: %w", err)
-			}
-			var object map[string]json.RawMessage
-			if err := json.Unmarshal(canonical, &object); err != nil || object == nil {
-				return nil, fmt.Errorf("identityenv: BPS profile must be a JSON object")
-			}
-			out["bps"] = canonical
+		if err := setOpaqueObject(out, "bps", "BPS", patch.BPSProfile); err != nil {
+			return nil, err
+		}
+	}
+	if patch.SetSIWC {
+		// `siwc` 子树与 `bps` 同款语义（值规范化/对象校验的唯一实现见
+		// setOpaqueObject）：nil/空/null ⇒ 删除，否则写规范化 JSON 对象。
+		if err := setOpaqueObject(out, "siwc", "SIWC", patch.SIWC); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
+}
+
+// setOpaqueObject 写入一个 opaque 对象子树（`bps` / `siwc` 共用）：
+//   - nil / 空 / JSON null ⇒ **删除该键**（调用方要表达的"没有这个子树的材料"）；
+//   - 其余 ⇒ 必须是 JSON **对象**，落库前经 CanonicalJSON 规范化（语义等同的唯一判据）。
+//
+// 为什么合到一处：两个子树的规则逐字相同，各写一份就等于两处可能漂移（一处加了对象
+// 校验、另一处忘了 ⇒ 非对象能进 envelope，下游解码成零值）。错误文案按 label 拼，
+// 因此 BPS 侧的历史文案（`identityenv: invalid BPS profile: …` /
+// `identityenv: BPS profile must be a JSON object`）逐字节不变。
+func setOpaqueObject(out IdentityEnvelope, key, label string, raw json.RawMessage) error {
+	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		delete(out, key)
+		return nil
+	}
+	canonical, err := CanonicalJSON(raw)
+	if err != nil {
+		return fmt.Errorf("identityenv: invalid %s profile: %w", label, err)
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(canonical, &object); err != nil || object == nil {
+		return fmt.Errorf("identityenv: %s profile must be a JSON object", label)
+	}
+	out[key] = canonical
+	return nil
 }
 
 func IdentityJSONEqual(a, b []byte) bool {

@@ -21,10 +21,14 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
   模板，生成式动作因此固定 `generateContent`）+ 鉴权头 `x-goog-api-key`（URL **不含**
   `?key=`）；它仍走 `probeStatic` 这一个出口函数（成功判定的两个常量不许长到新函数里，
   见不变量 15 的 AST 允许名单门）。
-- codex 族（`codex-pat` / 未过期 `codex-oauth`）：`internal/sdkbridge.StreamBodyOnce`
+- codex 族（`codex-pat` / 未过期 `codex-oauth` / `siwc`）：`internal/sdkbridge.StreamBodyOnce`
   （文本四格式）、`sdkbridge.GenerateImageOnce`（images）、`sdkbridge.SearchOnce`
   （search）；只搬运 SDK 机制。请求体、200 body 读取、SSE 终态、成功判定与预览
   全部在本包。**不走**生产 `sdkbridge.Codex` 条目/Auth/失败回调/轮转。
+  **"面"由凭据类型决定**（`siwc` = OpenAI 平台面 `api.openai.com/v1`，其余 codex 后端面
+  `chatgpt.com/backend-api/codex`）：origin 经 `codexProbeOrigin(spec.CredentialType)`
+  派生，鉴权入口经 `StreamBodyOnce` 的 credential-type 入参派生（`SIWCToken` 不发
+  `Chatgpt-Account-Id`）。两处必须同源（同一次 spec），不允许各自写死 host。
 - custom 模板的静态 key 族同时消费模板 `request_patch`（spec `custom-request-patch` §7.3/§7.4）：`ProbeSpec.Upstream` 由 service 与逐格式路径同一处装填；6 个 factory 调用（`probe.go` 的 `ChatCompletionRaw`/`ResponseRaw`/`AnthMessageRaw`/`RawPost`(gemini) + `content.go` 的 `ImagesRaw`/`SearchRaw`）的头装饰器由 `domain.RequestPatchHeaderDecorator` 构造（`probeHeaderDecorator` 零逻辑投影，apiKey 固定取 `spec.Credential` **原始裸 key**），body 经 `(*Prober).applyBodyPatch` → `domain.ApplyRequestPatch` 在既有合成体之后、出站之前应用——层选择/逐层判据/执行器全部与 proxy 共用**唯一实现**，本包只做零逻辑委托，不复制判据。格式键与上游路径同键（`openai-responses-ws` 探测实际走 HTTP responses 语义但键与 path 一致）；images 按 `ProbeSpec.ImageMode` 取 `openai-images.generations` / `.edits`，edits multipart **只注入头**（非 JSON 结构性跳过、不触告警）；无配置 ⇒ nil 装饰器 / 原 slice（0 alloc，注入回调的生产形态下同样硬断言）。
 - **残余失败可观测性（P5 fix1，spec §7.4/§8）**：JSON body 但 sjson 残余失败（保存期已拦，只可能是手工改库的脏值）⇒ 原 body 裸透传、探测不中止、不分类为 probe 失败，并调用构造期注入的 `Options.PatchWarn(templateID, format)` **恰好一次**（nil = 静默）。该回调由组合根（`cmd/server/wiring_billing.go`）注入 `proxy.PatchWarnFunc(log)`——HTTP/WS 面同一份固定文案 + 同一张 `template_id+format` 1min 限频表的**单一实现**（见 `internal/proxy/request_patch.go` 的 `emitBodyPatchWarn`/`bodyPatchWarnGate`）。**probe 包自身仍不写日志、不 import logx、不新增架构边**，只把「残余失败发生了」这一事实交给注入的 func；成功/结构性跳过/无配置路径都不触回调。
 - 不落库、不计费、不改账号状态、不进调度/规则/失败统计。
@@ -81,7 +85,8 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
 1. **出站目标只来自存储配置**：请求体/query 无 URL/host/路径字段；`BaseURL` +
    路径由 service 传入。
 2. **origin 锁定**：`originGuard` 只放行 scheme + hostname + 规范化端口完全一致的
-   请求（codex 固定 `https://chatgpt.com`）；内部 reject 文案
+   请求（codex 通道按凭据类型派生：codex 面固定 `https://chatgpt.com`，`siwc` 面固定
+   `https://api.openai.com`，见 `codexProbeOrigin`）；内部 reject 文案
    `probe blocked request to …` 不作为结果。
 3. **不跟随重定向**：静态族 `CheckRedirect = http.ErrUseLastResponse`；codex SDK
    `StreamBody` 自带 no-redirect client。3xx 原样作为失败结论（status_code=3xx）；
@@ -150,8 +155,8 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
    该通道必须在 `AGENTS.md` 与本条同时可见——删任一处即失去约束。
    门禁：`cmd/server` 的 `TestRulesPathNeverCallsProbeWithRaw`。
 9. **codex one-shot seam**：`sdkbridge.StreamBodyOnce` / `GenerateImageOnce` /
-   `SearchOnce` 只构造临时 PAT client 并搬运 HTTP 状态/raw；body 由 seam 恰好关闭
-   一次。生成图片 typed success 的真实状态由 status-capture transport 取回，严禁
+   `SearchOnce` 只构造临时静态凭据 client（PAT 或 SIWC 平台令牌）并搬运 HTTP 状态/raw；
+   body 由 seam 恰好关闭一次。生成图片 typed success 的真实状态由 status-capture transport 取回，严禁
    把 201/204/206 冒充 200；200 读出 >上限（StreamBodyOnce/SearchOnce 2 MiB、
    GenerateImageOnce 8 MiB）→ `sdkbridge.ErrBodyTooLarge` → 固定
    `response exceeds 2 MiB` / images `response exceeds 8 MiB`。

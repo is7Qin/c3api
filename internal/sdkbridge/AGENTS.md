@@ -23,12 +23,29 @@
   与 `Prepare` 两处 `reportFatal` 均跳过、传输取模板值（空=HTTP，不按 Format 推导）、
   `Detail=裸 code`/`OutputPreview=未脱敏`（由 service 收口）；AccountFatal 删除该代际
   auth 与全部共享 client（同 K 可重建）；探测可触发 token 轮换（写 Redis）。
+- **SIWC 数据面（`siwc_cred.go`）**：`siwc` 凭据的 domain→SDK 映射与 Auth 装配
+  （`buildSIWCAuth`）。三件事：`SIWCWithRotation` 由 **Auth 自报平台面 profile**
+  （`api.openai.com/v1`，平台头集合、`platformBody`、不发 `Chatgpt-Account-Id`），
+  网关不传 URL/头；`WithOnTokenRotatedExpiry` 把**真实**到期时刻写进条目槽
+  （`codexEntry.expiresAt`，`atomic.Pointer[time.Time]`），`rotateWriteback` 只读槽；
+  `WithOnAuthFatal` 与 codex 共用同一判死回调。字段分区（`oauth` 三列是 at/rt/expiry
+  的运行时真值，`codex_identity.siwc` 子树是登录材料）只在本文件合并一次。
+- **expiry 槽不许传 nil**：`RotationStore.WriteOAuthRotation` 的 nil 语义是
+  `ClearCodexOauthExpiresAt()`，而探测面把本地过期列当唯一过期判据 ⇒ 传 nil = 让账号
+  立刻被判过期。槽只在"从未有过过期信息"时才为 nil；
+  `storeRotatedExpiry`（零值 = 不覆盖）。
+- **条目换代判据只有 `credSig`**（oauth refresh / pat key / codex account id）：
+  `siwc` 子树变化或 K 前进都**不**换代（Auth 的 at 缓存/单飞/轮转状态必须连续），
+  重登靠 oauth refresh 列换代。门禁：`TestCodexSIWCEntryReuseFollowsCredSigOnly`。
 - 诊断/探测 seam（`stream_body_once.go` / `one_shot.go`）——全部只做一次临时
-  PAT client + `WithTransport`（不传 `WithTimeout`；期限只由 ctx 决定），
+  **静态凭据** client + `WithTransport`（不传 `WithTimeout`；期限只由 ctx 决定），
   **不取** ClientTable/Auth 缓存、**不装** fatal 回调、**不轮转**、**不写日志**；
   身份恒为匿名（`codexsdk.Identity{}`），**不经会话簿**（不读写 Redis）；探测 payload
   自带 `model`，不会触发 SDK 本地拒绝：
-  - `StreamBodyOnce`：`StreamBody` 的 200/非 200 状态与 raw 搬运；
+  - `StreamBodyOnce(ctx, cred, token, accountID, transport, payload, readBody)`：
+    `StreamBody` 的 200/非 200 状态与 raw 搬运；**凭据类型决定鉴权入口**——
+    `credential.TypeSIWC` → `SIWCToken(token)`（平台面静态令牌，不发
+    `Chatgpt-Account-Id`），其余 → `PAT(token, WithPATAccountID(accountID))`；
     `AuthPermanentlyRevokedError` 记 401；200 body 在 `BodyReader` 返回后恰好
     关闭一次；`BodyReader` 禁止 Close。
   - `GenerateImageOnce(ctx, token, accountID, transport, params)`：SDK
@@ -85,6 +102,13 @@
   都要在，多一个少一个都红）；新增计数器必须同时改 `want` 表、openapi 注释与
   `web/src/locales/{en,zh}.ts`。
 
+## 最近变更
+
+- 2026-12（`codex-siwc-login` S2a）：新增 `siwc_cred.go`（SIWC domain→SDK 映射 +
+  `buildSIWCAuth`）；`codexEntry.expiresAt` 从裸字段改为 `atomic.Pointer[time.Time]`
+  槽，`rotateWriteback` 读槽（codex 面仍是构造期旧值，SIWC 面是最近一次轮转的真实
+  到期时刻）；`StreamBodyOnce` 增加 credential-type 入参。
+
 ## 不变量
 
 - 不记录/不回显 token、payload、上游原文；SDK error 文本不进入结果。
@@ -100,6 +124,8 @@
 
 ```bash
 go test ./internal/sdkbridge/ -count=1
+go test ./internal/sdkbridge/ -run 'TestCodexSIWC|TestSIWCRotateWriteback' -count=1 -v
+go test ./internal/sdkbridge/ -run TestSDKImportsOnlyInBridge -count=1
 go test ./internal/sdkbridge/ -run TestStreamBodyOnce -count=1
 go test ./internal/sdkbridge/ -run 'TestGenerateImageOnce|TestSearchOnce|TestOneShot' -count=1
 go test ./internal/sdkbridge/ -run TestCodexEgressTransportNoAutoGzip -count=1

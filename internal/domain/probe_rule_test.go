@@ -130,7 +130,7 @@ func TestObserveErrorClassTruncatedToLimit(t *testing.T) {
 	require.True(t, utf8.ValidString(o.ErrorClass), "截断不得切坏 UTF-8 序列: %q", o.ErrorClass)
 }
 
-// TestObserveCoversProbeErrorVocabulary 是 **A8** 的锚点：26 条固定错误分类逐条
+// TestObserveCoversProbeErrorVocabulary 是 **A8/A15** 的锚点：27 条固定错误分类逐条
 // 落表，且 false / unknown 两个集合与 spec §5.2 精确相等（不是「大致」）。
 //
 // 为什么要逐条：availability_status 会被聚合进账号条件，「哪条错误算账号坏了」
@@ -146,6 +146,7 @@ func TestObserveCoversProbeErrorVocabulary(t *testing.T) {
 		ProbeErrorUpstreamRedirect,
 		ProbeErrorBlockedRedirect,
 		ProbeErrorCodexTokenExpired,
+		ProbeErrorSIWCTokenExpired,
 	}
 	// unknown = 这次没测出来。
 	unknownClasses := []string{
@@ -169,7 +170,7 @@ func TestObserveCoversProbeErrorVocabulary(t *testing.T) {
 		ProbeErrorImageURLInvalid,
 		ProbeErrorImageURLTooLarge,
 	}
-	require.Len(t, falseClasses, 7, "spec §5.2 的 false 集合恰 7 条")
+	require.Len(t, falseClasses, 8, "spec §5.2 的 false 集合恰 8 条（SIWC 过期是确定性凭据事实）")
 	require.Len(t, unknownClasses, 19, "spec §5.2 的 unknown 集合恰 19 条")
 
 	for _, class := range falseClasses {
@@ -186,7 +187,7 @@ func TestObserveCoversProbeErrorVocabulary(t *testing.T) {
 	}
 
 	// 两个集合不得重叠，且并集必须与**真实常量集**精确相等。
-	seen := make(map[string]bool, 26)
+	seen := make(map[string]bool, 27)
 	for _, class := range append(append([]string{}, falseClasses...), unknownClasses...) {
 		require.False(t, seen[class], "%q 在两张表里重复出现", class)
 		seen[class] = true
@@ -196,7 +197,7 @@ func TestObserveCoversProbeErrorVocabulary(t *testing.T) {
 	// ProbeError* 而没裁决它的 availability 语义时，本断言当场红——否则它会静默
 	// 落 unknown，「哪条错误算账号坏了」就又漂了一格。
 	_, allClasses := probeErrorVocabulary(t)
-	require.Len(t, allClasses, 26, "spec §5.2 词表恰 26 条（新增常量须同时裁决语义并同步本条）")
+	require.Len(t, allClasses, 27, "spec §5.2 词表恰 27 条（新增常量须同时裁决语义并同步本条）")
 	allSet := make(map[string]bool, len(allClasses))
 	for _, class := range allClasses {
 		allSet[class] = true

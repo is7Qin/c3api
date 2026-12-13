@@ -15,8 +15,10 @@ import (
 //
 // gemini 只在 api_key 与 custom 两行（spec chat-to-gemini §4.2）：它是**上游
 // 格式**（/v1beta/models/{model}:generateContent），需要逐模型路径与直连端点；
-// 生态三类型（responses-special/codex-oauth/codex-pat）的固定端点是 Responses
-// 面，BPS 的 SDK 只跑 Responses/WS，故四行显式不含。
+// 生态类型（responses-special/codex-oauth/codex-pat/siwc）的固定端点是 Responses
+// 面，BPS/SIWC 的 SDK 只跑 Responses/WS，故这些行显式不含。SIWC 的画像更窄：
+// 平台面（api.openai.com/v1）没有 images/search 端点语义（spec §2 非目标），所以它
+// **只**有 Responses 两种格式——images/search 在选号阶段就被格式门挡掉。
 //
 // 一张表，两种视图——不是两份实现：
 //   - 管理面（service 的 validateFormatsForType）问「这个类型允许哪些格式」，对
@@ -68,6 +70,12 @@ var allowedFormats = map[credential.Type][]RequestFormat{
 		FormatOpenAISearch,
 	},
 	credential.TypeBPS: {
+		FormatOpenAIResponses,
+		FormatOpenAIResponsesWS,
+	},
+	// SIWC 走 OpenAI 平台面：只有 Responses 两种格式（images/search/usage 在平台面
+	// 上没有同构端点，spec §2 非目标 ⇒ 由本表挡在选号阶段，而不是等到上游 404）。
+	credential.TypeSIWC: {
 		FormatOpenAIResponses,
 		FormatOpenAIResponsesWS,
 	},

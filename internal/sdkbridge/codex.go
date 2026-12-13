@@ -19,6 +19,7 @@ import (
 	codexsdk "github.com/is7Qin/codex-sdk"
 
 	"github.com/is7qin/c3api/internal/codexproto"
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/storeerr"
 	"github.com/is7qin/c3api/pkg/egress"
@@ -125,8 +126,14 @@ const codexWSConnCacheCapacity = 256
 // codexEntry 单账号缓存条目：Auth（HTTP/WS 双面共享——at 缓存/单飞/rt 轮换
 // 在 SDK Auth 内）+ 重建判定签名 + fatal 已上报标记（双源去重——回调路径与
 // errors.As 路径共享同一 CAS）。
-// expiresAt 为构造时凭据携带的旧过期时刻（轮转回调无 expiry，回写保旧
-// 用；外部凭据变更 → 重建刷新）。
+// expiresAt 是**条目槽**：构造时以凭据携带的过期时刻初始化，此后由 SDK 的
+// `WithOnTokenRotatedExpiry` 在每次轮转时更新（SIWC 上游下发 expires_in；
+// codex 面没有 expires_in ⇒ 回调不被调用 ⇒ 槽保持构造期旧值）。rotateWriteback
+// 每次都读槽，因此两条路径都不会把 `codex_oauth_expires_at` 写成 nil（nil 在上游
+// 存储侧等于 Clear，探测面据此立刻判过期）。
+//
+// 必须是 atomic.Pointer（或条目锁保护的字段），**不能**是裸字段：SDK 回调（Auth
+// 单飞内）与请求路径上的 rotateWriteback 并发读它。
 //
 // client 桶**挂在条目上**（键 = 出口 × responses 传输），表只映射 accountID → 当前
 // 条目：桶的可见性与条目同生命周期，于是"条目被替换/删除"= "它的桶再也无人可达"。
@@ -190,7 +197,7 @@ type codexEntry struct {
 	// clients 本条目私有的 HTTPClient 桶（出口 × responses 传输）。**只由 ClientTable
 	// 在表锁内访问**——条目一旦离开表就不可达，迟到写入自然落空。
 	clients   map[clientKey]*codexsdk.HTTPClient
-	expiresAt *time.Time
+	expiresAt atomic.Pointer[time.Time]
 	reported  atomic.Bool
 	// usage 额度快照缓存（GetUsageSnapshot 5min TTL）+ 失败冷却起点
 	// （60s——gate Major 2）：重建（sig 变化）随新条目一并清除；usageErr 只存
@@ -1214,21 +1221,31 @@ func (a *Codex) translateDialError(e *codexEntry, p Prepared, err error) error {
 }
 
 // buildAuth 按 cred 构造 SDK Auth（构造前校验）：
+//   - siwc：SIWCWithRotation(材料, WithOnAuthFatal, WithOnTokenRotatedExpiry,
+//     WithOnTokenRotated)——平台面 profile、登录材料映射与 expiry 槽的说明见
+//     siwc_cred.go（本函数只做类型分发）
 //   - codex-oauth：OAuthWithRotation(rt, WithOnAuthFatal(统一回调) [,
 //     WithInitialAccessToken(at)])——过期判定在网关侧构造前：OAuthExpiresAt 已
 //     过期 → 不传 WithInitialAccessToken（SDK 走初始 at 缺省路径，首请求前用
 //     rt 换取——auth_oauth.go:106-109 只判非空不判过期，401 自愈）；未过期/
 //     未知（nil）→ 预置单参 at 避免首调用强制 refresh
 //   - WithOnTokenRotated（§1）：每次 refresh 成功产出新 at+rt → account_ext
-//     部分更新回写（幂等；回调在 SDK 单飞内串行——同账号并发轮转不重复回写）
+//     部分更新回写（幂等；回调在 SDK 单飞内串行——同账号并发轮转不重复回写）。
+//     codex 面的轮转**没有** expires_in（上游不下发），所以这里不装 expiry 回调，
+//     条目槽保持构造期值（回写保旧）；SIWC 面才装
+//     WithOnTokenRotatedExpiry（见 buildSIWCAuth）
 //   - codex-pat：PAT(key, WithPATOnAuthFatal(统一回调))——PAT 致命 401 在 SDK
 //     内分类后同走 OnAuthFatal 禁用链路（毒化 + 单次上报，与 OAuth 双源去重共用）
-//   - 空 rt（oauth 缺 refresh_token）→ 上报失效（凭据不完整）并返回错误，不
+//   - 空 rt（oauth/siwc 缺 refresh_token）→ 上报失效（凭据不完整）并返回错误，不
 //     panic
 //   - 账号标识：DB 显式值经 WithOAuthAccountID/WithPATAccountID 透传（SDK 不
 //     派生——派生点唯一在落库，管理面导入行/单账号保存）；空 = 不发头。变更 →
-//     credSig 变化 → 客户端重建（账号身份变更语义）
+//     credSig 变化 → 客户端重建（账号身份变更语义）。SIWC 的账号标识是 id_token
+//     sub，平台面不发 Chatgpt-Account-Id，故**不**传 WithOAuthAccountID
 func (a *Codex) buildAuth(cred *domain.AccountCredential, e *codexEntry) (codexsdk.Auth, error) {
+	if cred.CredentialType == credential.TypeSIWC {
+		return a.buildSIWCAuth(cred, e)
+	}
 	// 判死回调的**事件来源 K = 条目当前 K**（回调触发时才读，不捕获构造期的值）：
 	// 与轮转回写同一条规则——凭据自身的证据落在"这条活条目此刻被授权的那一代"上。
 	//
@@ -1252,7 +1269,9 @@ func (a *Codex) buildAuth(cred *domain.AccountCredential, e *codexEntry) (codexs
 	if cred.OAuthRefreshToken == "" {
 		return nil, errCredentialIncomplete // 上报在 clientFor 锁外执行（见 clientFor）
 	}
-	e.expiresAt = cred.OAuthExpiresAt // 回写保旧（SDK 回调无 expiry）
+	// 回写保旧：codex 面没有每次轮转的 expiry（SDK 不下发 expires_in），槽值即构造期
+	// 旧值；rotateWriteback 读槽，绝不传 nil 清列。
+	e.expiresAt.Store(cred.OAuthExpiresAt)
 	opts := []codexsdk.OAuthOption{
 		// 统一回调装配（§3）：SDK 判死（RT 判死码 / token 端点 401 / 账号
 		// 禁用 / AT 401 判死 / 回调连续失败）→ 双源去重单次上报
@@ -1492,7 +1511,8 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 //   - **来源门（本地）**：条目已不是当前版本 ⇒ 这次轮转属于旧凭据，直接丢弃
 //     （写进去就是"旧 Auth 覆盖管理员刚换上的新凭据"）
 //   - account_ext 部分更新 upsert（codex_oauth_token + codex_oauth_refresh_token +
-//     codex_oauth_expires_at 保旧——携带 e.expiresAt 构造时旧值），**带存储围栏**：
+//     codex_oauth_expires_at——携带条目槽值：codex 面是构造期旧值（保旧），SIWC 面
+//     是最近一次 `WithOnTokenRotatedExpiry` 写入的**真实**到期时刻），**带存储围栏**：
 //     `expectedIdentityRevision = e.srcRev`（**条目当前**的身份代际），命中 0 行 ⇒
 //     身份已被管理面替换 ⇒ storeerr.ErrStaleIdentityRevision
 //
@@ -1535,7 +1555,13 @@ func (a *Codex) rotateWriteback(e *codexEntry, at, rt string) {
 	srcRev := e.srcRev.Load()
 	ctx, cancel := context.WithTimeout(context.Background(), rotateWritebackTimeout)
 	defer cancel()
-	err := a.rotate.WriteOAuthRotation(ctx, e.accountID, srcRev, at, rt, e.expiresAt)
+	// expiry 从条目槽读（**不是**构造期捕获的局部变量）：SIWC 每次轮转的
+	// expires_in 经 WithOnTokenRotatedExpiry 先写进槽，这里才能把真实值落库；
+	// codex 面槽恒为构造期旧值（回写保旧）。nil 只可能出现在"从未有过过期信息"
+	// 的账号上——**不得**为了"清列"而发明 nil（nil ⇒ ClearCodexOauthExpiresAt ⇒
+	// 探测面按本地过期列立刻判过期）。
+	expiresAt := e.expiresAt.Load()
+	err := a.rotate.WriteOAuthRotation(ctx, e.accountID, srcRev, at, rt, expiresAt)
 	if err != nil {
 		if errors.Is(err, storeerr.ErrStaleIdentityRevision) {
 			// 存储围栏拒绝：这一版身份已被管理面替换（旧 Auth 在途 refresh 迟到的
