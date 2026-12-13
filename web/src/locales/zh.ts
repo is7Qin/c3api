@@ -454,7 +454,7 @@ export default {
       "codex-oauth": "Codex OAuth",
       "codex-pat": "Codex PAT",
       "bps": "BPS OAuth",
-      "siwc": "ChatGPT 登录（SIWC）",
+      "siwc": "ChatGPT SIWC",
       "custom": "高级自定义"
     },
     "ecoFormatHint": "生态类型只支持 OpenAI Responses / Responses (WS) / Images / Search 格式",

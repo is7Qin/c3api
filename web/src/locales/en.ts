@@ -454,7 +454,7 @@ export default {
       "codex-oauth": "Codex OAuth",
       "codex-pat": "Codex PAT",
       "bps": "BPS OAuth",
-      "siwc": "Sign in with ChatGPT (SIWC)",
+      "siwc": "ChatGPT SIWC",
       "custom": "Advanced custom"
     },
     "ecoFormatHint": "Ecosystem types support only OpenAI Responses / Responses (WS) / Images / Search formats",
