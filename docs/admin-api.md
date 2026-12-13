@@ -10,6 +10,7 @@
 - **错误格式**：非 2xx 响应体为 `{"error": "<消息>"}`。404 的消息含缺失资源 id（如 `service: not found: id=999 missing`），便于定位。
 - **ID**：路径参数 `{id}` 为模板/账号/分组的整数 ID。
 - **更新语义**：`PUT` 为**全量替换**——请求体中的字段整体覆盖，未提供的字段清零（仅提供部分字段的 `PUT` 会把缺失字段重置为空/零值）。批量 `batch-update` 为**部分更新**（只改 `fields` 中提供的字段）。
+- **凭据类型只有一条兼容轴：上游面**（`credential.Type.SameUpstreamFace`）。四个面是 **`static-key`**（`api_key` / `responses-special` / `custom`）、**`codex backend`**（`codex-oauth` / `codex-pat`）、**`BPS`**（`bps`）与 **`SIWC platform`**（`siwc`）。四个写面——账号 `PATCH` 换模板、账号批量换模板、模板改 `credential_type`、`PUT /accounts/{id}/ext` 写凭据行——跨面一律 `400`（`ErrInvalidInput`，不是 `403`/`409`）；同一面内照旧放行（`codex-oauth ↔ codex-pat`、`api_key ↔ custom ↔ responses-special`，以及同类型自身）。**读面不变**：历史遗留的跨面 `account_ext` 行仍可读（模板不是 Responses provider 时按 ext 行自身类型投影），但任何写面都会拒绝——没有回填，也不需要清理存量。
 - **列表响应**：templates / accounts / groups 三个旧端点统一返回 `{"total": <满足筛选的总数>, "rows": [...]}`，支持 `limit` / `offset` 分页、筛选参数与白名单 `sort` / `order` 排序（非法 `sort` / `order` → `400`）。兑换码与模型价格为**增强分页范式**（`page` / `page_size`，1-based），见对应章节。
 - **金额单位（两个面，勿混）**：**明细/计数面恒为整数「单位」**（`1 USD = 1,000,000,000 单位`，即 **1 单位 = 1e-9 USD**；常量唯一在 `domain.MoneyUnitsPerUSD`）——`usage_logs` 的 `Cost` / `RawCost`、价格快照 `Price*Millis`（**token 侧**每 M token 单位；`PricePerCallMillis` 例外——**单位/单元**：search 每次 / 图片每张，**不除 1e6**）、key 的 `Quota` / `QuotaUsed`、`/routing/frontier` 的 `input_unit_cost`（单位/1M 输入侧 token）；这些字段在 API 边界**原样下发，不做换算**。**聚合/账户面恒为 USD float64**——`users.balance`、`temp_balances.amount_usd` / `total_usd`、兑换码 `value`、`/stats/*` 与 `/overview` 的 `Cost` / `cost_usd` / `raw_cost_usd`；这些字段由服务端按 `单位 ÷ 1e9` 换算后下发。同一含义在两面的类型与量纲不同（如 `usage_logs.Cost` 是整数单位 int64，`/stats/trend` 的 `Cost` 是 USD float64），客户端不得跨面直接比较或相加。
 - **历史命名**：列名/字段名里的 `*_millis` / `*_milli` / `credit_milli` 与旧文档的「毫分」措辞，一律**按新单位（1e-9 USD）解读**——列名不改，改列名是另一件事。⚠ 单位变更（1e-5 → 1e-9 USD，spec `money-unit-scale`）由迁移 `0016_money_unit_scale` 一次性把每个金额列 ×10000 完成，**必须先停机滚升**（`replicas=0` → 等心跳过期 → `helm upgrade` → 恢复；preflight 会拒绝有心跳实例时的升级）。
@@ -197,6 +198,8 @@
 | `GET /api/admin/templates/{id}/ext` | 读取模板类型化扩展（编辑回显；生态三类型与 `custom` 模板有 ext 行） | `200`：ext 配置；`404` 无 ext 行 |
 | `PUT /api/admin/templates/{id}/ext` | 幂等写入模板类型化扩展（Create/Update 合一；**全列替换**：缺省字段即 NULL 清空） | `200`：写入后的 ext 配置 |
 
+> `PUT /api/admin/templates/{id}` 改 `credential_type` 时，新旧类型必须**同一个上游面**（`static-key` / `codex backend` / `BPS` / `SIWC platform`）——跨面（如 `api_key → codex-oauth`、`codex-oauth → siwc`、`bps → siwc`）→ `400`，模板行保持原值（不会留下与模板矛盾的 `account_ext` 行）。该面返回固定哨兵 `{"error":"service: invalid input"}`，客户端按状态码分支。同面改型（如 `api_key → custom`、`codex-oauth → codex-pat`）照旧允许；`credential_type` 没变时不进入判定。
+
 > `custom` 模板的 `upstream_paths` 是逐格式可选覆盖：键 ∈ `openai-chat` / `openai-responses` / `openai-responses-ws` / `anthropic` / `openai-search` / `openai-images.generations` / `openai-images.edits`，值为该格式的上游路径（可带 query），**留空的键回落该格式默认端点**。
 > 注意 `PUT` 是全列替换：只想改 `strip_image_tools` 时，必须把 `GET` 到的 `upstream_paths` 原样带回，否则路径会被一并清空并导致全部端点回落厂商默认。
 > 校验：路径先 trim、剥至多一个前导 `/`、限长 1..1024，再过白名单（拒 `\`、`;`、`#`、`@`、空格、控制字符、空段、`.`/`..` 段）；归一后的值落库，避免出现 `/v1/v1/...`。
@@ -373,6 +376,8 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 
 成功均 `200` 回显新代际账号对象；`404` 账号不存在；`409` 代际过期。
 
+> `template_id` 换模板受**上游面**约束（判据见「通用约定」）：新旧模板的 `credential_type` 必须同一个面（`static-key` / `codex backend` / `BPS` / `SIWC platform`），跨面 → `400`（`ErrInvalidInput`，不是 `403`/`409`），文案逐字为 `service: invalid input: cannot switch an account across upstream faces (static-key / codex backend / BPS / SIWC platform)`。拒绝是原子的：账号仍挂在旧模板上，同一补丁里的 `base_url` / `upstream_key` 等字段一个都不写。同面内照旧放行（`codex-oauth ↔ codex-pat`、`api_key ↔ custom ↔ responses-special`，以及同类型模板之间搬账号）。只判**换模板**——`template_id` 缺席、或指向当前模板时不进入判定。
+
 ### 账号列表（含运行时视图）
 
 `GET /api/admin/accounts`
@@ -429,6 +434,8 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 `fields` 用的是**同一个字段模型** `AccountConfigPatch`（与 `PATCH /accounts/{id}` 逐字段同语义、含三态规则）——即批量面能改 `PATCH` 能改的全部字段：`name` / `template_id` / `base_url` / `upstream_key` / `max_concurrency` / `group_ids` / `enabled` / `cache_domain` / `upstream_cost_multiplier`。逐字段的类型与约束见上文「创建账号」的字段表（`base_url` 按**合并后**的模板凭据类型判定、`upstream_key` 按**合并后**的模板类型判定等）。
 
 `fields` 必须至少提供一字段；`ids` 中任一 id 不存在 → `404`（事务全败）。成功 `200`：`{"updated": N, "items": [{"account_id": 1, "lifecycle_revision": 2}, ...]}`——**逐账号**回显新 C，供客户端下一次 CAS。批量面不携带逐账号前置条件（无 `If-Match`），但代际仍逐账号原子 +1；批量改 `group_ids` 时旧组与新组都会被刷新（旧∪新）。
+
+`fields.template_id` 换模板同样受**上游面**约束：跨面（如 `codex-oauth → api_key`、`siwc → codex-oauth`、`bps → siwc`）→ `400`，整批全败、一行都不写（判据在写事务之前逐行判定）。该面返回固定哨兵 `{"error":"service: invalid input"}`（仓储层的面清单文案不上线，客户端按状态码分支）；四个面见「通用约定」：`static-key` / `codex backend` / `BPS` / `SIWC platform`。
 
 ### codex 凭据批量导入
 
@@ -634,6 +641,8 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | `GET /api/admin/accounts/{id}/groups` | 读取账号的全部分组 id（编辑回显；不随账号列表返回） | `200`：`{"group_ids": [...]}` |
 | `GET /api/admin/accounts/{id}/ext` | 读取账号类型化鉴权扩展（编辑回显；`codex-oauth` / `codex-pat` / `siwc` / `bps` 账号有 ext 行） | `200`：ext 配置 |
 | `PUT /api/admin/accounts/{id}/ext` | 幂等写入账号类型化鉴权扩展（Create/Update 合一；全列更新含 NULL 清空）；凭据值真变 → 适配层重建 + 身份代际 K +1 | `200`：写入后的 ext 配置 |
+
+> `PUT /api/admin/accounts/{id}/ext` 的 `credential_type` 必须与账号模板**同一个上游面**（`static-key` / `codex backend` / `BPS` / `SIWC platform`）：跨面 → `400`（`ErrInvalidInput`），不落库、被拒凭据零残留。本端点另有既有的更严格校验——行类型必须与模板类型**完全相等**，因此同面不同型（`codex-pat` 行挂 `codex-oauth` 模板）同样是 `400`；面判据是它背后的存储层不变量，覆盖批量导入、SIWC 登录落库与 OAuth 轮转 CAS 等所有内部写入。**读面不变**：历史遗留的跨面 ext 行仍可读（模板不是 Responses provider 时按 ext 行自身类型投影，`GET` 照常返回），但任何写面都会拒绝——不回填、也不需要清理存量。
 
 ---
 
