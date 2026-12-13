@@ -18,6 +18,7 @@ const (
 	AccountExtCredentialTypeBps        AccountExtCredentialType = "bps"
 	AccountExtCredentialTypeCodexOauth AccountExtCredentialType = "codex-oauth"
 	AccountExtCredentialTypeCodexPat   AccountExtCredentialType = "codex-pat"
+	AccountExtCredentialTypeSiwc       AccountExtCredentialType = "siwc"
 )
 
 // Defines values for AccountTestRequestFormat.
@@ -148,6 +149,13 @@ const (
 	Invalid  ProxyImportRowResultReason = "invalid"
 )
 
+// Defines values for SIWCLoginResultStatus.
+const (
+	SIWCLoginResultStatusAuthorized     SIWCLoginResultStatus = "authorized"
+	SIWCLoginResultStatusDenied         SIWCLoginResultStatus = "denied"
+	SIWCLoginResultStatusReauthRequired SIWCLoginResultStatus = "reauth_required"
+)
+
 // Defines values for SupplierSettlementKind.
 const (
 	AdminRequest    SupplierSettlementKind = "admin_request"
@@ -156,11 +164,11 @@ const (
 
 // Defines values for SupplierSettlementStatus.
 const (
-	SupplierSettlementStatusApproved SupplierSettlementStatus = "approved"
-	SupplierSettlementStatusPaid     SupplierSettlementStatus = "paid"
-	SupplierSettlementStatusPaying   SupplierSettlementStatus = "paying"
-	SupplierSettlementStatusPending  SupplierSettlementStatus = "pending"
-	SupplierSettlementStatusRejected SupplierSettlementStatus = "rejected"
+	Approved SupplierSettlementStatus = "approved"
+	Paid     SupplierSettlementStatus = "paid"
+	Paying   SupplierSettlementStatus = "paying"
+	Pending  SupplierSettlementStatus = "pending"
+	Rejected SupplierSettlementStatus = "rejected"
 )
 
 // Defines values for TemplateCredentialType.
@@ -171,6 +179,7 @@ const (
 	CodexPat         TemplateCredentialType = "codex-pat"
 	Custom           TemplateCredentialType = "custom"
 	ResponsesSpecial TemplateCredentialType = "responses-special"
+	Siwc             TemplateCredentialType = "siwc"
 )
 
 // Defines values for TemplateSupportedFormats.
@@ -309,11 +318,11 @@ type AccountExt struct {
 	// CodexPatKey 凭据：pat
 	CodexPatKey *string `json:"codex_pat_key"`
 
-	// CredentialType 类型-列组约束（service 校验）：oauth 只允许 codex_oauth_* 列组；pat 只允许 codex_pat_key；bps 只允许 OAuth 列组，profile 仅存储不回显
+	// CredentialType 类型-列组约束（service 校验）：oauth 只允许 codex_oauth_* 列组；pat 只允许 codex_pat_key；bps 只允许 OAuth 列组，profile 仅存储不回显；siwc 只允许 OAuth 列组 + `codex_identity.siwc` 子树（登录材料：client_id/device_id/scope/redirect_uri/id_token/subject/email/earliest_refresh_at，仅存储不回显；账号只能由 SIWC 登录创建——通用创建面 400）
 	CredentialType AccountExtCredentialType `json:"credential_type"`
 }
 
-// AccountExtCredentialType 类型-列组约束（service 校验）：oauth 只允许 codex_oauth_* 列组；pat 只允许 codex_pat_key；bps 只允许 OAuth 列组，profile 仅存储不回显
+// AccountExtCredentialType 类型-列组约束（service 校验）：oauth 只允许 codex_oauth_* 列组；pat 只允许 codex_pat_key；bps 只允许 OAuth 列组，profile 仅存储不回显；siwc 只允许 OAuth 列组 + `codex_identity.siwc` 子树（登录材料：client_id/device_id/scope/redirect_uri/id_token/subject/email/earliest_refresh_at，仅存储不回显；账号只能由 SIWC 登录创建——通用创建面 400）
 type AccountExtCredentialType string
 
 // AccountGroupsResponse defines model for AccountGroupsResponse.
@@ -559,7 +568,7 @@ type CodexDeviceLoginCompleteBody struct {
 	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// TemplateId 模板类型须匹配 provider（codex-oauth 或 bps）；错配不会消费上游授权码。
+	// TemplateId 模板类型须匹配 provider（codex-oauth / bps；siwc 不走设备码，见 /accounts/codex-siwc-login）；错配不会消费上游授权码。
 	TemplateId int64 `json:"template_id"`
 
 	// UserCode 发起响应原样回传
@@ -1203,6 +1212,99 @@ type ProxyListResponse struct {
 	Rows []Proxy `json:"rows"`
 }
 
+// SIWCLoginCompleteBody 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。
+type SIWCLoginCompleteBody struct {
+	// CallbackUrl 授权后从浏览器地址栏复制回来的回调 URL（含一次性 code；不落日志、不回显）
+	CallbackUrl string `json:"callback_url"`
+
+	// GroupId 可选：新建账号归组（不存在 → 404，且不消费授权码）
+	GroupId *int64 `json:"group_id"`
+
+	// Pending 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
+	// `verifier` 是 PKCE 校验值，可与回调里的 code 换令牌——按凭据处理：不写日志、
+	// 不贴工单、不进错误文案。
+	Pending SIWCLoginPending `json:"pending"`
+
+	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400，且不消费授权码）
+	TemplateId int64 `json:"template_id"`
+}
+
+// SIWCLoginPending 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
+// `verifier` 是 PKCE 校验值，可与回调里的 code 换令牌——按凭据处理：不写日志、
+// 不贴工单、不进错误文案。
+type SIWCLoginPending struct {
+	// AgentName 授权页的 agent_name_hint（第一轮生效）
+	AgentName string `json:"agent_name"`
+
+	// ClientId 第一轮为空（用 SDK 的动态 client）；第二轮 = 回调签发的 oaiapp_…，必须与下一轮 refresh_token 同源替换
+	ClientId string `json:"client_id"`
+
+	// DeviceId SIWC host 身份（落 `siwc.device_id`，授权 URL 的 ext_agent_host_id）
+	DeviceId string `json:"device_id"`
+
+	// Nonce OIDC nonce（绑定 id_token）
+	Nonce string `json:"nonce"`
+
+	// RedirectUri 回调地址（平台不监听 127.0.0.1:1455：用户从地址栏复制该 URL）
+	RedirectUri string `json:"redirect_uri"`
+
+	// State CSRF state（与回调查询参数比对，不匹配 → 400 且不换码）
+	State string `json:"state"`
+
+	// Verifier PKCE code_verifier（敏感值）
+	Verifier string `json:"verifier"`
+}
+
+// SIWCLoginResult 发起响应 = `{authorize_url, pending}`（无 status）；完成响应 = `{status, …}`。
+// authorized 时凭据已落库（`codex_account_id` = id_token 的 sub，组合幂等键②）；
+// reauth_required 时**不落库**，只用返回的 authorize_url + pending 再走一轮；
+// denied 是用户在授权页拒绝（正常结果，不是错误）。
+type SIWCLoginResult struct {
+	// AccountId authorized：平台账号行 id
+	AccountId *int64 `json:"account_id"`
+
+	// AccountName authorized：账号名（新建 = 邮箱）
+	AccountName *string `json:"account_name"`
+
+	// AuthorizeUrl 授权页 URL（发起时必有；reauth_required 时是第二轮 URL，client_id 已换）
+	AuthorizeUrl *string `json:"authorize_url,omitempty"`
+
+	// CodexAccountId authorized：上游账号标识（id_token sub，组合幂等键②）
+	CodexAccountId *string `json:"codex_account_id"`
+
+	// Email authorized：登录邮箱（组合幂等键①）
+	Email *string `json:"email"`
+
+	// Imported authorized：true = 新建账号，false = 更新既有账号凭据
+	Imported *bool `json:"imported,omitempty"`
+
+	// Pending 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
+	// `verifier` 是 PKCE 校验值，可与回调里的 code 换令牌——按凭据处理：不写日志、
+	// 不贴工单、不进错误文案。
+	Pending *SIWCLoginPending `json:"pending,omitempty"`
+
+	// Status 完成调用才有：authorized 已落库 / reauth_required 需第二轮授权 / denied 用户拒绝
+	Status *SIWCLoginResultStatus `json:"status,omitempty"`
+}
+
+// SIWCLoginResultStatus 完成调用才有：authorized 已落库 / reauth_required 需第二轮授权 / denied 用户拒绝
+type SIWCLoginResultStatus string
+
+// SIWCLoginStart 发起 SIWC 登录（模板/分组/代理先校验，再生成待授权状态）。
+type SIWCLoginStart struct {
+	// GroupId 可选：新建账号归组（不存在 → 404，且不产生授权态）
+	GroupId *int64 `json:"group_id"`
+
+	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400；既有 codex-oauth/codex-pat/bps 模板不能承载 SIWC 账号）
+	TemplateId int64 `json:"template_id"`
+}
+
 // ServiceTierForce 分组级 service_tier 强制覆盖配置：键为档位（priority/ultrafast/flex），值为精确模型名 allowlist（区分大小写、不 trim、不支持通配）。档位键的大小写变体按 JSON 字段名折叠等价接受（如 Priority）；未知键/别名/含空白键 → 400。跨档位唯一、总数 ≤1000；非数组值/含空白或控制字节的模型名 → 400；某档为 null 与缺省同义（视为空列表）。空列表档位与全空对象 = 无配置（落 NULL）。PUT 全量替换语义：缺省（null/省略）= 保持原值；显式 {} = 清空。
 type ServiceTierForce struct {
 	Flex      *[]string `json:"flex,omitempty"`
@@ -1319,7 +1421,7 @@ type Template struct {
 	BaseURL   string    `json:"BaseURL"`
 	CreatedAt time.Time `json:"CreatedAt"`
 
-	// CredentialType 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点。
+	// CredentialType 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点；siwc 只支持 Responses HTTP（平台面 api.openai.com/v1，账号只能由 SIWC 登录创建）。
 	CredentialType *TemplateCredentialType `json:"CredentialType,omitempty"`
 
 	// DeletedAt 软删除时间戳；null = 存活（列表过滤已删；GET 单个可查已删项）
@@ -1333,7 +1435,7 @@ type Template struct {
 	UpdatedAt        time.Time                     `json:"UpdatedAt"`
 }
 
-// TemplateCredentialType 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点。
+// TemplateCredentialType 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点；siwc 只支持 Responses HTTP（平台面 api.openai.com/v1，账号只能由 SIWC 登录创建）。
 type TemplateCredentialType string
 
 // TemplateSupportedFormats defines model for Template.SupportedFormats.
@@ -1537,6 +1639,12 @@ type PostSupplierAccountsCodexDeviceLoginJSONRequestBody = DeviceLoginStartBody
 // PostSupplierAccountsCodexDeviceLoginCompleteJSONRequestBody defines body for PostSupplierAccountsCodexDeviceLoginComplete for application/json ContentType.
 type PostSupplierAccountsCodexDeviceLoginCompleteJSONRequestBody = CodexDeviceLoginCompleteBody
 
+// PostSupplierAccountsCodexSiwcLoginJSONRequestBody defines body for PostSupplierAccountsCodexSiwcLogin for application/json ContentType.
+type PostSupplierAccountsCodexSiwcLoginJSONRequestBody = SIWCLoginStart
+
+// PostSupplierAccountsCodexSiwcLoginCompleteJSONRequestBody defines body for PostSupplierAccountsCodexSiwcLoginComplete for application/json ContentType.
+type PostSupplierAccountsCodexSiwcLoginCompleteJSONRequestBody = SIWCLoginCompleteBody
+
 // PatchSupplierAccountsIdJSONRequestBody defines body for PatchSupplierAccountsId for application/json ContentType.
 type PatchSupplierAccountsIdJSONRequestBody = AccountConfigPatch
 
@@ -1596,6 +1704,12 @@ type ServerInterface interface {
 	// 完成 ChatGPT/BPS 设备码登录（落库归属 = JWT 本人；无跨用户会话可越权）
 	// (POST /api/user/supplier/accounts/codex-device-login/complete)
 	PostSupplierAccountsCodexDeviceLoginComplete(w http.ResponseWriter, r *http.Request)
+	// 发起 SIWC 登录（归属恒为 JWT 本人；无服务端会话）
+	// (POST /api/user/supplier/accounts/codex-siwc-login)
+	PostSupplierAccountsCodexSiwcLogin(w http.ResponseWriter, r *http.Request)
+	// 完成 SIWC 登录（落库归属 = JWT 本人；单次换码，不重试同一 code）
+	// (POST /api/user/supplier/accounts/codex-siwc-login/complete)
+	PostSupplierAccountsCodexSiwcLoginComplete(w http.ResponseWriter, r *http.Request)
 	// 账号用量聚合（统一 usage API——批量 ≤100 条；窗口 from/to 或 window 恰择一）
 	// (GET /api/user/supplier/accounts/usage)
 	GetSupplierAccountsUsage(w http.ResponseWriter, r *http.Request, params GetSupplierAccountsUsageParams)
@@ -1740,6 +1854,18 @@ func (_ Unimplemented) PostSupplierAccountsCodexDeviceLogin(w http.ResponseWrite
 // 完成 ChatGPT/BPS 设备码登录（落库归属 = JWT 本人；无跨用户会话可越权）
 // (POST /api/user/supplier/accounts/codex-device-login/complete)
 func (_ Unimplemented) PostSupplierAccountsCodexDeviceLoginComplete(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 发起 SIWC 登录（归属恒为 JWT 本人；无服务端会话）
+// (POST /api/user/supplier/accounts/codex-siwc-login)
+func (_ Unimplemented) PostSupplierAccountsCodexSiwcLogin(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 完成 SIWC 登录（落库归属 = JWT 本人；单次换码，不重试同一 code）
+// (POST /api/user/supplier/accounts/codex-siwc-login/complete)
+func (_ Unimplemented) PostSupplierAccountsCodexSiwcLoginComplete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2110,6 +2236,34 @@ func (siw *ServerInterfaceWrapper) PostSupplierAccountsCodexDeviceLoginComplete(
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PostSupplierAccountsCodexDeviceLoginComplete(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostSupplierAccountsCodexSiwcLogin operation middleware
+func (siw *ServerInterfaceWrapper) PostSupplierAccountsCodexSiwcLogin(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostSupplierAccountsCodexSiwcLogin(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostSupplierAccountsCodexSiwcLoginComplete operation middleware
+func (siw *ServerInterfaceWrapper) PostSupplierAccountsCodexSiwcLoginComplete(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostSupplierAccountsCodexSiwcLoginComplete(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -3150,6 +3304,12 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/user/supplier/accounts/codex-device-login/complete", wrapper.PostSupplierAccountsCodexDeviceLoginComplete)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/user/supplier/accounts/codex-siwc-login", wrapper.PostSupplierAccountsCodexSiwcLogin)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/user/supplier/accounts/codex-siwc-login/complete", wrapper.PostSupplierAccountsCodexSiwcLoginComplete)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/supplier/accounts/usage", wrapper.GetSupplierAccountsUsage)

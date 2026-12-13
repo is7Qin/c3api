@@ -139,6 +139,21 @@
   `OpsOptions.PricingSync`。**不要把字段类型改回 `*pricing.SyncWorker`**——那会让
   本包重新认识 pricing 的 fetcher/repo/settings/cron/worker 实现面（就是被清掉的那条债）。
 
+## SIWC 登录面（`siwc_login.go`）
+
+- 两个端点（管理面 `POST /api/admin/accounts/codex-siwc-login[/complete]`；供应商面
+  `/api/user/supplier/accounts/codex-siwc-login[/complete]` 是 `supplier_surface.go` 的
+  **类型化直调 wrapper**，字段层零差异化）。本层只做「严格解码 → 调 service → 投影
+  wire 值」，不复制任何判据。
+- `pending` 七字段的搬运在 `siwcPendingFromWire`/`siwcPendingToWire` **逐字段显式**
+  完成（生成物字段名是 `Id`/`Uri`）；隐式转换会在字段集合变化时静默丢数据。
+- 响应形状：发起 = `{authorize_url, pending}`（**没有** `status`）；完成 = 三态共用
+  `SIWCLoginResult`（`status` 恒非空）。`authorized` 才带账号字段；`reauth_required`
+  带新 `authorize_url` + 新 pending；`denied` 只有 `status`。
+- **凭据边界**：`callback_url`（含一次性 code）与 `pending.verifier` 只搬运，
+  不写日志、不进错误文案、不回显；错误由 `httpface.WriteServiceErr` 归一成固定文案。
+- 空请求体容忍（`io.EOF`）只针对发起端点：`template_id` 缺失由 service 归 400。
+
 ## 不变量
 
 - 生成物 `api.gen.go` 不手改；schema/required/nullable/enum/maxLength 变更只能
@@ -205,6 +220,8 @@ go test -count=1 -run TestProbeRuleLabelsRoundTrip ./internal/handler/
 go test -count=1 -run TestProbeRuleLabelsCorrupt ./internal/handler/
 go test -count=1 -run TestProbeRuleRunRejectsLabelsUnreadable ./internal/handler/
 go test -count=1 -run TestProbeRuleStatesLabelParamInvalid ./internal/handler/
+# SIWC 登录两端点（线缆契约 + 三终态投影 + 未装配 503）
+go test -count=1 -run 'TestPostAccountsCodexSiwcLogin' ./internal/handler/
 # 直接 import 必须为空（传递依赖见上文说明）
 go list -f '{{join .Imports "\n"}}' ./internal/handler | rg -x 'github.com/is7qin/c3api/internal/sdkbridge'
 ```

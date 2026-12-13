@@ -50,8 +50,11 @@
 
 - 2026-12（`codex-siwc-login` S2a）：新增 `TypeSIWC` + `typeCaps.loginOnly` +
   `Type.LoginOnly()` 只读投影；`IdentityGroup` 的 codex 分支扩为三成员；golden 扩到
-  7 类型 × 13 行为。**谓词预算（`predicate_budget_test.go`）未改**——本轮没有新增
-  `Is*` 调用点。
+  7 类型 × 13 行为。
+- 2026-12（`codex-siwc-login` S2b）：`CreateAccount` 的 BPS 字面量分支改用
+  `Type.LoginOnly()` ⇒ `predicate_budget_test.go` 的 `service/account.go` 计数 5→4、
+  service 上限 16→15、全局总量 55→54。**预算是清单不是上限**，因此这次是"删除一个
+  调用点"的合法收缩；后续新增 `Is*` 调用点仍必须显式抬预算并在评审里说明理由。
 
 ## 验证
 

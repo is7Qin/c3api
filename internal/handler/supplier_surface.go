@@ -6,8 +6,8 @@ package handler
 
 // 供应商面挂载（spec 2026-10-09 §2.5/§2.6/§6.1）：第二 BaseURL
 // /api/user/supplier 的路由**由 openapi 契约生成**——tag `supplier` 的显式 path
-// （业务 5 op + 账号/分组/模板子集 17 op + 代理池 6 op（spec-proxy-pool §6.2 第 5 条），
-// 共 28 op，生成到 internal/handler/supplier）。
+// （业务面 + 账号/分组/模板子集 + 代理池；op 总数以 openapi 的 tag 为准——本切片
+// 新增 SIWC 登录发起/完成 2 op，合计 41 op，生成到 internal/handler/supplier）。
 //
 //   - **tag 即边界（结构性 default-deny）**：未登记为 supplier 的 path 不进生成面
 //     ⇒ 未注册 ⇒ 404（/users、/settings、/pricing、/rules、/ops、/mail、组写面/
@@ -33,7 +33,7 @@ import (
 // SupplierSurfaceBaseURL 供应商面第二 BaseURL（openapi 里该 tag 的 path 前缀）。
 const SupplierSurfaceBaseURL = "/api/user/supplier"
 
-// supplierSurface 供应商面接口适配器：实现生成的 supplier.ServerInterface（28 op）。
+// supplierSurface 供应商面接口适配器：实现生成的 supplier.ServerInterface（41 op）。
 // 业务 op 直调 AdminAPI 自身方法（supplier_business.go）；账号/分组/模板 op 由生成的
 // supplier wrapper 解析**一次**参数后，**类型化直调**同一 AdminAPI 实现——id 透传、
 // query/header 显式映射到管理面参数类型，不再从 `r` 二次解析（消除两套生成路由的
@@ -107,6 +107,19 @@ func (s supplierSurface) PostSupplierAccountsCodexDeviceLogin(w http.ResponseWri
 // 无服务端会话可越权：落库归属恒由 ctx 作用域决定（JWT 本人）。
 func (s supplierSurface) PostSupplierAccountsCodexDeviceLoginComplete(w http.ResponseWriter, r *http.Request) {
 	s.api.PostAccountsCodexDeviceLoginComplete(w, r)
+}
+
+// PostSupplierAccountsCodexSiwcLogin POST /api/user/supplier/accounts/codex-siwc-login。
+// 与管理面同一条实现：模板/分组/代理校验 + 无服务端会话的授权态；归属恒为 JWT
+// 本人（作用域由供应商面中间件注入 ctx）。
+func (s supplierSurface) PostSupplierAccountsCodexSiwcLogin(w http.ResponseWriter, r *http.Request) {
+	s.api.PostAccountsCodexSiwcLogin(w, r)
+}
+
+// PostSupplierAccountsCodexSiwcLoginComplete POST /api/user/supplier/accounts/codex-siwc-login/complete。
+// 无服务端会话可越权：落库归属恒由 ctx 作用域决定（JWT 本人）。
+func (s supplierSurface) PostSupplierAccountsCodexSiwcLoginComplete(w http.ResponseWriter, r *http.Request) {
+	s.api.PostAccountsCodexSiwcLoginComplete(w, r)
 }
 
 // GetSupplierAccountsId GET /api/user/supplier/accounts/{id}。
@@ -256,7 +269,7 @@ func (s supplierSurface) PostSupplierSettlement(w http.ResponseWriter, r *http.R
 	s.api.PostSupplierSettlement(w, r)
 }
 
-// SupplierSurfaceHandler 供应商面生成路由（tag `supplier` 的 28 op，绝对路径、
+// SupplierSurfaceHandler 供应商面生成路由（tag `supplier` 的 41 op，绝对路径、
 // 无 BaseURL；故 HandlerWithOptions 直接按 spec 路径注册）。业务 op 走本包 handler，
 // 账号/分组/模板 op 由生成 wrapper 解析一次参数后类型化直调同一批 AdminAPI 实现
 // ——**暴露面唯一事实源 = openapi**。
@@ -287,7 +300,7 @@ func SupplierScopeInject(next http.Handler) http.Handler {
 // NewSupplierSurface 组装供应商面完整链路（挂载于 /api/user/supplier/*）：
 //
 //	RequireIdentity(iss,p) → RequireRole(p, SupplierSurfaceRoles...) →
-//	SupplierScopeInject → 生成路由（tag `supplier` 的 28 op）
+//	SupplierScopeInject → 生成路由（tag `supplier` 的 41 op）
 //
 // 可达集唯一事实源 = domain.SupplierSurfaceRoles()（§2.6）；暴露面唯一事实源 =
 // openapi 里 tag `supplier` 的登记（本函数不再持有任何手写路由清单/guard）。p 为

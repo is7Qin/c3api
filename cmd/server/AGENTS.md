@@ -41,8 +41,14 @@
 go build ./...
 go vet ./...
 go test ./internal/service/ -run TestProbe -count=1
+go test ./cmd/server/ -run 'TestSIWCWiring|TestCaptchaWiring|TestProbeWiring' -count=1
 ```
 
+- **SIWC 登录适配器**：`SIWCLogin: sdkbridge.NewCodexSIWCLogin()` 与 `CodexLogin`/
+  `BPSLogin` 并列在 billing 阶段的 `service.Deps` 字面量里（同一段注释解释"无服务端
+  会话 ⇒ 只需协议面装配"）。漏接没有编译错误，只会让两个端点永久 503 +
+  `Features()` 少一行 `siwc_login`；门禁 `TestSIWCWiring`（`cmd/server`，AST：
+  构造函数恰一次 + `Deps.SIWCLogin` 必须直接接该调用，不得是变量/`nil`）。
 - **BPS 适配器**：在 billing 阶段构造一次（failure handler 的 repos/sched/latch/pub/log
   都已就绪），经 `codexDeps.bps` 复用给数据面与探测；`bpsProber` 也在 `wiring_billing.go`
   内，**不得使用 `defer`**（关停链测试统计该文件的 defer）。

@@ -319,6 +319,10 @@ func newBillingFace(d billingDeps) *billingFace {
 		// 因此只需协议面装配，无 Redis 依赖。
 		CodexLogin: sdkbridge.NewCodexLogin(),
 		BPSLogin:   sdkbridge.NewBPSLogin(hc),
+		// SIWC 登录（Sign in with ChatGPT）：同样是**无服务端会话**的登录面——
+		// authorize URL / 回调校验 / 换码 / 再授权全在 codex-sdk，本行只装配
+		// 协议适配器（无 Redis、无配置键、无后台轮询）。
+		SIWCLogin: sdkbridge.NewCodexSIWCLogin(),
 		// 探测执行器只有**一个**实例：服务面三个字段（Prober / RawProber /
 		// ModelLister）指向同一个 *probe.Prober。若各自构造一次执行器就会造出
 		// 两个实例，各自的 aiclient URL 缓存与出口 client 都不共享（两套连接池 +

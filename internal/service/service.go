@@ -626,6 +626,9 @@ type Service struct {
 	// Device-login providers share the stateless manual-completion protocol.
 	codexLogin CodexLoginProvider
 	bpsLogin   BPSLoginProvider
+	// siwcLogin SIWC 登录协议面（无服务端会话：pending 由浏览器持有并回传）。
+	// nil = 未装配 → Start/Complete 返回 ErrUnavailable（503，A19）。
+	siwcLogin SIWCProvider
 	// prober 单账号单模型探测执行面（internal/probe.Prober 实现；nil = 未装配，
 	// ProbeAccount 返回装配错误 → handler 500）。
 	prober AccountProber
@@ -797,6 +800,9 @@ type Deps struct {
 	CodexLogin CodexLoginProvider
 	// BPSLogin is the BPS device authorization provider; nil keeps BPS fail-closed.
 	BPSLogin BPSLoginProvider
+	// SIWCLogin is the SIWC (Sign in with ChatGPT) login provider; nil keeps the
+	// two SIWC endpoints 503 (fail-closed, A19), same as the other login faces.
+	SIWCLogin SIWCProvider
 	// Prober 单账号单模型探测执行面（internal/probe.Prober 实现；main 构造
 	// 注入）。nil = 未装配 → ProbeAccount 返回装配错误（handler 500）。
 	Prober AccountProber
@@ -864,6 +870,7 @@ func (d Deps) Validate() error {
 		{"CompileNotify", d.CompileNotify},
 		{"MailEnqueue", d.MailEnqueue},
 		{"CodexLogin", d.CodexLogin},
+		{"SIWCLogin", d.SIWCLogin},
 		{"Prober", d.Prober},
 		{"RawProber", d.RawProber},
 		{"BPSProbe", d.BPSProbe},
@@ -921,6 +928,7 @@ func (d Deps) Features() []string {
 	add("captcha_providers", d.hasCaptchaProvider())
 	add("captcha_tokens", d.CaptchaTokens != nil)
 	add("codex_login", d.CodexLogin != nil)
+	add("siwc_login", d.SIWCLogin != nil)
 	add("compile_trigger", d.CompileNotify != nil)
 	add("cooldown_clear", d.ClearBalanceWarningCooldown != nil)
 	add("invalidate", d.Invalidate != nil)
@@ -958,6 +966,7 @@ func New(deps Deps) *Service {
 		supplierGranularity:         deps.SupplierThawGranularity,
 		codexLogin:                  deps.CodexLogin,
 		bpsLogin:                    deps.BPSLogin,
+		siwcLogin:                   deps.SIWCLogin,
 		prober:                      deps.Prober,
 		rawProber:                   deps.RawProber,
 		bpsProbe:                    deps.BPSProbe,

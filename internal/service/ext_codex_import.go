@@ -14,6 +14,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/identityenv"
 	"github.com/is7qin/c3api/internal/notify"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/pkg/logx"
@@ -50,6 +51,7 @@ type codexImportRow struct {
 	oauthExpires *time.Time
 	patKey       string
 	bpsProfile   []byte // complete opaque profile, only used when creating BPS rows
+	siwcProfile  []byte // `codex_identity.siwc` 子树（登录材料），仅 SIWC 行使用
 	maxConc      int    // 显式归一（缺省 25——导入面裁决覆盖账号表默认 8）
 }
 
@@ -191,6 +193,46 @@ func newCodexOAuthRow(index int, email, accountID, at, rt string, expires *time.
 		oauthToken: at, oauthRT: rt, oauthExpires: expires,
 		maxConc: 25,
 	}, nil
+}
+
+// newSIWCOAuthRow 是 siwc 行的**唯一**校验/组装点（SIWC 登录落库的唯一入口；
+// 与 newBPSOAuthRow 同形）。profile 是 `codex_identity.siwc` 子树，必须是 JSON
+// 对象——规范化与对象判据的唯一实现在 identityenv，这里只做往返校验，不复制
+// 第二份规则。
+//
+// 幂等键与 oauth 行相同（`(codex_email, codex_account_id)` + 凭据类型）：SIWC 的
+// subject/email 来自 id_token claims，所以「同一 ChatGPT 账号再登录一次」命中的
+// 就是同一行（spec §4.3 的重登语义）。
+func newSIWCOAuthRow(index int, email, accountID, at, rt string, expires *time.Time, siwcProfile []byte) (codexImportRow, error) {
+	if !validEmail(email) {
+		return codexImportRow{}, errors.New("siwc_email 必填且须为合法邮箱")
+	}
+	if accountID == "" {
+		return codexImportRow{}, errors.New("siwc_account_id 必填")
+	}
+	if at == "" || rt == "" {
+		return codexImportRow{}, errors.New("siwc_oauth_token 与 siwc_oauth_refresh_token 必须成对提供（同空同非空）")
+	}
+	if err := validateSIWCProfileObject(siwcProfile); err != nil {
+		return codexImportRow{}, errors.New("SIWC profile 无效")
+	}
+	return codexImportRow{index: index, email: email, accountID: accountID,
+		oauthToken: at, oauthRT: rt, oauthExpires: expires,
+		siwcProfile: append([]byte(nil), siwcProfile...), maxConc: 25}, nil
+}
+
+// validateSIWCProfileObject 校验 siwc 子树是**非空 JSON 对象**（空/null ⇒ 「没有
+// 登录材料」，与 BPS profile 同义无效）。判据委托 identityenv 的合并实现：对象
+// 校验与规范化只有那一份，本函数不写第二套。
+func validateSIWCProfileObject(raw []byte) error {
+	env, err := identityenv.MergeIdentityEnvelope(nil, identityenv.IdentityPatch{SIWC: raw, SetSIWC: true})
+	if err != nil {
+		return err
+	}
+	if len(env.SIWC()) == 0 {
+		return errors.New("identityenv: SIWC profile is required")
+	}
+	return nil
 }
 
 // codexPATRow pat 行类型特定校验 → 共享行形态（失败返回行级错误文案）。
@@ -411,7 +453,12 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 		if credType == credential.TypeBPS {
 			ext.BPSProfile = append([]byte(nil), row.bpsProfile...)
 		}
-		if credType == credential.TypeCodexOAuth || credType == credential.TypeBPS {
+		if credType == credential.TypeSIWC {
+			// `codex_identity.siwc` 子树（client_id/device_id/scope/… ）与 oauth
+			// 三列一起落库：两者必须同源（旧 client_id 配新 RT 刷新会 invalid_grant）。
+			ext.SIWCProfile = append([]byte(nil), row.siwcProfile...)
+		}
+		if credType == credential.TypeCodexOAuth || credType == credential.TypeBPS || credType == credential.TypeSIWC {
 			ext.CodexOAuthToken = &row.oauthToken
 			ext.CodexOAuthRefreshToken = &row.oauthRT
 			ext.CodexOAuthExpiresAt = row.oauthExpires
@@ -440,6 +487,11 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 // updateCodexCredentials updated 路径凭据列部分更新（oauth 三列 / pat 单列——
 // identity/email/并发/权重/归属零触碰），管理员 fenced：CAS expectedRevision +1。
 // SDK 内部刷新继续使用 WriteOAuthRotation（unfenced）。
+//
+// SIWC 走 **AdminUpsertAccountExtCAS**（一次 CAS 写 oauth 三列 + `siwc` 子树）：
+// client_id 与 refresh_token 必须同源整体替换，`AdminWriteOAuthRotationCAS` 只写
+// 三列、会把旧 client_id 留在子树上（下次刷新 invalid_grant 判死）。**绝不**走
+// `AdminWritePATKeyCAS`——SIWC 没有 pat 列语义。
 func (s *Service) updateCodexCredentials(ctx context.Context, accountID int64, row codexImportRow, credType credential.Type) error {
 	acc, err := s.store.GetAccount(ctx, accountID)
 	if err != nil {
@@ -452,6 +504,18 @@ func (s *Service) updateCodexCredentials(ctx context.Context, accountID int64, r
 			CodexEmail: &row.email, CodexAccountID: &row.accountID,
 			CodexOAuthToken: &row.oauthToken, CodexOAuthRefreshToken: &row.oauthRT,
 			CodexOAuthExpiresAt: row.oauthExpires, BPSProfile: append([]byte(nil), row.bpsProfile...),
+		}, expected)
+		return mapRepoErr(err)
+	}
+	if credType == credential.TypeSIWC {
+		// CodexIdentity 留 nil：安装位不在本次写入的语义里，repository 的
+		// mergeIdentityForWrite 对 SIWC 免于「nil 即删除 installation_id」，
+		// 因此重登不会静默丢掉安装位（spec §4.3）。
+		_, err := s.store.AdminUpsertAccountExtCAS(ctx, &domain.AccountExt{
+			AccountID: accountID, CredentialType: credential.TypeSIWC,
+			CodexEmail: &row.email, CodexAccountID: &row.accountID,
+			CodexOAuthToken: &row.oauthToken, CodexOAuthRefreshToken: &row.oauthRT,
+			CodexOAuthExpiresAt: row.oauthExpires, SIWCProfile: append([]byte(nil), row.siwcProfile...),
 		}, expected)
 		return mapRepoErr(err)
 	}

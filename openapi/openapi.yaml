@@ -415,6 +415,53 @@ paths:
               schema: { $ref: '#/components/schemas/CodexDeviceLoginResult' }
         default:
           $ref: '#/components/responses/Error'
+  /accounts/codex-siwc-login:
+    post:
+      operationId: PostAccountsCodexSiwcLogin
+      tags: [accounts]
+      summary: 发起 SIWC（Sign in with ChatGPT）登录（返回授权页 URL + 待授权状态）
+      description: |
+        无服务端会话：响应里的 pending（含 PKCE verifier）由**浏览器**持有，用户在授权页
+        完成授权后把地址栏的回调 URL 连同 pending 一起回传给 `/complete`。模板/分组/代理
+        在生成授权态**之前**校验（错配 → 400 / 越域 → 404，不产生授权态）。
+        平台**不**在 127.0.0.1:1455 起监听：授权页跳转失败是预期行为，用户从地址栏复制
+        回调 URL 粘贴回控制台（这是操作事实，不是缺陷）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SIWCLoginStart' }
+      responses:
+        '200':
+          description: 授权页 URL + 待授权状态（尚无 status——本轮还没完成任何换码）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SIWCLoginResult' }
+        default:
+          $ref: '#/components/responses/Error'
+  /accounts/codex-siwc-login/complete:
+    post:
+      operationId: PostAccountsCodexSiwcLoginComplete
+      tags: [accounts]
+      summary: 完成 SIWC 登录（单次换码；reauth_required 时按返回的 authorize_url 再走一轮）
+      description: |
+        回调形状/state 先校验（失败 → 400，**不消费**上游授权码），再换码一次（同一 code
+        不重试）。模板/分组/代理同样在换码之前校验。status = authorized 时凭据已落库；
+        reauth_required 时**不落库**，只用返回的 authorize_url + pending 再走一轮
+        （pending.client_id 已换成回调签发的 oaiapp_…，与下一轮 RT 必须同源）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SIWCLoginCompleteBody' }
+      responses:
+        '200':
+          description: 结果（status = authorized 已落库 / reauth_required 需第二轮授权 / denied 用户拒绝）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SIWCLoginResult' }
+        default:
+          $ref: '#/components/responses/Error'
   /accounts/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
@@ -3851,6 +3898,45 @@ paths:
               schema: { $ref: '#/components/schemas/CodexDeviceLoginResult' }
         default:
           $ref: '#/components/responses/Error'
+  /api/user/supplier/accounts/codex-siwc-login:
+    post:
+      operationId: PostSupplierAccountsCodexSiwcLogin
+      tags: [supplier]
+      summary: 发起 SIWC 登录（归属恒为 JWT 本人；无服务端会话）
+      description: |
+        与管理面同一条实现：模板/分组/代理校验后生成授权态；供应商面归属 **恒为 JWT 本人**
+        （无跨用户会话可越权）。平台不起回调监听，用户复制地址栏回调 URL 回传。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SIWCLoginStart' }
+      responses:
+        '200':
+          description: 授权页 URL + 待授权状态
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SIWCLoginResult' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/supplier/accounts/codex-siwc-login/complete:
+    post:
+      operationId: PostSupplierAccountsCodexSiwcLoginComplete
+      tags: [supplier]
+      summary: 完成 SIWC 登录（落库归属 = JWT 本人；单次换码，不重试同一 code）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SIWCLoginCompleteBody' }
+      responses:
+        '200':
+          description: 结果（status ∈ authorized/reauth_required/denied）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SIWCLoginResult' }
+        default:
+          $ref: '#/components/responses/Error'
   /api/user/supplier/accounts/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
@@ -4972,7 +5058,7 @@ components:
         # credential_type 模板级：一个模板 = 一种号池；缺省 = api_key。
         # 生态三类型（responses-special/codex-oauth/codex-pat）只支持 resp / resp-ws /
         # openai-images / openai-search 格式（service 校验）；类型化配置走 /templates/{id}/ext。
-        credential_type: { type: string, enum: [api_key, responses-special, codex-oauth, codex-pat, custom, bps], default: api_key }
+        credential_type: { type: string, enum: [api_key, responses-special, codex-oauth, codex-pat, custom, bps, siwc], default: api_key }
         supported_formats:
           type: array
           minItems: 1
@@ -5002,7 +5088,7 @@ components:
         ID: { type: integer, format: int64 }
         Name: { type: string }
         BaseURL: { type: string, description: "credential-type conditional: codex-oauth/codex-pat always empty (non-empty forbidden); api_key/responses-special may include a protocol prefix such as /zen but must not end in /v1 (non-empty override, or empty for default/route failure)" }
-        CredentialType: { type: string, enum: [api_key, responses-special, codex-oauth, codex-pat, custom, bps], description: 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点。 }
+        CredentialType: { type: string, enum: [api_key, responses-special, codex-oauth, codex-pat, custom, bps, siwc], description: 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点；siwc 只支持 Responses HTTP（平台面 api.openai.com/v1，账号只能由 SIWC 登录创建）。 }
         SupportedFormats:
           type: array
           items: { type: string, enum: [openai-chat, openai-responses, openai-responses-ws, openai-images, openai-search, anthropic, gemini] }
@@ -5327,7 +5413,7 @@ components:
       properties:
         # template_id 只读（响应）；请求体忽略——路径 {id} 为准。
         template_id: { type: integer, format: int64 }
-        credential_type: { type: string, enum: [responses-special, codex-oauth, codex-pat, custom, bps], description: "类型声明；必须与父模板 credential_type 一致（不一致 → 400）" }
+        credential_type: { type: string, enum: [responses-special, codex-oauth, codex-pat, custom, bps, siwc], description: "类型声明；必须与父模板 credential_type 一致（不一致 → 400）" }
         # 模板是共享配置面：可空列 strip_image_tools（公共能力开关，生态三类型与
         # custom 均可配）——凭据列组（oauth/pat）一律在账号级 account_ext（账号私有）。
         strip_image_tools: { type: boolean, nullable: true, description: "公共能力开关：模板级图像 tool 剥离（NULL = 未配置 = 关闭）" }
@@ -5398,7 +5484,7 @@ components:
       properties:
         # account_id 只读（响应）；请求体忽略——路径 {id} 为准。
         account_id: { type: integer, format: int64 }
-        credential_type: { type: string, enum: [codex-oauth, codex-pat, bps], description: "类型-列组约束（service 校验）：oauth 只允许 codex_oauth_* 列组；pat 只允许 codex_pat_key；bps 只允许 OAuth 列组，profile 仅存储不回显" }
+        credential_type: { type: string, enum: [codex-oauth, codex-pat, bps, siwc], description: "类型-列组约束（service 校验）：oauth 只允许 codex_oauth_* 列组；pat 只允许 codex_pat_key；bps 只允许 OAuth 列组，profile 仅存储不回显；siwc 只允许 OAuth 列组 + `codex_identity.siwc` 子树（登录材料：client_id/device_id/scope/redirect_uri/id_token/subject/email/earliest_refresh_at，仅存储不回显；账号只能由 SIWC 登录创建——通用创建面 400）" }
         # 持久身份对象（与存储 codex_identity jsonb 同形——映射层零展开/收拢；
         # 仅 installation_id：首次写入缺省 → service 自动生成（UUIDv4 形状）并
         # 持久化，账号存在期间稳定；显式提供 → 采用。会话级 session/thread/window
@@ -5512,7 +5598,7 @@ components:
         provider: { $ref: '#/components/schemas/DeviceLoginProvider' }
         device_auth_id: { type: string, description: "发起响应原样回传" }
         user_code: { type: string, description: "发起响应原样回传" }
-        template_id: { type: integer, format: int64, description: "模板类型须匹配 provider（codex-oauth 或 bps）；错配不会消费上游授权码。" }
+        template_id: { type: integer, format: int64, description: "模板类型须匹配 provider（codex-oauth / bps；siwc 不走设备码，见 /accounts/codex-siwc-login）；错配不会消费上游授权码。" }
         group_id: { type: integer, format: int64, nullable: true, description: "可选：新建账号归组（不存在 → 404，且不消费上游授权码）" }
         # 出口代理绑定（仅**新建行**生效）：缺省/0 = 直连，>0 = 绑定，<0 → 400。
         # 谓词与创建面同源——不可见/不可绑 → 404，且不消费上游授权码（与 group_id 同序）。
@@ -5527,6 +5613,55 @@ components:
         account_name: { type: string, nullable: true, description: "authorized：账号名（新建 = 邮箱）" }
         email: { type: string, nullable: true, description: "authorized：登录邮箱（组合幂等键①）" }
         codex_account_id: { type: string, nullable: true, description: "authorized：上游账号/空间标识（组合幂等键②）" }
+        imported: { type: boolean, description: "authorized：true = 新建账号，false = 更新既有账号凭据" }
+    SIWCLoginStart:
+      type: object
+      required: [template_id]
+      description: 发起 SIWC 登录（模板/分组/代理先校验，再生成待授权状态）。
+      properties:
+        template_id: { type: integer, format: int64, description: "必填：credential_type 必须 == siwc 的模板（错配 → 400；既有 codex-oauth/codex-pat/bps 模板不能承载 SIWC 账号）" }
+        group_id: { type: integer, format: int64, nullable: true, description: "可选：新建账号归组（不存在 → 404，且不产生授权态）" }
+        proxy_id: { type: integer, format: int64, description: "可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）" }
+    SIWCLoginPending:
+      type: object
+      required: [state, nonce, verifier, device_id, redirect_uri, client_id, agent_name]
+      description: |
+        一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
+        `verifier` 是 PKCE 校验值，可与回调里的 code 换令牌——按凭据处理：不写日志、
+        不贴工单、不进错误文案。
+      properties:
+        state: { type: string, description: "CSRF state（与回调查询参数比对，不匹配 → 400 且不换码）" }
+        nonce: { type: string, description: "OIDC nonce（绑定 id_token）" }
+        verifier: { type: string, description: "PKCE code_verifier（敏感值）" }
+        device_id: { type: string, description: "SIWC host 身份（落 `siwc.device_id`，授权 URL 的 ext_agent_host_id）" }
+        redirect_uri: { type: string, description: "回调地址（平台不监听 127.0.0.1:1455：用户从地址栏复制该 URL）" }
+        client_id: { type: string, description: "第一轮为空（用 SDK 的动态 client）；第二轮 = 回调签发的 oaiapp_…，必须与下一轮 refresh_token 同源替换" }
+        agent_name: { type: string, description: "授权页的 agent_name_hint（第一轮生效）" }
+    SIWCLoginCompleteBody:
+      type: object
+      required: [template_id, pending, callback_url]
+      description: 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。
+      properties:
+        template_id: { type: integer, format: int64, description: "必填：credential_type 必须 == siwc 的模板（错配 → 400，且不消费授权码）" }
+        pending: { $ref: '#/components/schemas/SIWCLoginPending' }
+        callback_url: { type: string, description: "授权后从浏览器地址栏复制回来的回调 URL（含一次性 code；不落日志、不回显）" }
+        group_id: { type: integer, format: int64, nullable: true, description: "可选：新建账号归组（不存在 → 404，且不消费授权码）" }
+        proxy_id: { type: integer, format: int64, description: "可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）" }
+    SIWCLoginResult:
+      type: object
+      description: |
+        发起响应 = `{authorize_url, pending}`（无 status）；完成响应 = `{status, …}`。
+        authorized 时凭据已落库（`codex_account_id` = id_token 的 sub，组合幂等键②）；
+        reauth_required 时**不落库**，只用返回的 authorize_url + pending 再走一轮；
+        denied 是用户在授权页拒绝（正常结果，不是错误）。
+      properties:
+        status: { type: string, enum: [authorized, reauth_required, denied], description: "完成调用才有：authorized 已落库 / reauth_required 需第二轮授权 / denied 用户拒绝" }
+        authorize_url: { type: string, description: "授权页 URL（发起时必有；reauth_required 时是第二轮 URL，client_id 已换）" }
+        pending: { $ref: '#/components/schemas/SIWCLoginPending' }
+        account_id: { type: integer, format: int64, nullable: true, description: "authorized：平台账号行 id" }
+        account_name: { type: string, nullable: true, description: "authorized：账号名（新建 = 邮箱）" }
+        email: { type: string, nullable: true, description: "authorized：登录邮箱（组合幂等键①）" }
+        codex_account_id: { type: string, nullable: true, description: "authorized：上游账号标识（id_token sub，组合幂等键②）" }
         imported: { type: boolean, description: "authorized：true = 新建账号，false = 更新既有账号凭据" }
     ImportFailedItem:
       type: object

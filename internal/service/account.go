@@ -46,8 +46,12 @@ func (s *Service) CreateAccount(ctx context.Context, p inputmodel.AccountPatch) 
 	if key == "" && tpl.CredentialType.UsesStaticKey() {
 		return nil, ErrInvalidInput
 	}
-	if tpl.CredentialType.IsBPS() {
-		return nil, fmt.Errorf("%w: use device login to create a BPS account", ErrInvalidInput)
+	if tpl.CredentialType.LoginOnly() {
+		// 登录专属类型（BPS 设备码 / SIWC）只能由各自登录流程创建：通用创建面
+		// 建出的行没有任何可用凭据。判据读 credential 的能力位，**不写**
+		// `t == TypeBPS || t == TypeSIWC` 的字面量分支（新增登录专属类型时这里
+		// 不该再有第二处编辑点）。
+		return nil, fmt.Errorf("%w: use the %s login flow to create a %s account (BPS: device login, SIWC: siwc login)", ErrInvalidInput, tpl.CredentialType, tpl.CredentialType)
 	}
 	if tpl.CredentialType.IsCodex() && p.BaseURL != nil && *p.BaseURL != "" {
 		return nil, ErrInvalidInput

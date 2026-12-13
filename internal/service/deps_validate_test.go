@@ -103,6 +103,14 @@ func TestDepsFeatures(t *testing.T) {
 	got := d.Features()
 	require.Equal(t, []string{"compile_trigger", "invalidate", "publisher"}, got,
 		"Features 必须排序稳定（排序键就是输出顺序）")
+
+	// SIWC 登录是可选能力面（无服务端会话 ⇒ 只需协议面装配）：装配了才报，
+	// 未装配必须不出现——运维靠这一行判断两个登录端点是不是 503。
+	require.NotContains(t, got, "siwc_login", "未装配不得谎报")
+	d.SIWCLogin = &fakeSIWCProvider{}
+	require.Equal(t,
+		[]string{"compile_trigger", "invalidate", "publisher", "siwc_login"}, d.Features(),
+		"siwc_login 必须按名排序落在最后")
 }
 
 // TestDepsFeaturesUpstreamModelLister 上游模型目录的两个端点靠 ModelLister 可选依赖：

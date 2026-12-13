@@ -57,7 +57,7 @@
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `name` | string | ✅ | 模板名 |
-| `base_url` | string | ✅* | 上游地址（可带协议前缀，如 `/zen`；**不要以 `/v1` 结尾**——`/v1` 由网关按格式追加：openai 系拼 `/v1/...`，anthropic SDK 自带 `v1` 前缀；以 `/v1` 结尾会被拒（`400`）；`codex-oauth`/`codex-pat` 模板该字段须为空（SDK 默认端点，非空 → `400`），`api_key`/`responses-special` 为可选覆盖） |
+| `base_url` | string | ✅* | 上游地址（可带协议前缀，如 `/zen`；**不要以 `/v1` 结尾**——`/v1` 由网关按格式追加：openai 系拼 `/v1/...`，anthropic SDK 自带 `v1` 前缀；以 `/v1` 结尾会被拒（`400`）；`codex-oauth`/`codex-pat`/`siwc` 模板该字段须为空（SDK 默认端点，非空 → `400`），`api_key`/`responses-special` 为可选覆盖） |
 | `supported_formats` | string[] | ✅ | 支持的请求格式枚举数组（至少 1 项，项枚举见上；重复/非法枚举返回 `400`） |
 | `models` | string[] | 否 | 可服务模型名集合 |
 | `format_models` | object | 否 | 格式级模型覆盖：`{格式: [模型名]}`，key 必须是 `supported_formats` 子集、模型必须是 `models` 子集（否则 `400`）；未配置的格式 = 全部 `models` |
@@ -128,7 +128,7 @@
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `name` | string | 否 | 模板名（非空） |
-| `base_url` | string | 否 | 上游地址（可带协议前缀，如 `/zen`，**不要以 `/v1` 结尾**）；`codex-oauth`/`codex-pat` 模板该字段须为空（SDK 默认，非空 → `400`），`api_key`/`responses-special` 为可选覆盖（留空保持不变） |
+| `base_url` | string | 否 | 上游地址（可带协议前缀，如 `/zen`，**不要以 `/v1` 结尾**）；`codex-oauth`/`codex-pat`/`siwc` 模板该字段须为空（SDK 默认，非空 → `400`），`api_key`/`responses-special` 为可选覆盖（留空保持不变） |
 | `supported_formats` | string[] | 否 | 支持的请求格式枚举数组（至少 1 项，枚举见上；重复/非法枚举 → `400`） |
 | `models` | string[] | 否 | 可服务模型集合 |
 | `format_models` | object | 否 | 格式级模型覆盖：`{格式: [模型名]}`，key 必须是 `supported_formats` 子集（同批提供时校验）、模型必须是 `models` 子集 |
@@ -217,7 +217,7 @@
 
 - **地址**：`{base_url}` 取「模板 → 账号覆盖」的生效值（与数据面同一优先级实现），剥尾斜杠后拼 `/v1/models`；路径不得以 `/v1` 结尾（防 `/v1/v1/...`），完整 URL 上限 2048 字节。
 - **账号选择**（已存路径）：只在该模板下**启用**账号里找，按 id 升序取**第一个有密钥**的；找不到即 `400`。选中账号若绑定了出口，则必须可用（绑定行缺失/禁用 ⇒ `400`，不回落直连）。
-- **凭据类型**：只有走静态密钥的类型（`api_key` / `responses-special` / `custom`）可用；`codex-pat` / `codex-oauth` / BPS 没有「可透传的 Bearer key」，返回 `400`。
+- **凭据类型**：只有走静态密钥的类型（`api_key` / `responses-special` / `custom`）可用；`codex-pat` / `codex-oauth` / `siwc` / BPS 没有「可透传的 Bearer key」，返回 `400`。
 - **出站**：与单账号探测**同一份**守卫——origin 锁定、不跟随重定向、响应体上限 2 MiB；失败统一 `502`，文案只有固定前缀 + 上游状态码/本地原因（`response body too large` / `response is not valid JSON` / `response is not a model list`），**不含**上游响应体、URL 或密钥。并发闸 2 执行 + 8 等待，与探测闸**容量独立**（管理面拉目录不挤占人工探测），满则 `429`。
 - **路径固定**：目录端点恒为 `{base_url}/v1/models`，**不受** custom 模板的 `upstream_paths` 影响（那张表是逐格式的**推理**出站路径，模型目录没有请求格式）；也不下发模板 `request_patch`（同上，patch 是按格式选择的推理出站声明）——custom 模板若确实要求该 GET 带 patch 头，上游会返回 4xx，本端点以 `502` 显式失败而不是静默降级。
 - **边界**：不落库、不改账号状态、不计费、不进规则/调度；上游返回的模型名上限 2000 条（超出置 `truncated=true`）。**空目录是成功**：上游回 `{"data":[]}` ⇒ `200` + `models: []`，控制台在对话框里显示「该上游没有返回任何模型」（成功态空提示，不是错误态）。`502` 的 `response is not a model list` 只管**形状不对**——`data` 缺失、`data` 不是数组或为 `null`、顶层不是对象或为 `null`、`data` 元素本身不是 JSON 对象、元素 `id` 不是字符串、`data` 非空却一条可用 id 都解不出。空目录（`{"data":[]}`）不属于这一面。
@@ -315,8 +315,8 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 |---|---|---|---|
 | `name` | string | ✅ | 账号名 |
 | `template_id` | int | ✅ | 所属模板 ID |
-| `base_url` | string | 否 | 账号级覆盖（可带协议前缀，如 `/zen`，不要以 `/v1` 结尾，留空继承模板）；`codex-oauth`/`codex-pat` 关联模板须为空（SDK 默认，非空 → `400`），`api_key`/`responses-special` 为可选覆盖 |
-| `upstream_key` | string | ✅* | 上游 API key（`codex-oauth`/`codex-pat` 关联模板可为空，凭据走 `account_ext`；`api_key`/`responses-special` 必填） |
+| `base_url` | string | 否 | 账号级覆盖（可带协议前缀，如 `/zen`，不要以 `/v1` 结尾，留空继承模板）；`codex-oauth`/`codex-pat`/`siwc` 关联模板须为空（SDK 默认，非空 → `400`），`api_key`/`responses-special` 为可选覆盖 |
+| `upstream_key` | string | ✅* | 上游 API key（`codex-oauth`/`codex-pat`/`siwc` 关联模板可为空，凭据走 `account_ext`；`api_key`/`responses-special` 必填） |
 | `cache_domain` | string / null | 否 | 共享缓存域（软亲和一致性哈希的域标识，请求侧显式亲和键语义见「路由观测 Routing」；合法域名形态 ≤253，非法 → `400`）；创建缺省/`null` = 账号私有域；后续更新走 `PATCH /accounts/{id}`（fenced），`null` = 清空回私有域、缺席 = 不变、空串 → `400` |
 | `max_concurrency` | int | 否 | 账号并发上限；创建时缺省取服务端配置 `scheduler.default_max_concurrency`（显式提供则用之）。写入期**不做静默钳制**——`0` 会让该账号恒不可被选中，属误配置 |
 | `group_ids` | int[] / null | 否 | 所属分组；缺省/`null`/`[]` = 不归组（不归组的账号不进任何组路由，但账号本身可被直接管理） |
@@ -362,7 +362,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 - 两个代际分开：`lifecycle_revision`（C，客户端 CAS 令牌）**每次写入** +1；`identity_revision`（K，身份代际）仅在管理面**身份类写入**真的改变取值时 +1。所有 fenced 端点必须携带 `expected_revision`（即 C），过期 → `409`（重读账号后重试）。在途判定（失效判决 / latch / 健康记录 / continuation 绑定）一律围栏在 (I, K) 上、**不**看 C；SDK 内部 OAuth 自动轮转两个代际都不动——既不失效在途计划，也不失效在途 continuation/fatal fence。
 - 瞬时健康（429 节流 / 短时摘除）**不落账号行**——RuntimeHealth（Redis/本地）态，随代际过期。
 - **探测目标集 = 服务域 ∩ 规则选择器**：`enabled = false`、`deleted_at != null`（软删）或 `failed_at != null`（运行时判死）的账号**不进入周期探测**，也不计入 `target_summary` 的命中数——显式在 `targets` 里点名它们时，id 会出现在 `unmatched` 里（仍不区分「不存在 / 他人 / 已删 / 已判死」）。`POST /accounts/{id}/recover` 清掉 `failed_at` 后账号**自动**重新进入目标集：判死是状态，不是删除。该谓词在 repository 里只有一处实现（`probeBaseAccountPredicate`），周期探测与选择器摘要同源渲染。
-- **失效恢复须知（SDK 接入账号——codex-oauth / codex-pat）**：凭据被判死后 `/recover` 只清失效字段并置 PROBING（探针环接管，READY 前不吃正常流量）——若凭据确已判死，请求面仍恒失败并再次判死。**恢复须先重新导入凭据**（`PUT /api/admin/accounts/{id}/ext`，凭据值真变 → 适配层重建 + 身份代际 K +1）才可真正服务——判死凭据不得在未重新导入的情况下复活。
+- **失效恢复须知（SDK 接入账号——codex-oauth / codex-pat / siwc）**：凭据被判死后 `/recover` 只清失效字段并置 PROBING（探针环接管，READY 前不吃正常流量）——若凭据确已判死，请求面仍恒失败并再次判死。**恢复须先换新凭据**（codex-oauth/codex-pat：`PUT /api/admin/accounts/{id}/ext` 重新导入；siwc：重新走 `POST /accounts/codex-siwc-login/complete`——SIWC 的 client_id 与 refresh token 必须同源成套，手工改其中一列等于把账号改死；两者凭据值真变都会触发适配层重建 + 身份代际 K +1）才可真正服务——判死凭据不得在未换新的情况下复活。
 
 ### fenced 写端点
 
@@ -445,7 +445,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `items` | array | ✅ | 1–100 **原始条数**（空/超限 → `400`） |
-| `template_id` | int | ✅ | codex 账号归属模板；缺失 → `400`，不存在 → `404`；**模板 `credential_type` 必须 == 端点类型**（`codex-oauth` / `codex-pat`），错配 → `400` 整批拒绝 |
+| `template_id` | int | ✅ | codex 账号归属模板；缺失 → `400`，不存在 → `404`；**模板 `credential_type` 必须 == 端点类型**（`codex-oauth` / `codex-pat`），错配 → `400` 整批拒绝。**`siwc` 账号不走批量导入**（没有可粘贴的令牌对：client_id 与 refresh token 必须由登录流程同源签发，见「codex 登录（Sign in with ChatGPT，SIWC）」） |
 | `group_id` | int / null | 否 | 新建账号归组；缺省 = 不归组；分组不存在 → **行级 failed**（FK 违反不整批 `400`） |
 | `enabled` | bool | 否 | 新建账号的管理面启停（缺省 `true`）——**仅新建行生效** |
 | `cache_domain` | string | 否 | 新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253，非法 → `400` 整批拒绝）——**仅新建行生效** |
@@ -514,7 +514,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 |---|---|---|---|
 | `device_auth_id` | string | ✅ | 发起响应原样回传 |
 | `user_code` | string | ✅ | 发起响应原样回传 |
-| `template_id` | int | ✅ | codex 账号归属模板；**`credential_type` 必须 == `codex-oauth`**（错配 → `400`） |
+| `template_id` | int | ✅ | codex 账号归属模板；**`credential_type` 必须匹配 `provider`**（`codex-oauth` / `bps`；`siwc` 不走设备码，见「codex 登录（Sign in with ChatGPT，SIWC）」），错配 → `400` 且不消费上游授权码 |
 | `group_id` | int / null | 否 | 新建账号归组（不存在 → `404`） |
 | `proxy_id` | int | 否 | 新建账号的出口代理绑定（缺省/`0` = 直连；`>0` = 绑定；`<0` → `400`）；不可绑/不可见 → `404`。**仅新建行生效**（同键已存在时只换凭据，不改绑定） |
 
@@ -537,6 +537,68 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 **顺序保证**：模板/分组/出口代理校验均在**上游轮询之前**完成——上游授权码一次性，先换码再拒绝会烧掉用户刚批准的授权。落库复用批量导入的同一 upsert 核心（幂等组合键 `codex_email` + `codex_account_id`），因此新建账号按导入缺省配置（启用 / 私有缓存域 / ×1 / 直连 / 并发 25），已存在行只换凭据列。
 
 错误：`400` 字段缺失/模板类型错配；`404` 模板、分组或出口代理不存在/不可绑；`409` 登录成功但账号写入失败（需重新登录或核对账号列表）；`502` 上游认证端点不可用（细节只进服务端日志）；`503` 该能力未装配。
+
+### codex 登录（Sign in with ChatGPT，SIWC）
+
+`POST /api/admin/accounts/codex-siwc-login`
+
+`POST /api/admin/accounts/codex-siwc-login/complete`
+
+供应商面同构：`POST /api/user/supplier/accounts/codex-siwc-login` 与 `.../complete`（落库归属恒为 JWT 本人）。
+
+`siwc` 是第四种 codex 通道凭据类型：账号用 ChatGPT 计费身份打 **OpenAI 平台面**（`api.openai.com/v1/responses`），而不是 codex 后端面。它的登录是**两轮**的：第一轮拿到 authorize URL，用户在浏览器里授权后把**回调地址**粘回控制台，服务端换码——若上游要求再授权（`invalid_grant`），第一轮会被原样交回、带着上游签发的 `client_id` 再走一次。
+
+**网关不保存任何登录会话**：pending（`state` / `nonce` / PKCE `verifier` / `device_id` / `redirect_uri` / `client_id` / `agent_name`）由浏览器持有，`complete` 时原样回传。因此没有 Redis、没有 TTL、没有跨实例状态，任意实例都能处理完成调用；关掉页面即自然放弃。
+
+**发起**请求体：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `template_id` | int | ✅ | siwc 账号归属模板；**`credential_type` 必须 == `siwc`**（错配 → `400`），不存在 → `404` |
+| `group_id` | int / null | 否 | 新建账号归组（不存在 → `404`） |
+| `proxy_id` | int | 否 | 新建账号的出口代理绑定（缺省/`0` = 直连；`>0` = 绑定；`<0` → `400`）；不可绑/不可见 → `404`。**仅新建行生效** |
+
+响应 `200`：
+
+```json
+{ "authorize_url": "https://auth.openai.com/oauth/authorize?...",
+  "pending": { "state": "...", "nonce": "...", "verifier": "...", "device_id": "...",
+               "redirect_uri": "http://127.0.0.1:1455/auth/callback",
+               "client_id": "", "agent_name": "c3api" } }
+```
+
+`pending` 七个字段**一个都不能丢**，`complete` 时要原样回传（它同时是第二轮授权的输入）。
+
+**完成**请求体：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `template_id` | int | ✅ | 同发起；缺失/错配 → `400`，**且不消费一次性授权码** |
+| `pending` | object | ✅ | 发起响应（或上一轮 `reauth_required` 响应）里的 `pending` 原样回传 |
+| `callback_url` | string | ✅ | 浏览器**地址栏**里的完整回调 URL（含 `code` 与 `state`）；形状/`state` 不匹配 → `400`，账号状态不变 |
+| `group_id` | int / null | 否 | 新建账号归组（不存在 → `404`，同样不消费授权码） |
+| `proxy_id` | int | 否 | 同发起（**仅新建行生效**） |
+
+响应 `200`（三态共用同一形状，`status` 是**返回值**不是 HTTP 状态）：
+
+```json
+{ "status": "authorized", "account_id": 12, "account_name": "a@example.com",
+  "email": "a@example.com", "codex_account_id": "sub-...", "imported": true }
+```
+
+| `status` | 含义 | 客户端动作 |
+|---|---|---|
+| `authorized` | 已换码并落库（`imported=true` 新建 / `false` 更新既有账号凭据） | 停止，刷新账号列表 |
+| `reauth_required` | 上游要求带签发的 `client_id` 再授权一轮 | 用响应里的 `authorize_url` + `pending`（`client_id` 已替换）重走「授权 → 粘贴回调」 |
+| `denied` | 用户在浏览器里拒绝授权 | 重新发起（不是错误） |
+
+**信任边界（如实表述，这是本端点最容易误判的一条）**：`pending` 里的 PKCE `verifier` 与 `callback_url` 里的 `code` 是**同一份一次性凭据的两半**——持有二者的任一已鉴权调用者都能完成这次登录；网关不做「发起人绑定」（不保存会话、不签名句柄）。它们不落库、不落日志、错误文案里也绝不回显；落库归属由**完成调用者**的作用域决定（供应商面写本人、管理面写平台）。
+
+**平台不监听 `127.0.0.1:1455`**：`redirect_uri` 是上游 `chatgpt.com` / 本机客户端约定的回环地址，服务端（c3api）与上游都不会向浏览器所在机器发起补充请求。所以「浏览器打开 authorize URL 后页面显示无法连接」是**预期**——用户需要的是**地址栏里那条回调 URL**（`?code=...&state=...`），把它整条粘进控制台即可。控制台的对话框文案也是这样写的，别把它当故障。
+
+**顺序保证**：模板/分组/出口代理校验全部在**换码之前**完成——授权码一次性，先换码再拒绝会烧掉用户刚批准的授权。落库复用批量导入的同一 upsert 核心（幂等组合键 `codex_email` + `codex_account_id`，后者取 `id_token` 的 `sub`），新建账号按导入缺省配置（启用 / 私有缓存域 / ×1 / 直连 / 并发 25），已存在行一次 CAS **整体替换** oauth 三列 + `codex_identity.siwc` 子树（`client_id` 与新 refresh token 必须同源，旧 `client_id` 不会残留；`installation_id` 保持不变）。
+
+错误：`400` 字段缺失/模板类型错配/回调形状或 `state` 不匹配（**不是 502**，也不消费授权码）；`404` 模板、分组或出口代理不存在/不可绑；`409` 登录成功但该 ChatGPT 身份已存在**其他凭据类型**的账号（跨类型不静默覆盖）；`502` 上游换码失败或换码响应缺「直接使用令牌」的 scope（后者文案会提示去上游开启计划用量）；`503` 该能力未装配。
 
 ### 账号用量聚合
 
@@ -570,7 +632,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | `PATCH /api/admin/accounts/{id}` | 部分更新（唯一字段模型 `AccountConfigPatch`，三态语义；可选 `If-Match` 前置条件） | `200`：更新后账号对象；陈旧 → `412` |
 | `DELETE /api/admin/accounts/{id}` | 删除 | `200`：`{"deleted": true}`；`404` 资源不存在（消息含缺失 id） |
 | `GET /api/admin/accounts/{id}/groups` | 读取账号的全部分组 id（编辑回显；不随账号列表返回） | `200`：`{"group_ids": [...]}` |
-| `GET /api/admin/accounts/{id}/ext` | 读取账号类型化鉴权扩展（编辑回显；仅 `codex-oauth` / `codex-pat` 账号有 ext 行） | `200`：ext 配置 |
+| `GET /api/admin/accounts/{id}/ext` | 读取账号类型化鉴权扩展（编辑回显；`codex-oauth` / `codex-pat` / `siwc` / `bps` 账号有 ext 行） | `200`：ext 配置 |
 | `PUT /api/admin/accounts/{id}/ext` | 幂等写入账号类型化鉴权扩展（Create/Update 合一；全列更新含 NULL 清空）；凭据值真变 → 适配层重建 + 身份代际 K +1 | `200`：写入后的 ext 配置 |
 
 ---

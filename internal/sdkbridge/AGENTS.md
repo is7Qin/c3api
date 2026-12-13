@@ -30,6 +30,17 @@
   （`codexEntry.expiresAt`，`atomic.Pointer[time.Time]`），`rotateWriteback` 只读槽；
   `WithOnAuthFatal` 与 codex 共用同一判死回调。字段分区（`oauth` 三列是 at/rt/expiry
   的运行时真值，`codex_identity.siwc` 子树是登录材料）只在本文件合并一次。
+- **SIWC 登录面（`codex_siwc_login.go`）**：`CodexSIWCLogin` 只做 domain⇄SDK 翻译，
+  协议决策（authorize URL 参数、回环回调校验、换码表单、再授权）全在 SDK：
+  `Start` 生成 pending（**agent_name 固定 `c3api`**，生产端点常量由 SDK 默认值给出）、
+  `AuthorizeURL` 由 pending 现算（**无状态**，网关不存会话）、`Complete` 一次换码并
+  返回三态。错误映射是本文件唯一的判断逻辑：`ErrSIWCCallbackState` → 包
+  `domain.ErrSIWCCallbackInvalid`（保留 `errors.Is` 链）⇒ service 映射 400；
+  `ErrSIWCScopeMissing` → `domain.ErrSIWCScopeMissing`（⇒ 502 + 可操作提示）；
+  `*codexsdk.SIWCError` → `*domain.SIWCError{Op,StatusCode,RequestID}`，
+  **上游 Body 逐字段丢弃**（它会带 code/verifier 等凭据材料）。未知状态字符串 = 错误
+  （绝不默认成某个终态）。pending 逐字段显式翻译，不做结构体转换——SDK 加字段时
+  漏翻译是编译期可见的。
 - **expiry 槽不许传 nil**：`RotationStore.WriteOAuthRotation` 的 nil 语义是
   `ClearCodexOauthExpiresAt()`，而探测面把本地过期列当唯一过期判据 ⇒ 传 nil = 让账号
   立刻被判过期。槽只在"从未有过过期信息"时才为 nil；
@@ -108,6 +119,12 @@
   `buildSIWCAuth`）；`codexEntry.expiresAt` 从裸字段改为 `atomic.Pointer[time.Time]`
   槽，`rotateWriteback` 读槽（codex 面仍是构造期旧值，SIWC 面是最近一次轮转的真实
   到期时刻）；`StreamBodyOnce` 增加 credential-type 入参。
+- 2026-12（`codex-siwc-login` S2b）：新增 `codex_siwc_login.go`（`NewCodexSIWCLogin` +
+  `Start`/`AuthorizeURL`/`Complete` 三方法端口 + 错误映射：回调形状错→
+  `domain.ErrSIWCCallbackInvalid`、缺 scope→`domain.ErrSIWCScopeMissing`、
+  `*SIWCError` 只留 Op/StatusCode/RequestID）。门禁：
+  `TestCodexSIWCLoginStartAndAuthorizeURL` / `TestCodexSIWCLoginCompleteCallbackShape` /
+  `TestMapSIWCLoginError` / `TestSIWCCredentialFromSDKKeepsEveryField`。
 
 ## 不变量
 

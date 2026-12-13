@@ -75,6 +75,11 @@ var allowedServiceMethods = []string{
 	// 路径/不新增代际推进点——与导入动词同属账号写面，故在此表登记。
 	"CompleteDeviceLogin",
 	"CompleteOrder",
+	// SIWC 登录（发起/完成）：完成时同样是**复用**导入核心（单行 upsert），
+	// 不新增落库路径、不新增代际推进点。发起是纯读+生成授权态（零 DB 写），
+	// 但它与完成成对出现，故与设备码登录同款一起登记在方法允许集里；
+	// 两者名称都不含 Account/OAuth/PAT，因此**不进** allowedServiceAccountWrites。
+	"CompleteSIWCLogin",
 	"CreateAccount",
 	"CreateGroup",
 	"CreateKey",
@@ -254,6 +259,7 @@ var allowedServiceMethods = []string{
 	"SetUserGroups",
 	"SoftDeletePaymentAccount",
 	"StartDeviceLogin",
+	"StartSIWCLogin",
 	"StatsCapabilities",
 	"SupplierChunks",
 	"SupplierEarnings",

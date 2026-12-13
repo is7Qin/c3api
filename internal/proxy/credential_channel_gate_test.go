@@ -53,15 +53,17 @@ var credentialTypeLiterals = map[string]bool{
 	"codex-pat":         true,
 	"custom":            true,
 	"bps":               true,
+	"siwc":              true,
 }
 
 // credentialTypeConstNames 是凭据类型常量：**任何非测试源都不许引用**
 // （quality M-7：原 respImageDetectOn 白名单窗口已删除）。
 //
-// 六个类型全部在列（含 TypeAPIKey/TypeCustom——quality Minor-1：缺这两个时把被删的
+// 七个类型全部在列（含 TypeAPIKey/TypeCustom——quality Minor-1：缺这两个时把被删的
 // 「api_key 不计」策略用 TypeAPIKey 写回，本门禁照旧绿）。名称集合与
 // internal/credential 的同源一致性由 TestCredentialTypeVocabularyMatchesGate 双向钉住：
-// 凭据包新增类型常量而此处漏登记 → 红。
+// 凭据包新增类型常量而此处漏登记 → 红（`siwc` 就是这样在 S2a 后首跑全量时被这条
+// 门禁抓出来的——补登记是门禁的既定动作，不是放宽）。
 var credentialTypeConstNames = map[string]bool{
 	"TypeAPIKey":           true,
 	"TypeCustom":           true,
@@ -69,6 +71,7 @@ var credentialTypeConstNames = map[string]bool{
 	"TypeCodexPAT":         true,
 	"TypeBPS":              true,
 	"TypeResponsesSpecial": true,
+	"TypeSIWC":             true,
 }
 
 const credentialImportPath = "github.com/is7qin/c3api/internal/credential"

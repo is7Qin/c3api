@@ -101,6 +101,17 @@ func validateAccountExt(e *domain.AccountExt) error {
 		if e.CodexPATKey == nil {
 			return ErrInvalidInput // pat 组最小完整性（与 oauth 分支对称——空 key 写成功即死账号）
 		}
+	case credential.TypeSIWC:
+		// SIWC 与 oauth 同列组（oauth 三列 + `codex_identity.siwc` 子树），列组校验
+		// 因此与 oauth 分支同形：禁 pat 列、要 at 列（spec §4.2）。安装位仍要求
+		// 非空（上面的全局域不变量，C2/D6）：SIWC 请求从不发送它，但它是 codex
+		// 通道的身份槽，破例会让整条通道的身份投影分叉。
+		if e.CodexPATKey != nil {
+			return ErrInvalidInput
+		}
+		if e.CodexOAuthToken == nil {
+			return ErrInvalidInput // oauth 组最小完整性（同 oauth 分支）
+		}
 	}
 	return nil
 }

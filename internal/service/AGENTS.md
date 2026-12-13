@@ -166,6 +166,42 @@
   字段清单同步义务在 openapi 的 `WorkerStatus.stats`。worker 仍不 import `logx`、
   不写日志。
 
+## SIWC 登录编排（`siwc_login.go`，spec §8 A12/A12b）
+
+- **无服务端会话**：pending（state/nonce/PKCE verifier/device_id/redirect_uri/client_id/
+  agent_name）由浏览器持有并在 `complete` 回传；service 不落中转状态、不设 TTL、不用
+  Redis。`SIWCProvider`（`service.Deps.SIWCLogin`）是协议面端口，实现只在 `sdkbridge`。
+- **判定顺序是契约**：`Start` = provider 装配 → 模板类型（`credential.TypeSIWC`）→
+  分组存在 → 出口可绑 → 生成 pending；`Complete` = 必填字段（state/verifier/
+  callback_url，缺失 → 400）→ 同一套模板/分组/代理 → **才**换码。授权码一次性，先换码
+  再拒绝会烧掉用户刚批准的授权。
+- **状态是返回值，不是错误**：`authorized`（落库）/`reauth_required`（透传新
+  `authorize_url` + 新 pending，`client_id` 已换成回调签发值，**不落库**）/`denied`
+  （200，无账号字段）。`reauth_required` 却没有 pending = 装配缺陷 ⇒ 502。
+- **错误映射**：`domain.ErrSIWCCallbackInvalid` → 400（形状/state 错，**不是 502**，
+  不消费授权码）；`domain.ErrSIWCScopeMissing` → 502 + 「去上游开启计划用量」提示；
+  `*domain.SIWCError` → 502，日志只带 `op`/`status`/`request_id`，**body 与
+  code/verifier/callback_url 一律不进日志、不进响应文案**。
+- **落库复用批量导入核心**：`siwcImportRow` → `newSIWCOAuthRow` → `importCodexAccounts
+  (..., TypeSIWC, config)`；幂等键 `(codex_email, codex_account_id=id_token.sub)`。
+  新建 = 导入缺省配置；已存在 = `updateCodexCredentials` 的 SIWC 分支，**一次
+  `AdminUpsertAccountExtCAS`** 整体替换 oauth 三列 + `codex_identity.siwc` 子树。
+  为什么不用 `AdminWriteOAuthRotationCAS`：它只写三列，会把**旧 `client_id` 留在
+  子树上** ⇒ 下次刷新 `invalid_grant` ⇒ 判死。`client_id` 与新 RT 必须同源替换。
+  `CodexIdentity` 传 nil（repository 的 `mergeIdentityForWrite` 对 SIWC 豁免 ⇒ 安装位
+  不被清掉）。
+- **创建面**：`CreateAccount` 对 `tpl.CredentialType.LoginOnly()`（BPS/SIWC）一律 400，
+  判据读能力位而不是类型字面量（谓词预算因此收缩：`service/account.go` 5→4、全局 55→54）。
+- **列组校验**：`validateAccountExt` 的 `case credential.TypeSIWC` 只允许 oauth 列组
+  （禁 `codex_pat_key`、要 `codex_oauth_token`），与 oauth/BPS 分支同形；安装位非空是
+  全局域不变量（SIWC 照常生成，只是不发送）。
+- **探测**：`ProbeAccount` 的 SIWC 分支与 oauth 同形但固定文案是
+  `domain.ProbeErrorSIWCTokenExpired`（两条通道续期方式不同），过期早退不发网络请求。
+- 门禁：`TestSIWCLogin*`（fake provider，编排/幂等/冲突）、`TestSIWCLoginPgRelogin...`
+  （真库：client_id 与新 RT 同源、pat 恒空、installation_id 不变）、`TestProbeSIWC`、
+  `TestAccountExtSIWCValidation`、`TestSIWCWiring`（未装配 ⇒ 503 + `Features()` 含
+  `siwc_login`）。
+
 ## 不变量
 
 - 探测只读：不落库、不计费、不改账号状态、不进调度/规则/失败统计。
@@ -180,4 +216,9 @@
 go test ./internal/service/ -run TestProbe -count=1
 go test ./internal/service/ -run 'TestProbeLimiter|TestProbeDeadline|TestProbeLog' -count=1
 go test ./internal/service/ -run 'TestProbeOptional|TestProbeImage|TestProbeMultibyte|TestProbeImagesSearch' -count=1
+# SIWC 登录（fake provider 编排 + 真库重登 + 探测面）
+go test ./internal/service/ -run 'TestSIWCLogin|TestSIWCWiring' -count=1
+TEST_DATABASE_URL="postgres://postgres:c3api@localhost:15432/c3api_test" \
+  go test ./internal/service -run 'TestSIWCLoginPg' -count=1
+go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -count=1 -v
 ```

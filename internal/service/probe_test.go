@@ -364,6 +364,101 @@ func TestProbeCodexOAuthExpired(t *testing.T) {
 	require.Equal(t, "fresh-at", prober.spec.Credential)
 }
 
+// TestProbeSIWC A15：`siwc` 凭据走**同一条 codex 探测车道**，但三处判据按类型分叉：
+// ① 过期早退用 SIWC 自己的固定文案（续期方式不同——SIWC 是重新登录，不是设备码）；
+// ② 未过期时 prober 收到 at + id_token sub 派生的 codex 账号标识；
+// ③ 模板格式集不含该格式 ⇒ 本地 400（不发网络请求）。
+func TestProbeSIWC(t *testing.T) {
+	tpl := &domain.Template{
+		ID:               7,
+		CredentialType:   credential.TypeSIWC,
+		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses},
+		Models:           []string{"gpt-5"},
+	}
+	acc := &domain.Account{ID: 41, TemplateID: tpl.ID, Template: tpl, Enabled: true}
+	req := AccountProbeRequest{Model: "gpt-5", Format: domain.FormatOpenAIResponses}
+
+	t.Run("expired token gives the siwc fixed result", func(t *testing.T) {
+		past := time.Now().Add(-time.Minute)
+		store := &probeReadOnlyStore{
+			acc:  acc,
+			cred: &domain.AccountCredential{AccountID: acc.ID, CredentialType: credential.TypeSIWC, OAuthToken: "expired-at", OAuthExpiresAt: &past},
+		}
+		prober := &fakeAccountProber{result: domain.ProbeResult{Success: true, StatusCode: 200}}
+		svc := newProbeSvc(store, prober, nil)
+
+		res, err := svc.ProbeAccount(context.Background(), acc.ID, req)
+		require.NoError(t, err)
+		require.False(t, res.Success)
+		require.Zero(t, res.StatusCode)
+		require.Equal(t, domain.ProbeErrorSIWCTokenExpired, res.Error)
+		require.NotEqual(t, domain.ProbeErrorCodexTokenExpired, res.Error,
+			"两条通道的过期文案必须可区分（运维据此选续期动作）")
+		require.Equal(t, "gpt-5", res.UpstreamModel, "早退仍带模型投影")
+		require.Zero(t, prober.calls, "过期凭据不得发网络请求")
+	})
+
+	t.Run("fresh token probes the platform face", func(t *testing.T) {
+		future := time.Now().Add(time.Hour)
+		store := &probeReadOnlyStore{
+			acc: acc,
+			cred: &domain.AccountCredential{AccountID: acc.ID, CredentialType: credential.TypeSIWC,
+				OAuthToken: "fresh-at", OAuthExpiresAt: &future, CodexAccountID: "sub-42"},
+		}
+		prober := &fakeAccountProber{result: domain.ProbeResult{Success: true, StatusCode: 200}}
+		svc := newProbeSvc(store, prober, nil)
+
+		res, err := svc.ProbeAccount(context.Background(), acc.ID, req)
+		require.NoError(t, err)
+		require.True(t, res.Success)
+		require.Equal(t, 1, prober.calls)
+		require.Equal(t, credential.TypeSIWC, prober.spec.CredentialType,
+			"凭据类型必须原样进 spec（probe 据此派生平台面 origin / SIWCToken）")
+		require.Equal(t, "fresh-at", prober.spec.Credential)
+		require.Equal(t, "sub-42", prober.spec.CodexAccountID)
+		require.Equal(t, domain.FormatOpenAIResponses, prober.spec.Format)
+	})
+
+	t.Run("missing credential is 400 with zero network", func(t *testing.T) {
+		store := &probeReadOnlyStore{}
+		prober := &fakeAccountProber{result: domain.ProbeResult{Success: true}}
+		svc := newProbeSvc(store, prober, nil)
+		store.acc = acc
+		store.credErr = fmt.Errorf("%w: ext missing", repository.ErrNotFound)
+
+		_, err := svc.ProbeAccount(context.Background(), acc.ID, req)
+		require.Error(t, err)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.Contains(t, err.Error(), "codex 凭据")
+		require.Zero(t, prober.calls)
+	})
+
+	t.Run("empty token is 400", func(t *testing.T) {
+		store := &probeReadOnlyStore{acc: acc, cred: &domain.AccountCredential{
+			AccountID: acc.ID, CredentialType: credential.TypeSIWC,
+		}}
+		prober := &fakeAccountProber{result: domain.ProbeResult{Success: true}}
+		svc := newProbeSvc(store, prober, nil)
+
+		_, err := svc.ProbeAccount(context.Background(), acc.ID, req)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.Contains(t, err.Error(), "codex 凭据")
+		require.Zero(t, prober.calls)
+	})
+
+	t.Run("format outside the template is rejected locally", func(t *testing.T) {
+		store := &probeReadOnlyStore{acc: acc}
+		prober := &fakeAccountProber{result: domain.ProbeResult{Success: true}}
+		svc := newProbeSvc(store, prober, nil)
+
+		_, err := svc.ProbeAccount(context.Background(), acc.ID, AccountProbeRequest{
+			Model: "gpt-5", Format: domain.FormatAnthropic,
+		})
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.Zero(t, prober.calls, "平台面只有 Responses；本地拒绝，不发网络请求")
+	})
+}
+
 // TestProbeCredentialMissing A6：ErrNotFound / token 全空 → 400，零网络。
 func TestProbeCredentialMissing(t *testing.T) {
 	codexTpl := func(ct credential.Type) *domain.Template {

@@ -273,6 +273,53 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/accounts/codex-siwc-login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 发起 SIWC（Sign in with ChatGPT）登录（返回授权页 URL + 待授权状态）
+         * @description 无服务端会话：响应里的 pending（含 PKCE verifier）由**浏览器**持有，用户在授权页
+         *     完成授权后把地址栏的回调 URL 连同 pending 一起回传给 `/complete`。模板/分组/代理
+         *     在生成授权态**之前**校验（错配 → 400 / 越域 → 404，不产生授权态）。
+         *     平台**不**在 127.0.0.1:1455 起监听：授权页跳转失败是预期行为，用户从地址栏复制
+         *     回调 URL 粘贴回控制台（这是操作事实，不是缺陷）。
+         */
+        post: operations["PostAccountsCodexSiwcLogin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/accounts/codex-siwc-login/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 完成 SIWC 登录（单次换码；reauth_required 时按返回的 authorize_url 再走一轮）
+         * @description 回调形状/state 先校验（失败 → 400，**不消费**上游授权码），再换码一次（同一 code
+         *     不重试）。模板/分组/代理同样在换码之前校验。status = authorized 时凭据已落库；
+         *     reauth_required 时**不落库**，只用返回的 authorize_url + pending 再走一轮
+         *     （pending.client_id 已换成回调签发的 oaiapp_…，与下一轮 RT 必须同源）。
+         */
+        post: operations["PostAccountsCodexSiwcLoginComplete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/accounts/{id}": {
         parameters: {
             query?: never;
@@ -2994,6 +3041,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/user/supplier/accounts/codex-siwc-login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 发起 SIWC 登录（归属恒为 JWT 本人；无服务端会话）
+         * @description 与管理面同一条实现：模板/分组/代理校验后生成授权态；供应商面归属 **恒为 JWT 本人**
+         *     （无跨用户会话可越权）。平台不起回调监听，用户复制地址栏回调 URL 回传。
+         */
+        post: operations["PostSupplierAccountsCodexSiwcLogin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/supplier/accounts/codex-siwc-login/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 完成 SIWC 登录（落库归属 = JWT 本人；单次换码，不重试同一 code） */
+        post: operations["PostSupplierAccountsCodexSiwcLoginComplete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/user/supplier/accounts/{id}": {
         parameters: {
             query?: never;
@@ -3859,7 +3944,7 @@ export interface components {
              * @default api_key
              * @enum {string}
              */
-            credential_type: "api_key" | "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps";
+            credential_type: "api_key" | "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps" | "siwc";
             supported_formats: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic" | "gemini")[];
             models?: string[];
             format_models?: {
@@ -3881,10 +3966,10 @@ export interface components {
             /** @description credential-type conditional: codex-oauth/codex-pat always empty (non-empty forbidden); api_key/responses-special may include a protocol prefix such as /zen but must not end in /v1 (non-empty override, or empty for default/route failure) */
             BaseURL: string;
             /**
-             * @description 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点。
+             * @description 模板号池类型；BPS 只支持 Responses HTTP/WS，使用固定上游端点；siwc 只支持 Responses HTTP（平台面 api.openai.com/v1，账号只能由 SIWC 登录创建）。
              * @enum {string}
              */
-            CredentialType?: "api_key" | "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps";
+            CredentialType?: "api_key" | "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps" | "siwc";
             SupportedFormats: ("openai-chat" | "openai-responses" | "openai-responses-ws" | "openai-images" | "openai-search" | "anthropic" | "gemini")[];
             Models?: string[];
             FormatModels?: {
@@ -4136,7 +4221,7 @@ export interface components {
              * @description 类型声明；必须与父模板 credential_type 一致（不一致 → 400）
              * @enum {string}
              */
-            credential_type: "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps";
+            credential_type: "responses-special" | "codex-oauth" | "codex-pat" | "custom" | "bps" | "siwc";
             /** @description 公共能力开关：模板级图像 tool 剥离（NULL = 未配置 = 关闭） */
             strip_image_tools?: boolean | null;
             /** @description Responses 出站传输：""（默认=http）/"http"/"ws"。全列替换语义：缺省或 null 即清空为默认面。codex-oauth/codex-pat/bps 可配非空值；ws = 上游 WebSocket，HTTP 客户端仍收 SSE。 */
@@ -4175,10 +4260,10 @@ export interface components {
             /** Format: int64 */
             account_id?: number;
             /**
-             * @description 类型-列组约束（service 校验）：oauth 只允许 codex_oauth_* 列组；pat 只允许 codex_pat_key；bps 只允许 OAuth 列组，profile 仅存储不回显
+             * @description 类型-列组约束（service 校验）：oauth 只允许 codex_oauth_* 列组；pat 只允许 codex_pat_key；bps 只允许 OAuth 列组，profile 仅存储不回显；siwc 只允许 OAuth 列组 + `codex_identity.siwc` 子树（登录材料：client_id/device_id/scope/redirect_uri/id_token/subject/email/earliest_refresh_at，仅存储不回显；账号只能由 SIWC 登录创建——通用创建面 400）
              * @enum {string}
              */
-            credential_type: "codex-oauth" | "codex-pat" | "bps";
+            credential_type: "codex-oauth" | "codex-pat" | "bps" | "siwc";
             codex_identity?: components["schemas"]["CodexIdentity"];
             /** @description 凭据：oauth 访问令牌（oauth 行必填——最小完整性） */
             codex_oauth_token?: string | null;
@@ -4322,7 +4407,7 @@ export interface components {
             user_code: string;
             /**
              * Format: int64
-             * @description 模板类型须匹配 provider（codex-oauth 或 bps）；错配不会消费上游授权码。
+             * @description 模板类型须匹配 provider（codex-oauth / bps；siwc 不走设备码，见 /accounts/codex-siwc-login）；错配不会消费上游授权码。
              */
             template_id: number;
             /**
@@ -4353,6 +4438,95 @@ export interface components {
             /** @description authorized：登录邮箱（组合幂等键①） */
             email?: string | null;
             /** @description authorized：上游账号/空间标识（组合幂等键②） */
+            codex_account_id?: string | null;
+            /** @description authorized：true = 新建账号，false = 更新既有账号凭据 */
+            imported?: boolean;
+        };
+        /** @description 发起 SIWC 登录（模板/分组/代理先校验，再生成待授权状态）。 */
+        SIWCLoginStart: {
+            /**
+             * Format: int64
+             * @description 必填：credential_type 必须 == siwc 的模板（错配 → 400；既有 codex-oauth/codex-pat/bps 模板不能承载 SIWC 账号）
+             */
+            template_id: number;
+            /**
+             * Format: int64
+             * @description 可选：新建账号归组（不存在 → 404，且不产生授权态）
+             */
+            group_id?: number | null;
+            /**
+             * Format: int64
+             * @description 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+             */
+            proxy_id?: number;
+        };
+        /**
+         * @description 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
+         *     `verifier` 是 PKCE 校验值，可与回调里的 code 换令牌——按凭据处理：不写日志、
+         *     不贴工单、不进错误文案。
+         */
+        SIWCLoginPending: {
+            /** @description CSRF state（与回调查询参数比对，不匹配 → 400 且不换码） */
+            state: string;
+            /** @description OIDC nonce（绑定 id_token） */
+            nonce: string;
+            /** @description PKCE code_verifier（敏感值） */
+            verifier: string;
+            /** @description SIWC host 身份（落 `siwc.device_id`，授权 URL 的 ext_agent_host_id） */
+            device_id: string;
+            /** @description 回调地址（平台不监听 127.0.0.1:1455：用户从地址栏复制该 URL） */
+            redirect_uri: string;
+            /** @description 第一轮为空（用 SDK 的动态 client）；第二轮 = 回调签发的 oaiapp_…，必须与下一轮 refresh_token 同源替换 */
+            client_id: string;
+            /** @description 授权页的 agent_name_hint（第一轮生效） */
+            agent_name: string;
+        };
+        /** @description 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。 */
+        SIWCLoginCompleteBody: {
+            /**
+             * Format: int64
+             * @description 必填：credential_type 必须 == siwc 的模板（错配 → 400，且不消费授权码）
+             */
+            template_id: number;
+            pending: components["schemas"]["SIWCLoginPending"];
+            /** @description 授权后从浏览器地址栏复制回来的回调 URL（含一次性 code；不落日志、不回显） */
+            callback_url: string;
+            /**
+             * Format: int64
+             * @description 可选：新建账号归组（不存在 → 404，且不消费授权码）
+             */
+            group_id?: number | null;
+            /**
+             * Format: int64
+             * @description 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+             */
+            proxy_id?: number;
+        };
+        /**
+         * @description 发起响应 = `{authorize_url, pending}`（无 status）；完成响应 = `{status, …}`。
+         *     authorized 时凭据已落库（`codex_account_id` = id_token 的 sub，组合幂等键②）；
+         *     reauth_required 时**不落库**，只用返回的 authorize_url + pending 再走一轮；
+         *     denied 是用户在授权页拒绝（正常结果，不是错误）。
+         */
+        SIWCLoginResult: {
+            /**
+             * @description 完成调用才有：authorized 已落库 / reauth_required 需第二轮授权 / denied 用户拒绝
+             * @enum {string}
+             */
+            status?: "authorized" | "reauth_required" | "denied";
+            /** @description 授权页 URL（发起时必有；reauth_required 时是第二轮 URL，client_id 已换） */
+            authorize_url?: string;
+            pending?: components["schemas"]["SIWCLoginPending"];
+            /**
+             * Format: int64
+             * @description authorized：平台账号行 id
+             */
+            account_id?: number | null;
+            /** @description authorized：账号名（新建 = 邮箱） */
+            account_name?: string | null;
+            /** @description authorized：登录邮箱（组合幂等键①） */
+            email?: string | null;
+            /** @description authorized：上游账号标识（id_token sub，组合幂等键②） */
             codex_account_id?: string | null;
             /** @description authorized：true = 新建账号，false = 更新既有账号凭据 */
             imported?: boolean;
@@ -8528,6 +8702,56 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CodexDeviceLoginResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostAccountsCodexSiwcLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SIWCLoginStart"];
+            };
+        };
+        responses: {
+            /** @description 授权页 URL + 待授权状态（尚无 status——本轮还没完成任何换码） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SIWCLoginResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostAccountsCodexSiwcLoginComplete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SIWCLoginCompleteBody"];
+            };
+        };
+        responses: {
+            /** @description 结果（status = authorized 已落库 / reauth_required 需第二轮授权 / denied 用户拒绝） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SIWCLoginResult"];
                 };
             };
             default: components["responses"]["Error"];
@@ -13247,6 +13471,56 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CodexDeviceLoginResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostSupplierAccountsCodexSiwcLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SIWCLoginStart"];
+            };
+        };
+        responses: {
+            /** @description 授权页 URL + 待授权状态 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SIWCLoginResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostSupplierAccountsCodexSiwcLoginComplete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SIWCLoginCompleteBody"];
+            };
+        };
+        responses: {
+            /** @description 结果（status ∈ authorized/reauth_required/denied） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SIWCLoginResult"];
                 };
             };
             default: components["responses"]["Error"];
