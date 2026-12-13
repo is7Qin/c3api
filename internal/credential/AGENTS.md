@@ -4,22 +4,32 @@
 
 - 定义 `credential.Type` 与 `IdentityGroup()`：codex-oauth/codex-pat/siwc 同组
   （同一上游 ChatGPT 身份命名空间），BPS 独立，api_key/custom 各自成组。
-- **形态由两张能力表（`caps.go`）单点定义**：`typeCapsTable`（键 `Type`：通道身份 +
-  `validTplExt` + `supportsContinuation` + `loginOnly` + `oauthColumns`）与
-  `channelCapsTable`（键 `Channel`：`validAcctExt`）；`UsesStaticKey`/`IsCodex`/`IsBPS`
-  等方法是它们的只读投影。
-- **四条正交轴，别互相推导**：通道（`ChannelOf`：谁鉴权，今天 codex/bps/static）≠
+- **形态由两张能力表（`caps.go`）单点定义**：`typeCapsTable`（键 `Type`：通道身份 `ch` +
+  **上游面 `face`** + `validTplExt` + `supportsContinuation` + `loginOnly` +
+  `oauthColumns`）与 `channelCapsTable`（键 `Channel`：`validAcctExt`）；
+  `UsesStaticKey`/`IsCodex`/`IsBPS`/`UpstreamFace` 等方法是它们的只读投影。
+  加列前的判断句写在 `caps.go` 的治理注释里：**它是否由通道唯一决定？** 是 ⇒ 进
+  `channelCapsTable`；否 ⇒ 进 `typeCapsTable`。`face` 走后者——`ChannelCodex` 里就有
+  两个面。
+- **五条正交轴，别互相推导**：通道（`ChannelOf`：谁鉴权，今天 codex/bps/static）≠
+  上游面（`UpstreamFace`：打哪个上游面，static-key / codex 后端 / BPS / SIWC 平台面）≠
   能力（`supportsContinuation`：能不能服务端续接）≠ 创建面（`LoginOnly`：只能由专属
   登录流程创建）≠ 凭据列组（`UsesOAuthColumns`：oauth 三列 vs `codex_pat_key`）。现成
-  反例：`siwc` 在 codex 通道里但**不支持续接**（平台面 `store=false`）且**登录专属**；
-  `codex-pat` 与 `codex-oauth` **同通道同创建面**却分属两种列组；`bps` 在另一通道却
-  也是登录专属 + oauth 列组。`TestContinuationCapabilityIsNotChannel` 与
-  `TestTypeBehaviorFrozen` 各钉住一半。
+  反例：`siwc` 在 codex 通道里但**面是平台面**、**不支持续接**（平台面 `store=false`）且
+  **登录专属**；`codex-pat` 与 `codex-oauth` **同通道同面同创建面**却分属两种列组；
+  `bps` 在另一通道却也是登录专属 + oauth 列组。`TestContinuationCapabilityIsNotChannel`、
+  `TestFaceFrozen` 与 `TestTypeBehaviorFrozen` 各钉住一半。
+- **互换性只问面，不问通道/能力/创建面**：`Type.SameUpstreamFace` 是**唯一**消费形状
+  （模板切换、模板改型、ext 行 vs 模板三处围栏共用）。调用方**不得**再写位比较——
+  `a.IsBPS() == b.IsBPS()` 会放行同通道跨面（`codex-oauth ↔ siwc`）与异通道跨面
+  （`bps ↔ siwc`）；`a.LoginOnly() != b.LoginOnly()` 挡住前者却仍放行后者。
+  `TestUpstreamFacePartition` 逐对全枚举 7×7 钉住四组划分 + 非法类型恒 false。
 - **分发**一律走 `ChannelOf`——调用方按通道分支，不再问类型谓词
   （`internal/proxy` 侧由 `credential_channel_gate_test.go` 的 AST 门禁禁止）。
 - `UsesStaticKey`/`IsCodex`/`IsBPS` 仍是调用方判断凭据形态的入口（本轮不改 84 处调用点）；
   但**新**代码要分发时用 `ChannelOf`，别加新的 `Is*` 谓词；判断"是否登录专属"用
-  `LoginOnly()`，别在调用方写 `t == TypeBPS || t == TypeSIWC`。
+  `LoginOnly()`，判断"两个类型能不能互换/共处"用 `SameUpstreamFace`——三件事，别在
+  调用方写 `t == TypeBPS || t == TypeSIWC` 或任何位比较。
 - 本包**不再承载凭据分发**：`Registry`/`Provider`/`New`/`For` 已删。静态通道的取值由
   `internal/proxy` 的 `credentialFor` 按 `UsesStaticKey()` 直读 `Selection.UpstreamKey`
   （`credential_for_test.go` 锁住返回值与两条错误文案）；别为「以后可能有 HTTP 面多头」
@@ -31,7 +41,8 @@
 ## 不变量
 
 - 新增类型的动作 = `typeCapsTable` 加一行 + `IdentityGroup` 补 case + 同步 `caps_test.go` 的
-  两张手抄矩阵（`TestTypeBehaviorFrozen` / `TestChannelFrozen`）。
+  三张手抄矩阵（`TestTypeBehaviorFrozen` / `TestChannelFrozen` / `TestFaceFrozen`）
+  + 全枚举划分 `TestUpstreamFacePartition`。
   漏改**表行或任一 golden** → 红；但只加 `Type` 常量、不加表行 → 编译通过、全门禁绿，
   此时 `Valid()` 恒 false，该类型被上游 fail-closed 显式拒绝，不会被静默选中。
   新增 `Channel` 常量则必须给 `channelCapsTable` 补行（`TestCapsTablesSplitByAxis` 钉住覆盖率：
@@ -68,10 +79,18 @@
   替换 `service/ext_codex_import.go` 里 `oauth || bps || siwc` 的三元 OR 链；golden 扩到
   7 类型 × 14 行为，`TestPredicatesOnUnknownType` 枚举 9→10 个谓词。**两处手抄矩阵仍在
   同一文件**（`caps_test.go`），没有扩散到第二个矩阵文件。
+- 2026-12（`codex-siwc-login` P6b）：新增**上游面轴** `typeCaps.face` + `Face` 四常量
+  （`FaceStaticKey`/`FaceCodexBackend`/`FaceBPS`/`FaceSIWCPlatform`）+ 投影
+  `Type.UpstreamFace()` 与唯一消费形状 `Type.SameUpstreamFace()`，以及三处围栏共用的
+  文案 `FaceBoundaryHint`。它**取代**两处的位比较：`IsBPS()==IsBPS()` 与
+  `LoginOnly()!=LoginOnly()`。golden 扩到 7 类型 × 15 行为，新增 `TestFaceFrozen` 与
+  `TestUpstreamFacePartition`（四组划分逐对全枚举 + 非法类型恒 false）；谓词预算因
+  消掉 3 处 `IsBPS()` 选择器收缩（`mapping.go` 6→4、`template_repo.go` 4→3、
+  repository 26→23、全局 50→47）。
 
 ## 验证
 
 ```bash
 go test ./internal/credential -count=1
-go test ./internal/credential -run 'TestTypeBehaviorFrozen|TestChannelFrozen|TestPredicate' -count=1
+go test ./internal/credential -run 'TestTypeBehaviorFrozen|TestChannelFrozen|TestFaceFrozen|TestUpstreamFace|TestPredicate' -count=1
 ```

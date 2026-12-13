@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/testsupport/pgtest"
@@ -84,6 +85,38 @@ func seedPGTemplate(t *testing.T, repos *repository.Repository) *domain.Template
 	tpl, err := repos.Templates.CreateTemplate(context.Background(), &domain.Template{
 		Name: "t", BaseURL: "https://u/v1",
 		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat},
+		ModelMapping:     domain.ModelMapping{},
+	})
+	require.NoError(t, err)
+	return tpl
+}
+
+// seedPGTemplateOfType 建一个**带**凭据类型的模板（ext 夹具专用）。
+//
+// 为什么写 ext 行的用例必须用它而不是 `seedPGTemplate`：ext 行的一致性判据是
+// 「行与模板同**上游面**」（P6b 的 `credential.Type.SameUpstreamFace`）。
+// `seedPGTemplate` 建的是**无类型**模板（credential_type 为空串——仓库层全字段原样
+// 写入，缺省兜底在 service 层），无类型模板**没有面**，挂在它下面的 codex/bps ext 行
+// 一律被判成跨面而拒绝。
+//
+// 这不是"为了让测试过而降判据"：生产里 service 永远不会建出无类型模板（
+// `validateTemplate` 把空串归一成 api_key），无类型模板只是本包历史夹具的形状。
+// 反过来，用带类型模板的夹具**更贴近生产**，也让「行与模板同面」这条不变量在夹具
+// 层面成立，而不是靠"读面不断言"的遗留豁免绕过。
+func seedPGTemplateOfType(t *testing.T, repos *repository.Repository, name string, ct credential.Type) *domain.Template {
+	t.Helper()
+	// codex/bps 通道的模板不允许非空 base_url（`validateCodexTemplateUpdate` /
+	// `CreateTemplate` 同判据），因此按**面**而不是按类型名决定 base_url：静态面填
+	// 地址，其余留空。
+	baseURL := "https://u/v1"
+	formats := []domain.RequestFormat{domain.FormatOpenAIChat}
+	if ct.IsResponsesProvider() {
+		baseURL = ""
+		formats = []domain.RequestFormat{domain.FormatOpenAIResponses}
+	}
+	tpl, err := repos.Templates.CreateTemplate(context.Background(), &domain.Template{
+		Name: name, BaseURL: baseURL, CredentialType: ct,
+		SupportedFormats: formats,
 		ModelMapping:     domain.ModelMapping{},
 	})
 	require.NoError(t, err)

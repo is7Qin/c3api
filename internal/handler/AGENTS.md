@@ -204,6 +204,14 @@
   variants_changed` 四个 int）。契约里已定义 `PricingSyncPreviewResponse.entries`、
   `pricingresult.Preview.Entries` 也已写好并有 pricing 侧测试，所以"顺手补全"是一次**合理
   的独立特性**——但它不是解耦的副作用，**不要在这个口径下顺手做**（单独开单）。
+- **账号/模板的「类型兼容」只有一条判据：上游面**（`credential.Type.SameUpstreamFace`，
+  P6b）。判据本身住在 service/repository，本包只搬运 400；但它把
+  `codex_matrix_test.go` 的 `TestCodexTransitionsAndMixedBatchAtomic` 一格钉死了：
+  `codex → api_key` 的换模板（即使 base_url 清空）必须 **400** 且行不变。
+  这一格在 P6b 之前断言 200——依据是 `LoginOnly()` 位比较，而同一条位比较同时放行了
+  `codex-oauth ↔ siwc` 与 `bps ↔ siwc`。要改回去先读
+  `.sdd/plans/codex-siwc-login.p6b-face.md` 的「语义边界」：`api_key ↔ codex-*`
+  明确列为**拒绝**格。
 - 测试：`go test ./internal/handler/ -run 'TestPostAccountsIdTest|TestProbeSchemaContract'`；
   OpenAPI 契约由 `TestProbeSchemaContract` 锁住（nullable/enum/maxLength/required）。
 

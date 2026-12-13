@@ -90,8 +90,8 @@ var predicateBudgetSites = map[string]map[string]int{
 		"batch.go":          4,
 		"codex_write.go":    7,
 		"ext_codex_repo.go": 4,
-		"mapping.go":        6,
-		"template_repo.go":  4,
+		"mapping.go":        4,
+		"template_repo.go":  3,
 	},
 	"internal/service": {
 		"account.go":   2,
@@ -124,7 +124,7 @@ var predicateBudgetSites = map[string]map[string]int{
 // （`projectExtIdentity`）。同一提交把 `ext_codex_repo.go` 写面原本内联的两处 ext 类型判定
 // 收敛进 `assertExtCredentialType`（净 0），因此 repository 只净增 1。此后仍只许改小。
 //
-// 只许改小。今天的数字就是全部现状：50 处。
+// 只许改小。今天的数字就是全部现状：47 处。
 //
 //   - siwc 切片：service 的 account.go 从 5 收紧到 4（创建面的「登录专属」判据改读
 //     `credential.Type.LoginOnly()`，`IsBPS()` 的字面量分支消失），service ceiling
@@ -134,8 +134,16 @@ var predicateBudgetSites = map[string]map[string]int{
 //     28 → 26）、service 的 account.go 4 → 2（ceiling 15 → 13）、总数 54 → 50。
 //     判据从「BPS 边界」变成「登录专属边界」是 spec F4 的契约对称要求：服务端不能
 //     比前端下拉过滤更弱（siwc ↔ codex-oauth 的切换必须也 400）。
+//   - P6b（上游面唯一轴）：模板/账号类型兼容的三处围栏与 ext 行一致性断言统一改读
+//     `SameUpstreamFace`——这是**位比较的替代形状**，三处 `IsBPS()` 选择器随之消失：
+//     mapping.go 的 `want.IsBPS() == got.IsBPS()`（成对 2 处）与 template_repo.go 的
+//     `(current == BPS) != t.IsBPS()`（1 处）。repository 23（ceiling 26 → 23，其中
+//     batch.go 的 LoginOnly 位比较本就不是本口径，故 batch.go 维持 4）、总数 50 → 47。
+//     service 的 account.go 维持 2：它的旧判据已经是 LoginOnly（不计入本口径），
+//     本轮替换不改变 `Is*` 计数。**预算是清单不是上限**，所以每一次收缩都要在这里
+//     留一行出处；新增 `Is*` 调用点仍必须显式抬预算并在评审里说明理由。
 var predicateBudgetCeiling = map[string]int{
-	"internal/repository": 26,
+	"internal/repository": 23,
 	"internal/service":    13,
 	"internal/domain":     8,
 	"internal/sdkbridge":  2,
@@ -146,8 +154,9 @@ var predicateBudgetCeiling = map[string]int{
 // 三层（清单 → 逐目录 ceiling → 总数）都写死，是为了让「加一处调用」至少要改两处、
 // 删一处调用至少要改两处：任何单边修改都在 diff 里显形，而不是静默漂移。
 //
-// 只许改小。
-const predicateBudgetTotal = 50
+// 只许改小。P6b 后：50 → 47（mapping.go 的成对 BPS 位比较 + template_repo.go 的
+// BPS 位比较改读 `SameUpstreamFace`）。
+const predicateBudgetTotal = 47
 
 // predicateSite 是一处谓词选择器：文件名（目录由调用方的 map 键携带）、行号、谓词名。
 type predicateSite struct {

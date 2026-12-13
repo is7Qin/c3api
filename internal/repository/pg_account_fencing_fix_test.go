@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
 )
@@ -17,7 +18,7 @@ func TestAdminFencingImportRevision(t *testing.T) {
 	repos := newPGRepos(t)
 	ctx := context.Background()
 	// seed via direct repo for simplicity: create template and group
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	// Simulate import path: use repository directly to mimic admin vs SDK
 	// Create account with ext via Upsert
 	acc, err := repos.Accounts.CreateAccount(ctx, &domain.Account{Name: "fence-import", TemplateID: tpl.ID, UpstreamKey: "sk-1", MaxConcurrency: 25, Enabled: true})
@@ -133,7 +134,7 @@ func TestBatchFencingCredential(t *testing.T) {
 func TestStaleFirstExtPutLeavesNoExt(t *testing.T) {
 	repos := newPGRepos(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	acc, _ := repos.Accounts.CreateAccount(ctx, &domain.Account{Name: "stale-first-ext", TemplateID: tpl.ID, UpstreamKey: "sk-x", MaxConcurrency: 8, Enabled: true})
 	require.Equal(t, int64(1), acc.LifecycleRevision)
 	ext := &domain.AccountExt{AccountID: acc.ID, CredentialType: "codex-oauth", CodexIdentity: &domain.CodexIdentity{InstallationID: "inst-1"}, CodexOAuthToken: new("tok1"), CodexOAuthRefreshToken: new("rt1"), CodexEmail: new("e1@example.com"), CodexAccountID: new("a1")}
@@ -174,7 +175,7 @@ func TestBatchMissingIDRollsBackFirst(t *testing.T) {
 func TestAdminStaleDoesNotUpdateExt(t *testing.T) {
 	repos := newPGRepos(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	acc, _ := repos.Accounts.CreateAccount(ctx, &domain.Account{Name: "stale-ext", TemplateID: tpl.ID, UpstreamKey: "sk-x", MaxConcurrency: 8, Enabled: true})
 	ext := &domain.AccountExt{AccountID: acc.ID, CredentialType: "codex-oauth", CodexIdentity: &domain.CodexIdentity{InstallationID: "inst-1"}, CodexOAuthToken: new("tok1"), CodexOAuthRefreshToken: new("rt1"), CodexEmail: new("e@example.com"), CodexAccountID: new("a1")}
 	_, _ = repos.AccountExts.UpsertAccountExt(ctx, ext)

@@ -20,6 +20,44 @@ const (
 	ChannelBPS
 )
 
+// Face 凭据类型的**上游面**：回答「这个类型打哪个上游」，与 Channel 正交。
+//
+// 为什么需要第二条分发轴：Channel 回答「谁来鉴权」，而 SIWC 与 codex-oauth/codex-pat
+// 共用 ChannelCodex（同一 ChatGPT 身份命名空间、同一 `account_ext` 列组），打的上游
+// 面却不同——前两者是 codex 后端面，SIWC 是 OpenAI **平台面**（`api.openai.com/v1`，
+// `store=false`）。于是「两个类型能不能互换」这个问题**不能**用通道回答：同通道跨面
+// 就是 P6b 要收口的那类漏判。
+//
+// 消费形状只有 `Type.SameUpstreamFace` 一个：调用方**不得**再写
+// `t.IsBPS() == o.IsBPS()` 这类**位比较**——位比较把「BPS 与非 BPS」当成唯一的分界，
+// 于是 `bps ↔ siwc`（两个不同的面）与 `codex-oauth ↔ siwc`（同通道跨面）都被静默
+// 放行。判据一旦落成「面」的相等，新增一个面只需要在 typeCapsTable 里声明，不需要
+// 回头修改任何调用方。
+type Face uint8
+
+const (
+	// FaceStaticKey 静态 upstream_key 直取（api_key / responses-special / custom）。
+	// **同时是零值**：表外（非法）类型也落在这里，与 ChannelOf 的零值语义一致。
+	// 但任何比较入口都**不**会因此把它当成一个真实面来放行——见 SameUpstreamFace
+	// 的 `Valid()` 守卫：零值相同不等于「同一个面」。
+	FaceStaticKey Face = iota
+	// FaceCodexBackend codex 后端面（codex-oauth / codex-pat）：SDK 带 codex 后端
+	// 端点上，支持服务端续接。
+	FaceCodexBackend
+	// FaceBPS BPS 自有端点（bps）：端点、profile、凭据全部归 bps-sdk。
+	FaceBPS
+	// FaceSIWCPlatform OpenAI 平台面（siwc）：与 codex 后端同通道、同身份命名空间、
+	// 同 oauth 列组，但**不是**同一个上游面。它是「通道不能回答互换性」的现场反例。
+	FaceSIWCPlatform
+)
+
+// FaceBoundaryHint 是「不可跨上游面」拒绝文案里的**面清单**（唯一一份）。
+//
+// 三处围栏（service 的单条 PATCH、repository 的批量换模板、repository 的模板改型）
+// 共用它：文案若在三个包里各写一遍，「统一措辞」就会随下一次编辑漂移，而这段文字正是
+// 运维区分「哪个面被越过」的唯一线索。面清单属于凭据词表，因此放在这里。
+const FaceBoundaryHint = "static-key / codex backend / BPS / SIWC platform"
+
 // 能力表拆成**两张**，按「这一列的事实属于哪条轴」切分：
 //
 //	channelCapsTable  键 = Channel ⇒ 通道级事实，「与通道矛盾的状态」在类型上不可表达
@@ -62,6 +100,19 @@ type typeCaps struct {
 	// 每个类型恰有一个通道，ChannelOf 是它的只读投影。通道自身的能力位在
 	// channelCapsTable 里，按 ch 查表，不在这一行重复声明。
 	ch Channel
+
+	// face 该类型打的上游面（Type.SameUpstreamFace 的唯一数据源）。
+	//
+	// **加列前先回答「它是否由通道唯一决定？」——否，因此留在 typeCapsTable**：
+	// ChannelCodex 里就有两个不同的面（codex-oauth/codex-pat → FaceCodexBackend，
+	// siwc → FaceSIWCPlatform）。把它塞进 channelCapsTable 会让「同通道跨面」在类型
+	// 上不可表达，而 P6b 要围的正是这一格。反过来说，同**面**的两个类型必然同通道
+	// （面集合是通道集合的细分），但同通道不蕴含同面——多对一，所以键只能是 Type。
+	//
+	// 为什么它是独立的一列而不是从 ch 推导：推导只能得到「同通道」，而围栏问的是
+	// 「能否互换」。拿通道当答案会把 `codex-oauth ↔ siwc` 放行（P6 的 F4 遗留缺口），
+	// 也会把 `bps ↔ siwc` 放行（两者同为登录专属，但分属两个面）。
+	face Face
 
 	// validTplExt 模板 ext 子表可用（与 channel 无函数关系）。
 	//
@@ -119,14 +170,15 @@ type typeCaps struct {
 // 新增类型必须补一行并同步 caps_test.go 的 golden（golden 写死了全矩阵，漏改即红）；
 // 新增 Channel 必须补一行 channelCapsTable（覆盖率由结构测试钉住）。
 var typeCapsTable = map[Type]typeCaps{
-	TypeAPIKey:           {ch: ChannelStaticKey},
-	TypeResponsesSpecial: {ch: ChannelStaticKey, validTplExt: true},
-	TypeCustom:           {ch: ChannelStaticKey, validTplExt: true},
-	TypeCodexOAuth:       {ch: ChannelCodex, validTplExt: true, supportsContinuation: true, oauthColumns: true},
-	TypeCodexPAT:         {ch: ChannelCodex, validTplExt: true, supportsContinuation: true},
+	TypeAPIKey:           {ch: ChannelStaticKey, face: FaceStaticKey},
+	TypeResponsesSpecial: {ch: ChannelStaticKey, face: FaceStaticKey, validTplExt: true},
+	TypeCustom:           {ch: ChannelStaticKey, face: FaceStaticKey, validTplExt: true},
+	TypeCodexOAuth:       {ch: ChannelCodex, face: FaceCodexBackend, validTplExt: true, supportsContinuation: true, oauthColumns: true},
+	TypeCodexPAT:         {ch: ChannelCodex, face: FaceCodexBackend, validTplExt: true, supportsContinuation: true},
 	// SIWC 是 codex 通道的**能力反例**：登录专属 + 不支持续接（平台面 store=false）。
-	TypeSIWC: {ch: ChannelCodex, validTplExt: true, loginOnly: true, oauthColumns: true},
-	TypeBPS:  {ch: ChannelBPS, validTplExt: true, loginOnly: true, oauthColumns: true},
+	// 它同时是**面**的反例：与上面两行同通道，但 face 是平台面 ⇒ 通道与面必须分开声明。
+	TypeSIWC: {ch: ChannelCodex, face: FaceSIWCPlatform, validTplExt: true, loginOnly: true, oauthColumns: true},
+	TypeBPS:  {ch: ChannelBPS, face: FaceBPS, validTplExt: true, loginOnly: true, oauthColumns: true},
 }
 
 // ChannelOf 返回该类型走的执行通道。
@@ -138,3 +190,34 @@ var typeCapsTable = map[Type]typeCaps{
 // 等价。这不是静默 fallback：credentialFor 对非法类型先按 Valid() 显式报错，不会拿
 // 静态 key 路径把它洗白。
 func ChannelOf(t Type) Channel { return typeCapsTable[t].ch }
+
+// UpstreamFace 返回该类型打的**上游面**（`face` 列的只读投影）。
+//
+// 它与 ChannelOf 平级而不是替代它：通道回答「谁来鉴权」（分发用），面回答「打哪个
+// 上游」（互换性判定用）。今天 `codex-oauth`/`codex-pat` 与 `siwc` 同通道不同面，所以
+// 两个投影都必须能单独查。
+//
+// 未知/非法类型 → FaceStaticKey（零值），与 ChannelOf 的零值语义一致；这不是把它们
+// 收编进静态面——**比较**入口（SameUpstreamFace）对非法类型恒 false，调用方也先按
+// Valid() 显式拒绝。
+func (t Type) UpstreamFace() Face { return typeCapsTable[t].face }
+
+// SameUpstreamFace 报告两个类型是否打**同一个上游面**——「这两个凭据类型能不能互换
+// （切模板）/能不能共处（ext 行 vs 模板）」的**唯一消费形状**。
+//
+// 调用方**不得**再写位比较（`a.IsBPS() == b.IsBPS()`、`a.LoginOnly() != b.LoginOnly()`）：
+// 位比较只能表达一条布尔分界，而面至少有四种。历史缺口正是这么来的——
+//   - 比 BPS 位 ⇒ `codex-oauth ↔ siwc`（同通道跨面）与 `bps ↔ siwc`（异通道跨面）
+//     都被放行；
+//   - 比 LoginOnly 位 ⇒ 关掉了前者，却把 `bps ↔ siwc` 放行（两者都登录专属）。
+//
+// 表外类型（非法/空串）恒 false，**无论两侧是否相同**：零值 face 恰好等于
+// FaceStaticKey，若直接比 face 就会让 `bogus ↔ api_key`、甚至 `bogus ↔ bogus` 被判成
+// 「同面」。非法类型不出现在任何真实数据里，把它判成「可以互换」只会让围栏在脏数据上
+// 静默失效；判成 false 则让它显式失败（与 Valid() 的 fail-closed 同一方向）。
+func (t Type) SameUpstreamFace(o Type) bool {
+	if !t.Valid() || !o.Valid() {
+		return false
+	}
+	return t.UpstreamFace() == o.UpstreamFace()
+}

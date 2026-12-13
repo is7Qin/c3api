@@ -122,8 +122,20 @@ func (r *TemplateRepo) UpdateTemplate(ctx context.Context, t *domain.Template) (
 		if err != nil {
 			return errMissingID(err, t.ID)
 		}
-		if (current.CredentialType == string(credential.TypeBPS)) != t.CredentialType.IsBPS() {
-			return fmt.Errorf("%w: cannot change a template to or from BPS", ErrInvalidInput)
+		// 模板改型不得跨**上游面**：模板下面所有账号的 ext 行都归属于模板的面，
+		// 改面会让它们全部变成「行与模板不同面」的坏行（读面按模板类型投影身份，
+		// 行类型却是旧面的列布局）。判据与账号换模板、ext 行一致性断言**同一条**：
+		// `SameUpstreamFace`。
+		//
+		// 只比 BPS 位会放行 `codex-oauth → siwc`（同通道跨面）；比 LoginOnly 位会
+		// 放行 `bps ↔ siwc`。同面改型照旧放行：`codex-oauth ↔ codex-pat`。
+		//
+		// **只在类型真的变了时才问面**（与 service 的 PATCH、`batch.go` 的批量面
+		// 同形）：类型没变就不是改型，没有必要也没有理由拒绝一次改名/改模型映射。
+		// 反之，无条件比较会让**没有类型**的历史模板连改名都被判成跨面——
+		// `SameUpstreamFace` 对非法类型恒 false 是给**切换**定的规矩，不是给状态定的。
+		if cur := credential.Type(current.CredentialType); cur != t.CredentialType && !cur.SameUpstreamFace(t.CredentialType) {
+			return fmt.Errorf("%w: cannot change a template across upstream faces (%s)", ErrInvalidInput, credential.FaceBoundaryHint)
 		}
 		if err := validateBPSTemplateFormats(t); err != nil {
 			return err

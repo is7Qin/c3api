@@ -219,21 +219,29 @@ func (s *Service) PatchAccount(ctx context.Context, id int64, p inputmodel.Accou
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	// 模板切换不得跨**登录专属**边界：两边的账号行结构不同（凭据列组/identity
-	// envelope/端点归属），跨边界切换会留下与模板矛盾的 account_ext 行。判据读能力位
-	// `LoginOnly()`——BPS 与 SIWC 都是登录专属（凭据材料由各自的登录流程签发），
-	// 只比 BPS 位会让 siwc ↔ codex-oauth 这类切换从服务端漏过去，服务端反而弱于
-	// 前端下拉过滤。同列组内 oauth ↔ pat 切换照旧放行。
+	// 模板切换不得跨**上游面**：两个面的账号行结构不同（凭据列组/identity
+	// envelope/端点归属），跨面切换会留下与模板矛盾的 account_ext 行。判据读
+	// `SameUpstreamFace`——这是**唯一**消费形状，调用方不再比任何能力位：
+	//   - 只比 BPS 位会让 `codex-oauth ↔ siwc` 从服务端漏过去；
+	//   - 比 LoginOnly 位能挡住那一格，却把 `bps ↔ siwc` 放行——两者都是登录专属，
+	//     却分属 BPS 自有端点与 SIWC 平台面。
+	//
+	// 同面内照旧放行：`codex-oauth ↔ codex-pat`（同 codex 后端面）、
+	// `api_key ↔ custom ↔ responses-special`（同静态面）。
 	//
 	// 批量面在 repository 层用**同一条**判据拒绝（batch.go）；单条 PATCH 在同一处
 	// 收口，不能只靠前端下拉过滤。
+	//
+	// **只在凭据类型真的换了时才问面**（模板没换、或两个模板同类型 ⇒ 不进入判定）：
+	// `SameUpstreamFace` 对**非法**类型恒 false（spec：非法类型永远不可切换），
+	// 无条件比较会把「同类型模板之间搬账号」也判成跨面。判据管的是**切换**。
 	if p.TemplateID != nil && *p.TemplateID != cur.TemplateID {
 		curTpl, cerr := s.store.GetTemplate(ctx, cur.TemplateID)
 		if cerr != nil {
 			return nil, mapRepoErr(cerr)
 		}
-		if curTpl.CredentialType.LoginOnly() != tpl.CredentialType.LoginOnly() {
-			return nil, fmt.Errorf("%w: cannot switch an account to or from a login-only credential type (BPS/SIWC): credentials are issued by their own login flows", ErrInvalidInput)
+		if curTpl.CredentialType != tpl.CredentialType && !curTpl.CredentialType.SameUpstreamFace(tpl.CredentialType) {
+			return nil, fmt.Errorf("%w: cannot switch an account across upstream faces (%s)", ErrInvalidInput, credential.FaceBoundaryHint)
 		}
 	}
 	key := cur.UpstreamKey

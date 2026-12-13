@@ -216,9 +216,20 @@ func TestCodexTransitionsAndMixedBatchAtomic(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &gotA1))
 	require.Equal(t, tAPI.ID, gotA1.TemplateID, "failed transition must not mutate")
 	require.NotNil(t, gotA1.BaseURL)
-	// transition: PUT a2 to api template with base_url -> 200 (non-codex accepts)
+	// transition: PUT a2 to api template -> 400。P6b 把"账号换模板"的判据收到**上游面**
+	// 一条轴上（`credential.Type.SameUpstreamFace`）：codex 后端面 → static-key 面
+	// 是跨面，即使 base_url 清空也不放行。此前这条断言是 200——那条契约来自
+	// `LoginOnly()` 位比较（codex/api 都非登录专属 ⇒ 视为可换），它同时放行了
+	// `codex-oauth ↔ siwc`；spec 的语义边界把 `api_key ↔ codex-*` 明确列为拒绝格。
 	rec = do(http.MethodPatch, "/api/admin/accounts/"+strconv.FormatInt(a2.ID, 10), `{"name":"a2","template_id":`+strconv.FormatInt(tAPI.ID, 10)+`,"upstream_key":"sk-x","base_url":"https://override.example.com"}`)
-	require.Equal(t, 200, rec.Code, "account transition from codex to api with base_url must 200: %s", rec.Body.String())
+	require.Equal(t, 400, rec.Code, "account transition from codex to api must 400 (cross upstream face): %s", rec.Body.String())
+	require.Contains(t, rec.Body.String(), "across upstream faces", "拒绝理由必须点名上游面")
+	rec = do(http.MethodGet, "/api/admin/accounts/"+strconv.FormatInt(a2.ID, 10), "")
+	require.Equal(t, 200, rec.Code)
+	var gotA2 domain.Account
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &gotA2))
+	require.Equal(t, tCodex.ID, gotA2.TemplateID, "跨面失败必须原子：a2 仍留在 codex 模板")
+	require.Nil(t, gotA2.BaseURL, "跨面失败必须原子：base_url 未被写入")
 	// transition template: api template to codex with nonempty base_url -> 400
 	rec = do(http.MethodPut, "/api/admin/templates/"+strconv.FormatInt(tAPI.ID, 10), `{"name":"t-api","base_url":"https://api.example.com","credential_type":"codex-oauth","supported_formats":["openai-responses"]}`)
 	require.Equal(t, 400, rec.Code, "template transition api->codex with base_url must 400: %s", rec.Body.String())
@@ -241,7 +252,8 @@ func TestCodexTransitionsAndMixedBatchAtomic(t *testing.T) {
 	var checkTCodex domain.Template
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &checkTCodex))
 	require.Equal(t, "", checkTCodex.BaseURL)
-	// mixed account batch: a1 (api with base) and a2 (now api) but create new codex account
+	// mixed account batch: a1 (api with base)；a2 因跨面被拒仍留在 codex 模板，
+	// 故另建一个 codex 账号 a3 参与混合批次
 	rec = do(http.MethodPost, "/api/admin/accounts", `{"name":"a3","template_id":`+strconv.FormatInt(tCodex.ID, 10)+`,"upstream_key":"sk-x"}`)
 	require.Equal(t, 200, rec.Code, "create a3 codex: %s", rec.Body.String())
 	var a3 domain.Account

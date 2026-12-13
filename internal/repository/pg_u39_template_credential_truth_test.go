@@ -99,7 +99,7 @@ func TestPGAccountExtTemplateTruthSnapshot(t *testing.T) {
 	conn := pgSharedConn(t)
 	ctx := context.Background()
 
-	tplAPIKey := seedPGTemplate(t, repos) // api_key（静态通道）
+	tplAPIKey := seedPGTemplateOfType(t, repos, "t", credential.TypeAPIKey)
 	tplCustom := u39CreateTemplate(t, repos, "u39-custom", credential.TypeCustom, domain.FormatOpenAIChat)
 	tplBPS := u39CreateTemplate(t, repos, "u39-bps", credential.TypeBPS, domain.FormatOpenAIResponses)
 	tplCodexPAT := u39CreateTemplate(t, repos, "u39-codex-pat", credential.TypeCodexPAT, domain.FormatOpenAIResponses)
@@ -322,7 +322,7 @@ func TestPGOwnedAccountCredentialTemplateTruth(t *testing.T) {
 	conn := pgSharedConn(t)
 	ctx := context.Background()
 
-	tplAPIKey := seedPGTemplate(t, repos)
+	tplAPIKey := seedPGTemplateOfType(t, repos, "t", credential.TypeAPIKey)
 	tplBPS := u39CreateTemplate(t, repos, "u39-bps-cred", credential.TypeBPS, domain.FormatOpenAIResponses)
 	tplCodexPAT := u39CreateTemplate(t, repos, "u39-codex-pat-cred", credential.TypeCodexPAT, domain.FormatOpenAIResponses)
 
@@ -400,7 +400,7 @@ func TestPGProjectAccountExtEdgeErrorSurface(t *testing.T) {
 	ctx := context.Background()
 
 	tplBPS := u39CreateTemplate(t, repos, "u39-bps-edge", credential.TypeBPS, domain.FormatOpenAIResponses)
-	tplAPIKey := seedPGTemplate(t, repos)
+	tplAPIKey := seedPGTemplateOfType(t, repos, "t", credential.TypeAPIKey)
 
 	t.Run("合法 BPS 边照常投影", func(t *testing.T) {
 		acc := u39CreateAccount(t, repos, tplBPS.ID, "u39-edge-bps-ok")

@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
 )
@@ -49,14 +50,17 @@ func TestUniqueConflictPG(t *testing.T) {
 	})
 
 	t.Run("template rename conflict", func(t *testing.T) {
+		// 夹具补上类型（与生产同形）：service 的 validateTemplate 把空串归一成
+		// api_key，所以「没有 credential_type 的模板」生产里不会出现。改名本身
+		// 不受改型围栏约束（类型没变就不问面），这条只是夹具卫生。
 		t1, err := repos.Templates.CreateTemplate(ctx, &domain.Template{
-			Name: "ren-1", BaseURL: "https://u1",
+			Name: "ren-1", BaseURL: "https://u1", CredentialType: credential.TypeAPIKey,
 			SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat},
 			ModelMapping:     domain.ModelMapping{},
 		})
 		require.NoError(t, err)
 		t2, err := repos.Templates.CreateTemplate(ctx, &domain.Template{
-			Name: "ren-2", BaseURL: "https://u2",
+			Name: "ren-2", BaseURL: "https://u2", CredentialType: credential.TypeAPIKey,
 			SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat},
 			ModelMapping:     domain.ModelMapping{},
 		})

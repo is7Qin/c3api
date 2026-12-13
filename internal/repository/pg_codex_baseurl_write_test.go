@@ -30,6 +30,11 @@ func TestPGCodexWritesRejectBaseURLAndRemainAtomic(t *testing.T) {
 	require.ErrorIs(t, err, repository.ErrInvalidInput)
 	t.Logf("codex account create rejected: %v", err)
 
+	// 注：`api_key → codex-pat` 现在先被**上游面**围栏拒绝（P6b），而不再是靠
+	// `validateCodexTemplateUpdate` 的 base_url 规则。断言不变（ErrInvalidInput +
+	// 模板未改），但这条用例此后只证明**原子性**；codex 模板的 base_url 规则仍由
+	// `TestPGCodexTemplateCreateRejectsBaseURLWithoutRow`（创建面）与
+	// `TestPGTemplateSwitchAndAccountURLWriteCannotViolateCodexInvariant`（并发面）覆盖。
 	account := createPGWriteAccount(t, repos, apiTemplate.ID, "account", &override)
 	apiTemplate.CredentialType = credential.TypeCodexPAT
 	apiTemplate.BaseURL = ""
@@ -48,15 +53,31 @@ func TestPGCodexWritesRejectBaseURLAndRemainAtomic(t *testing.T) {
 	require.NotNil(t, storedAccount.BaseURL)
 	t.Logf("failed account batch left template_id=%d base_url=%q", storedAccount.TemplateID, *storedAccount.BaseURL)
 
+	// 清空 base_url 也**不能**跨面：账号换模板（`batch.go`）与模板改型共用同一条
+	// 判据 `SameUpstreamFace`，静态面 → codex 后端面永远不允许（P6b）。
+	//
+	// 这里历史上期望**成功**——「跨面切换只被 base_url 规则挡一下，清空即可放行」正是
+	// 位比较（`LoginOnly`）留下的漏判，不是要保留的契约。于是上面那条 codex 的
+	// 「batch 目标 base_url 必须为空」规则在换模板面上已不可达：合法的换模板只可能
+	// 发生在同面内（codex-oauth ↔ codex-pat），而 codex 账号从创建起 base_url 恒空。
 	empty := ""
 	_, err = repos.Accounts.UpdateAccountsBatch(ctx, []int64{account.ID}, repository.AccountPatch{
 		TemplateID: &codexTemplate.ID, BaseURL: &empty,
 	})
-	require.NoError(t, err)
+	require.ErrorIs(t, err, repository.ErrInvalidInput)
+	require.Contains(t, err.Error(), "across upstream faces")
 	storedAccount, err = repos.Accounts.GetAccount(ctx, account.ID)
 	require.NoError(t, err)
-	require.Equal(t, codexTemplate.ID, storedAccount.TemplateID)
-	require.Nil(t, storedAccount.BaseURL)
+	require.Equal(t, apiTemplate.ID, storedAccount.TemplateID, "跨面失败必须原子：模板不变")
+	require.NotNil(t, storedAccount.BaseURL, "跨面失败必须原子：base_url 未被清空")
+
+	// 同面（codex-oauth → codex-pat）照旧放行——证明围栏不是「一律拒绝」，而且
+	// 换完之后 codex 的 base_url 不变量仍然成立。
+	patTemplate := createPGWriteTemplate(t, repos, "codex-pat", credential.TypeCodexPAT)
+	codexAccount := createPGWriteAccount(t, repos, codexTemplate.ID, "codex-account", nil)
+	_, err = repos.Accounts.UpdateAccountsBatch(ctx, []int64{codexAccount.ID}, repository.AccountPatch{TemplateID: &patTemplate.ID})
+	require.NoError(t, err)
+	requirePGCodexBaseURLInvariant(t, repos, codexAccount.ID)
 }
 
 func TestPGCodexTemplateCreateRejectsBaseURLWithoutRow(t *testing.T) {
@@ -80,6 +101,15 @@ func TestPGCodexTemplateCreateRejectsBaseURLWithoutRow(t *testing.T) {
 	}
 }
 
+// TestPGTemplateSwitchAndAccountURLWriteCannotViolateCodexInvariant 两路并发写
+// （模板改型 vs 账号 base_url）不能把 codex 的「base_url 恒空」不变量撕开。
+//
+// **P6b 之后这条 wave 已经是确定性的**：`api_key → codex-*` 被上游面围栏直接拒绝
+// （不再取决于账号当时有没有 base_url），因此"恰好 1 个 ErrInvalidInput"每次都由
+// 模板改型那一路贡献。断言仍然成立且仍有意义（围栏失败必须原子：模板未改、账号的
+// base_url 写入照常生效、不变量成立），但它**不再**覆盖"改型成功与 URL 写入竞速"
+// 那条路径——那条路径现在结构上不可达（跨面改型一律拒绝）。想恢复一个真正的竞速时，
+// 请把改型换成**同面**（`codex-oauth ↔ codex-pat`）并让 URL 写入落在 codex 账号上。
 func TestPGTemplateSwitchAndAccountURLWriteCannotViolateCodexInvariant(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()

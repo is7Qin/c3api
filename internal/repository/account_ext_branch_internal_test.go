@@ -137,14 +137,56 @@ func TestProjectExtIdentityKeepsRowTypeAndAssertsTemplateBits(t *testing.T) {
 	})
 }
 
-// TestAssertExtCredentialTypeOnlyComparesBPSBit 钉住助手语义：只比 BPS 位。
-func TestAssertExtCredentialTypeOnlyComparesBPSBit(t *testing.T) {
-	require.ErrorIs(t, assertExtCredentialType(credential.TypeBPS, credential.TypeCodexPAT), ErrCredentialTypeMismatch)
-	require.ErrorIs(t, assertExtCredentialType(credential.TypeCodexOAuth, credential.TypeBPS), ErrCredentialTypeMismatch)
-	require.NoError(t, assertExtCredentialType(credential.TypeCodexPAT, credential.TypeCodexOAuth),
-		"同通道内 codex-oauth ↔ codex-pat 行为等价，不构成损坏")
-	require.NoError(t, assertExtCredentialType(credential.TypeAPIKey, credential.TypeCodexPAT),
-		"两列的 BPS 位都是 false ⇒ 助手放行；'静态模板不断言'是调用点的策略，不是助手的语义")
+// TestAssertExtCredentialTypeRequiresSameUpstreamFace 钉住助手语义：两侧必须同**上游面**
+// （`credential.Type.SameUpstreamFace`，P6b）。
+//
+// 相对「只比 BPS 位」的唯一行为差异就是这里新增的拒绝格子——同通道跨面
+// （`siwc ↔ codex-oauth/pat`）与两个登录专属面（`bps ↔ siwc`）。这两族正是 P6b 的缺口
+// 来源：位比较只能表达一条布尔分界，而面有四种，于是"同通道但不同上游"的格子全部漏判。
+//
+// 逐格列举而不是只写两三条：跨面拒绝是两个方向都不对称的（模板/行角色不能互换），
+// 只断言一个方向时，把 `SameUpstreamFace(a, b)` 写成 `SameUpstreamFace(b, a)` 之类的
+// 参数倒置仍然全绿。
+func TestAssertExtCredentialTypeRequiresSameUpstreamFace(t *testing.T) {
+	rejected := [][2]credential.Type{
+		{credential.TypeBPS, credential.TypeCodexPAT},      // BPS 面 ↔ codex 后端面（既有行为）
+		{credential.TypeCodexOAuth, credential.TypeBPS},    // 反向
+		{credential.TypeSIWC, credential.TypeCodexOAuth},   // 同通道跨面（P6b 新增拒绝）
+		{credential.TypeCodexPAT, credential.TypeSIWC},     // 反向
+		{credential.TypeBPS, credential.TypeSIWC},          // 两个登录专属面（P6b 新增拒绝）
+		{credential.TypeSIWC, credential.TypeBPS},          // 反向
+		{credential.TypeAPIKey, credential.TypeCodexOAuth}, // 静态面 ↔ codex 后端面
+		{credential.TypeCodexPAT, credential.TypeResponsesSpecial},
+	}
+	for _, pair := range rejected {
+		require.ErrorIs(t, assertExtCredentialType(pair[0], pair[1]), ErrCredentialTypeMismatch,
+			"template=%s ext=%s 跨上游面必须判不一致", pair[0], pair[1])
+	}
+
+	allowed := [][2]credential.Type{
+		{credential.TypeCodexPAT, credential.TypeCodexOAuth}, // 同 codex 后端面：历史 oauth 行挂 pat 模板
+		{credential.TypeCodexOAuth, credential.TypeCodexPAT}, // 反向同样放行
+		{credential.TypeSIWC, credential.TypeSIWC},           // 同一类型自身
+		{credential.TypeAPIKey, credential.TypeCustom},       // 同静态面
+		{credential.TypeResponsesSpecial, credential.TypeAPIKey},
+		{credential.TypeBPS, credential.TypeBPS},
+	}
+	for _, pair := range allowed {
+		require.NoError(t, assertExtCredentialType(pair[0], pair[1]),
+			"template=%s ext=%s 同上游面必须放行", pair[0], pair[1])
+	}
+
+	// 非法类型（含空串）恒拒绝：零值 face 恰好是 FaceStaticKey，若助手漏掉 Valid()
+	// 守卫，`api_key ↔ ""` 就会被判成同面 ⇒ 一枚挂在无类型模板上的跨面 ext 行静默放行。
+	require.ErrorIs(t, assertExtCredentialType(credential.TypeAPIKey, credential.Type("")),
+		ErrCredentialTypeMismatch, "空串 ext 类型必须拒绝（零值面不是静态面）")
+	require.ErrorIs(t, assertExtCredentialType(credential.Type(""), credential.TypeCodexOAuth),
+		ErrCredentialTypeMismatch, "无类型模板必须拒绝（历史夹具形状，生产不会出现）")
+
+	// 「静态模板不断言」是**调用点**的策略，不是助手的语义：
+	// `projectExtIdentity` 只在 `tplType.IsResponsesProvider()` 时才调本助手，遗留的
+	// codex ext 行挂静态模板仍然读得出来（见上面的 projectExtIdentity 子用例）。
+	// 别把这条守卫搬进助手——那会让读面对遗留行重新开始断言。
 }
 
 // TestMergeExtSnapshotRowSkipsMismatchWithoutTouchingIdentityRevision 钉住合并点的

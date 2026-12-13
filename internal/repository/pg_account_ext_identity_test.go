@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
 )
@@ -16,7 +17,7 @@ import (
 func seedCodexAccountWithExt(t *testing.T, repos *repository.Repository, name string) (*domain.Account, *domain.AccountExt) {
 	t.Helper()
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	acc, err := repos.Accounts.CreateAccount(ctx, &domain.Account{
 		Name: name, TemplateID: tpl.ID, UpstreamKey: "sk-1", MaxConcurrency: 8, Enabled: true,
 	})

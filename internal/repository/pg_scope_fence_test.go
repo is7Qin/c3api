@@ -908,7 +908,12 @@ func newFenceFixture(t *testing.T) *fenceFixture {
 	t.Helper()
 	f := &fenceFixture{repos: newPGReposShared(t)}
 
-	f.tpl = seedPGTemplate(t, f.repos)
+	// 夹具模板**带类型**：ext 行的一致性判据是「行与模板同上游面」（P6b 的
+	// `SameUpstreamFace`）。无类型模板（`seedPGTemplate`）没有面，本文件里
+	// `accountWithExt` / `UpsertAccountExt` 那几个期望**可见/success** 的站点会被判成
+	// 跨面而拒绝——那会让站点门禁红在"夹具形状"上，而不是它真正要守的作用域谓词。
+	// `f.account` 恒不设 base_url，故 codex 面不触发 base_url 规则。
+	f.tpl = seedPGTemplateOfType(t, f.repos, "fence-tpl", credential.TypeCodexOAuth)
 	f.group = seedPGGroup(t, f.repos, "fence-g1")
 	f.otherGroup = seedPGGroup(t, f.repos, "fence-g2")
 

@@ -13,16 +13,24 @@
 - `Repository` 的写方法必须在调用方事务/失效链路内；不得在探测/只读路径调用写方法。
 - 事务归属：仓储写方法接收调用方事务（ent tx 或 `pgx.Tx`）；`txDriver` 只服务 ent
   分区路径，不要把「必须走 txDriver」推广到所有仓储。
-- `account_exts` 的凭据类型与父模板只需 **BPS 位** 一致：模板是 Responses provider
-  （codex/bps）时是硬约束（不一致的账号装载时跳过 + 计数 + ERROR 日志）；静态通道
-  模板（api_key/custom/responses-special）下的 ext 行是遗留行，读面不断言、不改行为。
-  `ext.CredentialType` 始终是列布局的权威（同通道内 oauth/pat 取不同的凭据列）。
+- `account_exts` 的凭据类型与父模板必须**同上游面**（`credential.Type.SameUpstreamFace`，
+  P6b 之前是「只需 BPS 位一致」）：模板是 Responses provider（codex/bps）时是硬约束
+  （不一致的账号装载时跳过 + 计数 + ERROR 日志）；静态通道模板（api_key/custom/
+  responses-special）下的 ext 行是遗留行，**读面**不断言、不改行为。
+  `ext.CredentialType` 始终是列布局的权威（同面内 oauth/pat 取不同的凭据列）。
   BPS 行 `upstream_key` 恒为空。
-  「只比 BPS 位」是对**行/模板一致性**说的，不是对所有判据：模板切换围栏（`batch.go`
-  的 `UpdateAccountsBatch` 与 service 的 `PatchAccount`）读的是另一条轴
-  `credential.Type.LoginOnly()`——它问「这两个模板之间能不能换」。把一致性断言放宽成
-  `LoginOnly` 会把「行与模板同族」与「模板之间能否切换」焊成一条（siwc 行在 codex-oauth
-  模板下会被误判成一致）；把围栏收窄成 BPS 位则会漏掉 `siwc ↔ codex-oauth`。
+- **「同上游面」是三条围栏共用的唯一判据**，不要再写位比较：`mapping.go` 的
+  `assertExtCredentialType`（行 vs 模板）、`batch.go` 的 `UpdateAccountsBatch` 与
+  service 的 `PatchAccount`（账号换模板）、`template_repo.go` 的 `UpdateTemplate`
+  （模板改型）。三处问的是不同问题（行与模板是否共处 / 两个模板能否换 / 模板能否
+  改型），但**答案同源**，所以只有一个消费形状。
+  被它取代的两条位比较各有盲区：`IsBPS()==IsBPS()` 放行同通道跨面
+  （`codex-oauth ↔ siwc`）与异通道跨面（`bps ↔ siwc`）；`LoginOnly()!=LoginOnly()`
+  挡住前者却仍放行后者。新增凭据类型时只需在 `credential/typeCapsTable` 的 `face`
+  列上给个归属，三条围栏自动正确——**不要**在任何一侧复写这条判断。
+- 「同上游面」是**写面**判据；**读面**只在 `tplType.IsResponsesProvider()` 时才调用它
+  （`projectExtIdentity`），所以静态模板下的遗留 codex/bps ext 行照旧读得出来。把这条
+  守卫搬进助手 = 读面对遗留行重新开始断言，禁止。
 - **`codex_identity` 的写入只有一个合并点**：`mergeIdentityForWrite(cur, next)`，四步
   **独立应用**（不是 else-if 链）：① BPS 合并 `bps` 子树；② SIWC 合并 `siwc` 子树
   （`next.SIWCProfile == nil` ⇒ 保留存量）；③ `next.CodexIdentity != nil` ⇒ 合并
@@ -175,6 +183,18 @@
   错误文案点名登录专属类型；`mapping.go` 的「只比 BPS 位…唯一有行为意义的那一位」注释
   补上「这是行/模板一致性轴，不是模板切换轴」。谓词预算因这对成对调用消掉 2 处选择器
   而收缩（`batch.go` 6→4、`internal/repository` 28→26、全局 54→50）。
+- 2026-12（`codex-siwc-login` P6b）：三处围栏统一收敛到 `credential.Type.SameUpstreamFace`
+  ——`mapping.go` 的 `assertExtCredentialType`（行 vs 模板）、`batch.go` 的
+  `UpdateAccountsBatch`、`template_repo.go` 的 `UpdateTemplate` 不再各自写位比较；
+  错误文案统一带 `credential.FaceBoundaryHint`（「static-key / codex backend / BPS /
+  SIWC platform」）。`ext_codex_repo.go` 的三处写入（`UpsertAccountExt` /
+  `TryInsertAccountExt` / `AdminUpsertAccountExtCAS`）随之收紧：**无类型模板**（
+  `credential_type` 为空串）现在会拒绝任何 ext 行——生产里 `validateTemplate` 把空串
+  归一成 api_key，无类型模板只存在于本包的历史夹具，因此夹具改走新增的
+  `seedPGTemplateOfType`（`pg_account_groups_test.go`），而不是给助手加豁免。
+  谓词预算因消掉 3 处 `IsBPS()` 选择器再收缩（`mapping.go` 6→4、
+  `template_repo.go` 4→3、`internal/repository` 26→23、全局 50→47）。G-B 注册表仍留 1
+  行占位（`assertExtCredentialType` 已不再读 BPS 位，但删行会让活性锚点恒 false）。
 
 ## 验证
 

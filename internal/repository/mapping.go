@@ -147,25 +147,35 @@ func accountExtColumns(e *ent.AccountExt) *domain.AccountExt {
 	}
 }
 
-// ErrCredentialTypeMismatch 模板与 account_ext 行的 BPS 位不一致——**行/模板一致性
-// 判据**里唯一有行为意义的那一位（spec §0）。导出：PG 用例多在 repository_test 包，
+// ErrCredentialTypeMismatch 模板与 account_ext 行**不属于同一个上游面**（见
+// `credential.Type.SameUpstreamFace`）。导出：PG 用例多在 repository_test 包，
 // service 也用它把账号分流成"该账号不可用"。
 //
-// 「唯一有行为意义」是对**一致性断言**说的，不是对所有判据说的：模板切换围栏读的是
-// 另一条轴（`credential.Type.LoginOnly()`，见 batch.go 与 service 的 PatchAccount）
-// ——它问「这两个模板之间能不能换」，与「这一行的 ext 与它的模板是否同族」是两个
-// 问题。把后者放宽成 LoginOnly（或把前者收窄成 BPS 位）都会各错一边。
+// 两条判据共用同一条轴，但**问的问题不同**，别把它们焊成一条：
+//   - 这里问「这一行 ext 与它的模板是否同面」——行/模板一致性；
+//   - 模板切换/改型围栏（service 的 PatchAccount、repository 的 batch.go 与
+//     template_repo.go）问「这两个模板之间能不能换」——同一轴的不同提问。
+//
+// 同一轴意味着：同面 ⇒ 两处都放行；跨面 ⇒ 两处都拒绝。历史上它们读的是两个不同的
+// 位（BPS 位 / LoginOnly 位），于是 `codex-oauth ↔ siwc` 与 `bps ↔ siwc` 这一类格子
+// 在一条判据上放行、在另一条上拒绝。
 var ErrCredentialTypeMismatch = errors.New("repository: account_ext credential type does not match the template")
 
-// assertExtCredentialType 比较模板类型与 ext 行的凭据类型：**只比 BPS 位**
-// （同通道内 codex-oauth ↔ codex-pat ↔ siwc 在身份投影上行为等价——三者同为 oauth
-// 列组，见 spec §0）。不要在这里加 LoginOnly 判据：那会把"行与模板同族"与"两个模板
-// 之间能不能切换"焊成同一条，siwc 行在 codex-oauth 模板下会被误判成不一致。
+// assertExtCredentialType 比较模板类型与 ext 行的凭据类型：**必须同上游面**。
 //
-// 它是全仓唯一允许在 ext 行类型上调用 IsBPS/IsCodex 的地方（门禁 G-B 的注册表
-// 只有这一行）。account_id 由调用方用 %w 包装补上（本函数只拿得到两侧类型）。
+// 语义（P6b 收紧）：历史上这里只比 BPS 位，于是 oauth 行挂 pat 模板放行（同面，正确），
+// siwc 行挂 oauth 模板也放行（同通道跨面，错误）。改成面之后：
+//   - `codex-oauth` 行 + `codex-pat` 模板 → nil（同 codex 后端面，列布局由行类型决定）；
+//   - `siwc` 行 + `codex-oauth` 模板 → ErrCredentialTypeMismatch；
+//   - `bps` 行 + `codex-*` 模板 → ErrCredentialTypeMismatch（既有行为）。
+//
+// 上线前不存在 siwc 行（siwc 账号只能由 siwc 登录创建、登录流程校验模板类型），所以
+// 收紧不会把存量数据打成不一致。
+//
+// 它是全仓唯一允许在 ext 行类型上做 BPS 位/通道判定的地方（门禁 G-B 的注册表只有
+// 这一行）。account_id 由调用方用 %w 包装补上（本函数只拿得到两侧类型）。
 func assertExtCredentialType(want, got credential.Type) error {
-	if want.IsBPS() == got.IsBPS() {
+	if want.SameUpstreamFace(got) {
 		return nil
 	}
 	return fmt.Errorf("%w: template=%s ext=%s", ErrCredentialTypeMismatch, want, got)

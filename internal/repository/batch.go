@@ -14,6 +14,7 @@ import (
 	"entgo.io/ent/dialect"
 	"entgo.io/ent/dialect/sql/sqlgraph"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/ent"
 	"github.com/is7qin/c3api/internal/ent/account"
@@ -277,11 +278,23 @@ func (r *AccountRepo) updateAccountsBatch(ctx context.Context, ids []int64, p Ac
 				if p.TemplateID != nil {
 					templateID = *p.TemplateID
 				}
-				// 登录专属边界（与 service 的 PATCH 判据**同一条**能力位）：BPS 与
-				// SIWC 的凭据材料由各自的登录流程签发，跨边界换模板会留下与模板
-				// 矛盾的 account_ext 行。只比 BPS 位会漏掉 siwc ↔ codex-oauth。
-				if templates[row.TemplateID].CredentialType.LoginOnly() != templates[templateID].CredentialType.LoginOnly() {
-					return fmt.Errorf("%w: cannot change an account to or from a login-only credential type (BPS/SIWC): credentials are issued by their own login flows", ErrInvalidInput)
+				// 上游面边界（与 service 的 PATCH 判据**同一条**判据、同一个消费形状
+				// `SameUpstreamFace`）：跨面换模板会留下与模板矛盾的 account_ext 行。
+				// 只比 BPS 位会漏掉 `codex-oauth ↔ siwc`；比 LoginOnly 位会放行
+				// `bps ↔ siwc`（两个面，只是都登录专属）。同面内 oauth ↔ pat 照旧放行。
+				//
+				// **只在凭据类型真的换了时才问面**（`cur != next`），与 service 的
+				// PATCH、`UpdateTemplate` 的改型面同形。这不是放宽——类型没变就没有
+				// 跨面可言，同一个类型与它自己当然同面。反过来，无条件比较会把
+				// 「不换模板的批量改 Enabled/倍率/并发」也一起判成跨面：
+				// `SameUpstreamFace` 对**非法**类型恒 false（spec：非法类型永远不可
+				// 切换），于是一张没有类型的历史模板下面连改个倍率都被拒。
+				// 判据管的是**切换**，不是状态本身。
+				if p.TemplateID != nil {
+					cur, next := templates[row.TemplateID].CredentialType, templates[*p.TemplateID].CredentialType
+					if cur != next && !cur.SameUpstreamFace(next) {
+						return fmt.Errorf("%w: cannot change an account across upstream faces (%s)", ErrInvalidInput, credential.FaceBoundaryHint)
+					}
 				}
 				key := row.UpstreamKey
 				if p.UpstreamKey != nil {

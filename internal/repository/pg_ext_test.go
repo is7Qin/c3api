@@ -125,7 +125,7 @@ func TestTemplateExtPG(t *testing.T) {
 func TestAccountExtPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	acc := seedPGAccount(t, repos, tpl.ID, "a1")
 
 	const iid = "11111111-2222-3333-4444-555555555555"
@@ -187,7 +187,7 @@ func TestAccountExtPG(t *testing.T) {
 func TestAccountExtTryInsertPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	acc := seedPGAccount(t, repos, tpl.ID, "a-try")
 
 	const iidA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -346,7 +346,7 @@ func snapshotExtOf(t *testing.T, repos *repository.Repository, groupID, accountI
 func TestPGAccountExtSnapshotLoad(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	g := seedPGGroup(t, repos, "g")
 	acc := seedPGAccount(t, repos, tpl.ID, "a1")
 	require.NoError(t, repos.Accounts.SetAccountGroups(ctx, acc.ID, []int64{g.ID}))
@@ -402,7 +402,7 @@ func TestPGAccountExtSnapshotLoad(t *testing.T) {
 func TestAccountExtIdentityJSONBPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	acc := seedPGAccount(t, repos, tpl.ID, "a-jsonb")
 
 	const iid = "11111111-2222-3333-4444-555555555555"
@@ -458,7 +458,7 @@ func TestAccountExtIdentityJSONBPG(t *testing.T) {
 func TestAccountExtCodexAccountIDUniquePG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 
 	seed := func(name, email string, accID *string) *domain.Account {
 		t.Helper()

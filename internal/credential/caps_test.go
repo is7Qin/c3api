@@ -44,10 +44,15 @@ type wantBehavior struct {
 	// 分开手抄——ChannelCodex 的 codex-pat 是反例（同通道、pat 单列），ChannelBPS 的
 	// bps 是另一个方向的反例（异通道、oauth 列组）。
 	oauthColumns bool
-	group        []Type
+	// face 是**上游面**轴（Type.SameUpstreamFace 的唯一数据源）。它必须与 ch 分开
+	// 手抄：ChannelCodex 里就有两个面（codex-oauth/codex-pat → FaceCodexBackend，
+	// siwc → FaceSIWCPlatform）。若某天有人把 UpstreamFace 写成 `ChannelOf` 的别名，
+	// 这一列会在 TypeSIWC 那行当场红。
+	face  Face
+	group []Type
 }
 
-// typeBehaviorGolden 是 7 个类型的 13 项行为 + 身份组的手抄矩阵，也是本包**唯一的
+// typeBehaviorGolden 是 7 个类型的 15 项行为 + 身份组的手抄矩阵，也是本包**唯一的
 // 跨类型锁**：表里加/删行而漏改这里 → 红。它提升成包级变量（不是留在用例里）是为了
 // 让 TestCapsTablesSplitByAxis 能拿它做**键集合**断言：拆表后的类型集合必须与这份
 // golden 恰好相同，而不是「表自己和自己相等」。
@@ -56,30 +61,35 @@ var typeBehaviorGolden = map[Type]wantBehavior{
 		valid: true, validTplExt: false, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
 		usesStaticKey: true, supportsContinuation: false, loginOnly: false, oauthColumns: false,
+		face:  FaceStaticKey,
 		group: []Type{TypeAPIKey},
 	},
 	TypeResponsesSpecial: {
 		valid: true, validTplExt: true, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
 		usesStaticKey: true, supportsContinuation: false, loginOnly: false, oauthColumns: false,
+		face:  FaceStaticKey,
 		group: []Type{TypeResponsesSpecial},
 	},
 	TypeCustom: {
 		valid: true, validTplExt: true, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
 		usesStaticKey: true, supportsContinuation: false, loginOnly: false, oauthColumns: false,
+		face:  FaceStaticKey,
 		group: []Type{TypeCustom},
 	},
 	TypeCodexOAuth: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
 		usesStaticKey: false, supportsContinuation: true, loginOnly: false, oauthColumns: true,
+		face:  FaceCodexBackend,
 		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	TypeCodexPAT: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
 		usesStaticKey: false, supportsContinuation: true, loginOnly: false, oauthColumns: false,
+		face:  FaceCodexBackend,
 		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	// SIWC：codex 通道 + **不支持续接** + 登录专属。它与上面两行的差异是本 golden
@@ -88,17 +98,19 @@ var typeBehaviorGolden = map[Type]wantBehavior{
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
 		usesStaticKey: false, supportsContinuation: false, loginOnly: true, oauthColumns: true,
+		face:  FaceSIWCPlatform,
 		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	TypeBPS: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: false, isBPS: true, isRespProvider: true,
 		usesStaticKey: false, supportsContinuation: false, loginOnly: true, oauthColumns: true,
+		face:  FaceBPS,
 		group: []Type{TypeBPS},
 	},
 }
 
-// TestTypeBehaviorFrozen 冻结 7 个类型的 14 项行为 + 身份组。
+// TestTypeBehaviorFrozen 冻结 7 个类型的 15 项行为 + 身份组。
 //
 // 为什么断言方法而不是表本身：今天比较表，明天表和 golden 一起改就全绿——
 // 而且那样锁的是实现面，不是调用方消费面。改表若不同步改这里，diff 会落在两种形状上
@@ -120,6 +132,7 @@ func TestTypeBehaviorFrozen(t *testing.T) {
 		require.Equal(t, w.supportsContinuation, typ.SupportsContinuation(), "%q.SupportsContinuation", typ)
 		require.Equal(t, w.loginOnly, typ.LoginOnly(), "%q.LoginOnly", typ)
 		require.Equal(t, w.oauthColumns, typ.UsesOAuthColumns(), "%q.UsesOAuthColumns", typ)
+		require.Equal(t, w.face, typ.UpstreamFace(), "%q.UpstreamFace：面是互换性判定的唯一轴，不是通道投影", typ)
 		require.Equal(t, w.group, typ.IdentityGroup(), "%q.IdentityGroup：身份组决定账号查重作用域，不能按名称猜", typ)
 	}
 }
@@ -207,6 +220,137 @@ func TestChannelFrozen(t *testing.T) {
 	require.Len(t, typeCapsTable, len(want), "typeCapsTable 与 Channel golden 的类型集合必须一致")
 	for typ, ch := range want {
 		require.Equal(t, ch, ChannelOf(typ), "%q 的执行通道漂移", typ)
+	}
+}
+
+// TestFaceFrozen 面轴的独立 golden：期望表同样是**字面量**，不许由 ChannelOf 或
+// IsBPS/IsCodex 反推。
+//
+// 为什么它必须与 TestChannelFrozen 分开存在：两者只在 TypeSIWC 那一格分叉
+// （通道 codex、面是平台面）。把面写成 `ChannelOf` 的别名，或把面并回通道表，都会
+// 让这一格红——而 `codex-oauth ↔ siwc` 的可切换性判据正是建立在这一格上。
+func TestFaceFrozen(t *testing.T) {
+	want := map[Type]Face{
+		TypeAPIKey:           FaceStaticKey,
+		TypeResponsesSpecial: FaceStaticKey,
+		TypeCustom:           FaceStaticKey,
+		TypeCodexOAuth:       FaceCodexBackend,
+		TypeCodexPAT:         FaceCodexBackend,
+		TypeSIWC:             FaceSIWCPlatform,
+		TypeBPS:              FaceBPS,
+	}
+	require.Len(t, typeCapsTable, len(want), "typeCapsTable 与 Face golden 的类型集合必须一致")
+	for typ, face := range want {
+		require.Equal(t, face, typ.UpstreamFace(), "%q 的上游面漂移", typ)
+	}
+
+	// 面集合是通道集合的细分：面相同 ⇒ 通道必然相同（反过来不成立，见 SIWC）。
+	// 这条不是「通道决定面」的重言——它只钉住「面不会把两个通道焊在一起」。
+	for typ, face := range want {
+		for other, otherFace := range want {
+			if face != otherFace {
+				continue
+			}
+			require.Equal(t, ChannelOf(typ), ChannelOf(other),
+				"同面（%d）的 %q 与 %q 必须同通道：面是同通道内的细分，不是跨通道的聚合", face, typ, other)
+		}
+	}
+}
+
+// TestUpstreamFacePartition 钉住整张**面划分**：同面集合恰好是四组，且跨组一律 false。
+//
+// 它是「唯一消费形状」的语义锁：`SameUpstreamFace` 而不是任何位比较。历史缺口每一种
+// 都在这里有一格——
+//   - 比 BPS 位：`codex-oauth ↔ siwc` 与 `bps ↔ siwc` 会绿；
+//   - 比 LoginOnly 位：`bps ↔ siwc` 会绿；
+//   - 直接比 `UpstreamFace()` 的零值：非法类型会与静态面绿。
+//
+// 逐对全枚举（7×7）而不是只列被拒的几格：只列黑名单时，新增一个面/类型最容易漏的
+// 恰恰是「它跟谁同面」这一侧。
+func TestUpstreamFacePartition(t *testing.T) {
+	// 手抄的同面分组（与 TestFaceFrozen 的逐类型字面量互为冗余：这里锁集合，那里
+	// 锁单值；两边一起改错才会同时绿）。
+	groups := map[Face][]Type{
+		FaceStaticKey:    {TypeAPIKey, TypeResponsesSpecial, TypeCustom},
+		FaceCodexBackend: {TypeCodexOAuth, TypeCodexPAT},
+		FaceBPS:          {TypeBPS},
+		FaceSIWCPlatform: {TypeSIWC},
+	}
+
+	// ① 分组必须覆盖全部已知类型，且每个类型恰好出现一次（漏登记 = 少锁一格）。
+	seen := make(map[Type]Face, len(typeCapsTable))
+	for face, types := range groups {
+		for _, typ := range types {
+			require.NotContains(t, seen, typ, "%q 同时出现在两个同面分组里", typ)
+			seen[typ] = face
+			require.Equal(t, face, typ.UpstreamFace(), "%q 的手抄分组与 UpstreamFace 不符", typ)
+		}
+	}
+	require.Len(t, seen, len(typeCapsTable), "手抄分组必须覆盖全部已知类型（漏一个就少锁一格）")
+
+	// ② 逐对全枚举：同组 ⇔ SameUpstreamFace 为真。
+	for _, a := range KnownTypes() {
+		for _, b := range KnownTypes() {
+			same := seen[a] == seen[b]
+			require.Equal(t, same, a.SameUpstreamFace(b),
+				"%q ↔ %q：同面=%v（SameUpstreamFace 是唯一消费形状，不得退化成位比较）", a, b, same)
+		}
+	}
+
+	// ③ 具体边界（spec 的放行/拒绝清单，逐条显式写出来——上面那条是全枚举的机器
+	// 结论，这一组是人读的契约）。
+	allowed := [][2]Type{
+		{TypeCodexOAuth, TypeCodexPAT}, // 既有行为：同 codex 后端面
+		{TypeCodexPAT, TypeCodexOAuth},
+		{TypeAPIKey, TypeCustom}, // 既有行为：同静态面
+		{TypeAPIKey, TypeResponsesSpecial},
+		{TypeCustom, TypeResponsesSpecial},
+		{TypeBPS, TypeBPS}, // 同一类型自身
+		{TypeSIWC, TypeSIWC},
+	}
+	for _, pair := range allowed {
+		require.True(t, pair[0].SameUpstreamFace(pair[1]), "%q ↔ %q 必须放行", pair[0], pair[1])
+	}
+	rejected := [][2]Type{
+		{TypeCodexOAuth, TypeSIWC}, // 同通道跨面
+		{TypeCodexPAT, TypeSIWC},
+		{TypeSIWC, TypeCodexOAuth},
+		{TypeSIWC, TypeCodexPAT},
+		{TypeBPS, TypeSIWC}, // 两个不同的登录专属面
+		{TypeSIWC, TypeBPS},
+		{TypeBPS, TypeCodexOAuth},
+		{TypeBPS, TypeCodexPAT},
+		{TypeAPIKey, TypeCodexOAuth},
+		{TypeCustom, TypeCodexPAT},
+		{TypeResponsesSpecial, TypeBPS},
+	}
+	for _, pair := range rejected {
+		require.False(t, pair[0].SameUpstreamFace(pair[1]), "%q ↔ %q 必须拒绝（跨上游面）", pair[0], pair[1])
+	}
+
+	// ④ 非法类型恒 false——**包括两侧相同**：零值 face 恰好是 FaceStaticKey，若
+	// SameUpstreamFace 漏掉 Valid() 守卫，`bogus ↔ api_key` 与 `bogus ↔ bogus` 都会
+	// 被判成同面，围栏在脏数据上静默失效。
+	invalid := []Type{"", "bogus", "codex_oauth"}
+	for _, a := range invalid {
+		for _, b := range KnownTypes() {
+			require.False(t, a.SameUpstreamFace(b), "非法类型 %q ↔ %q 必须 false", a, b)
+			require.False(t, b.SameUpstreamFace(a), "%q ↔ 非法类型 %q 必须 false", b, a)
+		}
+		for _, b := range invalid {
+			require.False(t, a.SameUpstreamFace(b),
+				"非法类型 %q ↔ %q 必须 false：零值面相同不代表同面", a, b)
+		}
+	}
+}
+
+// TestUpstreamFaceOfInvalidType 表外类型落到零值面 FaceStaticKey——与 ChannelOf 的
+// 零值语义一致，但**不**等于「被当成静态面」：比较入口对非法类型恒 false（见
+// TestUpstreamFacePartition ④）。这里单独钉住投影本身，防止有人为了让比较更严格而
+// 把 UpstreamFace 改成返回第五个「未知面」常量——那会让零值语义与通道分叉。
+func TestUpstreamFaceOfInvalidType(t *testing.T) {
+	for _, typ := range []Type{"", "bogus", "codex_oauth"} {
+		require.Equal(t, FaceStaticKey, typ.UpstreamFace(), "%q 不在表内 → 零值面", typ)
 	}
 }
 

@@ -200,12 +200,21 @@
   登录专属类型落到通用文案。两类共用一句会把操作者指向错误的续期动作（门禁：
   `TestSIWCLoginCreateAccountRejectsGenericCreate` 同时断言两侧文案 +
   `TestCreateAccountRejectsBPSTemplate` 钉住 BPS 原文）。
-- **模板切换围栏**（F4）：`PatchAccount` 与批量面（`repository.batch.go`）判据是
-  `LoginOnly() != LoginOnly()`——BPS 与 SIWC 都是登录专属，只比 BPS 位会让
-  `siwc ↔ codex-oauth` 从服务端漏过去（前端已对称过滤，服务端不能更弱）。同列组内
-  `oauth ↔ pat` 照旧放行；`BPS ↔ SIWC` 两侧都是登录专属 ⇒ 这条围栏放行，形状差异由
-  repository 的 `assertExtCredentialType`（只比 BPS 位）在读面判成凭据类型不一致。
-  门禁：`TestTemplateSwitchLoginOnly*`（PATCH 两方向、批量两方向（真库）、同列组放行）。
+- **模板切换围栏**（P6b 起叫「上游面围栏」）：`PatchAccount`、批量面
+  （`repository.batch.go` 的 `UpdateAccountsBatch`）与模板改型面
+  （`repository/template_repo.go` 的 `UpdateTemplate`）**同一个判据**
+  `credential.Type.SameUpstreamFace`——问「这两个类型是不是打同一个上游面」。
+  同面 `oauth ↔ pat` 照旧放行；跨面一律 400，文案统一带
+  `credential.FaceBoundaryHint`（「static-key / codex backend / BPS / SIWC platform」）。
+  它取代了先后两条位比较，两条都漏格子：`IsBPS() == IsBPS()` 放行
+  `siwc ↔ codex-oauth`（同通道跨面）与 `BPS ↔ SIWC`（异通道跨面）；
+  `LoginOnly() != LoginOnly()` 堵住前者、仍放行后者。**别在调用方复写这条判断**，
+  也别用 `LoginOnly()` 当「能不能换」的近似——它是**创建面**轴，同一类型可以
+  「登录专属但面相同」也可以「非登录专属却跨面」。
+  门禁：`TestTemplateSwitchUpstreamFacePatch`（PATCH 5 放行 + 6 拒绝，逐条断言文案与
+  行不变）、`TestTemplateSwitchUpstreamFaceBatchRejectsCrossFacePG`（批量 4 条拒绝 +
+  同面放行，真库）、`TestTemplateSwitchUpstreamFaceUpdatePG`（模板改型 3 条拒绝 +
+  同面放行，真库，在 `internal/repository`）。
 - **列组校验**：`validateAccountExt` 的 `case credential.TypeSIWC` 只允许 oauth 列组
   （禁 `codex_pat_key`、要 `codex_oauth_token`），与 oauth/BPS 分支同形；安装位非空是
   全局域不变量（SIWC 照常生成，只是不发送）。
@@ -234,6 +243,14 @@
   切换围栏改读 `LoginOnly()`（单条 PATCH + 批量同一条判据，谓词预算
   `service/account.go` 2 处、全局 50 处）；SIWC 的 CAS 写面与 BPS 合并为一次
   `AdminUpsertAccountExtCAS`（profile 树按类型选）。
+- 2026-12（`codex-siwc-login` P6b）：模板切换围栏从 `LoginOnly() != LoginOnly()` 改为
+  `SameUpstreamFace`（`service/account.go` 的 `PatchAccount`；批量与模板改型两侧在
+  repository）。`LoginOnly()` 的**唯一**剩余消费点是 `CreateAccount` 的创建面拒绝
+  （`service/account.go:50`）——那是另一条轴，别顺手也换掉。
+  门禁文件 `template_switch_login_only_test.go` 随之 `git mv` 成
+  `template_switch_upstream_face_test.go` 并重写为逐格矩阵（夹具扩到 7 模板 × 5 账号，
+  含 `siwc`/`siwcAlt` 两个同面模板与 `bps`）；谓词预算未变（`service/account.go` 仍是
+  2 处——旧判据本来就不计 `Is*` 选择器）。
 
 ## 验证
 
@@ -243,7 +260,7 @@ go test ./internal/service/ -run 'TestProbeLimiter|TestProbeDeadline|TestProbeLo
 go test ./internal/service/ -run 'TestProbeOptional|TestProbeImage|TestProbeMultibyte|TestProbeImagesSearch' -count=1
 # SIWC 登录（fake provider 编排 + 真库重登 + 探测面）
 go test ./internal/service/ -run 'TestSIWCLogin|TestSIWCWiring' -count=1
-go test ./internal/service/ -run 'TestTemplateSwitchLoginOnly' -count=1
+go test ./internal/service/ -run 'TestTemplateSwitchUpstreamFace' -count=1
 TEST_DATABASE_URL="postgres://postgres:c3api@localhost:15432/c3api_test" \
   go test ./internal/service -run 'TestSIWCLoginPg' -count=1
 go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -count=1 -v

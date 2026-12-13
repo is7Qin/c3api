@@ -259,8 +259,13 @@ type extBranchSiteExemption struct {
 // extBranchSites 是 G-B 的注册表：**1 行、rowsMax = 1、只许变短**。
 var extBranchSites = []extBranchSiteExemption{
 	{
-		file:   "internal/repository/mapping.go",
-		fn:     "assertExtCredentialType",
+		file: "internal/repository/mapping.go",
+		fn:   "assertExtCredentialType",
+		// P6b 之后这个函数**不再**读任何 BPS 位（判据换成 `SameUpstreamFace`），
+		// 于是本行成了「允许但当前未使用」的槽位。别顺手删：它同时是下面那个活性
+		// 锚点的唯一挂载点——删掉 = anchorFound 恒 false = 门禁红，而不是门禁变干净。
+		// 保留它的意义是「ext 行类型上的一手位读只许发生在这里」，将来真要在这里
+		// 再问一次位，也不必先改门禁。
 		anchor: "ErrCredentialTypeMismatch",
 	},
 }

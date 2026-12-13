@@ -133,7 +133,7 @@ func matchesAccountExts(query string) bool { return strings.Contains(query, "acc
 func TestPGExtOwnedReadTransferBarrier(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	owner := seedSupplierUser(t, repos, "ext-xfer-read-owner@example.com")
 	target := seedSupplierUser(t, repos, "ext-xfer-read-target@example.com")
 	acc := seedOwnedAccount(t, repos, tpl.ID, owner.ID, "ext-xfer-read-acc")
@@ -172,7 +172,7 @@ func TestPGExtOwnedReadTransferBarrier(t *testing.T) {
 func TestPGExtCodexKeyTransferBarrier(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	owner := seedSupplierUser(t, repos, "ext-xfer-key-owner@example.com")
 	target := seedSupplierUser(t, repos, "ext-xfer-key-target@example.com")
 	acc := seedOwnedAccount(t, repos, tpl.ID, owner.ID, "ext-xfer-key-acc")
@@ -209,7 +209,7 @@ func TestPGExtCodexKeyTransferBarrier(t *testing.T) {
 func TestPGExtTryInsertTransferBarrier(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	owner := seedSupplierUser(t, repos, "ext-xfer-ti-owner@example.com")
 	target := seedSupplierUser(t, repos, "ext-xfer-ti-target@example.com")
 	acc := seedOwnedAccount(t, repos, tpl.ID, owner.ID, "ext-xfer-ti-acc")

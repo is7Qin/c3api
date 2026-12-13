@@ -27,7 +27,7 @@ import (
 func TestFindAccountExtByCodexKeyPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 
 	seed := func(name, email string, accID *string, ct credential.Type) int64 {
 		t.Helper()

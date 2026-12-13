@@ -231,7 +231,7 @@ func TestPGUsageAggScopeC1(t *testing.T) {
 // 命中再应用层比归属」），插入撞全局唯一索引，**他人行与其凭据保持原值**。
 func TestPGCodexKeyScopeIsolation(t *testing.T) {
 	repos := newPGReposShared(t)
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	owner := seedSupplierUser(t, repos, "key-scope-owner@example.com")
 	other := seedSupplierUser(t, repos, "key-scope-other@example.com")
 
@@ -282,7 +282,7 @@ func TestPGCodexKeyScopeIsolation(t *testing.T) {
 // ——他人账号即使有 ext 行，供应商面也拿 ErrNotFound（不泄漏凭据、不探上游）。
 func TestPGAccountScopeOwnedExtRead(t *testing.T) {
 	repos := newPGReposShared(t)
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	owner := seedSupplierUser(t, repos, "ext-scope-owner@example.com")
 	other := seedSupplierUser(t, repos, "ext-scope-other@example.com")
 
@@ -314,7 +314,7 @@ func TestPGAccountScopeOwnedExtRead(t *testing.T) {
 func TestPGAccountExtScopedWriteC1(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	tpl := seedPGTemplate(t, repos)
+	tpl := seedPGTemplateOfType(t, repos, "t-ext", credential.TypeCodexOAuth)
 	owner := seedSupplierUser(t, repos, "ext-write-owner@example.com")
 	other := seedSupplierUser(t, repos, "ext-write-other@example.com")
 	theirs := seedOwnedAccount(t, repos, tpl.ID, other.ID, "ext-write-theirs")
