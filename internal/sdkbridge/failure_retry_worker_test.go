@@ -261,16 +261,18 @@ func TestFailureSourceOf(t *testing.T) {
 	require.Equal(t, domain.FailureSourceSDK, failureSourceOf(nil))
 }
 
-// TestFailureRetryWorkerRejectsEmptySource 空来源不得落库：`failure_source` 空串会让
-// 额度面拿到一个既非 `sdk` 也非 `ineligible` 的哑标签，而在这里缺省成 `sdk` 会把
-// 资格类终止重新拍成「凭据失效」（正是来源字段要消除的静默回退）。守卫在重试车道
-// 入口 fail-closed：任务直接丢弃、不调 CAS、不重投。
+// TestFailureRetryWorkerRejectsEmptySource 空来源不得落库：空串会让「SDK 判死」与
+// 「规则判死」在额度面**不可区分**（`rule`/空 ⇒ null 是已定义的第三态，空串落的就是
+// 这一档），而在这里缺省成 `sdk` 会把资格类终止重新拍成「凭据失效」（正是来源字段
+// 要消除的静默回退）。守卫在重试车道入口 fail-closed：任务直接丢弃、不调 CAS、
+// 不重投，但**必须留 Warn**（装配了 logger 的那条分支）。
 func TestFailureRetryWorkerRejectsEmptySource(t *testing.T) {
 	acct := newCodexAccountForRetry(7, 3)
 	store := newSourceRecordingStore(t, acct)
 	fp, err := canonicalFingerprint(acct)
 	require.NoError(t, err)
-	deps := FailureDeps{Store: store, Failer: &retryFakeFailer{}, Latch: newRetryFakeLatch()}
+	log, logPath := newEpochTestLogger(t)
+	deps := FailureDeps{Store: store, Failer: &retryFakeFailer{}, Latch: newRetryFakeLatch(), Log: log}
 	empty := failureRetryTask{
 		accountID: 7, fingerprint: fp, identityRevision: acct.IdentityRevision,
 		reason: "fatal", source: "", deps: deps,
@@ -279,6 +281,12 @@ func TestFailureRetryWorkerRejectsEmptySource(t *testing.T) {
 	require.False(t, handleRetryOnce(context.Background(), empty), "空来源任务必须被拒绝且不重投")
 	require.Empty(t, store.recordedSources(), "空来源不得落库：FailAccountCAS 零调用")
 	require.Nil(t, store.acct.FailedAt, "空来源不得写失效事实")
+	// 丢弃必须留痕：装配了 logger 时走 Warn（`deps.Log != nil` 分支），否则"任务消失"
+	// 在运维面上不可查。断言消息与账号 id 都在——没有 id 的 Warn 无法定位是哪个账号。
+	logged := readEpochLog(t, logPath)
+	require.Contains(t, logged, "sdk failure retry rejected", "空来源丢弃必须留 Warn")
+	require.Contains(t, logged, "account_id", "Warn 必须带账号 id 字段")
+	require.Contains(t, logged, `"account_id":7`, "Warn 的账号 id 必须是本任务的账号")
 
 	// 反证：同一装配、同一任务只把来源换成合法值 ⇒ CAS 收到该来源（不是 sdk 缺省）。
 	ctrlAcct := newCodexAccountForRetry(7, 3)

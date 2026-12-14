@@ -222,10 +222,11 @@ func (w *FailureRetryWorker) loop(ctx context.Context) {
 
 func handleRetryOnce(ctx context.Context, task failureRetryTask) bool {
 	// 来源 fail-closed：source 是随 (K, E) 一起冻结的判决事实（`domain.FailureSource*`），
-	// 空值不得落库——把空串写进 `account.failure_source` 会让额度面拿到一个既非
-	// sdk 也非 ineligible 的空标签；也不得在这里缺省成 `FailureSourceSDK`（那会把
-	// 资格类终止重新拍成"凭据失效"，正是来源字段要消除的静默回退）。空来源任务
-	// 直接丢弃并留一条 Warn，不重投——同一个空来源重投只会再撞一次。
+	// 空值不得落库——空串会让「SDK 判死」与「规则判死」在额度面**不可区分**
+	// （`rule`/空 ⇒ null 是已定义的第三态，空串落的就是这一档）；也不得在这里缺省成
+	// `FailureSourceSDK`（那会把资格类终止重新拍成"凭据失效"，正是来源字段要消除的
+	// 静默回退）。空来源任务直接丢弃并留一条 Warn，不重投——同一个空来源重投只会
+	// 再撞一次。
 	if task.source == "" {
 		if task.deps.Log != nil {
 			task.deps.Log.Warn("sdk failure retry rejected: empty failure source",

@@ -14,6 +14,8 @@ import (
 )
 
 var officialURLs = map[string]bool{
+	// 平台面端点：siwc 凭据的生产路径打它（`buildSIWCAuth` 的 profile 决定），V20 折叠用例需要。
+	"https://api.openai.com/v1/responses":                      true,
 	"https://chatgpt.com/backend-api/codex/responses":          true,
 	"https://chatgpt.com/backend-api/codex/alpha/search":       true,
 	"https://chatgpt.com/backend-api/codex/images/generations": true,
