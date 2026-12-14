@@ -952,7 +952,8 @@ export default {
       "err": {
         "auth_expired": "Credential expired",
         "upstream_unavailable": "Upstream unavailable",
-        "unsupported": "No upstream quota face"
+        "unsupported": "No upstream quota face",
+        "account_ineligible": "Not eligible for subscription sharing (403, terminal at the account level) — switch accounts or adjust the plan; re-login will not recover it; the account is already frozen — clear it manually via /recover"
       }
     },
     "usageDetail": {

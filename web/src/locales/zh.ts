@@ -952,7 +952,8 @@ export default {
       "err": {
         "auth_expired": "凭据失效",
         "upstream_unavailable": "上游不可用",
-        "unsupported": "无上游额度面"
+        "unsupported": "无上游额度面",
+        "account_ineligible": "不满足订阅共享资格（403，账号级终止）——换号或调整计划，重新登录不会恢复；账号已置失效，需人工 /recover 解除"
       }
     },
     "usageDetail": {

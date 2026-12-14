@@ -114,7 +114,8 @@ function saveHiddenCols(cols: Set<string>) {
 
 // —— 用量/额度概要列（0e77d2a accounts/usage 批量聚合）——
 // A = 乘倍率前原始成本（raw_cost_usd）、U = 计费成本（cost_usd）——gateway 全账号有；
-// codex 账号（upstream 非 null）追加消耗百分比条 + reset 剩余时间；upstream_error 显示失败态。
+// codex 账号（upstream 非 null）追加消耗百分比条 + reset 剩余时间；upstream_error 按值
+// 分档显示（四值口径：只有 `unsupported` 中性，其余三值破坏性——见 `UsageCell`）。
 // 金额用 `formatUSD`（`components/fmt.ts` 唯一实现）：**9 位小数去尾零**
 // （0.0042 → $0.0042、$6e-7 → $0.0000006、3.25 → $3.25）；0/null 显示 —
 // （未计费 ≠ $0）。这里曾手写 `toFixed(2)/toFixed(4)` 本地实现——新单位
@@ -162,6 +163,7 @@ function UsageSummary({ label, value }: { label: string; value: string }) {
     </div>
   )
 }
+
 function UsageCell({ item }: { item?: components['schemas']['AccountUsageItem'] }) {
   const { t } = useTranslation()
   if (!item) return <span className="text-xs text-muted-foreground">—</span>
@@ -191,12 +193,19 @@ function UsageCell({ item }: { item?: components['schemas']['AccountUsageItem'] 
       )}
       {resetAt && leftMs != null && leftMs <= 0 && <div className="whitespace-nowrap text-[11px] text-muted-foreground">{t('accounts.usage.resetSoon')}</div>}
       {item.upstream_error && (
-        // unsupported = 该账号**有凭据条目、但凭据类型没有上游额度面**（今天：siwc
-        // 平台面、bps 面），不是故障：中性色渲染，别让运维把「这个类型本来就没有额度
-        // 端点」当成红色告警。没有凭据条目的非 codex 账号（`api_key` 等）恒为 null，
-        // 根本不会渲染这一行。其余两值（auth_expired / upstream_unavailable）仍是需要
-        // 处理的失败。
-        <div className={cn('whitespace-nowrap text-[11px]', item.upstream_error === 'unsupported' ? 'text-muted-foreground' : 'text-destructive')}>
+        // 样式分档（四值口径，单点三元）：只有 unsupported（该账号**有凭据条目、但
+        // 凭据类型没有上游额度面**——今天 siwc 平台面、bps 面）是中性色；其余三值
+        // 都是需要运维动作的失败态，保持红色：`account_ineligible`（账号不满足订阅
+        // 共享资格，上游 403、账号级终止，处置是换号/调计划，不是重新登录）、
+        // auth_expired、upstream_unavailable。没有凭据条目的非 codex 账号（`api_key`
+        // 等）恒为 null，根本不会渲染这一行。枚举值只进 i18n 键，不裸渲染。
+        // 文案长（zh 61 / en 205 字符）：封顶 + 截断，不让这一行把 usage 列撑宽；title 挂子 div
+        // 给全文——悬停该行时压掉 td 的「查看用量明细」提示（可接受：截断处必须能读
+        // 全文），点击不含 handler，仍冒泡到 td 打开明细弹窗。
+        <div
+          className={cn('mx-auto max-w-40 truncate text-[11px]', item.upstream_error === 'unsupported' ? 'text-muted-foreground' : 'text-destructive')}
+          title={t(`accounts.usage.err.${item.upstream_error}`)}
+        >
           {t(`accounts.usage.err.${item.upstream_error}`)}
         </div>
       )}
