@@ -29,8 +29,8 @@ import (
 // failingPolicyLoader 只让政策域装载失败（其余倍率/余额路径成功）。
 type failingPolicyLoader struct{}
 
-func (failingPolicyLoader) LoadBalances(context.Context) (map[int64]int64, error) {
-	return map[int64]int64{}, nil
+func (failingPolicyLoader) LoadWallets(context.Context) (map[int64]billing.Wallet, error) {
+	return map[int64]billing.Wallet{}, nil
 }
 func (failingPolicyLoader) LoadGroupMultipliers(context.Context) (map[int64]int, error) {
 	return map[int64]int{}, nil

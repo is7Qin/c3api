@@ -14,28 +14,37 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-// fakeBalLoader 余额 + 倍率快照测试 loader（failLoad 注入失败——fail-safe 断言）。
+// fakeBalLoader 钱包（余额 + 未过期授信）+ 倍率快照测试 loader（failLoad 注入失败
+// ——fail-safe 断言）。`m` 是本切片的既有余额字段；`credit` 是可选的**未过期授信**
+// 分量（缺省 = 无授信），只喂 `LoadWallets` 的 credit 半边——两者相加即 SpendableOf。
 type fakeBalLoader struct {
-	m   map[int64]int64                  // 余额
-	am  map[AssignmentKey]int            // 用户-组专属倍率（仅已设置行）
-	gm  map[int64]int                    // 组倍率
-	om  map[int64][]domain.OrgMembership // 政策域成员身份（user_id → 成员切片，V1 长度 ≤1）
-	oam []domain.OrgGroupGrant           // 组织级分组授予行（仅已设置倍率；按 org,group 升序）
+	m      map[int64]int64                  // 余额（users.balance）
+	credit map[int64]int64                  // 未过期授信合计（temp_balances；可选）
+	am     map[AssignmentKey]int            // 用户-组专属倍率（仅已设置行）
+	gm     map[int64]int                    // 组倍率
+	om     map[int64][]domain.OrgMembership // 政策域成员身份（user_id → 成员切片，V1 长度 ≤1）
+	oam    []domain.OrgGroupGrant           // 组织级分组授予行（仅已设置倍率；按 org,group 升序）
 	// ofm 资金域成员事实（P3：user_id → 资金事实切片）
 	ofm []domain.OrgFundMember
 	// ow 资金域钱包余额（org_id → 单位）
 	ow map[int64]int64
-	// failAt 注入失败点：1 = LoadBalances；2 = LoadGroupMultipliers；
+	// failAt 注入失败点：1 = LoadWallets；2 = LoadGroupMultipliers；
 	// 3 = LoadAssignmentMultipliers；4 = LoadOrgPolicy；5 = LoadOrgGroupMultipliers；
 	// 6 = LoadOrgFunds；7 = LoadOrgWallets。
 	failAt int
 }
 
-func (f fakeBalLoader) LoadBalances(ctx context.Context) (map[int64]int64, error) {
+// LoadWallets 一次返回两分量（与生产 SQL 的 LEFT JOIN 语义一致：条目集合由余额
+// 表决定，credit 只对存在的用户生效；无授信用户 credit=0）。
+func (f fakeBalLoader) LoadWallets(ctx context.Context) (map[int64]Wallet, error) {
 	if f.failAt == 1 {
 		return nil, errors.New("db down")
 	}
-	return f.m, nil
+	out := make(map[int64]Wallet, len(f.m))
+	for uid, bal := range f.m {
+		out[uid] = Wallet{Balance: bal, Credit: f.credit[uid]}
+	}
+	return out, nil
 }
 
 func (f fakeBalLoader) LoadGroupMultipliers(ctx context.Context) (map[int64]int, error) {

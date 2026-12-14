@@ -444,18 +444,61 @@ func (r *UserRepo) LoadUsers(ctx context.Context) (map[int64]domain.UserSnapshot
 	return out, nil
 }
 
-// LoadBalances 全量余额快照（id → balance 单位； 计费余额预检数据源，
-// billing.Balances.Reload 调用）。失败返回错误——调用方 fail-safe 保留旧快照。
-// 用户专属倍率按组挂在 group_assignments 上，不在此查询
-// （见 GroupRepo.LoadAssignmentMultipliers）。
-func (r *UserRepo) LoadBalances(ctx context.Context) (map[int64]int64, error) {
-	rows, err := r.client.User.Query().Select(user.FieldID, user.FieldBalance).All(ctx)
-	if err != nil {
-		return nil, err
+// Wallet 钱包快照条目（两分量；单位）——与 `billing.Wallet` 是**同一类型**：两边
+// 都是 `struct{ Balance, Credit int64 }` 的别名。不是 import 别名，因为本包的生产
+// 代码不得 import `internal/billing`（architecture importgraph 的 allow 矩阵 + 本包
+// 测试要装配 billing 会成环）；同一性由 `billing.BalanceLoader` 的装配点编译期钉住
+// （字段名/类型改一个字符，cmd/server 注入即编译失败）。
+type Wallet = struct {
+	Balance int64
+	Credit  int64
+}
+
+// LoadWallets 全量钱包快照（id → {Balance, Credit} 单位；计费"可花"判据的数据源，
+// billing.Balances.Reload 调用）。**一条 SQL** 同时装载两个分量：users.balance +
+// temp_balances 里未过期正额合计（spec wallet-spendable §4 冻结形状）。
+//
+// 谓词 `amount > 0 AND (expires_at IS NULL OR expires_at > now())` 与
+// billing_settle_sql.go 的余额车道（`NOT IN` 子查询）与 FEFO 车道（`IN` 子查询 /
+// `temp_pool`）**逐字同形**——请求期的"有没有钱"与结算期的"从哪扣"必须认同一批
+// 行，否则会出现「预检说有钱、结算说不算授信」的静默错判。
+//
+// 形状要点：
+//   - **LEFT JOIN**（不是内连接）+ `COALESCE(c.credit, 0)`：无授信用户（或只有
+//     过期/负额行的用户）必须照常出行且 credit=0——内连接会把它们整行滤掉 ⇒
+//     快照缺失 ⇒ 预检 402（把没授信的人误判成"不存在"）；
+//   - `SUM(bigint)` 返回 numeric ⇒ 显式 `::bigint`（同 billing_settle_sql.go 的
+//     `SUM(cost)::numeric` 那一侧的单位纪律）；
+//   - `amount` 可负（扣减记录），但谓词带 `amount > 0` ⇒ 负行两侧都忽略，credit
+//     恒 ≥ 0（不变量）。
+//
+// 装载失败必须返回 error（调用方 fail-safe 保留旧快照）：授信分量失败**不得**半
+// 装载成 credit=0——那会把有授信用户在下一个结算窗口前全部打成 402。用户专属
+// 倍率按组挂在 group_assignments 上，不在此查询（见 GroupRepo.LoadAssignmentMultipliers）。
+func (r *UserRepo) LoadWallets(ctx context.Context) (map[int64]Wallet, error) {
+	const q = `SELECT u.id, u.balance, COALESCE(c.credit, 0)::bigint
+FROM users u
+LEFT JOIN (
+	SELECT user_id, SUM(amount) AS credit
+	FROM temp_balances
+	WHERE amount > 0 AND (expires_at IS NULL OR expires_at > now())
+	GROUP BY user_id) c ON c.user_id = u.id`
+	rows := &sql.Rows{}
+	if err := r.driver.Query(ctx, q, []any{}, rows); err != nil {
+		return nil, fmt.Errorf("load wallets: %w", err)
 	}
-	out := make(map[int64]int64, len(rows))
-	for _, row := range rows {
-		out[row.ID] = row.Balance
+	defer rows.Close()
+	out := make(map[int64]Wallet, 64)
+	for rows.Next() {
+		var uid int64
+		var w Wallet
+		if err := rows.Scan(&uid, &w.Balance, &w.Credit); err != nil {
+			return nil, fmt.Errorf("load wallets: %w", err)
+		}
+		out[uid] = w
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("load wallets: %w", err)
 	}
 	return out, nil
 }

@@ -1343,9 +1343,10 @@ func (r *Repository) RoutingFactPartitionStats(ctx context.Context) (RoutingFact
 	return r.Partitions.RoutingFactPartitionStats(ctx)
 }
 
-// LoadBalances 全量余额快照（计费余额预检数据源）。
-func (r *Repository) LoadBalances(ctx context.Context) (map[int64]int64, error) {
-	return r.Users.LoadBalances(ctx)
+// LoadWallets 全量钱包快照（余额 + 未过期授信两分量；计费"可花"判据数据源）。
+// 返回类型 repository.Wallet 与 billing.Wallet 是同一类型（见 user_repo.go 的别名）。
+func (r *Repository) LoadWallets(ctx context.Context) (map[int64]Wallet, error) {
+	return r.Users.LoadWallets(ctx)
 }
 
 // LoadGroupMultipliers 全量组倍率快照（价格倍率数据源）。

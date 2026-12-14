@@ -41,13 +41,18 @@ func capLowBalanceUserConc(cur, cap int) int {
 // precheckNeedsMultiplier 预检「必须判倍率」判据（spec 2026-12-12 §5，**唯一实现**）：
 //
 //	!payerOK（组织拒付：任何车道都判，含 search 的 precheckBalance=false）
-//	|| (precheckBalance && payerID == 0 && 个人余额缺失/非正)
+//	|| (precheckBalance && payerID == 0 && 个人可花缺失/非正)
 //
 // 抽成纯函数而不是留在 guardPipeline 内联：真值矩阵（含 search 车道、org 不可用、
-// 个人余额边界）要能穷举断言，而那段的 ctx/响应写出无法在单测里铺开。调用点仍只有
-// 一处（guardPipeline），行为逐字等价。
-func precheckNeedsMultiplier(payerID int64, payerOK, precheckBalance, haveBal bool, bal int64) bool {
-	return !payerOK || (precheckBalance && payerID == 0 && (!haveBal || bal <= 0))
+// 个人可花边界）要能穷举断言，而那段的 ctx/响应写出无法在单测里铺开。调用点仍只有
+// 一处（guardPipeline）。
+//
+// spec wallet-spendable §5：个人付款这一支的入参从**余额**改成**可花**（
+// `Balances.SpendableOf` = 余额 + 未过期授信，唯一派生点）。`!haveBal` 与今天同义
+// （快照缺失 ⇒ 402，安全侧）；`spendable <= 0` 是今天 `bal <= 0` 的同义（透支余额 +
+// 授信仍不抵也落这一支）。
+func precheckNeedsMultiplier(payerID int64, payerOK, precheckBalance, haveBal bool, spendable int64) bool {
+	return !payerOK || (precheckBalance && payerID == 0 && (!haveBal || spendable <= 0))
 }
 
 // precheckRejects 预检拒绝判据（K3 免费优先）：需要判倍率**且**有效倍率非 0。
@@ -106,9 +111,10 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 		p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusTooManyRequests, domain.Err429, 0, usageTuple{}, start, errQuotaExhausted.msg)
 		return nil, nil, 0, false
 	}
-	// 余额预检 + 付款主体决议 + 低余额用户级并发钳制（计费；无槽位问题）：快照读
+	// 可花预检 + 付款主体决议 + 低余额用户级并发钳制（计费；无槽位问题）：快照读
 	// 零 DB（滞后 ≤ BalanceRefreshInterval，多实例条件扣 DB 兜底）。**单次**快照
-	// 读——钳制判定与预检共用同一读值，不二次读（payerID>0 或 capConc==0 时不读）。
+	// 读——钳制判定与预检共用同一个 `SpendableOf` 派生值（余额 + 未过期授信），不
+	// 二次读（`precheckBalance==false` 且 `capConc<=0` 时不读：search 车道 + 钳制关）。
 	//
 	// 顺序不可交换（spec 2026-12-12-org-shared-balance §5 冻结）：
 	//  ① `ResolvePayer` 每请求**恰一次**（K4；0 个人 / orgID 组织 / ok=false 组织
@@ -127,17 +133,19 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	if p.cfg.BillingCapture && p.bill != nil {
 		payerID, payerOK := p.bill.Balances.ResolvePayer(meta.UserID)
 		rm.payerID = payerID // K2：guardPipeline 是 reqMeta.payerID 的唯一写点
-		// 条件读纪律与现状逐字一致：只有 precheckBalance 或钳制开启时才读个人余额。
-		needBal := precheckBalance || capConc > 0
-		var bal int64
-		var haveBal bool
-		if needBal {
-			bal, haveBal = p.bill.Balances.BalanceOf(meta.UserID)
+		// 条件读纪律与现状逐字一致：只有 precheckBalance 或钳制开启时才读个人可花。
+		// 判据是**可花**（余额 + 未过期授信，spec wallet-spendable §5）：账上有未过期
+		// 授信的用户既不因低余额被钳制，也不被 402——两处共读这**一次**读值。
+		needSpendable := precheckBalance || capConc > 0
+		var spendable int64
+		var haveBal bool // 快照里是否有该条目（缺条目 = 安全侧 402，与今天同义）
+		if needSpendable {
+			spendable, haveBal = p.bill.Balances.SpendableOf(meta.UserID)
 		}
-		if capConc > 0 && haveBal && bal < p.cfg.LowBalanceConcThresholdMilli {
+		if capConc > 0 && haveBal && spendable < p.cfg.LowBalanceConcThresholdMilli {
 			meta.UserMaxConc = capLowBalanceUserConc(meta.UserMaxConc, capConc)
 		}
-		needMult := precheckNeedsMultiplier(payerID, payerOK, precheckBalance, haveBal, bal)
+		needMult := precheckNeedsMultiplier(payerID, payerOK, precheckBalance, haveBal, spendable)
 		// 短路不可破（spec §5/K13）：**先判条件再求值**。把 EffectiveMultiplier 放进
 		// precheckRejects 的实参位会让它在实参求值阶段就被调用（内联不改变实参求值
 		// 时机），健康用户（无组织 / 余额充足 ⇒ needMult=false）每计费请求白算一次

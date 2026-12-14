@@ -40,8 +40,8 @@ func (l *countingFundLoader) setFail(err error) {
 	l.failErr = err
 }
 
-func (l *countingFundLoader) LoadBalances(context.Context) (map[int64]int64, error) {
-	return map[int64]int64{}, nil
+func (l *countingFundLoader) LoadWallets(context.Context) (map[int64]Wallet, error) {
+	return map[int64]Wallet{}, nil
 }
 func (l *countingFundLoader) LoadGroupMultipliers(context.Context) (map[int64]int, error) {
 	return map[int64]int{}, nil

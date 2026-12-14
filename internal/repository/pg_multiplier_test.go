@@ -7,6 +7,7 @@ package repository_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -141,20 +142,82 @@ func TestPGLoadAssignmentMultipliers(t *testing.T) {
 	require.Equal(t, 20000, mults[billing.AssignmentKey{UserID: u1.ID, GroupID: g2.ID}], "其他组不受影响")
 }
 
-// TestPGLoadBalances LoadBalances（修正后仅余额——用户倍率按组挂载，
-// 由 LoadAssignmentMultipliers 单独加载）。
-func TestPGLoadBalances(t *testing.T) {
+// TestPGLoadWallets LoadWallets 的真库判据（spec wallet-spendable W3/W12）：**一条
+// SQL** 同时装出钱包两分量（users.balance + temp_balances 未过期正额合计）。用户
+// 倍率按组挂载，由 LoadAssignmentMultipliers 单独加载（不在此查询）。
+//
+// 判据（错一格都是资金语义错误）：
+//   - **无授信用户仍在快照里且 credit=0**：LEFT JOIN 不得把它滤掉——内连接会让它
+//     「条目缺失」⇒ 预检 402（把没授信的人当成不存在）；
+//   - 未过期正额与 `expires_at IS NULL`（永久）都计入 credit；
+//   - 已过期（`expires_at <= now()`）与负额（扣减记录）**都不计**；
+//   - 结果覆盖 users 全表（条目缺失 = fail-closed 402）；
+//   - balance 分量照旧（透支负值原样带出；credit 不抵 balance）。
+func TestPGLoadWallets(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
-	u1 := seedPGUser(t, repos, "lb1@example.com")
-	u2 := seedPGUser(t, repos, "lb2@example.com")
-	require.NoError(t, repos.UpdateUserBalance(ctx, u1.ID, 50000))
-	require.NoError(t, repos.UpdateUserBalance(ctx, u2.ID, 70000))
 
-	bals, err := repos.LoadBalances(ctx)
+	// 对照位：无授信用户（credit 恒 0）。
+	noCredit := seedPGUser(t, repos, "wallet-nocredit@example.com")
+	require.NoError(t, repos.UpdateUserBalance(ctx, noCredit.ID, 50000))
+
+	// 只有过期行的用户：credit 也是 0，但条目必须在（证明不是「有 temp 行才出行」）。
+	expiredOnly := seedPGUser(t, repos, "wallet-expiredonly@example.com")
+
+	// 有授信用户：透支余额（负）+ 两笔计入 + 已过期 + 负额（扣减记录）。
+	withCredit := seedPGUser(t, repos, "wallet-credit@example.com")
+	require.NoError(t, repos.UpdateUserBalance(ctx, withCredit.ID, 50000))
+	require.NoError(t, repos.UpdateUserBalance(ctx, withCredit.ID, -60000), "透支到 -10000：balance 可为负")
+
+	// 时间用 ±1h 余量（DB 侧 now() 比较；无 time.Sleep、不赌墙钟竞争）。
+	future := time.Now().Add(time.Hour).Truncate(time.Second)
+	expired := time.Now().Add(-time.Hour).Truncate(time.Second)
+	seedTempBalance(t, repos, withCredit.ID, 30000, &future)  // 未过期正额 → 计
+	seedTempBalance(t, repos, withCredit.ID, 70000, nil)      // 永久（expires_at IS NULL）→ 计
+	seedTempBalance(t, repos, withCredit.ID, 90000, &expired) // 已过期 → 不计
+	seedTempBalance(t, repos, withCredit.ID, -5000, &future)  // 负额（扣减记录）→ 不计
+	seedTempBalance(t, repos, expiredOnly.ID, 80000, &expired)
+
+	wallets, err := repos.LoadWallets(ctx)
 	require.NoError(t, err)
-	require.Equal(t, int64(50000), bals[u1.ID])
-	require.Equal(t, int64(70000), bals[u2.ID])
+
+	got, ok := wallets[noCredit.ID]
+	require.True(t, ok, "无授信用户必须仍在快照里（LEFT JOIN；内连接会把它变成条目缺失 ⇒ 402）")
+	require.Equal(t, int64(50000), got.Balance)
+	require.Zero(t, got.Credit, "无授信用户 credit 必须为 0")
+
+	got, ok = wallets[expiredOnly.ID]
+	require.True(t, ok, "只有过期授信的用户也必须出行")
+	require.Zero(t, got.Credit, "过期行不得计入 credit（谓词 expires_at > now()）")
+
+	got, ok = wallets[withCredit.ID]
+	require.True(t, ok)
+	require.Equal(t, int64(-10000), got.Balance, "balance 可为负（透支），不得被 credit 抵掉")
+	require.Equal(t, int64(100000), got.Credit,
+		"credit = 30000 + 70000（已过期 90000 与负额 -5000 都不计）")
+	require.GreaterOrEqual(t, got.Credit, int64(0), "credit ≥ 0 恒成立（谓词 amount > 0 + COALESCE 0）")
+
+	// 覆盖 users 全表：任何一条用户缺失都会让预检 402，所以数量也要一致。
+	ids, err := repos.Client.User.Query().IDs(ctx)
+	require.NoError(t, err)
+	require.Len(t, wallets, len(ids), "LoadWallets 的结果必须覆盖 users 全表")
+
+	// W12：到期边界单独成子用例（`expires_at <= now()` 的行不计）——授信到期**不**在
+	// 请求期判定（快照 10s 滞后是已接受的诚实口径），所以这条边界只能钉在装载 SQL 上。
+	t.Run("expired_credit_is_not_counted", func(t *testing.T) {
+		u := seedPGUser(t, repos, "wallet-expiry@example.com")
+		justExpired := time.Now().Add(-time.Second).Truncate(time.Millisecond)
+		active := time.Now().Add(time.Hour).Truncate(time.Second)
+		seedTempBalance(t, repos, u.ID, 111, &justExpired)
+		seedTempBalance(t, repos, u.ID, 222, &active)
+
+		got, err := repos.LoadWallets(ctx)
+		require.NoError(t, err)
+		w, ok := got[u.ID]
+		require.True(t, ok, "边界用户必须在快照里")
+		require.Equal(t, int64(222), w.Credit, "只有未过期正额计入 credit（刚过期 1s 的行不计）")
+		require.Equal(t, int64(0), w.Balance)
+	})
 }
 
 //go:fix inline

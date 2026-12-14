@@ -72,10 +72,10 @@ func TestPolicyOnlyLoadedByReloadMultipliers(t *testing.T) {
 // Reload 会把「读到的旧政策视图」盖在 ReloadMultipliers 刚发布的新政策上。
 type policyRaceLoader struct {
 	policy   atomic.Int64
-	balances map[int64]int64
+	balances map[int64]Wallet
 }
 
-func (l *policyRaceLoader) LoadBalances(context.Context) (map[int64]int64, error) {
+func (l *policyRaceLoader) LoadWallets(context.Context) (map[int64]Wallet, error) {
 	return l.balances, nil
 }
 
@@ -109,9 +109,9 @@ func (l *policyRaceLoader) LoadOrgWallets(context.Context) (map[int64]int64, err
 // 已是本轮新值。余额表刻意做大以拉宽 Reload 的临界区（写侧无锁时极易复现丢更新）。
 func TestConcurrentReloadAndReloadMultipliersKeepPolicy(t *testing.T) {
 	const rounds = 100
-	balances := make(map[int64]int64, 5000)
+	balances := make(map[int64]Wallet, 5000)
 	for i := 0; i < 5000; i++ {
-		balances[int64(i)] = int64(i)
+		balances[int64(i)] = Wallet{Balance: int64(i)}
 	}
 	loader := &policyRaceLoader{balances: balances}
 	loader.policy.Store(1000)

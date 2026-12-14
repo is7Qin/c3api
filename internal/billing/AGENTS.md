@@ -8,7 +8,7 @@
 | 文件 | 导出面 |
 |---|---|
 | `cost.go` | `CostFromResolvedCacheTTL`（5m/1h 分价，唯一 token 成本入口）/ `CallCostFromResolved` / `ImageCostFromResolved` / `NormalizeTier` / `Tier`（**纯函数**，无状态） |
-| `balances.go` | `Balances`（`atomic.Pointer` 整表换的快照，热路径零锁零分配）、`BalanceLoader`（数据源窄接口）、`AssignmentKey`（**别名**，见下）、`NewBalances` |
+| `balances.go` | `Balances`（`atomic.Pointer` 整表换的快照，热路径零锁零分配）、`BalanceLoader`（数据源窄接口）、`Wallet`（`Balance` + `Credit` 两分量的**匿名结构体别名**，见下）、`SpendableOf`（可花判据）、`AssignmentKey`（**别名**，见下）、`NewBalances` |
 | `flusher.go` | `Flusher`（批量扣费消费者）、`FlushConfig`、`LedgerStore`（游标消费端口） |
 | `drain.go` / `batch_controller.go` | 排空与批次控制 |
 | `balance_warning.go` | `BalanceWarningSink`（余额告警，经 `internal/notification`） |
@@ -22,6 +22,21 @@
   ——这是它们能被单测穷举的前提。**不要**在里面读配置或打日志。
 - **`Balances` 是只读快照**：`Set` 定向刷新只动余额条目（`*atomic.Int64` 原地 Store），
   **不**整表拷贝换指针。读侧走 atomic，零锁。
+- **钱包快照两分量（spec `wallet-spendable`）：`Wallet{Balance, Credit}` = 余额 + 未过期授信**。
+  `BalanceOf` 语义**不变**（只读 balance 分量）；请求期唯一「可花」判据是 `SpendableOf(uid)`
+  = `balance + credit`（缺失条目 → `(0,false)`；命中但 ≤0 仍判拒）。`Set` 只写 balance 分量
+  （结算回写 `users.balance` 的绝对值），**绝不覆盖 credit**（覆盖 = 一次扣费回写把只发授信
+  的用户打成 402）。`Reload` 一次 `LoadWallets` 取回两分量（`Reload` 的总 SQL 条数仍 = 3：
+  钱包 + 两个倍率装载，**不加**额外查询），装载失败保留旧快照、**不**半装载成 credit=0。
+  **请求期不做过期判定**：授信在两次 Reload 之间过期时快照最多再把它算进可花
+  ≤ `BalanceRefreshInterval`（10s）；结算侧用结算时刻的 `now()` 走 FEFO 谓词兜底——这是
+  设计已接受的诚实口径，别在请求路径加 `expires_at` 检查或按行过期。
+- **`Wallet` 是匿名结构体别名，不是 defined type**：`type Wallet = struct{ Balance, Credit int64 }`。
+  `billing` 不 import `internal/repository`（下一条），而仓库层也**不得** import `billing`
+  （`internal/architecture/importgraph_test.go` 的 allow 矩阵；且 `billing` 内部测试 import
+  `repository` 会构成测试环）⇒ 两侧各自声明同形别名靠 Go 类型同一性对齐
+  （`*repository.Repository` 因此仍满足 `billing.BalanceLoader`）。改字段/改成 defined type
+  会断——要么加跨包转换层（arch 门会红），要么破坏「billing 无 DB 依赖」。
 - **`billing` 不 import `internal/repository`**：数据源经 `BalanceLoader` / `LedgerStore` 窄接口注入
   （方向固定：实现 → 契约）。这是它能保持无 DB 依赖的原因。
 - **`AssignmentKey` 是 `domain.AssignmentKey` 的别名**（`type AssignmentKey = domain.AssignmentKey`）。

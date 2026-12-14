@@ -57,6 +57,24 @@ func lowBalGateProxy(tb testing.TB, capConc int, thresholdMilli, balanceMilli in
 	return guardProxy(tb, capConc, thresholdMilli, userMaxConc, true, true, reloadBalances(tb, map[int64]int64{1: balanceMilli}))
 }
 
+// lowBalGateProxyCredit 同 lowBalGateProxy，但钱包带**未过期授信**分量（可花 =
+// balance + credit）。W4/W5：预检与低余额钳制同读这个派生值（spec wallet-spendable §5）。
+func lowBalGateProxyCredit(tb testing.TB, capConc int, thresholdMilli, balanceMilli, creditMilli int64, userMaxConc int) *Proxy {
+	return guardProxy(tb, capConc, thresholdMilli, userMaxConc, true, true,
+		reloadWalletsWithCredit(tb, balanceMilli, creditMilli))
+}
+
+// reloadWalletsWithCredit 构造并首刷「余额 + 授信」两分量的钱包快照。
+func reloadWalletsWithCredit(tb testing.TB, balanceMilli, creditMilli int64) *billing.Balances {
+	tb.Helper()
+	bal := billing.NewBalances(fakeBalanceLoader{
+		m:      map[int64]int64{1: balanceMilli},
+		credit: map[int64]int64{1: creditMilli},
+	}, nil)
+	require.NoError(tb, bal.Reload(context.Background()))
+	return bal
+}
+
 // reloadBalances 构造并首刷余额快照（空表 = 用户无快照条目）。
 func reloadBalances(tb testing.TB, m map[int64]int64) *billing.Balances {
 	tb.Helper()
@@ -230,8 +248,93 @@ func TestGuardPipelineLowBalanceThresholdBoundary(t *testing.T) {
 	})
 }
 
+// TestGuardPipelineLowBalanceSpendableClamp W5：低余额钳制读**可花**（余额 + 未过期
+// 授信，spec wallet-spendable §5）——账上有授信的用户不是没钱用户，不被钳制；只有
+// `spendable < threshold` 才钳（含可花为负的交叉情形）。原上限 10 > cap 5：钳与否
+// 可区分（未钳 ⇒ 6 个全放行；钳 ⇒ 第 6 个 429）。
+func TestGuardPipelineLowBalanceSpendableClamp(t *testing.T) {
+	const cap = 5
+	const umc = 10
+	const th = lowBalThresholdMilli
+
+	t.Run("余额 0 + 授信 > 0（可花 ≥ 阈值）→ 不钳", func(t *testing.T) {
+		// 余额 0（旧判据会钳），授信 $20 ⇒ 可花 $20 ≥ $10 ⇒ 不钳：原上限 10 → 6 个全放行。
+		p := lowBalGateProxyCredit(t, cap, th, 0, 2_000_000, umc)
+		levels := acquireN(t, p, 6)
+		releaseAll(p, levels)
+	})
+	t.Run("余额 0 + 授信 > 0 但可花 < 阈值 → 钳为 5", func(t *testing.T) {
+		// 可花 = 0 + $5 < $10 ⇒ 仍钳（授信不足以越过阈值）；且可花 > 0 ⇒ 预检不 402。
+		p := lowBalGateProxyCredit(t, cap, th, 0, 500_000, umc)
+		levels := acquireN(t, p, 5)
+		code, body, _, ok := guardOnce(t, p)
+		require.False(t, ok, "第 6 个并发必须 429（钳为 5）")
+		require.Equal(t, http.StatusTooManyRequests, code, "body=%s", body)
+		require.Contains(t, body, "concurrency limit exceeded")
+		releaseAll(p, levels)
+	})
+	t.Run("可花 == 阈值 不钳", func(t *testing.T) {
+		p := lowBalGateProxyCredit(t, cap, th, 0, th, umc)
+		levels := acquireN(t, p, 6) // 未钳：原上限 10 → 6 个全放行
+		releaseAll(p, levels)
+	})
+	t.Run("可花 == 阈值-1 钳为 5", func(t *testing.T) {
+		p := lowBalGateProxyCredit(t, cap, th, 0, th-1, umc)
+		levels := acquireN(t, p, 5)
+		code, body, _, ok := guardOnce(t, p)
+		require.False(t, ok, "第 6 个并发必须 429（钳为 5）")
+		require.Equal(t, http.StatusTooManyRequests, code, "body=%s", body)
+		releaseAll(p, levels)
+	})
+	t.Run("负值交叉：透支余额 + 授信不抵（可花 < 0）→ 仍钳", func(t *testing.T) {
+		// balance = -$15、credit = $5 ⇒ 可花 = -$10（可花 ≤ 0）。预检关（search 车道
+		// 语义）避开 402，单看钳制本身：可花 < 阈值 ⇒ 钳为 5。
+		p := lowBalGateProxyCredit(t, cap, th, -1_500_000, 500_000, umc)
+		levels := acquireNPre(t, p, 5, false)
+		code, body, _, ok := guardOncePre(t, p, false)
+		require.False(t, ok, "第 6 个并发必须 429（钳为 5）")
+		require.Equal(t, http.StatusTooManyRequests, code, "body=%s", body)
+		releaseAll(p, levels)
+	})
+	t.Run("cap=0（关闭）时授信不改变原上限", func(t *testing.T) {
+		// capConc==0 语义不变：有授信不放大原上限（原上限 2 → 第 3 个 429），也不钳。
+		p := lowBalGateProxyCredit(t, 0, th, 0, 2_000_000, 2)
+		levels := acquireN(t, p, 2)
+		code, body, _, ok := guardOnce(t, p)
+		require.False(t, ok, "第 3 个须 429（原上限 2）")
+		require.Equal(t, http.StatusTooManyRequests, code, "body=%s", body)
+		releaseAll(p, levels)
+	})
+}
+
+// TestGuardPipelineSpendablePrecheck W4 的端到端面：预检读可花（余额 + 未过期授信）
+// ——余额 0 + 授信 > 0 ⇒ 不 402；可花 == 0 / < 0 ⇒ 402。逐格细节在
+// TestPrecheckDecisionMatrix（纯函数），这条钉住 guardPipeline 真的把可花喂给判据。
+func TestGuardPipelineSpendablePrecheck(t *testing.T) {
+	const th = lowBalThresholdMilli
+	t.Run("余额 0 + 授信 > 0 → 放行（不 402）", func(t *testing.T) {
+		p := lowBalGateProxyCredit(t, 0, th, 0, 300_000, 0)
+		code, body, level, ok := guardOnce(t, p)
+		require.True(t, ok, "可花 = 0 + $0.3 > 0 ⇒ 不 402（code=%d body=%s）", code, body)
+		p.auth.Release(activeKey(1, 1, 10), level)
+	})
+	t.Run("可花 == 0（余额 0 且无授信）→ 402", func(t *testing.T) {
+		p := lowBalGateProxyCredit(t, 0, th, 0, 0, 0)
+		code, body, _, ok := guardOnce(t, p)
+		require.False(t, ok, "可花 = 0 ⇒ 402")
+		require.Equal(t, http.StatusPaymentRequired, code, "body=%s", body)
+	})
+	t.Run("可花 < 0（透支且授信不抵）→ 402", func(t *testing.T) {
+		p := lowBalGateProxyCredit(t, 0, th, -1_500_000, 500_000, 0) // 可花 = -$10
+		code, body, _, ok := guardOnce(t, p)
+		require.False(t, ok, "可花 = -$10 ≤ 0 ⇒ 402")
+		require.Equal(t, http.StatusPaymentRequired, code, "body=%s", body)
+	})
+}
+
 // TestGuardPipelineLowBalanceAllocsParity cap_on 与 cap_off 每轮分配必须相等
-// （delta==0）：cap>0 只新增 1 次整数比较，热路径零新增分配。
+// （delta==0）：cap>0 只新增 1 次整数比较，热路径零新增分配。有授信用户（可花 ≥
+// 阈值、不钳）走的是同一条热路径，分配也必须与 cap_off 相等。
 func TestGuardPipelineLowBalanceAllocsParity(t *testing.T) {
 	measure := func(p *Proxy) float64 {
 		w := httptest.NewRecorder()
@@ -252,4 +355,6 @@ func TestGuardPipelineLowBalanceAllocsParity(t *testing.T) {
 	off := measure(lowBalGateProxy(t, 0, lowBalThresholdMilli, 500_000, 10)) // cap_off（低余额但不钳）
 	on := measure(lowBalGateProxy(t, 5, lowBalThresholdMilli, 500_000, 10))  // cap_on（低余额钳为 5）
 	require.Equal(t, off, on, "cap_on 与 cap_off AllocsPerRun 必须相等（delta==0）")
+	credit := measure(lowBalGateProxyCredit(t, 5, lowBalThresholdMilli, 0, 2_000_000, 10)) // 有授信不钳
+	require.Equal(t, off, credit, "有授信用户（可花 ≥ 阈值）与 cap_off AllocsPerRun 必须相等")
 }

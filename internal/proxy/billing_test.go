@@ -1214,15 +1214,23 @@ func TestExtractTier(t *testing.T) {
 // 余额预检 402 + 单写点路由（Billed 出生标记，spec §一）
 // ---------------------------------------------------------------------------
 
-// fakeBalanceLoader 余额 + 倍率快照测试 loader（am/gm 缺省 = 空倍率表）。
+// fakeBalanceLoader 钱包（余额 + 未过期授信）+ 倍率快照测试 loader（am/gm 缺省 =
+// 空倍率表）。`m` 是既有余额字段；`credit` 是可选的未过期授信分量（缺省 = 无授信）。
 type fakeBalanceLoader struct {
-	m  map[int64]int64               // 余额
-	am map[billing.AssignmentKey]int // 用户-组专属倍率（仅已设置行）
-	gm map[int64]int                 // 组倍率
+	m      map[int64]int64               // 余额（users.balance）
+	credit map[int64]int64               // 未过期授信合计（temp_balances；可选）
+	am     map[billing.AssignmentKey]int // 用户-组专属倍率（仅已设置行）
+	gm     map[int64]int                 // 组倍率
 }
 
-func (f fakeBalanceLoader) LoadBalances(ctx context.Context) (map[int64]int64, error) {
-	return f.m, nil
+// LoadWallets 一次返回两分量（与生产 SQL 的 LEFT JOIN 语义一致：条目集合由余额表
+// 决定，credit 只对存在的用户生效；无授信用户 credit=0）。
+func (f fakeBalanceLoader) LoadWallets(ctx context.Context) (map[int64]billing.Wallet, error) {
+	out := make(map[int64]billing.Wallet, len(f.m))
+	for uid, bal := range f.m {
+		out[uid] = billing.Wallet{Balance: bal, Credit: f.credit[uid]}
+	}
+	return out, nil
 }
 
 func (f fakeBalanceLoader) LoadGroupMultipliers(ctx context.Context) (map[int64]int, error) {

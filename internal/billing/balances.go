@@ -21,12 +21,38 @@ import (
 // 与 map[domain.AssignmentKey]int 可以互相赋值。
 type AssignmentKey = domain.AssignmentKey
 
-// BalanceLoader 余额 + 倍率快照数据源（repository.Repository 门面实现：
-// LoadBalances 委托 Users，LoadGroupMultipliers / LoadAssignmentMultipliers
-// 委托 Groups，LoadOrgPolicy / LoadOrgGroupMultipliers 委托 Orgs）。
+// Wallet 钱包快照的一条条目（**两分量**，单位 = domain.MoneyUnitsPerUSD = 1e9 =
+// 1 USD，与 BalanceOf 同单位）：
+//   - Balance：users.balance（可为负 = 透支）；
+//   - Credit：temp_balances 里未过期正额合计（`amount > 0 AND (expires_at IS NULL
+//     OR expires_at > now())`，谓词与 billing_settle_sql.go 的余额/FEFO 两条车道
+//     **逐字同形**）⇒ **恒 ≥ 0**。
+//
+// 两个分量分列而不是合成一个 int64：结算语句回写的是 users.balance 的**绝对值**
+// （`Set` 只许动 Balance），压成一个值会让一次扣费回写把授信分量覆盖掉 ⇒ 有授信
+// 用户立刻变 402（spec wallet-spendable §5）。
+//
+// 它是**匿名结构体类型的别名**而不是 defined type：`LoadWallets` 的返回类型要横跨
+// 数据源（`internal/repository`）与契约（本包）保持**同一类型**，而 repository 的
+// 生产代码不得 import `internal/billing`（architecture importgraph 的 allow 矩阵；
+// 且本包内部 PG 测试 import repository 会成环）。两边都写成
+// `struct{ Balance, Credit int64 }` 的别名 ⇒ 类型恒等、字段名/类型改一个字符就不再
+// 满足 `BalanceLoader`（cmd/server 的装配点编译期钉住）。构造照旧：`billing.Wallet{…}`。
+type Wallet = struct {
+	Balance int64
+	Credit  int64
+}
+
+// BalanceLoader 钱包（余额 + 未过期授信）+ 倍率快照数据源（repository.Repository
+// 门面实现：LoadWallets 委托 Users，LoadGroupMultipliers / LoadAssignmentMultipliers
+// 委托 Groups，LoadOrgPolicy / LoadOrgGroupMultipliers / LoadOrgFunds / LoadOrgWallets
+// 委托 Orgs）。
 type BalanceLoader interface {
-	// LoadBalances 全量余额（单位）。
-	LoadBalances(ctx context.Context) (map[int64]int64, error)
+	// LoadWallets 全量钱包快照（两分量；单位）：users.balance + temp_balances 未过期
+	// 正额合计——**一条 SQL** 同时装载（repository.UserRepo.LoadWallets 的 LEFT JOIN
+	// 聚合），Reload 后 SQL 条数仍是 3（本装载 + 两路倍率）。失败必须返回 error：
+	// 授信分量失败**不得**被当成 credit=0 半装载（那会把有授信用户 402）。
+	LoadWallets(ctx context.Context) (map[int64]Wallet, error)
 	// LoadGroupMultipliers 全量组倍率（万分数；组默认 10000 恒在表内）。
 	LoadGroupMultipliers(ctx context.Context) (map[int64]int, error)
 	// LoadAssignmentMultipliers 全量用户-组专属倍率（万分数；仅
@@ -79,14 +105,22 @@ type multipliers struct {
 	policyLoaded bool
 }
 
-// Balances 余额只读快照（单位；对齐 pricing 快照模式）：atomic.Pointer 换整表，
-// 热路径零锁零分配。 优化：条目为 *atomic.Int64——Set 命中已存在条目原地
-// Store（O(1) 零拷贝，不再整表拷贝换指针）。预检读滞后 ≤ BalanceRefreshInterval
-// （多实例条件扣 DB 兜底）。
+// walletEntry 快照条目的热路径形态：**两分量各一个 atomic.Int64**（Set 命中原地
+// Store 只动 balance；读侧零锁零分配）。**禁止**把两个字段压回一个 int64——见
+// Wallet 注释：结算回写的绝对值只覆盖余额分量。
+type walletEntry struct {
+	balance atomic.Int64
+	credit  atomic.Int64
+}
+
+// Balances 钱包只读快照（两分量；对齐 pricing 快照模式）：atomic.Pointer 换整表，
+// 热路径零锁零分配。 优化：条目为 *walletEntry——Set 命中已存在条目原地
+// Store（O(1) 零拷贝，不再整表拷贝换指针）。快照读滞后 ≤ BalanceRefreshInterval
+// （多实例条件扣 DB 兜底）；请求期判据是派生值 SpendableOf = balance + credit。
 type Balances struct {
 	loader BalanceLoader
 	log    *logx.Logger
-	snap   atomic.Pointer[map[int64]*atomic.Int64]
+	snap   atomic.Pointer[map[int64]*walletEntry]
 	mult   atomic.Pointer[multipliers]
 	// fund 资金域快照（K6 的**第三** atomic.Pointer：钱包/开关/额度，独立装载与
 	// 独立发布）。唯一写者 = OrgFundLoader goroutine（10s + KindMultipliers 触发
@@ -108,7 +142,7 @@ type Balances struct {
 // 倍率空表 → EffectiveMultiplier 默认 10000 ×1）。
 func NewBalances(loader BalanceLoader, log *logx.Logger) *Balances {
 	b := &Balances{loader: loader, log: log, fundKick: make(chan struct{}, 1)}
-	m := make(map[int64]*atomic.Int64)
+	m := make(map[int64]*walletEntry)
 	b.snap.Store(&m)
 	return b
 }
@@ -127,8 +161,11 @@ func NewBalances(loader BalanceLoader, log *logx.Logger) *Balances {
 // Set×Reload 换指针竞态 = 良性丢更新：Set 持旧快照条目 Store 而 Reload 已换新
 // 指针 → 该次更新不进新快照（DB 值权威，下次 Reload 收敛；快照读本就滞后 ≤
 // BalanceRefreshInterval，不为此时序加锁误导）。
+//
+// 钱包两个分量（余额 + 未过期授信）由**同一条** LoadWallets SQL 装载 ⇒ 本函数
+// 的 SQL 条数仍是 3（LoadWallets + 组倍率 + assignment 倍率）。
 func (b *Balances) Reload(ctx context.Context) error {
-	m, err := b.loader.LoadBalances(ctx)
+	m, err := b.loader.LoadWallets(ctx)
 	if err != nil {
 		b.log.Warn("balance snapshot reload failed", logx.Error(err))
 		return err
@@ -141,10 +178,11 @@ func (b *Balances) Reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	snap := make(map[int64]*atomic.Int64, len(m))
-	for uid, bal := range m {
-		v := &atomic.Int64{}
-		v.Store(bal)
+	snap := make(map[int64]*walletEntry, len(m))
+	for uid, w := range m {
+		v := &walletEntry{}
+		v.balance.Store(w.Balance)
+		v.credit.Store(w.Credit)
 		snap[uid] = v
 	}
 	b.snap.Store(&snap)
@@ -286,24 +324,50 @@ func foldOrgGrants(members map[int64][]domain.OrgMembership, grants []domain.Org
 	return members
 }
 
-// Set 扣费后定向刷新单用户余额（结算语句成功后调用）：已存在条目原地
-// Store（O(1) 零拷贝——扣费频率 = flush 节奏）。缺失条目忽略：仅限已存在用户
-// 的余额变更（PUT/Redeem/flush 回写，预检时已在快照内恒命中）；新用户创建
-// 走全量 Reload 进快照（见接线矩阵）。
+// Set 扣费后定向刷新单用户**余额**分量（结算语句成功后调用）：已存在条目原地
+// Store（O(1) 零拷贝——扣费频率 = flush 节奏）。**只写 balance**：授信分量由
+// Reload 从 temp_balances 重算（结算语句回写的是 users.balance 的绝对值，它
+// 不知道 credit ⇒ 覆盖 credit 会让有授信用户在一次扣费回写后立刻 402）。缺失
+// 条目忽略：仅限已存在用户的余额变更（PUT/Redeem/flush 回写，预检时已在快照内
+// 恒命中）；新用户创建走全量 Reload 进快照（见接线矩阵）。
 func (b *Balances) Set(uid, bal int64) {
 	if m := b.snap.Load(); m != nil {
 		if e := (*m)[uid]; e != nil {
-			e.Store(bal)
+			e.balance.Store(bal)
 		}
 	}
 }
 
-// BalanceOf 快照读余额（单位）：命中返回 (bal, true)（含 0）；缺失 → (0, false)
+// BalanceOf 快照读**余额**分量（单位；语义未变——`SetOrg` 不得污染它、预检与
+// 钳制改读 SpendableOf）：命中返回 (bal, true)（含 0 与负）；缺失 → (0, false)
 // （用户无快照 = 预检 402 拒绝，不按 0 放行）。
 func (b *Balances) BalanceOf(uid int64) (int64, bool) {
 	if m := b.snap.Load(); m != nil {
 		if e := (*m)[uid]; e != nil {
-			return e.Load(), true
+			return e.balance.Load(), true
+		}
+	}
+	return 0, false
+}
+
+// SpendableOf 快照读**可花**金额（单位）= 余额 + 未过期授信（spec wallet-spendable
+// §4/§5 的唯一请求期判据）：预检（`precheckNeedsMultiplier`）与低余额用户级并发
+// 钳制**共读**同一个派生值——调用方一次读、两处用，不二次读、不新增第二个
+// 「余额够不够」的函数/字段/快照。
+//
+// 命中返回 (balance+credit, true)（含 0 与负值：透支余额 + 授信仍不抵）；缺失 →
+// (0, false)（与 `!haveBal` 同义：预检 402，安全侧）。热路径零锁零分配（两次
+// atomic load + 一次整数加；直接内联进调用点与 BalanceOf 同形）。
+//
+// 两分量只读不写：**禁止**把派生值写回条目（Set×Reload 换指针竞态下回写 = 丢
+// 更新）。请求期**不做**逐行 expires_at 判定：授信在两次 Reload 之间过期时快照
+// 最多还有 ≤ BalanceRefreshInterval（10s）把过期授信算进可花 —— 这是设计已接受
+// 的「一个刷新窗口的判定偏差」（spec §5 诚实口径）；结算侧 FEFO 谓词用结算时的
+// now()，过期用户自然落余额车道（余额不足走 forced 透支）。
+func (b *Balances) SpendableOf(uid int64) (int64, bool) {
+	if m := b.snap.Load(); m != nil {
+		if e := (*m)[uid]; e != nil {
+			return e.balance.Load() + e.credit.Load(), true
 		}
 	}
 	return 0, false
