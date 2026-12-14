@@ -258,8 +258,9 @@ latency_ms / status_code / 回显 model / 固定分类 error + 有限错误码 d
     必须报 `upstream error` 而不是 `probe request failed`。
 14. **request_patch 不改变探测结论语义**：patch 只改出站头/体，探测的成功判定、固定分类词表、预览抽取与脱敏、错误不回显上游原文全部不变；`{api_key}` 值不进入结果；images edits 的 multipart 只头不改 body。残余失败只经注入回调产生日志面 WARN（probe 本身不写日志）、不改探测结论；origin 锁定、不跟随重定向、2 MiB/8 MiB 上限、期限/准入边界均不受 patch 影响。
 15. **声明分类只有一个落点**（spec `probe-decl-classify` §3 D1/D2/D3）：上游响应的
-   失败分类**只有一张表** `domain.UpstreamDecl`（`Class()` 15 条优先序 +
-   `ProbeError()` 唯一投影 + 5 张 exact-match 族表）。本包只做两件事：
+   失败分类**只有一张表** `domain.UpstreamDecl`（`Class()` 16 条优先序 +
+   `ProbeError()` 唯一投影 + **6** 张 exact-match 族表（共 29 键；`declNotIncludedCodes`
+   是「规格不包含该模型」的独立类））。本包只做两件事：
    `extractDecl(status, name, data, hdr)` 把承载提取成事实（ShallowJSON 守卫在这
    个函数内），`codexScanOutcome(scan, status, hdr)` 是 codex 族的**唯一**出口判定
    （五段按序：成功 > 非终态 → stream failed > 声明 → 表 > noOutput > stream failed）。

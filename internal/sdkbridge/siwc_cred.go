@@ -83,6 +83,17 @@ func (a *Codex) buildSIWCAuth(cred *domain.AccountCredential, e *codexEntry) (co
 	// 构造期初始化槽（必须在可能失败的映射之前：账号级凭据的旧过期时刻是"回写保旧"
 	// 的基线，即使本次构造失败也不该被清成 nil）。
 	e.expiresAt.Store(cred.OAuthExpiresAt)
+	// 首帧守卫：**唯一开关点**（作用域硬约束：只对 siwc 打开）。置位时机是条目
+	// 定型（本函数由 buildAuth 的 TypeSIWC 分支独占调用），消费点是
+	// `clientOnEgress` 的客户端构造闭包——决策与生效各只有一处，别处不得再有
+	// "按凭据类型开守卫"的判断。
+	//
+	// 为什么 siwc 需要它：平台面在"上游 200 之后、任何内容帧之前"直接发
+	// `event: error` / `response.failed` 就断流（实测形状）。没有守卫时那帧由
+	// 下游的流内 fail-on-error 处理 ⇒ 已提交出口 ⇒ 客户端看到 200 + 中转错误，
+	// 而不是真实状态码；同时它也不参与换号。守卫把这类失败拉回**未提交出口**，
+	// 于是 429/判死与 HTTP 体、WS 升级体、错误事件帧**同裁决**。
+	e.firstFrameGuard = true
 	sdkCred, err := siwcSDKCredential(cred)
 	if err != nil {
 		return nil, err

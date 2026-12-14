@@ -387,6 +387,54 @@ func TestGetAccountsUsageUpstreamAssembly(t *testing.T) {
 		require.Contains(t, rec.Body.String(), `"upstream_error":null`, "契约原值（显式 null，不是缺席）")
 		require.Equal(t, 0, snap.calls[10], "冻结 ⇒ 不得打上游额度端点")
 	})
+
+	// 冻结分支的第三叉：来源是**资格类终止**（`failure_source=ineligible`）⇒
+	// `account_ineligible`。这一叉存在的理由纯粹是"运维动作相反"：凭据失效要重登/
+	// 换 key，而账号不满足订阅共享资格重登也不会恢复（换号、调计划或人工 `/recover`）。
+	// 若它与 sdk 合并，控制台会把一个"重登也没用"的账号持续标成"凭据过期"。
+	t.Run("siwc 冻结 + failure_source=ineligible ⇒ account_ineligible", func(t *testing.T) {
+		snap := &hUsageSnap{snaps: map[int64]*domain.CodexUsageSnapshot{}, calls: map[int64]int{}}
+		h, store := newUsageTestHandler(t, now, snap)
+		failedAt := now.Add(-time.Hour)
+		ineligibleSrc := domain.FailureSourceIneligible
+		store.accs[11] = &domain.Account{ID: 11, Enabled: true, IdentityRevision: 1,
+			FailedAt: &failedAt, FailureSource: &ineligibleSrc}
+		store.accExts[11] = &domain.AccountExt{AccountID: 11, CredentialType: credential.TypeSIWC, CodexOAuthToken: new("at-siwc-ineligible")}
+
+		rec := getUsage(h, "account_ids=11&window=24h")
+		require.Equal(t, 200, rec.Code, "body: %s", rec.Body.String())
+		var resp AccountsUsageResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.Items, 1)
+
+		require.Nil(t, resp.Items[0].Upstream, "冻结 ⇒ null 快照")
+		require.NotNil(t, resp.Items[0].UpstreamError)
+		require.Equal(t, AccountUsageItemUpstreamError("account_ineligible"), *resp.Items[0].UpstreamError,
+			"资格类终止 ⇒ account_ineligible，不得报成 auth_expired（两者的运维动作相反）")
+		require.Contains(t, rec.Body.String(), `"upstream_error":"account_ineligible"`, "契约原值")
+		require.Equal(t, 0, snap.calls[11], "冻结 ⇒ 不得打上游额度端点")
+	})
+
+	// 对照：同一夹具换 `sdk` 来源 ⇒ 仍是 auth_expired（新分支不得吃掉既有映射）。
+	// 与上面的 ineligible 用例共用账号形态，红灯能直接指向"分流写反了"。
+	t.Run("同一形态换 sdk 来源 ⇒ auth_expired（新分支不吃掉既有映射）", func(t *testing.T) {
+		snap := &hUsageSnap{snaps: map[int64]*domain.CodexUsageSnapshot{}, calls: map[int64]int{}}
+		h, store := newUsageTestHandler(t, now, snap)
+		failedAt := now.Add(-time.Hour)
+		sdkSrc := domain.FailureSourceSDK
+		store.accs[12] = &domain.Account{ID: 12, Enabled: true, IdentityRevision: 1,
+			FailedAt: &failedAt, FailureSource: &sdkSrc}
+		store.accExts[12] = &domain.AccountExt{AccountID: 12, CredentialType: credential.TypeSIWC, CodexOAuthToken: new("at-siwc-sdk")}
+
+		rec := getUsage(h, "account_ids=12&window=24h")
+		require.Equal(t, 200, rec.Code, "body: %s", rec.Body.String())
+		var resp AccountsUsageResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.Items, 1)
+
+		require.NotNil(t, resp.Items[0].UpstreamError)
+		require.Equal(t, AccountUsageItemUpstreamError("auth_expired"), *resp.Items[0].UpstreamError)
+	})
 }
 
 // TestGetAccountsUsageNilProber 未装配降级（UsageSnap nil = 旧 service

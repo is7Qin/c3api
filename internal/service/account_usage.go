@@ -61,8 +61,10 @@ func (s *Service) AccountUsageCredential(ctx context.Context, accountID int64) (
 // 禁用）语义分离——手动禁用的账号仍可查额度，只有 failed_at 冻结（Q1 裁决）。
 //
 // 返回 (frozen, failureSource, err)：frozen=true 时 failureSource 为
-// account.failure_source（domain.FailureSourceSDK/Rule，空 = 未记来源的旧路径），
-// 供调用方按来源决定 upstream_error 标记（Q2：sdk → 凭据失效；rule → 不标）。
+// account.failure_source（domain.FailureSourceSDK/Rule/Ineligible，空 = 未记来源的
+// 旧路径），供调用方按来源决定 upstream_error 标记（Q2 + 后续分流：ineligible →
+// account_ineligible；sdk → 凭据失效；rule/空 → 不标）。本函数只透传来源字符串，
+// **不解释它**——判定序的唯一实现仍在 handler 的 assembleUpstream。
 // 账号缺 id（ErrNotFound）→ (false, "", nil)（无对象可冻结）；其余 store 故障透传。
 func (s *Service) AccountUsageFrozen(ctx context.Context, accountID int64) (bool, string, error) {
 	a, err := s.store.GetAccount(ctx, accountID)

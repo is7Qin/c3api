@@ -305,9 +305,17 @@ func (t *Template) HasModelSpace() bool {
 // 分类为 fatal）vs 规则引擎判死（依据流量/错误率等，凭据本身未必失效）。usage
 // 查询面对失效账号的 upstream_error 标记按来源区分（Q2：sdk → auth_expired；
 // rule 非凭据失效 → 不标）。
+//
+// 第三值 `ineligible` 把「账号不满足资格」从「凭据失效」里分出来：两者的运维动作
+// **相反**——`sdk`/`auth_expired` 的正确反应是重新登录/换 key，而资格不足重登
+// 不会恢复（恢复路径是换号、调计划或人工 `/recover`），报成 `auth_expired` 会让
+// 操作者反复重登一个本来就不该重登的账号。取值沿用 SDK 的类别名
+// （`AccountTerminalKind.String()` 的 `ineligible`），与既有短值 sdk/rule 同风格；
+// 列无 CHECK 约束（`ent/schema/account.go` 裸 `field.String`）⇒ 无迁移。
 const (
-	FailureSourceSDK  = "sdk"
-	FailureSourceRule = "rule"
+	FailureSourceSDK        = "sdk"
+	FailureSourceRule       = "rule"
+	FailureSourceIneligible = "ineligible"
 )
 
 type Account struct {
@@ -582,9 +590,10 @@ type UsageAgg struct {
 // **判定序**（唯一来源在 `handler.assembleUpstream`，别在别处重排）：
 //  1. 没有可用凭据（`cred == nil`：api_key / custom / responses-special 等无非 codex
 //     ext 行）或额度快照源未装配（`usageSnap == nil`）⇒ 双 null；
-//  2. 已冻结（`failed_at` 置位）⇒ 按 `failure_source` 分叉：`sdk` ⇒ "auth_expired"；
-//     `rule` / 空（规则引擎判死，凭据未必失效）⇒ **null**（不标——既有 Q2 行为，
-//     误标"凭据失效"会误导运维）；
+//  2. 已冻结（`failed_at` 置位）⇒ 按 `failure_source` 分叉：`ineligible` ⇒
+//     "account_ineligible"（账号不满足资格：重登不会恢复，恢复路径是换号/调计划/
+//     人工 `/recover`）；`sdk` ⇒ "auth_expired"；`rule` / 空（规则引擎判死，凭据未必
+//     失效）⇒ **null**（不标——既有 Q2 行为，误标"凭据失效"会误导运维）；
 //  3. 未冻结 + 无额度面（`HasUsageFace() == false`）+ 有凭据条目 ⇒ "unsupported"
 //     （不打上游）；
 //  4. 有额度面 ⇒ 调端点：成功 ⇒ null；凭据 fatal 类 ⇒ "auth_expired"；其余
@@ -593,13 +602,20 @@ type UsageAgg struct {
 // **不变量写成单向 + 反向排他，不是双向**（几种"空"各有来源，写 `⇔` 会假）：
 //   - 有额度面的凭据类型**永不**出现 "unsupported"；
 //   - 无额度面、**且有凭据条目**的凭据类型只在**未冻结**时恒 "unsupported"——一旦
-//     冻结，标记由 `failure_source` 决定（sdk ⇒ auth_expired，rule/空 ⇒ null）。
+//     冻结，标记由 `failure_source` 决定（ineligible ⇒ account_ineligible，
+//     sdk ⇒ auth_expired，rule/空 ⇒ null）。
 type AccountUsageUpstreamError string
 
 const (
 	UpstreamErrorAuthExpired         AccountUsageUpstreamError = "auth_expired"         // 凭据失效（sdkbridge fatal 类）
 	UpstreamErrorUpstreamUnavailable AccountUsageUpstreamError = "upstream_unavailable" // 网络/5xx 等上游错误（ErrUpstream/其余）
 	UpstreamErrorUnsupported         AccountUsageUpstreamError = "unsupported"          // 该凭据类型无上游额度面（Type.HasUsageFace() == false）
+	// UpstreamErrorAccountIneligible 账号不满足资格（订阅共享等的计划约束）。
+	//
+	// **刻意不与 auth_expired 合并**：两者的处置动作相反——凭据失效要重登/换 key，
+	// 资格不足重登也不会恢复（换号、调计划或人工 `/recover`）。合并会让操作者对着
+	// 一个"重登就好"的提示反复重登。它是 `failure_source = ineligible` 的投影。
+	UpstreamErrorAccountIneligible AccountUsageUpstreamError = "account_ineligible"
 )
 
 // AccountUsage 账号 usage 视图 item（/api/admin/accounts/usage 统一 usage API 查询
@@ -607,7 +623,8 @@ const (
 // （sdkbridge；无额度面的凭据类型恒 nil）；UpstreamError 为快照失败标记
 // （**有额度面的类型**：成功/nil 上游恒 nil——"无上游能力"与"快照挂了"区分；无额度面
 // **且有凭据条目**的类型在**未冻结**时恒 "unsupported"，冻结后按 failure_source 定
-// （sdk ⇒ auth_expired，rule/空 ⇒ null），见 AccountUsageUpstreamError 的判定序）。
+// （ineligible ⇒ account_ineligible，sdk ⇒ auth_expired，rule/空 ⇒ null），见
+// AccountUsageUpstreamError 的判定序）。
 type AccountUsage struct {
 	AccountID     int64
 	Gateway       UsageAgg

@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/storeerr"
 	"github.com/is7qin/c3api/internal/worker"
 	"github.com/is7qin/c3api/pkg/logx"
@@ -23,9 +22,14 @@ type failureRetryTask struct {
 	// 账号永远失效不了（漏判，比误判更危险）。
 	identityRevision int64
 	failureEpoch     int64
-	reason           string
-	deps             FailureDeps
-	attempts         int
+	// source 是**终止类别**（`domain.FailureSource*`），与 (K, E) 同批冻结：它是
+	// 判决的事实之一，重试执行时无法从账号行或其他状态重新推导（现推会拿到
+	// "最近的错误"而不是"产生判决的那个错误"）。曾硬编码 `FailureSourceSDK`，
+	// 那会让资格类终止在重试落库后变成"凭据失效"——额度面据此给出相反建议。
+	source   string
+	reason   string
+	deps     FailureDeps
+	attempts int
 }
 
 // FailureRetryWorker adapts the process-lifetime SDK failure retry loop to the
@@ -78,11 +82,11 @@ func (w *FailureRetryWorker) ensure() {
 }
 
 // enqueueFailureRetry 把瞬时失败入队到进程唯一重试实例（HandleFailure 调用）。
-func enqueueFailureRetry(deps FailureDeps, accountID int64, fp string, identityRev, failureEpoch int64, reason string) {
-	defaultRetryWorker.enqueue(deps, accountID, fp, identityRev, failureEpoch, reason)
+func enqueueFailureRetry(deps FailureDeps, accountID int64, fp string, identityRev, failureEpoch int64, reason, source string) {
+	defaultRetryWorker.enqueue(deps, accountID, fp, identityRev, failureEpoch, reason, source)
 }
 
-func (w *FailureRetryWorker) enqueue(deps FailureDeps, accountID int64, fp string, identityRev, failureEpoch int64, reason string) {
+func (w *FailureRetryWorker) enqueue(deps FailureDeps, accountID int64, fp string, identityRev, failureEpoch int64, reason, source string) {
 	w.mu.Lock()
 	if w.shutdown {
 		w.mu.Unlock()
@@ -108,7 +112,8 @@ func (w *FailureRetryWorker) enqueue(deps FailureDeps, accountID int64, fp strin
 	if q == nil {
 		return
 	}
-	task := failureRetryTask{accountID: accountID, fingerprint: fp, identityRevision: identityRev, failureEpoch: failureEpoch, reason: reason, deps: deps, attempts: 0}
+	task := failureRetryTask{accountID: accountID, fingerprint: fp, identityRevision: identityRev, failureEpoch: failureEpoch,
+		reason: reason, source: source, deps: deps, attempts: 0}
 	select {
 	case q <- task:
 	default:
@@ -255,7 +260,7 @@ func handleRetryOnce(ctx context.Context, task failureRetryTask) bool {
 		}
 		return false
 	}
-	err = cs.FailAccountCAS(ctx, task.accountID, task.identityRevision, task.failureEpoch, domain.FailureSourceSDK, time.Now(), task.reason)
+	err = cs.FailAccountCAS(ctx, task.accountID, task.identityRevision, task.failureEpoch, task.source, time.Now(), task.reason)
 	if err == nil {
 		// 内存摘除与持久化同序：主链（HandleFailure）把 FailAccount 移到 CAS 成功
 		// 之后，瞬时失败的重试就必须在这里补这一次——否则重试成功只落了库，快照

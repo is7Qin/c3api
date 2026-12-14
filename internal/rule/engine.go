@@ -96,6 +96,17 @@ type Event struct {
 	// 与 ExpectedIdentityRevision **同源冻结**（同一份快照里的两个字段）：现读会让
 	// "同一事件的 E"随到达时刻漂移，围栏等于没有。0 = 未携带 ⇒ 落库侧 fail-closed。
 	ExpectedFailureEpoch int64
+	// CooldownFloor 是本次失败的**相对冷却下限**（0 = 无下限，按规则档位冷却）。
+	//
+	// 载体是「时长」而不是绝对时刻，且只有唯一消费者（`scheduler/sink.go` 的
+	// `Health.Throttle(ttl)` 通道）：健康面只有一套时钟，事件里塞绝对时刻会造出
+	// 第二套。规则表仍决定"要不要罚/罚多久"，下限只把**相对 TTL** 抬到不低于它
+	// （`ResetAt` 已带的绝对截止与 `Open` 档位都不受影响）——所以「不改规则档位」
+	// 与「耗尽族至少 10m」两条裁决可以同时成立。
+	//
+	// 生产者只有耗尽族（`internal/proxy` 的 `quotaCooldownFloor`）：额度耗尽的
+	// 账号不会在 `seed-429` 的 30s 兜底内恢复，按 30s 重拨只是白打上游。
+	CooldownFloor time.Duration
 }
 
 // HealthSink typed health action sink.

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
@@ -235,26 +236,82 @@ type streamFailure struct {
 	// Message 可读原因（上游信封 message 优先，退 err.Error()）：日志
 	// error_message 与健康事件 message 同源，空 = 无原因（落库保持 NULL）。
 	Message string
+	// CooldownFloor 本次失败的**相对冷却下限**（nil = 不加下限，按规则档位冷却）。
+	// 只有耗尽族的码带它（`quotaCooldownFloor` 是唯一判据）；载体是相对时长而不是
+	// 绝对时刻——健康面只有一套时钟（`sink.go` 的 `Throttle(ttl)`）。
+	CooldownFloor *time.Duration
 }
 
 // upstreamStatusOf 取「这次失败对应的上游状态码」，供**未提交出口**（8 处
 // streamExitUncommitted）在交 pipeline 前给出状态：
 //
-//   - 错误链上的流内载荷（`*sserelay.PayloadError`）带**已知码** ⇒ 用码表换算出
-//     的状态（`sdkbridge.UpstreamCodeStatus` 唯一转发 SDK 的码表）；
-//   - 其余（无载荷 / 无码 / 未知码 / 非载荷错误）⇒ `statusOf(err)`，即 BASE 行为。
+//   - 错误链上的流内载荷（`*sserelay.PayloadError`）带**已知码/已知类型** ⇒ 用码表
+//     换算出的状态（`sdkbridge.UpstreamStatusFrom` 是唯一归因入口：`code` 查两族表，
+//     `typ` 只查耗尽族）；
+//   - 其余（无载荷 / 码与类型都未命中 / 非载荷错误）⇒ `statusOf(err)`，即 BASE 行为。
 //
-// 与 `classifyStreamFailure` 的序 1 是**同一判据、两处消费**：归类走
-// failureFromStatus，未提交出口只借状态（body 不变，§5.4）。未命中码表时这里回落
-// `statusOf` 是安全的——`PayloadError` 没有 StatusCode 字段 ⇒ 反射兜底得 0，与 BASE
-// 逐字等价（那条"序 1 不回落 statusOf"的不变量只约束归因函数，见其注释）。
+// 与 `classifyStreamFailure` 的序 1 是**同一判据、两处消费**，两处都调
+// `sdkbridge.UpstreamStatusFrom`：归类走 failureFromStatus，未提交出口只借状态（body
+// 不变，§5.4）。未命中码表时这里回落 `statusOf` 是安全的——`PayloadError` 没有
+// StatusCode 字段 ⇒ 反射兜底得 0，与 BASE 逐字等价（那条"序 1 不回落 statusOf"的
+// 不变量只约束归因函数，见其注释）。
 func upstreamStatusOf(err error) int {
 	if pe, ok := errors.AsType[*sserelay.PayloadError](err); ok {
-		if status, hit := sdkbridge.UpstreamCodeStatus(pe.Code); hit {
+		if status, hit := sdkbridge.UpstreamStatusFrom(pe.Code, pe.Type); hit {
 			return status
 		}
 	}
 	return statusOf(err)
+}
+
+// quotaExhaustionCooldown 是耗尽族的**相对冷却下限**（§5.3 的保守取值）。
+//
+// 为什么需要下限：耗尽族走的仍是 `seed-429`（throttle retry_after + use_reset），而
+// 该档位的兜底 TTL 只有 30s。额度耗尽不会在 30s 内恢复 ⇒ 30s 重拨只是白打上游。仓库内
+// 没有该族的 `Retry-After` / `x-ratelimit-*` / 带内 reset 正面样本，所以取一个保守的
+// 常量下限，而不是去猜一个绝对 reset 时刻。
+const quotaExhaustionCooldown = 10 * time.Minute
+
+// quotaCooldownFloor 给出这次失败的相对冷却下限（nil = 不加下限）。
+//
+// 唯一判据是 SDK 的耗尽族枚举（`sdkbridge.IsQuotaExhaustion`，大小写不敏感）：普通
+// 限流码（`rate_limit` / `rate_limit_exceeded` / …）**不在**耗尽族 ⇒ nil，保持 30s
+// 兜底——它们确实是瞬态的，10m 会把一个快速恢复的账号按住十分钟。宿主不持有任何
+// 「哪些码算耗尽」的码集副本。
+//
+// `code` 与 `typ` 都要看：上游可能把耗尽码放在 `error.type` 里（`error.code` 为空），
+// 与 `sdkbridge.UpstreamStatusFrom` 的归因口径同源——同一帧在「状态」与「冷却」两处
+// 不得给出不同结论。
+func quotaCooldownFloor(code, typ string) *time.Duration {
+	if !sdkbridge.IsQuotaExhaustion(code) && !sdkbridge.IsQuotaExhaustion(typ) {
+		return nil
+	}
+	floor := quotaExhaustionCooldown
+	return &floor
+}
+
+// cooldownFloorValue 把「可空下限」折成事件/调度器接受的 0 值口径（nil ⇒ 0 = 无下限）。
+//
+// 只在两处载体边界使用：健康事件（`AttemptHealthEvent.CooldownFloor`）与调度器
+// （`MarkResultWithCooldownFloor` 的形参）。它们用 `time.Duration` 而不是指针，是因为
+// 零值恰好就是"无下限"——多一层指针只会让两个调用点各自判空。
+func cooldownFloorValue(floor *time.Duration) time.Duration {
+	if floor == nil {
+		return 0
+	}
+	return *floor
+}
+
+// quotaCooldownFloorOf 从错误链上的流内载荷取下限（未提交出口用）。
+//
+// 非载荷错误（传输层失败 / 真实 HTTP 429 响应没有载荷码）⇒ nil：那些路径没有"码"这个
+// 事实，按规则档位冷却就是 BASE 行为，不给它们编一个下限。
+func quotaCooldownFloorOf(err error) *time.Duration {
+	pe, ok := errors.AsType[*sserelay.PayloadError](err)
+	if !ok {
+		return nil
+	}
+	return quotaCooldownFloor(pe.Code, pe.Type)
 }
 
 // failureFromStatus 是「状态码 → 归类档」的**唯一**映射（序 2–5 与序 1 的码表命中
@@ -313,33 +370,37 @@ func classifyStreamFailure(cause error) streamFailure {
 	// 序 1：流内错误载荷 —— 上游已明确表态。优先于客户端取消（序 1 竞态）：
 	// 上游语义权威高于客户端侧信号，归因不得被取消覆盖。
 	//
-	// **码优先于 status**（spec-inband-input-error-kind §5.2）：载荷带**已知码** ⇒
-	// 用码表换算出状态归类。码表是**两族**（spec-siwc-quota-error-semantics D2/D3），
-	// 两族的结论不同，别把这里读成"码表 = 输入内容类"：
+	// **码优先于 status**（spec-inband-input-error-kind §5.2）：载荷带**已知码/已知
+	// 类型** ⇒ 用码表换算出状态归类。唯一的查表入口是 sdkbridge 的
+	// `UpstreamStatusFrom`（`code` 查两族表，`typ` **只**查耗尽
+	// 族）。码表是**两族**（spec-siwc-quota-error-semantics D2/D3），两族的结论不同，
+	// 别把这里读成"码表 = 输入内容类"：
 	//   - **输入内容族** ⇒ 400/4xx ⇒ 不换号、不冷却（同一请求换任何账号都会同样失败）；
 	//   - **配额/限流族** ⇒ 429 ⇒ **换号照旧**：pipeline 的 429 分支先 Classify +
 	//     MarkResult 再继续 failover（与 5xx 在"换不换号"上等价）。状态与失败种类两项
 	//     都变了，事实口径是：客户端可见状态从 5xx/502 变成 429，事件 kind 从 5xx 变成
 	//     429 ⇒ 命中的是 `seed-429`（`internal/rule/engine.go`：throttle retry_after +
-	//     use_reset，`ResetAt` 缺失时兜底 **30s**，见 `internal/scheduler/sink.go`）而
-	//     不是 `seed-5xx`（open **10m**）。**已知取舍**：配额耗尽的账号重拨频率因此从
-	//     10m 档升到 30s 档（配额恢复前会多打几次上游）；把 `ResetAt` 喂进这条路径属于
-	//     后续切片 `B3`，本切片不做。
+	//     use_reset）。相对冷却 = **max(规则档位, `quotaCooldownFloor` 给出的下限)**：
+	//     耗尽族（额度用完，30s 内不会恢复）带 **10m** 下限，普通限流码不带 ⇒ 仍是
+	//     `seed-429` 的 30s 兜底。下限经 `Health.Throttle(ttl)` 的相对 TTL 通道生效，
+	//     `ResetAt` 保持 nil ⇒ 异步额度补拉（`sink.go` 的 `use_reset && ResetAt == nil`
+	//     那一支）照旧能把真实 reset 时刻补进来。
 	//
-	// 码未知/缺失 ⇒ 维持 5xx + 状态 0 并**直接返回**，绝不回落 statusOf（未知即
+	// 码与类型都未知 ⇒ 维持 5xx + 状态 0 并**直接返回**，绝不回落 statusOf（未知即
 	// "上游坏了"，保留换号）。状态只经 failureFromStatus 这一张表，不在本函数里另写
 	// switch。
 	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
-		if status, hit := sdkbridge.UpstreamCodeStatus(pe.Code); hit {
+		if status, hit := sdkbridge.UpstreamStatusFrom(pe.Code, pe.Type); hit {
 			f := failureFromStatus(status)
 			f.Message = msg
+			f.CooldownFloor = quotaCooldownFloor(pe.Code, pe.Type)
 			return f
 		}
 		return streamFailure{ET: domain.Err5xx, Kind: rule.Kind5xx, Message: msg}
 	}
-	// 序 2–5：状态驱动。PayloadError.Type 不可靠（`{"type":"error","code":
-	// "invalid_request_error"}` 会退化成字面量 "error"，真类别在未捕获的 code
-	// 里）⇒ 按 error.type 分档不可行，只能按 status。
+	// 序 2–5：状态驱动。`PayloadError.Type` 不能单独用来**分档**（`{"type":"error",
+	// "code":"invalid_request_error"}` 会退化成字面量 "error"，真类别在 code 里）——序 1
+	// 的 `typ` 回退只查一张已知表（耗尽族），未命中即回落到这里的状态驱动，不是分档。
 	f := failureFromStatus(statusOf(cause))
 	f.Message = msg
 	return f
@@ -352,7 +413,12 @@ func streamFailureHealth(f streamFailure) *AttemptHealthEvent {
 	if f.Kind == 0 {
 		return nil
 	}
-	return &AttemptHealthEvent{Kind: f.Kind, Status: f.Status, ErrorMessage: f.Message}
+	return &AttemptHealthEvent{
+		Kind:          f.Kind,
+		Status:        f.Status,
+		ErrorMessage:  f.Message,
+		CooldownFloor: cooldownFloorValue(f.CooldownFloor),
+	}
 }
 
 // timeoutHealth 冷却条件（§5）：timeout **仅在本轮零业务帧**时携带健康事件。

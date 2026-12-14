@@ -73,6 +73,16 @@ func (s *LatchSink) Throttle(ev rule.Event, th domain.ThrottleAction) error {
 		} else {
 			ttl = 30 * time.Second
 		}
+		// 相对冷却下限（`rule.Event.CooldownFloor`）：只抬高**相对 TTL**，两条既有
+		// 口径都不动——`ResetAt` 非 nil 时上游给了真实截止，以它为准；`Open` 档位的
+		// 时长由规则声明（与额度窗口无关）。
+		//
+		// 为什么下限只能挂在相对通道上：绝对时刻需要一套时钟，而健康面只有自己的
+		// 那一套（`currentMs()`，测试可注入）。在调用方换算 until 会让"事件构造时刻"
+		// 与"健康判决时刻"分叉。
+		if resetUntil == nil && ev.CooldownFloor > ttl {
+			ttl = ev.CooldownFloor
+		}
 	default:
 		return nil
 	}

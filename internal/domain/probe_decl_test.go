@@ -15,16 +15,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestUpstreamDeclClassTable 逐行钉住 UpstreamDecl 的 15 条优先序（首中即定）。
+// TestUpstreamDeclClassTable 逐行钉住 UpstreamDecl 的 16 条优先序（首中即定）。
 //
 // 每一行都对应一个「做错就静默漂一格」的具体错误：
-//   - 序 5–8 被挪到序 9 之后 ⇒ A15/A16/A17 红（族键被时间界改写）；
-//   - 序 9 漏掉 `Declared || Status != 200` ⇒ A9 的对照（B21）失去保护，
+//   - 序 5–9 被挪到序 10 之后 ⇒ A15/A16/A17 红（族键被时间界改写）；
+//   - 序 10 漏掉 `Declared || Status != 200` ⇒ A9 的对照（B21）失去保护，
 //     成功体上的 Retry-After 会把「无可用输出」改写成限流；
-//   - 序 10 被挪到序 11 的裸声明半边之后 ⇒ A24 红（429 + 未识别声明会被改写成
+//   - 序 11 被挪到序 12 的裸声明半边之后 ⇒ A24 红（429 + 未识别声明会被改写成
 //     upstream error/false）；
-//   - 序 11 的族键半边被挪到序 10 之后 ⇒ A25 红（429 + server_error 被写成限流）；
-//   - 序 9 被收紧成 `Status > 499` ⇒ A26 红（`400 + 时间界` 回落成 rejected/false）；
+//   - 序 12 的族键半边被挪到序 11 之后 ⇒ A25 红（429 + server_error 被写成限流）；
+//   - 序 10 被收紧成 `Status > 499` ⇒ A26 红（`400 + 时间界` 回落成 rejected/false）；
 //   - 容量族被挪回请求族之后 ⇒ 两行同时红：`siwc-quota-code-beats-generic-request-type`
 //     （配额码自带 `type:"invalid_request_error"` 时被泛型类型抢走）与
 //     `capacity-type-beats-request-code`（D6 的反例：结论从 rejected 翻成 rate-limited
@@ -92,6 +92,17 @@ func TestUpstreamDeclClassTable(t *testing.T) {
 		{"siwc-quota-code-beats-generic-request-type", UpstreamDecl{Status: 200, Declared: true,
 			Code: "subscription_sharing_usage_limit_exceeded", Type: "invalid_request_error"},
 			DeclRateLimited, ProbeErrorUpstreamRateLimit, ProbeConditionStatusUnknown},
+		// `usage_limit_reached` 是 ChatGPT 计划额度用尽：与 SDK 配额族同源，因此
+		// **数据面归因 429** 与**探测归类 rate-limited/unknown** 必须两面同时成立。
+		{"usage-limit-reached-is-capacity", UpstreamDecl{Status: 200, Declared: true,
+			Code: "usage_limit_reached", Type: "invalid_request_error"},
+			DeclRateLimited, ProbeErrorUpstreamRateLimit, ProbeConditionStatusUnknown},
+		// 计划未含该模型：**独立分类**。不是限流（重试不会变，文案也不得说
+		// `rate limited`），也不是「请求被拒」（上游拒的是计划，不是这一次请求）。
+		// 上游实测同样把它包在泛型 `type:"invalid_request_error"` 里 ⇒ 族序必须前移。
+		{"usage-not-included-is-a-plan-fact", UpstreamDecl{Status: 200, Declared: true,
+			Code: "usage_not_included", Type: "invalid_request_error"},
+			DeclNotIncluded, ProbeErrorUpstreamNotIncluded, ProbeConditionStatusUnknown},
 		// D6 的**已知副作用留档**（反例，不是漂移）：`familyHit` 两侧都认 `Type`，
 		// 容量族的 `rate_limit_error` 盖过请求族的具体内容码 ⇒ 结论从 rejected 翻成
 		// rate-limited。本仓接受该方向（类型是上游自报的限流事实，且结论更不严厉）；
@@ -110,16 +121,16 @@ func TestUpstreamDeclClassTable(t *testing.T) {
 		{"declaration-without-status-is-transport", UpstreamDecl{Declared: true,
 			Type: "authentication_error"},
 			DeclTransport, ProbeErrorRequestFailed, ProbeConditionStatusUnknown},
-		// 序 10 先于序 11 的**裸声明**半边：429 的限流事实不得被无族键的声明
+		// 序 11 先于序 12 的**裸声明**半边：429 的限流事实不得被无族键的声明
 		// 覆盖（信息更少的 429 body 不该得到更严厉的 upstream error/false）。
 		{"429-beats-bare-declaration", UpstreamDecl{Status: 429, Declared: true, Code: "some_unknown_code"},
 			DeclRateLimited, ProbeErrorUpstreamRateLimit, ProbeConditionStatusUnknown},
-		// 序 11 的**族键**半边仍先于序 10：已识别的端点故障族盖过 429。
+		// 序 12 的**族键**半边仍先于序 11：已识别的端点故障族盖过 429。
 		{"server-family-beats-429", UpstreamDecl{Status: 429, Declared: true, Type: "server_error"},
 			DeclUpstream, ProbeErrorUpstream, ProbeConditionStatusFalse},
-		// A26：序 9 覆盖 4xx——`400 + 时间界`（无声明、无族键）是「稍后再试」，
+		// A26：序 10 覆盖 4xx——`400 + 时间界`（无声明、无族键）是「稍后再试」，
 		// 不是请求被拒。这是本表**唯一方向为放松**的回归保护：把它误收紧成
-		// `Status > 499` 会让这一行回落成序 12 的 rejected/false，而 A 表其余
+		// `Status > 499` 会让这一行回落成序 13 的 rejected/false，而 A 表其余
 		// 各行全都不会红。302/401/404 仍由序 2/3/4 先命中（A20/A10/A12）。
 		{"4xx-with-time-bound-is-transient", UpstreamDecl{Status: 400, RetryAfter: true},
 			DeclRateLimited, ProbeErrorUpstreamRateLimit, ProbeConditionStatusUnknown},
@@ -127,7 +138,7 @@ func TestUpstreamDeclClassTable(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.wantClass, tc.decl.Class(), "分类必须按 15 条优先序首中即定")
+			require.Equal(t, tc.wantClass, tc.decl.Class(), "分类必须按 16 条优先序首中即定")
 			require.Equal(t, tc.wantError, tc.decl.ProbeError(),
 				"ProbeError 是 class → 固定文案的唯一投影")
 			if tc.availability != "" {
@@ -149,7 +160,7 @@ func TestUpstreamDeclClassTable(t *testing.T) {
 var declFamilyKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`)
 
 // TestUpstreamDeclFamilyTables 是**族表自检**：解析 probe_decl.go 的包级
-// `map[string]struct{}` 字面量，断言族总数恰 5、每族至少一个键、键均为小写
+// `map[string]struct{}` 字面量，断言族总数恰 6、每族至少一个键、键均为小写
 // snake、族内与跨族都无重复。
 //
 // 为什么枚举源码：族表是「唯一 exact-match 清单」，行内重复会让分类依赖 map
@@ -157,7 +168,7 @@ var declFamilyKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`)
 // 份表做对照没有意义——要钉的是被上线的那个文件本身。
 func TestUpstreamDeclFamilyTables(t *testing.T) {
 	tables := declFamilyTables(t)
-	require.Len(t, tables, 5, "族表恰 5 个（容量/凭据/端点/请求/端故障）")
+	require.Len(t, tables, 6, "族表恰 6 个（容量/凭据/端点/请求/端故障/计划未含）")
 
 	owner := make(map[string]string, 32)
 	for name, keys := range tables {
@@ -174,10 +185,10 @@ func TestUpstreamDeclFamilyTables(t *testing.T) {
 		}
 	}
 
-	// 全部 28 个族键的落位（spec §3 D1 的族表逐字）：这是族表的**全量** pin，
+	// 全部 29 个族键的落位（spec §3 D1 的族表逐字）：这是族表的**全量** pin，
 	// 任何键被搬到别的族、被删、或被改名都会在此报红。行为面（键命中后的分类）
 	// 由 TestUpstreamDeclClassTable 覆盖。
-	require.Len(t, owner, 28, "族键总数恰 28（11 容量 + 5 凭据 + 4 端点 + 5 请求 + 3 端故障）")
+	require.Len(t, owner, 29, "族键总数恰 29（11 容量 + 5 凭据 + 4 端点 + 5 请求 + 3 端故障 + 1 计划未含族）")
 	for _, want := range []struct {
 		key    string
 		family string
@@ -191,7 +202,7 @@ func TestUpstreamDeclFamilyTables(t *testing.T) {
 		{"server_is_overloaded", "declCapacityCodes"},
 		{"insufficient_quota", "declCapacityCodes"},
 		{"billing_hard_limit_reached", "declCapacityCodes"},
-		{"usage_not_included", "declCapacityCodes"},
+		{"usage_limit_reached", "declCapacityCodes"},
 		{"subscription_sharing_usage_limit_exceeded", "declCapacityCodes"},
 		{"authentication_error", "declCredentialCodes"},
 		{"invalid_api_key", "declCredentialCodes"},
@@ -210,6 +221,7 @@ func TestUpstreamDeclFamilyTables(t *testing.T) {
 		{"server_error", "declServerCodes"},
 		{"api_error", "declServerCodes"},
 		{"internal_error", "declServerCodes"},
+		{"usage_not_included", "declNotIncludedCodes"},
 	} {
 		require.Equal(t, want.family, owner[want.key], "族键 %q 必须落在 %s", want.key, want.family)
 	}
@@ -222,7 +234,7 @@ func declFamilyTables(t *testing.T) map[string][]string {
 	f, err := parser.ParseFile(token.NewFileSet(), "probe_decl.go", nil, 0)
 	require.NoError(t, err, "probe_decl.go 必须可解析（本用例与被测文件同目录）")
 
-	tables := make(map[string][]string, 5)
+	tables := make(map[string][]string, 6)
 	ast.Inspect(f, func(n ast.Node) bool {
 		spec, ok := n.(*ast.ValueSpec)
 		if !ok {

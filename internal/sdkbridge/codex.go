@@ -196,9 +196,19 @@ type codexEntry struct {
 	owner [16]byte
 	// clients 本条目私有的 HTTPClient 桶（出口 × responses 传输）。**只由 ClientTable
 	// 在表锁内访问**——条目一旦离开表就不可达，迟到写入自然落空。
-	clients   map[clientKey]*codexsdk.HTTPClient
-	expiresAt atomic.Pointer[time.Time]
-	reported  atomic.Bool
+	clients map[clientKey]*codexsdk.HTTPClient
+	// firstFrameGuard 该条目的 HTTPClient 是否打开 **首帧守卫**（SDK 侧 opt-in）。
+	//
+	// 只有 siwc 打开，且**唯一置位点**在 `buildSIWCAuth`（凭据类型在那里已经定了）：
+	// 守卫读的是上游在"200 之后、任何内容帧之前"发来的失败声明——siwc 平台面的
+	// 真实形态就是先一帧 `event: error` / `response.failed` 再断流，而它的状态码
+	// 语义（429 配额 / 判死）必须与已提交面同结论。codex 面不透传上游帧（没有这条
+	// 数据），而 WS 臂**不得**装（预读会先把 `done` 置真、让 1009 惰性回退永久失效，
+	// 回退是整请求重发、无法 exactly-once 回放已交付帧）。条目一旦发布，本字段只读
+	// （与 auth 同批定型，见 entryFor 的构造闭包）。
+	firstFrameGuard bool
+	expiresAt       atomic.Pointer[time.Time]
+	reported        atomic.Bool
 	// usage 额度快照缓存（GetUsageSnapshot 5min TTL）+ 失败冷却起点
 	// （60s——gate Major 2）：重建（sig 变化）随新条目一并清除；usageErr 只存
 	// 分类哨兵（ErrAuthExpired/ErrUpstream/ErrUsageStale），不缓存错误体。
@@ -650,7 +660,7 @@ func (a *Codex) clientForEntry(e *codexEntry, eg *egress.Client, transport domai
 func (a *Codex) clientOnEgress(e *codexEntry, eg *egress.Client, transport domain.CodexResponsesTransport) *codexsdk.HTTPClient {
 	key := clientKey{proxy: egressDigest(eg), transport: transport.Key()}
 	return a.clients.Client(e, key, func() *codexsdk.HTTPClient {
-		return codexsdk.NewHTTPClient(e.auth,
+		c := codexsdk.NewHTTPClient(e.auth,
 			// 出口 transport（spec §4.6）：eg 恒非 nil（resolveEgress 保证），用该出口
 			// 的 Codex 底座（关闭自动压缩的独立连接池，egressCodexTransport）。底座是
 			// 裸 client（`Transport == nil`）时 WithTransport(nil) 等价于"不加
@@ -671,6 +681,13 @@ func (a *Codex) clientOnEgress(e *codexEntry, eg *egress.Client, transport domai
 			// 连接不在等待、不计时；取用时才开始算。
 			codexsdk.WithWSConnCache(a.wsCache),
 		)
+		// 首帧守卫（SDK 侧 opt-in，默认关闭）：开关只由条目的 `firstFrameGuard`
+		// 决定，而它只由 `buildSIWCAuth` 置位 ⇒ 作用域恒等于「siwc 凭据」，这里的
+		// 第二个判据不存在（不在客户端构造面重复判凭据类型，否则就有两处开关）。
+		if e.firstFrameGuard {
+			c.EnableFirstFrameGuard()
+		}
+		return c
 	})
 }
 

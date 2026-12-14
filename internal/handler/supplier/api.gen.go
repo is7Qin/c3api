@@ -40,6 +40,7 @@ const (
 
 // Defines values for AccountUsageItemUpstreamError.
 const (
+	AccountIneligible   AccountUsageItemUpstreamError = "account_ineligible"
 	AuthExpired         AccountUsageItemUpstreamError = "auth_expired"
 	Unsupported         AccountUsageItemUpstreamError = "unsupported"
 	UpstreamUnavailable AccountUsageItemUpstreamError = "upstream_unavailable"
@@ -456,11 +457,11 @@ type AccountUsageItem struct {
 	Gateway  UsageGatewayStats   `json:"gateway"`
 	Upstream *CodexUsageSnapshot `json:"upstream"`
 
-	// UpstreamError 上游快照失败分类。判定序（自上而下首中即定）：① 该账号没有可用凭据（api_key / custom / responses-special 等无 ext 行的非 codex 账号，`AccountUsageCredential` 返回 nil）或额度快照源未装配 ⇒ `null`（双 null）；② 已冻结（failed_at 置位）⇒ 按 `failure_source`：`sdk` ⇒ `auth_expired`（凭据失效），`rule` / 空（规则引擎判死，凭据未必失效）⇒ `null`，**不标**；③ 未冻结、**有凭据条目**、但凭据类型没有上游额度面（`HasUsageFace()` == false）⇒ `unsupported`——额度端点 `wham/usage` 只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，故**不发上游请求**；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`，凭据 fatal 类 ⇒ `auth_expired`，其余网络/5xx 类 ⇒ `upstream_unavailable`。不变量**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后标记由 `failure_source` 决定，见 ②）
+	// UpstreamError 上游快照失败分类。判定序（自上而下首中即定）：① 该账号没有可用凭据（api_key / custom / responses-special 等无 ext 行的非 codex 账号，`AccountUsageCredential` 返回 nil）或额度快照源未装配 ⇒ `null`（双 null）；② 已冻结（failed_at 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ `null`，**不标**——三者是三种不同的运维事实，**不得合并**；③ 未冻结、**有凭据条目**、但凭据类型没有上游额度面（`HasUsageFace()` == false）⇒ `unsupported`——额度端点 `wham/usage` 只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，故**不发上游请求**；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`，凭据 fatal 类 ⇒ `auth_expired`，其余网络/5xx 类 ⇒ `upstream_unavailable`。不变量**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后标记由 `failure_source` 决定，见 ②）
 	UpstreamError *AccountUsageItemUpstreamError `json:"upstream_error"`
 }
 
-// AccountUsageItemUpstreamError 上游快照失败分类。判定序（自上而下首中即定）：① 该账号没有可用凭据（api_key / custom / responses-special 等无 ext 行的非 codex 账号，`AccountUsageCredential` 返回 nil）或额度快照源未装配 ⇒ `null`（双 null）；② 已冻结（failed_at 置位）⇒ 按 `failure_source`：`sdk` ⇒ `auth_expired`（凭据失效），`rule` / 空（规则引擎判死，凭据未必失效）⇒ `null`，**不标**；③ 未冻结、**有凭据条目**、但凭据类型没有上游额度面（`HasUsageFace()` == false）⇒ `unsupported`——额度端点 `wham/usage` 只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，故**不发上游请求**；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`，凭据 fatal 类 ⇒ `auth_expired`，其余网络/5xx 类 ⇒ `upstream_unavailable`。不变量**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后标记由 `failure_source` 决定，见 ②）
+// AccountUsageItemUpstreamError 上游快照失败分类。判定序（自上而下首中即定）：① 该账号没有可用凭据（api_key / custom / responses-special 等无 ext 行的非 codex 账号，`AccountUsageCredential` 返回 nil）或额度快照源未装配 ⇒ `null`（双 null）；② 已冻结（failed_at 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ `null`，**不标**——三者是三种不同的运维事实，**不得合并**；③ 未冻结、**有凭据条目**、但凭据类型没有上游额度面（`HasUsageFace()` == false）⇒ `unsupported`——额度端点 `wham/usage` 只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，故**不发上游请求**；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`，凭据 fatal 类 ⇒ `auth_expired`，其余网络/5xx 类 ⇒ `upstream_unavailable`。不变量**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后标记由 `failure_source` 决定，见 ②）
 type AccountUsageItemUpstreamError string
 
 // AccountView defines model for AccountView.

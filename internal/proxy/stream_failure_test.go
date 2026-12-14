@@ -12,12 +12,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
+	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
@@ -128,10 +130,21 @@ func TestClassifyPayloadFailure(t *testing.T) {
 	})
 
 	t.Run("未知码 ⇒ 0/5xx/5xx（未命中码表即上游坏了）", func(t *testing.T) {
-		f := classifyStreamFailure(&sserelay.PayloadError{Message: inbandOverloadMsg, Code: "usage_limit_reached"})
-		require.Equal(t, domain.Err5xx, f.ET, "账号/用量类码不在本切片范围内")
+		f := classifyStreamFailure(&sserelay.PayloadError{Message: inbandOverloadMsg, Code: "some_unknown_code"})
+		require.Equal(t, domain.Err5xx, f.ET, "表外码维持 BASE 口径：上游坏了 + 保留换号")
 		require.Equal(t, rule.Kind5xx, f.Kind)
 		require.Zero(t, f.Status)
+	})
+
+	// 计划额度耗尽的**已固化承载**：码在 `error.type`、`error.code` 为空。归因与冷却
+	// 下限都认它，否则这一族会继续被写成「上游坏了」（5xx/0）并拿 10m 的端点故障档。
+	t.Run("耗尽码落 error.type ⇒ 429 + 10m 相对下限", func(t *testing.T) {
+		f := classifyStreamFailure(&sserelay.PayloadError{Message: inbandOverloadMsg, Type: "usage_limit_reached"})
+		require.Equal(t, domain.Err429, f.ET)
+		require.Equal(t, rule.Kind429, f.Kind)
+		require.Equal(t, http.StatusTooManyRequests, f.Status)
+		require.NotNil(t, f.CooldownFloor, "耗尽族必须带相对冷却下限")
+		require.Equal(t, 10*time.Minute, *f.CooldownFloor)
 	})
 
 	t.Run("码缺失 + 状态载体(503) ⇒ 仍 0/5xx（不回落 statusOf）", func(t *testing.T) {
@@ -183,10 +196,29 @@ func TestUpstreamStatusOf(t *testing.T) {
 
 	t.Run("载荷无码/未知码 ⇒ 回落 statusOf", func(t *testing.T) {
 		require.Zero(t, upstreamStatusOf(&sserelay.PayloadError{Message: "m"}), "无码载荷没有 StatusCode ⇒ 0")
-		require.Zero(t, upstreamStatusOf(&sserelay.PayloadError{Message: "m", Code: "usage_limit_reached"}),
-			"未知码不在表里 ⇒ 落回 statusOf")
+		require.Zero(t, upstreamStatusOf(&sserelay.PayloadError{Message: "m", Code: "some_unknown_code"}),
+			"未知码不在任何表里 ⇒ 落回 statusOf")
 		require.Equal(t, http.StatusServiceUnavailable, upstreamStatusOf(statusCarryingPayload{err: errors.New("boom")}),
 			"回落路径确实在问 statusOf（载体给 503）")
+	})
+
+	// 耗尽族的**已固化承载**：码在 `error.type`、`error.code` 为空。只看 `code` 会把它
+	// 当未知码（未提交出口 502、已提交面 5xx），故 `typ` 回退只查耗尽族这一张已知表。
+	t.Run("耗尽码落 error.type ⇒ 429", func(t *testing.T) {
+		require.Equal(t, http.StatusTooManyRequests,
+			upstreamStatusOf(&sserelay.PayloadError{Message: "m", Type: "usage_limit_reached"}),
+			"耗尽族经 type 回退归 429（与 classifyStreamFailure 序 1 同源）")
+		require.Equal(t, http.StatusTooManyRequests,
+			upstreamStatusOf(&sserelay.PayloadError{Message: "m", Type: "Usage_Limit_Reached"}),
+			"大小写不敏感（判据在 SDK 的那张表里）")
+
+		// 反例：**普通限流码**落在 type 上**不**回退——`error.type` 不是可靠的分档源
+		// （`{"type":"error","code":"invalid_request_error"}` 会退化成字面量 "error"），
+		// 回退只覆盖有实证承载形状的耗尽族。这四码作为 `code` 时照旧 ⇒ 429（序 1）。
+		for _, typ := range []string{"rate_limit", "rate_limit_exceeded", "rate_limit_error", "too_many_requests"} {
+			require.Zero(t, upstreamStatusOf(&sserelay.PayloadError{Message: "m", Type: typ}),
+				"普通限流码 %q 不参与 type 回退 ⇒ 仍是 BASE 的 5xx/0 口径", typ)
+		}
 	})
 
 	t.Run("已知码 + 状态载体 ⇒ 码表状态优先", func(t *testing.T) {
@@ -295,6 +327,80 @@ func TestStreamFailureUncommittedQuotaStatus(t *testing.T) {
 	})
 }
 
+// typOnlyExhaustionFrame 是 `usage_limit_reached` 的**实证承载**：码在 `error.type`，
+// `error.code` 为空（spec §5.4）。它在流内失败面的结论必须与「码在 error.code」同档。
+const typOnlyExhaustionFrame = `data: {"type":"error","error":{"type":"usage_limit_reached","message":"` +
+	inbandQuotaMsg + `"}}` + "\n\n"
+
+// TestStreamFailureExhaustionFace 耗尽族的**两面连带**（spec §4 / V8 ⑤）：`typ` 承载的
+// 耗尽码在流内失败面 ⇒ ① `seed-429` 档（kind 429、文案 `rate limited`）②客户端
+// `Retry-After: 1` ③`err_logs.error_type=429` 且 `commit_state=upstream_responded`
+// ④该账号的 health 冷却目标 **≥ 10m**（相对下限，§5.3）。
+//
+// 为什么四段都要：①③ 是归因（429 而不是 5xx），② 是客户端可见的重试提示，④ 是
+// 「耗尽族不只是换个码，还要把该账号按 10m 档压住」——只有 ④ 能把「码表命中」与
+// 「冷却生效」连起来；`TestStreamFailureQuotaCode` 只管 ①，`sink_cooldown_floor_test.go`
+// 只管 ④ 的精确等值，本条钉住两者在**真 Proxy 入口**上同时成立。
+func TestStreamFailureExhaustionFace(t *testing.T) {
+	// ① 判据面：typ 承载 ⇒ 与 code 承载同结论（`UpstreamStatusFrom` 的 typ 只查耗尽族）。
+	f := classifyStreamFailure(&sserelay.PayloadError{Message: inbandQuotaMsg, Type: "usage_limit_reached"})
+	require.Equal(t, domain.Err429, f.ET, "typ 承载的耗尽码同样归 429")
+	require.Equal(t, rule.Kind429, f.Kind, "⇒ seed-429 档（不是 5xx）")
+	require.Equal(t, http.StatusTooManyRequests, f.Status)
+
+	// ②~④ 真 Proxy 入口：两个候选账号 ⇒ 顺带钉住 429 换号照旧。
+	testHealthSink.reset()
+	hr := newHealthReadback(t)
+	up, u := newCodexScriptUpstream(t, typOnlyExhaustionFrame)
+	store := &captureLogStore{}
+	p, _ := newTestCodexRespProxy(t, credential.TypeCodexPAT,
+		map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-10"), 20: codexPATExt(20, "pat-20")},
+		up.URL, nil, nil, store)
+	srv := httptest.NewServer(AIRouter(p))
+	defer srv.Close()
+
+	resp := postResponses(t, srv, `{"model":"gpt-4o","input":"hi","stream":true}`)
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusTooManyRequests, resp.StatusCode,
+		"typ 承载的耗尽码 ⇒ 客户端 429；body=%q", body)
+	require.Equal(t, "1", resp.Header.Get("Retry-After"),
+		"429 且无上游头 ⇒ fallback 1（applyPassthroughHeader 的既有语义）")
+	require.Equal(t, 2, u.attempts(), "429 ⇒ 换号照旧（两跳都被尝试）")
+
+	// ③ 落库面：错误明细一行、归因 429、提交态 upstream_responded（200 已到、零业务帧）。
+	require.NoError(t, p.rec.Close(context.Background()))
+	waitStoreLogs(t, store, 1)
+	rows := storeRows(store)
+	row := inbandErrRow(t, rows)
+	require.Equal(t, domain.Err429, row.ErrorType)
+	require.Equal(t, http.StatusTooManyRequests, row.StatusCode)
+	require.NotNil(t, row.CommitState)
+	require.Equal(t, CommitUpstreamResponded.String(), *row.CommitState,
+		"上游 200 已到、零业务帧 ⇒ upstream_responded")
+
+	// ④ 健康面：两个失败账号都按「不低于 10m」冷却（相对下限只延长，不缩短）。
+	p.sched.FlushRules()
+	floor := 10*time.Minute - 5*time.Second // 允许时钟抖动，不允许量级偏差
+	for _, accountID := range []int64{10, 20} {
+		states := hr.statesFor(t, accountID)
+		require.Len(t, states, 1, "账号 %d 必须有一条 health 记录", accountID)
+		for key, st := range states {
+			require.Equal(t, scheduler.StateRetryAfter, st, "账号 %d 进冷却（RetryAfter 档）", accountID)
+			require.NotEmpty(t, key.Quality)
+		}
+		for key, e := range hr.h.View() {
+			if key.AccountID != accountID {
+				continue
+			}
+			until := time.UnixMilli(e.ExpiresAt)
+			require.GreaterOrEqualf(t, until.Sub(time.Now()), floor,
+				"耗尽族冷却目标必须 ≥10m（实际 %s）", until.Sub(time.Now()))
+		}
+	}
+}
+
 // TestStreamFailureHealth 归因 → 健康事件：kind/status/message 单一口径；不投递
 // 健康（Kind 零值，序 0c）⇒ nil。
 func TestStreamFailureHealth(t *testing.T) {
@@ -365,4 +471,39 @@ func TestUserFacingFailureMessage(t *testing.T) {
 	payload := &sserelay.PayloadError{Type: "server_error", Message: inbandOverloadMsg}
 	require.Equal(t, inbandOverloadMsg, *userFacingFailureMessage(domain.Err5xx, payload))
 	require.Nil(t, userFacingFailureMessage(domain.Err5xx, nil), "无原因 ⇒ NULL")
+}
+
+// TestQuotaCooldownFloor 相对冷却下限的**唯一判据**（§5.3）：耗尽族 ⇒ 10m，普通限流码
+// 与空码 ⇒ nil（规则档位说了算，仍是 `seed-429` 的 30s 兜底）。
+//
+// 两族的分界由 SDK 的耗尽族枚举回答（`sdkbridge.IsQuotaExhaustion`），宿主不持有码集：
+// 这条用例因此同时是「下限不会误伤普通限流」与「宿主没偷偷复制一份码表」的证据——
+// 把 `quotaCooldownFloor` 换成自己的码集，SDK 那边扩码时这里会先红。
+func TestQuotaCooldownFloor(t *testing.T) {
+	exhausted := sdkbridge.QuotaExhaustionCodes()
+	require.NotEmpty(t, exhausted, "耗尽族枚举必须可遍历（跨仓门禁与本用例都靠它）")
+
+	for _, code := range exhausted {
+		floor := quotaCooldownFloor(code, "")
+		require.NotNil(t, floor, "耗尽码 %q 必须带下限", code)
+		require.Equal(t, 10*time.Minute, *floor, "耗尽码 %q 的下限是 10m", code)
+	}
+
+	// 普通限流四码：**不是**耗尽族 ⇒ 无下限（30s 兜底是对的，它们通常秒级恢复）。
+	for _, code := range []string{"rate_limit", "rate_limit_exceeded", "rate_limit_error", "too_many_requests"} {
+		require.Nil(t, quotaCooldownFloor(code, ""), "普通限流码 %q 不加重限：它确实是瞬态的", code)
+	}
+
+	require.Nil(t, quotaCooldownFloor("", ""), "空码 ⇒ 无下限（不猜）")
+	require.Nil(t, quotaCooldownFloor("some_unknown_code", "error"), "表外码 ⇒ 无下限")
+
+	// typ 通道与归因同源：码在 error.type 时同样要下限。
+	require.Equal(t, 10*time.Minute, *quotaCooldownFloor("", "usage_limit_reached"),
+		"耗尽码落 error.type 时同样带下限（与 UpstreamStatusFrom 的 typ 回退同源）")
+	require.Nil(t, quotaCooldownFloor("", "rate_limit_error"), "普通限流码在 type 上不触发下限")
+
+	// 未提交出口的取值器：非载荷错误（传输层失败 / 真实 429 响应无载荷码）⇒ nil。
+	require.Nil(t, quotaCooldownFloorOf(errors.New("connection reset")), "非载荷错误没有码这个事实")
+	require.Equal(t, 10*time.Minute, *quotaCooldownFloorOf(&sserelay.PayloadError{Type: "insufficient_quota"}),
+		"错误链上的载荷照常取下限")
 }

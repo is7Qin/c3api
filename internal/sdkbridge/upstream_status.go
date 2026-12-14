@@ -19,15 +19,64 @@ import (
 // 副本**——网关侧（`internal/proxy`）也只经这里查表，不 import SDK
 // （`boundary_gate_test.go` 的边界门：非测试文件里唯一允许 import SDK 的包是本包）。
 //
-// **冷却时长不在本表的语义里**（本表只回答"码 → 等价状态"）：码表只吃 `error.code`，
-// 永远产生不了 `ResetAt`；宿主的实际口径是 429 ⇒ `seed-429`（throttle retry_after +
-// use_reset，无 `ResetAt` ⇒ 兜底 **30s**）vs 5xx ⇒ `seed-5xx`（open **10m**），
-// 细节见 `internal/proxy/stream_failure.go` 的配额族段。
+// **冷却时长不在本表的语义里**（本表只回答"码 → 等价状态"）：码表只吃
+// `error.code` / `error.type`，永远产生不了 `ResetAt`；宿主的实际口径是
+// 429 ⇒ `seed-429`（throttle retry_after + use_reset，相对冷却 = max(规则档位,
+// **耗尽族 10m 下限**)，`ResetAt` 仍为 nil ⇒ 异步额度补拉照旧生效）vs
+// 5xx ⇒ `seed-5xx`（open **10m**），细节见 `internal/proxy/stream_failure.go` 的
+// `quotaCooldownFloor` 与 `internal/scheduler/sink.go` 的下限分支。
 //
 // 返回 `(0, false)` 表示"这个码不在任何表里"（含空码）：调用方必须退回 BASE 行为
 // （未提交出口 `statusOf`、已提交归因 5xx + 状态 0），**不得**把 0 当成状态码写出去。
 func UpstreamCodeStatus(code string) (int, bool) {
 	return codexsdk.UpstreamStatusForCode(code)
+}
+
+// UpstreamStatusFrom 是「上游错误载荷 → HTTP 等价状态」的**唯一归因入口**：
+// `code` 查两张既有表（输入族 400 / 配额族 429），`typ` **只查耗尽族**。
+//
+// 为什么要看 `typ`：`usage_limit_reached` 这类聊天计划额度码由上游放在
+// `error.type` 里（`error.code` 为空），只看 `code` 就会把它当未知码 ⇒ 未提交出口
+// 落 502、已提交面归 5xx。两处消费（未提交出口的状态折算与已提交流的序 1 归类）
+// 都走本函数，所以同一个上游事实不会在两面给出不同结论。
+//
+// 为什么 `typ` **只查耗尽族**、不是整个配额族：① `PayloadError.Type` 不可靠
+// （`{"type":"error","code":"invalid_request_error"}` 会退化成字面量 `"error"`，
+// 真类别在 `code` 里）⇒ 不能按 `Type` **分档**；② 只有耗尽族有「码落在 `error.type`
+// 且 `error.code` 为空」的实证，普通限流族没有；③ 扩大回退会改写既有能力边界：
+// `internal/proxy/stream_failure_contract_test.go` 钉住「`data:` 内的 `status` 不
+// 参与归因 ⇒ 5xx」，其夹具的 `error.type` 正是普通限流族的 `rate_limit_error`，
+// 把整个配额族纳入回退会让它翻成 429。这不与「按 `error.type` 分档不可行」冲突：
+// 本函数只做**查一张已知表**，未命中即回落到状态驱动，不构成分档。
+//
+// 命中耗尽族后的状态取码表里该码**自己的**等价状态（不在这里写 429 字面量——那是
+// 第二份「码 → 状态」映射）；码表若给出 `ok=false`（耗尽族与配额族不再相交）就退回
+// 未命中，绝不猜。
+func UpstreamStatusFrom(code, typ string) (int, bool) {
+	if status, ok := codexsdk.UpstreamStatusForCode(code); ok {
+		return status, true
+	}
+	if typ != "" && codexsdk.IsQuotaExhaustion(typ) {
+		return codexsdk.UpstreamStatusForCode(typ)
+	}
+	return 0, false
+}
+
+// QuotaExhaustionCodes 返回**耗尽族**的键集副本（SDK `QuotaExhaustionCodes` 的转发，
+// 字典序）。耗尽族 ⊂ 配额族：普通限流码不在其中。
+//
+// 唯一用途是让「哪些码算耗尽」只有一份事实源：数据面归因（`UpstreamStatusFrom` 的
+// `typ` 回退）与冷却下限（`internal/proxy` 的 `quotaCooldownFloor`）都经这里，宿主
+// 不自建码集。测试用它钉族划分，生产用它判断下限是否需要加。
+func QuotaExhaustionCodes() []string {
+	return codexsdk.QuotaExhaustionCodes()
+}
+
+// IsQuotaExhaustion 报告该码是否属于耗尽族（大小写不敏感；空串恒 false）。
+//
+// 这是冷却下限的**唯一判据**（`internal/proxy` 不持有任何码集）。
+func IsQuotaExhaustion(code string) bool {
+	return codexsdk.IsQuotaExhaustion(code)
 }
 
 // QuotaCodes 返回配额/限流族的**键集副本**（SDK `QuotaStatusCodes` 的转发）。

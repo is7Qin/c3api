@@ -578,7 +578,11 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 			Model: sel.Model, ErrorMessage: lastErrMsg,
 		})
 		if punish {
-			p.sched.MarkResult(sel.AccountID, rule.Kind429, nil, code, lastErrMsg, sel.Model)
+			// 相对冷却下限随事件走（耗尽族 ⇒ 10m，见 `quotaCooldownFloorOf`）：本分支
+			// 只负责把"这次的码是什么"翻译成下限，是否真正延长冷却由规则命中后的
+			// typed sink 决定（规则说不罚 ⇒ 这里也什么都没发生）。
+			p.sched.MarkResultWithCooldownFloor(sel.AccountID, rule.Kind429, nil, code, lastErrMsg, sel.Model,
+				cooldownFloorValue(quotaCooldownFloorOf(callErr)))
 		}
 	} else if code >= 500 || code == 0 {
 		// 客户端取消已在函数开头拦下（code==0 && r.Context().Err() != nil）。

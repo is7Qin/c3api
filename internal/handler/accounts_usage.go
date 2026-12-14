@@ -117,7 +117,17 @@ func (h *AdminAPI) assembleUpstream(ctx context.Context, items []domain.AccountU
 				h.log.Warn("accounts usage: frozen-state lookup failed", logx.Int64("account_id", items[i].AccountID), logx.Error(ferr))
 			}
 			if ferr == nil && frozen {
-				if source == domain.FailureSourceSDK {
+				// 按来源分流（判定序第 2 步，唯一实现在这里）：
+				//   - ineligible ⇒ account_ineligible：「账号不满足资格」的正确处置是
+				//     换号/调计划/人工恢复，不是重登；报成 auth_expired 会让操作者反复
+				//     重登一个重登也不会恢复的账号；
+				//   - sdk ⇒ auth_expired（既有 Q2 行为，凭据确实可能失效）；
+				//   - rule / 空 ⇒ 不标（规则引擎判死，凭据未必失效）。
+				switch source {
+				case domain.FailureSourceIneligible:
+					e := domain.UpstreamErrorAccountIneligible
+					items[i].UpstreamError = &e
+				case domain.FailureSourceSDK:
 					e := domain.UpstreamErrorAuthExpired
 					items[i].UpstreamError = &e
 				}

@@ -107,7 +107,7 @@ func TestUsageFaceCodeParity(t *testing.T) {
 	})
 }
 
-// quotaFamilyExceptions 是「domain 容量族有、SDK 配额族**刻意**没有」的 4 条，每条
+// quotaFamilyExceptions 是「domain 容量族有、SDK 配额族**刻意**没有」的 3 条，每条
 // 写清「为什么不归 429」。字面量写在这里（不是从任一侧推导）——例外是要被评审的
 // 裁决，不是可计算的结果。
 var quotaFamilyExceptions = map[string]string{
@@ -118,11 +118,6 @@ var quotaFamilyExceptions = map[string]string{
 	"overloaded_error":          "真正的上游过载（端点故障），不是账号级限流",
 	"server_is_overloaded":      "同上：上游自报过载，归 429 会把端点故障写成限流",
 	"service_unavailable_error": "同上：服务不可用（端点故障），不是配额",
-	// 计划不包含该模型：既非限流也非请求错误。归 429 会把「这个计划不包含这个模型」
-	// 说成「稍后重试就能好的限流」——客户端看到 429 + 限流文案（可恢复的暗示），从而
-	// 对**不可恢复的计划/运营商问题**持续重试；而且换号也跑不了这个模型，反复换号同样
-	// 没有意义。**已知归类漂移**（spec B2 / §11 U4）：独立裁决，本切片不顺手改。
-	"usage_not_included": "计划不包含该模型；归 429 会说成「稍后重试就能好」的可恢复限流，且换号也跑不了这个模型",
 }
 
 // toSet 键集合（nil 安全——空切片得到空 map，供差集断言用）。

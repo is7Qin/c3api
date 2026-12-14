@@ -39,6 +39,10 @@
   （`codexEntry.expiresAt`，`atomic.Pointer[time.Time]`），`rotateWriteback` 只读槽；
   `WithOnAuthFatal` 与 codex 共用同一判死回调。字段分区（`oauth` 三列是 at/rt/expiry
   的运行时真值，`codex_identity.siwc` 子树是登录材料）只在本文件合并一次。
+  **首帧守卫只在这一支打开**（`e.firstFrameGuard = true` → `codex.go` 的
+  `clientOnEgress` 调 `EnableFirstFrameGuard()`）：平台面的「200 之后、内容帧之前」
+  错误声明必须在承诺 200 之前折成真实状态码；codex 面不透传上游帧（没有这条数据面
+  形状），WS 臂**不得**装（预读会先置 `done` 让 1009 惰性回退永久失效）。
 - **SIWC 登录面（`codex_siwc_login.go`）**：`CodexSIWCLogin` 只做 domain⇄SDK 翻译，
   协议决策（authorize URL 参数、回环回调校验、换码表单、再授权）全在 SDK：
   `Start` 生成 pending（**agent_name 固定 `c3api`**，生产端点常量由 SDK 默认值给出）、
@@ -82,15 +86,22 @@
   GenerateImageOnce 为 `response exceeds 8 MiB`。body 由 SDK 读取/关闭；调用方
   cap transport 保证对应上限（2 MiB / 8 MiB）。
 - **上游错误码 → HTTP 等价状态**（`upstream_status.go`，spec
-  `inband-input-error-kind` + `siwc-quota-error-semantics`）：
-  `UpstreamCodeStatus(code string) (int, bool)` 是 `codexsdk.UpstreamStatusForCode` 的
-  **唯一转发入口**。本包（以及 proxy）**禁止**持有任何码集副本、禁止自己写 status↔档位
-  的第二套映射——码表只有 SDK 里的一份，现在是**两族**
+  `inband-input-error-kind` + `siwc-quota-error-semantics` + `upstream-failure-faces`）：
+  `UpstreamStatusFrom(code, typ string) (int, bool)` 是「上游错误载荷 → HTTP 等价状态」的
+  **唯一归因入口**：`code` 查两张既有表，`typ` **只查耗尽族**（`usage_limit_reached` 的
+  实证承载就是 `error.type`，`error.code` 为空；把 `typ` 扩成全码表会把 `rate_limit_error`
+  之类静默升格成 429）。`UpstreamCodeStatus(code)` 保留为 `typ` 空载的旧名（薄包装，
+  签名与语义零变化）。本包（以及 proxy）**禁止**持有任何码集副本、禁止自己写 status↔
+  档位的第二套映射——码表只有 SDK 里的一份，现在是**两族**
   （`upstreamInputStatusCodes`：6 个输入内容类码 ⇒ 400；
-  `upstreamQuotaStatusCodes`：7 个配额/限流族码 ⇒ 429），网关只消费结论。
+  `upstreamQuotaStatusCodes`：**8** 个配额/限流族码 ⇒ 429，内含**耗尽族 4 码**），网关只
+  消费结论。
   `QuotaCodes() []string` 是同一张表配额族的**只读枚举转发**（排序副本），唯一消费者是
   `internal/domain` 的 `TestUsageFaceCodeParity`——双向一致门禁靠它遍历 SDK 侧，因此
   门禁本身**不需要** import `codexsdk`，`boundary_gate_test.go` 的白名单不变。
+  `QuotaExhaustionCodes() []string` / `IsQuotaExhaustion(code)` 转发 SDK 的**耗尽族子枚举**
+  （4 码；两组不交、并集 == `QuotaCodes()` 全集，由 SDK 侧分区用例钉住）。它同时驱动
+  「429 归因」与「相对冷却下限 10m」两件事——一个枚举两处消费，宿主不得自建码集。
   `ok=false` = 空码 / 未知码 / 任何不在表内的输入；**表内码的大小写变体照常命中**
   （SDK 侧只做 `strings.ToLower` 归一，别把 `ok=false` 读成「大小写不同就不命中」——
   但也**只有**大小写变体命中：`RateLimitExceeded` 归一成 `ratelimitexceeded`，与表内
@@ -131,6 +142,22 @@
 
 ## 最近变更
 
+- 2026-12（`upstream-failure-faces`）：
+  - `upstream_status.go` 新增 `UpstreamStatusFrom(code, typ)`、`QuotaExhaustionCodes()`、
+    `IsQuotaExhaustion()`（耗尽族 4 码，配额族 8 码）；`UpstreamCodeStatus` 成为
+    `typ` 空载的薄包装。
+  - `siwc_cred.go` 在 `buildSIWCAuth` 里给条目置 `firstFrameGuard = true`（**唯一置位
+    点**：凭据类型在那里已经定了），`codex.go` 的 `clientOnEgress` 据此对 SDK 客户端
+    调 `EnableFirstFrameGuard()`——平台面的「200 之后、内容帧之前」错误声明因此在
+    `StreamBodyCall` 处折成 typed error（配额族 ⇒ 429）而不是先承诺 200 再在正文里报错。
+    **只 HTTP 臂**：WS 臂不预读（惰性 1009 回退依赖 `done` 标志，且回退是整请求重发，
+    无法 exactly-once 回放已交付帧）；探测 seam（`stream_body_once.go`）不装守卫。
+  - `failure.go` 新增 `failureSourceOf(cause)`：`*AccountDisabledError` 且类别为
+    `AccountTerminalIneligible` ⇒ `domain.FailureSourceIneligible`，其余 ⇒
+    `domain.FailureSourceSDK`；CAS 与瞬时重试任务都用它（`failure_retry.go` 的
+    `failureRetryTask` 冻结来源，重试车道不再把新来源拍回 `sdk`）。
+  - 门禁：`TestFailureRetryFreezesFailureSource` / `TestFailureSourceOf` /
+    `TestQuotaExhaustionCodes` / `TestUpstreamStatusFrom`。
 - 2026-12（`siwc-quota-error-semantics`）：新增 `QuotaCodes()`（转发 SDK 配额族枚举，
   排序副本；唯一消费者是 `internal/domain` 的双向一致门禁）；`upstream_status.go` 的
   契约注释与本节从「输入内容类码 ⇒ 400」改为「输入族 400 + 配额族 429」。
@@ -170,5 +197,6 @@ go test ./internal/sdkbridge/ -run TestSDKImportsOnlyInBridge -count=1
 go test ./internal/sdkbridge/ -run TestStreamBodyOnce -count=1
 go test ./internal/sdkbridge/ -run 'TestGenerateImageOnce|TestSearchOnce|TestOneShot' -count=1
 go test ./internal/sdkbridge/ -run TestCodexEgressTransportNoAutoGzip -count=1
-go test ./internal/sdkbridge/ -run 'TestUpstreamCodeStatus' -count=1
+go test ./internal/sdkbridge/ -run 'TestUpstreamCodeStatus|TestUpstreamStatusFrom|TestQuotaExhaustionCodes' -count=1
+go test ./internal/sdkbridge/ -run 'TestFailureRetryFreezesFailureSource|TestFailureSourceOf' -count=1
 ```

@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"time"
 
+	codexsdk "github.com/is7Qin/codex-sdk"
+
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/identityfence"
@@ -198,6 +200,7 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 	}
 	accountID := event.AccountID
 	reason := domain.TruncateErrMsg(event.Cause.Error())
+	source := failureSourceOf(event.Cause)
 	// 来源版本 fail-closed：没有 K 或没有 E 就没有可施加的账号级事实。E 缺失会让
 	// CAS 的 E guard 恒假——该失效的账号永远失效不了（比误判更危险），故与 K 同级
 	// 在最前面拒绝，不留到 CAS 层去发现。
@@ -249,7 +252,7 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 				return fmt.Errorf("%w: account_id=%d source=%d current=%d",
 					ErrStaleFailureRevision, accountID, expectedRev, acct.IdentityRevision)
 			}
-			err = cs.FailAccountCAS(ctx, accountID, expectedRev, expectedEpoch, domain.FailureSourceSDK, time.Now(), reason)
+			err = cs.FailAccountCAS(ctx, accountID, expectedRev, expectedEpoch, source, time.Now(), reason)
 			if err != nil {
 				if errors.Is(err, storeerr.ErrStaleIdentityRevision) {
 					// CAS 被拒 = 身份已授权变更（旧判决作废）。此时**什么都没做**：
@@ -260,7 +263,11 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 				// fencing for fingerprint mismatch is handled via ErrCandidateFingerprintMismatch at retry time;
 				// transient errors -> enqueue retry for process lifetime, nonblocking.
 				if isTransientFailure(err) {
-					enqueueFailureRetry(deps, accountID, fp, expectedRev, expectedEpoch, reason)
+					// 来源必须与主链**同批冻结**：重试执行时会重读账号行，但对「这是
+					// 哪一类终止」的判断只能来自产生判决的那个错误值。丢掉它（重试
+					// 车道曾硬编码 FailureSourceSDK）会让资格类终止在落库后变成
+					// 「凭据失效」，额度面于是给出相反的处置建议。
+					enqueueFailureRetry(deps, accountID, fp, expectedRev, expectedEpoch, reason, source)
 				}
 				return err
 			}
@@ -310,6 +317,21 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 // 三枚身份哨兵按 canonical（identityfence）判等：本包的导出名只是它们的别名
 // （同一 error 值），所以这里写哪一侧都等价——写 canonical 是为了让"判据的主语"
 // 在源码上就看得出来，防止下一个人把别名换成本包自建 error 后判等静默漂移。
+// failureSourceOf 把 SDK 的终止类别投影成 `account.failure_source` 的取值。
+//
+// 判据只看 SDK 的**类型化类别**（`*AccountDisabledError.Kind` 枚举），不解析任何码
+// 字符串——码集副本在网关侧是禁止的（`boundary_gate_test.go` 的边界门与
+// `source_revision_gate_test.go` 的同族纪律）。零值类别
+// （`AccountTerminalDisabled`）与非 `AccountDisabledError` 的错误都落到既有 `sdk`：
+// 这不是"未知兜底"，而是"既有的唯一来源"——本函数只把资格类**分出来**。
+func failureSourceOf(cause error) string {
+	var disabled *codexsdk.AccountDisabledError
+	if errors.As(cause, &disabled) && disabled != nil && disabled.Kind == codexsdk.AccountTerminalIneligible {
+		return domain.FailureSourceIneligible
+	}
+	return domain.FailureSourceSDK
+}
+
 func isTransientFailure(err error) bool {
 	if err == nil {
 		return false

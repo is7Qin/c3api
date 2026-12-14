@@ -8,9 +8,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -44,10 +46,10 @@ const (
 	// sserelay 前导帧暂存（spec sse-predelivery-failover）的释放点——「已交付」
 	// 语义的用例必须先过这一帧，否则前导帧会被暂存后整体丢弃。
 	t6RespDelta  = `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hello"}`
-	t6RespItem    = `{"id":"msg_1","status":"completed","type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}`
-	t6RespItemEv  = `{"type":"response.output_item.done","item":` + t6RespItem + `}`
-	t6RespUsage   = `{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":4}}`
-	t6RespDone    = `{"type":"response.completed","response":{"id":"resp_t6","object":"response","status":"completed","usage":` + t6RespUsage + `}}`
+	t6RespItem   = `{"id":"msg_1","status":"completed","type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}`
+	t6RespItemEv = `{"type":"response.output_item.done","item":` + t6RespItem + `}`
+	t6RespUsage  = `{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":4}}`
+	t6RespDone   = `{"type":"response.completed","response":{"id":"resp_t6","object":"response","status":"completed","usage":` + t6RespUsage + `}}`
 )
 
 // codexHTTPUpstream codex 类型 resp HTTP 路径 mock 上游（/v1/responses 端点）：
@@ -217,6 +219,13 @@ func newTestCodexRespProxy(t *testing.T, credType credential.Type, accounts map[
 var (
 	testRuleSink      rule.HealthSink
 	testRuntimeHealth *scheduler.RuntimeHealth
+	// testEgressRoundTripper 替换 fixture 的出网 transport（默认 nil = 官方 codex
+	// 端点白名单改写版）。存在的理由只有一条：siwc 打**平台面**
+	// （`https://api.openai.com/v1/responses`），而官方改写版的白名单只收 codex
+	// 后端面 URL——把平台面 URL 加进那个白名单会放宽整包的出网纪律面，所以改由用例
+	// 自带 transport 并自行钉住它允许哪些 URL。本仓测试全串行（t.Parallel=0），
+	// 与 testRuleSink 同款前提：用例必须自行 t.Cleanup 复位。
+	testEgressRoundTripper http.RoundTripper
 )
 
 // newTestCodexRespProxyAccs 同上，额外返回账号快照集合（用例要改 ext 后 reload）。
@@ -264,7 +273,11 @@ func newTestCodexRespProxyAccs(t *testing.T, credType credential.Type, accounts 
 	// 出口池：调度器快照与 codex 适配层用**同一个**（M3 起 codex 客户端的
 	// transport 取自 sel.Egress.HTTP().Transport，两者不同源就等于没接线——
 	// 请求会绕过测试替身直接打真实 codex 端点）。
-	egPool := testEgressPool(newProxyOfficialRewriteTransportWithAssert(t, upstream))
+	rt := testEgressRoundTripper
+	if rt == nil {
+		rt = newProxyOfficialRewriteTransportWithAssert(t, upstream)
+	}
+	egPool := testEgressPool(rt)
 	// 线程退役与配置批次（活跃集 + 账号删除）出口与生产同形：**先构造共享的传输
 	// 资源表**，同一实例分别交给调度器与适配层——不做晚绑定回填（AGENTS.md）。
 	codexClients := sdkbridge.NewClientTable()
@@ -1197,4 +1210,203 @@ func TestCodexResponsesStreamClientDisconnect(t *testing.T) {
 	require.Equal(t, "not_sent", *store.logs[0].CommitState, "首帧写失败、零业务帧 ⇒ not_sent")
 	require.Equal(t, http.StatusOK, store.logs[0].StatusCode)
 	require.Equal(t, domain.FormatOpenAIResponses, store.logs[0].Format)
+}
+
+// --- 首帧守卫只对 siwc 打开（spec §5.2 作用域硬约束 / V10） ---
+
+// siwcPlatformResponsesURL 是 siwc（平台面）的响应端点（SDK 的 upstreamProfile
+// 决定）；宿主开关不看 URL，列出来只为让 transport 白名单自解释。
+const siwcPlatformResponsesURL = "https://api.openai.com/v1/responses"
+
+// codexBackendResponsesURL 是 codex-oauth/codex-pat（后端面）的响应端点。
+const codexBackendResponsesURL = "https://chatgpt.com/backend-api/codex/responses"
+
+// newFirstFrameGuardTransport 把两条官方端点 URL 改写到 httptest 替身，其余一律
+// 拒绝（与 official 版本同纪律：多一条出网路径都必须显式出现在白名单里）。比
+// official 版多出的**唯一**一条是 siwc 平台面——守卫正是平台面上才有意义。
+func newFirstFrameGuardTransport(t *testing.T, target string) http.RoundTripper {
+	t.Helper()
+	u, err := url.Parse(target)
+	require.NoError(t, err)
+	allowed := map[string]bool{siwcPlatformResponsesURL: true, codexBackendResponsesURL: true}
+	return roundTripperFuncProxy(func(req *http.Request) (*http.Response, error) {
+		if !allowed[req.URL.String()] {
+			return nil, fmt.Errorf("首帧守卫用例不允许的出网 URL: %s", req.URL.String())
+		}
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = u.Scheme
+		clone.URL.Host = u.Host
+		return http.DefaultTransport.RoundTrip(clone)
+	})
+}
+
+// newCodexRawSSESequenceUpstream 按**调用序**回放多段原始 SSE 字节（耗尽重复最后
+// 一段）：守卫用例要「第一次命中失败声明、换号后第二次正常」，单段脚本做不到。
+func newCodexRawSSESequenceUpstream(t *testing.T, raws ...string) (*httptest.Server, *codexRawUpstream) {
+	t.Helper()
+	c := &codexRawUpstream{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := readFakeUpstreamBody(r)
+		c.mu.Lock()
+		idx := c.calls
+		c.calls++
+		c.auths = append(c.auths, r.Header.Get("Authorization"))
+		c.bodies = append(c.bodies, b)
+		c.mu.Unlock()
+		raw := raws[len(raws)-1]
+		if idx < len(raws) {
+			raw = raws[idx]
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		f := w.(http.Flusher)
+		_, _ = io.WriteString(w, raw)
+		f.Flush()
+	}))
+	t.Cleanup(srv.Close)
+	return srv, c
+}
+
+// siwcGuardExt 构造 siwc 账号扩展：oauth 三列 + `codex_identity.siwc` 子树（缺子树
+// 或 RT ⇒ sdkbridge 判「凭据不完整」，请求根本出不去）。
+//
+// AT 到期放远（+24h）：SDK 只在 `now+margin >= expires_at` 时才预置 at 缓存、否则
+// 先走 refresh —— 测试里那条 refresh 会打真实 token 端点。
+func siwcGuardExt(accountID int64, at, rt string) *domain.AccountExt {
+	expires := time.Now().Add(24 * time.Hour)
+	return &domain.AccountExt{
+		AccountID: accountID, CredentialType: credential.TypeSIWC,
+		CodexOAuthToken: &at, CodexOAuthRefreshToken: &rt, CodexOAuthExpiresAt: &expires,
+		SIWCProfile: []byte(`{"client_id":"oaiapp_test","device_id":"dev-1","scope":"openid profile"}`),
+	}
+}
+
+// siwcGuardLeading 是「**前导帧之后再报错**」的脚本：先一帧 `response.created`
+// （守卫判「还不是内容」，继续缓冲；无守卫的车道会把它写给客户端 ⇒ 已提交），再一帧
+// 配额族失败声明（`error.code` 是 SDK 首帧失败声明的扁平首次命中路径之一）。
+//
+// 这个顺序是**唯一能区分守卫开/关**的形状：错误声明若真是首帧，既有 in-band 未提交
+// 出口也会给出 429（两条路径同结论）；只有「前导帧已写、错误声明随后」时，仅守卫
+// 能在承诺 200 之前反悔。
+const siwcGuardLeading = `event: response.created` + "\n" + `data: ` + t6RespCreated + "\n\n" +
+	`event: error` + "\n" + `data: {"type":"error","error":{"code":"usage_limit_reached","message":"quota"}}` + "\n\n"
+
+// siwcGuardNormal 一段正常内容流（前导帧 + 内容帧 + 收尾帧 + [DONE]）。
+const siwcGuardNormal = `event: response.created` + "\n" + `data: ` + t6RespCreated + "\n\n" +
+	`data: ` + t6RespItemEv + "\n\n" +
+	`data: ` + t6RespDone + "\n\n" +
+	`data: [DONE]` + "\n\n"
+
+// siwcGuardPayload 守卫用例的请求体（SDK 会做 responses 面整形）。
+const siwcGuardPayload = `{"model":"gpt-4o","stream":true,"input":"hi"}`
+
+// TestSIWCFirstFrameGuardWiring 首帧守卫的**作用域**（spec §5.2）：只对 siwc 打开。
+//
+// 三条数据面证据（全部经真 `AIRouter` → 真 Pipeline → 真 `buildSIWCAuth`：
+// 「开关被消费」只在这个面上能证明——宿主类型里没有别的地方能观察它）：
+//   - siwc 命中（前导帧后报错）⇒ 客户端 **429**，且该次尝试被丢弃（看不到任何上游帧）；
+//   - siwc 命中 + 第二个账号 ⇒ 客户端 **200**（换号后由第二账号接走，恰两次上游尝试）；
+//   - codex-oauth / codex-pat 同形上游 ⇒ 与 BASE 一致（**200 已提交**、不换号——后端面
+//     不装守卫，前导帧一写出就已经承诺了 200）。
+//
+// 为什么脚本是「`response.created` 之后再报错」而不是「错误声明就是首帧」：后者在两条
+// 路径上结论相同（既有 in-band 未提交出口也会给 429），**区分不出**守卫的开与关；只有
+// 「前导帧已到、内容帧未到」时，守卫能把 200 撤回、无守卫的车道已经写出去。
+//
+// **构造性妥协（必须读到的代码事实）**：BASE 的 `internal/domain/routing.go` 的
+// `stableCredentialDigest` 没有 `TypeSIWC` 分支（且空 baseURL 豁免只覆盖
+// codex-oauth/pat），siwc **模板**的候选指纹恒为空 ⇒ 预留恒拒绝（`attempt plan
+// exhausted`）⇒ siwc 账号今天根本进不了选号。要让本用例走到真 Pipeline，模板类型只能
+// 取 codex-oauth；而 face/鉴权只看**凭据**（`Ext`），所以 `siwc` ext 打的仍是生产 siwc
+// 平台面 / `buildSIWCAuth` / 守卫开关这三段真代码。修 `routing.go` 后把这三条子用例的
+// 模板类型换成 `credential.TypeSIWC` 即可（用例构造不变）。
+func TestSIWCFirstFrameGuardWiring(t *testing.T) {
+	t.Run("数据面：siwc 命中 ⇒ 客户端 429", func(t *testing.T) {
+		up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardLeading)
+		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+		t.Cleanup(func() { testEgressRoundTripper = nil })
+
+		logs := &captureLogStore{}
+		p, _ := newTestCodexRespProxy(t, credential.TypeCodexOAuth,
+			map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at-siwc", "rt-siwc")},
+			up.URL, nil, nil, logs)
+		srv := httptest.NewServer(AIRouter(p))
+		defer srv.Close()
+
+		resp := postResponses(t, srv, siwcGuardPayload)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusTooManyRequests, resp.StatusCode,
+			"前导帧之后的配额失败声明被守卫拉回未提交出口 ⇒ 真实 429；body=%q", string(body))
+		require.NotContains(t, string(body), "resp_t6", "命中即丢弃该次尝试，客户端看不到任何上游帧")
+		require.Equal(t, 1, uc.callsN(), "单账号 + 429 ⇒ 换号预算内无其他账号可换；上游只被打了一次")
+	})
+
+	t.Run("数据面：siwc 命中 ⇒ 换号后客户端 200", func(t *testing.T) {
+		up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardLeading, siwcGuardNormal)
+		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+		t.Cleanup(func() { testEgressRoundTripper = nil })
+
+		logs := &captureLogStore{}
+		p, _ := newTestCodexRespProxy(t, credential.TypeCodexOAuth,
+			map[int64]*domain.AccountExt{
+				10: siwcGuardExt(10, "at-siwc-1", "rt-siwc-1"),
+				11: siwcGuardExt(11, "at-siwc-2", "rt-siwc-2"),
+			},
+			up.URL, nil, nil, logs)
+		srv := httptest.NewServer(AIRouter(p))
+		defer srv.Close()
+
+		resp := postResponses(t, srv, siwcGuardPayload)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode, "第二个账号接走 ⇒ 客户端 200；body=%q", string(body))
+		require.Equal(t, 2, uc.callsN(), "第一次命中 429 ⇒ 换号重试（恰好两次上游尝试）")
+		require.Contains(t, string(body), "Hello", "第二个账号的内容帧原样透传")
+	})
+
+	t.Run("数据面：codex-oauth 同形 ⇒ 与 BASE 一致", func(t *testing.T) {
+		up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardLeading, siwcGuardNormal)
+		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+		t.Cleanup(func() { testEgressRoundTripper = nil })
+
+		logs := &captureLogStore{}
+		p, _ := newTestCodexRespProxy(t, credential.TypeCodexOAuth,
+			map[int64]*domain.AccountExt{
+				10: codexOAuthExt(10, "at-oauth-1", "rt-oauth-1"),
+				11: codexOAuthExt(11, "at-oauth-2", "rt-oauth-2"),
+			},
+			up.URL, nil, nil, logs)
+		srv := httptest.NewServer(AIRouter(p))
+		defer srv.Close()
+
+		resp := postResponses(t, srv, siwcGuardPayload)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode,
+			"后端面（codex-oauth）不装守卫 ⇒ 前导帧已写 ⇒ 200 已提交（BASE 形态）；body=%q", string(body))
+		require.Equal(t, 1, uc.callsN(), "已提交 ⇒ 不换号（与 siwc 的两条用例对照）")
+	})
+
+	t.Run("数据面：codex-pat 同形 ⇒ 与 BASE 一致", func(t *testing.T) {
+		up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardLeading, siwcGuardNormal)
+		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+		t.Cleanup(func() { testEgressRoundTripper = nil })
+
+		logs := &captureLogStore{}
+		p, _ := newTestCodexRespProxy(t, credential.TypeCodexPAT,
+			map[int64]*domain.AccountExt{
+				10: codexPATExt(10, "pat-1"),
+				11: codexPATExt(11, "pat-2"),
+			},
+			up.URL, nil, nil, logs)
+		srv := httptest.NewServer(AIRouter(p))
+		defer srv.Close()
+
+		resp := postResponses(t, srv, siwcGuardPayload)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode,
+			"后端面不装守卫 ⇒ 前导帧已写 ⇒ 200 已提交（BASE 形态）；body=%q", string(body))
+		require.Equal(t, 1, uc.callsN(), "已提交 ⇒ 不换号（与 siwc 的两条用例对照）")
+	})
 }

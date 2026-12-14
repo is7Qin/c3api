@@ -96,12 +96,17 @@ const (
 	ProbeErrorUpstreamNotFound  = "upstream endpoint or model not found"
 	ProbeErrorUpstreamRateLimit = "upstream rate limited"
 	ProbeErrorUpstreamRejected  = "upstream rejected request"
-	ProbeErrorUpstream          = "upstream error"
-	ProbeErrorNoUsableOutput    = "upstream response missing usable output"
-	ProbeErrorStreamFailed      = "upstream stream failed"
-	ProbeErrorBodyTooLarge      = "response exceeds 2 MiB"
-	ProbeErrorImageBodyTooLarge = "response exceeds 8 MiB"
-	ProbeErrorCodexTokenExpired = "codex access token expired; re-run device login"
+	// ProbeErrorUpstreamNotIncluded 是「计划未含该模型」（`usage_not_included`）的固定
+	// 文案。刻意**不含** `rate limited`：这条结论不是限流，重试不会变。
+	// 41 字节 < 两个 token-expired 文案（各 47 字节）⇒ ProbeRuleReasonMaxLen 的
+	// 「最长一条」前提不变。
+	ProbeErrorUpstreamNotIncluded = "upstream plan does not include this model"
+	ProbeErrorUpstream            = "upstream error"
+	ProbeErrorNoUsableOutput      = "upstream response missing usable output"
+	ProbeErrorStreamFailed        = "upstream stream failed"
+	ProbeErrorBodyTooLarge        = "response exceeds 2 MiB"
+	ProbeErrorImageBodyTooLarge   = "response exceeds 8 MiB"
+	ProbeErrorCodexTokenExpired   = "codex access token expired; re-run device login"
 	// ProbeErrorSIWCTokenExpired 与上一条同族：本地 `codex_oauth_expires_at` 是**唯一**
 	// 过期判据（§5.3），到期即返回、不发网络请求。文案与上一条等长（47 字节），
 	// 因此 ProbeRuleReasonMaxLen 的「最长一条」口径不变。
@@ -149,9 +154,10 @@ func ProbeTokenExpiredError(t credential.Type) string {
 //	           由 UpstreamDecl.Class() 序 11/13/15 决定：5xx（无族键、无时间界）、
 //	           2xx≠200 / 1xx、裸声明（无族键、无时间界）、服务端故障族命中
 //	           （未被前序状态/族键/时间界命中时）。
-//	unknown —— 其余 19 条：超时/取消/繁忙/限流/流式失败/无可用输出/响应体或输入
-//	           超限/图片取图与校验类/输入为空。它们回答的是「这次没测出来」，不
-//	           「这个账号坏了」。把它们当 false 会制造一批看起来坏掉的账号。
+//	unknown —— 其余 20 条：超时/取消/繁忙/限流/计划未含该模型/流式失败/无可用输出/
+//	           响应体或输入超限/图片取图与校验类/输入为空。它们回答的是「这次没测
+//	           出来」或「换个模型/升级计划才行」，不「这个账号坏了」。把它们当
+//	           false 会制造一批看起来坏掉的账号。
 //
 // 表外值（含空串）一律 unknown：availability=false 是**会被聚合进账号条件**的
 // 断言，任何新增常量都必须在这里显式登记才能获得 false 语义，漏登记只会退化成
@@ -174,6 +180,7 @@ func ProbeErrorAvailability(class string) string {
 		ProbeErrorCanceled,
 		ProbeErrorBusy,
 		ProbeErrorUpstreamRateLimit,
+		ProbeErrorUpstreamNotIncluded,
 		ProbeErrorNoUsableOutput,
 		ProbeErrorStreamFailed,
 		ProbeErrorBodyTooLarge,

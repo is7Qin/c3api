@@ -1107,7 +1107,22 @@ func (s *Scheduler) Runtimes() []AccountRuntime {
 // 动作应用全部由规则命中后的 typed sink 完成（本方法不触碰状态）。
 // kind 直接收 rule.Kind（单一 kind 概念——scheduler 不再有第二套枚举；连接级/
 // 5xx 分流由调用点 RuleKindOf 完成）。
+//
+// 六参形态是**绝大多数调用点**的口径（无相对冷却下限）：它是
+// `MarkResultWithCooldownFloor(..., 0)` 的薄包装，两者构造同一个 `rule.Event`，
+// 不产生第二条投递路径。要带下限的实现方请改调后者，**不要**给本方法加参数。
 func (s *Scheduler) MarkResult(accountID int64, kind rule.Kind, resetAt *time.Time, httpStatus int, errMsg string, model string) {
+	s.MarkResultWithCooldownFloor(accountID, kind, resetAt, httpStatus, errMsg, model, 0)
+}
+
+// MarkResultWithCooldownFloor 与 `MarkResult` 同一条回流，额外携带**相对冷却下限**
+// （0 = 不加下限，规则档位说了算）。
+//
+// 下限的语义与边界都定义在 `sink.go` 的 `Throttle`：它只抬高 `RetryAfter` 档的
+// **相对 TTL**，`ResetAt` 已给的绝对截止与 `Open` 档位都不受影响。这里只做搬运——
+// 判据（"哪些码算耗尽"）在 `internal/proxy` 的 `quotaCooldownFloor`，scheduler 不
+// 认识任何错误码。
+func (s *Scheduler) MarkResultWithCooldownFloor(accountID int64, kind rule.Kind, resetAt *time.Time, httpStatus int, errMsg string, model string, cooldownFloor time.Duration) {
 	v := s.view.Load()
 	if v == nil || v.StaticView() == nil {
 		return
@@ -1152,6 +1167,7 @@ func (s *Scheduler) MarkResult(accountID int64, kind rule.Kind, resetAt *time.Ti
 		ResetAt:                  resetAt,
 		OccurredAt:               s.timeNow(),
 		CandidateFingerprint:     fp,
+		CooldownFloor:            cooldownFloor,
 	}
 	s.ruleEventsSubmitted.Add(1)
 	s.rule.Enqueue(ev)

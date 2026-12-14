@@ -29,7 +29,7 @@ type UpstreamDecl struct {
 	RetryAfter bool
 }
 
-// UpstreamDeclClass 是声明分类（8 值，首中即定）。
+// UpstreamDeclClass 是声明分类（9 值，首中即定）。
 type UpstreamDeclClass uint8
 
 const (
@@ -39,14 +39,15 @@ const (
 	DeclCredential                           // 401/403 或凭据族
 	DeclNotFound                             // 404 或端点/模型族
 	DeclRateLimited                          // 容量/背压族，或无族键但有时间界，或裸 429
+	DeclNotIncluded                          // 计划未含该模型族（不重试能成功的确定性事实，但不是端点/凭据故障）
 	DeclRejected                             // 请求/策略族，或其余 4xx
 	DeclUpstream                             // 端点故障族 / 裸声明 / 5xx / 2xx≠200
 )
 
 // 族表（**唯一 exact-match 清单，禁止 glob/Contains/正则**；小写 snake）。
 //
-// 5 张表是包级字面量：`probe_decl_test.go` 直接解析这些字面量做自检（键均为
-// 小写 snake、无重复、每族至少一个键、族总数恰 5）。新增族键只能改这里。
+// 6 张表是包级字面量：`probe_decl_test.go` 直接解析这些字面量做自检（键均为
+// 小写 snake、无重复、每族至少一个键、族总数恰 6）。新增族键只能改这里。
 var (
 	// declCapacityCodes 容量/背压族：瞬态，重试可能成功（availability unknown）。
 	//
@@ -55,6 +56,13 @@ var (
 	// 里、自带 `type:"invalid_request_error"`，所以族序必须让它先于请求族被看到（见
 	// Class 的排序约束）。它与 SDK 的配额族（`upstreamQuotaStatusCodes`）的差集由
 	// usage_face_gate_test.go 双向钉住。
+	//
+	// `usage_limit_reached`（ChatGPT 计划额度用尽）同样由 `error.type` 承载（`error.code`
+	// 为空）：SDK 配额族与域容量族**两面同时**收录，否则同一个上游事实在「数据面归因」
+	// 与「探测归类」两处会给出不同结论。
+	//
+	// `usage_not_included` **不在本族**：它的语义是「计划未含该模型」，与「瞬态，重试
+	// 可能成功」相反，故自成一族（declNotIncludedCodes）。
 	declCapacityCodes = map[string]struct{}{
 		"rate_limit":                                {},
 		"rate_limit_exceeded":                       {},
@@ -65,7 +73,7 @@ var (
 		"server_is_overloaded":                      {},
 		"insufficient_quota":                        {},
 		"billing_hard_limit_reached":                {},
-		"usage_not_included":                        {},
+		"usage_limit_reached":                       {},
 		"subscription_sharing_usage_limit_exceeded": {},
 	}
 	// declCredentialCodes 凭据族：账号/密钥的确定性事实（availability false）。
@@ -97,29 +105,38 @@ var (
 		"api_error":      {},
 		"internal_error": {},
 	}
+	// declNotIncludedCodes 计划未含该模型族（availability unknown）：上游自报「这个计划
+	// 不包含该模型」。它既不是限流（重试不会变），也不是请求/端点事实（换模型或升级
+	// 计划即可）——所以**独立成族**而不是并进容量族或请求族。单键是刻意的：只收录有
+	// 出处的实测码，不推测同族。
+	declNotIncludedCodes = map[string]struct{}{
+		"usage_not_included": {},
+	}
 )
 
 // Class 按固定优先级（严格按序、首中即定）给出声明分类。
 //
 // 四条排序约束是刻意的：
-//   - **族键优先于时间界**（序 5–8 先于序 9）：`500 + model_not_found +
+//   - **族键优先于时间界**（序 5–9 先于序 10）：`500 + model_not_found +
 //     Retry-After` 仍是端点/模型事实，不被重试提示改写成限流；
-//   - **状态先于族**（序 2–4 先于序 5–8）：`403 + invalid_request_error` 是凭据
+//   - **状态先于族**（序 2–4 先于序 5–9）：`403 + invalid_request_error` 是凭据
 //     事实，`404 + invalid_request_error` 是端点事实；
-//   - **容量族先于请求族**（序 7 与序 8 的交换）：容量族的**类型**是上游自报的限流
-//     事实（`rate_limit_error` 等），比泛型的 `invalid_request_error` 信息更具体；
-//     而限流结论**更不严厉**（unknown 可重试，不是 false 的「请求被拒」），符合下面
-//     那条「信息更少不得改写成更严厉的结论」。实测形状就是两者同时出现：
+//   - **容量族先于请求族，计划未含族夹在两者之间**（序 7 / 8 / 9）：容量族的**类型**
+//     是上游自报的限流事实（`rate_limit_error` 等），比泛型的 `invalid_request_error`
+//     信息更具体；而限流结论**更不严厉**（unknown 可重试，不是 false 的「请求被拒」），
+//     符合下面那条「信息更少不得改写成更严厉的结论」。实测形状就是两者同时出现：
 //     `{code:"subscription_sharing_usage_limit_exceeded", type:"invalid_request_error"}`
-//     ——族序不前移，具体配额码永远输给泛型类型。**已知副作用**：`familyHit` 两侧都
-//     认 `Type`，因此 `{code:"content_policy_violation", type:"rate_limit_error"}`
+//     ——族序不前移，具体配额码永远输给泛型类型。计划未含族（`usage_not_included`）
+//     同理要前移：它既非瞬态也非「请求本身被拒」，且上游同样会把它包在
+//     `type:"invalid_request_error"` 里。**已知副作用**：`familyHit` 两侧都认
+//     `Type`，因此 `{code:"content_policy_violation", type:"rate_limit_error"}`
 //     会从 rejected 翻成 rate-limited；本仓接受（类型是上游自报的限流事实），
 //     反例断言在 `probe_decl_test.go` 的 TestUpstreamDeclClassTable 里（防止下一个人
 //     误以为是无序漂移）。
-//   - **族键先于 429、裸声明后于 429**（序 10 与序 11 的拆分排序）：`429 +
+//   - **族键先于 429、裸声明后于 429**（序 11 与序 12 的拆分排序）：`429 +
 //     some_unknown_code` 仍是限流事实——信息更少的裸声明不得把它改写成更严厉的
 //     `upstream error`/false；但 `429 + server_error` 是上游自报的端点故障，
-//     已识别的族键永远先于 429（与序 5–8 同理）。
+//     已识别的族键永远先于 429（与序 5–9 同理）。
 func (d UpstreamDecl) Class() UpstreamDeclClass {
 	switch {
 	case d.Status == 0:
@@ -136,6 +153,12 @@ func (d UpstreamDecl) Class() UpstreamDeclClass {
 		return DeclNotFound
 	case d.familyHit(declCapacityCodes):
 		return DeclRateLimited
+	case d.familyHit(declNotIncludedCodes):
+		// 排在容量族之后、请求族之前：它既不是瞬态（不是容量族），也不是「请求本身
+		// 被拒」（上游拒的是**计划**，不是这一次请求）。放在请求族之前同样是因为
+		// `familyHit` 两侧都认 `Type`——上游实测载荷会带 `type:"invalid_request_error"`，
+		// 不前移则具体的「计划未含」码永远输给泛型类型。
+		return DeclNotIncluded
 	case d.familyHit(declRequestCodes):
 		return DeclRejected
 	case d.RetryAfter && (d.Declared || d.Status != 200):
@@ -143,11 +166,11 @@ func (d UpstreamDecl) Class() UpstreamDeclClass {
 		// 上的 Retry-After 只是限流提示，不得把「无可用输出」改写成限流。
 		return DeclRateLimited
 	case d.familyHit(declServerCodes):
-		// 序 11 的**族键**半边：已识别的端点故障族先于 429（`429 + server_error`
+		// 序 12 的**族键**半边：已识别的端点故障族先于 429（`429 + server_error`
 		// 是上游自报的端点故障，不是限流）。
 		return DeclUpstream
 	case d.Status == 429:
-		// 序 10 先于序 11 的**裸声明**半边：429 是上游的限流事实，无族键的声明
+		// 序 11 先于序 12 的**裸声明**半边：429 是上游的限流事实，无族键的声明
 		// 不得把它覆盖成 `upstream error`/false（信息更少 ⇒ 结论不得更严厉）。
 		return DeclRateLimited
 	case d.Declared:
@@ -192,6 +215,10 @@ func (d UpstreamDecl) ProbeError() string {
 		return ProbeErrorUpstreamNotFound
 	case DeclRateLimited:
 		return ProbeErrorUpstreamRateLimit
+	case DeclNotIncluded:
+		// 文案刻意不含 `rate limited`：这条结论不是「限流」（重试不会成功），把它
+		// 说成限流会让操作者去做无用的重试等待。
+		return ProbeErrorUpstreamNotIncluded
 	case DeclRejected:
 		return ProbeErrorUpstreamRejected
 	default: // DeclUpstream

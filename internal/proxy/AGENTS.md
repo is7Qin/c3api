@@ -499,18 +499,31 @@
     `inband-input-error-kind` + `siwc-quota-error-semantics`）：上游在流内投递的载荷带
     **已知码**时，状态一律取自 SDK 码表，两族的结论不同——**输入内容族**（6 码，如
     `context_length_exceeded`）⇒ 4xx/400，同一请求换任何账号都会同样失败，故不换号、
-    不冷却；**配额/限流族**（7 码，如 `subscription_sharing_usage_limit_exceeded` /
-    `insufficient_quota`）⇒ 429，换号照旧（pipeline 的 429 分支 Classify + MarkResult
-    后继续 failover，与 5xx 在"换不换号"上等价），变的是**状态与 kind**：客户端可见
-    状态 5xx/502 → 429，事件 kind 5xx → 429 ⇒ 命中 `seed-429`（throttle retry_after +
-    use_reset，`ResetAt` 缺失兜底 **30s**）而非 `seed-5xx`（open **10m**）。
-    **已知取舍**：配额耗尽账号在恢复前会被按 30s 档重拨（比 5xx 的 10m 档频繁）；
-    把 `ResetAt` 接入这条路径是后续切片 `B3`。三条硬约束：
+    不冷却；**配额/限流族**（8 码，如 `subscription_sharing_usage_limit_exceeded` /
+    `usage_limit_reached` / `insufficient_quota`）⇒ 429，换号照旧（pipeline 的 429 分支
+    Classify + MarkResult 后继续 failover，与 5xx 在"换不换号"上等价），变的是**状态与
+    kind**：客户端可见状态 5xx/502 → 429，事件 kind 5xx → 429 ⇒ 命中 `seed-429`
+    （throttle retry_after + use_reset）而非 `seed-5xx`（open **10m**）。
+    **冷却下限（配额族内的耗尽族专属）**：`sink` 的 retry_after 档位在无 `ResetAt` 时
+    用 **30s 兜底**，而**耗尽族**（4 码，`sdkbridge.QuotaExhaustionCodes()`——与码表同一个
+    枚举）另带**相对下限 10m**：`stream_failure.go` 的 `quotaCooldownFloor` 给出
+    `max(30s, floor)`，经 `AttemptHealthEvent.CooldownFloor` / `rule.Event.CooldownFloor`
+    进 `MarkResultWithCooldownFloor`（六参 `MarkResult` 只是 floor=0 的薄包装，**既有 21
+    处调用点零改动**；只有 `pipeline.go` 的未提交 429 与 `pipeline_observer.go` 的已提交
+    面带 floor）。`rate_limit*` 等普通限流码仍走 30s 兜底。三条边界：`ResetAt` **仍为
+    nil**（`sink.go` 的异步补拉 `wham/usage` 照旧生效，可 `ExtendCooldown`）／`Open` 档位
+    的 `DurationMs` 由规则必填、不受下限影响／冷却只延长不缩短 ⇒ 该下限是"至少 10m"。
+    三条硬约束：
     ① **码表只有一份**，在 SDK 的 `codexsdk.UpstreamStatusForCode`；网关唯一入口是
-    `sdkbridge.UpstreamCodeStatus`（本包**不** import SDK——`boundary_gate_test.go`
-    的门，**也禁止**在 proxy 复制码集/写第二套 switch）。
+    `sdkbridge.UpstreamStatusFrom`（`UpstreamCodeStatus` 是它的 `typ` 空载旧名——本包
+    **不** import SDK，`boundary_gate_test.go` 的门，**也禁止**在 proxy 复制码集/写第二套
+    switch）。**「哪些码算耗尽」同样只有一份**：`sdkbridge.QuotaExhaustionCodes()` /
+    `IsQuotaExhaustion` 转发 SDK 枚举，本包不得自建码集。
     ② `sserelay.PayloadError` 带 `Code`（内层 `error.code` 优先，缺失回退顶层
-    `code`），只服务网关侧归类，**不进** `RawJSON`/客户端错误体（§6）。
+    `code`）与 `Type`（`error.type`）；归类入口是 `sdkbridge.UpstreamStatusFrom(code, typ)`
+    ——`code` 查两张既有表，`typ` **只查耗尽族**（`usage_limit_reached` 的实证承载就是
+    `error.type`，`error.code` 为空；把 `typ` 扩成全码表会把 `rate_limit_error` 之类
+    静默升格成 429）。字段只服务网关侧归类，**不进** `RawJSON`/客户端错误体（§6）。
     ③ 归因与出口共用同一判据：`classifyStreamFailure` 序 1 **码优先于 status**
     （命中 ⇒ `failureFromStatus(码表状态)`；未命中 ⇒ 维持 `{0,5xx,5xx}` 并**直接
     返回，绝不回落 `statusOf`**——未知即"上游坏了"，保留换号），序 2–5 也走
@@ -539,11 +552,15 @@
     **`TestStreamFailureQuotaCode`**（遍历 `sdkbridge.QuotaCodes()`：每码 ⇒
     `rule.Kind429`+429）与 **`TestStreamFailureUncommittedQuotaStatus`**（未提交出口：真
     Proxy + 首帧配额错误 ⇒ 客户端 **429**（BASE 是 502）且换号照旧）、
-    `pkg/sserelay/payload_test.go` 的 `TestPayloadCode`。
-    **非目标**（配额族进表后**收窄**为下列这些）：`usage_limit_reached`、
+    **`TestStreamFailureExhaustionFace`**（`typ` 承载的耗尽码 ⇒ seed-429 档 +
+    `Retry-After: 1` + `err_logs` 429/`upstream_responded` + 真 health 读回冷却
+    ≥10m）、`pkg/sserelay/payload_test.go` 的 `TestPayloadCode`。
+    **非目标**（配额族进表后**收窄**为下列这些）：
     过载族（`overloaded_error` / `server_is_overloaded` / `service_unavailable_error`
-    ——端点故障，不是账号限流）、`usage_not_included`、`model_not_found`、workspace 类
-    仍走 5xx/429 现状（依据与例外清单见 `internal/domain/usage_face_gate_test.go`）；
+    ——端点故障，不是账号限流）、`usage_not_included`（它是**声明面**的独立类
+    `DeclNotIncluded` ⇒ `upstream plan does not include this model`，不是配额码）、
+    `model_not_found`、workspace 类仍走 5xx/429 现状（依据与例外清单见
+    `internal/domain/usage_face_gate_test.go`）；
     probe 面的两张码集（`domain.declRequestCodes` / `probe.probeErrorCodes`）回答的是
     「端点可用性/可回显白名单」，与本码表**不合并、不互相引用**（具体配额码**不进**
     probe `detail`：`probeErrorCodes` 是回显白名单，不是归类表）。
@@ -924,6 +941,8 @@ go test ./internal/proxy/ -run 'TestResponsesPreDeliveryFailover|TestResponsesPr
 # 流预算 ctx 测试缝（spec h7-budget-determinism）：8 调用点 AST 门 + 事件触发的 0b 出口
 go test ./internal/proxy/ -run 'TestStreamFailureH7|TestStreamBudget|TestTimeoutHealth|TestCommitStateForTruthTable' -count=1
 go test ./internal/proxy/ -run 'TestStreamFailureH7' -count=100
+# 上游失败面（spec upstream-failure-faces）：耗尽族 429 归因/冷却下限/两面连带 + 首帧守卫作用域
+go test ./internal/proxy/ -run 'TestStreamFailureQuotaCode|TestStreamFailureUncommittedQuotaStatus|TestStreamFailureExhaustionFace|TestSIWCFirstFrameGuardWiring' -count=1
 # 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）
 go test ./internal/proxy/ -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' -count=1 -v
 ```

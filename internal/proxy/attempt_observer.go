@@ -25,6 +25,14 @@ type AttemptHealthEvent struct {
 	Status       int
 	ErrorMessage string
 	Retryable    bool
+	// CooldownFloor 相对冷却下限（nil = 不加下限，按规则档位冷却）。
+	//
+	// 载体刻意是 `time.Duration` 而不是绝对时刻：健康面只有一套时钟
+	// （`scheduler.Health.Throttle(ttl)` 用它自己的 `currentMs()`），在 proxy 侧把
+	// `time.Now()` 换算成 until 会造出第二套时钟（`internal/scheduler/sink.go` 的绝对
+	// 时刻通道只保留既有的 `ResetAt` 一支）。只有耗尽族会带它——判据在
+	// `stream_failure.go` 的 `quotaCooldownFloor`（0 = 无下限）。
+	CooldownFloor time.Duration
 }
 
 type AttemptHealthMark func(AttemptOutcome, AttemptHealthEvent)

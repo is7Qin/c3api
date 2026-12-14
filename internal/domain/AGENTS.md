@@ -107,6 +107,13 @@
 
 ## 最近变更
 
+- 2026-12（`upstream-failure-faces`）：容量族改为 **11 键含 `usage_limit_reached`、不含
+  `usage_not_included`**；`usage_not_included` 升级为**独立类** `DeclNotIncluded`（新族表
+  `declNotIncludedCodes`，`Class()` 优先序 = 容量 → 未包含 → 请求）⇒ 族表 **6 张**、
+  共 **29** 键，`ProbeErrorUpstreamNotIncluded`（`upstream plan does not include this
+  model`）进词表（27→28 条，false 集合 8 条不变，availability 表 19→20）；`Class()` 的判据序
+  注释相应改为「容量族（序 7）→ 计划未含族（序 8）→ 请求族（序 9）」。`usage_face_gate_test.go` 的例外
+  清单 4→**3** 条（`usage_not_included` 不再是例外——它现在有自己的类）。
 - 2026-12（`siwc-quota-error-semantics` D5/D6）：`declCapacityCodes` 加
   `subscription_sharing_usage_limit_exceeded`（10→11 键，五张族表共 **28** 键，逐键落位表
   同步）；`Class()` 的**容量族前移**到请求族之前——上游真实载荷同时带

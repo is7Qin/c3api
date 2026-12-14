@@ -53,7 +53,7 @@ const (
 	extBoundaryDoc = "`Ext` 指向快照内对象；除 nil 判空外一律不许触碰（写、读字段、别名、传参都算）"
 )
 
-// allowedSchedMethods 是数据面经 p.sched 访问控制面的**精确基线**：只有这 5 个方法
+// allowedSchedMethods 是数据面经 p.sched 访问控制面的**精确基线**：只有这 6 个方法
 // 可以直接调用，且每条都带上放行理由（理由是评审的依据，不是注释装饰）。
 //
 // 纪律：删除方法必须同提交收紧 rowsMax；新增方法（含 P3 的 Select 合并）**不得自动
@@ -63,13 +63,20 @@ var allowedSchedMethods = map[string]string{
 	"NewAttemptPlan": "预留计划构造的唯一入口（数据面不自行组计划）",
 	"ReserveAttempt": "占槽 + 租约；并发控制唯一入口",
 	"MarkResult":     "上报尝试结果（健康/规则事件）",
-	"Classify":       "读规则引擎的处置建议（只读）",
-	"GroupModels":    "读组可用模型列表（只读）",
+	// 与 MarkResult 同一条回流（后者是 floor=0 的薄包装），唯一差别是把**相对冷却
+	// 下限**从数据面带进规则事件。调用清单恰 2 处：`pipeline.go` 的未提交 429 与
+	// `pipeline_observer.go` 的已提交面——配额耗尽族的 10m 下限只能在那里算（判据是
+	// 上游错误载荷，属数据面知识），宿主把下限放进 `HealthEvent` 后经事件交给 sink。
+	// 放行理由：它不新增任何控制面能力——`MarkResult` 的 6 个参数、CAS 与投递路径完全
+	// 相同，只是多带一个 `time.Duration`。
+	"MarkResultWithCooldownFloor": "上报尝试结果 + 相对冷却下限（与 MarkResult 同一条回流）",
+	"Classify":                    "读规则引擎的处置建议（只读）",
+	"GroupModels":                 "读组可用模型列表（只读）",
 }
 
 // rowsMax 是允许集的行数上限，与 len(allowedSchedMethods) 精确相等：只删行时忘了
 // 改小它，测试红；想加行必须先把 rowsMax 抬高，diff 里看得见。
-const rowsMax = 5
+const rowsMax = 6
 
 // controlPlaneScan 是一次控制面访问面扫描的完整结果。Violations 非空即失败；其余
 // 计数是 tripwire 的锚点（扫描面静默缩小 / 符号改名会让计数掉到 0，而不是"0 违规"）。
@@ -224,11 +231,12 @@ func (sc *controlPlaneScan) violate(fset *token.FileSet, pos token.Pos, doc, for
 // 并在评审里说明），理由被清空/改写同样红——理由是放行依据，不是注释装饰。
 func TestControlPlaneSurfaceAllowedSetIsExact(t *testing.T) {
 	want := map[string]string{
-		"NewAttemptPlan": "预留计划构造的唯一入口（数据面不自行组计划）",
-		"ReserveAttempt": "占槽 + 租约；并发控制唯一入口",
-		"MarkResult":     "上报尝试结果（健康/规则事件）",
-		"Classify":       "读规则引擎的处置建议（只读）",
-		"GroupModels":    "读组可用模型列表（只读）",
+		"NewAttemptPlan":              "预留计划构造的唯一入口（数据面不自行组计划）",
+		"ReserveAttempt":              "占槽 + 租约；并发控制唯一入口",
+		"MarkResult":                  "上报尝试结果（健康/规则事件）",
+		"MarkResultWithCooldownFloor": "上报尝试结果 + 相对冷却下限（与 MarkResult 同一条回流）",
+		"Classify":                    "读规则引擎的处置建议（只读）",
+		"GroupModels":                 "读组可用模型列表（只读）",
 	}
 	require.Len(t, allowedSchedMethods, rowsMax,
 		"允许集只许变短：删方法必须同提交改小 rowsMax；新增方法必须单独评审并同步抬高 rowsMax")

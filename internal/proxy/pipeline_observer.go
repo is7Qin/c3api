@@ -112,7 +112,11 @@ func (p *Proxy) observeDispatchOutcome(ctx context.Context, outcome AttemptOutco
 		if health.Status != 0 {
 			status = health.Status
 		}
-		p.sched.MarkResult(outcome.AccountID, health.Kind, health.ResetAt, status, health.ErrorMessage, outcome.MappedModel)
+		// 相对冷却下限只在耗尽族上非 0（`stream_failure.go` 的 `quotaCooldownFloor`）；
+		// `ResetAt` 与它并列而不是二选一——sink 侧规定"有绝对截止就以绝对截止为准，
+		// 否则把相对 TTL 抬到不低于下限"。
+		p.sched.MarkResultWithCooldownFloor(outcome.AccountID, health.Kind, health.ResetAt, status, health.ErrorMessage,
+			outcome.MappedModel, health.CooldownFloor)
 	}
 }
 
