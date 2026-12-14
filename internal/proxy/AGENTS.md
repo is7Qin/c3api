@@ -238,8 +238,8 @@
 - `pipeline.go`：`guardPipeline`（鉴权→quota→余额预检→两级并发门→限流）与
   `failoverLoopWithPlan`（共享 failover 骨架，`attemptState` 按值传入）。
   `stream_delivery.go` 承载「已提交 wire 的交付事实」（`streamDelivery` /
-  前置交接错误包装 `preDeliveryFailure` / 已提交错误面写出 `writeCommittedStreamError`；
-  见下面「前置交接」条）。
+  `isCommitted()` 唯一读点 / 前置交接错误包装 `preDeliveryFailure` / 已提交错误面写出
+  `writeCommittedStreamError`；见下面「前置交接」条）。
 - `caller.go`：`handleFormat`（四种 REST 格式共享入口）→ `handleFormatWith`（+ `formatParams`，
   唯一编排）→ `readAndParseFormatBody`（含 gemini 的 URL-model 注入分支）→ 选号 →
   `resolveFormatContinuation` → failover 循环；`caller_*.go` 一格式一 `UpstreamCaller`。
@@ -349,6 +349,8 @@
   `relayWS` client-loop（后续帧）——一律 `errors.Is` 识别，记录 400/`Err4xx`，**不 Classify、
   不 MarkResult、不 emitCodexOutcome、不故障转移**。HTTP 回 OpenAI 形态
   `{"error":{"message":"invalid request body","type":"invalid_request_error"}}`（转换车道同样）；
+  例外：wire 已被前跳网关心跳提交（spec sse-predelivery-failover §13 B1）时不写该 JSON，
+  改一组 Responses 错误帧（`codexInvalidBodyMsg` 文案，`TestResponsesCommittedLocalReject`）；
   WS 回 `{"type":"error","status":400,"error":{…}}`，拨号/首帧落点随后关闭，后续帧落点丢弃
   该帧、会话继续、不写错误槽。识别只在错误分支做，热路径零开销；`sdkbridge` 必须保留
   错误链。
@@ -548,7 +550,11 @@
     - **解包唯一在 `failoverLoopWithPlan`**（`unwrapPreDelivery`）：把 `committed` 记进
       `attemptState.delivery`（`streamDelivery{committed bool}`，**只**在
       `format == openai-responses && stream` 构造 `attemptState` 时分配——`handleFormatWith`
-      唯一处；其余格式/WS 恒 nil、零新增分配；`committed` 单调只升）；其后
+      唯一处；其余格式/WS 恒 nil、零新增分配；`committed` 单调只升）。该判据含**命中协议
+      转换**的 Responses 流式请求（`route.format != responses`）：转换车道从不上报
+      `preDeliveryFailure` ⇒ `committed` 恒 false、行为零影响，只是每请求多分配一个 1 字段
+      对象（判据不按路由收窄，见 B5 登记）。delivery 的 `committed` 只经 `delivery.isCommitted()`
+      读（nil 安全；`attemptState.deliveredCommitted()` 与车道本地拒绝面同源）。其后
       classify/attempt_logs/规则引擎**只看 Unwrap 后的原错误**（包装器不得进日志/分类）。
     - **已提交错误面**（§5.4）：`st.deliveredCommitted()` 为真时 `classifyFailoverAttempt`
       的 4xx 分支与 `writeFailoverExhausted` **跳过** `applyPassthroughHeader`；`httpSink` 的
@@ -560,16 +566,37 @@
       车道已 `defer Release`）。文案取材：`msg` > `upstreamErrMsg(body)` > 该路径既有固定
       文案（402 用 `errNoPrice.msg`），经 `domain.TruncateErrMsg` 截断；**不注入上游原始 JSON**。
       **车道侧既有错误帧判据仍是自身 `out.Committed()`**，与 `delivery.committed` 不合并。
+    - **车道本地拒绝面**（§5.4 / B1）：两条 Responses 车道的**本地拒绝**在已提交 wire 时
+      同样只写一组 SSE 错误帧、不再 `WriteHeader`/写 JSON——BPS 未装配、`Prepare` 失败
+      （`rejectBPSHTTP`）、BPS 本地拒绝（`bpsHTTPError` 的 `isBPSLocalReject`）、codex 未装配
+      501（`callCodexResponses`）、codex 本地拒绝（`streamCodexResponsesCore` 的
+      `isCodexInvalidBody`）。已提交判据经**窄可选接口** `deliveryAwareCaller`
+      （`CallWithDelivery(..., delivery *streamDelivery)`，只有 `responsesCaller` 实现）从
+      `chatAttempt.call` 的 `callUpstream` 传入；**不改 `UpstreamCaller.Call` 签名**，
+      **不得在共享单例 `&responsesCaller{p}` 上存 per-request 字段**（CI 无 `-race`，竞争不会
+      被抓）。文案用该路径既有固定文案（`errBPSResponsesNotIntegrated.msg` /
+      `sdkbridge.BPSLocalRejectMessage(err)` / `codexInvalidBodyMsg` /
+      `errCodexResponsesNotIntegrated.msg`）；记录调用（`finishBPSLocalReject` /
+      `finishCodexInvalidBody` / `recordRejected` / `emitCodexOutcome` / `Release`）与
+      `handled=true` 语义不变，未提交行为逐字不变。用例锚：
+      `TestResponsesCommittedLocalReject`（A14 + 未提交对照组，含 BPS 本地拒绝路径）。
     - **落库两列口径（§5.3，别混）**：attempt 行 `error_type` 由
       `zeroStatusFailureClass` 按形态定（in-band 未知码载荷 `network` / 干净 EOF 零内容截断
       `5xx` / 预算 `timeout`）、`outcome` 恒 `network`（status 0）、`commit_state` 恒
       `not_sent`（语义 = 没收到 HTTP 状态）；err 行 `commit_state` 由
       `writeFailoverExhausted` 的 `lastCode != 0 || st.deliveredCommitted()` 定（已提交零业务帧
-      ⇒ `upstream_responded`，**不可计费**；不取 `sent_ambiguous`）。**净观测增量**：今日
+      ⇒ `upstream_responded`，**不可计费**；不取 `sent_ambiguous`）。**只有耗尽行**按
+      `deliveredCommitted()` 折算 `upstream_responded`；499/fatal 行（`classifyFailoverAttempt`
+      的 `commitStateFor` / `CommitNotSent`）与 4xx 行（`logWithCtx` 不写 commit ⇒ NULL）沿用
+      既有口径（B3 登记，不改行为）。**净观测增量**：今日
       「已提交 + 零业务帧」失败走 `handled=true` ⇒ 0 行 `attempt_logs`、
       `err_logs.attempt_ordinal` 为 NULL；本切片后每跳 1 行 `attempt_logs`、
       `err_logs.attempt_ordinal` 写末跳序号（是观测增量、不是回归）。零业务帧失败**零
       usage**：不落 `usage_logs`，err 行 token 为 0。
+    - **TTFT 口径**：零语义交付失败的 err 行 `TTFTMS` 为 **NULL**（`writeFailoverExhausted`
+      用 `r.Context()` 建行，不带 `ctxKeyTTFT{}`）；TTFT 事实仍进派发观测
+      `AttemptTiming.TTFTMS`（`carryStreamUsage`，见 `codex_responses_http_test.go` 的
+      `TestCodexResponsesStreamTTFTOnlyOnRealPayload`）。已交付形态的失败行照旧带 TTFT。
     - **客户端面变化（已声明）**：零语义交付的流失败不再补 SSE 错误帧（客户端也看不到截断
       原文）——无心跳/未提交形态落 **HTTP 错误面**（502 + 规则归一文案，截断原文进
       `err_logs.error_message`）；已被网关心跳提交的形态只写**一组** SSE 错误帧。上游注释帧在
@@ -580,7 +607,11 @@
       spec §10 禁改 `internal/rule`，登记为后续切片：改注释或给 pass 规则加 network 条件）。
       零内容截断仍落 `seed-5xx` 10m、预算仍 `seed-timeout` 10m（不变）。
     - 已知限制（不修）：换号后 `x-c3api-upstream-transport` 保持失败尝试的值（已提交改不了头）。
-    - 用例锚：`responses_predelivery_failover_test.go`（A2/A3/A4/A5/A6/A7/A9/A12/A13）。
+    - 用例锚：`responses_predelivery_failover_test.go`（A2/A3/A4/A5/A6/A7/A9/A12/A13 +
+      A15 `TestResponsesPreludeHoldLimitStopsFailover`，钉住交接条件的
+      `!out.BusinessFrameSent()` 守卫）；`responses_predelivery_local_reject_test.go`
+      （A14 + 未提交对照组：`TestResponsesCommittedLocalReject`，覆盖 BPS 未装配/Prepare
+      失败/本地拒绝与 codex 本地拒绝的已提交/未提交两面）。
   - `applyBilling` 的工具分量只在模型解析成功之后查（无价早退不再查表），单类工具靠
     该行价格指针、多类取均值快照；行缺失/错 mode 一律"免费 + NULL 快照"，**不做运行时兜底**。
 - **`usage_logs.total_tokens` 只有 buildLog 一个计算点**（spec `2026-12-07-stats-cache-accounting`
@@ -822,8 +853,8 @@ go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedCon
 go test ./internal/proxy/ -run 'TestCodexInvalidBodyIsClientError|TestConversationWorker|TestCodexConversation|TestCodexClientIdentityNeverEgress|TestConversationIdentifierPrecedence|TestAffinityPrefersSessionHeaders|TestFormatEntryConversationNoNewAllocs|TestCodexWSPrewarmFailureIsPreCommit' -count=1
 # 热路径 debug 守卫（F2）：AST 门——每个 `p.log.Debug` 必须落在 `if … DebugEnabled()` 体内
 go test ./internal/proxy/ -run 'TestHotPathDebugLogsAreGuarded' -count=1
-# 前置交接（spec sse-predelivery-failover A2–A13）：换号 / 已提交错误面 / 两列口径
-go test ./internal/proxy/ -run 'TestResponsesPreDeliveryFailover|TestResponsesPreDeliveryFailoverAfterCommit|TestResponsesSemanticDeliveredNoFailover|TestResponsesExhausted|TestResponsesCommitted4xx|TestNativeResponsesPreDeliveryFailover|TestResponsesPreludeEOFNoTerminalFailover|TestResponsesUnknownMetadataDisarmsHold' -count=1
+# 前置交接（spec sse-predelivery-failover A2–A15）：换号 / 已提交错误面 / 本地拒绝面 / 两列口径
+go test ./internal/proxy/ -run 'TestResponsesPreDeliveryFailover|TestResponsesPreDeliveryFailoverAfterCommit|TestResponsesSemanticDeliveredNoFailover|TestResponsesExhausted|TestResponsesCommitted4xx|TestNativeResponsesPreDeliveryFailover|TestResponsesPreludeEOFNoTerminalFailover|TestResponsesUnknownMetadataDisarmsHold|TestResponsesCommittedLocalReject|TestResponsesPreludeHoldLimitStopsFailover' -count=1
 # 流预算 ctx 测试缝（spec h7-budget-determinism）：8 调用点 AST 门 + 事件触发的 0b 出口
 go test ./internal/proxy/ -run 'TestStreamFailureH7|TestStreamBudget|TestTimeoutHealth|TestCommitStateForTruthTable' -count=1
 go test ./internal/proxy/ -run 'TestStreamFailureH7' -count=100

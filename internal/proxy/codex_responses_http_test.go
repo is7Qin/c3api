@@ -1051,7 +1051,7 @@ func TestCodexResponsesStreamMidstreamUpstreamError(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	w := &frameFailWriter{header: make(http.Header)}
 
-	code, respBody, handled, callErr := p.callCodexResponses(req.Context(), w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true)
+	code, respBody, handled, callErr := p.callCodexResponses(req.Context(), w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true, nil)
 	require.True(t, handled, "流中止已收尾（handled）")
 	require.Equal(t, 0, code)
 	require.Nil(t, respBody)
@@ -1092,7 +1092,7 @@ func TestCodexResponsesStreamDoneWriteAbort(t *testing.T) {
 	// 写 [DONE] 帧时失败（raw relay 逐帧转发；content-based 判据不受批 flush 影响）。
 	w := &frameFailWriter{header: make(http.Header), failContains: []byte("[DONE]")}
 
-	code, respBody, handled, callErr := p.callCodexResponses(req.Context(), w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true)
+	code, respBody, handled, callErr := p.callCodexResponses(req.Context(), w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true, nil)
 	require.True(t, handled)
 	require.Equal(t, 0, code)
 	require.Nil(t, respBody)
@@ -1171,7 +1171,7 @@ func TestCodexResponsesStreamClientDisconnect(t *testing.T) {
 	var handled bool
 	go func() {
 		defer close(done)
-		code, _, handled, _ = p.callCodexResponses(ctx, w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true)
+		code, _, handled, _ = p.callCodexResponses(ctx, w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true, nil)
 	}()
 	<-w.first // 首帧写出中（阻塞）——模拟客户端停滞窗口
 	cancel()  // 客户端断开

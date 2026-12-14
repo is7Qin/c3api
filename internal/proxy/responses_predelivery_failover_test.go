@@ -726,3 +726,51 @@ func TestResponsesUnknownMetadataDisarmsHold(t *testing.T) {
 		require.Contains(t, body, "second-attempt-ok", "body=%q", body)
 	})
 }
+
+// --- A15：超限降级后 BusinessFrameSent 守卫（B 裁 B2；P-5 变异钉住） ---
+//
+// 假上游先发 holdMaxFrames+2 个**非注释**前导帧（response.metadata；holdMaxFrames=64
+// 未导出，故写死 66 并在计数处注明），再发未知码 in-band 错误载荷：
+//   - 第 65 帧到达时 hold.stage 超限 ⇒ 按序写出已暂存的 64 帧 + 第 65/66 帧（永久
+//     停用暂存）⇒ BusinessFrameSent()==true，而 sawContent/terminalSeen 仍为 false；
+//   - 随后的未知码错误载荷走 `exit == streamExitCommitted`，新分支必须被
+//     `!out.BusinessFrameSent()` 挡下（已交付前导帧、不能再换号）⇒ 单跳 + 恰一组
+//     错误帧；删掉该守卫的变异会让 2 候选下的第 2 跳被尝试（attempts()==2）且
+//     客户端出现第二跳帧 ⇒ 本用例变红。
+func TestResponsesPreludeHoldLimitStopsFailover(t *testing.T) {
+	testHealthSink.reset()
+	const preludeFrames = 66 // = holdMaxFrames(64) + 2（pkg/sserelay 常量未导出）
+	var script strings.Builder
+	for i := range preludeFrames {
+		script.WriteString(`data: {"type":"response.metadata","metadata":{"tag":"limit-prelude","seq":`)
+		script.WriteString(strconv.Itoa(i))
+		script.WriteString(`}}` + "\n\n")
+	}
+	script.WriteString(preDeliveryOverloadFrame)
+	up, u := newPreDeliveryUpstream(t, "/backend-api/codex/responses",
+		preDeliveryReply{status: 200, body: script.String()},
+		preDeliveryReply{status: 200, body: preDeliveryOKScript})
+	store := &captureLogStore{}
+	p, _ := preDeliveryCodexProxy(t, up.URL, store)
+	resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+
+	require.Equal(t, 1, u.attempts(),
+		"超限降级已写出前导帧（BusinessFrameSent）⇒ 不得换号；2 候选下仍须恰一次尝试")
+	require.Len(t, u.authSet(), 1, "只有首跳被尝试；auths=%v", u.authList())
+	require.Equal(t, http.StatusOK, resp.StatusCode, "body=%q", body)
+	require.Contains(t, body, `"tag":"limit-prelude"`, "已释放的第 1 跳前导帧必须已下行；body=%q", body)
+	require.Contains(t, body, `"seq":0`, "前导帧按到达顺序释放（首帧）；body=%q", body)
+	require.Contains(t, body, `"seq":65`, "超限后第 66 帧直接写出；body=%q", body)
+	require.NotContains(t, body, "second-attempt-ok", "不得出现第 2 跳帧；body=%q", body)
+	require.Equal(t, 1, strings.Count(body, "event: error"), "已交付失败补恰一组错误帧；body=%q", body)
+	require.Equal(t, 1, countType(sseTopLevelTypes(body), "response.failed"), "body=%q", body)
+	require.Contains(t, body, inbandOverloadMsg,
+		"已交付分支错误帧文案 = 上游 message（与 A13 同口径）；body=%q", body)
+
+	rows := preDeliveryCodexRows(t, p, store, 2)
+	require.Equal(t, logTracks{usage: 1, errs: 1, abort: 0}, inbandTracks(rows),
+		"已交付失败 = 双轨；rows=%+v", rows)
+	row := inbandErrRowDedup(t, rows)
+	require.Equal(t, domain.Err5xx, row.ErrorType, "未知码载荷 ⇒ 5xx")
+	requireCommitState(t, row, CommitSentAmbiguous)
+}

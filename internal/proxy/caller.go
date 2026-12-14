@@ -90,6 +90,29 @@ type UpstreamCaller interface {
 		start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (code int, respBody []byte, handled bool, err error)
 }
 
+// deliveryAwareCaller 窄可选接口（spec sse-predelivery-failover §13 B1）：仅
+// Responses 车道（responsesCaller）实现，接受 per-request 交付事实，供车道本地
+// 拒绝面（BPS 未装配/Prepare 失败/本地拒绝、codex 未装配/本地拒绝）在 wire 已被
+// 网关心跳提交时改只写 SSE 错误帧。**不改 UpstreamCaller.Call 签名**；delivery
+// 经参数流入，绝不在共享单例（forward.go 注册的 &responsesCaller{p}）上存字段
+// （CI 无 -race，数据竞争不会被抓）。
+type deliveryAwareCaller interface {
+	CallWithDelivery(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64,
+		start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery *streamDelivery) (code int, respBody []byte, handled bool, err error)
+}
+
+// callUpstream 派发一次上游调用（chatAttempt.call 三处统一入口）：只有
+// delivery 非 nil 且 caller 实现窄可选接口时才走 CallWithDelivery；其余格式的
+// delivery 恒 nil ⇒ 原 UpstreamCaller.Call 路径（零新增行为/分配）。
+func callUpstream(caller UpstreamCaller, ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery *streamDelivery) (int, []byte, bool, error) {
+	if delivery != nil {
+		if dc, ok := caller.(deliveryAwareCaller); ok {
+			return dc.CallWithDelivery(ctx, w, r, reqID, groupID, start, sel, cred, body, stream, delivery)
+		}
+	}
+	return caller.Call(ctx, w, r, reqID, groupID, start, sel, cred, body, stream)
+}
+
 // extractTier 提取并归一化请求体 service_tier（resp-ws 专用，纯函数；HTTP 路径
 // 由 handleFormat 的 scanKeys 单遍提取直接判定——同语义不同入口）：gjson 顶层
 // 读取零分配；类型错误（非 string/null）→ error（WS 错误帧语义，调用方决定
@@ -539,13 +562,13 @@ func (a *chatAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.R
 	)
 	switch credential.ChannelOf(sel.CredentialType) {
 	case credential.ChannelCodex:
-		code, respBody, handled, callErr = caller.Call(ctx, w, r, reqID, groupID, start, sel, "", body, st.stream)
+		code, respBody, handled, callErr = callUpstream(caller, ctx, w, r, reqID, groupID, start, sel, "", body, st.stream, st.delivery)
 	case credential.ChannelBPS:
 		if st.format != domain.FormatOpenAIResponses || st.routeFormat != domain.FormatOpenAIResponses {
-			a.p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, reqModel, st.format)
+			a.p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, reqModel, st.format, st.delivery)
 			return 0, nil, nil, true, nil
 		}
-		code, respBody, handled, callErr = caller.Call(ctx, w, r, reqID, groupID, start, sel, "", body, st.stream)
+		code, respBody, handled, callErr = callUpstream(caller, ctx, w, r, reqID, groupID, start, sel, "", body, st.stream, st.delivery)
 	default:
 		cred, err := a.p.credentialFor(sel)
 		if err != nil {
@@ -554,7 +577,7 @@ func (a *chatAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.R
 		// err 保留（部署故障修复：错误文本落盘）：code 承载分类（0=连接级/
 		// 凭据错、4xx、429、5xx），callErr 提供 err.Error() 文本——仅错误
 		// 分支消费（成功路径零新增分配）。
-		code, respBody, handled, callErr = caller.Call(ctx, w, r, reqID, groupID, start, sel, cred, body, st.stream)
+		code, respBody, handled, callErr = callUpstream(caller, ctx, w, r, reqID, groupID, start, sel, cred, body, st.stream, st.delivery)
 	}
 	// code==0 && callErr != nil 的网络错误分类（Warn）在循环内完成；本 attempt
 	// 只代发 Warn（文案 chat 版）。ctx.Err()==nil 判定与循环 499 分支同序

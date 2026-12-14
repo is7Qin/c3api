@@ -211,7 +211,7 @@ func TestStreamFailureH5DownstreamWriteFailureAfterFramesIsSentAmbiguous(t *test
 	w := &frameFailWriter{header: make(http.Header), failContains: []byte("[DONE]")}
 
 	code, _, handled, err := p.callCodexResponses(req.Context(), w, req, "req-1", 10, time.Now(), sel,
-		[]byte(`{"model":"gpt-4o","stream":true}`), true)
+		[]byte(`{"model":"gpt-4o","stream":true}`), true, nil)
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.Equal(t, 0, code)
@@ -245,7 +245,7 @@ func TestStreamFailureH6CrossExitDeliveryFactsAgree(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 		rec := httptest.NewRecorder()
 		code, _, handled, err := p.callCodexResponses(req.Context(), rec, req, "req-1", 10, time.Now(), sel,
-			[]byte(`{"model":"gpt-4o","stream":true}`), true)
+			[]byte(`{"model":"gpt-4o","stream":true}`), true, nil)
 		require.NoError(t, err)
 		require.True(t, handled)
 		require.Equal(t, 0, code)

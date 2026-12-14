@@ -108,7 +108,7 @@ func emitCodexOutcome(ctx context.Context, p *Proxy, sel *api.Selection, o Attem
 //     FailAccount 快照摘除——failover 不重试同账号）；code 0 → 连接级
 //     MarkResult(RuleKindOf(0)) + 转移其它账号（与 images 路径同语义）
 //   - RefreshError/网络 → code 0 → failover 可重试
-func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, body []byte, stream bool) (int, []byte, bool, error) {
+func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, body []byte, stream bool, delivery *streamDelivery) (int, []byte, bool, error) {
 	// 生效传输头（spec §6）：每个响应都带"网关选了什么腿"。写在这里是**唯一**
 	// 写点——它同时覆盖下面两条早退（p.codex == nil 的 501、sel.Ext == nil 的
 	// errCodexExtMissing）与流式/非流式两个入口；每次 attempt 重设，WriteHeader
@@ -129,6 +129,11 @@ func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r
 		emitCodexOutcome(ctx, p, sel, o, &AttemptHealthEvent{Kind: rule.Kind5xx, ErrorMessage: errCodexResponsesNotIntegrated.msg})
 		sel.HandleOrDetached().Release()
 		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, http.StatusNotImplemented, domain.ErrBilling, 0, usageTuple{}, start, errCodexResponsesNotIntegrated.msg)
+		if delivery.isCommitted() {
+			// 已提交 wire（§5.4 / §13 B1）：记录面不变，错误面只写一组 Responses 错误帧。
+			writeCommittedStreamError(w, domain.FormatOpenAIResponses, errCodexResponsesNotIntegrated.msg)
+			return 0, nil, true, nil
+		}
 		writeErr(w, errCodexResponsesNotIntegrated)
 		return 0, nil, true, nil
 	}
@@ -144,7 +149,7 @@ func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r
 	// Codex 端点归 SDK 官方默认，网关不再派生 BaseURL。
 	cred := sel.HandleOrDetached().Credential()
 	if stream {
-		return p.streamCodexResponses(ctx, w, r, reqID, groupID, start, sel, reqModel, &cred, body)
+		return p.streamCodexResponses(ctx, w, r, reqID, groupID, start, sel, reqModel, &cred, body, delivery)
 	}
 	return p.nonstreamCodexResponses(ctx, w, r, reqID, groupID, start, sel, reqModel, &cred, body)
 }
@@ -278,8 +283,8 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 
 // streamCodexResponses 直连 codex resp 流式（薄封装 core：注入直连 plan——上游
 // 原始 SSE 字节 verbatim 透传；日志口径 openai-responses）。
-func (p *Proxy) streamCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte) (int, []byte, bool, error) {
-	return p.streamCodexResponsesCore(ctx, w, r, reqID, groupID, start, sel, reqModel, cred, body, codexDirectStreamPlan(), sel.CodexResponsesTransport)
+func (p *Proxy) streamCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, delivery *streamDelivery) (int, []byte, bool, error) {
+	return p.streamCodexResponsesCore(ctx, w, r, reqID, groupID, start, sel, reqModel, cred, body, codexDirectStreamPlan(), sel.CodexResponsesTransport, delivery)
 }
 
 // streamCodexResponsesCore 流式 codex resp core（渲染经注入 plan——core 体内无
@@ -302,7 +307,7 @@ func (p *Proxy) streamCodexResponses(ctx context.Context, w http.ResponseWriter,
 // 断开/超时/已提交错误收尾走统一出口判定 classifyStreamExit（§3.7）：客户端取消
 // → 不 MarkResult（200 ErrAbort——上游已消费请求，token 取断前已收 usage）；
 // 未提交读取失败 → pipeline；已提交 → 客户端协议 SSE error + recordStreamAbort。
-func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, plan codexStreamPlan, transport domain.CodexResponsesTransport) (int, []byte, bool, error) {
+func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, plan codexStreamPlan, transport domain.CodexResponsesTransport, delivery *streamDelivery) (int, []byte, bool, error) {
 	ctx, cancel := p.streamBudgetCtx(ctx)
 	defer cancel()
 	streamBody, err := setModel(body, sel.Model)
@@ -325,9 +330,15 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		if r.Context().Err() != nil {
 			return 0, nil, false, r.Context().Err()
 		}
-		// SDK 本地拒绝（§5.4）：首帧前、头未提交——本地 400 终止，不分类不转移。
+		// SDK 本地拒绝（§5.4）：首帧前——本地 400 终止，不分类不转移。按本切片
+		// 后的新形态，首跳可能已用网关心跳提交 wire（§13 B1）：此时不能再
+		// WriteHeader/写 JSON，改只写一组 Responses 错误帧（记录面不变）。
 		if isCodexInvalidBody(err) {
 			p.finishCodexInvalidBody(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat)
+			if delivery.isCommitted() {
+				writeCommittedStreamError(w, domain.FormatOpenAIResponses, codexInvalidBodyMsg)
+				return 0, nil, true, nil
+			}
 			writeCodexInvalidBody(w)
 			return 0, nil, true, nil
 		}

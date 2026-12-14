@@ -33,11 +33,18 @@ type streamDelivery struct {
 	committed bool
 }
 
+// isCommitted 已提交判据（nil 安全，spec §13 B1）：`committed` 字段的唯一读点。
+// 骨架与 sink 经 attemptState.deliveredCommitted 读，车道本地拒绝面（BPS/codex）
+// 经传入的 *streamDelivery 读——两边同源，处处不得再展开 `d != nil && d.committed`。
+func (d *streamDelivery) isCommitted() bool {
+	return d != nil && d.committed
+}
+
 // deliveredCommitted 已提交 wire 的交付事实（nil = 非 Responses 流式请求）。
 // 唯一判据入口：骨架（applyPassthroughHeader 跳过）与 httpSink（错误面）都读
 // 它，不得各自展开 `st.delivery != nil && st.delivery.committed`。
 func (st attemptState) deliveredCommitted() bool {
-	return st.delivery != nil && st.delivery.committed
+	return st.delivery.isCommitted()
 }
 
 // preDeliveryFailure 车道的「零业务帧交接」错误包装（spec §5.2 分支 3）：wire

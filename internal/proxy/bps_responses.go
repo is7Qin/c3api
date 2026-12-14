@@ -88,9 +88,15 @@ func writeBPSInvalidBodyFrame(ctx context.Context, client *websocket.Conn, err e
 	return writeCodexInvalidBodyFrameMessage(ctx, client, sdkbridge.BPSLocalRejectMessage(err))
 }
 
-func (p *Proxy) bpsHTTPError(ctx context.Context, w http.ResponseWriter, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, err error) (int, []byte, bool, error) {
+func (p *Proxy) bpsHTTPError(ctx context.Context, w http.ResponseWriter, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, err error, delivery *streamDelivery) (int, []byte, bool, error) {
 	if isBPSLocalReject(err) {
 		p.finishBPSLocalReject(ctx, reqID, groupID, start, sel, reqModel, domain.FormatOpenAIResponses)
+		if delivery.isCommitted() {
+			// 已提交 wire（§5.4 / §13 B1）：不 WriteHeader、不写 JSON，只写一组
+			// Responses 错误帧；文案与未提交面同源（BPSLocalRejectMessage）。
+			writeCommittedStreamError(w, domain.FormatOpenAIResponses, sdkbridge.BPSLocalRejectMessage(err))
+			return 0, nil, true, nil
+		}
 		writeErr(w, bpsInvalidBody(err))
 		return 0, nil, true, nil
 	}
@@ -104,13 +110,23 @@ func (p *Proxy) finishBPSLocalReject(ctx context.Context, reqID string, groupID 
 	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, http.StatusBadRequest, domain.Err4xx, usageTuple{}, start)), CommitNotSent))
 }
 
-func (p *Proxy) rejectBPSHTTP(w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat) {
+func (p *Proxy) rejectBPSHTTP(w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat, delivery *streamDelivery) {
 	if sel == nil {
+		if delivery.isCommitted() {
+			writeCommittedStreamError(w, domain.FormatOpenAIResponses, errBPSResponsesNotIntegrated.msg)
+			return
+		}
 		writeErr(w, errBPSResponsesNotIntegrated)
 		return
 	}
 	sel.HandleOrDetached().Release()
 	p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, errBPSResponsesNotIntegrated.status, domain.ErrBilling, 0, usageTuple{}, start, errBPSResponsesNotIntegrated.msg)
+	if delivery.isCommitted() {
+		// 已提交 wire（§5.4 / §13 B1）：记录面与释放顺序不变，错误面改一组
+		// Responses 错误帧（不 WriteHeader、不写 JSON）。
+		writeCommittedStreamError(w, domain.FormatOpenAIResponses, errBPSResponsesNotIntegrated.msg)
+		return
+	}
 	writeErr(w, errBPSResponsesNotIntegrated)
 }
 

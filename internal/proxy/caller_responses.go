@@ -25,17 +25,30 @@ type responsesCaller struct{ p *Proxy }
 
 // responsesCaller 负责 Responses 原始字节转发、response.completed 用量提取和图像调用计数。
 
+// Call 实现 UpstreamCaller（共享单例、无 per-request 状态）：委托内部实现，
+// 交付事实为 nil（直调面不具备前置交接事实）。
 func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
+	return c.callWithDelivery(ctx, w, r, reqID, groupID, start, sel, cred, body, stream, nil)
+}
+
+// CallWithDelivery 实现窄可选接口 deliveryAwareCaller（spec §13 B1）：只由
+// chatAttempt.call 在 st.delivery != nil 时调用；delivery 经参数流入（共享
+// 单例上不存字段）。
+func (c *responsesCaller) CallWithDelivery(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery *streamDelivery) (int, []byte, bool, error) {
+	return c.callWithDelivery(ctx, w, r, reqID, groupID, start, sel, cred, body, stream, delivery)
+}
+
+func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery *streamDelivery) (int, []byte, bool, error) {
 	p := c.p
 	// 按凭证类型分流：codex 凭证走适配层；BPS 也必须有独立适配层，
 	// 绝不能落入下方的静态 key 原始透传路径。
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
-		return p.callCodexResponses(ctx, w, r, reqID, groupID, start, sel, body, stream)
+		return p.callCodexResponses(ctx, w, r, reqID, groupID, start, sel, body, stream, delivery)
 	}
 	var prepared *sdkbridge.BPSPrepared
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS {
 		if p.bps == nil {
-			p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses)
+			p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses, delivery)
 			return 0, nil, true, nil
 		}
 		var err error
@@ -44,7 +57,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			if ctx.Err() != nil {
 				return 0, nil, false, ctx.Err()
 			}
-			p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses)
+			p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses, delivery)
 			return 0, nil, true, nil
 		}
 		defer prepared.Close()
@@ -67,7 +80,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		if prepared != nil {
 			resp, err = prepared.StreamBody(ctx, streamBody)
 			if err != nil {
-				return p.bpsHTTPError(ctx, w, reqID, groupID, start, sel, reqModel, err)
+				return p.bpsHTTPError(ctx, w, reqID, groupID, start, sel, reqModel, err, delivery)
 			}
 		} else {
 			// request_patch：既有变换（setModel）之后、出网之前最后一步。
@@ -257,7 +270,7 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		defer cancel()
 		result, err := prepared.Responses(callCtx, upBody)
 		if err != nil {
-			return p.bpsHTTPError(callCtx, w, reqID, groupID, start, sel, reqModel, err)
+			return p.bpsHTTPError(callCtx, w, reqID, groupID, start, sel, reqModel, err, delivery)
 		}
 		data = result.Raw
 	} else {

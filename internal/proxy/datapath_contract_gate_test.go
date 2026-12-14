@@ -87,8 +87,13 @@ const (
 	// wire 的交付事实 streamDelivery + 零业务帧交接包装 preDeliveryFailure + 已提交
 	// 错误面写出助手）。它只碰 attemptState/ResponseWriter，**不碰 api.Selection /
 	// 句柄** ⇒ 契约/Release/句柄位点不变；仅扫描文件数 61 → 62。
+	// sse-predelivery-failover P6 修复轮（B1）：交付事实经窄可选接口传入 Responses
+	// 车道——新增 `deliveryAwareCaller.CallWithDelivery`（接口方法）、dispatch 助手
+	// `callUpstream`、`responsesCaller.CallWithDelivery` 与内部实现 `callWithDelivery`
+	// 各带 1 个 `*api.Selection` 形参位点 ⇒ 契约位点 99 → 103；它们不新增
+	// `HandleOrDetached()` 调用（sel 仅透传）⇒ Release/句柄位点不变。
 	datapathScanFiles     = 62
-	datapathContractSites = 99
+	datapathContractSites = 103
 	datapathReleaseSites  = 42
 	datapathHandleCalls   = 54
 	datapathContractFloor = 84 // V0 下限

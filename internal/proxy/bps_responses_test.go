@@ -62,7 +62,7 @@ func TestBPSUpstreamBodyFlowsToPipeline(t *testing.T) {
 	p := &Proxy{}
 	w := httptest.NewRecorder()
 	code, body, handled, handledErr := p.bpsHTTPError(context.Background(), w, "req", 1, time.Now(),
-		&api.Selection{AccountID: 1}, "gpt-5.1", cause)
+		&api.Selection{AccountID: 1}, "gpt-5.1", cause, nil)
 	require.False(t, handled)
 	require.Equal(t, http.StatusBadRequest, code)
 	require.JSONEq(t, raw, string(body), "HTTP 面把上游 body 交给 pipeline")
