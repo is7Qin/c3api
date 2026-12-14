@@ -2,22 +2,28 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-// 组织编辑器纯逻辑的回归（X7 / O5-F1）：P0 数据丢失修复此前只活在页面组件里，
-// node --test 完全测不到。四条判据各一组用例：
+// 组织编辑器纯逻辑的回归（X7 / O5-F1 + org-admin-completeness S5 的搜索即添加）：
+// P0 数据丢失修复此前只活在页面组件里，node --test 完全测不到。五条判据各一组用例：
 //   - 读失败不得产出可保存草稿（空数组兜底 = 保存一次清空组织）；
 //   - nil 倍率（授予但不改价）↔ 空文本往返不丢；
 //   - 非法/重复授予行在提交前丢弃（权威校验仍在服务端）；
-//   - 三连写顺序执行、失败即中止，错误带「停在哪一步」（后端无跨端点事务）。
+//   - 三连写顺序执行、失败即中止，错误带「停在哪一步」（后端无跨端点事务）；
+//   - 已选集合（成员 chips / 授予 chips）的增删去重保序（S5 的搜索即添加）。
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  addOrgAssignment,
+  addOrgMemberId,
   bodyFromAssignments,
   draftFromAssignments,
   draftFromDetail,
   isOrgDraftReady,
-  parseIDList,
+  orgDraftProblem,
+  removeOrgAssignment,
+  removeOrgMemberId,
   runOrgSaveSequence,
   runOrgSaveStep,
+  setOrgAssignmentMultiplier,
 } from './org-draft.ts'
 
 // detail 造一份最小 GET /organizations/{id} 回执：owner active + 普通 active +
@@ -68,7 +74,7 @@ describe('预填：owner/active 成员/nil 倍率投影', () => {
     assert.equal(draft!.name, ' acme ')
     assert.equal(draft!.status, 'active')
     assert.equal(draft!.ownerText, '11')
-    assert.equal(draft!.memberText, '11, 12')
+    assert.deepEqual(draft!.memberIds, [11, 12], 'removed 成员不进已选集合')
     assert.deepEqual(draft!.assignments, [
       { groupId: '3', multiplier: '' },
       { groupId: '4', multiplier: '1.5' },
@@ -138,12 +144,87 @@ describe('非法行丢弃（权威校验在服务端）', () => {
       { group_id: 2.5, price_multiplier: 1 },
     ])
   })
+})
 
-  it('parseIDList 丢弃空/非数字/非正，重复去重，空文本 = 空数组', () => {
-    assert.deepEqual(parseIDList(''), [])
-    assert.deepEqual(parseIDList('  '), [])
-    assert.deepEqual(parseIDList('11, 12 12 abc -1 0 13'), [11, 12, 13])
-    assert.deepEqual(parseIDList('7\n8\t8'), [7, 8])
+describe('搜索即添加：已选集合的增删（S5 / A11）', () => {
+  it('成员：追加去重且保序；重复点选逐字节返回原数组（不触发无意义重渲染）', () => {
+    const ids = [11, 12]
+    assert.deepEqual(addOrgMemberId(ids, 13), [11, 12, 13])
+    assert.equal(addOrgMemberId(ids, 12), ids, '已存在必须返回原引用')
+    // 非法 id（0/负数/非整数）不进去——服务端会 400，前端不制造脏值
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      assert.equal(addOrgMemberId(ids, bad), ids, `非法 id 必须被挡：${bad}`)
+    }
+  })
+
+  it('成员：移除只删命中的一条；未命中逐字节返回原数组', () => {
+    assert.deepEqual(removeOrgMemberId([11, 12, 13], 12), [11, 13])
+    const ids = [11]
+    assert.equal(removeOrgMemberId(ids, 99), ids)
+  })
+
+  it('授予：加一条（倍率空 = 授予但不改价），同组重复添加不产生第二行', () => {
+    const rows = addOrgAssignment([], 3)
+    assert.deepEqual(rows, [{ groupId: '3', multiplier: '' }])
+    assert.equal(addOrgAssignment(rows, 3), rows, '重复 group_id 必须返回原引用')
+    assert.deepEqual(addOrgAssignment(rows, 4), [
+      { groupId: '3', multiplier: '' },
+      { groupId: '4', multiplier: '' },
+    ])
+    // 非法组 id 不得凭空造出不存在的授予行
+    for (const bad of [0, -2, 2.5]) assert.equal(addOrgAssignment(rows, bad), rows)
+  })
+
+  it('授予：改倍率只动命中的那行；行不存在则不改（chip 先移除再改不会复活授予）', () => {
+    const rows = [
+      { groupId: '3', multiplier: '' },
+      { groupId: '4', multiplier: '1.5' },
+    ]
+    assert.deepEqual(setOrgAssignmentMultiplier(rows, 3, '0.5'), [
+      { groupId: '3', multiplier: '0.5' },
+      { groupId: '4', multiplier: '1.5' },
+    ])
+    assert.equal(setOrgAssignmentMultiplier(rows, 9, '1'), rows)
+    assert.deepEqual(bodyFromAssignments(setOrgAssignmentMultiplier(rows, 3, '0.5')), [
+      { group_id: 3, price_multiplier: 0.5 },
+      { group_id: 4, price_multiplier: 1.5 },
+    ])
+  })
+
+  it('授予：撤销一条；未命中逐字节返回原数组', () => {
+    const rows = [
+      { groupId: '3', multiplier: '' },
+      { groupId: '4', multiplier: '1.5' },
+    ]
+    assert.deepEqual(removeOrgAssignment(rows, 3), [{ groupId: '4', multiplier: '1.5' }])
+    assert.equal(removeOrgAssignment(rows, 9), rows)
+  })
+})
+
+describe('保存阻断判据（orgDraftProblem）', () => {
+  const base = () => draftFromDetail(detail())!
+
+  it('就绪草稿没有阻断原因', () => {
+    assert.equal(orgDraftProblem(base()), null)
+  })
+
+  it('空名 / 只有空白的名字 ⇒ name', () => {
+    for (const name of ['', '   ']) {
+      assert.deepEqual(orgDraftProblem({ ...base(), name }), { code: 'name' })
+    }
+  })
+
+  it('没有 owner ⇒ owner（不猜第一个成员）', () => {
+    assert.deepEqual(orgDraftProblem({ ...base(), ownerText: '' }), { code: 'owner' })
+  })
+
+  it('倍率非法 ⇒ multiplier + 命中的 group id；留空合法（授予但不改价）', () => {
+    const rows = [{ groupId: '3', multiplier: '0.00004' }, { groupId: '4', multiplier: '' }]
+    assert.deepEqual(orgDraftProblem({ ...base(), assignments: rows }), { code: 'multiplier', groupId: 3 })
+    // 0 与 [0.0001, 10] 都合法（0 = 免费，不是「未设置」）
+    assert.equal(orgDraftProblem({ ...base(), assignments: [{ groupId: '3', multiplier: '0' }] }), null)
+    assert.equal(orgDraftProblem({ ...base(), assignments: [{ groupId: '3', multiplier: '10' }] }), null)
+    assert.equal(orgDraftProblem({ ...base(), assignments: [{ groupId: '3', multiplier: '0.0001' }] }), null)
   })
 })
 

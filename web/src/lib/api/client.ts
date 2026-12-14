@@ -317,7 +317,13 @@ export class ApiClient {
   // —— 组织政策轴（spec 2026-12-12-org-shared-balance P1，/app/organizations）——
   // 成员与组织级分组授予都是**替换式**（未列出即移除/撤销，空数组 = 清空授予）；
   // 倍率在 API 边界是正常值（1.5 = ×1.5），内部万分数由 handler 换算。
-  listOrganizations = () => this.request<components['schemas']['Organization'][]>('/organizations')
+  //
+  // 列表契约（org-admin-completeness S2）：**裸数组 → `{items, total}` 信封**（破坏性
+  // 变更，生成物同批更新）；`search` 同时匹配组织名与成员/owner 邮箱、`status` 缺省 =
+  // 全部（非法值服务端 400，不是静默忽略）、`limit` 裁剪到 [1,200]、`offset` 负数归零。
+  // 参数装配的唯一实现在 `lib/org-admin.ts`（`orgListParams`），调用点不自己拼。
+  listOrganizations = (p?: { search?: string; status?: 'active' | 'disabled'; limit?: number; offset?: number }) =>
+    this.request<components['schemas']['OrganizationList']>('/organizations', { params: toQuery(p) })
   createOrganization = (b: components['schemas']['OrganizationCreate']) => this.request<components['schemas']['Organization']>('/organizations', { method: 'POST', body: JSON.stringify(b) })
   getOrganization = (id: number) => this.request<components['schemas']['OrganizationDetail']>(`/organizations/${id}`)
   patchOrganization = (id: number, b: components['schemas']['OrganizationPatch']) => this.request<components['schemas']['Organization']>(`/organizations/${id}`, { method: 'PATCH', body: JSON.stringify(b) })
