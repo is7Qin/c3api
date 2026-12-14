@@ -101,6 +101,26 @@ type Config struct {
 	// 触发）。映射帧字节生命周期仅限本帧：Mapper 返回后 relay 立即写出，调用
 	// 方可复用缓冲。
 	Mapper func(Event) (frame []byte, drop bool)
+	// HoldPrelude 可选的前导帧暂存判据（spec sse-predelivery-failover §4）：
+	// 返回 true ⇒ 本帧**暂存**不写出；首个返回 false 的帧到达时**先按到达顺序
+	// 释放暂存、再写当前帧**，本流此后直接转发（不再调用本回调）。nil = 关闭
+	// （原行为逐字不变；热路径只多一次布尔判定、零额外分配）。
+	//
+	// 调用点在 OnEvent 之后、写缓冲之前；参数视图同 OnEvent。**暂存的是 Mapper
+	// 之后的字节**（`out`）并 **copy 出池化/复用缓冲**（Event/Mapper 返回切片
+	// 生命周期仅本帧）。Mapper drop 帧（`out == nil`）既不暂存也不写出、也不调用
+	// 本回调（只有 OnEvent 对 drop 帧触发）。
+	//
+	// 纯注释帧（不含 data 且不含 event 字段，判据见 holdComment）即使判据为 true
+	// 也不暂存、不原样转发，改为调用 Output.Heartbeat()：只置 Committed、不计业务
+	// 字节（不置 BusinessFrameSent）、不受 Interval<=0 限制。`event:`-only 帧不按
+	// 注释处理，仍按本判据暂存。
+	//
+	// 释放时机**仅**首个 false 帧：读错误 / 取消 / 写失败 / 干净 EOF（无 false 帧）
+	// 一律**丢弃**暂存、不写出（零语义交付的失败不得变成业务帧）。上限
+	// holdMaxFrames / holdMaxBytes 超限即按序写出并**永久停用**暂存（降级为逐帧
+	// 转发，不无界增长、不重复下发前导帧）。
+	HoldPrelude func(Event) bool
 	// Terminal 可选：正常 EOF（读循环无错误结束）时调用一次，返回的帧（非空）
 	// 在末次 drain 之后、deadline watcher 停止之前写出并 drain——用于 mapper
 	// 无法自产的协议终止帧（如 converted 源 [DONE] 无 completed 时补发的目标
@@ -139,9 +159,69 @@ type relay struct {
 	rb    *readBuf
 	frame *bytes.Buffer // 当前帧原始字节（池化复用；归属 relayBufio）
 	cfg   Config
+	hold  hold // 前导帧暂存（Config.HoldPrelude；on=false 时热路径只多一次判定）
 
 	stopWatch chan struct{}  // 关闭后 deadline watcher 退出
 	wg        sync.WaitGroup // deadline watcher 汇合（替代 deadlineDone chan；spec 2026-08-15-gc-opt-ab）
+}
+
+// holdMaxFrames / holdMaxBytes 前导帧暂存的硬上限（spec sse-predelivery-failover
+// §4/§5.5）。超限 = 按到达顺序写出已暂存帧 + 永久停用暂存（降级为逐帧直写）：
+// 既不无界增长内存，也不重复下发前导帧；代价是放弃本流的换号资格。
+const (
+	holdMaxFrames = 64
+	holdMaxBytes  = 256 << 10
+)
+
+// hold 前导帧暂存状态：只由 relay goroutine 独占（无锁；Output 既有互斥已覆盖
+// 写边界）。frames 存的是 **Mapper 之后字节的独立副本**——必须 copy 出池化/复用
+// 缓冲（frame 与 Mapper 返回值生命周期仅限本帧，根 AGENTS.md 反模式 #8）。
+// 释放/丢弃即失引用。
+type hold struct {
+	// on 暂存仍在生效：首个非前导帧或超限后永久关闭。on 为 true ⇒
+	// cfg.HoldPrelude != nil（构造期由 Relay 保证，此后只会由 true 变 false）。
+	on     bool
+	frames [][]byte // 已暂存帧（到达顺序）
+	bytes  int      // 已暂存字节数（holdMaxBytes 判据）
+}
+
+// reset 丢弃全部暂存（错误 / 取消 / 写失败 / 干净 EOF 无触发帧，以及流结束收尾）。
+func (h *hold) reset() {
+	for i := range h.frames {
+		h.frames[i] = nil
+	}
+	h.frames = h.frames[:0]
+	h.bytes = 0
+}
+
+// release 按到达顺序写出全部暂存帧并丢弃暂存：无论写出成功与否都不再保留
+// （写失败由调用方传播，剩余暂存同样不得再写出）。
+func (h *hold) release(o *Output) error {
+	for i, f := range h.frames {
+		h.frames[i] = nil // 先失引用：写失败路径也不残留
+		if _, err := o.WriteFrame(f); err != nil {
+			h.frames, h.bytes = h.frames[:0], 0
+			return err
+		}
+	}
+	h.frames, h.bytes = h.frames[:0], 0
+	return nil
+}
+
+// stage 复制并暂存本帧（copy 出池化/复用缓冲）。超限 ⇒ 先按序释放暂存、永久停用
+// 暂存，再直接写出本帧——降级为原有逐帧转发。
+func (h *hold) stage(o *Output, out []byte) error {
+	if len(h.frames) >= holdMaxFrames || h.bytes+len(out) > holdMaxBytes {
+		h.on = false
+		if err := h.release(o); err != nil {
+			return err
+		}
+		_, err := o.WriteFrame(out)
+		return err
+	}
+	h.frames = append(h.frames, append([]byte(nil), out...))
+	h.bytes += len(out)
+	return nil
 }
 
 // readBuf 是 relay 的读侧缓冲：自有字节缓冲 + 显式 fill，把「切出一行」与
@@ -325,6 +405,7 @@ func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Conf
 		out:       out,
 		rb:        &rb.rb,
 		frame:     &rb.frame,
+		hold:      hold{on: cfg.HoldPrelude != nil},
 		stopWatch: make(chan struct{}),
 	}
 	// goroutine 启动前 Add——此后 wg.Wait 恒安全（无 Add/Wait 竞态）
@@ -332,6 +413,11 @@ func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Conf
 	r.startDeadlineWatcher()
 
 	err := r.run()
+	// 前导帧暂存**只**由首个非前导帧（flushFrame 内 emit）释放：错误 / 取消 /
+	// 写失败 / 干净 EOF 无触发帧一律在此丢弃、绝不写出——EOF 处 flush 会把
+	// 零交付失败写成业务帧（既失去换号资格，又让该跳从不可计费变可计费；
+	// spec R2-C1）。收尾的 DrainFlush/Terminal 因此不参与暂存排序。
+	r.hold.reset()
 	// 读循环退出后**不得先停 deadline watcher**：在途心跳可能阻塞在下行 Write
 	// 上（bw.Flush 持 out.mu、无 ctx 感知），需 watcher 仍存活——取消/超时时它
 	// 设立即过期写 deadline 才能解除阻塞、完成 StopTimer 汇合；否则汇合可永久
@@ -427,7 +513,7 @@ func (r *relay) run() error {
 			r.cfg.OnEvent(raw)
 		}
 		if out != nil {
-			if _, err := r.out.WriteFrame(out); err != nil {
+			if err := r.emit(raw, out); err != nil {
 				return err
 			}
 		}
@@ -510,6 +596,44 @@ func (r *relay) run() error {
 			return err
 		}
 	}
+}
+
+// holdComment 判定「纯注释帧」：不含 data 且不含 event 字段。暂存期内这类帧不
+// 暂存、也不原样转发，改为网关心跳（`Output.Heartbeat()`）。判据**唯一在这一处**：
+// `event:`-only 帧（len(Event) > 0）不算注释、仍按 HoldPrelude 决定；`id:`/
+// `retry:`-only 等退化帧按本字面判据算注释（Responses 上游不产这类帧）。
+// 切片跨帧复用（Event.Data/Event.Event 可能指向上帧缓冲），必须用 len 而非
+// nil 判断。
+func holdComment(ev Event) bool {
+	return len(ev.Data) == 0 && len(ev.Event) == 0
+}
+
+// emit 写出本帧（flushFrame 的写出段）。HoldPrelude 未开启（默认 nil，
+// hold.on=false）时直接 WriteFrame：热路径只多一次布尔判定、零额外分配。开启时：
+//   - 判据 true + 纯注释帧（holdComment）⇒ 转网关心跳：只置 Committed、不计业务；
+//   - 判据 true 其余 ⇒ 复制暂存（上限降级见 hold.stage）；
+//   - 判据 false ⇒ 先按到达顺序释放暂存、再写当前帧，本流此后不再暂存（释放后
+//     不再调用判据）。
+//
+// Mapper drop 帧（out == nil）不会到此处：既不暂存也不写出。
+func (r *relay) emit(raw Event, out []byte) error {
+	h := &r.hold
+	if !h.on {
+		_, err := r.out.WriteFrame(out)
+		return err
+	}
+	if r.cfg.HoldPrelude(raw) {
+		if holdComment(raw) {
+			return r.out.Heartbeat()
+		}
+		return h.stage(r.out, out)
+	}
+	h.on = false
+	if err := h.release(r.out); err != nil {
+		return err
+	}
+	_, err := r.out.WriteFrame(out)
+	return err
 }
 
 // splitField 解析 "name: value" 行；无冒号或注释行返回 ("", nil)。
