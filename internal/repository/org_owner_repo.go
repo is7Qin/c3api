@@ -194,9 +194,9 @@ func (r *OrgRepo) ListOrgAudit(ctx context.Context, orgID int64, limit, offset i
 	out := make([]*domain.OrgAuditEntry, 0, limit)
 	for rows.Next() {
 		var (
-			e                       domain.OrgAuditEntry
+			e                        domain.OrgAuditEntry
 			targetUserID, prevAmount sql.NullInt64
-			requestKey              sql.NullString
+			requestKey               sql.NullString
 		)
 		if err := rows.Scan(&e.ID, &e.OrgID, &e.ActorID, &e.Action,
 			&targetUserID, &prevAmount, &requestKey, &e.CreatedAt); err != nil {

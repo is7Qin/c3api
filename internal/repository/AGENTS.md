@@ -206,10 +206,13 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 - **组织 owner 面（0020，P4）**：`org_invites` / `org_audit_log` 是 raw SQL 面（无 ent
   实体），持久面在 `org_invites_repo.go`（邀请 + `InsertOrgAudit` 唯一实现）与
   `org_owner_repo.go`（组织摘要/roster/成员软删/成员本人面/授权快照装载/转账）。
-  **`org_audit_log` 写点共三处**：`org_invites_repo.go`（邀请）+ `org_owner_repo.go`
-  （资金/成员）走 `InsertOrgAudit`（含 `Action.Valid()` 形状校验）；第三处是
-  `org_repo.go` 的 `CreateOrganizationForOwner` CTE 直写 INSERT（`org_create` 编译期
-  常量，不过 `Valid()`——由 `domain.TestOrgAuditActionVocabularyShape` 钉住形状）。
+  **`org_audit_log` 写点共三处**：`org_invites_repo.go` 的 `InsertOrgAudit`（邀请 +
+  `org_owner_repo.go` 的资金/成员动作都经它，含 `Action.Valid()` 形状校验）；
+  `org_owner_repo.go` 的 `PatchOrganizationAudited` CTE 直写 INSERT（`org_patch`，
+  原语自身执行 `if !action.Valid()`）；第三处是 `org_repo.go` 的
+  `CreateOrganizationForOwner` CTE 直写 INSERT（`org_create` 编译期常量，不过
+  `Valid()`——三处里唯一不过校验的，由 `domain.TestOrgAuditActionVocabularyShape`
+  钉住形状）。
   三条结构约束：
   **按 token accept**（`token_hash` 唯一索引；明文 token 只在邮件里，service 生成
   `sha256` 后落库——`org_invites` **不存 role 列**，邀请恒为 member）；部分唯一
@@ -229,7 +232,7 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   - **自建组织 = 单条数据修改 CTE**（`org_repo.go` 的 `CreateOrganizationForOwner`）：
     一次往返原子完成 `organizations` + `org_wallets` + `org_members(role='owner',
     use_org_balance=true, fallback_personal=true)` + `org_audit_log('org_create')`；
-    该审计 INSERT 是第三处写点（SQL 直写，不走 `InsertOrgAudit`）。
+    该审计 INSERT 是第三处写点（SQL 直写，不走 `InsertOrgAudit`；三处里只有它不过 `Valid()`）。
     **它是与管理面 `CreateOrganization` 并列的两个方法，不是就地扩展**：admin 那条
     「`created_by` 只做记录、不建成员行」，扩了会把 platform_admin 锁进
     `org_members_active_user`（第二次建组织 23505 ⇒ 管理面当场不可用）。两开关显式

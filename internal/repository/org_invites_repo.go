@@ -23,12 +23,15 @@ package repository
 // token/expires_at（部分唯一索引 `(org_id, email_normalized) WHERE status='pending'`
 // 兜底并发重复邀请 ⇒ 23505 ⇒ service 映射 409）。
 //
-// `org_audit_log` 的写点共**三处**：本文件（邀请动作）+ org_owner_repo.go（资金/成员
-// 动作）——这两处都走本文件的 `InsertOrgAudit`（含 `Action.Valid()` 形状校验）——以及
-// `org_repo.go` 的 `CreateOrganizationForOwner` CTE（自建组织 `org_create`，单语句
-// CTE 里**直写 INSERT**，不走 `InsertOrgAudit` 的校验；该常量的形状由
-// `domain.TestOrgAuditActionVocabularyShape` 钉住）。action 是形状 CHECK，词表在
-// domain.OrgAuditAction*（别处写字面量 = 拼错没人拦）。
+// `org_audit_log` 的 SQL 写点共**三处**（只有最后一处不过 `Valid()`）：
+//   - 本文件的 `InsertOrgAudit`（邀请动作 + org_owner_repo.go 的资金/成员动作都经它，
+//     自带 `Action.Valid()` 形状校验）；
+//   - org_owner_repo.go 的 `PatchOrganizationAudited` CTE（`org_patch`，**直写 INSERT**
+//     但原语自己在写前执行 `if !action.Valid()`）；
+//   - `org_repo.go` 的 `CreateOrganizationForOwner` CTE（自建组织 `org_create`，单语句
+//     CTE 里**直写 INSERT**，传编译期常量、**不过** `Valid()`；该常量的形状由
+//     `domain.TestOrgAuditActionVocabularyShape` 钉住）。
+// action 是形状 CHECK，词表在 domain.OrgAuditAction*（别处写字面量 = 拼错没人拦）。
 
 import (
 	"context"
