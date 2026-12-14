@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+// 组织两页的**源码形状**门禁（spec org-admin-completeness §9 A10 / A11 / A12）。
+//
+// 本仓没有 jsdom / 渲染测试：页面级判据（工具条接线、编辑窗口用的是共享件、
+// owner 管理面的每个写入口都存在）只能读源码断言形状。三条验收的自动化面在这里：
+//
+//   A10 管理台组织页：搜索防抖 300 / 状态哨兵 / 分页 / 空态分档 / 无 alert /
+//       无 `@base-ui` 直 import / 无写死天数（K17 只经 capabilities 派生）。
+//   A11 编辑窗口「搜索即添加」：`FilterCombobox` **全仓恰好一份定义**（在
+//       components/filter-combobox.tsx），logs 与 organizations 两页都 import 它；
+//       成员/分组候选走 `useDebounced(…, ORG_SEARCH_DEBOUNCE_MS)` + `limit:
+//       ORG_CANDIDATE_LIMIT`（20）；已选项是 chips。
+//   A12 用户台 owner 管理面：改名/成员编辑/清零已用/移除/邀请三动作/转账/流水/审计
+//       的调用点都在；转账幂等键走 `nextTransferKeyState` + 成功复位；危险操作有
+//       二次确认。
+//
+// ⚠ web 的测试不得读 web/ 之外的文件（Dockerfile 的 web stage 只 COPY web/）。
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
+
+const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
+
+const ADMIN = read('../pages/organizations.tsx')
+const OWNER = read('../pages/user/organization.tsx')
+const LOGS = read('../pages/logs.tsx')
+const SHARED = read('../components/filter-combobox.tsx')
+
+// src 下全部 .ts/.tsx 源码（判断「全仓恰一份」这类唯一性断言必须有全仓视图）。
+// 排除测试文件（本文件自己就含被搜的字符串）与生成物。
+function allSources(): { rel: string; src: string }[] {
+  const root = new URL('../', import.meta.url)
+  const out: { rel: string; src: string }[] = []
+  for (const entry of readdirSync(root, { recursive: true, encoding: 'utf8' })) {
+    const rel = entry.replaceAll('\\', '/')
+    if (!rel.endsWith('.ts') && !rel.endsWith('.tsx')) continue
+    if (rel.endsWith('schema.d.ts') || rel.endsWith('.test.ts') || rel.endsWith('.test.tsx')) continue
+    out.push({ rel, src: readFileSync(new URL(rel, root), 'utf8') })
+  }
+  return out
+}
+
+// window.alert 的调用形态（`role="alert"` 是无障碍属性，不是弹窗，不该被这条挡下）。
+const WINDOW_ALERT = /(?:^|[^\w.])alert\s*\(/
+
+// 剥掉注释后再做「不得出现」类断言：注释里解释「底座是 @base-ui」是合法的，
+// 违规的是真 import 一行。
+const stripComments = (src: string): string =>
+  src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+
+describe('A10 管理台组织页（列表工具栏/状态位/无禁用形态）', () => {
+  it('搜索走 useDebounced(300) 服务端搜索 + 状态哨兵 + limit/offset 分页', () => {
+    assert.match(ADMIN, /useDebounced\(search, ORG_SEARCH_DEBOUNCE_MS\)/)
+    assert.match(ADMIN, /orgListParams\(\{ search: debouncedSearch, status, limit, offset \}\)/)
+    // 状态用显式 sentinel（`__all__`）而不是空串/placeholder
+    assert.match(ADMIN, /orgStatusToSelect\(/)
+    assert.match(ADMIN, /orgStatusFromSelect\(/)
+    assert.match(ADMIN, /<Pagination[\s\S]{0,400}pageSizes=\{\[\.\.\.ORG_PAGE_SIZES\]\}/)
+    assert.match(ADMIN, /<ListToolbar/)
+  })
+
+  it('三种状态位齐全：Skeleton / common.loadFailed / 空态 Card（有筛选走「无匹配」）', () => {
+    assert.match(ADMIN, /<Skeleton/)
+    assert.match(ADMIN, /t\('common\.loadFailed'/)
+    assert.match(ADMIN, /orgListHasFilters\(\{ search, status \}\)/)
+    assert.match(ADMIN, /hasFilters \? t\('organizations\.filterEmpty'\) : t\('organizations\.empty'\)/)
+  })
+
+  it('创建对话框：trim 校验 + loading 禁用 + 行内错误（不得 alert）', () => {
+    assert.match(ADMIN, /const trimmedName = newName\.trim\(\)/)
+    assert.match(ADMIN, /disabled=\{createMut\.isPending \|\| trimmedName === ''\}/)
+    assert.match(ADMIN, /createMut\.isError && \(/)
+    for (const [name, src] of [['organizations.tsx', ADMIN], ['user/organization.tsx', OWNER], ['logs.tsx', LOGS]] as const) {
+      assert.ok(!WINDOW_ALERT.test(src), `${name} 出现 window.alert 调用（禁止：错误一律行内/toast）`)
+    }
+  })
+
+  it('页面不 import @base-ui/react（底座只在 components/ui）', () => {
+    for (const [name, src] of [['organizations.tsx', ADMIN], ['user/organization.tsx', OWNER]] as const) {
+      assert.ok(!stripComments(src).includes("from '@base-ui/"), `${name} 直接 import 了 base-ui（违反组件层约定）`)
+    }
+  })
+
+  it('K17：天数一律由 capabilities 派生，页面没有天数字面量', () => {
+    for (const [name, src] of [['organizations.tsx', ADMIN], ['user/organization.tsx', OWNER]] as const) {
+      assert.match(src, /useState\(\(\) => defaultStatsDays\(0\)\)/, `${name} 的天数初值必须来自 lib/stats-days`)
+      assert.match(src, /<StatsDaysSelect/, `${name} 必须用共享天数选择器`)
+      // 硬编码档位表（`[1, 7, 30, 90, 180]` 之类）只允许存在于 lib/stats-days.ts
+      assert.ok(!/\[\s*1\s*,\s*7\s*,\s*30\b/.test(src), `${name} 出现写死的天数档位表`)
+    }
+  })
+})
+
+describe('A11 编辑窗口：搜索即添加（共享 filter-combobox，全仓恰一份）', () => {
+  it('FilterCombobox 全仓恰一份定义，且就在 components/filter-combobox.tsx', () => {
+    const defs = allSources().filter(f => f.src.includes('export function FilterCombobox('))
+    assert.deepEqual(defs.map(f => f.rel), ['components/filter-combobox.tsx'])
+    // 任何文件都不得再写一份本地实现（logs 页的私有版本已抽走）
+    const locals = allSources().filter(f => f.rel !== 'components/filter-combobox.tsx' && /function FilterCombobox\s*\(/.test(f.src))
+    assert.deepEqual(locals.map(f => f.rel), [])
+  })
+
+  it('logs 页改为 import 共享件（行为不变：四个筛选器仍用它、候选仍 20 条）', () => {
+    assert.match(LOGS, /import \{ FilterCombobox \} from '@\/components\/filter-combobox'/)
+    assert.equal((LOGS.match(/<FilterCombobox/g) ?? []).length, 4, 'logs 的四个筛选器都走共享件')
+    assert.match(LOGS, /limit: 20/, '候选条数语义不变（20 条）')
+  })
+
+  it('组织编辑器：owner 单选 + 成员/分组「搜索即添加」（chips + 300ms 防抖 + 候选 20）', () => {
+    assert.match(ADMIN, /import \{ FilterChips, FilterCombobox \} from '@\/components\/filter-combobox'/)
+    assert.ok((ADMIN.match(/<FilterCombobox/g) ?? []).length >= 3, 'owner/成员/分组三个选择器都用共享件')
+    assert.match(ADMIN, /<FilterChips/)
+    assert.match(ADMIN, /useDebounced\(memberTerm, ORG_SEARCH_DEBOUNCE_MS\)/)
+    assert.match(ADMIN, /useDebounced\(groupTerm, ORG_SEARCH_DEBOUNCE_MS\)/)
+    assert.match(ADMIN, /api\.listUsers\(\{ email: memberSearch \|\| undefined, limit: ORG_CANDIDATE_LIMIT \}\)/)
+    assert.match(ADMIN, /api\.listGroups\(\{ name: groupSearch \|\| undefined, limit: ORG_CANDIDATE_LIMIT \}\)/)
+    // 「搜索即添加」= 单选组件当 append 命令：成员搜索框的 value 恒空
+    assert.match(ADMIN, /id="org-member-search"[\s\S]{0,200}value=""/)
+  })
+
+  it('共享件保留两条原语义：`#id` 合成项置顶 + `items`/`ComboboxItem` 同源同序', () => {
+    // 合成项必须恒在首位（否则「输入裸 id + 回车」要先按方向键才生效）
+    assert.match(SHARED, /const itemValues = syntheticId \? \[syntheticId, \.\.\.optionValues\] : optionValues/)
+    // items 与 ComboboxItem 的 value 同源（base-ui 按 items 解析索引，错位会选到别的项）
+    assert.match(SHARED, /items=\{itemValues\}/)
+    assert.match(SHARED, /value=\{syntheticId\}/)
+    // 未缓存 label 时回退 `#id`（不是空串/占位文案）
+    assert.match(SHARED, /labelCache\.get\(v\) \?\? `#\$\{v\}`/)
+    // 候选为空时给「搜索中 / 无匹配」而不是空白弹层
+    assert.match(SHARED, /t\('logs\.filter\.searching'\) : t\('logs\.filter\.noMatch'\)/)
+  })
+
+  it('每行倍率输入走 parseMultiplierInput / MIN_MULTIPLIER_STEP（不得写 0.1）', () => {
+    assert.match(ADMIN, /step=\{MIN_MULTIPLIER_STEP\}/)
+    assert.match(ADMIN, /max=\{MAX_MULTIPLIER\}/)
+    assert.match(ADMIN, /parseMultiplierInput\(row\.multiplier\) === null/)
+    assert.ok(!/step=\{0\.1\}/.test(ADMIN), '倍率步长不得写 0.1（0.04 会被抹成 0）')
+  })
+})
+
+describe('A12 用户台 owner 管理面（全部可达 + 幂等键换代接线）', () => {
+  it('每个 owner 写/读入口都有调用点（缺一个 = 管理面残缺）', () => {
+    const required = [
+      'userApi.patchUserOrg(', // 改名
+      'userApi.listUserOrgMembers(', // roster + q 搜索
+      'userApi.patchUserOrgMember(', // 成员资金面（开关 + 额度）
+      'userApi.removeUserOrgMember(', // 移除
+      'userApi.resetUserOrgMemberBudget(', // 清零已用
+      'userApi.listUserOrgInvites(', // 邀请列表
+      'userApi.createUserOrgInvite(', // 新建邀请
+      'userApi.revokeUserOrgInvite(', // 撤回
+      'userApi.resendUserOrgInvite(', // 重发
+      'userApi.createUserOrgTransfer(', // 转账
+      'userApi.getUserOrgLedger(', // 流水
+      'userApi.getUserOrgAudit(', // 审计
+      'userApi.createMyOrganization(', // 自建组织（S1）
+    ]
+    for (const call of required) {
+      assert.ok(OWNER.includes(call), `owner 面缺少调用点：${call}`)
+    }
+  })
+
+  it('成员/邀请/审计的读面接线：q 搜索防抖、分页窗口、审计逐页', () => {
+    assert.match(OWNER, /useDebounced\(q, ORG_SEARCH_DEBOUNCE_MS\)/)
+    assert.match(OWNER, /clampPageWindow\(\{ limit, offset, defaultLimit: ORG_ROSTER_LIMIT_DEFAULT \}\)/)
+    assert.match(OWNER, /<Pagination[\s\S]{0,400}pageSizes=\{\[\.\.\.ORG_ROSTER_PAGE_SIZES\]\}/)
+    // 审计无 total：末页判据必须是「本页不满」
+    assert.match(OWNER, /const lastPage = rows\.length < window\.limit/)
+  })
+
+  it('转账 Dialog：方向 Select + parseQuotaUSD 金额 + out 选 active 成员 + memo', () => {
+    assert.match(OWNER, /<Select[\s\S]{0,300}items=\{directionItems\}/)
+    assert.match(OWNER, /transferProblem\(draft\)/)
+    assert.match(OWNER, /targetQ = useQuery\([\s\S]{0,400}userApi\.listUserOrgMembers\(\{ limit: ORG_OWNER_CANDIDATE_LIMIT/)
+    assert.match(OWNER, /userApi\.createUserOrgTransfer\(body\)/)
+  })
+
+  it('★ request_key 换代：提交走 nextTransferKeyState，成功后才复位基线', () => {
+    // 唯一实现：同载荷复用、载荷变更换代（判据在 lib/org-owner.ts，A12 断言在那里）
+    assert.equal((OWNER.match(/nextTransferKeyState\(/g) ?? []).length, 1, '转账 key 换代只允许一个调用点')
+    assert.match(OWNER, /nextTransferKeyState\(keyState, draft, \(\) => crypto\.randomUUID\(\)\)/)
+    assert.match(OWNER, /setKeyState\(next\)/)
+    // 成功后必须复位：否则「同样的金额再转一次」会被当成重试而静默不动账
+    assert.match(OWNER, /setKeyState\(resetTransferKeyState\(\)\)/)
+    // 失败**不得**复位（重试要复用同一 key）：onError 分支里不出现复位
+    const onError = OWNER.slice(OWNER.indexOf('    // 失败保持 keyState'), OWNER.indexOf('  const submit = ()'))
+    assert.ok(onError.length > 0 && !onError.includes('resetTransferKeyState'), '失败路径不得复位幂等键基线')
+  })
+
+  it('危险操作有二次确认：清零已用 / 移除成员 / 撤回邀请', () => {
+    assert.match(OWNER, /t\('user\.organization\.members\.resetTitle'\)/)
+    assert.match(OWNER, /t\('user\.organization\.members\.resetConfirm'\)/)
+    assert.match(OWNER, /t\('user\.organization\.members\.removeTitle'\)/)
+    assert.match(OWNER, /t\('user\.organization\.invites\.revokeTitle'\)/)
+  })
+
+  it('组织卡含改名 Dialog；非 owner 分支不渲染 owner 面（K10 可见性不变）', () => {
+    assert.match(OWNER, /t\('user\.organization\.rename\.title'\)/)
+    assert.match(OWNER, /\{isOwner && \(/)
+    // owner 面整块只在 isOwner 下渲染（成员只见自己的卡）
+    const ownerBlock = OWNER.slice(OWNER.indexOf('{isOwner && ('), OWNER.indexOf('// MemberBudgetCard'))
+    assert.ok(ownerBlock.includes('<MembersSection />'), 'owner 面必须在 isOwner 分支内')
+  })
+})

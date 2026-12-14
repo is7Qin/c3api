@@ -532,15 +532,55 @@ export class ApiClient {
   // 签名/连通性自检（§5-4：上线前对备用账户跑一次，是唯一探活手段）。
   testPaymentAccount = (key: string) =>
     this.request<components['schemas']['PaymentAccountTestResponse']>(`/payment/accounts/${key}/test`, { method: 'POST' })
-  // —— 组织面（userApi；base '/api/user'；P4 owner/本人面 + P5 报表）——
+  // —— 组织面（userApi；base '/api/user'；P4 owner/本人面 + P5 报表 + org-admin-completeness S1/S3/S6）——
   // 本人面 /me/org：字段白名单（role/付款开关/额度两态），**不含 org_id/组织余额**（K10）。
   getMyOrgMembership = () => this.request<components['schemas']['MyOrgMembership']>('/me/org')
+  // 自建组织（org-admin-completeness S1）：**tag=user 而非 org** —— org 面整组
+  // `RequireOrgOwner`，而目标用户恰好还没有组织（无成员资格即 404）。创建者成为 owner，
+  // 两开关默认 true/true；已有 active 成员资格 ⇒ 409（服务端唯一判据是部分唯一索引）。
+  createMyOrganization = (b: components['schemas']['OrganizationCreate']) =>
+    this.request<components['schemas']['Organization']>('/me/org', { method: 'POST', body: JSON.stringify(b) })
   // owner 面（整组 OrgScope：非 owner/非成员一律 404，前端按 404 收敛空态）。
   getUserOrgSummary = () => this.request<components['schemas']['OrgOwnerSummary']>('/org')
-  // roster 是 O(成员) 分页读面（P5 S1/S2）：**不含用量字段**，用量走下面的 30d 报表。
-  listUserOrgMembers = (p?: { limit?: number; offset?: number }) =>
+  // 组织改名（owner；`OrgPatch` 故意不含 status —— 停用/启用是管理面 kill switch）。
+  patchUserOrg = (b: components['schemas']['OrgPatch']) =>
+    this.request<components['schemas']['Organization']>('/org', { method: 'PATCH', body: JSON.stringify(b) })
+  // roster 是 O(成员) 分页读面（P5 S1/S2）：**不含用量字段**，用量走下面的窗口报表。
+  // `q`（org-admin-completeness S3）：按成员邮箱大小写不敏感子串过滤，`total` 为**过滤后**计数。
+  listUserOrgMembers = (p?: { limit?: number; offset?: number; q?: string }) =>
     this.request<components['schemas']['OrgRosterResponse']>('/org/members', { params: toQuery(p) })
-  // 对账（R4 恒等式）与 30d 用量（保留期感知：days 超保留期 ⇒ 400，前端如实展示错误）。
+  // 成员资金面（owner）：付款开关 + 额度三态缺省不改；写 `spend_limit_millis: 0` 时服务端
+  // **同时清零**已用额（额度两态语义由服务端定义，前端不重复判据）。
+  patchUserOrgMember = (userId: number, b: components['schemas']['OrganizationMemberFundsPatch']) =>
+    this.request<components['schemas']['OrganizationMemberFunds']>(`/org/members/${userId}`, { method: 'PATCH', body: JSON.stringify(b) })
+  // 成员软删（行保留 status='removed'：历史与在途结算不丢）。
+  removeUserOrgMember = (userId: number) =>
+    this.request<components['schemas']['OrgMemberRemoval']>(`/org/members/${userId}`, { method: 'DELETE' })
+  // 额度重置（清零累计已用 + 审计行）。**危险操作**：UI 必须二次确认。
+  resetUserOrgMemberBudget = (userId: number) =>
+    this.request<components['schemas']['OrganizationMemberBudgetResetResponse']>(`/org/members/${userId}/budget/reset`, { method: 'POST' })
+  // 审计（owner）：本组织、id 降序、**不带 total**（「本页不满 limit」即末页信号）。
+  getUserOrgAudit = (p?: { limit?: number; offset?: number }) =>
+    this.request<components['schemas']['OrgAuditLogResponse']>('/org/audit', { params: toQuery(p) })
+  // 邀请（owner）：**永不回显 token**；重复 pending 邮箱 ⇒ 409；邮件失败不阻断（email_sent）。
+  listUserOrgInvites = () => this.request<components['schemas']['OrgInviteList']>('/org/invites')
+  createUserOrgInvite = (b: components['schemas']['OrgInviteCreate']) =>
+    this.request<components['schemas']['OrgInviteCreated']>('/org/invites', { method: 'POST', body: JSON.stringify(b) })
+  revokeUserOrgInvite = (id: number) =>
+    this.request<components['schemas']['OrgInvite']>(`/org/invites/${id}`, { method: 'DELETE' })
+  resendUserOrgInvite = (id: number) =>
+    this.request<components['schemas']['OrgInviteCreated']>(`/org/invites/${id}/resend`, { method: 'POST' })
+  // 转账（owner）：`request_key` 必填幂等（重放返回原结果、不双记）。**key 换代规则**在
+  // `lib/org-owner.ts`（`nextTransferKeyState`）：同载荷重试复用、载荷任一变更新 key。
+  createUserOrgTransfer = (b: components['schemas']['OrgTransferRequest']) =>
+    this.request<components['schemas']['OrgTransferResult']>('/org/transfers', { method: 'POST', body: JSON.stringify(b) })
+  // 组织资金台账（owner）：`org_balance_logs` 倒序、**端点只有 `limit`（无 offset）**，
+  // 所以它是「窗口」而不是分页（见 pages/user/organization.tsx 的说明）。
+  // 不单独封装 `GET /org/transfers`：它只是 ledger 的 transfer_* 子集，页面按 kind 展示
+  // 同一张表（多一个零消费者的方法只会变成死代码）。
+  getUserOrgLedger = (p?: { limit?: number }) =>
+    this.request<components['schemas']['OrganizationLedgerResponse']>('/org/ledger', { params: toQuery(p) })
+  // 对账（R4 恒等式）与窗口用量（保留期感知：days 超保留期 ⇒ 400，前端如实展示错误）。
   getUserOrgReconciliation = () => this.request<components['schemas']['OrganizationReconciliation']>('/org/reconciliation')
   getUserOrgUsage = (p?: { days?: number }) =>
     this.request<components['schemas']['OrganizationUsageReport']>('/org/usage', { params: toQuery(p) })
