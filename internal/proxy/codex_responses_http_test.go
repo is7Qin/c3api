@@ -1281,14 +1281,31 @@ func siwcGuardExt(accountID int64, at, rt string) *domain.AccountExt {
 }
 
 // siwcGuardLeading 是「**前导帧之后再报错**」的脚本：先一帧 `response.created`
-// （守卫判「还不是内容」，继续缓冲；无守卫的车道会把它写给客户端 ⇒ 已提交），再一帧
-// 配额族失败声明（`error.code` 是 SDK 首帧失败声明的扁平首次命中路径之一）。
+// （守卫判「还不是内容」，继续缓冲），再一帧配额族失败声明（`error.code` 是 SDK
+// 首帧失败声明的扁平首次命中路径之一）。
 //
-// 这个顺序是**唯一能区分守卫开/关**的形状：错误声明若真是首帧，既有 in-band 未提交
-// 出口也会给出 429（两条路径同结论）；只有「前导帧已写、错误声明随后」时，仅守卫
-// 能在承诺 200 之前反悔。
+// main 的 pre-delivery hold 契约（`codexDirectStreamPlan` 的 `holdPrelude=true`）落地后，
+// 这一形状在两条车道上**同结论**、不再区分守卫开/关：
+//   - siwc（守卫开）：SDK 在流读取阶段把失败声明折成 `*HTTPError{429}`（`Code` =
+//     `usage_limit_reached`）⇒ 未提交 429 出口；
+//   - 无守卫（codex-oauth / codex-pat）：`response.created` 被 hold 暂存、未写给客户端，
+//     配额族已知码（`upstreamStatusOf != 0`）照 main 的 A16 契约落未提交 429 出口并换号。
+//
+// 保留它作为「未提交 429 + 换号」的对照锚；守卫作用域的可观察差异改由 `siwcGuardFailed`
+// （`response.failed` 载荷）钉住。
 const siwcGuardLeading = `event: response.created` + "\n" + `data: ` + t6RespCreated + "\n\n" +
 	`event: error` + "\n" + `data: {"type":"error","error":{"code":"usage_limit_reached","message":"quota"}}` + "\n\n"
+
+// siwcGuardFailed 是守卫作用域的**可观察差异**形状：`response.created` 之后紧跟一帧
+// `response.failed` 载荷（顶层 `type=response.failed`，错误码在 `response.error.code`）。
+//
+// 守卫（siwc）在 SDK 读阶段把顶层 `type=response.failed` 当失败声明并折算成
+// `*HTTPError{429}`（不需要 `event: error` 行）；无守卫车道里这帧既不是 `sserelay` 的
+// 失败载荷（`FailOnErrorPayload` 只认 `event: error` / 顶层 `type=error` / 顶层 `error`
+// 对象），又被 `classifyResponsesFrame` 判为终态帧 ⇒ hold 判据（`!sawContent && !terminalSeen`）
+// 转假，前导帧随终态帧一起交付 ⇒ 200 已交付、不换号。这是新契约下唯一稳定的守卫开/关差异。
+const siwcGuardFailed = `event: response.created` + "\n" + `data: ` + t6RespCreated + "\n\n" +
+	`event: response.failed` + "\n" + `data: {"type":"response.failed","response":{"error":{"code":"usage_limit_reached","message":"quota"}}}` + "\n\n"
 
 // siwcGuardNormal 一段正常内容流（前导帧 + 内容帧 + 收尾帧 + [DONE]）。
 const siwcGuardNormal = `event: response.created` + "\n" + `data: ` + t6RespCreated + "\n\n" +
@@ -1301,23 +1318,36 @@ const siwcGuardPayload = `{"model":"gpt-4o","stream":true,"input":"hi"}`
 
 // TestSIWCFirstFrameGuardWiring 首帧守卫的**作用域**（spec §5.2）：只对 siwc 打开。
 //
-// 三条数据面证据（全部经真 `AIRouter` → 真 Pipeline → 真 `buildSIWCAuth`：
+// 数据面证据（全部经真 `AIRouter` → 真 Pipeline → 真 `buildSIWCAuth`：
 // 「开关被消费」只在这个面上能证明——宿主类型里没有别的地方能观察它）：
-//   - siwc 命中（前导帧后报错）⇒ 客户端 **429**，且该次尝试被丢弃（看不到任何上游帧）；
+//   - siwc 命中（前导帧后 `event: error`）⇒ 客户端 **429**，且该次尝试被丢弃（看不到任何上游帧）；
 //   - siwc 命中 + 第二个账号 ⇒ 客户端 **200**（换号后由第二账号接走，恰两次上游尝试）；
-//   - codex-oauth / codex-pat 同形上游 ⇒ 与 BASE 一致（**200 已提交**、不换号——后端面
-//     不装守卫，前导帧一写出就已经承诺了 200）。
+//   - codex-oauth / codex-pat 同形上游（无守卫车道 + main 的 pre-delivery hold）⇒
+//     前导帧被 `holdPrelude` 暂存、配额族已知码 `usage_limit_reached` 落未提交 429 出口并
+//     照旧换号 ⇒ 客户端 **200**、上游恰 **2 次**尝试。新契约下这一形状的客户端可见结果与
+//     siwc 一致（守卫与 hold 两条路径同结论），**不再**作为守卫开/关的区分面；
+//   - `response.failed` 载荷（`siwcGuardFailed`，无 `event: error` 行）⇒ siwc 守卫在 SDK
+//     读阶段折成 `*HTTPError{429}` ⇒ 单账号客户端 **429**；codex-oauth 无守卫车道里它只是
+//     流内终态帧（`sserelay` 失败载荷判据不认顶层 `type=response.failed`），前导帧随终态帧
+//     交付 ⇒ **200 已交付**、不换号（恰一次尝试）。这是新契约下守卫开/关的稳定可观察差异。
 //
-// 为什么脚本是「`response.created` 之后再报错」而不是「错误声明就是首帧」：后者在两条
-// 路径上结论相同（既有 in-band 未提交出口也会给 429），**区分不出**守卫的开与关；只有
-// 「前导帧已到、内容帧未到」时，守卫能把 200 撤回、无守卫的车道已经写出去。
+// 守卫作用域仍由 `siwc_cred.go` 的唯一置位点（`e.firstFrameGuard = true`）+ `codex.go`
+// 的唯一消费点（`clientOnEgress` 的 `EnableFirstFrameGuard()`）+ 本用例的 siwc 命中行为 +
+// 上述 `response.failed` 差异 + 冷却下限用例 `TestSIWCFirstFrameGuardCooldownFloor`
+// （守卫 `*HTTPError.Code`，V9b）共同钉住。
+//
+// 为什么 `usage_limit_reached` 脚本是「`response.created` 之后再报错」：它曾是唯一能区分
+// 守卫开/关的形状；main 引入 pre-delivery hold（spec `sse-predelivery-failover`）后，前导帧
+// 在无守卫车道也会被暂存、已知码失败照旧落未提交 429/换号，两条车道同结论——故这一形状
+// 现在钉的是「未提交 429 + 换号」契约本身。
 //
 // **构造事实（必须读到的代码事实）**：routing.go 的 `stableCredentialDigest` 有
 // `TypeSIWC` 分支、空 baseURL 豁免按**通道**判定，因此 siwc **模板**（生产形态：
-// 模板 base_url 为空）能产出候选指纹并进入选号——前两条核心子用例的模板类型就是
-// `credential.TypeSIWC`，走的是与生产同形的分配路径。face/鉴权只看**凭据**（`Ext`），
-// `siwc` ext 打的仍是生产 siwc 平台面 / `buildSIWCAuth` / 守卫开关这三段真代码；
-// 后两条对照子用例保持 codex-oauth / codex-pat 模板（后端面不装守卫）。
+// 模板 base_url 为空）能产出候选指纹并进入选号——前两条核心子用例与 `response.failed`
+// 的 siwc 子用例模板类型就是 `credential.TypeSIWC`，走的是与生产同形的分配路径。
+// face/鉴权只看**凭据**（`Ext`），`siwc` ext 打的仍是生产 siwc 平台面 /
+// `buildSIWCAuth` / 守卫开关这三段真代码；对照子用例保持 codex-oauth / codex-pat
+// 模板（后端面不装守卫）。
 func TestSIWCFirstFrameGuardWiring(t *testing.T) {
 	t.Run("数据面：siwc 命中 ⇒ 客户端 429", func(t *testing.T) {
 		up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardLeading)
@@ -1363,7 +1393,7 @@ func TestSIWCFirstFrameGuardWiring(t *testing.T) {
 		require.Contains(t, string(body), "Hello", "第二个账号的内容帧原样透传")
 	})
 
-	t.Run("数据面：codex-oauth 同形 ⇒ 与 BASE 一致", func(t *testing.T) {
+	t.Run("数据面：codex-oauth 同形 ⇒ 未提交 429 换号后 200", func(t *testing.T) {
 		up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardLeading, siwcGuardNormal)
 		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
 		t.Cleanup(func() { testEgressRoundTripper = nil })
@@ -1382,11 +1412,15 @@ func TestSIWCFirstFrameGuardWiring(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode,
-			"后端面（codex-oauth）不装守卫 ⇒ 前导帧已写 ⇒ 200 已提交（BASE 形态）；body=%q", string(body))
-		require.Equal(t, 1, uc.callsN(), "已提交 ⇒ 不换号（与 siwc 的两条用例对照）")
+			"无守卫车道（codex-oauth）+ main 的 pre-delivery hold ⇒ 前导帧暂存、未提交 429 ⇒ 换号，第二账号接走 ⇒ 200；body=%q", string(body))
+		require.Equal(t, 2, uc.callsN(),
+			"无守卫车道 + main 的 pre-delivery hold ⇒ 前导帧暂存、未提交 429 ⇒ 换号（恰两次上游尝试）")
+		require.Contains(t, string(body), "Hello", "第二账号的内容帧原样透传")
+		require.NotContains(t, string(body), "usage_limit_reached",
+			"首跳失败声明的错误帧不得泄漏进客户端体（换号后只见第二账号的流）；body=%q", string(body))
 	})
 
-	t.Run("数据面：codex-pat 同形 ⇒ 与 BASE 一致", func(t *testing.T) {
+	t.Run("数据面：codex-pat 同形 ⇒ 未提交 429 换号后 200", func(t *testing.T) {
 		up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardLeading, siwcGuardNormal)
 		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
 		t.Cleanup(func() { testEgressRoundTripper = nil })
@@ -1405,7 +1439,57 @@ func TestSIWCFirstFrameGuardWiring(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode,
-			"后端面不装守卫 ⇒ 前导帧已写 ⇒ 200 已提交（BASE 形态）；body=%q", string(body))
-		require.Equal(t, 1, uc.callsN(), "已提交 ⇒ 不换号（与 siwc 的两条用例对照）")
+			"无守卫车道（codex-pat）+ main 的 pre-delivery hold ⇒ 前导帧暂存、未提交 429 ⇒ 换号，第二账号接走 ⇒ 200；body=%q", string(body))
+		require.Equal(t, 2, uc.callsN(),
+			"无守卫车道 + main 的 pre-delivery hold ⇒ 前导帧暂存、未提交 429 ⇒ 换号（恰两次上游尝试）")
+		require.Contains(t, string(body), "Hello", "第二账号的内容帧原样透传")
+		require.NotContains(t, string(body), "usage_limit_reached",
+			"首跳失败声明的错误帧不得泄漏进客户端体（换号后只见第二账号的流）；body=%q", string(body))
+	})
+
+	t.Run("作用域：siwc 守卫把 response.failed 首帧折成 429", func(t *testing.T) {
+		up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardFailed)
+		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+		t.Cleanup(func() { testEgressRoundTripper = nil })
+
+		logs := &captureLogStore{}
+		p, _ := newTestCodexRespProxy(t, credential.TypeSIWC,
+			map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at-siwc", "rt-siwc")},
+			up.URL, nil, nil, logs)
+		srv := httptest.NewServer(AIRouter(p))
+		defer srv.Close()
+
+		resp := postResponses(t, srv, siwcGuardPayload)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusTooManyRequests, resp.StatusCode,
+			"siwc 守卫把 response.failed 首帧折成 *HTTPError{429}（response.error.code=usage_limit_reached）⇒ 未提交 429；body=%q", string(body))
+		require.NotContains(t, string(body), "resp_t6", "命中即丢弃该次尝试，客户端看不到任何上游帧")
+		require.Equal(t, 1, uc.callsN(), "单账号 + 429 ⇒ 无其他账号可换；上游只被打了一次")
+	})
+
+	t.Run("作用域对照：codex-oauth 的 response.failed 首帧无守卫 ⇒ 200 已交付、不换号", func(t *testing.T) {
+		up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardFailed, siwcGuardNormal)
+		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+		t.Cleanup(func() { testEgressRoundTripper = nil })
+
+		logs := &captureLogStore{}
+		p, _ := newTestCodexRespProxy(t, credential.TypeCodexOAuth,
+			map[int64]*domain.AccountExt{
+				10: codexOAuthExt(10, "at-oauth-1", "rt-oauth-1"),
+				11: codexOAuthExt(11, "at-oauth-2", "rt-oauth-2"),
+			},
+			up.URL, nil, nil, logs)
+		srv := httptest.NewServer(AIRouter(p))
+		defer srv.Close()
+
+		resp := postResponses(t, srv, siwcGuardPayload)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode,
+			"无守卫车道：response.failed 不是 sserelay 的失败载荷（只认 event:error / type:error）⇒ 作为终态帧释放前导帧并交付 ⇒ 200；body=%q", string(body))
+		require.Equal(t, 1, uc.callsN(), "已交付（终态帧已写出）⇒ 不换号（与 siwc 的 429 子用例对照）")
+		require.Contains(t, string(body), `"response.failed"`,
+			"客户端收到上游的终态帧原文（守卫关的特征）；body=%q", string(body))
 	})
 }

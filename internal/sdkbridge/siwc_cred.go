@@ -89,10 +89,16 @@ func (a *Codex) buildSIWCAuth(cred *domain.AccountCredential, e *codexEntry) (co
 	// "按凭据类型开守卫"的判断。
 	//
 	// 为什么 siwc 需要它：平台面在"上游 200 之后、任何内容帧之前"直接发
-	// `event: error` / `response.failed` 就断流（实测形状）。没有守卫时那帧由
-	// 下游的流内 fail-on-error 处理 ⇒ 已提交出口 ⇒ 客户端看到 200 + 中转错误，
-	// 而不是真实状态码；同时它也不参与换号。守卫把这类失败拉回**未提交出口**，
-	// 于是 429/判死与 HTTP 体、WS 升级体、错误事件帧**同裁决**。
+	// `event: error` / `response.failed` 就断流（实测形状）。守卫在 SDK 读阶段把
+	// 失败声明折成 typed error（配额族 ⇒ 带 `Code` 的 `*HTTPError{429}`，判死码走
+	// 同一判死入口），拉回**未提交出口**，于是 429/判死与 HTTP 体、WS 升级体、
+	// 错误事件帧**同裁决**。
+	// 与 main 的 pre-delivery hold 的关系：`codexDirectStreamPlan` 的 `holdPrelude`
+	// 会让 `event: error`（已知配额码）在无守卫车道也落未提交 429/换号（同客户端
+	// 结论）；但 `response.failed` 载荷不在 `sserelay` 的失败载荷判据里（只认
+	// `event: error` / 顶层 `type:error` / 顶层 `error` 对象），无守卫时它只作为流内
+	// 终态帧释放前导帧并交付（200 已交付、不换号）——这正是守卫作用域可观察差异的
+	// 形状（`TestSIWCFirstFrameGuardWiring` 的 `response.failed` 一对照子用例）。
 	e.firstFrameGuard = true
 	sdkCred, err := siwcSDKCredential(cred)
 	if err != nil {

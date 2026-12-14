@@ -34,9 +34,10 @@ const siwcGuardRateLimitLeading = `event: response.created` + "\n" + `data: ` + 
 // 判据 `quotaCooldownFloor`。
 //
 // 两个子用例钉住「下限生效」与「下限收窄」两端：耗尽族 ⇒ ≥10m 档；普通限流码 ⇒
-// 仍 30s 档（不被误升级）。codex-oauth/codex-pat 同形（守卫关、载荷路径）不受影响，
-// 由 `TestSIWCFirstFrameGuardWiring`（200 已提交）与 `TestStreamFailureExhaustionFace`
-// （载荷耗尽码 10m）钉住，这里不重复造第二套断言。
+// 仍 30s 档（不被误升级）。codex-oauth/codex-pat 同形（守卫关、载荷路径）由
+// `TestSIWCFirstFrameGuardWiring`（main 的 pre-delivery hold 下：前导帧暂存 ⇒ 未提交
+// 429 ⇒ 换号，恰两次上游尝试）与 `TestStreamFailureExhaustionFace`（载荷耗尽码 10m）
+// 钉住，这里不重复造第二套断言。
 func TestSIWCFirstFrameGuardCooldownFloor(t *testing.T) {
 	t.Run("守卫命中耗尽码 usage_limit_reached ⇒ 10m 下限", func(t *testing.T) {
 		until := siwcGuardCooldownUntil(t, siwcGuardLeading)

@@ -563,6 +563,10 @@
     `Retry-After: 1` + `err_logs` 429/`upstream_responded` + 真 health 读回冷却
     ≥10m）、**`TestSIWCFirstFrameGuardCooldownFloor`**（siwc 守卫命中耗尽码 ⇒ 真
     health 读回 ≥10m；普通限流码 ⇒ <2m 档——守卫 `*HTTPError.Code` 与载荷同一判据）、
+    **`TestSIWCFirstFrameGuardWiring`**（守卫作用域：siwc 命中 ⇒ 未提交 429/换号；
+    codex-oauth/pat 同形 `event: error` 在 main 的 pre-delivery hold 下也落未提交 429
+    换号（恰 2 次上游尝试）；`response.failed` 载荷是守卫开/关的可观察差异——
+    siwc 守卫 ⇒ 429，无守卫 ⇒ 流内终态帧 200 已交付、不换号）、
     `pkg/sserelay/payload_test.go` 的 `TestPayloadCode`。
     **非目标**（配额族进表后**收窄**为下列这些）：
     过载族（`overloaded_error` / `server_is_overloaded` / `service_unavailable_error`

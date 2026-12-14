@@ -42,7 +42,13 @@
   **首帧守卫只在这一支打开**（`e.firstFrameGuard = true` → `codex.go` 的
   `clientOnEgress` 调 `EnableFirstFrameGuard()`）：平台面的「200 之后、内容帧之前」
   错误声明必须在承诺 200 之前折成真实状态码；codex 面不透传上游帧（没有这条数据面
-  形状），WS 臂**不得**装（预读会先置 `done` 让 1009 惰性回退永久失效）。
+  形状），WS 臂**不得**装（预读会先置 `done` 让 1009 惰性回退永久失效）。在 main 的
+  pre-delivery hold 契约下（`codexDirectStreamPlan` 的 `holdPrelude=true`），
+  `event: error` 的已知配额码在无守卫车道也落未提交 429/换号（与守卫同客户端结论）；但
+  `response.failed` 载荷不在 `sserelay` 的失败载荷判据里（无守卫时只是流内终态帧 ⇒
+  200 已交付、不换号），守卫仍把它折成 `*HTTPError{429}`——这是守卫作用域的可观察
+  差异（`internal/proxy` 的 `TestSIWCFirstFrameGuardWiring` 的 `response.failed`
+  一对子用例钉住）。
 - **SIWC 登录面（`codex_siwc_login.go`）**：`CodexSIWCLogin` 只做 domain⇄SDK 翻译，
   协议决策（authorize URL 参数、回环回调校验、换码表单、再授权）全在 SDK：
   `Start` 生成 pending（**agent_name 固定 `c3api`**，生产端点常量由 SDK 默认值给出）、
