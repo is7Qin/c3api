@@ -141,6 +141,37 @@ describe('A11 编辑窗口：搜索即添加（共享 filter-combobox，全仓�
     assert.match(ADMIN, /parseMultiplierInput\(row\.multiplier\) === null/)
     assert.ok(!/step=\{0\.1\}/.test(ADMIN), '倍率步长不得写 0.1（0.04 会被抹成 0）')
   })
+
+  // A9（spec org-member-selfservice S3.7）：根因在**页面侧**——共享件的本地 term 已在关闭/
+  // 选中时复位，但页面持有的 memberTerm/groupTerm 没有复位路径，导致「搜索即添加」一条后
+  // `memberSearch` 仍是旧词、`enabled` 仍为真，再次打开弹层命中旧结果（keepPreviousData
+  // 还会把旧候选贴上来）。修法只在页面侧两处 onSelect 清词，**不引入** resetSignal 之类的
+  // 组件开关（logs 页四个筛选器是单值语义，组件侧清词会改它们的筛选行为）。
+  it('A9 清搜索词：成员/分组选中后复位页面侧搜索词（不按旧词继续查询），owner 单值不复位', () => {
+    const memberAt = ADMIN.indexOf('id="org-member-search"')
+    const groupAt = ADMIN.indexOf('id="org-group-search"')
+    assert.ok(memberAt > 0 && groupAt > memberAt, '成员/分组搜索框锚点必须存在（改名会让本门禁失效）')
+    const memberBox = ADMIN.slice(memberAt, groupAt)
+    const groupBox = ADMIN.slice(groupAt)
+    // 成员：onSelect 内 append 之后清 memberTerm（恰一处），且查询 enabled 仍绑定空词判定
+    assert.match(memberBox, /onSelect=\{v => \{[\s\S]*?update\(\{ memberIds: addOrgMemberId\(draft\.memberIds, id\) \}\)[\s\S]*?setMemberTerm\(''\)[\s\S]*?\}\}/,
+      '成员选择器的 onSelect 必须在 append 之后 setMemberTerm(\'\')')
+    assert.equal((memberBox.match(/setMemberTerm\(''\)/g) ?? []).length, 1, '成员搜索词复位只允许一个调用点')
+    assert.match(memberBox, /onInputChange=\{setMemberTerm\}/, '打字路径仍要写页面侧搜索词')
+    assert.match(ADMIN, /enabled: memberSearch !== ''/, '清词后必须让旧词查询失效（enabled 判据不得删）')
+    // 分组：同形（onSelect 内 append 之后清 groupTerm）
+    assert.match(groupBox, /onSelect=\{v => \{[\s\S]*?update\(\{ assignments: addOrgAssignment\(draft\.assignments, id\) \}\)[\s\S]*?setGroupTerm\(''\)[\s\S]*?\}\}/,
+      '分组选择器的 onSelect 必须在 append 之后 setGroupTerm(\'\')')
+    assert.equal((groupBox.match(/setGroupTerm\(''\)/g) ?? []).length, 1, '分组搜索词复位只允许一个调用点')
+    assert.match(groupBox, /onInputChange=\{setGroupTerm\}/, '打字路径仍要写页面侧搜索词')
+    assert.match(ADMIN, /enabled: groupSearch !== ''/, '清词后必须让旧词查询失效（enabled 判据不得删）')
+    // owner 是单值选择（选中后输入框应显示所选 label）⇒ **不得**复位搜索词
+    const ownerBox = ADMIN.slice(ADMIN.indexOf('id="org-owner"'), memberAt)
+    assert.ok(ownerBox.length > 0, 'owner 选择器锚点必须存在')
+    assert.ok(!ownerBox.includes("setOwnerTerm('')"), 'owner 单值选择不得清搜索词（选中后需保留 label）')
+    // 共享件不新增 resetSignal 开关（页面侧修复，不动组件契约）
+    assert.ok(!SHARED.includes('resetSignal'), 'filter-combobox 不得引入 resetSignal（修复点在页面侧）')
+  })
 })
 
 describe('A12 用户台 owner 管理面（全部可达 + 幂等键换代接线）', () => {

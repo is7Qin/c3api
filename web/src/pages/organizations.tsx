@@ -690,6 +690,9 @@ function OrganizationEditor({
                 onSelect={v => {
                   const id = Number(v)
                   if (Number.isInteger(id) && id > 0) update({ memberIds: addOrgMemberId(draft.memberIds, id) })
+                  // 选中即清页面侧搜索词：不按旧词继续查询（共享件的本地 term 由它在关闭时复位，
+                  // 页面持有的 memberTerm 必须自己清——`enabled: memberSearch !== ''` 才会关掉）。
+                  setMemberTerm('')
                 }}
                 options={memberCandidates.data ?? []}
                 loading={memberCandidates.isFetching}
@@ -753,6 +756,8 @@ function OrganizationEditor({
                 onSelect={v => {
                   const id = Number(v)
                   if (Number.isInteger(id) && id > 0) update({ assignments: addOrgAssignment(draft.assignments, id) })
+                  // 选中即清页面侧搜索词（同成员选择器）：不按旧词继续查询。
+                  setGroupTerm('')
                 }}
                 options={groupCandidates.data ?? []}
                 loading={groupCandidates.isFetching}
