@@ -62,7 +62,7 @@ func TestAdoptSnapshotThenUpAddsRequestPatch(t *testing.T) {
 			require.Equal(t, ModeReadonly, Decide(verdict).Mode,
 				"head %d < RequiredVersion %d 必须 readonly（不是运行期 42703）", tc.upTo, RequiredVersion)
 
-			// 升到 head（21）：0004..0021 全部落地（0001 收养还顺带补 0002/0003）。
+			// 升到 head（22）：0004..0022 全部落地（0001 收养还顺带补 0002/0003）。
 			// 其中 0006 是 main 的 tier-force、0007 是 probe_rules、0008 是 probe 面的
 			// 观测事实列与 account_conditions、0009 是分组价格覆盖的两张 raw SQL 表、
 			// 0010 是 probe_rules.degraded_threshold、0011 是本树第一条 contract、
@@ -71,12 +71,13 @@ func TestAdoptSnapshotThenUpAddsRequestPatch(t *testing.T) {
 			// 事实、0016 是金额单位整体缩放（纯数据）、0017 是组织政策轴三表
 			// （raw SQL 面）、0018 是 usage_logs 的付款主体两列、0019 是组织资金面
 			// （两表 + 成员四列 + 组织车道索引）、0020 是组织邀请/审计两表、0021 是
-			// 组织报表面（小时桶分区父表 + 两个 (org_id) 索引）
+			// 组织报表面（小时桶分区父表 + 两个 (org_id) 索引）、0022 是 temp_balances
+			// 的未过期正额部分索引（纯 expand）
 			// （0013 contract 之后的连续 expand，两条 contract ⇒ 必须显式 AllowContract）。
 			res, err := Up(ctx, db, UpOptions{AllowContract: true})
 			require.NoError(t, err)
-			require.Equal(t, int64(21), res.To)
-			require.Equal(t, versionRange(1, 21), appliedVersions(t, db))
+			require.Equal(t, int64(22), res.To)
+			require.Equal(t, versionRange(1, 22), appliedVersions(t, db))
 
 			verdict, err = Verify(ctx, db)
 			require.NoError(t, err)

@@ -207,6 +207,10 @@ const (
 	// org 表的普通 (org_id) 索引；P5）。**抬水位到 21**：报表端点读该表，
 	// raw SQL 面无 ent 自动迁移兜底 ⇒ head<21 的库上就是 42P01。
 	orgReportsMigrationVersion int64 = 21
+	// walletActiveGrantMigrationVersion 0022（钱包「可花」判据的 temp_balances 未过期
+	// 正额部分索引；spec wallet-spendable）。**纯 expand、不抬水位**（RequiredVersion
+	// 仍 21——索引只是查询性能结构，缺了不报错）；DBHead 前进到 22。
+	walletActiveGrantMigrationVersion int64 = 22
 )
 
 // usageLogAddColumnsMigrations 是「给分区父表 usage_logs ADD COLUMN」的全部迁移
@@ -526,6 +530,48 @@ func Test0021UpDownSQLPinned(t *testing.T) {
 	}, sqlStatements(t, down),
 		"down 必须按 up 的逆序拆：先表、再两个索引（IF EXISTS 幂等）")
 	requireRollbackMarker(t, down, "表", "索引")
+}
+
+// Test0022UpDownSQLPinned 钉住 0022（temp_balances 未过期正额部分索引）的形状：
+//   - up 只有 SET + 一条 `CREATE INDEX IF NOT EXISTS`：列 (user_id) + INCLUDE
+//     (expires_at, amount) + WHERE amount > 0；
+//   - 谓词只含 `amount > 0`（`now()` 不是 immutable，不能进索引谓词；过期过滤由查询
+//     侧 expires_at 谓词承担）；
+//   - 纯 expand：不加列/不加约束/不 VALIDATE/不删既有对象/非唯一；
+//   - `CREATE INDEX CONCURRENTLY` **只**出现在注释里（正文会被 forbiddenSQLPattern
+//     拒——大库 runbook 是带外在线建，照 0019 先例）；
+//   - down 只 DROP 本索引（幂等）+ `-- ROLLBACK DROPS:` 头。
+func Test0022UpDownSQLPinned(t *testing.T) {
+	up := migrationBody(t, walletActiveGrantMigrationVersion, true)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"CREATE INDEX IF NOT EXISTS tempbalance_active_grant ON public.temp_balances (user_id) INCLUDE (expires_at, amount) WHERE amount > 0;",
+	}, sqlStatements(t, up),
+		"0022 只允许一条部分索引（顺序即 up 顺序：SET 然后 CREATE INDEX）")
+
+	upSQL := commentLineRE.ReplaceAllString(up, "")
+	require.Contains(t, upSQL, "INCLUDE (expires_at, amount)",
+		"覆盖索引：装载只读 user_id/amount/expires_at 三列（免回表）")
+	require.Contains(t, upSQL, "WHERE amount > 0",
+		"部分索引谓词只含 amount > 0（now() 不是 immutable，不能进谓词）")
+	require.NotContains(t, upSQL, "expires_at >", "过期过滤只能在查询侧谓词里，不能进索引谓词")
+	require.NotContains(t, upSQL, "CONCURRENTLY",
+		"正文不得出现 CONCURRENTLY（迁移事务里跑不了；forbiddenSQLPattern 会拒）")
+	require.NotContains(t, upSQL, "ALTER TABLE", "纯 expand：不给既有表加列/加约束")
+	require.NotContains(t, upSQL, "VALIDATE", "0022 没有可校验的约束")
+	require.NotContains(t, upSQL, "DROP ", "up 不删任何既有对象（既有的 (user_id, expires_at) 索引保留）")
+	require.NotContains(t, upSQL, "UNIQUE", "非唯一部分索引（唯一索引会撞 ExpandOnly 的收紧判据）")
+	require.Contains(t, upSQL, "IF NOT EXISTS", "幂等：带外 CONCURRENTLY 建过之后迁移内是 no-op")
+
+	// runbook 必须是 `--` 行注释（正文出现 CONCURRENTLY 会被 validateSQL 拒）。
+	require.Contains(t, up, "CREATE INDEX CONCURRENTLY", "大库 runbook 必须写在注释里（照 0019 先例）")
+
+	down := migrationBody(t, walletActiveGrantMigrationVersion, false)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"DROP INDEX IF EXISTS public.tempbalance_active_grant;",
+	}, sqlStatements(t, down), "down 只拆 up 建的那一条索引（IF EXISTS 幂等）")
+	requireRollbackMarker(t, down, "tempbalance_active_grant")
 }
 
 // TestOrgGroupHourlyTableIsPartitioned 组织小时桶表**按天分区**（P5 fix round1 F1

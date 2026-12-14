@@ -281,18 +281,32 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   `→ groups(id)` 外键 ⇒ 写侧只收 `group_id IS NOT NULL` 的真实分组行（不 COALESCE
   成 0）；组织/组都是软删（行恒在）⇒ 外键成立。**不回填**（K18）：桶是前向聚合，
   组织分组统计自上线起；UI 不提示该事实。
+- 0022（`wallet_active_grant_index`，**expand、纯加一条索引、不抬水位**）给
+  `temp_balances` 加未过期正额部分索引 `tempbalance_active_grant ON public.temp_balances
+  (user_id) INCLUDE (expires_at, amount) WHERE amount > 0`（spec `wallet-spendable`）。服务
+  钱包「可花 = 余额 + 未过期授信」装载（`internal/repository/user_repo.go` `LoadWallets`
+  的单 SQL 内层聚合）。**谓词只含 `amount > 0`**：`now()` 不是 immutable，进不了部分索引
+  谓词；过期过滤留在查询侧 `expires_at IS NULL OR expires_at > now()`。**纯 expand、不删
+  任何既有对象**：0001 的 `tempbalance_user_id_expires_at (user_id, expires_at)` 索引与
+  `temp_balances → users` 外键（ON DELETE NO ACTION）原样保留。**不抬 `RequiredVersion`**
+  （仍 21：缺索引只是装载慢，不是请求路径的 42P01/42703）；`DBHead` 前进到 22、
+  `DBContract` 仍停在 13。大库 runbook = 带外 `CREATE INDEX CONCURRENTLY`（只能写在 up
+  文件头的 `--` 注释里：正文出现会被 `forbiddenSQLPattern` 拒）。
 - **`RequiredVersion` 已抬到 21**（0016 改了既有金额数据的**语义**——本二进制按 1e-9
   解读全部金额列，head<16 的库上读出来是 1/10000，资损级错误必须拦在启动门而不是运行期
-  换算兜底；0017–0021 的组织面五条同样是请求路径/启动装配期真的读写的连续 expand）。
+  换算兜底；0017–0021 的组织面五条同样是请求路径/启动装配期真的读写的连续 expand；0022
+  只加一条 `temp_balances` 部分索引、不改语义 ⇒ **不抬水位**）。
   `head<21` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
-  **`DBContract` 停在 13**：0014…0021 都是 0013 contract 之后的连续 expand ⇒
-  `DBContract=13 ≠ DBHead=21`，兼容判定 `db_contract == binary_contract` 不变。
-  head 快照是 `testdata/0021.catalog.txt`。**快照文件保留判据**（见上文第 2 条不变量：
+  **`DBContract` 停在 13**：0014…0022 都是 0013 contract 之后的连续 expand ⇒
+  `DBContract=13 ≠ DBHead=22`，兼容判定 `db_contract == binary_contract` 不变。
+  head 快照是 `testdata/0022.catalog.txt`（上一版 head 快照 `0021.catalog.txt` 保留为
+  历史冻结）。**快照文件保留判据**（见上文第 2 条不变量：
   只有「当前 head」与「曾随发布冻结的历史版本」各留一份）：0015 快照是历史冻结，
   0016 是纯数据迁移、快照与 0015 **逐字节相同**（两个都留——「相同」本身就是它的判据）；
-  本分支的组织五条 0017–0021 尚未随任何发布冻结 ⇒ **不生成中间快照文件**，中间形状由
+  组织五条 0017–0020 尚未随任何发布冻结 ⇒ **不生成中间快照文件**，中间形状由
   `runner_pg_test.go` 的 `Up(Target:17..20)` 运行期捕获、down 链按捕获的形状比对
-  （0014 的中间形状同理，由 `Up(Target:14)` 捕获）。
+  （0014 的中间形状同理，由 `Up(Target:14)` 捕获；0021 是上一版 head，捕获于
+  `Up(Target:21)`，并留有 `0021.catalog.txt` 供 down 链比对）。
 
 ## 迁移文本禁用构造（`migrate.go` 的 `forbiddenSQLPattern`）
 

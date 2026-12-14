@@ -250,6 +250,9 @@ func Head() (version int64, phase string) {
 //     但**随表一起**抬水位（同一条迁移）：报表是请求路径的一部分，缺表的后果是 42P01。
 //     0021 同样是 0013 contract 之后的连续 expand ⇒ `DBContract` 仍停在 13、
 //     `DBHead` 前进到 21；兼容判定 `db_contract == binary_contract` 不变（见 Verify）。
+//     （0022_wallet_active_grant_index 在此之后把 `DBHead` 推到 22，但**不抬
+//     `RequiredVersion`**：它只加一条 temp_balances 的未过期正额部分索引（钱包「可花」
+//     装载的单 SQL 路径），缺了只是该查询慢，不是请求路径的 42P01/42703——水位仍 21。）
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -283,14 +286,17 @@ const LegacyFixture = "aba8042e.sql"
 //     迁移（金额最小单位 1e-5 USD → 1e-9 USD，全部金额列原地 ×10000），不产生任何
 //     DDL 对象。两个文件都必须在——「0016 与 0015 逐字节相同」本身就是它的判据（有人
 //     往 0016 里混进一条 ALTER，这里立刻红）。
-//   - 本分支的组织功能五条迁移（0017_org_policy / 0018_usage_log_payer /
-//     0019_org_funds / 0020_org_invites / 0021_org_reports）**没有独立快照**：它们是
-//     尚未随任一发布冻结的连续 expand，中间形状由 runner_pg_test 的 `Up(Target:17..20)`
-//     运行期捕获、down 链按捕获的形状比对；只有当前 head 有快照。
-//   - "0021" 是当前 head 的完整 shape（0001 … 0021：0021 的组织报表面
+//   - 组织功能迁移 0017_org_policy / 0018_usage_log_payer / 0019_org_funds /
+//     0020_org_invites **没有独立快照**：它们是尚未随任一发布冻结的连续 expand，中间
+//     形状由 runner_pg_test 的 `Up(Target:17..20)` 运行期捕获、down 链按捕获的形状比对；
+//     只有当过 head 的版本才有快照。
+//   - "0021" 是上一版 head 的历史 shape（0001 … 0021：0021 的组织报表面
 //     usage_org_group_hourly 的**分区父表**（relkind=p，PARTITION BY RANGE
 //     (bucket_time)，不含具体日分区——分区实例走 Dynamic 视图）+
 //     org_balance_logs_org_id / org_audit_log_org_id 两个 `(org_id)` 索引）。
+//   - "0022" 是当前 head 的完整 shape（0001 … 0022：在 0021 之上只多一条
+//     temp_balances 未过期正额部分索引 tempbalance_active_grant =
+//     (user_id) INCLUDE (expires_at, amount) WHERE amount > 0）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -462,7 +468,7 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0016" 历史冻结、"0021" 当前 head；"0012"/"0014" 与
+	// "0003" … "0021" 历史冻结、"0022" 当前 head；"0012"/"0014" 与
 	// "0017"…"0020" 不冻结快照文件，中间形状由 runner_pg_test 的
 	// `Up(Target:…)` 捕获）：账本空 + 有 schema 时，当前 catalog
 	// 必须与该快照逐对象相等。

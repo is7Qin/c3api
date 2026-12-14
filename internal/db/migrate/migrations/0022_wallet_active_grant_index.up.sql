@@ -1,0 +1,39 @@
+-- 0022_wallet_active_grant_index.up.sql — 手写迁移（**非生成物**）。
+--
+-- 请求期「可花 = 余额 + 未过期授信」的 `temp_balances` **部分索引**（spec
+-- wallet-spendable §4）：钱包快照的授信分量（billing.Balances.Reload →
+-- repository.UserRepo.LoadWallets 的 LEFT JOIN 聚合）与 FEFO 结算车道都按
+-- `user_id` 聚合/筛选 `temp_balances` 的**未过期正额行**：
+--
+--   WHERE amount > 0 AND (expires_at IS NULL OR expires_at > now())
+--
+-- 谓词**只含** `amount > 0`：`now()` 不是 immutable，不能进索引谓词（过期过滤
+-- 仍由查询侧的 `expires_at` 谓词承担）。索引列 `(user_id)` + `INCLUDE (expires_at,
+-- amount)`：装载只读 `user_id` / `amount` / `expires_at` 三列 ⇒ 覆盖索引（免回表），
+-- 扫描面被部分索引谓词钳到 `amount > 0` 的行（负额扣减记录不入索引）。
+--
+-- 为什么需要它：`temp_balances` 在 0001 只有 `(user_id, expires_at)` 普通索引，
+-- 按 `amount > 0` 聚合要回表逐行过滤 `amount` / `expires_at`。本索引把未过期正额
+-- 的扫描面收窄成只读索引的 index-only scan。既有的 `(user_id, expires_at)` **不删**
+-- （FEFO 的排序/更新路径仍用它，且删既有索引不是 expand）。
+--
+-- 纯 expand：只 `CREATE INDEX IF NOT EXISTS`，不改任何既有对象、**不抬水位**
+-- （`RequiredVersion` 仍 21——本索引只是查询性能结构，缺了不报错）；0022 仍是
+-- 0013 contract 之后的连续 expand ⇒ `DBContract` 停在 13、`DBHead` 前进到 22。
+--
+-- ⚠ 大库 runbook（照 0019:40-43 的先例）：`temp_balances` 行数大时，`CREATE INDEX`
+-- 持 SHARE 锁堵写入，撞结算语句的 `lock_timeout = 5s`。正确姿势是**带外在线建**：
+--
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS tempbalance_active_grant
+--     ON public.temp_balances (user_id) INCLUDE (expires_at, amount) WHERE amount > 0;
+--
+-- 走带外 `CONCURRENTLY`（不能在迁移事务里跑，见 migrate.go 的 forbiddenSQLPattern）
+-- 之后，迁移里的 `IF NOT EXISTS` 随后就是 no-op。
+--
+-- ⚠ 已应用迁移不可变；本文件一经合并即冻结（checksum 漂移会让二进制 NotReady）。
+--
+-- 回滚（0022_wallet_active_grant_index.down.sql）：`DROP INDEX IF EXISTS`（幂等）。
+-- 索引只服务查询计划，DROP 零事实丢失。
+SET search_path = public;
+
+CREATE INDEX IF NOT EXISTS tempbalance_active_grant ON public.temp_balances (user_id) INCLUDE (expires_at, amount) WHERE amount > 0;

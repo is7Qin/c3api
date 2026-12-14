@@ -136,7 +136,7 @@ func migrationCountThrough(t *testing.T, v int64) int {
 	return count
 }
 
-// headSnapshotTag 是「当前全部迁移跑完」的指纹 tag（当前 = 0021）。
+// headSnapshotTag 是「当前全部迁移跑完」的指纹 tag（当前 = 0022）。
 // 0001 快照仍然存在，但它是**老库收养基线**：只描述 0001 建出来的形状，
 // 新迁移会在它之上追加对象，所以空库 Up 必须与 head 快照比。
 func headSnapshotTag(t *testing.T) string {
@@ -207,21 +207,21 @@ func TestUpMatchesHeadSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, head, verdict.DBHead)
 	require.Equal(t, int64(13), verdict.DBContract,
-		"本树最高的 contract 是 0013（0011 删 legacy 列、0013 删规则级阈值列）；0014…0021 是 contract 之后的连续 expand ⇒ contract 水位停在 13、head 前进到 21")
+		"本树最高的 contract 是 0013（0011 删 legacy 列、0013 删规则级阈值列）；0014…0022 是 contract 之后的连续 expand ⇒ contract 水位停在 13、head 前进到 22")
 	require.Equal(t, head, verdict.BinaryHead, "二进制 head 从内嵌迁移集推导，不写死")
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
 }
 
 // TestHeadSnapshotMatchesUpToHead 是「head 快照 == 空库跑到 head 的形状」的**显式**
-// 锚：tag 写死成当前 head 的 "0021"，而不是从 Head() 推导。
+// 锚：tag 写死成当前 head 的 "0022"，而不是从 Head() 推导。
 //
-// 为什么还要一条写死 tag 的：推导版（TestUpMatchesHeadSnapshot）在「有人加了 0022
-// 却忘了重新生成 head 快照」时也红，但那时红的是 0022 的事；这一条让「0021 快照本身
-// 漂移」当场可归因——快照漂移的后果不是报错，而是 `-migrate adopt -snapshot 0021`
+// 为什么还要一条写死 tag 的：推导版（TestUpMatchesHeadSnapshot）在「有人加了 0023
+// 却忘了重新生成 head 快照」时也红，但那时红的是 0023 的事；这一条让「0022 快照本身
+// 漂移」当场可归因——快照漂移的后果不是报错，而是 `-migrate adopt -snapshot 0022`
 // 悄悄收不下一个刚跑完 up 的库（adopt 是运维在账本丢失时唯一的出路）。
 //
 // 0003 … 0016 快照是**历史冻结**（各自跑完时的 shape），不再随 head 重生成；它们的
-// 可收养性由 adopt 用例 / down 链覆盖，head 比对只认 0021。0016 是纯数据迁移（金额
+// 可收养性由 adopt 用例 / down 链覆盖，head 比对只认 0022。0016 是纯数据迁移（金额
 // 单位 ×10000），它的快照**与 0015 逐字节相同**——两个文件都必须在，缺一个说明快照
 // 生成没跑全；而「相同」本身就是「0016 没混进 ALTER」的判据。
 //
@@ -237,19 +237,19 @@ func TestHeadSnapshotMatchesUpToHead(t *testing.T) {
 	res, err := Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	head, _ := Head()
-	require.Equal(t, int64(21), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(22), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 	require.Equal(t, head, res.To)
 
 	got, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	// 快照 tag 必须跟着 head 走（0021_org_reports 之后 head 是 "0021"）：
+	// 快照 tag 必须跟着 head 走（0022_wallet_active_grant_index 之后 head 是 "0022"）：
 	// 它比对的是「空库跑到 head 的真实 catalog」与「提交里的 head 快照」，tag 写旧了
 	// 就是拿旧快照比新库。
-	want, err := Snapshot("0021")
+	want, err := Snapshot("0022")
 	require.NoError(t, err)
-	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0021 快照的超集")
-	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0021 快照（重跑快照生成）")
-	require.Equal(t, want.Static, got.Static, "0021 快照必须与空库跑到 head 的 Static 逐字节相等")
+	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0022 快照的超集")
+	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0022 快照（重跑快照生成）")
+	require.Equal(t, want.Static, got.Static, "0022 快照必须与空库跑到 head 的 Static 逐字节相等")
 }
 
 // T4：I3（expand-only）。同一条测试迁移写成 ADD COLUMN 必须通过，写成 DROP COLUMN
@@ -498,9 +498,9 @@ func TestChecksumMismatchOnRealBaselineOneByte(t *testing.T) {
 	// 0011 probe_legacy_contract + 0012 probe_rule_labels + 0013 probe_threshold_contract +
 	// 0014 price_cache_ttl + 0015 usage_log_cache_ttl + 0016 money_unit_scale +
 	// 0017 org_policy + 0018 usage_log_payer + 0019 org_funds + 0020 org_invites +
-	// 0021 org_reports；
-	// 写死是有意的——这条断言同时钉住「head 的迁移集就是这二十一条」。
-	require.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21}, appliedVersions(t, db))
+	// 0021 org_reports + 0022 wallet_active_grant_index；
+	// 写死是有意的——这条断言同时钉住「head 的迁移集就是这二十二条」。
+	require.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}, appliedVersions(t, db))
 }
 
 // T7：Down 默认拒绝（必须显式 AllowDestructive），且拒绝信息里列出会丢什么。
@@ -976,7 +976,7 @@ func TestAdoptRefusesZeroInstanceDataMigration(t *testing.T) {
 		require.Contains(t, err.Error(), "requires zero instances")
 		require.Contains(t, err.Error(), fmt.Sprintf("adopt %04d first", z-1))
 	}
-	// head（0021）**不在**停机清单里 ⇒ 收养 head 是合法正向路径（形状已到 0021 的库
+	// head（0022）**不在**停机清单里 ⇒ 收养 head 是合法正向路径（形状已到 0022 的库
 	// 必然跑过 0016 的缩放）。判据由 lastAdoptableTag/TestAdoptedBaselineCannotBeRolledBack
 	// 正向覆盖；这里只声明 head 不被那条守卫拒绝，防止有人把守卫写成「head 一律拒绝」。
 	head, _ := Head()
@@ -1020,7 +1020,7 @@ INSERT INTO public.settings (key, type, value, updated_at) VALUES
 	require.NoError(t, err)
 
 	// 这一条钉的是「adopt 0015 → up」这条**特定**路径，所以 tag 写死 0015 而不是
-	// lastAdoptableTag(t)：合并后 head 是 0021（不属停机清单）⇒ lastAdoptableTag 会
+	// lastAdoptableTag(t)：合并后 head 是 0022（不属停机清单）⇒ lastAdoptableTag 会
 	// 返回 head，而本用例的语义是「停在 0015 的旧单位库」。0015 在清单前一版，收养它
 	// 必须成功（这是 0016 唯一被允许的前置路径）。
 	tag := "0015"
@@ -1136,25 +1136,25 @@ VALUES (2, 'bps', 'same@example.com', 'acct-1', 'at-bps');
 //   - 失败，且原因说清「这是合法并存，不是脏数据」；
 //   - 整体回滚（库仍停在 0002），两行都还在——绝不为了能回滚顺手删行。
 //
-// head 是 0021（含本树两条 contract=0011/0013，以及 0012/0014/0015/0016/0017/0018/
-// 0019/0020/0021 九条 expand），down 是单步的：先把 0021、0020、0019、0018、0017、
-// 0016、0015、0014、0013、0012、0011、0010、0009、0008、0007、0006、0005、0004 与
-// 0003 依次回滚掉（它们只删自己的表/列/约束/索引，与本用例无关），才轮到 0002 的
-// down 面对「两行并存」这个合法状态。
+// head 是 0022（含本树两条 contract=0011/0013，以及 0012/0014/0015/0016/0017/0018/
+// 0019/0020/0021/0022 十条 expand），down 是单步的：先把 0022、0021、0020、0019、
+// 0018、0017、0016、0015、0014、0013、0012、0011、0010、0009、0008、0007、0006、
+// 0005、0004 与 0003 依次回滚掉（它们只删自己的表/列/约束/索引，与本用例无关），
+// 才轮到 0002 的 down 面对「两行并存」这个合法状态。
 func TestDown0002FailsLoudlyWhenIdentitiesCoexist(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
 	_, err := Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 
-	// 单步回滚链：0021 → 0020 → 0019 → 0018 → 0017 → 0016 → 0015 → 0014 → 0013 →
+	// 单步回滚链：0022 → 0021 → 0020 → 0019 → 0018 → 0017 → 0016 → 0015 → 0014 → 0013 →
 	// 0012 → 0011 → 0010 → 0009 → 0008 → 0007 → 0006 → 0005 → 0004，每步都只删自己建的
-	// 东西（0021 删组织日桶分区父表与两个 (org_id) 索引、0020 删组织邀请/审计两表、
-	// 0019 删组织资金面两表/成员四列/组织车道索引、0018 删 usage_logs 的付款主体两列、
-	// 0017 删组织政策轴三表、0016 是纯数据、不改形状；0015/0014 删两笔 1h 缓存写列、
-	// 0013 的 down 重建阈值列、0012 的 down 删 labels 列、0011 的 down 重建 legacy 列，
-	// 都与本用例无关）。
-	for _, want := range []int64{21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4} {
+	// 东西（0022 删 temp_balances 的未过期正额部分索引、0021 删组织日桶分区父表与两个
+	// (org_id) 索引、0020 删组织邀请/审计两表、0019 删组织资金面两表/成员四列/组织车道
+	// 索引、0018 删 usage_logs 的付款主体两列、0017 删组织政策轴三表、0016 是纯数据、
+	// 不改形状；0015/0014 删两笔 1h 缓存写列、0013 的 down 重建阈值列、0012 的 down 删
+	// labels 列、0011 的 down 重建 legacy 列，都与本用例无关）。
+	for _, want := range []int64{22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4} {
 		rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 		require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 		require.Len(t, rolled.Rolled, 1)
@@ -1185,8 +1185,8 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	head, _ := Head()
 	status, err := Status(ctx, db)
 	require.NoError(t, err)
-	// 已回滚掉的是 0002 之上的全部版本（0021/0020/0019/0018/0017/0016/0015/0014/0013/
-	// 0012/0011/0010/0009/0008/0007/0006/0005/0004/0003）——数目从迁移集推，不写死，也
+	// 已回滚掉的是 0002 之上的全部版本（0022/0021/0020/0019/0018/0017/0016/0015/0014/
+	// 0013/0012/0011/0010/0009/0008/0007/0006/0005/0004/0003）——数目从迁移集推，不写死，也
 	// **不能**用 int(head)-2：head 只是最高版本，版本号未必连续。
 	rolledAbove0002 := appliedMigrationCount(t, head) - 2 // 0001/0002 仍已应用
 	require.Len(t, status.Applied, 2,
@@ -1211,6 +1211,7 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	require.Equal(t, int64(19), status.Pending[16].Version)
 	require.Equal(t, int64(20), status.Pending[17].Version)
 	require.Equal(t, int64(21), status.Pending[18].Version)
+	require.Equal(t, int64(22), status.Pending[19].Version)
 
 	var rows int
 	require.NoError(t, db.QueryRowContext(ctx,
@@ -1218,8 +1219,8 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	require.Equal(t, 2, rows, "拒绝回滚不得删掉任何一行")
 }
 
-// head（0021）的正反面证据（S2a + 后续 expand + 本树**两条** contract + contract
-// 之后的八条 expand）：
+// head（0022）的正反面证据（S2a + 后续 expand + 本树**两条** contract + contract
+// 之后的九条 expand）：
 //
 //	正面（expand 段 0003..0010）：升到 Target=10 ⇒ I2（catalog ⊇ **0002** 快照）+
 //	      I3（0003..0010 相对 0002 只加不删）、0003 的 attempt_logs 父表与
@@ -1237,7 +1238,7 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 //	      库停在 13，catalog 与 **0013 快照逐字节相等**。contract 段**不进** ExpandOnly：
 //	      它按定义就是收缩（0013 删 degraded_threshold 与它的双向 CHECK）；这一段的形状
 //	      on the fly 捕获成 **atHead13**（0014 的 down 唯一可比的锚）。
-//	正面（contract 之后的 expand 段 0014…0021）：升 Target=14 ⇒ 0014 只给 price_entries
+//	正面（contract 之后的 expand 段 0014…0022）：升 Target=14 ⇒ 0014 只给 price_entries
 //	      加 1h 价列，形状捕获成 **at0014**（0015 的 down 唯一可比的锚）；再升 Target=15
 //	      ⇒ **at0015**，0015 只给 usage_logs 表尾加两列 1h 缓存写事实，catalog 与
 //	      **0015 快照逐字节相等**（0016 的 down 唯一可比的锚）；再升 Target=16 ⇒ 0016 是
@@ -1250,14 +1251,17 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 //	      usage_logs_payer_check 在此被 VALIDATE（catalog 指纹的 `validated=` 位从 false
 //	      变 true）——形状捕获成 **at0019**（0020 的 down 锚）；再升 Target=20 ⇒ 0020 只建
 //	      组织邀请 org_invites + 组织审计 org_audit_log 两表与三个索引，形状捕获成
-//	      **at0020**（0021 的 down 锚）；再 Up() ⇒ head（0021：
-//	      usage_org_group_hourly 组织×分组×小时桶**分区父表**（PARTITION BY RANGE
-//	      (bucket_time)，具体日分区由 EnsureAllTablePartitions 预建、迁移不让分区实例
-//	      出现）+ org_balance_logs/org_audit_log 的两个 (org_id) 索引），catalog 与
-//	      **0021 快照逐字节相等**。八段各自「只加不删」（catalog.Missing 双向 +
-//	      ExpandOnly）。
-//	反面：down 一步（单步语义，回滚的是 head=0021）= 组织**小时桶分区父表** + 两个索引
-//	      消失、catalog **逐字节**回到 **at0020**；再 down 一步回滚 0020 = 组织邀请/审计
+//	      **at0020**（0021 的 down 锚）；再升 Target=21 ⇒ 0021 建 usage_org_group_hourly
+//	      组织×分组×小时桶**分区父表**（PARTITION BY RANGE (bucket_time)，具体日分区由
+//	      EnsureAllTablePartitions 预建、迁移不让分区实例出现）+ org_balance_logs/
+//	      org_audit_log 的两个 (org_id) 索引，形状捕获成 **at0021**（0022 的 down 锚）；
+//	      再 Up() ⇒ head（0022：temp_balances 的**未过期正额部分索引**
+//	      tempbalance_active_grant = (user_id) INCLUDE (expires_at, amount)
+//	      WHERE amount > 0，非唯一、纯加对象），catalog 与 **0022 快照逐字节相等**。
+//	      九段各自「只加不删」（catalog.Missing 双向 + ExpandOnly）。
+//	反面：down 一步（单步语义，回滚的是 head=0022）= temp_balances 部分索引消失、
+//	      catalog **逐字节**回到 **at0021**；再 down 一步回滚 0021 = 组织**小时桶分区
+//	      父表** + 两个索引消失、**逐字节**回到 **at0020**；再 down 一步回滚 0020 = 组织邀请/审计
 //	      两表消失、**逐字节**回到 **at0019**；再 down 一步回滚 0019 = 组织资金面两表/
 //	      四列/索引消失，catalog 与 **at0018** 在**剥掉 validated= 位之后**按行集合相等
 //	      （VALIDATE 没有逆操作：down 不改回 NOT VALID，见 0019 down 文件头）；再 down
@@ -1294,15 +1298,17 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 // 索引」——它不是只加不删，拿 0001 当 before 会让 ExpandOnly 断言变成在考别人的
 // 迁移。这里只证明「后续这些 expand 迁移」是纯 expand。
 //
-// 为什么必须分段升（10 → 12 → 13 → 14 → 15 → 16 → 17 → 18 → 19 → 20 → 21）：0011/0013
+// 为什么必须分段升（10 → 12 → 13 → 14 → 15 → 16 → 17 → 18 → 19 → 20 → 21 → 22）：0011/0013
 // 是 contract，默认 `UpOptions` 会整批拒绝（`TestUpRefusesContractWithoutOptIn`）；而
 // atExpand10 是 0011 的 down 唯一可比的锚、atExpand12 是 0013 的 down 的锚、atHead13 是
 // 0014 的 down 的锚、at0014 是 0015 的 down 的锚、at0015 是 0016 的 down 的锚（纯数据 ⇒
 // 前后形状相同，这条锚证明「形状没变」本身就是 0016 的判据）、at0016 是 0017 的 down 的
 // 锚、at0017 是 0018 的 down 的锚、at0018 是 0019 的 down 的锚（VALIDATE 不可逆，见
-// 0019）、at0019 是 0020 的 down 的锚、at0020 是 0021 的 down 的锚——这些中间形状都只能
-// 在这一刻捕获，事后无法从任何快照重建（0010/0012/0014 没有独立快照，
-// 0017…0020 也**不**生成中间快照文件，0013/0014 的 attnum 布局在新库上不可复现）。
+// 0019）、at0019 是 0020 的 down 的锚、at0020 是 0021 的 down 的锚、at0021 是 0022 的
+// down 的锚——这些中间形状都只能在这一刻捕获，事后无法从任何快照重建（0010/0012/0014
+// 没有独立快照，0017…0020 也**不**生成中间快照文件，0013/0014 的 attnum 布局在新库上
+// 不可复现；0021 虽留有上一版 head 快照 0021.catalog.txt，0022 的 down 仍按运行期捕获的
+// at0021 逐字节比对）。
 //
 // 最后一条尤其重要：down 漏一个对象（比如忘了序列）在下一次 up 时会以
 // "already exists" 的形式炸在别人的迁移里，而不是炸在这里。
@@ -1310,7 +1316,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
 	head, _ := Head()
-	require.Equal(t, int64(21), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(22), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 
 	// —— expand 段（第一段）：只跑 0001..0010，把 0011（contract）留到下一段显式确认 ——
 	expandRes, err := Up(ctx, db, UpOptions{Target: 10})
@@ -1794,26 +1800,23 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 		Scan(&auditKeyIdx))
 	require.True(t, auditKeyIdx, "0020 必须建 (org_id, request_key) WHERE request_key IS NOT NULL 部分唯一索引")
 
-	// —— head 段（0021）：组织报表面（usage_org_group_hourly 分区父表 + 两个 (org_id) 索引）——
-	headRes, err := Up(ctx, db, UpOptions{})
+	// —— 0021 段：组织报表面（usage_org_group_hourly 分区父表 + 两个 (org_id) 索引）——
+	// 0022 把 head 推到 22 ⇒ 0021 也是「中间形状」：先升到 21 捕获 at0021（0022 的 down
+	// 唯一可比的锚），再单步升 head。
+	res21, err := Up(ctx, db, UpOptions{Target: 21})
 	require.NoError(t, err)
-	require.Equal(t, head, headRes.To)
-	require.Len(t, headRes.Applied, 1, "0021 是最后一条迁移")
-	require.Equal(t, head, headRes.Applied[0].Version)
+	require.Equal(t, int64(21), res21.To)
+	require.Len(t, res21.Applied, 1, "0021 是 0020 之后单独的一条 expand")
+	require.Equal(t, int64(21), res21.Applied[0].Version)
 
-	atHead, err := Inspect(ctx, db)
+	at0021, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	wantHead21, err := Snapshot("0021")
-	require.NoError(t, err)
-	require.Empty(t, catalog.Missing(wantHead21, atHead), "0021 快照的对象必须全部在 head 里")
-	require.Empty(t, catalog.Missing(atHead, wantHead21), "head 不得超出 0021 快照（重跑快照生成）")
-	require.Equal(t, wantHead21.Static, atHead.Static, "0021 快照必须与空库跑到 head 的 Static 逐字节相等")
-	// at0020 → atHead：0021 建一张分区父表 + 两个索引（不加列到既有表），且不得删/改任何既有对象。
-	require.Empty(t, catalog.Missing(at0020, atHead),
-		"0021 只能加对象：at0020 的每个对象必须还在 head 里")
-	require.NotEmpty(t, catalog.Missing(atHead, at0020),
+	// at0020 → at0021：0021 建一张分区父表 + 两个索引（不加列到既有表），且不得删/改任何既有对象。
+	require.Empty(t, catalog.Missing(at0020, at0021),
+		"0021 只能加对象：at0020 的每个对象必须还在 at0021 里")
+	require.NotEmpty(t, catalog.Missing(at0021, at0020),
 		"0021 必须真的加对象（否则 expand 段是空话）")
-	require.Empty(t, catalog.ExpandOnly(at0020, atHead),
+	require.Empty(t, catalog.ExpandOnly(at0020, at0021),
 		"I3: 0021 只加对象，不得删/改类型/加 UNIQUE")
 	require.True(t, relationExists(t, db, "usage_org_group_hourly"),
 		"0021 必须建组织×分组×小时桶表")
@@ -1878,6 +1881,34 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 		Scan(&reportIndexGone))
 	require.True(t, reportIndexGone, "r1 的 usagelog_org_payer_created_at 不得存在于 head（K15 作废）")
 
+	// —— head 段（0022）：temp_balances 未过期正额部分索引（纯 expand）——
+	headRes, err := Up(ctx, db, UpOptions{})
+	require.NoError(t, err)
+	require.Equal(t, head, headRes.To)
+	require.Len(t, headRes.Applied, 1, "0022 是最后一条迁移")
+	require.Equal(t, head, headRes.Applied[0].Version)
+
+	atHead, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	wantHead22, err := Snapshot("0022")
+	require.NoError(t, err)
+	require.Empty(t, catalog.Missing(wantHead22, atHead), "0022 快照的对象必须全部在 head 里")
+	require.Empty(t, catalog.Missing(atHead, wantHead22), "head 不得超出 0022 快照（重跑快照生成）")
+	require.Equal(t, wantHead22.Static, atHead.Static, "0022 快照必须与空库跑到 head 的 Static 逐字节相等")
+	// at0021 → atHead：0022 只加一条 temp_balances 未过期正额部分索引（不改任何既有表/列/
+	// 约束，也不删 0001 的 (user_id, expires_at) 索引）。
+	require.Empty(t, catalog.Missing(at0021, atHead),
+		"0022 只能加对象：at0021 的每个对象必须还在 head 里")
+	require.NotEmpty(t, catalog.Missing(atHead, at0021),
+		"0022 必须真的加对象（否则 expand 段是空话）")
+	require.Empty(t, catalog.ExpandOnly(at0021, atHead),
+		"I3: 0022 只加对象，不得删/改类型/加 UNIQUE")
+	var grantIndexExists bool
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'tempbalance_active_grant')`).
+		Scan(&grantIndexExists))
+	require.True(t, grantIndexExists, "0022 必须建 tempbalance_active_grant 部分索引")
+
 	// 契约生效：三列与旧部分索引在 head 上确实不存在（A2 另有 information_schema
 	// 正向查询；这里是升级路径上的本地证据——依赖对象（CHECK/FK）随列一起消失）。
 	for _, gone := range []struct{ table, column string }{
@@ -1908,7 +1939,23 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.GreaterOrEqual(t, verdict.DBHead, RequiredVersion, "升到 head 后版本门必须放行")
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
 
-	// 反面（0）：先回滚 0021（纯 expand：只删自己建的那张分区父表与两个索引）——形状
+	// 反面（−1）：先回滚 0022（纯 expand：只删它自己建的那条 temp_balances 部分索引）——
+	// 形状**逐字节**回到 at0021（down 只 DROP INDEX，不重建列 ⇒ attnum 不漂移）。
+	rolled22, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled22.Rolled, 1, "down 是单步的")
+	require.Equal(t, int64(22), rolled22.Rolled[0].Version, "回滚的是最新版本（0022）")
+	var grantIndexGone bool
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'tempbalance_active_grant')`).
+		Scan(&grantIndexGone))
+	require.True(t, grantIndexGone, "0022 的 down 必须删掉 tempbalance_active_grant")
+	after0022, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, at0021.Static, after0022.Static,
+		"0022 的 down 必须把 catalog 逐字节复原到 at0021")
+
+	// 反面（0）：再回滚 0021（纯 expand：只删自己建的那张分区父表与两个索引）——形状
 	// **逐字节**回到 at0020（down 只 DROP TABLE/DROP INDEX，不重建列 ⇒ attnum 不漂移）。
 	rolled21, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -2374,12 +2421,12 @@ func containsString(haystack []string, needle string) bool {
 // OR），如果把 group_id 留成第二份真相，规则在「分组被软删」这一格上会同时被两种
 // 语义解释一次——而软删那一格正是本规格要消灭的静默扩大探测范围。
 //
-// 构造方式：先升到 head（0021），再逐步 down 十八版（回滚 0021/0020/0019/0018/0017/
+// 构造方式：先升到 head（0022），再逐步 down 十九版（回滚 0022/0021/0020/0019/0018/0017/
 // 0016/0015/0014/0013/0012/0011/0010/0009/0008，库回到 0007 形状），写入三条 0007
 // 时代的规则（两条绑分组、一条全账号），
 // 然后 up 到 **0010**——回填只在**这一刻**有机会发生，所以这条用例钉的就是
 // 真实升级路径，而不是手工 UPDATE 出来的形状；最后一段再 up 到 head
-// （0011/0012/0013/0014/0015/0016/0017/0018/0019/0020/0021 一次应用），
+// （0011/0012/0013/0014/0015/0016/0017/0018/0019/0020/0021/0022 一次应用），
 // 证明两条 contract 之后 group_id 列
 // **真的没了**（spec §8.3 第 10
 // 行：这条断言从「必须保留」翻转成「必须不存在」），且 0012 的种子回填把 0010 的阈值
@@ -2394,7 +2441,8 @@ func TestProbeObserverMigration(t *testing.T) {
 		version int64
 		why     string
 	}{
-		{21, "先回滚 0021（usage_org_group_hourly 分区父表 + 两个索引）以离开 head"},
+		{22, "先回滚 0022（tempbalance_active_grant 部分索引）以离开 head"},
+		{21, "再回滚 0021（usage_org_group_hourly 分区父表 + 两个索引）"},
 		{20, "再回滚 0020（组织邀请/审计两表）"},
 		{19, "再回滚 0019（组织资金面两表/四列/索引）"},
 		{18, "再回滚 0018（usage_logs 付款主体两列）"},
@@ -2494,12 +2542,12 @@ UPDATE public.probe_rules
 	require.JSONEq(t, `{"groups":[]}`, after, "回填只补仍为空的行：已有选择器不得被覆盖")
 
 	// contract 段：升到 head（0011/0013 两条 contract + 0012/0014/0015/0016/0017/0018/
-	// 0019/0020/0021 九条 expand，一次 AllowContract 应用 11..21）之后 group_id 列
+	// 0019/0020/0021/0022 十条 expand，一次 AllowContract 应用 11..22）之后 group_id 列
 	// **必须不存在**（spec §8.3 第 10
 	// 行）。这条断言原先写的是「必须保留」——expand-only 时代它是对的，contract 落地后
 	// 它就是错的，翻转是有意的。
 	_, err = Up(ctx, db, UpOptions{AllowContract: true})
-	require.NoError(t, err, "0011..0021 必须能在既有数据上原地收缩/加列")
+	require.NoError(t, err, "0011..0022 必须能在既有数据上原地收缩/加列")
 	var groupIDGone bool
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT NOT EXISTS (SELECT 1 FROM information_schema.columns
