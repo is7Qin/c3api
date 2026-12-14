@@ -107,6 +107,17 @@
 
 ## 最近变更
 
+- 2026-12（`siwc-quota-error-semantics` D5/D6）：`declCapacityCodes` 加
+  `subscription_sharing_usage_limit_exceeded`（10→11 键，五张族表共 **28** 键，逐键落位表
+  同步）；`Class()` 的**容量族前移**到请求族之前——上游真实载荷同时带
+  `code=subscription_sharing_usage_limit_exceeded` 与 `type=invalid_request_error`，
+  不前移则具体配额码永远输给泛型 `type`（接受的副作用
+  `{content_policy_violation, rate_limit_error}` 从 rejected 翻成 rate-limited，已加反例
+  用例钉住）；文件头「四条排序约束」补一条、序注释改「序 2–4 先于序 5–8」。新增
+  `export_test.go` 的 `DeclCapacityCodes()`（只给测试读族键集）与
+  `usage_face_gate_test.go` 的双向一致门禁 `TestUsageFaceCodeParity`（Gate A：SDK 配额族
+  ⇒ `DeclRateLimited`；Gate B：容量族 − 4 条例外 ⇒ SDK 配额族；含双向差集）。族表仍是
+  包级私有，`UpstreamDecl.Code/Type` 的 exact-match 口径不变。
 - 2026-12（`codex-siwc-login` S2a）：`ProbeErrorSIWCTokenExpired` 进词表（26→27 条；
   false 集合 7→8 条，与 `ProbeErrorCodexTokenExpired` 等长 47 字节，`ProbeRuleReasonMaxLen`
   口径不变）；`allowedFormats` 加 `siwc` 行；新增 `siwc_login.go`；`AccountExt.SIWCProfile`

@@ -202,6 +202,28 @@ func ChannelOf(t Type) Channel { return typeCapsTable[t].ch }
 // Valid() 显式拒绝。
 func (t Type) UpstreamFace() Face { return typeCapsTable[t].face }
 
+// HasUsageFace 报告该类型是否有上游额度面：额度端点（`wham/usage`）只存在于
+// **Codex 后端面**，平台面/静态面/BPS 面都没有对应端点（实测见
+// spec-siwc-quota-error-semantics F1：SIWC 的 AT 打 `/backend-api/wham/usage` 恒
+// 401 `rejected_by_access_enforcement`）。
+//
+// 因此它是 `face` 列的**只读投影**，不是新的一位：控制台「上游额度假红灯」的根因
+// 是"把没有额度面的类型也当有"，而不是"缺一个能力开关"——按面派生让新增类型的
+// 缺省行为天然正确（表外类型 → 零值 FaceStaticKey ⇒ false，与包内"表外类型布尔
+// 谓词恒 false"的既有约定一致，见 TestPredicatesOnUnknownType）。
+//
+// 消费点唯一的语义后果：`GET /api/admin/accounts/usage` 对无额度面的类型报
+// `upstream_error = "unsupported"`（而不是误报 upstream_unavailable），且**不**打
+// 上游端点。有额度面的类型永不会出现 unsupported。
+//
+// ⚠ 别把这句读成「所有 `HasUsageFace()==false` 的类型都会看到 unsupported」：该分支
+// 排在 `assembleUpstream` 的凭据组装**之后**，没有 ext 行/没有 token 的账号
+// （`api_key`/`custom`/`responses-special`）在更早的 `cred == nil` 分支就返回
+// 双 null——`AccountUsageCredential` 对它们返回 `(nil,nil)`。今天的可达集是
+// `siwc`（平台面）与 `bps`（BPS 面）：两者都有 ext 行（`validAcctExt` 对 codex/bps
+// 通道为 true）且都走 oauth 三列，因此凭据条目存在、面却没有额度端点。
+func (t Type) HasUsageFace() bool { return t.UpstreamFace() == FaceCodexBackend }
+
 // SameUpstreamFace 报告两个类型是否打**同一个上游面**——「这两个凭据类型能不能互换
 // （切模板）/能不能共处（ext 行 vs 模板）」的**唯一消费形状**。
 //

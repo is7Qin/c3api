@@ -629,7 +629,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | `account_id` | int64 | 账号 id |
 | `gateway` | object | 网关侧聚合（`usage_logs` 实时明细）：`request_count` / `error_count` / token 计数 / `cost_usd` / `raw_cost_usd`（**USD float64**，单位 ÷1e9）；无记录账号全 0 |
 | `upstream` | object / null | **codex 上游额度快照**（上游账号的用量与重置时间，百分比口径）——**不是本网关的计费**；`api-key` / 无凭据账号恒 `null` |
-| `upstream_error` | string / null | 上游快照失败分类：`auth_expired`（凭据 fatal）/ `upstream_unavailable`（网络/5xx）；`null` = 无上游能力或快照成功 |
+| `upstream_error` | string / null | 上游快照失败分类，判定序自上而下首中即定：① 该账号**没有可用凭据**（`api_key` / `custom` / `responses-special` 等无 ext 行的非 codex 账号）或**额度快照源未装配** ⇒ `null`（双 null）；② **已冻结**（`failed_at` 置位）⇒ 按 `failure_source`：`sdk` ⇒ `auth_expired`（凭据失效），`rule` / 空（规则引擎判死，凭据未必失效）⇒ **`null`**（不标）；③ 未冻结 + **有凭据条目** + 凭据类型**没有上游额度面** ⇒ `unsupported`（额度端点只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，因此不发上游请求）；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`、凭据 fatal ⇒ `auth_expired`、其余网络/5xx ⇒ `upstream_unavailable`。不变量是**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后由 `failure_source` 决定，见 ②） |
 
 ### 账号其他端点
 

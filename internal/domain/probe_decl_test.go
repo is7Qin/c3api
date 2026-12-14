@@ -25,6 +25,10 @@ import (
 //     upstream error/false）；
 //   - 序 11 的族键半边被挪到序 10 之后 ⇒ A25 红（429 + server_error 被写成限流）；
 //   - 序 9 被收紧成 `Status > 499` ⇒ A26 红（`400 + 时间界` 回落成 rejected/false）；
+//   - 容量族被挪回请求族之后 ⇒ 两行同时红：`siwc-quota-code-beats-generic-request-type`
+//     （配额码自带 `type:"invalid_request_error"` 时被泛型类型抢走）与
+//     `capacity-type-beats-request-code`（D6 的反例：结论从 rejected 翻成 rate-limited
+//     是**已裁决**的行为，不是漂移）；
 //   - 裸声明漏进 DeclNone ⇒ A8 红（unknown 而不是 false）；
 //   - `Type=="error"` 被当成族键 ⇒ A7 红。
 func TestUpstreamDeclClassTable(t *testing.T) {
@@ -81,6 +85,19 @@ func TestUpstreamDeclClassTable(t *testing.T) {
 		{"2xx-other-than-200-never-empty", UpstreamDecl{Status: 201},
 			DeclUpstream, ProbeErrorUpstream, ProbeConditionStatusFalse},
 		{"quota-exhaustion-is-transient", UpstreamDecl{Status: 200, Code: "insufficient_quota"},
+			DeclRateLimited, ProbeErrorUpstreamRateLimit, ProbeConditionStatusUnknown},
+		// spec-siwc-quota-error-semantics F2 的**线上原文形状**：配额码 + 上游自报的
+		// 泛型 `type:"invalid_request_error"` 同时出现。族序若把请求族放在容量族
+		// 之前，这一行会回落成 rejected/false（把「额度耗尽」写成「请求被拒」）。
+		{"siwc-quota-code-beats-generic-request-type", UpstreamDecl{Status: 200, Declared: true,
+			Code: "subscription_sharing_usage_limit_exceeded", Type: "invalid_request_error"},
+			DeclRateLimited, ProbeErrorUpstreamRateLimit, ProbeConditionStatusUnknown},
+		// D6 的**已知副作用留档**（反例，不是漂移）：`familyHit` 两侧都认 `Type`，
+		// 容量族的 `rate_limit_error` 盖过请求族的具体内容码 ⇒ 结论从 rejected 翻成
+		// rate-limited。本仓接受该方向（类型是上游自报的限流事实，且结论更不严厉）；
+		// 这条断言存在是为了让「谁把它改回去了」变成红灯，而不是一次静默漂移。
+		{"capacity-type-beats-request-code", UpstreamDecl{Status: 200, Declared: true,
+			Code: "content_policy_violation", Type: "rate_limit_error"},
 			DeclRateLimited, ProbeErrorUpstreamRateLimit, ProbeConditionStatusUnknown},
 		{"redirect-projection", UpstreamDecl{Status: 302},
 			DeclRedirect, ProbeErrorUpstreamRedirect, ProbeConditionStatusFalse},
@@ -157,10 +174,10 @@ func TestUpstreamDeclFamilyTables(t *testing.T) {
 		}
 	}
 
-	// 全部 27 个族键的落位（spec §3 D1 的族表逐字）：这是族表的**全量** pin，
+	// 全部 28 个族键的落位（spec §3 D1 的族表逐字）：这是族表的**全量** pin，
 	// 任何键被搬到别的族、被删、或被改名都会在此报红。行为面（键命中后的分类）
 	// 由 TestUpstreamDeclClassTable 覆盖。
-	require.Len(t, owner, 27, "族键总数恰 27（10 容量 + 5 凭据 + 4 端点 + 5 请求 + 3 端故障）")
+	require.Len(t, owner, 28, "族键总数恰 28（11 容量 + 5 凭据 + 4 端点 + 5 请求 + 3 端故障）")
 	for _, want := range []struct {
 		key    string
 		family string
@@ -175,6 +192,7 @@ func TestUpstreamDeclFamilyTables(t *testing.T) {
 		{"insufficient_quota", "declCapacityCodes"},
 		{"billing_hard_limit_reached", "declCapacityCodes"},
 		{"usage_not_included", "declCapacityCodes"},
+		{"subscription_sharing_usage_limit_exceeded", "declCapacityCodes"},
 		{"authentication_error", "declCredentialCodes"},
 		{"invalid_api_key", "declCredentialCodes"},
 		{"permission_error", "declCredentialCodes"},

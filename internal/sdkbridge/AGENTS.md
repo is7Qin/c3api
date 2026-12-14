@@ -82,12 +82,19 @@
   GenerateImageOnce 为 `response exceeds 8 MiB`。body 由 SDK 读取/关闭；调用方
   cap transport 保证对应上限（2 MiB / 8 MiB）。
 - **上游错误码 → HTTP 等价状态**（`upstream_status.go`，spec
-  `inband-input-error-kind`）：`UpstreamCodeStatus(code string) (int, bool)` 是
-  `codexsdk.UpstreamStatusForCode` 的**唯一转发入口**。本包（以及 proxy）**禁止**持有
-  任何码集副本、禁止自己写 status↔档位的第二套映射——码表只有 SDK 里的一份
-  （`upstreamInputStatusCodes`，当前 6 个输入内容类码 ⇒ 400），网关只消费结论。
+  `inband-input-error-kind` + `siwc-quota-error-semantics`）：
+  `UpstreamCodeStatus(code string) (int, bool)` 是 `codexsdk.UpstreamStatusForCode` 的
+  **唯一转发入口**。本包（以及 proxy）**禁止**持有任何码集副本、禁止自己写 status↔档位
+  的第二套映射——码表只有 SDK 里的一份，现在是**两族**
+  （`upstreamInputStatusCodes`：6 个输入内容类码 ⇒ 400；
+  `upstreamQuotaStatusCodes`：7 个配额/限流族码 ⇒ 429），网关只消费结论。
+  `QuotaCodes() []string` 是同一张表配额族的**只读枚举转发**（排序副本），唯一消费者是
+  `internal/domain` 的 `TestUsageFaceCodeParity`——双向一致门禁靠它遍历 SDK 侧，因此
+  门禁本身**不需要** import `codexsdk`，`boundary_gate_test.go` 的白名单不变。
   `ok=false` = 空码 / 未知码 / 任何不在表内的输入；**表内码的大小写变体照常命中**
-  （SDK 侧已 `strings.ToLower` 归一，别把 `ok=false` 读成「大小写不同就不命中」）。
+  （SDK 侧只做 `strings.ToLower` 归一，别把 `ok=false` 读成「大小写不同就不命中」——
+  但也**只有**大小写变体命中：`RateLimitExceeded` 归一成 `ratelimitexceeded`，与表内
+  `rate_limit_exceeded` 是两个键，照旧 `ok=false`）。
   `ok=false` 是**正常返回值**，
   调用方必须退回 BASE 口径（5xx + 保留换号），**不得**把 0 当成功状态、也不得把未知码
   猜成 4xx。这是本包存在的结构性理由：`internal/proxy` 的 `boundary_gate_test.go` 只
@@ -124,6 +131,10 @@
 
 ## 最近变更
 
+- 2026-12（`siwc-quota-error-semantics`）：新增 `QuotaCodes()`（转发 SDK 配额族枚举，
+  排序副本；唯一消费者是 `internal/domain` 的双向一致门禁）；`upstream_status.go` 的
+  契约注释与本节从「输入内容类码 ⇒ 400」改为「输入族 400 + 配额族 429」。
+  `UpstreamCodeStatus` 签名与语义零变化（仍然只转发、不持有副本）。
 - 2026-12（`codex-siwc-login` S2a）：新增 `siwc_cred.go`（SIWC domain→SDK 映射 +
   `buildSIWCAuth`）；`codexEntry.expiresAt` 从裸字段改为 `atomic.Pointer[time.Time]`
   槽，`rotateWriteback` 读槽（codex 面仍是构造期旧值，SIWC 面是最近一次轮转的真实

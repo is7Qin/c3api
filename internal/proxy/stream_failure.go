@@ -313,10 +313,21 @@ func classifyStreamFailure(cause error) streamFailure {
 	// 上游语义权威高于客户端侧信号，归因不得被取消覆盖。
 	//
 	// **码优先于 status**（spec-inband-input-error-kind §5.2）：载荷带**已知码** ⇒
-	// 用码表换算出状态归类（当前码表全是输入内容类 ⇒ 400/4xx ⇒ 不换号、不冷却，
-	// 因为同一请求换任何账号都会同样失败）；码未知/缺失 ⇒ 维持 5xx + 状态 0 并
-	// **直接返回**，绝不回落 statusOf（未知即"上游坏了"，保留换号）。状态只经
-	// failureFromStatus 这一张表，不在本函数里另写 switch。
+	// 用码表换算出状态归类。码表是**两族**（spec-siwc-quota-error-semantics D2/D3），
+	// 两族的结论不同，别把这里读成"码表 = 输入内容类"：
+	//   - **输入内容族** ⇒ 400/4xx ⇒ 不换号、不冷却（同一请求换任何账号都会同样失败）；
+	//   - **配额/限流族** ⇒ 429 ⇒ **换号照旧**：pipeline 的 429 分支先 Classify +
+	//     MarkResult 再继续 failover（与 5xx 在"换不换号"上等价）。状态与失败种类两项
+	//     都变了，事实口径是：客户端可见状态从 5xx/502 变成 429，事件 kind 从 5xx 变成
+	//     429 ⇒ 命中的是 `seed-429`（`internal/rule/engine.go`：throttle retry_after +
+	//     use_reset，`ResetAt` 缺失时兜底 **30s**，见 `internal/scheduler/sink.go`）而
+	//     不是 `seed-5xx`（open **10m**）。**已知取舍**：配额耗尽的账号重拨频率因此从
+	//     10m 档升到 30s 档（配额恢复前会多打几次上游）；把 `ResetAt` 喂进这条路径属于
+	//     后续切片 `B3`，本切片不做。
+	//
+	// 码未知/缺失 ⇒ 维持 5xx + 状态 0 并**直接返回**，绝不回落 statusOf（未知即
+	// "上游坏了"，保留换号）。状态只经 failureFromStatus 这一张表，不在本函数里另写
+	// switch。
 	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
 		if status, hit := sdkbridge.UpstreamCodeStatus(pe.Code); hit {
 			f := failureFromStatus(status)

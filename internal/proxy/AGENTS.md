@@ -484,10 +484,17 @@
     客户端还会拿到原文。要按码加重惩罚请在控制台加规则。
     `streamTruncated.content/code` 字段名不可改：`statusOf` 有按字段名 `StatusCode`
     的反射兜底，改成 StatusCode 会让关闭码被当成 HTTP 状态。
-  - **in-band 输入内容类错误码 ⇒ 4xx（不换号、不冷却）**（spec
-    `inband-input-error-kind`）：上游在流内投递的载荷带**已知码**（当前 6 个输入内容
-    类码，如 `context_length_exceeded`）时，同一请求换任何账号都会同样失败，因此
-    归类 4xx/400 并放过账号。三条硬约束：
+  - **in-band 错误码 ⇒ 码表状态（两族：输入内容族 4xx / 配额族 429）**（spec
+    `inband-input-error-kind` + `siwc-quota-error-semantics`）：上游在流内投递的载荷带
+    **已知码**时，状态一律取自 SDK 码表，两族的结论不同——**输入内容族**（6 码，如
+    `context_length_exceeded`）⇒ 4xx/400，同一请求换任何账号都会同样失败，故不换号、
+    不冷却；**配额/限流族**（7 码，如 `subscription_sharing_usage_limit_exceeded` /
+    `insufficient_quota`）⇒ 429，换号照旧（pipeline 的 429 分支 Classify + MarkResult
+    后继续 failover，与 5xx 在"换不换号"上等价），变的是**状态与 kind**：客户端可见
+    状态 5xx/502 → 429，事件 kind 5xx → 429 ⇒ 命中 `seed-429`（throttle retry_after +
+    use_reset，`ResetAt` 缺失兜底 **30s**）而非 `seed-5xx`（open **10m**）。
+    **已知取舍**：配额耗尽账号在恢复前会被按 30s 档重拨（比 5xx 的 10m 档频繁）；
+    把 `ResetAt` 接入这条路径是后续切片 `B3`。三条硬约束：
     ① **码表只有一份**，在 SDK 的 `codexsdk.UpstreamStatusForCode`；网关唯一入口是
     `sdkbridge.UpstreamCodeStatus`（本包**不** import SDK——`boundary_gate_test.go`
     的门，**也禁止**在 proxy 复制码集/写第二套 switch）。
@@ -509,11 +516,17 @@
     `err_logs` 全部 `commit_state=sent_ambiguous`——已提交 + 已知码 ⇒ `err_logs 4xx|400`、
     `commit_state=sent_ambiguous` 可计费、不冷却；无 code 对照 ⇒ `5xx|0` + 仍冷却）、
     `stream_failure_test.go` 的 `TestClassifyPayloadFailure` / `TestUpstreamStatusOf`、
+    **`TestStreamFailureQuotaCode`**（遍历 `sdkbridge.QuotaCodes()`：每码 ⇒
+    `rule.Kind429`+429）与 **`TestStreamFailureUncommittedQuotaStatus`**（未提交出口：真
+    Proxy + 首帧配额错误 ⇒ 客户端 **429**（BASE 是 502）且换号照旧）、
     `pkg/sserelay/payload_test.go` 的 `TestPayloadCode`。
-    **非目标**：账号/用量/容量类码（`usage_limit_reached` / `insufficient_quota` /
-    `server_is_overloaded` / `model_not_found` / workspace 类）仍走 5xx/429 现状；
+    **非目标**（配额族进表后**收窄**为下列这些）：`usage_limit_reached`、
+    过载族（`overloaded_error` / `server_is_overloaded` / `service_unavailable_error`
+    ——端点故障，不是账号限流）、`usage_not_included`、`model_not_found`、workspace 类
+    仍走 5xx/429 现状（依据与例外清单见 `internal/domain/usage_face_gate_test.go`）；
     probe 面的两张码集（`domain.declRequestCodes` / `probe.probeErrorCodes`）回答的是
-    「端点可用性/可回显白名单」，与本码表**不合并、不互相引用**。
+    「端点可用性/可回显白名单」，与本码表**不合并、不互相引用**（具体配额码**不进**
+    probe `detail`：`probeErrorCodes` 是回显白名单，不是归类表）。
   - `applyBilling` 的工具分量只在模型解析成功之后查（无价早退不再查表），单类工具靠
     该行价格指针、多类取均值快照；行缺失/错 mode 一律"免费 + NULL 快照"，**不做运行时兜底**。
 - **`usage_logs.total_tokens` 只有 buildLog 一个计算点**（spec `2026-12-07-stats-cache-accounting`

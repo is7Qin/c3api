@@ -11,6 +11,12 @@
 2. **分类用量查询失败**——`/api/admin/accounts/usage` 要把失败分成「凭据失效 /
    上游错误 / 其它」三档，映射成契约里的 `auth_expired` / `upstream_unavailable` /
    不标。
+   契约还有**第四个值** `unsupported`（该凭据类型没有上游额度面：`wham/usage` 只存在
+   于 Codex 后端面，`siwc` 平台面与 `bps` 面都没有该端点——今天可达的就是这两个，静态
+   key 面没有凭据条目、本来就不发请求），它**不**由本包分类——本包只认"错误是什么"
+   （`Kind`），而 `unsupported` 是"这个类型根本没有额度端点"的类型级事实，判据在
+   `credential.Type.HasUsageFace()`（面列的投影），消费点在 `handler.assembleUpstream`
+   的冻结分支之后。别把类型级事实塞进错误分类。
 
 P6-2 之前这两件事都是 handler 直接调 `sdkbridge` 完成的，靠 `productionLedger` 的
 `{internal/handler, internal/sdkbridge}` 那条 P6 债豁免。而 `sdkbridge` **实测 305
@@ -62,7 +68,9 @@ JWT、认两类错误，把整套传输栈拖进控制器层的类型依赖。
   ⚠ `sdkbridge.ErrUpstream` 与 `serviceerr.ErrUpstream` 是**同名、不同值、同词义**
   （仓库第二例），别混。
 - `ErrorKind` 是**纯值**，不认识展示词（`auth_expired` / `upstream_unavailable`）——
-  那是消费方（handler）的映射责任。
+  那是消费方（handler）的映射责任。契约的第三个值 `unsupported` 更是**没有**
+  `ErrorKind` 对应物：它不是"错误"，是"该凭据类型没有额度面"（判据见
+  `credential.Type.HasUsageFace()`），别为了对齐枚举在这里加一个 Kind。
 
 ## 验证
 

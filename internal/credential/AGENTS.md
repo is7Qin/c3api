@@ -49,7 +49,7 @@
   漏行会让 `ValidAccountExt` 静默恒 false）。拆表后 `validAcctExt` 与通道矛盾在类型上不可表达；
   剩下的列之间**不存在跨列不变量**（`ch` ⇔ `validTplExt`、`ch` ⇔ `oauthColumns` 都是错的
   断言：codex-pat 与 codex-oauth 同通道却不同列组）。**golden 仍是唯一的跨类型锁**；
-  表外语义（10 个布尔谓词恒 false、`IdentityGroup` 自成一组）由
+  表外语义（11 个布尔谓词恒 false、`IdentityGroup` 自成一组）由
   `TestPredicatesOnUnknownType` / `TestIdentityGroupOnUnknownType` 单独咬住。
 - 五个消费层目录（repository/service/domain/sdkbridge/probe）的凭据谓词调用点是**预算**，
   只许变短：`predicate_budget_test.go` 逐文件精确计数 `IsCodex`/`IsBPS`/`IsResponsesProvider`
@@ -67,6 +67,13 @@
 
 ## 最近变更
 
+- 2026-12（`siwc-quota-error-semantics` D4）：新增 `Type.HasUsageFace()`
+  （= `UpstreamFace() == FaceCodexBackend`，golden 扩到 7 类型 × **16** 行为，
+  `TestPredicatesOnUnknownType` 枚举 10→**11** 个谓词）。它不是新轴、也不是新判定：
+  只是「额度端点 `wham/usage` 只存在于 Codex 后端面」这条事实的**面列投影**，唯一
+  消费者是 `/api/admin/accounts/usage`（无额度面 ⇒ `upstream_error="unsupported"`，
+  不打上游）。名字刻意不带 `Is`/`Codex`/`BPS`/`ResponsesProvider`：`caps_test.go` 的
+  「唯一投影」门禁与 `predicate_budget_test.go` 的调用点预算都不该为它张口子。
 - 2026-12（`codex-siwc-login` S2a）：新增 `TypeSIWC` + `typeCaps.loginOnly` +
   `Type.LoginOnly()` 只读投影；`IdentityGroup` 的 codex 分支扩为三成员；golden 扩到
   7 类型 × 13 行为。

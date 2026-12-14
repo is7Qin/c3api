@@ -48,11 +48,16 @@ type wantBehavior struct {
 	// 手抄：ChannelCodex 里就有两个面（codex-oauth/codex-pat → FaceCodexBackend，
 	// siwc → FaceSIWCPlatform）。若某天有人把 UpstreamFace 写成 `ChannelOf` 的别名，
 	// 这一列会在 TypeSIWC 那行当场红。
-	face  Face
-	group []Type
+	face Face
+	// hasUsageFace 是**上游额度面**（Type.HasUsageFace = face 的派生投影）：额度端点
+	// `wham/usage` 只存在于 Codex 后端面。它与 face 分开手抄是刻意的——若有人把它写成
+	// 「通道是 codex 就有额度面」或「有 oauth 列组就有额度面」，TypeSIWC 那行会红
+	// （siwc 是 codex 通道 + oauth 列组 + 平台面 ⇒ 无额度面），而 face 列不会动。
+	hasUsageFace bool
+	group        []Type
 }
 
-// typeBehaviorGolden 是 7 个类型的 15 项行为 + 身份组的手抄矩阵，也是本包**唯一的
+// typeBehaviorGolden 是 7 个类型的 16 项行为 + 身份组的手抄矩阵，也是本包**唯一的
 // 跨类型锁**：表里加/删行而漏改这里 → 红。它提升成包级变量（不是留在用例里）是为了
 // 让 TestCapsTablesSplitByAxis 能拿它做**键集合**断言：拆表后的类型集合必须与这份
 // golden 恰好相同，而不是「表自己和自己相等」。
@@ -61,36 +66,41 @@ var typeBehaviorGolden = map[Type]wantBehavior{
 		valid: true, validTplExt: false, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
 		usesStaticKey: true, supportsContinuation: false, loginOnly: false, oauthColumns: false,
-		face:  FaceStaticKey,
-		group: []Type{TypeAPIKey},
+		hasUsageFace: false,
+		face:         FaceStaticKey,
+		group:        []Type{TypeAPIKey},
 	},
 	TypeResponsesSpecial: {
 		valid: true, validTplExt: true, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
 		usesStaticKey: true, supportsContinuation: false, loginOnly: false, oauthColumns: false,
-		face:  FaceStaticKey,
-		group: []Type{TypeResponsesSpecial},
+		hasUsageFace: false,
+		face:         FaceStaticKey,
+		group:        []Type{TypeResponsesSpecial},
 	},
 	TypeCustom: {
 		valid: true, validTplExt: true, validAcctExt: false,
 		isCodex: false, isBPS: false, isRespProvider: false,
 		usesStaticKey: true, supportsContinuation: false, loginOnly: false, oauthColumns: false,
-		face:  FaceStaticKey,
-		group: []Type{TypeCustom},
+		hasUsageFace: false,
+		face:         FaceStaticKey,
+		group:        []Type{TypeCustom},
 	},
 	TypeCodexOAuth: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
 		usesStaticKey: false, supportsContinuation: true, loginOnly: false, oauthColumns: true,
-		face:  FaceCodexBackend,
-		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
+		hasUsageFace: true,
+		face:         FaceCodexBackend,
+		group:        []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	TypeCodexPAT: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
 		usesStaticKey: false, supportsContinuation: true, loginOnly: false, oauthColumns: false,
-		face:  FaceCodexBackend,
-		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
+		hasUsageFace: true,
+		face:         FaceCodexBackend,
+		group:        []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	// SIWC：codex 通道 + **不支持续接** + 登录专属。它与上面两行的差异是本 golden
 	// 里唯一同时证明「能力 ≠ 通道」与「创建面 ≠ 通道」的一格。
@@ -98,19 +108,21 @@ var typeBehaviorGolden = map[Type]wantBehavior{
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: true, isBPS: false, isRespProvider: true,
 		usesStaticKey: false, supportsContinuation: false, loginOnly: true, oauthColumns: true,
-		face:  FaceSIWCPlatform,
-		group: []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
+		hasUsageFace: false,
+		face:         FaceSIWCPlatform,
+		group:        []Type{TypeCodexOAuth, TypeCodexPAT, TypeSIWC},
 	},
 	TypeBPS: {
 		valid: true, validTplExt: true, validAcctExt: true,
 		isCodex: false, isBPS: true, isRespProvider: true,
 		usesStaticKey: false, supportsContinuation: false, loginOnly: true, oauthColumns: true,
-		face:  FaceBPS,
-		group: []Type{TypeBPS},
+		hasUsageFace: false,
+		face:         FaceBPS,
+		group:        []Type{TypeBPS},
 	},
 }
 
-// TestTypeBehaviorFrozen 冻结 7 个类型的 15 项行为 + 身份组。
+// TestTypeBehaviorFrozen 冻结 7 个类型的 16 项行为 + 身份组。
 //
 // 为什么断言方法而不是表本身：今天比较表，明天表和 golden 一起改就全绿——
 // 而且那样锁的是实现面，不是调用方消费面。改表若不同步改这里，diff 会落在两种形状上
@@ -133,6 +145,7 @@ func TestTypeBehaviorFrozen(t *testing.T) {
 		require.Equal(t, w.loginOnly, typ.LoginOnly(), "%q.LoginOnly", typ)
 		require.Equal(t, w.oauthColumns, typ.UsesOAuthColumns(), "%q.UsesOAuthColumns", typ)
 		require.Equal(t, w.face, typ.UpstreamFace(), "%q.UpstreamFace：面是互换性判定的唯一轴，不是通道投影", typ)
+		require.Equal(t, w.hasUsageFace, typ.HasUsageFace(), "%q.HasUsageFace：额度面是面列的投影，不是通道/列组投影", typ)
 		require.Equal(t, w.group, typ.IdentityGroup(), "%q.IdentityGroup：身份组决定账号查重作用域，不能按名称猜", typ)
 	}
 }
@@ -424,7 +437,42 @@ func TestCapsTablesSplitByAxis(t *testing.T) {
 // 把锁。补偿它的是 TestPredicatesOnUnknownType：那条锁的是表外语义（golden 不覆盖
 // 的维度），恰是通道派生最容易翻车的地方。
 
-// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**10 个布尔谓词全部必须
+// TestHasUsageFace 上游额度面（`HasUsageFace` = `face` 列的投影）逐类型：**只有**
+// Codex 后端面有额度端点（`wham/usage`），平台面/静态面/BPS 面都没有。
+//
+// 为什么单独立一条（golden 已经覆盖同一格）：golden 是"表 == 手抄副本"，而这条钉的是
+// **消费语义**——siwc 是唯一的反例格（codex 通道 + oauth 列组 + 平台面 ⇒ false），
+// 两种最自然的错法（"通道是 codex 就算有额度面"、"有 oauth 列组就算有额度面"）都只在
+// 这一格显形，而它们会让控制台对 SIWC 账号继续显示"上游不可用"（spec F4 的生产症状）。
+func TestHasUsageFace(t *testing.T) {
+	for _, tc := range []struct {
+		typ  Type
+		want bool
+		why  string
+	}{
+		{TypeCodexOAuth, true, "codex 后端面：额度端点在此"},
+		{TypeCodexPAT, true, "同上：pat 与 oauth 同面，额度端点可用"},
+		{TypeSIWC, false, "平台面：wham/usage 恒 401（spec F1 实测）⇒ 无额度面"},
+		{TypeBPS, false, "BPS 面：没有该端点"},
+		{TypeAPIKey, false, "静态 key 面：没有该端点"},
+		{TypeCustom, false, "静态 key 面：没有该端点"},
+		{TypeResponsesSpecial, false, "静态 key 面：没有该端点"},
+		{Type(""), false, "非法/空类型：零值面不是 Codex 后端面（谓词恒 false）"},
+		{Type("bogus"), false, "未注册类型：同上"},
+		{Type("codex_oauth"), false, "历史拼写（连字符变下划线）不在表里：同上"},
+	} {
+		require.Equal(t, tc.want, tc.typ.HasUsageFace(), "%q.HasUsageFace：%s", tc.typ, tc.why)
+	}
+
+	// 与面轴的等价关系必须逐类型成立（不是只对上面几个样本成立）：额度面是面列的
+	// 投影，任何"另起一位"的实现都会在这里与原列漂移。
+	for typ := range typeCapsTable {
+		require.Equal(t, typ.UpstreamFace() == FaceCodexBackend, typ.HasUsageFace(),
+			"%q：HasUsageFace 必须恒等于 face == FaceCodexBackend", typ)
+	}
+}
+
+// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**11 个布尔谓词全部必须
 // false**——逐谓词显式枚举，不写「全部谓词」的模糊断言。
 //
 // 为什么单独锁：拆表后通道轴谓词仍全部由 typeCapsTable 的 ch 派生，而 ChannelOf 的零值
@@ -451,6 +499,7 @@ func TestPredicatesOnUnknownType(t *testing.T) {
 		{"SupportsContinuation", Type.SupportsContinuation},
 		{"LoginOnly", Type.LoginOnly},
 		{"UsesOAuthColumns", Type.UsesOAuthColumns},
+		{"HasUsageFace", Type.HasUsageFace},
 	}
 	for _, unknown := range []Type{"", "bogus", "codex_oauth"} {
 		for _, p := range predicates {

@@ -570,17 +570,44 @@ type UsageAgg struct {
 // sdkbridge 错误分类即映射输入：ErrAuthExpired → auth_expired、
 // ErrUpstream → upstream_unavailable；api-key 无凭据/"缺失"恒 nil，不进
 // auth_expired）。
+//
+// `unsupported` 走的是**另一条轴**（spec-siwc-quota-error-semantics D4）：它不来自
+// 错误分类，而来自凭据类型本身——`credential.Type.HasUsageFace()` 为 false 的类型
+// （平台面/静态面/BPS 面）根本没有上游额度端点，因此没有"快照失败"可报。⚠ 但它的
+// **可达集**比"HasUsageFace()==false 的类型集"小得多：该分支在凭据组装与冻结判定
+// **之后**，没有可用凭据的账号（api_key / custom / responses-special）在更早的
+// `cred == nil` 分支就是双 null，已冻结的账号在冻结分支就返回了 —— 今天真正会看到
+// `unsupported` 的是**未冻结**的 siwc 与 bps。
+//
+// **判定序**（唯一来源在 `handler.assembleUpstream`，别在别处重排）：
+//  1. 没有可用凭据（`cred == nil`：api_key / custom / responses-special 等无非 codex
+//     ext 行）或额度快照源未装配（`usageSnap == nil`）⇒ 双 null；
+//  2. 已冻结（`failed_at` 置位）⇒ 按 `failure_source` 分叉：`sdk` ⇒ "auth_expired"；
+//     `rule` / 空（规则引擎判死，凭据未必失效）⇒ **null**（不标——既有 Q2 行为，
+//     误标"凭据失效"会误导运维）；
+//  3. 未冻结 + 无额度面（`HasUsageFace() == false`）+ 有凭据条目 ⇒ "unsupported"
+//     （不打上游）；
+//  4. 有额度面 ⇒ 调端点：成功 ⇒ null；凭据 fatal 类 ⇒ "auth_expired"；其余
+//     网络/5xx 类 ⇒ "upstream_unavailable"。
+//
+// **不变量写成单向 + 反向排他，不是双向**（几种"空"各有来源，写 `⇔` 会假）：
+//   - 有额度面的凭据类型**永不**出现 "unsupported"；
+//   - 无额度面、**且有凭据条目**的凭据类型只在**未冻结**时恒 "unsupported"——一旦
+//     冻结，标记由 `failure_source` 决定（sdk ⇒ auth_expired，rule/空 ⇒ null）。
 type AccountUsageUpstreamError string
 
 const (
 	UpstreamErrorAuthExpired         AccountUsageUpstreamError = "auth_expired"         // 凭据失效（sdkbridge fatal 类）
 	UpstreamErrorUpstreamUnavailable AccountUsageUpstreamError = "upstream_unavailable" // 网络/5xx 等上游错误（ErrUpstream/其余）
+	UpstreamErrorUnsupported         AccountUsageUpstreamError = "unsupported"          // 该凭据类型无上游额度面（Type.HasUsageFace() == false）
 )
 
 // AccountUsage 账号 usage 视图 item（/api/admin/accounts/usage 统一 usage API 查询
 // 面）：Gateway 恒全量（无记录全 0——前端免补零）；Upstream 为 codex 额度快照
-// （sdkbridge；api-key/无凭据账号恒 nil）；UpstreamError 为快照失败标记
-// （成功/nil 上游恒 nil——"无上游能力"与"快照挂了"区分）。
+// （sdkbridge；无额度面的凭据类型恒 nil）；UpstreamError 为快照失败标记
+// （**有额度面的类型**：成功/nil 上游恒 nil——"无上游能力"与"快照挂了"区分；无额度面
+// **且有凭据条目**的类型在**未冻结**时恒 "unsupported"，冻结后按 failure_source 定
+// （sdk ⇒ auth_expired，rule/空 ⇒ null），见 AccountUsageUpstreamError 的判定序）。
 type AccountUsage struct {
 	AccountID     int64
 	Gateway       UsageAgg

@@ -190,7 +190,16 @@ function UsageCell({ item }: { item?: components['schemas']['AccountUsageItem'] 
         </div>
       )}
       {resetAt && leftMs != null && leftMs <= 0 && <div className="whitespace-nowrap text-[11px] text-muted-foreground">{t('accounts.usage.resetSoon')}</div>}
-      {item.upstream_error && <div className="whitespace-nowrap text-[11px] text-destructive">{t(`accounts.usage.err.${item.upstream_error}`)}</div>}
+      {item.upstream_error && (
+        // unsupported = 该账号**有凭据条目、但凭据类型没有上游额度面**（今天：siwc
+        // 平台面、bps 面），不是故障：中性色渲染，别让运维把「这个类型本来就没有额度
+        // 端点」当成红色告警。没有凭据条目的非 codex 账号（`api_key` 等）恒为 null，
+        // 根本不会渲染这一行。其余两值（auth_expired / upstream_unavailable）仍是需要
+        // 处理的失败。
+        <div className={cn('whitespace-nowrap text-[11px]', item.upstream_error === 'unsupported' ? 'text-muted-foreground' : 'text-destructive')}>
+          {t(`accounts.usage.err.${item.upstream_error}`)}
+        </div>
+      )}
     </div>
   )
 }

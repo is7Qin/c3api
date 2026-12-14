@@ -185,6 +185,10 @@ func TestGetAccountsUsageExplicitRange(t *testing.T) {
 // api-key → upstream:null + upstream_error:null 显式输出；codex 成功 → 快照；
 // codex fatal → auth_expired；上游失败 → upstream_unavailable；单账号失败其余
 // 正常（整响应 200）。
+//
+// 另有两个**无上游额度面**的子用例（spec-siwc-quota-error-semantics D4）：
+// siwc 未冻结 ⇒ upstream:null + upstream_error:unsupported（不再误报
+// upstream_unavailable）；siwc 已冻结 ⇒ 仍是 auth_expired（分支优先级：冻结在前）。
 func TestGetAccountsUsageUpstreamAssembly(t *testing.T) {
 	now := time.Date(2026, 8, 18, 15, 30, 0, 0, time.UTC)
 	h, store := newUsageTestHandler(t, now, &hUsageSnap{
@@ -239,6 +243,150 @@ func TestGetAccountsUsageUpstreamAssembly(t *testing.T) {
 	require.Nil(t, resp.Items[3].Upstream)
 	require.NotNil(t, resp.Items[3].UpstreamError)
 	require.Equal(t, AccountUsageItemUpstreamError("upstream_unavailable"), *resp.Items[3].UpstreamError)
+
+	// 无上游额度面（D4）：siwc 是 codex 通道但打**平台面**，而额度端点
+	// `wham/usage` 只存在于 Codex 后端面 ⇒ 该类型没有额度可查。旧行为是照常拨号、
+	// 恒 401 ⇒ 标 upstream_unavailable，控制台把"这个类型本来就没有额度面"显示成
+	// 红色的"上游不可用"（spec F4 的生产症状）。现在改为不发请求 + unsupported。
+	t.Run("siwc 未冻结 ⇒ upstream=null + upstream_error=unsupported", func(t *testing.T) {
+		snap := &hUsageSnap{snaps: map[int64]*domain.CodexUsageSnapshot{}, calls: map[int64]int{}}
+		h, store := newUsageTestHandler(t, now, snap)
+		seedCodexAccounts(store, 5)
+		store.accExts[5] = &domain.AccountExt{AccountID: 5, CredentialType: credential.TypeSIWC, CodexOAuthToken: new("at-siwc")}
+
+		rec := getUsage(h, "account_ids=5&window=24h")
+		require.Equal(t, 200, rec.Code, "body: %s", rec.Body.String())
+		var resp AccountsUsageResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.Items, 1)
+
+		require.Nil(t, resp.Items[0].Upstream, "无额度面 ⇒ null 快照")
+		require.NotNil(t, resp.Items[0].UpstreamError)
+		require.Equal(t, AccountUsageItemUpstreamError("unsupported"), *resp.Items[0].UpstreamError,
+			"无额度面 ⇒ unsupported（不是 upstream_unavailable）")
+		require.Contains(t, rec.Body.String(), `"upstream_error":"unsupported"`, "契约原值")
+		require.Equal(t, 0, snap.calls[5], "无额度面 ⇒ 不得打上游额度端点")
+	})
+
+	// 可达集的另一半：`bps` 的 ext 行也带 oauth 三列（`Type.UsesOAuthColumns()` 对
+	// bps 为 true），因此 `AccountUsageCredential` 会返回非 nil 凭据 ⇒ 同样走到无额度面
+	// 分支。这与静态面不同：`api_key` / custom / responses-special 没有 ext 行 ⇒
+	// `AccountUsageCredential` 返回 `(nil,nil)` ⇒ 更早的 `cred == nil` 分支给双 null，
+	// **不会**变成 unsupported（那层因果曾被文档写成"静态面也报 unsupported"，是错的）。
+	t.Run("bps 未冻结 ⇒ upstream=null + upstream_error=unsupported", func(t *testing.T) {
+		snap := &hUsageSnap{snaps: map[int64]*domain.CodexUsageSnapshot{}, calls: map[int64]int{}}
+		h, store := newUsageTestHandler(t, now, snap)
+		seedCodexAccounts(store, 7)
+		store.accExts[7] = &domain.AccountExt{AccountID: 7, CredentialType: credential.TypeBPS, CodexOAuthToken: new("at-bps")}
+
+		rec := getUsage(h, "account_ids=7&window=24h")
+		require.Equal(t, 200, rec.Code, "body: %s", rec.Body.String())
+		var resp AccountsUsageResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.Items, 1)
+
+		require.Nil(t, resp.Items[0].Upstream)
+		require.NotNil(t, resp.Items[0].UpstreamError)
+		require.Equal(t, AccountUsageItemUpstreamError("unsupported"), *resp.Items[0].UpstreamError,
+			"同一通道的 bps 面也没有额度端点")
+		require.Equal(t, 0, snap.calls[7], "无额度面 ⇒ 不得打上游额度端点")
+	})
+
+	// 两条「面无额度端点但拿不到凭据」的对照组。它们**分别**钉住两个不同的早退点，
+	// 故意不复用同一个夹具：将来 `AccountUsageCredential` 改了语义，红灯必须落在
+	// 出错的那一条上，而不是两条一起红、看不出是哪层判据变了。
+	//
+	// ① 没有 ext 行：凭据组装在 repo 层就 ErrNotFound ⇒ `(nil,nil)` ⇒ 更早的
+	//    `cred == nil` 分支给双 null（这条与 `HasUsageFace()` 无关，静态面永远走这里）。
+	t.Run("无 ext 行 ⇒ 双 null（cred==nil，不是 unsupported）", func(t *testing.T) {
+		snap := &hUsageSnap{snaps: map[int64]*domain.CodexUsageSnapshot{}, calls: map[int64]int{}}
+		h, store := newUsageTestHandler(t, now, snap)
+		seedCodexAccounts(store, 8) // 只种父账号行，**不种** accExts[8]
+
+		rec := getUsage(h, "account_ids=8&window=24h")
+		require.Equal(t, 200, rec.Code, "body: %s", rec.Body.String())
+		var resp AccountsUsageResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.Items, 1)
+
+		require.Nil(t, resp.Items[0].Upstream)
+		require.Nil(t, resp.Items[0].UpstreamError, "无 ext 行 ⇒ cred==nil ⇒ 双 null")
+		require.Equal(t, 0, snap.calls[8])
+	})
+
+	// ② 有 ext 行但 oauth 三列 / PAT 全空：repo 能查出条目，是
+	//    `service.AccountUsageCredential` 的 `OAuthToken=="" && OAuthRefreshToken=="" &&
+	//    PATKey==""` 提前返回 `(nil,nil)` ⇒ 同样是双 null。这一条**不能**写成"api-key
+	//    类型所以没有额度面"——真起作用的判据是「没有任何可用凭据列」，与类型无关。
+	t.Run("有 ext 行但凭据列全空 ⇒ 双 null（凭据组装提前返回）", func(t *testing.T) {
+		snap := &hUsageSnap{snaps: map[int64]*domain.CodexUsageSnapshot{}, calls: map[int64]int{}}
+		h, store := newUsageTestHandler(t, now, snap)
+		seedCodexAccounts(store, 9)
+		store.accExts[9] = &domain.AccountExt{AccountID: 9, CredentialType: credential.TypeSIWC}
+
+		rec := getUsage(h, "account_ids=9&window=24h")
+		require.Equal(t, 200, rec.Code, "body: %s", rec.Body.String())
+		var resp AccountsUsageResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.Items, 1)
+
+		require.Nil(t, resp.Items[0].Upstream)
+		require.Nil(t, resp.Items[0].UpstreamError,
+			"无可用凭据列 ⇒ 双 null（连 siwc 也走不到 unsupported：凭据组装先返回 nil）")
+		require.Equal(t, 0, snap.calls[9])
+	})
+
+	// 优先级（D4 的反向排他）：**冻结分支先于**无额度面分支。已判死（failed_at 且来源
+	// 是 SDK）的 siwc 账号展示的仍是"凭据失效"——那是运维要修的那件事，不能被
+	// "它的类型没有额度面"覆盖（既有 Q2 映射不变）。
+	t.Run("siwc 冻结 ⇒ 仍是 auth_expired", func(t *testing.T) {
+		snap := &hUsageSnap{snaps: map[int64]*domain.CodexUsageSnapshot{}, calls: map[int64]int{}}
+		h, store := newUsageTestHandler(t, now, snap)
+		failedAt := now.Add(-time.Hour)
+		sdkSrc := domain.FailureSourceSDK
+		store.accs[6] = &domain.Account{ID: 6, Enabled: true, IdentityRevision: 1,
+			FailedAt: &failedAt, FailureSource: &sdkSrc}
+		store.accExts[6] = &domain.AccountExt{AccountID: 6, CredentialType: credential.TypeSIWC, CodexOAuthToken: new("at-siwc")}
+
+		rec := getUsage(h, "account_ids=6&window=24h")
+		require.Equal(t, 200, rec.Code, "body: %s", rec.Body.String())
+		var resp AccountsUsageResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.Items, 1)
+
+		require.Nil(t, resp.Items[0].Upstream, "冻结 ⇒ null 快照")
+		require.NotNil(t, resp.Items[0].UpstreamError)
+		require.Equal(t, AccountUsageItemUpstreamError("auth_expired"), *resp.Items[0].UpstreamError,
+			"冻结分支优先：已判死的凭据仍报凭据失效")
+		require.Equal(t, 0, snap.calls[6], "冻结 ⇒ 不得打上游额度端点")
+	})
+
+	// 同一支的另一半：冻结**且**来源是规则引擎（`failure_source=rule`）⇒ 双 null。
+	// 契约把这句写进了 6 处（判定序第 ② 条：冻结按 source 分叉，rule/空 ⇒ 不标），
+	// 但只有 sdk ⇒ auth_expired 那一叉有断言；`rule` 这一叉若没有直接用例，将来短路
+	// 挪位（比如把 unsupported 提到冻结分支之前）会红在"siwc 冻结 ⇒ auth_expired"，
+	// 那条的失败信息指向错的原因。夹具用 SIWC：同时证明"无额度面"不出现在这一支。
+	t.Run("siwc 冻结 + failure_source=rule ⇒ 双 null（不标）", func(t *testing.T) {
+		snap := &hUsageSnap{snaps: map[int64]*domain.CodexUsageSnapshot{}, calls: map[int64]int{}}
+		h, store := newUsageTestHandler(t, now, snap)
+		failedAt := now.Add(-time.Hour)
+		ruleSrc := domain.FailureSourceRule
+		store.accs[10] = &domain.Account{ID: 10, Enabled: true, IdentityRevision: 1,
+			FailedAt: &failedAt, FailureSource: &ruleSrc}
+		store.accExts[10] = &domain.AccountExt{AccountID: 10, CredentialType: credential.TypeSIWC, CodexOAuthToken: new("at-siwc-rule")}
+
+		rec := getUsage(h, "account_ids=10&window=24h")
+		require.Equal(t, 200, rec.Code, "body: %s", rec.Body.String())
+		var resp AccountsUsageResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.Items, 1)
+
+		require.Nil(t, resp.Items[0].Upstream, "冻结 ⇒ null 快照")
+		require.Nil(t, resp.Items[0].UpstreamError,
+			"规则判死（凭据未必失效）⇒ 不标：既不是 auth_expired 也不是 unsupported")
+		require.Contains(t, rec.Body.String(), `"upstream_error":null`, "契约原值（显式 null，不是缺席）")
+		require.Equal(t, 0, snap.calls[10], "冻结 ⇒ 不得打上游额度端点")
+	})
 }
 
 // TestGetAccountsUsageNilProber 未装配降级（UsageSnap nil = 旧 service

@@ -183,7 +183,22 @@
 - **`/accounts/usage` 的用量错误分类判类型，不判哨兵**：`errors.As(err, &ce)` 取
   `*codexproto.Error` 的 `Kind`（`ErrKindAuthExpired` → `auth_expired`；
   `ErrKindUpstream` → `upstream_unavailable`），未知错误走 `default` → `null/null` +
-  Warn，**不误标**。两处都不要退回：
+  Warn，**不误标**。
+  - **第三个枚举值 `unsupported` 不走错误分类，走凭据类型轴**：额度端点
+    （`wham/usage`）只存在于 Codex 后端面，因此 `assembleUpstream` 在**冻结分支之后**
+    用 `cred.CredentialType.HasUsageFace() == false` 直接判 `unsupported` 并返回 nil
+    快照。**可达集 = 「未冻结 + 有凭据条目 + 面无额度端点」**，今天就是 `siwc`
+    （平台面）与 `bps`（BPS 面）——两者都有 ext 行、都走 oauth 三列；而
+    `api_key`/`custom`/`responses-special` 没有 ext 行，`AccountUsageCredential` 返回
+    `(nil,nil)`，在更早的 `cred == nil` 分支就是**双 null**，永远走不到这里（别在文档
+    里把它们写成"会报 unsupported"）。三条硬约束：① 顺序不能倒，而且冻结分支不是
+    单一的 `auth_expired`——它按 `failure_source` 分叉：`sdk` ⇒ `auth_expired`、
+    `rule`/空 ⇒ **`null`（不标）**（Q2 映射不变）；顺序倒过来会把这一叉整个吃掉，
+    把"规则引擎判死（凭据未必失效）"误标成 unsupported 或 auth_expired；② 不要按
+    凭据类型字面量分支（`== credential.TypeSIWC` 之类）——判据是面列的投影，新增类型
+    自动正确；③ 不要把"无额度面"上移到 `cred == nil` 之前或把它并进凭据组装——那会把
+    「没有凭据」与「有凭据但没额度端点」压成同一个枚举值，丢掉 null/null 的既有语义。
+  两处都不要退回：
   - **不要**判 `sdkbridge.ErrAuthExpired` / `sdkbridge.ErrUpstream`——那正是本包
     → sdkbridge 那条 P6 债的来源（P6-2 已清）；实现方换哨兵、加包装层都不该影响分类；
   - **不要**判通用的 `serviceerr.ErrUpstream`——它被多处共享生产，会把无关上游故障

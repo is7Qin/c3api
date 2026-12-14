@@ -72,7 +72,9 @@ func (h *AdminAPI) GetAccountsUsage(w http.ResponseWriter, r *http.Request, para
 // api-key/非 codex → nil cred → null 快照/null 标记；store 故障 → 已在
 // service 侧 Warn + null/null）→ **冻结短路**（codex 账号 failed_at 置位 →
 // 不打上游，按失效来源标 upstream_error：sdk → auth_expired；rule/空 → 不标；
-// 见 svc.AccountUsageFrozen）→ codex 账号调
+// 见 svc.AccountUsageFrozen）→ **无额度面短路**（`cred.CredentialType.HasUsageFace()
+// == false`：该类型没有上游额度端点 ⇒ 不打上游，标 upstream_error = unsupported；
+// 分支序必须排在冻结之后——`auth_expired` 优先）→ codex 账号调
 // prober（nil prober = 未装配 → null 快照，与旧 service nil-setter 降级一致）
 // → **按类型**映射 upstream_error（`errors.As` 取 *codexproto.Error 的 Kind：
 // ErrKindAuthExpired → auth_expired，ErrKindUpstream → upstream_unavailable；
@@ -119,6 +121,25 @@ func (h *AdminAPI) assembleUpstream(ctx context.Context, items []domain.AccountU
 					e := domain.UpstreamErrorAuthExpired
 					items[i].UpstreamError = &e
 				}
+				return nil
+			}
+			// 无上游额度面：额度端点（wham/usage）只在 Codex 后端面，其余面（siwc 平台面 /
+			// bps 面 / 静态面）都没有对应端点 ⇒ 报 unsupported，**不打上游**。判据经
+			// `cred.CredentialType.HasUsageFace()`（面列的投影，见 D4），本处**不**按
+			// 类型字面量分支。
+			//
+			// 可达集的边界在这**之前**：没有可用凭据的账号（`api_key` / custom /
+			// responses-special，无 ext 行）由 `AccountUsageCredential` 返回 `(nil,nil)`，
+			// 更早的 `cred == nil` 分支直接给双 null —— 它们不会走到这里，也就不可能变成
+			// unsupported。今天走到这里的是 siwc 与 bps（都有 ext 行且走 oauth 三列）。
+			//
+			// 必须排在冻结分支**之后**：冻结分支自己按 `failure_source` 映射（sdk ⇒
+			// auth_expired；rule/空 ⇒ 不标，返回 null）。顺序倒过来会让"已判死的账号"
+			// 一律退化成 unsupported，把上面那一叉（尤其是 rule/空 的"不标"）整个吃掉；
+			// 两者是不同的运维事实，且旧行为（冻结优先 + 按来源映射）已有 Q2 用例钉住。
+			if !cred.CredentialType.HasUsageFace() {
+				e := domain.UpstreamErrorUnsupported
+				items[i].UpstreamError = &e
 				return nil
 			}
 			snap, err := h.usageSnap.GetUsageSnapshot(ctx, cred)

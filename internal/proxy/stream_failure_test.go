@@ -8,13 +8,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -96,8 +100,9 @@ type statusFieldCarrier struct{ StatusCode int }
 func (e statusFieldCarrier) Error() string { return "upstream HTTP error" }
 
 // TestClassifyPayloadFailure 序 1 的**码优先**归类（spec-inband-input-error-kind
-// §5.2 / A8）：已知码 ⇒ 码表状态（当前码表全是输入内容类 ⇒ 400/4xx）；码缺失或未知
-// ⇒ 维持 5xx + 状态 0，且**绝不回落 statusOf**（未知即"上游坏了"，保留换号）。
+// §5.2 / A8）：已知码 ⇒ 码表状态（本用例覆盖输入内容族 ⇒ 400/4xx；配额/限流族 ⇒ 429
+// 见 TestStreamFailureQuotaCode）；码缺失或未知 ⇒ 维持 5xx + 状态 0，且**绝不回落
+// statusOf**（未知即"上游坏了"，保留换号）。
 func TestClassifyPayloadFailure(t *testing.T) {
 	t.Run("已知码 context_length_exceeded ⇒ 400/4xx/4xx", func(t *testing.T) {
 		f := classifyStreamFailure(&sserelay.PayloadError{
@@ -188,6 +193,105 @@ func TestUpstreamStatusOf(t *testing.T) {
 		require.Equal(t, 400, upstreamStatusOf(statusCarryingPayload{err: &sserelay.PayloadError{
 			Message: "m", Code: "cyber_policy",
 		}}), "与 classifyStreamFailure 序 1 同一判据：码优先于 status")
+	})
+}
+
+// inbandQuotaMsg / inbandQuotaFrame 配额族的**线上原文形状**（spec F2 实测）：
+// `200 + event:error`，内层 `error.code` 是配额码、**无** status、无 Retry-After、
+// 无 x-ratelimit-* 头。
+const inbandQuotaMsg = "The ChatGPT user has reached their Subscription Sharing usage limit. " +
+	"Ask the user to try again after their usage limit resets or use an API key instead."
+
+const inbandQuotaFrame = `data: {"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"` +
+	inbandQuotaMsg + `"}}` + "\n\n"
+
+// TestStreamFailureQuotaCode 序 1 的**配额族**分档（spec-siwc-quota-error-semantics
+// A5 / D2 / D3）：配额/限流族的每个码 ⇒ 429 档（`rule.Kind429`），不是 5xx。
+//
+// 为什么是 429 而不是 5xx/4xx（D3）：配额是账号级、可恢复的事实 ⇒ 换号有意义；
+// 4xx 会让同一请求在别的账号上也被判"永久失败"，5xx 会把"限流"写成"上游坏了"。
+//
+// 码表**不手抄**：遍历 `sdkbridge.QuotaCodes()`（SDK 配额族的唯一转发面）——手抄一份
+// 只会让 SDK 扩容时这里静默漏测。
+func TestStreamFailureQuotaCode(t *testing.T) {
+	codes := sdkbridge.QuotaCodes()
+	require.NotEmpty(t, codes, "枚举为空 ⇒ 本用例空跑")
+	for _, code := range codes {
+		f := classifyStreamFailure(&sserelay.PayloadError{Message: inbandOverloadMsg, Code: code})
+		require.Equalf(t, domain.Err429, f.ET, "配额码 %q 必须归 429（不是 5xx）", code)
+		require.Equalf(t, rule.Kind429, f.Kind, "配额码 %q ⇒ Kind429（换号照旧；冷却走 seed-429，无 ResetAt ⇒ 30s）", code)
+		require.Equalf(t, http.StatusTooManyRequests, f.Status, "码 %q 的状态来自 SDK 码表（唯一转发）", code)
+		require.Contains(t, f.Message, inbandOverloadMsg, "message 仍取上游原文")
+	}
+
+	// 两族对照：同一载荷形状换成输入内容族仍是 4xx——分档没有互相污染（把配额族
+	// 写成「所有已知码都 429」会让这一条红）。
+	f := classifyStreamFailure(&sserelay.PayloadError{Message: inbandOverloadMsg, Code: "context_length_exceeded"})
+	require.Equal(t, domain.Err4xx, f.ET)
+	require.Equal(t, rule.Kind4xx, f.Kind)
+	require.Equal(t, http.StatusBadRequest, f.Status)
+
+	// 未提交出口是**同一判据、两处消费**（upstreamStatusOf）：那里也必须 429。
+	require.Equal(t, http.StatusTooManyRequests,
+		upstreamStatusOf(&sserelay.PayloadError{Message: inbandOverloadMsg, Code: "insufficient_quota"}),
+		"未提交出口与归因共用同一张码表")
+}
+
+// TestStreamFailureUncommittedQuotaStatus 未提交出口的**客户端可见状态**（spec D7 /
+// A6 / G5）：首帧即配额错误（零业务帧 ⇒ `streamExitUncommitted`）时，8 处出口把
+// `upstreamStatusOf(err)` 交回 pipeline，耗尽收尾的 `passthroughStatus(then, lastCode)`
+// 于是从 **502 变成 429**。这是本切片唯一的用户可见变化，所以三段都钉：判据面、
+// 状态换算、真 Proxy 端到端。
+func TestStreamFailureUncommittedQuotaStatus(t *testing.T) {
+	// ① 判据面：未提交出口取到的上游状态。
+	payload := &sserelay.PayloadError{
+		Message: inbandQuotaMsg, Code: "subscription_sharing_usage_limit_exceeded",
+	}
+	upstream := upstreamStatusOf(payload)
+	require.Equal(t, http.StatusTooManyRequests, upstream, "未提交出口：配额码 ⇒ 上游状态 429")
+	require.Equal(t, http.StatusTooManyRequests, upstreamStatusOf(fmt.Errorf("relay: %w", payload)),
+		"错误链上的载荷同样取得到")
+
+	// ② 客户端可见状态：耗尽收尾的唯一公式。BASE 口径（码表未命中 ⇒ lastCode 0）是
+	// 502 兜底；命中配额码后是 429 —— 502 → 429 就是 D7 的那条变化。
+	require.Equal(t, http.StatusBadGateway, passthroughStatus(domain.RuleThen{}, 0),
+		"BASE：零状态兜底 502（旧码表把配额码当未知码时用户看到的就是它）")
+	require.Equal(t, http.StatusTooManyRequests, passthroughStatus(domain.RuleThen{}, upstream),
+		"命中配额码 ⇒ 客户端 429")
+
+	// ③ 端到端：真 Proxy 入口（AIRouter → HandleResponses）+ 假上游，首帧即配额错误。
+	// 两个候选账号 ⇒ 顺带钉住 D3 的「429 换号照旧」（两跳都被尝试），客户端最终 429。
+	t.Run("端到端：首帧配额错误 ⇒ 客户端 429 且换号照旧", func(t *testing.T) {
+		testHealthSink.reset()
+		up, u := newCodexScriptUpstream(t, inbandQuotaFrame)
+		store := &captureLogStore{}
+		p, _ := newTestCodexRespProxy(t, credential.TypeCodexPAT,
+			map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-10"), 20: codexPATExt(20, "pat-20")},
+			up.URL, nil, nil, store)
+		srv := httptest.NewServer(AIRouter(p))
+		defer srv.Close()
+
+		resp := postResponses(t, srv, `{"model":"gpt-4o","input":"hi","stream":true}`)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+
+		require.Equal(t, http.StatusTooManyRequests, resp.StatusCode,
+			"未提交 + 配额码 ⇒ 客户端 429（BASE 是 502）；body=%q", body)
+		// 普通 4xx 会在这个出口**终态**（不换号）；429 继续 failover —— 这是 D3 的
+		// 「与 5xx 在换号上等价」的可执行证据。
+		require.Equal(t, 2, u.attempts(), "429 ⇒ 继续换号（两跳都被尝试）")
+
+		require.NoError(t, p.rec.Close(context.Background()))
+		waitStoreLogs(t, store, 1)
+		rows := storeRows(store)
+		require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),
+			"未提交失败：usage_logs 0 行、err_logs 恰 1 行；rows=%+v", rows)
+		row := inbandErrRow(t, rows)
+		require.Equal(t, domain.Err429, row.ErrorType, "归因 429（不是 5xx）")
+		require.Equal(t, http.StatusTooManyRequests, row.StatusCode, "落库状态 = 客户端可见状态")
+		require.NotNil(t, row.ErrorMessage)
+		require.Contains(t, *row.ErrorMessage, inbandQuotaMsg, "err_logs 必须含上游 message")
 	})
 }
 

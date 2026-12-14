@@ -49,17 +49,24 @@ const (
 // 小写 snake、无重复、每族至少一个键、族总数恰 5）。新增族键只能改这里。
 var (
 	// declCapacityCodes 容量/背压族：瞬态，重试可能成功（availability unknown）。
+	//
+	// `subscription_sharing_usage_limit_exceeded`（SIWC 订阅共享额度耗尽）是**实测**
+	// 的配额码（spec-siwc-quota-error-semantics F2）：上游把它包在 `200 + event:error`
+	// 里、自带 `type:"invalid_request_error"`，所以族序必须让它先于请求族被看到（见
+	// Class 的排序约束）。它与 SDK 的配额族（`upstreamQuotaStatusCodes`）的差集由
+	// usage_face_gate_test.go 双向钉住。
 	declCapacityCodes = map[string]struct{}{
-		"rate_limit":                 {},
-		"rate_limit_exceeded":        {},
-		"rate_limit_error":           {},
-		"too_many_requests":          {},
-		"overloaded_error":           {},
-		"service_unavailable_error":  {},
-		"server_is_overloaded":       {},
-		"insufficient_quota":         {},
-		"billing_hard_limit_reached": {},
-		"usage_not_included":         {},
+		"rate_limit":                                {},
+		"rate_limit_exceeded":                       {},
+		"rate_limit_error":                          {},
+		"too_many_requests":                         {},
+		"overloaded_error":                          {},
+		"service_unavailable_error":                 {},
+		"server_is_overloaded":                      {},
+		"insufficient_quota":                        {},
+		"billing_hard_limit_reached":                {},
+		"usage_not_included":                        {},
+		"subscription_sharing_usage_limit_exceeded": {},
 	}
 	// declCredentialCodes 凭据族：账号/密钥的确定性事实（availability false）。
 	declCredentialCodes = map[string]struct{}{
@@ -94,11 +101,21 @@ var (
 
 // Class 按固定优先级（严格按序、首中即定）给出声明分类。
 //
-// 三条排序约束是刻意的：
+// 四条排序约束是刻意的：
 //   - **族键优先于时间界**（序 5–8 先于序 9）：`500 + model_not_found +
 //     Retry-After` 仍是端点/模型事实，不被重试提示改写成限流；
-//   - **状态先于族**（序 2–4 先于序 5–7）：`403 + invalid_request_error` 是凭据
+//   - **状态先于族**（序 2–4 先于序 5–8）：`403 + invalid_request_error` 是凭据
 //     事实，`404 + invalid_request_error` 是端点事实；
+//   - **容量族先于请求族**（序 7 与序 8 的交换）：容量族的**类型**是上游自报的限流
+//     事实（`rate_limit_error` 等），比泛型的 `invalid_request_error` 信息更具体；
+//     而限流结论**更不严厉**（unknown 可重试，不是 false 的「请求被拒」），符合下面
+//     那条「信息更少不得改写成更严厉的结论」。实测形状就是两者同时出现：
+//     `{code:"subscription_sharing_usage_limit_exceeded", type:"invalid_request_error"}`
+//     ——族序不前移，具体配额码永远输给泛型类型。**已知副作用**：`familyHit` 两侧都
+//     认 `Type`，因此 `{code:"content_policy_violation", type:"rate_limit_error"}`
+//     会从 rejected 翻成 rate-limited；本仓接受（类型是上游自报的限流事实），
+//     反例断言在 `probe_decl_test.go` 的 TestUpstreamDeclClassTable 里（防止下一个人
+//     误以为是无序漂移）。
 //   - **族键先于 429、裸声明后于 429**（序 10 与序 11 的拆分排序）：`429 +
 //     some_unknown_code` 仍是限流事实——信息更少的裸声明不得把它改写成更严厉的
 //     `upstream error`/false；但 `429 + server_error` 是上游自报的端点故障，
@@ -117,10 +134,10 @@ func (d UpstreamDecl) Class() UpstreamDeclClass {
 		return DeclCredential
 	case d.familyHit(declEndpointCodes):
 		return DeclNotFound
-	case d.familyHit(declRequestCodes):
-		return DeclRejected
 	case d.familyHit(declCapacityCodes):
 		return DeclRateLimited
+	case d.familyHit(declRequestCodes):
+		return DeclRejected
 	case d.RetryAfter && (d.Declared || d.Status != 200):
 		// 族键都未命中时的兜底：时间界说明「稍后再试」。成功响应（200 且无声明）
 		// 上的 Retry-After 只是限流提示，不得把「无可用输出」改写成限流。

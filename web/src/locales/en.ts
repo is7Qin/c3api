@@ -951,7 +951,8 @@ export default {
       "resetSoon": "resets now",
       "err": {
         "auth_expired": "Credential expired",
-        "upstream_unavailable": "Upstream unavailable"
+        "upstream_unavailable": "Upstream unavailable",
+        "unsupported": "No upstream quota face"
       }
     },
     "usageDetail": {

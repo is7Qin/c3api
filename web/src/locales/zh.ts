@@ -951,7 +951,8 @@ export default {
       "resetSoon": "即将重置",
       "err": {
         "auth_expired": "凭据失效",
-        "upstream_unavailable": "上游不可用"
+        "upstream_unavailable": "上游不可用",
+        "unsupported": "无上游额度面"
       }
     },
     "usageDetail": {
