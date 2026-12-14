@@ -271,6 +271,17 @@ func (r *OrgRepo) ListOrgGroupAssignments(ctx context.Context, orgID int64) ([]*
 // 不会留下「建了组织但没有钱包/没有 owner/没有审计」的中间态（那些都是 P3 定义
 // 的幽灵态）。**因此不需要 TxStore 原语**，也不参与 K7′ 锁序族（无自有行锁）。
 //
+// # 第三处 `org_audit_log` 写点（SQL 直写，不走 InsertOrgAudit）
+//
+// 全仓 `org_audit_log` 写点共三处：`org_invites_repo.go`（邀请动作）与
+// `org_owner_repo.go`（资金/成员动作）都经 `InsertOrgAudit`；本方法 CTE 的 `aud`
+// 是**第三处**——单语句里没有事务与 repo 调用点，只能 `INSERT INTO
+// public.org_audit_log` 直写。因此 `action` 传的是**编译期常量**
+// `domain.OrgAuditActionOrgCreate`，**不经过** `InsertOrgAudit` 的 `Action.Valid()`
+// 形状校验（那条校验只保护走 InsertOrgAudit 的调用点）：常量拼错/大写/超长不会在
+// Go 里被拦，只会在写库时撞列的形状 CHECK（`^[a-z_]{1,32}$`）。所以这个常量由
+// `domain.TestOrgAuditActionVocabularyShape` 用 `Valid()` 钉住；新增直写写点照此补测试。
+//
 // # 两个开关默认值是**本单裁决**，不是列默认值
 //
 // `org_members.use_org_balance` / `fallback_personal` 的列默认是 `false/false`
