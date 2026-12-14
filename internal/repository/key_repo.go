@@ -293,7 +293,8 @@ func (r *KeyRepo) DeleteKeysByGroup(ctx context.Context, groupID int64) ([]strin
 // 用户，邻接恒被块大小约束）。
 //
 // 组资格（`KeyMeta.GroupEntitled`，请求期硬生效）：输入由本方法自装——**两条
-// 批量查询各恰一次**（不在 key 分块循环内；不随 key 数增长，不是 N+1）：
+// 批量查询各恰一次**（不在 key 分块循环内；不随 key 数增长，不是 N+1；key 集为
+// 空时空 map 早返回，两条查询不跑）：
 // 直接授予全量 `(user_id, group_id)` 与组织授予全量折叠（active 成员 × 组织
 // 授予，SQL 唯一文本在 group_entitlement_sql.go）。任一失败 → 返回 error
 // （fail-safe：`Auth.Reload` 保留旧快照，见 proxy/auth.go）。判据（与
@@ -306,6 +307,11 @@ func (r *KeyRepo) LoadKeys(ctx context.Context) (map[string]domain.KeyMeta, erro
 	keyIDs, err := r.client.Key.Query().Where(key.DeletedAtIsNil()).Order(ent.Asc(key.FieldID)).IDs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load keys (scan ids): %w", err)
+	}
+	// 空库 / 全部 key 已软删 ⇒ 早返回空 map（无 error），两条授予全表查询与
+	// 分块循环都不跑——没有任何 key 要标资格，全表折叠的结果无处可落。
+	if len(keyIDs) == 0 {
+		return map[string]domain.KeyMeta{}, nil
 	}
 	// 组资格判据输入（两条批量查询，各恰一次；失败 → error，由旧快照保留兜底）。
 	directGrants, err := r.loadGroupPairs(ctx, loadDirectGrantPairsSQL, "direct grants")

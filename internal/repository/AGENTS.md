@@ -243,8 +243,10 @@
   ListOrgGrantsForUser` 的 SQL 文本移到 `group_entitlement_sql.go` 的
   `listOrgGrantsForUserSQL` 并改用 `orgGrantActivePredicate`（语义/结果逐字等价）；
   新增 `privateGroupUngrantedAuditSQL` 只读审计 + `TestOrgGrantPredicateSingleSource` /
-  `TestPrivateGroupUngrantedAudit` / `TestPGLoadKeysGroupEntitled*`。
-  LoadKeys 实测：2,000 key + 500 直接授予 + 组织授予 = 7.9ms（预算 500ms）。
+  `TestPrivateGroupUngrantedAudit` / `TestPGLoadKeysGroupEntitled*` /
+  `TestPGLoadGroupPairs`（包内 `loadGroupPairs` 失败分支 + 组织折叠行数）。
+  LoadKeys 实测：2,000 key + 500 直接授予 + 组织折叠 1,000 行（200 active 成员 × 5
+  组织授予组）= 9.2–11.1ms（预算 500ms）。
 
 - 2026-12（`codex-siwc-login` P6-F4）：`UpdateAccountsBatch` 的模板切换围栏从
   `IsBPS() != IsBPS()` 改为 `LoginOnly() != LoginOnly()`（BPS 与 SIWC 都是登录专属），

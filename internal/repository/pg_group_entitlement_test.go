@@ -10,7 +10,8 @@ package repository_test
 //     组织停用/成员非 active ⇒ 授予不算；撤销后再次 LoadKeys 变 false；ctx
 //     取消/过期 deadline ⇒ error）。
 //   - TestPGLoadKeysGroupEntitledCost：装载侧成本（2,000 key + 500 直接授予 +
-//     组织授予 ⇒ 单次 LoadKeys ≤ 500ms，实测 t.Logf）。
+//     组织折叠 1,000 行 = 200 active 成员 × 5 组织授予组 ⇒ 单次 LoadKeys
+//     ≤ 500ms，实测 t.Logf）。
 //
 // 所有夹具经 pgtest（newPGReposShared → pgtest.Clone 私有库）；本文件不出现
 // DSN 环境变量名（门 TestPGTestsReadDSNOnlyThroughPgtest）。
@@ -37,6 +38,13 @@ func entitledOf(t *testing.T, m map[string]domain.KeyMeta, raw string) bool {
 func TestPGLoadKeysGroupEntitled(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
+
+	// 空库（尚无任何 key）⇒ 空快照 + 无 error：`LoadKeys` 在 len(keyIDs)==0 时
+	// 早返回空 map，两条授予全表查询根本不跑（无非空快照语义变化）。
+	empty, err := repos.Keys.LoadKeys(ctx)
+	require.NoError(t, err, "空库 LoadKeys 不得报错")
+	require.NotNil(t, empty, "空库返回空 map（不是 nil）")
+	require.Empty(t, empty, "空库不得凭空造出 key 元数据")
 
 	uMain := seedPGUser(t, repos, "ent-main@example.com")
 	uOff := seedPGUser(t, repos, "ent-off@example.com")
@@ -159,7 +167,6 @@ func TestPGLoadKeysGroupEntitledCost(t *testing.T) {
 	u := seedPGUser(t, repos, "cost@example.com")
 	g, err := repos.Groups.CreateGroup(ctx, &domain.Group{Name: "cost-g", Visibility: domain.GroupVisibilityPublic})
 	require.NoError(t, err)
-	u2 := seedPGUser(t, repos, "cost2@example.com")
 
 	// 2,000 key（同组同用户；单语句 generate_series）。
 	_, err = pool.Exec(ctx, `INSERT INTO public."keys"
@@ -189,23 +196,50 @@ func TestPGLoadKeysGroupEntitledCost(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(500), tag.RowsAffected(), "夹具：5 组 × 100 用户 = 500 条直接授予")
 
-	// 组织授予：1 个 active 组织 + 2 个 active 成员 × 2 个授予组 = 4 行折叠。
+	// 组织折叠维：1 个 active 组织 + 200 个 active 成员 × 5 个组织授予组 = 1,000
+	// 行折叠（`loadOrgGrantPairsSQL` 的行数 ∝ active 成员 × 组织授予数；不是
+	// N+1、不随 key 数增长——1,000 行是这段折叠在成本口径里的全部体量）。
+	// 成员是独立用户（与上面 500 条直接授予的用户不重叠）⇒ 直接授予 500 行 +
+	// 组织折叠 1,000 行，两集合互不相交。
 	org, err := repos.CreateOrganization(ctx, "cost-org", u.ID)
 	require.NoError(t, err)
-	_, err = repos.ReplaceOrgMembers(ctx, org.ID, u.ID, []int64{u.ID, u2.ID})
+	_, err = pool.Exec(ctx, `INSERT INTO public."users"
+		(email, password_hash, role, status, max_concurrency, balance, created_at, updated_at)
+		SELECT 'cost-org-u-' || i || '@example.com', 'x', 'user', 'active', 0, 0, now(), now()
+		FROM generate_series(1, 200) AS i`)
 	require.NoError(t, err)
+	tag, err = pool.Exec(ctx, `INSERT INTO public.org_members (org_id, user_id, role, status)
+		SELECT $1, usr.id, 'member', 'active' FROM public.users usr WHERE usr.email LIKE 'cost-org-u-%'`, org.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(200), tag.RowsAffected(), "夹具：200 个 active 组织成员")
 	_, err = repos.ReplaceOrgGroupAssignments(ctx, org.ID, []*domain.OrgGroupAssignment{
-		{GroupID: g.ID}, {GroupID: privGroups[0].ID},
+		{GroupID: privGroups[0].ID}, {GroupID: privGroups[1].ID}, {GroupID: privGroups[2].ID},
+		{GroupID: privGroups[3].ID}, {GroupID: privGroups[4].ID},
 	})
+	require.NoError(t, err)
+
+	// 组织授予必须真的落进快照：取一个 active 成员，给 5 个组织授予组各绑一个 key
+	// （否则「1,000 行折叠」只是没人消费的夹具）。
+	var orgMember int64
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT id FROM public.users WHERE email = 'cost-org-u-1@example.com'`).Scan(&orgMember))
+	_, err = pool.Exec(ctx, `INSERT INTO public."keys"
+		(user_id, group_id, name, key_raw, status, max_concurrency, quota, quota_used, updated_at, created_at)
+		SELECT $1, g.id, 'cost-org-k-' || g.name, 'ck-cost-org-' || g.name, 'active', 0, 0, 0, now(), now()
+		FROM public."groups" g WHERE g.name LIKE 'cost-priv-%' AND g.deleted_at IS NULL`, orgMember)
 	require.NoError(t, err)
 
 	start := time.Now()
 	m, err := repos.Keys.LoadKeys(ctx)
 	elapsed := time.Since(start)
 	require.NoError(t, err)
-	require.Len(t, m, 2000, "2,000 key 全进快照")
+	require.Len(t, m, 2005, "2,000 key + 5 个组织授予组 key 全进快照")
 	require.True(t, m["ck-cost-1"].GroupEntitled, "public 组 key ⇒ GroupEntitled true")
-	t.Logf("LoadKeys 实测：2,000 keys + 500 direct assignments + org grants = %s（预算 500ms）", elapsed)
+	for _, pg := range privGroups {
+		require.True(t, m["ck-cost-org-"+pg.Name].GroupEntitled,
+			"组织成员对组织授予组 %s 的 key ⇒ GroupEntitled true（1,000 行折叠被消费）", pg.Name)
+	}
+	t.Logf("LoadKeys 实测：2,000 keys + 500 direct assignments + 组织折叠 1,000 行（200 active 成员 × 5 授予组）= %s（预算 500ms）", elapsed)
 	require.LessOrEqual(t, elapsed, 500*time.Millisecond,
 		"W2b 装载预算：单次 LoadKeys ≤ 500ms（实测 %s）", elapsed)
 }

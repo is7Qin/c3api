@@ -234,7 +234,7 @@ func TestPGModelsEmptyGroup(t *testing.T) {
 }
 
 // 软删组键（鉴权已过但组资格 false：LoadKeys 装载期算好，组软删 ⇒ 拒绝）→
-// 403 group not entitled（**不再是** 404 group not found——409 语义变更见
+// 403 group not entitled（**不再是** 404 group not found——404→403 语义变更见
 // CHANGELOG Breaking；spec group-entitlement §4.5）。
 func TestPGModelsUnknownGroup(t *testing.T) {
 	fx := modelsPGFixture(t)

@@ -16,6 +16,11 @@ package repository
 //     六谓词：k.deleted_at IS NULL / k.status='active' / g.deleted_at IS NULL /
 //     g.visibility<>'public' / NOT EXISTS group_assignments / NOT EXISTS active
 //     组织授予。
+//   - TestPGLoadGroupPairs：包内装载 helper `loadGroupPairs` 的两面——① 失败
+//     分支（已取消 ctx 的 query 失败 + 扫描类型不匹配的 Scan 失败）都带调用方
+//     语义前缀 `load keys (<what>)` 且保留原错误链（`errors.Is` 可判）；② 组织
+//     折叠行数 ∝ active 成员 × 组织授予数（200 × 5 = 1,000 行，与
+//     `TestPGLoadKeysGroupEntitledCost` 的成本夹具同体量）。
 //
 // 本文件用内包 package repository：审计 SQL 是包内 const（不导出），内包测试
 // 取不到外部测试 helper（newPGReposShared）也不能 blank-import pgrepo（import
@@ -187,4 +192,104 @@ func TestPrivateGroupUngrantedAudit(t *testing.T) {
 	for _, r := range got {
 		require.False(t, excluded[r.KeyID], "被六谓词排除的 key %d 不得出现在审计结果里", r.KeyID)
 	}
+}
+
+// loadGroupPairs 失败分支：三处错误出口（Query / Scan / rows.Err）都包
+// `load keys (<what>)` 前缀并 `%w` 保留原错误链——LoadKeys 把这个 error 原样
+// 上抛，`Auth.Reload` 据此保留旧快照（fail-safe）。`rows.Err` 与 `Scan` 是同一层
+// 包装（同一条 `fmt.Errorf("load keys (%s): %w", what, err)`），故用已取消 ctx
+// 覆盖 Query 出口、用类型不匹配的结果集覆盖 Scan 出口。
+func TestPGLoadGroupPairs(t *testing.T) {
+	repos, pool := openGroupEntitlementAuditDB(t)
+	ctx := context.Background()
+
+	t.Run("failure_branches_keep_prefix_and_cause", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		cancel()
+		// 两条生产查询常量（LoadKeys 依次调用的那两条）在已取消 ctx 下都必须
+		// 沿错误链可判 context.Canceled，且带各自 what 前缀。
+		for _, tc := range []struct {
+			name  string
+			query string
+			what  string
+		}{
+			{"direct grants", loadDirectGrantPairsSQL, "direct grants"},
+			{"org grants", loadOrgGrantPairsSQL, "org grants"},
+		} {
+			pairs, err := repos.Keys.loadGroupPairs(cctx, tc.query, tc.what)
+			require.Nil(t, pairs, "%s：失败不得返回半份集合", tc.name)
+			require.ErrorIs(t, err, context.Canceled, "%s：ctx 取消必须保留原错误链", tc.name)
+			require.Contains(t, err.Error(), "load keys ("+tc.what+")", "%s：必须带调用方语义前缀", tc.name)
+		}
+
+		// Scan 出口：列类型与 (user_id, group_id) bigint 不匹配 ⇒ rows.Scan 失败。
+		pairs, err := repos.Keys.loadGroupPairs(ctx,
+			`SELECT 'not-a-bigint'::text, 'also-not-a-bigint'::text`, "scan probe")
+		require.Nil(t, pairs, "Scan 失败不得返回半份集合")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "load keys (scan probe)", "Scan 失败同样带调用方语义前缀")
+	})
+
+	t.Run("org_fold_rows_scale_with_members_x_grants", func(t *testing.T) {
+		// 1 个 active 组织 + 200 个 active 成员 × 5 个组织授予组 ⇒ 折叠恰 1,000
+		// 行（行数 ∝ active 成员 × 组织授予数，不是 N+1、不随 key 数增长）。
+		var ownerID int64
+		require.NoError(t, pool.QueryRow(ctx, `INSERT INTO public.users
+			(email, password_hash, created_at, updated_at)
+			VALUES ('fold-owner@example.com', 'x', now(), now()) RETURNING id`).Scan(&ownerID))
+		var orgID int64
+		require.NoError(t, pool.QueryRow(ctx, `INSERT INTO public.organizations (name, "status", created_by)
+			VALUES ('fold-org', 'active', $1) RETURNING id`, ownerID).Scan(&orgID))
+		// 所有者只作为 created_by（本用例只要 active 成员行——owner 不写
+		// org_members，active 成员恰 200 个 ⇒ 折叠恰 200 × 5 = 1,000 行）。
+		_, err := pool.Exec(ctx, `INSERT INTO public.users
+			(email, password_hash, created_at, updated_at)
+			SELECT 'fold-u-' || i || '@example.com', 'x', now(), now() FROM generate_series(1, 200) AS i`)
+		require.NoError(t, err)
+		tag, err := pool.Exec(ctx, `INSERT INTO public.org_members (org_id, user_id, role, "status")
+			SELECT $1, usr.id, 'member', 'active' FROM public.users usr WHERE usr.email LIKE 'fold-u-%'`, orgID)
+		require.NoError(t, err)
+		require.Equal(t, int64(200), tag.RowsAffected(), "夹具：200 个 active 组织成员")
+		_, err = pool.Exec(ctx, `INSERT INTO public."groups" (name, visibility, protocol_convert, created_at, updated_at)
+			SELECT 'fold-g-' || i, 'private', '[]'::jsonb, now(), now() FROM generate_series(1, 5) AS i`)
+		require.NoError(t, err)
+		tag, err = pool.Exec(ctx, `INSERT INTO public.org_group_assignments (org_id, group_id)
+			SELECT $1, g.id FROM public."groups" g WHERE g.name LIKE 'fold-g-%'`, orgID)
+		require.NoError(t, err)
+		require.Equal(t, int64(5), tag.RowsAffected(), "夹具：5 个组织授予组")
+
+		folded, err := repos.Keys.loadGroupPairs(ctx, loadOrgGrantPairsSQL, "org grants")
+		require.NoError(t, err)
+		require.Len(t, folded, 1000, "组织折叠行数 = active 成员 × 组织授予数（200 × 5）")
+		// 每一行都必须是 (active 成员, 组织授予组) 的一对——集合大小相等且不含
+		// 非成员 user（防止「行数对、内容错」）。
+		var memberIDs, groupIDs []int64
+		rows, err := pool.Query(ctx, `SELECT user_id FROM public.org_members WHERE org_id = $1 AND "status" = 'active'`, orgID)
+		require.NoError(t, err)
+		for rows.Next() {
+			var id int64
+			require.NoError(t, rows.Scan(&id))
+			memberIDs = append(memberIDs, id)
+		}
+		require.NoError(t, rows.Err())
+		rows.Close()
+		require.Len(t, memberIDs, 200, "夹具：200 个 active 成员")
+		rows, err = pool.Query(ctx, `SELECT group_id FROM public.org_group_assignments WHERE org_id = $1`, orgID)
+		require.NoError(t, err)
+		for rows.Next() {
+			var id int64
+			require.NoError(t, rows.Scan(&id))
+			groupIDs = append(groupIDs, id)
+		}
+		require.NoError(t, rows.Err())
+		rows.Close()
+		require.Len(t, groupIDs, 5)
+		for _, uid := range memberIDs {
+			for _, gid := range groupIDs {
+				_, ok := folded[[2]int64{uid, gid}]
+				require.True(t, ok, "折叠集合缺 (user=%d, group=%d)", uid, gid)
+			}
+		}
+	})
 }
