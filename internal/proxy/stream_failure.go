@@ -302,16 +302,25 @@ func cooldownFloorValue(floor *time.Duration) time.Duration {
 	return *floor
 }
 
-// quotaCooldownFloorOf 从错误链上的流内载荷取下限（未提交出口用）。
+// quotaCooldownFloorOf 从错误链上取下限（未提交出口用）。
 //
-// 非载荷错误（传输层失败 / 真实 HTTP 429 响应没有载荷码）⇒ nil：那些路径没有"码"这个
+// 码有两个来源，都只经同一个 `quotaCooldownFloor` 判据（不复制码集）：
+//   - 流内载荷（`*sserelay.PayloadError`）：上游把失败声明投在数据帧里；
+//   - 首帧守卫折算出的 `*HTTPError`：siwc 守卫在承诺 200 之前把失败声明翻成了
+//     typed status，错误链上没有载荷——但码还在（`HTTPError.Code`，经
+//     `sdkbridge.HTTPErrorCode` 回读）。只看载荷会把「码已折算成状态」误当成
+//     「没有码」，同一账号同一个耗尽码因此在未提交面落回 30s、已提交面 10m。
+//
+// 其余（传输层失败 / 真实 HTTP 429 响应没有载荷码）⇒ nil：那些路径确实没有"码"这个
 // 事实，按规则档位冷却就是 BASE 行为，不给它们编一个下限。
 func quotaCooldownFloorOf(err error) *time.Duration {
-	pe, ok := errors.AsType[*sserelay.PayloadError](err)
-	if !ok {
-		return nil
+	if pe, ok := errors.AsType[*sserelay.PayloadError](err); ok {
+		return quotaCooldownFloor(pe.Code, pe.Type)
 	}
-	return quotaCooldownFloor(pe.Code, pe.Type)
+	if code := sdkbridge.HTTPErrorCode(err); code != "" {
+		return quotaCooldownFloor(code, "")
+	}
+	return nil
 }
 
 // failureFromStatus 是「状态码 → 归类档」的**唯一**映射（序 2–5 与序 1 的码表命中

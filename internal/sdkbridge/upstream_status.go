@@ -5,6 +5,8 @@
 package sdkbridge
 
 import (
+	"errors"
+
 	codexsdk "github.com/is7Qin/codex-sdk"
 )
 
@@ -77,6 +79,27 @@ func QuotaExhaustionCodes() []string {
 // 这是冷却下限的**唯一判据**（`internal/proxy` 不持有任何码集）。
 func IsQuotaExhaustion(code string) bool {
 	return codexsdk.IsQuotaExhaustion(code)
+}
+
+// HTTPErrorCode 取 SDK `*HTTPError` 携带的上游错误码（**首帧守卫路径**的码回读口）。
+//
+// 为什么需要它：首帧守卫命中时 SDK 已经把失败声明的码**折算成等价状态**并返回
+// `*HTTPError{StatusCode, Raw, Code}`——错误链里没有 `*sserelay.PayloadError`。只读
+// 载荷的取码点于是把「码已经被折算掉了」误读成「这次失败没有码」，丢掉耗尽族的
+// 冷却下限（同一账号同一个 `usage_limit_reached`：声明在内容帧前 30s、内容帧后
+// 10m）。`Code` 只在守卫路径非空（`firstFrameErrorCode` 的结果）；其余构造点
+// （HTTP 非 2xx、WS 升级失败、错误事件帧、合成失败终态）恒空 ⇒ 调用方拿到空串按
+// 「无码」处理，退回 BASE 的规则档位冷却。
+//
+// 这是网关回读该码的**唯一转发点**（`internal/proxy` 不 import SDK，见
+// `boundary_gate_test.go`）。SDK 错误可能被信封（`*EnvelopeError`）包装，
+// `errors.AsType` 沿 Unwrap 链取到 `*HTTPError`。
+func HTTPErrorCode(err error) string {
+	he, ok := errors.AsType[*codexsdk.HTTPError](err)
+	if !ok {
+		return ""
+	}
+	return he.Code
 }
 
 // QuotaCodes 返回配额/限流族的**键集副本**（SDK `QuotaStatusCodes` 的转发）。

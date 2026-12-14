@@ -502,8 +502,9 @@ func TestQuotaCooldownFloor(t *testing.T) {
 		"耗尽码落 error.type 时同样带下限（与 UpstreamStatusFrom 的 typ 回退同源）")
 	require.Nil(t, quotaCooldownFloor("", "rate_limit_error"), "普通限流码在 type 上不触发下限")
 
-	// 未提交出口的取值器：非载荷错误（传输层失败 / 真实 429 响应无载荷码）⇒ nil。
-	require.Nil(t, quotaCooldownFloorOf(errors.New("connection reset")), "非载荷错误没有码这个事实")
+	// 未提交出口的取值器：传输层失败 / 真实 429 响应没有载荷码 ⇒ nil（守卫路径的
+	// `*HTTPError.Code` 来源由 `TestSIWCFirstFrameGuardCooldownFloor` 在真 Proxy 上钉住）。
+	require.Nil(t, quotaCooldownFloorOf(errors.New("connection reset")), "传输层失败没有码这个事实")
 	require.Equal(t, 10*time.Minute, *quotaCooldownFloorOf(&sserelay.PayloadError{Type: "insufficient_quota"}),
 		"错误链上的载荷照常取下限")
 }

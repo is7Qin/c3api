@@ -511,7 +511,13 @@
     进 `MarkResultWithCooldownFloor`（六参 `MarkResult` 只是 floor=0 的薄包装：BASE 既有
     **26 处**调用点里 **24 处零改动**，只有两个耗尽出口——`pipeline.go` 的未提交 429 与
     `pipeline_observer.go` 的已提交面——改走七参 `MarkResultWithCooldownFloor` 带 floor）。
-    `rate_limit*` 等普通限流码仍走 30s 兜底。三条边界：`ResetAt` **仍为
+    `rate_limit*` 等普通限流码仍走 30s 兜底。**两个码来源、一个判据**：流内载荷
+    （`*sserelay.PayloadError` 的 `Code`/`Type`）与首帧守卫折算出的 `*HTTPError`（siwc
+    守卫把失败声明翻成 typed status 后错误链上没有载荷，码只能经
+    `sdkbridge.HTTPErrorCode` 回读 `HTTPError.Code`）都由 `quotaCooldownFloorOf` 收口，
+    且只调 `quotaCooldownFloor` 这一个判据——未提交出口不因「码已被折算成状态」而丢掉
+    耗尽族下限。`HTTPError.Code` 只在守卫路径非空；非 2xx / WS 升级失败 / 错误事件帧 /
+    合成失败终态的构造点仍留空，按「无码」回落规则档位。三条边界：`ResetAt` **仍为
     nil**（`sink.go` 的异步补拉 `wham/usage` 照旧生效，可 `ExtendCooldown`）／`Open` 档位
     的 `DurationMs` 由规则必填、不受下限影响／冷却只延长不缩短 ⇒ 该下限是"至少 10m"。
     三条硬约束：
@@ -555,7 +561,9 @@
     Proxy + 首帧配额错误 ⇒ 客户端 **429**（BASE 是 502）且换号照旧）、
     **`TestStreamFailureExhaustionFace`**（`typ` 承载的耗尽码 ⇒ seed-429 档 +
     `Retry-After: 1` + `err_logs` 429/`upstream_responded` + 真 health 读回冷却
-    ≥10m）、`pkg/sserelay/payload_test.go` 的 `TestPayloadCode`。
+    ≥10m）、**`TestSIWCFirstFrameGuardCooldownFloor`**（siwc 守卫命中耗尽码 ⇒ 真
+    health 读回 ≥10m；普通限流码 ⇒ <2m 档——守卫 `*HTTPError.Code` 与载荷同一判据）、
+    `pkg/sserelay/payload_test.go` 的 `TestPayloadCode`。
     **非目标**（配额族进表后**收窄**为下列这些）：
     过载族（`overloaded_error` / `server_is_overloaded` / `service_unavailable_error`
     ——端点故障，不是账号限流）、`usage_not_included`（它是**声明面**的独立类
