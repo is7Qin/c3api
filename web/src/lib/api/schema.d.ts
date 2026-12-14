@@ -850,7 +850,7 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 组织资金台账（platform_admin；id 降序，最多 200 行） */
+        /** 组织资金台账（platform_admin；id 降序，最多 200 行，offset 分页） */
         get: operations["GetOrganizationsIdLedger"];
         put?: never;
         post?: never;
@@ -2179,7 +2179,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 组织资金台账（owner；id 降序，最多 200 行） */
+        /** 组织资金台账（owner；id 降序，最多 200 行，offset 分页） */
         get: operations["GetUserOrgLedger"];
         put?: never;
         post?: never;
@@ -2267,6 +2267,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/user/me/org/leave": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 退出组织（普通成员自退；owner ⇒ 409）
+         * @description **identity-only**（tag=user 是结构性的：目标用户是普通成员，`/api/user/org/**` 整组 `RequireOrgOwner` 对成员恒 404）。
+         *     语义：软删**不硬删**——`org_members.status='removed'`（行保留历史与在途结算的 归属锚，重入组时可原地再激活），`spend_used_millis`/资金流水保留，在途 `payer_kind='org'` 行不受影响（付款主体在请求出生时已盖章，结算侧永不重写）。 锁序 K7′：`LockOrganization → LockOrgMember`（成员类事务，与 orgFundPolicyTx 同锚）。
+         *     失败面：owner ⇒ **409**（U1：所有权转让另立单；事务内二次校验，不只看快照）； 无 active 成员资格 / 重复调用 ⇒ **404**；未登录 ⇒ 401。成功 ⇒ 200 回执 `{user_id, status:"removed"}` 并失效成员资格快照（`invalidateOrgMembership`）。
+         */
+        post: operations["PostUserMeOrgLeave"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/user/me/invitations": {
         parameters: {
             query?: never;
@@ -2293,7 +2315,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404） */
+        /**
+         * 接受邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
+         * @description `id`（来自本人面列表 / 提示条）与 `token`（来自邀请邮件）**恰好一个**，都缺或都给 ⇒ 400。 `id` 分支只做无锁定位（读 `(org_id, token_hash)`，**不做任何授权判定**），随后调用与 token 路径**同一个事务闭包**：权威判据是闭包内的 `orgInviteRecipient`（登录邮箱折叠 匹配；同一 email_normalized 命中多个大小写变体账号 ⇒ 409 歧义），邀请非 pending ⇒ 409， 已过期 ⇒ 400 且落 expired 终态。两条路径的失败面逐字相同（存在性不区分「不存在」与 「不是给你的」，一律 404）。
+         */
         post: operations["PostUserMeInvitationsAccept"];
         delete?: never;
         options?: never;
@@ -2310,7 +2335,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404） */
+        /**
+         * 拒绝邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
+         * @description 与 accept 同形：`id` 与 `token` 恰好一个（都缺或都给 ⇒ 400），id 分支只做无锁定位， 收件人判据是同一个 `orgInviteRecipient`（decline 不授权、不建成员行，但「拒掉别人 邮箱的邀请」是大小写变体账号可用的 griefing，故必须与 accept 一样 fail-closed）。
+         */
         post: operations["PostUserMeInvitationsDecline"];
         delete?: never;
         options?: never;
@@ -8098,8 +8126,13 @@ export interface components {
             /** Format: int64 */
             spend_used_millis: number;
         };
-        /** @description 发给我的邀请（不暴露邀请 id 与 token；accept/decline 用邮件里的 token）。 */
+        /** @description 发给我的邀请（列表只含 status=pending；**id 仅用于会话面定位**——本人面 提示条按 id 接受/拒绝，服务端仍按登录邮箱匹配 + 大小写变体歧义 409 做授权， id 本身不构成任何授权依据；token 永不回显，邮件链接仍走 `{token}`）。 */
         MyInvitation: {
+            /**
+             * Format: int64
+             * @description 邀请 id（仅本端点可见；accept/decline 用它定位，不授予任何权限）
+             */
+            id: number;
             org_name: string;
             /** @enum {string} */
             status: "pending" | "accepted" | "declined" | "revoked" | "expired";
@@ -8114,6 +8147,16 @@ export interface components {
         MyInvitationToken: {
             /** @description 邀请邮件里的明文 token（库内只存 sha256） */
             token: string;
+        };
+        /** @description accept/decline 的入参：`id` 与 `token` **恰好一个**（都缺或都给 ⇒ 400）。 `token` 来自邀请邮件（兼容外部脚本）；`id` 来自 `GET /api/user/me/invitations` 的列表项（会话面提示条）。两条路径**共用同一个事务闭包**：id 分支只做无锁定位 （读出 `(org_id, token_hash)`），授权判据（登录邮箱折叠匹配 + 歧义 409）与 状态/过期判定全部在闭包内完成，不存在第二份判据。 */
+        MyInvitationAction: {
+            /**
+             * Format: int64
+             * @description 邀请 id（来自本人面列表；仅用于定位，不做授权判定）
+             */
+            id?: number;
+            /** @description 邀请邮件里的明文 token（与 id 二选一） */
+            token?: string;
         };
         MyInvitationAcceptance: {
             org_name: string;
@@ -9842,6 +9885,8 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
+                /** @description 跳过行数（缺省 0；负数归零）。响应仍是数组、**不带 total**：「本页不满 limit」 即末页信号（与 owner 面 `/api/user/org/ledger` 同口径、同一 service 实现）。 */
+                offset?: number;
             };
             header?: never;
             path: {
@@ -12074,6 +12119,8 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
+                /** @description 跳过行数（缺省 0；负数归零）。**响应仍是数组、不带 total**（与 audit 同口径）： 「本页不满 limit」即末页信号——翻页回看的语义下为一个 O(流水行数) 的 COUNT 再加一次扫描不值得。 */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -12122,6 +12169,8 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
+                /** @description 跳过行数（缺省 0；负数归零）。响应仍是数组、**不带 total**：「本页不满 limit」 即末页信号（与 `/api/user/org/audit` 同口径）。 */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -12258,6 +12307,27 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    PostUserMeOrgLeave: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 退出结果（行仍在，status=removed） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgMemberRemoval"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     GetUserMeInvitations: {
         parameters: {
             query?: never;
@@ -12288,7 +12358,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MyInvitationToken"];
+                "application/json": components["schemas"]["MyInvitationAction"];
             };
         };
         responses: {
@@ -12313,7 +12383,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MyInvitationToken"];
+                "application/json": components["schemas"]["MyInvitationAction"];
             };
         };
         responses: {

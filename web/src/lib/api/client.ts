@@ -540,6 +540,15 @@ export class ApiClient {
   // 两开关默认 true/true；已有 active 成员资格 ⇒ 409（服务端唯一判据是部分唯一索引）。
   createMyOrganization = (b: components['schemas']['OrganizationCreate']) =>
     this.request<components['schemas']['Organization']>('/me/org', { method: 'POST', body: JSON.stringify(b) })
+  // 邀请会话面（S1/S4）：列表只含 pending（`id` 仅用于会话面定位——授权仍按登录邮箱匹配 +
+  // 大小写变体歧义 409，id 不构成授权依据）。accept/decline 的 body 要求 id 与 token **恰一**
+  // ⇒ 提示条只发 `{id}`（`lib/invitations.ts` 的 invitationActionBody 是唯一装配点）。
+  // 列表 query 的 `enabled` 由调用方收敛（仅 /user 面 + 已登录，见 components/invite-banner.tsx）。
+  listMyInvitations = () => this.request<components['schemas']['MyInvitationList']>('/me/invitations')
+  acceptInvitation = (b: components['schemas']['MyInvitationAction']) =>
+    this.request<components['schemas']['MyInvitationAcceptance']>('/me/invitations/accept', { method: 'POST', body: JSON.stringify(b) })
+  declineInvitation = (b: components['schemas']['MyInvitationAction']) =>
+    this.request<components['schemas']['MyInvitationDeclineResult']>('/me/invitations/decline', { method: 'POST', body: JSON.stringify(b) })
   // owner 面（整组 OrgScope：非 owner/非成员一律 404，前端按 404 收敛空态）。
   getUserOrgSummary = () => this.request<components['schemas']['OrgOwnerSummary']>('/org')
   // 组织改名（owner；`OrgPatch` 故意不含 status —— 停用/启用是管理面 kill switch）。
@@ -574,16 +583,20 @@ export class ApiClient {
   // `lib/org-owner.ts`（`nextTransferKeyState`）：同载荷重试复用、载荷任一变更新 key。
   createUserOrgTransfer = (b: components['schemas']['OrgTransferRequest']) =>
     this.request<components['schemas']['OrgTransferResult']>('/org/transfers', { method: 'POST', body: JSON.stringify(b) })
-  // 组织资金台账（owner）：`org_balance_logs` 倒序、**端点只有 `limit`（无 offset）**，
-  // 所以它是「窗口」而不是分页（见 pages/user/organization.tsx 的说明）。
+  // 组织资金台账（owner）：`org_balance_logs` 倒序、**真分页**（limit + offset；响应仍是数组、
+  // 不带 total ⇒ 「本页不满 limit」即末页，与 audit 同口径；窗口装配/末页判据在 `lib/org-owner.ts`）。
   // 不单独封装 `GET /org/transfers`：它只是 ledger 的 transfer_* 子集，页面按 kind 展示
   // 同一张表（多一个零消费者的方法只会变成死代码）。
-  getUserOrgLedger = (p?: { limit?: number }) =>
+  getUserOrgLedger = (p?: { limit?: number; offset?: number }) =>
     this.request<components['schemas']['OrganizationLedgerResponse']>('/org/ledger', { params: toQuery(p) })
   // 对账（R4 恒等式）与窗口用量（保留期感知：days 超保留期 ⇒ 400，前端如实展示错误）。
   getUserOrgReconciliation = () => this.request<components['schemas']['OrganizationReconciliation']>('/org/reconciliation')
   getUserOrgUsage = (p?: { days?: number }) =>
     this.request<components['schemas']['OrganizationUsageReport']>('/org/usage', { params: toQuery(p) })
+  // 成员自退（S2，identity-only；owner ⇒ 409）：软删成员行（status='removed'，历史与在途结算
+  // 保留）+ 审计 member_leave。成功后页面失效 ['user','me','org'] 回到无组织空态。
+  leaveMyOrganization = () =>
+    this.request<components['schemas']['OrgMemberRemoval']>('/me/org/leave', { method: 'POST' })
 }
 
 export class ApiUnauthorized extends Error {
