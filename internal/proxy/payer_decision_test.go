@@ -30,7 +30,7 @@ func TestPrecheckDecisionMatrix(t *testing.T) {
 		payerID    int64
 		payerOK    bool
 		precheck   bool
-		haveBal    bool  // 快照里是否有该条目（缺失 = 安全侧 402，与今天同义）
+		haveWallet bool  // 快照里是否有该用户钱包条目（缺失 = 安全侧 402）
 		spendable  int64 // 可花 = 余额 + 未过期授信（Spec wallet-spendable §5）
 		mult       int
 		wantReject bool
@@ -41,8 +41,7 @@ func TestPrecheckDecisionMatrix(t *testing.T) {
 		{"无组织_余额0_授信可花_预检开", 0, true, true, true, 300, 10000, false, "可花 = 余额 0 + 授信 > 0 ⇒ 不 402（只发授信的用户也必须能跑 FEFO）"},
 		{"无组织_可花为负_透支且授信不抵_预检开", 0, true, true, true, -50, 10000, true, "负值交叉：透支余额 + 授信仍 ≤ 0 ⇒ 402（负值仍走 <=0 一支）"},
 		{"无组织_可花为负_免费组_预检开", 0, true, true, true, -50, 0, false, "K3 免费优先：可花 ≤ 0 但 mult==0 仍放行"},
-		{"无组织_快照缺失_预检开", 0, true, true, false, 0, 10000, true, "用户不在快照 = 无可花记录 ⇒ 402"},
-		{"无组织_快照缺失_授信未装载_预检开", 0, true, true, false, 0, 10000, true, "授信分量装载失败保留旧快照；空快照仍是缺失 ⇒ 402（安全侧）"},
+		{"无组织_快照缺失_预检开", 0, true, true, false, 0, 10000, true, "用户不在快照 = 无可花记录 ⇒ 402（授信分量装载失败保留旧快照，空快照同为缺失 ⇒ 安全侧 402）"},
 		{"无组织_免费组_预检开", 0, true, true, false, 0, 0, false, "K3 免费优先：mult==0 无视可花不足"},
 		{"无组织_快照缺失_预检关", 0, true, false, false, 0, 10000, false, "search 不预检个人可花"},
 		{"组织付款_个人可花为负", 7, true, true, true, -100, 10000, false, "payerID>0 不参与 402 判定"},
@@ -51,7 +50,7 @@ func TestPrecheckDecisionMatrix(t *testing.T) {
 		{"组织拒付_免费倍率0", 0, false, false, true, 100, 0, false, "免费优先：组织不可用也不拦免费模型"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			need := precheckNeedsMultiplier(c.payerID, c.payerOK, c.precheck, c.haveBal, c.spendable)
+			need := precheckNeedsMultiplier(c.payerID, c.payerOK, c.precheck, c.haveWallet, c.spendable)
 			require.Equal(t, c.wantReject, precheckRejects(need, c.mult), c.why)
 		})
 	}

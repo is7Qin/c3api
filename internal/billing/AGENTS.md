@@ -20,8 +20,9 @@
 
 - **`CostFromResolvedCacheTTL` / `CallCostFromResolved` / `ImageCostFromResolved` 是纯函数**：给定价格快照 + 用量，输出成本。无 DB、无时钟、无全局状态
   ——这是它们能被单测穷举的前提。**不要**在里面读配置或打日志。
-- **`Balances` 是只读快照**：`Set` 定向刷新只动余额条目（`*atomic.Int64` 原地 Store），
-  **不**整表拷贝换指针。读侧走 atomic，零锁。
+- **`Balances` 是只读快照**：条目是 `*walletEntry`（两 `atomic.Int64`：`balance` 与
+  `credit`）——`Set` 定向刷新只动**余额**分量（原地 `Store` 到 `balance`；`credit` 只在
+  `Reload` 写），**不**整表拷贝换指针。读侧走 atomic，零锁。
 - **钱包快照两分量（spec `wallet-spendable`）：`Wallet{Balance, Credit}` = 余额 + 未过期授信**。
   `BalanceOf` 语义**不变**（只读 balance 分量）；请求期唯一「可花」判据是 `SpendableOf(uid)`
   = `balance + credit`（缺失条目 → `(0,false)`；命中但 ≤0 仍判拒）。`Set` 只写 balance 分量
@@ -29,8 +30,13 @@
   的用户打成 402）。`Reload` 一次 `LoadWallets` 取回两分量（`Reload` 的总 SQL 条数仍 = 3：
   钱包 + 两个倍率装载，**不加**额外查询），装载失败保留旧快照、**不**半装载成 credit=0。
   **请求期不做过期判定**：授信在两次 Reload 之间过期时快照最多再把它算进可花
-  ≤ `BalanceRefreshInterval`（10s）；结算侧用结算时刻的 `now()` 走 FEFO 谓词兜底——这是
-  设计已接受的诚实口径，别在请求路径加 `expires_at` 检查或按行过期。
+  ≤ `BalanceRefreshInterval`（10s）；结算侧 FEFO 的 `IN` 谓词
+  （`billing_settle_sql.go:207-209`）在结算时刻**不再选中**过期行 ⇒ 该用户落余额车道
+  （`:33-35`），余额不足时走 `forced` 透支（`:240-244`，`overdraft` 写点 `:259`）。
+  这是设计已接受的诚实口径，别在请求路径加 `expires_at` 检查或按行过期。
+- **C-5 未实测（设计 §15 的前置门）**：`LoadWallets` 的 `LEFT JOIN + GROUP BY` 计划/代价
+  在分支上**未实测**；发布前按 `.sdd/plans/subscription-plans.md` 附录 C 的配方验证
+  （实测明显更贵 ⇒ 在同一个 loader 内对授信分量降频刷新，仍一个发布者/一个视图/一个指针）。
 - **`Wallet` 是匿名结构体别名，不是 defined type**：`type Wallet = struct{ Balance, Credit int64 }`。
   `billing` 不 import `internal/repository`（下一条），而仓库层也**不得** import `billing`
   （`internal/architecture/importgraph_test.go` 的 allow 矩阵；且 `billing` 内部测试 import

@@ -9,8 +9,8 @@ package migrate
 //     且**非唯一**（同一用户允许持多笔授信）；
 //   - 0001 声明的 temp_balances → users 外键原样在（0022 纯加对象，不动既有约束/索引）；
 //   - down 只回滚 22：catalog **逐字节**回到 at0021、本索引消失、外键仍在；
-//   - EXPLAIN 只做装载查询的性能观测（t.Logf，非断言——表为空时规划器选顺序扫，行数
-//     本身不构成判据）。
+//   - EXPLAIN 只做装载查询的性能观测（t.Logf，非断言——空表实测内层聚合走
+//     Bitmap Index Scan on tempbalance_active_grant，行数本身不构成判据）。
 
 import (
 	"context"
@@ -67,7 +67,9 @@ func TestWalletActiveGrantIndexUpDownPG(t *testing.T) {
 	require.True(t, relationExists(t, db, "tempbalance_user_id_expires_at"),
 		"0001 的 (user_id, expires_at) 索引不得被 0022 删掉（纯 expand，不拆既有对象）")
 
-	// —— EXPLAIN 观测（非断言）：表为空，规划器此时可选顺序扫；只为把计划行打进日志 ——
+	// —— EXPLAIN 观测（非断言）：空表实测内层聚合走 Bitmap Index Scan on
+	// tempbalance_active_grant + Bitmap Heap Scan（过期过滤在查询侧 Filter）；只为把计划行
+	// 打进日志 ——
 	rows, err := db.QueryContext(ctx, "EXPLAIN "+walletLoadSQL)
 	require.NoError(t, err)
 	var plan []string

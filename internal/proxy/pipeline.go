@@ -48,11 +48,11 @@ func capLowBalanceUserConc(cur, cap int) int {
 // 一处（guardPipeline）。
 //
 // spec wallet-spendable §5：个人付款这一支的入参从**余额**改成**可花**（
-// `Balances.SpendableOf` = 余额 + 未过期授信，唯一派生点）。`!haveBal` 与今天同义
+// `Balances.SpendableOf` = 余额 + 未过期授信，唯一派生点）。`!haveWallet` 与今天同义
 // （快照缺失 ⇒ 402，安全侧）；`spendable <= 0` 是今天 `bal <= 0` 的同义（透支余额 +
 // 授信仍不抵也落这一支）。
-func precheckNeedsMultiplier(payerID int64, payerOK, precheckBalance, haveBal bool, spendable int64) bool {
-	return !payerOK || (precheckBalance && payerID == 0 && (!haveBal || spendable <= 0))
+func precheckNeedsMultiplier(payerID int64, payerOK, precheckBalance, haveWallet bool, spendable int64) bool {
+	return !payerOK || (precheckBalance && payerID == 0 && (!haveWallet || spendable <= 0))
 }
 
 // precheckRejects 预检拒绝判据（K3 免费优先）：需要判倍率**且**有效倍率非 0。
@@ -138,14 +138,14 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 		// 授信的用户既不因低余额被钳制，也不被 402——两处共读这**一次**读值。
 		needSpendable := precheckBalance || capConc > 0
 		var spendable int64
-		var haveBal bool // 快照里是否有该条目（缺条目 = 安全侧 402，与今天同义）
+		var haveWallet bool // 快照里是否有该用户钱包条目（缺条目 = 安全侧 402）
 		if needSpendable {
-			spendable, haveBal = p.bill.Balances.SpendableOf(meta.UserID)
+			spendable, haveWallet = p.bill.Balances.SpendableOf(meta.UserID)
 		}
-		if capConc > 0 && haveBal && spendable < p.cfg.LowBalanceConcThresholdMilli {
+		if capConc > 0 && haveWallet && spendable < p.cfg.LowBalanceConcThresholdMilli {
 			meta.UserMaxConc = capLowBalanceUserConc(meta.UserMaxConc, capConc)
 		}
-		needMult := precheckNeedsMultiplier(payerID, payerOK, precheckBalance, haveBal, spendable)
+		needMult := precheckNeedsMultiplier(payerID, payerOK, precheckBalance, haveWallet, spendable)
 		// 短路不可破（spec §5/K13）：**先判条件再求值**。把 EffectiveMultiplier 放进
 		// precheckRejects 的实参位会让它在实参求值阶段就被调用（内联不改变实参求值
 		// 时机），健康用户（无组织 / 余额充足 ⇒ needMult=false）每计费请求白算一次

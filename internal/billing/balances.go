@@ -356,7 +356,7 @@ func (b *Balances) BalanceOf(uid int64) (int64, bool) {
 // 「余额够不够」的函数/字段/快照。
 //
 // 命中返回 (balance+credit, true)（含 0 与负值：透支余额 + 授信仍不抵）；缺失 →
-// (0, false)（与 `!haveBal` 同义：预检 402，安全侧）。热路径零锁零分配（两次
+// (0, false)（与 `!haveWallet` 同义：预检 402，安全侧）。热路径零锁零分配（两次
 // atomic load + 一次整数加；直接内联进调用点与 BalanceOf 同形）。
 //
 // 两分量只读不写：**禁止**把派生值写回条目（Set×Reload 换指针竞态下回写 = 丢

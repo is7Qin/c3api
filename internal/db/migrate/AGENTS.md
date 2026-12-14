@@ -305,8 +305,10 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   0016 是纯数据迁移、快照与 0015 **逐字节相同**（两个都留——「相同」本身就是它的判据）；
   组织五条 0017–0020 尚未随任何发布冻结 ⇒ **不生成中间快照文件**，中间形状由
   `runner_pg_test.go` 的 `Up(Target:17..20)` 运行期捕获、down 链按捕获的形状比对
-  （0014 的中间形状同理，由 `Up(Target:14)` 捕获；0021 是上一版 head，捕获于
-  `Up(Target:21)`，并留有 `0021.catalog.txt` 供 down 链比对）。
+  （0014 的中间形状同理，由 `Up(Target:14)` 捕获；0021 是上一版 head，中间形状由
+  `runner_pg_test.go` 的 `Up(Target:21)` 运行期捕获为 `at0021`，down 链比对的是该运行期
+  形状；`0021.catalog.txt` 不参与 down 链，它的逐字节锚是同段 `Snapshot("0021")` 的
+  `want0021.Static == at0021.Static` 断言）。
 
 ## 迁移文本禁用构造（`migrate.go` 的 `forbiddenSQLPattern`）
 

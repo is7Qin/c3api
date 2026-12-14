@@ -732,11 +732,12 @@
   `precheckNeedsMultiplier`/`precheckRejects`（矩阵门在 `payer_decision_test.go`）。
   **预检与低余额并发钳制读同一个派生值 =「可花」**（spec `wallet-spendable` §5，
   `Balances.SpendableOf` = 余额 + 未过期授信）：`guardPipeline` 每请求**只读一次**
-  `SpendableOf(meta.UserID)`（`haveBal`/`spendable`），喂给预检（`spendable <= 0` 判拒）
-  与钳制（`capConc > 0 && haveBal && spendable < LowBalanceConcThresholdMilli` ⇒ 上限压到
+  `SpendableOf(meta.UserID)`（`haveWallet`/`spendable`），喂给预检（`spendable <= 0` 判拒）
+  与钳制（`capConc > 0 && haveWallet && spendable < LowBalanceConcThresholdMilli` ⇒ 上限压到
   `LowBalanceConcCap`）。**余额 0 + 授信 > 0 是可花 > 0**（不 402、不被钳），负可花
-  （透支 + 授信不抵）仍拒/仍钳。快照加载滞后 ≤10s（授信过期最多再被算 10s）是设计口径，
-  别在请求路径查过期或二次读快照。
+  （透支 + 授信不抵）仍拒/仍钳。快照加载滞后 ≤10s（授信过期最多再被算 10s）是设计口径；
+  结算侧 FEFO 已排除过期行 ⇒ 落余额车道，余额不足 `forced` 透支（别在请求路径查过期或
+  二次读快照）。
   结算侧**永不重解析**（K2）；用户两车道用 `payer_kind IS NULL` 正面白名单取批，org
   车道（`payer_kind='org'`）在 billing 的 drain 第三个 phase 消费。
 

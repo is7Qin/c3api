@@ -1811,6 +1811,11 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 
 	at0021, err := Inspect(ctx, db)
 	require.NoError(t, err)
+	// 0021.catalog.txt 的唯一逐字节锚（down 链比的是本段运行期捕获的 at0021，不是快照文件）。
+	want0021, err := Snapshot("0021")
+	require.NoError(t, err)
+	require.Equal(t, want0021.Static, at0021.Static,
+		"0021 快照必须与停在 0021 的库逐字节相等（0021.catalog.txt 的唯一锚）")
 	// at0020 → at0021：0021 建一张分区父表 + 两个索引（不加列到既有表），且不得删/改任何既有对象。
 	require.Empty(t, catalog.Missing(at0020, at0021),
 		"0021 只能加对象：at0020 的每个对象必须还在 at0021 里")
