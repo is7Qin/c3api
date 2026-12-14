@@ -98,24 +98,44 @@ func (r *OrgRepo) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.
 // 出现 usage_logs）。
 //
 // 排序：owner 排前、其余按 user_id（与分页的稳定顺序同源）。
+//
+// `$4` 是 email 子串模式（`orgSearchPattern` 的产物，`%`/`_` 已转义）；NULL = 不过滤
+// （org-admin-completeness S3）。用 `$4::text IS NULL OR …` 而不是拼两套 SQL：单常量的
+// EXPLAIN 门（org_roster_explain_internal_test.go）因此只需覆盖一种语句形态。
 const orgRosterSQL = `SELECT m.user_id, u.email, m.role, m.use_org_balance, m.fallback_personal,
         m.spend_limit_millis, m.spend_used_millis
    FROM public.org_members m
    JOIN public.users u ON u.id = m.user_id
   WHERE m.org_id = $1 AND m.status = 'active'
+    AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\')
   ORDER BY (m.role = 'owner') DESC, m.user_id
   LIMIT $2 OFFSET $3`
 
-// orgRosterCountSQL 成员总数（只数不扫行）：org_members 的 PK (org_id,user_id) 提供
-// org_id 前缀范围扫描，status 在索引行上过滤 ⇒ O(该组织成员数)。
+// orgRosterCountSQL 成员总数（**过滤后**计数，S3）：`q` 非空时按 email 子串过滤，
+// 与 orgRosterSQL 同一谓词（total 与 members 同行集是契约）。只数不扫行：
+// org_members 的 PK (org_id,user_id) 提供 org_id 前缀范围扫描，status 在索引行上过滤
+// ⇒ O(该组织成员数)，JOIN users 只为取 email（无 q 时该 JOIN 不产生行数放大——PK
+// 唯一）。
 const orgRosterCountSQL = `SELECT COUNT(*)::bigint
-   FROM public.org_members
-  WHERE org_id = $1 AND status = 'active'`
+   FROM public.org_members m
+   JOIN public.users u ON u.id = m.user_id
+  WHERE m.org_id = $1 AND m.status = 'active'
+    AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\')`
+
+// orgRosterQueryPattern 把 roster 的 `q` 折成查询参数：空串 → NULL（SQL 里 = 不过滤）。
+func orgRosterQueryPattern(q string) any {
+	if pattern := orgSearchPattern(q); pattern != "" {
+		return pattern
+	}
+	return nil
+}
 
 // ListOrgRoster 成员 roster（只列 active 成员；owner 排前，其余按 user_id）。
-// 返回当前页与**总数**（分页响应需要 total；`limit/offset` 由 service 钳制）。
-func (r *OrgRepo) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
-	rows, err := r.query(ctx, orgRosterSQL, []any{orgID, limit, offset})
+// 返回当前页与**过滤后的总数**（分页响应需要 total；`limit/offset` 由 service 钳制）。
+// `q` 非空 ⇒ 按 `users.email` 大小写不敏感子串过滤（`%`/`_` 已转义）。
+func (r *OrgRepo) ListOrgRoster(ctx context.Context, orgID int64, q string, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+	pattern := orgRosterQueryPattern(q)
+	rows, err := r.query(ctx, orgRosterSQL, []any{orgID, limit, offset, pattern})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -132,7 +152,7 @@ func (r *OrgRepo) ListOrgRoster(ctx context.Context, orgID int64, limit, offset 
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	countRows, err := r.query(ctx, orgRosterCountSQL, []any{orgID})
+	countRows, err := r.query(ctx, orgRosterCountSQL, []any{orgID, pattern})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -147,6 +167,45 @@ func (r *OrgRepo) ListOrgRoster(ctx context.Context, orgID int64, limit, offset 
 		return nil, 0, err
 	}
 	return out, total, nil
+}
+
+// orgAuditLogColumns 审计行列序的**唯一**清单（SELECT 与扫描共用；0019/0020 建表列序）。
+const orgAuditLogColumns = `id, org_id, actor_id, action, target_user_id, prev_amount, request_key, created_at`
+
+// ListOrgAudit 组织操作审计当前页（GET /api/user/org/audit，
+// org-admin-completeness S3）：本组织、`id DESC`（最新在前）、limit/offset 分页。
+//
+// 读的是**既有列**（`orgAuditLogColumns`），不新增审计表、不做投影裁剪：审计面
+// 的价值就是「原样回放谁在什么时候对谁做了什么」。索引 `org_audit_log_org_id`
+// （0021）覆盖 org_id 过滤；排序键是 PK `id`。
+//
+// **不返回 total**：审计面是翻页回看（与 ledger 同构），「本页不满 limit」即末页
+// 信号——为一个 O(审计行数) 的 COUNT 再加一次扫描不值得（决定记在 spec §6 S3）。
+func (r *OrgRepo) ListOrgAudit(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgAuditEntry, error) {
+	rows, err := r.query(ctx,
+		`SELECT `+orgAuditLogColumns+` FROM public.org_audit_log
+		 WHERE org_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3`, []any{orgID, limit, offset})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*domain.OrgAuditEntry, 0, limit)
+	for rows.Next() {
+		var (
+			e                       domain.OrgAuditEntry
+			targetUserID, prevAmount sql.NullInt64
+			requestKey              sql.NullString
+		)
+		if err := rows.Scan(&e.ID, &e.OrgID, &e.ActorID, &e.Action,
+			&targetUserID, &prevAmount, &requestKey, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		e.TargetUserID = int64Ptr(targetUserID)
+		e.PrevAmount = int64Ptr(prevAmount)
+		e.RequestKey = nullStringPtr(requestKey)
+		out = append(out, &e)
+	}
+	return out, rows.Err()
 }
 
 // ListOrgTransferLogs 转账流水（org_balance_logs 里 transfer_in/transfer_out 的行，
@@ -656,8 +715,12 @@ func (r *Repository) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*doma
 	return r.Orgs.GetOrgOwnerSummary(ctx, orgID)
 }
 
-func (r *Repository) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
-	return r.Orgs.ListOrgRoster(ctx, orgID, limit, offset)
+func (r *Repository) ListOrgRoster(ctx context.Context, orgID int64, q string, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+	return r.Orgs.ListOrgRoster(ctx, orgID, q, limit, offset)
+}
+
+func (r *Repository) ListOrgAudit(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgAuditEntry, error) {
+	return r.Orgs.ListOrgAudit(ctx, orgID, limit, offset)
 }
 
 func (r *Repository) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {

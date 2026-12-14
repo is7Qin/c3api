@@ -32,8 +32,14 @@ func (f *fakeStore) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domai
 
 // ListOrgRoster roster 替身：分页读面（只回额度计数器；P5 S1/S2）。fake 不模拟
 // usage_logs 聚合——那正是被删除的缺陷；总量按传入 limit/offset 截断以保留分页语义。
-func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64, q string, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
 	return nil, 0, nil
+}
+
+// ListOrgAudit 组织审计替身（org-admin-completeness S3）：行为验收在真库
+// （repository/org_owner_pg_test.go 的排序与分页用例）。
+func (f *fakeStore) ListOrgAudit(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgAuditEntry, error) {
+	return nil, nil
 }
 
 func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {

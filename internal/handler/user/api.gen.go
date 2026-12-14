@@ -110,6 +110,12 @@ const (
 	OrderStatusPending OrderStatus = "pending"
 )
 
+// Defines values for OrganizationStatus.
+const (
+	OrganizationStatusActive   OrganizationStatus = "active"
+	OrganizationStatusDisabled OrganizationStatus = "disabled"
+)
+
 // Defines values for RedemptionType.
 const (
 	Balance     RedemptionType = "balance"
@@ -149,8 +155,8 @@ const (
 
 // Defines values for UserStatus.
 const (
-	Active   UserStatus = "active"
-	Disabled UserStatus = "disabled"
+	UserStatusActive   UserStatus = "active"
+	UserStatusDisabled UserStatus = "disabled"
 )
 
 // Defines values for GetUserKeysParamsOrder.
@@ -590,6 +596,29 @@ type OrgStatsDims struct {
 
 	// OrgModel 组织总量 + 按模型（usage_entity_stats 的 entity_type='org' 桶）
 	OrgModel bool `json:"org_model"`
+}
+
+// Organization 组织（workspace-lite 政策轴；spec 2026-12-12-org-shared-balance P1）。name 只做展示、**不唯一**——身份是 id。
+type Organization struct {
+	CreatedAt time.Time `json:"CreatedAt"`
+
+	// CreatedBy 创建者 user_id；0 = 静态管理 token
+	CreatedBy int64  `json:"CreatedBy"`
+	ID        int64  `json:"ID"`
+	Name      string `json:"Name"`
+
+	// Status active = 正常；disabled = kill switch（该组织的分组授予与倍率权益整体失效）
+	Status    OrganizationStatus `json:"Status"`
+	UpdatedAt time.Time          `json:"UpdatedAt"`
+}
+
+// OrganizationStatus active = 正常；disabled = kill switch（该组织的分组授予与倍率权益整体失效）
+type OrganizationStatus string
+
+// OrganizationCreate defines model for OrganizationCreate.
+type OrganizationCreate struct {
+	// Name 组织名（只做展示，允许重名）
+	Name string `json:"name"`
 }
 
 // PaymentMethod defines model for PaymentMethod.
@@ -1269,6 +1298,9 @@ type PostUserMeInvitationsAcceptJSONRequestBody = MyInvitationToken
 // PostUserMeInvitationsDeclineJSONRequestBody defines body for PostUserMeInvitationsDecline for application/json ContentType.
 type PostUserMeInvitationsDeclineJSONRequestBody = MyInvitationToken
 
+// PostUserMeOrgCreateJSONRequestBody defines body for PostUserMeOrgCreate for application/json ContentType.
+type PostUserMeOrgCreateJSONRequestBody = OrganizationCreate
+
 // PostUserOrdersJSONRequestBody defines body for PostUserOrders for application/json ContentType.
 type PostUserOrdersJSONRequestBody = CreateOrderRequest
 
@@ -1361,6 +1393,9 @@ type ServerInterface interface {
 	// 我的组织成员身份（字段白名单；无组织 ⇒ 404）
 	// (GET /api/user/me/org)
 	GetUserMeOrg(w http.ResponseWriter, r *http.Request)
+	// 自建组织（每个用户最多 1 个；创建者成为 owner）
+	// (POST /api/user/me/org)
+	PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request)
 	// 可见分组的可路由模型及其价格（只读快照投影；展示基底价与全部条件变体，最终价由用户按有效倍率自算）
 	// (GET /api/user/models)
 	GetUserModels(w http.ResponseWriter, r *http.Request)
@@ -1571,6 +1606,12 @@ func (_ Unimplemented) PostUserMeInvitationsDecline(w http.ResponseWriter, r *ht
 // 我的组织成员身份（字段白名单；无组织 ⇒ 404）
 // (GET /api/user/me/org)
 func (_ Unimplemented) GetUserMeOrg(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 自建组织（每个用户最多 1 个；创建者成为 owner）
+// (POST /api/user/me/org)
+func (_ Unimplemented) PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2263,6 +2304,20 @@ func (siw *ServerInterfaceWrapper) GetUserMeOrg(w http.ResponseWriter, r *http.R
 	handler.ServeHTTP(w, r)
 }
 
+// PostUserMeOrgCreate operation middleware
+func (siw *ServerInterfaceWrapper) PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostUserMeOrgCreate(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetUserModels operation middleware
 func (siw *ServerInterfaceWrapper) GetUserModels(w http.ResponseWriter, r *http.Request) {
 
@@ -2928,6 +2983,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/me/org", wrapper.GetUserMeOrg)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/user/me/org", wrapper.PostUserMeOrgCreate)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/models", wrapper.GetUserModels)

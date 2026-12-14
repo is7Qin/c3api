@@ -22,8 +22,13 @@ func (f *fakeStore) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domai
 	return nil, repository.ErrNotFound
 }
 
-func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64, q string, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
 	return nil, 0, nil
+}
+
+// ListOrgAudit 组织审计（org-admin-completeness S3）：纯接口形状，行为验收在真库。
+func (f *fakeStore) ListOrgAudit(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgAuditEntry, error) {
+	return nil, nil
 }
 
 func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {

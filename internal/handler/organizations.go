@@ -19,9 +19,31 @@ import (
 	"github.com/is7qin/c3api/internal/httpface"
 )
 
-// GetOrganizations 组织列表（platform_admin）。V1 组织数很少，不分页。
-func (h *AdminAPI) GetOrganizations(w http.ResponseWriter, r *http.Request) {
-	rows, err := h.svc.ListOrganizations(r.Context())
+// GetOrganizations 组织列表（platform_admin）：搜索 + 状态筛选 + 分页
+// （org-admin-completeness S2：响应从裸数组改为 `{items, total}`）。
+//
+// 本层只做参数搬运与类型转换：`status` 的**值域判定在 service**（非法值 ⇒ 400），
+// 分页钳制也在 service（`limit` 裁剪到 [1,200]、`offset` 负数归零）。生成的参数是
+// 裸 string 包装（oapi-codegen 不校验 query 参数的 enum），所以这里不能"顺手"把
+// 未知值当空处理——那会让管理台的状态筛选器静默失效。
+func (h *AdminAPI) GetOrganizations(w http.ResponseWriter, r *http.Request, params GetOrganizationsParams) {
+	search := ""
+	if params.Search != nil {
+		search = *params.Search
+	}
+	var status *domain.OrgStatus
+	if params.Status != nil && *params.Status != "" {
+		s := domain.OrgStatus(*params.Status)
+		status = &s
+	}
+	limit, offset := 0, 0 // 0 = 未提供（service 用缺省 50 / 0）
+	if params.Limit != nil {
+		limit = *params.Limit
+	}
+	if params.Offset != nil {
+		offset = *params.Offset
+	}
+	rows, total, err := h.svc.ListOrganizations(r.Context(), search, status, limit, offset)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -30,7 +52,7 @@ func (h *AdminAPI) GetOrganizations(w http.ResponseWriter, r *http.Request) {
 	for _, org := range rows {
 		out = append(out, toAPIOrganization(org))
 	}
-	httpface.WriteJSON(w, http.StatusOK, out)
+	httpface.WriteJSON(w, http.StatusOK, OrganizationList{Items: out, Total: total})
 }
 
 // PostOrganizations 建组织（platform_admin；name 不唯一——身份是 id）。

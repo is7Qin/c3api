@@ -51,6 +51,8 @@ var orgOwnerPaths = []string{
 	"/api/user/org/members",
 	"/api/user/org/members/7",
 	"/api/user/org/members/7/budget/reset",
+	// org-admin-completeness S3：审计读面（同一整组 owner 门）。
+	"/api/user/org/audit",
 	"/api/user/org/invites",
 	"/api/user/org/invites/7",
 	"/api/user/org/invites/7/resend",

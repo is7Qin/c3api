@@ -22,9 +22,13 @@ import (
 type OrgOwnerStore interface {
 	// GetOrgOwnerSummary owner 组织摘要（组织行 + 钱包 + active 成员数 + pending 邀请数）。
 	GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.OrgOwnerSummary, error)
-	// ListOrgRoster 成员 roster 当前页 + 总数（P5 规模硬化 S1/S2：O(成员) 分页读面，
-	// **不含任何 usage_logs 聚合**——用量走 30d 组织报表，绝不把全员用量聚合进翻页）。
-	ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error)
+	// ListOrgRoster 成员 roster 当前页 + **过滤后**总数（P5 规模硬化 S1/S2：O(成员)
+	// 分页读面，**不含任何 usage_logs 聚合**——用量走 30d 组织报表，绝不把全员用量
+	// 聚合进翻页）。`q` 非空 ⇒ 按 `users.email` 子串过滤（org-admin-completeness S3）。
+	ListOrgRoster(ctx context.Context, orgID int64, q string, limit, offset int) ([]*domain.OrgRosterMember, int64, error)
+	// ListOrgAudit 组织操作审计当前页（本组织、id DESC、分页；字段 = 既有列——
+	// org-admin-completeness S3）。
+	ListOrgAudit(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgAuditEntry, error)
 	// ListOrgTransferLogs 转账流水（transfer_in/transfer_out，id 降序）。
 	ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error)
 	// GetMyOrgMembership 成员本人面（只回自己的付款/额度事实；无组织 → ErrNotFound）。

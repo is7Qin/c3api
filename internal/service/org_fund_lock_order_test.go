@@ -388,6 +388,38 @@ func TestOrgFundTxFirstLockAnchors(t *testing.T) {
 		"orgWalletWrite 是钱包分派器：必须把闭包交给 orgFundWalletTx 执行（首锁资源随之为 org_wallets）")
 }
 
+// orgSingleStatementCreateEntry 组织写入口里**唯一**合法的「无事务封装」形态：
+// 单条数据修改 CTE（一次往返原子完成 organizations + org_wallets + org_members +
+// org_audit_log）。它不是漏登记 orgWriteEntryForms 的例外，而是**另一种结构**：
+// 四个 INSERT 之间没有读-判-写依赖（owner 资格判据是部分唯一索引
+// `org_members_active_user`），单语句天然原子 ⇒ 没有「首锁资源」可登记，也不参与
+// K7′ 锁序族（不自取任何行锁）。
+//
+// spec §6 S1 把它钉成单语句（不是多语句事务），本门把这条决定变成机器判据：
+// 入口里**恰零次**事务封装调用 + **恰一次** `store.CreateOrganizationForOwner`。
+// 谁想改成多语句事务，必须先把该方法从本表移除并登记进 orgWriteEntryForms /
+// orgRawPrimitiveNames（有意摩擦，不允许静默落地）。
+var orgSingleStatementCreateEntry = "CreateMyOrganization"
+
+// TestOrgCreateEntryStaysSingleStatement 用户自建组织（org-admin-completeness S1）
+// 的写形态门：单条 CTE，不经任何事务封装。
+func TestOrgCreateEntryStaysSingleStatement(t *testing.T) {
+	decls := orgServiceFuncs(t)
+	fn := orgEntryFunc(t, decls, orgSingleStatementCreateEntry)
+	calls := callsIn(fn.Body)
+	for wrapper := range orgTxWrapperNames {
+		require.Zero(t, calls[wrapper],
+			"%s 必须走**单条 CTE**（spec §6 S1）：不得调用事务封装 %s——改成多语句事务要先改 spec 并把原语登记进 orgRawPrimitiveNames/orgWriteEntryForms",
+			orgSingleStatementCreateEntry, wrapper)
+	}
+	require.Equal(t, 1, calls["CreateOrganizationForOwner"],
+		"%s 必须恰一次调用 store.CreateOrganizationForOwner（单条 CTE = 唯一写语句）", orgSingleStatementCreateEntry)
+	// 反向：它也不得进 orgWriteEntryForms（那张表的语义是「走哪个封装」，本入口没有）。
+	_, registered := orgWriteEntryForms[orgSingleStatementCreateEntry]
+	require.False(t, registered,
+		"%s 是单语句形态，不得登记进 orgWriteEntryForms（那张表只收走事务封装的入口）", orgSingleStatementCreateEntry)
+}
+
 // TestOrgFundEntryTxForms 入口 → 形态映射（P4 设计评审 D1）：每个写入口恰走一个
 // 语义对应的封装，且**没有**未登记的封装调用点。
 func TestOrgFundEntryTxForms(t *testing.T) {

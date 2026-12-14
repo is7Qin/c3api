@@ -87,10 +87,12 @@ func TestOrgRosterPlanTouchesNoUsageLogs(t *testing.T) {
 	_, err = pool.Exec(ctx, `ANALYZE usage_logs`)
 	require.NoError(t, err)
 
-	// EXPLAIN 与生产执行同形（args = orgID, limit, offset）。
+	// EXPLAIN 与生产执行同形（args = orgID, limit, offset, q 模式；org-admin-completeness
+	// S3 起 roster 多一个 email 子串参数 —— nil = 不过滤，即最常见的翻页形态）。
+	// 计划门的判据不因 shape 变化而放宽：两种形态（带 q / 不带 q）都不得出现 usage_logs。
 	var planJSON string
 	require.NoError(t, pool.QueryRow(ctx,
-		`EXPLAIN (FORMAT JSON) `+orgRosterSQL, org.ID, 100, 0).Scan(&planJSON))
+		`EXPLAIN (FORMAT JSON) `+orgRosterSQL, org.ID, 100, 0, nil).Scan(&planJSON))
 	var plan []struct {
 		Plan *reportPlanNode `json:"Plan"`
 	}
@@ -111,6 +113,28 @@ func TestOrgRosterPlanTouchesNoUsageLogs(t *testing.T) {
 	joined := strings.Join(relations, ",")
 	require.Contains(t, joined, "org_members", "roster 必须读 org_members（计划：%s）", planJSON)
 	require.Contains(t, joined, "users", "roster 必须 JOIN users 取 email（计划：%s）", planJSON)
+
+	// 带 q 的形态：email 子串过滤只能落在 users 上（不得为它引入第二张明细表）。
+	var filteredJSON string
+	require.NoError(t, pool.QueryRow(ctx,
+		`EXPLAIN (FORMAT JSON) `+orgRosterSQL, org.ID, 100, 0, orgSearchPattern("member@example")).Scan(&filteredJSON))
+	var filtered []struct {
+		Plan *reportPlanNode `json:"Plan"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(filteredJSON), &filtered))
+	require.Len(t, filtered, 1)
+	var filteredRels []string
+	walkReportPlan(filtered[0].Plan, func(n *reportPlanNode) {
+		if n.RelationName != "" {
+			filteredRels = append(filteredRels, n.RelationName)
+		}
+	})
+	for _, rel := range filteredRels {
+		require.False(t, strings.HasPrefix(rel, "usage_logs"),
+			"带 q 的 roster 计划同样**不得**触碰 usage_logs（计划里出现 %q）。计划：%s", rel, filteredJSON)
+	}
+	require.Contains(t, strings.Join(filteredRels, ","), "users",
+		"带 q 的 roster 必须读 users（email 过滤的唯一来源）：%s", filteredJSON)
 }
 
 // itoa 测试侧整数转字符串（避免为一行 import strconv）。

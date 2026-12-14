@@ -39,6 +39,14 @@ const (
 	orgRosterMaxLimit     = 200
 )
 
+// orgAuditDefaultLimit / orgAuditMaxLimit 组织审计的分页边界
+// （org-admin-completeness S3）：缺省 50、上限 200。比 roster 的缺省更小——审计行
+// 增长与资金动作同速（每笔转账 1 行），首屏只需最近的动作。
+const (
+	orgAuditDefaultLimit = 50
+	orgAuditMaxLimit     = 200
+)
+
 // GetOrgOwnerSummary owner 组织摘要（GET /api/user/org）。
 func (s *Service) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.OrgOwnerSummary, error) {
 	if orgID <= 0 {
@@ -54,9 +62,17 @@ func (s *Service) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.
 // ListOrgRoster 成员 roster（GET /api/user/org/members）：**O(成员) 分页读面**，
 // 只返回额度计数器（P5 规模硬化 S1/S2）。limit 缺省 100 / 上限 200（ClampLimit 同源
 // 的边界在这里再兜一层：service 是权威，handler 只搬运）；offset 负数归零。
-func (s *Service) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+//
+// `q`（org-admin-completeness S3）：trim 后空 = 不过滤；非空按 `users.email`
+// 大小写不敏感子串过滤（`%`/`_` 在 repository 侧转义），`total` 因此是**过滤后**
+// 计数。长度上限与组织搜索同源（orgSearchMaxRunes）：超长 ⇒ 400 而不是静默忽略。
+func (s *Service) ListOrgRoster(ctx context.Context, orgID int64, q string, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
 	if orgID <= 0 {
 		return nil, 0, ErrNotFound
+	}
+	q = strings.TrimSpace(q)
+	if len([]rune(q)) > orgSearchMaxRunes {
+		return nil, 0, ErrInvalidInput
 	}
 	switch {
 	case limit <= 0:
@@ -67,11 +83,37 @@ func (s *Service) ListOrgRoster(ctx context.Context, orgID int64, limit, offset 
 	if offset < 0 {
 		offset = 0
 	}
-	rows, total, err := s.store.ListOrgRoster(ctx, orgID, limit, offset)
+	rows, total, err := s.store.ListOrgRoster(ctx, orgID, q, limit, offset)
 	if err != nil {
 		return nil, 0, mapRepoErr(err)
 	}
 	return rows, total, nil
+}
+
+// ListOrgAudit 组织操作审计（GET /api/user/org/audit，org-admin-completeness S3）：
+// 本组织、id 降序、分页。limit 缺省 50 / 上限 200，offset 负数归零。
+//
+// orgID 只来自 `OrgScope`（handler 从 ctx 取，不接受请求参数）⇒ 越域在中间件层
+// 已是 404，本方法只做分页钳制与错误映射。**不返回 total**（翻页回看，见 openapi
+// 的 OrgAuditLogResponse 说明）。
+func (s *Service) ListOrgAudit(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgAuditEntry, error) {
+	if orgID <= 0 {
+		return nil, ErrNotFound
+	}
+	switch {
+	case limit <= 0:
+		limit = orgAuditDefaultLimit
+	case limit > orgAuditMaxLimit:
+		limit = orgAuditMaxLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.store.ListOrgAudit(ctx, orgID, limit, offset)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	return rows, nil
 }
 
 // ListOrgTransfers 转账记录（GET /api/user/org/transfers；id 降序，limit 钳 [1,200]）。

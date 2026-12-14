@@ -34,8 +34,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,6 +115,9 @@ type orgRouteFixture struct {
 	pool       *pgxpool.Pool
 	iss        *auth.Issuer
 	orgHandler http.Handler
+	// prov 是**同一个** SnapshotProvider 映射（map 是引用类型）：用例可以在夹具
+	// 建好之后追加用户（org-admin-completeness 的搜索/并发用例需要多人多组织）。
+	prov       routeSnapshotProvider
 	orgID      int64
 	ownerID    int64
 	memberID   int64
@@ -201,12 +208,29 @@ func newOrgRouteFixture(t *testing.T) *orgRouteFixture {
 		UserHandler:  userapi.Router(svc, iss, prov, nil, nil, userapi.Features{}),
 	})
 	return &orgRouteFixture{
-		srv: srv, svc: svc, repos: repos, pool: pool, iss: iss, orgHandler: orgHandler,
+		srv: srv, svc: svc, repos: repos, pool: pool, iss: iss, orgHandler: orgHandler, prov: prov,
 		orgID: org.ID, ownerID: owner.ID, memberID: member.ID, outsiderID: outsider.ID,
 		ownerTok: tok(owner.ID, owner.Email), memberTok: tok(member.ID, member.Email),
 		outsiderTk: tok(outsider.ID, outsider.Email),
 		adminTok:   tok(adminUserID, "route-admin@example.com"),
 	}
+}
+
+// addUser 在夹具里追加一个真实用户行 + 鉴权快照 + JWT（用例内扩人用）。
+//
+// 快照必须与 DB 行一起加：`RequireIdentity` 的判据是**快照**（status/token_version），
+// 只建 DB 行会让请求 401——那正是生产里 auth-sync 的职责。追加发生在任何并发请求
+// 之前（用例顺序保证），因此不需要给 SnapshotProvider 加锁。
+func (f *orgRouteFixture) addUser(t *testing.T, email string) (int64, string) {
+	t.Helper()
+	u, err := f.repos.CreateUser(context.Background(), &domain.User{
+		Email: email, PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	f.prov[u.ID] = domain.UserSnapshot{Status: domain.UserStatusActive, Role: domain.RoleUser}
+	tok, err := f.iss.Issue(u.ID, email, string(domain.RoleUser), 0)
+	require.NoError(t, err)
+	return u.ID, tok
 }
 
 // do 发一条请求（urlPath 必须是**请求行里的真实路径**：本用例的目的就是走
@@ -508,4 +532,303 @@ func TestOrgTransferReceiptContractF6(t *testing.T) {
 	var duplicated bool
 	require.NoError(t, json.Unmarshal(replay["duplicated"], &duplicated))
 	require.True(t, duplicated, "同 request_key 重放必须 duplicated=true")
+}
+
+// ---------------------------------------------------------------------------
+// org-admin-completeness 的**路由级**证据（真 server.NewServer + 真库）
+//   A1 用户自建组织（POST /api/user/me/org：handler → service → repo 四表原子）
+//   A2 已有成员资格 ⇒ 409；并发双创建恰一成功
+//   A3 未登录创建 ⇒ 401
+//   A5 管理面组织搜索（组织名 / owner 邮箱 / 成员邮箱 + total + 分页 + 转义）
+//   A8 owner 审计端点（本组织 / id 降序 / 越域 404）
+// ---------------------------------------------------------------------------
+
+// TestUserSelfCreateOrgA1A2A3 自建组织：落点（tag=user）与四表原子性、409、401。
+//
+// 为什么必须在 server 级：S1 的落点是**结构性**的（`/api/user/org/**` 整组
+// RequireOrgOwner ⇒ 无成员资格 404，而目标用户恰好没有组织）。只有走
+// `server.NewServer` 的真实挂载层才能证明这条 op 真的挂在 user 面前缀上。
+func TestUserSelfCreateOrgA1A2A3(t *testing.T) {
+	f := newOrgRouteFixture(t)
+	ctx := context.Background()
+
+	// —— A3：未登录 ⇒ 401（RequireIdentity 在一切业务之前）——
+	rec := f.do(t, http.MethodPost, "/api/user/me/org", "", map[string]any{"name": "nope"})
+	require.Equal(t, http.StatusUnauthorized, rec.Code, "未登录创建组织必须 401：%s", rec.Body.String())
+
+	// —— A1：非成员（outsider）自建组织 ⇒ 200 + 成为 owner ——
+	rec = f.do(t, http.MethodPost, "/api/user/me/org", f.outsiderTk, map[string]any{"name": "  self-made  "})
+	require.Equal(t, http.StatusOK, rec.Code, "POST /api/user/me/org：%s", rec.Body.String())
+	var created struct {
+		ID        int64  `json:"ID"`
+		Name      string `json:"Name"`
+		Status    string `json:"Status"`
+		CreatedBy int64  `json:"CreatedBy"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	require.NotZero(t, created.ID)
+	require.Equal(t, "self-made", created.Name, "name 必须 trim（契约 maxLength 64 + 空名 400）")
+	require.Equal(t, "active", created.Status)
+	require.Equal(t, f.outsiderID, created.CreatedBy, "created_by = 创建者")
+
+	// 四表原子性：组织 + 钱包（余额 0）+ owner 成员行（两开关 true/true）+ 审计。
+	var (
+		walletBalance int64
+		role, status  string
+		useBal, fallb bool
+		auditAction   string
+		auditActor    int64
+	)
+	require.NoError(t, f.pool.QueryRow(ctx,
+		`SELECT balance FROM org_wallets WHERE org_id = $1`, created.ID).Scan(&walletBalance),
+		"组织必须同时有钱包行（幽灵组织 = 结算侧 P3 拒绝付款）")
+	require.Zero(t, walletBalance)
+	require.NoError(t, f.pool.QueryRow(ctx,
+		`SELECT role, status, use_org_balance, fallback_personal FROM org_members
+		  WHERE org_id = $1 AND user_id = $2`, created.ID, f.outsiderID).
+		Scan(&role, &status, &useBal, &fallb))
+	require.Equal(t, "owner", role, "创建者必须是 owner")
+	require.Equal(t, "active", status)
+	require.True(t, useBal, "本单裁决：自建组织的 owner 默认 use_org_balance=true（列默认是 false）")
+	require.True(t, fallb, "本单裁决：自建组织的 owner 默认 fallback_personal=true")
+	require.NoError(t, f.pool.QueryRow(ctx,
+		`SELECT action, actor_id FROM org_audit_log WHERE org_id = $1`, created.ID).
+		Scan(&auditAction, &auditActor))
+	require.Equal(t, string(domain.OrgAuditActionOrgCreate), auditAction, "必须落 org_create 审计行")
+	require.Equal(t, f.outsiderID, auditActor)
+
+	// 成员本人面立即可读（DB 直读；不依赖授权快照）⇒ 新 owner 的 /me 面看到 role=owner。
+	rec = f.do(t, http.MethodGet, "/api/user/me/org", f.outsiderTk, nil)
+	require.Equal(t, http.StatusOK, rec.Code, "创建后 GET /api/user/me/org：%s", rec.Body.String())
+	var me struct {
+		Role          string `json:"role"`
+		UseOrgBalance bool   `json:"use_org_balance"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &me))
+	require.Equal(t, "owner", me.Role)
+	require.True(t, me.UseOrgBalance)
+
+	// owner 面：授权快照重载后应能进入（invalidateOrgMembership 发的 Users 失效所
+	// 保证的那件事；这里用一次真实装载代替等待 60s 的 auth-sync）。
+	facts, err := f.repos.LoadOrgMemberships(ctx)
+	require.NoError(t, err)
+	loaded := false
+	for _, fact := range facts {
+		if fact.OrgID == created.ID && fact.Role == domain.OrgRoleOwner {
+			loaded = true
+		}
+	}
+	require.True(t, loaded, "新建组织的 owner 成员事实必须能被授权快照装载（K9 独立快照）")
+
+	// —— A2 ①：同一用户再建 ⇒ 409（org_members_active_user 的 23505 映射）——
+	rec = f.do(t, http.MethodPost, "/api/user/me/org", f.outsiderTk, map[string]any{"name": "second"})
+	require.Equal(t, http.StatusConflict, rec.Code,
+		"已有 active 成员资格 ⇒ 409（不是 500，也不是 400）：%s", rec.Body.String())
+
+	// name 非法 ⇒ 400（trim 后空 / 超 64 字符）。
+	for _, name := range []string{"   ", strings.Repeat("x", 65)} {
+		rec = f.do(t, http.MethodPost, "/api/user/me/org", f.outsiderTk, map[string]any{"name": name})
+		require.Equal(t, http.StatusBadRequest, rec.Code, "非法 name %q ⇒ 400：%s", name, rec.Body.String())
+	}
+
+	// —— A2 ②：并发双创建恰一成功 ——
+	// 新用户（无组织）：两个请求同时打，**唯一判据是部分唯一索引**；应用层没有
+	// 「先查再插」的检查可依赖。
+	concurrentID, concurrentTok := f.addUser(t, "route-concurrent@example.com")
+	require.NotZero(t, concurrentID)
+	raw, err := json.Marshal(map[string]any{"name": "concurrent-org"})
+	require.NoError(t, err)
+	codes := make(chan int, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/api/user/me/org", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+concurrentTok)
+			rec := httptest.NewRecorder()
+			<-start // 屏障：两条请求同时起跑（不用 sleep 制造并发）
+			f.srv.Handler().ServeHTTP(rec, req)
+			codes <- rec.Code
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(codes)
+	var okCount, conflictCount int
+	for code := range codes {
+		switch code {
+		case http.StatusOK:
+			okCount++
+		case http.StatusConflict:
+			conflictCount++
+		default:
+			t.Fatalf("并发创建只允许 200/409，得到 %d", code)
+		}
+	}
+	require.Equal(t, 1, okCount, "并发双创建恰一个成功")
+	require.Equal(t, 1, conflictCount, "另一个必须是 409（索引判据）")
+	// 该用户最终恰有一个组织（不变量：单组织）。
+	var orgs int64
+	require.NoError(t, f.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM org_members WHERE user_id = $1 AND status = 'active'`, concurrentID).Scan(&orgs))
+	require.Equal(t, int64(1), orgs)
+}
+
+// TestAdminOrganizationSearchA5 管理面组织搜索（org-admin-completeness S2/A5）：
+// 组织名 / owner 邮箱 / 成员邮箱三路命中 + total 与 items 同源 + 分页 + `%`/`_` 转义。
+func TestAdminOrganizationSearchA5(t *testing.T) {
+	f := newOrgRouteFixture(t)
+	ctx := context.Background()
+
+	// 造组织：每个用户只能在一个组织里 active ⇒ 每个组织用独立用户。
+	mkOrg := func(name string, emails ...string) int64 {
+		var ids []int64
+		for _, e := range emails {
+			id, _ := f.addUser(t, e)
+			ids = append(ids, id)
+		}
+		org, err := f.svc.CreateOrganization(ctx, name, ids[0])
+		require.NoError(t, err)
+		_, err = f.svc.ReplaceOrgMembers(ctx, org.ID, ids[0], ids)
+		require.NoError(t, err)
+		return org.ID
+	}
+	acme := mkOrg("acme-corp", "acme_owner@example.com", "acme-member@example.com")
+	// 两个「长得像」的组织/邮箱：`_` 与 `%` 若未转义就会假命中。
+	underscore := mkOrg("ux1-org", "ux11@example.com")
+	pct := mkOrg("100x-org", "100x@example.com")
+	literalPct := mkOrg("100%-org", "100pct@example.com")
+
+	list := func(query string) (ids []int64, total int64) {
+		rec := f.do(t, http.MethodGet, "/api/admin/organizations"+query, f.adminTok, nil)
+		require.Equal(t, http.StatusOK, rec.Code, "GET /api/admin/organizations%s：%s", query, rec.Body.String())
+		var page struct {
+			Items []struct {
+				ID int64 `json:"ID"`
+			} `json:"items"`
+			Total int64 `json:"total"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page), "响应必须是 {items,total} 信封：%s", rec.Body.String())
+		for _, it := range page.Items {
+			ids = append(ids, it.ID)
+		}
+		return ids, page.Total
+	}
+
+	// 基座：夹具组织（route-matrix）+ 上面 4 个 = 5。
+	all, total := list("")
+	require.Len(t, all, 5, "无筛选 ⇒ 全部组织")
+	require.Equal(t, int64(5), total)
+
+	// ① 组织名命中。
+	got, total := list("?search=acme-corp")
+	require.Equal(t, []int64{acme}, got)
+	require.Equal(t, int64(1), total)
+
+	// ② owner 邮箱命中（owner 也是成员行 ⇒ 同一条 EXISTS 覆盖）。
+	got, total = list("?search=" + url.QueryEscape("acme_owner@example.com"))
+	require.Equal(t, []int64{acme}, got)
+	require.Equal(t, int64(1), total)
+
+	// ③ 成员邮箱命中。
+	got, total = list("?search=" + url.QueryEscape("acme-member"))
+	require.Equal(t, []int64{acme}, got)
+	require.Equal(t, int64(1), total)
+
+	// ④ `_` 必须转义成字面量：搜 `ux1_org` 命中组织名 `ux1-org`? 不——`-`≠`_`。
+	//    真正的判据：搜 `ux1_org`（字面 `_`）不得因通配符命中 ux1-org。
+	got, total = list("?search=ux1_org")
+	require.Empty(t, got, "`_` 未转义会变成单字符通配 ⇒ 假命中 ux1-org")
+	require.Zero(t, total)
+
+	// ⑤ `%` 同理：字面 `100%` 只命中名字里真有 % 的组织，不得命中 100x-org。
+	got, total = list("?search=" + url.QueryEscape("100%"))
+	require.Equal(t, []int64{literalPct}, got,
+		"`%%` 未转义会变成「前面有 100 的一切」⇒ 假命中 100x-org（%d）", pct)
+	require.Equal(t, int64(1), total)
+
+	// ⑥ status 筛选（合法值走通；非法值 400 在 handler 用例里另有覆盖）。
+	got, total = list("?status=active")
+	require.Len(t, got, 5)
+	require.Equal(t, int64(5), total)
+	rec := f.do(t, http.MethodPatch, fmt.Sprintf("/api/admin/organizations/%d", underscore),
+		f.adminTok, map[string]any{"status": "disabled"})
+	require.Equal(t, http.StatusOK, rec.Code, "%s", rec.Body.String())
+	got, total = list("?status=disabled")
+	require.Equal(t, []int64{underscore}, got)
+	require.Equal(t, int64(1), total)
+	got, total = list("?status=active")
+	require.Len(t, got, 4)
+	require.Equal(t, int64(4), total)
+
+	// ⑦ 分页：total 与分页无关；id 升序。
+	page1, total := list("?limit=2&offset=0")
+	require.Len(t, page1, 2)
+	require.Equal(t, int64(5), total)
+	page2, total := list("?limit=2&offset=2")
+	require.Len(t, page2, 2)
+	require.Equal(t, int64(5), total)
+	require.Less(t, page1[1], page2[0], "id 升序 + offset 不重叠")
+}
+
+// TestOwnerAuditRouteA8 owner 审计端点（org-admin-completeness S3/A8）：本组织、
+// id 降序、分页、越域 404（整组 OrgScope）。
+func TestOwnerAuditRouteA8(t *testing.T) {
+	f := newOrgRouteFixture(t)
+
+	// 写三条审计：改名（org_patch）→ 成员资金面（member_funds）→ 额度重置（budget_reset）。
+	rec := f.do(t, http.MethodPatch, "/api/user/org", f.ownerTok, map[string]any{"name": "audit-renamed"})
+	require.Equal(t, http.StatusOK, rec.Code, "%s", rec.Body.String())
+	rec = f.do(t, http.MethodPatch, fmt.Sprintf("/api/user/org/members/%d", f.memberID),
+		f.ownerTok, map[string]any{"use_org_balance": true})
+	require.Equal(t, http.StatusOK, rec.Code, "%s", rec.Body.String())
+	rec = f.do(t, http.MethodPost, fmt.Sprintf("/api/user/org/members/%d/budget/reset", f.memberID),
+		f.ownerTok, nil)
+	require.Equal(t, http.StatusOK, rec.Code, "%s", rec.Body.String())
+
+	rec = f.do(t, http.MethodGet, "/api/user/org/audit", f.ownerTok, nil)
+	require.Equal(t, http.StatusOK, rec.Code, "GET /api/user/org/audit：%s", rec.Body.String())
+	body := jsonObject(t, rec)
+	require.ElementsMatch(t, []string{"entries"}, keys(body), "审计回执 = {entries:[...]}")
+	var entries []map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body["entries"], &entries), "entries 必须是数组（不是 null）")
+	require.Len(t, entries, 3, "三次写命令各一行审计")
+	require.ElementsMatch(t, []string{
+		"id", "org_id", "actor_id", "action", "target_user_id", "prev_amount", "request_key", "created_at",
+	}, keys(entries[0]), "字段 = 既有列（不新增审计表）")
+
+	actions := make([]string, 0, len(entries))
+	for _, e := range entries {
+		var (
+			action string
+			orgID  int64
+		)
+		require.NoError(t, json.Unmarshal(e["action"], &action))
+		require.NoError(t, json.Unmarshal(e["org_id"], &orgID))
+		require.Equal(t, f.orgID, orgID, "只回本组织的行")
+		actions = append(actions, action)
+	}
+	require.Equal(t, []string{"budget_reset", "member_funds", "org_patch"}, actions, "id 降序（最新在最前）")
+
+	// 分页：limit=1&offset=1 ⇒ 第二新的一行。
+	rec = f.do(t, http.MethodGet, "/api/user/org/audit?limit=1&offset=1", f.ownerTok, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var page struct {
+		Entries []struct {
+			Action string `json:"action"`
+		} `json:"entries"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	require.Len(t, page.Entries, 1)
+	require.Equal(t, "member_funds", page.Entries[0].Action)
+
+	// 越域：同组织 member ⇒ 404（整组 RequireOrgOwner）。
+	rec = f.do(t, http.MethodGet, "/api/user/org/audit", f.memberTok, nil)
+	require.Equal(t, http.StatusNotFound, rec.Code, "非 owner 读审计必须 404：%s", rec.Body.String())
+	// 未登录 ⇒ 401。
+	rec = f.do(t, http.MethodGet, "/api/user/org/audit", "", nil)
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
 }

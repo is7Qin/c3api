@@ -45,8 +45,10 @@ func (o *fakeStoreOrgs) ensureOrgs() {
 	}
 }
 
-// ListOrganizations 组织列表（id 升序）。
-func (f *fakeStore) ListOrganizations(ctx context.Context) ([]*domain.Organization, error) {
+// ListOrganizationsPage 组织列表当前页 + 总数（org-admin-completeness S2：管理面
+// 响应改为 `{items,total}`）。handler 用例只验契约搬运，搜索/分页语义在 service
+// 与 repository 的真库用例里。
+func (f *fakeStore) ListOrganizationsPage(ctx context.Context, search string, status *domain.OrgStatus, limit, offset int) ([]*domain.Organization, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]*domain.Organization, 0, len(f.orgs))
@@ -56,7 +58,20 @@ func (f *fakeStore) ListOrganizations(ctx context.Context) ([]*domain.Organizati
 			out = append(out, &c)
 		}
 	}
-	return out, nil
+	return out, int64(len(out)), nil
+}
+
+// CreateOrganizationForOwner 自建组织（org-admin-completeness S1）：handler 用例
+// 只验路由/解码/状态码映射，唯一索引判据（409）在真库用例里。
+func (f *fakeStore) CreateOrganizationForOwner(ctx context.Context, name string, ownerUserID int64) (*domain.Organization, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensureOrgs()
+	org := &domain.Organization{ID: f.nextOrgID, Name: name, Status: domain.OrgStatusActive, CreatedBy: ownerUserID}
+	f.nextOrgID++
+	f.orgs[org.ID] = org
+	c := *org
+	return &c, nil
 }
 
 // GetOrganization 单组织（缺失 → repository.ErrNotFound ⇒ 404）。

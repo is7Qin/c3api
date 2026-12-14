@@ -68,7 +68,8 @@ type MyInvitation struct {
 }
 
 // OrgAuditAction 组织审计动作（`org_audit_log.action`，形状 CHECK）。P4 的写点：
-// 转账双分录、成员软删、成员资金面、额度重置、组织改名、邀请创建/撤销/接受。
+// 转账双分录、成员软删、成员资金面、额度重置、组织改名、邀请创建/撤销/接受；
+// org-admin-completeness S1 新增**组织创建**（用户自建组织）。
 type OrgAuditAction string
 
 const (
@@ -81,6 +82,11 @@ const (
 	OrgAuditActionInviteRevoke OrgAuditAction = "invite_revoke"
 	OrgAuditActionInviteAccept OrgAuditAction = "invite_accept"
 	OrgAuditActionOrgPatch     OrgAuditAction = "org_patch"
+	// OrgAuditActionOrgCreate 组织创建（用户自建组织，S1）。词表当时**没有**创建
+	// 动作：管理面建组织不写审计（created_by 就是记录），用户自建必须留痕
+	// （「谁在什么时候给自己开了一个组织」是资金/权限链的起点）。
+	// 列是**形状** CHECK（`^[a-z_]{1,32}$`）⇒ 新增动作不需要迁移。
+	OrgAuditActionOrgCreate OrgAuditAction = "org_create"
 )
 
 // Valid 形状是否满足 0019 的 CHECK（`^[a-z_]{1,32}$`）；同时是词表收敛的兜底

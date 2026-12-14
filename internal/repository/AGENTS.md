@@ -220,6 +220,30 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   client）：列是 `character varying`，ent 侧枚举值必须与 `domain.BalanceLogSource`
   词表逐字一致。
 
+- **组织管理面读写的两条新增形态（spec org-admin-completeness S1/S2/S3）**：
+  - **自建组织 = 单条数据修改 CTE**（`org_repo.go` 的 `CreateOrganizationForOwner`）：
+    一次往返原子完成 `organizations` + `org_wallets` + `org_members(role='owner',
+    use_org_balance=true, fallback_personal=true)` + `org_audit_log('org_create')`。
+    **它是与管理面 `CreateOrganization` 并列的两个方法，不是就地扩展**：admin 那条
+    「`created_by` 只做记录、不建成员行」，扩了会把 platform_admin 锁进
+    `org_members_active_user`（第二次建组织 23505 ⇒ 管理面当场不可用）。两开关显式
+    写 `true/true` 是**本单裁决**（列默认 `false/false` ⇒ 创建者会立刻走个人余额）。
+    单语句 ⇒ 不新增 TxStore 原语、不进 K7′ 锁序族（无自有行锁；409 的唯一判据是
+    部分唯一索引）。
+  - **搜索/分页的单一事实源**：管理面列表的 WHERE 只由 `orgListWhere` 构造（组织名
+    `ILIKE` **或** `EXISTS(org_members JOIN users … email ILIKE)` —— owner 也是成员行，
+    一条 EXISTS 同时覆盖两者），`items` 与 `total` 共用同一片段与同一参数切片（手抄
+    两份 WHERE 会分叉，这里连抄的机会都没有）。LIKE 转义只在 `orgSearchPattern` 一处
+    （`\` / `%` / `_`）：不转义时 `%` 就是「匹配一切」的假筛选、`_` 是单字符通配，
+    两者都不是可见故障形态。roster 的 `q` 复用同一函数（`orgRosterSQL` 的 `$4`，
+    `NULL` = 不过滤），`orgRosterCountSQL` 与它同谓词 ⇒ `total` 是**过滤后**计数。
+  - **审计读面** `ListOrgAudit`（`org_owner_repo.go`）：本组织、`id DESC`、limit/offset，
+    列清单 = `orgAuditLogColumns`（既有列，不新增审计表）；**不返回 total**（翻页回看，
+    与 ledger 同构）。新增审计动作（如 `org_create`）只是词表事实，`action` 列是
+    **形状** CHECK ⇒ 无需迁移。
+  - **门面落点**：本单新增的 `Repository` 门面方法写在 `org_repo.go` /`org_owner_repo.go`
+    里（`repository.go` 不在允许路径内，且它那两条既有门面签名被冻结）。
+
 ## 组织报表与统计面规模（P5，spec K15–K18 / §12-P5）
 
 - **报表是纯只读派生，用量读聚合桶（K15）**：
@@ -243,11 +267,13 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
     大窗口聚合）。
 - **roster 是 O(成员) 分页读面，绝不聚合 usage_logs**（P5 S1/S2）：`ListOrgRoster` 的
   计划门 `TestOrgRosterPlanTouchesNoUsageLogs`（真库 EXPLAIN 遍历 relation 名：出现
-  `usage_logs*` 即红）。1k 成员实测（LIMIT 100）：planning 0.50ms / execution 0.73ms
-  （`Limit → Sort → Hash Join(org_members, users)`）。P4 的「全员 30d 用量聚合」= 每次
-  翻页扫 30 分区（1k 成员 × 100 请求/天 ≈ 300 万行）——**不要再加回来**；用量走
-  `/api/user/org/usage`（单组织窗口报表）。`total` 用 `COUNT(*)` 走 `org_members`
-  PK `(org_id,user_id)` 前缀范围（只数不扫行）。
+  `usage_logs*` 即红）——**带 `q` 与不带 `q` 两种形态都被 EXPLAIN 覆盖**（S3 起
+  `$4` = email 子串模式，`NULL` = 不过滤）。1k 成员实测（LIMIT 100）：planning 0.50ms /
+  execution 0.73ms（`Limit → Sort → Hash Join(org_members, users)`）。P4 的「全员 30d
+  用量聚合」= 每次翻页扫 30 分区（1k 成员 × 100 请求/天 ≈ 300 万行）——**不要再加回来**；
+  用量走 `/api/user/org/usage`（单组织窗口报表）。`total` 用 `COUNT(*)` 走 `org_members`
+  PK `(org_id,user_id)` 前缀范围（只数不扫行）；**S3 起 `q` 非空时 total 是过滤后计数**
+  （`orgRosterCountSQL` 与 `orgRosterSQL` 同谓词、同转义函数）。
 - **写侧：stats-agg 三桶同事务（P5）**：`LoadAggRange` 返回 cube + entity（含新
   `entity_type='org'`）+ 组织**小时**桶三份结果；`AggregateRange` 在**同一事务**里
   DELETE+INSERT 三张表并推进 watermark（失败整体回滚 ⇒ 重算不双计）。三张桶表的
@@ -269,6 +295,15 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 - **`usage_org_group_hourly` 只收真实分组行**：`group_id → groups(id)` 外键 ⇒ 写侧
   `group_id IS NOT NULL` 且不 COALESCE 成 0（未分组请求不出现在「按分组」切片；组织
   总量/按模型仍由 entity 桶全量覆盖）。groups 是软删（行恒在）⇒ 外键成立。
+- **回填工具是这套写侧原语唯一的非 worker 调用点**：`cmd/orgstats-backfill`（spec
+  org-admin-completeness S4）**只调用**既有导出面 ——
+  `Partitions.Ensure{UsageStats,UsageEntityStats,UsageOrgGroup}Partitions(ctx, from, to)`
+  （历史日分区不在 bootstrap 窗口里，不预建 ⇒ 回填 INSERT 撞 23514）、
+  `Stats.AcquireStatsAggLock`（与 worker **同一把** `pg_try_advisory_lock`；拿不到即退出）、
+  `Stats.LoadStatsAggWatermark` / `InitStatsAggWatermark`（zero ⇒ `now − lag`，**绝不**
+  把水位写成零值）、`Stats.LoadAggRange` + `Stats.AggregateRange(delFrom, delTo,
+  当前 watermark, …)`（**watermark 不变**，只做窗口覆盖写 ⇒ 幂等）。它**不改**本目录
+  任何生产件，也不接进 server 启动/worker：产品路径仍不回填（K18）。
 - **保留期**：`usage.stats_retention_days` 同时决定三张统计桶（`usage_stats` /
   `usage_entity_stats` / `usage_org_group_hourly`）的**分区 DROP**，同一个 retention
   循环、逐表错误隔离——P5 r2 的「新表非分区 + 有界 DELETE」已删除（F1：删除吞吐上限

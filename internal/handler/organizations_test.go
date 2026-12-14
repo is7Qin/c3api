@@ -52,12 +52,28 @@ func TestAdminOrganizationsHTTP(t *testing.T) {
 	store.users[2] = &domain.User{ID: 2, Email: "org-http-b@example.com", Status: domain.UserStatusActive}
 	store.mu.Unlock()
 
-	// ① 列表：空表 → 200 []。
+	// ① 列表：空表 → 200 `{items:[],total:0}`（org-admin-completeness S2：裸数组改信封）。
 	rec := do(http.MethodGet, "/api/admin/organizations", "")
 	require.Equal(t, http.StatusOK, rec.Code, "list: %s", rec.Body.String())
-	var list []Organization
+	var list OrganizationList
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
-	require.Empty(t, list)
+	require.Empty(t, list.Items)
+	require.Zero(t, list.Total)
+	// 非法 status ⇒ 400（service 判；与 GET /users 的 role 宽松口径不同——管理台的
+	// 状态筛选器静默忽略非法值会让管理员"以为筛了"）。
+	rec = do(http.MethodGet, "/api/admin/organizations?status=nope", "")
+	require.Equal(t, http.StatusBadRequest, rec.Code, "非法 status ⇒ 400: %s", rec.Body.String())
+	// 合法 status / search / limit / offset 走通（筛选语义在 service/repository 的真库
+	// 用例里；本层只验参数搬运不炸 + 契约形状）。
+	for _, q := range []string{
+		"?status=active", "?status=disabled", "?search=acme", "?search=a_b%25c",
+		"?limit=10&offset=5", "?search=acme&status=active&limit=10&offset=0",
+	} {
+		rec = do(http.MethodGet, "/api/admin/organizations"+q, "")
+		require.Equal(t, http.StatusOK, rec.Code, "list%s: %s", q, rec.Body.String())
+		var page OrganizationList
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page), "list%s 必须是 {items,total} 信封：%s", q, rec.Body.String())
+	}
 
 	// ② 创建：200 + 回显；空名 → 400。
 	rec = do(http.MethodPost, "/api/admin/organizations", `{"name":"acme"}`)

@@ -97,6 +97,8 @@ func (h *API) PatchUserOrg(w http.ResponseWriter, r *http.Request) {
 }
 
 // GetUserOrgMembers 成员 roster（分页；只回额度计数器，不聚合 usage_logs —— P5 S1/S2）。
+// `q` 是 email 子串过滤（org-admin-completeness S3）：本层只搬运，转义与 `total`
+// 的过滤后语义都在 service/repository。
 func (h *API) GetUserOrgMembers(w http.ResponseWriter, r *http.Request, params GetUserOrgMembersParams) {
 	orgID, _, ok := scope(w, r)
 	if !ok {
@@ -109,7 +111,11 @@ func (h *API) GetUserOrgMembers(w http.ResponseWriter, r *http.Request, params G
 	if params.Offset != nil {
 		offset = *params.Offset
 	}
-	rows, total, err := h.svc.ListOrgRoster(r.Context(), orgID, limit, offset)
+	q := ""
+	if params.Q != nil {
+		q = *params.Q
+	}
+	rows, total, err := h.svc.ListOrgRoster(r.Context(), orgID, q, limit, offset)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -127,6 +133,41 @@ func (h *API) GetUserOrgMembers(w http.ResponseWriter, r *http.Request, params G
 		})
 	}
 	httpface.WriteJSON(w, http.StatusOK, OrgRosterResponse{Members: out, Total: total})
+}
+
+// GetUserOrgAudit 组织操作审计（org-admin-completeness S3）：本组织、id 降序、分页。
+// 组织 id 恒来自 OrgScope —— 本层不接受任何组织标识参数（越域在中间件 404）。
+func (h *API) GetUserOrgAudit(w http.ResponseWriter, r *http.Request, params GetUserOrgAuditParams) {
+	orgID, _, ok := scope(w, r)
+	if !ok {
+		return
+	}
+	limit, offset := 0, 0 // 0 = 未提供（service 用缺省 50 / 0）
+	if params.Limit != nil {
+		limit = *params.Limit
+	}
+	if params.Offset != nil {
+		offset = *params.Offset
+	}
+	rows, err := h.svc.ListOrgAudit(r.Context(), orgID, limit, offset)
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	out := make([]OrgAuditLogEntry, 0, len(rows))
+	for _, e := range rows {
+		out = append(out, OrgAuditLogEntry{
+			Id:           e.ID,
+			OrgId:        e.OrgID,
+			ActorId:      e.ActorID,
+			Action:       string(e.Action),
+			TargetUserId: e.TargetUserID,
+			PrevAmount:   e.PrevAmount,
+			RequestKey:   e.RequestKey,
+			CreatedAt:    e.CreatedAt,
+		})
+	}
+	httpface.WriteJSON(w, http.StatusOK, OrgAuditLogResponse{Entries: out})
 }
 
 // DeleteUserOrgMembersUserId 成员软删（status='removed'，保留历史与在途结算）。

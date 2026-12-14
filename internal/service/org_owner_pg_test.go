@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
@@ -229,27 +230,37 @@ func TestPGOrgOwnerCommands(t *testing.T) {
 	require.NoError(t, err)
 
 	// —— roster（service 面：O(成员) 分页读面，只回额度计数器；P5 S1/S2）——
-	roster, total, err := s.ListOrgRoster(ctx, f.org.ID, 0, 0)
+	roster, total, err := s.ListOrgRoster(ctx, f.org.ID, "", 0, 0)
 	require.NoError(t, err)
 	require.Len(t, roster, 2)
 	require.Equal(t, int64(2), total, "total = active 成员总数（与分页无关）")
 	require.Equal(t, domain.OrgRoleOwner, roster[0].Role, "owner 排前")
 
 	// 分页：limit 钳制到 200、offset 生效；页大小与 total 解耦。
-	page, total, err := s.ListOrgRoster(ctx, f.org.ID, 1, 0)
+	page, total, err := s.ListOrgRoster(ctx, f.org.ID, "", 1, 0)
 	require.NoError(t, err)
 	require.Len(t, page, 1)
 	require.Equal(t, int64(2), total)
 	require.Equal(t, f.owner.ID, page[0].UserID)
-	page2, total, err := s.ListOrgRoster(ctx, f.org.ID, 1, 1)
+	page2, total, err := s.ListOrgRoster(ctx, f.org.ID, "", 1, 1)
 	require.NoError(t, err)
 	require.Len(t, page2, 1)
 	require.Equal(t, int64(2), total)
 	require.NotEqual(t, page[0].UserID, page2[0].UserID, "offset 翻页不得重复同一行")
-	oversized, total, err := s.ListOrgRoster(ctx, f.org.ID, 999, 0)
+	oversized, total, err := s.ListOrgRoster(ctx, f.org.ID, "", 999, 0)
 	require.NoError(t, err)
 	require.Len(t, oversized, 2, "limit 超上限按 200 钳制（service 权威）")
 	require.Equal(t, int64(2), total)
+
+	// —— roster 的 q（org-admin-completeness S3 / A7）：email 子串 + 过滤后 total ——
+	filtered, total, err := s.ListOrgRoster(ctx, f.org.ID, "  MEMBER  ", 0, 0)
+	require.NoError(t, err, "q 前后空白由 service trim（空 = 不过滤）")
+	require.Len(t, filtered, 1)
+	require.Equal(t, member.ID, filtered[0].UserID)
+	require.Equal(t, int64(1), total, "total 是过滤后计数")
+	// 超长 q ⇒ 400（不静默忽略：忽略会让「搜不到」变成看不出原因的静默行为）。
+	_, _, err = s.ListOrgRoster(ctx, f.org.ID, strings.Repeat("x", 129), 0, 0)
+	require.ErrorIs(t, err, ErrInvalidInput, "q 长度上限 128（与组织搜索同源）")
 
 	// —— 成员资金面：limit 写 0 同时清 used（K8）——
 	limit := int64(250)
@@ -311,6 +322,31 @@ func TestPGOrgOwnerCommands(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound)
 	_, err = s.RemoveOrgMemberByOwner(ctx, f.org.ID, member.ID, f.owner.ID)
 	require.ErrorIs(t, err, ErrNotFound)
+
+	// —— 审计读面（org-admin-completeness S3 / A8）：本组织、id 降序、分页 ——
+	// 上面已经写了 5 行审计（member_funds ×2 / budget_reset / org_patch / member_remove），
+	// 最新的在最前 ⇒ 首行是 member_remove。
+	audit, err := s.ListOrgAudit(ctx, f.org.ID, 0, 0)
+	require.NoError(t, err)
+	require.Len(t, audit, 5, "本组织的全部审计行（缺省 limit 50 覆盖）")
+	require.Equal(t, domain.OrgAuditActionMemberRemove, audit[0].Action, "id 降序（最新在最前）")
+	for _, e := range audit {
+		require.Equal(t, f.org.ID, e.OrgID, "只回本组织的行")
+	}
+	auditPage, err := s.ListOrgAudit(ctx, f.org.ID, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, auditPage, 1, "limit=1/offset=1 ⇒ 第二新的一行（service 只钳制不重排）")
+	require.Equal(t, domain.OrgAuditActionOrgPatch, auditPage[0].Action)
+	// 负数 offset 归零（与 roster 同口径），不是错误。
+	require.Len(t, mustAudit(t, s, f.org.ID, 1, -5), 1)
+}
+
+// mustAudit 直接调审计读面并要求无错（负 offset/超大 limit 的钳制断言用）。
+func mustAudit(t *testing.T, s *Service, orgID int64, limit, offset int) []*domain.OrgAuditEntry {
+	t.Helper()
+	rows, err := s.ListOrgAudit(context.Background(), orgID, limit, offset)
+	require.NoError(t, err)
+	return rows
 }
 
 // TestPGOrgTransferService 转账服务面：双分录 + 幂等 + 余额不足 409 + **fail-closed**。

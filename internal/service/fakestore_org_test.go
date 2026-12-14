@@ -54,7 +54,7 @@ func (o *fakeStoreOrgs) ensure() {
 	}
 }
 
-func (o *fakeStoreOrgs) ListOrganizations(ctx context.Context) ([]*domain.Organization, error) {
+func (o *fakeStoreOrgs) ListOrganizationsPage(ctx context.Context, search string, status *domain.OrgStatus, limit, offset int) ([]*domain.Organization, int64, error) {
 	out := make([]*domain.Organization, 0, len(o.orgs))
 	for id := int64(1); id < o.nextOrgID; id++ {
 		if org, ok := o.orgs[id]; ok {
@@ -62,7 +62,19 @@ func (o *fakeStoreOrgs) ListOrganizations(ctx context.Context) ([]*domain.Organi
 			out = append(out, &c)
 		}
 	}
-	return out, nil
+	return out, int64(len(out)), nil
+}
+
+// CreateOrganizationForOwner 自建组织替身（org-admin-completeness S1）：只表达
+// 「无成员资格时建成功」这一条形状；唯一索引判据（409）与四表原子性在真库用例
+// （repository/service 的 PG 测试）里断言——fake 不模拟部分唯一索引。
+func (o *fakeStoreOrgs) CreateOrganizationForOwner(ctx context.Context, name string, ownerUserID int64) (*domain.Organization, error) {
+	o.ensure()
+	org := &domain.Organization{ID: o.nextOrgID, Name: name, Status: domain.OrgStatusActive, CreatedBy: ownerUserID}
+	o.nextOrgID++
+	o.orgs[org.ID] = org
+	c := *org
+	return &c, nil
 }
 
 func (o *fakeStoreOrgs) GetOrganization(ctx context.Context, id int64) (*domain.Organization, error) {

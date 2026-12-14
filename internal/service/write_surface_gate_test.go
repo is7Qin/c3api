@@ -86,6 +86,11 @@ var allowedServiceMethods = []string{
 	"CreateManagementKey",
 	"CreateOrder",
 	"CreateOrganization",
+	// CreateMyOrganization 是**用户自建组织**（org-admin-completeness S1）：单条 CTE
+	// 写 organizations/org_wallets/org_members/org_audit_log。与管理面
+	// CreateOrganization 是两条语义（前者建 owner 成员行、后者不建），因此各占一个
+	// 方法名；不含 Account/OAuth/PAT，故不进 allowedServiceAccountWrites。
+	"CreateMyOrganization",
 	"CreatePaymentAccount",
 	"CreateProbeRule",
 	"CreateProxy",
@@ -310,6 +315,8 @@ var allowedServiceMethods = []string{
 	"ListOrgInvites",
 	"ListOrgRoster",
 	"ListOrgTransfers",
+	// org-admin-completeness S3：owner 审计读面（只读 org_audit_log，不写任何表）。
+	"ListOrgAudit",
 	"PatchOwnerOrganization",
 	"RemoveOrgMemberByOwner",
 	"ResetOrgMemberBudgetByOwner",

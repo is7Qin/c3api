@@ -37,6 +37,36 @@ func (h *UserAPI) GetUserMeOrg(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// PostUserMeOrgCreate 自建组织（org-admin-completeness S1）：创建者成为 owner。
+//
+// **为什么在 user 面而不是 org 面**（结构性，不是命名偏好）：`/api/user/org/**`
+// 整组挂 `RequireIdentity → RequireOrgOwner`，无成员资格即 404 —— 恰好就是本端点
+// 的目标用户（还没有组织的人）。放进 org tag 会让创建按钮对所有人 404，
+// 而放开 org 组就是 K10 明令禁止的「逐路由白名单豁免」。
+//
+// 失败面全部来自 service 哨兵：未登录 401（中间件）、已有成员资格 409
+// （`org_members_active_user` 的 23505）、name 非法 400、DB 失败 500。
+func (h *UserAPI) PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request) {
+	var in OrganizationCreate
+	if err := httpface.Decode(r, &in); err != nil {
+		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	org, err := h.svc.CreateMyOrganization(r.Context(), currentUserID(r), in.Name)
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	httpface.WriteJSON(w, http.StatusOK, Organization{
+		ID:        org.ID,
+		Name:      org.Name,
+		Status:    OrganizationStatus(org.Status),
+		CreatedBy: org.CreatedBy,
+		CreatedAt: org.CreatedAt,
+		UpdatedAt: org.UpdatedAt,
+	})
+}
+
 // GetUserMeInvitations 发给我的 pending 邀请（按登录邮箱匹配）。
 func (h *UserAPI) GetUserMeInvitations(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.svc.ListMyInvitations(r.Context(), currentUserID(r))
