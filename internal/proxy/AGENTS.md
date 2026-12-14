@@ -951,7 +951,7 @@ go test ./internal/proxy/ -run 'TestResponsesPreDeliveryFailover|TestResponsesPr
 go test ./internal/proxy/ -run 'TestStreamFailureH7|TestStreamBudget|TestTimeoutHealth|TestCommitStateForTruthTable' -count=1
 go test ./internal/proxy/ -run 'TestStreamFailureH7' -count=100
 # 上游失败面（spec upstream-failure-faces）：耗尽族 429 归因/冷却下限/两面连带 + 首帧守卫作用域
-go test ./internal/proxy/ -run 'TestStreamFailureQuotaCode|TestStreamFailureUncommittedQuotaStatus|TestStreamFailureExhaustionFace|TestSIWCFirstFrameGuardWiring' -count=1
+go test ./internal/proxy/ -run 'TestStreamFailureQuotaCode|TestStreamFailureUncommittedQuotaStatus|TestStreamFailureExhaustionFace|TestSIWCFirstFrameGuardWiring|TestSIWCFirstFrameGuardCooldownFloor' -count=1
 # 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）
 go test ./internal/proxy/ -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' -count=1 -v
 ```

@@ -102,6 +102,11 @@
   `QuotaExhaustionCodes() []string` / `IsQuotaExhaustion(code)` 转发 SDK 的**耗尽族子枚举**
   （4 码；两组不交、并集 == `QuotaCodes()` 全集，由 SDK 侧分区用例钉住）。它同时驱动
   「429 归因」与「相对冷却下限 10m」两件事——一个枚举两处消费，宿主不得自建码集。
+  `HTTPErrorCode(err) string` 是**首帧守卫路径的码回读口**：`errors.AsType[*codexsdk.HTTPError]`
+  沿 `EnvelopeError.Unwrap` 链取 `HTTPError.Code`（无则空串）。`Code` 只在守卫路径非空——
+  守卫把失败声明的码折算成等价状态后错误链上没有 `*sserelay.PayloadError`，这是网关
+  唯一能回读该码的转发点；其余构造点（非 2xx / WS 升级失败 / 错误事件帧 / 合成失败终态）
+  恒空 ⇒ 调用方按「无码」退回 BASE 规则档位冷却。
   `ok=false` = 空码 / 未知码 / 任何不在表内的输入；**表内码的大小写变体照常命中**
   （SDK 侧只做 `strings.ToLower` 归一，别把 `ok=false` 读成「大小写不同就不命中」——
   但也**只有**大小写变体命中：`RateLimitExceeded` 归一成 `ratelimitexceeded`，与表内
@@ -144,8 +149,9 @@
 
 - 2026-12（`upstream-failure-faces`）：
   - `upstream_status.go` 新增 `UpstreamStatusFrom(code, typ)`、`QuotaExhaustionCodes()`、
-    `IsQuotaExhaustion()`（耗尽族 4 码，配额族 8 码）；`UpstreamCodeStatus` 成为
-    `typ` 空载的薄包装。
+    `IsQuotaExhaustion()`（耗尽族 4 码，配额族 8 码）与 `HTTPErrorCode(err)`（首帧守卫
+    路径的码回读口，取 `*codexsdk.HTTPError.Code`，只在守卫路径非空）；
+    `UpstreamCodeStatus` 成为 `typ` 空载的薄包装。
   - `siwc_cred.go` 在 `buildSIWCAuth` 里给条目置 `firstFrameGuard = true`（**唯一置位
     点**：凭据类型在那里已经定了），`codex.go` 的 `clientOnEgress` 据此对 SDK 客户端
     调 `EnableFirstFrameGuard()`——平台面的「200 之后、内容帧之前」错误声明因此在
