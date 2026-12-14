@@ -86,7 +86,7 @@
 | K17 窗口来自配置 | `TestOrgUsageReportWindowFollowsRuntimeRetention`（非默认 7/400）+ `stats-days.test.ts` | service / web |
 | K18 文案门 | `k18-forbidden-phrases.test.ts`（i18n 叶子 + org 页面源码） | `web/src/locales/` |
 | 迁移/分区冻结 | `Test0021UpDownSQLPinned` + `TestOrgGroupHourlyTableIsPartitioned` + `TestRequiredVersionIsTheBaseline` | `db/migrate/` |
-| 授权 / 装配 | `TestOrgScopeFenceSiteListFullyRegistered`（16 条 tag=org）+ `TestOrgOwnerSurfaceRouteMatrix` | `server/` |
+| 授权 / 装配 | `TestOrgScopeFenceSiteListFullyRegistered`（17 条 tag=org）+ `TestOrgOwnerSurfaceRouteMatrix` | `server/` |
 
 ### 新增一个统计切片的步骤
 
