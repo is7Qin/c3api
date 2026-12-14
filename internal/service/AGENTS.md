@@ -235,9 +235,47 @@
 - `Prober == nil` 是装配错误（500），不降级为 503。
 - 写库后的 publish/reload 副作用必须 `context.WithoutCancel`；不得跑在请求 ctx 上。
 - 禁止新增 `Set*` 事后回填；构造环结构性消除。
+- **组资格失效契约（spec group-entitlement）**：组资格（`KeyMeta.GroupEntitled`）由
+  repository 的 `LoadKeys` 在**装载期**算好，所以所有**改变判据输入**的写路径都必须让
+  auth 快照全量重载——**本地 `s.inv.Keys()` + 跨实例 `publish(Change{Keys:true})`**。
+  NOTIFY 自播被跳过（`notify/listener.go`）⇒ 只 publish 本地不生效；只 `inv.Keys()` 远端
+  不生效。六处清单（每处都在这两个面上，加/删一处都要同步改门禁）：
+  1. `SetGroupAssignments`（`assignment.go`）——直接授予集合；`{Multipliers, Keys}`
+  2. `SetUserGroups`（`assignment_user.go`）——同上（用户维度）；`{Multipliers, Keys}`
+  3. `PatchOrganization`（`org.go`）——**仅 `status != nil`**（kill switch 改组织授予活性）
+     走 `inv.Multipliers()+inv.Keys()` + 一条 `{Multipliers, Keys}` NOTIFY；`name`-only
+     仍走 `invalidateOrgPolicy`（只 Multipliers）
+  4. `ReplaceOrgGroupAssignments`（`org.go`）——组织授予集合；`{Multipliers, Keys}`，
+     **不发 `Users`**（成员集合未变——既有门 `org_membership_invalidation_test.go`）
+  5. `UpdateGroup`（`group.go`）——`visibility` 变更；本地 `inv.Keys()` + 既有
+     `publish{Multipliers, Keys}`
+  6. `UpdateGroupsBatch`（`group.go`）——**仅 `p.Visibility != nil`**；`inv.Keys()` +
+     `publish{Keys:true}`；name-only 批量改名仍**零失效**
+  不改：成员集合写（`ReplaceOrgMembers`/`RemoveOrgMemberByOwner`/邀请接受 →
+  `invalidateOrgMembership` 的 `Users`）、`CreateOrganization`/`CreateGroup`、`DeleteGroup`
+  （组内 key 已 `s.keys.Delete` + 远端已有 `Keys`）。
+  **时效上界**：本实例 ≤（去抖窗口 + 一次 `Auth.Reload`）；远端 ≤（NOTIFY + 去抖 +
+  Reload）；兜底 auth-sync 60s——**不承诺固定毫秒数**（照 `org_owner.go` 的措辞），
+  门禁不测毫秒数。门禁：`TestGroupEntitlementInvalidation`（表驱动 6 路径 + 反向门
+  name-only 零失效 / 不触发 Users；删任一处 `Keys` 必红）+
+  `TestGroupEntitlementInvalidationPGVisibility`（真 PG 的 public↔private 端到端）。
+- **组资格判据唯一 Go 实现 `groupEntitled(ctx, userID, g)`**（`key.go`）：`g == nil ||
+  软删 → false`；public → true；`ListAssignmentsByUser` 命中 → true；
+  `ListOrgGrantsForUser` 命中 → true；否则 false。`checkGroupEligible`（建 key/改组的
+  可选性 400/404）与 `upsertKeyMetaInMemory` 的三个调用点（`CreateKey` 已过 ⇒ true；
+  `UpdateKey` 改组 ⇒ true、未改组 ⇒ `groupEntitled`（**不得**改调 `checkGroupEligible`
+  ——老的非授权 key 仅改名/改额度不能 400）；`RotateKey` ⇒ `groupEntitled`）共用它；
+  `s.keys == nil` 时调用点跳过那次额外 DB 读。新增订阅授予分支只能加在 `groupEntitled`
+  （与 `LoadKeys` 同位置）。
 
 ## 最近变更
 
+- 2026-12（`group-entitlement`）：`Invalidator` 接口加 `Keys()`（`NopInvalidator`/
+  测试假件 `invRecorder`/`fakeInvalidatorBW` 补齐；生产 `*invalidate.Debouncer` 已有）；
+  六个写路径接上本地 `inv.Keys()` + 远端 `Keys:true`（见不变量节清单）；`key.go` 的
+  组资格判据收敛成 `groupEntitled` 唯一实现，`upsertKeyMetaInMemory` 加 `entitled` 参数
+  写 `KeyMeta.GroupEntitled`。新增 `TestUpsertKeyMetaGroupEntitled`、
+  `TestGroupEntitlementInvalidation*`。
 - 2026-12（`codex-siwc-login` P6）：创建面文案按类型分流（BPS 原文逐字保留）；探测的
   SIWC 分支与 codex-oauth 合并（文案投影唯一在 `domain.ProbeTokenExpiredError`）；模板
   切换围栏改读 `LoginOnly()`（单条 PATCH + 批量同一条判据，谓词预算

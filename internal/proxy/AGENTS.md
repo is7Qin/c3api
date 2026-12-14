@@ -8,8 +8,8 @@
 - `router.go` `AIRouter(p)` 挂 `/v1/*`；`forward_*.go` 是各格式 HTTP 面（`HandleChat` /
   `HandleResponses` / `HandleAnthropic` / `HandleImages*` / `HandleSearch` / `HandleModels`），
   `caller_responses_ws.go` `HandleResponsesWS` 是 WS 面；两个模型列表端点共用
-  `models.go` 的 `lookupGroupModels`（鉴权快照 → `scheduler.GroupModels`，**零 DB 零上游**，
-  不写错误信封 ⇒ 各自按自己的格式写出），`gemini_models.go` 是 google 形状的
+  `models.go` 的 `lookupGroupModels`（鉴权快照 → **组资格 403** → `scheduler.GroupModels`，
+  **零 DB 零上游**，不写错误信封 ⇒ 各自按自己的格式写出），`gemini_models.go` 是 google 形状的
   `HandleGeminiModels`（`GET /v1beta/models`）/ `HandleGeminiModel`（`GET
   /v1beta/models/{model}`）。
 - **Gemini 原生协议客户端面**（spec `gemini-client-chat` T1）：`router.go` 只注册带
@@ -128,7 +128,7 @@
   不要），但**走 `failoverLoopWithPlan` 共享骨架**——与其它格式同级的换号重试（早前
   「不走 handleFormatWith ⇒ 也不 failover」的裁决已被 `backlog-cleanup-2` §9 裁决 1
   反转：429/5xx 不重试会让一次上游抖动直接变成客户端失败）。固定顺序：
-  `normalizeGeminiAuth` → `guardPipeline`（**准入面与转发请求完全一致**：鉴权/配额/余额/
+  `normalizeGeminiAuth` → `guardPipeline`（**准入面与转发请求完全一致**：鉴权/组资格/配额/余额/
   两级并发/限流——它打真上游，不许成为免费滥用面）→ 读体 → **只做** JSON 合法性与重复
   顶层键硬门（`readGeminiCountTokensBody`，**不注入 model**：`CountTokensRequest` 无该字段）
   → `selectWithPlan(FormatGemini)` → `failoverLoopWithPlan(..., attemptState{format:
@@ -230,12 +230,14 @@
   supportedGenerationMethods:["generateContent","streamGenerateContent","countTokens"]}]}`；
   单查命中回 Model **单对象**（不包 `models`），未命中 404 google 信封
   `model not found`；`pageSize`/`pageToken` **忽略**（内存集合有界，不回 nextPageToken）；
-  空组 200 + `models: []`；组不存在/快照未加载 404（对齐 `errGroupNotFound`）。
+  空组 200 + `models: []`；**组资格不通过 403 `group not entitled`**（与转发热路径同一个
+  `KeyMeta.GroupEntitled`；未授予私有组 / 软删组键）；已授权但快照未加载 404
+  （对齐 `errGroupNotFound`——「组不存在」不再是 404 的来源）。
   `name` 恒带 `models/` 前缀（google 资源名），入站 `{model}` 是**单段** id——
   `/v1beta/models/models/x` 双段形态由路由层 404（不另开歧义入口）。两个端点都先过
   `normalizeGeminiAuth`（`x-goog-api-key` / `?key=` 归一）。**禁止**改 `/v1/models`
   的响应字节：共享内核抽取必须零行为变化（`gemini_models_test.go` 逐字节钉住）。
-- `pipeline.go`：`guardPipeline`（鉴权→quota→可花预检→两级并发门→限流）与
+- `pipeline.go`：`guardPipeline`（鉴权→组资格→quota→可花预检→两级并发门→限流）与
   `failoverLoopWithPlan`（共享 failover 骨架，`attemptState` 按值传入）。
   `stream_delivery.go` 承载「已提交 wire 的交付事实」（`streamDelivery` /
   `isCommitted()` 唯一读点 / 前置交接错误包装 `preDeliveryFailure` / 已提交错误面写出
@@ -295,6 +297,24 @@
     **保留键的守卫有机械证据**：`pg_group_price_override_test.go` 故意用旧单位的
     1000 尝试覆盖种子，并断言 `UpsertPriceEntriesFromLiteLLM` 只落地 2/4 行
     （`WHERE source != 'manual'` 整行跳过）；删守卫即红，别把这两行当空转数据删掉。
+- **组资格在鉴权后、quota 前硬生效**（spec group-entitlement；`KeyMeta.GroupEntitled`，
+  零值 = 拒绝 fail-closed）：`guardPipeline` 的分支必须夹在 `rm.meta = meta` **之后**
+  （err_logs 的 user_id/key_id 取自 rm.meta，提前则归属 0/0）与 quota 块 **之前**（未授权
+  key 无论额度是否耗尽、可花是否为 0 都是 403，不漏成 429/402）。请求期只有一次 bool 读 +
+  一个分支（零 DB/零分配/零锁）；判据（公开 || 直接授予 || active 组织授予；组软删 ⇒ false）
+  由 `repository.KeyRepo.LoadKeys` 在装载期算好，本实例写路径由
+  `service.upsertKeyMetaInMemory` 算好（远端由既有 `publish{Keys:true}` 覆盖）。
+  `!meta.GroupEntitled` → `writeGatewayTypeError(errGroupNotEntitled)`：OpenAI wire
+  `{"error":{"message":"group not entitled","type":"gateway_error"}}`、gemini
+  `{"error":{"code":403,"message":"group not entitled","status":"PERMISSION_DENIED"}}`；
+  `recordRejected(..., http.StatusForbidden, domain.ErrAuth, ...)`——403 与 401 同属
+  「凭据/授权」失败（**不**新增 `ErrorType` 枚举），文案不泄露组名/成员/可见性。
+  `/v1/models` 与 gemini 发现面（`/v1beta/models*`）在 `lookupGroupModels` 里用**同一个**
+  bool 同判 403（在 `sched.GroupModels` 之前——否则私有组模型清单会泄露），且 403 **不落**
+  err_logs（既有行为）。**403 / 404 分工**：未授予私有组 / 软删组键 → 403
+  `group not entitled`；「已授权但调度器快照缺失/未加载」→ 404 `group not found`
+  （`errGroupNotFound` 只剩这一义）。导致 403 的两条行为变化（未授予私有组 key；软删组
+  key 由 404 变 403）记在 `CHANGELOG.md` Breaking 与 `internal/repository/AGENTS.md` 的审计 const。
 - 热路径零 DB、零每请求锁、**零新增分配**（`pipeline.go` `guardPipeline` 注释；不用
   release 闭包，两条 defer 展开）。入口取对话标识也不例外（`TestFormatEntryConversationNoNewAllocs`）。
 - **热路径的 debug 日志必须先判 `DebugEnabled()`**（spec `backlog-behavior-fixes` F2）：

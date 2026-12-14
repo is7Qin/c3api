@@ -207,6 +207,26 @@
     19.7ms（×2.11）/ 61.9ms（×8.15）；1M users 160.2ms（×2.20）/ 201.3ms（×2.72）——全部在
     刷新预算内（100k 档 <200ms、1M 档 <2s）⇒ **按设计关闭 C-5，不降级**（不拆授信分量降频
     刷新，仍单 SQL / 单发布者 / 单视图 / 一个指针）。
+- **组资格（`KeyMeta.GroupEntitled`，spec group-entitlement）在 `KeyRepo.LoadKeys`
+  装载期折叠，输入由本方法自装**：每次 `LoadKeys` 恰跑**两条批量查询**（不在 key 分块
+  循环内——不随 key 数增长，不是 N+1）：直接授予全量 `(user_id, group_id)`
+  （`loadDirectGrantPairsSQL`）与组织授予全量折叠（`loadOrgGrantPairsSQL`，active 成员
+  × 组织授予）。任一失败 → 返回 error（fail-safe：`Auth.Reload` 保留旧快照）。判据一句
+  话：组存在且未软删 &&（`visibility=public` || 直接授予命中 || active 组织授予命中）；
+  **组软删 ⇒ false（即使已授予）**。将来订阅授予分支：在此加一条批量查询与一段判定
+  （与 `service.groupEntitled` 同位置留位）。
+  - **组织授予活性谓词单一来源**：`orgGrantActivePredicate`（`group_entitlement_sql.go`）
+    被单用户读面 `listOrgGrantsForUserSQL`（`OrgRepo.ListOrgGrantsForUser`）与全量折叠
+    `loadOrgGrantPairsSQL` 共用——改谓词只改 const。门禁：
+    `TestOrgGrantPredicateSingleSource`（运行期 Count + 源码 AST 两层；改回内联字面量必红）。
+  - **发布前置只读审计**：`privateGroupUngrantedAuditSQL`（同一文件，仓库里该 SQL 的
+    **唯一文本**——本文件不抄全文）列出「绑定非 public 组、且既无直接授予也无 active 组织
+    授予」的 active key（输出 key/user/group id 与名称，按 `user_id, id` 排序）。用途 =
+    升级前查存量（未授予私有组 key 在新版本请求期 403，**不回填**）；结果非空 ⇒ 三种补救：
+    补 `group_assignments`（直接授予）/ 把组改 `public` / 补 `org_group_assignments`
+    （组织授予，需 active 成员 + active 组织）。用例 `TestPrivateGroupUngrantedAudit`
+    （九类夹具逐列断言）。
+
 - 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents`。
 - **价格种子只 INSERT + `ON CONFLICT (model) DO NOTHING`**（`EnsureCodexSearchSeed`、
   `EnsureToolCallPriceSeeds`）：保留键（`codex-search` / `web_search` / `file_search` /
@@ -217,6 +237,14 @@
   `cmd/server` 启动都会调用，**两处必须同时存在**，否则新库与既有库的价格面分叉。
 
 ## 最近变更
+
+- 2026-12（`group-entitlement`）：`KeyRepo.LoadKeys` 装载期折叠 `KeyMeta.GroupEntitled`
+  （+ 两条批量查询：直接授予全量 + 组织授予全量折叠，各恰一次）；`OrgRepo.
+  ListOrgGrantsForUser` 的 SQL 文本移到 `group_entitlement_sql.go` 的
+  `listOrgGrantsForUserSQL` 并改用 `orgGrantActivePredicate`（语义/结果逐字等价）；
+  新增 `privateGroupUngrantedAuditSQL` 只读审计 + `TestOrgGrantPredicateSingleSource` /
+  `TestPrivateGroupUngrantedAudit` / `TestPGLoadKeysGroupEntitled*`。
+  LoadKeys 实测：2,000 key + 500 直接授予 + 组织授予 = 7.9ms（预算 500ms）。
 
 - 2026-12（`codex-siwc-login` P6-F4）：`UpdateAccountsBatch` 的模板切换围栏从
   `IsBPS() != IsBPS()` 改为 `LoginOnly() != LoginOnly()`（BPS 与 SIWC 都是登录专属），

@@ -20,7 +20,7 @@ flowchart LR
     subgraph G1["网关实例 1（单二进制 server）"]
         direction TB
         S["chi 路由<br/>/healthz /api/admin /api/user /v1/* /assets + SPA / /user /app"]
-        PX["proxy 热路径<br/>鉴权→门禁→选号→转发"]
+        PX["proxy 热路径<br/>鉴权→组资格→门禁→选号→转发"]
         WH["常驻 worker 群<br/>billing/usage/errlog/retention/stats-agg/<br/>scheduler/notify/invalidate/<br/>pricing-sync/auth-sync/rule-engine"]
     end
 
@@ -121,7 +121,8 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    A["Authenticate<br/>internal/proxy/auth.go:146"] --> B["QuotaExhausted<br/>本地预算快读 internal/proxy/gate.go:331"]
+    A["Authenticate<br/>internal/proxy/auth.go:146"] --> G0["组资格<br/>!meta.GroupEntitled → 403<br/>internal/proxy/pipeline.go"]
+    G0 --> B["QuotaExhausted<br/>本地预算快读 internal/proxy/gate.go:331"]
     B --> C["可花预检<br/>SpendableOf 快照 internal/proxy/pipeline.go:143"]
     C --> D["Acquire 两级并发门禁<br/>internal/proxy/gate.go"]
     D --> F["读体 + json.Valid +<br/>gjson 提 stream/model/tier"]
@@ -133,6 +134,7 @@ flowchart LR
 每个决策点：
 - **鉴权**（`internal/proxy/auth.go:146`）：`Authorization: Bearer` 或 `x-api-key`（Anthropic 口径）→ 快照按明文等值查（零 DB）；key 或归属用户禁用 → 401 即时失效。
 - **认证**（`internal/server/middleware.go` adminAuth + `internal/server/server.go` /api/admin 组 Handle）：/api/admin 组 = platform_admin 身份（platform_admin JWT 或该身份的管理 key mk-：`JWTIssuer.Verify`/`AuthenticateManagement` + 快照 role==platform_admin + 状态 active 校验；注入 `adminUserIDKey` + FundsActor）；/api/user 组 = 内部公开分流（`internal/handler/user/router.go`：register/login/register-code/forgot-password/reset-password 公开，其余 RequireIdentity——JWT 或管理 key）；AI 组 = key 鉴权（无 JWT）。
+- **组资格**（`internal/proxy/pipeline.go` 的 `if !meta.GroupEntitled` 分支；spec group-entitlement）：判据 = 公开（public） || 直接授予（group_assignments） || active 组织授予（成员 active 且组织 active），组软删 ⇒ false；由 `repository.KeyRepo.LoadKeys` 在装载期折叠进 `KeyMeta.GroupEntitled`（**零值 = 拒绝 fail-closed**），本实例写路径由 `service.upsertKeyMetaInMemory` 算好。请求期只有一次 bool 读 + 一个分支（零 DB/零分配/零锁），位置在**鉴权后、配额前**（未授权 key 无论额度是否耗尽、可花是否为 0 都是 403，不漏成 429/402）。拒绝 = 403 `group not entitled`（OpenAI wire `type=gateway_error` / gemini `PERMISSION_DENIED`），`error_type=auth` 落 err_logs（403 与 401 同桶）；`/v1/models` 与 gemini 发现面（`lookupGroupModels`）用同一个 bool 同判 403（不落 err_logs）。**403/404 分工**：未授予私有组 / 软删组键 → 403；已授权但调度器快照缺失/未加载 → 404 `group not found`（软删组键不再走 404）。判据输入的写路径（6 处）本地 `inv.Keys()` + 跨实例 `publish(Keys:true)` ⇒ 收敛上界 = 去抖窗口 + 一次 `Auth.Reload`（兜底 auth-sync 60s，不承诺固定毫秒数）。
 - **配额**：`quotaExhausted`（`internal/proxy/gate.go:331`）本地预算两原子读；耗尽才触发 DB 复核认领（`reclaim` `internal/proxy/gate.go:384`，慢路径单飞 + 10s 失败退避）；复核公式 `budget = consumed + ceil(remaining_eff/N)`（`allocBudget` `gate.go:439`；收敛修正，防复核无限续额）。
 - **可花预检**（`internal/proxy/pipeline.go:132-168`，`SpendableOf` 读点在 `:143`）：BillingCapture 门控快照读零 DB（滞后 ≤ balance_refresh_interval）；判据是**可花 = 余额 + 未过期授信**（`Balances.SpendableOf`）——快照缺失或可花 ≤0 且非免费组 → 402（负可花同拒）；免费组（EffectiveMultiplier==0）放行；预检与低余额并发钳制共用同一次读值，付款主体决议 `ResolvePayer` 也在同一块（每请求恰一次，写 `reqMeta.payerID`）。授信到期在下一刷新窗口生效（请求期不查 `expires_at`），结算侧 FEFO 不再选中过期行 ⇒ 落余额车道。判据全文见 `internal/proxy/AGENTS.md` 的「边界」钱包判据段（这里只给结论，不复制第三份）。
 - **并发门禁**：user → key 两级 CAS（`internal/proxy/gate.go:282-291`），key 失败回滚 user 计数；跨 reload 在途值继承。
