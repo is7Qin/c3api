@@ -3171,6 +3171,16 @@ export default {
     "desc": "The page you are looking for does not exist or has been moved",
     "backHome": "Back to Home"
   },
+  "inviteBanner": {
+    "title": "Organization invitations",
+    "expiresAt": "Expires {{time}}",
+    "accept": "Accept",
+    "decline": "Decline",
+    "more": "{{count}} more",
+    "accepted": "Invitation accepted",
+    "declined": "Invitation declined",
+    "actionFailed": "Invitation action failed: {{message}}"
+  },
   "supplier": {
     "title": "Supplier Console",
     "subtitle": "Earnings, freezes and settlements at a glance",

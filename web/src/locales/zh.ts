@@ -3171,6 +3171,16 @@ export default {
     "desc": "您访问的页面不存在或已被移除",
     "backHome": "返回首页"
   },
+  "inviteBanner": {
+    "title": "组织邀请",
+    "expiresAt": "到期 {{time}}",
+    "accept": "接受",
+    "decline": "拒绝",
+    "more": "还有 {{count}} 条",
+    "accepted": "已接受邀请",
+    "declined": "已拒绝邀请",
+    "actionFailed": "邀请操作失败：{{message}}"
+  },
   "supplier": {
     "title": "供应商控制台",
     "subtitle": "收益、冻结与结算一览",
