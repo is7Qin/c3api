@@ -312,18 +312,16 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 - **`usage_org_group_hourly` 只收真实分组行**：`group_id → groups(id)` 外键 ⇒ 写侧
   `group_id IS NOT NULL` 且不 COALESCE 成 0（未分组请求不出现在「按分组」切片；组织
   总量/按模型仍由 entity 桶全量覆盖）。groups 是软删（行恒在）⇒ 外键成立。
-- **回填工具是这套写侧原语唯一的非 worker 调用点**：`cmd/orgstats-backfill`（spec
-  org-admin-completeness S4）**只调用**既有导出面，且**顺序恒为「先持锁 → 再预建分区 →
-  再逐窗口写」**（P6 修正）：`Stats.AcquireStatsAggLock`（与 worker **同一把**
-  `pg_try_advisory_lock`；拿不到即退出，**退出前不建任何分区**——`Ensure*Partitions` 的
-  `CREATE TABLE … PARTITION OF` 要父表 ACCESS EXCLUSIVE，在锁外执行会与在跑的
-  `AggregateRange` 互相阻塞，也会让「拿不到锁 ⇒ 什么都没写」变成假话）、
-  `Partitions.Ensure{UsageStats,UsageEntityStats,UsageOrgGroup}Partitions(ctx, from, to)`
-  （历史日分区不在 bootstrap 窗口里，不预建 ⇒ 回填 INSERT 撞 23514）、
+- **这套写侧原语的唯一调用方是 stats-agg worker**：`Stats.AcquireStatsAggLock`（与
+  worker **同一把** `pg_try_advisory_lock`，会话级、专用连接持有整周期）、
+  `Partitions.Ensure{UsageStats,UsageEntityStats,UsageOrgGroup}Partitions(ctx, from, to)`、
   `Stats.LoadStatsAggWatermark` / `InitStatsAggWatermark`（zero ⇒ `now − lag`，**绝不**
   把水位写成零值）、`Stats.LoadAggRange` + `Stats.AggregateRange(delFrom, delTo,
-  当前 watermark, …)`（**watermark 不变**，只做窗口覆盖写 ⇒ 幂等）。它**不改**本目录
-  任何生产件，也不接进 server 启动/worker：产品路径仍不回填（K18）。
+  当前 watermark, …)`（watermark 不变，只做窗口覆盖写 ⇒ 幂等）。
+  ⚠ **原「运维一次性回填工具」已按用户裁决整体删除（2026-12-14，spec
+  org-member-selfservice S0）**：不要再为「运维回填」加回调用点或第二个 `main`——
+  `cmd/` 下只允许存在 `cmd/server` 这一个装配点（`TestImportGraphSingleCompositionRoot`
+  钉住），产品路径仍不回填（K18）。这些导出面保留是因为 worker 在用，不是因为留给工具。
 - **保留期**：`usage.stats_retention_days` 同时决定三张统计桶（`usage_stats` /
   `usage_entity_stats` / `usage_org_group_hourly`）的**分区 DROP**，同一个 retention
   循环、逐表错误隔离——P5 r2 的「新表非分区 + 有界 DELETE」已删除（F1：删除吞吐上限

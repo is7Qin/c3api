@@ -67,8 +67,10 @@
   `max_days` 经 `/api/{admin,user}/stats/capabilities` 下发（内存矩阵、零 DB），前端选择器由
   `web/src/lib/stats-days.ts` 从 `max_days` 派生（含 400 `max_days` 的错误路径收敛），i18n 禁止硬编码天数。
 - **K18 不回填**：聚合桶前向推进，上线前无 `entity_type='org'` 行 ⇒ 组织统计**自上线起**；V1 不做历史
-  回填；**UI 不得出现「自上线起/数据从某日开始」提示**（空数据按空数据渲染）；回填只留运维 runbook，
-  不进产品路径。
+  回填；**UI 不得出现「自上线起/数据从某日开始」提示**（空数据按空数据渲染）。**历史回填没有任何工具**
+  （原 `cmd/` 下的运维回填工具已按用户裁决整体删除，2026-12-14）：`AcquireStatsAggLock` /
+  `LoadAggRange` / `AggregateRange` / `Ensure*Partitions` 的**唯一调用方是 stats-agg worker**
+  （`internal/usage/stats_agg.go`），产品路径仍不回填。
 
 ### 门禁地图（哪条门守哪条原则）
 

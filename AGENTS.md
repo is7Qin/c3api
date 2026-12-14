@@ -46,7 +46,6 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | 定价 | `internal/pricing`（金额单位常量唯一在 `domain.MoneyUnitsPerUSD` = 1e-9 USD；`×1e15` 只属于价/1M 的存储精度，bp 换算是 `×1e4`——三套比例禁混用，见 `internal/pricing/AGENTS.md`） |
 | 用量/统计（写侧） | `internal/usage`：`usage_logs` 唯一写点 `InsertBatch` + 日分区 + watermark 离线聚合；stats-agg 每周期**同一事务**写三张桶 `usage_stats` / `usage_entity_stats` / `usage_org_group_hourly`（小时存、日读） |
 | 统计面/报表（读侧，**K15–K18**） | 只读**聚合桶**（不触达 `usage_logs`）：`internal/repository/stat_org_query_repo.go`（org/key 报表）·`stat_repo.go`/`stat_entity_agg.go`（cube/entity 写侧）·`org_reports_repo.go`（对账）→ `internal/service/stat.go`·`org_reports.go`（**唯一窗口入口 `orgReportWindow`**，上限 = 运行时 `usage.stats_retention_days`）→ `internal/handler/stat.go`·`organization_reports.go` + `handler/org/api_reports.go` + `handler/user/stats.go` → `web` 统计页（选择器从 capabilities 的 `max_days` 派生）。**K15 只读聚合桶 / K16 维度预算（单桶≤2 维、高基数不互交、新桶必须登记+基数用例）/ K17 窗口来自配置 / K18 不回填**；**新增一个统计切片要改哪些文件（读切片 ≈12–16 / 新桶表 ≈23）、门禁地图与分区固定税**见 `internal/usage/AGENTS.md`「统计面设计原则」节 |
-| 统计回填（一次性运维工具，**不进产品路径**） | `cmd/orgstats-backfill`（`-config`/`-days`/`-dry-run`；先持 `StatRepo.AcquireStatsAggLock` → 三桶预建历史分区 → 按小时窗口重写，**watermark 不变**；不接 server/worker，K18 不变；建议 `usage.stats_agg_interval=0` 低峰执行） |
 | 规则/限流/选号 | `internal/rule` + `internal/scheduler` |
 | 配置项 | `config.example.toml` + `internal/config/config.go`（fail-fast 校验） |
 

@@ -97,7 +97,8 @@ const (
 	scanWarnBudget = 2 * time.Second
 
 	// minPackages 是防止空图的廉价下限（空图会让所有断言无条件通过）。
-	// 89 是基 commit(7a486270) 的包数；当前口径实测 93（含本门禁与 3 个 tools 包）。
+	// 89 是基 commit(7a486270) 的包数；当前口径实测 92（含本门禁与 3 个 tools 包；
+	// org-member-selfservice S0 删掉 cmd/ 下的运维回填工具后从 93 减 1）。
 	// 真正的防漏机制是 TestImportGraphScanCoverage 的双向包集等价。
 	minPackages = 89
 )
@@ -237,19 +238,6 @@ var leafRule = allowRule{
 var allowRules = []allowRule{
 	// 唯一装配点：允许依赖全部（cmd/ 下只允许存在它，见 TestImportGraphSingleCompositionRoot）。
 	{from: "cmd/server", all: true},
-
-	// 运维**一次性工具**入口（spec org-admin-completeness S4：cmd/orgstats-backfill）。
-	// 它不是第二个装配点：不装配业务图、不起 HTTP、不注册 worker，只读 `usage_logs`
-	// 汇总进三张统计桶。依赖面刻意写成 **to: 白名单**（不是 all: true）——它需要的
-	// 只有：`internal/config`（复用组合根的配置解析）、`internal/repository`
-	// （**只调用**既有统计/分区导出面：LoadAggRange / AggregateRange /
-	// LoadStatsAggWatermark / InitStatsAggWatermark / AcquireStatsAggLock /
-	// Ensure*Partitions）、`pkg/logx`（结构化行），以及 `internal/domain`（**只有它的
-	// PG 测试用例需要**：用例经真实仓储播种 usage_logs / users / groups，见
-	// backfill_pg_test.go——domain 是最底层的纯类型层，本就是 leafRule 的默认放行项，
-	// 所以这条不构成跨层放宽）。service/handler/proxy 一个都不许进：工具一旦能碰业务
-	// 层，它就不再是运维动作而是一条新的产品路径（K18 的边界）。
-	{from: "cmd/orgstats-backfill", to: []string{"internal/config", "internal/domain", "internal/repository", "pkg/logx"}},
 
 	// 开发 / 压测 / 假上游 / 演示种子等消费者入口：不属于运行期分层，
 	// 但一律纳入扫描，不允许静默漏包。
@@ -828,17 +816,23 @@ const (
 	// 前值：0df3be9ad3ba9a21c0ce7c2418ba3953cfd2028370439370c440a8c72299eb60（captcha 之前）
 	// org-admin-completeness 变更（**矩阵一处：新增 1 条窄边规则，没有新增 all/deny，
 	// 也没有加宽任何既有 to**）：
-	//   新增 {from: "cmd/orgstats-backfill", to: []string{internal/config,
-	//   internal/domain, internal/repository, pkg/logx}}：spec S4 要求的运维一次性回填
-	//   工具是 cmd/ 下的第二个 main（只读 usage_logs 汇总进三张统计桶）。它**不是**
-	//   装配点，所以刻意不给 all: true —— 白名单只放 config（配置解析）、domain（其 PG
-	//   用例经真实仓储播种夹具；纯类型层，本就是 leafRule 默认放行项）、repository
-	//   （仅统计/分区导出面：LoadAggRange / AggregateRange / LoadStatsAggWatermark /
-	//   InitStatsAggWatermark / AcquireStatsAggLock / Ensure*Partitions）、logx（结构化
-	//   行）。service/handler/proxy 一个都不许进：能碰业务层的工具就是新的产品路径
+	//   新增一条 {from: "cmd/<回填工具>"}，to 是 config/domain/repository/logx 的白名单：
+	//   spec S4 要求的运维一次性回填工具曾是 cmd/ 下的第二个 main（只读 usage_logs
+	//   汇总进三张统计桶）。它**不是**装配点，所以刻意不给 all: true —— 白名单只放
+	//   config（配置解析）、domain（其 PG 用例经真实仓储播种夹具；纯类型层，本就是
+	//   leafRule 默认放行项）、repository（仅统计/分区导出面：LoadAggRange /
+	//   AggregateRange / LoadStatsAggWatermark / InitStatsAggWatermark /
+	//   AcquireStatsAggLock / Ensure*Partitions）、logx（结构化行）。
+	//   service/handler/proxy 一个都不许进：能碰业务层的工具就是新的产品路径
 	//   （K18 钉住"产品路径不回填"）。
 	//   前值：efff305456cd9bc95c69f34e44ce12f49273915e41f849d61ca698bde454b8ca（本单之前）
-	allowMatrixFingerprint = "a782e06cb7f2458ddfdf62821e11fdad24329ba3fb3542ad78f052ac13341cb0"
+	// org-member-selfservice S0 变更（**收紧，不是加宽**）：用户裁决删除整个统计回填
+	//   工具（spec §6 S0：不做统计回填），因此上面那条「cmd/ 下的运维工具」规则
+	//   **整条删除**，矩阵回到「cmd/ 下只有 cmd/server 一条规则」。没有新增规则、
+	//   没有加宽任何既有 to、allMax 不变（5）。指纹必变：矩阵真的少了一条规则
+	//   （指纹覆盖算规则，规矩见文件头 ③）；删完后与「本单之前」的指纹逐字节相同。
+	//   前值：a782e06cb7f2458ddfdf62821e11fdad24329ba3fb3542ad78f052ac13341cb0（本单之前）
+	allowMatrixFingerprint = "efff305456cd9bc95c69f34e44ce12f49273915e41f849d61ca698bde454b8ca"
 
 	// allMax 限制 all: true 的规则条数，精确相等、只许改小。5 条分别是
 	// cmd/server（唯一装配点）、tools/、demo/（消费者入口）、internal/proxy
@@ -1588,10 +1582,10 @@ func TestImportGraphScanCoverage(t *testing.T) {
 // TestImportGraphSingleCompositionRoot 钉住「cmd/server 是唯一装配点」：
 // cmd/ 下不允许悄然多出第二个 main。
 //
-// 显式评审过的唯一例外：`cmd/orgstats-backfill`（spec org-admin-completeness S4）。
-// 它是**运维一次性工具**，不是装配点——不起 HTTP、不装配业务图、不注册 worker，
-// 依赖面在 allowRules 里是窄白名单（config + repository 统计导出面 + logx）。
-// 例外必须写进本清单（不是放宽成前缀匹配），新增 main 仍然会红。
+// 历史：cmd/ 下曾有一个「运维一次性回填工具」（spec org-admin-completeness S4）作为
+// 唯一显式评审过的例外；org-member-selfservice S0 按用户裁决把它**整体删除**，于是这里
+// 恢复成「只有 cmd/server」——例外清单回到空，新增任何 main 都必须显式评审并把理由写进
+// 本清单（不是放宽成前缀匹配）。
 func TestImportGraphSingleCompositionRoot(t *testing.T) {
 	g := mustScan(t)
 	var roots []string
@@ -1600,8 +1594,8 @@ func TestImportGraphSingleCompositionRoot(t *testing.T) {
 			roots = append(roots, pkg)
 		}
 	}
-	require.Equal(t, []string{"cmd/orgstats-backfill", "cmd/server"}, roots,
-		"cmd/ 下只允许一个装配点（cmd/server）+ 已评审的运维工具（cmd/orgstats-backfill）；新增 main 必须显式评审")
+	require.Equal(t, []string{"cmd/server"}, roots,
+		"cmd/ 下只允许一个装配点（cmd/server）；新增 main 必须显式评审并说明依赖面（不许给 all: true）")
 }
 
 // TestImportGraphPolicyCoversPackages 保证没有包偷偷落到兜底叶子规则：
