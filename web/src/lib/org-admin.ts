@@ -34,7 +34,10 @@ export const orgStatusToSelect = (v: OrgStatusFilter): string => v || ORG_STATUS
 // 页码组件的 `pageSizes` 必须全部 ≤ 它，否则选中值被服务端裁剪后页码算错。
 export const PAGE_LIMIT_MAX = 200
 
-// 管理台组织列表的缺省每页条数（服务端缺省 50；前端显式发，避免依赖服务端缺省）。
+// `clampPageWindow` 的缺省 limit 回落值（= 服务端 openapi 缺省 50）：只在 limit
+// 非整数/非有限时生效（见 orgListParams 的 `defaultLimit`）。
+// 注意：它**不是**组织页的初始每页条数——`pages/organizations.tsx` 的初值是
+// `useState(20)`（与 `pages/users.tsx` 一致）；别把本常量当页面初值。
 export const ORG_LIMIT_DEFAULT = 50
 
 // 分页条可选每页条数（全部 ≤ PAGE_LIMIT_MAX）。
