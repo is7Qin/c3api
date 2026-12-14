@@ -2987,6 +2987,31 @@ paths:
               schema: { $ref: '#/components/schemas/Organization' }
         default:
           $ref: '#/components/responses/Error'
+  /api/user/me/org/leave:
+    post:
+      operationId: PostUserMeOrgLeave
+      tags: [user]
+      summary: 退出组织（普通成员自退；owner ⇒ 409）
+      description: >-
+        **identity-only**（tag=user 是结构性的：目标用户是普通成员，`/api/user/org/**`
+        整组 `RequireOrgOwner` 对成员恒 404）。
+
+        语义：软删**不硬删**——`org_members.status='removed'`（行保留历史与在途结算的
+        归属锚，重入组时可原地再激活），`spend_used_millis`/资金流水保留，在途
+        `payer_kind='org'` 行不受影响（付款主体在请求出生时已盖章，结算侧永不重写）。
+        锁序 K7′：`LockOrganization → LockOrgMember`（成员类事务，与 orgFundPolicyTx 同锚）。
+
+        失败面：owner ⇒ **409**（U1：所有权转让另立单；事务内二次校验，不只看快照）；
+        无 active 成员资格 / 重复调用 ⇒ **404**；未登录 ⇒ 401。成功 ⇒ 200 回执
+        `{user_id, status:"removed"}` 并失效成员资格快照（`invalidateOrgMembership`）。
+      responses:
+        '200':
+          description: 退出结果（行仍在，status=removed）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgMemberRemoval' }
+        default:
+          $ref: '#/components/responses/Error'
   /api/user/me/invitations:
     get:
       operationId: GetUserMeInvitations

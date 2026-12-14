@@ -39,6 +39,11 @@ func (f *fakeStore) GetMyOrgMembership(ctx context.Context, userID int64) (*doma
 	return nil, repository.ErrNotFound
 }
 
+// ActiveOrgMembership 成员自退的前置读（S2）：纯接口形状，行为验收在真库。
+func (f *fakeStore) ActiveOrgMembership(ctx context.Context, userID int64) (int64, domain.OrgRole, bool, error) {
+	return 0, "", false, nil
+}
+
 func (f *fakeStore) LoadOrgMemberships(ctx context.Context) ([]domain.OrgMembershipFact, error) {
 	return nil, nil
 }
@@ -106,6 +111,11 @@ func (t *fakeTx) TransferOrgFunds(ctx context.Context, req *domain.OrgTransferRe
 }
 
 func (t *fakeTx) RemoveOrgMember(ctx context.Context, orgID, targetUserID, actorID int64) (*domain.OrgMember, error) {
+	return nil, repository.ErrNotFound
+}
+
+// LeaveOrgMember 成员自退（S2）：纯接口形状，行为验收在真库。
+func (t *fakeTx) LeaveOrgMember(ctx context.Context, orgID, userID int64) (*domain.OrgMember, error) {
 	return nil, repository.ErrNotFound
 }
 

@@ -77,6 +77,7 @@ var orgRawPrimitiveNames = map[string]bool{
 	"LockOrgMember":             true,
 	"TransferOrgFunds":          true,
 	"RemoveOrgMember":           true,
+	"LeaveOrgMember":            true,
 	"InsertOrgAudit":            true,
 	"PatchOrganizationAudited":  true,
 	"CreateOrgInvite":           true,
@@ -148,6 +149,7 @@ var orgWrapperAllowedPrimitives = map[string]map[string]bool{
 		"LockOrgOwner":              true,
 		"LockOrgMember":             true,
 		"RemoveOrgMember":           true,
+		"LeaveOrgMember":            true, // S2 成员自退（成员族：organizations 锚先行）
 		"InsertOrgAudit":            true,
 		"PatchOrganizationAudited":  true,
 		"UpdateOrgMemberFunds":      true,

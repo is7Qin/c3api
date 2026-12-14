@@ -408,6 +408,12 @@ type TxStore interface {
 	LockOrgMember(ctx context.Context, orgID, userID int64) (*domain.OrgMember, error)
 	TransferOrgFunds(ctx context.Context, req *domain.OrgTransferRequest) (*domain.OrgTransferResult, error)
 	RemoveOrgMember(ctx context.Context, orgID, targetUserID, actorID int64) (*domain.OrgMember, error)
+	// LeaveOrgMember 成员**自退**（/api/user/me/org/leave）：首语句 LockOrganization =
+	// 成员类事务的组织锚（K7′）→ LockOrgMember → owner ⇒ ErrConflict（409）→ 软删
+	// status='removed' → 审计 member_leave（actor = target = 本人）。**不复用**
+	// RemoveOrgMember：那个的 action 固定 member_remove 且要求 LockOrgOwner（K9），
+	// 自退没有 owner 可比。调用方事务仍必须是 orgFundPolicyTx（org_fund_lock_order_test）。
+	LeaveOrgMember(ctx context.Context, orgID, userID int64) (*domain.OrgMember, error)
 	InsertOrgAudit(ctx context.Context, e *domain.OrgAuditEntry) error
 	CreateOrgInvite(ctx context.Context, orgID int64, emailNormalized, tokenHash string, invitedBy int64, expiresAt time.Time) (*domain.OrgInvite, error)
 	ResendOrgInvite(ctx context.Context, orgID, inviteID int64, tokenHash string, expiresAt time.Time) (*domain.OrgInvite, error)

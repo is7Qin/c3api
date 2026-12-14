@@ -464,7 +464,7 @@ func TestOrgOwnerSurfaceRouteMatrix(t *testing.T) {
 		require.Equal(t, http.StatusNotFound, rec.Code, "非成员 GET /api/user/me/org 必须 404")
 	})
 
-	// —— 未登录：五条路径全部 401（RequireIdentity 在授权之前）——
+	// —— 未登录：全部路径 401（RequireIdentity 在授权之前）——
 	t.Run("unauthenticated 401", func(t *testing.T) {
 		for _, p := range []struct{ method, path string }{
 			{http.MethodGet, "/api/user/org"},
@@ -475,6 +475,8 @@ func TestOrgOwnerSurfaceRouteMatrix(t *testing.T) {
 			{http.MethodGet, "/api/user/org/usage?days=30"},
 			{http.MethodGet, "/api/user/org/usage/by-group?days=30"},
 			{http.MethodGet, "/api/user/me/org"},
+			// S2 成员自退（identity-only，落在 user tag 的 me 前缀下）。
+			{http.MethodPost, "/api/user/me/org/leave"},
 		} {
 			rec := f.do(t, p.method, p.path, "", nil)
 			require.Equal(t, http.StatusUnauthorized, rec.Code, "%s %s：未登录必须 401", p.method, p.path)

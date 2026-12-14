@@ -106,6 +106,13 @@ const (
 	// （「谁在什么时候给自己开了一个组织」是资金/权限链的起点）。
 	// 列是**形状** CHECK（`^[a-z_]{1,32}$`）⇒ 新增动作不需要迁移。
 	OrgAuditActionOrgCreate OrgAuditAction = "org_create"
+	// OrgAuditActionMemberLeave 成员**自退**（`POST /api/user/me/org/leave`）。
+	//
+	// 为什么不复用 `member_remove`：那是「owner 把成员移出」的语义（actor = owner，
+	// target = 别人）；自退的 actor 与 target 是**同一个人**。词表是「谁是操作者」的
+	// 唯一面，复用会让审计分不清「被移除」与「自己走的」——而这正是争议时唯一要回答
+	// 的问题。形状 CHECK ⇒ 不需要迁移（同上）。
+	OrgAuditActionMemberLeave OrgAuditAction = "member_leave"
 )
 
 // Valid 形状是否满足 0019 的 CHECK（`^[a-z_]{1,32}$`）；同时是词表收敛的兜底

@@ -614,3 +614,57 @@ func TestPGOrgListPageNonPositiveLimitUsesDefault(t *testing.T) {
 		require.Less(t, page[0].ID, page[len(page)-1].ID, "缺省页仍按 id 升序")
 	}
 }
+
+// TestPGOrgLeaveOrgMemberPrimitive S2 原语层的独立证据（service 用例证明的是
+// 「入口 → 形态 → 结果」，本用例证明**原语本身**的判据）：
+//   - 普通成员 ⇒ 软删 + `member_leave` 审计（不写 `member_remove`）；
+//   - 重复 / 非成员 ⇒ ErrNotFound；
+//   - **owner ⇒ ErrConflict，且不需要 `LockOrgOwner` 就能判出来**——这正是与
+//     `RemoveOrgMember` 的关键差异：自退的 actor 是目标行本人，没有 owner 可比。
+func TestPGOrgLeaveOrgMemberPrimitive(t *testing.T) {
+	ctx := context.Background()
+	f := newPGOrgFunds(t)
+
+	// 生产形态复刻：成员类事务 = 首语句 LockOrganization（service.orgFundPolicyTx）。
+	leaveTx := func(t *testing.T, userID int64) (*domain.OrgMember, error) {
+		t.Helper()
+		var out *domain.OrgMember
+		err := f.repos.WithTx(ctx, func(tx repository.TxStore) error {
+			if err := tx.LockOrganization(ctx, f.org.ID); err != nil {
+				return err
+			}
+			var err error
+			out, err = tx.LeaveOrgMember(ctx, f.org.ID, userID)
+			return err
+		})
+		return out, err
+	}
+
+	// ① 普通成员自退。
+	left, err := leaveTx(t, f.member.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrgMembershipStatusRemoved, left.Status)
+	require.Equal(t, f.member.ID, left.UserID)
+	require.Equal(t, int64(1), f.orgAuditCount(t, string(domain.OrgAuditActionMemberLeave)))
+	require.Zero(t, f.orgAuditCount(t, string(domain.OrgAuditActionMemberRemove)),
+		"自退不得写 member_remove（否则审计分不清「被移除」与「自己走的」）")
+
+	// ② 重复自退 ⇒ ErrNotFound（无 active 行）。
+	_, err = leaveTx(t, f.member.ID)
+	require.ErrorIs(t, err, repository.ErrNotFound)
+
+	// ③ owner 自退 ⇒ ErrConflict（U1），行保持 active。
+	_, err = leaveTx(t, f.owner.ID)
+	require.ErrorIs(t, err, repository.ErrConflict, "owner 不能退出组织")
+	require.Equal(t, int64(1), f.orgAuditCount(t, string(domain.OrgAuditActionMemberLeave)),
+		"409 不得写审计")
+
+	// ④ 非成员 ⇒ ErrNotFound。
+	outsider, err := f.repos.CreateUser(ctx, &domain.User{
+		Email: "leave-outsider@example.com", PasswordHash: "x",
+		Role: domain.RoleUser, Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	_, err = leaveTx(t, outsider.ID)
+	require.ErrorIs(t, err, repository.ErrNotFound)
+}

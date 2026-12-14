@@ -284,6 +284,53 @@ func (s *Service) ResetOrgMemberBudgetByOwner(ctx context.Context, orgID, actorI
 	return prev, nil
 }
 
+// LeaveMyOrganization 成员**自退**（POST /api/user/me/org/leave）。
+//
+// 形状（spec §6 S2）：
+//  1. 前置读 `ActiveOrgMembership(userID)` 拿 org_id + role（无 active 资格 ⇒ 404）；
+//  2. **事务前**先判 owner ⇒ 409（U1：owner 不能退出，所有权转让另立单）；
+//  3. 事务 = `orgFundPolicyTx`（首语句 LockOrganization，K7′）→ 原语
+//     `tx.LeaveOrgMember` 内**再判一次** owner（409）——两次判定的意义不同：事务前那次
+//     省掉一次必然失败的事务；事务内那次的判据是 **FOR UPDATE 行**（授权快照的陈旧窗口
+//     ≤200ms 足以让「刚被提升为 owner 的成员」自退成功，那会让组织进入无 active owner
+//     状态）；
+//  4. 提交后 `invalidateOrgMembership`（Multipliers + Users）：与 accept/owner 软删走
+//     同一条失效通路（只发 Multipliers 不会重载 membership 快照）。
+//
+// 不做的事（有意）：**不硬删**行、不清 `spend_used_millis`、不动资金流水与在途
+// `payer_kind='org'` 行（付款主体在请求出生时已盖章，结算侧永不重写）。
+func (s *Service) LeaveMyOrganization(ctx context.Context, userID int64) (*domain.OrgMemberRemoval, error) {
+	if userID <= 0 {
+		return nil, ErrInvalidInput
+	}
+	orgID, role, ok, err := s.store.ActiveOrgMembership(ctx, userID)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: org membership user=%d", ErrNotFound, userID)
+	}
+	if role == domain.OrgRoleOwner {
+		// U1：owner 退出会让组织进入「无 active owner」状态（`org_members_one_owner`
+		// 只保证至多一个，不保证至少一个），而仓库里没有组织级 owner 转移命令。
+		return nil, fmt.Errorf("%w: organization owner cannot leave (transfer ownership first)", ErrConflict)
+	}
+	var out *domain.OrgMember
+	txErr := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
+		var err error
+		out, err = tx.LeaveOrgMember(ctx, orgID, userID)
+		return err
+	})
+	if txErr != nil {
+		return nil, mapOrgWriteErr(txErr)
+	}
+	// 成员集合变化 ⇒ 政策域 + 授权快照（Users）双失效。
+	s.invalidateOrgMembership(ctx)
+	s.log.Info("organization member left", logx.Int64("org_id", orgID),
+		logx.Int64("user_id", userID))
+	return &domain.OrgMemberRemoval{UserID: out.UserID, Status: out.Status}, nil
+}
+
 // invalidateOrgMembership 成员集合变化后的失效（与 invalidateOrgPolicy 的差别：
 // **额外发 Users**——授权快照（auth.MembershipProvider）随既有 Auth.Reload 重装；
 // accept / owner 软删 / admin 替换成员都走这一条）。

@@ -50,6 +50,12 @@ func (f *fakeStore) GetMyOrgMembership(ctx context.Context, userID int64) (*doma
 	return nil, repository.ErrNotFound
 }
 
+// ActiveOrgMembership 成员自退的前置读（S2）：fake 一律「无成员资格」——自退的行为
+// 验收在真库（service/org_owner_pg_test.go 的 Leave 用例），fake 不模拟事务/锁语义。
+func (f *fakeStore) ActiveOrgMembership(ctx context.Context, userID int64) (int64, domain.OrgRole, bool, error) {
+	return 0, "", false, nil
+}
+
 func (f *fakeStore) LoadOrgMemberships(ctx context.Context) ([]domain.OrgMembershipFact, error) {
 	return nil, nil
 }
@@ -99,6 +105,11 @@ func (t *fakeTx) TransferOrgFunds(ctx context.Context, req *domain.OrgTransferRe
 }
 
 func (t *fakeTx) RemoveOrgMember(ctx context.Context, orgID, targetUserID, actorID int64) (*domain.OrgMember, error) {
+	return nil, errOrgOwnerFakeUnimplemented
+}
+
+// LeaveOrgMember 成员自退（S2）：fake 未实现——锁序/owner 二次校验的验收在真库。
+func (t *fakeTx) LeaveOrgMember(ctx context.Context, orgID, userID int64) (*domain.OrgMember, error) {
 	return nil, errOrgOwnerFakeUnimplemented
 }
 

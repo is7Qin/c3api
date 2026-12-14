@@ -310,6 +310,9 @@ var allowedServiceMethods = []string{
 	"CreateOrgInvite",
 	"DeclineInvitation",
 	"GetMyOrgMembership",
+	// S2 成员自退（org-member-selfservice）：写的是 org_members.status + org_audit_log
+	// （action=member_leave），不推进账号配置/身份代际——与 RemoveOrgMemberByOwner 同族。
+	"LeaveMyOrganization",
 	"GetOrgOwnerSummary",
 	"ListMyInvitations",
 	"ListOrgInvites",

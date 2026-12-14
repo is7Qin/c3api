@@ -36,13 +36,18 @@
   或管理面静默多出非管理端点）。**admin 组织端点留在 `organizations` tag**：相对路径
   （`/organizations…`）+ `BaseURL=/api/admin`；绝对路径的 owner 面是**另一个包/另一种
   鉴权模型**，不得合并（相对与绝对路径不能同包共存）。
-- **`/api/user/me/*` 进既有 user tag**（**5 op**，JWT-only 本人面）：它不需要 owner 门，
-  混进 org tag 会逼出逐路由白名单。第 5 条是 `POST /api/user/me/org`（**用户自建组织**，
-  spec org-admin-completeness S1）——它的落点**必须**是 user tag，理由不是命名偏好：
-  `/api/user/org/**` 整组 `RequireIdentity → RequireOrgOwner`，无成员资格即 404，而
-  「还没有组织」恰好是本端点的目标用户 ⇒ 放错 tag 会让创建按钮对所有人 404。护栏：
-  `org_authz_boundary_test.go` 的 meRoot 前缀规则（tag 必须恰为 user + 必须进 user
-  生成包）+ `org_scope_fence_pg_test.go` 的 me 面计数门（4→5）。
+- **`/api/user/me/*` 进既有 user tag**（**6 op**，JWT-only 本人面）：它不需要 owner 门，
+  混进 org tag 会逼出逐路由白名单。两条非 P4 的落点理由都不是命名偏好：
+  - 第 5 条 `POST /api/user/me/org`（**用户自建组织**，spec org-admin-completeness S1）：
+    `/api/user/org/**` 整组 `RequireIdentity → RequireOrgOwner`，无成员资格即 404，而
+    「还没有组织」恰好是本端点的目标用户 ⇒ 放错 tag 会让创建按钮对所有人 404。
+  - 第 6 条 `POST /api/user/me/org/leave`（**成员自退**，spec org-member-selfservice S2）：
+    目标用户是**普通成员**，owner 门对成员恒 404；成员唯一的「自己的行」通道就是 me 面。
+    语义：软删 `org_members.status='removed'`（不硬删）+ 审计 `member_leave`（actor =
+    target = 本人）+ `invalidateOrgMembership`；actor 是 owner ⇒ 409（U1，事务前 + 事务内
+    二次判定），无 active 资格/重复 ⇒ 404。
+  护栏：`org_authz_boundary_test.go` 的 meRoot 前缀规则（tag 必须恰为 user + 必须进 user
+  生成包）+ `org_scope_fence_pg_test.go` 的 me 面计数门（4→5→**6**）。
 - **管理面组织列表的响应是信封**（`{items,total}`，spec org-admin-completeness S2）：
   `GET /api/admin/organizations` 从裸数组改为 `OrganizationList`，新增
   `search`（组织名 **或** 成员/owner 邮箱，`%`/`_` 已转义）/`status`（非法值 ⇒ **400**，

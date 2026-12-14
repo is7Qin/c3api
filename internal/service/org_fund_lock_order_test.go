@@ -102,6 +102,7 @@ var orgWriteEntryForms = map[string]string{
 	"AcceptInvitation":            "orgFundPolicyTx", // P4 接受邀请（落成员行）
 	"DeclineInvitation":           "orgFundPolicyTx", // P4 拒绝邀请
 	"expireOrgInvite":             "orgFundPolicyTx", // P4 惰性 expired 迁移（独立短事务）
+	"LeaveMyOrganization":         "orgFundPolicyTx", // S2 成员自退（软删 + member_leave 审计）
 
 	// —— 转账（P4）：transfer 形态（钱包先行；organizations 只由 repo 原语取 KEY SHARE）——
 	"TransferOrgFunds": "orgFundTransferTx",
@@ -481,6 +482,8 @@ func TestOrgFundEntryTxForms(t *testing.T) {
 		"AcceptInvitation":            "orgFundPolicyTx",
 		"DeclineInvitation":           "orgFundPolicyTx",
 		"expireOrgInvite":             "orgFundPolicyTx",
+		// S2 成员自退：动 org_members + 审计行 ⇒ 成员族形态（organizations 锚先行）。
+		"LeaveMyOrganization": "orgFundPolicyTx",
 		// P3 既有入口（回归护栏：表重写时不得丢）
 		"CreditOrgWallet":      "orgWalletWrite",
 		"UpdateOrgMemberFunds": "orgFundPolicyTx",

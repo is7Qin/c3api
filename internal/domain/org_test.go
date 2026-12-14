@@ -97,6 +97,9 @@ func TestOrgAuditActionVocabularyShape(t *testing.T) {
 		OrgAuditActionMemberFunds, OrgAuditActionBudgetReset, OrgAuditActionInviteCreate,
 		OrgAuditActionInviteRevoke, OrgAuditActionInviteAccept, OrgAuditActionOrgPatch,
 		OrgAuditActionOrgCreate,
+		// S2 成员自退（org-member-selfservice）：actor = target = 本人，与
+		// member_remove（owner 移除别人）语义不同，故是独立动作。
+		OrgAuditActionMemberLeave,
 	}
 	for _, a := range actions {
 		require.Truef(t, a.Valid(), "审计动作 %q 必须满足列的形状 CHECK（^[a-z_]{1,32}$）", a)

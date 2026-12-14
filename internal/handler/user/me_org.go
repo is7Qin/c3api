@@ -70,6 +70,24 @@ func (h *UserAPI) PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// PostUserMeOrgLeave 退出组织（普通成员自退；owner ⇒ 409）。
+//
+// 为什么在 user 面（identity-only，与创建同一条理由）：目标用户是**普通成员**，而
+// `/api/user/org/**` 整组 `RequireOrgOwner` 对成员恒 404；成员唯一的「自己的行」通道
+// 就是 `/api/user/me/*`。本层零判定（owner 409 / 无资格 404 全在 service）：本层只
+// 搬运 `currentUserID(r)`。
+func (h *UserAPI) PostUserMeOrgLeave(w http.ResponseWriter, r *http.Request) {
+	out, err := h.svc.LeaveMyOrganization(r.Context(), currentUserID(r))
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	httpface.WriteJSON(w, http.StatusOK, OrgMemberRemoval{
+		UserId: out.UserID,
+		Status: OrgMemberRemovalStatus(out.Status),
+	})
+}
+
 // GetUserMeInvitations 发给我的 pending 邀请（按登录邮箱匹配）。
 //
 // `id` 是会话面定位键（提示条按它 accept/decline），**不构成授权依据**：服务端拿 id 后

@@ -571,3 +571,120 @@ func TestPGOrgInviteByID(t *testing.T) {
 	require.Zero(t, orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionInviteAccept))-1,
 		"decline 不写 invite_accept 审计（与 token 路径同构）")
 }
+
+// ---------------------------------------------------------------------------
+// S2（org-member-selfservice）：成员**自退**
+//   A3 成功（软删 + member_leave 审计 + 授权快照失效）；owner ⇒ 409；
+//      非成员 ⇒ 404；重复 ⇒ 404；行保留可再激活；在途额度/流水不动
+// ---------------------------------------------------------------------------
+
+// TestPGOrgMemberLeave 成员自退（POST /api/user/me/org/leave）。
+//
+// 本用例钉住 spec §6 S2 的四条结论 + 两条「不做的事」：
+//   - 成功：`org_members.status='removed'`（**不硬删**）+ 审计 `member_leave`
+//     （actor = target = 本人）+ `invalidateOrgMembership`（Users 必须发：只发
+//     Multipliers 不会重载 membership 快照）；
+//   - owner ⇒ 409（**不**降级成 404：他是成员，只是这个动作不允许）；
+//   - 非成员 / 重复 ⇒ 404；
+//   - `spend_used_millis` 保留、行可被重新邀请再激活（软删是「退出」不是「注销」）。
+func TestPGOrgMemberLeave(t *testing.T) {
+	ctx := context.Background()
+	s, repos, conn := newOrgOwnerPGService(t)
+	f := newOwnerFixture(t, s, repos, "member-leave")
+
+	member := createOrgUser(t, repos, "leaver@example.com")
+	_, err := s.ReplaceOrgMembers(ctx, f.org.ID, f.owner.ID, []int64{f.owner.ID, member.ID})
+	require.NoError(t, err)
+
+	// 给成员一个「已用额度」与非零流水，用来证明自退**不清**它们。
+	_, err = conn.Exec(ctx, `UPDATE public.org_members SET spend_used_millis = 4242 WHERE org_id = $1 AND user_id = $2`,
+		f.org.ID, member.ID)
+	require.NoError(t, err)
+
+	// 失效面：成员集合变化必须发 Users（授权快照）+ Multipliers（政策/资金域）。
+	rec := &invRecorder{}
+	s.inv = rec
+
+	out, err := s.LeaveMyOrganization(ctx, member.ID)
+	require.NoError(t, err)
+	require.Equal(t, member.ID, out.UserID)
+	require.Equal(t, domain.OrgMembershipStatusRemoved, out.Status, "自退 = 软删（status=removed）")
+
+	// ① 行保留（不硬删）+ spend_used_millis 保留。
+	var (
+		status string
+		used   int64
+		rows   int64
+	)
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT status, spend_used_millis FROM public.org_members WHERE org_id = $1 AND user_id = $2`,
+		f.org.ID, member.ID).Scan(&status, &used))
+	require.Equal(t, "removed", status)
+	require.Equal(t, int64(4242), used, "已用额度保留（自退不是额度重置）")
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT count(*) FROM public.org_members WHERE org_id = $1 AND user_id = $2`,
+		f.org.ID, member.ID).Scan(&rows))
+	require.Equal(t, int64(1), rows, "行必须保留（历史与在途 org 结算行的归属锚）")
+
+	// ② 审计：member_leave，actor = target = 本人。
+	require.Equal(t, int64(1), orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionMemberLeave)))
+	var (
+		actor, target int64
+	)
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT actor_id, target_user_id FROM public.org_audit_log
+		  WHERE org_id = $1 AND action = $2`, f.org.ID, string(domain.OrgAuditActionMemberLeave)).
+		Scan(&actor, &target))
+	require.Equal(t, member.ID, actor, "自退的 actor 是本人")
+	require.Equal(t, member.ID, target, "自退的 target 也是本人（与 member_remove 的 owner→别人 不同）")
+	require.Zero(t, orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionMemberRemove)),
+		"不得复用 member_remove（否则审计分不清「被移除」与「自己走的」）")
+
+	// ③ 失效面：Users + Multipliers。
+	require.Equal(t, 1, rec.countKind("users"),
+		"自退必须发 inv.Users()（membership 快照随 Auth.Reload 刷新，否则退出的成员仍能过 OrgScope 到 auth-sync 周期）")
+	require.GreaterOrEqual(t, rec.countKind("multipliers"), 1)
+
+	// ④ 本人面立刻 404（无 active 资格）。
+	_, err = s.GetMyOrgMembership(ctx, member.ID)
+	require.ErrorIs(t, err, ErrNotFound)
+
+	// ⑤ 重复自退 ⇒ 404（幂等由「没有 active 行」表达，不是静默成功）。
+	_, err = s.LeaveMyOrganization(ctx, member.ID)
+	require.ErrorIs(t, err, ErrNotFound, "重复自退必须 404（无 active 资格）")
+
+	// ⑥ owner 自退 ⇒ 409（U1），且 owner 行仍是 active owner。
+	_, err = s.LeaveMyOrganization(ctx, f.owner.ID)
+	require.ErrorIs(t, err, ErrConflict, "owner 不能退出组织（所有权转让另立单）")
+	require.Contains(t, err.Error(), "owner cannot leave")
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT status FROM public.org_members WHERE org_id = $1 AND user_id = $2`,
+		f.org.ID, f.owner.ID).Scan(&status))
+	require.Equal(t, "active", status, "409 不得改 owner 行")
+	require.Zero(t, orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionMemberLeave))-1,
+		"owner 的 409 不得写 member_leave 审计")
+
+	// ⑦ 非成员 ⇒ 404（从未入组的人）。
+	outsider := createOrgUser(t, repos, "never-member@example.com")
+	_, err = s.LeaveMyOrganization(ctx, outsider.ID)
+	require.ErrorIs(t, err, ErrNotFound)
+
+	// ⑧ 软删可原地再激活：同一行重新 accept 邀请（role=member、active），created_at 不变。
+	var createdAt time.Time
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT created_at FROM public.org_members WHERE org_id = $1 AND user_id = $2`,
+		f.org.ID, member.ID).Scan(&createdAt))
+	seedInvite(t, repos, f.org.ID, "leaver@example.com", "token-rejoin", time.Now().Add(time.Hour))
+	accepted, err := s.AcceptInvitation(ctx, member.ID, 0, "token-rejoin")
+	require.NoError(t, err)
+	require.Equal(t, domain.OrgRoleMember, accepted.Role)
+	me, err := s.GetMyOrgMembership(ctx, member.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrgRoleMember, me.Role)
+	require.Equal(t, int64(4242), me.SpendUsedMillis, "再激活不改已用额度（软删不是清零）")
+	var createdAtAfter time.Time
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT created_at FROM public.org_members WHERE org_id = $1 AND user_id = $2`,
+		f.org.ID, member.ID).Scan(&createdAtAfter))
+	require.True(t, createdAt.Equal(createdAtAfter), "原地再激活保留 created_at（同一行）")
+}

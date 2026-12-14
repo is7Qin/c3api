@@ -227,6 +227,13 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   users`）；**不预锁 organizations**（钱包类事务先锁组织行会与结算车道反向成环）。
   `LockOrgOwner` 是写命令的事务内二次校验（非 owner = ErrNotFound ⇒ 404）；
   `RemoveOrgMember` 软删 + 审计、`AcceptOrgInviteMembership` removed 行原地再激活。
+  **成员自退是独立原语 `LeaveOrgMember`**（spec org-member-selfservice S2）：首语句
+  `LockOrganization` → `LockOrgMember` → `role='owner' ⇒ ErrConflict`（409，**不需要**
+  `LockOrgOwner`——actor 就是目标行本人）→ `UPDATE status='removed'` → 审计
+  `member_leave`（actor = target = 本人）。不复用 `RemoveOrgMember`：那个的 action 固定
+  `member_remove` 且要求 owner 复核，两件事混用会让审计分不清「被移除」与「自己走的」。
+  `ActiveOrgMembership(userID) → (orgID, role, ok)` 是它的前置读（带 org_id；契约投影
+  `GetMyOrgMembership` 按 K10 不含 org_id）。
   `balance_logs` 的 `org_transfer` 分录仍经 ent 构建器（`OrgRepo.client`，同一事务
   client）：列是 `character varying`，ent 侧枚举值必须与 `domain.BalanceLogSource`
   词表逐字一致。

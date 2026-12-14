@@ -173,13 +173,15 @@ func TestOrgScopeFenceSitesThroughRealServer(t *testing.T) {
 // 清单同样来自 openapi（tag user + 前缀 /api/user/me/），不手抄。
 //
 // 4 条 P4 本人面 + org-admin-completeness S1 的**自建组织**（`POST /api/user/me/org`）
-// = 5 条。S1 的落点门在 `org_authz_boundary_test.go` 的 meRoot 前缀规则里
-// （tag 必须恰为 user + 必须进 user 生成包）：误标成 org tag ⇒ 生成进 org 包 ⇒
-// 被整组 `RequireOrgOwner` 404，而对「还没有组织」的目标用户就是永久不可用。
+// + S2 的**成员自退**（`POST /api/user/me/org/leave`）= **6** 条。落点门在
+// `org_authz_boundary_test.go` 的 meRoot 前缀规则里（tag 必须恰为 user + 必须进 user
+// 生成包）：误标成 org tag ⇒ 生成进 org 包 ⇒ 被整组 `RequireOrgOwner` 404，而对
+// 「还没有组织」/「普通成员」的目标用户就是永久不可用。
 func TestMeScopeFenceUnauthenticatedIs401(t *testing.T) {
 	f := newOrgRouteFixture(t)
 	declared := openAPIRoutesWithTag(t, "user", "/api/user/me/")
-	require.Len(t, declared, 5, "spec §9.2 冻结 4 条 + S1 自建组织（POST /api/user/me/org）= 5 条 /api/user/me/* 端点")
+	require.Len(t, declared, 6,
+		"spec §9.2 冻结 4 条 + S1 自建组织（POST /api/user/me/org）+ S2 成员自退（POST /api/user/me/org/leave）= 6 条 /api/user/me/* 端点")
 	for _, site := range declared {
 		rec := f.do(t, site.method, concretePath(site.path), "", nil)
 		require.Equal(t, http.StatusUnauthorized, rec.Code,

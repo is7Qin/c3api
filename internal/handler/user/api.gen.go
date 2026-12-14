@@ -110,6 +110,11 @@ const (
 	OrderStatusPending OrderStatus = "pending"
 )
 
+// Defines values for OrgMemberRemovalStatus.
+const (
+	Removed OrgMemberRemovalStatus = "removed"
+)
+
 // Defines values for OrganizationStatus.
 const (
 	OrganizationStatusActive   OrganizationStatus = "active"
@@ -591,6 +596,16 @@ type MyOrgMembershipRole string
 
 // OrderStatus 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
 type OrderStatus string
+
+// OrgMemberRemoval defines model for OrgMemberRemoval.
+type OrgMemberRemoval struct {
+	// Status 软删后行仍在（保留历史与在途结算）
+	Status OrgMemberRemovalStatus `json:"status"`
+	UserId int64                  `json:"user_id"`
+}
+
+// OrgMemberRemovalStatus 软删后行仍在（保留历史与在途结算）
+type OrgMemberRemovalStatus string
 
 // OrgStatsDims 组织统计维度的可用性（P5）：前端据此显示/隐藏维度，不写死清单。
 type OrgStatsDims struct {
@@ -1402,6 +1417,9 @@ type ServerInterface interface {
 	// 自建组织（每个用户最多 1 个；创建者成为 owner）
 	// (POST /api/user/me/org)
 	PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request)
+	// 退出组织（普通成员自退；owner ⇒ 409）
+	// (POST /api/user/me/org/leave)
+	PostUserMeOrgLeave(w http.ResponseWriter, r *http.Request)
 	// 可见分组的可路由模型及其价格（只读快照投影；展示基底价与全部条件变体，最终价由用户按有效倍率自算）
 	// (GET /api/user/models)
 	GetUserModels(w http.ResponseWriter, r *http.Request)
@@ -1618,6 +1636,12 @@ func (_ Unimplemented) GetUserMeOrg(w http.ResponseWriter, r *http.Request) {
 // 自建组织（每个用户最多 1 个；创建者成为 owner）
 // (POST /api/user/me/org)
 func (_ Unimplemented) PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 退出组织（普通成员自退；owner ⇒ 409）
+// (POST /api/user/me/org/leave)
+func (_ Unimplemented) PostUserMeOrgLeave(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2324,6 +2348,20 @@ func (siw *ServerInterfaceWrapper) PostUserMeOrgCreate(w http.ResponseWriter, r 
 	handler.ServeHTTP(w, r)
 }
 
+// PostUserMeOrgLeave operation middleware
+func (siw *ServerInterfaceWrapper) PostUserMeOrgLeave(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostUserMeOrgLeave(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetUserModels operation middleware
 func (siw *ServerInterfaceWrapper) GetUserModels(w http.ResponseWriter, r *http.Request) {
 
@@ -2992,6 +3030,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/user/me/org", wrapper.PostUserMeOrgCreate)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/user/me/org/leave", wrapper.PostUserMeOrgLeave)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/models", wrapper.GetUserModels)

@@ -24,8 +24,9 @@
                        `org_scope_fence_pg_test.go` 以 openapi 为唯一事实源逐条对拍
                        （少注册/多注册都红）
 /api/user/*         → user.Router（register/login 公开，其余 RequireJWT；含 /api/user/me/* 本人面）
-                       `/api/user/me/*` = **5 条**（P4 的 4 条 + S1 的 POST /api/user/me/org
-                       自建组织）：为什么创建组织不能进 org tag，见 internal/handler/AGENTS.md
+                       `/api/user/me/*` = **6 条**（P4 的 4 条 + S1 的 POST /api/user/me/org
+                       自建组织 + S2 的 POST /api/user/me/org/leave 成员自退）：为什么这两个
+                       都不能进 org tag，见 internal/handler/AGENTS.md
 /api/payment/*      → 支付网关公开回调，**无鉴权**（网关不带 JWT）
 三个 AI 端点 + /healthz
 ```
