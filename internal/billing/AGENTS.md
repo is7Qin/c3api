@@ -40,7 +40,7 @@
   `SELECT id, balance FROM users` 的 2.1–8.2×），1M users 档 160–201ms（2.2–2.7×）；
   全部档位在刷新预算内（100k 档 <200ms = 10s 窗口的 2%、1M 档 <2s = 20%）⇒ **按设计
   关闭 C-5，不降级**（不对授信分量降频刷新，仍单 SQL / 单发布者 / 单视图 / 一个指针）。
-  跑法：`TEST_DATABASE_URL=<测试库> go test -tags walletplan ./internal/repository -run TestWalletPlanVerify -v -timeout 40m`
+  跑法：`TEST_DATABASE_URL=<测试库> go test -tags walletplan ./internal/repository -run TestWalletPlanVerify -count=1 -v -timeout 40m`
   （`internal/repository/wallet_plan_verify_test.go`；谓词单一来源的 CI 门是
   `repository` 包的 `TestActiveGrantPredicateSingleSource`）。档位数字与 C-1/A11 事实见
   `internal/repository/AGENTS.md` 的「钱包装载与授信谓词」节。
