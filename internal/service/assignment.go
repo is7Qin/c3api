@@ -26,7 +26,8 @@ import (
 // → 400）。返回生效的 user_ids 列表 + 该组各授予用户的 post-state 倍率
 // （user_ids 全量，nil = 未设置；response 回显用）。
 // 授予/倍率变更影响计费倍率快照 → Multipliers() 定向刷新（assignment 倍率
-// 变更不依赖全量 Reload）。
+// 变更不依赖全量 Reload）；授予集合本身是**组资格**判据输入（直接授予）→
+// 本地 inv.Keys()（auth 快照全量 Reload）+ publish{Keys:true} 远端。
 func (s *Service) SetGroupAssignments(ctx context.Context, groupID int64, userIDs []int64, mults map[int64]*int) ([]int64, map[int64]*int, error) {
 	if _, err := s.getGroupLive(ctx, groupID); err != nil {
 		return nil, nil, err
@@ -64,8 +65,12 @@ func (s *Service) SetGroupAssignments(ctx context.Context, groupID int64, userID
 	if err != nil {
 		return nil, nil, err
 	}
+	// 组授予变化同时改变**组资格**判据（直接授予；未被授予的私有组 key 会
+	// 变 403 / 被撤销的会变 403）⇒ 本地 auth 快照全量 Reload（Keys）+ 远端
+	// broadcast；倍率快照照旧刷新，一条 NOTIFY 合并两个位。
 	s.inv.Multipliers()
-	s.publish(ctx, notify.Change{Multipliers: true})
+	s.inv.Keys()
+	s.publish(ctx, notify.Change{Multipliers: true, Keys: true})
 	s.log.Info("group assignments set", logx.Int64("group_id", groupID), logx.Int64("count", int64(len(userIDs))))
 	return userIDs, post, nil
 }

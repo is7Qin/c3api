@@ -109,12 +109,16 @@ func (s *Service) UpdateGroup(ctx context.Context, g *domain.Group) (*domain.Gro
 	if err != nil {
 		return nil, mapRepoErr(err) // 改名撞已有 name → ErrConflict（409）
 	}
-	// 组倍率矩阵：倍率变更 → 余额倍率快照定向刷新（名字/可见性变更不触发
-	// 任何快照，此处保守一并标记——去抖窗口内一次小表单查，可忽略）。
-	// Keys：组更新（含 protocol_convert 变更）→ 旧 key 的 auth 快照全量 Reload
-	// 即时收敛（姊妹路径；CreateGroup 不加——组创建时无 key，Keys reload
-	// 空转，组创建后建 key 的即时性由增量注册保证）。
+	// 组倍率矩阵：倍率变更 → 余额倍率快照定向刷新（此处保守一并标记——去抖
+	// 窗口内一次小表单查，可忽略）。
+	// Keys：组更新（含 protocol_convert 与 **visibility** 变更——转 private 会
+	// 让组内未授予的 key 变 403、转 public 让全部 key 恢复）→ 旧 key 的 auth
+	// 快照全量 Reload 即时收敛：**本地** inv.Keys()（NOTIFY 自播被跳过，只
+	// publish 不生效）+ 远端 publish{Keys:true}（姊妹路径；CreateGroup 不加——
+	// 组创建时无 key，Keys reload 空转，组创建后建 key 的即时性由增量注册
+	// 保证）。
 	s.inv.Multipliers()
+	s.inv.Keys()
 	s.publish(ctx, notify.Change{Multipliers: true, Keys: true})
 	return updated, nil
 }
@@ -221,7 +225,10 @@ func (s *Service) DeleteGroupsBatch(ctx context.Context, ids []int64) error {
 }
 
 // UpdateGroupsBatch 批量更新组（仅 name/visibility——GroupPatch 无倍率字段，
-// 不触发任何快照重载；倍率批量变更走单组 UpdateGroup）。
+// 不触发倍率快照重载；倍率批量变更走单组 UpdateGroup）。
+// 可见性变更改变**组资格**判据（public ↔ private）⇒ 本地 inv.Keys() +
+// publish{Keys:true}；name-only 仍零失效（既有门 invalidator_test /
+// service_test 钉住）。
 func (s *Service) UpdateGroupsBatch(ctx context.Context, ids []int64, p inputmodel.GroupPatch) error {
 	if err := validateIDs(ids); err != nil {
 		return err
@@ -232,7 +239,14 @@ func (s *Service) UpdateGroupsBatch(ctx context.Context, ids []int64, p inputmod
 	if p.Visibility != nil && !p.Visibility.Valid() {
 		return ErrInvalidInput
 	}
-	return mapRepoErr(s.store.UpdateGroupsBatch(ctx, ids, p))
+	if err := mapRepoErr(s.store.UpdateGroupsBatch(ctx, ids, p)); err != nil {
+		return err
+	}
+	if p.Visibility != nil {
+		s.inv.Keys()
+		s.publish(ctx, notify.Change{Keys: true})
+	}
+	return nil
 }
 
 // convertCapability 能力查询的间接层（测试可替换）：闸门是"未 GA 方向不许配置"，

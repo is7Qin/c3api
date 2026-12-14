@@ -214,9 +214,13 @@ func (d *Debouncer) Clients() { d.mark(KindClients, nil) }
 // EffectiveMultiplier 陈旧 ≤10s 不可接受）。
 func (d *Debouncer) Multipliers() { d.mark(KindMultipliers, nil) }
 
-// Keys key CRUD（创建/轮换/删除/改额度 多实例 key 缺口）：auth 快照全量
-// Reload（v1 不做增量定向——现状 auth 增量 Upsert/Delete 是单实例语义；多实例
-// 其余实例的陈旧快照需全量覆盖）。供 notify Dispatcher 远端变更转发。
+// Keys key CRUD（创建/轮换/删除/改额度 多实例 key 缺口）与**组资格判据输入
+// 的变化**（组授予/组可见性/组织停用等，spec group-entitlement）：auth 快照
+// 全量 Reload（v1 不做增量定向——现状 auth 增量 Upsert/Delete 是单实例语义；
+// 多实例其余实例的陈旧快照需全量覆盖；组资格由 `LoadKeys` 装载期算好，所以
+// 判据输入的写路径也只能靠整份 Reload 收敛）。**本地写路径也直接调用本方法**
+// （NOTIFY 自播被跳过，只 publish 远端不生效）；notify Dispatcher 远端变更
+// 转发也走它。
 func (d *Debouncer) Keys() { d.mark(KindKeys, nil) }
 
 // Rules 规则表变更（规则 CRUD）：规则表全量重载（重载清窗口计数——全实例

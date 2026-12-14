@@ -235,7 +235,19 @@ func (s *Service) PatchOrganization(ctx context.Context, id int64, name *string,
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	s.invalidateOrgPolicy(ctx)
+	if status != nil {
+		// kill switch 改变组织授予的活性 ⇒ 其成员的**组资格**判据随之变化：
+		// 本地 auth 快照全量 Reload（Keys）+ 远端 broadcast；倍率权益同源 ⇒
+		// Multipliers 保留。**一条** NOTIFY 合并两个位（不走
+		// invalidateOrgPolicy——那条只有 Multipliers，且 name-only 仍走它）。
+		s.inv.Multipliers()
+		s.inv.Keys()
+		s.publish(ctx, notify.Change{Multipliers: true, Keys: true})
+	} else {
+		// name-only（上面已确保 name != nil）：不改变任何判据输入（Multipliers
+		// 照旧标记，Keys 不发）。
+		s.invalidateOrgPolicy(ctx)
+	}
 	s.log.Info("organization patched", logx.Int64("id", id),
 		logx.String("status", string(patched.Status)))
 	return patched, nil
@@ -302,7 +314,13 @@ func (s *Service) ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, a
 	if txErr != nil {
 		return nil, mapOrgWriteErr(txErr)
 	}
-	s.invalidateOrgPolicy(ctx)
+	// 组织授予变化改变其 active 成员的**组资格**判据（组织授予分支）：本地
+	// auth 快照全量 Reload（Keys）+ 远端 broadcast；倍率快照照旧刷新（一条
+	// NOTIFY 合并两个位）。**不能**发 Users——成员集合未变（既有门
+	// org_membership_invalidation_test 钉住「授予替换不触发 Users」）。
+	s.inv.Multipliers()
+	s.inv.Keys()
+	s.publish(ctx, notify.Change{Multipliers: true, Keys: true})
 	s.log.Info("organization group assignments set", logx.Int64("org_id", orgID),
 		logx.Int64("count", int64(len(want))))
 	return post, nil
@@ -402,8 +420,11 @@ func (s *Service) normalizeOrgAssignments(ctx context.Context, assigns []*domain
 	return out, nil
 }
 
-// invalidateOrgPolicy 政策写后的失效（唯一通路，逐字照 SetGroupAssignments）：
-// 本地去抖 + NOTIFY 广播同一份 KindMultipliers。
+// invalidateOrgPolicy 政策写后的失效（**仅**不改变组资格的写路径：建组织与
+// PatchOrganization 的 name-only；逐字照 SetGroupAssignments 的 Multipliers
+// 半份）：本地去抖 + NOTIFY 广播同一份 KindMultipliers。改变组资格判据输入的
+// 写路径（PatchOrganization(status) / ReplaceOrgGroupAssignments）显式发
+// Multipliers + Keys 两个位（本地 inv.Keys() + publish{Multipliers, Keys}）。
 func (s *Service) invalidateOrgPolicy(ctx context.Context) {
 	s.inv.Multipliers()
 	s.publish(ctx, notify.Change{Multipliers: true})

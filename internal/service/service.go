@@ -452,8 +452,11 @@ type StatStore interface {
 // Invalidator 管理面变更的去抖定向失效回调（接线矩阵）：
 // service 各 CRUD 在变更落库成功后调用对应方法；实现 = invalidate.Debouncer
 // （去抖窗口合并 + 单 goroutine 串行执行 + 按矩阵定向重载，main 装配）。
-// key/pricing 变更不走此接口（auth 增量 Upsert/Delete / 内部 reloadPricing，
-// 已轻量）。Mark 路径零锁零 DB，不阻塞任何调用方。
+// pricing 变更不走此接口（内部 reloadPricing，已轻量）；key **写路径**自身也不
+// 走（auth 增量 Upsert/Delete）——但改变组资格判据输入的写路径需要整份 auth
+// 快照重载（`Keys()`）：组资格由 `LoadKeys` 装载期算好，增量 Upsert 只更新被
+// 改的那把 key，撤销授予/组转 private/组织停用/组软删/批量改组影响的是**别的
+// key**（同组其他用户）。Mark 路径零锁零 DB，不阻塞任何调用方。
 type Invalidator interface {
 	// Users 用户 CRUD（含创建）与用户余额变更（含 Redeem）：auth + 余额快照
 	// 全量 Reload（去抖窗口内合并；新用户必须即刻进余额快照
@@ -469,6 +472,14 @@ type Invalidator interface {
 	// 删除与 group_assignment CRUD——新倍率须即刻进快照）：余额倍率快照定向
 	// 刷新（EffectiveMultiplier 陈旧 ≤10s 不可接受）。
 	Multipliers()
+	// Keys 组资格判据输入的变化（spec group-entitlement）：auth 快照**全量**
+	// Reload（`LoadKeys` 重算 `KeyMeta.GroupEntitled`）。六个写路径各调一次
+	// 本地 `inv.Keys()` 并同时 `publish(Change{Keys:true})` 广播远端（NOTIFY
+	// 自播被跳过，只 publish 本地不生效）：SetGroupAssignments / SetUserGroups /
+	// PatchOrganization(status) / ReplaceOrgGroupAssignments / UpdateGroup /
+	// UpdateGroupsBatch(visibility)。时效上界 = 去抖窗口 + 一次 Auth.Reload
+	// （兜底 auth-sync 60s），不承诺固定毫秒数。
+	Keys()
 	// Settings settings 变更（UpdateSetting）：scope 声明方（auth）快照重载
 	// （gate 预算按新 N 重算；≤200ms 去抖窗口与其余 Kind 一致）；settings
 	// 快照由 UpdateSetting 自身同步刷新后才 mark（顺序不变量：快照刷新
@@ -483,6 +494,7 @@ func (NopInvalidator) Users()                 {}
 func (NopInvalidator) Templates()             {}
 func (NopInvalidator) Accounts([]int64, bool) {}
 func (NopInvalidator) Multipliers()           {}
+func (NopInvalidator) Keys()                  {}
 func (NopInvalidator) Settings()              {}
 
 // RuleReloader 由 rule.RuleEngine 实现：规则 CRUD 后全量重载（invalidate 钩子）。

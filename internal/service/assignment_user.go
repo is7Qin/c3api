@@ -156,8 +156,11 @@ func (s *Service) SetUserGroups(ctx context.Context, userID int64, groupIDs []in
 	if err != nil {
 		return nil, nil, err
 	}
+	// 授予集合变化同时改变组资格判据（直接授予）→ 本地 auth 快照全量
+	// Reload（Keys）+ 远端 Keys:true；倍率快照照旧刷新（一条 NOTIFY 合并两位）。
 	s.inv.Multipliers()
-	s.publish(ctx, notify.Change{Multipliers: true}) // 倍率/授予变更跨实例传播（组维度写路径已有，用户维度写补齐）
+	s.inv.Keys()
+	s.publish(ctx, notify.Change{Multipliers: true, Keys: true}) // 倍率/授予变更跨实例传播（组维度写路径已有，用户维度写补齐）
 	s.log.Info("user groups set", logx.Int64("user_id", userID), logx.Int64("count", int64(len(groupIDs))))
 	return groupIDs, post, nil
 }

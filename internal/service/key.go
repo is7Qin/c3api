@@ -60,8 +60,9 @@ func (s *Service) CreateKey(ctx context.Context, userID int64, name string, grou
 	if err != nil {
 		return nil, mapRepoErr(err) // key_raw 唯一冲突 → ErrConflict（409）
 	}
-	created.GroupName = g.Name                // 写路径行无组边（CreateKey 不做 eager-load）——显式回填组名
-	s.upsertKeyMetaInMemory(created, user, g) // 写后注册纯内存（不可失败）
+	created.GroupName = g.Name // 写路径行无组边（CreateKey 不做 eager-load）——显式回填组名
+	// 组资格快照值：checkGroupEligible 已过 ⇒ true（不再读库）。
+	s.upsertKeyMetaInMemory(created, user, g, true) // 写后注册纯内存（不可失败）
 	// key 创建是多实例缺口（不进 invalidate）：其余实例鉴权快照需全量
 	// Reload 覆盖（v1 不做增量定向）。
 	s.publish(ctx, notify.Change{Keys: true})
@@ -69,38 +70,62 @@ func (s *Service) CreateKey(ctx context.Context, userID int64, name string, grou
 	return created, nil
 }
 
+// groupEntitled 组资格判据的**唯一 Go 实现**（与 repository.KeyRepo.LoadKeys
+// 的装载期折叠同一句话）：组存在且未软删 &&（visibility=public || 直接授予
+// 命中 || active 组织授予命中；语义 A：组织授予的私有组对成员可用；组织
+// disabled / 成员非 active ⇒ 授予不算）。组软删 ⇒ false（即使已授予）；
+// g == nil（缺失）⇒ false。**零值 = 拒绝（fail-closed）**的快照值由调用方写出。
+// 服务侧两个消费面共用本实现：建 key/改组的可选性校验（checkGroupEligible）
+// 与本实例写路径的快照生产者（upsertKeyMetaInMemory 的三个调用点）。
+// 将来订阅授予分支：在 public 判定之后、直接授予之前加一段（与
+// repository 的 LoadKeys 同位置留位）。
+func (s *Service) groupEntitled(ctx context.Context, userID int64, g *domain.Group) (bool, error) {
+	if g == nil || g.DeletedAt != nil {
+		return false, nil // 软删组/缺失组：即使有授予记录也不授权
+	}
+	if g.Visibility == domain.GroupVisibilityPublic {
+		return true, nil
+	}
+	// 将来：订阅授予分支（此处与 LoadKeys 同位置）。
+	assignments, err := s.store.ListAssignmentsByUser(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	for _, a := range assignments {
+		if a.GroupID == g.ID {
+			return true, nil
+		}
+	}
+	orgGrants, err := s.store.ListOrgGrantsForUser(ctx, userID)
+	if err != nil {
+		return false, mapRepoErr(err)
+	}
+	for _, grant := range orgGrants {
+		if grant.GroupID == g.ID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // checkGroupEligible 组可选性：组必须存在且未软删（缺失/软删 → 404——软删
 // 组不可建孤儿 key）；private 组须有授予记录**或**由该用户的 active 组织授予
 // （语义 A：组织授予的私有组对成员可用；组织 disabled ⇒ 授予不算），都无 →
-// 400（防越权使用专属容量池）。返回组本身（getGroupLive 已加载——
-// ProtocolConverts 预取零额外查询）。
+// 400（防越权使用专属容量池）。判据本身只此一处：groupEntitled（唯一 Go
+// 实现）。返回组本身（getGroupLive 已加载——ProtocolConverts 预取零额外查询）。
 func (s *Service) checkGroupEligible(ctx context.Context, userID, groupID int64) (*domain.Group, error) {
 	g, err := s.getGroupLive(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
-	if g.Visibility == domain.GroupVisibilityPublic {
-		return g, nil
-	}
-	assignments, err := s.store.ListAssignmentsByUser(ctx, userID)
+	entitled, err := s.groupEntitled(ctx, userID, g)
 	if err != nil {
 		return nil, err
 	}
-	for _, a := range assignments {
-		if a.GroupID == groupID {
-			return g, nil
-		}
+	if !entitled {
+		return nil, ErrGroupNotEligible
 	}
-	orgGrants, err := s.store.ListOrgGrantsForUser(ctx, userID)
-	if err != nil {
-		return nil, mapRepoErr(err)
-	}
-	for _, grant := range orgGrants {
-		if grant.GroupID == groupID {
-			return g, nil
-		}
-	}
-	return nil, ErrGroupNotEligible
+	return g, nil
 }
 
 // ListAdminKeys 管理端全量 key 列表（/api/admin/keys，spec 2026-08-16）：全量
@@ -186,15 +211,28 @@ func (s *Service) UpdateKey(ctx context.Context, userID, keyID int64, name *stri
 		}
 		user = u
 	}
+	// 组资格快照值（写库前算好——失败 → 更新零发生）：变更组 ⇒
+	// checkGroupEligible 已过（true，不再读库）；未改组 ⇒ groupEntitled（**不得**
+	// 改调 checkGroupEligible——老的非授权 key 仅改名/改额度/改上限时不能 400，
+	// 只把当前资格 false/true 写进快照）。s.keys == nil 时不写快照 → 跳过这次
+	// 额外 DB 读（与上面 GetUser 守卫同款）。
+	var entitled bool
+	if s.keys != nil {
+		if groupID != nil && *groupID != cur.GroupID {
+			entitled = true
+		} else if entitled, err = s.groupEntitled(ctx, userID, g); err != nil {
+			return nil, err
+		}
+	}
 	updated, err := s.store.UpdateKey(ctx, &repository.KeyPatch{
 		ID: keyID, Name: name, Status: status, MaxConcurrency: maxConcurrency, Quota: quota, GroupID: groupID,
 	})
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	updated.GroupName = g.Name                // 写路径行无组边——显式回填组名（改组后回显新组名）
-	s.upsertKeyMetaInMemory(updated, user, g) // 写后注册纯内存（不可失败）
-	s.publish(ctx, notify.Change{Keys: true}) // 改额度/状态/组 → 全实例 auth 快照全量 Reload
+	updated.GroupName = g.Name                          // 写路径行无组边——显式回填组名（改组后回显新组名）
+	s.upsertKeyMetaInMemory(updated, user, g, entitled) // 写后注册纯内存（不可失败）
+	s.publish(ctx, notify.Change{Keys: true})           // 改额度/状态/组 → 全实例 auth 快照全量 Reload
 	return updated, nil
 }
 
@@ -222,6 +260,15 @@ func (s *Service) RotateKey(ctx context.Context, userID, keyID int64) (*domain.K
 	if err != nil {
 		return nil, err
 	}
+	// 组资格快照值（写库前算好——失败 → 轮换零发生）：复用 groupEntitled（与
+	// LoadKeys 同判据；非授权 key 轮换不拒绝，只写 false 进快照）。s.keys == nil
+	// 时不写快照 → 跳过这次额外 DB 读。
+	var entitled bool
+	if s.keys != nil {
+		if entitled, err = s.groupEntitled(ctx, userID, g); err != nil {
+			return nil, err
+		}
+	}
 	raw := cryptox.NewGroupKey()
 	updated, err := s.store.RotateKey(ctx, keyID, raw)
 	if err != nil {
@@ -230,7 +277,7 @@ func (s *Service) RotateKey(ctx context.Context, userID, keyID int64) (*domain.K
 	updated.GroupName = g.Name // 写路径行无组边——显式回填组名（明文/组名均回显）
 	if s.keys != nil {
 		s.keys.Delete(cur.KeyRaw)
-		s.upsertKeyMetaInMemory(updated, user, g) // 写后注册纯内存（不可失败）
+		s.upsertKeyMetaInMemory(updated, user, g, entitled) // 写后注册纯内存（不可失败）
 	}
 	s.publish(ctx, notify.Change{Keys: true}) // 轮换 = 旧明文失效 + 新明文注册 → 全量覆盖
 	s.log.Info("key rotated", logx.Int64("id", keyID), logx.Int64("user_id", userID))
@@ -277,13 +324,17 @@ func (s *Service) ownedKey(ctx context.Context, userID, keyID int64) (*domain.Ke
 // RotateKey 的用户门禁字段已写库前预取——调用方保证 s.keys != nil 时 u 非 nil；
 // g 同上（组配置预取与全量路径 LoadKeys 的 WithGroup 同源：ProtocolConverts 与
 // ServiceTierForce.Compile() 都从该组对象派生，写后注册不可失败）。
-func (s *Service) upsertKeyMetaInMemory(k *domain.Key, u *domain.User, g *domain.Group) {
+// entitled 是组资格快照值（KeyMeta.GroupEntitled）：判据唯一在 groupEntitled /
+// checkGroupEligible，调用点算好再传入（**不**在这里再发 DB 读——写后注册必须
+// 不可失败）；s.keys == nil 时调用点跳过该读。
+func (s *Service) upsertKeyMetaInMemory(k *domain.Key, u *domain.User, g *domain.Group, entitled bool) {
 	if s.keys == nil {
 		return
 	}
 	meta := domain.KeyMeta{
 		KeyID: k.ID, UserID: k.UserID, GroupID: k.GroupID,
-		KeyStatus: k.Status, KeyMaxConc: k.MaxConcurrency,
+		GroupEntitled: entitled,
+		KeyStatus:     k.Status, KeyMaxConc: k.MaxConcurrency,
 		HasQuota: k.HasQuota(), Quota: k.Quota, QuotaUsed: k.QuotaUsed,
 		UserStatus: u.Status, UserMaxConc: u.MaxConcurrency,
 		ProtocolConverts: g.ProtocolConverts,

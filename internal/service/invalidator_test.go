@@ -17,7 +17,7 @@ import (
 
 // invCall 一次 Invalidator 调用记录。
 type invCall struct {
-	kind string // users / templates / accounts / multipliers / settings
+	kind string // users / templates / accounts / multipliers / keys / settings
 	gids []int64
 	key  bool
 }
@@ -36,6 +36,9 @@ func (r *invRecorder) Users()     { r.record("users", nil, false) }
 func (r *invRecorder) Templates() { r.record("templates", nil, false) }
 func (r *invRecorder) Multipliers() {
 	r.record("multipliers", nil, false)
+}
+func (r *invRecorder) Keys() {
+	r.record("keys", nil, false)
 }
 func (r *invRecorder) Settings() {
 	r.record("settings", nil, false)
