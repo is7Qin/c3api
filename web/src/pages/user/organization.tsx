@@ -26,6 +26,11 @@
 //   ③ ledger/transfers 是 `limit` + `offset` **真分页**（S3.1 起；响应仍是数组、不带
 //      total ⇒ 「本页不满 limit」即末页，与审计/成员表同口径，不伪造页码或总数）。
 //
+// owner 面查询（`/org*` 的 7 个主查询 + TransferDialog 成员候选 `targetQ`）带
+// `retry: ownerOrgRetry` + `retryDelay: OWNER_ORG_RETRY_DELAY`：成员资格变更后 auth 快照
+// 经 invalidate 去抖 ~200ms 才重载，窗口期内的 owner 面 404 是**瞬态**（S6）。`meQ` 的
+// `/me/org` 404 是「无组织」空态、`capsQ` 不是 org 面，两者**不得**带重试。
+//
 // 进度条形态**不复用** keys.tsx 的纯文本（用户明确要进度条）；组件用
 // `components/ui/progress`（@base-ui/react 底座，已装依赖，不是新抽象）。
 // 纯逻辑（三态/百分比/剩余/超额）在 `lib/org-budget.ts`，用例在 `org-budget.test.ts`。
@@ -50,6 +55,7 @@ import {
   ORG_OWNER_CANDIDATE_LIMIT,
   ORG_ROSTER_LIMIT_DEFAULT,
   ORG_ROSTER_PAGE_SIZES,
+  OWNER_ORG_RETRY_DELAY,
   memberFundsBody,
   memberFundsProblem,
   nextTransferKeyState,
@@ -58,6 +64,7 @@ import {
   orgLedgerNextOffset,
   orgLedgerPrevOffset,
   orgLedgerWindow,
+  ownerOrgRetry,
   resetTransferKeyState,
   transferBody,
   transferProblem,
@@ -387,8 +394,18 @@ function MemberBudgetCard({ me }: { me: MyOrgMembership }) {
 function OwnerOverview() {
   const { t } = useTranslation()
   const qc = useQueryClient()
-  const summaryQ = useQuery({ queryKey: ['user', 'org', 'summary'], queryFn: () => userApi.getUserOrgSummary() })
-  const reconQ = useQuery({ queryKey: ['user', 'org', 'reconciliation'], queryFn: () => userApi.getUserOrgReconciliation() })
+  const summaryQ = useQuery({
+    queryKey: ['user', 'org', 'summary'],
+    queryFn: () => userApi.getUserOrgSummary(),
+    retry: ownerOrgRetry,
+    retryDelay: OWNER_ORG_RETRY_DELAY,
+  })
+  const reconQ = useQuery({
+    queryKey: ['user', 'org', 'reconciliation'],
+    queryFn: () => userApi.getUserOrgReconciliation(),
+    retry: ownerOrgRetry,
+    retryDelay: OWNER_ORG_RETRY_DELAY,
+  })
 
   const [renameOpen, setRenameOpen] = useState(false)
   const [transferOpen, setTransferOpen] = useState(false)
@@ -529,6 +546,8 @@ function MembersSection() {
   const membersQ = useQuery({
     queryKey: ['user', 'org', 'members', { ...window, q: query }],
     queryFn: () => userApi.listUserOrgMembers({ ...window, q: query || undefined }),
+    retry: ownerOrgRetry,
+    retryDelay: OWNER_ORG_RETRY_DELAY,
   })
   const rows = membersQ.data?.members ?? []
 
@@ -827,7 +846,12 @@ function MemberFundsDialog({
 function InvitesSection() {
   const { t } = useTranslation()
   const qc = useQueryClient()
-  const invitesQ = useQuery({ queryKey: ['user', 'org', 'invites'], queryFn: () => userApi.listUserOrgInvites() })
+  const invitesQ = useQuery({
+    queryKey: ['user', 'org', 'invites'],
+    queryFn: () => userApi.listUserOrgInvites(),
+    retry: ownerOrgRetry,
+    retryDelay: OWNER_ORG_RETRY_DELAY,
+  })
   const rows = invitesQ.data?.invites ?? []
 
   const [email, setEmail] = useState('')
@@ -1015,6 +1039,8 @@ function TransferDialog({ onClose }: { onClose: () => void }) {
     enabled: draft.direction === 'out',
     staleTime: 60_000,
     select: r => r.members.flatMap(m => [{ id: m.user_id, label: m.email }]),
+    retry: ownerOrgRetry,
+    retryDelay: OWNER_ORG_RETRY_DELAY,
   })
 
   const transferMut = useMutation({
@@ -1151,6 +1177,8 @@ function LedgerSection() {
   const ledgerQ = useQuery({
     queryKey: ['user', 'org', 'ledger', window],
     queryFn: () => userApi.getUserOrgLedger(window),
+    retry: ownerOrgRetry,
+    retryDelay: OWNER_ORG_RETRY_DELAY,
   })
   const rows = ledgerQ.data?.entries ?? []
   // 末页信号：本页行数 < limit（没有 total 可用，这是服务端契约给出的唯一判据）。
@@ -1264,6 +1292,8 @@ function AuditSection() {
   const auditQ = useQuery({
     queryKey: ['user', 'org', 'audit', window],
     queryFn: () => userApi.getUserOrgAudit(window),
+    retry: ownerOrgRetry,
+    retryDelay: OWNER_ORG_RETRY_DELAY,
   })
   const rows = auditQ.data?.entries ?? []
   // 末页信号：本页行数 < limit（没有 total 可用，这是服务端契约给出的唯一判据）。
@@ -1372,6 +1402,8 @@ function OwnerUsageAndReconciliation() {
     queryKey: ['user', 'org', 'usage', { days: usageDays }],
     queryFn: () => userApi.getUserOrgUsage({ days: usageDays }),
     enabled: capsQ.isSuccess,
+    retry: ownerOrgRetry,
+    retryDelay: OWNER_ORG_RETRY_DELAY,
   })
 
   return (

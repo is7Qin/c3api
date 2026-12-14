@@ -19,6 +19,7 @@ import {
   ORG_LEDGER_LIMIT_OPTIONS,
   ORG_ROSTER_PAGE_SIZES,
   ORG_TRANSFER_DIRECTIONS,
+  OWNER_ORG_RETRY_DELAY,
   memberFundsBody,
   memberFundsProblem,
   nextTransferKeyState,
@@ -28,6 +29,7 @@ import {
   orgLedgerNextOffset,
   orgLedgerPrevOffset,
   orgLedgerWindow,
+  ownerOrgRetry,
   resetTransferKeyState,
   transferAmountUnits,
   transferBody,
@@ -236,5 +238,41 @@ describe('窗口参数与审计词表', () => {
     assert.equal(orgAuditActionLabelKey('future_action'), 'user.organization.audit.action.other')
     // 原型链上的名字不得被当成词表命中
     assert.equal(orgAuditActionKnown('toString'), false)
+  })
+})
+
+// A13（spec org-member-selfservice S6）：owner 面查询的 404 瞬态重试判据。
+// 页面形状（哪些 useQuery 挂 retry/retryDelay）在 `lib/org-pages.test.ts` 的 A13 形状门；
+// 这里钉住纯函数本身：只重试 404 且失败次数未达上限，其它错误/形状一律不重试。
+describe('owner 面 404 瞬态重试（A13）', () => {
+  it('status=404 且 failureCount<4 ⇒ true；failureCount 达 4 ⇒ false', () => {
+    const notFound = { status: 404 }
+    for (const n of [0, 1, 2, 3]) {
+      assert.equal(ownerOrgRetry(n, notFound), true, `404 + failureCount=${n} 必须重试（invalidate 去抖窗口内的瞬态 404）`)
+    }
+    assert.equal(ownerOrgRetry(4, notFound), false, '失败 4 次后必须停止重试（不无限重试）')
+    assert.equal(ownerOrgRetry(5, notFound), false)
+  })
+
+  it('非 404 / 空 / 非对象 / 非数字状态一律不重试', () => {
+    const errors: unknown[] = [
+      { status: 500 },
+      { status: 401 },
+      { status: 403 },
+      { status: 409 },
+      { status: '404' },
+      {},
+      null,
+      undefined,
+      '404',
+      404,
+      new Error('boom'),
+    ]
+    for (const err of errors) {
+      assert.equal(ownerOrgRetry(0, err), false, `非 404 错误不得重试：${String(err)}`)
+    }
+    // 鸭子类型：不要求是 ApiError 实例（lib 层不 import @/），任何 { status } 对象都成立
+    assert.equal(ownerOrgRetry(0, new (class { status = 404 })()), true)
+    assert.equal(OWNER_ORG_RETRY_DELAY, 250, '重试间隔 250ms 必须覆盖 invalidate 去抖 ~200ms 的窗口')
   })
 })

@@ -17,9 +17,11 @@
 //      0 = 不限、> 0 = 上限；写 0 时服务端同时清零已用额）；
 //   ④ 分页窗口（roster/audit 与 ledger/transfers 都是 limit + offset 真分页；后两者响应
 //      不带 total ⇒ 「本页不满 limit」即末页，装配与末页判据在 ④ 统一）；
-//   ⑤ 审计动作词表 → i18n 键（词表收敛在 Go 的 `domain.OrgAuditAction*`，前端只做展示映射）。
+//   ⑤ 审计动作词表 → i18n 键（词表收敛在 Go 的 `domain.OrgAuditAction*`，前端只做展示映射）；
+//   ⑥ owner 面查询的 **404 瞬态重试**判据（成员资格变更后 auth 快照经 invalidate 去抖
+//      ~200ms 才重载，窗口期内 `/api/user/org*` 返回 404；只重试 owner 面的 404）。
 //
-// 页面只做渲染与交互；`node --test`（`org-owner.test.ts`）钉住 ①②③④⑤。
+// 页面只做渲染与交互；`node --test`（`org-owner.test.ts`）钉住 ①②③④⑤⑥。
 
 import { parseQuotaUSD } from '../components/fmt.ts'
 import { clampPageWindow } from './org-admin.ts'
@@ -226,3 +228,22 @@ export const orgAuditActionLabelKey = (action: string): OrgAuditActionLabelKey =
 // orgAuditActionKnown 只有测试与「未知动作」标记用：判断词表是否收录该动作。
 export const orgAuditActionKnown = (action: string): boolean =>
   Object.prototype.hasOwnProperty.call(ORG_AUDIT_ACTION_LABELS, action)
+
+// —— ⑥ owner 面查询的 404 瞬态重试（spec org-member-selfservice S6 / A13）——
+
+// 成员资格变更（建组织 / 接受邀请等）后，后端 auth 快照经 invalidate 去抖（约 200ms，
+// `internal/invalidate` 的 `DefaultWindow`）才重载；前端 mutation 成功后**立刻**失效并重取
+// owner 面查询 ⇒ 窗口期内 `GET /api/user/org*` 是 404，react-query 缺省 `retry: 0` 会把
+// 404 缓存成错误态直到手动刷新。只给 **owner 面**（路径 `/org*` 的 7 个主查询 +
+// TransferDialog 成员候选 `targetQ`）挂这个重试：`/me/org` 的 404 是「无组织」空态
+// （必须立刻渲染，不得被重试拖延），`/stats/capabilities` 不是 org 面；全局 QueryClient
+// 的 `retry: 0` 与 `/app` 面都不动。
+export const OWNER_ORG_RETRY_DELAY = 250
+
+// ownerOrgRetry 判据：仅错误状态为 **404** 且失败次数未达上限（< 4）时重试——
+// 4 次 × 250ms ≈ 1s，覆盖 ~200ms 的去抖窗口；其它 4xx 重试无意义，5xx 留给用户手动重试。
+// **鸭子类型**读 `status`，不 import `ApiError`：`lib/*.ts` 零 `@/` 导入（`node --test`
+// 解析不了路径别名），任何 `{ status }` 形状的对象都成立。
+export function ownerOrgRetry(failureCount: number, error: unknown): boolean {
+  return failureCount < 4 && (error as { status?: unknown } | null)?.status === 404
+}

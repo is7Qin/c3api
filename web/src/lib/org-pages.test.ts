@@ -16,6 +16,10 @@
 //   A12 用户台 owner 管理面：改名/成员编辑/清零已用/移除/邀请三动作/转账/流水/审计
 //       的调用点都在；转账幂等键走 `nextTransferKeyState` + 成功复位；危险操作有
 //       二次确认。
+//   A13 用户台 owner 面查询的 404 瞬态重试：`/org*` 的 useQuery 块（7 个主查询 +
+//       TransferDialog 成员候选 targetQ）都带 `retry: ownerOrgRetry` 与
+//       `retryDelay: OWNER_ORG_RETRY_DELAY`；`meQ`（/me/org 的 404 是空态）与
+//       `capsQ`（/stats/capabilities 不是 org 面）不带；`ownerOrgRetry` 全仓恰一份定义。
 //
 // ⚠ web 的测试不得读 web/ 之外的文件（Dockerfile 的 web stage 只 COPY web/）。
 import { describe, it } from 'node:test'
@@ -298,5 +302,99 @@ describe('A11 成员自退：role===\'member\' 才渲染退出按钮（owner 不
     assert.match(OWNER, /if \(isNotFound\(meQ\.error\)\)/)
     assert.match(OWNER, /t\('user\.organization\.emptyTitle'\)/)
     assert.match(OWNER, /t\('user\.organization\.create\.button'\)/)
+  })
+})
+
+// A13（spec org-member-selfservice S6）：owner 面查询的 404 瞬态重试是**源码形状**判据 ——
+// 修法只是给 `/org*` 的 useQuery 块挂 `retry: ownerOrgRetry` + `retryDelay:
+// OWNER_ORG_RETRY_DELAY`（数值判据在 `org-owner.test.ts`；渲染面「建组织后不刷新即可见
+// 组织名」由 Playwright 验）。判据按 **client 方法的路径**分面（不是按变量名硬编码清单）：
+// `queryFn` 调 `/org` 开头的 client 方法才必须带重试；`/me/org`（空态）与
+// `/stats/capabilities`（非 org 面）不得带。
+describe('A13 owner 面 404 瞬态重试：/org* 查询挂 retry，meQ/capsQ 不挂', () => {
+  const CLIENT = read('../lib/api/client.ts')
+
+  // client 方法名 → 请求路径字面量（`getUserOrgSummary → '/org'`、`getMyOrgMembership → '/me/org'`）。
+  const clientPaths = new Map<string, string>()
+  for (const m of CLIENT.matchAll(/^\s*(\w+)\s*=\s*(?:\([^)]*\))?\s*=>\s*(?:\r?\n\s*)?this\.request<[^>]*>\('([^']+)'/gm)) {
+    clientPaths.set(m[1], m[2])
+  }
+
+  // 从 `useQuery(` 起截到与之配对的 `)`（跳过字符串字面量里的括号），得到整个查询块。
+  const queryBlock = (start: number): string => {
+    let depth = 0
+    let quote: string | null = null
+    for (let i = start; i < OWNER.length; i++) {
+      const ch = OWNER[i]
+      if (quote !== null) {
+        if (ch === '\\') i++
+        else if (ch === quote) quote = null
+        continue
+      }
+      if (ch === "'" || ch === '"' || ch === '`') quote = ch
+      else if (ch === '(') depth++
+      else if (ch === ')') {
+        depth--
+        if (depth === 0) return OWNER.slice(start, i + 1)
+      }
+    }
+    throw new Error('organization.tsx 的 useQuery 块括号不配对（门禁解析失败）')
+  }
+
+  const blocks: { name: string; src: string; method: string; path: string }[] = []
+  for (const m of OWNER.matchAll(/const (\w+)\s*=\s*useQuery\(/g)) {
+    const start = OWNER.indexOf('useQuery(', m.index)
+    const src = queryBlock(start)
+    const fn = /queryFn:\s*\(\)\s*=>\s*userApi\.(\w+)\(/.exec(src)
+    assert.ok(fn, `${m[1]} 的 queryFn 必须直调 userApi 方法（本门禁据其路径判是否 owner 面）`)
+    const path = clientPaths.get(fn[1])
+    assert.ok(path !== undefined, `client.ts 找不到 ${fn[1]} 的请求路径字面量（本门禁解析失败）`)
+    blocks.push({ name: m[1], src, method: fn[1], path })
+  }
+  const ownerFace = blocks.filter(b => b.path.startsWith('/org'))
+  const excluded = blocks.filter(b => b.name === 'meQ' || b.name === 'capsQ')
+
+  it('/org* 的查询块恰 8 个（7 主查询 + targetQ）：每个都带 retry/retryDelay', () => {
+    assert.deepEqual(
+      ownerFace.map(b => b.name).sort(),
+      ['auditQ', 'invitesQ', 'ledgerQ', 'membersQ', 'reconQ', 'summaryQ', 'targetQ', 'usageQ'],
+      'owner 面（/org*）查询集合必须恰为 7 个主查询 + targetQ（漏挂/多挂都是错）',
+    )
+    for (const b of ownerFace) {
+      assert.match(b.src, /retry:\s*ownerOrgRetry\b/, `${b.name}（${b.method} → ${b.path}）必须带 retry: ownerOrgRetry`)
+      assert.match(b.src, /retryDelay:\s*OWNER_ORG_RETRY_DELAY\b/, `${b.name}（${b.method} → ${b.path}）必须带 retryDelay: OWNER_ORG_RETRY_DELAY`)
+    }
+    // TransferDialog 的成员候选：与 membersQ 同一个 client 方法，但各是独立查询块
+    const target = ownerFace.find(b => b.name === 'targetQ')
+    assert.equal(target?.method, 'listUserOrgMembers')
+    assert.equal(target?.path, '/org/members')
+  })
+
+  it('meQ（/me/org 的 404 是空态）与 capsQ（/stats/capabilities 不是 org 面）不带重试', () => {
+    assert.deepEqual(excluded.map(b => b.name).sort(), ['capsQ', 'meQ'], 'meQ/capsQ 锚点必须存在（改名会让本门禁失效）')
+    for (const b of excluded) {
+      assert.ok(!b.src.includes('ownerOrgRetry'), `${b.name} 不得带 ownerOrgRetry（404 空态/非 org 面不得重试）`)
+      assert.ok(!b.src.includes('OWNER_ORG_RETRY_DELAY'), `${b.name} 不得带 OWNER_ORG_RETRY_DELAY`)
+    }
+    assert.equal(excluded.find(b => b.name === 'meQ')?.path, '/me/org', 'meQ 锚在 /me/org')
+    assert.equal(excluded.find(b => b.name === 'capsQ')?.path, '/stats/capabilities', 'capsQ 锚在 /stats/capabilities')
+  })
+
+  it('ownerOrgRetry 全仓定义恰 1 处（lib/org-owner.ts），非测试源码仅在 organization.tsx 引用；常量同口径', () => {
+    const sources = allSources()
+    const defs = sources.filter(f => /export\s+(?:function|const)\s+ownerOrgRetry\b/.test(f.src))
+    assert.deepEqual(defs.map(f => f.rel), ['lib/org-owner.ts'], 'ownerOrgRetry 只允许在 lib/org-owner.ts 定义一次')
+    const refs = sources.filter(f => f.rel !== 'lib/org-owner.ts' && f.src.includes('ownerOrgRetry'))
+    assert.deepEqual(refs.map(f => f.rel), ['pages/user/organization.tsx'], 'ownerOrgRetry 只允许被 user/organization.tsx 引用（/app 面不加）')
+    const delayDefs = sources.filter(f => /export\s+const\s+OWNER_ORG_RETRY_DELAY\b/.test(f.src))
+    assert.deepEqual(delayDefs.map(f => f.rel), ['lib/org-owner.ts'], 'OWNER_ORG_RETRY_DELAY 只允许在 lib/org-owner.ts 定义一次')
+    const delayRefs = sources.filter(f => f.rel !== 'lib/org-owner.ts' && f.src.includes('OWNER_ORG_RETRY_DELAY'))
+    assert.deepEqual(delayRefs.map(f => f.rel), ['pages/user/organization.tsx'], 'OWNER_ORG_RETRY_DELAY 只允许被 user/organization.tsx 引用')
+    // lib 层零 `@/` 导入（node --test 解析不了路径别名）⇒ 不得 import ApiError，用鸭子类型读 status
+    const lib = sources.find(f => f.rel === 'lib/org-owner.ts')
+    assert.ok(lib !== undefined, 'lib/org-owner.ts 锚点必须存在')
+    const libCode = stripComments(lib.src)
+    assert.ok(!/from\s+['"]@\//.test(libCode), 'lib/org-owner.ts 不得 import `@/`（node --test 解析不了别名）')
+    assert.ok(!libCode.includes('ApiError'), 'ownerOrgRetry 不得依赖 ApiError（鸭子类型读 status）')
   })
 })
