@@ -230,6 +230,13 @@ func stableCredentialDigest(credType credential.Type, upstreamKey string, patKey
 		b := make([]byte, 32)
 		copy(b, h[:])
 		return b, nil
+	case credential.TypeSIWC:
+		// siwc 与 codex-oauth 同形：旋转凭据（at/rt）不进身份，稳定身份由
+		// CandidateKey 的 CodexAccountID / InstallationID 承担；版本串各自钉死。
+		h := sha256.Sum256([]byte("siwc-stable-v1"))
+		b := make([]byte, 32)
+		copy(b, h[:])
+		return b, nil
 	case credential.TypeBPS:
 		return nil, fmt.Errorf("routing: BPS profile digest must be supplied separately")
 	default:
@@ -274,7 +281,9 @@ func CandidateFingerprint(k CandidateKey) (CandidateFingerprintVal, error) {
 		if k.BPSProfileDigest == "" {
 			return CandidateFingerprintVal{}, fmt.Errorf("routing: BPS profile digest is required")
 		}
-	} else if k.EffectiveBaseURL == "" && k.CredType != credential.TypeCodexOAuth && k.CredType != credential.TypeCodexPAT {
+	} else if k.EffectiveBaseURL == "" && credential.ChannelOf(k.CredType) != credential.ChannelCodex {
+		// codex 通道（oauth / pat / siwc）的上游端点由凭据类型派生（SDK 官方默认），
+		// 所以 EffectiveBaseURL == "" 是它的合法形态；静态通道仍要求显式 base_url。
 		return CandidateFingerprintVal{}, fmt.Errorf("routing: effectiveBaseURL must not be empty")
 	}
 	var canonicalOrigin string

@@ -1312,13 +1312,12 @@ const siwcGuardPayload = `{"model":"gpt-4o","stream":true,"input":"hi"}`
 // 路径上结论相同（既有 in-band 未提交出口也会给 429），**区分不出**守卫的开与关；只有
 // 「前导帧已到、内容帧未到」时，守卫能把 200 撤回、无守卫的车道已经写出去。
 //
-// **构造性妥协（必须读到的代码事实）**：BASE 的 `internal/domain/routing.go` 的
-// `stableCredentialDigest` 没有 `TypeSIWC` 分支（且空 baseURL 豁免只覆盖
-// codex-oauth/pat），siwc **模板**的候选指纹恒为空 ⇒ 预留恒拒绝（`attempt plan
-// exhausted`）⇒ siwc 账号今天根本进不了选号。要让本用例走到真 Pipeline，模板类型只能
-// 取 codex-oauth；而 face/鉴权只看**凭据**（`Ext`），所以 `siwc` ext 打的仍是生产 siwc
-// 平台面 / `buildSIWCAuth` / 守卫开关这三段真代码。修 `routing.go` 后把这三条子用例的
-// 模板类型换成 `credential.TypeSIWC` 即可（用例构造不变）。
+// **构造事实（必须读到的代码事实）**：routing.go 的 `stableCredentialDigest` 有
+// `TypeSIWC` 分支、空 baseURL 豁免按**通道**判定，因此 siwc **模板**（生产形态：
+// 模板 base_url 为空）能产出候选指纹并进入选号——前两条核心子用例的模板类型就是
+// `credential.TypeSIWC`，走的是与生产同形的分配路径。face/鉴权只看**凭据**（`Ext`），
+// `siwc` ext 打的仍是生产 siwc 平台面 / `buildSIWCAuth` / 守卫开关这三段真代码；
+// 后两条对照子用例保持 codex-oauth / codex-pat 模板（后端面不装守卫）。
 func TestSIWCFirstFrameGuardWiring(t *testing.T) {
 	t.Run("数据面：siwc 命中 ⇒ 客户端 429", func(t *testing.T) {
 		up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardLeading)
@@ -1326,7 +1325,7 @@ func TestSIWCFirstFrameGuardWiring(t *testing.T) {
 		t.Cleanup(func() { testEgressRoundTripper = nil })
 
 		logs := &captureLogStore{}
-		p, _ := newTestCodexRespProxy(t, credential.TypeCodexOAuth,
+		p, _ := newTestCodexRespProxy(t, credential.TypeSIWC,
 			map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at-siwc", "rt-siwc")},
 			up.URL, nil, nil, logs)
 		srv := httptest.NewServer(AIRouter(p))
@@ -1347,7 +1346,7 @@ func TestSIWCFirstFrameGuardWiring(t *testing.T) {
 		t.Cleanup(func() { testEgressRoundTripper = nil })
 
 		logs := &captureLogStore{}
-		p, _ := newTestCodexRespProxy(t, credential.TypeCodexOAuth,
+		p, _ := newTestCodexRespProxy(t, credential.TypeSIWC,
 			map[int64]*domain.AccountExt{
 				10: siwcGuardExt(10, "at-siwc-1", "rt-siwc-1"),
 				11: siwcGuardExt(11, "at-siwc-2", "rt-siwc-2"),

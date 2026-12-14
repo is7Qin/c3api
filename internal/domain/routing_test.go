@@ -172,12 +172,19 @@ func TestRoutingFingerprintInvalidation(t *testing.T) {
 	require.Error(t, err, "empty effectiveBaseURL must be rejected")
 }
 
-// TestRoutingFingerprintCodexEmptyBaseURL（blocker：codex 凭据 base_url 合法
-// 为空——数据面 URL 归 SDK 官方默认所有，accountcred.go 契约）：SDK 托管类型
-// （codex-oauth/codex-pat）空 base_url 必须可产出 canonical fingerprint，凭据
-// 身份由 PAT/OAuth 身份输入承载；api_key 族空 base_url 仍拒绝（静态账号无
-// base_url = 不可路由）。空 base_url 下 fingerprint 仍随凭据输入变化（fencing
-// 权威不降级）；空/非空两条产线互不串扰。
+// 空 base_url 的 codex 通道固定向量（在 baseURL 豁免改为按通道判断之前从 BASE
+// 算出并钉死）：codex-pat / codex-oauth 的指纹必须逐字节不变。
+const (
+	codexPATEmptyBaseURLFP   = "f65e8fca177e74737531feca870f39e6df3d6810ea1fc49099c17a72693dcc72"
+	codexOAuthEmptyBaseURLFP = "999a0f230ec7ff54702999d659d019baaa2ca3fc9b77d05a549eb4aa791c1ee9"
+)
+
+// TestRoutingFingerprintCodexEmptyBaseURL（blocker：codex 通道凭据 base_url 合法
+// 为空——数据面 URL 归 SDK 官方默认所有，accountcred.go 契约）：codex 通道的
+// 托管类型（codex-oauth/codex-pat/siwc）空 base_url 必须可产出 canonical
+// fingerprint，凭据身份由 PAT/OAuth 身份输入或 siwc 常量版本串承载；api_key 族
+// 空 base_url 仍拒绝（静态账号无 base_url = 不可路由）。空 base_url 下
+// fingerprint 仍随凭据输入变化（fencing 权威不降级）；空/非空两条产线互不串扰。
 func TestRoutingFingerprintCodexEmptyBaseURL(t *testing.T) {
 	fpPAT, err := CandidateFingerprint(CandidateKey{
 		AccountID:  1,
@@ -187,6 +194,7 @@ func TestRoutingFingerprintCodexEmptyBaseURL(t *testing.T) {
 	})
 	require.NoError(t, err, "codex-pat with empty base_url must fingerprint")
 	require.NotEmpty(t, CandidateFPHex(fpPAT))
+	require.Equal(t, codexPATEmptyBaseURLFP, CandidateFPHex(fpPAT), "codex-pat empty base_url fixed vector must not change")
 	fpOAuth, err := CandidateFingerprint(CandidateKey{
 		AccountID:      1,
 		TemplateID:     10,
@@ -197,6 +205,7 @@ func TestRoutingFingerprintCodexEmptyBaseURL(t *testing.T) {
 	})
 	require.NoError(t, err, "codex-oauth with empty base_url must fingerprint")
 	require.NotEmpty(t, CandidateFPHex(fpOAuth))
+	require.Equal(t, codexOAuthEmptyBaseURLFP, CandidateFPHex(fpOAuth), "codex-oauth empty base_url fixed vector must not change")
 	// PAT 轮换 → fingerprint 变化（fencing 权威要求）。
 	fpPAT2, err := CandidateFingerprint(CandidateKey{
 		AccountID:  1,

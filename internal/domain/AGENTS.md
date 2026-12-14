@@ -107,6 +107,14 @@
 
 ## 最近变更
 
+- 2026-12（`upstream-failure-faces` 路由片）：`CandidateFingerprint` 的空
+  `effectiveBaseURL` 豁免改为按**通道**判定（`credential.ChannelOf(k.CredType) !=
+  credential.ChannelCodex` ⇒ 报错），siwc 与 codex-oauth/codex-pat 同为合法的空
+  baseURL 形态（端点归 SDK 官方默认），静态通道（api_key/responses-special/custom）
+  仍拒绝；`stableCredentialDigest` 新增 `TypeSIWC` 分支 ⇒ 32B
+  `sha256("siwc-stable-v1")`，与 codex-oauth 同形（轮换 at/rt 不进身份，稳定身份由
+  `CodexAccountID`/`InstallationID` 承担）。固定向量把它与既有 oauth/pat 值钉死；
+  `TestCandidateFingerprintEmptyBaseURLByChannel` 是逐通道表驱动的门禁。
 - 2026-12（`upstream-failure-faces`）：容量族改为 **11 键含 `usage_limit_reached`、不含
   `usage_not_included`**；`usage_not_included` 升级为**独立类** `DeclNotIncluded`（新族表
   `declNotIncludedCodes`，`Class()` 优先序 = 容量 → 未包含 → 请求）⇒ 族表 **6 张**、
