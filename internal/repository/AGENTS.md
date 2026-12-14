@@ -232,7 +232,7 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   `LockOrgOwner`——actor 就是目标行本人）→ `UPDATE status='removed'` → 审计
   `member_leave`（actor = target = 本人）。不复用 `RemoveOrgMember`：那个的 action 固定
   `member_remove` 且要求 owner 复核，两件事混用会让审计分不清「被移除」与「自己走的」。
-  `ActiveOrgMembership(userID) → (orgID, role, ok)` 是它的前置读（带 org_id；契约投影
+  `ActiveOrgMembership(ctx, userID) → (orgID int64, role domain.OrgRole, ok bool, err error)` 是它的前置读（带 org_id；契约投影
   `GetMyOrgMembership` 按 K10 不含 org_id）。
   `balance_logs` 的 `org_transfer` 分录仍经 ent 构建器（`OrgRepo.client`，同一事务
   client）：列是 `character varying`，ent 侧枚举值必须与 `domain.BalanceLogSource`

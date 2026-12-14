@@ -475,6 +475,10 @@ func TestOrgOwnerSurfaceRouteMatrix(t *testing.T) {
 			{http.MethodGet, "/api/user/org/usage?days=30"},
 			{http.MethodGet, "/api/user/org/usage/by-group?days=30"},
 			{http.MethodGet, "/api/user/me/org"},
+			// S1 邀请本人面（identity-only，落在 user tag 的 me 前缀下）。
+			{http.MethodGet, "/api/user/me/invitations"},
+			{http.MethodPost, "/api/user/me/invitations/accept"},
+			{http.MethodPost, "/api/user/me/invitations/decline"},
 			// S2 成员自退（identity-only，落在 user tag 的 me 前缀下）。
 			{http.MethodPost, "/api/user/me/org/leave"},
 		} {
@@ -905,4 +909,155 @@ func TestOrgLedgerOffsetPagingHTTP(t *testing.T) {
 	// 负数 offset：schema 声明 minimum=0，但服务端仍必须把它归零（不是 500）。
 	neg := entryIDs(t, f.do(t, http.MethodGet, "/api/user/org/ledger?limit=2&offset=-3", f.ownerTok, nil))
 	require.Equal(t, page1, neg, "offset<0 归零（与第 1 页同一结果）")
+}
+
+// TestUserMeInviteAndLeaveHTTP 用户面新接线的**路由面**证据（P6 评审 B-I1）：
+// `GET /api/user/me/invitations`、`POST /api/user/me/invitations/{accept,decline}`、
+// `POST /api/user/me/org/leave` 走 `server.NewServer` 的真实挂载层（user 生成包 +
+// 真 service/仓库/PG）。
+//
+// 为什么必须在 server 级：这些 handler（`me_org.go` 的 `invitationAction` 指针
+// 解引用、`OrgMemberRemovalStatus` 转换）此前**零覆盖**，与 `org_routes_pg_test.go`
+// 对 leave 只断言 401 同病——handler 单元测试不经过 `server.NewServer` 的挂载/鉴权
+// 分层，而「service 全绿、HTTP 恒 400/404」的断线只有真装配才看得见。
+//
+// 判据（A1–A3 的 HTTP 面）：
+//  1. 列表含 `id`，且只回 pending（declined / accepted 的行不出现）；
+//  2. `{"id":N}` accept ⇒ 200 并建立 membership（`GET /api/user/me/org` 200 member）；
+//  3. `{"id":N,"token":"x"}` 同给与 `{}` 都缺 ⇒ 400（判据唯一在 service 的 locator）；
+//  4. 已 accepted 再 accept ⇒ 409（与 `{token}` 同码，同一事务闭包）；
+//  5. leave：member ⇒ 200（软删 status=removed）→ 本人面/重复 ⇒ 404；
+//     owner ⇒ 409（不降级 404）；非成员 ⇒ 404。
+func TestUserMeInviteAndLeaveHTTP(t *testing.T) {
+	f := newOrgRouteFixture(t)
+	_, inviteeTok := f.addUser(t, "route-invitee@example.com")
+
+	// requireEmptyInvitations：空态必须是 `"invitations":[]`（不是 null）。
+	requireEmptyInvitations := func(bearer, msg string) {
+		t.Helper()
+		rec := f.do(t, http.MethodGet, "/api/user/me/invitations", bearer, nil)
+		require.Equal(t, http.StatusOK, rec.Code, "GET /api/user/me/invitations 必须 200：%s", rec.Body.String())
+		require.Contains(t, rec.Body.String(), `"invitations":[]`, "%s", msg)
+	}
+	// listInvitations：解出本人面列表行（键集断言用）。
+	listInvitations := func(bearer string) []map[string]json.RawMessage {
+		t.Helper()
+		rec := f.do(t, http.MethodGet, "/api/user/me/invitations", bearer, nil)
+		require.Equal(t, http.StatusOK, rec.Code, "GET /api/user/me/invitations 必须 200：%s", rec.Body.String())
+		body := jsonObject(t, rec)
+		require.ElementsMatch(t, []string{"invitations"}, keys(body), "列表回执键集 = {invitations}")
+		var rows []map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body["invitations"], &rows), "invitations 必须是数组：%s", rec.Body.String())
+		return rows
+	}
+	inviteRowKeys := []string{"id", "org_name", "status", "expires_at", "created_at"}
+	rowID := func(row map[string]json.RawMessage) int64 {
+		t.Helper()
+		var id int64
+		require.NoError(t, json.Unmarshal(row["id"], &id), "列表行必须含 id（会话面定位键）")
+		return id
+	}
+	// createInvite 经真实 owner 面创建邀请（email 折叠存储）；返回邀请 id——它就是本人面
+	// accept/decline 的定位键。
+	createInvite := func(email string) int64 {
+		t.Helper()
+		rec := f.do(t, http.MethodPost, "/api/user/org/invites", f.ownerTok, map[string]any{"email": email})
+		require.Equal(t, http.StatusOK, rec.Code, "POST /api/user/org/invites：%s", rec.Body.String())
+		var out struct {
+			Invite struct {
+				Id     int64  `json:"id"`
+				Email  string `json:"email"`
+				Status string `json:"status"`
+			} `json:"invite"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+		require.Greater(t, out.Invite.Id, int64(0), "邀请必须有 id（否则本人面提示条无法操作）")
+		require.Equal(t, "pending", out.Invite.Status)
+		require.Equal(t, email, out.Invite.Email, "邀请按折叠后的邮箱落库")
+		return out.Invite.Id
+	}
+
+	// ① 空态基线：无邀请 ⇒ `invitations: []`。
+	requireEmptyInvitations(inviteeTok, "无邀请 ⇒ 空数组（不是 null）")
+
+	// ② 邀请 1：owner 建邀请；invitee 本人面列表按登录邮箱匹配拿到它（含 id）。
+	invite1 := createInvite("route-invitee@example.com")
+	rows := listInvitations(inviteeTok)
+	require.Len(t, rows, 1, "只回发给登录邮箱的 pending 邀请")
+	require.ElementsMatch(t, inviteRowKeys, keys(rows[0]), "本人面列表行键集 = 契约")
+	require.Equal(t, invite1, rowID(rows[0]), "列表必须回 id（提示条一键操作的定位键）")
+	require.JSONEq(t, `"pending"`, string(rows[0]["status"]))
+	require.JSONEq(t, `"route-matrix"`, string(rows[0]["org_name"]))
+	requireEmptyInvitations(f.outsiderTk, "收件人按登录邮箱匹配：outsider 看不到别人的邀请")
+
+	// ③ decline `{id}` ⇒ 200；declined 行不再出现在 pending 列表里（只回 pending）。
+	rec := f.do(t, http.MethodPost, "/api/user/me/invitations/decline", inviteeTok, map[string]any{"id": invite1})
+	require.Equal(t, http.StatusOK, rec.Code, "POST decline {id} 必须 200：%s", rec.Body.String())
+	declined := jsonObject(t, rec)
+	require.ElementsMatch(t, []string{"org_name"}, keys(declined), "decline 回执 = {org_name}")
+	require.JSONEq(t, `"route-matrix"`, string(declined["org_name"]))
+	requireEmptyInvitations(inviteeTok, "declined 的邀请不得再出现在本人面列表（只回 pending）")
+
+	// ④ 邀请 2：declined 不占 pending 唯一槽 ⇒ 新行、新 id；列表仍只回这一条 pending。
+	invite2 := createInvite("route-invitee@example.com")
+	require.NotEqual(t, invite1, invite2, "decline 后重新邀请必须落新行（id 定位不能指向旧终态行）")
+	rows = listInvitations(inviteeTok)
+	require.Len(t, rows, 1, "旧 declined 行不得混进 pending 列表")
+	require.Equal(t, invite2, rowID(rows[0]))
+	require.JSONEq(t, `"pending"`, string(rows[0]["status"]))
+
+	// ⑤ 恰一（都给 / 都缺）⇒ 400；handler 只搬运，不重复判，且 400 不得建成员行。
+	for _, body := range []map[string]any{
+		{"id": invite2, "token": "x"},
+		{},
+	} {
+		rec = f.do(t, http.MethodPost, "/api/user/me/invitations/accept", inviteeTok, body)
+		require.Equal(t, http.StatusBadRequest, rec.Code, "accept %v 必须 400：%s", body, rec.Body.String())
+	}
+	rec = f.do(t, http.MethodGet, "/api/user/me/org", inviteeTok, nil)
+	require.Equal(t, http.StatusNotFound, rec.Code, "400 不得建成员行（accept 前 GET me/org 必须 404）")
+
+	// ⑥ `{id}` accept ⇒ 200 + 成员落库（`GET /api/user/me/org` 200 member）。
+	rec = f.do(t, http.MethodPost, "/api/user/me/invitations/accept", inviteeTok, map[string]any{"id": invite2})
+	require.Equal(t, http.StatusOK, rec.Code, "POST accept {id} 必须 200：%s", rec.Body.String())
+	accepted := jsonObject(t, rec)
+	require.ElementsMatch(t, []string{"org_name", "role"}, keys(accepted), "accept 回执 = {org_name, role}")
+	require.JSONEq(t, `"route-matrix"`, string(accepted["org_name"]))
+	require.JSONEq(t, `"member"`, string(accepted["role"]), "邀请恒为 member（org_invites 不存 role 列）")
+	rec = f.do(t, http.MethodGet, "/api/user/me/org", inviteeTok, nil)
+	require.Equal(t, http.StatusOK, rec.Code, "accept 后必须建立 membership（GET me/org 200）：%s", rec.Body.String())
+	me := jsonObject(t, rec)
+	require.ElementsMatch(t, []string{
+		"role", "use_org_balance", "fallback_personal", "spend_limit_millis", "spend_used_millis",
+	}, keys(me), "K10 字段白名单不变")
+	require.JSONEq(t, `"member"`, string(me["role"]))
+	requireEmptyInvitations(inviteeTok, "accepted 的邀请不得再出现在本人面列表（只回 pending）")
+
+	// ⑦ 重复 accept（已 accepted）⇒ 409（与 `{token}` 走同一闭包、同一条判定分支）。
+	rec = f.do(t, http.MethodPost, "/api/user/me/invitations/accept", inviteeTok, map[string]any{"id": invite2})
+	require.Equal(t, http.StatusConflict, rec.Code, "已 accepted 再按 id accept 必须 409：%s", rec.Body.String())
+
+	// ⑧ leave：member ⇒ 200（软删 status=removed）→ 本人面 404 → 重复 404；
+	//    owner ⇒ 409（不降级 404，且不改 owner 行）；非成员 ⇒ 404。
+	rec = f.do(t, http.MethodPost, "/api/user/me/org/leave", f.memberTok, nil)
+	require.Equal(t, http.StatusOK, rec.Code, "member leave 必须 200：%s", rec.Body.String())
+	left := jsonObject(t, rec)
+	require.ElementsMatch(t, []string{"user_id", "status"}, keys(left), "leave 回执 = {user_id, status}")
+	var leftUserID int64
+	require.NoError(t, json.Unmarshal(left["user_id"], &leftUserID))
+	require.Equal(t, f.memberID, leftUserID, "回执 user_id = 调用者本人")
+	require.JSONEq(t, `"removed"`, string(left["status"]), "软删后行仍在（status=removed）")
+
+	rec = f.do(t, http.MethodGet, "/api/user/me/org", f.memberTok, nil)
+	require.Equal(t, http.StatusNotFound, rec.Code, "leave 后本人面必须 404（无 active 资格）")
+	rec = f.do(t, http.MethodPost, "/api/user/me/org/leave", f.memberTok, nil)
+	require.Equal(t, http.StatusNotFound, rec.Code, "重复 leave（已 removed）必须 404：%s", rec.Body.String())
+
+	rec = f.do(t, http.MethodPost, "/api/user/me/org/leave", f.ownerTok, nil)
+	require.Equal(t, http.StatusConflict, rec.Code, "owner leave 必须 409（U1）：%s", rec.Body.String())
+	rec = f.do(t, http.MethodGet, "/api/user/me/org", f.ownerTok, nil)
+	require.Equal(t, http.StatusOK, rec.Code, "owner 的 409 不得改 owner 行：%s", rec.Body.String())
+
+	rec = f.do(t, http.MethodPost, "/api/user/me/org/leave", f.outsiderTk, nil)
+	require.Equal(t, http.StatusNotFound, rec.Code, "非成员 leave 必须 404：%s", rec.Body.String())
 }
