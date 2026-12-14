@@ -27,6 +27,7 @@ import {
 } from '@/components/ui/breadcrumb'
 import AppSidebar, { navLabel, type NavItem, type NavGroup } from '@/components/app-sidebar'
 import { AccountMenuItems } from '@/components/account-menu-items'
+import { InviteBanner } from '@/components/invite-banner'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 
@@ -278,6 +279,9 @@ export default function AppShell() {
               </div>
             </div>
           </header>
+          {/* 邀请提示条（spec org-member-selfservice S4/U2）：顶部胶囊下方**一条**（组件内部
+              只在 /user 面 + 已登录 + 有可操作 pending 时渲染，否则返回 null 不占位）。 */}
+          <InviteBanner />
           <div data-od-id="app-shell-content" className="@container/main flex flex-col bg-transparent px-3 pb-6 pt-7 lg:px-5 lg:pb-8 lg:pt-9">
             <div className="flex w-full flex-col gap-4 md:gap-6">
               <motion.div key={location.pathname} initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.2 }}>

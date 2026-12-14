@@ -130,13 +130,20 @@ func (r *OrgRepo) GetOrgWallet(ctx context.Context, orgID int64) (*domain.OrgWal
 }
 
 // ListOrgBalanceLogs 组织资金流水（台账；id 降序，limit 上限由 service 钳）。
-func (r *OrgRepo) ListOrgBalanceLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+//
+// `offset`：真分页（spec org-member-selfservice S3.1）。缺省 0、负数归零在 service 钳；
+// 这里只做「不给负 OFFSET」（PG 会直接报错）。**排序键必须是唯一列 `id`**——按
+// `created_at` 分页会在同秒行上翻页重复/漏行，这也是不引入游标分页的前提。
+func (r *OrgRepo) ListOrgBalanceLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
 	if limit <= 0 {
 		limit = 100
 	}
+	if offset < 0 {
+		offset = 0
+	}
 	rows, err := r.query(ctx,
 		`SELECT `+orgBalanceLogColumns+` FROM public.org_balance_logs
-		 WHERE org_id = $1 ORDER BY id DESC LIMIT $2`, []any{orgID, limit})
+		 WHERE org_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3`, []any{orgID, limit, offset})
 	if err != nil {
 		return nil, err
 	}
@@ -595,8 +602,8 @@ func (r *Repository) GetOrgWallet(ctx context.Context, orgID int64) (*domain.Org
 	return r.Orgs.GetOrgWallet(ctx, orgID)
 }
 
-func (r *Repository) ListOrgBalanceLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
-	return r.Orgs.ListOrgBalanceLogs(ctx, orgID, limit)
+func (r *Repository) ListOrgBalanceLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
+	return r.Orgs.ListOrgBalanceLogs(ctx, orgID, limit, offset)
 }
 
 func (r *Repository) CreditOrgWallet(ctx context.Context, orgID, amount int64, kind string, requestKey *string, actorID *int64, memo *string) (*domain.OrgWallet, bool, error) {

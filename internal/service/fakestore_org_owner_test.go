@@ -32,16 +32,28 @@ func (f *fakeStore) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domai
 
 // ListOrgRoster roster 替身：分页读面（只回额度计数器；P5 S1/S2）。fake 不模拟
 // usage_logs 聚合——那正是被删除的缺陷；总量按传入 limit/offset 截断以保留分页语义。
-func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64, q string, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
 	return nil, 0, nil
 }
 
-func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+// ListOrgAudit 组织审计替身（org-admin-completeness S3）：行为验收在真库
+// （repository/org_owner_pg_test.go 的排序与分页用例）。
+func (f *fakeStore) ListOrgAudit(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgAuditEntry, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
 	return nil, nil
 }
 
 func (f *fakeStore) GetMyOrgMembership(ctx context.Context, userID int64) (*domain.MyOrgMembership, error) {
 	return nil, repository.ErrNotFound
+}
+
+// ActiveOrgMembership 成员自退的前置读（S2）：fake 一律「无成员资格」——自退的行为
+// 验收在真库（service/org_owner_pg_test.go 的 Leave 用例），fake 不模拟事务/锁语义。
+func (f *fakeStore) ActiveOrgMembership(ctx context.Context, userID int64) (int64, domain.OrgRole, bool, error) {
+	return 0, "", false, nil
 }
 
 func (f *fakeStore) LoadOrgMemberships(ctx context.Context) ([]domain.OrgMembershipFact, error) {
@@ -57,6 +69,12 @@ func (f *fakeStore) ListMyInvitations(ctx context.Context, emailNormalized strin
 }
 
 func (f *fakeStore) GetOrgInviteByToken(ctx context.Context, tokenHash string) (*domain.OrgInvite, error) {
+	return nil, repository.ErrNotFound
+}
+
+// GetOrgInviteRef 邀请定位投影（S1 的 `{id}` 分支）：fake 未实现——id 分支的行为
+// 验收在真库（service/org_owner_pg_test.go 的 Invite 用例），fake 不复制判据。
+func (f *fakeStore) GetOrgInviteRef(ctx context.Context, inviteID int64) (*domain.OrgInviteRef, error) {
 	return nil, repository.ErrNotFound
 }
 
@@ -87,6 +105,11 @@ func (t *fakeTx) TransferOrgFunds(ctx context.Context, req *domain.OrgTransferRe
 }
 
 func (t *fakeTx) RemoveOrgMember(ctx context.Context, orgID, targetUserID, actorID int64) (*domain.OrgMember, error) {
+	return nil, errOrgOwnerFakeUnimplemented
+}
+
+// LeaveOrgMember 成员自退（S2）：fake 未实现——锁序/owner 二次校验的验收在真库。
+func (t *fakeTx) LeaveOrgMember(ctx context.Context, orgID, userID int64) (*domain.OrgMember, error) {
 	return nil, errOrgOwnerFakeUnimplemented
 }
 

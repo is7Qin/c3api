@@ -58,10 +58,10 @@ func TestOrgWalletReads(t *testing.T) {
 	_, err = s.GetOrgWallet(ctx, 0)
 	require.ErrorIs(t, err, ErrInvalidInput)
 
-	rows, err := s.ListOrgLedger(ctx, 1, 0)
+	rows, err := s.ListOrgLedger(ctx, 1, 0, 0)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
-	_, err = s.ListOrgLedger(ctx, 999, 10)
+	_, err = s.ListOrgLedger(ctx, 999, 10, 0)
 	require.ErrorIs(t, err, ErrNotFound)
 }
 

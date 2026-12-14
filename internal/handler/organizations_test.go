@@ -52,12 +52,43 @@ func TestAdminOrganizationsHTTP(t *testing.T) {
 	store.users[2] = &domain.User{ID: 2, Email: "org-http-b@example.com", Status: domain.UserStatusActive}
 	store.mu.Unlock()
 
-	// ① 列表：空表 → 200 []。
+	// ① 列表：空表 → 200 `{items:[],total:0}`（org-admin-completeness S2：裸数组改信封）。
 	rec := do(http.MethodGet, "/api/admin/organizations", "")
 	require.Equal(t, http.StatusOK, rec.Code, "list: %s", rec.Body.String())
-	var list []Organization
+	var list OrganizationList
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
-	require.Empty(t, list)
+	require.Empty(t, list.Items)
+	require.Zero(t, list.Total)
+	// 非法 status ⇒ 400（service 判；与 GET /users 的 role 宽松口径不同——管理台的
+	// 状态筛选器静默忽略非法值会让管理员"以为筛了"）。
+	rec = do(http.MethodGet, "/api/admin/organizations?status=nope", "")
+	require.Equal(t, http.StatusBadRequest, rec.Code, "非法 status ⇒ 400: %s", rec.Body.String())
+	// 合法 status / search / limit / offset 走通（筛选语义在 service/repository 的真库
+	// 用例里；本层只验参数搬运不炸 + 契约形状）。
+	for _, q := range []string{
+		"?status=active", "?status=disabled", "?search=acme", "?search=a_b%25c",
+		"?limit=10&offset=5", "?search=acme&status=active&limit=10&offset=0",
+	} {
+		rec = do(http.MethodGet, "/api/admin/organizations"+q, "")
+		require.Equal(t, http.StatusOK, rec.Code, "list%s: %s", q, rec.Body.String())
+		var page OrganizationList
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page), "list%s 必须是 {items,total} 信封：%s", q, rec.Body.String())
+	}
+
+	// 超长 search ⇒ 400（org-member-selfservice S3.5）：判据唯一在 service
+	// （`orgSearchMaxRunes = 128` rune，`internal/service/org.go`），handler 只搬运；
+	// oapi-codegen 运行期**不强制** `maxLength`（与 query enum 同款），所以这里必须钉住
+	// 「超长既不是静默截断、也不是 200」。照 roster 的先例（`org_owner_pg_test.go` 的
+	// `strings.Repeat("x", 129)`）。
+	rec = do(http.MethodGet, "/api/admin/organizations?search="+strings.Repeat("x", 128), "")
+	require.Equal(t, http.StatusOK, rec.Code, "128 rune 是上限内（含）：%s", rec.Body.String())
+	rec = do(http.MethodGet, "/api/admin/organizations?search="+strings.Repeat("x", 129), "")
+	require.Equal(t, http.StatusBadRequest, rec.Code, ">128 rune 的 search ⇒ 400（`ILIKE %q%` 无索引，越界拒而不是静默截断）: %s", rec.Body.String())
+	// 反证：上限是 **rune** 不是 byte —— 64 个汉字 = 64 rune / 192 byte ⇒ 必须 200。
+	rec = do(http.MethodGet, "/api/admin/organizations?search="+strings.Repeat("汉", 64), "")
+	require.Equal(t, http.StatusOK, rec.Code, "上限按 rune 计（64 个汉字 = 192 byte 仍合法）: %s", rec.Body.String())
+	rec = do(http.MethodGet, "/api/admin/organizations?search="+strings.Repeat("汉", 129), "")
+	require.Equal(t, http.StatusBadRequest, rec.Code, "129 个汉字 ⇒ 400（rune 计数，不是 byte）: %s", rec.Body.String())
 
 	// ② 创建：200 + 回显；空名 → 400。
 	rec = do(http.MethodPost, "/api/admin/organizations", `{"name":"acme"}`)

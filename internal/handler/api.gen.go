@@ -498,6 +498,12 @@ const (
 	GetOrdersParamsStatusPending GetOrdersParamsStatus = "pending"
 )
 
+// Defines values for GetOrganizationsParamsStatus.
+const (
+	GetOrganizationsParamsStatusActive   GetOrganizationsParamsStatus = "active"
+	GetOrganizationsParamsStatusDisabled GetOrganizationsParamsStatus = "disabled"
+)
+
 // Defines values for GetPricesParamsMode.
 const (
 	GetPricesParamsModeCall  GetPricesParamsMode = "call"
@@ -526,8 +532,8 @@ const (
 
 // Defines values for GetRedemptionCodesParamsStatus.
 const (
-	Active   GetRedemptionCodesParamsStatus = "active"
-	Disabled GetRedemptionCodesParamsStatus = "disabled"
+	GetRedemptionCodesParamsStatusActive   GetRedemptionCodesParamsStatus = "active"
+	GetRedemptionCodesParamsStatusDisabled GetRedemptionCodesParamsStatus = "disabled"
 )
 
 // Defines values for GetRedemptionCodesParamsOrder.
@@ -1842,6 +1848,14 @@ type OrganizationLedgerEntryKind string
 // OrganizationLedgerResponse defines model for OrganizationLedgerResponse.
 type OrganizationLedgerResponse struct {
 	Entries []OrganizationLedgerEntry `json:"entries"`
+}
+
+// OrganizationList 管理面组织列表的**分页信封**（org-admin-completeness S2：原为裸数组）。 `total` 与 `items` 同一 WHERE 条件（单一事实源），与 `limit`/`offset` 无关。
+type OrganizationList struct {
+	Items []Organization `json:"items"`
+
+	// Total 满足筛选条件的组织总数（与分页无关）
+	Total int64 `json:"total"`
 }
 
 // OrganizationMember defines model for OrganizationMember.
@@ -4127,9 +4141,23 @@ type GetOrdersParams struct {
 // GetOrdersParamsStatus defines parameters for GetOrders.
 type GetOrdersParamsStatus string
 
+// GetOrganizationsParams defines parameters for GetOrganizations.
+type GetOrganizationsParams struct {
+	Search *string                       `form:"search,omitempty" json:"search,omitempty"`
+	Status *GetOrganizationsParamsStatus `form:"status,omitempty" json:"status,omitempty"`
+	Limit  *int                          `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *int                          `form:"offset,omitempty" json:"offset,omitempty"`
+}
+
+// GetOrganizationsParamsStatus defines parameters for GetOrganizations.
+type GetOrganizationsParamsStatus string
+
 // GetOrganizationsIdLedgerParams defines parameters for GetOrganizationsIdLedger.
 type GetOrganizationsIdLedgerParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Offset 跳过行数（缺省 0；负数归零）。响应仍是数组、**不带 total**：「本页不满 limit」 即末页信号（与 owner 面 `/api/user/org/ledger` 同口径、同一 service 实现）。
+	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
 // GetOrganizationsIdUsageParams defines parameters for GetOrganizationsIdUsage.
@@ -4858,9 +4886,9 @@ type ServerInterface interface {
 	// 手动查单（非 pending → 409；协议无查单能力 → 409；查单故障 → 502 且订单不变）
 	// (POST /orders/{id}/sync)
 	PostOrdersIdSync(w http.ResponseWriter, r *http.Request, id int64)
-	// 组织列表（platform_admin；V1 组织数很少，不做分页）
+	// 组织列表（platform_admin）：搜索 + 状态筛选 + 分页
 	// (GET /organizations)
-	GetOrganizations(w http.ResponseWriter, r *http.Request)
+	GetOrganizations(w http.ResponseWriter, r *http.Request, params GetOrganizationsParams)
 	// 建组织（platform_admin；name 不唯一——身份是 id）
 	// (POST /organizations)
 	PostOrganizations(w http.ResponseWriter, r *http.Request)
@@ -4873,7 +4901,7 @@ type ServerInterface interface {
 	// 替换组织级分组授予（platform_admin；未列出即撤销，空数组 = 清空）
 	// (PUT /organizations/{id}/group-assignments)
 	PutOrganizationsIdGroupAssignments(w http.ResponseWriter, r *http.Request, id int64)
-	// 组织资金台账（platform_admin；id 降序，最多 200 行）
+	// 组织资金台账（platform_admin；id 降序，最多 200 行，offset 分页）
 	// (GET /organizations/{id}/ledger)
 	GetOrganizationsIdLedger(w http.ResponseWriter, r *http.Request, id int64, params GetOrganizationsIdLedgerParams)
 	// 替换成员（platform_admin；未列出即移除，owner 必须在列表内且唯一）
@@ -5396,9 +5424,9 @@ func (_ Unimplemented) PostOrdersIdSync(w http.ResponseWriter, r *http.Request, 
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 组织列表（platform_admin；V1 组织数很少，不做分页）
+// 组织列表（platform_admin）：搜索 + 状态筛选 + 分页
 // (GET /organizations)
-func (_ Unimplemented) GetOrganizations(w http.ResponseWriter, r *http.Request) {
+func (_ Unimplemented) GetOrganizations(w http.ResponseWriter, r *http.Request, params GetOrganizationsParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -5426,7 +5454,7 @@ func (_ Unimplemented) PutOrganizationsIdGroupAssignments(w http.ResponseWriter,
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 组织资金台账（platform_admin；id 降序，最多 200 行）
+// 组织资金台账（platform_admin；id 降序，最多 200 行，offset 分页）
 // (GET /organizations/{id}/ledger)
 func (_ Unimplemented) GetOrganizationsIdLedger(w http.ResponseWriter, r *http.Request, id int64, params GetOrganizationsIdLedgerParams) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -7332,8 +7360,45 @@ func (siw *ServerInterfaceWrapper) PostOrdersIdSync(w http.ResponseWriter, r *ht
 // GetOrganizations operation middleware
 func (siw *ServerInterfaceWrapper) GetOrganizations(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetOrganizationsParams
+
+	// ------------- Optional query parameter "search" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "search", r.URL.Query(), &params.Search)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "search", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "status" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "status", r.URL.Query(), &params.Status)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "status", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.GetOrganizations(w, r)
+		siw.Handler.GetOrganizations(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -7454,6 +7519,14 @@ func (siw *ServerInterfaceWrapper) GetOrganizationsIdLedger(w http.ResponseWrite
 	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
 	if err != nil {
 		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
 		return
 	}
 

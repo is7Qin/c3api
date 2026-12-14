@@ -65,8 +65,10 @@ function stripComments(src: string): string {
 
 // org 相关 UI 源码（报表展示面；新增 org 用量页面/组件必须登记在这里，否则本门禁
 // 扫不到——用 require 式的显式清单而不是 glob，改名/搬迁会当场红）。
+// org-member-selfservice S4 新增的邀请提示条（组织面文案的另一个展示面）同批登记。
 const ORG_UI_FILES = [
   '../components/org-usage.tsx',
+  '../components/invite-banner.tsx',
   '../pages/organizations.tsx',
   '../pages/user/organization.tsx',
   '../pages/user/stats.tsx',

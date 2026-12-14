@@ -711,7 +711,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 组织列表（platform_admin；V1 组织数很少，不做分页） */
+        /**
+         * 组织列表（platform_admin）：搜索 + 状态筛选 + 分页
+         * @description `search` 同时匹配**组织名**与**成员/owner 邮箱**（owner 也是成员行 ⇒ 一条 EXISTS 覆盖两者），`%`/`_` 已转义、大小写不敏感子串；`status` 缺省 = 全部。 `total` 与 `items` 同一 WHERE 条件（单一事实源）。`limit` 裁剪到 [1,200] （缺省 50），`offset` 负数归零；**`status` 非法值 ⇒ 400**（与 `GET /users` 的 `role` 宽松口径不同：这里显式 400，避免「以为筛了」）。
+         *     ⚠ **破坏性 API 变更（发布说明，org-admin-completeness S2）**：响应从 `Organization[]` 改为 `{items, total}`。外部调用方需适配（前端同批更新 `schema.d.ts`）。
+         */
         get: operations["GetOrganizations"];
         put?: never;
         /** 建组织（platform_admin；name 不唯一——身份是 id） */
@@ -846,7 +850,7 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 组织资金台账（platform_admin；id 降序，最多 200 行） */
+        /** 组织资金台账（platform_admin；id 降序，最多 200 行，offset 分页） */
         get: operations["GetOrganizationsIdLedger"];
         put?: never;
         post?: never;
@@ -2018,7 +2022,8 @@ export interface paths {
         /**
          * 成员 roster（owner）：分页只读额度计数器（O(成员)，**不含任何用量聚合**）
          * @description P5 规模硬化（S1/S2）：roster 是 O(成员) 的读面，**不**聚合 `usage_logs` （1k 成员 × 100 请求/天 ≈ 300 万行/30d；P4 把它放进 roster 会让每次翻页全量扫 30 个分区）。行内只有额度计数器；组织用量走 `GET /api/user/org/usage?days=N` （单组织窗口报表，读聚合桶——K15 后统计面不触达 `usage_logs`，r1 的
-         *     分页：`limit` 缺省 100 / 上限 200（服务端权威钳制）；`offset` 缺省 0。 响应带 `total`（active 成员总数，`org_members` PK 前缀范围内只数不扫行）。
+         *     分页：`limit` 缺省 100 / 上限 200（服务端权威钳制）；`offset` 缺省 0。 响应带 `total`（**过滤后**的 active 成员数；`q` 为空时即 active 成员总数）。
+         *     `q`（org-admin-completeness S3）：按 `users.email` 大小写不敏感子串过滤， `%`/`_` 已转义、长度上限 128；空/全空白 = 不过滤。`total` 与 `members` 同一 WHERE 条件（单一事实源）。
          *     ⚠ **破坏性 API 变更（发布说明，P5）**：行字段 `usage_count` / `spent_millis` 已删除、新增分页参数与 `total`（详见 `OrgRosterMember` 描述）；外部调用方需适配。
          */
         get: operations["GetUserOrgMembers"];
@@ -2063,6 +2068,27 @@ export interface paths {
         put?: never;
         /** 成员额度重置（owner）：清零累计已用 + org_audit_log(prev_amount) */
         post: operations["PostUserOrgMembersUserIdBudgetReset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/org/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 组织操作审计（owner）：本组织、id 降序、分页
+         * @description 读 `org_audit_log`（转账双分录 / 成员软删 / 成员资金面 / 额度重置 / 组织改名 / 邀请创建·撤销·接受 / **组织创建**）。字段 = 既有列，不新增审计表。
+         *     分页：`limit` 缺省 50 / 上限 200（服务端权威钳制）；`offset` 缺省 0、负数归零。 组织 id 恒来自 `OrgScope`（调用方**不能**指定别的组织）；越域（非 owner / 组织缺失 / 快照未装载）一律 404（整组 `RequireOrgOwner`，不 403）。
+         */
+        get: operations["GetUserOrgAudit"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2153,7 +2179,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 组织资金台账（owner；id 降序，最多 200 行） */
+        /** 组织资金台账（owner；id 降序，最多 200 行，offset 分页） */
         get: operations["GetUserOrgLedger"];
         put?: never;
         post?: never;
@@ -2227,7 +2253,36 @@ export interface paths {
         /** 我的组织成员身份（字段白名单；无组织 ⇒ 404） */
         get: operations["GetUserMeOrg"];
         put?: never;
-        post?: never;
+        /**
+         * 自建组织（每个用户最多 1 个；创建者成为 owner）
+         * @description **tag=user 是结构性的，不是命名偏好**（K10）：`/api/user/org/**` 整前缀挂 `RequireIdentity → RequireOrgOwner`，无成员资格即 404——恰是「还没有组织」的 目标用户，所以创建按钮不能放在 org tag 的 owner 门上。本 op 只要求身份。
+         *     单条 CTE 一次往返完成 `organizations` + `org_wallets` + `org_members(role=owner, use_org_balance=true, fallback_personal=true)` + `org_audit_log(action=org_create)`；写成功后发「政策域 + 授权快照 + 资金域」 三条失效（不发 Users 会让新 owner 的 org 面 404 到一个 auth-sync 周期）。
+         *     失败面：未登录 401；已有 active 成员资格 ⇒ **409**（`org_members_active_user` 部分唯一索引的 23505 映射，不是 500）；name 非法（trim 后空 / > 64 字符）⇒ 400。
+         *     ⚠ **两开关默认值与列默认值不同是有意的**（本单新裁决）：`org_members` 两列 的列默认是 `false/false`，但自建组织的 owner 默认 `true/true`——否则 `use_org_balance=false` 会让创建者一建完就走个人余额（`billing.ResolvePayer`）。
+         */
+        post: operations["PostUserMeOrgCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/me/org/leave": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 退出组织（普通成员自退；owner ⇒ 409）
+         * @description **identity-only**（tag=user 是结构性的：目标用户是普通成员，`/api/user/org/**` 整组 `RequireOrgOwner` 对成员恒 404）。
+         *     语义：软删**不硬删**——`org_members.status='removed'`（行保留历史与在途结算的 归属锚，重入组时可原地再激活），`spend_used_millis`/资金流水保留，在途 `payer_kind='org'` 行不受影响（付款主体在请求出生时已盖章，结算侧永不重写）。 锁序 K7′：`LockOrganization → LockOrgMember`（成员类事务，与 orgFundPolicyTx 同锚）。
+         *     失败面：owner ⇒ **409**（U1：所有权转让另立单；事务内二次校验，不只看快照）； 无 active 成员资格 / 重复调用 ⇒ **404**；未登录 ⇒ 401。成功 ⇒ 200 回执 `{user_id, status:"removed"}` 并失效成员资格快照（`invalidateOrgMembership`）。
+         */
+        post: operations["PostUserMeOrgLeave"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2260,7 +2315,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404） */
+        /**
+         * 接受邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
+         * @description `id`（来自本人面列表 / 提示条）与 `token`（来自邀请邮件）**恰好一个**，都缺或都给 ⇒ 400。 `id` 分支只做无锁定位（读 `(org_id, token_hash)`，**不做任何授权判定**），随后调用与 token 路径**同一个事务闭包**：权威判据是闭包内的 `orgInviteRecipient`（登录邮箱折叠 匹配；同一 email_normalized 命中多个大小写变体账号 ⇒ 409 歧义），邀请非 pending ⇒ 409， 已过期 ⇒ 400 且落 expired 终态。两条路径的失败面逐字相同（存在性不区分「不存在」与 「不是给你的」，一律 404）。
+         */
         post: operations["PostUserMeInvitationsAccept"];
         delete?: never;
         options?: never;
@@ -2277,7 +2335,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404） */
+        /**
+         * 拒绝邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
+         * @description 与 accept 同形：`id` 与 `token` 恰好一个（都缺或都给 ⇒ 400），id 分支只做无锁定位， 收件人判据是同一个 `orgInviteRecipient`（decline 不授权、不建成员行，但「拒掉别人 邮箱的邀请」是大小写变体账号可用的 griefing，故必须与 accept 一样 fail-closed）。
+         */
         post: operations["PostUserMeInvitationsDecline"];
         delete?: never;
         options?: never;
@@ -7335,6 +7396,15 @@ export interface components {
             /** @description 组织名（只做展示，允许重名） */
             name: string;
         };
+        /** @description 管理面组织列表的**分页信封**（org-admin-completeness S2：原为裸数组）。 `total` 与 `items` 同一 WHERE 条件（单一事实源），与 `limit`/`offset` 无关。 */
+        OrganizationList: {
+            items: components["schemas"]["Organization"][];
+            /**
+             * Format: int64
+             * @description 满足筛选条件的组织总数（与分页无关）
+             */
+            total: number;
+        };
         OrganizationPatch: {
             name?: string;
             /**
@@ -7869,6 +7939,38 @@ export interface components {
             /** @description true = 只有前 200 个 key 进了报表/汇总（显式截断，禁止静默） */
             keys_truncated: boolean;
         };
+        /** @description 组织操作审计行（`org_audit_log`；字段 = 既有列，不新增审计表）。 `action` 是**形状**词表（DB 只兜形状 CHECK `^[a-z_]{1,32}$`，词表收敛在 Go 常量 `domain.OrgAuditAction*`）：transfer_in/transfer_out/member_remove/ member_funds/budget_reset/invite_create/invite_revoke/invite_accept/ org_patch/**org_create**。 */
+        OrgAuditLogEntry: {
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            org_id: number;
+            /**
+             * Format: int64
+             * @description 操作者 user_id（组织创建 = 创建者）
+             */
+            actor_id: number;
+            /** @description 审计动作词表（见 domain.OrgAuditAction*） */
+            action: string;
+            /**
+             * Format: int64
+             * @description 动作目标成员（无目标动作为 null）
+             */
+            target_user_id?: number | null;
+            /**
+             * Format: int64
+             * @description 动作前金额基线（额度重置 = 被清掉的已用额；转账 = 动账前组织余额；其余 null）
+             */
+            prev_amount?: number | null;
+            /** @description 转账幂等键（仅转账行） */
+            request_key?: string | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        /** @description 本组织审计行当前页（id 降序）。**不带 `total`**（与 ledger 同构：审计面是 翻页回看，不是有界报表；「本页不满 limit」即为末页信号）。 */
+        OrgAuditLogResponse: {
+            entries: components["schemas"]["OrgAuditLogEntry"][];
+        };
         /** @description owner 可见的组织摘要：组织行 + 钱包（余额/应收）+ 成员数与 pending 邀请数。 **成员面看不到这些**（`/api/user/me/org` 的字段白名单是结构性的，K10）。 */
         OrgOwnerSummary: {
             organization: components["schemas"]["Organization"];
@@ -8024,8 +8126,13 @@ export interface components {
             /** Format: int64 */
             spend_used_millis: number;
         };
-        /** @description 发给我的邀请（不暴露邀请 id 与 token；accept/decline 用邮件里的 token）。 */
+        /** @description 发给我的邀请（列表只含 status=pending；**id 仅用于会话面定位**——本人面 提示条按 id 接受/拒绝，服务端仍按登录邮箱匹配 + 大小写变体歧义 409 做授权， id 本身不构成任何授权依据；token 永不回显，邮件链接仍走 `{token}`）。 */
         MyInvitation: {
+            /**
+             * Format: int64
+             * @description 邀请 id（仅本端点可见；accept/decline 用它定位，不授予任何权限）
+             */
+            id: number;
             org_name: string;
             /** @enum {string} */
             status: "pending" | "accepted" | "declined" | "revoked" | "expired";
@@ -8040,6 +8147,16 @@ export interface components {
         MyInvitationToken: {
             /** @description 邀请邮件里的明文 token（库内只存 sha256） */
             token: string;
+        };
+        /** @description accept/decline 的入参：`id` 与 `token` **恰好一个**（都缺或都给 ⇒ 400）。 `token` 来自邀请邮件（兼容外部脚本）；`id` 来自 `GET /api/user/me/invitations` 的列表项（会话面提示条）。两条路径**共用同一个事务闭包**：id 分支只做无锁定位 （读出 `(org_id, token_hash)`），授权判据（登录邮箱折叠匹配 + 歧义 409）与 状态/过期判定全部在闭包内完成，不存在第二份判据。 */
+        MyInvitationAction: {
+            /**
+             * Format: int64
+             * @description 邀请 id（来自本人面列表；仅用于定位，不做授权判定）
+             */
+            id?: number;
+            /** @description 邀请邮件里的明文 token（与 id 二选一） */
+            token?: string;
         };
         MyInvitationAcceptance: {
             org_name: string;
@@ -9534,20 +9651,25 @@ export interface operations {
     };
     GetOrganizations: {
         parameters: {
-            query?: never;
+            query?: {
+                search?: string;
+                status?: "active" | "disabled";
+                limit?: number;
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description 组织列表（id 升序） */
+            /** @description 组织列表当前页（id 升序）+ 满足筛选条件的总数 */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Organization"][];
+                    "application/json": components["schemas"]["OrganizationList"];
                 };
             };
             default: components["responses"]["Error"];
@@ -9763,6 +9885,8 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
+                /** @description 跳过行数（缺省 0；负数归零）。响应仍是数组、**不带 total**：「本页不满 limit」 即末页信号（与 owner 面 `/api/user/org/ledger` 同口径、同一 service 实现）。 */
+                offset?: number;
             };
             header?: never;
             path: {
@@ -11782,6 +11906,7 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
+                q?: string;
             };
             header?: never;
             path?: never;
@@ -11869,6 +11994,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OrganizationMemberBudgetResetResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserOrgAudit: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 本组织审计行当前页（id 降序） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgAuditLogResponse"];
                 };
             };
             default: components["responses"]["Error"];
@@ -11970,6 +12119,8 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
+                /** @description 跳过行数（缺省 0；负数归零）。**响应仍是数组、不带 total**（与 audit 同口径）： 「本页不满 limit」即末页信号——翻页回看的语义下为一个 O(流水行数) 的 COUNT 再加一次扫描不值得。 */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -12018,6 +12169,8 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
+                /** @description 跳过行数（缺省 0；负数归零）。响应仍是数组、**不带 total**：「本页不满 limit」 即末页信号（与 `/api/user/org/audit` 同口径）。 */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -12129,6 +12282,52 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    PostUserMeOrgCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationCreate"];
+            };
+        };
+        responses: {
+            /** @description 创建后的组织（含 id/时间戳；不含成员与钱包——组织摘要走 GET /api/user/org） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Organization"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostUserMeOrgLeave: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 退出结果（行仍在，status=removed） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgMemberRemoval"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     GetUserMeInvitations: {
         parameters: {
             query?: never;
@@ -12159,7 +12358,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MyInvitationToken"];
+                "application/json": components["schemas"]["MyInvitationAction"];
             };
         };
         responses: {
@@ -12184,7 +12383,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MyInvitationToken"];
+                "application/json": components["schemas"]["MyInvitationAction"];
             };
         };
         responses: {

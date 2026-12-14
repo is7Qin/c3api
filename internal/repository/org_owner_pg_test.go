@@ -248,7 +248,7 @@ func TestPGOrgRosterPaginationAndNoUsageAggregation(t *testing.T) {
 		f.org.ID, f.member.ID)
 	require.NoError(t, err)
 
-	roster, total, err := f.repos.ListOrgRoster(ctx, f.org.ID, 100, 0)
+	roster, total, err := f.repos.ListOrgRoster(ctx, f.org.ID, "", 100, 0)
 	require.NoError(t, err)
 	require.Len(t, roster, 2, "只列 active 成员（owner + member）")
 	require.Equal(t, int64(2), total)
@@ -265,22 +265,101 @@ func TestPGOrgRosterPaginationAndNoUsageAggregation(t *testing.T) {
 	require.Equal(t, int64(250), memberRow.SpendUsedMillis, "额度计数器来自 org_members 列（与 usage_logs 无关）")
 
 	// 分页：limit=1/offset=1 取到第二行；total 恒为 2。
-	page2, total, err := f.repos.ListOrgRoster(ctx, f.org.ID, 1, 1)
+	page2, total, err := f.repos.ListOrgRoster(ctx, f.org.ID, "", 1, 1)
 	require.NoError(t, err)
 	require.Len(t, page2, 1)
 	require.Equal(t, int64(2), total)
 	require.Equal(t, f.member.ID, page2[0].UserID, "offset=1 越过 owner")
+
+	// —— q：email 子串过滤（org-admin-completeness S3 / A7）——
+	// 大小写不敏感（ILIKE）：搜 MEMBER 也能命中 funds-member@example.com。
+	byEmail, total, err := f.repos.ListOrgRoster(ctx, f.org.ID, "MEMBER@EXAMPLE", 100, 0)
+	require.NoError(t, err)
+	require.Len(t, byEmail, 1)
+	require.Equal(t, f.member.ID, byEmail[0].UserID)
+	require.Equal(t, int64(1), total, "total 是**过滤后**计数（不是全量 2）")
+
+	// `_` 必须被转义成字面量：`funds-own_r` 里的 `_` 若当通配符会命中
+	// funds-owner@example.com（假命中 = 搜索词静默失效）。转义后应 0 行。
+	escaped, total, err := f.repos.ListOrgRoster(ctx, f.org.ID, "funds-own_r", 100, 0)
+	require.NoError(t, err)
+	require.Empty(t, escaped, "`_` 必须按字面匹配（未转义会命中 funds-owner）")
+	require.Zero(t, total, "过滤后为 0 时 total 也必须为 0")
+
+	// 过滤 + 分页同源：q 命中 2 行时 limit=1 只回 1 行，total 仍为过滤后的 2。
+	all, total, err := f.repos.ListOrgRoster(ctx, f.org.ID, "example.com", 1, 0)
+	require.NoError(t, err)
+	require.Len(t, all, 1)
+	require.Equal(t, int64(2), total, "q 命中全部成员时 total = 2（与分页无关）")
 
 	// 成员软删后不再计入 roster 与 total。
 	require.NoError(t, f.repos.WithTx(ctx, func(tx repository.TxStore) error {
 		_, err := tx.RemoveOrgMember(ctx, f.org.ID, f.member.ID, f.owner.ID)
 		return err
 	}))
-	roster, total, err = f.repos.ListOrgRoster(ctx, f.org.ID, 100, 0)
+	roster, total, err = f.repos.ListOrgRoster(ctx, f.org.ID, "", 100, 0)
 	require.NoError(t, err)
 	require.Len(t, roster, 1)
 	require.Equal(t, int64(1), total)
 	require.Equal(t, f.owner.ID, roster[0].UserID)
+}
+
+// TestPGOrgAuditList 组织审计读面（GET /api/user/org/audit，org-admin-completeness
+// S3 / A8）：**本组织**、`id DESC`、limit/offset 分页，字段 = 既有列。
+//
+// 越域的组织行必须不可见（org_id 谓词），排序必须是 id 降序（审计面「最新在前」是
+// 语义，不是展示偏好：翻页与「首屏看最近动作」都依赖它）。
+func TestPGOrgAuditList(t *testing.T) {
+	ctx := context.Background()
+	f := newPGOrgFunds(t)
+
+	other, err := f.repos.CreateOrganization(ctx, "audit-other-org", f.owner.ID)
+	require.NoError(t, err)
+
+	target := f.member.ID
+	prev := int64(42)
+	key := "audit-transfer-key"
+	entries := []*domain.OrgAuditEntry{
+		{OrgID: f.org.ID, ActorID: f.owner.ID, Action: domain.OrgAuditActionOrgPatch},
+		{OrgID: f.org.ID, ActorID: f.owner.ID, Action: domain.OrgAuditActionMemberFunds, TargetUserID: &target},
+		{OrgID: f.org.ID, ActorID: f.owner.ID, Action: domain.OrgAuditActionBudgetReset,
+			TargetUserID: &target, PrevAmount: &prev},
+		{OrgID: f.org.ID, ActorID: f.owner.ID, Action: domain.OrgAuditActionTransferIn,
+			TargetUserID: &target, RequestKey: &key},
+		// 别的组织的审计行：不得出现在本组织的读面里。
+		{OrgID: other.ID, ActorID: f.owner.ID, Action: domain.OrgAuditActionOrgPatch},
+	}
+	for _, e := range entries {
+		require.NoError(t, f.repos.InsertOrgAudit(ctx, e))
+	}
+
+	got, err := f.repos.ListOrgAudit(ctx, f.org.ID, 100, 0)
+	require.NoError(t, err)
+	require.Len(t, got, 4, "只回本组织的 4 行（第 5 行属于别的组织）")
+	wantActions := []domain.OrgAuditAction{
+		domain.OrgAuditActionTransferIn, domain.OrgAuditActionBudgetReset,
+		domain.OrgAuditActionMemberFunds, domain.OrgAuditActionOrgPatch,
+	}
+	for i, want := range wantActions {
+		require.Equal(t, want, got[i].Action, "id 降序：第 %d 行应是 %s（最新在前）", i, want)
+		require.Equal(t, f.org.ID, got[i].OrgID)
+	}
+	require.Greater(t, got[0].ID, got[1].ID)
+	// 既有列原样搬运（转账行的 request_key、额度重置行的 prev_amount）。
+	require.NotNil(t, got[0].RequestKey)
+	require.Equal(t, key, *got[0].RequestKey)
+	require.NotNil(t, got[1].PrevAmount)
+	require.Equal(t, prev, *got[1].PrevAmount)
+
+	// 分页：limit=1/offset=1 ⇒ 第二新的一行；越过末页 ⇒ 空切片（不是错误）。
+	page, err := f.repos.ListOrgAudit(ctx, f.org.ID, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, domain.OrgAuditActionBudgetReset, page[0].Action)
+
+	tail, err := f.repos.ListOrgAudit(ctx, f.org.ID, 10, 99)
+	require.NoError(t, err)
+	require.Empty(t, tail, "越过末页 ⇒ 空结果（不是错误）")
 }
 
 // TestPGOrgMemberRemovalAndMembershipSnapshot 成员软删：行保留 status=removed + 审计；
@@ -508,4 +587,148 @@ func TestPGOrgTransferLockStress(t *testing.T) {
 			require.NoErrorf(t, err, "stress 第 %d 轮：不得出现 40P01/55P03", round)
 		}
 	}
+}
+
+// TestPGOrgListPageNonPositiveLimitUsesDefault 管理面组织列表的 `limit <= 0` 兜底
+// （P6 F3）：repository 层必须取缺省 50（openapi 缺省），**不得**因为 service 传了
+// 非正值就退化成「不带 LIMIT 的无界 SQL」——`ListOrganizations`（旧无参门面）正是
+// 走 `limit=0` 进来的。total 不受 limit 影响（仍是满足条件的总数）。
+func TestPGOrgListPageNonPositiveLimitUsesDefault(t *testing.T) {
+	f := newPGOrgFunds(t)
+	ctx := context.Background()
+
+	// 夹具已有 1 个组织；再造 50 个 ⇒ 恰 51 个（超过缺省页大小 50）。
+	for i := 0; i < 50; i++ {
+		_, err := f.repos.CreateOrganization(ctx, "list-default-"+itoa(i), f.owner.ID)
+		require.NoError(t, err)
+	}
+	var all int64
+	require.NoError(t, f.conn.QueryRow(ctx, `SELECT COUNT(*) FROM organizations`).Scan(&all))
+	require.Equal(t, int64(51), all, "夹具前提：库内组织恰 51 个（1 个夹具组织 + 50 个新建）")
+
+	for _, limit := range []int{0, -1} {
+		page, total, err := f.repos.ListOrganizationsPage(ctx, "", nil, limit, 0)
+		require.NoError(t, err)
+		require.Len(t, page, 50, "limit=%d 必须落到缺省 50（无界返回全部 51 行即为回归）", limit)
+		require.Equal(t, int64(51), total, "total 不受 limit 影响（满足条件的总数）")
+		require.Less(t, page[0].ID, page[len(page)-1].ID, "缺省页仍按 id 升序")
+	}
+}
+
+// TestPGOrgLeaveOrgMemberPrimitive S2 原语层的独立证据（service 用例证明的是
+// 「入口 → 形态 → 结果」，本用例证明**原语本身**的判据）：
+//   - 普通成员 ⇒ 软删 + `member_leave` 审计（不写 `member_remove`）；
+//   - 重复 / 非成员 ⇒ ErrNotFound；
+//   - **owner ⇒ ErrConflict，且不需要 `LockOrgOwner` 就能判出来**——这正是与
+//     `RemoveOrgMember` 的关键差异：自退的 actor 是目标行本人，没有 owner 可比。
+func TestPGOrgLeaveOrgMemberPrimitive(t *testing.T) {
+	ctx := context.Background()
+	f := newPGOrgFunds(t)
+
+	// 生产形态复刻：成员类事务 = 首语句 LockOrganization（service.orgFundPolicyTx）。
+	leaveTx := func(t *testing.T, userID int64) (*domain.OrgMember, error) {
+		t.Helper()
+		var out *domain.OrgMember
+		err := f.repos.WithTx(ctx, func(tx repository.TxStore) error {
+			if err := tx.LockOrganization(ctx, f.org.ID); err != nil {
+				return err
+			}
+			var err error
+			out, err = tx.LeaveOrgMember(ctx, f.org.ID, userID)
+			return err
+		})
+		return out, err
+	}
+
+	// ① 普通成员自退。
+	left, err := leaveTx(t, f.member.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrgMembershipStatusRemoved, left.Status)
+	require.Equal(t, f.member.ID, left.UserID)
+	require.Equal(t, int64(1), f.orgAuditCount(t, string(domain.OrgAuditActionMemberLeave)))
+	require.Zero(t, f.orgAuditCount(t, string(domain.OrgAuditActionMemberRemove)),
+		"自退不得写 member_remove（否则审计分不清「被移除」与「自己走的」）")
+
+	// ② 重复自退 ⇒ ErrNotFound（无 active 行）。
+	_, err = leaveTx(t, f.member.ID)
+	require.ErrorIs(t, err, repository.ErrNotFound)
+
+	// ③ owner 自退 ⇒ ErrConflict（U1），行保持 active。
+	_, err = leaveTx(t, f.owner.ID)
+	require.ErrorIs(t, err, repository.ErrConflict, "owner 不能退出组织")
+	require.Equal(t, int64(1), f.orgAuditCount(t, string(domain.OrgAuditActionMemberLeave)),
+		"409 不得写审计")
+
+	// ④ 非成员 ⇒ ErrNotFound。
+	outsider, err := f.repos.CreateUser(ctx, &domain.User{
+		Email: "leave-outsider@example.com", PasswordHash: "x",
+		Role: domain.RoleUser, Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	_, err = leaveTx(t, outsider.ID)
+	require.ErrorIs(t, err, repository.ErrNotFound)
+}
+
+// TestPGOrgLedgerOffsetPaging S3.1（org-member-selfservice）：台账/转账流水的
+// `limit + offset` **真分页**。
+//
+// 判据（A5）：
+//   - 第 2 页与第 1 页**不重叠**、并集按 id 降序连续（排序键是唯一列 `id` ⇒ 跨页不重复、
+//     不漏行）；
+//   - 越过末页 ⇒ 空结果（不是错误）；**本页不满 limit ⇒ 末页**（契约不带 total 的唯一
+//     末页信号）；
+//   - `offset` 负数与 `limit <= 0` 的兜底在仓储侧也不炸（PG 不认负 OFFSET）；
+//   - transfers 是 ledger 的 kind 子集，同一 offset 语义（同一条 SQL 形态）。
+func TestPGOrgLedgerOffsetPaging(t *testing.T) {
+	ctx := context.Background()
+	f := newPGOrgFunds(t)
+
+	// 造 5 条 admin_credit 流水（id 递增 ⇒ 降序页 = 最新在前）。
+	for i := 0; i < 5; i++ {
+		f.credit(t, 10, nil)
+	}
+	// 再造 3 条转账流水（transfer_in 从个人余额转出，先给 owner 充上个人余额）。
+	f.setPersonalBalance(t, f.owner.ID, 1000)
+	for i := 0; i < 3; i++ {
+		_, err := f.transfer(t, &domain.OrgTransferRequest{
+			OrgID: f.org.ID, ActorID: f.owner.ID, Direction: domain.OrgTransferDirectionIn,
+			AmountMillis: 5, RequestKey: "page-in-" + itoa(i),
+		})
+		require.NoError(t, err)
+	}
+
+	first, err := f.repos.ListOrgBalanceLogs(ctx, f.org.ID, 2, 0)
+	require.NoError(t, err)
+	require.Len(t, first, 2, "第 1 页满页")
+	second, err := f.repos.ListOrgBalanceLogs(ctx, f.org.ID, 2, 2)
+	require.NoError(t, err)
+	require.Len(t, second, 2, "第 2 页满页")
+	require.NotEqual(t, first[0].ID, second[0].ID, "第 2 页不得与第 1 页重叠")
+	require.NotEqual(t, first[1].ID, second[0].ID)
+	require.Greater(t, first[1].ID, second[0].ID, "id 降序跨页连续（无重复/漏行）")
+
+	// 末页信号：全量 8 行，limit=2 的第 4 页恰好满页、第 5 页空。
+	last, err := f.repos.ListOrgBalanceLogs(ctx, f.org.ID, 2, 6)
+	require.NoError(t, err)
+	require.Len(t, last, 2, "第 4 页（offset=6）恰满")
+	beyond, err := f.repos.ListOrgBalanceLogs(ctx, f.org.ID, 2, 8)
+	require.NoError(t, err)
+	require.Empty(t, beyond, "越过末页 ⇒ 空结果（不是错误）")
+
+	// 兜底：limit<=0 落到 100、offset<0 归零（PG 对负 OFFSET 直接报错）。
+	def, err := f.repos.ListOrgBalanceLogs(ctx, f.org.ID, 0, -5)
+	require.NoError(t, err)
+	require.Len(t, def, 8, "limit<=0 ⇒ 缺省 100，offset<0 ⇒ 0")
+
+	// transfers：kind 子集（transfer_in/out）同一 offset 语义。
+	tFirst, err := f.repos.ListOrgTransferLogs(ctx, f.org.ID, 2, 0)
+	require.NoError(t, err)
+	require.Len(t, tFirst, 2)
+	tSecond, err := f.repos.ListOrgTransferLogs(ctx, f.org.ID, 2, 2)
+	require.NoError(t, err)
+	require.Len(t, tSecond, 1, "转账共 3 行 ⇒ 第 2 页只剩 1 行（**本页不满 limit = 末页**）")
+	require.Greater(t, tFirst[1].ID, tSecond[0].ID, "id 降序跨页连续")
+	tBeyond, err := f.repos.ListOrgTransferLogs(ctx, f.org.ID, 2, 3)
+	require.NoError(t, err)
+	require.Empty(t, tBeyond)
 }

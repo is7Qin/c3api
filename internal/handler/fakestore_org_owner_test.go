@@ -22,16 +22,26 @@ func (f *fakeStore) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domai
 	return nil, repository.ErrNotFound
 }
 
-func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+func (f *fakeStore) ListOrgRoster(ctx context.Context, orgID int64, q string, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
 	return nil, 0, nil
 }
 
-func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+// ListOrgAudit 组织审计（org-admin-completeness S3）：纯接口形状，行为验收在真库。
+func (f *fakeStore) ListOrgAudit(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgAuditEntry, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
 	return nil, nil
 }
 
 func (f *fakeStore) GetMyOrgMembership(ctx context.Context, userID int64) (*domain.MyOrgMembership, error) {
 	return nil, repository.ErrNotFound
+}
+
+// ActiveOrgMembership 成员自退的前置读（S2）：纯接口形状，行为验收在真库。
+func (f *fakeStore) ActiveOrgMembership(ctx context.Context, userID int64) (int64, domain.OrgRole, bool, error) {
+	return 0, "", false, nil
 }
 
 func (f *fakeStore) LoadOrgMemberships(ctx context.Context) ([]domain.OrgMembershipFact, error) {
@@ -47,6 +57,11 @@ func (f *fakeStore) ListMyInvitations(ctx context.Context, emailNormalized strin
 }
 
 func (f *fakeStore) GetOrgInviteByToken(ctx context.Context, tokenHash string) (*domain.OrgInvite, error) {
+	return nil, repository.ErrNotFound
+}
+
+// GetOrgInviteRef 邀请定位投影（S1 的 `{id}` 分支）：纯接口形状，行为验收在真库。
+func (f *fakeStore) GetOrgInviteRef(ctx context.Context, inviteID int64) (*domain.OrgInviteRef, error) {
 	return nil, repository.ErrNotFound
 }
 
@@ -96,6 +111,11 @@ func (t *fakeTx) TransferOrgFunds(ctx context.Context, req *domain.OrgTransferRe
 }
 
 func (t *fakeTx) RemoveOrgMember(ctx context.Context, orgID, targetUserID, actorID int64) (*domain.OrgMember, error) {
+	return nil, repository.ErrNotFound
+}
+
+// LeaveOrgMember 成员自退（S2）：纯接口形状，行为验收在真库。
+func (t *fakeTx) LeaveOrgMember(ctx context.Context, orgID, userID int64) (*domain.OrgMember, error) {
 	return nil, repository.ErrNotFound
 }
 

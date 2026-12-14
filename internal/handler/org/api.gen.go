@@ -127,6 +127,32 @@ type ErrorResponseReason string
 // ErrorResponseStorage 判定所依据的实际存储（`window_invalid`/`window_ambiguous` 不携带）
 type ErrorResponseStorage string
 
+// OrgAuditLogEntry 组织操作审计行（`org_audit_log`；字段 = 既有列，不新增审计表）。 `action` 是**形状**词表（DB 只兜形状 CHECK `^[a-z_]{1,32}$`，词表收敛在 Go 常量 `domain.OrgAuditAction*`）：transfer_in/transfer_out/member_remove/ member_funds/budget_reset/invite_create/invite_revoke/invite_accept/ org_patch/**org_create**。
+type OrgAuditLogEntry struct {
+	// Action 审计动作词表（见 domain.OrgAuditAction*）
+	Action string `json:"action"`
+
+	// ActorId 操作者 user_id（组织创建 = 创建者）
+	ActorId   int64     `json:"actor_id"`
+	CreatedAt time.Time `json:"created_at"`
+	Id        int64     `json:"id"`
+	OrgId     int64     `json:"org_id"`
+
+	// PrevAmount 动作前金额基线（额度重置 = 被清掉的已用额；转账 = 动账前组织余额；其余 null）
+	PrevAmount *int64 `json:"prev_amount"`
+
+	// RequestKey 转账幂等键（仅转账行）
+	RequestKey *string `json:"request_key"`
+
+	// TargetUserId 动作目标成员（无目标动作为 null）
+	TargetUserId *int64 `json:"target_user_id"`
+}
+
+// OrgAuditLogResponse 本组织审计行当前页（id 降序）。**不带 `total`**（与 ledger 同构：审计面是 翻页回看，不是有界报表；「本页不满 limit」即为末页信号）。
+type OrgAuditLogResponse struct {
+	Entries []OrgAuditLogEntry `json:"entries"`
+}
+
 // OrgInvite 邀请行（`org_invites`）。**永不回显 token**——库内只有 sha256 哈希，明文只在邮件里。
 type OrgInvite struct {
 	AcceptedAt *time.Time `json:"accepted_at"`
@@ -551,20 +577,33 @@ type OrganizationWallet struct {
 // Error defines model for Error.
 type Error = ErrorResponse
 
+// GetUserOrgAuditParams defines parameters for GetUserOrgAudit.
+type GetUserOrgAuditParams struct {
+	Limit  *int `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
+}
+
 // GetUserOrgLedgerParams defines parameters for GetUserOrgLedger.
 type GetUserOrgLedgerParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Offset 跳过行数（缺省 0；负数归零）。响应仍是数组、**不带 total**：「本页不满 limit」 即末页信号（与 `/api/user/org/audit` 同口径）。
+	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
 // GetUserOrgMembersParams defines parameters for GetUserOrgMembers.
 type GetUserOrgMembersParams struct {
-	Limit  *int `form:"limit,omitempty" json:"limit,omitempty"`
-	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
+	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *int    `form:"offset,omitempty" json:"offset,omitempty"`
+	Q      *string `form:"q,omitempty" json:"q,omitempty"`
 }
 
 // GetUserOrgTransfersParams defines parameters for GetUserOrgTransfers.
 type GetUserOrgTransfersParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Offset 跳过行数（缺省 0；负数归零）。**响应仍是数组、不带 total**（与 audit 同口径）： 「本页不满 limit」即末页信号——翻页回看的语义下为一个 O(流水行数) 的 COUNT 再加一次扫描不值得。
+	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
 // GetUserOrgUsageParams defines parameters for GetUserOrgUsage.
@@ -602,6 +641,9 @@ type ServerInterface interface {
 	// 组织可编辑字段（owner；当前只有 name，last-write-wins + 审计行）
 	// (PATCH /api/user/org)
 	PatchUserOrg(w http.ResponseWriter, r *http.Request)
+	// 组织操作审计（owner）：本组织、id 降序、分页
+	// (GET /api/user/org/audit)
+	GetUserOrgAudit(w http.ResponseWriter, r *http.Request, params GetUserOrgAuditParams)
 	// 邀请列表（owner）：status/email/过期时刻；**永不回显 token**
 	// (GET /api/user/org/invites)
 	GetUserOrgInvites(w http.ResponseWriter, r *http.Request)
@@ -614,7 +656,7 @@ type ServerInterface interface {
 	// 重发邀请（owner）：复用同一 pending 行，刷新 token/expires_at
 	// (POST /api/user/org/invites/{id}/resend)
 	PostUserOrgInvitesIdResend(w http.ResponseWriter, r *http.Request, id int64)
-	// 组织资金台账（owner；id 降序，最多 200 行）
+	// 组织资金台账（owner；id 降序，最多 200 行，offset 分页）
 	// (GET /api/user/org/ledger)
 	GetUserOrgLedger(w http.ResponseWriter, r *http.Request, params GetUserOrgLedgerParams)
 	// 成员 roster（owner）：分页只读额度计数器（O(成员)，**不含任何用量聚合**）
@@ -662,6 +704,12 @@ func (_ Unimplemented) PatchUserOrg(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// 组织操作审计（owner）：本组织、id 降序、分页
+// (GET /api/user/org/audit)
+func (_ Unimplemented) GetUserOrgAudit(w http.ResponseWriter, r *http.Request, params GetUserOrgAuditParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // 邀请列表（owner）：status/email/过期时刻；**永不回显 token**
 // (GET /api/user/org/invites)
 func (_ Unimplemented) GetUserOrgInvites(w http.ResponseWriter, r *http.Request) {
@@ -686,7 +734,7 @@ func (_ Unimplemented) PostUserOrgInvitesIdResend(w http.ResponseWriter, r *http
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 组织资金台账（owner；id 降序，最多 200 行）
+// 组织资金台账（owner；id 降序，最多 200 行，offset 分页）
 // (GET /api/user/org/ledger)
 func (_ Unimplemented) GetUserOrgLedger(w http.ResponseWriter, r *http.Request, params GetUserOrgLedgerParams) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -774,6 +822,41 @@ func (siw *ServerInterfaceWrapper) PatchUserOrg(w http.ResponseWriter, r *http.R
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PatchUserOrg(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetUserOrgAudit operation middleware
+func (siw *ServerInterfaceWrapper) GetUserOrgAudit(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetUserOrgAuditParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserOrgAudit(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -877,6 +960,14 @@ func (siw *ServerInterfaceWrapper) GetUserOrgLedger(w http.ResponseWriter, r *ht
 		return
 	}
 
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetUserOrgLedger(w, r, params)
 	}))
@@ -909,6 +1000,14 @@ func (siw *ServerInterfaceWrapper) GetUserOrgMembers(w http.ResponseWriter, r *h
 	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
 	if err != nil {
 		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "q" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "q", r.URL.Query(), &params.Q)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "q", Err: err})
 		return
 	}
 
@@ -1025,6 +1124,14 @@ func (siw *ServerInterfaceWrapper) GetUserOrgTransfers(w http.ResponseWriter, r 
 	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
 	if err != nil {
 		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
 		return
 	}
 
@@ -1233,6 +1340,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Patch(options.BaseURL+"/api/user/org", wrapper.PatchUserOrg)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/org/audit", wrapper.GetUserOrgAudit)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/org/invites", wrapper.GetUserOrgInvites)

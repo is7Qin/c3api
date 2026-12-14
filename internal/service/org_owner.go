@@ -39,6 +39,14 @@ const (
 	orgRosterMaxLimit     = 200
 )
 
+// orgAuditDefaultLimit / orgAuditMaxLimit 组织审计的分页边界
+// （org-admin-completeness S3）：缺省 50、上限 200。比 roster 的缺省更小——审计行
+// 增长与资金动作同速（每笔转账 1 行），首屏只需最近的动作。
+const (
+	orgAuditDefaultLimit = 50
+	orgAuditMaxLimit     = 200
+)
+
 // GetOrgOwnerSummary owner 组织摘要（GET /api/user/org）。
 func (s *Service) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.OrgOwnerSummary, error) {
 	if orgID <= 0 {
@@ -54,9 +62,17 @@ func (s *Service) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.
 // ListOrgRoster 成员 roster（GET /api/user/org/members）：**O(成员) 分页读面**，
 // 只返回额度计数器（P5 规模硬化 S1/S2）。limit 缺省 100 / 上限 200（ClampLimit 同源
 // 的边界在这里再兜一层：service 是权威，handler 只搬运）；offset 负数归零。
-func (s *Service) ListOrgRoster(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
+//
+// `q`（org-admin-completeness S3）：trim 后空 = 不过滤；非空按 `users.email`
+// 大小写不敏感子串过滤（`%`/`_` 在 repository 侧转义），`total` 因此是**过滤后**
+// 计数。长度上限与组织搜索同源（orgSearchMaxRunes）：超长 ⇒ 400 而不是静默忽略。
+func (s *Service) ListOrgRoster(ctx context.Context, orgID int64, q string, limit, offset int) ([]*domain.OrgRosterMember, int64, error) {
 	if orgID <= 0 {
 		return nil, 0, ErrNotFound
+	}
+	q = strings.TrimSpace(q)
+	if len([]rune(q)) > orgSearchMaxRunes {
+		return nil, 0, ErrInvalidInput
 	}
 	switch {
 	case limit <= 0:
@@ -67,15 +83,44 @@ func (s *Service) ListOrgRoster(ctx context.Context, orgID int64, limit, offset 
 	if offset < 0 {
 		offset = 0
 	}
-	rows, total, err := s.store.ListOrgRoster(ctx, orgID, limit, offset)
+	rows, total, err := s.store.ListOrgRoster(ctx, orgID, q, limit, offset)
 	if err != nil {
 		return nil, 0, mapRepoErr(err)
 	}
 	return rows, total, nil
 }
 
+// ListOrgAudit 组织操作审计（GET /api/user/org/audit，org-admin-completeness S3）：
+// 本组织、id 降序、分页。limit 缺省 50 / 上限 200，offset 负数归零。
+//
+// orgID 只来自 `OrgScope`（handler 从 ctx 取，不接受请求参数）⇒ 越域在中间件层
+// 已是 404，本方法只做分页钳制与错误映射。**不返回 total**（翻页回看，见 openapi
+// 的 OrgAuditLogResponse 说明）。
+func (s *Service) ListOrgAudit(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgAuditEntry, error) {
+	if orgID <= 0 {
+		return nil, ErrNotFound
+	}
+	switch {
+	case limit <= 0:
+		limit = orgAuditDefaultLimit
+	case limit > orgAuditMaxLimit:
+		limit = orgAuditMaxLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.store.ListOrgAudit(ctx, orgID, limit, offset)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	return rows, nil
+}
+
 // ListOrgTransfers 转账记录（GET /api/user/org/transfers；id 降序，limit 钳 [1,200]）。
-func (s *Service) ListOrgTransfers(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+//
+// 分页（spec S3.1）：offset 负数归零；**不返回 total**——「本页不满 limit」即末页
+// （与 ledger/audit 同口径）。排序键是唯一列 `id`，跨页不会重复/漏行。
+func (s *Service) ListOrgTransfers(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
 	if orgID <= 0 {
 		return nil, ErrNotFound
 	}
@@ -85,7 +130,10 @@ func (s *Service) ListOrgTransfers(ctx context.Context, orgID int64, limit int) 
 	case limit > orgLedgerMaxLimit:
 		limit = orgLedgerMaxLimit
 	}
-	rows, err := s.store.ListOrgTransferLogs(ctx, orgID, limit)
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.store.ListOrgTransferLogs(ctx, orgID, limit, offset)
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
@@ -240,6 +288,53 @@ func (s *Service) ResetOrgMemberBudgetByOwner(ctx context.Context, orgID, actorI
 		logx.Int64("user_id", targetUserID), logx.Int64("prev_used_millis", prev),
 		logx.Int64("actor_id", actorID))
 	return prev, nil
+}
+
+// LeaveMyOrganization 成员**自退**（POST /api/user/me/org/leave）。
+//
+// 形状（spec §6 S2）：
+//  1. 前置读 `ActiveOrgMembership(userID)` 拿 org_id + role（无 active 资格 ⇒ 404）；
+//  2. **事务前**先判 owner ⇒ 409（U1：owner 不能退出，所有权转让另立单）；
+//  3. 事务 = `orgFundPolicyTx`（首语句 LockOrganization，K7′）→ 原语
+//     `tx.LeaveOrgMember` 内**再判一次** owner（409）——两次判定的意义不同：事务前那次
+//     省掉一次必然失败的事务；事务内那次的判据是 **FOR UPDATE 行**（授权快照的陈旧窗口
+//     ≤200ms 足以让「刚被提升为 owner 的成员」自退成功，那会让组织进入无 active owner
+//     状态）；
+//  4. 提交后 `invalidateOrgMembership`（Multipliers + Users）：与 accept/owner 软删走
+//     同一条失效通路（只发 Multipliers 不会重载 membership 快照）。
+//
+// 不做的事（有意）：**不硬删**行、不清 `spend_used_millis`、不动资金流水与在途
+// `payer_kind='org'` 行（付款主体在请求出生时已盖章，结算侧永不重写）。
+func (s *Service) LeaveMyOrganization(ctx context.Context, userID int64) (*domain.OrgMemberRemoval, error) {
+	if userID <= 0 {
+		return nil, ErrInvalidInput
+	}
+	orgID, role, ok, err := s.store.ActiveOrgMembership(ctx, userID)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: org membership user=%d", ErrNotFound, userID)
+	}
+	if role == domain.OrgRoleOwner {
+		// U1：owner 退出会让组织进入「无 active owner」状态（`org_members_one_owner`
+		// 只保证至多一个，不保证至少一个），而仓库里没有组织级 owner 转移命令。
+		return nil, fmt.Errorf("%w: organization owner cannot leave (transfer ownership first)", ErrConflict)
+	}
+	var out *domain.OrgMember
+	txErr := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
+		var err error
+		out, err = tx.LeaveOrgMember(ctx, orgID, userID)
+		return err
+	})
+	if txErr != nil {
+		return nil, mapOrgWriteErr(txErr)
+	}
+	// 成员集合变化 ⇒ 政策域 + 授权快照（Users）双失效。
+	s.invalidateOrgMembership(ctx)
+	s.log.Info("organization member left", logx.Int64("org_id", orgID),
+		logx.Int64("user_id", userID))
+	return &domain.OrgMemberRemoval{UserID: out.UserID, Status: out.Status}, nil
 }
 
 // invalidateOrgMembership 成员集合变化后的失效（与 invalidateOrgPolicy 的差别：

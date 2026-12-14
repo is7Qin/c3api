@@ -244,10 +244,21 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 ```
 
 - **组织 owner 面（0020，P4）**：`org_invites` / `org_audit_log` 是 raw SQL 面（无 ent
-  实体），持久面在 `org_invites_repo.go`（邀请 + 审计写点）与 `org_owner_repo.go`
-  （组织摘要/roster/成员软删/成员本人面/授权快照装载/转账）。三条结构约束：
-  **按 token accept**（`token_hash` 唯一索引；明文 token 只在邮件里，service 生成
-  `sha256` 后落库——`org_invites` **不存 role 列**，邀请恒为 member）；部分唯一
+  实体），持久面在 `org_invites_repo.go`（邀请 + `InsertOrgAudit` 唯一实现）与
+  `org_owner_repo.go`（组织摘要/roster/成员软删/成员本人面/授权快照装载/转账）。
+  **`org_audit_log` 写点共三处**：`org_invites_repo.go` 的 `InsertOrgAudit`（邀请 +
+  `org_owner_repo.go` 的资金/成员动作都经它，含 `Action.Valid()` 形状校验）；
+  `org_owner_repo.go` 的 `PatchOrganizationAudited` CTE 直写 INSERT（`org_patch`，
+  原语自身执行 `if !action.Valid()`）；第三处是 `org_repo.go` 的
+  `CreateOrganizationForOwner` CTE 直写 INSERT（`org_create` 编译期常量，不过
+  `Valid()`——三处里唯一不过校验的，由 `domain.TestOrgAuditActionVocabularyShape`
+  钉住形状）。
+  三条结构约束：
+  **邀请的定位与授权是两回事**（`token_hash` 唯一索引；明文 token 只在邮件里，service
+  生成 `sha256` 后落库——`org_invites` **不存 role 列**，邀请恒为 member）：定位可以走
+  `{token}`（邮件链接）或 `{id}`（本人面列表 → `GetOrgInviteRef` 只读 `(org_id,
+  token_hash)`，**无锁、无授权判定**），授权判据只有一条——service 事务闭包内的
+  `orgInviteRecipient`（登录邮箱折叠匹配，不符 404、大小写变体歧义 409）；部分唯一
   `(org_id, email_normalized) WHERE status='pending'` 让 resend 复用同一行、并发重复
   邀请撞 23505 ⇒ 409；`org_audit_log.action` 是形状 CHECK（词表在
   `domain.OrgAuditAction*`），`(org_id, request_key)` 部分唯一承载转账幂等。
@@ -256,9 +267,49 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   users`）；**不预锁 organizations**（钱包类事务先锁组织行会与结算车道反向成环）。
   `LockOrgOwner` 是写命令的事务内二次校验（非 owner = ErrNotFound ⇒ 404）；
   `RemoveOrgMember` 软删 + 审计、`AcceptOrgInviteMembership` removed 行原地再激活。
+  **成员自退是独立原语 `LeaveOrgMember`**（spec org-member-selfservice S2）：首语句
+  `LockOrganization` → `LockOrgMember` → `role='owner' ⇒ ErrConflict`（409，**不需要**
+  `LockOrgOwner`——actor 就是目标行本人）→ `UPDATE status='removed'` → 审计
+  `member_leave`（actor = target = 本人）。不复用 `RemoveOrgMember`：那个的 action 固定
+  `member_remove` 且要求 owner 复核，两件事混用会让审计分不清「被移除」与「自己走的」。
+  `ActiveOrgMembership(ctx, userID) → (orgID int64, role domain.OrgRole, ok bool, err error)` 是它的前置读（带 org_id；契约投影
+  `GetMyOrgMembership` 按 K10 不含 org_id）。
   `balance_logs` 的 `org_transfer` 分录仍经 ent 构建器（`OrgRepo.client`，同一事务
   client）：列是 `character varying`，ent 侧枚举值必须与 `domain.BalanceLogSource`
   词表逐字一致。
+
+- **组织管理面读写的两条新增形态（spec org-admin-completeness S1/S2/S3）**：
+  - **自建组织 = 单条数据修改 CTE**（`org_repo.go` 的 `CreateOrganizationForOwner`）：
+    一次往返原子完成 `organizations` + `org_wallets` + `org_members(role='owner',
+    use_org_balance=true, fallback_personal=true)` + `org_audit_log('org_create')`；
+    该审计 INSERT 是第三处写点（SQL 直写，不走 `InsertOrgAudit`；三处里只有它不过 `Valid()`）。
+    **它是与管理面 `CreateOrganization` 并列的两个方法，不是就地扩展**：admin 那条
+    「`created_by` 只做记录、不建成员行」，扩了会把 platform_admin 锁进
+    `org_members_active_user`（第二次建组织 23505 ⇒ 管理面当场不可用）。两开关显式
+    写 `true/true` 是**本单裁决**（列默认 `false/false` ⇒ 创建者会立刻走个人余额）。
+    单语句 ⇒ 不新增 TxStore 原语、不进 K7′ 锁序族（无自有行锁；409 的唯一判据是
+    部分唯一索引）。
+  - **搜索/分页的单一事实源**：管理面列表的 WHERE 只由 `orgListWhere` 构造（组织名
+    `ILIKE` **或** `EXISTS(org_members JOIN users … email ILIKE)` —— owner 也是成员行，
+    一条 EXISTS 同时覆盖两者），`items` 与 `total` 共用同一片段与同一参数切片（手抄
+    两份 WHERE 会分叉，这里连抄的机会都没有）。LIKE 转义只在 `orgSearchPattern` 一处
+    （`\` / `%` / `_`）：不转义时 `%` 就是「匹配一切」的假筛选、`_` 是单字符通配，
+    两者都不是可见故障形态。roster 的 `q` 复用同一函数（`orgRosterSQL` 的 `$4`，
+    `NULL` = 不过滤），`orgRosterCountSQL` 与它同谓词 ⇒ `total` 是**过滤后**计数。
+    三处 ILIKE（组织名 / 成员邮箱 / roster）都显式写 `ESCAPE '\'`（与 PG 缺省等价，
+    写出来是模式构造器与 SQL 的成对约定，防后人改构造器时静默失配）。
+    `ListOrganizationsPage` 对 `limit <= 0` 取缺省 50（openapi 缺省；service 恒给
+    [1,200]，repository 层不再有无界 SQL）；旧无参 `ListOrganizations` 已**无调用点**
+    （只剩冻结的 repository.go 门面转发），别再新增调用。items 与 total 是**两次往返**
+    （不是 `COUNT(*) OVER ()` 单语句）：窗口函数值只存在于返回行上，OFFSET 越界时
+    空页会把 total 一并吞成 0（页面把「有数据」错报成空态）；回归锚是
+    `server.TestAdminOrganizationSearchA5` 的越界 offset 断言。
+  - **审计读面** `ListOrgAudit`（`org_owner_repo.go`）：本组织、`id DESC`、limit/offset，
+    列清单 = `orgAuditLogColumns`（既有列，不新增审计表）；**不返回 total**（翻页回看，
+    与 ledger 同构）。新增审计动作（如 `org_create`）只是词表事实，`action` 列是
+    **形状** CHECK ⇒ 无需迁移。
+  - **门面落点**：本单新增的 `Repository` 门面方法写在 `org_repo.go` /`org_owner_repo.go`
+    里（`repository.go` 不在允许路径内，且它那两条既有门面签名被冻结）。
 
 ## 组织报表与统计面规模（P5，spec K15–K18 / §12-P5）
 
@@ -283,11 +334,13 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
     大窗口聚合）。
 - **roster 是 O(成员) 分页读面，绝不聚合 usage_logs**（P5 S1/S2）：`ListOrgRoster` 的
   计划门 `TestOrgRosterPlanTouchesNoUsageLogs`（真库 EXPLAIN 遍历 relation 名：出现
-  `usage_logs*` 即红）。1k 成员实测（LIMIT 100）：planning 0.50ms / execution 0.73ms
-  （`Limit → Sort → Hash Join(org_members, users)`）。P4 的「全员 30d 用量聚合」= 每次
-  翻页扫 30 分区（1k 成员 × 100 请求/天 ≈ 300 万行）——**不要再加回来**；用量走
-  `/api/user/org/usage`（单组织窗口报表）。`total` 用 `COUNT(*)` 走 `org_members`
-  PK `(org_id,user_id)` 前缀范围（只数不扫行）。
+  `usage_logs*` 即红）——**带 `q` 与不带 `q` 两种形态都被 EXPLAIN 覆盖**（S3 起
+  `$4` = email 子串模式，`NULL` = 不过滤）。1k 成员实测（LIMIT 100）：planning 0.50ms /
+  execution 0.73ms（`Limit → Sort → Hash Join(org_members, users)`）。P4 的「全员 30d
+  用量聚合」= 每次翻页扫 30 分区（1k 成员 × 100 请求/天 ≈ 300 万行）——**不要再加回来**；
+  用量走 `/api/user/org/usage`（单组织窗口报表）。`total` 用 `COUNT(*)` 走 `org_members`
+  PK `(org_id,user_id)` 前缀范围（只数不扫行）；**S3 起 `q` 非空时 total 是过滤后计数**
+  （`orgRosterCountSQL` 与 `orgRosterSQL` 同谓词、同转义函数）。
 - **写侧：stats-agg 三桶同事务（P5）**：`LoadAggRange` 返回 cube + entity（含新
   `entity_type='org'`）+ 组织**小时**桶三份结果；`AggregateRange` 在**同一事务**里
   DELETE+INSERT 三张表并推进 watermark（失败整体回滚 ⇒ 重算不双计）。三张桶表的
@@ -309,6 +362,16 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 - **`usage_org_group_hourly` 只收真实分组行**：`group_id → groups(id)` 外键 ⇒ 写侧
   `group_id IS NOT NULL` 且不 COALESCE 成 0（未分组请求不出现在「按分组」切片；组织
   总量/按模型仍由 entity 桶全量覆盖）。groups 是软删（行恒在）⇒ 外键成立。
+- **这套写侧原语的唯一调用方是 stats-agg worker**：`Stats.AcquireStatsAggLock`（与
+  worker **同一把** `pg_try_advisory_lock`，会话级、专用连接持有整周期）、
+  `Partitions.Ensure{UsageStats,UsageEntityStats,UsageOrgGroup}Partitions(ctx, from, to)`、
+  `Stats.LoadStatsAggWatermark` / `InitStatsAggWatermark`（zero ⇒ `now − lag`，**绝不**
+  把水位写成零值）、`Stats.LoadAggRange` + `Stats.AggregateRange(delFrom, delTo,
+  当前 watermark, …)`（watermark 不变，只做窗口覆盖写 ⇒ 幂等）。
+  ⚠ **原「运维一次性回填工具」已按用户裁决整体删除（2026-12-14，spec
+  org-member-selfservice S0）**：不要再为「运维回填」加回调用点或第二个 `main`——
+  `cmd/` 下只允许存在 `cmd/server` 这一个装配点（`TestImportGraphSingleCompositionRoot`
+  钉住），产品路径仍不回填（K18）。这些导出面保留是因为 worker 在用，不是因为留给工具。
 - **保留期**：`usage.stats_retention_days` 同时决定三张统计桶（`usage_stats` /
   `usage_entity_stats` / `usage_org_group_hourly`）的**分区 DROP**，同一个 retention
   循环、逐表错误隔离——P5 r2 的「新表非分区 + 有界 DELETE」已删除（F1：删除吞吐上限

@@ -25,6 +25,7 @@ type OrgFundsStore interface {
 	// GetOrgWallet 组织钱包行（缺失 → repository.ErrNotFound ⇒ 404）。钱包行
 	// 恒存在（迁移回填 + 建组织同事务插入），缺失只剩数据损坏/未迁移。
 	GetOrgWallet(ctx context.Context, orgID int64) (*domain.OrgWallet, error)
-	// ListOrgBalanceLogs 组织资金流水（id 降序，limit 由来电钳到 [1,200]）。
-	ListOrgBalanceLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error)
+	// ListOrgBalanceLogs 组织资金流水（id 降序；limit 由来电钳到 [1,200]，offset 负数归零）。
+	// 响应仍是数组、不带 total：「本页不满 limit」即末页信号（与 audit 同口径）。
+	ListOrgBalanceLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error)
 }

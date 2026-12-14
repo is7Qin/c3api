@@ -40,7 +40,7 @@ func (s OrgInviteStatus) Valid() bool {
 }
 
 // OrgInvite 邀请行（`org_invites`）。**库内只有 token_hash**，明文 token 只出现在
-// 邀请邮件里、永不回显（按 token accept 的结构前提，review-authz S3）。
+// 邀请邮件里、永不回显（review-authz S3）。
 //
 // **没有 role 字段**：邀请恒为 member（邀请表不存 role 列）——既消灭「造一条 owner
 // 邀请」的越权面，也免掉一个值域枚举的 contract 债。
@@ -57,9 +57,16 @@ type OrgInvite struct {
 	UpdatedAt       time.Time
 }
 
-// MyInvitation 发给当前登录用户的一条邀请（本人面视图）。**不暴露邀请 id 与 token**
-// （accept/decline 用邮件里的 token）；org_id 只用于服务层内部，不投影到契约。
+// MyInvitation 发给当前登录用户的一条邀请（本人面视图）。**org_id 只用于服务层内部，
+// 不投影到契约**；**token 永不投影**（库内只有 sha256，明文只在邀请邮件里）。
+//
+// `ID` 是**会话面定位键**，不是授权依据（本单 r3 订正，原文写「不暴露 id」）：
+// 提示条要一键接受/拒绝，就必须在列表里给出一个稳定的定位键；但按 id 定位**不等于**
+// 按 id 授权——服务层拿到 id 后只无锁读出 `(org_id, token_hash)`，随后仍是同一个事务
+// 闭包 + 唯一判据 `orgInviteRecipient`（登录邮箱折叠匹配、歧义 409）。所以「枚举 id
+// 即抢」不成立：他人的 id 只会让闭包判出 404。
 type MyInvitation struct {
+	ID        int64
 	OrgID     int64
 	OrgName   string
 	Status    OrgInviteStatus
@@ -67,8 +74,21 @@ type MyInvitation struct {
 	CreatedAt time.Time
 }
 
+// OrgInviteRef 邀请的**定位**投影（accept/decline 的 id 分支专用）：只含
+// `(org_id, token_hash)`，无锁读、**不做任何授权判定**。
+//
+// 为什么单独一个类型：把这个投影与完整行 `OrgInvite` 分开，读者一眼能看出「这里拿到的
+// 东西只够喂给事务闭包，不够做任何判定」——持有 TokenHash 也不能反推明文 token，
+// 更不能替代 `orgInviteRecipient` 的邮箱判据。
+type OrgInviteRef struct {
+	ID        int64
+	OrgID     int64
+	TokenHash string
+}
+
 // OrgAuditAction 组织审计动作（`org_audit_log.action`，形状 CHECK）。P4 的写点：
-// 转账双分录、成员软删、成员资金面、额度重置、组织改名、邀请创建/撤销/接受。
+// 转账双分录、成员软删、成员资金面、额度重置、组织改名、邀请创建/撤销/接受；
+// org-admin-completeness S1 新增**组织创建**（用户自建组织）。
 type OrgAuditAction string
 
 const (
@@ -81,6 +101,18 @@ const (
 	OrgAuditActionInviteRevoke OrgAuditAction = "invite_revoke"
 	OrgAuditActionInviteAccept OrgAuditAction = "invite_accept"
 	OrgAuditActionOrgPatch     OrgAuditAction = "org_patch"
+	// OrgAuditActionOrgCreate 组织创建（用户自建组织，S1）。词表当时**没有**创建
+	// 动作：管理面建组织不写审计（created_by 就是记录），用户自建必须留痕
+	// （「谁在什么时候给自己开了一个组织」是资金/权限链的起点）。
+	// 列是**形状** CHECK（`^[a-z_]{1,32}$`）⇒ 新增动作不需要迁移。
+	OrgAuditActionOrgCreate OrgAuditAction = "org_create"
+	// OrgAuditActionMemberLeave 成员**自退**（`POST /api/user/me/org/leave`）。
+	//
+	// 为什么不复用 `member_remove`：那是「owner 把成员移出」的语义（actor = owner，
+	// target = 别人）；自退的 actor 与 target 是**同一个人**。词表是「谁是操作者」的
+	// 唯一面，复用会让审计分不清「被移除」与「自己走的」——而这正是争议时唯一要回答
+	// 的问题。形状 CHECK ⇒ 不需要迁移（同上）。
+	OrgAuditActionMemberLeave OrgAuditAction = "member_leave"
 )
 
 // Valid 形状是否满足 0019 的 CHECK（`^[a-z_]{1,32}$`）；同时是词表收敛的兜底

@@ -7,11 +7,19 @@ package service
 // 组织**邀请**服务层（spec 2026-12-12-org-shared-balance §4.5 / §9.3，P4）：
 // owner 侧创建/重发/撤销 + 本人侧列表/接受/拒绝。
 //
-// # 按 token 是安全判据（review-authz S3）
+// # accept/decline 的两种定位：token 与 id（r3：id 只定位，不授权）
 //
-// 邀请 id 是自增的：按 id accept 等于「枚举即抢他人邀请」。因此 accept/decline 的
-// 唯一输入是**邮件里的明文 token**（库内存 sha256），且在同一事务内校验
-// 「登录邮箱 == email_normalized」，不符一律 404（不暴露邀请是否存在）。
+// 授权判据**不是** id 也不是 token，而是「登录邮箱 == email_normalized」：邀请接受
+// 必须在同一事务内校验这条，不符一律 404（不暴露邀请是否存在）。
+//
+// 定位方式有两个入口（会话面提示条要一键操作，列表里只有 id；邮件链接里有 token）：
+//   - `{token}`：明文 token → sha256 → 无锁读邀请拿到 org_id；
+//   - `{id}`：无锁读**定位投影** `(org_id, token_hash)`（`GetOrgInviteRef`，无授权判定）。
+//
+// 两条路径汇合后走**同一个事务闭包**（`orgInviteLocator` 之后的那段）：FOR UPDATE 锁定
+// 邀请行 → `orgInviteRecipient`（收件人判据）→ pending → 过期 → 状态迁移。所以
+// 「按 id accept」**不等于**「枚举即抢」：他人的 id 只会让闭包判出 404，id 分支里
+// **没有**任何邮箱比较（第二份判据由 `org_invite_tx_gate_test.go` 钉死）。
 // accept 后的成员角色**恒为 member**（org_invites 不存 role 列）。
 //
 // # 锁序（K7′ 扩展槽位）
@@ -280,15 +288,63 @@ func (s *Service) ListMyInvitations(ctx context.Context, userID int64) ([]*domai
 	return rows, nil
 }
 
-// AcceptInvitation 接受邀请（POST /api/user/me/invitations/accept，**按 token**）。
+// orgInviteLocator accept/decline 的**定位**步骤（两条路径的唯一汇合点）：
+// 入参是 openapi 契约面的二选一（`inviteID > 0` 或 `token != ""`），返回
+// `(orgID, tokenHash)` 供后续事务闭包使用。
+//
+// 判据纪律（**这是整个 id 支持的边界**）：
+//   - 「恰一」在此判定：都缺或都给 ⇒ ErrInvalidInput（400）。handler 只搬运，不重复判；
+//   - `{id}` 分支**只**经 `GetOrgInviteRef` 无锁读 `(org_id, token_hash)`，**不做任何
+//     授权判定**，也不碰邮箱/状态/过期；缺失 ⇒ 404；
+//   - `{token}` 分支仍走原来的 `GetOrgInviteByToken`（明文 → sha256 → 无锁读定位 org_id）；
+//   - 两条分支返回后由调用方进**同一个** `orgFundPolicyTx` 闭包，权威判据（
+//     `orgInviteRecipient` + pending + 过期）在闭包里对 FOR UPDATE 行重做。
+//
+// 因此「按 id 枚举」拿不到任何额外信息：他人的 id 要么 404（行不存在），要么在闭包里
+// 被收件人判据判成 404——与 token 路径逐字同码。
+func (s *Service) orgInviteLocator(ctx context.Context, inviteID int64, token string) (orgID int64, tokenHash string, err error) {
+	token = strings.TrimSpace(token)
+	switch {
+	case inviteID > 0 && token != "":
+		// 都给 ⇒ 歧义：不猜用户意图（猜错一侧就是「以为按 id 其实按 token」）。
+		return 0, "", ErrInvalidInput
+	case inviteID > 0:
+		ref, err := s.store.GetOrgInviteRef(ctx, inviteID)
+		if err != nil {
+			return 0, "", mapRepoErr(err)
+		}
+		return ref.OrgID, ref.TokenHash, nil
+	case token != "":
+		if len(token) > orgInviteTokenMaxLen {
+			return 0, "", ErrInvalidInput
+		}
+		hash := hashCode(token)
+		// 无锁读**只**为定位 org_id；权威校验在事务内对 FOR UPDATE 行重做。
+		inv, err := s.store.GetOrgInviteByToken(ctx, hash)
+		if err != nil {
+			return 0, "", mapRepoErr(err)
+		}
+		return inv.OrgID, hash, nil
+	default:
+		// 都缺 ⇒ 无从定位（400，不是 404：请求形状错）。
+		return 0, "", ErrInvalidInput
+	}
+}
+
+// AcceptInvitation 接受邀请（POST /api/user/me/invitations/accept；`id` 或 `token` 恰一）。
 //
 // 校验顺序（**全部在事务内**、以 `LockOrgInviteByToken` 的 FOR UPDATE 行为锚）：
 // 邀请存在 → 登录邮箱 == email_normalized（不符 404，杜绝抢注）→ 状态 pending
 // （否则 409）→ 未过期（否则落 expired 终态 + 400）→ 成员落库（role 恒 member）
 // → 状态 accepted + accepted_at → 审计。
 //
+// 定位（token 或 id）在 `orgInviteLocator` 里完成，**之后闭包只有一份**：
+// `{id}` 分支与 `{token}` 分支共用本函数下面这段事务闭包（r3 的硬约束：同一闭包、
+// 不复写判据）。门禁 `TestAcceptEmailCheckInsideTx` / `TestOrgInviteRecipientSingleImplementation`
+// 据此仍要求「本函数恰 1 个事务闭包」「`orgInviteRecipient` 恰 2 调用」。
+//
 // **登录邮箱校验必须与写在同一事务**（spec §9.3/brief §三 冻结句，复验 F3）：
-// 事务外只做「按 token 定位 org_id」的无锁读；事务内用
+// 事务外只做「按 token/id 定位 org_id」的无锁读；事务内用
 // `tx.UsersByNormalizedEmail`（与锁定邀请行同一连接）把登录用户放进
 // `lower(btrim(email)) = email_normalized` 的账号集——账号集是多条 SQL 也读不到的
 // 「事务后态」判据（并发改邮箱/并发接受都在行锁之后串联）。
@@ -304,29 +360,26 @@ func (s *Service) ListMyInvitations(ctx context.Context, userID int64) ([]*domai
 // 这种歧义下 accept **409**（"邮箱歧义，请联系管理员"），不得按 id/时间任选其一；
 // 本人面列表仍按折叠口径照常展示（可见 ≠ 可抢注）。decline 用**同一** helper（F2 的
 // 抢注保护 + N1 的 griefing 保护），不得各写一份比较。
-func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token string) (*domain.MyInvitationAcceptance, error) {
+func (s *Service) AcceptInvitation(ctx context.Context, userID, inviteID int64, token string) (*domain.MyInvitationAcceptance, error) {
 	if userID <= 0 {
 		return nil, ErrInvalidInput
 	}
-	token = strings.TrimSpace(token)
-	if token == "" || len(token) > orgInviteTokenMaxLen {
-		return nil, ErrInvalidInput
-	}
-	hash := hashCode(token)
-	// 无锁读**只**为定位 org_id；权威校验在事务内对 FOR UPDATE 行重做。
-	inv, err := s.store.GetOrgInviteByToken(ctx, hash)
-	if err != nil {
-		return nil, mapRepoErr(err)
-	}
-	org, err := s.organizationLive(ctx, inv.OrgID)
+	orgID, hash, err := s.orgInviteLocator(ctx, inviteID, token)
 	if err != nil {
 		return nil, err
 	}
-	txErr := s.orgFundPolicyTx(ctx, inv.OrgID, func(tx repository.TxStore) error {
-		locked, err := tx.LockOrgInviteByToken(ctx, inv.OrgID, hash)
+	org, err := s.organizationLive(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	// inv 在闭包内落到锁定行（过期分支要拿它的 id 落 expired 终态、日志要 org_id/invite_id）。
+	var inv *domain.OrgInvite
+	txErr := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
+		locked, err := tx.LockOrgInviteByToken(ctx, orgID, hash)
 		if err != nil {
 			return err
 		}
+		inv = locked
 		// F3 + F2：事务内收件人判据（折叠邮箱账号集 + 歧义 409），与 decline 共用
 		// orgInviteRecipient——不在这里再写一份比较（结构门 TestAcceptEmailCheckInsideTx）。
 		if err := orgInviteRecipient(ctx, tx, locked, userID); err != nil {
@@ -338,14 +391,14 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token stri
 		if time.Now().After(locked.ExpiresAt) {
 			return errOrgInviteExpired
 		}
-		if _, err := tx.AcceptOrgInviteMembership(ctx, inv.OrgID, locked.ID, userID); err != nil {
+		if _, err := tx.AcceptOrgInviteMembership(ctx, orgID, locked.ID, userID); err != nil {
 			return err
 		}
-		if _, err := tx.MarkOrgInviteStatus(ctx, inv.OrgID, locked.ID, domain.OrgInviteStatusAccepted); err != nil {
+		if _, err := tx.MarkOrgInviteStatus(ctx, orgID, locked.ID, domain.OrgInviteStatusAccepted); err != nil {
 			return err
 		}
 		return tx.InsertOrgAudit(ctx, &domain.OrgAuditEntry{
-			OrgID: inv.OrgID, ActorID: userID,
+			OrgID: orgID, ActorID: userID,
 			Action: domain.OrgAuditActionInviteAccept, TargetUserID: &userID,
 		})
 	})
@@ -353,48 +406,44 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID int64, token stri
 		if errors.Is(txErr, errOrgInviteExpired) {
 			// 过期是 4xx 结论；行落 expired 终态由独立短事务完成（本事务已回滚，
 			// 见 expireOrgInvite：脱离请求取消 + 5s 预算）。
-			s.expireOrgInvite(ctx, inv.OrgID, inv.ID)
+			s.expireOrgInvite(ctx, orgID, inv.ID)
 		}
 		return nil, mapOrgWriteErr(txErr)
 	}
 	// 成员集合变化 ⇒ 政策域 + 授权快照（Users）双失效。
 	s.invalidateOrgMembership(ctx)
-	s.log.Info("organization invitation accepted", logx.Int64("org_id", inv.OrgID),
+	s.log.Info("organization invitation accepted", logx.Int64("org_id", orgID),
 		logx.Int64("user_id", userID), logx.Int64("invite_id", inv.ID))
 	return &domain.MyInvitationAcceptance{OrgName: org.Name, Role: domain.OrgRoleMember}, nil
 }
 
-// DeclineInvitation 拒绝邀请（POST /api/user/me/invitations/decline，**按 token**）：
+// DeclineInvitation 拒绝邀请（POST /api/user/me/invitations/decline；`id` 或 `token` 恰一）：
 // pending → declined 终态；返回组织名（契约回执）。
 //
-// 形状与 AcceptInvitation 同构（事务外只按 token 定位 org_id，权威校验全部在
+// 形状与 AcceptInvitation 同构（定位走同一个 `orgInviteLocator`，权威校验全部在
 // orgFundPolicyTx 闭包内、以 FOR UPDATE 邀请行为锚）：收件人判据 = **同一** helper
 // `orgInviteRecipient`（折叠邮箱账号集 + 大小写变体歧义 409）。decline 不授权、不建
 // 成员行，但「把别人邀请拒掉」是大小写变体账号可用的 griefing（邀请落终态后原收件人
 // 无法再接受），所以收件人校验必须与 accept 一样 fail-closed（N1）。
-func (s *Service) DeclineInvitation(ctx context.Context, userID int64, token string) (string, error) {
+func (s *Service) DeclineInvitation(ctx context.Context, userID, inviteID int64, token string) (string, error) {
 	if userID <= 0 {
 		return "", ErrInvalidInput
 	}
-	token = strings.TrimSpace(token)
-	if token == "" || len(token) > orgInviteTokenMaxLen {
-		return "", ErrInvalidInput
-	}
-	hash := hashCode(token)
-	// 无锁读**只**为定位 org_id；权威校验在事务内对 FOR UPDATE 行重做。
-	inv, err := s.store.GetOrgInviteByToken(ctx, hash)
-	if err != nil {
-		return "", mapRepoErr(err)
-	}
-	org, err := s.organizationLive(ctx, inv.OrgID)
+	orgID, hash, err := s.orgInviteLocator(ctx, inviteID, token)
 	if err != nil {
 		return "", err
 	}
-	txErr := s.orgFundPolicyTx(ctx, inv.OrgID, func(tx repository.TxStore) error {
-		locked, err := tx.LockOrgInviteByToken(ctx, inv.OrgID, hash)
+	org, err := s.organizationLive(ctx, orgID)
+	if err != nil {
+		return "", err
+	}
+	var inv *domain.OrgInvite
+	txErr := s.orgFundPolicyTx(ctx, orgID, func(tx repository.TxStore) error {
+		locked, err := tx.LockOrgInviteByToken(ctx, orgID, hash)
 		if err != nil {
 			return err
 		}
+		inv = locked
 		// N1：与 accept 同一收件人判据（不得复制第二份邮箱比较）。
 		if err := orgInviteRecipient(ctx, tx, locked, userID); err != nil {
 			return err
@@ -405,18 +454,18 @@ func (s *Service) DeclineInvitation(ctx context.Context, userID int64, token str
 		if time.Now().After(locked.ExpiresAt) {
 			return errOrgInviteExpired
 		}
-		_, err = tx.MarkOrgInviteStatus(ctx, inv.OrgID, locked.ID, domain.OrgInviteStatusDeclined)
+		_, err = tx.MarkOrgInviteStatus(ctx, orgID, locked.ID, domain.OrgInviteStatusDeclined)
 		return err
 	})
 	if txErr != nil {
 		if errors.Is(txErr, errOrgInviteExpired) {
 			// 与 accept 同形：事务已回滚，过期终态由独立短事务落库（脱离请求取消 +
 			// 5s 预算，见 expireOrgInvite）。
-			s.expireOrgInvite(ctx, inv.OrgID, inv.ID)
+			s.expireOrgInvite(ctx, orgID, inv.ID)
 		}
 		return "", mapOrgWriteErr(txErr)
 	}
-	s.log.Info("organization invitation declined", logx.Int64("org_id", inv.OrgID),
+	s.log.Info("organization invitation declined", logx.Int64("org_id", orgID),
 		logx.Int64("user_id", userID), logx.Int64("invite_id", inv.ID))
 	return org.Name, nil
 }

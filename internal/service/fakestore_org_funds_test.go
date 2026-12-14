@@ -90,7 +90,7 @@ func (o *fakeStoreOrgs) GetOrgWallet(ctx context.Context, orgID int64) (*domain.
 	return &c, nil
 }
 
-func (o *fakeStoreOrgs) ListOrgBalanceLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+func (o *fakeStoreOrgs) ListOrgBalanceLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
 	rows := o.orgLedger[orgID]
 	if limit > 0 && len(rows) > limit {
 		rows = rows[:limit]

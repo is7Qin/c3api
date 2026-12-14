@@ -18,12 +18,21 @@ package repository
 // 所有邀请写事务都以 organizations FOR UPDATE 开局 ⇒ 同组织完全串行、两条形态不可能
 // 交错 ⇒ 无环（P4 设计评审 §4.5-2 的注释漂移订正）。
 //
-// **按 token** 是安全判据：token_hash 唯一索引 + 明文 token 只出现在邀请邮件里。
+// **token 不是授权判据、id 更不是定位授权**：token_hash 唯一索引 + 明文 token 只出现在
+// 邀请邮件里；收件人判据只有一条（service 的 `orgInviteRecipient`，按登录邮箱折叠匹配）。
+// `{id}` 分支只用 `GetOrgInviteRef` 读出 `(org_id, token_hash)` 去喂同一个事务闭包。
 // 状态机 pending → accepted|declined|revoked|expired；resend 只刷新 pending 行的
 // token/expires_at（部分唯一索引 `(org_id, email_normalized) WHERE status='pending'`
 // 兜底并发重复邀请 ⇒ 23505 ⇒ service 映射 409）。
 //
-// `org_audit_log` 的写点也在本文件（邀请动作）+ org_owner_repo.go（资金/成员动作）；
+// `org_audit_log` 的 SQL 写点共**三处**（只有最后一处不过 `Valid()`）：
+//   - 本文件的 `InsertOrgAudit`（邀请动作 + org_owner_repo.go 的资金/成员动作都经它，
+//     自带 `Action.Valid()` 形状校验）；
+//   - org_owner_repo.go 的 `PatchOrganizationAudited` CTE（`org_patch`，**直写 INSERT**
+//     但原语自己在写前执行 `if !action.Valid()`）；
+//   - `org_repo.go` 的 `CreateOrganizationForOwner` CTE（自建组织 `org_create`，单语句
+//     CTE 里**直写 INSERT**，传编译期常量、**不过** `Valid()`；该常量的形状由
+//     `domain.TestOrgAuditActionVocabularyShape` 钉住）。
 // action 是形状 CHECK，词表在 domain.OrgAuditAction*（别处写字面量 = 拼错没人拦）。
 
 import (
@@ -64,9 +73,13 @@ func (r *OrgRepo) ListOrgInvites(ctx context.Context, orgID int64) ([]*domain.Or
 
 // ListMyInvitations 发给当前登录邮箱的 pending 邀请（本人面；org_name JOIN 回来）。
 // 邮箱折叠口径 = `lower(trim(email))`（与 service 的 emailNormalized 同一判据）。
+//
+// 只回 `status='pending'`（提示条只列还能操作的邀请），并回**邀请 id**——它是会话面
+// 提示条的定位键（accept/decline 的 `{id}` 分支）；可见 ≠ 可抢注，授权仍在 service 的
+// `orgInviteRecipient`（见 domain.MyInvitation 的注释）。
 func (r *OrgRepo) ListMyInvitations(ctx context.Context, emailNormalized string) ([]*domain.MyInvitation, error) {
 	rows, err := r.query(ctx,
-		`SELECT i.org_id, o.name, i.status, i.expires_at, i.created_at
+		`SELECT i.id, i.org_id, o.name, i.status, i.expires_at, i.created_at
 		 FROM public.org_invites i
 		 JOIN public.organizations o ON o.id = i.org_id
 		 WHERE i.email_normalized = $1 AND i.status = 'pending'
@@ -78,12 +91,40 @@ func (r *OrgRepo) ListMyInvitations(ctx context.Context, emailNormalized string)
 	out := make([]*domain.MyInvitation, 0, 8)
 	for rows.Next() {
 		var m domain.MyInvitation
-		if err := rows.Scan(&m.OrgID, &m.OrgName, &m.Status, &m.ExpiresAt, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.OrgID, &m.OrgName, &m.Status, &m.ExpiresAt, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, &m)
 	}
 	return out, rows.Err()
+}
+
+// GetOrgInviteRef 按邀请 id 读**定位投影** `(org_id, token_hash)`（无锁；accept/decline
+// 的 `{id}` 分支专用）。
+//
+// 判据边界（结构性，不是注释习惯）：本方法**不做任何授权判定**，也不回邮箱/状态/过期
+// 时间——调用方拿到它只能做两件事：① 用 org_id 进事务（`LockOrganization` 锚）；② 把
+// token_hash 交给与 token 路径**同一个**闭包里的 `LockOrgInviteByToken`。收件人校验、
+// pending 判定、过期判定与状态迁移全部在那个闭包里（唯一判据 `orgInviteRecipient`）。
+// 缺失 → ErrNotFound（对外仍是 404，不区分「不存在」与「不是给你的」）。
+func (r *OrgRepo) GetOrgInviteRef(ctx context.Context, inviteID int64) (*domain.OrgInviteRef, error) {
+	rows, err := r.query(ctx,
+		`SELECT id, org_id, token_hash FROM public.org_invites WHERE id = $1`, []any{inviteID})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: org invite id=%d", ErrNotFound, inviteID)
+	}
+	var ref domain.OrgInviteRef
+	if err := rows.Scan(&ref.ID, &ref.OrgID, &ref.TokenHash); err != nil {
+		return nil, err
+	}
+	return &ref, nil
 }
 
 // GetOrgInviteByToken 按 token_hash 读邀请（**无锁**；accept/decline 的第一次读，
@@ -274,6 +315,11 @@ func (r *Repository) ListMyInvitations(ctx context.Context, emailNormalized stri
 
 func (r *Repository) GetOrgInviteByToken(ctx context.Context, tokenHash string) (*domain.OrgInvite, error) {
 	return r.Orgs.GetOrgInviteByToken(ctx, tokenHash)
+}
+
+// GetOrgInviteRef 邀请定位投影（无锁、无授权判定；accept/decline 的 `{id}` 分支）。
+func (r *Repository) GetOrgInviteRef(ctx context.Context, inviteID int64) (*domain.OrgInviteRef, error) {
+	return r.Orgs.GetOrgInviteRef(ctx, inviteID)
 }
 
 func (r *Repository) CreateOrgInvite(ctx context.Context, orgID int64, emailNormalized, tokenHash string, invitedBy int64, expiresAt time.Time) (*domain.OrgInvite, error) {

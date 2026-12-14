@@ -83,3 +83,27 @@ func TestOrgStatusAliases(t *testing.T) {
 	require.False(t, OrgStatus("removed").Valid(), "removed 只属于成员状态")
 	require.Equal(t, "removed", string(OrgMembershipStatusRemoved))
 }
+
+// TestOrgAuditActionVocabularyShape 审计动作词表逐个满足 0019 的**形状** CHECK
+// （`^[a-z_]{1,32}$`）：那列只认形状，动作用词拼错/大写/超长在写库时才撞 CHECK。
+//
+// 为什么必须在这里钉：`InsertOrgAudit` 写之前调 `Action.Valid()`，但
+// `CreateOrganizationForOwner` 的单语句 CTE 是**直写** `org_audit_log`（第三处写点，
+// 见 org_repo.go），`org_create` 这个常量不过那条校验——所以用本用例把词表、尤其是
+// `OrgAuditActionOrgCreate` 钉在 `Valid()` 上。新增动作常量照此补进切片。
+func TestOrgAuditActionVocabularyShape(t *testing.T) {
+	actions := []OrgAuditAction{
+		OrgAuditActionTransferIn, OrgAuditActionTransferOut, OrgAuditActionMemberRemove,
+		OrgAuditActionMemberFunds, OrgAuditActionBudgetReset, OrgAuditActionInviteCreate,
+		OrgAuditActionInviteRevoke, OrgAuditActionInviteAccept, OrgAuditActionOrgPatch,
+		OrgAuditActionOrgCreate,
+		// S2 成员自退（org-member-selfservice）：actor = target = 本人，与
+		// member_remove（owner 移除别人）语义不同，故是独立动作。
+		OrgAuditActionMemberLeave,
+	}
+	for _, a := range actions {
+		require.Truef(t, a.Valid(), "审计动作 %q 必须满足列的形状 CHECK（^[a-z_]{1,32}$）", a)
+	}
+	require.False(t, OrgAuditAction("Org_Create").Valid(), "形状 CHECK 大小写敏感：大写即非法")
+	require.False(t, OrgAuditAction("").Valid(), "空动作非法")
+}

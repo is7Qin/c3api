@@ -63,13 +63,17 @@ func (h *AdminAPI) PostOrganizationsIdWalletDebit(w http.ResponseWriter, r *http
 	})
 }
 
-// GetOrganizationsIdLedger 资金台账（id 降序，limit 默认 100/上限 200 在 service 钳）。
+// GetOrganizationsIdLedger 资金台账（id 降序，limit 默认 100/上限 200、offset 缺省 0
+// 都在 service 钳；「本页不满 limit」即末页——响应不带 total）。
 func (h *AdminAPI) GetOrganizationsIdLedger(w http.ResponseWriter, r *http.Request, id int64, params GetOrganizationsIdLedgerParams) {
-	limit := 0
+	limit, offset := 0, 0
 	if params.Limit != nil {
 		limit = *params.Limit
 	}
-	rows, err := h.svc.ListOrgLedger(r.Context(), id, limit)
+	if params.Offset != nil {
+		offset = *params.Offset
+	}
+	rows, err := h.svc.ListOrgLedger(r.Context(), id, limit, offset)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return

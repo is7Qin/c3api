@@ -57,22 +57,142 @@ type OrgRepo struct {
 
 // --- 读面（常驻 repo） ---
 
-// ListOrganizations 全量组织（管理面列表，id 升序）。
+// ListOrganizations 全量组织（id 升序）。
+//
+// **无调用点**：管理面列表/分页只走 `ListOrganizationsPage`（service 也只调后者；
+// `OrgPolicyStore` 已删去本方法的声明）。保留本方法是因为冻结的 `Repository` 门面
+// （repository.go:1379-1381）仍转发到这里，而 repository.go 不在本单允许路径内
+// ⇒ 签名不动、内部委托分页版（无筛选 + 缺省 limit，见 ListOrganizationsPage）。
 func (r *OrgRepo) ListOrganizations(ctx context.Context) ([]*domain.Organization, error) {
-	rows, err := r.query(ctx, `SELECT `+orgColumns+` FROM public.organizations o ORDER BY o.id`, nil)
+	orgs, _, err := r.ListOrganizationsPage(ctx, "", nil, 0, 0)
+	return orgs, err
+}
+
+// orgSearchPattern 把用户搜索词包成 `%词%` 的 LIKE 模式，转义 `\` / `%` / `_`
+// （org-admin-completeness S2/S3）。
+//
+// **必须转义**：不转义时用户输入 `%` 就是「匹配一切」（看似能用的假筛选），
+// `_` 是单字符通配（搜 `a_b` 会命中 `axb`）——两者都不是 bug 的可见形态，
+// 只会让搜索结果与「以为筛了」不一致。三处 ILIKE（组织名 / 成员邮箱 / roster）
+// 共用本函数，禁止各写一份（转义写漏一处就是该处静默失效）。
+//
+// **每处 ILIKE 都显式写 `ESCAPE '\'`**（本文件 orgListWhere 的两处与
+// org_owner_repo.go 的 roster 两处已统一，P6 F5）：PG 的 LIKE 缺省转义符当前就是
+// `\`，两者语义等价；显式写出来是契约——转义符是模式构造器（本函数）与 SQL 之间的
+// 约定，靠「缺省值恰好是反斜杠」隐式成立，后人改模式构造器或连接参数时就静默失配。
+//
+// 词首尾的 `%` 是我们的通配（子串搜索），用户输入里的 `%` 被转义成字面量。
+func orgSearchPattern(q string) string {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(q) + 2)
+	b.WriteByte('%')
+	for _, r := range q {
+		switch r {
+		case '\\', '%', '_':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('%')
+	return b.String()
+}
+
+// orgListWhere 管理面组织列表的**唯一** WHERE 构造器（items 与 total 共用 ⇒ 单一
+// 事实源，禁止两处各写一份——两份分叉会让 total 与列表不一致而无人发现）。
+//
+// 谓词：
+//   - `pattern`（非空时）：`o.name ILIKE pattern` **或** 存在成员/owner 邮箱命中
+//     （`EXISTS(org_members JOIN users ...)`；**owner 也是成员行** ⇒ 一条 EXISTS
+//     同时覆盖 owner 邮箱与成员邮箱，不需要第二个子查询）；两处 ILIKE 都显式带
+//     `ESCAPE '\'`（与 orgSearchPattern 的转义约定成对出现，见其注释）；
+//   - `status`（非 nil）：`o.status = ?`（非法值在 service 层就已是 400，不会到这里）。
+//
+// 返回 SQL 片段与已用参数（调用方继续往后追加参数，从 len(args)+1 开始编号）。
+func orgListWhere(search string, status *domain.OrgStatus) (string, []any) {
+	conds := make([]string, 0, 2)
+	args := make([]any, 0, 2)
+	if pattern := orgSearchPattern(search); pattern != "" {
+		args = append(args, pattern)
+		conds = append(conds, fmt.Sprintf(`(o.name ILIKE $%[1]d ESCAPE '\'
+			OR EXISTS (SELECT 1 FROM public.org_members m
+			             JOIN public.users u ON u.id = m.user_id
+			            WHERE m.org_id = o.id AND u.email ILIKE $%[1]d ESCAPE '\'))`, len(args)))
+	}
+	if status != nil {
+		args = append(args, string(*status))
+		conds = append(conds, fmt.Sprintf("o.status = $%d", len(args)))
+	}
+	if len(conds) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// orgListDefaultLimit 管理面组织列表的缺省每页条数（与 openapi `limit` 的缺省 50
+// 一致，与 service.orgListDefaultLimit 同值）。只在 repository 这一层兜 `limit <= 0`：
+// 不兜时 SQL 不带 LIMIT，会把整张 organizations 表无界返回。
+const orgListDefaultLimit = 50
+
+// ListOrganizationsPage 管理面组织列表当前页 + 满足筛选条件的总数
+// （GET /api/admin/organizations，org-admin-completeness S2）。
+//
+// `search` 同时匹配组织名与成员/owner 邮箱（见 orgListWhere）；`limit <= 0` 取缺省
+// 50（openapi 缺省；service 恒给 [1,200] 的钳制值，这里是 repository 层的无界兜底）。
+// 两条语句用**同一个** WHERE 构造器 —— total 与 items 同行集是契约，不是巧合。
+func (r *OrgRepo) ListOrganizationsPage(ctx context.Context, search string, status *domain.OrgStatus, limit, offset int) ([]*domain.Organization, int64, error) {
+	where, whereArgs := orgListWhere(search, status)
+	if limit <= 0 {
+		limit = orgListDefaultLimit
+	}
+	// items 与 total **共享 whereArgs**（单一事实源）：只在 items 的副本上追加
+	// LIMIT/OFFSET，total 用原切片 —— 手抄两份 WHERE 会分叉，这里连抄的机会都没有。
+	//
+	// 为什么是**两次往返**而不是 `COUNT(*) OVER ()` 单语句（P6 F4 评估后保留现状）：
+	// 窗口函数的值只存在于**返回的行**上——OFFSET 越过末行时结果集为空，窗口列连同
+	// total 一起消失，只能读成 0，而真实 total 可能 > 0（管理台翻到末页后再删行/改
+	// 筛选即命中，页面会把「有数据」错报成空态）。要单语句又保住空页 total 得再套
+	// CTE/LEFT JOIN，复杂度换不来一次往返；这里两条语句共用同一个 WHERE 构造器与
+	// 同一份参数，同行集仍是契约。回归锚：TestAdminOrganizationSearchA5 的越界 offset
+	// 断言（items 空、total 不归零）。
+	itemArgs := append(append([]any{}, whereArgs...), limit, offset)
+	query := `SELECT ` + orgColumns + ` FROM public.organizations o` + where + ` ORDER BY o.id` +
+		fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(itemArgs)-1, len(itemArgs))
+	rows, err := r.query(ctx, query, itemArgs)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	out := make([]*domain.Organization, 0, 8)
 	for rows.Next() {
 		org, err := scanOrganization(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, org)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	countRows, err := r.query(ctx,
+		`SELECT COUNT(*)::bigint FROM public.organizations o`+where, whereArgs)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer countRows.Close()
+	var total int64
+	if countRows.Next() {
+		if err := countRows.Scan(&total); err != nil {
+			return nil, 0, err
+		}
+	}
+	if err := countRows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
 }
 
 // GetOrganization 单个组织；缺失 → ErrNotFound（service 映射 404）。
@@ -149,6 +269,88 @@ func (r *OrgRepo) ListOrgGroupAssignments(ctx context.Context, orgID int64) ([]*
 		out = append(out, &a)
 	}
 	return out, rows.Err()
+}
+
+// CreateOrganizationForOwner 用户自建组织（POST /api/user/me/org，
+// org-admin-completeness S1）：**单条数据修改 CTE** 一次往返完成四件事 ——
+// `organizations` + `org_wallets` + `org_members(role='owner')` +
+// `org_audit_log(action='org_create')`。
+//
+// # 为什么是**新方法**而不是就地扩 CreateOrganization
+//
+// 管理面的 `CreateOrganization` 语义是「建一个空壳组织、created_by 只做记录、
+// **不做鉴权**」（见 service.CreateOrganization 的注释）。就地扩 CTE 会让
+// platform_admin 每次建组织都写一条 `org_members(user_id=created_by, role='owner')`：
+// `org_members_active_user` 会把该 admin 锁死在**单组织**上（第二次建组织 23505），
+// 管理面当场不可用。所以两条语义各占一个方法，admin 那条**零变化**。
+//
+// # 为什么是单语句（不是多语句事务）
+//
+// 四个 INSERT 之间没有读-判-写依赖（owner 资格判据是**部分唯一索引**
+// `org_members_active_user`，并发时由 PG 拒绝而不是应用层检查）。单语句天然原子：
+// 不会留下「建了组织但没有钱包/没有 owner/没有审计」的中间态（那些都是 P3 定义
+// 的幽灵态）。**因此不需要 TxStore 原语**，也不参与 K7′ 锁序族（无自有行锁）。
+//
+// # 第三处 `org_audit_log` 写点（SQL 直写，不走 InsertOrgAudit）
+//
+// 全仓 `org_audit_log` SQL 写点共三处：`org_invites_repo.go` 的 `InsertOrgAudit`
+// （邀请 + `org_owner_repo.go` 的资金/成员动作都经它，自带 `Action.Valid()`）；
+// `org_owner_repo.go` 的 `PatchOrganizationAudited` CTE 直写（`org_patch`，原语自己
+// 先跑 `if !action.Valid()`）；本方法 CTE 的 `aud` 是**第三处**——单语句里没有事务
+// 与 repo 调用点，只能 `INSERT INTO public.org_audit_log` 直写。因此 `action` 传的
+// 是**编译期常量** `domain.OrgAuditActionOrgCreate`，**不经过** `Action.Valid()`
+// 形状校验（三处里唯一不过校验的）：常量拼错/大写/超长不会在 Go 里被拦，只会在
+// 写库时撞列的形状 CHECK（`^[a-z_]{1,32}$`）。所以这个常量由
+// `domain.TestOrgAuditActionVocabularyShape` 用 `Valid()` 钉住；新增直写写点照此补测试。
+//
+// # 两个开关默认值是**本单裁决**，不是列默认值
+//
+// `org_members.use_org_balance` / `fallback_personal` 的列默认是 `false/false`
+// （0019），但自建组织的 owner 必须**显式**写 `true/true`：`use_org_balance=false`
+// 会让创建者在 `billing.ResolvePayer` 里立刻走个人余额（新建的组织钱包恒为 0，
+// 「我建的组织用不了组织的钱」是反直觉的默认）。
+//
+// # 失败面
+//
+// 已有 active 成员资格 ⇒ `org_members_active_user` 23505 ⇒ `orgWriteErr` 折
+// ErrConflict（service → 409，不是 500）；users 行不存在 ⇒ 23503 ⇒ 同折
+// ErrConflict（调用方身份来自鉴权面，这只能是接线错误）。
+func (r *OrgRepo) CreateOrganizationForOwner(ctx context.Context, name string, ownerUserID int64) (*domain.Organization, error) {
+	rows, err := r.query(ctx,
+		`WITH org AS (
+			INSERT INTO public.organizations (name, created_by) VALUES ($1, $2)
+			RETURNING `+orgColumns+`),
+		 wallet AS (
+			INSERT INTO public.org_wallets (org_id) SELECT id FROM org
+			RETURNING org_id),
+		 member AS (
+			INSERT INTO public.org_members (org_id, user_id, role, status, use_org_balance, fallback_personal)
+			SELECT o.id, $2, 'owner', 'active', true, true FROM org o
+			RETURNING org_id),
+		 aud AS (
+			INSERT INTO public.org_audit_log (org_id, actor_id, action)
+			SELECT o.id, $2, $3 FROM org o
+			RETURNING org_id)
+		 SELECT `+orgColumns+` FROM org
+		 JOIN wallet w ON w.org_id = org.id
+		 JOIN member m ON m.org_id = org.id
+		 JOIN aud a ON a.org_id = org.id`,
+		[]any{name, ownerUserID, string(domain.OrgAuditActionOrgCreate)})
+	if err != nil {
+		return nil, orgWriteErr("create organization for owner", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("create organization for owner: %w", err)
+		}
+		return nil, fmt.Errorf("create organization for owner: no row returned")
+	}
+	org, err := scanOrganization(rows)
+	if err != nil {
+		return nil, fmt.Errorf("create organization for owner: %w", err)
+	}
+	return org, nil
 }
 
 // --- 写面（单语句，常驻 repo） ---
@@ -541,4 +743,19 @@ func orgWriteErr(what string, err error) error {
 func isForeignKeyViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23503"
+}
+
+// --- Repository 门面转发（org-admin-completeness 新增的方法面） ---
+//
+// 落点说明（spec §5）：**已有**门面在 repository.go（`ListOrganizations` /
+// `CreateOrganization` 等），本次新增的两个方法按 `org_owner_repo.go:659` 的先例
+// 放在本文件 —— repository.go 不在本单的允许路径里，且把新方法塞进去会让那条
+// 「门面集中一处」的既有约定与本单的路径白名单互相矛盾。
+
+func (r *Repository) ListOrganizationsPage(ctx context.Context, search string, status *domain.OrgStatus, limit, offset int) ([]*domain.Organization, int64, error) {
+	return r.Orgs.ListOrganizationsPage(ctx, search, status, limit, offset)
+}
+
+func (r *Repository) CreateOrganizationForOwner(ctx context.Context, name string, ownerUserID int64) (*domain.Organization, error) {
+	return r.Orgs.CreateOrganizationForOwner(ctx, name, ownerUserID)
 }

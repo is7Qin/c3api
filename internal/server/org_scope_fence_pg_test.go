@@ -120,15 +120,16 @@ func walkRegisteredRoutes(t *testing.T, h http.Handler) []string {
 // TestOrgScopeFenceSiteListFullyRegistered 清单 ↔ 注册表双向闭合：
 // spec §9.2 冻结的 13 条 owner 端点 + P5 的三条只读报表端点
 // （`/api/user/org/reconciliation`、`/api/user/org/usage`、
-// `/api/user/org/usage/by-group`）= 16 条 tag=org 操作，
+// `/api/user/org/usage/by-group`）+ org-admin-completeness S3 的审计读面
+// （`/api/user/org/audit`）= 17 条 tag=org 操作，
 // 必须与 org 生成包**实际注册**的路由逐条相等。删除/新增任何一条（如复验变异 k：
 // 删 ledger 路由）都会在这里红；新增 P5 报表端点而不同步本清单同样红（有意摩擦）。
 func TestOrgScopeFenceSiteListFullyRegistered(t *testing.T) {
 	f := newOrgRouteFixture(t)
 
 	declared := openAPIRoutesWithTag(t, "org", "/api/user/org")
-	require.Len(t, declared, 16,
-		"spec §9.2 冻结 13 条 owner 端点 + P5 报表三条（reconciliation/usage/usage-by-group）= 16 条；清单必须完整")
+	require.Len(t, declared, 17,
+		"spec §9.2 冻结 13 条 owner 端点 + P5 报表三条（reconciliation/usage/usage-by-group）+ S3 审计一条（audit）= 17 条；清单必须完整")
 	want := make([]string, 0, len(declared))
 	for _, r := range declared {
 		want = append(want, r.method+" "+r.path)
@@ -170,10 +171,17 @@ func TestOrgScopeFenceSitesThroughRealServer(t *testing.T) {
 
 // TestMeScopeFenceUnauthenticatedIs401 `/api/user/me/*` 站点 × 未登录 ⇒ 401。
 // 清单同样来自 openapi（tag user + 前缀 /api/user/me/），不手抄。
+//
+// 4 条 P4 本人面 + org-admin-completeness S1 的**自建组织**（`POST /api/user/me/org`）
+// + S2 的**成员自退**（`POST /api/user/me/org/leave`）= **6** 条。落点门在
+// `org_authz_boundary_test.go` 的 meRoot 前缀规则里（tag 必须恰为 user + 必须进 user
+// 生成包）：误标成 org tag ⇒ 生成进 org 包 ⇒ 被整组 `RequireOrgOwner` 404，而对
+// 「还没有组织」/「普通成员」的目标用户就是永久不可用。
 func TestMeScopeFenceUnauthenticatedIs401(t *testing.T) {
 	f := newOrgRouteFixture(t)
 	declared := openAPIRoutesWithTag(t, "user", "/api/user/me/")
-	require.Len(t, declared, 4, "spec §9.2 冻结 4 条 /api/user/me/* 端点")
+	require.Len(t, declared, 6,
+		"spec §9.2 冻结 4 条 + S1 自建组织（POST /api/user/me/org）+ S2 成员自退（POST /api/user/me/org/leave）= 6 条 /api/user/me/* 端点")
 	for _, site := range declared {
 		rec := f.do(t, site.method, concretePath(site.path), "", nil)
 		require.Equal(t, http.StatusUnauthorized, rec.Code,

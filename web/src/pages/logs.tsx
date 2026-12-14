@@ -2,7 +2,7 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, FileText, RotateCcw, SlidersHorizontal } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -10,7 +10,7 @@ import { api } from '@/App'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
-import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList } from '@/components/ui/combobox'
+import { FilterCombobox } from '@/components/filter-combobox'
 import { DateRangePicker } from '@/components/date-range-picker'
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuGroup, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
@@ -112,122 +112,11 @@ const emptyFilters = (): LogFilters => ({
 // 服务端搜索：输入防抖 300ms 后按词查询候选（≤20 条），无全量拉取——候选
 // 完整性不随实体总量衰减。user/group/account 用端点既有模糊参数（email/name），
 // key 用 /admin/keys 脱敏端点并携带已选 user/group 关联收窄（同名 key 区分度）。
-interface FilterOption { id: number; label: string }
+// 搜索框本身（搜索态组合框 + `#id` 合成项）在 `@/components/filter-combobox`
+// （org-admin-completeness S5 抽出共享：组织编辑器复用同一实现，全仓恰一份）。
 interface FilterState { user: string; key: string; group: string; account: string }
 // 展开态与搜索词同键但值为布尔（原误复用 FilterState，tsc 全项目失败）。
 interface FilterOpenState { user: boolean; key: boolean; group: boolean; account: boolean }
-
-// 直接输入 ID 的规范形：trim 后仅 1..n 合法（0/前导零/负数/含其它字符 → 空）。
-const parseLogFilterId = (term: string): string => {
-  const trimmed = term.trim()
-  return /^[1-9]\d*$/.test(trimmed) ? trimmed : ''
-}
-
-// 搜索型筛选框（base-ui Combobox 受控封装）：value 为字符串 ID（与 filters
-// 直存同构）；label 经 itemToStringLabel 查 id→label 缓存展示——候选刷新后
-// 已选项仍显示名称，未缓存时回退 #id（含直接输入的数字 ID）。filter 恒真关本地
-// 过滤（搜索语义归服务端，与 ILIKE 模糊一致）；autoComplete="none" 防输入时自动
-// 补全干扰。输入框里的裸数字 ID 可直接当选项用：合法 ID 合成一项置顶，回车即生效
-// （不依赖服务端是否返回同名候选）。
-function FilterCombobox({
-  id,
-  placeholder,
-  value,
-  onSelect,
-  options,
-  loading,
-  open,
-  onOpenChange,
-  onInputChange,
-}: {
-  id: string
-  placeholder: string
-  value: string
-  onSelect: (v: string) => void
-  options: FilterOption[]
-  loading: boolean
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  onInputChange: (term: string) => void
-}) {
-  const { t } = useTranslation()
-  // id → label 缓存（候选刷新后已选项仍能显示名称）
-  const labelCache = useRef(new Map<string, string>())
-  if (options.length) for (const o of options) labelCache.current.set(String(o.id), o.label)
-  // 输入框文本的本地镜像：合成「直接使用 ID」候选用（服务端搜索词仍走 onInputChange）
-  const [term, setTerm] = useState('')
-  // 直接输入的合法 ID：不在候选里时置顶合成一项（label = 使用 ID {{id}}）
-  const typedId = parseLogFilterId(term)
-  const optionValues = options.map(o => String(o.id))
-  const syntheticId = typedId && !optionValues.includes(typedId) ? typedId : ''
-  // items 与 ComboboxItem.value 必须同源同序（base-ui 内部按 items 解析索引）：
-  // 合成项恒在首位，候选按服务端顺序跟随
-  const itemValues = syntheticId ? [syntheticId, ...optionValues] : optionValues
-  // 关闭（选中/失焦/回车）时 base-ui 会把输入框同步成选中项 label 或清空，
-  // 本地镜像一并复位，避免合成项在下次打开时残留
-  const handleOpenChange = (next: boolean) => {
-    if (!next) setTerm('')
-    onOpenChange(next)
-  }
-  return (
-    <Combobox
-      items={itemValues}
-      filter={() => true}
-      autoComplete="none"
-      // 受控 API 是 value/onValueChange（selectedValue/onSelectedValueChange 已被
-      // base-ui 1.7 Omit——传错名字会静默退化为非受控，回调永不触发，曾踩坑）
-      value={value || null}
-      onValueChange={v => {
-        onSelect(v ?? '')
-        // 清除按钮/清空选中：输入框被 base-ui 清空，本地镜像同步清 term
-        if (v == null) setTerm('')
-      }}
-      itemToStringLabel={v => labelCache.current.get(v) ?? `#${v}`}
-      open={open}
-      onOpenChange={handleOpenChange}
-    >
-      <ComboboxInput
-        id={id}
-        placeholder={placeholder}
-        showClear
-        onChange={e => {
-          setTerm(e.target.value)
-          onInputChange(e.target.value)
-        }}
-        onKeyDown={e => {
-          // 回车直用 ID：即使没有任何候选也立即生效（与点选合成项同链路）
-          if (e.key !== 'Enter') return
-          const directId = parseLogFilterId(term)
-          if (!directId) return
-          e.preventDefault()
-          labelCache.current.set(directId, `#${directId}`)
-          onSelect(directId)
-          handleOpenChange(false)
-        }}
-      />
-      <ComboboxContent>
-        {/* base-ui Empty 的 children 由内部 filteredItems 判定（非空 → children=null
-            空壳 div）——渲染条件必须与之一致：合成项也算非空（items 与渲染列表同源）；
-            loading 期间 keepPreviousData 保留旧候选（options 非空）→ 不渲染 → 无空壳 */}
-        {itemValues.length === 0 && (
-          <ComboboxEmpty>{loading ? t('logs.filter.searching') : t('logs.filter.noMatch')}</ComboboxEmpty>
-        )}
-        <ComboboxList>
-          {syntheticId && (
-            <ComboboxItem key={`use-id-${syntheticId}`} value={syntheticId}>
-              <span className="min-w-0 truncate">{t('logs.filter.useId', { id: syntheticId })}</span>
-            </ComboboxItem>
-          )}
-          {options.map(o => (
-            <ComboboxItem key={o.id} value={String(o.id)}>
-              <span className="min-w-0 truncate">{o.label}</span>
-            </ComboboxItem>
-          ))}
-        </ComboboxList>
-      </ComboboxContent>
-    </Combobox>
-  )
-}
 
 export default function Logs() {
   const { t } = useTranslation()

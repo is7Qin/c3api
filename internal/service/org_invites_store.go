@@ -8,9 +8,10 @@ package service
 // spec 2026-12-12-org-shared-balance §4.5 / §9.3，P4）。
 //
 // 写原语（Create/Resend/Revoke/LockByToken/MarkStatus/AcceptMembership）都在
-// `repository.TxStore` 面——它们必须与调用方事务同连接（邀请**按 token** accept
-// 的完整校验、成员落库与状态迁移是一个原子单元；锁序 = K7′ 前缀
-// organizations → org_invites → org_members → users）。
+// `repository.TxStore` 面——它们必须与调用方事务同连接（邀请 accept 的完整校验、成员
+// 落库与状态迁移是一个原子单元；锁序 = K7′ 前缀
+// organizations → org_invites → org_members → users）。定位方式（`{token}` 或 `{id}`）
+// 只决定**怎么找到那一行**，授权判据始终是闭包内的 `orgInviteRecipient`。
 
 import (
 	"context"
@@ -27,6 +28,11 @@ type OrgInviteStore interface {
 	// GetOrgInviteByToken 按 token_hash 读邀请（无锁；accept/decline 用它定位 org_id，
 	// 之后的权威校验在事务内 LockOrgInviteByToken）。
 	GetOrgInviteByToken(ctx context.Context, tokenHash string) (*domain.OrgInvite, error)
+	// GetOrgInviteRef 按邀请 id 读**定位投影** `(org_id, token_hash)`（无锁；accept/
+	// decline 的 `{id}` 分支专用）。**不做任何授权判定**：它只把定位信息喂给与 token
+	// 路径同一个事务闭包，收件人/状态/过期判据全部在闭包内（唯一判据
+	// `orgInviteRecipient`）。缺失 → ErrNotFound（对外 404，不区分存在性）。
+	GetOrgInviteRef(ctx context.Context, inviteID int64) (*domain.OrgInviteRef, error)
 	// GetOrgInvite 单条邀请（owner 面：resend/revoke 前的存在性与状态读；不属于该组织 → ErrNotFound）。
 	GetOrgInvite(ctx context.Context, orgID, inviteID int64) (*domain.OrgInvite, error)
 	// ⚠ 「重复 pending / 已是成员」的两个判定读（GetPendingOrgInvite /

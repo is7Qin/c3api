@@ -93,7 +93,7 @@ func (f *fakeStore) GetOrgWallet(ctx context.Context, orgID int64) (*domain.OrgW
 	return &c, nil
 }
 
-func (f *fakeStore) ListOrgBalanceLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+func (f *fakeStore) ListOrgBalanceLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rows := f.orgLedger[orgID]

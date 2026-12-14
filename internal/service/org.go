@@ -76,9 +76,49 @@ func mapOrgWriteErr(err error) error {
 	return mapRepoErr(err)
 }
 
-// ListOrganizations 组织列表（管理面 GET /api/admin/organizations）。
-func (s *Service) ListOrganizations(ctx context.Context) ([]*domain.Organization, error) {
-	return s.store.ListOrganizations(ctx)
+// orgListDefaultLimit / orgListMaxLimit 管理面组织列表的分页边界
+// （org-admin-completeness S2）：缺省 50、上限 200。超上限**裁剪**（不是 400）——
+// 与 roster/ledger 同口径；`status` 那种「以为筛了」的非法值才必须 400。
+const (
+	orgListDefaultLimit = 50
+	orgListMaxLimit     = 200
+)
+
+// orgSearchMaxRunes 搜索词长度上限（组织名搜索 / roster email 搜索共用）：
+// `ILIKE %q%` 无索引（spec §11.4 有意不建），词越长越接近全表扫；128 rune 足够
+// 覆盖组织名（≤64）与邮箱（≤254 里可辨识的部分），越界按 400 拒而不是静默截断
+// （截断会让「搜不到」变成静默行为）。
+const orgSearchMaxRunes = 128
+
+// ListOrganizations 组织列表（管理面 GET /api/admin/organizations，
+// org-admin-completeness S2：搜索 + 状态筛选 + 分页）。
+//
+// `search` 同时匹配组织名与成员/owner 邮箱（谓词唯一在 repository.orgListWhere）；
+// `total` 与 `items` 同行集（单一事实源）。`status` 非法值 ⇒ ErrInvalidInput（400）——
+// 与 `GET /users` 的 `role` 宽松口径（未知非空值 → 200 空列表）**故意不同**：
+// 管理台的状态筛选器若静默忽略非法值，管理员会以为「筛过了」而看不到组织消失的原因。
+func (s *Service) ListOrganizations(ctx context.Context, search string, status *domain.OrgStatus, limit, offset int) ([]*domain.Organization, int64, error) {
+	search = strings.TrimSpace(search)
+	if len([]rune(search)) > orgSearchMaxRunes {
+		return nil, 0, ErrInvalidInput
+	}
+	if status != nil && !status.Valid() {
+		return nil, 0, ErrInvalidInput
+	}
+	switch {
+	case limit <= 0:
+		limit = orgListDefaultLimit
+	case limit > orgListMaxLimit:
+		limit = orgListMaxLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, total, err := s.store.ListOrganizationsPage(ctx, search, status, limit, offset)
+	if err != nil {
+		return nil, 0, mapRepoErr(err)
+	}
+	return rows, total, nil
 }
 
 // GetOrganization 组织详情（GET /api/admin/organizations/{id}）：组织行 + 成员 +
@@ -118,6 +158,53 @@ func (s *Service) CreateOrganization(ctx context.Context, name string, createdBy
 	}
 	s.invalidateOrgPolicy(ctx)
 	s.log.Info("organization created", logx.Int64("id", org.ID), logx.String("name", org.Name))
+	return org, nil
+}
+
+// CreateMyOrganization 用户自建组织（POST /api/user/me/org，tag=user；
+// org-admin-completeness S1）。创建者成为该组织的 **owner**（唯一写者路径），
+// 且该成员行的两个付款开关默认 `use_org_balance=true` / `fallback_personal=true`。
+//
+// # 与管理面 CreateOrganization 的分工（两条语义各占一个方法）
+//
+// 管理面那条「created_by 只做记录、不建成员行」——admin 不能被
+// `org_members_active_user` 锁进单组织（见 repository.CreateOrganizationForOwner
+// 的方法注释与 spec §6 S1）。本方法**不复用**那条 CTE，也不改它。
+//
+// # 事务形态：单条 CTE，不是多语句事务
+//
+// 组织 + 钱包 + owner 成员行 + `org_audit_log(org_create)` 一次往返原子完成
+// （spec 钉死；因此不新增 TxStore 原语、不进 primitive/lock-order 门禁的封装箱）。
+// 「已有 active 成员资格 ⇒ 409」的**唯一判据是部分唯一索引**
+// `org_members_active_user`（23505 → repository.ErrConflict → 409）：应用层不做
+// 「先查再插」——那会与索引分叉，并且并发双创建时恰好是错的判据。
+//
+// # 失效是三域，不是复用
+//
+//   - `invalidateOrgMembership`（Multipliers + **Users**）：新 owner 的授权快照
+//     （auth.MembershipProvider）必须重装，否则 org 面 404 到一个 auth-sync 周期
+//     （60s）——这正是 F5 修的那条通路；
+//   - `RequestOrgFundReload`：资金域（org_wallets 行 + 成员两个开关）也变了。管理面
+//     建组织只发 Multipliers（那时还没有成员行），本路径必须显式踢一次，否则新组织
+//     的 owner 付款决议在 ≤10s 窗口里看不到自己的组织。
+func (s *Service) CreateMyOrganization(ctx context.Context, userID int64, name string) (*domain.Organization, error) {
+	if userID <= 0 {
+		return nil, ErrInvalidInput
+	}
+	name = strings.TrimSpace(name)
+	if name == "" || len([]rune(name)) > 64 {
+		return nil, ErrInvalidInput
+	}
+	org, err := s.store.CreateOrganizationForOwner(ctx, name, userID)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	s.invalidateOrgMembership(ctx)
+	if s.orgFundReload != nil {
+		s.orgFundReload.RequestOrgFundReload()
+	}
+	s.log.Info("organization self-created", logx.Int64("id", org.ID),
+		logx.String("name", org.Name), logx.Int64("owner_user_id", userID))
 	return org, nil
 }
 

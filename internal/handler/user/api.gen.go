@@ -110,6 +110,17 @@ const (
 	OrderStatusPending OrderStatus = "pending"
 )
 
+// Defines values for OrgMemberRemovalStatus.
+const (
+	Removed OrgMemberRemovalStatus = "removed"
+)
+
+// Defines values for OrganizationStatus.
+const (
+	OrganizationStatusActive   OrganizationStatus = "active"
+	OrganizationStatusDisabled OrganizationStatus = "disabled"
+)
+
 // Defines values for RedemptionType.
 const (
 	Balance     RedemptionType = "balance"
@@ -149,8 +160,8 @@ const (
 
 // Defines values for UserStatus.
 const (
-	Active   UserStatus = "active"
-	Disabled UserStatus = "disabled"
+	UserStatusActive   UserStatus = "active"
+	UserStatusDisabled UserStatus = "disabled"
 )
 
 // Defines values for GetUserKeysParamsOrder.
@@ -527,12 +538,15 @@ type ManagementKeyUpdate struct {
 	Status *ManagementKeyStatus `json:"status,omitempty"`
 }
 
-// MyInvitation 发给我的邀请（不暴露邀请 id 与 token；accept/decline 用邮件里的 token）。
+// MyInvitation 发给我的邀请（列表只含 status=pending；**id 仅用于会话面定位**——本人面 提示条按 id 接受/拒绝，服务端仍按登录邮箱匹配 + 大小写变体歧义 409 做授权， id 本身不构成任何授权依据；token 永不回显，邮件链接仍走 `{token}`）。
 type MyInvitation struct {
-	CreatedAt time.Time          `json:"created_at"`
-	ExpiresAt time.Time          `json:"expires_at"`
-	OrgName   string             `json:"org_name"`
-	Status    MyInvitationStatus `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+
+	// Id 邀请 id（仅本端点可见；accept/decline 用它定位，不授予任何权限）
+	Id      int64              `json:"id"`
+	OrgName string             `json:"org_name"`
+	Status  MyInvitationStatus `json:"status"`
 }
 
 // MyInvitationStatus defines model for MyInvitation.Status.
@@ -549,6 +563,15 @@ type MyInvitationAcceptance struct {
 // MyInvitationAcceptanceRole 邀请恒为 member（邀请表不存 role 列）
 type MyInvitationAcceptanceRole string
 
+// MyInvitationAction accept/decline 的入参：`id` 与 `token` **恰好一个**（都缺或都给 ⇒ 400）。 `token` 来自邀请邮件（兼容外部脚本）；`id` 来自 `GET /api/user/me/invitations` 的列表项（会话面提示条）。两条路径**共用同一个事务闭包**：id 分支只做无锁定位 （读出 `(org_id, token_hash)`），授权判据（登录邮箱折叠匹配 + 歧义 409）与 状态/过期判定全部在闭包内完成，不存在第二份判据。
+type MyInvitationAction struct {
+	// Id 邀请 id（来自本人面列表；仅用于定位，不做授权判定）
+	Id *int64 `json:"id,omitempty"`
+
+	// Token 邀请邮件里的明文 token（与 id 二选一）
+	Token *string `json:"token,omitempty"`
+}
+
 // MyInvitationDeclineResult defines model for MyInvitationDeclineResult.
 type MyInvitationDeclineResult struct {
 	OrgName string `json:"org_name"`
@@ -557,12 +580,6 @@ type MyInvitationDeclineResult struct {
 // MyInvitationList defines model for MyInvitationList.
 type MyInvitationList struct {
 	Invitations []MyInvitation `json:"invitations"`
-}
-
-// MyInvitationToken defines model for MyInvitationToken.
-type MyInvitationToken struct {
-	// Token 邀请邮件里的明文 token（库内只存 sha256）
-	Token string `json:"token"`
 }
 
 // MyOrgMembership 成员**本人面**的字段白名单（K10）：只有 role 与自己的付款/额度事实。 **不含** org_id、组织余额、应收、其它成员、owner 的审计/邀请。
@@ -580,6 +597,16 @@ type MyOrgMembershipRole string
 // OrderStatus 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
 type OrderStatus string
 
+// OrgMemberRemoval defines model for OrgMemberRemoval.
+type OrgMemberRemoval struct {
+	// Status 软删后行仍在（保留历史与在途结算）
+	Status OrgMemberRemovalStatus `json:"status"`
+	UserId int64                  `json:"user_id"`
+}
+
+// OrgMemberRemovalStatus 软删后行仍在（保留历史与在途结算）
+type OrgMemberRemovalStatus string
+
 // OrgStatsDims 组织统计维度的可用性（P5）：前端据此显示/隐藏维度，不写死清单。
 type OrgStatsDims struct {
 	// KeyUsage 用户自己的 key 用量（usage_entity_stats 的 entity_type='key' 桶）
@@ -590,6 +617,29 @@ type OrgStatsDims struct {
 
 	// OrgModel 组织总量 + 按模型（usage_entity_stats 的 entity_type='org' 桶）
 	OrgModel bool `json:"org_model"`
+}
+
+// Organization 组织（workspace-lite 政策轴；spec 2026-12-12-org-shared-balance P1）。name 只做展示、**不唯一**——身份是 id。
+type Organization struct {
+	CreatedAt time.Time `json:"CreatedAt"`
+
+	// CreatedBy 创建者 user_id；0 = 静态管理 token
+	CreatedBy int64  `json:"CreatedBy"`
+	ID        int64  `json:"ID"`
+	Name      string `json:"Name"`
+
+	// Status active = 正常；disabled = kill switch（该组织的分组授予与倍率权益整体失效）
+	Status    OrganizationStatus `json:"Status"`
+	UpdatedAt time.Time          `json:"UpdatedAt"`
+}
+
+// OrganizationStatus active = 正常；disabled = kill switch（该组织的分组授予与倍率权益整体失效）
+type OrganizationStatus string
+
+// OrganizationCreate defines model for OrganizationCreate.
+type OrganizationCreate struct {
+	// Name 组织名（只做展示，允许重名）
+	Name string `json:"name"`
 }
 
 // PaymentMethod defines model for PaymentMethod.
@@ -1264,10 +1314,13 @@ type PostUserManagementKeysJSONRequestBody = ManagementKeyCreate
 type PutUserManagementKeysIdJSONRequestBody = ManagementKeyUpdate
 
 // PostUserMeInvitationsAcceptJSONRequestBody defines body for PostUserMeInvitationsAccept for application/json ContentType.
-type PostUserMeInvitationsAcceptJSONRequestBody = MyInvitationToken
+type PostUserMeInvitationsAcceptJSONRequestBody = MyInvitationAction
 
 // PostUserMeInvitationsDeclineJSONRequestBody defines body for PostUserMeInvitationsDecline for application/json ContentType.
-type PostUserMeInvitationsDeclineJSONRequestBody = MyInvitationToken
+type PostUserMeInvitationsDeclineJSONRequestBody = MyInvitationAction
+
+// PostUserMeOrgCreateJSONRequestBody defines body for PostUserMeOrgCreate for application/json ContentType.
+type PostUserMeOrgCreateJSONRequestBody = OrganizationCreate
 
 // PostUserOrdersJSONRequestBody defines body for PostUserOrders for application/json ContentType.
 type PostUserOrdersJSONRequestBody = CreateOrderRequest
@@ -1352,15 +1405,21 @@ type ServerInterface interface {
 	// 发给我的 pending 邀请（按登录邮箱匹配；含 org_name/过期时刻）
 	// (GET /api/user/me/invitations)
 	GetUserMeInvitations(w http.ResponseWriter, r *http.Request)
-	// 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404）
+	// 接受邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
 	// (POST /api/user/me/invitations/accept)
 	PostUserMeInvitationsAccept(w http.ResponseWriter, r *http.Request)
-	// 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404）
+	// 拒绝邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
 	// (POST /api/user/me/invitations/decline)
 	PostUserMeInvitationsDecline(w http.ResponseWriter, r *http.Request)
 	// 我的组织成员身份（字段白名单；无组织 ⇒ 404）
 	// (GET /api/user/me/org)
 	GetUserMeOrg(w http.ResponseWriter, r *http.Request)
+	// 自建组织（每个用户最多 1 个；创建者成为 owner）
+	// (POST /api/user/me/org)
+	PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request)
+	// 退出组织（普通成员自退；owner ⇒ 409）
+	// (POST /api/user/me/org/leave)
+	PostUserMeOrgLeave(w http.ResponseWriter, r *http.Request)
 	// 可见分组的可路由模型及其价格（只读快照投影；展示基底价与全部条件变体，最终价由用户按有效倍率自算）
 	// (GET /api/user/models)
 	GetUserModels(w http.ResponseWriter, r *http.Request)
@@ -1556,13 +1615,13 @@ func (_ Unimplemented) GetUserMeInvitations(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404）
+// 接受邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
 // (POST /api/user/me/invitations/accept)
 func (_ Unimplemented) PostUserMeInvitationsAccept(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404）
+// 拒绝邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
 // (POST /api/user/me/invitations/decline)
 func (_ Unimplemented) PostUserMeInvitationsDecline(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -1571,6 +1630,18 @@ func (_ Unimplemented) PostUserMeInvitationsDecline(w http.ResponseWriter, r *ht
 // 我的组织成员身份（字段白名单；无组织 ⇒ 404）
 // (GET /api/user/me/org)
 func (_ Unimplemented) GetUserMeOrg(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 自建组织（每个用户最多 1 个；创建者成为 owner）
+// (POST /api/user/me/org)
+func (_ Unimplemented) PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 退出组织（普通成员自退；owner ⇒ 409）
+// (POST /api/user/me/org/leave)
+func (_ Unimplemented) PostUserMeOrgLeave(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2263,6 +2334,34 @@ func (siw *ServerInterfaceWrapper) GetUserMeOrg(w http.ResponseWriter, r *http.R
 	handler.ServeHTTP(w, r)
 }
 
+// PostUserMeOrgCreate operation middleware
+func (siw *ServerInterfaceWrapper) PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostUserMeOrgCreate(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostUserMeOrgLeave operation middleware
+func (siw *ServerInterfaceWrapper) PostUserMeOrgLeave(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostUserMeOrgLeave(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetUserModels operation middleware
 func (siw *ServerInterfaceWrapper) GetUserModels(w http.ResponseWriter, r *http.Request) {
 
@@ -2928,6 +3027,12 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/me/org", wrapper.GetUserMeOrg)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/user/me/org", wrapper.PostUserMeOrgCreate)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/user/me/org/leave", wrapper.PostUserMeOrgLeave)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/models", wrapper.GetUserModels)
