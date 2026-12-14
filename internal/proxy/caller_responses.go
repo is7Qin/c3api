@@ -198,8 +198,11 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
 			if exit == streamExitUncommitted {
 				// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
+				// body 带上游原文（PayloadError.RawJSON，与 codex 车道同契约，spec §14 F2）：
+				// 否则 429 行的 ErrorMessage 恒空（pipeline 429 分支没有 callErr 兜底），
+				// 4xx 客户端 body 也会丢掉上游 message（退化成固定信封）。
 				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
-				return upstreamStatusOf(err), nil, false, markGatewayBudget(ctx, err)
+				return upstreamStatusOf(err), upstreamBody(err), false, markGatewayBudget(ctx, err)
 			}
 			// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
 			// 前导帧全部丢弃、客户端零语义交付（可能只有网关心跳）⇒ 交回 failover

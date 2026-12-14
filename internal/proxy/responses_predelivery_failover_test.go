@@ -502,6 +502,62 @@ func TestResponsesCommitted4xx(t *testing.T) {
 		require.Equal(t, CommitUpstreamResponded.String(), *al[1].CommitState)
 	})
 
+	// W4（spec §14）：已提交 + 第二跳 HTTP 5xx 耗尽 ⇒ 耗尽面落 writeExhaustedBody
+	// 的**已提交分支**（唯一可达条件：第二跳 body message 含小写 `overload` ⇒
+	// seed-5xx-503-overload（p16，Then{} 无 CustomMessage）先于 seed-5xx（p20，
+	// CustomMessage "Upstream request failed"）命中 ⇒ UnifiedMessage 非 custom ⇒
+	// len(lastBody)>0 走 writeExhaustedBody）。覆盖该分支的已提交错误面：只写一组
+	// SSE 错误帧、不写 JSON、文案取第二跳 body message。
+	t.Run("已提交 + 第二跳 HTTP 5xx（body message 含 overload）⇒ 耗尽落 writeExhaustedBody 已提交分支", func(t *testing.T) {
+		testHealthSink.reset()
+		const upstreamOverload = `{"error":{"message":"upstream overloaded"}}`
+		up, u := newPreDeliveryUpstream(t, "/backend-api/codex/responses",
+			preDeliveryReply{status: 200, body: preDeliveryPreludeScript},
+			preDeliveryReply{status: http.StatusServiceUnavailable, body: upstreamOverload})
+		store := &captureLogStore{}
+		p, sink := preDeliveryCodexProxy(t, up.URL, store)
+		resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+
+		require.Equal(t, 2, u.attempts(), "第一跳前导期失败 ⇒ 换到第二跳；第二跳 5xx 耗尽（无第三候选）")
+		require.Equal(t, http.StatusOK, resp.StatusCode,
+			"wire 已被心跳提交 ⇒ 第二跳 5xx 不得 WriteHeader/写 JSON；body=%q", body)
+		require.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream",
+			"已提交面仍是 SSE；body=%q", body)
+		require.Equal(t, 1, strings.Count(body, "event: error"), "恰一组错误帧；body=%q", body)
+		require.Equal(t, 1, countType(sseTopLevelTypes(body), "response.failed"),
+			"Responses 错误组含 response.failed；body=%q", body)
+		require.Contains(t, body, "upstream overloaded",
+			"writeExhaustedBody 已提交分支文案 = 第二跳 body message（seed-5xx-503-overload 先命中）；body=%q", body)
+		require.NotContains(t, body, "Upstream request failed",
+			"不得落 seed-5xx 的归一文案（那意味着没走到 writeExhaustedBody）；body=%q", body)
+		require.NotContains(t, body, `{"error":{"message":"upstream overloaded"}}`,
+			"不得把第二跳原始 JSON 注入已提交流；body=%q", body)
+		require.NotContains(t, body, `"type":"gateway_error"`, "不得混写 HTTP JSON 信封；body=%q", body)
+		require.NotContains(t, body, `"type":"upstream_error"`, "不得混写 HTTP JSON 信封；body=%q", body)
+		require.NotContains(t, body, inbandOverloadMsg, "第一跳的未知码载荷不得下行；body=%q", body)
+
+		rows := preDeliveryCodexRows(t, p, store, 1)
+		require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),
+			"零语义交付耗尽 ⇒ usage 0 行；rows=%+v", rows)
+		row := inbandErrRow(t, rows)
+		require.Equal(t, domain.Err5xx, row.ErrorType, "末跳 HTTP 503 ⇒ 5xx")
+		require.Equal(t, http.StatusServiceUnavailable, row.StatusCode)
+		requireCommitState(t, row, CommitUpstreamResponded)
+		require.False(t, commitStateBillable(row.CommitState), "零语义交付不可计费")
+		require.NotNil(t, row.ErrorMessage)
+		require.Contains(t, *row.ErrorMessage, "upstream overloaded")
+
+		// attempt_logs：两跳各一行（第一跳交接 network/0/not_sent；第二跳 HTTP 5xx）。
+		al := sink.snapshot()
+		require.Len(t, al, 2, "两跳各一行 attempt_logs；rows=%+v", al)
+		require.Equal(t, string(domain.ErrNetwork), al[0].ErrorType)
+		require.Equal(t, CommitNotSent.String(), *al[0].CommitState)
+		require.Equal(t, string(domain.Err5xx), al[1].ErrorType)
+		require.Equal(t, http.StatusServiceUnavailable, al[1].StatusCode)
+		require.Equal(t, "5xx", al[1].Outcome)
+		require.Equal(t, CommitUpstreamResponded.String(), *al[1].CommitState)
+	})
+
 	t.Run("402 预检（attempt1 已提交）⇒ 只写一组 SSE 错误帧", func(t *testing.T) {
 		testHealthSink.reset()
 		// 定价面：账号 10 的模板把 gpt-4o 映射成 paid-x（有价），账号 20 不映射
@@ -772,5 +828,301 @@ func TestResponsesPreludeHoldLimitStopsFailover(t *testing.T) {
 		"已交付失败 = 双轨；rows=%+v", rows)
 	row := inbandErrRowDedup(t, rows)
 	require.Equal(t, domain.Err5xx, row.ErrorType, "未知码载荷 ⇒ 5xx")
+	requireCommitState(t, row, CommitSentAmbiguous)
+}
+
+// --- A16：已知码 in-band 载荷 + 仅前导帧（spec §14 F1/F2 用户裁决） ---
+//
+// 两车道同构（codex HTTP 直连 / 原生 api_key 透传）、2 候选。仅前导帧（无注释帧
+// ⇒ 未被心跳提交）时已知码**不进入**交接分支，落既有 `streamExitUncommitted` 面：
+//   - 输入内容族 4xx（context_length_exceeded）⇒ HTTP 400 JSON（上游 body 原文
+//     透传 RawJSON）、不换号（attempts==1）、err 行 `4xx/400/commit NULL`、零 usage；
+//   - 配额/限流族 429（rate_limit_exceeded）⇒ HTTP 429 JSON（规则归一文案
+//     "rate limited"）、换号（attempts==2）、err 行 `429/429/upstream_responded`、
+//     上游 message 只进 err_logs.error_message、零 usage；
+//   - 对照（前导前加一条上游注释帧 ⇒ 网关心跳提交）⇒ 已知码走已提交终态：200 +
+//     恰一组 SSE 错误帧、不换号（attempts==1）、err 行 commit_state=upstream_responded；
+//   - created + `data: [DONE]` + 干净 EOF（M5）⇒ 零语义截断换号、502 JSON、err 行
+//     `5xx` / status 0 / `not_sent`、零 usage。
+// 原生车道同时钉 F2：429 行 error_message 非空（修复前恒 NULL——pipeline 429 分支
+// 无 callErr 兜底，未提交出口返回 nil body）；4xx 客户端 body = 上游 RawJSON 且 err
+// error_message 非空（修复前 body 退化成固定信封、err 行是裸 message）。
+// 提交手段一律上游注释帧 ⇒ `Output.Heartbeat()`（无墙钟/无 sleep）。
+
+// preDeliveryRateLimitMsg 配额/限流族未提交面的上游 message（只进 err_logs）。
+const preDeliveryRateLimitMsg = "rate limit reached for this account on the upstream"
+
+// preDeliveryRateLimitFrame 配额族已知码帧（`rate_limit_exceeded` ∈ SDK 配额族 ⇒ 429）。
+const preDeliveryRateLimitFrame = `data: {"type":"error","error":{"code":"rate_limit_exceeded","message":"` + preDeliveryRateLimitMsg + `"}}` + "\n\n"
+
+// preDeliveryDoneScript created + `data: [DONE]` + 干净 EOF（M5 零语义截断形态）。
+const preDeliveryDoneScript = `data: {"type":"response.created","response":{"id":"resp_pre","object":"response","status":"in_progress","model":"gpt-4o"}}` + "\n\n" + "data: [DONE]\n\n"
+
+// preDeliveryLane A16 两条 Responses 流式车道的夹具投影（codex HTTP 直连 /
+// 原生 api_key 透传）：只在「造代理 / 排空落库 / 凭据前缀」上有差别。
+type preDeliveryLane struct {
+	name     string
+	path     string
+	authKey  func(id int64) string
+	newProxy func(t *testing.T, upstream string, store *captureLogStore) (*Proxy, *captureAttemptSink)
+	rows     func(t *testing.T, p *Proxy, store *captureLogStore, want int) []*domain.UsageLog
+}
+
+func preDeliveryLanes() []preDeliveryLane {
+	return []preDeliveryLane{
+		{
+			name:    "codex",
+			path:    "/backend-api/codex/responses",
+			authKey: func(id int64) string { return "Bearer pat-" + strconv.FormatInt(id, 10) },
+			newProxy: func(t *testing.T, upstream string, store *captureLogStore) (*Proxy, *captureAttemptSink) {
+				return preDeliveryCodexProxy(t, upstream, store)
+			},
+			rows: func(t *testing.T, p *Proxy, store *captureLogStore, want int) []*domain.UsageLog {
+				return preDeliveryCodexRows(t, p, store, want)
+			},
+		},
+		{
+			name:    "native",
+			path:    "/v1/responses",
+			authKey: func(id int64) string { return "Bearer sk-" + strconv.FormatInt(id, 10) },
+			newProxy: func(t *testing.T, upstream string, store *captureLogStore) (*Proxy, *captureAttemptSink) {
+				return preDeliveryNativeProxy(t, upstream, store, func(id int64) *domain.Template {
+					return preDeliveryNativeTemplate(upstream, id)
+				})
+			},
+			// 原生夹具的 errlog worker 未 Start（小时级 FlushInterval）：Close 同步
+			// 排空两条队列（零等待、确定性）；want 由调用方以 tracks 断言。
+			rows: func(t *testing.T, p *Proxy, store *captureLogStore, _ int) []*domain.UsageLog {
+				return preDeliveryNativeRows(t, p, store)
+			},
+		},
+	}
+}
+
+// requirePreDeliveryTriedAccount 断言恰一个账号被尝试并返回其 AccountID（候选快照
+// 顺序不确定，不能写死 10/20）。
+func requirePreDeliveryTriedAccount(t *testing.T, u *preDeliveryUpstream, key func(int64) string) int64 {
+	t.Helper()
+	auths := u.authSet()
+	require.Len(t, auths, 1, "恰一跳被尝试；auths=%v", u.authList())
+	switch {
+	case auths[key(10)]:
+		return 10
+	case auths[key(20)]:
+		return 20
+	}
+	require.Failf(t, "上游收到未知凭据", "auths=%v", u.authList())
+	return 0
+}
+
+func TestResponsesKnownCodePreludeUncommitted(t *testing.T) {
+	for _, lane := range preDeliveryLanes() {
+		t.Run(lane.name, func(t *testing.T) {
+			t.Run("仅前导帧 + context_length_exceeded ⇒ 400 JSON 且不换号", func(t *testing.T) {
+				testHealthSink.reset()
+				up, u := newPreDeliveryUpstream(t, lane.path,
+					preDeliveryReply{status: http.StatusOK, body: preDeliveryPreludeFrames + inbandCtxLenFrame})
+				store := &captureLogStore{}
+				p, sink := lane.newProxy(t, up.URL, store)
+				resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode,
+					"仅前导帧 + 已知 4xx ⇒ streamExitUncommitted 面 HTTP 400；body=%q", body)
+				require.Contains(t, resp.Header.Get("Content-Type"), "application/json",
+					"HTTP JSON 面（不是 SSE）；body=%q", body)
+				require.Contains(t, body, inbandCtxLenMsg,
+					"客户端 body 含上游 message（原生车道 F2 对齐 RawJSON）；body=%q", body)
+				require.NotContains(t, body, "upstream rejected request",
+					"上游 message 不得丢失（固定信封是 F2 前的原生行为）；body=%q", body)
+				require.NotContains(t, body, "event: error", "未提交 ⇒ 不写 SSE 错误帧；body=%q", body)
+				require.Equal(t, 1, u.attempts(), "已知码 4xx 不换号：上游恰一次尝试")
+				tried := requirePreDeliveryTriedAccount(t, u, lane.authKey)
+				require.Len(t, sink.snapshot(), 1, "失败跳恰一行 attempt_logs")
+
+				rows := lane.rows(t, p, store, 1)
+				require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),
+					"零语义交付 ⇒ usage 0 行 + err 1 行；rows=%+v", rows)
+				row := inbandErrRow(t, rows)
+				require.Equal(t, domain.Err4xx, row.ErrorType, "输入内容族已知码 ⇒ 4xx")
+				require.Equal(t, http.StatusBadRequest, row.StatusCode, "归类 400")
+				require.Nil(t, row.CommitState, "4xx 分支既有口径：不写 commit_state（NULL）")
+				require.Equal(t, tried, row.AccountID)
+				require.NotNil(t, row.ErrorMessage, "4xx 行 error_message 非空（整段 RawJSON）")
+				require.Contains(t, *row.ErrorMessage, inbandCtxLenMsg, "err_logs 含上游 message")
+			})
+
+			t.Run("仅前导帧 + rate_limit_exceeded ⇒ 429 JSON 且换号", func(t *testing.T) {
+				testHealthSink.reset()
+				up, u := newPreDeliveryUpstream(t, lane.path,
+					preDeliveryReply{status: http.StatusOK, body: preDeliveryPreludeFrames + preDeliveryRateLimitFrame})
+				store := &captureLogStore{}
+				p, sink := lane.newProxy(t, up.URL, store)
+				resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+
+				require.Equal(t, http.StatusTooManyRequests, resp.StatusCode,
+					"仅前导帧 + 配额族已知码 ⇒ HTTP 429；body=%q", body)
+				require.Contains(t, resp.Header.Get("Content-Type"), "application/json",
+					"HTTP JSON 面（不是 SSE）；body=%q", body)
+				require.Equal(t, "rate limited", gjsonString([]byte(body), "error.message"),
+					"429 客户端文案 = 规则归一（seed-429 CustomMessage）；body=%q", body)
+				require.NotContains(t, body, preDeliveryRateLimitMsg,
+					"上游 message 只进 err_logs，不进客户端 body；body=%q", body)
+				require.Equal(t, 2, u.attempts(), "配额 429 换号照旧：两跳都被尝试")
+				auths := u.authSet()
+				require.Len(t, auths, 2, "两次尝试落在不同账号；auths=%v", u.authList())
+				require.True(t, auths[lane.authKey(10)] && auths[lane.authKey(20)], "auths=%v", u.authList())
+				require.Len(t, sink.snapshot(), 2, "两跳各一行 attempt_logs")
+
+				rows := lane.rows(t, p, store, 1)
+				require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),
+					"零语义交付 ⇒ usage 0 行 + err 1 行；rows=%+v", rows)
+				row := inbandErrRow(t, rows)
+				require.Equal(t, domain.Err429, row.ErrorType, "配额族已知码 ⇒ 429")
+				require.Equal(t, http.StatusTooManyRequests, row.StatusCode)
+				requireCommitState(t, row, CommitUpstreamResponded)
+				require.False(t, commitStateBillable(row.CommitState), "零语义交付不可计费")
+				require.NotNil(t, row.ErrorMessage,
+					"原生 F2：429 行 error_message 由 NULL 变为含上游 message（F2 前无 callErr 兜底）")
+				require.Contains(t, *row.ErrorMessage, preDeliveryRateLimitMsg, "err_logs 必须含上游 message")
+			})
+
+			t.Run("对照：注释帧已提交 + context_length_exceeded ⇒ 200 + 一组 SSE 错误帧且不换号", func(t *testing.T) {
+				testHealthSink.reset()
+				up, u := newPreDeliveryUpstream(t, lane.path,
+					preDeliveryReply{status: http.StatusOK, body: preDeliveryPingFrame + preDeliveryPreludeFrames + inbandCtxLenFrame})
+				store := &captureLogStore{}
+				p, _ := lane.newProxy(t, up.URL, store)
+				resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+
+				require.Equal(t, http.StatusOK, resp.StatusCode,
+					"wire 已被网关心跳提交 ⇒ 200；body=%q", body)
+				require.Equal(t, 1, u.attempts(), "已被心跳提交的已知码 4xx ⇒ 不换号")
+				require.Len(t, u.authSet(), 1, "只有首跳被尝试；auths=%v", u.authList())
+				require.Contains(t, body, ": keepalive", "注释帧转网关心跳（提交手段）；body=%q", body)
+				require.Equal(t, 1, strings.Count(body, "event: error"), "恰一组错误帧；body=%q", body)
+				require.Equal(t, 1, countType(sseTopLevelTypes(body), "response.failed"),
+					"Responses 错误组含 response.failed；body=%q", body)
+				require.NotContains(t, body, `"type":"gateway_error"`, "不得混写 HTTP JSON 信封；body=%q", body)
+				require.Contains(t, body, inbandCtxLenMsg, "已提交错误帧文案 = 上游 message；body=%q", body)
+
+				rows := lane.rows(t, p, store, 1)
+				require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),
+					"已提交零语义失败 ⇒ usage 0 行；rows=%+v", rows)
+				row := inbandErrRow(t, rows)
+				require.Equal(t, domain.Err4xx, row.ErrorType)
+				require.Equal(t, http.StatusBadRequest, row.StatusCode)
+				requireCommitState(t, row, CommitUpstreamResponded)
+				require.False(t, commitStateBillable(row.CommitState))
+			})
+
+			t.Run("对照：注释帧已提交 + rate_limit_exceeded ⇒ 200 + 一组 SSE 错误帧且不换号", func(t *testing.T) {
+				testHealthSink.reset()
+				up, u := newPreDeliveryUpstream(t, lane.path,
+					preDeliveryReply{status: http.StatusOK, body: preDeliveryPingFrame + preDeliveryPreludeFrames + preDeliveryRateLimitFrame})
+				store := &captureLogStore{}
+				p, _ := lane.newProxy(t, up.URL, store)
+				resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+
+				require.Equal(t, http.StatusOK, resp.StatusCode,
+					"wire 已被网关心跳提交 ⇒ 200；body=%q", body)
+				require.Equal(t, 1, u.attempts(), "已被心跳提交的已知码配额 429 ⇒ 不换号")
+				require.Len(t, u.authSet(), 1, "只有首跳被尝试；auths=%v", u.authList())
+				require.Contains(t, body, ": keepalive", "注释帧转网关心跳（提交手段）；body=%q", body)
+				require.Equal(t, 1, strings.Count(body, "event: error"), "恰一组错误帧；body=%q", body)
+				require.Equal(t, 1, countType(sseTopLevelTypes(body), "response.failed"),
+					"Responses 错误组含 response.failed；body=%q", body)
+				require.NotContains(t, body, `"type":"gateway_error"`, "不得混写 HTTP JSON 信封；body=%q", body)
+				require.Contains(t, body, preDeliveryRateLimitMsg, "已提交错误帧文案 = 上游 message；body=%q", body)
+
+				rows := lane.rows(t, p, store, 1)
+				require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),
+					"已提交零语义失败 ⇒ usage 0 行；rows=%+v", rows)
+				row := inbandErrRow(t, rows)
+				require.Equal(t, domain.Err429, row.ErrorType)
+				require.Equal(t, http.StatusTooManyRequests, row.StatusCode)
+				requireCommitState(t, row, CommitUpstreamResponded)
+				require.False(t, commitStateBillable(row.CommitState))
+			})
+
+			t.Run("created + [DONE] + 干净 EOF ⇒ 502 JSON、换号、err 5xx/not_sent", func(t *testing.T) {
+				testHealthSink.reset()
+				up, u := newPreDeliveryUpstream(t, lane.path,
+					preDeliveryReply{status: http.StatusOK, body: preDeliveryDoneScript})
+				store := &captureLogStore{}
+				p, _ := lane.newProxy(t, up.URL, store)
+				resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+
+				require.Equal(t, 2, u.attempts(), "零语义截断 ⇒ 换号（[DONE] 无 type/无终态，暂存丢弃）")
+				require.Len(t, u.authSet(), 2, "auths=%v", u.authList())
+				require.Equal(t, http.StatusBadGateway, resp.StatusCode, "未提交耗尽 ⇒ 502 JSON；body=%q", body)
+				require.Equal(t, "Upstream request failed", gjsonString([]byte(body), "error.message"),
+					"规则归一文案（seed-5xx）；body=%q", body)
+				require.NotContains(t, body, "event: error", "未提交 ⇒ 不写 SSE 错误帧；body=%q", body)
+				require.NotContains(t, body, "resp_pre", "前导帧不得下行；body=%q", body)
+
+				rows := lane.rows(t, p, store, 1)
+				require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),
+					"零语义交付 ⇒ usage 0 行 + err 1 行；rows=%+v", rows)
+				row := inbandErrRow(t, rows)
+				require.Equal(t, domain.Err5xx, row.ErrorType, "零语义截断归因 5xx")
+				require.Zero(t, row.StatusCode, "不合成状态码")
+				requireCommitState(t, row, CommitNotSent)
+				require.False(t, commitStateBillable(row.CommitState))
+			})
+		})
+	}
+}
+
+// --- A17：原生车道超限降级后的 BusinessFrameSent 守卫（spec §14 M1/R1） ---
+//
+// 与 codex 侧 A15（TestResponsesPreludeHoldLimitStopsFailover）同形：假上游先发
+// holdMaxFrames+2 个**非注释**前导帧（response.metadata；holdMaxFrames=64 未导出，
+// 故写死 66 并在计数处注明），再发未知码 in-band 错误载荷；2 候选、AccountID 小者先
+// （pinPreDeliveryRoute 钉死候选序）。
+//   - 第 65 帧到达时 hold.stage 超限 ⇒ 按序写出已暂存的 64 帧 + 第 65/66 帧（永久
+//     停用暂存）⇒ BusinessFrameSent()==true，而 sawContent/terminalSeen 仍为 false；
+//   - 随后的未知码错误载荷走 exit==streamExitCommitted，原生车道交接条件必须被
+//     `!out.BusinessFrameSent()` 挡下（caller_responses.go）⇒ 单跳 + 恰一组错误帧；
+//     删掉该守卫的变异 ⇒ attempts()==2 且客户端出现第二跳帧 ⇒ 本用例变红。
+func TestNativeResponsesPreludeHoldLimitStopsFailover(t *testing.T) {
+	testHealthSink.reset()
+	const preludeFrames = 66 // = holdMaxFrames(64) + 2（pkg/sserelay 常量未导出）
+	var script strings.Builder
+	for i := range preludeFrames {
+		script.WriteString(`data: {"type":"response.metadata","metadata":{"tag":"limit-prelude","seq":`)
+		script.WriteString(strconv.Itoa(i))
+		script.WriteString(`}}` + "\n\n")
+	}
+	script.WriteString(preDeliveryOverloadFrame)
+	up, u := newPreDeliveryUpstream(t, "/v1/responses",
+		preDeliveryReply{status: 200, body: script.String()},
+		preDeliveryReply{status: 200, body: preDeliveryOKScript})
+	store := &captureLogStore{}
+	p, _ := preDeliveryNativeProxy(t, up.URL, store, func(id int64) *domain.Template {
+		return preDeliveryNativeTemplate(up.URL, id)
+	})
+	pinPreDeliveryRoute(p, 10, 20)
+	resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+
+	require.Equal(t, 1, u.attempts(),
+		"超限降级已写出前导帧（BusinessFrameSent）⇒ 原生车道不得换号；2 候选下仍须恰一次尝试")
+	require.Equal(t, []string{"Bearer sk-10"}, u.authList(),
+		"AccountID 小者先（pin 钉死候选序）：只有账号 10 出网")
+	require.Equal(t, http.StatusOK, resp.StatusCode, "body=%q", body)
+	require.Contains(t, body, `"tag":"limit-prelude"`, "已释放的第 1 跳前导帧必须已下行；body=%q", body)
+	require.Contains(t, body, `"seq":0`, "前导帧按到达顺序释放（首帧）；body=%q", body)
+	require.Contains(t, body, `"seq":65`, "超限后第 66 帧直接写出；body=%q", body)
+	require.NotContains(t, body, "second-attempt-ok", "不得出现第 2 跳帧；body=%q", body)
+	require.Equal(t, 1, strings.Count(body, "event: error"), "已交付失败补恰一组错误帧；body=%q", body)
+	require.Equal(t, 1, countType(sseTopLevelTypes(body), "response.failed"), "body=%q", body)
+	require.Contains(t, body, inbandOverloadMsg,
+		"已交付分支错误帧文案 = 上游 message；body=%q", body)
+
+	rows := preDeliveryNativeRows(t, p, store)
+	require.Equal(t, logTracks{usage: 1, errs: 1, abort: 0}, inbandTracks(rows),
+		"已交付失败 = 双轨；rows=%+v", rows)
+	row := inbandErrRowDedup(t, rows)
+	require.Equal(t, domain.Err5xx, row.ErrorType, "未知码载荷 ⇒ 5xx")
+	require.Zero(t, row.StatusCode)
 	requireCommitState(t, row, CommitSentAmbiguous)
 }

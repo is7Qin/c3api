@@ -30,12 +30,16 @@
 - **纯注释帧判据唯一在 `holdComment`**：`len(Event.Data) == 0 && len(Event.Event) == 0`。
   切片跨帧复用（`data[:0]`/`event[:0]`），**必须用 len 而非 nil 判断**；只认 `data`/`event`
   两个字段，`id:`/`retry:`-only 等退化帧按本字面判据算注释（Responses 上游不产这类帧）。
-  `event:`-only 帧（`len(Event) > 0`）**不算**注释、仍按判据暂存。
+  `event:`-only 帧（`len(Event) > 0`）**不算**注释、仍按判据暂存。**空值 `data:` 帧**
+  （字段存在但值为空）同样被 `len` 判据按注释处理（W5 登记；Responses 上游不产这种帧）。
 - **注释帧转心跳**：暂存期内的纯注释帧不暂存、也不原样转发，改写为 `Output.Heartbeat()`
   （`Interval<=0` 时也有保活）：只置 `Committed`、不计业务字节（不置
   `BusinessFrameSent`）；`Heartbeat()` 的错误按 relay 写失败返回（`finished`/`writeFailed`
   时它返回 nil，保持既有语义）。
 - **暂存帧不写出 ⇒ 不置 `BusinessFrameSent`**。
+- **分配代价（M6 登记）**：hold 开启时每个被暂存的前导帧一次 `append([]byte(nil), out...)`
+  copy 分配（Responses 流默认开 hold，通常 2–4 次小分配/流）——这是反模式 #8 的正确
+  代价；`TestRelayHoldOffZeroAllocs` 只约束 hold 关闭路径。
 - **上限降级**：`holdMaxFrames`(64) / `holdMaxBytes`(256 KiB) 超限即按序写出已暂存帧 +
   **永久停用**暂存（降级为逐帧直写；代价是放弃本流换号资格），不得无界增长、不得重复
   下发前导帧。

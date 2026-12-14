@@ -56,8 +56,12 @@ func (st attemptState) deliveredCommitted() bool {
 // 错误——包装器不得进 classifyFailoverAttempt / attempt_logs / 规则引擎。
 // Error() 委托原错误：chatAttempt 的连接级 Warn 文案因此逐字不变。
 type preDeliveryFailure struct {
-	err       error // 原始失败（*sserelay.PayloadError / *streamTruncated / …）
-	committed bool  // 交接前 wire 是否已提交（out.Committed()）
+	err error // 原始失败（*sserelay.PayloadError / *streamTruncated / …）
+	// committed 交接前 wire 是否已提交（out.Committed()）。**恒真**（M2 登记）：
+	// 交接条件已要求 exit == streamExitCommitted，而 classifyStreamExit 只在
+	// out.Committed() 为真时返回它。字段保留是与 shape/解包口径对齐；读起来像有
+	// false 分支，但 unwrapPreDelivery 的 `cf.committed` 判据实际只会走 true 腿。
+	committed bool
 }
 
 func (e preDeliveryFailure) Error() string { return e.err.Error() }
