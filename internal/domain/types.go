@@ -883,16 +883,24 @@ type Setting struct {
 // KeyMeta 鉴权快照条目：key + 归属用户的关键门禁字段（Auth 内存表元素，
 // repository.LoadKeys 构建；热路径零 DB 读取）。
 type KeyMeta struct {
-	KeyID       int64
-	UserID      int64
-	GroupID     int64
-	KeyStatus   KeyStatus
-	KeyMaxConc  int
-	UserStatus  UserStatus
-	UserMaxConc int
-	HasQuota    bool
-	Quota       int64 // 累计最终计费金额上限（单位，1 USD = 1e9 单位）；0 = 不限
-	QuotaUsed   int64 // 快照值（已消耗计费金额单位，reload 时从 DB 读）；在途扣减走内存计数
+	KeyID   int64
+	UserID  int64
+	GroupID int64
+	// GroupEntitled 组资格（请求期硬生效；guardPipeline 鉴权后、quota 前的一个
+	// 分支，/v1/models 与 gemini 发现面同判）：key 所属组此刻对该用户是否可用
+	// ——公开（public） || 直接授予（group_assignments 行存在） || active 组织
+	// 授予（成员 active 且组织 active；将来订阅授予在此处加分支）。组软删 ⇒
+	// false（即使已授予）。**零值 = 拒绝（fail-closed）**：装载期由
+	// repository.LoadKeys 算好（快照值），本实例写路径由 service 的
+	// upsertKeyMetaInMemory 算好；热路径只读这一个 bool（零 DB、零分配）。
+	GroupEntitled bool
+	KeyStatus     KeyStatus
+	KeyMaxConc    int
+	UserStatus    UserStatus
+	UserMaxConc   int
+	HasQuota      bool
+	Quota         int64 // 累计最终计费金额上限（单位，1 USD = 1e9 单位）；0 = 不限
+	QuotaUsed     int64 // 快照值（已消耗计费金额单位，reload 时从 DB 读）；在途扣减走内存计数
 	// ProtocolConverts 组级协议转换方向集合快照值：空 = 不转换（热路径
 	// 分支零开销）；元素 = 客户端协议 → 模板协议（补差语义，转换器
 	// internal/protoconv；多方向按客户端格式命中，同客户端格式多方向已被

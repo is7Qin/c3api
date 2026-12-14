@@ -283,7 +283,7 @@ func (r *KeyRepo) DeleteKeysByGroup(ctx context.Context, groupID int64) ([]strin
 }
 
 // LoadKeys 构建 Auth 鉴权快照：key_raw（明文）→ KeyMeta（含归属用户状态/
-// 并发/额度）。热路径数据源（reload 时一次查询；请求路径零 DB）。
+// 并发/额度/组资格）。热路径数据源（reload 时一次查询；请求路径零 DB）。
 //
 // 崩溃修复：旧实现 `WithUser()` eager-load 的 m2o 邻接跳生成
 // `SELECT * FROM users WHERE id IN (全部 key 的归属用户 id)`——key 数
@@ -291,11 +291,30 @@ func (r *KeyRepo) DeleteKeysByGroup(ctx context.Context, groupID int64) ([]strin
 // key id（零参数），按 ≤inChunkSize 切块逐块 `Where(key.IDIn(块))` 加载
 // （单块 key ≤8192，其 m2o 邻接 IN ≤8192 个用户 id——每 key 恰一个归属
 // 用户，邻接恒被块大小约束）。
+//
+// 组资格（`KeyMeta.GroupEntitled`，请求期硬生效）：输入由本方法自装——**两条
+// 批量查询各恰一次**（不在 key 分块循环内；不随 key 数增长，不是 N+1）：
+// 直接授予全量 `(user_id, group_id)` 与组织授予全量折叠（active 成员 × 组织
+// 授予，SQL 唯一文本在 group_entitlement_sql.go）。任一失败 → 返回 error
+// （fail-safe：`Auth.Reload` 保留旧快照，见 proxy/auth.go）。判据（与
+// service.groupEntitled 同一句话）：组存在且未软删 &&（visibility=public ||
+// 直接授予命中 || active 组织授予命中）。**组软删 ⇒ false（即使已授予）**。
+// 将来订阅授予分支：在此再加一条 `(user_id, group_id)` 批量查询（并在
+// service.groupEntitled 同位置加判定）。
 func (r *KeyRepo) LoadKeys(ctx context.Context) (map[string]domain.KeyMeta, error) {
 	// 软删除：已删 key 不进鉴权快照（id 扫描即过滤；分块查询按 id 白名单继承）。
 	keyIDs, err := r.client.Key.Query().Where(key.DeletedAtIsNil()).Order(ent.Asc(key.FieldID)).IDs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load keys (scan ids): %w", err)
+	}
+	// 组资格判据输入（两条批量查询，各恰一次；失败 → error，由旧快照保留兜底）。
+	directGrants, err := r.loadGroupPairs(ctx, loadDirectGrantPairsSQL, "direct grants")
+	if err != nil {
+		return nil, err
+	}
+	orgGrants, err := r.loadGroupPairs(ctx, loadOrgGrantPairsSQL, "org grants")
+	if err != nil {
+		return nil, err
 	}
 	out := make(map[string]domain.KeyMeta, len(keyIDs))
 	// 组级强制 service_tier 的 matcher 按组缓存：chunks 循环外建、同一组只编译
@@ -334,11 +353,43 @@ func (r *KeyRepo) LoadKeys(ctx context.Context) (map[string]domain.KeyMeta, erro
 					matchers[g.ID] = toDomainServiceTierForce(g.ServiceTierForce).Compile()
 				}
 				meta.ServiceTierForce = matchers[g.ID]
+				// 组资格（零值 = 拒绝 fail-closed）：组未软删 &&（public ||
+				// 直接授予 || active 组织授予）。组软删 ⇒ false（即使已授予）。
+				// 组边缺失（g == nil，理论上 FK 保证不出现）⇒ 保持零值拒绝。
+				pair := [2]int64{row.UserID, g.ID}
+				_, directlyGranted := directGrants[pair]
+				_, orgGranted := orgGrants[pair]
+				meta.GroupEntitled = g.DeletedAt == nil &&
+					(domain.GroupVisibility(g.Visibility) == domain.GroupVisibilityPublic ||
+						directlyGranted || orgGranted)
 			}
 			out[row.KeyRaw] = meta
 		}
 	}
 	return out, nil
+}
+
+// loadGroupPairs 执行一条 `(user_id, group_id)` 行集批量查询并折叠成集合
+// （组资格装载用；每次 LoadKeys 各恰一次，SQL 文本在 group_entitlement_sql.go）。
+// 失败包调用方语义前缀（what）并保留原错误链（ctx 取消可由 errors.Is 判定）。
+func (r *KeyRepo) loadGroupPairs(ctx context.Context, query, what string) (map[[2]int64]struct{}, error) {
+	rows := &entsql.Rows{}
+	if err := r.driver.Query(ctx, query, []any{}, rows); err != nil {
+		return nil, fmt.Errorf("load keys (%s): %w", what, err)
+	}
+	defer rows.Close()
+	pairs := make(map[[2]int64]struct{})
+	for rows.Next() {
+		var userID, groupID int64
+		if err := rows.Scan(&userID, &groupID); err != nil {
+			return nil, fmt.Errorf("load keys (%s): %w", what, err)
+		}
+		pairs[[2]int64{userID, groupID}] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("load keys (%s): %w", what, err)
+	}
+	return pairs, nil
 }
 
 // AddQuotaUsed 批量回写 key 额度消耗（增量；Recorder 节奏，内存权威，

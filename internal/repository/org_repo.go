@@ -567,15 +567,13 @@ func (r *OrgRepo) ReplaceOrgGroupAssignments(ctx context.Context, orgID int64, a
 //   - 不滤 `a.price_multiplier IS NULL`：授予但**不改价**也要可见。
 //
 // 展示路径查询数：旧实现「可见性 + 倍率候选」两条 SQL → 本方法一条（X9）。
+//
+// SQL 文本在 group_entitlement_sql.go 的 listOrgGrantsForUserSQL：活性谓词
+// 与全量折叠（loadOrgGrantPairsSQL）共用 orgGrantActivePredicate 一份文本
+// （语义/结果与拆分前逐字等价；单一来源由 TestOrgGrantPredicateSingleSource
+// 钉住）。
 func (r *OrgRepo) ListOrgGrantsForUser(ctx context.Context, userID int64) ([]*domain.OrgGrantedGroup, error) {
-	rows, err := r.query(ctx,
-		`SELECT a.group_id, a.price_multiplier
-		 FROM public.org_members m
-		 JOIN public.organizations o ON o.id = m.org_id
-		 JOIN public.org_group_assignments a ON a.org_id = m.org_id
-		 JOIN public."groups" g ON g.id = a.group_id
-		 WHERE m.user_id = $1 AND m.status = 'active' AND o.status = 'active' AND g.deleted_at IS NULL
-		 ORDER BY a.group_id`, []any{userID})
+	rows, err := r.query(ctx, listOrgGrantsForUserSQL, []any{userID})
 	if err != nil {
 		return nil, fmt.Errorf("list org grants: %w", err)
 	}
