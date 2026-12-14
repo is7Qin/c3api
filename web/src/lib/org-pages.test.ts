@@ -86,7 +86,9 @@ describe('A10 管理台组织页（列表工具栏/状态位/无禁用形态）'
 
   it('K17：天数一律由 capabilities 派生，页面没有天数字面量', () => {
     for (const [name, src] of [['organizations.tsx', ADMIN], ['user/organization.tsx', OWNER]] as const) {
-      assert.match(src, /useState\(\(\) => defaultStatsDays\(0\)\)/, `${name} 的天数初值必须来自 lib/stats-days`)
+      // S3.6（org-member-selfservice）：三段 effect 收敛成 lib/stats-window 的 useStatsWindow；
+      // 初值统一传 defaultStatsDays(0)（= 30 来自 lib/stats-days，页面里不写天数）。
+      assert.match(src, /useStatsWindow\(defaultStatsDays\(0\),/, `${name} 的天数初值必须来自 lib/stats-days（经 useStatsWindow 传入）`)
       assert.match(src, /<StatsDaysSelect/, `${name} 必须用共享天数选择器`)
       // 硬编码档位表（`[1, 7, 30, 90, 180]` 之类）只允许存在于 lib/stats-days.ts
       assert.ok(!/\[\s*1\s*,\s*7\s*,\s*30\b/.test(src), `${name} 出现写死的天数档位表`)

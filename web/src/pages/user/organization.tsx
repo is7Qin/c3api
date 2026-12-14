@@ -29,12 +29,13 @@
 // 纯逻辑（三态/百分比/剩余/超额）在 `lib/org-budget.ts`，用例在 `org-budget.test.ts`。
 //
 // 用量面板与「按模型/按分组」表格与**管理台组织用量弹窗共用** `components/org-usage.tsx`
-// （同一份数据形状、同一套天数选择器派生逻辑），页面不再各写一份表格。
+// （同一份数据形状、同一套天数选择器派生逻辑），页面不再各写一份表格；窗口天数状态由
+// `lib/stats-window.ts` 的 `useStatsWindow` 统一编排（K17 收敛，S3.6）。
 //
 // 空态/加载/错误与 logs 页同构（Skeleton / `common.loadFailed` / 空态 Card）。
 // **不出现**「自上线起」之类回填提示（K18）。
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Building2, Gauge, History, Mail, Pencil, Plus, ReceiptText, Scale, Send, Trash2, UserRoundCog, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -67,7 +68,8 @@ import {
   orgBudgetState,
 } from '@/lib/org-budget'
 import { ORG_SEARCH_DEBOUNCE_MS, clampPageWindow } from '@/lib/org-admin'
-import { clampStatsDays, defaultStatsDays, maxDaysFromError } from '@/lib/stats-days'
+import { defaultStatsDays } from '@/lib/stats-days'
+import { useStatsWindow } from '@/lib/stats-window'
 import { useDebounced } from '@/lib/use-debounced'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { FilterCombobox } from '@/components/filter-combobox'
@@ -1279,20 +1281,14 @@ function OwnerUsageAndReconciliation() {
     queryFn: () => userApi.getMyStatsCapabilities(),
   })
   const maxDays = capsQ.data?.max_days ?? 0
-  const [usageDays, setUsageDays] = useState(() => defaultStatsDays(0))
-  useEffect(() => {
-    if (capsQ.data) setUsageDays(prev => clampStatsDays(prev, maxDays))
-  }, [capsQ.data, maxDays])
+  // K17 窗口天数（唯一实现在 `@/lib/stats-window`）：caps → clamp → 查询错误回带 clamp。
+  // 查询键依赖 days、错误又回灌同一个 hook ⇒ 错误以取值函数传入（effect 内、query 建立后求值）。
+  const [usageDays, setUsageDays] = useStatsWindow(defaultStatsDays(0), capsQ.data, () => usageQ.error)
   const usageQ = useQuery({
     queryKey: ['user', 'org', 'usage', { days: usageDays }],
     queryFn: () => userApi.getUserOrgUsage({ days: usageDays }),
     enabled: capsQ.isSuccess,
   })
-  // K17 错误路径闭环：400 回带 max_days ⇒ 收敛选择器（错误照常展示，不静默裁剪）。
-  useEffect(() => {
-    const errMaxDays = maxDaysFromError(usageQ.error)
-    if (errMaxDays !== undefined) setUsageDays(prev => clampStatsDays(prev, errMaxDays))
-  }, [usageQ.error])
 
   return (
     <Card>

@@ -78,7 +78,8 @@ import {
   orgStatusToSelect,
   type OrgStatusFilter,
 } from '@/lib/org-admin'
-import { defaultStatsDays, clampStatsDays, maxDaysFromError } from '@/lib/stats-days'
+import { defaultStatsDays } from '@/lib/stats-days'
+import { useStatsWindow } from '@/lib/stats-window'
 import { useDebounced } from '@/lib/use-debounced'
 import {
   addOrgAssignment,
@@ -326,31 +327,21 @@ function OrganizationUsageDialog({ org, onClose }: { org: Organization; onClose:
     staleTime: Infinity,
   })
   const maxDays = capsQ.data?.max_days ?? 0
-  const [days, setDays] = useState(() => defaultStatsDays(0))
-  useEffect(() => {
-    if (capsQ.data) setDays(prev => clampStatsDays(prev, maxDays))
-  }, [capsQ.data, maxDays])
+  // K17 窗口天数（唯一实现在 `@/lib/stats-window`）：caps → clamp → **两个**查询错误各回带
+  // clamp（capabilities 没到/缓存过期时服务端 400 仍要收敛选择器；错误照常展示，不静默裁剪）。
+  // 查询键依赖 days、错误又回灌同一个 hook ⇒ 错误以取值函数传入（effect 内、query 建立后求值）。
+  const [days, setDays] = useStatsWindow(defaultStatsDays(0), capsQ.data, () => usageQ.error, () => groupQ.error)
   const usageQ = useQuery({
     queryKey: ['organizations', org.ID, 'usage', { days }],
     queryFn: () => api.getOrganizationUsage(org.ID, { days }),
     enabled: capsQ.isSuccess,
   })
-  // K17 错误路径闭环：capabilities 还没到/缓存过期时仍可能发出超限请求；服务端
-  // 400 回带 max_days ⇒ 据此收敛选择器（错误照常展示，不静默裁剪）。
-  useEffect(() => {
-    const errMaxDays = maxDaysFromError(usageQ.error)
-    if (errMaxDays !== undefined) setDays(prev => clampStatsDays(prev, errMaxDays))
-  }, [usageQ.error])
   // 默认模式：按组窗口汇总（≤100 行）。
   const groupQ = useQuery({
     queryKey: ['organizations', org.ID, 'usage', 'by-group', { days }],
     queryFn: () => api.getOrganizationUsageByGroup(org.ID, { days }),
     enabled: capsQ.isSuccess,
   })
-  useEffect(() => {
-    const errMaxDays = maxDaysFromError(groupQ.error)
-    if (errMaxDays !== undefined) setDays(prev => clampStatsDays(prev, errMaxDays))
-  }, [groupQ.error])
   // 可选模式：选中分组的按天序列（`?group_id=`；行数 ≤ 窗口日数）。
   const [groupID, setGroupID] = useState(0)
   useEffect(() => {

@@ -2,7 +2,7 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { BarChart3, KeyRound } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -27,7 +27,8 @@ import {
 } from '@/components/org-usage'
 import { compositeMaxSpanSeconds, kindCostCapSeconds } from '@/lib/stats-capabilities'
 import { cacheHitRate } from '@/lib/stats-cache'
-import { clampStatsDays, maxDaysFromError } from '@/lib/stats-days'
+import { defaultStatsDays } from '@/lib/stats-days'
+import { useStatsWindow } from '@/lib/stats-window'
 import { userApi } from '@/lib/api/client'
 import { useDebounced } from '@/lib/use-debounced'
 
@@ -119,21 +120,16 @@ export default function UserStats() {
     staleTime: Infinity,
   })
   // 我的 key 用量（P5）：窗口天数由 capabilities.max_days 派生（K17，不写死天数）。
+  // 唯一实现在 `@/lib/stats-window`：caps → clamp → 查询错误回带 clamp；seed 同样是
+  // `defaultStatsDays(0)`（此前这里写死 30，与另两处不一致）。
+  // 查询键依赖 days、错误又回灌同一个 hook ⇒ 错误以取值函数传入（effect 内、query 建立后求值）。
   const keyMaxDays = capsQ.data?.max_days ?? 0
-  const [keyDays, setKeyDays] = useState(30)
-  useEffect(() => {
-    if (capsQ.data) setKeyDays(prev => clampStatsDays(prev, keyMaxDays))
-  }, [capsQ.data, keyMaxDays])
+  const [keyDays, setKeyDays] = useStatsWindow(defaultStatsDays(0), capsQ.data, () => keyUsageQ.error)
   const keyUsageQ = useQuery({
     queryKey: ['user', 'stats-keys', { days: keyDays }],
     queryFn: () => userApi.getMyStatsKeys({ days: keyDays }),
     enabled: capsQ.isSuccess,
   })
-  // K17 错误路径闭环（capabilities 未到/缓存过期时的 400 仍要收敛选择器）。
-  useEffect(() => {
-    const errMaxDays = maxDaysFromError(keyUsageQ.error)
-    if (errMaxDays !== undefined) setKeyDays(prev => clampStatsDays(prev, errMaxDays))
-  }, [keyUsageQ.error])
   // 挂载时固定一次（渲染期不读时钟——与 defaultRange 同纪律）。
   const [mountedMs] = useState(() => Date.now())
   // TTFT 卡片上限 = kinds.ttft_exact 的成本上限（原先硬编码 7d——能力上移到唯一
