@@ -8,9 +8,12 @@ package migrate
 //   - up 到 head 后索引存在，形状 = `(user_id) INCLUDE (expires_at, amount) WHERE (amount > 0)`
 //     且**非唯一**（同一用户允许持多笔授信）；
 //   - 0001 声明的 temp_balances → users 外键原样在（0022 纯加对象，不动既有约束/索引）；
-//   - down 只回滚 22：catalog **逐字节**回到 at0021、本索引消失、外键仍在；
-//   - EXPLAIN 只做装载查询的性能观测（t.Logf，非断言——空表实测内层聚合走
-//     Bitmap Index Scan on tempbalance_active_grant，行数本身不构成判据）。
+//   - down 只回滚 22：catalog **逐字节**回到 at0021、本索引消失、外键仍在。
+//
+// 本用例只管**迁移形状**：装载 SQL 的镜像副本与空表 EXPLAIN 观测已删除（空表计划
+// 不构成判据，且镜像会随生产文本漂移）。计划实测在 `internal/repository` 的
+// `-tags walletplan` 脚本（`TestWalletPlanVerify`）里，对照的是生产 const
+// `loadWalletsSQL` / `settleBalanceSQL` / `settleFefoSQL`。
 
 import (
 	"context"
@@ -18,12 +21,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
-
-// walletLoadSQL 是 LoadWallets 的内层聚合（与 internal/repository/user_repo.go 的
-// 冻结形状同源；0022 的索引为它服务）：过期判定在查询侧 expires_at 谓词里（now() 不是
-// immutable，进不了索引谓词）。
-const walletLoadSQL = `SELECT user_id, SUM(amount) FROM public.temp_balances
- WHERE amount > 0 AND (expires_at IS NULL OR expires_at > now()) GROUP BY user_id`
 
 func TestWalletActiveGrantIndexUpDownPG(t *testing.T) {
 	ctx := context.Background()
@@ -66,21 +63,6 @@ func TestWalletActiveGrantIndexUpDownPG(t *testing.T) {
 	require.Equal(t, "a", confdeltype, "ON DELETE NO ACTION 原样保留（0022 不改外键行为）")
 	require.True(t, relationExists(t, db, "tempbalance_user_id_expires_at"),
 		"0001 的 (user_id, expires_at) 索引不得被 0022 删掉（纯 expand，不拆既有对象）")
-
-	// —— EXPLAIN 观测（非断言）：空表实测内层聚合走 Bitmap Index Scan on
-	// tempbalance_active_grant + Bitmap Heap Scan（过期过滤在查询侧 Filter）；只为把计划行
-	// 打进日志 ——
-	rows, err := db.QueryContext(ctx, "EXPLAIN "+walletLoadSQL)
-	require.NoError(t, err)
-	var plan []string
-	for rows.Next() {
-		var line string
-		require.NoError(t, rows.Scan(&line))
-		plan = append(plan, line)
-	}
-	require.NoError(t, rows.Err())
-	require.NoError(t, rows.Close())
-	t.Logf("EXPLAIN 钱包装载 SQL（空表）：%v", plan)
 
 	// —— down 只回滚 22：索引消失、catalog 逐字节回到 at0021（外键/旧索引仍在） ——
 	rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})

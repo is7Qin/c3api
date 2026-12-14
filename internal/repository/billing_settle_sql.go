@@ -32,7 +32,7 @@ const settleBalanceSQL = `WITH batch AS (
 		AND COALESCE(user_id, 0) % $2 = $3
 		AND COALESCE(user_id, 0) NOT IN (
 			SELECT user_id FROM temp_balances
-			WHERE amount > 0 AND (expires_at IS NULL OR expires_at > now()))
+			WHERE ` + activeGrantPredicate + `)
 	ORDER BY id LIMIT $1),
 totals AS (SELECT uid, SUM(cost)::numeric AS delta FROM batch GROUP BY uid),
 debited AS (
@@ -206,7 +206,7 @@ const settleFefoSQL = `WITH batch AS (
 		AND COALESCE(user_id, 0) % $2 = $3
 		AND COALESCE(user_id, 0) IN (
 			SELECT user_id FROM temp_balances
-			WHERE amount > 0 AND (expires_at IS NULL OR expires_at > now()))
+			WHERE ` + activeGrantPredicate + `)
 	ORDER BY id LIMIT $1),
 totals AS (SELECT uid, SUM(cost)::numeric AS delta FROM batch GROUP BY uid),
 temp_pool AS (
@@ -216,7 +216,7 @@ temp_pool AS (
 			ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum
 	FROM temp_balances t
 	WHERE t.user_id IN (SELECT uid FROM totals) AND t.amount > 0
-		AND (t.expires_at IS NULL OR t.expires_at > now())),
+		AND (` + activeGrantPredicate + `)),
 takes AS (
 	SELECT p.tid, p.uid,
 		CASE WHEN p.cum <= t.delta THEN p.amount

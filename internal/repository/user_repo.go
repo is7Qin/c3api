@@ -137,10 +137,11 @@ func (r *UserRepo) CreateTempBalance(ctx context.Context, userID int64, amount i
 	return err
 }
 
-// ListUserTempBalances 用户侧有效临时额度（/api/user/temp-balances）：amount > 0
-// AND (expires_at IS NULL OR expires_at > now) ORDER BY expires_at ASC——PG
-// ASC 默认 NULLS LAST（永久最后），与 billing_settle_sql.go FEFO 车道 temp_pool
-// 窗口序语义逐条件一致（同源排序：扣费顺序 = 展示顺序，用户可见"哪个先过期"）。
+// ListUserTempBalances 用户侧有效临时额度（/api/user/temp-balances）：`amount > 0`
+// + 未过期或永久（语义与 temp_balance_sql.go 的 activeGrantPredicate 同源；ent 侧
+// 以 tempbalance.AmountGT(0) + ExpiresAtIsNil/ExpiresAtGT 表达）ORDER BY expires_at
+// ASC——PG ASC 默认 NULLS LAST（永久最后），与 billing_settle_sql.go FEFO 车道
+// temp_pool 窗口序语义逐条件一致（同源排序：扣费顺序 = 展示顺序，用户可见"哪个先过期"）。
 func (r *UserRepo) ListUserTempBalances(ctx context.Context, userID int64) ([]*domain.TempBalance, error) {
 	rows, err := r.client.TempBalance.Query().
 		Where(tempbalance.And(
@@ -458,10 +459,11 @@ type Wallet = struct {
 // billing.Balances.Reload 调用）。**一条 SQL** 同时装载两个分量：users.balance +
 // temp_balances 里未过期正额合计（spec wallet-spendable §4 冻结形状）。
 //
-// 谓词 `amount > 0 AND (expires_at IS NULL OR expires_at > now())` 与
-// billing_settle_sql.go 的余额车道（`NOT IN` 子查询）与 FEFO 车道（`IN` 子查询 /
-// `temp_pool`）**逐字同形**——请求期的"有没有钱"与结算期的"从哪扣"必须认同一批
-// 行，否则会出现「预检说有钱、结算说不算授信」的静默错判。
+// SQL 文本是包级 const `loadWalletsSQL`（temp_balance_sql.go，与谓词 const 同在
+// 一处）；未过期正额谓词只有一份文本 `activeGrantPredicate`，billing_settle_sql.go
+// 的余额车道（`NOT IN` 子查询）与 FEFO 车道（`IN` 子查询 / `temp_pool`）拼的是
+// 同一个 const——请求期的"有没有钱"与结算期的"从哪扣"必须认同一批行，否则会
+// 出现「预检说有钱、结算说不算授信」的静默错判。
 //
 // 形状要点：
 //   - **LEFT JOIN**（不是内连接）+ `COALESCE(c.credit, 0)`：无授信用户（或只有
@@ -476,15 +478,8 @@ type Wallet = struct {
 // 装载成 credit=0——那会把有授信用户在下一个结算窗口前全部打成 402。用户专属
 // 倍率按组挂在 group_assignments 上，不在此查询（见 GroupRepo.LoadAssignmentMultipliers）。
 func (r *UserRepo) LoadWallets(ctx context.Context) (map[int64]Wallet, error) {
-	const q = `SELECT u.id, u.balance, COALESCE(c.credit, 0)::bigint
-FROM users u
-LEFT JOIN (
-	SELECT user_id, SUM(amount) AS credit
-	FROM temp_balances
-	WHERE amount > 0 AND (expires_at IS NULL OR expires_at > now())
-	GROUP BY user_id) c ON c.user_id = u.id`
 	rows := &sql.Rows{}
-	if err := r.driver.Query(ctx, q, []any{}, rows); err != nil {
+	if err := r.driver.Query(ctx, loadWalletsSQL, []any{}, rows); err != nil {
 		return nil, fmt.Errorf("load wallets: %w", err)
 	}
 	defer rows.Close()

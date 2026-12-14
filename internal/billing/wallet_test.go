@@ -55,7 +55,8 @@ func (l *countingWalletLoader) total() int64 {
 //   - `BalanceOf` 语义逐字不变（只读 balance 分量）；
 //   - `SpendableOf` 命中返回 balance+credit（含 0 与负值），缺失返回 (0,false)；
 //   - `Set` 只写 balance ⇒ credit 不被一次结算回写抹掉；
-//   - `SetOrg` 写的是组织命名空间 ⇒ 不污染个人 BalanceOf / SpendableOf；
+//   - `SetOrg` 写的是组织命名空间 ⇒ 不污染个人 BalanceOf / SpendableOf，且组织侧条目
+//     确实被原地刷新（资金域视图先装载——否则 `SetOrg` 早返回，上面两条断言是空断言）；
 //   - credit ≥ 0 恒成立（负行被 SQL 谓词 `amount > 0` 过滤）⇒ spendable ≥ balance。
 func TestWalletSpendableSemantics(t *testing.T) {
 	const (
@@ -68,8 +69,14 @@ func TestWalletSpendableSemantics(t *testing.T) {
 	b := NewBalances(fakeBalLoader{
 		m:      map[int64]int64{healthy: 100, creditOnly: 0, negative: -100, plain: 200},
 		credit: map[int64]int64{healthy: 50, creditOnly: 300, negative: 50},
+		// 组织钱包夹具：org id 刻意取与 personal uid 同号（healthy=1），验证
+		// SetOrg 命中组织命名空间而不动个人条目（两命名空间同号互不污染）。
+		ow: map[int64]int64{healthy: 5},
 	}, nil)
 	require.NoError(t, b.Reload(context.Background()))
+	// 资金域视图必须先装载：SetOrg 在 `b.fund.Load()==nil` 时直接 return（空断言
+	// 的成因）。ReloadOrgFunds 成功路径不写日志（b.log 传 nil 安全）。
+	require.NoError(t, b.ReloadOrgFunds(context.Background()))
 
 	// BalanceOf：语义不变（只读余额分量，含 0 与负值）。
 	for _, c := range []struct {
@@ -126,6 +133,13 @@ func TestWalletSpendableSemantics(t *testing.T) {
 	spend, ok = b.SpendableOf(healthy)
 	require.True(t, ok)
 	require.Equal(t, int64(827), spend, "SetOrg 不得污染个人可花")
+	// 非空断言：组织侧条目真的被原地 Store 成了 999（资金域视图 nil 时 SetOrg 早返回，
+	// 上面两条断言会恒真——这就是原用例的空断言形态）。
+	fund := b.fund.Load()
+	require.NotNil(t, fund, "资金域视图必须已装载（否则 SetOrg 早返回，个人不变是空断言）")
+	orgEntry := fund.wallets[healthy]
+	require.NotNil(t, orgEntry, "组织钱包条目必须在资金域视图里（夹具 ow 已装载）")
+	require.Equal(t, int64(999), orgEntry.Load(), "SetOrg 必须原地 Store 组织钱包余额")
 
 	// 缺失条目：Set 忽略（既有语义），SpendableOf 恒 (0,false)。
 	b.Set(missing, 1)
