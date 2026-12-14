@@ -28,16 +28,23 @@
 //
 // # 两道安全前提（不靠运维记性）
 //
-// ① **分区必须预先存在**：bootstrap/retention 只建当日+次日分区
+// 顺序是**先持锁 → 再预建分区 → 再逐窗口写**（spec §6 S4，P6 修正）：
+//
+// ① **与 worker 互斥**：持 `StatRepo.AcquireStatsAggLock`（同一个
+// `pg_try_advisory_lock` 会话级锁，worker 在 stats_agg.go 也持它）。拿不到 =
+// stats-agg 正在跑 ⇒ 直接退出（退出码非零），不做「等一下再试」——
+// 半个窗口被两边交替覆盖的诊断成本远高于重跑一次工具。**拿不到锁 ⇒ 什么都没写**：
+// 连分区都不建（见 ② 的说明）。
+//
+// ② **分区必须预先存在**：bootstrap/retention 只建当日+次日分区
 // （internal/repository/partition.go 的 EnsureAllTablePartitions），历史日分区不存在
 // ⇒ 回填 INSERT 直接撞 23514（no partition of relation found）。本工具在**写之前**
 // 对三张桶表调既有导出面 `Ensure*Partitions(ctx, from, to)` 预建（DDL 写；只调用，
 // 不改那些生产件）。
 //
-// ② **与 worker 互斥**：持 `StatRepo.AcquireStatsAggLock`（同一个
-// `pg_try_advisory_lock` 会话级锁，worker 在 stats_agg.go 也持它）。拿不到 =
-// stats-agg 正在跑 ⇒ 直接退出（退出码非零），不做「等一下再试」——
-// 半个窗口被两边交替覆盖的诊断成本远高于重跑一次工具。
+// 为什么锁必须在前：`CREATE TABLE … PARTITION OF` 要拿父表的 ACCESS EXCLUSIVE，
+// 与正在跑的 `AggregateRange` 事务（同一批桶表的 DML）互相阻塞；放在拿锁之前既会
+// 卡住 worker，也会让「拿不到锁 ⇒ 什么都没写」这句承诺变成假话（分区 DDL 已经落地）。
 //
 // # 零 watermark 的库不能直接传 zero
 //
@@ -77,7 +84,8 @@ import (
 const (
 	// exitUsageError 参数/配置/连接/回填失败。
 	exitUsageError = 1
-	// exitStatsAggBusy stats-agg worker（或其他实例）持有聚合锁 ⇒ 什么都没写。
+	// exitStatsAggBusy stats-agg worker（或其他实例）持有聚合锁 ⇒ 什么都没写
+	// （不建分区、不写桶、不动水位：抢锁是回填的第一步）。
 	exitStatsAggBusy = 2
 )
 
@@ -167,11 +175,31 @@ func run(cfgPath string, days int, dryRun bool) int {
 // runBackfill 回填主体（注入已接线的仓库 ⇒ 真库用例可以直接驱动它，不必经
 // `-config` 文件与 os.Exit）。步骤顺序是**必须**的：
 //
-//	① 分区预建 → ② 抢聚合锁 → ③ watermark 读取/初始化 → ④ 逐小时窗口覆盖写
+//	① 抢聚合锁 → ② 分区预建 → ③ watermark 读取/初始化 → ④ 逐小时窗口覆盖写
+//
+// 为什么锁在最前（P6 修正）：
+//   - `Ensure*Partitions` 的 `CREATE TABLE … PARTITION OF` 要拿父表 ACCESS EXCLUSIVE，
+//     在锁之外执行会与在跑的 worker `AggregateRange` 事务互相阻塞；
+//   - 「拿不到锁 ⇒ 什么都没写」必须为真——分区 DDL 也是写，不能已经落地。
 //
 // 反过来（先写后建分区）会撞 23514；不抢锁就会与 worker 交替覆盖同一小时。
 func runBackfill(ctx context.Context, repos *repository.Repository, plan backfillPlan, log *logx.Logger) int {
-	// ① 分区预建（写之前必须做：历史日分区不在 bootstrap 的窗口里）。
+	// ① 与 stats-agg 互斥：拿不到锁就是有人在聚合 ⇒ 退出。必须在**任何写之前**：
+	// 分区预建也是写（PARTITION OF 要父表 ACCESS EXCLUSIVE，会与在跑的
+	// AggregateRange 互相阻塞），不能让「拿不到锁 ⇒ 什么都没写」落空。
+	release, ok, err := repos.Stats.AcquireStatsAggLock(ctx)
+	if err != nil {
+		log.Error("orgstats-backfill: advisory lock", logx.Error(err))
+		return exitUsageError
+	}
+	if !ok {
+		log.Error("orgstats-backfill: stats-agg is running (advisory lock busy); " +
+			"停掉 worker（usage.stats_agg_interval=0）或等它空闲后重跑")
+		return exitStatsAggBusy
+	}
+	defer release() // 专用连接持有到进程结束（池连接复用即丢锁）
+
+	// ② 分区预建（写之前必须做：历史日分区不在 bootstrap 的窗口里）。
 	// 只调用既有导出面（spec §5 规则②）；三张桶表的 DDL 独占在 partition.go。
 	for _, step := range []struct {
 		table  string
@@ -190,19 +218,6 @@ func runBackfill(ctx context.Context, repos *repository.Repository, plan backfil
 			logx.String("table", step.table),
 			logTime("from", plan.From), logTime("to", plan.To))
 	}
-
-	// ② 与 stats-agg 互斥：拿不到锁就是有人在聚合 ⇒ 退出（不写任何窗口）。
-	release, ok, err := repos.Stats.AcquireStatsAggLock(ctx)
-	if err != nil {
-		log.Error("orgstats-backfill: advisory lock", logx.Error(err))
-		return exitUsageError
-	}
-	if !ok {
-		log.Error("orgstats-backfill: stats-agg is running (advisory lock busy); " +
-			"停掉 worker（usage.stats_agg_interval=0）或等它空闲后重跑")
-		return exitStatsAggBusy
-	}
-	defer release() // 专用连接持有到进程结束（池连接复用即丢锁）
 
 	// ③ watermark：**只读不改**。zero ⇒ 先按 now−lag 初始化（不许把水位写成零值）。
 	wm, err := repos.Stats.LoadStatsAggWatermark(ctx)

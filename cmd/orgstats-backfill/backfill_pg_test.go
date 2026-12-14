@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -123,6 +124,29 @@ func (f *backfillFixture) countBuckets(t *testing.T) (cube, entity, orgGroup int
 	return cube, entity, orgGroup
 }
 
+// bucketPartitionNames 三张桶表当前存在的分区名（升序）。
+//
+// 分区名 = {table}_{YYYYMMDD}（UTC 日；命名规则的唯一事实源在 repository 的
+// tablePartitionName）。只读 pg_class（便宜、无副作用），用于断言「工具没建分区」。
+func (f *backfillFixture) bucketPartitionNames(t *testing.T) []string {
+	t.Helper()
+	rows, err := f.pool.Query(context.Background(),
+		`SELECT relname FROM pg_class
+		  WHERE relkind = 'r'
+		    AND relname ~ '^(usage_stats|usage_entity_stats|usage_org_group_hourly)_[0-9]{8}$'
+		  ORDER BY relname`)
+	require.NoError(t, err)
+	defer rows.Close()
+	names := make([]string, 0, 8)
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	require.NoError(t, rows.Err())
+	return names
+}
+
 // orgGroupCost 本组织在组织小时桶里的成本合计（报表读的就是这一张）。
 func (f *backfillFixture) orgGroupCost(t *testing.T) int64 {
 	t.Helper()
@@ -200,10 +224,22 @@ func TestBackfillWritesBucketsKeepsWatermarkRevivesOnRerun(t *testing.T) {
 }
 
 // TestBackfillRefusesWhenStatsAggLockHeld A9 的互斥面：工具持有的必须是 worker 的
-// **同一把** advisory lock。别人持锁时工具不写任何窗口并返回非零退出码。
+// **同一把** advisory lock。别人持锁时工具不写任何窗口并返回非零退出码，且
+// **连分区都不建**——抢锁必须是所有写（包括 `Ensure*Partitions` 的 DDL）之前的第一步
+// （P6 修正：原先「先预建分区 → 再抢锁」会让拿不到锁时分区已落地）。
 func TestBackfillRefusesWhenStatsAggLockHeld(t *testing.T) {
 	f := newBackfillFixture(t)
 	ctx := context.Background()
+
+	// 分区基线：克隆库带着模板的当日+次日分区；计划窗口覆盖的是 3 天前的历史日，
+	// 其分区必须**不存在**（否则下面的断言证明不了工具没建分区）。
+	partitionsBefore := f.bucketPartitionNames(t)
+	seedDay := f.seedHour.UTC().Truncate(24 * time.Hour)
+	for _, table := range []string{"usage_stats", "usage_entity_stats", "usage_org_group_hourly"} {
+		name := fmt.Sprintf("%s_%s", table, seedDay.UTC().Format("20060102"))
+		require.NotContains(t, partitionsBefore, name,
+			"夹具前提：桶表分区 %s 不得预存在（否则无法证明拿不到锁时工具没建分区）", name)
+	}
 
 	// 用仓储的既有导出面抢锁（与 stats-agg worker 完全同一条路径）。
 	release, ok, err := f.repos.Stats.AcquireStatsAggLock(ctx)
@@ -218,4 +254,6 @@ func TestBackfillRefusesWhenStatsAggLockHeld(t *testing.T) {
 	wm, err := f.repos.Stats.LoadStatsAggWatermark(ctx)
 	require.NoError(t, err)
 	require.True(t, wm.IsZero(), "拿不到锁 ⇒ 连水位都不许初始化")
+	require.Equal(t, partitionsBefore, f.bucketPartitionNames(t),
+		"拿不到锁 ⇒ 连分区都不许预建（抢锁必须先于 Ensure*Partitions 的 DDL）")
 }
