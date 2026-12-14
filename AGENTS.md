@@ -53,7 +53,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 
 | 符号 | 类型 | 位置 | 职责 |
 |---|---|---|---|
-| `guardPipeline` | method | internal/proxy/pipeline.go:43 | auth→quota→余额预检→两级并发门→限流 骨架 |
+| `guardPipeline` | method | internal/proxy/pipeline.go:79 | auth→quota→可花预检→两级并发门→限流 骨架 |
 | `handleFormat` | method | internal/proxy/caller.go:126 | 4 种 REST 格式共享入口（scanKeys 单遍提取） |
 | `UpstreamCaller` | iface | internal/proxy/caller.go:98 | 一格式一实现； owns 记录/failover 分类 |
 | `RequestPatch` / `TemplateUpstream` | struct | internal/domain/request_patch.go / request_patch_headers.go / template_upstream.go | custom 出站修饰值类型（头 + 八键 body 面）+ **数据面执行核心**（`RequestPatchHeaderLayers`/`ApplyRequestPatchHeaderLayers`/`RequestPatchHeaderDecorator`/`RequestPatchFormat`/`ApplyRequestPatch`，HTTP/WS/probe 三面唯一实现）；`ParseRequestPatch` 唯一 wire 入口；快照里只读共享指针 |

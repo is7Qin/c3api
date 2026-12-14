@@ -167,6 +167,38 @@
   归属，宁滞留未结算也不错扣成员个人余额。`billableSQL` / 零价扫（`FetchUnbilledBatch`
   + `MarkBilledBulk`，按 `cost<=0` 过滤）不动。标记守卫 `requireAllMarked(batch, marked)`
   是两车道**共用唯一实现**（`errConcurrentMark`），P3 的 org 车道复用同一守卫。
+- **钱包装载与授信谓词**（spec `wallet-spendable-followups`）：「该 `user_id` 在
+  `temp_balances` 有未过期正额授信」的谓词只有一处文本 = `temp_balance_sql.go` 的
+  `activeGrantPredicate`（`amount > 0 AND (expires_at IS NULL OR expires_at > now())`，
+  不带表别名）；四条消费 SQL 都拼它：`settleBalanceSQL` 的 `NOT IN`（1 处）、
+  `settleFefoSQL` 的 `IN` + `temp_pool`（2 处）、`loadWalletsSQL` 的授信聚合（1 处，同
+  文件 const；`UserRepo.LoadWallets` 函数体无 SQL 字面量）。**改它 = 同时改请求期可花与
+  结算取批判据**。CI 结构性门 = `TestActiveGrantPredicateSingleSource`
+  （`temp_balance_sql_internal_test.go`：运行期 1/2/1 计数 + AST 字面量集合里含谓词片段的
+  恰好 1 条且等于 const；复用 `repoStringLiterals`）——**只钉单一来源，不钉计划**。
+  **实测（`//go:build walletplan`，跑法
+  `TEST_DATABASE_URL=<测试库> go test -tags walletplan ./internal/repository -run TestWalletPlanVerify -v -timeout 40m`；
+  `wallet_plan_verify_test.go`，每档 `pgtest.CloneEmpty` + `migrate.Up` + `NewWithoutMigrate`
+  的隔离库——不用 `g0InternalDB`（ent 自动迁移没有 0022 索引）；结算两车道只
+  `EXPLAIN (FORMAT JSON)`，绝不 `ANALYZE`）**：
+  - **C-1**：`history_dominant`（20k 在用正额 + 1k 过期正额 + 300k `amount<=0`）两条车道都走
+    `tempbalance_active_grant`（`Index Only Scan`，balance 侧 `rows=20484 cost=3460`；FEFO 侧
+    `temp_pool`/`batch` 同为该索引），无 `Seq Scan on temp_balances`；`active_dominant`
+    （20k 在用 + 500 过期 + 500 非正）balance 侧是 `Seq Scan on temp_balances`
+    （`rows=20012 cost=542`）——总行数 ≈ 在用行数 ⇒ 全扫亦 ∝ 在用行，脚本只记录不断言。
+  - **A11**（`EXPLAIN (ANALYZE, BUFFERS)`，buffer = 全树节点合计；本次 `read=0` 全在缓存）：
+    `loadWalletsSQL` 13.5ms / shared_hit=2239（`history_dominant`；`active_dominant` 13.2ms /
+    1585）；结算只读镜像子查询（`SELECT user_id FROM temp_balances WHERE ` +
+    `activeGrantPredicate`，**省略外层 `COALESCE(user_id,0) % $2 = $3` / `NOT IN` 上下文**）
+    2.03ms / hit=393。无索引对照（`DROP INDEX tempbalance_active_grant` → 同条 EXPLAIN →
+    立即按 0022 同定义重建）：balance 侧退化 `Seq Scan on temp_balances`
+    （`rows=20484 cost=8292`）、`loadWalletsSQL` 27.6ms / hit=14085、镜像 10.4ms / hit=2675；
+    FEFO 侧退回既有 `tempbalance_user_id_expires_at` 索引（不 Seq Scan）。
+  - **C-5**（`loadWalletsSQL` vs 旧形态 `SELECT id, balance FROM users`，六档 ANALYZE 后）：
+    1k users 0.98ms（×8.2，1k 授信）/ 13.7ms（×149，100k 授信，绝对量可忽略）；100k users
+    19.7ms（×2.11）/ 61.9ms（×8.15）；1M users 160.2ms（×2.20）/ 201.3ms（×2.72）——全部在
+    刷新预算内（100k 档 <200ms、1M 档 <2s）⇒ **按设计关闭 C-5，不降级**（不拆授信分量降频
+    刷新，仍单 SQL / 单发布者 / 单视图 / 一个指针）。
 - 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents`。
 - **价格种子只 INSERT + `ON CONFLICT (model) DO NOTHING`**（`EnsureCodexSearchSeed`、
   `EnsureToolCallPriceSeeds`）：保留键（`codex-search` / `web_search` / `file_search` /

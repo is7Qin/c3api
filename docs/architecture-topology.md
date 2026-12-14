@@ -117,12 +117,12 @@ flowchart LR
 
 **入口**：`internal/server/server.go:89-101` AI 组 `Handle("/v1/*")`（inflightLimiter :90；**非 `Mount("/")`**）→ `internal/proxy/router.go:19-57` 路径决定格式（**8 端点**：chat/completions、responses×2（HTTP+WS）、messages、images generations/edits、alpha/search、models；responses 带 upgrade 头 → WS 编排 `internal/proxy/caller_responses_ws.go`）。
 
-**骨架**（`internal/proxy/pipeline.go:43` `guardPipeline` + `internal/proxy/caller.go:126` `handleFormat`，顺序即纪律）：
+**骨架**（`internal/proxy/pipeline.go:79` `guardPipeline` + `internal/proxy/caller.go:126` `handleFormat`，顺序即纪律）：
 
 ```mermaid
 flowchart LR
     A["Authenticate<br/>internal/proxy/auth.go:146"] --> B["QuotaExhausted<br/>本地预算快读 internal/proxy/gate.go:331"]
-    B --> C["余额预检<br/>BalanceOf 快照 internal/proxy/pipeline.go:86"]
+    B --> C["可花预检<br/>SpendableOf 快照 internal/proxy/pipeline.go:143"]
     C --> D["Acquire 两级并发门禁<br/>internal/proxy/gate.go"]
     D --> F["读体 + json.Valid +<br/>gjson 提 stream/model/tier"]
     F --> G["sched.Select 选号<br/>（含协议转换补差）"]
@@ -134,7 +134,7 @@ flowchart LR
 - **鉴权**（`internal/proxy/auth.go:146`）：`Authorization: Bearer` 或 `x-api-key`（Anthropic 口径）→ 快照按明文等值查（零 DB）；key 或归属用户禁用 → 401 即时失效。
 - **认证**（`internal/server/middleware.go` adminAuth + `internal/server/server.go` /api/admin 组 Handle）：/api/admin 组 = platform_admin 身份（platform_admin JWT 或该身份的管理 key mk-：`JWTIssuer.Verify`/`AuthenticateManagement` + 快照 role==platform_admin + 状态 active 校验；注入 `adminUserIDKey` + FundsActor）；/api/user 组 = 内部公开分流（`internal/handler/user/router.go`：register/login/register-code/forgot-password/reset-password 公开，其余 RequireIdentity——JWT 或管理 key）；AI 组 = key 鉴权（无 JWT）。
 - **配额**：`quotaExhausted`（`internal/proxy/gate.go:331`）本地预算两原子读；耗尽才触发 DB 复核认领（`reclaim` `internal/proxy/gate.go:384`，慢路径单飞 + 10s 失败退避）；复核公式 `budget = consumed + ceil(remaining_eff/N)`（`allocBudget` `gate.go:439`；收敛修正，防复核无限续额）。
-- **余额预检**（`internal/proxy/pipeline.go:86-91`）：BillingCapture 门控快照读零 DB（滞后 ≤ balance_refresh_interval）；快照缺失/<0 且非免费组 → 402（余额 0 放行——临时额度由 FEFO 扣费消化）；免费组（EffectiveMultiplier==0）放行。
+- **可花预检**（`internal/proxy/pipeline.go:132-165`，`SpendableOf` 读点在 `:143`）：BillingCapture 门控快照读零 DB（滞后 ≤ balance_refresh_interval）；判据是**可花 = 余额 + 未过期授信**（`Balances.SpendableOf`）——快照缺失或可花 ≤0 且非免费组 → 402（负可花同拒）；免费组（EffectiveMultiplier==0）放行；预检与低余额并发钳制共用同一次读值，付款主体决议 `ResolvePayer` 也在同一块（每请求恰一次，写 `reqMeta.payerID`）。授信到期在下一刷新窗口生效（请求期不查 `expires_at`），结算侧 FEFO 不再选中过期行 ⇒ 落余额车道。判据全文见 `internal/proxy/AGENTS.md` 的「边界」钱包判据段（这里只给结论，不复制第三份）。
 - **并发门禁**：user → key 两级 CAS（`internal/proxy/gate.go:282-291`），key 失败回滚 user 计数；跨 reload 在途值继承。
 - **拒绝与退避**：key/user 两级并发门禁；账号 `max_concurrency` 归 scheduler；429 冷却与错误退避由规则引擎（种子 + `/api/admin/rules` 自定义）接管。
 - **选号**：`internal/scheduler/selection.go` + `attempt_plan*.go` 执行后台 RoutingCompiler 预编译的不可变计划（Primary/Degraded 按编译序、Explore 按累计权重 + 完整 fallback tail），逐项 RuntimeHealth 有效态 + 并发 CAS 准入；`AttemptPlan` 固定 [8] attempted-ID 集跨账号去重（failover_attempts 1..8）。请求路径零质量计算/零排序/零分配/零远程访问；协议转换只补差（`internal/proxy/caller.go:47` `convertedRoute`，off 零开销）。
@@ -145,7 +145,7 @@ flowchart LR
 
 **热路径纪律**（改这里先读）：
 1. 热路径**零 DB、零 per-request 锁**（`internal/proxy/forward.go:5` 包注释）；所有快照读 = 内存原子（atomic.Pointer / RWMutex 读锁 / CAS）。
-2. **开关关闭 = 快照读 + 分支**：`protocol_convert=off` 不触达 protoconv（`internal/proxy/caller.go:244-260`）、`strip_image_tools` 关 = 布尔读 + 分支（`internal/proxy/caller_responses.go:37`、`internal/proxy/usage_extract.go:293`）、billing off = `BillingCapture` 恒 false（跳过余额预检 + billable 行出生即 `billed=true` 吸收态，`internal/proxy/forward.go:42` 注释——单写点后不再路由分流）。
+2. **开关关闭 = 快照读 + 分支**：`protocol_convert=off` 不触达 protoconv（`internal/proxy/caller.go:244-260`）、`strip_image_tools` 关 = 布尔读 + 分支（`internal/proxy/caller_responses.go:37`、`internal/proxy/usage_extract.go:293`）、billing off = `BillingCapture` 恒 false（跳过可花预检 + billable 行出生即 `billed=true` 吸收态，`internal/proxy/forward.go:42` 注释——单写点后不再路由分流）。
 3. **开关开启 = bytes.Contains 预筛零解析**：图像 tool 剥离 `internal/proxy/strip_scan.go` 预筛（无 "image" 子串零解析，压测 ~1.5% QPS 差异）；转换走 gjson 预筛 + Raw 零拷贝（`internal/protoconv/jsraw.go:7-11`）。
 4. **永不阻塞投递**：usage.Record（`internal/usage/usage.go:157`）为无 channel 的锁内归并；**billing 已无内存 pending 队列**——改为账本游标消费（`usage_logs` 的 `billed=false` 行即队列，DB 即队列）；errlog 投递 select-default 非阻塞丢弃（`internal/usage/errlog.go:169-171`）。
 5. **出站修饰是最后一步、无配置零成本**：custom 模板的 `request_patch` 在既有头/body 变换之后、真正出网之前应用（`internal/proxy/request_patch.go`）；无配置 helper 返回 nil / 原切片（零闭包、零解析、零分配），有配置每 attempt 至多 1 枚闭包；出站 `Accept-Encoding` 由保存期 400 + 运行期跳过/剔除双保险（响应编码不变量）；成功路径零 patch 日志，残余失败 WARN 也只有一份实现（HTTP/WS 直接调用、probe 由组合根注入同一回调，见 §4）。详见 §4「出站请求修饰器 request_patch」。

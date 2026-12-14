@@ -235,7 +235,7 @@
   `/v1beta/models/models/x` 双段形态由路由层 404（不另开歧义入口）。两个端点都先过
   `normalizeGeminiAuth`（`x-goog-api-key` / `?key=` 归一）。**禁止**改 `/v1/models`
   的响应字节：共享内核抽取必须零行为变化（`gemini_models_test.go` 逐字节钉住）。
-- `pipeline.go`：`guardPipeline`（鉴权→quota→余额预检→两级并发门→限流）与
+- `pipeline.go`：`guardPipeline`（鉴权→quota→可花预检→两级并发门→限流）与
   `failoverLoopWithPlan`（共享 failover 骨架，`attemptState` 按值传入）。
   `stream_delivery.go` 承载「已提交 wire 的交付事实」（`streamDelivery` /
   `isCommitted()` 唯一读点 / 前置交接错误包装 `preDeliveryFailure` / 已提交错误面写出

@@ -34,9 +34,16 @@
   （`billing_settle_sql.go:207-209`）在结算时刻**不再选中**过期行 ⇒ 该用户落余额车道
   （`:33-35`），余额不足时走 `forced` 透支（`:240-244`，`overdraft` 写点 `:259`）。
   这是设计已接受的诚实口径，别在请求路径加 `expires_at` 检查或按行过期。
-- **C-5 未实测（设计 §15 的前置门）**：`LoadWallets` 的 `LEFT JOIN + GROUP BY` 计划/代价
-  在分支上**未实测**；发布前按 `.sdd/plans/subscription-plans.md` 附录 C 的配方验证
-  （实测明显更贵 ⇒ 在同一个 loader 内对授信分量降频刷新，仍一个发布者/一个视图/一个指针）。
+- **C-5 已实测关闭（`-tags walletplan` 脚本，不进 CI 默认门）**：`LoadWallets` 的
+  `LEFT JOIN + GROUP BY` 在 1k/100k/1M users × 1k/100k 在用授信六档（0022 部分索引在位）
+  上的 `EXPLAIN (ANALYZE, BUFFERS)` 实测：100k users 档 19.7–61.9ms（旧形态
+  `SELECT id, balance FROM users` 的 2.1–8.2×），1M users 档 160–201ms（2.2–2.7×）；
+  全部档位在刷新预算内（100k 档 <200ms = 10s 窗口的 2%、1M 档 <2s = 20%）⇒ **按设计
+  关闭 C-5，不降级**（不对授信分量降频刷新，仍单 SQL / 单发布者 / 单视图 / 一个指针）。
+  跑法：`TEST_DATABASE_URL=<测试库> go test -tags walletplan ./internal/repository -run TestWalletPlanVerify -v -timeout 40m`
+  （`internal/repository/wallet_plan_verify_test.go`；谓词单一来源的 CI 门是
+  `repository` 包的 `TestActiveGrantPredicateSingleSource`）。档位数字与 C-1/A11 事实见
+  `internal/repository/AGENTS.md` 的「钱包装载与授信谓词」节。
 - **`Wallet` 是匿名结构体别名，不是 defined type**：`type Wallet = struct{ Balance, Credit int64 }`。
   `billing` 不 import `internal/repository`（下一条），而仓库层也**不得** import `billing`
   （`internal/architecture/importgraph_test.go` 的 allow 矩阵；且 `billing` 内部测试 import
