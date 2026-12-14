@@ -60,7 +60,7 @@
 //	c3api-orgstats-backfill -config config.toml -days 30        # 真跑
 //
 // 建议配合 `usage.stats_agg_interval=0`（停 worker）在低峰执行；但那只是说明性
-// 前提，真正的互斥由上面 ② 的 advisory lock 保证。
+// 前提，真正的互斥由上面 ① 的 advisory lock 保证。
 package main
 
 import (

@@ -78,7 +78,7 @@ func newBackfillFixture(t *testing.T) *backfillFixture {
 	// 种子窗口：3 天前的 10:00 UTC（历史日分区不存在 ⇒ 由本用例显式建 usage_logs
 	// 那一日；三张桶表的分区**故意不建**——它们必须由工具自己预建）。
 	now := time.Now().UTC()
-	seedHour := now.Truncate(24 * time.Hour).AddDate(0, 0, -3).Add(10 * time.Hour)
+	seedHour := now.Truncate(24*time.Hour).AddDate(0, 0, -3).Add(10 * time.Hour)
 	require.NoError(t, repos.Partitions.EnsureUsageLogPartitions(ctx, seedHour, seedHour))
 
 	kindOrg := domain.PayerKindOrg
