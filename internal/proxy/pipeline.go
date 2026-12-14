@@ -200,6 +200,11 @@ type attemptState struct {
 	// hardContinuation（Responses REST/WS）：previous_response_id 钉选派生——
 	// 类型化重试矩阵对 hard 尝试恒不迁移（绑定账号失败即终态）。
 	hardContinuation bool
+	// delivery 已提交 wire 的交付事实（spec sse-predelivery-failover §4）：**只**
+	// 在 Responses 流式请求（format=openai-responses 且 stream）分配，其余格式/
+	// WS 恒 nil（零新增分配）。committed 单调只升，由车道经 preDeliveryFailure
+	// 交接置位；骨架/sink 据此选择已提交错误面（§5.4）。
+	delivery *streamDelivery
 }
 
 // upstreamAttempt 一次上游尝试（三格式各自实现；语义与现状循环内分类输入一
@@ -382,6 +387,11 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// 这行都不执行），零分配零写入（配对基准见 attempt_log_test.go）。
 		callStart := time.Now()
 		code, respBody, hdr, handled, callErr := upstream.call(callCtx, w, r, reqID, groupID, start, sel, reqModel, body, st)
+		// 前置交接解包（spec sse-predelivery-failover §5.2 分支 3）：车道用
+		// preDeliveryFailure 回传「零业务帧 + wire 已提交」的失败事实。**唯一**
+		// 解包点：committed 记进 per-request 交付态，其后分类/落库/日志只看原错误
+		// （包装器不得进入 classifyFailoverAttempt / attempt_logs / 规则引擎）。
+		callErr = unwrapPreDelivery(callErr, st)
 		if handled {
 			return // attempt 已处理完毕（成功/客户端断开/流中止已记录；本地拒绝已写出无记录）
 		}
@@ -644,7 +654,11 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 			Model: sel.Model, ErrorMessage: em,
 		})
 		status := passthroughStatus(then, code)
-		applyPassthroughHeader(w, then, hdr, status)
+		// 已提交 wire 的响应头已定型（Spec §5.4）：透传 Retry-After 类头只在
+		// 未提交时才有意义，已提交分支的错误面改由 sink 写 SSE 错误组。
+		if !st.deliveredCommitted() {
+			applyPassthroughHeader(w, then, hdr, status)
+		}
 		// 代理日志保留原文 em，响应与 sanitize 同源 via rule.UnifiedMessage。
 		// 分派靠 sink 方法（不是 `sink.(*wsSink)` 断言，spec §4 S1.4）：命中自定义
 		// 文案走 `writeUpstreamMessage`（HTTP upstream_error / WS 错误帧），未命中
@@ -706,12 +720,20 @@ func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, f
 		then, _ = p.sched.Classify(rule.Event{AccountID: lastSel.AccountID, Kind: kind, HTTPStatus: hp, Model: lastSel.Model, ErrorMessage: lastErrMsg})
 	}
 	status := passthroughStatus(then, lastCode)
-	applyPassthroughHeader(w, then, lastHdr, status)
+	// 已提交 wire（零业务帧交接后仍失败）：头/状态都不可再改，错误面归 sink
+	// 的 SSE 错误组（Spec §5.4）。
+	if !st.deliveredCommitted() {
+		applyPassthroughHeader(w, then, lastHdr, status)
+	}
 	// 交付事实：耗尽行一律发生在首字节前——上游给了状态 ⇒ upstream_responded
 	// （「发了没答」）；连状态都没有（连接级失败）⇒ not_sent（「没发」）。两者都
 	// 不可计费，但事故复盘含义不同（§5.2）。
+	//
+	// 例外（spec sse-predelivery-failover §5.3）：零状态 + 前置交接形态已经把
+	// wire 提交过（仅网关心跳，零业务帧）⇒ 归因与 forward.go 的已提交真值表同值
+	// upstream_responded（仍不可计费：不取 sent_ambiguous）。
 	commit := CommitNotSent
-	if lastCode != 0 {
+	if lastCode != 0 || st.deliveredCommitted() {
 		commit = CommitUpstreamResponded
 	}
 	l := withCommit(logWithCtx(r.Context(), p.buildLog(reqID, groupID, lastSel.AccountID, reqModel, usageIdentity(format, lastSel, reqModel), format, lastCode, et, usageTuple{}, start)), commit)
@@ -748,32 +770,61 @@ func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, f
 // httpSink HTTP 信封收尾（chat/search/gemini countTokens 共用；无状态——w 经方法
 // 参数流入）。**三个实现都按 `st.format` 分派**（gemini → google 信封 + 上游状态码），
 // 所以内嵌它的 `geminiCountTokensSink` 只会覆盖真正不同的那个方法。
+//
+// 已提交 wire（`st.deliveredCommitted()`，只有 Responses 流式请求可能为真）时五个
+// 方法一律**不** WriteHeader、不写 JSON，改为写**一组** Responses 错误帧
+// （`event: error` + `event: response.failed`，spec sse-predelivery-failover
+// §5.4）：状态码在那时早已发出，再写 JSON 会与 SSE 字节混写。未提交/非 Responses
+// 流式的行为逐字不变。
 type httpSink struct{}
 
 func (s *httpSink) writeUpstreamRejection(w http.ResponseWriter, st attemptState, code int, body []byte) {
+	if st.deliveredCommitted() {
+		writeCommittedStreamError(w, st.format, emOr(upstreamErrMsg(body), "upstream rejected request"))
+		return
+	}
 	// 4xx 原文透传的唯一 HTTP 落点（gemini 分支改 google 信封、不透 chat 原文）。
 	writePassthrough(w, st.format, code, body, "")
 }
 
 func (s *httpSink) writePrecheckRejected(w http.ResponseWriter, st attemptState) {
+	if st.deliveredCommitted() {
+		// 402 预检文案与未提交面同源（errNoPrice 是唯一文案）。
+		writeCommittedStreamError(w, st.format, errNoPrice.msg)
+		return
+	}
 	writePrecheckError(w, st.format)
 }
 
 // writeUpstreamMessage 上游/规则文案：非 gemini ⇒ `upstream_error` 形状，gemini ⇒
 // google 信封（status 保留上游码，`writeGeminiEnvelope` 自己映射状态词）。
 func (s *httpSink) writeUpstreamMessage(w http.ResponseWriter, st attemptState, status int, msg string) {
+	if st.deliveredCommitted() {
+		// 该路径没有上游体实参：文案即全部可交付事实（空文案由错误帧写出器兜底）。
+		writeCommittedStreamError(w, st.format, msg)
+		return
+	}
 	writeUpstreamTypeError(w, st.format, status, msg)
 }
 
 // writeExhaustedBody 耗尽面的上游错误体：非 gemini 原样透传（空体兜底
 // upstream_error），gemini 归一封套——与 4xx 分支同一份 `writePassthrough`。
 func (s *httpSink) writeExhaustedBody(w http.ResponseWriter, st attemptState, status int, body []byte) {
+	if st.deliveredCommitted() {
+		// 已提交面只透文案、不透原始 JSON（§5.4）；取不到 message 用耗尽兜底文案。
+		writeCommittedStreamError(w, st.format, emOr(upstreamErrMsg(body), "all upstream attempts failed"))
+		return
+	}
 	writePassthrough(w, st.format, status, body, "")
 }
 
 // writeExhaustedGeneric 耗尽兜底（既无体也无文本）：`gateway_error` 形状（与上游
 // 事实无关的网关结论，区别于 `writeUpstreamMessage` 的 upstream_error）。
 func (s *httpSink) writeExhaustedGeneric(w http.ResponseWriter, st attemptState, status int) {
+	if st.deliveredCommitted() {
+		writeCommittedStreamError(w, st.format, "all upstream attempts failed")
+		return
+	}
 	writeGatewayTypeError(w, st.format, &formatError{status: status, msg: "all upstream attempts failed"})
 }
 

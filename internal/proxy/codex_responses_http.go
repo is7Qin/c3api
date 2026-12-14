@@ -361,6 +361,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		sawContent bool
 	)
 	counts.imgOn = respImageDetectOn(sel)
+	// 前置帧暂存（spec sse-predelivery-failover §4/§5.1）：只有直连 plan 开启，
+	// 判据直接读 OnEvent 已维护的两个事实（不二次解析帧）——首个语义内容/终态帧
+	// 之前到达的非语义帧（created/in_progress/metadata/注释）不写客户端。
+	var holdPrelude func(sserelay.Event) bool
+	if plan.holdPrelude {
+		holdPrelude = func(sserelay.Event) bool { return !sawContent && !terminalSeen }
+	}
 	err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
 		Output:   out,
 		Mapper:   plan.mapper,
@@ -370,6 +377,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 产出 closeOpenBlocks + event: error，吞帧会让客户端停在半截内容块
 		// （§6-9 本轮不接）。
 		FailOnErrorPayload: plan.mapper == nil,
+		HoldPrelude:        holdPrelude,
 		OnEvent: func(ev sserelay.Event) {
 			// 帧分类唯一一次（spec §4.10）：计数/终态/usage 嗅探三消费者共享同
 			// 一事实（旧实现每帧 counters 2 次 + 终态 1 次 + usage 嗅探 1 次全扫）。
@@ -469,6 +477,17 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// 原始症状会以"看到 429 但不知道原因"的形式残留。
 			// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
 			return upstreamStatusOf(err), upstreamBody(err), false, markGatewayBudget(ctx, err)
+		}
+		// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
+		// 前导帧全部丢弃、客户端零语义交付（可能只有网关心跳）⇒ 交回 failover
+		// 骨架换号，车道**不写任何客户端字节**。已知码（upstreamStatusOf != 0）与
+		// 已交付形态不在此列——它们维持既有终态（分支 2/4）。
+		// 与 streamExitUncommitted 同款 carry/mark，但**不合并**两条：那条的
+		// body 契约（上游原文）与「未提交」语义都不同。
+		if plan.holdPrelude && !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
+			exit == streamExitCommitted && upstreamStatusOf(err) == 0 {
+			carryStreamUsage(ctx, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
+			return 0, nil, false, preDeliveryFailure{err: markGatewayBudget(ctx, err), committed: out.Committed()}
 		}
 		// 已提交 / 写失败：终态归因只在这里算一次（§3 序 0b–0c + 1–5）。
 		f := streamFailureOf(ctx, exit, err)
@@ -598,14 +617,22 @@ type codexStreamPlan struct {
 	// 读错时不把已完成的流翻成失败。direct 车道没有 mapper，它用 isResponsesTerminal
 	// 直接观察上游帧。
 	terminalDone func() bool
+	// holdPrelude 开启 sserelay 的前导帧暂存（spec sse-predelivery-failover §4）：
+	// **只有直连 plan**（原样透传 Responses 字节、客户端协议 == 上游协议）置 true；
+	// 转换 plan 恒 false（转换帧的下行时机归 mapper/finish，暂存会打乱它们的
+	// 收尾顺序）。判据是**plan 身份**而不是 `mapper == nil`：原生 Responses 车道
+	// 的 Mapper 可能非 nil（model_rewriter 的客户端模型回填）。
+	holdPrelude bool
 	// logFormat 日志 Format 口径。
 	logFormat domain.RequestFormat
 }
 
 // codexDirectStreamPlan 直连 verbatim plan：无 mapper/finish（上游原始字节含
 // event:/[DONE]），日志口径 openai-responses。Codex 不写续接绑定。
+// holdPrelude=true：直连帧就是客户端 wire，首个语义帧之前的前导帧可以整段丢弃
+// 换号（spec sse-predelivery-failover §5.2）。
 func codexDirectStreamPlan() codexStreamPlan {
-	return codexStreamPlan{logFormat: domain.FormatOpenAIResponses}
+	return codexStreamPlan{logFormat: domain.FormatOpenAIResponses, holdPrelude: true}
 }
 
 // codexConvertedStreamPlan 协议转换 plan：经 protoconv.StreamMapper 适配

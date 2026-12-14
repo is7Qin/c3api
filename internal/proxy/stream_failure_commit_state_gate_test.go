@@ -233,7 +233,10 @@ func TestStreamFailureH5DownstreamWriteFailureAfterFramesIsSentAmbiguous(t *test
 func TestStreamFailureH6CrossExitDeliveryFactsAgree(t *testing.T) {
 	t.Run("codex HTTP", func(t *testing.T) {
 		testHealthSink.reset()
-		up, _ := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{t6RespCreated, h6CodexErrorEvent}})
+		// 首帧必须是**内容帧**（t6RespDelta）：spec sse-predelivery-failover 之后
+		// 非语义前导帧（response.created）在首个语义帧前被暂存、失败时整段丢弃 ⇒
+		// 它不再能把 wire 提交，「已下发 1 帧 + 上游错误」只能用真实内容帧建立。
+		up, _ := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{t6RespDelta, h6CodexErrorEvent}})
 		defer up.Close()
 		store := &captureLogStore{}
 		p, _ := newTestCodexRespProxy(t, credential.TypeCodexPAT,
@@ -451,7 +454,15 @@ type h7CodexZeroFrame struct {
 func newH7CodexZeroFrameBudget(t *testing.T, delay time.Duration) *h7CodexZeroFrame {
 	t.Helper()
 	testHealthSink.reset()
-	up, _ := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{t6RespCreated}})
+	// 首段必须是**上游注释帧**（`: keepalive\n\n`）：spec sse-predelivery-failover
+	// 之后非语义前导帧（response.created）在首个语义帧前被暂存、不写客户端 ⇒
+	// 「零业务帧 + 首帧写」这一现场只能由 hold 期的网关心跳建立（Output.Heartbeat
+	// 是唯一零业务字节的写点）。写入仍由 h7DeadlineWriter.Write 触发预算到期。
+	up, _ := newCodexHTTPUpstream(t, codexHTTPStep{
+		status: 200,
+		raw:    []string{": keepalive\n\n"},
+		events: []string{t6RespCreated},
+	})
 	inner := up.Config.Handler
 	up.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if delay > 0 {

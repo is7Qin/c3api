@@ -237,6 +237,9 @@
   的响应字节：共享内核抽取必须零行为变化（`gemini_models_test.go` 逐字节钉住）。
 - `pipeline.go`：`guardPipeline`（鉴权→quota→余额预检→两级并发门→限流）与
   `failoverLoopWithPlan`（共享 failover 骨架，`attemptState` 按值传入）。
+  `stream_delivery.go` 承载「已提交 wire 的交付事实」（`streamDelivery` /
+  前置交接错误包装 `preDeliveryFailure` / 已提交错误面写出 `writeCommittedStreamError`；
+  见下面「前置交接」条）。
 - `caller.go`：`handleFormat`（四种 REST 格式共享入口）→ `handleFormatWith`（+ `formatParams`，
   唯一编排）→ `readAndParseFormatBody`（含 gemini 的 URL-model 注入分支）→ 选号 →
   `resolveFormatContinuation` → failover 循环；`caller_*.go` 一格式一 `UpstreamCaller`。
@@ -527,6 +530,57 @@
     probe 面的两张码集（`domain.declRequestCodes` / `probe.probeErrorCodes`）回答的是
     「端点可用性/可回显白名单」，与本码表**不合并、不互相引用**（具体配额码**不进**
     probe `detail`：`probeErrorCodes` 是回显白名单，不是归类表）。
+  - **前置交接（spec `sse-predelivery-failover`）：换号资格 = 是否已交付语义输出，不再是 HTTP 是否已提交。**
+    两条 Responses 流式车道（`codex_responses_http.go` 的**直连** plan、
+    `caller_responses.go`）在 `sserelay.Config.HoldPrelude` 开前导帧暂存，判据闭包 =
+    `!sawContent && !terminalSeen`（复用 `OnEvent` 已维护的两个事实，**禁止**二次解析帧）；
+    `codexStreamPlan.holdPrelude` **只**由 `codexDirectStreamPlan()` 置 true（判据是 **plan
+    身份**，不是 `mapper == nil`——原生车道的 Mapper 可能是 model_rewriter）。转换 plan
+    （含 codex converted）、其它格式、WS 一律不开。
+    - **失败分派**（§5.2，两车道同构）：`classifyStreamExit` 得 `streamExitCommitted`
+      **且** `!sawContent && !terminalSeen && !out.BusinessFrameSent()` **且**
+      `upstreamStatusOf(err) == 0` ⇒ 交回 failover 骨架换号：返回
+      `preDeliveryFailure{err, out.Committed()}`（`code=0` / `body=nil` / `handled=false` /
+      **不写任何客户端字节**，与 `streamExitUncommitted` 同款 `carryStreamUsage` +
+      `markGatewayBudget`）。已交付形态、已知码、client-cancel / writeFailed（含 committed
+      后的预算到期 = `ctx.Err() != nil`）维持既有终态；`streamExitUncommitted` 分支**逐字
+      保留**，两条不得合并（body 契约与未提交语义都不同）。
+    - **解包唯一在 `failoverLoopWithPlan`**（`unwrapPreDelivery`）：把 `committed` 记进
+      `attemptState.delivery`（`streamDelivery{committed bool}`，**只**在
+      `format == openai-responses && stream` 构造 `attemptState` 时分配——`handleFormatWith`
+      唯一处；其余格式/WS 恒 nil、零新增分配；`committed` 单调只升）；其后
+      classify/attempt_logs/规则引擎**只看 Unwrap 后的原错误**（包装器不得进日志/分类）。
+    - **已提交错误面**（§5.4）：`st.deliveredCommitted()` 为真时 `classifyFailoverAttempt`
+      的 4xx 分支与 `writeFailoverExhausted` **跳过** `applyPassthroughHeader`；`httpSink` 的
+      五个写出方法（`writeUpstreamRejection`/`writePrecheckRejected`/`writeUpstreamMessage`/
+      `writeExhaustedBody`/`writeExhaustedGeneric`）**不 WriteHeader、不写 JSON**，改为一组
+      `buildErrorFrame(st.format, msg, true)`（`event: error` + `event: response.failed`，
+      帧构造仍只有 `buildErrorFrame` 一处）直接 `w.Write(frame)` +
+      `sserelay.FlushWriter(w)`（`writeCommittedStreamError` 唯一出口；**不经 `Output`** ——
+      车道已 `defer Release`）。文案取材：`msg` > `upstreamErrMsg(body)` > 该路径既有固定
+      文案（402 用 `errNoPrice.msg`），经 `domain.TruncateErrMsg` 截断；**不注入上游原始 JSON**。
+      **车道侧既有错误帧判据仍是自身 `out.Committed()`**，与 `delivery.committed` 不合并。
+    - **落库两列口径（§5.3，别混）**：attempt 行 `error_type` 由
+      `zeroStatusFailureClass` 按形态定（in-band 未知码载荷 `network` / 干净 EOF 零内容截断
+      `5xx` / 预算 `timeout`）、`outcome` 恒 `network`（status 0）、`commit_state` 恒
+      `not_sent`（语义 = 没收到 HTTP 状态）；err 行 `commit_state` 由
+      `writeFailoverExhausted` 的 `lastCode != 0 || st.deliveredCommitted()` 定（已提交零业务帧
+      ⇒ `upstream_responded`，**不可计费**；不取 `sent_ambiguous`）。**净观测增量**：今日
+      「已提交 + 零业务帧」失败走 `handled=true` ⇒ 0 行 `attempt_logs`、
+      `err_logs.attempt_ordinal` 为 NULL；本切片后每跳 1 行 `attempt_logs`、
+      `err_logs.attempt_ordinal` 写末跳序号（是观测增量、不是回归）。零业务帧失败**零
+      usage**：不落 `usage_logs`，err 行 token 为 0。
+    - **客户端面变化（已声明）**：零语义交付的流失败不再补 SSE 错误帧（客户端也看不到截断
+      原文）——无心跳/未提交形态落 **HTTP 错误面**（502 + 规则归一文案，截断原文进
+      `err_logs.error_message`）；已被网关心跳提交的形态只写**一组** SSE 错误帧。上游注释帧在
+      hold 期不再逐字转发，改写为网关心跳 `: keepalive`（`pkg/sserelay` 的 `Heartbeat()`）。
+    - **冷却口径漂移（登记）**：in-band 未知码载荷由 `5xx|upstream_responded`（10m）改落
+      `seed-network`（5s）⇒ **overload 文案从「pass 规则不罚」变成 5s 冷却**
+      （`internal/rule/engine.go:349-355` 的「已提交与未提交两条路径都能命中」注释随之过期；
+      spec §10 禁改 `internal/rule`，登记为后续切片：改注释或给 pass 规则加 network 条件）。
+      零内容截断仍落 `seed-5xx` 10m、预算仍 `seed-timeout` 10m（不变）。
+    - 已知限制（不修）：换号后 `x-c3api-upstream-transport` 保持失败尝试的值（已提交改不了头）。
+    - 用例锚：`responses_predelivery_failover_test.go`（A2/A3/A4/A5/A6/A7/A9/A12/A13）。
   - `applyBilling` 的工具分量只在模型解析成功之后查（无价早退不再查表），单类工具靠
     该行价格指针、多类取均值快照；行缺失/错 mode 一律"免费 + NULL 快照"，**不做运行时兜底**。
 - **`usage_logs.total_tokens` 只有 buildLog 一个计算点**（spec `2026-12-07-stats-cache-accounting`
@@ -768,6 +822,8 @@ go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedCon
 go test ./internal/proxy/ -run 'TestCodexInvalidBodyIsClientError|TestConversationWorker|TestCodexConversation|TestCodexClientIdentityNeverEgress|TestConversationIdentifierPrecedence|TestAffinityPrefersSessionHeaders|TestFormatEntryConversationNoNewAllocs|TestCodexWSPrewarmFailureIsPreCommit' -count=1
 # 热路径 debug 守卫（F2）：AST 门——每个 `p.log.Debug` 必须落在 `if … DebugEnabled()` 体内
 go test ./internal/proxy/ -run 'TestHotPathDebugLogsAreGuarded' -count=1
+# 前置交接（spec sse-predelivery-failover A2–A13）：换号 / 已提交错误面 / 两列口径
+go test ./internal/proxy/ -run 'TestResponsesPreDeliveryFailover|TestResponsesPreDeliveryFailoverAfterCommit|TestResponsesSemanticDeliveredNoFailover|TestResponsesExhausted|TestResponsesCommitted4xx|TestNativeResponsesPreDeliveryFailover|TestResponsesPreludeEOFNoTerminalFailover|TestResponsesUnknownMetadataDisarmsHold' -count=1
 # 流预算 ctx 测试缝（spec h7-budget-determinism）：8 调用点 AST 门 + 事件触发的 0b 出口
 go test ./internal/proxy/ -run 'TestStreamFailureH7|TestStreamBudget|TestTimeoutHealth|TestCommitStateForTruthTable' -count=1
 go test ./internal/proxy/ -run 'TestStreamFailureH7' -count=100

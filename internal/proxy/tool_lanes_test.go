@@ -366,8 +366,13 @@ func TestProxyResponsesTruncatedCompletedFrameTokenOnly(t *testing.T) {
 	truncated := `event: response.completed` + "\n" +
 		`data: {"type":"response.completed","response":{"id":"rsp_1","status":"completed","output":[` + web + `],` +
 		`"usage":{"input_tokens":3,"output_tokens":5,"total_tokens":8}}}`
+	// 首个**内容帧**（delta）建立交付面：spec sse-predelivery-failover 之后
+	// created 之类的非语义前导帧会被暂存到首个语义帧才释放；本用例要验证的是
+	// 「截断的 completed 末帧 token 照计」，必须有已交付内容（零交付流的失败
+	// 交回骨架、不计费也不落 usage）。
 	up := fakeSSEResponses(t, []string{
 		sseChunk(`{"type":"response.created","response":{"id":"rsp_1","model":"gpt-4o"}}`),
+		sseChunk(`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hi"}`),
 		truncated,
 	}, "", false)
 	store := &captureLogStore{}

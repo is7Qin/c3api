@@ -83,7 +83,11 @@ const (
 	// leaseGuard(sel)` 兜底，`Release` 幂等 ⇒ 重复是 no-op）⇒ Release 位点 39 → 42、
 	// 句柄调用 51 → 54。形参位点不变（attempt 本来就是唯一读点）⇒ 契约位点仍 99；
 	// 无新文件 ⇒ 扫描文件数仍 61。
-	datapathScanFiles     = 61
+	// sse-predelivery-failover（切片 2）：新增非测试源 stream_delivery.go（已提交
+	// wire 的交付事实 streamDelivery + 零业务帧交接包装 preDeliveryFailure + 已提交
+	// 错误面写出助手）。它只碰 attemptState/ResponseWriter，**不碰 api.Selection /
+	// 句柄** ⇒ 契约/Release/句柄位点不变；仅扫描文件数 61 → 62。
+	datapathScanFiles     = 62
 	datapathContractSites = 99
 	datapathReleaseSites  = 42
 	datapathHandleCalls   = 54

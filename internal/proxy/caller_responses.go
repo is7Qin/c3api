@@ -107,11 +107,16 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 零内容 ⇒ 上游责任 5xx）。车道不解释 kind 语义。
 		var sawContent bool
 		mapper := newResponseModelSSEMapper(sel.ClientResponseModel(reqModel))
+		// 前置帧暂存（spec sse-predelivery-failover §4/§5.1）：判据直接读 OnEvent
+		// 已维护的两个事实（不二次解析帧）——首个语义内容/终态帧之前的非语义帧
+		// （created/in_progress/metadata/注释）不写客户端，失败时整段丢弃。
+		holdPrelude := func(sserelay.Event) bool { return !sawContent && !terminalSeen }
 		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
 			// 流内错误载荷 = 本流失败（spec-inband-error-truth §3-3）。
 			FailOnErrorPayload: true,
 			Mapper:             mapper,
+			HoldPrelude:        holdPrelude,
 			OnEvent: func(ev sserelay.Event) {
 				// 帧分类唯一一次（spec §4.10）：计数/终态/usage 三消费者共享同一
 				// 事实，不再逐消费者各扫一遍 type 键。
@@ -182,6 +187,15 @@ func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
 				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
 				return upstreamStatusOf(err), nil, false, markGatewayBudget(ctx, err)
+			}
+			// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
+			// 前导帧全部丢弃、客户端零语义交付（可能只有网关心跳）⇒ 交回 failover
+			// 骨架换号，车道**不写任何客户端字节**。已知码（upstreamStatusOf != 0）
+			// 与已交付形态维持既有终态。
+			if !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
+				exit == streamExitCommitted && upstreamStatusOf(err) == 0 {
+				carryStreamUsage(ctx, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
+				return 0, nil, false, preDeliveryFailure{err: markGatewayBudget(ctx, err), committed: out.Committed()}
 			}
 			// 已提交 / 写失败：唯一归因（§3 序 0a–0c + 1–5），出口只提供事实。
 			f := streamFailureOf(ctx, exit, err)

@@ -277,8 +277,15 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	// route.format 绑定路由，协议转换命中即目标路由）；记录仍按客户端
 	// format（buildLog 参数不变）。差异状态按值传入 attemptState（零分配
 	// ——attempt/sink 为 New 构造单例）。
+	st := attemptState{format: format, routeFormat: route.format, caller: route.caller, stream: stream, hardContinuation: contBinding != nil}
+	// 交付事实只在 Responses 流式请求上分配（spec sse-predelivery-failover §4）：
+	// 只有两条 Responses 流式车道（codex HTTP 直连 / 原生透传）会开前置交接，
+	// 其余格式/WS 保持 nil（既有零分配形态不变）。
+	if format == domain.FormatOpenAIResponses && stream {
+		st.delivery = &streamDelivery{}
+	}
 	p.failoverLoopWithPlan(w, r, format, reqID, groupID, start, reqModel, route.body, sel, plan, attempt,
-		attemptState{format: format, routeFormat: route.format, caller: route.caller, stream: stream, hardContinuation: contBinding != nil},
+		st,
 		p.chatAttempt, p.httpSink, true)
 }
 

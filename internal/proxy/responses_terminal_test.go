@@ -276,8 +276,10 @@ func TestResponsesPassthroughTrailingGarbageKeepsSingleTerminal(t *testing.T) {
 // 本身被 EOF 截断（type 已完整、JSON 不合法）不得算「已见终态」——json.Valid
 // 复核就是为它存在的。
 //
-// 归因随交付原则走（spec ws-close-truth §3 D2）：本流只有 created + 半截终态帧，
-// 客户端**零真实内容** ⇒ 上游责任 5xx（旧口径把它记 network/5s）。
+// 出口形态（spec sse-predelivery-failover §5.2）：本流只有 created + 半截终态帧，
+// 两者都是**非语义前导帧**（Content=false）⇒ 暂存后整体丢弃、wire 从未提交 ⇒
+// 失败交回 failover 骨架写 HTTP 错误面（旧口径：前导帧先下行、已提交分支补一条
+// SSE failed）。归因不变（spec ws-close-truth §3 D2）：零内容截断 ⇒ 上游责任 5xx。
 func TestResponsesPassthroughTruncatedTerminalFrameIsNotTerminal(t *testing.T) {
 	raw := sseData("response.created", respTermCreated) +
 		"event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"resp_t"`
@@ -285,11 +287,15 @@ func TestResponsesPassthroughTruncatedTerminalFrameIsNotTerminal(t *testing.T) {
 	rec, rows := runResponsesPassthrough(t, up.URL)
 
 	body := rec.Body.String()
-	typs := sseTopLevelTypes(body)
-	require.True(t, isPiTerminal(lastTypedEvent(typs)), "半截终态不算终态 ⇒ 必须补 failed。events=%v body=%s", typs, body)
-	require.Equal(t, 1, countType(typs, "response.failed"))
+	require.Zero(t, countType(sseTopLevelTypes(body), "response.failed"),
+		"零业务帧 ⇒ 不走已提交错误面（不补 SSE 终态帧）。body=%s", body)
+	require.Equal(t, http.StatusBadGateway, rec.Code,
+		"半截终态不算终态 ⇒ 零内容截断的 HTTP 错误面；body=%s", body)
 	require.Len(t, rows, 1)
 	require.Equal(t, domain.Err5xx, rows[0].ErrorType, "零内容截断 ⇒ 上游责任 5xx（交付原则）")
+	require.NotNil(t, rows[0].ErrorMessage)
+	require.Contains(t, *rows[0].ErrorMessage, "未交付内容",
+		"截断事实原文仍落 err_logs（error_message）")
 }
 
 // --- A11 截断归因的交付档位（spec ws-close-truth §4） ---
@@ -323,6 +329,11 @@ func runResponsesPassthroughHealth(t *testing.T, upstream string) (*httptest.Res
 //   - 只有 lifecycle（含末帧无结尾空行的截断形态）⇒ 零内容：5xx + 种子 10m；
 //   - 客户端 response.failed 文案永远是新截断文本，**不得**退化成
 //     "upstream connection error"（I10）。
+//
+// 出口面随 spec sse-predelivery-failover §5.2 分档：**零内容**两例的前导帧在 hold
+// 期被整体丢弃、wire 从未提交 ⇒ 走 HTTP 错误面（502 + 规则归一文案），截断事实
+// 原文退到 err_logs（error_message）——它仍是归因与排障的唯一依据，因此第 2/3 例
+// 把这条原文断言从客户端 body 移到落库行，归因/冷却的断言原样保留。
 func TestResponsesPassthroughTruncationAttributesDelivery(t *testing.T) {
 	const (
 		withContentText  = "上游在终态前结束（无关闭码；已交付内容）"
@@ -336,7 +347,11 @@ func TestResponsesPassthroughTruncationAttributesDelivery(t *testing.T) {
 		wantET        domain.ErrorType
 		wantKind      rule.Kind
 		wantThrottles int
-		wantText      string
+		// wantText 客户端可见文案；空 = 本形态零业务帧 ⇒ 客户端只见 HTTP 面，
+		// 文案改由 wantErrLogText 在落库行上断言。
+		wantText string
+		// wantErrLogText 落库行（err_logs.error_message）必须包含的截断事实原文。
+		wantErrLogText string
 	}{
 		{
 			name:          "已交付内容 ⇒ network（Kind 0 不投递健康）",
@@ -347,23 +362,23 @@ func TestResponsesPassthroughTruncationAttributesDelivery(t *testing.T) {
 			wantText:      withContentText,
 		},
 		{
-			name:          "只有 lifecycle ⇒ 5xx/10m",
-			raw:           sseData("response.in_progress", respTermInProgress),
-			wantET:        domain.Err5xx,
-			wantKind:      rule.Kind5xx,
-			wantThrottles: 1,
-			wantText:      noContentText,
+			name:           "只有 lifecycle ⇒ 5xx/10m",
+			raw:            sseData("response.in_progress", respTermInProgress),
+			wantET:         domain.Err5xx,
+			wantKind:       rule.Kind5xx,
+			wantThrottles:  1,
+			wantErrLogText: noContentText,
 		},
 		{
 			// 判别性用例：末帧无结尾空行（relay 把 EOF 处的半截末行也派发）。
 			// 空行门把 Kind 打回 Other，但 Content 在**门前**由源 kind（Lifecycle）
 			// 派生 ⇒ 仍是「未交付内容」。用门后的 Kind 判内容会让本用例红。
-			name:          "只有 lifecycle（末帧无结尾空行）⇒ 5xx/10m",
-			raw:           "event: response.in_progress\ndata: " + respTermInProgress,
-			wantET:        domain.Err5xx,
-			wantKind:      rule.Kind5xx,
-			wantThrottles: 1,
-			wantText:      noContentText,
+			name:           "只有 lifecycle（末帧无结尾空行）⇒ 5xx/10m",
+			raw:            "event: response.in_progress\ndata: " + respTermInProgress,
+			wantET:         domain.Err5xx,
+			wantKind:       rule.Kind5xx,
+			wantThrottles:  1,
+			wantErrLogText: noContentText,
 		},
 	}
 	for _, tc := range cases {
@@ -374,15 +389,29 @@ func TestResponsesPassthroughTruncationAttributesDelivery(t *testing.T) {
 
 			body := rec.Body.String()
 			typs := sseTopLevelTypes(body)
-			require.Equal(t, 1, countType(typs, "response.failed"),
-				"截断必须补一条 response.failed 终态。events=%v body=%s", typs, body)
-			require.Contains(t, body, tc.wantText, "客户端文案取截断事实原文。body=%s", body)
+			if tc.wantText != "" {
+				// 已交付内容：已提交流 ⇒ 客户端协议 SSE error + failed 终态。
+				require.Equal(t, 1, countType(typs, "response.failed"),
+					"已交付截断必须补一条 response.failed 终态。events=%v body=%s", typs, body)
+				require.Contains(t, body, tc.wantText, "客户端文案取截断事实原文。body=%s", body)
+			} else {
+				// 零业务帧：前导帧从未下行 ⇒ 交回骨架写 HTTP 错误面。
+				require.Zero(t, countType(typs, "response.failed"),
+					"零业务帧不得出现 SSE 终态帧。events=%v body=%s", typs, body)
+				require.Equal(t, http.StatusBadGateway, rec.Code,
+					"零内容截断的 HTTP 错误面（规则归一 502）。body=%s", body)
+			}
 			require.NotContains(t, body, genericConnError,
 				"截断不得退化成通用连接文案（I10）。body=%s", body)
 
 			require.Len(t, rows, 1, "rows=%+v", rows)
 			require.Equal(t, tc.wantET, rows[0].ErrorType)
 			require.Equal(t, 0, rows[0].StatusCode, "上游没给过状态码 ⇒ 0（不合成，I3）")
+			if tc.wantErrLogText != "" {
+				require.NotNil(t, rows[0].ErrorMessage, "零业务帧形态：截断原文必须落 err_logs")
+				require.Contains(t, *rows[0].ErrorMessage, tc.wantErrLogText,
+					"err_logs 持有截断事实原文（客户端面只剩规则文案）")
+			}
 
 			require.Len(t, throttles, tc.wantThrottles,
 				"截断的健康投递次数（Kind 0 ⇒ 零事件）；events=%+v", throttles)
@@ -568,21 +597,27 @@ func TestResponsesPassthroughClientCancelAfterTerminalStaysClientCancel(t *testi
 }
 
 // TestResponsesPassthroughCommentOnlyAddsTerminal spec §4-9：只有注释帧后干净
-// EOF ⇒ 补 failed，且走**已提交**分支（注释帧是业务字节 ⇒ sent_ambiguous）。
-// 归因按交付原则：注释帧不携带任何内容 ⇒ 零内容截断 ⇒ 上游责任 5xx
-// （spec ws-close-truth §3 D2；旧口径记 network）。
+// EOF ⇒ 仍以**已提交**错误面收口（注释帧在 hold 期转成网关心跳 ⇒ wire 已提交）。
+// 注释帧不携带任何内容 ⇒ 零内容截断 ⇒ 上游责任 5xx（spec ws-close-truth §3 D2）。
+//
+// 交付事实（spec sse-predelivery-failover §5.3）：零业务帧的失败交回骨架 ⇒ 耗尽行
+// 的 commit_state 是 upstream_responded（「发了没答」），不再是 sent_ambiguous
+// （「已交付」）——客户端一个业务字节都没收到，那行旧值是可计费口径的失真。
 func TestResponsesPassthroughCommentOnlyAddsTerminal(t *testing.T) {
 	up := fakeResponsesRawStream(t, http.StatusOK, ": ping\n\n")
 	rec, rows := runResponsesPassthrough(t, up.URL)
 
 	body := rec.Body.String()
 	types := sseTopLevelTypes(body)
+	require.Contains(t, body, ": keepalive", "上游注释帧在 hold 期转成网关心跳。body=%s", body)
 	require.Contains(t, body, `"type":"response.failed"`, "body=%s", body)
 	require.True(t, isPiTerminal(lastTypedEvent(types)), "events=%v", types)
 	require.Len(t, rows, 1)
 	require.Equal(t, domain.Err5xx, rows[0].ErrorType, "零内容截断 ⇒ 上游责任 5xx（交付原则）")
 	require.NotNil(t, rows[0].CommitState)
-	require.Equal(t, CommitSentAmbiguous.String(), *rows[0].CommitState, "注释帧已下行 ⇒ 已提交分支")
+	require.Equal(t, CommitUpstreamResponded.String(), *rows[0].CommitState,
+		"仅心跳提交、零业务帧 ⇒ 发了没答（不可计费），不是 sent_ambiguous")
+	require.False(t, commitStateBillable(rows[0].CommitState), "零业务交付不可计费")
 }
 
 // TestResponsesPassthroughUncommittedEmptyStreamFailsOver spec §4-8/§4-10：0 业务
@@ -980,6 +1015,10 @@ func TestCodexResponsesTruncationDoesNotAdvanceIdentity(t *testing.T) {
 		fl := w.(http.Flusher)
 		if calls.Add(1) <= drives {
 			// 残帧：只写 data 行、不留行终止符/空行（真实 EOF 截断形态）。
+			// 前面先给一帧**内容**：spec sse-predelivery-failover 之后，零语义交付的
+			// 失败交回骨架（不再是 200 + SSE error），而本用例要验证的是「截断不推进
+			// 身份」，必须有已交付内容的截断形态（否则第一段就是 502 出口）。
+			_, _ = io.WriteString(w, "data: "+`{"type":"response.output_text.delta","delta":"Hi"}`+"\n\n")
 			_, _ = io.WriteString(w, "data: "+truncated)
 		} else {
 			_, _ = io.WriteString(w, "data: "+t6RespCreated+"\n\n"+"data: "+t6RespDone+"\n\n")

@@ -40,6 +40,10 @@ import (
 // response.output_item.done 提取 item（合成体 output 只含 item）。
 const (
 	t6RespCreated = `{"type":"response.created","response":{"id":"resp_t6","object":"response","status":"in_progress","model":"gpt-5.6"}}`
+	// t6RespDelta 真实内容帧（delta）：车道 sawContent 的唯一判据面，也是
+	// sserelay 前导帧暂存（spec sse-predelivery-failover）的释放点——「已交付」
+	// 语义的用例必须先过这一帧，否则前导帧会被暂存后整体丢弃。
+	t6RespDelta  = `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hello"}`
 	t6RespItem    = `{"id":"msg_1","status":"completed","type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}`
 	t6RespItemEv  = `{"type":"response.output_item.done","item":` + t6RespItem + `}`
 	t6RespUsage   = `{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":4}}`
@@ -64,7 +68,11 @@ type codexHTTPUpstream struct {
 type codexHTTPStep struct {
 	status int
 	events []string // SSE data 载荷（status==200 时逐行下发 + [DONE]）
-	body   string   // 非 200 错误体
+	// raw 逐字下发的 SSE 片段（写在 events 之前；用于注释帧等无法用 data: 载荷
+	// 表达的形态——例如 spec sse-predelivery-failover 里「上游注释帧 ⇒ 网关心跳」
+	// 的确定性提交手段）。
+	raw  []string
+	body string // 非 200 错误体
 	// turnState 响应头签发值（非空 → 200 响应携带 x-codex-turn-state——
 	// mock 上游签发面）。
 	turnState string
@@ -103,6 +111,10 @@ func newCodexHTTPUpstream(t *testing.T, steps ...codexHTTPStep) (*httptest.Serve
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		f := w.(http.Flusher)
+		for _, raw := range step.raw {
+			_, _ = io.WriteString(w, raw)
+			f.Flush()
+		}
 		for _, ev := range step.events {
 			_, _ = io.WriteString(w, "data: "+ev+"\n\n")
 			f.Flush()
@@ -981,36 +993,41 @@ func TestCodexResponsesStream2xxNon200Normalized502(t *testing.T) {
 
 // TestCodexResponsesStreamTTFTOnlyOnRealPayload spec §2.5：TTFT 仅对真实
 // payload 计时——纯注释帧 + [DONE]（无真实 data）→ TTFT nil；含真实帧 → 非 nil。
+// TestCodexResponsesStreamTTFTOnlyOnRealPayload TTFT 只在**真实 payload** 帧上
+// 记（纯注释/控制帧、仅 [DONE] 不计）。
+//
+// 事实面（spec sse-predelivery-failover）：两条零语义帧流在 hold 下前导帧整体
+// 丢弃 ⇒ 失败交回骨架，落库行是 err_logs（无 TTFT 列语义）；TTFT 的交付事实由
+// `carryStreamUsage` 写进**派发观测**（flow outcome 的 Timing.TTFTMS），本用例
+// 因此在观测面读它——判据仍是「有没有真实 payload 帧」。
 func TestCodexResponsesStreamTTFTOnlyOnRealPayload(t *testing.T) {
-	run := func(t *testing.T, raw string) *captureLogStore {
+	run := func(t *testing.T, raw string) []AttemptOutcome {
+		t.Helper()
 		up, _ := newCodexRawSSEUpstream(t, raw)
 		defer up.Close()
 		store := &captureLogStore{}
 		p, _ := newTestCodexRespProxy(t, credential.TypeCodexPAT,
 			map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-1")},
 			up.URL, nil, nil, store)
+		_, fc := wireObserverHarness(t, p)
 		srv := httptest.NewServer(AIRouter(p))
 		defer srv.Close()
 		resp := postResponses(t, srv, `{"model":"gpt-4o","stream":true,"input":"hi"}`)
 		_, _ = io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		require.NoError(t, p.rec.Close(context.Background()))
-		return store
+		outcomes := fc.snapshot()
+		require.NotEmpty(t, outcomes, "一次失败 dispatch 必须产出一条派发观测")
+		return outcomes
 	}
 
 	t.Run("comment_and_done_only_nil", func(t *testing.T) {
-		store := run(t, ": ping\n\ndata: [DONE]\n\n")
-		store.mu.Lock()
-		defer store.mu.Unlock()
-		require.Len(t, store.logs, 1)
-		require.Nil(t, store.logs[0].TTFTMS, "仅注释/控制帧 + [DONE] → 不误记 TTFT")
+		outcomes := run(t, ": ping\n\ndata: [DONE]\n\n")
+		require.Nil(t, outcomes[0].Timing.TTFTMS, "仅注释/控制帧 + [DONE] → 不误记 TTFT")
 	})
 	t.Run("real_payload_non_nil", func(t *testing.T) {
-		store := run(t, "event: response.created\ndata: "+t6RespCreated+"\n\ndata: [DONE]\n\n")
-		store.mu.Lock()
-		defer store.mu.Unlock()
-		require.Len(t, store.logs, 1)
-		require.NotNil(t, store.logs[0].TTFTMS, "真实帧 → TTFT 非 nil")
+		outcomes := run(t, "event: response.created\ndata: "+t6RespCreated+"\n\ndata: [DONE]\n\n")
+		require.NotNil(t, outcomes[0].Timing.TTFTMS, "真实帧 → TTFT 非 nil")
 	})
 }
 
@@ -1018,9 +1035,13 @@ func TestCodexResponsesStreamTTFTOnlyOnRealPayload(t *testing.T) {
 // 后连接中断（hijack 手写 Content-Length 大于实际 → 读中途 EOF，非写失败）——
 // classifyStreamExit = committed ⇒ 客户端协议 SSE error + recordStreamAbort +
 // 连接级/5xx 分流；200 已写出，不补发 [DONE]。
+//
+// fixture 用**内容帧**（t6RespDelta）建立「已提交」：spec sse-predelivery-failover
+// 之后，非语义前导帧（如 response.in_progress）在首个语义帧前被暂存且失败时整段
+// 丢弃 ⇒ 它不再能把 wire 提交（那种形态走 §5.2 分支 3 交回骨架）。
 func TestCodexResponsesStreamMidstreamUpstreamError(t *testing.T) {
 	testHealthSink.reset()
-	up, _ := newCodexAbortUpstream(t, convCodexRespInProgress)
+	up, _ := newCodexAbortUpstream(t, t6RespDelta)
 	defer up.Close()
 	store := &captureLogStore{}
 	p, _ := newTestCodexRespProxy(t, credential.TypeCodexPAT,
