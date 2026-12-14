@@ -772,6 +772,13 @@ func TestAdminOrganizationSearchA5(t *testing.T) {
 	require.Len(t, page2, 2)
 	require.Equal(t, int64(5), total)
 	require.Less(t, page1[1], page2[0], "id 升序 + offset 不重叠")
+
+	// ⑧ offset 越过末行：items 为空，但 total 必须仍是满足条件的总数（不是 0）。
+	//    这是 total 走独立 COUNT 语句（而不是 COUNT(*) OVER () 单语句）的契约锚：
+	//    窗口函数只存在于返回行上，空页会把 total 一起吞掉（P6 F4）。
+	got, total = list("?limit=2&offset=50")
+	require.Empty(t, got, "越界 offset 没有行")
+	require.Equal(t, int64(5), total, "offset 越界不得让 total 归零（空页 ≠ 无数据）")
 }
 
 // TestOwnerAuditRouteA8 owner 审计端点（org-admin-completeness S3/A8）：本组织、

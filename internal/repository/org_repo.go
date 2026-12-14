@@ -144,6 +144,14 @@ func (r *OrgRepo) ListOrganizationsPage(ctx context.Context, search string, stat
 	}
 	// items 与 total **共享 whereArgs**（单一事实源）：只在 items 的副本上追加
 	// LIMIT/OFFSET，total 用原切片 —— 手抄两份 WHERE 会分叉，这里连抄的机会都没有。
+	//
+	// 为什么是**两次往返**而不是 `COUNT(*) OVER ()` 单语句（P6 F4 评估后保留现状）：
+	// 窗口函数的值只存在于**返回的行**上——OFFSET 越过末行时结果集为空，窗口列连同
+	// total 一起消失，只能读成 0，而真实 total 可能 > 0（管理台翻到末页后再删行/改
+	// 筛选即命中，页面会把「有数据」错报成空态）。要单语句又保住空页 total 得再套
+	// CTE/LEFT JOIN，复杂度换不来一次往返；这里两条语句共用同一个 WHERE 构造器与
+	// 同一份参数，同行集仍是契约。回归锚：TestAdminOrganizationSearchA5 的越界 offset
+	// 断言（items 空、total 不归零）。
 	itemArgs := append(append([]any{}, whereArgs...), limit, offset)
 	query := `SELECT ` + orgColumns + ` FROM public.organizations o` + where + ` ORDER BY o.id` +
 		fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(itemArgs)-1, len(itemArgs))
