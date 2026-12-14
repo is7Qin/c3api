@@ -251,9 +251,11 @@
      `publish{Multipliers, Keys}`
   6. `UpdateGroupsBatch`（`group.go`）——**仅 `p.Visibility != nil`**；`inv.Keys()` +
      `publish{Keys:true}`；name-only 批量改名仍**零失效**
-  不改：成员集合写（`ReplaceOrgMembers`/`RemoveOrgMemberByOwner`/邀请接受 →
-  `invalidateOrgMembership` 的 `Users`）、`CreateOrganization`/`CreateGroup`、`DeleteGroup`
-  （组内 key 已 `s.keys.Delete` + 远端已有 `Keys`）。
+  不改：成员集合写（`ReplaceOrgMembers`/`RemoveOrgMemberByOwner`/`LeaveMyOrganization`/
+  `CreateMyOrganization`/邀请接受 → `invalidateOrgMembership` 的 `Users`）、
+  `CreateOrganization`/`CreateGroup`、`DeleteGroup`（组内 key 已 `s.keys.Delete` + 远端已有 `Keys`）。
+  成员集合写不需要再发 `inv.Keys()`：`KindUsers` 与 `KindKeys` 共用同一次 `Auth.Reload`
+  （`invalidate.go:317`），`LoadKeys` 因此重算 `GroupEntitled`。
   **时效上界**：本实例 ≤（去抖窗口 + 一次 `Auth.Reload`）；远端 ≤（NOTIFY + 去抖 +
   Reload）；兜底 auth-sync 60s——**不承诺固定毫秒数**（照 `org_owner.go` 的措辞），
   门禁不测毫秒数。门禁：`TestGroupEntitlementInvalidation`（表驱动 6 路径 + 反向门
