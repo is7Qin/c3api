@@ -177,15 +177,23 @@
   （`temp_balance_sql_internal_test.go`：运行期 1/2/1 计数 + AST 字面量集合里含谓词片段的
   恰好 1 条且等于 const；复用 `repoStringLiterals`）——**只钉单一来源，不钉计划**。
   **实测（`//go:build walletplan`，跑法
-  `TEST_DATABASE_URL=<测试库> go test -tags walletplan ./internal/repository -run TestWalletPlanVerify -v -timeout 40m`；
+  `TEST_DATABASE_URL=<测试库> go test -tags walletplan ./internal/repository -run TestWalletPlanVerify -count=1 -v -timeout 40m`；
   `wallet_plan_verify_test.go`，每档 `pgtest.CloneEmpty` + `migrate.Up` + `NewWithoutMigrate`
   的隔离库——不用 `g0InternalDB`（ent 自动迁移没有 0022 索引）；结算两车道只
   `EXPLAIN (FORMAT JSON)`，绝不 `ANALYZE`）**：
+  - **口径限定（空 `usage_logs`）**：脚本只造 `users` / `temp_balances` 夹具，**不插
+    `usage_logs`** ⇒ 结算两车道的 `EXPLAIN` 是在空 `usage_logs` 下做的（`batch` 取批 CTE 估计
+    1 行）⇒ 结算车道的数字**只验 `temp_balances` 子查询的访问路径，不代表满批取批成本**；
+    取批访问路径已由 CI 门 `TestSettleLaneBatchPlanUsesUnbilledPartialIndex` 钉住（2.5 万行
+    当日分区命中 `usagelog_unbilled_id` 部分索引、无 Seq Scan）。
   - **C-1**：`history_dominant`（20k 在用正额 + 1k 过期正额 + 300k `amount<=0`）两条车道都走
     `tempbalance_active_grant`（`Index Only Scan`，balance 侧 `rows=20484 cost=3460`；FEFO 侧
     `temp_pool`/`batch` 同为该索引），无 `Seq Scan on temp_balances`；`active_dominant`
     （20k 在用 + 500 过期 + 500 非正）balance 侧是 `Seq Scan on temp_balances`
     （`rows=20012 cost=542`）——总行数 ≈ 在用行数 ⇒ 全扫亦 ∝ 在用行，脚本只记录不断言。
+    **索引收益的边界**：0022 的索引谓词**只有** `amount > 0` ⇒ **过期正额行也在索引里、不提供
+    选择性**，选择性只来自 `amount <= 0` 的行 ⇒ 索引收益 ∝ `amount <= 0` 的占比
+    （`active_dominant` 档的 Seq Scan 也 ∝ 在用行，**不是退化**）。
   - **A11**（`EXPLAIN (ANALYZE, BUFFERS)`，buffer = 全树节点合计；本次 `read=0` 全在缓存）：
     `loadWalletsSQL` 13.5ms / shared_hit=2239（`history_dominant`；`active_dominant` 13.2ms /
     1585）；结算只读镜像子查询（`SELECT user_id FROM temp_balances WHERE ` +
