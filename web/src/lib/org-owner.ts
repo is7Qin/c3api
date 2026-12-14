@@ -15,8 +15,8 @@
 //   ② 转账提交体装配（金额走 `parseQuotaUSD`：单位 int64 精确整数，非法值前端**不发**）；
 //   ③ 成员资金面提交体装配（`quotaMillisToInput`/`parseQuotaUSD` 的输入域，额度两态：
 //      0 = 不限、> 0 = 上限；写 0 时服务端同时清零已用额）；
-//   ④ 窗口参数（roster/audit 有 offset；ledger/transfers **端点只有 limit** ⇒ 是窗口
-//      不是分页，见页面注释）；
+//   ④ 分页窗口（roster/audit 与 ledger/transfers 都是 limit + offset 真分页；后两者响应
+//      不带 total ⇒ 「本页不满 limit」即末页，装配与末页判据在 ④ 统一）；
 //   ⑤ 审计动作词表 → i18n 键（词表收敛在 Go 的 `domain.OrgAuditAction*`，前端只做展示映射）。
 //
 // 页面只做渲染与交互；`node --test`（`org-owner.test.ts`）钉住 ①②③④⑤。
@@ -156,15 +156,36 @@ export const ORG_AUDIT_LIMIT_DEFAULT = 20
 // 搜索即添加/收款人候选的条数（spec S5 的 20 条同口径）。
 export const ORG_OWNER_CANDIDATE_LIMIT = 20
 
-// ledger / transfers 端点**只有 `limit`（没有 offset）** ⇒ 它们是窗口不是分页：
-// 前端给「最新 N 行」的选择器，不伪造页码（伪造页码 = 让用户以为能翻到更早的行）。
+// ledger / transfers 是**真分页**（S3.1 起端点支持 `limit` + `offset`）；响应仍是数组、
+// **不带 total** ⇒ 与 audit 同口径「本页不满 limit 即末页」，前端不得伪造页码或按 total
+// 算页数（`offset` 装配与末页判定由本文件的 orgLedgerWindow/orgLedgerLastPage 统一）。
 export const ORG_LEDGER_LIMIT_OPTIONS = [20, 50, 100, 200] as const
 export const ORG_LEDGER_LIMIT_DEFAULT = 20
 export const ORG_LEDGER_LIMIT_MAX = 200
 
-// orgWindowLimit limit 的服务端上限镜像（非法/越界 → 缺省；不做四舍五入）。
-export const orgWindowLimit = (limit: number, defaultLimit: number): number =>
-  clampPageWindow({ limit, offset: 0, defaultLimit }).limit
+// OrgLedgerWindow ledger/transfers 的线上窗口（limit 裁剪 + offset 非负；服务端权威钳制的
+// 本地镜像——limit ∈ [1,200]、非法/缺省回落 ORG_LEDGER_LIMIT_DEFAULT、offset 非法归零）。
+export interface OrgLedgerWindow {
+  limit: number
+  offset: number
+}
+
+export function orgLedgerWindow(input: { limit: number; offset: number }): OrgLedgerWindow {
+  const { limit, offset } = clampPageWindow({
+    limit: input.limit,
+    offset: input.offset,
+    defaultLimit: ORG_LEDGER_LIMIT_DEFAULT,
+  })
+  return { limit, offset }
+}
+
+// orgLedgerLastPage 末页判据：响应不带 total ⇒ 本页行数 < limit 即末页（与 audit 同口径；
+// 本页不满就是最后一页，下一页按钮据此禁用）。
+export const orgLedgerLastPage = (rowCount: number, limit: number): boolean => rowCount < limit
+
+// orgLedgerNextOffset / orgLedgerPrevOffset 翻页目标（上一页不得为负）。
+export const orgLedgerNextOffset = (offset: number, limit: number): number => offset + limit
+export const orgLedgerPrevOffset = (offset: number, limit: number): number => Math.max(0, offset - limit)
 
 // —— ⑤ 审计动作词表 → i18n 键 ——
 

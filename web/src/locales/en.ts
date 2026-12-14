@@ -2811,10 +2811,12 @@ export default {
       },
       "ledger": {
         "title": "Fund ledger",
-        "hint": "Newest entries first. The endpoint returns the newest rows only, so this is a window rather than paged history.",
-        "window": "Ledger window",
-        "windowOption": "Latest {{count}} rows",
+        "hint": "Newest entries first. Pages are walked one at a time: the response has no total, so an unfilled page is the last one.",
+        "pageSize": "Rows per page",
+        "pageSizeOption": "{{count}} rows per page",
+        "page": "Page {{page}}",
         "empty": "No ledger entries yet",
+        "endOfList": "End of the list",
         "kind": {
           "admin_credit": "Admin credit",
           "admin_debit": "Admin debit",

@@ -2811,10 +2811,12 @@ export default {
       },
       "ledger": {
         "title": "资金流水",
-        "hint": "按 id 倒序。端点只返回最新的若干行（无 offset），因此这是窗口而不是可分页的历史。",
-        "window": "流水窗口",
-        "windowOption": "最新 {{count}} 行",
+        "hint": "按 id 倒序。响应不带 total：一页没满即为末页，只能逐页回看。",
+        "pageSize": "每页条数",
+        "pageSizeOption": "每页 {{count}} 行",
+        "page": "第 {{page}} 页",
         "empty": "还没有流水",
+        "endOfList": "已经到底了",
         "kind": {
           "admin_credit": "管理充值",
           "admin_debit": "管理扣款",

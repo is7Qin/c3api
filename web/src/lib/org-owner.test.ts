@@ -11,6 +11,7 @@
 // 其余：金额/额度转换的拒绝面（前端不发必然 400 的请求）、窗口上限镜像、审计词表映射。
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
 import {
   ORG_LEDGER_LIMIT_DEFAULT,
@@ -23,7 +24,10 @@ import {
   nextTransferKeyState,
   orgAuditActionKnown,
   orgAuditActionLabelKey,
-  orgWindowLimit,
+  orgLedgerLastPage,
+  orgLedgerNextOffset,
+  orgLedgerPrevOffset,
+  orgLedgerWindow,
   resetTransferKeyState,
   transferAmountUnits,
   transferBody,
@@ -170,9 +174,52 @@ describe('窗口参数与审计词表', () => {
     for (const n of ORG_ROSTER_PAGE_SIZES) assert.ok(n >= 1 && n <= PAGE_LIMIT_MAX)
     for (const n of ORG_LEDGER_LIMIT_OPTIONS) assert.ok(n >= 1 && n <= ORG_LEDGER_LIMIT_MAX)
     assert.equal(ORG_LEDGER_LIMIT_MAX, PAGE_LIMIT_MAX)
-    assert.equal(orgWindowLimit(500, ORG_LEDGER_LIMIT_DEFAULT), 200)
-    assert.equal(orgWindowLimit(0, ORG_LEDGER_LIMIT_DEFAULT), 1)
-    assert.equal(orgWindowLimit(Number.NaN, ORG_LEDGER_LIMIT_DEFAULT), ORG_LEDGER_LIMIT_DEFAULT)
+  })
+
+  // A5（org-member-selfservice S3.1 / S4）：ledger/transfers 的 offset 真分页是**前端装配 +
+  // 末页判定**两半——响应不带 total，「本页不满 limit」是服务端契约给出的唯一末页信号。
+  it('A5 ledger offset 装配：limit 夹到 [1,200]、offset 非负整数（非法归零）', () => {
+    assert.deepEqual(orgLedgerWindow({ limit: 50, offset: 0 }), { limit: 50, offset: 0 })
+    assert.deepEqual(orgLedgerWindow({ limit: 50, offset: 100 }), { limit: 50, offset: 100 }, '第 2 页 offset = 上一页 limit')
+    assert.deepEqual(orgLedgerWindow({ limit: 500, offset: 0 }), { limit: 200, offset: 0 }, 'limit 越上限夹到 200（服务端权威钳制镜像）')
+    assert.deepEqual(orgLedgerWindow({ limit: 0, offset: 0 }), { limit: 1, offset: 0 }, 'limit 下限 1')
+    assert.deepEqual(
+      orgLedgerWindow({ limit: Number.NaN, offset: Number.NaN }),
+      { limit: ORG_LEDGER_LIMIT_DEFAULT, offset: 0 },
+      '非法 limit/offset 回落缺省（offset 负数归零）',
+    )
+    assert.deepEqual(orgLedgerWindow({ limit: 20, offset: -5 }), { limit: 20, offset: 0 })
+    assert.deepEqual(orgLedgerWindow({ limit: 20, offset: 40.9 }), { limit: 20, offset: 40 }, 'offset 取整不四舍五入')
+  })
+
+  it('A5 末页判定：本页不满 limit 即末页（无 total）；满页才允许翻下一页', () => {
+    assert.equal(orgLedgerLastPage(0, 20), true, '空页 = 末页')
+    assert.equal(orgLedgerLastPage(19, 20), true, '不满 limit = 末页')
+    assert.equal(orgLedgerLastPage(20, 20), false, '满页 = 还有下一页')
+    assert.equal(orgLedgerLastPage(25, 20), false, '多于 limit（服务端裁剪到 limit）仍按满页看待')
+    // 翻页目标：上一页不得为负；下一页 = 本页 offset + limit（与 limit 无关地累加）
+    assert.equal(orgLedgerNextOffset(0, 20), 20)
+    assert.equal(orgLedgerNextOffset(40, 20), 60)
+    assert.equal(orgLedgerPrevOffset(40, 20), 20)
+    assert.equal(orgLedgerPrevOffset(0, 20), 0)
+    assert.equal(orgLedgerPrevOffset(10, 20), 0, '不足一页的 offset 也收敛到 0')
+  })
+
+  it('A5 流水真分页接线：页面走 orgLedgerWindow/翻页助手，client 带 offset，不再有「最新 N 行」窗口文案', () => {
+    const page = readFileSync(new URL('../pages/user/organization.tsx', import.meta.url), 'utf8')
+    const client = readFileSync(new URL('./api/client.ts', import.meta.url), 'utf8')
+    assert.match(page, /orgLedgerWindow\(\{ limit, offset \}\)/, '页面必须经 orgLedgerWindow 装配窗口')
+    assert.match(page, /queryKey: \['user', 'org', 'ledger', window\]/, 'query key 必须随窗口变化（翻页即新查询）')
+    assert.match(page, /userApi\.getUserOrgLedger\(window\)/, '窗口（含 offset）必须透传给 client')
+    assert.match(page, /orgLedgerLastPage\(rows\.length, window\.limit\)/, '末页判据必须走共享实现')
+    assert.match(page, /orgLedgerNextOffset\(window\.offset, window\.limit\)/)
+    assert.match(page, /orgLedgerPrevOffset\(window\.offset, window\.limit\)/)
+    assert.match(page, /t\('list\.prev'\)/, '流水表必须有「上一页」')
+    assert.match(page, /t\('list\.next'\)/, '流水表必须有「下一页」')
+    assert.match(client, /getUserOrgLedger = \(p\?: \{ limit\?: number; offset\?: number \}\)/)
+    for (const [name, src] of [['page', page], ['client', client]] as const) {
+      assert.ok(!src.includes('windowOption'), `${name} 残留「最新 N 行」窗口文案键（应为分页页大小）`)
+    }
   })
 
   it('审计动作词表覆盖 Go 侧十个常量，未知动作回退 other（旧前端不崩）', () => {

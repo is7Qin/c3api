@@ -23,8 +23,8 @@
 //   ① **转账 `request_key` 换代**：同载荷重试复用、方向/金额/目标/memo 任一变更换新 key
 //      （服务端对重复 key 是「忽略载荷返回原结果」⇒ 复用旧 key 会显示成功但未动账）；
 //   ② 金额/额度走 `parseQuotaUSD`（单位 int64 精确整数），非法值前端**不发**；
-//   ③ ledger/transfers 端点**只有 `limit` 没有 `offset`** ⇒ 是窗口不是分页（流水区给
-//      「最新 N 行」选择器，不伪造页码；审计与成员表才是真分页）。
+//   ③ ledger/transfers 是 `limit` + `offset` **真分页**（S3.1 起；响应仍是数组、不带
+//      total ⇒ 「本页不满 limit」即末页，与审计/成员表同口径，不伪造页码或总数）。
 //
 // 进度条形态**不复用** keys.tsx 的纯文本（用户明确要进度条）；组件用
 // `components/ui/progress`（@base-ui/react 底座，已装依赖，不是新抽象）。
@@ -54,7 +54,10 @@ import {
   memberFundsProblem,
   nextTransferKeyState,
   orgAuditActionLabelKey,
-  orgWindowLimit,
+  orgLedgerLastPage,
+  orgLedgerNextOffset,
+  orgLedgerPrevOffset,
+  orgLedgerWindow,
   resetTransferKeyState,
   transferBody,
   transferProblem,
@@ -1137,18 +1140,24 @@ function TransferDialog({ onClose }: { onClose: () => void }) {
   )
 }
 
-// LedgerSection 组织资金台账。**窗口而不是分页**：`GET /user/org/ledger` 只有 `limit`
-// （没有 offset，服务端最多回 200 行）——给「最新 N 行」选择器，不伪造页码。
+// LedgerSection 组织资金台账（**真分页**：S3.1 起 `/user/org/ledger` 支持 `limit` + `offset`）。
+// 响应仍是数组、**不带 total** ⇒ 与审计同口径「本页不满 limit 即末页」，不伪造页码或总数；
+// offset 装配与末页判据在 `lib/org-owner.ts`（A5 的 `node --test` 断言面）。
 function LedgerSection() {
   const { t } = useTranslation()
   const [limit, setLimit] = useState(ORG_LEDGER_LIMIT_DEFAULT)
+  const [offset, setOffset] = useState(0)
+  const window = orgLedgerWindow({ limit, offset })
   const ledgerQ = useQuery({
-    queryKey: ['user', 'org', 'ledger', { limit }],
-    queryFn: () => userApi.getUserOrgLedger({ limit: orgWindowLimit(limit, ORG_LEDGER_LIMIT_DEFAULT) }),
+    queryKey: ['user', 'org', 'ledger', window],
+    queryFn: () => userApi.getUserOrgLedger(window),
   })
   const rows = ledgerQ.data?.entries ?? []
+  // 末页信号：本页行数 < limit（没有 total 可用，这是服务端契约给出的唯一判据）。
+  const lastPage = orgLedgerLastPage(rows.length, window.limit)
+  const page = Math.floor(window.offset / window.limit) + 1
   const limitItems = Object.fromEntries(
-    ORG_LEDGER_LIMIT_OPTIONS.map(n => [String(n), t('user.organization.ledger.windowOption', { count: n })]),
+    ORG_LEDGER_LIMIT_OPTIONS.map(n => [String(n), t('user.organization.ledger.pageSizeOption', { count: n })]),
   )
   // 类型表用**字面量键**（typed i18n 只接受已知 key 或字面量联合，动态模板会 tsc 报错）。
   const kindItems: Record<string, string> = {
@@ -1169,8 +1178,8 @@ function LedgerSection() {
         </CardDescription>
         <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-lg">
           <span className="text-sm font-normal text-muted-foreground">{t('user.organization.ledger.hint')}</span>
-          <Select items={limitItems} value={String(limit)} onValueChange={v => setLimit(Number(v))}>
-            <SelectTrigger size="sm" aria-label={t('user.organization.ledger.window')}>
+          <Select items={limitItems} value={String(window.limit)} onValueChange={v => { setLimit(Number(v)); setOffset(0) }}>
+            <SelectTrigger size="sm" aria-label={t('user.organization.ledger.pageSize')}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -1191,7 +1200,9 @@ function LedgerSection() {
             {Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-9" />)}
           </div>
         ) : rows.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">{t('user.organization.ledger.empty')}</p>
+          <p className="py-6 text-center text-sm text-muted-foreground">
+            {window.offset === 0 ? t('user.organization.ledger.empty') : t('user.organization.ledger.endOfList')}
+          </p>
         ) : (
           <Table>
             <TableHeader>
@@ -1218,6 +1229,27 @@ function LedgerSection() {
             </TableBody>
           </Table>
         )}
+        <div className="flex items-center justify-between gap-2 pt-2 text-sm text-muted-foreground">
+          <span className="tabular-nums">{t('user.organization.ledger.page', { page })}</span>
+          <div className="flex gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={window.offset === 0}
+              onClick={() => setOffset(orgLedgerPrevOffset(window.offset, window.limit))}
+            >
+              {t('list.prev')}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={lastPage}
+              onClick={() => setOffset(orgLedgerNextOffset(window.offset, window.limit))}
+            >
+              {t('list.next')}
+            </Button>
+          </div>
+        </div>
       </CardContent>
     </Card>
   )
