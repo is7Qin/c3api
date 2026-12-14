@@ -20,7 +20,7 @@
 | 枚举 | 取值 |
 |---|---|
 | `format`（请求格式） | `openai-chat` / `openai-responses` / `openai-responses-ws` / `openai-images` / `openai-search` / `anthropic` |
-| `failure_source`（账号失效来源） | `rule`（规则 `fail_account` 判死）/ `sdk`（凭据 fatal 判死）；`recover` 清除 |
+| `failure_source`（账号失效来源） | `rule`（规则 `fail_account` 判死）/ `sdk`（凭据 fatal 判死）/ `ineligible`（账号不满足资格：订阅共享等计划约束，`subscription_sharing_user_not_eligible`，403，账号级终止；重登不会恢复，恢复路径是换号 / 调计划 / 人工 `/recover`）；`recover` 清除 |
 | 运行时健康（RuntimeHealth，非持久字段） | `READY` / `RETRY_AFTER` / `OPEN` / `PROBING`（探针单 permit）；终态 `FAILED`/`DISABLED` 来自账号生命周期，非健康机状态 |
 | `error_type`（日志） | `none` / `429` / `4xx` / `5xx` / `network` / `timeout` / `auth` / `no_account` / `abort` / `billing`（计费拒绝 402） |
 | `type`（兑换码） | `balance`（充值余额，面值 USD）/ `concurrency`（加并发数，面值整数）/ `temp_balance`（临时余额，面值 USD，兑换后资源到期） |
@@ -359,7 +359,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | 轴 | 字段 | 语义 |
 |---|---|---|
 | 启用轴 | `enabled` | 管理端启停（`PATCH /accounts/{id}`，fenced）。禁用 = 不参与选号；**enable 不清失效字段** |
-| 失效轴 | `failed_at` + `failure_source`（`rule`/`sdk`）+ `last_error` | 运行时终态判死（规则 `fail_account` 命中 / SDK 凭据 fatal）；恢复唯一入口 `POST /accounts/{id}/recover`。**运行时冷却（`health.state = open/retry_after`）也可经同一端点强制清除**——默认路径是到期自愈，强制恢复会立即重新探测上游 |
+| 失效轴 | `failed_at` + `failure_source`（`rule`/`sdk`/`ineligible`）+ `last_error` | 运行时终态判死（规则 `fail_account` 命中 / SDK 凭据 fatal / 账号不满足资格：订阅共享等计划约束，`subscription_sharing_user_not_eligible`，403，账号级终止）；恢复唯一入口 `POST /accounts/{id}/recover`。**运行时冷却（`health.state = open/retry_after`）也可经同一端点强制清除**——默认路径是到期自愈，强制恢复会立即重新探测上游 |
 
 - 两轴独立：重新启用不清失效，清除失效不覆盖管理禁用。`failed_at != null` 或 `enabled = false` 的账号不进入任何路由计划热车道，也不被自动探索复活。
 - 两个代际分开：`lifecycle_revision`（C，客户端 CAS 令牌）**每次写入** +1；`identity_revision`（K，身份代际）仅在管理面**身份类写入**真的改变取值时 +1。所有 fenced 端点必须携带 `expected_revision`（即 C），过期 → `409`（重读账号后重试）。在途判定（失效判决 / latch / 健康记录 / continuation 绑定）一律围栏在 (I, K) 上、**不**看 C；SDK 内部 OAuth 自动轮转两个代际都不动——既不失效在途计划，也不失效在途 continuation/fatal fence。
@@ -629,7 +629,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | `account_id` | int64 | 账号 id |
 | `gateway` | object | 网关侧聚合（`usage_logs` 实时明细）：`request_count` / `error_count` / token 计数 / `cost_usd` / `raw_cost_usd`（**USD float64**，单位 ÷1e9）；无记录账号全 0 |
 | `upstream` | object / null | **codex 上游额度快照**（上游账号的用量与重置时间，百分比口径）——**不是本网关的计费**；`api-key` / 无凭据账号恒 `null` |
-| `upstream_error` | string / null | 上游快照失败分类，判定序自上而下首中即定：① 该账号**没有可用凭据**（`api_key` / `custom` / `responses-special` 等无 ext 行的非 codex 账号）或**额度快照源未装配** ⇒ `null`（双 null）；② **已冻结**（`failed_at` 置位）⇒ 按 `failure_source`：`sdk` ⇒ `auth_expired`（凭据失效），`rule` / 空（规则引擎判死，凭据未必失效）⇒ **`null`**（不标）；③ 未冻结 + **有凭据条目** + 凭据类型**没有上游额度面** ⇒ `unsupported`（额度端点只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，因此不发上游请求）；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`、凭据 fatal ⇒ `auth_expired`、其余网络/5xx ⇒ `upstream_unavailable`。不变量是**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后由 `failure_source` 决定，见 ②） |
+| `upstream_error` | string / null | 上游快照失败分类，判定序自上而下首中即定：① 该账号**没有可用凭据**（`api_key` / `custom` / `responses-special` 等无 ext 行的非 codex 账号）或**额度快照源未装配** ⇒ `null`（双 null）；② **已冻结**（`failed_at` 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ **`null`**（不标）——三者是三种不同的运维事实，**不得合并**；③ 未冻结 + **有凭据条目** + 凭据类型**没有上游额度面** ⇒ `unsupported`（额度端点只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，因此不发上游请求）；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`、凭据 fatal ⇒ `auth_expired`、其余网络/5xx ⇒ `upstream_unavailable`。不变量是**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后由 `failure_source` 决定，见 ②） |
 
 ### 账号其他端点
 

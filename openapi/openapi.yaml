@@ -5127,7 +5127,7 @@ components:
         # ---- intelligent-routing 生命周期契约（只读回显；写面 = PATCH /accounts/{id}）----
         Enabled: { type: boolean, description: "管理面启停（写面 PATCH /accounts/{id} 的 enabled 字段；与运行时失效语义分离）" }
         FailedAt: { type: string, format: date-time, nullable: true, description: "运行时失效时刻（rule 判死/SDK fatal；null = 未失效；恢复入口 POST /accounts/{id}/recover——失效与强制解除冷却共用）" }
-        FailureSource: { type: string, nullable: true, description: "失效来源（rule/sdk 等；随 recover 清除）" }
+        FailureSource: { type: string, nullable: true, description: "失效来源（rule/sdk/ineligible 等；随 recover 清除）" }
         # 冷却明细（spec 2026-11-14 §3.3）：调度器健康投影的**只读**回显——账号级
         # 聚合取最严重一档。缺席（null/undefined）= 无健康记录（未装配健康投影 /
         # 该账号从未进入冷却）。与 FailedAt 是两个轴：failed_at = 终态摘除（红色，

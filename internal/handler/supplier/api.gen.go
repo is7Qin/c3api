@@ -237,7 +237,7 @@ type Account struct {
 	// FailedAt 运行时失效时刻（rule 判死/SDK fatal；null = 未失效；恢复入口 POST /accounts/{id}/recover——失效与强制解除冷却共用）
 	FailedAt *time.Time `json:"FailedAt"`
 
-	// FailureSource 失效来源（rule/sdk 等；随 recover 清除）
+	// FailureSource 失效来源（rule/sdk/ineligible 等；随 recover 清除）
 	FailureSource *string `json:"FailureSource"`
 	ID            *int64  `json:"ID,omitempty"`
 
@@ -482,7 +482,7 @@ type AccountView struct {
 	// FailedAt 运行时失效时刻（rule 判死/SDK fatal；null = 未失效；恢复入口 POST /accounts/{id}/recover——失效与强制解除冷却共用）
 	FailedAt *time.Time `json:"FailedAt"`
 
-	// FailureSource 失效来源（rule/sdk 等；随 recover 清除）
+	// FailureSource 失效来源（rule/sdk/ineligible 等；随 recover 清除）
 	FailureSource *string `json:"FailureSource"`
 	ID            *int64  `json:"ID,omitempty"`
 

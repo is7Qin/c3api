@@ -508,9 +508,10 @@
     用 **30s 兜底**，而**耗尽族**（4 码，`sdkbridge.QuotaExhaustionCodes()`——与码表同一个
     枚举）另带**相对下限 10m**：`stream_failure.go` 的 `quotaCooldownFloor` 给出
     `max(30s, floor)`，经 `AttemptHealthEvent.CooldownFloor` / `rule.Event.CooldownFloor`
-    进 `MarkResultWithCooldownFloor`（六参 `MarkResult` 只是 floor=0 的薄包装，**既有 21
-    处调用点零改动**；只有 `pipeline.go` 的未提交 429 与 `pipeline_observer.go` 的已提交
-    面带 floor）。`rate_limit*` 等普通限流码仍走 30s 兜底。三条边界：`ResetAt` **仍为
+    进 `MarkResultWithCooldownFloor`（六参 `MarkResult` 只是 floor=0 的薄包装：BASE 既有
+    **26 处**调用点里 **24 处零改动**，只有两个耗尽出口——`pipeline.go` 的未提交 429 与
+    `pipeline_observer.go` 的已提交面——改走七参 `MarkResultWithCooldownFloor` 带 floor）。
+    `rate_limit*` 等普通限流码仍走 30s 兜底。三条边界：`ResetAt` **仍为
     nil**（`sink.go` 的异步补拉 `wham/usage` 照旧生效，可 `ExtendCooldown`）／`Open` 档位
     的 `DurationMs` 由规则必填、不受下限影响／冷却只延长不缩短 ⇒ 该下限是"至少 10m"。
     三条硬约束：

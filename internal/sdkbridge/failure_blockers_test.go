@@ -277,7 +277,8 @@ func TestRetryStaleFencedAfterReAdd_MustNotDisableReadded(t *testing.T) {
 	store.mu.Unlock()
 
 	requeued := handleRetryOnce(context.Background(), failureRetryTask{
-		accountID: 7, fingerprint: staleFP, identityRevision: 1, reason: "fatal", deps: deps,
+		accountID: 7, fingerprint: staleFP, identityRevision: 1, reason: "fatal",
+		source: domain.FailureSourceSDK, deps: deps,
 	})
 	require.False(t, requeued, "stale task must be fully fenced, never requeued")
 	store.mu.Lock()
@@ -309,7 +310,8 @@ func TestRetryStaleFencedWhenDeleted_MustNotDisableReaddedSameID(t *testing.T) {
 	require.True(t, latch.TryAcquire(7, staleFP, 1), "HandleFailure's acquire step")
 	pubCh := make(chan struct{}, 1)
 	deps := FailureDeps{Store: store, Failer: &retryFakeFailer{}, Latch: latch, Publisher: &retryFakePublisher{ch: pubCh}}
-	task := failureRetryTask{accountID: 7, fingerprint: staleFP, identityRevision: 1, reason: "fatal", deps: deps}
+	task := failureRetryTask{accountID: 7, fingerprint: staleFP, identityRevision: 1, reason: "fatal",
+		source: domain.FailureSourceSDK, deps: deps}
 
 	// Mark deleted before the retry runs.
 	now := time.Now()

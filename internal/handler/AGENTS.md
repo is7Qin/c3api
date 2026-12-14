@@ -186,8 +186,9 @@
   Warn，**不误标**。
   - **第四个枚举值 `account_ineligible` 只由冻结面的 `failure_source` 分叉产出**（见
     下面 ① 的三分叉）：它与 `auth_expired` 的**运维动作相反**，因此**不得合并**——
-    合并会把"换号"这条唯一正确动作变成"重新登录"，而重新登录对一个 plan 不包含该模型
-    的账号毫无用处。`failure_source` 的取值域同时扩到三值（`sdk`/`rule`/`ineligible`），
+    合并会把正确的处置（换号 / 调计划）变成"重新登录"，而重新登录对一个不满足订阅共享
+    资格（`subscription_sharing_user_not_eligible`，403，账号级终止）的账号毫无用处。
+    `failure_source` 的取值域同时扩到三值（`sdk`/`rule`/`ineligible`），
     `sdkbridge.failure.go` 的 `failureSourceOf` 是唯一推导点（`*AccountDisabledError` 且
     `Kind == AccountTerminalIneligible` ⇒ `ineligible`），来源随失败被**冻结**进
     重试任务（`failureRetryTask.source`），重试车道不会把新来源拍回 `sdk`。
@@ -200,8 +201,9 @@
     `(nil,nil)`，在更早的 `cred == nil` 分支就是**双 null**，永远走不到这里（别在文档
     里把它们写成"会报 unsupported"）。三条硬约束：① 顺序不能倒，而且冻结分支不是
     单一的 `auth_expired`——它按 `failure_source` **三分叉**：`sdk` ⇒ `auth_expired`、
-    **`ineligible` ⇒ `account_ineligible`**（账号资格不足：上游明确说这个账号的plan
-    不带这个模型，运维动作与"sdk 失效"相反——换号/换 plan，不是重新登录）、
+    **`ineligible` ⇒ `account_ineligible`**（账号不满足订阅共享资格：
+    `subscription_sharing_user_not_eligible`，403，账号级终止；重登不会恢复，处置与
+    "sdk 失效"相反——换号/调计划或人工 `/recover`，不是重新登录）、
     `rule`/空 ⇒ **`null`（不标）**（Q2 映射不变）；顺序倒过来会把这一叉整个吃掉，
     把"规则引擎判死（凭据未必失效）"误标成 unsupported 或 auth_expired；② 不要按
     凭据类型字面量分支（`== credential.TypeSIWC` 之类）——判据是面列的投影，新增类型

@@ -156,8 +156,11 @@
     `AccountTerminalIneligible` ⇒ `domain.FailureSourceIneligible`，其余 ⇒
     `domain.FailureSourceSDK`；CAS 与瞬时重试任务都用它（`failure_retry.go` 的
     `failureRetryTask` 冻结来源，重试车道不再把新来源拍回 `sdk`）。
+  - `failure_retry.go` 的 `handleRetryOnce` 对空 `source` fail-closed（丢弃任务并
+    Warn，不调 CAS、不落库、不重投，也不回退缺省 `sdk`）。
   - 门禁：`TestFailureRetryFreezesFailureSource` / `TestFailureSourceOf` /
-    `TestQuotaExhaustionCodes` / `TestUpstreamStatusFrom`。
+    `TestFailureRetryWorkerRejectsEmptySource` / `TestQuotaExhaustionCodes` /
+    `TestUpstreamStatusFrom`。
 - 2026-12（`siwc-quota-error-semantics`）：新增 `QuotaCodes()`（转发 SDK 配额族枚举，
   排序副本；唯一消费者是 `internal/domain` 的双向一致门禁）；`upstream_status.go` 的
   契约注释与本节从「输入内容类码 ⇒ 400」改为「输入族 400 + 配额族 429」。
@@ -198,5 +201,5 @@ go test ./internal/sdkbridge/ -run TestStreamBodyOnce -count=1
 go test ./internal/sdkbridge/ -run 'TestGenerateImageOnce|TestSearchOnce|TestOneShot' -count=1
 go test ./internal/sdkbridge/ -run TestCodexEgressTransportNoAutoGzip -count=1
 go test ./internal/sdkbridge/ -run 'TestUpstreamCodeStatus|TestUpstreamStatusFrom|TestQuotaExhaustionCodes' -count=1
-go test ./internal/sdkbridge/ -run 'TestFailureRetryFreezesFailureSource|TestFailureSourceOf' -count=1
+go test ./internal/sdkbridge/ -run 'TestFailureRetryFreezesFailureSource|TestFailureSourceOf|TestFailureRetryWorker' -count=1
 ```

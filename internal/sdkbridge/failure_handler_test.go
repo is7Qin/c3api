@@ -250,7 +250,8 @@ func TestFailure_StaleFencedByCanonicalFingerprint(t *testing.T) {
 	store.mu.Unlock()
 
 	requeued := handleRetryOnce(context.Background(), failureRetryTask{
-		accountID: 7, fingerprint: fpBefore, identityRevision: 5, reason: "fatal", deps: deps,
+		accountID: 7, fingerprint: fpBefore, identityRevision: 5, reason: "fatal",
+		source: domain.FailureSourceSDK, deps: deps,
 	})
 	require.False(t, requeued, "fingerprint mismatch must fully fence, never requeue")
 	store.mu.Lock()

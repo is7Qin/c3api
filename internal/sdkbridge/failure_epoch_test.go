@@ -125,7 +125,7 @@ func TestFailureRetryFreezesFailureEpoch(t *testing.T) {
 
 	task := failureRetryTask{
 		accountID: 7, fingerprint: fp, identityRevision: frozenK, failureEpoch: frozenE,
-		reason: "fatal", deps: deps,
+		reason: "fatal", source: domain.FailureSourceSDK, deps: deps,
 	}
 	require.False(t, handleRetryOnce(context.Background(), task), "陈旧判决不重投")
 

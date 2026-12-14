@@ -94,7 +94,8 @@ func TestFailureRetryWorkerCloseJoinsBackoffGoroutine(t *testing.T) {
 	w.maxBackoff = 5 * time.Second
 	t.Cleanup(func() { w.backoff, w.maxBackoff = oldBackoff, oldMax })
 
-	w.requeueWithBackoff(failureRetryTask{accountID: 1, fingerprint: "fp", identityRevision: 1})
+	w.requeueWithBackoff(failureRetryTask{accountID: 1, fingerprint: "fp", identityRevision: 1,
+		source: domain.FailureSourceSDK})
 	waited := make(chan struct{})
 	go func() { w.wg.Wait(); close(waited) }()
 	select {
@@ -258,4 +259,37 @@ func TestFailureSourceOf(t *testing.T) {
 	require.Equal(t, domain.FailureSourceSDK, failureSourceOf(errors.New("subscription_sharing_user_not_eligible")),
 		"裸字符串（哪怕逐字等于资格码）不构成类别 ⇒ 既有 sdk 来源")
 	require.Equal(t, domain.FailureSourceSDK, failureSourceOf(nil))
+}
+
+// TestFailureRetryWorkerRejectsEmptySource 空来源不得落库：`failure_source` 空串会让
+// 额度面拿到一个既非 `sdk` 也非 `ineligible` 的哑标签，而在这里缺省成 `sdk` 会把
+// 资格类终止重新拍成「凭据失效」（正是来源字段要消除的静默回退）。守卫在重试车道
+// 入口 fail-closed：任务直接丢弃、不调 CAS、不重投。
+func TestFailureRetryWorkerRejectsEmptySource(t *testing.T) {
+	acct := newCodexAccountForRetry(7, 3)
+	store := newSourceRecordingStore(t, acct)
+	fp, err := canonicalFingerprint(acct)
+	require.NoError(t, err)
+	deps := FailureDeps{Store: store, Failer: &retryFakeFailer{}, Latch: newRetryFakeLatch()}
+	empty := failureRetryTask{
+		accountID: 7, fingerprint: fp, identityRevision: acct.IdentityRevision,
+		reason: "fatal", source: "", deps: deps,
+	}
+
+	require.False(t, handleRetryOnce(context.Background(), empty), "空来源任务必须被拒绝且不重投")
+	require.Empty(t, store.recordedSources(), "空来源不得落库：FailAccountCAS 零调用")
+	require.Nil(t, store.acct.FailedAt, "空来源不得写失效事实")
+
+	// 反证：同一装配、同一任务只把来源换成合法值 ⇒ CAS 收到该来源（不是 sdk 缺省）。
+	ctrlAcct := newCodexAccountForRetry(7, 3)
+	ctrlStore := newSourceRecordingStore(t, ctrlAcct)
+	ctrlStore.failFirst = false
+	ctrlDeps := FailureDeps{Store: ctrlStore, Failer: &retryFakeFailer{}, Latch: newRetryFakeLatch()}
+	valid := empty
+	valid.deps = ctrlDeps
+	valid.source = domain.FailureSourceIneligible
+	require.False(t, handleRetryOnce(context.Background(), valid))
+	require.Equal(t, []string{domain.FailureSourceIneligible}, ctrlStore.recordedSources(),
+		"合法来源原样抵达 CAS；空来源守卫不是靠别处早退造成的假绿")
+	require.NotNil(t, ctrlStore.acct.FailedAt, "反证路径确实落库")
 }

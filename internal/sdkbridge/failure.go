@@ -317,6 +317,16 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 // 三枚身份哨兵按 canonical（identityfence）判等：本包的导出名只是它们的别名
 // （同一 error 值），所以这里写哪一侧都等价——写 canonical 是为了让"判据的主语"
 // 在源码上就看得出来，防止下一个人把别名换成本包自建 error 后判等静默漂移。
+func isTransientFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, storeerr.ErrStaleIdentityRevision) || errors.Is(err, ErrStaleFailureRevision) || errors.Is(err, identityfence.ErrCandidateFingerprintMismatch) || errors.Is(err, identityfence.ErrMissingCandidateFingerprint) || errors.Is(err, identityfence.ErrMissingExpectedRevision) || errors.Is(err, ErrMissingCredentialDiscriminator) {
+		return false
+	}
+	return true
+}
+
 // failureSourceOf 把 SDK 的终止类别投影成 `account.failure_source` 的取值。
 //
 // 判据只看 SDK 的**类型化类别**（`*AccountDisabledError.Kind` 枚举），不解析任何码
@@ -330,16 +340,6 @@ func failureSourceOf(cause error) string {
 		return domain.FailureSourceIneligible
 	}
 	return domain.FailureSourceSDK
-}
-
-func isTransientFailure(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, storeerr.ErrStaleIdentityRevision) || errors.Is(err, ErrStaleFailureRevision) || errors.Is(err, identityfence.ErrCandidateFingerprintMismatch) || errors.Is(err, identityfence.ErrMissingCandidateFingerprint) || errors.Is(err, identityfence.ErrMissingExpectedRevision) || errors.Is(err, ErrMissingCredentialDiscriminator) {
-		return false
-	}
-	return true
 }
 
 func NewFailureHandler(deps FailureDeps) FailureHandler {
