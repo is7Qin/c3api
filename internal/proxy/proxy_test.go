@@ -193,11 +193,13 @@ func (n noopUserLoader) LoadUsers(ctx context.Context) (map[int64]domain.UserSna
 }
 
 // activeKey 构造启用态 KeyMeta（测试默认；门禁上限 0 = 不限，行为与旧
-// LoadGroupKeys 等价）。
+// LoadGroupKeys 等价）。GroupEntitled: true = 组资格通过（门禁热路径的默认
+// 通过态；**零值 = 拒绝 fail-closed**，未授权用例必须显式 false/清掉这一位）。
 func activeKey(keyID, userID, groupID int64) domain.KeyMeta {
 	return domain.KeyMeta{
 		KeyID: keyID, UserID: userID, GroupID: groupID,
-		KeyStatus: domain.KeyStatusActive, UserStatus: domain.UserStatusActive,
+		GroupEntitled: true,
+		KeyStatus:     domain.KeyStatusActive, UserStatus: domain.UserStatusActive,
 	}
 }
 

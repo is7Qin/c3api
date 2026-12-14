@@ -82,8 +82,9 @@ func modelsPGFixture(t *testing.T) modelsFixture {
 	require.NoError(t, err)
 	g2, err := repos.Groups.CreateGroup(ctx, &domain.Group{Name: "g-empty", Visibility: domain.GroupVisibilityPublic})
 	require.NoError(t, err)
-	// g3 = 幽灵组：key 正常绑定后软删除——FK 仍满足（行保留），但调度器快照
-	// 按 deleted_at IS NULL 过滤 → 组不在快照 → /v1/models 404（组删除场景）。
+	// g3 = 幽灵组：key 正常绑定后软删除——FK 仍满足（行保留），但组资格在
+	// LoadKeys 装载期算好：组软删 ⇒ GroupEntitled=false（即使已授予）⇒
+	// /v1/models 与转发热路径都是 403 group not entitled（组删除场景）。
 	g3, err := repos.Groups.CreateGroup(ctx, &domain.Group{Name: "g-ghost", Visibility: domain.GroupVisibilityPublic})
 	require.NoError(t, err)
 
@@ -232,14 +233,48 @@ func TestPGModelsEmptyGroup(t *testing.T) {
 	require.Empty(t, body.Data)
 }
 
-// 未知组（鉴权已过但组失效）→ 404（对齐 Select 的 ErrGroupNotFound 语义）。
+// 软删组键（鉴权已过但组资格 false：LoadKeys 装载期算好，组软删 ⇒ 拒绝）→
+// 403 group not entitled（**不再是** 404 group not found——409 语义变更见
+// CHANGELOG Breaking；spec group-entitlement §4.5）。
 func TestPGModelsUnknownGroup(t *testing.T) {
 	fx := modelsPGFixture(t)
 	p := newPGModelsTestProxy(t, fx.sched, modelsAuth(t, fx.repos), nil)
 
 	rec := modelsGET(t, AIRouter(p), "ck-ghost")
+	require.Equal(t, http.StatusForbidden, rec.Code, "body=%s", rec.Body.String())
+	require.Contains(t, rec.Body.String(), "group not entitled")
+	require.NotContains(t, rec.Body.String(), "group not found", "软删组键不再走 404 分支")
+}
+
+// 已授权但调度器快照缺失 → 仍 404 group not found（保 404 语义）：public 组在
+// 调度器快照构建**之后**才新建（组未进快照）——建组 + 建 key 后只重跑
+// modelsAuth（LoadKeys 算 GroupEntitled=true），**不** InvalidateAllSync：
+// 组资格通过，sched.GroupModels 未命中 ⇒ 404。这是 404 唯一剩下的来源
+// （「组不存在」不再为真：软删组键在 403 那侧被拦下）。
+func TestPGModelsSnapshotMissingGroup(t *testing.T) {
+	fx := modelsPGFixture(t)
+	ctx := context.Background()
+
+	late, err := fx.repos.Groups.CreateGroup(ctx, &domain.Group{Name: "g-late", Visibility: domain.GroupVisibilityPublic})
+	require.NoError(t, err)
+	_, err = fx.repos.Keys.CreateKey(ctx, &domain.Key{
+		UserID: fx.userID, GroupID: late.ID, Name: "k-late", KeyRaw: "ck-late",
+		Status: domain.KeyStatusActive,
+	})
+	require.NoError(t, err)
+	// 只重载鉴权快照（LoadKeys 算 GroupEntitled=true）；调度器快照不动。
+	p := newPGModelsTestProxy(t, fx.sched, modelsAuth(t, fx.repos), nil)
+
+	rec := modelsGET(t, AIRouter(p), "ck-late")
 	require.Equal(t, http.StatusNotFound, rec.Code, "body=%s", rec.Body.String())
 	require.Contains(t, rec.Body.String(), "group not found")
+
+	// 对照：组进调度器快照后同一把 key 200（证明上面的 404 只来自快照缺失）。
+	require.NoError(t, fx.sched.InvalidateAllSync())
+	publishTestRoutes(t, fx.sched)
+	rec = modelsGET(t, AIRouter(p), "ck-late")
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	require.Contains(t, rec.Body.String(), `"data":[]`, "新组无模型 → 空列表 200")
 }
 
 // 无鉴权 → 401（既有鉴权面）。

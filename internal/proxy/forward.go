@@ -952,8 +952,15 @@ var (
 	errBody           = &formatError{status: http.StatusRequestEntityTooLarge, msg: "request body too large"}
 	// errUpgradeRequired 400：resp-ws 端点收到非升级请求（本地拒绝，无记录）。
 	errUpgradeRequired = &formatError{status: http.StatusBadRequest, msg: "websocket upgrade required"}
-	// errGroupNotFound 404：组不存在/快照未加载（GET /v1/models——鉴权已过但
-	// 组失效；对齐 Select 的 ErrGroupNotFound 语义）。
+	// errGroupNotEntitled 403：组资格不通过（guardPipeline 鉴权后、quota 前的
+	// 分支；/v1/models 与 gemini 发现面同判）。KeyMeta.GroupEntitled 零值 =
+	// 拒绝（fail-closed）——未授予私有组 / 组软删 / 组织授予失效都落到这里。
+	// 文案刻意不泄露组名/成员/可见性。错误分类用 domain.ErrAuth（403 与 401
+	// 同属「凭据/授权」失败；不新增 ErrorType 枚举——那是公共契约）。
+	// errGroupNotFound 404：**已授权但调度器快照缺失/未加载**（仅 /v1/models 与
+	// gemini 发现面的 sched.GroupModels 未命中——对齐 Select 的 ErrGroupNotFound
+	// 语义）。「组不存在」不再是 404 的来源：软删组键的组资格是 false ⇒ 先被
+	// 403 group not entitled 拦下。
 	// errOrgPayerUnavailable 402：组织付款不可用（kill switch/无钱包/余额<=0/
 	// 成员额度用尽且 fallback_personal=false）。与余额不足共用 402 状态，**文案
 	// 区分**（客户端据此知道该找组织 owner 充值/调额度，而不是自己充值）。
@@ -961,6 +968,7 @@ var (
 	// 能静默退化成扣成员个人余额（spec §5 S-N2）。
 	errOrgPayerUnavailable = &formatError{status: http.StatusPaymentRequired, msg: "organization balance unavailable"}
 	errGroupNotFound       = &formatError{status: http.StatusNotFound, msg: "group not found"}
+	errGroupNotEntitled    = &formatError{status: http.StatusForbidden, msg: "group not entitled"}
 )
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -995,6 +1003,7 @@ var errBodies = func() map[*formatError]encodedError {
 		errServiceTierRejected: enc(errServiceTierRejected),
 		errUpgradeRequired:     enc(errUpgradeRequired),
 		errGroupNotFound:       enc(errGroupNotFound),
+		errGroupNotEntitled:    enc(errGroupNotEntitled),
 		errOrgPayerUnavailable: enc(errOrgPayerUnavailable),
 	}
 }()

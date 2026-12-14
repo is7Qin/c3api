@@ -61,9 +61,9 @@ func precheckRejects(needMult bool, mult int) bool {
 	return needMult && mult != 0
 }
 
-// guardPipeline 鉴权 → reqMeta ctx 注入 → quota → 余额预检/低余额钳制(可选) → 两级并发
+// guardPipeline 鉴权 → reqMeta ctx 注入 → **组资格** → quota → 余额预检/低余额钳制(可选) → 两级并发
 // 门禁 → 限流；任一失败已写响应并记录，返回 ok=false（失败路径 inflight 减量
-// 由内部完成——等价现状各失败分支 return 时 defer 已生效；401/429/402 无并发
+// 由内部完成——等价现状各失败分支 return 时 defer 已生效；401/403/429/402 无并发
 // 槽占用，限流失败已回滚门禁）。precheckBalance=false 仅跳过余额预检的 402
 // （search 无 402 语义）；cap>0 时 search 仍读快照做低余额钳制。成功返回
 // (r, rm, level, true)：
@@ -102,6 +102,21 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	// WithContext；rm 指针只在请求 goroutine 内被读取/改写，logWithCtx 全程同
 	// goroutine 同步访问——无跨 goroutine 竞态）。
 	rm.meta = meta
+
+	// 组资格硬生效（鉴权后、quota 前；一次 bool 读 + 一个分支，零 DB/零分配/
+	// 零锁）：KeyMeta.GroupEntitled 零值 = 拒绝（fail-closed）——未授予私有组 /
+	// 组软删 / 组织授予失效 → 403 group not entitled（不泄露组名/可见性）。
+	// **必须在 rm.meta = meta 之后**（err_logs 的 user_id/key_id 来自 rm.meta，
+	// 提前则归属 0/0）且**在 quota 块之前**（未授权 key 无论额度耗尽与否都是
+	// 403，不漏成 429；可花预检同理不漏成 402）。错误分类 domain.ErrAuth：403
+	// 与 401 同属「凭据/授权」失败，proxy 无 403 先例，不新增 ErrorType 枚举
+	// （那是公共契约）。
+	if !meta.GroupEntitled {
+		p.inflight.Add(-1)
+		writeGatewayTypeError(w, format, errGroupNotEntitled)
+		p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusForbidden, domain.ErrAuth, 0, usageTuple{}, start, errGroupNotEntitled.msg)
+		return nil, nil, 0, false
+	}
 
 	// quota 检查在并发 acquire 之前（评审提醒①：失败无并发槽副作用；
 	// 未设置额度 key 短路零成本；预算耗尽 → gate 内 DB 复核认领后再判定）
