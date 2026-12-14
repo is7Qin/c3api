@@ -243,6 +243,9 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
     （`\` / `%` / `_`）：不转义时 `%` 就是「匹配一切」的假筛选、`_` 是单字符通配，
     两者都不是可见故障形态。roster 的 `q` 复用同一函数（`orgRosterSQL` 的 `$4`，
     `NULL` = 不过滤），`orgRosterCountSQL` 与它同谓词 ⇒ `total` 是**过滤后**计数。
+    `ListOrganizationsPage` 对 `limit <= 0` 取缺省 50（openapi 缺省；service 恒给
+    [1,200]，repository 层不再有无界 SQL）；旧无参 `ListOrganizations` 已**无调用点**
+    （只剩冻结的 repository.go 门面转发），别再新增调用。
   - **审计读面** `ListOrgAudit`（`org_owner_repo.go`）：本组织、`id DESC`、limit/offset，
     列清单 = `orgAuditLogColumns`（既有列，不新增审计表）；**不返回 total**（翻页回看，
     与 ledger 同构）。新增审计动作（如 `org_create`）只是词表事实，`action` 列是

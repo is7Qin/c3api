@@ -57,11 +57,12 @@ type OrgRepo struct {
 
 // --- 读面（常驻 repo） ---
 
-// ListOrganizations 全量组织（管理面列表，id 升序）。
+// ListOrganizations 全量组织（id 升序）。
 //
-// **签名冻结在 repository.go 的门面上**（spec §5「不动 repository.go」）⇒ 本方法保持
-// 无参形态，内部委托分页/筛选版，等价于「无筛选 + 不分页」。管理面走
-// ListOrganizationsPage。
+// **无调用点**：管理面列表/分页只走 `ListOrganizationsPage`（service 也只调后者；
+// `OrgPolicyStore` 已删去本方法的声明）。保留本方法是因为冻结的 `Repository` 门面
+// （repository.go:1379-1381）仍转发到这里，而 repository.go 不在本单允许路径内
+// ⇒ 签名不动、内部委托分页版（无筛选 + 缺省 limit，见 ListOrganizationsPage）。
 func (r *OrgRepo) ListOrganizations(ctx context.Context) ([]*domain.Organization, error) {
 	orgs, _, err := r.ListOrganizationsPage(ctx, "", nil, 0, 0)
 	return orgs, err
@@ -125,22 +126,27 @@ func orgListWhere(search string, status *domain.OrgStatus) (string, []any) {
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
+// orgListDefaultLimit 管理面组织列表的缺省每页条数（与 openapi `limit` 的缺省 50
+// 一致，与 service.orgListDefaultLimit 同值）。只在 repository 这一层兜 `limit <= 0`：
+// 不兜时 SQL 不带 LIMIT，会把整张 organizations 表无界返回。
+const orgListDefaultLimit = 50
+
 // ListOrganizationsPage 管理面组织列表当前页 + 满足筛选条件的总数
 // （GET /api/admin/organizations，org-admin-completeness S2）。
 //
-// `search` 同时匹配组织名与成员/owner 邮箱（见 orgListWhere）；`limit <= 0` =
-// 不分页（老的无参形态；service 恒给 [1,200] 的钳制值）。两条语句用**同一个**
-// WHERE 构造器 —— total 与 items 同行集是契约，不是巧合。
+// `search` 同时匹配组织名与成员/owner 邮箱（见 orgListWhere）；`limit <= 0` 取缺省
+// 50（openapi 缺省；service 恒给 [1,200] 的钳制值，这里是 repository 层的无界兜底）。
+// 两条语句用**同一个** WHERE 构造器 —— total 与 items 同行集是契约，不是巧合。
 func (r *OrgRepo) ListOrganizationsPage(ctx context.Context, search string, status *domain.OrgStatus, limit, offset int) ([]*domain.Organization, int64, error) {
 	where, whereArgs := orgListWhere(search, status)
+	if limit <= 0 {
+		limit = orgListDefaultLimit
+	}
 	// items 与 total **共享 whereArgs**（单一事实源）：只在 items 的副本上追加
 	// LIMIT/OFFSET，total 用原切片 —— 手抄两份 WHERE 会分叉，这里连抄的机会都没有。
-	itemArgs := whereArgs
-	query := `SELECT ` + orgColumns + ` FROM public.organizations o` + where + ` ORDER BY o.id`
-	if limit > 0 {
-		itemArgs = append(append([]any{}, whereArgs...), limit, offset)
-		query += fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(itemArgs)-1, len(itemArgs))
-	}
+	itemArgs := append(append([]any{}, whereArgs...), limit, offset)
+	query := `SELECT ` + orgColumns + ` FROM public.organizations o` + where + ` ORDER BY o.id` +
+		fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(itemArgs)-1, len(itemArgs))
 	rows, err := r.query(ctx, query, itemArgs)
 	if err != nil {
 		return nil, 0, err

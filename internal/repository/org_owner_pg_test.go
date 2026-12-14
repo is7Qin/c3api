@@ -588,3 +588,29 @@ func TestPGOrgTransferLockStress(t *testing.T) {
 		}
 	}
 }
+
+// TestPGOrgListPageNonPositiveLimitUsesDefault 管理面组织列表的 `limit <= 0` 兜底
+// （P6 F3）：repository 层必须取缺省 50（openapi 缺省），**不得**因为 service 传了
+// 非正值就退化成「不带 LIMIT 的无界 SQL」——`ListOrganizations`（旧无参门面）正是
+// 走 `limit=0` 进来的。total 不受 limit 影响（仍是满足条件的总数）。
+func TestPGOrgListPageNonPositiveLimitUsesDefault(t *testing.T) {
+	f := newPGOrgFunds(t)
+	ctx := context.Background()
+
+	// 夹具已有 1 个组织；再造 50 个 ⇒ 恰 51 个（超过缺省页大小 50）。
+	for i := 0; i < 50; i++ {
+		_, err := f.repos.CreateOrganization(ctx, "list-default-"+itoa(i), f.owner.ID)
+		require.NoError(t, err)
+	}
+	var all int64
+	require.NoError(t, f.conn.QueryRow(ctx, `SELECT COUNT(*) FROM organizations`).Scan(&all))
+	require.Equal(t, int64(51), all, "夹具前提：库内组织恰 51 个（1 个夹具组织 + 50 个新建）")
+
+	for _, limit := range []int{0, -1} {
+		page, total, err := f.repos.ListOrganizationsPage(ctx, "", nil, limit, 0)
+		require.NoError(t, err)
+		require.Len(t, page, 50, "limit=%d 必须落到缺省 50（无界返回全部 51 行即为回归）", limit)
+		require.Equal(t, int64(51), total, "total 不受 limit 影响（满足条件的总数）")
+		require.Less(t, page[0].ID, page[len(page)-1].ID, "缺省页仍按 id 升序")
+	}
+}
