@@ -99,7 +99,9 @@ func (r *OrgRepo) GetOrgOwnerSummary(ctx context.Context, orgID int64) (*domain.
 //
 // 排序：owner 排前、其余按 user_id（与分页的稳定顺序同源）。
 //
-// `$4` 是 email 子串模式（`orgSearchPattern` 的产物，`%`/`_` 已转义）；NULL = 不过滤
+// `$4` 是 email 子串模式（`orgSearchPattern` 的产物，`%`/`_` 已转义；ILIKE 带显式
+// `ESCAPE '\'`，与 org_repo.go 的 orgListWhere 同一约定——语义与 PG 缺省等价，写出来
+// 防后人改模式构造器时静默失配）；NULL = 不过滤
 // （org-admin-completeness S3）。用 `$4::text IS NULL OR …` 而不是拼两套 SQL：单常量的
 // EXPLAIN 门（org_roster_explain_internal_test.go）因此只需覆盖一种语句形态。
 const orgRosterSQL = `SELECT m.user_id, u.email, m.role, m.use_org_balance, m.fallback_personal,

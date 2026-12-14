@@ -76,6 +76,11 @@ func (r *OrgRepo) ListOrganizations(ctx context.Context) ([]*domain.Organization
 // 只会让搜索结果与「以为筛了」不一致。三处 ILIKE（组织名 / 成员邮箱 / roster）
 // 共用本函数，禁止各写一份（转义写漏一处就是该处静默失效）。
 //
+// **每处 ILIKE 都显式写 `ESCAPE '\'`**（本文件 orgListWhere 的两处与
+// org_owner_repo.go 的 roster 两处已统一，P6 F5）：PG 的 LIKE 缺省转义符当前就是
+// `\`，两者语义等价；显式写出来是契约——转义符是模式构造器（本函数）与 SQL 之间的
+// 约定，靠「缺省值恰好是反斜杠」隐式成立，后人改模式构造器或连接参数时就静默失配。
+//
 // 词首尾的 `%` 是我们的通配（子串搜索），用户输入里的 `%` 被转义成字面量。
 func orgSearchPattern(q string) string {
 	q = strings.TrimSpace(q)
@@ -102,7 +107,8 @@ func orgSearchPattern(q string) string {
 // 谓词：
 //   - `pattern`（非空时）：`o.name ILIKE pattern` **或** 存在成员/owner 邮箱命中
 //     （`EXISTS(org_members JOIN users ...)`；**owner 也是成员行** ⇒ 一条 EXISTS
-//     同时覆盖 owner 邮箱与成员邮箱，不需要第二个子查询）；
+//     同时覆盖 owner 邮箱与成员邮箱，不需要第二个子查询）；两处 ILIKE 都显式带
+//     `ESCAPE '\'`（与 orgSearchPattern 的转义约定成对出现，见其注释）；
 //   - `status`（非 nil）：`o.status = ?`（非法值在 service 层就已是 400，不会到这里）。
 //
 // 返回 SQL 片段与已用参数（调用方继续往后追加参数，从 len(args)+1 开始编号）。
@@ -111,10 +117,10 @@ func orgListWhere(search string, status *domain.OrgStatus) (string, []any) {
 	args := make([]any, 0, 2)
 	if pattern := orgSearchPattern(search); pattern != "" {
 		args = append(args, pattern)
-		conds = append(conds, fmt.Sprintf(`(o.name ILIKE $%[1]d
+		conds = append(conds, fmt.Sprintf(`(o.name ILIKE $%[1]d ESCAPE '\'
 			OR EXISTS (SELECT 1 FROM public.org_members m
 			             JOIN public.users u ON u.id = m.user_id
-			            WHERE m.org_id = o.id AND u.email ILIKE $%[1]d))`, len(args)))
+			            WHERE m.org_id = o.id AND u.email ILIKE $%[1]d ESCAPE '\'))`, len(args)))
 	}
 	if status != nil {
 		args = append(args, string(*status))

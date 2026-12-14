@@ -243,6 +243,8 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
     （`\` / `%` / `_`）：不转义时 `%` 就是「匹配一切」的假筛选、`_` 是单字符通配，
     两者都不是可见故障形态。roster 的 `q` 复用同一函数（`orgRosterSQL` 的 `$4`，
     `NULL` = 不过滤），`orgRosterCountSQL` 与它同谓词 ⇒ `total` 是**过滤后**计数。
+    三处 ILIKE（组织名 / 成员邮箱 / roster）都显式写 `ESCAPE '\'`（与 PG 缺省等价，
+    写出来是模式构造器与 SQL 的成对约定，防后人改构造器时静默失配）。
     `ListOrganizationsPage` 对 `limit <= 0` 取缺省 50（openapi 缺省；service 恒给
     [1,200]，repository 层不再有无界 SQL）；旧无参 `ListOrganizations` 已**无调用点**
     （只剩冻结的 repository.go 门面转发），别再新增调用。items 与 total 是**两次往返**
