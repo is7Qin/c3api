@@ -37,7 +37,7 @@ func TestPGOrgInviteDeclineCaseVariantAmbiguity(t *testing.T) {
 	inv := seedInvite(t, repos, f.org.ID, "dcl@example.com", "token-decline-ambiguous", time.Now().Add(time.Hour))
 
 	for _, u := range []*domain.User{upper, lower} {
-		_, err := s.DeclineInvitation(ctx, u.ID, "token-decline-ambiguous")
+		_, err := s.DeclineInvitation(ctx, u.ID, 0, "token-decline-ambiguous")
 		require.ErrorIs(t, err, ErrConflict, "%s：歧义邮箱 decline 必须 409（与 accept 同一判据）", u.Email)
 		require.Contains(t, err.Error(), "邮箱歧义", "%s：409 文案必须写明歧义（请联系管理员）", u.Email)
 	}
@@ -54,7 +54,7 @@ func TestPGOrgInviteDeclineRecipientMatrix(t *testing.T) {
 	// 他人邮箱：404（不区分「不存在」与「不是给你的」），状态不变。
 	wrong := createOrgUser(t, repos, "decline-wrong@example.com")
 	otherInv := seedInvite(t, repos, f.org.ID, "decline-other@example.com", "token-decline-other", time.Now().Add(time.Hour))
-	_, err := s.DeclineInvitation(ctx, wrong.ID, "token-decline-other")
+	_, err := s.DeclineInvitation(ctx, wrong.ID, 0, "token-decline-other")
 	require.ErrorIs(t, err, ErrNotFound, "他人邮箱 decline 必须 404（防枚举）")
 	require.Equal(t, string(domain.OrgInviteStatusPending), inviteStatus(t, conn, otherInv.ID),
 		"非收件人的 decline 尝试不得改状态")
@@ -62,19 +62,19 @@ func TestPGOrgInviteDeclineRecipientMatrix(t *testing.T) {
 	// 单账号（真收件人）：正常 decline（歧义保护不误伤正常路径）。
 	invitee := createOrgUser(t, repos, "decline-ok@example.com")
 	inv := seedInvite(t, repos, f.org.ID, "decline-ok@example.com", "token-decline-ok", time.Now().Add(time.Hour))
-	orgName, err := s.DeclineInvitation(ctx, invitee.ID, "token-decline-ok")
+	orgName, err := s.DeclineInvitation(ctx, invitee.ID, 0, "token-decline-ok")
 	require.NoError(t, err)
 	require.Equal(t, f.org.Name, orgName, "decline 回执是组织名（契约）")
 	require.Equal(t, string(domain.OrgInviteStatusDeclined), inviteStatus(t, conn, inv.ID))
 
 	// 终态后重复 decline ⇒ 409（状态机不变）。
-	_, err = s.DeclineInvitation(ctx, invitee.ID, "token-decline-ok")
+	_, err = s.DeclineInvitation(ctx, invitee.ID, 0, "token-decline-ok")
 	require.ErrorIs(t, err, ErrConflict, "declined 是终态")
 
 	// 过期 accepted 同形：4xx + 惰性落 expired 终态（收件人校验搬进事务后语义不变）。
 	late := createOrgUser(t, repos, "decline-late@example.com")
 	lateInv := seedInvite(t, repos, f.org.ID, "decline-late@example.com", "token-decline-late", time.Now().Add(-time.Minute))
-	_, err = s.DeclineInvitation(ctx, late.ID, "token-decline-late")
+	_, err = s.DeclineInvitation(ctx, late.ID, 0, "token-decline-late")
 	require.ErrorIs(t, err, ErrInvalidInput, "过期 decline 必须 4xx")
 	require.Equal(t, string(domain.OrgInviteStatusExpired), inviteStatus(t, conn, lateInv.ID),
 		"过期行必须落 expired 终态（惰性 expiry，与 accept 同形）")

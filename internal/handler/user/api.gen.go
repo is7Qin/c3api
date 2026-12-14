@@ -533,12 +533,15 @@ type ManagementKeyUpdate struct {
 	Status *ManagementKeyStatus `json:"status,omitempty"`
 }
 
-// MyInvitation 发给我的邀请（不暴露邀请 id 与 token；accept/decline 用邮件里的 token）。
+// MyInvitation 发给我的邀请（列表只含 status=pending；**id 仅用于会话面定位**——本人面 提示条按 id 接受/拒绝，服务端仍按登录邮箱匹配 + 大小写变体歧义 409 做授权， id 本身不构成任何授权依据；token 永不回显，邮件链接仍走 `{token}`）。
 type MyInvitation struct {
-	CreatedAt time.Time          `json:"created_at"`
-	ExpiresAt time.Time          `json:"expires_at"`
-	OrgName   string             `json:"org_name"`
-	Status    MyInvitationStatus `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+
+	// Id 邀请 id（仅本端点可见；accept/decline 用它定位，不授予任何权限）
+	Id      int64              `json:"id"`
+	OrgName string             `json:"org_name"`
+	Status  MyInvitationStatus `json:"status"`
 }
 
 // MyInvitationStatus defines model for MyInvitation.Status.
@@ -555,6 +558,15 @@ type MyInvitationAcceptance struct {
 // MyInvitationAcceptanceRole 邀请恒为 member（邀请表不存 role 列）
 type MyInvitationAcceptanceRole string
 
+// MyInvitationAction accept/decline 的入参：`id` 与 `token` **恰好一个**（都缺或都给 ⇒ 400）。 `token` 来自邀请邮件（兼容外部脚本）；`id` 来自 `GET /api/user/me/invitations` 的列表项（会话面提示条）。两条路径**共用同一个事务闭包**：id 分支只做无锁定位 （读出 `(org_id, token_hash)`），授权判据（登录邮箱折叠匹配 + 歧义 409）与 状态/过期判定全部在闭包内完成，不存在第二份判据。
+type MyInvitationAction struct {
+	// Id 邀请 id（来自本人面列表；仅用于定位，不做授权判定）
+	Id *int64 `json:"id,omitempty"`
+
+	// Token 邀请邮件里的明文 token（与 id 二选一）
+	Token *string `json:"token,omitempty"`
+}
+
 // MyInvitationDeclineResult defines model for MyInvitationDeclineResult.
 type MyInvitationDeclineResult struct {
 	OrgName string `json:"org_name"`
@@ -563,12 +575,6 @@ type MyInvitationDeclineResult struct {
 // MyInvitationList defines model for MyInvitationList.
 type MyInvitationList struct {
 	Invitations []MyInvitation `json:"invitations"`
-}
-
-// MyInvitationToken defines model for MyInvitationToken.
-type MyInvitationToken struct {
-	// Token 邀请邮件里的明文 token（库内只存 sha256）
-	Token string `json:"token"`
 }
 
 // MyOrgMembership 成员**本人面**的字段白名单（K10）：只有 role 与自己的付款/额度事实。 **不含** org_id、组织余额、应收、其它成员、owner 的审计/邀请。
@@ -1293,10 +1299,10 @@ type PostUserManagementKeysJSONRequestBody = ManagementKeyCreate
 type PutUserManagementKeysIdJSONRequestBody = ManagementKeyUpdate
 
 // PostUserMeInvitationsAcceptJSONRequestBody defines body for PostUserMeInvitationsAccept for application/json ContentType.
-type PostUserMeInvitationsAcceptJSONRequestBody = MyInvitationToken
+type PostUserMeInvitationsAcceptJSONRequestBody = MyInvitationAction
 
 // PostUserMeInvitationsDeclineJSONRequestBody defines body for PostUserMeInvitationsDecline for application/json ContentType.
-type PostUserMeInvitationsDeclineJSONRequestBody = MyInvitationToken
+type PostUserMeInvitationsDeclineJSONRequestBody = MyInvitationAction
 
 // PostUserMeOrgCreateJSONRequestBody defines body for PostUserMeOrgCreate for application/json ContentType.
 type PostUserMeOrgCreateJSONRequestBody = OrganizationCreate
@@ -1384,10 +1390,10 @@ type ServerInterface interface {
 	// 发给我的 pending 邀请（按登录邮箱匹配；含 org_name/过期时刻）
 	// (GET /api/user/me/invitations)
 	GetUserMeInvitations(w http.ResponseWriter, r *http.Request)
-	// 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404）
+	// 接受邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
 	// (POST /api/user/me/invitations/accept)
 	PostUserMeInvitationsAccept(w http.ResponseWriter, r *http.Request)
-	// 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404）
+	// 拒绝邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
 	// (POST /api/user/me/invitations/decline)
 	PostUserMeInvitationsDecline(w http.ResponseWriter, r *http.Request)
 	// 我的组织成员身份（字段白名单；无组织 ⇒ 404）
@@ -1591,13 +1597,13 @@ func (_ Unimplemented) GetUserMeInvitations(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404）
+// 接受邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
 // (POST /api/user/me/invitations/accept)
 func (_ Unimplemented) PostUserMeInvitationsAccept(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404）
+// 拒绝邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
 // (POST /api/user/me/invitations/decline)
 func (_ Unimplemented) PostUserMeInvitationsDecline(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)

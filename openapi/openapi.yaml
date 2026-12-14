@@ -3004,12 +3004,19 @@ paths:
     post:
       operationId: PostUserMeInvitationsAccept
       tags: [user]
-      summary: 接受邀请（**按 token**，不按 id；登录邮箱必须等于邀请邮箱，否则 404）
+      summary: 接受邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
+      description: >-
+        `id`（来自本人面列表 / 提示条）与 `token`（来自邀请邮件）**恰好一个**，都缺或都给 ⇒ 400。
+        `id` 分支只做无锁定位（读 `(org_id, token_hash)`，**不做任何授权判定**），随后调用与
+        token 路径**同一个事务闭包**：权威判据是闭包内的 `orgInviteRecipient`（登录邮箱折叠
+        匹配；同一 email_normalized 命中多个大小写变体账号 ⇒ 409 歧义），邀请非 pending ⇒ 409，
+        已过期 ⇒ 400 且落 expired 终态。两条路径的失败面逐字相同（存在性不区分「不存在」与
+        「不是给你的」，一律 404）。
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/MyInvitationToken' }
+            schema: { $ref: '#/components/schemas/MyInvitationAction' }
       responses:
         '200':
           description: 已加入的组织（role 恒为 member）
@@ -3022,12 +3029,16 @@ paths:
     post:
       operationId: PostUserMeInvitationsDecline
       tags: [user]
-      summary: 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱，否则 404）
+      summary: 拒绝邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱，否则 404）
+      description: >-
+        与 accept 同形：`id` 与 `token` 恰好一个（都缺或都给 ⇒ 400），id 分支只做无锁定位，
+        收件人判据是同一个 `orgInviteRecipient`（decline 不授权、不建成员行，但「拒掉别人
+        邮箱的邀请」是大小写变体账号可用的 griefing，故必须与 accept 一样 fail-closed）。
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/MyInvitationToken' }
+            schema: { $ref: '#/components/schemas/MyInvitationAction' }
       responses:
         '200':
           description: 拒绝结果
@@ -9186,9 +9197,16 @@ components:
         spend_used_millis: { type: integer, format: int64, minimum: 0 }
     MyInvitation:
       type: object
-      required: [org_name, status, expires_at, created_at]
-      description: 发给我的邀请（不暴露邀请 id 与 token；accept/decline 用邮件里的 token）。
+      required: [id, org_name, status, expires_at, created_at]
+      description: >-
+        发给我的邀请（列表只含 status=pending；**id 仅用于会话面定位**——本人面
+        提示条按 id 接受/拒绝，服务端仍按登录邮箱匹配 + 大小写变体歧义 409 做授权，
+        id 本身不构成任何授权依据；token 永不回显，邮件链接仍走 `{token}`）。
       properties:
+        id:
+          type: integer
+          format: int64
+          description: 邀请 id（仅本端点可见；accept/decline 用它定位，不授予任何权限）
         org_name: { type: string }
         status: { type: string, enum: [pending, accepted, declined, revoked, expired] }
         expires_at: { type: string, format: date-time }
@@ -9205,6 +9223,25 @@ components:
       required: [token]
       properties:
         token: { type: string, minLength: 1, maxLength: 128, description: 邀请邮件里的明文 token（库内只存 sha256） }
+    MyInvitationAction:
+      type: object
+      description: >-
+        accept/decline 的入参：`id` 与 `token` **恰好一个**（都缺或都给 ⇒ 400）。
+        `token` 来自邀请邮件（兼容外部脚本）；`id` 来自 `GET /api/user/me/invitations`
+        的列表项（会话面提示条）。两条路径**共用同一个事务闭包**：id 分支只做无锁定位
+        （读出 `(org_id, token_hash)`），授权判据（登录邮箱折叠匹配 + 歧义 409）与
+        状态/过期判定全部在闭包内完成，不存在第二份判据。
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 邀请 id（来自本人面列表；仅用于定位，不做授权判定）
+        token:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 邀请邮件里的明文 token（与 id 二选一）
     MyInvitationAcceptance:
       type: object
       required: [org_name, role]

@@ -46,7 +46,7 @@ func TestPGOrgInviteAcceptConcurrentOnlyOneWins(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				_, errs[i] = s.AcceptInvitation(ctx, invitee.ID, token)
+				_, errs[i] = s.AcceptInvitation(ctx, invitee.ID, 0, token)
 			}()
 		}
 		close(start)
@@ -93,7 +93,7 @@ func TestPGOrgInviteAcceptEmailChangedInsideTx(t *testing.T) {
 		"somebody-else@example.com", user.ID)
 	require.NoError(t, err)
 
-	_, err = s.AcceptInvitation(ctx, user.ID, "token-moved")
+	_, err = s.AcceptInvitation(ctx, user.ID, 0, "token-moved")
 	require.ErrorIs(t, err, ErrNotFound, "登录邮箱已不是邀请邮箱 ⇒ 404（事务内校验看到的必须是当前行）")
 	require.Equal(t, string(domain.OrgInviteStatusPending), inviteStatus(t, conn, inv.ID),
 		"校验失败不得改邀请状态")
@@ -131,7 +131,7 @@ func TestPGOrgInviteAcceptCaseVariantAmbiguity(t *testing.T) {
 
 	// accept：两个变体都必须 409（歧义），且状态/成员行不变。
 	for _, u := range []*domain.User{upper, lower} {
-		_, err := s.AcceptInvitation(ctx, u.ID, "token-ambiguous")
+		_, err := s.AcceptInvitation(ctx, u.ID, 0, "token-ambiguous")
 		require.ErrorIs(t, err, ErrConflict, "%s：歧义邮箱 accept 必须 409", u.Email)
 		require.Contains(t, err.Error(), "邮箱歧义", "409 文案必须写明歧义（请联系管理员）")
 	}
@@ -146,7 +146,7 @@ func TestPGOrgInviteAcceptCaseVariantAmbiguity(t *testing.T) {
 	// 对照：单账号时 accept 正常（歧义保护不误伤）。
 	solo := createOrgUser(t, repos, "solo-target@example.com")
 	soloInv := seedInvite(t, repos, f.org.ID, "solo-target@example.com", "token-solo", time.Now().Add(time.Hour))
-	accepted, err := s.AcceptInvitation(ctx, solo.ID, "token-solo")
+	accepted, err := s.AcceptInvitation(ctx, solo.ID, 0, "token-solo")
 	require.NoError(t, err)
 	require.Equal(t, domain.OrgRoleMember, accepted.Role)
 	require.Equal(t, string(domain.OrgInviteStatusAccepted), inviteStatus(t, conn, soloInv.ID))

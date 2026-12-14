@@ -152,12 +152,12 @@ func TestPGOrgInviteLifecycle(t *testing.T) {
 	invitee := createOrgUser(t, repos, "invitee2@example.com")
 	wrong := createOrgUser(t, repos, "wrong@example.com")
 	seed := seedInvite(t, repos, f.org.ID, "invitee2@example.com", "token-accept-1", time.Now().Add(time.Hour))
-	_, err = s.AcceptInvitation(ctx, wrong.ID, "token-accept-1")
+	_, err = s.AcceptInvitation(ctx, wrong.ID, 0, "token-accept-1")
 	require.ErrorIs(t, err, ErrNotFound, "他人邮箱 accept 必须 404（不暴露邀请存在性）")
 	require.Equal(t, string(domain.OrgInviteStatusPending), inviteStatus(t, conn, seed.ID), "抢注尝试不得改状态")
 
 	// —— 正常 accept：成员落库（role=member）+ 邀请 accepted + 审计 ——
-	accepted, err := s.AcceptInvitation(ctx, invitee.ID, "token-accept-1")
+	accepted, err := s.AcceptInvitation(ctx, invitee.ID, 0, "token-accept-1")
 	require.NoError(t, err)
 	require.Equal(t, f.org.Name, accepted.OrgName)
 	require.Equal(t, domain.OrgRoleMember, accepted.Role)
@@ -168,13 +168,13 @@ func TestPGOrgInviteLifecycle(t *testing.T) {
 	require.Equal(t, int64(1), orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionInviteAccept)))
 
 	// —— 重复 accept：邀请已 accepted ⇒ 409（终态不再迁移）——
-	_, err = s.AcceptInvitation(ctx, invitee.ID, "token-accept-1")
+	_, err = s.AcceptInvitation(ctx, invitee.ID, 0, "token-accept-1")
 	require.ErrorIs(t, err, ErrConflict)
 
 	// —— 过期 accept：4xx + 惰性落 expired 终态（独立短事务，提交可见）——
 	lateUser := createOrgUser(t, repos, "late@example.com")
 	expiredInv := seedInvite(t, repos, f.org.ID, "late@example.com", "token-expired", time.Now().Add(-time.Minute))
-	_, err = s.AcceptInvitation(ctx, lateUser.ID, "token-expired")
+	_, err = s.AcceptInvitation(ctx, lateUser.ID, 0, "token-expired")
 	require.ErrorIs(t, err, ErrInvalidInput, "过期 accept 必须 4xx")
 	require.Equal(t, string(domain.OrgInviteStatusExpired), inviteStatus(t, conn, expiredInv.ID),
 		"过期行必须落 expired 终态（惰性 expiry）")
@@ -195,17 +195,17 @@ func TestPGOrgInviteLifecycle(t *testing.T) {
 	require.Equal(t, domain.OrgInviteStatusRevoked, revoked.Status)
 	require.Equal(t, string(domain.OrgInviteStatusRevoked), inviteStatus(t, conn, revoke.ID))
 	revokeUser := createOrgUser(t, repos, "revoke@example.com")
-	_, err = s.AcceptInvitation(ctx, revokeUser.ID, "token-revoke")
+	_, err = s.AcceptInvitation(ctx, revokeUser.ID, 0, "token-revoke")
 	require.ErrorIs(t, err, ErrConflict, "revoked 邀请不能再 accept（4xx）")
 
 	// —— decline：pending → declined 终态 ——
 	declineUser := createOrgUser(t, repos, "decline@example.com")
 	declineInv := seedInvite(t, repos, f.org.ID, "decline@example.com", "token-decline", time.Now().Add(time.Hour))
-	orgName, err := s.DeclineInvitation(ctx, declineUser.ID, "token-decline")
+	orgName, err := s.DeclineInvitation(ctx, declineUser.ID, 0, "token-decline")
 	require.NoError(t, err)
 	require.Equal(t, f.org.Name, orgName)
 	require.Equal(t, string(domain.OrgInviteStatusDeclined), inviteStatus(t, conn, declineInv.ID))
-	_, err = s.DeclineInvitation(ctx, declineUser.ID, "token-decline")
+	_, err = s.DeclineInvitation(ctx, declineUser.ID, 0, "token-decline")
 	require.ErrorIs(t, err, ErrConflict, "declined 是终态")
 
 	// —— 本人面：只回自己的 pending 邀请 ——
@@ -478,4 +478,96 @@ func TestPGOrgInviteLazyExpiryKeepsResentInvite(t *testing.T) {
 	s.expireOrgInvite(ctx, f.org.ID, stillExpired.ID)
 	require.Equal(t, string(domain.OrgInviteStatusExpired), inviteStatus(t, conn, stillExpired.ID),
 		"真过期行必须照旧落 expired 终态（惰性 expiry 语义不变）")
+}
+
+// ---------------------------------------------------------------------------
+// S1（org-member-selfservice）：邀请的 `{id}` 会话面定位
+//   A1 列表含 id（且仅 pending）；`{id}` accept 成功建 membership；`{token}` 行为不变
+//   A2 `{id,token}` 同给 ⇒ 400；什么都不给 ⇒ 400；他人 id ⇒ 404（由闭包判据产生）；
+//      非 pending ⇒ 409（与 `{token}` 同一闭包、同码）；不存在的 id ⇒ 404
+// ---------------------------------------------------------------------------
+
+// TestPGOrgInviteByID A1+A2 的 `{id}` 分支（与 token 路径**同一个事务闭包**）。
+//
+// 本用例钉的是「id 只定位、不授权」这条边界：他人 id 必须 404 且状态不变（授权判据在
+// 闭包内的 orgInviteRecipient）；非 pending 必须 409（与 token 路径同一条判定分支）；
+// 两种定位都给 ⇒ 400（不猜用户意图）。
+func TestPGOrgInviteByID(t *testing.T) {
+	ctx := context.Background()
+	s, repos, conn := newOrgOwnerPGService(t)
+	f := newOwnerFixture(t, s, repos, "invite-by-id")
+
+	invitee := createOrgUser(t, repos, "by-id@example.com")
+	inv := seedInvite(t, repos, f.org.ID, "by-id@example.com", "token-by-id", time.Now().Add(time.Hour))
+
+	// —— A1：本人面列表必须回 id（会话面定位键），且只回 pending ——
+	my, err := s.ListMyInvitations(ctx, invitee.ID)
+	require.NoError(t, err)
+	require.Len(t, my, 1)
+	require.Equal(t, inv.ID, my[0].ID, "列表必须回邀请 id（否则提示条无法按 id 操作）")
+	require.Equal(t, f.org.ID, my[0].OrgID, "org_id 只用于服务层内部定位")
+	require.Equal(t, domain.OrgInviteStatusPending, my[0].Status)
+
+	// —— A2：`{id,token}` 同给 ⇒ 400（恰一）；都缺 ⇒ 400 ——
+	_, err = s.AcceptInvitation(ctx, invitee.ID, inv.ID, "token-by-id")
+	require.ErrorIs(t, err, ErrInvalidInput, "id 与 token 同给必须是 400（不猜用户意图）")
+	_, err = s.AcceptInvitation(ctx, invitee.ID, 0, "")
+	require.ErrorIs(t, err, ErrInvalidInput, "id 与 token 都缺必须是 400")
+	_, err = s.DeclineInvitation(ctx, invitee.ID, inv.ID, "token-by-id")
+	require.ErrorIs(t, err, ErrInvalidInput)
+	_, err = s.DeclineInvitation(ctx, invitee.ID, 0, "")
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.Equal(t, string(domain.OrgInviteStatusPending), inviteStatus(t, conn, inv.ID),
+		"400 的判定在事务之前，邀请状态不得变化")
+
+	// —— A2：他人 id ⇒ 404（由闭包内的收件人判据产生，不在 id 分支做邮箱比较）——
+	wrong := createOrgUser(t, repos, "by-id-wrong@example.com")
+	_, err = s.AcceptInvitation(ctx, wrong.ID, inv.ID, "")
+	require.ErrorIs(t, err, ErrNotFound, "他人 id accept 必须 404（不暴露邀请存在性）")
+	require.Equal(t, string(domain.OrgInviteStatusPending), inviteStatus(t, conn, inv.ID),
+		"越域 accept 不得改状态")
+	var memberRows int64
+	require.NoError(t, conn.QueryRow(ctx,
+		`SELECT count(*) FROM org_members WHERE org_id = $1 AND user_id = $2`, f.org.ID, wrong.ID).Scan(&memberRows))
+	require.Zero(t, memberRows, "越域 accept 不得建成员行")
+
+	// —— A1：`{id}` accept 成功 ⇒ 成员落库 + 状态迁移 + 审计 ——
+	accepted, err := s.AcceptInvitation(ctx, invitee.ID, inv.ID, "")
+	require.NoError(t, err)
+	require.Equal(t, f.org.Name, accepted.OrgName)
+	require.Equal(t, domain.OrgRoleMember, accepted.Role, "邀请恒为 member")
+	me, err := s.GetMyOrgMembership(ctx, invitee.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrgRoleMember, me.Role)
+	require.Equal(t, string(domain.OrgInviteStatusAccepted), inviteStatus(t, conn, inv.ID))
+	require.Equal(t, int64(1), orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionInviteAccept)),
+		"按 id accept 与按 token 同一闭包 ⇒ 审计动作相同（invite_accept）")
+
+	// —— A2：非 pending ⇒ 409（复用闭包与 `{token}` 同码）——
+	_, err = s.AcceptInvitation(ctx, invitee.ID, inv.ID, "")
+	require.ErrorIs(t, err, ErrConflict, "已 accepted 的邀请再按 id accept ⇒ 409")
+	_, err = s.DeclineInvitation(ctx, invitee.ID, inv.ID, "")
+	require.ErrorIs(t, err, ErrConflict, "已 accepted 的邀请按 id decline ⇒ 409")
+
+	// —— A2：不存在的 id ⇒ 404（定位读缺失，与 token 的「不存在」同码）——
+	_, err = s.AcceptInvitation(ctx, invitee.ID, inv.ID+100000, "")
+	require.ErrorIs(t, err, ErrNotFound)
+
+	// —— A1 对照：`{token}` 路径行为不变（decline 走 token）——
+	declineUser := createOrgUser(t, repos, "by-id-decline@example.com")
+	declineInv := seedInvite(t, repos, f.org.ID, "by-id-decline@example.com", "token-by-id-decline", time.Now().Add(time.Hour))
+	orgName, err := s.DeclineInvitation(ctx, declineUser.ID, 0, "token-by-id-decline")
+	require.NoError(t, err)
+	require.Equal(t, f.org.Name, orgName)
+	require.Equal(t, string(domain.OrgInviteStatusDeclined), inviteStatus(t, conn, declineInv.ID))
+
+	// —— `{id}` decline 成功（另一条 pending 邀请）——
+	declineByID := createOrgUser(t, repos, "by-id-decline2@example.com")
+	declineByIDInv := seedInvite(t, repos, f.org.ID, "by-id-decline2@example.com", "token-by-id-decline2", time.Now().Add(time.Hour))
+	orgName, err = s.DeclineInvitation(ctx, declineByID.ID, declineByIDInv.ID, "")
+	require.NoError(t, err)
+	require.Equal(t, f.org.Name, orgName)
+	require.Equal(t, string(domain.OrgInviteStatusDeclined), inviteStatus(t, conn, declineByIDInv.ID))
+	require.Zero(t, orgAuditCount(t, conn, f.org.ID, string(domain.OrgAuditActionInviteAccept))-1,
+		"decline 不写 invite_accept 审计（与 token 路径同构）")
 }

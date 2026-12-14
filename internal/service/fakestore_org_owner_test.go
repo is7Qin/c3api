@@ -66,6 +66,12 @@ func (f *fakeStore) GetOrgInviteByToken(ctx context.Context, tokenHash string) (
 	return nil, repository.ErrNotFound
 }
 
+// GetOrgInviteRef 邀请定位投影（S1 的 `{id}` 分支）：fake 未实现——id 分支的行为
+// 验收在真库（service/org_owner_pg_test.go 的 Invite 用例），fake 不复制判据。
+func (f *fakeStore) GetOrgInviteRef(ctx context.Context, inviteID int64) (*domain.OrgInviteRef, error) {
+	return nil, repository.ErrNotFound
+}
+
 func (f *fakeStore) GetOrgInvite(ctx context.Context, orgID, inviteID int64) (*domain.OrgInvite, error) {
 	return nil, repository.ErrNotFound
 }

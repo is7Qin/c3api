@@ -214,8 +214,11 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   `Valid()`——三处里唯一不过校验的，由 `domain.TestOrgAuditActionVocabularyShape`
   钉住形状）。
   三条结构约束：
-  **按 token accept**（`token_hash` 唯一索引；明文 token 只在邮件里，service 生成
-  `sha256` 后落库——`org_invites` **不存 role 列**，邀请恒为 member）；部分唯一
+  **邀请的定位与授权是两回事**（`token_hash` 唯一索引；明文 token 只在邮件里，service
+  生成 `sha256` 后落库——`org_invites` **不存 role 列**，邀请恒为 member）：定位可以走
+  `{token}`（邮件链接）或 `{id}`（本人面列表 → `GetOrgInviteRef` 只读 `(org_id,
+  token_hash)`，**无锁、无授权判定**），授权判据只有一条——service 事务闭包内的
+  `orgInviteRecipient`（登录邮箱折叠匹配，不符 404、大小写变体歧义 409）；部分唯一
   `(org_id, email_normalized) WHERE status='pending'` 让 resend 复用同一行、并发重复
   邀请撞 23505 ⇒ 409；`org_audit_log.action` 是形状 CHECK（词表在
   `domain.OrgAuditAction*`），`(org_id, request_key)` 部分唯一承载转账幂等。

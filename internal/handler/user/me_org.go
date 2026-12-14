@@ -11,8 +11,11 @@ package user
 // domain.MyOrgMembership（role/开关/额度），**没有** org_id/组织余额/应收/其它成员。
 // 两个前缀混在一个 handler 里必然要靠逐路由白名单豁免，那正是 K10 禁止的授权模型。
 //
-// 邀请的 accept/decline **按 token**（不暴露邀请 id）：token 来自邀请邮件，库内只存
-// sha256；accept 在事务内校验「登录邮箱 == email_normalized」，不符 404（防抢注）。
+// 邀请的 accept/decline 收 `{id}` 或 `{token}` **恰一**：`id` 来自本人面列表（会话面
+// 提示条要一键操作），`token` 来自邀请邮件（外部脚本照旧）。**id 只做定位**——本层只
+// 搬运两个字段，不做「恰一」判定也不做任何授权；服务层拿到 id 后只无锁读出
+// `(org_id, token_hash)`，授权判据仍是闭包内的 `orgInviteRecipient`（登录邮箱折叠匹配，
+// 不符 404、大小写变体歧义 409）。
 
 import (
 	"net/http"
@@ -68,6 +71,9 @@ func (h *UserAPI) PostUserMeOrgCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 // GetUserMeInvitations 发给我的 pending 邀请（按登录邮箱匹配）。
+//
+// `id` 是会话面定位键（提示条按它 accept/decline），**不构成授权依据**：服务端拿 id 后
+// 只做无锁定位，收件人判据仍在事务闭包里按邮箱折叠匹配。
 func (h *UserAPI) GetUserMeInvitations(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.svc.ListMyInvitations(r.Context(), currentUserID(r))
 	if err != nil {
@@ -77,6 +83,7 @@ func (h *UserAPI) GetUserMeInvitations(w http.ResponseWriter, r *http.Request) {
 	out := make([]MyInvitation, 0, len(rows))
 	for _, inv := range rows {
 		out = append(out, MyInvitation{
+			Id:        inv.ID,
 			OrgName:   inv.OrgName,
 			Status:    MyInvitationStatus(inv.Status),
 			ExpiresAt: inv.ExpiresAt,
@@ -86,14 +93,29 @@ func (h *UserAPI) GetUserMeInvitations(w http.ResponseWriter, r *http.Request) {
 	httpface.WriteJSON(w, http.StatusOK, MyInvitationList{Invitations: out})
 }
 
-// PostUserMeInvitationsAccept 接受邀请（**按 token**；登录邮箱必须等于邀请邮箱）。
+// invitationAction 把生成契约的 `{id?, token?}` 折成服务层入参（缺省 = 0/""）。
+//
+// 「恰一」判定**不在本层**：service.orgInviteLocator 是唯一判据（都缺/都给 ⇒ 400），
+// 在这里再判一次就是第二份契约判据。本函数只做 nil 解引用。
+func invitationAction(in MyInvitationAction) (id int64, token string) {
+	if in.Id != nil {
+		id = *in.Id
+	}
+	if in.Token != nil {
+		token = *in.Token
+	}
+	return id, token
+}
+
+// PostUserMeInvitationsAccept 接受邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱）。
 func (h *UserAPI) PostUserMeInvitationsAccept(w http.ResponseWriter, r *http.Request) {
-	var in MyInvitationToken
+	var in MyInvitationAction
 	if err := httpface.Decode(r, &in); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	accepted, err := h.svc.AcceptInvitation(r.Context(), currentUserID(r), in.Token)
+	id, token := invitationAction(in)
+	accepted, err := h.svc.AcceptInvitation(r.Context(), currentUserID(r), id, token)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -104,14 +126,15 @@ func (h *UserAPI) PostUserMeInvitationsAccept(w http.ResponseWriter, r *http.Req
 	})
 }
 
-// PostUserMeInvitationsDecline 拒绝邀请（按 token；登录邮箱必须等于邀请邮箱）。
+// PostUserMeInvitationsDecline 拒绝邀请（`id` 或 `token` 恰一；登录邮箱必须等于邀请邮箱）。
 func (h *UserAPI) PostUserMeInvitationsDecline(w http.ResponseWriter, r *http.Request) {
-	var in MyInvitationToken
+	var in MyInvitationAction
 	if err := httpface.Decode(r, &in); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	orgName, err := h.svc.DeclineInvitation(r.Context(), currentUserID(r), in.Token)
+	id, token := invitationAction(in)
+	orgName, err := h.svc.DeclineInvitation(r.Context(), currentUserID(r), id, token)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
