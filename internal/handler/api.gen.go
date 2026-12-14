@@ -4154,6 +4154,9 @@ type GetOrganizationsParamsStatus string
 // GetOrganizationsIdLedgerParams defines parameters for GetOrganizationsIdLedger.
 type GetOrganizationsIdLedgerParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Offset 跳过行数（缺省 0；负数归零）。响应仍是数组、**不带 total**：「本页不满 limit」 即末页信号（与 owner 面 `/api/user/org/ledger` 同口径、同一 service 实现）。
+	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
 // GetOrganizationsIdUsageParams defines parameters for GetOrganizationsIdUsage.
@@ -4897,7 +4900,7 @@ type ServerInterface interface {
 	// 替换组织级分组授予（platform_admin；未列出即撤销，空数组 = 清空）
 	// (PUT /organizations/{id}/group-assignments)
 	PutOrganizationsIdGroupAssignments(w http.ResponseWriter, r *http.Request, id int64)
-	// 组织资金台账（platform_admin；id 降序，最多 200 行）
+	// 组织资金台账（platform_admin；id 降序，最多 200 行，offset 分页）
 	// (GET /organizations/{id}/ledger)
 	GetOrganizationsIdLedger(w http.ResponseWriter, r *http.Request, id int64, params GetOrganizationsIdLedgerParams)
 	// 替换成员（platform_admin；未列出即移除，owner 必须在列表内且唯一）
@@ -5450,7 +5453,7 @@ func (_ Unimplemented) PutOrganizationsIdGroupAssignments(w http.ResponseWriter,
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 组织资金台账（platform_admin；id 降序，最多 200 行）
+// 组织资金台账（platform_admin；id 降序，最多 200 行，offset 分页）
 // (GET /organizations/{id}/ledger)
 func (_ Unimplemented) GetOrganizationsIdLedger(w http.ResponseWriter, r *http.Request, id int64, params GetOrganizationsIdLedgerParams) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -7515,6 +7518,14 @@ func (siw *ServerInterfaceWrapper) GetOrganizationsIdLedger(w http.ResponseWrite
 	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
 	if err != nil {
 		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
 		return
 	}
 

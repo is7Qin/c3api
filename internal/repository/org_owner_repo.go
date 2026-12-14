@@ -212,15 +212,20 @@ func (r *OrgRepo) ListOrgAudit(ctx context.Context, orgID int64, limit, offset i
 
 // ListOrgTransferLogs 转账流水（org_balance_logs 里 transfer_in/transfer_out 的行，
 // id 降序）。GET /api/user/org/transfers。
-func (r *OrgRepo) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+//
+// `offset`：与台账同一口径的真分页（spec S3.1；排序键是唯一列 `id`，同秒行不会翻页重复）。
+func (r *OrgRepo) ListOrgTransferLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
 	if limit <= 0 {
 		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
 	}
 	rows, err := r.query(ctx,
 		`SELECT `+orgBalanceLogColumns+` FROM public.org_balance_logs
 		 WHERE org_id = $1 AND kind IN ($2, $3)
-		 ORDER BY id DESC LIMIT $4`,
-		[]any{orgID, domain.OrgBalanceKindTransferIn, domain.OrgBalanceKindTransferOut, limit})
+		 ORDER BY id DESC LIMIT $4 OFFSET $5`,
+		[]any{orgID, domain.OrgBalanceKindTransferIn, domain.OrgBalanceKindTransferOut, limit, offset})
 	if err != nil {
 		return nil, err
 	}
@@ -822,8 +827,8 @@ func (r *Repository) ListOrgAudit(ctx context.Context, orgID int64, limit, offse
 	return r.Orgs.ListOrgAudit(ctx, orgID, limit, offset)
 }
 
-func (r *Repository) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
-	return r.Orgs.ListOrgTransferLogs(ctx, orgID, limit)
+func (r *Repository) ListOrgTransferLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
+	return r.Orgs.ListOrgTransferLogs(ctx, orgID, limit, offset)
 }
 
 func (r *Repository) GetMyOrgMembership(ctx context.Context, userID int64) (*domain.MyOrgMembership, error) {

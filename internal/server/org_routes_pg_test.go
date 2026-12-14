@@ -841,3 +841,68 @@ func TestOwnerAuditRouteA8(t *testing.T) {
 	rec = f.do(t, http.MethodGet, "/api/user/org/audit", "", nil)
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
 }
+
+// TestOrgLedgerOffsetPagingHTTP S3.1（org-member-selfservice）的**路由面**证据：
+// `GET /api/user/org/ledger` 与 `/transfers` 的 `offset` 真分页（A5）。
+//
+// 为什么这条必须在 server 级：offset 要穿过 openapi 生成的 `*Params` → handler 搬运 →
+// service 钳制 → repository SQL 四层，任何一层漏搬都会静默返回第 1 页（那种回归在纯
+// service 用例里看不见）。
+// 判据：
+//   - 第 2 页与第 1 页 **id 不重叠**（排序键是唯一列 `id`）；
+//   - 越过末页 ⇒ `entries: []`（**空数组不是 null、也不是错误**）；
+//   - **本页不满 limit ⇒ 末页**（契约不带 total 的唯一末页信号）；
+//   - transfers 是 ledger 的 kind 子集，同一 offset 语义。
+func TestOrgLedgerOffsetPagingHTTP(t *testing.T) {
+	f := newOrgRouteFixture(t)
+
+	// 造 3 笔 transfer_out（组织余额 → 成员）：ledger 里因此多 3 行（fixture 已有 1 笔
+	// admin_credit ⇒ ledger 共 4 行；transfers 只有这 3 行）。
+	for i := 0; i < 3; i++ {
+		rec := f.do(t, http.MethodPost, "/api/user/org/transfers", f.ownerTok, map[string]any{
+			"direction": "out", "amount_millis": 10,
+			"request_key": fmt.Sprintf("offset-page-%d", i), "target_user_id": f.memberID,
+		})
+		require.Equal(t, http.StatusOK, rec.Code, "第 %d 笔转账：%s", i, rec.Body.String())
+	}
+
+	entryIDs := func(t *testing.T, rec *httptest.ResponseRecorder) []int64 {
+		t.Helper()
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var body struct {
+			Entries []struct {
+				ID int64 `json:"id"`
+			} `json:"entries"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		out := make([]int64, 0, len(body.Entries))
+		for _, e := range body.Entries {
+			out = append(out, e.ID)
+		}
+		return out
+	}
+
+	// —— ledger：4 行，limit=2 ⇒ 页 1 = [4,3]、页 2 = [2,1] ——
+	page1 := entryIDs(t, f.do(t, http.MethodGet, "/api/user/org/ledger?limit=2&offset=0", f.ownerTok, nil))
+	page2 := entryIDs(t, f.do(t, http.MethodGet, "/api/user/org/ledger?limit=2&offset=2", f.ownerTok, nil))
+	require.Len(t, page1, 2, "第 1 页满页")
+	require.Len(t, page2, 2, "第 2 页满页")
+	require.Greater(t, page1[1], page2[0], "id 降序跨页连续（不得重叠/跳行）")
+	require.NotEqual(t, page1[0], page2[0], "第 2 页不得与第 1 页重叠")
+
+	// 越过末页 ⇒ 空数组（不是错误、不是 null）。
+	rec := f.do(t, http.MethodGet, "/api/user/org/ledger?limit=2&offset=99", f.ownerTok, nil)
+	require.Equal(t, http.StatusOK, rec.Code, "越过末页必须 200：%s", rec.Body.String())
+	require.Contains(t, rec.Body.String(), `"entries":[]`, "越过末页 ⇒ 空数组（不是 null，也不是错误）")
+
+	// —— transfers：3 行 ⇒ 页 1 = 2 行、页 2 = 1 行（**本页不满 limit = 末页**）——
+	t1 := entryIDs(t, f.do(t, http.MethodGet, "/api/user/org/transfers?limit=2&offset=0", f.ownerTok, nil))
+	t2 := entryIDs(t, f.do(t, http.MethodGet, "/api/user/org/transfers?limit=2&offset=2", f.ownerTok, nil))
+	require.Len(t, t1, 2)
+	require.Len(t, t2, 1, "3 笔转账、limit=2 ⇒ 第 2 页只剩 1 行（本页不满 = 末页）")
+	require.Greater(t, t1[1], t2[0], "id 降序跨页连续")
+
+	// 负数 offset：schema 声明 minimum=0，但服务端仍必须把它归零（不是 500）。
+	neg := entryIDs(t, f.do(t, http.MethodGet, "/api/user/org/ledger?limit=2&offset=-3", f.ownerTok, nil))
+	require.Equal(t, page1, neg, "offset<0 归零（与第 1 页同一结果）")
+}

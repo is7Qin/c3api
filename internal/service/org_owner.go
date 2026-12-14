@@ -117,7 +117,10 @@ func (s *Service) ListOrgAudit(ctx context.Context, orgID int64, limit, offset i
 }
 
 // ListOrgTransfers 转账记录（GET /api/user/org/transfers；id 降序，limit 钳 [1,200]）。
-func (s *Service) ListOrgTransfers(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+//
+// 分页（spec S3.1）：offset 负数归零；**不返回 total**——「本页不满 limit」即末页
+// （与 ledger/audit 同口径）。排序键是唯一列 `id`，跨页不会重复/漏行。
+func (s *Service) ListOrgTransfers(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
 	if orgID <= 0 {
 		return nil, ErrNotFound
 	}
@@ -127,7 +130,10 @@ func (s *Service) ListOrgTransfers(ctx context.Context, orgID int64, limit int) 
 	case limit > orgLedgerMaxLimit:
 		limit = orgLedgerMaxLimit
 	}
-	rows, err := s.store.ListOrgTransferLogs(ctx, orgID, limit)
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.store.ListOrgTransferLogs(ctx, orgID, limit, offset)
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}

@@ -75,6 +75,21 @@ func TestAdminOrganizationsHTTP(t *testing.T) {
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page), "list%s 必须是 {items,total} 信封：%s", q, rec.Body.String())
 	}
 
+	// 超长 search ⇒ 400（org-member-selfservice S3.5）：判据唯一在 service
+	// （`orgSearchMaxRunes = 128` rune，`internal/service/org.go`），handler 只搬运；
+	// oapi-codegen 运行期**不强制** `maxLength`（与 query enum 同款），所以这里必须钉住
+	// 「超长既不是静默截断、也不是 200」。照 roster 的先例（`org_owner_pg_test.go` 的
+	// `strings.Repeat("x", 129)`）。
+	rec = do(http.MethodGet, "/api/admin/organizations?search="+strings.Repeat("x", 128), "")
+	require.Equal(t, http.StatusOK, rec.Code, "128 rune 是上限内（含）：%s", rec.Body.String())
+	rec = do(http.MethodGet, "/api/admin/organizations?search="+strings.Repeat("x", 129), "")
+	require.Equal(t, http.StatusBadRequest, rec.Code, ">128 rune 的 search ⇒ 400（`ILIKE %q%` 无索引，越界拒而不是静默截断）: %s", rec.Body.String())
+	// 反证：上限是 **rune** 不是 byte —— 64 个汉字 = 64 rune / 192 byte ⇒ 必须 200。
+	rec = do(http.MethodGet, "/api/admin/organizations?search="+strings.Repeat("汉", 64), "")
+	require.Equal(t, http.StatusOK, rec.Code, "上限按 rune 计（64 个汉字 = 192 byte 仍合法）: %s", rec.Body.String())
+	rec = do(http.MethodGet, "/api/admin/organizations?search="+strings.Repeat("汉", 129), "")
+	require.Equal(t, http.StatusBadRequest, rec.Code, "129 个汉字 ⇒ 400（rune 计数，不是 byte）: %s", rec.Body.String())
+
 	// ② 创建：200 + 回显；空名 → 400。
 	rec = do(http.MethodPost, "/api/admin/organizations", `{"name":"acme"}`)
 	require.Equal(t, http.StatusOK, rec.Code, "create: %s", rec.Body.String())

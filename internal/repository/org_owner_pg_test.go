@@ -668,3 +668,67 @@ func TestPGOrgLeaveOrgMemberPrimitive(t *testing.T) {
 	_, err = leaveTx(t, outsider.ID)
 	require.ErrorIs(t, err, repository.ErrNotFound)
 }
+
+// TestPGOrgLedgerOffsetPaging S3.1（org-member-selfservice）：台账/转账流水的
+// `limit + offset` **真分页**。
+//
+// 判据（A5）：
+//   - 第 2 页与第 1 页**不重叠**、并集按 id 降序连续（排序键是唯一列 `id` ⇒ 跨页不重复、
+//     不漏行）；
+//   - 越过末页 ⇒ 空结果（不是错误）；**本页不满 limit ⇒ 末页**（契约不带 total 的唯一
+//     末页信号）；
+//   - `offset` 负数与 `limit <= 0` 的兜底在仓储侧也不炸（PG 不认负 OFFSET）；
+//   - transfers 是 ledger 的 kind 子集，同一 offset 语义（同一条 SQL 形态）。
+func TestPGOrgLedgerOffsetPaging(t *testing.T) {
+	ctx := context.Background()
+	f := newPGOrgFunds(t)
+
+	// 造 5 条 admin_credit 流水（id 递增 ⇒ 降序页 = 最新在前）。
+	for i := 0; i < 5; i++ {
+		f.credit(t, 10, nil)
+	}
+	// 再造 3 条转账流水（transfer_in 从个人余额转出，先给 owner 充上个人余额）。
+	f.setPersonalBalance(t, f.owner.ID, 1000)
+	for i := 0; i < 3; i++ {
+		_, err := f.transfer(t, &domain.OrgTransferRequest{
+			OrgID: f.org.ID, ActorID: f.owner.ID, Direction: domain.OrgTransferDirectionIn,
+			AmountMillis: 5, RequestKey: "page-in-" + itoa(i),
+		})
+		require.NoError(t, err)
+	}
+
+	first, err := f.repos.ListOrgBalanceLogs(ctx, f.org.ID, 2, 0)
+	require.NoError(t, err)
+	require.Len(t, first, 2, "第 1 页满页")
+	second, err := f.repos.ListOrgBalanceLogs(ctx, f.org.ID, 2, 2)
+	require.NoError(t, err)
+	require.Len(t, second, 2, "第 2 页满页")
+	require.NotEqual(t, first[0].ID, second[0].ID, "第 2 页不得与第 1 页重叠")
+	require.NotEqual(t, first[1].ID, second[0].ID)
+	require.Greater(t, first[1].ID, second[0].ID, "id 降序跨页连续（无重复/漏行）")
+
+	// 末页信号：全量 8 行，limit=2 的第 4 页恰好满页、第 5 页空。
+	last, err := f.repos.ListOrgBalanceLogs(ctx, f.org.ID, 2, 6)
+	require.NoError(t, err)
+	require.Len(t, last, 2, "第 4 页（offset=6）恰满")
+	beyond, err := f.repos.ListOrgBalanceLogs(ctx, f.org.ID, 2, 8)
+	require.NoError(t, err)
+	require.Empty(t, beyond, "越过末页 ⇒ 空结果（不是错误）")
+
+	// 兜底：limit<=0 落到 100、offset<0 归零（PG 对负 OFFSET 直接报错）。
+	def, err := f.repos.ListOrgBalanceLogs(ctx, f.org.ID, 0, -5)
+	require.NoError(t, err)
+	require.Len(t, def, 8, "limit<=0 ⇒ 缺省 100，offset<0 ⇒ 0")
+
+	// transfers：kind 子集（transfer_in/out）同一 offset 语义。
+	tFirst, err := f.repos.ListOrgTransferLogs(ctx, f.org.ID, 2, 0)
+	require.NoError(t, err)
+	require.Len(t, tFirst, 2)
+	tSecond, err := f.repos.ListOrgTransferLogs(ctx, f.org.ID, 2, 2)
+	require.NoError(t, err)
+	require.Len(t, tSecond, 1, "转账共 3 行 ⇒ 第 2 页只剩 1 行（**本页不满 limit = 末页**）")
+	require.Greater(t, tFirst[1].ID, tSecond[0].ID, "id 降序跨页连续")
+	tBeyond, err := f.repos.ListOrgTransferLogs(ctx, f.org.ID, 2, 3)
+	require.NoError(t, err)
+	require.Empty(t, tBeyond)
+}

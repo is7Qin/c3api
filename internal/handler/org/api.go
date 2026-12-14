@@ -291,17 +291,20 @@ func (h *API) PostUserOrgInvitesIdResend(w http.ResponseWriter, r *http.Request,
 	httpface.WriteJSON(w, http.StatusOK, OrgInviteCreated{Invite: toAPIOrgInvite(inv), EmailSent: sent})
 }
 
-// GetUserOrgTransfers 转账记录（transfer_in/transfer_out 的 org 流水）。
+// GetUserOrgTransfers 转账记录（transfer_in/transfer_out 的 org 流水；limit/offset 分页）。
 func (h *API) GetUserOrgTransfers(w http.ResponseWriter, r *http.Request, params GetUserOrgTransfersParams) {
 	orgID, _, ok := scope(w, r)
 	if !ok {
 		return
 	}
-	limit := 0
+	limit, offset := 0, 0
 	if params.Limit != nil {
 		limit = *params.Limit
 	}
-	rows, err := h.svc.ListOrgTransfers(r.Context(), orgID, limit)
+	if params.Offset != nil {
+		offset = *params.Offset
+	}
+	rows, err := h.svc.ListOrgTransfers(r.Context(), orgID, limit, offset)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -350,17 +353,21 @@ func (h *API) PostUserOrgTransfers(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GetUserOrgLedger 组织资金台账（id 降序，limit 默认 100/上限 200 在 service 钳）。
+// GetUserOrgLedger 组织资金台账（id 降序，limit 默认 100/上限 200 在 service 钳；
+// offset 缺省 0，「本页不满 limit」即末页）。
 func (h *API) GetUserOrgLedger(w http.ResponseWriter, r *http.Request, params GetUserOrgLedgerParams) {
 	orgID, _, ok := scope(w, r)
 	if !ok {
 		return
 	}
-	limit := 0
+	limit, offset := 0, 0
 	if params.Limit != nil {
 		limit = *params.Limit
 	}
-	rows, err := h.svc.ListOrgLedger(r.Context(), orgID, limit)
+	if params.Offset != nil {
+		offset = *params.Offset
+	}
+	rows, err := h.svc.ListOrgLedger(r.Context(), orgID, limit, offset)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return

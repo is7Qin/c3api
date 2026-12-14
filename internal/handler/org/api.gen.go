@@ -586,6 +586,9 @@ type GetUserOrgAuditParams struct {
 // GetUserOrgLedgerParams defines parameters for GetUserOrgLedger.
 type GetUserOrgLedgerParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Offset 跳过行数（缺省 0；负数归零）。响应仍是数组、**不带 total**：「本页不满 limit」 即末页信号（与 `/api/user/org/audit` 同口径）。
+	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
 // GetUserOrgMembersParams defines parameters for GetUserOrgMembers.
@@ -598,6 +601,9 @@ type GetUserOrgMembersParams struct {
 // GetUserOrgTransfersParams defines parameters for GetUserOrgTransfers.
 type GetUserOrgTransfersParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Offset 跳过行数（缺省 0；负数归零）。**响应仍是数组、不带 total**（与 audit 同口径）： 「本页不满 limit」即末页信号——翻页回看的语义下为一个 O(流水行数) 的 COUNT 再加一次扫描不值得。
+	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
 // GetUserOrgUsageParams defines parameters for GetUserOrgUsage.
@@ -650,7 +656,7 @@ type ServerInterface interface {
 	// 重发邀请（owner）：复用同一 pending 行，刷新 token/expires_at
 	// (POST /api/user/org/invites/{id}/resend)
 	PostUserOrgInvitesIdResend(w http.ResponseWriter, r *http.Request, id int64)
-	// 组织资金台账（owner；id 降序，最多 200 行）
+	// 组织资金台账（owner；id 降序，最多 200 行，offset 分页）
 	// (GET /api/user/org/ledger)
 	GetUserOrgLedger(w http.ResponseWriter, r *http.Request, params GetUserOrgLedgerParams)
 	// 成员 roster（owner）：分页只读额度计数器（O(成员)，**不含任何用量聚合**）
@@ -728,7 +734,7 @@ func (_ Unimplemented) PostUserOrgInvitesIdResend(w http.ResponseWriter, r *http
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 组织资金台账（owner；id 降序，最多 200 行）
+// 组织资金台账（owner；id 降序，最多 200 行，offset 分页）
 // (GET /api/user/org/ledger)
 func (_ Unimplemented) GetUserOrgLedger(w http.ResponseWriter, r *http.Request, params GetUserOrgLedgerParams) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -954,6 +960,14 @@ func (siw *ServerInterfaceWrapper) GetUserOrgLedger(w http.ResponseWriter, r *ht
 		return
 	}
 
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetUserOrgLedger(w, r, params)
 	}))
@@ -1110,6 +1124,14 @@ func (siw *ServerInterfaceWrapper) GetUserOrgTransfers(w http.ResponseWriter, r 
 	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
 	if err != nil {
 		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
 		return
 	}
 

@@ -156,8 +156,13 @@ func (s *Service) orgWalletWrite(ctx context.Context, orgID, amount int64, reque
 	return wallet, duplicated, nil
 }
 
-// ListOrgLedger 组织资金台账（GET /organizations/{id}/ledger；id 降序）。
-func (s *Service) ListOrgLedger(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+// ListOrgLedger 组织资金台账（GET /organizations/{id}/ledger 与
+// GET /api/user/org/ledger 的**同一实现**；id 降序）。
+//
+// 分页（spec org-member-selfservice S3.1）：limit 钳 [1,200]（缺省 100）、offset 负数
+// 归零。**不返回 total**，「本页不满 limit」即末页信号（与 `ListOrgAudit` 同口径：
+// 翻页回看不需要 O(流水行数) 的 COUNT）。
+func (s *Service) ListOrgLedger(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
 	if _, err := s.organizationLive(ctx, orgID); err != nil {
 		return nil, err
 	}
@@ -167,7 +172,10 @@ func (s *Service) ListOrgLedger(ctx context.Context, orgID int64, limit int) ([]
 	case limit > orgLedgerMaxLimit:
 		limit = orgLedgerMaxLimit
 	}
-	rows, err := s.store.ListOrgBalanceLogs(ctx, orgID, limit)
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.store.ListOrgBalanceLogs(ctx, orgID, limit, offset)
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}

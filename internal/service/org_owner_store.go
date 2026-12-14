@@ -29,8 +29,8 @@ type OrgOwnerStore interface {
 	// ListOrgAudit 组织操作审计当前页（本组织、id DESC、分页；字段 = 既有列——
 	// org-admin-completeness S3）。
 	ListOrgAudit(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgAuditEntry, error)
-	// ListOrgTransferLogs 转账流水（transfer_in/transfer_out，id 降序）。
-	ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error)
+	// ListOrgTransferLogs 转账流水（transfer_in/transfer_out，id 降序，limit/offset 分页）。
+	ListOrgTransferLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error)
 	// GetMyOrgMembership 成员本人面（只回自己的付款/额度事实；无组织 → ErrNotFound）。
 	GetMyOrgMembership(ctx context.Context, userID int64) (*domain.MyOrgMembership, error)
 	// ActiveOrgMembership 当前用户的 active 成员资格**带 org_id**（成员自退的前置读）。

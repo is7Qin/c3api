@@ -1197,9 +1197,16 @@ paths:
     get:
       operationId: GetOrganizationsIdLedger
       tags: [organizations]
-      summary: 组织资金台账（platform_admin；id 降序，最多 200 行）
+      summary: 组织资金台账（platform_admin；id 降序，最多 200 行，offset 分页）
       parameters:
         - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - name: offset
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, default: 0 }
+          description: >-
+            跳过行数（缺省 0；负数归零）。响应仍是数组、**不带 total**：「本页不满 limit」
+            即末页信号（与 owner 面 `/api/user/org/ledger` 同口径、同一 service 实现）。
       responses:
         '200':
           description: 资金流水（含 settle_arrears 欠款行与 budget_reset 审计行）
@@ -2818,6 +2825,14 @@ paths:
       summary: 转账记录（owner）：org_balance_logs 里 transfer_in/transfer_out 的行（id 降序）
       parameters:
         - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - name: offset
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, default: 0 }
+          description: >-
+            跳过行数（缺省 0；负数归零）。**响应仍是数组、不带 total**（与 audit 同口径）：
+            「本页不满 limit」即末页信号——翻页回看的语义下为一个 O(流水行数) 的 COUNT
+            再加一次扫描不值得。
       responses:
         '200':
           description: 转账流水
@@ -2855,9 +2870,16 @@ paths:
     get:
       operationId: GetUserOrgLedger
       tags: [org]
-      summary: 组织资金台账（owner；id 降序，最多 200 行）
+      summary: 组织资金台账（owner；id 降序，最多 200 行，offset 分页）
       parameters:
         - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - name: offset
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, default: 0 }
+          description: >-
+            跳过行数（缺省 0；负数归零）。响应仍是数组、**不带 total**：「本页不满 limit」
+            即末页信号（与 `/api/user/org/audit` 同口径）。
       responses:
         '200':
           description: 资金流水（含 settle_arrears 欠款行与转账/重置审计行）

@@ -31,7 +31,7 @@ func (f *fakeStore) ListOrgAudit(ctx context.Context, orgID int64, limit, offset
 	return nil, nil
 }
 
-func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit int) ([]*domain.OrgBalanceLog, error) {
+func (f *fakeStore) ListOrgTransferLogs(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgBalanceLog, error) {
 	return nil, nil
 }
 
