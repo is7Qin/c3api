@@ -238,3 +238,65 @@ describe('A12 用户台 owner 管理面（全部可达 + 幂等键换代接线�
     assert.ok(ownerBlock.includes('<MembersSection />'), 'owner 面必须在 isOwner 分支内')
   })
 })
+
+// A11（spec org-member-selfservice S4）：成员自退入口的**源码形状**面（渲染面与「退出后
+// 回空态」由 Playwright 验；web 无 jsdom，这里钉住「role==='member' 才渲染 / owner 分支
+// 不存在」+ 危险操作二次确认 + 成功失效 membership/summary）。
+describe('A11 成员自退：role===\'member\' 才渲染退出按钮（owner 不见）', () => {
+  const CLIENT = read('../lib/api/client.ts')
+  const cardStart = OWNER.indexOf('function MemberBudgetCard(')
+  const cardEnd = OWNER.indexOf('// OwnerOverview')
+  const card = OWNER.slice(cardStart, cardEnd)
+  const gate = card.indexOf("me.role === 'member' && (")
+
+  it('退出入口完全落在 me.role === \'member\' 分支内（owner 可见部分零退出入口）', () => {
+    assert.ok(cardStart > 0 && cardEnd > cardStart, 'MemberBudgetCard / OwnerOverview 锚点必须存在（改名会让本门禁失效）')
+    assert.ok(gate > 0, "退出入口必须由 me.role === 'member' 守卫（owner 不显示——服务端 409，无转让命令）")
+    assert.equal((OWNER.match(/me\.role === 'member'/g) ?? []).length, 1, "me.role === 'member' 分支只允许一个（退出入口唯一）")
+    // 渲染面（JSX 前缀）不得含任何退出入口——mutation 定义在组件顶部（owner 也会构造但永不触发，
+    // 不渲染也不发请求），判据看的是「gate 之前渲染了什么」。
+    const jsxStart = card.indexOf('  return (')
+    assert.ok(jsxStart > 0 && jsxStart < gate, 'MemberBudgetCard 的 return 锚点必须在 gate 之前')
+    const beforeGateJsx = card.slice(jsxStart, gate)
+    assert.ok(!beforeGateJsx.includes('user.organization.leave.'), 'owner/非成员可见 JSX 不得出现退出文案')
+    assert.ok(!beforeGateJsx.includes('leaveMut.mutate'), 'owner/非成员可见 JSX 不得绑定退出请求')
+    const memberBlock = card.slice(gate)
+    assert.match(memberBlock, /t\('user\.organization\.leave\.button'\)/, '成员分支必须渲染退出按钮')
+    assert.match(memberBlock, /leaveMut\.mutate\(\)/, '成员分支的确认按钮必须接 leaveMut（端点见下方 mutationFn 断言）')
+    // owner 分支不存在：既有 isOwner 块（owner 管理面）里不得有退出入口
+    const ownerBlock = OWNER.slice(OWNER.indexOf('{isOwner && ('), OWNER.indexOf('// MemberBudgetCard'))
+    assert.ok(!ownerBlock.includes('leaveMyOrganization') && !ownerBlock.includes('user.organization.leave.'), 'owner 分支不得存在退出入口')
+  })
+
+  it('危险操作：destructive 按钮 + 二次确认 Dialog（说明个人余额付款、历史保留）', () => {
+    assert.match(card, /<Button\s+variant="destructive"\s+size="sm"[\s\S]{0,200}t\('user\.organization\.leave\.button'\)/,
+      '退出触发按钮必须是 destructive')
+    assert.match(card, /t\('user\.organization\.leave\.title'\)/)
+    assert.match(card, /t\('user\.organization\.leave\.desc'\)/, '二次确认必须说明后果（由个人余额付款、历史保留）')
+    assert.match(card, /<Dialog open=\{leaveOpen\}/, '必须有二次确认 Dialog（不是点一下就走）')
+    assert.match(
+      card,
+      /<Button variant="destructive" data-od-id="user-org-leave-confirm" onClick=\{\(\) => leaveMut\.mutate\(\)\} disabled=\{leaveMut\.isPending\}>\s*\{leaveMut\.isPending \? t\('common\.saving'\) : t\('user\.organization\.leave\.confirm'\)\}/,
+      '确认按钮必须 destructive 且走 leaveMut',
+    )
+    assert.match(card, /\{leaveMut\.isError && <p className="text-sm text-destructive">\{errMsg\(leaveMut\.error\)\}<\/p>\}/,
+      '失败必须行内展示（409/404 的原始信息不吞）')
+  })
+
+  it('成功后失效 membership/summary 前缀键 ⇒ 页面回落到无组织空态（/me/org 404 分支仍在）', () => {
+    const mutStart = card.indexOf('const leaveMut = useMutation({')
+    const mutEnd = card.indexOf('\n  })\n', mutStart)
+    assert.ok(mutStart > 0 && mutEnd > mutStart, 'leaveMut 锚点必须存在')
+    const mut = card.slice(mutStart, mutEnd)
+    assert.match(mut, /mutationFn: \(\) => userApi\.leaveMyOrganization\(\)/)
+    assert.match(mut, /qc\.invalidateQueries\(\{ queryKey: \['user', 'me', 'org'\] \}\)/, '成功必须失效成员资格')
+    assert.match(mut, /qc\.invalidateQueries\(\{ queryKey: \['user', 'org'\] \}\)/, '成功必须失效 owner 面前缀键')
+    assert.match(mut, /t\('user\.organization\.leave\.done'\)/)
+    // client 端点：POST /api/user/me/org/leave（identity-only；回执 OrgMemberRemoval）
+    assert.match(CLIENT, /leaveMyOrganization = \(\) =>\s*this\.request<components\['schemas'\]\['OrgMemberRemoval'\]>\('\/me\/org\/leave', \{ method: 'POST' \}\)/)
+    // 空态回落面：/me/org 404 的「未加入任何组织」分支仍是页面的空态实现（退出后即命中）
+    assert.match(OWNER, /if \(isNotFound\(meQ\.error\)\)/)
+    assert.match(OWNER, /t\('user\.organization\.emptyTitle'\)/)
+    assert.match(OWNER, /t\('user\.organization\.create\.button'\)/)
+  })
+})

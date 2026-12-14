@@ -2711,6 +2711,14 @@ export default {
         "saved": "组织已改名",
         "failed": "改名失败"
       },
+      "leave": {
+        "button": "退出组织",
+        "title": "确认退出该组织？",
+        "desc": "退出后你的请求改由个人余额付款；历史用量与组织流水记录保留。",
+        "confirm": "退出组织",
+        "done": "已退出组织",
+        "failed": "退出组织失败"
+      },
       "members": {
         "title": "成员",
         "count": "共 {{count}} 名 active 成员",

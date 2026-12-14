@@ -15,7 +15,9 @@
 //     （改名 Dialog）+ 对账 + 用量（窗口天数由 capabilities 的 max_days 派生 —— K17
 //     不写死天数）+ **成员表**（`q` 搜索 + 分页 + 行操作）+ **邀请**（列表/新建/撤回/重发）
 //     + **转账**（Dialog）+ **流水** + **审计**。
-//   - 非 owner（成员）仍**只见自己的卡**（K10 可见性不变）。
+//   - 非 owner（成员）仍**只见自己的卡**（K10 可见性不变），并多一个**退出组织**入口
+//     （S2：仅 `role==='member'` 渲染；owner 不能退出，服务端 409）；退出成功后失效成员
+//     资格 ⇒ 页面回落到无组织空态。
 //
 // 三条容易写错的判据都在 `lib/org-owner.ts`（有 node --test 用例）：
 //   ① **转账 `request_key` 换代**：同载荷重试复用、方向/金额/目标/memo 任一变更换新 key
@@ -37,7 +39,7 @@
 
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Building2, Gauge, History, Mail, Pencil, Plus, ReceiptText, Scale, Send, Trash2, UserRoundCog, X } from 'lucide-react'
+import { Building2, Gauge, History, LogOut, Mail, Pencil, Plus, ReceiptText, Scale, Send, Trash2, UserRoundCog, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { ApiError, userApi } from '@/lib/api/client'
@@ -250,9 +252,10 @@ export default function UserOrganization() {
   )
 }
 
-// MemberBudgetCard 本人额度卡（进度条；`limit==0` = 不限）。
+// MemberBudgetCard 本人额度卡（进度条；`limit==0` = 不限）+ 普通成员的**退出组织**入口。
 function MemberBudgetCard({ me }: { me: MyOrgMembership }) {
   const { t } = useTranslation()
+  const qc = useQueryClient()
   const budget = {
     limitMillis: me.spend_limit_millis ?? 0,
     usedMillis: me.spend_used_millis ?? 0,
@@ -260,6 +263,23 @@ function MemberBudgetCard({ me }: { me: MyOrgMembership }) {
   const state = orgBudgetState(budget)
   const percent = orgBudgetPercent(budget)
   const remaining = orgBudgetRemaining(budget)
+
+  // 成员自退（S2，identity-only）：危险操作 ⇒ 二次确认（Dialog 里说明后果）。
+  // 成功 ⇒ 失效成员资格与 owner 面前缀键 ⇒ 页面回落到「未加入任何组织」空态。
+  const [leaveOpen, setLeaveOpen] = useState(false)
+  const leaveMut = useMutation({
+    mutationFn: () => userApi.leaveMyOrganization(),
+    onSuccess: () => {
+      toast.add({ title: t('user.organization.leave.done'), type: 'success' })
+      setLeaveOpen(false)
+      void qc.invalidateQueries({ queryKey: ['user', 'me', 'org'] })
+      void qc.invalidateQueries({ queryKey: ['user', 'org'] })
+    },
+    onError: (err: unknown) => {
+      toast.add({ title: t('user.organization.leave.failed'), description: errMsg(err), type: 'error' })
+    },
+  })
+
   return (
     <Card>
       <CardHeader>
@@ -323,6 +343,38 @@ function MemberBudgetCard({ me }: { me: MyOrgMembership }) {
             {me.fallback_personal ? t('user.organization.on') : t('user.organization.off')}
           </Badge>
         </div>
+
+        {/* 退出组织（S2）：**仅普通成员**渲染——owner 不能退出（服务端 409；所有权转让另立单）。
+            危险操作 ⇒ 二次确认，文案说明「退出后由个人余额付款、历史保留」。 */}
+        {me.role === 'member' && (
+          <div className="space-y-2 border-t border-destructive/25 pt-3">
+            <Button
+              variant="destructive"
+              size="sm"
+              data-od-id="user-org-leave"
+              onClick={() => { leaveMut.reset(); setLeaveOpen(true) }}
+            >
+              <LogOut /> {t('user.organization.leave.button')}
+            </Button>
+            <Dialog open={leaveOpen} onOpenChange={o => { if (!o && !leaveMut.isPending) setLeaveOpen(false) }}>
+              <DialogContent className="sm:max-w-sm">
+                <DialogHeader>
+                  <DialogTitle>{t('user.organization.leave.title')}</DialogTitle>
+                  <DialogDescription>{t('user.organization.leave.desc')}</DialogDescription>
+                </DialogHeader>
+                {leaveMut.isError && <p className="text-sm text-destructive">{errMsg(leaveMut.error)}</p>}
+                <DialogFooter>
+                  <Button variant="outline" onClick={() => setLeaveOpen(false)} disabled={leaveMut.isPending}>
+                    {t('common.cancel')}
+                  </Button>
+                  <Button variant="destructive" data-od-id="user-org-leave-confirm" onClick={() => leaveMut.mutate()} disabled={leaveMut.isPending}>
+                    {leaveMut.isPending ? t('common.saving') : t('user.organization.leave.confirm')}
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          </div>
+        )}
       </CardContent>
     </Card>
   )

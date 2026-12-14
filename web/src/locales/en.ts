@@ -2711,6 +2711,14 @@ export default {
         "saved": "Organization renamed",
         "failed": "Failed to rename organization"
       },
+      "leave": {
+        "button": "Leave organization",
+        "title": "Leave this organization?",
+        "desc": "After you leave, your requests are billed to your personal balance again. Your past usage and the organization's ledger history are kept.",
+        "confirm": "Leave",
+        "done": "You left the organization",
+        "failed": "Failed to leave the organization"
+      },
       "members": {
         "title": "Members",
         "count": "{{count}} active members",
