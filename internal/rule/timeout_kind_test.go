@@ -52,7 +52,7 @@ func TestSeedTimeoutRule(t *testing.T) {
 			break
 		}
 	}
-	require.True(t, found, "seed-timeout 必须存在（种子共 6 条）")
+	require.True(t, found, "seed-timeout 必须存在（种子共 7 条）")
 	require.Equal(t, 18, seed.Priority, "priority 18：排在 seed-5xx(20)/seed-network(25) 之前")
 	require.True(t, seed.Enabled)
 	require.NotNil(t, seed.When.Kind)
@@ -84,5 +84,5 @@ func TestSeedTimeoutRule(t *testing.T) {
 
 	// 种子幂等：重载不重复写。
 	require.NoError(t, e.Reload(context.Background()))
-	require.Equal(t, int64(6), mustCountAny(t, st), "种子总数 6 条")
+	require.Equal(t, int64(7), mustCountAny(t, st), "种子总数 7 条")
 }

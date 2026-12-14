@@ -490,8 +490,9 @@
     `streamTruncated.Error()` 是**唯一**外壳组装点。`reason` 只落进程日志
     （`upstream ws closed before terminal` + `ws_close_code`/`ws_close_reason`），
     **永不**进 error/health message——否则 `error_message_contains: "overload"` 的
-    `seed-5xx-503-overload`（全透不惩罚）会把上游文案当策略输入，10m 冷却静默消失、
-    客户端还会拿到原文。要按码加重惩罚请在控制台加规则。
+    `seed-5xx-503-overload`（p16，5xx 侧全透不惩罚，免 10m）与
+    `seed-network-overload`（p17，network 侧 502/归一不惩罚，免 5s）都会把上游文案当
+    策略输入、冷却静默消失，p16 还会把客户端文案退化成原文。要按码加重惩罚请在控制台加规则。
     `streamTruncated.content/code` 字段名不可改：`statusOf` 有按字段名 `StatusCode`
     的反射兜底，改成 StatusCode 会让关闭码被当成 HTTP 状态。
   - **in-band 错误码 ⇒ 码表状态（两族：输入内容族 4xx / 配额族 429）**（spec
@@ -636,11 +637,14 @@
       原文）——无心跳/未提交形态落 **HTTP 错误面**（502 + 规则归一文案，截断原文进
       `err_logs.error_message`）；已被网关心跳提交的形态只写**一组** SSE 错误帧。上游注释帧在
       hold 期不再逐字转发，改写为网关心跳 `: keepalive`（`pkg/sserelay` 的 `Heartbeat()`）。
-    - **冷却口径漂移（登记）**：in-band 未知码载荷由 `5xx|upstream_responded`（10m）改落
-      `seed-network`（5s）⇒ **overload 文案从「pass 规则不罚」变成 5s 冷却**
-      （`internal/rule/engine.go:349-355` 的「已提交与未提交两条路径都能命中」注释随之过期；
-      spec §10 禁改 `internal/rule`，登记为后续切片：改注释或给 pass 规则加 network 条件）。
-      零内容截断仍落 `seed-5xx` 10m、预算仍 `seed-timeout` 10m（不变）。
+    - **冷却口径（已由 `seed-network-overload` 修复）**：in-band 未知码载荷由
+      `5xx|upstream_responded`（10m）改落 `seed-network`（5s）后，overload 文案一度从
+      「pass 规则不罚」变成 5s 冷却；新增 `seed-network-overload`（p17，`kind=network` +
+      `error_message_contains="overload"`，无 `throttle`/`fail_account`）使其恢复不冷却，
+      并保留 502/"Upstream request failed" 归一文案（`Then` 与 `seed-network` 逐字段相同，
+      客户端面不变）。**非 overload 的 network 失败仍 5s**；变化面 = 所有落 `kind=network`
+      且文案含 overload 的车道（Responses pre-delivery / chat / Anthropic 未提交 in-band
+      载荷 / codex WS 等）。零内容截断仍落 `seed-5xx` 10m、预算仍 `seed-timeout` 10m（不变）。
     - 已知限制（不修）：换号后 `x-c3api-upstream-transport` 保持失败尝试的值（已提交改不了头）。
     - **测试夹具与防御分支登记（W4/M4/M6）**：
       - **W4（`errs:0` 夹具弱断言，登记不改）**：codex 夹具的 errlog worker 按 20ms 周期

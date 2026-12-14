@@ -347,24 +347,31 @@ func (e *RuleEngine) Reload(ctx context.Context) error {
 //	seed-429（p10）      kind=429   → throttle(account, retry_after, use_reset) + ResponseCode nil(透429) + CustomMessage "rate limited"（码透文不透；ResetAt 缺失回落 30s 默认）
 //	seed-4xx-400（p15）  kind=4xx + http_status=400 → ResponseCode nil + CustomMessage nil（400 全透；其余 4xx 默认归一 502——无规则即归一；直插 store，其 Then{} 与用户规则 Then{} 全透语义等价）
 //	seed-5xx-503-overload（p16）kind=5xx + error_message_contains="overload"（小写敏感）→ ResponseCode nil +
-//	                    CustomMessage nil（overload 全透——码/文原样过，不惩罚不归一；非过载文案落回 seed-5xx 归一）
+//	                    CustomMessage nil（5xx 侧 overload 全透——码/文原样过，不惩罚不归一；非过载文案落回 seed-5xx 归一）
 //	                    不要求 http_status=503 的原因：已提交的流内失败按规范 §3.1 不合成状态码
 //	                    （status_code=0 ⇒ 规则事件 HTTPStatus 恒 nil），旧版「kind+503+overload」
 //	                    对已提交流永远不命中，于是上游过载被 seed-5xx 罚 10 分钟；改后只按
-//	                    类别+文案匹配，已提交与未提交两条路径都能命中。
+//	                    类别+文案匹配并**按 kind 分述**：已提交 5xx+overload 由本条全透；
+//	                    未提交的零状态 network+overload（zeroStatusFailureClass 归 network）
+//	                    由下面 p17 归一不罚——两条路径都命中，但文案形态各自沿用既有行为。
+//	seed-network-overload（p17）kind=network + error_message_contains="overload"（小写敏感）→
+//	                    ResponseCode 502 + CustomMessage "Upstream request failed"（无 throttle/fail_account
+//	                    ⇒ punish=false、不投递 MarkResult、不冷却；客户端面与 seed-network 逐字段相同）。
+//	                    匹配面是规则层的 kind+文案，覆盖所有落 network 且文案含 overload 的失败
+//	                    （未提交 in-band 载荷 / pre-delivery / codex WS 等）；非 overload 仍落 seed-network 5s。
 //	seed-timeout（p18）   kind=timeout → throttle(account, open, 10m) + 502/"Upstream request failed"
 //	                     （上游预算内零产出；**不带 http_status 条件**——已提交的流内失败
 //	                     按 §3.1 不合成状态码（status_code=0），带 status 条件永不命中）
 //	seed-5xx（p20）      kind=5xx   → throttle(account, open, 10m) + 502/"Upstream request failed"（归一）
 //	seed-network（p25）  kind=network → throttle(account, open, 5s) + 502/"Upstream request failed"
-//	                       （连接级独立类型——原连接级 5s 语义，不吃 10m）
+//	                       （连接级独立类型——原连接级 5s 语义，不吃 10m；overload 文案先被 p17 命中）
 //
 // 恢复无种子规则：RuntimeHealth 探针（OPEN/RETRY_AFTER 到期 → PROBING → 探测
 // 成功 READY）是唯一恢复路径，成功事件不再驱动状态机。
 //
 // 多实例种子幂等（设计文档 §1.5 / R2）：两实例同时空表启动 → 双双进入本方法，
 // name/priority 唯一约束（ent schema 已有）保证只有一个实例的插入成功；失败方
-// 收到 ErrConflict——忽略继续（各实例插入同一份种子，并集收敛为完整五份，
+// 收到 ErrConflict——忽略继续（各实例插入同一份种子，并集收敛为完整七份，
 // Reload 随后重列规则集）。不做 SELECT 后再插的"先查后写"（查与写之间仍有
 // 竞态窗口，唯一约束兜底才是治本）。
 func (e *RuleEngine) seedRules(ctx context.Context) error {
@@ -395,6 +402,14 @@ func (e *RuleEngine) seedRules(ctx context.Context) error {
 			Name: "seed-5xx-503-overload", Enabled: true, Priority: 16,
 			When: domain.RuleWhen{Kind: new("5xx"), ErrorMessageContains: new("overload")},
 			Then: domain.RuleThen{}, // 过载全透：码/文原样过，不惩罚不归一
+		},
+		{
+			// network+overload（零状态未提交的 in-band 过载载荷）：与 5xx 侧 p16 同策略
+			// （过载不是账号坏）但保留归一文案——ResponseCode/CustomMessage 与 seed-network
+			// 逐字段相同，故客户端面不变；无 Throttle/FailAccount ⇒ punish=false、不冷却。
+			Name: "seed-network-overload", Enabled: true, Priority: 17,
+			When: domain.RuleWhen{Kind: new("network"), ErrorMessageContains: new("overload")},
+			Then: domain.RuleThen{ResponseCode: new(502), CustomMessage: new("Upstream request failed")},
 		},
 		{
 			// 上游预算内零产出：冷却 10m（与 5xx 同档）。不带 http_status 条件——

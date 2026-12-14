@@ -32,6 +32,12 @@ scheduler 等既有 `rule.Kind*` 引用点零改动。
 - **channel 有界，满了丢弃并计数**：规则引擎不允许阻塞请求热路径。
 - **typed 动作**：`Throttle → RuntimeHealth`、`FailAccount → latch + CAS`。不要在动作里直接写库。
 - **动作的落库走 `PersistFunc`**（`internal/rulepersist` 提供实现），本包不 import repository。
+- **种子表唯一在 `engine.go:347-367`（`seedRules` 文档注释，实现同函数）**：仅在规则表**为空**时播种
+  （`seedRules` 首行 `n>0` 早退——不覆盖已有非空规则表，已部署升级需管理员新增规则或清空规则表重播）；
+  7 条种子优先级 `10/15/16/17/18/20/25`，p17 `seed-network-overload`（`kind=network` +
+  `error_message_contains="overload"`，`Then` 502/"Upstream request failed"、无 `Throttle`/`FailAccount`
+  ⇒ `punish=false`）是 pass 种子——network 侧过载不冷却、保留归一文案。改种子必须同步该注释、
+  `rule_test.go` 的种子清单断言与 `docs/admin-api.md` 种子规则段。
 - **`Kind` 的失败桶语义**：`CountFailureGE` / `RatioFailureGE` 是"非 ok 非 429"（5xx/network/4xx 并入）。
 
 ## 验证

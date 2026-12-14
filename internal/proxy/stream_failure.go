@@ -116,8 +116,9 @@ func classifyTruncation(content bool) streamFailure {
 // 只取码不写日志——debug 痕迹照旧只由车道侧的 truncationOf 产生。
 //
 // reason 只落进程日志（debug 面）：它是上游可控文本，进 error/health message 会
-// 让 `error_message_contains: "overload"` 之类的规则把上游文案当策略输入
-// （seed-5xx-503-overload 全透 ⇒ 10m 冷却静默消失，客户端还会拿到原文）。
+// 让 `error_message_contains: "overload"` 之类的规则把上游文案当策略输入——
+// seed-5xx-503-overload（p16，5xx 侧全透 ⇒ 10m 冷却静默消失，客户端还会拿到原文）
+// 与 seed-network-overload（p17，network 侧归一不罚 ⇒ 5s 冷却静默消失）都会被触发。
 func truncationCause(cause error, content bool, log *logx.Logger) *streamTruncated {
 	code, reason, ok := sdkbridge.WSCloseBeforeTerminal(cause)
 	if !ok {
