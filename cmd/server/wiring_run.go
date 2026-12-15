@@ -89,6 +89,10 @@ var workerOrder = []workerSlot{
 	{name: "quotaW"},
 	{name: "pricingSync"},
 	{name: "retention"},
+	// tempReclaim 孤儿授信回收（spec temp-grant-reclaim 切片 C）：与 retention 同段
+	// 的周期扫表 worker，紧跟 retention 登记 ⇒ 停机时**先于** retention 停（只置 0
+	// 不删行，先停无害）；billing 关闭时合法缺席（无授信面就没有孤儿行）。
+	{name: "tempReclaim", skipWhen: func(c *config.Config) bool { return !c.Billing.Enabled }},
 	{name: "statsAgg"},
 	{name: "qualityFlowOwner"},
 	{name: "qualitySync"},
@@ -313,6 +317,10 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	if bl.orgFundLoader != nil {
 		orgFundLoaderWorker = bl.orgFundLoader
 	}
+	var tempReclaimWorker worker.Worker
+	if bl.tempReclaim != nil {
+		tempReclaimWorker = bl.tempReclaim
+	}
 	// health 启动适配：真 probe 在 Start 期一次性交接（位置与 Name 不变——
 	// 注册序=反序排空语义与 worker_order_test 的 ident 断言依赖）。
 	healthW := healthWorker{h: runtimeHealth, probe: probe}
@@ -393,6 +401,9 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	}
 	if orgFundLoaderWorker != nil {
 		byName["orgFundLoader"] = orgFundLoaderWorker
+	}
+	if tempReclaimWorker != nil {
+		byName["tempReclaim"] = tempReclaimWorker
 	}
 	if supplierViewLoader != nil {
 		byName["supplierViewLoader"] = supplierViewLoader

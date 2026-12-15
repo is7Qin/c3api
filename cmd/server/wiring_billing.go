@@ -54,6 +54,9 @@ import (
 var (
 	_ service.MailEnqueuer    = (*service.MailWorker)(nil)
 	_ service.CooldownClearer = (*notification.Cooldown)(nil)
+	// 孤儿授信回收端口（spec temp-grant-reclaim 切片 C）：生产实现就是仓储门面
+	// （billing 不 import repository ⇒ 断言只能在装配点，同上面两条）。
+	_ billing.TempBalanceReclaimer = (*repository.Repository)(nil)
 )
 
 type billingFace struct {
@@ -68,6 +71,10 @@ type billingFace struct {
 	// K6）：独立 goroutine + 独立 atomic.Pointer，10s 周期 + KindMultipliers kick。
 	// billing 关闭时为 nil（资金域不存在）。
 	orgFundLoader *billing.OrgFundLoader
+	// tempReclaim 孤儿授信回收 worker（spec temp-grant-reclaim 切片 C）：周期把
+	// 「已过期且正额」的 temp_balances 行置 0（0022 部分索引的规模保险；不删行/
+	// 不碰负额/永久/未过期）。billing 关闭时为 nil（无授信面就没有孤儿行）。
+	tempReclaim *billing.TempReclaimWorker
 	// invBalances 接口声明而非具体类型：billing 关闭时保持 nil 接口（非 typed
 	// nil）。若用 *billing.Balances 声明，关闭时接口 = (*Balances)(nil)，类型部分
 	// 非 nil → invalidate.reloadAll 的 `!= nil` 检查判 TRUE → Reload 调用 nil
@@ -207,6 +214,10 @@ func newBillingFace(d billingDeps) *billingFace {
 		}
 		// 资金域装载 worker：周期 = 余额刷新周期（10s），独立 goroutine、唯一写者。
 		f.orgFundLoader = billing.NewOrgFundLoader(billBalances, cfg.Billing.BalanceRefreshInterval, log)
+		// 孤儿授信回收 worker：把「已过期且正额」的 temp_balances 行置 0（只置 0、
+		// 不删行）。周期 10min / 单批 5000 是**实现选择**（TempReclaimConfig{} 零值
+		// 回退），不是配置键——本切片不加 settings/TOML 键。
+		f.tempReclaim = billing.NewTempReclaimWorker(billing.TempReclaimConfig{}, repos, log)
 		initCancel()
 	}
 	inv := invalidate.New(invalidate.Config{
