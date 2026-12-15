@@ -13,6 +13,7 @@
 | `drain.go` / `batch_controller.go` | 排空与批次控制 |
 | `balance_warning.go` | `BalanceWarningSink`（余额告警，经 `internal/notification`） |
 | `stats.go` / `image_usage.go` | 统计与图片用量 |
+| `temp_reclaim.go` | `TempReclaimWorker`（孤儿授信回收，`Name()=="temp-reclaim"`）、`TempReclaimConfig`、`TempReclaimStats`、`TempBalanceReclaimer`（窄端口，见「孤儿授信回收」节） |
 
 **扣费落库与请求路径分离**：请求路径只写 `usage_logs` 的出生定态，扣费由本包的游标消费者异步完成。
 
@@ -82,6 +83,80 @@
 `SettleBalanceBatch` / `SettleFefoBatch` 在 `internal/repository/billing_settle.go`：扣减 + `billed`
 标记**同事务原子**（每窗口一次往返）。`runSettleStmt` 的 `marked == batch` 比对守卫 →
 `errConcurrentMark`，堵"锁丢失导致双扣"。计数不齐 ⇒ 整事务回滚重放。
+
+## 孤儿授信回收（temp-reclaim worker，spec temp-grant-reclaim 切片 C）
+
+- **谓词（只置 0，不删行）**：`temp_reclaim.go` 的 `TempReclaimWorker`（`Name()=="temp-reclaim"`；
+  `Start` 启动**立即跑一轮** + 每 10 分钟一圈；每圈**循环**调
+  `TempBalanceReclaimer.ReclaimExpiredTempBalances(ctx, batchLimit)` 直到返回 0——唯一 SQL 在
+  `internal/repository/temp_reclaim.go` 的 `reclaimExpiredTempBalancesSQL`）。它把
+  「`amount > 0 AND expires_at IS NOT NULL AND expires_at < now()`」的行 `SET amount = 0`
+  （`ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED`，调用常量 5000）。**只置 0**：
+  不删行（`COUNT(*)` 不变）、**不碰 `amount <= 0`**（负额是扣减记录，不倒扣）、**不碰
+  `expires_at IS NULL`**（永久）、**不碰未过期行**。`TempBalanceReclaimer` 是窄端口（方向：
+  实现 → 契约），生产实现 `*repository.Repository`，装配点编译期断言在
+  `cmd/server/wiring_billing.go`；`billing` 因此仍不 import `internal/repository`。
+- **不是产品语义，是 0022 索引的规模保险**：到期作废由 FEFO 谓词的 `expires_at > now()` 保证
+  （过期行本来就不可花，请求期快照最多再把它算进可花 ≤ `BalanceRefreshInterval`）；而
+  `tempbalance_active_grant` 的部分索引谓词只有 `amount > 0`（`now()` 不是 immutable）⇒ 过期
+  正额行留在索引里、不提供选择性，只有零化它们索引规模才 ∝ 在用授信行。回收延迟/失败**不影响
+  正确性**，只影响索引规模。
+- **严禁在此清零用户用量/计数器**（那是 v2board 的模型，设计 §7.4 明令禁止）——本 worker 只动
+  `temp_balances.amount` 一个列，不碰 `usage_logs`/`billed`/`overdraft`/用户余额/组织余额/钱包
+  快照。
+- **周期 10 分钟 / 单批 5000 是「实现选择」不是配置契约**：`TempReclaimConfig{Interval,
+  BatchLimit}` 的 `<= 0` 回退 `defaultTempReclaimInterval` / `defaultTempReclaimBatchLimit`
+  两个代码常量；settings 注册表与 TOML 都没有这两个键（本切片不加配置键）。设计只规定
+  `LIMIT 5000`，实现把它参数化成 `LIMIT $1` 是**有意偏离**（语义等价，测试/计划实测要注入
+  更小的批）。别把它写成用户可配项，也别在文档里当契约承诺。
+- **失败 / 降级 / 停机**：`err != nil` ⇒ 记失败计数 + `LastError` + `Warn` 一行并**结束本轮**，
+  下一 tick 重试（fail-safe；不 panic——`worker.GoLoop` 兜 panic）；`n == 0` ⇒ 本轮收敛；
+  `ctx.Err() != nil` ⇒ 退出；**不设人为批次数上限**（直到 `n == 0`；`StartAll` 传入的是 run
+  ctx，停机可中断）；一轮总量 > 0 时 `Info("reclaimed expired temp balances", count)`。
+  `Close` **等 loop 退出**（`started.Load()` 守卫 + `select { case <-loopDone: case
+  <-ctx.Done(): Warn }`，照 `OrgFundLoader.Close`；有界于停机 ctx 预算、超时 `Warn` 后返回，
+  可能仍有在途 SQL；幂等、未 Start 安全）——**与 `retention` 的 `Close`（直接 `return nil`、
+  不等待）不同**；回收 worker 在 `workerOrder` 的 `retention` 之后（index 18）登记 ⇒ 停机时
+  **先于** retention 停（只置 0 不删行，先停无害）；`billing.enabled=false` 时合法缺席
+  （`byName` 不塞键，不写 typed nil）。
+- **并发边界（诚实口径，别写「行集天然不相交」）**：可花/结算取 `expires_at IS NULL OR
+  expires_at > now()`（唯一文本 `temp_balance_sql.go` 的 `activeGrantPredicate`；结算消费点
+  `billing_settle_sql.go:35/:209/:219`），回收取 `expires_at IS NOT NULL AND expires_at <
+  now()`——**两条语句各用自己的事务 `now()`**，所以边界上存在极窄窗口：
+  `expires_at ∈ (T_FEFO, T_reclaim]` 的行同时被 FEFO 看到、也被回收选中。若回收先提交把该行
+  `amount = 0`，FEFO 的条件扣 `UPDATE temp_balances tt ... WHERE tt.amount >= x.take`
+  （`billing_settle_sql.go:228`）会不命中（EPQ 重检失败）⇒ 这笔 take 掉出 `temp_drawn` ⇒
+  `spill` 扣 `users.balance`（可能透支；`:230-244`）——**与设计 §11「吊销瞬间」同一个机制**。
+  概率极小（回收按 `expires_at` 升序、刚过期的行排在最后，需要积压 ≤ 批量），且**不产生
+  错账**（差额落余额车道，与「无硬上限」一致）；**不**通过加
+  `expires_at < now() - interval '1 minute'` 消除（那会改设计 §7.4 的谓词，属设计变更 ⇒
+  记为 residual，不在本切片）。`SKIP LOCKED` 让并发回收器取不相交批次；回收不碰
+  `usage_logs`/`billed`/`overdraft`、不改用户余额。`expires_at == now()` 的行两集合都不含
+  （严格 `>` 与严格 `<`）：下一 tick 才回收，不泄漏。
+- **切片 D 必须补 `NOT EXISTS(未收口周期)`，且有前瞻门兜底**：
+  `AND NOT EXISTS (SELECT 1 FROM subscription_cycles c WHERE c.grant_temp_balance_id = t.id
+  AND c.settled_at IS NULL)` 本切片写不了（`subscription_cycles` 在切片 D 的
+  `0023_subscription_core` 才建）；D 之前没有 cycle 行，排除恒真 ⇒ 回收所有过期正额行 =
+  正确行为。**切片 D 引入该表的同一次改动必须把这条排除补进
+  `reclaimExpiredTempBalancesSQL`**（收口要写 `unused_amount` 报表快照，回收不得抢跑——设计
+  §7.4/F5）。前瞻门 `TestPGReclaimSQLExcludesOpenCyclesOnceCyclesTableExists`
+  （`internal/repository/temp_reclaim_pg_test.go`）：`to_regclass('public.subscription_cycles')`
+  为 NULL ⇒ skip 并写理由；表存在 ⇒ 按**最终 SQL 值**断言 `NOT EXISTS` +
+  `subscription_cycles` + `settled_at IS NULL`（D 落地后本门自动生效）。
+- **`Stats()` 字段清单 + 同步义务**：`TempReclaimStats`（**导出 struct + json tag**，
+  `Stats() any` 满足 `handler.StatsProvider` ⇒ 自动进 `/api/admin/ops/workers`；键名即消费方
+  契约）：`attempts`（sweep 轮数，含失败轮）、`succeeded`、`consecutive_failures`（成功即
+  清零）、`last_reclaimed`（上轮置 0 行数；失败轮记已回收的那部分）、`total_reclaimed`
+  （进程内累计，非持久化事实，重启归零）、`last_run_unix_ms`、`last_success_unix_ms`、
+  `last_error`（`omitempty`；成功后**保留**最后一次失败文本，照 `OrgFundLoaderStats` 口径；
+  只含仓储包装错误，不含 SQL/参数）。**改字段必须同步** `openapi/openapi.yaml` 的
+  `WorkerStatus.stats` 字段清单注释 + `web/src/locales/{en,zh}.ts` 的
+  `ops.workers.temp-reclaim` / `ops.stats.<键>` 叶子 + `web/src/locales/locales.test.ts` 的
+  `DYNAMIC_SENTINELS`（漏了页面显示原始蛇形名）。
+- **零值安全**：`&TempReclaimWorker{}` 的 `Name`/`Stats`/`Close` 均不得 panic（`started
+  atomic.Bool` / `statsMu sync.Mutex` 是值字段；`Stats` 对 nil receiver 返回零值结构；
+  `Close` 用 `started.Load()` 守卫）。单测 `temp_reclaim_test.go`（无 PG，fake reclaimer；
+  channel 屏障 + `cancel`+`Close` 确定性收敛，**不用 `time.Sleep`**）。
 
 ## 付款主体决议、资金域快照与第三车道 phase（P3，spec 2026-12-12-org-shared-balance）
 

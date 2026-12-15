@@ -207,6 +207,68 @@
     19.7ms（×2.11）/ 61.9ms（×8.15）；1M users 160.2ms（×2.20）/ 201.3ms（×2.72）——全部在
     刷新预算内（100k 档 <200ms、1M 档 <2s）⇒ **按设计关闭 C-5，不降级**（不拆授信分量降频
     刷新，仍单 SQL / 单发布者 / 单视图 / 一个指针）。
+- **孤儿授信回收**（spec `temp-grant-reclaim` 切片 C；设计 §7.4）：`temp_reclaim.go` 的
+  `reclaimExpiredTempBalancesSQL` 是回收语句的**唯一文本**（`WITH gone AS (SELECT t.id FROM
+  temp_balances t WHERE t.amount > 0 AND t.expires_at IS NOT NULL AND t.expires_at < now()
+  ORDER BY t.expires_at LIMIT $1 FOR UPDATE SKIP LOCKED) UPDATE temp_balances t SET amount = 0
+  FROM gone WHERE t.id = gone.id`）；单参数 `$1` = 批上限（调用常量 5000）；方法
+  `(*Repository).ReclaimExpiredTempBalances(ctx, batchLimit)`（`batchLimit <= 0` 直接报错、
+  不静默默认；错误只包 `reclaim expired temp balances: %w`，**不含 SQL/表名/参数**；返回
+  `RowsAffected()`）。**不进 `billing_settle*.go`**（结算 SQL 冻结）；worker/测试/脚本不得
+  复制这段 SQL（`billing.TempReclaimWorker` 经窄端口 `TempBalanceReclaimer` 调它）。
+  它只置 `amount = 0`：**不删行、不碰 `amount <= 0`、不碰 `expires_at IS NULL`、不碰未过期
+  行**。与 `activeGrantPredicate` 是**互补关系**（不是第二份判据）：可花/结算取
+  `expires_at IS NULL OR expires_at > now()`，回收取 `expires_at IS NOT NULL AND
+  expires_at < now()`；边界 `expires_at == now()` 两边都不含（下一 tick 才回收）。**别宣称
+  「回收与 FEFO 行集天然不相交」**——两条语句各用自己的事务 `now()`，诚实并发口径见
+  `internal/billing/AGENTS.md` 的「孤儿授信回收」节。
+  - **切片 D 待补**：引入 `subscription_cycles`（0023）的同一次改动必须把
+    `AND NOT EXISTS (SELECT 1 FROM subscription_cycles c WHERE c.grant_temp_balance_id = t.id
+    AND c.settled_at IS NULL)` 补进该 const（设计 §7.4/F5：收口要读剩余额做 `unused_amount`
+    快照）。前瞻门 `TestPGReclaimSQLExcludesOpenCyclesOnceCyclesTableExists`
+    （`temp_reclaim_pg_test.go`）：表不存在 ⇒ `t.Skip` 带理由；存在 ⇒ 按**最终 SQL 值**断言
+    含 `NOT EXISTS` / `subscription_cycles` / `settled_at IS NULL`（D 把排除拆 const 拼接也
+    不误红）。门**必须**用已跑内嵌迁移的库（`pgtest.CloneEmpty` + `migrate.Up`，
+    `newReclaimMigratedDB`）——未迁移空库 `to_regclass` 恒 NULL 会让门永不生效。
+  - **行为门**（同文件；内部测试包要读 const 值 ⇒ 不能用 `pgtest.Clone`，照 `openWalletPlanDB`
+    走 `CloneEmpty`+`migrate.Up`）：`TestPGReclaimExpiredTempBalances`（过期正额 → `amount=0`
+    且 `COUNT(*)` 不变；未过期/永久/过期负额/零额**逐列原样**；返回行数 = 置零行数；二次调用
+    返回 0；`batchLimit=2` 分批 2/2/1/0 清完）；`TestPGReclaimErrorsDoNotLeakSQL`
+    （`batchLimit <= 0` 与驱动错误都只包前缀、不透出 SQL）。
+  - **计划实测**（`-tags walletplan` 的 `TestWalletPlanVerify/reclaim`，`wallet_plan_verify_test.go`；
+    夹具 20,000 在用正额 + 300,000 `amount<=0` + 20,000 过期正额 + 50 永久，`ANALYZE` 后；
+    PG 18.7 本机实测；**这是唯一会真的执行 UPDATE 的段**）：
+    - **有索引 `EXPLAIN (FORMAT JSON)`**（`$1=5000`）：`ModifyTable → Limit → LockRows → Sort →
+      Bitmap Heap Scan on temp_balances（Filter: expires_at IS NOT NULL AND expires_at < now()）
+      → Bitmap Index Scan on tempbalance_active_grant`；**无 `Seq Scan on temp_balances`**；
+      位图索引腿 `Plan Rows` 39,786–40,761（4 次运行实测；≈ `amount > 0` 基线 40,050；断言
+      ≤1.5× 且 <0.25× 总行 340,050）——父 `Bitmap Heap Scan` 的 `Plan Rows` 是过滤后的
+      2,295–2,453，**不是**这个数。
+    - **执行一次**（`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`）：实测 28.2–33.0 ms /
+      shared_hit=144,818（4 次运行恒定）/ shared_read=0 / `Rows Removed by Filter`=20,050
+      （恒定）/ Sort `quicksort` `Memory` 1,550 KB。**`EXPLAIN (ANALYZE)` 不返回 affected /
+      `UPDATE n` 标签**（无 RETURNING 时 Update 节点 rows=0.00）⇒ 事后 `SELECT count(*)`
+      断言：`amount=0` 且过期的行恰 5,000、过期仍正额恰 15,000、在用/永久/非正三类**整行
+      md5 指纹原样**、过期行除 amount 外各列指纹原样、`COUNT(*)` 不变。
+    - **重置夹具**（两次 ANALYZE 执行之间必须重置，否则第二批只有 15k 过期正额、buffer 不可
+      比）：`UPDATE temp_balances SET amount = 500 WHERE amount = 0 AND expires_at IS NOT NULL
+      AND expires_at < now() - interval '30 minutes'`（断言 `RowsAffected == 5000`）+ `ANALYZE`。
+      前提：`amount <= 0` 的 300k 夹具行必须**未过期**（`now()+24h`）或 NULL——单独造「零额
+      且已过期」行会被这句重置改回 500，破坏「非目标行逐列原样」断言。
+    - **无索引对照**（`DROP INDEX` → 同条 `EXPLAIN (FORMAT JSON)` 只断言不含
+      `tempbalance_active_grant` → 再 `EXPLAIN (ANALYZE, BUFFERS)` 执行一次并同样事后断言 →
+      立即按 0022 DDL 重建并核 `indexdef`）：计划回落 `Bitmap Index Scan on
+      tempbalance_user_id_expires_at`（`Index Cond: expires_at IS NOT NULL AND expires_at <
+      now()` 落在 `(user_id, expires_at)` 第二列，PG 18 skip scan），**不是 Seq Scan**；位图
+      索引腿 `Plan Rows` 19,694–20,318（4 次运行实测）、堆 `Filter: amount > 0`、`Rows
+      Removed by Filter`=0；执行 29.6–44.0 ms / shared_hit=147,180（恒定）/ shared_read=0；
+      事后同样 5,000 置 0 / 15,000 正额。**不对 buffers 做严格数值断言**（受缓存状态影响）
+      ——判别靠「索引名 == tempbalance_active_grant」+「索引腿 Plan Rows ∝ amount>0」。
+    - **两条解读提示**：① **Sort 是全量排序不是 top-N**（`Limit → LockRows → Sort`：行锁之后
+      才截断，20k 行必须全排，1,550 KB；每次批量成本 O(过期正额积压)；没有 `expires_at` 首列
+      索引，这是现状不是失败）；② 无索引对照的 `tempbalance_user_id_expires_at` 腿走 skip
+      scan，其节点行数覆盖**所有过期行**（不看 amount 符号，堆再 `Filter: amount > 0`），
+      **不是**过期正额数——别拿它当「回收目标行数」读。
 - **组资格（`KeyMeta.GroupEntitled`，spec group-entitlement）在 `KeyRepo.LoadKeys`
   装载期折叠，输入由本方法自装**：每次 `LoadKeys` 恰跑**两条批量查询**（不在 key 分块
   循环内——不随 key 数增长，不是 N+1）：直接授予全量 `(user_id, group_id)`
@@ -237,6 +299,16 @@
   `cmd/server` 启动都会调用，**两处必须同时存在**，否则新库与既有库的价格面分叉。
 
 ## 最近变更
+
+- 2026-12（`temp-grant-reclaim` 切片 C）：新增 `temp_reclaim.go`（`reclaimExpiredTempBalancesSQL`
+  唯一文本 + `ReclaimExpiredTempBalances`）与 `temp_reclaim_pg_test.go`（行为门 + 错误面门 +
+  切片 D 前瞻门，均用 `CloneEmpty`+`migrate.Up` 的已迁移库）；`wallet_plan_verify_test.go`
+  新增 `TestWalletPlanVerify/reclaim` 段（`walletNode` 加 `Rows Removed by Filter` / Sort 三
+  字段 / `Filter` / `Index Cond`，`seedWalletPlanGrants` 加 `permanent` 类别）。计划实测：
+  有索引侧走 `tempbalance_active_grant`（索引腿 Plan Rows ≈40k ∝ amount>0、执行 28.2–33.0 ms /
+  hit=144,818 / read=0 / Rows Removed by Filter=20,050），无索引侧回落
+  `tempbalance_user_id_expires_at` skip scan（执行 29.6–44.0 ms / hit=147,180），两侧都不
+  Seq Scan；数字与提示见上「孤儿授信回收」节。
 
 - 2026-12（`group-entitlement`）：`KeyRepo.LoadKeys` 装载期折叠 `KeyMeta.GroupEntitled`
   （+ 两条批量查询：直接授予全量 + 组织授予全量折叠，各恰一次）；`OrgRepo.

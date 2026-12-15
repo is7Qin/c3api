@@ -2356,7 +2356,8 @@ export default {
       "supplier-view": "Supplier finance view",
       "quota-deadline": "429 quota top-up",
       "dispatch-observer": "Dispatch observer",
-      "sdk-failure-retry": "Failure retry"
+      "sdk-failure-retry": "Failure retry",
+      "temp-reclaim": "Expired temp-grant reclaim"
     },
     "stats": {
       "dirty": "Reload pending",
@@ -2556,7 +2557,12 @@ export default {
       "persist_failures_missing_revision": "Persist failures: missing revision",
       "persist_failures_stale_revision": "Persist failures: stale revision",
       "stale": "Stale",
-      "unsupported": "Unsupported"
+      "unsupported": "Unsupported",
+      "succeeded": "Successful sweeps",
+      "consecutive_failures": "Consecutive failures",
+      "last_reclaimed": "Rows reclaimed last sweep",
+      "total_reclaimed": "Rows reclaimed total",
+      "last_run_unix_ms": "Last reclaim run"
     },
     "statField": {
       "loaded": "Loaded",

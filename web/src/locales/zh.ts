@@ -2356,7 +2356,8 @@ export default {
       "supplier-view": "供应商财务视图",
       "quota-deadline": "429 额度补拉",
       "dispatch-observer": "分发观测",
-      "sdk-failure-retry": "失败重试"
+      "sdk-failure-retry": "失败重试",
+      "temp-reclaim": "过期授信回收"
     },
     "stats": {
       "dirty": "有待执行重载",
@@ -2556,7 +2557,12 @@ export default {
       "persist_failures_missing_revision": "持久化失败·缺代际",
       "persist_failures_stale_revision": "持久化失败·代际过期",
       "stale": "代际丢弃",
-      "unsupported": "未支持"
+      "unsupported": "未支持",
+      "succeeded": "成功轮次",
+      "consecutive_failures": "连续失败轮数",
+      "last_reclaimed": "上轮回收行数",
+      "total_reclaimed": "累计回收行数",
+      "last_run_unix_ms": "最近回收轮次"
     },
     "statField": {
       "loaded": "已装载",
