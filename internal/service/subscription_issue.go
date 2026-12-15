@@ -125,7 +125,7 @@ func (s *Service) closeCycleTx(ctx context.Context, tx repository.TxStore, cycle
 			return domain.SubscriptionCycleSettlement{}, err
 		}
 	}
-	s.subInfo("subscription: cycle closed", logx.String("lane", "close"),
+	s.log.Info("subscription: cycle closed", logx.String("lane", "close"),
 		logx.Int64("subscription_id", cycle.SubscriptionID),
 		logx.Int("cycle_index", cycle.CycleIndex),
 		logx.String("close_reason", string(reason)),
@@ -224,7 +224,7 @@ func (s *Service) issueTx(
 	}
 	sub.PeriodStart, sub.PeriodEnd = boundaryStart, boundaryEnd
 	sub.Status = domain.SubscriptionStatusActive
-	s.subInfo("subscription: cycle issued", logx.String("lane", "issue"),
+	s.log.Info("subscription: cycle issued", logx.String("lane", "issue"),
 		logx.Int64("subscription_id", sub.ID), logx.Int("cycle_index", n),
 		logx.Int("segment", segment), logx.Int64("grant_units", amount),
 		logx.Int("proration_bp", bp), logx.Int64("charged_units", charged),

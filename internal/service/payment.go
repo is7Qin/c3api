@@ -1938,7 +1938,7 @@ func (s *Service) fulfillSubscriptionTx(
 		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
 			return err
 		}
-		s.subWarn("subscription: order has no subscription row; marked paid for manual handling",
+		s.log.Warn("subscription: order has no subscription row; marked paid for manual handling",
 			append(logFields, logx.String("reason", "missing_subscription_id"))...)
 		return nil
 	}
@@ -1950,7 +1950,7 @@ func (s *Service) fulfillSubscriptionTx(
 			if markErr := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); markErr != nil {
 				return markErr
 			}
-			s.subWarn("subscription: order points at a missing subscription; marked paid",
+			s.log.Warn("subscription: order points at a missing subscription; marked paid",
 				append(logFields, logx.Int64("subscription_id", *meta.SubscriptionID))...)
 			return nil
 		}
@@ -1980,7 +1980,7 @@ func (s *Service) fulfillSubscriptionTx(
 		if alreadyPaid != nil {
 			*alreadyPaid = true
 		}
-		s.subInfo("subscription: order already fulfilled by its cycle",
+		s.log.Info("subscription: order already fulfilled by its cycle",
 			append(logFields, logx.Int("cycle_row_id", int(slotCycle.ID)))...)
 		return nil
 	}
@@ -2002,7 +2002,7 @@ func (s *Service) fulfillSubscriptionTx(
 		}
 		switch outcome {
 		case IssueOutcomeIssued:
-			s.subInfo("subscription: first cycle issued", logFields...)
+			s.log.Info("subscription: first cycle issued", logFields...)
 		case IssueOutcomeAlready:
 			// 该槽已有别的订单产生的周期行（并发双付）：钱已收，人工处置。
 			if err := s.markUnfulfilledTx(ctx, tx, sub, slot,
@@ -2024,7 +2024,7 @@ func (s *Service) fulfillSubscriptionTx(
 				map[string]any{"out_trade_no": o.OutTradeNo, "reason": "period_elapsed"}); err != nil {
 				return err
 			}
-			s.subWarn("subscription: first payment not fulfillable; row canceled for manual handling",
+			s.log.Warn("subscription: first payment not fulfillable; row canceled for manual handling",
 				append(logFields, logx.String("reason", "period_elapsed"))...)
 		}
 		return nil
@@ -2049,7 +2049,7 @@ func (s *Service) fulfillSubscriptionTx(
 			map[string]any{"out_trade_no": o.OutTradeNo, "order_id": o.ID}); err != nil {
 			return err
 		}
-		s.subWarn("subscription: duplicate payment for an issued slot; order marked paid",
+		s.log.Warn("subscription: duplicate payment for an issued slot; order marked paid",
 			logFields...)
 		return nil
 	}
@@ -2095,7 +2095,7 @@ func (s *Service) fulfillSubscriptionTx(
 		}
 		switch outcome {
 		case IssueOutcomeIssued:
-			s.subInfo("subscription: renewal cycle issued", logFields...)
+			s.log.Info("subscription: renewal cycle issued", logFields...)
 		case IssueOutcomeAlready:
 			if err := s.markUnfulfilledTx(ctx, tx, sub, slot,
 				domain.SubscriptionEventDoublePay, "slot_taken"); err != nil {
@@ -2144,7 +2144,7 @@ func (s *Service) markUnfulfilledTx(ctx context.Context, tx repository.TxStore, 
 		map[string]any{"reason": reason}); err != nil {
 		return err
 	}
-	s.subWarn("subscription: payment marked paid without fulfillment",
+	s.log.Warn("subscription: payment marked paid without fulfillment",
 		logx.String("lane", "fulfill"), logx.Int64("subscription_id", sub.ID),
 		logx.Int("cycle_index", slot), logx.String("action", action),
 		logx.String("reason", reason))

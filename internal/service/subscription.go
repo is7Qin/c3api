@@ -130,20 +130,6 @@ func (s *Service) SubscriptionEnabled() bool {
 	return s.settingBool(domain.SettingSubscriptionEnabled, false)
 }
 
-// subWarn / subInfo 订阅面日志（`s.log` 可能为 nil——测试构造的 Service 往往不带
-// 日志；nil ⇒ no-op，与 `warnPaymentAccount` 同款守卫）。
-func (s *Service) subWarn(msg string, fields ...logx.Field) {
-	if s.log != nil {
-		s.log.Warn(msg, fields...)
-	}
-}
-
-func (s *Service) subInfo(msg string, fields ...logx.Field) {
-	if s.log != nil {
-		s.log.Info(msg, fields...)
-	}
-}
-
 // withSubscriptionWriteRetry 执行一个订阅写事务（spec §4.2）：40P01/55P03 有界重试，
 // 其余立刻返回。
 //
@@ -299,7 +285,7 @@ func (s *Service) CreateSubscriptionPlan(ctx context.Context, in SubscriptionPla
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	s.subInfo("subscription: plan created", logx.Int64("plan_id", p.ID), logx.String("name", p.Name))
+	s.log.Info("subscription: plan created", logx.Int64("plan_id", p.ID), logx.String("name", p.Name))
 	return p, nil
 }
 
@@ -331,7 +317,7 @@ func (s *Service) UpdateSubscriptionPlan(ctx context.Context, id int64, in Subsc
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	s.subInfo("subscription: plan updated", logx.Int64("plan_id", p.ID))
+	s.log.Info("subscription: plan updated", logx.Int64("plan_id", p.ID))
 	return p, nil
 }
 
@@ -344,7 +330,7 @@ func (s *Service) DeleteSubscriptionPlan(ctx context.Context, id int64) error {
 	if err := s.store.SoftDeletePlan(ctx, id); err != nil {
 		return mapRepoErr(err)
 	}
-	s.subInfo("subscription: plan soft-deleted", logx.Int64("plan_id", id))
+	s.log.Info("subscription: plan soft-deleted", logx.Int64("plan_id", id))
 	return nil
 }
 
@@ -656,7 +642,7 @@ func (s *Service) CreateSubscription(ctx context.Context, in AdminSubscriptionIn
 		return nil, mapSubscriptionWriteErr(err)
 	}
 	s.publish(ctx, notify.Change{Users: true})
-	s.subInfo("subscription: admin grant", logx.String("lane", "grant"),
+	s.log.Info("subscription: admin grant", logx.String("lane", "grant"),
 		logx.Int64("subscription_id", out.ID), logx.Int64("plan_id", out.PlanID),
 		logx.Int64("user_id", out.UserID), logx.String("status", string(out.Status)))
 	return out, nil
@@ -703,7 +689,7 @@ func (s *Service) PatchSubscriptionTerms(ctx context.Context, subID int64, in Su
 		return nil, mapSubscriptionWriteErr(err)
 	}
 	s.publish(ctx, notify.Change{Users: true})
-	s.subInfo("subscription: terms patched", logx.String("lane", "grant"),
+	s.log.Info("subscription: terms patched", logx.String("lane", "grant"),
 		logx.Int64("subscription_id", out.ID), logx.Int64("price", out.Price),
 		logx.Int64("allowance", out.Allowance))
 	return out, nil
@@ -775,7 +761,7 @@ func (s *Service) PatchSubscriptionCycle(ctx context.Context, subID int64, cycle
 		return nil, mapSubscriptionWriteErr(err)
 	}
 	s.publish(ctx, notify.Change{Users: true})
-	s.subInfo("subscription: cycle overridden", logx.String("lane", "grant"),
+	s.log.Info("subscription: cycle overridden", logx.String("lane", "grant"),
 		logx.Int64("subscription_id", subID), logx.Int("cycle_index", out.CycleIndex),
 		logx.Int64("grant_units", out.GrantedAmount))
 	return out, nil
@@ -839,7 +825,7 @@ func (s *Service) GrantSubscriptionCycle(ctx context.Context, subID int64, actor
 		return IssueOutcomeSkipped, nil, mapSubscriptionWriteErr(err)
 	}
 	s.publish(ctx, notify.Change{Users: true})
-	s.subInfo("subscription: cycle granted", logx.String("lane", "grant"),
+	s.log.Info("subscription: cycle granted", logx.String("lane", "grant"),
 		logx.Int64("subscription_id", subID), logx.String("outcome", string(outcome)))
 	return outcome, out, nil
 }
@@ -892,7 +878,7 @@ func (s *Service) RevokeSubscription(ctx context.Context, subID int64, actorID i
 		return nil, mapSubscriptionWriteErr(err)
 	}
 	s.publish(ctx, notify.Change{Users: true})
-	s.subInfo("subscription: revoked", logx.String("lane", "revoke"),
+	s.log.Info("subscription: revoked", logx.String("lane", "revoke"),
 		logx.Int64("subscription_id", subID))
 	return out, nil
 }
@@ -946,7 +932,7 @@ func (s *Service) SetSubscriptionAutoRenew(ctx context.Context, userID, subID in
 		return nil, mapSubscriptionWriteErr(err)
 	}
 	s.publish(ctx, notify.Change{Users: true})
-	s.subInfo("subscription: auto renew", logx.Int64("subscription_id", subID),
+	s.log.Info("subscription: auto renew", logx.Int64("subscription_id", subID),
 		logx.Bool("auto_renew", enabled))
 	return out, nil
 }
@@ -1163,7 +1149,7 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	s.publish(ctx, notify.Change{Users: true})
-	s.subInfo("subscription: checkout", logx.String("lane", "checkout"),
+	s.log.Info("subscription: checkout", logx.String("lane", "checkout"),
 		logx.Int64("subscription_id", createdSub.ID), logx.Int64("plan_id", plan.ID),
 		logx.Int64("user_id", userID), logx.Int64("charged_units", plan.Price))
 	return &CheckoutResult{Order: createdOrd, PayURL: payURL, SubscriptionID: createdSub.ID}, nil
@@ -1178,7 +1164,7 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 func (s *Service) abandonCheckout(ctx context.Context, sub *domain.Subscription, ord *domain.Order, now time.Time) {
 	reason := domain.OrderFailReasonInternal
 	if err := s.closeOrderAfterPayURLFailure(ctx, ord.ID, &reason); err != nil {
-		s.subWarn("subscription: close order after pay url failure",
+		s.log.Warn("subscription: close order after pay url failure",
 			logx.String("out_trade_no", ord.OutTradeNo), logx.Error(err))
 	}
 	err := s.store.WithTx(ctx, func(tx repository.TxStore) error {
@@ -1190,7 +1176,7 @@ func (s *Service) abandonCheckout(ctx context.Context, sub *domain.Subscription,
 			sub.UserID, map[string]any{"out_trade_no": ord.OutTradeNo})
 	})
 	if err != nil {
-		s.subWarn("subscription: cancel pending row after pay url failure",
+		s.log.Warn("subscription: cancel pending row after pay url failure",
 			logx.Int64("subscription_id", sub.ID), logx.Error(err))
 	}
 	s.publish(ctx, notify.Change{Users: true})
@@ -1389,7 +1375,7 @@ func (s *Service) ChangeSubscription(ctx context.Context, subID, planID, actorID
 	// 余额已变更 ⇒ 本地 auth + 余额快照刷新，再广播其余实例（照 user.go 的先例）。
 	s.inv.Users()
 	s.publish(ctx, notify.Change{Users: true})
-	s.subInfo("subscription: upgraded", logx.String("lane", "upgrade"),
+	s.log.Info("subscription: upgraded", logx.String("lane", "upgrade"),
 		logx.Int64("subscription_id", out.ID), logx.Int64("plan_id", out.PlanID),
 		logx.Int64("charged_units", 0))
 	return out, nil
