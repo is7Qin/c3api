@@ -116,7 +116,13 @@ func upstreamRejectNameExcluded(name string) bool {
 
 // observeUpstreamReject 通用上游拒绝观测的唯一实现（只接标量/只读入参——
 // **不得**出现 `*api.Selection` 形参：本 helper 是被数据面契约门禁计数的窄面，
-// 账号/模板标识由调用点读好再传标量）。
+// 账号/模板标识与当次上游 key 由调用点读好再传标量）。
+//
+// `upstreamKey` 是当次 attempt 的静态账号 key（非静态通道为空串），只用于
+// `up_message` 的日志面脱敏——上游 4xx 体经常回显我们自己的凭据（
+// `Incorrect API key provided: sk-...`），仓库硬规则是「上游回显的账号 key
+// 不得进进程日志」（`forward.go` 的 `redactPatchKey` 调用点 + `AGENTS.md`
+// 反模式 #12）。脱敏只发生在限频门放行之后。
 //
 // 顺序是**固定**的（spec §3.2.2「实现口径」）：`gjson` 的 `[]byte` 入口会把整个
 // 文档复制一次（`max_body_size` 默认 64 MiB），因此
@@ -132,7 +138,7 @@ func upstreamRejectNameExcluded(name string) bool {
 // format/routeFormat：`format` 取骨架形参（客户端格式）；`routeFormat` 为空时
 // 回落到 `format`（`routeFormat` 只在转换路由有真值，其余三条车道恒空且没有
 // 协议转换能力 ⇒ 归一后「`route_format != format` ⟺ 协议转换」成立）。
-func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.RequestFormat, accountID, templateID int64, lane api.AttemptLane, code int, body, respBody []byte) {
+func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.RequestFormat, accountID, templateID int64, upstreamKey string, lane api.AttemptLane, code int, body, respBody []byte) {
 	// ① 触发判据：每次 attempt 都执行，必须零分配早退。
 	if p == nil || p.log == nil {
 		return
@@ -154,6 +160,10 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 	resp := gjson.ParseBytes(respBody)
 	topKeys, typeHist, keyHist, truncated := upstreamRejectFingerprint(body)
 	// ⑤ 固定文案 + 逐字段上限（不写「整行截断」——那是 err_logs 的字段口径）。
+	//
+	// `up_message` 是五源兜底（末源 = `respBody` 原文），上游常在这里回显账号 key
+	// ⇒ 日志面前必过 `redactPatchKey`（空 key 走零分配快路径；放在门放行之后，
+	// 未观测的上游拒绝不付脱敏成本）。
 	p.log.Warn(upstreamRejectWarnMessage,
 		logx.String("request_id", reqID),
 		logx.String("format", string(format)),
@@ -165,7 +175,7 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 		logx.String("up_code", upCode),
 		logx.String("up_type", resp.Get("error.type").String()),
 		logx.String("up_param", resp.Get("error.param").String()),
-		logx.String("up_message", upstreamRejectMessage(resp, respBody)),
+		logx.String("up_message", redactPatchKey(upstreamRejectMessage(resp, respBody), upstreamKey)),
 		logx.String("req_top_keys", topKeys),
 		logx.String("req_type_hist", typeHist),
 		logx.String("req_key_hist", keyHist),
@@ -203,7 +213,8 @@ func upstreamRejectCode(body []byte) string {
 }
 
 // upstreamRejectNestedScalar 取 `obj.key` 的标量值原文（obj 必须是对象）：字符串
-// 去引号/解码转义，数字/布尔取原字节，`null`/对象/数组 ⇒ 空串（不是码）。
+// 取引号内的**原字节（不去转义）**，数字/布尔取原字节，`null`/对象/数组 ⇒ 空串
+// （不是码）。
 func upstreamRejectNestedScalar(body []byte, obj, key string) string {
 	start, end, ok := scanKeyValue(body, []byte(obj))
 	if !ok || start >= end || body[start] != '{' {
@@ -231,7 +242,9 @@ func upstreamRejectNestedScalar(body []byte, obj, key string) string {
 // 同口径）：`error.message` → `detail`（字符串）→ `detail.message` → `message`
 // → `respBody` 原文。随后去控制字符/换行并 **rune 安全**截断 200。
 //
-// 内容只在错误路径、且本来就是上游错误文本；**不得**打印请求内容。
+// 内容只在错误路径、且本来就是上游错误文本；**不得**打印请求内容。返回值**不是**
+// 日志面终值：末源（`respBody` 原文）与 `error.message` 都可能回显我们自己的账号
+// key，调用点必须过 `redactPatchKey(text, upstreamKey)` 再进 `logx`。
 func upstreamRejectMessage(resp gjson.Result, respBody []byte) string {
 	msg := resp.Get("error.message").String()
 	if msg == "" {
@@ -368,9 +381,11 @@ func (s *upstreamRejectScan) walk(v gjson.Result, depth int) {
 		})
 	case v.IsArray():
 		v.ForEach(func(_, val gjson.Result) bool {
-			// 数组分支的深度上限（与对象分支同一条判据）：元素在 depth+1，
-			// 超过 type 深度上限即不可观测 ⇒ 显式回传截断，而不是无界递归。
-			if depth+1 > upstreamRejectTypeDepthMax {
+			// 数组分支的深度上限：元素落在 depth+1，与对象分支的**同一条判据**
+			// （对象分支只在 memberDepth < 上限时下探）。用 `>=` 而不是 `>`：
+			// 元素在 depth+1 == 上限时不可再下探，否则数组会比对象多探一层
+			// （`{"a":[[[[[{"type":"x"}]]]]]}` 的 `type` 会被采到），且不置 trunc。
+			if depth+1 >= upstreamRejectTypeDepthMax {
 				s.trunc = true
 				return false
 			}

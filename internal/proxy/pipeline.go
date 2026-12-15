@@ -415,10 +415,11 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// 落点唯一，三条硬约束——在 `if handled { return }` 之后（终态不观测）、在
 		// `latency` 采样之后（`attempt_logs.latency_ms` 口径不被观测成本污染）、在
 		// `classifyFailoverAttempt` 之前（该分类里**本地伪造**的 4xx 体不得被记成
-		// 上游拒绝）。判据/指纹/限频全在 observeUpstreamReject，本行只读标量。
+		// 上游拒绝）。判据/指纹/限频全在 observeUpstreamReject，本行只读标量
+		// （`upstreamKeyOf(sel)` 是 Selection 上的只读值拷贝，供 `up_message` 脱敏）。
 		if sel != nil {
 			p.observeUpstreamReject(reqID, format, st.routeFormat,
-				sel.AccountID, sel.TemplateID, attempt.Lane, code, body, respBody)
+				sel.AccountID, sel.TemplateID, upstreamKeyOf(sel), attempt.Lane, code, body, respBody)
 		}
 		// 能力边界跳（`errCountTokensUnsupported`，spec backlog-cleanup-2 §4 S1.5）：
 		// 「这个模板承载不了这个动作」不是一次失败分发 —— 它零上游调用、零上游

@@ -108,7 +108,7 @@ func TestUpstreamRejectObserveLogContract(t *testing.T) {
 		`"message":"User subscription sharing currently supports only text, image, and file messages.\n` +
 		`Remove unsupported input items.","param":"input","type":"invalid_request_error"}}`
 
-	p.observeUpstreamReject("req-obs-1", domain.FormatOpenAIResponses, "", 42, 7,
+	p.observeUpstreamReject("req-obs-1", domain.FormatOpenAIResponses, "", 42, 7, "",
 		api.AttemptLanePrimary, 400, []byte(body), []byte(respBody))
 
 	recs := fx.records(t)
@@ -161,7 +161,7 @@ func TestUpstreamRejectObserveGateKeyed(t *testing.T) {
 	p := &Proxy{log: fx.logger}
 	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
 	call := func(tpl int64, format domain.RequestFormat, respBody string) {
-		p.observeUpstreamReject("req-gate", format, "", 42, tpl, api.AttemptLanePrimary, 400, body, []byte(respBody))
+		p.observeUpstreamReject("req-gate", format, "", 42, tpl, "", api.AttemptLanePrimary, 400, body, []byte(respBody))
 	}
 	bad := `{"error":{"code":"gate_code","message":"nope"}}`
 	call(101, domain.FormatOpenAIResponses, bad)
@@ -212,7 +212,7 @@ func TestUpstreamRejectObserveMessageSources(t *testing.T) {
 	}
 	for _, tc := range cases {
 		before := len(fx.records(t))
-		p.observeUpstreamReject("req-msg", domain.FormatOpenAIResponses, "", 42, tc.tpl,
+		p.observeUpstreamReject("req-msg", domain.FormatOpenAIResponses, "", 42, tc.tpl, "",
 			api.AttemptLanePrimary, 400, body, []byte(tc.resp))
 		recs := fx.records(t)
 		require.Len(t, recs, before+1, "%s：唯一 up_code ⇒ 不被限频抑制", tc.name)
@@ -226,6 +226,56 @@ func TestUpstreamRejectObserveMessageSources(t *testing.T) {
 	}
 }
 
+// TestUpstreamRejectObserveRedactsUpstreamKey 上游 4xx 体回显账号 key ⇒ WARN 的
+// `up_message` 必须已脱敏：仓库硬规则是「上游回显的账号 key 不得进进程日志」
+// （`forward.go` 的 `redactPatchKey` 调用点 + `AGENTS.md` 反模式 #12）。
+//
+// 覆盖两条来源：`error.message`（真实平台的 `Incorrect API key provided: sk-...`
+// 形状）与末源 `respBody` 原文兜底（非 JSON 体）——后者正是「五源兜底会把整块
+// 上游体搬进日志」的入口，也是本条修复的动因。
+func TestUpstreamRejectObserveRedactsUpstreamKey(t *testing.T) {
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	p := &Proxy{log: fx.logger}
+	const key = "sk-live-0123456789abcdef"
+	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
+	cases := []struct {
+		name string
+		tpl  int64
+		resp string
+	}{
+		{"error.message 回显", 501,
+			`{"error":{"code":"invalid_api_key","message":"Incorrect API key provided: ` + key +
+				`. You can find your API key at https://example.invalid/keys."}}`},
+		{"respBody 原文兜底", 502,
+			`upstream rejected: credential ` + key + ` is not active for this workspace`},
+	}
+	for _, tc := range cases {
+		before := len(fx.records(t))
+		p.observeUpstreamReject("req-redact", domain.FormatOpenAIResponses, "", 42, tc.tpl, key,
+			api.AttemptLanePrimary, 401, body, []byte(tc.resp))
+		recs := fx.records(t)
+		require.Len(t, recs, before+1, "%s：唯一 up_code ⇒ 不被限频抑制", tc.name)
+		msg := recs[len(recs)-1]["up_message"].(string)
+		require.Contains(t, msg, "[redacted]", "%s：账号 key 必须替换为 [redacted]", tc.name)
+		require.NotContains(t, msg, key, "%s：原 key 不得出现在 up_message", tc.name)
+	}
+
+	// 整份日志文件面：原 key 一个字节都不许落盘。
+	raw, err := os.ReadFile(fx.path)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), key, "上游回显的账号 key 不得进进程日志")
+	require.Contains(t, string(raw), "[redacted]", "脱敏后的文本必须仍在日志里（不是整字段丢弃）")
+
+	// 空 key（非静态通道）⇒ 文本原样，脱敏是零成本快路径。
+	resetUpstreamRejectGate()
+	const plain = `{"error":{"code":"plain_code","message":"plain text"}}`
+	p.observeUpstreamReject("req-plain", domain.FormatOpenAIResponses, "", 42, 503, "",
+		api.AttemptLanePrimary, 401, body, []byte(plain))
+	recs := fx.records(t)
+	require.Equal(t, "plain text", recs[len(recs)-1]["up_message"], "空 key ⇒ 原样")
+}
+
 // TestUpstreamRejectObserveFingerprintBounds 指纹有界：distinct/深度/节点上限都
 // 显式回传 `req_shape_trunc`；客户端内容容器整棵子树不入账。
 func TestUpstreamRejectObserveFingerprintBounds(t *testing.T) {
@@ -234,7 +284,7 @@ func TestUpstreamRejectObserveFingerprintBounds(t *testing.T) {
 	p := &Proxy{log: fx.logger}
 	respBody := []byte(`{"error":{"code":"bounds","message":"nope"}}`)
 	observe := func(tpl int64, body string) map[string]any {
-		p.observeUpstreamReject("req-bounds", domain.FormatOpenAIResponses, "", 42, tpl,
+		p.observeUpstreamReject("req-bounds", domain.FormatOpenAIResponses, "", 42, tpl, "",
 			api.AttemptLanePrimary, 400, []byte(body), respBody)
 		recs := fx.records(t)
 		return recs[len(recs)-1]
@@ -283,6 +333,16 @@ func TestUpstreamRejectObserveFingerprintBounds(t *testing.T) {
 		b.WriteString(`}`)
 		rec := observe(206, b.String())
 		require.True(t, rec["req_shape_trunc"].(bool), "数组嵌套深度上限命中 ⇒ trunc")
+	})
+
+	t.Run("数组分支与对象分支同深", func(t *testing.T) {
+		// 数组元素在 depth+1 == type 深度上限时**不得**再下探（与对象分支的
+		// `memberDepth < 上限` 同判）。`{"a":[[[[[{"type":"x"}]]]]]}` 的 object 落在
+		// 深度 6：旧判据（`>`）会多探一层把 `type=x` 采进直方图且**不置 trunc**；
+		// 本条用例把「数组比对象深一层」钉死（`>=`）。
+		rec := observe(216, `{"a":[[[[[{"type":"x"}]]]]]}`)
+		require.True(t, rec["req_shape_trunc"].(bool), "数组元素在深度上限处 ⇒ 显式回传截断")
+		require.Equal(t, "", rec["req_type_hist"], "深度上限处的 `type` 值不可观测（不得多探一层）")
 	})
 
 	t.Run("节点上限", func(t *testing.T) {
@@ -364,14 +424,14 @@ func TestUpstreamRejectObserveTriggerPredicate(t *testing.T) {
 	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
 	respBody := []byte(`{"error":{"code":"predicate","message":"nope"}}`)
 
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 200, body, respBody)
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 399, body, respBody)
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 500, body, respBody)
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 400, body, nil)
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 400, nil, respBody)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 200, body, respBody)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 399, body, respBody)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 500, body, respBody)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 400, body, nil)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 400, nil, respBody)
 	require.Empty(t, fx.records(t), "非 4xx / 任一空体 ⇒ 零输出（WS 车道结构性判据）")
 
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 499, body, respBody)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 499, body, respBody)
 	require.Len(t, fx.records(t), 1, "4xx 且两侧体非空 ⇒ 一条")
 }
 
@@ -381,11 +441,18 @@ func TestUpstreamRejectObserveLanes(t *testing.T) {
 	t.Run("① responses 直连", func(t *testing.T) {
 		resetUpstreamRejectGate()
 		fx := newRejectWarnFixture(t)
+		// 上游 20ms 延时：在 **httptest handler 里**停（模拟上游耗时，不是被测代码
+		// 里的睡眠；同 `attempt_log_test.go` 的 `scriptedChatUpstreamDelayed`），
+		// 用来让 `attempt_logs.latency_ms` 可断言——否则只能断言 `>= 0`，量纲永远
+		// 绿。
+		const upstreamLatency = 20 * time.Millisecond
+		const upstreamBody = `{"error":{"code":"lane_responses","message":"lane one rejected",` +
+			`"param":"input","type":"invalid_request_error"}}`
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(upstreamLatency) // 允许：httptest handler（模拟上游耗时），不是被测代码
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":{"code":"lane_responses","message":"lane one rejected",` +
-				`"param":"input","type":"invalid_request_error"}}`))
+			_, _ = w.Write([]byte(upstreamBody))
 		}))
 		defer up.Close()
 		store := &captureLogStore{}
@@ -396,8 +463,10 @@ func TestUpstreamRejectObserveLanes(t *testing.T) {
 		rec := postViaRouter(p, "/v1/responses", map[string]string{"Authorization": "Bearer ck-1"},
 			[]byte(`{"model":"gpt-4o","input":[{"type":"message","role":"user","content":"hi"}]}`))
 		// 响应面 = 既有的 4xx 原文透传（观测只加一条 WARN，不改状态码/字节）。
+		// **整串相等（golden）而不是 Contains**：透传面是逐字节契约，`Contains`
+		// 在「上游体被拼接/加信封」时照旧绿。
 		require.Equal(t, http.StatusBadRequest, rec.Code, "4xx 走既有的原文透传面：%s", rec.Body.String())
-		require.Contains(t, rec.Body.String(), "lane one rejected", "上游错误体原样透传（既有行为）")
+		require.Equal(t, upstreamBody, rec.Body.String(), "上游错误体逐字节原样透传（既有行为）")
 
 		records := fx.records(t)
 		require.Len(t, records, 1)
@@ -408,7 +477,7 @@ func TestUpstreamRejectObserveLanes(t *testing.T) {
 		require.Equal(t, "lane one rejected", records[0]["up_message"])
 
 		// 落点回归：观测只是多加一条 WARN，不碰落库面——4xx 不可计费 ⇒ usage_logs
-		// 零行；而这一跳确实发生过（attempt_logs 恰一行，latency 字段在且非负）。
+		// 零行；而这一跳确实发生过（attempt_logs 恰一行，latency 覆盖上游延时）。
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		require.NoError(t, p.rec.Close(ctx), "排空 usage_logs 通道（无 sleep/轮询）")
@@ -425,7 +494,8 @@ func TestUpstreamRejectObserveLanes(t *testing.T) {
 		require.Zero(t, usageRows, "4xx 不可计费：usage_logs 零行（共享 store 里的错误明细除外）")
 		attemptRows := attempts.snapshot()
 		require.Len(t, attemptRows, 1, "这一跳确实派发过：attempt_logs 恰一行")
-		require.GreaterOrEqual(t, attemptRows[0].LatencyMS, int64(0), "latency 字段存在且非负")
+		require.GreaterOrEqual(t, attemptRows[0].LatencyMS, int64(10),
+			"上游 20ms 延时必须体现在 latency_ms（≥10 留调用链抖动余量）：%d", attemptRows[0].LatencyMS)
 		require.Equal(t, http.StatusBadRequest, attemptRows[0].StatusCode)
 	})
 

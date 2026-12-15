@@ -174,7 +174,8 @@
     压缩拼写 + codex-oauth 对照臂逐字节全留）与新增
     `TestSIWCPlatformBodyToolChoiceWhitelist`（`tool_choice` 的 14 格真值表）。
 - 2026-12（`siwc-platform-input-normalization` + `siwc-expired-token-refresh` 的
-  c3api 半边，SDK commit `4bc4c44` 引入；仓库最终 pin = `4971ca2`）：
+  c3api 半边，SDK commit `7de9a5b` 引入——pin 血统上的同题 commit；`4bc4c44` 是
+  同树的旧分支别名；仓库最终 pin = `4971ca2`）：
   - **平台体（SDK 侧）**：`codex-sdk` 的 `profileBody` 现在对 `input[]` 做**白名单
     过滤**（`message`/`item_reference`/`additional_tools`/`compaction`/
     `compaction_summary`/`context_compaction`/`reasoning`/`web_search_call`/
@@ -203,7 +204,10 @@
     `RefreshAttempted`，不硬编码）、`expiry_unknown`、`trigger`。限频**按账号 1/min**，
     表挂 `Codex` **实例**（`warnGate`，S8：不新增包级可变状态），时间源 `warnNow`
     （构造期 `time.Now`，测试按实例推进时间、不用 sleep）。只 WARN、不加计数器、
-    不改响应/计费。
+    不改响应/计费。**WARN 数可大于失效数**：WARN 在 CAS 胜者分支、`isCurrent` 门
+    **之前**打，判决若被来源/身份围栏拒绝（`isCurrent` 假、`HandleFailure` 的
+    `ErrMissingExpectedRevision`/`ErrStaleFailureRevision`、或存储 CAS 未命中）就
+    **只剩 WARN**、账号不落 `failed_at` ⇒ 拿 WARN 条数当失效计数会高估。
   - 门禁：`TestWarnPlatformGenericRevokedFields` /
     `TestWarnPlatformGenericRevokedExpiryUnknown` /
     `TestWarnPlatformGenericRevokedOnlyForPlatformKind` /
