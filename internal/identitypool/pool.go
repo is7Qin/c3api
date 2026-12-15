@@ -143,7 +143,7 @@ func (s *Session) Busy() bool { return s.busy.Load() }
 // 退休/丢槽时要用它退役空闲连接，而那时会话可能已被别人持有。
 //
 // 调用点白名单：建池（`buildIdentityPools` 路径上的 Resize/Sync）与全忙兜底的
-// 临时身份（`claimCodexSession`）——请求热路径不得在此之外新开会话（每会话 7 allocs）。
+// 临时身份（`claimCodexSession`）——请求热路径不得在此之外新开会话（每会话 8 allocs）。
 func NewSession(installationID, sessionID string, policy Policy) *Session {
 	th := sdkbridge.NewThreads(policy.sdk())
 	h := th.Open(installationID, sessionID)

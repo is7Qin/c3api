@@ -117,14 +117,14 @@ func TestPoolBuildAllocCeilings(t *testing.T) {
 
 			if racetest.Enabled {
 				// 精确分配判据只在非 race 模式成立。**分配次数也会漂**（2026-12-16 实测
-				// 同一份代码：k8 从 58 抬到 90、k1024 从 7170 抬到 11266），所以 race 模式
+				// 同一份代码：k8 从 66 抬到 90、k1024 从 8194 抬到 11266），所以 race 模式
 				// 连"次数上界"都不判——旧注释里"次数与插桩无关"的假设在这条路径上不成立，
 				// 数字照上面那行 Logf 读。
 				return
 			}
 			require.LessOrEqual(t, allocs, tc.maxAlloc,
-				"每会话 7 allocs + 池/槽位切片 2 是基线形态")
-			require.LessOrEqual(t, bytes, tc.maxBytes, "每会话约 420 B")
+				"每会话 8 allocs（含 windowID 预计算）+ 池/槽位切片 2 是基线形态")
+			require.LessOrEqual(t, bytes, tc.maxBytes, "每会话约 468 B")
 		})
 	}
 }

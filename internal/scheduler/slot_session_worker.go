@@ -208,7 +208,7 @@ func (w *SlotSessionWorker) collect() []slotSessionKeyOwner {
 
 // tick 单次续期（`Start` 之外的唯一入口：用例直接调它，不用 sleep）。
 //
-// 空 tick（未装配 store / 视图里没有可续期的池）走 `markSuccess`：`last_tick_ok` 是
+// 空 tick（视图里没有可续期的池）走 `markSuccess`：`last_tick_ok` 是
 // `/ops/workers` 的红灯位，只有"续期真的坏了"才该红（见文件头边界说明）。
 func (w *SlotSessionWorker) tick(ctx context.Context) {
 	if w.store == nil {
