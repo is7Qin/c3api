@@ -211,6 +211,11 @@ const (
 	// 正额部分索引；spec wallet-spendable）。**纯 expand、不抬水位**（RequiredVersion
 	// 仍 21——索引只是查询性能结构，缺了不报错）；DBHead 前进到 22。
 	walletActiveGrantMigrationVersion int64 = 22
+	// subscriptionCoreMigrationVersion 0023（订阅制地基：四张 raw SQL 表 + orders 的
+	// kind/subscription_id/cycle_index/segment 四列；spec subscription-schema D1）。
+	// **抬水位到 23**：D2 起请求路径真的读写这四表/四列，raw SQL 面无 ent 自动迁移
+	// 兜底 ⇒ head<23 的库上就是 42P01/42703。
+	subscriptionCoreMigrationVersion int64 = 23
 )
 
 // usageLogAddColumnsMigrations 是「给分区父表 usage_logs ADD COLUMN」的全部迁移
@@ -572,6 +577,102 @@ func Test0022UpDownSQLPinned(t *testing.T) {
 		"DROP INDEX IF EXISTS public.tempbalance_active_grant;",
 	}, sqlStatements(t, down), "down 只拆 up 建的那一条索引（IF EXISTS 幂等）")
 	requireRollbackMarker(t, down, "tempbalance_active_grant")
+}
+
+// Test0023UpDownSQLPinned 钉住 0023（订阅制地基）的**结构不变量**。
+//
+// 为什么不像 0021/0022 那样逐字冻结整份 SQL：0023 的 DDL 体已经被
+// `testdata/0023.catalog.txt` 逐字节冻结（generator 产物，包含列/类型/默认值/CHECK/
+// FK 动作/索引定义），逐字冻结文本只会把同一份事实写两遍。这里只钉**catalog 与
+// 快照看不到、或必须提前拦住**的四件事：
+//  1. `orders` 上**不得**出现任何 UNIQUE（两个部分唯一属 0024 的 contract 面，
+//     `ExpandOnly` 会把它们判成 tightening）；
+//  2. `subscription_cycles` 的两个**快照列**（group_id / grant_temp_balance_id）
+//     不得带 REFERENCES（条款/审计历史不得随组或授信的生死漂移）；
+//  3. up 是纯 expand：正文不得出现 DROP / TRUNCATE / VALIDATE / CONCURRENTLY；
+//  4. down 的语句集合与顺序 = up 的精确逆序，且文件头带 `-- ROLLBACK DROPS:` marker
+//     （CLI 靠它打印「刚刚丢了什么」）。
+func Test0023UpDownSQLPinned(t *testing.T) {
+	up := migrationBody(t, subscriptionCoreMigrationVersion, true)
+	upSQL := commentLineRE.ReplaceAllString(up, "")
+	require.Equal(t, "SET search_path = public;", sqlStatements(t, up)[0],
+		"0023 的第一条语句必须是 SET search_path（防 search_path 被改后建到别的 schema）")
+
+	// 四张表各建一次，且被引用者先建（orders 的 FK 指向 subscriptions）。
+	stmts := sqlStatements(t, up)
+	idxOf := func(frag string) int {
+		for i, stmt := range stmts {
+			if strings.Contains(stmt, frag) {
+				return i
+			}
+		}
+		require.FailNow(t, "0023 的 up 里找不到语句 "+frag)
+		return -1
+	}
+	plansAt := idxOf("CREATE TABLE public.subscription_plans")
+	subsAt := idxOf("CREATE TABLE public.subscriptions")
+	cyclesAt := idxOf("CREATE TABLE public.subscription_cycles")
+	eventsAt := idxOf("CREATE TABLE public.subscription_events")
+	require.Less(t, plansAt, subsAt, "subscription_plans 必须先于 subscriptions 建（plan_id 外键）")
+	require.Less(t, subsAt, cyclesAt, "subscriptions 必须先于 subscription_cycles 建（subscription_id 外键）")
+	require.Less(t, subsAt, eventsAt, "subscriptions 必须先于 subscription_events 建（subscription_id 外键）")
+	require.Less(t, eventsAt, idxOf("ALTER TABLE public.orders ADD COLUMN kind"),
+		"四张表必须全部先于 orders 的新列（orders_subscription_fk 指向 subscriptions）")
+	for _, table := range []string{
+		"subscription_plans", "subscriptions", "subscription_cycles", "subscription_events",
+	} {
+		require.Equal(t, 1, strings.Count(upSQL, "CREATE TABLE public."+table+" ("),
+			"%s 必须恰好建一次", table)
+	}
+
+	// 1) orders 上不得有 UNIQUE（0024 的合同面）。
+	for _, stmt := range stmts {
+		if !strings.Contains(stmt, "public.orders") {
+			continue
+		}
+		require.NotContains(t, stmt, "UNIQUE",
+			"0023 不得在既有表 orders 上加 UNIQUE（那是 0024 contract 的唯一性面）")
+	}
+	require.NotContains(t, upSQL, "CREATE UNIQUE INDEX orders_",
+		"0023 不得给 orders 建唯一索引")
+
+	// 2) 两个快照列不带 REFERENCES。
+	for _, col := range []string{"group_id", "grant_temp_balance_id"} {
+		re := regexp.MustCompile(`(?i)` + col + ` bigint NULL[^,\n]*REFERENCES`)
+		require.NotRegexp(t, re, upSQL,
+			"subscription_cycles.%s 是条款/审计快照，不得带外键", col)
+	}
+	require.NotRegexp(t,
+		regexp.MustCompile(`(?i)CONSTRAINT\s+subscription_cycles_(group|grant_temp_balance)_fk`), upSQL,
+		"subscription_cycles 的两个快照列不得有外键约束")
+
+	// 3) 纯 expand：正文不得出现收缩/校验/在线建构造。
+	for _, banned := range []string{"DROP ", "TRUNCATE", "VALIDATE", "CONCURRENTLY"} {
+		require.NotContains(t, upSQL, banned,
+			"0023 的 up 是纯 expand：不得出现 %s", banned)
+	}
+
+	// 4) down = up 的精确逆序。
+	down := migrationBody(t, subscriptionCoreMigrationVersion, false)
+	downStmts := sqlStatements(t, down)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"DROP INDEX IF EXISTS public.orders_kind_status_created_at;",
+		"ALTER TABLE public.orders DROP CONSTRAINT IF EXISTS orders_subscription_fk;",
+		"ALTER TABLE public.orders DROP CONSTRAINT IF EXISTS orders_segment_check;",
+		"ALTER TABLE public.orders DROP CONSTRAINT IF EXISTS orders_cycle_index_check;",
+		"ALTER TABLE public.orders DROP CONSTRAINT IF EXISTS orders_kind_check;",
+		"ALTER TABLE public.orders DROP COLUMN IF EXISTS segment;",
+		"ALTER TABLE public.orders DROP COLUMN IF EXISTS cycle_index;",
+		"ALTER TABLE public.orders DROP COLUMN IF EXISTS subscription_id;",
+		"ALTER TABLE public.orders DROP COLUMN IF EXISTS kind;",
+		"DROP TABLE IF EXISTS public.subscription_events;",
+		"DROP TABLE IF EXISTS public.subscription_cycles;",
+		"DROP TABLE IF EXISTS public.subscriptions;",
+		"DROP TABLE IF EXISTS public.subscription_plans;",
+	}, downStmts,
+		"down 必须按 up 的逆序拆：索引 → orders 的四条约束 → orders 的四列 → 四张表（先子后父）")
+	requireRollbackMarker(t, down, "subscription_plans", "orders")
 }
 
 // TestOrgGroupHourlyTableIsPartitioned 组织小时桶表**按天分区**（P5 fix round1 F1

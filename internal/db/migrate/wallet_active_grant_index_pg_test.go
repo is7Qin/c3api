@@ -10,6 +10,9 @@ package migrate
 //   - 0001 声明的 temp_balances → users 外键原样在（0022 纯加对象，不动既有约束/索引）；
 //   - down 只回滚 22：catalog **逐字节**回到 at0021、本索引消失、外键仍在。
 //
+// 本用例只测 0022 这一段：head 前进到 23 之后**不跟着走**（up/down 都钉 `Target: 22`），
+// 否则 0023 的订阅四表会混进 atHead 的比对里，0022 的判据就不再是「只加一条索引」。
+//
 // 本用例只管**迁移形状**：装载 SQL 的镜像副本与空表 EXPLAIN 观测已删除（空表计划
 // 不构成判据，且镜像会随生产文本漂移）。计划实测在 `internal/repository` 的
 // `-tags walletplan` 脚本（`TestWalletPlanVerify`）里，对照的是生产 const
@@ -31,10 +34,9 @@ func TestWalletActiveGrantIndexUpDownPG(t *testing.T) {
 	at0021, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
-	_, err = Up(ctx, db, UpOptions{AllowContract: true})
+	res22, err := Up(ctx, db, UpOptions{Target: 22})
 	require.NoError(t, err)
-	head, _ := Head()
-	require.Equal(t, int64(22), head, "head 必须已前进到 22（0022 是本切片的唯一迁移）")
+	require.Equal(t, int64(22), res22.To, "本用例钉的是 0022 这一段（head 已前进到 23）")
 
 	// —— up 后形状：部分索引 + INCLUDE + 非唯一 ——
 	var indexDef string
@@ -81,7 +83,7 @@ func TestWalletActiveGrantIndexUpDownPG(t *testing.T) {
 	require.Equal(t, "a", confdeltype)
 
 	// —— 回滚后还能再升（expand 可重放）：索引回来、形状与 atHead 相同 ——
-	_, err = Up(ctx, db, UpOptions{AllowContract: true})
+	_, err = Up(ctx, db, UpOptions{Target: 22})
 	require.NoError(t, err)
 	again, err := Inspect(ctx, db)
 	require.NoError(t, err)

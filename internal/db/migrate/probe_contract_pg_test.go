@@ -189,7 +189,7 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
         '{"probe.quality":{"value":"degraded","when":{"min_consecutive_answer_failures":7}}}'::jsonb);
 `)
 
-	// up 段分步捕获（0013 是 contract，必须显式 AllowContract；0014…0022 是它之后的
+	// up 段分步捕获（0013 是 contract，必须显式 AllowContract；0014…0023 是它之后的
 	// 连续 expand）：每个中间形状都是下一条迁移 down 的唯一可比的锚。
 	_, err = Up(ctx, db, UpOptions{Target: 13, AllowContract: true})
 	require.NoError(t, err)
@@ -243,15 +243,32 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	at0021, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
+	_, err = Up(ctx, db, UpOptions{Target: 22})
+	require.NoError(t, err)
+	at0022, err := Inspect(ctx, db)
+	require.NoError(t, err)
+
 	_, err = Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	require.NotEmpty(t, catalog.Missing(atExpand12, atHead), "前提：0013 真的删了对象")
 	require.NotEmpty(t, catalog.Missing(at0021, at0020), "前提：0021 真的加了一张表 + 两个索引")
-	require.NotEmpty(t, catalog.Missing(atHead, at0021), "前提：0022 真的加了一条部分索引")
+	require.NotEmpty(t, catalog.Missing(at0022, at0021), "前提：0022 真的加了一条部分索引")
+	require.NotEmpty(t, catalog.Missing(atHead, at0022), "前提：0023 真的加了四表 + orders 四列")
 
-	// —— down 段（负六）：回滚 0022（temp_balances 未过期正额部分索引，纯 expand）⇒
+	// —— down 段（负七）：回滚 0023（订阅四表 + orders 四列，纯 expand）⇒ 逐字节回到
+	// at0022（down 只 DROP TABLE / DROP INDEX / DROP COLUMN，既有列不重建 ⇒ attnum 不漂移）——
+	rolled23, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled23.Rolled, 1)
+	require.Equal(t, int64(23), rolled23.Rolled[0].Version, "回滚的是 0023")
+	after0023, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, at0022.Static, after0023.Static,
+		"0023 的 down 必须把 catalog 逐字节复原到 at0022（DROP TABLE + DROP COLUMN）")
+
+	// —— down 段（负六）：再回滚 0022（temp_balances 未过期正额部分索引，纯 expand）⇒
 	// 逐字节回到 at0021 ——
 	rolled22, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -389,7 +406,7 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM public.probe_rules`).Scan(&n))
 	require.Equal(t, 1, n)
 
-	// 回滚之后还能再升上去（contract 可重复执行，0012/0014…0022 的加列与索引也随之重放）。
+	// 回滚之后还能再升上去（contract 可重复执行，0012/0014…0023 的加列与索引也随之重放）。
 	_, err = Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	again, err := Inspect(ctx, db)

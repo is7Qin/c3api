@@ -90,8 +90,8 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 21 的二进制同时需要 2..21。
-	require.Equal(t, int64(21), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 23 的二进制同时需要 2..23。
+	require.Equal(t, int64(23), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
@@ -135,6 +135,13 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"日分区由 EnsureAllTablePartitions 预建）+ org_balance_logs/org_audit_log 的 (org_id) 索引"+
 			"（raw SQL 面、无 ent 实体 ⇒ 水位是唯一保证；组织用量报表 by-group 与 owner usage 读该表，"+
 			"head<21 的库上就是 42P01；写入方是 stats-agg worker 的前向聚合，不回填）。"+
+			"0022 = temp_balances 的未过期正额部分索引 tempbalance_active_grant"+
+			"（纯 expand、只服务钱包「可花」装载的查询计划；缺了只是慢，不是 42P01/42703 ⇒ 不抬水位，DBHead 前进到 22）。"+
+			"0023 = subscription_plans/subscriptions/subscription_cycles/subscription_events 四张 raw SQL 表"+
+			"（不建 ent 实体：0001 baseline 是 ent 生成物，加表会重写 0001 ⇒ checksum 漂移）+ "+
+			"orders 的 kind/subscription_id/cycle_index/segment 四列（D6 的订阅订单载体）"+
+			"（D2 起请求路径真的读写它们：套餐 CRUD、订阅管理面/用户面、发放与收口、sweep worker，"+
+			"head<23 的库上就是 42P01/42703；0023 是纯 DDL、无数据回填 ⇒ needsZeroInstances 不变）。"+
 			"（迁移号全局串行：同一个 version 在 ledger 里只能对应一种 schema 变更，"+
 			"所以在多个分支并行加迁移时，后落地的一条必须让位到下一个号）")
 }

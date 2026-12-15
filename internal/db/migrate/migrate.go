@@ -253,6 +253,17 @@ func Head() (version int64, phase string) {
 //     （0022_wallet_active_grant_index 在此之后把 `DBHead` 推到 22，但**不抬
 //     `RequiredVersion`**：它只加一条 temp_balances 的未过期正额部分索引（钱包「可花」
 //     装载的单 SQL 路径），缺了只是该查询慢，不是请求路径的 42P01/42703——水位仍 21。）
+//   - 23 = `0023_subscription_core`（订阅制地基：`subscription_plans` /
+//     `subscriptions` / `subscription_cycles` / `subscription_events` 四张表 +
+//     `orders` 的 kind/subscription_id/cycle_index/segment 四列 + 索引/CHECK/部分唯一）。
+//     判据与 7/8/9/17/19/20/21 同型：四张表是 **raw SQL 面（不建 ent 实体）**——0001
+//     baseline 是 ent 生成物，给它加表会重写 0001 ⇒ checksum 漂移 ⇒ 已应用库 NotReady
+//     （见 0023 up 文件头）。D2 起请求路径真的读写这四张表与 orders 的四列
+//     （套餐 CRUD、订阅管理面、用户面、发放/收口、sweep worker），head<23 的库上就是
+//     42P01/42703 ⇒ 必须启动门拦成 readonly。0023 是 0013 contract 之后的连续 expand
+//     ⇒ `DBContract` 仍停在 13、`DBHead` 前进到 23；兼容判定
+//     `db_contract == binary_contract` 不变（见 Verify）。`needsZeroInstances()` 不变
+//     （`{16}`：0023 是纯 DDL、无数据回填、无需停机滚升）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -261,7 +272,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 21
+const RequiredVersion int64 = 23
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -294,9 +305,14 @@ const LegacyFixture = "aba8042e.sql"
 //     usage_org_group_hourly 的**分区父表**（relkind=p，PARTITION BY RANGE
 //     (bucket_time)，不含具体日分区——分区实例走 Dynamic 视图）+
 //     org_balance_logs_org_id / org_audit_log_org_id 两个 `(org_id)` 索引）。
-//   - "0022" 是当前 head 的完整 shape（0001 … 0022：在 0021 之上只多一条
+//   - "0022" 是上一版 head 的历史 shape（0001 … 0022：在 0021 之上只多一条
 //     temp_balances 未过期正额部分索引 tempbalance_active_grant =
 //     (user_id) INCLUDE (expires_at, amount) WHERE amount > 0）。
+//   - "0023" 是当前 head 的完整 shape（0001 … 0023：在 0022 之上多订阅制四表
+//     `subscription_plans` / `subscriptions` / `subscription_cycles` /
+//     `subscription_events`（含两条部分唯一索引与五个普通索引）与 `orders` 的
+//     kind/subscription_id/cycle_index/segment 四列 + 三条 CHECK + 一条 FK +
+//     一条 (kind, status, created_at) 索引）。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -468,7 +484,7 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0021" 历史冻结、"0022" 当前 head；"0012"/"0014" 与
+	// "0003" … "0022" 历史冻结、"0023" 当前 head；"0012"/"0014" 与
 	// "0017"…"0020" 不冻结快照文件，中间形状由 runner_pg_test 的
 	// `Up(Target:…)` 捕获）：账本空 + 有 schema 时，当前 catalog
 	// 必须与该快照逐对象相等。

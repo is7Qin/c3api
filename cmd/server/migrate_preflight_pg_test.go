@@ -37,16 +37,17 @@ import (
 func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 	ctx := context.Background()
 
-	// 模板库是 head 形状（22）：先把 0022（钱包部分索引，不改形状）与组织面五条 expand
-	// （0021…0017）回滚掉，再回滚 0016，得到「0016 还没应用」的现场（数据为空，单位往返的
-	// 正确性由 internal/db/migrate 的 money_unit_scale_pg_test 证明）。
+	// 模板库是 head 形状（23）：先把 0023（订阅四表 + orders 四列，不改形状）、0022（钱包
+	// 部分索引，不改形状）与组织面五条 expand（0021…0017）回滚掉，再回滚 0016，得到
+	// 「0016 还没应用」的现场（数据为空，单位往返的正确性由 internal/db/migrate 的
+	// money_unit_scale_pg_test 证明）。
 	newLegacyHeadDB := func(t *testing.T) (*sql.DB, string) {
 		t.Helper()
 		dsn := pgtest.Clone(t)
 		db, err := sql.Open("pgx", dsn)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		for _, want := range []int64{22, 21, 20, 19, 18, 17} {
+		for _, want := range []int64{23, 22, 21, 20, 19, 18, 17} {
 			rolled, err := migrate.Down(ctx, db, migrate.DownOptions{AllowDestructive: true})
 			require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 			require.Len(t, rolled.Rolled, 1)

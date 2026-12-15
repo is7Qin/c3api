@@ -55,10 +55,10 @@ func TestMoneyUnitScaleScalesEveryAmountColumnPG(t *testing.T) {
 		require.Equal(t, head, current, "模板库必须先到 head，否则下面的分段假设不成立")
 		break
 	}
-	// 模板库是 head 形状（22）：先把 0022（钱包部分索引，不改金额列）、0021…0017（组织面
-	// 五条 expand）与 0016 依次回滚掉，得到 15 形状的数据态（它们只删自己建的表/列/索引，
-	// 与本用例无关）。
-	for _, want := range []int64{22, 21, 20, 19, 18, 17, 16} {
+	// 模板库是 head 形状（23）：先把 0023（订阅四表 + orders 四列，不改金额列）、0022（钱包
+	// 部分索引，不改金额列）、0021…0017（组织面五条 expand）与 0016 依次回滚掉，得到 15 形状
+	// 的数据态（它们只删自己建的表/列/索引，与本用例无关）。
+	for _, want := range []int64{23, 22, 21, 20, 19, 18, 17, 16} {
 		rolled, err := migrate.Down(ctx, db, migrate.DownOptions{AllowDestructive: true})
 		require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 		require.Len(t, rolled.Rolled, 1)
