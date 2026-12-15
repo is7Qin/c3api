@@ -375,9 +375,13 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   （唯一的订阅单写面）显式填 `subscription`，充值单的 `CreateOrder` 不填（零值空串），
   所以「刚建的订单」自带类型信号，**不需要调用方传参**（调用点因此零改动，spec 的允许路径不含
   `subscription*.go`）。**已知残差（有意接受）**：详情页重签 `OrderPayURL` 拿到的是 ent 读回的
-  行，`Kind` 恒空 ⇒ 主题退回充值前缀；该路径对订阅单**不可达**（`OrderPayURL` 只对 `pending`
-  且未过期的订单调用，而订阅单付款后即 `paid`）。主题只是网关账单上的展示串，不参与验签/金额/
-  入账判定。
+  行，`Kind` 恒空 ⇒ 主题退回充值前缀 `Balance_topup_`。这条路径**可达**：`handler/user/orders.go`
+  的 `userOrder` 对任何「`pending` 且未过期」的订单实时重签 `pay_url`，而 checkout 建的订阅单
+  在付款前正是 `pending`（订单详情里再点支付 = 充值前缀）。主题只是网关账单上的**展示串**，
+  不参与验签/金额/入账判定，故残差可接受；要消除只能等 ent 认识 `orders.kind`
+  （今天只有 `SubscriptionOrderMeta` 这条 raw 投影能读到它）。两端各有用例：
+  `TestPaymentSubjectPrefixByOrderKind`（建单路径 `Subscription_`，充值单不变）与
+  `TestPendingSubscriptionOrderResignsWithTopupPrefix`（重签路径退回 topup 前缀）。
 - **`fulfillSubscriptionTx` 的 raw 槽号为 nil ⇒ 必须留痕**：`meta.CycleIndex` / `meta.Segment`
   为 nil 时按 0/0 处理**并记一条 Warn**（`reason=null_slot`）。两个 nil 各自独立（任缺一个都留痕）：
   静默降级会把"来路不明的单"伪装成一张正常的首期单，出问题时日志里没有任何痕迹。注释里承诺的

@@ -32,20 +32,46 @@
   用本文件私有的 `subscriptionPageToQuery`，**不要**改共享 `pageToQuery`（上限 100，服务模型
   目录等读面）——两者上限来自不同的成本理由。**不要**为了省往返把 cycles/grant 省掉（设计 §13
   的「我的订阅 + 周期历史 + 授信余额」是一个不可拆的读面）。
+- **分页必须乘前判溢出、offset 必须夹 `[0,total]`**：`page` 由生成路由按
+  `strconv.ParseInt(…, 64)` 解析 ⇒ `?page=9223372036854775807` 是合法入站值，而
+  `(page-1)*page_size` 会溢出成**负数** ⇒ `subs[offset:end]` 下界越界 **panic**（生产 =
+  500 + `panic recovered` 栈日志，一个已登录用户就能稳定触发）。守卫是
+  `p-1 > math.MaxInt/size ⇒ 400`（商判、不夹到最后一页——静默给出错位的数据切片比 400 更坏），
+  `offset` 上界夹到 `total`（越界页 ⇒ 空页），下界也夹一次防御。`page <= 0` 按第 1 页
+  （与共享 `pageToQuery` 同口径）：下界归一、上界 400 是**刻意的不对称**。回归用例在
+  `TestUserSubscriptionListAndPaging`（`?page=MaxInt64` 必须 400 且不 panic）。
+- **已知 I/O（不改 service）**：当前页每行的 `GetSubscription` 会读该订阅**全部** events
+  （上限 100 条）后**丢弃**——用户面契约里没有 events（生成类型里就不存在该字段）。这是
+  "每行 4–5 次往返"里最贵的一跳；要省只能给 service 加一个"不含 events"的读入口，那属于
+  service 面改动，不在本切片的允许路径内，故**登记为已知项**而不是在 handler 里重新拼装
+  （重新拼装 = 第二份 cycles/grant 聚合，必然与详情面分叉）。
 - **`auto-renew` 写后重读**：`SetSubscriptionAutoRenew` 的返回行没有周期历史与授信余额，
   直接下发会让同一个 `UserSubscription` 类型随端点变形 ⇒ 写完再 `GetSubscription` 组装一次。
 - **checkout 响应是 `CreateOrderResponse` 同形 + `subscription_id`**：`amount_usd`/
   `pay_amount`/`rate` 保持 **string**（`FormatUSDFromMilli`/`FormatMinor`/`FormatRateMicro`），
   订阅侧的 USD `number` 字段不混入该响应。
-- **503 有两条**：`subscription.enabled=false`（service 的 `ErrFeatureDisabled`）与
-  `payment.enabled=false`（**handler 面**显式拦：D2a 的 `CheckoutSubscription` 只判订阅开关，
-  而"支付已停售"不能让用户继续拿到已签名的 pay_url；这是销售面看开关（F16）的兑现，不改 service
-  语义）。两者都在建行之前，库里不会留 `pending` 行。
+- **503 有两条**（用户面 4 个 op 同口径）：
+  - `subscription.enabled=false` ⇒ **读面 + checkout + `auto-renew` 全 503**。读面与 checkout
+    由 service 判（`ErrFeatureDisabled`）；**`auto-renew` 由 handler 显式判**
+    （`if !h.svc.SubscriptionEnabled()`，因为 `SetSubscriptionAutoRenew` 只认订阅状态，不认
+    "用户面是否开放"）。三条路径的 503 body 必须**逐字相同**
+    （`feature is disabled: subscription.enabled`，由 `subscriptionDisabledErr()` 构造同一个
+    哨兵包装）——前端/运维只该认一条文案。
+  - `payment.enabled=false` ⇒ checkout 503（**handler 面**显式拦：D2a 的
+    `CheckoutSubscription` 只判订阅开关，而"支付已停售"不能让用户继续拿到已签名的 pay_url；
+    这是销售面看开关（F16）的兑现，不改 service 语义）。body 用 `paymentDisabledErr()`，与
+    充值单路径（`service.CreateOrder`）**字节相同**。
+  两条都在建行/写事件之前，库里不会留 `pending` 行、也不会留 `auto_renew_*` 事件。
 - **开关与 features**：`GetUserFeatures` 每请求读设置快照（`f.Subscription = h.svc.SubscriptionEnabled()`），
   `false` 时用户面订阅端点 503、控制台隐藏入口；**管理面不受限**。
+- **生成枚举常量名可能没有类型前缀、且随新枚举漂移**：本包的 `userapi.Active/Disabled`
+  就是 oapi-codegen 去冲突逻辑（顺序相关）的产物（原本是 `UserStatusActive/UserStatusDisabled`）。
+  ⇒ **不得把生成的常量名当契约**：断言只按字符串值（`string(x)` / 字面量），别写进文档或前端
+  约定；出现漂移就改断言，**绝不手改 `api.gen.go`**。
 - **测试**：`internal/handler/subscription_routes_test.go`（根包——用户面路由要走真实
-  `userapi.Router` 才有鉴权分流；越权 404、运维字段缺席、分页 400、checkout 形状与 503、
-  auto-renew 写后重读）。
+  `userapi.Router` 才有鉴权分流；越权 404、运维字段缺席、分页 400 与**溢出回归**
+  （`?page=MaxInt64` 不 panic）、checkout 形状/未知 plan 404/两条 503 文案、
+  auto-renew 写后重读与 `subscription.enabled` 闸门）。
 
 ## 不变量
 

@@ -1746,13 +1746,13 @@ type ServerInterface interface {
 	// 可售套餐（仅 enabled 且未软删；订阅总开关关闭 ⇒ 503）
 	// (GET /api/user/subscription-plans)
 	GetUserSubscriptionPlans(w http.ResponseWriter, r *http.Request, params GetUserSubscriptionPlansParams)
-	// 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400）
+	// 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400；page 大到 (page-1)*page_size 会溢出 ⇒ 400，绝不 500；page<=0 按第 1 页）
 	// (GET /api/user/subscriptions)
 	GetUserSubscriptions(w http.ResponseWriter, r *http.Request, params GetUserSubscriptionsParams)
-	// 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、支付未启用 ⇒ 503）
+	// 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅总开关或支付未启用 ⇒ 503）
 	// (POST /api/user/subscriptions/checkout)
 	PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Request)
-	// 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409）
+	// 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409；订阅总开关关闭 ⇒ 503，任何写之前）
 	// (POST /api/user/subscriptions/{id}/auto-renew)
 	PostUserSubscriptionAutoRenew(w http.ResponseWriter, r *http.Request, id int64)
 	// 我的临时额度（仅有效额度：未过期且正余额，用尽/过期隐藏；expires_at 升序 FEFO 同序、永久最后；强制 user_id = 当前用户，无 user_id 参数防越权）
@@ -2019,19 +2019,19 @@ func (_ Unimplemented) GetUserSubscriptionPlans(w http.ResponseWriter, r *http.R
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400）
+// 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400；page 大到 (page-1)*page_size 会溢出 ⇒ 400，绝不 500；page<=0 按第 1 页）
 // (GET /api/user/subscriptions)
 func (_ Unimplemented) GetUserSubscriptions(w http.ResponseWriter, r *http.Request, params GetUserSubscriptionsParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、支付未启用 ⇒ 503）
+// 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅总开关或支付未启用 ⇒ 503）
 // (POST /api/user/subscriptions/checkout)
 func (_ Unimplemented) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409）
+// 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409；订阅总开关关闭 ⇒ 503，任何写之前）
 // (POST /api/user/subscriptions/{id}/auto-renew)
 func (_ Unimplemented) PostUserSubscriptionAutoRenew(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)

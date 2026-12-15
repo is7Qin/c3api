@@ -1140,8 +1140,12 @@ func (s *Service) OrderPayURL(ctx context.Context, o *domain.Order) (string, err
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	// 主题按订单自己的 Kind 选（ent 读回的行 Kind 为空 ⇒ 充值前缀）：订阅单付款后
-	// 即 paid ⇒ 重签对订阅单不可达（残差见 paySubject 的注释）。
+	// 主题按订单自己的 Kind 选，而 ent 读回的行 `Kind` **恒为空串** ⇒ 这里恒得充值
+	// 前缀。对订阅单这条路径**可达**：订单详情/列表对「pending 且未过期」的订单实时
+	// 重签（`handler/user/orders.go` 的 `userOrder`），而 checkout 建的订阅单在付款
+	// 前正是 pending。已知残差：订阅单的重签主题退回 `Balance_topup_`——它**只**是
+	// 网关账单上的展示串，不参与验签/金额/入账判定；ent 认识 `orders.kind` 后消除
+	// （现状由 `TestPendingSubscriptionOrderResignsWithTopupPrefix` 钉住）。
 	return s.buildPayURL(o, cfg)
 }
 
@@ -1199,9 +1203,14 @@ const (
 // 列，见 `domain.Order` 与 `repository.SubscriptionOrderMeta` 的注释）。
 //
 // 已知残差（有意接受，写进 `internal/service/AGENTS.md`）：详情页重签
-// （`OrderPayURL`）拿到的是 ent 读回的行 ⇒ `Kind` 为空 ⇒ 主题退回充值前缀。它
-// **不可达**于订阅单：`OrderPayURL` 只对 `pending` 且未过期的订单调用，而订阅单
-// 一旦付款即 `paid`；即便被手工调用，主题只是展示串，不参与验签/金额/入账判定。
+// （`OrderPayURL`）拿到的是 ent 读回的行 ⇒ `Kind` 为空 ⇒ 主题退回充值前缀
+// `Balance_topup_`。这条路径**可达**（不是"假想但走不到"）：`handler/user/orders.go`
+// 的 `userOrder` 对任何「`pending` 且未过期」的订单实时重签 `pay_url`，而 checkout
+// 建的订阅单在付款前正是 `pending`——用户在订单详情里再点支付，主题就是充值前缀。
+// 主题只是网关账单上的**展示串**，不参与验签/金额/入账判定，所以残差可接受；
+// ent 认识 `orders.kind` 后消除。两条用例分别钉住两端：
+//   - `TestPaymentSubjectPrefixByOrderKind`：建单路径（刚建的订阅单）是 `Subscription_`；
+//   - `TestPendingSubscriptionOrderResignsWithTopupPrefix`：重签路径退回 `Balance_topup_`。
 func paySubject(o *domain.Order) string {
 	if o.Kind == domain.OrderKindSubscription {
 		return paySubjectSubscription

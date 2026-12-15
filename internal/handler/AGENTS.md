@@ -192,18 +192,28 @@ tag `subscriptions`（**相对路径** ⇒ 根包 + `BaseURL=/api/admin`，admin
   自行钳制会静默变成最大合法值。checkout 响应里的 `amount_usd`/`pay_amount`/`rate` 是**另一套**
   表示（既有 `CreateOrderResponse` 的 string，`FormatUSDFromMilli`/`FormatMinor`/
   `FormatRateMicro`）——同一响应里两套金额表示不混型。
-- **`include_deleted` 缺省 true**：管理面要能看到下架/软删的套餐才能恢复/排错；用户面由 service
-  收口（只 enabled 且未软删），handler 不传该开关。
+- **`include_deleted` 缺省 true**：管理面要能看到软删的套餐才能**排错/审计**（名字为什么冲突、
+  这行被谁删的）；用户面由 service 收口（只 enabled 且未软删），handler 不传该开关。
+  **软删不可逆**：没有恢复端点（`DeleteSubscriptionPlan` 只写 `deleted_at`），而
+  `subscription_plans_name_key` 是**普通唯一索引**（不带 `deleted_at` 谓词）⇒ 被软删的名字
+  **永久占用**，同名套餐此后一律 409。"能看见软删行"≠"能恢复"，别在文档/UI 里承诺恢复。
 - **`GET /subscriptions` 没有 `plan_id` 谓词**：D2a 的 `SubscriptionListQuery` 只有
   `user_id/status/created_from/created_to` 四轴。要按套餐过滤属报表面（F 切片），别在 handler
   加一个 service 不认识的字段来"看起来支持"。
 - **`POST /subscriptions` 的 `starts_at` 必填**：它是锚点（`period_start = B_0 = starts_at`）。
   schema 的 `required` 不是运行时校验（严格解码只拒未知键），故 handler 显式判零值 →
   400 `starts_at is required`。**不得**默认 now：那会把"下月开通"静默变成"今天发一期授信"。
+- **`required` 的标量要判「键在场」**（`httpface.DecodeRaw` + `httpface.HasJSONKey`，两个辅助
+  `decodeSubscriptionPlanInput`/`decodePatchCycleInput`）：`enabled`（bool）与
+  `granted_amount_usd`（number）的**键缺席与零值解码后无法区分** ⇒ 少写一个字段会把套餐静默
+  建成下架（用户面目录看不见）、把本期授信静默清零（却回 200）。显式 `false`/`0` 仍然合法
+  （"先建后上架"/"这一期不给授信"是真实意图）。别用"默认值兜底"绕过——那等于替运营改语义。
 - **`PatchSubscription` 是七字段全量替换**：service 逐字段赋值（缺席即零值）⇒ 契约把七个字段
   都标 `required`。缺 `period_kind` 会直接 400（词表校验），不会"保持不变"。
 - **`PatchSubscriptionCycle` 的路径段是 `n`（cycle_index）**，body 是 `granted_amount_usd`
-  （USD → 单位）；只改本期，下一期回到套餐值。
+  （USD → 单位）；只改本期，下一期回到套餐值。槽号 **`< 0` ⇒ 400**
+  （`validCycleIndex`）：交给 service 只会得到一条误导性的 409（"这一格没有未收口周期"），
+  而真正的答案是"槽号不合法"——与路径 id `<= 0` 同一条纪律。
 - **`cancel` 与 `revoke` 是同一动作的两个端点别名**：都调 `RevokeSubscription`
   （设计 v14 注 2），都幂等（第二次不再写 `subscription_revoked` 事件）。实现共用
   `revokeSubscription` 一个私有方法，别写两份投影。
@@ -218,9 +228,17 @@ tag `subscriptions`（**相对路径** ⇒ 根包 + `BaseURL=/api/admin`，admin
   一律 404（不泄露存在性）。
 - **可空 key 不省略**：`SubscriptionDetail.plan`/`grant`、`SubscriptionCycle.change_kind`/
   `close_reason` 等是 required+nullable（生成指针无 `omitempty`）⇒ JSON 恒出现 `null`。
+- **生成枚举常量名**（`SubscriptionStatus*`、`PostSubscriptionGrantResponseOutcomeAlready`、
+  `SubscriptionPeriodKind*`、`userapi.Active/Disabled` 等）**可能没有类型前缀、且会随新增枚举
+  漂移**：oapi-codegen v2.4.1 的去冲突逻辑按"已被前缀化后的键集"比较、**顺序相关**（新增一个
+  含同名值的枚举就可能让某个类型退回短名，D2b 的 `UserStatusActive → Active` 就是这样发生的）。
+  ⇒ **不得把生成的常量名当契约**：跨包/跨切片只按**字符串值**断言（`string(x)` 或
+  `require.Equal(t, "active", …)`），更不要把它们写进文档或前端约定。生成是确定性的
+  （两次 `go generate` 逐字节相同），所以漂移只发生在"代码变了"的时候——那时改断言，别手改生成物。
 - **测试**：`internal/handler/subscriptions_test.go`（每个 op 一组：映射、金额往返与溢出、
-  `include_deleted`、`starts_at`、时间窗/分页参数原样下传、详情 null 键、七字段替换、本期覆盖、
-  三态发放、cancel/revoke 幂等、升级矩阵、14 条路由都已注册）。
+  `include_deleted` 与 `search` 参数原样下传、`starts_at`、时间窗/分页参数原样下传、详情 null 键、
+  七字段替换、本期覆盖（含键缺席 400 与负槽号 400）、三态发放（`issued`/`skipped`/`already`）、
+  cancel/revoke 幂等、升级矩阵与两条**冻结错误串**、14 条路由都已注册）。
 
 ## 不变量
 

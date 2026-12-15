@@ -2364,7 +2364,7 @@ type OverviewTrend struct {
 
 // PatchSubscriptionCycleRequest defines model for PatchSubscriptionCycleRequest.
 type PatchSubscriptionCycleRequest struct {
-	// GrantedAmountUsd 本期授信（USD；只改本期，下一期回到套餐值；调小不追缴）
+	// GrantedAmountUsd 本期授信（USD；只改本期，下一期回到套餐值；调小不追缴）。必填：键缺失 ⇒ 400（缺席与 0 解码后同形，零值兜底会静默清零本期授信）；显式 0 = 这一期不给授信
 	GrantedAmountUsd float64 `json:"granted_amount_usd"`
 }
 
@@ -3915,7 +3915,9 @@ type SubscriptionPlanInput struct {
 
 	// Description 缺省 = 空串（PUT 是整体替换）
 	Description *string `json:"description,omitempty"`
-	Enabled     bool    `json:"enabled"`
+
+	// Enabled 必填：键缺失 ⇒ 400（bool 的缺席与 false 解码后同形，零值兜底会把「要上架」静默建成下架）；显式 false = 下架/先建后上架
+	Enabled bool `json:"enabled"`
 
 	// GraceDays 0..30（越界 ⇒ 400）
 	GraceDays int `json:"grace_days"`
@@ -5499,7 +5501,7 @@ type ServerInterface interface {
 	// TTFT 聚合（sketch 或 exact）
 	// (GET /stats/ttft)
 	GetStatsTTFT(w http.ResponseWriter, r *http.Request, params GetStatsTTFTParams)
-	// 套餐目录列表（含停用；include_deleted 缺省 true——管理面要能恢复/排错）
+	// 套餐目录列表（含停用；include_deleted 缺省 true——管理面要能排错/审计软删行；软删不可逆：无恢复端点、名字被唯一索引永久占用）
 	// (GET /subscription-plans)
 	GetSubscriptionPlans(w http.ResponseWriter, r *http.Request, params GetSubscriptionPlansParams)
 	// 建套餐（name 唯一冲突 ⇒ 409；周期/金额越界 ⇒ 400）
@@ -6258,7 +6260,7 @@ func (_ Unimplemented) GetStatsTTFT(w http.ResponseWriter, r *http.Request, para
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 套餐目录列表（含停用；include_deleted 缺省 true——管理面要能恢复/排错）
+// 套餐目录列表（含停用；include_deleted 缺省 true——管理面要能排错/审计软删行；软删不可逆：无恢复端点、名字被唯一索引永久占用）
 // (GET /subscription-plans)
 func (_ Unimplemented) GetSubscriptionPlans(w http.ResponseWriter, r *http.Request, params GetSubscriptionPlansParams) {
 	w.WriteHeader(http.StatusNotImplemented)

@@ -1506,7 +1506,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 套餐目录列表（含停用；include_deleted 缺省 true——管理面要能恢复/排错） */
+        /** 套餐目录列表（含停用；include_deleted 缺省 true——管理面要能排错/审计软删行；软删不可逆：无恢复端点、名字被唯一索引永久占用） */
         get: operations["GetSubscriptionPlans"];
         put?: never;
         /** 建套餐（name 唯一冲突 ⇒ 409；周期/金额越界 ⇒ 400） */
@@ -2544,7 +2544,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400） */
+        /** 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400；page 大到 (page-1)*page_size 会溢出 ⇒ 400，绝不 500；page<=0 按第 1 页） */
         get: operations["GetUserSubscriptions"];
         put?: never;
         post?: never;
@@ -2563,7 +2563,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、支付未启用 ⇒ 503） */
+        /** 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅总开关或支付未启用 ⇒ 503） */
         post: operations["PostUserSubscriptionCheckout"];
         delete?: never;
         options?: never;
@@ -2582,7 +2582,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409） */
+        /** 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409；订阅总开关关闭 ⇒ 503，任何写之前） */
         post: operations["PostUserSubscriptionAutoRenew"];
         delete?: never;
         options?: never;
@@ -8489,6 +8489,7 @@ export interface components {
             concurrency_floor: number;
             /** @description 0..30（越界 ⇒ 400） */
             grace_days: number;
+            /** @description 必填：键缺失 ⇒ 400（bool 的缺席与 false 解码后同形，零值兜底会把「要上架」静默建成下架）；显式 false = 下架/先建后上架 */
             enabled: boolean;
             sort: number;
         };
@@ -8732,7 +8733,7 @@ export interface components {
         PatchSubscriptionCycleRequest: {
             /**
              * Format: double
-             * @description 本期授信（USD；只改本期，下一期回到套餐值；调小不追缴）
+             * @description 本期授信（USD；只改本期，下一期回到套餐值；调小不追缴）。必填：键缺失 ⇒ 400（缺席与 0 解码后同形，零值兜底会静默清零本期授信）；显式 0 = 这一期不给授信
              */
             granted_amount_usd: number;
         };
