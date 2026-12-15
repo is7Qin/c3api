@@ -15,7 +15,13 @@ package repository
 //     （W4）。必须用**已跑内嵌迁移的库**（`pgtest.CloneEmpty` + `migrate.Up`；
 //     `CloneEmpty` 未迁移的空库 `to_regclass` 恒 NULL 会让门永不生效）：表不存在
 //     ⇒ skip 并写明理由；存在 ⇒ 按**最终 SQL 值**断言 `NOT EXISTS` +
-//     `subscription_cycles` + `settled_at IS NULL`。
+//     `subscription_cycles` + `settled_at IS NULL`。**0023 落地后本门已转 PASS**
+//     （不再 skip）。
+//   - TestPGReclaimSkipsOpenCycles：切片 D 的**行为门**（设计 §7.4 / F5）——被
+//     `settled_at IS NULL` 的周期认领（`grant_temp_balance_id`）的过期正额行**不回收**；
+//     无 cycle / cycle 已收口的过期正额行照常回收；`RowsAffected` 只计被回收的行；
+//     把认领周期收口后同一行才被回收。夹具用 raw SQL 造 0023 的四张表（`users` /
+//     `subscription_plans` / `subscriptions` / `subscription_cycles`）。
 //
 // 为什么在内部测试包（`package repository`）而不是 `repository_test`：前瞻门要读
 // 未导出的 `reclaimExpiredTempBalancesSQL` 的**值**（spec W4 要求按值断言，D 把排除
@@ -209,6 +215,125 @@ func TestPGReclaimErrorsDoNotLeakSQL(t *testing.T) {
 	require.NotContains(t, err.Error(), "UPDATE", "错误不得含 SQL 文本")
 	require.NotContains(t, err.Error(), "temp_balances", "错误不得含表名")
 	require.NotContains(t, err.Error(), "LIMIT", "错误不得含 SQL 文本/参数")
+}
+
+// TestPGReclaimSkipsOpenCycles 是「未收口周期排除」的**行为门**（设计 §7.4 / F5；
+// spec subscription-schema §4.5 ④）：回收器不得抢在收口之前零化被认领的授信行——
+// `closeCycle`（D2）要读该周期的剩余额写 `unused_amount` 报表快照，抢跑会让快照恒 0。
+//
+// 夹具用 raw SQL 造 0023 的四张表（`pgtest.Clone` 的 ent automigrate 空库**没有**
+// 这些表；本文件一律走 `newReclaimMigratedDB` = `CloneEmpty` + `migrate.Up`）。
+// 三条夹具坑（spec §4.5）：
+//   - 「一人一活跃」部分唯一 ⇒ 两个 active 订阅必须挂在**不同 user** 上；
+//   - `UNIQUE (subscription_id, cycle_index, segment)` ⇒ 同订阅第二条 cycle 要换槽号；
+//   - `order_id` 留 NULL（部分唯一只作用于非 NULL 行）。
+//
+// 三行夹具 + 两阶段断言：
+//
+//	A 被**未收口** cycle 认领 ⇒ 第一阶段不回收（amount 保持 500），收口后才回收；
+//	B 没有任何 cycle ⇒ 第一阶段就回收；
+//	C 被**已收口** cycle 认领 ⇒ 第一阶段就回收（收口过的行不再受保护）。
+func TestPGReclaimSkipsOpenCycles(t *testing.T) {
+	ctx := context.Background()
+	repos, pool := newReclaimMigratedDB(t)
+
+	// 两个 user：一人一活跃订阅（部分唯一 subscriptions_one_active_user）。
+	_, err := pool.Exec(ctx, `
+INSERT INTO users (id, email, password_hash, created_at, updated_at) VALUES
+        (1, 'reclaim-open@example.com', 'reclaim-hash', now(), now()),
+        (2, 'reclaim-plain@example.com', 'reclaim-hash', now(), now())`)
+	require.NoError(t, err, "users 夹具")
+
+	var planID int64
+	require.NoError(t, pool.QueryRow(ctx, `
+INSERT INTO subscription_plans (name, period_kind, period_count, price, allowance)
+VALUES ('reclaim-probe-plan', 'months', 1, 0, 0) RETURNING id`).Scan(&planID),
+		"subscription_plans 夹具（NOT NULL 无默认列：name/period_kind/period_count/price/allowance）")
+
+	var subOpen, subSettled int64
+	require.NoError(t, pool.QueryRow(ctx, `
+INSERT INTO subscriptions (user_id, plan_id, period_kind, period_count, price, allowance,
+                           status, source, started_at, period_start, period_end, anchor_day)
+VALUES (1, $1, 'months', 1, 0, 0, 'active', 'admin', now(), now(), now() + interval '1 month', 1)
+RETURNING id`, planID).Scan(&subOpen), "subscriptions 夹具（未收口周期所属订阅）")
+	require.NoError(t, pool.QueryRow(ctx, `
+INSERT INTO subscriptions (user_id, plan_id, period_kind, period_count, price, allowance,
+                           status, source, started_at, period_start, period_end, anchor_day)
+VALUES (2, $1, 'months', 1, 0, 0, 'active', 'admin', now(), now(), now() + interval '1 month', 1)
+RETURNING id`, planID).Scan(&subSettled), "subscriptions 夹具（已收口周期所属订阅，user 2）")
+
+	now := time.Now()
+	hourAgo := now.Add(-time.Hour)
+	insertTempBalance(t, ctx, pool, 1, 500, &hourAgo, "claimed-by-open-cycle")
+	insertTempBalance(t, ctx, pool, 2, 700, &hourAgo, "no-cycle")
+	insertTempBalance(t, ctx, pool, 2, 900, &hourAgo, "claimed-by-settled-cycle")
+
+	tempBalanceID := func(note string) int64 {
+		t.Helper()
+		var id int64
+		require.NoError(t, pool.QueryRow(ctx,
+			`SELECT id FROM temp_balances WHERE note = $1`, note).Scan(&id), "取 temp_balances.id（%s）", note)
+		return id
+	}
+	tempBalanceAmount := func(note string) int64 {
+		t.Helper()
+		var amount int64
+		require.NoError(t, pool.QueryRow(ctx,
+			`SELECT amount FROM temp_balances WHERE note = $1`, note).Scan(&amount), "读 temp_balances.amount（%s）", note)
+		return amount
+	}
+
+	// A 的授信行被一个**未收口**周期认领（settled_at / close_reason 同时留 NULL）。
+	var openCycleID int64
+	require.NoError(t, pool.QueryRow(ctx, `
+INSERT INTO subscription_cycles (subscription_id, cycle_index, plan_id, period_kind, period_count,
+                                 price, allowance, period_start, period_end, grant_temp_balance_id)
+VALUES ($1, 0, $2, 'months', 1, 0, 0, now() - interval '1 month', now() + interval '1 month', $3)
+RETURNING id`, subOpen, planID, tempBalanceID("claimed-by-open-cycle")).Scan(&openCycleID),
+		"subscription_cycles 夹具（未收口：settled_at/close_reason 均 NULL）")
+
+	// C 的授信行被一个**已收口**周期认领（settled_at 与 close_reason 必须成对写：
+	// subscription_cycles_settled_check 要求 (settled_at IS NULL) = (close_reason IS NULL)）。
+	_, err = pool.Exec(ctx, `
+INSERT INTO subscription_cycles (subscription_id, cycle_index, plan_id, period_kind, period_count,
+                                 price, allowance, period_start, period_end, grant_temp_balance_id,
+                                 settled_at, close_reason)
+VALUES ($1, 0, $2, 'months', 1, 0, 0, now() - interval '1 month', now() + interval '1 month', $3,
+        now(), 'expire')`, subSettled, planID, tempBalanceID("claimed-by-settled-cycle"))
+	require.NoError(t, err, "subscription_cycles 夹具（已收口：settled_at + close_reason='expire'）")
+
+	countBefore := countTempBalances(t, ctx, pool, `true`)
+
+	// —— 第一阶段：A 受保护，B/C 被回收 ——
+	n, err := repos.ReclaimExpiredTempBalances(ctx, 5000)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, n, "RowsAffected 只计被回收的行（B 无 cycle + C 已收口）")
+	require.EqualValues(t, 500, tempBalanceAmount("claimed-by-open-cycle"),
+		"被未收口周期认领的过期正额行**不得**被回收（收口要读剩余额做 unused_amount 快照）")
+	require.Zero(t, tempBalanceAmount("no-cycle"), "无 cycle 的过期正额行必须被回收")
+	require.Zero(t, tempBalanceAmount("claimed-by-settled-cycle"),
+		"已收口周期认领的行不再受保护（settled_at 非空）")
+	require.EqualValues(t, countBefore, countTempBalances(t, ctx, pool, `true`),
+		"回收只置 0、不删行：COUNT(*) 不变")
+
+	// 幂等：再跑一次不再动 A（仍有未收口周期保护），其余已收敛 ⇒ 返回 0。
+	n, err = repos.ReclaimExpiredTempBalances(ctx, 5000)
+	require.NoError(t, err)
+	require.Zero(t, n, "第二次回收必须返回 0（A 仍被未收口周期保护）")
+	require.EqualValues(t, 500, tempBalanceAmount("claimed-by-open-cycle"))
+
+	// —— 第二阶段：把 A 的周期收口后再回收 ⇒ A 被置 0 ——
+	_, err = pool.Exec(ctx,
+		`UPDATE subscription_cycles SET settled_at = now(), close_reason = 'expire' WHERE id = $1`,
+		openCycleID)
+	require.NoError(t, err, "收口必须成对写 settled_at + close_reason（配对 CHECK）")
+	n, err = repos.ReclaimExpiredTempBalances(ctx, 5000)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n, "收口后 A 的授信行才进回收范围")
+	require.Zero(t, tempBalanceAmount("claimed-by-open-cycle"), "收口后回收允许零化该行")
+	require.Zero(t, countTempBalances(t, ctx, pool,
+		`amount > 0 AND expires_at IS NOT NULL AND expires_at < now()`),
+		"最终所有过期正额行都已回收（无未收口周期保护的行）")
 }
 
 // TestPGReclaimSQLExcludesOpenCyclesOnceCyclesTableExists W4：切片 D 的**前瞻门**。

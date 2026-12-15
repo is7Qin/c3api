@@ -34,30 +34,38 @@ import (
 // 纪律（改这条 SQL 前先读 internal/billing/AGENTS.md 的「孤儿授信回收」节）：
 //   - **只置 0，不删行**（`amount = 0`；`COUNT(*)` 不变）；不碰 `amount <= 0`（负额
 //     是扣减记录，不倒扣）、不碰 `expires_at IS NULL`（永久）、不碰未过期行；
+//   - **不碰被「未收口周期」认领的行**（`subscription_cycles.grant_temp_balance_id`
+//     指向它且 `settled_at IS NULL`）：收口（`closeCycle`，D2）要读该周期授信的剩余额
+//     写 `unused_amount` 报表快照，回收抢跑先零化会让快照恒 0（设计 §7.4 / F5）；
 //   - `ORDER BY expires_at` 升序（最老的先回收）+ `LIMIT $1` + `FOR UPDATE SKIP
 //     LOCKED`：每批有界、并发回收器取不相交批次、不锁 FEFO 的在用行；
 //   - 设计字面 `LIMIT 5000` → 本实现 `LIMIT $1`（调用方常量 5000）是有意偏离：
 //     同一语义、上限参数化（测试与计划实测要注入更小的批）；
 //   - 调用方**循环到返回 0**（不是 join 行数——见设计 §7.4）。
 //
-// ⚠ **切片 D 义务（前瞻门兜底）**：`subscription_cycles` 在切片 D 的
-// `0023_subscription_core` 才建（设计 §6.1/§7.3）。D 之前不存在 cycle 行，排除恒真，
-// 回收所有过期正额行 = 正确行为。**切片 D 引入 `subscription_cycles` 的同一次改动
-// 必须把下面这行补进本 SQL**（收口要读剩余额做 `unused_amount` 报表快照，回收不得
-// 抢跑；设计 §7.4 + F5）：
+// **未收口周期排除（已由 0023 + 本改动落地）**：`subscription_cycles` 由迁移
+// `0023_subscription_core` 建（设计 §6.1/§7.3），head<23 的库上本二进制走启动门的
+// ModeReadonly（`RequiredVersion=23`）⇒ 本 SQL 引用它是安全的（与 D2 的 raw SQL 面
+// 同一条水位保证）。排除条件是下面这句（**保持同一行字面**——前瞻门按字面子串断言）：
 //
-//	AND NOT EXISTS (SELECT 1 FROM subscription_cycles c
-//	                 WHERE c.grant_temp_balance_id = t.id AND c.settled_at IS NULL)
+//	AND NOT EXISTS (SELECT 1 FROM subscription_cycles c WHERE c.grant_temp_balance_id = t.id AND c.settled_at IS NULL)
 //
-// 前瞻门 `TestPGReclaimSQLExcludesOpenCyclesOnceCyclesTableExists`
-// （temp_reclaim_pg_test.go）：`to_regclass('public.subscription_cycles')` 为 NULL
-// ⇒ skip 并写明理由；表存在 ⇒ 按**最终 SQL 值**断言同时含 `NOT EXISTS` /
-// `subscription_cycles` / `settled_at IS NULL`（D 把排除拆成 const 拼接也不会误红）。
+// 语义：一个未收口周期（`settled_at IS NULL`）通过 `grant_temp_balance_id` 认领的授信
+// 行**不由回收器零化**——收口要读剩余额写 `unused_amount` 报表快照（设计 §7.4 / F5），
+// 回收抢跑会让快照恒 0。`closeCycle` 与 `unused_amount` 本身仍由切片 D2 实现。
+//
+// 两个门钉住它：
+//   - 前瞻门 `TestPGReclaimSQLExcludesOpenCyclesOnceCyclesTableExists`
+//     （temp_reclaim_pg_test.go）：表不存在 ⇒ skip；存在 ⇒ 按**最终 SQL 值**断言同时含
+//     `NOT EXISTS` / `subscription_cycles` / `settled_at IS NULL`（0023 落地后已转 PASS）；
+//   - 行为门 `TestPGReclaimSkipsOpenCycles`：被未收口 cycle 认领的过期正额行不回收、
+//     无 cycle 的行回收、`RowsAffected` 只计被回收的行、收口后再回收该行被置 0。
 //
 // 本 SQL 是**唯一文本**：worker/测试/脚本都不得复制（测试引用本 const 或调方法）。
 const reclaimExpiredTempBalancesSQL = `WITH gone AS (
 	SELECT t.id FROM temp_balances t
 	 WHERE t.amount > 0 AND t.expires_at IS NOT NULL AND t.expires_at < now()
+	 AND NOT EXISTS (SELECT 1 FROM subscription_cycles c WHERE c.grant_temp_balance_id = t.id AND c.settled_at IS NULL)
 	 ORDER BY t.expires_at
 	 LIMIT $1 FOR UPDATE SKIP LOCKED)
 UPDATE temp_balances t SET amount = 0 FROM gone WHERE t.id = gone.id`

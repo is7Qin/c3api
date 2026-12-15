@@ -96,6 +96,13 @@
   `expires_at IS NULL`**（永久）、**不碰未过期行**。`TempBalanceReclaimer` 是窄端口（方向：
   实现 → 契约），生产实现 `*repository.Repository`，装配点编译期断言在
   `cmd/server/wiring_billing.go`；`billing` 因此仍不 import `internal/repository`。
+  **未收口周期排除已落地**（切片 D1，0023 建出 `subscription_cycles` 的同一次改动）：SQL 的
+  CTE WHERE 还含 `AND NOT EXISTS (SELECT 1 FROM subscription_cycles c WHERE
+  c.grant_temp_balance_id = t.id AND c.settled_at IS NULL)` ⇒ 被未收口周期认领的授信行
+  **不由回收器零化**（`closeCycle` 要读剩余额写 `unused_amount` 报表快照，抢跑会让快照恒 0；
+  设计 §7.4 / F5）。`closeCycle` 与 `unused_amount` 本身仍由切片 D2 实现；行为证据是
+  `repository` 的 `TestPGReclaimSkipsOpenCycles`（未收口 ⇒ 不回收；无 cycle / 已收口 ⇒ 回收；
+  收口后 ⇒ 回收），前瞻门 `TestPGReclaimSQLExcludesOpenCyclesOnceCyclesTableExists` 已转 PASS。
 - **不是产品语义，是 0022 索引的规模保险**：到期作废由 FEFO 谓词的 `expires_at > now()` 保证
   （过期行本来就不可花，请求期快照最多再把它算进可花 ≤ `BalanceRefreshInterval`）；而
   `tempbalance_active_grant` 的部分索引谓词只有 `amount > 0`（`now()` 不是 immutable）⇒ 过期

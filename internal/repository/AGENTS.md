@@ -222,31 +222,53 @@
   expires_at < now()`；边界 `expires_at == now()` 两边都不含（下一 tick 才回收）。**别宣称
   「回收与 FEFO 行集天然不相交」**——两条语句各用自己的事务 `now()`，诚实并发口径见
   `internal/billing/AGENTS.md` 的「孤儿授信回收」节。
-  - **切片 D 待补**：引入 `subscription_cycles`（0023）的同一次改动必须把
-    `AND NOT EXISTS (SELECT 1 FROM subscription_cycles c WHERE c.grant_temp_balance_id = t.id
-    AND c.settled_at IS NULL)` 补进该 const（设计 §7.4/F5：收口要读剩余额做 `unused_amount`
-    快照）。前瞻门 `TestPGReclaimSQLExcludesOpenCyclesOnceCyclesTableExists`
+  - **未收口周期排除（已落地）**：0023 建出 `subscription_cycles` 之后，该 const 的 CTE
+    WHERE 含 `AND NOT EXISTS (SELECT 1 FROM subscription_cycles c WHERE
+    c.grant_temp_balance_id = t.id AND c.settled_at IS NULL)`（**同一行字面**——前瞻门按字面
+    子串断言，换行/多空格会红）。语义：一个未收口周期（`settled_at IS NULL`）通过
+    `grant_temp_balance_id` 认领的授信行**不由回收器零化**——`closeCycle`（D2）要读剩余额写
+    `unused_amount` 报表快照，抢跑会让快照恒 0（设计 §7.4 / F5）。`closeCycle` 与
+    `unused_amount` 本身仍在切片 D2；本切片只补排除（行为在 D2 写入 cycle 行之前是 no-op）。
+    `subscription_cycles` 的存在性由 `RequiredVersion=23` 保证（head<23 的库走启动门
+    ModeReadonly），所以本 SQL 引用它是安全的（与 D2 的 raw SQL 面同一条水位保证）。
+    前瞻门 `TestPGReclaimSQLExcludesOpenCyclesOnceCyclesTableExists`
     （`temp_reclaim_pg_test.go`）：表不存在 ⇒ `t.Skip` 带理由；存在 ⇒ 按**最终 SQL 值**断言
-    含 `NOT EXISTS` / `subscription_cycles` / `settled_at IS NULL`（D 把排除拆 const 拼接也
-    不误红）。门**必须**用已跑内嵌迁移的库（`pgtest.CloneEmpty` + `migrate.Up`，
-    `newReclaimMigratedDB`）——未迁移空库 `to_regclass` 恒 NULL 会让门永不生效。
+    含 `NOT EXISTS` / `subscription_cycles` / `settled_at IS NULL`（把排除拆 const 拼接也不
+    误红）。门**必须**用已跑内嵌迁移的库（`pgtest.CloneEmpty` + `migrate.Up`，
+    `newReclaimMigratedDB`）——未迁移空库 `to_regclass` 恒 NULL 会让门永不生效。**0023 落地
+    后本门已转 PASS（不再 skip）**。
   - **行为门**（同文件；内部测试包要读 const 值 ⇒ 不能用 `pgtest.Clone`，照 `openWalletPlanDB`
     走 `CloneEmpty`+`migrate.Up`）：`TestPGReclaimExpiredTempBalances`（过期正额 → `amount=0`
     且 `COUNT(*)` 不变；未过期/永久/过期负额/零额**逐列原样**；返回行数 = 置零行数；二次调用
     返回 0；`batchLimit=2` 分批 2/2/1/0 清完）；`TestPGReclaimErrorsDoNotLeakSQL`
-    （`batchLimit <= 0` 与驱动错误都只包前缀、不透出 SQL）。
+    （`batchLimit <= 0` 与驱动错误都只包前缀、不透出 SQL）；
+    `TestPGReclaimSkipsOpenCycles`（**未收口周期排除的行为证据**：A 被 `settled_at IS NULL`
+    的 cycle 认领 ⇒ 第一阶段不回收、幂等重跑仍返回 0；B 无 cycle ⇒ 回收；C 被已收口 cycle
+    认领 ⇒ 回收；`RowsAffected` 只计被回收行；把 A 的周期 `UPDATE … SET settled_at = now(),
+    close_reason = 'expire'`（**必须成对写**，`subscription_cycles_settled_check` 要求）之后再
+    回收 ⇒ A 被置 0。夹具是 raw SQL 造 0023 四表，三条坑：一人一活跃订阅要用两个 user、
+    同订阅第二条 cycle 要换 `cycle_index`、`order_id` 留 NULL）。
   - **计划实测**（`-tags walletplan` 的 `TestWalletPlanVerify/reclaim`，`wallet_plan_verify_test.go`；
     夹具 20,000 在用正额 + 300,000 `amount<=0` + 20,000 过期正额 + 50 永久，`ANALYZE` 后；
-    PG 18.7 本机实测；**这是唯一会真的执行 UPDATE 的段**）：
+    PG 18.7 本机实测；**这是唯一会真的执行 UPDATE 的段**）。
+    **⚠ 未收口周期排除（0023 + 本切片）落地后计划多了一个 Anti 连接节点**：`subscription_cycles`
+    为空/未 ANALYZE 时是 `Nested Loop (Anti)`，内侧 `Materialize → Seq Scan on
+    subscription_cycles`（行数估计 1）；有真实 cycle 行（spec 的 A/B 档：20k cycles / 10k 未收口）
+    时退化为 `Hash Join (Right Anti)`。**索引腿的计划行数不变**（同库 A/B 实测
+    40,500 → 40,500）——排除只加了一个空表的检索引擎节点，不改位图腿的选择性。本节的数字是
+    **排除落地后的一次复测**（下面括号里同时给出排除前的 4 次运行区间，两者互相覆盖）：
     - **有索引 `EXPLAIN (FORMAT JSON)`**（`$1=5000`）：`ModifyTable → Limit → LockRows → Sort →
       Bitmap Heap Scan on temp_balances（Filter: expires_at IS NOT NULL AND expires_at < now()）
-      → Bitmap Index Scan on tempbalance_active_grant`；**无 `Seq Scan on temp_balances`**；
-      位图索引腿 `Plan Rows` 39,786–40,761（4 次运行实测；≈ `amount > 0` 基线 40,050；断言
-      ≤1.5× 且 <0.25× 总行 340,050）——父 `Bitmap Heap Scan` 的 `Plan Rows` 是过滤后的
-      2,295–2,453，**不是**这个数。
-    - **执行一次**（`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`）：实测 28.2–33.0 ms /
-      shared_hit=144,818（4 次运行恒定）/ shared_read=0 / `Rows Removed by Filter`=20,050
-      （恒定）/ Sort `quicksort` `Memory` 1,550 KB。**`EXPLAIN (ANALYZE)` 不返回 affected /
+      → Bitmap Index Scan on tempbalance_active_grant`，堆节点下再挂一个 **Anti 连接**（内侧
+      `Seq Scan on subscription_cycles`，空表时是 `Materialize` 包着的 `Nested Loop (Anti)`）；
+      **无 `Seq Scan on temp_balances`**。位图索引腿 `Plan Rows` 39,854（排除落地后 1 次运行；
+      排除前 4 次区间 39,786–40,761；≈ `amount > 0` 基线 40,050；断言 ≤1.5× 且 <0.25× 总行
+      340,050）——父 `Bitmap Heap Scan` 的 `Plan Rows` 是过滤后的 2,296（排除前区间
+      2,295–2,453），**不是**这个数。
+    - **执行一次**（`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`）：排除落地后实测 28.94 ms /
+      shared_hit=145,450 / shared_read=0 / `Rows Removed by Filter`=20,050 / Sort `quicksort`
+      `Memory` 1,550 KB（排除前 4 次：28.2–33.0 ms、shared_hit=144,818 恒定——**多出的
+      ~630 buffers 就是那个 Anti 节点的空表 Seq Scan**，行过滤与排序面不变）。**`EXPLAIN (ANALYZE)` 不返回 affected /
       `UPDATE n` 标签**（无 RETURNING 时 Update 节点 rows=0.00）⇒ 事后 `SELECT count(*)`
       断言：`amount=0` 且过期的行恰 5,000、过期仍正额恰 15,000、在用/永久/非正三类**整行
       md5 指纹原样**、过期行除 amount 外各列指纹原样、`COUNT(*)` 不变。
@@ -260,8 +282,9 @@
       立即按 0022 DDL 重建并核 `indexdef`）：计划回落 `Bitmap Index Scan on
       tempbalance_user_id_expires_at`（`Index Cond: expires_at IS NOT NULL AND expires_at <
       now()` 落在 `(user_id, expires_at)` 第二列，PG 18 skip scan），**不是 Seq Scan**；位图
-      索引腿 `Plan Rows` 19,694–20,318（4 次运行实测）、堆 `Filter: amount > 0`、`Rows
-      Removed by Filter`=0；执行 29.6–44.0 ms / shared_hit=147,180（恒定）/ shared_read=0；
+      索引腿 `Plan Rows` 19,807（排除落地后 1 次运行；排除前 4 次区间 19,694–20,318）、堆
+      `Filter: amount > 0`、`Rows Removed by Filter`=0；执行 30.91 ms / shared_hit=148,046 /
+      shared_read=0（排除前 4 次：29.6–44.0 ms / 147,180）；
       事后同样 5,000 置 0 / 15,000 正额。**不对 buffers 做严格数值断言**（受缓存状态影响）
       ——判别靠「索引名 == tempbalance_active_grant」+「索引腿 Plan Rows ∝ amount>0」。
     - **两条解读提示**：① **Sort 是全量排序不是 top-N**（`Limit → LockRows → Sort`：行锁之后
