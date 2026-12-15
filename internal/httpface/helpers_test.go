@@ -122,3 +122,49 @@ func TestFormatUSDFromMilli(t *testing.T) {
 	require.NotEqual(t, legacyByOldDivisor, FormatUSDFromMilli(domain.MoneyUnitsPerUSD),
 		"除数必须按新单位（1 分 = 1e7 单位），不是旧的 /1000")
 }
+
+// TestHasNonNullJSONKey 「required 标量必须有真值」的键判据：出现且值不是显式 null。
+// 与 HasJSONKey「出现即算（含 null）」的差别**只**在显式 null 上——两者混用会把
+// `{"enabled":null}` 放进写面（`json.Unmarshal(null, &bool)` 静默置零）。
+func TestHasNonNullJSONKey(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"有真值 true", `{"enabled":true}`, true},
+		{"有真值 false（显式零值合法）", `{"enabled":false}`, true},
+		// 本判据只看「原始键在且不是 null」，类型对不对是 Decode 的职责
+		// （`{"enabled":0}` 会在这里通过、在 Decode 处 400）。
+		{"有真值 0", `{"enabled":0}`, true},
+		{"显式 null ⇒ 不算给值", `{"enabled":null}`, false},
+		{"显式 null 带空白", `{"enabled": null }`, false},
+		{"键缺席", `{}`, false},
+		{"整体 null（顶层不是对象）", `null`, false},
+		{"同名键只出现在嵌套层", `{"plan":{"enabled":null}}`, false},
+		{"重复键后者胜（末值为真）", `{"enabled":null,"enabled":true}`, true},
+		{"重复键后者胜（末值为 null）", `{"enabled":true,"enabled":null}`, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := HasNonNullJSONKey([]byte(c.body), "enabled")
+			require.NoError(t, err)
+			require.Equal(t, c.want, got)
+		})
+	}
+
+	// 顶层数组/标量/坏 JSON ⇒ 解析错误（调用方据此回 400 invalid json，
+	// 不是"键不出现"的 400 xxx is required——两条都是 400，但文案与原因不同）。
+	for _, body := range []string{`[{"enabled":true}]`, `"enabled"`, `123`, `{"enabled":`} {
+		_, err := HasNonNullJSONKey([]byte(body), "enabled")
+		require.Error(t, err, body)
+	}
+
+	// 与 HasJSONKey 的差别就是这一格：显式 null 在那边算「出现」，在这边不算。
+	has, err := HasJSONKey([]byte(`{"enabled":null}`), "enabled")
+	require.NoError(t, err)
+	require.True(t, has, "HasJSONKey 判的是原始键存在性（含显式 null），语义未变")
+	nonNull, err := HasNonNullJSONKey([]byte(`{"enabled":null}`), "enabled")
+	require.NoError(t, err)
+	require.False(t, nonNull)
+}

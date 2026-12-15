@@ -61,19 +61,25 @@ func validCycleIndex(w http.ResponseWriter, n int) bool {
 	return true
 }
 
-// decodeRequiredScalarInput 严格解码 body，并强制这些**标量**键在原始 JSON 里出现。
+// decodeRequiredScalarInput 严格解码 body，并强制这些**标量**键在原始 JSON 里出现
+// **且不是显式 `null`**。
 //
 // 为什么需要它：schema 的 `required` 不是运行时校验（`httpface.Decode` 只拒未知键），
-// 而 bool/number 的「键缺席」与「显式零值」解码后**无法区分** ⇒ 用零值兜底会静默改
-// 语义：
-//   - `SubscriptionPlanInput.enabled` 缺席 ⇒ 一个"要上架"的套餐被建成**下架**
-//     （用户面目录里看不见，运营以为建成功了）；
-//   - `PatchSubscriptionCycleRequest.granted_amount_usd` 缺席 ⇒ 本期授信被**清零**
-//     （用户下一次请求就花不出去），却回 200 让人以为改成功了。
+// 而 bool/number 的「键缺席」「显式 `null`」与「显式零值」解码后**无法区分** ⇒ 用零值
+// 兜底会静默改语义：
+//   - `SubscriptionPlanInput.enabled` 缺席或为 `null` ⇒ 一个"要上架"的套餐被建成
+//     **下架**（用户面目录里看不见，运营以为建成功了）；
+//   - `PatchSubscriptionCycleRequest.granted_amount_usd` 缺席或为 `null` ⇒ 本期授信被
+//     **清零**（用户下一次请求就花不出去），却回 200 让人以为改成功了。
 //
-// 显式零值（`false` / `0`）仍然合法——那是真实意图（"先建后上架"/"这一期不给授信"）。
-// 判据只能看原始键（`httpface.HasJSONKey`，含显式 null），故先 `DecodeRaw` 再看键，
-// 最后才走结构校验。
+// 显式零值（`false` / `0`）仍然合法——那是真实意图（"先建后上架"/"这一期不给授信"）；
+// 显式 `null` 与键缺席**同罪**（`json.Unmarshal(null, &bool)` / `&number` 都是静默
+// no-op，写面契约里 `null` 不是"给零值"的意思，是"没给"）。整体 body 为 `null`（顶层
+// 不是对象）同样落到这里 —— 键当然不存在 ⇒ 400，不会退化成"全零值入参"。
+//
+// 判据只能看原始键（`httpface.HasNonNullJSONKey`：出现且值不是 `null`），故先
+// `DecodeRaw` 再看键，最后才走结构校验。三处调用：`PostSubscriptionPlans` /
+// `PutSubscriptionPlan`（`enabled`）与 `PatchSubscriptionCycle`（`granted_amount_usd`）。
 func decodeRequiredScalarInput[T any](w http.ResponseWriter, r *http.Request, keys ...string) (T, bool) {
 	var in T
 	body, err := httpface.DecodeRaw(r)
@@ -82,12 +88,14 @@ func decodeRequiredScalarInput[T any](w http.ResponseWriter, r *http.Request, ke
 		return in, false
 	}
 	for _, key := range keys {
-		has, err := httpface.HasJSONKey(body, key)
+		// 键缺席与显式 `null` 同一文案：对"必填标量"而言两者都是"没给"，
+		// 分文案只会让调用方以为 `null` 有独立语义。
+		ok, err := httpface.HasNonNullJSONKey(body, key)
 		if err != nil {
 			httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 			return in, false
 		}
-		if !has {
+		if !ok {
 			httpface.WriteErr(w, http.StatusBadRequest, key+" is required")
 			return in, false
 		}

@@ -203,11 +203,16 @@ tag `subscriptions`（**相对路径** ⇒ 根包 + `BaseURL=/api/admin`，admin
 - **`POST /subscriptions` 的 `starts_at` 必填**：它是锚点（`period_start = B_0 = starts_at`）。
   schema 的 `required` 不是运行时校验（严格解码只拒未知键），故 handler 显式判零值 →
   400 `starts_at is required`。**不得**默认 now：那会把"下月开通"静默变成"今天发一期授信"。
-- **`required` 的标量要判「键在场」**（`httpface.DecodeRaw` + `httpface.HasJSONKey`，两个辅助
-  `decodeSubscriptionPlanInput`/`decodePatchCycleInput`）：`enabled`（bool）与
-  `granted_amount_usd`（number）的**键缺席与零值解码后无法区分** ⇒ 少写一个字段会把套餐静默
-  建成下架（用户面目录看不见）、把本期授信静默清零（却回 200）。显式 `false`/`0` 仍然合法
-  （"先建后上架"/"这一期不给授信"是真实意图）。别用"默认值兜底"绕过——那等于替运营改语义。
+- **`required` 的标量要判「键在场且不是 `null`」**：唯一的辅助是泛型
+  `decodeRequiredScalarInput[T]`（`internal/handler/subscriptions.go`，`httpface.DecodeRaw` +
+  `httpface.HasNonNullJSONKey`），三个调用点：`PostSubscriptionPlans`/`PutSubscriptionPlan`
+  （`enabled`）与 `PatchSubscriptionCycle`（`granted_amount_usd`）。`enabled`（bool）与
+  `granted_amount_usd`（number）的**键缺席、显式 `null` 与零值解码后都无法区分**
+  （`json.Unmarshal(null, &bool/number)` 是静默 no-op）⇒ 少写一个字段或写 `null` 会把套餐
+  静默建成下架（用户面目录看不见）、把本期授信静默清零（却回 200）。显式 `false`/`0` 仍然合法
+  （"先建后上架"/"这一期不给授信"是真实意图）；**显式 `null` 与键缺席同一文案**
+  （`<key> is required`），整体 body 为 `null` 也落到同一条 400。别用"默认值兜底"绕过——那等于
+  替运营改语义；也别把判据退回 `httpface.HasJSONKey`（它**含**显式 null，只适合"出现即拒"的面）。
 - **`PatchSubscription` 是七字段全量替换**：service 逐字段赋值（缺席即零值）⇒ 契约把七个字段
   都标 `required`。缺 `period_kind` 会直接 400（词表校验），不会"保持不变"。
 - **`PatchSubscriptionCycle` 的路径段是 `n`（cycle_index）**，body 是 `granted_amount_usd`
@@ -237,8 +242,19 @@ tag `subscriptions`（**相对路径** ⇒ 根包 + `BaseURL=/api/admin`，admin
   （两次 `go generate` 逐字节相同），所以漂移只发生在"代码变了"的时候——那时改断言，别手改生成物。
 - **测试**：`internal/handler/subscriptions_test.go`（每个 op 一组：映射、金额往返与溢出、
   `include_deleted` 与 `search` 参数原样下传、`starts_at`、时间窗/分页参数原样下传、详情 null 键、
-  七字段替换、本期覆盖（含键缺席 400 与负槽号 400）、三态发放（`issued`/`skipped`/`already`）、
-  cancel/revoke 幂等、升级矩阵与两条**冻结错误串**、14 条路由都已注册）。
+  七字段替换、本期覆盖（含键缺席/显式 `null`/整体 `null` 三种 400 与负槽号 400）、三态发放
+  （`issued`/`skipped`/`already`）、cancel/revoke 幂等、升级矩阵与两条**冻结错误串**、
+  14 条路由都已注册）。
+- **已知项（backlog，不在本切片范围）**：分页共享辅助 `pageToQuery`（`handler/redemption.go`；
+  用户面另有一份同构副本 `handler/user/redemptions.go`，函数体只差 `page_size` 上限 1000/100）
+  的 `(p-1)*size` **没有乘前溢出守卫** ⇒ `?page=9223372036854775807`（`MaxInt64`）在 64 位 int
+  上回绕（默认 `page_size=20` 时是 `-40`），而 8 个列表端点背后是既有共享语义「`Offset < 0` ⇒ 0」
+  （`repository/subscription_repo.go` 的 `clampListWindow`、`price_entry_repo.go`、`redemption_repo.go`、
+  `order_repo.go`、`user_repo.go` 等）⇒ **静默返回第 1 页**，既无 panic 也无 400；某些
+  `page/page_size` 组合还会回绕成巨大正 offset ⇒ 200 空页。**属既有共享语义**，本切片不改：
+  要收敛只能改 `pageToQuery` 两处副本（乘前商判 `p-1 > math.MaxInt/size ⇒ 400`），波及 8 个
+  端点、须单独评审。用户面「我的订阅」的私有 `subscriptionPageToQuery` 已在 D2b 修复轮加了商判
+  ——那里是 handler 内切片，溢出的历史形态是 **panic（500）**，所以两处判据不对称是刻意的。
 
 ## 不变量
 

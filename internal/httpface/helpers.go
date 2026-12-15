@@ -49,15 +49,56 @@ func DecodeLimit(r *http.Request, v any, limit int64) error {
 // 部分契约要求「出现即拒」（如供应商面导入体出现 supplier_user_id ⇒ 400，
 // 见 spec 2026-10-09 §2.5）——那种判据只能看原始键存在性。
 //
-// body 为已读入内存的原始请求体。顶层非对象（数组/标量）⇒ 返回 false（不做
-// 结构校验；Decode 到结构体的路径自会拒绝，不在此重复判定）。非法 JSON ⇒ 错误。
+// body 为已读入内存的原始请求体。整体 `null` ⇒ 无错误、键不出现（false）；顶层
+// 数组/标量或非法 JSON ⇒ 解析错误（本函数不做结构校验，Decode 到结构体的路径自会
+// 拒绝——但"不是对象"必须先报出来，否则会被误读成"键缺席"）。
 func HasJSONKey(body []byte, key string) (bool, error) {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
+	raw, err := rawJSONObject(body)
+	if err != nil {
 		return false, err
 	}
 	_, ok := raw[key]
 	return ok, nil
+}
+
+// HasNonNullJSONKey 报告原始 JSON **对象顶层**是否出现该键，且其值**不是显式 null**。
+//
+// 与 HasJSONKey 的唯一差别：`{"k":null}` 在这里是 false。这是「required 标量必须有
+// 真值」的判据——`json.Unmarshal(null, &bool)` 与 `json.Unmarshal(null, &number)` 都是
+// 静默 no-op（置零值），键缺席与显式 null 解码到结构体后**无法区分**，只有看原始键值
+// 才拒得掉。写面契约里 `null` 不是"给零值"的意思，是"没给"；`false`/`0` 才是零值。
+//
+// 边界与 HasJSONKey 一致：**整体 `null`** ⇒ 无错误、键不出现 ⇒ false（对"必填标量"
+// 而言与键缺席同罪）；顶层数组/标量或非法 JSON ⇒ 解析错误（调用方回 400 invalid
+// json，而不是 400 xxx is required）。重复键按 encoding/json 的「后者胜」语义
+// （与 Decode 一致）。
+func HasNonNullJSONKey(body []byte, key string) (bool, error) {
+	raw, err := rawJSONObject(body)
+	if err != nil {
+		return false, err
+	}
+	v, ok := raw[key]
+	if !ok {
+		return false, nil
+	}
+	return !isJSONNull(v), nil
+}
+
+// rawJSONObject 把原始 JSON 对象解析成「键 → 原始值」；两个键存在性判据
+// （HasJSONKey / HasNonNullJSONKey）共用这一份解析。顶层是 `null` ⇒ nil map 且
+// 无错误（键自然不出现）；数组/标量 ⇒ 解析错误。
+func rawJSONObject(body []byte) (map[string]json.RawMessage, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// isJSONNull 判原始 JSON 值是否为显式 null（与 encoding/json 的 null 身份同义；
+// 容忍值前后的空白）。
+func isJSONNull(v json.RawMessage) bool {
+	return string(bytes.TrimSpace(v)) == "null"
 }
 
 // DecodeRaw 读入原始请求体（有界）并恢复 r.Body，供需要「键存在性」判据的

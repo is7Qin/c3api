@@ -16,7 +16,13 @@
   `domain.ProbeMaxRequestBytes`（8 MiB）。语义（未知字段、尾随数据、字节上限）
   与 `Decode` 逐字节一致。
 - `HasJSONKey` / `DecodeRaw`：需要「键存在性（含显式 null）」判据的端点先读原始
-  JSON 再走严格结构校验（`DecodeRaw` 仍 1 MiB）。
+  JSON 再走严格结构校验（`DecodeRaw` 仍 1 MiB）。`HasJSONKey` 的用途是「出现即拒」
+  （如供应商导入体的 `supplier_user_id`）。
+- `HasNonNullJSONKey`：键**出现且值不是显式 `null`**。这是「required 标量必须有真值」的
+  判据——`json.Unmarshal(null, &bool/number)` 是静默 no-op，键缺席与显式 `null` 解码到结构体
+  后同形，只有看原始键值才拒得掉（`false`/`0` 仍是合法零值）。两者**语义不同、不许混用**：
+  拿 `HasJSONKey` 做必填标量校验会放行 `{"enabled":null}`。整体 `null` body ⇒ 键不出现
+  （false）；顶层数组/标量 ⇒ 解析错误。
 - `Deref` / `Ptr` / `ClampLimit` / `LogLimit` / `ClipLogPage`：分页与指针小工具。
 - `convert.go`：**API 边界的单位换算唯一入口**（spec money-unit-scale）。
   - 金额：`UnitsToUSD` / `UnitsToUSDPtr` / `USDToUnits` —— 1 USD =

@@ -273,6 +273,26 @@ func TestSubscriptionAdminPlanValidation(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), "enabled is required")
 
+	// 显式 `null` 与键缺席**同罪**：`json.Unmarshal(null, &bool)` 静默置零 ⇒ 不判就会
+	// 201 建出**下架**套餐——正是这条校验要消灭的静默语义（写面契约里 `null` 不是
+	// "给 false"的意思，是"没给"）。
+	nullEnabled := `{"name":"null-enabled","period_kind":"days","period_count":30,` +
+		`"price_usd":1,"allowance_usd":0,"renew_at_current_price":false,` +
+		`"concurrency_floor":0,"grace_days":3,"sort":0,"enabled":null}`
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", nullEnabled)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "enabled is required")
+	rec = h.do(t, http.MethodPut, fmt.Sprintf("/api/admin/subscription-plans/%d", offPlan.Id),
+		nullEnabled)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "enabled is required")
+
+	// 整体 `null`（不是一个 JSON 对象）⇒ 400：`json.Unmarshal(null, &struct)` 是 no-op，
+	// 不判就会当成"全零值入参"静默建出下架套餐。
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", "null")
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "enabled is required")
+
 	// 分页参数非法 → 400（pageToQuery：page_size 上限 1000）
 	rec = h.do(t, http.MethodGet, "/api/admin/subscription-plans?page_size=1001", "")
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
@@ -535,6 +555,26 @@ func TestSubscriptionAdminPatchCycle(t *testing.T) {
 	// `granted_amount_usd` **键缺席** ⇒ 400（不能静默清零本期授信：缺席与显式 0 在
 	// 解码后同形，而"改成本 0"会让用户下一次请求就花不出去，却回 200 像成功了）
 	rec = h.do(t, http.MethodPatch, fmt.Sprintf("/api/admin/subscriptions/%d/cycles/0", sub.Id), `{}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "granted_amount_usd is required")
+
+	// 显式 `null` 与键缺席**同罪**：`json.Unmarshal(null, &number)` 静默置零 ⇒ 不判就会
+	// 200 把本期授信清零（正是这条校验要消灭的静默语义）。断言必须看到后果：400 之后
+	// 本期授信仍是上一次写进去的 1.5（不是 0）。
+	rec = h.do(t, http.MethodPatch,
+		fmt.Sprintf("/api/admin/subscriptions/%d/cycles/0", sub.Id), `{"granted_amount_usd":null}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "granted_amount_usd is required")
+	rec = h.do(t, http.MethodGet, fmt.Sprintf("/api/admin/subscriptions/%d", sub.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var afterNull SubscriptionDetail
+	decodeInto(t, rec, &afterNull)
+	require.NotNil(t, afterNull.Grant)
+	require.Equal(t, 1.5, afterNull.Grant.AmountUsd, "400 之后本期授信未被清零")
+
+	// 整体 `null` ⇒ 400（不是"空 body 的合法默认"）
+	rec = h.do(t, http.MethodPatch,
+		fmt.Sprintf("/api/admin/subscriptions/%d/cycles/0", sub.Id), "null")
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), "granted_amount_usd is required")
 
