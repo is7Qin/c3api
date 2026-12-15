@@ -472,7 +472,66 @@ func TestHasUsageFace(t *testing.T) {
 	}
 }
 
-// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**11 个布尔谓词全部必须
+// TestSupportsConversationBook 会话簿能力位逐类型：**只有** Codex 后端面能参与
+// 会话簿（`codex:conv:*` / `codex:turn:*`）。
+//
+// 为什么单独立一条（golden 不覆盖这一位）：它是 `face` 列的派生投影，而"派生"最容易
+// 被写成"通道投影"——`ChannelOf(t)==ChannelCodex` 会把 siwc 也算进来，于是带对话标识
+// 的平台面请求走上会话路径，SDK 以 `ErrSIWCProfileUnsupported` 拒绝整条连接（客户端
+// 5xx）。siwc 是唯一同时满足「codex 通道」与「无会话簿」的格子，本用例把它钉成真值表。
+func TestSupportsConversationBook(t *testing.T) {
+	for _, tc := range []struct {
+		typ  Type
+		want bool
+		why  string
+	}{
+		{TypeCodexOAuth, true, "codex 后端面：会话簿与 turn-state 都在这条面"},
+		{TypeCodexPAT, true, "同上：pat 与 oauth 同面"},
+		{TypeSIWC, false, "OpenAI 平台面（store=false）：SDK 显式拒绝平台面 + WithConversation"},
+		{TypeBPS, false, "BPS 面：端点/会话全归 bps-sdk，不走 codex 会话簿"},
+		{TypeAPIKey, false, "静态 key 面：没有会话概念"},
+		{TypeCustom, false, "静态 key 面：同上"},
+		{TypeResponsesSpecial, false, "静态 key 面：同上"},
+		{Type(""), false, "非法/空类型：零值面不是 Codex 后端面（谓词恒 false）"},
+		{Type("bogus"), false, "未注册类型：同上"},
+		{Type("codex_oauth"), false, "历史拼写（连字符变下划线）不在表里：同上"},
+	} {
+		require.Equal(t, tc.want, tc.typ.SupportsConversationBook(), "%q.SupportsConversationBook：%s", tc.typ, tc.why)
+		// 函数形转发与方法形必须逐类型一致（同一判据的两种拼写）。
+		require.Equal(t, tc.want, SupportsConversationBook(tc.typ), "%q：包级转发与方法形必须一致", tc.typ)
+	}
+
+	// 与 HasUsageFace 同源（都投影 face 列）：逐类型一致，任何"另起一位"的实现都会漂移。
+	for typ := range typeCapsTable {
+		require.Equal(t, typ.HasUsageFace(), typ.SupportsConversationBook(),
+			"%q：会话簿能力位必须恒等于 face == FaceCodexBackend（与 HasUsageFace 同源）", typ)
+	}
+}
+
+// TestConversationBookCapabilityIsNotContinuation 钉住「会话簿 ≠ 续接」：两个能力位
+// 各自独立，替身类型证明它们在**表结构上**可以取任意组合（照
+// TestContinuationCapabilityIsNotChannel 的替身手法）。
+//
+// 为什么要这条：两个位今天对所有真实类型同值（codex 后端面两真、其余两假），所以
+// 任何"用其中一位推导另一位"的实现都会全绿——直到出现第一个只满足一半的类型
+// （例如"能续接但平台面不写会话簿"或反之）。替身把这个组合变成可执行的判据。
+func TestConversationBookCapabilityIsNotContinuation(t *testing.T) {
+	// ① codex 后端面但**不支持续接**：会话簿可用、续接不可用。
+	const bookOnly Type = "codex-future-book-no-continuation"
+	typeCapsTable[bookOnly] = typeCaps{ch: ChannelCodex, face: FaceCodexBackend, validTplExt: true, supportsContinuation: false}
+	t.Cleanup(func() { delete(typeCapsTable, bookOnly) })
+	require.True(t, bookOnly.SupportsConversationBook(), "面是 codex 后端面 ⇒ 会话簿可用")
+	require.False(t, bookOnly.SupportsContinuation(), "替身的能力位是 false —— 两位必须独立")
+
+	// ② 静态面但**声明支持续接**：续接可用、会话簿不可用（反方向的同一证明）。
+	const contOnly Type = "static-future-continuation-no-book"
+	typeCapsTable[contOnly] = typeCaps{ch: ChannelStaticKey, face: FaceStaticKey, validTplExt: true, supportsContinuation: true}
+	t.Cleanup(func() { delete(typeCapsTable, contOnly) })
+	require.False(t, contOnly.SupportsConversationBook(), "面不是 codex 后端面 ⇒ 会话簿不可用")
+	require.True(t, contOnly.SupportsContinuation(), "替身的能力位是 true —— 两位必须独立")
+}
+
+// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**12 个布尔谓词全部必须
 // false**——逐谓词显式枚举，不写「全部谓词」的模糊断言。
 //
 // 为什么单独锁：拆表后通道轴谓词仍全部由 typeCapsTable 的 ch 派生，而 ChannelOf 的零值
@@ -500,6 +559,7 @@ func TestPredicatesOnUnknownType(t *testing.T) {
 		{"LoginOnly", Type.LoginOnly},
 		{"UsesOAuthColumns", Type.UsesOAuthColumns},
 		{"HasUsageFace", Type.HasUsageFace},
+		{"SupportsConversationBook", Type.SupportsConversationBook},
 	}
 	for _, unknown := range []Type{"", "bogus", "codex_oauth"} {
 		for _, p := range predicates {

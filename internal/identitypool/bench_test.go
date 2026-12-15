@@ -25,10 +25,12 @@ package identitypool
 // 与 b.run1 的互斥量死锁，这也是这条分工的技术原因——perf 那边同理只能是 Test）。
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/testsupport/racetest"
 )
 
@@ -43,7 +45,7 @@ func benchPoolBuild(b *testing.B, k int) {
 	spec := buildSpec(k)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_ = Resize(nil, spec, nil)
+		_ = Resize(nil, spec, nil, context.Background(), nil, nil)
 	}
 }
 
@@ -96,14 +98,14 @@ func TestPoolBuildAllocCeilings(t *testing.T) {
 			res := testing.Benchmark(func(rb *testing.B) {
 				rb.ReportAllocs()
 				for i := 0; i < rb.N; i++ {
-					_ = Resize(nil, spec, nil)
+					_ = Resize(nil, spec, nil, context.Background(), nil, nil)
 				}
 			})
 			allocs, bytes := res.AllocsPerOp(), res.AllocedBytesPerOp()
 			t.Logf("k=%d：%d allocs/op，%d B/op（race=%v）", tc.k, allocs, bytes, racetest.Enabled)
 
 			// 功能断言：两种模式都必须成立（池真的建出来了、且能按 K 认领）。
-			built := Resize(nil, spec, nil)
+			built := Resize(nil, spec, nil, context.Background(), nil, nil)
 			require.Equal(t, tc.k, built.Len(), "建池必须给出 K 个槽位")
 			require.NotNil(t, built.Claim(), "建出来的池必须可认领")
 
@@ -148,15 +150,15 @@ func BenchmarkClaimRelease(b *testing.B) {
 // 在途 busy 与会话身份——这条断言就是那个回退的捕手。
 func BenchmarkSyncUnchanged(b *testing.B) {
 	spec := buildSpec(8)
-	pool := Resize(nil, spec, nil)
+	pool := Resize(nil, spec, nil, context.Background(), nil, nil)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		if got := Sync(pool, spec, nil); got != pool {
+		if got := Sync(pool, spec, nil, context.Background(), nil, nil); got != pool {
 			b.Fatalf("未变的池必须原样复用（拿到 %p，原 %p）", got, pool)
 		}
 	}
 	b.StopTimer()
-	if allocs := testing.AllocsPerRun(1000, func() { _ = Sync(pool, spec, nil) }); allocs != 0 {
+	if allocs := testing.AllocsPerRun(1000, func() { _ = Sync(pool, spec, nil, context.Background(), nil, nil) }); allocs != 0 {
 		b.Fatalf("sync 未变必须 0 alloc（退化成 resize 会变 2），实测 %v", allocs)
 	}
 }
@@ -165,15 +167,65 @@ func BenchmarkSyncUnchanged(b *testing.B) {
 // 迁移会话指针）——与上面的 0 alloc 形成"复用的价值"读数。
 func BenchmarkResizeSameSpec(b *testing.B) {
 	spec := buildSpec(8)
-	pool := Resize(nil, spec, nil)
+	pool := Resize(nil, spec, nil, context.Background(), nil, nil)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_ = Resize(pool, spec, nil)
+		_ = Resize(pool, spec, nil, context.Background(), nil, nil)
 	}
 	b.StopTimer()
-	allocs := testing.AllocsPerRun(1000, func() { _ = Resize(pool, spec, nil) })
+	allocs := testing.AllocsPerRun(1000, func() { _ = Resize(pool, spec, nil, context.Background(), nil, nil) })
 	b.ReportMetric(allocs, "pool-allocs/op")
 	if allocs > 4 {
 		b.Fatalf("同参 resize 只应分配池对象 + 槽位切片（≤4），实测 %v", allocs)
+	}
+}
+
+// TestPoolBuildWithStoreAllocCeilings 带 store 的建池分配上界（spec
+// platform-session-sticky-slots V7 的"报告数字"）。
+//
+// 读数（本机实测，memory store，非 race）：k8 = 70 allocs/4264 B，k1024 = 8200
+// allocs/537189 B。相对无 store 基线（58 / 7170）的差是**每会话一条 store 结果**加上
+// 两个批次切片（`fresh` + `sessionID` 切片），因此判据写成**上界**而不是等值：
+//   - 绝对值上界拦住"每会话多一次分配"的形态（每槽位一次往返、逐槽位读回）；
+//   - `allocs/k ≤ 9` 是更强的**每会话**判据（无 store 时是 7，带 store 是 8）：
+//     K=1024 上多出来的任何 O(K) 额外分配都会把它顶破。
+//
+// 与上面那条一样，**耗时不在这一遍判**（并行测试的噪声会吃掉绝对预算）。
+func TestPoolBuildWithStoreAllocCeilings(t *testing.T) {
+	cases := []struct {
+		name       string
+		k          int
+		maxAlloc   int64
+		maxPerSlot int64
+	}{
+		{"k8", 8, 90, 9},
+		{"k1024", 1024, 8400, 9},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := sdkbridge.NewMemorySlotSessionStore()
+			spec := buildSpec(tc.k)
+			ctx := context.Background()
+			res := testing.Benchmark(func(rb *testing.B) {
+				rb.ReportAllocs()
+				for i := 0; i < rb.N; i++ {
+					_ = Resize(nil, spec, nil, ctx, store, nil)
+				}
+			})
+			allocs, bytes := res.AllocsPerOp(), res.AllocedBytesPerOp()
+			t.Logf("k=%d 带 store：%d allocs/op，%d B/op（race=%v）", tc.k, allocs, bytes, racetest.Enabled)
+			require.LessOrEqual(t, allocs, tc.maxAlloc,
+				"带 store 的建池分配上界（每会话 1 条 store 结果 + 两个批次切片）")
+			require.LessOrEqual(t, allocs/tc.maxPerSlot, int64(tc.k),
+				"每会话分配 ≤ %d（每槽位一次 store 往返会顶破）", tc.maxPerSlot)
+
+			// 功能面：带 store 的池真的按持久 session 建出来了，且能认领。
+			built := Resize(nil, spec, nil, ctx, store, nil)
+			require.Equal(t, tc.k, built.Len())
+			require.NotNil(t, built.Claim())
+			if !racetest.Enabled {
+				require.LessOrEqual(t, bytes, tc.maxAlloc*1024, "字节列只拦量级变化")
+			}
+		})
 	}
 }

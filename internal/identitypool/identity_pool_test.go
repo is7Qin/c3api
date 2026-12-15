@@ -5,8 +5,11 @@
 package identitypool
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -72,7 +75,7 @@ func newTestPoolWith(k int, p Policy, retire func(int64, string)) *Pool {
 // 在解锁后跑 `poolReclaim.run`；单测没有锁，所以这里当场消费——断言面相同。
 func resizeForTest(old *Pool, spec Spec) *Pool {
 	reclaim := &Reclaim{}
-	np := Resize(old, spec, reclaim)
+	np := Resize(old, spec, reclaim, context.Background(), nil, nil)
 	reclaim.Run(spec.Retire)
 	return np
 }
@@ -80,7 +83,7 @@ func resizeForTest(old *Pool, spec Spec) *Pool {
 // syncForTest 同 resizeForTest（复用路径不产生退役动作，但仍需要批次出口）。
 func syncForTest(prev *Pool, spec Spec) *Pool {
 	reclaim := &Reclaim{}
-	np := Sync(prev, spec, reclaim)
+	np := Sync(prev, spec, reclaim, context.Background(), nil, nil)
 	reclaim.Run(spec.Retire)
 	return np
 }
@@ -500,7 +503,7 @@ func TestResizePolicyReadDuringResize(t *testing.T) {
 
 // TestFallbackSessionUsesPoolPolicy 全忙兜底的临时身份只读池的不可变字段——不读
 // slot 0 的 policy，也不需要任何租借（调度器 `claimCodexSession` 的兜底分支就是
-// `NewSession(pool.InstallationID(), pool.RotatePolicy())` 这一行）。
+// `NewSession(pool.InstallationID(), "", pool.RotatePolicy())` 这一行）。
 func TestFallbackSessionUsesPoolPolicy(t *testing.T) {
 	pool := newTestPool(1, policyB)
 
@@ -508,11 +511,265 @@ func TestFallbackSessionUsesPoolPolicy(t *testing.T) {
 	require.NotNil(t, busy)
 	require.Nil(t, pool.Claim(), "全忙（兜底在调用方）")
 
-	ephem := NewSession(pool.InstallationID(), pool.RotatePolicy())
+	ephem := NewSession(pool.InstallationID(), "", pool.RotatePolicy())
 	require.NotNil(t, ephem)
 	require.False(t, ephem.Busy(), "兜底身份不落池（不计 busy）")
 	require.Equal(t, policyB, ephem.Policy(), "兜底身份的策略取自池字段")
 	require.Equal(t, "inst", pool.InstallationID(), "兜底身份的 installation 取自池字段")
 	require.NotSame(t, busy, ephem, "兜底身份不是池内会话")
 	require.NotEmpty(t, sessionThreadKey(ephem), "兜底身份也是完整会话（有线程键）")
+}
+
+// ---- 槽位会话（spec platform-session-sticky-slots §2.2/§2.3）：持久 session 注入 +
+// 亲和认领。----
+
+// slotStoreSpy 计数型槽位会话存储：记录每次批量调用的键（V7 的"池构建一次批量、
+// 请求路径零 store 调用"判据），`err` 非 nil 时让 `GetOrCreateBatch` 直接失败（降级臂）。
+type slotStoreSpy struct {
+	inner  SlotSessionStore
+	err    error
+	mu     sync.Mutex
+	gets   [][]SlotKey
+	touch  [][]SlotKey
+	closed bool
+}
+
+func (s *slotStoreSpy) GetOrCreateBatch(ctx context.Context, keys []SlotKey) ([]SlotSession, error) {
+	s.mu.Lock()
+	s.gets = append(s.gets, append([]SlotKey(nil), keys...))
+	err, inner := s.err, s.inner
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return inner.GetOrCreateBatch(ctx, keys)
+}
+
+func (s *slotStoreSpy) GetOrCreate(ctx context.Context, key SlotKey) (SlotSession, error) {
+	got, err := s.GetOrCreateBatch(ctx, []SlotKey{key})
+	if err != nil {
+		return SlotSession{}, err
+	}
+	if len(got) != 1 {
+		return SlotSession{}, fmt.Errorf("spy: got %d sessions", len(got))
+	}
+	return got[0], nil
+}
+
+func (s *slotStoreSpy) Touch(ctx context.Context, keys []SlotKey) (int, []SlotKey, error) {
+	s.mu.Lock()
+	s.touch = append(s.touch, append([]SlotKey(nil), keys...))
+	inner := s.inner
+	s.mu.Unlock()
+	return inner.Touch(ctx, keys)
+}
+
+// getBatches 已发生的 GetOrCreateBatch 键集合（深拷贝，测试面只读快照）。
+func (s *slotStoreSpy) getBatches() [][]SlotKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([][]SlotKey, len(s.gets))
+	copy(out, s.gets)
+	return out
+}
+
+// sessionIDOf 取会话的**持久 session**：连接键的中段（installation|session|thread）。
+// 本包不导出 session 值——连接键是它唯一的可观测形态，也正是它被消费的形态。
+func sessionIDOf(s *Session) string {
+	parts := strings.SplitN(sessionThreadKey(s), "|", 3)
+	if len(parts) != 3 {
+		return ""
+	}
+	return parts[1]
+}
+
+// TestSlotSessionsSharedAcrossPools V4：两个池共用同一个存储 ⇒ 新建池读到同一份
+// session；thread 仍是实例本地状态（键不同）。
+func TestSlotSessionsSharedAcrossPools(t *testing.T) {
+	store := sdkbridge.NewMemorySlotSessionStore()
+	spec := Spec{AccountID: 7, K: 3, InstallationID: "inst", Policy: testPolicy()}
+	a := Resize(nil, spec, nil, context.Background(), store, nil)
+	// B 是**新建池**（prev=nil）：Sync 的复用快路径不读 store，所以跨实例语义必须用
+	// 新建池证明。
+	b := Resize(nil, spec, nil, context.Background(), store, nil)
+
+	seen := make(map[string]int, spec.K)
+	for i := range spec.K {
+		sa, sb := sessionIDOf(a.Slot(i)), sessionIDOf(b.Slot(i))
+		require.NotEmpty(t, sa, "槽位 %d 的 session 必须非空（持久）", i)
+		require.Equal(t, sa, sb, "同 (installation, 槽位) ⇒ 两个池读到同一个 session")
+		require.NotContains(t, seen, sa, "不同槽位必须各有自己的 session：%q 重复", sa)
+		seen[sa] = i
+	}
+	require.NotEqual(t, a.Slot(0).Key(), b.Slot(0).Key(),
+		"thread 是实例本地状态：同 session 的两个池连接键不同")
+}
+
+// TestSlotSessionBatchPerBuild V7：池构建一次批量（≤slotSessionBatch 键/批），复用
+// 路径与 Sync 快路径**零** store 调用；请求路径（claim/release）零调用。
+func TestSlotSessionBatchPerBuild(t *testing.T) {
+	spy := &slotStoreSpy{inner: sdkbridge.NewMemorySlotSessionStore()}
+	spec := Spec{AccountID: 7, K: 8, InstallationID: "inst", Policy: testPolicy()}
+	pool := Resize(nil, spec, nil, context.Background(), spy, nil)
+	batches := spy.getBatches()
+	require.Len(t, batches, 1, "一次建池恰好一次批量调用")
+	require.Len(t, batches[0], 8, "批次覆盖全部新槽位")
+	require.Equal(t, SlotKey{InstallationID: "inst", Slot: 0}, batches[0][0], "键 = installation + 槽位下标")
+
+	// 复用（同 spec 的 Resize）：未复用位次为空 ⇒ 一条都不发。
+	require.Same(t, pool, Sync(pool, spec, nil, context.Background(), spy, nil), "未变 ⇒ 原样复用")
+	_ = Resize(pool, spec, nil, context.Background(), spy, nil)
+	require.Len(t, spy.getBatches(), 1, "复用路径（含 Resize）不得再读 store")
+
+	// 请求路径：认领/归还/亲和认领都不碰 store。
+	for range 4 {
+		pool.Claim().Release()
+		pool.ClaimAffine(7).Release()
+	}
+	require.Len(t, spy.getBatches(), 1, "请求路径零 store 调用")
+}
+
+// TestSlotSessionBatchSplitsAtLimit V7：K > 1000 ⇒ 分批（MaxSlots=1024 ⇒ 两批），
+// 且每批 ≤slotSessionBatch。
+func TestSlotSessionBatchSplitsAtLimit(t *testing.T) {
+	spy := &slotStoreSpy{inner: sdkbridge.NewMemorySlotSessionStore()}
+	spec := Spec{AccountID: 7, K: MaxSlots, InstallationID: "inst", Policy: testPolicy()}
+	pool := Resize(nil, spec, nil, context.Background(), spy, nil)
+	batches := spy.getBatches()
+	require.Len(t, batches, 2, "1024 键 = 1000 + 24，恰好两批（R10）")
+	require.Len(t, batches[0], slotSessionBatch)
+	require.Len(t, batches[1], MaxSlots-slotSessionBatch)
+	require.NotEmpty(t, sessionIDOf(pool.Slot(MaxSlots-1)))
+}
+
+// TestSlotSessionStoreFailureDegrades V6：构建期 store 故障 ⇒ 请求仍可用（本地随机
+// 持久 session）+ 逐槽位回调；不重试、不阻塞。
+func TestSlotSessionStoreFailureDegrades(t *testing.T) {
+	boom := errors.New("redis: connection refused")
+	spy := &slotStoreSpy{inner: sdkbridge.NewMemorySlotSessionStore(), err: boom}
+	var fails []uint32
+	pool := Resize(nil, Spec{AccountID: 7, K: 3, InstallationID: "inst", Policy: testPolicy()}, nil,
+		context.Background(), spy, func(accountID int64, slot uint32, err error) {
+			require.Equal(t, int64(7), accountID)
+			require.ErrorIs(t, err, boom)
+			fails = append(fails, slot)
+		})
+	require.Equal(t, []uint32{0, 1, 2}, fails, "每个降级槽位回调一次（限频在调用方）")
+	seen := make(map[string]int, 3)
+	for i := range 3 {
+		sid := sessionIDOf(pool.Slot(i))
+		require.NotEmpty(t, sid, "降级路径仍给出非空持久 session")
+		require.NotContains(t, seen, sid, "降级 session 必须按槽位互异（本地随机）")
+		seen[sid] = i
+	}
+	require.NotNil(t, pool.Claim(), "构建期故障不影响认领")
+	require.Len(t, spy.getBatches(), 1, "失败不重试（下一 tick/reload 重投）")
+}
+
+// TestEmptyInstallationSkipsStore 退化账号（空 installation）：一条 store 调用都不发
+// （SDK 对空 installation 是 fail-closed 的 ErrSlotKeyEmpty），session 仍非空。
+func TestEmptyInstallationSkipsStore(t *testing.T) {
+	spy := &slotStoreSpy{inner: sdkbridge.NewMemorySlotSessionStore()}
+	pool := Resize(nil, Spec{AccountID: 7, K: 2, Policy: testPolicy()}, nil, context.Background(), spy,
+		func(int64, uint32, error) { t.Error("空 installation 不得触发失败回调") })
+	require.Empty(t, spy.getBatches(), "空 installation ⇒ 不接 store")
+	require.NotEmpty(t, sessionIDOf(pool.Slot(0)), "本地随机持久 session 仍非空")
+}
+
+// TestClaimAffineSticksAndSpreads V3：同 affinity 串行（释放后）⇒ 同槽位；两个
+// `h % K` 不同的 affinity ⇒ 不同槽位。
+func TestClaimAffineSticksAndSpreads(t *testing.T) {
+	pool := newTestPool(4, testPolicy())
+	const h = uint64(12345)
+	first := pool.ClaimAffine(h)
+	require.NotNil(t, first)
+	idx := slotIndex(pool, first)
+	first.Release()
+	require.Equal(t, idx, slotIndex(pool, pool.ClaimAffine(h)), "同 affinity ⇒ 同槽位")
+	pool.Slot(idx).Release()
+
+	// 两个起点不同的 affinity（0%4=0、1%4=1）：都空闲 ⇒ 各自落到自己的起点。
+	h1, h2 := uint64(0), uint64(1)
+	require.NotEqual(t, h1%4, h2%4, "夹具前提：两个 hash 的起点必须不同")
+	s1, s2 := pool.ClaimAffine(h1), pool.ClaimAffine(h2)
+	require.NotNil(t, s1)
+	require.NotNil(t, s2)
+	require.Equal(t, int(h1%4), slotIndex(pool, s1))
+	require.Equal(t, int(h2%4), slotIndex(pool, s2))
+	s1.Release()
+	s2.Release()
+}
+
+// TestClaimAffineFallsThroughWhenBusy V3b：亲和槽位忙 ⇒ 顺延下一空闲槽位（不串槽、
+// 不失败）；全忙 ⇒ nil（调用方兜底临时身份）。
+func TestClaimAffineFallsThroughWhenBusy(t *testing.T) {
+	pool := newTestPool(3, testPolicy())
+	held := pool.ClaimAffine(0) // 起点 0
+	require.NotNil(t, held)
+	require.Equal(t, 0, slotIndex(pool, held))
+	next := pool.ClaimAffine(0)
+	require.NotNil(t, next, "起点忙 ⇒ 顺延，而不是失败")
+	require.Equal(t, 1, slotIndex(pool, next), "顺延的是下一空闲槽位")
+	require.NotSame(t, held, next, "同一会话不得被两个持有者拿到")
+
+	third := pool.ClaimAffine(0)
+	require.NotNil(t, third)
+	require.Equal(t, 2, slotIndex(pool, third))
+	require.Nil(t, pool.ClaimAffine(0), "全忙 ⇒ nil（既有临时身份 + warn 由调用方做）")
+	held.Release()
+	next.Release()
+	third.Release()
+}
+
+// TestClaimAffineZeroAlloc V7：亲和认领 + 归还 0 alloc（与 Claim 同一条判据）。
+func TestClaimAffineZeroAlloc(t *testing.T) {
+	pool := newTestPool(8, testPolicy())
+	if allocs := testing.AllocsPerRun(1000, func() { pool.ClaimAffine(1).Release() }); allocs != 0 {
+		t.Fatalf("claimAffine+release 必须 0 alloc，实测 %v", allocs)
+	}
+}
+
+// TestSlotSessionsResizeKeepsReusedSlots（R1/K 变化）：扩容只对**新槽位**读 store，
+// 复用位次沿用旧 session；策略变化则全槽位读回（策略不属于会话，换策略 = 换会话）。
+func TestSlotSessionsResizeKeepsReusedSlots(t *testing.T) {
+	spy := &slotStoreSpy{inner: sdkbridge.NewMemorySlotSessionStore()}
+	spec := Spec{AccountID: 7, K: 2, InstallationID: "inst", Policy: testPolicy()}
+	pool := Resize(nil, spec, nil, context.Background(), spy, nil)
+	before := []string{sessionIDOf(pool.Slot(0)), sessionIDOf(pool.Slot(1))}
+	require.Len(t, spy.getBatches(), 1)
+
+	// 扩容 2 → 4：只读新槽位（2、3）。
+	grown := Resize(pool, Spec{AccountID: 7, K: 4, InstallationID: "inst", Policy: testPolicy()}, nil,
+		context.Background(), spy, nil)
+	batches := spy.getBatches()
+	require.Len(t, batches, 2, "扩容只再发一次批量")
+	require.Len(t, batches[1], 2, "只读**未复用**的两个新槽位")
+	require.Equal(t, []SlotKey{
+		{InstallationID: "inst", Slot: 2},
+		{InstallationID: "inst", Slot: 3},
+	}, batches[1])
+	require.Equal(t, before[0], sessionIDOf(grown.Slot(0)), "复用位次沿用旧 session")
+	require.Equal(t, before[1], sessionIDOf(grown.Slot(1)))
+
+	// 策略变化：全槽位读回（同键 ⇒ 同值，但确实发了一次覆盖全部槽位的批量）。
+	next := Resize(grown, Spec{AccountID: 7, K: 4, InstallationID: "inst", Policy: policyB}, nil,
+		context.Background(), spy, nil)
+	batches = spy.getBatches()
+	require.Len(t, batches, 3, "策略变化 ⇒ 再发一次批量")
+	require.Len(t, batches[2], 4, "策略变化 ⇒ 全槽位读回")
+	for i := range 4 {
+		require.Equal(t, sessionIDOf(grown.Slot(i)), sessionIDOf(next.Slot(i)),
+			"同 (installation, 槽位) ⇒ 同 session（键相同 ⇒ 值相同）")
+		require.Equal(t, policyB, next.Slot(i).Policy())
+	}
+
+	// installation 变化：全新键（旧键等 24h TTL）。
+	moved := Resize(next, Spec{AccountID: 7, K: 4, InstallationID: "inst-2", Policy: policyB}, nil,
+		context.Background(), spy, nil)
+	batches = spy.getBatches()
+	require.Len(t, batches, 4)
+	for _, k := range batches[3] {
+		require.Equal(t, "inst-2", k.InstallationID, "installation 变化 ⇒ 新 SlotKey")
+	}
+	require.NotEqual(t, sessionIDOf(next.Slot(0)), sessionIDOf(moved.Slot(0)), "换 installation ⇒ 换 session（R7）")
 }

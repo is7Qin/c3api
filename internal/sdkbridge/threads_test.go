@@ -7,6 +7,7 @@ package sdkbridge
 import (
 	"testing"
 
+	codexsdk "github.com/is7Qin/codex-sdk"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,17 +20,20 @@ import (
 
 func testThreads(p RotatePolicy) *Threads { return NewThreads(p) }
 
-// TestThreadOpenFieldsIdentity 新线程的四元组：session == thread（根线程语义）、
-// 窗口从 0 起、first 由 payload 判定、不带 turn-state。
+// TestThreadOpenFieldsIdentity 新线程的四元组：session 是**持久**会话（与 thread 不同
+// 且跨 step 不变）、窗口从 0 起、first 由 payload 判定、不带 turn-state。
 func TestThreadOpenFieldsIdentity(t *testing.T) {
 	th := testThreads(RotatePolicy{})
-	h := th.Open("inst-a")
+	h := th.Open("inst-a", "")
 	require.NotEmpty(t, th.Key(h))
 
 	payload := []byte(`{"model":"m","input":[{"role":"user","content":"hi"}]}`)
 	id := h.identity(payload)
 	require.Equal(t, "inst-a", id.InstallationID, "installation 取会话（账号级稳定项）")
-	require.Equal(t, id.Session.ThreadID, id.Session.SessionID, "session == thread")
+	require.True(t, codexsdk.IsSlotSessionID(id.Session.SessionID),
+		"空 session 入参 ⇒ 本地随机**持久** session（UUIDv7，非空）：%q", id.Session.SessionID)
+	require.NotEqual(t, id.Session.ThreadID, id.Session.SessionID,
+		"session 与 thread 是两个身份（槽位路径的根线程语义已经不成立）")
 	require.NotEmpty(t, id.Session.ThreadID)
 	require.Equal(t, id.Session.ThreadID+":0", id.Session.WindowID, "windowID = thread:0")
 	require.Equal(t, uint64(0), id.Window.Number)
@@ -43,13 +47,65 @@ func TestThreadOpenFieldsIdentity(t *testing.T) {
 		false, "续轮不是 first")
 }
 
+// TestThreadOpenUsesGivenSession 注入的持久 session 是**唯一**会话源：身份与连接键都
+// 读它，线程退休也不改它（r8 §2.2）。
+func TestThreadOpenUsesGivenSession(t *testing.T) {
+	const sid = "0192f5a1-0000-7000-8000-000000000001"
+	th := testThreads(RotatePolicy{WMaxLo: 1, WMaxHi: 1})
+	h := th.Open("inst-s", sid)
+	require.Equal(t, sid, h.identity(nil).Session.SessionID, "身份里的 session = 注入值")
+	require.Contains(t, th.Key(h), "inst-s|"+sid+"|", "连接键 = installation|session|thread")
+
+	// 线程退休（WMax=1 ⇒ 第一步就换线程）：session 不变，只有 thread 段换新。
+	oldKey := th.Key(h)
+	oldThread := h.identity(nil).Session.ThreadID
+	retired := ""
+	for i := 0; i < 200 && retired == ""; i++ {
+		retired = th.Step(h)
+	}
+	require.NotEmpty(t, retired, "WMax=1 ⇒ 必然退休")
+	require.Equal(t, oldKey, retired, "退休返回**旧**键（用旧键退役旧线程的空闲连接）")
+	require.Equal(t, sid, h.identity(nil).Session.SessionID, "session 跨线程退休不变")
+	require.NotEqual(t, oldThread, h.identity(nil).Session.ThreadID, "thread 换新")
+	require.NotEqual(t, oldKey, th.Key(h), "连接键随 thread 换新")
+}
+
+// TestThreadKeyMatchesSDK 连接键与 SDK 的 `ThreadKeyOf` 逐字节一致（键推导只有一份），
+// 且空 session 入参也给出**非空**键（降级路径的池仍要能退休）。
+func TestThreadKeyMatchesSDK(t *testing.T) {
+	th := testThreads(RotatePolicy{})
+	for _, sid := range []string{"", "0192f5a1-0000-7000-8000-0000000000aa"} {
+		h := th.Open("inst-k", sid)
+		id := h.identity(nil)
+		require.Equal(t, codexsdk.ThreadKeyOf("inst-k", id.Session.SessionID, id.Session.ThreadID), th.Key(h),
+			"连接键必须与 SDK 同构（宿主不复制推导）")
+		require.NotEmpty(t, th.Key(h), "session 恒非空 ⇒ 连接键恒非空")
+	}
+	// 空 session 入参的退休臂：旧键非空（V8 的空 session 入参补充）。
+	th2 := testThreads(RotatePolicy{WMaxLo: 1, WMaxHi: 1})
+	h2 := th2.Open("inst-z", "")
+	oldKey := th2.Key(h2)
+	require.NotEmpty(t, oldKey)
+	oldThread := h2.identity(nil).Session.ThreadID
+	retired := ""
+	for i := 0; i < 200 && retired == ""; i++ {
+		retired = th2.Step(h2)
+	}
+	require.NotEmpty(t, retired, "WMax=1 ⇒ 必然退休")
+	require.Equal(t, oldKey, retired, "空 session 入参也必须能用旧键退休")
+	require.NotEqual(t, oldKey, th2.Key(h2), "退休后连接键换新")
+	require.NotEqual(t, oldThread, h2.identity(nil).Session.ThreadID, "退休后线程换新")
+	require.NotContains(t, th2.Key(h2), "inst-z|"+h2.identity(nil).Session.ThreadID+"|"+h2.identity(nil).Session.ThreadID,
+		"installation|thread|thread 形态在 r8 下不存在")
+}
+
 // TestThreadStepAdvancesWindowWithoutRetire 窗口内 step 不换线程；跨窗口换 windowID
 // 但线程键不变；达到 WMax 才退休并换线程。
 func TestThreadStepAdvancesWindowWithoutRetire(t *testing.T) {
 	// WMax=2：每线程活 2 个窗口。windowSpan 由 (threadID, windowIndex) 确定性派生，
 	// 所以"多少次 step 跨一个窗口"可算但不必写死——用"窗口号是否变"驱动循环。
 	th := testThreads(RotatePolicy{WMaxLo: 2, WMaxHi: 2})
-	h := th.Open("inst-b")
+	h := th.Open("inst-b", "")
 	key0 := th.Key(h)
 
 	window0 := h.identity(nil).Session.WindowID
@@ -73,7 +129,7 @@ func TestThreadStepAdvancesWindowWithoutRetire(t *testing.T) {
 // TestThreadNoRetireWhenWMaxZero WMaxHi=0 ⇒ 永不退休（线程不换），step 只推进窗口。
 func TestThreadNoRetireWhenWMaxZero(t *testing.T) {
 	th := testThreads(RotatePolicy{})
-	h := th.Open("inst-c")
+	h := th.Open("inst-c", "")
 	key := th.Key(h)
 	for i := 0; i < 500; i++ {
 		require.Empty(t, th.Step(h), "WMaxHi=0 时不得退休")

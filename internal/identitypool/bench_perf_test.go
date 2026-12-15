@@ -24,6 +24,7 @@ package identitypool
 // 分配次数/字节的逐字基线上界与机器负载无关，仍留在默认遍（`TestPoolBuildAllocCeilings`）。
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -107,7 +108,7 @@ func buildOnce(spec Spec) testing.BenchmarkResult {
 	return testing.Benchmark(func(rb *testing.B) {
 		rb.ReportAllocs()
 		for i := 0; i < rb.N; i++ {
-			_ = Resize(nil, spec, nil)
+			_ = Resize(nil, spec, nil, context.Background(), nil, nil)
 		}
 	})
 }
@@ -159,7 +160,7 @@ func TestPoolBuildPerSessionCost(t *testing.T) {
 
 	// 功能断言：两种模式下都必须成立（池真的按 K 建出来了、可认领）。
 	for _, k := range []int{buildPerfSmallK, buildPerfMaxK} {
-		built := Resize(nil, buildSpec(k), nil)
+		built := Resize(nil, buildSpec(k), nil, context.Background(), nil, nil)
 		require.Equal(t, k, built.Len(), "建池必须给出 K 个槽位（k=%d）", k)
 		require.NotNil(t, built.Claim(), "建出来的池必须可认领（k=%d）", k)
 	}

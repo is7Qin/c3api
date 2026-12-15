@@ -143,8 +143,9 @@ func TestCodexResponsesWSBillingPG(t *testing.T) {
 	require.Len(t, hooks.frames, 3, "本地拒绝的中间帧不出网")
 	require.Equal(t, "Bearer pat-pg-1", hooks.headers[0].Get("Authorization"), "PAT 直供适配层")
 	h := hooks.headers[0]
-	require.True(t, isUUIDv7(h.Get("Session-Id")), "session-id = 槽身份（UUIDv7）")
-	require.Equal(t, h.Get("Session-Id"), h.Get("Thread-Id"), "槽内 session==thread")
+	require.True(t, isUUIDv7(h.Get("Session-Id")), "session-id = 槽位持久会话（UUIDv7）")
+	require.True(t, isUUIDv7(h.Get("Thread-Id")), "thread-id = 当前线程（UUIDv7）")
+	require.NotEqual(t, h.Get("Session-Id"), h.Get("Thread-Id"), "session 与 thread 是两个身份")
 	require.Equal(t, h.Get("Thread-Id")+":0", h.Get("X-Codex-Window-Id"), "window-id = {thread}:0")
 	f0 := hooks.frames[0]
 	require.Contains(t, f0, `"x-codex-installation-id":"`+iid+`"`, "installation_id 取落库 ext")

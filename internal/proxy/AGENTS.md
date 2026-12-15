@@ -337,10 +337,28 @@
   `prompt_cache_key`、`conversation_id`、`session_id`（复用 `scanKeys` 结果；WS 取首帧）。
   入口只记原始切片，物化只在 Codex 尝试里构造 `ConversationKey` 时发生；转换车道用入口
   原始头与原始体。标识只进 `ConversationKey`（SHA-256）与粘性哈希，不入日志、不出网。
+- **粘性键（`AffinityHash`）的顺序与对话标识故意不同**（spec
+  `platform-session-sticky-slots` §2.3）：粘性是
+  `Session-Id > X-Session-Id > Thread-Id > 体键 prompt_cache_key > conversation_id >
+  session_id`，而对话标识是 `Thread-Id > Session-Id > X-Session-Id > 体键同序`。两套顺序
+  服务于两个问题：**会话级标识比线程级稳定**（thread ⊂ session，线程随窗口轮换），拿它当
+  粘性 basis 才不会让缓存域按线程碎片化；而"这次请求属于哪个对话"要的恰恰是最细的那个
+  标识。合并其中任何一套都会静默改掉另一种行为——`TestAffinityPrefersSessionHeaders`
+  （`conversation_entry_test.go`）逐行钉住两边的顺序差（三头同发取 `Session-Id`；只发
+  `Thread-Id` 也粘）。**没有"无亲和时用对话哈希兜底"的第二套机制**（不可达且热路径分配）。
+- **粘性哈希 basis 是跨版本契约**：参与键集合 + `scheduler.CacheAffinityHash` 实现，同一个
+  hash 同时喂两处——缓存域（`ApplyCacheAffinity` → `CacheDomainRing.Lookup`）与亲和槽位
+  （`scheduler` 的 `Pool.ClaimAffine`）。任何参与键集合/实现的变更都是**破坏性变更**（滚动
+  升级期同一对话可能落在两个缓存域/两个槽位 session，首次部署冷启动一次）。
 - **会话路径 vs 槽位路径**：`AttemptPlanIdentity.Conversation = rm.hasConv && p.conversations != nil`
-  （会话簿为 nil 时回到槽位，避免匿名身份）。会话路径每次尝试按当次 `sel` 重新
+  （会话簿为 nil 时回到槽位，避免匿名身份）；控制面再按凭据面收窄成
+  `Selection.Conversation`（`∧ credential.SupportsConversationBook`，只有 codex 后端面能
+  参与会话簿）。数据面只读 `sel.Conversation` 这一位：会话路径每次尝试按当次 `sel` 重新
   `book.Prepare`（跨缓存域故障转移时对话键随之改变）；槽位路径用
   `sel.IdentityFor(!AnalyzeConversationInput(payload).FollowUp())`，不带也不捕获 turn-state。
+  **siwc 恒为槽位路径**（平台面 + 会话簿会被 SDK 拒绝），门禁
+  `TestSIWCSelectedNeverBooks` / `TestSIWCWSSelectedNeverBooks`（选中 ⇒ `Book == nil` +
+  平台面照常拿到首帧）。
   WS 首帧按当次 `sel` 改写模型，同一份字节同时给拨号（`WithConversation`/`WithFirstFrame`）
   与 relay 写出——二者必须逐字节相同。
 - 续接 Redis 只在 Responses 带 `previous_response_id` 且**选中账号不是 BPS** 时发生

@@ -15,6 +15,7 @@ package identitypool
 // 所以每条判据都带**正控**（先证明观测面非空），交错一律用通道屏障而非 sleep。
 
 import (
+	"context"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -210,7 +211,7 @@ func TestI3ResizeLeavesInFlightSessionAlone(t *testing.T) {
 	require.GreaterOrEqual(t, idx, 0, "正控：认领到的会话确实在池里")
 	key := inFlight.Key()
 
-	shrunk := Resize(pool, Spec{AccountID: 7, K: 2, InstallationID: "inst", Policy: policyA, Retire: spy.fn}, &Reclaim{})
+	shrunk := Resize(pool, Spec{AccountID: 7, K: 2, InstallationID: "inst", Policy: policyA, Retire: spy.fn}, &Reclaim{}, context.Background(), nil, nil)
 	require.Equal(t, 2, shrunk.Len())
 	for i := range shrunk.Len() {
 		if i == idx {
@@ -224,7 +225,7 @@ func TestI3ResizeLeavesInFlightSessionAlone(t *testing.T) {
 	require.Equal(t, key, inFlight.Key(), "在飞会话身份不被改写")
 	require.Empty(t, spy.snapshot(), "在飞会话的线程不退役（留给 SDK idle TTL）")
 
-	grown := Resize(pool, Spec{AccountID: 7, K: 8, InstallationID: "inst", Policy: policyA, Retire: spy.fn}, &Reclaim{})
+	grown := Resize(pool, Spec{AccountID: 7, K: 8, InstallationID: "inst", Policy: policyA, Retire: spy.fn}, &Reclaim{}, context.Background(), nil, nil)
 	require.Equal(t, 8, grown.Len())
 	for i := range 4 {
 		if i == idx {
@@ -257,7 +258,7 @@ func TestI4PolicyChangeRebuildsIdleAndLeavesInFlight(t *testing.T) {
 	require.GreaterOrEqual(t, idx, 0)
 
 	reclaim := &Reclaim{}
-	next := Resize(pool, Spec{AccountID: 7, K: 4, InstallationID: "inst", Policy: policyB, Retire: spy.fn}, reclaim)
+	next := Resize(pool, Spec{AccountID: 7, K: 4, InstallationID: "inst", Policy: policyB, Retire: spy.fn}, reclaim, context.Background(), nil, nil)
 	require.Equal(t, 4, next.Len())
 	require.Len(t, reclaim.Threads, pool.Len()-1, "空闲槽位全部退役（K-1 条，正控）")
 	require.Empty(t, spy.snapshot(), "只收集不执行")
@@ -287,7 +288,7 @@ func TestI5RetireCollectedOnlyThenRun(t *testing.T) {
 
 	// ① 缩容丢槽
 	reclaim := &Reclaim{}
-	shrunk := Resize(pool, Spec{AccountID: 7, K: 2, InstallationID: "inst", Policy: policyA, Retire: spy.fn}, reclaim)
+	shrunk := Resize(pool, Spec{AccountID: 7, K: 2, InstallationID: "inst", Policy: policyA, Retire: spy.fn}, reclaim, context.Background(), nil, nil)
 	require.Equal(t, 2, shrunk.Len())
 	require.Len(t, reclaim.Threads, 2, "缩容丢槽：两条线程被收集（正控）")
 	require.Empty(t, spy.snapshot(), "Resize 只收集，不执行")
@@ -446,7 +447,9 @@ func TestI7MigrateHookSingleHolder(t *testing.T) {
 	}}
 
 	done := make(chan *Pool, 1)
-	go func() { done <- Resize(pool, Spec{AccountID: 7, K: 1, InstallationID: "inst", Policy: policyA}, nil) }()
+	go func() {
+		done <- Resize(pool, Spec{AccountID: 7, K: 1, InstallationID: "inst", Policy: policyA}, nil, context.Background(), nil, nil)
+	}()
 	waitFor(t, entered, "resizer 停在迁移点")
 	require.True(t, os.Busy(), "resizer 此刻持有旧会话（CAS 已成功）")
 	require.Nil(t, pool.Claim(), "旧视图同时 claim 必失败：独占只由共享 CAS 保证")
@@ -473,7 +476,7 @@ func TestI7ShrinkHookCollectsOnly(t *testing.T) {
 	reclaim := &Reclaim{}
 	done := make(chan *Pool, 1)
 	go func() {
-		done <- Resize(pool, Spec{AccountID: 7, K: 1, InstallationID: "inst", Policy: policyA, Retire: spy.fn}, reclaim)
+		done <- Resize(pool, Spec{AccountID: 7, K: 1, InstallationID: "inst", Policy: policyA, Retire: spy.fn}, reclaim, context.Background(), nil, nil)
 	}()
 	waitFor(t, entered, "resizer 停在缩容点")
 	require.NotNil(t, pool.Claim(), "保留位次仍空闲可认领")

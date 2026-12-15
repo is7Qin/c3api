@@ -19,6 +19,7 @@ package scheduler
 // K 与门禁是否同发布点、认领/兜底/释放的时序、凭据通道谓词。
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -66,7 +67,7 @@ func newTestPool(k int, p identitypool.Policy) *identitypool.Pool {
 func newTestPoolWith(k int, p identitypool.Policy, retire func(int64, string)) *identitypool.Pool {
 	return identitypool.Resize(nil, identitypool.Spec{
 		AccountID: 7, K: k, InstallationID: "inst", Policy: p, Retire: retire,
-	}, nil)
+	}, nil, context.Background(), nil, nil)
 }
 
 // TestClaimCodexSessionOnlyCodexAndFallback 仅 codex **通道**认领（入参是预留装配点
@@ -78,23 +79,23 @@ func TestClaimCodexSessionOnlyCodexAndFallback(t *testing.T) {
 	reg := &identitypool.Registry{Pools: map[int64]*identitypool.Pool{7: pool}}
 
 	// 非 codex 通道 → nil（BPS 通道同样不认领：它没有 codex 会话池）
-	session, owner := s.claimCodexSession(reg, 7, credential.ChannelStaticKey)
+	session, owner := s.claimCodexSession(reg, 7, credential.ChannelStaticKey, 0, false)
 	require.Nil(t, session)
 	require.Nil(t, owner)
 	// 无池 → nil
-	session, owner = s.claimCodexSession(reg, 99, credential.ChannelCodex)
+	session, owner = s.claimCodexSession(reg, 99, credential.ChannelCodex, 0, false)
 	require.Nil(t, session)
 	require.Nil(t, owner)
 
 	// 认领入池会话
-	session, owner = s.claimCodexSession(reg, 7, credential.ChannelCodex)
+	session, owner = s.claimCodexSession(reg, 7, credential.ChannelCodex, 0, false)
 	require.NotNil(t, session)
 	require.Same(t, pool, owner, "返回所属池（代际/退役出口）")
 	require.True(t, session.Busy())
 
 	// 全忙兜底：临时身份不落池、不计 busy、无池。
-	s.claimCodexSession(reg, 7, credential.ChannelCodex) // 占满第二会话
-	ephem, ephPool := s.claimCodexSession(reg, 7, credential.ChannelCodex)
+	s.claimCodexSession(reg, 7, credential.ChannelCodex, 0, false) // 占满第二会话
+	ephem, ephPool := s.claimCodexSession(reg, 7, credential.ChannelCodex, 0, false)
 	require.NotNil(t, ephem)
 	require.False(t, ephem.Busy(), "兜底临时身份不落池（不计 busy）")
 	require.Nil(t, ephPool, "兜底身份无池（无代际/退役面）")

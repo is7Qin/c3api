@@ -64,12 +64,13 @@ type CallRequest struct {
 // Dial 推迟到第一次 Send，客户端的 400 语义与"未发送"事实都会变）。会话路径由
 // WithConversation 承担同一职责（两者不可同设，SDK 会拒绝）。
 //
-// `p` 只回答一个问题：本句柄的凭据是否**永不**参与会话簿（SIWC——见
-// Prepared.IgnoresConversationBook）。它必须在这里读，不能在调用方读：`internal/proxy`
-// 按 spec §3 禁止按凭据类型分支（AST 门禁），而"哪些类型有会话簿语义"是适配层的
-// 知识。
-func (r CallRequest) wsIdentity(p Prepared) (codexsdk.Identity, []codexsdk.Option) {
-	if r.Book != nil && !p.IgnoresConversationBook() {
+// **本函数不再看凭据类型**（r8 §2.4）：`Book != nil` 就是"这次派发走会话路径"的完整
+// 判据，而"哪些凭据类型能参与会话簿"已经收窄在**选号侧**
+// （`credential.SupportsConversationBook` ⇒ `Selection.Conversation`）。适配层再无
+// 第二条豁免路径——上一版在这里读 `Prepared.credType`，让 SIWC 能被跳过会话簿，那
+// 正是一个"身份装配点按凭据类型分支"的旁路（proxy 侧同款分支被 AST 门禁禁止）。
+func (r CallRequest) wsIdentity() (codexsdk.Identity, []codexsdk.Option) {
+	if r.Book != nil {
 		return codexsdk.Identity{}, []codexsdk.Option{r.Book.option(r.Frame)}
 	}
 	return r.Thread.identity(r.Frame), []codexsdk.Option{codexsdk.WithFirstFrame(r.Frame)}
@@ -82,11 +83,11 @@ func (r CallRequest) wsIdentity(p Prepared) (codexsdk.Identity, []codexsdk.Optio
 // 在进入本函数前已被取消，错误由 `Prepare` 而不是 SDK 调用报出——两者都会让这次尝试
 // 失败，分类同属"未发送/上游失败"，不改变重试决策。
 //
-// 会话簿的**豁免**与 wsIdentity 同源（`p.IgnoresConversationBook()`）：被豁免的类型
-// 连 `Prepare` 都不调——既不只读也不推进会话簿（SIWC 的请求不该在共享存储上留下
-// 任何足迹）。
-func (r CallRequest) httpIdentity(ctx context.Context, p Prepared) codexsdk.Identity {
-	if r.Book != nil && !p.IgnoresConversationBook() {
+// `Book == nil`（槽位路径）连 `Prepare` 都不调——既不只读也不推进会话簿。判据与
+// wsIdentity 同源：只看 `Book`，不看凭据类型（能力位在选号侧，见
+// `credential.SupportsConversationBook`）。
+func (r CallRequest) httpIdentity(ctx context.Context) codexsdk.Identity {
+	if r.Book != nil {
 		return r.Book.prepare(ctx)
 	}
 	return r.Thread.identity(r.Frame)
@@ -97,7 +98,7 @@ func (r CallRequest) httpIdentity(ctx context.Context, p Prepared) codexsdk.Iden
 // 心跳单源：SDK 内部心跳恒关（WithPingInterval(0)，且该选项已被 SDK 标记为无效果），
 // 由编排层 30s Ping + 10s pong 超时单一负责。
 func (a *Codex) DialCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest) (*Stream, error) {
-	id, opts := r.wsIdentity(p)
+	id, opts := r.wsIdentity()
 	c, err := a.DialPrepared(ctx, p, eg, id, append(opts, codexsdk.WithPingInterval(0))...)
 	if err != nil {
 		return nil, err
@@ -107,7 +108,7 @@ func (a *Codex) DialCall(ctx context.Context, p Prepared, eg *egress.Client, r C
 
 // ResponsesCall 非流式 responses（返回合成体原始字节：直连 = 原样转发、转换 = 反向映射）。
 func (a *Codex) ResponsesCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport) ([]byte, error) {
-	resp, err := a.ResponsesPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx, p), transport)
+	resp, err := a.ResponsesPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport)
 	if err != nil {
 		return nil, err
 	}
@@ -118,5 +119,5 @@ func (a *Codex) ResponsesCall(ctx context.Context, p Prepared, eg *egress.Client
 // proxy 经 sserelay 消费后恰好关闭一次）。返回值是标准库类型，不是 SDK 类型——调用方
 // 要读 StatusCode 与 Body，这两件都在 http.Response 上。
 func (a *Codex) StreamBodyCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport) (*http.Response, error) {
-	return a.StreamBodyPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx, p), transport)
+	return a.StreamBodyPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport)
 }

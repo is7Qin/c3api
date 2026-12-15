@@ -136,14 +136,16 @@ func TestCodexResponsesHTTPBillingPG(t *testing.T) {
 	}
 
 	// 伪装身份注入——上游收到 client_metadata：installation_id 取落库 ext
-	//（账号级稳定项）；session/thread/window = 运行时槽身份（UUIDv7，session==
-	// thread、window={thread}:0）；turn_id UUIDv7（SDK 自动）
+	//（账号级稳定项）；session 是**持久**会话、thread 是当前线程（两个 UUIDv7，
+	// window={thread}:0）；turn_id UUIDv7（SDK 自动）
 	cm := gjson.GetBytes(upc.body(0), "client_metadata")
 	require.Equal(t, "inst-pg-1", cm.Get("x-codex-installation-id").String(), "installation_id（ext）注入")
 	sessID := cm.Get("session_id").String()
-	require.True(t, isUUIDv7(sessID), "session_id = 槽身份（UUIDv7）")
-	require.Equal(t, sessID, cm.Get("thread_id").String(), "槽内 session==thread")
-	require.Equal(t, sessID+":0", cm.Get("x-codex-window-id").String(), "window={thread}:0")
+	threadID := cm.Get("thread_id").String()
+	require.True(t, isUUIDv7(sessID), "session_id = 槽位持久会话（UUIDv7）")
+	require.True(t, isUUIDv7(threadID), "thread_id = 当前线程（UUIDv7）")
+	require.NotEqual(t, sessID, threadID, "session 与 thread 是两个身份")
+	require.Equal(t, threadID+":0", cm.Get("x-codex-window-id").String(), "window={thread}:0")
 	require.True(t, isUUIDv7(cm.Get("turn_id").String()), "turn_id UUIDv7 格式（SDK 自动生成）")
 
 	// rec 排空（InsertBatch 落库）后断言 usage_logs 行——合成体顶层 usage

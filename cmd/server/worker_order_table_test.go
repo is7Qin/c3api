@@ -60,12 +60,17 @@ func TestWorkerOrderSingleOwner(t *testing.T) {
 // 位置紧跟 `retention`（index 18）、`statsAgg` 之前——同为周期扫表 worker，且晚于
 // 结算/载荷类 worker 注册 ⇒ 停机时先于 retention 停（只置 0 不删行，先停无害）；
 // billing 关闭时合法缺席（可缺席槽 5→6）。
+//
+// 2026-12-16：新增 `slotSessions`（spec platform-session-sticky-slots 的槽位会话续期），
+// 位置紧跟 `accConcSync`（index 26）、`disco` 之前——同为"周期 Redis 动作"段，晚于
+// 各业务 worker 注册 ⇒ 停机时先于 accConcSync 停（续期幂等，无排空义务）。不可缺席：
+// store 未装配时 worker 自身 Start 空转（合法装配），因此可缺席槽仍是 6。
 var frozenWorkerOrder = []string{
 	"mailW", "warningWorker", "billingWorker", "orgFundLoader", "inv", "schedW", "ruleEngine",
 	"retryWorker", "healthW", "supplierWorkers", "rec", "errlogW", "attemptlogW",
 	"contBindW", "convW", "quotaW", "pricingSync", "retention", "tempReclaim", "statsAgg",
 	"qualityFlowOwner", "qualitySync", "probeRules", "supplierViewLoader", "concSync",
-	"accConcSync", "disco", "listener", "authSync",
+	"accConcSync", "slotSessions", "disco", "listener", "authSync",
 }
 
 // TestWorkerOrderTable 钉住表本身：名字序列、可缺席槽恰好 6 个、可展开槽只有一个。

@@ -15,12 +15,86 @@
 package scheduler
 
 import (
+	"context"
+	"sync"
+	"time"
+
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/identitypool"
 	"github.com/is7qin/c3api/pkg/egressapi"
 	"github.com/is7qin/c3api/pkg/logx"
 )
+
+// 槽位会话装配期的两种告警（spec platform-session-sticky-slots §2.2/§2.4）：
+//
+//   - store 失败：按账号 1 分钟一次（同一个账号在一批里可能有 K 个槽位失败，逐槽位
+//     warn 会把日志刷成 K 行——失败原因相同，运维只需要一个）。
+//   - installation 为空（退化账号）：**一次性**（它不会自愈：账号的 ext 里没有安装号，
+//     每次 reload 都会走到同一条分支；每小时一条会变成噪音）。
+//
+// 表挂在 Scheduler 实例上而不是包级变量（与 codex 适配层的 warnGate 同款纪律：不新增
+// 包级可变状态）。只在控制面写，`sync.Mutex` 足够——不在热路径上。
+const slotSessionWarnInterval = time.Minute
+
+type slotSessionWarnGate struct {
+	mu   sync.Mutex
+	fail map[int64]time.Time // accountID ⇒ 上次失败 WARN 时刻
+	once map[int64]struct{}  // accountID ⇒ 已打过"无 installation"告警
+}
+
+// slotSessionFailed 是一条 store 失败的观测点（identitypool 的回调参数，逐槽位调用）。
+func (s *Scheduler) slotSessionFailed(accountID int64, slot uint32, err error) {
+	now := s.timeNow()
+	s.slotWarn.mu.Lock()
+	if s.slotWarn.fail == nil {
+		s.slotWarn.fail = make(map[int64]time.Time)
+	}
+	last, seen := s.slotWarn.fail[accountID]
+	if seen && now.Sub(last) < slotSessionWarnInterval {
+		s.slotWarn.mu.Unlock()
+		return
+	}
+	s.slotWarn.fail[accountID] = now
+	s.slotWarn.mu.Unlock()
+	s.log.Warn("codex slot session store unavailable; slot sessions stay instance-local",
+		logx.Int64("account_id", accountID), logx.Int("slot", int(slot)), logx.Error(err))
+}
+
+// warnSlotSessionNoInstallation 退化账号（installation 为空）的一次性告警。
+//
+// 为什么由调度器打而不是池：`identitypool` 不 import `pkg/logx`（import 白名单），
+// 而"这个账号拿不到跨实例会话"是运维需要知道的事实——它决定了该账号的 codex 面
+// `prompt_cache_key` 永远是本实例私有的。
+func (s *Scheduler) warnSlotSessionNoInstallation(accountID int64) {
+	s.slotWarn.mu.Lock()
+	if s.slotWarn.once == nil {
+		s.slotWarn.once = make(map[int64]struct{})
+	}
+	if _, seen := s.slotWarn.once[accountID]; seen {
+		s.slotWarn.mu.Unlock()
+		return
+	}
+	s.slotWarn.once[accountID] = struct{}{}
+	s.slotWarn.mu.Unlock()
+	s.log.Warn("codex account has no installation id; slot sessions stay instance-local",
+		logx.Int64("account_id", accountID))
+}
+
+// slotBuildCtx 给一次池构建派生 store 预算：已有期限 ⇒ 原样返回（临界区入口那一层
+// 已经派生过，本层不再叠加），无期限 ⇒ 派生一次 batchStageTimeout。
+//
+// 为什么必须是参数而不是 `context.Background()`：一次 Redis 停摆若没有期限，会把
+// publisher.mu 钉死（选号与失效全停）。预算只约束协作式 I/O；锁内的内存工作照旧。
+func slotBuildCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), batchStageTimeout)
+	}
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, batchStageTimeout)
+}
 
 // poolReclaim 是重载路径的**锁外副作用批次**：线程退役与配置面 client 回收都只在
 // 锁内收集，由持锁方的调用点在**解锁之后**执行（§3.2「锁外 RetireThread / 锁外
@@ -101,9 +175,13 @@ func (b *poolReclaim) retireSink() identitypool.Reclaimer {
 // 退役只写进 reclaim（锁外执行）；reclaim 为 nil / 未装配退役出口时（单元用例直接
 // 建池）退役不执行——调用方自己决定要不要真退役。**账号移除不在这里判定**：池注册表
 // 只回答"这个账号此刻有没有会话池"，账号资源回收只由账号全集差分（accountConfig）驱动。
-func (s *Scheduler) buildIdentityPools(byID map[int64]*accountSnapshot, prevReg *identitypool.Registry, reclaim *poolReclaim) *identitypool.Registry {
+// ctx 是本次池构建的 store 预算（调用方在临界区入口派生一次；见 slotBuildCtx）；
+// `s.cfg.SlotSessions` 作为**参数**下传给 Sync/Resize——池不持有它，也不因此改变
+// 布局。store 失败走 `s.slotSessionFailed`（按账号 1/min），不阻塞构建。
+func (s *Scheduler) buildIdentityPools(ctx context.Context, byID map[int64]*accountSnapshot, prevReg *identitypool.Registry, reclaim *poolReclaim) *identitypool.Registry {
 	pools := make(map[int64]*identitypool.Pool)
 	sink := reclaim.retireSink()
+	store := s.cfg.SlotSessions
 	for id, as := range byID {
 		av := as.static.Load()
 		if av == nil || av.tpl == nil || av.acc.Ext == nil {
@@ -116,13 +194,19 @@ func (s *Scheduler) buildIdentityPools(byID map[int64]*accountSnapshot, prevReg 
 		if k <= 0 {
 			continue
 		}
+		inst := installationIDOf(av.acc.Ext)
+		if inst == "" {
+			// 退化账号：池照建（选号与门禁语义不变），只是 session 退化成实例本地
+			// 随机值——一次性 WARN，不在每 build 重复。
+			s.warnSlotSessionNoInstallation(id)
+		}
 		pools[id] = identitypool.Sync(prevReg.Lookup(id), identitypool.Spec{
 			AccountID:      id,
 			K:              k,
-			InstallationID: installationIDOf(av.acc.Ext),
+			InstallationID: inst,
 			Policy:         s.cfg.RotatePolicy,
 			Retire:         s.cfg.RetireThread,
-		}, sink)
+		}, sink, ctx, store, s.slotSessionFailed)
 	}
 	return &identitypool.Registry{Pools: pools}
 }
@@ -146,7 +230,11 @@ func (s *Scheduler) prevIdentityPoolsLocked() *identitypool.Registry {
 // 本次预留所用视图的静态根（与门禁 limit 同源）；全忙兜底 = 临时一次性身份
 // （不落池、无代际/退役面，计一条 warn）——installation/policy 取自池的**不可变
 // 字段**，不在租借之外读任何会话状态。
-func (s *Scheduler) claimCodexSession(pools *identitypool.Registry, accountID int64, ch credential.Channel) (*identitypool.Session, *identitypool.Pool) {
+// affinity/hasAffinity 是**请求的粘性键**（`rm.AffinityHash` + HasAffinity）：有亲和
+// 就走 `ClaimAffine`（同一对话的连续轮次落在同一槽位，缓存域与会话都稳定），否则沿用
+// 旋转游标 `Claim`（打散并发）。亲和槽位忙 ⇒ `ClaimAffine` 返回 nil，这里顺延到普通
+// Claim（同一对话并发 >1 时该请求拿到另一个会话，R2），再不行才退临时身份。
+func (s *Scheduler) claimCodexSession(pools *identitypool.Registry, accountID int64, ch credential.Channel, affinity uint64, hasAffinity bool) (*identitypool.Session, *identitypool.Pool) {
 	if ch != credential.ChannelCodex || pools == nil {
 		return nil, nil
 	}
@@ -154,11 +242,16 @@ func (s *Scheduler) claimCodexSession(pools *identitypool.Registry, accountID in
 	if pool == nil {
 		return nil, nil
 	}
+	if hasAffinity {
+		if session := pool.ClaimAffine(affinity); session != nil {
+			return session, pool
+		}
+	}
 	if session := pool.Claim(); session != nil {
 		return session, pool
 	}
 	s.log.Warn("codex session pool exhausted; using ephemeral identity", logx.Int64("account_id", accountID))
-	return identitypool.NewSession(pool.InstallationID(), pool.RotatePolicy()), nil
+	return identitypool.NewSession(pool.InstallationID(), "", pool.RotatePolicy()), nil
 }
 
 // installationIDOf 取账号 ext 的安装 ID（账号级稳定项；缺列 → 空串）。

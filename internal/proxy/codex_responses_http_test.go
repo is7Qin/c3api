@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
@@ -232,6 +233,11 @@ var (
 	// 自带 transport 并自行钉住它允许哪些 URL。本仓测试全串行（t.Parallel=0），
 	// 与 testRuleSink 同款前提：用例必须自行 t.Cleanup 复位。
 	testEgressRoundTripper http.RoundTripper
+	// testConversations 替换 fixture 的会话簿（默认 nil = 未装配，生产形态不变）。
+	// 存在的理由只有一条：验证「siwc 选中 ⇒ 会话簿零参与」需要一个**已装配**的会话簿
+	// 作对照——没有它，`bookRequest` 的 false 只能证明"没装簿"，证明不了"有能力位拦着"。
+	// 与 testEgressRoundTripper 同款前提：用例必须自行 t.Cleanup 复位。
+	testConversations *sdkbridge.Book
 )
 
 // newTestCodexRespProxyAccs 同上，额外返回账号快照集合（用例要改 ext 后 reload）。
@@ -315,7 +321,7 @@ func newTestCodexRespProxyAccs(t *testing.T, credType credential.Type, accounts 
 	require.NoError(t, errlogW.Start(wctx))
 	t.Cleanup(func() { wcancel(); _ = errlogW.Close(context.Background()) })
 	codexAdapter := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{})
-	p := New(cfg, sched, rec, clients, auth, testProxyLog, bill, errlogW, Deps{Codex: codexAdapter})
+	p := New(cfg, sched, rec, clients, auth, testProxyLog, bill, errlogW, Deps{Codex: codexAdapter, Conversations: testConversations})
 	return p, store, accs
 }
 
@@ -326,6 +332,22 @@ func postResponses(t *testing.T, srv *httptest.Server, body string) *http.Respon
 	require.NoError(t, err)
 	req.Header.Set("Authorization", "Bearer ck-1")
 	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	return resp
+}
+
+// postResponsesWithHeaders 同 postResponses，额外带一组入口头（平台面/亲和用例要
+// 带 `Thread-Id` 之类的对话类头；`Authorization` 与 `Content-Type` 由本函数写死）。
+func postResponsesWithHeaders(t *testing.T, srv *httptest.Server, body string, hdr map[string]string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/responses", strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer ck-1")
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	return resp
@@ -457,15 +479,17 @@ func TestCodexResponsesMockNonstreamComposite(t *testing.T) {
 		gjson.GetBytes(upc.bodies[0], "input").Raw, "字符串 input 规范成一条 user 消息（SDK 整形）")
 
 	// 伪装身份注入：installation_id（account_ext 账号级稳定项）+ session/thread/
-	// window（运行时槽身份——UUIDv7，session==thread、window={thread}:0）+
-	// turn_id 自动 UUIDv7（SDK 恒带面）。
+	// window（运行时槽身份——UUIDv7；session 是**持久**会话、thread 是当前线程，
+	// window={thread}:0）+ turn_id 自动 UUIDv7（SDK 恒带面）。
 	cm := gjson.GetBytes(upc.bodies[0], "client_metadata")
 	require.Equal(t, "inst-"+strings.Repeat("0", 32), cm.Get("x-codex-installation-id").String(), "installation_id（ext 账号级）注入")
 	require.True(t, isUUIDv7(cm.Get("turn_id").String()), "turn_id UUIDv7 格式（SDK 自动）")
 	sessID := cm.Get("session_id").String()
-	require.True(t, isUUIDv7(sessID), "session_id = 槽身份（UUIDv7）")
-	require.Equal(t, sessID, cm.Get("thread_id").String(), "槽内 session==thread")
-	require.Equal(t, sessID+":0", cm.Get("x-codex-window-id").String(), "window={thread}:{n}")
+	threadID := cm.Get("thread_id").String()
+	require.True(t, isUUIDv7(sessID), "session_id = 槽位**持久**会话（UUIDv7）")
+	require.True(t, isUUIDv7(threadID), "thread_id = 当前线程（UUIDv7）")
+	require.NotEqual(t, sessID, threadID, "session 与 thread 是两个身份（槽位路径不再有 session==thread 的根线程语义）")
+	require.Equal(t, threadID+":0", cm.Get("x-codex-window-id").String(), "window={thread}:{n}")
 
 	// usage 断言（非流式：合成体 Raw 顶层解析）
 	require.NoError(t, p.rec.Close(context.Background()))
@@ -531,10 +555,11 @@ func TestCodexResponsesNonstreamTimeout(t *testing.T) {
 // codexRawUpstream codex 直连 verbatim mock 上游：把 raw 逐字节写出（可含
 // event: 行 / 多行 data），记录鉴权头与请求体。
 type codexRawUpstream struct {
-	mu     sync.Mutex
-	calls  int
-	auths  []string
-	bodies [][]byte
+	mu      sync.Mutex
+	calls   int
+	auths   []string
+	bodies  [][]byte
+	headers []http.Header // 出网头快照（平台面封闭头集断言用；按调用序）
 }
 
 func newCodexRawSSEUpstream(t *testing.T, raw string) (*httptest.Server, *codexRawUpstream) {
@@ -546,6 +571,7 @@ func newCodexRawSSEUpstream(t *testing.T, raw string) (*httptest.Server, *codexR
 		c.calls++
 		c.auths = append(c.auths, r.Header.Get("Authorization"))
 		c.bodies = append(c.bodies, b)
+		c.headers = append(c.headers, r.Header.Clone())
 		c.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		f := w.(http.Flusher)
@@ -572,6 +598,14 @@ func (c *codexRawUpstream) body(i int) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.bodies[i]
+}
+
+// header 第 i 次出网请求的头快照（未规范化改写：`session_id` 与 `session-id` 在
+// 这里仍是两个不同的键，正是平台面/codex 面判据要区分的东西）。
+func (c *codexRawUpstream) header(i int) http.Header {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.headers[i]
 }
 
 // codexRawVerbatimSSE codex 直连 verbatim 上游原始 SSE：含 event: 行与**多行
@@ -1258,6 +1292,7 @@ func newCodexRawSSESequenceUpstream(t *testing.T, raws ...string) (*httptest.Ser
 		c.calls++
 		c.auths = append(c.auths, r.Header.Get("Authorization"))
 		c.bodies = append(c.bodies, b)
+		c.headers = append(c.headers, r.Header.Clone())
 		c.mu.Unlock()
 		raw := raws[len(raws)-1]
 		if idx < len(raws) {
@@ -1498,4 +1533,136 @@ func TestSIWCFirstFrameGuardWiring(t *testing.T) {
 		require.Contains(t, string(body), `"response.failed"`,
 			"客户端收到上游的终态帧原文（守卫关的特征）；body=%q", string(body))
 	})
+}
+
+// ---- r8（spec platform-session-sticky-slots §2.4/§2.6）：siwc 不进会话簿 + 平台面
+// 两个头 + 封闭头集。----
+
+// rawHasHeader 大小写不敏感地检查**原始**头键名，不经 CanonicalHeaderKey。
+//
+// 为什么不能用 h.Get：`session_id` 与 `session-id` 规范化的结果不同，但两边都可能
+// "看起来有值"——平台面必须出现在前者，codex 面必须**不**出现在前者（规格 §2.6 的
+// 负向臂）。只有按原始键名判等（EqualFold 不把 `-` 与 `_` 视为相同）才分得开。
+func rawHasHeader(h http.Header, name string) bool {
+	for k := range h {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestSIWCSelectedNeverBooks siwc 选中 ⇒ 会话簿零参与（r8 §2.4 的替代回归）。
+//
+// 适配层的 SIWC 豁免（`Prepared.IgnoresConversationBook`）已删除：现在唯一的判据是
+// 选号侧的能力位（`credential.SupportsConversationBook` ⇒ `Selection.Conversation`）。
+// 本用例钉住这条**新**判据的两半：
+//   - 同一份 ctx/原料下，`Conversation=false` ⇒ `bookRequest` 返回 false（CallRequest.Book
+//     因此为 nil）；
+//   - 把位打开 ⇒ 同一份原料立刻返回 true —— 证明上面的 false 来自该位，而不是"簿没装"
+//     或"对话标识没解析出来"（正控）。
+//
+// 端到端的对照在 `TestConversationSkipsSlotClaim`（codex 面 + 同款对话标识 ⇒ 会话簿
+// Open 一次），两侧合起来就是"谁该进簿、谁不该"的完整真值表。
+func TestSIWCSelectedNeverBooks(t *testing.T) {
+	book := newMiniredisBook(t, miniredis.RunT(t))
+	testConversations = book
+	t.Cleanup(func() { testConversations = nil })
+
+	ext := siwcGuardExt(10, "at-siwc", "rt-siwc")
+	logs := &captureLogStore{}
+	p, _ := newTestCodexRespProxy(t, credential.TypeSIWC,
+		map[int64]*domain.AccountExt{10: ext}, "http://127.0.0.1:1", nil, nil, logs)
+
+	cred := domain.CredentialFromExt(ext)
+	prep, err := p.codex.Prepare(&cred)
+	require.NoError(t, err)
+	rm := parseEntry(t, siwcGuardPayload, map[string]string{"Session-Id": "conv-siwc"})
+	require.True(t, rm.hasConv, "夹具前提：对话标识已解析")
+	ctx := context.WithValue(context.Background(), ctxKeyReqMeta{}, rm)
+
+	// 选号侧的收窄结果：siwc 的预留 Conversation=false。
+	sel := &api.Selection{Conversation: false, CacheDomain: "private:10", InstallationID: "inst-siwc"}
+	_, ok := p.bookRequest(ctx, sel, prep)
+	require.False(t, ok, "siwc 预留（Conversation=false）永不进会话簿")
+
+	// 正控：同一份 ctx/原料，把位打开就进——上面那条 false 只能归因于该位。
+	sel.Conversation = true
+	req, ok := p.bookRequest(ctx, sel, prep)
+	require.True(t, ok, "同原料 + Conversation=true ⇒ 进会话簿（证明 false 来自能力位）")
+	require.Equal(t, "conv-siwc", req.ConversationID)
+	require.Equal(t, "private:10", req.CacheDomain)
+	require.Equal(t, int64(0), book.Stats().ConvOpens,
+		"bookRequest 只组装原料；Open 由 Book.Call 触发（本用例没有真实派发）")
+}
+
+// TestSIWCPlatformSessionHeaders 平台面两个头 + 封闭头集（spec §2.6 / V5）。
+//
+// siwc 走 OpenAI 平台面：`session_id` 与 `x-client-request-id` **同值**，都等于
+// `Identity.Session.SessionID`（槽位持久会话）——所以"降级也必发两头"是结构性质
+// （session 恒非空）。封闭头集里不得出现任何 codex 后端面的伪装头（thread-id /
+// x-codex-window-id / installation-id / openai-beta / ChatGPT 账号头）。
+//
+// 第二次请求带同一个 `Thread-Id`（亲和键）⇒ 命中同一槽位 ⇒ 同一持久 session：两个头
+// 因此跨请求稳定（这正是"同一对话粘同一槽位"的可观察结论）。
+func TestSIWCPlatformSessionHeaders(t *testing.T) {
+	up, uc := newCodexRawSSESequenceUpstream(t, siwcGuardNormal)
+	testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+	t.Cleanup(func() { testEgressRoundTripper = nil })
+
+	p, _ := newTestCodexRespProxy(t, credential.TypeSIWC,
+		map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at-siwc", "rt-siwc")},
+		up.URL, nil, nil, &captureLogStore{})
+	srv := httptest.NewServer(AIRouter(p))
+	defer srv.Close()
+
+	var sessions []string
+	for range 2 {
+		resp := postResponsesWithHeaders(t, srv, siwcGuardPayload, map[string]string{"Thread-Id": "conv-siwc-1"})
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode, "平台面请求必须成功；body=%q", string(body))
+	}
+	require.Equal(t, 2, uc.callsN(), "两次请求各打一次上游")
+
+	for i := range 2 {
+		h := uc.header(i)
+		session := h.Get("session_id")
+		require.NotEmpty(t, session, "第 %d 次：平台面必发 session_id", i)
+		require.True(t, isUUIDv7(session), "session_id = 槽位持久会话（UUIDv7）")
+		require.Equal(t, session, h.Get("x-client-request-id"),
+			"第 %d 次：session_id 与 x-client-request-id 必须同值（SDK 从同一个 SessionID 写两头）", i)
+		require.False(t, rawHasHeader(h, "session-id"),
+			"第 %d 次：平台面用下划线 session_id，不得同时出现连字符形态", i)
+		require.False(t, rawHasHeader(h, "thread-id"), "第 %d 次：平台面封闭头集无 thread-id", i)
+		require.False(t, rawHasHeader(h, "x-codex-window-id"), "第 %d 次：平台面封闭头集无 x-codex-window-id", i)
+		require.False(t, rawHasHeader(h, "x-codex-installation-id"), "第 %d 次：平台面无安装号头", i)
+		require.False(t, rawHasHeader(h, "openai-beta"), "第 %d 次：平台面无 codex beta 头", i)
+		require.False(t, rawHasHeader(h, "chatgpt-account-id"), "第 %d 次：平台面无 ChatGPT 账号头", i)
+		sessions = append(sessions, session)
+	}
+	require.Equal(t, sessions[0], sessions[1],
+		"同一 Thread-Id（亲和键）⇒ 同一槽位 ⇒ 同一持久 session（跨请求稳定）")
+}
+
+// TestCodexFaceUsesHyphenSessionHeader codex 后端面的负向臂（spec §2.6）：那里用
+// **连字符** `session-id`/`thread-id`，不得出现下划线 `session_id`——两种形态分属两个
+// 上游面，混写会让"这是平台面还是后端面"在 wire 上不可辨认。
+//
+// 同时钉住 codex 面的两个头**不同值**：`session-id` = 持久会话，`x-client-request-id`
+// 缺省取 thread-id（平台面才是两头同值）——这是两面身份语义的可见差异。
+func TestCodexFaceUsesHyphenSessionHeader(t *testing.T) {
+	up, u := newConvUpstream(t)
+	p := newConvTestProxy(t, up.URL, convTestOpts{accs: []convTestAcc{{id: 10, maxConc: 4}}})
+	code, body := postConv(t, p, "ck-1", convNewTurn1, nil)
+	require.Equal(t, http.StatusOK, code, body)
+
+	h := u.wire(t, 0).header
+	require.True(t, rawHasHeader(h, "session-id"), "codex 面用连字符 session-id")
+	require.False(t, rawHasHeader(h, "session_id"), "codex 面不得出现下划线 session_id")
+	require.NotEmpty(t, h.Get("Session-Id"))
+	require.NotEmpty(t, h.Get("Thread-Id"))
+	require.NotEqual(t, h.Get("Session-Id"), h.Get("Thread-Id"), "session 与 thread 是两个身份")
+	require.Equal(t, h.Get("Thread-Id"), h.Get("X-Client-Request-Id"),
+		"codex 面 x-client-request-id 缺省 = thread-id")
 }
