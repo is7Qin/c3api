@@ -532,6 +532,70 @@ export class ApiClient {
   // 签名/连通性自检（§5-4：上线前对备用账户跑一次，是唯一探活手段）。
   testPaymentAccount = (key: string) =>
     this.request<components['schemas']['PaymentAccountTestResponse']>(`/payment/accounts/${key}/test`, { method: 'POST' })
+  // —— 订阅制（spec subscription-console D3；D2b 的 18 op 里**17** 个：`/cancel` 不进 UI）——
+  // 管理面 = adminApi（base '/api/admin'；服务端 paths 不带 /api/admin 前缀）；用户面 =
+  // userApi（base '/api/user'）。两侧都发**相对路径**，与管理面 orders/组织面同款惯例。
+  //   - 金额字段一律 USD number（内部 1e-9 USD 单位只在 handler 边界换算）⇒ 前端不做换算。
+  //   - `/cycles/{n}` 的 `n` = cycle_index（0 = 首期），是发放幂等闸门的一部分。
+  //   - `/revoke` 与 `/cancel` 是同一动作的两个别名；UI **只用 /revoke**（cancel 不暴露，
+  //     少一个零消费者方法）。
+  //   - 删除套餐返回 204 无 body ⇒ `request<void>`（同 probe-rules / 支付渠道先例）。
+  listSubscriptionPlans = (p?: { page?: number; page_size?: number; enabled?: boolean; include_deleted?: boolean; search?: string }) =>
+    this.request<components['schemas']['SubscriptionPlanList']>('/subscription-plans', { params: toQuery(p) })
+  createSubscriptionPlan = (b: components['schemas']['SubscriptionPlanInput']) =>
+    this.request<components['schemas']['SubscriptionPlan']>('/subscription-plans', { method: 'POST', body: JSON.stringify(b) })
+  // 详情面**含软删行**（存量订阅的 plan_id 仍指向它）：404 才是「不存在」。
+  getSubscriptionPlan = (id: number) =>
+    this.request<components['schemas']['SubscriptionPlan']>(`/subscription-plans/${id}`)
+  // 整体替换：10 个 required 键必须在场且非 null（只发 `{enabled}` 必 400）⇒ 调用方用
+  // `lib/subscription.ts` 的 `planInputFromRow` 投影整行。
+  updateSubscriptionPlan = (id: number, b: components['schemas']['SubscriptionPlanInput']) =>
+    this.request<components['schemas']['SubscriptionPlan']>(`/subscription-plans/${id}`, { method: 'PUT', body: JSON.stringify(b) })
+  deleteSubscriptionPlan = (id: number) =>
+    this.request<void>(`/subscription-plans/${id}`, { method: 'DELETE' })
+  listSubscriptions = (p?: {
+    page?: number
+    page_size?: number
+    user_id?: number
+    status?: components['schemas']['Subscription']['status']
+    created_from?: string
+    created_to?: string
+  }) => this.request<components['schemas']['SubscriptionList']>('/subscriptions', { params: toQuery(p) })
+  // 后台开通（source='admin'、免单无订单）；`starts_at` **必填**（未来时刻 ⇒ pending 排期）。
+  createSubscription = (b: components['schemas']['PostSubscriptionsRequest']) =>
+    this.request<components['schemas']['Subscription']>('/subscriptions', { method: 'POST', body: JSON.stringify(b) })
+  // 详情 = 条款 + 周期历史 + 事件时间线 + 当前授信余额（plan 可为 null：软删/行缺失）。
+  getSubscription = (id: number) =>
+    this.request<components['schemas']['SubscriptionDetail']>(`/subscriptions/${id}`)
+  // 改条款：七字段**全量替换**（影响后续每期，不改当前周期与授信）。
+  patchSubscription = (id: number, b: components['schemas']['PatchSubscriptionRequest']) =>
+    this.request<components['schemas']['Subscription']>(`/subscriptions/${id}`, { method: 'PATCH', body: JSON.stringify(b) })
+  // 改本期：只改这一期的授信行与周期行（下一期回到套餐条款）；已收口/0 额 ⇒ 409。
+  patchSubscriptionCycle = (id: number, cycleIndex: number, b: components['schemas']['PatchSubscriptionCycleRequest']) =>
+    this.request<components['schemas']['SubscriptionCycle']>(`/subscriptions/${id}/cycles/${cycleIndex}`, { method: 'PATCH', body: JSON.stringify(b) })
+  // 补发一个周期（幂等）：outcome = issued / already / skipped（skipped ⇒ cycle null）。
+  grantSubscriptionCycle = (id: number) =>
+    this.request<components['schemas']['PostSubscriptionGrantResponse']>(`/subscriptions/${id}/grant`, { method: 'POST' })
+  // 立即终止 = 吊销（不退款、不追缴、未用完授信作废）。`/cancel` 是同一动作的别名，不进 UI。
+  revokeSubscription = (id: number) =>
+    this.request<components['schemas']['Subscription']>(`/subscriptions/${id}/revoke`, { method: 'POST' })
+  // 升级（仅升级：降级 / 余额不足 ⇒ 400；非 active 或不在期内 ⇒ 409）。
+  changeSubscription = (id: number, b: components['schemas']['PostSubscriptionChangeRequest']) =>
+    this.request<components['schemas']['Subscription']>(`/subscriptions/${id}/change`, { method: 'POST', body: JSON.stringify(b) })
+  // —— 用户面订阅（userApi；base '/api/user'；tag=user，四个 op）——
+  // 可售套餐（仅 enabled 且未软删；订阅总开关关闭 ⇒ 503）。
+  listUserSubscriptionPlans = (p?: { page?: number; page_size?: number }) =>
+    this.request<components['schemas']['SubscriptionPlanList']>('/subscription-plans', { params: toQuery(p) })
+  // 我的订阅：每行 = `{subscription,cycles,grant}`；page_size **上限 20**（>20 ⇒ 400），
+  // 参数装配只走 `lib/subscription.ts` 的 `userSubscriptionListParams`。
+  listUserSubscriptions = (p?: { page?: number; page_size?: number }) =>
+    this.request<components['schemas']['UserSubscriptionList']>('/subscriptions', { params: toQuery(p) })
+  // 下单（建 pending 订阅行 + 订阅订单）：pay_url 已签名，跳转前必须展示 pay_amount 权威值。
+  checkoutSubscription = (b: components['schemas']['PostUserSubscriptionCheckoutRequest']) =>
+    this.request<components['schemas']['PostUserSubscriptionCheckoutResponse']>('/subscriptions/checkout', { method: 'POST', body: JSON.stringify(b) })
+  // 开/关自动续费（关 = 不再续订 ≠ 吊销；非本人 ⇒ 404，已 expired/canceled ⇒ 409）。
+  setSubscriptionAutoRenew = (id: number, b: components['schemas']['PostUserSubscriptionAutoRenewRequest']) =>
+    this.request<components['schemas']['UserSubscription']>(`/subscriptions/${id}/auto-renew`, { method: 'POST', body: JSON.stringify(b) })
   // —— 组织面（userApi；base '/api/user'；P4 owner/本人面 + P5 报表 + org-admin-completeness S1/S3/S6）——
   // 本人面 /me/org：字段白名单（role/付款开关/额度两态），**不含 org_id/组织余额**（K10）。
   getMyOrgMembership = () => this.request<components['schemas']['MyOrgMembership']>('/me/org')
