@@ -162,16 +162,21 @@
     `StoreSlotSessionTTL`）与 `NewMemorySlotSessionStore()`（包装 SDK 内存实现；
     **生产导出、测试专用**：`identitypool` 的跨包用例要共享同一份 store，而
     `export_test.go` 跨包不可见）。
-  - **持久 session**（`threads.go`）：`Threads.Open(installationID, sessionID)` 空值走
-    `NewIdentityState`（本地随机持久 session）、非空走 `NewIdentityStateWithSession`；
-    `threadState` **只存 `st`**（`windowID`/`key` 预计算副本删除——它们是
-    `st` 的派生值，留副本等于给 session 造第二个来源）；`identity()` 的
-    `Session.SessionID` 取 `st.SessionID`（不再错取 `ThreadID`）；`threadKeyOf` 改三参并
-    转发 `codexsdk.ThreadKeyOf`（`installation|session|thread`）；`Step` 用**旧**键退休。
+  - **持久 session**（`threads.go`）：`Threads.Open(installationID, sessionID)` 空值由
+    SDK 的 `NewIdentityStateWithSession` 归一为**本地随机持久 session**（SDK 内部回落
+    `NewIdentityState`，空值不是匿名、也不带进状态）、非空则同一槽位跨实例共享；
+    `threadState` 存 `st`（session 唯一源 = `st.SessionID`）与**预计算的 `windowID`**
+    （r9 §2.2：`"{thread}:{window}"` 的派生值，**不含 session**，因此不是第二来源；
+    `Open` 写入、`Step` 在窗口推进与退休两处刷新）——`identity()` 读预计算值因此回到
+    **0 alloc**（现算 = 每请求 ≥1 alloc）；连接键 `key` 不再预计算，`Key()`/`threadKeyOf`
+    转发 `codexsdk.ThreadKeyOf`（`installation|session|thread`）；`identity()` 的
+    `Session.SessionID` 取 `st.SessionID`（不再错取 `ThreadID`）；`Step` 用**旧**键退休。
   - **删除 SIWC 会话簿豁免**：`Prepared.IgnoresConversationBook()`、`Prepared.credType`、
     `wsIdentity`/`httpIdentity` 的两处守卫与 `siwc_conversation_book_test.go` 全部删除；
     负向回归改在 proxy 侧（见上）。门禁：`TestThreadOpenUsesGivenSession` /
-    `TestThreadKeyMatchesSDK`（键与 SDK 逐字节一致、退休用旧键、空 session 入参键非空）。
+    `TestThreadKeyMatchesSDK`（键与 SDK 逐字节一致、退休用旧键、空 session 入参键非空）、
+    `TestThreadIdentityZeroAlloc`（`identity()` 0 alloc + `windowID` 副本在
+    Open/窗口推进/退休三个写入点与 `st` 同步）。
 - 2026-12（`siwc-platform-tool-whitelist`，SDK commit `278e91e` 引入；仓库最终 pin = `4971ca2`）：
   - **平台面 `tools[]` 由黑名单改为闭集白名单** `{function, custom, web_search,
     namespace}`（SDK `platformToolTypeAllowed`）：闭集外一律删（`tool_search` /

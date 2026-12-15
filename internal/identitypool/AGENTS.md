@@ -30,13 +30,20 @@
   （`installation|session|thread`）与平台面两个头从不缺席。
 - `Sync/Resize` 收 `(ctx, store, onFail)` 三个**参数**（不进 `Pool` 布局）：
   - `Sync` 复用路径**零 store 调用**；`Resize` 只对**未复用**位次批量 `GetOrCreateBatch`
-    （≤1000 键/批、整批一个 ctx 预算）。
+    （每批 ≤ 导出的 `SlotSessionBatch`（1000）、整批一个 ctx 预算）。那个常量也是调度器
+    续期 worker 的 `slotSessionTouchBatch` 的**唯一取值来源**（两处各写一个 1000 必然漂）。
   - `store == nil` 或 `installationID == ""` ⇒ 连调用都不发（空 installation 在 SDK 侧
-    是 fail-closed 的 `ErrSlotKeyEmpty`）；**这一条也是 r8 之前分配形态的守卫**：
-    `TestPoolBuildAllocCeilings` 的 58/7170 只在无 store 快路径上成立。
+    是 fail-closed 的 `ErrSlotKeyEmpty`）；**这一条也是无 store 分配形态的守卫**：
+    `TestPoolBuildAllocCeilings` 的 66/8194 只在无 store 快路径上成立。
   - 失败 = 该批整批降级为本地随机 session + 逐槽位回调（限频与文案在调度器），不重试。
 - `ClaimAffine(hash)`：从 `hash % K` 起逐槽 CAS；全忙返回 nil（调用方顺延到 `Claim` 或
-  临时身份）。请求路径仍是 0 Redis / 0 alloc。
+  临时身份）。两个认领入口共用 `claimFrom(base)`（起点怎么算才是调用方的语义）。
+  **认领路径**仍是 0 Redis / 0 alloc——请求热路径不出现任何 store 调用；`identity()`
+  的 0 alloc 在 `sdkbridge`（`TestThreadIdentityZeroAlloc`）。
+- 建池分配自 r9 起是**每会话 8 allocs**（7 + `windowID` 预计算那 1 次）：一次性建池
+  多付 1 alloc/会话（48 B），换请求热路径的 0 alloc。`TestPoolBuildAllocCeilings`
+  的 66/8194 与 `TestPoolBuildWithStoreAllocCeilings` 的 78/9224 就是这条账；
+  两个精确分配判据都只在**非 race** 模式断言（`-race` 下 allocs 也会漂）。
 - 调度器侧的续期 worker 在 `internal/scheduler/slot_session_worker.go`（本包不跑循环）。
 
 ## 与调度器的三处缝

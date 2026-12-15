@@ -50,12 +50,16 @@ type (
 	SlotSessionStore = sdkbridge.SlotSessionStore
 )
 
-// slotSessionBatch 单次 `GetOrCreateBatch` 的键上限（spec §2.2：≤1000 键/批）。
+// SlotSessionBatch 单次 `GetOrCreateBatch` / `Touch` 的键上限（spec §2.2：≤1000 键/批）。
 //
 // 为什么是常量而不是配置：它是**存储往返的分片单位**（一批一次往返），与
 // `MaxSlots = 1024` 一起决定最坏情况两批；把它做成配置等于让"一次 reload 的锁内往返
 // 次数"随运维旋钮变化，而那是 R10 的预算前提。
-const slotSessionBatch = 1000
+//
+// 为什么**导出**（F6）：池构建（本包）与续期 worker（`internal/scheduler`）用的是
+// 同一条分片纪律，两个 1000 就是两个会各自漂移的数字。worker 拿它作
+// `slotSessionTouchBatch` 的取值来源——数字只有这一处。
+const SlotSessionBatch = 1000
 
 // SlotSessionFail 是存储失败的观测回调（`accountID` + 失败槽位 + 原因）。
 //
@@ -249,19 +253,7 @@ func (p *Pool) Claim() *Session {
 	if p == nil || len(p.slots) == 0 {
 		return nil
 	}
-	h := p.hooks
-	k := uint64(len(p.slots))
-	base := p.cursor.Add(1)
-	for i := range k {
-		s := p.slots[(base+i)%k]
-		if h != nil && h.reserve != nil && !s.busy.Load() {
-			h.reserve()
-		}
-		if s.busy.CompareAndSwap(false, true) {
-			return s
-		}
-	}
-	return nil
+	return p.claimFrom(p.cursor.Add(1))
 }
 
 // ClaimAffine 认领**亲和槽位**：从 `hash % K` 起逐槽 CAS 扫空闲槽位（同一对话的连续
@@ -277,9 +269,19 @@ func (p *Pool) ClaimAffine(hash uint64) *Session {
 	if p == nil || len(p.slots) == 0 {
 		return nil
 	}
+	return p.claimFrom(hash % uint64(len(p.slots)))
+}
+
+// claimFrom 从位次 `base` 起逐槽 CAS 扫一个空闲会话（全忙返回 nil）。**唯二的两个
+// 认领入口共用的实现**（F6）：起点怎么算（旋转游标 / 亲和哈希）是调用方的语义，
+// 而"从起点起绕一圈、`reserve` 注入点、CAS 成功即返回"是同一条不变式——两处各抄一份
+// 的话，改一处忘一处就是"亲和路径和普通路径的认领语义悄悄分叉"。
+//
+// 0 alloc：只读切片 + 原子 CAS；`reserve` 注入点在生产恒 nil（一次判断），
+// 测试面用它把"已判空闲、尚未写 busy"这一步停下来做交错断言。
+func (p *Pool) claimFrom(base uint64) *Session {
 	h := p.hooks
 	k := uint64(len(p.slots))
-	base := hash % k
 	for i := range k {
 		s := p.slots[(base+i)%k]
 		if h != nil && h.reserve != nil && !s.busy.Load() {
@@ -343,10 +345,10 @@ func Resize(old *Pool, spec Spec, r Reclaimer, ctx context.Context, store SlotSe
 	// withStore 本批次是否真的需要向共享存储要持久 session：未装配 store 或 installation
 	// 为空（退化账号，SDK 侧 fail-closed 的 ErrSlotKeyEmpty）时**一条调用都不发**，逐位
 	// 建立即开新会话——分配形态与 r8 之前逐字相同（`TestPoolBuildAllocCeilings` 的
-	// 58/7170 就是这条快路径的账）。
+	// 66/8194 就是这条快路径的账）。
 	withStore := store != nil && spec.InstallationID != ""
 	// fresh 本批次**需要新开会话**的位次（= 未复用）。会话的持久 session 在循环之后
-	// 一次性批量解析：一批 ≤slotSessionBatch 键、一个 ctx 预算（同 batchStageTimeout
+	// 一次性批量解析：一批 ≤SlotSessionBatch 键、一个 ctx 预算（同 batchStageTimeout
 	// 纪律），而不是逐槽位一次往返。容量按 K 预置：growth 型 append 在 K=1024 上要
 	// 十几次分配（R10 的预算前提是"每池一次往返"，不是"每池十几次扩容"）。
 	var fresh []int
@@ -419,23 +421,21 @@ func fillFreshSlots(np *Pool, fresh []int, spec Spec, ctx context.Context, store
 // 空串 = 该位次降级为本地随机持久 session）。
 //
 // 三条纪律：
-//   - **未装配 / 空 installation ⇒ 一条 store 调用都不发**。空 installation 在 SDK 侧
-//     是 fail-closed 的 `ErrSlotKeyEmpty`（"互不相关的账号会被并到同一个共享键上"），
-//     所以退化账号连尝试都不做——每批必然失败只是噪音（一次性 warn 由调度器打）。
-//   - 每批 ≤slotSessionBatch 键，整批共用一个 ctx 预算（调用方在临界区入口派生）。
+//   - **前置条件由调用方的门保证，本函数不再重复判**：`fillFreshSlots` 只在
+//     `Resize` 的 `withStore` 为真时被调用，而 `withStore = store != nil &&
+//     installationID != ""` 已经把「未装配 / 退化账号一条 store 调用都不发」挡在
+//     外面（空 installation 在 SDK 侧是 fail-closed 的 `ErrSlotKeyEmpty`，"互不相关
+//     的账号会被并到同一个共享键上"）。同一个判据写两遍只会让两边漂——这里只陈述
+//     前置条件，守卫留在 `withStore` 一处。
+//   - 每批 ≤SlotSessionBatch 键，整批共用一个 ctx 预算（调用方在临界区入口派生；
+//     这里**不补** `context.Background()` 兜底：无期限的 ctx 等于把"每个 store 调用
+//     都有预算"这条不变量变成可选，而它正是 R10 的前提）。
 //   - 失败 = 该批**整批**降级（本地随机 session）+ 逐槽位回调；不重试、不阻塞装配。
 //     `GetOrCreateBatch` 的返回值顺序与 keys 对齐，长度不符是存储契约违约 ⇒ 同样降级。
 func slotSessionIDs(ctx context.Context, spec Spec, fresh []int, store SlotSessionStore, onFail SlotSessionFail) []string {
 	out := make([]string, len(fresh))
-	if store == nil || spec.InstallationID == "" {
-		// 防御分支：Resize 的 withStore 门已经挡掉这两种形态（连切片都不建）。
-		return out
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	for start := 0; start < len(fresh); start += slotSessionBatch {
-		end := min(start+slotSessionBatch, len(fresh))
+	for start := 0; start < len(fresh); start += SlotSessionBatch {
+		end := min(start+SlotSessionBatch, len(fresh))
 		keys := make([]SlotKey, 0, end-start)
 		for _, i := range fresh[start:end] {
 			keys = append(keys, SlotKey{InstallationID: spec.InstallationID, Slot: uint32(i)})

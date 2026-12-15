@@ -17,12 +17,18 @@
     `CacheDomain`（生效缓存域，私有域 = `private:<账号ID>`）、`InstallationID`。
 - 槽位池：`identity_pool.go`（`claimCodexSession`、上界 `maxIdentityPoolSlots` 1024）；
   跨实例账号并发视图：`concsync.go`；槽位会话续期 worker：`slot_session_worker.go`
-  （1h/批 ≤1000，只收集 `installationID != ""` 的池；`tick(ctx)` 可直调）。
+  （每 1h 一个 tick、每批 ≤ `identitypool.SlotSessionBatch`（1000）、**整个 tick 一个
+  2s 预算**、只收集 `installationID != ""` 的池；`tick(ctx)` 可直调，不用 sleep）。
+  空 tick（没有可续期的池）也记 `last_tick_ok=true` 并清计数——否则无 codex 池的部署
+  在 `/ops/workers` 上永久红灯（红灯该表示"续期坏了"）。
 - 槽位会话（spec platform-session-sticky-slots）：`Config.SlotSessions` 由组合根注入，
   `buildIdentityPools` 只把它当**参数**下传给 `identitypool.Sync/Resize`（池不持有它、
   `Pool/Session/Spec` 布局 golden 不变）。store 预算**一个 publisher.mu 临界区一个**：
   `reloadLocked` 在入口派生一次 `batchStageTimeout`（无期限时），invalidate 批透传它
   已有的那一个；失败走 `slotSessionFailed`（按账号 1/min），退化账号一次性 warn。
+- 认领：`Claim` / `ClaimAffine` 共用 `identitypool.Pool.claimFrom(base)`（起点怎么算才是
+  入口的语义）；亲和槽位忙 ⇒ 顺延到 `Claim`，那是**释放竞态的廉价重试**（上一笔同对话
+  可能刚归还），仍全忙才退临时身份。
 
 ## 关键不变量
 
@@ -94,4 +100,6 @@ go test ./internal/scheduler/ -count=1
 go test ./internal/scheduler/ -run 'TestConversationSkipsSlotClaim|TestReserveConversationNoNewAllocs' -count=1
 # 槽位会话 / SIWC 收窄 / 亲和 / 续期 worker（spec platform-session-sticky-slots）
 go test ./internal/scheduler/ -run 'TestSIWCSelectionNarrowedToSlotPath|TestAffinity|TestSlotSession|TestUnknownInstallation' -count=1 -v
+# 续期 worker 的两条硬判据：分批（K=1024 ⇒ 恰 1000+24）与空 tick 记 ok
+go test ./internal/scheduler/ -run 'TestSlotSessionWorkerSplitsAndWarnsMissing|TestSlotSessionWorkerEmptyTickIsOk' -count=1 -v
 ```

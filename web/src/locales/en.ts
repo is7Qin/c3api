@@ -2372,7 +2372,8 @@ export default {
       "quota-deadline": "429 quota top-up",
       "dispatch-observer": "Dispatch observer",
       "sdk-failure-retry": "Failure retry",
-      "temp-reclaim": "Expired temp-grant reclaim"
+      "temp-reclaim": "Expired temp-grant reclaim",
+      "slot-session-touch": "Slot session renewal"
     },
     "stats": {
       "dirty": "Reload pending",
@@ -2578,7 +2579,10 @@ export default {
       "last_reclaimed": "Rows reclaimed last sweep",
       "total_reclaimed": "Rows reclaimed total",
       "last_run_unix_ms": "Last reclaim run",
-      "last_success_unix_ms": "Last successful sweep"
+      "last_success_unix_ms": "Last successful sweep",
+      "tracked_keys": "Slot session keys tracked",
+      "renewed": "Slot sessions renewed",
+      "missing": "Slot session keys missing"
     },
     "statField": {
       "loaded": "Loaded",

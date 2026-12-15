@@ -10,8 +10,8 @@ package identitypool
 // `credential.TypeAPIKey` 账号 ⇒ `ChannelOf != ChannelCodex` ⇒ 不建池、`claim`
 // 一次不跑——对池的分配覆盖率是 **0**。那个基准只保留为 Select 侧 tripwire。
 //
-// 为什么断言上界而不是等值：分配数会随 runtime 版本漂；上界取基线 c6cb3250 的
-// 实测值（k=8 = 58 allocs·3360 B；k=1024 = 7170 allocs·419 KB）。两列与
+// 为什么断言上界而不是等值：分配数会随 runtime 版本漂；上界取 r9 的实测值
+// （k=8 = 66 allocs·3744 B；k=1024 = 8194 allocs·457 KB）。两列与
 // `-benchmem` 输出同源（testing.Benchmark 的 AllocsPerOp/BytesPerOp），不用
 // MemStats 手工差分——后者会把基准框架自身的分配算进分子（实测 k=8 多 6 次）。
 //
@@ -59,10 +59,16 @@ func BenchmarkResizeBuildK1024(b *testing.B) { benchPoolBuild(b, 1024) }
 // TestPoolBuildAllocCeilings 是建池分配的**上限判据**：分配形态一旦被改坏（每会话多
 // 一次分配、缓冲换档、锁内 UUID 放大），这里立刻红。
 //
-// 分配/字节两列与基线**逐一相等**（58/3360、7170/419168），但两者的松量不同：
-// 分配次数是**零松量**（多 1 次即红），字节留了 `419*1024 = 429056` 相对基线
-// 419168 的 ~2.3%（≈9.7 B/会话）松量——那一列只拦量级变化。两列都与机器负载无关，
+// 分配/字节两列与基线**逐一相等**（66/3744、8194/468320），但两者的松量不同：
+// 分配次数是**零松量**（多 1 次即红），字节留了 `468*1024 = 479232` 相对基线
+// 468320 的 ~2.3%（≈10.7 B/会话）松量——那一列只拦量级变化。两列都与机器负载无关，
 // 所以留在默认遍。
+//
+// **r9 把每会话从 7 抬到 8 allocs（+48 B）**：`threadState.windowID` 在开线程时预计算
+// （spec platform-session-sticky-slots r9 §2.2）——`st.WindowID()` 是拼接 + `FormatUint`，
+// 放在每次请求上就是每请求 ≥1 alloc；一次性建池付 1 alloc/会话，换 `identity()` 的
+// 0 alloc（`sdkbridge` 的 `TestThreadIdentityZeroAlloc`）。**这条是刻意的账**，
+// 不是回归：K=1024 的池多 1024 次分配（48 KB），摊到每个请求上是零。
 //
 // **耗时为什么不在这里判**（2026-12-06 修正）：这里原先还有一列绝对耗时预算
 // （k8 9000 ns、k1024 956000 ns）。默认遍是**并行**跑其余包的，绝对预算必然被机器/
@@ -79,9 +85,9 @@ func BenchmarkResizeBuildK1024(b *testing.B) { benchPoolBuild(b, 1024) }
 // 不应该进入默认测试那一遍）——identitypool 原先没照这条做，现在照做：耗时判据搬到
 // `bench_perf_test.go` 的 `TestPoolBuildPerSessionCost`，由脚本以 `-p 1` 单跑。
 //
-// **`-race` 下不当判据**：race 插桩会给部分分配加影子元数据而改变 B/op（本用例恰好
-// 没漂，但那是运气、不是契约）⇒ 精确字节数的上界只在非 race 模式成立。分配**次数**
-// 与插桩无关，两种模式都可断言；race 模式下另留功能断言（池建出来了、可认领）。
+// **`-race` 下不当判据**：race 插桩会给部分分配加影子元数据，B/op 与 **allocs/op 都会
+// 漂**（2026-12-16 实测同一份代码：k8 66→90、k1024 8194→11266）⇒ 两列都只在非 race
+// 模式断言；race 模式下只留功能断言（池建出来了、可认领）。
 func TestPoolBuildAllocCeilings(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -89,8 +95,8 @@ func TestPoolBuildAllocCeilings(t *testing.T) {
 		maxAlloc int64
 		maxBytes int64
 	}{
-		{"k8", 8, 58, 3360},
-		{"k1024", 1024, 7170, 419 * 1024},
+		{"k8", 8, 66, 3744},
+		{"k1024", 1024, 8194, 468 * 1024},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,10 +116,10 @@ func TestPoolBuildAllocCeilings(t *testing.T) {
 			require.NotNil(t, built.Claim(), "建出来的池必须可认领")
 
 			if racetest.Enabled {
-				// race 插桩改变分配字节计数 ⇒ 字节上界只在非 race 模式是判据。
-				// 分配**次数**不随插桩变化，仍可断言（它才是"每会话 7 allocs"那条形态）。
-				require.LessOrEqual(t, allocs, tc.maxAlloc,
-					"分配次数与 -race 无关：每会话 7 allocs + 池/槽位切片 2 是基线形态")
+				// 精确分配判据只在非 race 模式成立。**分配次数也会漂**（2026-12-16 实测
+				// 同一份代码：k8 从 58 抬到 90、k1024 从 7170 抬到 11266），所以 race 模式
+				// 连"次数上界"都不判——旧注释里"次数与插桩无关"的假设在这条路径上不成立，
+				// 数字照上面那行 Logf 读。
 				return
 			}
 			require.LessOrEqual(t, allocs, tc.maxAlloc,
@@ -183,14 +189,18 @@ func BenchmarkResizeSameSpec(b *testing.B) {
 // TestPoolBuildWithStoreAllocCeilings 带 store 的建池分配上界（spec
 // platform-session-sticky-slots V7 的"报告数字"）。
 //
-// 读数（本机实测，memory store，非 race）：k8 = 70 allocs/4264 B，k1024 = 8200
-// allocs/537189 B。相对无 store 基线（58 / 7170）的差是**每会话一条 store 结果**加上
+// 读数（本机实测，memory store，非 race）：k8 = 78 allocs/4768 B，k1024 = 9224
+// allocs/602723 B。相对无 store 基线（66 / 8194）的差是**每会话一条 store 结果**加上
 // 两个批次切片（`fresh` + `sessionID` 切片），因此判据写成**上界**而不是等值：
 //   - 绝对值上界拦住"每会话多一次分配"的形态（每槽位一次往返、逐槽位读回）；
-//   - `allocs/k ≤ 9` 是更强的**每会话**判据（无 store 时是 7，带 store 是 8）：
+//   - `allocs/9 ≤ k` 是更强的**每会话**判据（无 store 时是 8，带 store 是 9）：
 //     K=1024 上多出来的任何 O(K) 额外分配都会把它顶破。
 //
 // 与上面那条一样，**耗时不在这一遍判**（并行测试的噪声会吃掉绝对预算）。
+//
+// **`-race` 下不算判据**（与 `TestPoolBuildAllocCeilings` 同一条纪律，2026-12-16 实测：
+// k8 从 78 抬到 94、k1024 从 9224 抬到 11272）⇒ 精确分配/字节上界只在非 race 模式跑，
+// race 模式保留功能断言（池建出来了、持久 session 非空、可认领）。
 func TestPoolBuildWithStoreAllocCeilings(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -198,8 +208,8 @@ func TestPoolBuildWithStoreAllocCeilings(t *testing.T) {
 		maxAlloc   int64
 		maxPerSlot int64
 	}{
-		{"k8", 8, 90, 9},
-		{"k1024", 1024, 8400, 9},
+		{"k8", 8, 78, 9},
+		{"k1024", 1024, 9224, 9},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -214,18 +224,23 @@ func TestPoolBuildWithStoreAllocCeilings(t *testing.T) {
 			})
 			allocs, bytes := res.AllocsPerOp(), res.AllocedBytesPerOp()
 			t.Logf("k=%d 带 store：%d allocs/op，%d B/op（race=%v）", tc.k, allocs, bytes, racetest.Enabled)
+
+			// 功能面（两种模式都断言）：带 store 的池真的按持久 session 建出来了，
+			// 且能认领——race 模式据此仍覆盖"批量取用的接线没断"。
+			built := Resize(nil, spec, nil, ctx, store, nil)
+			require.Equal(t, tc.k, built.Len())
+			require.NotNil(t, built.Claim())
+			require.NotEmpty(t, sessionIDOf(built.Slot(0)), "带 store 的池必须有持久 session（降级会退化成随机）")
+
+			if racetest.Enabled {
+				// 分配次数在 -race 下同样会漂（见函数注释的实测数字）⇒ 数值判据整体跳过。
+				return
+			}
 			require.LessOrEqual(t, allocs, tc.maxAlloc,
 				"带 store 的建池分配上界（每会话 1 条 store 结果 + 两个批次切片）")
 			require.LessOrEqual(t, allocs/tc.maxPerSlot, int64(tc.k),
 				"每会话分配 ≤ %d（每槽位一次 store 往返会顶破）", tc.maxPerSlot)
-
-			// 功能面：带 store 的池真的按持久 session 建出来了，且能认领。
-			built := Resize(nil, spec, nil, ctx, store, nil)
-			require.Equal(t, tc.k, built.Len())
-			require.NotNil(t, built.Claim())
-			if !racetest.Enabled {
-				require.LessOrEqual(t, bytes, tc.maxAlloc*1024, "字节列只拦量级变化")
-			}
+			require.LessOrEqual(t, bytes, tc.maxAlloc*1024, "字节列只拦量级变化")
 		})
 	}
 }

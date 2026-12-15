@@ -9,6 +9,8 @@ import (
 
 	codexsdk "github.com/is7Qin/codex-sdk"
 	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/testsupport/racetest"
 )
 
 // 线程状态的**唯一**验收面（T3 从 scheduler 搬来）。
@@ -45,6 +47,43 @@ func TestThreadOpenFieldsIdentity(t *testing.T) {
 	// 同一线程、同一 payload ⇒ 除 Turn.First 外完全一致（字段拷贝，零重算）。
 	require.Equal(t, !h.identity([]byte(`{"model":"m","input":[{"role":"user","content":"hi"},{"role":"assistant","content":"a"},{"role":"user","content":"next"}]}`)).Turn.First,
 		false, "续轮不是 first")
+}
+
+// TestThreadIdentityZeroAlloc V7：`identity()` 在请求热路径上（每个出站调用一次）必须
+// **0 alloc**。
+//
+// 为什么必须有用例：`WindowID()` = `ThreadID + ":" + FormatUint(WindowN)`（拼接 + 整数
+// 转字符串，实测 window 0 时 1 alloc/请求），现算就把这条路径从 BASE 的 0 抬起来；
+// r9 §2.2 因此允许
+// `threadState.windowID` 预计算。用例同时钉住"预计算副本与 `st` 在三个写入点同步"
+// （Open / 窗口推进 / 退休）——副本漏更新的症状是发出过期 window_id，比多 2 次分配更坏。
+//
+// 判据写法照 `racetest` 纪律：分配**次数**与插桩无关，两种模式都可断言；这里只有次数，
+// 所以 race 下也断言（race 若真漂了，放宽点在这里显式记一笔）。
+func TestThreadIdentityZeroAlloc(t *testing.T) {
+	th := testThreads(RotatePolicy{WMaxLo: 2, WMaxHi: 2})
+	h := th.Open("inst-alloc", "")
+	payload := []byte(`{"model":"m","input":[{"role":"user","content":"hi"}]}`)
+
+	require.Equal(t, h.s.st.WindowID(), h.identity(nil).Session.WindowID, "Open 之后副本与 st 同步")
+	// 窗口推进与退休都必须刷新副本（同一线程内 window 变 ⇒ 值变；退休 ⇒ 新线程 + 窗口 0）。
+	seenWindowAdvance := false
+	window0 := h.identity(nil).Session.WindowID
+	retired := ""
+	for i := 0; i < 500 && retired == ""; i++ {
+		retired = th.Step(h)
+		require.Equal(t, h.s.st.WindowID(), h.identity(nil).Session.WindowID,
+			"第 %d 次 step 之后 windowID 副本必须与 st 同步", i)
+		if h.identity(nil).Session.WindowID != window0 {
+			seenWindowAdvance = true
+		}
+	}
+	require.True(t, seenWindowAdvance, "窗口推进必须换 windowID（否则上面的同步断言是空转）")
+	require.NotEmpty(t, retired, "WMax=2 ⇒ 500 次 step 内必然退休")
+
+	allocs := testing.AllocsPerRun(1000, func() { _ = h.identity(payload) })
+	t.Logf("identity()：%v allocs/op（race=%v）", allocs, racetest.Enabled)
+	require.Zero(t, allocs, "identity() 必须 0 alloc：windowID 读预计算值（现算 = 每请求 ≥1）")
 }
 
 // TestThreadOpenUsesGivenSession 注入的持久 session 是**唯一**会话源：身份与连接键都

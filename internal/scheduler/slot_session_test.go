@@ -418,6 +418,8 @@ func TestUnknownInstallationWarnsOnce(t *testing.T) {
 func TestSlotSessionWorkerTouchesEveryHour(t *testing.T) {
 	require.Equal(t, time.Hour, slotSessionTouchInterval, "续期周期是 1h（相对 24h TTL 有 24 次余量）")
 	require.Equal(t, 1000, slotSessionTouchBatch, "单批键上限 ≤1000")
+	require.Equal(t, identitypool.SlotSessionBatch, slotSessionTouchBatch,
+		"单批上限与池构建的批量取用是**同一个**常量（F6：两处各写一个数字必然漂）")
 
 	spy := newSlotStoreSpy()
 	// 两个账号：一个正常（K=2），一个退化（空 installation，K=1）。
@@ -463,18 +465,23 @@ func TestSlotSessionWorkerTouchesEveryHour(t *testing.T) {
 	require.Len(t, spy.touchBatches(), 3, "每 tick 恰一批")
 }
 
-// TestSlotSessionWorkerSplitsAndWarnsMissing V7/V6：大池分批（≤1000/批）；缺键按账号
-// 1/min 限频（同一 tick 内同账号多条缺键只一条 warn 时间戳）。
+// TestSlotSessionWorkerSplitsAndWarnsMissing V7/V6：大池分批（**恰两批 1000 + 24**，每批
+// ≤`slotSessionTouchBatch`）；缺键按账号 1/min 限频（同一 tick 内同账号多条缺键只一条
+// warn 时间戳）。
+//
+// 两个 spy 各管一件事：`spy` 建池（键写进它自己的内存 store），`touchSpy` 是**另一份**
+// 空 store ⇒ 每个键都 missing。这样一次 tick 同时暴露"分了没分批"与"缺键告警"。
+// 分批是本用例的**主判据**：`Touch` 改成一次性投全部键（单批）时这里会读到 1 批 1024 键。
 func TestSlotSessionWorkerSplitsAndWarnsMissing(t *testing.T) {
 	spy := newSlotStoreSpy()
-	// K=1024（上界）⇒ 两批；先建池把键写进 store，再从 store 删掉一个制造 missing。
+	// K=1024（上界）⇒ 两批（与 identitypool.SlotSessionBatch 的分片纪律同源）。
 	a := codexAcc(1, domain.FormatOpenAIResponses, "m", identitypool.MaxSlots, "inst-big")
 	s := newSchedWithCfg(t, withSlotStore(spy), newMemLoader(map[int64][]*domain.Account{10: {a}}))
 
-	mem := sdkbridge.NewMemorySlotSessionStore()
+	touchSpy := &slotStoreSpy{inner: sdkbridge.NewMemorySlotSessionStore()}
 	lg, path := newWarnLogger(t)
 	// 用独立 store 造"全部键都不存在"的最坏形态：Touch 返回所有键为 missing。
-	w := NewSlotSessionWorker(s, mem, lg)
+	w := NewSlotSessionWorker(s, touchSpy, lg)
 	require.Equal(t, identitypool.MaxSlots, len(w.collect()))
 	w.now = func() time.Time { return time.Date(2026, 12, 16, 4, 0, 0, 0, time.UTC) }
 	w.tick(context.Background())
@@ -482,7 +489,29 @@ func TestSlotSessionWorkerSplitsAndWarnsMissing(t *testing.T) {
 	require.Equal(t, int64(identitypool.MaxSlots), stats.Missing, "空 store ⇒ 全部键未命中")
 	require.Equal(t, int64(identitypool.MaxSlots), stats.TrackedKeys)
 
-	// 1024 个 missing 键只产生**一次**账号级 warn 记账（1/min 限频）。
+	// 分批判据：K=MaxSlots(1024) ⇒ 恰 2 批，1000 + 24；每批都不超过单批上限。
+	batches := touchSpy.touchBatches()
+	lens := make([]int, len(batches))
+	for i, b := range batches {
+		lens[i] = len(b)
+	}
+	require.Len(t, batches, 2, "K=1024 ⇒ 恰两批（1000 + 24），单批即红（实测各批长度=%v）", lens)
+	require.Len(t, batches[0], slotSessionTouchBatch, "第一批取满单批上限")
+	require.Len(t, batches[1], identitypool.MaxSlots-slotSessionTouchBatch, "余数进第二批")
+	seen := make(map[identitypool.SlotKey]int, identitypool.MaxSlots)
+	for i, b := range batches {
+		require.LessOrEqual(t, len(b), slotSessionTouchBatch, "第 %d 批超过单批上限", i)
+		for _, k := range b {
+			require.Equal(t, "inst-big", k.InstallationID, "退化账号不参与续期")
+			seen[k]++
+		}
+	}
+	require.Len(t, seen, identitypool.MaxSlots, "两批合起来覆盖全部槽位键")
+	for k, n := range seen {
+		require.Equal(t, 1, n, "键 %v 在两批里重复投递（分批边界算错了）", k)
+	}
+
+	// 1024 个 missing 键只产生**一次**账号级 warn 记账（1/min 限频，跨批共享同一张表）。
 	w.mu.Lock()
 	require.Len(t, w.warn, 1, "同账号的 K 条缺键在限频表里只占一格")
 	w.mu.Unlock()
@@ -498,6 +527,31 @@ func TestSlotSessionWorkerSplitsAndWarnsMissing(t *testing.T) {
 	require.Contains(t, missLines[0], `"installation_id":"inst-big"`)
 }
 
+// TestSlotSessionWorkerEmptyTickIsOk V7（F7）：没有可续期的池（本实例没有 codex 账号 /
+// 池全是空 installation）时，tick 仍然是**成功**的——`last_tick_ok` 为 true、三个计数
+// 为 0，且前一次失败态被清零。
+//
+// 为什么是判据而不是口味：`last_tick_ok` 是 `/ops/workers` 的红灯位。空 tick 早退而
+// 不记 `lastTickA` 时，无池部署的这条会**永久红**——红灯本该表示"续期坏了"，不是
+// "这里没有可续期的东西"（与 concsync 的"空 tick 也记 ok"同款）。
+func TestSlotSessionWorkerEmptyTickIsOk(t *testing.T) {
+	// api_key 账号不建 codex 池 ⇒ 视图里没有可续期的槽位键。
+	a := acc(1, tpl(1, domain.FormatOpenAIResponses, []string{"m"}), 2)
+	s := newSchedWithCfg(t, withSlotStore(newSlotStoreSpy()), newMemLoader(map[int64][]*domain.Account{10: {a}}))
+	w := NewSlotSessionWorker(s, newSlotStoreSpy(), nil)
+	require.Empty(t, w.collect(), "没有 codex 池 ⇒ 收集为空")
+	w.now = func() time.Time { return time.Date(2026, 12, 16, 4, 0, 0, 0, time.UTC) }
+	w.errs.Store(1) // 先欠一次失败态：成功语义必须把它清零
+
+	w.tick(context.Background())
+	stats := w.Stats().(slotSessionTouchStats)
+	require.True(t, stats.LastTickOk, "空 tick 是成功 tick（否则无池部署在 /ops/workers 永久红灯）")
+	require.Zero(t, stats.ConsecutiveErrors, "空 tick 清零连续失败")
+	require.Zero(t, stats.TrackedKeys)
+	require.Zero(t, stats.Renewed)
+	require.Zero(t, stats.Missing)
+}
+
 // TestSlotSessionWorkerNilStoreIsNoop 未装配 store 是**合法装配**：Start 空转、tick
 // no-op、Close 未 Start 也安全。
 func TestSlotSessionWorkerNilStoreIsNoop(t *testing.T) {
@@ -507,4 +561,7 @@ func TestSlotSessionWorkerNilStoreIsNoop(t *testing.T) {
 	require.NoError(t, w.Start(context.Background()))
 	require.NoError(t, w.Close(context.Background()))
 	w.tick(context.Background())
+	// 未装配 store = 这个 worker 没有续期义务，它连 tick 都不跑（Start 直接返回）⇒
+	// 不写 lastTickA：`last_tick_ok=false` 在这里是"从未运行"的如实读数，不是红灯。
+	require.False(t, w.Stats().(slotSessionTouchStats).LastTickOk)
 }

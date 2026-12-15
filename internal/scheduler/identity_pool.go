@@ -232,8 +232,10 @@ func (s *Scheduler) prevIdentityPoolsLocked() *identitypool.Registry {
 // 字段**，不在租借之外读任何会话状态。
 // affinity/hasAffinity 是**请求的粘性键**（`rm.AffinityHash` + HasAffinity）：有亲和
 // 就走 `ClaimAffine`（同一对话的连续轮次落在同一槽位，缓存域与会话都稳定），否则沿用
-// 旋转游标 `Claim`（打散并发）。亲和槽位忙 ⇒ `ClaimAffine` 返回 nil，这里顺延到普通
-// Claim（同一对话并发 >1 时该请求拿到另一个会话，R2），再不行才退临时身份。
+// 旋转游标 `Claim`（打散并发）。亲和槽位忙 ⇒ `ClaimAffine` 返回 nil，这里的 `Claim`
+// 是**释放竞态的廉价重试**：上一笔同对话的请求可能恰好在上一次扫描结束到这一刻之间
+// 归还了槽位，旋转游标再扫一遍（0 Redis、0 alloc）就能拿到它；同一对话并发 >1 时该
+// 请求拿到另一个会话（R2），再不行才退临时身份。
 func (s *Scheduler) claimCodexSession(pools *identitypool.Registry, accountID int64, ch credential.Channel, affinity uint64, hasAffinity bool) (*identitypool.Session, *identitypool.Pool) {
 	if ch != credential.ChannelCodex || pools == nil {
 		return nil, nil
@@ -247,6 +249,8 @@ func (s *Scheduler) claimCodexSession(pools *identitypool.Registry, accountID in
 			return session, pool
 		}
 	}
+	// 亲和槽位刚被占满（或未带亲和）：普通认领是**释放竞态的廉价重试**——同一对话的
+	// 上一笔可能已经归还，再扫一遍就能拿回它；拿不到才算全忙，退临时身份。
 	if session := pool.Claim(); session != nil {
 		return session, pool
 	}

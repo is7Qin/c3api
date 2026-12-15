@@ -564,7 +564,8 @@ func (s *slotStoreSpy) Touch(ctx context.Context, keys []SlotKey) (int, []SlotKe
 	return inner.Touch(ctx, keys)
 }
 
-// getBatches 已发生的 GetOrCreateBatch 键集合（深拷贝，测试面只读快照）。
+// getBatches 已发生的 GetOrCreateBatch 键集合（浅拷贝快照：外层切片按值复制，
+// 内层 `[]SlotKey` 是调用方传进来那片的别名——本字段只被测试读取，不写回）。
 func (s *slotStoreSpy) getBatches() [][]SlotKey {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -605,7 +606,7 @@ func TestSlotSessionsSharedAcrossPools(t *testing.T) {
 		"thread 是实例本地状态：同 session 的两个池连接键不同")
 }
 
-// TestSlotSessionBatchPerBuild V7：池构建一次批量（≤slotSessionBatch 键/批），复用
+// TestSlotSessionBatchPerBuild V7：池构建一次批量（≤SlotSessionBatch 键/批），复用
 // 路径与 Sync 快路径**零** store 调用；请求路径（claim/release）零调用。
 func TestSlotSessionBatchPerBuild(t *testing.T) {
 	spy := &slotStoreSpy{inner: sdkbridge.NewMemorySlotSessionStore()}
@@ -630,15 +631,15 @@ func TestSlotSessionBatchPerBuild(t *testing.T) {
 }
 
 // TestSlotSessionBatchSplitsAtLimit V7：K > 1000 ⇒ 分批（MaxSlots=1024 ⇒ 两批），
-// 且每批 ≤slotSessionBatch。
+// 且每批 ≤SlotSessionBatch。
 func TestSlotSessionBatchSplitsAtLimit(t *testing.T) {
 	spy := &slotStoreSpy{inner: sdkbridge.NewMemorySlotSessionStore()}
 	spec := Spec{AccountID: 7, K: MaxSlots, InstallationID: "inst", Policy: testPolicy()}
 	pool := Resize(nil, spec, nil, context.Background(), spy, nil)
 	batches := spy.getBatches()
 	require.Len(t, batches, 2, "1024 键 = 1000 + 24，恰好两批（R10）")
-	require.Len(t, batches[0], slotSessionBatch)
-	require.Len(t, batches[1], MaxSlots-slotSessionBatch)
+	require.Len(t, batches[0], SlotSessionBatch)
+	require.Len(t, batches[1], MaxSlots-SlotSessionBatch)
 	require.NotEmpty(t, sessionIDOf(pool.Slot(MaxSlots-1)))
 }
 

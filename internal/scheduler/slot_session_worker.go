@@ -18,11 +18,17 @@ package scheduler
 //   - **只收集 `installationID != ""` 的池**。退化账号（ext 里没有安装号）的槽位键在
 //     SDK 侧恒为 `ErrSlotKeyEmpty`，把它们塞进来会让每个 tick 都产生一批必然失败的
 //     调用 + 每小时一条 warn——对"这个账号本来就没有跨实例会话"这个已知事实毫无信息量。
-//   - 每批 ≤`slotSessionTouchBatch` 键，整批一个 `slotSessionTouchTimeout` 预算。
+//   - 每批 ≤`slotSessionTouchBatch` 键；**整个 tick 只有一个 `slotSessionTouchTimeout`
+//     预算**（spec r9 §2.2：批次之间共享同一个 `context.WithTimeout(workerCtx, 2s)`，
+//     不是每批各派生一个——否则批数越多锁外的总耗时越无界）。
 //   - **失败不重试本批**：`Touch` 幂等（只续期、不创建、不改值），下一 tick 重投安全。
 //   - `missing` 非空 ⇒ 按账号 1/min WARN。缺键意味着"键在本实例之外消失"（池曾被
 //     重建、`installation` 变化、或 24h 无人续期）——本 worker 只报告，**不重建**
 //     （重建会与本实例正在用的 session 分叉，R8）。
+//   - **空 tick（没有可续期的池）也算一次成功 tick**：它同样推进 `lastTickA` 并把计数
+//     清零。否则"这台实例上没有任何 codex 池"的部署会让 `/ops/workers` 的
+//     `last_tick_ok` 永远为 false —— 那是**永久红灯**，而红灯该表示"续期坏了"，
+//     不是"这里没有可续期的东西"（与 concsync「空 tick 也记 ok」同款）。
 
 import (
 	"context"
@@ -41,10 +47,12 @@ const (
 	// 失败/慢都不会让活跃池的键过期；更密只是白烧 Redis 往返。**不是配置项**（与
 	// 过期口径同源，做成旋钮只会制造"续期慢于过期"的静默配置）。
 	slotSessionTouchInterval = time.Hour
-	// slotSessionTouchBatch 单批 Touch 键上限（与池构建的 ≤1000 键/批同一条分片纪律：
-	// 一次往返的键数上界与 `identitypool` 的批量取用一致）。
-	slotSessionTouchBatch = 1000
-	// slotSessionTouchTimeout 单批预算（`context.WithTimeout(workerCtx, 2s)`）。
+	// slotSessionTouchBatch 单批 Touch 键上限。**取值只有一个来源**：
+	// `identitypool.SlotSessionBatch`（池构建的 `GetOrCreateBatch` 用的是同一条分片
+	// 纪律，两个 1000 就是两个会各自漂移的数字，F6）。
+	slotSessionTouchBatch = identitypool.SlotSessionBatch
+	// slotSessionTouchTimeout **整个 tick** 的预算（`context.WithTimeout(workerCtx, 2s)`，
+	// 全部批次共享；spec r9 §2.2）。不是每批一个。
 	slotSessionTouchTimeout = 2 * time.Second
 	// slotSessionTouchWarnInterval 缺键/失败提示的按账号限频。
 	slotSessionTouchWarnInterval = time.Minute
@@ -65,9 +73,9 @@ type SlotSessionWorker struct {
 	warn map[int64]time.Time // accountID ⇒ 上次 WARN 时刻
 
 	errs      atomic.Int64 // 连续失败 tick 数（恢复归零）
-	tracked   atomic.Int64 // 最近一次 tick 收集到的键数
-	renewed   atomic.Int64 // 最近一次 tick 续期成功的键数
-	missing   atomic.Int64 // 最近一次 tick 未命中的键数
+	tracked   atomic.Int64 // 最近一次**成功** tick 收集到的键数
+	renewed   atomic.Int64 // 最近一次**成功** tick 续期成功的键数
+	missing   atomic.Int64 // 最近一次**成功** tick 未命中的键数
 	lastTickA atomic.Int64 // 最近一次成功 tick 的 unix-ms（0 = 从未成功）
 
 	startOnce sync.Once
@@ -199,12 +207,16 @@ func (w *SlotSessionWorker) collect() []slotSessionKeyOwner {
 }
 
 // tick 单次续期（`Start` 之外的唯一入口：用例直接调它，不用 sleep）。
+//
+// 空 tick（未装配 store / 视图里没有可续期的池）走 `markSuccess`：`last_tick_ok` 是
+// `/ops/workers` 的红灯位，只有"续期真的坏了"才该红（见文件头边界说明）。
 func (w *SlotSessionWorker) tick(ctx context.Context) {
 	if w.store == nil {
 		return
 	}
 	entries := w.collect()
 	if len(entries) == 0 {
+		w.markSuccess(0, 0, 0)
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, slotSessionTouchTimeout)
@@ -229,8 +241,16 @@ func (w *SlotSessionWorker) tick(ctx context.Context) {
 			w.warnMissing(batch, missed)
 		}
 	}
+	w.markSuccess(int64(len(entries)), renewed, missing)
+}
+
+// markSuccess 记一次成功 tick：清零连续失败、写三个计数与成功时刻。
+//
+// 空 tick 也走这里（tracked/renewed/missing 传 0）——"没有可续期的键"是**成功**，
+// 不是失败（`last_tick_ok` 的语义是"最近一次 tick 没出错"）。
+func (w *SlotSessionWorker) markSuccess(tracked, renewed, missing int64) {
 	w.errs.Store(0)
-	w.tracked.Store(int64(len(entries)))
+	w.tracked.Store(tracked)
 	w.renewed.Store(renewed)
 	w.missing.Store(missing)
 	w.lastTickA.Store(w.now().UnixMilli())

@@ -4,8 +4,8 @@ package scheduler
 // AST 误用门禁（P5b 修正 4 的后半）：会话池的**构造入口**只允许出现在两处——
 // `buildIdentityPools`（装配期建池/同步）与 `claimCodexSession`（全忙兜底的临时
 // 身份）。别处出现 `identitypool.Spec{…}` 或 `identitypool.NewSession(…)` 都是
-// 请求路径把池当每请求对象用：k=8 是 58 allocs/3360 B/4.5 µs，k=1024 是
-// 7170 allocs/419 KB/478 µs，而热路径本身是 0 alloc——误用的代价是 58× 分配，
+// 请求路径把池当每请求对象用：k=8 是 66 allocs/3744 B/4.5 µs，k=1024 是
+// 8194 allocs/457 KB/478 µs，而热路径本身是 0 alloc——误用的代价是 66× 分配，
 // 且在 publisher.mu 里开 K 条线程。
 //
 // 为什么门禁长这样（沿用 snapshot_static_ctor_gate_test.go 的形态）：
