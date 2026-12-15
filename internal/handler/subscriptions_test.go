@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package handler
+
+// subscriptions_test.go 是订阅制**管理面 14 个端点**的路由层单测（spec
+// `subscription-api` D2b §4.1 / §8 A2）：真实 service + fake store（D2a 的四表子面）
+// + 生成的 chi 路由（不含 adminAuth——鉴权组归 internal/server，本层不重复测）。
+//
+// 覆盖的是「接线错了就没人发现」的形状，而不是 service 的业务语义（那在
+// internal/service 的 D2a 用例里）：
+//   - 每个 op 的入参映射（分页/筛选/金额 USD→单位、七字段全量替换）
+//   - 错误状态映射 400/404/409/503（service 哨兵 → httpface.WriteServiceErr）
+//   - `include_deleted` 缺省 true、`starts_at` 必填、`skipped ⇒ cycle null`
+//   - 金额**不 clamp**：`price_usd:1e300` 必须 400（溢出成 MinInt64 → service 拒）
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/service"
+)
+
+// subAdminHarness 订阅制管理面测试接线。
+type subAdminHarness struct {
+	store *fakeStore
+	svc   *service.Service
+	api   *AdminAPI
+}
+
+func newSubAdminHarness(t *testing.T) *subAdminHarness {
+	t.Helper()
+	store := newFakeStore()
+	svc := service.New(service.Deps{
+		Store: store, Scheduler: fakeSched{}, Invalidate: service.NopInvalidator{},
+		Auth: &fakeKeys{}, EmailCodeStore: store,
+	})
+	return &subAdminHarness{store: store, svc: svc, api: New(svc)}
+}
+
+func (h *subAdminHarness) do(t *testing.T, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	h.api.Router().ServeHTTP(rec, req)
+	return rec
+}
+
+func (h *subAdminHarness) createUser(t *testing.T, email string, balance int64) *domain.User {
+	t.Helper()
+	u, err := h.store.CreateUser(t.Context(), &domain.User{
+		Email: email, PasswordHash: "x", Role: domain.RoleUser,
+		Status: domain.UserStatusActive, Balance: balance,
+	})
+	require.NoError(t, err)
+	return u
+}
+
+// subPlanInput 一份合法的套餐入参（days/30、enabled、grace 3）。
+func subPlanInput(name string, priceUSD, allowanceUSD float64) SubscriptionPlanInput {
+	return SubscriptionPlanInput{
+		Name:                name,
+		Description:         new("test plan"),
+		PeriodKind:          SubscriptionPlanInputPeriodKind(domain.PeriodKindDays),
+		PeriodCount:         30,
+		PriceUsd:            priceUSD,
+		AllowanceUsd:        allowanceUSD,
+		RenewAtCurrentPrice: false,
+		ConcurrencyFloor:    0,
+		GraceDays:           3,
+		Enabled:             true,
+		Sort:                0,
+	}
+}
+
+func subPlanInputJSON(t *testing.T, in SubscriptionPlanInput) string {
+	t.Helper()
+	raw, err := json.Marshal(in)
+	require.NoError(t, err)
+	return string(raw)
+}
+
+func (h *subAdminHarness) createPlan(t *testing.T, in SubscriptionPlanInput) SubscriptionPlan {
+	t.Helper()
+	rec := h.do(t, http.MethodPost, "/api/admin/subscription-plans", subPlanInputJSON(t, in))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var plan SubscriptionPlan
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &plan))
+	return plan
+}
+
+// adminSubBody POST /subscriptions 的请求体。
+func adminSubBody(userID, planID int64, startsAt time.Time, autoRenew bool) string {
+	body := map[string]any{
+		"user_id": userID, "plan_id": planID,
+		"starts_at": startsAt.UTC().Format(time.RFC3339), "auto_renew": autoRenew,
+	}
+	raw, _ := json.Marshal(body)
+	return string(raw)
+}
+
+func (h *subAdminHarness) createSub(t *testing.T, userID, planID int64, startsAt time.Time) Subscription {
+	t.Helper()
+	rec := h.do(t, http.MethodPost, "/api/admin/subscriptions", adminSubBody(userID, planID, startsAt, false))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var sub Subscription
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &sub))
+	return sub
+}
+
+func decodeInto[T any](t *testing.T, rec *httptest.ResponseRecorder, out *T) {
+	t.Helper()
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), out), rec.Body.String())
+}
+
+// TestSubscriptionAdminPlanCRUD 套餐目录 5 个 op：201/200/204、金额 USD↔单位往返、
+// `include_deleted` 缺省 true、软删后详情仍可读（存量订阅的 plan_id 仍指向它）。
+func TestSubscriptionAdminPlanCRUD(t *testing.T) {
+	h := newSubAdminHarness(t)
+
+	plan := h.createPlan(t, subPlanInput("basic", 12.34, 5))
+	require.Equal(t, "basic", plan.Name)
+	// 金额往返：USD number（format double ⇒ float64）→ 单位 → USD。12.34 USD =
+	// 12_340_000_000 单位（1e-9 USD/单位）。
+	require.Equal(t, 12.34, plan.PriceUsd, "price_usd 往返（float64，不是 float32）")
+	require.Equal(t, 5.0, plan.AllowanceUsd)
+	require.Nil(t, plan.DeletedAt)
+	row, err := h.store.GetPlan(t.Context(), plan.Id)
+	require.NoError(t, err)
+	require.Equal(t, int64(12_340_000_000), row.Price, "存储恒「单位」")
+	require.Equal(t, int64(5_000_000_000), row.Allowance)
+
+	// 列表
+	rec := h.do(t, http.MethodGet, "/api/admin/subscription-plans", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var list SubscriptionPlanList
+	decodeInto(t, rec, &list)
+	require.Len(t, list.Items, 1)
+	require.Equal(t, int64(1), list.Total)
+
+	// 详情 / 缺失
+	rec = h.do(t, http.MethodGet, fmt.Sprintf("/api/admin/subscription-plans/%d", plan.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var got SubscriptionPlan
+	decodeInto(t, rec, &got)
+	require.Equal(t, plan.Id, got.Id)
+	rec = h.do(t, http.MethodGet, "/api/admin/subscription-plans/999999", "")
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+
+	// 改（整体替换）
+	updated := subPlanInput("basic-v2", 20, 8)
+	updated.Description = new("")
+	rec = h.do(t, http.MethodPut, fmt.Sprintf("/api/admin/subscription-plans/%d", plan.Id),
+		subPlanInputJSON(t, updated))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var after SubscriptionPlan
+	decodeInto(t, rec, &after)
+	require.Equal(t, "basic-v2", after.Name)
+	require.Equal(t, 20.0, after.PriceUsd)
+
+	// 名称唯一冲突 → 409（另一行占用）
+	h.createPlan(t, subPlanInput("taken", 1, 1))
+	rec = h.do(t, http.MethodPut, fmt.Sprintf("/api/admin/subscription-plans/%d", plan.Id),
+		subPlanInputJSON(t, subPlanInput("taken", 1, 1)))
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+
+	// 软删：204 无 body；详情仍可读；include_deleted=false 时列表不含它（缺省 true 含）
+	rec = h.do(t, http.MethodDelete, fmt.Sprintf("/api/admin/subscription-plans/%d", plan.Id), "")
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	require.Empty(t, rec.Body.String(), "204 必须无 body")
+	rec = h.do(t, http.MethodGet, fmt.Sprintf("/api/admin/subscription-plans/%d", plan.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, "软删行仍可读（存量订阅的 plan_id 指向它）")
+	decodeInto(t, rec, &got)
+	require.NotNil(t, got.DeletedAt)
+
+	rec = h.do(t, http.MethodGet, "/api/admin/subscription-plans?include_deleted=false", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	decodeInto(t, rec, &list)
+	require.Len(t, list.Items, 1, "只剩 taken")
+	rec = h.do(t, http.MethodGet, "/api/admin/subscription-plans", "")
+	decodeInto(t, rec, &list)
+	require.Len(t, list.Items, 2, "include_deleted 缺省 true")
+
+	// 缺失 id 的删除 → 404
+	rec = h.do(t, http.MethodDelete, "/api/admin/subscription-plans/999999", "")
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+}
+
+// TestSubscriptionAdminPlanValidation 400/409 面：金额不 clamp、周期越界、未知键、
+// 下架过滤（enabled 三态）。
+func TestSubscriptionAdminPlanValidation(t *testing.T) {
+	h := newSubAdminHarness(t)
+
+	// 溢出金额：1e300 USD → USDToUnits 溢出成 MinInt64 ⇒ service 的 price<0 判据 400。
+	// handler 一旦自行 clamp 就会静默变成最大合法值（资损级静默），所以这条必须红。
+	huge := subPlanInput("huge", 1e300, 0)
+	rec := h.do(t, http.MethodPost, "/api/admin/subscription-plans", subPlanInputJSON(t, huge))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// 负价 → 400
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans",
+		subPlanInputJSON(t, subPlanInput("neg", -1, 0)))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// 上界：$10,000,000 = 1e16 单位可建；再多 1 美元 → 400
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans",
+		subPlanInputJSON(t, subPlanInput("max", 10_000_000, 0)))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans",
+		subPlanInputJSON(t, subPlanInput("over", 10_000_001, 0)))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// 周期越界：period_count 0 / grace_days 31
+	bad := subPlanInput("zero-count", 1, 1)
+	bad.PeriodCount = 0
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", subPlanInputJSON(t, bad))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	bad = subPlanInput("bad-grace", 1, 1)
+	bad.GraceDays = 31
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", subPlanInputJSON(t, bad))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// period_kind 词表外的值 → 400
+	bad = subPlanInput("bad-kind", 1, 1)
+	bad.PeriodKind = SubscriptionPlanInputPeriodKind("weeks")
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", subPlanInputJSON(t, bad))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// 未知键 → 400（严格解码）
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", `{"name":"x","price_usd":1,"nope":1}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// 分页参数非法 → 400（pageToQuery：page_size 上限 1000）
+	rec = h.do(t, http.MethodGet, "/api/admin/subscription-plans?page_size=1001", "")
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// enabled 三态过滤（独立 harness：上面的用例已经建了多个 enabled 套餐）
+	fresh := newSubAdminHarness(t)
+	on := fresh.createPlan(t, subPlanInput("on", 1, 1))
+	off := subPlanInput("off", 1, 1)
+	off.Enabled = false
+	fresh.createPlan(t, off)
+	var list SubscriptionPlanList
+	rec = fresh.do(t, http.MethodGet, "/api/admin/subscription-plans?enabled=true", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	decodeInto(t, rec, &list)
+	require.Len(t, list.Items, 1)
+	require.Equal(t, on.Id, list.Items[0].Id)
+	rec = fresh.do(t, http.MethodGet, "/api/admin/subscription-plans?enabled=false", "")
+	decodeInto(t, rec, &list)
+	require.Len(t, list.Items, 1, "enabled=false 只返回下架行")
+	require.Equal(t, "off", list.Items[0].Name)
+}
+
+// TestSubscriptionAdminCreateSubscriptions POST /subscriptions：201、starts_at 必填
+// （不得默认 now）、排期到将来 ⇒ pending、未知套餐 ⇒ 404、用户缺失 ⇒ 400。
+func TestSubscriptionAdminCreateSubscriptions(t *testing.T) {
+	h := newSubAdminHarness(t)
+	plan := h.createPlan(t, subPlanInput("basic", 10, 10))
+	u := h.createUser(t, "sub@example.com", 0)
+	now := time.Now().UTC()
+
+	// 立即开通 ⇒ active + 首期已发放
+	sub := h.createSub(t, u.ID, plan.Id, now.Add(-time.Minute))
+	require.Equal(t, SubscriptionStatus(domain.SubscriptionStatusActive), sub.Status)
+	require.Equal(t, u.ID, sub.UserId)
+	require.Equal(t, 10.0, sub.PriceUsd)
+	require.Equal(t, 10.0, sub.AllowanceUsd)
+	require.Equal(t, string(domain.SubscriptionSourceAdmin), string(sub.Source), "后台开通 = source admin")
+
+	// starts_at 缺省 ⇒ 400（不默认 now）
+	rec := h.do(t, http.MethodPost, "/api/admin/subscriptions",
+		fmt.Sprintf(`{"user_id":%d,"plan_id":%d}`, u.ID, plan.Id))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "starts_at")
+
+	// starts_at 非法 ⇒ 400（严格解码）
+	rec = h.do(t, http.MethodPost, "/api/admin/subscriptions",
+		fmt.Sprintf(`{"user_id":%d,"plan_id":%d,"starts_at":"not-a-time"}`, u.ID, plan.Id))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// 排期到将来 ⇒ pending（另一用户，避免一人一活跃）
+	u2 := h.createUser(t, "later@example.com", 0)
+	scheduled := h.createSub(t, u2.ID, plan.Id, now.Add(24*time.Hour))
+	require.Equal(t, SubscriptionStatus(domain.SubscriptionStatusPending), scheduled.Status)
+
+	// 未知套餐 ⇒ 404；用户缺失 ⇒ 400
+	u3 := h.createUser(t, "u3@example.com", 0)
+	rec = h.do(t, http.MethodPost, "/api/admin/subscriptions", adminSubBody(u3.ID, 999999, now, false))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	rec = h.do(t, http.MethodPost, "/api/admin/subscriptions", adminSubBody(0, plan.Id, now, false))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+}
+
+// TestSubscriptionAdminListSubscriptions GET /subscriptions：用户/状态过滤、时间窗
+// 参数原样下传、「无 plan_id 谓词」的契约（多一条筛选会让 handler 传一个 service
+// 不认识的字段）、分页非法值 400。
+func TestSubscriptionAdminListSubscriptions(t *testing.T) {
+	h := newSubAdminHarness(t)
+	plan := h.createPlan(t, subPlanInput("basic", 10, 10))
+	u1 := h.createUser(t, "l1@example.com", 0)
+	u2 := h.createUser(t, "l2@example.com", 0)
+	now := time.Now().UTC()
+	active := h.createSub(t, u1.ID, plan.Id, now.Add(-time.Minute))
+	scheduled := h.createSub(t, u2.ID, plan.Id, now.Add(24*time.Hour))
+
+	type listResp struct {
+		Items []Subscription `json:"items"`
+		Total int64          `json:"total"`
+	}
+	rec := h.do(t, http.MethodGet, "/api/admin/subscriptions", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var all listResp
+	decodeInto(t, rec, &all)
+	require.Equal(t, int64(2), all.Total)
+	require.Equal(t, scheduled.Id, all.Items[0].Id, "新行在前（id 降序）")
+
+	rec = h.do(t, http.MethodGet, fmt.Sprintf("/api/admin/subscriptions?user_id=%d", u1.ID), "")
+	decodeInto(t, rec, &all)
+	require.Equal(t, int64(1), all.Total)
+	require.Equal(t, active.Id, all.Items[0].Id)
+
+	rec = h.do(t, http.MethodGet, "/api/admin/subscriptions?status=active", "")
+	decodeInto(t, rec, &all)
+	require.Equal(t, int64(1), all.Total)
+	rec = h.do(t, http.MethodGet, "/api/admin/subscriptions?status=pending", "")
+	decodeInto(t, rec, &all)
+	require.Equal(t, int64(1), all.Total)
+	require.Equal(t, scheduled.Id, all.Items[0].Id)
+
+	// 未知状态值 ⇒ 400（词表校验在 service，handler 不复制词表）
+	rec = h.do(t, http.MethodGet, "/api/admin/subscriptions?status=frozen", "")
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// 时间窗与分页原样下传（谓词归仓储，D2a 的 PG 用例钉；这里只验不丢参数）
+	from := now.Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+	to := now.UTC().Format(time.RFC3339)
+	rec = h.do(t, http.MethodGet,
+		"/api/admin/subscriptions?page=2&page_size=5&created_from="+from+"&created_to="+to, "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NotEmpty(t, h.store.subListQueries)
+	last := h.store.subListQueries[len(h.store.subListQueries)-1]
+	require.Equal(t, 5, last.Limit)
+	require.Equal(t, 5, last.Offset, "page=2 & page_size=5 ⇒ offset 5")
+	require.NotNil(t, last.CreatedFrom)
+	require.NotNil(t, last.CreatedTo)
+	require.Equal(t, from, last.CreatedFrom.UTC().Format(time.RFC3339))
+	require.Equal(t, to, last.CreatedTo.UTC().Format(time.RFC3339))
+	require.Zero(t, last.UserID, "不传 user_id ⇒ 0 = 全部")
+
+	rec = h.do(t, http.MethodGet, "/api/admin/subscriptions?page_size=0", "")
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+}
+
+// TestSubscriptionAdminSubscriptionDetail GET /subscriptions/{id}：plan/cycles/events/
+// grant 全在；无未收口周期时 `grant` 是 **null 键**（不是省略）；缺失 ⇒ 404。
+func TestSubscriptionAdminSubscriptionDetail(t *testing.T) {
+	h := newSubAdminHarness(t)
+	plan := h.createPlan(t, subPlanInput("basic", 10, 10))
+	u := h.createUser(t, "detail@example.com", 0)
+	now := time.Now().UTC()
+	sub := h.createSub(t, u.ID, plan.Id, now.Add(-time.Minute))
+
+	rec := h.do(t, http.MethodGet, fmt.Sprintf("/api/admin/subscriptions/%d", sub.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var detail SubscriptionDetail
+	decodeInto(t, rec, &detail)
+	require.Equal(t, sub.Id, detail.Subscription.Id)
+	require.NotNil(t, detail.Plan)
+	require.Equal(t, plan.Id, detail.Plan.Id)
+	require.Len(t, detail.Cycles, 1)
+	require.Equal(t, 0, detail.Cycles[0].CycleIndex)
+	require.Equal(t, 10.0, detail.Cycles[0].GrantedAmountUsd)
+	require.NotNil(t, detail.Grant, "当前未收口周期的授信")
+	require.Equal(t, 10.0, detail.Grant.AmountUsd)
+	require.NotEmpty(t, detail.Events)
+	actions := make([]string, 0, len(detail.Events))
+	for _, e := range detail.Events {
+		actions = append(actions, e.Action)
+	}
+	require.Contains(t, actions, domain.SubscriptionEventAdminGrantNoOrder)
+
+	// 排期到将来（pending、无周期行）⇒ cycles 空、grant 为 null 键
+	u2 := h.createUser(t, "detail2@example.com", 0)
+	scheduled := h.createSub(t, u2.ID, plan.Id, now.Add(24*time.Hour))
+	rec = h.do(t, http.MethodGet, fmt.Sprintf("/api/admin/subscriptions/%d", scheduled.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), `"grant":null`, "可空字段输出 null，不省略键")
+	require.Contains(t, rec.Body.String(), `"plan":{`, "plan 非 null（软删/缺失才是 null）")
+	decodeInto(t, rec, &detail)
+	require.Empty(t, detail.Cycles)
+	require.Nil(t, detail.Grant)
+
+	// 缺失 ⇒ 404
+	rec = h.do(t, http.MethodGet, "/api/admin/subscriptions/999999", "")
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+}
+
+// TestSubscriptionAdminPatchSubscription PATCH /subscriptions/{id}：七字段全量替换
+// （缺席即零值 ⇒ 缺 period_kind 直接 400）、金额 USD→单位、缺失 ⇒ 404。
+func TestSubscriptionAdminPatchSubscription(t *testing.T) {
+	h := newSubAdminHarness(t)
+	plan := h.createPlan(t, subPlanInput("basic", 10, 10))
+	u := h.createUser(t, "patch@example.com", 0)
+	sub := h.createSub(t, u.ID, plan.Id, time.Now().UTC().Add(-time.Minute))
+
+	body := `{"period_kind":"months","period_count":3,"price_usd":30,"allowance_usd":25,` +
+		`"group_id":null,"concurrency_floor":4,"grace_days":7}`
+	rec := h.do(t, http.MethodPatch, fmt.Sprintf("/api/admin/subscriptions/%d", sub.Id), body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var updated Subscription
+	decodeInto(t, rec, &updated)
+	require.Equal(t, "months", string(updated.PeriodKind))
+	require.Equal(t, 3, updated.PeriodCount)
+	require.Equal(t, 30.0, updated.PriceUsd)
+	require.Equal(t, 25.0, updated.AllowanceUsd)
+	require.Equal(t, 4, updated.ConcurrencyFloor)
+	require.Equal(t, 7, updated.GraceDays)
+	require.Nil(t, updated.GroupId)
+
+	// 全量替换语义：缺字段 ⇒ 零值 ⇒ service 400（period_kind "" 不在词表）
+	rec = h.do(t, http.MethodPatch, fmt.Sprintf("/api/admin/subscriptions/%d", sub.Id), `{}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// 越界 ⇒ 400（grace_days 31）
+	rec = h.do(t, http.MethodPatch, fmt.Sprintf("/api/admin/subscriptions/%d", sub.Id),
+		`{"period_kind":"days","period_count":30,"price_usd":1,"allowance_usd":1,"group_id":null,"concurrency_floor":0,"grace_days":31}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// 缺失 ⇒ 404
+	rec = h.do(t, http.MethodPatch, "/api/admin/subscriptions/999999",
+		`{"period_kind":"days","period_count":30,"price_usd":1,"allowance_usd":1,"group_id":null,"concurrency_floor":0,"grace_days":0}`)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+}
+
+// TestSubscriptionAdminPatchCycle PATCH /subscriptions/{id}/cycles/{n}：改本期额度
+// （不动条款）、槽号不匹配 ⇒ 409、负额 ⇒ 400、缺失 ⇒ 404。
+func TestSubscriptionAdminPatchCycle(t *testing.T) {
+	h := newSubAdminHarness(t)
+	plan := h.createPlan(t, subPlanInput("basic", 10, 10))
+	u := h.createUser(t, "cycle@example.com", 0)
+	sub := h.createSub(t, u.ID, plan.Id, time.Now().UTC().Add(-time.Minute))
+
+	rec := h.do(t, http.MethodPatch,
+		fmt.Sprintf("/api/admin/subscriptions/%d/cycles/0", sub.Id), `{"granted_amount_usd":1.5}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var cycle SubscriptionCycle
+	decodeInto(t, rec, &cycle)
+	require.Equal(t, 1.5, cycle.GrantedAmountUsd)
+	require.Equal(t, sub.Id, cycle.SubscriptionId)
+
+	// 槽号不匹配（只有 0 号未收口）⇒ 409
+	rec = h.do(t, http.MethodPatch,
+		fmt.Sprintf("/api/admin/subscriptions/%d/cycles/3", sub.Id), `{"granted_amount_usd":1}`)
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+
+	// 负额 ⇒ 400
+	rec = h.do(t, http.MethodPatch,
+		fmt.Sprintf("/api/admin/subscriptions/%d/cycles/0", sub.Id), `{"granted_amount_usd":-1}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// 缺失订阅 ⇒ 404
+	rec = h.do(t, http.MethodPatch, "/api/admin/subscriptions/999999/cycles/0",
+		`{"granted_amount_usd":1}`)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+}
+
+// TestSubscriptionAdminGrant POST /subscriptions/{id}/grant 的三个结局：
+// already（期内且该槽已发放）/ skipped（整期已过 ⇒ cycle 为 null）/ 409（期内但没有
+// 与 period_end 对齐的周期行）。
+func TestSubscriptionAdminGrant(t *testing.T) {
+	h := newSubAdminHarness(t)
+	plan := h.createPlan(t, subPlanInput("basic", 10, 10))
+	now := time.Now().UTC()
+
+	// already：刚发放过的首期（period_end 在将来且已有同 period_end 的周期行）
+	u1 := h.createUser(t, "grant-already@example.com", 0)
+	sub := h.createSub(t, u1.ID, plan.Id, now.Add(-time.Minute))
+	rec := h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/grant", sub.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp PostSubscriptionGrantResponse
+	decodeInto(t, rec, &resp)
+	require.Equal(t, PostSubscriptionGrantResponseOutcome(service.IssueOutcomeAlready), resp.Outcome)
+	require.NotNil(t, resp.Cycle, "already 也回读该槽的周期行")
+	require.Equal(t, 0, resp.Cycle.CycleIndex)
+
+	// skipped：1 天周期、锚点在 10 天前 ⇒ 首期整期已过，补发不产生周期行
+	tiny := subPlanInput("tiny", 1, 1)
+	tiny.PeriodKind = SubscriptionPlanInputPeriodKind(domain.PeriodKindDays)
+	tiny.PeriodCount = 1
+	tinyPlan := h.createPlan(t, tiny)
+	u2 := h.createUser(t, "grant-skip@example.com", 0)
+	old := h.createSub(t, u2.ID, tinyPlan.Id, now.Add(-10*24*time.Hour))
+	rec = h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/grant", old.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	decodeInto(t, rec, &resp)
+	require.Equal(t, PostSubscriptionGrantResponseOutcome(service.IssueOutcomeSkipped), resp.Outcome)
+	require.Nil(t, resp.Cycle, "skipped ⇒ cycle null")
+	require.Contains(t, rec.Body.String(), `"cycle":null`)
+
+	// 409：排期到将来（pending，period_end 在将来且没有周期行）
+	u3 := h.createUser(t, "grant-409@example.com", 0)
+	scheduled := h.createSub(t, u3.ID, plan.Id, now.Add(24*time.Hour))
+	rec = h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/grant", scheduled.Id), "")
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+
+	// 缺失 ⇒ 404
+	rec = h.do(t, http.MethodPost, "/api/admin/subscriptions/999999/grant", "")
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+}
+
+// TestSubscriptionAdminCancelRevoke POST /{id}/cancel 与 /{id}/revoke 是同一动作的
+// 两个别名（都把订阅置 canceled、都幂等：第二次不再写事件）。
+func TestSubscriptionAdminCancelRevoke(t *testing.T) {
+	h := newSubAdminHarness(t)
+	plan := h.createPlan(t, subPlanInput("basic", 10, 10))
+	now := time.Now().UTC()
+
+	revokedEventCount := func(subID int64) int {
+		rec := h.do(t, http.MethodGet, fmt.Sprintf("/api/admin/subscriptions/%d", subID), "")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var detail SubscriptionDetail
+		decodeInto(t, rec, &detail)
+		n := 0
+		for _, e := range detail.Events {
+			if e.Action == domain.SubscriptionEventRevoked {
+				n++
+			}
+		}
+		return n
+	}
+
+	u1 := h.createUser(t, "cancel@example.com", 0)
+	sub := h.createSub(t, u1.ID, plan.Id, now.Add(-time.Minute))
+	rec := h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/cancel", sub.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var canceled Subscription
+	decodeInto(t, rec, &canceled)
+	require.Equal(t, SubscriptionStatus(domain.SubscriptionStatusCanceled), canceled.Status)
+	require.NotNil(t, canceled.CanceledAt)
+	require.Equal(t, 1, revokedEventCount(sub.Id))
+
+	// 幂等：再 cancel 一次 ⇒ 200、事件不重复
+	rec = h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/cancel", sub.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, 1, revokedEventCount(sub.Id), "幂等：不重复写 subscription_revoked")
+
+	// revoke 同一动作
+	u2 := h.createUser(t, "revoke@example.com", 0)
+	sub2 := h.createSub(t, u2.ID, plan.Id, now.Add(-time.Minute))
+	rec = h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/revoke", sub2.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	decodeInto(t, rec, &canceled)
+	require.Equal(t, SubscriptionStatus(domain.SubscriptionStatusCanceled), canceled.Status)
+
+	// 缺失 ⇒ 404
+	rec = h.do(t, http.MethodPost, "/api/admin/subscriptions/999999/cancel", "")
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	rec = h.do(t, http.MethodPost, "/api/admin/subscriptions/999999/revoke", "")
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+}
+
+// TestSubscriptionAdminChange POST /subscriptions/{id}/change：仅升级（降级 400
+// downgrade_not_allowed、余额不足 400 insufficient_balance）、非 active 409、成功后
+// 条款替换而时间真值不动。
+func TestSubscriptionAdminChange(t *testing.T) {
+	h := newSubAdminHarness(t)
+	cheap := h.createPlan(t, subPlanInput("cheap", 10, 10))
+	pricey := h.createPlan(t, subPlanInput("pricey", 40, 40))
+	now := time.Now().UTC()
+
+	// 降级 ⇒ 400
+	u1 := h.createUser(t, "chg-down@example.com", 10_000_000_000)
+	sub := h.createSub(t, u1.ID, pricey.Id, now.Add(-time.Minute))
+	rec := h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/change", sub.Id),
+		fmt.Sprintf(`{"target_plan_id":%d}`, cheap.Id))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "downgrade")
+
+	// 升级但余额不足 ⇒ 400
+	u2 := h.createUser(t, "chg-poor@example.com", 0)
+	sub2 := h.createSub(t, u2.ID, cheap.Id, now.Add(-time.Minute))
+	rec = h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/change", sub2.Id),
+		fmt.Sprintf(`{"target_plan_id":%d}`, pricey.Id))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "insufficient")
+
+	// 余额充足 ⇒ 200：条款替换为新套餐，时间真值不变
+	u3 := h.createUser(t, "chg-ok@example.com", 100*domain.MoneyUnitsPerUSD)
+	sub3 := h.createSub(t, u3.ID, cheap.Id, now.Add(-time.Minute))
+	rec = h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/change", sub3.Id),
+		fmt.Sprintf(`{"target_plan_id":%d}`, pricey.Id))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var upgraded Subscription
+	decodeInto(t, rec, &upgraded)
+	require.Equal(t, pricey.Id, upgraded.PlanId)
+	require.Equal(t, 40.0, upgraded.PriceUsd)
+	require.Equal(t, sub3.PeriodStart, upgraded.PeriodStart, "升级不改时间真值")
+	require.Equal(t, sub3.PeriodEnd, upgraded.PeriodEnd)
+
+	// 非 active（排期到将来）⇒ 409
+	u4 := h.createUser(t, "chg-pending@example.com", 100*domain.MoneyUnitsPerUSD)
+	scheduled := h.createSub(t, u4.ID, cheap.Id, now.Add(24*time.Hour))
+	rec = h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/change", scheduled.Id),
+		fmt.Sprintf(`{"target_plan_id":%d}`, pricey.Id))
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+
+	// 目标套餐缺失 ⇒ 404；订阅缺失 ⇒ 404
+	rec = h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/change", sub3.Id),
+		`{"target_plan_id":999999}`)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	rec = h.do(t, http.MethodPost, "/api/admin/subscriptions/999999/change",
+		fmt.Sprintf(`{"target_plan_id":%d}`, pricey.Id))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+}
+
+// TestSubscriptionAdminAllOpsImplemented 14 个 op 全实现（编译期已强制，这里用
+// 路由表再钉一次「没有 501 占位」）：逐个打一条最小请求，断言不是 501。
+func TestSubscriptionAdminOpsRegistered(t *testing.T) {
+	h := newSubAdminHarness(t)
+	for _, route := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/admin/subscription-plans", ""},
+		{http.MethodPost, "/api/admin/subscription-plans", `{}`},
+		{http.MethodGet, "/api/admin/subscription-plans/1", ""},
+		{http.MethodPut, "/api/admin/subscription-plans/1", `{}`},
+		{http.MethodDelete, "/api/admin/subscription-plans/1", ""},
+		{http.MethodGet, "/api/admin/subscriptions", ""},
+		{http.MethodPost, "/api/admin/subscriptions", `{}`},
+		{http.MethodGet, "/api/admin/subscriptions/1", ""},
+		{http.MethodPatch, "/api/admin/subscriptions/1", `{}`},
+		{http.MethodPost, "/api/admin/subscriptions/1/grant", ""},
+		{http.MethodPatch, "/api/admin/subscriptions/1/cycles/0", `{}`},
+		{http.MethodPost, "/api/admin/subscriptions/1/cancel", ""},
+		{http.MethodPost, "/api/admin/subscriptions/1/revoke", ""},
+		{http.MethodPost, "/api/admin/subscriptions/1/change", `{}`},
+	} {
+		rec := h.do(t, route.method, route.path, route.body)
+		// 404/400 都可以（条目不存在/参数非法）；唯一不能出现的是"路由没注册"
+		// （chi 的 404 文本）与 Unimplemented 的 501。
+		require.NotEqual(t, http.StatusNotImplemented, rec.Code, "%s %s", route.method, route.path)
+		if rec.Code == http.StatusNotFound {
+			require.Contains(t, rec.Body.String(), "error",
+				"%s %s 的 404 必须来自 handler（JSON 信封），不是 chi 未注册", route.method, route.path)
+		}
+	}
+}
