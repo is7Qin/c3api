@@ -292,33 +292,47 @@ func (r *KeyRepo) DeleteKeysByGroup(ctx context.Context, groupID int64) ([]strin
 // （单块 key ≤8192，其 m2o 邻接 IN ≤8192 个用户 id——每 key 恰一个归属
 // 用户，邻接恒被块大小约束）。
 //
-// 组资格（`KeyMeta.GroupEntitled`，请求期硬生效）：输入由本方法自装——**两条
+// 组资格（`KeyMeta.GroupEntitled`，请求期硬生效）：输入由本方法自装——**三条
 // 批量查询各恰一次**（不在 key 分块循环内；不随 key 数增长，不是 N+1；key 集为
-// 空时空 map 早返回，两条查询不跑）：
-// 直接授予全量 `(user_id, group_id)` 与组织授予全量折叠（active 成员 × 组织
-// 授予，SQL 唯一文本在 group_entitlement_sql.go）。任一失败 → 返回 error
-// （fail-safe：`Auth.Reload` 保留旧快照，见 proxy/auth.go）。判据（与
-// service.groupEntitled 同一句话）：组存在且未软删 &&（visibility=public ||
-// 直接授予命中 || active 组织授予命中）。**组软删 ⇒ false（即使已授予）**。
-// 将来订阅授予分支：在此再加一条 `(user_id, group_id)` 批量查询（并在
-// service.groupEntitled 同位置加判定）。
+// 空时空 map 早返回，三条查询都不跑）：
+//   - 直接授予全量 `(user_id, group_id)`；
+//   - 组织授予全量折叠（active 成员 × 组织授予）；
+//   - 订阅授予候选行（四来源之一；SQL 唯一文本都在 group_entitlement_sql.go）。
+//
+// 任一失败 → 返回 error（fail-safe：`Auth.Reload` 保留旧快照，见 proxy/auth.go）。
+// 判据（与 service.groupEntitled 同一句话）：组存在且未软删 &&（visibility=public
+// || 直接授予命中 || active 组织授予命中 || 订阅授予命中）。**组软删 ⇒ false
+// （即使已授予）**。
+//
+// 订阅授予是**装载期派生**（spec subscription-entitlement E1）：存储的 `status`
+// 会滞后于真值（唯一落库写点是 sweep 的 `recomputeStatusTx`），所以候选行由
+// `domain.EffectiveSubscriptionStatus` 逐行派生一次（`now` 每次 LoadKeys 取一次），
+// 只有 `active`/`grace` 才折叠——`pending`（待支付/排期未到）、`expired`、
+// `canceled` 一律不授予，`floor` 同样受该状态门控（不授予就不抬并发）。
+// 并发下限（`KeyMeta.UserMaxConc`）语义 **max、0=∞**：用户不限并发时 floor 不生效。
 func (r *KeyRepo) LoadKeys(ctx context.Context) (map[string]domain.KeyMeta, error) {
 	// 软删除：已删 key 不进鉴权快照（id 扫描即过滤；分块查询按 id 白名单继承）。
 	keyIDs, err := r.client.Key.Query().Where(key.DeletedAtIsNil()).Order(ent.Asc(key.FieldID)).IDs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load keys (scan ids): %w", err)
 	}
-	// 空库 / 全部 key 已软删 ⇒ 早返回空 map（无 error），两条授予全表查询与
+	// 空库 / 全部 key 已软删 ⇒ 早返回空 map（无 error），三条授予全表查询与
 	// 分块循环都不跑——没有任何 key 要标资格，全表折叠的结果无处可落。
 	if len(keyIDs) == 0 {
 		return map[string]domain.KeyMeta{}, nil
 	}
-	// 组资格判据输入（两条批量查询，各恰一次；失败 → error，由旧快照保留兜底）。
+	// 组资格判据输入（三条批量查询，各恰一次；失败 → error，由旧快照保留兜底）。
 	directGrants, err := r.loadGroupPairs(ctx, loadDirectGrantPairsSQL, "direct grants")
 	if err != nil {
 		return nil, err
 	}
 	orgGrants, err := r.loadGroupPairs(ctx, loadOrgGrantPairsSQL, "org grants")
+	if err != nil {
+		return nil, err
+	}
+	// 订阅授予：候选行 + 装载期状态派生（`now` 取一次——同一次装载里所有订阅
+	// 用同一个时刻，避免「一部分按过期算、一部分按未过期算」的摇摆）。
+	subGrants, floors, err := r.loadSubscriptionEntitlementRows(ctx, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -349,7 +363,16 @@ func (r *KeyRepo) LoadKeys(ctx context.Context) (map[string]domain.KeyMeta, erro
 			}
 			if row.Edges.User != nil {
 				meta.UserStatus = domain.UserStatus(row.Edges.User.Status)
-				meta.UserMaxConc = row.Edges.User.MaxConcurrency
+				// 并发下限（设计 §8.2「只抬不压」）：语义 max、**0 = ∞ 保持 0**
+				// （用户不限并发时 floor 不生效——不是 max(0,floor)）。floor 已由
+				// 订阅状态门控（pending/expired/canceled 不进 floors）。
+				userMax := row.Edges.User.MaxConcurrency // 0 = ∞
+				if userMax != 0 {
+					if f := floors[row.UserID]; f > userMax {
+						userMax = f
+					}
+				}
+				meta.UserMaxConc = userMax
 			}
 			// 组级 protocol_convert / service_tier_force 快照（热路径分支数据源；
 			// 组软删窗口内行仍在 → 值照旧，快照一致性由 Reload 收敛）。
@@ -360,14 +383,16 @@ func (r *KeyRepo) LoadKeys(ctx context.Context) (map[string]domain.KeyMeta, erro
 				}
 				meta.ServiceTierForce = matchers[g.ID]
 				// 组资格（零值 = 拒绝 fail-closed）：组未软删 &&（public ||
-				// 直接授予 || active 组织授予）。组软删 ⇒ false（即使已授予）。
-				// 组边缺失（g == nil，理论上 FK 保证不出现）⇒ 保持零值拒绝。
+				// 直接授予 || active 组织授予 || 订阅授予）。组软删 ⇒ false
+				// （即使已授予）。组边缺失（g == nil，理论上 FK 保证不出现）⇒
+				// 保持零值拒绝。
 				pair := [2]int64{row.UserID, g.ID}
 				_, directlyGranted := directGrants[pair]
 				_, orgGranted := orgGrants[pair]
+				_, subGranted := subGrants[pair]
 				meta.GroupEntitled = g.DeletedAt == nil &&
 					(domain.GroupVisibility(g.Visibility) == domain.GroupVisibilityPublic ||
-						directlyGranted || orgGranted)
+						directlyGranted || orgGranted || subGranted)
 			}
 			out[row.KeyRaw] = meta
 		}
@@ -396,6 +421,66 @@ func (r *KeyRepo) loadGroupPairs(ctx context.Context, query, what string) (map[[
 		return nil, fmt.Errorf("load keys (%s): %w", what, err)
 	}
 	return pairs, nil
+}
+
+// loadSubscriptionEntitlementRows 执行订阅授予候选行查询并**在装载期派生**
+// （每次 LoadKeys 恰一次；SQL 唯一文本在 group_entitlement_sql.go）。返回两个
+// 折叠结果，都受同一状态门控（`domain.EffectiveSubscriptionStatus` 的唯一消费点
+// 之一）：
+//
+//   - grants：`(user_id, group_id)` 集合——仅派生状态 ∈ {active, grace} 且
+//     `group_id IS NOT NULL` 的行；
+//   - floors：`user_id → concurrency_floor`——同一状态门控（不授予就不抬并发），
+//     同用户多行取 max（`subscriptions_one_active_user` 已保证 ≤1 行，这里按语义
+//     取 max 而不是依赖索引形状）。
+//
+// 失败包 `load keys (subscription entitlement)` 前缀并保留原错误链（ctx 取消可由
+// `errors.Is` 判定）；LoadKeys 原样上抛 ⇒ `Auth.Reload` 保留旧快照（fail-safe）。
+func (r *KeyRepo) loadSubscriptionEntitlementRows(ctx context.Context, now time.Time) (map[[2]int64]struct{}, map[int64]int, error) {
+	const what = "subscription entitlement"
+	rows := &entsql.Rows{}
+	if err := r.driver.Query(ctx, loadSubscriptionEntitlementRowsSQL, []any{}, rows); err != nil {
+		return nil, nil, fmt.Errorf("load keys (%s): %w", what, err)
+	}
+	defer rows.Close()
+	grants := make(map[[2]int64]struct{})
+	floors := make(map[int64]int)
+	for rows.Next() {
+		var (
+			userID     int64
+			groupID    *int64 // 纯额度套餐（NULL）⇒ 只出 floor
+			floor      int
+			status     string
+			source     string
+			startedAt  time.Time
+			periodEnd  time.Time
+			autoRenew  bool
+			graceDays  int
+			canceledAt *time.Time
+		)
+		if err := rows.Scan(&userID, &groupID, &floor, &status, &source,
+			&startedAt, &periodEnd, &autoRenew, &graceDays, &canceledAt); err != nil {
+			return nil, nil, fmt.Errorf("load keys (%s): %w", what, err)
+		}
+		// 状态判据唯一在 domain（不在 SQL、不在这里重写四分支）：存储 status 可能
+		// 滞后于真值（sweep 未跑），装载期必须自己派生。
+		effective := domain.EffectiveSubscriptionStatus(
+			domain.SubscriptionStatus(status), domain.SubscriptionSource(source),
+			startedAt.UTC(), periodEnd.UTC(), autoRenew, graceDays, canceledAt, now)
+		if effective != domain.SubscriptionStatusActive && effective != domain.SubscriptionStatusGrace {
+			continue // pending（待支付/排期未到）/ expired / canceled：不授予、不抬并发
+		}
+		if groupID != nil {
+			grants[[2]int64{userID, *groupID}] = struct{}{}
+		}
+		if floor > floors[userID] {
+			floors[userID] = floor
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("load keys (%s): %w", what, err)
+	}
+	return grants, floors, nil
 }
 
 // AddQuotaUsed 批量回写 key 额度消耗（增量；Recorder 节奏，内存权威，
