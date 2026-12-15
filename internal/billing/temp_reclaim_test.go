@@ -197,6 +197,44 @@ func TestTempReclaimWorkerStatsTransitions(t *testing.T) {
 	require.NotZero(t, st.LastSuccessUnixMs)
 }
 
+// cancelingReclaimer 第一批回收之后取消 ctx（模拟停机打断本轮）：第二轮调用
+// 不得发生，且该轮既不计成功也不计失败。
+type cancelingReclaimer struct {
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (r *cancelingReclaimer) ReclaimExpiredTempBalances(_ context.Context, _ int) (int64, error) {
+	r.calls++
+	if r.calls == 1 {
+		r.cancel()
+		return 2, nil
+	}
+	return 99, nil // 不得被消费到：ctx 已取消 ⇒ 下一轮循环顶部退出
+}
+
+// TestTempReclaimWorkerCanceledSweepIsNeitherSuccessNorFailure：ctx 取消打断的一轮
+// 按已回收量记账（last_reclaimed/total_reclaimed/attempts 前进），但**不计成功、
+// 不计失败、不清零 consecutive_failures**（停机打断不是回收失败——否则每次关机都会
+// 在运维面留一次假失败/假成功）。
+func TestTempReclaimWorkerCanceledSweepIsNeitherSuccessNorFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	rec := &cancelingReclaimer{cancel: cancel}
+	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, rec, nil)
+
+	w.sweep(ctx) // 第一批返回 (2,nil) 并取消 ctx ⇒ 循环顶部退出
+
+	require.Equal(t, 1, rec.calls, "ctx 取消后不得再发第二批回收调用")
+	st := tempReclaimStatsOf(t, w)
+	require.EqualValues(t, 1, st.Attempts, "轮次照记（Attempts 含被取消中断的轮）")
+	require.Zero(t, st.Succeeded, "被取消中断的轮不计成功")
+	require.Zero(t, st.ConsecutiveFailures, "被取消中断的轮不计失败")
+	require.Empty(t, st.LastError, "被取消中断不是失败 ⇒ last_error 不写")
+	require.EqualValues(t, 2, st.LastReclaimed, "已回收的那部分照记")
+	require.EqualValues(t, 2, st.TotalReclaimed, "已回收行计入累计")
+	require.Zero(t, st.LastSuccessUnixMs, "被取消中断的轮不刷 last_success")
+}
+
 // TestTempReclaimWorkerClose W3 ③ + Close 语义：ctx 取消 ⇒ loopDone 已关、Close 在
 // 预算内返回；幂等；未 Start 安全；预算耗尽时 Warn 后返回（有界等待）。
 func TestTempReclaimWorkerClose(t *testing.T) {

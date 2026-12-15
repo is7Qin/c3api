@@ -7513,9 +7513,10 @@ components:
         #     stats_retention_days int,
         #     routing_observation_retention_days int（oldest 的 cutoff 解释口径）
         #   temp-reclaim（孤儿授信回收 worker，spec temp-grant-reclaim）: attempts int64
-        #     （sweep 轮数；含失败轮）, succeeded int64（成功轮数）, consecutive_failures
+        #     （sweep 轮数；含失败轮与被 ctx 取消中断的轮）, succeeded int64（成功轮数；
+        #     被 ctx 取消中断的轮既不计成功也不计失败）, consecutive_failures
         #     int64（连续失败轮数；成功即清零）, last_reclaimed int64（上轮置 0 的
-        #     temp_balances 行数；失败轮记已回收的那部分）, total_reclaimed int64
+        #     temp_balances 行数；失败/被取消轮记已回收的那部分）, total_reclaimed int64
         #     （进程内累计置 0 行数；重启归零，非持久化事实）, last_run_unix_ms int64
         #     （最近一轮 sweep 的起点时刻；0 = 从未跑过）, last_success_unix_ms int64
         #     （最近一次成功轮时刻；0 = 尚未成功过）, last_error string（最近一次

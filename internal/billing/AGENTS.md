@@ -145,8 +145,10 @@
   `subscription_cycles` + `settled_at IS NULL`（D 落地后本门自动生效）。
 - **`Stats()` 字段清单 + 同步义务**：`TempReclaimStats`（**导出 struct + json tag**，
   `Stats() any` 满足 `handler.StatsProvider` ⇒ 自动进 `/api/admin/ops/workers`；键名即消费方
-  契约）：`attempts`（sweep 轮数，含失败轮）、`succeeded`、`consecutive_failures`（成功即
-  清零）、`last_reclaimed`（上轮置 0 行数；失败轮记已回收的那部分）、`total_reclaimed`
+  契约）：`attempts`（sweep 轮数，含失败轮与被 ctx 取消中断的轮）、`succeeded`（成功轮数；
+  被 ctx 取消中断的轮**既不计成功也不计失败**——停机打断不是回收失败）、
+  `consecutive_failures`（成功即清零；被取消中断的轮不改它）、`last_reclaimed`（上轮置 0
+  行数；失败/被取消轮记已回收的那部分）、`total_reclaimed`
   （进程内累计，非持久化事实，重启归零）、`last_run_unix_ms`、`last_success_unix_ms`、
   `last_error`（`omitempty`；成功后**保留**最后一次失败文本，照 `OrgFundLoaderStats` 口径；
   只含仓储包装错误，不含 SQL/参数）。**改字段必须同步** `openapi/openapi.yaml` 的

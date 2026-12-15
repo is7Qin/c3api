@@ -75,17 +75,18 @@ type TempReclaimConfig struct {
 // json 键是 /ops/workers 的**消费方契约**（前端 ops.stats.<键> 与 openapi 的字段
 // 清单按此对齐）；改名 = 运维语义变更。
 type TempReclaimStats struct {
-	// Attempts 已执行的 sweep 轮数（含失败轮；被 ctx 取消而未开始的轮不计）。
+	// Attempts 已执行的 sweep 轮数（含失败轮与被 ctx 取消中断的轮）。
 	Attempts uint64 `json:"attempts"`
-	// Succeeded 成功的 sweep 轮数（跑到 n == 0 且无错误）。
+	// Succeeded 成功的 sweep 轮数（跑到 n == 0 且无错误；被 ctx 取消中断的轮
+	// **既不计成功也不计失败**——停机打断不是回收失败）。
 	Succeeded uint64 `json:"succeeded"`
-	// ConsecutiveFailures 连续失败轮数（成功一轮即清零）。
+	// ConsecutiveFailures 连续失败轮数（成功一轮即清零；被取消中断的轮不改它）。
 	ConsecutiveFailures uint64 `json:"consecutive_failures"`
-	// LastReclaimed 最近一轮置 0 的行数（失败轮也记已回收的那部分）。
+	// LastReclaimed 最近一轮置 0 的行数（失败/被取消轮也记已回收的那部分）。
 	LastReclaimed int64 `json:"last_reclaimed"`
 	// TotalReclaimed 进程内累计置 0 的行数（不是持久化事实；重启归零）。
 	TotalReclaimed int64 `json:"total_reclaimed"`
-	// LastRunUnixMs 最近一轮结束时（sweep 起点）的毫秒时间戳；0 = 从未跑过。
+	// LastRunUnixMs 最近一轮 sweep 的起点时刻（毫秒）；0 = 从未跑过。
 	LastRunUnixMs int64 `json:"last_run_unix_ms"`
 	// LastSuccessUnixMs 最近一次成功轮的时刻；0 = 尚未成功过。
 	LastSuccessUnixMs int64 `json:"last_success_unix_ms"`
@@ -167,16 +168,18 @@ func (w *TempReclaimWorker) loop(ctx context.Context) {
 //
 //   - `err != nil` ⇒ 记失败 + `Warn` 并**结束本轮**（不 panic；下一 tick 重试）；
 //   - `n == 0` ⇒ 本轮收敛（设计 §7.4：循环到 affected = 0，不是一次一批）；
-//   - `ctx.Err() != nil` ⇒ 退出（停机/取消打断：本轮按已回收量记账，不设人为
-//     批次数上限——`StartAll` 传入的是 run ctx，停机可中断）。
+//   - `ctx.Err() != nil` ⇒ 退出（停机/取消打断：本轮按已回收量记账，**既不计成功
+//     也不计失败**；不设人为批次数上限——`StartAll` 传入的是 run ctx，停机可中断）。
 //
 // 一轮总量 > 0 时 `Info` 一行（count = 本轮置 0 行数）；失败只 `Warn` 一行。
 func (w *TempReclaimWorker) sweep(ctx context.Context) {
 	startedAt := time.Now()
 	var total int64
 	var runErr error
+	canceled := false
 	for {
 		if ctx.Err() != nil {
+			canceled = true
 			break
 		}
 		if w.rec == nil {
@@ -201,19 +204,24 @@ func (w *TempReclaimWorker) sweep(ctx context.Context) {
 	w.stats.LastRunUnixMs = startedAt.UnixMilli()
 	w.stats.LastReclaimed = total
 	w.stats.TotalReclaimed += total
-	if runErr != nil {
+	switch {
+	case runErr != nil:
 		w.stats.ConsecutiveFailures++
 		w.stats.LastError = runErr.Error()
 		w.statsMu.Unlock()
 		w.log.Warn("temp reclaim sweep failed; retrying next tick", logx.Error(runErr))
-		return
-	}
-	w.stats.Succeeded++
-	w.stats.ConsecutiveFailures = 0
-	w.stats.LastSuccessUnixMs = time.Now().UnixMilli()
-	w.statsMu.Unlock()
-	if total > 0 {
-		w.log.Info("reclaimed expired temp balances", logx.Int64("count", total))
+	case canceled:
+		// 停机/取消打断的轮：不推进 succeeded / last_success、不清零
+		// consecutive_failures、不写 last_error（它不是回收失败）。
+		w.statsMu.Unlock()
+	default:
+		w.stats.Succeeded++
+		w.stats.ConsecutiveFailures = 0
+		w.stats.LastSuccessUnixMs = time.Now().UnixMilli()
+		w.statsMu.Unlock()
+		if total > 0 {
+			w.log.Info("reclaimed expired temp balances", logx.Int64("count", total))
+		}
 	}
 }
 
