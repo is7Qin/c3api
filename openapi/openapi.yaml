@@ -7851,10 +7851,14 @@ components:
         #     （最近一次**整轮无错**的时刻；0 = 从未成功）, last_error string（最近一次
         #     失败的错误文本；成功后保留最后一条便于排查；空 = 从未失败；只含仓储包装
         #     错误，不含 SQL/参数）, issue_lag_seconds int64（续费积压秒数 = max(now −
-        #     period_end)；只统计 auto_renew 且未取消且已过期末的订阅；0 = 无积压）,
+        #     period_end)；只统计 auto_renew 且未取消且已过期末、且 **status IN
+        #     (active,grace)** 的订阅——终态（expired/canceled）排除，否则取值随历史
+        #     订阅单调增长，「0 = 无积压」不成立；0 = 无积压）,
         #     reclaim_backlog_rows int64（孤儿授信回收积压行数；与回收语句**同一谓词**）,
         #     renewal_pending_orders int64（未决续费单数 cycle_index > 0，排除 checkout
-        #     首单）, wallet_credit_age_seconds int64（在用授信的最大账龄秒数；0 = 没有
+        #     首单；只算**关联订阅非终态**的单——JOIN subscriptions 且 status NOT IN
+        #     (expired,canceled)，已终态订阅的未决单永不再被 sweep 推进）,
+        #     wallet_credit_age_seconds int64（在用授信的最大账龄秒数；0 = 没有
         #     在用授信。无覆盖索引、整表回表，实测耗时见 repository 的 PG 用例）
         #   notify: running bool, ready bool（LISTEN + FullRefresh 已完成——不漏增量的启动屏障）
         #   auth-sync: running bool, last_reload_unix_ms int64（最近成功 Reload 时刻）,

@@ -305,6 +305,14 @@
 
 ## 最近变更
 
+- 2026-12（`subscription-sweep` E2，评审 B2 的 3 Low）：上文 sweep 节的 A24 口径修正为
+  「动作 A 的**admin 免单分支**不改 `sub.Price`；**采购 paid 单分支**经 `issueRenewalTx`
+  置 `sub.Price=charged`」，并新增一条**只登记不修**的残留（跨用户/多余 paid 单审计每
+  tick 复写，去重口径按 `(order_id, slot)` 留给 F）。测试面：`isSweepExpectedRaceErr`
+  收紧为 `pgretry.IsRetryableTxErr || repository.ErrConflict`（不再宽放
+  `domain.ErrInternal`，避免掩盖 `cycleBoundary` 一类真错）；`SubscriptionSweepStats` 与
+  openapi 的 `issue_lag_seconds` / `renewal_pending_orders` / `expired` 注释补上终态与
+  终止路径口径。**无生产行为改动**。
 - 2026-12（`subscription-entitlement` E1 + 复评）：`groupEntitled` 加**订阅授予**第四
   输入并把签名改为 `(bool, *domain.Subscription, error)`（订阅读在 public/软删短路
   之前，返回的订阅行只在授予期非 nil）；复评后订阅读抽成 `grantingSubscription`
@@ -492,6 +500,11 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   出去（每 tick 只写一条 mismatch），而钱已经收了。未决单方向相反：`GetPendingOrderForSlot`
   **按用户过滤**，别人的未决单既不复用（否则等于用别人的单授权扣本用户），也不删除。
   lag 路径（A/B）是**一次性**收口，只对最早一张已付单写 `late_payment_manual`。
+- **已知残留（评审 B2 的 Low 4，只登记不修）**：跨用户 / 多余 paid 单的审计在槽**始终发不
+  出去**时会在**每个 tick 复写一条**（本用户没有可发的那张时，`selectSlotPaidOrder` 每轮都为
+  他人的每张单写 `user_mismatch`；本用户多张时每轮重写 `duplicate_paid_order`）。这是既有
+  行为、**不是回归**：审计在订阅行锁内、幂等可重放，代价只是事件表随 tick 放大。
+  **去重口径**（按 `(order_id, slot)` 查已写过则跳过）留给 F 或后续 slice，不在 E2 收口。
 - **续费三条分支的共享原语（评审 B 的 Low 3）**：`closeRenewalCycleTx`（`lockOpenCycle` +
   `closeCycleTx(expire)`）与 `issueRenewalTx`（实收价 → `issueTx` → 订单回填 → 结局事件）。
   三个调用点（已付单补发 / admin 免单 / 余额扣款）只写"各自不同的那一步"（建单/扣款），
@@ -529,9 +542,11 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `sweepRoundIsSlow`（单测直接钉阈值，不需要造慢轮）。
 - **`issueTx` 前的 `sub.Price` 口径（A24）**：续费三条分支都在调用前把 `sub.Price` 置为
   **本次实收**（`cycles.price` 由 `issueTx` 用它写，**不落库** `subscriptions.price`）：
-  已付单 = 订单金额、余额扣款 = 订单金额、admin 免单 = 0。动作 A（首次发放）**不**改
-  `sub.Price`——那与 `CreateSubscription` 的立即开通路径逐字一致（`cycles.price` = 条款价，
-  `charged_amount=0`）。
+  已付单 = 订单金额、余额扣款 = 订单金额、admin 免单 = 0。动作 A（首次发放）要**分两支**看：
+  **admin 免单分支**（直调 `issueTx(charged=0)`）**不**改 `sub.Price`——那与 `CreateSubscription`
+  的立即开通路径逐字一致（`cycles.price` = 条款价，`charged_amount=0`）；**采购 paid 单分支**
+  走共享原语 `issueRenewalTx` ⇒ `sub.Price = charged`（= 订单 `credit_milli`，钱已收），
+  因此它的 `cycles.price` 是**实收**、不是条款价。别把「首次发放一律不改价」当不变量。
 - **每订阅一个事务，第一句永远是 `GetSubscriptionForUpdate`**（聚合根锁，sweep 是第三处；
   见 repository AGENTS.md）。动作 D 是**显式例外**：弃单清理是按 userID 的单条 UPDATE
   （谓词自身就是全部判据），不锁订阅行，但仍走 `withSubscriptionWriteRetry`。

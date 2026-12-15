@@ -168,7 +168,10 @@ type SubscriptionSweepStats struct {
 	Failures int64 `json:"failures"`
 	// Renewed 累计成功续发数。
 	Renewed int64 `json:"renewed"`
-	// Expired 累计收口为 expired 的订阅数。
+	// Expired 累计收口为 expired 的订阅数：动作 C 的到期/宽限用尽，**加上**三条终止
+	// 路径——动作 A 的 `activation_lag`、动作 B 的 `renewal_lag` 与 `proration_zero`
+	// （每条各写一次 `expired` 事件，是 F 终止率的来源）。余额不足留 pending 归
+	// `Insufficient`，**不**进本计数（即使派生状态最终也落 expired）。
 	Expired int64 `json:"expired"`
 	// Activated 累计首次发放数（排期到点 / 已付首单补发）。
 	Activated int64 `json:"activated"`
@@ -182,11 +185,15 @@ type SubscriptionSweepStats struct {
 	// 只含仓储包装错误，不含 SQL/参数；超长截断）。空 = 从未失败（omitempty）。
 	LastError string `json:"last_error,omitempty"`
 	// IssueLagSeconds 续费积压秒数（`auto_renew AND canceled_at IS NULL AND
-	// period_end < now` 的最大差值；0 = 无积压）。查询失败保留旧值。
+	// status IN ('active','grace') AND period_end < now` 的最大差值；0 = 无积压）。
+	// **终态排除**（`expired`/`canceled`，与仓储 SQL 同义）：终态行的 `period_end` 恒在
+	// 过去，计入后取值随历史订阅单调增长，「0 = 无积压」永远不成立。查询失败保留旧值。
 	IssueLagSeconds int64 `json:"issue_lag_seconds"`
 	// ReclaimBacklogRows 孤儿授信回收积压行数（与回收语句同一谓词）。
 	ReclaimBacklogRows int64 `json:"reclaim_backlog_rows"`
-	// RenewalPendingOrders 未决续费单数（`cycle_index > 0`；排除 checkout 首单）。
+	// RenewalPendingOrders 未决续费单数（`cycle_index > 0`；排除 checkout 首单；只算
+	// **关联订阅非终态**的单——`JOIN subscriptions … status NOT IN ('expired','canceled')`，
+	// 已终态订阅的未决续费单永远不会再被 sweep 推进）。
 	RenewalPendingOrders int64 `json:"renewal_pending_orders"`
 	// WalletCreditAgeSeconds 在用授信的最大账龄秒数（0 = 没有在用授信）。
 	WalletCreditAgeSeconds int64 `json:"wallet_credit_age_seconds"`

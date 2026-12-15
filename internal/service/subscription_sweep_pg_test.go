@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +29,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/inputmodel"
+	"github.com/is7qin/c3api/internal/pgretry"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/settingssnap"
 	"github.com/is7qin/c3api/internal/testsupport/pgtest"
@@ -1299,12 +1299,18 @@ func pgSubEventDetail(t *testing.T, repos *repository.Repository, subID int64, a
 	return nil
 }
 
-// isSweepExpectedRaceErr 并发下允许的失败形态：条件迁移不命中（订单已被付款路径置
-// paid）/ 事务冲突（40P01 重试耗尽）。两者都是「另一条路径赢了」，不是数据错误。
+// isSweepExpectedRaceErr 并发下允许的失败形态，只有两类：
+//
+//  1. **事务级冲突重试耗尽**：`withSubscriptionWriteRetry` 只认 `pgretry` 的 SQLSTATE
+//     （40P01/55P03），3 次仍冲突时**原样返回裸 `*pgconn.PgError`**——映射成 service 的
+//     `ErrConflict` 只发生在 HTTP 边界的 `mapSubscriptionWriteErr`，`SweepOnce` 不经过它。
+//     所以判据必须是 `pgretry.IsRetryableTxErr`，`errors.Is` 在这一类上什么也看不到。
+//  2. **事务内条件迁移不命中**：另一条路径抢先（例如订单已被付款回调置 paid），
+//     `MarkOrderPaidNoCode` 的 `WHERE status='pending'` 0 行 ⇒ 仓储返回包装过的
+//     `repository.ErrConflict`。
+//
+// 刻意**不**接受 `domain.ErrInternal`：那是数据/代码真错（槽号越界、生成 out_trade_no
+// 失败、`cycleBoundary` 一类），宽放会把本该红的失败吞成绿。
 func isSweepExpectedRaceErr(err error) bool {
-	return errors.Is(err, repository.ErrConflict) || errors.Is(err, domain.ErrInternal) ||
-		errors.Is(err, errOrderNotPending)
+	return pgretry.IsRetryableTxErr(err) || errors.Is(err, repository.ErrConflict)
 }
-
-// errOrderNotPending 与仓储的「订单不是 pending」冲突同义（MarkOrderPaidNoCode 的 0 行）。
-var errOrderNotPending = fmt.Errorf("%w: order is not pending", repository.ErrConflict)
