@@ -68,6 +68,23 @@ var DefaultSettings = []Setting{
 	// 语义校验在 service.UpdateSetting 的 captcha 分支。
 	{Key: CaptchaSetting, Type: SettingTypeString,
 		Value: `{"provider":"turnstile","sitekey":"","secret_key":"","pages":{"register":false,"register_code":false,"login":false,"forgot_password":false,"reset_password":false}}`},
+	// 订阅制（设计 subscription-plans §7/§12；spec subscription-schema §4.3）：**4 键**。
+	// 全部走运行时设置（不是 config.toml）：D2/D3 的消费方引用 subscription.go 里的
+	// SettingSubscription* 常量，越界 400 由 service.UpdateSetting 从这里的 Min 派生。
+	//
+	//  1. `subscription.enabled` 只管「订阅面是否上架」，默认 false = 现状行为不变
+	//     （与 payment.enabled 同一纪律：开关不承担资金语义）。
+	//  2. sweep 周期秒数：自动续费/宽限/到期的判定粒度，也是首期折算容差的来源
+	//     （容差 = 2 × 本值）。**Min 10**、无 Max——运维可以调大，但
+	//     `domain.ProrationBP` 的判定顺序保证「整周期已过」永远先命中 0。
+	//  3. `subscription_events` 保留天数（sweep 顺带分批删）：**Min 30**，没有 Max
+	//     （留得越久只是表越大，不影响正确性）。
+	//  4. 订阅报表窗口上限（天）：**Min 1**。与 `usage.stats_retention_days` 同一条
+	//     「窗口来自配置」纪律（K17），不得在代码里写死天数。
+	{Key: SettingSubscriptionEnabled, Type: SettingTypeSwitch, Value: "false"},
+	{Key: SettingSubscriptionSweepIntervalSeconds, Type: SettingTypeNumber, Value: "60", Min: i64p(10)},
+	{Key: SettingSubscriptionEventsRetentionDays, Type: SettingTypeNumber, Value: "365", Min: i64p(30)},
+	{Key: SettingSubscriptionReportMaxDays, Type: SettingTypeNumber, Value: "365", Min: i64p(1)},
 }
 
 // i64p 注册表数值值域指针辅助（Min/Max 域字面量；nil = 无限制，见 Setting 注释）。
