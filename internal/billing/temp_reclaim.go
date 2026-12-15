@@ -5,7 +5,7 @@
 package billing
 
 // temp_reclaim.go 孤儿授信回收 worker（spec temp-grant-reclaim 切片 C，语义来源 =
-// 设计 `.sdd/plans/subscription-plans.md` §7.4）：固定周期把「已过期且正额」的
+// 设计 subscription-plans §7.4）：固定周期把「已过期且正额」的
 // `temp_balances` 行置 0（`ReclaimExpiredTempBalances`，唯一 SQL 在
 // internal/repository/temp_reclaim.go）。
 //
@@ -36,6 +36,7 @@ package billing
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -75,16 +76,19 @@ type TempReclaimConfig struct {
 // json 键是 /ops/workers 的**消费方契约**（前端 ops.stats.<键> 与 openapi 的字段
 // 清单按此对齐）；改名 = 运维语义变更。
 type TempReclaimStats struct {
-	// Attempts 已执行的 sweep 轮数（含失败轮与被 ctx 取消中断的轮）。
-	Attempts uint64 `json:"attempts"`
+	// Attempts 已执行的 sweep 轮数（含失败轮与被 ctx 取消中断的轮——含在途查询
+	// 被 ctx 打断的那一种）。计数一律 int64：openapi 的字段清单与仓内其它计数器
+	// 先例（`FlusherStats`/`supplier.ViewLoadStats`）都是 int64。
+	Attempts int64 `json:"attempts"`
 	// Succeeded 成功的 sweep 轮数（跑到 n == 0 且无错误；被 ctx 取消中断的轮
 	// **既不计成功也不计失败**——停机打断不是回收失败）。
-	Succeeded uint64 `json:"succeeded"`
+	Succeeded int64 `json:"succeeded"`
 	// ConsecutiveFailures 连续失败轮数（成功一轮即清零；被取消中断的轮不改它）。
-	ConsecutiveFailures uint64 `json:"consecutive_failures"`
+	ConsecutiveFailures int64 `json:"consecutive_failures"`
 	// LastReclaimed 最近一轮置 0 的行数（失败/被取消轮也记已回收的那部分）。
 	LastReclaimed int64 `json:"last_reclaimed"`
-	// TotalReclaimed 进程内累计置 0 的行数（不是持久化事实；重启归零）。
+	// TotalReclaimed 进程内累计置 0 的行数（不是持久化事实；重启归零；若一批
+	// 服务端已提交而驱动因 ctx 取消报错，本计数会少计那一批——可接受）。
 	TotalReclaimed int64 `json:"total_reclaimed"`
 	// LastRunUnixMs 最近一轮 sweep 的起点时刻（毫秒）；0 = 从未跑过。
 	LastRunUnixMs int64 `json:"last_run_unix_ms"`
@@ -137,7 +141,10 @@ func NewTempReclaimWorker(cfg TempReclaimConfig, rec TempBalanceReclaimer, log *
 func (w *TempReclaimWorker) Name() string { return "temp-reclaim" }
 
 // Start 非阻塞启动回收循环（首轮在循环体内立即执行，不等第一个 tick）。
-// 重复 Start 返回错误（startOnce 不复位；热重启是伪需求，与 worker.Manager 同口径）。
+// `started` 的语义（照 `OrgFundLoader`）：**运行中**重复 Start 返回错误；`Close`
+// 复位 `started`（不是一次性 startOnce）⇒ Close 后可再次 Start（新 loop 覆盖
+// `loopDone`）。若上一次 Close 是被 ctx 预算截断的，旧 loop 仍可能在途——那是停机
+// 路径的已知取舍，不是热重启承诺。
 func (w *TempReclaimWorker) Start(ctx context.Context) error {
 	if !w.started.CompareAndSwap(false, true) {
 		return fmt.Errorf("temp reclaim worker: already started")
@@ -166,10 +173,12 @@ func (w *TempReclaimWorker) loop(ctx context.Context) {
 
 // sweep 一轮回收：**循环**调用回收语句直到返回 0（或出错 / ctx 取消）。
 //
-//   - `err != nil` ⇒ 记失败 + `Warn` 并**结束本轮**（不 panic；下一 tick 重试）；
+//   - `err != nil` 且不是 ctx 取消 ⇒ 记失败 + `Warn` 并**结束本轮**（不 panic；
+//     下一 tick 重试）；
 //   - `n == 0` ⇒ 本轮收敛（设计 §7.4：循环到 affected = 0，不是一次一批）；
-//   - `ctx.Err() != nil` ⇒ 退出（停机/取消打断：本轮按已回收量记账，**既不计成功
-//     也不计失败**；不设人为批次数上限——`StartAll` 传入的是 run ctx，停机可中断）。
+//   - ctx 取消（批间 `ctx.Err() != nil`，或**在途查询**被 ctx 打断后驱动报错）⇒
+//     退出：本轮按已回收量记账，**既不计成功也不计失败**、不写 `LastError`、
+//     不 `Warn`（不设人为批次数上限——`StartAll` 传入的是 run ctx，停机可中断）。
 //
 // 一轮总量 > 0 时 `Info` 一行（count = 本轮置 0 行数）；失败只 `Warn` 一行。
 func (w *TempReclaimWorker) sweep(ctx context.Context) {
@@ -190,6 +199,14 @@ func (w *TempReclaimWorker) sweep(ctx context.Context) {
 		}
 		n, err := w.rec.ReclaimExpiredTempBalances(ctx, w.batchLimit)
 		if err != nil {
+			// ctx 打断**在途查询**（停机取消）时驱动会把取消当错误吐出来（仓储侧
+			// `%w` 包装，`errors.Is` 可判）：这不是回收失败 ⇒ 按取消记账（不计成功
+			// 也不计失败、不写 LastError、不 Warn），否则停机就会在运维面留一次假
+			// 故障。其余 `err != nil` 才是真正的回收失败。
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				canceled = true
+				break
+			}
 			runErr = err
 			break
 		}

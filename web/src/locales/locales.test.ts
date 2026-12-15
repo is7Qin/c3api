@@ -63,12 +63,15 @@ const DYNAMIC_SENTINELS = [
   // `ops.workers.<name>` 动态查表（web/src/pages/ops.tsx），新计数字段 `ops.stats.<键>`
   // 同理——漏登记时页面显示原始蛇形名（`temp-reclaim` / `last_reclaimed`），
   // locale 门与 tsc 都看不见。
+  // 注：`ops.stats.attempts` 被 `supplier.ViewLoadStats` 与 temp-reclaim **共用** ⇒
+  // 叶子保持中性措辞（en "Attempts" / zh "尝试次数"），不得写回 supplier 专用文案。
   'ops.workers.temp-reclaim',
   'ops.stats.succeeded',
   'ops.stats.consecutive_failures',
   'ops.stats.last_reclaimed',
   'ops.stats.total_reclaimed',
   'ops.stats.last_run_unix_ms',
+  'ops.stats.last_success_unix_ms',
 ]
 
 describe('locales 资源完整性', () => {

@@ -2536,7 +2536,7 @@ export default {
       "thaw_rate_per_sec": "解冻速率（行/秒）",
       "recovery_eta_seconds": "解冻追赶预计（秒）",
       "bucket_stale": "冻结桶观测陈旧",
-      "attempts": "视图装载次数",
+      "attempts": "尝试次数",
       "success": "视图装载成功次数",
       "snapshot": "视图快照状态",
       "last_blocked_log_partitions": "最近被挡的日志分区",
@@ -2562,7 +2562,8 @@ export default {
       "consecutive_failures": "连续失败轮数",
       "last_reclaimed": "上轮回收行数",
       "total_reclaimed": "累计回收行数",
-      "last_run_unix_ms": "最近回收轮次"
+      "last_run_unix_ms": "最近回收轮次",
+      "last_success_unix_ms": "最近成功轮次"
     },
     "statField": {
       "loaded": "已装载",

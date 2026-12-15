@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -235,38 +236,189 @@ func TestTempReclaimWorkerCanceledSweepIsNeitherSuccessNorFailure(t *testing.T) 
 	require.Zero(t, st.LastSuccessUnixMs, "被取消中断的轮不刷 last_success")
 }
 
-// TestTempReclaimWorkerClose W3 ③ + Close 语义：ctx 取消 ⇒ loopDone 已关、Close 在
-// 预算内返回；幂等；未 Start 安全；预算耗尽时 Warn 后返回（有界等待）。
-func TestTempReclaimWorkerClose(t *testing.T) {
+// inflightCancelReclaimer 模拟「ctx 打断**在途查询**」：第 1 次调用直接收敛
+// （n=0，先造出一轮成功，用来证明被取消轮不动 Succeeded）；第 2 轮第 1 批真的回收
+// 1 行；第 2 批一进入就取消 ctx（模拟停机）并阻塞到 ctx.Done，然后按仓储的包装形状
+// 把取消当错误吐出来（`reclaim expired temp balances: %w`）。
+type inflightCancelReclaimer struct {
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (r *inflightCancelReclaimer) ReclaimExpiredTempBalances(ctx context.Context, _ int) (int64, error) {
+	r.calls++
+	switch r.calls {
+	case 1:
+		return 0, nil // 第 1 轮收敛 ⇒ 成功
+	case 2:
+		return 1, nil // 第 2 轮第一批：真的回收 1 行
+	default:
+		r.cancel()
+		<-ctx.Done()
+		return 0, fmt.Errorf("reclaim expired temp balances: %w", ctx.Err())
+	}
+}
+
+// TestTempReclaimWorkerCanceledInFlightQueryIsNeitherSuccessNorFailure：ctx 打断
+// **在途查询**（驱动把取消当错误吐出来）的那一轮：Attempts 前进，但**既不计成功
+// 也不计失败**——Succeeded 不变、ConsecutiveFailures 不涨、LastError 不写、不 Warn
+// 成回收故障；已回收的那批照记 LastReclaimed/TotalReclaimed；不 panic。
+func TestTempReclaimWorkerCanceledInFlightQueryIsNeitherSuccessNorFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rec := &inflightCancelReclaimer{cancel: cancel}
+	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, rec, nil)
+
+	w.sweep(ctx) // 第 1 轮成功（一次调用即收敛）
+	first := tempReclaimStatsOf(t, w)
+	require.EqualValues(t, 1, first.Succeeded, "前置：第 1 轮必须成功")
+	require.NotZero(t, first.LastSuccessUnixMs)
+
+	w.sweep(ctx) // 第 2 轮：收回 1 行后第 2 批被 ctx 打断（在途取消）
+	require.Equal(t, 3, rec.calls, "被 ctx 打断的在途调用之后不得再发批次")
+
+	st := tempReclaimStatsOf(t, w)
+	require.EqualValues(t, 2, st.Attempts, "被取消中断的轮照记轮次（Attempts+1）")
+	require.EqualValues(t, 1, st.Succeeded, "在途取消不是成功 ⇒ Succeeded 不变")
+	require.Zero(t, st.ConsecutiveFailures, "在途取消也不是失败 ⇒ consecutive_failures 保持 0")
+	require.Empty(t, st.LastError, "在途取消不写 last_error（不 Warn 成回收故障）")
+	require.EqualValues(t, 1, st.LastReclaimed, "已回收的那 1 行照记")
+	require.EqualValues(t, 1, st.TotalReclaimed, "已回收行计入累计")
+	require.Equal(t, first.LastSuccessUnixMs, st.LastSuccessUnixMs, "被取消中断的轮不刷 last_success")
+}
+
+// blockingReclaimer 首轮调用阻塞到 release 关闭（模拟**在途**回收查询），之后返回
+// (0,nil) 让本轮收敛；entered 关闭 = 已进入在途调用（channel 屏障，不是"等一会儿"）。
+type blockingReclaimer struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	calls   int
+}
+
+func newBlockingReclaimer() *blockingReclaimer {
+	return &blockingReclaimer{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (r *blockingReclaimer) ReclaimExpiredTempBalances(_ context.Context, _ int) (int64, error) {
+	r.mu.Lock()
+	r.calls++
+	first := r.calls == 1
+	r.mu.Unlock()
+	if first {
+		r.once.Do(func() { close(r.entered) })
+		<-r.release
+	}
+	return 0, nil
+}
+
+func (r *blockingReclaimer) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+// TestTempReclaimWorkerCloseWaitsForLoopExit W3 ③：`Close` **真的等 loop 退出**——
+// loop 卡在在途回收调用时 Close 不得返回；取消 run ctx + 放行在途调用后 Close 才
+// 返回，且返回时 `loopDone` 已关闭（在途轮的记账发生在 loop 退出之前 ⇒ Attempts
+// 已前进 = Close 等到了它）。
+func TestTempReclaimWorkerCloseWaitsForLoopExit(t *testing.T) {
+	rec := newBlockingReclaimer()
+	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, rec, nil)
+	loopCtx, cancelLoop := context.WithCancel(context.Background())
+	defer cancelLoop()
+	require.NoError(t, w.Start(loopCtx))
+	<-rec.entered // 首轮已进入在途回收调用（fake 卡住）
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- w.Close(closeCtx) }()
+
+	// loop 还卡在在途调用上 ⇒ Close 必须还在等：此刻返回 = 没有等待（红灯）。
+	select {
+	case err := <-closeDone:
+		require.FailNowf(t, "Close 未等待 loop 退出", "在途回收调用未返回时 Close 就已返回：%v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	cancelLoop()       // 取消 run ctx：本轮记账后 loop 退出
+	close(rec.release) // 放行在途调用
+	require.NoError(t, <-closeDone, "loop 退出后 Close 必须在预算内返回 nil")
+
+	select {
+	case <-w.loopDone:
+	default:
+		require.FailNow(t, "Close 返回时 loop 必须已退出（loopDone 已关闭）")
+	}
+	require.EqualValues(t, 1, tempReclaimStatsOf(t, w).Attempts,
+		"在途轮的记账发生在 loop 退出之前 ⇒ Close 等到了它")
+	require.Equal(t, 1, rec.callCount())
+}
+
+// TestTempReclaimWorkerCloseBudgetExceededReturns W3 ③ 的预算路径（独立 worker）：
+// loop 仍在跑（在途调用没回来）时用**已耗尽**的预算 Close ⇒ 有界等待后返回 nil
+// （Warn 不升级为 error，不挂死）；随后放行在途调用 + 取消 run ctx 清场。
+func TestTempReclaimWorkerCloseBudgetExceededReturns(t *testing.T) {
+	rec := newBlockingReclaimer()
+	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, rec, nil)
+	loopCtx, cancelLoop := context.WithCancel(context.Background())
+	defer cancelLoop()
+	require.NoError(t, w.Start(loopCtx))
+	<-rec.entered // 首轮卡在在途调用 ⇒ loop 不会退出
+
+	expired, expireCancel := context.WithCancel(context.Background())
+	expireCancel()
+	require.NoError(t, w.Close(expired), "预算已耗尽 ⇒ 有界等待后返回 nil（Warn 不升级为 error）")
+
+	close(rec.release) // 清场：放行在途调用
+	cancelLoop()
+	select {
+	case <-w.loopDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "取消 run ctx 后 loop 未退出")
+	}
+	require.NoError(t, w.Close(context.Background()), "loop 已退出后 Close 仍幂等返回 nil")
+}
+
+// TestTempReclaimWorkerCloseIdempotentAndRestartable：未 Start 安全；重复 Close
+// 幂等；Close 复位 `started`（照 OrgFundLoader）⇒ Close 后可再次 Start（新 loop
+// 覆盖 loopDone、首轮照跑）——**运行中**重复 Start 仍报错（见
+// TestTempReclaimWorkerStartRejectsSecondCall）。
+func TestTempReclaimWorkerCloseIdempotentAndRestartable(t *testing.T) {
 	// 未 Start 的 worker：Close 安全（幂等）。
 	unstarted := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, newScriptedReclaimer(), nil)
 	require.NoError(t, unstarted.Close(context.Background()), "未 Start 的 Close 必须安全返回")
+	require.NoError(t, unstarted.Close(context.Background()), "未 Start 的 Close 必须幂等")
 
-	rec := newScriptedReclaimer() // 恒返回 (0,nil)：首轮一次调用即收敛
+	rec := newScriptedReclaimer() // 恒返回 (0,nil)：每次 sweep 一次调用即收敛
 	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, rec, nil)
-	ctx, cancel := context.WithCancel(context.Background())
-	require.NoError(t, w.Start(ctx))
-	awaitReclaimCalls(t, rec, 1, "启动首轮")
-
-	// 预算已耗尽的 Close：loop 仍在等 ticker ⇒ Warn 后立刻返回（有界等待，不挂死）。
-	expired, expireCancel := context.WithCancel(context.Background())
-	expireCancel()
-	require.NoError(t, w.Close(expired), "Close 必须被 ctx 预算截断并返回 nil（Warn 不升级为 error）")
+	loopCtx, cancelLoop := context.WithCancel(context.Background())
+	require.NoError(t, w.Start(loopCtx))
+	awaitReclaimCalls(t, rec, 1, "首轮")
 
 	// 取消 loop ctx：loop 退出 ⇒ loopDone 关闭。
-	cancel()
-	loopDone := w.loopDone
-	require.NotNil(t, loopDone, "Start 必须记录 loopDone")
-	select {
-	case <-loopDone:
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "ctx 取消后 loop 未退出")
-	}
-
+	cancelLoop()
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer closeCancel()
 	require.NoError(t, w.Close(closeCtx), "loop 已退出时 Close 必须在预算内返回")
 	require.NoError(t, w.Close(closeCtx), "Close 必须幂等")
+
+	// Close 复位 started ⇒ 可再次 Start：新 loop 覆盖 loopDone 并照跑首轮。
+	loopCtx2, cancelLoop2 := context.WithCancel(context.Background())
+	defer cancelLoop2()
+	require.NoError(t, w.Start(loopCtx2), "Close 复位 started 后必须能再次 Start")
+	awaitReclaimCalls(t, rec, 1, "再次 Start 后的首轮")
+	secondLoopDone := w.loopDone
+	cancelLoop2()
+	require.NoError(t, w.Close(closeCtx), "再次 Close 仍必须在预算内返回")
+	select {
+	case <-secondLoopDone:
+	default:
+		require.FailNow(t, "再次 Start 的 loop 必须已退出（loopDone 被新 loop 覆盖且已关闭）")
+	}
+	require.Equal(t, 2, rec.callCount(), "两轮 loop 各跑一次首轮")
 }
 
 // TestTempReclaimWorkerStartRejectsSecondCall W3 ④：重复 Start 返回 error。

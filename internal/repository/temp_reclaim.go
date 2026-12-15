@@ -11,8 +11,7 @@ import (
 )
 
 // temp_reclaim.go 孤儿授信回收（spec temp-grant-reclaim 切片 C，语义来源 = 设计
-// `.sdd/plans/subscription-plans.md` §7.4）：把「已过期且正额」的 `temp_balances`
-// 行置 0。
+// subscription-plans §7.4）：把「已过期且正额」的 `temp_balances` 行置 0。
 //
 // 目的**不是产品语义**（到期作废由 FEFO 谓词的 `expires_at > now()` 保证——过期行
 // 本来就不可花），而是**性能保险**：0022 的部分索引
@@ -24,8 +23,13 @@ import (
 //   - 回收：          `amount > 0 AND expires_at IS NOT NULL AND expires_at < now()`
 //
 // 边界 `expires_at == now()` 两边都不含（严格 `>` 与严格 `<`）：下一 tick 才回收，
-// 不泄漏（同一行不会被两边同时选中——「行集天然不相交」是错的，见 AGENTS.md 的
-// 诚实并发口径：两条语句各用自己的事务 `now()`，边界行可被两边同时看到）。
+// 不泄漏。**并发口径是诚实的**（别写「行集天然不相交」）：两条语句各用自己的事务
+// `now()`，所以 `expires_at ∈ (T_FEFO, T_reclaim]` 的行可被 FEFO 与回收**同时看到**；
+// 若回收先提交把该行 `amount = 0`，FEFO 的条件扣
+// （`billing_settle_sql.go` 的 `WHERE tt.amount >= x.take`）不命中 ⇒ 这笔 take 掉出
+// `temp_drawn` ⇒ `spill` 扣 `users.balance`（可能透支）——与设计 §11「吊销瞬间」同一
+// 个机制，不产生错账。完整口径与残余风险见 internal/billing/AGENTS.md 的「孤儿授信
+// 回收」节。
 //
 // 纪律（改这条 SQL 前先读 internal/billing/AGENTS.md 的「孤儿授信回收」节）：
 //   - **只置 0，不删行**（`amount = 0`；`COUNT(*)` 不变）；不碰 `amount <= 0`（负额

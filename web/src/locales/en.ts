@@ -2536,7 +2536,7 @@ export default {
       "thaw_rate_per_sec": "Thaw rate (rows/s)",
       "recovery_eta_seconds": "Thaw catch-up ETA (s)",
       "bucket_stale": "Bucket observation stale",
-      "attempts": "View load attempts",
+      "attempts": "Attempts",
       "success": "View load successes",
       "snapshot": "View snapshot state",
       "last_blocked_log_partitions": "Last blocked log partitions",
@@ -2562,7 +2562,8 @@ export default {
       "consecutive_failures": "Consecutive failures",
       "last_reclaimed": "Rows reclaimed last sweep",
       "total_reclaimed": "Rows reclaimed total",
-      "last_run_unix_ms": "Last reclaim run"
+      "last_run_unix_ms": "Last reclaim run",
+      "last_success_unix_ms": "Last successful sweep"
     },
     "statField": {
       "loaded": "Loaded",

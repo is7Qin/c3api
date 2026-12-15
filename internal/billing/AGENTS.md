@@ -109,13 +109,25 @@
   两个代码常量；settings 注册表与 TOML 都没有这两个键（本切片不加配置键）。设计只规定
   `LIMIT 5000`，实现把它参数化成 `LIMIT $1` 是**有意偏离**（语义等价，测试/计划实测要注入
   更小的批）。别把它写成用户可配项，也别在文档里当契约承诺。
-- **失败 / 降级 / 停机**：`err != nil` ⇒ 记失败计数 + `LastError` + `Warn` 一行并**结束本轮**，
-  下一 tick 重试（fail-safe；不 panic——`worker.GoLoop` 兜 panic）；`n == 0` ⇒ 本轮收敛；
-  `ctx.Err() != nil` ⇒ 退出；**不设人为批次数上限**（直到 `n == 0`；`StartAll` 传入的是 run
-  ctx，停机可中断）；一轮总量 > 0 时 `Info("reclaimed expired temp balances", count)`。
+- **失败 / 降级 / 停机**：`err != nil` 且**不是** ctx 打断 ⇒ 记失败计数 + `LastError` +
+  `Warn` 一行并**结束本轮**，下一 tick 重试（fail-safe；不 panic——`worker.GoLoop` 兜
+  panic）；`n == 0` ⇒ 本轮收敛；**ctx 打断**（批间 `ctx.Err() != nil`，**以及**在途查询被
+  ctx 打断后驱动把取消当错误吐出来——判据 `ctx.Err() != nil` 或
+  `errors.Is(err, context.Canceled/DeadlineExceeded)`）⇒ 本轮按已回收量记账后退出，
+  **既不计成功也不计失败**（不涨 `consecutive_failures`、不写 `last_error`、不 `Warn`——
+  停机打断不是回收故障，否则每次关机都会在运维面留一次假失败/假成功）。两种打断形态各有
+  单测：`TestTempReclaimWorkerCanceledSweepIsNeitherSuccessNorFailure`（批间）、
+  `TestTempReclaimWorkerCanceledInFlightQueryIsNeitherSuccessNorFailure`（在途查询）。
+  **不设人为批次数上限**（直到 `n == 0`；`StartAll` 传入的是 run ctx，停机可中断）；一轮
+  总量 > 0 时 `Info("reclaimed expired temp balances", count)`。
+  **诚实口径（取消时的少计）**：若一批**服务端已提交**而驱动因取消报错，本轮拿不到
+  `RowsAffected` ⇒ `TotalReclaimed` 少计那一批（进程内计数、非持久化事实，可接受；不加
+  补偿查询）。
   `Close` **等 loop 退出**（`started.Load()` 守卫 + `select { case <-loopDone: case
   <-ctx.Done(): Warn }`，照 `OrgFundLoader.Close`；有界于停机 ctx 预算、超时 `Warn` 后返回，
-  可能仍有在途 SQL；幂等、未 Start 安全）——**与 `retention` 的 `Close`（直接 `return nil`、
+  可能仍有在途 SQL；幂等、未 Start 安全；`Close` **复位 `started`**（照 `OrgFundLoader`）
+  ⇒ Close 后可再次 Start（新 loop 覆盖 `loopDone`），运行中重复 Start 仍报错）——**与
+  `retention` 的 `Close`（直接 `return nil`、
   不等待）不同**；回收 worker 在 `workerOrder` 的 `retention` 之后（index 18）登记 ⇒ 停机时
   **先于** retention 停（只置 0 不删行，先停无害）；`billing.enabled=false` 时合法缺席
   （`byName` 不塞键，不写 typed nil）。
@@ -143,13 +155,17 @@
   （`internal/repository/temp_reclaim_pg_test.go`）：`to_regclass('public.subscription_cycles')`
   为 NULL ⇒ skip 并写理由；表存在 ⇒ 按**最终 SQL 值**断言 `NOT EXISTS` +
   `subscription_cycles` + `settled_at IS NULL`（D 落地后本门自动生效）。
-- **`Stats()` 字段清单 + 同步义务**：`TempReclaimStats`（**导出 struct + json tag**，
+- **`Stats()` 字段清单 + 同步义务**：`TempReclaimStats`（**导出 struct + json tag**；计数一律
+  `int64`——与 `openapi.yaml` 的字段清单和 `FlusherStats`/`supplier.ViewLoadStats` 先例同型；
   `Stats() any` 满足 `handler.StatsProvider` ⇒ 自动进 `/api/admin/ops/workers`；键名即消费方
-  契约）：`attempts`（sweep 轮数，含失败轮与被 ctx 取消中断的轮）、`succeeded`（成功轮数；
+  契约）：`attempts`（sweep 轮数，含失败轮与被 ctx 取消中断的轮——批间与在途两种都算；
+  `ops.stats.attempts` 叶子被 `supplier.ViewLoadStats` **共用** ⇒ 保持中性措辞 en
+  "Attempts" / zh "尝试次数"，别写回 supplier 专用文案）、`succeeded`（成功轮数；
   被 ctx 取消中断的轮**既不计成功也不计失败**——停机打断不是回收失败）、
   `consecutive_failures`（成功即清零；被取消中断的轮不改它）、`last_reclaimed`（上轮置 0
   行数；失败/被取消轮记已回收的那部分）、`total_reclaimed`
-  （进程内累计，非持久化事实，重启归零）、`last_run_unix_ms`、`last_success_unix_ms`、
+  （进程内累计，非持久化事实，重启归零；取消打断时可少计一批——见上）、
+  `last_run_unix_ms`、`last_success_unix_ms`、
   `last_error`（`omitempty`；成功后**保留**最后一次失败文本，照 `OrgFundLoaderStats` 口径；
   只含仓储包装错误，不含 SQL/参数）。**改字段必须同步** `openapi/openapi.yaml` 的
   `WorkerStatus.stats` 字段清单注释 + `web/src/locales/{en,zh}.ts` 的
