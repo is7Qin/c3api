@@ -347,4 +347,12 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   状态派生跳过 / 三道门禁 / 自动续费开关；PG 面：开通两路径 / 发放幂等（8 并发）/ 补发 / 改本期 /
   改条款 / 吊销 / 升级（含余额不足回滚、跨套餐二次升级=降级）/ 收口×FEFO 交错 / 下单（含并发双开）/
   履约六分支 / 周期快照）。A3 的并发缝用例**不用 time.Sleep**。
+- **每个订阅写事务的第一句是 `GetSubscriptionForUpdate`**（聚合根锁）：一人一活跃订阅意味着
+  它天然把同一订阅的并发写串行化（grant / patch / revoke / upgrade / fulfill 互斥）。
+  之后的取锁顺序严格是 `cycles → temp_balances → users → subscriptions`（与 repository
+  AGENTS.md 的全序一致）；**禁止**在锁过 users 之后回头再锁 temp/cycles。
+- **`GrantSubscriptionCycle` 的"已发放 ⇒ 返回既存周期"是并发语义**：`n = max(cycle_index)+1`
+  之后 `InsertCycle` 在串行重放时不可能撞键，只有在**并发**补发时第二个事务才会拿到
+  `IssueOutcomeAlready` 并回读该行；串行重放在 `period_end` 已被推到将来后返回 409
+  （"没有可补发的周期"），两者都是幂等的外部形态。
 

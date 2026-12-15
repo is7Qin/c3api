@@ -569,4 +569,10 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 - **PG 用例**：`internal/repository/subscription_pg_test.go`（计划 CRUD / 一人一活跃 / 槽唯一
   （含 8 并发）/ 一单两周期 23505 / 收口幂等 / 授信原语与条件扣款 / orders raw 列与 ent 陷阱 /
   事件 jsonb 与 action 形状 CHECK）。
+- **「聚合根先锁」不违反上面那条全序**：service 的订阅写路径（开通 / 补发 / 改本期 /
+  改条款 / 吊销 / 升级 / 履约）第一句都是 `GetSubscriptionForUpdate`（一人一订阅 ⇒ 这是
+  天然的单写者闸门），之后才按 `cycles → temp_balances → users → subscriptions` 的序取
+  其余锁。全序约束的是**这些原语之间**的相对顺序（尤其 closeCycle 必须周期行先于授信行
+  ——否则与 FEFO 结算语句的 `temp_balances → users` 成 ABBA），不是"事务第一句必须是
+  周期行"。**禁止**在任一方向上的反向重取：锁过 users 之后不得回头锁 temp/cycles。
 

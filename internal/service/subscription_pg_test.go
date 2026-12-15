@@ -10,7 +10,8 @@ package service
 //
 //	① fake 面（无需 PG）：条款校验、槽号/边界推导、状态派生跳过 purchase-pending、
 //	   feature/套餐/活跃订阅三道门禁、自动续费开关的越权与终态判据。
-//	② PG 面（需 `TEST_DATABASE_URL`）：真仓储上的开通 / 发放 / 收口 / 改本期 /
+//	② PG 面（需 PG 测试 DSN，见 `internal/testsupport/pgtest`）：真仓储上的
+//	   开通 / 发放 / 收口 / 改本期 /
 //	   改条款 / 吊销 / 升级 / 下单 / 履约 / 并发缝。
 //
 // 为什么第二段必须上真库：本切片的持久面是 raw SQL（0023 手写迁移），
@@ -937,6 +938,29 @@ func TestPatchSubscriptionCycle_PG(t *testing.T) {
 	t.Run("调成负数 ⇒ 400", func(t *testing.T) {
 		_, err := svc.PatchSubscriptionCycle(ctx, sub.ID, 0, -1, 0)
 		require.ErrorIs(t, err, ErrInvalidInput)
+	})
+
+	t.Run("0 额周期（无授信行）⇒ 409", func(t *testing.T) {
+		// 纯权益套餐（allowance=0）的周期行没有授信行 ⇒ 没有可调的对象。
+		freePlan := pgSubPlanRow(t, repos, "pg-patch-cycle-free", domain.PeriodKindDays, 30, 0, 0)
+		freeUser := pgSubUserRow(t, repos, "pg-patch-cycle-free@example.com", 0)
+		freeSub := pgSubSeed(t, repos, &domain.Subscription{
+			UserID: freeUser.ID, PlanID: freePlan.ID,
+			PeriodKind: freePlan.PeriodKind, PeriodCount: freePlan.PeriodCount,
+			Price: freePlan.Price, Allowance: freePlan.Allowance,
+			Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourceAdmin,
+			StartedAt: now.AddDate(0, 0, -5), PeriodStart: now.AddDate(0, 0, -5),
+			PeriodEnd: now.AddDate(0, 0, 25), AnchorDay: now.Day(),
+		})
+		pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+			SubscriptionID: freeSub.ID, CycleIndex: 0, Segment: 0,
+			PlanID: freePlan.ID, PeriodKind: freePlan.PeriodKind, PeriodCount: freePlan.PeriodCount,
+			Price: freePlan.Price, Allowance: freePlan.Allowance,
+			PeriodStart: now.AddDate(0, 0, -5), PeriodEnd: now.AddDate(0, 0, 25),
+			GrantedAmount: 0, ProrationBP: 10000,
+		}, 0)
+		_, err := svc.PatchSubscriptionCycle(ctx, freeSub.ID, 0, 10, 0)
+		require.ErrorIs(t, err, ErrConflict)
 	})
 
 	t.Run("已收口周期 ⇒ 409", func(t *testing.T) {

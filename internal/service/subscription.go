@@ -40,6 +40,7 @@ import (
 	"github.com/is7qin/c3api/internal/notify"
 	"github.com/is7qin/c3api/internal/pgretry"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/storeerr"
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
@@ -398,7 +399,7 @@ func (s *Service) GetSubscription(ctx context.Context, id int64) (*SubscriptionD
 			continue
 		}
 		grant, grantErr := s.store.GetTempBalance(ctx, *c.GrantTempBalanceID)
-		if grantErr != nil && !errors.Is(grantErr, repository.ErrNotFound) {
+		if grantErr != nil && !errors.Is(grantErr, storeerr.ErrNotFound) {
 			return nil, mapRepoErr(grantErr)
 		}
 		detail.Grant = grant
@@ -594,7 +595,7 @@ func (s *Service) CreateSubscription(ctx context.Context, in AdminSubscriptionIn
 	}
 	plan, err := s.store.GetPlan(ctx, in.PlanID)
 	if err != nil {
-		if errors.Is(err, repository.ErrNotFound) {
+		if errors.Is(err, storeerr.ErrNotFound) {
 			return nil, fmt.Errorf("%w: plan %d", ErrPlanUnavailable, in.PlanID)
 		}
 		return nil, mapRepoErr(err)
@@ -915,7 +916,7 @@ func (s *Service) SetSubscriptionAutoRenew(ctx context.Context, userID, subID in
 				return err
 			}
 			if sub.UserID != userID {
-				return fmt.Errorf("%w: subscription id=%d", repository.ErrNotFound, subID)
+				return fmt.Errorf("%w: subscription id=%d", storeerr.ErrNotFound, subID)
 			}
 			st, err := s.recomputeStatusTx(ctx, tx, sub, now)
 			if err != nil {
@@ -1001,9 +1002,9 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 	// 弃单清理——清理本身幂等，下一次 checkout 会重做。
 	plan, planErr := s.store.GetPlan(ctx, in.PlanID)
 	if planErr == nil && (plan.DeletedAt != nil || !plan.Enabled) {
-		planErr = repository.ErrNotFound
+		planErr = storeerr.ErrNotFound
 	}
-	if planErr != nil && !errors.Is(planErr, repository.ErrNotFound) {
+	if planErr != nil && !errors.Is(planErr, storeerr.ErrNotFound) {
 		return nil, mapRepoErr(planErr)
 	}
 
@@ -1221,7 +1222,7 @@ func (s *Service) ChangeSubscription(ctx context.Context, subID, planID, actorID
 	now := s.subscriptionNow()
 	target, err := s.store.GetPlan(ctx, planID)
 	if err != nil {
-		if errors.Is(err, repository.ErrNotFound) {
+		if errors.Is(err, storeerr.ErrNotFound) {
 			return nil, fmt.Errorf("%w: plan %d", ErrPlanUnavailable, planID)
 		}
 		return nil, mapRepoErr(err)
