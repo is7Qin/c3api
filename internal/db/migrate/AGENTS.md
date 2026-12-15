@@ -292,22 +292,54 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   （仍 21：缺索引只是装载慢，不是请求路径的 42P01/42703）；`DBHead` 前进到 22、
   `DBContract` 仍停在 13。大库 runbook = 带外 `CREATE INDEX CONCURRENTLY`（只能写在 up
   文件头的 `--` 注释里：正文出现会被 `forbiddenSQLPattern` 拒）。
-- **`RequiredVersion` 已抬到 21**（0016 改了既有金额数据的**语义**——本二进制按 1e-9
+- 0023（`subscription_core`，**expand、抬水位到 23**）建订阅制地基：四张 **raw SQL 表**
+  `subscription_plans`（套餐目录）/ `subscriptions`（一人一活跃）/ `subscription_cycles`
+  （每周期一行）/ `subscription_events`（状态迁移审计），外加**既有表** `orders` 的四列
+  `kind`（DEFAULT `'topup'` + 值域 CHECK）/`subscription_id`（FK `ON DELETE SET NULL`）/
+  `cycle_index`/`segment`（nullable CHECK）与一条 `(kind, status, created_at)` 索引
+  （spec `subscription-schema` D1；设计 `subscription-plans` v11 §6.1/§6.2/§7.1–§7.3）。
+  **为什么是手写 SQL（不是 ent schema）**：`0001_baseline` 是 ent 生成物
+  （`gen.go` 的 `entmigrate.NewSchema(drv).WriteTo(...)`），给 `internal/ent/schema` 加表
+  会**重写 0001** ⇒ 已应用库 checksum 漂移 ⇒ 启动门 NotReady。与 0007/0009/0017/0019/0020
+  同型：D2 的 repository 走 raw SQL（照 `org_repo.go`/`partition.go`），
+  `internal/ent/**` **零改动**，`repository.PostBaselineColumns()` 也**不得**登记这四列
+  （那是 0001 生成器的裁列清单；`repo` 的 orders 实体保持原样 ⇒ 订阅订单的读写走 raw SQL）。
+  **为什么抬水位**：D2 起请求路径真的读写这四张表与 orders 的四列（套餐 CRUD、订阅管理面/
+  用户面、发放与收口、sweep worker），head<23 的库上就是 42P01/42703。
+  **两个不变量（写进 up 文件头，D2 写面必须遵守）**：① `subscription_plans` **只软删**
+  （`deleted_at`）、永不硬删——这是 `subscriptions.plan_id` / `subscription_cycles.plan_id`
+  用 NO ACTION 外键的前提；② `subscription_cycles.group_id` 与 `grant_temp_balance_id`
+  **不建外键**（前者是条款快照，组硬删不得改写历史行；后者是审计引用，D9 删用户时
+  NO ACTION 会 23503、CASCADE 会误删审计周期行）。
+  **唯一性/索引**：`subscriptions` 的部分唯一 `(user_id) WHERE status IN
+  ('pending','active','grace')`（一人一活跃，**含排期未开始**）、`subscription_cycles` 的
+  `UNIQUE (subscription_id, cycle_index, segment)`（发放幂等闸门）与部分唯一
+  `(order_id) WHERE order_id IS NOT NULL`（一期一张付款单）都在**新表**上 ⇒ 属 expand；
+  `orders` 上的两个部分唯一（`kind='subscription' AND status='pending'` 等）是既有表的
+  tightening ⇒ **只能随 `0024_subscription_contract`** 落，0023 里一个都没有。
+  四张表都是普通表 `relkind='r'`，**不**入 `catalog.PartitionParents` /
+  `partition.partPartitionedParents`（无日分区；`subscription_events` 的保留期是有界
+  DELETE，不是 DROP 分区）。**down 是精确逆序**（先拆 orders 的索引/约束/四列，再按
+  依赖倒序 DROP 四表）⇒ down 后 catalog **逐字节**回到 at0022。
+- **`RequiredVersion` 已抬到 23**（0016 改了既有金额数据的**语义**——本二进制按 1e-9
   解读全部金额列，head<16 的库上读出来是 1/10000，资损级错误必须拦在启动门而不是运行期
   换算兜底；0017–0021 的组织面五条同样是请求路径/启动装配期真的读写的连续 expand；0022
-  只加一条 `temp_balances` 部分索引、不改语义 ⇒ **不抬水位**）。
-  `head<21` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
-  **`DBContract` 停在 13**：0014…0022 都是 0013 contract 之后的连续 expand ⇒
-  `DBContract=13 ≠ DBHead=22`，兼容判定 `db_contract == binary_contract` 不变。
-  head 快照是 `testdata/0022.catalog.txt`（上一版 head 快照 `0021.catalog.txt` 保留为
-  历史冻结）。**快照文件保留判据**（见上文第 2 条不变量：
+  只加一条 `temp_balances` 部分索引、不改语义 ⇒ **不抬水位**；**0023 抬到 23**：订阅四表与
+  orders 四列是 D2 起请求路径真的读写的结构，raw SQL 面无 ent 自动迁移兜底）。
+  `head<23` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
+  **`DBContract` 停在 13**：0014…0023 都是 0013 contract 之后的连续 expand ⇒
+  `DBContract=13 ≠ DBHead=23`，兼容判定 `db_contract == binary_contract` 不变。
+  `needsZeroInstances()` 仍 `{16}`（0023 是纯 DDL、无数据回填、不需要停机滚升）。
+  head 快照是 `testdata/0023.catalog.txt`（上一版 head 快照 `0022.catalog.txt` 与更早的
+  `0021.catalog.txt` 保留为历史冻结）。**快照文件保留判据**（见上文第 2 条不变量：
   只有「当前 head」与「曾随发布冻结的历史版本」各留一份）：0015 快照是历史冻结，
   0016 是纯数据迁移、快照与 0015 **逐字节相同**（两个都留——「相同」本身就是它的判据）；
   组织五条 0017–0020 尚未随任何发布冻结 ⇒ **不生成中间快照文件**，中间形状由
   `runner_pg_test.go` 的 `Up(Target:17..20)` 运行期捕获、down 链按捕获的形状比对
-  （0014 的中间形状同理，由 `Up(Target:14)` 捕获；0021 是上一版 head，中间形状由
-  `runner_pg_test.go` 的 `Up(Target:21)` 运行期捕获为 `at0021`，down 链比对的是该运行期
-  形状；`0021.catalog.txt` 不参与 down 链，它的逐字节锚是同段 `Snapshot("0021")` 的
+  （0014 的中间形状同理，由 `Up(Target:14)` 捕获；0021/0022 是历史 head，中间形状由
+  `runner_pg_test.go` 的 `Up(Target:21)`/`Up(Target:22)` 运行期捕获为 `at0021`/`at0022`，
+  down 链比对的是该运行期形状；`0021.catalog.txt`/`0022.catalog.txt` 不参与 down 链，
+  它们的逐字节锚是同段 `Snapshot("0021")`/`Snapshot("0022")` 的
   `want0021.Static == at0021.Static` 断言）。
 
 ## 迁移文本禁用构造（`migrate.go` 的 `forbiddenSQLPattern`）

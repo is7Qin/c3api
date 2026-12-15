@@ -146,6 +146,29 @@
   `TestProbeTokenExpiredProjection`——钉住 `ProbeTokenExpiredError` 的**分支形状**
   （只有 `siwc` 走自己那句；codex-oauth / codex-pat 与表外类型都落 codex 文案）与
   两句文案等长 47 字节这个前提（`ProbeRuleReasonMaxLen` 的最长一条口径）。
+- 2026-12（`subscription-schema` D1）：新增 `subscription.go`——订阅制的**词表 + 纯函数**，
+  也是周期数学/折算/派生状态的唯一实现（与 `probe.go`/`request_patch_headers.go` 同一条
+  「单一实现」纪律）：`AdvanceBoundary`（锚点网格：`days` 用 `time.Date` 归一化，`months`
+  先归一化 `(y,m)` 再按 `anchorDay` 钳制；`loc == nil` 按 UTC，返回恒 `.UTC()`）、
+  `ProrationBP`（判定顺序是契约：退化区间 → **整周期已过 → 0** → 未迟到/容差内 → 10000 →
+  公式；`sweep_interval_seconds` 无上限 ⇒ 容差可能 ≥ 周期，过期必须先生效）、
+  `GrantedUnits`（`q/r` 拆分防 int64 溢出，`bp>10000` 截断）、`ShouldSkipCycle`、
+  `EffectiveEnd`、`SubscriptionStatusOf`（五态，`canceled_at` 优先于一切）。
+  **无 IO / 无全局状态 / 时钟与容差由调用方传 / 无浮点**：`ProrationBP` 的四舍五入走
+  `math/bits` 的 128 位中间量——`time.Duration` 是纳秒，`period × 10000` 在超过
+  **10.6 天**的周期上就溢出 int64（比任何真实计费周期都短），所以不能直接乘。
+  词表常量（`PeriodKind*` / `SubscriptionStatus*` / `SubscriptionSource*` /
+  `SubscriptionCloseReason*` / `SubscriptionChangeKind*`）与迁移 0023 的 DB 值域 CHECK
+  必须同步；`subscription_events.action` 只有**形状** CHECK，词表由 D2 的 Go 常量收敛。
+  同时新增 4 个设置键常量（`SettingSubscription*`）并登记进 `DefaultSettings`：
+  `subscription.enabled`（switch，默认 false = 现状行为不变）、
+  `subscription.sweep_interval_seconds`（60，Min 10、无 Max）、
+  `subscription.events_retention_days`（365，Min 30）、`subscription.report_max_days`
+  （365，Min 1）；越界 400 由 `service.UpdateSetting` 从注册表 Min 派生（本切片不改
+  `service/setting.go`）。单测 `subscription_test.go` 钉 A1/A19 锚点网格全清单（含
+  `America/New_York` 跨 DST 的墙钟保持）、A20 金标准（**4516/5806**——设计 §17 A20 的
+  「bp≈4500」与 §7.2 的公式不自洽，按公式修正）与判定顺序、floor/溢出、五态边界、
+  以及固定 seed 的属性测试（严格单调、墙钟恒定、`bp ∈ [0,10000]`、`granted ≤ allowance`）。
 
 ## 验证
 
