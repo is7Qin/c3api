@@ -4458,6 +4458,42 @@ func (t *fakeTx) GetPendingOrderBySubscription(ctx context.Context, subID int64)
 	return pendingSubOrderLocked(t.orders, subID), nil
 }
 
+// subOrderForSlotLocked 同槽同段某状态的最早一张订阅单（镜像仓储的
+// `subscriptionSlotOrderSQL`：`ORDER BY id LIMIT 1`，只取最早一张）。
+func subOrderForSlotLocked(orders map[int64]*domain.Order, subID int64, cycle, segment int, status domain.OrderStatus) *domain.Order {
+	var best *domain.Order
+	for _, o := range orders {
+		if o.SubscriptionID == nil || *o.SubscriptionID != subID {
+			continue
+		}
+		if o.Kind != domain.OrderKindSubscription || o.Status != status {
+			continue
+		}
+		if o.CycleIndex == nil || *o.CycleIndex != cycle {
+			continue
+		}
+		if o.Segment == nil || *o.Segment != segment {
+			continue
+		}
+		if best == nil || o.ID < best.ID {
+			best = o
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	c := *best
+	return &c
+}
+
+func (t *fakeTx) GetPendingOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error) {
+	return subOrderForSlotLocked(t.orders, subID, cycle, segment, domain.OrderStatusPending), nil
+}
+
+func (t *fakeTx) GetPaidOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error) {
+	return subOrderForSlotLocked(t.orders, subID, cycle, segment, domain.OrderStatusPaid), nil
+}
+
 func (t *fakeTx) InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error {
 	e.ID = t.seq
 	t.seq++

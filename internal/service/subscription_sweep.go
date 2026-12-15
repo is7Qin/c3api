@@ -1,0 +1,1268 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package service
+
+// subscription_sweep.go 是订阅制的**生命周期 sweep worker**（任务 spec
+// `subscription-sweep` 切片 E2；设计 `subscription-plans` v14 §7.5/§9/§12）。
+//
+// 它每 tick 跑**一趟有界批**（`limit=200`，不循环到 0）的四个动作：
+//
+//	A 排期/已付首单到点开通   → issue(首槽) + `scheduled_activated`
+//	B 自动续费（余额/已付单/免单）→ issue(下一槽) + `renewed`
+//	C 到期 / 宽限用尽收口     → close(open, expire) + 显式 expired + `expired`
+//	D 弃单 pending 清理       → `CancelAbandonedPurchasePendings` + `checkout_abandoned`
+//
+// 下个 tick 继续上一批的剩余，因此单轮时长有界（≈ 4×200 个订阅事务），不会因为积压
+// 而无限拉长一轮（那会让 /ops 的 `last_success_unix_ms` 变成谎言，也让停机预算失效）。
+//
+// # 为什么 worker 在 `internal/service` 而不是 `internal/worker`
+//
+// 三个原语（`issueTx` / `closeCycleTx` / `recomputeStatusTx`）是**私有方法**，且它们
+// 的调用点必须与「发放/收口/状态派生」的单一实现同包才能保证「一份实现」（设计
+// §7.3 的「收口点唯一」）。把它们抽成接口再注入，只会让「谁在什么锁序下调用」变成
+// 运行期才知道的事；同包直调让锁序与调用点在一个文件里可读。
+// `importgraph` 允许 `internal/service → internal/worker`（邮件 worker 先例）。
+//
+// # 锁序（每个订阅一个事务，第一节永远是订阅行）
+//
+//	sweep 的订阅事务：`subscriptions`（`GetSubscriptionForUpdate` = 聚合根）
+//	                  → `subscription_cycles`（收口 / 发放）
+//	                  → `temp_balances`（收口读剩余额 / 发放新行）
+//	                  → `users`（续费条件扣款）
+//	                  → `subscriptions`（时间真值 / 状态 / 条款）
+//
+// 这与 `repository.go` 的 `SubscriptionTxStore` 注释里那条「严格序」（cycles →
+// temp → users → subscriptions）**不冲突**：sweep 先拿订阅行锁是**聚合根先锁**，
+// 它是履约分支之外的**第三处**（另两处在履约与升级），登记在
+// `internal/repository/AGENTS.md`。要点是**不反向锁既有行**：
+//   - 收口（cycles→temp）在扣款（users）**之前**（设计 §7.3/§7.5：「扣余额前必须先
+//     完成收口/作废」）；
+//   - 扣完 users 之后只 **INSERT 新行**（新周期 + 新授信）——新行不是反向锁（别的
+//     车道在提交前看不到它），与升级路径同款。
+//
+// 已知的**已接受残留**：sweep 持订阅行锁时 `MarkOrderPaidNoCode` 更新 `orders`，
+// 与履约分支的「锁订单 → 锁订阅」构成 (orders, subscriptions) ABBA ⇒ 偶发 40P01。
+// 处置是 `withSubscriptionWriteRetry`（40P01/55P03，总尝试 3 次）＋ 下一 tick 重试
+// （所有动作幂等）。这一条登记在 `internal/repository/AGENTS.md`。
+//
+// # 幂等（设计 §9 的清单在 sweep 侧如何落地）
+//
+//   - 发放：`subscription_cycles` 的 `UNIQUE (subscription_id, cycle_index, segment)` +
+//     `ON CONFLICT DO NOTHING`（`issueTx` 的三态 `issued|already|skipped`）；
+//   - 续费单：先 `GetPaidOrderForSlot` 再 `GetPendingOrderForSlot`，复用不重建；
+//   - 收口：`closeCycleTx` 的 `settled_at IS NULL` 谓词；
+//   - 状态：每订阅事务第一句就是行锁 + 事务内复核候选谓词（跨实例重复的防线是行锁，
+//     不是列表查询）；
+//   - 弃单清理：一条 `UPDATE … NOT EXISTS(有效未决单)`（谓词单源在 repository）。
+//
+// # 失效（每批一次，不每订阅一次）
+//
+// 订阅写路径的共同后果是「组资格 / 并发 floor 的输入变了」⇒ 必须置 `Keys` 位（设计
+// §10 第 15 条）。sweep 的批可能包含上百个订阅，逐订阅 `publish` 会把 NOTIFY 打爆，
+// 因此**每个动作批结束后合并发布一次**：`inv.Keys()`（本地立即生效）+ `publish{Users,
+// Keys}`（跨实例）。批内**部分订阅失败也照发**——成功的那部分已经改了库，漏发会让
+// 别的实例继续用陈旧权益（失败的那部分下一 tick 重试，届时成功会再发一次）。
+//
+// # 可观测性
+//
+// `Stats()` 返回 `SubscriptionSweepStats`（13 个 json 键，见 `openapi.yaml` 的
+// `WorkerStatus.stats` 字段清单）。**同步义务**：增删改字段必须同步
+// openapi 注释 + `web/src/locales/{en,zh}.ts` 的 `ops.stats.<键>` +
+// `locales.test.ts` 的 DYNAMIC_SENTINELS。
+//
+// 指标每轮算一次并缓存（spec §1.8）：查询失败**保留旧值** + Warn，绝不阻塞动作——
+// 面板值不是资金真值，收口/续费才是。
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/notify"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/storeerr"
+	"github.com/is7qin/c3api/internal/worker"
+	"github.com/is7qin/c3api/pkg/logx"
+)
+
+const (
+	// subscriptionSweepBatchLimit 单趟批量上限（spec §1.3：四个动作各一趟，limit=200）。
+	// 不是配置键：调大它会直接拉长单轮时长与停机预算。
+	subscriptionSweepBatchLimit = 200
+
+	// defaultSubscriptionSweepIntervalSeconds 动态间隔的回落值（与
+	// `domain` 的 settings 默认值同源：`subscription.sweep_interval_seconds` = 60）。
+	defaultSubscriptionSweepIntervalSeconds int64 = 60
+	// minSubscriptionSweepIntervalSeconds 动态间隔的下限（settings 注册表 Min=10；
+	// 库里若出现更小的脏值，这里兜住——否则 sweep 会退化成忙等）。
+	minSubscriptionSweepIntervalSeconds int64 = 10
+
+	// subscriptionSweepErrorMaxChars `last_error` 的最大长度：一轮可能有 200 个订阅
+	// 各自失败，把 200 条错误全部塞进 /ops 的 JSON 会让面板不可读（也放大响应体）。
+	subscriptionSweepErrorMaxChars = 300
+)
+
+// SubscriptionSweepStore 是 sweep 的**候选集与指标**窄端口（spec §4.1）。
+//
+// 方向固定：实现 → 契约。生产实现 = `*repository.Repository`（装配点见
+// `cmd/server/wiring_run.go` 的编译期断言）；`internal/service` 因此不需要把八条
+// 查询塞进 `Store` 复合面（那会让 service 的 fakeStore 多背八个空实现）。
+//
+// 这里**不**包含事务面方法：每订阅事务走 `w.svc.store.WithTx` +
+// `repository.TxStore`（同包直调私有原语，spec §1.1 明确不引入接口注入）。
+type SubscriptionSweepStore interface {
+	// ListSweepActivationIDs 动作 A 的候选（排期到点 / 已付首单未发放）。
+	ListSweepActivationIDs(ctx context.Context, now time.Time, limit int) ([]int64, error)
+	// ListSweepRenewalIDs 动作 B 的候选（auto_renew 到期；active 优先）。
+	ListSweepRenewalIDs(ctx context.Context, now time.Time, limit int) ([]int64, error)
+	// ListSweepExpiryIDs 动作 C 的候选（到期 / 宽限用尽）。
+	ListSweepExpiryIDs(ctx context.Context, now time.Time, limit int) ([]int64, error)
+	// ListSweepAbandonedUserIDs 动作 D 的候选（有陈旧 purchase-pending 行的用户）。
+	ListSweepAbandonedUserIDs(ctx context.Context, now time.Time, limit int) ([]int64, error)
+	// SubscriptionIssueLagSeconds 续费积压秒数（`auto_renew` 且已过期的最老期末）。
+	SubscriptionIssueLagSeconds(ctx context.Context, now time.Time) (int64, error)
+	// ReclaimBacklogRows 孤儿授信回收的积压行数（与回收语句同一谓词）。
+	ReclaimBacklogRows(ctx context.Context) (int64, error)
+	// RenewalPendingOrderCount 未决续费单数（`cycle_index > 0`，排除 checkout 首单）。
+	RenewalPendingOrderCount(ctx context.Context) (int64, error)
+	// WalletCreditAgeSeconds 在用授信的最大账龄秒数。
+	WalletCreditAgeSeconds(ctx context.Context, now time.Time) (int64, error)
+}
+
+// SweepResult 单轮四动作的计数（`SweepOnce` 的返回值；Stats 的累计源）。
+type SweepResult struct {
+	// Activated 动作 A 本次真正发放的订阅数。
+	Activated int64
+	// Renewed 动作 B 本次成功续发（含 paid 单补发 / 余额扣款 / admin 免单）的订阅数。
+	Renewed int64
+	// Expired 动作 C 收口为 expired 的订阅数（含动作 B 的整周期滞后路径）。
+	Expired int64
+	// Insufficient 动作 B 因余额不足留下 pending 单的订阅数。
+	Insufficient int64
+	// Abandoned 动作 D 被置 canceled 的陈旧 pending 行数（行数，不是用户数）。
+	Abandoned int64
+	// Failures 本次失败的订阅动作数（每条已单独 Warn；不含被 ctx 取消的轮）。
+	Failures int64
+}
+
+// SubscriptionSweepStats `/ops/workers` 的 stats 快照（读侧无锁拷贝）。
+//
+// 计数一律**进程内累计**（重启归零）+ int64：与 `TempReclaimStats`/`FlusherStats`
+// 同一口径。json 键是消费方契约（前端 `ops.stats.<键>` 与 openapi 字段清单按此对齐）。
+type SubscriptionSweepStats struct {
+	// Runs 已执行的 sweep 轮数（含失败轮与被 ctx 取消中断的轮）。
+	Runs int64 `json:"runs"`
+	// Failures 累计失败的订阅动作数（含四条候选查询本身的失败）。
+	Failures int64 `json:"failures"`
+	// Renewed 累计成功续发数。
+	Renewed int64 `json:"renewed"`
+	// Expired 累计收口为 expired 的订阅数。
+	Expired int64 `json:"expired"`
+	// Activated 累计首次发放数（排期到点 / 已付首单补发）。
+	Activated int64 `json:"activated"`
+	// Insufficient 累计「余额不足 ⇒ 订单留 pending」次数。
+	Insufficient int64 `json:"insufficient"`
+	// Abandoned 累计清理的陈旧 pending 行数。
+	Abandoned int64 `json:"abandoned"`
+	// LastSuccessUnixMs 最近一次**整轮无错**的时刻（毫秒）；0 = 从未成功。
+	LastSuccessUnixMs int64 `json:"last_success_unix_ms"`
+	// LastError 最近一次失败的错误文本（成功轮**保留**最后一条，便于事后排查；
+	// 只含仓储包装错误，不含 SQL/参数；超长截断）。空 = 从未失败（omitempty）。
+	LastError string `json:"last_error,omitempty"`
+	// IssueLagSeconds 续费积压秒数（`auto_renew AND canceled_at IS NULL AND
+	// period_end < now` 的最大差值；0 = 无积压）。查询失败保留旧值。
+	IssueLagSeconds int64 `json:"issue_lag_seconds"`
+	// ReclaimBacklogRows 孤儿授信回收积压行数（与回收语句同一谓词）。
+	ReclaimBacklogRows int64 `json:"reclaim_backlog_rows"`
+	// RenewalPendingOrders 未决续费单数（`cycle_index > 0`；排除 checkout 首单）。
+	RenewalPendingOrders int64 `json:"renewal_pending_orders"`
+	// WalletCreditAgeSeconds 在用授信的最大账龄秒数（0 = 没有在用授信）。
+	WalletCreditAgeSeconds int64 `json:"wallet_credit_age_seconds"`
+}
+
+// SubscriptionSweepWorker 订阅生命周期 sweep 循环（Name="subscription-sweep"）。
+//
+// 零值安全：`&SubscriptionSweepWorker{}` 的 `Name/Stats/Close` 均不 panic，
+// `Start` 返回「未配置」错误（不启动空转循环）。构造请用
+// `NewSubscriptionSweepWorker`。
+type SubscriptionSweepWorker struct {
+	svc   *Service
+	store SubscriptionSweepStore
+	log   *logx.Logger
+	// now/wait 可注入（测试）：now 固定时间基准（边界数学确定性），wait 替代真实
+	// timer（测试免等真实时间）。默认实现见 `sweepWait`/`time.Now`。
+	now  func() time.Time
+	wait func(ctx context.Context, d time.Duration) error
+
+	started  atomic.Bool
+	loopDone <-chan struct{}
+
+	// statsMu/stats 观测面：低频写、读侧拷贝（与 TempReclaimStats 同款，不用
+	// atomic 多连击，避免「计数与 last_success 不同帧」的撕裂观测）。
+	statsMu sync.Mutex
+	stats   SubscriptionSweepStats
+}
+
+// NewSubscriptionSweepWorker 构造 sweep worker。
+//
+// `svc` 提供事务载体与三个私有原语（issue/close/recompute），`store` 提供候选集与
+// 指标查询；两者都由组合根注入（生产 = `svc` + `*repository.Repository`）。
+func NewSubscriptionSweepWorker(svc *Service, store SubscriptionSweepStore, log *logx.Logger) *SubscriptionSweepWorker {
+	return &SubscriptionSweepWorker{svc: svc, store: store, log: log, now: time.Now, wait: sweepWait}
+}
+
+// Name worker.Worker 契约（装配期槽名是 `subscriptionSweep`，运维面/日志名是
+// `subscription-sweep`——两者刻意不同：槽名是注册序的格，Name 是稳定标识）。
+func (w *SubscriptionSweepWorker) Name() string { return "subscription-sweep" }
+
+// Start 非阻塞启动 sweep 循环（首轮在循环体内立即执行，不等第一个 tick）。
+// 运行中重复 Start 返回错误（照 `TempReclaimWorker`：`started` 由 Close 复位，
+// Close 之后可再次 Start）。
+func (w *SubscriptionSweepWorker) Start(ctx context.Context) error {
+	if w == nil {
+		return fmt.Errorf("subscription sweep worker: nil receiver")
+	}
+	if w.svc == nil || w.store == nil {
+		return fmt.Errorf("subscription sweep worker: not configured (service/store missing)")
+	}
+	if !w.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("subscription sweep worker: already started")
+	}
+	w.loopDone = worker.GoLoop(ctx, w.Name(), w.log, w.loop)
+	return nil
+}
+
+// loop 周期循环：**每轮结束按 settings 现读间隔重臂 timer**（照 `pricing/worker.go`
+// 的 cronLoop：settings 快照读，无热加载通道 ⇒ 变更在下一轮生效）。
+//
+// 为什么不用固定 Ticker：`subscription.sweep_interval_seconds` 是运行时设置，改它
+// 必须在下一次重臂时生效（否则要重启进程）；而 Ticker 的周期是构造期常量。
+func (w *SubscriptionSweepWorker) loop(ctx context.Context) {
+	for {
+		w.sweep(ctx)
+		if err := w.wait(ctx, w.interval()); err != nil {
+			return // ctx 取消（优雅退出）
+		}
+	}
+}
+
+// interval 现读设置里的 sweep 间隔（缺省 60s，下限 10s）。
+//
+// `settingIntOr` 已把「缺失/0」落回 fallback；这里再夹一次下限，是因为 settings 注册
+// 表的 `Min` 只拦 HTTP 写入——库里若有更小的历史脏值，sweep 会退化成忙等。
+func (w *SubscriptionSweepWorker) interval() time.Duration {
+	secs := defaultSubscriptionSweepIntervalSeconds
+	if w != nil && w.svc != nil {
+		secs = w.svc.settingIntOr(domain.SettingSubscriptionSweepIntervalSeconds,
+			defaultSubscriptionSweepIntervalSeconds)
+	}
+	if secs < minSubscriptionSweepIntervalSeconds {
+		secs = minSubscriptionSweepIntervalSeconds
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// sweepWait 默认等待：timer 到点返回 nil；ctx 取消返回 ctx.Err()。
+func sweepWait(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// sweep 一轮：跑四个动作 + 刷新一次指标 + 记账。
+//
+// 记账语义（与 `TempReclaimWorker` 对齐）：
+//   - ctx 取消打断的轮：`runs++`，**既不计失败也不计成功**、不写 `last_error`、
+//     不推进 `last_success`（停机取消不是业务失败）；
+//   - 有错（任一步查询失败 / 任一订阅动作失败）：`failures` 累加 + 写 `last_error`；
+//   - 整轮无错：推进 `last_success_unix_ms`。
+func (w *SubscriptionSweepWorker) sweep(ctx context.Context) {
+	now := w.currentTime()
+	res, runErr := w.SweepOnce(ctx, now)
+	canceled := ctx.Err() != nil ||
+		(runErr != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)))
+
+	// 被 ctx 取消的轮不刷指标：停机时的查询只会失败并留下 4 条无谓 Warn。
+	var metrics sweepMetrics
+	if !canceled {
+		metrics = w.readMetrics(ctx, now)
+	}
+
+	w.statsMu.Lock()
+	w.stats.Runs++
+	w.stats.Failures += res.Failures
+	w.stats.Renewed += res.Renewed
+	w.stats.Expired += res.Expired
+	w.stats.Activated += res.Activated
+	w.stats.Insufficient += res.Insufficient
+	w.stats.Abandoned += res.Abandoned
+	if metrics.issueLagOK {
+		w.stats.IssueLagSeconds = metrics.issueLag
+	}
+	if metrics.reclaimOK {
+		w.stats.ReclaimBacklogRows = metrics.reclaim
+	}
+	if metrics.renewalOrdersOK {
+		w.stats.RenewalPendingOrders = metrics.renewalOrders
+	}
+	if metrics.walletAgeOK {
+		w.stats.WalletCreditAgeSeconds = metrics.walletAge
+	}
+	switch {
+	case runErr != nil && !canceled:
+		w.stats.LastError = sweepErrorText(runErr)
+	case runErr == nil:
+		w.stats.LastSuccessUnixMs = w.currentTime().UnixMilli()
+	}
+	w.statsMu.Unlock()
+
+	if runErr != nil && !canceled {
+		w.warn("subscription sweep round failed; retrying next tick", logx.Error(runErr))
+		return
+	}
+	if res.Activated+res.Renewed+res.Expired+res.Insufficient+res.Abandoned > 0 {
+		w.info("subscription sweep round",
+			logx.Int64("activated", res.Activated), logx.Int64("renewed", res.Renewed),
+			logx.Int64("expired", res.Expired), logx.Int64("insufficient", res.Insufficient),
+			logx.Int64("abandoned", res.Abandoned))
+	}
+}
+
+// sweepMetrics 一次指标快照（每字段独立 ok：单条失败只保留该字段旧值）。
+type sweepMetrics struct {
+	issueLag        int64
+	issueLagOK      bool
+	reclaim         int64
+	reclaimOK       bool
+	renewalOrders   int64
+	renewalOrdersOK bool
+	walletAge       int64
+	walletAgeOK     bool
+}
+
+// readMetrics 每轮读一次四条指标（spec §1.8：查询失败保留旧值 + Warn，不阻塞动作）。
+func (w *SubscriptionSweepWorker) readMetrics(ctx context.Context, now time.Time) sweepMetrics {
+	var m sweepMetrics
+	if w == nil || w.store == nil {
+		return m
+	}
+	if v, err := w.store.SubscriptionIssueLagSeconds(ctx, now); err != nil {
+		w.warnMetric("issue_lag_seconds", err)
+	} else {
+		m.issueLag, m.issueLagOK = v, true
+	}
+	if v, err := w.store.ReclaimBacklogRows(ctx); err != nil {
+		w.warnMetric("reclaim_backlog_rows", err)
+	} else {
+		m.reclaim, m.reclaimOK = v, true
+	}
+	if v, err := w.store.RenewalPendingOrderCount(ctx); err != nil {
+		w.warnMetric("renewal_pending_orders", err)
+	} else {
+		m.renewalOrders, m.renewalOrdersOK = v, true
+	}
+	if v, err := w.store.WalletCreditAgeSeconds(ctx, now); err != nil {
+		w.warnMetric("wallet_credit_age_seconds", err)
+	} else {
+		m.walletAge, m.walletAgeOK = v, true
+	}
+	return m
+}
+
+// SweepOnce 执行**一趟**四动作有界批（A→B→C→D，各 `limit=200`），返回计数与合并错误。
+//
+// 语义（spec §1.3/§4.2）：
+//   - 每一步只查一次候选集、只处理这一批，**不循环到 0**（下个 tick 继续）；
+//   - 某一步的候选查询失败 ⇒ Warn + 继续下一步（`returned error` 里带上）；
+//   - 单个订阅失败 ⇒ Warn + `Failures++` + 继续同批的下一个；
+//   - 返回值只在「整轮无错」时为 nil（被 ctx 取消时返回 `context.Canceled`）。
+func (w *SubscriptionSweepWorker) SweepOnce(ctx context.Context, now time.Time) (SweepResult, error) {
+	var res SweepResult
+	if w == nil || w.svc == nil || w.store == nil {
+		return res, fmt.Errorf("subscription sweep worker: not configured (service/store missing)")
+	}
+	now = now.UTC()
+	var errs []error
+
+	// --- A 排期/已付首单到点开通 ---
+	ids, err := w.store.ListSweepActivationIDs(ctx, now, subscriptionSweepBatchLimit)
+	if err != nil {
+		w.warn("subscription sweep: list activation candidates failed", logx.Error(err))
+		res.Failures++
+		errs = append(errs, err)
+	} else {
+		changed := int64(0)
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				return res, errors.Join(append(errs, ctx.Err())...)
+			}
+			outcome, actErr := w.activateOne(ctx, id, now)
+			switch {
+			case sweepIsGone(actErr):
+				// 候选与锁之间行被删/被别的实例处理：不是失败。
+			case actErr != nil:
+				// spec §4.2：**该订阅** Warn + failure++，然后继续同批的下一个。
+				w.warn("subscription sweep: activation failed", logx.String("lane", "issue"),
+					logx.Int64("subscription_id", id), logx.Error(actErr))
+				res.Failures++
+				errs = append(errs, fmt.Errorf("activate subscription %d: %w", id, actErr))
+			case outcome == sweepActivateIssued:
+				res.Activated++
+				changed++
+			case outcome == sweepActivateExpired:
+				res.Expired++
+				changed++
+			}
+		}
+		w.publishBatch(ctx, changed)
+	}
+
+	// --- B 自动续费 ---
+	ids, err = w.store.ListSweepRenewalIDs(ctx, now, subscriptionSweepBatchLimit)
+	if err != nil {
+		w.warn("subscription sweep: list renewal candidates failed", logx.Error(err))
+		res.Failures++
+		errs = append(errs, err)
+	} else {
+		changed := int64(0)
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				return res, errors.Join(append(errs, ctx.Err())...)
+			}
+			outcome, renewErr := w.renewOne(ctx, id, now)
+			switch {
+			case sweepIsGone(renewErr):
+			case renewErr != nil:
+				w.warn("subscription sweep: renewal failed", logx.String("lane", "renew"),
+					logx.Int64("subscription_id", id), logx.Error(renewErr))
+				res.Failures++
+				errs = append(errs, fmt.Errorf("renew subscription %d: %w", id, renewErr))
+			default:
+				switch outcome {
+				case sweepRenewed:
+					res.Renewed++
+					changed++
+				case sweepInsufficient:
+					res.Insufficient++
+					changed++ // 订单/状态变了 ⇒ 权益输入可能变（grace）
+				case sweepRenewExpired:
+					res.Expired++
+					changed++
+				}
+			}
+		}
+		w.publishBatch(ctx, changed)
+	}
+
+	// --- C 到期 / 宽限用尽 ---
+	ids, err = w.store.ListSweepExpiryIDs(ctx, now, subscriptionSweepBatchLimit)
+	if err != nil {
+		w.warn("subscription sweep: list expiry candidates failed", logx.Error(err))
+		res.Failures++
+		errs = append(errs, err)
+	} else {
+		changed := int64(0)
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				return res, errors.Join(append(errs, ctx.Err())...)
+			}
+			ok, expErr := w.expireOne(ctx, id, now)
+			switch {
+			case sweepIsGone(expErr):
+			case expErr != nil:
+				w.warn("subscription sweep: expiry failed", logx.String("lane", "expire"),
+					logx.Int64("subscription_id", id), logx.Error(expErr))
+				res.Failures++
+				errs = append(errs, fmt.Errorf("expire subscription %d: %w", id, expErr))
+			case ok:
+				res.Expired++
+				changed++
+			}
+		}
+		w.publishBatch(ctx, changed)
+	}
+
+	// --- D 弃单 pending 清理 ---
+	users, err := w.store.ListSweepAbandonedUserIDs(ctx, now, subscriptionSweepBatchLimit)
+	if err != nil {
+		w.warn("subscription sweep: list abandoned candidates failed", logx.Error(err))
+		res.Failures++
+		errs = append(errs, err)
+	} else {
+		changed := int64(0)
+		for _, userID := range users {
+			if ctx.Err() != nil {
+				return res, errors.Join(append(errs, ctx.Err())...)
+			}
+			n, cleanupErr := w.cleanupAbandoned(ctx, userID)
+			switch {
+			case sweepIsGone(cleanupErr):
+			case cleanupErr != nil:
+				w.warn("subscription sweep: abandoned cleanup failed", logx.String("lane", "reclaim"),
+					logx.Int64("user_id", userID), logx.Error(cleanupErr))
+				res.Failures++
+				errs = append(errs, fmt.Errorf("clean abandoned pendings for user %d: %w", userID, cleanupErr))
+			default:
+				res.Abandoned += n
+				changed += n
+			}
+		}
+		w.publishBatch(ctx, changed)
+	}
+
+	if len(errs) == 0 {
+		return res, nil
+	}
+	return res, errors.Join(errs...)
+}
+
+// ---------- 动作 A：排期 / 已付首单开通 ----------
+
+// sweepActivateOutcome 动作 A 的单订阅结局。
+type sweepActivateOutcome int
+
+const (
+	// sweepActivateNone 本事务无事可做（未到点 / 已发放 / 无已付单等）。
+	sweepActivateNone sweepActivateOutcome = iota
+	// sweepActivateIssued 首次发放成功。
+	sweepActivateIssued
+	// sweepActivateExpired 首期整期已过 ⇒ 显式收口为 expired（lag 路径）。
+	//
+	// 它与 `Issued` 一样**改了库**，因此必须计入「本批有变更」（否则批级失效不发布，
+	// 别的实例会继续用陈旧权益）并且计入 /ops 的 `expired`。
+	sweepActivateExpired
+)
+
+// activateOne 在一个订阅事务里执行动作 A。
+func (w *SubscriptionSweepWorker) activateOne(ctx context.Context, subID int64, now time.Time) (sweepActivateOutcome, error) {
+	outcome := sweepActivateNone
+	err := w.subTx(ctx, func(tx repository.TxStore) error {
+		outcome = sweepActivateNone
+		sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
+		if err != nil {
+			return err
+		}
+		// 事务内复核（跨实例重复的唯一防线：列表查询与本事务之间行可能已变）。
+		if !sweepActivationCandidate(sub, now) {
+			return nil
+		}
+		cycles, err := tx.ListCycles(ctx, sub.ID)
+		if err != nil {
+			return err
+		}
+		if len(cycles) > 0 {
+			return nil // 已有周期行 ⇒ 已发放（幂等）
+		}
+		// lag：整期已过 ⇒ **不发放**（设计 §7.2「整周期已过则不补发」）。
+		//
+		// 这里的边界就是 `issueTx` 会用的那一个：无周期行时 `cycleBoundary` 恒返回
+		// `(period_start, period_end)`，而建行时 `period_end = B_1`（由 `started_at`
+		// 唯一决定）⇒ `now >= period_end` 等价于「`B_1 <= now`」。
+		if !sub.PeriodEnd.After(now) {
+			if err := w.activationLagTx(ctx, tx, sub, now); err != nil {
+				return err
+			}
+			outcome = sweepActivateExpired
+			return nil
+		}
+		if sub.Source == domain.SubscriptionSourceAdmin {
+			// 管理员免单：首期 `charged_amount=0`（与 `CreateSubscription` 立即开通
+			// 那条路径逐字一致 ⇒ 排期到点与立即开通产出同样的周期行）。
+			issued, issueErr := w.svc.issueTx(ctx, tx, sub, 0, 0, nil, 0,
+				domain.SubscriptionActorWorker, 0, now)
+			if issueErr != nil {
+				return issueErr
+			}
+			switch issued {
+			case IssueOutcomeIssued:
+				if err := w.svc.insertEventTx(ctx, tx, sub.ID, 0,
+					domain.SubscriptionEventScheduledActivated, domain.SubscriptionActorWorker, 0,
+					map[string]any{"source": "admin", "charged_units": 0}); err != nil {
+					return err
+				}
+				outcome = sweepActivateIssued
+			case IssueOutcomeSkipped:
+				// 折算为 0 / 折算不足（`issueTx` 已写 `cycle_skipped`）：这一期没有东西
+				// 可发 ⇒ **不得**记成 `scheduled_activated`（那会让 /ops 的 activated 撒谎）。
+				return nil
+			}
+			return nil
+		}
+		// 采购行：必须有**同槽 paid 未发放**的订单（候选谓词只保证「同用户有已付单」）。
+		paid, err := tx.GetPaidOrderForSlot(ctx, sub.ID, 0, 0)
+		if err != nil {
+			return err
+		}
+		if paid == nil {
+			return nil // 已付单被别的实例用掉了（或槽号不是 0/0）⇒ 下一 tick 再看
+		}
+		if paid.UserID != sub.UserID {
+			// 跨用户脏数据（A 的订阅挂着 B 的订单）：不发放，留给人工（与履约分支
+			// `fulfillSubscriptionTx` 的 user_mismatch 处置同款）。
+			return w.mismatchTx(ctx, tx, sub, paid, 0,
+				domain.SubscriptionActorWorker, 0)
+		}
+		sub.Price = paid.CreditMilli // A24：`cycles.price` 记录本期实收价
+		issued, issueErr := w.svc.issueTx(ctx, tx, sub, 0, 0, &paid.ID, paid.CreditMilli,
+			domain.SubscriptionActorWorker, 0, now)
+		if issueErr != nil {
+			return issueErr
+		}
+		if err := tx.BackfillOrderSubscription(ctx, paid.ID, sub.ID); err != nil {
+			return err
+		}
+		switch issued {
+		case IssueOutcomeIssued:
+			if err := w.svc.insertEventTx(ctx, tx, sub.ID, 0,
+				domain.SubscriptionEventScheduledActivated, domain.SubscriptionActorWorker, 0,
+				map[string]any{
+					"source": "purchase", "order_id": paid.ID,
+					"charged_units": paid.CreditMilli,
+				}); err != nil {
+				return err
+			}
+			outcome = sweepActivateIssued
+		case IssueOutcomeSkipped:
+			// 付了钱但这一期折算为 0（`issueTx` 已写 `cycle_skipped`）：钱已到账、
+			// 授信没发 ⇒ 必须留一条人工处置痕迹。
+			return w.svc.insertEventTx(ctx, tx, sub.ID, 0,
+				domain.SubscriptionEventLatePaymentManual, domain.SubscriptionActorWorker, 0,
+				map[string]any{"reason": "first_period_prorated_to_zero", "order_id": paid.ID})
+		}
+		return nil
+	})
+	return outcome, err
+}
+
+// activationLagTx 动作 A 的滞后收口：**不**发放、**不**建单，直接把行显式置 expired。
+//
+// 为什么是 `UpdateSubscriptionStatus` 而不是 `recomputeStatusTx`：派生式对
+// `auto_renew=true && grace_days>0` 的行会落 `grace`（`period_end + grace` 之内），
+// 于是 A 的下个 tick 会再次命中同一行、B 也会命中——每 tick 写一遍事件。这里的语义
+// 是「首期整期已过 ⇒ 这行没有可发放的周期」，终态只能是 expired（spec §1.4 M3）。
+func (w *SubscriptionSweepWorker) activationLagTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, now time.Time) error {
+	paid, err := tx.GetPaidOrderForSlot(ctx, sub.ID, 0, 0)
+	if err != nil {
+		return err
+	}
+	if paid != nil {
+		if err := w.svc.insertEventTx(ctx, tx, sub.ID, 0,
+			domain.SubscriptionEventLatePaymentManual, domain.SubscriptionActorWorker, 0,
+			map[string]any{"reason": "activation_lag", "order_id": paid.ID}); err != nil {
+			return err
+		}
+	}
+	if err := tx.UpdateSubscriptionStatus(ctx, sub.ID, domain.SubscriptionStatusExpired); err != nil {
+		return err
+	}
+	sub.Status = domain.SubscriptionStatusExpired
+	return w.svc.insertEventTx(ctx, tx, sub.ID, 0,
+		domain.SubscriptionEventCycleSkipped, domain.SubscriptionActorWorker, 0,
+		map[string]any{"reason": "activation_lag"})
+}
+
+// sweepActivationCandidate 动作 A 的事务内复核（与 repository 的候选谓词同义，
+// **paid 单那一半**在事务里单独查——它需要一个 `FOR UPDATE` 之后的同连接读）。
+func sweepActivationCandidate(sub *domain.Subscription, now time.Time) bool {
+	if sub == nil {
+		return false
+	}
+	if sub.CanceledAt != nil {
+		return false
+	}
+	if sub.Status == domain.SubscriptionStatusExpired || sub.Status == domain.SubscriptionStatusCanceled {
+		return false
+	}
+	return !sub.StartedAt.After(now)
+}
+
+// ---------- 动作 B：自动续费 ----------
+
+// sweepRenewOutcome 动作 B 的单订阅结局。
+type sweepRenewOutcome int
+
+const (
+	// sweepRenewNone 本事务无事可做（已终态 / 未到点 / 交给动作 C 收口等）。
+	sweepRenewNone sweepRenewOutcome = iota
+	// sweepRenewed 成功续发（新周期已建）。
+	sweepRenewed
+	// sweepInsufficient 余额不足：订单留 pending，状态按宽限规则落 grace/expired。
+	sweepInsufficient
+	// sweepRenewExpired 整周期已过（lag）⇒ 不续费只收口。
+	sweepRenewExpired
+)
+
+// renewOne 在一个订阅事务里执行动作 B（顺序照 spec §1.5 钉死：先判 lag，再进
+// paid 单 / 扣款 / grace 三分支）。
+func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now time.Time) (sweepRenewOutcome, error) {
+	outcome := sweepRenewNone
+	err := w.subTx(ctx, func(tx repository.TxStore) error {
+		outcome = sweepRenewNone
+		sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
+		if err != nil {
+			return err
+		}
+		if !sweepRenewalCandidate(sub, now) {
+			return nil
+		}
+		// 派生状态复核（与 `recomputeStatusTx` 同一份判据）：只挡 `canceled`。
+		//
+		// **不能**在这里要求派生状态 ∈ {active, grace}：`grace_days=0` 的订阅在
+		// `period_end` 那一刻派生就是 `expired`，那样会把「grace_days=0 的默认套餐」
+		// 的自动续费整体关掉（spec §1.5 的 C 修复）。宽限用尽由下面的 (iii) 分支
+		// 跳过——那是另一条判据（`grace_days>0 && now >= period_end+grace`）。
+		st := domain.EffectiveSubscriptionStatus(sub.Status, sub.Source, sub.StartedAt,
+			sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt, now)
+		if st == domain.SubscriptionStatusCanceled {
+			return nil
+		}
+		cycles, err := tx.ListCycles(ctx, sub.ID)
+		if err != nil {
+			return err
+		}
+		if len(cycles) == 0 {
+			return nil // 候选谓词要求 EXISTS(cycle)；留动作 A
+		}
+		next := nextIssueSlot(cycles)
+		nextBoundary, err := w.svc.nextBoundary(sub)
+		if err != nil {
+			return err
+		}
+		// ① lag：下一整周期已过（`B_{k+2} <= now`）⇒ 不续费、不扣款、不补发（A21）。
+		if !nextBoundary.After(now) {
+			outcome = sweepRenewExpired
+			return w.renewalLagTx(ctx, tx, sub, next)
+		}
+		// ② 同槽已付未发放单 ⇒ **无条件补发**（不扣款、不建单）。
+		paid, err := tx.GetPaidOrderForSlot(ctx, sub.ID, next, 0)
+		if err != nil {
+			return err
+		}
+		if paid != nil {
+			if paid.UserID != sub.UserID {
+				return w.mismatchTx(ctx, tx, sub, paid, next,
+					domain.SubscriptionActorWorker, 0)
+			}
+			outcome, err = w.renewFromPaidOrderTx(ctx, tx, sub, next, paid, now)
+			return err
+		}
+		// ③ 宽限用尽 ⇒ 不尝试（由动作 C 收口）。
+		if sub.GraceDays > 0 && !now.Before(domain.EffectiveEnd(sub.PeriodEnd, true, sub.GraceDays)) {
+			return nil
+		}
+		// ④ 尝试续费：admin 免单，purchase 走余额条件扣款。
+		if sub.Source == domain.SubscriptionSourceAdmin {
+			outcome, err = w.renewFreeTx(ctx, tx, sub, next, now)
+			return err
+		}
+		outcome, err = w.renewWithBalanceTx(ctx, tx, sub, next, now)
+		return err
+	})
+	return outcome, err
+}
+
+// sweepRenewalCandidate 动作 B 的事务内复核（与 repository 的候选谓词同义）。
+func sweepRenewalCandidate(sub *domain.Subscription, now time.Time) bool {
+	if sub == nil {
+		return false
+	}
+	if sub.CanceledAt != nil || !sub.AutoRenew {
+		return false
+	}
+	if sub.PeriodEnd.After(now) {
+		return false
+	}
+	return sub.Status == domain.SubscriptionStatusActive || sub.Status == domain.SubscriptionStatusGrace
+}
+
+// renewalLagTx 动作 B 的滞后收口（整周期已过）：
+//
+//	paid 单存在 ⇒ 保持 paid + `late_payment_manual`（人工处置）
+//	close(open, expire) → 显式 expired → `cycle_skipped(renewal_lag)` → `expired(renewal_lag)`
+//
+// 与动作 A 同理，**不能**用 `recomputeStatusTx` 落状态（grace 会把它留在 grace 里，
+// 于是每 tick 重来一次，事件表被写爆）。
+func (w *SubscriptionSweepWorker) renewalLagTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int) error {
+	paid, err := tx.GetPaidOrderForSlot(ctx, sub.ID, next, 0)
+	if err != nil {
+		return err
+	}
+	if paid != nil {
+		if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
+			domain.SubscriptionEventLatePaymentManual, domain.SubscriptionActorWorker, 0,
+			map[string]any{"reason": "renewal_lag", "order_id": paid.ID}); err != nil {
+			return err
+		}
+	}
+	open, err := w.svc.lockOpenCycle(ctx, tx, sub.ID)
+	if err != nil {
+		return err
+	}
+	if _, err := w.svc.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); err != nil {
+		return err
+	}
+	if err := tx.UpdateSubscriptionStatus(ctx, sub.ID, domain.SubscriptionStatusExpired); err != nil {
+		return err
+	}
+	sub.Status = domain.SubscriptionStatusExpired
+	if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
+		domain.SubscriptionEventCycleSkipped, domain.SubscriptionActorWorker, 0,
+		map[string]any{"reason": "renewal_lag"}); err != nil {
+		return err
+	}
+	return w.svc.insertEventTx(ctx, tx, sub.ID, next,
+		domain.SubscriptionEventExpired, domain.SubscriptionActorWorker, 0,
+		map[string]any{"reason": "renewal_lag"})
+}
+
+// renewFromPaidOrderTx 动作 B 的「已付未发放」分支：不扣款、不建单，只补发。
+//
+// 钱在支付回调那一刻就落定了（`orders.status='paid'`，或提前付款只置 paid 等边界），
+// 这里再扣一次就是**双扣**（E2-3 的核心判据）。
+func (w *SubscriptionSweepWorker) renewFromPaidOrderTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int, paid *domain.Order, now time.Time) (sweepRenewOutcome, error) {
+	open, err := w.svc.lockOpenCycle(ctx, tx, sub.ID)
+	if err != nil {
+		return sweepRenewNone, err
+	}
+	if _, err := w.svc.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); err != nil {
+		return sweepRenewNone, err
+	}
+	sub.Price = paid.CreditMilli // A24：`cycles.price` 记录本期实收价
+	outcome, err := w.svc.issueTx(ctx, tx, sub, next, 0, &paid.ID, paid.CreditMilli,
+		domain.SubscriptionActorWorker, 0, now)
+	if err != nil {
+		return sweepRenewNone, err
+	}
+	if err := tx.BackfillOrderSubscription(ctx, paid.ID, sub.ID); err != nil {
+		return sweepRenewNone, err
+	}
+	switch outcome {
+	case IssueOutcomeIssued:
+		if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
+			domain.SubscriptionEventRenewed, domain.SubscriptionActorWorker, 0,
+			map[string]any{
+				"source": "paid_order", "order_id": paid.ID,
+				"charged_units": paid.CreditMilli,
+			}); err != nil {
+			return sweepRenewNone, err
+		}
+		return sweepRenewed, nil
+	case IssueOutcomeAlready:
+		// 该槽已被别的路径发放（并发）：钱已收，人工处置（不二次发放）。
+		return sweepRenewNone, w.svc.insertEventTx(ctx, tx, sub.ID, next,
+			domain.SubscriptionEventDoublePay, domain.SubscriptionActorWorker, 0,
+			map[string]any{"reason": "slot_taken", "order_id": paid.ID})
+	default:
+		// 折算为 0 ⇒ 钱已收但这一期没有授信可发（`issueTx` 已写 `cycle_skipped`）。
+		return sweepRenewNone, w.svc.insertEventTx(ctx, tx, sub.ID, next,
+			domain.SubscriptionEventLatePaymentManual, domain.SubscriptionActorWorker, 0,
+			map[string]any{"reason": "prorated_to_zero", "order_id": paid.ID})
+	}
+}
+
+// renewalPrice 续费价（设计 D6）：`renew_at_current_price && plan 未软删` ⇒ `plan.price`，
+// 否则 `subscriptions.price`（成交锁定价）。plan 软删 ⇒ 一律回落锁定价（不让软删目录
+// 影响扣款）。
+func (w *SubscriptionSweepWorker) renewalPrice(ctx context.Context, sub *domain.Subscription) (int64, error) {
+	if sub.Price <= 0 {
+		return 0, fmt.Errorf("%w: subscription %d has no price", domain.ErrInternal, sub.ID)
+	}
+	plan, err := w.svc.store.GetPlan(ctx, sub.PlanID)
+	if err != nil {
+		if sweepIsGone(err) {
+			// 套餐行已消失（历史脏数据）：用成交锁定价继续续费，绝不让续费因为目录缺失
+			// 而每 tick 失败（那会让整个自动续费面停摆）。
+			return sub.Price, nil
+		}
+		return 0, err
+	}
+	if plan.RenewAtCurrentPrice && plan.DeletedAt == nil {
+		return plan.Price, nil
+	}
+	return sub.Price, nil
+}
+
+// renewFreeTx 动作 B 的 admin 免单续发：不建订单、`charged_amount=0`。
+//
+// `sub.Price` 在调用 `issueTx` 前置为实收价（0）——`issueTx` 用它写 `cycles.price`
+// （A24「记录实收价」），**不落库** `subscriptions.price`。
+func (w *SubscriptionSweepWorker) renewFreeTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int, now time.Time) (sweepRenewOutcome, error) {
+	open, err := w.svc.lockOpenCycle(ctx, tx, sub.ID)
+	if err != nil {
+		return sweepRenewNone, err
+	}
+	if _, err := w.svc.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); err != nil {
+		return sweepRenewNone, err
+	}
+	sub.Price = 0
+	outcome, err := w.svc.issueTx(ctx, tx, sub, next, 0, nil, 0,
+		domain.SubscriptionActorWorker, 0, now)
+	if err != nil {
+		return sweepRenewNone, err
+	}
+	if outcome != IssueOutcomeIssued {
+		// already/skipped：`already` = 并发补发；`skipped` 已由 issueTx 写事件。
+		return sweepRenewNone, nil
+	}
+	if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
+		domain.SubscriptionEventRenewed, domain.SubscriptionActorWorker, 0,
+		map[string]any{"source": "admin", "charged_units": 0}); err != nil {
+		return sweepRenewNone, err
+	}
+	return sweepRenewed, nil
+}
+
+// renewWithBalanceTx 动作 B 的采购续费：复用/新建 pending 单 → 条件扣款 →
+// 成功则置 paid + 流水 + 收口 + 发放；失败则订单留 pending + 重算状态。
+//
+// 锁序（设计 §7.3/§7.5）：**先收口**（cycles→temp）**再扣款**（users），最后才
+// INSERT 新周期/新授信行（新行不构成反向锁）。
+func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int, now time.Time) (sweepRenewOutcome, error) {
+	price, err := w.renewalPrice(ctx, sub)
+	if err != nil {
+		return sweepRenewNone, err
+	}
+	// 先看有没有既存 pending 单：有则**以其金额为准**复用（不重算价格，F11）。
+	ord, err := tx.GetPendingOrderForSlot(ctx, sub.ID, next, 0)
+	if err != nil {
+		return sweepRenewNone, err
+	}
+	newOrder := false
+	if ord == nil {
+		outTradeNo, err := randomOrderNo(now)
+		if err != nil {
+			return sweepRenewNone, fmt.Errorf("%w: generate out_trade_no: %w", domain.ErrInternal, err)
+		}
+		ttl := w.svc.settingIntOr(domain.SettingOrderTTLMinutes, 30)
+		if ttl <= 0 {
+			ttl = 30
+		}
+		segment := 0
+		ord, err = tx.CreateSubscriptionOrder(ctx, &domain.Order{
+			OutTradeNo: outTradeNo, UserID: sub.UserID,
+			Provider: domain.ProviderName("balance"), AccountKey: "",
+			Status: domain.OrderStatusPending, CreditMilli: price,
+			PayMinor: price / domain.MoneyUnitsPerCent, Currency: "USD",
+			RateMicro: 1_000_000, PayType: "balance",
+			CreatedAt: now, ExpiresAt: now.Add(time.Duration(ttl) * time.Minute),
+			Kind: domain.OrderKindSubscription, SubscriptionID: &sub.ID,
+			CycleIndex: &next, Segment: &segment,
+		})
+		if err != nil {
+			return sweepRenewNone, err
+		}
+		newOrder = true
+	}
+	amount := ord.CreditMilli
+	// 收口上一期（锁序第一步）——扣款之前必须完成（设计 §7.5 第 3 条）。
+	open, err := w.svc.lockOpenCycle(ctx, tx, sub.ID)
+	if err != nil {
+		return sweepRenewNone, err
+	}
+	if _, err := w.svc.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); err != nil {
+		return sweepRenewNone, err
+	}
+	balanceAfter, ok, err := tx.DebitUserBalanceIfEnough(ctx, sub.UserID, amount)
+	if err != nil {
+		return sweepRenewNone, err
+	}
+	if !ok {
+		// 余额不足：订单留 pending（用户可用外部渠道支付），状态按派生规则落
+		// grace（`auto_renew && grace_days>0`）或 expired。**不产生负余额**。
+		if _, err := w.svc.recomputeStatusTx(ctx, tx, sub, now); err != nil {
+			return sweepRenewNone, err
+		}
+		if newOrder {
+			// `renewal_failed` **只在新建 pending 单时写一次**：复用单的每个 tick 都写
+			// 会让事件表被宽限期放大成噪音（spec §1.5）。
+			if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
+				domain.SubscriptionEventRenewalFailed, domain.SubscriptionActorWorker, 0,
+				map[string]any{
+					"reason": "insufficient_balance", "order_id": ord.ID,
+					"amount_units": amount,
+				}); err != nil {
+				return sweepRenewNone, err
+			}
+		}
+		return sweepInsufficient, nil
+	}
+	// 成功：置 paid + 余额流水 + 回填 + 发放。
+	if err := tx.MarkOrderPaidNoCode(ctx, ord.ID, "", nil); err != nil {
+		return sweepRenewNone, err
+	}
+	note := fmt.Sprintf("subscription #%d renewal", sub.ID)
+	if err := tx.CreateBalanceLog(ctx, &domain.BalanceLog{
+		UserID: sub.UserID, Amount: -amount, BalanceAfter: balanceAfter,
+		Source: domain.BalanceSourceSubscriptionCharge, OperatorID: 0, Note: &note,
+	}); err != nil {
+		return sweepRenewNone, err
+	}
+	if err := tx.BackfillOrderSubscription(ctx, ord.ID, sub.ID); err != nil {
+		return sweepRenewNone, err
+	}
+	sub.Price = amount // A24：`cycles.price` 记录本期实收价
+	outcome, err := w.svc.issueTx(ctx, tx, sub, next, 0, &ord.ID, amount,
+		domain.SubscriptionActorWorker, 0, now)
+	if err != nil {
+		return sweepRenewNone, err
+	}
+	switch outcome {
+	case IssueOutcomeIssued:
+		if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
+			domain.SubscriptionEventRenewed, domain.SubscriptionActorWorker, 0,
+			map[string]any{
+				"source": "balance", "order_id": ord.ID, "charged_units": amount,
+			}); err != nil {
+			return sweepRenewNone, err
+		}
+		return sweepRenewed, nil
+	case IssueOutcomeAlready:
+		return sweepRenewNone, w.svc.insertEventTx(ctx, tx, sub.ID, next,
+			domain.SubscriptionEventDoublePay, domain.SubscriptionActorWorker, 0,
+			map[string]any{"reason": "slot_taken", "order_id": ord.ID})
+	default:
+		return sweepRenewNone, w.svc.insertEventTx(ctx, tx, sub.ID, next,
+			domain.SubscriptionEventLatePaymentManual, domain.SubscriptionActorWorker, 0,
+			map[string]any{"reason": "prorated_to_zero", "order_id": ord.ID})
+	}
+}
+
+// ---------- 动作 C：到期 / 宽限用尽 ----------
+
+// expireOne 在一个订阅事务里执行动作 C（返回是否真的收口为 expired）。
+//
+// 顺序：锁订阅行 → 事务内复核 → 派生判据确认**此刻就是 expired** → close(open)
+// → recomputeStatusTx（落库，同一份判据）→ 事件 `expired`。
+//
+// 为什么先做一次纯函数派生再收口：`recomputeStatusTx` 会**写**状态；如果行其实还在
+// grace（例如另一个实例刚把 `auto_renew` 打开），先收口会把一个仍在宽限的周期
+// `settled_at` 打上并把 `unused_amount` 定死（报表快照永久错误）。纯派生判据是同一份
+// `domain.EffectiveSubscriptionStatus`，不是第二套逻辑。
+func (w *SubscriptionSweepWorker) expireOne(ctx context.Context, subID int64, now time.Time) (bool, error) {
+	expired := false
+	err := w.subTx(ctx, func(tx repository.TxStore) error {
+		expired = false
+		sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
+		if err != nil {
+			return err
+		}
+		if !sweepExpiryCandidate(sub, now) {
+			return nil
+		}
+		st := domain.EffectiveSubscriptionStatus(sub.Status, sub.Source, sub.StartedAt,
+			sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt, now)
+		if st != domain.SubscriptionStatusExpired {
+			return nil // 仍在 grace/active（竞态）⇒ 留给下一轮
+		}
+		open, err := w.svc.lockOpenCycle(ctx, tx, sub.ID)
+		if err != nil {
+			return err
+		}
+		if _, err := w.svc.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); err != nil {
+			return err
+		}
+		if _, err := w.svc.recomputeStatusTx(ctx, tx, sub, now); err != nil {
+			return err
+		}
+		reason := "period_end"
+		if sub.GraceDays > 0 && sub.AutoRenew {
+			reason = "grace_exhausted"
+		}
+		if err := w.svc.insertEventTx(ctx, tx, sub.ID, -1,
+			domain.SubscriptionEventExpired, domain.SubscriptionActorWorker, 0,
+			map[string]any{"reason": reason}); err != nil {
+			return err
+		}
+		expired = true
+		return nil
+	})
+	return expired, err
+}
+
+// sweepExpiryCandidate 动作 C 的事务内复核（与 repository 的候选谓词同义）。
+func sweepExpiryCandidate(sub *domain.Subscription, now time.Time) bool {
+	if sub == nil {
+		return false
+	}
+	if sub.CanceledAt != nil || sub.PeriodEnd.After(now) {
+		return false
+	}
+	if sub.Status == domain.SubscriptionStatusExpired {
+		return false
+	}
+	if sub.Source == domain.SubscriptionSourcePurchase && sub.Status == domain.SubscriptionStatusPending {
+		return false
+	}
+	if sub.AutoRenew && now.Before(domain.EffectiveEnd(sub.PeriodEnd, true, sub.GraceDays)) {
+		return false
+	}
+	return true
+}
+
+// ---------- 动作 D：弃单 pending 清理 ----------
+
+// cleanupAbandoned 清理该用户的陈旧 purchase-pending 行（D2a 的单条 SQL），并补写
+// `checkout_abandoned` 事件（detail 标 `lane=sweep`，M7：不新增动作词）。
+//
+// **不锁订阅行**（spec §4.2 的显式豁免）：清理语句是「按 userID 的单条 UPDATE …
+// NOT EXISTS」，它自己就是判据的全部，不需要聚合根锁；仍走
+// `withSubscriptionWriteRetry`（批量 UPDATE 之间仍可能死锁）。
+func (w *SubscriptionSweepWorker) cleanupAbandoned(ctx context.Context, userID int64) (int64, error) {
+	var canceled int64
+	err := w.subTx(ctx, func(tx repository.TxStore) error {
+		canceled = 0
+		ids, err := tx.CancelAbandonedPurchasePendings(ctx, userID)
+		if err != nil {
+			return err
+		}
+		for _, subID := range ids {
+			if err := w.svc.insertEventTx(ctx, tx, subID, -1,
+				domain.SubscriptionEventCheckoutAbandoned, domain.SubscriptionActorWorker, 0,
+				map[string]any{"lane": "sweep", "reason": "stale_pending_order"}); err != nil {
+				return err
+			}
+		}
+		canceled = int64(len(ids))
+		return nil
+	})
+	return canceled, err
+}
+
+// mismatchTx 跨用户脏数据的统一处置：**不发放**（A 的订阅挂 B 的订单不得给 B 发授信），
+// 只留 `late_payment_manual`（reason=user_mismatch）供人工处置。
+func (w *SubscriptionSweepWorker) mismatchTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, ord *domain.Order, slot int, actor domain.SubscriptionActorKind, actorID int64) error {
+	w.warn("subscription sweep: order user does not own the subscription; skipped for manual handling",
+		logx.String("lane", "sweep"), logx.Int64("subscription_id", sub.ID),
+		logx.Int64("order_id", ord.ID), logx.Int64("order_user_id", ord.UserID),
+		logx.Int64("subscription_user_id", sub.UserID))
+	return w.svc.insertEventTx(ctx, tx, sub.ID, slot,
+		domain.SubscriptionEventLatePaymentManual, actor, actorID,
+		map[string]any{"reason": "user_mismatch", "order_id": ord.ID})
+}
+
+// ---------- 事务载体与失效 ----------
+
+// subTx 在**一个订阅的独立事务**里执行 fn（每订阅一个 `WithTx`；40P01/55P03 有界
+// 重试，总尝试 3 次——`withSubscriptionWriteRetry`）。
+func (w *SubscriptionSweepWorker) subTx(ctx context.Context, fn func(tx repository.TxStore) error) error {
+	if w == nil || w.svc == nil || w.svc.store == nil {
+		return fmt.Errorf("subscription sweep worker: not configured (store missing)")
+	}
+	return w.svc.withSubscriptionWriteRetry(ctx, func() error {
+		return w.svc.store.WithTx(ctx, fn)
+	})
+}
+
+// publishBatch 一个动作批结束后的**合并失效**（changed==0 时什么也不发）。
+//
+// `inv.Keys()` 让本实例立即用新快照（组资格 / 并发 floor 的输入变了），
+// `publish{Users,Keys}` 让其它实例跟上。批内部分订阅失败也照发——成功的那部分已经
+// 改了库，漏发会让别的实例继续用陈旧权益。
+func (w *SubscriptionSweepWorker) publishBatch(ctx context.Context, changed int64) {
+	if changed <= 0 || w == nil || w.svc == nil {
+		return
+	}
+	if w.svc.inv != nil {
+		w.svc.inv.Keys()
+	}
+	w.svc.publish(ctx, notify.Change{Users: true, Keys: true})
+}
+
+// ---------- 观测 ----------
+
+// Stats `/ops/workers` 的快照（满足 `handler.StatsProvider`；nil receiver/零值安全）。
+func (w *SubscriptionSweepWorker) Stats() any {
+	if w == nil {
+		return SubscriptionSweepStats{}
+	}
+	w.statsMu.Lock()
+	defer w.statsMu.Unlock()
+	return w.stats
+}
+
+// Close 等待循环退出（ctx 预算外层给；幂等，未 Start 也安全）。
+// 照 `TempReclaimWorker.Close`：有界于停机 ctx 预算，超时 Warn 后返回（可能仍有在途
+// SQL——在途事务由 run ctx 取消，下一轮重试）。
+func (w *SubscriptionSweepWorker) Close(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	if w.started.Load() {
+		select {
+		case <-w.loopDone:
+		case <-ctx.Done():
+			w.warn("subscription sweep worker close: loop did not exit in time")
+		}
+	}
+	w.started.Store(false)
+	return nil
+}
+
+// currentTime 取一次时钟（测试注入 now；零值安全）。
+func (w *SubscriptionSweepWorker) currentTime() time.Time {
+	if w != nil && w.now != nil {
+		return w.now()
+	}
+	return time.Now()
+}
+
+// warn/info 带 nil 守卫的日志（零值 worker 不 panic）。
+func (w *SubscriptionSweepWorker) warn(msg string, fields ...logx.Field) {
+	if w == nil || w.log == nil {
+		return
+	}
+	w.log.Warn(msg, fields...)
+}
+
+func (w *SubscriptionSweepWorker) info(msg string, fields ...logx.Field) {
+	if w == nil || w.log == nil {
+		return
+	}
+	w.log.Info(msg, fields...)
+}
+
+// warnMetric 指标查询失败的告警（保留旧值；不阻塞动作）。
+func (w *SubscriptionSweepWorker) warnMetric(key string, err error) {
+	w.warn("subscription sweep: metric query failed; keeping the previous value",
+		logx.String("metric", key), logx.Error(err))
+}
+
+// sweepIsGone 判断「行在候选查询与本事务之间消失」——不是失败（幂等跳过）。
+//
+// 只认 `storeerr.ErrNotFound`：`repository.ErrNotFound` 是它的**同名同值别名**
+// （`repository/batch.go`），新代码一律 import `storeerr`（`storeerr_alias_gate_test.go`
+// 冻结了仍用旧名的文件集合，本文件不在表里）。
+func sweepIsGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, storeerr.ErrNotFound)
+}
+
+// sweepErrorText 把错误文本截到 `subscriptionSweepErrorMaxChars`（/ops 的
+// `last_error`：一轮可能有 200 条订阅错误，全量塞进面板会让响应体不可读）。
+func sweepErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	if len(s) <= subscriptionSweepErrorMaxChars {
+		return s
+	}
+	return s[:subscriptionSweepErrorMaxChars] + "…"
+}
+
+// 编译期：sweep worker 满足 worker.Worker（`/ops` 的 StatsProvider 断言在装配点
+// `cmd/server` —— 那需要 import handler，不能在 service 里断言，否则成环）。
+var _ worker.Worker = (*SubscriptionSweepWorker)(nil)

@@ -4362,6 +4362,43 @@ func (t *fakeTx) GetPendingOrderBySubscription(ctx context.Context, subID int64)
 	return pendingSubOrder(t.orders, subID), nil
 }
 
+// subOrderForSlot 同槽同段某状态的最早一张订阅单（镜像仓储的
+// `subscriptionSlotOrderSQL`：`ORDER BY id LIMIT 1`）。sweep 的续费分支用它做
+// 「先补发 paid 单，再考虑扣款」的判定（spec subscription-sweep §4.1）。
+func subOrderForSlot(orders map[int64]*domain.Order, subID int64, cycle, segment int, status domain.OrderStatus) *domain.Order {
+	var best *domain.Order
+	for _, o := range orders {
+		if o.SubscriptionID == nil || *o.SubscriptionID != subID {
+			continue
+		}
+		if o.Kind != domain.OrderKindSubscription || o.Status != status {
+			continue
+		}
+		if o.CycleIndex == nil || *o.CycleIndex != cycle {
+			continue
+		}
+		if o.Segment == nil || *o.Segment != segment {
+			continue
+		}
+		if best == nil || o.ID < best.ID {
+			best = o
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	c := *best
+	return &c
+}
+
+func (t *fakeTx) GetPendingOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error) {
+	return subOrderForSlot(t.orders, subID, cycle, segment, domain.OrderStatusPending), nil
+}
+
+func (t *fakeTx) GetPaidOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error) {
+	return subOrderForSlot(t.orders, subID, cycle, segment, domain.OrderStatusPaid), nil
+}
+
 func (t *fakeTx) InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error {
 	e.ID = t.seq
 	t.seq++
