@@ -258,13 +258,21 @@ export default function SubscriptionPlans() {
   const [pendingInput, setPendingInput] = useState<SubscriptionPlanInput | null>(null)
   const [deleting, setDeleting] = useState<SubscriptionPlan | null>(null)
 
+  // 开框入口一律先 `reset()`（照 pages/user/keys.tsx 与本仓 subscriptions.tsx 先例）：
+  // mutation 的 error 会跨次保留，而框内 saveError 是**无条件渲染**的 ⇒ 不 reset 就会把
+  // 上一轮保存失败（名字冲突 / D6 被拒的 409）当成这一次的结果展示在对话框里。
+  // 两个保存 mutation 共用同一条错误条，所以两个入口都要一起清。
   const openEditor = (row: SubscriptionPlan, stale: boolean) => {
+    createMut.reset()
+    updateMut.reset()
     setForm(formOf(row))
     setFormErr(null)
     setEditStale(stale)
     setEditing(row)
   }
   const openNew = () => {
+    createMut.reset()
+    updateMut.reset()
     setForm(emptyForm())
     setFormErr(null)
     setEditStale(false)

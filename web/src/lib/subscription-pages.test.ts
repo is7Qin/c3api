@@ -411,11 +411,18 @@ describe('D3 评审轮修复（读失败三态 / 开框 reset / 页面级错误�
     assert.ok(SUBS.includes('!plansQ.isError && !plansQ.isPending && plans.length === 0'), '空列表措辞必须在错误/加载之外')
   })
 
-  it('m3：六个开框入口先 reset（重开不带上一次的失败）', () => {
+  it('m3：九个开框入口先 reset（重开不带上一次的失败）', () => {
+    // 每个入口恰一次：多一处是「同一入口清两遍」，少一处就是某个入口会把上一次的失败带进来。
     for (const needle of ['createMut.reset()', 'grantMut.reset()', 'revokeMut.reset()', 'termsMut.reset()', 'cycleMut.reset()']) {
       assert.equal(count(SUBS, needle), 1, `订阅页缺 ${needle}`)
     }
     assert.equal(count(PLANS, 'deleteMut.reset()'), 1, '删除确认框重开前必须 reset')
+    // 套餐编辑器两个入口（编辑 / 新建）各清一次**两个**保存 mutation：框内错误条是
+    // `createMut.error ?? updateMut.error` 的无条件渲染，漏一处就会把上一轮的 409 直接显示出来。
+    assert.equal(count(PLANS, 'createMut.reset()'), 2, '编辑与新建两个入口各清一次 createMut')
+    assert.equal(count(PLANS, 'updateMut.reset()'), 2, '编辑与新建两个入口各清一次 updateMut')
+    // 改套餐对话框：开框 / 关框 / 换目标 / 取消，四处都要清（error 跨次保留）。
+    assert.equal(count(SUBS, 'changeMut.reset()'), 4, '改套餐：开框/关框/换目标/取消各清一次')
   })
 
   it('m2：getSubscriptionPlan 有真消费者（打开编辑器取最新一行，失败退回列表行并提示）', () => {
