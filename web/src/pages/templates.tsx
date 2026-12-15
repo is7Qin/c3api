@@ -20,7 +20,7 @@ import {
   extWriteBody,
   extWriteConfirm,
   findUnsafeIntegerPaths,
-  isCodexCredentialType as isCodexCredential,
+  isResponsesNativeCredentialType,
   requestPatchFromForm,
   requestPatchUnsafeIntegerPathsFromForm,
   saveTargetID,
@@ -178,7 +178,7 @@ function toForm(t: Template): FormState {
   const ct = t.CredentialType ?? ''
   return {
     name: t.Name ?? '',
-    base_url: isCodexCredential(ct) || isBPSCredential(ct) || isSIWCCredential(ct) ? '' : (t.BaseURL ?? ''),
+    base_url: isResponsesNativeCredentialType(ct) ? '' : (t.BaseURL ?? ''),
     credential_type: ct,
     supported_formats: [...(t.SupportedFormats ?? [])],
     modelsText: (t.Models ?? []).join(', '),
@@ -241,7 +241,7 @@ function toBody(f: FormState): TemplateCreate {
   const ct = (f.credential_type || 'api_key') as string
   return {
     name: f.name.trim(),
-    base_url: isCodexCredential(ct) || isBPSCredential(ct) || isSIWCCredential(ct) ? '' : f.base_url.trim(),
+    base_url: isResponsesNativeCredentialType(ct) ? '' : f.base_url.trim(),
     credential_type: ct as TemplateCreate['credential_type'],
     supported_formats: f.supported_formats,
     models: splitList(f.modelsText),
@@ -434,7 +434,7 @@ function FormFields({
             <p className="text-xs text-muted-foreground">{t('templates.baseUrlOptional')}</p>
           </div>
         )
-      ) : isCodexCredential(form.credential_type) || isBPSCredential(form.credential_type) || isSIWCCredential(form.credential_type) ? (
+      ) : isResponsesNativeCredentialType(form.credential_type) ? (
         <p className="text-xs text-muted-foreground">
           {isBPSCredential(form.credential_type)
             ? t('templates.baseUrlBPSHidden')
@@ -464,7 +464,6 @@ function FormFields({
             items={Object.fromEntries(CREDENTIAL_TYPES.map(ct => [ct, t(`templates.credentialType.${ct}`)]))}
             value={form.credential_type || 'api_key'}
             onValueChange={v => setForm(f => {
-              const isCodex = isCodexCredential(v)
               const isBPS = isBPSCredential(v)
               const isSIWC = isSIWCCredential(v)
               if (!isBPS && !isSIWC && !ECO_CREDENTIAL_TYPES.includes(v as TemplateCredentialType)) return { ...f, credential_type: v, base_url: f.base_url }
@@ -476,7 +475,7 @@ function FormFields({
                 credential_type: v,
                 // SIWC 也跑固定端点（后端 validateTemplate 对 IsCodex() 拒绝非空
                 // BaseURL ⇒ 一律清空，与 codex/bps 同款处理）。
-                base_url: isCodex || isBPS || isSIWC ? '' : f.base_url,
+                base_url: isResponsesNativeCredentialType(v) ? '' : f.base_url,
                 supported_formats: supported_formats.length ? supported_formats : [...allowed],
                 format_models,
               }
@@ -912,7 +911,7 @@ export default function Templates() {
     return selected.some(id => {
       const t = rows.find(r => r.ID === id)
       if (!t) return true
-      return isCodexCredential(t.CredentialType as string) || isBPSCredential(t.CredentialType as string) || isSIWCCredential(t.CredentialType as string)
+      return isResponsesNativeCredentialType(t.CredentialType as string)
     })
   }, [selected, rows])
   useEffect(() => {
@@ -930,8 +929,9 @@ export default function Templates() {
 
   // —— 扩展配置（生态三类型；GET 404 = 无 ext 行 → 空表单；strip_image_tools 三态：未配置/开/关） ——
   // custom 模板不在此弹窗里维护：它的 upstream_paths 属于主表单（需要 7 个格式
-  // 输入框与回显门控）。本弹窗负责 strip_image_tools 与 **codex 出站传输**
-  // （后者只对 codex-oauth/codex-pat 可见；入站 `openai-responses-ws` 同名不同义）。
+  // 输入框与回显门控）。本弹窗负责 strip_image_tools 与 **出站传输**
+  // （后者对 Responses 原生 provider（codex 通道含 siwc 与 bps）可见；入站
+  // `openai-responses-ws` 同名不同义）。
   const [extTarget, setExtTarget] = useState<Template | null>(null)
   const [extStrip, setExtStrip] = useState<boolean | null>(null)
   // 出站传输："" = 未配置（默认 http）/ "http" / "ws"，与后端回显同一个字符串。
@@ -1445,7 +1445,7 @@ export default function Templates() {
       </Dialog>
 
       {/* —— 扩展配置（生态三类型模板；strip_image_tools 三态：未配置/开/关；
-             codex 追加「出站传输」选择——入站 openai-responses-ws 同名不同义） —— */}
+             生态三类型与 siwc 追加「出站传输」选择——入站 openai-responses-ws 同名不同义） —— */}
       <Dialog open={!!extTarget} onOpenChange={o => { if (!o && !extSave.isPending) { setExtTarget(null); setExtConfirmOpen(false) } }}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
@@ -1473,7 +1473,7 @@ export default function Templates() {
                 />
               </div>
             )}
-            {(isCodexCredential((extTarget?.CredentialType as string) ?? '') || isBPSCredential((extTarget?.CredentialType as string) ?? '')) && (
+            {(isResponsesNativeCredentialType((extTarget?.CredentialType as string) ?? '')) && (
               <div className="space-y-1.5">
                 <Label htmlFor="ext-transport">{tr('templates.ext.transport')}</Label>
                 <Select

@@ -308,11 +308,11 @@ describe('模板页的 SIWC 边界（源码形状）', () => {
     assert.match(templates, /isSIWCCredential\(form\.credential_type\) \? SIWC_FORMATS/)
   })
 
-  it('固定端点：初值/提交/隐藏提示三处都按 siwc 处理（后端拒绝非空 BaseURL）', () => {
-    assert.equal(templates.match(/isSIWCCredential\(ct\) \? '' : /g)?.length, 2)
+  it('固定端点：初值/提交/隐藏提示三处都按 Responses 原生 provider 谓词判定（后端拒绝非空 BaseURL）', () => {
+    assert.equal(templates.match(/isResponsesNativeCredentialType\(ct\) \? '' : /g)?.length, 2)
     assert.match(templates, /isSIWCCredential\(form\.credential_type\)\s*\n\s*\? t\('templates\.baseUrlSIWCHidden'\)/)
     assert.match(templates, /isSIWCCredential\(v\)/)
-    assert.match(templates, /base_url: isCodex \|\| isBPS \|\| isSIWC \? '' : f\.base_url/)
+    assert.match(templates, /base_url: isResponsesNativeCredentialType\(v\)/)
   })
 })
 

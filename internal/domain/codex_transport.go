@@ -36,9 +36,9 @@ func (t CodexResponsesTransport) Valid() bool {
 	return false
 }
 
-// AllowedFor 类型面判定：只有 Responses 原生 provider（codex oauth/pat 与
-// BPS）经过出站传输面，其余类型只接受 ""（"http" 与 "ws" 一样是永不生效的
-// 配置）。
+// AllowedFor 类型面判定：只有 Responses 原生 provider（codex 通道（oauth/pat/
+// siwc）与 BPS）经过出站传输面，其余类型只接受 ""（"http" 与 "ws" 一样是永
+// 不生效的配置）。
 //
 // 字段名沿用 codex_* 是历史命名；语义是「Responses 出站传输」，BPS 复用它
 // （http 客户端 + ws 上游仍以 SSE 回客户端，与 Codex 同构）。

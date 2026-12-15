@@ -30,9 +30,31 @@ export const CUSTOM_PATH_FIELDS: { key: string; placeholder: string }[] = [
   { key: 'gemini', placeholder: 'v1beta/models/{model}:{action}' },
 ]
 
-/** codex 号池类型：ext 的 codex_* 列组归属（PAT/OAuth 回显等）。 */
-export function isCodexCredentialType(credentialType: string): boolean {
-  return credentialType === 'codex-oauth' || credentialType === 'codex-pat'
+/**
+ * codex **通道**的凭据类型（镜像后端 `credential.Type.IsCodex()` = `ch == ChannelCodex`）：
+ * `codex-oauth` / `codex-pat` / `siwc`。
+ *
+ * 通道回答「由谁鉴权」，不是能力位：`siwc` 与 oauth/pat 同通道但不同**面**（平台面），
+ * 所以按能力分支时不要用这里。**页面不得引用本谓词**（模板页只认
+ * `isResponsesNativeCredentialType`，`node --test` 的形状门钉住 `templates.tsx` 零命中）；
+ * 它存在是为了让「通道」这一层在前端也只有一份镜像。
+ */
+export function isCodexChannelCredentialType(credentialType: string): boolean {
+  return credentialType === 'codex-oauth' || credentialType === 'codex-pat' || credentialType === 'siwc'
+}
+
+/**
+ * Responses **原生 provider** 的凭据类型（镜像后端
+ * `credential.Type.IsResponsesProvider()`：codex 通道 ∪ BPS）=
+ * `codex-oauth` / `codex-pat` / `siwc` / `bps`。这就是出站传输
+ * （`codex_responses_transport`）的类型面。
+ *
+ * 字段名沿用 `codex_*` 是历史命名；语义是「Responses 出站传输」，BPS 复用它（HTTP
+ * 客户端 + ws 上游仍以 SSE 回客户端）——**别拿字段名当成员清单**（历史上就是这么漂成
+ * oauth/pat 两值的）。同一集合的权威谓词在后端 credential 包，这里只是它的前端镜像。
+ */
+export function isResponsesNativeCredentialType(credentialType: string): boolean {
+  return isCodexChannelCredentialType(credentialType) || credentialType === 'bps'
 }
 
 /**
@@ -55,15 +77,6 @@ const STATIC_KEY_CREDENTIAL_TYPES: readonly string[] = ['api_key', 'responses-sp
 export function canFetchUpstreamModels(credentialType?: string | null): boolean {
   if (credentialType == null) return false
   return STATIC_KEY_CREDENTIAL_TYPES.includes(credentialType)
-}
-
-/**
- * 出站传输（`codex_responses_transport`）对哪些类型有意义：Responses 原生
- * provider —— codex oauth/pat 与 BPS。字段名是历史命名；语义是「Responses
- * 出站传输」，BPS 复用它（HTTP 客户端 + ws 上游仍以 SSE 回客户端）。
- */
-export function supportsResponsesTransport(credentialType: string): boolean {
-  return isCodexCredentialType(credentialType) || credentialType === 'bps'
 }
 
 /** 降级确认令牌（与 service 的字面量契约一致：`?confirm=transport-downgrade`）。 */
@@ -359,8 +372,8 @@ export function shouldSyncEcho(opts: {
 /**
  * 保存前是否必须拦住：编辑态且表单还没同步过该模板的 ext 回显。
  *
- * 覆盖 `custom`（upstream_paths）**与** Responses 原生 provider（codex/bps 的
- * codex_responses_transport）：
+ * 覆盖 `custom`（upstream_paths）**与** Responses 原生 provider（codex 通道含 siwc
+ * 与 bps 的 codex_responses_transport）：
  * 写面是全列替换，回显没走完就写等于把已有配置清成默认——custom 丢 7 条路径，
  * codex 把 `ws` 清回默认 http（一次「只改个名字」的保存就够）。
  *
@@ -374,7 +387,7 @@ export function extEchoBlocked(
   syncedFor: number | null,
 ): boolean {
   if (editingId === null) return false // 新建：没有既有配置可清空
-  if (credentialType !== 'custom' && !supportsResponsesTransport(credentialType)) return false // 其余类型不写 ext 字段
+  if (credentialType !== 'custom' && !isResponsesNativeCredentialType(credentialType)) return false // 其余类型不写 ext 字段
   return syncedFor !== editingId
 }
 
@@ -383,10 +396,10 @@ export function extEchoBlocked(
  *
  * - `upstream_paths` 只有 custom 发：其余类型提交非空 map → 400；
  * - `request_patch` 同样只有 custom 发（非空时），其余类型省略 = 清空；
- * - `codex_responses_transport` 只有 Responses 原生 provider（codex/bps）发：其余
- *   类型下 `"http"`/`"ws"` 永远不生效（→ 400），而陈旧行残留值是否"恰好等于库里的
- *   原值"（幂等例外）在 web 侧无法判定，所以不猜——省略即清空；旧值确实是 `ws` 时
- *   由服务端 409 门接住，用户确认后再降级。
+ * - `codex_responses_transport` 只有 Responses 原生 provider（codex 通道含 siwc 与
+ *   bps）发：其余类型下 `"http"`/`"ws"` 永远不生效（→ 400），而陈旧行残留值是否
+ *   "恰好等于库里的原值"（幂等例外）在 web 侧无法判定，所以不猜——省略即清空；旧值
+ *   确实是 `ws` 时由服务端 409 门接住，用户确认后再降级。
  */
 export function extWriteBody(f: ExtWriteFields, credentialType: string): TemplateExtWriteBody {
   const body: TemplateExtWriteBody = {
@@ -398,7 +411,7 @@ export function extWriteBody(f: ExtWriteFields, credentialType: string): Templat
     // request_patch 只有 custom 发：其余类型提交非空 ⇒ 400；省略即清空（全列替换）。
     if (!isEmptyRequestPatch(f.request_patch)) body.request_patch = f.request_patch
   }
-  if (supportsResponsesTransport(credentialType)) body.codex_responses_transport = f.codex_responses_transport
+  if (isResponsesNativeCredentialType(credentialType)) body.codex_responses_transport = f.codex_responses_transport
   return body
 }
 

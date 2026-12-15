@@ -18,7 +18,8 @@ import {
   extWriteConfirm,
   findUnsafeIntegerPaths,
   isEmptyRequestPatch,
-  isCodexCredentialType,
+  isCodexChannelCredentialType,
+  isResponsesNativeCredentialType,
   nonEmptyPaths,
   requestPatchFromForm,
   requestPatchToForm,
@@ -111,14 +112,22 @@ describe('extEchoBlocked', () => {
     assert.equal(extEchoBlocked('custom', 7, 7), false)
   })
 
-  // Responses 原生 provider（codex/bps）走同一个门禁：写面是全列替换，
+  // Responses 原生 provider（codex 通道含 siwc 与 bps）走同一个门禁：写面是全列替换，
   // 没回显就保存会把 ws 静默清回默认。
-  it('编辑 codex/bps 且尚未同步 → 拦（否则一次改名就把 ws 清回默认）', () => {
-    for (const ct of ['codex-oauth', 'codex-pat', 'bps']) {
+  it('编辑 codex 通道（oauth/pat/siwc）/bps 且尚未同步 → 拦（否则一次改名就把 ws 清回默认）', () => {
+    for (const ct of ['codex-oauth', 'codex-pat', 'siwc', 'bps']) {
       assert.equal(extEchoBlocked(ct, 7, null), true, ct)
       assert.equal(extEchoBlocked(ct, 7, 9), true, ct)
       assert.equal(extEchoBlocked(ct, 7, 7), false, ct)
     }
+  })
+
+  // V2：siwc 模板的 ext 写面会带上 codex_responses_transport（extWriteBody 改调
+  // isResponsesNativeCredentialType 的直接后果），所以「没回显就写」会真的清 ws。
+  it('siwc 也被回显门禁覆盖（V2：未回显就保存会把库里的 ws 清成默认）', () => {
+    assert.equal(extEchoBlocked('siwc', 7, null), true)
+    assert.equal(extEchoBlocked('siwc', 7, 9), true)
+    assert.equal(extEchoBlocked('siwc', 7, 7), false)
   })
 
   it('api_key / responses-special 不写 ext 字段 → 不拦', () => {
@@ -193,6 +202,21 @@ describe('extWriteBody', () => {
     })
   })
 
+  // V2：siwc 属 codex 通道，必须与 oauth/pat 同款。少了这一行 ⇒ 主表单链式写省略
+  // codex_responses_transport ⇒ 服务端 decideTransport 对 old==ws && new!=ws 回 409，
+  // 模板行已改而 ext 永远写不进（真实故障形态）。
+  it('siwc：带上 codex_responses_transport（ws 原样带回）', () => {
+    assert.deepEqual(extWriteBody(fields, 'siwc'), {
+      credential_type: 'siwc',
+      strip_image_tools: true,
+      codex_responses_transport: 'ws',
+    })
+    assert.equal(
+      extWriteBody({ ...fields, codex_responses_transport: '' }, 'siwc').codex_responses_transport,
+      '',
+    )
+  })
+
   it('codex 的 "" 原样上送（未配置 = 默认 http，也是全列替换的一次清空）', () => {
     assert.equal(
       extWriteBody({ ...fields, codex_responses_transport: '' }, 'codex-pat').codex_responses_transport,
@@ -216,13 +240,64 @@ describe('extWriteConfirm', () => {
   })
 })
 
-describe('isCodexCredentialType', () => {
-  it('只有 codex-oauth / codex-pat 是 codex 类型', () => {
-    assert.equal(isCodexCredentialType('codex-oauth'), true)
-    assert.equal(isCodexCredentialType('codex-pat'), true)
-    for (const ct of ['api_key', 'responses-special', 'custom', '']) {
-      assert.equal(isCodexCredentialType(ct), false, ct)
+// —— 谓词矩阵（前端镜像后端 credential 包）——
+// 「凭据类型 → Responses 原生能力」的唯一前端实现就在这里：模板页只引用
+// isResponsesNativeCredentialType，通道谓词不得进页面（形状门钉住）。
+describe('isCodexChannelCredentialType', () => {
+  const page = readFileSync(new URL('../pages/templates.tsx', import.meta.url), 'utf8')
+
+  it('通道成员 = codex-oauth / codex-pat / siwc（镜像 credential.Type.IsCodex()）', () => {
+    for (const ct of ['codex-oauth', 'codex-pat', 'siwc']) {
+      assert.equal(isCodexChannelCredentialType(ct), true, ct)
     }
+    for (const ct of ['api_key', 'responses-special', 'custom', 'bps', '']) {
+      assert.equal(isCodexChannelCredentialType(ct), false, ct)
+    }
+  })
+
+  // 通道回答「由谁鉴权」，页面按能力分支 ⇒ 模板页引用通道谓词就是第二套判据。
+  it('模板页零命中（不得按通道判分支）', () => {
+    assert.equal(page.includes('isCodexChannelCredentialType'), false)
+  })
+})
+
+describe('isResponsesNativeCredentialType', () => {
+  it('成员 = codex 通道（oauth/pat/siwc）∪ bps', () => {
+    for (const ct of ['codex-oauth', 'codex-pat', 'siwc', 'bps']) {
+      assert.equal(isResponsesNativeCredentialType(ct), true, ct)
+    }
+    for (const ct of ['api_key', 'responses-special', 'custom', '']) {
+      assert.equal(isResponsesNativeCredentialType(ct), false, ct)
+    }
+  })
+
+  // 回归：这就是 siwc 的传输设置此前不可见的根因——旧清单是 oauth/pat（+bps 的
+  // 第二份组合），siwc 一进 codex 通道就与后端 AllowedFor 漂了。
+  it('siwc 在集合内（V1：SIWC 模板可见出站传输）', () => {
+    assert.equal(isResponsesNativeCredentialType('siwc'), true)
+  })
+})
+
+// 接线 tripwire：transport 渲染门必须锚在 extTarget 表达式上。页面有 6 处同名调用，
+// 裸 includes('isResponsesNativeCredentialType(') 在门退回旧组合时仍绿。
+describe('templates 页：出站传输渲染门（源码形状）', () => {
+  const page = readFileSync(new URL('../pages/templates.tsx', import.meta.url), 'utf8')
+
+  it('门按 Responses 原生 provider 谓词渲染（siwc 因此可见）', () => {
+    assert.match(
+      page,
+      /\{\s*\(?isResponsesNativeCredentialType\(\(extTarget\?\.CredentialType as string\) \?\? ''\)\)?\s*&& \(/,
+      'transport 门必须只由 isResponsesNativeCredentialType((extTarget?.CredentialType as string) ?? \'\') 决定',
+    )
+  })
+
+  it('旧导入别名不再是第二套判据（V4 第一条：isCodexCredential 零命中）', () => {
+    assert.equal(page.includes('isCodexCredential'), false,
+      'isCodexCredential 不得出现在页面（含 import 别名与死变量）')
+  })
+
+  it('页面恰有 6 处同名调用（V4 第二条：181/244/437/批量/扩展入口/transport 门）', () => {
+    assert.equal(page.match(/isResponsesNativeCredentialType\(/g)?.length, 6)
   })
 })
 
