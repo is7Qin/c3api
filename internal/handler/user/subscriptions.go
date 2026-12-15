@@ -29,6 +29,8 @@ package user
 // `FormatRateMicro`，全程整数、不经 float）。
 
 import (
+	"fmt"
+	"math"
 	"net/http"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -43,6 +45,16 @@ const maxUserSubscriptionPageSize = 20
 // 缺省 20、上限 **20**：与 `pageToQuery`（上限 100）分成两个函数是刻意的——两者
 // 的上限来自不同的成本理由（订阅列表的每行是 N+1 次往返），共用一个常量会让
 // 「调大模型目录页大小」顺手放宽订阅列表的成本上界。
+//
+// # page 越界的两种处置（刻意不对称）
+//
+//   - **下界**（`page <= 0`）：按第 1 页，与共享 `pageToQuery` 同口径（"没写/写错
+//     页码"最常见的意图是"第一页"，报 400 只会让前端多一次往返）。
+//   - **上界**（`(p-1)*size` 会溢出的极大 page）：**400**。`page` 由生成路由的
+//     绑定层按 `strconv.ParseInt(..., 10, 64)` 解析，`?page=9223372036854775807`
+//     是合法入站值，而 `(p-1)*size` 会溢出成**负数** ⇒ 切片下界越界 panic（生产
+//     = 500 + 栈日志，一个已登录用户就能稳定触发）。乘前用商判溢出（先判
+//     `p-1 > MaxInt/size`），不"夹到最后一页"——静默给出错位的数据切片比 400 更坏。
 func subscriptionPageToQuery(page, pageSize *int) (limit, offset int, err error) {
 	p := 1
 	if page != nil && *page > 1 {
@@ -55,7 +67,28 @@ func subscriptionPageToQuery(page, pageSize *int) (limit, offset int, err error)
 	if size < 1 || size > maxUserSubscriptionPageSize {
 		return 0, 0, service.ErrInvalidInput
 	}
+	// 乘前溢出守卫（见上）：商比较不会溢出，乘积会。
+	if p-1 > math.MaxInt/size {
+		return 0, 0, service.ErrInvalidInput
+	}
 	return size, (p - 1) * size, nil
+}
+
+// subscriptionDisabledErr 用户面订阅端点的 503 原因，与 service 读面**逐字相同**
+// （`feature is disabled: subscription.enabled`）：用户面 4 个 op 共用一条判定，
+// 前端只需要认一条文案。service 的 `SetSubscriptionAutoRenew` 不判这个开关（它
+// 属于"用户面能不能用"，不是业务语义）⇒ 本层在**任何写之前**拦。
+func subscriptionDisabledErr() error {
+	return fmt.Errorf("%w: %s", service.ErrFeatureDisabled, domain.SettingSubscriptionEnabled)
+}
+
+// paymentDisabledErr 与充值单路径（`service.CreateOrder`）**逐字相同**的 503 原因：
+// `service: unavailable: payment disabled (payment.enabled)`。订阅下单的支付开关门
+// 在 handler（D2a 的 `CheckoutSubscription` 只判订阅总开关），两条销售面路径的
+// 503 body 必须字节相同，否则前端/运维要对"同一个事实"认两套文案
+// （`TestUserSubscriptionCheckout` 里那条跨路径 body 比对冻结这一致性）。
+func paymentDisabledErr() error {
+	return fmt.Errorf("%w: payment disabled (%s)", service.ErrUnavailable, domain.SettingPaymentEnabled)
 }
 
 // GetUserSubscriptionPlans 可售套餐（service 收口：只 enabled 且未软删；订阅总开关
@@ -97,6 +130,12 @@ func (h *UserAPI) GetUserSubscriptions(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	total := len(subs)
+	// offset 夹进 **[0, total]**：上界让"页越界"退化成空页；下界是防御性的
+	// ——`subscriptionPageToQuery` 的乘前守卫已保证非负，但 `subs[offset:end]` 的
+	// 越界是 **panic**（不是错误返回），"上游已保证"不该是切片下界的唯一防线。
+	if offset < 0 {
+		offset = 0
+	}
 	if offset > total {
 		offset = total
 	}
@@ -127,7 +166,7 @@ func (h *UserAPI) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Re
 	// 关掉支付后用户仍能下订阅单并拿到已签名的 pay_url（钱收得到，而运营以为已停售）。
 	// 这是 handler 面的门（spec §4.2 的 503 面），不改 service 语义。
 	if !h.svc.PaymentEnabled() {
-		httpface.WriteErr(w, http.StatusServiceUnavailable, "payment disabled ("+domain.SettingPaymentEnabled+")")
+		httpface.WriteServiceErr(w, paymentDisabledErr())
 		return
 	}
 	var in PostUserSubscriptionCheckoutRequest
@@ -161,7 +200,16 @@ func (h *UserAPI) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Re
 // 写成功后**重读**一次 `GetSubscription` 再组装：`SetSubscriptionAutoRenew` 返回的
 // 行没有周期历史与授信余额，直接下发会让前端拿到一个比其他端点少两块数据的同名字段
 // （同一契约类型 `UserSubscription` 的形状不该随端点变）。
+//
+// `subscription.enabled` 闸门与读面/checkout **同口径**（spec §4.4/§5：关闭时用户面
+// 4 个 op 全 503）：这层门只能在 handler，因为 service 的 `SetSubscriptionAutoRenew`
+// 只认订阅状态（业务语义），不认"用户面是否开放"。拦截在任何写之前 ⇒ 关闭期间
+// 不会留下 `auto_renew` 事件。
 func (h *UserAPI) PostUserSubscriptionAutoRenew(w http.ResponseWriter, r *http.Request, id int64) {
+	if !h.svc.SubscriptionEnabled() {
+		httpface.WriteServiceErr(w, subscriptionDisabledErr())
+		return
+	}
 	var in PostUserSubscriptionAutoRenewRequest
 	if err := httpface.Decode(r, &in); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())

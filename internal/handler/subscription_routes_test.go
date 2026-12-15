@@ -15,7 +15,13 @@ package handler
 //   - checkout 响应含 subscription_id，且 amount_usd/pay_amount/rate 保持 string
 //   - 我的订阅分页：默认 20、上限 20、>20 ⇒ 400，当前页每行带 cycles/grant
 //   - auto-renew 写后重读（响应里 cycles/grant 齐全）
-//   - subscription.enabled 关/开两态的 503 面
+//   - subscription.enabled 关/开两态的 503 面（**4 个 op 同口径**，含 auto-renew）
+//
+// 另钉两条回归：
+//   - 分页 `(page-1)*page_size` 的乘前溢出守卫（`?page=MaxInt64` 曾溢出成负偏移 ⇒
+//     切片越界 panic = 生产 500 + 栈日志）
+//   - pending 订阅单**重签** pay_url 退回充值前缀（`orders.kind` 是 ent 读不到的 raw
+//     列）：已知残差，只展示、不参与验签/金额
 
 import (
 	"encoding/json"
@@ -27,11 +33,39 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/auth"
 	"github.com/is7qin/c3api/internal/domain"
 	userapi "github.com/is7qin/c3api/internal/handler/user"
 	"github.com/is7qin/c3api/internal/service"
 	"github.com/is7qin/c3api/internal/service/epay"
 )
+
+// doRecovered 打一条路由并像生产 `internal/server` 的 `recoverer` 一样把 panic 变成
+// 500 观测值：分页溢出的历史故障形态是 **500 + 栈日志**（不是进程崩溃），所以回归
+// 断言要看得到那个 500，而不是让 panic 把测试二进制打挂。
+func doRecovered(do func(method, path, body, token string) *httptest.ResponseRecorder,
+	method, path, body, token string,
+) (rec *httptest.ResponseRecorder, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+		}
+	}()
+	return do(method, path, body, token), false
+}
+
+// newUserToken 建一个**没有任何订阅**的用户并签发 JWT（Issuer 的签名密钥与
+// newPaymentHarnessBare 内的一致：同一部署只有一个密钥）。
+func newUserToken(t *testing.T, p *paymentHarness, email string) string {
+	t.Helper()
+	u, err := p.store.CreateUser(t.Context(), &domain.User{
+		Email: email, PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	tok, err := auth.NewIssuer("test-secret").Issue(u.ID, u.Email, string(u.Role), u.TokenVersion)
+	require.NoError(t, err)
+	return tok
+}
 
 // registerSubUser 注册一个用户并返回 (JWT, user_id)。email 必须唯一（同 email 注册
 // 是 409）。
@@ -126,6 +160,31 @@ func TestUserSubscriptionListAndPaging(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
 	require.Empty(t, list.Items)
 	require.Equal(t, int64(1), list.Total)
+
+	// 分页溢出的回归（B Major）：`page` 由生成路由按 ParseInt(…, 64) 解析，
+	// `?page=MaxInt64` 曾经让 `(page-1)*page_size` 溢出成**负数** ⇒
+	// `subs[offset:end]` 越界 panic（生产 = 500 + 栈日志，已登录用户可稳定触发）。
+	// 乘前守卫后必须 400——"200 空页"也可以，但**绝不允许 500/panic**。
+	// 461168601842738792 = MaxInt64/20 + 2：正好跨过商守卫。
+	for _, page := range []string{"9223372036854775807", "461168601842738792"} {
+		rec, panicked := doRecovered(do, http.MethodGet, "/api/user/subscriptions?page="+page, "", tok1)
+		require.False(t, panicked, "page=%s 不得 panic（生产 = 500 + 栈日志）", page)
+		require.Equal(t, http.StatusBadRequest, rec.Code,
+			"page=%s 必须 400（绝不 500）: %s", page, rec.Body.String())
+		require.NotContains(t, rec.Body.String(), "internal error")
+	}
+	// 守卫边界**以内**仍然合法：p-1 == MaxInt/page_size ⇒ 乘积仍是正数 ⇒ 空页。
+	rec = do(http.MethodGet, "/api/user/subscriptions?page=461168601842738791", "", tok1)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
+	require.Empty(t, list.Items)
+	require.Equal(t, int64(1), list.Total, "越界页仍回全量 total")
+	// page=0（越下界）按第 1 页——与共享 `pageToQuery` 同口径，不报错（见
+	// `subscriptionPageToQuery` 的注释：下界归一、上界 400 是刻意的不对称）。
+	rec = do(http.MethodGet, "/api/user/subscriptions?page=0", "", tok1)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
+	require.Len(t, list.Items, 1)
 
 	// 第二用户读自己的行（不是第一用户的）
 	rec = do(http.MethodGet, "/api/user/subscriptions", "", tok2)
@@ -248,16 +307,17 @@ func TestUserSubscriptionCheckout(t *testing.T) {
 	rec = checkout(plan.ID)
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 
-	// 未知套餐 ⇒ 404（同一用户此时有活跃行，仍必须是 409 先于 404 —— D2a 的顺序）；
-	// 用一个**新用户**验 404，避免被"一人一活跃"挡住。
-	fresh := &domain.User{Email: "checkout-404@example.com", PasswordHash: "x",
-		Role: domain.RoleUser, Status: domain.UserStatusActive}
-	u, err := p.store.CreateUser(t.Context(), fresh)
-	require.NoError(t, err)
-	_ = u // 该用户没有 token；404 面用服务层路径已由管理面用例覆盖，这里只验当前用户 409
+	// 未知套餐 + **已有活跃行** ⇒ 409 先于 404（D2a 的顺序，用户面不得改写）
 	rec = p.do(p.user, http.MethodPost, "/api/user/subscriptions/checkout",
 		`{"plan_id":999999,"pay_type":"alipay"}`, p.token)
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+
+	// 未知套餐 + **干净用户** ⇒ 404（真实路由，不是 service 直调：此前这一条只在
+	// 服务层被覆盖，handler 把 ErrPlanUnavailable 映射成 404 这件事没有 HTTP 证据）。
+	freshTok := newUserToken(t, p, "checkout-404@example.com")
+	rec = p.do(p.user, http.MethodPost, "/api/user/subscriptions/checkout",
+		`{"plan_id":999999,"pay_type":"alipay"}`, freshTok)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 
 	// 订阅总开关关闭 ⇒ 503（service 的 ErrFeatureDisabled）
 	_, err = p.svc.UpdateSetting(t.Context(), domain.SettingSubscriptionEnabled, "false")
@@ -269,14 +329,102 @@ func TestUserSubscriptionCheckout(t *testing.T) {
 	require.NoError(t, err)
 
 	// 支付总开关关闭 ⇒ 503（销售面看开关：F16；handler 面显式拦，service 的
-	// checkout 只判订阅开关）
+	// checkout 只判订阅开关）。**body 与充值单路径逐字相同**：同一个事实（支付停售）
+	// 不该让前端/运维认两套文案。
 	_, err = p.svc.UpdateSetting(t.Context(), domain.SettingPaymentEnabled, "false")
 	require.NoError(t, err)
+	topupOff := p.do(p.user, http.MethodPost, "/api/user/orders",
+		`{"amount_usd":"10.00","pay_type":"alipay"}`, p.token)
+	require.Equal(t, http.StatusServiceUnavailable, topupOff.Code, topupOff.Body.String())
 	rec = p.do(p.user, http.MethodPost, "/api/user/subscriptions/checkout",
 		fmt.Sprintf(`{"plan_id":%d,"pay_type":%q}`, plan.ID, epay.PayTypeAlipay), p.token)
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	require.Equal(t, topupOff.Body.String(), rec.Body.String(),
+		"订阅下单与充值下单的 payment.enabled 503 必须同文案")
 	_, err = p.svc.UpdateSetting(t.Context(), domain.SettingPaymentEnabled, "true")
 	require.NoError(t, err)
+}
+
+// TestUserSubscriptionAutoRenewHonoursSubscriptionSwitch 用户面 4 个 op **同口径**：
+// `subscription.enabled=false` 时 auto-renew 也是 503（A F1：此前 handler 少了这道
+// 门，关闭后仍能写 `auto_renew` 事件、回 200）。503 body 必须与读面逐字相同
+// （同一个 service 哨兵），并且拦截发生在**任何写之前**。
+func TestUserSubscriptionAutoRenewHonoursSubscriptionSwitch(t *testing.T) {
+	do, _, _, svc := newTestUserRouterWithFeatures(t, userapi.Features{})
+	tok, uid := registerSubUser(t, do, "renew-gate@example.com")
+	_, err := svc.UpdateSetting(t.Context(), domain.SettingSubscriptionEnabled, "true")
+	require.NoError(t, err)
+	plan, err := svc.CreateSubscriptionPlan(t.Context(), subServicePlanInput("basic", 10, 10, true))
+	require.NoError(t, err)
+	sub, err := svc.CreateSubscription(t.Context(), service.AdminSubscriptionInput{
+		UserID: uid, PlanID: plan.ID, StartsAt: time.Now().UTC().Add(-time.Minute),
+	})
+	require.NoError(t, err)
+
+	// 关掉订阅总开关：读面已经 503（既有行为），auto-renew 必须同口径。
+	_, err = svc.UpdateSetting(t.Context(), domain.SettingSubscriptionEnabled, "false")
+	require.NoError(t, err)
+	readRec := do(http.MethodGet, "/api/user/subscriptions", "", tok)
+	require.Equal(t, http.StatusServiceUnavailable, readRec.Code, readRec.Body.String())
+
+	rec := do(http.MethodPost, fmt.Sprintf("/api/user/subscriptions/%d/auto-renew", sub.ID),
+		`{"enabled":true}`, tok)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	require.Equal(t, readRec.Body.String(), rec.Body.String(),
+		"503 body 与读面逐字相同（同一条 `feature is disabled` 文案）")
+
+	// 不写事件、不改行：service 面一旦被放行就会写一条 auto_renew_on
+	detail, err := svc.GetSubscription(t.Context(), sub.ID)
+	require.NoError(t, err)
+	for _, e := range detail.Events {
+		require.NotEqual(t, domain.SubscriptionEventAutoRenewOn, e.Action,
+			"503 必须在任何写之前：关闭期间不得留下 auto_renew_on 事件")
+	}
+	require.False(t, detail.Subscription.AutoRenew, "自动续费未被改动")
+
+	// 打开开关 ⇒ 恢复可用（同一请求变成 200），证明拦截的是开关而不是端点
+	_, err = svc.UpdateSetting(t.Context(), domain.SettingSubscriptionEnabled, "true")
+	require.NoError(t, err)
+	rec = do(http.MethodPost, fmt.Sprintf("/api/user/subscriptions/%d/auto-renew", sub.ID),
+		`{"enabled":true}`, tok)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+// TestPendingSubscriptionOrderResignsWithTopupPrefix 已知残差（spec §1.5 第 1 条小修）：
+// 支付主题按 `domain.Order.Kind` 选前缀，而 `orders.kind` 是 ent 读不到的 raw 列 ⇒
+// 订单**详情/列表**对 pending 未过期订单实时重签 `pay_url` 时拿到的行 `Kind` 为空，
+// 主题退回充值前缀 `Balance_topup_`。checkout 的订阅单正是 pending，所以这条路径
+// **可达**（不是"不可达的假想路径"）。主题只是网关账单上的展示串，不参与验签/金额/
+// 入账判定；ent 认识 `orders.kind` 后本用例应改成断言 `Subscription_`。
+func TestPendingSubscriptionOrderResignsWithTopupPrefix(t *testing.T) {
+	p := newPaymentHarness(t)
+	_, err := p.svc.UpdateSetting(t.Context(), domain.SettingSubscriptionEnabled, "true")
+	require.NoError(t, err)
+	plan, err := p.svc.CreateSubscriptionPlan(t.Context(), subServicePlanInput("basic", 5, 5, true))
+	require.NoError(t, err)
+
+	rec := p.do(p.user, http.MethodPost, "/api/user/subscriptions/checkout",
+		fmt.Sprintf(`{"plan_id":%d,"pay_type":%q}`, plan.ID, epay.PayTypeAlipay), p.token)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var checkout userapi.PostUserSubscriptionCheckoutResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &checkout))
+	require.Contains(t, checkout.PayUrl, "name=Subscription_", "建单路径按 kind 加订阅前缀")
+
+	sub, err := p.store.GetSubscription(t.Context(), checkout.SubscriptionId)
+	require.NoError(t, err)
+	ord, err := p.store.GetPendingOrderBySubscription(t.Context(), sub.ID)
+	require.NoError(t, err)
+	require.NotNil(t, ord, "checkout 的订阅单是 pending")
+
+	// 详情面重签（`userOrder`：pending 且未过期 ⇒ 实时重签）
+	rec = p.do(p.user, http.MethodGet, fmt.Sprintf("/api/user/orders/%d", ord.ID), "", p.token)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var detail userapi.UserOrder
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+	require.NotNil(t, detail.PayUrl, "pending 且未过期 ⇒ 详情返回重签后的 pay_url")
+	require.Contains(t, *detail.PayUrl, "name=Balance_topup_",
+		"已知残差：重签读回的行 kind 为空 ⇒ 主题退回充值前缀")
+	require.NotContains(t, *detail.PayUrl, "name=Subscription_")
 }
 
 // TestUserSubscriptionCheckoutPaymentDisabledFreshUser 支付开关关闭时，即使没有活跃

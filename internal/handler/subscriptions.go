@@ -50,12 +50,65 @@ func validSubscriptionID(w http.ResponseWriter, id int64) bool {
 	return true
 }
 
+// validCycleIndex 校验路径里的周期槽号（`…/cycles/{n}`）：负数不是合法槽号
+// （槽号从 0 起），交给 service 只会得到一条误导性的 409（"这一格没有未收口周期"），
+// 而真正的答案是"你给的槽号不合法"——与 `validSubscriptionID` 同一条纪律。
+func validCycleIndex(w http.ResponseWriter, n int) bool {
+	if n < 0 {
+		httpface.WriteErr(w, http.StatusBadRequest, "invalid cycle index")
+		return false
+	}
+	return true
+}
+
+// decodeRequiredScalarInput 严格解码 body，并强制这些**标量**键在原始 JSON 里出现。
+//
+// 为什么需要它：schema 的 `required` 不是运行时校验（`httpface.Decode` 只拒未知键），
+// 而 bool/number 的「键缺席」与「显式零值」解码后**无法区分** ⇒ 用零值兜底会静默改
+// 语义：
+//   - `SubscriptionPlanInput.enabled` 缺席 ⇒ 一个"要上架"的套餐被建成**下架**
+//     （用户面目录里看不见，运营以为建成功了）；
+//   - `PatchSubscriptionCycleRequest.granted_amount_usd` 缺席 ⇒ 本期授信被**清零**
+//     （用户下一次请求就花不出去），却回 200 让人以为改成功了。
+//
+// 显式零值（`false` / `0`）仍然合法——那是真实意图（"先建后上架"/"这一期不给授信"）。
+// 判据只能看原始键（`httpface.HasJSONKey`，含显式 null），故先 `DecodeRaw` 再看键，
+// 最后才走结构校验。
+func decodeRequiredScalarInput[T any](w http.ResponseWriter, r *http.Request, keys ...string) (T, bool) {
+	var in T
+	body, err := httpface.DecodeRaw(r)
+	if err != nil {
+		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return in, false
+	}
+	for _, key := range keys {
+		has, err := httpface.HasJSONKey(body, key)
+		if err != nil {
+			httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+			return in, false
+		}
+		if !has {
+			httpface.WriteErr(w, http.StatusBadRequest, key+" is required")
+			return in, false
+		}
+	}
+	if err := httpface.Decode(r, &in); err != nil {
+		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return in, false
+	}
+	return in, true
+}
+
 // --- 套餐目录 CRUD ---
 
 // GetSubscriptionPlans 套餐目录列表（管理面含停用与软删）。
 //
-// `include_deleted` 缺省 **true**（管理面要能看到下架/已删的行才能恢复或排错）；
+// `include_deleted` 缺省 **true**（管理面要能看到已软删的行才能排错/审计）；
 // 显式 `include_deleted=false` 也不排除停用行（`enabled` 才是启停过滤）。
+//
+// **软删不可逆**：本切片没有恢复端点（`DELETE` 只写 `deleted_at`），且
+// `subscription_plans_name_key` 是普通唯一索引 ⇒ 被软删的名字**永久占用**，同名套餐
+// 再也建不出来。管理面能看到软删行是为了审计与"名字为什么冲突"，不是"能恢复"。
 func (h *AdminAPI) GetSubscriptionPlans(w http.ResponseWriter, r *http.Request, params GetSubscriptionPlansParams) {
 	lq, err := pageToQuery(params.Page, params.PageSize)
 	if err != nil {
@@ -86,9 +139,9 @@ func (h *AdminAPI) GetSubscriptionPlans(w http.ResponseWriter, r *http.Request, 
 
 // PostSubscriptionPlans 建套餐（201；name 唯一冲突 ⇒ 409，周期/金额越界 ⇒ 400）。
 func (h *AdminAPI) PostSubscriptionPlans(w http.ResponseWriter, r *http.Request) {
-	var in SubscriptionPlanInput
-	if err := httpface.Decode(r, &in); err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+	// `enabled` 必须**在场**（bool 的缺席与 false 同形，见 `decodeRequiredScalarInput`）。
+	in, ok := decodeRequiredScalarInput[SubscriptionPlanInput](w, r, "enabled")
+	if !ok {
 		return
 	}
 	plan, err := h.svc.CreateSubscriptionPlan(r.Context(), subscriptionPlanInput(in))
@@ -117,9 +170,8 @@ func (h *AdminAPI) PutSubscriptionPlan(w http.ResponseWriter, r *http.Request, i
 	if !validSubscriptionID(w, id) {
 		return
 	}
-	var in SubscriptionPlanInput
-	if err := httpface.Decode(r, &in); err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+	in, ok := decodeRequiredScalarInput[SubscriptionPlanInput](w, r, "enabled")
+	if !ok {
 		return
 	}
 	plan, err := h.svc.UpdateSubscriptionPlan(r.Context(), id, subscriptionPlanInput(in))
@@ -132,6 +184,9 @@ func (h *AdminAPI) PutSubscriptionPlan(w http.ResponseWriter, r *http.Request, i
 
 // DeleteSubscriptionPlan 软删套餐（204 无 body；没有硬删入口——四表的 plan_id 是
 // NO ACTION 外键，硬删会让历史订阅 23503）。
+//
+// 软删**不可逆**：没有恢复端点，且 `subscription_plans_name_key` 是普通唯一索引
+// （不含 `deleted_at` 谓词）⇒ 名字被永久占用，同名套餐此后一律 409。
 func (h *AdminAPI) DeleteSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64) {
 	if !validSubscriptionID(w, id) {
 		return
@@ -255,12 +310,11 @@ func (h *AdminAPI) PatchSubscription(w http.ResponseWriter, r *http.Request, id 
 // PatchSubscriptionCycle 改**本期**额度（只改这一期：周期行 granted_amount 与授信
 // 行金额同事务；不动条款 ⇒ 下一期回到套餐值）。已收口或 0 额周期 ⇒ 409。
 func (h *AdminAPI) PatchSubscriptionCycle(w http.ResponseWriter, r *http.Request, id int64, n int) {
-	if !validSubscriptionID(w, id) {
+	if !validSubscriptionID(w, id) || !validCycleIndex(w, n) {
 		return
 	}
-	var in PatchSubscriptionCycleRequest
-	if err := httpface.Decode(r, &in); err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+	in, ok := decodeRequiredScalarInput[PatchSubscriptionCycleRequest](w, r, "granted_amount_usd")
+	if !ok {
 		return
 	}
 	cycle, err := h.svc.PatchSubscriptionCycle(r.Context(), id, n,

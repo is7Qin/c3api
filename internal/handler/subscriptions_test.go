@@ -242,9 +242,36 @@ func TestSubscriptionAdminPlanValidation(t *testing.T) {
 	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", subPlanInputJSON(t, bad))
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 
-	// 未知键 → 400（严格解码）
-	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", `{"name":"x","price_usd":1,"nope":1}`)
+	// 未知键 → 400（严格解码；`enabled` 必须一起给，否则先被在场校验拦下，
+	// 这条用例就不再证明 DisallowUnknownFields 了）
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans",
+		`{"name":"x","price_usd":1,"enabled":true,"nope":1}`)
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// `enabled` **键缺席** ⇒ 400：bool 的缺席与显式 false 解码后无法区分，零值语义会
+	// 把一个"要上架"的套餐静默建成下架（用户面目录里看不见）。schema 的 required
+	// 不是运行时校验，所以这里显式判原始 JSON 的键。
+	withoutEnabled := fmt.Sprintf(`{"name":"no-enabled","period_kind":"days","period_count":30,` +
+		`"price_usd":1,"allowance_usd":0,"renew_at_current_price":false,` +
+		`"concurrency_floor":0,"grace_days":3,"sort":0}`)
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", withoutEnabled)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "enabled is required")
+
+	// 显式 false 是合法意图（先建后上架）⇒ 201，且行是下架状态
+	hidden := subPlanInput("explicit-off", 1, 0)
+	hidden.Enabled = false
+	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", subPlanInputJSON(t, hidden))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var offPlan SubscriptionPlan
+	decodeInto(t, rec, &offPlan)
+	require.False(t, offPlan.Enabled)
+
+	// PUT 走同一个解码辅助：键缺席同样 400（整体替换也不许"漏一个字段就静默下架"）
+	rec = h.do(t, http.MethodPut, fmt.Sprintf("/api/admin/subscription-plans/%d", offPlan.Id),
+		withoutEnabled)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "enabled is required")
 
 	// 分页参数非法 → 400（pageToQuery：page_size 上限 1000）
 	rec = h.do(t, http.MethodGet, "/api/admin/subscription-plans?page_size=1001", "")
@@ -266,6 +293,36 @@ func TestSubscriptionAdminPlanValidation(t *testing.T) {
 	decodeInto(t, rec, &list)
 	require.Len(t, list.Items, 1, "enabled=false 只返回下架行")
 	require.Equal(t, "off", list.Items[0].Name)
+}
+
+// TestSubscriptionAdminPlanListQueryMapping GET /subscription-plans 的四个筛选/分页轴
+// **原样下传**（谓词归仓储，D2a 的 PG 用例钉；这里只验搬运——尤其 `search`，
+// 它此前只有「不传」的路径被覆盖，`?search=` 到 `PlanListQuery.Name` 的映射没有证据）。
+func TestSubscriptionAdminPlanListQueryMapping(t *testing.T) {
+	h := newSubAdminHarness(t)
+	h.createPlan(t, subPlanInput("alpha", 1, 1))
+
+	rec := h.do(t, http.MethodGet,
+		"/api/admin/subscription-plans?search=alp&enabled=true&include_deleted=false&page=3&page_size=7", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NotEmpty(t, h.store.planListQueries)
+	last := h.store.planListQueries[len(h.store.planListQueries)-1]
+	require.Equal(t, "alp", last.Name, "search → PlanListQuery.Name")
+	require.NotNil(t, last.Enabled)
+	require.True(t, *last.Enabled)
+	require.False(t, last.IncludeDeleted, "显式 false 原样下传")
+	require.Equal(t, 7, last.Limit)
+	require.Equal(t, 14, last.Offset, "page=3 & page_size=7 ⇒ offset 14")
+
+	// 缺省：include_deleted=true（管理面要能排错/审计软删行）、enabled 三态的中态（nil）
+	rec = h.do(t, http.MethodGet, "/api/admin/subscription-plans", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	last = h.store.planListQueries[len(h.store.planListQueries)-1]
+	require.True(t, last.IncludeDeleted, "include_deleted 缺省 true")
+	require.Nil(t, last.Enabled, "不传 enabled ⇒ 不过滤")
+	require.Empty(t, last.Name)
+	require.Equal(t, 20, last.Limit)
+	require.Equal(t, 0, last.Offset)
 }
 
 // TestSubscriptionAdminCreateSubscriptions POST /subscriptions：201、starts_at 必填
@@ -475,6 +532,26 @@ func TestSubscriptionAdminPatchCycle(t *testing.T) {
 		fmt.Sprintf("/api/admin/subscriptions/%d/cycles/0", sub.Id), `{"granted_amount_usd":-1}`)
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 
+	// `granted_amount_usd` **键缺席** ⇒ 400（不能静默清零本期授信：缺席与显式 0 在
+	// 解码后同形，而"改成本 0"会让用户下一次请求就花不出去，却回 200 像成功了）
+	rec = h.do(t, http.MethodPatch, fmt.Sprintf("/api/admin/subscriptions/%d/cycles/0", sub.Id), `{}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "granted_amount_usd is required")
+
+	// 负槽号 ⇒ 400（槽号从 0 起；交给 service 只会得到一条误导性的 409
+	// "这一格没有未收口周期"——那是冲突，不是"参数非法"）
+	rec = h.do(t, http.MethodPatch,
+		fmt.Sprintf("/api/admin/subscriptions/%d/cycles/-1", sub.Id), `{"granted_amount_usd":1}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "invalid cycle index")
+
+	// 显式 0 仍是合法意图（这一期不给授信）⇒ 200
+	rec = h.do(t, http.MethodPatch,
+		fmt.Sprintf("/api/admin/subscriptions/%d/cycles/0", sub.Id), `{"granted_amount_usd":0}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	decodeInto(t, rec, &cycle)
+	require.Zero(t, cycle.GrantedAmountUsd)
+
 	// 缺失订阅 ⇒ 404
 	rec = h.do(t, http.MethodPatch, "/api/admin/subscriptions/999999/cycles/0",
 		`{"granted_amount_usd":1}`)
@@ -513,6 +590,24 @@ func TestSubscriptionAdminGrant(t *testing.T) {
 	require.Equal(t, PostSubscriptionGrantResponseOutcome(service.IssueOutcomeSkipped), resp.Outcome)
 	require.Nil(t, resp.Cycle, "skipped ⇒ cycle null")
 	require.Contains(t, rec.Body.String(), `"cycle":null`)
+
+	// issued：把时间真值挪到「上一期已结束、下一期还没到点」——补发真的建一行。
+	// 这是三个结局里唯一会**发钱**的分支（此前只有 service 层用例覆盖）。
+	u4 := h.createUser(t, "grant-issued@example.com", 0)
+	live := h.createSub(t, u4.ID, plan.Id, now.Add(-time.Minute))
+	require.NoError(t, h.store.WithTx(t.Context(), func(tx repository.TxStore) error {
+		// 首期已发（有周期行 ⇒ 下一槽号 = 1），但时间真值退回到一小时前结束的那一格。
+		return tx.UpdateSubscriptionActivation(t.Context(), live.Id,
+			now.Add(-31*24*time.Hour), now.Add(-time.Hour), domain.SubscriptionStatusActive)
+	}))
+	rec = h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/grant", live.Id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	decodeInto(t, rec, &resp)
+	require.Equal(t, PostSubscriptionGrantResponseOutcome(service.IssueOutcomeIssued), resp.Outcome)
+	require.NotNil(t, resp.Cycle, "issued ⇒ 该槽的周期行")
+	require.Equal(t, 1, resp.Cycle.CycleIndex)
+	require.Positive(t, resp.Cycle.GrantedAmountUsd, "issued 必须真的发一笔授信")
+	require.Less(t, resp.Cycle.GrantedAmountUsd, 10.0, "迟到只让首期变短，不吞已付时长")
 
 	// 409：排期到将来（pending，period_end 在将来且没有周期行）
 	u3 := h.createUser(t, "grant-409@example.com", 0)
@@ -585,21 +680,24 @@ func TestSubscriptionAdminChange(t *testing.T) {
 	pricey := h.createPlan(t, subPlanInput("pricey", 40, 40))
 	now := time.Now().UTC()
 
-	// 降级 ⇒ 400
+	// 降级 ⇒ 400。错误串是**冻结契约**（D3 前端按这两串区分"降级"与"余额不足"，
+	// 见 `service/errors/errors.go` 的 `ErrDowngradeNotAllowed`）：断言完整串，
+	// 只断子串（`"downgrade"`）会让文案被改成"no downgrade allowed"这类措辞时静默
+	// 放过——那正是前端停止识别的时刻。
 	u1 := h.createUser(t, "chg-down@example.com", 10_000_000_000)
 	sub := h.createSub(t, u1.ID, pricey.Id, now.Add(-time.Minute))
 	rec := h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/change", sub.Id),
 		fmt.Sprintf(`{"target_plan_id":%d}`, cheap.Id))
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	require.Contains(t, rec.Body.String(), "downgrade")
+	require.Contains(t, rec.Body.String(), "subscription downgrade is not allowed")
 
-	// 升级但余额不足 ⇒ 400
+	// 升级但余额不足 ⇒ 400（同上：完整冻结串）
 	u2 := h.createUser(t, "chg-poor@example.com", 0)
 	sub2 := h.createSub(t, u2.ID, cheap.Id, now.Add(-time.Minute))
 	rec = h.do(t, http.MethodPost, fmt.Sprintf("/api/admin/subscriptions/%d/change", sub2.Id),
 		fmt.Sprintf(`{"target_plan_id":%d}`, pricey.Id))
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	require.Contains(t, rec.Body.String(), "insufficient")
+	require.Contains(t, rec.Body.String(), "insufficient balance for subscription upgrade")
 
 	// 余额充足 ⇒ 200：条款替换为新套餐，时间真值不变
 	u3 := h.createUser(t, "chg-ok@example.com", 100*domain.MoneyUnitsPerUSD)
@@ -666,62 +764,88 @@ func TestSubscriptionAdminOpsRegistered(t *testing.T) {
 // 承诺了这件事、代码里却没有——这里用真实 service + 日志 sink 把它钉住（只靠 diff
 // 复查的话，下一次重构会静默丢掉这行）。
 //
+// **两个 nil 各自独立**：判据是 `meta.CycleIndex == nil || meta.Segment == nil`，
+// 所以「只缺一个」也必须留痕（`&&` 写错成 `||`／反之都会让其中一种"来路不明的单"
+// 静默伪装成正常的首期单）。三种形状逐一断言。
+//
 // 走 `svc.CompleteOrder`（notify 与查单共用的履约入口，同一个行锁与分支矩阵），
 // 不需要支付账户/验签：订阅单的履约不涉协议调用。
 func TestFulfilmentWarnsOnNullSlotColumns(t *testing.T) {
-	logPath := filepath.Join(t.TempDir(), "fulfil.log")
-	log, err := logx.New("warn", logPath)
-	require.NoError(t, err)
-	// 先关 sink 再让 t.TempDir 清理（Windows 上不关闭就删不掉日志文件）。
-	t.Cleanup(func() { require.NoError(t, log.Close()) })
+	slot := func(n int) *int { return &n }
+	for _, tc := range []struct {
+		name     string
+		cycle    *int
+		segment  *int
+		wantWarn bool
+	}{
+		{name: "both null", cycle: nil, segment: nil, wantWarn: true},
+		{name: "only cycle_index null", cycle: nil, segment: slot(0), wantWarn: true},
+		{name: "only segment null", cycle: slot(0), segment: nil, wantWarn: true},
+		// 对照：两个都在场 ⇒ **不**留痕（否则这条 WARN 会变成每次都写的噪声）
+		{name: "both present", cycle: slot(0), segment: slot(0), wantWarn: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "fulfil.log")
+			log, err := logx.New("warn", logPath)
+			require.NoError(t, err)
+			// 先关 sink 再让 t.TempDir 清理（Windows 上不关闭就删不掉日志文件）。
+			t.Cleanup(func() { require.NoError(t, log.Close()) })
 
-	ctx := t.Context()
-	store := newFakeStore()
-	svc := service.New(service.Deps{
-		Store: store, Scheduler: fakeSched{}, Invalidate: service.NopInvalidator{},
-		Auth: &fakeKeys{}, EmailCodeStore: store, Log: log,
-	})
-	u, err := store.CreateUser(ctx, &domain.User{
-		Email: "slot@example.com", PasswordHash: "x", Role: domain.RoleUser,
-		Status: domain.UserStatusActive,
-	})
-	require.NoError(t, err)
-	plan, err := svc.CreateSubscriptionPlan(ctx, subPlanInputToService("basic", 10, 10))
-	require.NoError(t, err)
-	sub, err := svc.CreateSubscription(ctx, service.AdminSubscriptionInput{
-		UserID: u.ID, PlanID: plan.ID, StartsAt: time.Now().UTC().Add(-time.Minute),
-	})
-	require.NoError(t, err)
+			ctx := t.Context()
+			store := newFakeStore()
+			svc := service.New(service.Deps{
+				Store: store, Scheduler: fakeSched{}, Invalidate: service.NopInvalidator{},
+				Auth: &fakeKeys{}, EmailCodeStore: store, Log: log,
+			})
+			u, err := store.CreateUser(ctx, &domain.User{
+				Email: "slot@example.com", PasswordHash: "x", Role: domain.RoleUser,
+				Status: domain.UserStatusActive,
+			})
+			require.NoError(t, err)
+			plan, err := svc.CreateSubscriptionPlan(ctx, subPlanInputToService("basic", 10, 10))
+			require.NoError(t, err)
+			sub, err := svc.CreateSubscription(ctx, service.AdminSubscriptionInput{
+				UserID: u.ID, PlanID: plan.ID, StartsAt: time.Now().UTC().Add(-time.Minute),
+			})
+			require.NoError(t, err)
 
-	// 手工造一张 raw 槽号为 NULL 的订阅单（手写/历史数据的形状）：仓储写面允许
-	// `CycleIndex/Segment` 为 nil，履约时按 0/0 处理。
-	var ord *domain.Order
-	require.NoError(t, store.WithTx(ctx, func(tx repository.TxStore) error {
-		created, createErr := tx.CreateSubscriptionOrder(ctx, &domain.Order{
-			OutTradeNo: "P20260101000000ABCDEFGHJK", UserID: u.ID,
-			Provider: domain.ProviderEpayV2, AccountKey: "acct_slot",
-			Status: domain.OrderStatusPending, CreditMilli: plan.Price, PayMinor: 100,
-			Currency: "CNY", RateMicro: 1_000_000, PayType: "alipay",
-			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
-			Kind: domain.OrderKindSubscription, SubscriptionID: &sub.ID,
+			// 手工造一张 raw 槽号形状受控的订阅单（手写/历史数据的形状）：仓储写面允许
+			// `CycleIndex/Segment` 为 nil，履约时按 0/0 处理。
+			var ord *domain.Order
+			require.NoError(t, store.WithTx(ctx, func(tx repository.TxStore) error {
+				created, createErr := tx.CreateSubscriptionOrder(ctx, &domain.Order{
+					OutTradeNo: "P20260101000000ABCDEFGHJK", UserID: u.ID,
+					Provider: domain.ProviderEpayV2, AccountKey: "acct_slot",
+					Status: domain.OrderStatusPending, CreditMilli: plan.Price, PayMinor: 100,
+					Currency: "CNY", RateMicro: 1_000_000, PayType: "alipay",
+					CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
+					Kind: domain.OrderKindSubscription, SubscriptionID: &sub.ID,
+					CycleIndex: tc.cycle, Segment: tc.segment,
+				})
+				ord = created
+				return createErr
+			}))
+			require.NotNil(t, ord)
+
+			alreadyPaid, err := svc.CompleteOrder(ctx, service.CompleteInput{
+				Provider: domain.ProviderEpayV2, AccountKey: "acct_slot",
+				OutTradeNo: ord.OutTradeNo, TradeNo: "GW-SLOT-1", MoneyMinor: 100,
+				Status: domain.NotifyStatusPaid,
+			})
+			require.NoError(t, err)
+			require.False(t, alreadyPaid)
+
+			require.NoError(t, log.Sync())
+			raw, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			if tc.wantWarn {
+				require.Contains(t, string(raw), "null_slot",
+					"raw 槽号 NULL 必须留痕，不能静默按 0/0")
+				return
+			}
+			require.NotContains(t, string(raw), "null_slot", "两个槽号都在场时不得写 null_slot 噪声")
 		})
-		ord = created
-		return createErr
-	}))
-	require.NotNil(t, ord)
-
-	alreadyPaid, err := svc.CompleteOrder(ctx, service.CompleteInput{
-		Provider: domain.ProviderEpayV2, AccountKey: "acct_slot",
-		OutTradeNo: ord.OutTradeNo, TradeNo: "GW-SLOT-1", MoneyMinor: 100,
-		Status: domain.NotifyStatusPaid,
-	})
-	require.NoError(t, err)
-	require.False(t, alreadyPaid)
-
-	require.NoError(t, log.Sync())
-	raw, err := os.ReadFile(logPath)
-	require.NoError(t, err)
-	require.Contains(t, string(raw), "null_slot", "raw 槽号 NULL 必须留痕，不能静默按 0/0")
+	}
 }
 
 // subPlanInputToService 建套餐用的 service 入参（USD → 单位在测试里自算）。

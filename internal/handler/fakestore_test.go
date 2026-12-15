@@ -3559,6 +3559,21 @@ func (f *fakeStore) CreateOrder(ctx context.Context, o *domain.Order) (*domain.O
 	return &out, nil
 }
 
+// entShapedOrder 模拟 **ent 读回**的订单形状：`orders.kind`/`subscription_id`/
+// `cycle_index`/`segment` 是 0023 的 raw 列，ent 实体不认识它们 ⇒
+// `repository.toDomainOrder` 不填这四项（见 `repository/subscription_order_repo.go`
+// 的 `SubscriptionOrderMeta` 注释："`OrderRepo.GetOrderByID` 返回的
+// `domain.Order.Kind` 恒为空串"）。
+//
+// fake 必须同样抹掉，否则 handler 层的支付主题用例会对着一个**生产里不存在的**
+// `Kind` 断言（`paySubject` 的重签残差也就永远测不出来）。
+func entShapedOrder(o *domain.Order) *domain.Order {
+	c := *o
+	c.Kind = ""
+	c.SubscriptionID, c.CycleIndex, c.Segment = nil, nil, nil
+	return &c
+}
+
 func (f *fakeStore) GetOrderByID(ctx context.Context, id int64) (*domain.Order, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -3566,8 +3581,7 @@ func (f *fakeStore) GetOrderByID(ctx context.Context, id int64) (*domain.Order, 
 	if !ok {
 		return nil, missingErr(id)
 	}
-	c := *o
-	return &c, nil
+	return entShapedOrder(o), nil
 }
 
 func (f *fakeStore) ListOrders(ctx context.Context, q repository.OrderQuery) ([]*domain.Order, int64, error) {
@@ -3593,8 +3607,7 @@ func (f *fakeStore) ListOrders(ctx context.Context, q repository.OrderQuery) ([]
 		if q.CreatedTo != nil && o.CreatedAt.After(*q.CreatedTo) {
 			continue
 		}
-		c := *o
-		rows = append(rows, &c)
+		rows = append(rows, entShapedOrder(o))
 	}
 	slices.SortFunc(rows, func(a, b *domain.Order) int { return cmp.Compare(b.ID, a.ID) })
 	total := int64(len(rows))
@@ -3698,7 +3711,10 @@ type fakeSubState struct {
 	// 参数有没有被丢掉」的唯一断言面（同 probeRuleStateQueries 先例；时间窗谓词本身
 	// 归仓储，已由 D2a 的 PG 用例钉住，这里只验搬运）。
 	subListQueries []inputmodel.SubscriptionListQuery
-	seq            int64
+	// planListQueries 记录每次 ListPlans 收到的查询（同上先例）：`search`/`enabled`/
+	// `include_deleted`/分页四轴是否原样下传，只能在 handler 层断言。
+	planListQueries []inputmodel.PlanListQuery
+	seq             int64
 }
 
 func newFakeSubState() fakeSubState {
@@ -3760,6 +3776,7 @@ func (f *fakeStore) activeSubLocked(userID int64) *domain.Subscription {
 func (f *fakeStore) ListPlans(ctx context.Context, q inputmodel.PlanListQuery) ([]*domain.SubscriptionPlan, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.planListQueries = append(f.planListQueries, q)
 	out := make([]*domain.SubscriptionPlan, 0, len(f.plans))
 	for _, p := range f.plans {
 		if !q.IncludeDeleted && p.DeletedAt != nil {
