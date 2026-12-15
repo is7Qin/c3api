@@ -992,7 +992,7 @@ func TestSweepMetrics_PG(t *testing.T) {
 	plan := pgSubPlan(t, repos, "pg-sweep-metrics", 1_000, 500, 1)
 	pastStart := now.AddDate(0, 0, -40)
 
-	// issue_lag_seconds：只统计 auto_renew 且未取消的订阅。
+	// issue_lag_seconds：只统计 auto_renew、未取消、**未终态**的订阅。
 	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-m-lag@example.com", 0), plan,
 		domain.SubscriptionStatusGrace, domain.SubscriptionSourcePurchase, true, 7,
 		pastStart, pastStart, now.Add(-60*time.Second))
@@ -1003,21 +1003,32 @@ func TestSweepMetrics_PG(t *testing.T) {
 		domain.SubscriptionStatusCanceled, domain.SubscriptionSourcePurchase, true, 7,
 		pastStart, pastStart, now.Add(-90*24*time.Hour))
 	require.NoError(t, repos.SetCanceledAt(ctx, canceled.ID, now.Add(-time.Hour)))
+	// 终态 + auto_renew + 极老的期末：若计入，lag 会恒为 90 天（M1：终态排除）。
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-m-lag-exp@example.com", 0), plan,
+		domain.SubscriptionStatusExpired, domain.SubscriptionSourcePurchase, true, 7,
+		pastStart, pastStart, now.Add(-90*24*time.Hour))
 
 	lag, err := repos.SubscriptionIssueLagSeconds(ctx, now)
 	require.NoError(t, err)
-	require.InDelta(t, 60, lag, 2, "lag = max(now − period_end)，只算 auto_renew 且未取消")
+	require.InDelta(t, 60, lag, 2,
+		"lag = max(now − period_end)，只算 auto_renew 且未取消、未终态（终态行会让它单调增长）")
 
-	// renewal_pending_orders：排除 checkout 首单（cycle_index=0）与已付单。
+	// renewal_pending_orders：排除 checkout 首单（cycle_index=0）、已付单与**终态订阅**。
 	u := pgSubUser(t, repos, "sw-m-orders@example.com", 0)
 	sub := pgSweepSub(t, repos, u, plan, domain.SubscriptionStatusActive,
 		domain.SubscriptionSourcePurchase, true, 3, pastStart, pastStart, now.Add(-time.Hour))
 	pgSweepOrder(t, repos, sub, "m-renew", 1, 0, domain.OrderStatusPending, 1_000, now.Add(time.Hour))
 	pgSweepOrder(t, repos, sub, "m-checkout", 0, 0, domain.OrderStatusPending, 1_000, now.Add(time.Hour))
 	pgSweepOrder(t, repos, sub, "m-paid", 2, 0, domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
+	// 终态订阅的未决续费单：永远不会再被推进 ⇒ 不得计入（M1）。
+	deadSub := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-m-orders-dead@example.com", 0), plan,
+		domain.SubscriptionStatusExpired, domain.SubscriptionSourcePurchase, true, 3,
+		pastStart, pastStart, now.AddDate(0, 0, -2))
+	pgSweepOrder(t, repos, deadSub, "m-renew-dead", 1, 0, domain.OrderStatusPending, 1_000, now.Add(time.Hour))
 	orders, err := repos.RenewalPendingOrderCount(ctx)
 	require.NoError(t, err)
-	require.EqualValues(t, 1, orders, "只算 cycle_index > 0 的 pending 订阅单")
+	require.EqualValues(t, 1, orders,
+		"只算 cycle_index > 0、订阅未终态的 pending 订阅单")
 
 	// reclaim_backlog_rows：与回收语句**同一谓词**（未收口周期认领的行不计）。
 	expired := now.Add(-time.Hour)

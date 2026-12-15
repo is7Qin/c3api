@@ -1306,11 +1306,19 @@ func (r *Repository) ListSweepAbandonedUserIDs(ctx context.Context, now time.Tim
 // 事务面：`/ops` 的面板值不是资金真值，读到一个跨毫秒的快照是可接受的。
 
 // subscriptionIssueLagSecondsSQL 续费积压秒数：**只统计 `auto_renew AND
-// canceled_at IS NULL AND period_end < now`**（设计 §12：不把「不再续订」的历史订阅
-// 算进去，否则 lag 恒真）。
+// canceled_at IS NULL AND status IN ('active','grace') AND period_end < now`**
+// （设计 §12：不把「不再续订」的历史订阅算进去，否则 lag 恒真）。
+//
+// `status IN ('active','grace')` 是对设计 §12 字面的**有意偏离**（评审 B 的 M1）：
+// 终态行（`expired`/`canceled`）的 `period_end` 恒在过去，计入后 lag 会随库里历史
+// 订阅单调增长 ⇒「0 = 无积压」这个面板语义永远不成立（面板只会显示一个越来越大的
+// 秒数）。`canceled` 本已由 `canceled_at IS NULL` 排除；`expired` 必须显式排除。
+// 代价：一个真卡住的订阅被 sweep 落成 `expired` 之后不再计入 lag——那一刻它不再是
+// 「积压」而是「已终止」，归 `expired` 事件与设计 §12 的终止率口径。
 const subscriptionIssueLagSecondsSQL = `SELECT COALESCE(MAX(EXTRACT(EPOCH FROM ($1::timestamptz - s.period_end))), 0)::bigint
  FROM public.subscriptions s
- WHERE s.auto_renew AND s.canceled_at IS NULL AND s.period_end < $1::timestamptz`
+ WHERE s.auto_renew AND s.canceled_at IS NULL AND s.status IN ('active', 'grace')
+   AND s.period_end < $1::timestamptz`
 
 // SubscriptionIssueLagSeconds 续费积压秒数（0 = 无积压）。
 func (r *Repository) SubscriptionIssueLagSeconds(ctx context.Context, now time.Time) (int64, error) {
@@ -1323,8 +1331,15 @@ func (r *Repository) SubscriptionIssueLagSeconds(ctx context.Context, now time.T
 
 // renewalPendingOrderCountSQL 续费未决单数：`cycle_index > 0` 把 **checkout 首单**
 // （恒 `cycle_index=0`）排除在外——首单挂起是用户在付款，不是续费失败（m1）。
-const renewalPendingOrderCountSQL = `SELECT count(*) FROM public.orders
- WHERE kind = 'subscription' AND status = 'pending' AND cycle_index > 0`
+//
+// `JOIN subscriptions … status NOT IN ('expired','canceled')`（评审 B 的 M1）：
+// 订阅一旦终态，它的未决续费单永远不会再被 sweep 推进（动作 B 的候选谓词要求
+// `status ∈ (active, grace)`）⇒ 计数只增不减，「0 = 无积压」同样失真。内连接同时
+// 排除了 `subscription_id IS NULL` 的行（D9 的 `ON DELETE SET NULL` / 未回填的历史单）。
+const renewalPendingOrderCountSQL = `SELECT count(*) FROM public.orders o
+ JOIN public.subscriptions s ON s.id = o.subscription_id
+ WHERE o.kind = 'subscription' AND o.status = 'pending' AND o.cycle_index > 0
+   AND s.status NOT IN ('expired', 'canceled')`
 
 // RenewalPendingOrderCount 未决续费单数（等待余额/渠道支付）。
 func (r *Repository) RenewalPendingOrderCount(ctx context.Context) (int64, error) {

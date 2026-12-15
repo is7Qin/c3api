@@ -661,11 +661,15 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   因此「锁订阅行 + 事务内查重」是当前的唯一闸门）。
 - **四条指标**（`SubscriptionIssueLagSeconds` / `ReclaimBacklogRows` /
   `RenewalPendingOrderCount` / `WalletCreditAgeSeconds`）都是只读计数，每轮一次：
-  - `issue_lag_seconds` 只统计 `auto_renew AND canceled_at IS NULL AND period_end < now`
-    （把「不再续订」的历史订阅算进去会让 lag 恒真）；
+  - `issue_lag_seconds` 只统计 `auto_renew AND canceled_at IS NULL AND status IN
+    ('active','grace') AND period_end < now`（把「不再续订」的历史订阅算进去会让 lag 恒真；
+    **终态排除**是对设计 §12 字面的有意偏离——`expired` 行的 `period_end` 恒在过去，计入后
+    面板值随历史单调增长，「0 = 无积压」永远不成立）；
   - `reclaim_backlog_rows` **复用** `temp_reclaim.go` 的 `reclaimCandidatePredicate`
     （与回收语句同一文本；分叉会让面板长期显示空转的积压）；
-  - `renewal_pending_orders` 用 `cycle_index > 0` 排除 checkout 首单；
+  - `renewal_pending_orders` 用 `cycle_index > 0` 排除 checkout 首单，并 `JOIN
+    subscriptions … status NOT IN ('expired','canceled')`（终态订阅的未决单永远不会再被
+    推进，计入同样会让计数只增不减；内连接顺带排除 `subscription_id IS NULL` 的行）；
   - `wallet_credit_age_seconds` **没有覆盖索引**（0022 的部分索引谓词只有 `amount > 0`），
     大表上是一次回表扫描。实测（4 行夹具，`TestSweepMetrics_PG`）≈ 0.6–1.3 ms；
     真库放量后若逼近 spec §11 的 **100ms** 上限，停下来报告而不是默默压在门禁里。
