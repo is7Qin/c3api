@@ -303,11 +303,14 @@ func TestProrationBPGoldStandard(t *testing.T) {
 				ProrationBP(boundaryStart, boundaryEnd, tc.now, 2*60*time.Second))
 		})
 	}
-	// 金标准的另一半：授予额度 = ⌊allowance × bp / 10000⌋。
+	// 金标准的另一半：授予额度 = ⌊allowance × bp / 10000⌋。bp 与授予额度都按**字面量**
+	// 分别断言：不拿 `GrantedUnits(allowance, ProrationBP(...))` 组合出期望值——两个实现
+	// 函数互相遮掩时（一个偏大、一个偏小）组合值仍可能落回金标准，拆开才钉得住。
 	now := time.Date(2026, 12, 18, 7, 0, 0, 0, shanghai)
-	require.Equal(t, int64(4516), GrantedUnits(10000, ProrationBP(boundaryStart, boundaryEnd, now, 0)))
-	require.Equal(t, int64(45), GrantedUnits(100, ProrationBP(boundaryStart, boundaryEnd, now, 0)),
-		"小额套餐按 floor 取整")
+	bp := ProrationBP(boundaryStart, boundaryEnd, now, 0)
+	require.Equal(t, 4516, bp)
+	require.Equal(t, int64(4516), GrantedUnits(10000, bp))
+	require.Equal(t, int64(45), GrantedUnits(100, bp), "小额套餐按 floor 取整")
 }
 
 // TestProrationBPDecisionOrder 钉 §7.2 三条 + r1 修正的**判定顺序**：先判「整周期已过」，

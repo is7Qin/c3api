@@ -317,8 +317,15 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   `(order_id) WHERE order_id IS NOT NULL`（一期一张付款单）都在**新表**上 ⇒ 属 expand；
   `orders` 上的两个部分唯一（`kind='subscription' AND status='pending'` 等）是既有表的
   tightening ⇒ **只能随 `0024_subscription_contract`** 落，0023 里一个都没有。
+  **大库锁窗口**：`orders` 是既有热表 + 迁移逐条单事务 ⇒ ⑤ 段取到的最强锁持到 COMMIT，
+  三条带校验 CHECK 的**全表扫描**与那条非并发 btree 索引把 `orders` 的读写都压住（实测
+  锁级：`ADD COLUMN`/`ADD CONSTRAINT CHECK` = AccessExclusive、`CREATE INDEX` = Share、
+  FK 校验 = ShareRowExclusive）；带外 runbook（`NOT VALID` → 独立事务
+  `VALIDATE CONSTRAINT` + `CREATE INDEX CONCURRENTLY`，或择低峰升级）写在 up 文件头，
+  口径同 0022——`CONCURRENTLY` 只能出现在 `--` 注释里（正文会被 `forbiddenSQLPattern` 拒），
+  且 0023 不是幂等文本 ⇒ 带外预建只能配**新迁移**，不能「先带外建、再跑本文件」。
   四张表都是普通表 `relkind='r'`，**不**入 `catalog.PartitionParents` /
-  `partition.partPartitionedParents`（无日分区；`subscription_events` 的保留期是有界
+  `repository.partPartitionedParents`（无日分区；`subscription_events` 的保留期是有界
   DELETE，不是 DROP 分区）。**down 是精确逆序**（先拆 orders 的索引/约束/四列，再按
   依赖倒序 DROP 四表）⇒ down 后 catalog **逐字节**回到 at0022。
 - **`RequiredVersion` 已抬到 23**（0016 改了既有金额数据的**语义**——本二进制按 1e-9

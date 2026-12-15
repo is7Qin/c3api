@@ -265,8 +265,11 @@
       排除前 4 次区间 39,786–40,761；≈ `amount > 0` 基线 40,050；断言 ≤1.5× 且 <0.25× 总行
       340,050）——父 `Bitmap Heap Scan` 的 `Plan Rows` 是过滤后的 2,296（排除前区间
       2,295–2,453），**不是**这个数。
-    - **执行一次**（`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`）：排除落地后实测 28.94 ms /
-      shared_hit=145,450 / shared_read=0 / `Rows Removed by Filter`=20,050 / Sort `quicksort`
+    - **执行一次**（`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`）：排除落地后实测 28.94 ms
+      （`execution_ms` 口径的**复现边界**：28.94 ms 是**空载**值；并发负载下同一腿可到数百
+      ms 至 ~2 s（31.67 ms 与 1,984.86 ms 都有实测）⇒ **时间不作阈值**）/
+      shared_hit=145,450（**逐位可复现**：这条索引腿的 buffer 数逐位一致）/ shared_read=0 /
+      `Rows Removed by Filter`=20,050 / Sort `quicksort`
       `Memory` 1,550 KB（排除前 4 次：28.2–33.0 ms、shared_hit=144,818 恒定——**多出的
       ~630 buffers 就是那个 Anti 节点的空表 Seq Scan**，行过滤与排序面不变）。**`EXPLAIN (ANALYZE)` 不返回 affected /
       `UPDATE n` 标签**（无 RETURNING 时 Update 节点 rows=0.00）⇒ 事后 `SELECT count(*)`
@@ -283,8 +286,9 @@
       tempbalance_user_id_expires_at`（`Index Cond: expires_at IS NOT NULL AND expires_at <
       now()` 落在 `(user_id, expires_at)` 第二列，PG 18 skip scan），**不是 Seq Scan**；位图
       索引腿 `Plan Rows` 19,807（排除落地后 1 次运行；排除前 4 次区间 19,694–20,318）、堆
-      `Filter: amount > 0`、`Rows Removed by Filter`=0；执行 30.91 ms / shared_hit=148,046 /
-      shared_read=0（排除前 4 次：29.6–44.0 ms / 147,180）；
+      `Filter: amount > 0`、`Rows Removed by Filter`=0；执行 30.91 ms /
+      shared_hit=148,046（**单次观测，区间 148,046–187,674**：并发负载下同一腿实测到
+      187,674，只作量级参考、不作阈值）/ shared_read=0（排除前 4 次：29.6–44.0 ms / 147,180）；
       事后同样 5,000 置 0 / 15,000 正额。**不对 buffers 做严格数值断言**（受缓存状态影响）
       ——判别靠「索引名 == tempbalance_active_grant」+「索引腿 Plan Rows ∝ amount>0」。
     - **两条解读提示**：① **Sort 是全量排序不是 top-N**（`Limit → LockRows → Sort`：行锁之后

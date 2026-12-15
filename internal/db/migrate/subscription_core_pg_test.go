@@ -25,6 +25,7 @@ import (
 	"database/sql"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 )
 
@@ -236,6 +237,78 @@ VALUES ('sub-core-neg', 0, 'p', 'k', 'pending', 0, 0, 'USD', 1000000, 'alipay', 
 	for _, col := range []string{"kind", "subscription_id", "cycle_index", "segment"} {
 		require.True(t, relationColumnExists(t, db, "orders", col), "重放后 orders.%s 必须回来", col)
 	}
+}
+
+// TestSubscriptionCoreConstraintsRejectInvalidRows 是 0023 三条**结构闸门**的负向证据
+// （正向形状由 TestSubscriptionCoreUpDownPG 证明）：必须由 DB 自己拦下行，而不是只靠 D2
+// 的 Go 侧校验。断言方式与上面 orders 的 nullable CHECK 同型，但取 **SQLSTATE + 约束名**
+// （只看错误文案会随 PG 版本/本地化漂移）：
+//
+//	subscriptions_one_active_user      同一 user 的第二个活跃订阅 ⇒ 23505
+//	subscription_cycles_settled_check  只写 settled_at 不写 close_reason ⇒ 23514
+//	subscription_events_action_shape   action='Bad-Action' ⇒ 23514
+func TestSubscriptionCoreConstraintsRejectInvalidRows(t *testing.T) {
+	ctx := context.Background()
+	db := newEmptyDB(t)
+	// 空库 → head：直接升到 23（`AllowContract` 只放行 0001…0022 里既有的 contract 条目，
+	// 与本用例要验的 0023 无关）。
+	_, err := Up(ctx, db, UpOptions{AllowContract: true})
+	require.NoError(t, err)
+
+	// 夹具：1 user + 1 套餐 + 该 user 的 1 条活跃订阅。id 一律由 identity 发（显式写 id
+	// 不推进序列，后面「不带 id」的插入就会撞主键，而不是撞目标约束）。
+	execScript(t, db, `
+INSERT INTO public.users (email, password_hash, created_at, updated_at)
+VALUES ('sub-core-constraints@example.com', 'sub-core-hash', now(), now());
+`)
+	var userID, planID, subID int64
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT id FROM public.users WHERE email = 'sub-core-constraints@example.com'`).Scan(&userID))
+	require.NoError(t, db.QueryRowContext(ctx, `
+INSERT INTO public.subscription_plans (name, period_kind, period_count, price, allowance)
+VALUES ('sub-core-constraints-plan', 'days', 30, 0, 0) RETURNING id`).Scan(&planID))
+	require.NoError(t, db.QueryRowContext(ctx, `
+INSERT INTO public.subscriptions (user_id, plan_id, period_kind, period_count, price, allowance,
+                                  status, source, started_at, period_start, period_end, anchor_day)
+VALUES ($1, $2, 'days', 30, 0, 0, 'active', 'purchase', now(), now(),
+        now() + interval '30 days', 1) RETURNING id`, userID, planID).Scan(&subID))
+
+	// ① 一人一活跃（**含排期未开始**的 pending）：第二个活跃行必须撞部分唯一索引。
+	_, err = db.ExecContext(ctx, `
+INSERT INTO public.subscriptions (user_id, plan_id, period_kind, period_count, price, allowance,
+                                  status, source, started_at, period_start, period_end, anchor_day)
+VALUES ($1, $2, 'days', 30, 0, 0, 'pending', 'admin', now(), now(),
+        now() + interval '30 days', 1)`, userID, planID)
+	requirePGConstraint(t, err, "23505", "subscriptions_one_active_user",
+		"同一 user 的第二个活跃订阅必须被 subscriptions_one_active_user 拒绝")
+
+	// ② 收口的唯一记法：settled_at 与 close_reason 必须同生同灭。
+	_, err = db.ExecContext(ctx, `
+INSERT INTO public.subscription_cycles (subscription_id, cycle_index, plan_id, period_kind,
+                                        period_count, price, allowance, period_start,
+                                        period_end, settled_at)
+VALUES ($1, 0, $2, 'days', 30, 0, 0, now(), now() + interval '30 days', now())`, subID, planID)
+	requirePGConstraint(t, err, "23514", "subscription_cycles_settled_check",
+		"只写 settled_at 不写 close_reason 必须被 subscription_cycles_settled_check 拒绝")
+
+	// ③ action 是**形状** CHECK（`^[a-z_]{1,24}$`；词表由 D2 的 Go 常量收敛）：
+	// 大写 / 连字符必须被拒。
+	_, err = db.ExecContext(ctx, `
+INSERT INTO public.subscription_events (subscription_id, action, actor_kind)
+VALUES ($1, 'Bad-Action', 'user')`, subID)
+	requirePGConstraint(t, err, "23514", "subscription_events_action_shape",
+		"action 必须过 subscription_events_action_shape（^[a-z_]{1,24}$）")
+}
+
+// requirePGConstraint 断言 err 链里有 *pgconn.PgError，且 SQLSTATE 与**约束名**都对得上
+// （约束名是「哪条闸门真的拦下了」的证据；只看错误文案会随 PG 版本/本地化漂移）。
+func requirePGConstraint(t *testing.T, err error, wantCode, wantConstraint, msg string) {
+	t.Helper()
+	require.Error(t, err, msg)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr, "%s: 必须是 PG 错误（%s）", msg, wantCode)
+	require.Equal(t, wantCode, pgErr.Code, "%s: SQLSTATE", msg)
+	require.Equal(t, wantConstraint, pgErr.ConstraintName, "%s: 约束名", msg)
 }
 
 // countOrdersUniqueIndexes 数 orders 上的**非主键**唯一索引（0001 有两条；

@@ -28,6 +28,11 @@
 --      快照**（不可变历史数据）。`groups` 硬删不得改写历史行；`temp_balances` 一侧则是
 --      D9 的删用户路径：`temp_balances` 与 `subscriptions → subscription_cycles` 都按
 --      CASCADE 走，NO ACTION 外键会 23503 挡住删用户，CASCADE 外键会误删审计周期行。
+--      第三个**无外键**的引用列是 `order_id`：订单是**财务事实**，且订单删除不在产品
+--      路径上（`orders` 不硬删，D9 删用户时也保留订单行、只由 `orders_subscription_fk`
+--      断开关联）⇒ 既没有「父行消失留下悬空引用」的风险，也不必用级联/置空去改动财务
+--      事实；周期 ↔ 订单的回溯走 `subscription_cycles_order_id` 这个部分唯一索引
+--      （`WHERE order_id IS NOT NULL`，见 ③），不是外键。
 --   ③ `subscription_cycles` 的 `(subscription_id, cycle_index, segment)` 唯一键是
 --      **发放幂等闸门**（`INSERT … ON CONFLICT DO NOTHING RETURNING id`）；`order_id` 的
 --      部分唯一是「一期一张付款单」的作用域。
@@ -60,6 +65,46 @@
 -- `unused_amount`）按**当前最小金额单位**解读（1 USD = 1e9 单位，`domain.MoneyUnitsPerUSD`；
 -- 与 `usage_logs.cost`、`temp_balances.amount` 同口径）。本迁移只建表、无回填、无缩放。
 -- `proration_bp` 是万分数（10000 = 整周期），**不是**金额。
+--
+-- # ⑤ 段在既有热表 `orders` 上的锁窗口（大库 runbook，照 0018:14-20、0019:40-43、
+--   0022:24-31 的先例）
+--
+-- `orders` 是既有表，而迁移**逐条单事务**（`migrate.go` 包注释）⇒ ⑤ 段任何一句取到的
+-- 最强锁都持到 COMMIT，这段时间里 `orders` 的读写都被压住：
+--   - `ADD COLUMN … DEFAULT` 只改元数据（PG 11+ 把默认值存进 `pg_attribute`，不重写表），
+--     但取 **ACCESS EXCLUSIVE**——⑤ 段第一句就是它，窗口从这里开始计时；
+--   - 三条**带校验**的 CHECK（`orders_kind_check` / `orders_cycle_index_check` /
+--     `orders_segment_check`）各做**一次全表扫描**（锁级别同 ACCESS EXCLUSIVE；写成
+--     `NOT VALID` 只写目录、不扫表，锁级别一样但窗口几乎为零）；
+--   - `orders_subscription_fk` 校验时再扫一遍 `orders`（实测取 SHARE ROW EXCLUSIVE，
+--     同时对被引用的 `subscriptions` 取同一把锁——新表为空，代价可忽略）；
+--   - `orders_kind_status_created_at` 是**非并发** btree（取 SHARE，堵写不堵读；但本事务
+--     已握着 ACCESS EXCLUSIVE）。
+-- 量级锚：0018 实测 1.2 亿行 ≈28 s/条全表校验扫描 ⇒ 本段 ≈ 4 次扫描（3 CHECK + 1 FK）
+-- 加一次索引构建（`orders` 是事务表、不分区，规模通常远小于 `usage_logs`，别照搬
+-- 0018 的秒数）。
+--
+-- 两条运维路线（**迁移正文保持这个简单版本**：不写 `NOT VALID` / `VALIDATE` /
+-- `CONCURRENTLY`——`CONCURRENTLY` 被 `forbiddenSQLPattern` 拒在 up 正文之外，`VALIDATE`
+-- 被 `Test0023UpDownSQLPinned` 的「纯 expand」判据拒；且 `VALIDATE` 与 `NOT VALID` 必须
+-- 分在两个事务里才有意义）：
+--
+--   (a) 默认：把上面的窗口排进低峰变更，一次性升到 23；迁移 Job 的
+--       `activeDeadlineSeconds` 按数据量调大（见 `deploy/helm/README.md`）。
+--   (b) `orders` 已经很大时：把 ⑤ 段拆成**两条迁移**（0018 → 0019 的先例）——第一条
+--       只落四列 + 三条 `ALTER TABLE public.orders ADD CONSTRAINT … CHECK (…) NOT VALID`
+--       （只写目录、不扫表），索引带外预建
+--
+--         CREATE INDEX CONCURRENTLY orders_kind_status_created_at
+--           ON public.orders (kind, status, created_at);
+--
+--       （`CONCURRENTLY` 不能在迁移事务里跑），再由下一条迁移在独立事务里
+--       `VALIDATE CONSTRAINT`（实测只取 ShareUpdateExclusive，不堵读写）。
+--       ⚠ 本文件**不是幂等文本**（既没有 `IF NOT EXISTS`，`ADD COLUMN`/`ADD CONSTRAINT`
+--       也没法重放）：带外预建同名对象会让本迁移 42701 / 42710 / 42P07，所以 (b) 必须
+--       落在**新的迁移文件**里，不能「先带外建、再跑本文件」。0018/0022 之所以能
+--       「先带外建、再跑迁移」，正是因为它们用了 `NOT VALID` 与 `CREATE INDEX IF NOT
+--       EXISTS`。
 --
 -- ⚠ 已应用迁移不可变；本文件一经合并即冻结（checksum 漂移会让二进制 NotReady）。
 --
