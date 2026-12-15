@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package billing
+
+// 孤儿授信回收 worker 单测（spec temp-grant-reclaim W3 ①–⑦；**无 PG**：fake
+// reclaimer 顶替仓储端口）。
+//
+// 同步纪律：不用 `time.Sleep` 掩盖竞态——同步一律走 channel 屏障 + watchdog
+// （`awaitReclaimCalls` 只在 5s 内等不到时 FailNow，不是"等一会儿"）；读完
+// 统计前用 `cancel()` + `Close()` 做**确定性收敛**（loopDone 关闭发生在本轮
+// sweep 记账之后 ⇒ 发生后读 stats 无竞态）；时间相关的两条统计（成功/失败清零）
+// 直接调 `sweep`（同步函数）避免 ticker 调度噪声。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/worker"
+)
+
+// reclaimResult fake 的一次调用结果（script 逐项消费；用完返回 (0,nil)）。
+type reclaimResult struct {
+	n   int64
+	err error
+}
+
+// scriptedReclaimer 记录调用次数与 batchLimit 的 fake 端口；每次调用往 called
+// 发一个 1-based 序号（屏障）。
+type scriptedReclaimer struct {
+	mu     sync.Mutex
+	script []reclaimResult
+	calls  int
+	limits []int
+	called chan int
+}
+
+func newScriptedReclaimer(script ...reclaimResult) *scriptedReclaimer {
+	return &scriptedReclaimer{script: script, called: make(chan int, 64)}
+}
+
+func (r *scriptedReclaimer) ReclaimExpiredTempBalances(_ context.Context, batchLimit int) (int64, error) {
+	r.mu.Lock()
+	idx := r.calls
+	r.calls++
+	r.limits = append(r.limits, batchLimit)
+	var res reclaimResult
+	if idx < len(r.script) {
+		res = r.script[idx]
+	}
+	r.mu.Unlock()
+	r.called <- idx + 1
+	return res.n, res.err
+}
+
+func (r *scriptedReclaimer) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func (r *scriptedReclaimer) limitsSeen() []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]int(nil), r.limits...)
+}
+
+// awaitReclaimCalls 屏障等 n 次调用（超时只防死锁，不是"等一会儿"）。
+func awaitReclaimCalls(t *testing.T, rec *scriptedReclaimer, n int, what string) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		select {
+		case <-rec.called:
+		case <-time.After(5 * time.Second):
+			require.FailNowf(t, "回收调用未发生", "%s：等第 %d 次调用超时（已收到 %d 次）", what, i+1, rec.callCount())
+		}
+	}
+}
+
+// startAndAwaitFirstSweep 启动 worker 并等第 n 次调用；返回 (cancel, closeFn)。
+// closeFn 取消 ctx 并等 loop 退出（Close 幂等，重复调用安全）。
+func startAndAwaitFirstSweep(t *testing.T, w *TempReclaimWorker, rec *scriptedReclaimer, n int, what string) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, w.Start(ctx))
+	awaitReclaimCalls(t, rec, n, what)
+	return func() {
+		cancel()
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		require.NoError(t, w.Close(closeCtx))
+	}
+}
+
+func tempReclaimStatsOf(t *testing.T, w *TempReclaimWorker) TempReclaimStats {
+	t.Helper()
+	st, ok := w.Stats().(TempReclaimStats)
+	require.True(t, ok, "Stats() 必须返回 TempReclaimStats 值类型（ops JSON 契约）")
+	return st
+}
+
+// TestTempReclaimWorkerSweepLoopsUntilZero W3 ①：fake 序列 (2,nil),(1,nil),(0,nil)
+// ⇒ 一轮 3 次调用、LastReclaimed==3 / TotalReclaimed==3 / Succeeded==1 / Attempts==1；
+// 并覆盖 `BatchLimit <= 0 → 默认 5000` 的回退（每次调用拿到 5000）。
+func TestTempReclaimWorkerSweepLoopsUntilZero(t *testing.T) {
+	rec := newScriptedReclaimer(
+		reclaimResult{n: 2},
+		reclaimResult{n: 1},
+		reclaimResult{n: 0},
+	)
+	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour, BatchLimit: 0}, rec, nil)
+
+	stop := startAndAwaitFirstSweep(t, w, rec, 3, "首轮循环到 n==0")
+	stop() // 取消 ctx + Close：loopDone 关闭发生在 sweep 记账之后 ⇒ 读 stats 无竞态
+
+	require.Equal(t, 3, rec.callCount(), "一轮必须循环到 n==0 为止（2,1,0 = 3 次调用）")
+	for i, limit := range rec.limitsSeen() {
+		require.Equal(t, defaultTempReclaimBatchLimit, limit, "BatchLimit<=0 必须回退默认 5000（第 %d 次调用）", i+1)
+	}
+
+	st := tempReclaimStatsOf(t, w)
+	require.EqualValues(t, 1, st.Attempts, "Attempts = sweep 轮数")
+	require.EqualValues(t, 1, st.Succeeded, "Succeeded = 成功轮数")
+	require.Zero(t, st.ConsecutiveFailures)
+	require.EqualValues(t, 3, st.LastReclaimed, "LastReclaimed = 本轮累计置 0 行数（2+1）")
+	require.EqualValues(t, 3, st.TotalReclaimed, "TotalReclaimed = 累计置 0 行数")
+	require.NotZero(t, st.LastRunUnixMs, "LastRunUnixMs 必须记录本轮时刻")
+	require.NotZero(t, st.LastSuccessUnixMs, "LastSuccessUnixMs 必须记录成功时刻")
+	require.Empty(t, st.LastError, "从未失败 ⇒ last_error 为空（omitempty 键缺席）")
+}
+
+// TestTempReclaimWorkerStopsRunOnError W3 ②：中途 error ⇒ 本轮停（不再调用）、
+// ConsecutiveFailures==1、LastError 非空、不 panic。
+func TestTempReclaimWorkerStopsRunOnError(t *testing.T) {
+	boom := errors.New("reclaim expired temp balances: boom")
+	rec := newScriptedReclaimer(
+		reclaimResult{n: 2},
+		reclaimResult{err: boom},
+		reclaimResult{n: 999}, // 不得被消费到：error 之后本轮必须停
+	)
+	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, rec, nil)
+
+	stop := startAndAwaitFirstSweep(t, w, rec, 2, "错误中途停止本轮")
+	stop()
+
+	require.Equal(t, 2, rec.callCount(), "error 后本轮必须停止（第 3 个 script 项不得被消费）")
+	st := tempReclaimStatsOf(t, w)
+	require.EqualValues(t, 1, st.Attempts)
+	require.Zero(t, st.Succeeded, "失败轮不计 Successed")
+	require.EqualValues(t, 1, st.ConsecutiveFailures, "连续失败轮数必须累计")
+	require.Contains(t, st.LastError, "boom", "LastError 必须携带仓储包装错误文本")
+	require.EqualValues(t, 2, st.LastReclaimed, "失败轮也记已置 0 的那部分行（2 行真的被回收了）")
+	require.EqualValues(t, 2, st.TotalReclaimed, "已回收行计入累计（不是成功轮才计）")
+	require.Zero(t, st.LastSuccessUnixMs, "从未成功 ⇒ last_success_unix_ms = 0")
+}
+
+// TestTempReclaimWorkerStatsTransitions 统计状态机（直接调同步 sweep，无 ticker）：
+// 失败 → 再失败（连续累计）→ 成功（清零 consecutive_failures、保留 LastError 供
+// 事后排查、推进 LastSuccessUnixMs）。
+func TestTempReclaimWorkerStatsTransitions(t *testing.T) {
+	rec := newScriptedReclaimer(
+		reclaimResult{err: errors.New("reclaim expired temp balances: db down")},
+		reclaimResult{err: errors.New("reclaim expired temp balances: db down")},
+		reclaimResult{n: 1},
+		reclaimResult{n: 0},
+	)
+	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, rec, nil)
+	ctx := context.Background()
+
+	w.sweep(ctx)
+	st := tempReclaimStatsOf(t, w)
+	require.EqualValues(t, 1, st.Attempts)
+	require.EqualValues(t, 1, st.ConsecutiveFailures)
+	require.Contains(t, st.LastError, "db down")
+
+	w.sweep(ctx)
+	st = tempReclaimStatsOf(t, w)
+	require.EqualValues(t, 2, st.Attempts)
+	require.EqualValues(t, 2, st.ConsecutiveFailures, "连续失败必须累计")
+	require.Zero(t, st.Succeeded)
+
+	w.sweep(ctx) // 成功：一次调用返回 1，再一次返回 0
+	st = tempReclaimStatsOf(t, w)
+	require.EqualValues(t, 3, st.Attempts)
+	require.EqualValues(t, 1, st.Succeeded)
+	require.Zero(t, st.ConsecutiveFailures, "成功一轮必须清零连续失败")
+	require.Contains(t, st.LastError, "db down", "成功后保留最后一次失败文本（事后排查用）")
+	require.EqualValues(t, 1, st.LastReclaimed)
+	require.EqualValues(t, 1, st.TotalReclaimed)
+	require.NotZero(t, st.LastSuccessUnixMs)
+}
+
+// TestTempReclaimWorkerClose W3 ③ + Close 语义：ctx 取消 ⇒ loopDone 已关、Close 在
+// 预算内返回；幂等；未 Start 安全；预算耗尽时 Warn 后返回（有界等待）。
+func TestTempReclaimWorkerClose(t *testing.T) {
+	// 未 Start 的 worker：Close 安全（幂等）。
+	unstarted := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, newScriptedReclaimer(), nil)
+	require.NoError(t, unstarted.Close(context.Background()), "未 Start 的 Close 必须安全返回")
+
+	rec := newScriptedReclaimer() // 恒返回 (0,nil)：首轮一次调用即收敛
+	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, rec, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, w.Start(ctx))
+	awaitReclaimCalls(t, rec, 1, "启动首轮")
+
+	// 预算已耗尽的 Close：loop 仍在等 ticker ⇒ Warn 后立刻返回（有界等待，不挂死）。
+	expired, expireCancel := context.WithCancel(context.Background())
+	expireCancel()
+	require.NoError(t, w.Close(expired), "Close 必须被 ctx 预算截断并返回 nil（Warn 不升级为 error）")
+
+	// 取消 loop ctx：loop 退出 ⇒ loopDone 关闭。
+	cancel()
+	loopDone := w.loopDone
+	require.NotNil(t, loopDone, "Start 必须记录 loopDone")
+	select {
+	case <-loopDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "ctx 取消后 loop 未退出")
+	}
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	require.NoError(t, w.Close(closeCtx), "loop 已退出时 Close 必须在预算内返回")
+	require.NoError(t, w.Close(closeCtx), "Close 必须幂等")
+}
+
+// TestTempReclaimWorkerStartRejectsSecondCall W3 ④：重复 Start 返回 error。
+func TestTempReclaimWorkerStartRejectsSecondCall(t *testing.T) {
+	rec := newScriptedReclaimer()
+	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, rec, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, w.Start(ctx))
+	awaitReclaimCalls(t, rec, 1, "启动首轮")
+
+	err := w.Start(ctx)
+	require.Error(t, err, "重复 Start 必须返回错误（startOnce 不复位）")
+	require.Contains(t, err.Error(), "already started")
+
+	cancel()
+	require.NoError(t, w.Close(context.Background()))
+}
+
+// TestTempReclaimWorkerFirstRunImmediately W3 ⑦：Start 后首轮立即执行（不等第一个
+// tick：Interval=1h，只有「首轮立即跑」才会在屏障内被观测到调用）。
+func TestTempReclaimWorkerFirstRunImmediately(t *testing.T) {
+	rec := newScriptedReclaimer() // 恒 (0,nil)：一次调用即结束本轮
+	w := NewTempReclaimWorker(TempReclaimConfig{Interval: time.Hour}, rec, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, w.Start(ctx))
+	awaitReclaimCalls(t, rec, 1, "Start 后首轮必须立即执行（Interval=1h，等不到 tick）")
+
+	cancel()
+	require.NoError(t, w.Close(context.Background()))
+	require.Equal(t, 1, rec.callCount(), "interval=1h 时只应有首轮的那一次调用")
+}
+
+// TestTempReclaimWorkerNameAndDefaults W3 ⑤ + 构造契约：Name="temp-reclaim"；
+// 零值配置回退 10min/5000；正配置被尊重。
+func TestTempReclaimWorkerNameAndDefaults(t *testing.T) {
+	var _ worker.Worker = &TempReclaimWorker{} // 编译期：worker 三件套
+
+	require.Equal(t, "temp-reclaim", (&TempReclaimWorker{}).Name(), "Name 是运维面/日志的稳定标识")
+
+	defaults := NewTempReclaimWorker(TempReclaimConfig{}, nil, nil)
+	require.Equal(t, 10*time.Minute, defaults.interval, "Interval<=0 → 默认 10 分钟（实现选择）")
+	require.Equal(t, 5000, defaults.batchLimit, "BatchLimit<=0 → 默认 5000（实现选择）")
+
+	custom := NewTempReclaimWorker(TempReclaimConfig{Interval: 3 * time.Second, BatchLimit: 7}, nil, nil)
+	require.Equal(t, 3*time.Second, custom.interval, "正配置必须被尊重（测试注入用）")
+	require.Equal(t, 7, custom.batchLimit)
+}
+
+// TestTempReclaimWorkerZeroValueSafe 零值安全：`&TempReclaimWorker{}` 的
+// Name/Stats/Close 均不得 panic；nil receiver 的 Stats 返回零值结构。
+func TestTempReclaimWorkerZeroValueSafe(t *testing.T) {
+	zero := &TempReclaimWorker{}
+	require.Equal(t, "temp-reclaim", zero.Name())
+	require.Equal(t, TempReclaimStats{}, zero.Stats(), "零值 Stats 必须是零值结构")
+	require.NoError(t, zero.Close(context.Background()), "零值 Close 不得 panic")
+
+	var nilWorker *TempReclaimWorker
+	require.Equal(t, "temp-reclaim", nilWorker.Name(), "nil receiver Name 不得 panic")
+	require.Equal(t, TempReclaimStats{}, nilWorker.Stats(), "nil receiver Stats 返回零值结构")
+	require.NoError(t, nilWorker.Close(context.Background()), "nil receiver Close 不得 panic")
+}
+
+// TestTempReclaimWorkerStatsJSONShape W3 ⑥：JSON 键形状——空状态 7 键（last_error
+// omitempty 缺席），LastError 非空时 8 键出现 last_error。键名即 /ops/workers 契约。
+func TestTempReclaimWorkerStatsJSONShape(t *testing.T) {
+	emptyKeys := []string{
+		"attempts",
+		"succeeded",
+		"consecutive_failures",
+		"last_reclaimed",
+		"total_reclaimed",
+		"last_run_unix_ms",
+		"last_success_unix_ms",
+	}
+
+	w := NewTempReclaimWorker(TempReclaimConfig{}, nil, nil)
+	require.Equal(t, TempReclaimStats{}, w.Stats(), "新 worker 的 stats 为全零值（空状态）")
+
+	raw, err := json.Marshal(w.Stats())
+	require.NoError(t, err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(raw, &got))
+	require.Len(t, got, 7, "空状态恰好 7 键（last_error omitempty 缺席）")
+	for _, k := range emptyKeys {
+		_, present := got[k]
+		require.True(t, present, "stats 必须暴露 %q（清单见 openapi WorkerStatus.stats 注释）", k)
+	}
+	_, hasErr := got["last_error"]
+	require.False(t, hasErr, "空 LastError 不得出现 last_error 键（omitempty）")
+
+	raw, err = json.Marshal(TempReclaimStats{LastError: "reclaim expired temp balances: boom"})
+	require.NoError(t, err)
+	var withErr map[string]any
+	require.NoError(t, json.Unmarshal(raw, &withErr))
+	require.Len(t, withErr, 8, "LastError 非空时 8 键（含 last_error）")
+	require.Equal(t, "reclaim expired temp balances: boom", withErr["last_error"])
+}
