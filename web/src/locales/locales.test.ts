@@ -72,6 +72,44 @@ const DYNAMIC_SENTINELS = [
   'ops.stats.total_reclaimed',
   'ops.stats.last_run_unix_ms',
   'ops.stats.last_success_unix_ms',
+  // 订阅制（spec subscription-console）：状态徽章、周期文案、来源/操作者/收口原因都由
+  // 运行时值拼出（`subscriptions.status.${status}` 等），静态抽取器看不见；周期文案由
+  // `lib/subscription.ts` 的 `periodLabel` 返回**变量 key**（页面 `t(label.key, {count})`），
+  // 抽取器同样看不见。settings 的两组由 setting key 动态拼接（同 payment 先例）。
+  'subscriptions.status.pending',
+  'subscriptions.status.active',
+  'subscriptions.status.grace',
+  'subscriptions.status.expired',
+  'subscriptions.status.canceled',
+  'subscriptions.period.days',
+  'subscriptions.period.months',
+  'subscriptions.source.purchase',
+  'subscriptions.source.admin',
+  'subscriptions.actor.user',
+  'subscriptions.actor.admin',
+  'subscriptions.actor.worker',
+  'subscriptions.closeReason.expire',
+  'subscriptions.closeReason.revoke',
+  'subscriptions.closeReason.upgrade',
+  'settings.labels.subscription.enabled',
+  'settings.labels.subscription.sweep_interval_seconds',
+  'settings.labels.subscription.events_retention_days',
+  'settings.labels.subscription.report_max_days',
+  'settings.descs.subscription.enabled',
+  'settings.descs.subscription.sweep_interval_seconds',
+  'settings.descs.subscription.events_retention_days',
+  'settings.descs.subscription.report_max_days',
+  // 错误面文案经 `lib/subscription.ts` 的状态码映射返回**变量 key**（页面 `t(key)`），
+  // 抽取器看不见；这两条特殊 409/404 文案同理（由套餐保存 / 下单路径单独选取）。
+  'subscriptions.errors.invalid',
+  'subscriptions.errors.forbidden',
+  'subscriptions.errors.notFound',
+  'subscriptions.errors.conflict',
+  'subscriptions.errors.disabled',
+  'subscriptions.errors.failed',
+  'subscriptions.plans.nameConflict',
+  'subscriptions.patchCycle.rejected',
+  'subscriptions.user.plans.planUnavailable',
 ]
 
 describe('locales 资源完整性', () => {

@@ -55,6 +55,15 @@ const GROUPS = [
     'payment.portal_base_url',
     'payment.order_ttl_minutes',
   ] },
+  // 订阅制（spec subscription-console §4.7 / 设计 §13）：**4 键**——总开关 + 续费扫描
+  // 间隔 + 事件保留天数 + 报表窗口上限。总开关同时决定控制台是否展示订阅四页
+  // （见 SUBSCRIPTION_SWITCH_KEY），故本组始终展示；周期/价格/授信是**数据**不是配置。
+  { id: 'subscription', keys: [
+    'subscription.enabled',
+    'subscription.sweep_interval_seconds',
+    'subscription.events_retention_days',
+    'subscription.report_max_days',
+  ] },
   // 内嵌页面：值是一整条 JSON 数组（顺序 = 侧栏顺序），必须走专用编辑器。放进 GROUPS
   // 即被 GROUPED_KEYS 自动排除在「其他」卡片之外——否则它会落到 SettingRow 的单行
   // Input 上，把结构吃掉（本仓刚因单行控件吃掉 PEM 换行踩过）。
@@ -68,6 +77,9 @@ const GROUPED_KEYS = new Set<string>(GROUPS.flatMap(g => g.keys))
 // 支付网关总开关：也是 GET /api/user/features 的 payment。保存后让开关缓存失效，
 // 侧栏与支付页闸门当场跟随（该缓存平时整页只取一次）。
 const PAYMENT_SWITCH_KEY = 'payment.enabled'
+// 订阅制总开关：也是 GET /api/user/features 的 subscription。与上面同款纪律：保存后
+// **只**失效开关缓存那一个精确键（不得整前缀失效——那会命中 ['user'] 前缀下的所有缓存）。
+const SUBSCRIPTION_SWITCH_KEY = 'subscription.enabled'
 
 const isPlainInt = (v: string) => /^\d+$/.test(v)
 
@@ -101,6 +113,7 @@ function SettingRow({ setting }: { setting: Setting }) {
     onSuccess: all => {
       qc.setQueryData(['settings'], all)
       if (key === PAYMENT_SWITCH_KEY) qc.invalidateQueries({ queryKey: FEATURES_QUERY_KEY })
+      if (key === SUBSCRIPTION_SWITCH_KEY) qc.invalidateQueries({ queryKey: FEATURES_QUERY_KEY })
       if (draftRef.current === pendingRef.current) {
         setDraft(toInput(all.find(s => s.Key === key)?.Value ?? current))
       }

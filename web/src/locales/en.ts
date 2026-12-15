@@ -234,6 +234,8 @@ export default {
     "rules": "Rules",
     "probeRules": "Probe rules",
     "redemptions": "Redemption codes",
+    "subscriptionPlans": "Subscription plans",
+    "subscriptions": "Subscriptions",
     "orders": "Payment orders",
     "paymentAccounts": "Payment accounts",
     "pricing": "Pricing",
@@ -2116,6 +2118,7 @@ export default {
       "mail": "Mail",
       "balanceWarning": "Balance warning",
       "payment": "Payment",
+      "subscription": "Subscription",
       "customPages": "Embedded pages",
       "captcha": "Human verification"
     },
@@ -2145,6 +2148,12 @@ export default {
         "notify_base_url": "Callback base URL",
         "portal_base_url": "Portal base URL",
         "order_ttl_minutes": "Order TTL (minutes)"
+      },
+      "subscription": {
+        "enabled": "Enable subscription console",
+        "sweep_interval_seconds": "Renewal sweep interval (seconds)",
+        "events_retention_days": "Subscription event retention (days)",
+        "report_max_days": "Subscription report window (days)"
       }
     },
     "descs": {
@@ -2173,6 +2182,12 @@ export default {
         "notify_base_url": "Only scheme + host (e.g. https://api.example.com); the callback and return paths are appended by the system.",
         "portal_base_url": "Portal base for the post-payment redirect; empty = absolute path /user/wallet.",
         "order_ttl_minutes": "Order lifetime in minutes; expired orders can still be credited."
+      },
+      "subscription": {
+        "enabled": "Master switch for the subscription surface: when off the console hides all four subscription pages (routes 404) and the user-facing subscription endpoints return 503. Admin subscription endpoints keep working (operational capability).",
+        "sweep_interval_seconds": "Granularity of the renewal/grace/expiry sweep (minimum 10 seconds); the first-cycle proration tolerance is twice this value.",
+        "events_retention_days": "Days of subscription events kept before the sweep deletes them (minimum 30).",
+        "report_max_days": "Upper bound for subscription report windows in days (minimum 1); the console never hard-codes window lengths."
       }
     },
     "policies": {
@@ -2672,6 +2687,8 @@ export default {
       "managementKeys": "Management Keys",
       "logs": "Logs",
       "stats": "Stats",
+      "plans": "Plans",
+      "subscription": "My subscription",
       "wallet": "Wallet",
       "supplierSection": "Supplier"
     },
@@ -3544,6 +3561,271 @@ export default {
     "deleting": "Stopping…",
     "deleted": "Account stopped",
     "deleteFailed": "Operation failed"
+  },
+  "subscriptions": {
+    "title": "Subscriptions",
+    "subtitle": "Subscriptions by user, status and creation window; click a row for terms, cycle history and events.",
+    "empty": "No subscriptions",
+    "filterEmpty": "No subscription matches these filters",
+    "filterUserId": "User ID (empty = all)",
+    "filterStatus": "Status",
+    "filterCreatedFrom": "Created from",
+    "filterCreatedTo": "Created to",
+    "all": "All",
+    "autoRenewOn": "Auto-renew",
+    "autoRenewOff": "No auto-renew",
+    "status": {
+      "pending": "Pending",
+      "active": "Active",
+      "grace": "Grace",
+      "expired": "Expired",
+      "canceled": "Canceled"
+    },
+    "period": {
+      "days": "{{count}} day(s)",
+      "months": "{{count}} month(s)"
+    },
+    "source": {
+      "purchase": "Purchase",
+      "admin": "Admin grant"
+    },
+    "actor": {
+      "user": "User",
+      "admin": "Admin",
+      "worker": "Worker"
+    },
+    "closeReason": {
+      "expire": "Expired",
+      "revoke": "Revoked",
+      "upgrade": "Upgraded"
+    },
+    "table": {
+      "id": "ID",
+      "userId": "User",
+      "planId": "Plan",
+      "status": "Status",
+      "period": "Current period",
+      "price": "Price",
+      "autoRenew": "Auto-renew",
+      "source": "Source",
+      "createdAt": "Created",
+      "actions": "Actions"
+    },
+    "detail": {
+      "title": "Subscription #{{id}}",
+      "desc": "Terms, cycle history, event timeline and the credit of the open cycle.",
+      "plan": "Plan",
+      "planMissing": "Plan unreadable — the recorded terms still apply",
+      "terms": "Terms",
+      "grant": "Credit (open cycle)",
+      "grantNone": "No open cycle",
+      "grantExpires": "Expires {{at}}",
+      "cycles": "Cycle history",
+      "cyclesEmpty": "No cycles yet",
+      "events": "Event timeline",
+      "eventsEmpty": "No events"
+    },
+    "cycles": {
+      "index": "Cycle",
+      "segment": "Segment",
+      "period": "Period",
+      "granted": "Granted",
+      "charged": "Charged",
+      "proration": "Proration (bp)",
+      "credit": "Credit used",
+      "closeReason": "Close reason",
+      "open": "Open"
+    },
+    "events": {
+      "at": "When",
+      "action": "Action",
+      "actor": "Actor",
+      "cycle": "Cycle",
+      "detail": "Detail",
+      "detailToggle": "Show detail"
+    },
+    "actions": {
+      "create": "Grant subscription",
+      "grant": "Re-issue a cycle",
+      "patchTerms": "Edit terms",
+      "patchCycle": "Edit this cycle",
+      "revoke": "Terminate now",
+      "change": "Upgrade"
+    },
+    "create": {
+      "title": "Grant a subscription",
+      "desc": "Admin grants are free of charge (no order) and can be scheduled into the future — the subscription stays pending until its start time.",
+      "userId": "User ID",
+      "planId": "Plan",
+      "startsAt": "Anchor time",
+      "startsAtHint": "Required: a missing or invalid value is rejected (never silently defaults to now).",
+      "autoRenew": "Auto-renew",
+      "invalid": "Enter a user ID, pick a plan and set the anchor time.",
+      "done": "Subscription created"
+    },
+    "grant": {
+      "title": "Re-issue a cycle",
+      "desc": "Idempotent: only runs when the current cycle has already ended. The outcome is reported below — an already issued slot is not granted twice.",
+      "outcomeIssued": "Cycle issued",
+      "outcomeAlready": "This cycle was already issued — nothing changed",
+      "outcomeSkipped": "Cycle skipped: the whole period has passed or the prorated share is zero"
+    },
+    "patchTerms": {
+      "title": "Edit terms",
+      "desc": "Replaces all seven term fields. Only future cycles are affected — the current cycle and its credit are untouched.",
+      "notice": "To change this cycle only, use “Edit this cycle” instead: a term change would silently reset next cycle to the plan value.",
+      "done": "Terms updated"
+    },
+    "patchCycle": {
+      "title": "Edit this cycle",
+      "desc": "Only the credit of the current cycle changes; the next cycle is granted from the terms again (back to the plan value).",
+      "amount": "Credit for this cycle (USD)",
+      "amountHint": "Lowering it below what was used does not claw anything back; the difference is simply not granted.",
+            "rejected": "This cycle cannot be changed: it is already closed or its grant is zero.",
+"done": "Cycle credit updated"
+    },
+    "revoke": {
+      "title": "Terminate this subscription now",
+      "desc": "Revokes immediately: unused credit is voided, nothing is refunded and nothing is clawed back. The subscription row is kept for history.",
+      "confirm": "Terminate",
+      "done": "Subscription terminated"
+    },
+    "change": {
+      "title": "Upgrade subscription",
+      "desc": "Upgrades take effect immediately: the remaining share of the current period is prorated and unused credit is offset against the amount due.",
+      "noTargets": "No plan is priced above the current terms of this subscription — there is nothing to upgrade to.",
+      "target": "Target plan",
+      "targetHint": "Only plans with a strictly higher daily rate are listed; the server remains authoritative.",
+      "done": "Subscription upgraded"
+    },
+    "downgradeHint": "Downgrading is not possible. Turn off auto-renew and subscribe again after the current period ends.",
+    "insufficientBalance": "Not enough balance for this upgrade. Top up and try again — the terms and credit are unchanged.",
+    "errors": {
+      "invalid": "The server rejected these values — check them and try again.",
+      "forbidden": "You do not have permission for this action.",
+      "notFound": "Not found — it may already have been removed.",
+      "conflict": "The state changed while you were editing (conflict). Refresh and try again.",
+      "disabled": "Subscriptions or payment are not enabled on this deployment.",
+      "failed": "The request failed. Please try again.",
+      "loadFailed": "Failed to load subscription data.",
+      "retry": "Retry"
+    },
+    "plans": {
+      "title": "Subscription plans",
+      "subtitle": "Plan catalog: price and credit are entered in USD and granted once per cycle.",
+      "new": "New plan",
+      "newTitle": "New plan",
+      "editTitle": "Edit plan",
+      "editDesc": "Saving replaces every field; the plan is what new subscriptions copy their terms from.",
+      "searchPlaceholder": "Search by plan name",
+      "includeDeleted": "Include deleted",
+      "empty": "No plans yet",
+      "emptyDesc": "Create a plan to sell subscriptions.",
+      "filterEmpty": "No plan matches this search",
+      "renewCurrent": "Renews at current price",
+      "renewLocked": "Renews at locked price",
+      "saved": "Plan saved",
+      "deleted": "Plan deleted",
+      "deleteTitle": "Delete plan",
+      "deleteDesc": "Delete plan \"{{name}}\"? Plans are only soft-deleted: existing subscriptions keep their recorded terms and the name stays reserved forever.",
+      "deleteConfirm": "Delete",
+      "table": {
+        "name": "Name",
+        "period": "Period",
+        "price": "Price",
+        "allowance": "Credit per cycle",
+        "renew": "Renewal pricing",
+        "enabled": "On sale",
+        "sort": "Sort",
+        "deletedAt": "Deleted at",
+        "actions": "Actions"
+      },
+      "fields": {
+        "name": "Name",
+        "description": "Description",
+        "periodKind": "Period unit",
+        "periodDays": "Days",
+        "periodMonths": "Months",
+        "periodCount": "Period count",
+        "periodHintDays": "1–365 days",
+        "periodHintMonths": "1–36 months (30 nominal days each)",
+        "priceUsd": "Price per cycle (USD)",
+        "priceHint": "0 creates a benefits-only plan; checkout refuses 0-amount orders.",
+        "allowanceUsd": "Credit per cycle (USD)",
+        "allowanceHint": "0 = benefits-only plan (group/concurrency only).",
+        "renewAtCurrentPrice": "Renew at the current plan price",
+        "renewHint": "Enabling this changes what existing auto-renewing subscribers pay from the next cycle on — a confirmation is required.",
+        "groupId": "Group to grant (ID)",
+        "groupNone": "Empty = no group",
+        "groupHint": "Group granted per cycle; leave empty to grant nothing.",
+        "concurrencyFloor": "Concurrency floor",
+        "concurrencyHint": "0 = do not raise the user's concurrency.",
+        "graceDays": "Grace days",
+        "graceHint": "0–30: how long the subscription survives a failed renewal.",
+        "enabled": "On sale",
+        "enabledHint": "Off = hidden from users; existing subscriptions are unaffected.",
+        "sort": "Sort",
+        "sortHint": "Ascending display order on the user-facing plan list."
+      },
+      "invalidName": "A plan name is required.",
+      "invalidPeriodCount": "The period count is out of range for the selected unit.",
+      "invalidPrice": "Enter a price of 0 or more, up to 10,000,000 USD.",
+      "invalidAllowance": "Enter a credit of 0 or more, up to 10,000,000 USD.",
+      "invalidGroup": "The group ID must be a positive integer, or empty.",
+      "invalidConcurrency": "The concurrency floor must be an integer of 0 or more.",
+      "invalidGrace": "Grace days must be an integer between 0 and 30.",
+      "invalidSort": "Sort must be an integer.",
+      "nameConflict": "A plan with this name already exists — names stay reserved even after deletion.",
+      "renewConfirm": {
+        "title": "Enable renewal at the current price?",
+        "p1": "Once enabled, every auto-renewing subscriber of this plan is charged the plan's current price from the next cycle on — any price change you make afterwards affects existing subscriptions immediately.",
+        "p2": "Once disabled, renewals keep each subscription's own locked-in price; price changes only affect new subscriptions.",
+        "p3": "Renewals already in grace or awaiting payment are unaffected — their price is already written into the order.",
+        "confirm": "Enable and save",
+        "cancel": "Cancel"
+      }
+    },
+    "user": {
+      "plans": {
+        "title": "Subscription plans",
+        "subtitle": "Pick a plan and pay per cycle; the credit is granted at the start of every cycle.",
+        "empty": "No plan on sale",
+        "emptyDesc": "Subscriptions are not available right now. Please check back later.",
+        "subscribe": "Subscribe",
+        "creating": "Creating order…",
+        "payType": "Payment method",
+        "payAmountNotice": "The amount charged depends on the gateway rate (limit {{min}}–{{max}} USD per order).",
+        "paymentDisabled": "Payment is not enabled, so subscriptions cannot be purchased.",
+        "noPayTypes": "No payment method is available right now.",
+        "alreadySubscribed": "You already have a subscription that is pending, active or in grace. Finish or let it expire before subscribing again.",
+        "allowanceLabel": "Credit per cycle",
+        "floorLabel": "Concurrency raised to at least {{count}}",
+        "noPayUrl": "The gateway returned no payment URL; nothing was charged. Please retry.",
+        "planUnavailable": "This plan is no longer on sale.",
+        "mySubscription": "My subscription"
+      },
+      "subscription": {
+        "title": "My subscription",
+        "subtitle": "Current status, cycle history and auto-renew. Unused credit does not carry over between cycles.",
+        "empty": "No subscription yet",
+        "emptyDesc": "You have not subscribed to any plan.",
+        "browse": "Browse plans",
+        "period": "Current period",
+        "creditBalance": "Credit balance",
+        "creditNone": "No credit left in this cycle",
+        "creditExpires": "Expires {{at}}",
+        "autoRenew": "Auto-renew",
+        "autoRenewOn": "Renews automatically when the cycle ends",
+        "autoRenewOff": "Ends when the current cycle ends; unused credit is voided",
+        "renewEnabled": "Auto-renew enabled",
+        "renewDisabled": "Auto-renew disabled",
+        "renewOffTitle": "Turn off auto-renew?",
+        "renewOffDesc": "The subscription ends when the current cycle ends: unused credit is voided and nothing is refunded. You can subscribe again afterwards.",
+        "renewOffConfirm": "Turn off",
+        "cycles": "Cycle history",
+        "cyclesEmpty": "No cycles yet"
+      }
+    }
   },
   "captcha": {
     "pending": "Please complete the human verification first",

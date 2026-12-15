@@ -195,7 +195,9 @@ describe('接线：开关取值与失效', () => {
   it('设置页：只在保存总开关后让开关缓存失效（键与 hook 同源）', () => {
     assert.ok(settings.includes("const PAYMENT_SWITCH_KEY = 'payment.enabled'"))
     assert.ok(settings.includes('if (key === PAYMENT_SWITCH_KEY) qc.invalidateQueries({ queryKey: FEATURES_QUERY_KEY })'))
-    assert.equal(count(settings, /FEATURES_QUERY_KEY/g), 2, '一处 import + 一处失效')
+    // 一处 import + 两处失效（payment.enabled / subscription.enabled 各一次；spec
+    // subscription-console §4.1 要求同步本计数）。
+    assert.equal(count(settings, /FEATURES_QUERY_KEY/g), 3, '一处 import + 两处定向失效')
   })
 })
 

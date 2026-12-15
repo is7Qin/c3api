@@ -234,6 +234,8 @@ export default {
     "rules": "规则",
     "probeRules": "探测规则",
     "redemptions": "兑换码",
+    "subscriptionPlans": "订阅套餐",
+    "subscriptions": "订阅管理",
     "orders": "支付订单",
     "paymentAccounts": "支付账户",
     "pricing": "模型价格",
@@ -2116,6 +2118,7 @@ export default {
       "mail": "邮件",
       "balanceWarning": "余额预警",
       "payment": "支付",
+      "subscription": "订阅",
       "customPages": "内嵌页面",
       "captcha": "人机验证"
     },
@@ -2145,6 +2148,12 @@ export default {
         "notify_base_url": "回调基址",
         "portal_base_url": "门户基址",
         "order_ttl_minutes": "订单有效期（分钟）"
+      },
+      "subscription": {
+        "enabled": "启用订阅控制台",
+        "sweep_interval_seconds": "续费扫描间隔（秒）",
+        "events_retention_days": "订阅事件保留（天）",
+        "report_max_days": "订阅报表窗口上限（天）"
       }
     },
     "descs": {
@@ -2173,6 +2182,12 @@ export default {
         "notify_base_url": "只填 scheme + host（如 https://api.example.com）；回调与跳转路径由系统拼接。",
         "portal_base_url": "支付完成后跳回的门户地址；留空 = 绝对路径 /user/wallet。",
         "order_ttl_minutes": "订单有效期（分钟）；过期仍可入账。"
+      },
+      "subscription": {
+        "enabled": "订阅面总开关：关闭后控制台隐藏订阅四页（路由 404），用户面订阅端点返回 503；管理面订阅端点照常（运营保留能力）。",
+        "sweep_interval_seconds": "续费/宽限/到期扫描的判定粒度（最小 10 秒）；首期折算容差是该值的 2 倍。",
+        "events_retention_days": "订阅事件保留天数，过期由扫描分批删除（最小 30）。",
+        "report_max_days": "订阅报表窗口上限（天，最小 1）；控制台不写死窗口长度。"
       }
     },
     "policies": {
@@ -2672,6 +2687,8 @@ export default {
       "managementKeys": "管理密钥",
       "logs": "日志",
       "stats": "统计",
+      "plans": "订阅套餐",
+      "subscription": "我的订阅",
       "wallet": "钱包",
       "supplierSection": "供应商"
     },
@@ -3544,6 +3561,271 @@ export default {
     "deleting": "停用中…",
     "deleted": "账户已停用",
     "deleteFailed": "操作失败"
+  },
+  "subscriptions": {
+    "title": "订阅管理",
+    "subtitle": "按用户、状态与创建时间窗查看订阅；点行看条款、周期历史与事件。",
+    "empty": "暂无订阅",
+    "filterEmpty": "没有符合筛选条件的订阅",
+    "filterUserId": "用户 ID（空 = 全部）",
+    "filterStatus": "状态",
+    "filterCreatedFrom": "创建时间（起）",
+    "filterCreatedTo": "创建时间（止）",
+    "all": "全部",
+    "autoRenewOn": "自动续费",
+    "autoRenewOff": "不再续订",
+    "status": {
+      "pending": "待开通",
+      "active": "生效中",
+      "grace": "宽限期",
+      "expired": "已过期",
+      "canceled": "已终止"
+    },
+    "period": {
+      "days": "{{count}} 天",
+      "months": "{{count}} 个月"
+    },
+    "source": {
+      "purchase": "用户购买",
+      "admin": "管理员开通"
+    },
+    "actor": {
+      "user": "用户",
+      "admin": "管理员",
+      "worker": "后台任务"
+    },
+    "closeReason": {
+      "expire": "到期收口",
+      "revoke": "吊销收口",
+      "upgrade": "升级收口"
+    },
+    "table": {
+      "id": "ID",
+      "userId": "用户",
+      "planId": "套餐",
+      "status": "状态",
+      "period": "当前周期",
+      "price": "价格",
+      "autoRenew": "自动续费",
+      "source": "来源",
+      "createdAt": "创建时间",
+      "actions": "操作"
+    },
+    "detail": {
+      "title": "订阅 #{{id}}",
+      "desc": "条款、周期历史、事件时间线与未收口周期的授信。",
+      "plan": "套餐",
+      "planMissing": "套餐不可读——仍按已记录条款继续",
+      "terms": "条款",
+      "grant": "授信（未收口周期）",
+      "grantNone": "无未收口周期",
+      "grantExpires": "到期 {{at}}",
+      "cycles": "周期历史",
+      "cyclesEmpty": "暂无周期",
+      "events": "事件时间线",
+      "eventsEmpty": "暂无事件"
+    },
+    "cycles": {
+      "index": "周期槽",
+      "segment": "段",
+      "period": "周期",
+      "granted": "发放额度",
+      "charged": "实收",
+      "proration": "折算（bp）",
+      "credit": "折抵",
+      "closeReason": "收口原因",
+      "open": "未收口"
+    },
+    "events": {
+      "at": "时间",
+      "action": "动作",
+      "actor": "操作者",
+      "cycle": "周期槽",
+      "detail": "详情",
+      "detailToggle": "展开详情"
+    },
+    "actions": {
+      "create": "后台开通",
+      "grant": "补发周期",
+      "patchTerms": "改条款",
+      "patchCycle": "改本期",
+      "revoke": "立即终止",
+      "change": "升级"
+    },
+    "create": {
+      "title": "后台开通订阅",
+      "desc": "管理员开通免单（不建订单），可以排期到将来——在起始时刻之前订阅保持待开通。",
+      "userId": "用户 ID",
+      "planId": "套餐",
+      "startsAt": "锚点时刻",
+      "startsAtHint": "必填：缺失或非法会被拒绝（不会静默按当前时间算）。",
+      "autoRenew": "自动续费",
+      "invalid": "请填写用户 ID、选择套餐并设置锚点时刻。",
+      "done": "订阅已创建"
+    },
+    "grant": {
+      "title": "补发一个周期",
+      "desc": "幂等命令：只在当前周期已结束时执行。结局在下方提示——已发放过的槽不会重复发放。",
+      "outcomeIssued": "已补发本期",
+      "outcomeAlready": "该周期已发放过，本次无变化",
+      "outcomeSkipped": "已跳过：整期已过或折算后额度为 0"
+    },
+    "patchTerms": {
+      "title": "改条款",
+      "desc": "七个条款字段整体替换，只影响后续每期——当前周期与授信不受影响。",
+      "notice": "只想改这一期请用「改本期」：改条款会让下一期自动回到套餐值。",
+      "done": "条款已更新"
+    },
+    "patchCycle": {
+      "title": "改本期",
+      "desc": "只改当前周期的授信；下一期按条款重新发放（回到套餐值）。",
+      "amount": "本期授信（USD）",
+      "amountHint": "调到低于已用量不追缴，差额只体现为「本期少发」。",
+            "rejected": "该周期无法修改：已收口或授信为 0。",
+"done": "本期授信已更新"
+    },
+    "revoke": {
+      "title": "立即终止该订阅",
+      "desc": "立即吊销：未用完授信作废，不退款、不追缴；订阅行保留用于历史。",
+      "confirm": "确认终止",
+      "done": "订阅已终止"
+    },
+    "change": {
+      "title": "升级订阅",
+      "desc": "升级立即生效：当前周期的剩余时长按比例折算，未用完授信用于折抵应收。",
+      "noTargets": "没有比当前条款更贵的套餐可升级。",
+      "target": "目标套餐",
+      "targetHint": "只列每日名义价严格更高的套餐；最终以服务端裁决为准。",
+      "done": "订阅已升级"
+    },
+    "downgradeHint": "不支持降级：请先关闭自动续费，待当前周期结束后重新订阅。",
+    "insufficientBalance": "余额不足，无法完成本次升级；充值后重试即可——条款与授信均未改变。",
+    "errors": {
+      "invalid": "服务端拒绝了这些取值，请检查后重试。",
+      "forbidden": "你没有执行该操作的权限。",
+      "notFound": "未找到——可能已被删除。",
+      "conflict": "编辑期间状态已变化（冲突），请刷新后重试。",
+      "disabled": "本部署未启用订阅或支付。",
+      "failed": "请求失败，请重试。",
+      "loadFailed": "订阅数据加载失败。",
+      "retry": "重试"
+    },
+    "plans": {
+      "title": "订阅套餐",
+      "subtitle": "套餐目录：价格与授信按 USD 输入，每个周期发放一次。",
+      "new": "新建套餐",
+      "newTitle": "新建套餐",
+      "editTitle": "编辑套餐",
+      "editDesc": "保存会整体替换所有字段；新订阅的条款从套餐复制。",
+      "searchPlaceholder": "搜索套餐名",
+      "includeDeleted": "含已删除",
+      "empty": "暂无套餐",
+      "emptyDesc": "新建一个套餐才能售卖订阅。",
+      "filterEmpty": "没有符合搜索条件的套餐",
+      "renewCurrent": "按现价续费",
+      "renewLocked": "按锁定价续费",
+      "saved": "套餐已保存",
+      "deleted": "套餐已删除",
+      "deleteTitle": "删除套餐",
+      "deleteDesc": "删除套餐「{{name}}」？只做软删：存量订阅仍按已记录条款继续，且该名字被永久占用。",
+      "deleteConfirm": "确认删除",
+      "table": {
+        "name": "名称",
+        "period": "周期",
+        "price": "价格",
+        "allowance": "每周期授信",
+        "renew": "续费定价",
+        "enabled": "上架",
+        "sort": "排序",
+        "deletedAt": "删除时间",
+        "actions": "操作"
+      },
+      "fields": {
+        "name": "名称",
+        "description": "描述",
+        "periodKind": "周期单位",
+        "periodDays": "天",
+        "periodMonths": "月",
+        "periodCount": "周期数量",
+        "periodHintDays": "1–365 天",
+        "periodHintMonths": "1–36 个月（每月按 30 名义天）",
+        "priceUsd": "每周期价格（USD）",
+        "priceHint": "填 0 可建纯权益套餐；下单面不接受 0 元单。",
+        "allowanceUsd": "每周期授信（USD）",
+        "allowanceHint": "填 0 = 纯权益套餐（只授组/并发）。",
+        "renewAtCurrentPrice": "按套餐现价续费",
+        "renewHint": "开启会改变存量自动续费用户下一期的扣款金额——需要二次确认。",
+        "groupId": "授予分组（ID）",
+        "groupNone": "留空 = 不授予分组",
+        "groupHint": "每个周期授予的组；留空则不授予。",
+        "concurrencyFloor": "并发下限",
+        "concurrencyHint": "0 = 不抬升用户并发。",
+        "graceDays": "宽限天数",
+        "graceHint": "0–30：续费失败后订阅还能撑多久。",
+        "enabled": "上架",
+        "enabledHint": "关闭后用户面不再展示；存量订阅不受影响。",
+        "sort": "排序",
+        "sortHint": "用户面套餐列表的升序展示顺序。"
+      },
+      "invalidName": "请填写套餐名称。",
+      "invalidPeriodCount": "周期数量超出所选单位的范围。",
+      "invalidPrice": "价格需为 0 及以上，且不超过 10,000,000 USD。",
+      "invalidAllowance": "授信需为 0 及以上，且不超过 10,000,000 USD。",
+      "invalidGroup": "分组 ID 需为正整数，或留空。",
+      "invalidConcurrency": "并发下限需为 0 及以上的整数。",
+      "invalidGrace": "宽限天数需为 0–30 的整数。",
+      "invalidSort": "排序需为整数。",
+      "nameConflict": "同名套餐已存在——名字即使删除也会被永久占用。",
+      "renewConfirm": {
+        "title": "开启按现价续费？",
+        "p1": "开启后，该套餐的所有自动续费用户从下一期起按套餐现价扣款——此后管理员改价会立即影响存量订阅。",
+        "p2": "关闭后，续费沿用每张订阅各自的成交锁定价；改价只影响新订阅。",
+        "p3": "已在宽限期或待支付的续费单不受影响——价格已写进订单。",
+        "confirm": "开启并保存",
+        "cancel": "取消"
+      }
+    },
+    "user": {
+      "plans": {
+        "title": "订阅套餐",
+        "subtitle": "选择套餐并按周期付款；每个周期开始时发放授信。",
+        "empty": "暂无可售套餐",
+        "emptyDesc": "订阅当前不可购买，请稍后再来。",
+        "subscribe": "订阅",
+        "creating": "正在创建订单…",
+        "payType": "支付方式",
+        "payAmountNotice": "实付金额按网关汇率换算（单笔限额 {{min}}–{{max}} USD）。",
+        "paymentDisabled": "支付未启用，暂时无法购买订阅。",
+        "noPayTypes": "当前没有可用的支付方式。",
+        "alreadySubscribed": "你已有待支付、生效中或宽限期内的订阅；请等它结束或到期后再订阅。",
+        "allowanceLabel": "每周期授信",
+        "floorLabel": "并发至少提升到 {{count}}",
+        "noPayUrl": "网关未返回支付链接，本次未扣款；请重试。",
+        "planUnavailable": "该套餐已下架。",
+        "mySubscription": "我的订阅"
+      },
+      "subscription": {
+        "title": "我的订阅",
+        "subtitle": "当前状态、周期历史与自动续费。未用完的授信不跨周期结转。",
+        "empty": "尚无订阅",
+        "emptyDesc": "你还没有订阅任何套餐。",
+        "browse": "浏览套餐",
+        "period": "当前周期",
+        "creditBalance": "授信余额",
+        "creditNone": "本期授信已用完",
+        "creditExpires": "到期 {{at}}",
+        "autoRenew": "自动续费",
+        "autoRenewOn": "周期结束时自动续费",
+        "autoRenewOff": "当前周期结束后到期，未用完授信作废",
+        "renewEnabled": "已开启自动续费",
+        "renewDisabled": "已关闭自动续费",
+        "renewOffTitle": "关闭自动续费？",
+        "renewOffDesc": "订阅会在当前周期结束时到期：未用完授信作废、不退款。之后可以重新订阅。",
+        "renewOffConfirm": "确认关闭",
+        "cycles": "周期历史",
+        "cyclesEmpty": "暂无周期"
+      }
+    }
   },
   "captcha": {
     "pending": "请先完成人机验证",
