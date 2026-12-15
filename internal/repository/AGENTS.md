@@ -326,9 +326,10 @@
   - **性能口径（lead 裁决 2026-12，E1 评审 A/B 后）**：判据是**绝对预算**——
     `TestPGLoadKeysSubscriptionCost` 用与既有 `TestPGLoadKeysGroupEntitledCost` 同体量
     夹具 + 1,000 订阅行，只断言**同夹具**的 `t1 - t0 < 50ms`（1,000 订阅行 vs 0 订阅行，
-    不与他用例的基线相减）。**相对口径已实测越线**：该差占 `LoadKeys` 总时长约
-    **+197%**（> spec §11 的 10% 读法），lead 裁定**接受**——绝对成本 < 50ms、`LoadKeys`
-    只在 60s `auth_sync`/失效 Reload 路径上跑，不是请求热路径。
+    不与他用例的基线相减）。**相对口径已实测越线**：该差的**分母是 0 订阅基线的全程
+    时长**，实测 **124%–301%**（**相对 0 订阅基线 ≥124%，本机复测约 301%**；> spec §11
+    的 10% 读法），lead 裁定**接受**——绝对成本 < 50ms、`LoadKeys` 只在 60s
+    `auth_sync`/失效 Reload 路径上跑，不是请求热路径。
     **E1b 触发条件**（满足任一就开扫描优化切片）：`LoadKeys` 单次 > 500ms，或生产订阅
     规模下第三条查询成为主导成本。改造方向（已测量，未实施）：第三条查询是**全表扫**
     （`WHERE status IN (...)` 无 key 属主过滤），且 `timestamptz` 三列经 database/sql
@@ -362,8 +363,8 @@
   状态派生（`domain.EffectiveSubscriptionStatus`）+ 授予面判定
   （`domain.SubscriptionGrantsEntitlement`，2026-12 E1 复评后抽取的单一判据），并折叠
   订阅授予的 `group_id` 与 `concurrency_floor`（floor 受状态门控；`UserMaxConc` 语义
-  max、0=∞）。性能按**绝对预算**裁定（同夹具 < 50ms），相对 +197% 由 lead 接受、
-  扫描优化归 E1b（见上文「性能口径」）。
+  max、0=∞）。性能按**绝对预算**裁定（同夹具 < 50ms），相对 0 订阅基线 124%–301%
+  由 lead 接受、扫描优化归 E1b（见上文「性能口径」）。
   新增 `pg_subscription_entitlement_test.go`：`TestPGLoadKeysSubscriptionGrant`（E1-1
   八格：active/purchase-pending/admin-pending/grace/expired/canceled/active+canceled_at/
   组软删）、`TestPGLoadKeysSubscriptionFloor`（E1-2 七格 + 多 key 一致）、

@@ -153,6 +153,10 @@ func TestListGroupsForUserSubscriptionGrant(t *testing.T) {
 // 的缺失组补取走**同一次** `GetGroupsByIDs`（org + 订阅合并成一批，不是每来源一条）：
 // 这条形状是「订阅分支接进既有 union」与「再叠一层查询」的分界。
 //
+// 订阅**读的次数**同样钉住：每次 `ListGroupsForUser` 恰一次
+// `GetActiveSubscriptionByUser`（`grantingSubscription` 单点）。计数包装 `subFetchCounter`
+// 让「改成逐组读订阅的 N+1」必红——那条走法在可见性用例里仍然全绿，只有次数能抓住。
+//
 // 一个用户只有 ≤1 行活跃订阅（`subscriptions_one_active_user`），所以用例按用户拆：
 // userA 的订阅组同时是组织授予组（两来源同组），userB 的订阅组是 public 组（已在
 // base 列表里）。
@@ -162,7 +166,8 @@ func TestListGroupsForUserSubscriptionDedupe(t *testing.T) {
 	fs := newFakeStore()
 	fs.fakeStoreOrgs.ensure()
 	counter := &groupFetchCounter{fakeStore: fs}
-	svc := &Service{store: counter, inv: &invRecorder{}, pub: &pubRecorder{}}
+	subs := &subFetchCounter{groupFetchCounter: counter}
+	svc := &Service{store: subs, inv: &invRecorder{}, pub: &pubRecorder{}}
 
 	newUser := func(email string) *domain.User {
 		u, err := fs.CreateUser(ctx, &domain.User{
@@ -195,6 +200,8 @@ func TestListGroupsForUserSubscriptionDedupe(t *testing.T) {
 	require.Equal(t, map[int64]int{orgOwned.ID: 0}, orgMult,
 		"倍率候选只来自组织授予（订阅不带倍率）；orgSub 的 nil 倍率不进候选")
 	require.Equal(t, 1, counter.count(), "两个来源的缺失组必须合并成一次批量取组")
+	require.Equal(t, 1, subs.subCalls(),
+		"订阅只读一次（`grantingSubscription` 单点）；逐组读订阅的 N+1 会让这里 >1")
 	require.ElementsMatch(t, []int64{orgOwned.ID, orgSub.ID}, counter.batch(0),
 		"一次 ID IN 覆盖 org 授予与订阅授予的缺失组")
 
@@ -206,6 +213,7 @@ func TestListGroupsForUserSubscriptionDedupe(t *testing.T) {
 	require.Equal(t, []int64{pub.ID}, visibleGroupIDs(groups), "public + 订阅同组 ⇒ 只出现一次")
 	require.Empty(t, orgMult)
 	require.Equal(t, 1, counter.count(), "订阅组已在 base 列表 ⇒ 不触发批量取组")
+	require.Equal(t, 2, subs.subCalls(), "每次 ListGroupsForUser 恰读一次订阅（本用例第二次调用）")
 }
 
 // seedGrantingSub 种一条授予期的订阅行（fake 的 `GetActiveSubscriptionByUser` 取
@@ -269,6 +277,27 @@ func (c *groupFetchCounter) batch(i int) []int64 {
 		return nil
 	}
 	return c.batches[i]
+}
+
+// subFetchCounter 在组取数计数器之上再记 `GetActiveSubscriptionByUser` 的调用次数
+// （结构断言：订阅授予作为第四来源也只读一次，不是逐组重读）。
+type subFetchCounter struct {
+	*groupFetchCounter
+	mu       sync.Mutex
+	subReads int
+}
+
+func (c *subFetchCounter) GetActiveSubscriptionByUser(ctx context.Context, userID int64) (*domain.Subscription, error) {
+	c.mu.Lock()
+	c.subReads++
+	c.mu.Unlock()
+	return c.groupFetchCounter.GetActiveSubscriptionByUser(ctx, userID)
+}
+
+func (c *subFetchCounter) subCalls() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.subReads
 }
 
 // visibleGroupIDs 取组 id 列表（列表顺序在无批量补取时取决于仓储返回顺序，故断言用集合）。

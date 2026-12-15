@@ -138,8 +138,9 @@ func (s *Service) applyGroupAssignments(ctx context.Context, tx repository.TxSto
 // 不进候选。
 //
 // 订阅读与组资格判据共用 `grantingSubscription`（一次读、一份派生，见 key.go）；
-// 组织授予为空且无订阅授予时零额外分配、零额外批量查询。缺失组的补取是**一次**
-// ID IN（两个来源合并进同一批，替代逐 id GetGroup 的 N+1，X10）。
+// 组织授予为空且无订阅授予时零额外分配、零额外批量取组（新增 1 次订阅点读）。
+// 缺失组的补取是**一次** ID IN（两个来源合并进同一批，替代逐 id GetGroup 的
+// N+1，X10）。
 func (s *Service) ListGroupsForUser(ctx context.Context, userID int64) ([]*domain.Group, map[int64]int, error) {
 	groups, err := s.store.ListGroupsForUser(ctx, userID)
 	if err != nil {
@@ -159,7 +160,8 @@ func (s *Service) ListGroupsForUser(ctx context.Context, userID int64) ([]*domai
 		subGroupID = *sub.GroupID
 	}
 	if len(grants) == 0 && subGroupID == 0 {
-		// 既无组织授予也无订阅组 ⇒ 保持原快路径：零额外分配、零额外查询。
+		// 既无组织授予也无订阅组 ⇒ 保持原快路径：零额外分配、零额外批量取组（新增的
+		// 1 次订阅点读已在上方发生，本分支之后不再有查询）。
 		return groups, nil, nil
 	}
 	var orgMult map[int64]int

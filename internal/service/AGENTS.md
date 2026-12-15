@@ -324,10 +324,13 @@
   `/api/user/models` 的按组模型面都从这份列表派生）。软删组不可见（订阅授予的组 id
   直接从订阅行来、没经过 org 授予 SQL 的软删过滤，由本层丢弃）；同一组被多个来源命中
   只出现一次；两个来源的缺失组合并进**同一次** `GetGroupsByIDs`（不是每来源一条）。
+  查询口径：**零额外批量取组**，但订阅点读是**固定新增的 1 次查询**（`grantingSubscription`
+  一次、与组数无关）——不是「零额外查询」，也不随组数增长。
   订阅授予不带倍率（套餐行没有倍率列）⇒ 不进 `orgMult` 候选。门禁
   `TestListGroupsForUserSubscriptionGrant`（active/grace 可见；purchase-pending /
   admin-pending / expired / canceled / 存储终态 / 纯额度套餐 / 无订阅 / 组软删不可见）+
-  `TestListGroupsForUserSubscriptionDedupe`（org×订阅、public×订阅去重 + 单次批量取组）。
+  `TestListGroupsForUserSubscriptionDedupe`（org×订阅、public×订阅去重 + 单次批量取组 +
+  `GetActiveSubscriptionByUser` 计数 = 1：改成逐组读订阅的 N+1 必红）。
 - **`CompleteOrder` 对充值单也多发 `Keys:true`**（记录在案的代价）：履约尾部是
   **共享**收尾（spec §1.4 逐字 `if !alreadyPaid`），所以 topup 履约同样触发一次
   `Auth.Reload`。代价 = 去抖窗口内一次全量 `LoadKeys`；不按订单 Kind 收窄，因为
