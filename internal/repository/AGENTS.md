@@ -296,14 +296,35 @@
       索引，这是现状不是失败）；② 无索引对照的 `tempbalance_user_id_expires_at` 腿走 skip
       scan，其节点行数覆盖**所有过期行**（不看 amount 符号，堆再 `Filter: amount > 0`），
       **不是**过期正额数——别拿它当「回收目标行数」读。
-- **组资格（`KeyMeta.GroupEntitled`，spec group-entitlement）在 `KeyRepo.LoadKeys`
-  装载期折叠，输入由本方法自装**：每次 `LoadKeys` 恰跑**两条批量查询**（不在 key 分块
-  循环内——不随 key 数增长，不是 N+1）：直接授予全量 `(user_id, group_id)`
-  （`loadDirectGrantPairsSQL`）与组织授予全量折叠（`loadOrgGrantPairsSQL`，active 成员
-  × 组织授予）。任一失败 → 返回 error（fail-safe：`Auth.Reload` 保留旧快照）。判据一句
-  话：组存在且未软删 &&（`visibility=public` || 直接授予命中 || active 组织授予命中）；
-  **组软删 ⇒ false（即使已授予）**。将来订阅授予分支：在此加一条批量查询与一段判定
-  （与 `service.groupEntitled` 同位置留位）。
+- **组资格（`KeyMeta.GroupEntitled`）+ 并发下限（`KeyMeta.UserMaxConc`）在
+  `KeyRepo.LoadKeys` 装载期折叠，输入由本方法自装**（spec bucket：group-entitlement
+  → subscription-entitlement E1）：每次 `LoadKeys` 恰跑**三条批量查询**（不在 key
+  分块循环内——不随 key 数增长，不是 N+1；**key 集为空 ⇒ 早返回空 map，三条都不跑**，
+  见 `TestPGLoadKeysSubscriptionQueryFailure`）：
+  1. 直接授予全量 `(user_id, group_id)`（`loadDirectGrantPairsSQL`）；
+  2. 组织授予全量折叠（`loadOrgGrantPairsSQL`，active 成员 × 组织授予）；
+  3. 订阅授予候选行（`loadSubscriptionEntitlementRowsSQL`，`WHERE status IN
+     ('pending','active','grace')`、无 DISTINCT——每用户 ≤1 行由
+     `subscriptions_one_active_user` 保证）。
+  任一失败 → 返回 error，第三条的前缀是 `load keys (subscription entitlement)`
+  （fail-safe：`Auth.Reload` 保留旧快照）。判据一句话：组存在且未软删 &&
+  （`visibility=public` || 直接授予命中 || active 组织授予命中 || 订阅授予命中）；
+  **组软删 ⇒ false（即使已授予或已订阅）**。
+  - **订阅授予是装载期派生，不在 SQL 里派生**：候选行的 `status` 只是"仍占用一人一
+    活跃名额"的粗筛，真值由 Go 侧 `domain.EffectiveSubscriptionStatus` 逐行派生一次
+    （`now` 每次 `LoadKeys` 取一次）。只有 `active`/`grace` 折叠：`pending`（待支付 /
+    排期未到）、`expired`、`canceled` 一律不授予，**`floor` 同样受该状态门控**（不授予
+    就不抬并发）。存储 `status` 滞后于真值（唯一落库写点是 sweep 的
+    `recomputeStatusTx`）是这条设计的前提：E1 不写 `status`，装载期自己降权。
+  - **`UserMaxConc` 语义 max、0 = ∞**：`userMax != 0` 才与 `floors[user_id]` 取
+    `max`；`users.max_concurrency == 0`（不限）保持 0——**不是** `max(0, floor)`。
+  - 结构断言：`TestLoadKeysSubscriptionQueryCallSite`（源码 AST）钉住 `LoadKeys` 里
+    恰 3 处批量查询调用（2 × `loadGroupPairs` + 1 × `loadSubscriptionEntitlementRows`）
+    且全部早于 key 分块循环。
+  - 成本实测（`TestPGLoadKeysSubscriptionCost`，与既有 `TestPGLoadKeysGroupEntitledCost`
+    同体量夹具 + 1,000 订阅行）：行体量成本见该用例的 `t.Logf`（阈值 < 50ms，spec §11）；
+    **长尾提示**：`timestamptz` 三列经 database/sql（ent `Rows`）扫描比经 pgx 原生慢约
+    4×（1,000 行约 9ms vs 0.5ms）——订阅行数上万时值得换扫描方式，属新切片。
   - **组织授予活性谓词单一来源**：`orgGrantActivePredicate`（`group_entitlement_sql.go`）
     被单用户读面 `listOrgGrantsForUserSQL`（`OrgRepo.ListOrgGrantsForUser`）与全量折叠
     `loadOrgGrantPairsSQL` 共用——改谓词只改 const。门禁：
@@ -326,6 +347,18 @@
   `cmd/server` 启动都会调用，**两处必须同时存在**，否则新库与既有库的价格面分叉。
 
 ## 最近变更
+
+- 2026-12（`subscription-entitlement` E1）：`KeyRepo.LoadKeys` 的组资格折叠加**第三条**
+  批量查询 `loadSubscriptionEntitlementRowsSQL`（`group_entitlement_sql.go`）+ 装载期
+  状态派生（`domain.EffectiveSubscriptionStatus`），并折叠订阅授予的
+  `group_id` 与 `concurrency_floor`（floor 受状态门控；`UserMaxConc` 语义 max、0=∞）。
+  新增 `pg_subscription_entitlement_test.go`：`TestPGLoadKeysSubscriptionGrant`（E1-1
+  八格：active/purchase-pending/admin-pending/grace/expired/canceled/active+canceled_at/
+  组软删）、`TestPGLoadKeysSubscriptionFloor`（E1-2 七格 + 多 key 一致）、
+  `TestPGLoadKeysSubscriptionQueryFailure`（E1-3：表改名后空 key 集仍 NoError、有 key
+  时 `load keys (subscription entitlement)`）、`TestPGLoadKeysSubscriptionCombination`
+  （E1-6）、`TestPGLoadKeysSubscriptionCost`（§11 成本实测）、
+  `TestLoadKeysSubscriptionQueryCallSite`（三处查询的结构断言）。
 
 - 2026-12（`temp-grant-reclaim` 切片 C）：新增 `temp_reclaim.go`（`reclaimExpiredTempBalancesSQL`
   唯一文本 + `ReclaimExpiredTempBalances`）与 `temp_reclaim_pg_test.go`（行为门 + 错误面门 +

@@ -251,6 +251,21 @@
      `publish{Multipliers, Keys}`
   6. `UpdateGroupsBatch`（`group.go`）——**仅 `p.Visibility != nil`**；`inv.Keys()` +
      `publish{Keys:true}`；name-only 批量改名仍**零失效**
+  7. **订阅写路径七条**（`subscription.go` / `payment.go`，spec
+     `subscription-entitlement` E1）——订阅授予是组资格与并发下限的**第四输入**，任一
+     成功写都改变 `LoadKeys` 的折叠输入 ⇒ 本地 `inv.Keys()` + 一条
+     `publish{Users:true, Keys:true}`：
+     `CreateSubscription`（开通/排期建行）、`PatchSubscriptionTerms`（组/floor/宽限）、
+     `GrantSubscriptionCycle`（推进 `period_end`）、`RevokeSubscription`（授予立即收回）、
+     `ChangeSubscription`（条款整体替换；本地同时 `inv.Users()`（扣余额）与
+     `inv.Keys()`，远端一条 NOTIFY 带两位）、
+     `SetSubscriptionAutoRenew`（`auto_renew` 是派生输入：期末是否进 grace ⇒ 是否保留
+     权益）、`CompleteOrder` 尾部 `if !alreadyPaid`（履约把 pending 推成 active）。
+     门禁 `TestSubscriptionEntitlementInvalidation`（PG 七行表驱动）+ 反向门
+     `TestSubscriptionEntitlementInvalidationReverseGates`：`PatchSubscriptionCycle`
+     （只改本期授信额度）与 `CheckoutSubscription`（建 pending 采购行，**pending 不
+     授予**）只发 `Users`、**不**发 `Keys`；`CompleteOrder` 的幂等重放（`alreadyPaid`）
+     零失效。
   不改：成员集合写（`ReplaceOrgMembers`/`RemoveOrgMemberByOwner`/`LeaveMyOrganization`/
   `CreateMyOrganization`/邀请接受 → `invalidateOrgMembership` 的 `Users`）、
   `CreateOrganization`/`CreateGroup`、`DeleteGroup`（组内 key 已 `s.keys.Delete` + 远端已有 `Keys`）。
@@ -261,16 +276,46 @@
   门禁不测毫秒数。门禁：`TestGroupEntitlementInvalidation`（表驱动 6 路径 + 反向门
   name-only 零失效 / 不触发 Users；删任一处 `Keys` 必红）+
   `TestGroupEntitlementInvalidationPGVisibility`（真 PG 的 public↔private 端到端）。
-- **组资格判据唯一 Go 实现 `groupEntitled(ctx, userID, g)`**（`key.go`）：`g == nil ||
-  软删 → false`；public → true；`ListAssignmentsByUser` 命中 → true；
-  `ListOrgGrantsForUser` 命中 → true；否则 false。`checkGroupEligible`（建 key/改组的
+- **组资格判据唯一 Go 实现 `groupEntitled(ctx, userID, g) (bool, *domain.Subscription, error)`**
+  （`key.go`）：`g == nil || 软删 → false`；public → true；`ListAssignmentsByUser` 命中
+  → true；`ListOrgGrantsForUser` 命中 → true；**授予期订阅的 `group_id` 命中 → true**
+  （第四输入，spec `subscription-entitlement`）。`checkGroupEligible`（建 key/改组的
   可选性 400/404）与 `upsertKeyMetaInMemory` 的三个调用点（`CreateKey` 已过 ⇒ true；
   `UpdateKey` 改组 ⇒ true、未改组 ⇒ `groupEntitled`（**不得**改调 `checkGroupEligible`
   ——老的非授权 key 仅改名/改额度不能 400）；`RotateKey` ⇒ `groupEntitled`）共用它；
-  `s.keys == nil` 时调用点跳过那次额外 DB 读。新增订阅授予分支只能加在 `groupEntitled`
-  （与 `LoadKeys` 同位置）。
+  `s.keys == nil` 时调用点跳过那次额外 DB 读。
+  - **订阅读在 public/软删短路之前**（`GetActiveSubscriptionByUser` 恰一次）：并发
+    floor 与组资格来源无关，public 组上的订阅用户也必须拿到那一行，否则本实例写路径
+    的快照与 `LoadKeys` 的装载期折叠分叉。
+  - **第二个返回值只代表「授予期」**（`domain.EffectiveSubscriptionStatus` ∈
+    {active, grace}，否则 nil）：状态派生只在这里发生一次，调用方（
+    `upsertKeyMetaInMemory`）**不要**再判 `sub.Status`——存储列会滞后于真值。
+  - `upsertKeyMetaInMemory(k, u, g, entitled, sub)` 同时写 `GroupEntitled` 与
+    `UserMaxConc`：后者 = `users.max_concurrency`，仅当它 `!= 0` 且 `sub != nil` 时与
+    `sub.ConcurrencyFloor` 取 max（**0 = ∞，floor 不生效**；与 `LoadKeys` 同一句话）。
+  - 门禁：`TestUpsertKeyMetaSubscriptionEntitlement`（假件状态/floor 全格）、
+    `TestGroupEntitledSubscriptionPG`（真库上「写路径快照 vs `LoadKeys`」逐字段同源 ⇒
+    「首请 200、随后 403」的分叉必红）、`TestGroupEntitledSubscriptionCombinationPG`
+    （四来源并集，撤销任一仍授予）。
+  - **`floor` 不是硬保证**：低余额窗口 `proxy.capLowBalanceUserConc` 会压低快照值、
+    多实例 `concShare` 按实例数分摊，请求期还有其它 cap——本层只负责装载期抬高。
 
 ## 最近变更
+
+- 2026-12（`subscription-entitlement` E1）：`groupEntitled` 加**订阅授予**第四输入并把
+  签名改为 `(bool, *domain.Subscription, error)`（订阅读在 public/软删短路之前，
+  返回的订阅行只在授予期非 nil）；`checkGroupEligible` 改返回
+  `(*domain.Group, *domain.Subscription, error)`（历史 2 个生产调用点 + 4 个测试点）；
+  `upsertKeyMetaInMemory` 加 `sub` 参数并写 `UserMaxConc`（floor 语义 max、0=∞）；
+  订阅七条写路径补 `inv.Keys()` + `publish{Users, Keys}`（含 `CompleteOrder` 尾部
+  `if !alreadyPaid`）；`recomputeStatusTx` 改用 `domain.EffectiveSubscriptionStatus`
+  （与装载期/写路径同一份判据）。新增 `TestUpsertKeyMetaSubscriptionEntitlement`、
+  `TestGroupEntitledSubscriptionPG`、`TestGroupEntitledSubscriptionCombinationPG`、
+  `TestSubscriptionEntitlementInvalidation{PG 七行}` 与反向门。
+- **未纳入本切片**（记录在案）：`ListGroupsForUser`（用户可选组列表）仍只汇总
+  public + 直接授予 + 组织授予——订阅授予的组**能建 key、能用，但不出现在
+  `/api/user/groups` 列表里**。是否并入用户可选组列表需要 spec 裁决（行为面新增，
+  不属 E1 验收）。
 
 - 2026-12（`group-entitlement`）：`Invalidator` 接口加 `Keys()`（`NopInvalidator`/
   测试假件 `invRecorder`/`fakeInvalidatorBW` 补齐；生产 `*invalidate.Debouncer` 已有）；
@@ -326,8 +371,10 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `lockOpenCycle` 是取「最近未收口周期」的唯一入口（`testBeforeCycleLock`/`testAfterCycleLock`
   两个 A3 并发缝架在它前后）。
 - **发布清单**：计划 CRUD **不发布任何失效**（目录不参与运行期快照）；订阅行写成功 ⇒
-  `publish{Users:true}`；升级扣余额另 `inv.Users()`。**不调 `inv.Keys()`**（订阅不携带 KeyMeta
-  派生态；组资格/并发下限的生效在 E）。
+  本地 `inv.Keys()` + `publish{Users:true, Keys:true}`（订阅授予携带 KeyMeta 派生态：
+  组资格第四来源 + 并发 floor，spec `subscription-entitlement` E1）；升级扣余额另
+  `inv.Users()`。两条**不**发 `Keys` 的例外见「不变量 → 组资格失效契约」第 7 条
+  （`PatchSubscriptionCycle` / `CheckoutSubscription`：pending 不授予）。
 - **履约分支不叠加发布/重试**：`fulfillSubscriptionTx` 由 `CompleteOrder` 外层统一收尾
   （`!alreadyPaid` 才 `inv.Users()+publish`），也不自带 40P01/55P03 重试（外层已有）。
   **所有「已收款但无法安全发放」的路径一律 `MarkOrderPaidNoCode`**——钱已到账，让网关无限重试只会

@@ -89,6 +89,26 @@
   字段注释）——采集在 proxy、落库/读映射在 repository、投影在 handler。
 - `probe_rule.go`：探测规则的**共享类型与唯一判定实现**——`ProbeTargets`+`ParseTargets`+`CanonicalTargets`+`MarshalTargets`（三维选择器的解析/规范形/落库字节；空维度省略键，绝不写 `null`；**未知键与类型错误都算脏值**，解析失败必须上报而不是折成「全部账号」）、`Observe(rule,res,prev) Observation`（**唯一**判定：availability/assertion 事实 + `error_class` + `preview_truncated` + 两个计数；**没有** outcome/reason——`0011_probe_legacy_contract` 删了那两列；`Observation.ApplyTo` 是唯一投影，**不**产出 label——结论在读取时由规则声明的 label 派生）、`ProbeErrorAvailability`（27 条固定错误分类 → availability 三态；`false` 集合只装「确定性账号/端点事实」，表外一律 `unknown`）、`ProbeKind*`（answer/reachability/latency）、`ProbeConditionType*`/`ProbeConditionStatus*`（账号级条件词表 = 迁移 CHECK 的 Go 侧唯一来源）、`AccountCondition`。`domain.Judge`/`ProbeVerdict` 已删除，**不得复活**（会造出与 Observe 分叉的第二条判定路径）。
 - `probe_label.go`（spec probe-labels-picker）：**规则声明的 label** 的共享类型与两个唯一实现。`ProbeLabels`（key → `ProbeLabelSpec{Value, When}`，key 文法 `^[a-z][a-z0-9]*(\.[a-z0-9]+)+$`、value `^[a-z][a-z0-9_-]{0,31}$`、≤ 8 条）、`ProbeLabelWhen`（**封闭词表**三条事实，AND 关系，1..3 条，阈值 `int64` ≥ 1：`min_consecutive_failures` / **`min_consecutive_answer_failures`（判据带 `kind = 'answer'` 前置项——非 answer 规则上该计数**保持前值**，缺前置项陈旧计数就命中）** / `min_latency_ms`）。`ParseLabels` 是**唯一** wire 解析/校验入口（fail-closed：非 object、未知事实、未知字段、阈值 < 1 或非整数、非法 key/value、`when` 空或非 object、> 8 条一律报错，**绝不**折成 `{}`）；`MarshalLabels` 是落库规范形（空声明写 `{}`，绝不写 `null`）；`NormalizeLabels` = Marshal+Parse 往返（写面校验）；`ParseLabelKeyValue` 是 states 过滤参数 `key=value` 的唯一解析（与声明面**同一份正则**）；`ProbeLabels.Match(state)` 是**唯一**求值实现（SQL 侧有两段等价表述，见 repository）。**不得**在别处复制「事实比较」或「kind 前置项」——那是第二份判据。
+- **订阅权益的两条领域语义**（spec `subscription-entitlement` E1，2026-12）：
+  - `KeyMeta.GroupEntitled`：**四来源并集**——public 可见性 / 直接授予
+    （`group_assignments`）/ active 组织授予 / **订阅授予**；组软删 ⇒ false。零值 =
+    拒绝（fail-closed），装载期（`repository.KeyRepo.LoadKeys`）与本实例写路径
+    （`service.upsertKeyMetaInMemory`）各写一次，判据实现分居两包但**只有一份 Go
+    判据**（`service.groupEntitled`）与**一份 domain 状态判据**（下条）。
+  - `KeyMeta.UserMaxConc`：**语义 max、0 = ∞**——`max(users.max_concurrency, 授予期订阅
+    的 concurrency_floor)`；`users.max_concurrency == 0`（不限）时 floor **不生效**
+    （保持 0，**不是** `max(0, floor)`）。"只抬不压"：它不是硬保证——低余额窗口
+    `proxy.capLowBalanceUserConc` 会压低快照值、多实例 `concShare` 按实例数分摊，
+    floor 只是装载期抬高的输入。
+- `EffectiveSubscriptionStatus(status, source, startedAt, periodEnd, autoRenew, graceDays,
+  canceledAt, now)`（`subscription.go`）是**权益口径**的状态判据：唯一例外是
+  `source='purchase' AND status='pending'`（**待支付**，由订单驱动、不由 `started_at`
+  派生）原样返回存储状态，其余一律按 `SubscriptionStatusOf` 的真值五元组派生。存储的
+  `status` 列会滞后于真值（唯一落库写点是 sweep 的 `recomputeStatusTx`），所以
+  「此刻算不算授予」必须走本函数、**不得**直接读 `status` 列；授予面 =
+  `active`|`grace`（grace 只保留权益）。三处共用、禁止复制四分支：装载期折叠
+  （`LoadKeys`）、写路径快照（`service.groupEntitled`）、状态落库
+  （`service.recomputeStatusTx`）。
 - `service_tier_force.go`：分组级 service_tier 强制覆盖的值类型与唯一 matcher——`ServiceTierForce`（档位 → 精确模型名 allowlist；nil/空 = 无配置）与 `ServiceTierForceMatcher`（`Compile` 按固定顺序 priority→ultrafast→flex 建 map，DB 手改跨档重复时确定性首中；`Resolve` 精确匹配、nil receiver 不命中、热路径零分配）。`Group.ServiceTierForce` 是配置值、`KeyMeta.ServiceTierForce` 是只读编译产物（快照内共享指针）；档位词表/模型名合法性校验在 service 层，domain 只承载纯查找。
 
 ## 不变量
@@ -180,6 +200,15 @@ go test ./internal/domain/ -count=1
 go test ./internal/domain/ -run 'TestObserveCoversProbeErrorVocabulary|TestFormatPolicyMatrix|TestEveryKnownTypeHasFormatPolicyRow' -count=1
 go test ./internal/probe/ ./internal/service/ -run TestProbe -count=1
 ```
+
+### E1 新增（spec `subscription-entitlement` §1.1/§4.1）
+
+- `EffectiveSubscriptionStatus(...)`：**权益口径**的单一状态判据（见「职责 / 入口」）。
+  实现是把「`source='purchase' AND status='pending'` ⇒ 原样返回」这一条例外包在
+  `SubscriptionStatusOf` 外面，四分支**没有**第二份。单测 `subscription_test.go` 的
+  `TestEffectiveSubscriptionStatus` 逐格钉住：purchase-pending（`started_at` 已过也
+  仍是 pending）/ admin-pending（到点即 active）/ 存储 status 滞后（grace、expired）/
+  `canceled_at` 优先 / 授予面 = `active`|`grace`。
 
 ### D2a 新增（spec `subscription-service` §1/§4.1）
 
