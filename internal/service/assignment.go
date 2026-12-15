@@ -122,14 +122,24 @@ func (s *Service) applyGroupAssignments(ctx context.Context, tx repository.TxSto
 	return post, nil
 }
 
-// ListGroupsForUser 用户可选组列表（public 全部 + 已授予 private；/api/user/groups
-// 只读，key 创建时选组）。
-// ListGroupsForUser 用户可见组 + 每组的组织级倍率候选（**同一次 org 授予查询**）。
+// ListGroupsForUser 用户可见组列表 + 每组的组织级倍率候选（/api/user/groups 只读，
+// key 创建时选组；`/api/user/models` 的按组模型面复用同一列表）。
 //
-// 语义 A（组织授予的私有组对成员可见也可用，spec §12/P1 验收②）在这里与展示倍率
-// 候选合并：两者是同一条判据的两个投影（可见性 = 行存在、价格 = 倍率非 nil），
-// 消费方不必再查第二条 SQL（X6+X9）；org 授予为空时零额外分配、零额外查询。
-// 返回的 map 只含非 NULL 倍率的授予（nil = 授予但不改价 → 调用方回退组默认）。
+// 四个来源的并集（与请求期硬判据 `groupEntitled` / `KeyMeta.GroupEntitled` 同一句话）：
+// public 全部 + 直接授予的 private + 组织授予的 private（语义 A：组织授予的私有组对
+// 成员可见也可用，spec §12/P1 验收②）+ **订阅授予的组**（授予期订阅的 `group_id`）。
+// 订阅组这一支是必要的：硬判据放行但列表里没有 ⇒ 用户「能用却选不到」（键页选择器、
+// 模型目录都从这份列表派生）。组软删一律不可见。
+//
+// 组织授予的倍率候选用**同一次 org 授予查询**：可见性与价格是同一条判据的两个投影
+// （可见性 = 行存在、价格 = 倍率非 nil），消费方不必再查第二条 SQL（X6+X9）。返回的
+// orgMult 只含非 NULL 倍率的授予（nil = 授予但不改价 → 调用方回退组默认）；没有组织
+// 授予时为零值 map（nil map 读安全）。订阅授予本身不带倍率（套餐行没有倍率列）⇒
+// 不进候选。
+//
+// 订阅读与组资格判据共用 `grantingSubscription`（一次读、一份派生，见 key.go）；
+// 组织授予为空且无订阅授予时零额外分配、零额外批量查询。缺失组的补取是**一次**
+// ID IN（两个来源合并进同一批，替代逐 id GetGroup 的 N+1，X10）。
 func (s *Service) ListGroupsForUser(ctx context.Context, userID int64) ([]*domain.Group, map[int64]int, error) {
 	groups, err := s.store.ListGroupsForUser(ctx, userID)
 	if err != nil {
@@ -139,32 +149,61 @@ func (s *Service) ListGroupsForUser(ctx context.Context, userID int64) ([]*domai
 	if err != nil {
 		return nil, nil, mapRepoErr(err)
 	}
-	if len(grants) == 0 {
+	// 订阅授予（第四来源）：与组资格判据同一读点（授予期门控唯一在 domain）。
+	sub, err := s.grantingSubscription(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	subGroupID := int64(0) // 0 = 本次没有订阅组（id 从 1 起，0 是安全哨兵）
+	if sub != nil && sub.GroupID != nil {
+		subGroupID = *sub.GroupID
+	}
+	if len(grants) == 0 && subGroupID == 0 {
+		// 既无组织授予也无订阅组 ⇒ 保持原快路径：零额外分配、零额外查询。
 		return groups, nil, nil
 	}
-	have := make(map[int64]struct{}, len(groups))
+	var orgMult map[int64]int
+	if len(grants) > 0 {
+		orgMult = make(map[int64]int, len(grants))
+	}
+	have := make(map[int64]struct{}, len(groups)+len(grants)+1)
 	for _, g := range groups {
 		have[g.ID] = struct{}{}
 	}
-	orgMult := make(map[int64]int, len(grants))
-	missing := make([]int64, 0, len(grants))
+	missing := make([]int64, 0, len(grants)+1)
+	// want 同一组被多个来源命中时只取一次（org 与订阅可以是同一个组）。
+	want := func(groupID int64) {
+		if _, ok := have[groupID]; ok {
+			return
+		}
+		have[groupID] = struct{}{}
+		missing = append(missing, groupID)
+	}
 	for _, grant := range grants {
 		if grant.PriceMultiplier != nil {
 			orgMult[grant.GroupID] = *grant.PriceMultiplier
 		}
-		if _, ok := have[grant.GroupID]; !ok {
-			missing = append(missing, grant.GroupID)
-		}
+		want(grant.GroupID)
 	}
-	if len(missing) > 0 {
-		// 组行只经既有 ent 映射批量取（不复制 "groups" 列集；grants 已由 SQL
-		// 过滤软删组）。一次 ID IN，替代逐 id GetGroup 的 N+1（X10）。
-		extra, err := s.store.GetGroupsByIDs(ctx, missing)
-		if err != nil {
-			return nil, nil, mapRepoErr(err)
-		}
-		groups = append(groups, extra...)
-		slices.SortFunc(groups, func(a, b *domain.Group) int { return cmp.Compare(a.ID, b.ID) })
+	if subGroupID != 0 {
+		want(subGroupID)
 	}
+	if len(missing) == 0 {
+		return groups, orgMult, nil
+	}
+	// 组行只经既有 ent 映射批量取（不复制 "groups" 列集）。org 授予已由 SQL 过滤
+	// 软删组；订阅授予的组 id 直接来自订阅行、没有经过那层 SQL 过滤 ⇒ 这里统一丢弃
+	// 软删行（`GetGroupsByIDs` 按 id 存在即返回，见 group_repo.go）。
+	extra, err := s.store.GetGroupsByIDs(ctx, missing)
+	if err != nil {
+		return nil, nil, mapRepoErr(err)
+	}
+	for _, g := range extra {
+		if g.DeletedAt != nil {
+			continue // 软删组不可见（订阅授予也不例外）
+		}
+		groups = append(groups, g)
+	}
+	slices.SortFunc(groups, func(a, b *domain.Group) int { return cmp.Compare(a.ID, b.ID) })
 	return groups, orgMult, nil
 }

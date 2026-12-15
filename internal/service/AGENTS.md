@@ -284,12 +284,15 @@
   `UpdateKey` 改组 ⇒ true、未改组 ⇒ `groupEntitled`（**不得**改调 `checkGroupEligible`
   ——老的非授权 key 仅改名/改额度不能 400）；`RotateKey` ⇒ `groupEntitled`）共用它；
   `s.keys == nil` 时调用点跳过那次额外 DB 读。
-  - **订阅读在 public/软删短路之前**（`GetActiveSubscriptionByUser` 恰一次）：并发
-    floor 与组资格来源无关，public 组上的订阅用户也必须拿到那一行，否则本实例写路径
-    的快照与 `LoadKeys` 的装载期折叠分叉。
-  - **第二个返回值只代表「授予期」**（`domain.EffectiveSubscriptionStatus` ∈
-    {active, grace}，否则 nil）：状态派生只在这里发生一次，调用方（
-    `upsertKeyMetaInMemory`）**不要**再判 `sub.Status`——存储列会滞后于真值。
+  - **订阅读在 public/软删短路之前、且只有一个读点**：`grantingSubscription(ctx,
+    userID)`（`key.go`）是订阅权益在 service 的**唯一读点**——一次
+    `GetActiveSubscriptionByUser` + `domain.EffectiveSubscriptionStatus` 派生 +
+    `domain.SubscriptionGrantsEntitlement` 门控，不授予就返回 nil。`groupEntitled` 与
+    `ListGroupsForUser` 都调它；并发 floor 与组资格来源无关，public 组上的订阅用户也
+    必须拿到那一行，否则本实例写路径的快照与 `LoadKeys` 的装载期折叠分叉。
+  - **第二个返回值只代表「授予期」**（判据是 domain 两个函数，不是 `sub.Status`）：
+    状态派生与授予面判定都只发生一次，调用方（`upsertKeyMetaInMemory`）**不要**再判
+    `sub.Status`——存储列会滞后于真值。
   - `upsertKeyMetaInMemory(k, u, g, entitled, sub)` 同时写 `GroupEntitled` 与
     `UserMaxConc`：后者 = `users.max_concurrency`，仅当它 `!= 0` 且 `sub != nil` 时与
     `sub.ConcurrencyFloor` 取 max（**0 = ∞，floor 不生效**；与 `LoadKeys` 同一句话）。
@@ -302,9 +305,11 @@
 
 ## 最近变更
 
-- 2026-12（`subscription-entitlement` E1）：`groupEntitled` 加**订阅授予**第四输入并把
-  签名改为 `(bool, *domain.Subscription, error)`（订阅读在 public/软删短路之前，
-  返回的订阅行只在授予期非 nil）；`checkGroupEligible` 改返回
+- 2026-12（`subscription-entitlement` E1 + 复评）：`groupEntitled` 加**订阅授予**第四
+  输入并把签名改为 `(bool, *domain.Subscription, error)`（订阅读在 public/软删短路
+  之前，返回的订阅行只在授予期非 nil）；复评后订阅读抽成 `grantingSubscription`
+  单点（`ListGroupsForUser` 共用）并用 `domain.SubscriptionGrantsEntitlement` 收口
+  授予判据；`ListGroupsForUser` 补订阅组来源（见上文）；`checkGroupEligible` 改返回
   `(*domain.Group, *domain.Subscription, error)`（历史 2 个生产调用点 + 4 个测试点）；
   `upsertKeyMetaInMemory` 加 `sub` 参数并写 `UserMaxConc`（floor 语义 max、0=∞）；
   订阅七条写路径补 `inv.Keys()` + `publish{Users, Keys}`（含 `CompleteOrder` 尾部
@@ -312,10 +317,22 @@
   （与装载期/写路径同一份判据）。新增 `TestUpsertKeyMetaSubscriptionEntitlement`、
   `TestGroupEntitledSubscriptionPG`、`TestGroupEntitledSubscriptionCombinationPG`、
   `TestSubscriptionEntitlementInvalidation{PG 七行}` 与反向门。
-- **未纳入本切片**（记录在案）：`ListGroupsForUser`（用户可选组列表）仍只汇总
-  public + 直接授予 + 组织授予——订阅授予的组**能建 key、能用，但不出现在
-  `/api/user/groups` 列表里**。是否并入用户可选组列表需要 spec 裁决（行为面新增，
-  不属 E1 验收）。
+- **`ListGroupsForUser` 含订阅授予组**（E1 复评 lead 裁决①，2026-12）：用户可见组
+  列表是**四来源并集**——public + 直接授予 + 组织授予 + **订阅授予**（授予期订阅的
+  `group_id`，判据仍是 `grantingSubscription` ⇒ 与请求期硬判据同一句话）。这一支是
+  必要的：硬判据放行而列表里没有 ⇒ 用户「能用却选不到」（键页选择器与
+  `/api/user/models` 的按组模型面都从这份列表派生）。软删组不可见（订阅授予的组 id
+  直接从订阅行来、没经过 org 授予 SQL 的软删过滤，由本层丢弃）；同一组被多个来源命中
+  只出现一次；两个来源的缺失组合并进**同一次** `GetGroupsByIDs`（不是每来源一条）。
+  订阅授予不带倍率（套餐行没有倍率列）⇒ 不进 `orgMult` 候选。门禁
+  `TestListGroupsForUserSubscriptionGrant`（active/grace 可见；purchase-pending /
+  admin-pending / expired / canceled / 存储终态 / 纯额度套餐 / 无订阅 / 组软删不可见）+
+  `TestListGroupsForUserSubscriptionDedupe`（org×订阅、public×订阅去重 + 单次批量取组）。
+- **`CompleteOrder` 对充值单也多发 `Keys:true`**（记录在案的代价）：履约尾部是
+  **共享**收尾（spec §1.4 逐字 `if !alreadyPaid`），所以 topup 履约同样触发一次
+  `Auth.Reload`。代价 = 去抖窗口内一次全量 `LoadKeys`；不按订单 Kind 收窄，因为
+  `Kind` 空串是 ent 读面形态、再分叉一条判据的收益 < 成本。若日后把 `LoadKeys` 改成
+  更贵的装载（见 repository 的 E1b 触发条件），这里是第一个该复核的调用点。
 
 - 2026-12（`group-entitlement`）：`Invalidator` 接口加 `Keys()`（`NopInvalidator`/
   测试假件 `invRecorder`/`fakeInvalidatorBW` 补齐；生产 `*invalidate.Debouncer` 已有）；
