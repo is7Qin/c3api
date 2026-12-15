@@ -2372,7 +2372,8 @@ export default {
       "quota-deadline": "429 额度补拉",
       "dispatch-observer": "分发观测",
       "sdk-failure-retry": "失败重试",
-      "temp-reclaim": "过期授信回收"
+      "temp-reclaim": "过期授信回收",
+      "slot-session-touch": "槽位会话续期"
     },
     "stats": {
       "dirty": "有待执行重载",
@@ -2578,7 +2579,10 @@ export default {
       "last_reclaimed": "上轮回收行数",
       "total_reclaimed": "累计回收行数",
       "last_run_unix_ms": "最近回收轮次",
-      "last_success_unix_ms": "最近成功轮次"
+      "last_success_unix_ms": "最近成功轮次",
+      "tracked_keys": "跟踪的槽位会话键数",
+      "renewed": "已续期槽位会话",
+      "missing": "缺失的槽位会话键"
     },
     "statField": {
       "loaded": "已装载",

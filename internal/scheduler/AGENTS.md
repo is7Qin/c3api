@@ -16,13 +16,26 @@
   - 会话路径：`Conversation`（= `AttemptPlanIdentity.Conversation`）、
     `CacheDomain`（生效缓存域，私有域 = `private:<账号ID>`）、`InstallationID`。
 - 槽位池：`identity_pool.go`（`claimCodexSession`、上界 `maxIdentityPoolSlots` 1024）；
-  跨实例账号并发视图：`concsync.go`。
+  跨实例账号并发视图：`concsync.go`；槽位会话续期 worker：`slot_session_worker.go`
+  （每 1h 一个 tick、每批 ≤ `identitypool.SlotSessionBatch`（1000）、**整个 tick 一个
+  2s 预算**、只收集 `installationID != ""` 的池；`tick(ctx)` 可直调，不用 sleep）。
+  空 tick（没有可续期的池）也记 `last_tick_ok=true` 并清计数——否则无 codex 池的部署
+  在 `/ops/workers` 上永久红灯（红灯该表示"续期坏了"）。
+- 槽位会话（spec platform-session-sticky-slots）：`Config.SlotSessions` 由组合根注入，
+  `buildIdentityPools` 只把它当**参数**下传给 `identitypool.Sync/Resize`（池不持有它、
+  `Pool/Session/Spec` 布局 golden 不变）。store 预算**一个 publisher.mu 临界区一个**：
+  `reloadLocked` 在入口派生一次 `batchStageTimeout`（无期限时），invalidate 批透传它
+  已有的那一个；失败走 `slotSessionFailed`（按账号 1/min），退化账号一次性 warn。
+- 认领：`Claim` / `ClaimAffine` 共用 `identitypool.Pool.claimFrom(base)`（起点怎么算才是
+  入口的语义）；亲和槽位忙 ⇒ 顺延到 `Claim`，那是**释放竞态的廉价重试**（上一笔同对话
+  可能刚归还），仍全忙才退临时身份。
 
 ## 关键不变量
 
 - 已发布快照只能 copy-modify-Store；disabled 账号不得被在途事件复活。
 - 选号路径 100% 本地判定、**零 Redis**（Redis 只被后台 worker 读写：concsync 每 tick 一条
-  pipeline、runtime-health 健康同步）；零 DB、零每请求锁。
+  pipeline、runtime-health 健康同步、slot-session-touch 每小时一批 `Touch`；池构建/`Sync`/
+  `Resize` 也在控制面读一次 store）；零 DB、零每请求锁。
 - 预留分配上限：`conversation_selection_test.go` 的 `TestReserveConversationNoNewAllocs`
   钉住 `NewAttemptPlan + ReserveAttempt + Release` ≤ `reserveConversationBaseAllocs`
   （BASE 实测 5 次分配），带不带 `Conversation` 都不得超过（C3-15）。
@@ -30,6 +43,11 @@
   无占用、无推进，`IdentityFor` 返回零值。会话路径的身份由 SDK 会话簿合成，所以
   installation 只能从 `Selection.InstallationID` 取，不得复用 `IdentityFor`（零值语义是
   “匿名”，复用会静默变成不带身份）。
+- **`Selection.Conversation = plan.identity.Conversation ∧ 凭据面可参与会话簿`**
+  （`credential.SupportsConversationBook` ⇒ face == Codex 后端面）。收窄只发生在 codex
+  通道：非 codex 类型保持计划原值。后果是 siwc **恒认领**槽位——它带对话标识时也不能走
+  会话簿（平台面 + `WithConversation` 会被 SDK 拒绝）。认领按亲和：有粘性键 ⇒
+  `ClaimAffine(hash)`（从 `hash % K` 起逐槽 CAS），否则旋转游标 `Claim`。
 - `cacheDomain` / `installationID` 在快照构建期（`newSnapshotStatic`）一次定型，**仅 Codex
   凭据**填，非 Codex 为空；预留只做字段拷贝（私有域拼接放进预留会每次分配）。源字段已在
   静态键里，换值即换叶子。
@@ -80,4 +98,8 @@
 ```bash
 go test ./internal/scheduler/ -count=1
 go test ./internal/scheduler/ -run 'TestConversationSkipsSlotClaim|TestReserveConversationNoNewAllocs' -count=1
+# 槽位会话 / SIWC 收窄 / 亲和 / 续期 worker（spec platform-session-sticky-slots）
+go test ./internal/scheduler/ -run 'TestSIWCSelectionNarrowedToSlotPath|TestAffinity|TestSlotSession|TestUnknownInstallation' -count=1 -v
+# 续期 worker 的两条硬判据：分批（K=1024 ⇒ 恰 1000+24）与空 tick 记 ok
+go test ./internal/scheduler/ -run 'TestSlotSessionWorkerSplitsAndWarnsMissing|TestSlotSessionWorkerEmptyTickIsOk' -count=1 -v
 ```

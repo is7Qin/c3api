@@ -224,6 +224,34 @@ func (t Type) UpstreamFace() Face { return typeCapsTable[t].face }
 // 通道为 true）且都走 oauth 三列，因此凭据条目存在、面却没有额度端点。
 func (t Type) HasUsageFace() bool { return t.UpstreamFace() == FaceCodexBackend }
 
+// SupportsConversationBook 报告该类型能否参与 Codex **会话簿**（`codex:conv:*` /
+// `codex:turn:*` 的跨轮次状态）。
+//
+// 它是 `face` 列的**只读投影**（与 HasUsageFace 同源、同一个表达式），不是新的一位：
+// 会话簿只服务 **Codex 后端面**——那里上游真的读写 `previous_response_id` 与
+// turn-state。平台面（SIWC）是 `store=false`，没有平台侧会话概念，SDK 对「平台面 +
+// WithConversation」是**显式拒绝**（`ErrSIWCProfileUnsupported`）；静态面/BPS 面根本
+// 不走 SDK 会话簿。
+//
+// 为什么由面派生而不是另起一列：新增类型的缺省行为天然正确（表外类型 → 零值
+// FaceStaticKey ⇒ false），而"漏声明一位"会让新类型静默获得/失去会话簿语义——
+// 那正是调度层 `Selection.Conversation` 的取值来源，错了就是带对话标识的请求
+// 要么整条 5xx（SIWC 走会话路径），要么放弃跨轮次状态（codex 面不走）。
+//
+// 消费点只有一个：调度层的 `bookable`（`attempt_plan_reservation.go`）。
+// `internal/proxy` **不得**按凭据类型分支（AST 门禁），也不得复制这条判据——适配层
+// 的同款豁免（删除的 `Prepared.IgnoresConversationBook`）就是"第二处判据"的反例。
+func (t Type) SupportsConversationBook() bool { return t.UpstreamFace() == FaceCodexBackend }
+
+// SupportsConversationBook 是上面那条**方法**的函数形转发（同一个判据、同一个函数
+// 体——不是第二份实现）。
+//
+// 为什么两种拼写都在：调度层的装配点手里是一枚 `Type` 值（`tpl.CredentialType`），
+// 写成 `credential.SupportsConversationBook(tpl.CredentialType)` 才能一眼看出"这里问
+// 的是能力位、不是通道位"（同一行的另一半是 `credential.ChannelOf(...)`）。包级函数
+// 与 `HasUsageFace` 之类的逐类型谓词共享同一个面判据，因此两条拼写永远不会分叉。
+func SupportsConversationBook(t Type) bool { return t.SupportsConversationBook() }
+
 // SameUpstreamFace 报告两个类型是否打**同一个上游面**——「这两个凭据类型能不能互换
 // （切模板）/能不能共处（ext 行 vs 模板）」的**唯一消费形状**。
 //

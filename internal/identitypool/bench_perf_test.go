@@ -24,6 +24,7 @@ package identitypool
 // 分配次数/字节的逐字基线上界与机器负载无关，仍留在默认遍（`TestPoolBuildAllocCeilings`）。
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -107,7 +108,7 @@ func buildOnce(spec Spec) testing.BenchmarkResult {
 	return testing.Benchmark(func(rb *testing.B) {
 		rb.ReportAllocs()
 		for i := 0; i < rb.N; i++ {
-			_ = Resize(nil, spec, nil)
+			_ = Resize(nil, spec, nil, context.Background(), nil, nil)
 		}
 	})
 }
@@ -142,9 +143,9 @@ func buildPerSessionPair(t *testing.T) (small, big float64) {
 // 量级（基线在亚微秒/会话量级、天花板 6 µs），也就是「每会话固定多几成」这类退化只有
 // 涨到量级级才会被拦。要真覆盖它，需要一个与 `NewSession` 无关的机器标定单位来做乘数
 // 判据，本任务按盲区登记、不做。分配型回归由默认遍兜底，
-// 但两列的松量**不同**：`allocs` 是零松量（k8 58、k1024 7170，多 1 次即红），`bytes`
-// 保留 `419*1024 = 429056` 相对基线 419168 的 ~2.3%（≈9.7 B/会话）松量，只拦量级
-// 变化——「每会话多一次分配」由 allocs 抓，「每会话多一点字节」两种口径都不抓。
+// 但两列的松量**不同**：`allocs` 是零松量（r9：k8 66、k1024 8194，多 1 次即红），
+// `bytes` 保留 `468*1024 = 479232` 相对基线 468320 的 ~2.3%（≈10.7 B/会话）松量，
+// 只拦量级变化——「每会话多一次分配」由 allocs 抓，「每会话多一点字节」两种口径都不抓。
 //
 // `-race` 下**不做时间断言**：插桩把耗时放大近一个数量级（实测 k8 4.3 µs→26 µs、
 // k1024 0.55 ms→2.8 ms），读数不可比 ⇒ 用 `internal/testsupport/racetest` 跳过断言
@@ -159,7 +160,7 @@ func TestPoolBuildPerSessionCost(t *testing.T) {
 
 	// 功能断言：两种模式下都必须成立（池真的按 K 建出来了、可认领）。
 	for _, k := range []int{buildPerfSmallK, buildPerfMaxK} {
-		built := Resize(nil, buildSpec(k), nil)
+		built := Resize(nil, buildSpec(k), nil, context.Background(), nil, nil)
 		require.Equal(t, k, built.Len(), "建池必须给出 K 个槽位（k=%d）", k)
 		require.NotNil(t, built.Claim(), "建出来的池必须可认领（k=%d）", k)
 	}

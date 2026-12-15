@@ -19,6 +19,12 @@
 
 `HandleOrDetached` 是数据面**唯一**的句柄取值口：`nil` 或零值 `Selection` ⇒ 分离句柄。
 
+`Selection.Conversation` 的语义是 **`AttemptPlanIdentity.Conversation ∧ 凭据面可参与会话簿`**：
+计划级意图（"这次请求带对话标识且会话簿已装配"）由数据面填，第二个合取项由控制面按
+`credential.SupportsConversationBook`（face == Codex 后端面）收紧——所以
+`Selection.Conversation` 可能比 `AttemptPlanIdentity.Conversation` **更窄**（siwc：带对话
+标识但平台面无会话簿 ⇒ 恒走槽位路径）。数据面只读结论，不按凭据类型分支。
+
 ## 不变量
 
 - **依赖方向单向**：本包**不 import** `internal/scheduler`。门禁 F2 机械强制；控制面把 `Selection`

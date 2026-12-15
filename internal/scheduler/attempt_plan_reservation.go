@@ -274,6 +274,13 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 	// 凭据通道在**装配点算一次**（一次 map 查表）：Selection 的续接政策位与
 	// claimCodexSession 的分支共用同一个值，热路径不重复查表。
 	credCh := credential.ChannelOf(curAv.tpl.CredentialType)
+	// bookable 本凭据面能否参与会话簿（codex 后端面 = oauth/pat；平台面 SIWC 与
+	// 其它通道都不能）。**只对 codex 通道收窄**：非 codex 类型保持计划原值——它们
+	// 既不认领槽位也不用会话簿，这个位对它们没有第二个消费点。
+	//
+	// 为什么判据在这里而不是代理侧：`internal/proxy` 的凭据类型分支由 AST 门禁禁止，
+	// 而"哪种凭据面有会话簿语义"是能力事实（`credential.SupportsConversationBook`）。
+	bookable := credCh != credential.ChannelCodex || credential.SupportsConversationBook(curAv.tpl.CredentialType)
 	// 唯一的生产装配点：契约字段 + 私有句柄一次装配。Handle 指向包装自身——
 	// 与嵌入的 Selection 同属一个堆对象（&selected.Selection 内指针），所以
 	// 「契约在外、私有状态在背」不额外分配（272→288 档，见 size gate）。
@@ -298,7 +305,18 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 			// 会话路径的账号级事实：快照构建期已定型（同 egress），这里只拷字段。
 			CacheDomain:    curAv.cacheDomain,
 			InstallationID: curAv.installationID,
-			Conversation:   plan.identity.Conversation,
+			// 会话路径 = 计划身份想要会话簿 ∧ **本凭据面能参与会话簿**。
+			//
+			// 第二个合取项是 r8 的收窄点：会话簿只服务 codex 后端面
+			// （`credential.SupportsConversationBook` = face == FaceCodexBackend），而
+			// SIWC 打平台面（`store=false`）——带对话标识的 SIWC 请求若走会话路径，SDK
+			// 会以 `ErrSIWCProfileUnsupported` 拒绝整条连接。判据放在这里（选号侧、逐
+			// 类型能力位），而不是身份装配点：`internal/proxy` 由 AST 门禁禁止凭据类型
+			// 分支，适配层的同类豁免已随本切片删除（一个判据只有一处）。
+			//
+			// 非 codex 通道保持计划原值：它们不认领槽位、也不用会话簿，这个位对它们
+			// 没有第二条消费点（`conversation_selection_test.go` 钉住 api_key 仍为 true）。
+			Conversation: plan.identity.Conversation && bookable,
 			// 续接派发政策位（构造期定型，构造期一次赋值）：判据**不是通道**，而是两条
 			// 逐 Type 能力位的合取（见 skipContinuationFor 的注释）——"没有原生续接，
 			// 也不吃绑定账本"才跳过解析，此时 previous_response_id 原样留给 SDK 丢弃
@@ -313,9 +331,14 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 	// 认领会话（reserve 并发 CAS 已通过、Selection 装配点——**不在 predicate
 	// 内**，避免后置校验异常路径泄漏会话）。仅 codex 凭据认领（claimCodexSession
 	// 内判定），非 codex → nil。池注册表取自本视图静态根——与门禁 limit 同源。
-	// 会话路径（Conversation）不认领：身份由 SDK 会话簿合成，槽位池无占用、无推进。
-	if !plan.identity.Conversation {
-		selected.session, selected.pool = s.claimCodexSession(v.static.identityPools, curAv.acc.ID, credCh)
+	//
+	// 判据是**收窄后的** `selected.Conversation`（不是 plan.identity.Conversation）：
+	// SIWC 计划身份可能带对话标识，但它的凭据面不能参与会话簿 ⇒ 必须认领槽位（否则
+	// 平台面既没有会话簿也没有持久身份）。codex 面不变（Conversation 原值 ⇒ 不认领）。
+	//
+	// 亲和：有粘性键就按它选槽位（ClaimAffine），否则旋转游标。
+	if !selected.Conversation {
+		selected.session, selected.pool = s.claimCodexSession(v.static.identityPools, curAv.acc.ID, credCh, plan.identity.AffinityHash, plan.identity.HasAffinity)
 	}
 	// 财务上下文随选中固定（供给准入门放行时同一次视图读取捕获；§4.2/§4.6）：
 	// 收尾只按本值落账，不再 Load/查 owner。

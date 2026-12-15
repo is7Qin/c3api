@@ -67,6 +67,16 @@
 
 ## 最近变更
 
+- 2026-12（`platform-session-sticky-slots`）：新增 `Type.SupportsConversationBook()`
+  （= `UpstreamFace() == FaceCodexBackend`，与 `HasUsageFace` 同源同表达式）与它的
+  **函数形转发** `SupportsConversationBook(t Type)`（调度层的装配点手里是一枚 `Type`
+  值）。它不是新轴/新位：**会话簿只服务 codex 后端面**——平台面 SIWC 是 `store=false`，
+  SDK 对「平台面 + WithConversation」显式拒绝（`ErrSIWCProfileUnsupported`）。唯一消费
+  点是调度层的 `bookable`（`Selection.Conversation` 的第二个合取项）；`internal/proxy`
+  不得按凭据类型分支，适配层原先的同款豁免已随本切片删除。`TestPredicatesOnUnknownType`
+  枚举 11→**12** 个谓词；新增 `TestSupportsConversationBook`（7 类型真值表 + 与
+  `HasUsageFace` 逐类型一致）与 `TestConversationBookCapabilityIsNotContinuation`
+  （替身类型证明两位独立）。golden 未扩列（派生投影不加可漂移位）。
 - 2026-12（`siwc-quota-error-semantics` D4）：新增 `Type.HasUsageFace()`
   （= `UpstreamFace() == FaceCodexBackend`，golden 扩到 7 类型 × **16** 行为，
   `TestPredicatesOnUnknownType` 枚举 10→**11** 个谓词）。它不是新轴、也不是新判定：

@@ -72,6 +72,15 @@ const DYNAMIC_SENTINELS = [
   'ops.stats.total_reclaimed',
   'ops.stats.last_run_unix_ms',
   'ops.stats.last_success_unix_ms',
+  // 槽位会话续期 worker（spec platform-session-sticky-slots §2.2）：同一套动态查表
+  // （`ops.workers.slot-session-touch` 是 `SlotSessionWorker.Name()` 的返回值，
+  // `ops.stats.tracked_keys/renewed/missing` 是 `slotSessionTouchStats` 的字段名）。
+  // 漏登记的后果与 temp-reclaim 完全相同：页面直接显示 `slot-session-touch` /
+  // `tracked_keys` 原文。
+  'ops.workers.slot-session-touch',
+  'ops.stats.tracked_keys',
+  'ops.stats.renewed',
+  'ops.stats.missing',
   // 订阅制（spec subscription-console）：状态徽章、周期文案、来源/操作者/收口原因都由
   // 运行时值拼出（`subscriptions.status.${status}` 等），静态抽取器看不见；周期文案由
   // `lib/subscription.ts` 的 `periodLabel` 返回**变量 key**（页面 `t(label.key, {count})`），

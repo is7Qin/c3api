@@ -14,15 +14,18 @@
   - 每请求身份由 proxy 给出：`ResponsesPrepared`/`StreamBodyPrepared` 收 `codexsdk.Identity`
     （会话路径由 SDK 会话簿 `Prepare` 合成，槽位路径为 `Selection.IdentityFor`）；WS 拨号
     `DialPrepared` 透传 `WithConversation(book, req, frame)` 或 `WithFirstFrame(frame)`。
-  - **SIWC 豁免会话簿**（`Prepared.IgnoresConversationBook()`）：proxy 的身份装配点只判
-    「这是不是会话路径 ∧ 有没有对话标识」，**不**判凭据类型（`internal/proxy` 由 AST
-    门禁禁止凭据类型分支）⇒ 带 `Session-Id`/`Thread-Id`/`prompt_cache_key` 的 SIWC 请求
-    也会被装上 `CallRequest.Book`。而 SIWC 打平台面（`store=false`，没有平台侧的会话
-    概念），SDK 对「平台面 + WithConversation」是**显式拒绝**（`ErrSIWCProfileUnsupported`），
-    且那个错误不是 `*DialError` ⇒ 分类读成连接级失败 ⇒ 客户端 5xx。豁免只能落在身份装配
-    点：`wsIdentity` 只给 `WithFirstFrame`、`httpIdentity` 连 `Book.Prepare` 都不调
-    （零存储往返）。门禁：`TestCodexSIWCIgnoresConversationBook` /
-    `TestCodexSIWCConversationBookHTTPIgnoresPrepare`（同输入 codex-oauth 对照臂仍走会话簿）。
+  - **会话簿的取舍在选号侧，不在本层**（spec `platform-session-sticky-slots` §2.4）：
+    SIWC 打平台面（`store=false`，没有平台侧的会话概念），SDK 对「平台面 +
+    WithConversation」是**显式拒绝**（`ErrSIWCProfileUnsupported`），且那个错误不是
+    `*DialError` ⇒ 会被读成连接级失败 ⇒ 客户端 5xx。拦截点是
+    `credential.SupportsConversationBook`（face == Codex 后端面）⇒ 调度层的
+    `Selection.Conversation`，因此 SIWC 的 `CallRequest.Book` **恒为 nil**。
+    适配层本身只判 `Book != nil`：`wsIdentity` 给 `WithConversation` 或
+    `WithFirstFrame`、`httpIdentity` 在有 Book 时才 `Prepare`——**不再**读凭据类型
+    （原 `Prepared.credType` + `IgnoresConversationBook()` 已删除：那是"身份装配点按
+    凭据类型分支"的第二处判据，proxy 侧同款分支由 AST 门禁禁止）。判据唯一性由
+    proxy 的负向用例钉住（`TestSIWCSelectedNeverBooks` / `TestSIWCWSSelectedNeverBooks`：
+    siwc 选中 ⇒ `bookRequest` 为 false ⇒ `Book == nil` ⇒ 平台面照常拿到首帧）。
     `translateError`/`translateDialError` 保留错误链（`EnvelopeError`、`DialError` 都实现
     `Unwrap`），proxy 才能 `errors.Is(err, codexsdk.ErrInvalidRequestBody)` 做本地拒绝。
   - WS 空闲连接上限 `codexWSConnCacheCapacity = 256`（每个 HTTPClient = 账号 × 出口；
@@ -153,6 +156,27 @@
 
 ## 最近变更
 
+- 2026-12（`platform-session-sticky-slots`，SDK pin → `a956b14`）：
+  - **槽位会话端口**（`slots.go`，新）：`SlotKey`/`SlotSession`/`SlotSessionStore` 三个
+    别名 + `NewSlotSessionStore(rdb)`（`redisstore.NewSlotSessionStore` 且 TTL 钉在 SDK 的
+    `StoreSlotSessionTTL`）与 `NewMemorySlotSessionStore()`（包装 SDK 内存实现；
+    **生产导出、测试专用**：`identitypool` 的跨包用例要共享同一份 store，而
+    `export_test.go` 跨包不可见）。
+  - **持久 session**（`threads.go`）：`Threads.Open(installationID, sessionID)` 空值由
+    SDK 的 `NewIdentityStateWithSession` 归一为**本地随机持久 session**（SDK 内部回落
+    `NewIdentityState`，空值不是匿名、也不带进状态）、非空则同一槽位跨实例共享；
+    `threadState` 存 `st`（session 唯一源 = `st.SessionID`）与**预计算的 `windowID`**
+    （r9 §2.2：`"{thread}:{window}"` 的派生值，**不含 session**，因此不是第二来源；
+    `Open` 写入、`Step` 在窗口推进与退休两处刷新）——`identity()` 读预计算值因此回到
+    **0 alloc**（现算 = 每请求 ≥1 alloc）；连接键 `key` 不再预计算，`Key()`/`threadKeyOf`
+    转发 `codexsdk.ThreadKeyOf`（`installation|session|thread`）；`identity()` 的
+    `Session.SessionID` 取 `st.SessionID`（不再错取 `ThreadID`）；`Step` 用**旧**键退休。
+  - **删除 SIWC 会话簿豁免**：`Prepared.IgnoresConversationBook()`、`Prepared.credType`、
+    `wsIdentity`/`httpIdentity` 的两处守卫与 `siwc_conversation_book_test.go` 全部删除；
+    负向回归改在 proxy 侧（见上）。门禁：`TestThreadOpenUsesGivenSession` /
+    `TestThreadKeyMatchesSDK`（键与 SDK 逐字节一致、退休用旧键、空 session 入参键非空）、
+    `TestThreadIdentityZeroAlloc`（`identity()` 0 alloc + `windowID` 副本在
+    Open/窗口推进/退休三个写入点与 `st` 同步）。
 - 2026-12（`siwc-platform-tool-whitelist`，SDK commit `278e91e` 引入；仓库最终 pin = `4971ca2`）：
   - **平台面 `tools[]` 由黑名单改为闭集白名单** `{function, custom, web_search,
     namespace}`（SDK `platformToolTypeAllowed`）：闭集外一律删（`tool_search` /

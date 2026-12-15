@@ -43,8 +43,11 @@ type AttemptPlanIdentity struct {
 	ApplyModelMapping bool
 	AffinityHash      uint64
 	HasAffinity       bool
-	// Conversation 请求带对话标识且会话簿已装配：预留**不认领**槽位（身份由 SDK
-	// 会话簿按对话合成），该位原样写进 Selection.Conversation。零值 = 槽位路径。
+	// Conversation 请求带对话标识且会话簿已装配：这是**计划级意图**——它进入
+	// `Selection.Conversation` 时还要与控制面的能力位合取
+	// （`AttemptPlanIdentity.Conversation ∧ 凭据面可参与会话簿`），因此
+	// `Selection.Conversation` 可能比本字段更窄（siwc：带对话标识但会话簿不可用）。
+	// 为真的那条链上预留**不认领**槽位（身份由 SDK 会话簿按对话合成）。零值 = 槽位路径。
 	Conversation bool
 }
 

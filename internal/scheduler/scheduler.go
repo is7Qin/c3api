@@ -45,6 +45,15 @@ type Config struct {
 	// 内部定。类型是**会话池的**（identitypool.Policy）——策略的所有者是池，本包
 	// 只把它原样放进 Spec，不解析、不造默认值（默认值同样归池：DefaultPolicy）。
 	RotatePolicy identitypool.Policy
+	// SlotSessions 槽位会话的共享存储（跨实例持久 session；spec
+	// platform-session-sticky-slots §2.1）。由组合根在 `scheduler.New` **之前**用
+	// Redis 构造后注入，`buildIdentityPools` 只是把它当**参数**传给
+	// `identitypool.Sync/Resize`——不落 `Pool` 字段、不改 `hooks` 契约（Pool 88B /
+	// Session 40B golden 不变）。
+	//
+	// nil = 未装配：池退回"本地随机持久 session"（与 r8 之前逐字等价），后台续期
+	// worker 也就无键可续——降级是一条**合法装配**，不是被补齐的缺省。
+	SlotSessions identitypool.SlotSessionStore
 	// RetireThread 退役账号某线程的空闲 WS 连接（sdkbridge.ClientTable 实现；nil =
 	// 未接——测试/未装配形态）。线程退休与重载丢槽的唯一出口。
 	//
@@ -172,6 +181,9 @@ type Scheduler struct {
 	startOnce atomic.Bool
 	latch     *latch.LatchStore
 	health    *RuntimeHealth
+	// slotWarn 槽位会话装配期的限频告警表（1/min/账号；退化账号的一次性告警各一格）。
+	// 控制面专用：只在 publisher.mu 内的池构建路径与后台 Touch worker 里写。
+	slotWarn slotSessionWarnGate
 	// reserveHook is a test-only barrier seam (nil in production) invoked between
 	// the concurrency CAS and the state CAS in reserveOnView, letting tests pin
 	// that interleaving against FailAccount. Instance-scoped, so it is no longer
@@ -495,7 +507,12 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) erro
 	// busy 与槽身份，无关重载不重置会话；容量变化才按位次迁移旧槽状态；
 	// 删除的账号其池随注册表替换自然 GC。仅 codex 凭据建池。
 	prevReg := s.prevIdentityPoolsLocked()
-	pools := s.buildIdentityPools(byID, prevReg, reclaim)
+	// 池构建的 store 预算：**一个 publisher.mu 临界区只派生一个**（§2.1）。本函数的
+	// ctx 来自调用方（公共 reload / backstop 都可能是 Background），无期限时在这里派生
+	// 一次 batchStageTimeout：一次 Redis 停摆最多把锁占满一个阶段预算，而不是无界。
+	poolCtx, cancelPool := slotBuildCtx(ctx)
+	pools := s.buildIdentityPools(poolCtx, byID, prevReg, reclaim)
+	cancelPool()
 	identitypool.CollectRetiredPools(prevReg, pools, reclaim.retireSink())
 	sv := newStaticView(groups, byID, pools)
 	if s.latch != nil {

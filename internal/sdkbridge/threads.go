@@ -39,10 +39,21 @@ func (p RotatePolicy) toSDK() codexsdk.RotatePolicy {
 }
 
 // threadState 一条被租借的线程的全部协议状态。字段不导出：只有本包能读。
+//
+// **session 的唯一来源是 `st.SessionID`**（r8 §2.2）：没有任何字段抄 session，
+// `identity()` / `Key()` / `Step()` 都读同一份 `st`——"两个来源迟早不一致"正是这条
+// 边界要防的事（`threads.go` 曾把 `SessionID` 取成 `ThreadID`）。
+//
+// `windowID` 是**允许**的预计算（r9 §2.2）：它只由 `st.ThreadID` + `st.WindowN` 派生
+// （`"{thread}:{window}"`，**不含 session**），因此不是 session 的第二个来源；而
+// `WindowID()` 的字符串拼接 + `FormatUint` 每次调用都要分配，`identity()` 在每个出站
+// 请求上都要它——现算就把 0 alloc 抬成 ≥1（实测 window 0 时 1 alloc/请求；窗口号更大
+// 时 `FormatUint` 可能再 +1；BASE 实测 0）。写入点只有三处：
+// `Open`（新线程）、`Step` 的窗口推进、`Step` 的退休（随新状态重算）。
 type threadState struct {
-	st       codexsdk.IdentityState
-	windowID string // 预计算（= st.WindowID()），避免每请求重算
-	key      string // 预计算（= installation|thread|thread），连接复用键
+	st codexsdk.IdentityState
+	// windowID 预计算副本（= st.WindowID()），仅供 identity() 读；随 st 的写入点同步。
+	windowID string
 }
 
 // ThreadHandle 线程句柄（值语义、可拷贝、不透明）。零值 = 匿名身份。
@@ -62,21 +73,30 @@ func NewThreads(p RotatePolicy) *Threads { return &Threads{policy: p} }
 // Policy 本工厂的策略（值比较即可判断"策略是否变了"）。
 func (t *Threads) Policy() RotatePolicy { return t.policy }
 
-// Open 用账号级 installation 开一条新线程（新线程 UUIDv7、WMax 按策略抽样、
-// turns/window 归零），并预计算窗口 ID 与线程键。
-func (t *Threads) Open(installationID string) ThreadHandle {
-	st := codexsdk.NewIdentityState(installationID, t.policy.toSDK())
-	return ThreadHandle{s: &threadState{
-		st:       st,
-		windowID: st.WindowID(),
-		key:      threadKeyOf(installationID, st.ThreadID),
-	}}
+// Open 用账号级 installation + 持久 session 开一条新线程（新线程 UUIDv7、WMax 按
+// 策略抽样、turns/window 归零）。
+//
+// sessionID 是**跨实例的槽位会话**（槽位池经 SlotSessionStore 读到/创建的那一份）：
+// 空值由 SDK 的 `NewIdentityStateWithSession` 归一为本地随机持久 session——降级路径与
+// "未接 store"的池都落在这里，行为等价于 r8 之前。非空则同一槽位跨实例、跨线程退休
+// 共用同一个 session。
+//
+// **有效 session 在开线程时一次性归一**：SDK 保证 `st.SessionID` 非空（空入参在它
+// 内部回退到随机 UUIDv7），所以下面每次重算都读 `st.SessionID`——不存在"空 session"
+// 中间态，`installation|thread|thread` 形态也就无从出现（`ThreadKeyOf` 对空 session
+// 返回 ""，那会让连接复用与退休全部失效，见 SDK 契约）。
+func (t *Threads) Open(installationID, sessionID string) ThreadHandle {
+	st := codexsdk.NewIdentityStateWithSession(installationID, sessionID, t.policy.toSDK())
+	return ThreadHandle{s: &threadState{st: st, windowID: st.WindowID()}}
 }
 
 // Step 推进一次**完成轮**——唯一的状态转移入口。返回被退休的旧线程键（"" = 未退休）。
 //
 // 调用纪律由会话池保证：只在成功取到 usage、且上游调用已归还之后调用一次；
 // 中途超时/断流的请求不得推进（否则窗口计数漂移）。
+//
+// 两个派生值与 `st` 在**同一个临界点**更新（`windowID` 见 threadState 注释）：窗口推进
+// ⇒ 重算；退休 ⇒ 随新线程/新窗口重算。少更新一处，`identity()` 就会发出过期 window_id。
 func (t *Threads) Step(h ThreadHandle) string {
 	if h.s == nil {
 		return ""
@@ -85,27 +105,30 @@ func (t *Threads) Step(h ThreadHandle) string {
 	h.s.st = codexsdk.Step(prev, t.policy.toSDK())
 	switch {
 	case h.s.st.ThreadID != prev.ThreadID:
-		old := h.s.key
+		// 退休：返回**旧**线程键（用旧键退役旧线程的空闲连接）。session 不变，
+		// 所以新旧键只差 thread 段——传新键就永远摘不掉旧连接。
 		h.s.windowID = h.s.st.WindowID()
-		h.s.key = threadKeyOf(h.s.st.InstallationID, h.s.st.ThreadID)
-		return old
+		return threadKeyOf(prev.InstallationID, prev.SessionID, prev.ThreadID)
 	case h.s.st.WindowN != prev.WindowN:
 		h.s.windowID = h.s.st.WindowID()
 	}
 	return ""
 }
 
-// Key 连接复用键（installation|thread|thread，与 SDK 同构）。宿主只当不透明字符串用：
+// Key 连接复用键（installation|session|thread，与 SDK 同构）。宿主只当不透明字符串用：
 // 它进 ClientTable 的 idle 索引，解析它没有意义，拼它更是错的。
 func (t *Threads) Key(h ThreadHandle) string {
 	if h.s == nil {
 		return ""
 	}
-	return h.s.key
+	return threadKeyOf(h.s.st.InstallationID, h.s.st.SessionID, h.s.st.ThreadID)
 }
 
 // identity 把句柄组装成一次调用的身份。payload 决定 `Turn.First`——必须是**本次真正
 // 发给上游的那一份字节**（与 SDK 用同一份，所以两处判定永远一致）。
+//
+// 热路径判据：**0 alloc**（`TestThreadIdentityZeroAlloc`）。所以 `WindowID` 读预计算值
+// （现算 = 每请求 ≥1 分配），其余字段都是值拷贝。
 func (h ThreadHandle) identity(payload []byte) codexsdk.Identity {
 	if h.s == nil {
 		return codexsdk.Identity{}
@@ -113,7 +136,9 @@ func (h ThreadHandle) identity(payload []byte) codexsdk.Identity {
 	return codexsdk.Identity{
 		InstallationID: h.s.st.InstallationID,
 		Session: codexsdk.Session{
-			SessionID: h.s.st.ThreadID,
+			// 持久会话（跨实例、跨线程退休不变）：平台面的 `session_id` 与
+			// `x-client-request-id` 两头同值，codex 面的 `prompt_cache_key` 也是它。
+			SessionID: h.s.st.SessionID,
 			ThreadID:  h.s.st.ThreadID,
 			WindowID:  h.s.windowID,
 		},
@@ -122,8 +147,13 @@ func (h ThreadHandle) identity(payload []byte) codexsdk.Identity {
 	}
 }
 
-// threadKeyOf 连接复用键，与 SDK 同构：installation|session|thread。槽位路径的
-// session == thread（根线程语义），所以是 installation|thread|thread。
-func threadKeyOf(installationID, threadID string) string {
-	return installationID + "|" + threadID + "|" + threadID
+// threadKeyOf 连接复用键：**唯一实现转发**到 `codexsdk.ThreadKeyOf`
+// （installation|session|thread）。宿主不复制键推导——槽位路径曾经手抄
+// `installation|thread|thread`，session 持久化之后那条抄写与 SDK 的
+// `installation|session|thread` 错位，`RetireThread` 永不命中（r8 §2.5）。
+//
+// 传的必须是**有效** session（`st.SessionID`，恒非空）：SDK 对空 session 返回 ""
+// （匿名没有会话语义），那会让连接复用与退休静默失效。
+func threadKeyOf(installationID, sessionID, threadID string) string {
+	return codexsdk.ThreadKeyOf(installationID, sessionID, threadID)
 }

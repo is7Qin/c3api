@@ -56,9 +56,14 @@ type Selection struct {
 	CodexResponsesTransport domain.CodexResponsesTransport
 	Ext                     *domain.AccountExt
 	CandidateFingerprint    string
-	// Conversation 本次预留走**会话路径**（= AttemptPlanIdentity.Conversation）：
-	// 未认领槽位（handle 侧 session 恒 nil），身份由 SDK 会话簿按对话合成。proxy
-	// 只读这一位决定走会话簿，不读未导出的 session。
+	// Conversation 本次预留走**会话路径**：
+	// `AttemptPlanIdentity.Conversation ∧ 凭据面可参与会话簿`。
+	//
+	// 第二个合取项是控制面的事（`credential.SupportsConversationBook`：只有 codex
+	// 后端面能参与，平台面 siwc 不能）——它在这里已经**算完**，数据面只读结论：为真时
+	// 未认领槽位（handle 侧 session 恒 nil），身份由 SDK 会话簿按对话合成；为假时走上
+	// 槽位路径（持久 session + 轮换线程）。proxy 只读这一位决定走会话簿，不读未导出的
+	// session，也不按凭据类型分支。
 	Conversation bool
 	// CacheDomain 选中账号的**生效**缓存域（私有域 = `private:<账号ID>`）、
 	// InstallationID 选中账号的 installation：会话路径构造会话键与请求的来源

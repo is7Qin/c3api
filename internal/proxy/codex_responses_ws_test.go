@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/coder/websocket"
 	codexsdk "github.com/is7Qin/codex-sdk"
 	"github.com/stretchr/testify/require"
@@ -394,7 +395,13 @@ func newTestCodexWSProxy(t *testing.T, credType credential.Type, accounts map[in
 	// 出口池：调度器快照与 codex 适配层用**同一个**（M3 起 codex 客户端的
 	// transport 取自 sel.Egress.HTTP().Transport，两者不同源就等于没接线——
 	// 请求会绕过测试替身直接打真实 codex 端点）。
-	egPool := testEgressPool(newProxyOfficialRewriteTransportWithAssert(t, upstream))
+	// 出口 transport 可被用例替换（与 HTTP 面 fixture 同一手段）：siwc 打平台面 URL，
+	// 官方改写版只放行 codex 后端面。测试替身由用例自带并复位。
+	rt := testEgressRoundTripper
+	if rt == nil {
+		rt = newProxyOfficialRewriteTransportWithAssert(t, upstream)
+	}
+	egPool := testEgressPool(rt)
 	sched := scheduler.New(scheduler.Config{SyncInterval: time.Hour, Egress: egPool}, noopLoader{accs: accs}, re, nil, nil, nil, nil)
 	require.NoError(t, sched.InvalidateAllSync())
 	publishTestRoutes(t, sched)
@@ -421,7 +428,7 @@ func newTestCodexWSProxy(t *testing.T, credType credential.Type, accounts map[in
 	require.NoError(t, errlogW.Start(wctx))
 	t.Cleanup(func() { wcancel(); _ = errlogW.Close(context.Background()) })
 	codex := sdkbridge.NewCodex(failure, egPool, nil, sdkbridge.RotationDeps{})
-	p := New(cfg, sched, rec, clients, auth, nil, bill, errlogW, Deps{Codex: codex})
+	p := New(cfg, sched, rec, clients, auth, nil, bill, errlogW, Deps{Codex: codex, Conversations: testConversations})
 	return p, store
 }
 
@@ -602,9 +609,11 @@ func TestCodexWSMockRotateRefreshSuccess(t *testing.T) {
 			"guardian_credits_requested", "x-codex-ws-stream-request-start-ms",
 		}, keys, "WS 真实帧 client_metadata 键集（槽位路径无 turn-state；非 lite；无 trace；官方 0.177.3 起无 mcp_attribution）")
 		require.Equal(t, "inst-00000000000000000000000000000000", cm.Get("x-codex-installation-id").String())
-		require.Equal(t, sid, cm.Get("session_id").String())
-		require.Equal(t, sid, cm.Get("thread_id").String(), "槽内 session==thread")
-		require.Equal(t, sid+":0", cm.Get("x-codex-window-id").String())
+		require.Equal(t, sid, cm.Get("session_id").String(), "prompt_cache_key == session_id（持久会话）")
+		threadID := cm.Get("thread_id").String()
+		require.True(t, isUUIDv7(threadID), "thread_id = 当前线程（UUIDv7）")
+		require.NotEqual(t, sid, threadID, "session 与 thread 是两个身份")
+		require.Equal(t, threadID+":0", cm.Get("x-codex-window-id").String())
 		require.True(t, isUUIDv7(cm.Get("turn_id").String()))
 		require.Equal(t, cm.Get("turn_id").String(), cm.Get("root_turn_id").String())
 		require.Regexp(t, `^[0-9]{13}$`, cm.Get("x-codex-ws-stream-request-start-ms").String(), "发送时刻毫秒（13 位）")
@@ -632,9 +641,10 @@ func TestCodexWSMockRotateRefreshSuccess(t *testing.T) {
 	require.Equal(t, "Bearer at-new", hooks.headers[1].Get("Authorization"), "轮转后新 at")
 	h := hooks.headers[1]
 	ext := codexWSExt(10, "", "")
-	require.True(t, isUUIDv7(h.Get("Session-Id")), "session-id = 槽身份（UUIDv7；rogue 已剔除）")
-	require.Equal(t, h.Get("Session-Id"), h.Get("Thread-Id"), "槽内 session==thread")
-	require.Equal(t, h.Get("Thread-Id"), h.Get("X-Client-Request-Id"), "x-client-request-id 缺省 = thread-id")
+	require.True(t, isUUIDv7(h.Get("Session-Id")), "session-id = 槽位持久会话（UUIDv7；rogue 已剔除）")
+	require.True(t, isUUIDv7(h.Get("Thread-Id")), "thread-id = 当前线程（UUIDv7）")
+	require.NotEqual(t, h.Get("Session-Id"), h.Get("Thread-Id"), "session 与 thread 是两个身份")
+	require.Equal(t, h.Get("Thread-Id"), h.Get("X-Client-Request-Id"), "codex 面 x-client-request-id 缺省 = thread-id（平台面才是 session-id，两头同值）")
 	require.Equal(t, h.Get("Thread-Id")+":0", h.Get("X-Codex-Window-Id"), "window-id = {thread}:0")
 	require.Equal(t, "responses_websockets="+aiclient.ResponsesWSBetaHeader, h.Get("OpenAI-Beta"), "网关默认 beta（rogue 已剔除）")
 	// spec §12：codex 面只发 SDK 自己写的头 ⇒ 客户端 X-Client-Version 不再透传
@@ -646,8 +656,9 @@ func TestCodexWSMockRotateRefreshSuccess(t *testing.T) {
 	// installation_id 取账号 ext；session/thread/window 取运行时槽身份。
 	f0 := hooks.frames[0]
 	require.Contains(t, f0, `"x-codex-installation-id":"`+ext.CodexIdentity.InstallationID+`"`)
-	require.True(t, isUUIDv7(gjson.Get(f0, "client_metadata.session_id").String()), "帧内 session_id = 槽身份")
-	require.Equal(t, gjson.Get(f0, "client_metadata.session_id").String(), gjson.Get(f0, "client_metadata.thread_id").String(), "帧内 session==thread")
+	require.True(t, isUUIDv7(gjson.Get(f0, "client_metadata.session_id").String()), "帧内 session_id = 槽位持久会话")
+	require.Equal(t, h.Get("Session-Id"), gjson.Get(f0, "client_metadata.session_id").String(), "帧内 session_id == 握手 Session-Id")
+	require.Equal(t, h.Get("Thread-Id"), gjson.Get(f0, "client_metadata.thread_id").String(), "帧内 thread_id == 握手 Thread-Id")
 	require.Equal(t, gjson.Get(f0, "client_metadata.thread_id").String()+":0", gjson.Get(f0, "client_metadata.x-codex-window-id").String(), "帧内 window={thread}:0")
 
 	// usage 记录：5 计数 + 成功路径（与 aiclient 路径逐字节同口径）
@@ -1571,4 +1582,55 @@ func TestCodexWSMessageTooLarge1009BeforeTextIs400(t *testing.T) {
 	require.Equal(t, 1, upgrades, "不得换号/重试")
 	mu.Unlock()
 	require.NoError(t, p.rec.Close(context.Background()))
+}
+
+// TestSIWCWSSelectedNeverBooks siwc 的 **WS 臂**负向回归（r8 §2.4）：平台面 + 会话簿
+// 会让 SDK 以 `ErrSIWCProfileUnsupported` 拒绝整条连接，而删掉适配层豁免之后，唯一的
+// 拦截点是选号侧的能力位（`Selection.Conversation=false` for siwc）。
+//
+// 判据分两层，缺一不可：
+//   - **可观察结论**：带对话标识的 siwc 请求照常拿到上游首帧（`response.created`），
+//     不是错误帧/5xx —— 这正是"会话簿没被装上"的现场；
+//   - **身份面**：上游握手用的是平台面封闭头集（下划线 `session_id`、无
+//     `openai-beta`/`thread-id`），说明它确实走了平台面而不是 codex 后端面。
+func TestSIWCWSSelectedNeverBooks(t *testing.T) {
+	up, hooks := newCodexWSUpstream(t, nil, 1)
+	testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+	t.Cleanup(func() { testEgressRoundTripper = nil })
+	book := newMiniredisBook(t, miniredis.RunT(t))
+	testConversations = book
+	t.Cleanup(func() { testConversations = nil })
+
+	store := &captureLogStore{}
+	p, _ := newTestCodexWSProxy(t, credential.TypeSIWC,
+		map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at-siwc", "rt-siwc")}, up.URL, nil, store)
+	srv := httptest.NewServer(http.HandlerFunc(p.HandleResponsesWS))
+	defer srv.Close()
+
+	// 对话标识只在入口头上（`Session-Id`）：proxy 侧的 Conversation 因此为真，唯一
+	// 能让 Book 为 nil 的就是选号侧的能力位收窄。
+	c := dialResponsesWSHeaders(t, srv, http.Header{
+		"Authorization": {"Bearer ck-1"},
+		"X-Api-Key":     {"ck-1"},
+		"Session-Id":    {"conv-siwc-ws"},
+	})
+	defer c.CloseNow()
+	require.NoError(t, c.Write(context.Background(), websocket.MessageText,
+		[]byte(`{"type":"response.create","model":"gpt-4o","input":"hi"}`)))
+	first := string(readResponsesWSFrame(t, c))
+	require.Contains(t, first, `"type":"response.created"`,
+		"siwc WS 必须建立连接并拿到上游首帧（装上会话簿时会在这里被 SDK 拒绝）：%s", first)
+	require.NotContains(t, first, `"type":"error"`, "不得是本地错误帧：%s", first)
+	require.Equal(t, int64(0), book.Stats().ConvOpens, "平台面请求不得在会话簿上留任何足迹")
+
+	hooks.mu.Lock()
+	require.Equal(t, 1, hooks.upgrades)
+	h := hooks.headers[0]
+	hooks.mu.Unlock()
+	require.NotEmpty(t, h.Get("session_id"), "平台面握手带下划线 session_id")
+	require.Equal(t, h.Get("session_id"), h.Get("x-client-request-id"),
+		"平台面两个头同值（同一个 SessionID）")
+	require.False(t, rawHasHeader(h, "openai-beta"), "平台面封闭头集：无 codex beta 头")
+	require.False(t, rawHasHeader(h, "thread-id"), "平台面封闭头集：无 thread-id")
+	require.False(t, rawHasHeader(h, "x-codex-window-id"), "平台面封闭头集：无窗口头")
 }

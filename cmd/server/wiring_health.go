@@ -49,6 +49,11 @@ type healthFace struct {
 	errlogW     *usage.ErrLogWorker
 	attemptlogW *usage.AttemptLogWorker
 	retention   *usage.RetentionWorker
+
+	// slotSessionW 槽位会话续期 worker（spec platform-session-sticky-slots §2.2）：
+	// 在 wiring_run.go 的注册序表里占 `slotSessions` 槽。它自持 ticker（1h），与
+	// store 同一个 `rdb` 连接池（生命周期归 redisx）。
+	slotSessionW *scheduler.SlotSessionWorker
 }
 
 // healthDeps 是阶段 2 **实际从 infra 阶段读到的全部字段**（窄化，spec §7.2）。
@@ -113,11 +118,18 @@ func newHealthFace(d healthDeps) *healthFace {
 	// 评审。实现侧的镜像断言在 internal/repository（NewBatch 声明旁边）——两条都在，
 	// 是因为它们钉的是两件事：这里钉"真的交出去的是这个实现"，那里钉"实现符合契约"。
 	var _ loadport.BatchedGroupLoader = repos.Groups
+	// 槽位会话存储（spec platform-session-sticky-slots §2.1）：**在 scheduler.New
+	// 之前**用同一个 rdb 构造，作为配置字段注入——池构建会把它作为参数下传给
+	// identitypool.Sync/Resize。它与续期 worker 共用这一个实例（同一份键推导）。
+	//
+	// TTL 取 SDK 的唯一来源（24h），续期周期 1h 在 worker 里；两者不是配置项。
+	slotSessions := sdkbridge.NewSlotSessionStore(rdb)
 	sched := scheduler.New(scheduler.Config{
 		SyncInterval:   cfg.Scheduler.SyncInterval,
 		StalenessProbe: repos.Groups,
 		RotatePolicy:   identitypool.DefaultPolicy(),
 		Egress:         egressPool,
+		SlotSessions:   slotSessions,
 		// 线程退休与配置批次应用都走同一张表：退线只退役会话线程，账号资源只按
 		// 控制器算好的**资源指令**（保留键集合 / 待删账号 / 批次代号）摘除——
 		// 表不认识账号全集，"账号不在全集即删除""直连必须保留"都在控制器侧
@@ -203,6 +215,10 @@ func newHealthFace(d healthDeps) *healthFace {
 	// 路由观测写面守卫同源：同一份 observation_retention_days 交给分区仓，
 	// UpsertFlowSnapshot 据此拒早于截止的快照（防 retention 删后重建）。
 	repos.Partitions.SetRoutingObservationRetentionDays(cfg.Routing.ObservationRetentionDays)
+	// 槽位会话续期 worker：**本阶段最后**构造（它只依赖已就绪的 sched + store），
+	// 注册序由 wiring_run.go 的注册序表决定。放在这里而不是更早：它与池构建
+	// 共享同一个 store 实例，构造期不读任何池（每 tick 现读已发布视图）。
+	f.slotSessionW = scheduler.NewSlotSessionWorker(sched, slotSessions, log)
 
 	return f
 }

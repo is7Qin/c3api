@@ -47,8 +47,19 @@ func firstHeaderValue(h http.Header, canonicalKey string) string {
 	return ""
 }
 
-// sessionAffinity 头部粘性键：Session-Id 优先，其次 X-Session-Id（Thread-Id 不参与
-// 粘性，保持与改动前的体键哈希一致）。
+// sessionAffinity 头部粘性键：`Session-Id > X-Session-Id > Thread-Id`。
+//
+// **顺序故意与 setConversation 不同**（那里是 Thread-Id 优先）：会话级标识比线程级
+// 更稳定（thread ⊂ session，线程会随窗口轮换），拿它作粘性 basis 才不会让缓存域按
+// 线程碎片化；而"这次请求属于哪个对话"要的恰恰是最细的那个标识。两套顺序服务于两个
+// 问题，合并其中任何一套都会静默改掉另一种行为：
+//   - 既有客户端（发 `Session-Id`/`X-Session-Id`）的粘性 basis **逐字节不变**；
+//   - 只有"只发 `Thread-Id`"的请求新增粘性（r8 新增，此前它完全不参与）。
+//
+// 哈希 basis 是跨版本契约（参与键集合 + CacheAffinityHash 实现）：同一个 hash 同时喂
+// 缓存域（`ApplyCacheAffinity` → `CacheDomainRing.Lookup`）与亲和槽位
+// （`Pool.ClaimAffine`），所以**任何参与键集合的变更都是破坏性变更**（滚动升级期同
+// 对话可能两套 session/两个缓存域，首次部署冷启动一次）。见 `internal/proxy/AGENTS.md`。
 func (ch convHeaders) sessionAffinity() (uint64, bool) {
 	if ch.session != "" {
 		return scheduler.CacheAffinityHash(ch.session), true
@@ -56,12 +67,19 @@ func (ch convHeaders) sessionAffinity() (uint64, bool) {
 	if ch.xSession != "" {
 		return scheduler.CacheAffinityHash(ch.xSession), true
 	}
+	if ch.thread != "" {
+		return scheduler.CacheAffinityHash(ch.thread), true
+	}
 	return 0, false
 }
 
-// affinityIdentity 粘性键：Session-Id 头、X-Session-Id 头，然后体键
-// prompt_cache_key > conversation_id > session_id（取第一个非空字符串）。无头时
-// 哈希与改动前相同。
+// affinityIdentity 粘性键：Session-Id 头、X-Session-Id 头、Thread-Id 头，然后体键
+// prompt_cache_key > conversation_id > session_id（取第一个非空字符串）。三个头都没有
+// 时哈希与改动前相同（体键顺序未变）。
+//
+// **没有第二套"无亲和时用对话哈希兜底"的机制**（r8 §2.3）：对话标识与粘性键是两件事
+// （前者含 Thread-Id 优先级、会物化成字符串），在这里兜底既不可达（有对话标识的请求
+// 通常也有粘性键）又会在热路径上多一次分配。
 func affinityIdentity(ch convHeaders, rawPromptCacheKey, rawConversationID, rawSessionID []byte) (uint64, bool) {
 	if hash, ok := ch.sessionAffinity(); ok {
 		return hash, true

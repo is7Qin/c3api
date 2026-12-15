@@ -137,7 +137,9 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 		succeeded = true
 		// 组级装载同样的账号级隔离审计（每次装载覆盖，见 AccountExtMismatchSource）。
 		s.logAccountExtMismatches()
-		stepScope, nextPools, err := s.invalidateOneIntoLocked(m, byID, pools, gid, accs, st, reclaim)
+		// ctx 一路透传到 buildIdentityPools：池构建的 store 预算**就是**本批共享的
+		// batchStageTimeout（临界区入口派生一次，步骤之间不再叠加新预算）。
+		stepScope, nextPools, err := s.invalidateOneIntoLocked(ctx, m, byID, pools, gid, accs, st, reclaim)
 		if err != nil {
 			// 出口解析失败 = 装配违例（egressClientFor）：整批放弃，一次都不 stage
 			// ——半成品快照比不发布更糟。工作根是私有副本，丢弃即可；已收集的锁外
@@ -210,7 +212,7 @@ func (s *Scheduler) workingRootLocked() (map[int64]*groupSnapshot, map[int64]*ac
 // 一路传到这里，否则两个单叶构造点会各自退回逐次计算——功能不变，但批次内"每模板
 // 一次"的收益只剩 buildSnapshots 那一半。传整个 *batchState 而不是只传 digests：
 // 表与会话不可分（见 batchState 的注释），helper 拿不到半个。
-func (s *Scheduler) invalidateOneIntoLocked(m map[int64]*groupSnapshot, byID map[int64]*accountSnapshot, pools *identitypool.Registry, gid int64, accs []*domain.Account, st *batchState, reclaim *poolReclaim) (scope []int64, poolsOut *identitypool.Registry, err error) {
+func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*groupSnapshot, byID map[int64]*accountSnapshot, pools *identitypool.Registry, gid int64, accs []*domain.Account, st *batchState, reclaim *poolReclaim) (scope []int64, poolsOut *identitypool.Registry, err error) {
 	// Capture the pre-step source: oldGroup must be read before m[gid] is
 	// replaced by this step's fresh snapshot.
 	oldGroup := m[gid]
@@ -346,7 +348,7 @@ func (s *Scheduler) invalidateOneIntoLocked(m map[int64]*groupSnapshot, byID map
 	// （P0-3）——否则调高 max_concurrency / 新增账号的窗口内门禁上限已变新而池
 	// 仍旧（新增账号无池 → 不注入身份；旧 K 槽不足 → claim==nil 兜底）。
 	// 逐步池转换：每成功组一次全表重建，prev 源 = 上一步工作池，不得重取批前源。
-	poolsOut = s.buildIdentityPools(byID, pools, reclaim)
+	poolsOut = s.buildIdentityPools(ctx, byID, pools, reclaim)
 	return scope, poolsOut, nil
 }
 

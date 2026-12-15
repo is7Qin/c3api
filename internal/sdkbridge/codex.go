@@ -531,12 +531,6 @@ type Prepared struct {
 	// "这次准备时那一代判决环境"成立。recover 会推进 E ⇒ recover 之后到达的在途
 	// 判死帧带着旧 E，必被 FailAccountCAS 的 E guard 拒绝。0 = 来源未知。
 	failureEpoch int64
-	// credType 这条请求**准备时**的凭据类型（`AccountCredential.CredentialType`）。
-	// 它与 entry/owner 同一份快照，只服务一个判据：会话簿是否参与本次调用
-	// （`IgnoresConversationBook`）。放在句柄上而不是调用方，是因为「哪些类型有
-	// 会话簿语义」是适配层的知识，`internal/proxy` 按 spec §3 禁止按凭据类型分支
-	// （AST 门禁）。
-	credType credential.Type
 }
 
 // errUnprepared 空句柄的使用错误（调用方忽略了 Prepare 的错误）。装配错误必须显形，
@@ -557,28 +551,7 @@ func (a *Codex) Prepare(cred *domain.AccountCredential) (Prepared, error) {
 		entry:        e,
 		srcRev:       cred.IdentityRevision,
 		failureEpoch: cred.FailureEpoch,
-		credType:     cred.CredentialType,
 	}, nil
-}
-
-// IgnoresConversationBook 报告本句柄的凭据**永不**参与会话簿。
-//
-// 今天只有一个类型命中：SIWC。它走 OpenAI 平台面（`store=false`，spec §5.2：
-// 平台面不整形、不写 turn-state、不能 `previous_response_id` 续接），所以会话簿对
-// 它**永不**参与——这是能力事实（`credential.TypeSIWC` 的
-// `supportsContinuation=false` 是同一事实的注册表表达），不是兼容补丁。
-//
-// 后果：即使调用方按对话标识装了 `CallRequest.Book`（proxy 只判「这次预留是不是
-// 会话路径 ∧ 有没有对话标识」，**不**判凭据类型），身份也必须走槽位路径
-// （`Thread.identity` + `WithFirstFrame`），HTTP 面连 `Book.prepare` 都不调——
-// 既不读也不推进会话簿。否则 SDK 会在拨号阶段以
-// `ErrSIWCProfileUnsupported`（平台面 + WithConversation）拒绝整条连接，而它不是
-// `*DialError`，会被错误分类读成"连接级失败"⇒ 带对话标识的请求必然 5xx。
-//
-// 判据读 `credential.Type`，写在适配层：`internal/proxy` 侧有 AST 门禁禁止凭据类型
-// 分支（spec §3），因此它**不能**在调用方收口。
-func (p Prepared) IgnoresConversationBook() bool {
-	return p.credType == credential.TypeSIWC
 }
 
 // Owner 本句柄的凭据 owner（条目构造时定型的稳定字段；零值 = 空句柄）。

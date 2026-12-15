@@ -107,6 +107,7 @@ chi(internal/server/server.go)
 | errlog | `usage.errlog_flush_interval`(500ms) | exemptQ(必存)/rejectQ(风暴采样)双队列，来源不可串 |
 | cont-bind | 批节奏内部默认(2ms 凑批/256 条) | REST 流式续接异步绑定；停机先禁入队再排空 |
 | codex-conversation | 50ms 节拍(内部默认，无配置键) | Codex 会话簿 `book.Flush` 批量落 Redis；紧跟 cont-bind 注册，停机预算内最后 Flush 一次；Stats 暴露 conv_*/shape_* |
+| slot-session-touch | 每小时（内部默认，**无配置键**） | 槽位会话续期：每 tick 收集已发布视图里 `installationID != ""` 的池的全部槽位键，按 ≤`identitypool.SlotSessionBatch`（1000）键/批 `Touch`，**整个 tick 一个 2s 预算**（1h 相对 24h TTL 有 24 次余量；失败不重试、下一 tick 重投）；空 tick（无可续期池）也记成功（`last_tick_ok=true`，否则无池部署永久红灯）；缺键/失败按账号 1/min WARN。请求路径零 Redis 不变 |
 | pricing-sync | settings `price_sync_cron`(默认 0 3 * * *) | 启动即拉一次+gronx cron |
 | retention | 每小时 | DROP 过期日分区+预建今明；redemption_uses 有界 DELETE≤5000/轮 TTL 固定 90d；P5 起 `usage_org_group_hourly` **按天分区**（F1），与 usage_stats/usage_entity_stats 共用 `stats_retention_days` cutoff 走**分区 DROP+预建**（同一循环、逐表错误隔离） |
 | stats-agg | `usage.stats_agg_interval`(5m，0=禁用) | 双区间分离：watermark 只推进到 T=now−lag，绝不推进到重算上界 R1；advisory lock 单写者；P5 起同一事务写三桶（cube + entity 含 `entity_type='org'` + 组织×分组×UTC 小时桶，与 cube/entity 同一窗口/覆盖写入幂等；日粒度读时合成） |

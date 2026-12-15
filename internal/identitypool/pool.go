@@ -25,10 +25,48 @@
 package identitypool
 
 import (
+	"context"
+	"fmt"
 	"sync/atomic"
 
 	"github.com/is7qin/c3api/internal/sdkbridge"
 )
+
+// 槽位会话端口（spec platform-session-sticky-slots §2.1）：三个**别名**，不是新类型。
+//
+// 为什么在本包再起一遍名字：本包是会话生命周期的所有者，"槽位会话跨实例共享"是池的
+// 事实，不是 SDK 的事实——装配面（`scheduler.Config.SlotSessions`）与池的构造参数因此
+// 只说 `identitypool.SlotSessionStore`。别名不新增 import 边（identitypool → sdkbridge
+// 从 P5b 起就在），也不把 SDK 的类型系统搬进调用方。
+type (
+	// SlotKey 槽位会话键 = 账号级 installation + 槽位下标。
+	SlotKey = sdkbridge.SlotKey
+	// SlotSession 一个槽位的会话取值（`SessionID` + `Created`）。
+	SlotSession = sdkbridge.SlotSession
+	// SlotSessionStore 槽位会话的共享存储（跨实例；`GetOrCreateBatch`/`Touch`）。
+	//
+	// nil = 未装配：池退回"本地随机持久 session"（与 r8 之前逐字等价），**不是**
+	// 错误分支——降级路径不该在请求/装配路径上产生错误码。
+	SlotSessionStore = sdkbridge.SlotSessionStore
+)
+
+// SlotSessionBatch 单次 `GetOrCreateBatch` / `Touch` 的键上限（spec §2.2：≤1000 键/批）。
+//
+// 为什么是常量而不是配置：它是**存储往返的分片单位**（一批一次往返），与
+// `MaxSlots = 1024` 一起决定最坏情况两批；把它做成配置等于让"一次 reload 的锁内往返
+// 次数"随运维旋钮变化，而那是 R10 的预算前提。
+//
+// 为什么**导出**（F6）：池构建（本包）与续期 worker（`internal/scheduler`）用的是
+// 同一条分片纪律，两个 1000 就是两个会各自漂移的数字。worker 拿它作
+// `slotSessionTouchBatch` 的取值来源——数字只有这一处。
+const SlotSessionBatch = 1000
+
+// SlotSessionFail 是存储失败的观测回调（`accountID` + 失败槽位 + 原因）。
+//
+// 为什么是参数而不是池字段/日志调用：本包**不 import `pkg/logx`**（importgraph 的
+// allow 穷举里没有它），"失败怎么告诉人"属于调度器的可观测面。回调是构造期参数，
+// 因此不落 `Pool` 布局（`Session 40 / Pool 88 / Spec 56` golden 不变）。
+type SlotSessionFail func(accountID int64, slot uint32, err error)
 
 // ThreadHandle 是线程句柄在本包的公开拼写：本包是线程生命周期的唯一所有者，句柄是它
 // 交出去的间接面。它不是新类型（= SDK 桥的 ThreadHandle，同一个值）：字段构成、构造函数
@@ -93,14 +131,22 @@ func (s *Session) Policy() Policy { return policyOf(s.threads.Policy()) }
 // 观测面用：迁移/收集断言"空闲才动、在飞不碰"。
 func (s *Session) Busy() bool { return s.busy.Load() }
 
-// NewSession 开一个新会话：身份状态用 installationID 开新线程（线程 UUIDv7、
-// WMax 按 policy 抽样、turns/window 归零），windowID/threadKey 一次算好。
+// NewSession 开一个新会话：用 installationID + **持久 session** 开新线程（线程
+// UUIDv7、WMax 按 policy 抽样、turns/window 归零）。
+//
+// sessionID 是跨实例的槽位会话（`SlotSessionStore` 读到/创建的那一份）；空串 =
+// 本地随机持久 session（SDK 的 `NewIdentityState` 语义）——未接 store、store 故障或
+// 退化账号（空 installation）都走这条降级路径，两条路径都**非空**（连接键与平台面
+// 两个头因此从不缺席）。
+//
+// threadKey 在这里抄一份（`Session.Key` 的出借期外读点）：它是**连接复用键**，池在
+// 退休/丢槽时要用它退役空闲连接，而那时会话可能已被别人持有。
 //
 // 调用点白名单：建池（`buildIdentityPools` 路径上的 Resize/Sync）与全忙兜底的
-// 临时身份（`claimCodexSession`）——请求热路径不得在此之外新开会话（每会话 7 allocs）。
-func NewSession(installationID string, policy Policy) *Session {
+// 临时身份（`claimCodexSession`）——请求热路径不得在此之外新开会话（每会话 8 allocs）。
+func NewSession(installationID, sessionID string, policy Policy) *Session {
 	th := sdkbridge.NewThreads(policy.sdk())
-	h := th.Open(installationID)
+	h := th.Open(installationID, sessionID)
 	return &Session{h: h, threadKey: th.Key(h), threads: th}
 }
 
@@ -207,9 +253,35 @@ func (p *Pool) Claim() *Session {
 	if p == nil || len(p.slots) == 0 {
 		return nil
 	}
+	return p.claimFrom(p.cursor.Add(1))
+}
+
+// ClaimAffine 认领**亲和槽位**：从 `hash % K` 起逐槽 CAS 扫空闲槽位（同一对话的连续
+// 轮次因此落在同一槽位上，会话/缓存域都稳定）。
+//
+// 与 Claim 的两点差异：起点由 hash 决定（不旋转游标——游标是"打散并发"的工具，亲和
+// 要的是"同一 hash 总从同一个位置开始找"），并且**全忙返回 nil**（同一对话并发 >1 时
+// 由调用方顺延到普通 Claim 或临时身份，R2）。
+//
+// 0 alloc：只读切片 + 原子 CAS（与 Claim 同款；`BenchmarkClaimRelease` 的那条判据
+// 对两个入口都成立）。
+func (p *Pool) ClaimAffine(hash uint64) *Session {
+	if p == nil || len(p.slots) == 0 {
+		return nil
+	}
+	return p.claimFrom(hash % uint64(len(p.slots)))
+}
+
+// claimFrom 从位次 `base` 起逐槽 CAS 扫一个空闲会话（全忙返回 nil）。**唯二的两个
+// 认领入口共用的实现**（F6）：起点怎么算（旋转游标 / 亲和哈希）是调用方的语义，
+// 而"从起点起绕一圈、`reserve` 注入点、CAS 成功即返回"是同一条不变式——两处各抄一份
+// 的话，改一处忘一处就是"亲和路径和普通路径的认领语义悄悄分叉"。
+//
+// 0 alloc：只读切片 + 原子 CAS；`reserve` 注入点在生产恒 nil（一次判断），
+// 测试面用它把"已判空闲、尚未写 busy"这一步停下来做交错断言。
+func (p *Pool) claimFrom(base uint64) *Session {
 	h := p.hooks
 	k := uint64(len(p.slots))
-	base := p.cursor.Add(1)
 	for i := range k {
 		s := p.slots[(base+i)%k]
 		if h != nil && h.reserve != nil && !s.busy.Load() {
@@ -256,7 +328,7 @@ type Reclaimer interface {
 //
 // 退役**只收集**：terminate 可能在 socket 写闸上等，必须由持锁方解锁后执行
 // （`poolReclaim.run`，§3.2「锁外 RetireThread」）。
-func Resize(old *Pool, spec Spec, r Reclaimer) *Pool {
+func Resize(old *Pool, spec Spec, r Reclaimer, ctx context.Context, store SlotSessionStore, onFail SlotSessionFail) *Pool {
 	k := max(spec.K, 1)
 	np := &Pool{
 		installationID: spec.InstallationID,
@@ -270,6 +342,19 @@ func Resize(old *Pool, spec Spec, r Reclaimer) *Pool {
 		h = old.hooks
 	}
 	reusable := old != nil && old.installationID == spec.InstallationID && old.RotatePolicy() == spec.Policy
+	// withStore 本批次是否真的需要向共享存储要持久 session：未装配 store 或 installation
+	// 为空（退化账号，SDK 侧 fail-closed 的 ErrSlotKeyEmpty）时**一条调用都不发**，逐位
+	// 建立即开新会话——分配形态与 r8 之前逐字相同（`TestPoolBuildAllocCeilings` 的
+	// 66/8194 就是这条快路径的账）。
+	withStore := store != nil && spec.InstallationID != ""
+	// fresh 本批次**需要新开会话**的位次（= 未复用）。会话的持久 session 在循环之后
+	// 一次性批量解析：一批 ≤SlotSessionBatch 键、一个 ctx 预算（同 batchStageTimeout
+	// 纪律），而不是逐槽位一次往返。容量按 K 预置：growth 型 append 在 K=1024 上要
+	// 十几次分配（R10 的预算前提是"每池一次往返"，不是"每池十几次扩容"）。
+	var fresh []int
+	if withStore {
+		fresh = make([]int, 0, k)
+	}
 	for i := range k {
 		if old != nil && i < len(old.slots) {
 			os := old.slots[i]
@@ -293,7 +378,11 @@ func Resize(old *Pool, spec Spec, r Reclaimer) *Pool {
 				os.busy.Store(false)
 			}
 		}
-		np.slots[i] = NewSession(spec.InstallationID, spec.Policy)
+		if !withStore {
+			np.slots[i] = NewSession(spec.InstallationID, "", spec.Policy)
+			continue
+		}
+		fresh = append(fresh, i)
 	}
 	if old != nil {
 		for i := k; i < len(old.slots); i++ {
@@ -307,7 +396,67 @@ func Resize(old *Pool, spec Spec, r Reclaimer) *Pool {
 			}
 		}
 	}
+	if withStore {
+		fillFreshSlots(np, fresh, spec, ctx, store, onFail)
+	}
 	return np
+}
+
+// fillFreshSlots 为新位次解析持久 session 并开新会话（下标对齐；空串 = 本地随机）。
+//
+// 复用位次（`np.slots[i] != nil`）一个 store 调用都不发：`Sync` 的快路径根本不进来，
+// 而 `Resize` 的复用位次沿用旧会话已有的 session——这正是"池构建只在需要时读 Redis"
+// 那条不变量（选号路径零 Redis）的装配面。
+func fillFreshSlots(np *Pool, fresh []int, spec Spec, ctx context.Context, store SlotSessionStore, onFail SlotSessionFail) {
+	if len(fresh) == 0 {
+		return
+	}
+	sessions := slotSessionIDs(ctx, spec, fresh, store, onFail)
+	for j, i := range fresh {
+		np.slots[i] = NewSession(spec.InstallationID, sessions[j], spec.Policy)
+	}
+}
+
+// slotSessionIDs 批量解析待建会话位次的持久 session（返回切片与 fresh 下标对齐；
+// 空串 = 该位次降级为本地随机持久 session）。
+//
+// 三条纪律：
+//   - **前置条件由调用方的门保证，本函数不再重复判**：`fillFreshSlots` 只在
+//     `Resize` 的 `withStore` 为真时被调用，而 `withStore = store != nil &&
+//     installationID != ""` 已经把「未装配 / 退化账号一条 store 调用都不发」挡在
+//     外面（空 installation 在 SDK 侧是 fail-closed 的 `ErrSlotKeyEmpty`，"互不相关
+//     的账号会被并到同一个共享键上"）。同一个判据写两遍只会让两边漂——这里只陈述
+//     前置条件，守卫留在 `withStore` 一处。
+//   - 每批 ≤SlotSessionBatch 键，整批共用一个 ctx 预算（调用方在临界区入口派生；
+//     这里**不补** `context.Background()` 兜底：无期限的 ctx 等于把"每个 store 调用
+//     都有预算"这条不变量变成可选，而它正是 R10 的前提）。
+//   - 失败 = 该批**整批**降级（本地随机 session）+ 逐槽位回调；不重试、不阻塞装配。
+//     `GetOrCreateBatch` 的返回值顺序与 keys 对齐，长度不符是存储契约违约 ⇒ 同样降级。
+func slotSessionIDs(ctx context.Context, spec Spec, fresh []int, store SlotSessionStore, onFail SlotSessionFail) []string {
+	out := make([]string, len(fresh))
+	for start := 0; start < len(fresh); start += SlotSessionBatch {
+		end := min(start+SlotSessionBatch, len(fresh))
+		keys := make([]SlotKey, 0, end-start)
+		for _, i := range fresh[start:end] {
+			keys = append(keys, SlotKey{InstallationID: spec.InstallationID, Slot: uint32(i)})
+		}
+		got, err := store.GetOrCreateBatch(ctx, keys)
+		if err == nil && len(got) != len(keys) {
+			err = fmt.Errorf("identitypool: slot session store returned %d sessions for %d keys", len(got), len(keys))
+		}
+		if err != nil {
+			if onFail != nil {
+				for _, i := range fresh[start:end] {
+					onFail(spec.AccountID, uint32(i), err)
+				}
+			}
+			continue
+		}
+		for j := range keys {
+			out[start+j] = got[j].SessionID
+		}
+	}
+	return out
 }
 
 // retireThreadKey 收集一条线程的退役动作：锁内只入汇，terminate 由调用方在
@@ -323,11 +472,15 @@ func retireThreadKey(spec Spec, r Reclaimer, threadKey string) {
 
 // Sync 取本次 reload 生效的池：容量/安装 ID/策略均未变则**原样复用**
 // （保留在途 busy 标志与会话身份，杜绝无关重载重置会话）；任一变化才重建。
-func Sync(prev *Pool, spec Spec, r Reclaimer) *Pool {
+//
+// 复用路径**不读 store**（零 Redis）：会话（含持久 session）随旧池一起复用。这也是
+// R3 的边界——构建期 Redis 故障后本地随机 session 会"粘到下次 reload"，因为下一次
+// 无关重载走的就是这条快路径。
+func Sync(prev *Pool, spec Spec, r Reclaimer, ctx context.Context, store SlotSessionStore, onFail SlotSessionFail) *Pool {
 	if prev != nil && len(prev.slots) == spec.K && prev.installationID == spec.InstallationID && prev.RotatePolicy() == spec.Policy {
 		return prev
 	}
-	return Resize(prev, spec, r)
+	return Resize(prev, spec, r, ctx, store, onFail)
 }
 
 // MaxSlots 是 codex 会话池容量 K 的防御性上界。K = 账号

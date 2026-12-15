@@ -104,6 +104,10 @@ var workerOrder = []workerSlot{
 	{name: "supplierViewLoader", skipWhen: func(c *config.Config) bool { return !c.Supplier.Enabled }},
 	{name: "concSync"},
 	{name: "accConcSync"},
+	// slotSessions 槽位会话续期（spec platform-session-sticky-slots §2.2）：与上面两个
+	// 同段的周期 Redis 动作（1h，无配置键），紧跟 accConcSync 登记 ⇒ 停机时先于它停。
+	// 不可缺席：store 未装配时 worker 自身 Start 空转（合法装配，不是缺席）。
+	{name: "slotSessions"},
 	{name: "disco"},
 	{name: "listener"},
 	{name: "authSync"},
@@ -261,6 +265,10 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	contBindW, convW, pricingSync := cx.contBindW, cx.convW, cx.pricingSync
 	qualitySync := cx.qualitySync
 	concSync, accConcSync := cx.concSync, cx.accConcSync
+	// slotSessions 槽位会话续期（spec platform-session-sticky-slots §2.2）：与
+	// accConcSync 同段的"周期 Redis 动作"，登记在它之后 ⇒ 停机时更早停（续期是幂等
+	// 周期动作，没有排空义务）。
+	slotSessions := hl.slotSessionW
 
 	// quality-flow-owner（async-routing-quality-telemetry）：跨请求 flow 累计器
 	// 的唯一 state owner。请求结算只做一次不可变非阻塞 Submit，同分钟身份归并
@@ -384,6 +392,7 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 		"qualitySync":      qualitySync,
 		"concSync":         concSync,
 		"accConcSync":      accConcSync,
+		"slotSessions":     slotSessions,
 		"disco":            disco,
 		"listener":         listener,
 		"authSync":         authSync,

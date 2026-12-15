@@ -21,7 +21,14 @@
   只有进程级生命周期能保证"最后一步释放"。
 - 探测装配：`accountprobe.New(clients, egressPool, accountprobe.Options{PatchWarn: proxy.PatchWarnFunc(log)})` 只传执行依赖（aiclient Factory + 出口池）与一个**可选观测 seam**；准入（4+16）与 30s 总期限在 `internal/service`，不在本层创建 prober 超时/信号量。`PatchWarn` 是 request_patch body sjson 残余失败的唯一观测注入点：`proxy.PatchWarnFunc(log)` 与 HTTP/WS 面同一份固定文案 + 同一张 `template_id+format` 1min 限频表，probe 包因此仍不 import logx、不写日志；`cmd/server/probe_wiring_test.go` 钉住该装配（整包 `accountprobe.New(` 恰 1 次），改写法须同步。
 - 依赖显式顺序构造；禁止事后 `Set*` 回填（构造环结构性消除）。
-- worker 注册序 = 反序排空序；改顺序前读注释。
+- worker 注册序 = 反序排空序；改顺序前读注释。槽位会话续期 worker（`slotSessions`）
+  紧跟 `accConcSync` 登记（同为"周期 Redis 动作"段）：注册更晚 ⇒ 停机更早，续期是幂等
+  周期动作、无排空义务。它**不可缺席**（store 未装配时 worker 自身 `Start` 空转），
+  因此可缺席槽数量不变。
+- 槽位会话存储：`sdkbridge.NewSlotSessionStore(d.rdb)` 在 `scheduler.New` **之前**构造，
+  经 `scheduler.Config.SlotSessions` 注入；同一个实例也交给续期 worker
+  （`scheduler.NewSlotSessionWorker`，在 `newHealthFace` 末尾构造）。TTL 取 SDK 的
+  `StoreSlotSessionTTL`（24h）、续期周期 1h——两者都不是配置键。
 - Codex 会话簿：`convBook := codexsdk.NewConversationBook(redisstore.New(rdb))` 恒构造（与
   续接 store 同一个 `rdb`，连接池生命周期归 redisx），经 `proxy.Deps.Conversations` 注入；
   `convW := proxy.NewConversationWorker(convBook, log, …)` 在 `managedWorkers` 里紧跟

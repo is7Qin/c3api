@@ -97,8 +97,12 @@ func TestConversationIdentifierPrecedence(t *testing.T) {
 	require.Equal(t, `"b-conv"`, string(rm.convBody))
 }
 
-// C3-2：粘性键 Session-Id 头 > X-Session-Id 头 > 体键；Thread-Id 不参与；无头时
-// 哈希与改动前（只看体键）相同。HTTP 与 WS 一致。
+// C3-2：粘性键 `Session-Id > X-Session-Id > Thread-Id >` 体键；三头同发取 Session-Id；
+// 只发 Thread-Id 也参与粘性（r8 新增）；无头时哈希与改动前（只看体键）相同。
+// HTTP 与 WS 一致。
+//
+// 顺序与 setConversation **故意不同**（那里 Thread-Id 优先）：会话级标识比线程级稳定，
+// 拿它作粘性 basis 不会把缓存域按线程碎片化。两套顺序都由本用例的对照行钉住。
 func TestAffinityPrefersSessionHeaders(t *testing.T) {
 	body := `{"model":"m","prompt_cache_key":"b-pck","conversation_id":"b-conv"}`
 	cases := []struct {
@@ -108,7 +112,10 @@ func TestAffinityPrefersSessionHeaders(t *testing.T) {
 	}{
 		{"session header", map[string]string{"Session-Id": "h-sess", "X-Session-Id": "h-xsess"}, "h-sess"},
 		{"x-session header", map[string]string{"X-Session-Id": "h-xsess"}, "h-xsess"},
-		{"thread header does not stick", map[string]string{"Thread-Id": "h-thread"}, "b-pck"},
+		{"thread header sticks (r8)", map[string]string{"Thread-Id": "h-thread"}, "h-thread"},
+		{"all three headers: session wins", map[string]string{
+			"Session-Id": "h-sess", "X-Session-Id": "h-xsess", "Thread-Id": "h-thread",
+		}, "h-sess"},
 		{"no header = body (unchanged)", nil, "b-pck"},
 	}
 	for _, tc := range cases {
