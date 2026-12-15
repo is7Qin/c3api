@@ -479,6 +479,28 @@ const (
 	// 设计 §6.1 的「吊销」事件位；spec §12 的长度清单没列它，但词表必须能表达这个
 	// 状态迁移（否则吊销只能借 `late_payment_manual` 之名，报表会把两类事混在一起）。
 	SubscriptionEventRevoked = "subscription_revoked"
+
+	// --- 切片 E2（sweep worker）新增的四个动作位 ---
+	//
+	// 这四个动作由**后台 worker** 写（`actor_kind='worker'`），D2a/D2b 的 HTTP 面不会
+	// 产生它们。它们与既有词表分开命名，是因为报表要能把「谁推进了生命周期」讲清楚：
+	// `admin_grant_no_order` 是管理员建行、`scheduled_activated` 是**排期到点后的首次
+	// 发放**、`renewed` 是**一次成功的续发**——三者在时间线上是不同事件（spec
+	// subscription-sweep §1.4/§1.5 逐条点名）。
+	//
+	// SubscriptionEventScheduledActivated 排期到点/已付首单的**首次发放**（动作 A）：
+	// 管理员排期行到点、或采购行的已付首单被补发。detail 带 `source`/`charged_units`。
+	SubscriptionEventScheduledActivated = "scheduled_activated"
+	// SubscriptionEventRenewed 自动续费**成功**（动作 B）：新周期已发放。detail 带
+	// `source`（`admin` 免单 / `balance` 余额扣款 / `paid_order` 补发已付单）与实收。
+	SubscriptionEventRenewed = "renewed"
+	// SubscriptionEventRenewalFailed 自动续费**扣款失败**（动作 B）：订单留 pending，
+	// 订阅按宽限规则落 `grace`/`expired`。**只在新建 pending 单时写一次**——否则宽限期
+	// 每 tick 都会写一条，事件表被放大成噪音。
+	SubscriptionEventRenewalFailed = "renewal_failed"
+	// SubscriptionEventExpired 到期 / 宽限用尽的终态收口（动作 C，以及动作 B 的整周期
+	// 滞后路径）。detail 带 `reason`（`period_end` / `grace_exhausted` / `renewal_lag`）。
+	SubscriptionEventExpired = "expired"
 )
 
 // SubscriptionEventActions 是 action 词表的全量（审计/门禁用例逐条校验形状与长度）。
@@ -491,6 +513,8 @@ func SubscriptionEventActions() []string {
 		SubscriptionEventCycleSkipped, SubscriptionEventAutoRenewOn,
 		SubscriptionEventAutoRenewOff, SubscriptionEventPaymentUnfulfilled,
 		SubscriptionEventRevoked,
+		SubscriptionEventScheduledActivated, SubscriptionEventRenewed,
+		SubscriptionEventRenewalFailed, SubscriptionEventExpired,
 	}
 }
 

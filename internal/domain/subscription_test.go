@@ -861,13 +861,17 @@ func TestSubscriptionEventActionVocabulary(t *testing.T) {
 		SubscriptionEventCycleSkipped, SubscriptionEventAutoRenewOn,
 		SubscriptionEventAutoRenewOff, SubscriptionEventPaymentUnfulfilled,
 		SubscriptionEventRevoked,
+		// 切片 E2（sweep worker）的四个 worker 动作位：续发成功 / 续费失败 /
+		// 首次发放 / 终态收口。它们由后台 worker 写，与 HTTP 面的事件并存于同一词表。
+		SubscriptionEventScheduledActivated, SubscriptionEventRenewed,
+		SubscriptionEventRenewalFailed, SubscriptionEventExpired,
 	} {
 		require.True(t, seen[want], "词表缺 %q", want)
 	}
 	// 「改本期」与「改条款」必须是两个词：报表要能区分一次性覆盖与后续每期的条款变更。
 	require.NotEqual(t, SubscriptionEventCycleOverride, SubscriptionEventTermsOverride,
 		"改条款不得复用 cycle_override")
-	require.Len(t, SubscriptionEventActions(), 13)
+	require.Len(t, SubscriptionEventActions(), 17)
 }
 
 // TestBalanceSourceSubscriptionCharge 订阅扣款的词表与 ent 生成物逐字一致。
