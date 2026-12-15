@@ -638,3 +638,47 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   周期行"。**禁止**在任一方向上的反向重取：锁过 users 之后不得回头**加锁既有** temp/cycles
   行（新行 `INSERT` 不算——见上面那条注记）。
 
+
+## sweep 候选集与指标（spec `subscription-sweep` 切片 E2）
+
+- **三条候选集 + 一条弃单候选**（`ListSweepActivationIDs` / `ListSweepRenewalIDs` /
+  `ListSweepExpiryIDs` / `ListSweepAbandonedUserIDs`）：单趟 `LIMIT`（`clampSweepLimit`
+  把 ≤0 落成 200、超大钳到 1000），**不靠 cursor loop**。它们只是「这一轮该看哪些 id」，
+  真正的判据在 service 的**每订阅事务**里复核一次——跨实例并发的防线是行锁 + 事务内复核
+  + 周期唯一键，不是这些 SELECT。**改谓词必须同时改 service 的事务内复核**
+  （`sweepActivationCandidate` / `sweepRenewalCandidate` / `sweepExpiryCandidate`），
+  两处分叉会让候选集与复核互相打架。
+- **`sweepRenewalIDsSQL` 的 `ORDER BY (status='grace'), period_end, id`**：active 优先。
+  去掉它会让大批 grace 行把已到期的 active 行挤出批次（grace 饥饿），续费推进不了。
+- **弃单谓词是单源常量** `subscriptionAbandonedPendingPredicate`：`CancelAbandonedPurchasePendings`
+  与 `ListSweepAbandonedUserIDs` 共用。**禁止**再抄一份 `NOT EXISTS(orders …)`——
+  两份谓词分叉时，sweep 会一直选中一个清理语句认为「不需要清理」的用户，形成空转。
+- **`GetPendingOrderForSlot` / `GetPaidOrderForSlot` 在事务面**（`SubscriptionTxStore`）：
+  `ORDER BY id LIMIT 1` 取**最早**一张（同槽同段多张 paid 单时用最早一张，其余留给
+  `double_pay` 审计——**不要**在这里合并金额）。sweep 用它实现「先补发 paid 单，再考虑
+  扣款」与「先复用 pending 单，再新建」（0024 之前没有
+  `(subscription_id, cycle_index, segment) WHERE status='pending'` 的部分唯一，
+  因此「锁订阅行 + 事务内查重」是当前的唯一闸门）。
+- **四条指标**（`SubscriptionIssueLagSeconds` / `ReclaimBacklogRows` /
+  `RenewalPendingOrderCount` / `WalletCreditAgeSeconds`）都是只读计数，每轮一次：
+  - `issue_lag_seconds` 只统计 `auto_renew AND canceled_at IS NULL AND period_end < now`
+    （把「不再续订」的历史订阅算进去会让 lag 恒真）；
+  - `reclaim_backlog_rows` **复用** `temp_reclaim.go` 的 `reclaimCandidatePredicate`
+    （与回收语句同一文本；分叉会让面板长期显示空转的积压）；
+  - `renewal_pending_orders` 用 `cycle_index > 0` 排除 checkout 首单；
+  - `wallet_credit_age_seconds` **没有覆盖索引**（0022 的部分索引谓词只有 `amount > 0`），
+    大表上是一次回表扫描。实测（4 行夹具，`TestSweepMetrics_PG`）≈ 0.6–1.3 ms；
+    真库放量后若逼近 spec §11 的 **100ms** 上限，停下来报告而不是默默压在门禁里。
+- **「聚合根先锁」的第三处（登记）**：sweep 的每订阅事务第一句是
+  `GetSubscriptionForUpdate`（动作 D 例外：按 userID 的单条 UPDATE，不锁订阅行）。
+  它与履约分支同形——`repository.go` 的 `SubscriptionTxStore` 注释里登记的是
+  「履约是唯一例外」，sweep 加入后应理解为**三处**（履约 / 升级 / sweep），
+  全部遵守「先拿订阅行、之后不再反向重取既有行」的同一条约束。
+- **已接受的锁序残留（S→O 逆序）**：sweep 持订阅行锁时 `MarkOrderPaidNoCode` 更新
+  `orders`，与履约分支的「锁订单 → 锁订阅」构成 `(orders, subscriptions)` ABBA ⇒
+  偶发 40P01。处置是 `withSubscriptionWriteRetry`（40P01/55P03，总尝试 3 次）+
+  下一 tick 重试（所有动作幂等）；**不**为此改锁序（那会与履约的既有形态冲突）。
+  0024 的 orders 部分唯一落地后，同槽双 pending 单的窗口也随之关闭。
+- **PG 用例**：`subscription_pg_test.go` 的 `TestSweep*Candidates_PG`（四条候选谓词与
+  排序）/ `TestSweepMetrics_PG`（四条指标口径 + `wallet_credit_age_seconds` 耗时）/
+  `TestSweepMetricsEmpty_PG`（空库返回 0 而不是 NULL）。

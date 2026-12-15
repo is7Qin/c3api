@@ -453,3 +453,65 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   为 nil 时按 0/0 处理**并记一条 Warn**（`reason=null_slot`）。两个 nil 各自独立（任缺一个都留痕）：
   静默降级会把"来路不明的单"伪装成一张正常的首期单，出问题时日志里没有任何痕迹。注释里承诺的
   WARN 与代码必须同时存在（spec D2b §1.5 的第二处小修就是这条曾只有承诺没有实现）。
+
+## 订阅 sweep worker（`subscription_sweep.go`，spec `subscription-sweep` 切片 E2）
+
+- **为什么 worker 在本包**：三个原语（`issueTx` / `closeCycleTx` / `recomputeStatusTx`）是
+  私有方法，sweep 必须与「一份发放/收口实现」同包直调（**不引入接口注入**）。
+  `importgraph` 允许 `internal/service → internal/worker`（邮件 worker 先例）。
+- **每 tick 四动作各一趟有界批**（`subscriptionSweepBatchLimit = 200`，**不循环到 0**）：
+  A 排期/已付首单开通 → B 自动续费 → C 到期/宽限收口 → D 弃单清理。单轮时长因此有界；
+  积压留给下个 tick（否则 `/ops` 的 `last_success_unix_ms` 会变成谎言，停机预算也会失效）。
+- **动态间隔**：每轮结束按 settings **现读** `subscription.sweep_interval_seconds`
+  （默认 60、下限 10）重臂 timer（照 `pricing/worker.go` 的 cronLoop）。**不要**换成固定
+  Ticker——那是构造期常量，改设置必须重启进程才能生效。首轮立即执行，不等第一个 tick。
+- **lag 规则（A21，顺序钉死）**：
+  - 动作 A：无周期行 ⇒ 边界就是 `subscriptions.period_end`（= `B_1`）；`now >= period_end`
+    ⇒ **不发放**：有 paid 单写 `late_payment_manual`、**显式** `UpdateSubscriptionStatus(expired)`、
+    写 `cycle_skipped(reason=activation_lag)`；
+  - 动作 B：`nextBoundary = AdvanceBoundary(period_end, 条款)`；`now >= nextBoundary`
+    （整周期已过）⇒ **不续费、不扣款、不补发**：paid 单保持 paid + `late_payment_manual`，
+    然后 `closeCycle(open,'expire')` + **显式** `UpdateSubscriptionStatus(expired)` +
+    `cycle_skipped(reason=renewal_lag)` + `expired(reason=renewal_lag)`。
+  - **两处都必须是显式 `UpdateSubscriptionStatus`，不能借 `recomputeStatusTx`**：
+    `auto_renew=true && grace_days>0` 的派生式会落 `grace`，于是 A/B 每 tick 再次命中同一行、
+    事件被写爆。
+- **动作 B 的分支顺序（spec §1.5 钉死）**：先判 lag → ① 同槽 **paid 未发放**单 ⇒ **无条件补发**
+  （不扣款/不建单，`charged=订单 credit_milli`）→ ② `grace_days>0 && now >= period_end+grace`
+  ⇒ 不尝试（由 C 收口）→ ③ 尝试续费：`source='admin'` 免单（`charged=0`、不建单）；`purchase`
+  复用/新建 pending 单后 `DebitUserBalanceIfEnough`。
+  **`grace_days=0` 必须照常尝试**（否则「默认套餐 grace=0」会把自动续费整体关掉——这是
+  spec 的 C 修复）。因此**不要**在 B 里要求派生状态 ∈ {active, grace}：`grace_days=0` 的
+  订阅在期末派生就是 `expired`。B 只挡 `canceled`。
+- **`renewal_failed` 只在**新建 pending 单那一轮写一次**（复用单不再写）——否则宽限期的
+  每个 tick 都会写一条，事件表被放大成噪音。
+- **`issueTx` 前的 `sub.Price` 口径（A24）**：续费三条分支都在调用前把 `sub.Price` 置为
+  **本次实收**（`cycles.price` 由 `issueTx` 用它写，**不落库** `subscriptions.price`）：
+  已付单 = 订单金额、余额扣款 = 订单金额、admin 免单 = 0。动作 A（首次发放）**不**改
+  `sub.Price`——那与 `CreateSubscription` 的立即开通路径逐字一致（`cycles.price` = 条款价，
+  `charged_amount=0`）。
+- **每订阅一个事务，第一句永远是 `GetSubscriptionForUpdate`**（聚合根锁，sweep 是第三处；
+  见 repository AGENTS.md）。动作 D 是**显式例外**：弃单清理是按 userID 的单条 UPDATE
+  （谓词自身就是全部判据），不锁订阅行，但仍走 `withSubscriptionWriteRetry`。
+- **锁序在 sweep 里的可见形态**：`subscriptions → cycles → temp → users → subscriptions`，
+  即**先收口（cycles→temp）再扣款（users）**（设计 §7.5 第 3 条）；扣完 users 之后只
+  `INSERT` 新周期/新授信行（新行不构成反向锁，与升级路径同款）。
+- **失效每批一次**：`inv.Keys()` + `publish{Users:true,Keys:true}`，`changed>0` 才发；
+  批内部分订阅失败**也照发**（成功那部分已改库，漏发会让别的实例继续用陈旧权益；
+  失败的下个 tick 重试，届时成功会再发一次）。
+- **`subscription.enabled=false` 不停止 sweep**：存量订阅必须继续到期/续费；同理
+  `billing.enabled=false` 只让外部渠道无法建单，余额扣款/到期收口仍运行（装配点见
+  `cmd/server/wiring_run.go`，**不可缺席**槽 `subscriptionSweep`）。
+- **指标**（每轮一次，失败保留旧值 + Warn，不阻塞动作）：`issue_lag_seconds` /
+  `reclaim_backlog_rows`（与回收语句**同一谓词**）/ `renewal_pending_orders`
+  （`cycle_index>0`，排除 checkout 首单）/ `wallet_credit_age_seconds`（无覆盖索引、
+  整表回表；实测 <1ms/百行量级，见 repository 的 `TestSweepMetrics_PG`）。
+- **事件词表新增四个 worker 动作**：`scheduled_activated` / `renewed` / `renewal_failed` /
+  `expired`（`actor_kind='worker'`）。它们与 HTTP 面的事件共用一张表，admin 页按开放词表
+  原样展示（`subscriptions.tsx`），**不为它们建 i18n 叶子**。
+- **PG 用例**：`subscription_sweep_pg_test.go`（E2-1 排期/已付首单 / E2-2 续费成功
+  （grace=0 与 >0 两档）+ admin 免单 / E2-3 paid 单补发不双扣 / E2-4 余额不足
+  （order pending + grace/expired + 不重复写 renewal_failed）/ E2-5 整周期滞后 /
+  E2-6 到期与宽限用尽（含 `unused_amount` 快照）/ E2-7 弃单 / E2-8 双 worker 与
+  付款×sweep 并发）；非 PG 面（生命周期/动态间隔/单趟有界/失效合并）在
+  `subscription_sweep_test.go`。
