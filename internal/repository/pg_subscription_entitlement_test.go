@@ -21,9 +21,10 @@ package repository_test
 //     撤销任一仍授予、全撤不授予。
 //   - TestPGLoadKeysSubscriptionCost：第三条查询的成本实测（**绝对预算**判据：
 //     同夹具 1,000 vs 0 订阅行的差 < 50ms），与既有 TestPGLoadKeysGroupEntitledCost
-//     同体量夹具 + 1,000 订阅行。**相对口径不在此断言**——分母是 **0 订阅基线的
-//     全程时长**，实测区间 124%–301%（本机复测约 237%–301%；基线仅数 ms，比值被
-//     抖动放大，不作判据），lead 裁定按绝对预算接受，扫描方式优化归 E1b follow-up。
+//     同体量夹具 + 1,000 订阅行，并另钉一条基线自检 `t0 < 100ms`。**相对口径不在
+//     此断言**——分母是 **0 订阅基线的全程时长**，实测区间 124%–301%（本机复测约
+//     237%–301%；基线仅数 ms，比值被抖动放大，不作判据），lead 裁定按绝对预算接受，
+//     扫描方式优化归 E1b follow-up。
 //   - TestLoadKeysSubscriptionQueryCallSite（结构断言）：`LoadKeys` 的批量查询恰三处、
 //     且都不在 key 分块循环内（不是 N+1）。
 //
@@ -573,6 +574,12 @@ func TestPGLoadKeysSubscriptionCost(t *testing.T) {
 	require.Less(t, t1, 500*time.Millisecond, "预算 500ms（与既有成本用例同一口径）")
 	require.Less(t, t1-t0, 50*time.Millisecond,
 		"行体量成本必须 < 50ms（同夹具口径：仅本用例的 1,000 vs 0 订阅行）")
+	// t0 是上一条差值的参照系：它自己异常（机器抖动、订阅行没删净、连接池劣化）时
+	// `t1-t0` 会被无意义地压小，50ms 预算就失去意义 ⇒ 先把基线钉住。100ms 是
+	// tripwire（本机实测 t0 = 5.9–6.9ms，余量一个数量级以上），基线异常时红在本条，
+	// 而不是让差值那一行静默放过。
+	require.Less(t, t0, 100*time.Millisecond,
+		"0 订阅基线本身必须 < 100ms（否则 t1-t0 的绝对预算失去意义）")
 }
 
 // subCostPast / subCostFuture 是成本用例的同夹具时间偏移（包级命名带前缀：本包是
