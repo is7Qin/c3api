@@ -1,0 +1,1093 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package repository
+
+// subscription_repo.go 是订阅制四张表（`subscription_plans` / `subscriptions` /
+// `subscription_cycles` / `subscription_events`）的持久面（任务 spec
+// `subscription-service` §4.2；设计 `subscription-plans` v13 §6.1/§7.3）。
+//
+// # 为什么是 raw SQL，且**没有**子仓库结构体
+//
+// 四张表由手写迁移 `0023_subscription_core` 建（无 ent schema —— 新增 ent 表会重写
+// 冻结的 `0001_baseline`，见该迁移文件头），因此没有 ent client 可用，只能走
+// `r.driver`（`dialect.Driver`）。
+//
+// 本文件的方法**直接挂在 `*Repository` 上**，而不是像 `OrgRepo`/`ProbeRuleRepo`
+// 那样拆一个子结构体：这些表没有常驻状态（不需要 `client`、不需要 `pool`），
+// 子结构体只会是一个只含 `driver` 字段的空壳 + 三十多个纯转发方法。而
+// `WithTx` 注入的 tx 版 `*Repository` 的 `r.driver` 就是 `txDriver` ⇒ 直接挂在
+// `*Repository` 上就同时得到「常驻连通面」与「事务面」两种载体，
+// `repository.TxStore` 也由同一个接收者满足（无需门面转发）。
+//
+// # 锁序（spec §4.2 / 设计 §7.3，**冻结**）
+//
+// 事务内固定 `subscription_cycles → temp_balances → users → subscriptions`。
+// 因此本文件里：
+//   - 周期行的行锁原语叫 `GetCycleForUpdate` / `GetOpenCycleForUpdate`（`FOR UPDATE`）；
+//   - 授信行锁原语叫 `LockTempBalanceAmount`（`SELECT amount … FOR UPDATE`）；
+//   - 余额条件扣叫 `DebitUserBalanceIfEnough`；
+//   - `subscriptions` 的写（`UpdateSubscriptionActivation/Status/Terms`、
+//     `SetAutoRenew`、`SetCanceledAt`）**永不**反向回头再锁 cycles/temp/users ——
+//     违反这条的唯一后果是 40P01（`pgretry.IsRetryableTxErr` 兜底重试，但那是补救
+//     不是设计）。
+//
+// # 时间戳
+//
+// 审计/时间戳列（`created_at`、`updated_at`、`settled_at`、`paid_at`、事件
+// `created_at`）一律用 SQL `now()`（spec §1 的 closeCycle 伪码就是这样写的）。
+// **业务判据**（周期折算 bp、边界比较、过期判定）一律用 service 传入的 `now`——
+// "repo 不取 now" 指的是后者。
+//
+// # NULL 与 0 的区别
+//
+// `group_id` / `grant_temp_balance_id` / `order_id` / `canceled_at` / `settled_at`
+// / `close_reason` 的 NULL 都有语义（"不授予"/"0 额周期无授信行"/"非付款触发"/
+// "未终态"/"未收口"），扫描一律用指针，禁止折成 0。
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	entsql "entgo.io/ent/dialect/sql"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/inputmodel"
+)
+
+// 列清单（SELECT 与 RETURNING 共用）：加列/改序只许改这里，scan 函数与之逐列对应。
+const (
+	subscriptionPlanColumns = `id, name, description, period_kind, period_count, price,
+		allowance, renew_at_current_price, group_id, concurrency_floor, grace_days,
+		enabled, sort, deleted_at, created_at, updated_at`
+
+	subscriptionColumns = `id, user_id, plan_id, period_kind, period_count, price, allowance,
+		group_id, concurrency_floor, grace_days, status, source, started_at, period_start,
+		period_end, anchor_day, auto_renew, canceled_at, created_at, updated_at`
+
+	subscriptionCycleColumns = `id, subscription_id, cycle_index, segment, plan_id,
+		period_kind, period_count, price, allowance, group_id, concurrency_floor, grace_days,
+		period_start, period_end, granted_amount, proration_bp, charged_amount,
+		credit_discount, change_kind, unused_amount, grant_temp_balance_id, order_id,
+		issued_at, settled_at, close_reason`
+
+	subscriptionEventColumns = `id, subscription_id, cycle_index, action, actor_kind,
+		actor_id, detail, created_at`
+)
+
+// 分页上限（与既有列表同一口径：默认 20、上限 100）。
+const subscriptionListLimitMax = 100
+
+// clampListWindow 把 Limit/Offset 钳成列表窗口（Limit<=0 → 20，>100 → 100，
+// Offset<0 → 0）。三张表的列表共用（分页规则只有一份）。
+func clampListWindow(limit, offset int) (int, int) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > subscriptionListLimitMax {
+		limit = subscriptionListLimitMax
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
+}
+
+// --- 底层语句载体 ---
+
+// subQuery 执行读语句（ent 驱动载体；事务内 `r.driver` 即 txDriver）。
+func (r *Repository) subQuery(ctx context.Context, query string, args ...any) (*entsql.Rows, error) {
+	if r.driver == nil {
+		return nil, errSubscriptionNoDriver
+	}
+	rows := &entsql.Rows{}
+	if err := r.driver.Query(ctx, query, args, rows); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// errSubscriptionNoDriver 装配缺失（裸 `&Repository{}` 的测试构造）。
+var errSubscriptionNoDriver = errors.New("repository: subscription store requires a dialect driver")
+
+// subExec 执行一条写语句并返回受影响行数。
+func (r *Repository) subExec(ctx context.Context, query string, args ...any) (int64, error) {
+	if r.driver == nil {
+		return 0, errSubscriptionNoDriver
+	}
+	exe := &entSettleTx{drv: r.driver}
+	return exe.ExecAffected(ctx, query, args)
+}
+
+// subscriptionWriteErr 把 PG 约束违反归一成 `ErrConflict`（service 的 409 判据）：
+//
+//   - 23505：`subscription_plans_name_key`（套餐重名）、`subscription_cycles_slot_key`
+//     （同槽同段重复发放）、`subscription_cycles_order_id`（一单两周期）、
+//     `subscriptions_one_active_user`（一人一活跃）；
+//   - 23503：外键（plan/user/group 在 service 校验后消失的竞态）。
+//
+// 不归一化会让 service 认不出、handler 落 500（既有 `orgWriteErr` 同款判据）。
+func subscriptionWriteErr(what string, err error) error {
+	if isUniqueViolation(err) || isForeignKeyViolation(err) {
+		return fmt.Errorf("%w: %s", ErrConflict, what)
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
+// --- 套餐目录 ---
+
+// scanSubscriptionPlan 按 subscriptionPlanColumns 的列序扫描一行。
+func scanSubscriptionPlan(rows rowScanner) (*domain.SubscriptionPlan, error) {
+	var p domain.SubscriptionPlan
+	err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.PeriodKind, &p.PeriodCount,
+		&p.Price, &p.Allowance, &p.RenewAtCurrentPrice, &p.GroupID, &p.ConcurrencyFloor,
+		&p.GraceDays, &p.Enabled, &p.Sort, &p.DeletedAt, &p.CreatedAt, &p.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// ListPlans 套餐列表 + 总数（total 与行集同条件——两份 WHERE 分叉会让 total 与列表
+// 不一致而无人发现，故共用 planListWhere）。
+func (r *Repository) ListPlans(ctx context.Context, q inputmodel.PlanListQuery) ([]*domain.SubscriptionPlan, int64, error) {
+	where, args := planListWhere(q)
+	var total int64
+	rows, err := r.subQuery(ctx, `SELECT count(*) FROM public.subscription_plans p `+where, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !rows.Next() {
+		err := rows.Err()
+		rows.Close() // nolint:errcheck // 已判定无行，关闭错误不改变判决
+		if err != nil {
+			return nil, 0, err
+		}
+		return nil, 0, fmt.Errorf("%w: plan count returned no row", domain.ErrInternal)
+	}
+	scanErr := rows.Scan(&total)
+	closeErr := rows.Close()
+	if scanErr != nil {
+		return nil, 0, scanErr
+	}
+	if closeErr != nil {
+		return nil, 0, closeErr
+	}
+
+	limit, offset := clampListWindow(q.Limit, q.Offset)
+	listArgs := append(append([]any{}, args...), limit, offset)
+	rows, err = r.subQuery(ctx,
+		`SELECT `+subscriptionPlanColumns+` FROM public.subscription_plans p `+where+
+			fmt.Sprintf(` ORDER BY p.sort, p.id LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2),
+		listArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]*domain.SubscriptionPlan, 0, 16)
+	for rows.Next() {
+		p, scanErr := scanSubscriptionPlan(rows)
+		if scanErr != nil {
+			return nil, 0, scanErr
+		}
+		out = append(out, p)
+	}
+	return out, total, rows.Err()
+}
+
+// planListWhere 套餐列表的唯一 WHERE 构造器（items 与 total 共用）。
+func planListWhere(q inputmodel.PlanListQuery) (string, []any) {
+	conds := make([]string, 0, 3)
+	args := make([]any, 0, 3)
+	if q.Name != "" {
+		args = append(args, "%"+q.Name+"%")
+		conds = append(conds, fmt.Sprintf(`p.name ILIKE $%d`, len(args)))
+	}
+	if q.Enabled != nil {
+		args = append(args, *q.Enabled)
+		conds = append(conds, fmt.Sprintf(`p.enabled = $%d`, len(args)))
+	}
+	if !q.IncludeDeleted {
+		conds = append(conds, `p.deleted_at IS NULL`)
+	}
+	if len(conds) == 0 {
+		return "", args
+	}
+	return "WHERE " + joinAnd(conds), args
+}
+
+// joinAnd 用 AND 连接谓词（本文件与 order 面共用，省得每处写 strings.Join）。
+func joinAnd(conds []string) string {
+	out := ""
+	for i, c := range conds {
+		if i > 0 {
+			out += " AND "
+		}
+		out += c
+	}
+	return out
+}
+
+// GetPlan 按 id 取套餐（**含软删行**：存量订阅的 plan_id 仍指向它，详情/联表要读得到）。
+func (r *Repository) GetPlan(ctx context.Context, id int64) (*domain.SubscriptionPlan, error) {
+	rows, err := r.subQuery(ctx,
+		`SELECT `+subscriptionPlanColumns+` FROM public.subscription_plans p WHERE p.id = $1`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: subscription plan id=%d", ErrNotFound, id)
+	}
+	return scanSubscriptionPlan(rows)
+}
+
+// CreatePlan 插入套餐（名称唯一冲突 → ErrConflict）。
+func (r *Repository) CreatePlan(ctx context.Context, p *domain.SubscriptionPlan) (*domain.SubscriptionPlan, error) {
+	if !domain.ValidPeriodKind(p.PeriodKind) {
+		return nil, fmt.Errorf("%w: period_kind=%q", ErrInvalidInput, p.PeriodKind)
+	}
+	rows, err := r.subQuery(ctx,
+		`INSERT INTO public.subscription_plans
+			(name, description, period_kind, period_count, price, allowance,
+			 renew_at_current_price, group_id, concurrency_floor, grace_days, enabled, sort)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		 RETURNING `+subscriptionPlanColumns,
+		p.Name, p.Description, p.PeriodKind, p.PeriodCount, p.Price, p.Allowance,
+		p.RenewAtCurrentPrice, p.GroupID, p.ConcurrencyFloor, p.GraceDays, p.Enabled, p.Sort)
+	if err != nil {
+		return nil, subscriptionWriteErr(fmt.Sprintf("create plan %q", p.Name), err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, subscriptionWriteErr("create plan", err)
+		}
+		return nil, fmt.Errorf("%w: create plan returned no row", domain.ErrInternal)
+	}
+	return scanSubscriptionPlan(rows)
+}
+
+// UpdatePlan 更新套餐可变列（不改 id/created_at；`deleted_at` 只由 SoftDeletePlan 写）。
+func (r *Repository) UpdatePlan(ctx context.Context, p *domain.SubscriptionPlan) (*domain.SubscriptionPlan, error) {
+	if !domain.ValidPeriodKind(p.PeriodKind) {
+		return nil, fmt.Errorf("%w: period_kind=%q", ErrInvalidInput, p.PeriodKind)
+	}
+	rows, err := r.subQuery(ctx,
+		`UPDATE public.subscription_plans p SET
+			name = $2, description = $3, period_kind = $4, period_count = $5, price = $6,
+			allowance = $7, renew_at_current_price = $8, group_id = $9,
+			concurrency_floor = $10, grace_days = $11, enabled = $12, sort = $13,
+			updated_at = now()
+		 WHERE p.id = $1
+		 RETURNING `+subscriptionPlanColumns,
+		p.ID, p.Name, p.Description, p.PeriodKind, p.PeriodCount, p.Price, p.Allowance,
+		p.RenewAtCurrentPrice, p.GroupID, p.ConcurrencyFloor, p.GraceDays, p.Enabled, p.Sort)
+	if err != nil {
+		return nil, subscriptionWriteErr(fmt.Sprintf("update plan id=%d", p.ID), err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, subscriptionWriteErr("update plan", err)
+		}
+		return nil, fmt.Errorf("%w: subscription plan id=%d", ErrNotFound, p.ID)
+	}
+	return scanSubscriptionPlan(rows)
+}
+
+// SoftDeletePlan 软删套餐（`deleted_at = now()`）。**没有硬删入口**：套餐是
+// `subscriptions.plan_id` / `subscription_cycles.plan_id` 的 NO ACTION 外键父行
+// （0023 文件头不变量 ①）。已软删的行重复删除是幂等的（`deleted_at IS NULL` 谓词
+// 命中 0 行不算错）。
+func (r *Repository) SoftDeletePlan(ctx context.Context, id int64) error {
+	if _, err := r.subExec(ctx,
+		`UPDATE public.subscription_plans SET deleted_at = now(), enabled = false, updated_at = now()
+		 WHERE id = $1 AND deleted_at IS NULL`, id); err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("soft delete plan id=%d", id), err)
+	}
+	return nil
+}
+
+// --- 订阅 ---
+
+// scanSubscription 按 subscriptionColumns 的列序扫描一行。
+func scanSubscription(rows rowScanner) (*domain.Subscription, error) {
+	var s domain.Subscription
+	err := rows.Scan(&s.ID, &s.UserID, &s.PlanID, &s.PeriodKind, &s.PeriodCount, &s.Price,
+		&s.Allowance, &s.GroupID, &s.ConcurrencyFloor, &s.GraceDays, &s.Status, &s.Source,
+		&s.StartedAt, &s.PeriodStart, &s.PeriodEnd, &s.AnchorDay, &s.AutoRenew,
+		&s.CanceledAt, &s.CreatedAt, &s.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	// pgx 扫 timestamptz 默认落 time.Local（设计 F7）：所有比较都在绝对时刻上做，
+	// 但**出库即归一到 UTC** 可以消灭「同一行在不同进程时区下打印不同」的噪声。
+	s.StartedAt = s.StartedAt.UTC()
+	s.PeriodStart = s.PeriodStart.UTC()
+	s.PeriodEnd = s.PeriodEnd.UTC()
+	s.CreatedAt = s.CreatedAt.UTC()
+	s.UpdatedAt = s.UpdatedAt.UTC()
+	if s.CanceledAt != nil {
+		at := s.CanceledAt.UTC()
+		s.CanceledAt = &at
+	}
+	return &s, nil
+}
+
+// ListSubscriptions 订阅列表 + 总数（total 与行集同条件，共用 subscriptionListWhere）。
+func (r *Repository) ListSubscriptions(ctx context.Context, q inputmodel.SubscriptionListQuery) ([]*domain.Subscription, int64, error) {
+	where, args := subscriptionListWhere(q)
+	var total int64
+	rows, err := r.subQuery(ctx, `SELECT count(*) FROM public.subscriptions s `+where, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !rows.Next() {
+		err := rows.Err()
+		rows.Close() // nolint:errcheck // 已判定无行，关闭错误不改变判决
+		if err != nil {
+			return nil, 0, err
+		}
+		return nil, 0, fmt.Errorf("%w: subscription count returned no row", domain.ErrInternal)
+	}
+	scanErr := rows.Scan(&total)
+	closeErr := rows.Close()
+	if scanErr != nil {
+		return nil, 0, scanErr
+	}
+	if closeErr != nil {
+		return nil, 0, closeErr
+	}
+
+	limit, offset := clampListWindow(q.Limit, q.Offset)
+	listArgs := append(append([]any{}, args...), limit, offset)
+	rows, err = r.subQuery(ctx,
+		`SELECT `+subscriptionColumns+` FROM public.subscriptions s `+where+
+			fmt.Sprintf(` ORDER BY s.id DESC LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2),
+		listArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]*domain.Subscription, 0, 16)
+	for rows.Next() {
+		s, scanErr := scanSubscription(rows)
+		if scanErr != nil {
+			return nil, 0, scanErr
+		}
+		out = append(out, s)
+	}
+	return out, total, rows.Err()
+}
+
+// subscriptionListWhere 订阅列表的唯一 WHERE 构造器（items 与 total 共用）。
+func subscriptionListWhere(q inputmodel.SubscriptionListQuery) (string, []any) {
+	conds := make([]string, 0, 4)
+	args := make([]any, 0, 4)
+	if q.UserID != 0 {
+		args = append(args, q.UserID)
+		conds = append(conds, fmt.Sprintf(`s.user_id = $%d`, len(args)))
+	}
+	if q.Status != nil {
+		args = append(args, string(*q.Status))
+		conds = append(conds, fmt.Sprintf(`s.status = $%d`, len(args)))
+	}
+	if q.CreatedFrom != nil {
+		args = append(args, *q.CreatedFrom)
+		conds = append(conds, fmt.Sprintf(`s.created_at >= $%d`, len(args)))
+	}
+	if q.CreatedTo != nil {
+		args = append(args, *q.CreatedTo)
+		conds = append(conds, fmt.Sprintf(`s.created_at <= $%d`, len(args)))
+	}
+	if len(conds) == 0 {
+		return "", args
+	}
+	return "WHERE " + joinAnd(conds), args
+}
+
+// GetSubscription 按 id 取订阅；缺失 → ErrNotFound。
+func (r *Repository) GetSubscription(ctx context.Context, id int64) (*domain.Subscription, error) {
+	rows, err := r.subQuery(ctx,
+		`SELECT `+subscriptionColumns+` FROM public.subscriptions s WHERE s.id = $1`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: subscription id=%d", ErrNotFound, id)
+	}
+	return scanSubscription(rows)
+}
+
+// ListUserSubscriptions 某用户的全部订阅（新行在前）。用户面读面与 `GetActiveSubscriptionByUser`
+// 是两条入口：这条**不**过滤状态（历史/终态都要回显），越权由 service 的
+// identity-only 入口收口。
+func (r *Repository) ListUserSubscriptions(ctx context.Context, userID int64) ([]*domain.Subscription, error) {
+	rows, err := r.subQuery(ctx,
+		`SELECT `+subscriptionColumns+` FROM public.subscriptions s
+		 WHERE s.user_id = $1 ORDER BY s.id DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*domain.Subscription, 0, 8)
+	for rows.Next() {
+		s, scanErr := scanSubscription(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// GetActiveSubscriptionByUser 某用户当前的活跃订阅（`pending/active/grace`，即
+// `subscriptions_one_active_user` 的索引谓词）；没有 → (nil, nil)（"没有"是正常
+// 状态，不是 ErrNotFound）。
+func (r *Repository) GetActiveSubscriptionByUser(ctx context.Context, userID int64) (*domain.Subscription, error) {
+	return r.scanOneNullable(ctx,
+		`SELECT `+subscriptionColumns+` FROM public.subscriptions s
+		 WHERE s.user_id = $1 AND s.status IN ('pending', 'active', 'grace')
+		 ORDER BY s.id DESC LIMIT 1`, userID)
+}
+
+// GetActiveSubscriptionForUserForUpdate 事务内锁该用户当前活跃订阅（同
+// `GetActiveSubscriptionByUser` 的谓词 + `FOR UPDATE`）：checkout/履约前的
+// 「先收敛已存行」必须与随后的写同事务、同一行（设计 F8 的第二处状态写点）。
+func (r *Repository) GetActiveSubscriptionForUserForUpdate(ctx context.Context, userID int64) (*domain.Subscription, error) {
+	return r.scanOneNullable(ctx,
+		`SELECT `+subscriptionColumns+` FROM public.subscriptions s
+		 WHERE s.user_id = $1 AND s.status IN ('pending', 'active', 'grace')
+		 ORDER BY s.id DESC LIMIT 1 FOR UPDATE`, userID)
+}
+
+// GetSubscriptionForUpdate 事务内按 id 锁订阅行（支付履约的唯一入口）。
+func (r *Repository) GetSubscriptionForUpdate(ctx context.Context, id int64) (*domain.Subscription, error) {
+	return r.scanOneNullable(ctx,
+		`SELECT `+subscriptionColumns+` FROM public.subscriptions s WHERE s.id = $1 FOR UPDATE`, id)
+}
+
+// scanOneNullable 执行一条「可能有 0 行」的单行读并通过 scanSubscription 扫描。
+func (r *Repository) scanOneNullable(ctx context.Context, query string, args ...any) (*domain.Subscription, error) {
+	rows, err := r.subQuery(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, nil // nolint:nilnil // 「没有活跃订阅」是正常状态，调用方按 nil 判
+	}
+	return scanSubscription(rows)
+}
+
+// CreateSubscription 插入订阅行（条款快照 + 时间真值）。一人一活跃部分唯一冲突 →
+// ErrConflict（checkout 并发双开的兜底闸门之一）。
+func (r *Repository) CreateSubscription(ctx context.Context, s *domain.Subscription) (*domain.Subscription, error) {
+	if !domain.ValidPeriodKind(s.PeriodKind) {
+		return nil, fmt.Errorf("%w: period_kind=%q", ErrInvalidInput, s.PeriodKind)
+	}
+	rows, err := r.subQuery(ctx,
+		`INSERT INTO public.subscriptions
+			(user_id, plan_id, period_kind, period_count, price, allowance, group_id,
+			 concurrency_floor, grace_days, status, source, started_at, period_start,
+			 period_end, anchor_day, auto_renew)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		 RETURNING `+subscriptionColumns,
+		s.UserID, s.PlanID, s.PeriodKind, s.PeriodCount, s.Price, s.Allowance, s.GroupID,
+		s.ConcurrencyFloor, s.GraceDays, string(s.Status), string(s.Source),
+		s.StartedAt.UTC(), s.PeriodStart.UTC(), s.PeriodEnd.UTC(), s.AnchorDay, s.AutoRenew)
+	if err != nil {
+		return nil, subscriptionWriteErr(fmt.Sprintf("create subscription for user %d", s.UserID), err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, subscriptionWriteErr("create subscription", err)
+		}
+		return nil, fmt.Errorf("%w: create subscription returned no row", domain.ErrInternal)
+	}
+	return scanSubscription(rows)
+}
+
+// UpdateSubscriptionTerms 只改**当前条款**（设计 §7.5「条款变更 vs 本期覆盖」）：
+// 影响后续每期；**不**改当前周期行/授信，**不**改时间真值
+// （`started_at/period_start/period_end/anchor_day/anchor_day` 不在此处）。
+//
+// `plan_id` 在列里：升级（`ChangeSubscription`）换的是**当前套餐**，
+// `subscriptions.plan_id` 的语义就是"当前套餐（仅追溯/联表）"；不写它会让详情/报表
+// 的联表永远指向被换掉的旧套餐。管理员只改条款（`PatchSubscriptionTerms`）时写回的
+// 是读到的同一个值，等价于 no-op——同一个写原语服务两条路径，不必分叉。
+func (r *Repository) UpdateSubscriptionTerms(ctx context.Context, s *domain.Subscription) error {
+	if !domain.ValidPeriodKind(s.PeriodKind) {
+		return fmt.Errorf("%w: period_kind=%q", ErrInvalidInput, s.PeriodKind)
+	}
+	n, err := r.subExec(ctx,
+		`UPDATE public.subscriptions SET
+			plan_id = $2, period_kind = $3, period_count = $4, price = $5, allowance = $6,
+			group_id = $7, concurrency_floor = $8, grace_days = $9, updated_at = now()
+		 WHERE id = $1`,
+		s.ID, s.PlanID, s.PeriodKind, s.PeriodCount, s.Price, s.Allowance, s.GroupID,
+		s.ConcurrencyFloor, s.GraceDays)
+	if err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("update subscription terms id=%d", s.ID), err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: subscription id=%d", ErrNotFound, s.ID)
+	}
+	return nil
+}
+
+// UpdateSubscriptionActivation 发放成功后推进时间真值与状态（`issue` 的最后一句）：
+// `period_start/period_end` 写 `B_n/B_{n+1}`，状态写 `active`。
+//
+// **`started_at/anchor_day` 不在此处**——锚点永不改写（设计 §7.2 不变量 ①）。
+func (r *Repository) UpdateSubscriptionActivation(ctx context.Context, id int64, periodStart, periodEnd time.Time, status domain.SubscriptionStatus) error {
+	n, err := r.subExec(ctx,
+		`UPDATE public.subscriptions
+		 SET period_start = $2, period_end = $3, status = $4, updated_at = now()
+		 WHERE id = $1`, id, periodStart.UTC(), periodEnd.UTC(), string(status))
+	if err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("activate subscription id=%d", id), err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: subscription id=%d", ErrNotFound, id)
+	}
+	return nil
+}
+
+// UpdateSubscriptionStatus 单独改 `status`（`recomputeStatus` 的落库点）。
+func (r *Repository) UpdateSubscriptionStatus(ctx context.Context, id int64, status domain.SubscriptionStatus) error {
+	n, err := r.subExec(ctx,
+		`UPDATE public.subscriptions SET status = $2, updated_at = now() WHERE id = $1`,
+		id, string(status))
+	if err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("update subscription status id=%d", id), err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: subscription id=%d", ErrNotFound, id)
+	}
+	return nil
+}
+
+// SetAutoRenew 改自动续费开关（用户「不再续订」/ 管理员开关）：只改一列，
+// **不**改当前周期、不重算状态（`auto_renew` 是状态派生的输入，下一次
+// `recomputeStatus` 自然吸收）。
+func (r *Repository) SetAutoRenew(ctx context.Context, id int64, enabled bool) error {
+	n, err := r.subExec(ctx,
+		`UPDATE public.subscriptions SET auto_renew = $2, updated_at = now() WHERE id = $1`,
+		id, enabled)
+	if err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("set auto_renew id=%d", id), err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: subscription id=%d", ErrNotFound, id)
+	}
+	return nil
+}
+
+// SetCanceledAt 写终态时间并把 `status` 落成 `canceled`。
+//
+// **两列必须同时写**：`canceled_at != nil ⇒ 派生状态恒为 canceled`
+// （`domain.SubscriptionStatusOf` 的第一条分支）。只写时间会让
+// `subscriptions_one_active_user`（谓词是 status ∈ pending/active/grace）仍把这一行
+// 算作活跃 ⇒ 紧接着的 checkout 插入 23505（弃单清理/吊销/履约置 canceled 三条路径
+// 都会踩）。
+func (r *Repository) SetCanceledAt(ctx context.Context, id int64, at time.Time) error {
+	n, err := r.subExec(ctx,
+		`UPDATE public.subscriptions
+		 SET canceled_at = $2, status = 'canceled', updated_at = now()
+		 WHERE id = $1`, id, at.UTC())
+	if err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("cancel subscription id=%d", id), err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: subscription id=%d", ErrNotFound, id)
+	}
+	return nil
+}
+
+// --- 周期行 ---
+
+// scanSubscriptionCycle 按 subscriptionCycleColumns 的列序扫描一行。
+func scanSubscriptionCycle(rows rowScanner) (*domain.SubscriptionCycle, error) {
+	var (
+		c           domain.SubscriptionCycle
+		changeKind  *string
+		closeReason *string
+	)
+	err := rows.Scan(&c.ID, &c.SubscriptionID, &c.CycleIndex, &c.Segment, &c.PlanID,
+		&c.PeriodKind, &c.PeriodCount, &c.Price, &c.Allowance, &c.GroupID,
+		&c.ConcurrencyFloor, &c.GraceDays, &c.PeriodStart, &c.PeriodEnd, &c.GrantedAmount,
+		&c.ProrationBP, &c.ChargedAmount, &c.CreditDiscount, &changeKind, &c.UnusedAmount,
+		&c.GrantTempBalanceID, &c.OrderID, &c.IssuedAt, &c.SettledAt, &closeReason)
+	if err != nil {
+		return nil, err
+	}
+	if changeKind != nil {
+		kind := domain.SubscriptionChangeKind(*changeKind)
+		c.ChangeKind = &kind
+	}
+	if closeReason != nil {
+		reason := domain.SubscriptionCloseReason(*closeReason)
+		c.CloseReason = &reason
+	}
+	c.PeriodStart = c.PeriodStart.UTC()
+	c.PeriodEnd = c.PeriodEnd.UTC()
+	c.IssuedAt = c.IssuedAt.UTC()
+	if c.SettledAt != nil {
+		at := c.SettledAt.UTC()
+		c.SettledAt = &at
+	}
+	return &c, nil
+}
+
+// ListCycles 某订阅的周期历史（槽号/段号升序：报表与详情都按发放序读）。
+func (r *Repository) ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error) {
+	rows, err := r.subQuery(ctx,
+		`SELECT `+subscriptionCycleColumns+` FROM public.subscription_cycles c
+		 WHERE c.subscription_id = $1 ORDER BY c.cycle_index, c.segment`, subID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*domain.SubscriptionCycle, 0, 8)
+	for rows.Next() {
+		c, scanErr := scanSubscriptionCycle(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// cycleByKeyArgs 是「按 (subscription_id, cycle_index, segment) 定位」的三参。
+func cycleByKeyArgs(subID int64, cycleIndex, segment int) []any {
+	return []any{subID, cycleIndex, segment}
+}
+
+// GetCycle 按 (订阅, 槽号, 段号) 读周期行（非锁版：详情/报表）；没有 → (nil, nil)。
+func (r *Repository) GetCycle(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error) {
+	return r.scanOneCycle(ctx,
+		`SELECT `+subscriptionCycleColumns+` FROM public.subscription_cycles c
+		 WHERE c.subscription_id = $1 AND c.cycle_index = $2 AND c.segment = $3`,
+		cycleByKeyArgs(subID, cycleIndex, segment)...)
+}
+
+// GetCycleForUpdate 事务内按 (订阅, 槽号, 段号) 锁周期行（履约的「同槽已有 cycle」
+// 判定与 closeCycle 的行锁原语）；没有 → (nil, nil)。
+func (r *Repository) GetCycleForUpdate(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error) {
+	return r.scanOneCycle(ctx,
+		`SELECT `+subscriptionCycleColumns+` FROM public.subscription_cycles c
+		 WHERE c.subscription_id = $1 AND c.cycle_index = $2 AND c.segment = $3 FOR UPDATE`,
+		cycleByKeyArgs(subID, cycleIndex, segment)...)
+}
+
+// GetOpenCycleForUpdate 事务内锁「最近一个未收口周期」（`settled_at IS NULL` 谓词
+// **必须在 WHERE 里**、LIMIT 之外——放进外层会让"已全部收口"退化成"锁到已收口行"，
+// 然后 closeCycle 静默返回既存值，永远收不掉下一期）。
+func (r *Repository) GetOpenCycleForUpdate(ctx context.Context, subID int64) (*domain.SubscriptionCycle, error) {
+	return r.scanOneCycle(ctx,
+		`SELECT `+subscriptionCycleColumns+` FROM public.subscription_cycles c
+		 WHERE c.subscription_id = $1 AND c.settled_at IS NULL
+		 ORDER BY c.cycle_index DESC, c.segment DESC LIMIT 1 FOR UPDATE`, subID)
+}
+
+// scanOneCycle 执行一条「可能有 0 行」的单行读并通过 scanSubscriptionCycle 扫描。
+func (r *Repository) scanOneCycle(ctx context.Context, query string, args ...any) (*domain.SubscriptionCycle, error) {
+	rows, err := r.subQuery(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, nil // nolint:nilnil // 「该槽没有周期行」是正常状态
+	}
+	return scanSubscriptionCycle(rows)
+}
+
+// InsertCycle 插入周期行（发放幂等闸门）：`ON CONFLICT (subscription_id, cycle_index,
+// segment) DO NOTHING RETURNING id`。返回 `(id, true)` = 本次真的建了行；
+// `(0, false)` = 该槽已有行（**不是错误**，调用方按 already 处理）。
+func (r *Repository) InsertCycle(ctx context.Context, c *domain.SubscriptionCycle) (int64, bool, error) {
+	if !domain.ValidPeriodKind(c.PeriodKind) {
+		return 0, false, fmt.Errorf("%w: period_kind=%q", ErrInvalidInput, c.PeriodKind)
+	}
+	var changeKind *string
+	if c.ChangeKind != nil {
+		s := string(*c.ChangeKind)
+		changeKind = &s
+	}
+	rows, err := r.subQuery(ctx,
+		`INSERT INTO public.subscription_cycles
+			(subscription_id, cycle_index, segment, plan_id, period_kind, period_count,
+			 price, allowance, group_id, concurrency_floor, grace_days, period_start,
+			 period_end, granted_amount, proration_bp, charged_amount, credit_discount,
+			 change_kind, order_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+		 ON CONFLICT (subscription_id, cycle_index, segment) DO NOTHING
+		 RETURNING id`,
+		c.SubscriptionID, c.CycleIndex, c.Segment, c.PlanID, c.PeriodKind, c.PeriodCount,
+		c.Price, c.Allowance, c.GroupID, c.ConcurrencyFloor, c.GraceDays,
+		c.PeriodStart.UTC(), c.PeriodEnd.UTC(), c.GrantedAmount, c.ProrationBP,
+		c.ChargedAmount, c.CreditDiscount, changeKind, c.OrderID)
+	if err != nil {
+		return 0, false, subscriptionWriteErr(
+			fmt.Sprintf("insert cycle sub=%d n=%d seg=%d", c.SubscriptionID, c.CycleIndex, c.Segment), err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return 0, false, subscriptionWriteErr("insert cycle", err)
+		}
+		return 0, false, nil // ON CONFLICT DO NOTHING：该槽已发放
+	}
+	var id int64
+	if err := rows.Scan(&id); err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
+// SetCycleGrant 回填 `grant_temp_balance_id`（发放的第三句，**必须**回填：
+// closeCycle 靠它锁授信行读 `unused_amount`）。
+func (r *Repository) SetCycleGrant(ctx context.Context, cycleID, tempID int64) error {
+	n, err := r.subExec(ctx,
+		`UPDATE public.subscription_cycles SET grant_temp_balance_id = $2 WHERE id = $1`,
+		cycleID, tempID)
+	if err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("set cycle grant id=%d", cycleID), err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: subscription cycle id=%d", ErrNotFound, cycleID)
+	}
+	return nil
+}
+
+// SetCycleSettled 收口周期行（`closeCycle` 的一次性写）：
+// `WHERE id=$1 AND settled_at IS NULL RETURNING granted_amount, close_reason, unused_amount`。
+//
+// 0 行（已收口）⇒ **不再写**，回读同一行的既存三列并返回 `Applied=false`——
+// 这就是 closeCycle 的幂等语义（重放不二次零化授信、不改写报表快照）。
+// 同一事务连接上回读，不额外加锁（本事务此前已用 `FOR UPDATE` 锁过该行）。
+func (r *Repository) SetCycleSettled(ctx context.Context, cycleID int64, reason domain.SubscriptionCloseReason, unused int64) (domain.SubscriptionCycleSettlement, error) {
+	if unused < 0 {
+		unused = 0
+	}
+	rows, err := r.subQuery(ctx,
+		`UPDATE public.subscription_cycles
+		 SET settled_at = now(), close_reason = $2, unused_amount = $3
+		 WHERE id = $1 AND settled_at IS NULL
+		 RETURNING granted_amount, close_reason, unused_amount`,
+		cycleID, string(reason), unused)
+	if err != nil {
+		return domain.SubscriptionCycleSettlement{}, subscriptionWriteErr(
+			fmt.Sprintf("settle cycle id=%d", cycleID), err)
+	}
+	applied := false
+	var out domain.SubscriptionCycleSettlement
+	if rows.Next() {
+		var closeReason string
+		if err := rows.Scan(&out.Granted, &closeReason, &out.Unused); err != nil {
+			rows.Close() // nolint:errcheck // 扫描失败，错误已确定
+			return domain.SubscriptionCycleSettlement{}, err
+		}
+		out.Reason = domain.SubscriptionCloseReason(closeReason)
+		out.Applied = true
+		applied = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close() // nolint:errcheck // 迭代失败，错误已确定
+		return domain.SubscriptionCycleSettlement{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return domain.SubscriptionCycleSettlement{}, err
+	}
+	if applied {
+		return out, nil
+	}
+	// 重放：读既存收口值（同一事务连接；行已被本事务的 FOR UPDATE 锁住）。
+	existing, err := r.scanOneCycle(ctx,
+		`SELECT `+subscriptionCycleColumns+` FROM public.subscription_cycles c WHERE c.id = $1`, cycleID)
+	if err != nil {
+		return domain.SubscriptionCycleSettlement{}, err
+	}
+	if existing == nil {
+		return domain.SubscriptionCycleSettlement{}, fmt.Errorf("%w: subscription cycle id=%d", ErrNotFound, cycleID)
+	}
+	if existing.CloseReason == nil {
+		// 0 行且 close_reason 仍为 NULL：唯一可能是行在本次 UPDATE 期间被删除
+		// （CASCADE）或 0023 的配对 CHECK 被绕过。显式报错而不是编一个原因。
+		return domain.SubscriptionCycleSettlement{}, fmt.Errorf(
+			"%w: subscription cycle id=%d settled without close_reason", domain.ErrInternal, cycleID)
+	}
+	return domain.SubscriptionCycleSettlement{
+		Applied: false, Granted: existing.GrantedAmount,
+		Unused: existing.UnusedAmount, Reason: *existing.CloseReason,
+	}, nil
+}
+
+// UpdateCycleGranted 只改本期 `granted_amount`（管理员「改本期」；条款不动）。
+func (r *Repository) UpdateCycleGranted(ctx context.Context, cycleID, granted int64) error {
+	n, err := r.subExec(ctx,
+		`UPDATE public.subscription_cycles SET granted_amount = $2 WHERE id = $1`, cycleID, granted)
+	if err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("update cycle granted id=%d", cycleID), err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: subscription cycle id=%d", ErrNotFound, cycleID)
+	}
+	return nil
+}
+
+// UpdateCycleUpgrade 升级段的**一次性写齐**（`change_kind/proration_bp/granted_amount/
+// credit_discount/charged_amount/grant_temp_balance_id/order_id`）。
+//
+// 为什么再一次写而不是逐列 UPDATE：升级的七个值必须同生同灭——分七次写会在中途
+// 失败时留下「已收钱但没记折抵」的周期行（对账直接错）。同理调用方必须在
+// `InsertCycle` 之后立刻调用它（同一事务）。
+func (r *Repository) UpdateCycleUpgrade(ctx context.Context, cycleID int64, changeKind string, bp int, granted, discount, charged int64, tempID *int64, orderID *int64) error {
+	n, err := r.subExec(ctx,
+		`UPDATE public.subscription_cycles SET
+			change_kind = $2, proration_bp = $3, granted_amount = $4,
+			credit_discount = $5, charged_amount = $6,
+			grant_temp_balance_id = $7, order_id = $8
+		 WHERE id = $1`,
+		cycleID, changeKind, bp, granted, discount, charged, tempID, orderID)
+	if err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("update cycle upgrade id=%d", cycleID), err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: subscription cycle id=%d", ErrNotFound, cycleID)
+	}
+	return nil
+}
+
+// --- 授信行（temp_balances）：只做订阅侧的四种原语 ---
+
+// CreateTempBalanceReturningID 插入授信行并返回 id（发放的第二句；`note` 是
+// `sub:<id>:<n>` 溯源串，`expires_at` = 周期末——**作废由到期自然发生**，
+// 收口不清零，设计 D2）。
+func (r *Repository) CreateTempBalanceReturningID(ctx context.Context, userID, amount int64, expiresAt *time.Time, note *string) (int64, error) {
+	rows, err := r.subQuery(ctx,
+		`INSERT INTO public.temp_balances (user_id, amount, expires_at, note, created_at)
+		 VALUES ($1, $2, $3, $4, now()) RETURNING id`,
+		userID, amount, utcPtr(expiresAt), note)
+	if err != nil {
+		return 0, subscriptionWriteErr(fmt.Sprintf("create temp balance for user %d", userID), err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return 0, subscriptionWriteErr("create temp balance", err)
+		}
+		return 0, fmt.Errorf("%w: create temp balance returned no row", domain.ErrInternal)
+	}
+	var id int64
+	if err := rows.Scan(&id); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// LockTempBalanceAmount 事务内锁授信行并读当前金额（`SELECT amount … FOR UPDATE`）。
+// **必须在周期行锁之后调用**（锁序 cycles → temp_balances）。
+func (r *Repository) LockTempBalanceAmount(ctx context.Context, tempID int64) (int64, error) {
+	rows, err := r.subQuery(ctx,
+		`SELECT amount FROM public.temp_balances WHERE id = $1 FOR UPDATE`, tempID)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+		return 0, fmt.Errorf("%w: temp balance id=%d", ErrNotFound, tempID)
+	}
+	var amount int64
+	if err := rows.Scan(&amount); err != nil {
+		return 0, err
+	}
+	return amount, nil
+}
+
+// SetTempBalanceAmount 直接落一个新金额（管理员「改本期」的唯一写点：
+// `newTempAmount = GREATEST(0, 锁读值 + delta)` 由 service 算好传入）。
+func (r *Repository) SetTempBalanceAmount(ctx context.Context, tempID, amount int64) error {
+	n, err := r.subExec(ctx,
+		`UPDATE public.temp_balances SET amount = $2 WHERE id = $1`, tempID, amount)
+	if err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("set temp balance amount id=%d", tempID), err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: temp balance id=%d", ErrNotFound, tempID)
+	}
+	return nil
+}
+
+// ZeroTempBalance 作废一笔授信（吊销/升级的旧授信）：`WHERE amount > 0` 使重放幂等，
+// **不倒扣**（设计 D5：作废只做 `GREATEST(amount,0) → 0`，不产生负余额）。
+func (r *Repository) ZeroTempBalance(ctx context.Context, tempID int64) error {
+	if _, err := r.subExec(ctx,
+		`UPDATE public.temp_balances SET amount = 0 WHERE id = $1 AND amount > 0`, tempID); err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("zero temp balance id=%d", tempID), err)
+	}
+	return nil
+}
+
+// DebitUserBalanceIfEnough 条件扣永久余额（升级的实收）：命中 0 行 = 余额不足
+// （`ok=false`），**不是错误**——调用方按 400 `ErrInsufficientBalance` 处理。
+//
+// 为什么必须条件扣：`UpdateUserBalance` 是无条件加减（会扣成负数）。订阅续费/升级
+// 是**预付**，不借钱（设计 D4/§14），与 FEFO 车道"允许透支"是两件事。
+//
+// 返回扣款后的新余额（`balance_after` 的唯一来源）——不要在别处再读一次 users。
+func (r *Repository) DebitUserBalanceIfEnough(ctx context.Context, userID, amount int64) (int64, bool, error) {
+	if amount < 0 {
+		return 0, false, fmt.Errorf("%w: negative debit %d", ErrInvalidInput, amount)
+	}
+	rows, err := r.subQuery(ctx,
+		`UPDATE public.users SET balance = balance - $2
+		 WHERE id = $1 AND balance >= $2
+		 RETURNING balance`, userID, amount)
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return 0, false, err
+		}
+		return 0, false, nil // 余额不足
+	}
+	var balance int64
+	if err := rows.Scan(&balance); err != nil {
+		return 0, false, err
+	}
+	return balance, true, nil
+}
+
+// utcPtr 把可空时间归一成 UTC 指针（NULL 原样为 nil）。
+func utcPtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
+
+// --- 审计事件 ---
+
+// InsertEvent 写一条 `subscription_events`（只增；`detail` 只放非敏感值）。
+//
+// detail 是 jsonb：按 pgx 的 JSONB codec 送 `string`（与 `probe_rule_repo` 的
+// `labels` 同款做法）；nil ⇒ SQL NULL。
+func (r *Repository) InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error {
+	var detail any
+	if len(e.Detail) > 0 {
+		detail = string(e.Detail)
+	}
+	if e.ActorKind == "" {
+		e.ActorKind = domain.SubscriptionActorWorker
+	}
+	_, err := r.subExec(ctx,
+		`INSERT INTO public.subscription_events
+			(subscription_id, cycle_index, action, actor_kind, actor_id, detail, created_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, now())`,
+		e.SubscriptionID, e.CycleIndex, e.Action, string(e.ActorKind), e.ActorID, detail)
+	if err != nil {
+		return subscriptionWriteErr(fmt.Sprintf("insert subscription event %q", e.Action), err)
+	}
+	return nil
+}
+
+// scanSubscriptionEvent 按 subscriptionEventColumns 的列序扫描一行。
+func scanSubscriptionEvent(rows rowScanner) (*domain.SubscriptionEvent, error) {
+	var (
+		e      domain.SubscriptionEvent
+		detail []byte
+	)
+	err := rows.Scan(&e.ID, &e.SubscriptionID, &e.CycleIndex, &e.Action, &e.ActorKind,
+		&e.ActorID, &detail, &e.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if len(detail) > 0 {
+		e.Detail = detail
+	}
+	e.CreatedAt = e.CreatedAt.UTC()
+	return &e, nil
+}
+
+// ListEvents 某订阅的状态迁移时间线（新事件在前）。limit<=0 → 100，上限 500
+// （时间线是有界读面，不做无限回吐）。
+func (r *Repository) ListEvents(ctx context.Context, subID int64, limit int) ([]*domain.SubscriptionEvent, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := r.subQuery(ctx,
+		`SELECT `+subscriptionEventColumns+` FROM public.subscription_events e
+		 WHERE e.subscription_id = $1 ORDER BY e.id DESC LIMIT $2`, subID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*domain.SubscriptionEvent, 0, 16)
+	for rows.Next() {
+		e, scanErr := scanSubscriptionEvent(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// GetTempBalance 按 id 读一笔授信行（详情面「授信余额」的唯一读点）。
+// 缺失 → ErrNotFound。
+func (r *Repository) GetTempBalance(ctx context.Context, id int64) (*domain.TempBalance, error) {
+	rows, err := r.subQuery(ctx,
+		`SELECT id, user_id, amount, expires_at, note, created_at
+		 FROM public.temp_balances WHERE id = $1`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: temp balance id=%d", ErrNotFound, id)
+	}
+	var t domain.TempBalance
+	if err := rows.Scan(&t.ID, &t.UserID, &t.Amount, &t.ExpiresAt, &t.Note, &t.CreatedAt); err != nil {
+		return nil, err
+	}
+	t.CreatedAt = t.CreatedAt.UTC()
+	if t.ExpiresAt != nil {
+		at := t.ExpiresAt.UTC()
+		t.ExpiresAt = &at
+	}
+	return &t, nil
+}

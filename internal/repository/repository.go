@@ -430,6 +430,90 @@ type TxStore interface {
 	// PatchOrganizationAudited owner 改名 + 审计（单语句 CTE；调用方事务已持
 	// organizations 锚与 owner 复核）。管理面的 PatchOrganization 保持不变。
 	PatchOrganizationAudited(ctx context.Context, orgID int64, name string, actorID int64, action domain.OrgAuditAction) (*domain.Organization, error)
+	// 订阅制四表 + orders 四列的事务写面（任务 spec `subscription-service` §4.2/§11）。
+	// 全部是 raw SQL（0023 是手写迁移，无 ent 实体），且**没有**子仓库结构体：
+	// 这些方法直接挂在 *Repository 上，WithTx 里 `r.driver` 即 txDriver
+	// （理由见 subscription_repo.go 文件头）。
+	SubscriptionTxStore
+}
+
+// SubscriptionTxStore 是订阅制在**事务面**的方法集（spec §4.2 固定的方法集合；
+// 嵌入 `TxStore`，因此 service 事务闭包里的 `tx` 参数就能调用它们）。
+//
+// 事务归属调用方：本接口的每个方法都假设自己跑在 `WithTx` 的闭包里（`FOR UPDATE`
+// 的行锁随事务提交/回滚释放；非事务面调用等于没锁）。
+//
+// 锁序（spec §4.2 / 设计 §7.3，**冻结**）：
+// `subscription_cycles → temp_balances → users → subscriptions`。
+// 具体到本接口：
+//
+//	GetOpenCycleForUpdate / GetCycleForUpdate   ← 第一把锁（周期行）
+//	LockTempBalanceAmount / CreateTempBalanceReturningID / ZeroTempBalance
+//	                                            ← 第二把锁（授信行）
+//	DebitUserBalanceIfEnough                    ← 第三把锁（users）
+//	UpdateSubscription* / SetAutoRenew / SetCanceledAt
+//	                                            ← 最后（subscriptions）
+//
+// **禁止**在 users 之后回头锁 temp/cycles，也**禁止**先锁 temp 再锁 cycle（ABBA ⇒
+// 与 FEFO 结算语句的 `temp_balances → users` 交叉成 40P01）。
+//
+// 履约分支是唯一的例外形状：它在**订单行锁之后立刻锁订阅行**（spec §1 的 ②/④ 都
+// 要求先 `FOR UPDATE` 该订阅行再判分支），随后才进 cycles → temp → users。这与
+// 升级/收口路径不构成环——那两条路径都不持有 subscriptions 行锁去等 cycles 行锁。
+type SubscriptionTxStore interface {
+	// --- 订阅行 ---
+	CreateSubscription(ctx context.Context, s *domain.Subscription) (*domain.Subscription, error)
+	// GetSubscriptionForUpdate 按 id 锁订阅行；缺失 → ErrNotFound。
+	GetSubscriptionForUpdate(ctx context.Context, id int64) (*domain.Subscription, error)
+	// GetActiveSubscriptionForUserForUpdate 锁该用户当前活跃订阅
+	// （`pending/active/grace`）；没有 → (nil, nil)。
+	GetActiveSubscriptionForUserForUpdate(ctx context.Context, userID int64) (*domain.Subscription, error)
+	// UpdateSubscriptionTerms 只改当前条款七列（影响后续每期；不动当前周期/授信）。
+	UpdateSubscriptionTerms(ctx context.Context, s *domain.Subscription) error
+	// UpdateSubscriptionActivation 写 `period_start/period_end/status='active'`（issue 的最后一句）。
+	UpdateSubscriptionActivation(ctx context.Context, id int64, periodStart, periodEnd time.Time, status domain.SubscriptionStatus) error
+	UpdateSubscriptionStatus(ctx context.Context, id int64, status domain.SubscriptionStatus) error
+	SetAutoRenew(ctx context.Context, id int64, enabled bool) error
+	// SetCanceledAt 写终态时间**并**把 status 落成 canceled（两列必须同时写，见实现注释）。
+	SetCanceledAt(ctx context.Context, id int64, at time.Time) error
+
+	// --- 周期行 ---
+	// ListCycles 某订阅的周期历史（槽号/段号升序）：`currentSlot/nextIssueSlot`
+	// 的**唯一**数据源（spec §4.3 明确禁止从 `started_at` 迭代槽号），因此它也
+	// 必须能在事务面读到（同连接的判定，避免池面读到未提交的兄弟行）。
+	ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error)
+	// GetCycleForUpdate 按 (订阅, 槽号, 段号) 锁周期行；没有 → (nil, nil)。
+	GetCycleForUpdate(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error)
+	// GetOpenCycleForUpdate 锁「最近一个未收口周期」；没有 → (nil, nil)。
+	GetOpenCycleForUpdate(ctx context.Context, subID int64) (*domain.SubscriptionCycle, error)
+	// InsertCycle 是发放幂等闸门：`ON CONFLICT DO NOTHING` ⇒ `(0, false, nil)` =
+	// 该槽已发放（**不是错误**）。
+	InsertCycle(ctx context.Context, c *domain.SubscriptionCycle) (int64, bool, error)
+	SetCycleGrant(ctx context.Context, cycleID, tempID int64) error
+	// SetCycleSettled 收口（`settled_at IS NULL` 谓词）；重放返回既存值且 Applied=false。
+	SetCycleSettled(ctx context.Context, cycleID int64, reason domain.SubscriptionCloseReason, unused int64) (domain.SubscriptionCycleSettlement, error)
+	UpdateCycleGranted(ctx context.Context, cycleID, granted int64) error
+	UpdateCycleUpgrade(ctx context.Context, cycleID int64, changeKind string, bp int, granted, discount, charged int64, tempID *int64, orderID *int64) error
+
+	// --- 授信行 / 余额 ---
+	CreateTempBalanceReturningID(ctx context.Context, userID, amount int64, expiresAt *time.Time, note *string) (int64, error)
+	LockTempBalanceAmount(ctx context.Context, tempID int64) (int64, error)
+	SetTempBalanceAmount(ctx context.Context, tempID, amount int64) error
+	ZeroTempBalance(ctx context.Context, tempID int64) error
+	// DebitUserBalanceIfEnough 条件扣永久余额；余额不足 → (0, false, nil)，不是错误。
+	DebitUserBalanceIfEnough(ctx context.Context, userID, amount int64) (int64, bool, error)
+	// CreateBalanceLog 余额流水（升级的 `subscription_charge`）与扣款同事务提交。
+	CreateBalanceLog(ctx context.Context, l *domain.BalanceLog) error
+
+	// --- 订阅订单（orders 四列） ---
+	CreateSubscriptionOrder(ctx context.Context, o *domain.Order) (*domain.Order, error)
+	SubscriptionOrderMeta(ctx context.Context, orderID int64) (*domain.SubscriptionOrderMeta, error)
+	MarkOrderPaidNoCode(ctx context.Context, id int64, tradeNo string, rawNotify *string) error
+	BackfillOrderSubscription(ctx context.Context, orderID, subID int64) error
+	GetPendingOrderBySubscription(ctx context.Context, subID int64) (*domain.Order, error)
+
+	// --- 审计事件（同事务写：状态迁移与审计必须同生同灭） ---
+	InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error
 }
 
 // WithTx 在单事务内执行 fn：ent `Tx().Client()` 模式构造 tx 版 Repository

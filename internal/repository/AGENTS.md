@@ -531,3 +531,42 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   （`count(*) FILTER (error_type <> 'none')`），组织桶只有 usage_logs 源（err_logs 无
   payer 列，纯拒绝行不可归属组织）；日桶 = UTC 日历日，读面对 ≤24 个小时桶求和合成。
 
+## 订阅制（`subscription_repo.go` / `subscription_order_repo.go`，spec `subscription-service` D2a）
+
+- **四表 + `orders` 四列是 raw SQL 面，没有 ent 实体**（0023 是手写迁移）。方法**直接挂在
+  `*Repository` 上**（不像 `OrgRepo` 那样拆子结构体）：这些表没有常驻状态，子结构体只会是
+  一个只含 `driver` 的空壳 + 三十多个转发方法；而 `WithTx` 注入的 tx 版 `*Repository` 的
+  `r.driver` 就是 `txDriver` ⇒ 同一个接收者同时满足常驻面与事务面（`SubscriptionTxStore`）。
+- **`orders` 的四个订阅列（`kind`/`subscription_id`/`cycle_index`/`segment`）ent 读不到**：
+  `toDomainOrder` 里它们恒为零值。任何按 `kind` 分支或按槽号定位订单的路径**必须**走
+  `SubscriptionOrderMeta`（raw 投影），**不得**相信 `GetOrderByID`/`ListOrders` 的返回值。
+  反过来，`OrderRepo.CreateOrder`（ent）也无法写这四列（`kind` 取列 DEFAULT `'topup'`）。
+- **`MarkOrderPaidNoCode` 不能用 `MarkOrderPaid`**：后者走 ent 的 `SetRedemptionCodeID(codeID)`，
+  订阅单没有兑换码，传 0 会与 `orders_redemption_code_id_key` 冲突 ⇒ 第二张订阅单永远写不进
+  `paid`（网关无限重试）。订阅履约因此用 raw SQL 显式置 `redemption_code_id = NULL`。
+- **锁序（冻结）**：`subscription_cycles → temp_balances → users → subscriptions`。
+  具体原语：`GetOpenCycleForUpdate`/`GetCycleForUpdate` → `LockTempBalanceAmount` →
+  `DebitUserBalanceIfEnough` → `UpdateSubscription*`/`SetAutoRenew`/`SetCanceledAt`。
+  **禁止**在 users 之后回头锁 temp/cycles，**禁止**先锁 temp 再锁 cycle（与 FEFO 结算语句的
+  `temp_balances → users` 交叉成 40P01）。`closeCycle` 的四条调用路径（下一期发放前 / 到期 /
+  吊销 / 升级）都按这个序。
+- **`SetCanceledAt` 同时写 `status='canceled'`**：`canceled_at != nil ⇒ 派生状态恒为 canceled`，
+  而 `subscriptions_one_active_user` 的部分唯一谓词看的是 **status**。只写时间会让被吊销/弃单的
+  行继续占名额 ⇒ 紧接着的 checkout 插入 23505。
+- **`ZeroTempBalance` 同时置 `expires_at = now()`**：升级要求旧授信"立即失效"（`amount=0` 且
+  `expires_at=now`），吊销只要求零化——把两列一起写对两者都成立，且让行在任何读者眼里都立刻失效。
+- **`InsertCycle` 返回 `(id, inserted)`**：`ON CONFLICT (subscription_id, cycle_index, segment)
+  DO NOTHING RETURNING id` 的 0 行是**正常路径**（该槽已发放），不是错误。
+- **`SetCycleSettled` 是收口的唯一写**：`WHERE id=$1 AND settled_at IS NULL RETURNING …`；0 行 ⇒
+  同一连接回读既存 `granted_amount/close_reason/unused_amount` 并返回 `Applied=false`
+  （重放不二次零化授信、不改写报表快照）。
+- **时间戳用 SQL `now()`，业务判据用 service 传入的 `now`**：`created_at/updated_at/settled_at/
+  paid_at/事件 created_at` 是审计列；周期折算 bp、边界比较、过期判定一律由调用方给（"repo 不取 now"
+  指的是后者）。
+- **滚动升级窗口的已知瞬态**：旧 pod（0023 之前）仍 serve 时，旧的孤儿授信回收 SQL 没有
+  `NOT EXISTS(未收口周期)` 排除，可能把新写的未收口周期的授信行零化 ⇒ `unused_amount` 快照可能
+  为 0（**仅报表口径**，不产生错账）；部署完成后自愈。
+- **PG 用例**：`internal/repository/subscription_pg_test.go`（计划 CRUD / 一人一活跃 / 槽唯一
+  （含 8 并发）/ 一单两周期 23505 / 收口幂等 / 授信原语与条件扣款 / orders raw 列与 ent 陷阱 /
+  事件 jsonb 与 action 形状 CHECK）。
+
