@@ -21,8 +21,9 @@ package repository_test
 //     撤销任一仍授予、全撤不授予。
 //   - TestPGLoadKeysSubscriptionCost：第三条查询的成本实测（**绝对预算**判据：
 //     同夹具 1,000 vs 0 订阅行的差 < 50ms），与既有 TestPGLoadKeysGroupEntitledCost
-//     同体量夹具 + 1,000 订阅行。相对口径（占 LoadKeys 总时长）不在此断言——实测
-//     约 +197%，lead 裁定按绝对预算接受，扫描方式优化归 E1b follow-up。
+//     同体量夹具 + 1,000 订阅行。**相对口径不在此断言**——分母是 **0 订阅基线的
+//     全程时长**，实测区间 124%–301%（本机复测约 237%–301%；基线仅数 ms，比值被
+//     抖动放大，不作判据），lead 裁定按绝对预算接受，扫描方式优化归 E1b follow-up。
 //   - TestLoadKeysSubscriptionQueryCallSite（结构断言）：`LoadKeys` 的批量查询恰三处、
 //     且都不在 key 分块循环内（不是 N+1）。
 //
@@ -563,9 +564,10 @@ func TestPGLoadKeysSubscriptionCost(t *testing.T) {
 	// 的差 < 50ms。不与 TestPGLoadKeysGroupEntitledCost 的两查询基线相减（夹具不同、
 	// 进程不同，相减得到的是两份测量噪声之差）。
 	//
-	// **相对口径不在此断言**：该差占 LoadKeys 总时长的比例实测约 +197%（1,000 订阅
-	// 行），越过 spec §11 的「>10%」读法——lead 已裁定接受绝对预算（< 50ms；60s
-	// reload 周期、非请求热路径），全表扫的扫描方式优化归 E1b follow-up。
+	// **相对口径不在此断言**：该差的**分母是 0 订阅基线的全程时长**，实测区间
+	// 124%–301%（本机复测约 237%–301%，1,000 订阅行；基线仅数 ms，比值被抖动放大、
+	// 不作判据），越过 spec §11 的「>10%」读法——lead 已裁定接受绝对预算（< 50ms；
+	// 60s reload 周期、非请求热路径），全表扫的扫描方式优化归 E1b follow-up。
 	t.Logf("LoadKeys 实测（含订阅，三轮取最小）：同夹具 1,000 订阅行 = %s；0 订阅行 = %s；行体量成本 = %s（绝对预算 500ms）",
 		t1, t0, t1-t0)
 	require.Less(t, t1, 500*time.Millisecond, "预算 500ms（与既有成本用例同一口径）")
