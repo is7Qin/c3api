@@ -17,8 +17,12 @@ import (
 //   - supplier：启动配置的只读投影（构造期注入，改动需重启）。
 //   - payment：运行时设置 payment.enabled，每次请求读内存设置快照（不读库），
 //     管理面改设置即时生效；构造期传入的 Payment 一律被覆盖。
+//   - subscription：运行时设置 subscription.enabled（默认 false），同上——每次请求
+//     读设置快照。false 时用户面订阅端点 503、控制台隐藏入口；**管理面订阅端点
+//     不受限**（运营保留能力，与 payment 同口径）。
 func (h *UserAPI) GetUserFeatures(w http.ResponseWriter, r *http.Request) {
 	f := h.features
 	f.Payment = h.svc.PaymentEnabled()
+	f.Subscription = h.svc.SubscriptionEnabled()
 	httpface.WriteJSON(w, http.StatusOK, f)
 }

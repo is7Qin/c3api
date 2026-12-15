@@ -19,17 +19,17 @@ import (
 	"github.com/is7qin/c3api/internal/service"
 )
 
-// decodeFeatures 断言 /api/user/features 的 200 JSON 形状：恰好两个键 supplier 与
-// payment，返回键→值。用 map 而非生成类型解码，多出的键（无意泄出的配置）会让
-// len 断言失败。
+// decodeFeatures 断言 /api/user/features 的 200 JSON 形状：恰好三个键 supplier /
+// payment / subscription（spec `subscription-api` D2b §4.3 的 Features.required），
+// 返回键→值。用 map 而非生成类型解码，多出的键（无意泄出的配置）会让 len 断言失败。
 func decodeFeatures(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.True(t, strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json"), "Content-Type=%q", rec.Header().Get("Content-Type"))
 	var body map[string]any
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
-	require.Len(t, body, 2, rec.Body.String())
-	for _, k := range []string{"supplier", "payment"} {
+	require.Len(t, body, 3, rec.Body.String())
+	for _, k := range []string{"supplier", "payment", "subscription"} {
 		_, ok := body[k]
 		require.True(t, ok, "missing %q: %s", k, rec.Body.String())
 	}
@@ -90,6 +90,32 @@ func TestUserFeaturesPaymentFollowsSetting(t *testing.T) {
 	_, err = svc.UpdateSetting(t.Context(), domain.SettingPaymentEnabled, "false")
 	require.NoError(t, err)
 	require.Equal(t, false, get()["payment"], "关闭即生效")
+}
+
+// TestUserFeaturesSubscriptionFollowsSetting subscription 读运行时设置
+// `subscription.enabled`（默认 **false**）：经 UpdateSetting 打开/关闭后同一路由下一次
+// 请求即反映（不重建路由 = 不重启），且不影响 supplier/payment 两个既有开关。
+func TestUserFeaturesSubscriptionFollowsSetting(t *testing.T) {
+	do, _, _, svc := newTestUserRouterWithFeatures(t, userapi.Features{Supplier: true})
+	token := registerFeaturesUser(t, do)
+	get := func() map[string]any {
+		return decodeFeatures(t, do(http.MethodGet, "/api/user/features", "", token))
+	}
+
+	body := get()
+	require.Equal(t, false, body["subscription"], "缺省关（subscription.enabled 默认 false）")
+	require.Equal(t, true, body["supplier"])
+
+	_, err := svc.UpdateSetting(t.Context(), domain.SettingSubscriptionEnabled, "true")
+	require.NoError(t, err)
+	body = get()
+	require.Equal(t, true, body["subscription"], "打开即生效")
+	require.Equal(t, true, body["supplier"], "不影响 supplier")
+	require.Equal(t, false, body["payment"], "不影响 payment")
+
+	_, err = svc.UpdateSetting(t.Context(), domain.SettingSubscriptionEnabled, "false")
+	require.NoError(t, err)
+	require.Equal(t, false, get()["subscription"], "关闭即生效")
 }
 
 // TestUserFeaturesRequiresIdentity 非公开路径：无凭据 ⇒ 401（不是公开开关端点）。

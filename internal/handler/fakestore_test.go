@@ -3694,7 +3694,11 @@ type fakeSubState struct {
 	cycles map[int64]*domain.SubscriptionCycle
 	events []*domain.SubscriptionEvent
 	grants map[int64]*domain.TempBalance
-	seq    int64
+	// subListQueries 记录每次 ListSubscriptions 收到的查询——handler 层「分页与时间窗
+	// 参数有没有被丢掉」的唯一断言面（同 probeRuleStateQueries 先例；时间窗谓词本身
+	// 归仓储，已由 D2a 的 PG 用例钉住，这里只验搬运）。
+	subListQueries []inputmodel.SubscriptionListQuery
+	seq            int64
 }
 
 func newFakeSubState() fakeSubState {
@@ -3805,6 +3809,14 @@ func (f *fakeStore) UpdatePlan(ctx context.Context, p *domain.SubscriptionPlan) 
 	if !ok {
 		return nil, missingErr(p.ID)
 	}
+	// 名称唯一（真实仓库是 `subscription_plans_name_key` 唯一索引 ⇒ 23505 ⇒
+	// ErrConflict）：fake 必须同样拒绝，否则「PUT 改名撞了别人的名字」在 handler
+	// 层看起来是 200（管理面以为改成功了，实际库里会炸）。
+	for _, other := range f.plans {
+		if other.ID != p.ID && other.Name == p.Name {
+			return nil, fmt.Errorf("%w: plan name %q", repository.ErrConflict, p.Name)
+		}
+	}
 	c := *p
 	c.DeletedAt = cur.DeletedAt
 	f.plans[p.ID] = &c
@@ -3828,6 +3840,7 @@ func (f *fakeStore) SoftDeletePlan(ctx context.Context, id int64) error {
 func (f *fakeStore) ListSubscriptions(ctx context.Context, q inputmodel.SubscriptionListQuery) ([]*domain.Subscription, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.subListQueries = append(f.subListQueries, q)
 	out := make([]*domain.Subscription, 0, len(f.subs))
 	for _, s := range f.subs {
 		if q.UserID != 0 && s.UserID != q.UserID {

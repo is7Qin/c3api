@@ -212,6 +212,19 @@ const (
 	OrganizationPatchStatusDisabled OrganizationPatchStatus = "disabled"
 )
 
+// Defines values for PatchSubscriptionRequestPeriodKind.
+const (
+	PatchSubscriptionRequestPeriodKindDays   PatchSubscriptionRequestPeriodKind = "days"
+	PatchSubscriptionRequestPeriodKindMonths PatchSubscriptionRequestPeriodKind = "months"
+)
+
+// Defines values for PostSubscriptionGrantResponseOutcome.
+const (
+	Already PostSubscriptionGrantResponseOutcome = "already"
+	Issued  PostSubscriptionGrantResponseOutcome = "issued"
+	Skipped PostSubscriptionGrantResponseOutcome = "skipped"
+)
+
 // Defines values for PriceEntryMode.
 const (
 	PriceEntryModeCall  PriceEntryMode = "call"
@@ -372,6 +385,65 @@ const (
 const (
 	StatsKindCapabilityStoragesCube StatsKindCapabilityStorages = "cube"
 	StatsKindCapabilityStoragesRaw  StatsKindCapabilityStorages = "raw"
+)
+
+// Defines values for SubscriptionPeriodKind.
+const (
+	SubscriptionPeriodKindDays   SubscriptionPeriodKind = "days"
+	SubscriptionPeriodKindMonths SubscriptionPeriodKind = "months"
+)
+
+// Defines values for SubscriptionSource.
+const (
+	Admin    SubscriptionSource = "admin"
+	Purchase SubscriptionSource = "purchase"
+)
+
+// Defines values for SubscriptionStatus.
+const (
+	SubscriptionStatusActive   SubscriptionStatus = "active"
+	SubscriptionStatusCanceled SubscriptionStatus = "canceled"
+	SubscriptionStatusExpired  SubscriptionStatus = "expired"
+	SubscriptionStatusGrace    SubscriptionStatus = "grace"
+	SubscriptionStatusPending  SubscriptionStatus = "pending"
+)
+
+// Defines values for SubscriptionCycleChangeKind.
+const (
+	SubscriptionCycleChangeKindInitialPartial SubscriptionCycleChangeKind = "initial_partial"
+	SubscriptionCycleChangeKindUpgrade        SubscriptionCycleChangeKind = "upgrade"
+)
+
+// Defines values for SubscriptionCycleCloseReason.
+const (
+	SubscriptionCycleCloseReasonExpire  SubscriptionCycleCloseReason = "expire"
+	SubscriptionCycleCloseReasonRevoke  SubscriptionCycleCloseReason = "revoke"
+	SubscriptionCycleCloseReasonUpgrade SubscriptionCycleCloseReason = "upgrade"
+)
+
+// Defines values for SubscriptionCyclePeriodKind.
+const (
+	SubscriptionCyclePeriodKindDays   SubscriptionCyclePeriodKind = "days"
+	SubscriptionCyclePeriodKindMonths SubscriptionCyclePeriodKind = "months"
+)
+
+// Defines values for SubscriptionEventActorKind.
+const (
+	SubscriptionEventActorKindAdmin  SubscriptionEventActorKind = "admin"
+	SubscriptionEventActorKindUser   SubscriptionEventActorKind = "user"
+	SubscriptionEventActorKindWorker SubscriptionEventActorKind = "worker"
+)
+
+// Defines values for SubscriptionPlanPeriodKind.
+const (
+	SubscriptionPlanPeriodKindDays   SubscriptionPlanPeriodKind = "days"
+	SubscriptionPlanPeriodKindMonths SubscriptionPlanPeriodKind = "months"
+)
+
+// Defines values for SubscriptionPlanInputPeriodKind.
+const (
+	Days   SubscriptionPlanInputPeriodKind = "days"
+	Months SubscriptionPlanInputPeriodKind = "months"
 )
 
 // Defines values for SupplierSettlementKind.
@@ -580,6 +652,15 @@ const (
 	GetStatsTTFTParamsEntityAccount GetStatsTTFTParamsEntity = "account"
 	GetStatsTTFTParamsEntityKey     GetStatsTTFTParamsEntity = "key"
 	GetStatsTTFTParamsEntityUser    GetStatsTTFTParamsEntity = "user"
+)
+
+// Defines values for GetSubscriptionsParamsStatus.
+const (
+	GetSubscriptionsParamsStatusActive   GetSubscriptionsParamsStatus = "active"
+	GetSubscriptionsParamsStatusCanceled GetSubscriptionsParamsStatus = "canceled"
+	GetSubscriptionsParamsStatusExpired  GetSubscriptionsParamsStatus = "expired"
+	GetSubscriptionsParamsStatusGrace    GetSubscriptionsParamsStatus = "grace"
+	GetSubscriptionsParamsStatusPending  GetSubscriptionsParamsStatus = "pending"
 )
 
 // Defines values for GetAdminSupplierSettlementsParamsStatus.
@@ -2281,6 +2362,57 @@ type OverviewTrend struct {
 	TtftP99Ms int64   `json:"ttft_p99_ms"`
 }
 
+// PatchSubscriptionCycleRequest defines model for PatchSubscriptionCycleRequest.
+type PatchSubscriptionCycleRequest struct {
+	// GrantedAmountUsd 本期授信（USD；只改本期，下一期回到套餐值；调小不追缴）
+	GrantedAmountUsd float64 `json:"granted_amount_usd"`
+}
+
+// PatchSubscriptionRequest 改条款：七字段**全量替换**（service 逐字段赋值 ⇒ 缺席即零值），不改当前周期与授信
+type PatchSubscriptionRequest struct {
+	AllowanceUsd     float64 `json:"allowance_usd"`
+	ConcurrencyFloor int     `json:"concurrency_floor"`
+	GraceDays        int     `json:"grace_days"`
+
+	// GroupId null = 不授予组（全量替换语义）
+	GroupId     *int64                             `json:"group_id"`
+	PeriodCount int                                `json:"period_count"`
+	PeriodKind  PatchSubscriptionRequestPeriodKind `json:"period_kind"`
+	PriceUsd    float64                            `json:"price_usd"`
+}
+
+// PatchSubscriptionRequestPeriodKind defines model for PatchSubscriptionRequest.PeriodKind.
+type PatchSubscriptionRequestPeriodKind string
+
+// PostSubscriptionChangeRequest defines model for PostSubscriptionChangeRequest.
+type PostSubscriptionChangeRequest struct {
+	// TargetPlanId 目标套餐（仅升级：降级 / 余额不足 ⇒ 400）
+	TargetPlanId int64 `json:"target_plan_id"`
+}
+
+// PostSubscriptionGrantResponse defines model for PostSubscriptionGrantResponse.
+type PostSubscriptionGrantResponse struct {
+	// Cycle skipped ⇒ null；issued/already ⇒ 该槽的周期行
+	Cycle *SubscriptionCycle `json:"cycle"`
+
+	// Outcome issued = 本次发放；skipped = 整期已过/折算不足（已写 cycle_skipped）；already = 该槽已有周期行（幂等）
+	Outcome PostSubscriptionGrantResponseOutcome `json:"outcome"`
+}
+
+// PostSubscriptionGrantResponseOutcome issued = 本次发放；skipped = 整期已过/折算不足（已写 cycle_skipped）；already = 该槽已有周期行（幂等）
+type PostSubscriptionGrantResponseOutcome string
+
+// PostSubscriptionsRequest defines model for PostSubscriptionsRequest.
+type PostSubscriptionsRequest struct {
+	// AutoRenew 缺省 false
+	AutoRenew *bool `json:"auto_renew,omitempty"`
+	PlanId    int64 `json:"plan_id"`
+
+	// StartsAt 锚点时刻（RFC3339，**必填**；未来时刻 ⇒ pending 排期）。缺省/非法 ⇒ 400，**不默认 now**
+	StartsAt time.Time `json:"starts_at"`
+	UserId   int64     `json:"user_id"`
+}
+
 // PriceEntry defines model for PriceEntry.
 type PriceEntry struct {
 	CacheReadPerM *float64 `json:"CacheReadPerM"`
@@ -3568,6 +3700,253 @@ type StatsKindCapability struct {
 // StatsKindCapabilityStorages defines model for StatsKindCapability.Storages.
 type StatsKindCapabilityStorages string
 
+// Subscription defines model for Subscription.
+type Subscription struct {
+	AllowanceUsd float64 `json:"allowance_usd"`
+
+	// AnchorDay 锚点日（1..31；月末钳制用）
+	AnchorDay int `json:"anchor_day"`
+
+	// AutoRenew false = 不再续订（≠ canceled）
+	AutoRenew        bool       `json:"auto_renew"`
+	CanceledAt       *time.Time `json:"canceled_at"`
+	ConcurrencyFloor int        `json:"concurrency_floor"`
+	CreatedAt        time.Time  `json:"created_at"`
+	GraceDays        int        `json:"grace_days"`
+	GroupId          *int64     `json:"group_id"`
+	Id               int64      `json:"id"`
+	PeriodCount      int        `json:"period_count"`
+
+	// PeriodEnd 当前周期上界 B_{n+1}
+	PeriodEnd time.Time `json:"period_end"`
+
+	// PeriodKind 当前条款快照（与套餐现值可不同）
+	PeriodKind SubscriptionPeriodKind `json:"period_kind"`
+
+	// PeriodStart 当前周期下界 B_n
+	PeriodStart time.Time `json:"period_start"`
+
+	// PlanId 来源套餐 id（软删后仍可读；详情面另有 plan 对象）
+	PlanId int64 `json:"plan_id"`
+
+	// PriceUsd 成交锁定价（USD；D6 关时续费按它）
+	PriceUsd float64 `json:"price_usd"`
+
+	// Source purchase 走付款履约；admin 免单且到期免单续发
+	Source SubscriptionSource `json:"source"`
+
+	// StartedAt 锚点时刻（一旦写入永不改写）
+	StartedAt time.Time `json:"started_at"`
+
+	// Status 派生载体：pending = 排期未到（admin）或待支付（purchase）
+	Status    SubscriptionStatus `json:"status"`
+	UpdatedAt time.Time          `json:"updated_at"`
+	UserId    int64              `json:"user_id"`
+}
+
+// SubscriptionPeriodKind 当前条款快照（与套餐现值可不同）
+type SubscriptionPeriodKind string
+
+// SubscriptionSource purchase 走付款履约；admin 免单且到期免单续发
+type SubscriptionSource string
+
+// SubscriptionStatus 派生载体：pending = 排期未到（admin）或待支付（purchase）
+type SubscriptionStatus string
+
+// SubscriptionCycle defines model for SubscriptionCycle.
+type SubscriptionCycle struct {
+	AllowanceUsd float64 `json:"allowance_usd"`
+
+	// ChangeKind null = 整周期正常发放
+	ChangeKind *SubscriptionCycleChangeKind `json:"change_kind"`
+
+	// ChargedAmountUsd 本期实收（USD；免单 = 0）
+	ChargedAmountUsd float64                       `json:"charged_amount_usd"`
+	CloseReason      *SubscriptionCycleCloseReason `json:"close_reason"`
+	ConcurrencyFloor int                           `json:"concurrency_floor"`
+
+	// CreditDiscountUsd 升级时旧授信未用余额的抵扣（USD）
+	CreditDiscountUsd float64 `json:"credit_discount_usd"`
+
+	// CycleIndex 周期槽号（发放幂等闸门的一部分；0 = 首期）
+	CycleIndex int `json:"cycle_index"`
+	GraceDays  int `json:"grace_days"`
+
+	// GrantTempBalanceId 授信行 id（0 额周期 = null）
+	GrantTempBalanceId *int64 `json:"grant_temp_balance_id"`
+
+	// GrantedAmountUsd 本期实际发放额度（USD；按 proration_bp 折算后）
+	GrantedAmountUsd float64   `json:"granted_amount_usd"`
+	GroupId          *int64    `json:"group_id"`
+	Id               int64     `json:"id"`
+	IssuedAt         time.Time `json:"issued_at"`
+
+	// OrderId 本期付款单（null = 管理员补发/免单续发）
+	OrderId     *int64                      `json:"order_id"`
+	PeriodCount int                         `json:"period_count"`
+	PeriodEnd   time.Time                   `json:"period_end"`
+	PeriodKind  SubscriptionCyclePeriodKind `json:"period_kind"`
+	PeriodStart time.Time                   `json:"period_start"`
+	PlanId      int64                       `json:"plan_id"`
+
+	// PriceUsd 本期条款快照价（USD）
+	PriceUsd float64 `json:"price_usd"`
+
+	// ProrationBp 折算万分数（10000 = 整周期）
+	ProrationBp int `json:"proration_bp"`
+
+	// Segment 段号（0 = 首发，1.. = 周期内升级段）
+	Segment int `json:"segment"`
+
+	// SettledAt 收口时刻（与 close_reason 同生同灭）
+	SettledAt      *time.Time `json:"settled_at"`
+	SubscriptionId int64      `json:"subscription_id"`
+
+	// UnusedAmountUsd 收口那一刻的未用余额（USD；只做报表，不结转）
+	UnusedAmountUsd float64 `json:"unused_amount_usd"`
+}
+
+// SubscriptionCycleChangeKind null = 整周期正常发放
+type SubscriptionCycleChangeKind string
+
+// SubscriptionCycleCloseReason defines model for SubscriptionCycle.CloseReason.
+type SubscriptionCycleCloseReason string
+
+// SubscriptionCyclePeriodKind defines model for SubscriptionCycle.PeriodKind.
+type SubscriptionCyclePeriodKind string
+
+// SubscriptionDetail defines model for SubscriptionDetail.
+type SubscriptionDetail struct {
+	Cycles []SubscriptionCycle `json:"cycles"`
+	Events []SubscriptionEvent `json:"events"`
+
+	// Grant 当前未收口周期的授信（无未收口周期 / 0 额周期 = null）
+	Grant *SubscriptionGrant `json:"grant"`
+
+	// Plan 套餐目录行（软删仍返回；行缺失 = null，存量订阅按已记录条款继续）
+	Plan         *SubscriptionPlan `json:"plan"`
+	Subscription Subscription      `json:"subscription"`
+}
+
+// SubscriptionEvent defines model for SubscriptionEvent.
+type SubscriptionEvent struct {
+	// Action 开放词表，**刻意不加 enum**（照 CustomPage.Icon 先例：新增事件名不应让旧前端编译失败）
+	Action string `json:"action"`
+
+	// ActorId 操作者 id（worker/系统 = 0）
+	ActorId   int64                      `json:"actor_id"`
+	ActorKind SubscriptionEventActorKind `json:"actor_kind"`
+	CreatedAt time.Time                  `json:"created_at"`
+
+	// CycleIndex 关联槽号（整单事件 = null）
+	CycleIndex *int `json:"cycle_index"`
+
+	// Detail 审计旁注（旧/新额度、plan id、原因）；不含邮箱与凭据
+	Detail *map[string]interface{} `json:"detail"`
+	Id     int64                   `json:"id"`
+}
+
+// SubscriptionEventActorKind defines model for SubscriptionEvent.ActorKind.
+type SubscriptionEventActorKind string
+
+// SubscriptionGrant defines model for SubscriptionGrant.
+type SubscriptionGrant struct {
+	// AmountUsd 授信余额（USD）
+	AmountUsd float64 `json:"amount_usd"`
+
+	// ExpiresAt 授信到期（周期末；永久额度 = null）
+	ExpiresAt *time.Time `json:"expires_at"`
+
+	// TempBalanceId 授信行 id（temp_balances.id）
+	TempBalanceId int64 `json:"temp_balance_id"`
+}
+
+// SubscriptionList defines model for SubscriptionList.
+type SubscriptionList struct {
+	Items []Subscription `json:"items"`
+	Total int64          `json:"total"`
+}
+
+// SubscriptionPlan defines model for SubscriptionPlan.
+type SubscriptionPlan struct {
+	// AllowanceUsd 每周期授信（USD；0 = 纯权益套餐）
+	AllowanceUsd float64 `json:"allowance_usd"`
+
+	// ConcurrencyFloor 用户并发下限（0 = 不改）
+	ConcurrencyFloor int       `json:"concurrency_floor"`
+	CreatedAt        time.Time `json:"created_at"`
+
+	// DeletedAt 软删时间（只软删：历史订阅的 plan_id 仍指向本行）
+	DeletedAt   *time.Time `json:"deleted_at"`
+	Description string     `json:"description"`
+	Enabled     bool       `json:"enabled"`
+
+	// GraceDays 自动续费失败的宽限天数（0..30）
+	GraceDays int `json:"grace_days"`
+
+	// GroupId 订阅期授予的组（null = 不授予）
+	GroupId     *int64 `json:"group_id"`
+	Id          int64  `json:"id"`
+	Name        string `json:"name"`
+	PeriodCount int    `json:"period_count"`
+
+	// PeriodKind 周期单位（days 1..365 / months 1..36）
+	PeriodKind SubscriptionPlanPeriodKind `json:"period_kind"`
+
+	// PriceUsd 每周期价（USD）。price_usd=0 可建纯权益套餐，但 checkout 会 400（支付面不允许 0 元单）
+	PriceUsd float64 `json:"price_usd"`
+
+	// RenewAtCurrentPrice D6：续费用套餐现价（true）还是订阅成交锁定价（false）
+	RenewAtCurrentPrice bool      `json:"renew_at_current_price"`
+	Sort                int       `json:"sort"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// SubscriptionPlanPeriodKind 周期单位（days 1..365 / months 1..36）
+type SubscriptionPlanPeriodKind string
+
+// SubscriptionPlanInput defines model for SubscriptionPlanInput.
+type SubscriptionPlanInput struct {
+	// AllowanceUsd 每周期授信（USD）
+	AllowanceUsd float64 `json:"allowance_usd"`
+
+	// ConcurrencyFloor 0 = 不改用户并发
+	ConcurrencyFloor int `json:"concurrency_floor"`
+
+	// Description 缺省 = 空串（PUT 是整体替换）
+	Description *string `json:"description,omitempty"`
+	Enabled     bool    `json:"enabled"`
+
+	// GraceDays 0..30（越界 ⇒ 400）
+	GraceDays int `json:"grace_days"`
+
+	// GroupId 缺省/null = 不授予组
+	GroupId *int64 `json:"group_id"`
+
+	// Name 套餐名（唯一；冲突 ⇒ 409）
+	Name string `json:"name"`
+
+	// PeriodCount days 1..365 / months 1..36
+	PeriodCount int                             `json:"period_count"`
+	PeriodKind  SubscriptionPlanInputPeriodKind `json:"period_kind"`
+
+	// PriceUsd 每周期价（USD；上界 $10,000,000 = 1e16 单位）
+	PriceUsd float64 `json:"price_usd"`
+
+	// RenewAtCurrentPrice D6 续费定价开关（管理面开它必须弹确认框）
+	RenewAtCurrentPrice bool `json:"renew_at_current_price"`
+	Sort                int  `json:"sort"`
+}
+
+// SubscriptionPlanInputPeriodKind defines model for SubscriptionPlanInput.PeriodKind.
+type SubscriptionPlanInputPeriodKind string
+
+// SubscriptionPlanList defines model for SubscriptionPlanList.
+type SubscriptionPlanList struct {
+	Items []SubscriptionPlan `json:"items"`
+	Total int64              `json:"total"`
+}
+
 // SupplierBalance defines model for SupplierBalance.
 type SupplierBalance struct {
 	Available         int64      `json:"available"`
@@ -4475,6 +4854,42 @@ type GetStatsTTFTParams struct {
 // GetStatsTTFTParamsEntity defines parameters for GetStatsTTFT.
 type GetStatsTTFTParamsEntity string
 
+// GetSubscriptionPlansParams defines parameters for GetSubscriptionPlans.
+type GetSubscriptionPlansParams struct {
+	Page     *int `form:"page,omitempty" json:"page,omitempty"`
+	PageSize *int `form:"page_size,omitempty" json:"page_size,omitempty"`
+
+	// Enabled 启停过滤（三态：缺省 = 不过滤）
+	Enabled *bool `form:"enabled,omitempty" json:"enabled,omitempty"`
+
+	// IncludeDeleted 是否含软删行（缺省 true）
+	IncludeDeleted *bool `form:"include_deleted,omitempty" json:"include_deleted,omitempty"`
+
+	// Search 名称模糊匹配（大小写不敏感）
+	Search *string `form:"search,omitempty" json:"search,omitempty"`
+}
+
+// GetSubscriptionsParams defines parameters for GetSubscriptions.
+type GetSubscriptionsParams struct {
+	Page     *int `form:"page,omitempty" json:"page,omitempty"`
+	PageSize *int `form:"page_size,omitempty" json:"page_size,omitempty"`
+
+	// UserId 按用户过滤（0/缺省 = 全部）
+	UserId *int64 `form:"user_id,omitempty" json:"user_id,omitempty"`
+
+	// Status 状态精确过滤（未知值 ⇒ 400）
+	Status *GetSubscriptionsParamsStatus `form:"status,omitempty" json:"status,omitempty"`
+
+	// CreatedFrom 创建时间下界（含，RFC3339）
+	CreatedFrom *time.Time `form:"created_from,omitempty" json:"created_from,omitempty"`
+
+	// CreatedTo 创建时间上界（含，RFC3339）
+	CreatedTo *time.Time `form:"created_to,omitempty" json:"created_to,omitempty"`
+}
+
+// GetSubscriptionsParamsStatus defines parameters for GetSubscriptions.
+type GetSubscriptionsParamsStatus string
+
 // GetAdminSupplierBalancesParams defines parameters for GetAdminSupplierBalances.
 type GetAdminSupplierBalancesParams struct {
 	Limit  *int `form:"limit,omitempty" json:"limit,omitempty"`
@@ -4700,6 +5115,24 @@ type UpdateRuleJSONRequestBody = RulePatch
 
 // PutAdminSettingsJSONRequestBody defines body for PutAdminSettings for application/json ContentType.
 type PutAdminSettingsJSONRequestBody = SettingUpdate
+
+// PostSubscriptionPlansJSONRequestBody defines body for PostSubscriptionPlans for application/json ContentType.
+type PostSubscriptionPlansJSONRequestBody = SubscriptionPlanInput
+
+// PutSubscriptionPlanJSONRequestBody defines body for PutSubscriptionPlan for application/json ContentType.
+type PutSubscriptionPlanJSONRequestBody = SubscriptionPlanInput
+
+// PostSubscriptionsJSONRequestBody defines body for PostSubscriptions for application/json ContentType.
+type PostSubscriptionsJSONRequestBody = PostSubscriptionsRequest
+
+// PatchSubscriptionJSONRequestBody defines body for PatchSubscription for application/json ContentType.
+type PatchSubscriptionJSONRequestBody = PatchSubscriptionRequest
+
+// PostSubscriptionChangeJSONRequestBody defines body for PostSubscriptionChange for application/json ContentType.
+type PostSubscriptionChangeJSONRequestBody = PostSubscriptionChangeRequest
+
+// PatchSubscriptionCycleJSONRequestBody defines body for PatchSubscriptionCycle for application/json ContentType.
+type PatchSubscriptionCycleJSONRequestBody = PatchSubscriptionCycleRequest
 
 // PatchAdminSupplierBalancesUidJSONRequestBody defines body for PatchAdminSupplierBalancesUid for application/json ContentType.
 type PatchAdminSupplierBalancesUidJSONRequestBody = SupplierBalancePatchBody
@@ -5066,6 +5499,48 @@ type ServerInterface interface {
 	// TTFT 聚合（sketch 或 exact）
 	// (GET /stats/ttft)
 	GetStatsTTFT(w http.ResponseWriter, r *http.Request, params GetStatsTTFTParams)
+	// 套餐目录列表（含停用；include_deleted 缺省 true——管理面要能恢复/排错）
+	// (GET /subscription-plans)
+	GetSubscriptionPlans(w http.ResponseWriter, r *http.Request, params GetSubscriptionPlansParams)
+	// 建套餐（name 唯一冲突 ⇒ 409；周期/金额越界 ⇒ 400）
+	// (POST /subscription-plans)
+	PostSubscriptionPlans(w http.ResponseWriter, r *http.Request)
+	// 软删套餐（无硬删入口：四表的 plan_id 是 NO ACTION 外键；缺失 ⇒ 404）
+	// (DELETE /subscription-plans/{id})
+	DeleteSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64)
+	// 套餐详情（含软删行：存量订阅的 plan_id 仍指向它；缺失 ⇒ 404）
+	// (GET /subscription-plans/{id})
+	GetSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64)
+	// 改套餐（整体替换可变列；软删行不许改 ⇒ 400；name 冲突 ⇒ 409）
+	// (PUT /subscription-plans/{id})
+	PutSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64)
+	// 订阅列表（用户/状态/创建时间窗；total 与行集同条件）
+	// (GET /subscriptions)
+	GetSubscriptions(w http.ResponseWriter, r *http.Request, params GetSubscriptionsParams)
+	// 后台开通订阅（source=admin、免单无订单；starts_at 可排期到将来 ⇒ pending）
+	// (POST /subscriptions)
+	PostSubscriptions(w http.ResponseWriter, r *http.Request)
+	// 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额；缺失 ⇒ 404）
+	// (GET /subscriptions/{id})
+	GetSubscription(w http.ResponseWriter, r *http.Request, id int64)
+	// 改条款（七字段全量替换，影响后续每期；不改当前周期与授信；缺失 ⇒ 404）
+	// (PATCH /subscriptions/{id})
+	PatchSubscription(w http.ResponseWriter, r *http.Request, id int64)
+	// 立即终止（= 吊销的别名：调 RevokeSubscription；幂等；缺失 ⇒ 404）
+	// (POST /subscriptions/{id}/cancel)
+	PostSubscriptionCancel(w http.ResponseWriter, r *http.Request, id int64)
+	// 升级到目标套餐（仅升级：降级 / 余额不足 ⇒ 400；非 active 或不在期内 ⇒ 409）
+	// (POST /subscriptions/{id}/change)
+	PostSubscriptionChange(w http.ResponseWriter, r *http.Request, id int64)
+	// 改本期额度（只改这一期的授信行与周期行；不动条款；已收口/0 额周期 ⇒ 409）
+	// (PATCH /subscriptions/{id}/cycles/{n})
+	PatchSubscriptionCycle(w http.ResponseWriter, r *http.Request, id int64, n int)
+	// 补发一个周期（幂等；时机不合 ⇒ 409；skipped ⇒ cycle null 且已写 cycle_skipped）
+	// (POST /subscriptions/{id}/grant)
+	PostSubscriptionGrant(w http.ResponseWriter, r *http.Request, id int64)
+	// 吊销（与 cancel 同一动作的两个端点别名；幂等；缺失 ⇒ 404）
+	// (POST /subscriptions/{id}/revoke)
+	PostSubscriptionRevoke(w http.ResponseWriter, r *http.Request, id int64)
 	// 余额列表（含最晚 available_at / bucket_rows）
 	// (GET /supplier/balances)
 	GetAdminSupplierBalances(w http.ResponseWriter, r *http.Request, params GetAdminSupplierBalancesParams)
@@ -5780,6 +6255,90 @@ func (_ Unimplemented) GetStatsTrend(w http.ResponseWriter, r *http.Request, par
 // TTFT 聚合（sketch 或 exact）
 // (GET /stats/ttft)
 func (_ Unimplemented) GetStatsTTFT(w http.ResponseWriter, r *http.Request, params GetStatsTTFTParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 套餐目录列表（含停用；include_deleted 缺省 true——管理面要能恢复/排错）
+// (GET /subscription-plans)
+func (_ Unimplemented) GetSubscriptionPlans(w http.ResponseWriter, r *http.Request, params GetSubscriptionPlansParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 建套餐（name 唯一冲突 ⇒ 409；周期/金额越界 ⇒ 400）
+// (POST /subscription-plans)
+func (_ Unimplemented) PostSubscriptionPlans(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 软删套餐（无硬删入口：四表的 plan_id 是 NO ACTION 外键；缺失 ⇒ 404）
+// (DELETE /subscription-plans/{id})
+func (_ Unimplemented) DeleteSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 套餐详情（含软删行：存量订阅的 plan_id 仍指向它；缺失 ⇒ 404）
+// (GET /subscription-plans/{id})
+func (_ Unimplemented) GetSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 改套餐（整体替换可变列；软删行不许改 ⇒ 400；name 冲突 ⇒ 409）
+// (PUT /subscription-plans/{id})
+func (_ Unimplemented) PutSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 订阅列表（用户/状态/创建时间窗；total 与行集同条件）
+// (GET /subscriptions)
+func (_ Unimplemented) GetSubscriptions(w http.ResponseWriter, r *http.Request, params GetSubscriptionsParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 后台开通订阅（source=admin、免单无订单；starts_at 可排期到将来 ⇒ pending）
+// (POST /subscriptions)
+func (_ Unimplemented) PostSubscriptions(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额；缺失 ⇒ 404）
+// (GET /subscriptions/{id})
+func (_ Unimplemented) GetSubscription(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 改条款（七字段全量替换，影响后续每期；不改当前周期与授信；缺失 ⇒ 404）
+// (PATCH /subscriptions/{id})
+func (_ Unimplemented) PatchSubscription(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 立即终止（= 吊销的别名：调 RevokeSubscription；幂等；缺失 ⇒ 404）
+// (POST /subscriptions/{id}/cancel)
+func (_ Unimplemented) PostSubscriptionCancel(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 升级到目标套餐（仅升级：降级 / 余额不足 ⇒ 400；非 active 或不在期内 ⇒ 409）
+// (POST /subscriptions/{id}/change)
+func (_ Unimplemented) PostSubscriptionChange(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 改本期额度（只改这一期的授信行与周期行；不动条款；已收口/0 额周期 ⇒ 409）
+// (PATCH /subscriptions/{id}/cycles/{n})
+func (_ Unimplemented) PatchSubscriptionCycle(w http.ResponseWriter, r *http.Request, id int64, n int) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 补发一个周期（幂等；时机不合 ⇒ 409；skipped ⇒ cycle null 且已写 cycle_skipped）
+// (POST /subscriptions/{id}/grant)
+func (_ Unimplemented) PostSubscriptionGrant(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 吊销（与 cancel 同一动作的两个端点别名；幂等；缺失 ⇒ 404）
+// (POST /subscriptions/{id}/revoke)
+func (_ Unimplemented) PostSubscriptionRevoke(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -9477,6 +10036,419 @@ func (siw *ServerInterfaceWrapper) GetStatsTTFT(w http.ResponseWriter, r *http.R
 	handler.ServeHTTP(w, r)
 }
 
+// GetSubscriptionPlans operation middleware
+func (siw *ServerInterfaceWrapper) GetSubscriptionPlans(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetSubscriptionPlansParams
+
+	// ------------- Optional query parameter "page" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "page", r.URL.Query(), &params.Page)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "page_size" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "page_size", r.URL.Query(), &params.PageSize)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page_size", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "enabled" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "enabled", r.URL.Query(), &params.Enabled)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "enabled", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "include_deleted" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "include_deleted", r.URL.Query(), &params.IncludeDeleted)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "include_deleted", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "search" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "search", r.URL.Query(), &params.Search)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "search", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetSubscriptionPlans(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostSubscriptionPlans operation middleware
+func (siw *ServerInterfaceWrapper) PostSubscriptionPlans(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostSubscriptionPlans(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// DeleteSubscriptionPlan operation middleware
+func (siw *ServerInterfaceWrapper) DeleteSubscriptionPlan(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DeleteSubscriptionPlan(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetSubscriptionPlan operation middleware
+func (siw *ServerInterfaceWrapper) GetSubscriptionPlan(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetSubscriptionPlan(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PutSubscriptionPlan operation middleware
+func (siw *ServerInterfaceWrapper) PutSubscriptionPlan(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PutSubscriptionPlan(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetSubscriptions operation middleware
+func (siw *ServerInterfaceWrapper) GetSubscriptions(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetSubscriptionsParams
+
+	// ------------- Optional query parameter "page" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "page", r.URL.Query(), &params.Page)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "page_size" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "page_size", r.URL.Query(), &params.PageSize)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page_size", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "user_id" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "user_id", r.URL.Query(), &params.UserId)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "user_id", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "status" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "status", r.URL.Query(), &params.Status)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "status", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "created_from" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "created_from", r.URL.Query(), &params.CreatedFrom)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "created_from", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "created_to" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "created_to", r.URL.Query(), &params.CreatedTo)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "created_to", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetSubscriptions(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostSubscriptions operation middleware
+func (siw *ServerInterfaceWrapper) PostSubscriptions(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostSubscriptions(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetSubscription operation middleware
+func (siw *ServerInterfaceWrapper) GetSubscription(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetSubscription(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PatchSubscription operation middleware
+func (siw *ServerInterfaceWrapper) PatchSubscription(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PatchSubscription(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostSubscriptionCancel operation middleware
+func (siw *ServerInterfaceWrapper) PostSubscriptionCancel(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostSubscriptionCancel(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostSubscriptionChange operation middleware
+func (siw *ServerInterfaceWrapper) PostSubscriptionChange(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostSubscriptionChange(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PatchSubscriptionCycle operation middleware
+func (siw *ServerInterfaceWrapper) PatchSubscriptionCycle(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "n" -------------
+	var n int
+
+	err = runtime.BindStyledParameterWithOptions("simple", "n", chi.URLParam(r, "n"), &n, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "n", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PatchSubscriptionCycle(w, r, id, n)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostSubscriptionGrant operation middleware
+func (siw *ServerInterfaceWrapper) PostSubscriptionGrant(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostSubscriptionGrant(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostSubscriptionRevoke operation middleware
+func (siw *ServerInterfaceWrapper) PostSubscriptionRevoke(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostSubscriptionRevoke(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetAdminSupplierBalances operation middleware
 func (siw *ServerInterfaceWrapper) GetAdminSupplierBalances(w http.ResponseWriter, r *http.Request) {
 
@@ -10845,6 +11817,48 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/stats/ttft", wrapper.GetStatsTTFT)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/subscription-plans", wrapper.GetSubscriptionPlans)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/subscription-plans", wrapper.PostSubscriptionPlans)
+	})
+	r.Group(func(r chi.Router) {
+		r.Delete(options.BaseURL+"/subscription-plans/{id}", wrapper.DeleteSubscriptionPlan)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/subscription-plans/{id}", wrapper.GetSubscriptionPlan)
+	})
+	r.Group(func(r chi.Router) {
+		r.Put(options.BaseURL+"/subscription-plans/{id}", wrapper.PutSubscriptionPlan)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/subscriptions", wrapper.GetSubscriptions)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/subscriptions", wrapper.PostSubscriptions)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/subscriptions/{id}", wrapper.GetSubscription)
+	})
+	r.Group(func(r chi.Router) {
+		r.Patch(options.BaseURL+"/subscriptions/{id}", wrapper.PatchSubscription)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/subscriptions/{id}/cancel", wrapper.PostSubscriptionCancel)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/subscriptions/{id}/change", wrapper.PostSubscriptionChange)
+	})
+	r.Group(func(r chi.Router) {
+		r.Patch(options.BaseURL+"/subscriptions/{id}/cycles/{n}", wrapper.PatchSubscriptionCycle)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/subscriptions/{id}/grant", wrapper.PostSubscriptionGrant)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/subscriptions/{id}/revoke", wrapper.PostSubscriptionRevoke)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/supplier/balances", wrapper.GetAdminSupplierBalances)

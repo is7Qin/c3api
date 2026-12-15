@@ -1499,6 +1499,180 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/subscription-plans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 套餐目录列表（含停用；include_deleted 缺省 true——管理面要能恢复/排错） */
+        get: operations["GetSubscriptionPlans"];
+        put?: never;
+        /** 建套餐（name 唯一冲突 ⇒ 409；周期/金额越界 ⇒ 400） */
+        post: operations["PostSubscriptionPlans"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/subscription-plans/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 套餐详情（含软删行：存量订阅的 plan_id 仍指向它；缺失 ⇒ 404） */
+        get: operations["GetSubscriptionPlan"];
+        /** 改套餐（整体替换可变列；软删行不许改 ⇒ 400；name 冲突 ⇒ 409） */
+        put: operations["PutSubscriptionPlan"];
+        post?: never;
+        /** 软删套餐（无硬删入口：四表的 plan_id 是 NO ACTION 外键；缺失 ⇒ 404） */
+        delete: operations["DeleteSubscriptionPlan"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 订阅列表（用户/状态/创建时间窗；total 与行集同条件） */
+        get: operations["GetSubscriptions"];
+        put?: never;
+        /** 后台开通订阅（source=admin、免单无订单；starts_at 可排期到将来 ⇒ pending） */
+        post: operations["PostSubscriptions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/subscriptions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /** 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额；缺失 ⇒ 404） */
+        get: operations["GetSubscription"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** 改条款（七字段全量替换，影响后续每期；不改当前周期与授信；缺失 ⇒ 404） */
+        patch: operations["PatchSubscription"];
+        trace?: never;
+    };
+    "/subscriptions/{id}/cycles/{n}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+                /** @description 周期槽号（cycle_index；0 = 首期） */
+                n: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** 改本期额度（只改这一期的授信行与周期行；不动条款；已收口/0 额周期 ⇒ 409） */
+        patch: operations["PatchSubscriptionCycle"];
+        trace?: never;
+    };
+    "/subscriptions/{id}/grant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 补发一个周期（幂等；时机不合 ⇒ 409；skipped ⇒ cycle null 且已写 cycle_skipped） */
+        post: operations["PostSubscriptionGrant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/subscriptions/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 立即终止（= 吊销的别名：调 RevokeSubscription；幂等；缺失 ⇒ 404） */
+        post: operations["PostSubscriptionCancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/subscriptions/{id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 吊销（与 cancel 同一动作的两个端点别名；幂等；缺失 ⇒ 404） */
+        post: operations["PostSubscriptionRevoke"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/subscriptions/{id}/change": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 升级到目标套餐（仅升级：降级 / 余额不足 ⇒ 400；非 active 或不在期内 ⇒ 409） */
+        post: operations["PostSubscriptionChange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/user/auth/register": {
         parameters: {
             query?: never;
@@ -2340,6 +2514,76 @@ export interface paths {
          * @description 与 accept 同形：`id` 与 `token` 恰好一个（都缺或都给 ⇒ 400），id 分支只做无锁定位， 收件人判据是同一个 `orgInviteRecipient`（decline 不授权、不建成员行，但「拒掉别人 邮箱的邀请」是大小写变体账号可用的 griefing，故必须与 accept 一样 fail-closed）。
          */
         post: operations["PostUserMeInvitationsDecline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/subscription-plans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 可售套餐（仅 enabled 且未软删；订阅总开关关闭 ⇒ 503） */
+        get: operations["GetUserSubscriptionPlans"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400） */
+        get: operations["GetUserSubscriptions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/subscriptions/checkout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、支付未启用 ⇒ 503） */
+        post: operations["PostUserSubscriptionCheckout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/subscriptions/{id}/auto-renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409） */
+        post: operations["PostUserSubscriptionAutoRenew"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3978,6 +4222,8 @@ export interface components {
             supplier: boolean;
             /** @description 支付网关（运行时设置 payment.enabled，读设置快照，改动即时生效）。false 时控制台隐藏支付账户、支付订单与钱包；回调/查单/关单照常 */
             payment: boolean;
+            /** @description 订阅制（运行时设置 subscription.enabled，读设置快照，即时生效）。false 时用户面订阅端点 503、控制台隐藏入口；管理面订阅端点不受限 */
+            subscription: boolean;
         };
         CustomPage: {
             ID: string;
@@ -8169,6 +8415,375 @@ export interface components {
         MyInvitationDeclineResult: {
             org_name: string;
         };
+        SubscriptionPlan: {
+            /** Format: int64 */
+            id: number;
+            name: string;
+            description: string;
+            /**
+             * @description 周期单位（days 1..365 / months 1..36）
+             * @enum {string}
+             */
+            period_kind: "days" | "months";
+            period_count: number;
+            /**
+             * Format: double
+             * @description 每周期价（USD）。price_usd=0 可建纯权益套餐，但 checkout 会 400（支付面不允许 0 元单）
+             */
+            price_usd: number;
+            /**
+             * Format: double
+             * @description 每周期授信（USD；0 = 纯权益套餐）
+             */
+            allowance_usd: number;
+            /** @description D6：续费用套餐现价（true）还是订阅成交锁定价（false） */
+            renew_at_current_price: boolean;
+            /**
+             * Format: int64
+             * @description 订阅期授予的组（null = 不授予）
+             */
+            group_id: number | null;
+            /** @description 用户并发下限（0 = 不改） */
+            concurrency_floor: number;
+            /** @description 自动续费失败的宽限天数（0..30） */
+            grace_days: number;
+            enabled: boolean;
+            sort: number;
+            /**
+             * Format: date-time
+             * @description 软删时间（只软删：历史订阅的 plan_id 仍指向本行）
+             */
+            deleted_at: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        SubscriptionPlanInput: {
+            /** @description 套餐名（唯一；冲突 ⇒ 409） */
+            name: string;
+            /** @description 缺省 = 空串（PUT 是整体替换） */
+            description?: string;
+            /** @enum {string} */
+            period_kind: "days" | "months";
+            /** @description days 1..365 / months 1..36 */
+            period_count: number;
+            /**
+             * Format: double
+             * @description 每周期价（USD；上界 $10,000,000 = 1e16 单位）
+             */
+            price_usd: number;
+            /**
+             * Format: double
+             * @description 每周期授信（USD）
+             */
+            allowance_usd: number;
+            /** @description D6 续费定价开关（管理面开它必须弹确认框） */
+            renew_at_current_price: boolean;
+            /**
+             * Format: int64
+             * @description 缺省/null = 不授予组
+             */
+            group_id?: number | null;
+            /** @description 0 = 不改用户并发 */
+            concurrency_floor: number;
+            /** @description 0..30（越界 ⇒ 400） */
+            grace_days: number;
+            enabled: boolean;
+            sort: number;
+        };
+        Subscription: {
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            user_id: number;
+            /**
+             * Format: int64
+             * @description 来源套餐 id（软删后仍可读；详情面另有 plan 对象）
+             */
+            plan_id: number;
+            /**
+             * @description 当前条款快照（与套餐现值可不同）
+             * @enum {string}
+             */
+            period_kind: "days" | "months";
+            period_count: number;
+            /**
+             * Format: double
+             * @description 成交锁定价（USD；D6 关时续费按它）
+             */
+            price_usd: number;
+            /** Format: double */
+            allowance_usd: number;
+            /** Format: int64 */
+            group_id: number | null;
+            concurrency_floor: number;
+            grace_days: number;
+            /**
+             * @description 派生载体：pending = 排期未到（admin）或待支付（purchase）
+             * @enum {string}
+             */
+            status: "pending" | "active" | "grace" | "expired" | "canceled";
+            /**
+             * @description purchase 走付款履约；admin 免单且到期免单续发
+             * @enum {string}
+             */
+            source: "purchase" | "admin";
+            /**
+             * Format: date-time
+             * @description 锚点时刻（一旦写入永不改写）
+             */
+            started_at: string;
+            /**
+             * Format: date-time
+             * @description 当前周期下界 B_n
+             */
+            period_start: string;
+            /**
+             * Format: date-time
+             * @description 当前周期上界 B_{n+1}
+             */
+            period_end: string;
+            /** @description 锚点日（1..31；月末钳制用） */
+            anchor_day: number;
+            /** @description false = 不再续订（≠ canceled） */
+            auto_renew: boolean;
+            /** Format: date-time */
+            canceled_at: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        SubscriptionCycle: {
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            subscription_id: number;
+            /** @description 周期槽号（发放幂等闸门的一部分；0 = 首期） */
+            cycle_index: number;
+            /** @description 段号（0 = 首发，1.. = 周期内升级段） */
+            segment: number;
+            /** Format: int64 */
+            plan_id: number;
+            /** @enum {string} */
+            period_kind: "days" | "months";
+            period_count: number;
+            /**
+             * Format: double
+             * @description 本期条款快照价（USD）
+             */
+            price_usd: number;
+            /** Format: double */
+            allowance_usd: number;
+            /**
+             * Format: double
+             * @description 本期实际发放额度（USD；按 proration_bp 折算后）
+             */
+            granted_amount_usd: number;
+            /** @description 折算万分数（10000 = 整周期） */
+            proration_bp: number;
+            /**
+             * Format: double
+             * @description 本期实收（USD；免单 = 0）
+             */
+            charged_amount_usd: number;
+            /**
+             * Format: double
+             * @description 升级时旧授信未用余额的抵扣（USD）
+             */
+            credit_discount_usd: number;
+            /**
+             * @description null = 整周期正常发放
+             * @enum {string|null}
+             */
+            change_kind: "initial_partial" | "upgrade" | null;
+            /**
+             * Format: double
+             * @description 收口那一刻的未用余额（USD；只做报表，不结转）
+             */
+            unused_amount_usd: number;
+            /** Format: int64 */
+            group_id: number | null;
+            concurrency_floor: number;
+            grace_days: number;
+            /**
+             * Format: int64
+             * @description 授信行 id（0 额周期 = null）
+             */
+            grant_temp_balance_id: number | null;
+            /**
+             * Format: int64
+             * @description 本期付款单（null = 管理员补发/免单续发）
+             */
+            order_id: number | null;
+            /** Format: date-time */
+            period_start: string;
+            /** Format: date-time */
+            period_end: string;
+            /** Format: date-time */
+            issued_at: string;
+            /**
+             * Format: date-time
+             * @description 收口时刻（与 close_reason 同生同灭）
+             */
+            settled_at: string | null;
+            /** @enum {string|null} */
+            close_reason: "expire" | "revoke" | "upgrade" | null;
+        };
+        SubscriptionEvent: {
+            /** Format: int64 */
+            id: number;
+            /** @description 开放词表，**刻意不加 enum**（照 CustomPage.Icon 先例：新增事件名不应让旧前端编译失败） */
+            action: string;
+            /** @enum {string} */
+            actor_kind: "user" | "admin" | "worker";
+            /**
+             * Format: int64
+             * @description 操作者 id（worker/系统 = 0）
+             */
+            actor_id: number;
+            /** @description 关联槽号（整单事件 = null） */
+            cycle_index: number | null;
+            /** @description 审计旁注（旧/新额度、plan id、原因）；不含邮箱与凭据 */
+            detail: {
+                [key: string]: unknown;
+            } | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        SubscriptionGrant: {
+            /**
+             * Format: int64
+             * @description 授信行 id（temp_balances.id）
+             */
+            temp_balance_id: number;
+            /**
+             * Format: double
+             * @description 授信余额（USD）
+             */
+            amount_usd: number;
+            /**
+             * Format: date-time
+             * @description 授信到期（周期末；永久额度 = null）
+             */
+            expires_at: string | null;
+        };
+        SubscriptionDetail: {
+            subscription: components["schemas"]["Subscription"];
+            /** @description 套餐目录行（软删仍返回；行缺失 = null，存量订阅按已记录条款继续） */
+            plan: components["schemas"]["SubscriptionPlan"] | null;
+            cycles: components["schemas"]["SubscriptionCycle"][];
+            events: components["schemas"]["SubscriptionEvent"][];
+            /** @description 当前未收口周期的授信（无未收口周期 / 0 额周期 = null） */
+            grant: components["schemas"]["SubscriptionGrant"] | null;
+        };
+        /** @description 用户面「我的订阅」：不含 events/actor/detail 等运维面字段 */
+        UserSubscription: {
+            subscription: components["schemas"]["Subscription"];
+            cycles: components["schemas"]["SubscriptionCycle"][];
+            grant: components["schemas"]["SubscriptionGrant"] | null;
+        };
+        SubscriptionPlanList: {
+            items: components["schemas"]["SubscriptionPlan"][];
+            /** Format: int64 */
+            total: number;
+        };
+        SubscriptionList: {
+            items: components["schemas"]["Subscription"][];
+            /** Format: int64 */
+            total: number;
+        };
+        UserSubscriptionList: {
+            items: components["schemas"]["UserSubscription"][];
+            /** Format: int64 */
+            total: number;
+        };
+        PostSubscriptionsRequest: {
+            /** Format: int64 */
+            user_id: number;
+            /** Format: int64 */
+            plan_id: number;
+            /**
+             * Format: date-time
+             * @description 锚点时刻（RFC3339，**必填**；未来时刻 ⇒ pending 排期）。缺省/非法 ⇒ 400，**不默认 now**
+             */
+            starts_at: string;
+            /** @description 缺省 false */
+            auto_renew?: boolean;
+        };
+        /** @description 改条款：七字段**全量替换**（service 逐字段赋值 ⇒ 缺席即零值），不改当前周期与授信 */
+        PatchSubscriptionRequest: {
+            /** @enum {string} */
+            period_kind: "days" | "months";
+            period_count: number;
+            /** Format: double */
+            price_usd: number;
+            /** Format: double */
+            allowance_usd: number;
+            /**
+             * Format: int64
+             * @description null = 不授予组（全量替换语义）
+             */
+            group_id: number | null;
+            concurrency_floor: number;
+            grace_days: number;
+        };
+        PatchSubscriptionCycleRequest: {
+            /**
+             * Format: double
+             * @description 本期授信（USD；只改本期，下一期回到套餐值；调小不追缴）
+             */
+            granted_amount_usd: number;
+        };
+        PostSubscriptionChangeRequest: {
+            /**
+             * Format: int64
+             * @description 目标套餐（仅升级：降级 / 余额不足 ⇒ 400）
+             */
+            target_plan_id: number;
+        };
+        PostSubscriptionGrantResponse: {
+            /**
+             * @description issued = 本次发放；skipped = 整期已过/折算不足（已写 cycle_skipped）；already = 该槽已有周期行（幂等）
+             * @enum {string}
+             */
+            outcome: "issued" | "skipped" | "already";
+            /** @description skipped ⇒ null；issued/already ⇒ 该槽的周期行 */
+            cycle: components["schemas"]["SubscriptionCycle"] | null;
+        };
+        PostUserSubscriptionCheckoutRequest: {
+            /** Format: int64 */
+            plan_id: number;
+            /** @description 渠道别名（与充值单同一选路；未知 ⇒ 400，不可用 ⇒ 503） */
+            pay_type: string;
+        };
+        /** @description = 既有 CreateOrderResponse 同形 + subscription_id（三个金额/汇率字段保持 string 表示） */
+        PostUserSubscriptionCheckoutResponse: {
+            order_no: string;
+            /** @description 已签名的网关跳转 URL（GET） */
+            pay_url: string;
+            /** @description 本次下单冻结的上游账户 key */
+            account: string;
+            /** @description 入账 USD 金额（%d.%02d；与充值单同为 string，不经 float） */
+            amount_usd: string;
+            /** @description 实付金额（渠道币种 %d.%02d）——权威值，跳转前必须展示 */
+            pay_amount: string;
+            currency: string;
+            /** @description 汇率快照（%d.%06d） */
+            rate: string;
+            /** Format: date-time */
+            expires_at: string;
+            /**
+             * Format: int64
+             * @description 本单预付的 pending 订阅行 id（履约时转 active）
+             */
+            subscription_id: number;
+        };
+        PostUserSubscriptionAutoRenewRequest: {
+            /** @description true = 开自动续费；false = 不再续订（≠ 吊销） */
+            enabled: boolean;
+        };
     };
     responses: {
         /** @description 错误响应 */
@@ -10999,6 +11614,364 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    GetSubscriptionPlans: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+                /** @description 启停过滤（三态：缺省 = 不过滤） */
+                enabled?: boolean;
+                /** @description 是否含软删行（缺省 true） */
+                include_deleted?: boolean;
+                /** @description 名称模糊匹配（大小写不敏感） */
+                search?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 套餐列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionPlanList"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostSubscriptionPlans: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubscriptionPlanInput"];
+            };
+        };
+        responses: {
+            /** @description 新建的套餐 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionPlan"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetSubscriptionPlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 套餐 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionPlan"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PutSubscriptionPlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubscriptionPlanInput"];
+            };
+        };
+        responses: {
+            /** @description 更新后的套餐 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionPlan"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    DeleteSubscriptionPlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已软删（无 body） */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetSubscriptions: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+                /** @description 按用户过滤（0/缺省 = 全部） */
+                user_id?: number;
+                /** @description 状态精确过滤（未知值 ⇒ 400） */
+                status?: "pending" | "active" | "grace" | "expired" | "canceled";
+                /** @description 创建时间下界（含，RFC3339） */
+                created_from?: string;
+                /** @description 创建时间上界（含，RFC3339） */
+                created_to?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 订阅列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionList"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostSubscriptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PostSubscriptionsRequest"];
+            };
+        };
+        responses: {
+            /** @description 新建的订阅 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subscription"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetSubscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 订阅详情 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionDetail"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PatchSubscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchSubscriptionRequest"];
+            };
+        };
+        responses: {
+            /** @description 更新后的订阅 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subscription"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PatchSubscriptionCycle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+                /** @description 周期槽号（cycle_index；0 = 首期） */
+                n: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchSubscriptionCycleRequest"];
+            };
+        };
+        responses: {
+            /** @description 更新后的周期行 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionCycle"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostSubscriptionGrant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 发放结局（issued/skipped/already） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PostSubscriptionGrantResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostSubscriptionCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 终止后的订阅 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subscription"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostSubscriptionRevoke: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 吊销后的订阅 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subscription"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostSubscriptionChange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PostSubscriptionChangeRequest"];
+            };
+        };
+        responses: {
+            /** @description 升级后的订阅 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subscription"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     PostUserAuthRegister: {
         parameters: {
             query?: never;
@@ -12394,6 +13367,107 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MyInvitationDeclineResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserSubscriptionPlans: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 可售套餐列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionPlanList"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetUserSubscriptions: {
+        parameters: {
+            query?: {
+                page?: number;
+                /** @description 每页条数（默认 20、上限 20——每行要读周期历史与授信行，N+1 有界于 20；>20 ⇒ 400） */
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 我的订阅列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserSubscriptionList"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostUserSubscriptionCheckout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PostUserSubscriptionCheckoutRequest"];
+            };
+        };
+        responses: {
+            /** @description 订单已创建（pay_url 已签名；amount_usd/pay_amount/rate 与充值单同为 string 表示） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PostUserSubscriptionCheckoutResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    PostUserSubscriptionAutoRenew: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PostUserSubscriptionAutoRenewRequest"];
+            };
+        };
+        responses: {
+            /** @description 更新后的我的订阅（含周期历史与授信余额） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserSubscription"];
                 };
             };
             default: components["responses"]["Error"];

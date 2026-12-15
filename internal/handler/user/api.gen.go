@@ -151,6 +151,52 @@ const (
 	StatsKindCapabilityStoragesRaw  StatsKindCapabilityStorages = "raw"
 )
 
+// Defines values for SubscriptionPeriodKind.
+const (
+	SubscriptionPeriodKindDays   SubscriptionPeriodKind = "days"
+	SubscriptionPeriodKindMonths SubscriptionPeriodKind = "months"
+)
+
+// Defines values for SubscriptionSource.
+const (
+	SubscriptionSourceAdmin    SubscriptionSource = "admin"
+	SubscriptionSourcePurchase SubscriptionSource = "purchase"
+)
+
+// Defines values for SubscriptionStatus.
+const (
+	SubscriptionStatusActive   SubscriptionStatus = "active"
+	SubscriptionStatusCanceled SubscriptionStatus = "canceled"
+	SubscriptionStatusExpired  SubscriptionStatus = "expired"
+	SubscriptionStatusGrace    SubscriptionStatus = "grace"
+	SubscriptionStatusPending  SubscriptionStatus = "pending"
+)
+
+// Defines values for SubscriptionCycleChangeKind.
+const (
+	SubscriptionCycleChangeKindInitialPartial SubscriptionCycleChangeKind = "initial_partial"
+	SubscriptionCycleChangeKindUpgrade        SubscriptionCycleChangeKind = "upgrade"
+)
+
+// Defines values for SubscriptionCycleCloseReason.
+const (
+	SubscriptionCycleCloseReasonExpire  SubscriptionCycleCloseReason = "expire"
+	SubscriptionCycleCloseReasonRevoke  SubscriptionCycleCloseReason = "revoke"
+	SubscriptionCycleCloseReasonUpgrade SubscriptionCycleCloseReason = "upgrade"
+)
+
+// Defines values for SubscriptionCyclePeriodKind.
+const (
+	SubscriptionCyclePeriodKindDays   SubscriptionCyclePeriodKind = "days"
+	SubscriptionCyclePeriodKindMonths SubscriptionCyclePeriodKind = "months"
+)
+
+// Defines values for SubscriptionPlanPeriodKind.
+const (
+	Days   SubscriptionPlanPeriodKind = "days"
+	Months SubscriptionPlanPeriodKind = "months"
+)
+
 // Defines values for UserRole.
 const (
 	UserRolePlatformAdmin UserRole = "platform_admin"
@@ -160,8 +206,8 @@ const (
 
 // Defines values for UserStatus.
 const (
-	UserStatusActive   UserStatus = "active"
-	UserStatusDisabled UserStatus = "disabled"
+	Active   UserStatus = "active"
+	Disabled UserStatus = "disabled"
 )
 
 // Defines values for GetUserKeysParamsOrder.
@@ -399,6 +445,9 @@ type ErrorType string
 type Features struct {
 	// Payment 支付网关（运行时设置 payment.enabled，读设置快照，改动即时生效）。false 时控制台隐藏支付账户、支付订单与钱包；回调/查单/关单照常
 	Payment bool `json:"payment"`
+
+	// Subscription 订阅制（运行时设置 subscription.enabled，读设置快照，即时生效）。false 时用户面订阅端点 503、控制台隐藏入口；管理面订阅端点不受限
+	Subscription bool `json:"subscription"`
 
 	// Supplier 供应商功能（config supplier.enabled）。false 时 /api/user/supplier/* 未挂载
 	Supplier bool `json:"supplier"`
@@ -663,6 +712,43 @@ type PaymentMethod struct {
 	Rate string `json:"rate"`
 }
 
+// PostUserSubscriptionAutoRenewRequest defines model for PostUserSubscriptionAutoRenewRequest.
+type PostUserSubscriptionAutoRenewRequest struct {
+	// Enabled true = 开自动续费；false = 不再续订（≠ 吊销）
+	Enabled bool `json:"enabled"`
+}
+
+// PostUserSubscriptionCheckoutRequest defines model for PostUserSubscriptionCheckoutRequest.
+type PostUserSubscriptionCheckoutRequest struct {
+	// PayType 渠道别名（与充值单同一选路；未知 ⇒ 400，不可用 ⇒ 503）
+	PayType string `json:"pay_type"`
+	PlanId  int64  `json:"plan_id"`
+}
+
+// PostUserSubscriptionCheckoutResponse = 既有 CreateOrderResponse 同形 + subscription_id（三个金额/汇率字段保持 string 表示）
+type PostUserSubscriptionCheckoutResponse struct {
+	// Account 本次下单冻结的上游账户 key
+	Account string `json:"account"`
+
+	// AmountUsd 入账 USD 金额（%d.%02d；与充值单同为 string，不经 float）
+	AmountUsd string    `json:"amount_usd"`
+	Currency  string    `json:"currency"`
+	ExpiresAt time.Time `json:"expires_at"`
+	OrderNo   string    `json:"order_no"`
+
+	// PayAmount 实付金额（渠道币种 %d.%02d）——权威值，跳转前必须展示
+	PayAmount string `json:"pay_amount"`
+
+	// PayUrl 已签名的网关跳转 URL（GET）
+	PayUrl string `json:"pay_url"`
+
+	// Rate 汇率快照（%d.%06d）
+	Rate string `json:"rate"`
+
+	// SubscriptionId 本单预付的 pending 订阅行 id（履约时转 active）
+	SubscriptionId int64 `json:"subscription_id"`
+}
+
 // RedeemRequest defines model for RedeemRequest.
 type RedeemRequest struct {
 	Code string `json:"code"`
@@ -816,6 +902,177 @@ type StatsKindCapability struct {
 
 // StatsKindCapabilityStorages defines model for StatsKindCapability.Storages.
 type StatsKindCapabilityStorages string
+
+// Subscription defines model for Subscription.
+type Subscription struct {
+	AllowanceUsd float64 `json:"allowance_usd"`
+
+	// AnchorDay 锚点日（1..31；月末钳制用）
+	AnchorDay int `json:"anchor_day"`
+
+	// AutoRenew false = 不再续订（≠ canceled）
+	AutoRenew        bool       `json:"auto_renew"`
+	CanceledAt       *time.Time `json:"canceled_at"`
+	ConcurrencyFloor int        `json:"concurrency_floor"`
+	CreatedAt        time.Time  `json:"created_at"`
+	GraceDays        int        `json:"grace_days"`
+	GroupId          *int64     `json:"group_id"`
+	Id               int64      `json:"id"`
+	PeriodCount      int        `json:"period_count"`
+
+	// PeriodEnd 当前周期上界 B_{n+1}
+	PeriodEnd time.Time `json:"period_end"`
+
+	// PeriodKind 当前条款快照（与套餐现值可不同）
+	PeriodKind SubscriptionPeriodKind `json:"period_kind"`
+
+	// PeriodStart 当前周期下界 B_n
+	PeriodStart time.Time `json:"period_start"`
+
+	// PlanId 来源套餐 id（软删后仍可读；详情面另有 plan 对象）
+	PlanId int64 `json:"plan_id"`
+
+	// PriceUsd 成交锁定价（USD；D6 关时续费按它）
+	PriceUsd float64 `json:"price_usd"`
+
+	// Source purchase 走付款履约；admin 免单且到期免单续发
+	Source SubscriptionSource `json:"source"`
+
+	// StartedAt 锚点时刻（一旦写入永不改写）
+	StartedAt time.Time `json:"started_at"`
+
+	// Status 派生载体：pending = 排期未到（admin）或待支付（purchase）
+	Status    SubscriptionStatus `json:"status"`
+	UpdatedAt time.Time          `json:"updated_at"`
+	UserId    int64              `json:"user_id"`
+}
+
+// SubscriptionPeriodKind 当前条款快照（与套餐现值可不同）
+type SubscriptionPeriodKind string
+
+// SubscriptionSource purchase 走付款履约；admin 免单且到期免单续发
+type SubscriptionSource string
+
+// SubscriptionStatus 派生载体：pending = 排期未到（admin）或待支付（purchase）
+type SubscriptionStatus string
+
+// SubscriptionCycle defines model for SubscriptionCycle.
+type SubscriptionCycle struct {
+	AllowanceUsd float64 `json:"allowance_usd"`
+
+	// ChangeKind null = 整周期正常发放
+	ChangeKind *SubscriptionCycleChangeKind `json:"change_kind"`
+
+	// ChargedAmountUsd 本期实收（USD；免单 = 0）
+	ChargedAmountUsd float64                       `json:"charged_amount_usd"`
+	CloseReason      *SubscriptionCycleCloseReason `json:"close_reason"`
+	ConcurrencyFloor int                           `json:"concurrency_floor"`
+
+	// CreditDiscountUsd 升级时旧授信未用余额的抵扣（USD）
+	CreditDiscountUsd float64 `json:"credit_discount_usd"`
+
+	// CycleIndex 周期槽号（发放幂等闸门的一部分；0 = 首期）
+	CycleIndex int `json:"cycle_index"`
+	GraceDays  int `json:"grace_days"`
+
+	// GrantTempBalanceId 授信行 id（0 额周期 = null）
+	GrantTempBalanceId *int64 `json:"grant_temp_balance_id"`
+
+	// GrantedAmountUsd 本期实际发放额度（USD；按 proration_bp 折算后）
+	GrantedAmountUsd float64   `json:"granted_amount_usd"`
+	GroupId          *int64    `json:"group_id"`
+	Id               int64     `json:"id"`
+	IssuedAt         time.Time `json:"issued_at"`
+
+	// OrderId 本期付款单（null = 管理员补发/免单续发）
+	OrderId     *int64                      `json:"order_id"`
+	PeriodCount int                         `json:"period_count"`
+	PeriodEnd   time.Time                   `json:"period_end"`
+	PeriodKind  SubscriptionCyclePeriodKind `json:"period_kind"`
+	PeriodStart time.Time                   `json:"period_start"`
+	PlanId      int64                       `json:"plan_id"`
+
+	// PriceUsd 本期条款快照价（USD）
+	PriceUsd float64 `json:"price_usd"`
+
+	// ProrationBp 折算万分数（10000 = 整周期）
+	ProrationBp int `json:"proration_bp"`
+
+	// Segment 段号（0 = 首发，1.. = 周期内升级段）
+	Segment int `json:"segment"`
+
+	// SettledAt 收口时刻（与 close_reason 同生同灭）
+	SettledAt      *time.Time `json:"settled_at"`
+	SubscriptionId int64      `json:"subscription_id"`
+
+	// UnusedAmountUsd 收口那一刻的未用余额（USD；只做报表，不结转）
+	UnusedAmountUsd float64 `json:"unused_amount_usd"`
+}
+
+// SubscriptionCycleChangeKind null = 整周期正常发放
+type SubscriptionCycleChangeKind string
+
+// SubscriptionCycleCloseReason defines model for SubscriptionCycle.CloseReason.
+type SubscriptionCycleCloseReason string
+
+// SubscriptionCyclePeriodKind defines model for SubscriptionCycle.PeriodKind.
+type SubscriptionCyclePeriodKind string
+
+// SubscriptionGrant defines model for SubscriptionGrant.
+type SubscriptionGrant struct {
+	// AmountUsd 授信余额（USD）
+	AmountUsd float64 `json:"amount_usd"`
+
+	// ExpiresAt 授信到期（周期末；永久额度 = null）
+	ExpiresAt *time.Time `json:"expires_at"`
+
+	// TempBalanceId 授信行 id（temp_balances.id）
+	TempBalanceId int64 `json:"temp_balance_id"`
+}
+
+// SubscriptionPlan defines model for SubscriptionPlan.
+type SubscriptionPlan struct {
+	// AllowanceUsd 每周期授信（USD；0 = 纯权益套餐）
+	AllowanceUsd float64 `json:"allowance_usd"`
+
+	// ConcurrencyFloor 用户并发下限（0 = 不改）
+	ConcurrencyFloor int       `json:"concurrency_floor"`
+	CreatedAt        time.Time `json:"created_at"`
+
+	// DeletedAt 软删时间（只软删：历史订阅的 plan_id 仍指向本行）
+	DeletedAt   *time.Time `json:"deleted_at"`
+	Description string     `json:"description"`
+	Enabled     bool       `json:"enabled"`
+
+	// GraceDays 自动续费失败的宽限天数（0..30）
+	GraceDays int `json:"grace_days"`
+
+	// GroupId 订阅期授予的组（null = 不授予）
+	GroupId     *int64 `json:"group_id"`
+	Id          int64  `json:"id"`
+	Name        string `json:"name"`
+	PeriodCount int    `json:"period_count"`
+
+	// PeriodKind 周期单位（days 1..365 / months 1..36）
+	PeriodKind SubscriptionPlanPeriodKind `json:"period_kind"`
+
+	// PriceUsd 每周期价（USD）。price_usd=0 可建纯权益套餐，但 checkout 会 400（支付面不允许 0 元单）
+	PriceUsd float64 `json:"price_usd"`
+
+	// RenewAtCurrentPrice D6：续费用套餐现价（true）还是订阅成交锁定价（false）
+	RenewAtCurrentPrice bool      `json:"renew_at_current_price"`
+	Sort                int       `json:"sort"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// SubscriptionPlanPeriodKind 周期单位（days 1..365 / months 1..36）
+type SubscriptionPlanPeriodKind string
+
+// SubscriptionPlanList defines model for SubscriptionPlanList.
+type SubscriptionPlanList struct {
+	Items []SubscriptionPlan `json:"items"`
+	Total int64              `json:"total"`
+}
 
 // TempBalanceRow defines model for TempBalanceRow.
 type TempBalanceRow struct {
@@ -1056,6 +1313,19 @@ type UserRole string
 // UserStatus defines model for UserStatus.
 type UserStatus string
 
+// UserSubscription 用户面「我的订阅」：不含 events/actor/detail 等运维面字段
+type UserSubscription struct {
+	Cycles       []SubscriptionCycle `json:"cycles"`
+	Grant        *SubscriptionGrant  `json:"grant"`
+	Subscription Subscription        `json:"subscription"`
+}
+
+// UserSubscriptionList defines model for UserSubscriptionList.
+type UserSubscriptionList struct {
+	Items []UserSubscription `json:"items"`
+	Total int64              `json:"total"`
+}
+
 // UserUsageLog 用户面用量明细（= UsageLog 删 AccountID/TemplateID——用户无上游账号拓扑概念）
 type UserUsageLog struct {
 	// AboveHit 任一分量超 above 阈值命中分段
@@ -1267,6 +1537,20 @@ type GetUserStatsTTFTParams struct {
 	Timezone *StatsTimezone `form:"timezone,omitempty" json:"timezone,omitempty"`
 }
 
+// GetUserSubscriptionPlansParams defines parameters for GetUserSubscriptionPlans.
+type GetUserSubscriptionPlansParams struct {
+	Page     *int `form:"page,omitempty" json:"page,omitempty"`
+	PageSize *int `form:"page_size,omitempty" json:"page_size,omitempty"`
+}
+
+// GetUserSubscriptionsParams defines parameters for GetUserSubscriptions.
+type GetUserSubscriptionsParams struct {
+	Page *int `form:"page,omitempty" json:"page,omitempty"`
+
+	// PageSize 每页条数（默认 20、上限 20——每行要读周期历史与授信行，N+1 有界于 20；>20 ⇒ 400）
+	PageSize *int `form:"page_size,omitempty" json:"page_size,omitempty"`
+}
+
 // GetUserUsageLogsParams defines parameters for GetUserUsageLogs.
 type GetUserUsageLogsParams struct {
 	Limit     *int           `form:"limit,omitempty" json:"limit,omitempty"`
@@ -1327,6 +1611,12 @@ type PostUserOrdersJSONRequestBody = CreateOrderRequest
 
 // PostUserRedemptionsJSONRequestBody defines body for PostUserRedemptions for application/json ContentType.
 type PostUserRedemptionsJSONRequestBody = RedeemRequest
+
+// PostUserSubscriptionCheckoutJSONRequestBody defines body for PostUserSubscriptionCheckout for application/json ContentType.
+type PostUserSubscriptionCheckoutJSONRequestBody = PostUserSubscriptionCheckoutRequest
+
+// PostUserSubscriptionAutoRenewJSONRequestBody defines body for PostUserSubscriptionAutoRenew for application/json ContentType.
+type PostUserSubscriptionAutoRenewJSONRequestBody = PostUserSubscriptionAutoRenewRequest
 
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
@@ -1453,6 +1743,18 @@ type ServerInterface interface {
 	// 我的 TTFT 聚合（强制 user_id = 当前用户）
 	// (GET /api/user/stats/ttft)
 	GetUserStatsTTFT(w http.ResponseWriter, r *http.Request, params GetUserStatsTTFTParams)
+	// 可售套餐（仅 enabled 且未软删；订阅总开关关闭 ⇒ 503）
+	// (GET /api/user/subscription-plans)
+	GetUserSubscriptionPlans(w http.ResponseWriter, r *http.Request, params GetUserSubscriptionPlansParams)
+	// 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400）
+	// (GET /api/user/subscriptions)
+	GetUserSubscriptions(w http.ResponseWriter, r *http.Request, params GetUserSubscriptionsParams)
+	// 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、支付未启用 ⇒ 503）
+	// (POST /api/user/subscriptions/checkout)
+	PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Request)
+	// 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409）
+	// (POST /api/user/subscriptions/{id}/auto-renew)
+	PostUserSubscriptionAutoRenew(w http.ResponseWriter, r *http.Request, id int64)
 	// 我的临时额度（仅有效额度：未过期且正余额，用尽/过期隐藏；expires_at 升序 FEFO 同序、永久最后；强制 user_id = 当前用户，无 user_id 参数防越权）
 	// (GET /api/user/temp-balances)
 	GetUserTempBalances(w http.ResponseWriter, r *http.Request)
@@ -1708,6 +2010,30 @@ func (_ Unimplemented) GetUserStatsKeys(w http.ResponseWriter, r *http.Request, 
 // 我的 TTFT 聚合（强制 user_id = 当前用户）
 // (GET /api/user/stats/ttft)
 func (_ Unimplemented) GetUserStatsTTFT(w http.ResponseWriter, r *http.Request, params GetUserStatsTTFTParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 可售套餐（仅 enabled 且未软删；订阅总开关关闭 ⇒ 503）
+// (GET /api/user/subscription-plans)
+func (_ Unimplemented) GetUserSubscriptionPlans(w http.ResponseWriter, r *http.Request, params GetUserSubscriptionPlansParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400）
+// (GET /api/user/subscriptions)
+func (_ Unimplemented) GetUserSubscriptions(w http.ResponseWriter, r *http.Request, params GetUserSubscriptionsParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、支付未启用 ⇒ 503）
+// (POST /api/user/subscriptions/checkout)
+func (_ Unimplemented) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409）
+// (POST /api/user/subscriptions/{id}/auto-renew)
+func (_ Unimplemented) PostUserSubscriptionAutoRenew(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2712,6 +3038,115 @@ func (siw *ServerInterfaceWrapper) GetUserStatsTTFT(w http.ResponseWriter, r *ht
 	handler.ServeHTTP(w, r)
 }
 
+// GetUserSubscriptionPlans operation middleware
+func (siw *ServerInterfaceWrapper) GetUserSubscriptionPlans(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetUserSubscriptionPlansParams
+
+	// ------------- Optional query parameter "page" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "page", r.URL.Query(), &params.Page)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "page_size" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "page_size", r.URL.Query(), &params.PageSize)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page_size", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserSubscriptionPlans(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetUserSubscriptions operation middleware
+func (siw *ServerInterfaceWrapper) GetUserSubscriptions(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetUserSubscriptionsParams
+
+	// ------------- Optional query parameter "page" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "page", r.URL.Query(), &params.Page)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "page_size" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "page_size", r.URL.Query(), &params.PageSize)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page_size", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetUserSubscriptions(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostUserSubscriptionCheckout operation middleware
+func (siw *ServerInterfaceWrapper) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostUserSubscriptionCheckout(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostUserSubscriptionAutoRenew operation middleware
+func (siw *ServerInterfaceWrapper) PostUserSubscriptionAutoRenew(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostUserSubscriptionAutoRenew(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetUserTempBalances operation middleware
 func (siw *ServerInterfaceWrapper) GetUserTempBalances(w http.ResponseWriter, r *http.Request) {
 
@@ -3066,6 +3501,18 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/stats/ttft", wrapper.GetUserStatsTTFT)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/subscription-plans", wrapper.GetUserSubscriptionPlans)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/user/subscriptions", wrapper.GetUserSubscriptions)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/user/subscriptions/checkout", wrapper.PostUserSubscriptionCheckout)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/user/subscriptions/{id}/auto-renew", wrapper.PostUserSubscriptionAutoRenew)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/user/temp-balances", wrapper.GetUserTempBalances)

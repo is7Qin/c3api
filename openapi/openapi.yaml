@@ -33,6 +33,11 @@ tags:
   - name: payment
   - name: payment-admin
   - name: orders
+  # 订阅制（spec subscription-api D2b）：管理面 14 op——相对路径 ⇒ 根 handler 包
+  # （adminAuth 自动覆盖）。用户面 4 op 在既有 tag user。金额字段一律 USD
+  # （number + format: double），handler 边界经 httpface.USDToUnits/UnitsToUSD 与
+  # 内部「单位」（1e-9 USD）互转。
+  - name: subscriptions
   # 供应商面（/api/user/supplier/*）：业务端点（§6.1/§6.2）+ 账号/分组/模板子集
   # （§2.5）。tag 即边界——只有本 tag 的 op 进 supplier 包（codegen 原生 default-deny）。
   - name: supplier
@@ -2041,6 +2046,245 @@ paths:
               schema: { $ref: '#/components/schemas/Proxy' }
         default:
           $ref: '#/components/responses/Error'
+  # ---- 订阅制管理面（spec subscription-api D2b §4.1，tag subscriptions）----
+  # 14 op：套餐目录 CRUD + 订阅列表/详情 + 后台开通/补发/改条款/改本期/终止/吊销/升级。
+  # 路径**不带** /api/admin 前缀（同 organizations/orders：BaseURL=/api/admin 拼接）。
+  # 金额字段一律 USD（number + format: double）；内部存储恒「单位」（1e-9 USD），
+  # 换算只在 handler 边界（httpface.USDToUnits / UnitsToUSD），**handler 不 clamp**
+  # （price_usd 溢出 ⇒ USDToUnits 得 MinInt64 ⇒ service 400 fail-closed）。
+  # 管理面不受 `subscription.enabled` 开关约束（运营保留能力）。
+  /subscription-plans:
+    get:
+      operationId: GetSubscriptionPlans
+      tags: [subscriptions]
+      summary: 套餐目录列表（含停用；include_deleted 缺省 true——管理面要能恢复/排错）
+      parameters:
+        - { name: page, in: query, schema: { type: integer, default: 1, minimum: 1, description: 页码（1-based） } }
+        - { name: page_size, in: query, schema: { type: integer, default: 20, minimum: 1, maximum: 1000 } }
+        - { name: enabled, in: query, description: "启停过滤（三态：缺省 = 不过滤）", schema: { type: boolean } }
+        - { name: include_deleted, in: query, description: "是否含软删行（缺省 true）", schema: { type: boolean, default: true } }
+        - { name: search, in: query, description: "名称模糊匹配（大小写不敏感）", schema: { type: string } }
+      responses:
+        '200':
+          description: 套餐列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionPlanList' }
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: PostSubscriptionPlans
+      tags: [subscriptions]
+      summary: 建套餐（name 唯一冲突 ⇒ 409；周期/金额越界 ⇒ 400）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubscriptionPlanInput' }
+      responses:
+        '201':
+          description: 新建的套餐
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionPlan' }
+        default:
+          $ref: '#/components/responses/Error'
+  /subscription-plans/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: GetSubscriptionPlan
+      tags: [subscriptions]
+      summary: 套餐详情（含软删行：存量订阅的 plan_id 仍指向它；缺失 ⇒ 404）
+      responses:
+        '200':
+          description: 套餐
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionPlan' }
+        default:
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: PutSubscriptionPlan
+      tags: [subscriptions]
+      summary: 改套餐（整体替换可变列；软删行不许改 ⇒ 400；name 冲突 ⇒ 409）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubscriptionPlanInput' }
+      responses:
+        '200':
+          description: 更新后的套餐
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionPlan' }
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: DeleteSubscriptionPlan
+      tags: [subscriptions]
+      summary: 软删套餐（无硬删入口：四表的 plan_id 是 NO ACTION 外键；缺失 ⇒ 404）
+      responses:
+        '204':
+          description: 已软删（无 body）
+        default:
+          $ref: '#/components/responses/Error'
+  /subscriptions:
+    get:
+      operationId: GetSubscriptions
+      tags: [subscriptions]
+      summary: 订阅列表（用户/状态/创建时间窗；total 与行集同条件）
+      parameters:
+        - { name: page, in: query, schema: { type: integer, default: 1, minimum: 1, description: 页码（1-based） } }
+        - { name: page_size, in: query, schema: { type: integer, default: 20, minimum: 1, maximum: 1000 } }
+        - { name: user_id, in: query, description: "按用户过滤（0/缺省 = 全部）", schema: { type: integer, format: int64 } }
+        - { name: status, in: query, description: "状态精确过滤（未知值 ⇒ 400）", schema: { type: string, enum: [pending, active, grace, expired, canceled] } }
+        - { name: created_from, in: query, description: "创建时间下界（含，RFC3339）", schema: { type: string, format: date-time } }
+        - { name: created_to, in: query, description: "创建时间上界（含，RFC3339）", schema: { type: string, format: date-time } }
+      responses:
+        '200':
+          description: 订阅列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionList' }
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: PostSubscriptions
+      tags: [subscriptions]
+      summary: 后台开通订阅（source=admin、免单无订单；starts_at 可排期到将来 ⇒ pending）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PostSubscriptionsRequest' }
+      responses:
+        '201':
+          description: 新建的订阅
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subscription' }
+        default:
+          $ref: '#/components/responses/Error'
+  /subscriptions/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: GetSubscription
+      tags: [subscriptions]
+      summary: 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额；缺失 ⇒ 404）
+      responses:
+        '200':
+          description: 订阅详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionDetail' }
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: PatchSubscription
+      tags: [subscriptions]
+      summary: 改条款（七字段全量替换，影响后续每期；不改当前周期与授信；缺失 ⇒ 404）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PatchSubscriptionRequest' }
+      responses:
+        '200':
+          description: 更新后的订阅
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subscription' }
+        default:
+          $ref: '#/components/responses/Error'
+  /subscriptions/{id}/cycles/{n}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+      - { name: n, in: path, required: true, schema: { type: integer }, description: 周期槽号（cycle_index；0 = 首期） }
+    patch:
+      operationId: PatchSubscriptionCycle
+      tags: [subscriptions]
+      summary: 改本期额度（只改这一期的授信行与周期行；不动条款；已收口/0 额周期 ⇒ 409）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PatchSubscriptionCycleRequest' }
+      responses:
+        '200':
+          description: 更新后的周期行
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionCycle' }
+        default:
+          $ref: '#/components/responses/Error'
+  /subscriptions/{id}/grant:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostSubscriptionGrant
+      tags: [subscriptions]
+      summary: 补发一个周期（幂等；时机不合 ⇒ 409；skipped ⇒ cycle null 且已写 cycle_skipped）
+      responses:
+        '200':
+          description: 发放结局（issued/skipped/already）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PostSubscriptionGrantResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  /subscriptions/{id}/cancel:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostSubscriptionCancel
+      tags: [subscriptions]
+      summary: 立即终止（= 吊销的别名：调 RevokeSubscription；幂等；缺失 ⇒ 404）
+      responses:
+        '200':
+          description: 终止后的订阅
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subscription' }
+        default:
+          $ref: '#/components/responses/Error'
+  /subscriptions/{id}/revoke:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostSubscriptionRevoke
+      tags: [subscriptions]
+      summary: 吊销（与 cancel 同一动作的两个端点别名；幂等；缺失 ⇒ 404）
+      responses:
+        '200':
+          description: 吊销后的订阅
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subscription' }
+        default:
+          $ref: '#/components/responses/Error'
+  /subscriptions/{id}/change:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostSubscriptionChange
+      tags: [subscriptions]
+      summary: 升级到目标套餐（仅升级：降级 / 余额不足 ⇒ 400；非 active 或不在期内 ⇒ 409）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PostSubscriptionChangeRequest' }
+      responses:
+        '200':
+          description: 升级后的订阅
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subscription' }
+        default:
+          $ref: '#/components/responses/Error'
   # --- /user 面（tag: user；生成到 internal/handler/user 独立 ServerInterface） ---
   /api/user/auth/register:
     post:
@@ -3092,6 +3336,80 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/MyInvitationDeclineResult' }
+        default:
+          $ref: '#/components/responses/Error'
+  # ---- 订阅制用户面（spec subscription-api D2b §4.2，tag user）----
+  # 4 op：可售套餐 / 我的订阅 / 下单 / 自动续费开关。归属在 handler 判（当前 JWT 用户），
+  # 越权一律 404（不泄露存在性）；运维字段（events/actor/detail/raw_*/fail_reason/
+  # credit_milli）**不出现在用户面**。`subscription.enabled=false` ⇒ 503。
+  /api/user/subscription-plans:
+    get:
+      operationId: GetUserSubscriptionPlans
+      tags: [user]
+      summary: 可售套餐（仅 enabled 且未软删；订阅总开关关闭 ⇒ 503）
+      parameters:
+        - { name: page, in: query, schema: { type: integer, default: 1, minimum: 1, description: 页码（1-based） } }
+        - { name: page_size, in: query, schema: { type: integer, default: 20, minimum: 1, maximum: 100 } }
+      responses:
+        '200':
+          description: 可售套餐列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionPlanList' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/subscriptions:
+    get:
+      operationId: GetUserSubscriptions
+      tags: [user]
+      summary: 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400）
+      parameters:
+        - { name: page, in: query, schema: { type: integer, default: 1, minimum: 1, description: 页码（1-based） } }
+        - { name: page_size, in: query, description: "每页条数（默认 20、上限 20——每行要读周期历史与授信行，N+1 有界于 20；>20 ⇒ 400）", schema: { type: integer, default: 20, minimum: 1, maximum: 20 } }
+      responses:
+        '200':
+          description: 我的订阅列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserSubscriptionList' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/subscriptions/checkout:
+    post:
+      operationId: PostUserSubscriptionCheckout
+      tags: [user]
+      summary: 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、支付未启用 ⇒ 503）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PostUserSubscriptionCheckoutRequest' }
+      responses:
+        '200':
+          description: 订单已创建（pay_url 已签名；amount_usd/pay_amount/rate 与充值单同为 string 表示）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PostUserSubscriptionCheckoutResponse' }
+        default:
+          $ref: '#/components/responses/Error'
+  /api/user/subscriptions/{id}/auto-renew:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: PostUserSubscriptionAutoRenew
+      tags: [user]
+      summary: 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PostUserSubscriptionAutoRenewRequest' }
+      responses:
+        '200':
+          description: 更新后的我的订阅（含周期历史与授信余额）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserSubscription' }
         default:
           $ref: '#/components/responses/Error'
   # ---- 公开回调面（spec v2 §6-1，tag payment）：网关无 JWT，挂载 /api/payment/*
@@ -5146,10 +5464,11 @@ components:
           description: 每候选存储实际读表的保留天数（读多表取最保守者；0 = 该表未启用分区保留，覆盖守卫关闭）
     Features:
       type: object
-      required: [supplier, payment]
+      required: [supplier, payment, subscription]
       properties:
         supplier: { type: boolean, description: "供应商功能（config supplier.enabled）。false 时 /api/user/supplier/* 未挂载" }
         payment: { type: boolean, description: "支付网关（运行时设置 payment.enabled，读设置快照，改动即时生效）。false 时控制台隐藏支付账户、支付订单与钱包；回调/查单/关单照常" }
+        subscription: { type: boolean, description: "订阅制（运行时设置 subscription.enabled，读设置快照，即时生效）。false 时用户面订阅端点 503、控制台隐藏入口；管理面订阅端点不受限" }
     CustomPage:
       type: object
       required: [ID, Label, URL, Visibility, Icon]
@@ -9311,3 +9630,237 @@ components:
       required: [org_name]
       properties:
         org_name: { type: string }
+    # ---- 订阅制（spec subscription-api D2b §4.3；设计 subscription-plans v14 §13）----
+    # 金额表示：订阅侧金额字段一律 **USD number + format: double**（float64）。
+    # 裸 number 会被 oapi-codegen 生成 float32（1 USD 附近 ulp≈120 单位），必须 double；
+    # 内部/DB 恒「单位」（1e-9 USD），换算只发生在 handler 边界
+    # （internal/httpface 的 USDToUnits / UnitsToUSD），**handler 不得 clamp**
+    # （price_usd 溢出 ⇒ USDToUnits 得 MinInt64 ⇒ service 400 fail-closed）。
+    # checkout 响应的 amount_usd/pay_amount/rate 沿用既有 CreateOrderResponse 的
+    # **string** 格式（同一笔下账金额，两套表示不混型）。
+    SubscriptionPlan:
+      type: object
+      required: [id, name, description, period_kind, period_count, price_usd, allowance_usd, renew_at_current_price, group_id, concurrency_floor, grace_days, enabled, sort, deleted_at, created_at, updated_at]
+      properties:
+        id: { type: integer, format: int64 }
+        name: { type: string }
+        description: { type: string }
+        period_kind: { type: string, enum: [days, months], description: "周期单位（days 1..365 / months 1..36）" }
+        period_count: { type: integer }
+        price_usd: { type: number, format: double, minimum: 0, description: "每周期价（USD）。price_usd=0 可建纯权益套餐，但 checkout 会 400（支付面不允许 0 元单）" }
+        allowance_usd: { type: number, format: double, minimum: 0, description: "每周期授信（USD；0 = 纯权益套餐）" }
+        renew_at_current_price: { type: boolean, description: "D6：续费用套餐现价（true）还是订阅成交锁定价（false）" }
+        group_id: { type: integer, format: int64, nullable: true, description: "订阅期授予的组（null = 不授予）" }
+        concurrency_floor: { type: integer, description: "用户并发下限（0 = 不改）" }
+        grace_days: { type: integer, description: "自动续费失败的宽限天数（0..30）" }
+        enabled: { type: boolean }
+        sort: { type: integer }
+        deleted_at: { type: string, format: date-time, nullable: true, description: "软删时间（只软删：历史订阅的 plan_id 仍指向本行）" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    SubscriptionPlanInput:
+      type: object
+      required: [name, period_kind, period_count, price_usd, allowance_usd, renew_at_current_price, concurrency_floor, grace_days, enabled, sort]
+      properties:
+        name: { type: string, description: "套餐名（唯一；冲突 ⇒ 409）" }
+        description: { type: string, description: "缺省 = 空串（PUT 是整体替换）" }
+        period_kind: { type: string, enum: [days, months] }
+        period_count: { type: integer, description: "days 1..365 / months 1..36" }
+        price_usd: { type: number, format: double, minimum: 0, description: "每周期价（USD；上界 $10,000,000 = 1e16 单位）" }
+        allowance_usd: { type: number, format: double, minimum: 0, description: "每周期授信（USD）" }
+        renew_at_current_price: { type: boolean, description: "D6 续费定价开关（管理面开它必须弹确认框）" }
+        group_id: { type: integer, format: int64, nullable: true, description: "缺省/null = 不授予组" }
+        concurrency_floor: { type: integer, description: "0 = 不改用户并发" }
+        grace_days: { type: integer, description: "0..30（越界 ⇒ 400）" }
+        enabled: { type: boolean }
+        sort: { type: integer }
+    Subscription:
+      type: object
+      required: [id, user_id, plan_id, period_kind, period_count, price_usd, allowance_usd, group_id, concurrency_floor, grace_days, status, source, started_at, period_start, period_end, anchor_day, auto_renew, canceled_at, created_at, updated_at]
+      properties:
+        id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        plan_id: { type: integer, format: int64, description: "来源套餐 id（软删后仍可读；详情面另有 plan 对象）" }
+        period_kind: { type: string, enum: [days, months], description: "当前条款快照（与套餐现值可不同）" }
+        period_count: { type: integer }
+        price_usd: { type: number, format: double, minimum: 0, description: "成交锁定价（USD；D6 关时续费按它）" }
+        allowance_usd: { type: number, format: double, minimum: 0 }
+        group_id: { type: integer, format: int64, nullable: true }
+        concurrency_floor: { type: integer }
+        grace_days: { type: integer }
+        status: { type: string, enum: [pending, active, grace, expired, canceled], description: "派生载体：pending = 排期未到（admin）或待支付（purchase）" }
+        source: { type: string, enum: [purchase, admin], description: "purchase 走付款履约；admin 免单且到期免单续发" }
+        started_at: { type: string, format: date-time, description: "锚点时刻（一旦写入永不改写）" }
+        period_start: { type: string, format: date-time, description: "当前周期下界 B_n" }
+        period_end: { type: string, format: date-time, description: "当前周期上界 B_{n+1}" }
+        anchor_day: { type: integer, description: "锚点日（1..31；月末钳制用）" }
+        auto_renew: { type: boolean, description: "false = 不再续订（≠ canceled）" }
+        canceled_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    SubscriptionCycle:
+      type: object
+      required: [id, subscription_id, cycle_index, segment, plan_id, period_kind, period_count, price_usd, allowance_usd, granted_amount_usd, proration_bp, charged_amount_usd, credit_discount_usd, change_kind, unused_amount_usd, group_id, concurrency_floor, grace_days, grant_temp_balance_id, order_id, period_start, period_end, issued_at, settled_at, close_reason]
+      properties:
+        id: { type: integer, format: int64 }
+        subscription_id: { type: integer, format: int64 }
+        cycle_index: { type: integer, description: "周期槽号（发放幂等闸门的一部分；0 = 首期）" }
+        segment: { type: integer, description: "段号（0 = 首发，1.. = 周期内升级段）" }
+        plan_id: { type: integer, format: int64 }
+        period_kind: { type: string, enum: [days, months] }
+        period_count: { type: integer }
+        price_usd: { type: number, format: double, minimum: 0, description: "本期条款快照价（USD）" }
+        allowance_usd: { type: number, format: double, minimum: 0 }
+        granted_amount_usd: { type: number, format: double, minimum: 0, description: "本期实际发放额度（USD；按 proration_bp 折算后）" }
+        proration_bp: { type: integer, description: "折算万分数（10000 = 整周期）" }
+        charged_amount_usd: { type: number, format: double, minimum: 0, description: "本期实收（USD；免单 = 0）" }
+        credit_discount_usd: { type: number, format: double, minimum: 0, description: "升级时旧授信未用余额的抵扣（USD）" }
+        change_kind: { type: string, enum: [initial_partial, upgrade], nullable: true, description: "null = 整周期正常发放" }
+        unused_amount_usd: { type: number, format: double, minimum: 0, description: "收口那一刻的未用余额（USD；只做报表，不结转）" }
+        group_id: { type: integer, format: int64, nullable: true }
+        concurrency_floor: { type: integer }
+        grace_days: { type: integer }
+        grant_temp_balance_id: { type: integer, format: int64, nullable: true, description: "授信行 id（0 额周期 = null）" }
+        order_id: { type: integer, format: int64, nullable: true, description: "本期付款单（null = 管理员补发/免单续发）" }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        issued_at: { type: string, format: date-time }
+        settled_at: { type: string, format: date-time, nullable: true, description: "收口时刻（与 close_reason 同生同灭）" }
+        close_reason: { type: string, enum: [expire, revoke, upgrade], nullable: true }
+    SubscriptionEvent:
+      type: object
+      required: [id, action, actor_kind, actor_id, cycle_index, detail, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        action: { type: string, description: "开放词表，**刻意不加 enum**（照 CustomPage.Icon 先例：新增事件名不应让旧前端编译失败）" }
+        actor_kind: { type: string, enum: [user, admin, worker] }
+        actor_id: { type: integer, format: int64, description: "操作者 id（worker/系统 = 0）" }
+        cycle_index: { type: integer, nullable: true, description: "关联槽号（整单事件 = null）" }
+        detail: { type: object, additionalProperties: true, nullable: true, description: "审计旁注（旧/新额度、plan id、原因）；不含邮箱与凭据" }
+        created_at: { type: string, format: date-time }
+    SubscriptionGrant:
+      type: object
+      required: [temp_balance_id, amount_usd, expires_at]
+      properties:
+        temp_balance_id: { type: integer, format: int64, description: "授信行 id（temp_balances.id）" }
+        amount_usd: { type: number, format: double, minimum: 0, description: "授信余额（USD）" }
+        expires_at: { type: string, format: date-time, nullable: true, description: "授信到期（周期末；永久额度 = null）" }
+    SubscriptionDetail:
+      type: object
+      required: [subscription, plan, cycles, events, grant]
+      properties:
+        subscription: { $ref: '#/components/schemas/Subscription' }
+        plan:
+          allOf: [{ $ref: '#/components/schemas/SubscriptionPlan' }]
+          nullable: true
+          description: "套餐目录行（软删仍返回；行缺失 = null，存量订阅按已记录条款继续）"
+        cycles:
+          type: array
+          items: { $ref: '#/components/schemas/SubscriptionCycle' }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/SubscriptionEvent' }
+        grant:
+          allOf: [{ $ref: '#/components/schemas/SubscriptionGrant' }]
+          nullable: true
+          description: "当前未收口周期的授信（无未收口周期 / 0 额周期 = null）"
+    UserSubscription:
+      type: object
+      required: [subscription, cycles, grant]
+      description: "用户面「我的订阅」：不含 events/actor/detail 等运维面字段"
+      properties:
+        subscription: { $ref: '#/components/schemas/Subscription' }
+        cycles:
+          type: array
+          items: { $ref: '#/components/schemas/SubscriptionCycle' }
+        grant:
+          allOf: [{ $ref: '#/components/schemas/SubscriptionGrant' }]
+          nullable: true
+    SubscriptionPlanList:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SubscriptionPlan' }
+        total: { type: integer, format: int64 }
+    SubscriptionList:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Subscription' }
+        total: { type: integer, format: int64 }
+    UserSubscriptionList:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/UserSubscription' }
+        total: { type: integer, format: int64 }
+    PostSubscriptionsRequest:
+      type: object
+      required: [user_id, plan_id, starts_at]
+      properties:
+        user_id: { type: integer, format: int64 }
+        plan_id: { type: integer, format: int64 }
+        starts_at: { type: string, format: date-time, description: "锚点时刻（RFC3339，**必填**；未来时刻 ⇒ pending 排期）。缺省/非法 ⇒ 400，**不默认 now**" }
+        auto_renew: { type: boolean, description: "缺省 false" }
+    PatchSubscriptionRequest:
+      type: object
+      description: "改条款：七字段**全量替换**（service 逐字段赋值 ⇒ 缺席即零值），不改当前周期与授信"
+      required: [period_kind, period_count, price_usd, allowance_usd, group_id, concurrency_floor, grace_days]
+      properties:
+        period_kind: { type: string, enum: [days, months] }
+        period_count: { type: integer }
+        price_usd: { type: number, format: double, minimum: 0 }
+        allowance_usd: { type: number, format: double, minimum: 0 }
+        group_id: { type: integer, format: int64, nullable: true, description: "null = 不授予组（全量替换语义）" }
+        concurrency_floor: { type: integer }
+        grace_days: { type: integer }
+    PatchSubscriptionCycleRequest:
+      type: object
+      required: [granted_amount_usd]
+      properties:
+        granted_amount_usd: { type: number, format: double, minimum: 0, description: "本期授信（USD；只改本期，下一期回到套餐值；调小不追缴）" }
+    PostSubscriptionChangeRequest:
+      type: object
+      required: [target_plan_id]
+      properties:
+        target_plan_id: { type: integer, format: int64, description: "目标套餐（仅升级：降级 / 余额不足 ⇒ 400）" }
+    PostSubscriptionGrantResponse:
+      type: object
+      required: [outcome, cycle]
+      properties:
+        outcome: { type: string, enum: [issued, skipped, already], description: "issued = 本次发放；skipped = 整期已过/折算不足（已写 cycle_skipped）；already = 该槽已有周期行（幂等）" }
+        cycle:
+          allOf: [{ $ref: '#/components/schemas/SubscriptionCycle' }]
+          nullable: true
+          description: "skipped ⇒ null；issued/already ⇒ 该槽的周期行"
+    PostUserSubscriptionCheckoutRequest:
+      type: object
+      required: [plan_id, pay_type]
+      properties:
+        plan_id: { type: integer, format: int64 }
+        pay_type: { type: string, description: "渠道别名（与充值单同一选路；未知 ⇒ 400，不可用 ⇒ 503）" }
+    PostUserSubscriptionCheckoutResponse:
+      type: object
+      description: "= 既有 CreateOrderResponse 同形 + subscription_id（三个金额/汇率字段保持 string 表示）"
+      required: [order_no, pay_url, account, amount_usd, pay_amount, currency, rate, expires_at, subscription_id]
+      properties:
+        order_no: { type: string }
+        pay_url: { type: string, description: "已签名的网关跳转 URL（GET）" }
+        account: { type: string, description: "本次下单冻结的上游账户 key" }
+        amount_usd: { type: string, description: "入账 USD 金额（%d.%02d；与充值单同为 string，不经 float）" }
+        pay_amount: { type: string, description: "实付金额（渠道币种 %d.%02d）——权威值，跳转前必须展示" }
+        currency: { type: string }
+        rate: { type: string, description: "汇率快照（%d.%06d）" }
+        expires_at: { type: string, format: date-time }
+        subscription_id: { type: integer, format: int64, description: "本单预付的 pending 订阅行 id（履约时转 active）" }
+    PostUserSubscriptionAutoRenewRequest:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: { type: boolean, description: "true = 开自动续费；false = 不再续订（≠ 吊销）" }
