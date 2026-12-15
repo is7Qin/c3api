@@ -137,7 +137,8 @@ const (
 )
 
 // C3-15：入口零新增分配（HTTP 与 WS，带/不带对话标识，头/体两种来源）。预留路径的
-// 零分配由 scheduler 的 TestClaimAndIdentityZeroAlloc 钉住。
+// 分配上限由 scheduler 的 TestReserveConversationNoNewAllocs 钉住
+// （`<= reserveConversationBaseAllocs` = BASE 实测 5 次）。
 func TestFormatEntryConversationNoNewAllocs(t *testing.T) {
 	p := &Proxy{cfg: Config{MaxBodySize: 1 << 20}}
 	cases := []struct {

@@ -434,9 +434,9 @@ func TestFailoverMappingIdentityFresh(t *testing.T) {
 
 // TestSearchMappedModelPreserved Search 身份不变量（规格 §3/§5 透明修订）：
 // Search 终态日志保持既有 mappedFor(reqModel, sel.Model) 语义 + 固定按次计费；
-// 但调度器对 FormatOpenAISearch 透明（不应用 ModelMapping），故 sel.Model ==
-// reqModel → mappedFor 为空（含 implicit 非 identity），identity 行同样空；
-// 不触达 Selection.LogMappedModel/ClientResponseModel。
+// 而 `HandleSearch` 传 `ApplyModelMapping:false`（search body 原样透传），故
+// sel.Model == reqModel → mappedFor 为空（含 implicit 非 identity），identity 行
+// 同样空；不触达 Selection.LogMappedModel/ClientResponseModel。
 func TestSearchMappedModelPreserved(t *testing.T) {
 	t.Run("implicit 成功 MappedModel 空（透明）", func(t *testing.T) {
 		up, upc := newCodexSearchUpstream(t, codexSearchStep{status: 200, body: searchRespRaw})

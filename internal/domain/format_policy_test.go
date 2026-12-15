@@ -105,6 +105,23 @@ func TestFormatPolicyMatrix(t *testing.T) {
 	}
 }
 
+// TestRoutableFormatsMatchEveryRequestFormat 抗漂移门：`RoutableFormats()` 必须与
+// 请求格式全集**同序**相等。
+//
+// 为什么需要它：`RoutableFormats()` 是 buildRoutes 的枚举域，而 `allRequestFormats`
+// 是**手抄**的全集 golden。少了这道门，一个格式可以静默地"可被客户端请求、但没有
+// 路由桶"——`openai-search` 就是这样活了好几个切片（它此前按 responses 桶选号，于是
+// 只声明 responses 的模板被 search 选中）。加格式却漏进 RouteableFormats，或反之，
+// 这里先红。
+//
+// 必要非充分：本门只管"枚举相等"；`internal/scheduler` 侧
+// TestFormatSpecsCoverRoutableFormats 管"有 operation 的格式必须可路由"，
+// `attempt_plan_reservation.go` 对空 `OperationTag` fail-closed。三者合起来才闭合。
+func TestRoutableFormatsMatchEveryRequestFormat(t *testing.T) {
+	require.Equal(t, allRequestFormats, RoutableFormats(),
+		"RoutableFormats() 必须与请求格式全集同序相等：新格式要么进路由索引，要么改这条 golden（并说明为何不可路由）")
+}
+
 // TestFormatPolicyUnknownType 表外类型上的**两个视图必须分离**：
 //
 //   - FormatsAllowedFor（管理面：这个类型允许哪些格式）→ ok=false 且 nil，

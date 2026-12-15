@@ -182,9 +182,9 @@ type egressFaceCase struct {
 	name string
 	// format 本面在网关侧对应的请求格式（日志/计费口径与出栈分支都由它决定）。
 	format domain.RequestFormat
-	// formats 模板声明支持的格式（**路由面**）：search 无独立路由——它复用
-	// openai-responses 车道选号（`forward_search.go:130`），所以这一面的模板
-	// 声明的仍是 responses（与既有 search 夹具同款）。nil ⇒ 只声明本面自己的格式。
+	// formats 模板声明支持的格式（**路由面**）：search 有自己的路由桶——它的
+	// 模板必须声明 openai-search（`forward_search.go` 的 `selectWithPlan(...,
+	// openai-search, ...)`）。nil ⇒ 只声明本面自己的格式。
 	formats []domain.RequestFormat
 	run     func(t *testing.T, p *Proxy)
 }
@@ -258,7 +258,7 @@ func egressFaceCases() []egressFaceCase {
 			rec := postEgressFace(t, p.HandleImagesEdits, "/v1/images/edits", mw.FormDataContentType(), buf.Bytes())
 			require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
 		}},
-		{name: "search", formats: []domain.RequestFormat{domain.FormatOpenAIResponses}, run: func(t *testing.T, p *Proxy) {
+		{name: "search", formats: []domain.RequestFormat{domain.FormatOpenAISearch}, run: func(t *testing.T, p *Proxy) {
 			rec := postEgressFace(t, p.HandleSearch, "/v1/alpha/search", "application/json",
 				[]byte(`{"model":"gpt-4o"}`))
 			require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())

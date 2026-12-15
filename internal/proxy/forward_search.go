@@ -76,9 +76,10 @@ func emitSearchOutcome(ctx context.Context, p *Proxy, sel *api.Selection, o Atte
 // encrypted_output 网关零解析——alpha 端点实验性，上游变更网关免疫）。
 //
 // 与主 handleFormat 的差异（search 专属语义）：
-//   - 账号选择：body.model → selectWithPlan(groupID, openai-responses, model,
-//     ApplyModelMapping=false)（复用主流 resp 路由面——四类型全可达；独立选号
-//     无会话绑定：search 请求自包含，上游鉴权 = 有效 Bearer，无会话亲和机制）
+//   - 账号选择：body.model → selectWithPlan(groupID, openai-search, model,
+//     ApplyModelMapping=false)（选的是 search **自己的**路由桶：候选由模板的格式
+//     能力门给出，只做 responses 的模板（siwc/BPS）不在其中；独立选号无会话绑定：
+//     search 请求自包含，上游鉴权 = 有效 Bearer，无会话亲和机制）
 //   - 不走计费预检（余额/缺价 402 均不执行——search 无预检语义；按次价在
 //     2xx 落账时结算，零余额透支扣费为产品语义）
 //   - 四类型分派：codex-oauth/codex-pat → codex-sdk
@@ -128,10 +129,10 @@ func (p *Proxy) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	// 流式路径同款）。model 缺失/非法 → 空串回落默认桶
 	reqModel := gjson.GetBytes(body, "model").String()
 
-	// 选号：复用主流 resp 路由面（openai-responses 格式——四类型全可达；
-	// search 无独立路由，独立选号无会话绑定）。
+	// 选号：search 自己的路由桶（openai-search 格式——候选由模板的格式能力门
+	// 给出；独立选号无会话绑定）。
 	identity := api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: false}
-	sel, plan, attempt, err := p.selectWithPlan(groupID, domain.FormatOpenAIResponses, reqModel, identity)
+	sel, plan, attempt, err := p.selectWithPlan(groupID, domain.FormatOpenAISearch, reqModel, identity)
 	if err != nil {
 		p.handleSelectError(w, err, domain.FormatOpenAISearch)
 		p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", domain.FormatOpenAISearch, statusFor(err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(err))
@@ -140,8 +141,8 @@ func (p *Proxy) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	defer leaseGuard(sel)
 
 	// failover 循环（共享骨架，见 pipeline.go）：precheck=false（search 无缺价
-	// 预检）；尾部推进走同一 resp 路由计划（openai-responses 车道）；耗尽
-	// Retry-After 分支由 httpSink 判 lastCode。
+	// 预检）；尾部推进走同一个 search 路由计划；耗尽 Retry-After 分支由 httpSink
+	// 判 lastCode。
 	p.failoverLoopWithPlan(w, r, domain.FormatOpenAISearch, reqID, groupID, start, reqModel, body, sel, plan, attempt,
 		attemptState{}, p.searchAttempt, p.httpSink, false)
 }

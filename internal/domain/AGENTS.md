@@ -44,9 +44,12 @@
   不要给 bool 入口再加布尔——新动作直接调 action 入口）。
 - `format_policy.go` 的两视图不可混用：`FormatsAllowedFor`（fail-closed，写面/校验用）与
   `FormatAllowedFor`（表外类型放行，路由用）；`RoutableFormats()` 是「可作路由格式」的全集
-  （含 gemini——它既能是客户端协议也能是**上游**目标）。`siwc` 行只有 Responses 两种格式
-  （平台面 `api.openai.com/v1` 没有 images/search 端点语义），由本表在**选号阶段**挡掉，
-  而不是等上游 404。
+  （含 gemini——它既能是客户端协议也能是**上游**目标）。`RoutableFormats()` 现在也包含
+  `openai-search`（曾是唯一例外：它此前按 responses 桶选号，导致 siwc/BPS 这类只声明 responses
+  的模板被 search 选中）——**凡能被选号的格式都必须在本表内**，格式能力仍由
+  `FormatAllowedFor` × `SupportedFormats` 判（不新增第三处判据）。`siwc` 行只有 Responses
+  两种格式（平台面 `api.openai.com/v1` 没有 images/search 端点语义），由本表在**选号阶段**
+  挡掉，而不是等上游 404。
 - `siwc_login.go`：SIWC 登录的跨层契约（`SIWCPending` / `SIWCCredential` /
   `SIWCLoginStatus` / `SIWCError` + 两个哨兵）。**无服务端会话**——pending（含 PKCE
   verifier）由浏览器持有并回传，网关不落中转状态（所以没有 Redis 依赖/TTL/跨实例原子

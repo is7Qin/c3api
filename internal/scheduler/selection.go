@@ -129,21 +129,14 @@ func (s *selection) leaseAccountForTest() *accountSnapshot {
 // 直接 ErrFormatUnavailable。
 // 调用方完成请求后必须 Release + MarkResult。
 //
+// 映射恒开（`AttemptPlanIdentity.ApplyModelMapping=true`）：本包不留恒真参数——
+// 需要不映射的调用方（proxy 的 `selectWithPlan`，search 面按 opaque 语义选号）
+// 自建 `AttemptPlanIdentity`，开关的语义文档落在该字段上。
+//
 // the session is a stack value; the scheduler call takes a stack
 // pointer that never escapes (nothing retained across calls).
 func (s *Scheduler) Select(groupID int64, format domain.RequestFormat, model string) (*Selection, error) {
-	return s.selectAttempt(true, groupID, format, model)
-}
-
-// SelectOpaque selects from a compiled route without applying model mapping.
-func (s *Scheduler) SelectOpaque(groupID int64, format domain.RequestFormat, model string) (*Selection, error) {
-	return s.selectAttempt(false, groupID, format, model)
-}
-
-// selectAttempt is the single reservation body behind Select/SelectOpaque; the
-// only difference is whether the compiled plan applies model mapping.
-func (s *Scheduler) selectAttempt(applyMapping bool, groupID int64, format domain.RequestFormat, model string) (*Selection, error) {
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{ApplyModelMapping: applyMapping}, RouteRefFor(groupID, string(format), model))
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{ApplyModelMapping: true}, RouteRefFor(groupID, string(format), model))
 	if err != nil {
 		return nil, err
 	}

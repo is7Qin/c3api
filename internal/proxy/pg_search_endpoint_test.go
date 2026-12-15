@@ -57,12 +57,15 @@ func TestSearchEndpointBillingPG(t *testing.T) {
 	defer up.Close()
 
 	// 落库数据：codex-pat 模板 + 组 + 账号 + account_ext（PAT）
+	// 模板必须声明 openai-search：HandleSearch 按 search 自己的路由桶选号。
 	tpl, err := repos.Templates.CreateTemplate(ctx, &domain.Template{
 		Name: "codex-tpl", BaseURL: "",
-		CredentialType:   credential.TypeCodexPAT,
-		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses},
-		Models:           []string{"gpt-4o"},
-		ModelMapping:     domain.ModelMapping{},
+		CredentialType: credential.TypeCodexPAT,
+		SupportedFormats: []domain.RequestFormat{
+			domain.FormatOpenAIResponses, domain.FormatOpenAISearch,
+		},
+		Models:       []string{"gpt-4o"},
+		ModelMapping: domain.ModelMapping{},
 	})
 	require.NoError(t, err)
 	g, err := repos.Groups.CreateGroup(ctx, &domain.Group{Name: "g", Visibility: domain.GroupVisibilityPublic})

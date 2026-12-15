@@ -378,7 +378,8 @@ func TestRequestPatchFormatMatrix(t *testing.T) {
 			patchWire: `{"formats":{"openai-images.edits":{"headers":{"X-Patched":"images-edits"},"set":{"patched":"must-not-apply"}}}}`,
 		},
 		{
-			name: "search 静态透传", formats: []domain.RequestFormat{domain.FormatOpenAIResponses},
+			// search 有自己的路由桶：模板必须声明 openai-search（不是 responses）。
+			name: "search 静态透传", formats: []domain.RequestFormat{domain.FormatOpenAISearch},
 			clientPath: "/v1/alpha/search", clientBody: []byte(`{"model":"gpt-4o","input":"q","client_only":1}`),
 			wantPath: "/v1/alpha/search", patchKey: string(domain.UpstreamPathSearch), respBody: `{"output":"done"}`,
 			patchWire: `{"formats":{"openai-search":{"headers":{"X-Patched":"search"},"set":{"patched":"search"},"delete":["client_only"]}}}`,

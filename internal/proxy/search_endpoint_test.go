@@ -137,6 +137,12 @@ type searchTestAcct struct {
 	// mapping 模板映射（identity 不变量测试；nil = 无映射——既有
 	// 用例零影响）。
 	mapping map[string]domain.ModelMappingEntry
+	// formats / models 模板的格式面与模型面。nil = 默认（声明 responses +
+	// openai-search 两种格式、`Models: {"gpt-4o"}`）。`TestSearchRouteGate` 要造
+	// **只声明 responses**（siwc/BPS 形状）与**全空 blanket** 两种模板，故这两维
+	// 必须可覆盖；`models: []string{}`（非 nil 空切片）就是 blanket。
+	formats []domain.RequestFormat
+	models  []string
 }
 
 // fakeFunctionPriceLookup 内存按单元价快照（search 计费测试用）。镜像生产
@@ -163,9 +169,12 @@ func (f *fakeFunctionPriceLookup) ResolvePricesForGroup(_ int64, model string, p
 }
 
 // newTestSearchProxy 构造 search 测试代理：每账号独立模板（同组 10——
-// openai-responses 格式 + gpt-4o；混合类型组 = 多模板多账号）+ 装配适配层
-// （统一失效回调走真实处理链——fakeFailureStore 落库替身 + 真实调度器
-// FailAccount 摘除）。Codex 端点固定 SDK 官方 https://chatgpt.com/backend-api/codex/alpha/search（test transport 仅 host 重写保留官方 path）。
+// 声明 openai-search + openai-responses 两种格式 + gpt-4o；混合类型组 = 多模板多
+// 账号）+ 装配适配层（统一失效回调走真实处理链——fakeFailureStore 落库替身 +
+// 真实调度器 FailAccount 摘除）。**模板必须声明 openai-search**：HandleSearch 按
+// search 自己的桶选号（`forward_search.go` 的 `selectWithPlan(..., openai-search, ...)`），
+// 少这一项就一律 404、所有断言变成在测别的路径。Codex 端点固定 SDK 官方
+// https://chatgpt.com/backend-api/codex/alpha/search（test transport 仅 host 重写保留官方 path）。
 // bill 为计费钩子（nil = 计费全关）。
 func newTestSearchProxy(t *testing.T, accts []searchTestAcct, upstream string, bill *BillingHooks, logs *captureLogStore) (*Proxy, *fakeFailureStore) {
 	t.Helper()
@@ -175,11 +184,19 @@ func newTestSearchProxy(t *testing.T, accts []searchTestAcct, upstream string, b
 		if a.credType.IsCodex() {
 			baseURL = ""
 		}
+		formats := a.formats
+		if formats == nil {
+			formats = []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAISearch}
+		}
+		models := a.models
+		if models == nil {
+			models = []string{"gpt-4o"}
+		}
 		tpl := &domain.Template{
 			ID: a.tplID, Name: fmt.Sprintf("t%d", a.tplID), BaseURL: baseURL,
 			CredentialType:   a.credType,
-			SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses},
-			Models:           []string{"gpt-4o"},
+			SupportedFormats: formats,
+			Models:           models,
 			ModelMapping:     a.mapping,
 		}
 		accs[10] = append(accs[10], &domain.Account{
@@ -636,14 +653,17 @@ func TestSearchFailoverZeroReleasesSlot(t *testing.T) {
 	require.Zero(t, p.rec.Pending(), "耗尽路径失败行不产生明细 pending（err_logs 承载）")
 }
 
-// TestSearchSelectFormatUnavailable404 选号失败映射：组内模板不支持
-// openai-responses → ErrFormatUnavailable → 404（handleSelectError 既有语义）；
+// TestSearchSelectFormatUnavailable404 选号失败映射：组内模板**没有**
+// openai-search 能力 → ErrFormatUnavailable → 404（handleSelectError 既有语义）；
 // 上游零接触。
+//
+// 反向夹具：`newTestProxyFormatLogs` 的模板只声明 openai-chat（**刻意保持不含
+// search**）。给它补上 search 这条用例就变成 200，判据消失。
 func TestSearchSelectFormatUnavailable404(t *testing.T) {
 	up, upc := newCodexSearchUpstream(t, codexSearchStep{status: 200, body: searchRespRaw})
 	defer up.Close()
 	store := &captureLogStore{}
-	// 模板只支持 openai-chat：search Select（openai-responses）必然失败
+	// 模板只支持 openai-chat：search Select（openai-search）必然失败
 	p := newTestProxyFormatLogs(t, up.URL, domain.FormatOpenAIChat, store)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(searchReqBody))

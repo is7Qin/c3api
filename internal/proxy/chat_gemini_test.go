@@ -66,9 +66,12 @@ func TestGeminiRoutableWithCallerPassesThrough(t *testing.T) {
 // 的集合与直连调用器的集合同步漂移时这里先红，而不是等到线上拿到 404 或 nil 接口
 // panic。
 //
-// 遍历 `domain.RoutableFormats()` 而不是写死清单：新格式进表就必须同时注册调用器。
-// `FormatOpenAIResponsesWS` 是唯一例外——WS 面复用 responses 的调用器、不经
-// `p.callers`（见 `caller_responses_ws.go`），故显式跳过并在此写明理由。
+// 遍历 `domain.RoutableFormats()` 而不是写死清单：新格式进表就必须同时注册调用器
+// ——或在本循环里**按理由**跳过。两个例外，各有独立机制（不是"漏注册"）：
+//   - `FormatOpenAIResponsesWS`：WS 面复用 responses 的调用器、不经 `p.callers`
+//     （见 `caller_responses_ws.go`）；
+//   - `FormatOpenAISearch`：`/v1/alpha/search` 由 `HandleSearch` 自己编排（选号 →
+//     四类型分派 → 按次计费），不走 `handleFormat` 的 `callers` 表（`forward_search.go`）。
 func TestAllHTTPFormatsHaveDirectCaller(t *testing.T) {
 	up := &geminiNativeUpstream{}
 	srv := up.srv(t)
@@ -77,8 +80,12 @@ func TestAllHTTPFormatsHaveDirectCaller(t *testing.T) {
 
 	checked := 0
 	for _, f := range domain.RoutableFormats() {
-		if f == domain.FormatOpenAIResponsesWS {
+		switch f {
+		case domain.FormatOpenAIResponsesWS:
 			require.Nilf(t, p.callers[f], "%s 不经 p.callers（WS 面复用 responses 调用器），这里不该有键", f)
+			continue
+		case domain.FormatOpenAISearch:
+			require.Nilf(t, p.callers[f], "%s 不经 p.callers（HandleSearch 自己编排选号与分派），这里不该有键", f)
 			continue
 		}
 		require.NotNilf(t, p.callers[f],

@@ -23,8 +23,9 @@
 - 已发布快照只能 copy-modify-Store；disabled 账号不得被在途事件复活。
 - 选号路径 100% 本地判定、**零 Redis**（Redis 只被后台 worker 读写：concsync 每 tick 一条
   pipeline、runtime-health 健康同步）；零 DB、零每请求锁。
-- 预留零新增分配：`TestClaimAndIdentityZeroAlloc` 恒为 0；`NewAttemptPlan + ReserveAttempt
-  + Release` 在 BASE 上实测 5 次分配，带不带 `Conversation` 都不得超过（C3-15）。
+- 预留分配上限：`conversation_selection_test.go` 的 `TestReserveConversationNoNewAllocs`
+  钉住 `NewAttemptPlan + ReserveAttempt + Release` ≤ `reserveConversationBaseAllocs`
+  （BASE 实测 5 次分配），带不带 `Conversation` 都不得超过（C3-15）。
 - `AttemptPlanIdentity.Conversation=true` 时 `reserveOnView` **不认领** Codex 槽位：槽位池
   无占用、无推进，`IdentityFor` 返回零值。会话路径的身份由 SDK 会话簿合成，所以
   installation 只能从 `Selection.InstallationID` 取，不得复用 `IdentityFor`（零值语义是
@@ -78,5 +79,5 @@
 
 ```bash
 go test ./internal/scheduler/ -count=1
-go test ./internal/scheduler/ -run 'TestConversationSkipsSlotClaim|TestReserveConversationNoNewAllocs|TestClaimAndIdentityZeroAlloc' -count=1
+go test ./internal/scheduler/ -run 'TestConversationSkipsSlotClaim|TestReserveConversationNoNewAllocs' -count=1
 ```

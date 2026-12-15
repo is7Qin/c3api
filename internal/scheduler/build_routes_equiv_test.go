@@ -298,6 +298,32 @@ func routeShapeCases() []routeShapeCase {
 			{domain.FormatOpenAIChat, "x"},
 			{domain.FormatOpenAIResponses, "x"},
 		},
+	}, {
+		// 成对形状之一（V4）：只声明 responses 的模板（siwc/BPS 的生产形状）
+		// **不得**为 search 建桶——这正是生产事故的那条越界路径。
+		name: "16 responses-only 模板：有 responses 桶、无 search 桶",
+		tpls: []*domain.Template{{
+			SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses},
+			Models:           []string{"m"},
+		}},
+		wantBucket: []routeKey{{domain.FormatOpenAIResponses, "m"}},
+		noBucket: []routeKey{
+			{domain.FormatOpenAISearch, "m"},
+			{domain.FormatOpenAISearch, ""},
+		},
+	}, {
+		// 成对形状之二（V4）：反向同理——search-only 模板不产生 responses 桶
+		// （格式能力门是逐格式的，不是"有任一格式就全放行"）。
+		name: "17 search-only 模板：有 search 桶、无 responses 桶",
+		tpls: []*domain.Template{{
+			SupportedFormats: []domain.RequestFormat{domain.FormatOpenAISearch},
+			Models:           []string{"m"},
+		}},
+		wantBucket: []routeKey{{domain.FormatOpenAISearch, "m"}},
+		noBucket: []routeKey{
+			{domain.FormatOpenAIResponses, "m"},
+			{domain.FormatOpenAIResponses, ""},
+		},
 	}}
 }
 
@@ -325,7 +351,7 @@ func TestBuildRoutesShapesMatchTheFossil(t *testing.T) {
 			}
 		})
 	}
-	require.Len(t, routeShapeCases(), 15, "形状表必须 15 条：删一行就是漏一种语义")
+	require.Len(t, routeShapeCases(), 17, "形状表必须 17 条：删一行就是漏一种语义")
 }
 
 // --- 随机差分（真正的网） ---
@@ -335,8 +361,9 @@ var (
 		credential.TypeAPIKey, credential.TypeCustom, credential.TypeCodexPAT, credential.TypeBPS, "",
 	}
 	routeRandomModels = []string{"gpt-4o", "gpt-4o-mini", "special", "claude-3", ""}
-	// 含非路由格式（search）：SupportedFormats 可以声明它，但 buildRoutes 不为它建桶。
-	routeRandomFormats = append(domain.RoutableFormats(), domain.FormatOpenAISearch)
+	// 格式池直接取生产枚举：`openai-search` 现在也在 `RoutableFormats()` 里，故
+	// 不必再单独 append（该函数每次返回新切片，也无需 Clone）。
+	routeRandomFormats = domain.RoutableFormats()
 )
 
 // randomRouteList 从 pool 里取 0–n 个元素（允许重复、允许空切片非 nil）。
@@ -553,5 +580,5 @@ func TestBuildRoutesEquivalenceA3000M100(t *testing.T) {
 	pool := routeBenchPool(t)
 	requireRoutesEquivalent(t, "A3000_M100", pool)
 	require.Len(t, buildRoutes(pool), len(domain.RoutableFormats())*routeBenchModels,
-		"5 个格式 × 100 个模型，白名单账号不产生默认桶")
+		"7 个格式 × 100 个模型，白名单账号不产生默认桶")
 }

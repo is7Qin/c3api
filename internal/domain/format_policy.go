@@ -135,9 +135,14 @@ func BPSFormatsOnly(formats []RequestFormat) bool {
 	return true
 }
 
-// RoutableFormats 返回 buildRoutes 建路由索引用的 6 个格式（不含 search），每次
-// 返回新切片。search 不进路由索引：codex search 走 scheduler.SelectOpaque 复用
-// responses 桶（见 internal/scheduler/search_opaque_topology_test.go）。
+// RoutableFormats 返回 buildRoutes 建路由索引用的 7 个格式，每次返回新切片：
+// 凡**能被选号**的请求格式都在本表内，一视同仁（`openai-search` 曾是唯一的例外，
+// 它此前按 responses 桶选号 ⇒ 只声明 responses 的模板（siwc/BPS）会被 search 选中）。
+//
+// 本表只回答「哪些格式进路由索引」，**不**回答「哪类模板能服务它」：格式能力判据
+// **唯一**是 domain.FormatAllowedFor（逐 Type 政策行）× 模板的 SupportedFormats，
+// Template.FormatSupports（逐模型）与 tplSupportsFormat（blanket 特例）两处共用它。
+// **不新增第三处判据**——siwc/BPS 的 search 正是靠政策行挡掉，而不是靠本表。
 //
 // gemini（spec chat-to-gemini §4.2 第 6 个）**必须**进本表：上游侧一切选号/路由/
 // 账号并发都按「请求格式」分桶，gemini 上游若不可路由就永远选不到账号。
@@ -153,6 +158,7 @@ func RoutableFormats() []RequestFormat {
 		FormatOpenAIResponses,
 		FormatOpenAIResponsesWS,
 		FormatOpenAIImages,
+		FormatOpenAISearch,
 		FormatAnthropic,
 		FormatGemini,
 	}

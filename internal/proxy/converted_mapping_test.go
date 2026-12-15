@@ -418,6 +418,8 @@ func TestConvertedMappingImagesSearchExclusions(t *testing.T) {
 		require.Equal(t, ct, gotCT, "multipart Content-Type preserved")
 		mu.Unlock()
 	})
+	// search 自己就是一个路由格式（openai-search 桶），且按 opaque 语义选号
+	// （ApplyModelMapping=false）——映射表存在也不得改写请求/响应字节。
 	t.Run("search_opaque_fixed_billing_never_rewrite", func(t *testing.T) {
 		var mu sync.Mutex
 		var gotBody []byte
@@ -432,7 +434,9 @@ func TestConvertedMappingImagesSearchExclusions(t *testing.T) {
 			_, _ = w.Write([]byte(`{"results":[{"type":"web_search","output":"hi"}],"id":"search_1"}`))
 		}))
 		defer up.Close()
-		tpl := &domain.Template{ID: 1, Name: "t", BaseURL: up.URL, CredentialType: credential.TypeAPIKey, SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses}, ModelMapping: map[string]domain.ModelMappingEntry{"client-model": {MappedModel: "upstream-model", Mode: domain.ModelMappingModeImplicit}}}
+		// 模板声明 openai-search（search 桶的准入），并带一枚映射表：选号不映射
+		// （ApplyModelMapping=false），所以映射只可能出现在响应改写里——本用例钉它不出现。
+		tpl := &domain.Template{ID: 1, Name: "t", BaseURL: up.URL, CredentialType: credential.TypeAPIKey, SupportedFormats: []domain.RequestFormat{domain.FormatOpenAISearch}, Models: []string{"client-model"}, ModelMapping: map[string]domain.ModelMappingEntry{"client-model": {MappedModel: "upstream-model", Mode: domain.ModelMappingModeImplicit}}}
 		accs := map[int64][]*domain.Account{10: {{ID: 1, TemplateID: 1, Template: tpl, UpstreamKey: "sk-upstream", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, MaxConcurrency: 4}}}
 		store := &captureLogStore{}
 		p := newConvertedTestProxyAccsLogs(t, accs, []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}, store, 30*time.Second)
