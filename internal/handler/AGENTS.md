@@ -180,6 +180,43 @@
   验收命令 `-run 'TestSIWCLogin|TestSupplierSurfaceRegisteredRoutes'` 才命中得到。
   改名要同步 A13 的验收命令与本文件的「验证」段，否则门禁静默假绿。
 
+## 订阅制管理面（`subscriptions.go`，spec `subscription-api` D2b，14 op）
+
+tag `subscriptions`（**相对路径** ⇒ 根包 + `BaseURL=/api/admin`，adminAuth 自动覆盖；本层零
+鉴权代码）。14 个 op 见 `openapi/openapi.yaml`；生成器在编译期强制「声明了就必须实现」。
+
+- **金额只在这里换算一次**：契约面是 USD `number` + `format: double`（float64；裸 `number` 会
+  生成 `float32`，1 USD 附近 ulp≈120 单位 ⇒ 必须 double），内部/DB 恒「单位」（1e-9 USD）。
+  入参 `httpface.USDToUnits`、出参 `httpface.UnitsToUSD`。**handler 不得 clamp/截断**：
+  `price_usd:1e300` 溢出成 `MinInt64` ⇒ service 的 `price < 0` 判据 400（fail-closed）；
+  自行钳制会静默变成最大合法值。checkout 响应里的 `amount_usd`/`pay_amount`/`rate` 是**另一套**
+  表示（既有 `CreateOrderResponse` 的 string，`FormatUSDFromMilli`/`FormatMinor`/
+  `FormatRateMicro`）——同一响应里两套金额表示不混型。
+- **`include_deleted` 缺省 true**：管理面要能看到下架/软删的套餐才能恢复/排错；用户面由 service
+  收口（只 enabled 且未软删），handler 不传该开关。
+- **`GET /subscriptions` 没有 `plan_id` 谓词**：D2a 的 `SubscriptionListQuery` 只有
+  `user_id/status/created_from/created_to` 四轴。要按套餐过滤属报表面（F 切片），别在 handler
+  加一个 service 不认识的字段来"看起来支持"。
+- **`POST /subscriptions` 的 `starts_at` 必填**：它是锚点（`period_start = B_0 = starts_at`）。
+  schema 的 `required` 不是运行时校验（严格解码只拒未知键），故 handler 显式判零值 →
+  400 `starts_at is required`。**不得**默认 now：那会把"下月开通"静默变成"今天发一期授信"。
+- **`PatchSubscription` 是七字段全量替换**：service 逐字段赋值（缺席即零值）⇒ 契约把七个字段
+  都标 `required`。缺 `period_kind` 会直接 400（词表校验），不会"保持不变"。
+- **`PatchSubscriptionCycle` 的路径段是 `n`（cycle_index）**，body 是 `granted_amount_usd`
+  （USD → 单位）；只改本期，下一期回到套餐值。
+- **`cancel` 与 `revoke` 是同一动作的两个端点别名**：都调 `RevokeSubscription`
+  （设计 v14 注 2），都幂等（第二次不再写 `subscription_revoked` 事件）。实现共用
+  `revokeSubscription` 一个私有方法，别写两份投影。
+- **`PostSubscriptionGrant` 的 `skipped` 不是错误**：`cycle: null`（整期已过/折算不足，证据是
+  service 已写的 `cycle_skipped` 事件）；`already` 会回读该槽既存周期行。
+- **`DeleteSubscriptionPlan` 是 204 无 body 的软删**：四表的 `plan_id` 是 NO ACTION 外键 ⇒
+  没有硬删入口；软删后 `GET /subscription-plans/{id}` 仍 200（存量订阅的 `plan_id` 指向它）。
+- **可空 key 不省略**：`SubscriptionDetail.plan`/`grant`、`SubscriptionCycle.change_kind`/
+  `close_reason` 等是 required+nullable（生成指针无 `omitempty`）⇒ JSON 恒出现 `null`。
+- **测试**：`internal/handler/subscriptions_test.go`（每个 op 一组：映射、金额往返与溢出、
+  `include_deleted`、`starts_at`、时间窗/分页参数原样下传、详情 null 键、七字段替换、本期覆盖、
+  三态发放、cancel/revoke 幂等、升级矩阵、14 条路由都已注册）。
+
 ## 不变量
 
 - 生成物 `api.gen.go` 不手改；schema/required/nullable/enum/maxLength 变更只能

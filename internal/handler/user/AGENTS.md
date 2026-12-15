@@ -7,12 +7,45 @@
 
 用户面路由实现（`router.go` 装配）：register / login 公开，其余 `RequireJWT`。
 
-一资源一文件：`keys.go`（客户端 key）/ `usage.go` / `stats.go` / `orders.go` / `groups.go` /
-`redemptions.go` / `management_keys.go` / `temp_balances.go` / `payment_methods.go` / `models.go` /
-`errlogs.go` / `features.go` / `custom_pages.go` / `balance_warning.go` / `auth.go` / `convert.go` /
-`handler.go`。端口与测试夹具在 `rule_port.go` / `rule_port_test.go`。
+一资源一文件：`keys.go`（客户端 key）/ `usage.go` / `stats.go` / `orders.go` /
+`subscriptions.go`（订阅制 4 op）/ `groups.go` / `redemptions.go` / `management_keys.go` /
+`temp_balances.go` / `payment_methods.go` / `models.go` / `errlogs.go` / `features.go` /
+`custom_pages.go` / `balance_warning.go` / `auth.go` / `convert.go` / `handler.go`。端口与测试夹具
+在 `rule_port.go` / `rule_port_test.go`。
 
 `api.gen.go` 是 **oapi-codegen 生成物，禁止手改**（见 `internal/handler/generate.go`）。
+
+## 订阅制用户面（`subscriptions.go`，spec `subscription-api` D2b，4 op）
+
+`GET /api/user/subscription-plans`、`GET /api/user/subscriptions`、
+`POST /api/user/subscriptions/checkout`、`POST /api/user/subscriptions/{id}/auto-renew`
+（tag `user`；鉴权 = Router 的 `RequireIdentity`，本层零鉴权代码）。
+
+- **归属在 handler 判**：列表不接任何 `user_id` 参数（service 的 `ListUserSubscriptions(userID)`
+  是唯一入口）；`auto-renew`/`checkout` 把 `currentUserID(r)` 传进 service，他人订阅由 service
+  判 NotFound ⇒ **404**（与"不存在"同形，不泄露存在性）。
+- **运维字段不下发**：`UserSubscription` 只有 `{subscription, cycles, grant}`——没有
+  events / actor / detail / raw_notify / fail_reason / credit_milli。防线是**生成类型**（字段不存在），
+  不是运行时白名单。
+- **`GetUserSubscriptions` 的分页上限是 20（= 缺省值）**：当前页每行都要经 `GetSubscription`
+  组装周期历史 + 授信行（4–5 次往返、且会读全部 events）⇒ `page_size > 20` 直接 **400**。
+  用本文件私有的 `subscriptionPageToQuery`，**不要**改共享 `pageToQuery`（上限 100，服务模型
+  目录等读面）——两者上限来自不同的成本理由。**不要**为了省往返把 cycles/grant 省掉（设计 §13
+  的「我的订阅 + 周期历史 + 授信余额」是一个不可拆的读面）。
+- **`auto-renew` 写后重读**：`SetSubscriptionAutoRenew` 的返回行没有周期历史与授信余额，
+  直接下发会让同一个 `UserSubscription` 类型随端点变形 ⇒ 写完再 `GetSubscription` 组装一次。
+- **checkout 响应是 `CreateOrderResponse` 同形 + `subscription_id`**：`amount_usd`/
+  `pay_amount`/`rate` 保持 **string**（`FormatUSDFromMilli`/`FormatMinor`/`FormatRateMicro`），
+  订阅侧的 USD `number` 字段不混入该响应。
+- **503 有两条**：`subscription.enabled=false`（service 的 `ErrFeatureDisabled`）与
+  `payment.enabled=false`（**handler 面**显式拦：D2a 的 `CheckoutSubscription` 只判订阅开关，
+  而"支付已停售"不能让用户继续拿到已签名的 pay_url；这是销售面看开关（F16）的兑现，不改 service
+  语义）。两者都在建行之前，库里不会留 `pending` 行。
+- **开关与 features**：`GetUserFeatures` 每请求读设置快照（`f.Subscription = h.svc.SubscriptionEnabled()`），
+  `false` 时用户面订阅端点 503、控制台隐藏入口；**管理面不受限**。
+- **测试**：`internal/handler/subscription_routes_test.go`（根包——用户面路由要走真实
+  `userapi.Router` 才有鉴权分流；越权 404、运维字段缺席、分页 400、checkout 形状与 503、
+  auto-renew 写后重读）。
 
 ## 不变量
 
