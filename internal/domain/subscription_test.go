@@ -592,6 +592,86 @@ func TestSubscriptionStatusOf(t *testing.T) {
 	})
 }
 
+// TestEffectiveSubscriptionStatus 权益口径的状态判据（spec subscription-entitlement
+// §1.1 / E1-1）：`source='purchase' AND status='pending'` 是**唯一**按存储状态原样返回的
+// 分支（待支付由订单驱动，不由 started_at 派生），其余行一律按真值五元组派生。
+// 门禁意义：装载期折叠（`LoadKeys`）与写路径快照（`groupEntitled`）都吃这一份判据——
+// 复制四分支 = 造出第二份真值（eval 里改分支方向，本用例必红）。
+func TestEffectiveSubscriptionStatus(t *testing.T) {
+	started := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
+	periodEnd := time.Date(2027, 1, 1, 7, 0, 0, 0, time.UTC)
+	canceledAt := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	before := started.Add(-time.Hour)
+	mid := started.Add(24 * time.Hour)
+
+	t.Run("purchase+pending 原样返回（待支付 ≠ 已开通）", func(t *testing.T) {
+		// 存储 status=pending、started_at 已过：若按真值派生会被算成 active（权益白给）。
+		require.Equal(t, SubscriptionStatusPending,
+			EffectiveSubscriptionStatus(SubscriptionStatusPending, SubscriptionSourcePurchase,
+				started, periodEnd, true, 3, nil, mid),
+			"待支付行必须保持 pending（不得因为 started_at 已过就变成 active）")
+		// 排期未到（管理员把 started_at 排到将来）同样是 pending。
+		require.Equal(t, SubscriptionStatusPending,
+			EffectiveSubscriptionStatus(SubscriptionStatusPending, SubscriptionSourcePurchase,
+				started, periodEnd, true, 3, nil, before))
+	})
+
+	t.Run("admin+pending 按真值派生（排期到点即 active）", func(t *testing.T) {
+		require.Equal(t, SubscriptionStatusActive,
+			EffectiveSubscriptionStatus(SubscriptionStatusPending, SubscriptionSourceAdmin,
+				started, periodEnd, true, 3, nil, mid),
+			"管理员排期订阅在 started_at 之后由真值派生为 active")
+		require.Equal(t, SubscriptionStatusPending,
+			EffectiveSubscriptionStatus(SubscriptionStatusPending, SubscriptionSourceAdmin,
+				started, periodEnd, true, 3, nil, before))
+	})
+
+	t.Run("存储 status 滞后于真值：装载期即降权（不依赖 sweep）", func(t *testing.T) {
+		require.Equal(t, SubscriptionStatusActive,
+			EffectiveSubscriptionStatus(SubscriptionStatusActive, SubscriptionSourceAdmin,
+				started, periodEnd, false, 0, nil, mid),
+			"期内 ⇒ active")
+		require.Equal(t, SubscriptionStatusExpired,
+			EffectiveSubscriptionStatus(SubscriptionStatusActive, SubscriptionSourceAdmin,
+				started, periodEnd, false, 0, nil, periodEnd),
+			"存储仍写 active、period_end 已过且不续费 ⇒ expired（sweep 未跑也降权）")
+		require.Equal(t, SubscriptionStatusGrace,
+			EffectiveSubscriptionStatus(SubscriptionStatusActive, SubscriptionSourceAdmin,
+				started, periodEnd, true, 3, nil, periodEnd.Add(24*time.Hour)),
+			"自动续费 + 宽限期内 ⇒ grace（仍授予权益）")
+	})
+
+	t.Run("终态与取消优先", func(t *testing.T) {
+		require.Equal(t, SubscriptionStatusCanceled,
+			EffectiveSubscriptionStatus(SubscriptionStatusCanceled, SubscriptionSourceAdmin,
+				started, periodEnd, true, 3, &canceledAt, mid),
+			"canceled_at 非空 ⇒ canceled（即使仍在期内）")
+		require.Equal(t, SubscriptionStatusExpired,
+			EffectiveSubscriptionStatus(SubscriptionStatusActive, SubscriptionSourcePurchase,
+				started, periodEnd, false, 0, nil, periodEnd.Add(time.Nanosecond)),
+			"purchase 的 active 也按真值派生（例外只针对 pending）")
+	})
+
+	t.Run("授予面 = active|grace", func(t *testing.T) {
+		// 三处消费方的共用判据：只有这两种取值的订阅授予组资格与并发 floor。
+		granting := func(st SubscriptionStatus) bool {
+			return st == SubscriptionStatusActive || st == SubscriptionStatusGrace
+		}
+		for _, tc := range []struct {
+			st   SubscriptionStatus
+			want bool
+		}{
+			{SubscriptionStatusPending, false},
+			{SubscriptionStatusActive, true},
+			{SubscriptionStatusGrace, true},
+			{SubscriptionStatusExpired, false},
+			{SubscriptionStatusCanceled, false},
+		} {
+			require.Equal(t, tc.want, granting(tc.st), "%s 的授予面判定", tc.st)
+		}
+	})
+}
+
 // TestSubscriptionSettingKeys 钉 4 个设置键在注册表里的形状（spec §4.3；越界 400 由
 // service.UpdateSetting 从注册表 Min 派生，本切片不改 service）。
 func TestSubscriptionSettingsRegistry(t *testing.T) {

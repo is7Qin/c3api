@@ -327,6 +327,34 @@ func SubscriptionStatusOf(startedAt, periodEnd time.Time, autoRenew bool, graceD
 	return SubscriptionStatusExpired
 }
 
+// EffectiveSubscriptionStatus 是**权益口径**的状态判据（spec subscription-entitlement
+// §1.1 / E1-1）：`(status, source, 真值五元组, now)` → 此刻的**有效**状态。
+//
+// 唯一例外是 `source='purchase' AND status='pending'`：那一类是「**待支付**」，由订单
+// 驱动（`checkout` 建行时 `status` 就是 `pending`），**不能**按 `started_at` 派生——否则
+// 未付款行会在 `started_at <= now` 时被算成 `active`，权益白给、支付履约还会撞上
+// 「已 active ⇒ alreadyPaid」。这类行原样返回存储状态（`pending`）。
+//
+// 其它行一律按 `SubscriptionStatusOf` 的真值五元组派生：**存储列可能滞后于真值**
+// （`status` 的唯一落库写点是 sweep 的 `recomputeStatusTx`；E1 不跑 sweep），所以
+// 「订阅此刻还算不算数」必须用本判据，**不能**直接读 `status` 列。
+//
+// 消费方三处、判据只有这一份（复制四分支 = 造出第二份真值）：
+//   - `repository.KeyRepo.LoadKeys` 的装载期折叠（组资格 + 并发 floor）；
+//   - `service.groupEntitled`（写路径快照，与装载期同源）；
+//   - `service.recomputeStatusTx`（状态落库前的派生，本身即唯一写点）。
+//
+// 授予面 = `active` 或 `grace`（设计 §7.1：grace **只保留权益**，不新发授信）；
+// `pending`（待支付/排期未到）/ `expired` / `canceled` 一律不授予。
+func EffectiveSubscriptionStatus(status SubscriptionStatus, source SubscriptionSource,
+	startedAt, periodEnd time.Time, autoRenew bool, graceDays int,
+	canceledAt *time.Time, now time.Time) SubscriptionStatus {
+	if source == SubscriptionSourcePurchase && status == SubscriptionStatusPending {
+		return status
+	}
+	return SubscriptionStatusOf(startedAt, periodEnd, autoRenew, graceDays, canceledAt, now)
+}
+
 // RemainingRatioBP 是「本期剩余比例」的万分数（设计 §7.5 升级折算；spec D2a §1 钉死口径）：
 //
 //	now <= periodStart            ⇒ 10000（整周期剩余）
