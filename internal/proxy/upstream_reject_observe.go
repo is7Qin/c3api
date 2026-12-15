@@ -18,6 +18,11 @@ package proxy
 // （`internal/proxy/AGENTS.md` 的「码表只有一份」不变量）。客户端仍拿到原有的
 // 归一 502/透传状态，响应字节与计费不受影响。
 //
+// 指纹面口径（V7）：被指纹遍历的 `body` 是**协议转换后、SDK 整形前**的出网前体
+// ——平台面整形（`input[]` 白名单、`tools[]` 闭集白名单）在 SDK 内、本观测点之后
+// 执行，且**只删不增** ⇒ 被平台删掉的类型仍然出现在指纹里，这正是观测意图
+// （「哪种请求形状被拒」而不是「平台最后放行了什么」）。
+//
 // 落点唯一（`pipeline.go` 的 `failoverLoopWithPlan`，`latency` 采样之后、
 // `classifyFailoverAttempt` 之前）：4 个调用点（chat/responses/messages/images/
 // gemini 原生、gemini `:countTokens`、search、responses-ws）共用本骨架，覆盖
@@ -83,17 +88,30 @@ type upstreamRejectGateKey struct {
 }
 
 // upstreamRejectKeyNamesExcluded 是**不进日志**的客户端自定义键容器：容器名本身
-// 与整个子树都不采（`metadata`、`*.properties`、`*.schema`、`*.json_schema`、
-// `*.arguments`、`*.headers`）。这些容器装的是客户端内容（元数据、JSON Schema
-// 属性名、工具参数、自定义请求头），既不是协议词汇也不是我们的观测面——写进
-// 日志就是泄漏请求内容（spec §3.2.2 指纹口径 + V7「绝不出现请求内容」）。
+// 与整个子树都不采（`*.properties`、`*.schema`、`*.json_schema`、`*.arguments`、
+// `*.headers`）。这些容器装的是客户端内容（JSON Schema 属性名、工具参数、自定义
+// 请求头），既不是协议词汇也不是我们的观测面——写进日志就是泄漏请求内容
+// （spec §3.2.2 指纹口径 + V7「绝不出现请求内容」）。
+//
+// 元数据容器（`metadata` / `client_metadata` / `turn_metadata`）同一个内容面，
+// 走 `upstreamRejectNameExcluded` 的 `*metadata` 后缀判据，不重复列在这里。
 var upstreamRejectKeyNamesExcluded = map[string]struct{}{
-	"metadata":    {},
 	"properties":  {},
 	"schema":      {},
 	"json_schema": {},
 	"arguments":   {},
 	"headers":     {},
+}
+
+// upstreamRejectNameExcluded 判定客户端内容容器名：固定名单 + 后缀匹配
+// `*metadata`（`metadata` 是请求级元数据、`client_metadata` 是客户端会话元数据、
+// `turn_metadata` 是每轮元数据——三种拼写同一内容面）。命中即**整棵子树不下探**：
+// 不占节点/深度预算、不置 `trunc`（容器里的成员与 `type` 值都不属于观测面）。
+func upstreamRejectNameExcluded(name string) bool {
+	if _, ok := upstreamRejectKeyNamesExcluded[name]; ok {
+		return true
+	}
+	return strings.HasSuffix(name, "metadata")
 }
 
 // observeUpstreamReject 通用上游拒绝观测的唯一实现（只接标量/只读入参——
@@ -270,8 +288,9 @@ func truncateRunes(s string, max int) string {
 // 转换方向）：返回 `req_top_keys` / `req_type_hist` / `req_key_hist` 三个已
 // 格式化的字段值 + 「是否命中任何上限」。
 //
-// 指纹取自**落点的 `body`**，即协议转换后、上游实际收到的体（chat→responses
-// 时是 responses 形：`input[]`/`input[].type`）。客户端原始形状在该点不可得。
+// 指纹取自**落点的 `body`**，即协议转换后、**SDK 整形前**的出网前体（chat→responses
+// 时是 responses 形：`input[]`/`input[].type`）。客户端原始形状在该点不可得；
+// 平台面整形只删不增，故被删类型会出现在指纹里——这正是观测意图。
 func upstreamRejectFingerprint(body []byte) (topKeys, typeHist, keyHist string, truncated bool) {
 	root := gjson.ParseBytes(body)
 	if !root.IsObject() {
@@ -283,7 +302,7 @@ func upstreamRejectFingerprint(body []byte) (topKeys, typeHist, keyHist string, 
 		typeHits: make(map[string]int, 8),
 		keyHits:  make(map[string]int, 8),
 	}
-	scan.walk(root, 0, true)
+	scan.walk(root, 0)
 
 	keys := make([]string, 0, upstreamRejectTopKeysLimit+1)
 	root.ForEach(func(k, _ gjson.Result) bool {
@@ -291,8 +310,8 @@ func upstreamRejectFingerprint(body []byte) (topKeys, typeHist, keyHist string, 
 		return true
 	})
 	topKeys, topTrunc := upstreamRejectTopKeys(keys)
-	typeHist, typeTrunc := upstreamRejectHistogram(scan.typeHits, upstreamRejectTypeDistinctMax, isLowerTypeName)
-	keyHist, keyTrunc := upstreamRejectHistogram(scan.keyHits, upstreamRejectKeyDistinctMax, isKeyName)
+	typeHist, typeTrunc := upstreamRejectHistogram(scan.typeHits, upstreamRejectTypeDistinctMax)
+	keyHist, keyTrunc := upstreamRejectHistogram(scan.keyHits, upstreamRejectKeyDistinctMax)
 	return topKeys, typeHist, keyHist, truncated || scan.trunc || topTrunc || typeTrunc || keyTrunc
 }
 
@@ -308,10 +327,11 @@ type upstreamRejectScan struct {
 // walk 有界遍历：深度 ≤6 采 `type` 成员字符串值、深度 ≤3 采成员名；
 // 节点上限 20000、深度上限命中即停并置 `trunc`。
 //
-// `collectKeys` 沿子树传递：进入客户端自定义键容器（见
-// `upstreamRejectKeyNamesExcluded`）后整棵子树既不采成员名、也不采 type 值
-// ——两样都是客户端内容面（容器名本身也不采）。
-func (s *upstreamRejectScan) walk(v gjson.Result, depth int, collectKeys bool) {
+// 客户端自定义键容器（见 `upstreamRejectNameExcluded`）的元素**整棵不下探**：
+// 既不占节点/深度预算，也不置 `trunc`——那里是客户端内容面，既不该进日志，也不该
+// 用它的体量把真正要观测的协议键挤出预算（一个带 2 万成员 `metadata` 的请求不得
+// 让 `input[].type` 消失）。
+func (s *upstreamRejectScan) walk(v gjson.Result, depth int) {
 	if s.trunc {
 		return
 	}
@@ -327,18 +347,19 @@ func (s *upstreamRejectScan) walk(v gjson.Result, depth int, collectKeys bool) {
 				return false
 			}
 			name := k.Str // 对象迭代时 key.Str 是成员名
-			_, excluded := upstreamRejectKeyNamesExcluded[name]
-			childKeys := collectKeys && !excluded
+			if upstreamRejectNameExcluded(name) {
+				return true // 客户端内容容器：整棵子树不进观测面
+			}
 			memberDepth := depth + 1
-			if childKeys && memberDepth <= upstreamRejectKeyDepthMax && isKeyName(name) {
+			if memberDepth <= upstreamRejectKeyDepthMax && isKeyName(name) {
 				s.keyHits[name]++
 			}
-			if childKeys && memberDepth <= upstreamRejectTypeDepthMax &&
+			if memberDepth <= upstreamRejectTypeDepthMax &&
 				name == "type" && val.Type == gjson.String && isLowerTypeName(val.Str) {
 				s.typeHits[val.Str]++
 			}
 			if memberDepth < upstreamRejectTypeDepthMax {
-				s.walk(val, memberDepth, childKeys)
+				s.walk(val, memberDepth)
 			} else if val.IsObject() || val.IsArray() {
 				// 深度上限：更深的成员名/type 值不可观测 ⇒ 显式回传截断。
 				s.trunc = true
@@ -347,7 +368,13 @@ func (s *upstreamRejectScan) walk(v gjson.Result, depth int, collectKeys bool) {
 		})
 	case v.IsArray():
 		v.ForEach(func(_, val gjson.Result) bool {
-			s.walk(val, depth+1, collectKeys)
+			// 数组分支的深度上限（与对象分支同一条判据）：元素在 depth+1，
+			// 超过 type 深度上限即不可观测 ⇒ 显式回传截断，而不是无界递归。
+			if depth+1 > upstreamRejectTypeDepthMax {
+				s.trunc = true
+				return false
+			}
+			s.walk(val, depth+1)
 			return !s.trunc
 		})
 	}
@@ -377,10 +404,10 @@ func upstreamRejectTopKeys(keys []string) (string, bool) {
 // 按出现次数降序（并列按键名升序）取前 max 个，其余折叠成 `other`（计数求和），
 // 输出按键名升序的 `name=count` 逗号列表，整串截断 300。
 //
-// 折叠发生 ⇒ 返回的 truncated = true（有界截断必须显式回传）。`keep` 是名字的
-// 字符集/长度判据：非规范名字**不丢弃而是计入 other**（丢弃会让总数撒谎，且
-// 名字本身已经过字符集过滤，不会带出内容）。
-func upstreamRejectHistogram(hits map[string]int, max int, keep func(string) bool) (string, bool) {
+// 折叠发生 ⇒ 返回的 truncated = true（有界截断必须显式回传）。命中表只装
+// `isKeyName`/`isLowerTypeName` 已放行的名字（过滤在 `walk` 入账前完成），所以这里
+// 不需要第二道字符集判据——`other` 只表示「distinct 超上限」这一种事实。
+func upstreamRejectHistogram(hits map[string]int, max int) (string, bool) {
 	type bucket struct {
 		name  string
 		count int
@@ -388,10 +415,6 @@ func upstreamRejectHistogram(hits map[string]int, max int, keep func(string) boo
 	buckets := make([]bucket, 0, len(hits))
 	other := 0
 	for name, count := range hits {
-		if !keep(name) {
-			other += count
-			continue
-		}
 		buckets = append(buckets, bucket{name: name, count: count})
 	}
 	sort.Slice(buckets, func(i, j int) bool {

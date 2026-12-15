@@ -153,7 +153,7 @@
 
 ## 最近变更
 
-- 2026-12（`siwc-platform-tool-whitelist`，SDK 重钉到 `278e91e`）：
+- 2026-12（`siwc-platform-tool-whitelist`，SDK commit `278e91e` 引入；仓库最终 pin = `4971ca2`）：
   - **平台面 `tools[]` 由黑名单改为闭集白名单** `{function, custom, web_search,
     namespace}`（SDK `platformToolTypeAllowed`）：闭集外一律删（`tool_search` /
     `programmatic_tool_calling` / `image_generation` / `computer` / `shell` /
@@ -174,7 +174,7 @@
     压缩拼写 + codex-oauth 对照臂逐字节全留）与新增
     `TestSIWCPlatformBodyToolChoiceWhitelist`（`tool_choice` 的 14 格真值表）。
 - 2026-12（`siwc-platform-input-normalization` + `siwc-expired-token-refresh` 的
-  c3api 半边，SDK 重钉到 `4bc4c44`）：
+  c3api 半边，SDK commit `4bc4c44` 引入；仓库最终 pin = `4971ca2`）：
   - **平台体（SDK 侧）**：`codex-sdk` 的 `profileBody` 现在对 `input[]` 做**白名单
     过滤**（`message`/`item_reference`/`additional_tools`/`compaction`/
     `compaction_summary`/`context_compaction`/`reasoning`/`web_search_call`/

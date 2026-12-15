@@ -404,8 +404,10 @@
     凭据类型分支**。
   - **`format` 取骨架形参**，`route_format` 归一（`st.routeFormat` 为空回落 `format`）：
     `routeFormat` 只在转换路由有真值，其余三条车道恒空且没有协议转换能力 ⇒ 归一后
-    「`route_format != format` ⟺ 协议转换」成立。指纹取自落点的 `body`，即**协议转换
-    后、上游实际收到的体**。
+    「`route_format != format` ⟺ 协议转换」成立。指纹取自落点的 `body`，即**协议转换后、
+    SDK 整形前**的出网前体：平台面整形（`input[]` 白名单 / `tools[]` 闭集白名单）在
+    SDK 内、观测点之后执行且**只删不增** ⇒ 被平台删掉的类型会出现在指纹里，这正是
+    观测意图（要答「哪种请求形状被拒」，不是「平台最后放行了什么」）。
   - **实现顺序固定**（`gjson` 的 `[]byte` 入口会把整个文档复制一次，`max_body_size`
     默认 64 MiB）：①触发判据 ②取 `up_code`（零复制单键扫描 `strip_scan.go` 原语）
     ③查限频门 ④门放行后才建直方图与 `logx.*` 字段 ⑤`Warn`。
@@ -419,18 +421,25 @@
     的「码表只有一份」不变量）；客户端响应字节与计费不受影响。
   - **指纹有界**：顶层键 ≤16、type 值直方图 distinct ≤12、键名直方图 distinct ≤16
     （余归 `other`）、遍历深度 ≤6（type）/≤3（成员名）、节点 ≤20000；**任一上限命中
-    ⇒ `req_shape_trunc=true`**（有界截断必须显式回传）。`metadata`/`*.properties`/
-    `*.schema`/`*.json_schema`/`*.arguments`/`*.headers` **整棵子树**（含容器名）不进
-    日志——那是客户端内容面。`up_message` 五源兜底到 `respBody` 原文，去控制字符后
+    ⇒ `req_shape_trunc=true`**（有界截断必须显式回传）。深度上限对**对象成员与数组
+    元素两条路径同判**（数组分支不得无界递归）。`metadata`/`client_metadata`/
+    `turn_metadata`（`*metadata` 后缀）、`*.properties`/`*.schema`/`*.json_schema`/
+    `*.arguments`/`*.headers` 的**整棵子树不下探**——不占节点/深度预算、不置
+    `trunc`、容器名亦不采（客户端内容面；两万成员的 `metadata` 不得把被拒 item 类型
+    挤出日志）。`up_message` 五源兜底到 `respBody` 原文，去控制字符后
     **rune 安全截断 200**。
   - **helper 只接标量**（`reqID/format/routeFormat/accountID/templateID/lane/code/body/
     respBody`），**不得**出现 `*api.Selection` 形参；新增该文件必须同提交把
     `datapath_contract_gate_test.go` 的 `datapathScanFiles` **62 → 63**（其余三个锚点
     不变）。WS 车道因此在本片**零观测输出**（spec R6 已声明），靠 HTTP 车道与
-    `err_logs` 覆盖。
+    `err_logs` 覆盖；该判据由 `...Lanes` 的 WS 子用例**真派发**后钉住（拨号 → 写一帧
+    合法 `response.create` → 读到上游 4xx 错误帧 → 断言零观测行）——只拨号不写首帧
+    时一次 attempt 都没发生，用例会恒绿。
   - 门禁：`TestUpstreamRejectObserveLogContract` / `...GateKeyed` / `...MessageSources` /
-    `...FingerprintBounds` / `...TriggerPredicate` / `...Lanes`（四车道 + 两个 siwc 形状 +
-    WS 零输出）。
+    `...FingerprintBounds`（distinct 上限、两条深度路径、节点上限、metadata 体量、
+    嵌套 `properties`、`client_metadata`/`turn_metadata` 成员名）/ `...TriggerPredicate` /
+    `...Lanes`（四车道 + 两个 siwc 形状 + WS 零输出；车道 ① 另钉落点回归：零
+    `usage_logs` 行 + 恰一条带 latency 的 `attempt_logs`）。
 - 测试：只用 require；禁 `t.Parallel`、禁 `time.Sleep`（用屏障或可确定观测，例如未 Start
   的 `ContBindWorker` 的 `Queued()`、会话簿存储替身的 SaveTurns channel）。
 - **宿主工具调用计数（spec `hosted-tool-call-billing`，v7）**：`usage_logs.call_count =

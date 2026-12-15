@@ -9,11 +9,14 @@ package proxy
 //   - 日志面契约（固定文案字面量、精确键集、逐字段上限）；
 //   - 限频键 `(template_id, format, up_code)` 与 `up_code` 的复制+截断；
 //   - 指纹有界（distinct/深度/节点上限 ⇒ `req_shape_trunc`）与客户端内容面豁免
-//     （`metadata`/`*.properties` 子树不进日志）；
+//     （`metadata`/`client_metadata`/`turn_metadata`/`*.properties` 子树整体不下探：
+//     不占节点/深度预算、不置 `trunc`）；
 //   - 四条车道（responses 直连 / chat→responses 转换 / gemini 原生 / search）各
-//     一条且钉住 `format`/`route_format`；
+//     一条且钉住 `format`/`route_format`，并钉住落点回归（4xx 不可计费 ⇒ 零
+//     `usage_logs` 行、`attempt_logs` 恰一行带 latency）；
 //   - siwc 平台面拒绝形状只作为**数据**出现（无专用分支）；
-//   - WS 车道结构性零输出（`len(body) > 0` 判据）。
+//   - WS 车道结构性零输出（`len(body) > 0` 判据）——**真派发**后再断言，否则用例
+//     恒绿（只拨号不写首帧 = 一次 attempt 都没发生）。
 //
 // 进程级限频表是全局状态：每个子用例开头 `resetUpstreamRejectGate`（同包测试
 // 串行，t.Parallel=0），并尽量用唯一 template_id/up_code 做第二道隔离。
@@ -24,10 +27,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/api"
@@ -266,6 +272,19 @@ func TestUpstreamRejectObserveFingerprintBounds(t *testing.T) {
 		require.True(t, rec["req_shape_trunc"].(bool), "深度上限命中 ⇒ trunc")
 	})
 
+	t.Run("数组分支深度上限", func(t *testing.T) {
+		// 8 层嵌套数组 + 标量叶：数组分支同样受深度上限约束（第 6 层数组的元素
+		// 在深度 7 > 6）⇒ trunc；无该判据时数组递归无界且永不截断。
+		var b strings.Builder
+		b.WriteString(`{"a":`)
+		b.WriteString(strings.Repeat("[", 8))
+		b.WriteString(`1`)
+		b.WriteString(strings.Repeat("]", 8))
+		b.WriteString(`}`)
+		rec := observe(206, b.String())
+		require.True(t, rec["req_shape_trunc"].(bool), "数组嵌套深度上限命中 ⇒ trunc")
+	})
+
 	t.Run("节点上限", func(t *testing.T) {
 		var b strings.Builder
 		b.WriteString(`{"input":[`)
@@ -288,6 +307,52 @@ func TestUpstreamRejectObserveFingerprintBounds(t *testing.T) {
 			require.NotContains(t, keyHist, leak, "客户端内容容器不得进键名直方图（%s）：%s", leak, keyHist)
 		}
 		require.Equal(t, "metadata,tools", rec["req_top_keys"], "顶层键面保留协议键")
+	})
+
+	t.Run("metadata 体量不挤占观测预算", func(t *testing.T) {
+		// 2 万成员的 `metadata`（超过节点上限）：整棵子树不下探 ⇒ 不占节点/深度
+		// 预算、不置 trunc，`input[].type` 照旧可见（被拒类型不能被客户端元数据
+		// 挤出日志）。
+		var b strings.Builder
+		b.WriteString(`{"metadata":{`)
+		for i := 0; i < upstreamRejectNodeMax+50; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`"k_`)
+			b.WriteString(strconv.Itoa(i))
+			b.WriteString(`":0`)
+		}
+		b.WriteString(`},"input":[{"type":"mcp_call"}]}`)
+		rec := observe(213, b.String())
+		require.Contains(t, rec["req_type_hist"].(string), "mcp_call=1",
+			"被拒 item 类型必须在指纹里可见：%v", rec["req_type_hist"])
+		require.False(t, rec["req_shape_trunc"].(bool), "metadata 子树不占节点/深度预算 ⇒ 无截断")
+	})
+
+	t.Run("嵌套 properties 的 function tool", func(t *testing.T) {
+		// `tools[].parameters.properties` 里再嵌对象：排除容器整棵不下探 ⇒ 客户端
+		// schema 的深度不会把观测面顶成截断。
+		rec := observe(214, `{"tools":[{"type":"function","parameters":{"type":"object",`+
+			`"properties":{"a":{"type":"string","nested":{"deeper":{"deepest":{"x":1}}}}}}}]}`)
+		require.False(t, rec["req_shape_trunc"].(bool), "properties 子树不占深度预算 ⇒ 无截断")
+		typeHist := rec["req_type_hist"].(string)
+		require.Contains(t, typeHist, "function=1", "工具类型仍可见：%s", typeHist)
+		require.NotContains(t, typeHist, "string", "schema 里的 type 值是客户端内容，不得进日志：%s", typeHist)
+	})
+
+	t.Run("client_metadata / turn_metadata 成员名不入键名直方图", func(t *testing.T) {
+		rec := observe(215, `{"client_metadata":{"session_id":"s-1","nested_map":{"tenant_id":"t"}},`+
+			`"input":[{"type":"message","turn_metadata":{"trace_id":"tr-1","owner_email":"a@b"}}]}`)
+		keyHist := rec["req_key_hist"].(string)
+		for _, leak := range []string{
+			"client_metadata", "session_id", "nested_map", "tenant_id",
+			"turn_metadata", "trace_id", "owner_email",
+		} {
+			require.NotContains(t, keyHist, leak, "元数据容器（含容器名）不得进键名直方图（%s）：%s", leak, keyHist)
+		}
+		require.Contains(t, keyHist, "type=1", "协议键照旧采集：%s", keyHist)
+		require.False(t, rec["req_shape_trunc"].(bool))
 	})
 }
 
@@ -323,7 +388,10 @@ func TestUpstreamRejectObserveLanes(t *testing.T) {
 				`"param":"input","type":"invalid_request_error"}}`))
 		}))
 		defer up.Close()
-		p := fx.attach(newTestProxyFormatLogs(t, up.URL, domain.FormatOpenAIResponses, &captureLogStore{}))
+		store := &captureLogStore{}
+		p := fx.attach(newTestProxyFormatLogs(t, up.URL, domain.FormatOpenAIResponses, store))
+		attempts := &captureAttemptSink{}
+		p.SetAttemptLogs(attempts)
 
 		rec := postViaRouter(p, "/v1/responses", map[string]string{"Authorization": "Bearer ck-1"},
 			[]byte(`{"model":"gpt-4o","input":[{"type":"message","role":"user","content":"hi"}]}`))
@@ -338,6 +406,27 @@ func TestUpstreamRejectObserveLanes(t *testing.T) {
 		require.Equal(t, "lane_responses", records[0]["up_code"])
 		require.Equal(t, "input", records[0]["up_param"])
 		require.Equal(t, "lane one rejected", records[0]["up_message"])
+
+		// 落点回归：观测只是多加一条 WARN，不碰落库面——4xx 不可计费 ⇒ usage_logs
+		// 零行；而这一跳确实发生过（attempt_logs 恰一行，latency 字段在且非负）。
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, p.rec.Close(ctx), "排空 usage_logs 通道（无 sleep/轮询）")
+		require.NoError(t, p.errlog.Close(ctx))
+		store.mu.Lock()
+		rows := append([]*domain.UsageLog(nil), store.logs...)
+		store.mu.Unlock()
+		var usageRows int
+		for _, row := range rows {
+			if row.ErrorType == domain.ErrNone {
+				usageRows++
+			}
+		}
+		require.Zero(t, usageRows, "4xx 不可计费：usage_logs 零行（共享 store 里的错误明细除外）")
+		attemptRows := attempts.snapshot()
+		require.Len(t, attemptRows, 1, "这一跳确实派发过：attempt_logs 恰一行")
+		require.GreaterOrEqual(t, attemptRows[0].LatencyMS, int64(0), "latency 字段存在且非负")
+		require.Equal(t, http.StatusBadRequest, attemptRows[0].StatusCode)
 	})
 
 	t.Run("② chat→responses 转换", func(t *testing.T) {
@@ -488,7 +577,14 @@ func TestUpstreamRejectObserveLanes(t *testing.T) {
 		fx := newRejectWarnFixture(t)
 		// WS 拨号 4xx：上游体带 message（`respBody` 非空），但骨架收到的 `body`
 		// 是 nil（WS 传 nil）⇒ `len(body) > 0` 判据不命中，零观测行。
+		//
+		// **必须先真派发**：WS 车道的拨号发生在网关读到首个请求帧之后，只拨号不
+		// 写首帧时一次 attempt 都没发生 ⇒ 用例恒绿（观测行的有无与判据无关）。
+		// 因此这里写一帧合法 `response.create`，确认上游被拨号、客户端拿到上游
+		// 拒绝帧，再断言零观测行；删掉 `len(body) > 0` 判据这条用例必须变红。
+		var dials atomic.Int64
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			dials.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":{"code":"ws_static_denied","message":"ws static denied"}}`))
@@ -499,13 +595,13 @@ func TestUpstreamRejectObserveLanes(t *testing.T) {
 
 		c := dialResponsesWS(t, srv)
 		defer c.CloseNow()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		for {
-			if _, _, err := c.Read(ctx); err != nil {
-				break
-			}
-		}
+		require.NoError(t, c.Write(context.Background(), websocket.MessageText,
+			[]byte(`{"type":"response.create","model":"gpt-4o","input":"hi"}`)))
+		ef := readResponsesWSFrame(t, c)
+		require.Contains(t, string(ef), `"type":"error"`, "WS 车道 4xx 仍走既有错误帧面：%s", ef)
+		require.Contains(t, string(ef), `"error":{"message":"ws static denied"}`, "上游 message 经错误帧交付：%s", ef)
+		require.EqualValues(t, 1, dials.Load(), "首帧之后上游必须被真拨号（否则本用例恒绿）")
+
 		require.Empty(t, fx.records(t), "WS 车道 body==nil ⇒ 零观测行（spec R6 已声明）")
 	})
 }
