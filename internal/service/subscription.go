@@ -525,17 +525,16 @@ func (s *Service) cycleBoundary(sub *domain.Subscription, cycles []*domain.Subsc
 // recomputeStatusTx 由真值五元组派生状态并在需要时落库（设计 §7.1 的**第二处**写点，
 // spec §1.1 的 C1 修复）。
 //
-// **跳过 `source='purchase' AND status='pending'`**：那一类是「待支付」，由订单驱动，
-// 不由 `started_at` 派生（见文件头）。其余行一律按 `SubscriptionStatusOf` 落库。
+// 派生用的是与装载期折叠/写路径快照**同一份**判据
+// `domain.EffectiveSubscriptionStatus`（spec subscription-entitlement §1.1）：它内建
+// 「`source='purchase' AND status='pending'` = 待支付，由订单驱动、不由 `started_at`
+// 派生」这一条例外（见文件头），因此这里不再手写那段 if——三处共用同一份四分支。
 //
-// 返回落库后的状态（调用方据此判分支，**不要**再自己调 `SubscriptionStatusOf`——
-// 两处判定会分叉）。
+// 返回落库后的状态（调用方据此判分支，**不要**再自己调
+// `SubscriptionStatusOf`/`EffectiveSubscriptionStatus`——两处判定会分叉）。
 func (s *Service) recomputeStatusTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, now time.Time) (domain.SubscriptionStatus, error) {
-	if sub.Source == domain.SubscriptionSourcePurchase && sub.Status == domain.SubscriptionStatusPending {
-		return sub.Status, nil
-	}
-	st := domain.SubscriptionStatusOf(sub.StartedAt, sub.PeriodEnd, sub.AutoRenew,
-		sub.GraceDays, sub.CanceledAt, now)
+	st := domain.EffectiveSubscriptionStatus(sub.Status, sub.Source, sub.StartedAt,
+		sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt, now)
 	if st == sub.Status {
 		return st, nil
 	}
@@ -663,7 +662,10 @@ func (s *Service) CreateSubscription(ctx context.Context, in AdminSubscriptionIn
 	if err != nil {
 		return nil, mapSubscriptionWriteErr(err)
 	}
-	s.publish(ctx, notify.Change{Users: true})
+	// 订阅行变了 ⇒ 组资格/并发 floor 的输入也变了：本地 inv.Keys()（NOTIFY 自播
+	// 被跳过——只 publish 本地不生效）+ 跨实例 publish{Users, Keys}。
+	s.inv.Keys()
+	s.publish(ctx, notify.Change{Users: true, Keys: true})
 	s.log.Info("subscription: admin grant", logx.String("lane", "grant"),
 		logx.Int64("subscription_id", out.ID), logx.Int64("plan_id", out.PlanID),
 		logx.Int64("user_id", out.UserID), logx.String("status", string(out.Status)))
@@ -713,7 +715,9 @@ func (s *Service) PatchSubscriptionTerms(ctx context.Context, subID int64, in Su
 	if err != nil {
 		return nil, mapSubscriptionWriteErr(err)
 	}
-	s.publish(ctx, notify.Change{Users: true})
+	// 条款（组/并发 floor/宽限天数）变了 ⇒ 权益输入变了：本地 Keys + 远端 Keys。
+	s.inv.Keys()
+	s.publish(ctx, notify.Change{Users: true, Keys: true})
 	s.log.Info("subscription: terms patched", logx.String("lane", "grant"),
 		logx.Int64("subscription_id", out.ID), logx.Int64("price", out.Price),
 		logx.Int64("allowance", out.Allowance))
@@ -865,7 +869,9 @@ func (s *Service) GrantSubscriptionCycle(ctx context.Context, subID int64, actor
 	if err != nil {
 		return IssueOutcomeSkipped, nil, mapSubscriptionWriteErr(err)
 	}
-	s.publish(ctx, notify.Change{Users: true})
+	// 补发推进 period_end ⇒ 派生状态/权益变化：本地 Keys + 远端 Keys。
+	s.inv.Keys()
+	s.publish(ctx, notify.Change{Users: true, Keys: true})
 	s.log.Info("subscription: cycle granted", logx.String("lane", "grant"),
 		logx.Int64("subscription_id", subID), logx.String("outcome", string(outcome)))
 	return outcome, out, nil
@@ -918,7 +924,9 @@ func (s *Service) RevokeSubscription(ctx context.Context, subID int64, actorID i
 	if err != nil {
 		return nil, mapSubscriptionWriteErr(err)
 	}
-	s.publish(ctx, notify.Change{Users: true})
+	// 吊销 ⇒ 订阅授予立即收回（组资格 + floor）：本地 Keys + 远端 Keys。
+	s.inv.Keys()
+	s.publish(ctx, notify.Change{Users: true, Keys: true})
 	s.log.Info("subscription: revoked", logx.String("lane", "revoke"),
 		logx.Int64("subscription_id", subID))
 	return out, nil
@@ -972,7 +980,10 @@ func (s *Service) SetSubscriptionAutoRenew(ctx context.Context, userID, subID in
 	if err != nil {
 		return nil, mapSubscriptionWriteErr(err)
 	}
-	s.publish(ctx, notify.Change{Users: true})
+	// auto_renew 是派生状态的输入之一（期末是否进 grace ⇒ 是否保留权益）：
+	// 本地 Keys + 远端 Keys（spec subscription-entitlement §1.4 的七条之一）。
+	s.inv.Keys()
+	s.publish(ctx, notify.Change{Users: true, Keys: true})
 	s.log.Info("subscription: auto renew", logx.Int64("subscription_id", subID),
 		logx.Bool("auto_renew", enabled))
 	return out, nil
@@ -1437,9 +1448,12 @@ func (s *Service) ChangeSubscription(ctx context.Context, subID, planID, actorID
 	if err != nil {
 		return nil, mapSubscriptionWriteErr(err)
 	}
-	// 余额已变更 ⇒ 本地 auth + 余额快照刷新，再广播其余实例（照 user.go 的先例）。
+	// 余额已变更 ⇒ 本地 auth + 余额快照刷新，再广播其余实例（照 user.go 的先例）；
+	// 升级同时整体替换条款（组/并发 floor）⇒ 权益输入也变了，Keys 位必须同一
+	// 条 NOTIFY 一起发（本地 inv.Keys() 同款）。
 	s.inv.Users()
-	s.publish(ctx, notify.Change{Users: true})
+	s.inv.Keys()
+	s.publish(ctx, notify.Change{Users: true, Keys: true})
 	// 日志字段照 spec §6 的清单：`proration_bp/grant_units/credit_discount/charged_units`
 	// 必须是**这一笔**的真实值（写死 0 会让升级对账失去唯一的运行期证据）。
 	s.log.Info("subscription: upgraded", logx.String("lane", "upgrade"),

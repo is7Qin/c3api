@@ -24,12 +24,17 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/inputmodel"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/settingssnap"
 )
 
 // TestGroupEntitlementInvalidation 六路径的本地 inv.Keys() + 远端 Keys:true。
@@ -268,4 +273,295 @@ func TestGroupEntitlementInvalidationPGVisibility(t *testing.T) {
 	require.True(t, entitled(), "批量转回 public ⇒ LoadKeys 重算 true")
 	require.GreaterOrEqual(t, rec.countKind("keys"), 1, "UpdateGroupsBatch(visibility) 本地 inv.Keys()")
 	require.GreaterOrEqual(t, pr.countKeys(), 1, "UpdateGroupsBatch(visibility) 远端 Keys:true")
+}
+
+// --- 订阅权益（spec subscription-entitlement E1-5） ---------------------------
+
+// 订阅授予是组资格与并发下限的**第四输入**，所以订阅写路径也必须让 auth 快照
+// 全量重载——与上面六条组/授予路径同一条纪律（本地 `inv.Keys()` + 跨实例
+// `publish{Keys:true}`）。七条路径逐条断言（变异 = 删任一处 Keys ⇒ 本条必红）：
+//
+//	1. CreateSubscription        后台开通（建行 / 立即发放）
+//	2. PatchSubscriptionTerms    改条款（组 / concurrency_floor / grace_days）
+//	3. GrantSubscriptionCycle    补发（推进 period_end ⇒ 派生状态变化）
+//	4. RevokeSubscription        吊销（订阅授予立即收回）
+//	5. ChangeSubscription        升级（条款整体替换 + 扣余额）
+//	6. SetSubscriptionAutoRenew  自动续费开关（期末是否进 grace ⇒ 是否保留权益）
+//	7. CompleteOrder             履约尾部（`if !alreadyPaid` 内）
+//
+// 反向门：`PatchSubscriptionCycle`（只改本期授信额度）与 `CheckoutSubscription`
+// （建 pending 采购行，pending **不授予**）都只发 `Users`、**不**发 `Keys`。
+
+// subInvalidationPGEnv 一条矩阵用例的运行场（真仓储 + 两侧记录器 + 支付替身）。
+type subInvalidationPGEnv struct {
+	svc   *Service
+	repos *repository.Repository
+	rec   *invRecorder
+	pr    *pubRecorder
+	plan  *domain.SubscriptionPlan
+	user  *domain.User
+	group *domain.Group
+}
+
+// clear 清空两侧记录器（播种阶段的失效不算被测写路径的账）。
+func (e *subInvalidationPGEnv) clear() {
+	e.rec.mu.Lock()
+	e.rec.calls = nil
+	e.rec.mu.Unlock()
+	e.pr.mu.Lock()
+	e.pr.calls = nil
+	e.pr.mu.Unlock()
+}
+
+// newSubInvalidationPGEnv 造一条矩阵用例的场：订阅+支付设置、可售渠道、订阅套餐
+// （带私有组与 floor）与一个用户。
+func newSubInvalidationPGEnv(t *testing.T) *subInvalidationPGEnv {
+	t.Helper()
+	repos := pgSubRepos(t)
+	ctx := context.Background()
+	_, err := repos.SetSetting(ctx, domain.SettingSubscriptionEnabled, domain.SettingTypeSwitch, "true")
+	require.NoError(t, err)
+	_, err = repos.SetSetting(ctx, domain.SettingPaymentEnabled, domain.SettingTypeSwitch, "true")
+	require.NoError(t, err)
+	_, err = repos.SetSetting(ctx, domain.SettingNotifyBaseURL, domain.SettingTypeString, "https://api.example.com")
+	require.NoError(t, err)
+	_, err = repos.SetSetting(ctx, domain.SettingOrderTTLMinutes, domain.SettingTypeNumber, "30")
+	require.NoError(t, err)
+
+	pay := &paymentAccountStore{
+		fakeStore: newFakeStore(),
+		accounts: []*domain.PaymentAccount{{
+			ID: 1, Key: "subpay_main", Provider: "subpay", MerchantRef: "merchant-sub",
+			DisplayName: "sub", Enabled: true, Priority: 0,
+			Config: json.RawMessage(`{"token":"tok"}`), ConfigRevision: 1,
+		}},
+		channels: map[int64][]*domain.PaymentChannel{
+			1: {{AccountID: 1, PayType: "alipay", Enabled: true, Currency: "CNY",
+				RateMicro: 7_200_000, MinUSD: 0, MaxUSD: 100_000}},
+		},
+	}
+	store := &subPGStore{Repository: repos, pay: pay}
+	snap := settingssnap.New(store, nil)
+	require.NoError(t, snap.Load(ctx))
+	reg, err := domain.NewProviderRegistry([]domain.PaymentProvider{subTestProvider{name: "subpay"}})
+	require.NoError(t, err)
+	rec, pr := &invRecorder{}, &pubRecorder{}
+	svc := New(Deps{
+		Store: store, Invalidate: rec, EmailCodeStore: newFakeStore(),
+		SettingsSnapshot: snap, PaymentRegistry: reg, Publisher: pr,
+	})
+
+	group, err := repos.Groups.CreateGroup(ctx, &domain.Group{
+		Name: "sub-inv-g", Visibility: domain.GroupVisibilityPrivate,
+	})
+	require.NoError(t, err)
+	// 套餐条款：price>0（checkout 拒绝零价）与 allowance>0（补发需要正额授信才不 skip）。
+	plan := pgSubPlanRow(t, repos, "sub-inv-plan", domain.PeriodKindDays, 30, 1_000_000, 1_000_000)
+	plan.GroupID, plan.ConcurrencyFloor = &group.ID, 20
+	_, err = repos.UpdatePlan(ctx, plan)
+	require.NoError(t, err)
+	user := pgSubUserRow(t, repos, "sub-inv@example.com", 10_000_000_000)
+	return &subInvalidationPGEnv{svc: svc, repos: repos, rec: rec, pr: pr, plan: plan, user: user, group: group}
+}
+
+// seedSubInvalidationSubscription 直接种一行订阅（绕开 service 的时间推导，用来造
+// 「周期已过去」这类真实时钟造不出的形态）。
+func seedSubInvalidationSubscription(t *testing.T, e *subInvalidationPGEnv, periodStart, periodEnd time.Time) *domain.Subscription {
+	t.Helper()
+	sub, err := e.repos.CreateSubscription(context.Background(), &domain.Subscription{
+		UserID: e.user.ID, PlanID: e.plan.ID,
+		PeriodKind: e.plan.PeriodKind, PeriodCount: e.plan.PeriodCount,
+		Price: e.plan.Price, Allowance: e.plan.Allowance,
+		GroupID: e.plan.GroupID, ConcurrencyFloor: e.plan.ConcurrencyFloor, GraceDays: 2,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourceAdmin,
+		StartedAt: periodStart, PeriodStart: periodStart, PeriodEnd: periodEnd,
+		AnchorDay: periodStart.Day(),
+	})
+	require.NoError(t, err)
+	return sub
+}
+
+// seedSubInvalidationCycle 种一条已发放的周期行（含授信行——升级/改本期要用它）。
+func seedSubInvalidationCycle(t *testing.T, e *subInvalidationPGEnv, subID int64, periodStart, periodEnd time.Time, granted int64) {
+	t.Helper()
+	ctx := context.Background()
+	id, inserted, err := e.repos.InsertCycle(ctx, &domain.SubscriptionCycle{
+		SubscriptionID: subID, CycleIndex: 0, Segment: 0, PlanID: e.plan.ID,
+		PeriodKind: e.plan.PeriodKind, PeriodCount: e.plan.PeriodCount,
+		Price: e.plan.Price, Allowance: e.plan.Allowance,
+		GroupID: e.plan.GroupID, ConcurrencyFloor: e.plan.ConcurrencyFloor, GraceDays: 2,
+		PeriodStart: periodStart, PeriodEnd: periodEnd, GrantedAmount: granted,
+	})
+	require.NoError(t, err)
+	require.True(t, inserted)
+	if granted == 0 {
+		return
+	}
+	note := "sub-inv:" + strconv.FormatInt(subID, 10)
+	tid, err := e.repos.CreateTempBalanceReturningID(ctx, e.user.ID, granted, &periodEnd, &note)
+	require.NoError(t, err)
+	require.NoError(t, e.repos.SetCycleGrant(ctx, id, tid))
+}
+
+// TestSubscriptionEntitlementInvalidation 七条订阅写路径的本地 `inv.Keys()` +
+// 远端 `Keys:true`（spec subscription-entitlement §1.4 / E1-5）。
+func TestSubscriptionEntitlementInvalidation(t *testing.T) {
+	ctx := context.Background()
+	rows := []struct {
+		name string
+		act  func(t *testing.T, e *subInvalidationPGEnv)
+	}{
+		{
+			name: "CreateSubscription（后台开通）",
+			act: func(t *testing.T, e *subInvalidationPGEnv) {
+				_, err := e.svc.CreateSubscription(ctx, AdminSubscriptionInput{
+					UserID: e.user.ID, PlanID: e.plan.ID,
+				})
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "PatchSubscriptionTerms（改条款：组/floor/宽限）",
+			act: func(t *testing.T, e *subInvalidationPGEnv) {
+				now := time.Now().UTC()
+				sub := seedSubInvalidationSubscription(t, e, now.AddDate(0, 0, -10), now.AddDate(0, 0, 20))
+				e.clear()
+				_, err := e.svc.PatchSubscriptionTerms(ctx, sub.ID, SubscriptionTermsInput{
+					PeriodKind: domain.PeriodKindDays, PeriodCount: 30,
+					Price: 0, Allowance: 0, GroupID: &e.group.ID, ConcurrencyFloor: 40, GraceDays: 3,
+				}, 0)
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "GrantSubscriptionCycle（补发推进 period_end）",
+			act: func(t *testing.T, e *subInvalidationPGEnv) {
+				now := time.Now().UTC()
+				// 当前周期已过去、下一期边界（period_end+30d）在将来 ⇒ 到点补发。
+				periodStart, periodEnd := now.AddDate(0, 0, -35), now.AddDate(0, 0, -5)
+				sub := seedSubInvalidationSubscription(t, e, periodStart, periodEnd)
+				seedSubInvalidationCycle(t, e, sub.ID, periodStart, periodEnd, 700)
+				e.clear()
+				outcome, _, err := e.svc.GrantSubscriptionCycle(ctx, sub.ID, 0)
+				require.NoError(t, err)
+				require.NotEqual(t, IssueOutcomeSkipped, outcome, "补发必须真的写了一条周期行")
+			},
+		},
+		{
+			name: "RevokeSubscription（吊销）",
+			act: func(t *testing.T, e *subInvalidationPGEnv) {
+				now := time.Now().UTC()
+				sub := seedSubInvalidationSubscription(t, e, now.AddDate(0, 0, -10), now.AddDate(0, 0, 20))
+				e.clear()
+				_, err := e.svc.RevokeSubscription(ctx, sub.ID, 0)
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "ChangeSubscription（升级：条款整体替换）",
+			act: func(t *testing.T, e *subInvalidationPGEnv) {
+				now := time.Now().UTC()
+				// 目标套餐日价更高 ⇒ 升级；用户余额足够覆盖折算后的实收。
+				up := pgSubPlanRow(t, e.repos, "sub-inv-up", domain.PeriodKindMonths, 1, 5_000_000, 2_000)
+				sub := seedSubInvalidationSubscription(t, e, now.AddDate(0, 0, -10), now.AddDate(0, 0, 20))
+				seedSubInvalidationCycle(t, e, sub.ID, now.AddDate(0, 0, -8), now.AddDate(0, 0, 20), 300)
+				e.clear()
+				_, err := e.svc.ChangeSubscription(ctx, sub.ID, up.ID, 0)
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "SetSubscriptionAutoRenew（auto_renew 是派生输入）",
+			act: func(t *testing.T, e *subInvalidationPGEnv) {
+				now := time.Now().UTC()
+				sub := seedSubInvalidationSubscription(t, e, now.AddDate(0, 0, -10), now.AddDate(0, 0, 20))
+				e.clear()
+				_, err := e.svc.SetSubscriptionAutoRenew(ctx, e.user.ID, sub.ID, true)
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "CompleteOrder（履约尾部 if !alreadyPaid）",
+			act: func(t *testing.T, e *subInvalidationPGEnv) {
+				res, err := e.svc.CheckoutSubscription(ctx, e.user.ID, SubscriptionCheckoutInput{
+					PlanID: e.plan.ID, PayType: "alipay",
+				})
+				require.NoError(t, err)
+				e.clear()
+				already, err := e.svc.CompleteOrder(ctx, subPaidInput(res.Order))
+				require.NoError(t, err)
+				require.False(t, already, "首次履约不是幂等重放")
+			},
+		},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			e := newSubInvalidationPGEnv(t)
+			e.clear()
+			row.act(t, e)
+			require.GreaterOrEqual(t, e.rec.countKind("keys"), 1,
+				"%s 必须本地调 inv.Keys()（auth 快照全量 Reload——NOTIFY 自播被跳过）", row.name)
+			require.Equal(t, 1, e.pr.total(), "%s 一次操作恰一条 NOTIFY", row.name)
+			last := e.pr.last()
+			require.NotNil(t, last)
+			require.True(t, last.Keys, "%s 的 NOTIFY 必须带 Keys:true（远端实例快照重载）", row.name)
+			require.True(t, last.Users, "%s 同时保留 Users 位（订阅行/余额都是用户面事实）", row.name)
+		})
+	}
+}
+
+// TestSubscriptionEntitlementInvalidationReverseGates 反向门：不改权益输入的订阅
+// 写面不得多发 Keys（`PatchSubscriptionCycle` 只改本期授信额度；checkout 建的是
+// pending 采购行——pending 不授予，落到快照上没有任何变化）。
+func TestSubscriptionEntitlementInvalidationReverseGates(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("PatchSubscriptionCycle（只改本期额度）⇒ 只 Users", func(t *testing.T) {
+		e := newSubInvalidationPGEnv(t)
+		now := time.Now().UTC()
+		sub := seedSubInvalidationSubscription(t, e, now.AddDate(0, 0, -10), now.AddDate(0, 0, 20))
+		seedSubInvalidationCycle(t, e, sub.ID, now.AddDate(0, 0, -10), now.AddDate(0, 0, 20), 300)
+		e.clear()
+		_, err := e.svc.PatchSubscriptionCycle(ctx, sub.ID, 0, 500, 0)
+		require.NoError(t, err)
+		require.Zero(t, e.rec.countKind("keys"),
+			"改本期额度不改组资格/floor 输入 ⇒ 不发 Keys（多余的全量 Reload 是纯负载）")
+		require.Equal(t, 1, e.pr.total())
+		last := e.pr.last()
+		require.NotNil(t, last)
+		require.True(t, last.Users)
+		require.False(t, last.Keys, "只发 Users 一位")
+	})
+
+	t.Run("CheckoutSubscription（pending 采购行不授予）⇒ 只 Users", func(t *testing.T) {
+		e := newSubInvalidationPGEnv(t)
+		e.clear()
+		_, err := e.svc.CheckoutSubscription(ctx, e.user.ID, SubscriptionCheckoutInput{
+			PlanID: e.plan.ID, PayType: "alipay",
+		})
+		require.NoError(t, err)
+		require.Zero(t, e.rec.countKind("keys"),
+			"pending 采购行不授予权益 ⇒ checkout 不需要 Keys（履约尾部才需要）")
+		require.Equal(t, 1, e.pr.total())
+		last := e.pr.last()
+		require.NotNil(t, last)
+		require.True(t, last.Users)
+		require.False(t, last.Keys)
+	})
+
+	t.Run("CompleteOrder 幂等重放（alreadyPaid）⇒ 不再失效", func(t *testing.T) {
+		e := newSubInvalidationPGEnv(t)
+		res, err := e.svc.CheckoutSubscription(ctx, e.user.ID, SubscriptionCheckoutInput{
+			PlanID: e.plan.ID, PayType: "alipay",
+		})
+		require.NoError(t, err)
+		_, err = e.svc.CompleteOrder(ctx, subPaidInput(res.Order))
+		require.NoError(t, err)
+		e.clear()
+		already, err := e.svc.CompleteOrder(ctx, subPaidInput(res.Order))
+		require.NoError(t, err)
+		require.True(t, already, "重放走幂等分支")
+		require.Zero(t, e.rec.total(), "幂等重放不产生任何失效（`if !alreadyPaid` 守卫）")
+		require.Zero(t, e.pr.total(), "幂等重放不发布 NOTIFY")
+	})
 }

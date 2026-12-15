@@ -867,8 +867,12 @@ func (s *Service) CompleteOrder(ctx context.Context, in CompleteInput) (alreadyP
 		return alreadyPaid, err
 	}
 	if !alreadyPaid {
-		s.inv.Users()                              // 余额已变更 → auth + 余额快照刷新
-		s.publish(ctx, notify.Change{Users: true}) // 其余实例同步
+		// 履约的两个面一起失效：`Users`（余额/授信结算）与 `Keys`（订阅授予的
+		// 组资格 + 并发 floor——履约把订阅行推成 active，LoadKeys 的折叠输入变了）。
+		// 本地各 mark 一次（NOTIFY 自播被跳过），远端一条 NOTIFY 同时带两位。
+		s.inv.Users()
+		s.inv.Keys()
+		s.publish(ctx, notify.Change{Users: true, Keys: true})
 	}
 	return alreadyPaid, nil
 }
