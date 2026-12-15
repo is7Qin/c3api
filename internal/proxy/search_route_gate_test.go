@@ -27,14 +27,24 @@ const searchNoModelBody = `{"input":[{"type":"web_search_call","request":{"queri
 // writeJSON 的 Encoder 带上，故用 JSONEq 而不是字符串相等）。
 const searchFormatGate404Body = `{"error":{"message":"no account supports this request format","type":"gateway_error"}}`
 
+// 路由表来源：`newTestSearchProxy` 经 `scheduler.New` + `InvalidateAllSync` +
+// `publishTestRoutes` 编译的同一份 group 快照（真实 `buildRoutes`）；③④ 的桶存在性
+// 探针直接读它。默认桶（model ""）的决策由 `publishTestRoutes` 按同一
+// ¬HasModelSpace 口径镜像发布——判据仍是编译期那一条。
+//
 // TestSearchRouteGate 是 search 选号越界的**数据面复现**（spec §4 V2，真
 // `AIRouter` / 真调度器）：
 //
-//	① 组含 siwc + search 能力账号，且 siwc 账号 id **最小**（explore 车道按
-//	   AccountID 升序，`quality_classify.go:77`）⇒ 基线会先试 siwc；修复后由后者
-//	   服务成功、siwc **零尝试**。判别点必须落在观测面上：siwc 的失败是 SDK 本地
-//	   reject（`status=0 / not_sent`），**不打上游**，所以「上游被调了几次」在基线与
-//	   修复后都一样是 1——只有每次派发的 outcome 能分辨。
+//	① 组含 siwc + search 能力账号，siwc 账号 id **最小**。首派不由 AccountID 序决定：
+//	   `quality_classify.go:77` 的升序只排 explore 列表，explore 首派是 identity
+//	   哈希采样（`attempt_plan_exec.go:132-137`，`RequestID` 每请求随机）——生产形态
+//	   上无质量样本时候选全落 explore 车道、`exploreFirst` 生效，故「基线先碰 siwc」
+//	   是**概率结果**。本用例不赌这个概率：决策由 `publishTestRoutes` 以 Primary 车道
+//	   （loader 序）发布，基线的 siwc 首派因此是确定的（实测两次派发）；**确定性**
+//	   判别力由 `TestSelectSearch` 的候选 golden 与 ②（siwc-only ⇒ 基线 502）钉住。
+//	   修复后由 search 能力账号服务成功、siwc **零尝试**。判别点必须落在观测面上：
+//	   siwc 的失败是 SDK 本地 reject（`status=0 / not_sent`），**不打上游**，所以
+//	   「上游被调了几次」在基线上也只有 1——只有每次派发的 outcome 能分辨。
 //	② 组里只有 siwc ⇒ 404 + 固定信封 + err_logs `status=404/error_type=no_account`。
 //	③ 无 blanket 模板的组 + 请求体无 `model` ⇒ 404（缺 `(search,"")` 桶，零上游）。
 //	   **回归守卫：基线已绿**（基线的 responses 桶同样没有 `(resp,"")`——模板有
@@ -73,8 +83,9 @@ func TestSearchRouteGate(t *testing.T) {
 		require.Equal(t, 1, upc.callsN(), "恰一次上游接触")
 		require.Equal(t, "Bearer sk-upstream", upc.auth(0), "命中 api_key 账号，而不是 siwc")
 
-		// 判别点：siwc 账号**零派发**。基线上它会先被试一次（SDK 本地 reject，
-		// 上游计数不变），故这条只有观测面能证。
+		// 判别点：siwc 账号**零派发**。基线上它先被试一次（决策在 Primary 车道、
+		// loader 序把 siwc 排在前面；SDK 本地 reject、上游计数不变），故这条只有
+		// 观测面能证。
 		flow := fc.snapshot()
 		require.Len(t, flow, 1, "恰一次派发（siwc 不在 search 候选里）")
 		require.Equal(t, int64(20), flow[0].AccountID, "派发落在 search 能力账号上")
@@ -155,9 +166,22 @@ func TestSearchRouteGate(t *testing.T) {
 
 		// 机制判别（③ 与 ④ 的分界）：默认桶**存在**，故 404 只可能来自
 		// reservePlanAttempt 的 attempt.Validate() 分支。
-		_, err := p.sched.NewAttemptPlan(api.AttemptPlanIdentity{RequestID: "probe"},
+		plan, err := p.sched.NewAttemptPlan(api.AttemptPlanIdentity{RequestID: "probe"},
 			scheduler.RouteRefFor(10, string(domain.FormatOpenAISearch), ""))
 		require.NoError(t, err, "blanket 模板 ⇒ 默认桶 (search,\"\") 存在")
+
+		// 并发槽探针（泄漏守卫的正向对照）：先证「预留 ⇒ 计数 1、Release ⇒ 计数 0」，
+		// ④ 的 404 之后那个 0 才真的等价于「失败分支释放了租约」，而不是探针压根没
+		// 接线。读的是调度器同一个 concurrency 原子（Runtime 的投影源），全同步、无 sleep。
+		sel, _, err := p.sched.ReserveAttempt(&plan)
+		require.NoError(t, err, "默认桶存在 ⇒ 预留成功")
+		ri, ok := p.sched.Runtime(10)
+		require.True(t, ok)
+		require.Equal(t, int64(1), ri.Concurrency, "预留即占一个并发槽")
+		sel.HandleOrDetached().Release()
+		ri, ok = p.sched.Runtime(10)
+		require.True(t, ok)
+		require.Zero(t, ri.Concurrency, "Release 归还并发槽")
 
 		srv := httptest.NewServer(AIRouter(p))
 		defer srv.Close()
@@ -168,9 +192,9 @@ func TestSearchRouteGate(t *testing.T) {
 		require.JSONEq(t, searchFormatGate404Body, string(b))
 		require.Zero(t, upc.callsN(), "零上游")
 
-		// Validate 失败分支必须释放租约（否则并发槽泄漏）。
-		ri, ok := p.sched.Runtime(10)
+		// 泄漏守卫：Validate 失败分支必须释放租约——非零即漏释放。
+		ri, ok = p.sched.Runtime(10)
 		require.True(t, ok)
-		require.Zero(t, ri.Concurrency, "attempt.Validate() 失败分支释放租约")
+		require.Zero(t, ri.Concurrency, "并发槽归零（泄漏守卫：非零即漏释放）")
 	})
 }
