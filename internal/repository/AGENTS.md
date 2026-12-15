@@ -653,12 +653,25 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 - **弃单谓词是单源常量** `subscriptionAbandonedPendingPredicate`：`CancelAbandonedPurchasePendings`
   与 `ListSweepAbandonedUserIDs` 共用。**禁止**再抄一份 `NOT EXISTS(orders …)`——
   两份谓词分叉时，sweep 会一直选中一个清理语句认为「不需要清理」的用户，形成空转。
-- **`GetPendingOrderForSlot` / `GetPaidOrderForSlot` 在事务面**（`SubscriptionTxStore`）：
-  `ORDER BY id LIMIT 1` 取**最早**一张（同槽同段多张 paid 单时用最早一张，其余留给
-  `double_pay` 审计——**不要**在这里合并金额）。sweep 用它实现「先补发 paid 单，再考虑
-  扣款」与「先复用 pending 单，再新建」（0024 之前没有
-  `(subscription_id, cycle_index, segment) WHERE status='pending'` 的部分唯一，
-  因此「锁订阅行 + 事务内查重」是当前的唯一闸门）。
+- **`GetPendingOrderForSlot` / `ListPaidOrdersForSlot` 在事务面**（`SubscriptionTxStore`），
+  两者的**用户过滤方向刻意相反**（评审 B 的 M2 / Low 2）：
+  - `GetPendingOrderForSlot(subID, userID, cycle, segment)` **按用户过滤**
+    （`AND user_id = $4`，最早一张）：未决单是「谁在付款」的载体，只允许复用**将被扣款
+    的那个用户**自己的单；别人的未决单不构成扣本用户余额的授权。
+  - `ListPaidOrdersForSlot(subID, cycle, segment)` **不按用户过滤**、返回同槽同段
+    **全部**已付单（`ORDER BY id`，最早在前）：发放决策必须看得见「别人的单」——只取
+    最早一张会让 A 的订阅挂着一张更早的跨用户脏单时，本用户那张已付单**永远**发不出去
+    （每 tick 只写 `user_mismatch`）。sweep 自己挑「本用户最早一张」发放，其余写审计
+    （同用户多余 ⇒ `double_pay`、跨用户 ⇒ `late_payment_manual(user_mismatch)`）。
+    **不要**在仓储里加用户过滤，也**不要**在这里合并多张单的金额（那会把两张单的实收
+    算到一张周期行上）。
+- **`orders` 没有 `subscription_id` 索引**（0024 之前）：上面两条查询各自是一次 `orders`
+  顺序扫描，sweep 一轮最多 A 200 + B 200 个订阅 ⇒ `O(订阅数 × orders)`。**0024 待办**：
+  加 `(subscription_id, cycle_index, segment, status)`（三个键之外的第四个维度是 status，
+  超出原 0024 的两个唯一索引范围，已由用户批准）；落地后两条查询走索引，且
+  `(subscription_id, cycle_index, segment) WHERE status='pending'` 的部分唯一把「同槽双
+  pending 单」从「锁订阅行 + 事务内查重」升级为 DB 约束。**在那之前**，同槽双 pending 的
+  唯一闸门仍是「锁订阅行 + 事务内查重」（见下面那条）。
 - **四条指标**（`SubscriptionIssueLagSeconds` / `ReclaimBacklogRows` /
   `RenewalPendingOrderCount` / `WalletCreditAgeSeconds`）都是只读计数，每轮一次：
   - `issue_lag_seconds` 只统计 `auto_renew AND canceled_at IS NULL AND status IN

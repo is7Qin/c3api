@@ -41,6 +41,8 @@ import (
 	"context"
 	"fmt"
 
+	entsql "entgo.io/ent/dialect/sql"
+
 	"github.com/is7qin/c3api/internal/domain"
 )
 
@@ -204,49 +206,97 @@ func (r *Repository) GetPendingOrderBySubscription(ctx context.Context, subID in
 	return scanSubscriptionOrder(rows)
 }
 
-// --- sweep 的同槽订单读取（spec subscription-sweep §4.1） ---
-
-// subscriptionSlotOrderSQL 读同一 `(subscription_id, cycle_index, segment)` 上某个状态的
-// 订单，`ORDER BY id` 取**最早**一张（`LIMIT 1`）。
+// --- sweep 的同槽订单读取（spec subscription-sweep §4.1；评审 B 的 M2 / Low 2） ---
 //
-// 为什么只取一张、且取最早：同槽同段的多张单只可能来自历史/并发异常（0024 之前没有
-// `(subscription_id, cycle_index, segment) WHERE status='pending'` 的部分唯一）。取最早
-// 一张让「补发/扣款」有确定答案，其余单留给 `double_pay` 审计（设计 §9 的幂等清单）——
-// 不要在这里自作主张地合并金额（那会把两张单的实收算到一张周期行上）。
-const subscriptionSlotOrderSQL = `SELECT ` + orderRawColumns + ` FROM public.orders
- WHERE subscription_id = $1 AND cycle_index = $2 AND segment = $3
-   AND kind = 'subscription' AND status = $4
- ORDER BY id LIMIT 1`
+// 同槽同段（`subscription_id + cycle_index + segment`）的订单读面有**两个**入口，
+// 语义刻意不同：
+//
+//   - `ListPaidOrdersForSlot`：**不按用户过滤**，返回**全部**已付单（`ORDER BY id`）。
+//     调用方（sweep）自己挑「属于本订阅用户的最早一张」发放，其余写审计（同用户多余
+//     ⇒ `double_pay`、跨用户 ⇒ `late_payment_manual(user_mismatch)`）。为什么不下推到
+//     SQL：发放决策必须看得见「别人的单」——否则 A 的订阅挂着一张更早的跨用户脏单时，
+//     本用户那张已付单会被永久挡住（每 tick 只写 user_mismatch、一分钱也发不出去）。
+//   - `GetPendingOrderForSlot`：**按用户过滤**（`AND user_id = $4`）。未决单是「谁在
+//     付款」的载体，只能复用**本用户**的单；别人的未决单不构成对本次扣款的授权。
+//     复用而非重建保证「订单价 = 实收价」（F11）。
+//
+// # 索引现状（0024 之前的代价）
+//
+// `orders` 只有 `(user_id, id)` / `(status, created_at)` / `(account_key, id)` 等索引，
+// **没有** `subscription_id` ⇒ 下面两条查询各自是一次 `orders` 顺序扫描；sweep 一轮
+// 最多 A 200 + B 200 个订阅 ⇒ `O(订阅数 × orders)`。0024 会加
+// `(subscription_id, cycle_index, segment, status)`（**待办**：迁移尚未落地；落地后
+// 这两条走索引，且 `(subscription_id, cycle_index, segment) WHERE status='pending'`
+// 的部分唯一把「同槽双 pending 单」从「锁订阅行 + 事务内查重」升级为 DB 约束）。
+const (
+	// subscriptionPaidOrdersForSlotSQL 同槽同段的**全部**已付订阅单（最早在前）。
+	subscriptionPaidOrdersForSlotSQL = `SELECT ` + orderRawColumns + ` FROM public.orders
+	 WHERE subscription_id = $1 AND cycle_index = $2 AND segment = $3
+	   AND kind = 'subscription' AND status = 'paid'
+	 ORDER BY id`
 
-// orderForSlot 同槽同段某状态的最早一张订单（没有 → (nil, nil)）。
-func (r *Repository) orderForSlot(ctx context.Context, subID int64, cycle, segment int, status domain.OrderStatus) (*domain.Order, error) {
-	rows, err := r.subQuery(ctx, subscriptionSlotOrderSQL, subID, cycle, segment, string(status))
+	// subscriptionPendingOrderForSlotSQL 同槽同段**属于该用户**的最早一张未决订阅单。
+	subscriptionPendingOrderForSlotSQL = `SELECT ` + orderRawColumns + ` FROM public.orders
+	 WHERE subscription_id = $1 AND cycle_index = $2 AND segment = $3
+	   AND kind = 'subscription' AND status = 'pending' AND user_id = $4
+	 ORDER BY id LIMIT 1`
+)
+
+// scanSubscriptionOrders 扫一批订阅单（`ORDER BY id` ⇒ 调用方拿到的顺序稳定）。
+func scanSubscriptionOrders(rows *entsql.Rows) ([]*domain.Order, error) {
+	defer rows.Close()
+	out := make([]*domain.Order, 0, 2)
+	for rows.Next() {
+		o, err := scanSubscriptionOrder(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListPaidOrdersForSlot 同槽同段的**全部**已付订阅单（`ORDER BY id`，最早在前；
+// 没有 → 空切片）。
+//
+// 返回**全部**而不是最早一张是本方法的契约：sweep 需要「本用户最早一张 + 其余审计」
+// （评审 B 的 Low 2：只取最早一张会让跨用户脏单永久挡住本用户的已付单）。**不要**在
+// 这里加用户过滤——那会把"有别人付过钱"这个事实从调用方视野里抹掉。
+func (r *Repository) ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, segment int) ([]*domain.Order, error) {
+	rows, err := r.subQuery(ctx, subscriptionPaidOrdersForSlotSQL, subID, cycle, segment)
 	if err != nil {
-		return nil, fmt.Errorf("read %s order for subscription %d slot %d/%d: %w",
-			status, subID, cycle, segment, err)
+		return nil, fmt.Errorf("read paid orders for subscription %d slot %d/%d: %w",
+			subID, cycle, segment, err)
+	}
+	orders, err := scanSubscriptionOrders(rows)
+	if err != nil {
+		return nil, fmt.Errorf("read paid orders for subscription %d slot %d/%d: %w",
+			subID, cycle, segment, err)
+	}
+	return orders, nil
+}
+
+// GetPendingOrderForSlot 同槽同段**属于 `userID`** 的最早一张**未决**订阅单
+// （没有 → (nil, nil)）。
+//
+// sweep 的续费分支用它实现「先复用后新建」：复用时不重算价格、以订单金额为准扣款
+// （否则订单价与实收分叉，F11）。`user_id` 过滤是**授权边界**：只允许复用即将被扣款
+// 的那个用户自己的单（跨用户脏单不得让本用户替别人付款）。
+func (r *Repository) GetPendingOrderForSlot(ctx context.Context, subID, userID int64, cycle, segment int) (*domain.Order, error) {
+	rows, err := r.subQuery(ctx, subscriptionPendingOrderForSlotSQL, subID, cycle, segment, userID)
+	if err != nil {
+		return nil, fmt.Errorf("read pending order for subscription %d slot %d/%d user %d: %w",
+			subID, cycle, segment, userID, err)
 	}
 	defer rows.Close()
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		return nil, nil // nolint:nilnil // 「该槽没有这种单」是正常状态（sweep 据此分支）
+		return nil, nil // nolint:nilnil // 「该槽没有本用户的未决单」是正常状态（sweep 据此新建）
 	}
 	return scanSubscriptionOrder(rows)
-}
-
-// GetPendingOrderForSlot 同槽同段的**未决**订阅单（最早一张；没有 → (nil, nil)）。
-//
-// sweep 的续费分支用它实现「先复用后新建」：复用时不重算价格、以订单金额为准扣款
-// （否则订单价与实收分叉，F11）。
-func (r *Repository) GetPendingOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error) {
-	return r.orderForSlot(ctx, subID, cycle, segment, domain.OrderStatusPending)
-}
-
-// GetPaidOrderForSlot 同槽同段的**已付**订阅单（最早一张；没有 → (nil, nil)）。
-//
-// 已付未发放的续费单是「钱已到账、发放被停在边界上」的形态（设计 §9：提前付款只置
-// paid，发放交给边界 sweep）。sweep 见到它必须**无条件补发**（不扣款、不建单）。
-func (r *Repository) GetPaidOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error) {
-	return r.orderForSlot(ctx, subID, cycle, segment, domain.OrderStatusPaid)
 }

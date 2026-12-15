@@ -518,12 +518,16 @@ type SubscriptionTxStore interface {
 	MarkOrderPaidNoCode(ctx context.Context, id int64, tradeNo string, rawNotify *string) error
 	BackfillOrderSubscription(ctx context.Context, orderID, subID int64) error
 	GetPendingOrderBySubscription(ctx context.Context, subID int64) (*domain.Order, error)
-	// GetPendingOrderForSlot / GetPaidOrderForSlot 同一 (订阅, 槽号, 段) 的未决 / 已付
-	// 订单（`ORDER BY id` 取最早一张；同槽多张 paid 时用最早一张，其余留给 `double_pay`
-	// 审计）。sweep 的续费分支据此判「补发 paid 单 vs 尝试扣款」（spec
-	// subscription-sweep §4.1），因此必须是**事务面**方法（与锁订阅行同连接）。
-	GetPendingOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error)
-	GetPaidOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error)
+	// GetPendingOrderForSlot / ListPaidOrdersForSlot 同一 (订阅, 槽号, 段) 的未决 / 已付
+	// 订单，语义刻意不同（评审 B 的 M2 / Low 2）：
+	//   - `GetPendingOrderForSlot` **按用户过滤**（只复用将要被扣款的那个用户自己的单）；
+	//   - `ListPaidOrdersForSlot` **不按用户过滤**、返回全部已付单（`ORDER BY id`），
+	//     由 sweep 挑「本用户最早一张」发放、其余写审计（同用户多余 ⇒ `double_pay`、
+	//     跨用户 ⇒ `late_payment_manual(user_mismatch)`）。只取最早一张会让跨用户脏单
+	//     永久挡住本用户的已付单。
+	// 两者都必须是**事务面**方法（与锁订阅行同连接）。
+	GetPendingOrderForSlot(ctx context.Context, subID, userID int64, cycle, segment int) (*domain.Order, error)
+	ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, segment int) ([]*domain.Order, error)
 
 	// --- 审计事件（同事务写：状态迁移与审计必须同生同灭） ---
 	InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error

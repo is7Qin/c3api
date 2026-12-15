@@ -4458,10 +4458,10 @@ func (t *fakeTx) GetPendingOrderBySubscription(ctx context.Context, subID int64)
 	return pendingSubOrderLocked(t.orders, subID), nil
 }
 
-// subOrderForSlotLocked 同槽同段某状态的最早一张订阅单（镜像仓储的
-// `subscriptionSlotOrderSQL`：`ORDER BY id LIMIT 1`，只取最早一张）。
-func subOrderForSlotLocked(orders map[int64]*domain.Order, subID int64, cycle, segment int, status domain.OrderStatus) *domain.Order {
-	var best *domain.Order
+// subOrdersForSlotLocked 同槽同段某状态的全部订阅单（`ORDER BY id`：最早在前）。
+// 镜像仓储的 `subscriptionPaidOrdersForSlotSQL`：**不按用户过滤**，由调用方挑选。
+func subOrdersForSlotLocked(orders map[int64]*domain.Order, subID int64, cycle, segment int, status domain.OrderStatus) []*domain.Order {
+	out := make([]*domain.Order, 0, 2)
 	for _, o := range orders {
 		if o.SubscriptionID == nil || *o.SubscriptionID != subID {
 			continue
@@ -4475,23 +4475,30 @@ func subOrderForSlotLocked(orders map[int64]*domain.Order, subID int64, cycle, s
 		if o.Segment == nil || *o.Segment != segment {
 			continue
 		}
-		if best == nil || o.ID < best.ID {
-			best = o
+		c := *o
+		out = append(out, &c)
+	}
+	slices.SortFunc(out, func(a, b *domain.Order) int { return cmp.Compare(a.ID, b.ID) })
+	return out
+}
+
+// subPendingOrderForSlotLocked 同槽同段**属于该用户**的最早一张未决单
+// （镜像仓储的 `subscriptionPendingOrderForSlotSQL` 的 `AND user_id = $4`）。
+func subPendingOrderForSlotLocked(orders map[int64]*domain.Order, subID, userID int64, cycle, segment int) *domain.Order {
+	for _, o := range subOrdersForSlotLocked(orders, subID, cycle, segment, domain.OrderStatusPending) {
+		if o.UserID == userID {
+			return o
 		}
 	}
-	if best == nil {
-		return nil
-	}
-	c := *best
-	return &c
+	return nil
 }
 
-func (t *fakeTx) GetPendingOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error) {
-	return subOrderForSlotLocked(t.orders, subID, cycle, segment, domain.OrderStatusPending), nil
+func (t *fakeTx) GetPendingOrderForSlot(ctx context.Context, subID, userID int64, cycle, segment int) (*domain.Order, error) {
+	return subPendingOrderForSlotLocked(t.orders, subID, userID, cycle, segment), nil
 }
 
-func (t *fakeTx) GetPaidOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error) {
-	return subOrderForSlotLocked(t.orders, subID, cycle, segment, domain.OrderStatusPaid), nil
+func (t *fakeTx) ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, segment int) ([]*domain.Order, error) {
+	return subOrdersForSlotLocked(t.orders, subID, cycle, segment, domain.OrderStatusPaid), nil
 }
 
 func (t *fakeTx) InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error {

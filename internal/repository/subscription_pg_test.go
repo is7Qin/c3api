@@ -983,6 +983,66 @@ func TestSweepAbandonedCandidates_PG(t *testing.T) {
 		"D = 有陈旧 purchase-pending 行的用户（去重；有效未决单/admin 行都不命中）")
 }
 
+// TestSubscriptionSlotOrderReads_PG 同槽订单读面的两条语义（评审 B 的 M2 / Low 2）：
+// 已付单**不按用户过滤**且按 `id` 升序（调用方挑「本用户最早一张」）；未决单**按用户
+// 过滤**（别人的未决单不构成扣本次用户余额的授权）。
+func TestSubscriptionSlotOrderReads_PG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	plan := pgSubPlan(t, repos, "pg-slot-reads", 1_000, 500, 1)
+	owner := pgSubUser(t, repos, "sw-slot-owner@example.com", 0)
+	other := pgSubUser(t, repos, "sw-slot-other@example.com", 0)
+	sub := pgSweepSub(t, repos, owner, plan, domain.SubscriptionStatusActive,
+		domain.SubscriptionSourcePurchase, true, 3,
+		now.Add(-time.Hour), now.Add(-time.Hour), now.Add(time.Hour))
+
+	// 槽 1/0：一张**他人**的已付单（更早）+ 两张本用户的已付单。
+	foreign := pgSweepOrder(t, repos, sub, "slot-foreign", 1, 0,
+		domain.OrderStatusPaid, 900, now.Add(time.Hour))
+	pgSweepExec(t, `UPDATE orders SET user_id = $1 WHERE id = $2`, other.ID, foreign.ID)
+	mine1 := pgSweepOrder(t, repos, sub, "slot-mine1", 1, 0,
+		domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
+	mine2 := pgSweepOrder(t, repos, sub, "slot-mine2", 1, 0,
+		domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
+	// 别的槽 / 别的段 / 未决单都不在已付单列表里。
+	pgSweepOrder(t, repos, sub, "slot-other-cycle", 2, 0,
+		domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
+	pgSweepOrder(t, repos, sub, "slot-other-seg", 1, 1,
+		domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
+	// 槽 3/0：他人未决 + 本用户未决（user_id 过滤的判据）。
+	foreignPending := pgSweepOrder(t, repos, sub, "slot-foreign-pending", 3, 0,
+		domain.OrderStatusPending, 1_000, now.Add(time.Hour))
+	pgSweepExec(t, `UPDATE orders SET user_id = $1 WHERE id = $2`, other.ID, foreignPending.ID)
+	minePending := pgSweepOrder(t, repos, sub, "slot-mine-pending", 3, 0,
+		domain.OrderStatusPending, 1_000, now.Add(time.Hour))
+
+	paids, err := repos.ListPaidOrdersForSlot(ctx, sub.ID, 1, 0)
+	require.NoError(t, err)
+	require.Len(t, paids, 3, "不按用户过滤：同槽同段全部已付单都返回")
+	require.Equal(t, []int64{foreign.ID, mine1.ID, mine2.ID},
+		[]int64{paids[0].ID, paids[1].ID, paids[2].ID},
+		"ORDER BY id：最早在前（跨用户单也在列表里，由调用方挑选 + 审计）")
+
+	pending, err := repos.GetPendingOrderForSlot(ctx, sub.ID, owner.ID, 3, 0)
+	require.NoError(t, err)
+	require.NotNil(t, pending)
+	require.Equal(t, minePending.ID, pending.ID, "只返回本用户的未决单")
+
+	foreignView, err := repos.GetPendingOrderForSlot(ctx, sub.ID, other.ID, 3, 0)
+	require.NoError(t, err)
+	require.NotNil(t, foreignView)
+	require.Equal(t, foreignPending.ID, foreignView.ID)
+
+	none, err := repos.GetPendingOrderForSlot(ctx, sub.ID, other.ID, 1, 0)
+	require.NoError(t, err)
+	require.Nil(t, none, "该槽没有这个用户的未决单 ⇒ (nil, nil)")
+
+	empty, err := repos.ListPaidOrdersForSlot(ctx, sub.ID, 4, 0)
+	require.NoError(t, err)
+	require.Empty(t, empty, "没有已付单 ⇒ 空切片，不是错误")
+}
+
 // TestSweepMetrics_PG 四条 `/ops` 指标的口径（spec §1.8；含
 // `wallet_credit_age_seconds` 的耗时实测——spec §11 的 100ms 上限）。
 func TestSweepMetrics_PG(t *testing.T) {

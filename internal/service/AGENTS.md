@@ -483,6 +483,22 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   **`grace_days=0` 必须照常尝试**（否则「默认套餐 grace=0」会把自动续费整体关掉——这是
   spec 的 C 修复）。因此**不要**在 B 里要求派生状态 ∈ {active, grace}：`grace_days=0` 的
   订阅在期末派生就是 `expired`。B 只挡 `canceled`。
+- **同槽订单的选取与审计（评审 B 的 Low 2 / M2）**：`selectSlotPaidOrder` 从
+  `ListPaidOrdersForSlot`（**不按用户过滤**、`ORDER BY id`）里挑「**本用户最早**一张」发放，
+  其余每一张都写审计——本用户多余 ⇒ `double_pay(reason=duplicate_paid_order)`、跨用户 ⇒
+  `late_payment_manual(reason=user_mismatch)`（`mismatchTx`，**不发放**）。**不要**退回
+  「取最早一张就给谁发」：A 的订阅挂着一张更早的跨用户脏单时，本用户那张已付单会永远发不
+  出去（每 tick 只写一条 mismatch），而钱已经收了。未决单方向相反：`GetPendingOrderForSlot`
+  **按用户过滤**，别人的未决单既不复用（否则等于用别人的单授权扣本用户），也不删除。
+  lag 路径（A/B）是**一次性**收口，只对最早一张已付单写 `late_payment_manual`。
+- **续费三条分支的共享原语（评审 B 的 Low 3）**：`closeRenewalCycleTx`（`lockOpenCycle` +
+  `closeCycleTx(expire)`）与 `issueRenewalTx`（实收价 → `issueTx` → 订单回填 → 结局事件）。
+  三个调用点（已付单补发 / admin 免单 / 余额扣款）只写"各自不同的那一步"（建单/扣款），
+  收口顺序与结局事件映射**只有一份**。`ord == nil ⇒ charged = 0`；`sub.Price = charged` 是
+  全仓唯一的 A24 写点。结局映射：`issued` ⇒（`mode=audit` 时）`renewed`、`already` ⇒
+  `double_pay`、`skipped` ⇒ `late_payment_manual(reason=prorated_to_zero)`；
+  `mode=silent` 时成功事件由调用方写（动作 A 的成功事件是 `scheduled_activated`，不是
+  `renewed`）。**新增续费分支必须复用这两个原语**，不要再抄一遍 close/issue/事件。
 - **`renewal_failed` 只在**新建 pending 单那一轮写一次**（复用单不再写）——否则宽限期的
   每个 tick 都会写一条，事件表被放大成噪音。
 - **`issueTx` 前的 `sub.Price` 口径（A24）**：续费三条分支都在调用前把 `sub.Price` 置为

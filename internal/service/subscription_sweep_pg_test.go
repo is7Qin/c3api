@@ -313,11 +313,11 @@ func TestSweepRenewSuccess_PG(t *testing.T) {
 			require.Equal(t, plan.Price, fresh.ChargedAmount)
 			require.Equal(t, plan.Price, fresh.Price, "A24：cycles.price = 实收价")
 			require.NotNil(t, fresh.OrderID)
-			paid, err := repos.GetPaidOrderForSlot(ctx, sub.ID, 1, 0)
+			paids, err := repos.ListPaidOrdersForSlot(ctx, sub.ID, 1, 0)
 			require.NoError(t, err)
-			require.NotNil(t, paid, "续费成功必须留下 paid 订单")
-			require.Equal(t, fresh.OrderID, ptrOf(paid.ID))
-			require.EqualValues(t, plan.Price, paid.CreditMilli)
+			require.Len(t, paids, 1, "续费成功必须留下恰好一张 paid 订单")
+			require.Equal(t, fresh.OrderID, ptrOf(paids[0].ID))
+			require.EqualValues(t, plan.Price, paids[0].CreditMilli)
 
 			require.Zero(t, pgSweepBalance(t, repos, u.ID), "余额必须被扣一次")
 			logs := pgSweepChartLogs(t, repos, u.ID)
@@ -408,6 +408,124 @@ func TestSweepRenewPaidOrder_PG(t *testing.T) {
 	require.EqualValues(t, 50_000, pgSweepBalance(t, repos, u.ID))
 }
 
+// ---------- E2-3′ 同槽多单：只发「本用户最早一张」，其余写审计 ----------
+
+// TestSweepRenewSlotOrders_PG 同槽多张订单的选取与审计（评审 B 的 Low 2 / M2）：
+//   - 已付单按 `id` 升序，**本用户最早一张**发放，其余每一张都有审计痕迹；
+//   - 未决单按用户过滤：别人的未决单既不能复用、也不能让本用户替它扣款。
+func TestSweepRenewSlotOrders_PG(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	t.Run("同槽两张 paid：最早属他人 ⇒ 发本用户那张、审计他人、余额不变", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-slot-mixed", domain.PeriodKindDays, 30, 9_000, 3_000)
+		u := pgSubUserRow(t, repos, "sweep-slot-mixed@example.com", 50_000)
+		other := pgSubUserRow(t, repos, "sweep-slot-mixed-other@example.com", 0)
+		periodEnd := now.Add(-time.Hour)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 3, periodEnd, plan.Allowance)
+
+		// 更早的一张**他人**已付单 + 本用户那张（旧实现只取最早一张 ⇒ 本用户的单永远发不出）。
+		foreign := pgSubSeedOrder(t, repos, sub.ID, other.ID, 1, 0, 9_000)
+		require.NoError(t, repos.MarkOrderPaidNoCode(ctx, foreign.ID, "T-slot-foreign", nil))
+		mine := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, 7_000)
+		require.NoError(t, repos.MarkOrderPaidNoCode(ctx, mine.ID, "T-slot-mine", nil))
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Renewed, "本用户的已付单必须发放（跨用户脏单不得挡住它）")
+
+		fresh, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.NotNil(t, fresh)
+		require.Equal(t, mine.ID, *fresh.OrderID, "周期行必须绑定**本用户**那张单")
+		require.EqualValues(t, 7_000, fresh.ChargedAmount, "实收 = 本用户那张单的金额")
+		require.EqualValues(t, 7_000, fresh.Price, "A24：cycles.price = 实收价")
+
+		require.EqualValues(t, 50_000, pgSweepBalance(t, repos, u.ID), "补发不得扣余额")
+		require.Empty(t, pgSweepChartLogs(t, repos, u.ID), "补发不得写余额流水")
+		require.EqualValues(t, 2, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid),
+			"两张 paid 单都保持原状（他人的那张留给人工）")
+		require.Equal(t, "user_mismatch", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventLatePaymentManual), "跨用户单必须留 user_mismatch 审计")
+
+		// 下一轮：槽 1 已发放 ⇒ 不再补发、不再新增审计（幂等）。
+		res2, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res2.Renewed)
+		require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventLatePaymentManual))
+	})
+
+	t.Run("同槽两张 paid 同属本用户 ⇒ 只发最早一张 + double_pay", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-slot-dup", domain.PeriodKindDays, 30, 6_000, 2_000)
+		u := pgSubUserRow(t, repos, "sweep-slot-dup@example.com", 30_000)
+		periodEnd := now.Add(-time.Hour)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 3, periodEnd, plan.Allowance)
+
+		first := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, 5_000)
+		require.NoError(t, repos.MarkOrderPaidNoCode(ctx, first.ID, "T-dup-1", nil))
+		second := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, 6_000)
+		require.NoError(t, repos.MarkOrderPaidNoCode(ctx, second.ID, "T-dup-2", nil))
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Renewed)
+
+		fresh, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.Equal(t, first.ID, *fresh.OrderID, "只发最早的 paid 单")
+		require.EqualValues(t, 5_000, fresh.ChargedAmount)
+
+		// 多余那张：`double_pay`（不二次发放，退款归人工）。
+		require.Equal(t, "duplicate_paid_order", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventDoublePay))
+		require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventDoublePay))
+		require.EqualValues(t, 30_000, pgSweepBalance(t, repos, u.ID), "补发不得扣余额")
+	})
+
+	t.Run("同槽 pending 属他人 ⇒ 不复用、不扣本用户", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-slot-pending", domain.PeriodKindDays, 30, 2_000, 1_000)
+		// 余额为 0：若 sweep 错误地复用了别人的单并扣本用户，余额会变成负数（不变量）。
+		u := pgSubUserRow(t, repos, "sweep-slot-pending@example.com", 0)
+		other := pgSubUserRow(t, repos, "sweep-slot-pending-other@example.com", 100_000)
+		periodEnd := now.Add(-time.Hour)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 0, periodEnd, plan.Allowance)
+
+		foreign := pgSubSeedOrder(t, repos, sub.ID, other.ID, 1, 0, plan.Price)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Insufficient, "本用户余额不足 ⇒ 订单留 pending")
+
+		require.Zero(t, pgSweepBalance(t, repos, u.ID), "不得扣本用户余额（别人的单不构成授权）")
+		require.Empty(t, pgSweepChartLogs(t, repos, u.ID), "不得写余额流水")
+		missed, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.Nil(t, missed, "余额不足不得发放新周期")
+
+		// 别人的未决单原样保留；sweep 为**本用户**新建了自己的未决单。
+		foreignStill, err := repos.GetPendingOrderForSlot(ctx, sub.ID, other.ID, 1, 0)
+		require.NoError(t, err)
+		require.NotNil(t, foreignStill)
+		require.Equal(t, foreign.ID, foreignStill.ID)
+		ownPending, err := repos.GetPendingOrderForSlot(ctx, sub.ID, u.ID, 1, 0)
+		require.NoError(t, err)
+		require.NotNil(t, ownPending, "本用户必须有自己那张待支付单（复用它而不是扣别人的单）")
+		require.NotEqual(t, foreign.ID, ownPending.ID)
+		require.EqualValues(t, 2, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPending))
+	})
+}
+
 // ---------- E2-4 余额不足：订单留 pending + grace/expired + renewal_failed ----------
 
 func TestSweepRenewInsufficient_PG(t *testing.T) {
@@ -438,7 +556,7 @@ func TestSweepRenewInsufficient_PG(t *testing.T) {
 			require.Zero(t, res.Renewed)
 
 			// 订单留 pending（用户可用外部渠道支付）。
-			pending, err := repos.GetPendingOrderForSlot(ctx, sub.ID, 1, 0)
+			pending, err := repos.GetPendingOrderForSlot(ctx, sub.ID, u.ID, 1, 0)
 			require.NoError(t, err)
 			require.NotNil(t, pending, "扣款失败必须留下 pending 续费单")
 			require.EqualValues(t, plan.Price, pending.CreditMilli)
@@ -532,9 +650,9 @@ func TestSweepRenewLag_PG(t *testing.T) {
 		_, err := w.SweepOnce(ctx, now)
 		require.NoError(t, err)
 
-		paid, err := repos.GetPaidOrderForSlot(ctx, sub.ID, 1, 0)
+		paids, err := repos.ListPaidOrdersForSlot(ctx, sub.ID, 1, 0)
 		require.NoError(t, err)
-		require.NotNil(t, paid, "lag 不得把已付单降级/关闭")
+		require.Len(t, paids, 1, "lag 不得把已付单降级/关闭")
 		require.Contains(t, pgSubEventActions(t, repos, sub.ID),
 			domain.SubscriptionEventLatePaymentManual)
 		require.Equal(t, "renewal_lag", pgSubEventReason(t, repos, sub.ID,
