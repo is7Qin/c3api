@@ -518,6 +518,12 @@ type SubscriptionTxStore interface {
 	MarkOrderPaidNoCode(ctx context.Context, id int64, tradeNo string, rawNotify *string) error
 	BackfillOrderSubscription(ctx context.Context, orderID, subID int64) error
 	GetPendingOrderBySubscription(ctx context.Context, subID int64) (*domain.Order, error)
+	// GetPendingOrderForSlot / GetPaidOrderForSlot 同一 (订阅, 槽号, 段) 的未决 / 已付
+	// 订单（`ORDER BY id` 取最早一张；同槽多张 paid 时用最早一张，其余留给 `double_pay`
+	// 审计）。sweep 的续费分支据此判「补发 paid 单 vs 尝试扣款」（spec
+	// subscription-sweep §4.1），因此必须是**事务面**方法（与锁订阅行同连接）。
+	GetPendingOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error)
+	GetPaidOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error)
 
 	// --- 审计事件（同事务写：状态迁移与审计必须同生同灭） ---
 	InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error

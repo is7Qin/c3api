@@ -203,3 +203,50 @@ func (r *Repository) GetPendingOrderBySubscription(ctx context.Context, subID in
 	}
 	return scanSubscriptionOrder(rows)
 }
+
+// --- sweep 的同槽订单读取（spec subscription-sweep §4.1） ---
+
+// subscriptionSlotOrderSQL 读同一 `(subscription_id, cycle_index, segment)` 上某个状态的
+// 订单，`ORDER BY id` 取**最早**一张（`LIMIT 1`）。
+//
+// 为什么只取一张、且取最早：同槽同段的多张单只可能来自历史/并发异常（0024 之前没有
+// `(subscription_id, cycle_index, segment) WHERE status='pending'` 的部分唯一）。取最早
+// 一张让「补发/扣款」有确定答案，其余单留给 `double_pay` 审计（设计 §9 的幂等清单）——
+// 不要在这里自作主张地合并金额（那会把两张单的实收算到一张周期行上）。
+const subscriptionSlotOrderSQL = `SELECT ` + orderRawColumns + ` FROM public.orders
+ WHERE subscription_id = $1 AND cycle_index = $2 AND segment = $3
+   AND kind = 'subscription' AND status = $4
+ ORDER BY id LIMIT 1`
+
+// orderForSlot 同槽同段某状态的最早一张订单（没有 → (nil, nil)）。
+func (r *Repository) orderForSlot(ctx context.Context, subID int64, cycle, segment int, status domain.OrderStatus) (*domain.Order, error) {
+	rows, err := r.subQuery(ctx, subscriptionSlotOrderSQL, subID, cycle, segment, string(status))
+	if err != nil {
+		return nil, fmt.Errorf("read %s order for subscription %d slot %d/%d: %w",
+			status, subID, cycle, segment, err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, nil // nolint:nilnil // 「该槽没有这种单」是正常状态（sweep 据此分支）
+	}
+	return scanSubscriptionOrder(rows)
+}
+
+// GetPendingOrderForSlot 同槽同段的**未决**订阅单（最早一张；没有 → (nil, nil)）。
+//
+// sweep 的续费分支用它实现「先复用后新建」：复用时不重算价格、以订单金额为准扣款
+// （否则订单价与实收分叉，F11）。
+func (r *Repository) GetPendingOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error) {
+	return r.orderForSlot(ctx, subID, cycle, segment, domain.OrderStatusPending)
+}
+
+// GetPaidOrderForSlot 同槽同段的**已付**订阅单（最早一张；没有 → (nil, nil)）。
+//
+// 已付未发放的续费单是「钱已到账、发放被停在边界上」的形态（设计 §9：提前付款只置
+// paid，发放交给边界 sweep）。sweep 见到它必须**无条件补发**（不扣款、不建单）。
+func (r *Repository) GetPaidOrderForSlot(ctx context.Context, subID int64, cycle, segment int) (*domain.Order, error) {
+	return r.orderForSlot(ctx, subID, cycle, segment, domain.OrderStatusPaid)
+}

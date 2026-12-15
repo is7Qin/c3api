@@ -742,3 +742,341 @@ func TestSubscriptionEventsJSONB_PG(t *testing.T) {
 // pgStrp / pgIntp 是本文件的指针夹具（`strp`/`intp` 在本包已有同名 helper）。
 func pgStrp(v string) *string { return &v }
 func pgIntp(v int) *int       { return &v }
+
+// ---------- sweep 候选集与指标（spec subscription-sweep §4.1 / E2-9 的仓储面） ----------
+//
+// 四个动作各一个**独立用例**（每个用例一个私有克隆库）：候选查询是全局谓词，把四组
+// 夹具塞进同一个库会让 `ORDER BY … LIMIT` 的断言依赖别的动作的行——那正是「测试凑巧
+// 通过」的形态。
+
+// pgSweepExec 在**同一克隆库**的第二条连接上跑一条语句（改 `created_at`/`expires_at`
+// 这类 service 不给写的列，夹具需要）。
+func pgSweepExec(t *testing.T, query string, args ...any) {
+	t.Helper()
+	_, err := pgSharedPool(t).Exec(context.Background(), query, args...)
+	require.NoError(t, err)
+}
+
+// pgSweepSub 种一条订阅行（时间真值由调用方给定，避免用真实时钟造「期末已过」）。
+func pgSweepSub(t *testing.T, repos *repository.Repository, user *domain.User,
+	plan *domain.SubscriptionPlan, status domain.SubscriptionStatus, source domain.SubscriptionSource,
+	autoRenew bool, graceDays int, startedAt, periodStart, periodEnd time.Time) *domain.Subscription {
+	t.Helper()
+	created, err := repos.CreateSubscription(context.Background(), &domain.Subscription{
+		UserID: user.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance, GraceDays: graceDays,
+		Status: status, Source: source,
+		StartedAt: startedAt, PeriodStart: periodStart, PeriodEnd: periodEnd,
+		AnchorDay: startedAt.Day(), AutoRenew: autoRenew,
+	})
+	require.NoError(t, err)
+	return created
+}
+
+// pgSweepCycle 种一条周期行（`cycle_index` 由调用方给）。
+func pgSweepCycle(t *testing.T, repos *repository.Repository, sub *domain.Subscription,
+	index int, periodStart, periodEnd time.Time, grant int64) *domain.SubscriptionCycle {
+	t.Helper()
+	_, inserted, err := repos.InsertCycle(context.Background(), &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: index, Segment: 0,
+		PlanID: sub.PlanID, PeriodKind: sub.PeriodKind, PeriodCount: sub.PeriodCount,
+		Price: sub.Price, Allowance: sub.Allowance, GraceDays: sub.GraceDays,
+		PeriodStart: periodStart, PeriodEnd: periodEnd,
+		GrantedAmount: grant, ProrationBP: 10000,
+	})
+	require.NoError(t, err)
+	require.True(t, inserted)
+	out, err := repos.GetCycle(context.Background(), sub.ID, index, 0)
+	require.NoError(t, err)
+	require.NotNil(t, out)
+	return out
+}
+
+// pgSweepOrder 种一张订阅单（槽号/段号/状态/金额由调用方给）。
+func pgSweepOrder(t *testing.T, repos *repository.Repository, sub *domain.Subscription,
+	tag string, cycle, segment int, status domain.OrderStatus, credit int64, expiresAt time.Time) *domain.Order {
+	t.Helper()
+	slot, seg := cycle, segment
+	o, err := repos.CreateSubscriptionOrder(context.Background(), &domain.Order{
+		OutTradeNo: fmt.Sprintf("SW%s%d", tag, sub.ID),
+		UserID:     sub.UserID, Provider: domain.ProviderName("balance"), AccountKey: "",
+		Status: status, CreditMilli: credit, PayMinor: credit / domain.MoneyUnitsPerCent,
+		Currency: "USD", RateMicro: 1_000_000, PayType: "balance",
+		CreatedAt: time.Now().UTC(), ExpiresAt: expiresAt,
+		Kind: domain.OrderKindSubscription, SubscriptionID: &sub.ID,
+		CycleIndex: &slot, Segment: &seg,
+	})
+	require.NoError(t, err)
+	return o
+}
+
+// TestSweepActivationCandidates_PG 动作 A 的谓词（排期到点 ∪ 已付首单，同用户）。
+func TestSweepActivationCandidates_PG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	plan := pgSubPlan(t, repos, "pg-sweep-act", 1_000, 500, 1)
+	pastStart := now.AddDate(0, 0, -40)
+
+	adminDue := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-act-a1@example.com", 0), plan,
+		domain.SubscriptionStatusPending, domain.SubscriptionSourceAdmin, false, 0,
+		now.Add(-time.Hour), now.Add(-time.Hour), now.AddDate(0, 0, 30))
+	// 锚点在将来 ⇒ 还没到点。
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-act-a2@example.com", 0), plan,
+		domain.SubscriptionStatusPending, domain.SubscriptionSourceAdmin, false, 0,
+		now.Add(time.Hour), now.Add(time.Hour), now.AddDate(0, 0, 30))
+	// 已有周期行 ⇒ 已发放。
+	withCycle := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-act-a3@example.com", 0), plan,
+		domain.SubscriptionStatusActive, domain.SubscriptionSourceAdmin, false, 0,
+		pastStart, pastStart, now.Add(-time.Hour))
+	pgSweepCycle(t, repos, withCycle, 0, pastStart, now.Add(-time.Hour), 500)
+	// 采购但没有已付单。
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-act-a4@example.com", 0), plan,
+		domain.SubscriptionStatusPending, domain.SubscriptionSourcePurchase, false, 0,
+		now.Add(-time.Hour), now.Add(-time.Hour), now.AddDate(0, 0, 30))
+	// 采购 + 同用户已付单 ⇒ 命中（已付首单未发放）。
+	paidSame := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-act-a5@example.com", 0), plan,
+		domain.SubscriptionStatusPending, domain.SubscriptionSourcePurchase, false, 0,
+		now.Add(-time.Hour), now.Add(-time.Hour), now.AddDate(0, 0, 30))
+	pgSweepOrder(t, repos, paidSame, "act", 0, 0, domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
+	// 采购 + **他人**名下已付单 ⇒ 不命中（D2a 跨用户越权守卫）。
+	paidOther := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-act-a6@example.com", 0), plan,
+		domain.SubscriptionStatusPending, domain.SubscriptionSourcePurchase, false, 0,
+		now.Add(-time.Hour), now.Add(-time.Hour), now.AddDate(0, 0, 30))
+	otherUser := pgSubUser(t, repos, "sw-act-a6-other@example.com", 0)
+	mismatched := pgSweepOrder(t, repos, paidOther, "act-other", 0, 0,
+		domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
+	pgSweepExec(t, `UPDATE orders SET user_id = $1 WHERE id = $2`, otherUser.ID, mismatched.ID)
+	// 终态不复活。
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-act-a7@example.com", 0), plan,
+		domain.SubscriptionStatusExpired, domain.SubscriptionSourceAdmin, false, 0,
+		now.Add(-time.Hour), now.Add(-time.Hour), now.AddDate(0, 0, 30))
+
+	ids, err := repos.ListSweepActivationIDs(ctx, now, 100)
+	require.NoError(t, err)
+	require.Equal(t, []int64{adminDue.ID, paidSame.ID}, ids,
+		"A = 排期到点（admin）∪ 已付首单（同用户）；终态/未来/已发放/无已付单/跨用户都不命中")
+
+	// 批量夹取（防御）：0/负数落默认 200、超大值钳到硬上限，都不报错。
+	_, err = repos.ListSweepActivationIDs(ctx, now, 0)
+	require.NoError(t, err)
+	_, err = repos.ListSweepActivationIDs(ctx, now, -5)
+	require.NoError(t, err)
+	_, err = repos.ListSweepActivationIDs(ctx, now, 100000)
+	require.NoError(t, err)
+}
+
+// TestSweepRenewalCandidates_PG 动作 B 的谓词与排序（active 优先，grace 不饿死）。
+func TestSweepRenewalCandidates_PG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	plan := pgSubPlan(t, repos, "pg-sweep-ren", 1_000, 500, 1)
+	pastStart := now.AddDate(0, 0, -40)
+
+	activeDue := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-ren-b1@example.com", 0), plan,
+		domain.SubscriptionStatusActive, domain.SubscriptionSourcePurchase, true, 3,
+		pastStart, pastStart, now.Add(-time.Hour))
+	pgSweepCycle(t, repos, activeDue, 0, pastStart, now.Add(-time.Hour), 500)
+	graceDue := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-ren-b2@example.com", 0), plan,
+		domain.SubscriptionStatusGrace, domain.SubscriptionSourcePurchase, true, 3,
+		pastStart, pastStart, now.AddDate(0, 0, -1))
+	pgSweepCycle(t, repos, graceDue, 0, pastStart, now.AddDate(0, 0, -1), 500)
+	// 未到期末。
+	notDue := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-ren-b3@example.com", 0), plan,
+		domain.SubscriptionStatusActive, domain.SubscriptionSourcePurchase, true, 3,
+		now, now, now.AddDate(0, 0, 10))
+	pgSweepCycle(t, repos, notDue, 0, now, now.AddDate(0, 0, 10), 500)
+	// 没有周期行 ⇒ 走动作 A 而不是 B。
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-ren-b4@example.com", 0), plan,
+		domain.SubscriptionStatusActive, domain.SubscriptionSourcePurchase, true, 3,
+		pastStart, pastStart, now.Add(-time.Hour))
+	// 关掉自动续费。
+	offRenew := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-ren-b5@example.com", 0), plan,
+		domain.SubscriptionStatusActive, domain.SubscriptionSourcePurchase, false, 3,
+		pastStart, pastStart, now.Add(-2*time.Hour))
+	pgSweepCycle(t, repos, offRenew, 0, pastStart, now.Add(-2*time.Hour), 500)
+
+	ids, err := repos.ListSweepRenewalIDs(ctx, now, 100)
+	require.NoError(t, err)
+	require.Equal(t, []int64{activeDue.ID, graceDue.ID}, ids,
+		"B = auto_renew 到期 + 有周期；active 排在 grace 之前（grace 饥饿防护）")
+}
+
+// TestSweepExpiryCandidates_PG 动作 C 的谓词与 `ORDER BY period_end, id`。
+func TestSweepExpiryCandidates_PG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	plan := pgSubPlan(t, repos, "pg-sweep-exp", 1_000, 500, 1)
+	pastStart := now.AddDate(0, 0, -60)
+
+	// 关掉自动续费 ⇒ 期末即到期（`period_end` 更早 ⇒ 排前面）。
+	autoOffOlder := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-exp-c1@example.com", 0), plan,
+		domain.SubscriptionStatusActive, domain.SubscriptionSourcePurchase, false, 0,
+		pastStart, pastStart, now.AddDate(0, 0, -5))
+	// 宽限用尽 ⇒ 收口。
+	graceOver := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-exp-c2@example.com", 0), plan,
+		domain.SubscriptionStatusGrace, domain.SubscriptionSourcePurchase, true, 1,
+		pastStart, pastStart, now.AddDate(0, 0, -3))
+	// 宽限未用尽 ⇒ 留给动作 B。
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-exp-c3@example.com", 0), plan,
+		domain.SubscriptionStatusGrace, domain.SubscriptionSourcePurchase, true, 3,
+		pastStart, pastStart, now.Add(-time.Hour))
+	// 采购待支付不是到期（订单驱动）。
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-exp-c4@example.com", 0), plan,
+		domain.SubscriptionStatusPending, domain.SubscriptionSourcePurchase, false, 0,
+		pastStart, pastStart, now.Add(-time.Hour))
+	// 已终态。
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-exp-c5@example.com", 0), plan,
+		domain.SubscriptionStatusExpired, domain.SubscriptionSourcePurchase, false, 0,
+		pastStart, pastStart, now.AddDate(0, 0, -9))
+	// 已吊销（canceled_at 非空）。
+	canceled := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-exp-c6@example.com", 0), plan,
+		domain.SubscriptionStatusCanceled, domain.SubscriptionSourcePurchase, false, 0,
+		pastStart, pastStart, now.AddDate(0, 0, -7))
+	require.NoError(t, repos.SetCanceledAt(ctx, canceled.ID, now.Add(-time.Hour)))
+
+	ids, err := repos.ListSweepExpiryIDs(ctx, now, 100)
+	require.NoError(t, err)
+	require.Equal(t, []int64{autoOffOlder.ID, graceOver.ID}, ids,
+		"C = 到期或宽限用尽；按 period_end 升序；宽限未用尽/待支付/已终态/已吊销都不命中")
+}
+
+// TestSweepAbandonedCandidates_PG 动作 D 的候选用户（弃单谓词与清理语句单源）。
+func TestSweepAbandonedCandidates_PG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	plan := pgSubPlan(t, repos, "pg-sweep-aban", 1_000, 500, 1)
+
+	// 陈旧：唯一一张 pending 单已过期。
+	staleUser := pgSubUser(t, repos, "sw-aban-d1@example.com", 0)
+	stale := pgSweepSub(t, repos, staleUser, plan, domain.SubscriptionStatusPending,
+		domain.SubscriptionSourcePurchase, false, 0,
+		now.Add(-time.Hour), now.Add(-time.Hour), now.AddDate(0, 0, 30))
+	pgSweepOrder(t, repos, stale, "aban", 0, 0, domain.OrderStatusPending, 1_000, now.Add(-time.Minute))
+	// 注：`subscriptions_one_active_user`（pending 在索引内）使得同一用户不可能有两行
+	// pending ⇒ 本用例无法构造「同一用户多行」。`SELECT DISTINCT` 仍是必要的健壮性：
+	// 0024 之后该索引的谓词若收紧（或历史脏数据存在），一次 UPDATE 覆盖全用户比按行
+	// 清理更安全（清理语句本身就按 userID 批量）。
+	// 有效未决单 ⇒ 不清理。
+	live := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-aban-d2@example.com", 0), plan,
+		domain.SubscriptionStatusPending, domain.SubscriptionSourcePurchase, false, 0,
+		now.Add(-time.Hour), now.Add(-time.Hour), now.AddDate(0, 0, 30))
+	pgSweepOrder(t, repos, live, "aban-live", 0, 0, domain.OrderStatusPending, 1_000, now.Add(time.Hour))
+	// admin 排期行不是弃单。
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-aban-d3@example.com", 0), plan,
+		domain.SubscriptionStatusPending, domain.SubscriptionSourceAdmin, false, 0,
+		now.Add(-time.Hour), now.Add(-time.Hour), now.AddDate(0, 0, 30))
+	// 没有任何订单的采购 pending 行同样是弃单（清理语句的 `NOT EXISTS` 为真）。
+	bareUser := pgSubUser(t, repos, "sw-aban-d4@example.com", 0)
+	bare := pgSweepSub(t, repos, bareUser, plan, domain.SubscriptionStatusPending,
+		domain.SubscriptionSourcePurchase, false, 0,
+		now.Add(-time.Hour), now.Add(-time.Hour), now.AddDate(0, 0, 30))
+	require.NotZero(t, bare.ID)
+
+	users, err := repos.ListSweepAbandonedUserIDs(ctx, now, 100)
+	require.NoError(t, err)
+	require.Equal(t, []int64{staleUser.ID, bareUser.ID}, users,
+		"D = 有陈旧 purchase-pending 行的用户（去重；有效未决单/admin 行都不命中）")
+}
+
+// TestSweepMetrics_PG 四条 `/ops` 指标的口径（spec §1.8；含
+// `wallet_credit_age_seconds` 的耗时实测——spec §11 的 100ms 上限）。
+func TestSweepMetrics_PG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	plan := pgSubPlan(t, repos, "pg-sweep-metrics", 1_000, 500, 1)
+	pastStart := now.AddDate(0, 0, -40)
+
+	// issue_lag_seconds：只统计 auto_renew 且未取消的订阅。
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-m-lag@example.com", 0), plan,
+		domain.SubscriptionStatusGrace, domain.SubscriptionSourcePurchase, true, 7,
+		pastStart, pastStart, now.Add(-60*time.Second))
+	pgSweepSub(t, repos, pgSubUser(t, repos, "sw-m-lag-off@example.com", 0), plan,
+		domain.SubscriptionStatusActive, domain.SubscriptionSourcePurchase, false, 7,
+		pastStart, pastStart, now.Add(-90*24*time.Hour))
+	canceled := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-m-lag-cx@example.com", 0), plan,
+		domain.SubscriptionStatusCanceled, domain.SubscriptionSourcePurchase, true, 7,
+		pastStart, pastStart, now.Add(-90*24*time.Hour))
+	require.NoError(t, repos.SetCanceledAt(ctx, canceled.ID, now.Add(-time.Hour)))
+
+	lag, err := repos.SubscriptionIssueLagSeconds(ctx, now)
+	require.NoError(t, err)
+	require.InDelta(t, 60, lag, 2, "lag = max(now − period_end)，只算 auto_renew 且未取消")
+
+	// renewal_pending_orders：排除 checkout 首单（cycle_index=0）与已付单。
+	u := pgSubUser(t, repos, "sw-m-orders@example.com", 0)
+	sub := pgSweepSub(t, repos, u, plan, domain.SubscriptionStatusActive,
+		domain.SubscriptionSourcePurchase, true, 3, pastStart, pastStart, now.Add(-time.Hour))
+	pgSweepOrder(t, repos, sub, "m-renew", 1, 0, domain.OrderStatusPending, 1_000, now.Add(time.Hour))
+	pgSweepOrder(t, repos, sub, "m-checkout", 0, 0, domain.OrderStatusPending, 1_000, now.Add(time.Hour))
+	pgSweepOrder(t, repos, sub, "m-paid", 2, 0, domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
+	orders, err := repos.RenewalPendingOrderCount(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, orders, "只算 cycle_index > 0 的 pending 订阅单")
+
+	// reclaim_backlog_rows：与回收语句**同一谓词**（未收口周期认领的行不计）。
+	expired := now.Add(-time.Hour)
+	_, err = repos.CreateTempBalanceReturningID(ctx, u.ID, 700, &expired, pgStrp("sw:backlog"))
+	require.NoError(t, err)
+	claimedID, err := repos.CreateTempBalanceReturningID(ctx, u.ID, 800, &expired, pgStrp("sw:claimed"))
+	require.NoError(t, err)
+	claimed := pgSweepCycle(t, repos, sub, 0, pastStart, expired, 800)
+	require.NoError(t, repos.SetCycleGrant(ctx, claimed.ID, claimedID))
+	future := now.Add(time.Hour)
+	_, err = repos.CreateTempBalanceReturningID(ctx, u.ID, 900, &future, pgStrp("sw:live"))
+	require.NoError(t, err)
+	backlog, err := repos.ReclaimBacklogRows(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, backlog, "只有「过期 + 正额 + 未被未收口周期认领」的行计入积压")
+
+	// wallet_credit_age_seconds：最老在用授信的账龄 + 耗时（spec §11 的 100ms 上限）。
+	walletUser := pgSubUser(t, repos, "sw-m-wallet@example.com", 0)
+	oldID, err := repos.CreateTempBalanceReturningID(ctx, walletUser.ID, 100, &future, pgStrp("sw:old"))
+	require.NoError(t, err)
+	newerID, err := repos.CreateTempBalanceReturningID(ctx, walletUser.ID, 100, nil, pgStrp("sw:new"))
+	require.NoError(t, err)
+	expiredID, err := repos.CreateTempBalanceReturningID(ctx, walletUser.ID, 100, &expired, pgStrp("sw:expired"))
+	require.NoError(t, err)
+	// `created_at` 由 SQL now() 写；夹具需要「120 秒前」⇒ 第二条连接改。
+	pgSweepExec(t, `UPDATE temp_balances SET created_at = $1 WHERE id = $2`,
+		now.Add(-120*time.Second), oldID)
+	pgSweepExec(t, `UPDATE temp_balances SET created_at = $1 WHERE id = $2`,
+		now.Add(-30*time.Second), newerID)
+	pgSweepExec(t, `UPDATE temp_balances SET created_at = $1 WHERE id = $2`,
+		now.Add(-10*time.Hour), expiredID)
+
+	start := time.Now()
+	age, err := repos.WalletCreditAgeSeconds(ctx, now)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	require.InDelta(t, 120, age, 2, "取最老的在用授信行（过期行不计）")
+	t.Logf("wallet_credit_age_seconds: %s on %d rows (spec §11 ceiling 100ms)",
+		elapsed, 4)
+	require.Less(t, elapsed, 100*time.Millisecond,
+		"spec §11：该查询无覆盖索引、整表回表；超过 100ms 必须停下来报告")
+}
+
+// TestSweepMetricsEmpty_PG 空库上四条指标都返回 0（不是 NULL、不是错误）。
+func TestSweepMetricsEmpty_PG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	lag, err := repos.SubscriptionIssueLagSeconds(ctx, now)
+	require.NoError(t, err)
+	require.Zero(t, lag)
+	backlog, err := repos.ReclaimBacklogRows(ctx)
+	require.NoError(t, err)
+	require.Zero(t, backlog)
+	orders, err := repos.RenewalPendingOrderCount(ctx)
+	require.NoError(t, err)
+	require.Zero(t, orders)
+	age, err := repos.WalletCreditAgeSeconds(ctx, now)
+	require.NoError(t, err)
+	require.Zero(t, age)
+}

@@ -62,13 +62,25 @@ import (
 //     无 cycle 的行回收、`RowsAffected` 只计被回收的行、收口后再回收该行被置 0。
 //
 // 本 SQL 是**唯一文本**：worker/测试/脚本都不得复制（测试引用本 const 或调方法）。
+const reclaimCandidatePredicate = `t.amount > 0 AND t.expires_at IS NOT NULL AND t.expires_at < now()
+	 AND NOT EXISTS (SELECT 1 FROM subscription_cycles c WHERE c.grant_temp_balance_id = t.id AND c.settled_at IS NULL)`
+
+// reclaimExpiredTempBalancesSQL 回收语句（回收谓词是上面那条**单源**常量）。
 const reclaimExpiredTempBalancesSQL = `WITH gone AS (
 	SELECT t.id FROM temp_balances t
-	 WHERE t.amount > 0 AND t.expires_at IS NOT NULL AND t.expires_at < now()
-	 AND NOT EXISTS (SELECT 1 FROM subscription_cycles c WHERE c.grant_temp_balance_id = t.id AND c.settled_at IS NULL)
+	 WHERE ` + reclaimCandidatePredicate + `
 	 ORDER BY t.expires_at
 	 LIMIT $1 FOR UPDATE SKIP LOCKED)
 UPDATE temp_balances t SET amount = 0 FROM gone WHERE t.id = gone.id`
+
+// reclaimBacklogRowsSQL `/ops` 的积压行数（spec subscription-sweep §1.8）：**同一个**
+// 回收谓词的只读计数。
+//
+// 为什么必须复用谓词而不是另写一份 `count(*)`：积压值的作用是回答「回收器还欠多少」
+// ——若计数谓词与回收谓词分叉（例如漏掉 `NOT EXISTS(未收口周期)`），面板会长期显示
+// 不为 0 的积压而回收器其实已经无事可做，运维会被引向修一个不存在的故障。
+const reclaimBacklogRowsSQL = `SELECT count(*) FROM temp_balances t
+	 WHERE ` + reclaimCandidatePredicate
 
 // ReclaimExpiredTempBalances 一批孤儿授信回收（返回被置 0 的行数；0 = 已收敛）。
 //
@@ -91,4 +103,17 @@ func (r *Repository) ReclaimExpiredTempBalances(ctx context.Context, batchLimit 
 		return 0, fmt.Errorf("reclaim expired temp balances: rows affected: %w", err)
 	}
 	return n, nil
+}
+
+// ReclaimBacklogRows 孤儿授信回收的积压行数（只读计数，`/ops` 的
+// `reclaim_backlog_rows`）。谓词与回收语句共用 `reclaimCandidatePredicate`（单源）。
+//
+// 口径：回收器**此刻**要处理的过期正额行数（不含被未收口周期认领的行——那些行必须
+// 留给 `closeCycle` 读剩余额写 `unused_amount`）。>0 只说明「还没回收」，不是错误。
+func (r *Repository) ReclaimBacklogRows(ctx context.Context) (int64, error) {
+	rows, err := r.subQuery(ctx, reclaimBacklogRowsSQL)
+	if err != nil {
+		return 0, fmt.Errorf("reclaim backlog rows: %w", err)
+	}
+	return scanSingleCount(rows, "reclaim backlog rows")
 }

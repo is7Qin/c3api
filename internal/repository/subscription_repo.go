@@ -620,6 +620,22 @@ func (r *Repository) SetCanceledAt(ctx context.Context, id int64, at time.Time) 
 	return nil
 }
 
+// subscriptionAbandonedPendingPredicate 是「陈旧 purchase-pending 行」的**唯一**文本
+// （spec subscription-sweep §4.1：`CancelAbandonedPurchasePendings` 与 sweep 的
+// `ListSweepAbandonedUserIDs` 共用，禁止复制）。
+//
+// 谓词的宿主表别名恒为 `s`（`subscriptions s`）。语义逐条：
+//   - `o.expires_at > now()` 而不是重算 `created_at + ttl`：admin 改 TTL 后两者会分叉
+//     （订单创建时 `expires_at = created_at + ttl(当时值)`）；
+//   - `o.user_id = s.user_id` 让子查询命中 `orders (user_id, id)` 索引，同时排除
+//     "A 的订阅挂着一张 B 的订单"这种脏数据（否则一张错绑的单会让弃单永远清不掉）；
+//   - `o.kind = 'subscription'`：充值单不参与订阅名额判定。
+const subscriptionAbandonedPendingPredicate = `NOT EXISTS (
+		     SELECT 1 FROM public.orders o
+		     WHERE o.subscription_id = s.id AND o.kind = 'subscription'
+		       AND o.status = 'pending' AND o.user_id = s.user_id
+		       AND o.expires_at > now())`
+
 // CancelAbandonedPurchasePendings 弃单清理（spec §1.1：checkout 开始时先收敛陈旧
 // `source='purchase'` pending 行）。**一条语句**完成"判定 + 迁移"，返回被取消的行 id
 // （调用方据此在同事务里补写 `checkout_abandoned` 事件）。
@@ -646,11 +662,7 @@ func (r *Repository) CancelAbandonedPurchasePendings(ctx context.Context, userID
 		`UPDATE public.subscriptions s
 		 SET status = 'canceled', canceled_at = now(), updated_at = now()
 		 WHERE s.user_id = $1 AND s.source = 'purchase' AND s.status = 'pending'
-		   AND NOT EXISTS (
-		     SELECT 1 FROM public.orders o
-		     WHERE o.subscription_id = s.id AND o.kind = 'subscription'
-		       AND o.status = 'pending' AND o.user_id = s.user_id
-		       AND o.expires_at > now())
+		   AND `+subscriptionAbandonedPendingPredicate+`
 		 RETURNING s.id`, userID)
 	if err != nil {
 		return nil, subscriptionWriteErr(fmt.Sprintf("cancel abandoned purchase pendings for user %d", userID), err)
@@ -1149,4 +1161,211 @@ func (r *Repository) GetTempBalance(ctx context.Context, id int64) (*domain.Temp
 		t.ExpiresAt = &at
 	}
 	return &t, nil
+}
+
+// --- sweep 候选集（spec subscription-sweep §4.1） ---
+//
+// 三条列表查询只是「这一轮该看哪些 id」的**有界候选集**（单趟 `LIMIT`，不靠 cursor
+// loop）：真正的判据在 service 的**每订阅事务**里复核一次——跨实例并发的唯一防线是
+// 「先锁订阅行 + 事务内复核 + 周期唯一键」，不是这里的 SELECT（SELECT 与事务之间
+// 行可能已被别的实例处理掉）。
+//
+// 三个谓词与设计 §7.1 的三个 sweep 分支一一对应，**不得**在 service 里复制（复制会
+// 造出第二份真值：改了这里的谓词而漏改 Go 侧，候选集与事务内复核就会分叉）。
+
+// subscriptionSweepBatchLimitMax 单趟批量的硬上限（防御：调用方传错不该拖全表）。
+// service 侧常量是 200（spec §1.3），这里只做值域夹取，不改变语义。
+const subscriptionSweepBatchLimitMax = 1000
+
+// clampSweepLimit 把批量夹到 (0, 1000]（<=0 ⇒ 200，与 service 的默认批一致）。
+func clampSweepLimit(limit int) int {
+	switch {
+	case limit <= 0:
+		return 200
+	case limit > subscriptionSweepBatchLimitMax:
+		return subscriptionSweepBatchLimitMax
+	}
+	return limit
+}
+
+// sweepActivationIDsSQL 动作 A 的候选：**排期到点 / 已付首单**尚未发放过的订阅。
+//
+//   - `started_at <= now`：锚点已到（管理员排期到将来的行不在这里）；
+//   - `NOT EXISTS(cycle)`：从未发放过任何周期（**不看派生 status**——设计 §7.1 的 v9
+//     漏洞：锚点在过去的订阅派生不出 `pending`）；
+//   - `status NOT IN ('expired','canceled')`：终态不复活（重购=新行）；
+//   - `source='admin' OR EXISTS(paid order 同用户)`：采购行必须有**同用户**的已付单
+//     （D2a 跨用户越权守卫：A 的订阅挂 B 的订单不得据此发放）。
+const sweepActivationIDsSQL = `SELECT s.id FROM public.subscriptions s
+ WHERE s.started_at <= $1 AND s.canceled_at IS NULL
+   AND s.status NOT IN ('expired', 'canceled')
+   AND NOT EXISTS (SELECT 1 FROM public.subscription_cycles c WHERE c.subscription_id = s.id)
+   AND (s.source = 'admin' OR EXISTS (
+         SELECT 1 FROM public.orders o
+         WHERE o.subscription_id = s.id AND o.status = 'paid' AND o.user_id = s.user_id))
+ ORDER BY s.id
+ LIMIT $2`
+
+// sweepRenewalIDsSQL 动作 B 的候选：自动续费且到期的存量订阅。
+//
+//   - `EXISTS(cycle)`：必须有已发放周期（没有周期的行走动作 A）；
+//   - `ORDER BY (status='grace'), period_end, id`：**active 优先**——否则大批 grace 行
+//     会把已到期的 active 行挤出批次（grace 饥饿），续费/宽限因此永远推进不了。
+//
+// 宽限界与同槽订单分支在 Go 内判（同槽 paid 单查询在事务里做）。
+const sweepRenewalIDsSQL = `SELECT s.id FROM public.subscriptions s
+ WHERE s.auto_renew AND s.canceled_at IS NULL AND s.period_end <= $1
+   AND s.status IN ('active', 'grace')
+   AND EXISTS (SELECT 1 FROM public.subscription_cycles c WHERE c.subscription_id = s.id)
+ ORDER BY (s.status = 'grace'), s.period_end, s.id
+ LIMIT $2`
+
+// sweepExpiryIDsSQL 动作 C 的候选：到期 / 宽限用尽（终态收口）。
+//
+//   - `status <> 'expired'`：已终态不再命中（幂等：C 自己会把状态落成 expired）；
+//   - `NOT (source='purchase' AND status='pending')`：**待支付**的采购行不是到期，
+//     由订单驱动（弃单清理负责），不得被收口；
+//   - `auto_renew=false OR now >= period_end + grace_days`：关掉自动续费 = 期末即到期
+//     （不白拿宽限）；开着则要等宽限用尽。
+const sweepExpiryIDsSQL = `SELECT s.id FROM public.subscriptions s
+ WHERE s.canceled_at IS NULL AND s.period_end <= $1
+   AND s.status <> 'expired'
+   AND NOT (s.source = 'purchase' AND s.status = 'pending')
+   AND (NOT s.auto_renew OR $1 >= s.period_end + make_interval(days => s.grace_days))
+ ORDER BY s.period_end, s.id
+ LIMIT $2`
+
+// sweepAbandonedUserIDsSQL 动作 D 的候选：**该用户**有至少一行陈旧 purchase-pending。
+//
+// 清理语句本身是 D2a 的 `CancelAbandonedPurchasePendings`（按 userID 的单条 UPDATE），
+// 谓词与本查询共用 `subscriptionAbandonedPendingPredicate`（单源，禁复制）。
+// `DISTINCT`：同一用户可能挂着多行（一人一活跃索引只在 0024 之后收紧，且 pending 行
+// 在索引内——历史上仍可能残留），清理一次够。
+const sweepAbandonedUserIDsSQL = `SELECT DISTINCT s.user_id FROM public.subscriptions s
+ WHERE s.source = 'purchase' AND s.status = 'pending' AND s.canceled_at IS NULL
+   AND ` + subscriptionAbandonedPendingPredicate + `
+ ORDER BY s.user_id
+ LIMIT $1`
+
+// scanSweepIDs 扫一列 int64（三条候选查询共用）。
+func scanSweepIDs(rows *entsql.Rows, what string) ([]int64, error) {
+	defer rows.Close()
+	out := make([]int64, 0, subscriptionSweepBatchLimitMax/4)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("%s: scan id: %w", what, err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	return out, nil
+}
+
+// ListSweepActivationIDs 动作 A 的候选 id（有界单趟；谓词见 `sweepActivationIDsSQL`）。
+func (r *Repository) ListSweepActivationIDs(ctx context.Context, now time.Time, limit int) ([]int64, error) {
+	rows, err := r.subQuery(ctx, sweepActivationIDsSQL, now.UTC(), clampSweepLimit(limit))
+	if err != nil {
+		return nil, fmt.Errorf("list sweep activation ids: %w", err)
+	}
+	return scanSweepIDs(rows, "list sweep activation ids")
+}
+
+// ListSweepRenewalIDs 动作 B 的候选 id（有界单趟，active 优先）。
+func (r *Repository) ListSweepRenewalIDs(ctx context.Context, now time.Time, limit int) ([]int64, error) {
+	rows, err := r.subQuery(ctx, sweepRenewalIDsSQL, now.UTC(), clampSweepLimit(limit))
+	if err != nil {
+		return nil, fmt.Errorf("list sweep renewal ids: %w", err)
+	}
+	return scanSweepIDs(rows, "list sweep renewal ids")
+}
+
+// ListSweepExpiryIDs 动作 C 的候选 id（有界单趟，`ORDER BY period_end, id`）。
+func (r *Repository) ListSweepExpiryIDs(ctx context.Context, now time.Time, limit int) ([]int64, error) {
+	rows, err := r.subQuery(ctx, sweepExpiryIDsSQL, now.UTC(), clampSweepLimit(limit))
+	if err != nil {
+		return nil, fmt.Errorf("list sweep expiry ids: %w", err)
+	}
+	return scanSweepIDs(rows, "list sweep expiry ids")
+}
+
+// ListSweepAbandonedUserIDs 动作 D 的候选用户 id（有界单趟）。
+func (r *Repository) ListSweepAbandonedUserIDs(ctx context.Context, now time.Time, limit int) ([]int64, error) {
+	rows, err := r.subQuery(ctx, sweepAbandonedUserIDsSQL, clampSweepLimit(limit))
+	if err != nil {
+		return nil, fmt.Errorf("list sweep abandoned user ids: %w", err)
+	}
+	return scanSweepIDs(rows, "list sweep abandoned user ids")
+}
+
+// --- sweep 运维指标（spec subscription-sweep §1.8 / 设计 §12） ---
+//
+// 四条查询都是**只读计数**，每轮各跑一次（worker 侧失败保留旧值 + Warn）。它们不进
+// 事务面：`/ops` 的面板值不是资金真值，读到一个跨毫秒的快照是可接受的。
+
+// subscriptionIssueLagSecondsSQL 续费积压秒数：**只统计 `auto_renew AND
+// canceled_at IS NULL AND period_end < now`**（设计 §12：不把「不再续订」的历史订阅
+// 算进去，否则 lag 恒真）。
+const subscriptionIssueLagSecondsSQL = `SELECT COALESCE(MAX(EXTRACT(EPOCH FROM ($1::timestamptz - s.period_end))), 0)::bigint
+ FROM public.subscriptions s
+ WHERE s.auto_renew AND s.canceled_at IS NULL AND s.period_end < $1::timestamptz`
+
+// SubscriptionIssueLagSeconds 续费积压秒数（0 = 无积压）。
+func (r *Repository) SubscriptionIssueLagSeconds(ctx context.Context, now time.Time) (int64, error) {
+	rows, err := r.subQuery(ctx, subscriptionIssueLagSecondsSQL, now.UTC())
+	if err != nil {
+		return 0, fmt.Errorf("subscription issue lag: %w", err)
+	}
+	return scanSingleCount(rows, "subscription issue lag")
+}
+
+// renewalPendingOrderCountSQL 续费未决单数：`cycle_index > 0` 把 **checkout 首单**
+// （恒 `cycle_index=0`）排除在外——首单挂起是用户在付款，不是续费失败（m1）。
+const renewalPendingOrderCountSQL = `SELECT count(*) FROM public.orders
+ WHERE kind = 'subscription' AND status = 'pending' AND cycle_index > 0`
+
+// RenewalPendingOrderCount 未决续费单数（等待余额/渠道支付）。
+func (r *Repository) RenewalPendingOrderCount(ctx context.Context) (int64, error) {
+	rows, err := r.subQuery(ctx, renewalPendingOrderCountSQL)
+	if err != nil {
+		return 0, fmt.Errorf("renewal pending orders: %w", err)
+	}
+	return scanSingleCount(rows, "renewal pending orders")
+}
+
+// walletCreditAgeSecondsSQL 在用授信的最大账龄（秒）：`amount>0` 且未过期的最老一行。
+//
+// 它回答的是「钱包快照里最老的活授信有多旧」——回收器停摆/授信泄漏在运维面可见。
+// 代价诚实：本谓词**没有覆盖索引**（0022 的部分索引只有 `amount > 0`），大表上是
+// 一次回表扫描；实测耗时见 `internal/repository/subscription_pg_test.go` 的
+// `TestSweepMetrics_PG`（spec §11 的 100ms 上限）。
+const walletCreditAgeSecondsSQL = `SELECT COALESCE(MAX(EXTRACT(EPOCH FROM ($1::timestamptz - t.created_at))), 0)::bigint
+ FROM public.temp_balances t
+ WHERE t.amount > 0 AND (t.expires_at IS NULL OR t.expires_at > $1::timestamptz)`
+
+// WalletCreditAgeSeconds 在用授信的最大账龄秒数（0 = 没有在用授信）。
+func (r *Repository) WalletCreditAgeSeconds(ctx context.Context, now time.Time) (int64, error) {
+	rows, err := r.subQuery(ctx, walletCreditAgeSecondsSQL, now.UTC())
+	if err != nil {
+		return 0, fmt.Errorf("wallet credit age: %w", err)
+	}
+	return scanSingleCount(rows, "wallet credit age")
+}
+
+// scanSingleCount 扫一行一列的 count/标量（指标查询共用）。
+func scanSingleCount(rows *entsql.Rows, what string) (int64, error) {
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return 0, fmt.Errorf("%s: %w", what, err)
+		}
+		return 0, fmt.Errorf("%s: no row", what)
+	}
+	var n int64
+	if err := rows.Scan(&n); err != nil {
+		return 0, fmt.Errorf("%s: scan: %w", what, err)
+	}
+	return n, nil
 }
