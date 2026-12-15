@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +29,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/service"
+	"github.com/is7qin/c3api/pkg/logx"
 )
 
 // subAdminHarness 订阅制管理面测试接线。
@@ -654,5 +658,80 @@ func TestSubscriptionAdminOpsRegistered(t *testing.T) {
 			require.Contains(t, rec.Body.String(), "error",
 				"%s %s 的 404 必须来自 handler（JSON 信封），不是 chi 未注册", route.method, route.path)
 		}
+	}
+}
+
+// TestFulfilmentWarnsOnNullSlotColumns spec D2b §1.5 的第二处小修：`orders.cycle_index`/
+// `segment` 为 NULL 时按 0/0 处理**并留一条 Warn**（`reason=null_slot`）。D2a 的注释
+// 承诺了这件事、代码里却没有——这里用真实 service + 日志 sink 把它钉住（只靠 diff
+// 复查的话，下一次重构会静默丢掉这行）。
+//
+// 走 `svc.CompleteOrder`（notify 与查单共用的履约入口，同一个行锁与分支矩阵），
+// 不需要支付账户/验签：订阅单的履约不涉协议调用。
+func TestFulfilmentWarnsOnNullSlotColumns(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "fulfil.log")
+	log, err := logx.New("warn", logPath)
+	require.NoError(t, err)
+	// 先关 sink 再让 t.TempDir 清理（Windows 上不关闭就删不掉日志文件）。
+	t.Cleanup(func() { require.NoError(t, log.Close()) })
+
+	ctx := t.Context()
+	store := newFakeStore()
+	svc := service.New(service.Deps{
+		Store: store, Scheduler: fakeSched{}, Invalidate: service.NopInvalidator{},
+		Auth: &fakeKeys{}, EmailCodeStore: store, Log: log,
+	})
+	u, err := store.CreateUser(ctx, &domain.User{
+		Email: "slot@example.com", PasswordHash: "x", Role: domain.RoleUser,
+		Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	plan, err := svc.CreateSubscriptionPlan(ctx, subPlanInputToService("basic", 10, 10))
+	require.NoError(t, err)
+	sub, err := svc.CreateSubscription(ctx, service.AdminSubscriptionInput{
+		UserID: u.ID, PlanID: plan.ID, StartsAt: time.Now().UTC().Add(-time.Minute),
+	})
+	require.NoError(t, err)
+
+	// 手工造一张 raw 槽号为 NULL 的订阅单（手写/历史数据的形状）：仓储写面允许
+	// `CycleIndex/Segment` 为 nil，履约时按 0/0 处理。
+	var ord *domain.Order
+	require.NoError(t, store.WithTx(ctx, func(tx repository.TxStore) error {
+		created, createErr := tx.CreateSubscriptionOrder(ctx, &domain.Order{
+			OutTradeNo: "P20260101000000ABCDEFGHJK", UserID: u.ID,
+			Provider: domain.ProviderEpayV2, AccountKey: "acct_slot",
+			Status: domain.OrderStatusPending, CreditMilli: plan.Price, PayMinor: 100,
+			Currency: "CNY", RateMicro: 1_000_000, PayType: "alipay",
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
+			Kind: domain.OrderKindSubscription, SubscriptionID: &sub.ID,
+		})
+		ord = created
+		return createErr
+	}))
+	require.NotNil(t, ord)
+
+	alreadyPaid, err := svc.CompleteOrder(ctx, service.CompleteInput{
+		Provider: domain.ProviderEpayV2, AccountKey: "acct_slot",
+		OutTradeNo: ord.OutTradeNo, TradeNo: "GW-SLOT-1", MoneyMinor: 100,
+		Status: domain.NotifyStatusPaid,
+	})
+	require.NoError(t, err)
+	require.False(t, alreadyPaid)
+
+	require.NoError(t, log.Sync())
+	raw, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "null_slot", "raw 槽号 NULL 必须留痕，不能静默按 0/0")
+}
+
+// subPlanInputToService 建套餐用的 service 入参（USD → 单位在测试里自算）。
+func subPlanInputToService(name string, priceUSD, allowanceUSD int64) service.SubscriptionPlanInput {
+	return service.SubscriptionPlanInput{
+		SubscriptionTermsInput: service.SubscriptionTermsInput{
+			PeriodKind: domain.PeriodKindDays, PeriodCount: 30,
+			Price: priceUSD * domain.MoneyUnitsPerUSD, Allowance: allowanceUSD * domain.MoneyUnitsPerUSD,
+			GraceDays: 3,
+		},
+		Name: name, Description: "test plan", Enabled: true,
 	}
 }
