@@ -468,7 +468,8 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
 - **lag 规则（A21，顺序钉死）**：
   - 动作 A：无周期行 ⇒ 边界就是 `subscriptions.period_end`（= `B_1`）；`now >= period_end`
     ⇒ **不发放**：有 paid 单写 `late_payment_manual`、**显式** `UpdateSubscriptionStatus(expired)`、
-    写 `cycle_skipped(reason=activation_lag)`；
+    `cycle_skipped(reason=activation_lag)` + `expired(reason=activation_lag)`（终态事件是 F 终止率的
+    来源；候选谓词 `status NOT IN ('expired','canceled')` 保证只写一次）；
   - 动作 B：`nextBoundary = AdvanceBoundary(period_end, 条款)`；`now >= nextBoundary`
     （整周期已过）⇒ **不续费、不扣款、不补发**：paid 单保持 paid + `late_payment_manual`，
     然后 `closeCycle(open,'expire')` + **显式** `UpdateSubscriptionStatus(expired)` +

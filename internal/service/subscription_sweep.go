@@ -666,12 +666,18 @@ func (w *SubscriptionSweepWorker) activateOne(ctx context.Context, subID int64, 
 	return outcome, err
 }
 
-// activationLagTx 动作 A 的滞后收口：**不**发放、**不**建单，直接把行显式置 expired。
+// activationLagTx 动作 A 的滞后收口：**不**发放、**不**建单，直接把行显式置 expired，
+// 然后写 `cycle_skipped(reason=activation_lag)` → `expired(reason=activation_lag)`。
 //
 // 为什么是 `UpdateSubscriptionStatus` 而不是 `recomputeStatusTx`：派生式对
 // `auto_renew=true && grace_days>0` 的行会落 `grace`（`period_end + grace` 之内），
 // 于是 A 的下个 tick 会再次命中同一行、B 也会命中——每 tick 写一遍事件。这里的语义
 // 是「首期整期已过 ⇒ 这行没有可发放的周期」，终态只能是 expired（spec §1.4 M3）。
+//
+// `expired` 事件是 F 终止率的来源（与动作 B 的 `renewal_lag` / `proration_zero` 两条
+// 终止路径同款）：只改状态不写终态事件，报表会把这一类终止整段漏掉。幂等由候选谓词
+// 保证——行落 expired 之后 A 不再把它选为候选（`status NOT IN ('expired','canceled')`），
+// 因此这两条事件天然只写一次。
 func (w *SubscriptionSweepWorker) activationLagTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, now time.Time) error {
 	paidOrders, err := tx.ListPaidOrdersForSlot(ctx, sub.ID, 0, 0)
 	if err != nil {
@@ -690,9 +696,15 @@ func (w *SubscriptionSweepWorker) activationLagTx(ctx context.Context, tx reposi
 		return err
 	}
 	sub.Status = domain.SubscriptionStatusExpired
-	return w.svc.insertEventTx(ctx, tx, sub.ID, 0,
+	detail := map[string]any{"reason": "activation_lag"}
+	if err := w.svc.insertEventTx(ctx, tx, sub.ID, 0,
 		domain.SubscriptionEventCycleSkipped, domain.SubscriptionActorWorker, 0,
-		map[string]any{"reason": "activation_lag"})
+		detail); err != nil {
+		return err
+	}
+	return w.svc.insertEventTx(ctx, tx, sub.ID, 0,
+		domain.SubscriptionEventExpired, domain.SubscriptionActorWorker, 0,
+		detail)
 }
 
 // sweepActivationCandidate 动作 A 的事务内复核（与 repository 的候选谓词同义，

@@ -261,13 +261,73 @@ func TestSweepActivation_PG(t *testing.T) {
 			domain.SubscriptionEventCycleSkipped))
 		require.Equal(t, "activation_lag", pgSubEventReason(t, repos, sub.ID,
 			domain.SubscriptionEventLatePaymentManual))
+		require.Equal(t, "activation_lag", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventExpired), "lag 终止必须写 expired 事件（F 终止率来源）")
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventExpired),
+			"终态事件只写一次")
 		// 订单保持 paid（钱已到账，人工处置）。
 		require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid))
 
-		// 幂等：下一轮不再命中。
+		// 幂等：下一轮不再命中（事件不增加）。
 		res2, err := w.SweepOnce(ctx, now)
 		require.NoError(t, err)
 		require.Zero(t, res2.Expired)
+		again := pgSubEventActions(t, repos, sub.ID)
+		require.Equal(t, 1, countAction(again, domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, 1, countAction(again, domain.SubscriptionEventExpired))
+	})
+
+	t.Run("admin 排期首期整期已过（lag）⇒ 无周期行、cycle_skipped/expired 各一次", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-act-lag-admin", domain.PeriodKindDays, 30, 600, 300)
+		u := pgSubUserRow(t, repos, "sweep-act-lag-admin@example.com", 0)
+		// 锚点在 40 天前 ⇒ 首期（B_1 = started_at + 30d）整期已过；admin 行**没有**订单，
+		// 因此这条路径只有状态迁移 + 两条事件（没有 late_payment_manual）。
+		started := now.AddDate(0, 0, -40)
+		sub := pgSubSeed(t, repos, &domain.Subscription{
+			UserID: u.ID, PlanID: plan.ID,
+			PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance,
+			Status: domain.SubscriptionStatusPending, Source: domain.SubscriptionSourceAdmin,
+			StartedAt: started, PeriodStart: started,
+			PeriodEnd: started.AddDate(0, 0, 30), AnchorDay: started.Day(),
+		})
+		require.EqualValues(t, 0, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid))
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res.Activated, "整期已过不发放")
+		require.EqualValues(t, 1, res.Expired, "lag 收口计入 ops 的 expired")
+
+		cycles, err := repos.ListCycles(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Empty(t, cycles, "lag 不得建周期行")
+
+		after, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusExpired, after.Status)
+
+		actions := pgSubEventActions(t, repos, sub.ID)
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventExpired))
+		require.Equal(t, "activation_lag", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventExpired))
+		require.NotContains(t, actions, domain.SubscriptionEventLatePaymentManual,
+			"admin 行没有已付单 ⇒ 不该有人工处置审计")
+		require.NotContains(t, actions, domain.SubscriptionEventScheduledActivated,
+			"整期已过不得记成已发放")
+
+		// 幂等：候选谓词排除已 expired 的行 ⇒ 重跑不再写事件。
+		res2, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res2.Expired)
+		again := pgSubEventActions(t, repos, sub.ID)
+		require.Equal(t, 1, countAction(again, domain.SubscriptionEventCycleSkipped),
+			"重跑 sweep 后 cycle_skipped 仍恰好一条")
+		require.Equal(t, 1, countAction(again, domain.SubscriptionEventExpired),
+			"重跑 sweep 后 expired 仍恰好一条")
 	})
 }
 
