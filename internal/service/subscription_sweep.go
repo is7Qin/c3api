@@ -107,6 +107,11 @@ const (
 	// subscriptionSweepErrorMaxChars `last_error` 的最大长度：一轮可能有 200 个订阅
 	// 各自失败，把 200 条错误全部塞进 /ops 的 JSON 会让面板不可读（也放大响应体）。
 	subscriptionSweepErrorMaxChars = 300
+
+	// subscriptionSweepSlowRoundThreshold 单轮耗时的告警阈值（spec §5 的行为项：慢轮必须
+	// 在日志里看得见）。**不是配置键**——它只决定「是否 Warn」，不改变任何行为；
+	// 调它不该需要重启进程才知道效果，所以是常量。
+	subscriptionSweepSlowRoundThreshold = 5 * time.Second
 )
 
 // SubscriptionSweepStore 是 sweep 的**候选集与指标**窄端口（spec §4.1）。
@@ -289,6 +294,9 @@ func sweepWait(ctx context.Context, d time.Duration) error {
 //   - 有错（任一步查询失败 / 任一订阅动作失败）：`failures` 累加 + 写 `last_error`；
 //   - 整轮无错：推进 `last_success_unix_ms`。
 func (w *SubscriptionSweepWorker) sweep(ctx context.Context) {
+	// 真实时钟量单轮耗时：`w.now` 是**业务时间基准**（测试注入固定夹具），拿它算
+	// 耗时会恒等于 0 或负值。两者刻意分开。
+	started := time.Now()
 	now := w.currentTime()
 	res, runErr := w.SweepOnce(ctx, now)
 	canceled := ctx.Err() != nil ||
@@ -328,6 +336,17 @@ func (w *SubscriptionSweepWorker) sweep(ctx context.Context) {
 	}
 	w.statsMu.Unlock()
 
+	// 慢轮告警（spec §5 的行为项）：超过阈值就 Warn 一次，带上 took_ms 与本轮计数，
+	// 便于和候选积压/订阅总数对照。**不**带 lane（这是轮级日志，不是某个订阅的动作），
+	// **不**新增 Stats 键（/ops 的 13 键是前端与 openapi 的契约）。
+	if took := time.Since(started); sweepRoundIsSlow(took) {
+		w.warn("subscription sweep round exceeded the slow-round threshold",
+			logx.Int64("took_ms", took.Milliseconds()),
+			logx.Int64("activated", res.Activated), logx.Int64("renewed", res.Renewed),
+			logx.Int64("expired", res.Expired), logx.Int64("insufficient", res.Insufficient),
+			logx.Int64("abandoned", res.Abandoned), logx.Int64("failures", res.Failures))
+	}
+
 	if runErr != nil && !canceled {
 		w.warn("subscription sweep round failed; retrying next tick", logx.Error(runErr))
 		return
@@ -338,6 +357,14 @@ func (w *SubscriptionSweepWorker) sweep(ctx context.Context) {
 			logx.Int64("expired", res.Expired), logx.Int64("insufficient", res.Insufficient),
 			logx.Int64("abandoned", res.Abandoned))
 	}
+}
+
+// sweepRoundIsSlow 单轮是否超过慢轮阈值。
+//
+// 独立成纯谓词是为了让「阈值边界」可以被单测直接钉住（造一个真的慢轮需要 sleep 或
+// 注入时钟，两者都不该进测试）；`sweep` 只负责取耗时与写日志。
+func sweepRoundIsSlow(took time.Duration) bool {
+	return took >= subscriptionSweepSlowRoundThreshold
 }
 
 // sweepMetrics 一次指标快照（每字段独立 ok：单条失败只保留该字段旧值）。
@@ -838,24 +865,42 @@ func (w *SubscriptionSweepWorker) renewFromPaidOrderTx(ctx context.Context, tx r
 // renewalPrice 续费价（设计 D6）：`renew_at_current_price && plan 未软删` ⇒ `plan.price`，
 // 否则 `subscriptions.price`（成交锁定价）。plan 软删 ⇒ 一律回落锁定价（不让软删目录
 // 影响扣款）。
+//
+// 判据顺序是契约（评审 B 的 Low 1）：**先按 D6 算最终价，再判可否收费**。旧实现先用
+// `sub.Price <= 0` 报 `ErrInternal`，于是 `renew_at_current_price` 的套餐配一条
+// `subscriptions.price = 0` 的存量行（admin 免单/历史数据）会每个 tick 都失败一次，
+// 而它本来应该按现价正常收费。
+//
+// 最终价 `<= 0` ⇒ 返回 `errRenewalPriceSkipped`（**不是** `ErrInternal`）：跳过本轮、
+// 不计失败。判据落在最终价上而不是 `sub.Price` 上，是因为「有没有可收的钱」只由最终价
+// 决定。
 func (w *SubscriptionSweepWorker) renewalPrice(ctx context.Context, sub *domain.Subscription) (int64, error) {
-	if sub.Price <= 0 {
-		return 0, fmt.Errorf("%w: subscription %d has no price", domain.ErrInternal, sub.ID)
-	}
+	price := sub.Price
 	plan, err := w.svc.store.GetPlan(ctx, sub.PlanID)
 	if err != nil {
-		if sweepIsGone(err) {
-			// 套餐行已消失（历史脏数据）：用成交锁定价继续续费，绝不让续费因为目录缺失
-			// 而每 tick 失败（那会让整个自动续费面停摆）。
-			return sub.Price, nil
+		if !sweepIsGone(err) {
+			return 0, err
 		}
-		return 0, err
+		// 套餐行已消失（历史脏数据）：用成交锁定价继续续费，绝不让续费因为目录缺失
+		// 而每 tick 失败（那会让整个自动续费面停摆）。
+	} else if plan.RenewAtCurrentPrice && plan.DeletedAt == nil {
+		price = plan.Price
 	}
-	if plan.RenewAtCurrentPrice && plan.DeletedAt == nil {
-		return plan.Price, nil
+	if price <= 0 {
+		return 0, fmt.Errorf("%w: subscription %d plan %d price=%d",
+			errRenewalPriceSkipped, sub.ID, sub.PlanID, price)
 	}
-	return sub.Price, nil
+	return price, nil
 }
+
+// errRenewalPriceSkipped 续费最终价 <= 0 ⇒ 本轮**跳过**续费尝试（不是故障）。
+//
+// 为什么是哨兵而不是 `ErrInternal`（评审 B 的 Low 1）：`subscriptions.price = 0` 是
+// 合法存量（admin 免单行、历史脏数据），`renewalPrice` 每个 tick 都会跑一次 ⇒
+// `ErrInternal` 会让 `/ops` 的 `failures` 每 tick 涨一次、`last_error` 永远非空，
+// 真正的故障被淹没。跳过的语义是对的：没有可收的钱，就没有可发的周期，等人改条款
+// 或补单。
+var errRenewalPriceSkipped = errors.New("service: subscription renewal price is not payable")
 
 // renewFreeTx 动作 B 的 admin 免单续发：不建订单、`charged_amount=0`。
 //
@@ -868,14 +913,42 @@ func (w *SubscriptionSweepWorker) renewFreeTx(ctx context.Context, tx repository
 	return w.issueRenewalTx(ctx, tx, sub, next, nil, "admin", renewalIssueAudit, now)
 }
 
-// renewWithBalanceTx 动作 B 的采购续费：复用/新建 pending 单 → 条件扣款 →
+// renewWithBalanceTx 动作 B 的采购续费：折算预判 → 复用/新建 pending 单 → 条件扣款 →
 // 成功则置 paid + 流水 + 收口 + 发放；失败则订单留 pending + 重算状态。
 //
 // 锁序（设计 §7.3/§7.5）：**先收口**（cycles→temp）**再扣款**（users），最后才
 // INSERT 新周期/新授信行（新行不构成反向锁）。
 func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int, now time.Time) (sweepRenewOutcome, error) {
+	// ① 折算预判（评审 A 的 F3）：`issueTx` 在 `bp < 100` 或折算后为 0 时**不建**周期
+	// 行——若先扣款再判，就是「收了钱、这一期什么都没有」（宽限尾段最容易命中：例如
+	// 30 天套餐只剩 3 小时）。因此在取单/建单/扣款之前用**同一份** domain 判据
+	// （`ProrationBP` + `ShouldSkipCycle`）预判；命中 ⇒ 不建单、不扣款，直接收口为终态。
+	//
+	// 边界取 `(sub.PeriodEnd, nextBoundary)`：这正是 `issueTx` 对槽号 `next` 会用的
+	// `cycleBoundary`（`n == m+1` 分支），不是第二套边界推导（`nextBoundary` 与
+	// `renewOne` 的 lag 判据同源，纯函数、无 DB）。
+	nextBoundary, err := w.svc.nextBoundary(sub)
+	if err != nil {
+		return sweepRenewNone, err
+	}
+	bp := domain.ProrationBP(sub.PeriodEnd, nextBoundary, now, w.svc.subscriptionTolerance())
+	if domain.ShouldSkipCycle(bp, sub.Allowance) {
+		return w.skipProratedCycleTx(ctx, tx, sub, next, bp)
+	}
+	// ② 续费价（D6）。最终价 <= 0 ⇒ 本轮跳过（评审 B 的 Low 1）：不建单、不扣款、
+	// 不写 `renewal_failed`、不计 Failures。这段每个 tick 都会走到 ⇒ 只记 Debug。
 	price, err := w.renewalPrice(ctx, sub)
 	if err != nil {
+		if errors.Is(err, errRenewalPriceSkipped) {
+			// 每 tick 都会走到这段 ⇒ 只记 Debug（字段构造由 DebugEnabled 短路；
+			// logx 的 nil/零值 logger 本身静默，因此**不要**再写「logger 非空」守卫）。
+			if w.log.DebugEnabled() {
+				w.log.Debug("subscription sweep: renewal skipped (no payable price)",
+					logx.String("lane", "renew"), logx.Int64("subscription_id", sub.ID),
+					logx.Int64("plan_id", sub.PlanID), logx.Int64("locked_price_units", sub.Price))
+			}
+			return sweepRenewNone, nil
+		}
 		return sweepRenewNone, err
 	}
 	// 先看有没有既存 pending 单：有则**以其金额为准**复用（不重算价格，F11）。
@@ -911,6 +984,16 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 		newOrder = true
 	}
 	amount := ord.CreditMilli
+	if amount <= 0 {
+		// 脏数据（历史 pending 单金额为 0）：不加单、不扣款、不发放。**不**写事件——
+		// 它不是"付了钱没发"，只是一张没有金额的单。
+		if w.log.DebugEnabled() {
+			w.log.Debug("subscription sweep: renewal skipped (pending order has no amount)",
+				logx.String("lane", "renew"), logx.Int64("subscription_id", sub.ID),
+				logx.Int64("order_id", ord.ID))
+		}
+		return sweepRenewNone, nil
+	}
 	// 收口上一期（锁序第一步）——扣款之前必须完成（设计 §7.5 第 3 条）。
 	if err := w.closeRenewalCycleTx(ctx, tx, sub); err != nil {
 		return sweepRenewNone, err
@@ -922,8 +1005,24 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 	if !ok {
 		// 余额不足：订单留 pending（用户可用外部渠道支付），状态按派生规则落
 		// grace（`auto_renew && grace_days>0`）或 expired。**不产生负余额**。
-		if _, err := w.svc.recomputeStatusTx(ctx, tx, sub, now); err != nil {
+		before := sub.Status
+		after, err := w.svc.recomputeStatusTx(ctx, tx, sub, now)
+		if err != nil {
 			return sweepRenewNone, err
+		}
+		// 终态收口必须留 `expired` 事件（评审 A 的 F2：F 的终止率只读事件表，缺了它
+		// 「因余额不足而终止」在报表里等于没发生）。判据是**写前/写后**状态，不是派生
+		// 值：只有"本次事务真的把 status 写成 expired"的那一轮才写一条。`grace_days=0`
+		// 的订阅下一轮已不在动作 B/C 的候选集里（status 终态），因此恰好一条。
+		if before != domain.SubscriptionStatusExpired && after == domain.SubscriptionStatusExpired {
+			if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
+				domain.SubscriptionEventExpired, domain.SubscriptionActorWorker, 0,
+				map[string]any{
+					"reason": "insufficient_balance", "order_id": ord.ID,
+					"amount_units": amount,
+				}); err != nil {
+				return sweepRenewNone, err
+			}
 		}
 		if newOrder {
 			// `renewal_failed` **只在新建 pending 单时写一次**：复用单的每个 tick 都写
@@ -970,6 +1069,36 @@ func (w *SubscriptionSweepWorker) closeRenewalCycleTx(ctx context.Context, tx re
 		return err
 	}
 	return nil
+}
+
+// skipProratedCycleTx 续费槽「折算为 0 ⇒ 不发放」的收口（评审 A 的 F3）。
+//
+// 语义与 lag 路径一致：**不建单、不扣款**，收口未收口周期 → 显式 expired →
+// `cycle_skipped(reason=proration_zero)` → `expired(reason=proration_zero)`。
+//
+// 为什么用显式 `UpdateSubscriptionStatus` 而不是 `recomputeStatusTx`：`grace_days>0` 的
+// 派生式会把它留在 `grace`，于是下一个 tick 再次命中、事件被写爆（与 A/B 的 lag 路径
+// 同一条理由）。写 `expired` 事件是 F 终止率的来源（与 lag 路径同款）。
+func (w *SubscriptionSweepWorker) skipProratedCycleTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next, bp int) (sweepRenewOutcome, error) {
+	if err := w.closeRenewalCycleTx(ctx, tx, sub); err != nil {
+		return sweepRenewNone, err
+	}
+	if err := tx.UpdateSubscriptionStatus(ctx, sub.ID, domain.SubscriptionStatusExpired); err != nil {
+		return sweepRenewNone, err
+	}
+	sub.Status = domain.SubscriptionStatusExpired
+	detail := map[string]any{"reason": "proration_zero", "proration_bp": bp}
+	if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
+		domain.SubscriptionEventCycleSkipped, domain.SubscriptionActorWorker, 0,
+		detail); err != nil {
+		return sweepRenewNone, err
+	}
+	if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
+		domain.SubscriptionEventExpired, domain.SubscriptionActorWorker, 0,
+		detail); err != nil {
+		return sweepRenewNone, err
+	}
+	return sweepRenewExpired, nil
 }
 
 // renewalIssueMode 决定 `issueRenewalTx` 自己写哪些事件。

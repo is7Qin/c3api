@@ -498,8 +498,17 @@ const (
 	// 订阅按宽限规则落 `grace`/`expired`。**只在新建 pending 单时写一次**——否则宽限期
 	// 每 tick 都会写一条，事件表被放大成噪音。
 	SubscriptionEventRenewalFailed = "renewal_failed"
-	// SubscriptionEventExpired 到期 / 宽限用尽的终态收口（动作 C，以及动作 B 的整周期
-	// 滞后路径）。detail 带 `reason`（`period_end` / `grace_exhausted` / `renewal_lag`）。
+	// SubscriptionEventExpired 终态收口（动作 C，以及动作 B 的整周期滞后 / 余额不足 /
+	// 折算为 0 三条终止路径）。detail 带 `reason`，取值是**封闭词表**（改词表 = 改报表口径）：
+	//
+	//	period_end           到期（auto_renew=false 或宽限用尽，由动作 C 写）
+	//	grace_exhausted      宽限用尽（`auto_renew && grace_days>0`，由动作 C 写）
+	//	renewal_lag          动作 B：下一整周期已过，续费不再有意义
+	//	insufficient_balance 动作 B：余额不足 ⇒ 派生落 expired，只写一次
+	//	proration_zero       动作 B：这一槽折算为 0（`ShouldSkipCycle`）⇒ 不扣款不发放
+	//
+	// 注：动作 A 的 `activation_lag` 只写 `cycle_skipped` + 显式 expired 状态（不写本
+	// 事件）——那是本切片之前的既有口径，未在本轮改动范围内。
 	SubscriptionEventExpired = "expired"
 )
 

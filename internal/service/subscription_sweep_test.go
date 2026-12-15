@@ -323,6 +323,96 @@ func TestSweepCandidatePredicates(t *testing.T) {
 	})
 }
 
+// TestSweepRenewalPrice 续费价的 D6 判据与「不可收费」哨兵（评审 B 的 M3 / Low 1）。
+//
+// 这两条是**唯一**决定扣款金额与 `cycles.price` 的判据，此前零覆盖：现价优先 / 软删
+// 回落 / 最终价 0 时不能报 `ErrInternal`（每 tick 一次会让 /ops 的 failures 变成噪音）。
+func TestSweepRenewalPrice(t *testing.T) {
+	ctx := context.Background()
+	newWorker := func(t *testing.T) (*SubscriptionSweepWorker, *fakeStore) {
+		t.Helper()
+		svc, fs, _ := sweepTestService(t, "")
+		return NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t)), fs
+	}
+	mkPlan := func(t *testing.T, fs *fakeStore, name string, price int64, atCurrent bool) *domain.SubscriptionPlan {
+		t.Helper()
+		p, err := fs.CreatePlan(ctx, &domain.SubscriptionPlan{
+			Name: name, PeriodKind: domain.PeriodKindDays, PeriodCount: 30,
+			Price: price, Enabled: true, RenewAtCurrentPrice: atCurrent,
+		})
+		require.NoError(t, err)
+		return p
+	}
+
+	t.Run("RenewAtCurrentPrice=true ⇒ 现价覆盖锁定价", func(t *testing.T) {
+		w, fs := newWorker(t)
+		plan := mkPlan(t, fs, "price-current", 9_000, true)
+		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 6_000}
+		price, err := w.renewalPrice(ctx, sub)
+		require.NoError(t, err)
+		require.EqualValues(t, 9_000, price, "D6：现价 9000 覆盖成交锁定价 6000")
+	})
+
+	t.Run("RenewAtCurrentPrice=false ⇒ 锁定价", func(t *testing.T) {
+		w, fs := newWorker(t)
+		plan := mkPlan(t, fs, "price-locked", 9_000, false)
+		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 6_000}
+		price, err := w.renewalPrice(ctx, sub)
+		require.NoError(t, err)
+		require.EqualValues(t, 6_000, price, "关掉现价续费 ⇒ 按成交锁定价扣")
+	})
+
+	t.Run("套餐软删 ⇒ 回落锁定价", func(t *testing.T) {
+		w, fs := newWorker(t)
+		plan := mkPlan(t, fs, "price-deleted", 9_000, true)
+		require.NoError(t, fs.SoftDeletePlan(ctx, plan.ID))
+		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 6_000}
+		price, err := w.renewalPrice(ctx, sub)
+		require.NoError(t, err)
+		require.EqualValues(t, 6_000, price, "软删目录不得影响扣款")
+	})
+
+	t.Run("sub.Price=0 但现价可收费 ⇒ 按现价（不是跳过）", func(t *testing.T) {
+		w, fs := newWorker(t)
+		plan := mkPlan(t, fs, "price-zero-locked", 9_000, true)
+		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 0}
+		price, err := w.renewalPrice(ctx, sub)
+		require.NoError(t, err)
+		require.EqualValues(t, 9_000, price,
+			"判据必须落在**最终价**上：先按 D6 算价，再判能否收费")
+	})
+
+	t.Run("最终价 0 ⇒ 跳过哨兵（不是 ErrInternal）", func(t *testing.T) {
+		w, fs := newWorker(t)
+		plan := mkPlan(t, fs, "price-zero", 0, false)
+		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 0}
+		price, err := w.renewalPrice(ctx, sub)
+		require.Error(t, err)
+		require.Zero(t, price)
+		require.ErrorIs(t, err, errRenewalPriceSkipped)
+		require.NotErrorIs(t, err, domain.ErrInternal,
+			"每 tick 都会走到这里：报 ErrInternal 会让 /ops 的 failures 永远在涨")
+	})
+
+	t.Run("套餐行消失 ⇒ 用锁定价继续续费", func(t *testing.T) {
+		w, _ := newWorker(t)
+		sub := &domain.Subscription{ID: 7, PlanID: 999, Price: 6_000}
+		price, err := w.renewalPrice(ctx, sub)
+		require.NoError(t, err)
+		require.EqualValues(t, 6_000, price, "目录缺失不得让自动续费面停摆")
+	})
+}
+
+// TestSweepRoundIsSlow 慢轮判据的边界（纯谓词：`sweep` 只负责取耗时与写日志）。
+func TestSweepRoundIsSlow(t *testing.T) {
+	require.Equal(t, 5*time.Second, subscriptionSweepSlowRoundThreshold,
+		"spec §5 的行为项：阈值 5s（改它等于改告警口径）")
+	require.False(t, sweepRoundIsSlow(0))
+	require.False(t, sweepRoundIsSlow(subscriptionSweepSlowRoundThreshold-time.Millisecond))
+	require.True(t, sweepRoundIsSlow(subscriptionSweepSlowRoundThreshold), "阈值本身算慢轮（>=）")
+	require.True(t, sweepRoundIsSlow(30*time.Second))
+}
+
 // TestSweepMetricFailureKeepsOldValue 指标查询失败：保留旧值 + 不写成整轮失败
 // （spec §1.8/§5：不阻塞动作）。
 func TestSweepMetricFailureKeepsOldValue(t *testing.T) {

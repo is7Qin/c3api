@@ -364,6 +364,206 @@ func TestSweepRenewSuccess_PG(t *testing.T) {
 	})
 }
 
+// ---------- E2-2′ 续费价（D6）与「不可收费」跳过 ----------
+
+// TestSweepRenewPrice_PG 续费价的 D6 分支与最终价 0 的跳过路径（评审 B 的 M3 / Low 1）。
+// 这两个分支是扣款金额与 `cycles.price`/`charged_amount` 的**唯一**来源，此前零覆盖。
+func TestSweepRenewPrice_PG(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// setPlanRenewAtCurrentPrice 打开「按现价续费」（`CreatePlan` 默认 false）。
+	setPlanRenewAtCurrentPrice := func(t *testing.T, repos *repository.Repository,
+		plan *domain.SubscriptionPlan) *domain.SubscriptionPlan {
+		t.Helper()
+		plan.RenewAtCurrentPrice = true
+		updated, err := repos.UpdatePlan(ctx, plan)
+		require.NoError(t, err)
+		return updated
+	}
+	// setLockedPrice 把成交锁定价改成与现价不同的值（`pgSweepDueSubscription` 用 plan 价）。
+	setLockedPrice := func(t *testing.T, ctx context.Context, repos *repository.Repository,
+		sub *domain.Subscription, price int64) {
+		t.Helper()
+		require.NoError(t, pgSubExec(ctx, t,
+			`UPDATE subscriptions SET price = $1 WHERE id = $2`, price, sub.ID))
+	}
+
+	t.Run("RenewAtCurrentPrice=true ⇒ 现价 9000 全链一致", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-price-current", domain.PeriodKindDays, 30,
+			9_000, 3_000)
+		plan = setPlanRenewAtCurrentPrice(t, repos, plan)
+		u := pgSubUserRow(t, repos, "sweep-price-current@example.com", 9_000)
+		periodEnd := now.Add(-time.Hour)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 3, periodEnd, plan.Allowance)
+		setLockedPrice(t, ctx, repos, sub, 6_000)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Renewed)
+
+		fresh, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.NotNil(t, fresh)
+		require.EqualValues(t, 9_000, fresh.ChargedAmount, "扣款 = 现价")
+		require.EqualValues(t, 9_000, fresh.Price, "A24：cycles.price = 实收价 = 现价")
+
+		paids, err := repos.ListPaidOrdersForSlot(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.Len(t, paids, 1)
+		require.EqualValues(t, 9_000, paids[0].CreditMilli, "订单金额 = 现价")
+
+		require.Zero(t, pgSweepBalance(t, repos, u.ID), "余额必须按现价扣一次")
+		logs := pgSweepChartLogs(t, repos, u.ID)
+		require.Len(t, logs, 1)
+		require.EqualValues(t, -9_000, logs[0].Amount)
+	})
+
+	t.Run("套餐软删 ⇒ 回落锁定价 6000", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-price-deleted", domain.PeriodKindDays, 30,
+			9_000, 3_000)
+		plan = setPlanRenewAtCurrentPrice(t, repos, plan)
+		u := pgSubUserRow(t, repos, "sweep-price-deleted@example.com", 9_000)
+		periodEnd := now.Add(-time.Hour)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 3, periodEnd, plan.Allowance)
+		setLockedPrice(t, ctx, repos, sub, 6_000)
+		require.NoError(t, repos.SoftDeletePlan(ctx, plan.ID))
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Renewed)
+
+		fresh, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.NotNil(t, fresh)
+		require.EqualValues(t, 6_000, fresh.ChargedAmount, "软删目录不得影响扣款")
+		require.EqualValues(t, 6_000, fresh.Price)
+
+		paids, err := repos.ListPaidOrdersForSlot(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.Len(t, paids, 1)
+		require.EqualValues(t, 6_000, paids[0].CreditMilli)
+		require.EqualValues(t, 3_000, pgSweepBalance(t, repos, u.ID))
+	})
+
+	t.Run("最终价 0 ⇒ 连跑两轮都跳过：不计失败、不建单、不扣款", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-price-zero", domain.PeriodKindDays, 30, 0, 1_000)
+		u := pgSubUserRow(t, repos, "sweep-price-zero@example.com", 50_000)
+		periodEnd := now.Add(-time.Hour)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 3, periodEnd, plan.Allowance)
+
+		w := pgSweepWorker(t, svc, repos)
+		for round := 1; round <= 2; round++ {
+			res, err := w.SweepOnce(ctx, now)
+			require.NoError(t, err)
+			require.Zero(t, res.Failures, "第 %d 轮：最终价 0 只跳过，不是故障", round)
+			require.Zero(t, res.Renewed)
+			require.Zero(t, res.Insufficient)
+		}
+		require.EqualValues(t, 50_000, pgSweepBalance(t, repos, u.ID), "不得扣款")
+		require.Empty(t, pgSweepChartLogs(t, repos, u.ID), "不得写余额流水")
+		require.Zero(t, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPending),
+			"不得建 pending 单")
+		require.Zero(t, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid))
+		require.NotContains(t, pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventRenewalFailed, "跳过不是扣款失败")
+		missed, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.Nil(t, missed, "不发放新周期")
+	})
+}
+
+// TestSweepRenewProrationPrecheck_PG 折算预判（评审 A 的 F3）：宽限尾段只剩 0.4% 时
+// **先判后扣**——不建单、不扣款、收口为终态并留 `cycle_skipped(proration_zero)`；
+// 折算恰好 1%（bp=100）时照常扣款发放。
+func TestSweepRenewProrationPrecheck_PG(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	t.Run("折算 <1%（剩 3 小时）⇒ 不扣款、不建单、cycle_skipped 一次", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-f3-skip", domain.PeriodKindDays, 30, 4_000, 2_000)
+		u := pgSubUserRow(t, repos, "sweep-f3-skip@example.com", 100_000)
+		// 30 天套餐：期末 = now-29d21h ⇒ 下一槽只剩 3 小时（bp ≈ 42 < 100）。
+		// grace_days=0：否则动作 B 的 ③ 分支（宽限用尽）会先返回，走不到这里。
+		periodEnd := now.Add(-(29*24 + 21) * time.Hour)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 0, periodEnd, plan.Allowance)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res.Failures)
+		require.Zero(t, res.Insufficient, "不得进入扣款分支")
+		require.EqualValues(t, 1, res.Expired, "折算为 0 的收口计入 expired")
+
+		require.EqualValues(t, 100_000, pgSweepBalance(t, repos, u.ID), "不得扣款")
+		require.Empty(t, pgSweepChartLogs(t, repos, u.ID), "不得写余额流水")
+		require.Zero(t, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPending),
+			"不得建 pending 单（收到钱却发不出授信的形态）")
+		missed, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.Nil(t, missed, "折算为 0 不建周期行")
+
+		old, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+		require.NoError(t, err)
+		require.NotNil(t, old.SettledAt, "上一期必须收口")
+		require.Equal(t, domain.SubscriptionCloseReasonExpire, *old.CloseReason)
+
+		after, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusExpired, after.Status,
+			"必须**显式**落 expired（recompute 在 grace_days>0 时会留在 grace）")
+
+		actions := pgSubEventActions(t, repos, sub.ID)
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, "proration_zero", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, "proration_zero", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventExpired))
+		require.NotContains(t, actions, domain.SubscriptionEventRenewalFailed)
+
+		// 幂等：下一轮不再命中，事件不再增加。
+		res2, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res2.Expired)
+		require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventCycleSkipped))
+	})
+
+	t.Run("折算 =1%（剩 7d2h12m）⇒ 正常扣款发放", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-f3-edge", domain.PeriodKindDays, 30, 4_000, 2_000)
+		u := pgSubUserRow(t, repos, "sweep-f3-edge@example.com", 100_000)
+		// 30 天的 1% = 7h12m ⇒ bp = round(10000 × 7.2h / 720h) = 100（不跳过）。
+		periodEnd := now.Add(-(30*24*time.Hour - 7*time.Hour - 12*time.Minute))
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 0, periodEnd, plan.Allowance)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Renewed, "bp=100 必须照常续费")
+
+		fresh, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.NotNil(t, fresh)
+		require.Equal(t, 100, fresh.ProrationBP, "折算 bp 必须是 100（边界值）")
+		require.EqualValues(t, 4_000, fresh.ChargedAmount)
+		require.EqualValues(t, 96_000, pgSweepBalance(t, repos, u.ID), "余额只扣一次")
+		require.NotContains(t, pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventCycleSkipped)
+	})
+}
+
 // ---------- E2-3 已付未发放续费单：补发、不双扣 ----------
 
 func TestSweepRenewPaidOrder_PG(t *testing.T) {
@@ -573,7 +773,20 @@ func TestSweepRenewInsufficient_PG(t *testing.T) {
 
 			require.Contains(t, pgSubEventActions(t, repos, sub.ID), domain.SubscriptionEventRenewalFailed)
 
-			// 重复 sweep：复用同一张 pending 单，不双扣、不重复写 renewal_failed。
+			// A-F2（评审 A 的 F2）：grace_days=0 的终态收口必须留 `expired` 事件（F 的
+			// 终止率只读事件表）；grace 档不得写（它还没终止）。
+			if tc.wantState == domain.SubscriptionStatusExpired {
+				require.Equal(t, "insufficient_balance", pgSubEventReason(t, repos, sub.ID,
+					domain.SubscriptionEventExpired))
+				require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
+					domain.SubscriptionEventExpired), "终态事件只在真正落 expired 的那一轮写一次")
+			} else {
+				require.NotContains(t, pgSubEventActions(t, repos, sub.ID),
+					domain.SubscriptionEventExpired, "仍在宽限 ⇒ 不是终止")
+			}
+
+			// 重复 sweep：复用同一张 pending 单，不双扣、不重复写 renewal_failed
+			// （`expired` 同样不得被复写——这就是 A-F2 要求「写前/写后状态」判据的原因）。
 			res2, err := w.SweepOnce(ctx, now)
 			require.NoError(t, err)
 			require.Zero(t, res2.Renewed)
@@ -583,6 +796,10 @@ func TestSweepRenewInsufficient_PG(t *testing.T) {
 			require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
 				domain.SubscriptionEventRenewalFailed),
 				"renewal_failed 只在新建 pending 单时写一次（防宽限期放大）")
+			if tc.wantState == domain.SubscriptionStatusExpired {
+				require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
+					domain.SubscriptionEventExpired), "两轮之后 expired 事件仍必须恰好一条")
+			}
 		})
 	}
 }
@@ -819,11 +1036,34 @@ func TestSweepAbandonedPending_PG(t *testing.T) {
 	require.Equal(t, 1, pr.total(), "一批只发布一次")
 }
 
-// ---------- E2-8 并发：双 worker / 付款 × sweep ----------
+// ---------- E2-8 并发：双 worker / 付款 × sweep（有序两向 + 真并发） ----------
 
+// TestSweepConcurrent_PG 并发面的三段判据（评审 B 的 Low「并发用例可能串行退化」）：
+//
+//	① 双 worker 同时 sweep：只续发一次、只扣一次；
+//	② 先 sweep 后付款（**确定顺序**）：sweep 复用 pending 单扣款发放，回调只走幂等；
+//	③ 先付款后 sweep（**确定顺序**）：付款路径发放，sweep 不再扣款；
+//	④ 真并发（同一时刻两条路径争同一张单）：只断言「白名单错误 + 不变式」。
+//
+// ②③ 的存在意义：把④里"谁先跑"的不确定性拆成两个**确定性**断言，同时保留④覆盖真实
+// 交错——只留④会让用例在"实际上总是串行"时看起来也绿（那才是评审担心的退化）。
 func TestSweepConcurrent_PG(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// paidRaceFixture 造「已到期订阅 + 一张 pending 续费单 + 余额刚好够一次」的夹具
+	// （履约面需要支付协议替身与设置快照 ⇒ `pgSubCheckoutSvc`）。
+	paidRaceFixture := func(t *testing.T, name string) (*Service, *repository.Repository,
+		*domain.User, *domain.Subscription, *domain.Order) {
+		t.Helper()
+		svc, repos := pgSubCheckoutSvc(t)
+		plan := pgSubPlanRow(t, repos, name, domain.PeriodKindDays, 30, 6_000, 2_000)
+		u := pgSubUserRow(t, repos, name+"@example.com", plan.Price)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 3, now.Add(-time.Hour), plan.Allowance)
+		ord := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, plan.Price)
+		return svc, repos, u, sub, ord
+	}
 
 	t.Run("双 worker：只续发一次、只扣一次", func(t *testing.T) {
 		svc, repos, _ := pgSweepSvc(t)
@@ -853,7 +1093,9 @@ func TestSweepConcurrent_PG(t *testing.T) {
 		for i, err := range errs {
 			if err != nil {
 				// 并发下允许「可预期失败」：40P01 重试耗尽 / 条件迁移不命中。
-				require.Error(t, err, "slot %d", i)
+				// **不是** `require.Error`（那是恒真的死断言，评审 A 的 nit）。
+				require.True(t, isSweepExpectedRaceErr(err),
+					"slot %d: 并发失败必须是可预期形态（条件迁移不命中/事务冲突）: %v", i, err)
 			}
 		}
 		renewed := results[0].Renewed + results[1].Renewed
@@ -868,16 +1110,49 @@ func TestSweepConcurrent_PG(t *testing.T) {
 		require.EqualValues(t, plan.Price, pgSweepBalance(t, repos, u.ID), "余额只被扣一次")
 	})
 
-	t.Run("付款 × sweep：不双扣、不双发", func(t *testing.T) {
-		svc, repos := pgSubCheckoutSvc(t) // 履约面需要支付协议替身 + 设置快照
-		plan := pgSubPlanRow(t, repos, "sweep-race-pay", domain.PeriodKindDays, 30, 6_000, 2_000)
-		u := pgSubUserRow(t, repos, "sweep-race-pay@example.com", 6_000)
-		periodEnd := now.Add(-time.Hour)
-		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
-			true, 3, periodEnd, plan.Allowance)
-		// 已有 pending 续费单（余额扣款失败/用户尚未付款的形态）：sweep 会复用它扣款，
-		// 而付款回调会同时把它置 paid 并发放 —— 两条路径必须收敛到一周期一扣款。
-		ord := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, plan.Price)
+	t.Run("先 sweep 后付款：sweep 扣一次款，付款回调只走幂等", func(t *testing.T) {
+		svc, repos, u, sub, ord := paidRaceFixture(t, "sweep-seq-sweep-first")
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Renewed, "sweep 复用 pending 单扣款并发放")
+
+		alreadyPaid, payErr := svc.CompleteOrder(ctx, subPaidInput(ord))
+		require.NoError(t, payErr, "钱已在 sweep 里落定：回调必须成功（幂等，不能报错）")
+		require.True(t, alreadyPaid, "已 paid 的订单再收一次通知 ⇒ alreadyPaid")
+
+		cycles, err := repos.ListCycles(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Len(t, cycles, 2, "只允许一个续费周期")
+		require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid))
+		logs := pgSweepChartLogs(t, repos, u.ID)
+		require.Len(t, logs, 1, "只扣一次")
+		require.EqualValues(t, -6_000, logs[0].Amount)
+		require.Zero(t, pgSweepBalance(t, repos, u.ID))
+	})
+
+	t.Run("先付款后 sweep：付款路径发放，sweep 不再扣款", func(t *testing.T) {
+		svc, repos, u, sub, ord := paidRaceFixture(t, "sweep-seq-pay-first")
+		alreadyPaid, payErr := svc.CompleteOrder(ctx, subPaidInput(ord))
+		require.NoError(t, payErr)
+		require.False(t, alreadyPaid, "首次回调不是重放")
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res.Renewed, "槽已被付款路径发放 ⇒ sweep 不得再发")
+
+		cycles, err := repos.ListCycles(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Len(t, cycles, 2, "只允许一个续费周期")
+		require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid))
+		require.Empty(t, pgSweepChartLogs(t, repos, u.ID),
+			"外部渠道付款不走余额 ⇒ 不得有扣款流水")
+		require.EqualValues(t, 6_000, pgSweepBalance(t, repos, u.ID), "余额不变（不双扣）")
+	})
+
+	t.Run("真并发：两条路径争同一张单（只断言白名单错误 + 不变式）", func(t *testing.T) {
+		svc, repos, u, sub, ord := paidRaceFixture(t, "sweep-race-pay")
 
 		w := pgSweepWorker(t, svc, repos)
 		start := make(chan struct{})
@@ -900,7 +1175,8 @@ func TestSweepConcurrent_PG(t *testing.T) {
 		// 付款路径必须成功（钱到账了）；sweep 允许「可预期失败」（已被付款路径抢先）。
 		require.NoError(t, payErr)
 		if sweepErr != nil {
-			require.True(t, isSweepExpectedRaceErr(sweepErr), "sweep 失败必须是可预期的并发错: %v", sweepErr)
+			require.True(t, isSweepExpectedRaceErr(sweepErr),
+				"sweep 失败必须是可预期的并发错: %v", sweepErr)
 		}
 
 		cycles, err := repos.ListCycles(ctx, sub.ID)

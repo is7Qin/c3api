@@ -501,6 +501,31 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `renewed`）。**新增续费分支必须复用这两个原语**，不要再抄一遍 close/issue/事件。
 - **`renewal_failed` 只在**新建 pending 单那一轮写一次**（复用单不再写）——否则宽限期的
   每个 tick 都会写一条，事件表被放大成噪音。
+- **折算预判在扣款之前（评审 A 的 F3）**：`renewWithBalanceTx` 的**第一句**是
+  `ProrationBP(sub.PeriodEnd, nextBoundary, now, tolerance)` + `ShouldSkipCycle(bp, allowance)`
+  预判（与 `issueTx` 同一份 domain 判据）；命中 ⇒ **不取单、不建单、不扣款**，直接走
+  `skipProratedCycleTx`：`closeCycle(open,'expire')` → 显式 expired →
+  `cycle_skipped(reason=proration_zero)` → `expired(reason=proration_zero)`。
+  为什么必须前置：`issueTx` 在 `bp < 100` 或折算后为 0 时**不建周期行**，先扣款就是
+  「收了钱、这一期什么都没有」（宽限尾段最容易命中，例如 30 天套餐只剩 3 小时）。
+  bp 恰好 100 时照常扣款（边界值有 PG 用例钉住）。
+- **续费价（D6）与「不可收费」跳过（评审 B 的 M3 / Low 1）**：`renewalPrice` **先按 D6 算
+  最终价**（`renew_at_current_price && plan 未软删` ⇒ `plan.price`，否则 `subscriptions.price`；
+  plan 行消失 ⇒ 用锁定价继续），**再**判最终价 `<= 0`。判据落在最终价上而不是 `sub.Price` 上：
+  否则 `renew_at_current_price` + `subscriptions.price=0` 的存量行会被误杀。最终价 `<= 0`
+  ⇒ 返回 `errRenewalPriceSkipped` 哨兵（**不是** `ErrInternal`）：本轮跳过、不建单、不扣款、
+  不写 `renewal_failed`、不计 `Failures`，只记一条 Debug（每 tick 都会走到，Warn 会把日志
+  刷成噪音）。反过来，`sub.Price=0 && plan.price>0 && renew_at_current_price` 必须按现价续费。
+- **余额不足的终态必须留 `expired` 事件（评审 A 的 F2）**：扣款失败后用 `recomputeStatusTx`
+  的**返回值**判终态——只有「写前不是 expired、写后是 expired」的那一轮才写
+  `expired(reason=insufficient_balance, order_id, amount_units)`。判据必须是**状态迁移**而
+  不是派生值：复用同一张 pending 单的后续 tick 会重放这段，按派生值写就是把事件表放大。
+  `grace_days>0` 落 `grace` ⇒ 不写（还没终止）。
+- **单轮耗时告警（评审 A 的 F1，spec §5）**：`sweep` 用**真实时钟**（`time.Now`，不是可注入的
+  业务时间基准 `w.now`）量一轮耗时，超 `subscriptionSweepSlowRoundThreshold`（5s）Warn 一条，
+  带 `took_ms` + 本轮五个计数 + `failures`。**不带 lane**（轮级日志，不是某个订阅的动作）、
+  **不新增 Stats 键**（`/ops` 的 13 键是前端与 openapi 的契约）。边界判据是纯谓词
+  `sweepRoundIsSlow`（单测直接钉阈值，不需要造慢轮）。
 - **`issueTx` 前的 `sub.Price` 口径（A24）**：续费三条分支都在调用前把 `sub.Price` 置为
   **本次实收**（`cycles.price` 由 `issueTx` 用它写，**不落库** `subscriptions.price`）：
   已付单 = 订单金额、余额扣款 = 订单金额、admin 免单 = 0。动作 A（首次发放）**不**改
@@ -518,16 +543,23 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
 - **`subscription.enabled=false` 不停止 sweep**：存量订阅必须继续到期/续费；同理
   `billing.enabled=false` 只让外部渠道无法建单，余额扣款/到期收口仍运行（装配点见
   `cmd/server/wiring_run.go`，**不可缺席**槽 `subscriptionSweep`）。
-- **指标**（每轮一次，失败保留旧值 + Warn，不阻塞动作）：`issue_lag_seconds` /
-  `reclaim_backlog_rows`（与回收语句**同一谓词**）/ `renewal_pending_orders`
-  （`cycle_index>0`，排除 checkout 首单）/ `wallet_credit_age_seconds`（无覆盖索引、
-  整表回表；实测 <1ms/百行量级，见 repository 的 `TestSweepMetrics_PG`）。
+- **指标**（每轮一次，失败保留旧值 + Warn，不阻塞动作）：`issue_lag_seconds`
+  （`auto_renew AND canceled_at IS NULL AND status IN ('active','grace')`：**终态排除**是
+  对设计 §12 字面的有意偏离，否则面板值随历史订阅单调增长）/ `reclaim_backlog_rows`
+  （与回收语句**同一谓词**）/ `renewal_pending_orders`（`cycle_index>0` 排除 checkout 首单，
+  `JOIN subscriptions … status NOT IN ('expired','canceled')`）/ `wallet_credit_age_seconds`
+  （无覆盖索引、整表回表；耗时**只记录不设门禁**，超过 100ms 必须停下来报告，见 repository
+  的 `TestSweepMetrics_PG`）。
 - **事件词表新增四个 worker 动作**：`scheduled_activated` / `renewed` / `renewal_failed` /
   `expired`（`actor_kind='worker'`）。它们与 HTTP 面的事件共用一张表，admin 页按开放词表
   原样展示（`subscriptions.tsx`），**不为它们建 i18n 叶子**。
 - **PG 用例**：`subscription_sweep_pg_test.go`（E2-1 排期/已付首单 / E2-2 续费成功
-  （grace=0 与 >0 两档）+ admin 免单 / E2-3 paid 单补发不双扣 / E2-4 余额不足
-  （order pending + grace/expired + 不重复写 renewal_failed）/ E2-5 整周期滞后 /
-  E2-6 到期与宽限用尽（含 `unused_amount` 快照）/ E2-7 弃单 / E2-8 双 worker 与
-  付款×sweep 并发）；非 PG 面（生命周期/动态间隔/单趟有界/失效合并）在
+  （grace=0 与 >0 两档）+ admin 免单 / E2-2′ 续费价 D6（现价 9000 / 软删回落 6000 /
+  最终价 0 连跑两轮跳过）/ E2-3 paid 单补发不双扣 / E2-3′ 同槽多单（跨用户最早单不挡本
+  用户、同用户多余单 `double_pay`、他人 pending 不复用）/ E2-3″ 折算预判（<1% 不扣款、
+  =1% 正常扣款）/ E2-4 余额不足（order pending + grace/expired + 不重复写
+  `renewal_failed` + F2 的 `expired` 恰好一条）/ E2-5 整周期滞后 / E2-6 到期与宽限用尽
+  （含 `unused_amount` 快照）/ E2-7 弃单 / E2-8 并发（双 worker / **先 sweep 后付款** /
+  **先付款后 sweep** / 真并发「白名单错误 + 不变式」三段））；非 PG 面（生命周期/动态
+  间隔/单趟有界/失效合并/`renewalPrice` 的 D6 与跳过哨兵/慢轮谓词）在
   `subscription_sweep_test.go`。
