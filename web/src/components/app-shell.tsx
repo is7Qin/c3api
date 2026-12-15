@@ -4,7 +4,7 @@
 
 import { Link, Outlet, useLocation } from 'react-router-dom'
 import { motion } from 'framer-motion'
-import { LayoutDashboard, Boxes, Users, UserCog, FolderOpen, FileText, BarChart3, ScrollText, Ticket, Coins, Settings, KeyRound, Cpu, Menu, Wallet, HandCoins, Network, CreditCard, Receipt, Landmark, Target, Building2 } from 'lucide-react'
+import { LayoutDashboard, Boxes, Users, UserCog, FolderOpen, FileText, BarChart3, ScrollText, Ticket, Coins, Settings, KeyRound, Cpu, Menu, Wallet, HandCoins, Network, CreditCard, Receipt, Landmark, Target, Building2, Package, CalendarClock, Repeat } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { userApi } from '@/lib/api/client'
@@ -12,6 +12,7 @@ import { userAuth } from '@/lib/auth'
 import { setLang, type AppLang, type PlainKey } from '@/lib/i18n'
 import { adminNavFor, isSupplierPath, showSupplierNav } from '@/lib/supplier-visibility'
 import { isPaymentPath, paymentNavFor } from '@/lib/payment-visibility'
+import { isSubscriptionPath, subscriptionNavFor } from '@/lib/subscription-visibility'
 import { CUSTOM_PAGES_QUERY_KEY, iconForCustomPage, pagesForConsole } from '@/lib/custom-pages'
 import { useFeatures } from '@/lib/use-features'
 import type { components } from '@/lib/api/schema'
@@ -50,6 +51,10 @@ const userNav: readonly StaticNavItem[] = [
   { to: '/user/models', key: 'user.nav.models', icon: Boxes, end: false },
   { to: '/user/logs', key: 'user.nav.logs', icon: FileText, end: false },
   { to: '/user/stats', key: 'user.nav.stats', icon: BarChart3, end: false },
+  // 订阅制（spec subscription-console）：可售套餐 → 我的订阅，紧邻钱包（同属「花钱/权益」
+  // 域）。两项在订阅总开关关闭时由 subscriptionNavFor 去掉（路由同时 404）。
+  { to: '/user/plans', key: 'user.nav.plans', icon: Package, end: false },
+  { to: '/user/subscription', key: 'user.nav.subscription', icon: Repeat, end: false },
   // 钱包（wallet-topup-redeem）：余额 + 充值/兑换 + 两类记录的唯一用户入口。它**不在**
   // PAYMENT_PATHS 里——支付关闭时仍要可达（默认落在兑换），所以不会被 paymentNavFor 过滤。
   { to: '/user/wallet', key: 'user.nav.wallet', icon: CreditCard, end: false },
@@ -76,6 +81,10 @@ const adminNav: readonly StaticNavItem[] = [
   { to: '/app/logs', key: 'nav.logs', icon: FileText },
   { to: '/app/stats', key: 'nav.stats', icon: BarChart3 },
   { to: '/app/redemption-codes', key: 'nav.redemptions', icon: Ticket },
+  // 订阅制（spec subscription-console）：套餐目录在订阅之上（先有商品、再有订阅行），
+  // 两项同属「商业域」且在支付订单之前；订阅总开关关闭时由 subscriptionNavFor 去掉。
+  { to: '/app/subscription-plans', key: 'nav.subscriptionPlans', icon: Package },
+  { to: '/app/subscriptions', key: 'nav.subscriptions', icon: CalendarClock },
   // 支付订单运维面（spec 支付网关 §7-3）：紧跟兑换码（同属「钱的入口/出口」域）
   { to: '/app/orders', key: 'nav.orders', icon: Receipt },
   // 支付账户/渠道配置面（spec v2 §5-1b/§10-3）：订单的上游——账户行决定「钱落到哪」。
@@ -173,6 +182,9 @@ export default function AppShell() {
   // 管理组的支付订单/支付账户读 payment（用户组的钱包不在支付管理面集合里，故支付关闭
   // 时仍留在菜单中——它是兑换的唯一入口）。
   const { supplier, payment } = useFeatures()
+  // 订阅开关走**第二次调用**（同一 query key，react-query 去重，不引入新查询）：既有
+  // 接线门钉住了上面那行 `const { supplier, payment } = useFeatures()` 的子串形态。
+  const subscription = useFeatures().subscription
   // 内嵌页条目（spec §7.2/§7.3）：与设置页保存后失效的是同一个 key（单点定义在
   // lib/custom-pages.ts），两个控制台共享缓存。
   const { data: pagesData } = useQuery({
@@ -194,13 +206,19 @@ export default function AppShell() {
   // 自定义项**必须追加在** paymentNavFor(...) 之后（§7.3）：它们不参与支付/供应商闸门
   // （isPaymentPath/isSupplierPath 只认静态路径集合），插在过滤前会被误判。
   const navs: NavGroup[] = [
-    ...(isAdmin ? [{ titleKey: 'user.nav.adminSection' as const, items: [...paymentNavFor(adminNavFor(adminNav, supplier), payment), ...customNavFor('admin')] }] : []),
+    ...(isAdmin ? [{ titleKey: 'user.nav.adminSection' as const, items: [...subscriptionNavFor(paymentNavFor(adminNavFor(adminNav, supplier), payment), subscription), ...customNavFor('admin')] }] : []),
     ...(showSupplierNav(me?.Role, supplier) ? [{ titleKey: 'user.nav.supplierSection' as const, items: supplierNav }] : []),
-    { titleKey: 'user.nav.userSection' as const, items: [...paymentNavFor(userNav, payment), ...customNavFor('user')] },
+    { titleKey: 'user.nav.userSection' as const, items: [...subscriptionNavFor(paymentNavFor(userNav, payment), subscription), ...customNavFor('user')] },
   ]
   // 顶栏面包屑（两级）：自定义页优先（静态表里没有这些路径），其余回落到静态映射；
   // 未知路径返回 null 不渲染。
-  const crumb = customPageCrumbFor(location.pathname, pages) ?? breadcrumbFor(location.pathname, supplier, payment)
+  // 面包屑：自定义页优先 → **订阅路径域守卫**（照 breadcrumbFor 里 payment/supplier 的
+  // 先例，但留在调用点以保持 `breadcrumbFor(pathname, supplier, payment)` 三参形态）→
+  // 静态映射。守卫只在订阅路径域内生效，不得写成全局 `subscription ? … : null`
+  // （那会在开关未解析期与关闭期丢光所有页面的面包屑）。
+  const crumb =
+    customPageCrumbFor(location.pathname, pages) ??
+    ((!subscription && isSubscriptionPath(location.pathname)) ? null : breadcrumbFor(location.pathname, supplier, payment))
   return (
     <div data-od-id="app-shell" className="relative z-10 flex h-screen overflow-hidden bg-transparent text-[#1d1d1f] dark:text-[#f5f5f7]">
       {/* h-screen 锁定视口高度：侧边栏 nav 与 main 各自 ScrollArea 独立滚动（自绘

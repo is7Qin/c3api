@@ -49,6 +49,11 @@ import SupplierConsole from '@/pages/supplier/console'
 import SupplierProxies from '@/pages/supplier/proxies'
 import Proxies from '@/pages/proxies'
 import SupplierAdmin from '@/pages/supplier-admin'
+// 订阅制四页（spec subscription-console D3）：管理面两页 + 用户面两页，同一开关闸门内。
+import SubscriptionPlans from '@/pages/subscription-plans'
+import Subscriptions from '@/pages/subscriptions'
+import UserPlans from '@/pages/user/plans'
+import UserSubscriptionPage from '@/pages/user/subscription'
 
 // 唯一登录态 userAuth：管理端 api 与用户端 userApi 同源取 token，
 // platform_admin 的 JWT 同样通过 /admin 后端鉴权（middleware 已支持）。
@@ -127,6 +132,24 @@ const router = createBrowserRouter([
           ] },
         ],
       },
+      // 订阅制控制台四页（spec subscription-console §4.1）：先过订阅开关闸门（关闭 = 404，
+      // 与角色无关），管理面两页再过 RequireAdmin（非 admin 仍是 403），用户面两页**不**过
+      // 角色门控（普通用户就是订阅的买方）。路径更具体，优先于 app/user 支匹配。
+      {
+        element: <SubscriptionFeatureGate />,
+        children: [
+          { element: <RequireAdmin />, children: [
+            // 套餐目录（管理面）：CRUD + 上下架 + D6 续费定价确认。
+            { path: 'app/subscription-plans', element: <SubscriptionPlans /> },
+            // 订阅运维面（管理面）：列表/详情/开通/补发/改条款/改本期/终止/升级。
+            { path: 'app/subscriptions', element: <Subscriptions /> },
+          ] },
+          // 用户面：可售套餐（下单）与我的订阅。**没有升级入口**——`/change` 只在
+          // /api/admin 前缀下，普通用户 403（设计 §13 用户面只有 4 op）。
+          { path: 'user/plans', element: <UserPlans /> },
+          { path: 'user/subscription', element: <UserSubscriptionPage /> },
+        ],
+      },
       {
         path: 'user',
         children: [
@@ -195,6 +218,19 @@ function PaymentFeatureGate() {
   if (!userAuth.getToken()) return <Navigate to="/user/login" replace />
   if (!resolved) return null
   if (!payment) return <NotFound />
+  return <Outlet />
+}
+
+// 订阅制闸门（管理面订阅套餐/订阅两页 + 用户面套餐/我的订阅两页共用，位于角色门控之外）。
+// 开关是运行时设置 subscription.enabled；分支顺序与 Supplier/PaymentFeatureGate 相同且
+// 同为契约：未登录跳登录页 → 开关尚无结论时渲染空（不闪 404）→ 已确定关闭或请求失败
+// 渲染 404（任何角色都一样，不暴露「有这个页但你无权」）→ 开启则交给内层（管理面两页
+// 再过 RequireAdmin；用户面两页不过角色门控）。
+function SubscriptionFeatureGate() {
+  const { subscription, resolved } = useFeatures()
+  if (!userAuth.getToken()) return <Navigate to="/user/login" replace />
+  if (!resolved) return null
+  if (!subscription) return <NotFound />
   return <Outlet />
 }
 

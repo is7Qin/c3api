@@ -145,7 +145,7 @@ describe('接线：路由闸门（App.tsx）', () => {
     assert.equal(count(appFlat, /element: <SupplierFeatureGate \/>/g), 2)
     assert.equal(count(appFlat, /path: 'app\/supplier'/g), 1)
     assert.equal(count(appFlat, /element: <SupplierAdmin \/>/g), 1)
-    assert.equal(count(appFlat, /element: <RequireAdmin \/>/g), 3, 'app 支 + app/supplier 支 + 支付闸门支')
+    assert.equal(count(appFlat, /element: <RequireAdmin \/>/g), 4, 'app 支 + app/supplier 支 + 支付闸门支 + 订阅闸门支')
     assert.equal(count(appFlat, /element: <RequireSupplier \/>/g), 1)
   })
 

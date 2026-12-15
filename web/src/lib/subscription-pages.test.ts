@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+// 订阅制四页的**源码形状**门禁（spec subscription-console W1–W5）。
+//
+// 本仓没有 jsdom / 渲染测试（不引入）：页面级判据只能读源码断言形状。这里钉住的是
+// 「最容易静默回归」的那几处，而不是全部实现细节：
+//
+//   W1 路由/闸门/菜单：`SubscriptionFeatureGate` 恰一次、四条路由各一次、管理两页在
+//      RequireAdmin 支内而用户两页不在；菜单过滤在最外层（subscription 包住 payment）；
+//      面包屑保持 3 参 + **路径域**守卫（不得写成全局 `subscription ? … : null`）。
+//   W2 套餐页：D6 三点文案齐备、`shouldConfirmRenewPrice` 恰一处、上下架走整行投影
+//      `planInputFromRow`、软删行禁用开关、删除是二次确认。
+//   W3 订阅页：`/cancel` 零命中（只暴露 `/revoke`）、吊销二次确认、补发结局三态、
+//      `created_from/to` 过 `toRFC3339`、分页用 `PagePagination`。
+//   W4 升级：`canUpgrade` 恰一处且 current 来自**订阅快照**（`termsOfSubscription`）、
+//      D3 两态提示走 `downgradeHintFor`、**没有**强制降级入口；用户面零 `/change`。
+//   W5 用户面：checkout 依赖 `listPaymentMethods` + 支付开关、`pay_url` 跳转恰一处、
+//      已有活跃订阅禁用；我的订阅走 `userSubscriptionListParams` + `item.subscription.status`。
+//
+// ⚠ web 的测试不得读 web/ 之外的文件（Dockerfile 的 web stage 只 COPY web/）。
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
+
+const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
+// 剥注释后再做「不得出现/恰一处」类断言：注释里解释「不暴露 /cancel」是合法的，
+// 违规的是真调用。JSX 的 `{/* … */}` 也走 `/* */` 分支。
+const stripComments = (src: string): string =>
+  src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+
+const count = (src: string, needle: string) => src.split(needle).length - 1
+const countRe = (src: string, re: RegExp) => (src.match(re) ?? []).length
+
+const PLANS = stripComments(read('../pages/subscription-plans.tsx'))
+const SUBS = stripComments(read('../pages/subscriptions.tsx'))
+const USER_PLANS = stripComments(read('../pages/user/plans.tsx'))
+const USER_SUB = stripComments(read('../pages/user/subscription.tsx'))
+const APP = read('../App.tsx')
+const APP_FLAT = APP.replace(/\s+/g, ' ')
+const SHELL = read('../components/app-shell.tsx')
+const SETTINGS = read('../pages/settings.tsx')
+const FEATURES = read('./use-features.ts')
+const CLIENT = read('./api/client.ts')
+const { SUBSCRIPTION_PATHS } = await import('./subscription-visibility.ts')
+
+// 从 marker 所在位置向前找它所在块的 '{'，再按花括号配平取出整块（与
+// payment-visibility.test.ts 同款；只用于本仓手写路由，不做通用解析）。
+function blockOf(src: string, marker: string): string {
+  const at = src.indexOf(marker)
+  assert.notEqual(at, -1, `找不到标记：${marker}`)
+  const open = src.lastIndexOf('{', at)
+  assert.notEqual(open, -1, `标记之前没有 '{'：${marker}`)
+  let depth = 0
+  for (let i = open; i < src.length; i++) {
+    const c = src[i]
+    if (c === '{') depth++
+    else if (c === '}') {
+      depth--
+      if (depth === 0) return src.slice(open, i + 1)
+    }
+  }
+  return assert.fail(`花括号不平衡：${marker}`)
+}
+
+describe('W1 路由与闸门（App.tsx）', () => {
+  it('四条订阅路由各挂一次，且全在订阅闸门内', () => {
+    const gate = blockOf(APP, 'element: <SubscriptionFeatureGate />')
+    for (const p of SUBSCRIPTION_PATHS) {
+      // 路由字面量 = 路径去掉开头的 '/'
+      const seg = p.replace(/^\//, '')
+      assert.equal(count(gate, `path: '${seg}'`), 1, `闸门内缺少或重复路由 ${p}`)
+      assert.equal(count(APP_FLAT, `path: '${seg}'`), 1, `路由 ${p} 必须恰一处`)
+    }
+  })
+
+  it('管理两页在 RequireAdmin 支内，用户两页**不在**角色门控内', () => {
+    const gate = blockOf(APP, 'element: <SubscriptionFeatureGate />')
+    const admin = blockOf(gate, 'element: <RequireAdmin />')
+    assert.equal(count(admin, "path: 'app/subscription-plans'"), 1)
+    assert.equal(count(admin, "path: 'app/subscriptions'"), 1)
+    // 用户面两页必须在闸门内、但**不在** RequireAdmin 块内（普通用户就是买方）。
+    assert.equal(count(admin, "path: 'user/plans'"), 0, '用户套餐页不得落进 RequireAdmin')
+    assert.equal(count(admin, "path: 'user/subscription'"), 0, '我的订阅不得落进 RequireAdmin')
+    assert.equal(count(gate, "path: 'user/plans'"), 1)
+    assert.equal(count(gate, "path: 'user/subscription'"), 1)
+  })
+
+  it('闸门恰一次，分支顺序：未登录 → 加载中 → 关闭 404 → 放行', () => {
+    assert.equal(countRe(APP_FLAT, /element: <SubscriptionFeatureGate \/>/g), 1)
+    const i = APP.indexOf('function SubscriptionFeatureGate')
+    assert.notEqual(i, -1, '找不到 SubscriptionFeatureGate')
+    const j = APP.indexOf('\nfunction ', i + 1)
+    const body = APP.slice(i, j === -1 ? undefined : j)
+    assert.ok(body.includes('const { subscription, resolved } = useFeatures()'), '闸门必须从 useFeatures() 取开关与 resolved')
+    const branches = body.slice(body.indexOf('useFeatures()'))
+    const tokens = ['getToken', 'resolved', '<NotFound />', '<Outlet />']
+    const pos = tokens.map((tk) => branches.indexOf(tk))
+    pos.forEach((p, k) => assert.notEqual(p, -1, `闸门缺少 ${tokens[k]}`))
+    for (let k = 1; k < pos.length; k++) assert.ok(pos[k] > pos[k - 1], `${tokens[k - 1]} 必须先于 ${tokens[k]}`)
+  })
+
+  it('开关 fail-closed：加载中/失败一律按关闭', () => {
+    assert.ok(FEATURES.includes('subscription: q.data?.subscription === true'), 'subscription 必须 fail-closed')
+    assert.ok(FEATURES.includes('resolved: q.isSuccess || q.isError'))
+  })
+})
+
+describe('W1 菜单与面包屑（app-shell.tsx）', () => {
+  it('过滤嵌套最外层是 subscriptionNavFor（payment/supplier 子串形态不变）', () => {
+    assert.ok(SHELL.includes('const { supplier, payment } = useFeatures()'), '既有解构行不得改写')
+    assert.ok(SHELL.includes('const subscription = useFeatures().subscription'), '订阅开关走第二次调用（同 query key 去重）')
+    assert.ok(
+      SHELL.includes('subscriptionNavFor(paymentNavFor(adminNavFor(adminNav, supplier), payment), subscription)'),
+      '管理组过滤必须 subscription(payment(adminNavFor(...)))',
+    )
+    assert.ok(SHELL.includes('subscriptionNavFor(paymentNavFor(userNav, payment), subscription)'), '用户组过滤必须在最外层')
+  })
+
+  it('四个菜单项各一次，路径与 SUBSCRIPTION_PATHS 同一组字面量', () => {
+    for (const p of SUBSCRIPTION_PATHS) assert.equal(count(SHELL, `to: '${p}'`), 1, p)
+  })
+
+  it('面包屑保持 3 参，且订阅守卫只作用于**路径域**内', () => {
+    assert.equal(count(SHELL, 'breadcrumbFor(location.pathname, supplier, payment)'), 1, 'breadcrumbFor 必须是 3 参调用')
+    assert.equal(count(SHELL, 'breadcrumbFor(location.pathname, supplier, payment,'), 0, 'breadcrumbFor 不得变成 4 参')
+    // 全局 `subscription ? … : null` 会让所有页面的面包屑在开关未解析期/关闭期消失。
+    assert.ok(
+      SHELL.includes('((!subscription && isSubscriptionPath(location.pathname)) ? null : breadcrumbFor(location.pathname, supplier, payment))'),
+      '订阅路径域守卫必须与 isSubscriptionPath 同时出现',
+    )
+    assert.ok(SHELL.includes("import { isSubscriptionPath, subscriptionNavFor } from '@/lib/subscription-visibility'"))
+  })
+})
+
+describe('W2 套餐页（管理面）', () => {
+  it('D6：shouldConfirmRenewPrice 恰一处，三点文案齐备，确认后才提交', () => {
+    assert.equal(count(PLANS, 'shouldConfirmRenewPrice('), 1)
+    // 新建 / 非 true → true 才弹：`prev` 必须来自编辑前的行（新建 = undefined）。
+    assert.ok(PLANS.includes("const prev = editing === 'new' || editing === null ? undefined : editing.renew_at_current_price"))
+    assert.ok(PLANS.includes('if (shouldConfirmRenewPrice(prev, built.input.renew_at_current_price))'))
+    for (const k of [
+      'subscriptions.plans.renewConfirm.title',
+      'subscriptions.plans.renewConfirm.p1',
+      'subscriptions.plans.renewConfirm.p2',
+      'subscriptions.plans.renewConfirm.p3',
+    ]) {
+      assert.equal(count(PLANS, k), 1, `D6 文案缺 ${k}`)
+    }
+    // 确认框里的按钮才真正提交（提交路径经过 pendingInput）。
+    assert.ok(PLANS.includes('setPendingInput(built.input)'), '未确认前必须停在确认框')
+  })
+
+  it('上下架开关走**整行投影**（10 required 键），软删行禁用', () => {
+    assert.equal(count(PLANS, 'planInputFromRow('), 1, '整行投影只允许一处（上下架开关）')
+    assert.ok(PLANS.includes('api.updateSubscriptionPlan(v.plan.id, { ...planInputFromRow(v.plan), enabled: v.enabled })'))
+    assert.ok(PLANS.includes('disabled={softDeleted || toggleMut.isPending}'), '软删行必须禁用开关')
+    assert.ok(PLANS.includes('const softDeleted = plan.deleted_at != null'))
+  })
+
+  it('删除是软删 + 二次确认；不含 /cancel；金额走 parseUSDInput', () => {
+    assert.equal(count(PLANS, 'deleteSubscriptionPlan('), 1)
+    assert.ok(PLANS.includes('subscriptions.plans.deleteConfirm'))
+    assert.equal(count(PLANS, '/cancel'), 0, '套餐页不得出现 /cancel')
+    assert.ok(count(PLANS, 'parseUSDInput(') >= 2, '价格与授信都要过 parseUSDInput')
+    assert.ok(PLANS.includes('periodCountMax('), '周期上限必须取契约值')
+    assert.equal(count(PLANS, 'periodLabel('), 1, '周期文案必须走 periodLabel（不写死「月」）')
+    assert.ok(PLANS.includes('include_deleted: includeDeleted'))
+  })
+})
+
+describe('W3 订阅页（管理面）', () => {
+  it('/cancel 零命中，立即终止只走 /revoke 且二次确认', () => {
+    assert.equal(count(SUBS, '/cancel'), 0, '`/cancel` 与 `/revoke` 是同一动作的别名，UI 只暴露一个')
+    assert.equal(count(SUBS, 'cancelSubscription'), 0)
+    assert.equal(count(SUBS, 'revokeSubscription('), 1)
+    assert.ok(SUBS.includes('subscriptions.revoke.title'))
+    assert.ok(SUBS.includes('subscriptions.revoke.confirm'))
+    // 文案必须交代「未用完授信作废、不退款、不追缴」（i18n 叶子由 locales 门禁守）。
+  })
+
+  it('补发是幂等命令，结局三态各有文案', () => {
+    assert.equal(count(SUBS, 'grantSubscriptionCycle('), 1)
+    for (const k of ['subscriptions.grant.outcomeIssued', 'subscriptions.grant.outcomeAlready', 'subscriptions.grant.outcomeSkipped']) {
+      assert.equal(count(SUBS, k), 1, `补发结局缺 ${k}`)
+    }
+  })
+
+  it('改条款与改本期是两条命令（七字段全量 / 单字段）', () => {
+    assert.equal(count(SUBS, 'patchSubscription('), 1)
+    assert.equal(count(SUBS, 'patchSubscriptionCycle('), 1)
+    const terms = blockOf(SUBS, 'const submitTerms = ')
+    for (const field of ['period_kind', 'period_count', 'price_usd', 'allowance_usd', 'group_id', 'concurrency_floor', 'grace_days']) {
+      assert.ok(terms.includes(`${field}:`), `改条款缺字段 ${field}`)
+    }
+    assert.ok(SUBS.includes('granted_amount_usd: v.grantedUsd'), '改本期只发 granted_amount_usd')
+  })
+
+  it('created_from/to 过 toRFC3339（裸日期会被服务端 400）', () => {
+    assert.ok(SUBS.includes('const from = toRFC3339(createdFrom)'))
+    assert.ok(SUBS.includes('const to = toRFC3339(createdTo)'))
+    assert.ok(SUBS.includes('created_from: from'))
+    assert.ok(SUBS.includes('created_to: to'))
+    assert.ok(SUBS.includes('<DateTimePicker'), '时间窗必须用 datetime-local 形态的挑选器')
+    assert.equal(countRe(SUBS, /<PagePagination/g), 1, '管理面分页用既有 page/page_size 组件')
+  })
+
+  it('详情面：plan 可空、无未收口周期时 grant 可空', () => {
+    assert.ok(SUBS.includes('subscriptions.detail.planMissing'))
+    assert.ok(SUBS.includes('detail.plan ?'), 'plan 为 null 必须走「套餐不可读」分支')
+    assert.ok(SUBS.includes('subscriptions.detail.grantNone'))
+    assert.ok(SUBS.includes('detail.grant ?'), 'grant 为 null 必须走「无未收口周期」分支')
+    assert.ok(SUBS.includes('subscriptions.detail.eventsEmpty'))
+    assert.ok(SUBS.includes('subscriptions.detail.cyclesEmpty'))
+  })
+})
+
+describe('W4 升级（仅 canUpgrade 目标 + D3 两态提示，无强制降级）', () => {
+  it('canUpgrade 恰一处，current 用**订阅快照**而不是套餐现值', () => {
+    assert.equal(count(SUBS, 'canUpgrade('), 1)
+    assert.ok(SUBS.includes('canUpgrade(termsOfSubscription(sub), termsOfPlan(p))'), 'current 必须来自 subscriptions 快照')
+    assert.ok(SUBS.includes('const upgradeTargets = sub'), '候选列表按订阅快照过滤')
+    assert.ok(SUBS.includes('upgradeTargets.length === 0'), '无候选时必须显示说明而不是空下拉')
+    assert.ok(SUBS.includes('subscriptions.change.noTargets'))
+  })
+
+  it('D3 提示走冻结哨兵，两态文案齐备，且没有强制降级入口', () => {
+    assert.equal(count(SUBS, 'downgradeHintFor('), 1)
+    assert.equal(count(SUBS, 'subscriptions.downgradeHint'), 1)
+    assert.equal(count(SUBS, 'subscriptions.insufficientBalance'), 1)
+    // 降级路径只有「关自动续费、到期重订」——页面不得出现任何强制提交。
+    assert.equal(countRe(SUBS, /force/gi), 0, '不得有强制降级入口')
+  })
+
+  it('用户面两页零 admin 面痕迹（无 adminApi、无 /change）', () => {
+    for (const [name, src] of [['user/plans.tsx', USER_PLANS], ['user/subscription.tsx', USER_SUB]] as const) {
+      assert.equal(count(src, 'adminApi'), 0, `${name} 不得引用 adminApi`)
+      assert.equal(count(src, '/change'), 0, `${name} 不得出现 /change（普通用户 403）`)
+      assert.equal(count(src, 'changeSubscription'), 0, `${name} 不得有升级调用`)
+      assert.ok(src.includes('userApi.'), `${name} 必须只走用户面 client`)
+    }
+  })
+})
+
+describe('W5 用户面（checkout / 我的订阅）', () => {
+  it('checkout：渠道来自 listPaymentMethods，支付关闭禁用，pending 防重复点击', () => {
+    assert.equal(count(USER_PLANS, 'userApi.listPaymentMethods('), 1)
+    assert.ok(USER_PLANS.includes('enabled: payment'), '支付关闭时不得请求渠道列表')
+    assert.ok(USER_PLANS.includes('subscriptions.user.plans.paymentDisabled'))
+    assert.ok(USER_PLANS.includes('subscriptions.user.plans.noPayTypes'), '零渠道必须有说明')
+    assert.equal(count(USER_PLANS, 'checkoutSubscription('), 1)
+    assert.ok(USER_PLANS.includes('disabled={!canBuy || checkout.isPending}'), 'pending 必须禁用（防重复下单）')
+  })
+
+  it('pay_url 跳转恰一处，缺失不跳转', () => {
+    assert.equal(count(USER_PLANS, 'window.location.assign('), 1)
+    assert.ok(USER_PLANS.includes('if (res.pay_url) window.location.assign(res.pay_url)'), 'pay_url 为空时不得跳转')
+    assert.ok(USER_PLANS.includes('subscriptions.user.plans.noPayUrl'))
+  })
+
+  it('已有活跃订阅禁用（pending/active/grace）', () => {
+    assert.equal(count(USER_PLANS, 'isSubscriptionActiveStatus('), 1)
+    assert.ok(USER_PLANS.includes('subscriptions.user.plans.alreadySubscribed'))
+    assert.ok(USER_PLANS.includes('.some((item) => isSubscriptionActiveStatus(item.subscription.status))'))
+  })
+
+  it('我的订阅：参数装配走 userSubscriptionListParams，状态读 item.subscription.status', () => {
+    assert.equal(count(USER_SUB, 'userSubscriptionListParams('), 1)
+    assert.ok(USER_SUB.includes('page_size'))
+    assert.ok(USER_SUB.includes('item.subscription.status'), '状态必须读行内 subscription.status')
+    assert.ok(USER_SUB.includes('USER_SUBSCRIPTION_PAGE_SIZES'), '页面只给 10/20 两档')
+    // 服务端 page_size 上限 20：PagePagination 的档位含 50/100/1000 ⇒ 不得使用。
+    assert.equal(countRe(USER_SUB, /PagePagination/), 0, '用户面不得用含非法档位的分页组件')
+  })
+
+  it('自动续费：开=即生效，关=二次确认（未用完授信作废）', () => {
+    assert.equal(count(USER_SUB, 'userApi.setSubscriptionAutoRenew('), 1)
+    assert.ok(USER_SUB.includes("if (next) renewMut.mutate({ id: item.subscription.id, enabled: true })"))
+    assert.ok(USER_SUB.includes('else setRenewOffFor(item)'), '关自动续费必须先弹确认')
+    assert.ok(USER_SUB.includes('subscriptions.user.subscription.renewOffTitle'))
+    assert.equal(count(USER_SUB, 'periodLabel('), 1, '周期文案必须走 periodLabel')
+  })
+})
+
+describe('错误面：不渲染服务端原文（spec §6/§10）', () => {
+  it('四页都不把 error.message 贴到 UI 上（只按状态码映射固定文案）', () => {
+    for (const [name, src] of [
+      ['subscription-plans.tsx', PLANS],
+      ['subscriptions.tsx', SUBS],
+      ['user/plans.tsx', USER_PLANS],
+      ['user/subscription.tsx', USER_SUB],
+    ] as const) {
+      assert.equal(count(src, 'errMsg'), 0, `${name} 不得使用 errMsg（服务端原文直出）`)
+      assert.equal(count(src, 'Error)?.message'), 0, `${name} 不得渲染 error.message`)
+      assert.equal(count(src, '.message}'), 0, `${name} 不得渲染 error.message`)
+    }
+    // 管理面：通用状态码映射 + 两条特殊文案（套餐名冲突 / 改本期被拒）。
+    assert.ok(PLANS.includes('planMutateErrorKey('))
+    assert.ok(PLANS.includes("errorStatus(e) === 409 ? 'subscriptions.plans.nameConflict'"))
+    assert.ok(SUBS.includes('subscriptionErrorKey(errorStatus('))
+    assert.ok(SUBS.includes("errorStatus(cycleMut.error) === 409 ? 'subscriptions.patchCycle.rejected'"))
+    // 用户面：下单走 checkoutErrorKey（409/404/503 各有明确说法）。
+    assert.ok(USER_PLANS.includes('checkoutErrorKey(errorStatus('))
+    assert.ok(USER_SUB.includes('subscriptionErrorKey(errorStatus('))
+  })
+
+  it('加载失败给固定文案 + 重试按钮（不插值服务端消息）', () => {
+    for (const [name, src] of [
+      ['subscription-plans.tsx', PLANS],
+      ['subscriptions.tsx', SUBS],
+      ['user/plans.tsx', USER_PLANS],
+      ['user/subscription.tsx', USER_SUB],
+    ] as const) {
+      assert.ok(src.includes('subscriptions.errors.loadFailed'), `${name} 缺少加载失败文案`)
+      assert.ok(src.includes('subscriptions.errors.retry'), `${name} 缺少重试按钮文案`)
+      assert.ok(src.includes('.refetch()'), `${name} 的加载失败必须可重试`)
+    }
+  })
+
+  it('用户面不出现运维字段（events/actor/detail）', () => {
+    for (const [name, src] of [['user/plans.tsx', USER_PLANS], ['user/subscription.tsx', USER_SUB]] as const) {
+      assert.equal(count(src, 'events'), 0, `${name} 不得展示事件时间线`)
+      assert.equal(count(src, 'actor'), 0, `${name} 不得展示操作者字段`)
+    }
+  })
+})
+
+describe('W1/W7 设置页与 client 面', () => {
+  it('保存 subscription.enabled 后定向失效开关缓存（只这一个精确键）', () => {
+    assert.ok(SETTINGS.includes("const SUBSCRIPTION_SWITCH_KEY = 'subscription.enabled'"))
+    assert.ok(SETTINGS.includes('if (key === SUBSCRIPTION_SWITCH_KEY) qc.invalidateQueries({ queryKey: FEATURES_QUERY_KEY })'))
+    assert.equal(countRe(SETTINGS, /FEATURES_QUERY_KEY/g), 3, '一处 import + 两处定向失效')
+    // 3 个纯数值键只出现在分组里；总开关还会在 SUBSCRIPTION_SWITCH_KEY 常量出现一次。
+    for (const k of ['subscription.sweep_interval_seconds', 'subscription.events_retention_days', 'subscription.report_max_days']) {
+      assert.equal(count(SETTINGS, `'${k}'`), 1, `设置分组缺 ${k}`)
+    }
+    assert.equal(count(SETTINGS, "'subscription.enabled'"), 2, '总开关：分组一处 + 失效键常量一处')
+    // 不得整前缀失效（会命中 ['user'] 下的所有缓存）。
+    assert.doesNotMatch(SETTINGS, /invalidateQueries\(\{\s*queryKey:\s*\[\s*'user'\s*\]\s*[,}]/)
+  })
+
+  it('client：17 个订阅方法（无 cancel），删除走 request<void>', () => {
+    for (const m of [
+      'listSubscriptionPlans',
+      'createSubscriptionPlan',
+      'getSubscriptionPlan',
+      'updateSubscriptionPlan',
+      'deleteSubscriptionPlan',
+      'listSubscriptions',
+      'createSubscription',
+      'getSubscription',
+      'patchSubscription',
+      'patchSubscriptionCycle',
+      'grantSubscriptionCycle',
+      'revokeSubscription',
+      'changeSubscription',
+      'listUserSubscriptionPlans',
+      'listUserSubscriptions',
+      'checkoutSubscription',
+      'setSubscriptionAutoRenew',
+    ]) {
+      assert.equal(count(CLIENT, `${m} = (`), 1, `client 缺方法 ${m}`)
+    }
+    assert.equal(count(CLIENT, 'cancelSubscription'), 0, '`/cancel` 不进 UI：不得有 cancel 方法')
+    assert.ok(CLIENT.includes('this.request<void>(`/subscription-plans/${id}`, { method: \'DELETE\' })'), '删除是 204 ⇒ request<void>')
+    assert.ok(CLIENT.includes('`/subscriptions/${id}/revoke`'))
+    assert.ok(CLIENT.includes('`/subscriptions/${id}/auto-renew`'))
+  })
+
+  it('四页文件都存在（改名/搬迁即红）', () => {
+    for (const rel of [
+      '../pages/subscription-plans.tsx',
+      '../pages/subscriptions.tsx',
+      '../pages/user/plans.tsx',
+      '../pages/user/subscription.tsx',
+    ]) {
+      assert.equal(existsSync(new URL(rel, import.meta.url)), true, `缺少页面 ${rel}`)
+    }
+  })
+})
