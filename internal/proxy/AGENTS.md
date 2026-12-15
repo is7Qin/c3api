@@ -425,8 +425,9 @@
     元素两条路径同判**（数组分支不得无界递归）。`metadata`/`client_metadata`/
     `turn_metadata`（`*metadata` 后缀）、`*.properties`/`*.schema`/`*.json_schema`/
     `*.arguments`/`*.headers` 的**整棵子树不下探**——不占节点/深度预算、不置
-    `trunc`、容器名亦不采（客户端内容面；两万成员的 `metadata` 不得把被拒 item 类型
-    挤出日志）。`up_message` 五源兜底到 `respBody` 原文，去控制字符后
+    `trunc`、容器名不进 `req_key_hist`；顶层键名面 `req_top_keys` 仍按顶层键集合
+    输出（含 `metadata` 等容器名）。客户端内容面：两万成员的 `metadata` 不得把被拒
+    item 类型挤出日志。`up_message` 五源兜底到 `respBody` 原文，去控制字符后
     **rune 安全截断 200**。
   - **helper 只接标量**（`reqID/format/routeFormat/accountID/templateID/lane/code/body/
     respBody`），**不得**出现 `*api.Selection` 形参；新增该文件必须同提交把
