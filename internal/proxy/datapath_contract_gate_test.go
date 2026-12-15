@@ -92,7 +92,13 @@ const (
 	// `callUpstream`、`responsesCaller.CallWithDelivery` 与内部实现 `callWithDelivery`
 	// 各带 1 个 `*api.Selection` 形参位点 ⇒ 契约位点 99 → 103；它们不新增
 	// `HandleOrDetached()` 调用（sel 仅透传）⇒ Release/句柄位点不变。
-	datapathScanFiles     = 62
+	// siwc-platform-input-normalization（切片「通用上游拒绝观测」）：新增非测试源
+	// upstream_reject_observe.go（上游 4xx 的限频 WARN + 请求形状指纹）。helper
+	// **只接标量**（reqID/format/routeFormat/account/template/upstreamKey/lane/code/
+	// body/respBody，无 `*api.Selection` 形参；upstreamKey 由调用点
+	// `upstreamKeyOf(sel)` 读好再传）、不碰句柄/租约 ⇒ 契约/Release/句柄
+	// 位点不变；仅扫描文件数 62 → 63。
+	datapathScanFiles     = 63
 	datapathContractSites = 103
 	datapathReleaseSites  = 42
 	datapathHandleCalls   = 54

@@ -153,6 +153,67 @@
 
 ## 最近变更
 
+- 2026-12（`siwc-platform-tool-whitelist`，SDK commit `278e91e` 引入；仓库最终 pin = `4971ca2`）：
+  - **平台面 `tools[]` 由黑名单改为闭集白名单** `{function, custom, web_search,
+    namespace}`（SDK `platformToolTypeAllowed`）：闭集外一律删（`tool_search` /
+    `programmatic_tool_calling` / `image_generation` / `computer` / `shell` /
+    `apply_patch` / `mcp` / `file_search` / `code_interpreter`，**未知类型同样删**），
+    闭集内逐字节原样保留（`namespace` 是 Codex CLI 的形状依赖，带 `description` 时平台
+    回 200）。判据的取向变了：留错 = 整请求 400（客户端每次都失败），删错 = 静默能力
+    丢失（可观测、可回滚）⇒ 闭集是「删疑」而不是「留疑」。
+  - **`tool_choice` 判据随之收紧**（与 `tools[]` 元素同一份 `isDisallowedToolElement`）：
+    对象形 `type` 不在闭集内 ⇒ 删键；对象形**没有字符串 `type`** 也删键（非法声明留着
+    只会整请求 400）；字符串形态 `auto`/`none`/`required` 保留。
+  - **`context_compaction` 从 `input[]` 白名单移除**：SDK 自己的压缩项判定认它，但平台
+    API 枚举不接受（400 `Invalid value`）⇒ 必须删；`compaction` / `compaction_summary`
+    仍保留（平台只回 `invalid_encrypted_content`，形状被接受）。
+  - c3api 侧**无生产代码改动**（判据唯一在 SDK，`boundary_gate_test.go` 禁止适配层复制
+    整形逻辑；SDK 的内部改名 `platformToolTypeDropped`→`platformToolTypeAllowed`、
+    `isDroppedToolElement`→`isDisallowedToolElement` 不跨包）。断言面：
+    `TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools`（删/留两类 + 未知类型 + 两个
+    压缩拼写 + codex-oauth 对照臂逐字节全留）与新增
+    `TestSIWCPlatformBodyToolChoiceWhitelist`（`tool_choice` 的 14 格真值表）。
+- 2026-12（`siwc-platform-input-normalization` + `siwc-expired-token-refresh` 的
+  c3api 半边，SDK commit `7de9a5b` 引入——pin 血统上的同题 commit；`4bc4c44` 是
+  同树的旧分支别名；仓库最终 pin = `4971ca2`）：
+  - **平台体（SDK 侧）**：`codex-sdk` 的 `profileBody` 现在对 `input[]` 做**白名单
+    过滤**（`message`/`item_reference`/`additional_tools`/`compaction`/
+    `compaction_summary`/`context_compaction`/`reasoning`/`web_search_call`/
+    `function_call`/`function_call_output`/`custom_tool_call`/`custom_tool_call_output`
+    保留，其余 item 删；无 `type` 但有 `role` 的对象按 `message` 保留、非对象元素保留），
+    并对 `tools[]` 做**黑名单删除**（`apply_patch`/`file_search`/`code_interpreter`/
+    `mcp`）——**已被上一条取代**：`tools[]` 现在是闭集白名单，
+    `tool_choice` 指向被删集合时删键。c3api 侧只钉版 + 加断言（判据唯一在
+    SDK，`boundary_gate_test.go` 禁止 proxy 侧复制）：`TestSIWCPlatformBodyDropsConfigurationUpdate`
+    与 `TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools` 钉「删/留两类」。
+  - **轮转 expiry + 平台面 generic-400 判死**：SDK 的轮转缓存 at **带 expiry**（临期
+    主动单飞刷新；401 与平台面通用 400 是兜底），平台面对过期凭据回的**通用 400 信封**
+    （`error.type/code/param` 三键皆 null + 顶层 `status:400`）⇒ 单飞刷新 + 重试一次
+    ⇒ 二次同形判死 `*AuthPermanentlyRevokedError{Kind: PlatformGenericBadRequest,
+    Code:"bad_request", Raw, RefreshAttempted}`。判据/码表在 SDK（`isPlatformGenericBadRequest`
+    不入判死码表），本包**不**持有副本。
+  - **判死 WARN**（`codex.go`，唯一实现 `warnPlatformGenericRevoked`）：落
+    `reportCredentialEvent` 的 **CAS 胜者分支**（`codex.go` 的
+    `e.reported.CompareAndSwap` 之后、`a.failure(...)` 之前；判死路径，非热路径）。
+    **只**在 `errors.As` 到 `*AuthPermanentlyRevokedError` 且
+    `Kind == PlatformGenericBadRequest` 时打——该分支被 3 条 fatal 路径共用（SDK 判死
+    回调 / `errors.As` 补报 / WS 判死帧），401、RT 判死、回调投递失败**不得**带
+    `trigger=platform_generic_400`。字段：`account_id`、`credential_type`
+    （`codexEntry.credType`，由 `entryFor` 构造闭包与 auth 同版定型）、`expires_at`
+    （条目槽；未知写 `null`）、`refresh_attempted`（SDK 的**实测值**
+    `RefreshAttempted`，不硬编码）、`expiry_unknown`、`trigger`。限频**按账号 1/min**，
+    表挂 `Codex` **实例**（`warnGate`，S8：不新增包级可变状态），时间源 `warnNow`
+    （构造期 `time.Now`，测试按实例推进时间、不用 sleep）。只 WARN、不加计数器、
+    不改响应/计费。**WARN 数可大于失效数**：WARN 在 CAS 胜者分支、`isCurrent` 门
+    **之前**打，判决若被来源/身份围栏拒绝（`isCurrent` 假、`HandleFailure` 的
+    `ErrMissingExpectedRevision`/`ErrStaleFailureRevision`、或存储 CAS 未命中）就
+    **只剩 WARN**、账号不落 `failed_at` ⇒ 拿 WARN 条数当失效计数会高估。
+  - 门禁：`TestWarnPlatformGenericRevokedFields` /
+    `TestWarnPlatformGenericRevokedExpiryUnknown` /
+    `TestWarnPlatformGenericRevokedOnlyForPlatformKind` /
+    `TestWarnPlatformGenericRevokedRateLimit` /
+    `TestReportCredentialEventWarnOnlyOnCASWinner`；端到端（真实 PG + 调度器 +
+    适配层 + Proxy）在 `internal/proxy/pg_siwc_generic400_test.go`。
 - 2026-12（`upstream-failure-faces`）：
   - `upstream_status.go` 新增 `UpstreamStatusFrom(code, typ)`、`QuotaExhaustionCodes()`、
     `IsQuotaExhaustion()`（耗尽族 4 码，配额族 8 码）与 `HTTPErrorCode(err)`（首帧守卫
@@ -202,6 +263,16 @@
 - Codex 出站不带 Go 自动加的 `Accept-Encoding: gzip`：只能用 `eg.Codex`，不得改回
   `eg.HTTP`（`TestCodexEgressTransportNoAutoGzip`）。
 - 生成物不手改；日志只走 `pkg/logx`。
+- **平台面判死判据只有一份**：`Kind` 枚举只用于宿主分流（WARN），**不得**参与
+  `failureSourceOf`、`asFatal` 或任何状态折算；`failure_source` 取值仍只有
+  `sdk`/`rule`/`ineligible` 三值（平台面判死 ⇒ `sdk`）。
+- 判死 WARN 的字段是日志面契约：固定文案 + `trigger` 值由测试**字面量**断言（不从
+  常量取）；限频表挂实例，绝不跨实例共享。
+- **平台面 body 整形只有一份**：`input[]` 项白名单、`tools[]` 闭集白名单（`function`/
+  `custom`/`web_search`/`namespace`）与 `tool_choice` 清理全在 SDK 的 `platformBody`；
+  sdkbridge/proxy **不得**复制、枚举或缓存这三张表，也不得在适配层改写 body——
+  `boundary_gate_test.go` 钉住 import 边界。c3api 侧的职责只有「钉版 + 断言钉的这版
+  真的这么整形」（`TestSIWCPlatformBody*`）。
 
 ## 验证
 
@@ -213,5 +284,7 @@ go test ./internal/sdkbridge/ -run TestStreamBodyOnce -count=1
 go test ./internal/sdkbridge/ -run 'TestGenerateImageOnce|TestSearchOnce|TestOneShot' -count=1
 go test ./internal/sdkbridge/ -run TestCodexEgressTransportNoAutoGzip -count=1
 go test ./internal/sdkbridge/ -run 'TestUpstreamCodeStatus|TestUpstreamStatusFrom|TestQuotaExhaustionCodes' -count=1
+go test ./internal/sdkbridge/ -run 'TestWarnPlatformGeneric|TestSIWCPlatformBody' -count=1 -v
+TEST_DATABASE_URL=... go test ./internal/proxy/ -run TestSIWCPlatformGeneric400PG -count=1 -v
 go test ./internal/sdkbridge/ -run 'TestFailureRetryFreezesFailureSource|TestFailureSourceOf|TestFailureRetryWorker' -count=1
 ```

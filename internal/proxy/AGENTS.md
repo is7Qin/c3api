@@ -392,6 +392,89 @@
   （`TestCodexClientIdentityNeverEgress`）。
 - **request_patch 接线顺序与零成本**（custom 模板出站修饰，spec `custom-request-patch`）：头装饰器在 aiclient 全部网关默认头之后执行，`bodyPatch` 严格在既有 body 变换（setModel / stripTier / 协议转换 / stripImageTools）之后、真正出网之前；WS 握手装饰在 Authorization / Responses-Websockets 之后，静态车道首帧只经 `relayWS` 写出、`clientFrameHook` 只 patch 客户端 `response.create` 帧（cancel 等控制帧字节不变）。头两层判据与 body 执行核心是 `internal/domain/request_patch_headers.go` 的五函数（HTTP/probe 共用 `RequestPatchHeaderDecorator`），本包只留 Selection 投影——**禁止把构造/判据复制回 proxy**。无配置 helper 一律返回 nil/原切片（零闭包、零解析、零分配）；failover 每 attempt 重算（`{api_key}` 换号换值）。**分配口径**：生产路径（闭包交给 aiclient，必然逃逸）有配置 **48 B/1 alloc**、无配置 0，`TestRequestPatchForcedEscapeOneAlloc` 硬断言；`BenchmarkRequestPatchConfiguredHeader` 的 112 B/5 比 BASE +1 alloc 是「闭包构造搬进 domain 跨包函数」的内联边界 artifact，**不作为回归口径**。**日志纪律**：成功零 patch 日志；body sjson 残余失败固定文案限频 WARN 只有一份实现——`emitBodyPatchWarn`（文案 + `template_id`/`format` 两字段，绝不打印 path/value/body）+ `bodyPatchWarnGate`（键 `template_id+format`，1min）+ 导出的 `PatchWarnFunc(log)`；HTTP/WS 走 `warnBodyPatchFailure`，probe 由组合根 `Options.PatchWarn = proxy.PatchWarnFunc(log)` 注入**同一张表**（三面不各自刷屏）；`{api_key}` 展开值与上游回显 key 在 err_logs/attempt_logs 落库前精确替换 `[redacted]`（客户端 4xx 原文面保持既有契约，不脱敏）。出站调用点由 `egress_call_sites_gate_test.go`（aiclient 方法枚举，扫描 proxy+probe：13 出站 + 6 rawJSON + probe 6、nil 白名单空集；gemini 作为上游的两个传输 case 复用 `Factory.RawPost` 的 authHeader 参数面，方法集合不变；gemini 原生直通**加两个接线点**——流式裸 `RawPost`（12 → 13）与唯一非流出栈 `p.rawJSON`（4 → 5）；gemini `:countTokens` 再给 `p.rawJSON` 加一个接线点（5 → 6），方法集合仍不变）与 `relayws_call_sites_gate_test.go`（生产 3 处）机械钉住，新增/删除调用点必须同步。
 - **分组级 service_tier 强制覆盖**（`KeyMeta.ServiceTierForce`，spec `group-service-tier-force`）：三处唯一实现——决议 `resolveForcedTier`/`canReachResponses`（`service_tier_force.go`，REST/WS 共用；热路径 nil matcher 一次判空零分配）、注入原语 `forceServiceTier`（`billing.go`，sjson 单字段 splice、重复键只改首现）、WS 首帧唯一预处理点 `prepareWSFirstFrame`（`ws_relay.go`，先模型改写 → stripTier → 强制档位；三车道调用点由 `prepare_ws_first_frame_call_sites_gate_test.go` AST 门禁钉住 codex=false/BPS=true/typed=true）——**禁止在 caller/converted/codex 复制判定或自拼首帧**。REST 决议在路由定稿后（`handleFormat` 选号/转换回退之后、续接解析之前：`route.format == responses` 才注入 `route.body`，延迟 policy 在最终非 responses 时按 `{passthrough,strip,reject}` 落地）；命中优先于全局 `service_tier_policy_*`，计费 `BillingTier` 与 wire 同源；billing 关闭也注入（注入与计费解耦）。改接线必须同步 `reqMeta`/`attemptState` 字段、门禁与 `datapath_contract_gate_test.go` 锚点。
+- **通用上游拒绝观测**（spec `siwc-platform-input-normalization` §3.2.2 / V7，`upstream_reject_observe.go`）：
+  任一协议、任一转换方向的 **4xx 上游拒绝**在**唯一落点**产出一条限频 WARN——落点在
+  `pipeline.go` 的 `failoverLoopWithPlan`，**`latency := time.Since(callStart)` 之后、
+  `classifyFailoverAttempt` 之前**。三条硬约束不可挪：① 在 `if handled { return }` 之后
+  （终态不观测）；② 在 `latency` 采样之后（`attempt_logs.latency_ms` 口径不被观测成本
+  污染）；③ 在分类之前（该分类里**本地伪造**的 4xx 体不得被记成上游拒绝）。
+  - **触发判据**：`code >= 400 && code < 500 && len(respBody) > 0 && len(body) > 0`。
+    `len(body) > 0` 是 **WS 车道的结构性判据**（WS 传 `body == nil`，其 4xx `respBody`
+    是纯文本上游 message）——不设它就会产出「指纹全空」的假观测行。**不按 format /
+    凭据类型分支**。
+  - **`format` 取骨架形参**，`route_format` 归一（`st.routeFormat` 为空回落 `format`）：
+    `routeFormat` 只在转换路由有真值，其余三条车道恒空且没有协议转换能力 ⇒ 归一后
+    「`route_format != format` ⟺ 协议转换」成立。指纹取自落点的 `body`，即**协议转换后、
+    SDK 整形前**的出网前体：平台面整形（`input[]` 白名单 / `tools[]` 闭集白名单）在
+    SDK 内、观测点之后执行且**只删不增** ⇒ 被平台删掉的类型会出现在指纹里，这正是
+    观测意图（要答「哪种请求形状被拒」，不是「平台最后放行了什么」）。
+  - **实现顺序固定**（`gjson` 的 `[]byte` 入口会把整个文档复制一次，`max_body_size`
+    默认 64 MiB）：①触发判据 ②取 `up_code`（零复制单键扫描 `strip_scan.go` 原语）
+    ③查限频门 ④门放行后才建直方图与 `logx.*` 字段 ⑤`Warn`。
+  - **限频键 `(template_id, format, up_code)` 1/min，包级 `sync.Map`**（照
+    `bodyPatchWarnGate` 先例）；`up_code` 入键前**复制并截断 ≤64**（不得持有 `respBody`
+    子串）。**该表无逐出**（同 `bodyPatchWarnGate`）：基数由「上游码集 ×
+    (template, format) 组合」约束——`up_code` 只可能来自上游拒绝体，不是客户端任意
+    输入；要改「无界表」这个结论必须先给出逐出策略与基数上界。固定文案
+    `upstreamRejectWarnMessage` 与 15 个字段（`request_id`/`format`/
+    `route_format`/`account_id`/`template_id`/`quality_lane`/`up_status`/`up_code`/
+    `up_type`/`up_param`/`up_message`/`req_top_keys`/`req_type_hist`/`req_key_hist`/
+    `req_shape_trunc`）是日志面契约（测试字面量断言 + 精确键集）。
+  - **只写 WARN，不产状态/kind、不冷却账号、不构成第二张码表**（`internal/proxy/AGENTS.md`
+    的「码表只有一份」不变量）；客户端响应字节与计费不受影响。
+  - **指纹有界**：顶层键 ≤16、type 值直方图 distinct ≤12、键名直方图 distinct ≤16
+    （余归 `other`）、遍历深度 ≤6（type）/≤3（成员名）、节点 ≤20000；**任一上限命中
+    ⇒ `req_shape_trunc=true`**（有界截断必须显式回传）。深度上限对**对象成员与数组
+    元素两条路径同判**：两者都在「落在上限处」停止下探，且**只有值仍是容器**
+    （对象/数组，里面有不可观测的成员名与 `type` 值）才置 `trunc`——标量叶在深度
+    上限处没有可观测内容，不虚报截断（`{"a":[[[[[1]]]]]}` 与
+    `{"a":{"b":{"c":{"d":{"e":{"f":1}}}}}}` 都不置）；数组分支不得无界递归。
+    `metadata`/`client_metadata`/
+    `turn_metadata`（`*metadata` 后缀）、`*.properties`/`*.schema`/`*.json_schema`/
+    `*.arguments`/`*.headers` 的**整棵子树不下探**——不占节点/深度预算、不置
+    `trunc`、容器名不进 `req_key_hist`；顶层键名面 `req_top_keys` 仍按顶层键集合
+    输出（含 `metadata` 等容器名）。客户端内容面：两万成员的 `metadata` 不得把被拒
+    item 类型挤出日志。**脱敏覆盖范围 = 四个上游自由文本字段**
+    （`up_message`/`up_code`/`up_type`/`up_param`）：四者都是上游可控文本，进
+    `logx` 前一律过 `redactPatchKey(…, upstreamKey)`（上游回显的账号 key 不得进进程
+    日志，见 `AGENTS.md` 反模式 #12；空 key 零分配快路径，脱敏只在限频门放行后
+    执行）。`up_message` 五源兜底到 `respBody` 原文，去控制字符后 **rune 安全截断
+    200**；`up_code`/`up_type`/`up_param` 三个短标量各 **≤64 rune**。四个字段一律
+    **先脱敏、后截断**（`truncateRunes(redactPatchKey(<未截断原值>), <上限>)`）：顺序
+    反过来时，key 恰好跨字段上限的文本截断后只剩 key 的**前缀**，`redactPatchKey` 的
+    精确子串替换命中不了 ⇒ key 前缀原样落盘（三条回归用例：164 rune 的 key 整值当
+    `error.code`/`error.param`、24 rune 的 key 落在 `error.param` 第 41 字符处、
+    `up_message` 的 200 rune 边界）。
+    **`up_code` 的限频门键用「截断后、未脱敏」的原值**：脱敏是日志面动作，不改变键的
+    基数/语义（把脱敏值入键会让「不同账号 key 被回显成不同 code」塌成同一个键而少报）；
+    键本身必须 ≤64 rune 且不持有 `respBody` 子串。
+  - **helper 只接标量**（`reqID/format/routeFormat/accountID/templateID/upstreamKey/
+    lane/code/body/respBody`），**不得**出现 `*api.Selection` 形参（`upstreamKey`
+    由调用点用 `upstreamKeyOf(sel)` 读好再传，供四个自由文本字段脱敏）；新增该文件必须同提交把
+    `datapath_contract_gate_test.go` 的 `datapathScanFiles` **62 → 63**（其余三个锚点
+    不变）。WS 车道因此在本片**零观测输出**（spec R6 已声明），靠 HTTP 车道与
+    `err_logs` 覆盖；该判据由 `...Lanes` 的 WS 子用例**真派发**后钉住（拨号 → 写一帧
+    合法 `response.create` → 读到上游 4xx 错误帧 → 断言零观测行）——只拨号不写首帧
+    时一次 attempt 都没发生，用例会恒绿。
+  - 门禁：`TestUpstreamRejectObserveLogContract` / `...GateKeyed` / `...MessageSources` /
+    `...RedactsUpstreamKey`（`error.message` 回显、`respBody` 原文兜底、`error.code`
+    回显、`error.param` 回显四条来源都必须只剩 `[redacted]`，`error.type` 另有一格；
+    整份日志文件面不得出现原 key；另钉「限频门键是未脱敏原码」——两个不同账号 key
+    被回显时是两条 WARN，误把脱敏值入键就塌成一条）/ `...UpstreamFieldBounds`
+    （`up_type`/`up_param` 的 5000 字节输入截断到 64 rune + 多字节 rune 安全）/
+    `...RedactBeforeTruncate`（顺序缺陷 F-A 的回归：164 rune 的 key 整值当
+    `error.code`/`error.param` ⇒ 字段恰为 `[redacted]`；24 rune 的 key 落在
+    `error.param` 第 41 字符处、key 跨 `up_message` 的 200 rune 边界 ⇒ 字段不含 key 的
+    任一 ≥4 rune 前缀、也不含完整 key；把 `up_code` 改回「先截断后脱敏」即红）/
+    `...FingerprintBounds`
+    （distinct 上限、两条深度路径同判（容器在深度上限处才置 `trunc`，标量叶不置）、
+    节点上限、metadata 体量、
+    嵌套 `properties`、`client_metadata`/`turn_metadata` 成员名）/ `...TriggerPredicate` /
+    `...Lanes`（四车道 + 两个 siwc 形状 + WS 零输出；车道 ① 另钉落点回归：零
+    `usage_logs` 行 + 恰一条带 latency 的 `attempt_logs`，响应体按**整串相等**断言、
+    latency 用上游 20ms 延时后断言 `>= 10`；车道 ①′ 用真实夹具账号 key
+    `sk-upstream` 被上游 4xx 回显，断言日志只剩 `[redacted]` 且整份文件不含原 key
+    ⇒ 钉住 `pipeline.go` 传对了 `upstreamKeyOf(sel)`）。
 - 测试：只用 require；禁 `t.Parallel`、禁 `time.Sleep`（用屏障或可确定观测，例如未 Start
   的 `ContBindWorker` 的 `Queued()`、会话簿存储替身的 SaveTurns channel）。
 - **宿主工具调用计数（spec `hosted-tool-call-billing`，v7）**：`usage_logs.call_count =
@@ -974,6 +1057,10 @@ go test ./internal/proxy/ -run 'TestResponsesPreDeliveryFailover|TestResponsesPr
 # 流预算 ctx 测试缝（spec h7-budget-determinism）：8 调用点 AST 门 + 事件触发的 0b 出口
 go test ./internal/proxy/ -run 'TestStreamFailureH7|TestStreamBudget|TestTimeoutHealth|TestCommitStateForTruthTable' -count=1
 go test ./internal/proxy/ -run 'TestStreamFailureH7' -count=100
+# 通用上游拒绝观测（spec siwc-platform-input-normalization V7）：四车道 + 限频 + 指纹有界
+go test ./internal/proxy/ -run 'TestUpstreamRejectObserve' -count=1 -v
+# 平台面 generic-400 ⇒ 账号失效全链路（真实 PG；spec siwc-expired-token-refresh V5）
+TEST_DATABASE_URL=... go test ./internal/proxy/ -run TestSIWCPlatformGeneric400PG -count=1 -v
 # 上游失败面（spec upstream-failure-faces）：耗尽族 429 归因/冷却下限/两面连带 + 首帧守卫作用域
 go test ./internal/proxy/ -run 'TestStreamFailureQuotaCode|TestStreamFailureUncommittedQuotaStatus|TestStreamFailureExhaustionFace|TestSIWCFirstFrameGuardWiring|TestSIWCFirstFrameGuardCooldownFloor' -count=1
 # 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）

@@ -67,6 +67,14 @@ type Codex struct {
 	// 一张显式的在飞表。
 	usageFlightMu sync.Mutex
 	usageFlights  map[usageFlightKey]*usageFlight
+	// warnGate 判死 WARN 的**实例级**限频表（spec siwc-expired-token-refresh §3.2.3）：
+	// 键 = account_id，值 = 上次 WARN 的 UnixNano，按账号 1/min。挂实例而不是包级
+	// （S8 纪律：不新增跨实例共享的可变包级状态，与 usageSem 同款）；只在判死路径
+	// （非热路径）读写，只 WARN、不加计数器、无锁分配，不跨实例。
+	warnGate sync.Map // map[int64]int64
+	// warnNow 限频表的时间源（构造期 = time.Now）：判死路径非热，测试按实例推进
+	// 时间而不是 sleep（门禁：不准用 sleep 掩盖竞态/限频）。
+	warnNow func() time.Time
 }
 
 // (SetTransport setter deleted by hygiene: transport is a construction-time
@@ -207,8 +215,15 @@ type codexEntry struct {
 	// 回退是整请求重发、无法 exactly-once 回放已交付帧）。条目一旦发布，本字段只读
 	// （与 auth 同批定型，见 entryFor 的构造闭包）。
 	firstFrameGuard bool
-	expiresAt       atomic.Pointer[time.Time]
-	reported        atomic.Bool
+	// credType 构造**本条目**那版凭据的类型（`AccountCredential.CredentialType`）。
+	// 与 owner/auth 同版定型（`entryFor` 的构造闭包），发布后只读——它只服务一个
+	// 判据：平台面通用 400 判死时 WARN 的 `credential_type` 字段（spec
+	// siwc-expired-token-refresh §3.2.3）。条目按 `credSig`（rt/PAT/上游账号）复用，
+	// 而凭据类型同属一份快照的稳定字段：同签名复用不会把 siwc 与 codex-oauth 混在
+	// 一条目上（两者的 rt 材料必不相同），因此复用保留首建类型是安全的。
+	credType  credential.Type
+	expiresAt atomic.Pointer[time.Time]
+	reported  atomic.Bool
 	// usage 额度快照缓存（GetUsageSnapshot 5min TTL）+ 失败冷却起点
 	// （60s——gate Major 2）：重建（sig 变化）随新条目一并清除；usageErr 只存
 	// 分类哨兵（ErrAuthExpired/ErrUpstream/ErrUsageStale），不缓存错误体。
@@ -274,6 +289,7 @@ func NewCodex(failure FailureHandler, egressPool *egress.Pool, clients *ClientTa
 		}
 	}
 	return &Codex{
+		warnNow:       time.Now,
 		clients:       clients,
 		failure:       failure,
 		egress:        egressPool,
@@ -478,6 +494,9 @@ func (a *Codex) entryFor(cred *domain.AccountCredential) (*codexEntry, error) {
 		// owner 随条目一起定型（同一版凭据）：重建/复用都保持 owner 与 auth 同版，
 		// 请求准备只需读这个字段（见 Prepared）。
 		e.owner = CredOwner(cred)
+		// credType 与 auth 同版定型（唯一置位点）：判死 WARN 的 credential_type
+		// 只读它，不在事件路径上重新推导（§3.2.3）。
+		e.credType = cred.CredentialType
 		return a.buildAuth(cred, e)
 	})
 	if err != nil {
@@ -1379,7 +1398,8 @@ type credKey struct {
 // credSig 凭据签名（Auth 重建判定）：Auth 构造输入变了（管理面换 RT/PAT、改绑上游
 // 账号）→ 重建。**AT 不参与**：它是派生缓存，SDK 每次 refresh 都会换，入键会让
 // "token 轮转"退化成"每轮重建"；过期时刻同样不参与（构造时的初始 at 预置决策已经
-// 生效，过期 at 由 SDK 401 自愈轮转）。
+// 生效，过期 at 由 SDK 主动刷新（到期时刻 + 余量）覆盖，401 与平台面 generic-400
+// 只是兜底：两者都会在 SDK 内单飞刷新后重试一次）。
 func credSig(c *domain.AccountCredential) credKey {
 	return credKey{
 		oauthRefresh:   c.OAuthRefreshToken,
@@ -1459,12 +1479,78 @@ func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev, failureEpoch int64,
 	if !e.reported.CompareAndSwap(false, true) {
 		return
 	}
+	// 判死观测（spec siwc-expired-token-refresh §3.2.3）：CAS 胜者分支 = 判死路径
+	// （非热路径），只在这里打一条 WARN。本分支被 3 条 fatal 路径共用（SDK 判死
+	// 回调 / errors.As 补报 / WS 判死帧），判据按 Kind 枚举分流——401、RT 判死、
+	// 回调投递失败都不带 platform_generic_400 trigger。
+	a.warnPlatformGenericRevoked(e, fatal)
 	if a.clients.isCurrent(e) && a.failure != nil {
 		a.failure(CredentialFailure{AccountID: e.accountID, SourceRevision: srcRev, SourceFailureEpoch: failureEpoch, Cause: fatal})
 	}
 	if evict {
 		a.clients.evictIfCurrent(e)
 	}
+}
+
+// 平台面通用 400 判死的 WARN 面（spec siwc-expired-token-refresh §3.2.3）。文案与
+// `trigger` 值是**日志面契约**：测试用字面量断言（不从常量取，否则改文案时测试
+// 会跟着绿）。
+const (
+	platformGeneric400WarnMessage = "siwc credential permanently revoked by platform generic 400"
+	platformGeneric400Trigger     = "platform_generic_400"
+	// credentialWarnInterval 判死 WARN 的按账号最小间隔（1/min）。
+	credentialWarnInterval = time.Minute
+)
+
+// warnPlatformGenericRevoked 平台面 generic-400 判死 WARN 的**唯一实现**。
+//
+// 判据按 `Kind` 枚举分流（不解码 Code 字符串——码表/形状判据在 SDK）：
+// 只有 `*AuthPermanentlyRevokedError{Kind: PlatformGenericBadRequest}` 才打。
+// 该错误类型自带 `RefreshAttempted`，所以 `refresh_attempted` 是**实测值**：
+// 「被拒凭据已被别的请求替换、本次跳过刷新」时为 false，c3api 不硬编码 true。
+//
+// 字段：`account_id`、`credential_type`（条目定型值）、`expires_at`（未知写
+// null）、`refresh_attempted`、`expiry_unknown`、`trigger`。**不打**凭据/令牌
+// 文本、不打上游体（`Raw` 只走 err_logs 的 `rawJSONer` 渠道）。
+//
+// 限频按账号 1/min（实例级表，见 Codex.warnGate）：判死是终态，同账号重复上报
+// 没有新信息；不同账号各自计数。
+func (a *Codex) warnPlatformGenericRevoked(e *codexEntry, fatal error) {
+	if a == nil || a.log == nil || e == nil || fatal == nil {
+		return
+	}
+	var revoked *codexsdk.AuthPermanentlyRevokedError
+	if !errors.As(fatal, &revoked) || revoked == nil || revoked.Kind != codexsdk.PlatformGenericBadRequest {
+		return
+	}
+	if !a.credentialWarnAllowed(e.accountID) {
+		return
+	}
+	expiresAt := e.expiresAt.Load()
+	a.log.Warn(platformGeneric400WarnMessage,
+		logx.Int64("account_id", e.accountID),
+		logx.String("credential_type", string(e.credType)),
+		logx.Any("expires_at", expiresAt),
+		logx.Bool("refresh_attempted", revoked.RefreshAttempted),
+		logx.Bool("expiry_unknown", expiresAt == nil || expiresAt.IsZero()),
+		logx.String("trigger", platformGeneric400Trigger))
+}
+
+// credentialWarnAllowed 判死 WARN 的按账号限频门（1/min）。时间源走
+// `warnNow`（构造期 = time.Now；测试按实例推进时间，不用 sleep）。
+func (a *Codex) credentialWarnAllowed(accountID int64) bool {
+	now := time.Now
+	if a.warnNow != nil {
+		now = a.warnNow
+	}
+	ts := now().UnixNano()
+	if last, ok := a.warnGate.Load(accountID); ok {
+		if ts-last.(int64) < int64(credentialWarnInterval) {
+			return false
+		}
+	}
+	a.warnGate.Store(accountID, ts)
+	return true
 }
 
 // reportConfigFailure 构造失败的上报（如 oauth 缺 refresh_token）：这是**来源
