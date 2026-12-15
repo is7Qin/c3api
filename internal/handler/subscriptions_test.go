@@ -288,10 +288,11 @@ func TestSubscriptionAdminPlanValidation(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "enabled is required")
 
 	// 整体 `null`（不是一个 JSON 对象）⇒ 400：`json.Unmarshal(null, &struct)` 是 no-op，
-	// 不判就会当成"全零值入参"静默建出下架套餐。
+	// 不判就会当成"全零值入参"静默建出下架套餐。**每个** required 键都不存在 ⇒ 报的是
+	// 键清单里的第一个（`name`），而不是 `enabled`——文案随清单走，判据不变。
 	rec = h.do(t, http.MethodPost, "/api/admin/subscription-plans", "null")
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	require.Contains(t, rec.Body.String(), "enabled is required")
+	require.Contains(t, rec.Body.String(), "name is required")
 
 	// 分页参数非法 → 400（pageToQuery：page_size 上限 1000）
 	rec = h.do(t, http.MethodGet, "/api/admin/subscription-plans?page_size=1001", "")
@@ -922,4 +923,276 @@ func TestSubscriptionAdminInvalidPathID(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rec.Code, "%s %s: %s",
 			tc.method, tc.path, rec.Body.String())
 	}
+}
+
+// --- required 键的表驱动用例（每个写面：缺每个 required 键 ⇒ 400 且无副作用） ---
+
+// subJSON map → JSON 体。**结构体 marshal 表达不了"键缺席"**，逐字段校验的用例必须
+// 用 map 删键/置 null（`subPlanInputJSON` 是"合法请求体"的路径，两者别混）。
+func subJSON(t *testing.T, body map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	require.NoError(t, err)
+	return string(raw)
+}
+
+// subPlanBody 一份**合法**套餐 body 的 map 形式：10 个 required 键全在，两个可选列
+// （`description`/`group_id`）也在——删键用例因此只会删到被测的那个 required 键。
+func subPlanBody() map[string]any {
+	return map[string]any{
+		"name": "req-keys", "description": "test plan", "period_kind": "days",
+		"period_count": 30, "price_usd": 1, "allowance_usd": 0,
+		"renew_at_current_price": false, "concurrency_floor": 0, "grace_days": 3,
+		"enabled": true, "sort": 0, "group_id": nil,
+	}
+}
+
+// patchSubBody 一份合法改条款 body（七字段全量替换；`group_id: null` = 不授予组）。
+func patchSubBody() map[string]any {
+	return map[string]any{
+		"period_kind": "months", "period_count": 3, "price_usd": 30, "allowance_usd": 25,
+		"group_id": nil, "concurrency_floor": 4, "grace_days": 7,
+	}
+}
+
+// assertRequiredKeys 表驱动地跑「每个 required 键**缺席**」与「显式 `null`」两态，
+// 断言 400 `<key> is required` 并调用 after 验副作用（400 之后不许有任何写）。
+// 两态共用一条文案是刻意的：对 required 键而言"没给"才是问题（写面契约里 `null`
+// 不是"给零值"的意思）。`after` 每个用例都跑——"400 但没有写"与"400"同等重要。
+func assertRequiredKeys(t *testing.T, keys []string, valid func() map[string]any,
+	do func(body string) *httptest.ResponseRecorder, after func(t *testing.T, key string),
+) {
+	t.Helper()
+	for _, key := range keys {
+		mutations := []struct {
+			name   string
+			mutate func(map[string]any)
+		}{
+			{"键缺席", func(b map[string]any) { delete(b, key) }},
+			{"显式 null", func(b map[string]any) { b[key] = nil }},
+		}
+		for _, m := range mutations {
+			body := valid()
+			m.mutate(body)
+			rec := do(subJSON(t, body))
+			require.Equal(t, http.StatusBadRequest, rec.Code,
+				"%s：%s 必须 400: %s", m.name, key, rec.Body.String())
+			require.Contains(t, rec.Body.String(), key+" is required", "%s：%s", m.name, key)
+			after(t, key)
+		}
+	}
+}
+
+// planDetail 读套餐详情（400 之后"一列没改"的证据）。
+func (h *subAdminHarness) planDetail(t *testing.T, id int64) SubscriptionPlan {
+	t.Helper()
+	rec := h.do(t, http.MethodGet, fmt.Sprintf("/api/admin/subscription-plans/%d", id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var plan SubscriptionPlan
+	decodeInto(t, rec, &plan)
+	return plan
+}
+
+// planTotal 套餐总数（400 之后"没有建出来"的证据）。
+func (h *subAdminHarness) planTotal(t *testing.T) int64 {
+	t.Helper()
+	rec := h.do(t, http.MethodGet, "/api/admin/subscription-plans", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var list SubscriptionPlanList
+	decodeInto(t, rec, &list)
+	return list.Total
+}
+
+// subDetail 读订阅详情（400 之后"条款没改"的证据）。
+func (h *subAdminHarness) subDetail(t *testing.T, id int64) Subscription {
+	t.Helper()
+	rec := h.do(t, http.MethodGet, fmt.Sprintf("/api/admin/subscriptions/%d", id), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var detail SubscriptionDetail
+	decodeInto(t, rec, &detail)
+	return detail.Subscription
+}
+
+// subTotal 订阅总数（400 之后"没有建出来"的证据）。
+func (h *subAdminHarness) subTotal(t *testing.T) int64 {
+	t.Helper()
+	rec := h.do(t, http.MethodGet, "/api/admin/subscriptions", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var list SubscriptionList
+	decodeInto(t, rec, &list)
+	return list.Total
+}
+
+// TestSubscriptionAdminPlanRequiredKeys POST/PUT 套餐的 **10 个 required 键**：逐个
+// 「键缺席」与「显式 `null`」都必须 400 `<key> is required`。只断了 400 是不够的
+// ——`period_count`/`price_usd` 等的零值本来就会被 service 拒，而
+// `renew_at_current_price`/`sort`/`enabled` 的零值是**合法**的（正是它们需要本层拦）。
+// 故每条都断言文案，并在 400 之后验副作用（POST：一个套餐都没建出来；PUT：存量套餐
+// 一列没改）。
+func TestSubscriptionAdminPlanRequiredKeys(t *testing.T) {
+	h := newSubAdminHarness(t)
+
+	post := func(body string) *httptest.ResponseRecorder {
+		return h.do(t, http.MethodPost, "/api/admin/subscription-plans", body)
+	}
+	assertRequiredKeys(t, subscriptionPlanRequiredKeys, subPlanBody, post,
+		func(t *testing.T, key string) {
+			require.Zero(t, h.planTotal(t), "400 之后不得建出套餐（%s）", key)
+		})
+
+	// 显式零值仍然合法——那是真实意图（先建后上架 / 不改并发 / 不排序 / 这一期不授信），
+	// 本层只拒"没给"；`description: ""` 与可选列 `group_id: null` 同样合法。
+	zero := subPlanBody()
+	zero["enabled"] = false
+	zero["renew_at_current_price"] = false
+	zero["sort"] = 0
+	zero["concurrency_floor"] = 0
+	zero["allowance_usd"] = 0
+	zero["description"] = ""
+	rec := post(subJSON(t, zero))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var created SubscriptionPlan
+	decodeInto(t, rec, &created)
+	require.False(t, created.Enabled)
+	require.Nil(t, created.GroupId)
+	require.Zero(t, created.Sort)
+
+	// `name: ""` 在**本层合法**（空串是"给了个空名字"，不是"没给"）：由 service 判
+	// ⇒ 400，且拒绝者是 service（`plan name is required`）而不是本层——本层的文案是
+	// `<key> is required`，不做业务判定。
+	blank := subPlanBody()
+	blank["name"] = ""
+	rec = post(subJSON(t, blank))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "plan name is required")
+
+	// PUT 走同一份键清单：整体替换不许"漏一个字段就静默改"，400 后存量套餐一列没改。
+	existing := h.createPlan(t, subPlanInput("pinned", 10, 5))
+	before := h.planDetail(t, existing.Id)
+	put := func(body string) *httptest.ResponseRecorder {
+		return h.do(t, http.MethodPut,
+			fmt.Sprintf("/api/admin/subscription-plans/%d", existing.Id), body)
+	}
+	assertRequiredKeys(t, subscriptionPlanRequiredKeys, subPlanBody, put,
+		func(t *testing.T, key string) {
+			after := h.planDetail(t, existing.Id)
+			require.Equal(t, before.Name, after.Name, "400 之后名字被改（%s）", key)
+			require.Equal(t, before.PriceUsd, after.PriceUsd, "400 之后价格被改（%s）", key)
+			require.Equal(t, before.PeriodCount, after.PeriodCount, "400 之后周期被改（%s）", key)
+			require.Equal(t, before.Sort, after.Sort, "400 之后排序被改（%s）", key)
+			require.Equal(t, before.Enabled, after.Enabled, "400 之后启停被改（%s）", key)
+		})
+}
+
+// TestSubscriptionAdminPatchSubscriptionRequiredKeys 七字段全量替换：**6 个标量**必须
+// 「在场且不是显式 `null`」，`group_id` **键必须在场**但显式 `null` 合法（= 不授予组，
+// 是契约里 required + nullable 的字段）。
+func TestSubscriptionAdminPatchSubscriptionRequiredKeys(t *testing.T) {
+	h := newSubAdminHarness(t)
+	plan := h.createPlan(t, subPlanInput("basic", 10, 10))
+	u := h.createUser(t, "patch-required@example.com", 0)
+	sub := h.createSub(t, u.ID, plan.Id, time.Now().UTC().Add(-time.Minute))
+	before := h.subDetail(t, sub.Id)
+
+	patch := func(body string) *httptest.ResponseRecorder {
+		return h.do(t, http.MethodPatch, fmt.Sprintf("/api/admin/subscriptions/%d", sub.Id), body)
+	}
+	assertRequiredKeys(t, patchSubscriptionRequiredKeys, patchSubBody, patch,
+		func(t *testing.T, key string) {
+			got := h.subDetail(t, sub.Id)
+			require.Equal(t, before.PriceUsd, got.PriceUsd, "400 之后价格被改（%s）", key)
+			require.Equal(t, before.PeriodCount, got.PeriodCount, "400 之后周期被改（%s）", key)
+			require.Equal(t, before.GraceDays, got.GraceDays, "400 之后 grace_days 被改（%s）", key)
+			require.Equal(t, before.AllowanceUsd, got.AllowanceUsd, "400 之后授信被改（%s）", key)
+		})
+
+	// `group_id` 键缺席 ⇒ 400（整体替换语义下"缺席"会被静默当成"清空组"）
+	missing := patchSubBody()
+	delete(missing, "group_id")
+	rec := patch(subJSON(t, missing))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "group_id is required")
+	require.Nil(t, h.subDetail(t, sub.Id).GroupId)
+
+	// 显式 `group_id: null` 合法 ⇒ 200 且组为 null（"不授予组"是真实意图）
+	rec = patch(subJSON(t, patchSubBody()))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var updated Subscription
+	decodeInto(t, rec, &updated)
+	require.Nil(t, updated.GroupId)
+	require.Equal(t, 3, updated.PeriodCount)
+	require.Equal(t, 30.0, updated.PriceUsd)
+}
+
+// TestSubscriptionAdminCreateSubscriptionRequiredKeys `POST /subscriptions` 的
+// `user_id`/`plan_id`/`starts_at` 三个 required 键：缺席/显式 `null` ⇒ 400，且**不留
+// 订阅行**；`starts_at` 键在场但值为零时刻由 `IsZero` 守卫拦下（同一条文案）。
+func TestSubscriptionAdminCreateSubscriptionRequiredKeys(t *testing.T) {
+	h := newSubAdminHarness(t)
+	plan := h.createPlan(t, subPlanInput("basic", 10, 10))
+	u := h.createUser(t, "create-required@example.com", 0)
+	// 合法 body 用**未来**时刻：即使校验漏了也不会立刻发一期授信，副作用仍可辨
+	// （订阅行存在与否）。
+	valid := func() map[string]any {
+		return map[string]any{
+			"user_id": u.ID, "plan_id": plan.Id,
+			"starts_at":  time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
+			"auto_renew": false,
+		}
+	}
+	post := func(body string) *httptest.ResponseRecorder {
+		return h.do(t, http.MethodPost, "/api/admin/subscriptions", body)
+	}
+	assertRequiredKeys(t, postSubscriptionsRequiredKeys, valid, post,
+		func(t *testing.T, key string) {
+			require.Zero(t, h.subTotal(t), "400 之后不得建出订阅（%s）", key)
+		})
+
+	// 键在场但是零时刻（`0001-01-01T00:00:00Z`）⇒ 400 `starts_at is required`：
+	// 零值兜底会把"计划下月开通"静默变成"现在就开通并发一期授信"。
+	zeroTime := valid()
+	zeroTime["starts_at"] = "0001-01-01T00:00:00Z"
+	rec := post(subJSON(t, zeroTime))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "starts_at is required")
+	require.Zero(t, h.subTotal(t))
+
+	// `user_id: 0` 在本层合法（"给了个 0"）：由 service 判 ⇒ 400，文案不是本层的。
+	zeroUser := valid()
+	zeroUser["user_id"] = 0
+	rec = post(subJSON(t, zeroUser))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.NotContains(t, rec.Body.String(), "user_id is required")
+	require.Zero(t, h.subTotal(t))
+}
+
+// TestSubscriptionAdminChangeRequiredKeys `POST /subscriptions/{id}/change` 的
+// `target_plan_id`：缺席/显式 `null` ⇒ 400，且**订阅仍挂在原套餐上**。
+func TestSubscriptionAdminChangeRequiredKeys(t *testing.T) {
+	h := newSubAdminHarness(t)
+	cheap := h.createPlan(t, subPlanInput("cheap", 10, 10))
+	pricey := h.createPlan(t, subPlanInput("pricey", 40, 40))
+	u := h.createUser(t, "change-required@example.com", 100*domain.MoneyUnitsPerUSD)
+	sub := h.createSub(t, u.ID, cheap.Id, time.Now().UTC().Add(-time.Minute))
+
+	change := func(body string) *httptest.ResponseRecorder {
+		return h.do(t, http.MethodPost,
+			fmt.Sprintf("/api/admin/subscriptions/%d/change", sub.Id), body)
+	}
+	valid := func() map[string]any { return map[string]any{"target_plan_id": pricey.Id} }
+	assertRequiredKeys(t, postSubscriptionChangeRequiredKeys, valid, change,
+		func(t *testing.T, key string) {
+			got := h.subDetail(t, sub.Id)
+			require.Equal(t, cheap.Id, got.PlanId, "400 之后订阅被换了套餐（%s）", key)
+			require.Equal(t, 10.0, got.PriceUsd, "400 之后条款被改（%s）", key)
+		})
+
+	// `target_plan_id: 0` 在本层合法（"给了个 0"）：service 找不到套餐 ⇒ 404，
+	// 而"没给"是本层的 400——两种"没有目标"必须可区分。
+	zeroTarget := valid()
+	zeroTarget["target_plan_id"] = 0
+	rec := change(subJSON(t, zeroTarget))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.NotContains(t, rec.Body.String(), "target_plan_id is required")
+	require.Equal(t, cheap.Id, h.subDetail(t, sub.Id).PlanId)
 }

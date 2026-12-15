@@ -209,3 +209,63 @@ func TestDecodeRequiredScalar(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeRequiredKeys 两级 required 判据：`nonNull` 键必须「在场且不是显式 null」
+// （= `DecodeRequiredScalar` 的语义），`nullable` 键必须「在场」但显式 null 合法
+// （契约里 required + `nullable: true` 的字段，如 `PatchSubscriptionRequest.group_id`
+// ——"不授予组"只能用 null 表达，键缺席才是"没给"）。两级共用同一条 400 文案。
+func TestDecodeRequiredKeys(t *testing.T) {
+	type payload struct {
+		Kind    string `json:"kind"`
+		GroupID *int64 `json:"group_id"`
+	}
+	cases := []struct {
+		name       string
+		body       string
+		wantOK     bool
+		wantGroup  bool // group_id 解出来后是 nil（只有 wantOK 时才看）
+		wantBody   string
+		wantStatus int
+	}{
+		{"两级都在场", `{"kind":"days","group_id":3}`, true, false, "", 0},
+		{"可空键显式 null 合法", `{"kind":"days","group_id":null}`, true, true, "", 0},
+		{"nonNull 键缺席", `{"group_id":null}`, false, false, "kind is required", http.StatusBadRequest},
+		{"nonNull 键显式 null 与缺席同罪", `{"kind":null,"group_id":1}`, false, false, "kind is required", http.StatusBadRequest},
+		{"可空键缺席", `{"kind":"days"}`, false, false, "group_id is required", http.StatusBadRequest},
+		{"整体 null", `null`, false, false, "kind is required", http.StatusBadRequest},
+		{"类型不对", `{"kind":1,"group_id":null}`, false, false, "invalid json", http.StatusBadRequest},
+		{"未知字段", `{"kind":"days","group_id":null,"x":1}`, false, false, "invalid json", http.StatusBadRequest},
+		{"尾随数据", `{"kind":"days","group_id":null}{}`, false, false, "invalid json", http.StatusBadRequest},
+		{"非对象", `[{"kind":"days"}]`, false, false, "invalid json", http.StatusBadRequest},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(c.body))
+			got, ok := DecodeRequiredKeys[payload](rec, req, []string{"kind"}, []string{"group_id"})
+			require.Equal(t, c.wantOK, ok)
+			if c.wantOK {
+				require.Equal(t, strings.Contains(c.body, ":3"), got.GroupID != nil)
+				require.Equal(t, c.wantGroup, got.GroupID == nil)
+				return
+			}
+			require.Equal(t, c.wantStatus, rec.Code)
+			require.Contains(t, rec.Body.String(), c.wantBody)
+		})
+	}
+
+	// `DecodeRequiredScalar` 是 `nullable=nil` 的包装：同一个 body 换成它，可空键缺席
+	// 也放行（差别只在那一个 loop——实现只有一份）。
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"kind":"days"}`))
+	got, ok := DecodeRequiredScalar[payload](rec, req, "kind")
+	require.True(t, ok, rec.Body.String())
+	require.Equal(t, "days", got.Kind)
+
+	// nonNull 先于 nullable 求值 ⇒ 多个键同时缺失时文案稳定落在 nonNull 的第一个。
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
+	_, ok = DecodeRequiredKeys[payload](rec, req, []string{"kind"}, []string{"group_id"})
+	require.False(t, ok)
+	require.Contains(t, rec.Body.String(), "kind is required")
+}

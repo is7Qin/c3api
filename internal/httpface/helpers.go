@@ -127,27 +127,69 @@ func DecodeRaw(r *http.Request) ([]byte, error) {
 // 两者共用一条 400 文案。整体 body 为 `null`（顶层不是对象）同样落到这里——键当然不
 // 存在 ⇒ 400，不会退化成"全零值入参"。
 //
+// 唯一的例外是契约里 `required` **且** `nullable: true` 的键：那种键只要求在场，显式
+// `null` 合法（"不授予组"这类值只能用 null 表达）——走 `DecodeRequiredKeys` 的
+// nullable 那一级，本函数不适用。
+//
 // 判据只能看原始键值（`HasNonNullJSONKey`），故先 `DecodeRaw` 再看键，最后才走严格
-// 结构校验（`Decode` 读 `DecodeRaw` 已恢复的 body，不二次读网络流）。调用方：管理面
-// `PostSubscriptionPlans`/`PutSubscriptionPlan`（`enabled`）、`PatchSubscriptionCycle`
-// （`granted_amount_usd`）、用户面 `PostUserSubscriptionAutoRenew`（`enabled`）。
+// 结构校验（`Decode` 读 `DecodeRaw` 已恢复的 body，不二次读网络流）。
+//
+// 本函数是 `DecodeRequiredKeys` 的「全部键都必须有真值」形态（`nullable` 为空）；需要
+// 「键必须在场但显式 `null` 合法」时用 `DecodeRequiredKeys`。
 func DecodeRequiredScalar[T any](w http.ResponseWriter, r *http.Request, keys ...string) (T, bool) {
+	return DecodeRequiredKeys[T](w, r, keys, nil)
+}
+
+// DecodeRequiredKeys 是 required 键判据的**完整形态**（判据只有这一份实现，
+// `DecodeRequiredScalar` 是它的 `nullable=nil` 包装）。契约里 `required` 数组的每个键
+// 按 `nullable` 分成两级：
+//
+//   - nonNull：键必须在场，且值不是显式 `null`（"必须给真值"）；
+//   - nullable：键必须在场，但显式 `null` **合法**——契约里同时是 `required` 与
+//     `nullable: true` 的字段（如 `PatchSubscriptionRequest.group_id`："不授予组"只能
+//     用 `null` 表达，而键缺席是"没给"，在整体替换语义下会被静默当成零值）。
+//
+// 两级都不满足时回同一条 400 `<key> is required`：对 required 键而言"没给键"才是
+// 问题，「`null` 算不算给值」由键所在的那一级决定。两级都先判原始键值
+// （`HasJSONKey`/`HasNonNullJSONKey`），再走严格 `Decode`（`DecodeRaw` 已恢复 body）。
+// `nonNull` 先于 `nullable` 求值 ⇒ 多个键同时缺失时，文案稳定落在 `nonNull` 的第一个
+// 缺失键上。
+func DecodeRequiredKeys[T any](w http.ResponseWriter, r *http.Request, nonNull, nullable []string) (T, bool) {
 	var in T
 	body, err := DecodeRaw(r)
 	if err != nil {
 		WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return in, false
 	}
-	for _, key := range keys {
-		// 键缺席与显式 `null` 同一文案：对"必填标量"而言两者都是"没给"，
+	// 一个键一个判据：`allowNull` 决定用哪条原始键判据（`HasJSONKey` 含显式 null，
+	// `HasNonNullJSONKey` 不含）——两条判据的语义差别在这里被**一次**消费掉。
+	require := func(key string, allowNull bool) bool {
+		var present bool
+		var checkErr error
+		if allowNull {
+			present, checkErr = HasJSONKey(body, key)
+		} else {
+			present, checkErr = HasNonNullJSONKey(body, key)
+		}
+		if checkErr != nil {
+			WriteErr(w, http.StatusBadRequest, "invalid json: "+checkErr.Error())
+			return false
+		}
+		// 键缺席与显式 `null` 同一文案：对"必填键"而言两者都是"没给"，
 		// 分文案只会让调用方以为 `null` 有独立语义。
-		ok, err := HasNonNullJSONKey(body, key)
-		if err != nil {
-			WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		if !present {
+			WriteErr(w, http.StatusBadRequest, key+" is required")
+			return false
+		}
+		return true
+	}
+	for _, key := range nonNull {
+		if !require(key, false) {
 			return in, false
 		}
-		if !ok {
-			WriteErr(w, http.StatusBadRequest, key+" is required")
+	}
+	for _, key := range nullable {
+		if !require(key, true) {
 			return in, false
 		}
 	}

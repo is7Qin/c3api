@@ -530,3 +530,46 @@ func TestPaymentSubjectPrefixByOrderKind(t *testing.T) {
 	require.Contains(t, sub.PayUrl, "name=Subscription_", "订阅单主题带订阅前缀")
 	require.NotContains(t, sub.PayUrl, "name=Balance_topup_")
 }
+
+// TestUserSubscriptionCheckoutRequiredKeys `plan_id`/`pay_type` 必须有真值：键缺席与
+// 显式 `null` 都 400 `<key> is required`，且**不建 pending 订阅行**（校验在任何写之前）。
+//
+// 键清单在用户面生成包（`user.PostUserSubscriptionCheckoutRequest.required`），但
+// handler 侧的键清单一如管理面是具名变量——本用例在根包，跨包取不到那个未导出变量，
+// 故这里按契约手抄一份；两者与契约的一致性由 `internal/handler/user` 的
+// `TestSubscriptionRequiredKeysMatchOpenAPI` 把守。
+func TestUserSubscriptionCheckoutRequiredKeys(t *testing.T) {
+	p := newPaymentHarness(t)
+	_, err := p.svc.UpdateSetting(t.Context(), domain.SettingSubscriptionEnabled, "true")
+	require.NoError(t, err)
+	plan, err := p.svc.CreateSubscriptionPlan(t.Context(), subServicePlanInput("basic", 5, 5, true))
+	require.NoError(t, err)
+
+	valid := func() map[string]any {
+		return map[string]any{"plan_id": plan.ID, "pay_type": epay.PayTypeAlipay}
+	}
+	checkout := func(body string) *httptest.ResponseRecorder {
+		return p.do(p.user, http.MethodPost, "/api/user/subscriptions/checkout", body, p.token)
+	}
+	assertRequiredKeys(t, []string{"plan_id", "pay_type"}, valid, checkout,
+		func(t *testing.T, key string) {
+			require.Empty(t, p.store.subs, "400 之后不得建出 pending 订阅行（%s）", key)
+		})
+
+	// 显式 `pay_type: ""` 在**本层合法**（空串是"给了个空渠道名"）：由 service 判未知
+	// 渠道 ⇒ 400，且不建行。
+	blankPay := valid()
+	blankPay["pay_type"] = ""
+	rec := checkout(subJSON(t, blankPay))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "unknown pay_type")
+	require.Empty(t, p.store.subs, "service 拒绝时同样不得留下 pending 行")
+
+	// 显式 `plan_id: 0` 同理（"给了个 0"）：service 找不到套餐 ⇒ 404，而不是本层的 400。
+	zeroPlan := valid()
+	zeroPlan["plan_id"] = 0
+	rec = checkout(subJSON(t, zeroPlan))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.NotContains(t, rec.Body.String(), "plan_id is required")
+	require.Empty(t, p.store.subs)
+}

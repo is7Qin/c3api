@@ -91,6 +91,32 @@ func paymentDisabledErr() error {
 	return fmt.Errorf("%w: payment disabled (%s)", service.ErrUnavailable, domain.SettingPaymentEnabled)
 }
 
+// --- 请求体解码：required 键的「在场」判据 ---
+//
+// 两个写面的 body 都只有 required 键，而 schema 的 `required` **不是运行时校验**
+// （严格解码只拒未知键）：bool/number/string 的「键缺席」「显式 `null`」「显式零值」
+// 解码到结构体后**无法区分** ⇒ 漏一个键就被零值静默接受。判据唯一实现在
+// `httpface`（`DecodeRequiredScalar`/`DecodeRequiredKeys`），本包不再自建副本。
+//
+// 键清单是**具名变量**并与 `openapi/openapi.yaml` 的 `required` 逐字对应：
+// `internal/handler/user/subscriptions_contract_test.go` 机械比对，契约加字段而这里
+// 漏判即红。
+var (
+	// PostUserSubscriptionCheckoutRequest.required。
+	postUserSubscriptionCheckoutRequiredKeys = []string{"plan_id", "pay_type"}
+
+	// PostUserSubscriptionAutoRenewRequest.required。
+	postUserSubscriptionAutoRenewRequiredKeys = []string{"enabled"}
+)
+
+// decodePostUserSubscriptionCheckoutRequest 下单体：`plan_id`/`pay_type` 必须有真值。
+// `pay_type: ""` 在本层**合法**（空串是"给了个空渠道名"，由 service 判未知渠道 ⇒ 400），
+// 本层只拒「没给」（键缺席 / 显式 `null`）。
+func decodePostUserSubscriptionCheckoutRequest(w http.ResponseWriter, r *http.Request) (PostUserSubscriptionCheckoutRequest, bool) {
+	return httpface.DecodeRequiredScalar[PostUserSubscriptionCheckoutRequest](w, r,
+		postUserSubscriptionCheckoutRequiredKeys...)
+}
+
 // GetUserSubscriptionPlans 可售套餐（service 收口：只 enabled 且未软删；订阅总开关
 // 关闭 ⇒ 503 `subscription.enabled`）。分页沿用用户面 `pageToQuery`（上限 100）。
 func (h *UserAPI) GetUserSubscriptionPlans(w http.ResponseWriter, r *http.Request, params GetUserSubscriptionPlansParams) {
@@ -160,6 +186,10 @@ func (h *UserAPI) GetUserSubscriptions(w http.ResponseWriter, r *http.Request, p
 // 订阅订单，然后签 pay_url）。响应与充值单 `CreateOrderResponse` 同形 + 订阅行 id：
 // 三个金额/汇率字段保持 string（`FormatUSDFromMilli`/`FormatMinor`/`FormatRateMicro`），
 // 订阅侧的 USD number 字段**不混入**这个响应。
+//
+// `plan_id`/`pay_type` 都是 required（`decodePostUserSubscriptionCheckoutRequest` 判
+// 「键在场且不是显式 `null`」）：缺席的 `plan_id` 会被零值兜成 `0`，service 只会回一条
+// 误导性的 404（"套餐不可用"），而答案是"你没给"。
 func (h *UserAPI) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Request) {
 	// 销售面看**支付总开关**（F16：开关管"能不能卖"，不管"能不能结算"）。D2a 的
 	// `CheckoutSubscription` 只判订阅总开关，不判 `payment.enabled`：若本层不拦，
@@ -169,9 +199,8 @@ func (h *UserAPI) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Re
 		httpface.WriteServiceErr(w, paymentDisabledErr())
 		return
 	}
-	var in PostUserSubscriptionCheckoutRequest
-	if err := httpface.Decode(r, &in); err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+	in, ok := decodePostUserSubscriptionCheckoutRequest(w, r)
+	if !ok {
 		return
 	}
 	res, err := h.svc.CheckoutSubscription(r.Context(), currentUserID(r), service.SubscriptionCheckoutInput{
@@ -216,7 +245,8 @@ func (h *UserAPI) PostUserSubscriptionAutoRenew(w http.ResponseWriter, r *http.R
 		httpface.WriteServiceErr(w, subscriptionDisabledErr())
 		return
 	}
-	in, ok := httpface.DecodeRequiredScalar[PostUserSubscriptionAutoRenewRequest](w, r, "enabled")
+	in, ok := httpface.DecodeRequiredScalar[PostUserSubscriptionAutoRenewRequest](w, r,
+		postUserSubscriptionAutoRenewRequiredKeys...)
 	if !ok {
 		return
 	}

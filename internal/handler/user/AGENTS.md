@@ -47,12 +47,20 @@
   （重新拼装 = 第二份 cycles/grant 聚合，必然与详情面分叉）。
 - **`auto-renew` 写后重读**：`SetSubscriptionAutoRenew` 的返回行没有周期历史与授信余额，
   直接下发会让同一个 `UserSubscription` 类型随端点变形 ⇒ 写完再 `GetSubscription` 组装一次。
-- **`auto-renew` 的 `enabled` 必须「在场且不是显式 `null`」**（`httpface.DecodeRequiredScalar`，
-  与管理面同一份判据）：生成类型是 `bool`，键缺席 / 显式 `null` / 显式 `false` 解码后无法区分
-  （`json.Unmarshal(null, &bool)` 是静默 no-op）⇒ 少写一个字段或写 `null` 会把**已开**的自动
-  续费静默关掉（200 + 一条 `auto_renew_off`，用户下次到期就不再续订）。缺键 / `null` / 整体
-  `null` ⇒ **400 `enabled is required`**，且在任何写之前（不留事件、不改行）；显式 `false`/`true`
-  仍合法。
+- **每个用户面写面的 required 键都要判「在场」**（`httpface.DecodeRequiredScalar[T]`，与管理面
+  同一份判据；键清单是同文件顶部的具名变量 `postUserSubscriptionCheckoutRequiredKeys`（2）与
+  `postUserSubscriptionAutoRenewRequiredKeys`（1））：
+  - `auto-renew` 的 `enabled`：生成类型是 `bool`，键缺席 / 显式 `null` / 显式 `false` 解码后无法
+    区分（`json.Unmarshal(null, &bool)` 是静默 no-op）⇒ 少写一个字段或写 `null` 会把**已开**的
+    自动续费静默关掉（200 + 一条 `auto_renew_off`，用户下次到期就不再续订）。缺键 / `null` /
+    整体 `null` ⇒ **400 `enabled is required`**，且在任何写之前（不留事件、不改行）；显式
+    `false`/`true` 仍合法。
+  - `checkout` 的 `plan_id`/`pay_type`：缺键 / `null` ⇒ **400 `<key> is required`，且不建 pending
+    订阅行**（拦截在任何写之前）。显式 `plan_id: 0` 是"给了个 0"（service 找不到套餐 ⇒ 404），
+    显式 `pay_type: ""` 是"给了个空渠道名"（service 判未知渠道 ⇒ 400）——本层只拒"没给"。
+  - 清单与契约的漂移是机械门禁：`subscriptions_contract_test.go` 的
+    `TestSubscriptionRequiredKeysMatchOpenAPI` 解析 `openapi/openapi.yaml` 的 `required` 与上面
+    两个变量逐字比对（本包不 import `internal/handler`，故自带一份极小的只读解析）。
 - **checkout 响应是 `CreateOrderResponse` 同形 + `subscription_id`**：`amount_usd`/
   `pay_amount`/`rate` 保持 **string**（`FormatUSDFromMilli`/`FormatMinor`/`FormatRateMicro`），
   订阅侧的 USD `number` 字段不混入该响应。
@@ -79,7 +87,9 @@
   （`?page=MaxInt64` 不 panic）、checkout 形状/未知 plan 404/两条 503 文案、
   auto-renew 写后重读、`subscription.enabled` 闸门与 required `enabled`
   （`{}`/`{"enabled":null}`/整体 `null` ⇒ 400 且**行与事件都没动**；显式 `false`/`true` ⇒ 200
-  并各写一条 `auto_renew_off`/`auto_renew_on`））。
+  并各写一条 `auto_renew_off`/`auto_renew_on`）、checkout 的两个 required 键
+  （`TestUserSubscriptionCheckoutRequiredKeys`：缺键/`null` ⇒ 400 且 `store.subs` 为空）。
+  契约对齐门禁在本包的 `subscriptions_contract_test.go`。
 
 ## 不变量
 

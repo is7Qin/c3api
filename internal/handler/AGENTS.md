@@ -201,22 +201,37 @@ tag `subscriptions`（**相对路径** ⇒ 根包 + `BaseURL=/api/admin`，admin
   `user_id/status/created_from/created_to` 四轴。要按套餐过滤属报表面（F 切片），别在 handler
   加一个 service 不认识的字段来"看起来支持"。
 - **`POST /subscriptions` 的 `starts_at` 必填**：它是锚点（`period_start = B_0 = starts_at`）。
-  schema 的 `required` 不是运行时校验（严格解码只拒未知键），故 handler 显式判零值 →
-  400 `starts_at is required`。**不得**默认 now：那会把"下月开通"静默变成"今天发一期授信"。
-- **`required` 的标量要判「键在场且不是 `null`」**：唯一的辅助是泛型
-  `httpface.DecodeRequiredScalar[T]`（`internal/httpface/helpers.go`：`DecodeRaw` 看原始键 +
-  `HasNonNullJSONKey` 判非 `null`，再走严格 `Decode`）。**用户面与管理面共用同一份**（用户面
-  `PostUserSubscriptionAutoRenew` 的 `enabled` 是同一个坑，别再在两个包各写一份）；
-  本包的三个调用点：`PostSubscriptionPlans`/`PutSubscriptionPlan`（`enabled`）与
-  `PatchSubscriptionCycle`（`granted_amount_usd`）。这三个**键缺席、显式 `null` 与零值解码后
-  都无法区分**（`json.Unmarshal(null, &bool/number)` 是静默 no-op）⇒ 少写一个字段或写 `null`
-  会把套餐静默建成下架（用户面目录看不见）、把本期授信静默清零（却回 200）、把**已开**的自动
-  续费静默关掉（用户面 `auto-renew` 回 200 并写一条 `auto_renew_off`）。显式 `false`/`0` 仍然合法
-  （"先建后上架"/"这一期不给授信"/"不再续订"是真实意图）；**显式 `null` 与键缺席同一文案**
-  （`<key> is required`），整体 body 为 `null` 也落到同一条 400。别用"默认值兜底"绕过——那等于
-  替运营改语义；也别把判据退回 `httpface.HasJSONKey`（它**含**显式 null，只适合"出现即拒"的面）。
+  schema 的 `required` 不是运行时校验（严格解码只拒未知键），故 handler 先判键在场、再显式判
+  零值 → 400 `starts_at is required`（键缺席 / 显式 `null` / `0001-01-01T00:00:00Z` 三种同一条
+  文案）。**不得**默认 now：那会把"下月开通"静默变成"今天发一期授信"。
+- **每个写面的 required 键都要判「在场」——清单是具名变量，别散在调用点**：本包 6 个写面
+  （`POST`/`PUT` 套餐、`PATCH` 条款、`POST` 开通、`PATCH` 本期额度、`POST` 升级）各有一个
+  `decodeXxx` 函数，键清单是同文件顶部的 `*RequiredKeys` 变量：
+  `subscriptionPlanRequiredKeys`（10）、`patchSubscriptionRequiredKeys`（6）+
+  `patchSubscriptionNullableKeys`（`group_id`）、`postSubscriptionsRequiredKeys`（3）、
+  `patchSubscriptionCycleRequiredKeys`（1）、`postSubscriptionChangeRequiredKeys`（1）。
+  判据唯一实现在 `httpface`：`DecodeRequiredScalar[T]`（全部键必须「在场且不是显式 `null`」）
+  与 `DecodeRequiredKeys[T]`（多一级 nullable：键必须在场、显式 `null` 合法，用于契约里
+  `required` + `nullable: true` 的 `group_id`）。**用户面共用同一份**（别再在两个包各写一份）；
+  退回 `httpface.HasJSONKey` 做必填判据会放行 `{"enabled":null}`（它**含**显式 null，只适合
+  "出现即拒"的面）。
+  为什么必须判：bool/number/string 的**键缺席、显式 `null` 与零值解码后都无法区分**
+  （`json.Unmarshal(null, &bool/number)` 是静默 no-op）⇒ 少写一个字段或写 `null` 会把套餐静默
+  建成下架（用户面目录看不见）、把 D6 定价基础/排序/grace 静默改成零、把本期授信静默清零
+  （却回 200）、把**已开**的自动续费静默关掉（用户面 `auto-renew` 回 200 并写一条
+  `auto_renew_off`）、把"下月开通"静默变成"今天发一期授信"、把改条款静默变成"清空组"。
+  显式零值（`false`/`0`/`""`）仍然合法——那是真实意图（"先建后上架"/"这一期不给授信"/"不再
+  续订"）；`name`/`pay_type` 的空串由 service 判（本层只拒"没给"）。整体 body 为 `null` 也落
+  到同一条 400。别用"默认值兜底"绕过——那等于替运营改语义。
+  **清单与契约的漂移是机械门禁**：`subscription_contract_test.go` 的
+  `TestSubscriptionRequiredKeysMatchOpenAPI` 直接解析 `openapi/openapi.yaml` 的 `required`
+  与这些变量逐字比对（契约新增 required 字段而这里漏判 ⇒ 红；把可选字段误设成必填 ⇒ 同样红）。
+  契约改 required 时的动作只有一个：改契约 → 改这里那组变量（顺序按契约写，"多个键同时缺失
+  报哪个"由它决定）→ 跑门禁。
 - **`PatchSubscription` 是七字段全量替换**：service 逐字段赋值（缺席即零值）⇒ 契约把七个字段
-  都标 `required`。缺 `period_kind` 会直接 400（词表校验），不会"保持不变"。
+  都标 `required`，本层逐键判在场（6 个标量非 `null` + `group_id` 键必须在场、显式 `null` 合法）。
+  缺 `period_kind` 在本层就是 400 `period_kind is required`，不会"保持不变"，也不会退化成
+  service 的词表错误。
 - **`PatchSubscriptionCycle` 的路径段是 `n`（cycle_index）**，body 是 `granted_amount_usd`
   （USD → 单位）；只改本期，下一期回到套餐值。槽号 **`< 0` ⇒ 400**
   （`validCycleIndex`）：交给 service 只会得到一条误导性的 409（"这一格没有未收口周期"），

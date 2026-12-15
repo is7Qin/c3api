@@ -61,6 +61,77 @@ func validCycleIndex(w http.ResponseWriter, n int) bool {
 	return true
 }
 
+// --- 请求体解码：required 键的「在场」判据 ---
+//
+// schema 的 `required` **不是运行时校验**（严格解码只拒未知键），而 bool/number/string
+// 的「键缺席」「显式 `null`」「显式零值」解码到结构体后**无法区分** ⇒ 漏一个 required
+// 字段就会被零值静默接受，把新建/整体替换的语义改掉（套餐静默下架、授信静默清零、
+// 改条款静默把组清空、开通静默"今天开始"）。故本文件 6 个写面都按契约的 `required`
+// 逐键判「在场且不是显式 `null`」（判据唯一实现在 `httpface`）：5 个各有一个
+// `decodeXxx` 函数，`PATCH …/cycles/{n}` 只有一个键、直接在调用点传键清单。
+//
+// 键清单是**具名变量**而不是散在调用点的字面量：每个变量与 `openapi/openapi.yaml`
+// 里对应 schema 的 `required` 逐字对应，并由
+// `TestSubscriptionRequiredKeysMatchOpenAPI`（`subscription_contract_test.go`）机械比对
+// ——契约新增 required 字段而 handler 漏判，用例即红。A2 复审的原始 finding 就是这类
+// 漂移：只有 `enabled`/`granted_amount_usd` 被校验，其余 required 字段缺键仍被零值
+// 静默接受。
+var (
+	// SubscriptionPlanInput.required（POST 与 PUT 同一份，10 键）。
+	subscriptionPlanRequiredKeys = []string{
+		"name", "period_kind", "period_count", "price_usd", "allowance_usd",
+		"renew_at_current_price", "concurrency_floor", "grace_days", "enabled", "sort",
+	}
+
+	// PatchSubscriptionRequest.required 的 6 个标量键（必须给真值）。
+	patchSubscriptionRequiredKeys = []string{
+		"period_kind", "period_count", "price_usd", "allowance_usd",
+		"concurrency_floor", "grace_days",
+	}
+
+	// PatchSubscriptionRequest.group_id：contract 里 required **且** nullable ⇒ 键必须
+	// 在场，但显式 `null` 合法（"不授予组"只能用 null 表达；键缺席是"没给"，在七字段
+	// 整体替换语义下会被静默当成零值）。
+	patchSubscriptionNullableKeys = []string{"group_id"}
+
+	// PostSubscriptionsRequest.required。
+	postSubscriptionsRequiredKeys = []string{"user_id", "plan_id", "starts_at"}
+
+	// PatchSubscriptionCycleRequest.required。
+	patchSubscriptionCycleRequiredKeys = []string{"granted_amount_usd"}
+
+	// PostSubscriptionChangeRequest.required。
+	postSubscriptionChangeRequiredKeys = []string{"target_plan_id"}
+)
+
+// decodeSubscriptionPlanInput POST/PUT 套餐体：10 个 required 键都必须有真值。
+// `description`/`group_id` 是可选列（`group_id` 显式 `null` = 不授予组，合法）。
+func decodeSubscriptionPlanInput(w http.ResponseWriter, r *http.Request) (SubscriptionPlanInput, bool) {
+	return httpface.DecodeRequiredScalar[SubscriptionPlanInput](w, r,
+		subscriptionPlanRequiredKeys...)
+}
+
+// decodePatchSubscriptionRequest 七字段全量替换体：6 个标量必须非 `null`，`group_id`
+// 键必须在场（显式 `null` 合法）。
+func decodePatchSubscriptionRequest(w http.ResponseWriter, r *http.Request) (PatchSubscriptionRequest, bool) {
+	return httpface.DecodeRequiredKeys[PatchSubscriptionRequest](w, r,
+		patchSubscriptionRequiredKeys, patchSubscriptionNullableKeys)
+}
+
+// decodePostSubscriptionsRequest 后台开单体：`user_id`/`plan_id`/`starts_at` 必须有真值
+// （`starts_at` 的零值另有 `IsZero` 守卫，见 `PostSubscriptions`）。
+func decodePostSubscriptionsRequest(w http.ResponseWriter, r *http.Request) (PostSubscriptionsRequest, bool) {
+	return httpface.DecodeRequiredScalar[PostSubscriptionsRequest](w, r,
+		postSubscriptionsRequiredKeys...)
+}
+
+// decodePostSubscriptionChangeRequestBody 升级体：`target_plan_id` 必须有真值
+// （缺席 ⇒ 0 ⇒ service 只会给出误导性的 404"目标套餐不存在"）。
+func decodePostSubscriptionChangeRequestBody(w http.ResponseWriter, r *http.Request) (PostSubscriptionChangeRequest, bool) {
+	return httpface.DecodeRequiredScalar[PostSubscriptionChangeRequest](w, r,
+		postSubscriptionChangeRequiredKeys...)
+}
+
 // --- 套餐目录 CRUD ---
 
 // GetSubscriptionPlans 套餐目录列表（管理面含停用与软删）。
@@ -99,11 +170,13 @@ func (h *AdminAPI) GetSubscriptionPlans(w http.ResponseWriter, r *http.Request, 
 	httpface.WriteJSON(w, http.StatusOK, SubscriptionPlanList{Items: out, Total: total})
 }
 
-// PostSubscriptionPlans 建套餐（201；name 唯一冲突 ⇒ 409，周期/金额越界 ⇒ 400）。
+// PostSubscriptionPlans 建套餐（201；required 键缺失/`null` ⇒ 400，name 唯一冲突 ⇒
+// 409，周期/金额越界 ⇒ 400）。
 func (h *AdminAPI) PostSubscriptionPlans(w http.ResponseWriter, r *http.Request) {
-	// `enabled` 必须**在场且不是显式 `null`**（bool 的缺席与 false 同形，见
-	// `httpface.DecodeRequiredScalar`）。
-	in, ok := httpface.DecodeRequiredScalar[SubscriptionPlanInput](w, r, "enabled")
+	// 10 个 required 键都必须**在场且不是显式 `null`**（bool/number 的缺席与零值同形，
+	// 见 `decodeSubscriptionPlanInput`）：少写 `enabled` 会静默建成下架套餐，少写
+	// `renew_at_current_price`/`sort`/`grace_days` 会静默把 D6 定价基础与排序改掉。
+	in, ok := decodeSubscriptionPlanInput(w, r)
 	if !ok {
 		return
 	}
@@ -133,7 +206,7 @@ func (h *AdminAPI) PutSubscriptionPlan(w http.ResponseWriter, r *http.Request, i
 	if !validSubscriptionID(w, id) {
 		return
 	}
-	in, ok := httpface.DecodeRequiredScalar[SubscriptionPlanInput](w, r, "enabled")
+	in, ok := decodeSubscriptionPlanInput(w, r)
 	if !ok {
 		return
 	}
@@ -212,16 +285,18 @@ func (h *AdminAPI) GetSubscription(w http.ResponseWriter, r *http.Request, id in
 
 // PostSubscriptions 后台开通（`source='admin'`、免单无订单；201）。
 //
-// `starts_at` **必填**：它是锚点时刻（`period_start = B_0 = starts_at`），缺省或
-// 非法时**不得**默认 now——那会把"计划下月开通"静默变成"现在就开通并发一期授信"
-// （design §11 第 3 条）。schema 的 required 不构成运行时校验（严格解码只拒未知键），
-// 故这里显式判零值。
+// `user_id`/`plan_id`/`starts_at` 都是 required（`decodePostSubscriptionsRequest` 判
+// 「键在场且不是显式 `null`」）。`starts_at` 尤其**不得**默认 now：它是锚点时刻
+// （`period_start = B_0 = starts_at`），缺省/非法时默认 now 会把"计划下月开通"静默变成
+// "现在就开通并发一期授信"（design §11 第 3 条）；键在场但值为零时刻（如
+// `0001-01-01T00:00:00Z`）由 `IsZero` 守卫拦下——与键缺席同一条 400。
 func (h *AdminAPI) PostSubscriptions(w http.ResponseWriter, r *http.Request) {
-	var in PostSubscriptionsRequest
-	if err := httpface.Decode(r, &in); err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+	in, ok := decodePostSubscriptionsRequest(w, r)
+	if !ok {
 		return
 	}
+	// 键在场且非 `null` 之后仍可能是一个"合法 JSON 但零值"的时刻（如
+	// `0001-01-01T00:00:00Z`）⇒ 零值守卫保留：两种缺失同一条 400。
 	if in.StartsAt.IsZero() {
 		httpface.WriteErr(w, http.StatusBadRequest, "starts_at is required")
 		return
@@ -243,15 +318,16 @@ func (h *AdminAPI) PostSubscriptions(w http.ResponseWriter, r *http.Request) {
 // --- 变更面 ---
 
 // PatchSubscription 改条款（**七字段全量替换**：service 逐字段赋值，缺席即零值 ⇒
-// 契约把七字段都标成 required，缺任何一个都不该被理解成"保持不变"）。不改当前
-// 周期行与授信（那是 `PATCH …/cycles/{n}` 的职责）。
+// 契约把七字段都标成 required，缺任何一个都不该被理解成"保持不变"）。本层因此逐键判
+// 在场（`decodePatchSubscriptionRequest`）：6 个标量必须在场且非 `null`，`group_id`
+// 键必须在场但显式 `null` 合法（= 不授予组）。不改当前周期行与授信（那是
+// `PATCH …/cycles/{n}` 的职责）。
 func (h *AdminAPI) PatchSubscription(w http.ResponseWriter, r *http.Request, id int64) {
 	if !validSubscriptionID(w, id) {
 		return
 	}
-	var in PatchSubscriptionRequest
-	if err := httpface.Decode(r, &in); err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+	in, ok := decodePatchSubscriptionRequest(w, r)
+	if !ok {
 		return
 	}
 	sub, err := h.svc.PatchSubscriptionTerms(r.Context(), id, service.SubscriptionTermsInput{
@@ -276,7 +352,8 @@ func (h *AdminAPI) PatchSubscriptionCycle(w http.ResponseWriter, r *http.Request
 	if !validSubscriptionID(w, id) || !validCycleIndex(w, n) {
 		return
 	}
-	in, ok := httpface.DecodeRequiredScalar[PatchSubscriptionCycleRequest](w, r, "granted_amount_usd")
+	in, ok := httpface.DecodeRequiredScalar[PatchSubscriptionCycleRequest](w, r,
+		patchSubscriptionCycleRequiredKeys...)
 	if !ok {
 		return
 	}
@@ -338,13 +415,15 @@ func (h *AdminAPI) revokeSubscription(w http.ResponseWriter, r *http.Request, id
 // PostSubscriptionChange 升级到目标套餐（**仅升级**：降级 ⇒ 400
 // `downgrade_not_allowed`、余额不足 ⇒ 400 `insufficient_balance`；非 active 或不在
 // 期内 ⇒ 409）。降级只在到期后重新订阅（设计 §7.5 / §13 的 D3 口径）。
+//
+// `target_plan_id` 必须有真值（`decodePostSubscriptionChangeRequestBody`）：缺席会被
+// 零值兜成 `0`，service 只会回一条误导性的 404（"目标套餐不存在"），而答案是"你没给"。
 func (h *AdminAPI) PostSubscriptionChange(w http.ResponseWriter, r *http.Request, id int64) {
 	if !validSubscriptionID(w, id) {
 		return
 	}
-	var in PostSubscriptionChangeRequest
-	if err := httpface.Decode(r, &in); err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+	in, ok := decodePostSubscriptionChangeRequestBody(w, r)
+	if !ok {
 		return
 	}
 	sub, err := h.svc.ChangeSubscription(r.Context(), id, in.TargetPlanId, createdBy(r))
