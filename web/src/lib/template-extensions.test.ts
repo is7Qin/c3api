@@ -286,8 +286,8 @@ describe('templates 页：出站传输渲染门（源码形状）', () => {
   it('门按 Responses 原生 provider 谓词渲染（siwc 因此可见）', () => {
     assert.match(
       page,
-      /\{\s*\(?isResponsesNativeCredentialType\(\(extTarget\?\.CredentialType as string\) \?\? ''\)\)?\s*&& \(/,
-      'transport 门必须只由 isResponsesNativeCredentialType((extTarget?.CredentialType as string) ?? \'\') 决定',
+      /\{\s*isResponsesNativeCredentialType\(\(extTarget\?\.CredentialType as string\) \?\? ''\)\s*&& \(/,
+      'transport 门必须只由 isResponsesNativeCredentialType（实参 = extTarget?.CredentialType ?? \'\'）决定',
     )
   })
 

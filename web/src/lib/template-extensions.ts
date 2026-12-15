@@ -316,7 +316,7 @@ export type ExtFormFields = Omit<ExtWriteFields, 'strip_image_tools' | 'request_
  * 本文件不 import schema 类型：`node --test` 直接跑 TS（零依赖、零路径别名），
  * 调用点再用 `const body: TemplateExt = extWriteBody(...)` 把契约钉住。 */
 export type TemplateExtWriteBody = {
-  credential_type: 'responses-special' | 'codex-oauth' | 'codex-pat' | 'custom' | 'bps'
+  credential_type: 'responses-special' | 'codex-oauth' | 'codex-pat' | 'siwc' | 'custom' | 'bps'
   strip_image_tools: boolean | null
   codex_responses_transport?: string
   upstream_paths?: Record<string, string>

@@ -1445,7 +1445,8 @@ export default function Templates() {
       </Dialog>
 
       {/* —— 扩展配置（生态三类型模板；strip_image_tools 三态：未配置/开/关；
-             生态三类型与 siwc 追加「出站传输」选择——入站 openai-responses-ws 同名不同义） —— */}
+             Responses 原生 provider（codex 通道含 siwc 与 bps）追加「出站传输」选择
+             ——入站 openai-responses-ws 同名不同义） —— */}
       <Dialog open={!!extTarget} onOpenChange={o => { if (!o && !extSave.isPending) { setExtTarget(null); setExtConfirmOpen(false) } }}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
@@ -1473,7 +1474,7 @@ export default function Templates() {
                 />
               </div>
             )}
-            {(isResponsesNativeCredentialType((extTarget?.CredentialType as string) ?? '')) && (
+            {isResponsesNativeCredentialType((extTarget?.CredentialType as string) ?? '') && (
               <div className="space-y-1.5">
                 <Label htmlFor="ext-transport">{tr('templates.ext.transport')}</Label>
                 <Select

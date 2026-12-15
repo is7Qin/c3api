@@ -312,7 +312,7 @@ describe('模板页的 SIWC 边界（源码形状）', () => {
     assert.equal(templates.match(/isResponsesNativeCredentialType\(ct\) \? '' : /g)?.length, 2)
     assert.match(templates, /isSIWCCredential\(form\.credential_type\)\s*\n\s*\? t\('templates\.baseUrlSIWCHidden'\)/)
     assert.match(templates, /isSIWCCredential\(v\)/)
-    assert.match(templates, /base_url: isResponsesNativeCredentialType\(v\)/)
+    assert.match(templates, /base_url: isResponsesNativeCredentialType\(v\) \? '' : f\.base_url/)
   })
 })
 
