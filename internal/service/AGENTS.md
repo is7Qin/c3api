@@ -369,3 +369,16 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `IssueOutcomeAlready` + 那一行（spec §1/§5 的幂等口径）。只有「从未发放过任何周期」
   （排期未开通的 pending 行）才是 409。判据见 `cycleAtPeriodEnd`。
 
+- **支付主题按订单类型加前缀**（spec `subscription-api` D2b §1.5）：`payRequest` 经
+  `paySubject(o)` 选前缀，常量只有两个（`paySubjectTopup = "Balance_topup_"`、
+  `paySubjectSubscription = "Subscription_"`）。判据是 `domain.Order.Kind`——`CreateSubscriptionOrder`
+  （唯一的订阅单写面）显式填 `subscription`，充值单的 `CreateOrder` 不填（零值空串），
+  所以「刚建的订单」自带类型信号，**不需要调用方传参**（调用点因此零改动，spec 的允许路径不含
+  `subscription*.go`）。**已知残差（有意接受）**：详情页重签 `OrderPayURL` 拿到的是 ent 读回的
+  行，`Kind` 恒空 ⇒ 主题退回充值前缀；该路径对订阅单**不可达**（`OrderPayURL` 只对 `pending`
+  且未过期的订单调用，而订阅单付款后即 `paid`）。主题只是网关账单上的展示串，不参与验签/金额/
+  入账判定。
+- **`fulfillSubscriptionTx` 的 raw 槽号为 nil ⇒ 必须留痕**：`meta.CycleIndex` / `meta.Segment`
+  为 nil 时按 0/0 处理**并记一条 Warn**（`reason=null_slot`）。两个 nil 各自独立（任缺一个都留痕）：
+  静默降级会把"来路不明的单"伪装成一张正常的首期单，出问题时日志里没有任何痕迹。注释里承诺的
+  WARN 与代码必须同时存在（spec D2b §1.5 的第二处小修就是这条曾只有承诺没有实现）。

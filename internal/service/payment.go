@@ -1140,6 +1140,8 @@ func (s *Service) OrderPayURL(ctx context.Context, o *domain.Order) (string, err
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
+	// 主题按订单自己的 Kind 选（ent 读回的行 Kind 为空 ⇒ 充值前缀）：订阅单付款后
+	// 即 paid ⇒ 重签对订阅单不可达（残差见 paySubject 的注释）。
 	return s.buildPayURL(o, cfg)
 }
 
@@ -1182,6 +1184,31 @@ func (s *Service) PortalBaseURL() string {
 	return strings.TrimRight(s.settingValue(domain.SettingPortalBaseURL), "/")
 }
 
+// 支付主题前缀（协议入参的 `subject`，网关账单上的订单标题）：充值单与订阅单必须
+// 可区分，否则运营在网关后台对账时两种单同名。
+const (
+	paySubjectTopup        = "Balance_topup_"
+	paySubjectSubscription = "Subscription_"
+)
+
+// paySubject 按订单**自己声明的类型**选主题前缀。
+//
+// 判据是 `domain.Order.Kind`，而这一位的事实是：`CreateSubscriptionOrder`（唯一的
+// 订阅单写面）显式填 `subscription`，充值单的 `CreateOrder` 不填（零值 = 空串）。
+// 因此「刚建的订单」带着类型，「ent 读回来的订单」恒为空串（`orders.kind` 是 raw
+// 列，见 `domain.Order` 与 `repository.SubscriptionOrderMeta` 的注释）。
+//
+// 已知残差（有意接受，写进 `internal/service/AGENTS.md`）：详情页重签
+// （`OrderPayURL`）拿到的是 ent 读回的行 ⇒ `Kind` 为空 ⇒ 主题退回充值前缀。它
+// **不可达**于订阅单：`OrderPayURL` 只对 `pending` 且未过期的订单调用，而订阅单
+// 一旦付款即 `paid`；即便被手工调用，主题只是展示串，不参与验签/金额/入账判定。
+func paySubject(o *domain.Order) string {
+	if o.Kind == domain.OrderKindSubscription {
+		return paySubjectSubscription
+	}
+	return paySubjectTopup
+}
+
 // payRequest 组装协议入参（建单与详情重签的唯一形状来源）。
 //
 // 回调/跳转地址按**订单快照的 account_key** 拼（§6-1："路径即账户"），协议实现
@@ -1200,7 +1227,7 @@ func (s *Service) payRequest(o *domain.Order) (domain.PayRequest, error) {
 		PayType:    o.PayType,
 		Currency:   o.Currency,
 		OutTradeNo: o.OutTradeNo,
-		Subject:    "Balance_topup_" + o.OutTradeNo,
+		Subject:    paySubject(o) + o.OutTradeNo,
 		Money:      formatMinor(o.PayMinor),
 		NotifyURL:  prefix + "/notify",
 		ReturnURL:  prefix + "/return",
@@ -1920,7 +1947,10 @@ func (s *Service) fulfillSubscriptionTx(
 	meta *domain.SubscriptionOrderMeta, in CompleteInput, alreadyPaid *bool,
 ) error {
 	now := s.subscriptionNow()
-	// 订单的 raw 槽号：checkout 恒写 0/0；nil 只可能来自手写数据，按 0 处理并 WARN。
+	// 订单的 raw 槽号：checkout 恒写 0/0。nil 只可能来自手写/历史数据——按 0 处理
+	// **并 WARN**：静默降级会把"来路不明的单"伪装成一张正常的首期单，出问题时
+	// 日志里没有任何痕迹（两个 nil 各自独立，任缺一个都要留痕）。
+	nullSlot := meta.CycleIndex == nil || meta.Segment == nil
 	slot, segment := 0, 0
 	if meta.CycleIndex != nil {
 		slot = *meta.CycleIndex
@@ -1932,6 +1962,10 @@ func (s *Service) fulfillSubscriptionTx(
 		logx.String("lane", "fulfill"), logx.Int64("order_id", o.ID),
 		logx.String("out_trade_no", o.OutTradeNo),
 		logx.Int("cycle_index", slot), logx.Int("segment", segment),
+	}
+	if nullSlot {
+		s.log.Warn("subscription: order raw slot columns are null; treated as 0/0 (hand-written row?)",
+			append(logFields, logx.String("reason", "null_slot"))...)
 	}
 
 	// 异常/历史数据：没有订阅行可挂（不猜 plan、不建行）。置 paid 防无限重试，
