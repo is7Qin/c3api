@@ -92,7 +92,7 @@ var (
 		{Name: "user_id", Type: field.TypeInt64},
 		{Name: "amount", Type: field.TypeInt64},
 		{Name: "balance_after", Type: field.TypeInt64},
-		{Name: "source", Type: field.TypeEnum, Enums: []string{"signup_default", "admin_create", "admin_adjust", "redemption", "org_transfer"}},
+		{Name: "source", Type: field.TypeEnum, Enums: []string{"signup_default", "admin_create", "admin_adjust", "redemption", "org_transfer", "subscription_charge"}},
 		{Name: "operator_id", Type: field.TypeInt64, Default: 0},
 		{Name: "note", Type: field.TypeString, Nullable: true},
 		{Name: "created_at", Type: field.TypeTime},

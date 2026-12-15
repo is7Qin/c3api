@@ -24,8 +24,10 @@ package domain
 // `time.Local`，直接拿扫描值与墙钟比较会让「每月 1 日 07:00」漂成 15:00Z）。
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"time"
 )
@@ -208,16 +210,21 @@ func ProrationBP(boundaryStart, boundaryEnd, now time.Time, tolerance time.Durat
 	if tolerance > 0 && !now.After(boundaryStart.Add(tolerance)) {
 		return 10000
 	}
-	return int(ratioBP(boundaryEnd.Sub(now), period))
+	return int(ratioBP(boundaryEnd.Sub(now), period, ratioRoundHalf))
 }
 
-// ratioBP 返回 round(10000 × numerator / denominator)，要求
-// `0 <= numerator < denominator`（调用方已钳好）⇒ 结果恒在 [0,10000]。
+// ratioBP 是 128 位万分数内核：返回 10000 × numerator / denominator，按 mode 舍入。
+//
+// 要求 `0 <= numerator < denominator`（调用方已钳好）⇒ 结果恒在 [0,10000]。
 //
 // 为什么不用 `(num*10000 + den/2) / den` 直接乘：`time.Duration` 是纳秒，1 个月 ≈ 2.7e15 ns，
 // 乘 10000 就溢出 int64（安全上限只有 ~10.6 天——比任何真实计费周期都短）。这里用
-// 128 位中间量做**精确**整数四舍五入（`math/bits`，无浮点）。
-func ratioBP(numerator, denominator time.Duration) int64 {
+// 128 位中间量做**精确**整数运算（`math/bits`，无浮点）。
+//
+// **单一内核**：`ProrationBP`（round）与 `RemainingRatioBP`（floor）共用本函数——舍入
+// 模式是参数而不是第二份实现（spec §1「service 禁止复制 128 位实现」）。两个出口的差别
+// 只在是否加 `denominator/2`：一份乘除、一个 if，不存在第二套溢出分析。
+func ratioBP(numerator, denominator time.Duration, mode ratioRoundMode) int64 {
 	const scale = 10000
 	if numerator <= 0 || denominator <= 0 || numerator >= denominator {
 		// 调用方保证 0 < numerator < denominator；这里是防御分支（不静默返回错误值之外的东西）。
@@ -227,12 +234,31 @@ func ratioBP(numerator, denominator time.Duration) int64 {
 		return scale
 	}
 	hi, lo := bits.Mul64(uint64(numerator), scale)
-	lo, carry := bits.Add64(lo, uint64(denominator)/2, 0)
-	hi += carry
+	switch mode {
+	case ratioRoundFloor:
+		// 向下取整：不加半个分母。
+	default: // ratioRoundHalf
+		var carry uint64
+		lo, carry = bits.Add64(lo, uint64(denominator)/2, 0)
+		hi += carry
+	}
 	// numerator < denominator ⇒ 商 < scale ≤ 10000 ⇒ 不会触发 Div64 的溢出 panic。
 	quotient, _ := bits.Div64(hi, lo, uint64(denominator))
 	return int64(quotient)
 }
+
+// ratioRoundMode 是 ratioBP 的舍入模式。两个取值各有唯一消费者：
+//   - `ratioRoundHalf`：`ProrationBP`（首期/迟到折算，设计 §7.2 F2 的「四舍五入」）；
+//   - `ratioRoundFloor`：`RemainingRatioBP`（升级剩余比例，设计 §7.5 的 `⌊10000×r⌋`）。
+//
+// 新加第三种舍入（如 ceil）必须先问「是不是真的需要第二个内核出口」——这里的
+// 存在意义就是**不**出现第二份 128 位乘除。
+type ratioRoundMode int
+
+const (
+	ratioRoundHalf ratioRoundMode = iota
+	ratioRoundFloor
+)
 
 // GrantedUnits 返回本周期实际发放的授信额度：`⌊allowance × bp / 10000⌋`（设计 §7.2/§7.3）。
 //
@@ -299,4 +325,294 @@ func SubscriptionStatusOf(startedAt, periodEnd time.Time, autoRenew bool, graceD
 		return SubscriptionStatusGrace
 	}
 	return SubscriptionStatusExpired
+}
+
+// RemainingRatioBP 是「本期剩余比例」的万分数（设计 §7.5 升级折算；spec D2a §1 钉死口径）：
+//
+//	now <= periodStart            ⇒ 10000（整周期剩余）
+//	now >= periodEnd              ⇒ 0（已过期，调用方在此之前就会 409）
+//	否则                           ⇒ ⌊10000 × (periodEnd−now) / (periodEnd−periodStart)⌋
+//
+// **分母是 `subscriptions.period_start/period_end`（B_n/B_{n+1} 名义口径）**，不是周期行的
+// `period_start`（迟到首期的周期行起点是付款时刻 `max(B_n,now)`）——升级的「剩余时段」按
+// 名义网格算，与存储的 `proration_bp` 自洽。舍入是 **floor**（`ratioRoundFloor`）：应收的
+// 精确值另由 `CeilUnitsByRatio` 算，bp 只用于应发与审计。
+func RemainingRatioBP(periodStart, periodEnd, now time.Time) int {
+	period := periodEnd.Sub(periodStart)
+	if period <= 0 {
+		return 0
+	}
+	if !now.After(periodStart) {
+		return 10000
+	}
+	if !now.Before(periodEnd) {
+		return 0
+	}
+	return int(ratioBP(periodEnd.Sub(now), period, ratioRoundFloor))
+}
+
+// CeilUnitsByRatio 返回 ⌈units × num / den⌉（升级应收的**精确**上取整，设计 §7.5）。
+//
+// 为什么不用 bp：应收必须 ≥ 按剩余时段算的真值（少收会形成负折抵/白送），而 bp 是
+// floor 的万分数 ⇒ 按 bp 算会少收（spec §1 明确要求精确 ceil）。128 位乘除，无浮点。
+//
+// 边界：`units <= 0 || num <= 0 || den <= 0` ⇒ 0；`num >= den` ⇒ units（比例 ≥1 不放大）。
+// `units * num` 在 `units` 接近 MaxInt64 时溢出 int64 ⇒ 用 bits.Mul64/Div64。
+func CeilUnitsByRatio(units int64, num, den int64) int64 {
+	if units <= 0 || num <= 0 || den <= 0 {
+		return 0
+	}
+	if num >= den {
+		return units
+	}
+	hi, lo := bits.Mul64(uint64(units), uint64(num))
+	var carry uint64
+	lo, carry = bits.Add64(lo, uint64(den)-1, 0)
+	hi += carry
+	// num < den ⇒ ⌈units×num/den⌉ ≤ units ≤ MaxInt64 ⇒ hi < den 恒成立；
+	// 这个分支是防御（Div64 在 hi >= den 时 panic，而不是返回错误）。
+	if hi >= uint64(den) {
+		return math.MaxInt64
+	}
+	q, _ := bits.Div64(hi, lo, uint64(den))
+	if q > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(q)
+}
+
+// SubscriptionActorKind 事件的操作者类型（设计 §6.1 的 `actor_kind`，DB 有值域 CHECK）。
+type SubscriptionActorKind string
+
+const (
+	// SubscriptionActorUser 用户自助动作（checkout / 自动续费开关）。
+	SubscriptionActorUser SubscriptionActorKind = "user"
+	// SubscriptionActorAdmin 管理面动作（开通 / 改条款 / 改本期 / 吊销 / 补发）。
+	SubscriptionActorAdmin SubscriptionActorKind = "admin"
+	// SubscriptionActorWorker 后台 worker（D2a 不写，E 的 sweep 用）。
+	SubscriptionActorWorker SubscriptionActorKind = "worker"
+)
+
+// subscription_events.action 词表（设计 §6.1：DB 只兜形状 `^[a-z_]{1,24}$`，词表在 Go）。
+//
+// **长度 ≤24 是硬约束**（0023 的 `subscription_events_action_shape` CHECK）：名字超长在
+// DB 层是 23514，不是编译错。本包的 `TestSubscriptionEventActions` 逐条钉住长度与形状，
+// 加新动作必须先过那条用例。
+const (
+	// SubscriptionEventLatePaymentManual 已收款但无法安全发放（付款拖过整期 / 跨整期 /
+	// 终态迟到付款 / 其他 skipped）⇒ 置 paid + 人工处置（spec §1 履约 ②③′④）。
+	SubscriptionEventLatePaymentManual = "late_payment_manual"
+	// SubscriptionEventEarlyPayment 提前付款（回调早于 `period_end`）：只置 paid，
+	// 发放交给边界 sweep（设计 §9）。
+	SubscriptionEventEarlyPayment = "early_payment"
+	// SubscriptionEventDoublePay 同槽重复付款（该槽已有周期行）：不二次发放。
+	SubscriptionEventDoublePay = "double_pay"
+	// SubscriptionEventCheckoutAbandoned 弃单清理：陈旧 purchase-pending 行被置 canceled。
+	SubscriptionEventCheckoutAbandoned = "checkout_abandoned"
+	// SubscriptionEventCheckoutPayURLFailed 签支付 URL 失败 ⇒ 关单 + pending 行 canceled。
+	SubscriptionEventCheckoutPayURLFailed = "checkout_payurl_failed"
+	// SubscriptionEventAdminGrantNoOrder 管理员免单开通（`source='admin'`、无订单）。
+	SubscriptionEventAdminGrantNoOrder = "admin_grant_no_order"
+	// SubscriptionEventCycleOverride 管理员改本期额度（不改条款）。
+	SubscriptionEventCycleOverride = "cycle_override"
+	// SubscriptionEventCycleSkipped 该槽不建周期行（`B_{n+1} <= now` / `bp < 100` /
+	// 折算后 0）。
+	SubscriptionEventCycleSkipped = "cycle_skipped"
+	// SubscriptionEventAutoRenewOn 打开自动续费。
+	SubscriptionEventAutoRenewOn = "auto_renew_on"
+	// SubscriptionEventAutoRenewOff 关掉自动续费（用户「不再续订」，不是吊销）。
+	SubscriptionEventAutoRenewOff = "auto_renew_off"
+	// SubscriptionEventPaymentUnfulfilled 采购首单付款拖过整期：订阅行置 canceled，
+	// 钱已到账但无授信可发（管理员补开/退款）。
+	SubscriptionEventPaymentUnfulfilled = "payment_unfulfilled"
+	// SubscriptionEventRevoked 管理员吊销 / 立即终止（`closeCycle(revoke)` 的审计行）。
+	// 设计 §6.1 的「吊销」事件位；spec §12 的长度清单没列它，但词表必须能表达这个
+	// 状态迁移（否则吊销只能借 `late_payment_manual` 之名，报表会把两类事混在一起）。
+	SubscriptionEventRevoked = "subscription_revoked"
+)
+
+// SubscriptionEventActions 是 action 词表的全量（审计/门禁用例逐条校验形状与长度）。
+func SubscriptionEventActions() []string {
+	return []string{
+		SubscriptionEventLatePaymentManual, SubscriptionEventEarlyPayment,
+		SubscriptionEventDoublePay, SubscriptionEventCheckoutAbandoned,
+		SubscriptionEventCheckoutPayURLFailed, SubscriptionEventAdminGrantNoOrder,
+		SubscriptionEventCycleOverride, SubscriptionEventCycleSkipped,
+		SubscriptionEventAutoRenewOn, SubscriptionEventAutoRenewOff,
+		SubscriptionEventPaymentUnfulfilled, SubscriptionEventRevoked,
+	}
+}
+
+// SubscriptionPlan 套餐目录行（设计 §6.1 `subscription_plans`；raw SQL 面，无 ent 实体）。
+//
+// **只软删**（`DeletedAt`）：`subscriptions.plan_id` / `subscription_cycles.plan_id` 是
+// NO ACTION 外键，硬删会让历史订阅 23503（0023 文件头不变量 ①）。存量订阅按已记录的
+// 条款继续，套餐停用/软删只影响新单。
+type SubscriptionPlan struct {
+	ID          int64
+	Name        string
+	Description string
+	PeriodKind  string // domain.PeriodKindDays / PeriodKindMonths
+	PeriodCount int
+	Price       int64 // 每周期价（单位）
+	Allowance   int64 // 每周期授信（单位；0 = 纯权益套餐）
+	// RenewAtCurrentPrice 自动续费按现价（`plans.price`）还是订阅成交价
+	// （`subscriptions.price`，设计 D6）。D2a 不读它（续费在 E），但读写面必须带上。
+	RenewAtCurrentPrice bool
+	GroupID             *int64 // 订阅期授予的组（NULL = 不授予）
+	ConcurrencyFloor    int    // 用户并发下限（0 = 不改）
+	GraceDays           int    // 自动续费失败宽限天数（0..30）
+	Enabled             bool
+	Sort                int
+	DeletedAt           *time.Time
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+// Subscription 订阅行（设计 §6.1 `subscriptions`）：**当前条款 + 时间真值**。
+//
+// `Status` 是派生载体（`domain.SubscriptionStatusOf`），唯一写点是 service 的
+// `recomputeStatus`；`PeriodStart/PeriodEnd` 是单一时间真值（恒为网格的 B_m/B_{m+1}，
+// m = 当前已发放槽号），`StartedAt/AnchorDay` 一旦写入永不改写。
+type Subscription struct {
+	ID               int64
+	UserID           int64
+	PlanID           int64
+	PeriodKind       string
+	PeriodCount      int
+	Price            int64
+	Allowance        int64
+	GroupID          *int64
+	ConcurrencyFloor int
+	GraceDays        int
+	Status           SubscriptionStatus
+	Source           SubscriptionSource
+	StartedAt        time.Time
+	PeriodStart      time.Time
+	PeriodEnd        time.Time
+	AnchorDay        int
+	AutoRenew        bool
+	CanceledAt       *time.Time
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+// SubscriptionCycle 周期行（设计 §6.1 `subscription_cycles`）：不可变的「这一期卖了什么」。
+//
+// `(SubscriptionID, CycleIndex, Segment)` 是发放幂等闸门（0023 的
+// `subscription_cycles_slot_key`）；`Segment = 0` 是首发，`1..` 是周期内升级段。
+// 条款列是**快照**（与 `subscriptions` 上的当前条款是两个职责）。
+type SubscriptionCycle struct {
+	ID               int64
+	SubscriptionID   int64
+	CycleIndex       int
+	Segment          int
+	PlanID           int64
+	PeriodKind       string
+	PeriodCount      int
+	Price            int64
+	Allowance        int64
+	GroupID          *int64
+	ConcurrencyFloor int
+	GraceDays        int
+	PeriodStart      time.Time
+	PeriodEnd        time.Time
+	GrantedAmount    int64
+	ProrationBP      int
+	ChargedAmount    int64
+	CreditDiscount   int64
+	ChangeKind       *SubscriptionChangeKind
+	// UnusedAmount 收口那一刻该周期授信剩余（`GREATEST(amount,0)`）。**只做报表**：
+	// 不参与任何资金流、不结转、不被结算语句读取（设计 §6.1/§12）。
+	UnusedAmount int64
+	// GrantTempBalanceID 授信行 id（`amount > 0` 时回填；0 额周期为 nil）。
+	GrantTempBalanceID *int64
+	// OrderID 该周期的付款单（nil = 非付款触发：管理员补发/免单续发）。
+	OrderID   *int64
+	IssuedAt  time.Time
+	SettledAt *time.Time
+	// CloseReason 与 SettledAt 同生同灭（0023 的 `subscription_cycles_settled_check`）。
+	CloseReason *SubscriptionCloseReason
+}
+
+// SubscriptionEvent 状态迁移审计行（设计 §6.1 `subscription_events`；只增、带保留期）。
+type SubscriptionEvent struct {
+	ID             int64
+	SubscriptionID int64
+	CycleIndex     *int
+	Action         string
+	ActorKind      SubscriptionActorKind
+	ActorID        int64
+	// Detail jsonb：**只写非敏感值**（旧/新额度、plan id、原因）——不含邮箱/凭据。
+	Detail    json.RawMessage
+	CreatedAt time.Time
+}
+
+// SubscriptionOrderMeta 是订阅订单的 raw 列投影（`orders` 的 kind/subscription_id/
+// cycle_index/segment）。
+//
+// **为什么需要它**：`orders` 的四列是 0023 的 raw 列，ent 实体不认识它们 ⇒
+// `GetOrderByID`/`ListOrders` 返回的 `domain.Order` 里这四项恒为零值。任何要按
+// `kind` 分支或按槽号履约的路径必须另走这个投影（raw SQL），不得相信 ent 读出的值。
+type SubscriptionOrderMeta struct {
+	OrderID        int64
+	Kind           string
+	SubscriptionID *int64
+	CycleIndex     *int
+	Segment        *int
+}
+
+// SubscriptionCycleSettlement 是 `closeCycle` 的一次结果（收口幂等的返回值）。
+//
+// `Applied=false` 表示该周期**此前已收口**：此时 Granted/Unused/Reason 是行内既存值
+// （重放路径，不再零化授信、不再改写快照）。
+type SubscriptionCycleSettlement struct {
+	Applied bool
+	Granted int64
+	Unused  int64
+	Reason  SubscriptionCloseReason
+}
+
+// NominalDayCount 返回一个周期的**名义天数**（设计 §7.5 的归一化日价分母）：
+// `days → count`；`months → count × 30`（不是日历天数——名义日价只用于比较两个
+// 套餐的贵贱，不用于折算金额）。未知 kind / count <= 0 ⇒ 0。
+const nominalDaysPerMonth = 30
+
+// NominalDayCount 报告套餐的名义周期天数。返回 0 表示参数非法（调用方必须拒绝/
+// 拒绝升级，不得当成"免费"）。
+func NominalDayCount(kind string, count int) int {
+	if count <= 0 {
+		return 0
+	}
+	switch kind {
+	case PeriodKindDays:
+		return count
+	case PeriodKindMonths:
+		return count * nominalDaysPerMonth
+	}
+	return 0
+}
+
+// DowngradeNotAllowed 报告「新套餐的归一化日价 ≤ 旧套餐」——设计 §7.5 的降级判据
+// （降级路径只有「关掉自动续费、到期后重订」，服务端一律 400）。
+//
+// **128 位交叉相乘**：`newPrice/oldDays <= oldPrice/newDays` 等价于
+// `newPrice × oldDays <= oldPrice × newDays`（两分母都是正数），全程整数、一次比较。
+// 为什么禁止「各自整数除后再比」：价格单位是 1e-9 USD，日价除法会把
+// `1e9+1/day` 与 `1e9/day` 判成相等 ⇒ 边界上的降级被静默放行（而它们差 1 单位）。
+// 乘积上界：price ≤1e16（服务端上界）、days ≤1080 ⇒ 1.08e19 > MaxInt64 ⇒ 必须 128 位。
+//
+// 参数非法（kind/count 不合法）也返回 true：**拒绝**比放行安全（管理员看得到 400）。
+func DowngradeNotAllowed(oldPrice int64, oldKind string, oldCount int, newPrice int64, newKind string, newCount int) bool {
+	oldDays := NominalDayCount(oldKind, oldCount)
+	newDays := NominalDayCount(newKind, newCount)
+	if oldDays <= 0 || newDays <= 0 || newPrice < 0 || oldPrice < 0 {
+		return true
+	}
+	newHi, newLo := bits.Mul64(uint64(newPrice), uint64(oldDays))
+	oldHi, oldLo := bits.Mul64(uint64(oldPrice), uint64(newDays))
+	if newHi != oldHi {
+		return newHi < oldHi
+	}
+	return newLo <= oldLo
 }

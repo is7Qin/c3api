@@ -178,3 +178,21 @@ go test ./internal/domain/ -run 'TestObserveCoversProbeErrorVocabulary|TestForma
 go test ./internal/probe/ ./internal/service/ -run TestProbe -count=1
 ```
 
+### D2a 新增（spec `subscription-service` §1/§4.1）
+
+- `RemainingRatioBP(periodStart, periodEnd, now)`：升级的剩余比例（**floor**），分母是
+  `subscriptions.period_start/period_end` 名义口径；`ProrationBP` 是同一个 128 位内核的 **round**
+  出口——舍入模式是 `ratioBP` 的参数，**没有**第二份实现。
+- `CeilUnitsByRatio(units, num, den)`：升级应收的**精确**上取整（128 位）。不要用 bp 算应收
+  （floor 会少收）。
+- `NominalDayCount` + `DowngradeNotAllowed`：归一化日价与降级判据（`newRate <= oldRate` ⇒ 400）。
+  后者是**128 位交叉相乘**（`newPrice×oldDays <= oldPrice×newDays`）；先做整数除法会把
+  1e15 与 1e15+1 判成相等 ⇒ 边界降级被静默放行。
+- 四个 struct（`SubscriptionPlan`/`Subscription`/`SubscriptionCycle`/`SubscriptionEvent`）+
+  `SubscriptionOrderMeta`（`orders` 四列的 raw 投影）+ `SubscriptionCycleSettlement`（收口结果）+
+  事件词表常量（`SubscriptionEvent*`，**必须**满足 0023 的 `^[a-z_]{1,24}$`，`TestSubscriptionEventActions`
+  逐条钉住）。
+- `domain.BalanceLogSource` 增 `subscription_charge`（订阅扣款流水），
+  `internal/ent/schema/balance_log.go` 的枚举 Values 必须同步（`TestBalanceSourceSubscriptionCharge`
+  断言两边逐字一致；`balance_logs.source` 是 varchar 无 CHECK，故 0001 零 diff）。
+

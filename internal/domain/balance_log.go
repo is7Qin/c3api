@@ -23,13 +23,22 @@ const (
 	// org 关联写在 note（`organization #<id> transfer in|out`），组织侧分录在
 	// `org_balance_logs(kind=transfer_in|transfer_out)`，同一事务。
 	BalanceSourceOrgTransfer BalanceLogSource = "org_transfer"
+	// BalanceSourceSubscriptionCharge 订阅扣款（D2a 升级折算的实收）：用户在
+	// `POST .../change` 升级套餐时，应收 − 旧授信折抵 = 实收，从**永久余额**条件扣
+	// （`UPDATE users SET balance = balance - $2 WHERE id = $1 AND balance >= $2`），
+	// 与 `users.balance` 变更同事务落一行；`balance_after` 用扣款返回的新余额。
+	// 续费/自动扣款（E）也复用本值。
+	BalanceSourceSubscriptionCharge BalanceLogSource = "subscription_charge"
 )
 
-// Valid 五值枚举校验。
+// Valid 六值枚举校验。词表必须与 `internal/ent/schema/balance_log.go` 的
+// `source` 枚举 Values **逐字一致**（`balance_logs.source` 是无 CHECK 的 varchar，
+// 唯一约束就是这两处；不同步 = 写面能过、读面枚举不认识）。
 func (s BalanceLogSource) Valid() bool {
 	switch s {
 	case BalanceSourceSignupDefault, BalanceSourceAdminCreate,
-		BalanceSourceAdminAdjust, BalanceSourceRedemption, BalanceSourceOrgTransfer:
+		BalanceSourceAdminAdjust, BalanceSourceRedemption, BalanceSourceOrgTransfer,
+		BalanceSourceSubscriptionCharge:
 		return true
 	}
 	return false

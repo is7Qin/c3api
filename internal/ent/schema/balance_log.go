@@ -31,7 +31,11 @@ func (BalanceLog) Fields() []ent.Field {
 		// **用户侧**一行（in 为负、out 为正；组织侧分录在 org_balance_logs）。列是
 		// `character varying`（0001 基线无 DB enum），本枚举只约束 ent 构建器，值必须
 		// 与 domain.BalanceLogSource.Valid 的词表逐字一致（0020/0021 不涉及本列，纯 Go 侧扩展）。
-		field.Enum("source").Values("signup_default", "admin_create", "admin_adjust", "redemption", "org_transfer"),
+		// 第五个值 `subscription_charge`（订阅扣款，D2a 升级折算的实收）与
+		// `domain.BalanceLogSource.Valid` 逐字一致；列是 varchar 无 CHECK
+		// （0001 的 `balance_logs.source`），故本枚举扩展**不**改 0001（`go generate`
+		// 只重写 balancelog 包的枚举常量与谓词，见 §3 白名单）。
+		field.Enum("source").Values("signup_default", "admin_create", "admin_adjust", "redemption", "org_transfer", "subscription_charge"),
 		field.Int64("operator_id").Default(0),      // 0 = 系统/用户自助；>0 = platform_admin 用户 id（静态 admin token 路径 → 0）
 		field.String("note").Optional().Nillable(), // 附加说明（兑换→兑换码文本；其余可空）
 		field.Time("created_at").Default(time.Now),

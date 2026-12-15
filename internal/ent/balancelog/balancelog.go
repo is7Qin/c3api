@@ -66,11 +66,12 @@ type Source string
 
 // Source values.
 const (
-	SourceSignupDefault Source = "signup_default"
-	SourceAdminCreate   Source = "admin_create"
-	SourceAdminAdjust   Source = "admin_adjust"
-	SourceRedemption    Source = "redemption"
-	SourceOrgTransfer   Source = "org_transfer"
+	SourceSignupDefault      Source = "signup_default"
+	SourceAdminCreate        Source = "admin_create"
+	SourceAdminAdjust        Source = "admin_adjust"
+	SourceRedemption         Source = "redemption"
+	SourceOrgTransfer        Source = "org_transfer"
+	SourceSubscriptionCharge Source = "subscription_charge"
 )
 
 func (s Source) String() string {
@@ -80,7 +81,7 @@ func (s Source) String() string {
 // SourceValidator is a validator for the "source" field enum values. It is called by the builders before save.
 func SourceValidator(s Source) error {
 	switch s {
-	case SourceSignupDefault, SourceAdminCreate, SourceAdminAdjust, SourceRedemption, SourceOrgTransfer:
+	case SourceSignupDefault, SourceAdminCreate, SourceAdminAdjust, SourceRedemption, SourceOrgTransfer, SourceSubscriptionCharge:
 		return nil
 	default:
 		return fmt.Errorf("balancelog: invalid enum value for source field: %q", s)

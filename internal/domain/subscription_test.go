@@ -13,10 +13,13 @@ package domain
 import (
 	"math"
 	"math/rand"
+	"regexp"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/ent/balancelog"
 )
 
 // shanghai 是「无 DST 的固定偏移时区」样本（设计 §7.2 的 07:00+08:00 场景）。
@@ -622,4 +625,165 @@ func TestSubscriptionSettingsRegistry(t *testing.T) {
 	// 开关默认 false ⇒ 升级瞬间行为与现状一致（spec §5）。
 	require.Equal(t, "false", DefaultSetting(SettingSubscriptionEnabled).Value,
 		"订阅制默认关闭：不改变任何既有行为")
+}
+
+// --- D2a 新增：RemainingRatioBP / CeilUnitsByRatio / 降级判据 / 事件词表 ---
+
+// TestRemainingRatioBP 剩余比例（设计 §7.5；分母用名义周期的列值，floor 舍入）。
+func TestRemainingRatioBP(t *testing.T) {
+	start := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
+	end := time.Date(2027, 1, 1, 7, 0, 0, 0, time.UTC) // 31 天
+
+	cases := []struct {
+		name string
+		now  time.Time
+		want int
+	}{
+		{"周期开始前 ⇒ 整周期", start.Add(-time.Hour), 10000},
+		{"恰在起点 ⇒ 整周期", start, 10000},
+		{"已过 17 天 ⇒ floor(10000×14/31)", start.AddDate(0, 0, 17), 4516},
+		{"恰在终点 ⇒ 0", end, 0},
+		{"终点之后 ⇒ 0", end.Add(time.Hour), 0},
+		{"退化区间 ⇒ 0", start, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.name == "退化区间 ⇒ 0" {
+				require.Equal(t, 0, RemainingRatioBP(start, start, start))
+				return
+			}
+			require.Equal(t, c.want, RemainingRatioBP(start, end, c.now))
+		})
+	}
+
+	t.Run("floor 与 ProrationBP 的 round 是同一个内核的两种舍入", func(t *testing.T) {
+		// 14/31 天剩余：round = 4516、floor = 4516（相同）；换成 1/3 则区分开：
+		// 这里只钉「两种模式都能算出值且 floor ≤ round」。
+		for _, offset := range []int{1, 5, 11, 17, 23, 29} {
+			now := start.AddDate(0, 0, offset)
+			floor := RemainingRatioBP(start, end, now)
+			round := ProrationBP(start, end, now, 0)
+			require.LessOrEqual(t, floor, round, "floor 不得大于 round（offset=%d）", offset)
+			require.GreaterOrEqual(t, floor, 0)
+			require.LessOrEqual(t, round, 10000)
+		}
+	})
+}
+
+// TestCeilUnitsByRatio 应收的精确上取整（128 位，无浮点）。
+func TestCeilUnitsByRatio(t *testing.T) {
+	cases := []struct {
+		name            string
+		units, num, den int64
+		want            int64
+	}{
+		{"整比", 500, 20, 30, 334}, // 333.33 ⇒ 334（按 bp 的 floor 会少收）
+		{"整除", 300, 10, 30, 100},
+		{"比例 ≥1 不放大", 500, 31, 31, 500},
+		{"num > den", 500, 40, 31, 500},
+		{"units 为 0", 0, 20, 30, 0},
+		{"num 为 0", 500, 0, 30, 0},
+		{"den 为 0", 500, 20, 0, 0},
+		{"负数", -5, 20, 30, 0},
+		{"大数不溢出", 1 << 60, 1, 3, (1 << 60) / 3},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := CeilUnitsByRatio(c.units, c.num, c.den)
+			if c.name == "大数不溢出" {
+				// (1<<60)/3 = 384307168202282325.33 ⇒ ceil = 384307168202282326
+				require.Equal(t, int64(384307168202282326), got)
+				return
+			}
+			require.Equal(t, c.want, got)
+		})
+	}
+
+	t.Run("恰为整数时不进位（ceil 只在有余数时 +1）", func(t *testing.T) {
+		require.Equal(t, int64(200), CeilUnitsByRatio(600, 1, 3))
+		require.Equal(t, int64(201), CeilUnitsByRatio(601, 1, 3))
+	})
+}
+
+// TestNominalDayCount 归一化日价的分母（设计 §7.5：months → count × 30）。
+func TestNominalDayCount(t *testing.T) {
+	require.Equal(t, 30, NominalDayCount(PeriodKindDays, 30))
+	require.Equal(t, 365, NominalDayCount(PeriodKindDays, 365))
+	require.Equal(t, 30, NominalDayCount(PeriodKindMonths, 1))
+	require.Equal(t, 1080, NominalDayCount(PeriodKindMonths, 36))
+	require.Equal(t, 0, NominalDayCount(PeriodKindDays, 0))
+	require.Equal(t, 0, NominalDayCount("years", 12))
+}
+
+// TestDowngradeNotAllowed 降级判据（128 位交叉相乘，禁整数除后比）。
+func TestDowngradeNotAllowed(t *testing.T) {
+	t.Run("日价相等 ⇒ 降级（设计：newRate <= oldRate）", func(t *testing.T) {
+		require.True(t, DowngradeNotAllowed(100, PeriodKindDays, 30, 100, PeriodKindDays, 30))
+	})
+
+	t.Run("月付折算：30 天 100 vs 1 月 100 是等价", func(t *testing.T) {
+		require.True(t, DowngradeNotAllowed(100, PeriodKindDays, 30, 100, PeriodKindMonths, 1))
+	})
+
+	t.Run("日价增大 ⇒ 允许", func(t *testing.T) {
+		require.False(t, DowngradeNotAllowed(100, PeriodKindDays, 30, 500, PeriodKindMonths, 1))
+	})
+
+	t.Run("日价减小 ⇒ 拒绝", func(t *testing.T) {
+		require.True(t, DowngradeNotAllowed(500, PeriodKindMonths, 1, 100, PeriodKindDays, 30))
+	})
+
+	t.Run("差 1 单位也必须判出来（除法会抹平）", func(t *testing.T) {
+		// 旧：1e15 单位 / 30 天；新：1e15+1 单位 / 30 天 ⇒ 日价严格更大 ⇒ 允许升级。
+		// 若先做整数除法，两者都是 33333333333333 ⇒ 会被误判成降级。
+		require.False(t, DowngradeNotAllowed(1_000_000_000_000_000, PeriodKindDays, 30,
+			1_000_000_000_000_001, PeriodKindDays, 30))
+		require.True(t, DowngradeNotAllowed(1_000_000_000_000_001, PeriodKindDays, 30,
+			1_000_000_000_000_000, PeriodKindDays, 30))
+	})
+
+	t.Run("参数非法 ⇒ 拒绝（比放行安全）", func(t *testing.T) {
+		require.True(t, DowngradeNotAllowed(100, "years", 1, 500, PeriodKindDays, 30))
+		require.True(t, DowngradeNotAllowed(100, PeriodKindDays, 0, 500, PeriodKindDays, 30))
+	})
+
+	t.Run("上界价格不溢出（1e16 × 1080）", func(t *testing.T) {
+		// 1e16/365 天 与 1e16/(36 月=1080 天)：后者日价小得多 ⇒ 升级到前者是允许的。
+		require.False(t, DowngradeNotAllowed(10_000_000_000_000_000, PeriodKindMonths, 36,
+			10_000_000_000_000_000, PeriodKindDays, 365))
+		require.True(t, DowngradeNotAllowed(10_000_000_000_000_000, PeriodKindDays, 365,
+			10_000_000_000_000_000, PeriodKindMonths, 36))
+	})
+}
+
+// TestSubscriptionEventActionVocabulary 事件词表必须满足 0023 的形状 CHECK
+// （`^[a-z_]{1,24}$`，spec §12）：名字超长在 DB 层是 23514，不是编译错。
+func TestSubscriptionEventActionVocabulary(t *testing.T) {
+	shape := regexp.MustCompile(`^[a-z_]{1,24}$`)
+	seen := map[string]bool{}
+	for _, action := range SubscriptionEventActions() {
+		require.Regexp(t, shape, action, "action %q 必须满足 subscription_events_action_shape", action)
+		require.False(t, seen[action], "action %q 重复登记", action)
+		seen[action] = true
+	}
+	// spec §12 点名的 10 个名字必须都在（多一个 subscription_revoked 是吊销的审计位）。
+	for _, want := range []string{
+		SubscriptionEventLatePaymentManual, SubscriptionEventEarlyPayment,
+		SubscriptionEventDoublePay, SubscriptionEventCheckoutAbandoned,
+		SubscriptionEventCheckoutPayURLFailed, SubscriptionEventAdminGrantNoOrder,
+		SubscriptionEventCycleOverride, SubscriptionEventCycleSkipped,
+		SubscriptionEventAutoRenewOn, SubscriptionEventAutoRenewOff,
+		SubscriptionEventPaymentUnfulfilled,
+	} {
+		require.True(t, seen[want], "词表缺 %q", want)
+	}
+	require.Len(t, SubscriptionEventActions(), 12)
+}
+
+// TestBalanceSourceSubscriptionCharge 订阅扣款的词表与 ent 生成物逐字一致。
+func TestBalanceSourceSubscriptionCharge(t *testing.T) {
+	require.Equal(t, BalanceLogSource("subscription_charge"), BalanceSourceSubscriptionCharge)
+	require.True(t, BalanceSourceSubscriptionCharge.Valid())
+	require.Equal(t, "subscription_charge", string(balancelog.SourceSubscriptionCharge),
+		"domain 词表与 ent schema 的枚举值必须逐字一致（balance_logs.source 无 DB CHECK）")
 }
