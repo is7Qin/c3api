@@ -47,6 +47,12 @@
   （重新拼装 = 第二份 cycles/grant 聚合，必然与详情面分叉）。
 - **`auto-renew` 写后重读**：`SetSubscriptionAutoRenew` 的返回行没有周期历史与授信余额，
   直接下发会让同一个 `UserSubscription` 类型随端点变形 ⇒ 写完再 `GetSubscription` 组装一次。
+- **`auto-renew` 的 `enabled` 必须「在场且不是显式 `null`」**（`httpface.DecodeRequiredScalar`，
+  与管理面同一份判据）：生成类型是 `bool`，键缺席 / 显式 `null` / 显式 `false` 解码后无法区分
+  （`json.Unmarshal(null, &bool)` 是静默 no-op）⇒ 少写一个字段或写 `null` 会把**已开**的自动
+  续费静默关掉（200 + 一条 `auto_renew_off`，用户下次到期就不再续订）。缺键 / `null` / 整体
+  `null` ⇒ **400 `enabled is required`**，且在任何写之前（不留事件、不改行）；显式 `false`/`true`
+  仍合法。
 - **checkout 响应是 `CreateOrderResponse` 同形 + `subscription_id`**：`amount_usd`/
   `pay_amount`/`rate` 保持 **string**（`FormatUSDFromMilli`/`FormatMinor`/`FormatRateMicro`），
   订阅侧的 USD `number` 字段不混入该响应。
@@ -71,7 +77,9 @@
 - **测试**：`internal/handler/subscription_routes_test.go`（根包——用户面路由要走真实
   `userapi.Router` 才有鉴权分流；越权 404、运维字段缺席、分页 400 与**溢出回归**
   （`?page=MaxInt64` 不 panic）、checkout 形状/未知 plan 404/两条 503 文案、
-  auto-renew 写后重读与 `subscription.enabled` 闸门）。
+  auto-renew 写后重读、`subscription.enabled` 闸门与 required `enabled`
+  （`{}`/`{"enabled":null}`/整体 `null` ⇒ 400 且**行与事件都没动**；显式 `false`/`true` ⇒ 200
+  并各写一条 `auto_renew_off`/`auto_renew_on`））。
 
 ## 不变量
 

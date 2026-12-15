@@ -23,6 +23,11 @@
   后同形，只有看原始键值才拒得掉（`false`/`0` 仍是合法零值）。两者**语义不同、不许混用**：
   拿 `HasJSONKey` 做必填标量校验会放行 `{"enabled":null}`。整体 `null` body ⇒ 键不出现
   （false）；顶层数组/标量 ⇒ 解析错误。
+- `DecodeRequiredScalar[T](w, r, keys...)`：**required 标量的唯一判据**——先在原始 JSON
+  对象顶层判每个 `key` 「在场且不是显式 `null`」（`DecodeRaw` + `HasNonNullJSONKey`，不满足 ⇒
+  400 `<key> is required`），再走严格 `Decode`。`false`/`0` 合法，键缺席 / 显式 `null` / 整体
+  `null` 同罪。管理面（`enabled`、`granted_amount_usd`）与用户面（`auto-renew` 的 `enabled`）
+  共用这一份；**不要再在 handler 包里写第二份本地副本**（两份判据必然分叉）。
 - `Deref` / `Ptr` / `ClampLimit` / `LogLimit` / `ClipLogPage`：分页与指针小工具。
 - `convert.go`：**API 边界的单位换算唯一入口**（spec money-unit-scale）。
   - 金额：`UnitsToUSD` / `UnitsToUSDPtr` / `USDToUnits` —— 1 USD =

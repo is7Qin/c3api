@@ -205,14 +205,19 @@ func (h *UserAPI) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Re
 // 4 个 op 全 503）：这层门只能在 handler，因为 service 的 `SetSubscriptionAutoRenew`
 // 只认订阅状态（业务语义），不认"用户面是否开放"。拦截在任何写之前 ⇒ 关闭期间
 // 不会留下 `auto_renew` 事件。
+//
+// `enabled` **必须在场且不是显式 `null`**（`httpface.DecodeRequiredScalar`）：生成类型是
+// `bool`，而「键缺席」「显式 `null`」「显式 `false`」解码后**无法区分**
+// （`json.Unmarshal(null, &bool)` 是静默 no-op）⇒ 少写这个字段或写 `null` 会把**已开**的
+// 自动续费静默关掉（200 + 一条 `auto_renew_off`），用户下次到期就不再续订。显式
+// `false`/`true` 仍然合法——那是真实意图。这条校验同样在**任何写之前**（400 不留事件）。
 func (h *UserAPI) PostUserSubscriptionAutoRenew(w http.ResponseWriter, r *http.Request, id int64) {
 	if !h.svc.SubscriptionEnabled() {
 		httpface.WriteServiceErr(w, subscriptionDisabledErr())
 		return
 	}
-	var in PostUserSubscriptionAutoRenewRequest
-	if err := httpface.Decode(r, &in); err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+	in, ok := httpface.DecodeRequiredScalar[PostUserSubscriptionAutoRenewRequest](w, r, "enabled")
+	if !ok {
 		return
 	}
 	userID := currentUserID(r)

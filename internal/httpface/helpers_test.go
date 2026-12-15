@@ -5,6 +5,7 @@
 package httpface
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -167,4 +168,44 @@ func TestHasNonNullJSONKey(t *testing.T) {
 	nonNull, err := HasNonNullJSONKey([]byte(`{"enabled":null}`), "enabled")
 	require.NoError(t, err)
 	require.False(t, nonNull)
+}
+
+// TestDecodeRequiredScalar 「required 标量」的完整解码路径（键在场/非 null + 严格
+// 结构校验）：键缺席、显式 `null`、整体 `null` 一律 400 `<key> is required`；
+// 显式 `false`/`0` 合法；类型不对/未知字段/尾随数据仍走 400 `invalid json`。
+func TestDecodeRequiredScalar(t *testing.T) {
+	type payload struct {
+		Enabled bool `json:"enabled"`
+	}
+	cases := []struct {
+		name     string
+		body     string
+		wantOK   bool
+		wantCode int
+		wantBody string
+	}{
+		{"显式 true", `{"enabled":true}`, true, 0, ""},
+		{"显式 false（零值合法）", `{"enabled":false}`, true, 0, ""},
+		{"键缺席", `{}`, false, http.StatusBadRequest, "enabled is required"},
+		{"显式 null 与缺席同罪", `{"enabled":null}`, false, http.StatusBadRequest, "enabled is required"},
+		{"整体 null", `null`, false, http.StatusBadRequest, "enabled is required"},
+		{"类型不对", `{"enabled":0}`, false, http.StatusBadRequest, "invalid json"},
+		{"未知字段", `{"enabled":true,"x":1}`, false, http.StatusBadRequest, "invalid json"},
+		{"尾随数据", `{"enabled":true}{}`, false, http.StatusBadRequest, "invalid json"},
+		{"非对象", `[{"enabled":true}]`, false, http.StatusBadRequest, "invalid json"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(c.body))
+			got, ok := DecodeRequiredScalar[payload](rec, req, "enabled")
+			require.Equal(t, c.wantOK, ok)
+			if c.wantOK {
+				require.Equal(t, strings.Contains(c.body, "true"), got.Enabled)
+				return
+			}
+			require.Equal(t, c.wantCode, rec.Code)
+			require.Contains(t, rec.Body.String(), c.wantBody)
+		})
+	}
 }

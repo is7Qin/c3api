@@ -250,6 +250,65 @@ func TestUserSubscriptionAutoRenew(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 }
 
+// TestUserSubscriptionAutoRenewRequiresEnabled `enabled` 必须**在场且不是显式
+// `null`**：生成类型把它解码成 `bool`，而「键缺席」「显式 `null`」「显式 `false`」
+// 解码后**无法区分**（`json.Unmarshal(null, &bool)` 是静默 no-op）⇒ 少写一个字段
+// 或写 `null` 会把**已开**的自动续费静默关掉（200 + 一条 `auto_renew_off`）。
+// 显式 `false`/`true` 仍然合法——那是真实意图。
+func TestUserSubscriptionAutoRenewRequiresEnabled(t *testing.T) {
+	do, _, _, svc := newTestUserRouterWithFeatures(t, userapi.Features{})
+	tok, uid := registerSubUser(t, do, "renew-required@example.com")
+	_, err := svc.UpdateSetting(t.Context(), domain.SettingSubscriptionEnabled, "true")
+	require.NoError(t, err)
+	plan, err := svc.CreateSubscriptionPlan(t.Context(), subServicePlanInput("basic", 10, 10, true))
+	require.NoError(t, err)
+	// 起点 auto_renew=**true**：被静默置 false 才是可观测的写错（起点 false 时
+	// "改成 false" 在行上看不出来，只剩事件可辨）。
+	sub, err := svc.CreateSubscription(t.Context(), service.AdminSubscriptionInput{
+		UserID: uid, PlanID: plan.ID, StartsAt: time.Now().UTC().Add(-time.Minute), AutoRenew: true,
+	})
+	require.NoError(t, err)
+	renew := func(body string) *httptest.ResponseRecorder {
+		return do(http.MethodPost, fmt.Sprintf("/api/user/subscriptions/%d/auto-renew", sub.ID), body, tok)
+	}
+
+	// 键缺席 / 显式 null / 整体 null 同一文案 400，且**没有副作用**：行仍是 true、
+	// 没有 auto_renew_off（校验必须在任何写之前）。
+	for _, body := range []string{`{}`, `{"enabled":null}`, `{"enabled": null}`, `null`} {
+		rec := renew(body)
+		require.Equal(t, http.StatusBadRequest, rec.Code, "body %s 必须 400: %s", body, rec.Body.String())
+		require.Contains(t, rec.Body.String(), "enabled is required", "body %s", body)
+		detail, err := svc.GetSubscription(t.Context(), sub.ID)
+		require.NoError(t, err)
+		require.True(t, detail.Subscription.AutoRenew, "body %s：auto_renew 不得被改动", body)
+		for _, e := range detail.Events {
+			require.NotEqual(t, domain.SubscriptionEventAutoRenewOff, e.Action,
+				"body %s：400 必须在任何写之前，不得留下 auto_renew_off", body)
+		}
+	}
+
+	// 显式 false 仍 200，并写 auto_renew_off
+	rec := renew(`{"enabled":false}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var out userapi.UserSubscription
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	require.False(t, out.Subscription.AutoRenew)
+	detail, err := svc.GetSubscription(t.Context(), sub.ID)
+	require.NoError(t, err)
+	require.False(t, detail.Subscription.AutoRenew)
+	require.Equal(t, domain.SubscriptionEventAutoRenewOff, detail.Events[0].Action,
+		"显式 false 是真写：新事件在前的 auto_renew_off")
+
+	// 显式 true 仍 200，并写 auto_renew_on
+	rec = renew(`{"enabled":true}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	require.True(t, out.Subscription.AutoRenew)
+	detail, err = svc.GetSubscription(t.Context(), sub.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionEventAutoRenewOn, detail.Events[0].Action)
+}
+
 // TestUserSubscriptionCheckout 下单：响应形状（含 subscription_id；三个金额/汇率字段
 // 保持 string）、写入的订阅行是 purchase-pending、重复下单 409、未知套餐 404、
 // 开关关闭/支付关闭 503。

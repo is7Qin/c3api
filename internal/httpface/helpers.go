@@ -112,6 +112,52 @@ func DecodeRaw(r *http.Request) ([]byte, error) {
 	return body, nil
 }
 
+// DecodeRequiredScalar 严格解码 body，并强制给定的**标量**键在原始 JSON 对象顶层
+// **出现且值不是显式 `null`**；不满足 ⇒ 400 `<key> is required` 且 ok=false。
+//
+// 为什么需要它：schema 的 `required` **不是运行时校验**（`Decode` 只拒未知键），而
+// bool/number 的「键缺席」「显式 `null`」与「显式零值」解码到结构体后**无法区分**
+// （`json.Unmarshal(null, &bool/number)` 是静默 no-op）⇒ 用零值兜底会静默改语义：
+//   - `{"enabled":null}` / `{}` 建成**下架**套餐（用户面目录里看不见）；
+//   - `{"granted_amount_usd":null}` 把本期授信**清零**（却回 200）；
+//   - `{"enabled":null}` / `{}` 把**已开**的自动续费静默关掉（写一条 `auto_renew_off`）。
+//
+// 显式 `false`/`0` 仍然合法——那是真实意图（"先建后上架"/"这一期不给授信"/"不再续订"）；
+// 显式 `null` 与键缺席**同罪**（写面契约里 `null` 不是"给零值"的意思，是"没给"），故
+// 两者共用一条 400 文案。整体 body 为 `null`（顶层不是对象）同样落到这里——键当然不
+// 存在 ⇒ 400，不会退化成"全零值入参"。
+//
+// 判据只能看原始键值（`HasNonNullJSONKey`），故先 `DecodeRaw` 再看键，最后才走严格
+// 结构校验（`Decode` 读 `DecodeRaw` 已恢复的 body，不二次读网络流）。调用方：管理面
+// `PostSubscriptionPlans`/`PutSubscriptionPlan`（`enabled`）、`PatchSubscriptionCycle`
+// （`granted_amount_usd`）、用户面 `PostUserSubscriptionAutoRenew`（`enabled`）。
+func DecodeRequiredScalar[T any](w http.ResponseWriter, r *http.Request, keys ...string) (T, bool) {
+	var in T
+	body, err := DecodeRaw(r)
+	if err != nil {
+		WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return in, false
+	}
+	for _, key := range keys {
+		// 键缺席与显式 `null` 同一文案：对"必填标量"而言两者都是"没给"，
+		// 分文案只会让调用方以为 `null` 有独立语义。
+		ok, err := HasNonNullJSONKey(body, key)
+		if err != nil {
+			WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+			return in, false
+		}
+		if !ok {
+			WriteErr(w, http.StatusBadRequest, key+" is required")
+			return in, false
+		}
+	}
+	if err := Decode(r, &in); err != nil {
+		WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return in, false
+	}
+	return in, true
+}
+
 // Deref 返回指针指向的值；nil 时返回零值。
 func Deref[T any](p *T) T {
 	if p == nil {

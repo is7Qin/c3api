@@ -204,13 +204,15 @@ tag `subscriptions`（**相对路径** ⇒ 根包 + `BaseURL=/api/admin`，admin
   schema 的 `required` 不是运行时校验（严格解码只拒未知键），故 handler 显式判零值 →
   400 `starts_at is required`。**不得**默认 now：那会把"下月开通"静默变成"今天发一期授信"。
 - **`required` 的标量要判「键在场且不是 `null`」**：唯一的辅助是泛型
-  `decodeRequiredScalarInput[T]`（`internal/handler/subscriptions.go`，`httpface.DecodeRaw` +
-  `httpface.HasNonNullJSONKey`），三个调用点：`PostSubscriptionPlans`/`PutSubscriptionPlan`
-  （`enabled`）与 `PatchSubscriptionCycle`（`granted_amount_usd`）。`enabled`（bool）与
-  `granted_amount_usd`（number）的**键缺席、显式 `null` 与零值解码后都无法区分**
-  （`json.Unmarshal(null, &bool/number)` 是静默 no-op）⇒ 少写一个字段或写 `null` 会把套餐
-  静默建成下架（用户面目录看不见）、把本期授信静默清零（却回 200）。显式 `false`/`0` 仍然合法
-  （"先建后上架"/"这一期不给授信"是真实意图）；**显式 `null` 与键缺席同一文案**
+  `httpface.DecodeRequiredScalar[T]`（`internal/httpface/helpers.go`：`DecodeRaw` 看原始键 +
+  `HasNonNullJSONKey` 判非 `null`，再走严格 `Decode`）。**用户面与管理面共用同一份**（用户面
+  `PostUserSubscriptionAutoRenew` 的 `enabled` 是同一个坑，别再在两个包各写一份）；
+  本包的三个调用点：`PostSubscriptionPlans`/`PutSubscriptionPlan`（`enabled`）与
+  `PatchSubscriptionCycle`（`granted_amount_usd`）。这三个**键缺席、显式 `null` 与零值解码后
+  都无法区分**（`json.Unmarshal(null, &bool/number)` 是静默 no-op）⇒ 少写一个字段或写 `null`
+  会把套餐静默建成下架（用户面目录看不见）、把本期授信静默清零（却回 200）、把**已开**的自动
+  续费静默关掉（用户面 `auto-renew` 回 200 并写一条 `auto_renew_off`）。显式 `false`/`0` 仍然合法
+  （"先建后上架"/"这一期不给授信"/"不再续订"是真实意图）；**显式 `null` 与键缺席同一文案**
   （`<key> is required`），整体 body 为 `null` 也落到同一条 400。别用"默认值兜底"绕过——那等于
   替运营改语义；也别把判据退回 `httpface.HasJSONKey`（它**含**显式 null，只适合"出现即拒"的面）。
 - **`PatchSubscription` 是七字段全量替换**：service 逐字段赋值（缺席即零值）⇒ 契约把七个字段
