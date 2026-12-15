@@ -46,10 +46,12 @@ import (
 // 观测字段/键的上限。这些上限是**日志面契约**（测试逐字断言）：
 //   - `up_message` 200 rune（上游错误文本，去控制字符后截断）；
 //   - `req_*` 三个指纹字段各 300 rune；
-//   - `up_code`/`up_type`/`up_param` 三个上游短标量各 64 rune（`up_code` 入限频键前
-//     复制并截断——不得持有 `respBody` 子串；三者都是上游自由文本，**截断后**再脱敏）；
+//   - `up_code`/`up_type`/`up_param` 三个上游短标量各 64 rune（三者都是上游自由文本，
+//     **先脱敏、后截断**——见下方「脱敏与上限的先后」；`up_code` 入限频键前复制并
+//     截断——不得持有 `respBody` 子串）；
 //   - 顶层键 16 个、type 直方图 distinct 12、键名直方图 distinct 16；
-//   - 结构遍历深度 6（type 值）/ 3（成员名）、节点 20000。
+//   - 结构遍历深度 6（type 值）/ 3（成员名）、节点 20000；**深度上限处只有被跳过的值
+//     仍是容器时才算命中**（标量叶在上限处没有不可观测的成员名/`type` 值，不虚报截断）。
 //
 // 任一上限命中 ⇒ `req_shape_trunc=true`（有界截断必须显式回传，禁止静默少算）。
 //
@@ -57,6 +59,14 @@ import (
 // 上游 4xx 体不只是 `error.message` 会回显我们自己的账号 key，`error.code`/
 // `error.type`/`error.param` 同样是上游可控自由文本 ⇒ 四者进日志前一律
 // `redactPatchKey`（见 `observeUpstreamReject`）。
+//
+// **脱敏与上限的先后是「先脱敏、后截断」**（顺序不是实现细节）：调换顺序时，key 恰好
+// 跨越字段上限的文本在截断后只剩 key 的一段**前缀**，`redactPatchKey` 的精确子串替换
+// 命中不了 ⇒ key 前缀原样落盘。三个实证形状（各有回归用例）：164 rune 的 key 整值当
+// `error.code`/`error.param`、24 rune 的 key 落在 `error.param` 第 41 字符处、`up_message`
+// 的 200 rune 边界。唯一例外是**限频门键**：`(template_id, format, up_code)` 用
+// 「截断后、未脱敏」的原值——脱敏是日志面动作，不改变键的基数与语义（同一上游码不得
+// 因为轮换 key 被当成新键多刷一行）。
 const (
 	upstreamRejectWarnMessage = "upstream rejected request; request shape fingerprint recorded"
 
@@ -133,9 +143,10 @@ func upstreamRejectNameExcluded(name string) bool {
 // 体经常回显我们自己的凭据（`Incorrect API key provided: sk-...`），不只是在
 // `error.message` 里，`error.code`/`error.type`/`error.param` 同样是上游可控文本；
 // 仓库硬规则是「上游回显的账号 key 不得进进程日志」（`forward.go` 的
-// `redactPatchKey` 调用点 + `AGENTS.md` 反模式 #12）。脱敏只发生在限频门放行之后。
-// **限频门的键仍用未脱敏的 `up_code` 原值**：脱敏是日志面动作，不改变键的基数与语义
-// （同一上游码不得因为轮换 key 而被当成新键多刷一行）。
+// `redactPatchKey` 调用点 + `AGENTS.md` 反模式 #12）。脱敏只发生在限频门放行之后，
+// 且**先脱敏、后截断**（见文件头「脱敏与上限的先后」）。**限频门的键仍用未脱敏的
+// `up_code` 原值**：脱敏是日志面动作，不改变键的基数与语义（同一上游码不得因为
+// 轮换 key 而被当成新键多刷一行）。
 //
 // 顺序是**固定**的（spec §3.2.2「实现口径」）：`gjson` 的 `[]byte` 入口会把整个
 // 文档复制一次（`max_body_size` 默认 64 MiB），因此
@@ -160,9 +171,11 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 		return
 	}
 	// ② up_code：`error.code` → `detail.code`（首个非空）。零复制单键扫描
-	// （`gjson.GetBytes` 会整文档复制一次，见文件头）。
-	upCode := truncateRunes(upstreamRejectCode(respBody), upstreamRejectCodeMaxLen)
-	// ③ 限频门：`upCode` 已是独立副本，键不持有 `respBody` 子串。
+	// （`gjson.GetBytes` 会整文档复制一次，见文件头）。`rawCode` 是**未截断、未脱敏**的
+	// 原值：限频门键与日志字段各取所需（门键 = 截断后的原值；日志 = 先脱敏后截断）。
+	rawCode := upstreamRejectCode(respBody)
+	upCode := truncateRunes(rawCode, upstreamRejectCodeMaxLen)
+	// ③ 限频门：`upCode` 已是独立副本，键不持有 `respBody` 子串；键用**未脱敏**原值。
 	if !upstreamRejectGateAllow(templateID, format, upCode) {
 		return
 	}
@@ -179,10 +192,14 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 	// `error.type`/`error.param` 同样可以原样带回我们的凭据 ⇒ 四者进 `logx` 前
 	// 一律过 `redactPatchKey`（空 key 走零分配快路径；放在门放行之后，未观测的上游
 	// 拒绝不付脱敏成本）。脱敏是**日志面**动作：`up_code` 的限频门键（③）用的仍是
-	// 未脱敏原值。`up_type`/`up_param` 与 `up_code` 同属短标量，共用 64 rune 上限
-	// （截断在脱敏之前——上限是字段契约，脱敏是内容变换）。
-	upType := truncateRunes(resp.Get("error.type").String(), upstreamRejectCodeMaxLen)
-	upParam := truncateRunes(resp.Get("error.param").String(), upstreamRejectCodeMaxLen)
+	// 未脱敏原值。
+	//
+	// 每个字段都是 `truncateRunes(redactPatchKey(<未截断原值>), <上限>)`——**先脱敏、
+	// 后截断**。上限是字段契约、脱敏是内容变换，但顺序反过来时跨上限的 key 只剩前缀，
+	// 精确子串替换命中不了 ⇒ 前缀泄漏（见文件头）。`up_type`/`up_param` 与 `up_code`
+	// 同属短标量，共用 64 rune 上限。
+	upType := truncateRunes(redactPatchKey(resp.Get("error.type").String(), upstreamKey), upstreamRejectCodeMaxLen)
+	upParam := truncateRunes(redactPatchKey(resp.Get("error.param").String(), upstreamKey), upstreamRejectCodeMaxLen)
 	p.log.Warn(upstreamRejectWarnMessage,
 		logx.String("request_id", reqID),
 		logx.String("format", string(format)),
@@ -191,10 +208,10 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 		logx.Int64("template_id", templateID),
 		logx.String("quality_lane", string(lane)),
 		logx.Int("up_status", code),
-		logx.String("up_code", redactPatchKey(upCode, upstreamKey)),
-		logx.String("up_type", redactPatchKey(upType, upstreamKey)),
-		logx.String("up_param", redactPatchKey(upParam, upstreamKey)),
-		logx.String("up_message", redactPatchKey(upstreamRejectMessage(resp, respBody), upstreamKey)),
+		logx.String("up_code", truncateRunes(redactPatchKey(rawCode, upstreamKey), upstreamRejectCodeMaxLen)),
+		logx.String("up_type", upType),
+		logx.String("up_param", upParam),
+		logx.String("up_message", truncateRunes(redactPatchKey(upstreamRejectMessage(resp, respBody), upstreamKey), upstreamRejectMessageMaxLen)),
 		logx.String("req_top_keys", topKeys),
 		logx.String("req_type_hist", typeHist),
 		logx.String("req_key_hist", keyHist),
@@ -259,11 +276,13 @@ func upstreamRejectNestedScalar(body []byte, obj, key string) string {
 
 // upstreamRejectMessage 上游拒绝文本（五源兜底，与 `pipeline.go` 的既有兜底
 // 同口径）：`error.message` → `detail`（字符串）→ `detail.message` → `message`
-// → `respBody` 原文。随后去控制字符/换行并 **rune 安全**截断 200。
+// → `respBody` 原文。随后只去控制字符/换行，**不截断**——200 rune 上限由调用点在
+// **脱敏之后**执行（`truncateRunes(redactPatchKey(...), upstreamRejectMessageMaxLen)`：
+// 先截断会让跨边界的 key 只剩前缀、精确子串替换命中不了，见文件头）。
 //
 // 内容只在错误路径、且本来就是上游错误文本；**不得**打印请求内容。返回值**不是**
 // 日志面终值：末源（`respBody` 原文）与 `error.message` 都可能回显我们自己的账号
-// key，调用点必须过 `redactPatchKey(text, upstreamKey)` 再进 `logx`。
+// key，调用点必须先脱敏再截断，才能进 `logx`。
 func upstreamRejectMessage(resp gjson.Result, respBody []byte) string {
 	msg := resp.Get("error.message").String()
 	if msg == "" {
@@ -278,9 +297,9 @@ func upstreamRejectMessage(resp gjson.Result, respBody []byte) string {
 		msg = resp.Get("message").String()
 	}
 	if msg == "" {
-		msg = string(respBody) // 非 JSON 体（如 HTML 4xx 页）：原文截断
+		msg = string(respBody) // 非 JSON 体（如 HTML 4xx 页）：原文（截断由调用点在脱敏后做）
 	}
-	return truncateRunes(sanitizeLogText(msg), upstreamRejectMessageMaxLen)
+	return sanitizeLogText(msg)
 }
 
 // sanitizeLogText 把控制字符/换行替换成空格：日志行是单行 JSON，控制字符进来

@@ -439,9 +439,15 @@
     `logx` 前一律过 `redactPatchKey(…, upstreamKey)`（上游回显的账号 key 不得进进程
     日志，见 `AGENTS.md` 反模式 #12；空 key 零分配快路径，脱敏只在限频门放行后
     执行）。`up_message` 五源兜底到 `respBody` 原文，去控制字符后 **rune 安全截断
-    200**；`up_code`/`up_type`/`up_param` 三个短标量各 **≤64 rune**（截断先于脱敏）。
-    **`up_code` 的限频门键用未脱敏原值**：脱敏是日志面动作，不改变键的基数/语义
-    （把脱敏值入键会让「不同账号 key 被回显成不同 code」塌成同一个键而少报）。
+    200**；`up_code`/`up_type`/`up_param` 三个短标量各 **≤64 rune**。四个字段一律
+    **先脱敏、后截断**（`truncateRunes(redactPatchKey(<未截断原值>), <上限>)`）：顺序
+    反过来时，key 恰好跨字段上限的文本截断后只剩 key 的**前缀**，`redactPatchKey` 的
+    精确子串替换命中不了 ⇒ key 前缀原样落盘（三条回归用例：164 rune 的 key 整值当
+    `error.code`/`error.param`、24 rune 的 key 落在 `error.param` 第 41 字符处、
+    `up_message` 的 200 rune 边界）。
+    **`up_code` 的限频门键用「截断后、未脱敏」的原值**：脱敏是日志面动作，不改变键的
+    基数/语义（把脱敏值入键会让「不同账号 key 被回显成不同 code」塌成同一个键而少报）；
+    键本身必须 ≤64 rune 且不持有 `respBody` 子串。
   - **helper 只接标量**（`reqID/format/routeFormat/accountID/templateID/upstreamKey/
     lane/code/body/respBody`），**不得**出现 `*api.Selection` 形参（`upstreamKey`
     由调用点用 `upstreamKeyOf(sel)` 读好再传，供四个自由文本字段脱敏）；新增该文件必须同提交把
@@ -456,6 +462,10 @@
     整份日志文件面不得出现原 key；另钉「限频门键是未脱敏原码」——两个不同账号 key
     被回显时是两条 WARN，误把脱敏值入键就塌成一条）/ `...UpstreamFieldBounds`
     （`up_type`/`up_param` 的 5000 字节输入截断到 64 rune + 多字节 rune 安全）/
+    `...RedactBeforeTruncate`（顺序缺陷 F-A 的回归：164 rune 的 key 整值当
+    `error.code`/`error.param` ⇒ 字段恰为 `[redacted]`；24 rune 的 key 落在
+    `error.param` 第 41 字符处、key 跨 `up_message` 的 200 rune 边界 ⇒ 字段不含 key 的
+    任一 ≥4 rune 前缀、也不含完整 key；把 `up_code` 改回「先截断后脱敏」即红）/
     `...FingerprintBounds`
     （distinct 上限、两条深度路径同判（容器在深度上限处才置 `trunc`，标量叶不置）、
     节点上限、metadata 体量、

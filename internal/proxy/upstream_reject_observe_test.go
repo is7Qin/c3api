@@ -10,7 +10,8 @@ package proxy
 //   - 限频键 `(template_id, format, up_code)` 与 `up_code` 的复制+截断；
 //   - 四个上游自由文本字段（`up_message`/`up_code`/`up_type`/`up_param`）的脱敏
 //     （四条回显来源 + 整份日志文件面）与 `up_code`/`up_type`/`up_param` 的 64 rune
-//     上限；
+//     上限；**脱敏先于截断**（key 跨字段上限时的前缀泄漏回归，见
+//     `...RedactBeforeTruncate`）；
 //   - 指纹有界（distinct/深度/节点上限 ⇒ `req_shape_trunc`；深度上限处**只有值仍
 //     是容器**才置 `trunc`，对象成员与数组元素同判）与客户端内容面豁免
 //     （`metadata`/`client_metadata`/`turn_metadata`/`*.properties` 子树整体不下探：
@@ -316,7 +317,8 @@ func TestUpstreamRejectObserveRedactsUpstreamKey(t *testing.T) {
 // TestUpstreamRejectObserveUpstreamFieldBounds `up_type`/`up_param` 与 `up_code`
 // 同属 64 rune 上限（`upstreamRejectCodeMaxLen`）：上游可以把任意长自由文本
 // 塞进 `error.type`/`error.param`，不设上限就是无界日志面。截断是 rune 安全的
-// （不切半个字符），且发生在脱敏之前。
+// （不切半个字符）；脱敏**先于**截断（跨上限的 key 不会只剩前缀，见
+// `...RedactBeforeTruncate`）。
 func TestUpstreamRejectObserveUpstreamFieldBounds(t *testing.T) {
 	resetUpstreamRejectGate()
 	fx := newRejectWarnFixture(t)
@@ -351,6 +353,99 @@ func TestUpstreamRejectObserveUpstreamFieldBounds(t *testing.T) {
 		require.LessOrEqual(t, len([]rune(got)), upstreamRejectCodeMaxLen,
 			"%s：日志面 ≤64 rune", tc.name)
 	}
+}
+
+// TestUpstreamRejectObserveRedactBeforeTruncate 顺序缺陷 F-A 的回归：四个上游自由
+// 文本字段**先脱敏、后截断**。
+//
+// 反过来的实现（先截断、后脱敏）在 key 跨越字段上限时把文本切成 key 的**前缀**，
+// `redactPatchKey` 的精确子串替换命中不了 ⇒ 前缀原样落盘（评审实证的三个形状）。
+// 三格分别钉住：整值超上限（164 rune 的 key 当 `error.code`/`error.param`）、key 落在
+// `error.param` 的 64 rune 边界、key 落在 `up_message` 的 200 rune 边界。
+func TestUpstreamRejectObserveRedactBeforeTruncate(t *testing.T) {
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	p := &Proxy{log: fx.logger}
+	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
+	// observeOnce 跑一格观测（每格唯一 template_id/up_code ⇒ 不被限频抑制）。
+	observeOnce := func(t *testing.T, tpl int64, key, respBody string) map[string]any {
+		t.Helper()
+		before := len(fx.records(t))
+		p.observeUpstreamReject("req-order", domain.FormatOpenAIResponses, "", 42, tpl, key,
+			api.AttemptLanePrimary, 400, body, []byte(respBody))
+		recs := fx.records(t)
+		require.Len(t, recs, before+1, "唯一 up_code ⇒ 不被限频抑制")
+		return recs[len(recs)-1]
+	}
+	// requireNoKeyPrefix 断言文本里没有 key 的任一 ≥4 rune 前缀（含完整 key）。
+	requireNoKeyPrefix := func(t *testing.T, text, key, name string) {
+		t.Helper()
+		for n := 4; n <= len(key); n++ {
+			require.NotContains(t, text, key[:n],
+				"%s：不得含 key 的 %d rune 前缀（跨上限的前缀泄漏）", name, n)
+		}
+	}
+
+	t.Run("① 164 rune key 整值当 error.code / error.param", func(t *testing.T) {
+		// key（164 rune）远长于 64 rune 上限：先截断的实现只留 64 rune 前缀，脱敏
+		// 命中不了；先脱敏的实现整值替换 ⇒ 字段恰为 `[redacted]`。
+		longKey := "sk-" + strings.Repeat("9", 161) // 3 + 161 = 164 rune
+		require.Len(t, []rune(longKey), 164)
+		require.Greater(t, len([]rune(longKey)), upstreamRejectCodeMaxLen,
+			"key 必须长于字段上限，否则本格测不到顺序")
+
+		rec := observeOnce(t, 701, longKey,
+			`{"error":{"code":"`+longKey+`","message":"bad code","param":"`+longKey+`"}}`)
+		require.Equal(t, "[redacted]", rec["up_code"], "up_code：先脱敏后截断 ⇒ 整值替换")
+		require.Equal(t, "[redacted]", rec["up_param"], "up_param：先脱敏后截断 ⇒ 整值替换")
+
+		// 整份日志文件面：key 的任一 ≥4 rune 前缀都不许落盘。
+		raw, err := os.ReadFile(fx.path)
+		require.NoError(t, err)
+		requireNoKeyPrefix(t, string(raw), longKey, "整份日志文件")
+	})
+
+	t.Run("② 24 rune key 落在 error.param 第 41 字符处", func(t *testing.T) {
+		// key 从第 41 个字符起、长 24 rune ⇒ 恰在 64 rune 上限处结束（字段后方还有
+		// 文本，所以确实发生截断）。先截断的实现把**整个 key**留在字段里。
+		key := "sk-live-" + strings.Repeat("z", 16) // 8 + 16 = 24 rune
+		require.Len(t, []rune(key), 24)
+		param := strings.Repeat("p", 40) + key + strings.Repeat("q", 40)
+		rec := observeOnce(t, 702, key,
+			`{"error":{"code":"param_straddle_41","param":"`+param+`"}}`)
+
+		field := rec["up_param"].(string)
+		require.Equal(t, strings.Repeat("p", 40)+"[redacted]"+strings.Repeat("q", 14), field,
+			"先脱敏后截断：40 个 p + [redacted] + 余下的 14 个 q（共 64 rune）")
+		requireNoKeyPrefix(t, field, key, "up_param（key 起于第 41 字符）")
+	})
+
+	t.Run("②′ 24 rune key 跨过 64 rune 上限（只剩前缀）", func(t *testing.T) {
+		// key 从第 49 个字符起 ⇒ 截断落在 key 内部（先截断的实现只剩前 16 rune）。
+		// 这是「看起来只泄漏一小段」的形状，正是脱敏命不中的直接证据。
+		key := "sk-live-" + strings.Repeat("z", 16)
+		param := strings.Repeat("p", 48) + key + strings.Repeat("q", 40)
+		rec := observeOnce(t, 704, key,
+			`{"error":{"code":"param_straddle_49","param":"`+param+`"}}`)
+
+		field := rec["up_param"].(string)
+		require.Equal(t, strings.Repeat("p", 48)+"[redacted]"+strings.Repeat("q", 6), field,
+			"先脱敏后截断：48 个 p + [redacted] + 余下的 6 个 q（共 64 rune）")
+		requireNoKeyPrefix(t, field, key, "up_param（key 跨上限）")
+	})
+
+	t.Run("③ key 跨 up_message 的 200 rune 边界", func(t *testing.T) {
+		// key 从第 191 个字符起 ⇒ 先截断的实现只剩 key 的前 10 rune（前缀落盘）。
+		key := "sk-live-" + strings.Repeat("z", 16)
+		msg := strings.Repeat("m", 190) + key + strings.Repeat("n", 40)
+		rec := observeOnce(t, 703, key,
+			`{"error":{"code":"message_straddle","message":"`+msg+`"}}`)
+
+		field := rec["up_message"].(string)
+		require.Equal(t, strings.Repeat("m", 190)+"[redacted]", field,
+			"先脱敏后截断：200 rune 恰好装下 190 个 m + [redacted]")
+		requireNoKeyPrefix(t, field, key, "up_message（key 跨 200 rune 边界）")
+	})
 }
 
 // TestUpstreamRejectObserveFingerprintBounds 指纹有界：distinct/深度/节点上限都
