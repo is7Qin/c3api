@@ -98,6 +98,18 @@ function PeriodLabelView({ kind, count }: { kind: PeriodKind; count: number }) {
   return <span className="tabular-nums">{t(label.key, { count: label.count })}</span>
 }
 
+// 读面失败的唯一出口：固定文案 + 重试（**不**渲染服务端原文，spec §6/§10）。
+// 本页有 4 个读面（列表 / 详情 / 套餐候选两处消费者）⇒ 收口成一个组件，别复制四份。
+function LoadFailed({ onRetry }: { onRetry: () => void }) {
+  const { t } = useTranslation()
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <p className="text-sm text-destructive">{t('subscriptions.errors.loadFailed')}</p>
+      <Button variant="outline" size="sm" onClick={onRetry}>{t('subscriptions.errors.retry')}</Button>
+    </div>
+  )
+}
+
 // 非负整数解析（空 ⇒ null，非法 ⇒ undefined）。
 function parseIntInput(raw: string): number | null | undefined {
   const s = raw.trim()
@@ -267,8 +279,21 @@ export default function Subscriptions() {
   const openCycle = detail?.cycles.find((c) => c.settled_at == null)
   const openGranted = openCycle?.granted_amount_usd ?? null
 
+  // 开框入口一律先 `reset()`（照 pages/user/keys.tsx 先例）：mutation 的 error 会跨次保留，
+  // 不 reset 就会在下一次打开时把「上一次的失败」当成这一次的结果展示。
+  const openGrant = () => {
+    if (!sub) return
+    grantMut.reset()
+    setGrantFor(sub)
+  }
+  const openRevoke = () => {
+    if (!sub) return
+    revokeMut.reset()
+    setRevokeFor(sub)
+  }
   const openTerms = () => {
     if (!sub) return
+    termsMut.reset()
     setTermsForm({
       period_kind: sub.period_kind,
       period_count: String(sub.period_count),
@@ -327,6 +352,7 @@ export default function Subscriptions() {
     })
   }
   const openCycleEditor = () => {
+    cycleMut.reset()
     setCycleAmount(openGranted == null ? '' : String(openGranted))
     setCycleErr(null)
     setCycleOpen(true)
@@ -374,7 +400,7 @@ export default function Subscriptions() {
           <h1 className="text-2xl font-semibold tracking-tight">{t('subscriptions.title')}</h1>
           <p className="text-sm text-muted-foreground">{t('subscriptions.subtitle')}</p>
         </div>
-        <Button onClick={() => { setCreateErr(null); setCreateOpen(true) }}>
+        <Button onClick={() => { createMut.reset(); setCreateErr(null); setCreateOpen(true) }}>
           <CalendarClock /> {t('subscriptions.actions.create')}
         </Button>
       </div>
@@ -422,10 +448,7 @@ export default function Subscriptions() {
       </div>
 
       {listQ.isError ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <p className="text-sm text-destructive">{t('subscriptions.errors.loadFailed')}</p>
-          <Button variant="outline" size="sm" onClick={() => listQ.refetch()}>{t('subscriptions.errors.retry')}</Button>
-        </div>
+        <LoadFailed onRetry={() => listQ.refetch()} />
       ) : listQ.isLoading ? (
         <div className="space-y-2">{Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-12" />)}</div>
       ) : rows.length === 0 ? (
@@ -486,10 +509,7 @@ export default function Subscriptions() {
             <DialogDescription>{t('subscriptions.detail.desc')}</DialogDescription>
           </DialogHeader>
           {detailQ.isError ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <p className="text-sm text-destructive">{t('subscriptions.errors.loadFailed')}</p>
-              <Button variant="outline" size="sm" onClick={() => detailQ.refetch()}>{t('subscriptions.errors.retry')}</Button>
-            </div>
+            <LoadFailed onRetry={() => detailQ.refetch()} />
           ) : detailQ.isLoading || !detail || !sub ? (
             <div className="space-y-2">{Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-10" />)}</div>
           ) : (
@@ -629,7 +649,7 @@ export default function Subscriptions() {
           )}
           <DialogFooter className="sm:justify-between">
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" onClick={() => sub && setGrantFor(sub)} disabled={!sub}>
+              <Button variant="outline" size="sm" onClick={openGrant} disabled={!sub}>
                 <RefreshCw /> {t('subscriptions.actions.grant')}
               </Button>
               <Button variant="outline" size="sm" onClick={openTerms} disabled={!sub}>
@@ -638,10 +658,10 @@ export default function Subscriptions() {
               <Button variant="outline" size="sm" onClick={openCycleEditor} disabled={!sub || !openCycle}>
                 <Repeat /> {t('subscriptions.actions.patchCycle')}
               </Button>
-              <Button variant="outline" size="sm" onClick={() => setChangeOpen(true)} disabled={!sub}>
+              <Button variant="outline" size="sm" onClick={() => { changeMut.reset(); setChangeOpen(true) }} disabled={!sub}>
                 <CalendarClock /> {t('subscriptions.actions.change')}
               </Button>
-              <Button variant="destructive" size="sm" onClick={() => sub && setRevokeFor(sub)} disabled={!sub}>
+              <Button variant="destructive" size="sm" onClick={openRevoke} disabled={!sub}>
                 <ShieldOff /> {t('subscriptions.actions.revoke')}
               </Button>
             </div>
@@ -664,12 +684,21 @@ export default function Subscriptions() {
             </div>
             <div className="space-y-1.5">
               <Label>{t('subscriptions.create.planId')}</Label>
-              <Select items={planItems} value={createPlanId} onValueChange={(v) => { setCreatePlanId(v); setCreateErr(null) }}>
-                <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {plans.map((p) => <SelectItem key={p.id} value={String(p.id)} label={p.name}>{p.name}</SelectItem>)}
-                </SelectContent>
-              </Select>
+              {plansQ.isError ? (
+                <LoadFailed onRetry={() => plansQ.refetch()} />
+              ) : plansQ.isPending ? (
+                <Skeleton className="h-9" />
+              ) : (
+                <Select items={planItems} value={createPlanId} onValueChange={(v) => { setCreatePlanId(v); setCreateErr(null) }}>
+                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {plans.map((p) => <SelectItem key={p.id} value={String(p.id)} label={p.name}>{p.name}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              )}
+              {!plansQ.isError && !plansQ.isPending && plans.length === 0 && (
+                <p className="text-xs text-muted-foreground">{t('subscriptions.create.noPlans')}</p>
+              )}
             </div>
             <div className="space-y-1.5">
               <Label>{t('subscriptions.create.startsAt')}</Label>
@@ -807,7 +836,13 @@ export default function Subscriptions() {
             <DialogTitle>{t('subscriptions.change.title')}</DialogTitle>
             <DialogDescription>{t('subscriptions.change.desc')}</DialogDescription>
           </DialogHeader>
-          {upgradeTargets.length === 0 ? (
+          {/* 候选来自 plansQ：**读取失败**与「确实没有更贵的套餐」是两件事，
+              失败时不能说成 noTargets（那是空列表的措辞）。 */}
+          {plansQ.isError ? (
+            <LoadFailed onRetry={() => plansQ.refetch()} />
+          ) : plansQ.isPending ? (
+            <div className="space-y-2">{Array.from({ length: 2 }).map((_, i) => <Skeleton key={i} className="h-9" />)}</div>
+          ) : upgradeTargets.length === 0 ? (
             <p className="text-sm text-muted-foreground">{t('subscriptions.change.noTargets')}</p>
           ) : (
             <div className="space-y-1.5">
@@ -829,7 +864,7 @@ export default function Subscriptions() {
               <p className="text-xs text-muted-foreground">{t('subscriptions.change.targetHint')}</p>
             </div>
           )}
-          {/* D3：降级 / 余额不足两态用**冻结哨兵**区分；其余错误回落到服务端文案。 */}
+          {/* D3：降级 / 余额不足两态用**冻结哨兵**区分；其余错误按状态码映射固定文案。 */}
           {changeHint === 'downgrade' && <p className="text-sm text-amber-700 dark:text-amber-400">{t('subscriptions.downgradeHint')}</p>}
           {changeHint === 'insufficient' && <p className="text-sm text-destructive">{t('subscriptions.insufficientBalance')}</p>}
           {changeMut.isError && changeHint == null && (

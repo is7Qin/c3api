@@ -17,7 +17,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
-import { Package, Pencil, Plus, Trash2 } from 'lucide-react'
+import { Loader2, Package, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
 import { useDebounced } from '@/lib/use-debounced'
@@ -252,25 +252,42 @@ export default function SubscriptionPlans() {
   const [editing, setEditing] = useState<SubscriptionPlan | 'new' | null>(null)
   const [form, setForm] = useState<PlanForm>(emptyForm())
   const [formErr, setFormErr] = useState<string | null>(null)
+  // 编辑器里的行是「列表快照」而不是最新行（`getSubscriptionPlan` 失败）时就地提示。
+  const [editStale, setEditStale] = useState(false)
   // D6：待确认的写模型（确认框关闭前不提交）。
   const [pendingInput, setPendingInput] = useState<SubscriptionPlanInput | null>(null)
   const [deleting, setDeleting] = useState<SubscriptionPlan | null>(null)
 
+  const openEditor = (row: SubscriptionPlan, stale: boolean) => {
+    setForm(formOf(row))
+    setFormErr(null)
+    setEditStale(stale)
+    setEditing(row)
+  }
   const openNew = () => {
     setForm(emptyForm())
     setFormErr(null)
+    setEditStale(false)
     setEditing('new')
   }
+  // 打开编辑器先取**最新一行**：列表行是上一次列表查询的投影，上下架/改名/软删都发生在
+  // 别处，`SubscriptionPlanInput` 又是整体替换 ⇒ 拿旧行保存会静默把别的字段写回去。
+  // 读失败退回列表行并就地提示（编辑入口不该被一次读失败挡住）。
+  const editFetch = useMutation({
+    mutationFn: (plan: SubscriptionPlan) => api.getSubscriptionPlan(plan.id),
+    onSuccess: (fresh) => openEditor(fresh, false),
+    onError: (_err, plan) => openEditor(plan, true),
+  })
   const openEdit = (plan: SubscriptionPlan) => {
-    setForm(formOf(plan))
-    setFormErr(null)
-    setEditing(plan)
+    editFetch.reset()
+    editFetch.mutate(plan)
   }
   const closeEditor = () => {
-    if (createMut.isPending || updateMut.isPending) return
+    if (createMut.isPending || updateMut.isPending || editFetch.isPending) return
     setEditing(null)
     setPendingInput(null)
     setFormErr(null)
+    setEditStale(false)
   }
   const updateForm = (patch: Partial<PlanForm>) => {
     setForm((f) => ({ ...f, ...patch }))
@@ -388,8 +405,10 @@ export default function SubscriptionPlans() {
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex justify-end gap-1">
-                          <Button variant="ghost" size="icon-sm" title={t('common.edit')} onClick={() => openEdit(plan)}>
-                            <Pencil />
+                          {/* 打开前要取最新一行：取数期间图标转圈（同 upstream-models-dialog 先例），
+                              避免「点了没反应」。 */}
+                          <Button variant="ghost" size="icon-sm" title={t('common.edit')} disabled={editFetch.isPending} onClick={() => openEdit(plan)}>
+                            {editFetch.isPending ? <Loader2 className="animate-spin" /> : <Pencil />}
                           </Button>
                           <Button
                             variant="ghost"
@@ -397,7 +416,7 @@ export default function SubscriptionPlans() {
                             className="text-destructive"
                             title={t('common.delete')}
                             disabled={softDeleted || deleteMut.isPending}
-                            onClick={() => setDeleting(plan)}
+                            onClick={() => { deleteMut.reset(); setDeleting(plan) }}
                           >
                             <Trash2 />
                           </Button>
@@ -497,6 +516,7 @@ export default function SubscriptionPlans() {
               </div>
             </div>
           </div>
+          {editStale && <p className="text-xs text-amber-700 dark:text-amber-400">{t('subscriptions.plans.staleRow')}</p>}
           {formErr && <p className="text-sm text-destructive">{formErr}</p>}
           {saveError && <p className="text-sm text-destructive">{t(planMutateErrorKey(saveError))}</p>}
           <DialogFooter>

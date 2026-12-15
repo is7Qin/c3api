@@ -545,6 +545,8 @@ export class ApiClient {
   createSubscriptionPlan = (b: components['schemas']['SubscriptionPlanInput']) =>
     this.request<components['schemas']['SubscriptionPlan']>('/subscription-plans', { method: 'POST', body: JSON.stringify(b) })
   // 详情面**含软删行**（存量订阅的 plan_id 仍指向它）：404 才是「不存在」。
+  // 消费者 = `subscription-plans.tsx` 的 `openEdit`：打开编辑器时取最新一行（列表行可能
+  // 已被别处改过），失败退回列表行并提示。
   getSubscriptionPlan = (id: number) =>
     this.request<components['schemas']['SubscriptionPlan']>(`/subscription-plans/${id}`)
   // 整体替换：10 个 required 键必须在场且非 null（只发 `{enabled}` 必 400）⇒ 调用方用
@@ -590,7 +592,10 @@ export class ApiClient {
   // 参数装配只走 `lib/subscription.ts` 的 `userSubscriptionListParams`。
   listUserSubscriptions = (p?: { page?: number; page_size?: number }) =>
     this.request<components['schemas']['UserSubscriptionList']>('/subscriptions', { params: toQuery(p) })
-  // 下单（建 pending 订阅行 + 订阅订单）：pay_url 已签名，跳转前必须展示 pay_amount 权威值。
+  // 下单（建 pending 订阅行 + 订阅订单）：pay_url 已签名 ⇒ 订阅面**只做跳转**，不展示
+  // pay_amount。⚠ 「跳转前必须展示 pay_amount 权威值」是**钱包充值单**的口径（页面把金额
+  // 交给支付页前先回显），对订阅 checkout 不成立；跨 spec 是否也要覆盖订阅单待用户裁决，
+  // 在那之前不要照抄到这一面。
   checkoutSubscription = (b: components['schemas']['PostUserSubscriptionCheckoutRequest']) =>
     this.request<components['schemas']['PostUserSubscriptionCheckoutResponse']>('/subscriptions/checkout', { method: 'POST', body: JSON.stringify(b) })
   // 开/关自动续费（关 = 不再续订 ≠ 吊销；非本人 ⇒ 404，已 expired/canceled ⇒ 409）。

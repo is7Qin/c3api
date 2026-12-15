@@ -150,6 +150,9 @@ describe('W2 套餐页（管理面）', () => {
     }
     // 确认框里的按钮才真正提交（提交路径经过 pendingInput）。
     assert.ok(PLANS.includes('setPendingInput(built.input)'), '未确认前必须停在确认框')
+    // D6 双重提交守卫：`commit(` 恰两处（submit 的直通分支 + 确认框的确认分支）；
+    // 多一处就是「没确认也提交」的第三条路径，少一处就是一端失效。
+    assert.equal(count(PLANS, 'commit('), 2, 'D6 提交路径只允许两条（直通 + 确认框）')
   })
 
   it('上下架开关走**整行投影**（10 required 键），软删行禁用', () => {
@@ -377,5 +380,47 @@ describe('W1/W7 设置页与 client 面', () => {
     ]) {
       assert.equal(existsSync(new URL(rel, import.meta.url)), true, `缺少页面 ${rel}`)
     }
+  })
+})
+
+describe('D3 评审轮修复（读失败三态 / 开框 reset / 页面级错误出口）', () => {
+  it('M1：开自动续费失败在页面级可见（关的失败才留在确认框里）', () => {
+    assert.ok(USER_SUB.includes('renewMut.error && renewOffFor == null'), '开失败必须落到页面级错误条')
+    assert.ok(USER_SUB.includes('t(subscriptionErrorKey(errorStatus(renewMut.error)))'), '页面级错误条走状态码映射')
+    assert.ok(USER_SUB.includes('items.length === 0 && page > 1'), '末页被清空必须回第 1 页')
+    // 两个入口共用一个 mutation：开框/发起前 reset，否则上一次「开」的失败会被当成
+    // 这一次「关」的结果显示在确认框里。
+    assert.equal(count(USER_SUB, 'renewMut.reset()'), 1, '自动续费动作前必须 reset')
+  })
+
+  it('M2：我的订阅读失败有说明 + 重试（否则认购按钮静默全灰）', () => {
+    assert.equal(count(USER_PLANS, 'mineQ.refetch()'), 1, '读失败必须可重试')
+    assert.ok(USER_PLANS.includes('{mineQ.isError && ('), '读失败必须在页面上说明')
+    assert.ok(USER_PLANS.includes('const mineLoaded = mineQ.isSuccess'), 'canBuy 仍以读成功为前提')
+  })
+
+  it('m7：渠道列表加载中不判 noPayTypes（不闪现「没有可用支付方式」）', () => {
+    assert.ok(USER_PLANS.includes('!methodsQ.isPending && methods.length === 0'))
+  })
+
+  it('m1：管理面套餐候选三态（读取失败 ≠ 空列表）', () => {
+    assert.equal(count(SUBS, 'plansQ.isError ? ('), 2, '两处消费者（开通下拉 / 升级候选）都要错误态')
+    assert.equal(count(SUBS, 'plansQ.isPending ? ('), 2, '两处消费者都要加载态')
+    assert.equal(count(SUBS, 'subscriptions.change.noTargets'), 1, '「没有可升级套餐」只在成功分支')
+    assert.equal(count(SUBS, 'subscriptions.create.noPlans'), 1, '「没有上架套餐」只在成功分支')
+    assert.ok(SUBS.includes('!plansQ.isError && !plansQ.isPending && plans.length === 0'), '空列表措辞必须在错误/加载之外')
+  })
+
+  it('m3：六个开框入口先 reset（重开不带上一次的失败）', () => {
+    for (const needle of ['createMut.reset()', 'grantMut.reset()', 'revokeMut.reset()', 'termsMut.reset()', 'cycleMut.reset()']) {
+      assert.equal(count(SUBS, needle), 1, `订阅页缺 ${needle}`)
+    }
+    assert.equal(count(PLANS, 'deleteMut.reset()'), 1, '删除确认框重开前必须 reset')
+  })
+
+  it('m2：getSubscriptionPlan 有真消费者（打开编辑器取最新一行，失败退回列表行并提示）', () => {
+    assert.equal(count(PLANS, 'api.getSubscriptionPlan('), 1)
+    assert.ok(PLANS.includes('onError: (_err, plan) => openEditor(plan, true)'), '读失败必须退回列表行')
+    assert.equal(count(PLANS, 'subscriptions.plans.staleRow'), 1, '退回列表行必须在框内可见')
   })
 })

@@ -12,7 +12,7 @@
 //    `userSubscriptionListParams`，页面只给 10/20 两档。
 //  - 关自动续费 = 不再续订（≠ 吊销）：未用完授信到期作废、不退款 ⇒ **二次确认**。
 //  - 不显示 events/actor/detail 等运维字段；金额只经 `fmtUSD`。
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { ChevronLeft, ChevronRight, Repeat, Wallet } from 'lucide-react'
@@ -190,6 +190,12 @@ export default function UserSubscriptionPage() {
   const total = listQ.data?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(total / params.page_size))
 
+  // 末页死胡同守卫（与 subscription-plans.tsx 同款）：关自动续费/翻页把当前页清空时回
+  // 第 1 页——否则停在空态页，分页器被空态分支吞掉，没有返回入口。
+  useEffect(() => {
+    if (!listQ.isLoading && !listQ.isError && items.length === 0 && page > 1) setPage(1)
+  }, [listQ.isLoading, listQ.isError, items.length, page])
+
   // 关自动续费要二次确认（不再续订 = 到期作废，不可逆）。
   const [renewOffFor, setRenewOffFor] = useState<UserSubscription | null>(null)
   const renewMut = useMutation({
@@ -202,6 +208,9 @@ export default function UserSubscriptionPage() {
   })
   const toggleRenew = (item: UserSubscription, next: boolean) => {
     // 开 = 立即生效；关 = 先确认（未用完授信到期作废、不退款）。
+    // 每次动作前先 reset：上一次「开」的失败不能当成这一次「关」的结果展示在确认框里
+    // （管理面 m3 同款；此处两个入口共用一个 mutation）。
+    renewMut.reset()
     if (next) renewMut.mutate({ id: item.subscription.id, enabled: true })
     else setRenewOffFor(item)
   }
@@ -217,6 +226,13 @@ export default function UserSubscriptionPage() {
           <Repeat /> {t('subscriptions.user.subscription.browse')}
         </Button>
       </div>
+
+      {/* 开自动续费**没有确认框**：失败必须在这一层给出口（关的失败在确认框里就地显示）。
+          `renewOffFor == null` 保证两处不会同时出现；`toggleRenew` 每次动作前 reset，
+          所以条上与框里都不会是上一次尝试的残留。 */}
+      {renewMut.error && renewOffFor == null && (
+        <p className="text-sm text-destructive">{t(subscriptionErrorKey(errorStatus(renewMut.error)))}</p>
+      )}
 
       {listQ.isError ? (
         <div className="flex flex-wrap items-center gap-2">

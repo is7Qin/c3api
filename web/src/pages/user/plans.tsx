@@ -89,9 +89,10 @@ export default function UserPlans() {
 
   const methodItems = Object.fromEntries(methods.map((m) => [m.pay_type, `${m.pay_type} · ${m.currency}`]))
   // 禁用原因按优先级：支付未启用 > 无渠道 > 已有活跃订阅（三者互斥地给一条说明）。
+  // 渠道列表仍在加载时**不判** noPayTypes：否则每次进页都先闪一句「没有可用支付方式」。
   const blockedKey = !payment
     ? 'subscriptions.user.plans.paymentDisabled'
-    : methods.length === 0
+    : !methodsQ.isPending && methods.length === 0
       ? 'subscriptions.user.plans.noPayTypes'
       : hasActive
         ? 'subscriptions.user.plans.alreadySubscribed'
@@ -114,6 +115,15 @@ export default function UserPlans() {
         <p className="rounded-[10px] border border-border/60 bg-black/[0.02] px-3 py-2 text-sm text-muted-foreground dark:bg-white/[0.03]">
           {t(blockedKey)}
         </p>
+      )}
+
+      {/* 我的订阅读失败 ⇒ 判不出「已有活跃订阅」，`canBuy` 会保持 false：必须说明原因并
+          给重试入口，否则用户只看到一排灰按钮（与 plansQ 同款 loadFailed 错误态）。 */}
+      {mineQ.isError && (
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-sm text-destructive">{t('subscriptions.errors.loadFailed')}</p>
+          <Button variant="outline" size="sm" onClick={() => mineQ.refetch()}>{t('subscriptions.errors.retry')}</Button>
+        </div>
       )}
 
       {plansQ.isError ? (
