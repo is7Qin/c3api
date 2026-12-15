@@ -396,8 +396,8 @@ const (
 // subscription_events.action 词表（设计 §6.1：DB 只兜形状 `^[a-z_]{1,24}$`，词表在 Go）。
 //
 // **长度 ≤24 是硬约束**（0023 的 `subscription_events_action_shape` CHECK）：名字超长在
-// DB 层是 23514，不是编译错。本包的 `TestSubscriptionEventActions` 逐条钉住长度与形状，
-// 加新动作必须先过那条用例。
+// DB 层是 23514，不是编译错。本包的 `TestSubscriptionEventActionVocabulary` 逐条钉住长度与
+// 形状，加新动作必须先过那条用例。
 const (
 	// SubscriptionEventLatePaymentManual 已收款但无法安全发放（付款拖过整期 / 跨整期 /
 	// 终态迟到付款 / 其他 skipped）⇒ 置 paid + 人工处置（spec §1 履约 ②③′④）。
@@ -413,8 +413,13 @@ const (
 	SubscriptionEventCheckoutPayURLFailed = "checkout_payurl_failed"
 	// SubscriptionEventAdminGrantNoOrder 管理员免单开通（`source='admin'`、无订单）。
 	SubscriptionEventAdminGrantNoOrder = "admin_grant_no_order"
-	// SubscriptionEventCycleOverride 管理员改本期额度（不改条款）。
+	// SubscriptionEventCycleOverride 管理员改**本期**额度（`detail.scope='cycle'`）或
+	// 升级折算（`detail.scope='upgrade'`）——两者都是"周期行被覆盖"的语义。
 	SubscriptionEventCycleOverride = "cycle_override"
+	// SubscriptionEventTermsOverride 管理员改**条款**（影响后续每期，不改当前周期/授信；
+	// 设计 §7.5 的上半句）。与 `cycle_override` 分开是因为报表要能区分
+	// 「改了这一期」与「改了以后每期」——共用一个词会把两类事混成一条时间线。
+	SubscriptionEventTermsOverride = "terms_override"
 	// SubscriptionEventCycleSkipped 该槽不建周期行（`B_{n+1} <= now` / `bp < 100` /
 	// 折算后 0）。
 	SubscriptionEventCycleSkipped = "cycle_skipped"
@@ -437,9 +442,10 @@ func SubscriptionEventActions() []string {
 		SubscriptionEventLatePaymentManual, SubscriptionEventEarlyPayment,
 		SubscriptionEventDoublePay, SubscriptionEventCheckoutAbandoned,
 		SubscriptionEventCheckoutPayURLFailed, SubscriptionEventAdminGrantNoOrder,
-		SubscriptionEventCycleOverride, SubscriptionEventCycleSkipped,
-		SubscriptionEventAutoRenewOn, SubscriptionEventAutoRenewOff,
-		SubscriptionEventPaymentUnfulfilled, SubscriptionEventRevoked,
+		SubscriptionEventCycleOverride, SubscriptionEventTermsOverride,
+		SubscriptionEventCycleSkipped, SubscriptionEventAutoRenewOn,
+		SubscriptionEventAutoRenewOff, SubscriptionEventPaymentUnfulfilled,
+		SubscriptionEventRevoked,
 	}
 }
 

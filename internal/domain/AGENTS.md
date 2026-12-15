@@ -190,8 +190,10 @@ go test ./internal/probe/ ./internal/service/ -run TestProbe -count=1
   1e15 与 1e15+1 判成相等 ⇒ 边界降级被静默放行。
 - 四个 struct（`SubscriptionPlan`/`Subscription`/`SubscriptionCycle`/`SubscriptionEvent`）+
   `SubscriptionOrderMeta`（`orders` 四列的 raw 投影）+ `SubscriptionCycleSettlement`（收口结果）+
-  事件词表常量（`SubscriptionEvent*`，**必须**满足 0023 的 `^[a-z_]{1,24}$`，`TestSubscriptionEventActions`
-  逐条钉住）。
+  事件词表常量（`SubscriptionEvent*`，**必须**满足 0023 的 `^[a-z_]{1,24}$`，
+  `TestSubscriptionEventActionVocabulary` 逐条钉住形状/唯一性/长度）。词表里「改本期」
+  （`cycle_override`）与「改条款」（`terms_override`）是**两个**词：报表要能区分一次性覆盖与
+  后续每期的条款变更，禁止复用。
 - `domain.BalanceLogSource` 增 `subscription_charge`（订阅扣款流水），
   `internal/ent/schema/balance_log.go` 的枚举 Values 必须同步（`TestBalanceSourceSubscriptionCharge`
   断言两边逐字一致；`balance_logs.source` 是 varchar 无 CHECK，故 0001 零 diff）。

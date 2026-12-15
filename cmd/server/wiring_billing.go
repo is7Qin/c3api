@@ -349,10 +349,13 @@ func newBillingFace(d billingDeps) *billingFace {
 		OrgFundReload: orgFundReloader(f.billBalances),
 		TimeLocation:  svcLoc,
 		// 订阅锚点网格的墙钟时区（设计 §7.2 F7；任务 spec `subscription-service` §2）：
-		// **空 = UTC**（与 TimeLocation 的 nil = 进程本地不同）。同一份
-		// `server.time_zone` 派生两个消费方——订阅锚点的「每月 1 日 07:00」按该时区
-		// 解释，落库前一律 `.UTC()`；它**不**参与统计时区（统计时区仍是请求级参数）。
-		SubscriptionLocation: subscriptionLocation(svcLoc),
+		// 同一份 `server.time_zone` 派生两个消费方——订阅锚点的「每月 1 日 07:00」按该
+		// 时区解释，落库前一律 `.UTC()`；它**不**参与统计时区（统计时区仍是请求级参数）。
+		// **空 = UTC**（与 TimeLocation 的 nil = 进程本地不同）：归一化只有一处——
+		// `service.New` 的 `subscriptionLocation(deps.SubscriptionLocation)`，本行
+		// 原样传 nil/时区，**不**在组合根再包一层（两处归一会让"空=UTC"这句注释
+		// 与真实行为有两条可能的分叉点）。
+		SubscriptionLocation: svcLoc,
 		// Retention 三表原件（不预先折 min：读 N 张表取最保守 floor 是
 		// domain.StatsKinds 的 Tables 推论，spec §4.5）。
 		Retention: domain.Retention{
@@ -519,20 +522,4 @@ func initOrgPolicy(ctx context.Context, bal *billing.Balances) error {
 		return fmt.Errorf("org policy initial load failed (startup fail-fast: the policy view decides who pays; an empty view would silently charge org members personally): %w", err)
 	}
 	return nil
-}
-
-// subscriptionLocation 把 `server.time_zone` 的解析结果归一成订阅锚点时区
-// （设计 §7.2 F7；任务 spec `subscription-service` §2）：
-//
-//	nil（未配置 server.time_zone）⇒ time.UTC
-//	非 nil                         ⇒ 该 IANA 时区
-//
-// **与 `svcLoc` 的 nil 语义不同**：`svcLoc` 的 nil = 进程本地时区（定价/规则时间
-// 条件的既有回落），订阅锚点的「每月 1 日 07:00」必须有一个确定的解释，进程本地
-// 会让同一条订阅在不同部署时区下产出不同边界 ⇒ 空配置一律 UTC。
-func subscriptionLocation(loc *time.Location) *time.Location {
-	if loc == nil {
-		return time.UTC
-	}
-	return loc
 }

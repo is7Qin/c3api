@@ -503,9 +503,25 @@ func (s *subPGStore) ListAllPaymentChannels(ctx context.Context) ([]*domain.Paym
 	return s.pay.ListAllPaymentChannels(ctx)
 }
 
+// subFailPayURLProvider 是 `BuildPayURL` 恒错的支付协议替身（S9 的 payURL 失败面：
+// 建单成功、签名失败 ⇒ 关单 + pending 行 canceled + `checkout_payurl_failed`）。
+type subFailPayURLProvider struct{ subTestProvider }
+
+func (subFailPayURLProvider) BuildPayURL(domain.AccountConfig, domain.PayRequest) (string, error) {
+	return "", errors.New("pay url signing failed")
+}
+
 // pgSubCheckoutSvc 装配 checkout/履约需要的依赖：设置快照（订阅+支付开、回调基址）
 // + 支付协议替身 + 一条可售渠道。
 func pgSubCheckoutSvc(t *testing.T) (*Service, *repository.Repository) {
+	t.Helper()
+	svc, repos, _ := pgSubCheckoutSvcWith(t, subTestProvider{name: "subpay"})
+	return svc, repos
+}
+
+// pgSubCheckoutSvcWith 同 `pgSubCheckoutSvc`，但可替换支付协议替身，并返回发布记录器
+// （`checkout` 的补偿路径只有一条 publish，用它钉住"不重复发布"）。
+func pgSubCheckoutSvcWith(t *testing.T, provider domain.PaymentProvider) (*Service, *repository.Repository, *pubRecorder) {
 	t.Helper()
 	repos := pgSubRepos(t)
 	ctx := context.Background()
@@ -533,13 +549,14 @@ func pgSubCheckoutSvc(t *testing.T) (*Service, *repository.Repository) {
 	store := &subPGStore{Repository: repos, pay: pay}
 	snap := settingssnap.New(store, nil)
 	require.NoError(t, snap.Load(ctx))
-	reg, err := domain.NewProviderRegistry([]domain.PaymentProvider{subTestProvider{name: "subpay"}})
+	reg, err := domain.NewProviderRegistry([]domain.PaymentProvider{provider})
 	require.NoError(t, err)
+	pr := &pubRecorder{}
 	svc := New(Deps{
 		Store: store, Invalidate: NopInvalidator{}, EmailCodeStore: newFakeStore(),
-		SettingsSnapshot: snap, PaymentRegistry: reg,
+		SettingsSnapshot: snap, PaymentRegistry: reg, Publisher: pr,
 	})
-	return svc, repos
+	return svc, repos, pr
 }
 
 // pgSubExec 在**另一条连接**上执行一条语句（A3 的 FEFO 交错用例需要并发会话）。
@@ -851,13 +868,22 @@ func TestGrantSubscriptionCycle_PG(t *testing.T) {
 		require.Equal(t, periodStart.UTC(), after.StartedAt.UTC(), "锚点永不改写")
 	})
 
-	t.Run("重放幂等：仍返回 already 或已存在周期", func(t *testing.T) {
-		// period_end 已经推到将来 ⇒ 补发前置变成 409（这就是幂等的外部形态）。
-		_, _, err := svc.GrantSubscriptionCycle(ctx, sub.ID, 0)
-		require.ErrorIs(t, err, ErrConflict)
+	t.Run("串行重放：返回 already + 上一格周期行（不是 409）", func(t *testing.T) {
+		// 上一次调用已经把 `period_end` 推到将来；重放命中「期末 == 当前 period_end 的
+		// 周期行」⇒ spec §5 的「已发放返回既存」：返回那一行，而不是"没到点"的 409。
+		outcome, existing, err := svc.GrantSubscriptionCycle(ctx, sub.ID, 0)
+		require.NoError(t, err)
+		require.Equal(t, IssueOutcomeAlready, outcome)
+		require.NotNil(t, existing, "已发放的重放必须回读既存周期")
+		require.Equal(t, 1, existing.CycleIndex, "返回上一次补发的那一格")
+		require.Equal(t, 0, existing.Segment)
+
+		rows, err := repos.ListCycles(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Len(t, rows, 2, "重放不产生第三行周期")
 	})
 
-	t.Run("period_end 未到 ⇒ 409", func(t *testing.T) {
+	t.Run("period_end 未到且从未发放 ⇒ 409", func(t *testing.T) {
 		fresh := pgSubSeed(t, repos, &domain.Subscription{
 			UserID: pgSubUserRow(t, repos, "pg-grant-fresh@example.com", 0).ID, PlanID: plan.ID,
 			PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
@@ -866,8 +892,11 @@ func TestGrantSubscriptionCycle_PG(t *testing.T) {
 			StartedAt: now.Add(-time.Hour), PeriodStart: now.Add(-time.Hour),
 			PeriodEnd: now.AddDate(0, 0, 29), AnchorDay: now.Day(),
 		})
-		_, _, err := svc.GrantSubscriptionCycle(ctx, fresh.ID, 0)
+		// 没有任何周期行 ⇒ `cycleAtPeriodEnd` 找不到"已发放"的当期行 ⇒ 真·未到点。
+		outcome, existing, err := svc.GrantSubscriptionCycle(ctx, fresh.ID, 0)
 		require.ErrorIs(t, err, ErrConflict)
+		require.Equal(t, IssueOutcomeSkipped, outcome)
+		require.Nil(t, existing)
 	})
 }
 
@@ -1014,6 +1043,19 @@ func TestPatchSubscriptionTerms_PG(t *testing.T) {
 	require.Equal(t, int64(1_000), after.GrantedAmount, "当前周期行不受影响")
 	require.Equal(t, int64(1_000), after.Allowance, "周期行的条款快照不变")
 
+	// 事件是 `terms_override`，**不是** `cycle_override`：前者改后续每期的条款，后者
+	// 改当前这一期（报表要能分清两类变更）。
+	events, err := repos.ListEvents(ctx, sub.ID, 0)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, domain.SubscriptionEventTermsOverride, events[0].Action,
+		"改条款必须写 terms_override（不得借 cycle_override 之名）")
+	require.Nil(t, events[0].CycleIndex, "条款变更不带槽号")
+	var detail map[string]any
+	require.NoError(t, json.Unmarshal(events[0].Detail, &detail))
+	require.Equal(t, "terms", detail["scope"])
+	require.EqualValues(t, 7_000, detail["allowance"])
+
 	// 下一期的边界按**新条款**推进（网格原点重设只作用于下一周期）。
 	require.NoError(t, repos.WithTx(ctx, func(tx repository.TxStore) error {
 		locked, err := tx.GetSubscriptionForUpdate(ctx, sub.ID)
@@ -1059,6 +1101,7 @@ func TestRevokeSubscription_PG(t *testing.T) {
 		GrantedAmount: 1_000, ProrationBP: 10000,
 	}, 800)
 
+	revokeAt := time.Now().UTC()
 	got, err := svc.RevokeSubscription(ctx, sub.ID, 0)
 	require.NoError(t, err)
 	require.Equal(t, domain.SubscriptionStatusCanceled, got.Status)
@@ -1073,6 +1116,12 @@ func TestRevokeSubscription_PG(t *testing.T) {
 	grant, err := repos.GetTempBalance(ctx, *tempID)
 	require.NoError(t, err)
 	require.Zero(t, grant.Amount, "吊销作废未用完授信（不倒扣）")
+	// 吊销本身只要求零化，但 `ZeroTempBalance` 把 `expires_at` 一起拨到 now()（升级
+	// 的"立即失效"要求同一句 SQL）——这里钉住"两列一起写"，免得哪天有人为了吊销场景
+	// 把时间列拆掉。
+	require.NotNil(t, grant.ExpiresAt)
+	require.WithinDuration(t, revokeAt, *grant.ExpiresAt, time.Second,
+		"吊销也把授信行的 expires_at 拨到操作时刻")
 
 	user, err := repos.GetUser(ctx, u.ID)
 	require.NoError(t, err)
@@ -1130,6 +1179,7 @@ func TestChangeSubscriptionUpgrade_PG(t *testing.T) {
 	})
 
 	t.Run("升级成功：折算/折抵/实收/条款替换/时间真值不变", func(t *testing.T) {
+		upgradeAt := time.Now().UTC()
 		got, err := svc.ChangeSubscription(ctx, sub.ID, newPlan.ID, 0)
 		require.NoError(t, err)
 		require.Equal(t, newPlan.ID, got.PlanID)
@@ -1147,10 +1197,16 @@ func TestChangeSubscriptionUpgrade_PG(t *testing.T) {
 		require.Equal(t, domain.SubscriptionCloseReasonUpgrade, *old.CloseReason)
 		require.Equal(t, int64(300), old.UnusedAmount)
 
-		// 旧授信作废（amount=0 且 expires_at=now）。
+		// 旧授信作废（amount=0 **且** expires_at=now：设计 §7.5 的升级要求"权益立即
+		// 终止"，只零化会让行以"零额未过期"的形态留到原期末 B_{n+1}）。
 		oldGrant, err := repos.GetTempBalance(ctx, *tempID)
 		require.NoError(t, err)
 		require.Zero(t, oldGrant.Amount)
+		require.NotNil(t, oldGrant.ExpiresAt)
+		require.WithinDuration(t, upgradeAt, *oldGrant.ExpiresAt, time.Second,
+			"旧授信的 expires_at 必须被拨到升级时刻（repo 侧 `ZeroTempBalance` 写 SQL now()）")
+		require.True(t, oldGrant.ExpiresAt.Before(periodEnd),
+			"原期末 %s 已被升级时刻覆盖", periodEnd.Format(time.RFC3339))
 
 		// 新周期段：同槽、segment+1、一次写齐七个值。
 		seg, err := repos.GetCycle(ctx, sub.ID, 0, 1)
@@ -1404,6 +1460,12 @@ func TestCheckoutSubscription_PG(t *testing.T) {
 		require.ErrorIs(t, err, ErrSubscriptionExists)
 	})
 
+	// 双开并发兜底（spec §1「双开并发兜底」/ §8 S9）：胜负由
+	// `subscriptions_one_active_user`（pending 在索引内）+ `orders.out_trade_no` UNIQUE
+	// 决定，败者可能是 ① 前置的活跃判据（`ErrSubscriptionExists`）② 建行时撞唯一索引
+	// （23505 归一成 `ErrConflict` 后由 service 翻成 `ErrSubscriptionExists`）③ 40P01
+	// 重试耗尽（`ErrConflict`）。三者都是 **409 类**，所以这里断言的是 409 类
+	// （`ErrConflict`；`ErrSubscriptionExists` 是它的 %w 派生），而不是某一个具体哨兵。
 	t.Run("并发双开：终态只有一行 pending + 一单", func(t *testing.T) {
 		other := pgSubUserRow(t, repos, "pg-checkout-race@example.com", 0)
 		const workers = 4
@@ -1423,25 +1485,121 @@ func TestCheckoutSubscription_PG(t *testing.T) {
 		close(start)
 		wg.Wait()
 
-		ok, conflict := 0, 0
+		ok, conflict, exists := 0, 0, 0
 		for _, err := range errs {
 			switch {
 			case err == nil:
 				ok++
-			case errors.Is(err, ErrSubscriptionExists):
+			case errors.Is(err, ErrConflict):
 				conflict++
+				if errors.Is(err, ErrSubscriptionExists) {
+					exists++
+				}
 			default:
-				require.NoError(t, err, "并发下只允许成功或 409")
+				require.NoError(t, err, "并发下只允许成功或 409 类")
 			}
 		}
 		require.Equal(t, 1, ok, "只有一个并发 checkout 成功")
-		require.Equal(t, workers-1, conflict)
+		require.Equal(t, workers-1, conflict, "败者全部是 409 类")
+		require.GreaterOrEqual(t, exists, 1,
+			"至少一个败者命中 `ErrSubscriptionExists`（活跃判据或 23505 翻译）；"+
+				"纯 40P01 耗尽只应在极端调度下出现")
 
 		rows, total, err := repos.ListSubscriptions(ctx, inputmodel.SubscriptionListQuery{UserID: other.ID})
 		require.NoError(t, err)
 		require.EqualValues(t, 1, total)
 		require.Len(t, rows, 1)
 	})
+}
+
+// TestCheckoutPayURLFailure_PG S9 的签 URL 失败面：`BuildPayURL` 报错 ⇒ 关单 +
+// pending 行 canceled（`canceled_at=now`）+ 事件 `checkout_payurl_failed` + **一次**
+// publish（spec §1：失败补偿是独立事务，不能被主事务吞掉）。
+func TestCheckoutPayURLFailure_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos, pr := pgSubCheckoutSvcWith(t, subFailPayURLProvider{
+		subTestProvider{name: "subpay"},
+	})
+	plan := pgSubPlanRow(t, repos, "pg-checkout-signfail", domain.PeriodKindDays, 30,
+		500_000_000, 250_000_000)
+	u := pgSubUserRow(t, repos, "pg-checkout-signfail@example.com", 0)
+
+	_, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+		PlanID: plan.ID, PayType: "alipay",
+	})
+	require.ErrorIs(t, err, ErrUnavailable, "签名失败是 503 类（渠道不可用）")
+
+	// 订阅行：pending ⇒ canceled，且 canceled_at 必写（否则它继续占一人一活跃名额）。
+	subs, total, err := repos.ListSubscriptions(ctx, inputmodel.SubscriptionListQuery{UserID: u.ID})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total, "预建的 pending 行留着做审计，不清库")
+	require.Len(t, subs, 1)
+	require.Equal(t, domain.SubscriptionStatusCanceled, subs[0].Status)
+	require.NotNil(t, subs[0].CanceledAt, "canceled_at 必须写")
+	require.Equal(t, domain.SubscriptionSourcePurchase, subs[0].Source)
+
+	// 订单：必须已经关单（不能留 pending 让网关对一张签不出 URL 的单无限重试）。
+	pending, err := repos.GetPendingOrderBySubscription(ctx, subs[0].ID)
+	require.NoError(t, err)
+	require.Nil(t, pending, "签 URL 失败的单必须被关掉")
+	orders, total, err := repos.ListOrders(ctx, inputmodel.OrderQuery{UserID: u.ID})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	require.Len(t, orders, 1)
+	require.Equal(t, domain.OrderStatusClosed, orders[0].Status, "订单被 CloseOrder 关单")
+
+	// 事件：`checkout_payurl_failed`（且只此一条）。
+	actions := pgSubEventActions(t, repos, subs[0].ID)
+	require.Equal(t, []string{domain.SubscriptionEventCheckoutPayURLFailed}, actions)
+
+	// 发布：补偿路径恰好一条 `{Users:true}`（主路径在签 URL 之前就返回了）。
+	require.Equal(t, 1, pr.total(), "失败面只发布一次")
+	ch := pr.last()
+	require.NotNil(t, ch)
+	require.True(t, ch.Users)
+}
+
+// TestCheckoutAbandonedCleanup_PG S9 的弃单清理：未决订单过期后，下一次 checkout
+// 必须把陈旧的 purchase-pending 行置 canceled（`checkout_abandoned`）再走新单。
+func TestCheckoutAbandonedCleanup_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-checkout-abandon", domain.PeriodKindDays, 30,
+		500_000_000, 250_000_000)
+	u := pgSubUserRow(t, repos, "pg-checkout-abandon@example.com", 0)
+
+	first, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+		PlanID: plan.ID, PayType: "alipay",
+	})
+	require.NoError(t, err)
+	require.NoError(t, pgSubExec(ctx, t,
+		`UPDATE public.orders SET expires_at = now() - interval '1 minute' WHERE id = $1`,
+		first.Order.ID))
+
+	second, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+		PlanID: plan.ID, PayType: "alipay",
+	})
+	require.NoError(t, err, "陈旧 pending 行被清理后不再占一人一活跃名额")
+	require.NotEqual(t, first.SubscriptionID, second.SubscriptionID, "新单是另一行 pending")
+
+	old, err := repos.GetSubscription(ctx, first.SubscriptionID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusCanceled, old.Status)
+	require.NotNil(t, old.CanceledAt, "清理必须写 canceled_at")
+
+	fresh, err := repos.GetSubscription(ctx, second.SubscriptionID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusPending, fresh.Status)
+
+	require.Equal(t, []string{domain.SubscriptionEventCheckoutAbandoned},
+		pgSubEventActions(t, repos, first.SubscriptionID),
+		"清理写一条 checkout_abandoned（新行没有事件）")
+
+	// 允许清理的前提是「没有有效未决单」——第一张单已被拨到过去。
+	pend, err := repos.GetPendingOrderBySubscription(ctx, second.SubscriptionID)
+	require.NoError(t, err)
+	require.NotNil(t, pend)
+	require.True(t, pend.ExpiresAt.After(time.Now().UTC()))
 }
 
 // ---------- 履约（S10 / A8） ----------
@@ -1485,6 +1643,26 @@ func pgSubEventActions(t *testing.T, repos *repository.Repository, subID int64) 
 		out = append(out, e.Action)
 	}
 	return out
+}
+
+// pgSubEventReason 取某个 action 最近一条事件的 `detail.reason`（分支判定用：
+// ④ 写 `subscription_expired`，②′c 写 `slot_ahead_of_grid`，②′d 写
+// `slot_behind_issued`——只看 action 分不清 ②′d 与 ④，两者都是 `late_payment_manual`）。
+func pgSubEventReason(t *testing.T, repos *repository.Repository, subID int64, action string) string {
+	t.Helper()
+	events, err := repos.ListEvents(context.Background(), subID, 0)
+	require.NoError(t, err)
+	for _, e := range events {
+		if e.Action != action {
+			continue
+		}
+		var detail map[string]any
+		require.NoError(t, json.Unmarshal(e.Detail, &detail))
+		reason, _ := detail["reason"].(string)
+		return reason
+	}
+	require.FailNow(t, "subscription event not found", "action=%q sub=%d", action, subID)
+	return ""
 }
 
 // TestFulfillFirstOrder_PG ② 采购首单：issue(n=0) + 置 paid + 不入账余额。
@@ -1653,6 +1831,10 @@ func TestFulfillEarlyPayment_PG(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, domain.OrderStatusPaid, paid.Status)
 	require.Contains(t, pgSubEventActions(t, repos, sub.ID), domain.SubscriptionEventEarlyPayment)
+	// ②′b 与 ②′c 都写 `early_payment`，用 reason 区分：②′b = 提前付款（等 sweep），
+	// ②′c = 槽号跑在网格前面（防御）。
+	require.Equal(t, "paid_before_period_end",
+		pgSubEventReason(t, repos, sub.ID, domain.SubscriptionEventEarlyPayment))
 	cycles, err := repos.ListCycles(ctx, sub.ID)
 	require.NoError(t, err)
 	require.Len(t, cycles, 1, "提前付款不发放（等边界 sweep）")
@@ -1713,7 +1895,156 @@ func TestFulfillRenewal_PG(t *testing.T) {
 	require.Equal(t, periodEnd.AddDate(0, 0, 30).UTC(), after.PeriodEnd.UTC())
 }
 
-// TestFulfillLatePayment_PG ②′d 跨整期 ⇒ paid + late_payment_manual（不发放）。
+// TestFulfillSlotIssuedByThisOrder_PG ① 该槽的周期行由**本单**产生 ⇒ 置 paid +
+// alreadyPaid=true，不二次发放（spec §1 履约分支 ①，S10 的"手工构造库状态另测"）。
+//
+// 正常路径走不到这里：建周期行与置 paid 在同一事务里，重放会被外层「订单已 paid」的
+// 幂等分支拦下（`CompleteOrder` 的 switch）。因此夹具手工把 (槽 0, 段 0) 的
+// `order_id` 指向这张**仍是 pending** 的单。
+func TestFulfillSlotIssuedByThisOrder_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-same-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	u := pgSubUserRow(t, repos, "pg-fulfil-same@example.com", 0)
+
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.AddDate(0, 0, -5), PeriodStart: now.AddDate(0, 0, -5),
+		PeriodEnd: now.AddDate(0, 0, 25), AnchorDay: now.Day(),
+	})
+	order := pgSubSeedOrder(t, repos, sub.ID, u.ID, 0, 0, 100)
+	pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		PeriodStart: now.AddDate(0, 0, -5), PeriodEnd: now.AddDate(0, 0, 25),
+		GrantedAmount: 1_000, ProrationBP: 10000, OrderID: &order.ID,
+	}, 1_000)
+
+	already, err := svc.CompleteOrder(ctx, subPaidInput(order))
+	require.NoError(t, err)
+	require.True(t, already,
+		"① 与「本期已发放」等价：外层据此跳过 inv/publish（分支内不得重复发布）")
+
+	paid, err := repos.GetOrderByID(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, paid.Status)
+	require.Nil(t, paid.RedemptionCodeID)
+
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 1, "不二次发放")
+	require.NotNil(t, cycles[0].GrantTempBalanceID)
+
+	// ① 不是"无法发放"：没有 double_pay，也没有 late_payment_manual。
+	actions := pgSubEventActions(t, repos, sub.ID)
+	require.NotContains(t, actions, domain.SubscriptionEventDoublePay)
+	require.NotContains(t, actions, domain.SubscriptionEventLatePaymentManual)
+}
+
+// TestFulfillSlotAheadOfGrid_PG ②′c（防御）`meta.cycleIndex > nextIssueSlot` ⇒
+// 只置 paid + `early_payment`（不发放）。
+func TestFulfillSlotAheadOfGrid_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-ahead-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	u := pgSubUserRow(t, repos, "pg-fulfil-ahead@example.com", 0)
+
+	// active、当期未结束；槽 0 已发放 ⇒ nextIssueSlot = 1，而这张单写着槽 2。
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.AddDate(0, 0, -5), PeriodStart: now.AddDate(0, 0, -5),
+		PeriodEnd: now.AddDate(0, 0, 25), AnchorDay: now.Day(),
+	})
+	pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		PeriodStart: now.AddDate(0, 0, -5), PeriodEnd: now.AddDate(0, 0, 25),
+		GrantedAmount: 1_000, ProrationBP: 10000,
+	}, 1_000)
+	order := pgSubSeedOrder(t, repos, sub.ID, u.ID, 2, 0, 100)
+
+	_, err := svc.CompleteOrder(ctx, subPaidInput(order))
+	require.NoError(t, err)
+	paid, err := repos.GetOrderByID(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, paid.Status, "已收款无法发放也必须置 paid")
+
+	require.Contains(t, pgSubEventActions(t, repos, sub.ID), domain.SubscriptionEventEarlyPayment)
+	require.Equal(t, "slot_ahead_of_grid",
+		pgSubEventReason(t, repos, sub.ID, domain.SubscriptionEventEarlyPayment),
+		"②′c 的 reason 必须与 ②′b（paid_before_period_end）可区分")
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 1, "防御分支不发放")
+}
+
+// TestFulfillLateRenewalAcrossGrid_PG ②′d（跨整期）active/grace 且
+// `meta.cycleIndex < nextIssueSlot` ⇒ 只置 paid + `late_payment_manual`（不发放）。
+//
+// 夹具要点（这是旧的 `TestFulfillLatePayment` 分不清的那一格）：
+//   - 订阅必须**派生 active/grace**（`auto_renew=true` + `grace_days>0`、`period_end`
+//     刚过 ⇒ grace）。若夹具派生成 `expired`，④ 会先把它截走，永远测不到 ②′d；
+//   - 槽号必须有**空洞**（这里 0 与 2 存在、1 缺失），否则 ③（同槽已有周期行）先命中。
+//     空洞只能手工构造：正常发放路径的槽号恒为 `currentSlot` 或 `+1`，不会连续跳格。
+func TestFulfillLateRenewalAcrossGrid_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-grid-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	u := pgSubUserRow(t, repos, "pg-fulfil-grid@example.com", 0)
+
+	periodStart := now.AddDate(0, 0, -61)
+	periodEnd := now.AddDate(0, 0, -1) // 刚过期末 + 5 天宽限 ⇒ grace
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance, GraceDays: 5,
+		Status: domain.SubscriptionStatusGrace, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: periodStart, PeriodStart: periodStart, PeriodEnd: periodEnd,
+		AnchorDay: periodStart.Day(), AutoRenew: true,
+	})
+	for _, idx := range []int{0, 2} {
+		pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+			SubscriptionID: sub.ID, CycleIndex: idx, Segment: 0,
+			PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance,
+			PeriodStart:   periodEnd.AddDate(0, 0, -30*(3-idx)),
+			PeriodEnd:     periodEnd.AddDate(0, 0, -30*(2-idx)),
+			GrantedAmount: 1_000, ProrationBP: 10000,
+		}, 1_000)
+	}
+	// nextIssueSlot = 3；这张单是槽 1 的，而槽 1 从未发放 ⇒ ②′d。
+	order := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, 100)
+
+	_, err := svc.CompleteOrder(ctx, subPaidInput(order))
+	require.NoError(t, err)
+	paid, err := repos.GetOrderByID(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, paid.Status, "已收款无法发放也必须置 paid")
+	require.Equal(t, "slot_behind_issued",
+		pgSubEventReason(t, repos, sub.ID, domain.SubscriptionEventLatePaymentManual),
+		"②′d 的 reason 必须与 ④（subscription_expired）可区分")
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 2, "跨整期不补发")
+}
+
+// TestFulfillLatePayment_PG ④ 续费单落到**终态**订阅 ⇒ paid + late_payment_manual
+// （不复活、不发放）。
+//
+// 与 ②′d 的区别就在状态派生：`auto_renew=false` 的订阅在 `period_end` 那一刻就派生
+// `expired`（不白拿 grace_days），所以"到点续费"到了这里只会走 ④；②′d 需要
+// active/grace（见 `TestFulfillLateRenewalAcrossGrid_PG`）。
 func TestFulfillLatePayment_PG(t *testing.T) {
 	ctx := context.Background()
 	svc, repos := pgSubCheckoutSvc(t)
@@ -1749,6 +2080,11 @@ func TestFulfillLatePayment_PG(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, domain.OrderStatusPaid, paid.Status, "已收款无法发放也必须置 paid")
 	require.Contains(t, pgSubEventActions(t, repos, sub.ID), domain.SubscriptionEventLatePaymentManual)
+	// ④ 必须先于 ③：这张单的槽 1 **已有**周期行（正是 ③ `double_pay` 的形态），但订阅
+	// 已派生 `expired` ⇒ 走 ④（不复活）。用 reason 把两条 409 类分支钉开：
+	// ④ 写 `subscription_expired`，②′d 写 `slot_behind_issued`，③ 写 `double_pay`。
+	require.Equal(t, "subscription_expired",
+		pgSubEventReason(t, repos, sub.ID, domain.SubscriptionEventLatePaymentManual))
 	cycles, err := repos.ListCycles(ctx, sub.ID)
 	require.NoError(t, err)
 	require.Len(t, cycles, 2, "不新建周期行")
@@ -1826,6 +2162,46 @@ func TestFulfillMissingSubscription_PG(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, domain.OrderStatusPaid, after.Status)
 	require.Nil(t, after.RedemptionCodeID)
+}
+
+// TestFulfillUserMismatch_PG 订单用户 ≠ 订阅行用户（脏数据）⇒ paid +
+// `late_payment_manual`，**不发放**：把 A 的订阅当成 B 的订单履约会给出跨用户授信。
+func TestFulfillUserMismatch_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-mismatch-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	owner := pgSubUserRow(t, repos, "pg-fulfil-mismatch-owner@example.com", 0)
+	payer := pgSubUserRow(t, repos, "pg-fulfil-mismatch-payer@example.com", 0)
+
+	// 订阅行属于 owner；订单却挂在 payer 名下（checkout 绝无可能产出这种形态：
+	// 两行在同一事务里成对创建）。
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: owner.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusPending, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.Add(-time.Hour), PeriodStart: now.Add(-time.Hour),
+		PeriodEnd: now.AddDate(0, 0, 29), AnchorDay: now.Day(),
+	})
+	order := pgSubSeedOrder(t, repos, sub.ID, payer.ID, 0, 0, 100)
+
+	_, err := svc.CompleteOrder(ctx, subPaidInput(order))
+	require.NoError(t, err, "已收款必须止损（置 paid），不得返回 5xx 让网关无限重试")
+
+	paid, err := repos.GetOrderByID(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, paid.Status)
+
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Empty(t, cycles, "跨用户不一致 ⇒ 不发放任何周期")
+
+	after, err := repos.GetSubscription(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusPending, after.Status, "不误激活他人订阅")
+	require.Equal(t, "user_mismatch",
+		pgSubEventReason(t, repos, sub.ID, domain.SubscriptionEventLatePaymentManual))
 }
 
 // TestCycleSnapshot_PG S12：周期行条款快照与 subscriptions 当前条款分离；

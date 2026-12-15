@@ -1892,6 +1892,8 @@ func truncateUTF8(b []byte, max int) []byte {
 //
 //	meta.subID == nil                ⇒ paid + WARN（不猜 plan、不建行；事件表
 //	                                   subscription_id NOT NULL，无行可挂）
+//	sub.user_id != order.user_id     ⇒ paid + late_payment_manual（跨用户脏数据：
+//	                                   不发放、只 WARN，见函数内身份校验）
 //	① 同槽 cycle 且 cycle.order_id == 本单
 //	                                 ⇒ paid + alreadyPaid=true（防御分支：
 //	                                   正常重放被外层 paid 分支拦下）
@@ -1957,6 +1959,26 @@ func (s *Service) fulfillSubscriptionTx(
 		return err
 	}
 	logFields = append(logFields, logx.Int64("subscription_id", sub.ID))
+
+	// 身份校验：订阅行必须属于**下单的那个用户**。正常数据不可能分叉（checkout 在
+	// 同一事务里成对创建 pending 行与订单，`orders.subscription_id` 也只会指向它自己
+	// 那一行）；这里防的是脏数据/人工改库/回填错误——把 A 的订阅当成 B 的订单履约
+	// 会给 B 发出**属于 A 的授信**（跨用户越权，比漏发严重得多）。
+	// 处置与其它「已收款但无法安全发放」一致：置 paid 止损 + `late_payment_manual`
+	// 事件 + WARN，不发放、不建行。
+	if sub.UserID != o.UserID {
+		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
+			return err
+		}
+		s.log.Warn("subscription: order user does not own the subscription; marked paid for manual handling",
+			logx.String("lane", "fulfill"), logx.Int64("order_id", o.ID),
+			logx.String("out_trade_no", o.OutTradeNo),
+			logx.Int64("subscription_id", sub.ID),
+			logx.Int64("order_user_id", o.UserID),
+			logx.Int64("subscription_user_id", sub.UserID))
+		return s.markUnfulfilledTx(ctx, tx, sub, slot,
+			domain.SubscriptionEventLatePaymentManual, "user_mismatch")
+	}
 
 	// F8：同一用户「支付履约前」先收敛已存行的派生状态（sweep 停摆时库里的
 	// `status` 可能陈旧 ⇒ 下面的分支会误判）。purchase-pending 被 recomputeStatus

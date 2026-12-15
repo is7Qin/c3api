@@ -620,6 +620,53 @@ func (r *Repository) SetCanceledAt(ctx context.Context, id int64, at time.Time) 
 	return nil
 }
 
+// CancelAbandonedPurchasePendings 弃单清理（spec §1.1：checkout 开始时先收敛陈旧
+// `source='purchase'` pending 行）。**一条语句**完成"判定 + 迁移"，返回被取消的行 id
+// （调用方据此在同事务里补写 `checkout_abandoned` 事件）。
+//
+// 谓词逐字照 spec §1：
+//
+//	NOT EXISTS (SELECT 1 FROM orders o
+//	            WHERE o.subscription_id = s.id AND o.kind = 'subscription'
+//	              AND o.status = 'pending' AND o.user_id = s.user_id
+//	              AND o.expires_at > now())
+//
+// 三个要点：
+//   - 用 `expires_at` 而不是重算 `created_at + ttl`：admin 改 TTL 后两者会分叉
+//     （订单创建时 `expires_at = created_at + ttl(当时值)`）；
+//   - `o.user_id = s.user_id` 让子查询命中 `orders (user_id, id)` 索引，同时排除
+//     "A 的订阅挂着一张 B 的订单"这种脏数据（否则一张错绑的单会让弃单永远清不掉）；
+//   - `kind = 'subscription'`：充值单不参与订阅名额判定。
+//
+// 为什么必须是一条 SQL 而不是"先读 pending 单、再在 Go 里比时间"：两趟往返之间订单
+// 可能刚被付款，且会把清理谓词复制到 service 层（spec 要求清理口径只此一处）。
+// `status` 与 `canceled_at` 成对写——理由见 `SetCanceledAt`。
+func (r *Repository) CancelAbandonedPurchasePendings(ctx context.Context, userID int64) ([]int64, error) {
+	rows, err := r.subQuery(ctx,
+		`UPDATE public.subscriptions s
+		 SET status = 'canceled', canceled_at = now(), updated_at = now()
+		 WHERE s.user_id = $1 AND s.source = 'purchase' AND s.status = 'pending'
+		   AND NOT EXISTS (
+		     SELECT 1 FROM public.orders o
+		     WHERE o.subscription_id = s.id AND o.kind = 'subscription'
+		       AND o.status = 'pending' AND o.user_id = s.user_id
+		       AND o.expires_at > now())
+		 RETURNING s.id`, userID)
+	if err != nil {
+		return nil, subscriptionWriteErr(fmt.Sprintf("cancel abandoned purchase pendings for user %d", userID), err)
+	}
+	defer rows.Close()
+	out := make([]int64, 0, 1)
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // --- 周期行 ---
 
 // scanSubscriptionCycle 按 subscriptionCycleColumns 的列序扫描一行。
@@ -943,11 +990,18 @@ func (r *Repository) SetTempBalanceAmount(ctx context.Context, tempID, amount in
 	return nil
 }
 
-// ZeroTempBalance 作废一笔授信（吊销/升级的旧授信）：`WHERE amount > 0` 使重放幂等，
-// **不倒扣**（设计 D5：作废只做 `GREATEST(amount,0) → 0`，不产生负余额）。
+// ZeroTempBalance 作废一笔授信（吊销/升级的旧授信）：`SET amount = 0, expires_at = now()`
+// ——**两列一起写**。升级明确要求旧授信"立即失效"（设计 §7.5：`grant.expires_at=now,
+// amount=0`），吊销只要求零化；两列同写对两者都成立，且让这一行在任何按时间读的读者
+// （`tempbalance_active_grant` 的部分索引谓词 `amount > 0`、以及任何 `expires_at` 判断）
+// 眼里立刻失效，而不是留成"零额但未过期"的暧昧形态。
+//
+// `WHERE amount > 0` 使重放幂等，**不倒扣**（设计 D5：作废只做 `GREATEST(amount,0) → 0`，
+// 不产生负余额；已用掉的额度照实结算，不追缴）。
 func (r *Repository) ZeroTempBalance(ctx context.Context, tempID int64) error {
 	if _, err := r.subExec(ctx,
-		`UPDATE public.temp_balances SET amount = 0 WHERE id = $1 AND amount > 0`, tempID); err != nil {
+		`UPDATE public.temp_balances SET amount = 0, expires_at = now()
+		 WHERE id = $1 AND amount > 0`, tempID); err != nil {
 		return subscriptionWriteErr(fmt.Sprintf("zero temp balance id=%d", tempID), err)
 	}
 	return nil
@@ -1000,13 +1054,18 @@ func utcPtr(t *time.Time) *time.Time {
 //
 // detail 是 jsonb：按 pgx 的 JSONB codec 送 `string`（与 `probe_rule_repo` 的
 // `labels` 同款做法）；nil ⇒ SQL NULL。
+//
+// `actor_kind` **必须显式给**（`user`/`admin`/`worker`）：DB 有值域 CHECK，空串插进去
+// 是 23514（500 形态）；这里先判输入错（400 类）而不是**静默降级成 worker**——审计行
+// 一旦把"谁做的"记错，事后无法从数据里分辨（`user` 自助动作与后台 sweep 的混账）。
 func (r *Repository) InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error {
+	if e.ActorKind == "" {
+		return fmt.Errorf("%w: subscription event %q has empty actor_kind",
+			ErrInvalidInput, e.Action)
+	}
 	var detail any
 	if len(e.Detail) > 0 {
 		detail = string(e.Detail)
-	}
-	if e.ActorKind == "" {
-		e.ActorKind = domain.SubscriptionActorWorker
 	}
 	_, err := r.subExec(ctx,
 		`INSERT INTO public.subscription_events

@@ -445,12 +445,22 @@ func TestTempBalanceAndDebit_PG(t *testing.T) {
 		require.NotNil(t, got.ExpiresAt)
 	})
 
-	t.Run("ZeroTempBalance 只对正额生效（重放幂等）", func(t *testing.T) {
+	t.Run("ZeroTempBalance 零化 + 置 expires_at=now()（两列一起写）", func(t *testing.T) {
+		before := time.Now().UTC()
 		require.NoError(t, repos.ZeroTempBalance(ctx, tempID))
 		got, err := repos.GetTempBalance(ctx, tempID)
 		require.NoError(t, err)
 		require.Zero(t, got.Amount)
+		// 升级要求旧授信"立即失效"（`amount=0` **且** `expires_at=now`）：只零化会让
+		// 这一行以"零额未过期"的形态留在 2027-01-01 那个到期时刻之前。
+		require.NotNil(t, got.ExpiresAt)
+		require.WithinDuration(t, before, *got.ExpiresAt, time.Second,
+			"作废必须把 expires_at 拨到现在（种子期末是 2027-01-01，与 now 差一年以上）")
+
 		require.NoError(t, repos.ZeroTempBalance(ctx, tempID), "已经是 0 ⇒ no-op")
+		again, err := repos.GetTempBalance(ctx, tempID)
+		require.NoError(t, err)
+		require.Equal(t, *got.ExpiresAt, *again.ExpiresAt, "重放不再改时间戳（WHERE amount > 0 之外无行）")
 	})
 
 	t.Run("DebitUserBalanceIfEnough 命中/不命中", func(t *testing.T) {
@@ -473,6 +483,86 @@ func TestTempBalanceAndDebit_PG(t *testing.T) {
 		_, _, err := repos.DebitUserBalanceIfEnough(ctx, u.ID, -1)
 		require.ErrorIs(t, err, repository.ErrInvalidInput)
 	})
+}
+
+// TestCancelAbandonedPurchasePendings_PG S9 的弃单清理（spec §1.1 的单条 `NOT EXISTS`
+// SQL）：有效未决单 ⇒ 不清理；过期/缺失/错绑用户的订单 ⇒ 清理。
+func TestCancelAbandonedPurchasePendings_PG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	plan := pgSubPlan(t, repos, "pg-plan-abandon", 100, 10, 1)
+	now := time.Now().UTC()
+
+	seedPending := func(email string) *domain.Subscription {
+		u := pgSubUser(t, repos, email, 0)
+		s := pgSubFor(t, u, plan, now.Add(-time.Hour))
+		s.Status = domain.SubscriptionStatusPending
+		s.Source = domain.SubscriptionSourcePurchase
+		return pgSubInsert(t, repos, s)
+	}
+	seedOrder := func(sub *domain.Subscription, userID int64, expiresAt time.Time) *domain.Order {
+		o, err := repos.CreateSubscriptionOrder(ctx, &domain.Order{
+			// 订单号按订阅行唯一（`orders_out_trade_no_key` 是唯一索引）：本用例里
+			// 每条订阅行最多挂一张单，用 sub.ID 拼就够，也避免引入额外序列。
+			OutTradeNo: fmt.Sprintf("P%s%06d", now.Format("20060102150405"), sub.ID),
+			UserID:     userID, Provider: domain.ProviderName("subpay"), AccountKey: "subpay_main",
+			Status: domain.OrderStatusPending, CreditMilli: 100, PayMinor: 100,
+			Currency: "CNY", RateMicro: 7_200_000, PayType: "alipay",
+			CreatedAt: now, ExpiresAt: expiresAt,
+			Kind: domain.OrderKindSubscription, SubscriptionID: &sub.ID,
+		})
+		require.NoError(t, err)
+		return o
+	}
+
+	// ① 有效未决单（expires_at 在将来）⇒ 不清理。
+	live := seedPending("pg-abandon-live@example.com")
+	seedOrder(live, live.UserID, now.Add(30*time.Minute))
+	canceled, err := repos.CancelAbandonedPurchasePendings(ctx, live.UserID)
+	require.NoError(t, err)
+	require.Empty(t, canceled, "还有有效未决单 ⇒ 不占名额也不清理")
+	got, err := repos.GetSubscription(ctx, live.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusPending, got.Status)
+	require.Nil(t, got.CanceledAt)
+
+	// ② 订单已过期（expires_at 在过去）⇒ 清理（status 与 canceled_at 成对）。
+	expired := seedPending("pg-abandon-expired@example.com")
+	seedOrder(expired, expired.UserID, now.Add(-time.Minute))
+	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, expired.UserID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{expired.ID}, canceled)
+	got, err = repos.GetSubscription(ctx, expired.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusCanceled, got.Status,
+		"只写 canceled_at 会让行继续占一人一活跃名额（5015 的 23505）")
+	require.NotNil(t, got.CanceledAt)
+
+	// ③ 没有任何订单 ⇒ 清理。
+	bare := seedPending("pg-abandon-bare@example.com")
+	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, bare.UserID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{bare.ID}, canceled)
+
+	// ④ 订单挂在**别人**名下（脏数据）⇒ 不构成"有效未决单"，照样清理
+	//（`o.user_id = s.user_id` 这条谓词的存在意义）。
+	mismatched := seedPending("pg-abandon-mismatch@example.com")
+	other := pgSubUser(t, repos, "pg-abandon-other@example.com", 0)
+	seedOrder(mismatched, other.ID, now.Add(30*time.Minute))
+	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, mismatched.UserID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{mismatched.ID}, canceled,
+		"错绑到他人名下的订单不得让弃单永远清不掉")
+
+	// ⑤ 只动 `source='purchase'` 的 pending 行：管理员排期行（admin）不在此列。
+	scheduledUser := pgSubUser(t, repos, "pg-abandon-scheduled@example.com", 0)
+	scheduled := pgSubFor(t, scheduledUser, plan, now.Add(24*time.Hour))
+	scheduled.Status = domain.SubscriptionStatusPending
+	scheduled.Source = domain.SubscriptionSourceAdmin
+	scheduled = pgSubInsert(t, repos, scheduled)
+	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, scheduledUser.ID)
+	require.NoError(t, err)
+	require.Empty(t, canceled, "排期未开始的 admin 行由 E 的 sweep 开通，不是弃单")
 }
 
 // TestSubscriptionOrderRawColumns_PG orders 四列只能 raw SQL 读（D2b/F 的交接约束）。
@@ -638,6 +728,14 @@ func TestSubscriptionEventsJSONB_PG(t *testing.T) {
 			ActorKind: domain.SubscriptionActorKind("robot"),
 		})
 		require.Error(t, err)
+	})
+
+	t.Run("空 actor_kind 是输入错误（不静默降级成 worker）", func(t *testing.T) {
+		err := repos.InsertEvent(ctx, &domain.SubscriptionEvent{
+			SubscriptionID: sub.ID, Action: domain.SubscriptionEventCycleSkipped,
+		})
+		require.ErrorIs(t, err, repository.ErrInvalidInput,
+			"审计行的操作者必须显式给；静默写 worker 会让 user 自助动作与后台 sweep 混账")
 	})
 }
 

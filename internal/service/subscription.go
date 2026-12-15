@@ -374,8 +374,16 @@ func (s *Service) GetSubscription(ctx context.Context, id int64) (*SubscriptionD
 		return nil, mapRepoErr(err)
 	}
 	detail := &SubscriptionDetail{Subscription: sub, Cycles: cycles, Events: events}
-	if plan, planErr := s.store.GetPlan(ctx, sub.PlanID); planErr == nil {
+	// 套餐面是**附加信息**：`plan_id` 有 NO ACTION 外键 ⇒ 行理论上一定在，但历史/人工
+	// 清理可能缺失；只有 NotFound 才降级（`Plan` 留 nil），其余错误必须传播——把连接
+	// 故障吞成"没有套餐"会让详情页静默丢掉条款，排查时无从下手。
+	switch plan, planErr := s.store.GetPlan(ctx, sub.PlanID); {
+	case planErr == nil:
 		detail.Plan = plan
+	case errors.Is(planErr, storeerr.ErrNotFound):
+		// 套餐行缺失：详情仍可读（存量订阅按已记录条款继续，spec §1 的软删语义）。
+	default:
+		return nil, mapRepoErr(planErr)
 	}
 	// 授信余额：只认未收口周期（周期行按 (cycle_index, segment) 升序，最后一个
 	// 未收口的即当前段）。
@@ -464,6 +472,20 @@ func nextIssueSlot(cycles []*domain.SubscriptionCycle) int {
 		}
 	}
 	return slot
+}
+
+// cycleAtPeriodEnd 找出「期末 == 给定边界」的周期行（没有 → nil）。
+//
+// 用于 `GrantSubscriptionCycle` 的重放判定：`subscriptions.period_end` 由 `issueTx`
+// 在**建行之后**推进，所以某个周期行的 `period_end` 与订阅当前 `period_end` 相等，
+// 说明这一格已经发放过。升级段（同槽 `segment+1`）也满足这条（它的期末不变）。
+func cycleAtPeriodEnd(cycles []*domain.SubscriptionCycle, end time.Time) *domain.SubscriptionCycle {
+	for i := len(cycles) - 1; i >= 0; i-- {
+		if cycles[i].PeriodEnd.Equal(end) {
+			return cycles[i]
+		}
+	}
+	return nil
 }
 
 // nextBoundary 返回当前周期之后的下一个边界 `B_{k+2}`：从
@@ -674,7 +696,10 @@ func (s *Service) PatchSubscriptionTerms(ctx context.Context, subID int64, in Su
 			if err := tx.UpdateSubscriptionTerms(ctx, sub); err != nil {
 				return err
 			}
-			if err := s.insertEventTx(ctx, tx, sub.ID, -1, domain.SubscriptionEventCycleOverride,
+			// 事件是 `terms_override`（**不是** `cycle_override`）：本方法只改后续每期的
+			// 条款、不动当前周期行/授信（设计 §7.5 的上半句）。两者共用一个词会让报表
+			// 分不清"改了这一期"与"改了以后每期"（spec §1 的事件清单把它们分开）。
+			if err := s.insertEventTx(ctx, tx, sub.ID, -1, domain.SubscriptionEventTermsOverride,
 				domain.SubscriptionActorAdmin, actorID, map[string]any{
 					"scope": "terms", "price": in.Price, "allowance": in.Allowance,
 					"period_kind": in.PeriodKind, "period_count": in.PeriodCount,
@@ -772,7 +797,14 @@ func (s *Service) PatchSubscriptionCycle(ctx context.Context, subID int64, cycle
 //	仅 `period_end <= now`（否则 409）→ n = nextIssueSlot → 先收口 index==n-1 的
 //	未收口行（收口点唯一：下一周期发放前）→ issue(n, segment=0, orderID=nil, charged=0)。
 //
-// 幂等：该槽已发放 ⇒ `IssueOutcomeAlready` + 既存周期行（唯一键是闸门，不是错误）。
+// 幂等（spec §1「已发放 ⇒ 返回既存周期」/§5 的幂等清单）有**两条**入口：
+//   - 该槽已发放 ⇒ `IssueOutcomeAlready` + 既存周期行（唯一键是闸门，不是错误）；
+//   - **串行重放**：上一次补发已经把 `period_end` 推到将来，此刻"到点判据"会把同一个
+//     请求判成 409。正解是把**当前这一格**返回（`already` + 该周期行）——管理员重试/
+//     双提交不该看到一个"没到点"的冲突。
+//
+// 只有「从未发放过任何周期」（排期未开通的 pending 行，`period_end` 在将来且没有对应
+// 周期行）才是真·未到点 ⇒ 409。
 func (s *Service) GrantSubscriptionCycle(ctx context.Context, subID int64, actorID int64) (IssueOutcome, *domain.SubscriptionCycle, error) {
 	now := s.subscriptionNow()
 	outcome := IssueOutcomeSkipped
@@ -784,15 +816,24 @@ func (s *Service) GrantSubscriptionCycle(ctx context.Context, subID int64, actor
 			if err != nil {
 				return err
 			}
+			cycles, err := tx.ListCycles(ctx, subID)
+			if err != nil {
+				return err
+			}
 			if sub.PeriodEnd.After(now) {
+				// 已发放的重放（见方法注释）：当前这格的周期行已经存在 ⇒ 返回它
+				// （`already` + 既存行），不报 409、也不写入任何东西。
+				// 判据是「周期行的 period_end == subscriptions.period_end」：`issueTx`
+				// 是唯一推进时间真值的写点（`UpdateSubscriptionActivation` 紧跟在
+				// `InsertCycle` 之后），因此两者相等只可能来自一次已完成的发放。
+				if cur := cycleAtPeriodEnd(cycles, sub.PeriodEnd); cur != nil {
+					outcome, out = IssueOutcomeAlready, cur
+					return nil
+				}
 				return fmt.Errorf("%w: subscription %d period ends at %s",
 					ErrConflict, subID, sub.PeriodEnd.Format(time.RFC3339))
 			}
 			if _, err := s.recomputeStatusTx(ctx, tx, sub, now); err != nil {
-				return err
-			}
-			cycles, err := tx.ListCycles(ctx, subID)
-			if err != nil {
 				return err
 			}
 			n := nextIssueSlot(cycles)
@@ -1065,7 +1106,26 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 	err = s.withSubscriptionWriteRetry(ctx, func() error {
 		createdSub, createdOrd = nil, nil
 		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
-			// ① 清理陈旧 pending 行（spec §1.1）：先收敛该用户已存的活跃行。
+			// ④a 弃单清理（spec §1.1）：**一条 SQL** 把「没有有效未决订阅单」的
+			// `source='purchase'` pending 行置 canceled。判定谓词只此一处
+			// （`NOT EXISTS(orders … expires_at > now())`，带 `o.user_id` 条件，见仓储
+			// 的 `CancelAbandonedPurchasePendings`）——不再"先读未决单、再在 Go 里比
+			// `expires_at`"（两趟往返之间订单可能刚被付款，且谓词会分叉）。
+			// 被取消的行在同一事务里补 `checkout_abandoned` 审计事件。
+			canceled, err := tx.CancelAbandonedPurchasePendings(ctx, userID)
+			if err != nil {
+				return err
+			}
+			for _, canceledID := range canceled {
+				if err := s.insertEventTx(ctx, tx, canceledID, -1,
+					domain.SubscriptionEventCheckoutAbandoned,
+					domain.SubscriptionActorUser, userID,
+					map[string]any{"reason": "stale_pending_order"}); err != nil {
+					return err
+				}
+			}
+			// ④b 收敛该用户已存行的派生状态，再判「一人一活跃」（pending/active/grace）。
+			// 刚被清理掉的行已经是 canceled，不会从这里再冒出来。
 			active, lockErr := tx.GetActiveSubscriptionForUserForUpdate(ctx, userID)
 			if lockErr != nil {
 				return lockErr
@@ -1075,40 +1135,18 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 				if recErr != nil {
 					return recErr
 				}
-				if st == domain.SubscriptionStatusPending &&
-					active.Source == domain.SubscriptionSourcePurchase {
-					// purchase-pending = 待支付：只有在**还有有效 pending 订单**时才算
-					// 占用名额。谓词与 spec §1.1 的清理 SQL 同源
-					// （`kind='subscription' AND status='pending' AND expires_at > now()`）。
-					pend, ordErr := tx.GetPendingOrderBySubscription(ctx, active.ID)
-					if ordErr != nil {
-						return ordErr
-					}
-					if pend == nil || !pend.ExpiresAt.After(now) {
-						if err := tx.SetCanceledAt(ctx, active.ID, now); err != nil {
-							return err
-						}
-						if err := s.insertEventTx(ctx, tx, active.ID, -1,
-							domain.SubscriptionEventCheckoutAbandoned,
-							domain.SubscriptionActorUser, userID,
-							map[string]any{"reason": "stale_pending_order"}); err != nil {
-							return err
-						}
-						active.Status = domain.SubscriptionStatusCanceled
-					}
-				}
-				if active.Status == domain.SubscriptionStatusPending ||
-					active.Status == domain.SubscriptionStatusActive ||
-					active.Status == domain.SubscriptionStatusGrace {
+				if st == domain.SubscriptionStatusPending ||
+					st == domain.SubscriptionStatusActive ||
+					st == domain.SubscriptionStatusGrace {
 					return fmt.Errorf("%w: user %d has subscription %d (%s)",
-						ErrSubscriptionExists, userID, active.ID, active.Status)
+						ErrSubscriptionExists, userID, active.ID, st)
 				}
 			}
 			// 到这里才派发 plan 不可用（spec §1 的顺序：409 先于 404）。
 			if planErr != nil {
 				return fmt.Errorf("%w: plan %d", ErrPlanUnavailable, in.PlanID)
 			}
-			// ② 预建 pending 订阅行（条款 = plan 当前值 = D6 锁价；锚点 = checkout 时刻）。
+			// ④c 预建 pending 订阅行（条款 = plan 当前值 = D6 锁价；锚点 = checkout 时刻）。
 			sub, err := tx.CreateSubscription(ctx, &domain.Subscription{
 				UserID: userID, PlanID: plan.ID,
 				PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
@@ -1119,9 +1157,19 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 				AnchorDay: anchorDay, AutoRenew: false,
 			})
 			if err != nil {
+				// 双开并发兜底（spec §1「双开并发兜底」）：`subscriptions_one_active_user`
+				// （**pending 在索引内**）是事务内的最后一道闸门——上面的
+				// `GetActiveSubscriptionForUserForUpdate` 看不见未提交的兄弟行。
+				// 仓储把 23505（`subscriptions_one_active_user`）归一成 ErrConflict，
+				// 这里翻成用户面的同义 409（`ErrSubscriptionExists`，spec §8 S9 要求
+				// 双开败者也是 409 类）；23503（user 被并发删除）也走这条，同样是 409。
+				if errors.Is(err, storeerr.ErrConflict) {
+					return fmt.Errorf("%w: user %d lost the concurrent checkout race",
+						ErrSubscriptionExists, userID)
+				}
 				return err
 			}
-			// ③ 同一事务建订单（status/created_at/expires_at 一并落库）。
+			// ④d 同一事务建订单（status/created_at/expires_at 一并落库）。
 			ord, err := tx.CreateSubscriptionOrder(ctx, &domain.Order{
 				OutTradeNo: outTradeNo, UserID: userID,
 				Provider: resolved.Provider, AccountKey: resolved.AccountKey,
@@ -1142,12 +1190,15 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 	if err != nil {
 		return nil, mapSubscriptionWriteErr(err)
 	}
-	// ④ 签支付 URL（用选路时那份 cfg：TOCTOU 下账户随后改动不影响本单）。
+	// ⑤ 签支付 URL（用选路时那份 cfg：TOCTOU 下账户随后改动不影响本单）。
+	// 失败 ⇒ `abandonCheckout`（关单 + pending 行 canceled + `checkout_payurl_failed`，
+	// 独立事务），然后按 503 返回。
 	payURL, err := s.buildPayURL(createdOrd, resolved.Config)
 	if err != nil {
 		s.abandonCheckout(ctx, createdSub, createdOrd, now)
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
+	// ⑥ 发布一次 `{Users:true}`（成功路径的**唯一**发布点；失败路径在 abandonCheckout 里）。
 	s.publish(ctx, notify.Change{Users: true})
 	s.log.Info("subscription: checkout", logx.String("lane", "checkout"),
 		logx.Int64("subscription_id", createdSub.ID), logx.Int64("plan_id", plan.ID),
@@ -1224,9 +1275,15 @@ func (s *Service) ChangeSubscription(ctx context.Context, subID, planID, actorID
 		return nil, fmt.Errorf("%w: plan %d price must be positive", ErrInvalidInput, planID)
 	}
 
-	var out *domain.Subscription
+	var (
+		out               *domain.Subscription
+		bp                int
+		granted           int64
+		discount, charged int64
+	)
 	err = s.withSubscriptionWriteRetry(ctx, func() error {
 		out = nil
+		bp, granted, discount, charged = 0, 0, 0, 0
 		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
 			sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
 			if err != nil {
@@ -1250,9 +1307,9 @@ func (s *Service) ChangeSubscription(ctx context.Context, subID, planID, actorID
 					ErrDowngradeNotAllowed, target.ID, sub.PlanID)
 			}
 			// ④ 剩余比例（分母用 subscriptions.period_start/period_end 名义口径）。
-			bp := domain.RemainingRatioBP(sub.PeriodStart, sub.PeriodEnd, now)
+			bp = domain.RemainingRatioBP(sub.PeriodStart, sub.PeriodEnd, now)
 			// ⑤ 应发：与存储的 bp 自洽（误差 ≤1 单位）。
-			granted := domain.GrantedUnits(target.Allowance, bp)
+			granted = domain.GrantedUnits(target.Allowance, bp)
 			// ⑥ 应收：精确 ceil（不用 bp，否则按 floor 少收）。
 			due := domain.CeilUnitsByRatio(target.Price,
 				int64(sub.PeriodEnd.Sub(now)), int64(sub.PeriodEnd.Sub(sub.PeriodStart)))
@@ -1268,11 +1325,11 @@ func (s *Service) ChangeSubscription(ctx context.Context, subID, planID, actorID
 			if err != nil {
 				return err
 			}
-			discount := settlement.Unused
+			discount = settlement.Unused
 			if discount > due {
 				discount = due
 			}
-			charged := due - discount
+			charged = due - discount
 			// ⑧ 旧授信作废（`amount=0` 且 `expires_at=now`：权益立即终止）。
 			if cur.GrantTempBalanceID != nil {
 				if err := tx.ZeroTempBalance(ctx, *cur.GrantTempBalanceID); err != nil {
@@ -1281,6 +1338,14 @@ func (s *Service) ChangeSubscription(ctx context.Context, subID, planID, actorID
 			}
 			// ⑨ 条件扣实收（锁序第三步 users）。余额不足 ⇒ 400 且整事务回滚
 			//（条款不变、旧授信不作废、周期不收口）。
+			//
+			// 锁序注记（spec §4.2 的全序是 `cycles → temp_balances → users → subscriptions`）：
+			// ⑨ 之后确实还会写 `temp_balances`（⑪ 的 `CreateTempBalanceReturningID`
+			// **INSERT 新行**），但那是**新行**——它不是"回头给既有行加锁"，别的车道在
+			// 本事务提交前看不到它，因此不会与 FEFO 结算语句的
+			// `temp_balances → users` 形成环。全序约束的是**对既有行的加锁**（`FOR UPDATE`
+			// / `UPDATE … WHERE id=`）；把"新行 INSERT 也算反向"会让这条注释与代码
+			// 永久打架（同一条注记见 `internal/repository/AGENTS.md` 的锁序段）。
 			if charged > 0 {
 				balanceAfter, ok, err := tx.DebitUserBalanceIfEnough(ctx, sub.UserID, charged)
 				if err != nil {
@@ -1375,8 +1440,11 @@ func (s *Service) ChangeSubscription(ctx context.Context, subID, planID, actorID
 	// 余额已变更 ⇒ 本地 auth + 余额快照刷新，再广播其余实例（照 user.go 的先例）。
 	s.inv.Users()
 	s.publish(ctx, notify.Change{Users: true})
+	// 日志字段照 spec §6 的清单：`proration_bp/grant_units/credit_discount/charged_units`
+	// 必须是**这一笔**的真实值（写死 0 会让升级对账失去唯一的运行期证据）。
 	s.log.Info("subscription: upgraded", logx.String("lane", "upgrade"),
 		logx.Int64("subscription_id", out.ID), logx.Int64("plan_id", out.PlanID),
-		logx.Int64("charged_units", 0))
+		logx.Int("proration_bp", bp), logx.Int64("grant_units", granted),
+		logx.Int64("credit_discount", discount), logx.Int64("charged_units", charged))
 	return out, nil
 }

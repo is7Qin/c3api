@@ -40,7 +40,6 @@ package repository
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
 )
@@ -180,9 +179,13 @@ func (r *Repository) BackfillOrderSubscription(ctx context.Context, orderID, sub
 	return nil
 }
 
-// GetPendingOrderBySubscription 某订阅当前未决的订阅单（新单在前，最多一行）；
-// 没有 → (nil, nil)。checkout 的弃单清理用它判「还有效吗」（谓词与 spec §1.1 的
-// 清理 SQL 同源：`kind='subscription' AND status='pending' AND expires_at > now()`）。
+// GetPendingOrderBySubscription 某订阅当前**未决**的订阅单（新单在前，最多一行）；
+// 没有 → (nil, nil)。
+//
+// 谓词**只有** `subscription_id + kind='subscription' + status='pending'`：本方法不过滤
+// `expires_at`（"是否还有效"是调用方的时间判据——`expires_at` 与 `now()` 的比较在
+// 调用方做，或直接用 `CancelAbandonedPurchasePendings` 的单语句清理口径）。
+// 名字里的 "pending" 指的是 `orders.status`，不是"未过期"。
 func (r *Repository) GetPendingOrderBySubscription(ctx context.Context, subID int64) (*domain.Order, error) {
 	rows, err := r.subQuery(ctx,
 		`SELECT `+orderRawColumns+` FROM public.orders
@@ -200,6 +203,3 @@ func (r *Repository) GetPendingOrderBySubscription(ctx context.Context, subID in
 	}
 	return scanSubscriptionOrder(rows)
 }
-
-// utcTime 归一化落库时间（nil 原样；非 nil 一律 UTC——设计 F7「落库前一律 .UTC()」）。
-func utcTime(t *time.Time) *time.Time { return utcPtr(t) }

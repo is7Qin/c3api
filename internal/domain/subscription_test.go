@@ -766,18 +766,24 @@ func TestSubscriptionEventActionVocabulary(t *testing.T) {
 		require.False(t, seen[action], "action %q 重复登记", action)
 		seen[action] = true
 	}
-	// spec §12 点名的 10 个名字必须都在（多一个 subscription_revoked 是吊销的审计位）。
+	// spec §12 点名的名字必须都在。三个**补充**的审计位：payment_unfulfilled
+	// （付款了但无授信可发）、subscription_revoked（吊销）、terms_override
+	// （改条款——与改本期的 cycle_override 分开，否则报表分不清两类变更）。
 	for _, want := range []string{
 		SubscriptionEventLatePaymentManual, SubscriptionEventEarlyPayment,
 		SubscriptionEventDoublePay, SubscriptionEventCheckoutAbandoned,
 		SubscriptionEventCheckoutPayURLFailed, SubscriptionEventAdminGrantNoOrder,
-		SubscriptionEventCycleOverride, SubscriptionEventCycleSkipped,
-		SubscriptionEventAutoRenewOn, SubscriptionEventAutoRenewOff,
-		SubscriptionEventPaymentUnfulfilled,
+		SubscriptionEventCycleOverride, SubscriptionEventTermsOverride,
+		SubscriptionEventCycleSkipped, SubscriptionEventAutoRenewOn,
+		SubscriptionEventAutoRenewOff, SubscriptionEventPaymentUnfulfilled,
+		SubscriptionEventRevoked,
 	} {
 		require.True(t, seen[want], "词表缺 %q", want)
 	}
-	require.Len(t, SubscriptionEventActions(), 12)
+	// 「改本期」与「改条款」必须是两个词：报表要能区分一次性覆盖与后续每期的条款变更。
+	require.NotEqual(t, SubscriptionEventCycleOverride, SubscriptionEventTermsOverride,
+		"改条款不得复用 cycle_override")
+	require.Len(t, SubscriptionEventActions(), 13)
 }
 
 // TestBalanceSourceSubscriptionCharge 订阅扣款的词表与 ent 生成物逐字一致。

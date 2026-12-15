@@ -342,17 +342,30 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `checkout` 只兜底。DB 只有 `>= 0`。
 - **`PatchSubscriptionTerms` vs `PatchSubscriptionCycle`**：前者只改**条款**（影响后续每期），后者
   只改**本期**（`granted_amount` + 授信行），两者混用会让"次月是否重置"不可预期。改条款**不校验
-  降级**（管理员显式动作）；降级拒绝只属于用户的 `ChangeSubscription`。
+  降级**（管理员显式动作）；降级拒绝只属于用户的 `ChangeSubscription`。审计事件也分开：
+  改条款写 `terms_override`，改本期写 `cycle_override`（升级段沿用 `cycle_override` +
+  `detail.scope='upgrade'`）；共用一个词会让报表分不清两类变更。
+- **checkout 的弃单清理是一条 SQL**：`tx.CancelAbandonedPurchasePendings`（仓储里的
+  `NOT EXISTS(orders … expires_at > now())`，带 `o.user_id`）+ 同事务的 `checkout_abandoned`
+  事件。**不要**退回"先读未决单、再在 Go 里比 `expires_at`"——两趟往返之间订单可能刚被付款，
+  且清理谓词会分叉成两份。
+- **checkout 建 pending 行的 23505 走 `ErrSubscriptionExists`**：`subscriptions_one_active_user`
+  （pending 在索引内）是双开并发的最后一道闸门，仓储把 23505 归一成 `ErrConflict`，service 在
+  `CreateSubscription` 处翻成 `ErrSubscriptionExists`（spec §8 S9：双开败者也是 409 类）。
 - **PG 用例**：`internal/service/subscription_pg_test.go`（fake 面：条款校验 / 槽号与边界 /
   状态派生跳过 / 三道门禁 / 自动续费开关；PG 面：开通两路径 / 发放幂等（8 并发）/ 补发 / 改本期 /
-  改条款 / 吊销 / 升级（含余额不足回滚、跨套餐二次升级=降级）/ 收口×FEFO 交错 / 下单（含并发双开）/
-  履约六分支 / 周期快照）。A3 的并发缝用例**不用 time.Sleep**。
+  改条款 / 吊销 / 升级（含余额不足回滚、跨套餐二次升级=降级）/ 收口×FEFO 交错 / 下单（含并发双开、
+  payURL 失败补偿）/ 履约**逐分支**（①/②/②′a/②′b/②′c/②′d/③/④/`meta.subID==nil`/跨用户脏数据）/
+  周期快照）。A3 的并发缝用例**不用 time.Sleep**。
 - **每个订阅写事务的第一句是 `GetSubscriptionForUpdate`**（聚合根锁）：一人一活跃订阅意味着
   它天然把同一订阅的并发写串行化（grant / patch / revoke / upgrade / fulfill 互斥）。
   之后的取锁顺序严格是 `cycles → temp_balances → users → subscriptions`（与 repository
-  AGENTS.md 的全序一致）；**禁止**在锁过 users 之后回头再锁 temp/cycles。
-- **`GrantSubscriptionCycle` 的"已发放 ⇒ 返回既存周期"是并发语义**：`n = max(cycle_index)+1`
-  之后 `InsertCycle` 在串行重放时不可能撞键，只有在**并发**补发时第二个事务才会拿到
-  `IssueOutcomeAlready` 并回读该行；串行重放在 `period_end` 已被推到将来后返回 409
-  （"没有可补发的周期"），两者都是幂等的外部形态。
+  AGENTS.md 的全序一致）；**禁止**在锁过 users 之后回头**加锁既有** temp/cycles 行。升级路径
+  在⑨扣完 users 之后还会 `INSERT` 一条**新**授信行（⑪）——新行不构成反向锁（提交前不可见，
+  不与 FEFO 成环），别把它当违例。
+- **`GrantSubscriptionCycle` 的"已发放 ⇒ 返回既存周期"有两条入口**：① 并发补发时第二个事务
+  撞 `InsertCycle` 唯一键 ⇒ `IssueOutcomeAlready` + 回读该行；② **串行重放**——上一次补发已把
+  `period_end` 推到将来，重放请求命中「期末 == 当前 `period_end` 的周期行」⇒ 同样返回
+  `IssueOutcomeAlready` + 那一行（spec §1/§5 的幂等口径）。只有「从未发放过任何周期」
+  （排期未开通的 pending 行）才是 409。判据见 `cycleAtPeriodEnd`。
 

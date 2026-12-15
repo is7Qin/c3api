@@ -4043,6 +4043,41 @@ func (t *fakeTx) GetActiveSubscriptionForUserForUpdate(ctx context.Context, user
 	return t.activeSubForUser(userID), nil
 }
 
+func (t *fakeTx) CancelAbandonedPurchasePendings(ctx context.Context, userID int64) ([]int64, error) {
+	// 镜像仓储的单语句谓词（spec §1.1）：source='purchase' + status='pending' +
+	// NOT EXISTS(该行自己的有效未决订阅单，`orders.expires_at > now()`，带 o.user_id)。
+	now := time.Now().UTC()
+	out := make([]int64, 0, 1)
+	for id, s := range t.subs {
+		if s.UserID != userID || s.Source != domain.SubscriptionSourcePurchase ||
+			s.Status != domain.SubscriptionStatusPending {
+			continue
+		}
+		live := false
+		for _, o := range t.orders {
+			if o.SubscriptionID == nil || *o.SubscriptionID != id ||
+				o.Kind != domain.OrderKindSubscription ||
+				o.Status != domain.OrderStatusPending ||
+				o.UserID != s.UserID {
+				continue
+			}
+			if o.ExpiresAt.After(now) {
+				live = true
+				break
+			}
+		}
+		if live {
+			continue
+		}
+		when := now
+		s.CanceledAt = &when
+		s.Status = domain.SubscriptionStatusCanceled
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
 func (t *fakeTx) UpdateSubscriptionTerms(ctx context.Context, s *domain.Subscription) error {
 	cur, ok := t.subs[s.ID]
 	if !ok {

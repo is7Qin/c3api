@@ -454,8 +454,11 @@ type TxStore interface {
 //	UpdateSubscription* / SetAutoRenew / SetCanceledAt
 //	                                            ← 最后（subscriptions）
 //
-// **禁止**在 users 之后回头锁 temp/cycles，也**禁止**先锁 temp 再锁 cycle（ABBA ⇒
-// 与 FEFO 结算语句的 `temp_balances → users` 交叉成 40P01）。
+// **禁止**在锁过 users 之后**反向加锁既有行**（再对既有 temp/cycles 行取 `FOR UPDATE`/
+// `UPDATE`），也**禁止**先锁 temp 再锁 cycle（ABBA ⇒ 与 FEFO 结算语句的
+// `temp_balances → users` 交叉成 40P01）。**新行的 `INSERT` 不构成反向锁**：它写的是
+// 本事务刚创建的行，别的车道读不到（提交前无可见性），因此不会与 FEFO 形成环——
+// 升级路径正是在扣完 users 之后 `INSERT` 新授信行（见 `subscription.go` 的 ⑨/⑪ 段）。
 //
 // 履约分支是唯一的例外形状：它在**订单行锁之后立刻锁订阅行**（spec §1 的 ②/④ 都
 // 要求先 `FOR UPDATE` 该订阅行再判分支），随后才进 cycles → temp → users。这与
@@ -468,6 +471,10 @@ type SubscriptionTxStore interface {
 	// GetActiveSubscriptionForUserForUpdate 锁该用户当前活跃订阅
 	// （`pending/active/grace`）；没有 → (nil, nil)。
 	GetActiveSubscriptionForUserForUpdate(ctx context.Context, userID int64) (*domain.Subscription, error)
+	// CancelAbandonedPurchasePendings 弃单清理（spec §1.1 的**单条**`NOT EXISTS` SQL）：
+	// 把该用户「没有有效未决订阅单」的 `source='purchase'` pending 行置 canceled
+	// （`status`/`canceled_at` 成对），返回被取消的行 id 供调用方补写审计事件。
+	CancelAbandonedPurchasePendings(ctx context.Context, userID int64) ([]int64, error)
 	// UpdateSubscriptionTerms 只改当前条款七列（影响后续每期；不动当前周期/授信）。
 	UpdateSubscriptionTerms(ctx context.Context, s *domain.Subscription) error
 	// UpdateSubscriptionActivation 写 `period_start/period_end/status='active'`（issue 的最后一句）。

@@ -547,14 +547,27 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 - **锁序（冻结）**：`subscription_cycles → temp_balances → users → subscriptions`。
   具体原语：`GetOpenCycleForUpdate`/`GetCycleForUpdate` → `LockTempBalanceAmount` →
   `DebitUserBalanceIfEnough` → `UpdateSubscription*`/`SetAutoRenew`/`SetCanceledAt`。
-  **禁止**在 users 之后回头锁 temp/cycles，**禁止**先锁 temp 再锁 cycle（与 FEFO 结算语句的
-  `temp_balances → users` 交叉成 40P01）。`closeCycle` 的四条调用路径（下一期发放前 / 到期 /
-  吊销 / 升级）都按这个序。
+  **禁止**在锁过 users 之后**反向加锁既有行**（再对既有 temp/cycles 行取 `FOR UPDATE` 或
+  `UPDATE … WHERE id=`），**禁止**先锁 temp 再锁 cycle（与 FEFO 结算语句的
+  `temp_balances → users` 交叉成 40P01）。**新行 `INSERT` 不构成反向锁**：升级在扣完 users
+  之后才 `INSERT` 新授信行（`CreateTempBalanceReturningID`），那一行在提交前对其它事务不可见，
+  不与 FEFO 成环。`closeCycle` 的四条调用路径（下一期发放前 / 到期 / 吊销 / 升级）都按这个序。
 - **`SetCanceledAt` 同时写 `status='canceled'`**：`canceled_at != nil ⇒ 派生状态恒为 canceled`，
   而 `subscriptions_one_active_user` 的部分唯一谓词看的是 **status**。只写时间会让被吊销/弃单的
   行继续占名额 ⇒ 紧接着的 checkout 插入 23505。
 - **`ZeroTempBalance` 同时置 `expires_at = now()`**：升级要求旧授信"立即失效"（`amount=0` 且
   `expires_at=now`），吊销只要求零化——把两列一起写对两者都成立，且让行在任何读者眼里都立刻失效。
+- **`InsertEvent` 拒绝空 `actor_kind`**：`subscription_events.actor_kind` 有值域 CHECK
+  （user/admin/worker），空串插进去是 23514（500 形态）。仓储返回 `ErrInvalidInput`（service 归到
+  400）而不是静默降级成 `worker`——审计行一旦把"谁做的"记错，事后无法从数据里分辨（用户自助动作
+  与后台 sweep 混账）。
+- **弃单清理只有一条 SQL**（`CancelAbandonedPurchasePendings`）：
+  `UPDATE subscriptions … WHERE source='purchase' AND status='pending' AND NOT EXISTS (
+  SELECT 1 FROM orders o WHERE o.subscription_id=s.id AND o.kind='subscription' AND
+  o.status='pending' AND o.user_id=s.user_id AND o.expires_at > now()) RETURNING id`——判定与
+  迁移同语句（spec §1.1），`status`/`canceled_at` 成对写（理由同 `SetCanceledAt`），`o.user_id`
+  让子查询命中 `orders (user_id, id)` 索引并排除错绑订单。被取消的 id 由 service 在同一事务里
+  补 `checkout_abandoned` 事件。
 - **`InsertCycle` 返回 `(id, inserted)`**：`ON CONFLICT (subscription_id, cycle_index, segment)
   DO NOTHING RETURNING id` 的 0 行是**正常路径**（该槽已发放），不是错误。
 - **`SetCycleSettled` 是收口的唯一写**：`WHERE id=$1 AND settled_at IS NULL RETURNING …`；0 行 ⇒
@@ -574,5 +587,6 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   天然的单写者闸门），之后才按 `cycles → temp_balances → users → subscriptions` 的序取
   其余锁。全序约束的是**这些原语之间**的相对顺序（尤其 closeCycle 必须周期行先于授信行
   ——否则与 FEFO 结算语句的 `temp_balances → users` 成 ABBA），不是"事务第一句必须是
-  周期行"。**禁止**在任一方向上的反向重取：锁过 users 之后不得回头锁 temp/cycles。
+  周期行"。**禁止**在任一方向上的反向重取：锁过 users 之后不得回头**加锁既有** temp/cycles
+  行（新行 `INSERT` 不算——见上面那条注记）。
 
