@@ -3600,7 +3600,6 @@ export default {
       "upgrade": "Upgraded"
     },
     "table": {
-      "id": "ID",
       "userId": "User",
       "planId": "Plan",
       "status": "Status",
@@ -3608,8 +3607,7 @@ export default {
       "price": "Price",
       "autoRenew": "Auto-renew",
       "source": "Source",
-      "createdAt": "Created",
-      "actions": "Actions"
+      "createdAt": "Created"
     },
     "detail": {
       "title": "Subscription #{{id}}",
@@ -3681,8 +3679,8 @@ export default {
       "desc": "Only the credit of the current cycle changes; the next cycle is granted from the terms again (back to the plan value).",
       "amount": "Credit for this cycle (USD)",
       "amountHint": "Lowering it below what was used does not claw anything back; the difference is simply not granted.",
-            "rejected": "This cycle cannot be changed: it is already closed or its grant is zero.",
-"done": "Cycle credit updated"
+      "rejected": "This cycle cannot be changed: it is already closed or its grant is zero.",
+      "done": "Cycle credit updated"
     },
     "revoke": {
       "title": "Terminate this subscription now",

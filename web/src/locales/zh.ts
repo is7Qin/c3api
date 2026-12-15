@@ -3600,7 +3600,6 @@ export default {
       "upgrade": "升级收口"
     },
     "table": {
-      "id": "ID",
       "userId": "用户",
       "planId": "套餐",
       "status": "状态",
@@ -3608,8 +3607,7 @@ export default {
       "price": "价格",
       "autoRenew": "自动续费",
       "source": "来源",
-      "createdAt": "创建时间",
-      "actions": "操作"
+      "createdAt": "创建时间"
     },
     "detail": {
       "title": "订阅 #{{id}}",
@@ -3681,8 +3679,8 @@ export default {
       "desc": "只改当前周期的授信；下一期按条款重新发放（回到套餐值）。",
       "amount": "本期授信（USD）",
       "amountHint": "调到低于已用量不追缴，差额只体现为「本期少发」。",
-            "rejected": "该周期无法修改：已收口或授信为 0。",
-"done": "本期授信已更新"
+      "rejected": "该周期无法修改：已收口或授信为 0。",
+      "done": "本期授信已更新"
     },
     "revoke": {
       "title": "立即终止该订阅",
