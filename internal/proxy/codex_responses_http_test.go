@@ -31,7 +31,13 @@ import (
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/usage"
 	"github.com/is7qin/c3api/pkg/aiclient"
+	"github.com/is7qin/c3api/pkg/logx"
 )
+
+// testProxyLog 测试期注入的代理 logger（上游拒绝观测 / 判死 WARN 断言用）：
+// nil = 生产形态之外的最小装配（不记日志）。与 testRuleSink / testEgressRoundTripper
+// 同款包级钩子——本仓测试全串行（t.Parallel=0），用例成对设置/复位。
+var testProxyLog *logx.Logger
 
 // --- codex 类型 resp HTTP 路径本地 mock 上游测试 ---
 // 真实上游不可控面（401 轮转 / 信封 / 帧规格）用本地可编程 mock 覆盖；真实凭据
@@ -309,7 +315,7 @@ func newTestCodexRespProxyAccs(t *testing.T, credType credential.Type, accounts 
 	require.NoError(t, errlogW.Start(wctx))
 	t.Cleanup(func() { wcancel(); _ = errlogW.Close(context.Background()) })
 	codexAdapter := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{})
-	p := New(cfg, sched, rec, clients, auth, nil, bill, errlogW, Deps{Codex: codexAdapter})
+	p := New(cfg, sched, rec, clients, auth, testProxyLog, bill, errlogW, Deps{Codex: codexAdapter})
 	return p, store, accs
 }
 

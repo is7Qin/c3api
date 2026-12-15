@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package proxy
+
+// 通用上游拒绝观测（spec `siwc-platform-input-normalization` §3.2.2 / V7）的验收
+// 用例：
+//   - 日志面契约（固定文案字面量、精确键集、逐字段上限）；
+//   - 限频键 `(template_id, format, up_code)` 与 `up_code` 的复制+截断；
+//   - 指纹有界（distinct/深度/节点上限 ⇒ `req_shape_trunc`）与客户端内容面豁免
+//     （`metadata`/`*.properties` 子树不进日志）；
+//   - 四条车道（responses 直连 / chat→responses 转换 / gemini 原生 / search）各
+//     一条且钉住 `format`/`route_format`；
+//   - siwc 平台面拒绝形状只作为**数据**出现（无专用分支）；
+//   - WS 车道结构性零输出（`len(body) > 0` 判据）。
+//
+// 进程级限频表是全局状态：每个子用例开头 `resetUpstreamRejectGate`（同包测试
+// 串行，t.Parallel=0），并尽量用唯一 template_id/up_code 做第二道隔离。
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/api"
+	"github.com/is7qin/c3api/internal/credential"
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/pkg/logx"
+)
+
+// wantUpstreamRejectWarnMessage 是日志面固定文案的**字面量**断言源：故意不从生产
+// 常量 `upstreamRejectWarnMessage` 取（否则改生产文案时测试会跟着绿）。
+const wantUpstreamRejectWarnMessage = "upstream rejected request; request shape fingerprint recorded"
+
+// upstreamRejectObservedKeys 观测行的完整键集（caller/level/msg/ts + 15 个字段）。
+// 键集是日志面契约：新增/删除字段必须同提交改这里。
+var upstreamRejectObservedKeys = []string{
+	"caller", "level", "msg", "ts",
+	"request_id", "format", "route_format", "account_id", "template_id", "quality_lane",
+	"up_status", "up_code", "up_type", "up_param", "up_message",
+	"req_top_keys", "req_type_hist", "req_key_hist", "req_shape_trunc",
+}
+
+// resetUpstreamRejectGate 清空进程级限频表（子用例隔离用；同包测试串行）。
+func resetUpstreamRejectGate() {
+	upstreamRejectGate.Range(func(k, _ any) bool {
+		upstreamRejectGate.Delete(k)
+		return true
+	})
+}
+
+// rejectWarnFixture 观测用例的日志面夹具：warn 级临时文件 logger + 记录读取。
+type rejectWarnFixture struct {
+	logger *logx.Logger
+	path   string
+}
+
+func newRejectWarnFixture(t *testing.T) *rejectWarnFixture {
+	t.Helper()
+	logger, out := newPatchWarnLogger(t)
+	return &rejectWarnFixture{logger: logger, path: out}
+}
+
+// attach 把 logger 挂到夹具代理上：生产 logger 在构造期注入（`New` 的第六参），
+// 测试夹具构造完再挂——避免为一条观测给每个既有夹具加形参。
+func (f *rejectWarnFixture) attach(p *Proxy) *Proxy {
+	p.log = f.logger
+	return p
+}
+
+// records 排空并解析 WARN 行。
+func (f *rejectWarnFixture) records(t *testing.T) []map[string]any {
+	t.Helper()
+	require.NoError(t, f.logger.Sync())
+	return warnLogRecords(t, f.path)
+}
+
+// TestUpstreamRejectObserveLogContract 日志面契约：固定文案 + 精确键集 + 上游字段
+// + 指纹 + 「不出现请求内容」。
+func TestUpstreamRejectObserveLogContract(t *testing.T) {
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	p := &Proxy{log: fx.logger}
+
+	// 请求体：responses 形（协议转换后的形状），带客户端内容容器（`metadata` 与
+	// tools parameters 的 `properties`）——两者都不得进日志。
+	const body = `{"model":"gpt-4o","input":[` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},` +
+		`{"type":"function_call","name":"f","arguments":"{\"patient_id\":\"p-42\"}"}],` +
+		`"metadata":{"secret_marker":"user-private"},"store":false,"stream":true}`
+	// 上游拒绝体：siwc 平台面的 `subscription_sharing_unsupported_capability` 形状，
+	// message 里带换行（必须被压平）。
+	const respBody = `{"error":{"code":"subscription_sharing_unsupported_capability",` +
+		`"message":"User subscription sharing currently supports only text, image, and file messages.\n` +
+		`Remove unsupported input items.","param":"input","type":"invalid_request_error"}}`
+
+	p.observeUpstreamReject("req-obs-1", domain.FormatOpenAIResponses, "", 42, 7,
+		api.AttemptLanePrimary, 400, []byte(body), []byte(respBody))
+
+	recs := fx.records(t)
+	require.Len(t, recs, 1, "一次 4xx attempt ⇒ 恰一条 WARN")
+	rec := recs[0]
+	require.Equal(t, wantUpstreamRejectWarnMessage, rec["msg"], "固定文案是日志面契约（字面量断言）")
+	require.Equal(t, "warn", rec["level"])
+	require.Len(t, rec, len(upstreamRejectObservedKeys), "日志行键集精确（多一个少一个都是契约变更）")
+	for _, k := range upstreamRejectObservedKeys {
+		require.Contains(t, rec, k, "缺字段 %s", k)
+	}
+
+	require.Equal(t, "req-obs-1", rec["request_id"])
+	require.Equal(t, "openai-responses", rec["format"])
+	require.Equal(t, "openai-responses", rec["route_format"], "routeFormat 为空 ⇒ 回落 format")
+	require.Equal(t, float64(42), rec["account_id"])
+	require.Equal(t, float64(7), rec["template_id"])
+	require.Equal(t, "primary", rec["quality_lane"], "quality_lane = attempt.Lane")
+	require.Equal(t, float64(400), rec["up_status"])
+	require.Equal(t, "subscription_sharing_unsupported_capability", rec["up_code"])
+	require.Equal(t, "invalid_request_error", rec["up_type"])
+	require.Equal(t, "input", rec["up_param"])
+	require.Equal(t, "User subscription sharing currently supports only text, image, and file messages. "+
+		"Remove unsupported input items.", rec["up_message"], "控制字符/换行压平成空格")
+	require.False(t, rec["req_shape_trunc"].(bool), "浅请求体不触发截断")
+
+	// 指纹：顶层键排序、type 直方图、成员名直方图。
+	require.Equal(t, "input,metadata,model,store,stream", rec["req_top_keys"])
+	typeHist := rec["req_type_hist"].(string)
+	require.Contains(t, typeHist, "function_call=1", "responses item 类型进 type 直方图：%s", typeHist)
+	require.Contains(t, typeHist, "input_text=1")
+	require.Contains(t, typeHist, "message=1")
+	keyHist := rec["req_key_hist"].(string)
+	require.Contains(t, keyHist, "content=1")
+	require.Contains(t, keyHist, "role=1")
+
+	// 「绝不出现请求内容」：客户端内容容器的键名/值都不得进日志。
+	raw, err := os.ReadFile(fx.path)
+	require.NoError(t, err)
+	for _, leak := range []string{"secret_marker", "user-private", "patient_id", "p-42"} {
+		require.NotContains(t, string(raw), leak, "WARN 不得打印客户端内容（%s）", leak)
+	}
+}
+
+// TestUpstreamRejectObserveGateKeyed 限频键 `(template_id, format, up_code)`：
+// 同键 1 分钟 1 条、不同维各自计数、`up_code` 入键前复制并截断 ≤64。
+func TestUpstreamRejectObserveGateKeyed(t *testing.T) {
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	p := &Proxy{log: fx.logger}
+	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
+	call := func(tpl int64, format domain.RequestFormat, respBody string) {
+		p.observeUpstreamReject("req-gate", format, "", 42, tpl, api.AttemptLanePrimary, 400, body, []byte(respBody))
+	}
+	bad := `{"error":{"code":"gate_code","message":"nope"}}`
+	call(101, domain.FormatOpenAIResponses, bad)
+	call(101, domain.FormatOpenAIResponses, bad) // 同键：1 分钟内抑制
+	call(102, domain.FormatOpenAIResponses, bad) // 不同 template_id
+	call(101, domain.FormatOpenAIChat, bad)      // 不同 format
+	call(101, domain.FormatOpenAIResponses, `{"error":{"code":"other_code","message":"nope"}}`)
+
+	recs := fx.records(t)
+	require.Len(t, recs, 4, "同键 1 条；template/format/up_code 各自计数")
+	for _, rec := range recs {
+		require.Equal(t, wantUpstreamRejectWarnMessage, rec["msg"])
+	}
+
+	// up_code 复制 + 截断 ≤64：两个只在 64 字符之后不同的码必须落进**同一**限频键
+	// （第二条被抑制），且落日志的 up_code 长度 ≤64（不得持有 respBody 子串）。
+	resetUpstreamRejectGate()
+	longPrefix := strings.Repeat("a", upstreamRejectCodeMaxLen)
+	call(103, domain.FormatAnthropic, `{"error":{"code":"`+longPrefix+`-one","message":"x"}}`)
+	call(103, domain.FormatAnthropic, `{"error":{"code":"`+longPrefix+`-two","message":"x"}}`)
+	recs = fx.records(t)
+	require.Len(t, recs, 5, "截断后同键 ⇒ 第二次被抑制（前 4 条 + 新增 1 条）")
+	last := recs[len(recs)-1]
+	require.Len(t, last["up_code"].(string), upstreamRejectCodeMaxLen, "up_code 截断到 64")
+}
+
+// TestUpstreamRejectObserveMessageSources `up_message` 五源兜底 + 非 JSON 体 +
+// rune 安全截断 200。
+func TestUpstreamRejectObserveMessageSources(t *testing.T) {
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	p := &Proxy{log: fx.logger}
+	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
+	cases := []struct {
+		name string
+		tpl  int64
+		resp string
+		want string
+	}{
+		{"error.message 优先", 401, `{"error":{"message":"err-msg","code":"msg_1"}}`, "err-msg"},
+		{"detail 字符串", 402, `{"detail":"Forbidden"}`, "Forbidden"},
+		{"detail.message", 403, `{"detail":{"message":"detail-msg"}}`, "detail-msg"},
+		{"顶层 message", 404, `{"message":"top-msg"}`, "top-msg"},
+		{"非 JSON 体原文兜底", 405, "<html>\n  <body>bad gateway</body>\n</html>",
+			"<html>   <body>bad gateway</body> </html>"},
+		{"rune 安全截断 200", 406, `{"error":{"code":"msg_6","message":"` + strings.Repeat("错", 260) + `"}}`,
+			strings.Repeat("错", 200)},
+	}
+	for _, tc := range cases {
+		before := len(fx.records(t))
+		p.observeUpstreamReject("req-msg", domain.FormatOpenAIResponses, "", 42, tc.tpl,
+			api.AttemptLanePrimary, 400, body, []byte(tc.resp))
+		recs := fx.records(t)
+		require.Len(t, recs, before+1, "%s：唯一 up_code ⇒ 不被限频抑制", tc.name)
+		require.Equal(t, tc.want, recs[len(recs)-1]["up_message"], tc.name)
+	}
+	recs := fx.records(t)
+	require.Len(t, recs, len(cases), "每个用例各一条")
+	for _, rec := range recs {
+		require.LessOrEqual(t, len([]rune(rec["up_message"].(string))), upstreamRejectMessageMaxLen,
+			"up_message rune 上限 200")
+	}
+}
+
+// TestUpstreamRejectObserveFingerprintBounds 指纹有界：distinct/深度/节点上限都
+// 显式回传 `req_shape_trunc`；客户端内容容器整棵子树不入账。
+func TestUpstreamRejectObserveFingerprintBounds(t *testing.T) {
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	p := &Proxy{log: fx.logger}
+	respBody := []byte(`{"error":{"code":"bounds","message":"nope"}}`)
+	observe := func(tpl int64, body string) map[string]any {
+		p.observeUpstreamReject("req-bounds", domain.FormatOpenAIResponses, "", 42, tpl,
+			api.AttemptLanePrimary, 400, []byte(body), respBody)
+		recs := fx.records(t)
+		return recs[len(recs)-1]
+	}
+
+	t.Run("type distinct 上限 + other", func(t *testing.T) {
+		var items []string
+		for i := 0; i < 20; i++ {
+			items = append(items, `{"type":"type_`+string(rune('a'+i))+`"}`)
+		}
+		rec := observe(201, `{"input":[`+strings.Join(items, ",")+`]}`)
+		hist := rec["req_type_hist"].(string)
+		require.Contains(t, hist, "other=", "distinct 超限 ⇒ 余项折叠进 other：%s", hist)
+		require.LessOrEqual(t, strings.Count(hist, "="), upstreamRejectTypeDistinctMax+1,
+			"distinct ≤12 + other：%s", hist)
+		require.True(t, rec["req_shape_trunc"].(bool), "distinct 超限必须显式回传截断")
+	})
+
+	t.Run("键名 distinct 上限 + other", func(t *testing.T) {
+		var keys []string
+		for i := 0; i < 20; i++ {
+			keys = append(keys, `"k_`+string(rune('a'+i))+`":1`)
+		}
+		rec := observe(202, `{"input":{`+strings.Join(keys, ",")+`}}`)
+		hist := rec["req_key_hist"].(string)
+		require.Contains(t, hist, "other=", "键名 distinct 超限 ⇒ other：%s", hist)
+		require.LessOrEqual(t, strings.Count(hist, "="), upstreamRejectKeyDistinctMax+1,
+			"distinct ≤16 + other：%s", hist)
+		require.True(t, rec["req_shape_trunc"].(bool))
+	})
+
+	t.Run("深度上限", func(t *testing.T) {
+		// 8 层嵌套：成员深度 7 > 6 ⇒ 截断。
+		rec := observe(203, `{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"type":"deep"}}}}}}}}}`)
+		require.True(t, rec["req_shape_trunc"].(bool), "深度上限命中 ⇒ trunc")
+	})
+
+	t.Run("节点上限", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString(`{"input":[`)
+		for i := 0; i < upstreamRejectNodeMax+50; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('0')
+		}
+		b.WriteString(`]}`)
+		rec := observe(204, b.String())
+		require.True(t, rec["req_shape_trunc"].(bool), "节点上限命中 ⇒ trunc")
+	})
+
+	t.Run("客户端内容容器整棵子树不入账", func(t *testing.T) {
+		rec := observe(205, `{"metadata":{"secret_marker":"v","nested":{"patient_id":"p"}},`+
+			`"tools":[{"type":"function","parameters":{"type":"object","properties":{"ssn":{"type":"string"}}}}]}`)
+		keyHist := rec["req_key_hist"].(string)
+		for _, leak := range []string{"secret_marker", "nested", "patient_id", "ssn", "metadata", "properties"} {
+			require.NotContains(t, keyHist, leak, "客户端内容容器不得进键名直方图（%s）：%s", leak, keyHist)
+		}
+		require.Equal(t, "metadata,tools", rec["req_top_keys"], "顶层键面保留协议键")
+	})
+}
+
+// TestUpstreamRejectObserveTriggerPredicate 触发判据：只 4xx、且两侧体都非空。
+func TestUpstreamRejectObserveTriggerPredicate(t *testing.T) {
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	p := &Proxy{log: fx.logger}
+	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
+	respBody := []byte(`{"error":{"code":"predicate","message":"nope"}}`)
+
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 200, body, respBody)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 399, body, respBody)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 500, body, respBody)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 400, body, nil)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 400, nil, respBody)
+	require.Empty(t, fx.records(t), "非 4xx / 任一空体 ⇒ 零输出（WS 车道结构性判据）")
+
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, api.AttemptLanePrimary, 499, body, respBody)
+	require.Len(t, fx.records(t), 1, "4xx 且两侧体非空 ⇒ 一条")
+}
+
+// TestUpstreamRejectObserveLanes 四条车道各一条且各自钉住 format/route_format
+// （V7①–④）+ siwc 形状只作为数据 + WS 车道零输出。
+func TestUpstreamRejectObserveLanes(t *testing.T) {
+	t.Run("① responses 直连", func(t *testing.T) {
+		resetUpstreamRejectGate()
+		fx := newRejectWarnFixture(t)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"lane_responses","message":"lane one rejected",` +
+				`"param":"input","type":"invalid_request_error"}}`))
+		}))
+		defer up.Close()
+		p := fx.attach(newTestProxyFormatLogs(t, up.URL, domain.FormatOpenAIResponses, &captureLogStore{}))
+
+		rec := postViaRouter(p, "/v1/responses", map[string]string{"Authorization": "Bearer ck-1"},
+			[]byte(`{"model":"gpt-4o","input":[{"type":"message","role":"user","content":"hi"}]}`))
+		// 响应面 = 既有的 4xx 原文透传（观测只加一条 WARN，不改状态码/字节）。
+		require.Equal(t, http.StatusBadRequest, rec.Code, "4xx 走既有的原文透传面：%s", rec.Body.String())
+		require.Contains(t, rec.Body.String(), "lane one rejected", "上游错误体原样透传（既有行为）")
+
+		records := fx.records(t)
+		require.Len(t, records, 1)
+		require.Equal(t, "openai-responses", records[0]["format"])
+		require.Equal(t, "openai-responses", records[0]["route_format"], "直连车道 route_format == format")
+		require.Equal(t, "lane_responses", records[0]["up_code"])
+		require.Equal(t, "input", records[0]["up_param"])
+		require.Equal(t, "lane one rejected", records[0]["up_message"])
+	})
+
+	t.Run("② chat→responses 转换", func(t *testing.T) {
+		resetUpstreamRejectGate()
+		fx := newRejectWarnFixture(t)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"lane_converted","message":"converted body rejected"}}`))
+		}))
+		defer up.Close()
+		p := fx.attach(newConvertedTestProxy(t, up.URL,
+			[]domain.RequestFormat{domain.FormatOpenAIResponses},
+			[]domain.ProtocolConvert{domain.ProtocolConvertChatToResp}))
+
+		rec := postViaRouter(p, "/v1/chat/completions", map[string]string{"Authorization": "Bearer ck-1"},
+			[]byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+		require.GreaterOrEqual(t, rec.Code, 400, "转换车道 4xx 走既有错误面：%s", rec.Body.String())
+
+		records := fx.records(t)
+		require.Len(t, records, 1)
+		require.Equal(t, "openai-chat", records[0]["format"], "format 取**客户端**格式")
+		require.Equal(t, "openai-responses", records[0]["route_format"], "route_format = 转换目标")
+		topKeys := records[0]["req_top_keys"].(string)
+		require.Contains(t, topKeys, "input", "指纹取自**转换后**的 responses 形：%s", topKeys)
+		require.NotContains(t, topKeys, "messages", "不是客户端 chat 形状：%s", topKeys)
+		typeHist := records[0]["req_type_hist"].(string)
+		require.Contains(t, typeHist, "input_text", "responses content part 类型可见：%s", typeHist)
+	})
+
+	t.Run("③ gemini 原生", func(t *testing.T) {
+		resetUpstreamRejectGate()
+		fx := newRejectWarnFixture(t)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"gemini rejected","status":"INVALID_ARGUMENT"}}`))
+		}))
+		defer up.Close()
+		p := fx.attach(newTestProxyFormatLogs(t, up.URL, domain.FormatGemini, &captureLogStore{}))
+
+		rec := postViaRouter(p, "/v1beta/models/gpt-4o:generateContent",
+			map[string]string{"Authorization": "Bearer ck-1"},
+			[]byte(`{"contents":[{"parts":[{"text":"hi"}]}]}`))
+		require.GreaterOrEqual(t, rec.Code, 400, "gemini 4xx 走既有错误面：%s", rec.Body.String())
+
+		records := fx.records(t)
+		require.Len(t, records, 1)
+		require.Equal(t, "gemini", records[0]["format"])
+		require.Equal(t, "gemini", records[0]["route_format"])
+		require.Equal(t, float64(400), records[0]["up_status"])
+		require.Equal(t, "400", records[0]["up_code"], "gemini 的上游码是数字 ⇒ up_code 是字符串 \"400\"")
+		require.Equal(t, "gemini rejected", records[0]["up_message"])
+	})
+
+	t.Run("④ search", func(t *testing.T) {
+		resetUpstreamRejectGate()
+		fx := newRejectWarnFixture(t)
+		up, _ := newCodexSearchUpstream(t, codexSearchStep{status: 403, body: `{"detail":"Forbidden"}`})
+		defer up.Close()
+		p, _ := newTestSearchProxy(t, []searchTestAcct{{
+			id: 10, tplID: 1, credType: credential.TypeAPIKey, key: "sk-upstream",
+		}}, up.URL, nil, &captureLogStore{})
+		fx.attach(p)
+
+		srv := httptest.NewServer(AIRouter(p))
+		defer srv.Close()
+		resp := postSearch(t, srv, searchReqBody, "")
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusBadGateway, resp.StatusCode)
+
+		records := fx.records(t)
+		require.Len(t, records, 1)
+		require.Equal(t, "openai-search", records[0]["format"])
+		require.Equal(t, "openai-search", records[0]["route_format"])
+		require.Equal(t, float64(403), records[0]["up_status"])
+		require.Equal(t, "Forbidden", records[0]["up_message"], "detail 字符串是第二源")
+	})
+
+	t.Run("siwc 平台面形状只作为数据", func(t *testing.T) {
+		resetUpstreamRejectGate()
+		fx := newRejectWarnFixture(t)
+		// 平台面 400：`subscription_sharing_unsupported_capability`（生产实测形状）。
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"subscription_sharing_unsupported_capability",` +
+				`"message":"User subscription sharing currently supports only text, image, and file messages.",` +
+				`"param":"input","type":"invalid_request_error"}}`))
+		}))
+		defer up.Close()
+		testProxyLog = fx.logger // codex 夹具的第六参（logger）经包级钩子注入
+		t.Cleanup(func() { testProxyLog = nil })
+		// 平台面出网 URL 是 api.openai.com（非 codex 后端面）：用允许平台面的假传输。
+		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+		t.Cleanup(func() { testEgressRoundTripper = nil })
+		p, _, _ := newTestCodexRespProxyAccs(t, credential.TypeSIWC,
+			map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at-siwc-obs", "rt-siwc-obs")},
+			up.URL, nil, nil, &captureLogStore{})
+
+		srv := httptest.NewServer(AIRouter(p))
+		defer srv.Close()
+		resp := postResponses(t, srv, `{"model":"gpt-4o","input":[{"type":"mcp_call","id":"x"}]}`)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode,
+			"平台面 400 走既有的原文透传面（观测不改响应）：%s", string(body))
+
+		records := fx.records(t)
+		require.Len(t, records, 1)
+		require.Equal(t, "openai-responses", records[0]["format"])
+		require.Equal(t, "subscription_sharing_unsupported_capability", records[0]["up_code"],
+			"siwc 形状作为 up_code **原值**出现（无专用分支）")
+		require.Equal(t, "input", records[0]["up_param"])
+		require.Equal(t, "invalid_request_error", records[0]["up_type"])
+		require.True(t, strings.HasPrefix(records[0]["up_message"].(string), "User subscription sharing"),
+			"up_message 原文前缀：%v", records[0]["up_message"])
+		typeHist := records[0]["req_type_hist"].(string)
+		require.Contains(t, typeHist, "mcp_call=1", "被拒的 item 类型在指纹里可见：%s", typeHist)
+	})
+
+	t.Run("Unsupported tool type 形状", func(t *testing.T) {
+		resetUpstreamRejectGate()
+		fx := newRejectWarnFixture(t)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"detail":"Unsupported tool type: mcp"}`))
+		}))
+		defer up.Close()
+		p := fx.attach(newTestProxyFormatLogs(t, up.URL, domain.FormatOpenAIResponses, &captureLogStore{}))
+
+		rec := postViaRouter(p, "/v1/responses", map[string]string{"Authorization": "Bearer ck-1"},
+			[]byte(`{"model":"gpt-4o","input":"hi","tools":[{"type":"mcp","name":"srv"}]}`))
+		require.GreaterOrEqual(t, rec.Code, 400)
+
+		records := fx.records(t)
+		require.Len(t, records, 1)
+		require.True(t, strings.HasPrefix(records[0]["up_message"].(string), "Unsupported tool type: mcp"),
+			"detail 字符串进 up_message（前缀断言）：%v", records[0]["up_message"])
+		require.Equal(t, "", records[0]["up_code"], "该形状没有 code ⇒ up_code 空")
+		require.Contains(t, records[0]["req_type_hist"].(string), "mcp=1", "工具类型在指纹里可见")
+	})
+
+	t.Run("WS 车道结构性零输出", func(t *testing.T) {
+		resetUpstreamRejectGate()
+		fx := newRejectWarnFixture(t)
+		// WS 拨号 4xx：上游体带 message（`respBody` 非空），但骨架收到的 `body`
+		// 是 nil（WS 传 nil）⇒ `len(body) > 0` 判据不命中，零观测行。
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"ws_static_denied","message":"ws static denied"}}`))
+		}))
+		defer up.Close()
+		p, srv := wsTestProxy(t, up.URL, domain.FormatOpenAIResponsesWS, &captureLogStore{})
+		fx.attach(p)
+
+		c := dialResponsesWS(t, srv)
+		defer c.CloseNow()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				break
+			}
+		}
+		require.Empty(t, fx.records(t), "WS 车道 body==nil ⇒ 零观测行（spec R6 已声明）")
+	})
+}
