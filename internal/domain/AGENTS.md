@@ -105,10 +105,17 @@
   `source='purchase' AND status='pending'`（**待支付**，由订单驱动、不由 `started_at`
   派生）原样返回存储状态，其余一律按 `SubscriptionStatusOf` 的真值五元组派生。存储的
   `status` 列会滞后于真值（唯一落库写点是 sweep 的 `recomputeStatusTx`），所以
-  「此刻算不算授予」必须走本函数、**不得**直接读 `status` 列；授予面 =
-  `active`|`grace`（grace 只保留权益）。三处共用、禁止复制四分支：装载期折叠
-  （`LoadKeys`）、写路径快照（`service.groupEntitled`）、状态落库
-  （`service.recomputeStatusTx`）。
+  「此刻算不算授予」必须走本函数、**不得**直接读 `status` 列。三处共用、禁止复制
+  四分支：装载期折叠（`LoadKeys`）、写路径快照与用户可见组列表
+  （`service.grantingSubscription`，被 `groupEntitled` / `ListGroupsForUser` 共用）、
+  状态落库（`service.recomputeStatusTx`）。
+- `SubscriptionGrantsEntitlement(st SubscriptionStatus) bool`（`subscription.go`）是
+  **授予面**的唯一判据：`st == active || st == grace`（grace 只保留权益，设计 §7.1）。
+  入参必须是 `EffectiveSubscriptionStatus` 的返回值。三个消费方都调它、**不得**复写
+  这个比较：装载期折叠（`repository.KeyRepo.LoadKeys`）、写路径快照
+  （`service.groupEntitled`）、用户可见组列表（`service.ListGroupsForUser`）。
+  把它改坏（改成 active-only 或把 pending 也算授予）`TestSubscriptionGrantsEntitlement`
+  必红（五态逐格 + 零值 fail-closed）。
 - `service_tier_force.go`：分组级 service_tier 强制覆盖的值类型与唯一 matcher——`ServiceTierForce`（档位 → 精确模型名 allowlist；nil/空 = 无配置）与 `ServiceTierForceMatcher`（`Compile` 按固定顺序 priority→ultrafast→flex 建 map，DB 手改跨档重复时确定性首中；`Resolve` 精确匹配、nil receiver 不命中、热路径零分配）。`Group.ServiceTierForce` 是配置值、`KeyMeta.ServiceTierForce` 是只读编译产物（快照内共享指针）；档位词表/模型名合法性校验在 service 层，domain 只承载纯查找。
 
 ## 不变量
@@ -208,7 +215,11 @@ go test ./internal/probe/ ./internal/service/ -run TestProbe -count=1
   `SubscriptionStatusOf` 外面，四分支**没有**第二份。单测 `subscription_test.go` 的
   `TestEffectiveSubscriptionStatus` 逐格钉住：purchase-pending（`started_at` 已过也
   仍是 pending）/ admin-pending（到点即 active）/ 存储 status 滞后（grace、expired）/
-  `canceled_at` 优先 / 授予面 = `active`|`grace`。
+  `canceled_at` 优先。
+- `SubscriptionGrantsEntitlement(st)`：**授予面**的单一判据（`active`|`grace`），2026-12
+  E1 复评后从三处调用点抽出（评审 A/B 的「抽取单一授予判据」）。单测
+  `TestSubscriptionGrantsEntitlement` 只调生产函数（**不自造闭包**）逐格钉五态 + 零值
+  fail-closed ⇒ 把门改坏必红。
 
 ### D2a 新增（spec `subscription-service` §1/§4.1）
 

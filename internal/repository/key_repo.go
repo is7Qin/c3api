@@ -307,8 +307,9 @@ func (r *KeyRepo) DeleteKeysByGroup(ctx context.Context, groupID int64) ([]strin
 // 订阅授予是**装载期派生**（spec subscription-entitlement E1）：存储的 `status`
 // 会滞后于真值（唯一落库写点是 sweep 的 `recomputeStatusTx`），所以候选行由
 // `domain.EffectiveSubscriptionStatus` 逐行派生一次（`now` 每次 LoadKeys 取一次），
-// 只有 `active`/`grace` 才折叠——`pending`（待支付/排期未到）、`expired`、
-// `canceled` 一律不授予，`floor` 同样受该状态门控（不授予就不抬并发）。
+// 再由 `domain.SubscriptionGrantsEntitlement` 判授予面（= `active`/`grace` 才折叠，
+// 与 service 同一份判据）——`pending`（待支付/排期未到）、`expired`、`canceled` 一律
+// 不授予，`floor` 同样受该状态门控（不授予就不抬并发）。
 // 并发下限（`KeyMeta.UserMaxConc`）语义 **max、0=∞**：用户不限并发时 floor 不生效。
 func (r *KeyRepo) LoadKeys(ctx context.Context) (map[string]domain.KeyMeta, error) {
 	// 软删除：已删 key 不进鉴权快照（id 扫描即过滤；分块查询按 id 白名单继承）。
@@ -425,11 +426,12 @@ func (r *KeyRepo) loadGroupPairs(ctx context.Context, query, what string) (map[[
 
 // loadSubscriptionEntitlementRows 执行订阅授予候选行查询并**在装载期派生**
 // （每次 LoadKeys 恰一次；SQL 唯一文本在 group_entitlement_sql.go）。返回两个
-// 折叠结果，都受同一状态门控（`domain.EffectiveSubscriptionStatus` 的唯一消费点
-// 之一）：
+// 折叠结果，都受同一状态门控（状态派生唯一在 `domain.EffectiveSubscriptionStatus`、
+// 授予面唯一在 `domain.SubscriptionGrantsEntitlement`）：
 //
-//   - grants：`(user_id, group_id)` 集合——仅派生状态 ∈ {active, grace} 且
-//     `group_id IS NOT NULL` 的行；
+//   - grants：`(user_id, group_id)` 集合——仅派生状态过
+//     `domain.SubscriptionGrantsEntitlement`（= active|grace）且 `group_id IS NOT NULL`
+//     的行；
 //   - floors：`user_id → concurrency_floor`——同一状态门控（不授予就不抬并发），
 //     同用户多行取 max（`subscriptions_one_active_user` 已保证 ≤1 行，这里按语义
 //     取 max 而不是依赖索引形状）。
@@ -467,7 +469,9 @@ func (r *KeyRepo) loadSubscriptionEntitlementRows(ctx context.Context, now time.
 		effective := domain.EffectiveSubscriptionStatus(
 			domain.SubscriptionStatus(status), domain.SubscriptionSource(source),
 			startedAt.UTC(), periodEnd.UTC(), autoRenew, graceDays, canceledAt, now)
-		if effective != domain.SubscriptionStatusActive && effective != domain.SubscriptionStatusGrace {
+		// 授予面判据也唯一在 domain（`SubscriptionGrantsEntitlement`）：这里再写一遍
+		// `active || grace` 就是第二份真值（改门只在 domain 生效）。
+		if !domain.SubscriptionGrantsEntitlement(effective) {
 			continue // pending（待支付/排期未到）/ expired / canceled：不授予、不抬并发
 		}
 		if groupID != nil {

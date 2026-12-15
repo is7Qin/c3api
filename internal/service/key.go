@@ -71,38 +71,58 @@ func (s *Service) CreateKey(ctx context.Context, userID int64, name string, grou
 	return created, nil
 }
 
+// grantingSubscription 读一次用户当前订阅并归一到**授予期口径**（spec
+// subscription-entitlement §4.2/E1-4）：只有 `domain.SubscriptionGrantsEntitlement`
+// 为真的行才返回，否则 nil（`pending` 待支付/排期未到、`expired`、`canceled` 都不授予）。
+//
+// 这是订阅权益在 service 的**唯一读点**：组资格判据（`groupEntitled`）与用户可见组列表
+// （`ListGroupsForUser`）共用它 ⇒ 一次读、一份派生。状态派生唯一在
+// `domain.EffectiveSubscriptionStatus`，授予面唯一在
+// `domain.SubscriptionGrantsEntitlement`——调用方**不要**再自己判 `sub.Status`
+// （存储列会滞后于真值）。
+//
+// 返回行同时承载订阅授予的组命中判据（`sub.GroupID`）与并发 floor 的输入
+// （`KeyMeta.UserMaxConc` 语义 max、0=∞）。
+func (s *Service) grantingSubscription(ctx context.Context, userID int64) (*domain.Subscription, error) {
+	sub, err := s.store.GetActiveSubscriptionByUser(ctx, userID)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	if sub == nil {
+		return nil, nil
+	}
+	// 订阅授予 = 「此刻仍在授予期」：`GetActiveSubscriptionByUser` 的谓词含
+	// `pending`（待支付/排期未到）不含终态，所以必须显式派生再门控。
+	effective := domain.EffectiveSubscriptionStatus(sub.Status, sub.Source,
+		sub.StartedAt, sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt,
+		s.subscriptionNow())
+	if !domain.SubscriptionGrantsEntitlement(effective) {
+		return nil, nil // pending（待支付/排期未到）/ expired / canceled：不授予、不给 floor
+	}
+	return sub, nil
+}
+
 // groupEntitled 组资格判据的**唯一 Go 实现**（与 repository.KeyRepo.LoadKeys
 // 的装载期折叠同一句话）：组存在且未软删 &&（visibility=public || 直接授予
 // 命中 || active 组织授予命中 || 订阅授予命中；语义 A：组织授予的私有组对成员
 // 可用；组织 disabled / 成员非 active ⇒ 授予不算）。组软删 ⇒ false（即使已
 // 授予）；g == nil（缺失）⇒ false。**零值 = 拒绝（fail-closed）**的快照值由
 // 调用方写出。服务侧两个消费面共用本实现：建 key/改组的可选性校验
-// （checkGroupEligible）与本实例写路径的快照生产者（upsertKeyMetaInMemory 的
-// 三个调用点）。
+// （checkGroupEligible）与本实例写路径的快照生产者（upsertKeyMetaInMemory 的三个
+// 调用点）。用户可见组列表（ListGroupsForUser）**不**逐组调本函数（那是 N 次判定），
+// 但复用同一个订阅读（grantingSubscription）与同一批来源谓词 ⇒ 结论同源。
 //
-// 第二个返回值是**授予期**（`domain.EffectiveSubscriptionStatus` ∈
-// {active, grace}）的那行订阅，否则 nil——它同时承载订阅授予的组命中判据与
-// 并发 floor 的输入（`KeyMeta.UserMaxConc` 语义 max）。因此状态派生只在这里
-// 发生一次：调用方**不要**再自己判 `sub.Status`（存储列会滞后于真值，唯一
-// 判据是 domain 的 `EffectiveSubscriptionStatus`）。
+// 第二个返回值是**授予期**订阅（`grantingSubscription` 的产物），否则 nil——它
+// 同时承载订阅授予的组命中判据与并发 floor 的输入（`KeyMeta.UserMaxConc` 语义
+// max）。
 //
 // 订阅读在 public/软删短路**之前**：floor 与组资格来源无关——public 组上的订阅
 // 用户同样要拿到这一行，否则本实例写路径的快照与 LoadKeys 的装载期折叠分叉
 // （LoadKeys 对 public 组也折叠 floor）。
 func (s *Service) groupEntitled(ctx context.Context, userID int64, g *domain.Group) (bool, *domain.Subscription, error) {
-	sub, err := s.store.GetActiveSubscriptionByUser(ctx, userID)
+	sub, err := s.grantingSubscription(ctx, userID)
 	if err != nil {
-		return false, nil, mapRepoErr(err)
-	}
-	// 订阅授予 = 「此刻仍在授予期」：`GetActiveSubscriptionByUser` 的谓词含
-	// `pending`（待支付/排期未到）不含终态，所以必须显式派生再门控。
-	if sub != nil {
-		effective := domain.EffectiveSubscriptionStatus(sub.Status, sub.Source,
-			sub.StartedAt, sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt,
-			s.subscriptionNow())
-		if effective != domain.SubscriptionStatusActive && effective != domain.SubscriptionStatusGrace {
-			sub = nil // pending（待支付/排期未到）/ expired / canceled：不授予、不给 floor
-		}
+		return false, nil, err
 	}
 	if g == nil || g.DeletedAt != nil {
 		return false, sub, nil // 软删组/缺失组：即使有授予记录也不授权

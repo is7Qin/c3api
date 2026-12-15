@@ -652,24 +652,28 @@ func TestEffectiveSubscriptionStatus(t *testing.T) {
 			"purchase 的 active 也按真值派生（例外只针对 pending）")
 	})
 
-	t.Run("授予面 = active|grace", func(t *testing.T) {
-		// 三处消费方的共用判据：只有这两种取值的订阅授予组资格与并发 floor。
-		granting := func(st SubscriptionStatus) bool {
-			return st == SubscriptionStatusActive || st == SubscriptionStatusGrace
-		}
-		for _, tc := range []struct {
-			st   SubscriptionStatus
-			want bool
-		}{
-			{SubscriptionStatusPending, false},
-			{SubscriptionStatusActive, true},
-			{SubscriptionStatusGrace, true},
-			{SubscriptionStatusExpired, false},
-			{SubscriptionStatusCanceled, false},
-		} {
-			require.Equal(t, tc.want, granting(tc.st), "%s 的授予面判定", tc.st)
-		}
-	})
+}
+
+// TestSubscriptionGrantsEntitlement 授予面判据（spec subscription-entitlement §4.1/§5）：
+// `SubscriptionGrantsEntitlement` 是**生产代码里唯一的授予判据**，装载期折叠
+// （`repository.LoadKeys`）、写路径快照（`service.groupEntitled`）、用户可见组列表
+// （`service.ListGroupsForUser`）都调它。因此本用例只调生产函数、不自造闭包——
+// 把门改成 `active`-only、或把 `pending` 也算授予，本用例必红（五态逐格）。
+func TestSubscriptionGrantsEntitlement(t *testing.T) {
+	for _, tc := range []struct {
+		st   SubscriptionStatus
+		want bool
+	}{
+		{SubscriptionStatusPending, false}, // 待支付/排期未到：不授予
+		{SubscriptionStatusActive, true},
+		{SubscriptionStatusGrace, true}, // grace 只保留权益 ⇒ 仍授予（设计 §7.1）
+		{SubscriptionStatusExpired, false},
+		{SubscriptionStatusCanceled, false},
+	} {
+		require.Equal(t, tc.want, SubscriptionGrantsEntitlement(tc.st), "%s 的授予面判定", tc.st)
+	}
+	// 词表之外的值也必须 fail-closed（零值 = 拒绝，与快照的零值语义一致）。
+	require.False(t, SubscriptionGrantsEntitlement(SubscriptionStatus("")), "零值不授予")
 }
 
 // TestSubscriptionSettingKeys 钉 4 个设置键在注册表里的形状（spec §4.3；越界 400 由

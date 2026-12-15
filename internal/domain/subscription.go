@@ -341,11 +341,13 @@ func SubscriptionStatusOf(startedAt, periodEnd time.Time, autoRenew bool, graceD
 //
 // 消费方三处、判据只有这一份（复制四分支 = 造出第二份真值）：
 //   - `repository.KeyRepo.LoadKeys` 的装载期折叠（组资格 + 并发 floor）；
-//   - `service.groupEntitled`（写路径快照，与装载期同源）；
+//   - `service.grantingSubscription`（组资格判据 `groupEntitled` 与用户可见组列表
+//     `ListGroupsForUser` 的共读点，写路径快照与装载期因此同源）；
 //   - `service.recomputeStatusTx`（状态落库前的派生，本身即唯一写点）。
 //
-// 授予面 = `active` 或 `grace`（设计 §7.1：grace **只保留权益**，不新发授信）；
-// `pending`（待支付/排期未到）/ `expired` / `canceled` 一律不授予。
+// 本函数只回答「此刻是什么状态」；「什么状态算授予」是另一个判据，唯一实现在
+// `SubscriptionGrantsEntitlement`（设计 §7.1：grace **只保留权益**，不新发授信；
+// `pending`（待支付/排期未到）/ `expired` / `canceled` 一律不授予）。
 func EffectiveSubscriptionStatus(status SubscriptionStatus, source SubscriptionSource,
 	startedAt, periodEnd time.Time, autoRenew bool, graceDays int,
 	canceledAt *time.Time, now time.Time) SubscriptionStatus {
@@ -353,6 +355,21 @@ func EffectiveSubscriptionStatus(status SubscriptionStatus, source SubscriptionS
 		return status
 	}
 	return SubscriptionStatusOf(startedAt, periodEnd, autoRenew, graceDays, canceledAt, now)
+}
+
+// SubscriptionGrantsEntitlement 报告某个**有效状态**是否处于授予面（spec
+// subscription-entitlement §4.1/§5）：只有 `active` 与 `grace` 授予组资格与并发
+// floor；`pending`（待支付/排期未到）/ `expired` / `canceled` 一律不授予。
+//
+// 入参必须是 `EffectiveSubscriptionStatus` 的返回值（存储 `status` 列会滞后于真值，
+// 直接拿列值调本函数等于绕过派生口径）。
+//
+// 判据只有这一份：装载期折叠（`repository.KeyRepo.LoadKeys`）、写路径快照
+// （`service.groupEntitled`）、用户可见组列表（`service.ListGroupsForUser`）都调它。
+// 各自复写 `st == active || st == grace` 会造出第二份真值——改门必须一处生效、处处
+// 生效（`TestSubscriptionGrantsEntitlement` 逐格钉住五态）。
+func SubscriptionGrantsEntitlement(st SubscriptionStatus) bool {
+	return st == SubscriptionStatusActive || st == SubscriptionStatusGrace
 }
 
 // RemainingRatioBP 是「本期剩余比例」的万分数（设计 §7.5 升级折算；spec D2a §1 钉死口径）：

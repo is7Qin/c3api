@@ -312,19 +312,28 @@
   **组软删 ⇒ false（即使已授予或已订阅）**。
   - **订阅授予是装载期派生，不在 SQL 里派生**：候选行的 `status` 只是"仍占用一人一
     活跃名额"的粗筛，真值由 Go 侧 `domain.EffectiveSubscriptionStatus` 逐行派生一次
-    （`now` 每次 `LoadKeys` 取一次）。只有 `active`/`grace` 折叠：`pending`（待支付 /
-    排期未到）、`expired`、`canceled` 一律不授予，**`floor` 同样受该状态门控**（不授予
-    就不抬并发）。存储 `status` 滞后于真值（唯一落库写点是 sweep 的
-    `recomputeStatusTx`）是这条设计的前提：E1 不写 `status`，装载期自己降权。
+    （`now` 每次 `LoadKeys` 取一次），再由 `domain.SubscriptionGrantsEntitlement` 判
+    授予面（`active`/`grace` 才折叠；**判据只有 domain 那一份**，本文件/service 都
+    不得复写 `st == active || st == grace`）。`pending`（待支付 / 排期未到）、
+    `expired`、`canceled` 一律不授予，**`floor` 同样受该状态门控**（不授予就不抬
+    并发）。存储 `status` 滞后于真值（唯一落库写点是 sweep 的 `recomputeStatusTx`）
+    是这条设计的前提：E1 不写 `status`，装载期自己降权。
   - **`UserMaxConc` 语义 max、0 = ∞**：`userMax != 0` 才与 `floors[user_id]` 取
     `max`；`users.max_concurrency == 0`（不限）保持 0——**不是** `max(0, floor)`。
   - 结构断言：`TestLoadKeysSubscriptionQueryCallSite`（源码 AST）钉住 `LoadKeys` 里
     恰 3 处批量查询调用（2 × `loadGroupPairs` + 1 × `loadSubscriptionEntitlementRows`）
     且全部早于 key 分块循环。
-  - 成本实测（`TestPGLoadKeysSubscriptionCost`，与既有 `TestPGLoadKeysGroupEntitledCost`
-    同体量夹具 + 1,000 订阅行）：行体量成本见该用例的 `t.Logf`（阈值 < 50ms，spec §11）；
-    **长尾提示**：`timestamptz` 三列经 database/sql（ent `Rows`）扫描比经 pgx 原生慢约
-    4×（1,000 行约 9ms vs 0.5ms）——订阅行数上万时值得换扫描方式，属新切片。
+  - **性能口径（lead 裁决 2026-12，E1 评审 A/B 后）**：判据是**绝对预算**——
+    `TestPGLoadKeysSubscriptionCost` 用与既有 `TestPGLoadKeysGroupEntitledCost` 同体量
+    夹具 + 1,000 订阅行，只断言**同夹具**的 `t1 - t0 < 50ms`（1,000 订阅行 vs 0 订阅行，
+    不与他用例的基线相减）。**相对口径已实测越线**：该差占 `LoadKeys` 总时长约
+    **+197%**（> spec §11 的 10% 读法），lead 裁定**接受**——绝对成本 < 50ms、`LoadKeys`
+    只在 60s `auth_sync`/失效 Reload 路径上跑，不是请求热路径。
+    **E1b 触发条件**（满足任一就开扫描优化切片）：`LoadKeys` 单次 > 500ms，或生产订阅
+    规模下第三条查询成为主导成本。改造方向（已测量，未实施）：第三条查询是**全表扫**
+    （`WHERE status IN (...)` 无 key 属主过滤），且 `timestamptz` 三列经 database/sql
+    （ent `Rows`）扫描比经 pgx 原生慢约 4×（1,000 行约 9ms vs 0.5ms）——可换 pgx 原生
+    扫描或按 key 属主过滤，属新 slice。
   - **组织授予活性谓词单一来源**：`orgGrantActivePredicate`（`group_entitlement_sql.go`）
     被单用户读面 `listOrgGrantsForUserSQL`（`OrgRepo.ListOrgGrantsForUser`）与全量折叠
     `loadOrgGrantPairsSQL` 共用——改谓词只改 const。门禁：
@@ -350,8 +359,11 @@
 
 - 2026-12（`subscription-entitlement` E1）：`KeyRepo.LoadKeys` 的组资格折叠加**第三条**
   批量查询 `loadSubscriptionEntitlementRowsSQL`（`group_entitlement_sql.go`）+ 装载期
-  状态派生（`domain.EffectiveSubscriptionStatus`），并折叠订阅授予的
-  `group_id` 与 `concurrency_floor`（floor 受状态门控；`UserMaxConc` 语义 max、0=∞）。
+  状态派生（`domain.EffectiveSubscriptionStatus`）+ 授予面判定
+  （`domain.SubscriptionGrantsEntitlement`，2026-12 E1 复评后抽取的单一判据），并折叠
+  订阅授予的 `group_id` 与 `concurrency_floor`（floor 受状态门控；`UserMaxConc` 语义
+  max、0=∞）。性能按**绝对预算**裁定（同夹具 < 50ms），相对 +197% 由 lead 接受、
+  扫描优化归 E1b（见上文「性能口径」）。
   新增 `pg_subscription_entitlement_test.go`：`TestPGLoadKeysSubscriptionGrant`（E1-1
   八格：active/purchase-pending/admin-pending/grace/expired/canceled/active+canceled_at/
   组软删）、`TestPGLoadKeysSubscriptionFloor`（E1-2 七格 + 多 key 一致）、

@@ -887,20 +887,28 @@ type KeyMeta struct {
 	UserID  int64
 	GroupID int64
 	// GroupEntitled 组资格（请求期硬生效；guardPipeline 鉴权后、quota 前的一个
-	// 分支，/v1/models 与 gemini 发现面同判）：key 所属组此刻对该用户是否可用
-	// ——公开（public） || 直接授予（group_assignments 行存在） || active 组织
-	// 授予（成员 active 且组织 active；将来订阅授予在此处加分支）。组软删 ⇒
-	// false（即使已授予）。**零值 = 拒绝（fail-closed）**：装载期由
-	// repository.LoadKeys 算好（快照值），本实例写路径由 service 的
-	// upsertKeyMetaInMemory 算好；热路径只读这一个 bool（零 DB、零分配）。
+	// 分支，/v1/models 与 gemini 发现面同判）：key 所属组此刻对该用户是否可用。
+	// **四个来源的并集**（任一命中即 true）：公开（visibility=public） || 直接授予
+	// （group_assignments 行存在） || active 组织授予（成员 active 且组织 active）
+	// || **订阅授予**（订阅生效状态过 `SubscriptionGrantsEntitlement` 且
+	// `subscriptions.group_id` 命中本组）。组软删 ⇒ false（即使已授予）。
+	// **零值 = 拒绝（fail-closed）**：装载期由 repository.LoadKeys 算好（快照值），
+	// 本实例写路径由 service 的 upsertKeyMetaInMemory 算好；热路径只读这一个 bool
+	// （零 DB、零分配）。
 	GroupEntitled bool
 	KeyStatus     KeyStatus
 	KeyMaxConc    int
 	UserStatus    UserStatus
-	UserMaxConc   int
-	HasQuota      bool
-	Quota         int64 // 累计最终计费金额上限（单位，1 USD = 1e9 单位）；0 = 不限
-	QuotaUsed     int64 // 快照值（已消耗计费金额单位，reload 时从 DB 读）；在途扣减走内存计数
+	// UserMaxConc 用户级并发上限快照值：**语义 max、0 = ∞**——`users.max_concurrency`
+	// 为 0 表示不限（这时订阅 floor 不生效，**不是** max(0,floor)）；否则取
+	// `max(users.max_concurrency, 订阅 concurrency_floor)`（只抬不压）。floor 受
+	// 订阅状态门控：只有 `SubscriptionGrantsEntitlement` 为真的订阅才抬（pending /
+	// expired / canceled 不抬）。本字段是**快照值**：请求期另有低余额钳制与多实例
+	// 分摊，floor 不是硬保证。
+	UserMaxConc int
+	HasQuota    bool
+	Quota       int64 // 累计最终计费金额上限（单位，1 USD = 1e9 单位）；0 = 不限
+	QuotaUsed   int64 // 快照值（已消耗计费金额单位，reload 时从 DB 读）；在途扣减走内存计数
 	// ProtocolConverts 组级协议转换方向集合快照值：空 = 不转换（热路径
 	// 分支零开销）；元素 = 客户端协议 → 模板协议（补差语义，转换器
 	// internal/protoconv；多方向按客户端格式命中，同客户端格式多方向已被

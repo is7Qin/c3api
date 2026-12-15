@@ -19,8 +19,10 @@ package repository_test
 //     entitlement)`。
 //   - TestPGLoadKeysSubscriptionCombination（E1-6）：direct + org + 订阅同组组合，
 //     撤销任一仍授予、全撤不授予。
-//   - TestPGLoadKeysSubscriptionCost：第三条查询的成本实测（spec §11 的「明显变慢」
-//     判据），与既有 TestPGLoadKeysGroupEntitledCost 同体量夹具 + 1,000 订阅行。
+//   - TestPGLoadKeysSubscriptionCost：第三条查询的成本实测（**绝对预算**判据：
+//     同夹具 1,000 vs 0 订阅行的差 < 50ms），与既有 TestPGLoadKeysGroupEntitledCost
+//     同体量夹具 + 1,000 订阅行。相对口径（占 LoadKeys 总时长）不在此断言——实测
+//     约 +197%，lead 裁定按绝对预算接受，扫描方式优化归 E1b follow-up。
 //   - TestLoadKeysSubscriptionQueryCallSite（结构断言）：`LoadKeys` 的批量查询恰三处、
 //     且都不在 key 分块循环内（不是 N+1）。
 //
@@ -506,7 +508,7 @@ func TestPGLoadKeysSubscriptionCost(t *testing.T) {
 		       (SELECT id FROM public."groups" WHERE name = 'sub-cost-priv-a' AND deleted_at IS NULL),
 		       20, 0, 'active', 'admin', $2::timestamptz, $2::timestamptz, $3::timestamptz,
 		       extract(day FROM $2::timestamptz)::smallint, false
-		FROM public.users usr WHERE usr.email LIKE 'sub-cost-s-%'`, planID, past(now), future(now))
+		FROM public.users usr WHERE usr.email LIKE 'sub-cost-s-%'`, planID, subCostPast(now), subCostFuture(now))
 	require.NoError(t, err)
 	require.Equal(t, int64(1000), tag.RowsAffected(), "夹具：1,000 行订阅")
 
@@ -557,14 +559,25 @@ func TestPGLoadKeysSubscriptionCost(t *testing.T) {
 	require.False(t, m["ck-sub-cost-sub"].GroupEntitled, "没有授予行 ⇒ 订阅授予消失")
 	require.Equal(t, 4, m["ck-sub-cost-sub"].UserMaxConc, "没有 floor ⇒ 回到 users.max_concurrency")
 
-	t.Logf("LoadKeys 实测（含订阅，三轮取最小）：同夹具 1,000 订阅行 = %s；0 订阅行 = %s；行体量成本 = %s（预算 500ms；两查询基线见 TestPGLoadKeysGroupEntitledCost）",
+	// 判据是**绝对预算**、且只用本用例自己的同夹具口径：1,000 订阅行 vs 0 订阅行
+	// 的差 < 50ms。不与 TestPGLoadKeysGroupEntitledCost 的两查询基线相减（夹具不同、
+	// 进程不同，相减得到的是两份测量噪声之差）。
+	//
+	// **相对口径不在此断言**：该差占 LoadKeys 总时长的比例实测约 +197%（1,000 订阅
+	// 行），越过 spec §11 的「>10%」读法——lead 已裁定接受绝对预算（< 50ms；60s
+	// reload 周期、非请求热路径），全表扫的扫描方式优化归 E1b follow-up。
+	t.Logf("LoadKeys 实测（含订阅，三轮取最小）：同夹具 1,000 订阅行 = %s；0 订阅行 = %s；行体量成本 = %s（绝对预算 500ms）",
 		t1, t0, t1-t0)
 	require.Less(t, t1, 500*time.Millisecond, "预算 500ms（与既有成本用例同一口径）")
-	require.Less(t, t1-t0, 50*time.Millisecond, "行体量成本必须 < 50ms（spec §11 的判据）")
+	require.Less(t, t1-t0, 50*time.Millisecond,
+		"行体量成本必须 < 50ms（同夹具口径：仅本用例的 1,000 vs 0 订阅行）")
 }
 
-func past(now time.Time) time.Time   { return now.Add(-48 * time.Hour) }
-func future(now time.Time) time.Time { return now.Add(48 * time.Hour) }
+// subCostPast / subCostFuture 是成本用例的同夹具时间偏移（包级命名带前缀：本包是
+// 外包 `repository_test`，`past`/`future` 这种通用名与同包其它测试文件撞名时编译器
+// 只会报重复声明，把「加一个用例」变成改别人的文件）。
+func subCostPast(now time.Time) time.Time   { return now.Add(-48 * time.Hour) }
+func subCostFuture(now time.Time) time.Time { return now.Add(48 * time.Hour) }
 
 // TestLoadKeysSubscriptionQueryCallSite 结构断言（spec §4.1）：`LoadKeys` 的组资格
 // 批量查询恰**三处**（2 × loadGroupPairs + 1 × loadSubscriptionEntitlementRows），
