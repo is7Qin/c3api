@@ -61,6 +61,10 @@ func TestWorkerOrderSingleOwner(t *testing.T) {
 // 结算/载荷类 worker 注册 ⇒ 停机时先于 retention 停（只置 0 不删行，先停无害）；
 // billing 关闭时合法缺席（可缺席槽 5→6）。
 //
+// 2026-12-16：新增 `subscriptionSweep`（spec subscription-sweep 切片 E2 的订阅生命周期
+// sweep），位置紧跟 `tempReclaim`（index 19）、`statsAgg` 之前——同为周期扫表 worker；
+// **不可缺席**（无 skipWhen：存量订阅必须继续到期/续费，可缺席槽保持 6）。
+//
 // 2026-12-16：新增 `slotSessions`（spec platform-session-sticky-slots 的槽位会话续期），
 // 位置紧跟 `accConcSync`（index 26）、`disco` 之前——同为"周期 Redis 动作"段，晚于
 // 各业务 worker 注册 ⇒ 停机时先于 accConcSync 停（续期幂等，无排空义务）。不可缺席：
@@ -68,7 +72,8 @@ func TestWorkerOrderSingleOwner(t *testing.T) {
 var frozenWorkerOrder = []string{
 	"mailW", "warningWorker", "billingWorker", "orgFundLoader", "inv", "schedW", "ruleEngine",
 	"retryWorker", "healthW", "supplierWorkers", "rec", "errlogW", "attemptlogW",
-	"contBindW", "convW", "quotaW", "pricingSync", "retention", "tempReclaim", "statsAgg",
+	"contBindW", "convW", "quotaW", "pricingSync", "retention", "tempReclaim",
+	"subscriptionSweep", "statsAgg",
 	"qualityFlowOwner", "qualitySync", "probeRules", "supplierViewLoader", "concSync",
 	"accConcSync", "slotSessions", "disco", "listener", "authSync",
 }
@@ -174,6 +179,29 @@ func TestAssembleWorkersAbsence(t *testing.T) {
 		set := fullWorkerSet()
 		delete(set.byName, "authSync")
 		require.Panics(t, func() { assembleWorkers(set, enabledCfg()) })
+	})
+
+	// subscriptionSweep（spec subscription-sweep §1.9）：**不可缺席**槽。它没有
+	// skipWhen，因此「不塞键」必须是 panic 而不是静默跳过——缺席意味着存量订阅永远
+	// 不会到期/续费（运维面只看到 last_success 不再推进）。
+	t.Run("subscriptionSweep 不可缺席：不塞键则panic", func(t *testing.T) {
+		set := fullWorkerSet()
+		delete(set.byName, "subscriptionSweep")
+		require.Panics(t, func() { assembleWorkers(set, enabledCfg()) },
+			"subscriptionSweep 没有 skipWhen：缺席只能是装配 bug")
+	})
+	t.Run("subscriptionSweep 有值但cfg说该关（无此语义）", func(t *testing.T) {
+		// 反向形状：该槽没有 skipWhen ⇒ 任何 cfg 都不得把它当可缺席。billing 关闭时它
+		// 仍必须在 plan 里（到期/续费不依赖 billing.enabled）。
+		cfg := enabledCfg()
+		cfg.Billing.Enabled = false
+		set := fullWorkerSet()
+		set.byName["warningWorker"] = nil
+		set.byName["billingWorker"] = nil
+		set.byName["orgFundLoader"] = nil
+		set.byName["tempReclaim"] = nil
+		require.Contains(t, entryNames(assembleWorkers(set, cfg)), "subscriptionSweep",
+			"billing 关闭时 sweep 仍须注册（存量订阅继续到期/续费）")
 	})
 
 	t.Run("cfg说该关却给了值则panic", func(t *testing.T) {

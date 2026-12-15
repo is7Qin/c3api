@@ -93,6 +93,13 @@ var workerOrder = []workerSlot{
 	// 的周期扫表 worker，紧跟 retention 登记 ⇒ 停机时**先于** retention 停（只置 0
 	// 不删行，先停无害）；billing 关闭时合法缺席（无授信面就没有孤儿行）。
 	{name: "tempReclaim", skipWhen: func(c *config.Config) bool { return !c.Billing.Enabled }},
+	// subscriptionSweep 订阅生命周期 sweep（spec subscription-sweep 切片 E2）：排期/首单
+	// 开通、自动续费、到期/宽限收口、弃单清理。**不可缺席**（无 skipWhen）——存量订阅
+	// 必须继续到期/续费，`subscription.enabled=false` 只关用户面，
+	// `billing.enabled=false` 只是渠道建单不可用（余额扣款/到期仍要跑）。位置紧跟
+	// tempReclaim（index 19）：同为周期扫表 worker，停机时先于 retention/tempReclaim 停
+	// （sweep 只推进生命周期、不排空队列，先停无害；下一 tick 会补上）。
+	{name: "subscriptionSweep"},
 	{name: "statsAgg"},
 	{name: "qualityFlowOwner"},
 	{name: "qualitySync"},
@@ -329,6 +336,12 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	if bl.tempReclaim != nil {
 		tempReclaimWorker = bl.tempReclaim
 	}
+	// 订阅 sweep worker（spec subscription-sweep §1.9）：**无条件构造**，不按
+	// `billing.enabled` 跳过——存量订阅必须继续到期/续费；`billing.enabled=false` 只让
+	// 外部渠道无法建单，余额扣款与到期收口仍要运行（否则订阅会永久停在 grace/active）。
+	// `svc` 提供三个私有原语（issue/close/recompute，同包直调），`repos` 提供候选集与
+	// 指标查询（端口断言见 wiring_billing.go）。
+	subscriptionSweep := service.NewSubscriptionSweepWorker(svc, repos, log)
 	// health 启动适配：真 probe 在 Start 期一次性交接（位置与 Name 不变——
 	// 注册序=反序排空语义与 worker_order_test 的 ident 断言依赖）。
 	healthW := healthWorker{h: runtimeHealth, probe: probe}
@@ -417,6 +430,10 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	if supplierViewLoader != nil {
 		byName["supplierViewLoader"] = supplierViewLoader
 	}
+	// subscriptionSweep 是**不可缺席**槽（workerOrder 无 skipWhen）：这里**必须**无条件
+	// 赋值。用 nil 守卫表达「关闭态」会让「漏装配」变成「assembleWorkers 的必需 worker
+	// 缺席 panic」——消息会把人引向配置而不是装配 bug（关闭态对这个槽不存在）。
+	byName["subscriptionSweep"] = subscriptionSweep
 	// 探测规则巡检（spec-probe-rules §3.8）：store 是 repos，prober 是 svc。
 	// 构造返回 nil 只可能是参数缺失（装配 bug），不是配置选择 ⇒ 直接炸，
 	// 不要靠 assembleWorkers 的"缺席"分支——那条消息会把人引向配置。

@@ -2373,6 +2373,7 @@ export default {
       "dispatch-observer": "Dispatch observer",
       "sdk-failure-retry": "Failure retry",
       "temp-reclaim": "Expired temp-grant reclaim",
+      "subscription-sweep": "Subscription sweep",
       "slot-session-touch": "Slot session renewal"
     },
     "stats": {
@@ -2580,8 +2581,20 @@ export default {
       "total_reclaimed": "Rows reclaimed total",
       "last_run_unix_ms": "Last reclaim run",
       "last_success_unix_ms": "Last successful sweep",
+      // 共享键：`renewed` 同时是 subscription-sweep（成功续发数）与 slot-session-touch
+      // （已续期槽位会话）的字段名。标签是**按 key 全局**解析的（`ops.stats.<key>`），
+      // 一个 key 只能有一条文案 ⇒ 用中性措辞，别为某个 worker 定制（否则另一个撒谎）。
+      "runs": "Sweep rounds",
+      "renewed": "Renewed",
+      "expired": "Expired",
+      "activated": "Activated",
+      "insufficient": "Insufficient balance",
+      "abandoned": "Abandoned checkouts",
+      "issue_lag_seconds": "Renewal backlog (s)",
+      "reclaim_backlog_rows": "Reclaim backlog rows",
+      "renewal_pending_orders": "Pending renewal orders",
+      "wallet_credit_age_seconds": "Oldest in-use credit (s)",
       "tracked_keys": "Slot session keys tracked",
-      "renewed": "Slot sessions renewed",
       "missing": "Slot session keys missing"
     },
     "statField": {

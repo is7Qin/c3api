@@ -7841,6 +7841,21 @@ components:
         #     （最近一次成功轮时刻；0 = 尚未成功过）, last_error string（最近一次
         #     失败的错误文本；成功后保留最后一次失败，便于事后排查；空 = 从未失败；
         #     只含仓储包装错误，不含 SQL/参数）
+        #   subscription-sweep（订阅生命周期 sweep worker，spec subscription-sweep 切片 E2）:
+        #     runs int64（sweep 轮数；含失败轮与被 ctx 取消中断的轮）, failures int64
+        #     （累计失败的订阅动作数，含四条候选查询本身的失败）, renewed int64（成功续发
+        #     累计：余额扣款/已付单补发/admin 免单）, expired int64（收口为 expired 的
+        #     订阅累计，含整周期滞后路径）, activated int64（首次发放累计：排期到点 /
+        #     已付首单补发）, insufficient int64（余额不足留下 pending 续费单累计）,
+        #     abandoned int64（清理的陈旧 pending 行累计）, last_success_unix_ms int64
+        #     （最近一次**整轮无错**的时刻；0 = 从未成功）, last_error string（最近一次
+        #     失败的错误文本；成功后保留最后一条便于排查；空 = 从未失败；只含仓储包装
+        #     错误，不含 SQL/参数）, issue_lag_seconds int64（续费积压秒数 = max(now −
+        #     period_end)；只统计 auto_renew 且未取消且已过期末的订阅；0 = 无积压）,
+        #     reclaim_backlog_rows int64（孤儿授信回收积压行数；与回收语句**同一谓词**）,
+        #     renewal_pending_orders int64（未决续费单数 cycle_index > 0，排除 checkout
+        #     首单）, wallet_credit_age_seconds int64（在用授信的最大账龄秒数；0 = 没有
+        #     在用授信。无覆盖索引、整表回表，实测耗时见 repository 的 PG 用例）
         #   notify: running bool, ready bool（LISTEN + FullRefresh 已完成——不漏增量的启动屏障）
         #   auth-sync: running bool, last_reload_unix_ms int64（最近成功 Reload 时刻）,
         #     failures int64（Reload 失败累计）, last_failure_unix_ms int64（最近失败时刻）

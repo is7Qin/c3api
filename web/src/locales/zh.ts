@@ -2373,6 +2373,7 @@ export default {
       "dispatch-observer": "分发观测",
       "sdk-failure-retry": "失败重试",
       "temp-reclaim": "过期授信回收",
+      "subscription-sweep": "订阅 sweep",
       "slot-session-touch": "槽位会话续期"
     },
     "stats": {
@@ -2580,8 +2581,20 @@ export default {
       "total_reclaimed": "累计回收行数",
       "last_run_unix_ms": "最近回收轮次",
       "last_success_unix_ms": "最近成功轮次",
+      // 共享键：`renewed` 同时是 subscription-sweep（成功续发数）与 slot-session-touch
+      // （已续期槽位会话）的字段名。标签按 key 全局解析（`ops.stats.<key>`），一个 key
+      // 只能有一条文案 ⇒ 用中性措辞（「已续期」两者都成立）。
+      "runs": "sweep 轮数",
+      "renewed": "已续期",
+      "expired": "已到期收口",
+      "activated": "首次开通",
+      "insufficient": "余额不足",
+      "abandoned": "弃单清理",
+      "issue_lag_seconds": "续费积压（秒）",
+      "reclaim_backlog_rows": "回收积压行数",
+      "renewal_pending_orders": "未决续费单",
+      "wallet_credit_age_seconds": "最老在用授信（秒）",
       "tracked_keys": "跟踪的槽位会话键数",
-      "renewed": "已续期槽位会话",
       "missing": "缺失的槽位会话键"
     },
     "statField": {

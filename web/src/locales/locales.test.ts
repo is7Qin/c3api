@@ -72,14 +72,29 @@ const DYNAMIC_SENTINELS = [
   'ops.stats.total_reclaimed',
   'ops.stats.last_run_unix_ms',
   'ops.stats.last_success_unix_ms',
+  // 切片 E2（spec subscription-sweep）的订阅 sweep worker：worker 显示名与 11 个新计数
+  // 键都由运行期值拼出（`ops.workers.<name>` / `ops.stats.<键>`），抽取器与 tsc 都看不见。
+  // 注：`ops.stats.failures`/`last_error`/`last_success_unix_ms` 与既有 worker 共用，不在此重复。
+  // `ops.stats.renewed` 同样被 slot-session-touch 共用（标签按 key 全局解析）⇒ 只在这里
+  // 登记一次，别在两个 worker 下面各写一行（重复 sentinel 会让「恰好覆盖」类断言失真）。
+  'ops.workers.subscription-sweep',
+  'ops.stats.runs',
+  'ops.stats.renewed',
+  'ops.stats.expired',
+  'ops.stats.activated',
+  'ops.stats.insufficient',
+  'ops.stats.abandoned',
+  'ops.stats.issue_lag_seconds',
+  'ops.stats.reclaim_backlog_rows',
+  'ops.stats.renewal_pending_orders',
+  'ops.stats.wallet_credit_age_seconds',
   // 槽位会话续期 worker（spec platform-session-sticky-slots §2.2）：同一套动态查表
   // （`ops.workers.slot-session-touch` 是 `SlotSessionWorker.Name()` 的返回值，
   // `ops.stats.tracked_keys/renewed/missing` 是 `slotSessionTouchStats` 的字段名）。
   // 漏登记的后果与 temp-reclaim 完全相同：页面直接显示 `slot-session-touch` /
-  // `tracked_keys` 原文。
+  // `tracked_keys` 原文。`renewed` 已在上一条登记（跨 worker 共用）。
   'ops.workers.slot-session-touch',
   'ops.stats.tracked_keys',
-  'ops.stats.renewed',
   'ops.stats.missing',
   // 订阅制（spec subscription-console）：状态徽章、周期文案、来源/操作者/收口原因都由
   // 运行时值拼出（`subscriptions.status.${status}` 等），静态抽取器看不见；周期文案由

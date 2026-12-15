@@ -57,6 +57,9 @@ var (
 	// 孤儿授信回收端口（spec temp-grant-reclaim 切片 C）：生产实现就是仓储门面
 	// （billing 不 import repository ⇒ 断言只能在装配点，同上面两条）。
 	_ billing.TempBalanceReclaimer = (*repository.Repository)(nil)
+	// 订阅 sweep 的候选集/指标端口（spec subscription-sweep §4.1）：生产实现同样是
+	// 仓储门面。断言放在装配点，`internal/service` 只定义契约（方向：实现 → 契约）。
+	_ service.SubscriptionSweepStore = (*repository.Repository)(nil)
 )
 
 type billingFace struct {
