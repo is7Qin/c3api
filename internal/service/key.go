@@ -34,7 +34,7 @@ func (s *Service) CreateKey(ctx context.Context, userID int64, name string, grou
 	if name == "" || groupID <= 0 || maxConcurrency < 0 || quota < 0 || quota > maxKeyQuotaMillis {
 		return nil, ErrInvalidInput
 	}
-	g, err := s.checkGroupEligible(ctx, userID, groupID)
+	g, sub, err := s.checkGroupEligible(ctx, userID, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -61,8 +61,9 @@ func (s *Service) CreateKey(ctx context.Context, userID int64, name string, grou
 		return nil, mapRepoErr(err) // key_raw 唯一冲突 → ErrConflict（409）
 	}
 	created.GroupName = g.Name // 写路径行无组边（CreateKey 不做 eager-load）——显式回填组名
-	// 组资格快照值：checkGroupEligible 已过 ⇒ true（不再读库）。
-	s.upsertKeyMetaInMemory(created, user, g, true) // 写后注册纯内存（不可失败）
+	// 组资格快照值：checkGroupEligible 已过 ⇒ true（不再读库）；订阅行随组资格
+	// 结果一起返回（同一次读）⇒ 并发 floor 也进快照（与 LoadKeys 同源）。
+	s.upsertKeyMetaInMemory(created, user, g, true, sub) // 写后注册纯内存（不可失败）
 	// key 创建是多实例缺口（不进 invalidate）：其余实例鉴权快照需全量
 	// Reload 覆盖（v1 不做增量定向）。
 	s.publish(ctx, notify.Change{Keys: true})
@@ -72,60 +73,88 @@ func (s *Service) CreateKey(ctx context.Context, userID int64, name string, grou
 
 // groupEntitled 组资格判据的**唯一 Go 实现**（与 repository.KeyRepo.LoadKeys
 // 的装载期折叠同一句话）：组存在且未软删 &&（visibility=public || 直接授予
-// 命中 || active 组织授予命中；语义 A：组织授予的私有组对成员可用；组织
-// disabled / 成员非 active ⇒ 授予不算）。组软删 ⇒ false（即使已授予）；
-// g == nil（缺失）⇒ false。**零值 = 拒绝（fail-closed）**的快照值由调用方写出。
-// 服务侧两个消费面共用本实现：建 key/改组的可选性校验（checkGroupEligible）
-// 与本实例写路径的快照生产者（upsertKeyMetaInMemory 的三个调用点）。
-// 将来订阅授予分支：在 public 判定之后、直接授予之前加一段（与
-// repository 的 LoadKeys 同位置留位）。
-func (s *Service) groupEntitled(ctx context.Context, userID int64, g *domain.Group) (bool, error) {
+// 命中 || active 组织授予命中 || 订阅授予命中；语义 A：组织授予的私有组对成员
+// 可用；组织 disabled / 成员非 active ⇒ 授予不算）。组软删 ⇒ false（即使已
+// 授予）；g == nil（缺失）⇒ false。**零值 = 拒绝（fail-closed）**的快照值由
+// 调用方写出。服务侧两个消费面共用本实现：建 key/改组的可选性校验
+// （checkGroupEligible）与本实例写路径的快照生产者（upsertKeyMetaInMemory 的
+// 三个调用点）。
+//
+// 第二个返回值是**授予期**（`domain.EffectiveSubscriptionStatus` ∈
+// {active, grace}）的那行订阅，否则 nil——它同时承载订阅授予的组命中判据与
+// 并发 floor 的输入（`KeyMeta.UserMaxConc` 语义 max）。因此状态派生只在这里
+// 发生一次：调用方**不要**再自己判 `sub.Status`（存储列会滞后于真值，唯一
+// 判据是 domain 的 `EffectiveSubscriptionStatus`）。
+//
+// 订阅读在 public/软删短路**之前**：floor 与组资格来源无关——public 组上的订阅
+// 用户同样要拿到这一行，否则本实例写路径的快照与 LoadKeys 的装载期折叠分叉
+// （LoadKeys 对 public 组也折叠 floor）。
+func (s *Service) groupEntitled(ctx context.Context, userID int64, g *domain.Group) (bool, *domain.Subscription, error) {
+	sub, err := s.store.GetActiveSubscriptionByUser(ctx, userID)
+	if err != nil {
+		return false, nil, mapRepoErr(err)
+	}
+	// 订阅授予 = 「此刻仍在授予期」：`GetActiveSubscriptionByUser` 的谓词含
+	// `pending`（待支付/排期未到）不含终态，所以必须显式派生再门控。
+	if sub != nil {
+		effective := domain.EffectiveSubscriptionStatus(sub.Status, sub.Source,
+			sub.StartedAt, sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt,
+			s.subscriptionNow())
+		if effective != domain.SubscriptionStatusActive && effective != domain.SubscriptionStatusGrace {
+			sub = nil // pending（待支付/排期未到）/ expired / canceled：不授予、不给 floor
+		}
+	}
 	if g == nil || g.DeletedAt != nil {
-		return false, nil // 软删组/缺失组：即使有授予记录也不授权
+		return false, sub, nil // 软删组/缺失组：即使有授予记录也不授权
 	}
 	if g.Visibility == domain.GroupVisibilityPublic {
-		return true, nil
+		return true, sub, nil
 	}
-	// 将来：订阅授予分支（此处与 LoadKeys 同位置）。
 	assignments, err := s.store.ListAssignmentsByUser(ctx, userID)
 	if err != nil {
-		return false, err
+		return false, sub, err
 	}
 	for _, a := range assignments {
 		if a.GroupID == g.ID {
-			return true, nil
+			return true, sub, nil
 		}
 	}
 	orgGrants, err := s.store.ListOrgGrantsForUser(ctx, userID)
 	if err != nil {
-		return false, mapRepoErr(err)
+		return false, sub, mapRepoErr(err)
 	}
 	for _, grant := range orgGrants {
 		if grant.GroupID == g.ID {
-			return true, nil
+			return true, sub, nil
 		}
 	}
-	return false, nil
+	// 订阅授予（第四来源）：只有授予期订阅且 group_id 命中本组才算。
+	if sub != nil && sub.GroupID != nil && *sub.GroupID == g.ID {
+		return true, sub, nil
+	}
+	return false, sub, nil
 }
 
-// checkGroupEligible 组可选性：组必须存在且未软删（缺失/软删 → 404——软删
-// 组不可建孤儿 key）；private 组须有授予记录**或**由该用户的 active 组织授予
-// （语义 A：组织授予的私有组对成员可用；组织 disabled ⇒ 授予不算），都无 →
-// 400（防越权使用专属容量池）。判据本身只此一处：groupEntitled（唯一 Go
-// 实现）。返回组本身（getGroupLive 已加载——ProtocolConverts 预取零额外查询）。
-func (s *Service) checkGroupEligible(ctx context.Context, userID, groupID int64) (*domain.Group, error) {
+// checkGroupEligible 组可选性：组必须存在且未软删（缺失/软删 → 404——软删组
+// 不可建孤儿 key）；private 组须有授予记录**或**由该用户的 active 组织授予
+// **或**被其授予期订阅授予（语义 A：组织授予的私有组对成员可用；组织 disabled
+// ⇒ 授予不算），都无 → 400（防越权使用专属容量池）。判据本身只此一处：
+// groupEntitled（唯一 Go 实现）。返回组本身（getGroupLive 已加载——
+// ProtocolConverts 预取零额外查询）与 groupEntitled 的订阅行（**同一次读**：
+// 调用方据此写并发 floor——不二次读库，也不二次派生状态）。
+func (s *Service) checkGroupEligible(ctx context.Context, userID, groupID int64) (*domain.Group, *domain.Subscription, error) {
 	g, err := s.getGroupLive(ctx, groupID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	entitled, err := s.groupEntitled(ctx, userID, g)
+	entitled, sub, err := s.groupEntitled(ctx, userID, g)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !entitled {
-		return nil, ErrGroupNotEligible
+		return nil, nil, ErrGroupNotEligible
 	}
-	return g, nil
+	return g, sub, nil
 }
 
 // ListAdminKeys 管理端全量 key 列表（/api/admin/keys，spec 2026-08-16）：全量
@@ -195,8 +224,9 @@ func (s *Service) UpdateKey(ctx context.Context, userID, keyID int64, name *stri
 	// GetUser 前置，写后注册退化为纯内存 Upsert 不可失败（对齐 CreateKey/
 	// RotateKey，见 key.go 同款注释）。
 	var g *domain.Group
+	var sub *domain.Subscription
 	if groupID != nil && *groupID != cur.GroupID {
-		g, err = s.checkGroupEligible(ctx, userID, *groupID)
+		g, sub, err = s.checkGroupEligible(ctx, userID, *groupID)
 	} else {
 		g, err = s.getGroupLive(ctx, cur.GroupID)
 	}
@@ -212,15 +242,15 @@ func (s *Service) UpdateKey(ctx context.Context, userID, keyID int64, name *stri
 		user = u
 	}
 	// 组资格快照值（写库前算好——失败 → 更新零发生）：变更组 ⇒
-	// checkGroupEligible 已过（true，不再读库）；未改组 ⇒ groupEntitled（**不得**
-	// 改调 checkGroupEligible——老的非授权 key 仅改名/改额度/改上限时不能 400，
-	// 只把当前资格 false/true 写进快照）。s.keys == nil 时不写快照 → 跳过这次
-	// 额外 DB 读（与上面 GetUser 守卫同款）。
+	// checkGroupEligible 已过（true，不再读库；订阅行同上）；未改组 ⇒
+	// groupEntitled（**不得**改调 checkGroupEligible——老的非授权 key 仅改名/
+	// 改额度/改上限时不能 400，只把当前资格 false/true 写进快照）。s.keys == nil
+	// 时不写快照 → 跳过这次额外 DB 读（与上面 GetUser 守卫同款）。
 	var entitled bool
 	if s.keys != nil {
 		if groupID != nil && *groupID != cur.GroupID {
 			entitled = true
-		} else if entitled, err = s.groupEntitled(ctx, userID, g); err != nil {
+		} else if entitled, sub, err = s.groupEntitled(ctx, userID, g); err != nil {
 			return nil, err
 		}
 	}
@@ -230,9 +260,9 @@ func (s *Service) UpdateKey(ctx context.Context, userID, keyID int64, name *stri
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	updated.GroupName = g.Name                          // 写路径行无组边——显式回填组名（改组后回显新组名）
-	s.upsertKeyMetaInMemory(updated, user, g, entitled) // 写后注册纯内存（不可失败）
-	s.publish(ctx, notify.Change{Keys: true})           // 改额度/状态/组 → 全实例 auth 快照全量 Reload
+	updated.GroupName = g.Name                               // 写路径行无组边——显式回填组名（改组后回显新组名）
+	s.upsertKeyMetaInMemory(updated, user, g, entitled, sub) // 写后注册纯内存（不可失败）
+	s.publish(ctx, notify.Change{Keys: true})                // 改额度/状态/组 → 全实例 auth 快照全量 Reload
 	return updated, nil
 }
 
@@ -264,8 +294,9 @@ func (s *Service) RotateKey(ctx context.Context, userID, keyID int64) (*domain.K
 	// LoadKeys 同判据；非授权 key 轮换不拒绝，只写 false 进快照）。s.keys == nil
 	// 时不写快照 → 跳过这次额外 DB 读。
 	var entitled bool
+	var sub *domain.Subscription
 	if s.keys != nil {
-		if entitled, err = s.groupEntitled(ctx, userID, g); err != nil {
+		if entitled, sub, err = s.groupEntitled(ctx, userID, g); err != nil {
 			return nil, err
 		}
 	}
@@ -277,7 +308,7 @@ func (s *Service) RotateKey(ctx context.Context, userID, keyID int64) (*domain.K
 	updated.GroupName = g.Name // 写路径行无组边——显式回填组名（明文/组名均回显）
 	if s.keys != nil {
 		s.keys.Delete(cur.KeyRaw)
-		s.upsertKeyMetaInMemory(updated, user, g, entitled) // 写后注册纯内存（不可失败）
+		s.upsertKeyMetaInMemory(updated, user, g, entitled, sub) // 写后注册纯内存（不可失败）
 	}
 	s.publish(ctx, notify.Change{Keys: true}) // 轮换 = 旧明文失效 + 新明文注册 → 全量覆盖
 	s.log.Info("key rotated", logx.Int64("id", keyID), logx.Int64("user_id", userID))
@@ -324,19 +355,29 @@ func (s *Service) ownedKey(ctx context.Context, userID, keyID int64) (*domain.Ke
 // RotateKey 的用户门禁字段已写库前预取——调用方保证 s.keys != nil 时 u 非 nil；
 // g 同上（组配置预取与全量路径 LoadKeys 的 WithGroup 同源：ProtocolConverts 与
 // ServiceTierForce.Compile() 都从该组对象派生，写后注册不可失败）。
-// entitled 是组资格快照值（KeyMeta.GroupEntitled）：判据唯一在 groupEntitled /
-// checkGroupEligible，调用点算好再传入（**不**在这里再发 DB 读——写后注册必须
-// 不可失败）；s.keys == nil 时调用点跳过该读。
-func (s *Service) upsertKeyMetaInMemory(k *domain.Key, u *domain.User, g *domain.Group, entitled bool) {
+//
+// 两个判据快照都由调用方算好再传入（**不**在这里再发 DB 读——写后注册必须
+// 不可失败）；s.keys == nil 时调用点跳过该读：
+//   - `entitled` → `KeyMeta.GroupEntitled`（组资格；判据唯一在 groupEntitled /
+//     checkGroupEligible）；
+//   - `sub` → `KeyMeta.UserMaxConc`（并发下限）：**非 nil = 授予期订阅**
+//     （`EffectiveSubscriptionStatus` ∈ {active,grace}，状态派生只在
+//     groupEntitled 发生一次）。**语义 max、0 = ∞**：用户不限并发时 floor 不
+//     生效（与 `LoadKeys` 装载期折叠同一句话，不是 max(0,floor)）。
+func (s *Service) upsertKeyMetaInMemory(k *domain.Key, u *domain.User, g *domain.Group, entitled bool, sub *domain.Subscription) {
 	if s.keys == nil {
 		return
+	}
+	userMax := u.MaxConcurrency // 0 = ∞（floor 不生效）
+	if userMax != 0 && sub != nil && sub.ConcurrencyFloor > userMax {
+		userMax = sub.ConcurrencyFloor
 	}
 	meta := domain.KeyMeta{
 		KeyID: k.ID, UserID: k.UserID, GroupID: k.GroupID,
 		GroupEntitled: entitled,
 		KeyStatus:     k.Status, KeyMaxConc: k.MaxConcurrency,
 		HasQuota: k.HasQuota(), Quota: k.Quota, QuotaUsed: k.QuotaUsed,
-		UserStatus: u.Status, UserMaxConc: u.MaxConcurrency,
+		UserStatus: u.Status, UserMaxConc: userMax,
 		ProtocolConverts: g.ProtocolConverts,
 		ServiceTierForce: g.ServiceTierForce.Compile(),
 	}

@@ -503,24 +503,25 @@ func TestOrgCheckGroupEligibleSemanticsA(t *testing.T) {
 	f.orgAssigns[7] = []*domain.OrgGroupAssignment{{GroupID: 2}}
 	s := &Service{store: f, inv: &invRecorder{}, log: nil}
 
-	g, err := s.checkGroupEligible(ctx, 1, 2)
+	g, sub, err := s.checkGroupEligible(ctx, 1, 2)
 	require.NoError(t, err, "组织授予的私有组对成员可用（语义 A）")
 	require.Equal(t, int64(2), g.ID)
+	require.Nil(t, sub, "该用户没有订阅 ⇒ 订阅行为 nil（并发 floor 不生效）")
 
 	// 非成员不可用
 	f.users[9] = &domain.User{ID: 9, Email: "outsider@example.com"}
-	_, err = s.checkGroupEligible(ctx, 9, 2)
+	_, _, err = s.checkGroupEligible(ctx, 9, 2)
 	require.ErrorIs(t, err, ErrGroupNotEligible, "非成员不可用")
 
 	// disabled 组织 ⇒ 授予不算
 	f.orgs[7].Status = domain.OrgStatusDisabled
-	_, err = s.checkGroupEligible(ctx, 1, 2)
+	_, _, err = s.checkGroupEligible(ctx, 1, 2)
 	require.ErrorIs(t, err, ErrGroupNotEligible, "组织 disabled ⇒ 授予不算")
 
 	// 无授予（active 组织但该组未被授予）⇒ 不可用
 	f.orgs[7].Status = domain.OrgStatusActive
 	f.orgAssigns[7] = nil
-	_, err = s.checkGroupEligible(ctx, 1, 2)
+	_, _, err = s.checkGroupEligible(ctx, 1, 2)
 	require.ErrorIs(t, err, ErrGroupNotEligible, "无组织授予 ⇒ 私有组不可用")
 }
 
