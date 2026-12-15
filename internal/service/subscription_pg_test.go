@@ -393,6 +393,16 @@ func TestCheckoutGuards(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidInput)
 	})
 
+	t.Run("有活跃订阅 + 套餐不可用 ⇒ 409（先于 404）", func(t *testing.T) {
+		// spec §1 的顺序：清理 → recomputeStatus → 409 → 404。两者同时成立时必须提示
+		// 「去改单/续订」，而不是把用户打发去换套餐。
+		_, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+			PlanID: disabled.ID, PayType: "alipay",
+		})
+		require.ErrorIs(t, err, ErrSubscriptionExists)
+		require.NotErrorIs(t, err, ErrPlanUnavailable)
+	})
+
 	t.Run("未知 pay_type ⇒ 400", func(t *testing.T) {
 		other := seedUser(t, fs, "sub-paytype@example.com", 0, 0)
 		_, err := svc.CheckoutSubscription(ctx, other.ID, SubscriptionCheckoutInput{

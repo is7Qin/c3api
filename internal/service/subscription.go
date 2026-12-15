@@ -994,63 +994,75 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 	if !s.SubscriptionEnabled() {
 		return nil, fmt.Errorf("%w: %s", ErrFeatureDisabled, domain.SettingSubscriptionEnabled)
 	}
+	// 套餐可用性：错误在**事务内、活跃订阅判定之后**派发——spec §1 的顺序是
+	// 「清理陈旧 pending → recomputeStatus → 有活跃 ⇒ 409 → plan 不可用 ⇒ 404」。
+	// 为什么先记下错误而不是立刻返回：两者同时成立时（有活跃 + 坏 plan）必须是 409
+	// （提示"去改单/续订"），而不是把用户打发去换套餐。代价是 404 路径会回滚刚刚做的
+	// 弃单清理——清理本身幂等，下一次 checkout 会重做。
 	plan, planErr := s.store.GetPlan(ctx, in.PlanID)
 	if planErr == nil && (plan.DeletedAt != nil || !plan.Enabled) {
 		planErr = repository.ErrNotFound
 	}
-	if planErr != nil {
-		if !errors.Is(planErr, repository.ErrNotFound) {
-			return nil, mapRepoErr(planErr)
-		}
-		return nil, fmt.Errorf("%w: plan %d", ErrPlanUnavailable, in.PlanID)
-	}
-	if plan.Price <= 0 {
-		return nil, fmt.Errorf("%w: plan %d price must be positive", ErrInvalidInput, plan.ID)
-	}
-	if err := validateSubscriptionTerms(plan.PeriodKind, plan.PeriodCount, plan.Price,
-		plan.Allowance, plan.ConcurrencyFloor, plan.GraceDays); err != nil {
-		return nil, err
-	}
-	// 渠道报价：`usdCents = ceil(price / MoneyUnitsPerCent)`，再复用充值单同一套
-	// 上限判据（F46）——超限是 400，而不是让 resolveChannel 过滤成 503。
-	usdCents := ceilCents(plan.Price)
-	resolved, err := s.resolveChannel(ctx, in.PayType, usdCents)
-	if err != nil {
-		if errors.Is(err, domain.ErrUnknownPayType) {
-			return nil, fmt.Errorf("%w: unknown pay_type %q", ErrInvalidInput, in.PayType)
-		}
-		if errors.Is(err, domain.ErrNoEligibleAccount) {
-			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
-		}
-		return nil, err
-	}
-	ch := resolved.Channel
-	maxUSD := effectiveMaxUSD(ch.MaxUSD, ch.RateMicro)
-	if maxUSD <= 0 || amountExceedsMaxUSD(usdCents, maxUSD) {
-		return nil, fmt.Errorf("%w: subscription price exceeds the channel representable range (max %d USD)",
-			ErrInvalidInput, maxUSD)
-	}
-	payMinor, err := quotePayMinor(plan.Price, ch.RateMicro)
-	if err != nil {
-		return nil, fmt.Errorf("%w: price %d under rate %d", ErrInvalidInput, plan.Price, ch.RateMicro)
-	}
-	if payMinor < 1 {
-		return nil, fmt.Errorf("%w: pay amount rounds down to 0 (B4)", ErrInvalidInput)
-	}
-	// 回调基址缺失在**建行前**判 503：一次配置错误不该在库里留下 pending 行与订单。
-	if s.notifyBaseURL() == "" {
-		return nil, fmt.Errorf("%w: %s", ErrUnavailable, domain.SettingNotifyBaseURL)
+	if planErr != nil && !errors.Is(planErr, repository.ErrNotFound) {
+		return nil, mapRepoErr(planErr)
 	}
 
+	// 金额上界与渠道报价（`plan` 不可用时整段跳过——输入不存在，最终错误必须是 404）。
+	// `usdCents = ceil(price / MoneyUnitsPerCent)`，再复用充值单同一套上限判据（F46）：
+	// 超限是 400，而不是让 resolveChannel 过滤成 503。
+	var (
+		resolved    Resolved
+		payMinor    int64
+		boundaryEnd time.Time
+	)
 	now := s.subscriptionNow()
+	anchorDay := now.In(s.subLocation()).Day()
 	ttl := s.settingIntOr(domain.SettingOrderTTLMinutes, 30)
 	if ttl <= 0 {
 		ttl = 30
 	}
-	anchorDay := now.In(s.subLocation()).Day()
-	boundaryEnd, err := domain.AdvanceBoundary(now, plan.PeriodKind, plan.PeriodCount, anchorDay, s.subLocation())
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	var err error
+	if planErr == nil {
+		if plan.Price <= 0 {
+			return nil, fmt.Errorf("%w: plan %d price must be positive", ErrInvalidInput, plan.ID)
+		}
+		if err := validateSubscriptionTerms(plan.PeriodKind, plan.PeriodCount, plan.Price,
+			plan.Allowance, plan.ConcurrencyFloor, plan.GraceDays); err != nil {
+			return nil, err
+		}
+		usdCents := ceilCents(plan.Price)
+		resolved, err = s.resolveChannel(ctx, in.PayType, usdCents)
+		if err != nil {
+			if errors.Is(err, domain.ErrUnknownPayType) {
+				return nil, fmt.Errorf("%w: unknown pay_type %q", ErrInvalidInput, in.PayType)
+			}
+			if errors.Is(err, domain.ErrNoEligibleAccount) {
+				return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+			}
+			return nil, err
+		}
+		ch := resolved.Channel
+		maxUSD := effectiveMaxUSD(ch.MaxUSD, ch.RateMicro)
+		if maxUSD <= 0 || amountExceedsMaxUSD(usdCents, maxUSD) {
+			return nil, fmt.Errorf("%w: subscription price exceeds the channel representable range (max %d USD)",
+				ErrInvalidInput, maxUSD)
+		}
+		payMinor, err = quotePayMinor(plan.Price, ch.RateMicro)
+		if err != nil {
+			return nil, fmt.Errorf("%w: price %d under rate %d", ErrInvalidInput, plan.Price, ch.RateMicro)
+		}
+		if payMinor < 1 {
+			return nil, fmt.Errorf("%w: pay amount rounds down to 0 (B4)", ErrInvalidInput)
+		}
+		// 回调基址缺失在**建行前**判 503：一次配置错误不该在库里留下 pending 行与订单。
+		if s.notifyBaseURL() == "" {
+			return nil, fmt.Errorf("%w: %s", ErrUnavailable, domain.SettingNotifyBaseURL)
+		}
+		boundaryEnd, err = domain.AdvanceBoundary(now, plan.PeriodKind, plan.PeriodCount,
+			anchorDay, s.subLocation())
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		}
 	}
 	outTradeNo, err := randomOrderNo(now)
 	if err != nil {
@@ -1105,6 +1117,10 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 						ErrSubscriptionExists, userID, active.ID, active.Status)
 				}
 			}
+			// 到这里才派发 plan 不可用（spec §1 的顺序：409 先于 404）。
+			if planErr != nil {
+				return fmt.Errorf("%w: plan %d", ErrPlanUnavailable, in.PlanID)
+			}
 			// ② 预建 pending 订阅行（条款 = plan 当前值 = D6 锁价；锚点 = checkout 时刻）。
 			sub, err := tx.CreateSubscription(ctx, &domain.Subscription{
 				UserID: userID, PlanID: plan.ID,
@@ -1123,7 +1139,8 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 				OutTradeNo: outTradeNo, UserID: userID,
 				Provider: resolved.Provider, AccountKey: resolved.AccountKey,
 				Status: domain.OrderStatusPending, CreditMilli: plan.Price, PayMinor: payMinor,
-				Currency: ch.Currency, RateMicro: ch.RateMicro, PayType: ch.PayType,
+				Currency: resolved.Channel.Currency, RateMicro: resolved.Channel.RateMicro,
+				PayType:   resolved.Channel.PayType,
 				CreatedAt: now, ExpiresAt: now.Add(time.Duration(ttl) * time.Minute),
 				Kind: domain.OrderKindSubscription, SubscriptionID: &sub.ID,
 				CycleIndex: &firstSlot, Segment: &firstSegment,
