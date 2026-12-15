@@ -341,6 +341,42 @@ var allowedServiceMethods = []string{
 	// 用户自己的 key 用量（P5，/api/user/stats/keys）：key 集合由后端用当前用户
 	// 名下的 key 收死；只读聚合桶（entity_type='key'）。
 	"UserKeyUsage",
+	// 订阅制（任务 spec `subscription-service` D2a）：计划 CRUD + 订阅管理面六个写面
+	// + 用户面读/下单/自动续费开关。它们写的是 subscription_plans / subscriptions /
+	// subscription_cycles / subscription_events 与 orders / temp_balances / users.balance
+	// （升级的实收），**不**推进账号配置或身份代际。
+	//
+	// 命名与 spec §1 的端点一一对应：
+	//   - 计划：Create/Update/Delete/Get/ListSubscriptionPlan(s)；
+	//   - 管理面订阅：CreateSubscription（后台开通）、GrantSubscriptionCycle（补发）、
+	//     PatchSubscriptionTerms（改条款）、PatchSubscriptionCycle（改本期）、
+	//     RevokeSubscription（吊销/立即终止，D2b 的 /cancel 与 /revoke 同一实现）、
+	//     ChangeSubscription（仅升级）；
+	//   - 用户面：ListUserSubscriptions / GetUserActiveSubscription /
+	//     CheckoutSubscription / SetSubscriptionAutoRenew / SubscriptionEnabled。
+	//
+	// `ListAvailableSubscriptionPlans` 与 `ListSubscriptionPlans` 分成两个方法而不是
+	// 一个 `admin bool` 参数：可售过滤必须由 service 收口（让 handler 传
+	// `IncludeDeleted=true` 就是越权读）。
+	"ChangeSubscription",
+	"CheckoutSubscription",
+	"CreateSubscription",
+	"CreateSubscriptionPlan",
+	"DeleteSubscriptionPlan",
+	"GetSubscription",
+	"GetSubscriptionPlan",
+	"GetUserActiveSubscription",
+	"GrantSubscriptionCycle",
+	"ListAvailableSubscriptionPlans",
+	"ListSubscriptionPlans",
+	"ListSubscriptions",
+	"ListUserSubscriptions",
+	"PatchSubscriptionCycle",
+	"PatchSubscriptionTerms",
+	"RevokeSubscription",
+	"SetSubscriptionAutoRenew",
+	"SubscriptionEnabled",
+	"UpdateSubscriptionPlan",
 }
 
 // allowedServiceAccountWrites 是 Service 上账号域写方法的显式允许集。

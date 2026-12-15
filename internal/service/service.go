@@ -47,6 +47,14 @@ var (
 	// 写成独立 errors.New ⇒ errors.Is 全断 ⇒ 客户端拿 500 而不是 400/503。
 	ErrCaptchaRejected    = serviceerr.ErrCaptchaRejected
 	ErrCaptchaUnavailable = serviceerr.ErrCaptchaUnavailable
+	// 订阅制六哨兵（任务 spec `subscription-service` §4.1）：全部 Unwrap 到上面
+	// 已有的已映射哨兵（400/404/409/503），HTTP 状态由 D2b 落。
+	ErrDowngradeNotAllowed  = serviceerr.ErrDowngradeNotAllowed
+	ErrInsufficientBalance  = serviceerr.ErrInsufficientBalance
+	ErrSubscriptionExists   = serviceerr.ErrSubscriptionExists
+	ErrSubscriptionInactive = serviceerr.ErrSubscriptionInactive
+	ErrPlanUnavailable      = serviceerr.ErrPlanUnavailable
+	ErrFeatureDisabled      = serviceerr.ErrFeatureDisabled
 )
 
 // EmailVerificationRequired 缺验证码时 400 响应的固定哨兵片段（前端发现机制）。
@@ -94,6 +102,12 @@ type Store interface {
 	OrgInviteStore
 	// P5 报表读面（对账恒等式事实 + 30d 用量日聚合）。纯只读：**没有** TxStore 面。
 	OrgReportStore
+	// SubscriptionStore 订阅制四表（任务 spec `subscription-service` §4.2/§11）：
+	// raw SQL 面（0023 手写迁移，无 ent 实体）。订阅/周期/授信的**事务写**走
+	// WithTx + repository.TxStore 的 `SubscriptionTxStore` 面（锁序 + 多语句同事务）；
+	// 订单的订阅四列（kind/subscription_id/cycle_index/segment）也只能 raw SQL 读
+	// ——ent 的 `toDomainOrder` 不认识它们（`SubscriptionOrderMeta`）。
+	SubscriptionStore
 	// EmailCodeStore 不在复合面：验证码已迁 Redis（spec 2026-08-25-emailcode-
 	// redis-migration §2.2/§2.3），经 New 的 Deps.EmailCodeStore 独立注入，
 	// repository 实现已随 PG 验证码表卸载。
@@ -607,6 +621,18 @@ type Service struct {
 	// **禁 time.Sleep**：钩子内用 channel 同步并发时序。
 	testBeforeOrderLock func(ctx context.Context)
 	testAfterOrderLock  func(ctx context.Context, o *domain.Order)
+	// testBeforeCycleLock/testAfterCycleLock 订阅侧的 A3 并发缝（任务 spec
+	// `subscription-service` §5）：分别触发在**周期行 FOR UPDATE 之前/之后**、
+	// 授信行锁之前——即「closeCycle × FEFO 交错」的窗口。生产恒 nil；测试用
+	// channel 屏障制造交错，**禁 time.Sleep**。
+	testBeforeCycleLock func(ctx context.Context)
+	testAfterCycleLock  func(ctx context.Context)
+	// subLoc 订阅锚点网格的墙钟时区（`Deps.SubscriptionLocation`，New 一次注入；
+	// nil ⇒ UTC）。设计 §7.2 F7：锚点的「每月 1 日 07:00」在该时区解释，
+	// 落库前一律 `.UTC()`。**与 `tzLoc`（定价/规则时段）是两个字段**：同一份
+	// `server.time_zone` 配置派生出两个消费方，但订阅锚点不得借用定价字段——
+	// 两者的 nil 语义不同（定价 nil = 进程本地，订阅 nil = UTC）。
+	subLoc *time.Location
 	// settings 设置全量内存快照（默认值 + DB 覆盖）：Service 与 MailWorker
 	// 同源共享单个 *settingssnap.Snapshot（根因重开——单指针，无双快照
 	// 分叉；NOTIFY 只刷这一处）。公开读路径零 DB 直读；仅管理面
@@ -771,6 +797,11 @@ type Deps struct {
 	// TimeLocation 定价时段解释用时区：nil = 进程本地（现状），
 	// 非 nil = at.In(tzLoc) 后再进 domain.ResolveEntryPrices（零热路径额外 DB/锁）。
 	TimeLocation *time.Location
+	// SubscriptionLocation 订阅锚点网格的墙钟时区（设计 §7.2 F7；任务 spec
+	// `subscription-service` §2）：组合根按 `cfg.Server.TimeZone` 派生，**空 ⇒
+	// time.UTC**（与 TimeLocation 的 nil = 进程本地**不同**）。nil 同样按 UTC 处理
+	// （New 一次注入进 `Service.subLoc`，**没有** Set* 回填）。
+	SubscriptionLocation *time.Location
 	// Retention 统计面 coverage 步的三表保留天数（main 传 usage.log/errlog/
 	// stats_retention_days 三者原件）：domain.Admit 的 step 4 据此算各表 floor
 	// （读 N 张表取最保守者）。**不再预先把 raw 双表折成 min 天数**——max-of-floors
@@ -968,6 +999,7 @@ func New(deps Deps) *Service {
 		supplierViewReload: deps.SupplierViewReload,
 		orgFundReload:      deps.OrgFundReload,
 		emailCodes:         deps.EmailCodeStore, tzLoc: deps.TimeLocation,
+		subLoc:        subscriptionLocation(deps.SubscriptionLocation),
 		captchaTokens: deps.CaptchaTokens,
 		recoverLatch:  deps.RecoverLatch, recoverHealthClear: deps.RecoverHealthClear,
 		defaultMaxConcurrency:       deps.DefaultMaxConcurrency,

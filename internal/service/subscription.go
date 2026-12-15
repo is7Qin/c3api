@@ -1,0 +1,1378 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package service
+
+// subscription.go 是订阅制的**业务面**（任务 spec `subscription-service` §1/§4.3；
+// 设计 `subscription-plans` v13 §6/§7）。切片 D2a 只到 service，不含 HTTP 契约。
+//
+// # 这一层的三条纪律
+//
+//  1. **周期数学只在 `internal/domain/subscription.go`**：本文件只调
+//     `AdvanceBoundary` / `ProrationBP` / `RemainingRatioBP` / `GrantedUnits` /
+//     `CeilUnitsByRatio` / `ShouldSkipCycle` / `SubscriptionStatusOf` /
+//     `DowngradeNotAllowed`，**一行都不复制**（尤其禁止再写一份 128 位乘除）。
+//  2. **`status` 是派生载体，唯一写点是 `recomputeStatus`**（设计 §7.1 的两处写点，
+//     对照 `rm.payerID` 单写点纪律）：本文件禁止手写 `'active'`——发放推进由
+//     `issueTx` 的 `UpdateSubscriptionActivation` 承担，其余一律走重算。
+//  3. **写事务一律经 `withSubscriptionWriteRetry`**（spec §4.2）：只有 40P01/55P03
+//     重试、总尝试 3 次、业务错（409/404/400）不重试；履约分支**不叠加**——外层
+//     `CompleteOrder` 已有同款有界重试。
+//
+// # `pending` 的两种含义（spec §1.1 的 C1 修复）
+//
+// 设计 §7.1 的派生式只覆盖「管理员排期未开始」（`started_at > now`）；D2a 新增的
+// `source='purchase'` 的 `pending` = **待支付**（订单驱动，不由时间派生）。因此
+// `recomputeStatus` 必须跳过这一类行——否则 `started_at <= now` 会立刻把未付款行
+// 落成 `active`，支付履约撞上「已 active ⇒ alreadyPaid」，订单永挂而用户白拿
+// 一个 active 占位（`subscriptions_one_active_user` 还会挡住他真正付款后的行）。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/inputmodel"
+	"github.com/is7qin/c3api/internal/notify"
+	"github.com/is7qin/c3api/internal/pgretry"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/pkg/logx"
+)
+
+// SubscriptionStore 是订阅制在**常驻面**的方法集（spec §4.2「读（非 tx）」+ 套餐目录
+// 写面；嵌入 `Store`）。事务写在 WithTx + `repository.TxStore` 的
+// `SubscriptionTxStore` 面（锁序 + 多语句同事务）。
+//
+// 有三个方法同时登记在事务面：`InsertEvent`（审计与状态迁移必须同事务）、
+// `ListCycles`（槽号判定必须读同一连接，否则可能读到未提交的兄弟行）、
+// `GetPendingOrderBySubscription` / `SubscriptionOrderMeta`（订单 raw 列的
+// 同连接读）。同一份实现（`*repository.Repository`），两处声明，**不是一个方法两个
+// 语义**。
+type SubscriptionStore interface {
+	// --- 套餐目录（管理面含停用/软删；用户面由 service 收口过滤） ---
+	ListPlans(ctx context.Context, q inputmodel.PlanListQuery) ([]*domain.SubscriptionPlan, int64, error)
+	GetPlan(ctx context.Context, id int64) (*domain.SubscriptionPlan, error)
+	CreatePlan(ctx context.Context, p *domain.SubscriptionPlan) (*domain.SubscriptionPlan, error)
+	UpdatePlan(ctx context.Context, p *domain.SubscriptionPlan) (*domain.SubscriptionPlan, error)
+	SoftDeletePlan(ctx context.Context, id int64) error
+
+	// --- 订阅 / 周期 / 事件 / 授信 ---
+	ListSubscriptions(ctx context.Context, q inputmodel.SubscriptionListQuery) ([]*domain.Subscription, int64, error)
+	GetSubscription(ctx context.Context, id int64) (*domain.Subscription, error)
+	GetActiveSubscriptionByUser(ctx context.Context, userID int64) (*domain.Subscription, error)
+	ListUserSubscriptions(ctx context.Context, userID int64) ([]*domain.Subscription, error)
+	ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error)
+	GetCycle(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error)
+	ListEvents(ctx context.Context, subID int64, limit int) ([]*domain.SubscriptionEvent, error)
+	InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error
+	// GetTempBalance 授信行按 id 读（详情面的「授信余额」）。
+	GetTempBalance(ctx context.Context, id int64) (*domain.TempBalance, error)
+
+	// --- 订阅订单（orders 四列，ent 读不到） ---
+	GetPendingOrderBySubscription(ctx context.Context, subID int64) (*domain.Order, error)
+	SubscriptionOrderMeta(ctx context.Context, orderID int64) (*domain.SubscriptionOrderMeta, error)
+}
+
+// subscriptionAmountMax 是 `price`/`allowance` 的服务端上界（**单位**）：
+// `1e16` 单位 = $10,000,000。照 `orgFundsAmountMax` 的先例——DB 只有 `>= 0`
+// （0023 的 CHECK），上界是应用层判据。三个写面（`CreateSubscriptionPlan` /
+// `UpdateSubscriptionPlan` / `PatchSubscriptionTerms`）都校验，`checkout` 只兜底。
+const subscriptionAmountMax int64 = 10_000_000_000_000_000
+
+// subscriptionWriteRetryAttempts 订阅写事务的**兜底**重试次数（总尝试 = 3，
+// spec §4.2）。判据是 `pgretry.IsRetryableTxErr`（40P01/55P03；**不含 40001**）——
+// 业务错（409/404/400）与唯一冲突不重试（重放会重复扣款/重复发放）。
+const subscriptionWriteRetryAttempts = 3
+
+// subscriptionEventDetailMax 事件 detail 的字节上限（只放旧/新额度、plan id、原因；
+// 超限说明接线错了，不是"用户传了长文本"）。
+const subscriptionEventDetailMax = 2048
+
+// subscriptionLocation 归一锚点时区：nil ⇒ UTC（与 `Deps.TimeLocation` 的
+// nil = 进程本地**不同**，见该字段注释）。
+func subscriptionLocation(loc *time.Location) *time.Location {
+	if loc == nil {
+		return time.UTC
+	}
+	return loc
+}
+
+// subLocation 返回订阅锚点时区：`New` 一次注入（`Deps.SubscriptionLocation`），
+// nil ⇒ **UTC**。这层归一不是冗余：生产路径由 `New` 填好，但直接构造的 `Service`
+// （测试替身、降级路径）不带 Deps，锚点推导必须仍然确定——`time.Time.In(nil)` 是
+// panic，而不是「回落本地时区」。
+func (s *Service) subLocation() *time.Location {
+	return subscriptionLocation(s.subLoc)
+}
+
+// subscriptionNow 取一次时钟（spec §5：service 入口取一次 now 向下传；repo 不取 now）。
+// 用 UTC——所有比较都在绝对时刻上做，落库前一律 `.UTC()`（设计 F7）。
+func (s *Service) subscriptionNow() time.Time { return time.Now().UTC() }
+
+// subscriptionTolerance 首期折算的容差 = 2 × `subscription.sweep_interval_seconds`
+// （设计 §7.2 F2 第 1 条；D1 的 `ProrationBP` 把它作为参数接收，本函数是唯一来源）。
+func (s *Service) subscriptionTolerance() time.Duration {
+	secs := s.settingIntOr(domain.SettingSubscriptionSweepIntervalSeconds, 60)
+	if secs <= 0 {
+		secs = 60
+	}
+	return time.Duration(2*secs) * time.Second
+}
+
+// SubscriptionEnabled 订阅制总开关（运行时设置 `subscription.enabled`，缺省 false）。
+// 照 `PaymentEnabled` 先例：**只有用户面**看它——管理员面不受限（运营保留能力）。
+func (s *Service) SubscriptionEnabled() bool {
+	return s.settingBool(domain.SettingSubscriptionEnabled, false)
+}
+
+// subWarn / subInfo 订阅面日志（`s.log` 可能为 nil——测试构造的 Service 往往不带
+// 日志；nil ⇒ no-op，与 `warnPaymentAccount` 同款守卫）。
+func (s *Service) subWarn(msg string, fields ...logx.Field) {
+	if s.log != nil {
+		s.log.Warn(msg, fields...)
+	}
+}
+
+func (s *Service) subInfo(msg string, fields ...logx.Field) {
+	if s.log != nil {
+		s.log.Info(msg, fields...)
+	}
+}
+
+// withSubscriptionWriteRetry 执行一个订阅写事务（spec §4.2）：40P01/55P03 有界重试，
+// 其余立刻返回。
+//
+// 为什么只重试这两类：它们是**事务级**冲突（死锁/锁不可用），重放安全（订阅写面
+// 全是幂等的集合语义：唯一键 + 条件迁移）；`40001`（序列化失败）不在白名单——本仓
+// 没有 SERIALIZABLE 隔离级别，见到它说明别的地方改错了，重试会掩盖。
+func (s *Service) withSubscriptionWriteRetry(ctx context.Context, fn func() error) error {
+	var err error
+	for attempt := 0; attempt < subscriptionWriteRetryAttempts; attempt++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if !pgretry.IsRetryableTxErr(err) || ctx.Err() != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * 20 * time.Millisecond):
+		}
+	}
+	return err
+}
+
+// mapSubscriptionWriteErr 订阅写事务的错误面：重试耗尽的事务冲突 ⇒ 409（不是 500，
+// 与 `mapOrgWriteErr` 同口径）；其余走既有仓储映射（NotFound/Conflict/InvalidInput）。
+func mapSubscriptionWriteErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if pgretry.IsRetryableTxErr(err) {
+		return fmt.Errorf("%w: concurrent subscription write, retry", ErrConflict)
+	}
+	return mapRepoErr(err)
+}
+
+// --- 条款校验 ---
+
+// validateSubscriptionTerms 校验一份**完整**条款（三个写面共用；条款是整体替换，
+// 不做部分合并）。
+//
+// 越界一律 400：`period_count` 的组合上限（days ≤365 / months ≤36）与 DB 的
+// `subscription_plans_period_count_check` 同源；`price/allowance` 的上界
+// `subscriptionAmountMax` 是**应用层**判据（DB 只有 >= 0）。
+func validateSubscriptionTerms(kind string, count int, price, allowance int64, floor, grace int) error {
+	if !domain.ValidPeriodKind(kind) {
+		return fmt.Errorf("%w: period_kind %q", ErrInvalidInput, kind)
+	}
+	if count < 1 {
+		return fmt.Errorf("%w: period_count %d", ErrInvalidInput, count)
+	}
+	if kind == domain.PeriodKindDays && count > 365 {
+		return fmt.Errorf("%w: period_count %d exceeds 365 days", ErrInvalidInput, count)
+	}
+	if kind == domain.PeriodKindMonths && count > 36 {
+		return fmt.Errorf("%w: period_count %d exceeds 36 months", ErrInvalidInput, count)
+	}
+	if price < 0 || price > subscriptionAmountMax {
+		return fmt.Errorf("%w: price %d out of range [0, %d]", ErrInvalidInput, price, subscriptionAmountMax)
+	}
+	if allowance < 0 || allowance > subscriptionAmountMax {
+		return fmt.Errorf("%w: allowance %d out of range [0, %d]", ErrInvalidInput, allowance, subscriptionAmountMax)
+	}
+	if floor < 0 {
+		return fmt.Errorf("%w: concurrency_floor %d", ErrInvalidInput, floor)
+	}
+	if grace < 0 || grace > 30 {
+		return fmt.Errorf("%w: grace_days %d out of range [0, 30]", ErrInvalidInput, grace)
+	}
+	return nil
+}
+
+// --- 计划 CRUD（**不发布任何失效**，spec §4.4：计划不参与任何运行期快照） ---
+
+// SubscriptionTermsInput 一份完整条款（套餐写面与「改条款」共用同一个形状——
+// 两处校验必须逐字一致，共用结构是这件事最简单的保证）。
+type SubscriptionTermsInput struct {
+	PeriodKind       string
+	PeriodCount      int
+	Price            int64
+	Allowance        int64
+	GroupID          *int64
+	ConcurrencyFloor int
+	GraceDays        int
+}
+
+// SubscriptionPlanInput 建/改套餐的入参（`name` 唯一；`sort`/`enabled` 是展示面）。
+type SubscriptionPlanInput struct {
+	SubscriptionTermsInput
+	Name                string
+	Description         string
+	RenewAtCurrentPrice bool
+	Enabled             bool
+	Sort                int
+}
+
+// ListSubscriptionPlans 管理面套餐列表（**含停用与软删**）：`q` 原样下传，
+// 管理台要能看到下架/已删的行才能恢复或排错。
+func (s *Service) ListSubscriptionPlans(ctx context.Context, q inputmodel.PlanListQuery) ([]*domain.SubscriptionPlan, int64, error) {
+	plans, total, err := s.store.ListPlans(ctx, q)
+	if err != nil {
+		return nil, 0, mapRepoErr(err)
+	}
+	return plans, total, nil
+}
+
+// ListAvailableSubscriptionPlans 用户面可售套餐（**只** enabled 且未软删）。
+//
+// 与 `ListSubscriptionPlans` 分成两个方法而不是一个 `admin bool` 参数：策略必须由
+// service 收口——让 handler 传 `IncludeDeleted=true` 是权限面泄漏（越权读只需改一个
+// 查询字段）。`subscription.enabled=false` ⇒ `ErrFeatureDisabled`（503，spec §1 降级面）。
+func (s *Service) ListAvailableSubscriptionPlans(ctx context.Context, limit, offset int) ([]*domain.SubscriptionPlan, int64, error) {
+	if !s.SubscriptionEnabled() {
+		return nil, 0, fmt.Errorf("%w: %s", ErrFeatureDisabled, domain.SettingSubscriptionEnabled)
+	}
+	enabled := true
+	plans, total, err := s.store.ListPlans(ctx, inputmodel.PlanListQuery{
+		Enabled: &enabled, IncludeDeleted: false, Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		return nil, 0, mapRepoErr(err)
+	}
+	return plans, total, nil
+}
+
+// GetSubscriptionPlan 套餐详情（**含软删行**：存量订阅的 plan_id 仍指向它）。
+func (s *Service) GetSubscriptionPlan(ctx context.Context, id int64) (*domain.SubscriptionPlan, error) {
+	p, err := s.store.GetPlan(ctx, id)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	return p, nil
+}
+
+// CreateSubscriptionPlan 建套餐（名称唯一冲突 ⇒ 409；越界 ⇒ 400）。
+// **不发布**失效：计划目录不参与任何运行期快照（spec §4.4）。
+func (s *Service) CreateSubscriptionPlan(ctx context.Context, in SubscriptionPlanInput) (*domain.SubscriptionPlan, error) {
+	if err := validateSubscriptionTerms(in.PeriodKind, in.PeriodCount, in.Price, in.Allowance,
+		in.ConcurrencyFloor, in.GraceDays); err != nil {
+		return nil, err
+	}
+	if in.Name == "" {
+		return nil, fmt.Errorf("%w: plan name is required", ErrInvalidInput)
+	}
+	p, err := s.store.CreatePlan(ctx, &domain.SubscriptionPlan{
+		Name: in.Name, Description: in.Description,
+		PeriodKind: in.PeriodKind, PeriodCount: in.PeriodCount,
+		Price: in.Price, Allowance: in.Allowance,
+		RenewAtCurrentPrice: in.RenewAtCurrentPrice,
+		GroupID:             in.GroupID, ConcurrencyFloor: in.ConcurrencyFloor,
+		GraceDays: in.GraceDays, Enabled: in.Enabled, Sort: in.Sort,
+	})
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	s.subInfo("subscription: plan created", logx.Int64("plan_id", p.ID), logx.String("name", p.Name))
+	return p, nil
+}
+
+// UpdateSubscriptionPlan 改套餐（整体替换可变列；软删行不许改——先恢复）。
+// **不发布**失效。
+func (s *Service) UpdateSubscriptionPlan(ctx context.Context, id int64, in SubscriptionPlanInput) (*domain.SubscriptionPlan, error) {
+	cur, err := s.store.GetPlan(ctx, id)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	if cur.DeletedAt != nil {
+		return nil, fmt.Errorf("%w: plan %d is deleted", ErrInvalidInput, id)
+	}
+	if err := validateSubscriptionTerms(in.PeriodKind, in.PeriodCount, in.Price, in.Allowance,
+		in.ConcurrencyFloor, in.GraceDays); err != nil {
+		return nil, err
+	}
+	if in.Name == "" {
+		return nil, fmt.Errorf("%w: plan name is required", ErrInvalidInput)
+	}
+	p, err := s.store.UpdatePlan(ctx, &domain.SubscriptionPlan{
+		ID: id, Name: in.Name, Description: in.Description,
+		PeriodKind: in.PeriodKind, PeriodCount: in.PeriodCount,
+		Price: in.Price, Allowance: in.Allowance,
+		RenewAtCurrentPrice: in.RenewAtCurrentPrice,
+		GroupID:             in.GroupID, ConcurrencyFloor: in.ConcurrencyFloor,
+		GraceDays: in.GraceDays, Enabled: in.Enabled, Sort: in.Sort,
+	})
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	s.subInfo("subscription: plan updated", logx.Int64("plan_id", p.ID))
+	return p, nil
+}
+
+// DeleteSubscriptionPlan 软删套餐（**没有硬删入口**：四表的 plan_id 是 NO ACTION
+// 外键，硬删会让历史订阅 23503；存量订阅按已记录条款继续）。**不发布**失效。
+func (s *Service) DeleteSubscriptionPlan(ctx context.Context, id int64) error {
+	if _, err := s.store.GetPlan(ctx, id); err != nil {
+		return mapRepoErr(err)
+	}
+	if err := s.store.SoftDeletePlan(ctx, id); err != nil {
+		return mapRepoErr(err)
+	}
+	s.subInfo("subscription: plan soft-deleted", logx.Int64("plan_id", id))
+	return nil
+}
+
+// --- 订阅列表 / 详情（管理面） ---
+
+// ListSubscriptions 管理面订阅列表（用户/状态/时间窗；`total` 与行集同条件）。
+func (s *Service) ListSubscriptions(ctx context.Context, q inputmodel.SubscriptionListQuery) ([]*domain.Subscription, int64, error) {
+	if q.Status != nil && !validSubscriptionStatus(*q.Status) {
+		return nil, 0, fmt.Errorf("%w: status %q", ErrInvalidInput, *q.Status)
+	}
+	subs, total, err := s.store.ListSubscriptions(ctx, q)
+	if err != nil {
+		return nil, 0, mapRepoErr(err)
+	}
+	return subs, total, nil
+}
+
+// SubscriptionDetail 订阅详情（周期历史 + 事件时间线 + 当前授信余额）。
+type SubscriptionDetail struct {
+	Subscription *domain.Subscription
+	Plan         *domain.SubscriptionPlan
+	Cycles       []*domain.SubscriptionCycle
+	Events       []*domain.SubscriptionEvent
+	// Grant 当前未收口周期的授信行（nil = 没有未收口周期，或该周期是 0 额周期）。
+	Grant *domain.TempBalance
+}
+
+// GetSubscription 订阅详情。`Grant` 取「最近未收口周期」的授信行——它才是用户此刻
+// 还能花的订阅额度；已收口周期的 `unused_amount` 只是报表快照（设计 §6.1）。
+func (s *Service) GetSubscription(ctx context.Context, id int64) (*SubscriptionDetail, error) {
+	sub, err := s.store.GetSubscription(ctx, id)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	cycles, err := s.store.ListCycles(ctx, id)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	events, err := s.store.ListEvents(ctx, id, 0)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	detail := &SubscriptionDetail{Subscription: sub, Cycles: cycles, Events: events}
+	if plan, planErr := s.store.GetPlan(ctx, sub.PlanID); planErr == nil {
+		detail.Plan = plan
+	}
+	// 授信余额：只认未收口周期（周期行按 (cycle_index, segment) 升序，最后一个
+	// 未收口的即当前段）。
+	for i := len(cycles) - 1; i >= 0; i-- {
+		c := cycles[i]
+		if c.SettledAt != nil || c.GrantTempBalanceID == nil {
+			continue
+		}
+		grant, grantErr := s.store.GetTempBalance(ctx, *c.GrantTempBalanceID)
+		if grantErr != nil && !errors.Is(grantErr, repository.ErrNotFound) {
+			return nil, mapRepoErr(grantErr)
+		}
+		detail.Grant = grant
+		break
+	}
+	return detail, nil
+}
+
+// validSubscriptionStatus 状态词表校验（`subscriptions.status` 的五值）。
+func validSubscriptionStatus(st domain.SubscriptionStatus) bool {
+	switch st {
+	case domain.SubscriptionStatusPending, domain.SubscriptionStatusActive,
+		domain.SubscriptionStatusGrace, domain.SubscriptionStatusExpired,
+		domain.SubscriptionStatusCanceled:
+		return true
+	}
+	return false
+}
+
+// --- 用户面读 ---
+
+// ListUserSubscriptions 我的订阅（含历史与终态；新行在前）。
+// `subscription.enabled=false` ⇒ 503（用户面列表受总开关约束，spec §1 降级面）。
+func (s *Service) ListUserSubscriptions(ctx context.Context, userID int64) ([]*domain.Subscription, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("%w: missing user", ErrInvalidInput)
+	}
+	if !s.SubscriptionEnabled() {
+		return nil, fmt.Errorf("%w: %s", ErrFeatureDisabled, domain.SettingSubscriptionEnabled)
+	}
+	subs, err := s.store.ListUserSubscriptions(ctx, userID)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	return subs, nil
+}
+
+// GetUserActiveSubscription 我当前的活跃订阅（`pending/active/grace`）；没有 →
+// `(nil, nil)`。
+//
+// **不受** `subscription.enabled` 约束：控制台用它决定是否显示「订阅」入口，
+// 返回 503 会让页面在功能关闭时连"没有订阅"都表达不出来（与列表面的降级不同）。
+func (s *Service) GetUserActiveSubscription(ctx context.Context, userID int64) (*domain.Subscription, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("%w: missing user", ErrInvalidInput)
+	}
+	sub, err := s.store.GetActiveSubscriptionByUser(ctx, userID)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+	return sub, nil
+}
+
+// --- 状态派生 ---
+
+// currentSlot 返回**绝对槽号**的当前值（spec §4.3）：有周期行 ⇒ `max(cycle_index)`；
+// 无周期行 ⇒ 0。**不从 `started_at` 迭代**——条款变更（升级）后按锚点迭代会算出
+// 一个与已发放行无关的槽号，而 `(subscription_id, cycle_index, segment)` 是发放
+// 幂等闸门，槽号错 = 重复发放或永远发不出。
+func currentSlot(cycles []*domain.SubscriptionCycle) int {
+	slot := 0
+	for _, c := range cycles {
+		if c.CycleIndex > slot {
+			slot = c.CycleIndex
+		}
+	}
+	return slot
+}
+
+// nextIssueSlot 返回下一个要发放的槽号：无周期行 ⇒ 0；否则 `max(cycle_index)+1`。
+func nextIssueSlot(cycles []*domain.SubscriptionCycle) int {
+	slot := 0
+	for _, c := range cycles {
+		if c.CycleIndex+1 > slot {
+			slot = c.CycleIndex + 1
+		}
+	}
+	return slot
+}
+
+// nextBoundary 返回当前周期之后的下一个边界 `B_{k+2}`：从
+// `subscriptions.period_end`（= `B_{k+1}`）+ **当前条款**推进一格（设计 §7.2
+// "换条款后网格重设原点"）。不迭代 `started_at`、不改 `anchor_day`。
+func (s *Service) nextBoundary(sub *domain.Subscription) (time.Time, error) {
+	return domain.AdvanceBoundary(sub.PeriodEnd, sub.PeriodKind, sub.PeriodCount, sub.AnchorDay, s.subLocation())
+}
+
+// cycleBoundary 返回槽号 `n` 的边界对 `(B_n, B_{n+1})`。
+//
+// 依据的**不变式**：`subscriptions.period_start/period_end` 恒等于
+// `B_m/B_{m+1}`，其中 `m = currentSlot(cycles)`（无周期行时 m = 0，列值就是
+// `B_0/B_1`——建行时就填好，与发放无关，设计 F3）。于是：
+//
+//	n == m      ⇒ (period_start, period_end)          // 首期：还没发过任何槽
+//	n == m + 1  ⇒ (period_end, nextBoundary)          // 续发：起点是上一期末
+//
+// 其它 n 是接线错误（`issueTx` 只被这四个调用点使用，且都传 m 或 m+1）。
+func (s *Service) cycleBoundary(sub *domain.Subscription, cycles []*domain.SubscriptionCycle, n int) (time.Time, time.Time, error) {
+	m := currentSlot(cycles)
+	switch {
+	case n == m:
+		return sub.PeriodStart, sub.PeriodEnd, nil
+	case n == m+1:
+		next, err := s.nextBoundary(sub)
+		if err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+		return sub.PeriodEnd, next, nil
+	}
+	return time.Time{}, time.Time{}, fmt.Errorf(
+		"%w: cycle slot %d out of range for subscription %d (current slot %d)",
+		domain.ErrInternal, n, sub.ID, m)
+}
+
+// recomputeStatusTx 由真值五元组派生状态并在需要时落库（设计 §7.1 的**第二处**写点，
+// spec §1.1 的 C1 修复）。
+//
+// **跳过 `source='purchase' AND status='pending'`**：那一类是「待支付」，由订单驱动，
+// 不由 `started_at` 派生（见文件头）。其余行一律按 `SubscriptionStatusOf` 落库。
+//
+// 返回落库后的状态（调用方据此判分支，**不要**再自己调 `SubscriptionStatusOf`——
+// 两处判定会分叉）。
+func (s *Service) recomputeStatusTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, now time.Time) (domain.SubscriptionStatus, error) {
+	if sub.Source == domain.SubscriptionSourcePurchase && sub.Status == domain.SubscriptionStatusPending {
+		return sub.Status, nil
+	}
+	st := domain.SubscriptionStatusOf(sub.StartedAt, sub.PeriodEnd, sub.AutoRenew,
+		sub.GraceDays, sub.CanceledAt, now)
+	if st == sub.Status {
+		return st, nil
+	}
+	if err := tx.UpdateSubscriptionStatus(ctx, sub.ID, st); err != nil {
+		return sub.Status, err
+	}
+	sub.Status = st
+	return st, nil
+}
+
+// --- 审计事件 ---
+
+// insertEventTx 写一条订阅事件（与状态迁移同事务；`detail` 只放非敏感值）。
+// `cycleIndex < 0` 表示不带槽号（NULL）。
+func (s *Service) insertEventTx(ctx context.Context, tx repository.TxStore, subID int64, cycleIndex int, action string, actor domain.SubscriptionActorKind, actorID int64, detail map[string]any) error {
+	e := &domain.SubscriptionEvent{
+		SubscriptionID: subID,
+		Action:         action,
+		ActorKind:      actor,
+		ActorID:        actorID,
+	}
+	if cycleIndex >= 0 {
+		n := cycleIndex
+		e.CycleIndex = &n
+	}
+	if len(detail) > 0 {
+		raw, err := json.Marshal(detail)
+		if err != nil {
+			return fmt.Errorf("%w: marshal subscription event detail: %w", domain.ErrInternal, err)
+		}
+		if len(raw) > subscriptionEventDetailMax {
+			return fmt.Errorf("%w: subscription event detail too large (%d bytes)", domain.ErrInternal, len(raw))
+		}
+		e.Detail = raw
+	}
+	return tx.InsertEvent(ctx, e)
+}
+
+// --- 后台开通（POST /admin/subscriptions） ---
+
+// AdminSubscriptionInput 后台开通入参（`starts_at` 是锚点，可过去/将来）。
+type AdminSubscriptionInput struct {
+	UserID    int64
+	PlanID    int64
+	StartsAt  time.Time
+	AutoRenew bool
+	ActorID   int64
+}
+
+// CreateSubscription 后台开通订阅（`source='admin'`、**免单**、无订单，spec §1）。
+//
+// 两条建行路径（将来挂起 / 立即开通）共用同一份时间真值：
+// `anchor_day = day(started_at in subLoc)`、`period_start = B_0 = started_at`、
+// `period_end = B_1 = AdvanceBoundary(started_at, 条款, subLoc)`——**边界只由
+// `started_at` 决定，与发放时机无关**（设计 F3）。
+//
+//   - `starts_at > now` ⇒ 只建行（`pending`），E 的 sweep 到点发放；
+//   - 否则 ⇒ 同事务立即 `issue(n=0, segment=0, orderID=nil, charged=0)`。
+//     若首期已整期过去/折算不足 ⇒ `cycle_skipped` 事件，行保持派生状态（终态）。
+//
+// **不受** `subscription.enabled` 约束（管理员面，spec §1 降级面）。
+func (s *Service) CreateSubscription(ctx context.Context, in AdminSubscriptionInput) (*domain.Subscription, error) {
+	if in.UserID <= 0 {
+		return nil, fmt.Errorf("%w: missing user", ErrInvalidInput)
+	}
+	plan, err := s.store.GetPlan(ctx, in.PlanID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, fmt.Errorf("%w: plan %d", ErrPlanUnavailable, in.PlanID)
+		}
+		return nil, mapRepoErr(err)
+	}
+	if plan.DeletedAt != nil {
+		return nil, fmt.Errorf("%w: plan %d is deleted", ErrPlanUnavailable, in.PlanID)
+	}
+	if err := validateSubscriptionTerms(plan.PeriodKind, plan.PeriodCount, plan.Price,
+		plan.Allowance, plan.ConcurrencyFloor, plan.GraceDays); err != nil {
+		return nil, err
+	}
+	now := s.subscriptionNow()
+	startedAt := now
+	if !in.StartsAt.IsZero() {
+		startedAt = in.StartsAt.UTC()
+	}
+	anchorDay := startedAt.In(s.subLocation()).Day()
+	boundaryEnd, err := domain.AdvanceBoundary(startedAt, plan.PeriodKind, plan.PeriodCount, anchorDay, s.subLocation())
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	status := domain.SubscriptionStatusOf(startedAt, boundaryEnd, in.AutoRenew, plan.GraceDays, nil, now)
+
+	var out *domain.Subscription
+	err = s.withSubscriptionWriteRetry(ctx, func() error {
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			sub, err := tx.CreateSubscription(ctx, &domain.Subscription{
+				UserID: in.UserID, PlanID: plan.ID,
+				PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+				Price: plan.Price, Allowance: plan.Allowance, GroupID: plan.GroupID,
+				ConcurrencyFloor: plan.ConcurrencyFloor, GraceDays: plan.GraceDays,
+				Status: status, Source: domain.SubscriptionSourceAdmin,
+				StartedAt: startedAt, PeriodStart: startedAt, PeriodEnd: boundaryEnd,
+				AnchorDay: anchorDay, AutoRenew: in.AutoRenew,
+			})
+			if err != nil {
+				return err
+			}
+			if err := s.insertEventTx(ctx, tx, sub.ID, -1,
+				domain.SubscriptionEventAdminGrantNoOrder, domain.SubscriptionActorAdmin,
+				in.ActorID, map[string]any{
+					"plan_id": plan.ID, "starts_at": startedAt.Format(time.RFC3339),
+					"free": true,
+				}); err != nil {
+				return err
+			}
+			if !startedAt.After(now) {
+				if _, err := s.issueTx(ctx, tx, sub, 0, 0, nil, 0,
+					domain.SubscriptionActorAdmin, in.ActorID, now); err != nil {
+					return err
+				}
+			}
+			out = sub
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, mapSubscriptionWriteErr(err)
+	}
+	s.publish(ctx, notify.Change{Users: true})
+	s.subInfo("subscription: admin grant", logx.String("lane", "grant"),
+		logx.Int64("subscription_id", out.ID), logx.Int64("plan_id", out.PlanID),
+		logx.Int64("user_id", out.UserID), logx.String("status", string(out.Status)))
+	return out, nil
+}
+
+// PatchSubscriptionTerms 改**条款**（影响后续每期；设计 §7.5「条款变更 vs 本期覆盖」
+// 的上半句）。
+//
+// 语义边界（必须与 `PatchSubscriptionCycle` 分清）：
+//   - 本方法只写 `subscriptions` 的七列条款；**不改**当前周期行、**不改**授信行；
+//   - 因此下一期按新条款重新发放（自动回到套餐值），本期不受影响；
+//   - **不校验降级**（管理员显式动作，spec §1 明写；降级拒绝只属于用户的
+//     `ChangeSubscription`）。
+func (s *Service) PatchSubscriptionTerms(ctx context.Context, subID int64, in SubscriptionTermsInput, actorID int64) (*domain.Subscription, error) {
+	if err := validateSubscriptionTerms(in.PeriodKind, in.PeriodCount, in.Price,
+		in.Allowance, in.ConcurrencyFloor, in.GraceDays); err != nil {
+		return nil, err
+	}
+	var out *domain.Subscription
+	err := s.withSubscriptionWriteRetry(ctx, func() error {
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
+			if err != nil {
+				return err
+			}
+			sub.PeriodKind, sub.PeriodCount = in.PeriodKind, in.PeriodCount
+			sub.Price, sub.Allowance = in.Price, in.Allowance
+			sub.GroupID, sub.ConcurrencyFloor, sub.GraceDays = in.GroupID, in.ConcurrencyFloor, in.GraceDays
+			if err := tx.UpdateSubscriptionTerms(ctx, sub); err != nil {
+				return err
+			}
+			if err := s.insertEventTx(ctx, tx, sub.ID, -1, domain.SubscriptionEventCycleOverride,
+				domain.SubscriptionActorAdmin, actorID, map[string]any{
+					"scope": "terms", "price": in.Price, "allowance": in.Allowance,
+					"period_kind": in.PeriodKind, "period_count": in.PeriodCount,
+				}); err != nil {
+				return err
+			}
+			out = sub
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, mapSubscriptionWriteErr(err)
+	}
+	s.publish(ctx, notify.Change{Users: true})
+	s.subInfo("subscription: terms patched", logx.String("lane", "grant"),
+		logx.Int64("subscription_id", out.ID), logx.Int64("price", out.Price),
+		logx.Int64("allowance", out.Allowance))
+	return out, nil
+}
+
+// PatchSubscriptionCycle 改**本期**额度（`granted_amount` + 授信行金额；设计 §7.5
+// 「条款变更 vs 本期覆盖」的下半句）。
+//
+// 前置（spec §1）：
+//   - 目标周期必须 `settled_at IS NULL`（已收口 ⇒ 409）；
+//   - `grant_temp_balance_id IS NULL`（0 额周期，无授信行可调）⇒ 409。
+//
+// `delta = newGranted - oldGranted`，新授信金额 = `GREATEST(0, 锁读值 + delta)`
+// ——**调小不追缴**（额度是上限语义，已用照实结算）、**不倒扣**（不为负）。
+// 不改条款 ⇒ 下一期按 `allowance` 重新发放（自动回到套餐值）。
+func (s *Service) PatchSubscriptionCycle(ctx context.Context, subID int64, cycleIndex int, granted int64, actorID int64) (*domain.SubscriptionCycle, error) {
+	if granted < 0 || granted > subscriptionAmountMax {
+		return nil, fmt.Errorf("%w: granted_amount %d", ErrInvalidInput, granted)
+	}
+	var out *domain.SubscriptionCycle
+	err := s.withSubscriptionWriteRetry(ctx, func() error {
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			if _, err := tx.GetSubscriptionForUpdate(ctx, subID); err != nil {
+				return err
+			}
+			// 锁序：先周期行（GetOpenCycleForUpdate = FOR UPDATE），再授信行。
+			cycle, err := s.lockOpenCycle(ctx, tx, subID)
+			if err != nil {
+				return err
+			}
+			if cycle == nil || cycle.CycleIndex != cycleIndex {
+				return fmt.Errorf("%w: subscription %d has no open cycle at index %d",
+					ErrConflict, subID, cycleIndex)
+			}
+			if cycle.GrantTempBalanceID == nil {
+				return fmt.Errorf("%w: cycle %d has no grant to override",
+					ErrConflict, cycle.CycleIndex)
+			}
+			amount, err := tx.LockTempBalanceAmount(ctx, *cycle.GrantTempBalanceID)
+			if err != nil {
+				return err
+			}
+			delta := granted - cycle.GrantedAmount
+			next := amount + delta
+			if next < 0 {
+				next = 0
+			}
+			if err := tx.SetTempBalanceAmount(ctx, *cycle.GrantTempBalanceID, next); err != nil {
+				return err
+			}
+			if err := tx.UpdateCycleGranted(ctx, cycle.ID, granted); err != nil {
+				return err
+			}
+			if err := s.insertEventTx(ctx, tx, subID, cycle.CycleIndex,
+				domain.SubscriptionEventCycleOverride, domain.SubscriptionActorAdmin, actorID,
+				map[string]any{
+					"scope": "cycle", "cycle_index": cycle.CycleIndex,
+					"old_granted": cycle.GrantedAmount, "new_granted": granted,
+					"old_amount": amount, "new_amount": next,
+				}); err != nil {
+				return err
+			}
+			cycle.GrantedAmount = granted
+			out = cycle
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, mapSubscriptionWriteErr(err)
+	}
+	s.publish(ctx, notify.Change{Users: true})
+	s.subInfo("subscription: cycle overridden", logx.String("lane", "grant"),
+		logx.Int64("subscription_id", subID), logx.Int("cycle_index", out.CycleIndex),
+		logx.Int64("grant_units", out.GrantedAmount))
+	return out, nil
+}
+
+// GrantSubscriptionCycle 补发一个周期（`POST /admin/subscriptions/{id}/grant`，spec §1）：
+//
+//	仅 `period_end <= now`（否则 409）→ n = nextIssueSlot → 先收口 index==n-1 的
+//	未收口行（收口点唯一：下一周期发放前）→ issue(n, segment=0, orderID=nil, charged=0)。
+//
+// 幂等：该槽已发放 ⇒ `IssueOutcomeAlready` + 既存周期行（唯一键是闸门，不是错误）。
+func (s *Service) GrantSubscriptionCycle(ctx context.Context, subID int64, actorID int64) (IssueOutcome, *domain.SubscriptionCycle, error) {
+	now := s.subscriptionNow()
+	outcome := IssueOutcomeSkipped
+	var out *domain.SubscriptionCycle
+	err := s.withSubscriptionWriteRetry(ctx, func() error {
+		outcome, out = IssueOutcomeSkipped, nil
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
+			if err != nil {
+				return err
+			}
+			if sub.PeriodEnd.After(now) {
+				return fmt.Errorf("%w: subscription %d period ends at %s",
+					ErrConflict, subID, sub.PeriodEnd.Format(time.RFC3339))
+			}
+			if _, err := s.recomputeStatusTx(ctx, tx, sub, now); err != nil {
+				return err
+			}
+			cycles, err := tx.ListCycles(ctx, subID)
+			if err != nil {
+				return err
+			}
+			n := nextIssueSlot(cycles)
+			// 收口点唯一：下一周期发放前先收掉上一期（`expire`）。
+			open, err := s.lockOpenCycle(ctx, tx, subID)
+			if err != nil {
+				return err
+			}
+			if _, err := s.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); err != nil {
+				return err
+			}
+			outcome, err = s.issueTx(ctx, tx, sub, n, 0, nil, 0,
+				domain.SubscriptionActorAdmin, actorID, now)
+			if err != nil {
+				return err
+			}
+			// 三个结局里有两个会留下周期行（issued / already）：两者都回读同一行，
+			// 让调用方拿到「这一槽现在长什么样」。skipped 没有行，`out` 保持 nil。
+			if outcome != IssueOutcomeSkipped {
+				existing, getErr := tx.GetCycleForUpdate(ctx, subID, n, 0)
+				if getErr != nil {
+					return getErr
+				}
+				out = existing
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return IssueOutcomeSkipped, nil, mapSubscriptionWriteErr(err)
+	}
+	s.publish(ctx, notify.Change{Users: true})
+	s.subInfo("subscription: cycle granted", logx.String("lane", "grant"),
+		logx.Int64("subscription_id", subID), logx.String("outcome", string(outcome)))
+	return outcome, out, nil
+}
+
+// RevokeSubscription 吊销 / 立即终止（`/revoke`，也承载设计里的 `/cancel`——两者在
+// 设计 §7.5 是同一件事：仅收口、不追缴）。
+//
+// 顺序按**锁序**（不是 spec §1 的叙述顺序）：先 `closeCycle(current,'revoke')`
+// （周期行 → 授信行），再写 `canceled_at`（subscriptions 最后）。
+// `closeCycle` 的 revoke 分支把授信行零化——**不倒扣**（设计 D5：不产生负余额）。
+// **不扣余额、不追缴**已用成本。
+func (s *Service) RevokeSubscription(ctx context.Context, subID int64, actorID int64) (*domain.Subscription, error) {
+	now := s.subscriptionNow()
+	var out *domain.Subscription
+	err := s.withSubscriptionWriteRetry(ctx, func() error {
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
+			if err != nil {
+				return err
+			}
+			if _, err := s.recomputeStatusTx(ctx, tx, sub, now); err != nil {
+				return err
+			}
+			if sub.Status == domain.SubscriptionStatusCanceled {
+				out = sub // 幂等：已吊销 ⇒ 原样返回（事件不重复写）
+				return nil
+			}
+			open, err := s.lockOpenCycle(ctx, tx, subID)
+			if err != nil {
+				return err
+			}
+			if _, err := s.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonRevoke); err != nil {
+				return err
+			}
+			if err := tx.SetCanceledAt(ctx, sub.ID, now); err != nil {
+				return err
+			}
+			if err := s.insertEventTx(ctx, tx, sub.ID, -1,
+				domain.SubscriptionEventRevoked, domain.SubscriptionActorAdmin, actorID,
+				map[string]any{"reason": "admin_revoke"}); err != nil {
+				return err
+			}
+			sub.CanceledAt = &now
+			sub.Status = domain.SubscriptionStatusCanceled
+			out = sub
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, mapSubscriptionWriteErr(err)
+	}
+	s.publish(ctx, notify.Change{Users: true})
+	s.subInfo("subscription: revoked", logx.String("lane", "revoke"),
+		logx.Int64("subscription_id", subID))
+	return out, nil
+}
+
+// SetSubscriptionAutoRenew 用户「续订 / 不再续订」（`auto_renew`）。
+//
+// 只能改**自己的**、**非终态**的订阅（spec §1）：`sub.UserID != userID` ⇒ 404
+// （刻意用 NotFound 而不是 Forbidden——不暴露"别人的订阅存在"这个事实，与
+// `internal/auth/org.go:143` 的 404 防存在性 Oracle 同一纪律）。
+// 关掉开关**不改**当前周期（期末自然 `expired`，不白拿 `grace_days`）。
+func (s *Service) SetSubscriptionAutoRenew(ctx context.Context, userID, subID int64, enabled bool) (*domain.Subscription, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("%w: missing user", ErrInvalidInput)
+	}
+	now := s.subscriptionNow()
+	var out *domain.Subscription
+	err := s.withSubscriptionWriteRetry(ctx, func() error {
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
+			if err != nil {
+				return err
+			}
+			if sub.UserID != userID {
+				return fmt.Errorf("%w: subscription id=%d", repository.ErrNotFound, subID)
+			}
+			st, err := s.recomputeStatusTx(ctx, tx, sub, now)
+			if err != nil {
+				return err
+			}
+			switch st {
+			case domain.SubscriptionStatusExpired, domain.SubscriptionStatusCanceled:
+				return fmt.Errorf("%w: subscription %d is %s", ErrSubscriptionInactive, subID, st)
+			}
+			if err := tx.SetAutoRenew(ctx, sub.ID, enabled); err != nil {
+				return err
+			}
+			action := domain.SubscriptionEventAutoRenewOff
+			if enabled {
+				action = domain.SubscriptionEventAutoRenewOn
+			}
+			if err := s.insertEventTx(ctx, tx, sub.ID, -1, action,
+				domain.SubscriptionActorUser, userID, nil); err != nil {
+				return err
+			}
+			sub.AutoRenew = enabled
+			out = sub
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, mapSubscriptionWriteErr(err)
+	}
+	s.publish(ctx, notify.Change{Users: true})
+	s.subInfo("subscription: auto renew", logx.Int64("subscription_id", subID),
+		logx.Bool("auto_renew", enabled))
+	return out, nil
+}
+
+// --- checkout（用户面下单） ---
+
+// SubscriptionCheckoutInput 下单入参（`pay_type` 走既有选路，与充值单同一入口）。
+type SubscriptionCheckoutInput struct {
+	PlanID  int64
+	PayType string
+}
+
+// CheckoutResult 订阅下单结果（= `CreateOrderResult` 同形 + `subscription_id`）。
+type CheckoutResult struct {
+	Order          *domain.Order
+	PayURL         string
+	SubscriptionID int64
+}
+
+// ceilCents 把金额单位换算成 USD **分**（向上取整）：渠道金额与上限判据都按分。
+// `price` 上界 1e16 单位、`MoneyUnitsPerCent` = 1e7 ⇒ 加法不溢出。
+func ceilCents(units int64) int64 {
+	if units <= 0 {
+		return 0
+	}
+	return (units + domain.MoneyUnitsPerCent - 1) / domain.MoneyUnitsPerCent
+}
+
+// CheckoutSubscription 用户下单（`POST /api/user/subscriptions/checkout`，spec §1）。
+//
+// 单事务建 **pending 订阅行 + 订阅订单**（v13 注 1：`orders` 没有条款快照列，回调时
+// 无法安全重建条款 ⇒ 必须在 checkout 时刻按 D6 锁价）：
+//
+//	① 总开关（否则 503）→ ② 套餐可用性（404）→ ③ 金额上界/报价（400）
+//	→ ④ 事务：清理陈旧 pending → recomputeStatus → 有活跃 ⇒ 409
+//	   → 建 pending 订阅行 + 订单 → ⑤ buildPayURL（失败 ⇒ 关单 + canceled + 事件）
+//	→ ⑥ publish{Users:true}
+//
+// 并发双开的兜底是 `subscriptions_one_active_user`（pending 在索引里）+
+// `orders.out_trade_no` UNIQUE + 单事务——**不**依赖 orders 的部分唯一（那两条在
+// `0024`，本切片不做）。
+func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in SubscriptionCheckoutInput) (*CheckoutResult, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("%w: missing user", ErrInvalidInput)
+	}
+	if !s.SubscriptionEnabled() {
+		return nil, fmt.Errorf("%w: %s", ErrFeatureDisabled, domain.SettingSubscriptionEnabled)
+	}
+	plan, planErr := s.store.GetPlan(ctx, in.PlanID)
+	if planErr == nil && (plan.DeletedAt != nil || !plan.Enabled) {
+		planErr = repository.ErrNotFound
+	}
+	if planErr != nil {
+		if !errors.Is(planErr, repository.ErrNotFound) {
+			return nil, mapRepoErr(planErr)
+		}
+		return nil, fmt.Errorf("%w: plan %d", ErrPlanUnavailable, in.PlanID)
+	}
+	if plan.Price <= 0 {
+		return nil, fmt.Errorf("%w: plan %d price must be positive", ErrInvalidInput, plan.ID)
+	}
+	if err := validateSubscriptionTerms(plan.PeriodKind, plan.PeriodCount, plan.Price,
+		plan.Allowance, plan.ConcurrencyFloor, plan.GraceDays); err != nil {
+		return nil, err
+	}
+	// 渠道报价：`usdCents = ceil(price / MoneyUnitsPerCent)`，再复用充值单同一套
+	// 上限判据（F46）——超限是 400，而不是让 resolveChannel 过滤成 503。
+	usdCents := ceilCents(plan.Price)
+	resolved, err := s.resolveChannel(ctx, in.PayType, usdCents)
+	if err != nil {
+		if errors.Is(err, domain.ErrUnknownPayType) {
+			return nil, fmt.Errorf("%w: unknown pay_type %q", ErrInvalidInput, in.PayType)
+		}
+		if errors.Is(err, domain.ErrNoEligibleAccount) {
+			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		return nil, err
+	}
+	ch := resolved.Channel
+	maxUSD := effectiveMaxUSD(ch.MaxUSD, ch.RateMicro)
+	if maxUSD <= 0 || amountExceedsMaxUSD(usdCents, maxUSD) {
+		return nil, fmt.Errorf("%w: subscription price exceeds the channel representable range (max %d USD)",
+			ErrInvalidInput, maxUSD)
+	}
+	payMinor, err := quotePayMinor(plan.Price, ch.RateMicro)
+	if err != nil {
+		return nil, fmt.Errorf("%w: price %d under rate %d", ErrInvalidInput, plan.Price, ch.RateMicro)
+	}
+	if payMinor < 1 {
+		return nil, fmt.Errorf("%w: pay amount rounds down to 0 (B4)", ErrInvalidInput)
+	}
+	// 回调基址缺失在**建行前**判 503：一次配置错误不该在库里留下 pending 行与订单。
+	if s.notifyBaseURL() == "" {
+		return nil, fmt.Errorf("%w: %s", ErrUnavailable, domain.SettingNotifyBaseURL)
+	}
+
+	now := s.subscriptionNow()
+	ttl := s.settingIntOr(domain.SettingOrderTTLMinutes, 30)
+	if ttl <= 0 {
+		ttl = 30
+	}
+	anchorDay := now.In(s.subLocation()).Day()
+	boundaryEnd, err := domain.AdvanceBoundary(now, plan.PeriodKind, plan.PeriodCount, anchorDay, s.subLocation())
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	outTradeNo, err := randomOrderNo(now)
+	if err != nil {
+		return nil, fmt.Errorf("%w: generate out_trade_no: %w", domain.ErrInternal, err)
+	}
+
+	// 订阅单的槽位快照：checkout 恒写 0/0（首期），履约按 meta 取用。
+	firstSlot, firstSegment := 0, 0
+	var (
+		createdSub *domain.Subscription
+		createdOrd *domain.Order
+	)
+	err = s.withSubscriptionWriteRetry(ctx, func() error {
+		createdSub, createdOrd = nil, nil
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			// ① 清理陈旧 pending 行（spec §1.1）：先收敛该用户已存的活跃行。
+			active, lockErr := tx.GetActiveSubscriptionForUserForUpdate(ctx, userID)
+			if lockErr != nil {
+				return lockErr
+			}
+			if active != nil {
+				st, recErr := s.recomputeStatusTx(ctx, tx, active, now)
+				if recErr != nil {
+					return recErr
+				}
+				if st == domain.SubscriptionStatusPending &&
+					active.Source == domain.SubscriptionSourcePurchase {
+					// purchase-pending = 待支付：只有在**还有有效 pending 订单**时才算
+					// 占用名额。谓词与 spec §1.1 的清理 SQL 同源
+					// （`kind='subscription' AND status='pending' AND expires_at > now()`）。
+					pend, ordErr := tx.GetPendingOrderBySubscription(ctx, active.ID)
+					if ordErr != nil {
+						return ordErr
+					}
+					if pend == nil || !pend.ExpiresAt.After(now) {
+						if err := tx.SetCanceledAt(ctx, active.ID, now); err != nil {
+							return err
+						}
+						if err := s.insertEventTx(ctx, tx, active.ID, -1,
+							domain.SubscriptionEventCheckoutAbandoned,
+							domain.SubscriptionActorUser, userID,
+							map[string]any{"reason": "stale_pending_order"}); err != nil {
+							return err
+						}
+						active.Status = domain.SubscriptionStatusCanceled
+					}
+				}
+				if active.Status == domain.SubscriptionStatusPending ||
+					active.Status == domain.SubscriptionStatusActive ||
+					active.Status == domain.SubscriptionStatusGrace {
+					return fmt.Errorf("%w: user %d has subscription %d (%s)",
+						ErrSubscriptionExists, userID, active.ID, active.Status)
+				}
+			}
+			// ② 预建 pending 订阅行（条款 = plan 当前值 = D6 锁价；锚点 = checkout 时刻）。
+			sub, err := tx.CreateSubscription(ctx, &domain.Subscription{
+				UserID: userID, PlanID: plan.ID,
+				PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+				Price: plan.Price, Allowance: plan.Allowance, GroupID: plan.GroupID,
+				ConcurrencyFloor: plan.ConcurrencyFloor, GraceDays: plan.GraceDays,
+				Status: domain.SubscriptionStatusPending, Source: domain.SubscriptionSourcePurchase,
+				StartedAt: now, PeriodStart: now, PeriodEnd: boundaryEnd,
+				AnchorDay: anchorDay, AutoRenew: false,
+			})
+			if err != nil {
+				return err
+			}
+			// ③ 同一事务建订单（status/created_at/expires_at 一并落库）。
+			ord, err := tx.CreateSubscriptionOrder(ctx, &domain.Order{
+				OutTradeNo: outTradeNo, UserID: userID,
+				Provider: resolved.Provider, AccountKey: resolved.AccountKey,
+				Status: domain.OrderStatusPending, CreditMilli: plan.Price, PayMinor: payMinor,
+				Currency: ch.Currency, RateMicro: ch.RateMicro, PayType: ch.PayType,
+				CreatedAt: now, ExpiresAt: now.Add(time.Duration(ttl) * time.Minute),
+				Kind: domain.OrderKindSubscription, SubscriptionID: &sub.ID,
+				CycleIndex: &firstSlot, Segment: &firstSegment,
+			})
+			if err != nil {
+				return err
+			}
+			createdSub, createdOrd = sub, ord
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, mapSubscriptionWriteErr(err)
+	}
+	// ④ 签支付 URL（用选路时那份 cfg：TOCTOU 下账户随后改动不影响本单）。
+	payURL, err := s.buildPayURL(createdOrd, resolved.Config)
+	if err != nil {
+		s.abandonCheckout(ctx, createdSub, createdOrd, now)
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	s.publish(ctx, notify.Change{Users: true})
+	s.subInfo("subscription: checkout", logx.String("lane", "checkout"),
+		logx.Int64("subscription_id", createdSub.ID), logx.Int64("plan_id", plan.ID),
+		logx.Int64("user_id", userID), logx.Int64("charged_units", plan.Price))
+	return &CheckoutResult{Order: createdOrd, PayURL: payURL, SubscriptionID: createdSub.ID}, nil
+}
+
+// abandonCheckout 签 URL 失败后的收尾（spec §1）：关单 + pending 行 `canceled`
+// + 事件 `checkout_payurl_failed`。
+//
+// **独立事务**：主事务已经提交（订单与 pending 行都在库里），失败在这里补偿；
+// 补偿本身再失败只记 Error 日志——DB 里留一张 pending 单 + 一行 pending 订阅行
+// 是"可自愈"的形态（checkout 的弃单清理会在下一次下单时收掉它）。
+func (s *Service) abandonCheckout(ctx context.Context, sub *domain.Subscription, ord *domain.Order, now time.Time) {
+	reason := domain.OrderFailReasonInternal
+	if err := s.closeOrderAfterPayURLFailure(ctx, ord.ID, &reason); err != nil {
+		s.subWarn("subscription: close order after pay url failure",
+			logx.String("out_trade_no", ord.OutTradeNo), logx.Error(err))
+	}
+	err := s.store.WithTx(ctx, func(tx repository.TxStore) error {
+		if err := tx.SetCanceledAt(ctx, sub.ID, now); err != nil {
+			return err
+		}
+		return s.insertEventTx(ctx, tx, sub.ID, -1,
+			domain.SubscriptionEventCheckoutPayURLFailed, domain.SubscriptionActorUser,
+			sub.UserID, map[string]any{"out_trade_no": ord.OutTradeNo})
+	})
+	if err != nil {
+		s.subWarn("subscription: cancel pending row after pay url failure",
+			logx.Int64("subscription_id", sub.ID), logx.Error(err))
+	}
+	s.publish(ctx, notify.Change{Users: true})
+}
+
+// --- 升级（`/change`，通过 / 立即生效 / 只能升不能降） ---
+
+// ChangeSubscription 管理员或用户把订阅升级到另一个套餐（设计 §7.5 D3；spec §1
+// 「升级」段的逐条口径）。**只允许升级**：降级一律 400（`ErrDowngradeNotAllowed`）。
+//
+// 事务步骤严格按锁序（`cycles → temp_balances → users → subscriptions`）：
+//
+//	① 锁订阅行 → ② recomputeStatus（前置：必须 active 且 `period_start <= now <
+//	period_end`，否则 409——防"零元升级"） → ③ 降级判据（128 位交叉相乘）
+//	→ ④ `bp = RemainingRatioBP(period_start, period_end, now)`
+//	→ ⑤ `应发 = GrantedUnits(newAllowance, bp)`
+//	→ ⑥ `应收 = CeilUnitsByRatio(newPrice, period_end−now, period_end−period_start)`
+//	   （**精确 ceil**；按 bp 算会少收）
+//	→ ⑦ `closeCycle(cur,'upgrade')` → 折抵 = min(unused, 应收)
+//	→ ⑧ 旧授信零化 → ⑨ 条件扣实收（不足 ⇒ 400，整事务回滚）
+//	→ ⑩ 建 `status='paid'` 内部订单（现金流唯一口径）
+//	→ ⑪ 同槽 `segment+1` 新周期行 + `UpdateCycleUpgrade` 一次写齐
+//	→ ⑫ 条款整体替换（**不改时间真值**：`period_start/period_end` 仍是
+//	   `B_n/B_{n+1}`，`started_at/anchor_day` 不变）。
+//
+// 「网格原点重设」只作用于**下一周期**：`nextBoundary` 从 `subscriptions.period_end`
+// + 新条款推进一格，因此 `B_{n+1}` 之后的边界按新条款走，当前周期不被重写。
+func (s *Service) ChangeSubscription(ctx context.Context, subID, planID, actorID int64) (*domain.Subscription, error) {
+	now := s.subscriptionNow()
+	target, err := s.store.GetPlan(ctx, planID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, fmt.Errorf("%w: plan %d", ErrPlanUnavailable, planID)
+		}
+		return nil, mapRepoErr(err)
+	}
+	if target.DeletedAt != nil || !target.Enabled {
+		return nil, fmt.Errorf("%w: plan %d", ErrPlanUnavailable, planID)
+	}
+	if err := validateSubscriptionTerms(target.PeriodKind, target.PeriodCount, target.Price,
+		target.Allowance, target.ConcurrencyFloor, target.GraceDays); err != nil {
+		return nil, err
+	}
+	if target.Price <= 0 {
+		return nil, fmt.Errorf("%w: plan %d price must be positive", ErrInvalidInput, planID)
+	}
+
+	var out *domain.Subscription
+	err = s.withSubscriptionWriteRetry(ctx, func() error {
+		out = nil
+		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
+			if err != nil {
+				return err
+			}
+			// ② 前置：收敛状态后必须 active 且落在当前周期内（否则 409）。
+			st, err := s.recomputeStatusTx(ctx, tx, sub, now)
+			if err != nil {
+				return err
+			}
+			if st != domain.SubscriptionStatusActive ||
+				now.Before(sub.PeriodStart) || !now.Before(sub.PeriodEnd) {
+				return fmt.Errorf("%w: subscription %d is %s outside [%s, %s)",
+					ErrSubscriptionInactive, subID, st,
+					sub.PeriodStart.Format(time.RFC3339), sub.PeriodEnd.Format(time.RFC3339))
+			}
+			// ③ 降级判据：归一化日价必须严格增大（128 位交叉相乘，禁整数除后比）。
+			if domain.DowngradeNotAllowed(sub.Price, sub.PeriodKind, sub.PeriodCount,
+				target.Price, target.PeriodKind, target.PeriodCount) {
+				return fmt.Errorf("%w: daily rate of plan %d does not exceed plan %d",
+					ErrDowngradeNotAllowed, target.ID, sub.PlanID)
+			}
+			// ④ 剩余比例（分母用 subscriptions.period_start/period_end 名义口径）。
+			bp := domain.RemainingRatioBP(sub.PeriodStart, sub.PeriodEnd, now)
+			// ⑤ 应发：与存储的 bp 自洽（误差 ≤1 单位）。
+			granted := domain.GrantedUnits(target.Allowance, bp)
+			// ⑥ 应收：精确 ceil（不用 bp，否则按 floor 少收）。
+			due := domain.CeilUnitsByRatio(target.Price,
+				int64(sub.PeriodEnd.Sub(now)), int64(sub.PeriodEnd.Sub(sub.PeriodStart)))
+			// ⑦ 收口当前段（锁序第一步）。
+			cur, err := s.lockOpenCycle(ctx, tx, subID)
+			if err != nil {
+				return err
+			}
+			if cur == nil {
+				return fmt.Errorf("%w: subscription %d has no open cycle", ErrSubscriptionInactive, subID)
+			}
+			settlement, err := s.closeCycleTx(ctx, tx, cur, domain.SubscriptionCloseReasonUpgrade)
+			if err != nil {
+				return err
+			}
+			discount := settlement.Unused
+			if discount > due {
+				discount = due
+			}
+			charged := due - discount
+			// ⑧ 旧授信作废（`amount=0` 且 `expires_at=now`：权益立即终止）。
+			if cur.GrantTempBalanceID != nil {
+				if err := tx.ZeroTempBalance(ctx, *cur.GrantTempBalanceID); err != nil {
+					return err
+				}
+			}
+			// ⑨ 条件扣实收（锁序第三步 users）。余额不足 ⇒ 400 且整事务回滚
+			//（条款不变、旧授信不作废、周期不收口）。
+			if charged > 0 {
+				balanceAfter, ok, err := tx.DebitUserBalanceIfEnough(ctx, sub.UserID, charged)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return fmt.Errorf("%w: user %d needs %d units", ErrInsufficientBalance, sub.UserID, charged)
+				}
+				note := fmt.Sprintf("subscription #%d upgrade to plan #%d", sub.ID, target.ID)
+				if err := tx.CreateBalanceLog(ctx, &domain.BalanceLog{
+					UserID: sub.UserID, Amount: -charged, BalanceAfter: balanceAfter,
+					Source: domain.BalanceSourceSubscriptionCharge, OperatorID: actorID,
+					Note: &note,
+				}); err != nil {
+					return err
+				}
+			}
+			// ⑩ 内部 paid 订单（余额支付是同步的，直接 paid；§12 现金流唯一口径）。
+			outTradeNo, err := randomOrderNo(now)
+			if err != nil {
+				return fmt.Errorf("%w: generate out_trade_no: %w", domain.ErrInternal, err)
+			}
+			slot, segment := cur.CycleIndex, cur.Segment+1
+			paidAt := now
+			ord, err := tx.CreateSubscriptionOrder(ctx, &domain.Order{
+				OutTradeNo: outTradeNo, UserID: sub.UserID,
+				Provider: domain.ProviderName("balance"), AccountKey: "",
+				Status: domain.OrderStatusPaid, CreditMilli: charged,
+				PayMinor: charged / domain.MoneyUnitsPerCent, Currency: "USD",
+				RateMicro: 1_000_000, PayType: "balance", CreatedAt: now, PaidAt: &paidAt,
+				ExpiresAt: now, Kind: domain.OrderKindSubscription,
+				SubscriptionID: &sub.ID, CycleIndex: &slot, Segment: &segment,
+			})
+			if err != nil {
+				return err
+			}
+			// ⑪ 新周期行：同槽、`segment+1`（不能覆盖旧行——唯一键是发放幂等闸门）。
+			cycleID, inserted, err := tx.InsertCycle(ctx, &domain.SubscriptionCycle{
+				SubscriptionID: sub.ID, CycleIndex: slot, Segment: segment,
+				PlanID: target.ID, PeriodKind: target.PeriodKind, PeriodCount: target.PeriodCount,
+				Price: target.Price, Allowance: target.Allowance, GroupID: target.GroupID,
+				ConcurrencyFloor: target.ConcurrencyFloor, GraceDays: target.GraceDays,
+				PeriodStart: now, PeriodEnd: sub.PeriodEnd, OrderID: &ord.ID,
+			})
+			if err != nil {
+				return err
+			}
+			if !inserted {
+				return fmt.Errorf("%w: subscription %d slot %d segment %d already issued",
+					ErrConflict, subID, slot, segment)
+			}
+			var tempID *int64
+			if granted > 0 {
+				note := fmt.Sprintf("sub:%d:%d:%d", sub.ID, slot, segment)
+				id, err := tx.CreateTempBalanceReturningID(ctx, sub.UserID, granted, &sub.PeriodEnd, &note)
+				if err != nil {
+					return err
+				}
+				tempID = &id
+			}
+			changeKind := string(domain.SubscriptionChangeUpgrade)
+			if err := tx.UpdateCycleUpgrade(ctx, cycleID, changeKind, bp, granted,
+				discount, charged, tempID, &ord.ID); err != nil {
+				return err
+			}
+			// ⑫ 条款整体替换（**时间真值不动**：period_start/period_end 仍是
+			// B_n/B_{n+1}，started_at/anchor_day 不变）。
+			sub.PlanID = target.ID
+			sub.PeriodKind, sub.PeriodCount = target.PeriodKind, target.PeriodCount
+			sub.Price, sub.Allowance = target.Price, target.Allowance
+			sub.GroupID = target.GroupID
+			sub.ConcurrencyFloor, sub.GraceDays = target.ConcurrencyFloor, target.GraceDays
+			if err := tx.UpdateSubscriptionTerms(ctx, sub); err != nil {
+				return err
+			}
+			if err := s.insertEventTx(ctx, tx, sub.ID, slot,
+				domain.SubscriptionEventCycleOverride, domain.SubscriptionActorAdmin, actorID,
+				map[string]any{
+					"scope": "upgrade", "plan_id": target.ID, "cycle_index": slot,
+					"segment": segment, "proration_bp": bp, "granted_units": granted,
+					"due_units": due, "credit_discount": discount, "charged_units": charged,
+				}); err != nil {
+				return err
+			}
+			out = sub
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, mapSubscriptionWriteErr(err)
+	}
+	// 余额已变更 ⇒ 本地 auth + 余额快照刷新，再广播其余实例（照 user.go 的先例）。
+	s.inv.Users()
+	s.publish(ctx, notify.Change{Users: true})
+	s.subInfo("subscription: upgraded", logx.String("lane", "upgrade"),
+		logx.Int64("subscription_id", out.ID), logx.Int64("plan_id", out.PlanID),
+		logx.Int64("charged_units", 0))
+	return out, nil
+}

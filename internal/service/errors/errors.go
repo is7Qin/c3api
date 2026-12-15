@@ -52,7 +52,33 @@ var (
 	// ErrCaptchaUnavailable 人机验证不可判定（配置不全/provider 未注册/上游或
 	// store 故障）→ 503。所有不可用路径的响应体必须**字节相同**（AC-6）。
 	ErrCaptchaUnavailable = errors.New("service: captcha unavailable")
+
+	// --- 订阅制（任务 spec `subscription-service` §4.1）---
+	//
+	// 六条哨兵**全部 Unwrap 到既有已映射哨兵**（`httpface` 的 400/404/409/503 映射
+	// 一条不改，HTTP 状态由 D2b 决定）：独立哨兵的意义是让 service/测试能精确判定
+	// 失败原因，而不是把「余额不足」伪装成「参数非法」。
+	//
+	// 为什么用 `subscriptionError` 而不是六个 `errors.New`：干净文案要面向客户端
+	// （不能带内部 "service: " 前缀），同时又必须 `errors.Is(err, ErrInvalidInput)`
+	// 成立——这正是 `ErrEmailExists` 的形态（`Unwrap → ErrConflict`），这里把它参数化。
+	ErrDowngradeNotAllowed  error = subscriptionError{"subscription downgrade is not allowed", ErrInvalidInput}
+	ErrInsufficientBalance  error = subscriptionError{"insufficient balance for subscription upgrade", ErrInvalidInput}
+	ErrSubscriptionExists   error = subscriptionError{"an active subscription already exists; change or resume it instead", ErrConflict}
+	ErrSubscriptionInactive error = subscriptionError{"subscription is not active", ErrConflict}
+	ErrPlanUnavailable      error = subscriptionError{"subscription plan is unavailable", ErrNotFound}
+	ErrFeatureDisabled      error = subscriptionError{"feature is disabled", ErrUnavailable}
 )
+
+// subscriptionError 订阅哨兵载体：干净文案 + Unwrap 到既有已映射哨兵。
+// 值类型（零指针、可比较）⇒ 哨兵以值比较，`errors.Is(err, ErrXxx)` 稳定。
+type subscriptionError struct {
+	msg  string
+	wrap error
+}
+
+func (e subscriptionError) Error() string { return e.msg }
+func (e subscriptionError) Unwrap() error { return e.wrap }
 
 // emailExistsError 邮箱重复哨兵：干净文案 + Unwrap → ErrConflict（409）。零值
 // 结构体，哨兵以值比较（errors.Is(err, ErrEmailExists) 稳定）。

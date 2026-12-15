@@ -816,6 +816,21 @@ func (s *Service) CompleteOrder(ctx context.Context, in CompleteInput) (alreadyP
 				// 被禁 → 不入账（既有 applier 只看 id，必须在此显式判状态）。
 				return fmt.Errorf("%w: user %d status %s", domain.ErrUserUnavailable, u.ID, u.Status)
 			}
+			// ⑪ 按 `orders.kind` 分履约路径（spec `subscription-service` §1）。
+			// **必须在四验与 paid 幂等分支之后**：否则已 paid 的订单收到错误账户的
+			// 通知会被幂等分支吞掉（M23），而错 kind 又会在入账前建码。
+			//
+			// kind 只能 raw SQL 读：`orders` 的四列是 0023 的手写迁移列，ent 的
+			// `toDomainOrder` 不认识它们（`GetOrderByID` 返回的 Kind 恒为空串）。
+			meta, metaErr := tx.SubscriptionOrderMeta(ctx, o.ID)
+			if metaErr != nil {
+				return fmt.Errorf("%w: read order kind: %w", domain.ErrInternal, metaErr)
+			}
+			if meta.Kind == domain.OrderKindSubscription {
+				// 订阅单：**不建兑换码、不入账余额**（钱买的是订阅条款，不是余额）。
+				return s.fulfillSubscriptionTx(ctx, tx, o, meta, in, &alreadyPaid)
+			}
+			// ↓↓↓ topup 路径**逐字不变** ↓↓↓
 			remark := "order " + o.OutTradeNo
 			c := &domain.RedemptionCode{
 				Code: code, Type: domain.RedemptionTypeBalance, Value: o.CreditMilli,
@@ -1857,4 +1872,281 @@ func truncateUTF8(b []byte, max int) []byte {
 		b = b[:len(b)-1]
 	}
 	return b
+}
+
+// ---------- 订阅单履约（spec `subscription-service` §1「支付履约」） ----------
+//
+// `fulfillSubscriptionTx` 是 `CompleteOrder` 里 `kind='subscription'` 的唯一分支实现。
+// 它**不**自开事务、**不**重试（外层 `CompleteOrder` 已有 40P01/55P03 的有界重试；
+// 事务已中止时嵌套重试没有意义），也**不**自己 `publish`/`inv.Users()`
+// （尾部统一，`!alreadyPaid` 时发布一次）。
+//
+// # 三条贯穿全函数的规则
+//
+//  1. **所有「已收款但无法安全发放」的路径一律 `MarkOrderPaidNoCode`**：钱已经到账，
+//     让网关无限重试只会放大问题；人工处置（补开/退款）由事件与运行手册承载。
+//  2. **槽号一律取 `meta.CycleIndex/Segment`**，不得硬编码 0/0。
+//  3. **分支内不得重复发布**（`alreadyPaid` 由本函数通过指针写回）。
+//
+// # 分支矩阵（spec §1 ①–④，顺序即判据顺序）
+//
+//	meta.subID == nil                ⇒ paid + WARN（不猜 plan、不建行；事件表
+//	                                   subscription_id NOT NULL，无行可挂）
+//	① 同槽 cycle 且 cycle.order_id == 本单
+//	                                 ⇒ paid + alreadyPaid=true（防御分支：
+//	                                   正常重放被外层 paid 分支拦下）
+//	② purchase-pending 且槽 = 0/0     ⇒ issue(n=0,seg=0)；issued ⇒ paid；
+//	                                   skipped（付款拖过整期）⇒ paid +
+//	                                   late_payment_manual + 行置 canceled +
+//	                                   payment_unfulfilled；already ⇒ paid +
+//	                                   late_payment_manual
+//	③ active/grace 且同槽已有 cycle   ⇒ paid + double_pay（不二次发放）
+//	②′a active/grace、seg==0、无同槽、slot == nextIssueSlot 且 period_end <= now
+//	                                 ⇒ 先收口 index==slot-1 的未收口行，再 issue(slot)
+//	②′b 同上但 period_end > now（提前付款）
+//	                                 ⇒ paid + early_payment（发放交给边界 sweep）
+//	②′c slot > nextIssueSlot（防御）  ⇒ paid + early_payment
+//	②′d slot < nextIssueSlot（跨整期）⇒ paid + late_payment_manual
+//	③′ 其它无法安全发放的形态         ⇒ paid + late_payment_manual
+//	④ expired/canceled（含宽限用尽后补付）
+//	                                 ⇒ paid + late_payment_manual（不复活、不发放）
+//
+// 「不复活、不新建」是 MVP 的有意收窄（v13 注 2）：`orders` 没有条款快照列，回调时
+// 无法安全重建 plan/条款，自动重购要等 E/F 的订单条款快照迁移。
+func (s *Service) fulfillSubscriptionTx(
+	ctx context.Context, tx repository.TxStore, o *domain.Order,
+	meta *domain.SubscriptionOrderMeta, in CompleteInput, alreadyPaid *bool,
+) error {
+	now := s.subscriptionNow()
+	// 订单的 raw 槽号：checkout 恒写 0/0；nil 只可能来自手写数据，按 0 处理并 WARN。
+	slot, segment := 0, 0
+	if meta.CycleIndex != nil {
+		slot = *meta.CycleIndex
+	}
+	if meta.Segment != nil {
+		segment = *meta.Segment
+	}
+	logFields := []logx.Field{
+		logx.String("lane", "fulfill"), logx.Int64("order_id", o.ID),
+		logx.String("out_trade_no", o.OutTradeNo),
+		logx.Int("cycle_index", slot), logx.Int("segment", segment),
+	}
+
+	// 异常/历史数据：没有订阅行可挂（不猜 plan、不建行）。置 paid 防无限重试，
+	// **只 WARN**——`subscription_events.subscription_id` 是 NOT NULL，没有行可写事件。
+	if meta.SubscriptionID == nil {
+		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
+			return err
+		}
+		s.subWarn("subscription: order has no subscription row; marked paid for manual handling",
+			append(logFields, logx.String("reason", "missing_subscription_id"))...)
+		return nil
+	}
+	sub, err := tx.GetSubscriptionForUpdate(ctx, *meta.SubscriptionID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			// 订阅行已被删（D9 的 CASCADE 或人工清理）：同 missing 处理——
+			// 置 paid 止损，事件无行可挂。
+			if markErr := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); markErr != nil {
+				return markErr
+			}
+			s.subWarn("subscription: order points at a missing subscription; marked paid",
+				append(logFields, logx.Int64("subscription_id", *meta.SubscriptionID))...)
+			return nil
+		}
+		return err
+	}
+	logFields = append(logFields, logx.Int64("subscription_id", sub.ID))
+
+	// F8：同一用户「支付履约前」先收敛已存行的派生状态（sweep 停摆时库里的
+	// `status` 可能陈旧 ⇒ 下面的分支会误判）。purchase-pending 被 recomputeStatus
+	// 跳过（spec §1.1），因此采购首单仍走 ②。
+	status, err := s.recomputeStatusTx(ctx, tx, sub, now)
+	if err != nil {
+		return err
+	}
+
+	// ① 同槽已有本单产生的周期行：防御分支（正常重放被外层 paid 幂等拦下）。
+	slotCycle, err := tx.GetCycleForUpdate(ctx, sub.ID, slot, segment)
+	if err != nil {
+		return err
+	}
+	if slotCycle != nil && slotCycle.OrderID != nil && *slotCycle.OrderID == o.ID {
+		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
+			return err
+		}
+		// 已经有周期行 = 本期已发放；本单不再产生任何账务动作 ⇒ 与 alreadyPaid 等价
+		// （外层据此跳过 publish）。
+		if alreadyPaid != nil {
+			*alreadyPaid = true
+		}
+		s.subInfo("subscription: order already fulfilled by its cycle",
+			append(logFields, logx.Int("cycle_row_id", int(slotCycle.ID)))...)
+		return nil
+	}
+
+	// ② 采购首单：checkout 预建的 purchase-pending 行。**不重设网格**——锚点就是
+	// checkout 的 `started_at`，付款迟到按 §7.2 折算（period_start=max(B_0,now)）。
+	if status == domain.SubscriptionStatusPending &&
+		sub.Source == domain.SubscriptionSourcePurchase && slot == 0 && segment == 0 {
+		outcome, issueErr := s.issueTx(ctx, tx, sub, 0, 0, &o.ID, o.CreditMilli,
+			domain.SubscriptionActorWorker, 0, now)
+		if issueErr != nil {
+			return issueErr
+		}
+		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
+			return err
+		}
+		if err := tx.BackfillOrderSubscription(ctx, o.ID, sub.ID); err != nil {
+			return err
+		}
+		switch outcome {
+		case IssueOutcomeIssued:
+			s.subInfo("subscription: first cycle issued", logFields...)
+		case IssueOutcomeAlready:
+			// 该槽已有别的订单产生的周期行（并发双付）：钱已收，人工处置。
+			if err := s.markUnfulfilledTx(ctx, tx, sub, slot,
+				domain.SubscriptionEventLatePaymentManual, "slot_taken"); err != nil {
+				return err
+			}
+		case IssueOutcomeSkipped:
+			// 付款拖过整期：钱到账但无授信可发 ⇒ 行置 canceled（必须写 canceled_at，
+			// 否则下一次 recomputeStatus 按 NULL 派生）、两个事件、人工补开/退款。
+			if err := s.markUnfulfilledTx(ctx, tx, sub, slot,
+				domain.SubscriptionEventLatePaymentManual, "period_elapsed"); err != nil {
+				return err
+			}
+			if err := tx.SetCanceledAt(ctx, sub.ID, now); err != nil {
+				return err
+			}
+			if err := s.insertEventTx(ctx, tx, sub.ID, slot,
+				domain.SubscriptionEventPaymentUnfulfilled, domain.SubscriptionActorWorker, 0,
+				map[string]any{"out_trade_no": o.OutTradeNo, "reason": "period_elapsed"}); err != nil {
+				return err
+			}
+			s.subWarn("subscription: first payment not fulfillable; row canceled for manual handling",
+				append(logFields, logx.String("reason", "period_elapsed"))...)
+		}
+		return nil
+	}
+
+	// ④ 终态（expired/canceled，含宽限用尽后补付）：不复活、不发放，置 paid 止损。
+	if status == domain.SubscriptionStatusExpired || status == domain.SubscriptionStatusCanceled {
+		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
+			return err
+		}
+		return s.markUnfulfilledTx(ctx, tx, sub, slot,
+			domain.SubscriptionEventLatePaymentManual, "subscription_"+string(status))
+	}
+
+	// ③ active/grace 且该槽已有周期行：重复付款，不二次发放。
+	if slotCycle != nil {
+		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
+			return err
+		}
+		if err := s.insertEventTx(ctx, tx, sub.ID, slot,
+			domain.SubscriptionEventDoublePay, domain.SubscriptionActorWorker, 0,
+			map[string]any{"out_trade_no": o.OutTradeNo, "order_id": o.ID}); err != nil {
+			return err
+		}
+		s.subWarn("subscription: duplicate payment for an issued slot; order marked paid",
+			logFields...)
+		return nil
+	}
+
+	// ②′ 续费单：仍需 active/grace + `segment == 0`（同槽升级段由余额单负责，
+	// 外部渠道不为它建单）。
+	//
+	// **形态前提（重要）**：`slot == next && period_end <= now` 只有在订阅仍处于
+	// `grace` 时才可达——`auto_renew=false` 的订阅在 `period_end` 那一刻就派生
+	// `expired`，那时到账的续费单走 ④（"含宽限用尽后补付"），不发放。这正是设计
+	// §7.1「关掉自动续费的用户不白拿 grace_days」的直接后果。
+	if segment != 0 {
+		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
+			return err
+		}
+		return s.markUnfulfilledTx(ctx, tx, sub, slot,
+			domain.SubscriptionEventLatePaymentManual, "unexpected_segment")
+	}
+	cycles, err := tx.ListCycles(ctx, sub.ID)
+	if err != nil {
+		return err
+	}
+	next := nextIssueSlot(cycles)
+	switch {
+	case slot == next && !sub.PeriodEnd.After(now):
+		// ②′a 到点续费：先收口上一期（收口点唯一），再在 meta 槽发放。
+		open, lockErr := s.lockOpenCycle(ctx, tx, sub.ID)
+		if lockErr != nil {
+			return lockErr
+		}
+		if open != nil && open.CycleIndex == slot-1 {
+			if _, closeErr := s.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); closeErr != nil {
+				return closeErr
+			}
+		}
+		outcome, issueErr := s.issueTx(ctx, tx, sub, slot, 0, &o.ID, o.CreditMilli,
+			domain.SubscriptionActorWorker, 0, now)
+		if issueErr != nil {
+			return issueErr
+		}
+		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
+			return err
+		}
+		switch outcome {
+		case IssueOutcomeIssued:
+			s.subInfo("subscription: renewal cycle issued", logFields...)
+		case IssueOutcomeAlready:
+			if err := s.markUnfulfilledTx(ctx, tx, sub, slot,
+				domain.SubscriptionEventDoublePay, "slot_taken"); err != nil {
+				return err
+			}
+		case IssueOutcomeSkipped:
+			if err := s.markUnfulfilledTx(ctx, tx, sub, slot,
+				domain.SubscriptionEventLatePaymentManual, "period_elapsed"); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	case slot == next:
+		// ②′b 提前付款：只置 paid，发放交给边界 sweep（既不提前收口，也不会漏发）。
+		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
+			return err
+		}
+		return s.markUnfulfilledTx(ctx, tx, sub, slot,
+			domain.SubscriptionEventEarlyPayment, "paid_before_period_end")
+
+	default:
+		// ②′c（`slot > next`，防御）与 ②′d（`slot < next`，跨整期）都只置 paid：
+		// 前者是客户端/运维造出的未来单，后者是被整期跳过的旧单——都不该自动发放。
+		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
+			return err
+		}
+		action := domain.SubscriptionEventLatePaymentManual
+		reason := "slot_behind_issued"
+		if slot > next {
+			action = domain.SubscriptionEventEarlyPayment
+			reason = "slot_ahead_of_grid"
+		}
+		return s.markUnfulfilledTx(ctx, tx, sub, slot, action, reason)
+	}
+}
+
+// markUnfulfilledTx 写一条「已收款但没发放」的审计事件（履约分支的收尾统一入口）。
+//
+// 只写事件、不改状态：调用方已经 `MarkOrderPaidNoCode`（钱落定账），状态改写
+// （如采购首单的 canceled）由具体分支显式做——两条语义分开，避免"一个 helper
+// 顺手改状态"这种不可审计的耦合。
+func (s *Service) markUnfulfilledTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, slot int, action, reason string) error {
+	if err := s.insertEventTx(ctx, tx, sub.ID, slot, action,
+		domain.SubscriptionActorWorker, 0,
+		map[string]any{"reason": reason}); err != nil {
+		return err
+	}
+	s.subWarn("subscription: payment marked paid without fulfillment",
+		logx.String("lane", "fulfill"), logx.Int64("subscription_id", sub.ID),
+		logx.Int("cycle_index", slot), logx.String("action", action),
+		logx.String("reason", reason))
+	return nil
 }

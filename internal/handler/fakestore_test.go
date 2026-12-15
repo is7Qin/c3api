@@ -16,6 +16,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/inputmodel"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/service"
 )
@@ -29,6 +30,8 @@ type fakeStore struct {
 	mu sync.Mutex
 	// 组织政策轴子面（P1；字段与方法见 fakestore_org_test.go）。
 	fakeStoreOrgs
+	// 订阅制子面（spec `subscription-service` D2a；方法与夹具见文件末尾）。
+	fakeSubState
 	// 探测规则子面（spec probe-conditions；方法见 fakestore_probe_rule_test.go）。
 	probeRules       []domain.ProbeRule
 	probeRulesByID   map[int64]domain.ProbeRule
@@ -168,6 +171,7 @@ func newFakeStore() *fakeStore {
 		emailCodes:     make(map[string]*domain.EmailCode),
 		accExtErr:      make(map[int64]error),
 		nextID:         1,
+		fakeSubState:   newFakeSubState(),
 	}
 }
 
@@ -2114,6 +2118,8 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		priceEntries:        clonePriceEntryMap(f.priceEntries),
 		priceVariants:       clonePriceVariantMap(f.priceVariants),
 		groupPriceOverrides: cloneGroupPriceOverrideMap(f.groupPriceOverrides),
+		// 订阅制子面（套餐/订阅/周期/事件/授信；提交写回、回滚丢弃）。
+		fakeSubState: f.fakeSubState.clone(),
 	}
 	if err := fn(tx); err != nil {
 		return err // 回滚：暂存丢弃
@@ -2127,6 +2133,7 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 	f.priceEntries, f.priceVariants = tx.priceEntries, tx.priceVariants
 	f.groupPriceOverrides = tx.groupPriceOverrides
 	f.mgmtKeys = tx.mgmtKeys
+	f.fakeSubState = tx.fakeSubState
 	return nil
 }
 
@@ -2219,6 +2226,8 @@ type fakeTempRow struct {
 }
 
 type fakeTx struct {
+	// 订阅制子面暂存（spec `subscription-service` D2a；提交写回、回滚丢弃）。
+	fakeSubState
 	codes  map[int64]*domain.RedemptionCode
 	uses   map[int64]*domain.RedemptionUse
 	users  map[int64]*domain.User
@@ -3665,5 +3674,634 @@ func (f *fakeStore) UpdateOrderRawNotify(ctx context.Context, id int64, rawNotif
 	} else {
 		o.RawNotify = nil
 	}
+	return nil
+}
+
+// --- 订阅制（任务 spec `subscription-service` D2a） ---------------------------------
+//
+// `fakeSubState` 是订阅四表的内存实现（handler 测试用）。切片 D2a **没有** HTTP 契约，
+// 所以这些方法目前没有 handler 调用者；它们存在的理由是 `service.Store` 扩展后
+// fake 必须继续满足接口（`var _ service.Store = (*fakeStore)(nil)`）。
+//
+// 为什么不是空实现：空实现（恒返回 nil）会让 D2b 的第一个 handler 用例在
+// 「订阅被创建了吗」这种断言上得到静默假绿。这里给出与真实仓储**同谓词**的内存
+// 语义（部分唯一 / ON CONFLICT / 条件迁移），D2b 直接写断言即可；SQL 层行为
+// （`FOR UPDATE`、`settled_at IS NULL` 谓词、23505）仍由 `internal/repository`
+// 的 PG 用例覆盖。
+type fakeSubState struct {
+	plans  map[int64]*domain.SubscriptionPlan
+	subs   map[int64]*domain.Subscription
+	cycles map[int64]*domain.SubscriptionCycle
+	events []*domain.SubscriptionEvent
+	grants map[int64]*domain.TempBalance
+	seq    int64
+}
+
+func newFakeSubState() fakeSubState {
+	return fakeSubState{
+		plans: make(map[int64]*domain.SubscriptionPlan), subs: make(map[int64]*domain.Subscription),
+		cycles: make(map[int64]*domain.SubscriptionCycle),
+		grants: make(map[int64]*domain.TempBalance), seq: 1000,
+	}
+}
+
+func (s fakeSubState) clone() fakeSubState {
+	out := fakeSubState{
+		plans: make(map[int64]*domain.SubscriptionPlan, len(s.plans)),
+		subs:  make(map[int64]*domain.Subscription, len(s.subs)), cycles: make(map[int64]*domain.SubscriptionCycle, len(s.cycles)),
+		grants: make(map[int64]*domain.TempBalance, len(s.grants)),
+		events: slices.Clone(s.events), seq: s.seq,
+	}
+	for k, v := range s.plans {
+		c := *v
+		out.plans[k] = &c
+	}
+	for k, v := range s.subs {
+		c := *v
+		out.subs[k] = &c
+	}
+	for k, v := range s.cycles {
+		c := *v
+		out.cycles[k] = &c
+	}
+	for k, v := range s.grants {
+		c := *v
+		out.grants[k] = &c
+	}
+	return out
+}
+
+func (f *fakeStore) activeSubLocked(userID int64) *domain.Subscription {
+	var best *domain.Subscription
+	for _, s := range f.subs {
+		if s.UserID != userID {
+			continue
+		}
+		if s.Status != domain.SubscriptionStatusPending &&
+			s.Status != domain.SubscriptionStatusActive &&
+			s.Status != domain.SubscriptionStatusGrace {
+			continue
+		}
+		if best == nil || s.ID > best.ID {
+			best = s
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	c := *best
+	return &c
+}
+
+func (f *fakeStore) ListPlans(ctx context.Context, q inputmodel.PlanListQuery) ([]*domain.SubscriptionPlan, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*domain.SubscriptionPlan, 0, len(f.plans))
+	for _, p := range f.plans {
+		if !q.IncludeDeleted && p.DeletedAt != nil {
+			continue
+		}
+		if q.Enabled != nil && p.Enabled != *q.Enabled {
+			continue
+		}
+		c := *p
+		out = append(out, &c)
+	}
+	slices.SortFunc(out, func(a, b *domain.SubscriptionPlan) int { return cmp.Compare(a.ID, b.ID) })
+	return out, int64(len(out)), nil
+}
+
+func (f *fakeStore) GetPlan(ctx context.Context, id int64) (*domain.SubscriptionPlan, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.plans[id]
+	if !ok {
+		return nil, missingErr(id)
+	}
+	c := *p
+	return &c, nil
+}
+
+func (f *fakeStore) CreatePlan(ctx context.Context, p *domain.SubscriptionPlan) (*domain.SubscriptionPlan, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, existing := range f.plans {
+		if existing.Name == p.Name {
+			return nil, fmt.Errorf("%w: plan name %q", repository.ErrConflict, p.Name)
+		}
+	}
+	p.ID = f.seq
+	f.seq++
+	c := *p
+	f.plans[p.ID] = &c
+	out := c
+	return &out, nil
+}
+
+func (f *fakeStore) UpdatePlan(ctx context.Context, p *domain.SubscriptionPlan) (*domain.SubscriptionPlan, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.plans[p.ID]
+	if !ok {
+		return nil, missingErr(p.ID)
+	}
+	c := *p
+	c.DeletedAt = cur.DeletedAt
+	f.plans[p.ID] = &c
+	out := c
+	return &out, nil
+}
+
+func (f *fakeStore) SoftDeletePlan(ctx context.Context, id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.plans[id]
+	if !ok {
+		return missingErr(id)
+	}
+	now := time.Now().UTC()
+	p.DeletedAt = &now
+	p.Enabled = false
+	return nil
+}
+
+func (f *fakeStore) ListSubscriptions(ctx context.Context, q inputmodel.SubscriptionListQuery) ([]*domain.Subscription, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*domain.Subscription, 0, len(f.subs))
+	for _, s := range f.subs {
+		if q.UserID != 0 && s.UserID != q.UserID {
+			continue
+		}
+		if q.Status != nil && s.Status != *q.Status {
+			continue
+		}
+		c := *s
+		out = append(out, &c)
+	}
+	slices.SortFunc(out, func(a, b *domain.Subscription) int { return cmp.Compare(b.ID, a.ID) })
+	return out, int64(len(out)), nil
+}
+
+func (f *fakeStore) GetSubscription(ctx context.Context, id int64) (*domain.Subscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.subs[id]
+	if !ok {
+		return nil, missingErr(id)
+	}
+	c := *s
+	return &c, nil
+}
+
+func (f *fakeStore) GetActiveSubscriptionByUser(ctx context.Context, userID int64) (*domain.Subscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.activeSubLocked(userID), nil
+}
+
+func (f *fakeStore) ListUserSubscriptions(ctx context.Context, userID int64) ([]*domain.Subscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*domain.Subscription, 0, 4)
+	for _, s := range f.subs {
+		if s.UserID != userID {
+			continue
+		}
+		c := *s
+		out = append(out, &c)
+	}
+	slices.SortFunc(out, func(a, b *domain.Subscription) int { return cmp.Compare(b.ID, a.ID) })
+	return out, nil
+}
+
+func (f *fakeStore) ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return cyclesOf(f.cycles, subID), nil
+}
+
+func cyclesOf(cycles map[int64]*domain.SubscriptionCycle, subID int64) []*domain.SubscriptionCycle {
+	out := make([]*domain.SubscriptionCycle, 0, 4)
+	for _, c := range cycles {
+		if c.SubscriptionID != subID {
+			continue
+		}
+		cp := *c
+		out = append(out, &cp)
+	}
+	slices.SortFunc(out, func(a, b *domain.SubscriptionCycle) int {
+		if a.CycleIndex != b.CycleIndex {
+			return cmp.Compare(a.CycleIndex, b.CycleIndex)
+		}
+		return cmp.Compare(a.Segment, b.Segment)
+	})
+	return out
+}
+
+func (f *fakeStore) GetCycle(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return cycleByKey(f.cycles, subID, cycleIndex, segment), nil
+}
+
+func cycleByKey(cycles map[int64]*domain.SubscriptionCycle, subID int64, cycleIndex, segment int) *domain.SubscriptionCycle {
+	for _, c := range cycles {
+		if c.SubscriptionID == subID && c.CycleIndex == cycleIndex && c.Segment == segment {
+			cp := *c
+			return &cp
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) ListEvents(ctx context.Context, subID int64, limit int) ([]*domain.SubscriptionEvent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*domain.SubscriptionEvent, 0, 8)
+	for i := len(f.events) - 1; i >= 0; i-- {
+		if f.events[i].SubscriptionID != subID {
+			continue
+		}
+		e := *f.events[i]
+		out = append(out, &e)
+	}
+	return out, nil
+}
+
+func (f *fakeStore) InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e.ID = f.seq
+	f.seq++
+	e.CreatedAt = time.Now().UTC()
+	c := *e
+	f.events = append(f.events, &c)
+	return nil
+}
+
+func (f *fakeStore) GetTempBalance(ctx context.Context, id int64) (*domain.TempBalance, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g, ok := f.grants[id]
+	if !ok {
+		return nil, missingErr(id)
+	}
+	c := *g
+	return &c, nil
+}
+
+func (f *fakeStore) GetPendingOrderBySubscription(ctx context.Context, subID int64) (*domain.Order, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return pendingSubOrder(f.orders, subID), nil
+}
+
+func pendingSubOrder(orders map[int64]*domain.Order, subID int64) *domain.Order {
+	var best *domain.Order
+	for _, o := range orders {
+		if o.SubscriptionID == nil || *o.SubscriptionID != subID {
+			continue
+		}
+		if o.Kind != domain.OrderKindSubscription || o.Status != domain.OrderStatusPending {
+			continue
+		}
+		if best == nil || o.ID > best.ID {
+			best = o
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	c := *best
+	return &c
+}
+
+func (f *fakeStore) SubscriptionOrderMeta(ctx context.Context, orderID int64) (*domain.SubscriptionOrderMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return subOrderMeta(f.orders, orderID)
+}
+
+func subOrderMeta(orders map[int64]*domain.Order, orderID int64) (*domain.SubscriptionOrderMeta, error) {
+	o, ok := orders[orderID]
+	if !ok {
+		return nil, missingErr(orderID)
+	}
+	return &domain.SubscriptionOrderMeta{
+		OrderID: o.ID, Kind: o.Kind, SubscriptionID: o.SubscriptionID,
+		CycleIndex: o.CycleIndex, Segment: o.Segment,
+	}, nil
+}
+
+// --- fakeTx 事务面 ---
+
+func (t *fakeTx) activeSubForUser(userID int64) *domain.Subscription {
+	var best *domain.Subscription
+	for _, s := range t.subs {
+		if s.UserID != userID {
+			continue
+		}
+		if s.Status != domain.SubscriptionStatusPending &&
+			s.Status != domain.SubscriptionStatusActive &&
+			s.Status != domain.SubscriptionStatusGrace {
+			continue
+		}
+		if best == nil || s.ID > best.ID {
+			best = s
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	c := *best
+	return &c
+}
+
+func (t *fakeTx) CreateSubscription(ctx context.Context, s *domain.Subscription) (*domain.Subscription, error) {
+	if cur := t.activeSubForUser(s.UserID); cur != nil {
+		return nil, fmt.Errorf("%w: user %d already has an active subscription", repository.ErrConflict, s.UserID)
+	}
+	s.ID = t.seq
+	t.seq++
+	c := *s
+	t.subs[s.ID] = &c
+	out := c
+	return &out, nil
+}
+
+func (t *fakeTx) GetSubscriptionForUpdate(ctx context.Context, id int64) (*domain.Subscription, error) {
+	s, ok := t.subs[id]
+	if !ok {
+		return nil, missingErr(id)
+	}
+	c := *s
+	return &c, nil
+}
+
+func (t *fakeTx) GetActiveSubscriptionForUserForUpdate(ctx context.Context, userID int64) (*domain.Subscription, error) {
+	return t.activeSubForUser(userID), nil
+}
+
+func (t *fakeTx) UpdateSubscriptionTerms(ctx context.Context, s *domain.Subscription) error {
+	cur, ok := t.subs[s.ID]
+	if !ok {
+		return missingErr(s.ID)
+	}
+	cur.PlanID = s.PlanID
+	cur.PeriodKind, cur.PeriodCount = s.PeriodKind, s.PeriodCount
+	cur.Price, cur.Allowance = s.Price, s.Allowance
+	cur.GroupID = s.GroupID
+	cur.ConcurrencyFloor, cur.GraceDays = s.ConcurrencyFloor, s.GraceDays
+	return nil
+}
+
+func (t *fakeTx) UpdateSubscriptionActivation(ctx context.Context, id int64, periodStart, periodEnd time.Time, status domain.SubscriptionStatus) error {
+	cur, ok := t.subs[id]
+	if !ok {
+		return missingErr(id)
+	}
+	cur.PeriodStart, cur.PeriodEnd, cur.Status = periodStart, periodEnd, status
+	return nil
+}
+
+func (t *fakeTx) UpdateSubscriptionStatus(ctx context.Context, id int64, status domain.SubscriptionStatus) error {
+	cur, ok := t.subs[id]
+	if !ok {
+		return missingErr(id)
+	}
+	cur.Status = status
+	return nil
+}
+
+func (t *fakeTx) SetAutoRenew(ctx context.Context, id int64, enabled bool) error {
+	cur, ok := t.subs[id]
+	if !ok {
+		return missingErr(id)
+	}
+	cur.AutoRenew = enabled
+	return nil
+}
+
+func (t *fakeTx) SetCanceledAt(ctx context.Context, id int64, at time.Time) error {
+	cur, ok := t.subs[id]
+	if !ok {
+		return missingErr(id)
+	}
+	when := at
+	cur.CanceledAt = &when
+	cur.Status = domain.SubscriptionStatusCanceled
+	return nil
+}
+
+func (t *fakeTx) ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error) {
+	return cyclesOf(t.cycles, subID), nil
+}
+
+func (t *fakeTx) GetCycleForUpdate(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error) {
+	return cycleByKey(t.cycles, subID, cycleIndex, segment), nil
+}
+
+func (t *fakeTx) GetOpenCycleForUpdate(ctx context.Context, subID int64) (*domain.SubscriptionCycle, error) {
+	var best *domain.SubscriptionCycle
+	for _, c := range t.cycles {
+		if c.SubscriptionID != subID || c.SettledAt != nil {
+			continue
+		}
+		if best == nil || c.CycleIndex > best.CycleIndex ||
+			(c.CycleIndex == best.CycleIndex && c.Segment > best.Segment) {
+			best = c
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	cp := *best
+	return &cp, nil
+}
+
+func (t *fakeTx) InsertCycle(ctx context.Context, c *domain.SubscriptionCycle) (int64, bool, error) {
+	for _, existing := range t.cycles {
+		if existing.SubscriptionID == c.SubscriptionID &&
+			existing.CycleIndex == c.CycleIndex && existing.Segment == c.Segment {
+			return 0, false, nil
+		}
+	}
+	c.ID = t.seq
+	t.seq++
+	row := *c
+	t.cycles[c.ID] = &row
+	return c.ID, true, nil
+}
+
+func (t *fakeTx) SetCycleGrant(ctx context.Context, cycleID, tempID int64) error {
+	c, ok := t.cycles[cycleID]
+	if !ok {
+		return missingErr(cycleID)
+	}
+	id := tempID
+	c.GrantTempBalanceID = &id
+	return nil
+}
+
+func (t *fakeTx) SetCycleSettled(ctx context.Context, cycleID int64, reason domain.SubscriptionCloseReason, unused int64) (domain.SubscriptionCycleSettlement, error) {
+	c, ok := t.cycles[cycleID]
+	if !ok {
+		return domain.SubscriptionCycleSettlement{}, missingErr(cycleID)
+	}
+	if c.SettledAt != nil {
+		out := domain.SubscriptionCycleSettlement{Granted: c.GrantedAmount, Unused: c.UnusedAmount}
+		if c.CloseReason != nil {
+			out.Reason = *c.CloseReason
+		}
+		return out, nil
+	}
+	now := time.Now().UTC()
+	if unused < 0 {
+		unused = 0
+	}
+	c.SettledAt = &now
+	r := reason
+	c.CloseReason = &r
+	c.UnusedAmount = unused
+	return domain.SubscriptionCycleSettlement{
+		Applied: true, Granted: c.GrantedAmount, Unused: unused, Reason: reason,
+	}, nil
+}
+
+func (t *fakeTx) UpdateCycleGranted(ctx context.Context, cycleID, granted int64) error {
+	c, ok := t.cycles[cycleID]
+	if !ok {
+		return missingErr(cycleID)
+	}
+	c.GrantedAmount = granted
+	return nil
+}
+
+func (t *fakeTx) UpdateCycleUpgrade(ctx context.Context, cycleID int64, changeKind string, bp int, granted, discount, charged int64, tempID *int64, orderID *int64) error {
+	c, ok := t.cycles[cycleID]
+	if !ok {
+		return missingErr(cycleID)
+	}
+	kind := domain.SubscriptionChangeKind(changeKind)
+	c.ChangeKind = &kind
+	c.ProrationBP = bp
+	c.GrantedAmount = granted
+	c.CreditDiscount = discount
+	c.ChargedAmount = charged
+	c.GrantTempBalanceID = tempID
+	c.OrderID = orderID
+	return nil
+}
+
+func (t *fakeTx) CreateTempBalanceReturningID(ctx context.Context, userID, amount int64, expiresAt *time.Time, note *string) (int64, error) {
+	id := t.seq
+	t.seq++
+	t.grants[id] = &domain.TempBalance{ID: id, UserID: userID, Amount: amount,
+		ExpiresAt: expiresAt, Note: note, CreatedAt: time.Now().UTC()}
+	t.temps = append(t.temps, &fakeTempRow{UserID: userID, Amount: amount, ExpiresAt: expiresAt, Note: note})
+	return id, nil
+}
+
+func (t *fakeTx) LockTempBalanceAmount(ctx context.Context, tempID int64) (int64, error) {
+	g, ok := t.grants[tempID]
+	if !ok {
+		return 0, missingErr(tempID)
+	}
+	return g.Amount, nil
+}
+
+func (t *fakeTx) SetTempBalanceAmount(ctx context.Context, tempID, amount int64) error {
+	g, ok := t.grants[tempID]
+	if !ok {
+		return missingErr(tempID)
+	}
+	g.Amount = amount
+	return nil
+}
+
+func (t *fakeTx) ZeroTempBalance(ctx context.Context, tempID int64) error {
+	g, ok := t.grants[tempID]
+	if !ok {
+		return missingErr(tempID)
+	}
+	if g.Amount > 0 {
+		g.Amount = 0
+	}
+	return nil
+}
+
+func (t *fakeTx) DebitUserBalanceIfEnough(ctx context.Context, userID, amount int64) (int64, bool, error) {
+	u, ok := t.users[userID]
+	if !ok {
+		return 0, false, missingErr(userID)
+	}
+	if u.Balance < amount {
+		return 0, false, nil
+	}
+	u.Balance -= amount
+	return u.Balance, true, nil
+}
+
+func (t *fakeTx) CreateSubscriptionOrder(ctx context.Context, o *domain.Order) (*domain.Order, error) {
+	if o.Kind != domain.OrderKindSubscription || o.SubscriptionID == nil {
+		return nil, fmt.Errorf("%w: subscription order", repository.ErrInvalidInput)
+	}
+	for _, existing := range t.orders {
+		if existing.OutTradeNo == o.OutTradeNo {
+			return nil, fmt.Errorf("%w: out_trade_no=%q", repository.ErrConflict, o.OutTradeNo)
+		}
+	}
+	o.ID = t.seq
+	t.seq++
+	c := *o
+	t.orders[c.ID] = &c
+	out := c
+	return &out, nil
+}
+
+func (t *fakeTx) SubscriptionOrderMeta(ctx context.Context, orderID int64) (*domain.SubscriptionOrderMeta, error) {
+	return subOrderMeta(t.orders, orderID)
+}
+
+func (t *fakeTx) MarkOrderPaidNoCode(ctx context.Context, id int64, tradeNo string, rawNotify *string) error {
+	o, ok := t.orders[id]
+	if !ok || o.Status != domain.OrderStatusPending {
+		return fmt.Errorf("%w: order id=%d is not pending", repository.ErrConflict, id)
+	}
+	now := time.Now().UTC()
+	o.Status = domain.OrderStatusPaid
+	o.RedemptionCodeID = nil
+	o.TradeNo = &tradeNo
+	o.PaidAt = &now
+	if rawNotify != nil {
+		raw := *rawNotify
+		o.RawNotify = &raw
+	}
+	return nil
+}
+
+func (t *fakeTx) BackfillOrderSubscription(ctx context.Context, orderID, subID int64) error {
+	o, ok := t.orders[orderID]
+	if !ok {
+		return missingErr(orderID)
+	}
+	if o.SubscriptionID == nil {
+		id := subID
+		o.SubscriptionID = &id
+	}
+	return nil
+}
+
+func (t *fakeTx) GetPendingOrderBySubscription(ctx context.Context, subID int64) (*domain.Order, error) {
+	return pendingSubOrder(t.orders, subID), nil
+}
+
+func (t *fakeTx) InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error {
+	e.ID = t.seq
+	t.seq++
+	e.CreatedAt = time.Now().UTC()
+	c := *e
+	t.events = append(t.events, &c)
 	return nil
 }
