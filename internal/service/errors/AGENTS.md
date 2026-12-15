@@ -27,3 +27,13 @@
 ```bash
 go test ./internal/service/errors/ -count=1
 ```
+
+## 订阅制六哨兵（spec `subscription-service` §4.1）
+
+`ErrDowngradeNotAllowed` / `ErrInsufficientBalance` → `ErrInvalidInput`（400）、
+`ErrSubscriptionExists` / `ErrSubscriptionInactive` → `ErrConflict`（409）、
+`ErrPlanUnavailable` → `ErrNotFound`（404）、`ErrFeatureDisabled` → `ErrUnavailable`（503）。
+六条都用 `subscriptionError{msg, wrap}` 载体（干净文案 + `Unwrap` 到既有已映射哨兵），
+**HTTP 状态由 D2b 决定**——本切片只保证 `errors.Is(err, ErrInvalidInput|ErrConflict|ErrNotFound|
+ErrUnavailable)` 全部成立，因此 `httpface` 一行都不用改。
+

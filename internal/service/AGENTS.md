@@ -305,3 +305,46 @@ TEST_DATABASE_URL="postgres://postgres:c3api@localhost:15432/c3api_test" \
   go test ./internal/service -run 'TestSIWCLoginPg' -count=1
 go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -count=1 -v
 ```
+
+## 订阅制（`subscription.go` / `subscription_issue.go` / `payment.go` 的履约分支，spec `subscription-service` D2a）
+
+- **周期数学只在 `internal/domain`**：本包只调 `AdvanceBoundary` / `ProrationBP` /
+  `RemainingRatioBP` / `GrantedUnits` / `CeilUnitsByRatio` / `ShouldSkipCycle` /
+  `SubscriptionStatusOf` / `DowngradeNotAllowed`。**禁止**在这里再写一份 128 位乘除
+  （升级的降级判据与应收上取整都是 domain 的单一实现）。
+- **`status` 是派生载体，唯一写点 = `recomputeStatusTx`**：每一处要判状态的地方都先调它并**用它的
+  返回值**分叉，**不要**再自己调 `SubscriptionStatusOf`（两处判定必然分叉）。两个例外是显式动作：
+  `issueTx` 发放成功后 `UpdateSubscriptionActivation`（`active`）、`SetCanceledAt`（终态）。
+- **`pending` 有两种含义**：`source='purchase'` 的 `pending` = **待支付**（订单驱动），
+  `recomputeStatusTx` 必须跳过它；否则 `started_at <= now` 会把未付款行落成 `active`，支付履约撞上
+  「已 active ⇒ alreadyPaid」，订单永挂而用户白拿占位。
+- **`subscriptions.period_start/period_end` 恒为 `B_m/B_{m+1}`**（`m = currentSlot`，无周期行时
+  m=0，列值就是 `B_0/B_1`）。槽号从 `subscription_cycles` 的 `max(cycle_index)` 取，
+  **禁止**从 `started_at` 迭代（条款变更后会算错，而 `(subscription_id, cycle_index, segment)`
+  是发放幂等闸门）。`nextIssueSlot = max+1`（无行 ⇒ 0）。
+- **收口点唯一**：`closeCycleTx` 只在「下一期发放前 / 到期 / 吊销 / 升级」四处被调用，一份实现。
+  `lockOpenCycle` 是取「最近未收口周期」的唯一入口（`testBeforeCycleLock`/`testAfterCycleLock`
+  两个 A3 并发缝架在它前后）。
+- **发布清单**：计划 CRUD **不发布任何失效**（目录不参与运行期快照）；订阅行写成功 ⇒
+  `publish{Users:true}`；升级扣余额另 `inv.Users()`。**不调 `inv.Keys()`**（订阅不携带 KeyMeta
+  派生态；组资格/并发下限的生效在 E）。
+- **履约分支不叠加发布/重试**：`fulfillSubscriptionTx` 由 `CompleteOrder` 外层统一收尾
+  （`!alreadyPaid` 才 `inv.Users()+publish`），也不自带 40P01/55P03 重试（外层已有）。
+  **所有「已收款但无法安全发放」的路径一律 `MarkOrderPaidNoCode`**——钱已到账，让网关无限重试只会
+  放大问题；人工处置由事件 + 运行手册承载。
+- **②′ 续费分支的形态前提**：`slot == nextIssueSlot && period_end <= now` 只有在订阅仍处于
+  `grace` 时才可达（`auto_renew=false` 的订阅在期末就落 `expired`，那时到账的续费单走 ④）。
+- **`Deps.SubscriptionLocation`**：订阅锚点时区的**唯一**注入点（`New` 一次进 `subLoc`，
+  nil ⇒ UTC；**没有 Set***）。它**不**复用 `TimeLocation`——后者的 nil = 进程本地时区，
+  订阅锚点必须是确定的（"每月 1 日 07:00"）。
+- **价格上界**：`price`/`allowance` ≤ `subscriptionAmountMax`（1e16 单位 = $10,000,000），
+  `CreateSubscriptionPlan`/`UpdateSubscriptionPlan`/`PatchSubscriptionTerms` 三个写面都校验，
+  `checkout` 只兜底。DB 只有 `>= 0`。
+- **`PatchSubscriptionTerms` vs `PatchSubscriptionCycle`**：前者只改**条款**（影响后续每期），后者
+  只改**本期**（`granted_amount` + 授信行），两者混用会让"次月是否重置"不可预期。改条款**不校验
+  降级**（管理员显式动作）；降级拒绝只属于用户的 `ChangeSubscription`。
+- **PG 用例**：`internal/service/subscription_pg_test.go`（fake 面：条款校验 / 槽号与边界 /
+  状态派生跳过 / 三道门禁 / 自动续费开关；PG 面：开通两路径 / 发放幂等（8 并发）/ 补发 / 改本期 /
+  改条款 / 吊销 / 升级（含余额不足回滚、跨套餐二次升级=降级）/ 收口×FEFO 交错 / 下单（含并发双开）/
+  履约六分支 / 周期快照）。A3 的并发缝用例**不用 time.Sleep**。
+

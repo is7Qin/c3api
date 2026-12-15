@@ -1,0 +1,1836 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package service
+
+// 订阅业务层的门禁用例（任务 spec `subscription-service` §8 S1–S15）。
+//
+// 文件分两段：
+//
+//	① fake 面（无需 PG）：条款校验、槽号/边界推导、状态派生跳过 purchase-pending、
+//	   feature/套餐/活跃订阅三道门禁、自动续费开关的越权与终态判据。
+//	② PG 面（需 `TEST_DATABASE_URL`）：真仓储上的开通 / 发放 / 收口 / 改本期 /
+//	   改条款 / 吊销 / 升级 / 下单 / 履约 / 并发缝。
+//
+// 为什么第二段必须上真库：本切片的持久面是 raw SQL（0023 手写迁移），
+// `ON CONFLICT DO NOTHING`、部分唯一索引、`FOR UPDATE` 收口谓词、条件扣款
+// 在 fake 上都无法被观测——fake 只钉 **service 的分支与顺序**。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/inputmodel"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/settingssnap"
+	"github.com/is7qin/c3api/internal/testsupport/pgtest"
+)
+
+// ---------- ① fake 面 ----------
+
+// subTestProvider 是支付协议的测试替身（checkout 只需要「存在一条可售渠道 +
+// 能签出一个 URL」；签名算法不是本切片的被测面）。
+type subTestProvider struct{ name domain.ProviderName }
+
+var _ domain.PaymentProvider = subTestProvider{}
+
+func (p subTestProvider) Name() domain.ProviderName { return p.name }
+func (subTestProvider) Capabilities() []string      { return []string{"alipay"} }
+
+func (subTestProvider) ConfigSchema() domain.ConfigSchema {
+	return domain.ConfigSchema{Fields: []domain.ConfigField{{Name: "token", Secret: true, Required: true}}}
+}
+
+func (p subTestProvider) ParseConfig([]byte) (domain.AccountConfig, error) {
+	return subTestConfig{provider: p.name, merchant: "merchant-sub"}, nil
+}
+
+func (subTestProvider) BuildPayURL(_ domain.AccountConfig, in domain.PayRequest) (string, error) {
+	return "https://pay.example.com/" + in.OutTradeNo, nil
+}
+
+func (subTestProvider) VerifyNotify(domain.AccountConfig, url.Values) (domain.NotifyEvent, error) {
+	return domain.NotifyEvent{}, domain.ErrConfigMissing
+}
+
+// subTestConfig 账户凭据替身（`AccountConfigSeal` 是密封接口的唯一合法入口）。
+type subTestConfig struct {
+	domain.AccountConfigSeal
+	provider domain.ProviderName
+	merchant string
+}
+
+func (c subTestConfig) Provider() domain.ProviderName { return c.provider }
+func (c subTestConfig) MerchantRef() string           { return c.merchant }
+
+// newSubService 装配「真实 service.New + fakeStore + 一条可售支付渠道」。
+// 订阅总开关与支付开关都打开（否则 checkout 在门禁处就 503）。
+func newSubService(t *testing.T) (*Service, *fakeStore) {
+	t.Helper()
+	ctx := context.Background()
+	fs := newFakeStore()
+	_, err := fs.SetSetting(ctx, domain.SettingSubscriptionEnabled, domain.SettingTypeSwitch, "true")
+	require.NoError(t, err)
+	_, err = fs.SetSetting(ctx, domain.SettingPaymentEnabled, domain.SettingTypeSwitch, "true")
+	require.NoError(t, err)
+	_, err = fs.SetSetting(ctx, domain.SettingNotifyBaseURL, domain.SettingTypeString, "https://api.example.com")
+	require.NoError(t, err)
+	_, err = fs.SetSetting(ctx, domain.SettingOrderTTLMinutes, domain.SettingTypeNumber, "30")
+	require.NoError(t, err)
+	store := &paymentAccountStore{
+		fakeStore: fs,
+		accounts: []*domain.PaymentAccount{{
+			ID: 1, Key: "subpay_main", Provider: "subpay", MerchantRef: "merchant-sub",
+			DisplayName: "sub", Enabled: true, Priority: 0,
+			Config: json.RawMessage(`{"token":"tok"}`), ConfigRevision: 1,
+		}},
+		channels: map[int64][]*domain.PaymentChannel{
+			1: {{AccountID: 1, PayType: "alipay", Enabled: true, Currency: "CNY",
+				RateMicro: 7_200_000, MinUSD: 0, MaxUSD: 100_000}},
+		},
+	}
+	snap := settingssnap.New(store, nil)
+	require.NoError(t, snap.Load(ctx))
+	reg, err := domain.NewProviderRegistry([]domain.PaymentProvider{subTestProvider{name: "subpay"}})
+	require.NoError(t, err)
+	svc := New(Deps{
+		Store: store, Invalidate: NopInvalidator{}, EmailCodeStore: fs,
+		SettingsSnapshot: snap, PaymentRegistry: reg,
+	})
+	return svc, fs
+}
+
+// TestValidateSubscriptionTerms 三个写面共用的条款校验（spec §1 价格上限）。
+func TestValidateSubscriptionTerms(t *testing.T) {
+	cases := []struct {
+		name  string
+		kind  string
+		count int
+		price int64
+		allow int64
+		floor int
+		grace int
+		ok    bool
+	}{
+		{"合法月周期", domain.PeriodKindMonths, 1, 100, 10, 0, 3, true},
+		{"合法日周期", domain.PeriodKindDays, 365, 0, 0, 0, 0, true},
+		{"未知 kind", "years", 1, 100, 10, 0, 0, false},
+		{"count=0", domain.PeriodKindDays, 0, 100, 10, 0, 0, false},
+		{"days 超上限", domain.PeriodKindDays, 366, 100, 10, 0, 0, false},
+		{"months 超上限", domain.PeriodKindMonths, 37, 100, 10, 0, 0, false},
+		{"价格超 1e16", domain.PeriodKindDays, 1, subscriptionAmountMax + 1, 0, 0, 0, false},
+		{"授信超 1e16", domain.PeriodKindDays, 1, 0, subscriptionAmountMax + 1, 0, 0, false},
+		{"负价格", domain.PeriodKindDays, 1, -1, 0, 0, 0, false},
+		{"负并发", domain.PeriodKindDays, 1, 1, 0, -1, 0, false},
+		{"宽限超 30", domain.PeriodKindDays, 1, 1, 0, 0, 31, false},
+		{"价格恰在上界", domain.PeriodKindDays, 1, subscriptionAmountMax, subscriptionAmountMax, 0, 30, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := validateSubscriptionTerms(c.kind, c.count, c.price, c.allow, c.floor, c.grace)
+			if c.ok {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidInput)
+		})
+	}
+}
+
+// TestSubscriptionSlotAndBoundary 槽号与边界的推导（spec §4.3：**不**从 started_at
+// 迭代；`subscriptions.period_start/period_end` 恒为 `B_m/B_{m+1}`）。
+func TestSubscriptionSlotAndBoundary(t *testing.T) {
+	svc := &Service{subLoc: time.UTC}
+	started := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
+	sub := &domain.Subscription{
+		PlanID: 1, PeriodKind: domain.PeriodKindMonths, PeriodCount: 1, AnchorDay: 1,
+		StartedAt: started, PeriodStart: started, PeriodEnd: started.AddDate(0, 1, 0),
+	}
+	mkCycle := func(n, seg int) *domain.SubscriptionCycle {
+		return &domain.SubscriptionCycle{CycleIndex: n, Segment: seg}
+	}
+
+	require.Equal(t, 0, currentSlot(nil), "无周期行 ⇒ 槽号 0")
+	require.Equal(t, 0, nextIssueSlot(nil))
+	require.Equal(t, 3, currentSlot([]*domain.SubscriptionCycle{mkCycle(0, 0), mkCycle(3, 1)}),
+		"当前槽 = max(cycle_index)（与 segment 无关）")
+	require.Equal(t, 4, nextIssueSlot([]*domain.SubscriptionCycle{mkCycle(0, 0), mkCycle(3, 1)}))
+
+	t.Run("n == m ⇒ (period_start, period_end)", func(t *testing.T) {
+		start, end, err := svc.cycleBoundary(sub, nil, 0)
+		require.NoError(t, err)
+		require.Equal(t, sub.PeriodStart, start)
+		require.Equal(t, sub.PeriodEnd, end)
+	})
+
+	t.Run("n == m+1 ⇒ (period_end, nextBoundary)", func(t *testing.T) {
+		cur := []*domain.SubscriptionCycle{mkCycle(0, 0)}
+		start, end, err := svc.cycleBoundary(sub, cur, 1)
+		require.NoError(t, err)
+		require.Equal(t, sub.PeriodEnd, start)
+		require.Equal(t, sub.PeriodEnd.AddDate(0, 1, 0), end,
+			"下一边界按当前条款从 period_end 推进（锚点不漂、不迭代 started_at）")
+	})
+
+	t.Run("其它槽号是接线错误", func(t *testing.T) {
+		_, _, err := svc.cycleBoundary(sub, nil, 5)
+		require.ErrorIs(t, err, domain.ErrInternal)
+	})
+
+	t.Run("nextBoundary 用当前条款（升级后网格原点重设）", func(t *testing.T) {
+		upgraded := *sub
+		upgraded.PeriodCount = 2 // 换成两个月
+		next, err := svc.nextBoundary(&upgraded)
+		require.NoError(t, err)
+		require.Equal(t, sub.PeriodEnd.AddDate(0, 2, 0), next,
+			"换条款后只影响 B_{n+1} 之后的边界")
+	})
+}
+
+// TestRecomputeStatusSkipsPurchasePending S13：purchase-pending 不被派生改 active。
+func TestRecomputeStatusSkipsPurchasePending(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeStore()
+	svc := &Service{store: fs, inv: &invRecorder{}}
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+
+	// 待支付（订单驱动）：锚点已在过去，派生式会算成 active——必须跳过。
+	pending := fs.seedSubscription(domain.Subscription{
+		UserID: 1, PlanID: 1, PeriodKind: domain.PeriodKindDays, PeriodCount: 30,
+		Status: domain.SubscriptionStatusPending, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.Add(-time.Hour), PeriodStart: now.Add(-time.Hour), PeriodEnd: now.AddDate(0, 0, 30),
+		AnchorDay: 15,
+	})
+	err := fs.WithTx(ctx, func(tx repository.TxStore) error {
+		st, err := svc.recomputeStatusTx(ctx, tx, pending, now)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusPending, st,
+			"purchase-pending 是「待支付」，不由 started_at 派生")
+		return nil
+	})
+	require.NoError(t, err)
+
+	// 管理员排期（时间驱动）：锚点在将来 ⇒ pending 也是派生的，但这一类**会**被重算。
+	scheduled := fs.seedSubscription(domain.Subscription{
+		UserID: 2, PlanID: 1, PeriodKind: domain.PeriodKindDays, PeriodCount: 30,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourceAdmin,
+		StartedAt: now.Add(24 * time.Hour), PeriodStart: now.Add(24 * time.Hour),
+		PeriodEnd: now.AddDate(0, 0, 31), AnchorDay: 16,
+	})
+	err = fs.WithTx(ctx, func(tx repository.TxStore) error {
+		st, err := svc.recomputeStatusTx(ctx, tx, scheduled, now)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusPending, st)
+		require.Equal(t, domain.SubscriptionStatusPending, scheduled.Status)
+		return nil
+	})
+	require.NoError(t, err)
+	got, err := fs.GetSubscription(ctx, scheduled.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusPending, got.Status, "派生值已落库")
+}
+
+// TestSubscriptionEnabledReadFace `SubscriptionEnabled()` 读快照（缺省 false）。
+func TestSubscriptionEnabledReadFace(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeStore()
+	snap := settingssnap.New(fs, nil)
+	require.NoError(t, snap.Load(ctx))
+	svc := &Service{store: fs, settings: snap}
+	require.False(t, svc.SubscriptionEnabled(), "缺省关闭 = 现状行为不变")
+
+	_, err := fs.SetSetting(ctx, domain.SettingSubscriptionEnabled, domain.SettingTypeSwitch, "true")
+	require.NoError(t, err)
+	require.NoError(t, snap.Load(ctx))
+	require.True(t, svc.SubscriptionEnabled())
+}
+
+// TestUserPlanAndSubscriptionListGates 用户面读受总开关约束（spec §1 降级面）。
+func TestUserPlanAndSubscriptionListGates(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeStore()
+	svc := &Service{store: fs, inv: &invRecorder{}}
+
+	_, _, err := svc.ListAvailableSubscriptionPlans(ctx, 0, 0)
+	require.ErrorIs(t, err, ErrFeatureDisabled, "feature 关 ⇒ 503 语义")
+	require.ErrorIs(t, err, ErrUnavailable)
+
+	_, err = svc.ListUserSubscriptions(ctx, 1)
+	require.ErrorIs(t, err, ErrFeatureDisabled)
+
+	// 管理员面不受总开关限制（运营保留能力）。
+	_, _, err = svc.ListSubscriptionPlans(ctx, inputmodel.PlanListQuery{})
+	require.NoError(t, err)
+
+	// 可售过滤：停用/软删的套餐不出现在用户面。
+	fs.seedPlan(domain.SubscriptionPlan{Name: "off", PeriodKind: domain.PeriodKindDays,
+		PeriodCount: 30, Price: 100, Enabled: false})
+	fs.seedPlan(domain.SubscriptionPlan{Name: "on", PeriodKind: domain.PeriodKindDays,
+		PeriodCount: 30, Price: 100, Enabled: true})
+	// 打开总开关（读面在 service 层收口，因此这里必须走真实快照）。
+	_, err = fs.SetSetting(ctx, domain.SettingSubscriptionEnabled, domain.SettingTypeSwitch, "true")
+	require.NoError(t, err)
+	snap := settingssnap.New(fs, nil)
+	require.NoError(t, snap.Load(ctx))
+	svc.settings = snap
+	plans, total, err := svc.ListAvailableSubscriptionPlans(ctx, 0, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	require.Len(t, plans, 1)
+	require.Equal(t, "on", plans[0].Name)
+}
+
+// TestCheckoutGuards checkout 的三道门禁 + 陈旧 pending 清理（spec §1.1 / §9 S9）。
+func TestCheckoutGuards(t *testing.T) {
+	ctx := context.Background()
+	svc, fs := newSubService(t)
+	now := time.Now().UTC()
+
+	disabled := fs.seedPlan(domain.SubscriptionPlan{Name: "sub-off", PeriodKind: domain.PeriodKindDays,
+		PeriodCount: 30, Price: 100_000_000, Allowance: 50_000_000, Enabled: false})
+	live := fs.seedPlan(domain.SubscriptionPlan{Name: "sub-live", PeriodKind: domain.PeriodKindDays,
+		PeriodCount: 30, Price: 100_000_000, Allowance: 50_000_000, Enabled: true})
+	u := seedUser(t, fs, "sub-checkout@example.com", 0, 0)
+
+	t.Run("套餐不可用 ⇒ 404", func(t *testing.T) {
+		_, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+			PlanID: disabled.ID, PayType: "alipay",
+		})
+		require.ErrorIs(t, err, ErrPlanUnavailable)
+		require.ErrorIs(t, err, ErrNotFound)
+	})
+
+	t.Run("未知套餐 ⇒ 404", func(t *testing.T) {
+		_, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+			PlanID: 999_999, PayType: "alipay",
+		})
+		require.ErrorIs(t, err, ErrPlanUnavailable)
+	})
+
+	t.Run("正常下单：pending 订阅行 + 订单同事务", func(t *testing.T) {
+		res, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+			PlanID: live.ID, PayType: "alipay",
+		})
+		require.NoError(t, err)
+		require.NotZero(t, res.SubscriptionID)
+		require.Contains(t, res.PayURL, "https://pay.example.com/")
+		require.Equal(t, domain.OrderKindSubscription, res.Order.Kind)
+		require.Equal(t, domain.OrderStatusPending, res.Order.Status)
+		require.Equal(t, live.Price, res.Order.CreditMilli, "pending 单锁价 = plan.price")
+		require.NotNil(t, res.Order.SubscriptionID)
+		require.Equal(t, res.SubscriptionID, *res.Order.SubscriptionID)
+		require.NotZero(t, res.Order.ExpiresAt.After(res.Order.CreatedAt), "expires_at = created_at + ttl")
+
+		sub, err := fs.GetSubscription(ctx, res.SubscriptionID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusPending, sub.Status)
+		require.Equal(t, domain.SubscriptionSourcePurchase, sub.Source)
+		require.False(t, sub.AutoRenew)
+		require.Equal(t, now.Truncate(24*time.Hour).Day(), sub.AnchorDay, "anchor_day = day(now in subLoc=UTC)")
+	})
+
+	t.Run("有活跃订阅（未决订单有效）⇒ 409", func(t *testing.T) {
+		_, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+			PlanID: live.ID, PayType: "alipay",
+		})
+		require.ErrorIs(t, err, ErrSubscriptionExists)
+		require.ErrorIs(t, err, ErrConflict)
+	})
+
+	t.Run("陈旧 pending 被清理后可以重新下单", func(t *testing.T) {
+		active, err := fs.GetActiveSubscriptionByUser(ctx, u.ID)
+		require.NoError(t, err)
+		require.NotNil(t, active)
+		// 把未决订单的 expires_at 拨到过去 = 弃单（spec §1.1 的 `orders.expires_at <= now()`）。
+		fs.mu.Lock()
+		for _, o := range fs.orders {
+			if o.SubscriptionID != nil && *o.SubscriptionID == active.ID {
+				o.ExpiresAt = now.Add(-time.Minute)
+			}
+		}
+		fs.mu.Unlock()
+
+		res, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+			PlanID: live.ID, PayType: "alipay",
+		})
+		require.NoError(t, err, "陈旧 pending 行被置 canceled 后不再占用一人一活跃名额")
+
+		old, err := fs.GetSubscription(ctx, active.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusCanceled, old.Status)
+		require.NotNil(t, old.CanceledAt, "canceled_at 必须写（否则下次 recomputeStatus 按 NULL 派生）")
+
+		events, err := fs.ListEvents(ctx, active.ID, 0)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Equal(t, domain.SubscriptionEventCheckoutAbandoned, events[0].Action)
+
+		require.NotEqual(t, active.ID, res.SubscriptionID, "新单是另一条 pending 行")
+	})
+
+	t.Run("price <= 0 ⇒ 400", func(t *testing.T) {
+		free := fs.seedPlan(domain.SubscriptionPlan{Name: "sub-free", PeriodKind: domain.PeriodKindDays,
+			PeriodCount: 30, Price: 0, Enabled: true})
+		other := seedUser(t, fs, "sub-free@example.com", 0, 0)
+		_, err := svc.CheckoutSubscription(ctx, other.ID, SubscriptionCheckoutInput{
+			PlanID: free.ID, PayType: "alipay",
+		})
+		require.ErrorIs(t, err, ErrInvalidInput)
+	})
+
+	t.Run("未知 pay_type ⇒ 400", func(t *testing.T) {
+		other := seedUser(t, fs, "sub-paytype@example.com", 0, 0)
+		_, err := svc.CheckoutSubscription(ctx, other.ID, SubscriptionCheckoutInput{
+			PlanID: live.ID, PayType: "bitcoin",
+		})
+		require.ErrorIs(t, err, ErrInvalidInput)
+	})
+}
+
+// TestSetAutoRenewGuards 自动续费开关：只能改自己的、非终态（spec §1 / S11）。
+func TestSetAutoRenewGuards(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeStore()
+	svc := &Service{store: fs, inv: &invRecorder{}}
+	now := time.Now().UTC()
+
+	sub := fs.seedSubscription(domain.Subscription{
+		UserID: 7, PlanID: 1, PeriodKind: domain.PeriodKindDays, PeriodCount: 30,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.Add(-24 * time.Hour), PeriodStart: now.Add(-24 * time.Hour),
+		PeriodEnd: now.AddDate(0, 0, 29), AnchorDay: now.Day(),
+	})
+
+	t.Run("别人的订阅 ⇒ 404（不暴露存在性）", func(t *testing.T) {
+		_, err := svc.SetSubscriptionAutoRenew(ctx, 8, sub.ID, true)
+		require.ErrorIs(t, err, ErrNotFound)
+	})
+
+	t.Run("自己的活跃订阅可开关 + 事件", func(t *testing.T) {
+		got, err := svc.SetSubscriptionAutoRenew(ctx, 7, sub.ID, true)
+		require.NoError(t, err)
+		require.True(t, got.AutoRenew)
+		events, err := fs.ListEvents(ctx, sub.ID, 0)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Equal(t, domain.SubscriptionEventAutoRenewOn, events[0].Action)
+		require.Equal(t, domain.SubscriptionActorUser, events[0].ActorKind)
+
+		_, err = svc.SetSubscriptionAutoRenew(ctx, 7, sub.ID, false)
+		require.NoError(t, err)
+		events, err = fs.ListEvents(ctx, sub.ID, 0)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionEventAutoRenewOff, events[0].Action)
+	})
+
+	t.Run("终态不可改 ⇒ 409", func(t *testing.T) {
+		dead := fs.seedSubscription(domain.Subscription{
+			UserID: 9, PlanID: 1, PeriodKind: domain.PeriodKindDays, PeriodCount: 30,
+			Status: domain.SubscriptionStatusCanceled, Source: domain.SubscriptionSourceAdmin,
+			StartedAt: now.Add(-48 * time.Hour), PeriodStart: now.Add(-48 * time.Hour),
+			PeriodEnd: now.Add(-24 * time.Hour), AnchorDay: now.Day(),
+		})
+		canceledAt := now.Add(-time.Hour)
+		dead.CanceledAt = &canceledAt
+		fs.mu.Lock()
+		fs.subs[dead.ID] = dead
+		fs.mu.Unlock()
+		_, err := svc.SetSubscriptionAutoRenew(ctx, 9, dead.ID, true)
+		require.ErrorIs(t, err, ErrSubscriptionInactive)
+		require.ErrorIs(t, err, ErrConflict)
+	})
+}
+
+// ---------- ② PG 面 ----------
+
+// pgSubRepos 造一个真仓储（每个用例一个私有克隆库）。
+func pgSubRepos(t *testing.T) *repository.Repository {
+	t.Helper()
+	dsn := pgtest.Clone(t)
+	pool := pgtest.OpenPool(t, dsn)
+	db := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = db.Close() })
+	repos, err := repository.NewWithPG(context.Background(),
+		entsql.OpenDB(dialect.Postgres, db), false, pool)
+	require.NoError(t, err)
+	return repos
+}
+
+// pgSubSvc 造「真仓储 + 最小 Service」（不发失效、不装配支付）。
+func pgSubSvc(t *testing.T) (*Service, *repository.Repository) {
+	t.Helper()
+	repos := pgSubRepos(t)
+	return &Service{store: repos, inv: &invRecorder{}}, repos
+}
+
+// subPGStore 在真仓储上覆盖支付读面（checkout 只需要「有一条可售渠道」）。
+type subPGStore struct {
+	*repository.Repository
+	pay *paymentAccountStore
+}
+
+func (s *subPGStore) ListPaymentAccounts(ctx context.Context) ([]*domain.PaymentAccount, error) {
+	return s.pay.ListPaymentAccounts(ctx)
+}
+
+func (s *subPGStore) ListAllPaymentChannels(ctx context.Context) ([]*domain.PaymentChannel, error) {
+	return s.pay.ListAllPaymentChannels(ctx)
+}
+
+// pgSubCheckoutSvc 装配 checkout/履约需要的依赖：设置快照（订阅+支付开、回调基址）
+// + 支付协议替身 + 一条可售渠道。
+func pgSubCheckoutSvc(t *testing.T) (*Service, *repository.Repository) {
+	t.Helper()
+	repos := pgSubRepos(t)
+	ctx := context.Background()
+	_, err := repos.SetSetting(ctx, domain.SettingSubscriptionEnabled, domain.SettingTypeSwitch, "true")
+	require.NoError(t, err)
+	_, err = repos.SetSetting(ctx, domain.SettingPaymentEnabled, domain.SettingTypeSwitch, "true")
+	require.NoError(t, err)
+	_, err = repos.SetSetting(ctx, domain.SettingNotifyBaseURL, domain.SettingTypeString, "https://api.example.com")
+	require.NoError(t, err)
+	_, err = repos.SetSetting(ctx, domain.SettingOrderTTLMinutes, domain.SettingTypeNumber, "30")
+	require.NoError(t, err)
+
+	pay := &paymentAccountStore{
+		fakeStore: newFakeStore(),
+		accounts: []*domain.PaymentAccount{{
+			ID: 1, Key: "subpay_main", Provider: "subpay", MerchantRef: "merchant-sub",
+			DisplayName: "sub", Enabled: true, Priority: 0,
+			Config: json.RawMessage(`{"token":"tok"}`), ConfigRevision: 1,
+		}},
+		channels: map[int64][]*domain.PaymentChannel{
+			1: {{AccountID: 1, PayType: "alipay", Enabled: true, Currency: "CNY",
+				RateMicro: 7_200_000, MinUSD: 0, MaxUSD: 100_000}},
+		},
+	}
+	store := &subPGStore{Repository: repos, pay: pay}
+	snap := settingssnap.New(store, nil)
+	require.NoError(t, snap.Load(ctx))
+	reg, err := domain.NewProviderRegistry([]domain.PaymentProvider{subTestProvider{name: "subpay"}})
+	require.NoError(t, err)
+	svc := New(Deps{
+		Store: store, Invalidate: NopInvalidator{}, EmailCodeStore: newFakeStore(),
+		SettingsSnapshot: snap, PaymentRegistry: reg,
+	})
+	return svc, repos
+}
+
+// pgSubExec 在**另一条连接**上执行一条语句（A3 的 FEFO 交错用例需要并发会话）。
+func pgSubExec(ctx context.Context, t *testing.T, query string, args ...any) error {
+	t.Helper()
+	conn, err := pgx.Connect(ctx, pgtest.Clone(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	_, err = conn.Exec(ctx, query, args...)
+	return err
+}
+
+// pgSubUserRow 建一个可挂订阅的用户。
+func pgSubUserRow(t *testing.T, repos *repository.Repository, email string, balance int64) *domain.User {
+	t.Helper()
+	ctx := context.Background()
+	u, err := repos.CreateUser(ctx, &domain.User{
+		Email: email, PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	if balance != 0 {
+		require.NoError(t, repos.UpdateUserBalance(ctx, u.ID, balance))
+	}
+	return u
+}
+
+// pgSubPlanRow 建一个套餐。
+func pgSubPlanRow(t *testing.T, repos *repository.Repository, name string, kind string, count int,
+	price, allowance int64) *domain.SubscriptionPlan {
+	t.Helper()
+	p, err := repos.CreatePlan(context.Background(), &domain.SubscriptionPlan{
+		Name: name, PeriodKind: kind, PeriodCount: count, Price: price, Allowance: allowance,
+		Enabled: true, GraceDays: 2,
+	})
+	require.NoError(t, err)
+	return p
+}
+
+// pgSubSeed 直接在库里种一条订阅行（绕过 service 的时间推导——测试需要「当前周期
+// 已经过去」这类无法用真实时钟造出来的状态）。
+func pgSubSeed(t *testing.T, repos *repository.Repository, sub *domain.Subscription) *domain.Subscription {
+	t.Helper()
+	created, err := repos.CreateSubscription(context.Background(), sub)
+	require.NoError(t, err)
+	return created
+}
+
+// pgSubSeedCycle 种一条周期行并回填授信行（`issue` 的三句写法的等价物）。
+func pgSubSeedCycle(t *testing.T, repos *repository.Repository, cycle *domain.SubscriptionCycle, grantAmount int64) (*domain.SubscriptionCycle, *int64) {
+	t.Helper()
+	ctx := context.Background()
+	id, inserted, err := repos.InsertCycle(ctx, cycle)
+	require.NoError(t, err)
+	require.True(t, inserted)
+	var tempID *int64
+	if grantAmount > 0 {
+		note := fmt.Sprintf("sub:%d:%d", cycle.SubscriptionID, cycle.CycleIndex)
+		tid, err := repos.CreateTempBalanceReturningID(ctx, 1, grantAmount, &cycle.PeriodEnd, &note)
+		require.NoError(t, err)
+		require.NoError(t, repos.SetCycleGrant(ctx, id, tid))
+		tempID = &tid
+	}
+	out, err := repos.GetCycle(ctx, cycle.SubscriptionID, cycle.CycleIndex, cycle.Segment)
+	require.NoError(t, err)
+	return out, tempID
+}
+
+// TestAdminCreateSubscription_PG S2：后台开通的两条路径（将来 pending / 立即 issue）
+// + anchor_day + 免单无订单 + 事件。
+func TestAdminCreateSubscription_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-admin-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	u := pgSubUserRow(t, repos, "pg-admin-sub@example.com", 0)
+	// PG 的 timestamptz 是微秒精度：夹具一律截到微秒，否则往返比较会差纳秒。
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	t.Run("将来 ⇒ 只建行（pending），不发放", func(t *testing.T) {
+		starts := now.Add(72 * time.Hour)
+		sub, err := svc.CreateSubscription(ctx, AdminSubscriptionInput{
+			UserID: u.ID, PlanID: plan.ID, StartsAt: starts,
+		})
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusPending, sub.Status)
+		require.Equal(t, domain.SubscriptionSourceAdmin, sub.Source)
+		require.Equal(t, starts.UTC(), sub.StartedAt.UTC())
+		require.Equal(t, starts.UTC(), sub.PeriodStart.UTC(), "period_start = B_0 = started_at")
+		require.Equal(t, starts.AddDate(0, 0, 30).UTC(), sub.PeriodEnd.UTC(), "period_end = B_1")
+		require.Equal(t, starts.Day(), sub.AnchorDay, "anchor_day = day(started_at in subLoc)")
+
+		cycles, err := repos.ListCycles(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Empty(t, cycles, "排期未开始不发放")
+
+		events, err := repos.ListEvents(ctx, sub.ID, 0)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Equal(t, domain.SubscriptionEventAdminGrantNoOrder, events[0].Action)
+		require.Equal(t, domain.SubscriptionActorAdmin, events[0].ActorKind)
+	})
+
+	t.Run("过去 ⇒ 立即 issue(n=0)，免单无订单", func(t *testing.T) {
+		// 容差窗内（2 × sweep_interval = 120s）⇒ 首期按整周期发放（设计 §7.2 F2 第 1 条）。
+		starts := now.Add(-10 * time.Second)
+		// 另一个用户：`subscriptions_one_active_user` 是「一人一活跃」，上一条 pending
+		// 行仍占着同一用户的名额（这正是那条索引要表达的语义）。
+		other := pgSubUserRow(t, repos, "pg-admin-sub-past@example.com", 0)
+		sub, err := svc.CreateSubscription(ctx, AdminSubscriptionInput{
+			UserID: other.ID, PlanID: plan.ID, StartsAt: starts,
+		})
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusActive, sub.Status)
+
+		cycles, err := repos.ListCycles(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Len(t, cycles, 1)
+		c := cycles[0]
+		require.Equal(t, 0, c.CycleIndex)
+		require.Equal(t, 0, c.Segment)
+		require.Nil(t, c.OrderID, "管理员补发没有付款单")
+		require.Zero(t, c.ChargedAmount, "免单")
+		require.Equal(t, 10000, c.ProrationBP, "容差内 ⇒ 整周期（2×sweep_interval）")
+		require.Equal(t, int64(1_000), c.GrantedAmount)
+		require.Nil(t, c.ChangeKind, "整周期首期不写 change_kind")
+		require.NotNil(t, c.GrantTempBalanceID, "授信行必须回填")
+
+		grant, err := repos.GetTempBalance(ctx, *c.GrantTempBalanceID)
+		require.NoError(t, err)
+		require.Equal(t, int64(1_000), grant.Amount)
+		require.Equal(t, sub.PeriodEnd.UTC(), grant.ExpiresAt.UTC(), "授信 expires_at = period_end（作废由到期自然发生）")
+		require.Contains(t, *grant.Note, fmt.Sprintf("sub:%d:0", sub.ID))
+
+		after, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusActive, after.Status)
+	})
+
+	t.Run("首期已整期过去 ⇒ cycle_skipped，不建行", func(t *testing.T) {
+		other := pgSubUserRow(t, repos, "pg-admin-skip@example.com", 0)
+		starts := now.AddDate(0, 0, -100)
+		sub, err := svc.CreateSubscription(ctx, AdminSubscriptionInput{
+			UserID: other.ID, PlanID: plan.ID, StartsAt: starts,
+		})
+		require.NoError(t, err)
+		cycles, err := repos.ListCycles(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Empty(t, cycles, "整周期已过 ⇒ 不补发（绝不签发已过期授信）")
+		events, err := repos.ListEvents(ctx, sub.ID, 0)
+		require.NoError(t, err)
+		var skipped bool
+		for _, e := range events {
+			if e.Action == domain.SubscriptionEventCycleSkipped {
+				skipped = true
+			}
+		}
+		require.True(t, skipped, "跳过必须留证据（管理员据此判断补开还是退款）")
+		require.Equal(t, domain.SubscriptionStatusExpired, sub.Status)
+	})
+
+	t.Run("软删套餐 ⇒ 404", func(t *testing.T) {
+		gone := pgSubPlanRow(t, repos, "pg-admin-gone", domain.PeriodKindDays, 30, 100, 0)
+		require.NoError(t, repos.SoftDeletePlan(ctx, gone.ID))
+		other := pgSubUserRow(t, repos, "pg-admin-gone-user@example.com", 0)
+		_, err := svc.CreateSubscription(ctx, AdminSubscriptionInput{
+			UserID: other.ID, PlanID: gone.ID,
+		})
+		require.ErrorIs(t, err, ErrPlanUnavailable)
+	})
+}
+
+// TestIssueIdempotent_PG S3/S15：同槽同段只发一次；**8 并发**只有一个 issued。
+func TestIssueIdempotent_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-issue-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	u := pgSubUserRow(t, repos, "pg-issue@example.com", 0)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	sub, err := svc.CreateSubscription(ctx, AdminSubscriptionInput{
+		UserID: u.ID, PlanID: plan.ID, StartsAt: now.Add(-time.Minute),
+	})
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusActive, sub.Status)
+
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 1, "开通时已发首期")
+
+	t.Run("重复 issue 同槽返回 already（不报错、不建第二行）", func(t *testing.T) {
+		outcome := IssueOutcomeIssued
+		require.NoError(t, repos.WithTx(ctx, func(tx repository.TxStore) error {
+			locked, err := tx.GetSubscriptionForUpdate(ctx, sub.ID)
+			require.NoError(t, err)
+			var issueErr error
+			outcome, issueErr = svc.issueTx(ctx, tx, locked, 0, 0, nil, 0,
+				domain.SubscriptionActorWorker, 0, now)
+			return issueErr
+		}))
+		require.Equal(t, IssueOutcomeAlready, outcome)
+		again, err := repos.ListCycles(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Len(t, again, 1, "subscription_cycles_slot_key 是闸门")
+	})
+
+	t.Run("8 并发同槽发放只成功一次", func(t *testing.T) {
+		other := pgSubUserRow(t, repos, "pg-issue-race@example.com", 0)
+		raceSub := pgSubSeed(t, repos, &domain.Subscription{
+			UserID: other.ID, PlanID: plan.ID,
+			PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance,
+			Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourceAdmin,
+			StartedAt: now.Add(-time.Minute), PeriodStart: now.Add(-time.Minute),
+			PeriodEnd: now.AddDate(0, 0, 30), AnchorDay: now.Day(),
+		})
+
+		const workers = 8
+		start := make(chan struct{})
+		outcomes := make([]IssueOutcome, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				errs[i] = repos.WithTx(ctx, func(tx repository.TxStore) error {
+					locked, err := tx.GetSubscriptionForUpdate(ctx, raceSub.ID)
+					if err != nil {
+						return err
+					}
+					outcomes[i], err = svc.issueTx(ctx, tx, locked, 0, 0, nil, 0,
+						domain.SubscriptionActorWorker, 0, now)
+					return err
+				})
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		issued := 0
+		for i, err := range errs {
+			require.NoError(t, err, "worker %d", i)
+			if outcomes[i] == IssueOutcomeIssued {
+				issued++
+			}
+		}
+		require.Equal(t, 1, issued, "同一槽只允许一次真实发放")
+		rows, err := repos.ListCycles(ctx, raceSub.ID)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+	})
+}
+
+// TestGrantSubscriptionCycle_PG 补发：收口上一期 → 在 meta 槽发放；幂等。
+func TestGrantSubscriptionCycle_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-grant-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	u := pgSubUserRow(t, repos, "pg-grant@example.com", 0)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// 当前周期已经过去（period_end = now-5d），下一期的边界（period_end+30d）在将来。
+	periodStart := now.AddDate(0, 0, -35)
+	periodEnd := now.AddDate(0, 0, -5)
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourceAdmin,
+		StartedAt: periodStart, PeriodStart: periodStart, PeriodEnd: periodEnd,
+		AnchorDay: periodStart.Day(),
+	})
+	_, tempID := pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		PeriodStart: periodStart, PeriodEnd: periodEnd,
+		GrantedAmount: 1_000, ProrationBP: 10000,
+	}, 700)
+	require.NotNil(t, tempID)
+
+	t.Run("到点补发下一期：先收口上一期", func(t *testing.T) {
+		outcome, issued, err := svc.GrantSubscriptionCycle(ctx, sub.ID, 0)
+		require.NoError(t, err)
+		require.Equal(t, IssueOutcomeIssued, outcome)
+		require.NotNil(t, issued)
+		require.Equal(t, 1, issued.CycleIndex)
+		require.Equal(t, 0, issued.Segment)
+		require.Nil(t, issued.OrderID, "免单补发没有订单")
+		require.Zero(t, issued.ChargedAmount)
+		require.Greater(t, issued.ProrationBP, 0)
+		require.Less(t, issued.ProrationBP, 10000, "迟到 ⇒ 折算（不吞已付时长）")
+		require.Equal(t, domain.SubscriptionChangeKind(""), derefKind(issued.ChangeKind),
+			"非首期不写 initial_partial")
+
+		// 上一期已收口（收口点唯一：下一期发放前）。
+		old, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+		require.NoError(t, err)
+		require.NotNil(t, old.SettledAt)
+		require.Equal(t, domain.SubscriptionCloseReasonExpire, *old.CloseReason)
+		require.Equal(t, int64(700), old.UnusedAmount, "unused 快照来自收口那一刻的授信行")
+
+		// 订阅时间真值推进到 B_1/B_2。
+		after, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, periodEnd.UTC(), after.PeriodStart.UTC())
+		require.Equal(t, periodEnd.AddDate(0, 0, 30).UTC(), after.PeriodEnd.UTC())
+		require.Equal(t, domain.SubscriptionStatusActive, after.Status)
+		require.Equal(t, periodStart.UTC(), after.StartedAt.UTC(), "锚点永不改写")
+	})
+
+	t.Run("重放幂等：仍返回 already 或已存在周期", func(t *testing.T) {
+		// period_end 已经推到将来 ⇒ 补发前置变成 409（这就是幂等的外部形态）。
+		_, _, err := svc.GrantSubscriptionCycle(ctx, sub.ID, 0)
+		require.ErrorIs(t, err, ErrConflict)
+	})
+
+	t.Run("period_end 未到 ⇒ 409", func(t *testing.T) {
+		fresh := pgSubSeed(t, repos, &domain.Subscription{
+			UserID: pgSubUserRow(t, repos, "pg-grant-fresh@example.com", 0).ID, PlanID: plan.ID,
+			PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance,
+			Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourceAdmin,
+			StartedAt: now.Add(-time.Hour), PeriodStart: now.Add(-time.Hour),
+			PeriodEnd: now.AddDate(0, 0, 29), AnchorDay: now.Day(),
+		})
+		_, _, err := svc.GrantSubscriptionCycle(ctx, fresh.ID, 0)
+		require.ErrorIs(t, err, ErrConflict)
+	})
+}
+
+func derefKind(k *domain.SubscriptionChangeKind) domain.SubscriptionChangeKind {
+	if k == nil {
+		return ""
+	}
+	return *k
+}
+
+// TestPatchSubscriptionCycle_PG S5：改本期额度（不改条款、下一期回套餐值）。
+func TestPatchSubscriptionCycle_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-patch-cycle", domain.PeriodKindDays, 30, 100, 1_000)
+	u := pgSubUserRow(t, repos, "pg-patch-cycle@example.com", 0)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourceAdmin,
+		StartedAt: now.AddDate(0, 0, -5), PeriodStart: now.AddDate(0, 0, -5),
+		PeriodEnd: now.AddDate(0, 0, 25), AnchorDay: now.Day(),
+	})
+	_, tempID := pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		PeriodStart: now.AddDate(0, 0, -5), PeriodEnd: now.AddDate(0, 0, 25),
+		GrantedAmount: 1_000, ProrationBP: 10000,
+	}, 1_000)
+	require.NotNil(t, tempID)
+
+	t.Run("调小：只改本期，不追缴", func(t *testing.T) {
+		got, err := svc.PatchSubscriptionCycle(ctx, sub.ID, 0, 400, 0)
+		require.NoError(t, err)
+		require.Equal(t, int64(400), got.GrantedAmount)
+		grant, err := repos.GetTempBalance(ctx, *tempID)
+		require.NoError(t, err)
+		require.Equal(t, int64(400), grant.Amount, "delta = 400-1000 = -600")
+
+		terms, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, int64(1_000), terms.Allowance, "条款不动（下一期回到套餐值）")
+
+		events, err := repos.ListEvents(ctx, sub.ID, 0)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionEventCycleOverride, events[0].Action)
+		var detail map[string]any
+		require.NoError(t, json.Unmarshal(events[0].Detail, &detail))
+		require.EqualValues(t, 1_000, detail["old_granted"])
+		require.EqualValues(t, 400, detail["new_granted"])
+		require.EqualValues(t, 1_000, detail["old_amount"])
+		require.EqualValues(t, 400, detail["new_amount"])
+	})
+
+	t.Run("调大：加授信", func(t *testing.T) {
+		got, err := svc.PatchSubscriptionCycle(ctx, sub.ID, 0, 2_500, 0)
+		require.NoError(t, err)
+		require.Equal(t, int64(2_500), got.GrantedAmount)
+		grant, err := repos.GetTempBalance(ctx, *tempID)
+		require.NoError(t, err)
+		require.Equal(t, int64(2_500), grant.Amount)
+	})
+
+	t.Run("调成负数 ⇒ 400", func(t *testing.T) {
+		_, err := svc.PatchSubscriptionCycle(ctx, sub.ID, 0, -1, 0)
+		require.ErrorIs(t, err, ErrInvalidInput)
+	})
+
+	t.Run("已收口周期 ⇒ 409", func(t *testing.T) {
+		require.NoError(t, repos.WithTx(ctx, func(tx repository.TxStore) error {
+			open, err := tx.GetOpenCycleForUpdate(ctx, sub.ID)
+			require.NoError(t, err)
+			_, err = tx.SetCycleSettled(ctx, open.ID, domain.SubscriptionCloseReasonRevoke, 0)
+			return err
+		}))
+		_, err := svc.PatchSubscriptionCycle(ctx, sub.ID, 0, 10, 0)
+		require.ErrorIs(t, err, ErrConflict)
+	})
+}
+
+// TestPatchSubscriptionTerms_PG S6：改条款只影响后续（不改当前周期/授信）。
+func TestPatchSubscriptionTerms_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-patch-terms", domain.PeriodKindDays, 30, 100, 1_000)
+	u := pgSubUserRow(t, repos, "pg-patch-terms@example.com", 0)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourceAdmin,
+		StartedAt: now.AddDate(0, 0, -5), PeriodStart: now.AddDate(0, 0, -5),
+		PeriodEnd: now.AddDate(0, 0, 25), AnchorDay: now.Day(),
+	})
+	cycle, _ := pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		PeriodStart: now.AddDate(0, 0, -5), PeriodEnd: now.AddDate(0, 0, 25),
+		GrantedAmount: 1_000, ProrationBP: 10000,
+	}, 1_000)
+
+	got, err := svc.PatchSubscriptionTerms(ctx, sub.ID, SubscriptionTermsInput{
+		PeriodKind: domain.PeriodKindMonths, PeriodCount: 3,
+		Price: 5_000, Allowance: 7_000, ConcurrencyFloor: 4, GraceDays: 5,
+	}, 0)
+	require.NoError(t, err)
+	require.Equal(t, domain.PeriodKindMonths, got.PeriodKind)
+	require.Equal(t, int64(7_000), got.Allowance)
+	require.Equal(t, 5, got.GraceDays)
+	require.Equal(t, now.AddDate(0, 0, -5).UTC(), got.PeriodStart.UTC(), "不改时间真值")
+	require.Equal(t, now.AddDate(0, 0, 25).UTC(), got.PeriodEnd.UTC())
+
+	after, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(1_000), after.GrantedAmount, "当前周期行不受影响")
+	require.Equal(t, int64(1_000), after.Allowance, "周期行的条款快照不变")
+
+	// 下一期的边界按**新条款**推进（网格原点重设只作用于下一周期）。
+	require.NoError(t, repos.WithTx(ctx, func(tx repository.TxStore) error {
+		locked, err := tx.GetSubscriptionForUpdate(ctx, sub.ID)
+		if err != nil {
+			return err
+		}
+		next, err := svc.nextBoundary(locked)
+		if err != nil {
+			return err
+		}
+		want, err := domain.AdvanceBoundary(now.AddDate(0, 0, 25), domain.PeriodKindMonths, 3,
+			now.Day(), time.UTC)
+		if err != nil {
+			return err
+		}
+		require.Equal(t, want.UTC(), next.UTC(),
+			"B_{n+1} 之后按新条款 advance（anchor_day 钳制，不迭代 started_at）")
+		_ = cycle
+		return nil
+	}))
+}
+
+// TestRevokeSubscription_PG S7：吊销 = 收口 + 零化授信 + canceled；不扣余额。
+func TestRevokeSubscription_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-revoke", domain.PeriodKindDays, 30, 100, 1_000)
+	u := pgSubUserRow(t, repos, "pg-revoke@example.com", 5_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.AddDate(0, 0, -5), PeriodStart: now.AddDate(0, 0, -5),
+		PeriodEnd: now.AddDate(0, 0, 25), AnchorDay: now.Day(),
+	})
+	_, tempID := pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		PeriodStart: now.AddDate(0, 0, -5), PeriodEnd: now.AddDate(0, 0, 25),
+		GrantedAmount: 1_000, ProrationBP: 10000,
+	}, 800)
+
+	got, err := svc.RevokeSubscription(ctx, sub.ID, 0)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusCanceled, got.Status)
+	require.NotNil(t, got.CanceledAt)
+
+	cycle, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+	require.NoError(t, err)
+	require.NotNil(t, cycle.SettledAt)
+	require.Equal(t, domain.SubscriptionCloseReasonRevoke, *cycle.CloseReason)
+	require.Equal(t, int64(800), cycle.UnusedAmount, "作废前的剩余快照")
+
+	grant, err := repos.GetTempBalance(ctx, *tempID)
+	require.NoError(t, err)
+	require.Zero(t, grant.Amount, "吊销作废未用完授信（不倒扣）")
+
+	user, err := repos.GetUser(ctx, u.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(5_000), user.Balance, "不扣余额、不追缴")
+
+	events, err := repos.ListEvents(ctx, sub.ID, 0)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionEventRevoked, events[0].Action)
+
+	t.Run("重复吊销幂等", func(t *testing.T) {
+		again, err := svc.RevokeSubscription(ctx, sub.ID, 0)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusCanceled, again.Status)
+	})
+}
+
+// TestChangeSubscriptionUpgrade_PG S8/A23/A28：升级折算的每一步 + 时间真值不变 +
+// 余额不足整事务回滚 + 降级拒绝。
+func TestChangeSubscriptionUpgrade_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// 旧套餐：30 天 100 单位（日价 3.33）；新套餐：1 个月 500 单位（日价 16.67）⇒ 升级。
+	oldPlan := pgSubPlanRow(t, repos, "pg-up-old", domain.PeriodKindDays, 30, 100, 1_000)
+	newPlan := pgSubPlanRow(t, repos, "pg-up-new", domain.PeriodKindMonths, 1, 500, 2_000)
+	downPlan := pgSubPlanRow(t, repos, "pg-up-down", domain.PeriodKindDays, 30, 10, 100)
+
+	u := pgSubUserRow(t, repos, "pg-upgrade@example.com", 1_000)
+	periodStart := now.AddDate(0, 0, -10) // B_n（名义口径）
+	periodEnd := now.AddDate(0, 0, 20)    // B_{n+1}
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: oldPlan.ID,
+		PeriodKind: oldPlan.PeriodKind, PeriodCount: oldPlan.PeriodCount,
+		Price: oldPlan.Price, Allowance: oldPlan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: periodStart, PeriodStart: periodStart, PeriodEnd: periodEnd,
+		AnchorDay: periodStart.Day(),
+	})
+	// 首期迟到：周期行起点是付款时刻（periodStart+2d），而 subscriptions.period_start
+	// 仍是名义 B_0——这正是 S8 要求钉住的 r 口径（bp 的分母用 subscriptions 的列）。
+	cycleStart := periodStart.AddDate(0, 0, 2)
+	_, tempID := pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: oldPlan.ID, PeriodKind: oldPlan.PeriodKind, PeriodCount: oldPlan.PeriodCount,
+		Price: oldPlan.Price, Allowance: oldPlan.Allowance,
+		PeriodStart: cycleStart, PeriodEnd: periodEnd,
+		GrantedAmount: 1_000, ProrationBP: 6666,
+	}, 300)
+
+	t.Run("降级 ⇒ 400", func(t *testing.T) {
+		_, err := svc.ChangeSubscription(ctx, sub.ID, downPlan.ID, 0)
+		require.ErrorIs(t, err, ErrDowngradeNotAllowed)
+		require.ErrorIs(t, err, ErrInvalidInput)
+	})
+
+	t.Run("升级成功：折算/折抵/实收/条款替换/时间真值不变", func(t *testing.T) {
+		got, err := svc.ChangeSubscription(ctx, sub.ID, newPlan.ID, 0)
+		require.NoError(t, err)
+		require.Equal(t, newPlan.ID, got.PlanID)
+		require.Equal(t, int64(500), got.Price)
+		require.Equal(t, int64(2_000), got.Allowance)
+		require.Equal(t, periodStart.UTC(), got.PeriodStart.UTC(), "时间真值不变（仍是 B_n）")
+		require.Equal(t, periodEnd.UTC(), got.PeriodEnd.UTC(), "时间真值不变（仍是 B_{n+1}）")
+		require.Equal(t, periodStart.UTC(), got.StartedAt.UTC(), "锚点不变")
+		require.Equal(t, periodStart.Day(), got.AnchorDay)
+
+		// 旧周期收口（upgrade），unused 快照 = 收口那一刻授信行剩余。
+		old, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+		require.NoError(t, err)
+		require.NotNil(t, old.SettledAt)
+		require.Equal(t, domain.SubscriptionCloseReasonUpgrade, *old.CloseReason)
+		require.Equal(t, int64(300), old.UnusedAmount)
+
+		// 旧授信作废（amount=0 且 expires_at=now）。
+		oldGrant, err := repos.GetTempBalance(ctx, *tempID)
+		require.NoError(t, err)
+		require.Zero(t, oldGrant.Amount)
+
+		// 新周期段：同槽、segment+1、一次写齐七个值。
+		seg, err := repos.GetCycle(ctx, sub.ID, 0, 1)
+		require.NoError(t, err)
+		require.NotNil(t, seg)
+		require.NotNil(t, seg.ChangeKind)
+		require.Equal(t, domain.SubscriptionChangeUpgrade, *seg.ChangeKind)
+		// r 口径：bp 分母是 subscriptions.period_start/period_end（30 天），
+		// 不是周期行的付款时刻（28 天）⇒ floor(10000×20/30) = 6666。
+		require.Equal(t, 6666, seg.ProrationBP,
+			"bp 必须按名义口径算（迟到首期的周期行起点不参与）")
+		require.Equal(t, domain.GrantedUnits(2_000, 6666), seg.GrantedAmount)
+		require.Equal(t, int64(300), seg.CreditDiscount)
+		require.Equal(t, int64(34), seg.ChargedAmount, "应收 ceil(500×20/30)=334 − 折抵 300")
+		require.Equal(t, periodEnd.UTC(), seg.PeriodEnd.UTC(), "新段期末 = B_{n+1}（边界不变）")
+		require.NotNil(t, seg.OrderID, "升级的实收必须进 orders（现金流唯一口径）")
+		require.NotNil(t, seg.GrantTempBalanceID)
+
+		// 内部 paid 订单：provider=balance / rate_micro=1e6 / pay_minor=实收/1e7。
+		meta, err := repos.SubscriptionOrderMeta(ctx, *seg.OrderID)
+		require.NoError(t, err)
+		require.Equal(t, domain.OrderKindSubscription, meta.Kind)
+		require.NotNil(t, meta.CycleIndex)
+		require.Equal(t, 0, *meta.CycleIndex)
+		require.NotNil(t, meta.Segment)
+		require.Equal(t, 1, *meta.Segment)
+		ord, err := repos.GetOrderByID(ctx, *seg.OrderID)
+		require.NoError(t, err)
+		require.Equal(t, domain.OrderStatusPaid, ord.Status)
+		require.Equal(t, domain.ProviderName("balance"), ord.Provider)
+		require.Equal(t, "USD", ord.Currency)
+		require.Equal(t, int64(1_000_000), ord.RateMicro)
+		require.Equal(t, "balance", ord.PayType)
+		require.Empty(t, ord.AccountKey)
+		require.Equal(t, int64(34)/domain.MoneyUnitsPerCent, ord.PayMinor)
+		require.Equal(t, int64(34), ord.CreditMilli)
+
+		// 余额扣款 + 一条 subscription_charge 流水（balance_after 是扣款返回的新余额）。
+		user, err := repos.GetUser(ctx, u.ID)
+		require.NoError(t, err)
+		require.Equal(t, int64(1_000-34), user.Balance)
+		logs, _, err := repos.ListUserBalanceLogs(ctx, u.ID, repository.ListQuery{})
+		require.NoError(t, err)
+		require.Len(t, logs, 1)
+		require.Equal(t, domain.BalanceSourceSubscriptionCharge, logs[0].Source)
+		require.Equal(t, int64(-34), logs[0].Amount)
+		require.Equal(t, user.Balance, logs[0].BalanceAfter)
+
+		// 新授信行：amount = 应发、expires_at = B_{n+1}。
+		newGrant, err := repos.GetTempBalance(ctx, *seg.GrantTempBalanceID)
+		require.NoError(t, err)
+		require.Equal(t, seg.GrantedAmount, newGrant.Amount)
+		require.Equal(t, periodEnd.UTC(), newGrant.ExpiresAt.UTC())
+	})
+
+	t.Run("第二次升级同一套餐 ⇒ 降级（日价相等）400", func(t *testing.T) {
+		_, err := svc.ChangeSubscription(ctx, sub.ID, newPlan.ID, 0)
+		require.ErrorIs(t, err, ErrDowngradeNotAllowed, "newRate <= oldRate 是降级判据")
+	})
+}
+
+// TestChangeSubscriptionInsufficientBalance_PG 余额不足 ⇒ 400 且**整事务回滚**。
+func TestChangeSubscriptionInsufficientBalance_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	oldPlan := pgSubPlanRow(t, repos, "pg-upb-old", domain.PeriodKindDays, 30, 100, 1_000)
+	newPlan := pgSubPlanRow(t, repos, "pg-upb-new", domain.PeriodKindDays, 30, 900, 2_000)
+	u := pgSubUserRow(t, repos, "pg-upgrade-broke@example.com", 0) // 余额 0
+
+	periodStart := now.AddDate(0, 0, -10)
+	periodEnd := now.AddDate(0, 0, 20)
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: oldPlan.ID,
+		PeriodKind: oldPlan.PeriodKind, PeriodCount: oldPlan.PeriodCount,
+		Price: oldPlan.Price, Allowance: oldPlan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: periodStart, PeriodStart: periodStart, PeriodEnd: periodEnd,
+		AnchorDay: periodStart.Day(),
+	})
+	_, tempID := pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: oldPlan.ID, PeriodKind: oldPlan.PeriodKind, PeriodCount: oldPlan.PeriodCount,
+		Price: oldPlan.Price, Allowance: oldPlan.Allowance,
+		PeriodStart: periodStart, PeriodEnd: periodEnd,
+		GrantedAmount: 1_000, ProrationBP: 10000,
+	}, 100)
+
+	_, err := svc.ChangeSubscription(ctx, sub.ID, newPlan.ID, 0)
+	require.ErrorIs(t, err, ErrInsufficientBalance)
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	// 回滚：条款不变、旧周期未收口、旧授信未被作废、没有新周期段/订单/流水。
+	after, err := repos.GetSubscription(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Equal(t, oldPlan.ID, after.PlanID, "整事务回滚 ⇒ 条款不变")
+	require.Equal(t, int64(100), after.Price)
+
+	old, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+	require.NoError(t, err)
+	require.Nil(t, old.SettledAt, "旧周期不得被收口")
+	grant, err := repos.GetTempBalance(ctx, *tempID)
+	require.NoError(t, err)
+	require.Equal(t, int64(100), grant.Amount, "旧授信不得被作废")
+
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 1, "没有新段")
+	logs, _, err := repos.ListUserBalanceLogs(ctx, u.ID, repository.ListQuery{})
+	require.NoError(t, err)
+	require.Empty(t, logs, "没有余额流水")
+}
+
+// TestChangeSubscriptionNotActive_PG 前置：非 active / 已过期 ⇒ 409（防零元升级）。
+func TestChangeSubscriptionNotActive_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	oldPlan := pgSubPlanRow(t, repos, "pg-upn-old", domain.PeriodKindDays, 30, 100, 1_000)
+	newPlan := pgSubPlanRow(t, repos, "pg-upn-new", domain.PeriodKindDays, 30, 500, 2_000)
+
+	u := pgSubUserRow(t, repos, "pg-upgrade-dead@example.com", 10_000)
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: oldPlan.ID,
+		PeriodKind: oldPlan.PeriodKind, PeriodCount: oldPlan.PeriodCount,
+		Price: oldPlan.Price, Allowance: oldPlan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.AddDate(0, 0, -40), PeriodStart: now.AddDate(0, 0, -40),
+		PeriodEnd: now.AddDate(0, 0, -10), AnchorDay: now.Day(),
+	})
+	_, err := svc.ChangeSubscription(ctx, sub.ID, newPlan.ID, 0)
+	require.ErrorIs(t, err, ErrSubscriptionInactive)
+	require.ErrorIs(t, err, ErrConflict)
+}
+
+// TestCloseCycleInterleavesFEFO_PG S4/A3：`testBeforeCycleLock/testAfterCycleLock`
+// 把 closeCycle × FEFO 的交错做成**确定性**时序（禁 time.Sleep）。
+//
+// 结局 ②（FEFO 先扣）：吊销持有周期行锁但还没锁授信行时，FEFO 形状的条件扣命中
+// ⇒ 收口读到的 unused 是**扣后**值（600），随后零化不倒扣。
+func TestCloseCycleInterleavesFEFO_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	plan := pgSubPlanRow(t, repos, "pg-fefo-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	u := pgSubUserRow(t, repos, "pg-fefo@example.com", 0)
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.AddDate(0, 0, -5), PeriodStart: now.AddDate(0, 0, -5),
+		PeriodEnd: now.AddDate(0, 0, 25), AnchorDay: now.Day(),
+	})
+	_, tempID := pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		PeriodStart: now.AddDate(0, 0, -5), PeriodEnd: now.AddDate(0, 0, 25),
+		GrantedAmount: 1_000, ProrationBP: 10000,
+	}, 1_000)
+	require.NotNil(t, tempID)
+
+	afterLock := make(chan struct{})
+	fefoDone := make(chan struct{})
+	svc.testAfterCycleLock = func(context.Context) {
+		close(afterLock) // 周期行已锁、授信行未锁 —— 交错窗口
+		<-fefoDone
+	}
+
+	var (
+		wg        sync.WaitGroup
+		fefoErr   error
+		revokeErr error
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-afterLock
+		// FEFO 语句的条件扣形状：`UPDATE temp_balances SET amount = amount - $2
+		// WHERE id = $1 AND amount >= $2`（billing_settle_sql.go 的 temp 扣减谓词）。
+		fefoErr = pgSubExec(ctx, t,
+			`UPDATE public.temp_balances SET amount = amount - $2 WHERE id = $1 AND amount >= $2`,
+			*tempID, int64(400))
+		close(fefoDone)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, revokeErr = svc.RevokeSubscription(ctx, sub.ID, 0)
+	}()
+	wg.Wait()
+
+	require.NoError(t, fefoErr)
+	require.NoError(t, revokeErr, "交错不得死锁（锁序 cycles → temp → users → subscriptions）")
+
+	cycle, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+	require.NoError(t, err)
+	require.NotNil(t, cycle.SettledAt)
+	require.Equal(t, int64(600), cycle.UnusedAmount,
+		"收口在授信行锁之后读金额 ⇒ 拿到 FEFO 扣后的 600（结局 ②）")
+
+	grant, err := repos.GetTempBalance(ctx, *tempID)
+	require.NoError(t, err)
+	require.Zero(t, grant.Amount, "吊销零化不倒扣（不为负）")
+}
+
+// TestCheckoutSubscription_PG S9：pending 行 + 订单同事务、并发双开只有一单、
+// 订单字段齐全。
+func TestCheckoutSubscription_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-checkout-plan", domain.PeriodKindDays, 30,
+		500_000_000, 250_000_000) // 0.5 USD
+	u := pgSubUserRow(t, repos, "pg-checkout@example.com", 0)
+
+	res, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+		PlanID: plan.ID, PayType: "alipay",
+	})
+	require.NoError(t, err)
+	require.NotZero(t, res.SubscriptionID)
+	require.Contains(t, res.PayURL, "https://pay.example.com/")
+
+	sub, err := repos.GetSubscription(ctx, res.SubscriptionID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusPending, sub.Status)
+	require.Equal(t, domain.SubscriptionSourcePurchase, sub.Source)
+
+	meta, err := repos.SubscriptionOrderMeta(ctx, res.Order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderKindSubscription, meta.Kind)
+	require.Equal(t, sub.ID, *meta.SubscriptionID)
+	require.Equal(t, 0, *meta.CycleIndex)
+	require.Equal(t, 0, *meta.Segment)
+
+	ord, err := repos.GetOrderByID(ctx, res.Order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPending, ord.Status)
+	require.Equal(t, plan.Price, ord.CreditMilli, "锁价 = plan.price")
+	require.Equal(t, "CNY", ord.Currency)
+	require.Equal(t, int64(7_200_000), ord.RateMicro)
+	require.NotZero(t, ord.CreatedAt)
+	require.True(t, ord.ExpiresAt.After(ord.CreatedAt), "expires_at = created_at + ttl")
+
+	t.Run("第二个 checkout ⇒ 409（一人一活跃含 pending）", func(t *testing.T) {
+		_, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+			PlanID: plan.ID, PayType: "alipay",
+		})
+		require.ErrorIs(t, err, ErrSubscriptionExists)
+	})
+
+	t.Run("并发双开：终态只有一行 pending + 一单", func(t *testing.T) {
+		other := pgSubUserRow(t, repos, "pg-checkout-race@example.com", 0)
+		const workers = 4
+		start := make(chan struct{})
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				_, errs[i] = svc.CheckoutSubscription(ctx, other.ID, SubscriptionCheckoutInput{
+					PlanID: plan.ID, PayType: "alipay",
+				})
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		ok, conflict := 0, 0
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				ok++
+			case errors.Is(err, ErrSubscriptionExists):
+				conflict++
+			default:
+				require.NoError(t, err, "并发下只允许成功或 409")
+			}
+		}
+		require.Equal(t, 1, ok, "只有一个并发 checkout 成功")
+		require.Equal(t, workers-1, conflict)
+
+		rows, total, err := repos.ListSubscriptions(ctx, inputmodel.SubscriptionListQuery{UserID: other.ID})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, total)
+		require.Len(t, rows, 1)
+	})
+}
+
+// ---------- 履约（S10 / A8） ----------
+
+// pgSubOrderSeq 订单号序列（每张单唯一；形状 `P{UTC 时间}{10 位数字}`）。
+var pgSubOrderSeq atomic.Int64
+
+// pgSubSeedOrder 种一张**未决**订阅单（指向已存在的订阅行与槽号）。
+func pgSubSeedOrder(t *testing.T, repos *repository.Repository, subID, userID int64, slot, segment int, credit int64) *domain.Order {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	no := fmt.Sprintf("P%s%010d", now.Format("20060102150405"), pgSubOrderSeq.Add(1))
+	o, err := repos.CreateSubscriptionOrder(context.Background(), &domain.Order{
+		OutTradeNo: no, UserID: userID, Provider: domain.ProviderName("subpay"),
+		AccountKey: "subpay_main", Status: domain.OrderStatusPending,
+		CreditMilli: credit, PayMinor: 100, Currency: "CNY", RateMicro: 7_200_000,
+		PayType: "alipay", CreatedAt: now, ExpiresAt: now.Add(30 * time.Minute),
+		Kind: domain.OrderKindSubscription, SubscriptionID: &subID,
+		CycleIndex: &slot, Segment: &segment,
+	})
+	require.NoError(t, err)
+	return o
+}
+
+// subPaidInput 与订单快照对齐的成功通知（四验必须全过）。
+func subPaidInput(o *domain.Order) CompleteInput {
+	return CompleteInput{
+		Provider: o.Provider, AccountKey: o.AccountKey, OutTradeNo: o.OutTradeNo,
+		TradeNo: "T-sub", MoneyMinor: o.PayMinor, PaidCurrency: o.Currency,
+		Status: domain.NotifyStatusPaid,
+	}
+}
+
+// pgSubEventActions 取事件动作序列（新→旧）。
+func pgSubEventActions(t *testing.T, repos *repository.Repository, subID int64) []string {
+	t.Helper()
+	events, err := repos.ListEvents(context.Background(), subID, 0)
+	require.NoError(t, err)
+	out := make([]string, 0, len(events))
+	for _, e := range events {
+		out = append(out, e.Action)
+	}
+	return out
+}
+
+// TestFulfillFirstOrder_PG ② 采购首单：issue(n=0) + 置 paid + 不入账余额。
+func TestFulfillFirstOrder_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-plan", domain.PeriodKindDays, 30,
+		500_000_000, 250_000_000)
+	u := pgSubUserRow(t, repos, "pg-fulfil@example.com", 0)
+
+	res, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+		PlanID: plan.ID, PayType: "alipay",
+	})
+	require.NoError(t, err)
+
+	already, err := svc.CompleteOrder(ctx, subPaidInput(res.Order))
+	require.NoError(t, err)
+	require.False(t, already, "首次履约不是幂等重放")
+
+	ord, err := repos.GetOrderByID(ctx, res.Order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, ord.Status)
+	require.Nil(t, ord.RedemptionCodeID, "订阅单必须置 NULL 兑换码（否则第二单撞唯一索引）")
+	require.NotNil(t, ord.PaidAt)
+
+	sub, err := repos.GetSubscription(ctx, res.SubscriptionID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusActive, sub.Status, "采购首单把 pending 行转 active")
+
+	cycles, err := repos.ListCycles(ctx, res.SubscriptionID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 1)
+	require.Equal(t, 0, cycles[0].CycleIndex)
+	require.NotNil(t, cycles[0].OrderID)
+	require.Equal(t, res.Order.ID, *cycles[0].OrderID, "槽号取 meta，且回填本单")
+	require.Equal(t, plan.Price, cycles[0].ChargedAmount, "采购周期的实收 = 订单金额")
+	require.NotNil(t, cycles[0].GrantTempBalanceID)
+
+	user, err := repos.GetUser(ctx, u.ID)
+	require.NoError(t, err)
+	require.Zero(t, user.Balance, "订阅单不入账余额（钱买的是条款）")
+
+	logs, _, err := repos.ListUserBalanceLogs(ctx, u.ID, repository.ListQuery{})
+	require.NoError(t, err)
+	require.Empty(t, logs, "订阅单不产生余额流水")
+
+	t.Run("重放走既有 paid 幂等分支", func(t *testing.T) {
+		again, err := svc.CompleteOrder(ctx, subPaidInput(res.Order))
+		require.NoError(t, err)
+		require.True(t, again)
+		rows, err := repos.ListCycles(ctx, res.SubscriptionID)
+		require.NoError(t, err)
+		require.Len(t, rows, 1, "不二次发放")
+	})
+}
+
+// TestFulfillFirstOrderPeriodElapsed_PG ② skipped：付款拖过整期 ⇒ paid + 两个事件
+// + 行置 canceled（canceled_at 必写）。
+func TestFulfillFirstOrderPeriodElapsed_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-late-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	u := pgSubUserRow(t, repos, "pg-fulfil-late@example.com", 0)
+
+	// 预建的 purchase-pending 行：整期已经在过去（checkout 时刻 + 100 天前）。
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusPending, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.AddDate(0, 0, -100), PeriodStart: now.AddDate(0, 0, -100),
+		PeriodEnd: now.AddDate(0, 0, -70), AnchorDay: now.Day(),
+	})
+	order := pgSubSeedOrder(t, repos, sub.ID, u.ID, 0, 0, 100)
+
+	already, err := svc.CompleteOrder(ctx, subPaidInput(order))
+	require.NoError(t, err)
+	require.False(t, already)
+
+	ord, err := repos.GetOrderByID(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, ord.Status, "钱已到账 ⇒ 必须置 paid（防网关无限重试）")
+
+	after, err := repos.GetSubscription(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusCanceled, after.Status)
+	require.NotNil(t, after.CanceledAt, "canceled_at 必写（否则下次 recomputeStatus 按 NULL 派生）")
+
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Empty(t, cycles, "整期已过 ⇒ 不发授信")
+
+	actions := pgSubEventActions(t, repos, sub.ID)
+	require.Contains(t, actions, domain.SubscriptionEventCycleSkipped)
+	require.Contains(t, actions, domain.SubscriptionEventLatePaymentManual)
+	require.Contains(t, actions, domain.SubscriptionEventPaymentUnfulfilled)
+}
+
+// TestFulfillDoublePay_PG ③ 同槽已有 cycle ⇒ paid + double_pay（不二次发放）。
+func TestFulfillDoublePay_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-dup-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	u := pgSubUserRow(t, repos, "pg-fulfil-dup@example.com", 0)
+
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.AddDate(0, 0, -5), PeriodStart: now.AddDate(0, 0, -5),
+		PeriodEnd: now.AddDate(0, 0, 25), AnchorDay: now.Day(),
+	})
+	// 槽 0 已被**另一张**订单发放。
+	other := pgSubSeedOrder(t, repos, sub.ID, u.ID, 0, 0, 100)
+	pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		PeriodStart: now.AddDate(0, 0, -5), PeriodEnd: now.AddDate(0, 0, 25),
+		GrantedAmount: 1_000, ProrationBP: 10000, OrderID: &other.ID,
+	}, 1_000)
+	order := pgSubSeedOrder(t, repos, sub.ID, u.ID, 0, 0, 100)
+
+	_, err := svc.CompleteOrder(ctx, subPaidInput(order))
+	require.NoError(t, err)
+	paid, err := repos.GetOrderByID(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, paid.Status)
+	require.Contains(t, pgSubEventActions(t, repos, sub.ID), domain.SubscriptionEventDoublePay)
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 1, "双付不产生第二行周期")
+}
+
+// TestFulfillEarlyPayment_PG ②′b 提前付款 ⇒ paid + early_payment（发放交给 sweep）。
+func TestFulfillEarlyPayment_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-early-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	u := pgSubUserRow(t, repos, "pg-fulfil-early@example.com", 0)
+
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.AddDate(0, 0, -5), PeriodStart: now.AddDate(0, 0, -5),
+		PeriodEnd: now.AddDate(0, 0, 25), AnchorDay: now.Day(),
+	})
+	pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		PeriodStart: now.AddDate(0, 0, -5), PeriodEnd: now.AddDate(0, 0, 25),
+		GrantedAmount: 1_000, ProrationBP: 10000,
+	}, 1_000)
+	order := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, 100)
+
+	_, err := svc.CompleteOrder(ctx, subPaidInput(order))
+	require.NoError(t, err)
+	paid, err := repos.GetOrderByID(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, paid.Status)
+	require.Contains(t, pgSubEventActions(t, repos, sub.ID), domain.SubscriptionEventEarlyPayment)
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 1, "提前付款不发放（等边界 sweep）")
+}
+
+// TestFulfillRenewal_PG ②′a 到点续费：先收口上一期再在 meta 槽发放。
+func TestFulfillRenewal_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-renew-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	u := pgSubUserRow(t, repos, "pg-fulfil-renew@example.com", 0)
+
+	// `period_end <= now` 且派生状态仍是 `grace` ⇒ 自动续费开着且还在宽限窗内。
+	// （auto_renew 关掉的订阅在期末就落 `expired`，那时到账的续费单走 ④
+	//  ——"含宽限用尽后补付"——而不是 ②′a。）
+	periodStart := now.AddDate(0, 0, -31)
+	periodEnd := now.AddDate(0, 0, -1)
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance, GraceDays: 5,
+		Status: domain.SubscriptionStatusGrace, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: periodStart, PeriodStart: periodStart, PeriodEnd: periodEnd,
+		AnchorDay: now.Day(), AutoRenew: true,
+	})
+	pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		PeriodStart: periodStart, PeriodEnd: periodEnd,
+		GrantedAmount: 1_000, ProrationBP: 10000,
+	}, 1_000)
+	order := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, 100)
+
+	_, err := svc.CompleteOrder(ctx, subPaidInput(order))
+	require.NoError(t, err)
+	paid, err := repos.GetOrderByID(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, paid.Status)
+
+	old, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+	require.NoError(t, err)
+	require.NotNil(t, old.SettledAt, "收口点唯一：下一周期发放前")
+	require.Equal(t, domain.SubscriptionCloseReasonExpire, *old.CloseReason)
+
+	fresh, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+	require.NoError(t, err)
+	require.NotNil(t, fresh)
+	require.NotNil(t, fresh.OrderID)
+	require.Equal(t, order.ID, *fresh.OrderID)
+	require.Equal(t, int64(100), fresh.ChargedAmount, "续费周期实收 = 订单金额")
+	require.Less(t, fresh.ProrationBP, 10000, "迟到 ⇒ 本期折算")
+
+	after, err := repos.GetSubscription(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Equal(t, periodEnd.UTC(), after.PeriodStart.UTC())
+	require.Equal(t, periodEnd.AddDate(0, 0, 30).UTC(), after.PeriodEnd.UTC())
+}
+
+// TestFulfillLatePayment_PG ②′d 跨整期 ⇒ paid + late_payment_manual（不发放）。
+func TestFulfillLatePayment_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-stale-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	u := pgSubUserRow(t, repos, "pg-fulfil-stale@example.com", 0)
+
+	periodStart := now.AddDate(0, 0, -35)
+	periodEnd := now.AddDate(0, 0, -5)
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: periodStart, PeriodStart: periodStart, PeriodEnd: periodEnd,
+		AnchorDay: now.Day(),
+	})
+	// 槽 0 与槽 1 都已发放 ⇒ nextIssueSlot = 2；这张单是槽 1 的（跨整期）。
+	for i := range 2 {
+		pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+			SubscriptionID: sub.ID, CycleIndex: i, Segment: 0,
+			PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance,
+			PeriodStart: periodStart.AddDate(0, 0, 30*i), PeriodEnd: periodEnd.AddDate(0, 0, 30*i),
+			GrantedAmount: 1_000, ProrationBP: 10000,
+		}, 1_000)
+	}
+	order := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, 100)
+
+	_, err := svc.CompleteOrder(ctx, subPaidInput(order))
+	require.NoError(t, err)
+	paid, err := repos.GetOrderByID(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, paid.Status, "已收款无法发放也必须置 paid")
+	require.Contains(t, pgSubEventActions(t, repos, sub.ID), domain.SubscriptionEventLatePaymentManual)
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 2, "不新建周期行")
+}
+
+// TestFulfillTerminalSubscription_PG ④ 终态 ⇒ paid + late_payment_manual（不复活）。
+func TestFulfillTerminalSubscription_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-fulfil-dead-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	u := pgSubUserRow(t, repos, "pg-fulfil-dead@example.com", 0)
+
+	sub := pgSubSeed(t, repos, &domain.Subscription{
+		UserID: u.ID, PlanID: plan.ID,
+		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+		Price: plan.Price, Allowance: plan.Allowance,
+		Status: domain.SubscriptionStatusExpired, Source: domain.SubscriptionSourcePurchase,
+		StartedAt: now.AddDate(0, 0, -70), PeriodStart: now.AddDate(0, 0, -70),
+		PeriodEnd: now.AddDate(0, 0, -40), AnchorDay: now.Day(),
+	})
+	order := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, 100)
+
+	_, err := svc.CompleteOrder(ctx, subPaidInput(order))
+	require.NoError(t, err)
+	paid, err := repos.GetOrderByID(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, paid.Status)
+
+	after, err := repos.GetSubscription(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusExpired, after.Status, "不复活")
+	require.Contains(t, pgSubEventActions(t, repos, sub.ID), domain.SubscriptionEventLatePaymentManual)
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Empty(t, cycles, "不新建（orders 无条款快照列，MVP 不自动重购）")
+}
+
+// TestFulfillMissingSubscription_PG meta.subID == nil ⇒ 只置 paid + WARN，不建行、
+// 不写事件（`subscription_events.subscription_id` 是 NOT NULL）。
+func TestFulfillMissingSubscription_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubCheckoutSvc(t)
+	u := pgSubUserRow(t, repos, "pg-fulfil-orphan@example.com", 0)
+
+	no := fmt.Sprintf("P%s%010d", time.Now().UTC().Format("20060102150405"), pgSubOrderSeq.Add(1))
+	conn, err := pgx.Connect(ctx, pgtest.Clone(t))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close(context.Background()) }()
+	_, err = conn.Exec(ctx,
+		`INSERT INTO public.orders
+			(out_trade_no, user_id, provider, account_key, status, credit_milli, pay_minor,
+			 currency, rate_micro, pay_type, created_at, expires_at, kind,
+			 subscription_id, cycle_index, segment)
+		 VALUES ($1, $2, 'subpay', 'subpay_main', 'pending', 100, 100, 'CNY', 7200000,
+			 'alipay', now(), now() + interval '30 minutes', 'subscription', NULL, 0, 0)`, no, u.ID)
+	require.NoError(t, err)
+
+	ord, err := repos.GetOrderByID(ctx, func() int64 {
+		var id int64
+		require.NoError(t, conn.QueryRow(ctx,
+			`SELECT id FROM public.orders WHERE out_trade_no = $1`, no).Scan(&id))
+		return id
+	}())
+	require.NoError(t, err)
+
+	_, err = svc.CompleteOrder(ctx, CompleteInput{
+		Provider: ord.Provider, AccountKey: ord.AccountKey, OutTradeNo: ord.OutTradeNo,
+		TradeNo: "T-orphan", MoneyMinor: ord.PayMinor, PaidCurrency: ord.Currency,
+		Status: domain.NotifyStatusPaid,
+	})
+	require.NoError(t, err, "不得返回 ErrInternal（异常/历史数据只置 paid + WARN）")
+
+	after, err := repos.GetOrderByID(ctx, ord.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, after.Status)
+	require.Nil(t, after.RedemptionCodeID)
+}
+
+// TestCycleSnapshot_PG S12：周期行条款快照与 subscriptions 当前条款分离；
+// 两种 change_kind 可表达；unused_amount 只做报表。
+func TestCycleSnapshot_PG(t *testing.T) {
+	ctx := context.Background()
+	svc, repos := pgSubSvc(t)
+	plan := pgSubPlanRow(t, repos, "pg-snapshot-plan", domain.PeriodKindDays, 30, 100, 1_000)
+	u := pgSubUserRow(t, repos, "pg-snapshot@example.com", 0)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// 首期不满整周期 ⇒ change_kind='initial_partial'。
+	sub, err := svc.CreateSubscription(ctx, AdminSubscriptionInput{
+		UserID: u.ID, PlanID: plan.ID, StartsAt: now.AddDate(0, 0, -10),
+	})
+	require.NoError(t, err)
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 1)
+	require.NotNil(t, cycles[0].ChangeKind)
+	require.Equal(t, domain.SubscriptionChangeInitialPartial, *cycles[0].ChangeKind,
+		"n==0 且 bp<10000 ⇒ initial_partial")
+	require.Less(t, cycles[0].ProrationBP, 10000)
+	require.Equal(t, domain.GrantedUnits(1_000, cycles[0].ProrationBP), cycles[0].GrantedAmount)
+
+	// 改条款只动 subscriptions：周期行仍是发放当时的快照。
+	_, err = svc.PatchSubscriptionTerms(ctx, sub.ID, SubscriptionTermsInput{
+		PeriodKind: domain.PeriodKindDays, PeriodCount: 90,
+		Price: 9_999, Allowance: 8_888, GraceDays: 1,
+	}, 0)
+	require.NoError(t, err)
+	snap, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, plan.PeriodCount, snap.PeriodCount, "周期行条款是快照")
+	require.Equal(t, plan.Allowance, snap.Allowance)
+	require.Equal(t, plan.Price, snap.Price)
+
+	current, err := repos.GetSubscription(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Equal(t, 90, current.PeriodCount, "当前条款已替换")
+	require.Equal(t, int64(8_888), current.Allowance)
+}
