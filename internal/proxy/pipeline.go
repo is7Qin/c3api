@@ -416,7 +416,8 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// `latency` 采样之后（`attempt_logs.latency_ms` 口径不被观测成本污染）、在
 		// `classifyFailoverAttempt` 之前（该分类里**本地伪造**的 4xx 体不得被记成
 		// 上游拒绝）。判据/指纹/限频全在 observeUpstreamReject，本行只读标量
-		// （`upstreamKeyOf(sel)` 是 Selection 上的只读值拷贝，供 `up_message` 脱敏）。
+		// （`upstreamKeyOf(sel)` 是 Selection 上的只读值拷贝，供 `up_message`/
+		// `up_code`/`up_type`/`up_param` 四个上游自由文本字段脱敏）。
 		if sel != nil {
 			p.observeUpstreamReject(reqID, format, st.routeFormat,
 				sel.AccountID, sel.TemplateID, upstreamKeyOf(sel), attempt.Lane, code, body, respBody)

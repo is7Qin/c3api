@@ -425,32 +425,46 @@
   - **指纹有界**：顶层键 ≤16、type 值直方图 distinct ≤12、键名直方图 distinct ≤16
     （余归 `other`）、遍历深度 ≤6（type）/≤3（成员名）、节点 ≤20000；**任一上限命中
     ⇒ `req_shape_trunc=true`**（有界截断必须显式回传）。深度上限对**对象成员与数组
-    元素两条路径同判**（两处都用「达到上限即不下探并置 `trunc`」，故数组不比对象多探
-    一层；数组分支不得无界递归）。`metadata`/`client_metadata`/
+    元素两条路径同判**：两者都在「落在上限处」停止下探，且**只有值仍是容器**
+    （对象/数组，里面有不可观测的成员名与 `type` 值）才置 `trunc`——标量叶在深度
+    上限处没有可观测内容，不虚报截断（`{"a":[[[[[1]]]]]}` 与
+    `{"a":{"b":{"c":{"d":{"e":{"f":1}}}}}}` 都不置）；数组分支不得无界递归。
+    `metadata`/`client_metadata`/
     `turn_metadata`（`*metadata` 后缀）、`*.properties`/`*.schema`/`*.json_schema`/
     `*.arguments`/`*.headers` 的**整棵子树不下探**——不占节点/深度预算、不置
     `trunc`、容器名不进 `req_key_hist`；顶层键名面 `req_top_keys` 仍按顶层键集合
     输出（含 `metadata` 等容器名）。客户端内容面：两万成员的 `metadata` 不得把被拒
-    item 类型挤出日志。`up_message` 五源兜底到 `respBody` 原文，去控制字符后
-    **rune 安全截断 200**，再经 `redactPatchKey(text, upstreamKey)` **脱敏**
-    （上游回显的账号 key 不得进进程日志，见 `AGENTS.md` 反模式 #12；空 key 零分配
-    快路径，脱敏只在限频门放行后执行）。
+    item 类型挤出日志。**脱敏覆盖范围 = 四个上游自由文本字段**
+    （`up_message`/`up_code`/`up_type`/`up_param`）：四者都是上游可控文本，进
+    `logx` 前一律过 `redactPatchKey(…, upstreamKey)`（上游回显的账号 key 不得进进程
+    日志，见 `AGENTS.md` 反模式 #12；空 key 零分配快路径，脱敏只在限频门放行后
+    执行）。`up_message` 五源兜底到 `respBody` 原文，去控制字符后 **rune 安全截断
+    200**；`up_code`/`up_type`/`up_param` 三个短标量各 **≤64 rune**（截断先于脱敏）。
+    **`up_code` 的限频门键用未脱敏原值**：脱敏是日志面动作，不改变键的基数/语义
+    （把脱敏值入键会让「不同账号 key 被回显成不同 code」塌成同一个键而少报）。
   - **helper 只接标量**（`reqID/format/routeFormat/accountID/templateID/upstreamKey/
     lane/code/body/respBody`），**不得**出现 `*api.Selection` 形参（`upstreamKey`
-    由调用点用 `upstreamKeyOf(sel)` 读好再传）；新增该文件必须同提交把
+    由调用点用 `upstreamKeyOf(sel)` 读好再传，供四个自由文本字段脱敏）；新增该文件必须同提交把
     `datapath_contract_gate_test.go` 的 `datapathScanFiles` **62 → 63**（其余三个锚点
     不变）。WS 车道因此在本片**零观测输出**（spec R6 已声明），靠 HTTP 车道与
     `err_logs` 覆盖；该判据由 `...Lanes` 的 WS 子用例**真派发**后钉住（拨号 → 写一帧
     合法 `response.create` → 读到上游 4xx 错误帧 → 断言零观测行）——只拨号不写首帧
     时一次 attempt 都没发生，用例会恒绿。
   - 门禁：`TestUpstreamRejectObserveLogContract` / `...GateKeyed` / `...MessageSources` /
-    `...RedactsUpstreamKey`（`error.message` 回显与 `respBody` 原文兜底两条来源都必须
-    只剩 `[redacted]`，整份日志文件面不得出现原 key）/ `...FingerprintBounds`
-    （distinct 上限、两条深度路径同判、节点上限、metadata 体量、
+    `...RedactsUpstreamKey`（`error.message` 回显、`respBody` 原文兜底、`error.code`
+    回显、`error.param` 回显四条来源都必须只剩 `[redacted]`，`error.type` 另有一格；
+    整份日志文件面不得出现原 key；另钉「限频门键是未脱敏原码」——两个不同账号 key
+    被回显时是两条 WARN，误把脱敏值入键就塌成一条）/ `...UpstreamFieldBounds`
+    （`up_type`/`up_param` 的 5000 字节输入截断到 64 rune + 多字节 rune 安全）/
+    `...FingerprintBounds`
+    （distinct 上限、两条深度路径同判（容器在深度上限处才置 `trunc`，标量叶不置）、
+    节点上限、metadata 体量、
     嵌套 `properties`、`client_metadata`/`turn_metadata` 成员名）/ `...TriggerPredicate` /
     `...Lanes`（四车道 + 两个 siwc 形状 + WS 零输出；车道 ① 另钉落点回归：零
     `usage_logs` 行 + 恰一条带 latency 的 `attempt_logs`，响应体按**整串相等**断言、
-    latency 用上游 20ms 延时后断言 `>= 10`）。
+    latency 用上游 20ms 延时后断言 `>= 10`；车道 ①′ 用真实夹具账号 key
+    `sk-upstream` 被上游 4xx 回显，断言日志只剩 `[redacted]` 且整份文件不含原 key
+    ⇒ 钉住 `pipeline.go` 传对了 `upstreamKeyOf(sel)`）。
 - 测试：只用 require；禁 `t.Parallel`、禁 `time.Sleep`（用屏障或可确定观测，例如未 Start
   的 `ContBindWorker` 的 `Queued()`、会话簿存储替身的 SaveTurns channel）。
 - **宿主工具调用计数（spec `hosted-tool-call-billing`，v7）**：`usage_logs.call_count =

@@ -8,12 +8,18 @@ package proxy
 // 用例：
 //   - 日志面契约（固定文案字面量、精确键集、逐字段上限）；
 //   - 限频键 `(template_id, format, up_code)` 与 `up_code` 的复制+截断；
-//   - 指纹有界（distinct/深度/节点上限 ⇒ `req_shape_trunc`）与客户端内容面豁免
+//   - 四个上游自由文本字段（`up_message`/`up_code`/`up_type`/`up_param`）的脱敏
+//     （四条回显来源 + 整份日志文件面）与 `up_code`/`up_type`/`up_param` 的 64 rune
+//     上限；
+//   - 指纹有界（distinct/深度/节点上限 ⇒ `req_shape_trunc`；深度上限处**只有值仍
+//     是容器**才置 `trunc`，对象成员与数组元素同判）与客户端内容面豁免
 //     （`metadata`/`client_metadata`/`turn_metadata`/`*.properties` 子树整体不下探：
 //     不占节点/深度预算、不置 `trunc`）；
 //   - 四条车道（responses 直连 / chat→responses 转换 / gemini 原生 / search）各
 //     一条且钉住 `format`/`route_format`，并钉住落点回归（4xx 不可计费 ⇒ 零
-//     `usage_logs` 行、`attempt_logs` 恰一行带 latency）；
+//     `usage_logs` 行、`attempt_logs` 恰一行带 latency）；直连车道另有一格
+//     **车道级脱敏**（真实夹具账号 key 被上游回显 ⇒ 日志只剩 `[redacted]`），钉住
+//     `pipeline.go` 传对 `upstreamKeyOf(sel)`；
 //   - siwc 平台面拒绝形状只作为**数据**出现（无专用分支）；
 //   - WS 车道结构性零输出（`len(body) > 0` 判据）——**真派发**后再断言，否则用例
 //     恒绿（只拨号不写首帧 = 一次 attempt 都没发生）。
@@ -227,12 +233,14 @@ func TestUpstreamRejectObserveMessageSources(t *testing.T) {
 }
 
 // TestUpstreamRejectObserveRedactsUpstreamKey 上游 4xx 体回显账号 key ⇒ WARN 的
-// `up_message` 必须已脱敏：仓库硬规则是「上游回显的账号 key 不得进进程日志」
-// （`forward.go` 的 `redactPatchKey` 调用点 + `AGENTS.md` 反模式 #12）。
+// **四个上游自由文本字段**都必须已脱敏：仓库硬规则是「上游回显的账号 key 不得进
+// 进程日志」（`forward.go` 的 `redactPatchKey` 调用点 + `AGENTS.md` 反模式 #12）。
 //
-// 覆盖两条来源：`error.message`（真实平台的 `Incorrect API key provided: sk-...`
-// 形状）与末源 `respBody` 原文兜底（非 JSON 体）——后者正是「五源兜底会把整块
-// 上游体搬进日志」的入口，也是本条修复的动因。
+// 覆盖四条来源：`error.message`（真实平台的 `Incorrect API key provided: sk-...`
+// 形状）、末源 `respBody` 原文兜底（非 JSON 体，正是「五源兜底会把整块上游体搬进
+// 日志」的入口）、`error.code` 与 `error.param`（上游自由文本，与 message 同一
+// 危险面——把 key 塞进 code/param 一样能原样落盘）。`error.type` 走同一实现，单独
+// 一格钉住。
 func TestUpstreamRejectObserveRedactsUpstreamKey(t *testing.T) {
 	resetUpstreamRejectGate()
 	fx := newRejectWarnFixture(t)
@@ -240,15 +248,25 @@ func TestUpstreamRejectObserveRedactsUpstreamKey(t *testing.T) {
 	const key = "sk-live-0123456789abcdef"
 	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
 	cases := []struct {
-		name string
-		tpl  int64
-		resp string
+		name  string
+		tpl   int64
+		resp  string
+		field string // key 被回显进的那个日志字段
 	}{
 		{"error.message 回显", 501,
 			`{"error":{"code":"invalid_api_key","message":"Incorrect API key provided: ` + key +
-				`. You can find your API key at https://example.invalid/keys."}}`},
+				`. You can find your API key at https://example.invalid/keys."}}`, "up_message"},
 		{"respBody 原文兜底", 502,
-			`upstream rejected: credential ` + key + ` is not active for this workspace`},
+			`upstream rejected: credential ` + key + ` is not active for this workspace`, "up_message"},
+		{"error.code 回显", 504,
+			`{"error":{"code":"` + key + `","message":"bad code","param":"input",` +
+				`"type":"invalid_request_error"}}`, "up_code"},
+		{"error.param 回显", 505,
+			`{"error":{"code":"invalid_param","message":"bad param","param":"` + key + `",` +
+				`"type":"invalid_request_error"}}`, "up_param"},
+		{"error.type 回显", 506,
+			`{"error":{"code":"invalid_type","message":"bad type","param":"input",` +
+				`"type":"` + key + `"}}`, "up_type"},
 	}
 	for _, tc := range cases {
 		before := len(fx.records(t))
@@ -256,9 +274,11 @@ func TestUpstreamRejectObserveRedactsUpstreamKey(t *testing.T) {
 			api.AttemptLanePrimary, 401, body, []byte(tc.resp))
 		recs := fx.records(t)
 		require.Len(t, recs, before+1, "%s：唯一 up_code ⇒ 不被限频抑制", tc.name)
-		msg := recs[len(recs)-1]["up_message"].(string)
-		require.Contains(t, msg, "[redacted]", "%s：账号 key 必须替换为 [redacted]", tc.name)
-		require.NotContains(t, msg, key, "%s：原 key 不得出现在 up_message", tc.name)
+		rec := recs[len(recs)-1]
+		got, ok := rec[tc.field].(string)
+		require.True(t, ok, "%s：%s 是字符串字段", tc.name, tc.field)
+		require.Contains(t, got, "[redacted]", "%s：账号 key 必须替换为 [redacted]（%s）", tc.name, tc.field)
+		require.NotContains(t, got, key, "%s：原 key 不得出现在 %s", tc.name, tc.field)
 	}
 
 	// 整份日志文件面：原 key 一个字节都不许落盘。
@@ -267,6 +287,23 @@ func TestUpstreamRejectObserveRedactsUpstreamKey(t *testing.T) {
 	require.NotContains(t, string(raw), key, "上游回显的账号 key 不得进进程日志")
 	require.Contains(t, string(raw), "[redacted]", "脱敏后的文本必须仍在日志里（不是整字段丢弃）")
 
+	// 限频门的键用**未脱敏**的 `up_code` 原值（脱敏只作用于日志面）：两个不同账号
+	// key 各自被回显成 `error.code` 时，门键是两条不同原值 ⇒ 两条 WARN；若误把脱敏值
+	// 入键（都是 `[redacted]`），第二条会被当成同键抑制成一条。
+	resetUpstreamRejectGate()
+	gateFx := newRejectWarnFixture(t)
+	gateP := &Proxy{log: gateFx.logger}
+	for _, echoed := range []string{"sk-live-key-A-0001", "sk-live-key-B-0002"} {
+		gateP.observeUpstreamReject("req-gate-key", domain.FormatOpenAIResponses, "", 42, 507,
+			echoed, api.AttemptLanePrimary, 401, body,
+			[]byte(`{"error":{"code":"`+echoed+`","message":"bad code"}}`))
+	}
+	gateRecs := gateFx.records(t)
+	require.Len(t, gateRecs, 2, "限频门键是未脱敏原码 ⇒ 两个被回显的 key 各自一条 WARN")
+	for _, rec := range gateRecs {
+		require.Equal(t, "[redacted]", rec["up_code"], "日志面 up_code 必须已脱敏")
+	}
+
 	// 空 key（非静态通道）⇒ 文本原样，脱敏是零成本快路径。
 	resetUpstreamRejectGate()
 	const plain = `{"error":{"code":"plain_code","message":"plain text"}}`
@@ -274,6 +311,46 @@ func TestUpstreamRejectObserveRedactsUpstreamKey(t *testing.T) {
 		api.AttemptLanePrimary, 401, body, []byte(plain))
 	recs := fx.records(t)
 	require.Equal(t, "plain text", recs[len(recs)-1]["up_message"], "空 key ⇒ 原样")
+}
+
+// TestUpstreamRejectObserveUpstreamFieldBounds `up_type`/`up_param` 与 `up_code`
+// 同属 64 rune 上限（`upstreamRejectCodeMaxLen`）：上游可以把任意长自由文本
+// 塞进 `error.type`/`error.param`，不设上限就是无界日志面。截断是 rune 安全的
+// （不切半个字符），且发生在脱敏之前。
+func TestUpstreamRejectObserveUpstreamFieldBounds(t *testing.T) {
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	p := &Proxy{log: fx.logger}
+	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
+	cases := []struct {
+		name  string
+		tpl   int64
+		resp  string
+		field string
+		want  string
+	}{
+		{"up_type 5000 字节", 601,
+			`{"error":{"code":"cap_type","type":"` + strings.Repeat("a", 5000) + `"}}`,
+			"up_type", strings.Repeat("a", upstreamRejectCodeMaxLen)},
+		{"up_param 5000 字节", 602,
+			`{"error":{"code":"cap_param","param":"` + strings.Repeat("b", 5000) + `"}}`,
+			"up_param", strings.Repeat("b", upstreamRejectCodeMaxLen)},
+		{"up_param 多字节 rune 安全", 603,
+			`{"error":{"code":"cap_param_rune","param":"` + strings.Repeat("错", 5000) + `"}}`,
+			"up_param", strings.Repeat("错", upstreamRejectCodeMaxLen)},
+	}
+	for _, tc := range cases {
+		before := len(fx.records(t))
+		p.observeUpstreamReject("req-caps", domain.FormatOpenAIResponses, "", 42, tc.tpl, "",
+			api.AttemptLanePrimary, 400, body, []byte(tc.resp))
+		recs := fx.records(t)
+		require.Len(t, recs, before+1, "%s：唯一 up_code ⇒ 不被限频抑制", tc.name)
+		got := recs[len(recs)-1][tc.field].(string)
+		require.Equal(t, tc.want, got, "%s：截断到 %d rune（不切半个字符）",
+			tc.name, upstreamRejectCodeMaxLen)
+		require.LessOrEqual(t, len([]rune(got)), upstreamRejectCodeMaxLen,
+			"%s：日志面 ≤64 rune", tc.name)
+	}
 }
 
 // TestUpstreamRejectObserveFingerprintBounds 指纹有界：distinct/深度/节点上限都
@@ -317,14 +394,15 @@ func TestUpstreamRejectObserveFingerprintBounds(t *testing.T) {
 	})
 
 	t.Run("深度上限", func(t *testing.T) {
-		// 8 层嵌套：成员深度 7 > 6 ⇒ 截断。
+		// 8 层嵌套：成员 `f` 落在深度 6 = 上限且值是对象 ⇒ 不下探并置 trunc
+		// （更深的 `g`/`h`/`type` 都不可观测）。
 		rec := observe(203, `{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"type":"deep"}}}}}}}}}`)
 		require.True(t, rec["req_shape_trunc"].(bool), "深度上限命中 ⇒ trunc")
 	})
 
 	t.Run("数组分支深度上限", func(t *testing.T) {
-		// 8 层嵌套数组 + 标量叶：数组分支同样受深度上限约束（第 6 层数组的元素
-		// 在深度 7 > 6）⇒ trunc；无该判据时数组递归无界且永不截断。
+		// 8 层嵌套数组：第 5 层数组的元素（第 6 层数组）落在深度 6 = 上限 ⇒ 不下探并
+		// 置 trunc（值仍是容器 ⇒ 里面有不可观测的成员）；无该判据时数组递归无界。
 		var b strings.Builder
 		b.WriteString(`{"a":`)
 		b.WriteString(strings.Repeat("[", 8))
@@ -343,6 +421,18 @@ func TestUpstreamRejectObserveFingerprintBounds(t *testing.T) {
 		rec := observe(216, `{"a":[[[[[{"type":"x"}]]]]]}`)
 		require.True(t, rec["req_shape_trunc"].(bool), "数组元素在深度上限处 ⇒ 显式回传截断")
 		require.Equal(t, "", rec["req_type_hist"], "深度上限处的 `type` 值不可观测（不得多探一层）")
+	})
+
+	t.Run("数组深度上限处的标量元素不置 trunc", func(t *testing.T) {
+		// 镜像对象分支：深度上限处**只有值仍是容器**才置 trunc。`{"a":[[[[[1]]]]]}` 的
+		// 标量叶落在深度 6 = 上限，那里没有不可观测的成员 ⇒ 不虚报截断；无条件过报会
+		// 让「数组套标量」永远显示形状被截（与对象分支的 `{"a":{"b":{"c":{"d":{"e":
+		// {"f":1}}}}}}` 同判）。
+		rec := observe(217, `{"a":[[[[[1]]]]]}`)
+		require.False(t, rec["req_shape_trunc"].(bool), "标量叶在深度上限处 ⇒ 不虚报截断")
+		// 对象分支的对照臂：同样的深链换成分成员、标量叶 ⇒ 同样不置 trunc。
+		rec = observe(218, `{"a":{"b":{"c":{"d":{"e":{"f":1}}}}}}`)
+		require.False(t, rec["req_shape_trunc"].(bool), "对象分支同判（标量成员在深度上限处）")
 	})
 
 	t.Run("节点上限", func(t *testing.T) {
@@ -436,7 +526,7 @@ func TestUpstreamRejectObserveTriggerPredicate(t *testing.T) {
 }
 
 // TestUpstreamRejectObserveLanes 四条车道各一条且各自钉住 format/route_format
-// （V7①–④）+ siwc 形状只作为数据 + WS 车道零输出。
+// （V7①–④）+ 直连车道的车道级脱敏（①′）+ siwc 形状只作为数据 + WS 车道零输出。
 func TestUpstreamRejectObserveLanes(t *testing.T) {
 	t.Run("① responses 直连", func(t *testing.T) {
 		resetUpstreamRejectGate()
@@ -497,6 +587,40 @@ func TestUpstreamRejectObserveLanes(t *testing.T) {
 		require.GreaterOrEqual(t, attemptRows[0].LatencyMS, int64(10),
 			"上游 20ms 延时必须体现在 latency_ms（≥10 留调用链抖动余量）：%d", attemptRows[0].LatencyMS)
 		require.Equal(t, http.StatusBadRequest, attemptRows[0].StatusCode)
+	})
+
+	t.Run("①′ 车道级脱敏（夹具账号 key）", func(t *testing.T) {
+		resetUpstreamRejectGate()
+		fx := newRejectWarnFixture(t)
+		// 上游回显**夹具账号的真实 key**（`newTestProxyFormatLogs` 的
+		// `UpstreamKey: "sk-upstream"`）——这一格钉的是 `pipeline.go` 把
+		// `upstreamKeyOf(sel)` 真传进了观测点，而不是 helper 单测里手传的形参。
+		// 只测 helper 时，调用点传空串（或传错值）照样全绿。
+		const echoedKey = "sk-upstream"
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"lane_redact","message":"Incorrect API key provided: ` +
+				echoedKey + `. You can find your API key at https://example.invalid/keys."}}`))
+		}))
+		defer up.Close()
+		p := fx.attach(newTestProxyFormatLogs(t, up.URL, domain.FormatOpenAIResponses, &captureLogStore{}))
+
+		rec := postViaRouter(p, "/v1/responses", map[string]string{"Authorization": "Bearer ck-1"},
+			[]byte(`{"model":"gpt-4o","input":[{"type":"message","role":"user","content":"hi"}]}`))
+		require.Equal(t, http.StatusBadRequest, rec.Code, "4xx 走既有透传面：%s", rec.Body.String())
+
+		records := fx.records(t)
+		require.Len(t, records, 1, "这一跳恰一条观测行")
+		require.Equal(t, "lane_redact", records[0]["up_code"])
+		require.Contains(t, records[0]["up_message"], "[redacted]",
+			"车道级：上游回显的账号 key 必须替换为 [redacted]：%v", records[0]["up_message"])
+		require.NotContains(t, records[0]["up_message"], echoedKey)
+
+		raw, err := os.ReadFile(fx.path)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), echoedKey, "车道级：整份日志文件不得出现夹具账号 key")
+		require.Contains(t, string(raw), "[redacted]", "脱敏后的文本仍在日志里")
 	})
 
 	t.Run("② chat→responses 转换", func(t *testing.T) {

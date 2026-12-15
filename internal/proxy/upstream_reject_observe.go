@@ -10,8 +10,9 @@ package proxy
 //
 // 为什么是通用观测而不是 siwc 专用分支：平台面的三种拒绝形状（
 // `subscription_sharing_unsupported_capability`、`{"detail":"Unsupported tool
-// type: X"}`、通用 400 信封）只是**数据**——`up_code`/`up_param`/`up_message`
-// 原值入行，指纹（`req_top_keys`/`req_type_hist`/`req_key_hist`）说明「是哪种请求
+// type: X"}`、通用 400 信封）只是**数据**——`up_code`/`up_type`/`up_param`/
+// `up_message` 原值入行（四个字段的日志面脱敏见下），指纹
+// （`req_top_keys`/`req_type_hist`/`req_key_hist`）说明「是哪种请求
 // 形状被拒」。观测点若按协议/凭据类型分支，每接一个新协议就要再补一份代码。
 //
 // 判据只有一份、只写 WARN：**不产状态/kind，不冷却账号，不构成第二张码表**
@@ -45,17 +46,26 @@ import (
 // 观测字段/键的上限。这些上限是**日志面契约**（测试逐字断言）：
 //   - `up_message` 200 rune（上游错误文本，去控制字符后截断）；
 //   - `req_*` 三个指纹字段各 300 rune；
-//   - `up_code` 入限频键前复制并截断 64 字符（不得持有 `respBody` 子串）；
+//   - `up_code`/`up_type`/`up_param` 三个上游短标量各 64 rune（`up_code` 入限频键前
+//     复制并截断——不得持有 `respBody` 子串；三者都是上游自由文本，**截断后**再脱敏）；
 //   - 顶层键 16 个、type 直方图 distinct 12、键名直方图 distinct 16；
 //   - 结构遍历深度 6（type 值）/ 3（成员名）、节点 20000。
 //
 // 任一上限命中 ⇒ `req_shape_trunc=true`（有界截断必须显式回传，禁止静默少算）。
+//
+// **脱敏覆盖范围 = 四个上游自由文本字段**（`up_message`/`up_code`/`up_type`/`up_param`）：
+// 上游 4xx 体不只是 `error.message` 会回显我们自己的账号 key，`error.code`/
+// `error.type`/`error.param` 同样是上游可控自由文本 ⇒ 四者进日志前一律
+// `redactPatchKey`（见 `observeUpstreamReject`）。
 const (
 	upstreamRejectWarnMessage = "upstream rejected request; request shape fingerprint recorded"
 
 	upstreamRejectMessageMaxLen = 200
 	upstreamRejectFieldMaxLen   = 300
-	upstreamRejectCodeMaxLen    = 64
+	// upstreamRejectCodeMaxLen 是三个上游短标量（`up_code`/`up_type`/`up_param`）
+	// 共用的 rune 上限：三者都是单行自由文本，64 rune 装得下真实码/字段名，又堵住
+	// 「上游拿超长文本撑日志行」（`up_param` 是唯一可能带点路径的字段，截断是契约）。
+	upstreamRejectCodeMaxLen = 64
 
 	upstreamRejectTopKeysLimit    = 16
 	upstreamRejectTypeDistinctMax = 12
@@ -118,11 +128,14 @@ func upstreamRejectNameExcluded(name string) bool {
 // **不得**出现 `*api.Selection` 形参：本 helper 是被数据面契约门禁计数的窄面，
 // 账号/模板标识与当次上游 key 由调用点读好再传标量）。
 //
-// `upstreamKey` 是当次 attempt 的静态账号 key（非静态通道为空串），只用于
-// `up_message` 的日志面脱敏——上游 4xx 体经常回显我们自己的凭据（
-// `Incorrect API key provided: sk-...`），仓库硬规则是「上游回显的账号 key
-// 不得进进程日志」（`forward.go` 的 `redactPatchKey` 调用点 + `AGENTS.md`
-// 反模式 #12）。脱敏只发生在限频门放行之后。
+// `upstreamKey` 是当次 attempt 的静态账号 key（非静态通道为空串），只用于**日志面**
+// 四个上游自由文本字段的脱敏——`up_message`/`up_code`/`up_type`/`up_param`：上游 4xx
+// 体经常回显我们自己的凭据（`Incorrect API key provided: sk-...`），不只是在
+// `error.message` 里，`error.code`/`error.type`/`error.param` 同样是上游可控文本；
+// 仓库硬规则是「上游回显的账号 key 不得进进程日志」（`forward.go` 的
+// `redactPatchKey` 调用点 + `AGENTS.md` 反模式 #12）。脱敏只发生在限频门放行之后。
+// **限频门的键仍用未脱敏的 `up_code` 原值**：脱敏是日志面动作，不改变键的基数与语义
+// （同一上游码不得因为轮换 key 而被当成新键多刷一行）。
 //
 // 顺序是**固定**的（spec §3.2.2「实现口径」）：`gjson` 的 `[]byte` 入口会把整个
 // 文档复制一次（`max_body_size` 默认 64 MiB），因此
@@ -161,9 +174,15 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 	topKeys, typeHist, keyHist, truncated := upstreamRejectFingerprint(body)
 	// ⑤ 固定文案 + 逐字段上限（不写「整行截断」——那是 err_logs 的字段口径）。
 	//
-	// `up_message` 是五源兜底（末源 = `respBody` 原文），上游常在这里回显账号 key
-	// ⇒ 日志面前必过 `redactPatchKey`（空 key 走零分配快路径；放在门放行之后，
-	// 未观测的上游拒绝不付脱敏成本）。
+	// 四个上游自由文本字段（`up_message`/`up_code`/`up_type`/`up_param`）都是
+	// **上游可控**的：4xx 体不只在 `error.message` 回显账号 key，`error.code`/
+	// `error.type`/`error.param` 同样可以原样带回我们的凭据 ⇒ 四者进 `logx` 前
+	// 一律过 `redactPatchKey`（空 key 走零分配快路径；放在门放行之后，未观测的上游
+	// 拒绝不付脱敏成本）。脱敏是**日志面**动作：`up_code` 的限频门键（③）用的仍是
+	// 未脱敏原值。`up_type`/`up_param` 与 `up_code` 同属短标量，共用 64 rune 上限
+	// （截断在脱敏之前——上限是字段契约，脱敏是内容变换）。
+	upType := truncateRunes(resp.Get("error.type").String(), upstreamRejectCodeMaxLen)
+	upParam := truncateRunes(resp.Get("error.param").String(), upstreamRejectCodeMaxLen)
 	p.log.Warn(upstreamRejectWarnMessage,
 		logx.String("request_id", reqID),
 		logx.String("format", string(format)),
@@ -172,9 +191,9 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 		logx.Int64("template_id", templateID),
 		logx.String("quality_lane", string(lane)),
 		logx.Int("up_status", code),
-		logx.String("up_code", upCode),
-		logx.String("up_type", resp.Get("error.type").String()),
-		logx.String("up_param", resp.Get("error.param").String()),
+		logx.String("up_code", redactPatchKey(upCode, upstreamKey)),
+		logx.String("up_type", redactPatchKey(upType, upstreamKey)),
+		logx.String("up_param", redactPatchKey(upParam, upstreamKey)),
 		logx.String("up_message", redactPatchKey(upstreamRejectMessage(resp, respBody), upstreamKey)),
 		logx.String("req_top_keys", topKeys),
 		logx.String("req_type_hist", typeHist),
@@ -338,7 +357,10 @@ type upstreamRejectScan struct {
 }
 
 // walk 有界遍历：深度 ≤6 采 `type` 成员字符串值、深度 ≤3 采成员名；
-// 节点上限 20000、深度上限命中即停并置 `trunc`。
+// 节点上限 20000。深度上限处**停止下探**，且只有被跳过的值仍是容器
+// （对象/数组——里面还有不可观测的成员名与 `type` 值）才置 `trunc`：标量叶在
+// 上限处没有可观测内容，不虚报截断。对象成员与数组元素两条路径**同一条判据**
+// （见两个分支的注释）。
 //
 // 客户端自定义键容器（见 `upstreamRejectNameExcluded`）的元素**整棵不下探**：
 // 既不占节点/深度预算，也不置 `trunc`——那里是客户端内容面，既不该进日志，也不该
@@ -384,10 +406,14 @@ func (s *upstreamRejectScan) walk(v gjson.Result, depth int) {
 			// 数组分支的深度上限：元素落在 depth+1，与对象分支的**同一条判据**
 			// （对象分支只在 memberDepth < 上限时下探）。用 `>=` 而不是 `>`：
 			// 元素在 depth+1 == 上限时不可再下探，否则数组会比对象多探一层
-			// （`{"a":[[[[[{"type":"x"}]]]]]}` 的 `type` 会被采到），且不置 trunc。
+			// （`{"a":[[[[[{"type":"x"}]]]]]}` 的 `type` 会被采到）。**且只在值仍是
+			// 容器时置 `trunc`**——镜像对象分支：标量叶在深度上限处没有不可观测的
+			// 成员，无条件过报会让「数组套标量」永远显示形状截断。
 			if depth+1 >= upstreamRejectTypeDepthMax {
-				s.trunc = true
-				return false
+				if val.IsObject() || val.IsArray() {
+					s.trunc = true
+				}
+				return !s.trunc
 			}
 			s.walk(val, depth+1)
 			return !s.trunc
