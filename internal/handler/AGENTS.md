@@ -211,6 +211,11 @@ tag `subscriptions`（**相对路径** ⇒ 根包 + `BaseURL=/api/admin`，admin
   service 已写的 `cycle_skipped` 事件）；`already` 会回读该槽既存周期行。
 - **`DeleteSubscriptionPlan` 是 204 无 body 的软删**：四表的 `plan_id` 是 NO ACTION 外键 ⇒
   没有硬删入口；软删后 `GET /subscription-plans/{id}` 仍 200（存量订阅的 `plan_id` 指向它）。
+- **路径 id 非法 ⇒ 400**（spec §4.4）：非数字由生成路由的绑定层拒绝，`<= 0` 由
+  `validSubscriptionID` 兜（9 个取 id 的 handler 各一行；`cancel`/`revoke` 共用
+  `revokeSubscription`，所以两个端点也覆盖）。不要把 `0` 交给 service 换一条误导性的 404
+  （"这个套餐不存在"），真正的答案是"id 不合法"。**只用于管理面**——用户面的非本人/不存在
+  一律 404（不泄露存在性）。
 - **可空 key 不省略**：`SubscriptionDetail.plan`/`grant`、`SubscriptionCycle.change_kind`/
   `close_reason` 等是 required+nullable（生成指针无 `omitempty`）⇒ JSON 恒出现 `null`。
 - **测试**：`internal/handler/subscriptions_test.go`（每个 op 一组：映射、金额往返与溢出、

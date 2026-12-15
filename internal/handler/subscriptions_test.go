@@ -735,3 +735,27 @@ func subPlanInputToService(name string, priceUSD, allowanceUSD int64) service.Su
 		Name: name, Description: "test plan", Enabled: true,
 	}
 }
+
+// TestSubscriptionAdminInvalidPathID spec §4.4：`id` 非法（<=0 / 非数字）⇒ **400**。
+// 非数字由生成路由的绑定层拒绝，`<=0` 由 handler 兜（否则会得到一条误导性的 404）。
+func TestSubscriptionAdminInvalidPathID(t *testing.T) {
+	h := newSubAdminHarness(t)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/admin/subscription-plans/0"},
+		{http.MethodGet, "/api/admin/subscription-plans/-3"},
+		{http.MethodGet, "/api/admin/subscription-plans/abc"},
+		{http.MethodPut, "/api/admin/subscription-plans/0"},
+		{http.MethodDelete, "/api/admin/subscription-plans/0"},
+		{http.MethodGet, "/api/admin/subscriptions/0"},
+		{http.MethodPatch, "/api/admin/subscriptions/0"},
+		{http.MethodPatch, "/api/admin/subscriptions/0/cycles/0"},
+		{http.MethodPost, "/api/admin/subscriptions/0/grant"},
+		{http.MethodPost, "/api/admin/subscriptions/0/cancel"},
+		{http.MethodPost, "/api/admin/subscriptions/0/revoke"},
+		{http.MethodPost, "/api/admin/subscriptions/0/change"},
+	} {
+		rec := h.do(t, tc.method, tc.path, `{}`)
+		require.Equal(t, http.StatusBadRequest, rec.Code, "%s %s: %s",
+			tc.method, tc.path, rec.Body.String())
+	}
+}

@@ -36,6 +36,20 @@ import (
 	"github.com/is7qin/c3api/internal/service"
 )
 
+// validSubscriptionID 校验路径里的订阅/套餐 id（spec §4.4：`id` 非法 ⇒ **400**，
+// 不落到 404/500）。非数字由生成路由的绑定层直接 400（ErrorHandlerFunc），这里只兜
+// `<= 0`：0/负数不是合法主键，让它走到 service 只会得到一条误导性的 404
+// （"这个套餐不存在"），而真正的答案是"你给的 id 不合法"。
+//
+// 只用于**管理面**：用户面的非本人/不存在一律 404（不泄露存在性，spec §6）。
+func validSubscriptionID(w http.ResponseWriter, id int64) bool {
+	if id <= 0 {
+		httpface.WriteErr(w, http.StatusBadRequest, "invalid id")
+		return false
+	}
+	return true
+}
+
 // --- 套餐目录 CRUD ---
 
 // GetSubscriptionPlans 套餐目录列表（管理面含停用与软删）。
@@ -87,6 +101,9 @@ func (h *AdminAPI) PostSubscriptionPlans(w http.ResponseWriter, r *http.Request)
 
 // GetSubscriptionPlan 套餐详情（**含软删行**：存量订阅的 plan_id 仍指向它）。
 func (h *AdminAPI) GetSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64) {
+	if !validSubscriptionID(w, id) {
+		return
+	}
 	plan, err := h.svc.GetSubscriptionPlan(r.Context(), id)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
@@ -97,6 +114,9 @@ func (h *AdminAPI) GetSubscriptionPlan(w http.ResponseWriter, r *http.Request, i
 
 // PutSubscriptionPlan 改套餐（整体替换可变列；软删行不许改 ⇒ 400）。
 func (h *AdminAPI) PutSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64) {
+	if !validSubscriptionID(w, id) {
+		return
+	}
 	var in SubscriptionPlanInput
 	if err := httpface.Decode(r, &in); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
@@ -113,6 +133,9 @@ func (h *AdminAPI) PutSubscriptionPlan(w http.ResponseWriter, r *http.Request, i
 // DeleteSubscriptionPlan 软删套餐（204 无 body；没有硬删入口——四表的 plan_id 是
 // NO ACTION 外键，硬删会让历史订阅 23503）。
 func (h *AdminAPI) DeleteSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64) {
+	if !validSubscriptionID(w, id) {
+		return
+	}
 	if err := h.svc.DeleteSubscriptionPlan(r.Context(), id); err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -158,6 +181,9 @@ func (h *AdminAPI) GetSubscriptions(w http.ResponseWriter, r *http.Request, para
 
 // GetSubscription 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额）。
 func (h *AdminAPI) GetSubscription(w http.ResponseWriter, r *http.Request, id int64) {
+	if !validSubscriptionID(w, id) {
+		return
+	}
 	detail, err := h.svc.GetSubscription(r.Context(), id)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
@@ -202,6 +228,9 @@ func (h *AdminAPI) PostSubscriptions(w http.ResponseWriter, r *http.Request) {
 // 契约把七字段都标成 required，缺任何一个都不该被理解成"保持不变"）。不改当前
 // 周期行与授信（那是 `PATCH …/cycles/{n}` 的职责）。
 func (h *AdminAPI) PatchSubscription(w http.ResponseWriter, r *http.Request, id int64) {
+	if !validSubscriptionID(w, id) {
+		return
+	}
 	var in PatchSubscriptionRequest
 	if err := httpface.Decode(r, &in); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
@@ -226,6 +255,9 @@ func (h *AdminAPI) PatchSubscription(w http.ResponseWriter, r *http.Request, id 
 // PatchSubscriptionCycle 改**本期**额度（只改这一期：周期行 granted_amount 与授信
 // 行金额同事务；不动条款 ⇒ 下一期回到套餐值）。已收口或 0 额周期 ⇒ 409。
 func (h *AdminAPI) PatchSubscriptionCycle(w http.ResponseWriter, r *http.Request, id int64, n int) {
+	if !validSubscriptionID(w, id) {
+		return
+	}
 	var in PatchSubscriptionCycleRequest
 	if err := httpface.Decode(r, &in); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
@@ -245,6 +277,9 @@ func (h *AdminAPI) PatchSubscriptionCycle(w http.ResponseWriter, r *http.Request
 // `skipped`（整期已过 / 折算不足）**不是错误**：没有周期行可返回，响应里
 // `cycle: null`，证据是 service 已写的 `cycle_skipped` 事件。
 func (h *AdminAPI) PostSubscriptionGrant(w http.ResponseWriter, r *http.Request, id int64) {
+	if !validSubscriptionID(w, id) {
+		return
+	}
 	outcome, cycle, err := h.svc.GrantSubscriptionCycle(r.Context(), id, createdBy(r))
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
@@ -272,6 +307,9 @@ func (h *AdminAPI) PostSubscriptionRevoke(w http.ResponseWriter, r *http.Request
 
 // revokeSubscription 是 cancel/revoke 两个端点的**唯一**实现（避免两份投影分叉）。
 func (h *AdminAPI) revokeSubscription(w http.ResponseWriter, r *http.Request, id int64) {
+	if !validSubscriptionID(w, id) {
+		return
+	}
 	sub, err := h.svc.RevokeSubscription(r.Context(), id, createdBy(r))
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
@@ -284,6 +322,9 @@ func (h *AdminAPI) revokeSubscription(w http.ResponseWriter, r *http.Request, id
 // `downgrade_not_allowed`、余额不足 ⇒ 400 `insufficient_balance`；非 active 或不在
 // 期内 ⇒ 409）。降级只在到期后重新订阅（设计 §7.5 / §13 的 D3 口径）。
 func (h *AdminAPI) PostSubscriptionChange(w http.ResponseWriter, r *http.Request, id int64) {
+	if !validSubscriptionID(w, id) {
+		return
+	}
 	var in PostSubscriptionChangeRequest
 	if err := httpface.Decode(r, &in); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
