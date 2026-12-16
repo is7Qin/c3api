@@ -126,8 +126,9 @@ func DefaultEmailTemplate(purpose EmailTemplatePurpose) EmailTemplate {
 			Purpose: EmailTemplateSubscriptionRenewalFailed,
 			Subject: "Your subscription renewal failed",
 			BodyText: "Your {{plan_name}} subscription on {{app_name}} could not be renewed: the balance was not enough to cover {{amount}}. " +
-				"The current period ends on {{period_end}}; a grace period of {{grace_days}} day(s) applies before the subscription expires. " +
-				"Please top up to keep the subscription active. If you were not expecting this email, please ignore it.",
+				"The billing period ended on {{period_end}}. Grace period: {{grace_days}} day(s). " +
+				"If you're still in the grace period, top up promptly so we can retry the renewal. " +
+				"If your subscription has expired, resubscribe to resume service. If you were not expecting this email, please ignore it.",
 		}
 	default:
 		return EmailTemplate{

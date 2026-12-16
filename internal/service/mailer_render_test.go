@@ -225,6 +225,19 @@ func TestRenderMailTemplateRenewalFailed(t *testing.T) {
 		}
 	})
 
+	t.Run("零宽限已过期需重新订阅，充值重试仅限宽限期内", func(t *testing.T) {
+		_, body, err := svc.RenderTemplate(ctx, domain.EmailTemplateSubscriptionRenewalFailed, map[string]string{
+			"app_name": domain.AppName, "plan_name": "Pro", "amount": "12.00",
+			"period_end": vars["period_end"], "grace_days": "0",
+		})
+		require.NoError(t, err)
+		require.Contains(t, body, vars["period_end"])
+		require.Contains(t, body, "0 day")
+		require.NotContains(t, body, "Please top up to keep the subscription active")
+		require.Regexp(t, `(?i)if [^.]*grace period[^.]*top up[^.]*retry`, body)
+		require.Regexp(t, `(?i)expired[^.]*(resubscribe|subscribe again)`, body)
+	})
+
 	t.Run("自定义行覆盖默认", func(t *testing.T) {
 		_, err := fs.UpsertEmailTemplate(ctx, string(domain.EmailTemplateSubscriptionRenewalFailed),
 			"{{app_name}} renewal failed", "plan={{plan_name}} end={{period_end}} grace={{grace_days}} amount={{amount}}")
