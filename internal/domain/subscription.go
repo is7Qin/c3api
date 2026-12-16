@@ -511,6 +511,14 @@ const (
 	//	                     动作 B 的折算预判、以及 A/B 的发放命中 `IssueOutcomeSkipped`
 	//	                     （已付单 / admin 免单）都写它——后者是整支评审 L9-1 的收口，
 	//	                     不终止会让同一行每个 tick 重写一遍 `cycle_skipped`。
+	//
+	// **`proration_zero` 是唯一一条「行落 `canceled`」的 `expired` 事件**：终止走
+	// `SetCanceledAt`（`canceled_at` + `status='canceled'` 成对写），因为 `status`
+	// 单落 `expired` 时真值五元组在宽限窗口内仍派生出 `grace` ⇒ 权益（组资格/并发 floor）
+	// 没回收，且付款回调的 `recomputeStatusTx` 会把 grace 写回 `status` 让行重回候选
+	// （服务侧见 `service.terminateSkippedSlotTx`）。**事件词表表达「这条订阅到此为止」，
+	// 状态列表达「权益此刻是否算数」**——两者不要求同名，不要为对齐而改词表（改词表 =
+	// 改报表口径）。
 	SubscriptionEventExpired = "expired"
 )
 

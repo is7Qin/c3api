@@ -7844,8 +7844,10 @@ components:
         #   subscription-sweep（订阅生命周期 sweep worker，spec subscription-sweep 切片 E2）:
         #     runs int64（sweep 轮数；含失败轮与被 ctx 取消中断的轮）, failures int64
         #     （累计失败的订阅动作数，含四条候选查询本身的失败）, renewed int64（成功续发
-        #     累计：余额扣款/已付单补发/admin 免单）, expired int64（收口为 expired 的
-        #     订阅累计，含整周期滞后路径）, activated int64（首次发放累计：排期到点 /
+        #     累计：余额扣款/已付单补发/admin 免单）, expired int64（**终止收口**累计：
+        #     到期/宽限用尽、整周期滞后、以及折算不足的终止——折算不足的终止把行落成
+        #     canceled + canceled_at 以回收权益，指标仍按「终止数」计）,
+        #     activated int64（首次发放累计：排期到点 /
         #     已付首单补发）, insufficient int64（余额不足留下 pending 续费单累计）,
         #     abandoned int64（清理的陈旧 pending 行累计）, last_success_unix_ms int64
         #     （最近一次**整轮无错**的时刻；0 = 从未成功）, last_error string（最近一次

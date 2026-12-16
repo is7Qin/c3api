@@ -632,7 +632,7 @@ func (w *SubscriptionSweepWorker) activateOne(ctx context.Context, subID int64, 
 				// 可发 ⇒ **不得**记成 `scheduled_activated`（那会让 /ops 的 activated 撒谎）。
 				// 与已付单分支同款（L9-1）：不终止的话这一行永远没有周期行、永远在 A 的
 				// 候选集里，每个 tick 再写一遍 `cycle_skipped`。
-				if err := w.terminateSkippedSlotTx(ctx, tx, sub, 0); err != nil {
+				if err := w.terminateSkippedSlotTx(ctx, tx, sub, 0, now); err != nil {
 					return err
 				}
 				if err := w.svc.insertEventTx(ctx, tx, sub.ID, 0,
@@ -980,7 +980,7 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 	}
 	bp := domain.ProrationBP(sub.PeriodEnd, nextBoundary, now, w.svc.subscriptionTolerance())
 	if domain.ShouldSkipCycle(bp, sub.Allowance) {
-		return w.skipProratedCycleTx(ctx, tx, sub, next, bp)
+		return w.skipProratedCycleTx(ctx, tx, sub, next, bp, now)
 	}
 	// ② 续费价（D6）。最终价 <= 0 ⇒ 本轮跳过（评审 B 的 Low 1）：不建单、不扣款、
 	// 不写 `renewal_failed`、不计 Failures。这段每个 tick 都会走到 ⇒ 只记 Debug。
@@ -1121,13 +1121,15 @@ func (w *SubscriptionSweepWorker) closeRenewalCycleTx(ctx context.Context, tx re
 // skipProratedCycleTx 续费槽「折算为 0 ⇒ 不发放」的收口（评审 A 的 F3）。
 //
 // 语义与 lag 路径一致：**不建单、不扣款**，收口未收口周期 → 关掉同槽未决单 →
-// 显式 expired → `cycle_skipped(reason=proration_zero)` → `expired(reason=proration_zero)`。
+// `SetCanceledAt`（`canceled_at` + `status='canceled'`）→
+// `cycle_skipped(reason=proration_zero)` → `expired(reason=proration_zero)`。
 //
-// 为什么用显式 `UpdateSubscriptionStatus` 而不是 `recomputeStatusTx`：`grace_days>0` 的
-// 派生式会把它留在 `grace`，于是下一个 tick 再次命中、事件被写爆（与 A/B 的 lag 路径
-// 同一条理由）。写 `expired` 事件是 F 终止率的来源（与 lag 路径同款）。
-func (w *SubscriptionSweepWorker) skipProratedCycleTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next, bp int) (sweepRenewOutcome, error) {
-	if err := w.terminateSkippedSlotTx(ctx, tx, sub, next); err != nil {
+// 为什么不用 `recomputeStatusTx`：`grace_days>0` 的派生式会把它留在 `grace`，于是
+// 下一个 tick 再次命中、事件被写爆（与 A/B 的 lag 路径同一条理由）。写 `expired` 事件是
+// F 终止率的来源（与 lag 路径同款）；行的**存储状态**则由 `terminateSkippedSlotTx` 落
+// `canceled`（权益回收，见那里的注释）——「事件词表」与「状态列」是两个面。
+func (w *SubscriptionSweepWorker) skipProratedCycleTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next, bp int, now time.Time) (sweepRenewOutcome, error) {
+	if err := w.terminateSkippedSlotTx(ctx, tx, sub, next, now); err != nil {
 		return sweepRenewNone, err
 	}
 	detail := map[string]any{"reason": "proration_zero", "proration_bp": bp}
@@ -1146,10 +1148,26 @@ func (w *SubscriptionSweepWorker) skipProratedCycleTx(ctx context.Context, tx re
 
 // terminateSkippedSlotTx 「这一槽发不出授信 ⇒ 终止订阅」的统一收口（L9-1/L9-2）：
 //
-//	收口未收口周期（无周期行时是 no-op）→ 关闭同槽未决续费单 → 显式 expired
+//	收口未收口周期（无周期行时是 no-op）→ 关闭同槽未决续费单 → `SetCanceledAt`（终态）
 //
-// 三个动作在**同一个事务**里，任何一步失败整体回滚（终止不能只做一半：状态没落
-// expired 会让 A/B 每个 tick 重新命中并再写一遍事件，也就是 L9-1 的放大）。
+// 三个动作在**同一个事务**里，任何一步失败整体回滚（终止不能只做一半：状态没落终态
+// 会让 A/B 每个 tick 重新命中并再写一遍事件，也就是 L9-1 的放大）。
+//
+// **为什么落 `canceled` + `canceled_at` 而不是只写 `status='expired'`**（权益回收，
+// 照 `payment.go` 的「钱已收但发不出」先例）：`domain.EffectiveSubscriptionStatus`
+// 只把 `purchase+pending` 当例外，其余行一律按真值五元组派生——`canceled_at IS NULL`
+// 时 `grace_days>0` 的行在 `period_end + grace` 之内派生的仍是 **`grace`**，而
+// `domain.SubscriptionGrantsEntitlement(grace) == true` ⇒ 「这一期发不出授信就终止」
+// 的行照样授组资格与并发 floor（权益没回收）。更糟的是任何付款回调的
+// `recomputeStatusTx` 会把派生值（grace/active）写回 `status` 列 ⇒ 行重新落进动作 B 的
+// 候选（`status IN ('active','grace')`）⇒ 再终止一次，**每笔付款一对事件**、
+// `/ops` 的 `expired` 重复计数。`SetCanceledAt` 两列成对写（`canceled_at != nil ⇒
+// 派生状态恒为 canceled`）后：权益立即回收、B 候选不再命中、付款回调走既有的
+// 「终态 ⇒ 不复活」路径（`fulfillSubscriptionTx` 的 ④）。
+//
+// 存储状态是 `canceled`，而调用方写的**事件**仍是 `expired(reason=proration_zero)`：
+// 事件词表表达「这条订阅到此为止」（F 的终止率来源），状态列表达「权益此刻是否算数」。
+// 两者不是同一个面，不要为了对齐而改名（改词表 = 改报表口径）。
 //
 // 调用方负责写自己的结局事件（`cycle_skipped` 由 `issueTx` 写、`late_payment_manual`
 // 与 `expired` 由调用方写）：事件词表与 detail 措辞分属各条路径，收在这里会让
@@ -1157,17 +1175,18 @@ func (w *SubscriptionSweepWorker) skipProratedCycleTx(ctx context.Context, tx re
 //
 // 为什么不 `recomputeStatusTx`：与两条 lag 路径同因——`grace_days>0` 的派生式会留在
 // `grace`，行继续被 B 选中；这里要的是「这一槽没有授信可发 ⇒ 这条订阅到此为止」。
-func (w *SubscriptionSweepWorker) terminateSkippedSlotTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, slot int) error {
+func (w *SubscriptionSweepWorker) terminateSkippedSlotTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, slot int, now time.Time) error {
 	if err := w.closeRenewalCycleTx(ctx, tx, sub); err != nil {
 		return err
 	}
 	if err := tx.ClosePendingSubscriptionOrders(ctx, sub.ID, slot, 0); err != nil {
 		return err
 	}
-	if err := tx.UpdateSubscriptionStatus(ctx, sub.ID, domain.SubscriptionStatusExpired); err != nil {
+	if err := tx.SetCanceledAt(ctx, sub.ID, now); err != nil {
 		return err
 	}
-	sub.Status = domain.SubscriptionStatusExpired
+	sub.CanceledAt = &now
+	sub.Status = domain.SubscriptionStatusCanceled
 	return nil
 }
 
@@ -1198,7 +1217,8 @@ const (
 //
 //	issued  ⇒ mode=audit: `renewed`；mode=silent: 调用方写自己的成功事件
 //	already ⇒ `double_pay`（同槽已有周期行：钱已收/免单，不二次发放，人工处置）
-//	skipped ⇒ **终止这一订阅**（L9-1）：关掉同槽未决单 + 显式 expired +
+//	skipped ⇒ **终止这一订阅**（L9-1）：关掉同槽未决单 + `SetCanceledAt`（`canceled_at`
+//	           + `status='canceled'`，权益回收见 `terminateSkippedSlotTx`）+
 //	           `late_payment_manual(prorated_to_zero)` + `expired(proration_zero)`。
 //	           折算不足的那条 `cycle_skipped(prorated_to_zero)` 已由 `issueTx` 写在
 //	           同一事务里 ⇒ 三件事各恰好一次。
@@ -1207,8 +1227,9 @@ const (
 // 周期行、也不改订阅状态 ⇒ 行仍然落在 A/B 的候选集里（A：`status NOT IN
 // (expired,canceled)` 且无周期行；B：`status IN (active,grace)`）⇒ 每一个 tick 都再写
 // 一遍 `cycle_skipped` + `late_payment_manual`。宽限越长放大的倍数越大，而这一期本来
-// 就永远发不出来（它的整周期边界已过或折算不足 1%）。终止之后 A/B 的候选谓词天然
-// 排除它，事件因此**只写一次**；已收的钱仍由 `late_payment_manual` 留痕供人工处置。
+// 就永远发不出来（它的整周期边界已过或折算不足 1%）。终止（写 `canceled_at`）之后
+// A/B 的候选谓词天然排除它，事件因此**只写一次**；已收的钱仍由 `late_payment_manual`
+// 留痕供人工处置。
 func (w *SubscriptionSweepWorker) issueRenewalTx(
 	ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int,
 	ord *domain.Order, source string, mode renewalIssueMode, now time.Time,
@@ -1254,7 +1275,7 @@ func (w *SubscriptionSweepWorker) issueRenewalTx(
 		}
 		return sweepRenewNone, nil
 	default: // IssueOutcomeSkipped ⇒ 折算不足/为 0：终止（L9-1）
-		if err := w.terminateSkippedSlotTx(ctx, tx, sub, next); err != nil {
+		if err := w.terminateSkippedSlotTx(ctx, tx, sub, next, now); err != nil {
 			return sweepRenewNone, err
 		}
 		detail := renewalEventDetail("", charged, orderID)

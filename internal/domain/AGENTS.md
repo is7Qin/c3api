@@ -137,6 +137,14 @@
 
 ## 最近变更
 
+- 2026-12（`subscription-sweep` E2，rebase 复核的 Low「权益回收」）：**只改注释**——
+  `SubscriptionEventExpired` 的 `proration_zero` 条目补上「终止后行落 `canceled` +
+  `canceled_at`」的说明。原因：`status` 单落 `expired` 时本包的
+  `EffectiveSubscriptionStatus` 在 `period_end + grace` 之内仍派生出 `grace` ⇒
+  `SubscriptionGrantsEntitlement` 为真（权益没回收），且付款回调的 `recomputeStatusTx`
+  会把 grace 写回 `status` 让行重回 sweep 候选。判据/词表**没有任何行为改动**：事件词仍是
+  `expired(reason=proration_zero)`，只是与 `status='canceled'` 成对出现（服务侧见
+  `service.terminateSkippedSlotTx`，PG 判据 `TestSweepProratedTerminalReclaimsEntitlement_PG`）。
 - 2026-12（`upstream-failure-faces` 路由片）：`CandidateFingerprint` 的空
   `effectiveBaseURL` 豁免改为按**通道**判定（`credential.ChannelOf(k.CredType) !=
   credential.ChannelCodex` ⇒ 报错），siwc 与 codex-oauth/codex-pat 同为合法的空
@@ -236,7 +244,10 @@ go test ./internal/probe/ ./internal/service/ -run TestProbe -count=1
   事件词表常量（`SubscriptionEvent*`，**必须**满足 0023 的 `^[a-z_]{1,24}$`，
   `TestSubscriptionEventActionVocabulary` 逐条钉住形状/唯一性/长度）。词表里「改本期」
   （`cycle_override`）与「改条款」（`terms_override`）是**两个**词：报表要能区分一次性覆盖与
-  后续每期的条款变更，禁止复用。
+  后续每期的条款变更，禁止复用。`expired` 的 `proration_zero` 是**唯一一条**「终止后行落
+  `canceled`（`canceled_at` 成对写）」的事件：事件词表表达「这条订阅到此为止」，`status` 列
+  表达「权益此刻是否算数」（`EffectiveSubscriptionStatus` 的唯一真值），两者**不要求同名**
+  ——为对齐而改词表等于改报表口径（权益回收的实现见 `service.terminateSkippedSlotTx`）。
 - `domain.BalanceLogSource` 增 `subscription_charge`（订阅扣款流水），
   `internal/ent/schema/balance_log.go` 的枚举 Values 必须同步（`TestBalanceSourceSubscriptionCharge`
   断言两边逐字一致；`balance_logs.source` 是 varchar 无 CHECK，故 0001 零 diff）。
