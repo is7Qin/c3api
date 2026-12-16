@@ -3,7 +3,6 @@ package proxy
 
 import (
 	"context"
-	"net/http"
 	"time"
 
 	"github.com/is7qin/c3api/internal/api"
@@ -514,7 +513,7 @@ func (p *Proxy) observeDispatchFailure(ctx context.Context, d *dispatchObservati
 		}
 		return
 	}
-	terminal := code != 0 && code != http.StatusTooManyRequests
+	terminal := code != 0 && !retryableHTTPStatus(code)
 	outcome := withCarriedUsage(dispatchFailureOutcome(d.base, code, false, terminal), d)
 	if err := d.observer.Complete(outcome, nil); err != nil {
 		p.noteObservationRejected(outcome, err)

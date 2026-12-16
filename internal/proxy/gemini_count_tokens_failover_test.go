@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/quality"
 	"github.com/is7qin/c3api/internal/usage"
 )
 
@@ -568,6 +570,141 @@ func TestGeminiCountTokensMixedKeepsUpstreamFailure(t *testing.T) {
 			require.True(t, ok)
 			require.Nil(t, ri.LastUsedAt)
 			require.Zero(t, countLogMsg(readLog(), geminiCountTokensHopLogMsg))
+		})
+	}
+}
+
+// 质量与 flow 记录每次真实派发；不支持计数的中间候选不成边，成功也不产计费行。
+func TestGeminiCountTokensDispatchFlow(t *testing.T) {
+	const requested, mapped = "gemini-2.5-pro", "gemini-upstream"
+	routeID, err := domain.RouteClassID(10, domain.FormatGemini, requested, domain.OpGeminiGenerate)
+	require.NoError(t, err)
+	qualityID, err := domain.QualityClassID(domain.CallerConverted, domain.FormatGemini, mapped, domain.OpGeminiGenerate)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name         string
+		steps        []int
+		budget, wire int
+		want         []string
+	}{
+		{"success", []int{200}, 2, 200, []string{"success"}},
+		{"429 then success", []int{429, 200}, 2, 200, []string{"429", "success"}},
+		{"503 then success", []int{503, 200}, 2, 200, []string{"5xx", "success"}},
+		{"503 then 429", []int{503, 429}, 2, 429, []string{"5xx", "429"}},
+		{"429 then 503", []int{429, 503}, 2, 502, []string{"429", "5xx"}},
+		{"503 then 400", []int{503, 400}, 2, 400, []string{"5xx", "4xx"}},
+		{"503 exhausted", []int{503}, 1, 502, []string{"5xx"}},
+		{"501 permanent", []int{501}, 2, 502, []string{"5xx"}},
+		{"400 rejected", []int{400}, 2, 400, []string{"4xx"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quality.ResetFlowChainCountersForTest()
+			up := &geminiCountTokensUpstream{steps: tc.steps}
+			srv := up.srv(t)
+			accs := []*domain.Account{
+				geminiCountTokensAcc(1, 11, geminiCountTokensTpl(11, srv.URL, ""), "sk-a"),
+				geminiCountTokensAcc(2, 12, geminiCountTokensTpl(12, srv.URL, "models/{model}:generateContent"), "sk-static"),
+				geminiCountTokensAcc(3, 13, geminiCountTokensTpl(13, srv.URL, ""), "sk-b"),
+			}
+			for _, a := range accs {
+				a.Template.ModelMapping = map[string]domain.ModelMappingEntry{requested: {MappedModel: mapped, Mode: domain.ModelMappingModeExplicit}}
+			}
+			p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, accs, tc.budget)
+			rec, flow := wireObserverHarness(t, p)
+			w := httptest.NewRecorder()
+			AIRouter(p).ServeHTTP(w, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
+			usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
+
+			n := len(tc.steps)
+			require.Equal(t, tc.wire, w.Code, w.Body.String())
+			require.Equal(t, n, up.count())
+			require.Empty(t, usageRows)
+			logs := sink.snapshot()
+			if tc.wire == http.StatusOK {
+				require.Equal(t, geminiCountTokensReply, w.Body.String())
+				require.Empty(t, errRows)
+				require.Len(t, logs, n-1)
+			} else {
+				require.Len(t, errRows, 1)
+				require.Len(t, logs, n)
+			}
+			require.Zero(t, rec.GlobalInflight())
+			require.Zero(t, p.observationRejected.Load())
+			outcomes, edges := flow.snapshot(), collectFlowRows(rec)
+			require.Len(t, edges, n)
+			require.Len(t, outcomes, n)
+			require.Zero(t, quality.FlowChainIncompleteObserved())
+			require.EqualValues(t, n, snapshotQualityAttempts(rec))
+			keys := up.seenKeys()
+			reqID := strings.TrimSuffix(string(outcomes[0].ID), ":1")
+			require.NotEmpty(t, reqID)
+			for i, o := range outcomes {
+				require.Equal(t, reqID+":"+strconv.Itoa(i+1), string(o.ID))
+				require.EqualValues(t, i+1, o.Ordinal)
+				require.Equal(t, requested, o.RequestedModel)
+				require.Equal(t, mapped, o.MappedModel)
+				require.Equal(t, CallerConverted, o.CallerCategory)
+				require.EqualValues(t, domain.OpGeminiGenerate, o.OperationTag)
+				require.EqualValues(t, routeID, pipelineID(string(o.RouteClassID)))
+				require.EqualValues(t, qualityID, pipelineID(string(o.QualityClassID)))
+				require.Contains(t, []int64{1, 3}, o.AccountID)
+				require.Equal(t, accs[o.AccountID-1].UpstreamKey, keys[i])
+				require.Equal(t, accs[o.AccountID-1].TemplateID, o.TemplateID)
+				require.EqualValues(t, tc.steps[i], o.HTTPStatus)
+				require.Zero(t, o.Usage)
+				require.Nil(t, o.Timing.TTFTMS)
+				// 可重试状态在观测时不封口，耗尽由 foldOwner 只封最后一跳。
+				require.Equal(t, tc.steps[i] != 429 && tc.steps[i] != 503, o.Terminal)
+				if i < len(logs) {
+					require.Equal(t, reqID, logs[i].RequestID)
+					require.Equal(t, o.AccountID, logs[i].AccountID)
+					require.EqualValues(t, o.Ordinal, logs[i].Ordinal)
+					require.Equal(t, tc.steps[i], logs[i].StatusCode)
+				}
+				e := edges[i]
+				require.EqualValues(t, o.Ordinal, e.Ordinal)
+				require.Equal(t, o.AccountID, e.AccountID)
+				require.Equal(t, tc.want[i], e.Outcome)
+				require.Equal(t, i == n-1, e.IsTerminal)
+				if i == 0 {
+					require.Nil(t, o.PreviousAttemptID)
+					require.Nil(t, e.PreviousAccountID)
+				} else {
+					require.Equal(t, &outcomes[i-1].ID, o.PreviousAttemptID)
+					require.Equal(t, &edges[i-1].AccountID, e.PreviousAccountID)
+					require.Equal(t, tc.want[i-1], e.PreviousOutcome)
+				}
+			}
+		})
+	}
+}
+
+type shortCountWriter struct{ *httptest.ResponseRecorder }
+
+func (w shortCountWriter) Write(b []byte) (int, error) {
+	return w.ResponseRecorder.Write(b[:len(b)/2])
+}
+
+func TestGeminiCountTokensWriteFailureIsNotSuccess(t *testing.T) {
+	for name, w := range map[string]http.ResponseWriter{"error": failingResponseWriter{}, "short": shortCountWriter{httptest.NewRecorder()}} {
+		t.Run(name, func(t *testing.T) {
+			up := &geminiCountTokensUpstream{steps: []int{200}}
+			a := geminiCountTokensAcc(1, 1, geminiCountTokensTpl(1, up.srv(t).URL, ""), "sk-a")
+			p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{a}, 2)
+			rec, flow := wireObserverHarness(t, p)
+			AIRouter(p).ServeHTTP(w, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
+			usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
+			require.Equal(t, 1, up.count())
+			require.Empty(t, usageRows)
+			require.Empty(t, errRows)
+			require.Empty(t, sink.snapshot())
+			require.Empty(t, flow.snapshot())
+			require.Empty(t, collectFlowRows(rec))
+			require.Zero(t, snapshotQualityAttempts(rec))
+			require.Zero(t, rec.GlobalInflight())
+			ri, ok := p.sched.Runtime(a.ID)
+			require.True(t, ok)
+			require.Zero(t, ri.Concurrency)
 		})
 	}
 }

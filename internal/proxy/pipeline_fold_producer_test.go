@@ -136,6 +136,22 @@ func TestFoldProducer_retry429ThenSuccessConservesChain(t *testing.T) {
 	require.Equal(t, int64(2), snapshotQualityAttempts(rec))
 }
 
+func TestFoldProducer_chatRetry503Then429FinalizesOnlyLastEdge(t *testing.T) {
+	up := &geminiCountTokensUpstream{steps: []int{503, 429}}
+	p := chatProxyWithPlan(t, up.srv(t).URL, 2, []int64{1, 2})
+	rec, _ := wireObserverHarness(t, p)
+	require.Equal(t, http.StatusTooManyRequests, doChat(t, p).Code)
+	rows := collectFlowRows(rec)
+	require.Len(t, rows, 2)
+	require.Equal(t, "5xx", rows[0].Outcome)
+	require.False(t, rows[0].IsTerminal)
+	require.Equal(t, "429", rows[1].Outcome)
+	require.Equal(t, "5xx", rows[1].PreviousOutcome)
+	require.Equal(t, &rows[0].AccountID, rows[1].PreviousAccountID)
+	require.True(t, rows[1].IsTerminal)
+	require.Zero(t, rec.GlobalInflight())
+}
+
 // --- exhaustion: the last real edge is finalized, never fabricated ---
 
 func TestFoldProducer_exhaustionFinalizesLastEdge(t *testing.T) {

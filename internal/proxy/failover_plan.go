@@ -75,6 +75,12 @@ func (p *Proxy) reservePlanAttempt(plan *scheduler.AttemptPlan) (*api.Selection,
 	return sel, attempt, nil
 }
 
+// retryableHTTPStatus is shared by the plan and pre-delivery observations.
+// The retry matrix still gates migration; foldOwner closes exhausted chains.
+func retryableHTTPStatus(code int) bool {
+	return code == http.StatusTooManyRequests || IsRetryable5xx(AttemptStatus(code))
+}
+
 // retryOutcomeForAttempt projects the real plan-canonical attempt identity
 // onto the terminal facts of a handled=false classification — the shape the
 // typed retry matrix consumes. Identity comes from the api.Attempt
@@ -94,12 +100,7 @@ func retryOutcomeForAttempt(attempt api.Attempt, code int, callErr error, ctx co
 	case clientCancel:
 	case code == 0 && callErr != nil:
 		terminal = false
-	case code == http.StatusTooManyRequests:
-		terminal = false
-	case IsRetryable5xx(AttemptStatus(code)):
-		// Transient/gateway 5xx with zero business bytes may migrate to another
-		// account. The commit/byte prerequisites are enforced by the retry matrix
-		// (Commit != upstream_responded, BusinessFrameSent, HardContinuation).
+	case retryableHTTPStatus(code):
 		terminal = false
 	}
 	o := dispatchFailureOutcome(pipelineBase(attempt), code, clientCancel, terminal)
