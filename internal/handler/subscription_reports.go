@@ -19,10 +19,11 @@ package handler
 //  2. **金额只在边界换算**：service 返回内部单位（1e-9 USD），这里经
 //     `httpface.UnitsToUSD` 转成契约的 USD `number`；比例（bp）是整数原样搬运。
 //  3. **唯一的例外是 `max_days`**：窗口跨度超限时契约要求错误体带 `max_days`
-//     （前端据此收敛窗口选择器）。`httpface` 是叶子包、**不能 import service**
-//     （会成环），因此本 op 手写这一个 400——spec §4.2 明确批准的**唯一**手写 400，
-//     形状由 `subscription_reports_test.go` 逐字节钉住。其余错误一律走
-//     `httpface.WriteServiceErr`（唯一一份状态码映射）。
+//     （前端据此收敛窗口选择器；契约里它落在通用 `ErrorResponse.max_days` 上，**可选**
+//     ——同一个 400 还要承载没有该字段的 `to <= from` / 非法 RFC3339 体）。`httpface`
+//     是叶子包、**不能 import service**（会成环），因此本 op 手写这一个 400——spec §4.2
+//     明确批准的**唯一**手写 400，形状由 `subscription_reports_test.go` 逐字节钉住。
+//     其余错误一律走 `httpface.WriteServiceErr`（唯一一份状态码映射）。
 //
 // 数组字段恒输出数组（nil → 空数组）：required 数组不得是 null（前端直接 `.length`）。
 
@@ -34,13 +35,15 @@ import (
 	"github.com/is7qin/c3api/internal/service"
 )
 
-// subscriptionReportWindowErrBody 窗口跨度超限的 400 体（**唯一**手写 400 的形状）。
+// subscriptionReportWindowErrBody 窗口跨度超限的 400 体（本层唯一手写 400 的形状）。
 //
-// 两个字段都是 required（spec §4.2）：`error` 是固定文案
-// （`ReportWindowError.Error()`，服务端冻结串），`max_days` 是运行时上限。
-// 不在这里 import openapi 生成的 `SubscriptionReportWindowError`：生成的类型只是
-// 契约文档的镜像，手写 400 的字节形状必须由本层的类型决定（否则生成物改名会静默
-// 改线缆）。
+// 契约把这个 op 的 400 声明为**通用 `ErrorResponse`**（全仓既有 400 信封），其中
+// `max_days` 是**可选**字段：同一个 400 还要承载 `to <= from` / 非法 RFC3339 的
+// `{error}` 体（`httpface` / 生成路由的绑定层写出，没有 `max_days`），所以契约不得把
+// `max_days` 标成必填。本类型是「跨度超限」那一分支的形状：`error` 是固定文案
+// （`ReportWindowError.Error()`，服务端冻结串），`max_days` 是运行时上限（本分支恒下发）。
+// 不在这里 import openapi 生成的类型：生成的类型只是契约文档的镜像，手写 400 的字节
+// 形状必须由本层的类型决定（否则生成物改名会静默改线缆）。
 type subscriptionReportWindowErrBody struct {
 	Error   string `json:"error"`
 	MaxDays int    `json:"max_days"`

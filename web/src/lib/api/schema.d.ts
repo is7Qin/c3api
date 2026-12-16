@@ -4191,8 +4191,10 @@ export interface components {
             /** @description 覆盖判定所依据的最保守保留天数（`*_horizon` 携带） */
             retention_days?: number;
             /**
-             * @description 报表 `days` 参数的运行时上限（仅「天数超限」400 携带）= 运行时
-             *     `usage.stats_retention_days`（K17）。前端据此收敛天数选择器，**禁写死天数**。
+             * @description 窗口/天数上限的运行时值，**可选**（仅「窗口或天数超限」400 携带）。来源二选一：
+             *     `usage.stats_retention_days`（K17 统计窗口）或 `subscription.report_max_days`
+             *     （订阅报表窗口）——两类 400 都经本字段下发，收端按**请求端点**解释来源。
+             *     前端据此收敛天数/窗口选择器，**禁写死天数**。
              */
             max_days?: number;
         };
@@ -8694,12 +8696,6 @@ export interface components {
             /** @description 口径诚实声明（顺序固定；服务端文案，前端原样渲染） */
             disclaimer: string[];
         };
-        /** @description 窗口跨度超限的 400 体（**手写**，本仓唯一例外：需要在错误体里附加 `max_days` 供前端收敛选择器；`to <= from` 与非法 RFC3339 走通用 ErrorResponse）。 */
-        SubscriptionReportWindowError: {
-            error: string;
-            /** @description 运行时上限（= subscription.report_max_days） */
-            max_days: number;
-        };
         SubscriptionReportWindow: {
             /**
              * Format: date-time
@@ -11949,13 +11945,13 @@ export interface operations {
                     "application/json": components["schemas"]["SubscriptionReport"];
                 };
             };
-            /** @description 窗口被拒。跨度超过 `subscription.report_max_days` 时是**唯一**的手写 400 体（`{"error":"subscription report window exceeds max days","max_days":N}`）； `to <= from` 与非法 RFC3339 走通用 ErrorResponse（无 max_days 字段）。 */
+            /** @description 窗口被拒：`to <= from`、非法 RFC3339，或跨度超过 `subscription.report_max_days`。 三类共用通用 `ErrorResponse` 信封；**只有**跨度超限会额外携带 `max_days` （= `ErrorResponse.max_days`，**可选**字段），其余 400 没有该字段。超限体的 线上形状是 `{"error":"subscription report window exceeds max days","max_days":N}` （handler 手写，`max_days` 供前端收敛窗口选择器）。 */
             400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SubscriptionReportWindowError"];
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             default: components["responses"]["Error"];

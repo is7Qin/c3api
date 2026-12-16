@@ -1506,8 +1506,10 @@ type ErrorResponse struct {
 	// LimitSeconds 成本上限秒数（`window_too_long` 携带；0 = 无上限）
 	LimitSeconds *int64 `json:"limit_seconds,omitempty"`
 
-	// MaxDays 报表 `days` 参数的运行时上限（仅「天数超限」400 携带）= 运行时
-	// `usage.stats_retention_days`（K17）。前端据此收敛天数选择器，**禁写死天数**。
+	// MaxDays 窗口/天数上限的运行时值，**可选**（仅「窗口或天数超限」400 携带）。来源二选一：
+	// `usage.stats_retention_days`（K17 统计窗口）或 `subscription.report_max_days`
+	// （订阅报表窗口）——两类 400 都经本字段下发，收端按**请求端点**解释来源。
+	// 前端据此收敛天数/窗口选择器，**禁写死天数**。
 	MaxDays *int `json:"max_days,omitempty"`
 
 	// Reason 统计窗口被拒的机读原因（仅统计端点可能携带）。取值词表取自规划层原因与
@@ -4099,14 +4101,6 @@ type SubscriptionReportWindow struct {
 
 	// To 生效上界（不含）
 	To time.Time `json:"to"`
-}
-
-// SubscriptionReportWindowError 窗口跨度超限的 400 体（**手写**，本仓唯一例外：需要在错误体里附加 `max_days` 供前端收敛选择器；`to <= from` 与非法 RFC3339 走通用 ErrorResponse）。
-type SubscriptionReportWindowError struct {
-	Error string `json:"error"`
-
-	// MaxDays 运行时上限（= subscription.report_max_days）
-	MaxDays int `json:"max_days"`
 }
 
 // SupplierBalance defines model for SupplierBalance.
