@@ -1779,7 +1779,11 @@ func TestFulfillDoublePay_PG(t *testing.T) {
 		PeriodEnd: now.AddDate(0, 0, 25), AnchorDay: now.Day(),
 	})
 	// 槽 0 已被**另一张**订单发放。
+	//
+	// 0024：同槽同段只允许**一张** pending 单（`orders_one_pending_segment`）⇒ 这张
+	// "已发放"的历史单必须先迁出 pending，才能再种下面那张待付单。
 	other := pgSubSeedOrder(t, repos, sub.ID, u.ID, 0, 0, 100)
+	require.NoError(t, repos.MarkOrderPaidNoCode(ctx, other.ID, "T-dup-other", nil))
 	pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
 		SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
 		PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,

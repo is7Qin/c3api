@@ -13,6 +13,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -134,6 +136,24 @@ func sweepTestLogger(t *testing.T) *logx.Logger {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = log.Close() })
 	return log
+}
+
+// newWarnFileLogger 造一个 warn 级**文件** logger 并返回 (logger, 文件路径)。
+//
+// 为什么需要它：0024 之后「同槽已有一张别人的未决单」是**可预期失败**——它不计
+// `Failures`（见 `renewWithBalanceTx` 的注释），所以日志是这件事唯一的可观测证据；
+// 用 `logx.New("warn", path)` 才能把那条 Warn 读回来断言（照 `internal/billing`
+// 的 `newTestLogger` 先例）。
+func newWarnFileLogger(t *testing.T) (*logx.Logger, string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "sweep-warn-log-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "out.json")
+	log, err := logx.New("warn", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = log.Close() })
+	return log, path
 }
 
 // TestSubscriptionSweepWorkerZeroValue 零值安全（spec §1.2 / E2-10）：Name/Stats/Close

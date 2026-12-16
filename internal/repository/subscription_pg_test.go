@@ -528,7 +528,7 @@ func TestCancelAbandonedPurchasePendings_PG(t *testing.T) {
 
 	// ② 订单已过期（expires_at 在过去）⇒ 清理（status 与 canceled_at 成对）。
 	expired := seedPending("pg-abandon-expired@example.com")
-	seedOrder(expired, expired.UserID, now.Add(-time.Minute))
+	expiredOrder := seedOrder(expired, expired.UserID, now.Add(-time.Minute))
 	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, expired.UserID)
 	require.NoError(t, err)
 	require.Equal(t, []int64{expired.ID}, canceled)
@@ -537,6 +537,12 @@ func TestCancelAbandonedPurchasePendings_PG(t *testing.T) {
 	require.Equal(t, domain.SubscriptionStatusCanceled, got.Status,
 		"只写 canceled_at 会让行继续占一人一活跃名额（5015 的 23505）")
 	require.NotNil(t, got.CanceledAt)
+	// 0024（spec subscription-contract §1.1）：那张过期单必须**一起关掉**——否则
+	// `orders_one_pending_subscription_per_user` 会挡住用户紧接着的 checkout 新单。
+	closed, err := repos.GetOrderByID(ctx, expiredOrder.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusClosed, closed.Status,
+		"被取消的订阅名下那张未决单必须同语句关掉（数据修改 CTE 的第二半）")
 
 	// ③ 没有任何订单 ⇒ 清理。
 	bare := seedPending("pg-abandon-bare@example.com")
@@ -548,11 +554,15 @@ func TestCancelAbandonedPurchasePendings_PG(t *testing.T) {
 	//（`o.user_id = s.user_id` 这条谓词的存在意义）。
 	mismatched := seedPending("pg-abandon-mismatch@example.com")
 	other := pgSubUser(t, repos, "pg-abandon-other@example.com", 0)
-	seedOrder(mismatched, other.ID, now.Add(30*time.Minute))
+	mismatchedOrder := seedOrder(mismatched, other.ID, now.Add(30*time.Minute))
 	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, mismatched.UserID)
 	require.NoError(t, err)
 	require.Equal(t, []int64{mismatched.ID}, canceled,
 		"错绑到他人名下的订单不得让弃单永远清不掉")
+	closed, err = repos.GetOrderByID(ctx, mismatchedOrder.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusClosed, closed.Status,
+		"被取消的订阅名下那张错绑订单也一起关掉（它挂在同一 subscription_id 上）")
 
 	// ⑤ 只动 `source='purchase'` 的 pending 行：管理员排期行（admin）不在此列。
 	scheduledUser := pgSubUser(t, repos, "pg-abandon-scheduled@example.com", 0)
@@ -563,6 +573,98 @@ func TestCancelAbandonedPurchasePendings_PG(t *testing.T) {
 	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, scheduledUser.ID)
 	require.NoError(t, err)
 	require.Empty(t, canceled, "排期未开始的 admin 行由 E 的 sweep 开通，不是弃单")
+}
+
+// TestPGSubscriptionContractOrderCleanup 是 0024 契约步两条**仓储原语**的收口证据
+// （spec subscription-contract §1.1）：它们保证两条部分唯一索引在运行期可满足。
+//
+//	① `CancelAbandonedPurchasePendings` —— 判定 + 取消订阅行 + **关掉那张过期单**
+//	   （数据修改 CTE 的第二半）；
+//	② `ClosePendingSubscriptionOrders(…, -1, -1)` —— **全槽**关单（终止路径用），
+//	   已付单与别的订阅一律不动。
+//
+// 用 `TestPGSubscription…` 命名是为了与 spec §9 的门禁命令
+// `go test ./internal/repository -run 'TestPGSubscription'` 对齐。
+func TestPGSubscriptionContractOrderCleanup(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	plan := pgSubPlan(t, repos, "pg-contract-cleanup", 1_000, 500, 1)
+
+	t.Run("弃单清理同时关掉那张过期单", func(t *testing.T) {
+		u := pgSubUser(t, repos, "pg-contract-dump@example.com", 0)
+		sub := pgSubFor(t, u, plan, now.Add(-time.Hour))
+		sub.Status = domain.SubscriptionStatusPending
+		sub.Source = domain.SubscriptionSourcePurchase
+		sub = pgSubInsert(t, repos, sub)
+		stale := pgSweepOrder(t, repos, sub, "contract-stale", 0, 0,
+			domain.OrderStatusPending, 1_000, now.Add(-time.Minute))
+
+		canceled, err := repos.CancelAbandonedPurchasePendings(ctx, u.ID)
+		require.NoError(t, err)
+		require.Equal(t, []int64{sub.ID}, canceled)
+
+		row, err := repos.GetOrderByID(ctx, stale.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.OrderStatusClosed, row.Status,
+			"过期单必须同语句关掉：否则该用户再也下不了单（user 级部分唯一）")
+
+		// 幂等：第二次调用命中 0 行（订阅已 canceled、单已 closed）。
+		canceled, err = repos.CancelAbandonedPurchasePendings(ctx, u.ID)
+		require.NoError(t, err)
+		require.Empty(t, canceled)
+	})
+
+	t.Run("全槽关单只关该订阅的未决单", func(t *testing.T) {
+		owner := pgSubUser(t, repos, "pg-contract-close@example.com", 0)
+		other := pgSubUser(t, repos, "pg-contract-close-other@example.com", 0)
+		sub := pgSweepSub(t, repos, owner, plan, domain.SubscriptionStatusActive,
+			domain.SubscriptionSourcePurchase, true, 3,
+			now.Add(-time.Hour), now.Add(-time.Hour), now.Add(time.Hour))
+		// 第三个用户：user 级唯一只允许「每人一张 pending」，所以「别的订阅的未决单」必须
+		// 挂在第三个用户名下（owner 与 other 各自已有一张）。
+		third := pgSubUser(t, repos, "pg-contract-close-third@example.com", 0)
+		sibling := pgSweepSub(t, repos, third, plan, domain.SubscriptionStatusActive,
+			domain.SubscriptionSourcePurchase, true, 3,
+			now.Add(-time.Hour), now.Add(-time.Hour), now.Add(time.Hour))
+
+		// 已付单先建（user 级唯一只允许一张 pending）。
+		paid := pgSweepOrder(t, repos, sub, "contract-paid", 0, 0,
+			domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
+		slot1 := pgSweepOrder(t, repos, sub, "contract-slot1", 1, 0,
+			domain.OrderStatusPending, 1_000, now.Add(time.Hour))
+		// 跨用户的同订阅未决单（槽位不同 ⇒ 不撞槽级唯一；用户不同 ⇒ 不撞 user 级唯一）。
+		// `pgSweepOrder` 恒用订阅 owner ⇒ 这一张必须直接用仓储创建（user_id = other）。
+		slot, segment := 2, 0
+		slot2, err := repos.CreateSubscriptionOrder(ctx, &domain.Order{
+			OutTradeNo: fmt.Sprintf("SWcontract-slot2%d", sub.ID), UserID: other.ID,
+			Provider: domain.ProviderName("balance"), AccountKey: "",
+			Status: domain.OrderStatusPending, CreditMilli: 1_000,
+			PayMinor: 1_000 / domain.MoneyUnitsPerCent,
+			Currency: "USD", RateMicro: 1_000_000, PayType: "balance",
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+			Kind: domain.OrderKindSubscription, SubscriptionID: &sub.ID,
+			CycleIndex: &slot, Segment: &segment,
+		})
+		require.NoError(t, err)
+		// 别的订阅的未决单必须毫发无损。
+		neighbour := pgSweepOrder(t, repos, sibling, "contract-neighbour", 0, 0,
+			domain.OrderStatusPending, 1_000, now.Add(time.Hour))
+
+		require.NoError(t, repos.ClosePendingSubscriptionOrders(ctx, sub.ID, -1, -1))
+		for _, id := range []int64{slot1.ID, slot2.ID} {
+			row, err := repos.GetOrderByID(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, domain.OrderStatusClosed, row.Status,
+				"全槽关单必须覆盖该订阅的每个未决单（id=%d）", id)
+		}
+		for _, id := range []int64{paid.ID, neighbour.ID} {
+			row, err := repos.GetOrderByID(ctx, id)
+			require.NoError(t, err)
+			require.NotEqual(t, domain.OrderStatusClosed, row.Status,
+				"已付单/别的订阅的未决单不得被关闭（id=%d）", id)
+		}
+	})
 }
 
 // TestSubscriptionOrderRawColumns_PG orders 四列只能 raw SQL 读（D2b/F 的交接约束）。
@@ -621,6 +723,9 @@ func TestSubscriptionOrderRawColumns_PG(t *testing.T) {
 	})
 
 	t.Run("MarkOrderPaidNoCode 置 paid 且 redemption_code_id 为 NULL（两张单不撞唯一）", func(t *testing.T) {
+		// 0024：一个用户同时只能有**一张** pending 订阅单（`orders_one_pending_subscription_per_user`）
+		// ⇒ 先把第一张置 paid，再建第二张（这正是本子用例要证明的两张单都能置 paid）。
+		require.NoError(t, repos.MarkOrderPaidNoCode(ctx, order.ID, "trade-a", nil))
 		second, err := repos.CreateSubscriptionOrder(ctx, &domain.Order{
 			OutTradeNo: "P20261201070001KLMNOPQRST", UserID: u.ID,
 			Provider: domain.ProviderName("balance"), AccountKey: "",
@@ -630,8 +735,6 @@ func TestSubscriptionOrderRawColumns_PG(t *testing.T) {
 			SubscriptionID: &sub.ID, CycleIndex: pgIntp(1), Segment: pgIntp(0),
 		})
 		require.NoError(t, err)
-
-		require.NoError(t, repos.MarkOrderPaidNoCode(ctx, order.ID, "trade-a", nil))
 		require.NoError(t, repos.MarkOrderPaidNoCode(ctx, second.ID, "trade-b", nil),
 			"订阅单传 0 给 MarkOrderPaid 会撞 orders_redemption_code_id_key；本方法置 NULL")
 
@@ -1010,11 +1113,14 @@ func TestSubscriptionSlotOrderReads_PG(t *testing.T) {
 		domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
 	pgSweepOrder(t, repos, sub, "slot-other-seg", 1, 1,
 		domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
-	// 槽 3/0：他人未决 + 本用户未决（user_id 过滤的判据）。
+	// 未决单的 user_id 过滤判据（0024 之后同槽不可能有两张 pending：`orders_one_pending_segment`
+	// 在 DB 层就拒绝）⇒ 用**不同槽**构造「他人一张 + 本用户一张」：
+	//   槽 3/0 = 他人的未决单（`user_id` 被改成 other）；槽 4/0 = 本用户的未决单。
+	// 这样 `GetPendingOrderForSlot` 的用户过滤仍有非空判据：本用户在槽 3/0 **没有**未决单。
 	foreignPending := pgSweepOrder(t, repos, sub, "slot-foreign-pending", 3, 0,
 		domain.OrderStatusPending, 1_000, now.Add(time.Hour))
 	pgSweepExec(t, `UPDATE orders SET user_id = $1 WHERE id = $2`, other.ID, foreignPending.ID)
-	minePending := pgSweepOrder(t, repos, sub, "slot-mine-pending", 3, 0,
+	minePending := pgSweepOrder(t, repos, sub, "slot-mine-pending", 4, 0,
 		domain.OrderStatusPending, 1_000, now.Add(time.Hour))
 
 	paids, err := repos.ListPaidOrdersForSlot(ctx, sub.ID, 1, 0)
@@ -1024,7 +1130,7 @@ func TestSubscriptionSlotOrderReads_PG(t *testing.T) {
 		[]int64{paids[0].ID, paids[1].ID, paids[2].ID},
 		"ORDER BY id：最早在前（跨用户单也在列表里，由调用方挑选 + 审计）")
 
-	pending, err := repos.GetPendingOrderForSlot(ctx, sub.ID, owner.ID, 3, 0)
+	pending, err := repos.GetPendingOrderForSlot(ctx, sub.ID, owner.ID, 4, 0)
 	require.NoError(t, err)
 	require.NotNil(t, pending)
 	require.Equal(t, minePending.ID, pending.ID, "只返回本用户的未决单")
@@ -1034,6 +1140,13 @@ func TestSubscriptionSlotOrderReads_PG(t *testing.T) {
 	require.NotNil(t, foreignView)
 	require.Equal(t, foreignPending.ID, foreignView.ID)
 
+	notMine, err := repos.GetPendingOrderForSlot(ctx, sub.ID, owner.ID, 3, 0)
+	require.NoError(t, err)
+	require.Nil(t, notMine, "别人挂在同一订阅同一槽上的未决单**不得**返回给本用户")
+	notOther, err := repos.GetPendingOrderForSlot(ctx, sub.ID, other.ID, 4, 0)
+	require.NoError(t, err)
+	require.Nil(t, notOther, "本用户的未决单也不得返回给别的用户")
+
 	none, err := repos.GetPendingOrderForSlot(ctx, sub.ID, other.ID, 1, 0)
 	require.NoError(t, err)
 	require.Nil(t, none, "该槽没有这个用户的未决单 ⇒ (nil, nil)")
@@ -1042,27 +1155,48 @@ func TestSubscriptionSlotOrderReads_PG(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, empty, "没有已付单 ⇒ 空切片，不是错误")
 
-	// 终止收口的关单口（整支评审 L9-2）：同槽同段**全部**未决单 → closed，
-	// 不按用户过滤；已付单/别的槽/别的段一律不动；重放命中 0 行不是错误。
+	// 终止收口的关单口（整支评审 L9-2 + 0024）：按槽模式只关该槽、
+	// **不按用户过滤**；已付单/别的槽一律不动；重放命中 0 行不是错误。
 	require.NoError(t, repos.ClosePendingSubscriptionOrders(ctx, sub.ID, 3, 0))
-	for _, id := range []int64{foreignPending.ID, minePending.ID} {
-		row, getErr := repos.GetOrderByID(ctx, id)
-		require.NoError(t, getErr)
-		require.Equal(t, domain.OrderStatusClosed, row.Status,
-			"同槽未决单必须被关闭（不按用户过滤）")
-	}
+	closedRow, err := repos.GetOrderByID(ctx, foreignPending.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusClosed, closedRow.Status,
+		"同槽未决单必须被关闭（不按用户过滤：它是别人的单）")
 	require.NoError(t, repos.ClosePendingSubscriptionOrders(ctx, sub.ID, 3, 0),
 		"重放安全：已是 closed 的行不命中，不是错误")
 	untouched, err := repos.GetOrderByID(ctx, mine1.ID)
 	require.NoError(t, err)
 	require.Equal(t, domain.OrderStatusPaid, untouched.Status, "已付单不得被关闭（钱已收）")
-	pendingSlot4 := pgSweepOrder(t, repos, sub, "slot-4-pending", 4, 0,
-		domain.OrderStatusPending, 1_000, now.Add(time.Hour))
-	require.NoError(t, repos.ClosePendingSubscriptionOrders(ctx, sub.ID, 3, 0))
-	stillPending, err := repos.GetOrderByID(ctx, pendingSlot4.ID)
+	stillPending, err := repos.GetOrderByID(ctx, minePending.ID)
 	require.NoError(t, err)
 	require.Equal(t, domain.OrderStatusPending, stillPending.Status,
-		"别的槽的未决单不受影响（按槽收口）")
+		"按槽收口不得碰到别的槽（槽 4/0 的未决单应保持不变）")
+
+	// 0024 的**全槽**哨兵（`-1, -1`，终止路径一律用它）：该订阅**所有**槽的未决单一起关，
+	// 已付单仍然不动。0024 之前终止只关一个槽 ⇒ 用户列表里会留下别的槽的永久「待支付」。
+	require.NoError(t, repos.ClosePendingSubscriptionOrders(ctx, sub.ID, -1, -1))
+	allClosed, err := repos.GetOrderByID(ctx, minePending.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusClosed, allClosed.Status,
+		"全槽模式必须关掉每个槽的未决单")
+	untouched, err = repos.GetOrderByID(ctx, mine1.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, untouched.Status, "全槽模式也不得关已付单")
+
+	// 全槽模式在**多个槽/段**上同时生效（一个用户同时只能有一张 pending ⇒ 用两个用户
+	// 各挂一张不同槽的单，这也是真实脏数据的形态）。
+	// 只有段位不同（同一槽）也是合法的：`orders_one_pending_segment` 的键含 segment。
+	sameSlotOtherSeg := pgSweepOrder(t, repos, sub, "slot-4-seg1-pending", 4, 1,
+		domain.OrderStatusPending, 1_000, now.Add(time.Hour))
+	require.NoError(t, repos.ClosePendingSubscriptionOrders(ctx, sub.ID, -1, -1))
+	segClosed, err := repos.GetOrderByID(ctx, sameSlotOtherSeg.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusClosed, segClosed.Status,
+		"全槽模式必须覆盖同槽的不同段（升级段的历史未决单）")
+
+	// 单维度哨兵：`segment` 为负时不做段过滤（按槽收窄仍然生效）。
+	require.NoError(t, repos.ClosePendingSubscriptionOrders(ctx, sub.ID, 3, -1),
+		"already-closed 槽上重放全段关单是幂等的")
 }
 
 // TestSweepMetrics_PG 四条 `/ops` 指标的口径（spec §1.8；含
@@ -1100,8 +1234,14 @@ func TestSweepMetrics_PG(t *testing.T) {
 	sub := pgSweepSub(t, repos, u, plan, domain.SubscriptionStatusActive,
 		domain.SubscriptionSourcePurchase, true, 3, pastStart, pastStart, now.Add(-time.Hour))
 	pgSweepOrder(t, repos, sub, "m-renew", 1, 0, domain.OrderStatusPending, 1_000, now.Add(time.Hour))
-	pgSweepOrder(t, repos, sub, "m-checkout", 0, 0, domain.OrderStatusPending, 1_000, now.Add(time.Hour))
 	pgSweepOrder(t, repos, sub, "m-paid", 2, 0, domain.OrderStatusPaid, 1_000, now.Add(time.Hour))
+	// checkout 首单（`cycle_index=0`）必须是**另一个用户**的：0024 之后一个用户同时只能
+	// 有一张 pending 订阅单（`orders_one_pending_subscription_per_user`）。指标口径仍是
+	// 「排除 cycle_index=0」，与它挂在谁名下无关。
+	checkoutUser := pgSubUser(t, repos, "sw-m-orders-checkout@example.com", 0)
+	checkoutSub := pgSweepSub(t, repos, checkoutUser, plan, domain.SubscriptionStatusActive,
+		domain.SubscriptionSourcePurchase, true, 3, pastStart, pastStart, now.Add(-time.Hour))
+	pgSweepOrder(t, repos, checkoutSub, "m-checkout", 0, 0, domain.OrderStatusPending, 1_000, now.Add(time.Hour))
 	// 终态订阅的未决续费单：永远不会再被推进 ⇒ 不得计入（M1）。
 	deadSub := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-m-orders-dead@example.com", 0), plan,
 		domain.SubscriptionStatusExpired, domain.SubscriptionSourcePurchase, true, 3,

@@ -657,13 +657,41 @@ const subscriptionAbandonedPendingPredicate = `NOT EXISTS (
 // 为什么必须是一条 SQL 而不是"先读 pending 单、再在 Go 里比时间"：两趟往返之间订单
 // 可能刚被付款，且会把清理谓词复制到 service 层（spec 要求清理口径只此一处）。
 // `status` 与 `canceled_at` 成对写——理由见 `SetCanceledAt`。
+//
+// # 被取消行的**未决订阅单**也必须一起关掉（0024 契约步，spec subscription-contract §1.1）
+//
+// 谓词只挑「**没有**有效未决单」的行 ⇒ 被它取消的订阅名下必然挂着一张**已过期**的
+// pending 单（`expires_at <= now()`）。这张单不关掉的话，`orders_one_pending_subscription_per_user`
+// （`(user_id) WHERE kind='subscription' AND status='pending'`）会挡住紧接着的 checkout
+// 新单 ⇒ 用户永远 409。所以本条语句用**数据修改 CTE** 一次做完两件事：
+//
+//	abandoned := UPDATE subscriptions … RETURNING id   -- 判定 + 迁移（单条谓词）
+//	closed    := UPDATE orders SET status='closed' WHERE subscription_id IN (abandoned)
+//	SELECT id FROM abandoned                           -- 返回值仍是「被取消的订阅 id」
+//
+// 数据修改 CTE 在 PG 里**一定执行且执行完**（不因未被外层引用而跳过），两半共享同一个
+// 语句快照 ⇒ 不需要第二条往返，也不存在「清理了订阅却没关单」的中间态。只改 `status`：
+// `closed` 是终态、不写 `fail_reason`（理由见 `ClosePendingSubscriptionOrders`）。
+// `o.subscription_id IS NOT NULL` 是给 0024 那条**部分**索引
+// `orders_subscription_slot (… WHERE subscription_id IS NOT NULL)` 的显式谓词——`IN` 在
+// 语义上已经蕴含它，但没有这句时 planner 不一定会用部分索引（清理是低频路径，仍然值得
+// 让谓词可索引）。
 func (r *Repository) CancelAbandonedPurchasePendings(ctx context.Context, userID int64) ([]int64, error) {
 	rows, err := r.subQuery(ctx,
-		`UPDATE public.subscriptions s
-		 SET status = 'canceled', canceled_at = now(), updated_at = now()
-		 WHERE s.user_id = $1 AND s.source = 'purchase' AND s.status = 'pending'
-		   AND `+subscriptionAbandonedPendingPredicate+`
-		 RETURNING s.id`, userID)
+		`WITH abandoned AS (
+		     UPDATE public.subscriptions s
+		     SET status = 'canceled', canceled_at = now(), updated_at = now()
+		     WHERE s.user_id = $1 AND s.source = 'purchase' AND s.status = 'pending'
+		       AND `+subscriptionAbandonedPendingPredicate+`
+		     RETURNING s.id
+		 ), closed AS (
+		     UPDATE public.orders o SET status = 'closed'
+		     WHERE o.kind = 'subscription' AND o.status = 'pending'
+		       AND o.subscription_id IS NOT NULL
+		       AND o.subscription_id IN (SELECT id FROM abandoned)
+		     RETURNING o.id
+		 )
+		 SELECT id FROM abandoned`, userID)
 	if err != nil {
 		return nil, subscriptionWriteErr(fmt.Sprintf("cancel abandoned purchase pendings for user %d", userID), err)
 	}

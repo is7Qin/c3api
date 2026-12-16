@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -57,6 +58,32 @@ func pgSweepSvc(t *testing.T) (*Service, *repository.Repository, *pubRecorder) {
 func pgSweepWorker(t *testing.T, svc *Service, repos *repository.Repository) *SubscriptionSweepWorker {
 	t.Helper()
 	return NewSubscriptionSweepWorker(svc, repos, sweepTestLogger(t))
+}
+
+// pgSweepWorkerWithLog 与 pgSweepWorker 同款，但把 warn 级日志落到临时文件并返回路径
+// （「可预期失败只留 Warn」的用例需要读它——那种失败不计 Failures，日志是唯一证据）。
+func pgSweepWorkerWithLog(t *testing.T, svc *Service, repos *repository.Repository) (*SubscriptionSweepWorker, string) {
+	t.Helper()
+	log, path := newWarnFileLogger(t)
+	return NewSubscriptionSweepWorker(svc, repos, log), path
+}
+
+// readLogFile 读回 warn 级文件 logger 的内容（文件可能还没 flush 完，故用轮询而不是
+// 一次读；上限 1s，仍然失败就让断言红——这是测试自身的等待，不是生产语义）。
+func readLogFile(t *testing.T, path string) string {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		body, err := os.ReadFile(path)
+		if err == nil && len(body) > 0 {
+			return string(body)
+		}
+		if time.Now().After(deadline) {
+			require.NoError(t, err, "读 warn 日志失败：%s", path)
+			return string(body)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // pgSweepConn 取一条**独立连接**（统计用：订阅侧的读取方法只覆盖点在册的槽）。
@@ -762,7 +789,19 @@ func TestSweepRenewSlotOrders_PG(t *testing.T) {
 		require.EqualValues(t, 30_000, pgSweepBalance(t, repos, u.ID), "补发不得扣余额")
 	})
 
-	t.Run("同槽 pending 属他人 ⇒ 不复用、不扣本用户", func(t *testing.T) {
+	// 0024 契约步之后本用例的语义变了（spec subscription-contract §1.1 / C24-8）：
+	// `orders_one_pending_segment` 不允许同一个 (订阅, 槽, 段) 出现第二张 pending 单，
+	// 而 E2 已裁决**不复用他人单**（别人的未决单不构成扣本用户余额的授权）⇒ 这一槽
+	// 现在建不出本用户的单。正确处置 = Warn + 本轮无事可做：
+	//   - 不 panic、不计 `Failures`（不是本轮失败，也不污染 /ops 的 last_error）；
+	//   - 不计 money 错（本事务一行都没写：取单只读、扣款在建单之后）；
+	//   - 别人的单**原样保留**（它是别人的付款授权），本用户没有新单；
+	//   - 用户余额与流水都不动。
+	//
+	// 宽限 `grace_days=3` 是**必要的**：`grace_days=0` 时动作 C（到期）会在同一轮里把
+	// 订阅收口成终态并按「全槽」关掉那张别人的 pending 单（0024 的终止语义），本用例
+	// 就看不到「B 建单失败、单还在」这个中间态了。带宽限时 B 失败后 C 不命中，终态不出场。
+	t.Run("同槽 pending 属他人 ⇒ 不复用、不扣本用户、不建单（Warn）", func(t *testing.T) {
 		svc, repos, _ := pgSweepSvc(t)
 		plan := pgSubPlanRow(t, repos, "sweep-slot-pending", domain.PeriodKindDays, 30, 2_000, 1_000)
 		// 余额为 0：若 sweep 错误地复用了别人的单并扣本用户，余额会变成负数（不变量）。
@@ -770,31 +809,45 @@ func TestSweepRenewSlotOrders_PG(t *testing.T) {
 		other := pgSubUserRow(t, repos, "sweep-slot-pending-other@example.com", 100_000)
 		periodEnd := now.Add(-time.Hour)
 		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
-			true, 0, periodEnd, plan.Allowance)
+			true, 3, periodEnd, plan.Allowance)
 
 		foreign := pgSubSeedOrder(t, repos, sub.ID, other.ID, 1, 0, plan.Price)
 
-		w := pgSweepWorker(t, svc, repos)
+		w, logPath := pgSweepWorkerWithLog(t, svc, repos)
 		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err, "槽级唯一冲突是**可预期失败**：不得让整轮报错")
+		require.Zero(t, res.Failures,
+			"不得计入 Failures（否则一条脏数据会把 /ops 的整轮健康面拖红）")
+		require.Zero(t, res.Insufficient, "不是余额不足：这一槽根本没走到扣款")
+		require.Zero(t, res.Renewed)
+		require.Zero(t, res.Expired, "宽限期内不得到期收口（否则别人的单会被全槽关单）")
+		current, err := repos.GetSubscription(ctx, sub.ID)
 		require.NoError(t, err)
-		require.EqualValues(t, 1, res.Insufficient, "本用户余额不足 ⇒ 订单留 pending")
+		require.Equal(t, domain.SubscriptionStatusGrace, current.Status,
+			"订阅仍在宽限：这一轮只是没建出续费单")
 
 		require.Zero(t, pgSweepBalance(t, repos, u.ID), "不得扣本用户余额（别人的单不构成授权）")
 		require.Empty(t, pgSweepChartLogs(t, repos, u.ID), "不得写余额流水")
 		missed, err := repos.GetCycle(ctx, sub.ID, 1, 0)
 		require.NoError(t, err)
-		require.Nil(t, missed, "余额不足不得发放新周期")
+		require.Nil(t, missed, "没有可发放的订单 ⇒ 不得发放新周期")
 
-		// 别人的未决单原样保留；sweep 为**本用户**新建了自己的未决单。
+		// 别人的未决单原样保留；本用户**没有**新单（DB 不允许同槽第二张 pending）。
 		foreignStill, err := repos.GetPendingOrderForSlot(ctx, sub.ID, other.ID, 1, 0)
 		require.NoError(t, err)
 		require.NotNil(t, foreignStill)
 		require.Equal(t, foreign.ID, foreignStill.ID)
 		ownPending, err := repos.GetPendingOrderForSlot(ctx, sub.ID, u.ID, 1, 0)
 		require.NoError(t, err)
-		require.NotNil(t, ownPending, "本用户必须有自己那张待支付单（复用它而不是扣别人的单）")
-		require.NotEqual(t, foreign.ID, ownPending.ID)
-		require.EqualValues(t, 2, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPending))
+		require.Nil(t, ownPending, "0024 之后同槽建不出本用户的第二张 pending 单")
+		require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPending),
+			"只剩别人那张 pending 单")
+
+		// Warn 是这件事的**唯一**可观测信号（不计 Failures ⇒ 只能靠日志）。
+		logged := readLogFile(t, logPath)
+		require.Contains(t, logged, "pending_slot_conflict",
+			"必须 Warn 并点名原因（pending_slot_conflict）；实际日志：%s", logged)
+		require.Contains(t, logged, `"level":"warn"`, "是 Warn 而不是 Error")
 	})
 }
 

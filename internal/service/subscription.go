@@ -889,6 +889,22 @@ func (s *Service) RevokeSubscription(ctx context.Context, subID int64, actorID i
 	var out *domain.Subscription
 	err := s.withSubscriptionWriteRetry(ctx, func() error {
 		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			// ① 先关该订阅的**全部**未决订阅单（0024 契约步，spec subscription-contract
+			// §1.1）：吊销之后任何槽的单都不可能再被发放（`fulfillSubscriptionTx` 的终态
+			// 分支只写 `late_payment_manual`），留着就是用户列表里永久的「待支付」。
+			//
+			// **锁序**：这一句刻意放在 `GetSubscriptionForUpdate` **之前**。付款回调
+			// （`CompleteOrder`）先锁订单行（`LockOrderByOutTradeNo`）再锁订阅行；若吊销
+			// 反过来（先订阅后订单）两者就构成 ABBA，40P01 由 PG 挑一方回滚。先锁订单
+			// 与回调同向，环消失。其余终止路径（sweep 的到期/折算不足）必须**先读订阅**
+			// 才能判定，仍走「订阅 → 订单」，靠 `withSubscriptionWriteRetry` 的 40P01
+			// 有界重试兜底（既有形态，见 `internal/repository/AGENTS.md`）。
+			//
+			// 已吊销的订阅也照做（幂等：`status='pending'` 是条件迁移，命中 0 行不是错误），
+			// 这样历史遗留的 pending 单会在下一次 `/revoke`/`/cancel` 时被收掉。
+			if err := tx.ClosePendingSubscriptionOrders(ctx, subID, -1, -1); err != nil {
+				return err
+			}
 			sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
 			if err != nil {
 				return err
@@ -1192,6 +1208,14 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 				CycleIndex: &firstSlot, Segment: &firstSegment,
 			})
 			if err != nil {
+				// 0024 的 `orders_one_pending_subscription_per_user` 兜住「该用户已有另一张
+				// 未决订阅单」：正常路径在 ④a 已被 `CancelAbandonedPurchasePendings` 关掉，
+				// 走到这里说明是**并发**（两个 checkout 各自先过了 ④b）或历史脏数据。
+				// 用户的语义是同一个 409（「已有未决订阅」），而不是 500——这一事务整体
+				// 回滚，刚建的 pending 订阅行不会留下。
+				if errors.Is(err, storeerr.ErrConflict) {
+					return fmt.Errorf("%w: user %d has a pending subscription order", ErrSubscriptionExists, userID)
+				}
 				return err
 			}
 			createdSub, createdOrd = sub, ord

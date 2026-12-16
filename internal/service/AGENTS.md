@@ -305,7 +305,28 @@
 
 ## 最近变更
 
-- 2026-12（`subscription-sweep` E2，同类残留收口「两条 lag 终止的权益回收」）：
+- 2026-12（`subscription-contract` 0024，契约步的业务清理，spec §1.1 / C24-8）：三条
+  生产行为改动，全部为了让 `orders` 的两条**部分唯一**在真实数据上可满足——
+  1. **checkout 关旧未决订阅单**：`CancelAbandonedPurchasePendings` 的单条 SQL 变成
+     数据修改 CTE（判定 + 取消订阅行 + 关掉那张过期单），service 侧代码不变。不关那张
+     过期单的话，`orders_one_pending_subscription_per_user` 会挡住紧接着的 checkout 新单
+     ⇒ 用户永久 409。PG：`TestSubscriptionContractCleanup_PG` 的 checkout 子用例。
+  2. **吊销/终止关全槽**：`RevokeSubscription` 现在调
+     `ClosePendingSubscriptionOrders(subID, -1, -1)`（`-1` = 全槽哨兵，签名不变），
+     `terminateSkippedSlotTx` 与 `expireOne` 也从「按槽」改成全槽——终态订阅的任何未决单
+     都不可能再被发放，按槽关单会让别的槽（续费槽的余额不足单、升级段历史单）永远挂在
+     用户列表里。`terminateSkippedSlotTx` 的 `slot` 形参因此删除（五个调用点同步）。
+     **锁序**：吊销把这条关单放在 `GetSubscriptionForUpdate` **之前**（与付款回调
+     `CompleteOrder` 的「先订单后订阅」同向，消掉 ABBA）；其余终止路径必须先读订阅，
+     仍是「订阅 → 订单」，靠 `withSubscriptionWriteRetry` 的 40P01 有界重试兜底。
+  3. **sweep 遇槽级唯一 ⇒ Warn 不失败**：`renewWithBalanceTx` 建续费单的 23505 打成
+     哨兵 `errPendingSlotConflict`（事务仍必须回滚——PG 在语句报错后不能再 COMMIT），
+     `renewOne` 在**事务外**翻成 `Warn(reason=pending_slot_conflict)` + `sweepRenewNone`：
+     不计 `Failures`、不污染 `/ops` 的 `last_error`、不计 money 错（一行都没写）、
+     也不关别人的单（别人的未决单是别人的付款授权）。改动对应
+     `internal/service/subscription_sweep_pg_test.go` 的同槽子用例（0024 之前的
+     「2 张 pending」语义已不可能：DB 拒绝同槽第二张 pending），并新增 warn 日志断言。
+- - 2026-12（`subscription-sweep` E2，同类残留收口「两条 lag 终止的权益回收」）：
   `activationLagTx` / `renewalLagTx` 从 `UpdateSubscriptionStatus(expired)` 改为走
   **`terminateSkippedSlotTx`**（`canceled_at` + `status='canceled'` 成对写 + 关同槽未决单；
   `renewalLagTx` 因此多一个 `now` 形参）。为什么：lag 只保证「整期已过」，而
@@ -526,8 +547,8 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
     保证只写一次）；
   - 动作 B：`nextBoundary = AdvanceBoundary(period_end, 条款)`；`now >= nextBoundary`
     （整周期已过）⇒ **不续费、不扣款、不补发**：paid 单保持 paid + `late_payment_manual`，
-    然后**终止**这一行（同一个 `terminateSkippedSlotTx`：收口 → 关同槽未决单 →
-    `SetCanceledAt`）+ `cycle_skipped(reason=renewal_lag)` + `expired(reason=renewal_lag)`。
+    然后**终止**这一行（同一个 `terminateSkippedSlotTx`：收口 → 关**全槽**未决单（0024
+    起）→ `SetCanceledAt`）+ `cycle_skipped(reason=renewal_lag)` + `expired(reason=renewal_lag)`。
   - **两处都必须是显式终止，不能借 `recomputeStatusTx`**：`auto_renew=true && grace_days>0`
     的派生式会落 `grace`，于是 A/B 每 tick 再次命中同一行、事件被写爆。
   - **落 `canceled`（不是 `expired`）是权益回收的硬要求**：lag 的触发条件只保证「整期已过」，
@@ -578,7 +599,7 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   （A：`status NOT IN ('expired','canceled')` 且无周期行；B：`status IN ('active','grace')`）
   ⇒ **每个 tick 再写一遍**同一对事件，宽限越长放大越狠（一笔付款把事件表写爆）。因此：
   `issueRenewalTx` 的 skipped 分支与动作 A 的 admin 免单 skipped 分支都调
-  `terminateSkippedSlotTx`（收口未收口周期 → 关同槽未决单 → **`SetCanceledAt`**，即
+  `terminateSkippedSlotTx`（收口未收口周期 → 关**全槽**未决单 → **`SetCanceledAt`**，即
   `canceled_at` + `status='canceled'` 成对写），并**恰好各写一次** `cycle_skipped`
   （由 `issueTx` 写）/ `late_payment_manual` / `expired`。终止后候选谓词天然排除该行 ⇒
   重跑不增长（PG `TestSweepProratedPaidOrderTerminal_PG` 连跑两轮钉住）。已收的钱仍留
@@ -598,12 +619,15 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   PG 判据见 `TestSweepProratedTerminalReclaimsEntitlement_PG`（①权益消失 ②两列成对
   ③重跑无新增事件 ④付款回调不复活；变异：改回 `UpdateSubscriptionStatus(expired)`
   ⇒ ①/④ 必红）。
-- **终止必须关闭同槽未决续费单（整支评审 L9-2）**：四条终止路径（动作 C 的 `expireOne`、
-  动作 B 的 `renewalLagTx`、折算为 0 的 `skipProratedCycleTx`/`terminateSkippedSlotTx`、
-  动作 A 的 `activationLagTx`）在收口/落终态之后都要调
-  `ClosePendingSubscriptionOrders(subID, slot, 0)`（`status='pending' → 'closed'`，
-  进 `SubscriptionTxStore`）。槽号取「**这一槽**」：C 用 `nextIssueSlot(cycles)`（余额不足
-  分支留下的续费单就在这一槽）、B 的 lag/proration 用 `next`、A 的 lag 用 `0`。
+- **终止必须关闭未决续费单（整支评审 L9-2；0024 起关全槽）**：四条终止路径（动作 C 的
+  `expireOne`、动作 B 的 `renewalLagTx`、折算为 0 的 `skipProratedCycleTx`/
+  `terminateSkippedSlotTx`、动作 A 的 `activationLagTx`）在收口/落终态之后都要调
+  `ClosePendingSubscriptionOrders(subID, -1, -1)`（`-1` = 全槽哨兵；`status='pending' →
+  'closed'`，进 `SubscriptionTxStore`）。**为什么是全槽**（spec `subscription-contract`
+  §1.1）：落终态之后**任何**槽的单都不可能再被发放，按槽关单会漏掉别的槽（余额不足分支
+  留下的续费单、升级段的历史单）⇒ 用户列表里永久「待支付」。`RevokeSubscription` 同样
+  走全槽，并且把这条关单放在 `GetSubscriptionForUpdate` **之前**（与付款回调的
+  「先订单后订阅」同向，消掉 ABBA；见 `internal/repository/AGENTS.md` 的锁序残留一节）。
   **落哪个终态**：三条「发不出授信 ⇒ 终止」的路径（A/B 两条 lag + 折算不足）走
   `terminateSkippedSlotTx` 落 `canceled` + `canceled_at`（权益回收，见上两条）；动作 C 的
   自然到期/宽限用尽落 `expired`（宽限窗口内 C 不跑，不存在权益残留窗口）——**别把两者合并**。

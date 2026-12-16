@@ -220,14 +220,19 @@ func (r *Repository) GetPendingOrderBySubscription(ctx context.Context, subID in
 //     付款」的载体，只能复用**本用户**的单；别人的未决单不构成对本次扣款的授权。
 //     复用而非重建保证「订单价 = 实收价」（F11）。
 //
-// # 索引现状（0024 之前的代价）
+// # 索引现状（0024 之后）
 //
-// `orders` 只有 `(user_id, id)` / `(status, created_at)` / `(account_key, id)` 等索引，
-// **没有** `subscription_id` ⇒ 下面两条查询各自是一次 `orders` 顺序扫描；sweep 一轮
-// 最多 A 200 + B 200 个订阅 ⇒ `O(订阅数 × orders)`。0024 会加
-// `(subscription_id, cycle_index, segment, status)`（**待办**：迁移尚未落地；落地后
-// 这两条走索引，且 `(subscription_id, cycle_index, segment) WHERE status='pending'`
-// 的部分唯一把「同槽双 pending 单」从「锁订阅行 + 事务内查重」升级为 DB 约束）。
+// 0024 之前 `orders` 只有 `(user_id, id)` / `(status, created_at)` / `(account_key, id)`
+// 等索引，**没有** `subscription_id` ⇒ 下面两条查询各自是一次 `orders` 顺序扫描
+// （sweep 一轮最多 A 200 + B 200 个订阅 ⇒ `O(订阅数 × orders)`）。0024 的
+// `orders_subscription_slot (subscription_id, cycle_index, segment, status) WHERE
+// subscription_id IS NOT NULL` 是它们的载体；**部分**唯一
+// `orders_one_pending_segment (subscription_id, cycle_index, segment) WHERE
+// subscription_id IS NOT NULL AND status='pending'` 把「同槽双 pending 单」从
+// 「锁订阅行 + 事务内查重」升级成 **DB 约束**（`orders_one_pending_subscription_per_user`
+// 再兜住「一人一未决订阅单」）。
+// ⚠ 由此**同槽不可能再有第二张 pending 单** ⇒ 建单路径的 23505 是可预期失败
+// （sweep 侧 Warn），测试也不能再用正常写路径造那种状态。
 const (
 	// subscriptionPaidOrdersForSlotSQL 同槽同段的**全部**已付订阅单（最早在前）。
 	subscriptionPaidOrdersForSlotSQL = `SELECT ` + orderRawColumns + ` FROM public.orders
@@ -241,9 +246,10 @@ const (
 	   AND kind = 'subscription' AND status = 'pending' AND user_id = $4
 	 ORDER BY id LIMIT 1`
 
-	// subscriptionClosePendingOrdersSQL 终止收口时**关闭同槽的全部未决订阅单**。
+	// subscriptionClosePendingOrdersSQL 终止收口时关闭该订阅的未决订阅单。
 	//
-	// 谓词只有「同订阅 + 同槽 + 同段 + `kind='subscription'` + `status='pending'`」：
+	// 谓词是「同订阅 + `kind='subscription'` + `status='pending'`」，槽位/段位是**可选**
+	// 收窄（`-1` = 全槽，见下面的哨兵约定）：
 	//   - 不按用户过滤——终止是订阅级事实，同槽里**任何**未决单都不该再被支付
 	//     （跨用户脏单本来也发不出去，留着只会让「待支付」永远挂在两个用户的列表里）；
 	//   - 条件 `status='pending'` 就是幂等闸门：重放/并发下命中 0 行不是错误
@@ -251,9 +257,20 @@ const (
 	//   - 只改 `status`：`closed` 是终态（`domain.OrderStatus`），不写 `fail_reason`。
 	//     那是**通知**失败面的字段（`payment` 回调对 closed 单走 fail+closed），
 	//     终止是**业务**决定，不是网关通知失败，混用会让对账把两类单算在一起。
+	//
+	// # `-1` = 全槽（0024 契约步，spec subscription-contract §1.1）
+	//
+	// 落在终态的订阅（吊销 / 到期 / 折算不足终止）**任何**槽的未决单都不可能再被发放
+	// （`fulfillSubscriptionTx` 的终态分支只写 `late_payment_manual`）⇒ 按槽关单会漏掉
+	// 别的槽（续费槽的余额不足单、升级段的历史单），用户侧留下永久「待支付」。
+	// 因此 `cycle`/`segment` 为**负**时该维度不参与过滤：负值是「全槽」的哨兵，不新增
+	// 方法、不改接口（`SubscriptionTxStore` 与其 fake 都不用动），`0` 仍是真实槽号。
+	//
+	// `cycle_index`/`segment` 为 NULL 的历史脏行在按槽模式（`$2 >= 0`）下不匹配
+	// （`NULL = 0` 是 NULL）；全槽模式不看这两列，因此它们也会被关掉——这正是想要的。
 	subscriptionClosePendingOrdersSQL = `UPDATE public.orders SET status = 'closed'
-	 WHERE subscription_id = $1 AND cycle_index = $2 AND segment = $3
-	   AND kind = 'subscription' AND status = 'pending'`
+	 WHERE subscription_id = $1 AND kind = 'subscription' AND status = 'pending'
+	   AND ($2 < 0 OR cycle_index = $2) AND ($3 < 0 OR segment = $3)`
 )
 
 // scanSubscriptionOrders 扫一批订阅单（`ORDER BY id` ⇒ 调用方拿到的顺序稳定）。
@@ -315,8 +332,13 @@ func (r *Repository) GetPendingOrderForSlot(ctx context.Context, subID, userID i
 	return scanSubscriptionOrder(rows)
 }
 
-// ClosePendingSubscriptionOrders 把「同订阅同槽同段」的全部**未决**订阅单置 `closed`
-// （spec subscription-sweep §1.3 的终止收口：验收 L9-2）。
+// ClosePendingSubscriptionOrders 把该订阅的**未决**订阅单置 `closed`
+// （spec subscription-sweep §1.3 的终止收口：验收 L9-2；0024 契约步起支持全槽）。
+//
+// `cycle`/`segment` 传**负数** = 该维度不过滤（全槽）。终止路径（吊销 / 到期 /
+// 折算不足）一律用 `-1, -1`：终态订阅的任何未决单都不可能再被发放，按槽关单会漏掉
+// 别的槽（见 `subscriptionClosePendingOrdersSQL` 的注释）。按槽关闭仍然是合法的调用
+// 形态（`cycle >= 0`），语义与 0024 之前逐字相同。
 //
 // 为什么终止必须关单：`sweep` 的余额不足分支会留一张 pending 续费单给用户去外部渠道
 // 支付；订阅一旦被收口为终态（到期 / 宽限用尽 / 整周期滞后 / 折算为 0），那张单就
