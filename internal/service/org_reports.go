@@ -176,7 +176,10 @@ func (s *Service) orgUsageReport(ctx context.Context, orgID int64, days *int, mo
 		Days: effective, From: from, To: to, Model: model,
 		Daily: daily, Models: models,
 	}
-	out.OrgUsageMeasures = domain.SummarizeOrgUsage(daily)
+	out.OrgUsageMeasures, err = domain.SummarizeOrgUsage(daily)
+	if err != nil {
+		return nil, err
+	}
 	if withGroups {
 		// 默认（groupID=0）按组聚合 ⇒ ≤100 行窗口汇总；**不**返回天×组全交叉（F2）。
 		// 分组列表可能被 LIMIT 截断 ⇒ 回执带总数与 truncated 位（显式，不静默）；

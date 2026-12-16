@@ -4,7 +4,10 @@
 
 package domain
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // 组织**报表**（spec 2026-12-12-org-shared-balance §7.3 / §9.2 / §12-P5，P5）的值类型与
 // 唯一纯函数：对账恒等式（R4）+ 组织用量报表（读聚合桶）。
@@ -87,14 +90,32 @@ type OrgUsageMeasures struct {
 	Cost         int64 // 单位
 }
 
-// Add 测量列逐项累加（读时把小时桶折成日行、把日行折成窗口汇总的唯一实现）。
-func (m *OrgUsageMeasures) Add(o OrgUsageMeasures) {
-	m.Requests += o.Requests
-	m.Errors += o.Errors
-	m.InputTokens += o.InputTokens
-	m.OutputTokens += o.OutputTokens
-	m.TotalTokens += o.TotalTokens
-	m.Cost += o.Cost
+var errUsageOverflow = errors.New("usage report: measure overflow")
+
+// Add 逐项累加，全部可表示才更新。AddChecked 的原始错误含操作数，不透传。
+func (m *OrgUsageMeasures) Add(o OrgUsageMeasures) error {
+	var next OrgUsageMeasures
+	var err error
+	if next.Requests, err = AddChecked(m.Requests, o.Requests); err != nil {
+		return errUsageOverflow
+	}
+	if next.Errors, err = AddChecked(m.Errors, o.Errors); err != nil {
+		return errUsageOverflow
+	}
+	if next.InputTokens, err = AddChecked(m.InputTokens, o.InputTokens); err != nil {
+		return errUsageOverflow
+	}
+	if next.OutputTokens, err = AddChecked(m.OutputTokens, o.OutputTokens); err != nil {
+		return errUsageOverflow
+	}
+	if next.TotalTokens, err = AddChecked(m.TotalTokens, o.TotalTokens); err != nil {
+		return errUsageOverflow
+	}
+	if next.Cost, err = AddChecked(m.Cost, o.Cost); err != nil {
+		return errUsageOverflow
+	}
+	*m = next
+	return nil
 }
 
 // OrgUsageDay 组织用量报表的一行（按 **UTC 日历日**聚合）。Day 是 UTC 日历日
@@ -187,12 +208,14 @@ type OrgUsageGroupReport struct {
 
 // SummarizeOrgUsage 把逐日行折成窗口汇总（纯函数；日行由仓储按日升序给出，
 // 服务层不另跑一条汇总 SQL——一份事实，避免逐日与汇总来自两次快照）。
-func SummarizeOrgUsage(days []OrgUsageDay) OrgUsageMeasures {
+func SummarizeOrgUsage(days []OrgUsageDay) (OrgUsageMeasures, error) {
 	var out OrgUsageMeasures
 	for _, d := range days {
-		out.Add(d.OrgUsageMeasures)
+		if err := out.Add(d.OrgUsageMeasures); err != nil {
+			return OrgUsageMeasures{}, err
+		}
 	}
-	return out
+	return out, nil
 }
 
 // UserKeyUsageDay 用户「自己的 key」用量的逐日一行（`entity_type='key'` 桶

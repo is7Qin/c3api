@@ -12,6 +12,7 @@ package domain
 // 以及「任何一面写错符号/漏项」都必然让 delta != 0（mutation 探针的可判定性）。
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -98,10 +99,11 @@ func TestReconcileOrgWalletIdentity(t *testing.T) {
 
 func TestSummarizeOrgUsage(t *testing.T) {
 	day := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
-	got := SummarizeOrgUsage([]OrgUsageDay{
+	got, err := SummarizeOrgUsage([]OrgUsageDay{
 		{Day: day, OrgUsageMeasures: OrgUsageMeasures{Requests: 2, Errors: 1, InputTokens: 100, OutputTokens: 50, TotalTokens: 150, Cost: 7}},
 		{Day: day.AddDate(0, 0, 1), OrgUsageMeasures: OrgUsageMeasures{Requests: 3, InputTokens: 200, OutputTokens: 60, TotalTokens: 260, Cost: 11}},
 	})
+	require.NoError(t, err)
 	require.Equal(t, int64(5), got.Requests)
 	require.Equal(t, int64(1), got.Errors)
 	require.Equal(t, int64(300), got.InputTokens)
@@ -110,13 +112,63 @@ func TestSummarizeOrgUsage(t *testing.T) {
 	require.Equal(t, int64(18), got.Cost)
 
 	// 空日报表：全零（空数据按空数据渲染，K18）。
-	require.Zero(t, SummarizeOrgUsage(nil))
+	got, err = SummarizeOrgUsage(nil)
+	require.NoError(t, err)
+	require.Zero(t, got)
+}
+
+func TestSummarizeOrgUsageOverflow(t *testing.T) {
+	day := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	got, err := SummarizeOrgUsage([]OrgUsageDay{
+		{Day: day, OrgUsageMeasures: OrgUsageMeasures{Requests: 2, Cost: math.MaxInt64}},
+		{Day: day.AddDate(0, 0, 1), OrgUsageMeasures: OrgUsageMeasures{Cost: 1}},
+	})
+	require.ErrorIs(t, err, errUsageOverflow)
+	require.Zero(t, got, "窗口溢出不得返回部分结果")
+}
+
+func TestOrgUsageMeasuresAddBounds(t *testing.T) {
+	for _, field := range []struct {
+		name string
+		one  func(int64) OrgUsageMeasures
+	}{
+		{"requests", func(n int64) OrgUsageMeasures { return OrgUsageMeasures{Requests: n} }},
+		{"errors", func(n int64) OrgUsageMeasures { return OrgUsageMeasures{Errors: n} }},
+		{"input", func(n int64) OrgUsageMeasures { return OrgUsageMeasures{InputTokens: n} }},
+		{"output", func(n int64) OrgUsageMeasures { return OrgUsageMeasures{OutputTokens: n} }},
+		{"total", func(n int64) OrgUsageMeasures { return OrgUsageMeasures{TotalTokens: n} }},
+		{"cost", func(n int64) OrgUsageMeasures { return OrgUsageMeasures{Cost: n} }},
+	} {
+		for _, tc := range []struct {
+			name        string
+			bound, step int64
+		}{{"upper", math.MaxInt64, 1}, {"lower", math.MinInt64, -1}} {
+			t.Run(field.name+"/"+tc.name, func(t *testing.T) {
+				m := field.one(tc.bound - tc.step)
+				require.NoError(t, m.Add(field.one(tc.step)))
+				require.Equal(t, field.one(tc.bound), m)
+
+				before := m
+				err := m.Add(field.one(tc.step))
+				require.ErrorIs(t, err, errUsageOverflow)
+				require.NotContains(t, err.Error(), "supplier")
+				require.NotContains(t, err.Error(), "92233720368547758")
+				require.Equal(t, before, m)
+
+				// 只有这一列越界；其余可表示的列也不能部分更新。
+				err = m.Add(OrgUsageMeasures{Requests: tc.step, Errors: tc.step, InputTokens: tc.step,
+					OutputTokens: tc.step, TotalTokens: tc.step, Cost: tc.step})
+				require.ErrorIs(t, err, errUsageOverflow)
+				require.Equal(t, before, m)
+			})
+		}
+	}
 }
 
 // TestOrgUsageMeasuresAdd 测量列累加是读时折算的唯一实现（日桶/模型桶/分组桶
 // 共用）：逐项相加，无隐藏的「平均」或「覆盖」语义。
 func TestOrgUsageMeasuresAdd(t *testing.T) {
 	m := OrgUsageMeasures{Requests: 1, Errors: 1, InputTokens: 10, OutputTokens: 2, TotalTokens: 12, Cost: 100}
-	m.Add(OrgUsageMeasures{Requests: 2, Errors: 3, InputTokens: 20, OutputTokens: 4, TotalTokens: 24, Cost: 300})
+	require.NoError(t, m.Add(OrgUsageMeasures{Requests: 2, Errors: 3, InputTokens: 20, OutputTokens: 4, TotalTokens: 24, Cost: 300}))
 	require.Equal(t, OrgUsageMeasures{Requests: 3, Errors: 4, InputTokens: 30, OutputTokens: 6, TotalTokens: 36, Cost: 400}, m)
 }

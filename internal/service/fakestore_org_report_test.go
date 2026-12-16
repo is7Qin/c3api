@@ -60,14 +60,19 @@ func (f *fakeStore) OrgUsageByDayAndModel(ctx context.Context, orgID int64, from
 			dayIdx[day] = i
 			daily = append(daily, domain.OrgUsageDay{Day: day})
 		}
-		daily[i].Add(measuresOfEntityBucket(b))
+		m := measuresOfEntityBucket(b)
+		if err := daily[i].Add(m); err != nil {
+			return nil, nil, err
+		}
 		j, ok := modelIdx[b.Model]
 		if !ok {
 			j = len(models)
 			modelIdx[b.Model] = j
 			models = append(models, domain.OrgUsageModel{Model: b.Model})
 		}
-		models[j].Add(measuresOfEntityBucket(b))
+		if err := models[j].Add(m); err != nil {
+			return nil, nil, err
+		}
 	}
 	sort.SliceStable(daily, func(i, j int) bool { return daily[i].Day.Before(daily[j].Day) })
 	sort.SliceStable(models, func(i, j int) bool { return models[i].Model < models[j].Model })
@@ -110,7 +115,9 @@ func (f *fakeStore) OrgUsageByGroup(ctx context.Context, orgID int64, from, to t
 			day := b.BucketTime.UTC().Truncate(24 * time.Hour)
 			key := dayGroupKey{day: day, groupID: b.GroupID}
 			if i, ok := rowIdx[key]; ok {
-				dayRows[i].Add(m)
+				if err := dayRows[i].Add(m); err != nil {
+					return nil, nil, domain.OrgUsageGroupWindow{}, err
+				}
 			} else {
 				rowIdx[key] = len(dayRows)
 				dayRows = append(dayRows, domain.OrgUsageGroupDay{Day: day, GroupID: b.GroupID, OrgUsageMeasures: m})
@@ -122,7 +129,9 @@ func (f *fakeStore) OrgUsageByGroup(ctx context.Context, orgID int64, from, to t
 			groupIdx[b.GroupID] = i
 			groups = append(groups, domain.OrgUsageGroup{GroupID: b.GroupID})
 		}
-		groups[i].Add(m)
+		if err := groups[i].Add(m); err != nil {
+			return nil, nil, domain.OrgUsageGroupWindow{}, err
+		}
 	}
 	sort.SliceStable(dayRows, func(i, j int) bool {
 		if !dayRows[i].Day.Equal(dayRows[j].Day) {
@@ -136,13 +145,17 @@ func (f *fakeStore) OrgUsageByGroup(ctx context.Context, orgID int64, from, to t
 	var window domain.OrgUsageGroupWindow
 	if groupID == 0 {
 		for _, g := range groups {
-			window.Add(g.OrgUsageMeasures)
+			if err := window.Add(g.OrgUsageMeasures); err != nil {
+				return nil, nil, domain.OrgUsageGroupWindow{}, err
+			}
 		}
 		window.TotalGroups = int64(len(groups))
 		return []domain.OrgUsageGroupDay{}, groups, window, nil
 	}
 	for _, row := range dayRows {
-		window.Add(row.OrgUsageMeasures)
+		if err := window.Add(row.OrgUsageMeasures); err != nil {
+			return nil, nil, domain.OrgUsageGroupWindow{}, err
+		}
 	}
 	if len(dayRows) > 0 {
 		window.TotalGroups = 1
@@ -178,14 +191,19 @@ func (f *fakeStore) UserKeyUsageByDayAndKey(ctx context.Context, keyIDs []int64,
 			dayIdx[day] = i
 			daily = append(daily, domain.UserKeyUsageDay{Day: day})
 		}
-		daily[i].Add(measuresOfEntityBucket(b))
+		m := measuresOfEntityBucket(b)
+		if err := daily[i].Add(m); err != nil {
+			return nil, nil, err
+		}
 		j, ok := keyIdx[b.EntityID]
 		if !ok {
 			j = len(keys)
 			keyIdx[b.EntityID] = j
 			keys = append(keys, domain.UserKeyUsage{KeyID: b.EntityID})
 		}
-		keys[j].Add(measuresOfEntityBucket(b))
+		if err := keys[j].Add(m); err != nil {
+			return nil, nil, err
+		}
 	}
 	sort.SliceStable(daily, func(i, j int) bool { return daily[i].Day.Before(daily[j].Day) })
 	return daily, keys, nil

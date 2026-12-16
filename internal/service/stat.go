@@ -279,6 +279,11 @@ func (s *Service) UserKeyUsage(ctx context.Context, userID int64, days *int, mod
 		KeysTotal:     total,
 		KeysTruncated: total > int64(len(keys)),
 	}
+	for _, d := range daily {
+		if err := out.OrgUsageMeasures.Add(d.OrgUsageMeasures); err != nil {
+			return nil, err
+		}
+	}
 	for i := range out.Keys {
 		out.Keys[i].Name = nameByID[out.Keys[i].KeyID]
 	}
@@ -288,9 +293,6 @@ func (s *Service) UserKeyUsage(ctx context.Context, userID int64, days *int, mod
 		}
 		return out.Keys[i].KeyID < out.Keys[j].KeyID
 	})
-	for _, d := range daily {
-		out.OrgUsageMeasures.Add(d.OrgUsageMeasures)
-	}
 	return out, nil
 }
 

@@ -21,6 +21,7 @@ package repository_test
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -401,6 +402,65 @@ func TestPGOrgUsageAndKeyUsageSparse(t *testing.T) {
 	require.Nil(t, keys)
 }
 
+// SQL 的每个 (日,模型/key) 都能表示，只有 Go 合并同日两项或跨日同一项时才越界。
+func TestPGOrgUsageAndKeyUsageFoldOverflow(t *testing.T) {
+	ctx := t.Context()
+	f := newPGOrgFunds(t)
+	from := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	mid, to := from.AddDate(0, 0, 1), from.AddDate(0, 0, 3)
+	require.NoError(t, f.repos.EnsureUsageEntityStatsPartitions(ctx, from, to))
+	_, err := f.conn.Exec(ctx, `INSERT INTO usage_entity_stats
+		(bucket_time,entity_type,entity_id,model,request_count,cost,updated_at)
+		SELECT $1::timestamptz + h*interval '1 hour', kind, CASE kind WHEN 'org' THEN $2::bigint ELSE id END, model,1,cost,now()
+		FROM (VALUES (0,1,'a',$3::bigint),(0,2,'b',1),(24,3,'c',$4::bigint),(48,3,'c',-1)) v(h,id,model,cost)
+		CROSS JOIN (VALUES ('org'),('key')) x(kind)`, from, f.org.ID, int64(math.MaxInt64), int64(math.MinInt64))
+	require.NoError(t, err)
+	days, models, err := f.repos.OrgUsageByDayAndModel(ctx, f.org.ID, from, mid, "a")
+	require.NoError(t, err)
+	require.Len(t, days, 1)
+	require.Len(t, models, 1)
+	require.Equal(t, int64(math.MaxInt64), days[0].Cost)
+	require.Equal(t, days[0].Cost, models[0].Cost)
+
+	for _, tc := range []struct {
+		name     string
+		from, to time.Time
+	}{
+		{"same-day", from, mid},
+		{"cross-day", mid, to},
+	} {
+		t.Run("org/"+tc.name, func(t *testing.T) {
+			days, models, err := f.repos.OrgUsageByDayAndModel(ctx, f.org.ID, tc.from, tc.to, "")
+			require.Error(t, err)
+			require.Nil(t, days)
+			require.Nil(t, models)
+		})
+		t.Run("key/"+tc.name, func(t *testing.T) {
+			days, keys, err := f.repos.UserKeyUsageByDayAndKey(ctx, []int64{1, 2, 3}, tc.from, tc.to, "")
+			require.Error(t, err)
+			require.Nil(t, days)
+			require.Nil(t, keys)
+		})
+	}
+}
+
+func TestPGOrgUsageByGroupWindowOverflow(t *testing.T) {
+	ctx := t.Context()
+	f := newPGOrgFunds(t)
+	dayA, dayB, group, _ := seedOrgUsageBuckets(t, f)
+	_, err := f.conn.Exec(ctx, `UPDATE usage_org_group_hourly SET cost = CASE WHEN bucket_time < $3 THEN $4::bigint ELSE 1 END
+		WHERE org_id = $1 AND group_id = $2`, f.org.ID, group, dayB, int64(math.MaxInt64))
+	require.NoError(t, err)
+	// 默认 SQL 汇总和单组 Go 汇总都只能返回错误。
+	for _, id := range []int64{0, group} {
+		days, groups, window, err := f.repos.OrgUsageByGroup(ctx, f.org.ID, dayA, dayB.AddDate(0, 0, 1), id)
+		require.Error(t, err)
+		require.Nil(t, days)
+		require.Nil(t, groups)
+		require.Zero(t, window)
+	}
+}
+
 func TestPGOrgUsageAndKeyUsageScanAllocations(t *testing.T) {
 	ctx := t.Context()
 	f := newPGOrgFunds(t)
@@ -427,6 +487,10 @@ func TestPGOrgUsageAndKeyUsageScanAllocations(t *testing.T) {
 		require.Len(t, keyDays, 30)
 		require.Len(t, models, 100)
 		require.Len(t, keys, 100)
+		require.LessOrEqual(t, cap(days), 4*len(days))
+		require.LessOrEqual(t, cap(models), 4*len(models))
+		require.LessOrEqual(t, cap(keyDays), 4*len(keyDays))
+		require.LessOrEqual(t, cap(keys), 4*len(keys))
 		// 扫完多批后，首批的模型名和累计值仍然有效。
 		require.Equal(t, "m-001", models[0].Model)
 		require.Equal(t, int64(30), models[0].Cost)

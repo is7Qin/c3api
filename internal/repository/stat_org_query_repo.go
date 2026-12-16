@@ -175,12 +175,14 @@ func newOrgUsageFold() orgUsageFold {
 	}
 }
 
-func (f *orgUsageFold) add(row *orgUsageRow) {
+func (f *orgUsageFold) add(row *orgUsageRow) error {
 	// ORDER BY 1, 2 保证同日行连续，只需更新末行。
 	if len(f.daily) == 0 || f.daily[len(f.daily)-1].Day != row.day {
 		f.daily = append(f.daily, domain.OrgUsageDay{Day: row.day})
 	}
-	f.daily[len(f.daily)-1].Add(row.m)
+	if err := f.daily[len(f.daily)-1].Add(row.m); err != nil {
+		return err
+	}
 
 	// DriverBytes 只在本行有效；查表不保留它，仅首次遇到模型时拷贝成字符串。
 	i, ok := f.modelIdx[string(row.model)]
@@ -190,7 +192,7 @@ func (f *orgUsageFold) add(row *orgUsageRow) {
 		f.modelIdx[name] = i
 		f.models = append(f.models, domain.OrgUsageModel{Model: name})
 	}
-	f.models[i].Add(row.m)
+	return f.models[i].Add(row.m)
 }
 
 func (f *orgUsageFold) result() ([]domain.OrgUsageDay, []domain.OrgUsageModel) {
@@ -230,7 +232,9 @@ func (r *StatRepo) OrgUsageByDayAndModel(ctx context.Context, orgID int64, from,
 			return nil, nil, err
 		}
 		row.day = utcDay(row.day)
-		fold.add(&row)
+		if err := fold.add(&row); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
@@ -277,7 +281,9 @@ func (r *StatRepo) OrgUsageByGroup(ctx context.Context, orgID int64, from, to ti
 	// 窗口汇总从同一份日行折叠（不跑第二条 SQL）：与 daily 同快照。
 	var sum domain.OrgUsageMeasures
 	for _, row := range dayRows {
-		sum.Add(row.OrgUsageMeasures)
+		if err := sum.Add(row.OrgUsageMeasures); err != nil {
+			return nil, nil, domain.OrgUsageGroupWindow{}, err
+		}
 	}
 	groups := make([]domain.OrgUsageGroup, 0, 1)
 	window := domain.OrgUsageGroupWindow{OrgUsageMeasures: sum}
@@ -384,7 +390,9 @@ func (r *StatRepo) UserKeyUsageByDayAndKey(ctx context.Context, keyIDs []int64, 
 		if len(daily) == 0 || daily[len(daily)-1].Day != day {
 			daily = append(daily, domain.UserKeyUsageDay{Day: day})
 		}
-		daily[len(daily)-1].Add(m)
+		if err := daily[len(daily)-1].Add(m); err != nil {
+			return nil, nil, err
+		}
 
 		// 保留 (day, keyID) 首次遇到的顺序，不对 keyID 做全局排序。
 		i, ok := keyIdx[keyID]
@@ -393,7 +401,9 @@ func (r *StatRepo) UserKeyUsageByDayAndKey(ctx context.Context, keyIDs []int64, 
 			keyIdx[keyID] = i
 			keys = append(keys, domain.UserKeyUsage{KeyID: keyID})
 		}
-		keys[i].Add(m)
+		if err := keys[i].Add(m); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, err

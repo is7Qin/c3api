@@ -29,10 +29,12 @@ func reportFoldRows(days int) []orgUsageRow {
 	return rows
 }
 
-func runReportFold(rows []orgUsageRow) ([]domain.OrgUsageDay, []domain.OrgUsageModel) {
+func runReportFold(t testing.TB, rows []orgUsageRow) ([]domain.OrgUsageDay, []domain.OrgUsageModel) {
 	fold := newOrgUsageFold()
 	for i := range rows {
-		fold.add(&rows[i])
+		if err := fold.add(&rows[i]); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return fold.result()
 }
@@ -40,7 +42,7 @@ func runReportFold(rows []orgUsageRow) ([]domain.OrgUsageDay, []domain.OrgUsageM
 func TestOrgUsageReportFold(t *testing.T) {
 	for _, days := range []int{30, 365} {
 		t.Run(strconv.Itoa(days), func(t *testing.T) {
-			daily, models := runReportFold(reportFoldRows(days))
+			daily, models := runReportFold(t, reportFoldRows(days))
 			require.Len(t, daily, days)
 			require.Len(t, models, 100)
 			for d, day := range daily {
@@ -70,7 +72,7 @@ func BenchmarkReportFold(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				daily, models := runReportFold(rows)
+				daily, models := runReportFold(b, rows)
 				if len(daily) != days || len(models) != 100 {
 					b.Fatal("unexpected report dimensions")
 				}

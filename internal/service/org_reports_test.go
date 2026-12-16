@@ -21,6 +21,7 @@ package service
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -149,6 +150,30 @@ func TestOrgUsageReportSumsBuckets(t *testing.T) {
 	require.Equal(t, int64(3), rep.Requests)
 	require.Len(t, rep.Models, 1)
 	require.Equal(t, "gpt-5", rep.Models[0].Model)
+}
+
+func TestOrgUsageReportWindowOverflow(t *testing.T) {
+	ctx := t.Context()
+	s, f := reportTestService(t, 30)
+	s.statsNow = func() time.Time { return statsTestFrom.AddDate(0, 0, 2) }
+	// 不同日且不同模型，只有 service 的全窗口汇总会越界。
+	seedOrgBucket(f, 1, statsTestFrom, "a", domain.OrgUsageMeasures{Cost: math.MaxInt64})
+	seedOrgBucket(f, 1, statsTestFrom.AddDate(0, 0, 1), "b", domain.OrgUsageMeasures{Cost: 1})
+	rep, err := s.GetOrgUsageReport(ctx, 1, intPtr(2), "a")
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MaxInt64), rep.Cost)
+
+	t.Run("admin", func(t *testing.T) {
+		rep, err := s.GetOrgUsageReport(ctx, 1, intPtr(2), "")
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "9223372036854775807")
+		require.Nil(t, rep)
+	})
+	t.Run("owner", func(t *testing.T) {
+		rep, err := s.GetMyOrgUsageReport(ctx, 1, intPtr(2))
+		require.Error(t, err)
+		require.Nil(t, rep)
+	})
 }
 
 // TestOrgUsageReportEmpty 无数据 ⇒ 空数组（K18：不回填但也不提示；空数据按空数据

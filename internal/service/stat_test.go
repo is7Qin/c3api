@@ -11,6 +11,7 @@ package service
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -278,6 +279,26 @@ func TestQueryStatsTTFT_whenExactBranch_thenWhitelistSpanAndID(t *testing.T) {
 		EntityType: "account", EntityID: 7})
 	require.NoError(t, err, "exact 跨度恰为 168h 合法")
 	require.NotNil(t, sum)
+}
+
+func TestUserKeyUsageWindowOverflow(t *testing.T) {
+	ctx := t.Context()
+	s, f := reportTestService(t, 30)
+	s.statsNow = func() time.Time { return statsTestFrom.AddDate(0, 0, 2) }
+	// 不同日且不同 key，逐日、逐 key 都可表示，只有全窗口下溢。
+	f.keys = map[int64]*domain.Key{1: {ID: 1, UserID: 1}, 2: {ID: 2, UserID: 1}}
+	f.entityStats = []*domain.EntityStatBucket{
+		{BucketTime: statsTestFrom, EntityType: "key", EntityID: 1, Model: "a", Cost: math.MinInt64},
+		{BucketTime: statsTestFrom.AddDate(0, 0, 1), EntityType: "key", EntityID: 2, Model: "b", Cost: -1},
+	}
+	rep, err := s.UserKeyUsage(ctx, 1, intPtr(2), "a")
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MinInt64), rep.Cost)
+
+	rep, err = s.UserKeyUsage(ctx, 1, intPtr(2), "")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "9223372036854775808")
+	require.Nil(t, rep)
 }
 
 // TestUserStats_whenCallerForgesEntity_thenPinnedToSelf UserStats/UserStatsTTFT

@@ -18,6 +18,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -63,7 +64,9 @@ func (s *reportFakeStore) OrgUsageByGroup(ctx context.Context, orgID int64, from
 	var window domain.OrgUsageGroupWindow
 	if groupID == 0 {
 		for _, g := range groups {
-			window.Add(g.OrgUsageMeasures)
+			if err := window.Add(g.OrgUsageMeasures); err != nil {
+				return nil, nil, domain.OrgUsageGroupWindow{}, err
+			}
 		}
 		window.TotalGroups = int64(len(groups))
 		return []domain.OrgUsageGroupDay{}, groups, window, nil
@@ -81,7 +84,9 @@ func (s *reportFakeStore) OrgUsageByGroup(ctx context.Context, orgID int64, from
 		}
 	}
 	for _, row := range dayRows {
-		window.Add(row.OrgUsageMeasures)
+		if err := window.Add(row.OrgUsageMeasures); err != nil {
+			return nil, nil, domain.OrgUsageGroupWindow{}, err
+		}
 	}
 	if len(dayRows) > 0 {
 		window.TotalGroups = 1
@@ -111,6 +116,18 @@ func newReportAdminRouter(t *testing.T, retentionStats int) (*reportFakeStore, f
 		return rec
 	}
 	return store, do
+}
+
+func TestAdminOrgUsageOverflowHTTP(t *testing.T) {
+	store, do := newReportAdminRouter(t, 30)
+	day := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	store.daily = map[int64][]domain.OrgUsageDay{1: {
+		{Day: day, OrgUsageMeasures: domain.OrgUsageMeasures{TotalTokens: math.MaxInt64}},
+		{Day: day.AddDate(0, 0, 1), OrgUsageMeasures: domain.OrgUsageMeasures{TotalTokens: 1}},
+	}}
+	rec := do(http.MethodGet, "/api/admin/organizations/1/usage?days=2")
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.JSONEq(t, `{"error":"internal error"}`, rec.Body.String())
 }
 
 // TestAdminOrganizationReportsHTTP 三个报表端点：200 契约搬运 + 400 运行时上限
