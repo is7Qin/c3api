@@ -50,6 +50,20 @@ var upstreamQuotaCodes = []string{
 	"billing_hard_limit_reached",
 }
 
+func TestResponsesWSReadMarker(t *testing.T) {
+	const raw = `{"type":"error","status":400,"error":{"code":"invalid_prompt"}}`
+	he := &codexsdk.HTTPError{StatusCode: 400, Raw: []byte(raw)}
+	require.False(t, IsResponsesEventError(he), "裸 HTTPError 不能证明来源")
+	var marked error
+	allocs := testing.AllocsPerRun(100, func() { marked = MarkWSReadError(http.NoBody, he) })
+	require.Zero(t, allocs)
+	require.ErrorIs(t, marked, he)
+	require.Equal(t, he.Error(), marked.Error())
+	require.True(t, IsResponsesEventError(marked))
+	require.Equal(t, 400, marked.(interface{ StatusCode() int }).StatusCode())
+	require.Equal(t, raw, marked.(interface{ RawJSON() string }).RawJSON())
+}
+
 // TestUpstreamCodeStatus 唯一转发入口的取值面：输入内容族 6 码 ⇒ 400；配额/限流族
 // 8 码 ⇒ 429；过载族、不在表的拼写与未知码 ⇒ ok=false（调用方必须退回 BASE 口径）。
 func TestUpstreamCodeStatus(t *testing.T) {

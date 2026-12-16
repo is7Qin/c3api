@@ -295,6 +295,11 @@ func newCodexWSServer(t *testing.T, u *codexWSUpstream) *httptest.Server {
 	return srv
 }
 
+// 投影用例构造 SDK 读期失败：单靠 RawJSON 不能区分 WS 帧和真实 HTTP 拒绝。
+func codexReadHTTPError(body io.ReadCloser, status int, raw string) error {
+	return sdkbridge.MarkWSReadError(body, &codexsdk.HTTPError{StatusCode: status, Raw: []byte(raw)})
+}
+
 // codexStreamBodyReadError 用**真实** SDK 消费一次 codex 流式调用，返回 Body 读期
 // 错误（不含任何上报——调用方自己决定要不要 `FatalPrepared`）。
 //

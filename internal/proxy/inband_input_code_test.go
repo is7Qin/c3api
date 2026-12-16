@@ -25,7 +25,7 @@ import (
 // 判据面 = 客户端状态码/文案 + 上游尝试数 + 账号 health 读回 + err_logs 的
 // error_type/status_code/commit_state。上游载荷形状照线上实测（`err_logs`
 // 2026-12-12）：`type:"error"` + `error.code`，**不带** status（带 status 的帧归
-// SDK 的帧→信封层，属 §11 未决-3 的已知偏差）。
+// SDK 的帧→信封层，见 TestResponsesInputErrorWS）。
 //
 // 两种承载面各有用例，走的是**两条不同的归因入口**：
 //   - 未提交（首帧即错）⇒ 未提交出口的 `upstreamStatusOf` —— `TestInbandInputCodeNoFailover`；
@@ -114,7 +114,7 @@ func inbandErrRow(t *testing.T, rows []*domain.UsageLog) *domain.UsageLog {
 // TestInbandInputCodeNoFailover 上游在流内声明输入内容类拒绝（首帧即错，未提交）：
 //
 //	A10：已知码 ⇒ 归类 `4xx|400`、**只尝试 1 次**（不换号）、账号不冷却、客户端 400
-//	     且 body 含上游 message（body 沿用出口现状 = PayloadError.RawJSON，不含 code）；
+//	     且客户端 body 含上游 message 与规范 code；
 //	A11：无 code ⇒ 仍 5xx 归因 + 状态 0 + 仍换号（BASE 行为回归）。
 func TestInbandInputCodeNoFailover(t *testing.T) {
 	t.Run("已知码 context_length_exceeded ⇒ 4xx|400 且不换号不冷却", func(t *testing.T) {
@@ -149,10 +149,8 @@ func TestInbandInputCodeNoFailover(t *testing.T) {
 
 		require.Equal(t, http.StatusBadRequest, resp.StatusCode,
 			"输入内容类拒绝 ⇒ 客户端 400（BASE 是 502）；body=%q", body)
-		require.Contains(t, string(body), inbandCtxLenMsg,
-			"body 沿用出口现状（codex 车道透传 PayloadError.RawJSON，含上游 message）；body=%q", body)
-		require.NotContains(t, string(body), "context_length_exceeded",
-			"Code 不进客户端错误体（§6）；body=%q", body)
+		require.Equal(t, inbandCtxLenMsg, gjsonString(body, "error.message"))
+		require.Equal(t, "context_length_exceeded", gjsonString(body, "error.code"), "body=%s", body)
 		require.Equal(t, 1, u.attempts(), "已知码 ⇒ 不换号：上游恰一次尝试")
 
 		require.NoError(t, p.rec.Close(context.Background()))
@@ -295,10 +293,7 @@ func TestInbandInputCodeCommittedPath(t *testing.T) {
 			"已提交 ⇒ 响应头在第一帧已发出（200），错误只能走 SSE error 帧；body=%q", body)
 		require.Contains(t, string(body), `"response.output_text.delta"`, "业务帧必须已交付；body=%q", body)
 		require.Contains(t, string(body), "event: error", "已提交失败补写 SSE error 帧；body=%q", body)
-		require.Contains(t, string(body), inbandCtxLenMsg,
-			"客户端错误帧文案 = 上游 message（RawJSON 口径）；body=%q", body)
-		require.NotContains(t, string(body), "context_length_exceeded",
-			"Code 不进客户端错误体（§6）；body=%q", body)
+		requireInputErrorFrames(t, string(body), "context_length_exceeded", inbandCtxLenMsg)
 		require.Equal(t, 1, u.attempts(), "已提交失败不换号：上游恰一次尝试")
 		tried, _ := inbandAccounts(t, u)
 

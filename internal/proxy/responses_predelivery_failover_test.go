@@ -461,6 +461,43 @@ func TestResponsesExhaustedCommitted(t *testing.T) {
 // --- A7：第二跳 HTTP 4xx（attempt1 已提交） / 402 预检 ---
 
 func TestResponsesCommitted4xx(t *testing.T) {
+	const errorObject = `"error":{"type":"invalid_request_error","code":"Context_Length_Exceeded","message":"input too long","param":"input"}}`
+	const raw400 = `{` + errorObject
+	const typed400 = `{"type":"error",` + errorObject
+	const status400 = `{"type":"error","status":400,` + errorObject
+	for _, lane := range preDeliveryLanes() {
+		for _, tc := range []struct{ name, raw string }{{"plain", raw400}, {"typed", typed400}, {"status", status400}} {
+			t.Run("HTTP400/"+lane.name+"/"+tc.name, func(t *testing.T) {
+				up, _ := newPreDeliveryUpstream(t, lane.path, preDeliveryReply{status: 400, body: tc.raw})
+				p, _ := lane.newProxy(t, up.URL, &captureLogStore{})
+				resp, body := postPreDelivery(t, p, siwcGuardPayload)
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+				require.Equal(t, tc.raw, body, "真实 HTTP 400 未提交时原样透传，即使形似 WS 错误帧")
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		second preDeliveryReply
+	}{
+		{"HTTP 400", preDeliveryReply{status: 400, body: raw400}},
+		{"HTTP 400 typed", preDeliveryReply{status: 400, body: status400}},
+		{"HTTP 400 unrelated type", preDeliveryReply{status: 400, body: `{"type":"response.failed","response":{"error":{"code":"bio_policy","message":"ignore"}},` + errorObject}},
+		{"流内错误", preDeliveryReply{status: 200, body: sseData("error", inputReject)}},
+	} {
+		t.Run("前跳心跳已提交 + 第二跳"+tc.name, func(t *testing.T) {
+			up, u := newPreDeliveryUpstream(t, "/backend-api/codex/responses",
+				preDeliveryReply{status: 200, body: preDeliveryPreludeScript}, tc.second)
+			p, _ := preDeliveryCodexProxy(t, up.URL, &captureLogStore{})
+			resp, body := postPreDelivery(t, p, siwcGuardPayload)
+			require.Equal(t, 2, u.attempts())
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream")
+			require.Contains(t, body, ": keepalive")
+			requireInputErrorFrames(t, body, "context_length_exceeded", "input too long")
+		})
+	}
+
 	t.Run("第二跳 HTTP 4xx ⇒ 只写一组 SSE 错误帧", func(t *testing.T) {
 		testHealthSink.reset()
 		const upstreamReject = `{"error":{"message":"model not available on this account","type":"invalid_request_error"}}`
@@ -835,8 +872,8 @@ func TestResponsesPreludeHoldLimitStopsFailover(t *testing.T) {
 //
 // 两车道同构（codex HTTP 直连 / 原生 api_key 透传）、2 候选。仅前导帧（无注释帧
 // ⇒ 未被心跳提交）时已知码**不进入**交接分支，落既有 `streamExitUncommitted` 面：
-//   - 输入内容族 4xx（context_length_exceeded）⇒ HTTP 400 JSON（上游 body 原文
-//     透传 RawJSON）、不换号（attempts==1）、err 行 `4xx/400/commit NULL`、零 usage；
+//   - 输入内容族 4xx（context_length_exceeded）⇒ HTTP 400 JSON（规范 code + 上游 message）、
+//     不换号（attempts==1）、err 行 `4xx/400/commit NULL`、零 usage；
 //   - 配额/限流族 429（rate_limit_exceeded）⇒ HTTP 429 JSON（规则归一文案
 //     "rate limited"）、换号（attempts==2）、err 行 `429/429/upstream_responded`、
 //     上游 message 只进 err_logs.error_message、零 usage；
@@ -845,8 +882,8 @@ func TestResponsesPreludeHoldLimitStopsFailover(t *testing.T) {
 //   - created + `data: [DONE]` + 干净 EOF（M5）⇒ 零语义截断换号、502 JSON、err 行
 //     `5xx` / status 0 / `not_sent`、零 usage。
 // 原生车道同时钉 F2：429 行 error_message 非空（修复前恒 NULL——pipeline 429 分支
-// 无 callErr 兜底，未提交出口返回 nil body）；4xx 客户端 body = 上游 RawJSON 且 err
-// error_message 非空（修复前 body 退化成固定信封、err 行是裸 message）。
+// 无 callErr 兜底，未提交出口返回 nil body）；4xx 客户端 body 带规范 code，err
+// error_message 仍为不含 code 的 RawJSON。
 // 提交手段一律上游注释帧 ⇒ `Output.Heartbeat()`（无墙钟/无 sleep）。
 
 // preDeliveryRateLimitMsg 配额/限流族未提交面的上游 message（只进 err_logs）。
@@ -930,8 +967,8 @@ func TestResponsesKnownCodePreludeUncommitted(t *testing.T) {
 					"仅前导帧 + 已知 4xx ⇒ streamExitUncommitted 面 HTTP 400；body=%q", body)
 				require.Contains(t, resp.Header.Get("Content-Type"), "application/json",
 					"HTTP JSON 面（不是 SSE）；body=%q", body)
-				require.Contains(t, body, inbandCtxLenMsg,
-					"客户端 body 含上游 message（原生车道 F2 对齐 RawJSON）；body=%q", body)
+				require.Equal(t, "context_length_exceeded", gjsonString([]byte(body), "error.code"), "body=%s", body)
+				require.Equal(t, inbandCtxLenMsg, gjsonString([]byte(body), "error.message"))
 				require.NotContains(t, body, "upstream rejected request",
 					"上游 message 不得丢失（固定信封是 F2 前的原生行为）；body=%q", body)
 				require.NotContains(t, body, "event: error", "未提交 ⇒ 不写 SSE 错误帧；body=%q", body)
@@ -948,7 +985,8 @@ func TestResponsesKnownCodePreludeUncommitted(t *testing.T) {
 				require.Nil(t, row.CommitState, "4xx 分支既有口径：不写 commit_state（NULL）")
 				require.Equal(t, tried, row.AccountID)
 				require.NotNil(t, row.ErrorMessage, "4xx 行 error_message 非空（整段 RawJSON）")
-				require.Contains(t, *row.ErrorMessage, inbandCtxLenMsg, "err_logs 含上游 message")
+				require.JSONEq(t, `{"error":{"type":"error","message":"`+inbandCtxLenMsg+`"}}`, *row.ErrorMessage,
+					"规则和日志只收到原始 RawJSON，不受客户端 code 投影影响")
 			})
 
 			t.Run("仅前导帧 + rate_limit_exceeded ⇒ 429 JSON 且换号", func(t *testing.T) {
@@ -1003,7 +1041,7 @@ func TestResponsesKnownCodePreludeUncommitted(t *testing.T) {
 				require.Equal(t, 1, countType(sseTopLevelTypes(body), "response.failed"),
 					"Responses 错误组含 response.failed；body=%q", body)
 				require.NotContains(t, body, `"type":"gateway_error"`, "不得混写 HTTP JSON 信封；body=%q", body)
-				require.Contains(t, body, inbandCtxLenMsg, "已提交错误帧文案 = 上游 message；body=%q", body)
+				requireInputErrorFrames(t, body, "context_length_exceeded", inbandCtxLenMsg)
 
 				rows := lane.rows(t, p, store, 1)
 				require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),

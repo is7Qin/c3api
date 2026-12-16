@@ -228,14 +228,16 @@ func buildCompletedFrame(ev *domain.ImageStreamEvent) []byte {
 //   - Anthropic：`event: error` + `{"type":"error","error":{"type":"api_error",
 //     "message":…}}`；
 //   - Responses（且 appendTerminal）：在上面的 error 帧之后追加一条
-//     `event: response.failed` 终态帧（spec-responses-terminal-truth §3.4）。
+//     `event: response.failed` 终态帧（spec-responses-terminal-truth §3.4）；
+//     直连的已知输入拒绝用 type:error + invalid_request_error，两帧共用规范 code。
 //
 // 不得只发 `{"message":…}`：SDK 不将其识别为失败，截断会被当作正常结束。
 //
 // appendTerminal 只对 Responses 生效：调用方在「客户端已经收到过终态」时传
 // false——否则一条流会出现两个终态（completed ++ failed），客户端与记账都会
 // 自相矛盾。
-func buildErrorFrame(format domain.RequestFormat, message string, appendTerminal bool) []byte {
+func buildErrorFrame(format domain.RequestFormat, e clientStreamError, appendTerminal bool) []byte {
+	message := e.message
 	if format == domain.FormatAnthropic {
 		buf := bytes.NewBuffer(make([]byte, 0, len("event: error\ndata: ")+len(message)+64))
 		buf.WriteString(`event: error` + "\ndata: ")
@@ -247,10 +249,18 @@ func buildErrorFrame(format domain.RequestFormat, message string, appendTerminal
 	}
 	buf := bytes.NewBuffer(make([]byte, 0, len("event: error\ndata: ")+len(message)+192))
 	buf.WriteString(`event: error` + "\ndata: ")
-	m, _ := json.Marshal(message)
-	buf.WriteString(`{"error":{"message":`)
-	buf.Write(m)
-	buf.WriteString(`,"type":"server_error"}}` + "\n\n")
+	if format == domain.FormatOpenAIResponses && e.code != "" {
+		event := e.inputEnvelope()
+		event["type"] = "error"
+		data, _ := json.Marshal(event)
+		buf.Write(data)
+	} else {
+		m, _ := json.Marshal(message)
+		buf.WriteString(`{"error":{"message":`)
+		buf.Write(m)
+		buf.WriteString(`,"type":"server_error"}}`)
+	}
+	buf.WriteString("\n\n")
 	if format != domain.FormatOpenAIResponses || !appendTerminal {
 		return buf.Bytes()
 	}
@@ -270,7 +280,7 @@ func buildErrorFrame(format domain.RequestFormat, message string, appendTerminal
 			"model":      "",
 			"output":     []any{},
 			"error": map[string]any{
-				"code":    "upstream_error",
+				"code":    emOr(e.code, "upstream_error"),
 				"message": message,
 			},
 		},

@@ -65,11 +65,12 @@
   **分配事件数不变**（`TestAsPayloadErrorHitAllocs` 五档 BASE=HEAD=`2/3/3/4/5`）。
   **未命中路径仍是 0 B/0 allocs**（`TestAsPayloadErrorMissAllocs` 三例）——别把「热路径
   零额外分配」读成「命中路径也零增长」。
-- **`PayloadError.Code` 只服务网关侧归类**（spec `inband-input-error-kind`）：取值是内层
+- **`PayloadError.Code` 是上游声明的错误码**：取值是内层
   `error.code` 优先、缺失回退顶层 `code`（与 type/message 同一条回退口径），**不参与命中
   判定**（内层只有 code 的空对象仍判 nil——判据与 BASE 逐字一致）。本包**不持有任何码集**、
   也不把码换算成状态：查表与映射在 `internal/proxy`（经 `internal/sdkbridge` 转发 SDK 的
-  `UpstreamStatusForCode`）。`RawJSON()` **恒不含 code**（客户端错误体不扩面）。
+  `UpstreamStatusForCode`）。`RawJSON()` **恒不含 code**；只有网关直连 Responses 流式
+  客户端错误写出面可从 `PayloadError` 取码，验证输入族后再构造信封。
 - 本包只依赖 stdlib（`bufio` / `bytes` / `context` / `encoding/json` / `errors` / `fmt` / `io` /
   `net/http` / `sync` / `time`），**不依赖任何 `internal/*`**。
 

@@ -219,7 +219,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
 			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
 			if exit != streamExitClientCancel && out.Committed() {
-				writeClientStreamError(out, domain.FormatOpenAIResponses, err, terminalSeen)
+				writeResponsesStreamError(out, err, f.Status, terminalSeen)
 			}
 			// 中止/失败都保留已收集用量（成功请求丢日志防线）。
 			oc := base

@@ -6,6 +6,7 @@ package sdkbridge
 
 import (
 	"errors"
+	"io"
 
 	codexsdk "github.com/is7Qin/codex-sdk"
 )
@@ -79,6 +80,32 @@ func QuotaExhaustionCodes() []string {
 // 这是冷却下限的**唯一判据**（`internal/proxy` 不持有任何码集）。
 func IsQuotaExhaustion(code string) bool {
 	return codexsdk.IsQuotaExhaustion(code)
+}
+
+// wsFrameError 只在 WS 流读取处标记来源。单指针值保留原错误链、状态和 RawJSON。
+type wsFrameError struct{ *codexsdk.HTTPError }
+
+func (e wsFrameError) Unwrap() error   { return e.HTTPError }
+func (e wsFrameError) StatusCode() int { return e.HTTPError.StatusCode }
+
+// MarkWSReadError 只接收 WS 臂 Body.Read 的错误。SDK 将带 status 的错误帧和
+// 首 text 前 1009 回退后的 HTTP 拒绝都交付为裸 *HTTPError。只查本次交换；
+// 老版 SDK 不报告回退，保留其 WS 帧行为。判死错误不是 *HTTPError。
+func MarkWSReadError(body io.ReadCloser, err error) error {
+	he, ok := err.(*codexsdk.HTTPError)
+	if !ok {
+		return err
+	}
+	if origin, ok := body.(interface{ HTTPFallback() bool }); ok && origin.HTTPFallback() {
+		return err
+	}
+	return wsFrameError{he}
+}
+
+// IsResponsesEventError 只有 WS 读期错误帧和 HTTP 首帧守卫能提供事件来源。
+func IsResponsesEventError(err error) bool {
+	_, ws := errors.AsType[wsFrameError](err)
+	return ws || HTTPErrorCode(err) != ""
 }
 
 // HTTPErrorCode 取 SDK `*HTTPError` 携带的上游错误码（**首帧守卫路径**的码回读口）。
