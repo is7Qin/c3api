@@ -140,6 +140,15 @@
 
 ## 最近变更
 
+- 2026-12（`subscription-email` E3，续费失败/宽限邮件提醒）：`EmailTemplatePurpose` 新增
+  `EmailTemplateSubscriptionRenewalFailed = "subscription_renewal_failed"`（`Valid()` 与
+  `DefaultEmailTemplate` 各一个 switch 分支）。默认英文模板 subject
+  `Your subscription renewal failed`，正文含五个占位符
+  `{{app_name}}/{{plan_name}}/{{period_end}}/{{grace_days}}/{{amount}}`。渲染是
+  **purpose-scoped**（唯一实现在 `service.RenderMailTemplate`）：别的 purpose 模板里的同名
+  字面量**不被清空**，所以新增占位符必须同时加自己的 case，不能复用默认分支。**事件词表
+  没有新增常量**——续费失败仍写既有 `SubscriptionEventRenewalFailed`（邮件与事件同一判据：
+  「本次新建了 pending 续费单」那一轮）。
 - 2026-12（`subscription-sweep` E2，两条 lag 终止的权益回收）：**只改注释**——
   `SubscriptionEventExpired` 的词表说明从「`proration_zero` 是唯一一条终止后行落
   `canceled`」改为「`proration_zero` / `activation_lag` / `renewal_lag` 三条是终止词（行落

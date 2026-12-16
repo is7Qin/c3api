@@ -16,12 +16,19 @@ const (
 	// {{expires_days}}/{{app_name}}。邀请邮件失败**不阻断**请求（校验/落库已完成，
 	// 由 resend 重发）——邮件只是投递面，不是邀请有效性的前置。
 	EmailTemplateInvite EmailTemplatePurpose = "invite"
+	// EmailTemplateSubscriptionRenewalFailed 续费失败/宽限提醒（E3）：占位符
+	// {{app_name}}/{{plan_name}}/{{period_end}}/{{grace_days}}/{{amount}}。
+	//
+	// 触发面只有一处：自动续费 sweep 在「余额不足 **且新建了 pending 单**」那一轮
+	// 入队（复用同一张 pending 单的后续 tick 不再发）。邮件失败**不回滚**续费、
+	// 不补发——它是投递面，不是续费的前置（见 `Service` 的 sweep 节）。
+	EmailTemplateSubscriptionRenewalFailed EmailTemplatePurpose = "subscription_renewal_failed"
 )
 
 func (p EmailTemplatePurpose) Valid() bool {
 	switch p {
 	case EmailTemplateRegisterCode, EmailTemplateResetCode, EmailTemplateBalanceWarning,
-		EmailTemplateInvite:
+		EmailTemplateInvite, EmailTemplateSubscriptionRenewalFailed:
 		return true
 	}
 	return false
@@ -113,6 +120,14 @@ func DefaultEmailTemplate(purpose EmailTemplatePurpose) EmailTemplate {
 			Purpose:  EmailTemplateInvite,
 			Subject:  "{{app_name}} organization invitation",
 			BodyText: "You have been invited to join the organization \"{{org_name}}\" on {{app_name}}. Submit this invitation token in your console to accept it: {{token}} (it expires in {{expires_days}} days). If you were not expecting this invitation, please ignore this email.",
+		}
+	case EmailTemplateSubscriptionRenewalFailed:
+		return EmailTemplate{
+			Purpose: EmailTemplateSubscriptionRenewalFailed,
+			Subject: "Your subscription renewal failed",
+			BodyText: "Your {{plan_name}} subscription on {{app_name}} could not be renewed: the balance was not enough to cover {{amount}}. " +
+				"The current period ends on {{period_end}}; a grace period of {{grace_days}} day(s) applies before the subscription expires. " +
+				"Please top up to keep the subscription active. If you were not expecting this email, please ignore it.",
 		}
 	default:
 		return EmailTemplate{
