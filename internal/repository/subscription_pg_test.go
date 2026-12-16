@@ -253,9 +253,13 @@ func TestSubscriptionRowLifecycle_PG(t *testing.T) {
 		require.EqualValues(t, 1, total)
 		require.Len(t, rows, 1)
 
-		userRows, err := repos.ListUserSubscriptions(ctx, u.ID)
+		// 用户面复用同一条分页查询：旧的终态行在第二页，total 不受分页影响。
+		rows, total, err = repos.ListSubscriptions(ctx, inputmodel.SubscriptionListQuery{UserID: u.ID, Limit: 1, Offset: 1})
 		require.NoError(t, err)
-		require.Len(t, userRows, 2)
+		require.EqualValues(t, 2, total)
+		require.Len(t, rows, 1)
+		require.Equal(t, sub.ID, rows[0].ID)
+		require.Equal(t, u.ID, rows[0].UserID)
 	})
 }
 

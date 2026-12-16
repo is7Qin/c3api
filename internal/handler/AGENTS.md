@@ -271,7 +271,7 @@ tag `subscriptions`（**相对路径** ⇒ 根包 + `BaseURL=/api/admin`，admin
   `page/page_size` 组合还会回绕成巨大正 offset ⇒ 200 空页。**属既有共享语义**，本切片不改：
   要收敛只能改 `pageToQuery` 两处副本（乘前商判 `p-1 > math.MaxInt/size ⇒ 400`），波及 8 个
   端点、须单独评审。用户面「我的订阅」的私有 `subscriptionPageToQuery` 已在 D2b 修复轮加了商判
-  ——那里是 handler 内切片，溢出的历史形态是 **panic（500）**，所以两处判据不对称是刻意的。
+  ——原先 handler 内切片溢出会 **panic（500）**，改为 SQL 分页后仍保留该 400 守卫。
 
 ## 不变量
 

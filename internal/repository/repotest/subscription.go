@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package repotest
+
+import (
+	"cmp"
+	"slices"
+
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/inputmodel"
+)
+
+// ListSubscriptions mirrors the sorted page and pre-pagination count under the store lock.
+func ListSubscriptions(subs map[int64]*domain.Subscription, q inputmodel.SubscriptionListQuery) ([]*domain.Subscription, int64, error) {
+	out := make([]*domain.Subscription, 0, len(subs))
+	for _, s := range subs {
+		if q.UserID != 0 && s.UserID != q.UserID || q.Status != nil && s.Status != *q.Status {
+			continue
+		}
+		c := *s
+		out = append(out, &c)
+	}
+	slices.SortFunc(out, func(a, b *domain.Subscription) int { return cmp.Compare(b.ID, a.ID) })
+	if q.Limit <= 0 {
+		q.Limit = 20
+	}
+	start := min(max(q.Offset, 0), len(out))
+	limit := min(q.Limit, 100, len(out)-start)
+	return out[start : start+limit], int64(len(out)), nil
+}
+
+// Cycles returns copies in slot and segment order, including closed segments.
+func Cycles(cycles map[int64]*domain.SubscriptionCycle, subID int64) []*domain.SubscriptionCycle {
+	out := make([]*domain.SubscriptionCycle, 0, 4)
+	for _, c := range cycles {
+		if c.SubscriptionID == subID {
+			cp := *c
+			out = append(out, &cp)
+		}
+	}
+	slices.SortFunc(out, func(a, b *domain.SubscriptionCycle) int {
+		return cmp.Or(cmp.Compare(a.CycleIndex, b.CycleIndex), cmp.Compare(a.Segment, b.Segment))
+	})
+	return out
+}
+
+func ListCyclesBySubscriptionIDs(cycles map[int64]*domain.SubscriptionCycle, subIDs []int64) map[int64][]*domain.SubscriptionCycle {
+	out := make(map[int64][]*domain.SubscriptionCycle, len(subIDs))
+	for _, id := range subIDs {
+		out[id] = Cycles(cycles, id)
+	}
+	return out
+}
+
+func GetUserTempBalancesByIDs(grants map[int64]*domain.TempBalance, userID int64, ids []int64) map[int64]*domain.TempBalance {
+	out := make(map[int64]*domain.TempBalance, len(ids))
+	for _, id := range ids {
+		if g := grants[id]; g != nil && g.UserID == userID {
+			cp := *g
+			out[id] = &cp
+		}
+	}
+	return out
+}

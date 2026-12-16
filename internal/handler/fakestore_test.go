@@ -3807,19 +3807,7 @@ func (f *fakeStore) ListSubscriptions(ctx context.Context, q inputmodel.Subscrip
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.subListQueries = append(f.subListQueries, q)
-	out := make([]*domain.Subscription, 0, len(f.subs))
-	for _, s := range f.subs {
-		if q.UserID != 0 && s.UserID != q.UserID {
-			continue
-		}
-		if q.Status != nil && s.Status != *q.Status {
-			continue
-		}
-		c := *s
-		out = append(out, &c)
-	}
-	slices.SortFunc(out, func(a, b *domain.Subscription) int { return cmp.Compare(b.ID, a.ID) })
-	return out, int64(len(out)), nil
+	return repotest.ListSubscriptions(f.subs, q)
 }
 
 func (f *fakeStore) GetSubscription(ctx context.Context, id int64) (*domain.Subscription, error) {
@@ -3839,43 +3827,22 @@ func (f *fakeStore) GetActiveSubscriptionByUser(ctx context.Context, userID int6
 	return f.activeSubLocked(userID), nil
 }
 
-func (f *fakeStore) ListUserSubscriptions(ctx context.Context, userID int64) ([]*domain.Subscription, error) {
+func (f *fakeStore) ListCyclesBySubscriptionIDs(ctx context.Context, subIDs []int64) (map[int64][]*domain.SubscriptionCycle, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]*domain.Subscription, 0, 4)
-	for _, s := range f.subs {
-		if s.UserID != userID {
-			continue
-		}
-		c := *s
-		out = append(out, &c)
-	}
-	slices.SortFunc(out, func(a, b *domain.Subscription) int { return cmp.Compare(b.ID, a.ID) })
-	return out, nil
+	return repotest.ListCyclesBySubscriptionIDs(f.cycles, subIDs), nil
+}
+
+func (f *fakeStore) GetUserTempBalancesByIDs(ctx context.Context, userID int64, ids []int64) (map[int64]*domain.TempBalance, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return repotest.GetUserTempBalancesByIDs(f.grants, userID, ids), nil
 }
 
 func (f *fakeStore) ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return cyclesOf(f.cycles, subID), nil
-}
-
-func cyclesOf(cycles map[int64]*domain.SubscriptionCycle, subID int64) []*domain.SubscriptionCycle {
-	out := make([]*domain.SubscriptionCycle, 0, 4)
-	for _, c := range cycles {
-		if c.SubscriptionID != subID {
-			continue
-		}
-		cp := *c
-		out = append(out, &cp)
-	}
-	slices.SortFunc(out, func(a, b *domain.SubscriptionCycle) int {
-		if a.CycleIndex != b.CycleIndex {
-			return cmp.Compare(a.CycleIndex, b.CycleIndex)
-		}
-		return cmp.Compare(a.Segment, b.Segment)
-	})
-	return out
+	return repotest.Cycles(f.cycles, subID), nil
 }
 
 func (f *fakeStore) GetCycle(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error) {
@@ -4109,7 +4076,7 @@ func (t *fakeTx) SetCanceledAt(ctx context.Context, id int64, at time.Time) erro
 }
 
 func (t *fakeTx) ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error) {
-	return cyclesOf(t.cycles, subID), nil
+	return repotest.Cycles(t.cycles, subID), nil
 }
 
 func (t *fakeTx) GetCycleForUpdate(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error) {

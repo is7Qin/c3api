@@ -480,28 +480,6 @@ func (r *Repository) GetSubscription(ctx context.Context, id int64) (*domain.Sub
 	return scanSubscription(rows)
 }
 
-// ListUserSubscriptions 某用户的全部订阅（新行在前）。用户面读面与 `GetActiveSubscriptionByUser`
-// 是两条入口：这条**不**过滤状态（历史/终态都要回显），越权由 service 的
-// identity-only 入口收口。
-func (r *Repository) ListUserSubscriptions(ctx context.Context, userID int64) ([]*domain.Subscription, error) {
-	rows, err := r.subQuery(ctx,
-		`SELECT `+subscriptionColumns+` FROM public.subscriptions s
-		 WHERE s.user_id = $1 ORDER BY s.id DESC`, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]*domain.Subscription, 0, 8)
-	for rows.Next() {
-		s, scanErr := scanSubscription(rows)
-		if scanErr != nil {
-			return nil, scanErr
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-
 // GetActiveSubscriptionByUser 某用户当前的活跃订阅（`pending/active/grace`，即
 // `subscriptions_one_active_user` 的索引谓词）；没有 → (nil, nil)（"没有"是正常
 // 状态，不是 ErrNotFound）。
@@ -851,6 +829,29 @@ func (r *Repository) ListCycles(ctx context.Context, subID int64) ([]*domain.Sub
 			return nil, scanErr
 		}
 		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ListCyclesBySubscriptionIDs 只批读当前页各订阅的完整历史，段序与 ListCycles 一致。
+func (r *Repository) ListCyclesBySubscriptionIDs(ctx context.Context, subIDs []int64) (map[int64][]*domain.SubscriptionCycle, error) {
+	out := make(map[int64][]*domain.SubscriptionCycle, len(subIDs))
+	if len(subIDs) == 0 {
+		return out, nil
+	}
+	rows, err := r.subQuery(ctx,
+		`SELECT `+subscriptionCycleColumns+` FROM public.subscription_cycles c
+		 WHERE c.subscription_id = ANY($1::bigint[]) ORDER BY c.subscription_id, c.cycle_index, c.segment`, subIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		c, err := scanSubscriptionCycle(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[c.SubscriptionID] = append(out[c.SubscriptionID], c)
 	}
 	return out, rows.Err()
 }
@@ -1256,12 +1257,11 @@ func (r *Repository) ListEvents(ctx context.Context, subID int64, limit int) ([]
 	return out, rows.Err()
 }
 
-// GetTempBalance 按 id 读一笔授信行（详情面「授信余额」的唯一读点）。
-// 缺失 → ErrNotFound。
+const tempBalanceColumns = `id, user_id, amount, expires_at, note, created_at`
+
+// GetTempBalance 按 id 读一笔授信行（详情面）；缺失 → ErrNotFound。
 func (r *Repository) GetTempBalance(ctx context.Context, id int64) (*domain.TempBalance, error) {
-	rows, err := r.subQuery(ctx,
-		`SELECT id, user_id, amount, expires_at, note, created_at
-		 FROM public.temp_balances WHERE id = $1`, id)
+	rows, err := r.subQuery(ctx, `SELECT `+tempBalanceColumns+` FROM public.temp_balances WHERE id = $1`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1272,6 +1272,32 @@ func (r *Repository) GetTempBalance(ctx context.Context, id int64) (*domain.Temp
 		}
 		return nil, fmt.Errorf("%w: temp balance id=%d", ErrNotFound, id)
 	}
+	return scanTempBalance(rows)
+}
+
+// GetUserTempBalancesByIDs 只读本人的关联授信。周期上的引用不是外键，缺行不报错。
+func (r *Repository) GetUserTempBalancesByIDs(ctx context.Context, userID int64, ids []int64) (map[int64]*domain.TempBalance, error) {
+	out := make(map[int64]*domain.TempBalance, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := r.subQuery(ctx, `SELECT `+tempBalanceColumns+` FROM public.temp_balances
+		WHERE user_id = $1 AND id = ANY($2::bigint[])`, userID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		g, err := scanTempBalance(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[g.ID] = g
+	}
+	return out, rows.Err()
+}
+
+func scanTempBalance(rows rowScanner) (*domain.TempBalance, error) {
 	var t domain.TempBalance
 	if err := rows.Scan(&t.ID, &t.UserID, &t.Amount, &t.ExpiresAt, &t.Note, &t.CreatedAt); err != nil {
 		return nil, err

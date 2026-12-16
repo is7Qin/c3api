@@ -12,16 +12,14 @@ package user
 // # 三条纪律（照 orders.go 的用户面先例）
 //
 //  1. **归属在 handler 判**：列表不接任何 user_id 参数（service 的
-//     `ListUserSubscriptions(userID)` 只有一条入口）；`auto-renew` 把当前用户 id
+//     `ListUserSubscriptions` 只有一条入口）；`auto-renew` 把当前用户 id
 //     传进 service，他人订阅由 service 判 NotFound ⇒ 404（与"不存在"同形，不泄露
 //     存在性）；`checkout` 同理。
 //  2. **运维字段不下发**：`UserSubscription` 只有 `{subscription, cycles, grant}`——
 //     没有 events / actor / detail / raw_notify / fail_reason / credit_milli。
 //     用户只需要"买了什么 / 还能花多少 / 什么时候到期"。
-//  3. **分页上限 20**：`GetUserSubscriptions` 当前页每行都要经 `GetSubscription`
-//     组装周期历史 + 授信行（4–5 次往返，且会读全部 events）⇒ 每页上限压在默认值
-//     20，`page_size > 20` 直接 400（照 `redemptions.go` 的 `pageToQuery` 先例：
-//     越界拒绝，不静默截断——静默截断会让前端以为还有下一页）。
+//  3. **分页上限 20**：每条订阅带完整周期历史，`page_size > 20` 直接 400，
+//     不静默截断。
 //
 // 金额：契约面 USD（`number` + `format: double`），内部恒「单位」，只用
 // `httpface.UnitsToUSD` 出参；checkout 响应的三个金额/汇率字段保持既有
@@ -43,18 +41,15 @@ const maxUserSubscriptionPageSize = 20
 
 // subscriptionPageToQuery 用户面订阅列表分页（page 1-based + page_size）→ limit/offset。
 // 缺省 20、上限 **20**：与 `pageToQuery`（上限 100）分成两个函数是刻意的——两者
-// 的上限来自不同的成本理由（订阅列表的每行是 N+1 次往返），共用一个常量会让
+// 的上限来自不同的成本理由（订阅列表每行附完整周期历史），共用一个常量会让
 // 「调大模型目录页大小」顺手放宽订阅列表的成本上界。
 //
 // # page 越界的两种处置（刻意不对称）
 //
 //   - **下界**（`page <= 0`）：按第 1 页，与共享 `pageToQuery` 同口径（"没写/写错
 //     页码"最常见的意图是"第一页"，报 400 只会让前端多一次往返）。
-//   - **上界**（`(p-1)*size` 会溢出的极大 page）：**400**。`page` 由生成路由的
-//     绑定层按 `strconv.ParseInt(..., 10, 64)` 解析，`?page=9223372036854775807`
-//     是合法入站值，而 `(p-1)*size` 会溢出成**负数** ⇒ 切片下界越界 panic（生产
-//     = 500 + 栈日志，一个已登录用户就能稳定触发）。乘前用商判溢出（先判
-//     `p-1 > MaxInt/size`），不"夹到最后一页"——静默给出错位的数据切片比 400 更坏。
+//   - **上界**（`(p-1)*size` 会溢出的极大 page）：乘前用商判溢出 ⇒ **400**，
+//     避免回绕成负 offset 被仓储钳为第一页。可表示但越界的 offset 仍由 SQL 返回空页。
 func subscriptionPageToQuery(page, pageSize *int) (limit, offset int, err error) {
 	p := 1
 	if page != nil && *page > 1 {
@@ -137,49 +132,23 @@ func (h *UserAPI) GetUserSubscriptionPlans(w http.ResponseWriter, r *http.Reques
 	httpface.WriteJSON(w, http.StatusOK, SubscriptionPlanList{Items: items, Total: total})
 }
 
-// GetUserSubscriptions 我的订阅（含历史与终态；新行在前）。
-//
-// 分页在 handler（service 的 `ListUserSubscriptions` 无分页参数，且**不接受**
-// user_id —— 它只认调用方身份）：先取全量算 `total`，再切当前页，然后**当前页
-// 每行**经 `GetSubscription` 组装 cycles/grant（N+1 有界于 page_size ≤ 20）。
-// 不为了少打几次往返把 cycles/grant 省掉：设计 §13 的「我的订阅 + 周期历史 +
-// 授信余额」是一个不可拆的读面（少了授信余额，用户就不知道还能花多少）。
+// GetUserSubscriptions 我的订阅（含历史与终态；新行在前）。service 只批读本页周期和授信。
 func (h *UserAPI) GetUserSubscriptions(w http.ResponseWriter, r *http.Request, params GetUserSubscriptionsParams) {
 	limit, offset, err := subscriptionPageToQuery(params.Page, params.PageSize)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	subs, err := h.svc.ListUserSubscriptions(r.Context(), currentUserID(r))
+	page, total, err := h.svc.ListUserSubscriptions(r.Context(), currentUserID(r), limit, offset)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	total := len(subs)
-	// offset 夹进 **[0, total]**：上界让"页越界"退化成空页；下界是防御性的
-	// ——`subscriptionPageToQuery` 的乘前守卫已保证非负，但 `subs[offset:end]` 的
-	// 越界是 **panic**（不是错误返回），"上游已保证"不该是切片下界的唯一防线。
-	if offset < 0 {
-		offset = 0
+	items := make([]UserSubscription, len(page))
+	for i := range page {
+		items[i] = toAPIUserSubscriptionFromDetail(&page[i])
 	}
-	if offset > total {
-		offset = total
-	}
-	end := offset + limit
-	if end > total {
-		end = total
-	}
-	page := subs[offset:end]
-	items := make([]UserSubscription, 0, len(page))
-	for _, sub := range page {
-		detail, err := h.svc.GetSubscription(r.Context(), sub.ID)
-		if err != nil {
-			httpface.WriteServiceErr(w, err)
-			return
-		}
-		items = append(items, toAPIUserSubscriptionFromDetail(detail))
-	}
-	httpface.WriteJSON(w, http.StatusOK, UserSubscriptionList{Items: items, Total: int64(total)})
+	httpface.WriteJSON(w, http.StatusOK, UserSubscriptionList{Items: items, Total: total})
 }
 
 // PostUserSubscriptionCheckout 订阅下单（service 在单事务里建 pending 订阅行 +

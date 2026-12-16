@@ -16,8 +16,7 @@ import (
 // （`Limit <= 0 → 20`、`> 上限 → 上限`、`Offset < 0 → 0`），由 repository 侧统一钳制
 // ——service 不重复实现分页钳制（分页规则只有一份）。
 //
-// 两个类型都只被 repository 实现与 handler 组装使用，不含任何存储实现依赖
-// （本包是只依赖 domain 的叶子，见包注释）。
+// handler 或 service 组装，repository 执行；本包不依赖存储实现。
 
 // PlanListQuery 套餐目录列表筛选（spec §1「列表/详情」）。
 //
@@ -38,9 +37,8 @@ type PlanListQuery struct {
 
 // SubscriptionListQuery 订阅列表筛选（spec §1「列表/详情」）。
 //
-// `UserID` 由 service 强制：管理面 0 = 全部；用户面恒等于 JWT 身份（**不允许**
-// 客户端传别人的 id —— 用户面读面在 service 层用 `ListUserSubscriptions` 而不是
-// 这个查询，二者是两条入口，避免"忘记覆盖 UserID"这一类越权）。
+// 管理面 UserID=0 表示全部。用户面只走 service.ListUserSubscriptions，由 service
+// 校验当前身份为正后构造本查询；不接受客户端传入的 UserID。
 type SubscriptionListQuery struct {
 	// UserID 0 = 全部（管理面）；>0 = 该用户的订阅。
 	UserID int64

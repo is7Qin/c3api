@@ -65,8 +65,9 @@ type SubscriptionStore interface {
 	ListSubscriptions(ctx context.Context, q inputmodel.SubscriptionListQuery) ([]*domain.Subscription, int64, error)
 	GetSubscription(ctx context.Context, id int64) (*domain.Subscription, error)
 	GetActiveSubscriptionByUser(ctx context.Context, userID int64) (*domain.Subscription, error)
-	ListUserSubscriptions(ctx context.Context, userID int64) ([]*domain.Subscription, error)
 	ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error)
+	ListCyclesBySubscriptionIDs(ctx context.Context, subIDs []int64) (map[int64][]*domain.SubscriptionCycle, error)
+	GetUserTempBalancesByIDs(ctx context.Context, userID int64, ids []int64) (map[int64]*domain.TempBalance, error)
 	GetCycle(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error)
 	ListEvents(ctx context.Context, subID int64, limit int) ([]*domain.SubscriptionEvent, error)
 	InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error
@@ -385,21 +386,26 @@ func (s *Service) GetSubscription(ctx context.Context, id int64) (*SubscriptionD
 	default:
 		return nil, mapRepoErr(planErr)
 	}
-	// 授信余额：只认未收口周期（周期行按 (cycle_index, segment) 升序，最后一个
-	// 未收口的即当前段）。
-	for i := len(cycles) - 1; i >= 0; i-- {
-		c := cycles[i]
-		if c.SettledAt != nil || c.GrantTempBalanceID == nil {
-			continue
-		}
-		grant, grantErr := s.store.GetTempBalance(ctx, *c.GrantTempBalanceID)
+	if grantID := openSubscriptionGrantID(cycles); grantID != nil {
+		grant, grantErr := s.store.GetTempBalance(ctx, *grantID)
 		if grantErr != nil && !errors.Is(grantErr, storeerr.ErrNotFound) {
 			return nil, mapRepoErr(grantErr)
 		}
 		detail.Grant = grant
-		break
 	}
 	return detail, nil
+}
+
+// 详情和用户列表都按 (cycle_index, segment) 升序取回周期。先选最近未收口且
+// 有关联的段，再查余额；该行已不存在时不能回退到旧段。
+func openSubscriptionGrantID(cycles []*domain.SubscriptionCycle) *int64 {
+	for i := len(cycles) - 1; i >= 0; i-- {
+		c := cycles[i]
+		if c.SettledAt == nil && c.GrantTempBalanceID != nil {
+			return c.GrantTempBalanceID
+		}
+	}
+	return nil
 }
 
 // validSubscriptionStatus 状态词表校验（`subscriptions.status` 的五值）。
@@ -415,20 +421,53 @@ func validSubscriptionStatus(st domain.SubscriptionStatus) bool {
 
 // --- 用户面读 ---
 
-// ListUserSubscriptions 我的订阅（含历史与终态；新行在前）。
-// `subscription.enabled=false` ⇒ 503（用户面列表受总开关约束，spec §1 降级面）。
-func (s *Service) ListUserSubscriptions(ctx context.Context, userID int64) ([]*domain.Subscription, error) {
+// ListUserSubscriptions 只取当前身份的一页（含终态，id 倒序），再批读完整周期和
+// 本人授信。不读取只供管理详情展示的套餐和事件。
+func (s *Service) ListUserSubscriptions(ctx context.Context, userID int64, limit, offset int) ([]SubscriptionDetail, int64, error) {
+	// 管理面 UserID=0 表示不筛选，必须在构造共享查询前拒绝缺失的身份。
 	if userID <= 0 {
-		return nil, fmt.Errorf("%w: missing user", ErrInvalidInput)
+		return nil, 0, fmt.Errorf("%w: missing user", ErrInvalidInput)
 	}
 	if !s.SubscriptionEnabled() {
-		return nil, fmt.Errorf("%w: %s", ErrFeatureDisabled, domain.SettingSubscriptionEnabled)
+		return nil, 0, fmt.Errorf("%w: %s", ErrFeatureDisabled, domain.SettingSubscriptionEnabled)
 	}
-	subs, err := s.store.ListUserSubscriptions(ctx, userID)
+	subs, total, err := s.ListSubscriptions(ctx, inputmodel.SubscriptionListQuery{
+		UserID: userID, Limit: limit, Offset: offset,
+	})
 	if err != nil {
-		return nil, mapRepoErr(err)
+		return nil, 0, err
 	}
-	return subs, nil
+	page := make([]SubscriptionDetail, len(subs))
+	if len(subs) == 0 {
+		return page, total, nil
+	}
+	subIDs := make([]int64, len(subs))
+	for i, sub := range subs {
+		subIDs[i] = sub.ID
+	}
+	cycles, err := s.store.ListCyclesBySubscriptionIDs(ctx, subIDs)
+	if err != nil {
+		return nil, 0, mapRepoErr(err)
+	}
+	grantIDs := make([]int64, 0, len(subs))
+	grantRows := make([]int, 0, len(subs))
+	for i, sub := range subs {
+		page[i] = SubscriptionDetail{Subscription: sub, Cycles: cycles[sub.ID]}
+		if id := openSubscriptionGrantID(page[i].Cycles); id != nil {
+			grantIDs = append(grantIDs, *id)
+			grantRows = append(grantRows, i)
+		}
+	}
+	if len(grantIDs) != 0 {
+		grants, err := s.store.GetUserTempBalancesByIDs(ctx, userID, grantIDs)
+		if err != nil {
+			return nil, 0, mapRepoErr(err)
+		}
+		for j, i := range grantRows {
+			page[i].Grant = grants[grantIDs[j]]
+		}
+	}
+	return page, total, nil
 }
 
 // GetUserActiveSubscription 我当前的活跃订阅（`pending/active/grace`）；没有 →

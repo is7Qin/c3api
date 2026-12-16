@@ -271,8 +271,10 @@ func TestUserPlanAndSubscriptionListGates(t *testing.T) {
 	require.ErrorIs(t, err, ErrFeatureDisabled, "feature 关 ⇒ 503 语义")
 	require.ErrorIs(t, err, ErrUnavailable)
 
-	_, err = svc.ListUserSubscriptions(ctx, 1)
+	_, _, err = svc.ListUserSubscriptions(ctx, 1, 20, 0)
 	require.ErrorIs(t, err, ErrFeatureDisabled)
+	_, _, err = svc.ListUserSubscriptions(ctx, 0, 20, 0)
+	require.ErrorIs(t, err, ErrInvalidInput, "缺身份先于开关判定")
 
 	// 管理员面不受总开关限制（运营保留能力）。
 	_, _, err = svc.ListSubscriptionPlans(ctx, inputmodel.PlanListQuery{})

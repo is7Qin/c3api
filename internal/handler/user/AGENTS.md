@@ -21,30 +21,21 @@
 `POST /api/user/subscriptions/checkout`、`POST /api/user/subscriptions/{id}/auto-renew`
 （tag `user`；鉴权 = Router 的 `RequireIdentity`，本层零鉴权代码）。
 
-- **归属在 handler 判**：列表不接任何 `user_id` 参数（service 的 `ListUserSubscriptions(userID)`
+- **归属在 handler 判**：列表不接任何 `user_id` 参数（service 的 `ListUserSubscriptions`
   是唯一入口）；`auto-renew`/`checkout` 把 `currentUserID(r)` 传进 service，他人订阅由 service
   判 NotFound ⇒ **404**（与"不存在"同形，不泄露存在性）。
 - **运维字段不下发**：`UserSubscription` 只有 `{subscription, cycles, grant}`——没有
   events / actor / detail / raw_notify / fail_reason / credit_milli。防线是**生成类型**（字段不存在），
   不是运行时白名单。
-- **`GetUserSubscriptions` 的分页上限是 20（= 缺省值）**：当前页每行都要经 `GetSubscription`
-  组装周期历史 + 授信行（4–5 次往返、且会读全部 events）⇒ `page_size > 20` 直接 **400**。
-  用本文件私有的 `subscriptionPageToQuery`，**不要**改共享 `pageToQuery`（上限 100，服务模型
-  目录等读面）——两者上限来自不同的成本理由。**不要**为了省往返把 cycles/grant 省掉（设计 §13
-  的「我的订阅 + 周期历史 + 授信余额」是一个不可拆的读面）。
-- **分页必须乘前判溢出、offset 必须夹 `[0,total]`**：`page` 由生成路由按
-  `strconv.ParseInt(…, 64)` 解析 ⇒ `?page=9223372036854775807` 是合法入站值，而
-  `(page-1)*page_size` 会溢出成**负数** ⇒ `subs[offset:end]` 下界越界 **panic**（生产 =
-  500 + `panic recovered` 栈日志，一个已登录用户就能稳定触发）。守卫是
-  `p-1 > math.MaxInt/size ⇒ 400`（商判、不夹到最后一页——静默给出错位的数据切片比 400 更坏），
-  `offset` 上界夹到 `total`（越界页 ⇒ 空页），下界也夹一次防御。`page <= 0` 按第 1 页
-  （与共享 `pageToQuery` 同口径）：下界归一、上界 400 是**刻意的不对称**。回归用例在
-  `TestUserSubscriptionListAndPaging`（`?page=MaxInt64` 必须 400 且不 panic）。
-- **已知 I/O（不改 service）**：当前页每行的 `GetSubscription` 会读该订阅**全部** events
-  （上限 100 条）后**丢弃**——用户面契约里没有 events（生成类型里就不存在该字段）。这是
-  "每行 4–5 次往返"里最贵的一跳；要省只能给 service 加一个"不含 events"的读入口，那属于
-  service 面改动，不在本切片的允许路径内，故**登记为已知项**而不是在 handler 里重新拼装
-  （重新拼装 = 第二份 cycles/grant 聚合，必然与详情面分叉）。
+- **`GetUserSubscriptions` 的分页上限是 20（= 缺省值）**：本文件私有的
+  `subscriptionPageToQuery` 拒绝 `page_size` 超出 `[1,20]`；不要改共享 `pageToQuery`
+  （上限 100）。`page <= 0` 按第 1 页，`p-1 > math.MaxInt/size` 在乘法前拒绝（400），
+  避免溢出回绕到第一页。合法 offset 越界由 SQL 返回空页，仍回 `items: []` 和全量 `total`。
+- **列表按页批读**：`ListUserSubscriptions` 拒绝非正身份，复用 `ListSubscriptions` 的同源
+  count 和分页，再批读本页完整周期（槽号/段号升序），按需批读本人授信（总计 ≤4 次查询）。
+  空页不读周期；没有未收口且有关联的段不读授信。与详情共用 `openSubscriptionGrantID`
+  先选最近关联，再取余额，缺行或非本人 ⇒ `grant: null`，不回退到旧段。列表不读事件或套餐。
+  真库回归：`internal/handler/user_subscriptions_pg_test.go` 的 `TestUserSubscriptionPagePG`。
 - **`auto-renew` 写后重读**：`SetSubscriptionAutoRenew` 的返回行没有周期历史与授信余额，
   直接下发会让同一个 `UserSubscription` 类型随端点变形 ⇒ 写完再 `GetSubscription` 组装一次。
 - **每个用户面写面的 required 键都要判「在场」**（`httpface.DecodeRequiredScalar[T]`，与管理面
