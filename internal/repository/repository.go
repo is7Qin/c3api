@@ -1277,7 +1277,7 @@ func (r *Repository) AcquireBillingLock(ctx context.Context) (release func(), ok
 
 // --- usagelog 按日分区（main 装配 bootstrap + retention worker） ---
 
-// EnsureAllTablePartitionsVersion 是分区单入口的行为版本（spec §2.7）。
+// EnsureAllTablePartitionsVersion 是全量分区预建的行为版本（spec §2.7）。
 //
 // 改动 EnsureAllTablePartitions 的**建分区规则**——父表清单、建分区的顺序、预建
 // 窗口——就必须 +1：pgtest 的模板 hash 把它算进去，否则测试会 clone 到一份按旧
@@ -1287,12 +1287,9 @@ func (r *Repository) AcquireBillingLock(ctx context.Context) (release func(), ok
 // 2：父表清单 6 → 7（加 attempt_logs，属 0003）。
 const EnsureAllTablePartitionsVersion = 2
 
-// EnsureAllTablePartitions 是补齐按日分区的唯一入口（spec §2.7）。
-//
-// 为什么必须唯一：分区缺失只在**写入时**炸（`no partition of relation … found`），
-// 分散的调用点漏掉一张表不会有任何编译/启动错误，只会让那一路写入在日界后失败。
-// 动词与顺序见 PartitionRepo.EnsureAllTablePartitions；父表缺失 ⇒ 报错指向
-// `c3api -migrate up`（父表由迁移建，启动不再建表）。
+// EnsureAllTablePartitions 是启动时补齐全部按日分区的入口（spec §2.7）。
+// 启动与迁移 CLI 共用 PartitionRepo.EnsurePartitionsAtVersion：前者要求全部父表，
+// 后者按迁移实际到达版本筛选。应有父表缺失时报错，不在此处另行建表。
 func (r *Repository) EnsureAllTablePartitions(ctx context.Context, from, to time.Time) error {
 	return r.Partitions.EnsureAllTablePartitions(ctx, from, to)
 }
@@ -1418,8 +1415,8 @@ func (r *Repository) DeleteRedemptionUsesBefore(ctx context.Context, cutoff time
 }
 
 // EnsureUsageOrgGroupPartitioned usage_org_group_hourly 分区 bootstrap（P5 fix
-// round1 F1 起按天分区；幂等，**test/bootstrap-only**——生产建表只走 0020 迁移，
-// 启动/迁移后的分区预建走 EnsureAllTablePartitions）。与 usage_entity_stats 同一
+// round1 F1 起按天分区；幂等，**test/bootstrap-only**——生产建表只走 0021 迁移，
+// 启动/迁移后的分区预建走 EnsurePartitionsAtVersion）。与 usage_entity_stats 同一
 // 路线，差异是该表无 id 列/无专用序列（见 partition.go 的列事实源）。
 func (r *Repository) EnsureUsageOrgGroupPartitioned(ctx context.Context, now time.Time) error {
 	return r.Partitions.EnsureUsageOrgGroupPartitioned(ctx, now)

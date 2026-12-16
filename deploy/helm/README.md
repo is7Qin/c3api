@@ -49,10 +49,17 @@ stays an explicit operator action). A pod that finds an unusable schema stays
 alive and NotReady: `/healthz` 200, `/readyz` 503, business surfaces 503, and
 the log says `run c3api -migrate up`.
 
+This image requires schema **0023**. `-migrate up -target N` stops at N (0 =
+image head); it never downgrades a newer database. Even when nothing is applied,
+the CLI provisions daily partitions for the version **actually reached**: six
+parents from 0001, `attempt_logs` from 0003 and `usage_org_group_hourly` from
+0021. A missing required parent is an error. Check `-migrate status` before
+retrying: completed migrations have already committed.
+
 ### One-time contract step (probe facts-only release)
 
-This release carries the first `*_contract` migration in the tree
-(`0011_probe_legacy_contract`, `migrate.RequiredVersion` **11**): it deletes
+The first `*_contract` migration in the tree
+(`0011_probe_legacy_contract`) deletes
 `probe_rule_state.outcome`, `probe_rule_state.reason` and
 `probe_rules.group_id`. The Job above still runs a plain `-migrate up`, so the
 contract must be executed by hand, **before** the new image rolls out. It is
@@ -100,7 +107,7 @@ Three consequences to plan for:
 
 ### One-time stop-the-world step (money unit 1e-9 release)
 
-This release carries `0016_money_unit_scale` (`migrate.RequiredVersion` **16**).
+`0016_money_unit_scale` changed the money unit at schema version 16.
 It is a **data-only** migration with no DDL: it multiplies every amount column
 in place by 10000, because the minimum money unit goes from `1e-5` USD ("毫分")
 to `1e-9` USD. From this release on, one unit is `1e-9` USD
@@ -159,15 +166,38 @@ replicas still at 0, i.e. the window stays down until you raise the ceiling and
 re-run `helm upgrade`. Watch the Job (`kubectl logs job/<release>-migrate -f`)
 rather than assuming silence means a stuck lock.
 
-Rolling **back** (`-migrate down -allow-destructive`) divides by 10000 again
-and truncates the sub-`1e-5` USD remainders that the new unit could express;
-only do it to go back to an old image, also with the cluster stopped.
-
 <a id="rollback"></a>
 
 #### Rollback prohibition (data migrations)
 
-> **Never roll the image back before `-migrate down`.** That includes
+**Prefer a forward fix or restore a verified backup**, especially after money,
+organization or subscription writes. `-migrate down -allow-destructive` removes
+**one** applied version. There is no `down -target`. From 0023 it reaches only
+0022; from 0021 it reaches only 0020. **Neither permits starting a head-15 image.**
+
+Before considering a step, check `-migrate status` with the current image, read
+that version's `ROLLBACK DROPS` and prerequisites, drain work, stop all replicas
+and other writers, and verify a restorable backup including the ledger. `down`
+does not check Redis. Check the applied head again after the step; a successful
+exit is not proof that the intended image can serve. In particular:
+
+- **0023 → 0022** drops subscription history and the subscription fields on
+  orders. Export active subscriptions, plans, cycles and events first. The
+  current image will start read-only on 0022.
+- **0021 → 0020** drops the organization report partitions. Preserve them if
+  needed. **0020 → 0019** loses invites and the audit log; export both first.
+- **0019 → 0018** drops wallets, balance logs and member funding settings.
+  Disable every organization and let billing settle all organization usage
+  **before stopping workers**. The runner refuses if any organization is active
+  or any organization charge is still unbilled. Passing this check does not
+  preserve balances or receivables.
+- **Only 0016 → 0015** divides amounts by 10000, truncating sub-`1e-5` USD
+  remainders. A key quota of 1–9999 would become unlimited; the runner refuses
+  that step. Supplier amounts subject to positive-value checks can also prevent
+  rollback. A failed step leaves its data and ledger entry intact; it does not
+  undo any earlier successful steps.
+
+> **Never start a pre-0016 image against a database at 0016 or later.** That includes
 > `kubectl rollout undo`, `helm rollback` (with or without `--no-hooks`), and
 > "just pin the old tag for a minute". A pre-`0016` binary (its head is 15, it
 > has no `needsZeroInstances` list at all) facing a head-16 database is waved
@@ -188,16 +218,15 @@ only do it to go back to an old image, also with the cluster stopped.
 >
 >   `logx` renders JSON, so that tag emits exactly `msg` + one `detail` string —
 >   grep `serving on the expand-only guarantee` (or `is ahead of this binary's
->   head` inside `detail`). **From this branch on** the same log line
->   also carries structured `db_head` / `binary_head` / `binary_required`
->   fields (e.g. a future `0017` rollback would print `db_head=17`,
->   `binary_head=16`, `binary_required=16`) — useful, but it cannot help the
->   binary that is already reading old-unit data, because that binary predates
->   the knowledge of `0016`. `/readyz` will **not** tell you either way.
-> - **Fix, in this order**: scale to 0 → `-migrate down -allow-destructive`
->   (divide by 10000) → bring the old image back. Or skip the rollback entirely
->   and redeploy the newer image (fastest, and it is the only option if the
->   truncated remainders are not acceptable).
+>   head` inside `detail`). Newer binaries also log structured `db_head`,
+>   `binary_head` and `binary_required` fields. They cannot help an old image
+>   that predates `0016`. `/readyz` will **not** tell you either way.
+> - **Recovery**: stop all writers immediately. If a wrong-unit image has
+>   already written, reconcile those writes or restore a verified backup;
+>   dividing mixed units cannot repair them. Before starting a head-15 image,
+>   verify the applied head is exactly **0015** and the data is in the old
+>   unit. Check for checksum mismatches with `-migrate status` and verify
+>   compatibility using the intended image's `-migrate verify`.
 > - **Why there is no code-level signal**: the gate can only judge what a
 >   binary knows. `migrate.Decide` has no way to distinguish "expand-only ahead"
 >   from "data migration ahead" for versions it does not contain (that is what

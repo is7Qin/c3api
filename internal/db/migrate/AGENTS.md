@@ -18,7 +18,9 @@
 - `testdata/0001.catalog.txt` 由 `gen` 重写；当前 head 的 `testdata/<tag>.catalog.txt`
   由 `-snapshot-head` 重写，禁止手改。历史版本（如 0002）已冻结，不随 head 重生成。
 - 新增运行时分区父表必须登记 `catalog.PartitionParents`，否则真实库 adopt 会把分区
-  报成 unexpected，gen 的 `unregisteredPartitionParent` 也会在生成时失败。
+  报成 unexpected，gen 的 `unregisteredPartitionParent` 也会在生成时失败。同时登记
+  `repository.partPartitionedParents` 的引入版本 `since`。CLI 按 `Up` 返回的 `res.To`
+  补分区（含 no-op），不能按 `-target` 猜库版本或忽略应有父表缺失。
 - 迁移文件必须 LF、无 BOM。
 - **catalog 指纹是「每对象一行」**（`catalog.go` 的 `Static`）：PG 会把长 CHECK 折成
   多行渲染，于是那个对象在指纹里变成多行、续行不含 `|` 字段分隔符。`runner_pg_test`
@@ -143,9 +145,12 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
      数据迁移」——不知道那个版本就意味着不知道它改了什么；而已经跑在错单位数据上的
      那一版二进制更不可能被将来的代码救。所以控制点是发布/回滚顺序本身
      （`deploy/helm/README.md` 的 Rollback prohibition + 本节），不是运行期检查。
-     处置：立刻缩 0 → `-migrate down` → 旧镜像；或直接上新镜像。
+     处置：停机并确认实际水位，优先向前修复或从已核验备份恢复。`down` 一次只退一版
+     （23→22、21→20 均未撤销 0016），禁止据此启动 15 的镜像。只有核实账本已到 15 且
+     数据为旧单位，才可用对应旧镜像。
   8. **down** 同表同列 `/10000`：整数截断是**声明过的**损失（`ROLLBACK DROPS:` 行写明），
-     只用于回滚到旧二进制且同样要求停机；`supplier_settlements`/`supplier_frozen_chunks`
+     只用于回滚到旧二进制且同样要求停机；执行前在同一事务内先锁 `keys`，若存在
+     `0 < quota < 10000` 则拒绝，防止有限额度被截为 0（不限）。`supplier_settlements`/`supplier_frozen_chunks`
      的 `CHECK (> 0)` 在 1..9999 行上会让整条 down 回滚（有意：不留 0 金额行）。
   9. 钉住它的用例：`money_unit_scale_pg_test.go`（A5/A6 逐列 ×10000、不该动的列、
      down 截断）、`runner_pg_test.go`（catalog 逐字节不变、0016 待应用清单）、
@@ -227,7 +232,10 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   数据修改 CTE 里插入钱包行，回填只服务升级前的存量行。
   水位 18→19 的判据：资金域装载器在启动装配期无条件读两表与四个新列（此后 10s 独立
   循环 + KindMultipliers kick）、credit/debit/write_off 与 org 结算车道写它们，head<19
-  就是 42P01/42703。**down 不还原 VALIDATE**（PG 没有 un-validate）——down 文件头注明，
+  就是 42P01/42703。**0019 down**：停用全部组织、排空组织车道后停机并核验备份。
+  `runner.rollback` 按 advisory lock 内实际待退的版本检查；同一事务中按既有 3s 锁预算
+  锁定 `organizations`、`usage_logs`（含分区）再计数，仍有 active 组织或未结算 org 行则
+  拒绝，不删账本。**down 不还原 VALIDATE**（PG 没有 un-validate）——down 文件头注明，
   down 链对该步用「剥 validated= 位 + NOT VALID 后缀」的行集合比较（runner_pg_test 的
   `requireSameShapeIgnoringConstraintValidation`）。自举侧与冻结清单的边界：
   **新索引**走 `usageLogExpandIndexDDLs`（在 `usageLogPayerDDLs` 之后执行——先补列后建
@@ -273,7 +281,7 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   1 轮/时），约 50 个满活跃组织（×100 组）即饱和，`stats_retention_days` 调 7 或 400
   都挡不住无界增长；分区后保留 = **O(1) DROP 过期日分区**（与 `usage_stats` /
   `usage_entity_stats` 同一 `StatsRetentionDays` 循环 DROP+预建）。迁移**只建父表**，
-  日分区由 `EnsureAllTablePartitions` 预建；父表已登记 `catalog.PartitionParents`
+  日分区由 `EnsurePartitionsAtVersion` 预建；父表已登记 `catalog.PartitionParents`
   与 `repository.partPartitionedParents`——**allowlist 现为 8 张**（4 张有 ent 实体的
   分区父表 + 4 张 raw SQL 面：`routing_quality_fact` / `routing_flow_fact` /
   `attempt_logs` / 本表），本表属后者。本表**无 id 列/序列**（唯一键就是业务键

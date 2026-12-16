@@ -376,6 +376,9 @@ func (r *runner) rollback(ctx context.Context, row AppliedMigration, downSQL str
 	if err := setLockBudget(ctx, tx); err != nil {
 		return fmt.Errorf("migrate: rollback %04d_%s: %w", row.Version, row.Name, err)
 	}
+	if err := checkRollbackPrecondition(ctx, tx, row.Version); err != nil {
+		return fmt.Errorf("migrate: rollback %04d_%s precondition: %w", row.Version, row.Name, lockTimeoutHint(err))
+	}
 	if _, err := tx.ExecContext(ctx, downSQL); err != nil {
 		return fmt.Errorf("migrate: rollback %04d_%s: %w", row.Version, row.Name, lockTimeoutHint(err))
 	}
@@ -385,6 +388,42 @@ func (r *runner) rollback(ctx context.Context, row AppliedMigration, downSQL str
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("migrate: commit down %04d_%s: %w", row.Version, row.Name, err)
+	}
+	return nil
+}
+
+// checkRollbackPrecondition 在实际待退版本的事务内执行。迁移 advisory lock 不拦业务写；
+// 先锁表再读，连新增行和 usage_logs 各分区一起保护到提交。仍须停机，不能靠锁代替排空。
+func checkRollbackPrecondition(ctx context.Context, tx *sql.Tx, version int64) error {
+	switch version {
+	case 16:
+		// down 会原地 UPDATE keys；有限额度不得因整数截断变成 0（不限）。
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE public.keys IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+		var wouldLoseQuota bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM public.keys WHERE quota > 0 AND quota < 10000
+		)`).Scan(&wouldLoseQuota); err != nil {
+			return err
+		}
+		if wouldLoseQuota {
+			return errors.New("keys.quota between 1 and 9999 would become unlimited after division by 10000")
+		}
+	case 19:
+		// 删除钱包和组织结算车道前，必须停用全部组织并排空待结算行。
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE public.organizations, public.usage_logs IN SHARE MODE`); err != nil {
+			return err
+		}
+		var activeOrgs, unsettledOrgRows int64
+		if err := tx.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM public.organizations WHERE "status" = 'active'),
+			(SELECT COUNT(*) FROM public.usage_logs WHERE NOT billed AND payer_kind = 'org')`).Scan(&activeOrgs, &unsettledOrgRows); err != nil {
+			return err
+		}
+		if activeOrgs != 0 || unsettledOrgRows != 0 {
+			return fmt.Errorf("org rollback precondition not met: active_orgs=%d unsettled_org_rows=%d (disable all organizations and drain the org settle lane first)", activeOrgs, unsettledOrgRows)
+		}
 	}
 	return nil
 }

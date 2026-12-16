@@ -611,7 +611,7 @@ func (r *PartitionRepo) IsUsageEntityStatsPartitioned(ctx context.Context) (bool
 	return r.IsTablePartitioned(ctx, "usage_entity_stats")
 }
 
-// IsUsageOrgGroupHourlyPartitioned usage_org_group_hourly 是否分区表（P5，0020；
+// IsUsageOrgGroupHourlyPartitioned usage_org_group_hourly 是否分区表（P5，0021；
 // bootstrap 幂等判定 + 迁移/门禁用例的「父表必须 PARTITION BY RANGE」锚）。
 func (r *PartitionRepo) IsUsageOrgGroupHourlyPartitioned(ctx context.Context) (bool, error) {
 	return r.IsTablePartitioned(ctx, "usage_org_group_hourly")
@@ -760,42 +760,39 @@ func (r *PartitionRepo) ensurePartitionedTable(ctx context.Context, table, creat
 // staticPartitionCycleTable）。顺序 = 迁移顺序，别按字母重排——报错时运维看到的第一张
 // 表就是最早该存在的表。
 //
-// 八个父表的来源（逐字）：0001 六张（usage_logs / err_logs / usage_stats /
-// usage_entity_stats / routing_quality_fact / routing_flow_fact）+ 0003 一张
-// （attempt_logs）+ 0020 一张（usage_org_group_hourly，P5）。登记同一集合的另一个
-// allowlist 是 `db/migrate/catalog.PartitionParents`（静态指纹/adopt 用）——**两处必须
-// 同步**，漏登记会让日分区进静态指纹/被 adopt 报 unexpected。
+// 与 `db/migrate/catalog.PartitionParents`（静态指纹/adopt 用）同步；漏登记会让
+// 日分区进静态指纹/被 adopt 报 unexpected。
 var partPartitionedParents = []struct {
 	table     string
 	partition string // 分区键（仅作文档与错误信息，建分区由 EnsureTablePartitions 负责）
+	since     int64  // 首次建父表的迁移版本
 }{
-	{"usage_logs", "created_at"},
-	{"err_logs", "created_at"},
-	{"usage_stats", "bucket_time"},
-	{"usage_entity_stats", "bucket_time"},
-	{"routing_quality_fact", "bucket_minute"},
-	{"routing_flow_fact", "terminal_minute"},
-	{"attempt_logs", "created_at"},
-	{"usage_org_group_hourly", "bucket_time"},
+	{"usage_logs", "created_at", 1},
+	{"err_logs", "created_at", 1},
+	{"usage_stats", "bucket_time", 1},
+	{"usage_entity_stats", "bucket_time", 1},
+	{"routing_quality_fact", "bucket_minute", 1},
+	{"routing_flow_fact", "terminal_minute", 1},
+	{"attempt_logs", "created_at", 3},
+	{"usage_org_group_hourly", "bucket_time", 21},
 }
 
 // staticPartitionCycleTable 是九组的最后一组：静态表（不分区，没有按日实例），
 // 唯一建表点是 0001，这里只校验它存在（spec §2.7：运行时不得再 CREATE 它）。
 const staticPartitionCycleTable = "routing_flow_snapshot_state"
 
-// EnsureAllTablePartitions 是**补齐按日分区的唯一入口**（spec §2.7）。
-//
-// 调用点只有两个：`-migrate up` 退出前、正常启动在版本门通过后且任何写 worker
-// 之前。父表由迁移建立（0001 六张 + 0003 的 attempt_logs + 0020 的
-// usage_org_group_hourly = 共 **8 张**）；本函数只做两件事：
-//
-//  1. 八张分区父表：校验父表存在，再建 [from, to] 内的按日分区；
-//  2. routing_flow_snapshot_state：校验静态表存在（不建表）。
-//
-// 父表缺失 ⇒ 直接报错指向 `c3api -migrate up`。启动期建父表是第二建表真相，
-// 也正是「跑过迁移的库」与「启动随手建出来的库」不可区分的原因。
+// EnsureAllTablePartitions 在启动版本门通过后、写 worker 启动前补齐全部分区。
 func (r *PartitionRepo) EnsureAllTablePartitions(ctx context.Context, from, to time.Time) error {
+	return r.EnsurePartitionsAtVersion(ctx, 0, from, to)
+}
+
+// EnsurePartitionsAtVersion 按迁移实际到达的版本补齐 [from, to] 的日分区（0 = 全部）。
+// 只跳过未来版本的父表；已到版本缺父表或 0001 静态表仍报错，不另行建表。
+func (r *PartitionRepo) EnsurePartitionsAtVersion(ctx context.Context, version int64, from, to time.Time) error {
 	for _, p := range partPartitionedParents {
+		if version > 0 && p.since > version {
+			continue
+		}
 		ok, err := r.partitionExists(ctx, p.table)
 		if err != nil {
 			return fmt.Errorf("check partition parent %s: %w", p.table, err)
@@ -986,12 +983,12 @@ func (r *PartitionRepo) EnsureUsageEntityStatsPartitions(ctx context.Context, no
 }
 
 // EnsureUsageOrgGroupPartitioned usage_org_group_hourly 分区 bootstrap（P5，
-// 0020）：与 usage_entity_stats 同一机制——幂等；已是分区表时只补当日→明日分区。
+// 0021）：与 usage_entity_stats 同一机制——幂等；已是分区表时只补当日→明日分区。
 //
 // 🚨 **test/bootstrap-only，不是生产 schema 通道**：生产建表只走
-// `c3api -migrate up`（0020 建分区父表）；`cmd/server` 里出现本函数名会被
+// `c3api -migrate up`（0021 建分区父表）；`cmd/server` 里出现本函数名会被
 // TestCmdServerOwnsNoBootstrapSchema 判红。启动/迁移后的分区预建走
-// EnsureAllTablePartitions（父表已在 partPartitionedParents 登记）。
+// EnsurePartitionsAtVersion（父表已在 partPartitionedParents 登记）。
 //
 // 与四张既有分区表不同：本表**无 id 列/无专用序列**（列事实源见
 // usageOrgGroupHourlyColumnDefs），所以走 ensurePartitionedTable 的 seqName="" 分支。
@@ -1370,7 +1367,7 @@ func (r *PartitionRepo) DeleteRedemptionUsesBefore(ctx context.Context, cutoff t
 //
 // 注意另外 4 张按日分区父表**不在本过滤集里、也不需要**：`routing_quality_fact` /
 // `routing_flow_fact` / `attempt_logs` / `usage_org_group_hourly` 都没有 ent 实体
-// （前两张与 attempt_logs 是 raw SQL/手写迁移，最后一张是 0020 的 raw SQL 表），
+// （前两张与 attempt_logs 是 raw SQL/手写迁移，最后一张是 0021 的 raw SQL 表），
 // ent 的 Tables 里根本没有它们。所以「ent 迁移跳过的分区表」= 4 张；全仓按日分区父表
 // = 8 张（见 partPartitionedParents / catalog.PartitionParents）。
 // 真实 PG 实测

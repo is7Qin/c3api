@@ -275,18 +275,17 @@ func runMigrateUp(ctx context.Context, db *sql.DB, pool *pgxpool.Pool, fsys fs.F
 		fmt.Println("injected migration set: partition top-up skipped (it belongs to the embedded baseline)")
 		return 0
 	}
-	// 分区补齐（spec §2.7）：up 成功后退出前，与启动路径调**同一个**入口。
-	// 先建分区再退出，任何写路径（新 pod）才不需要自己补 DDL。
+	// up 不降级：即便是 no-op，也按实际水位补齐分区，不按请求的 target。
 	repos, err := repository.NewWithoutMigrate(ctx, entsql.OpenDB(dialect.Postgres, db), pool)
 	if err != nil {
 		return migrateFail(opt.Command, "open repository", err)
 	}
 	now := time.Now().UTC()
-	if err := repos.EnsureAllTablePartitions(ctx, now, now.Add(partitionHorizon)); err != nil {
+	if err := repos.Partitions.EnsurePartitionsAtVersion(ctx, res.To, now, now.Add(partitionHorizon)); err != nil {
 		return migrateFail(opt.Command, "ensure table partitions", err)
 	}
-	fmt.Printf("partitions ensured for [%s, %s) (usage_logs, err_logs, attempt_logs, usage_stats, usage_entity_stats, routing_quality_fact, routing_flow_fact, routing_flow_snapshot_state)\n",
-		now.Format(time.RFC3339), now.Add(partitionHorizon).Format(time.RFC3339))
+	fmt.Printf("partitions ensured for schema %04d, UTC days %s through %s\n",
+		res.To, now.Format(time.DateOnly), now.Add(partitionHorizon).Format(time.DateOnly))
 	return 0
 }
 

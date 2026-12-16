@@ -375,55 +375,6 @@ func (r *OrgRepo) ResetOrgMemberBudget(ctx context.Context, orgID, userID, actor
 	return prev, nil
 }
 
-// --- 回滚前置（0018 down 的**可执行**判据，spec §14） ---
-
-// OrgRollbackPrecondition 0018 回滚前置的两项计数（spec §14 / 0018 down.sql）：
-//   - ActiveOrgs：仍有 active 组织 ⇒ 它们仍可能产生 payer_kind='org' 的待结算行；
-//   - UnsettledOrgRows：`usage_logs` 里未结算的组织付款行数 ⇒ 回滚后 org 车道不存在，
-//     这些行会**永久滞留**（用户两车道是 `payer_kind IS NULL` 正面白名单，不会收编）。
-//
-// 两项都必须是 0 才允许回滚 0018（先 disable 全部组织、等结算排空）。
-// 这是把 down.sql 里的一段散文变成可执行检查：回滚前跑它，非 0 就别回滚。
-type OrgRollbackPrecondition struct {
-	ActiveOrgs       int64
-	UnsettledOrgRows int64
-}
-
-// OK 两项计数都为 0 = 回滚前置满足。
-func (p OrgRollbackPrecondition) OK() bool { return p.ActiveOrgs == 0 && p.UnsettledOrgRows == 0 }
-
-// Err 前置不满足时返回可读错误（含分项计数；满足时 nil）。
-func (p OrgRollbackPrecondition) Err() error {
-	if p.OK() {
-		return nil
-	}
-	return fmt.Errorf("org rollback precondition not met: active_orgs=%d unsettled_org_rows=%d (disable all organizations and drain the org settle lane first)",
-		p.ActiveOrgs, p.UnsettledOrgRows)
-}
-
-// CheckOrgRollbackPrecondition 统计 0018 回滚前置（只读；回滚 runbook 用）。
-func (r *OrgRepo) CheckOrgRollbackPrecondition(ctx context.Context) (OrgRollbackPrecondition, error) {
-	rows, err := r.query(ctx,
-		`SELECT
-			(SELECT COUNT(*) FROM public.organizations WHERE "status" = 'active'),
-			(SELECT COUNT(*) FROM public.usage_logs WHERE NOT billed AND payer_kind = 'org')`, nil)
-	if err != nil {
-		return OrgRollbackPrecondition{}, fmt.Errorf("check org rollback precondition: %w", err)
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return OrgRollbackPrecondition{}, fmt.Errorf("check org rollback precondition: %w", err)
-		}
-		return OrgRollbackPrecondition{}, fmt.Errorf("check org rollback precondition: empty result")
-	}
-	var p OrgRollbackPrecondition
-	if err := rows.Scan(&p.ActiveOrgs, &p.UnsettledOrgRows); err != nil {
-		return OrgRollbackPrecondition{}, fmt.Errorf("check org rollback precondition: %w", err)
-	}
-	return p, nil
-}
-
 // --- 内部辅助 ---
 
 // lockOrgWallet 锁组织钱包行（FOR UPDATE）并返回当前值；缺失 → ErrNotFound。
@@ -624,9 +575,4 @@ func (r *Repository) UpdateOrgMemberFunds(ctx context.Context, p *domain.OrgMemb
 
 func (r *Repository) ResetOrgMemberBudget(ctx context.Context, orgID, userID, actorID int64) (int64, error) {
 	return r.Orgs.ResetOrgMemberBudget(ctx, orgID, userID, actorID)
-}
-
-// CheckOrgRollbackPrecondition 0018 回滚前置（只读；见 OrgRollbackPrecondition）。
-func (r *Repository) CheckOrgRollbackPrecondition(ctx context.Context) (OrgRollbackPrecondition, error) {
-	return r.Orgs.CheckOrgRollbackPrecondition(ctx)
 }

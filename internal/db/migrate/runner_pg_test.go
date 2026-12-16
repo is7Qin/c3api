@@ -40,6 +40,32 @@ func newEmptyDB(t *testing.T) *sql.DB {
 	return db
 }
 
+// ROW EXCLUSIVE 模拟未提交写入：普通 SELECT 能越过它，但前置检查必须先等写方退出。
+func TestRollbackPreconditionLockBudgetPG(t *testing.T) {
+	for _, tc := range []struct {
+		version int64
+		table   string
+	}{{16, "keys"}, {19, "organizations"}, {19, "usage_logs"}} {
+		t.Run(tc.table, func(t *testing.T) {
+			ctx := t.Context()
+			db := newEmptyDB(t)
+			_, err := Up(ctx, db, UpOptions{Target: tc.version, AllowContract: true})
+			require.NoError(t, err)
+			before := appliedVersions(t, db)
+			tx, err := db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			_, err = tx.ExecContext(ctx, `LOCK TABLE public.`+tc.table+` IN ROW EXCLUSIVE MODE`)
+			require.NoError(t, err)
+			deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_, err = Down(deadline, db, DownOptions{AllowDestructive: true})
+			require.ErrorContains(t, err, "precondition: lock not acquired within lock_timeout=3s")
+			require.Equal(t, before, appliedVersions(t, db))
+		})
+	}
+}
+
 // probeFS 造一个最小的两版本迁移集：0001 建表，0002 由调用方决定（expand 或收缩）。
 func probeFS(second string) fstest.MapFS {
 	const first = `CREATE TABLE public.probe_items (

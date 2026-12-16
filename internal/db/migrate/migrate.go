@@ -244,7 +244,7 @@ func Head() (version int64, phase string) {
 //     round1 F1）：保留期由 retention worker 按 `usage.stats_retention_days` DROP
 //     过期日分区（O(1)，与 usage_stats/usage_entity_stats 同一循环）——非分区 +
 //     有界 DELETE 的旧方案删除吞吐只有 12 万行/天，约 50 个满活跃组织处饱和。
-//     迁移只建**父表**，日分区由启动/迁移后的 `EnsureAllTablePartitions` 预建
+//     迁移只建**父表**，日分区由启动/迁移后的 `EnsurePartitionsAtVersion` 预建
 //     （父表已登记 `partPartitionedParents` 与 `catalog.PartitionParents`）。
 //     两个索引只影响查询延迟，
 //     但**随表一起**抬水位（同一条迁移）：报表是请求路径的一部分，缺表的后果是 42P01。

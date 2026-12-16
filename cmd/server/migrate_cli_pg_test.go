@@ -20,6 +20,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/db/migrate"
 	"github.com/is7qin/c3api/internal/db/migrate/catalog"
+	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/testsupport/pgtest"
 )
@@ -146,6 +147,146 @@ func TestMigrateUpBootstrapsEmptyDatabasePG(t *testing.T) {
 	require.Equal(t, head, ledger.Applied[len(ledger.Applied)-1].Version, "最后一行就是 head")
 	require.Empty(t, ledger.Pending)
 	require.Empty(t, ledger.Mismatches)
+}
+
+func TestMigrateUpTargetPartitionsPG(t *testing.T) {
+	ctx := t.Context()
+	db, dsn := openProbeDBWithDSN(t)
+	pool := pgtest.OpenPool(t, dsn)
+	for _, target := range []int64{1, 2, 3, 15, 16, 16, 19, 20, 21, 21, 22, 23, 23} {
+		code := runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp, AllowContract: true, Target: target})
+		require.Zero(t, code, "target=%d", target)
+		verdict, err := migrate.Verify(ctx, db)
+		require.NoError(t, err)
+		require.Equal(t, target, verdict.DBHead)
+		require.EqualValues(t, target, countRows(t, db, catalog.ControlTable))
+		day := time.Now().UTC().Format("20060102")
+		for _, parent := range catalog.PartitionParents {
+			expected := relationExists(t, db, "public."+parent)
+			require.Equal(t, expected, relationExists(t, db, "public."+parent+"_"+day), "target=%d parent=%s", target, parent)
+		}
+	}
+	requirePartitionHorizon(t, db)
+	for _, version := range []int64{23, 22, 21} {
+		require.Zero(t, runMigrateDown(ctx, db, migrateOptions{Command: migrateCmdDown, AllowDestructive: true}))
+		verdict, err := migrate.Verify(ctx, db)
+		require.NoError(t, err)
+		require.Equal(t, version-1, verdict.DBHead, "down 只能退一版")
+	}
+}
+
+func TestMigrateUpNoOpUsesActualVersionPG(t *testing.T) {
+	ctx := t.Context()
+	db, dsn := openProbeDBWithDSN(t)
+	pool := pgtest.OpenPool(t, dsn)
+	// 直接 Up 到 0021：只有父表。较低 target 不降级，仍要补齐 0021 的分区。
+	_, err := migrate.Up(ctx, db, migrate.UpOptions{Target: 21, AllowContract: true})
+	require.NoError(t, err)
+	opt := migrateOptions{Command: migrateCmdUp, Target: 1}
+	require.Zero(t, runMigrateUp(ctx, db, pool, nil, opt))
+	requirePartitionHorizon(t, db)
+	_, err = db.ExecContext(ctx, `ALTER TABLE public.usage_org_group_hourly RENAME TO missing_parent`)
+	require.NoError(t, err)
+	require.NotZero(t, runMigrateUp(ctx, db, pool, nil, opt), "账本已到 0021，缺父表不能静默跳过")
+	require.Equal(t, 21, countRows(t, db, catalog.ControlTable))
+}
+
+// 两个入口都必须在真实 down 前拒绝；比对完整账本，而不只是剩余行数。
+func requireRollbackRefused(t *testing.T, db *sql.DB, version int64, cause string) {
+	t.Helper()
+	ctx := t.Context()
+	before, err := migrate.Status(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, version, before.Applied[len(before.Applied)-1].Version)
+	_, err = migrate.Down(ctx, db, migrate.DownOptions{AllowDestructive: true})
+	require.ErrorContains(t, err, cause)
+	require.NotZero(t, runMigrateDown(ctx, db, migrateOptions{Command: migrateCmdDown, AllowDestructive: true}))
+	after, err := migrate.Status(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, before.Applied, after.Applied)
+	var balance int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT balance FROM public.users WHERE id=1`).Scan(&balance))
+	require.EqualValues(t, 567890, balance)
+}
+
+func TestMigrateDownMoneyUnitQuotaPG(t *testing.T) {
+	ctx := t.Context()
+	db := openProbeDB(t)
+	_, err := migrate.Up(ctx, db, migrate.UpOptions{Target: 16, AllowContract: true})
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO public.users (id,email,password_hash,balance,created_at,updated_at)
+		VALUES (1,'fixture@example.com','fixture',567890,now(),now());
+		INSERT INTO public.groups (id,name,protocol_convert,created_at,updated_at) VALUES (1,'sample','{}'::jsonb,now(),now());
+		INSERT INTO public.keys (name,key_raw,group_id,user_id,quota,quota_used,created_at,updated_at) VALUES
+		('test','fixture',1,1,600,0,now(),now()), ('unlimited','zero',1,1,0,0,now(),now())`)
+	require.NoError(t, err)
+	for _, quota := range []int64{600, 1, 9999} {
+		_, err = db.ExecContext(ctx, `UPDATE public.keys SET quota=$1 WHERE name='test'`, quota)
+		require.NoError(t, err)
+		requireRollbackRefused(t, db, 16, "quota")
+		var got int64
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT quota FROM public.keys WHERE name='test'`).Scan(&got))
+		require.Equal(t, quota, got)
+	}
+	_, err = db.ExecContext(ctx, `UPDATE public.keys SET quota=10000 WHERE name='test'`)
+	require.NoError(t, err)
+	res, err := migrate.Down(ctx, db, migrate.DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.EqualValues(t, 15, res.Head)
+	var finite, unlimited int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT (SELECT quota FROM public.keys WHERE name='test'),
+		(SELECT quota FROM public.keys WHERE name='unlimited')`).Scan(&finite, &unlimited))
+	require.EqualValues(t, 1, finite)
+	require.Zero(t, unlimited)
+}
+
+func TestPGOrgRollbackPrecondition(t *testing.T) {
+	ctx := t.Context()
+	db, dsn := openProbeDBWithDSN(t)
+	_, err := migrate.Up(ctx, db, migrate.UpOptions{Target: 20, AllowContract: true})
+	require.NoError(t, err)
+	repos, err := repository.NewWithoutMigrate(ctx, entsql.OpenDB(dialect.Postgres, db), pgtest.OpenPool(t, dsn))
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO public.users (id,email,password_hash,balance,created_at,updated_at)
+		VALUES (1,'fixture@example.com','fixture',567890,now(),now())`)
+	require.NoError(t, err)
+	org, err := repos.CreateOrganization(ctx, "active", 1)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `UPDATE public.org_wallets SET balance=100 WHERE org_id=$1`, org.ID)
+	require.NoError(t, err)
+	// 有活跃组织也不拦 0020 → 0019；再退一步才会删钱包。
+	res, err := migrate.Down(ctx, db, migrate.DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.EqualValues(t, 19, res.Head)
+	requireRollbackRefused(t, db, 19, "active_orgs=1 unsettled_org_rows=0")
+	require.Equal(t, 1, countRows(t, db, "org_wallets"))
+
+	disabled, active := domain.OrgStatusDisabled, domain.OrgStatusActive
+	_, err = repos.PatchOrganization(ctx, org.ID, nil, &disabled)
+	require.NoError(t, err)
+	day := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, repos.EnsureUsageLogPartitions(ctx, day, day))
+	kind := "org"
+	require.NoError(t, repos.Usages.InsertBatch(ctx, []*domain.UsageLog{{
+		RequestID: "unsettled", UserID: 1, Format: domain.FormatOpenAIChat, ErrorType: domain.ErrNone,
+		Cost: 10, PayerKind: &kind, PayerID: &org.ID, CreatedAt: day,
+	}}))
+	requireRollbackRefused(t, db, 19, "active_orgs=0 unsettled_org_rows=1")
+	settled, err := repos.SettleOrgBatch(ctx, 100, 1, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, settled.Marked, "拒绝后待结算行必须原样留给组织车道")
+	require.Len(t, settled.Wallets, 1)
+	require.EqualValues(t, 90, settled.Wallets[0].Balance, "拒绝回滚不得更改钱包或待扣金额")
+
+	_, err = repos.PatchOrganization(ctx, org.ID, nil, &active)
+	require.NoError(t, err)
+	requireRollbackRefused(t, db, 19, "active_orgs=1 unsettled_org_rows=0")
+	_, err = repos.PatchOrganization(ctx, org.ID, nil, &disabled)
+	require.NoError(t, err)
+	res, err = migrate.Down(ctx, db, migrate.DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.EqualValues(t, 18, res.Head)
+	require.False(t, relationExists(t, db, "public.org_wallets"))
 }
 
 // TestMigrateUpRefusesContractWithoutOptInPG 是 CLI 层的 contract 闸门证据：拒绝
@@ -276,8 +417,8 @@ func countRows(t *testing.T, db *sql.DB, table string) int {
 
 // requirePartitionHorizon 断言各组的当日/明日分区齐备（八张父表按日；静态表不过日）。
 // usage_org_group_hourly（P5 fix round1 F1 起按天分区）与 usage_stats/
-// usage_entity_stats 同一机制：父表由 0020 迁移建，日分区由 up 退出前的
-// EnsureAllTablePartitions 预建。
+// usage_entity_stats 同一机制：父表由 0021 迁移建，日分区由 up 退出前的
+// EnsurePartitionsAtVersion 预建。
 func requirePartitionHorizon(t *testing.T, db *sql.DB) {
 	t.Helper()
 	now := time.Now().UTC()
@@ -287,7 +428,7 @@ func requirePartitionHorizon(t *testing.T, db *sql.DB) {
 	} {
 		for _, day := range []time.Time{now, now.Add(24 * time.Hour)} {
 			name := "public." + table + "_" + day.Format("20060102")
-			require.True(t, relationExists(t, db, name), "缺分区 %s（EnsureAllTablePartitions 必须在 up 退出前跑过）", name)
+			require.True(t, relationExists(t, db, name), "缺分区 %s（up 退出前必须补齐该版本的分区）", name)
 		}
 	}
 	require.True(t, relationExists(t, db, "routing_flow_snapshot_state"), "静态快照表由 0001 建")

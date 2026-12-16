@@ -159,8 +159,8 @@
   唯一落地形态）。幽灵（钱包行缺失）只标记+计数+WARN，绝不回落成员个人。
   `writeOrgWallet` 用 `RETURNING updated_at` 回填**本次写入后**的时间（admin wallet mutation
   响应的 `updated_at` 是 required 契约字段；exec 不 RETURNING 会让 credit 回旧值、debit 回零值）。
-  `CheckOrgRollbackPrecondition` 是 0019 down 的**可执行**前置（active 组织数 + 未结算 org 行数都必须 0；
-  只读，回滚 runbook 调用），不再是 down.sql 里的一句散文。
+  0019 down 的前置检查唯一在 `internal/db/migrate/runner.go`（持锁事务内检查 active
+  组织数和未结算 org 行数均为 0），仓储不另设回滚入口。
 - **结算车道按 payer 正面白名单取批**（K7）：`settleBalanceSQL` / `settleFefoSQL` 的
   batch 谓词都有 `payer_kind IS NULL`——用户两车道只结算个人付款行，组织付款行属 P3
   的独立 org 车道。**不要**改成 `IS DISTINCT FROM 'org'`：新 kind 出现时必须显式决定
@@ -349,7 +349,8 @@
     （组织授予，需 active 成员 + active 组织）。用例 `TestPrivateGroupUngrantedAudit`
     （九类夹具逐列断言）。
 
-- 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents`。
+- 分区父表（`partitionedCreateDDL`）的新增必须同步 `catalog.PartitionParents` 与
+  `partPartitionedParents.since`（建父表的版本）。启动时补齐全部；迁移 CLI 只补齐实际水位应有的父表。
 - **价格种子只 INSERT + `ON CONFLICT (model) DO NOTHING`**（`EnsureCodexSearchSeed`、
   `EnsureToolCallPriceSeeds`）：保留键（`codex-search` / `web_search` / `file_search` /
   `web_fetch`）被既有行占用时**一律不覆盖**，读回报警字符串（组合根只 WARN 不 fatal）。
@@ -560,8 +561,8 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   12 万行/天会在约 50 个满活跃组织处饱和，保留期配置再调大也挡不住无界增长）——
   报表窗口上限 `max_days` 与桶清理水位同源（K17）。
 - **迁移 `0021_org_reports`**：`usage_org_group_hourly` 的**分区父表**（PARTITION BY
-  RANGE (bucket_time)，按天分区；迁移只建父表、日分区由 `EnsureAllTablePartitions`
-  预建）+ 两个 `(org_id)` 索引，**抬 `RequiredVersion` 到 20**（报表读新表，raw SQL
+  RANGE (bucket_time)，按天分区；迁移只建父表、日分区由 `EnsurePartitionsAtVersion`
+  预建）+ 两个 `(org_id)` 索引，**抬 `RequiredVersion` 到 21**（报表读新表，raw SQL
   面无 ent 兜底）；已登记 `catalog.PartitionParents` 与 `partPartitionedParents`。
 - **有界读面的截断必须显式（P5 G3/D4）**：by-group 默认读面 `ORDER BY group_id LIMIT
   100`，窗口总额由 SQL 窗口函数 `SUM(SUM(x)) OVER ()` 在 **LIMIT 之前**求精确值 +

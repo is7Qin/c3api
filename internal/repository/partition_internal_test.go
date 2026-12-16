@@ -342,15 +342,18 @@ func TestAttemptLogIndexDDLs(t *testing.T) {
 }
 
 // TestPartitionedParentsPutAttemptLogsLast 父表清单的顺序是**迁移顺序**（0001
-// 的六张在前，0003 的 attempt_logs、0020 的 usage_org_group_hourly 依次在后）：
+// 的六张在前，0003 的 attempt_logs、0021 的 usage_org_group_hourly 依次在后）：
 // 报错时运维看到的第一张表就是最早该存在的表；顺序被打乱会让「先跑哪个迁移」
 // 这件事从错误信息里消失。
 func TestPartitionedParentsPutAttemptLogsLast(t *testing.T) {
 	require.Len(t, partPartitionedParents, 8,
-		"六张 0001 分区父表 + 0002 的 routing 两张（实际在 0001/0002 面）+ 0003 的 attempt_logs + 0020 的 usage_org_group_hourly")
+		"六张 0001 分区父表 + 0003 的 attempt_logs + 0021 的 usage_org_group_hourly")
+	for i, version := range []int64{1, 1, 1, 1, 1, 1, 3, 21} {
+		require.Equal(t, version, partPartitionedParents[i].since, partPartitionedParents[i].table)
+	}
 	last := partPartitionedParents[len(partPartitionedParents)-1]
 	require.Equal(t, "usage_org_group_hourly", last.table,
-		"usage_org_group_hourly 属 0020（P5 F1 起按天分区），排在最后")
+		"usage_org_group_hourly 属 0021（P5 F1 起按天分区），排在最后")
 	require.Equal(t, "bucket_time", last.partition)
 	var seen int
 	for i, p := range partPartitionedParents {
@@ -367,11 +370,11 @@ func TestPartitionedParentsPutAttemptLogsLast(t *testing.T) {
 			attempt = i
 		}
 	}
-	require.Equal(t, 6, attempt, "attempt_logs（0003）排在第 7 位，usage_org_group_hourly（0020）在其后")
+	require.Equal(t, 6, attempt, "attempt_logs（0003）排在第 7 位，usage_org_group_hourly（0021）在其后")
 }
 
-// TestEnsureAllTablePartitionsSingleEntryList 「补齐按日分区的唯一入口」必须真的
-// 只有一个迭代源：EnsureAllTablePartitions 逐项巡检的清单 == partPartitionedParents
+// TestEnsureAllTablePartitionsSingleEntryList 启动与迁移补齐按日分区必须共用
+// 一个迭代源：EnsureAllTablePartitions 逐项巡检的清单 == partPartitionedParents
 // （顺序一致、每项恰好一次），外加末尾那一次静态表检查。
 //
 // 为什么需要它：评审的变异是「删掉 attempt_lock 常量 + 名字串错一字符」——那会让
