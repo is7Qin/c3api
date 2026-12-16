@@ -67,6 +67,19 @@ type codexWSUpstream struct {
 	// 正常关闭（不回声、不发内置 created/delta/completed 事件流）。它把"上游只
 	// 回一帧错误就收尾"变成可编程形态（静默/半闭形态仍用 steps+frameLimit）。
 	frameScript []string
+	// closeCode 非零时用该关闭码代替 StatusNormalClosure（script/frameLimit 两条
+	// 收尾臂）。存在的理由只有一条：V5 的「仅关闭码、无错误帧」夹具（spec
+	// upstream-error-attribution §9 V5 形状 #4/#9）——零内容与有内容两臂都必须能
+	// 让上游以 1011 关闭。零值 = 既有语义（1000），所有既有用例逐字不变。
+	closeCode websocket.StatusCode
+}
+
+// closeStatus 收尾关闭码（closeCode 零值 = 正常关闭，既有语义）。
+func (u *codexWSUpstream) closeStatus() websocket.StatusCode {
+	if u.closeCode != 0 {
+		return u.closeCode
+	}
+	return websocket.StatusNormalClosure
 }
 
 func newCodexWSUpstream(t *testing.T, steps []int, frameLimit int) (*httptest.Server, *codexWSUpstream) {
@@ -84,6 +97,16 @@ func newCodexWSUpstream(t *testing.T, steps []int, frameLimit int) (*httptest.Se
 func newCodexWSScriptUpstream(t *testing.T, frames ...string) (*httptest.Server, *codexWSUpstream) {
 	t.Helper()
 	u := &codexWSUpstream{last: 200, frameScript: frames}
+	return newCodexWSServer(t, u), u
+}
+
+// newCodexWSCloseUpstream 首个客户端帧之后按序下发 frames（**可为空**），随后以
+// code 关闭——V5「仅关闭码、无错误帧」的夹具（空 frames = 零内容臂；先发内容帧则
+// 是有内容臂）。frames 用 append 强制非 nil：script 模式的判据是 `script != nil`，
+// 空的 nil 切片会退化回内置事件流。
+func newCodexWSCloseUpstream(t *testing.T, code websocket.StatusCode, frames ...string) (*httptest.Server, *codexWSUpstream) {
+	t.Helper()
+	u := &codexWSUpstream{last: 200, closeCode: code, frameScript: append([]string{}, frames...)}
 	return newCodexWSServer(t, u), u
 }
 
@@ -229,15 +252,17 @@ func newCodexWSServer(t *testing.T, u *codexWSUpstream) *httptest.Server {
 			u.mu.Lock()
 			u.frames = append(u.frames, string(msg))
 			script := u.frameScript
+			closeCode := u.closeStatus()
 			u.mu.Unlock()
 			if script != nil {
-				// 脚本模式：按序下发后正常关闭（不回声、不发内置事件流）。
+				// 脚本模式：按序下发后按 closeStatus 关闭（默认 1000；不回声、
+				// 不发内置事件流）。
 				for _, f := range script {
 					if err := c.Write(r.Context(), typ, []byte(f)); err != nil {
 						return
 					}
 				}
-				_ = c.Close(websocket.StatusNormalClosure, "")
+				_ = c.Close(closeCode, "")
 				return
 			}
 			if !streamed {
@@ -261,13 +286,48 @@ func newCodexWSServer(t *testing.T, u *codexWSUpstream) *httptest.Server {
 			}
 			n++
 			if u.frameLimit > 0 && n >= u.frameLimit {
-				_ = c.Close(websocket.StatusNormalClosure, "")
+				_ = c.Close(closeCode, "")
 				return
 			}
 		}
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// codexStreamBodyReadError 用**真实** SDK 消费一次 codex 流式调用，返回 Body 读期
+// 错误（不含任何上报——调用方自己决定要不要 `FatalPrepared`）。
+//
+// 存在的理由：spec upstream-error-attribution §9 V3 的形状前提必须由**真实 SDK** 证明
+// （「带 status:403 + 资格类码的流内帧 ⇒ *AccountDisabledError」），而 `errors.As` 断言
+// 需要 SDK 类型。本文件是 proxy 侧允许 import codex-sdk 的白名单文件
+// （`internal/sdkbridge/boundary_gate_test.go` 的 `sdkTestImportAllowlist`），所以这层
+// 适配留在这里，新增用例文件保持零 SDK import。
+func codexStreamBodyReadError(t *testing.T, p *Proxy, ext *domain.AccountExt, payload []byte) error {
+	t.Helper()
+	sel, err := p.sched.Select(10, domain.FormatOpenAIResponses, "gpt-4o")
+	require.NoError(t, err)
+	defer sel.HandleOrDetached().Release()
+	cred := domain.CredentialFromExt(ext)
+	prep, call, err := p.codexRequestPrep(context.Background(), sel, &cred, payload)
+	require.NoError(t, err)
+	resp, err := p.codex.StreamBodyCall(context.Background(), prep, sel.Egress, call, sel.CodexResponsesTransport)
+	require.NoError(t, err, "SDK StreamBody 只对**首帧前**的信封错误返回 error；帧内判死在 Body 读期")
+	defer func() { _ = resp.Body.Close() }()
+	_, readErr := io.Copy(io.Discard, resp.Body)
+	return readErr
+}
+
+// requireCodexAccountIneligible403 断言 SDK 把「带 `status:403` + 资格类码」的流内帧
+// 翻成 `*AccountDisabledError{StatusCode:403, Kind: AccountTerminalIneligible}`
+// （spec upstream-error-attribution §9 V3 的形状前提；A1 的上报判据 `IsFatal` 与
+// `err_logs` 的 4xx 归因都读这两个字段）。
+func requireCodexAccountIneligible403(t *testing.T, err error) {
+	t.Helper()
+	var disabled *codexsdk.AccountDisabledError
+	require.ErrorAs(t, err, &disabled, "带 status 的判死帧必须被 SDK 翻成 *AccountDisabledError；err=%v", err)
+	require.Equal(t, http.StatusForbidden, disabled.StatusCode, "status 原样进信封（err_logs 的 4xx 来源）")
+	require.Equal(t, codexsdk.AccountTerminalIneligible, disabled.Kind, "资格类判死（不是别的终止类别）")
 }
 
 // isPrewarmFrame 判定 SDK HTTP→WS 预热帧（response.create 且 generate:false）。

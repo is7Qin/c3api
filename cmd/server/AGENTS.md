@@ -48,7 +48,7 @@
 go build ./...
 go vet ./...
 go test ./internal/service/ -run TestProbe -count=1
-go test ./cmd/server/ -run 'TestSIWCWiring|TestCaptchaWiring|TestProbeWiring' -count=1
+go test ./cmd/server/ -run 'TestSIWCWiring|TestCaptchaWiring|TestProbeWiring|TestCodexFailureChainWiring' -count=1
 ```
 
 - **SIWC 登录适配器**：`SIWCLogin: sdkbridge.NewCodexSIWCLogin()` 与 `CodexLogin`/
@@ -59,3 +59,11 @@ go test ./cmd/server/ -run 'TestSIWCWiring|TestCaptchaWiring|TestProbeWiring' -c
 - **BPS 适配器**：在 billing 阶段构造一次（failure handler 的 repos/sched/latch/pub/log
   都已就绪），经 `codexDeps.bps` 复用给数据面与探测；`bpsProber` 也在 `wiring_billing.go`
   内，**不得使用 `defer`**（关停链测试统计该文件的 defer）。
+- **codex 失效链装配**（`wiring_codex.go`）：`FailureDeps` 里 `Invalidator: sched` +
+  `WarnGate: warnGate` 排在 `Latch` **之前**，且 `Latch` / `Publisher` 必须**相邻**
+  （Latch 在前）。这条顺序是契约而非风格：`internal/proxy` 的装配门
+  （`TestProductionWiresFailureFenceDeps`）按整包源码扫描相邻子串
+  `, Latch: latchStore, Publisher: schedGroupPub{pub}, }`，而 `wiring_billing.go` 的 BPS
+  handler 有同样形状的字面量——字段漂到 `Publisher` 之后、或两字段被拆散，那条门会由
+  BPS handler 继续满足（覆盖点静默漂走）。相邻性/序号由本包 `TestCodexFailureChainWiring`
+  负责（`litKeyIndex(depLit,"Publisher") == litKeyIndex(depLit,"Latch")+1`）。

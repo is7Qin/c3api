@@ -273,8 +273,11 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			}
 			// 流内错误载荷记账（spec-inband-error-truth §3-3）：每读到上行帧就调
 			// **同一个**判据；命中 ⇒ 置位（帧照旧 1:1 转发，不阻断——入站 WS 已升级，
-			// 没有换号机会，只改记账与账号健康）。**轮级清零**：长连接可承载多轮，
-			// 只在 response.completed 处清（与 usage 的"最后一帧覆盖"记账同向）。
+			// 没有换号机会，只改记账与账号健康）。**跨轮清零只在翻轮处**（下方
+			// `cur.roll` 分支，唯一机制，spec upstream-error-attribution §2 A3）：
+			// 终态帧（completed **或** incomplete）之后、翻轮之前的错误帧由 A2 的
+			// `!cur.completed()` 门覆盖——不采用它归因，但也不在这里清零，避免
+			// 两套清零机制并存。
 			// 位置必须在续接闸门之前：闸门命中会把帧塞进 contPending 后 continue，
 			// 放在闸门之后会漏掉被缓冲的错误帧。
 			// frameErr 同时作为业务计数排除条件：上游错误帧是失败信号，不是业务交付。
@@ -282,13 +285,10 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			if frameErr != nil {
 				upPayloadErr = frameErr
 			}
-			// 帧分类唯一一次（spec §4.10）：upPayloadErr 轮级清零 / 轮状态机 /
-			// 宿主工具计数三个消费者共享同一事实（旧实现每帧 3 次 scanKeyValue：
-			// isResponsesCompleted + isResponsesCreated + isResponsesItemDone）。
+			// 帧分类唯一一次（spec §4.10）：轮状态机 / 宿主工具计数两个消费者共享
+			// 同一事实（旧实现每帧 3 次 scanKeyValue：isResponsesCompleted +
+			// isResponsesCreated + isResponsesItemDone）。
 			kind := classifyResponsesData(f)
-			if upPayloadErr != nil && kind == respFrameCompleted {
-				upPayloadErr = nil
-			}
 			// 终态帧事实（§6.1 轮状态机）：只认分类器给出的精确类别。
 			//
 			// 曾经在这里加过一层 `bytes.Contains(f, completedTypeBytes)` 子串预筛，那是
@@ -328,6 +328,15 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 					p.settleRound(relayCtx, cur, sel, reqModel, groupID)
 				}
 			} else if cur.completed() && kind == respFrameCreated {
+				// 翻轮 = 旧轮一切记账的终结，**A2 的载荷同理**：roll 只会在本轮
+				// 终态（completed/incomplete）之后发生，所以此刻仍在位上的
+				// upPayloadErr 必是**上一轮**的陈旧载荷——新轮的归因只能由新轮
+				// 自己的载荷/关闭码决定，陈旧载荷不得跨轮（否则「incomplete →
+				// 错误帧 → created」之后的干净 1011 会被改判成 429）。
+				// 这是 `upPayloadErr` **唯一**的跨轮清零点（spec §2 A3）：终态帧处
+				// 不再清零，避免两套机制并存；终态帧之后到达的错误帧只由收尾时
+				// A2 的 `!cur.completed()` 门压制（不采用，但不清零）。
+				upPayloadErr = nil
 				cur.roll(time.Now())
 			}
 			// 宿主工具/图片计数（spec 2026-11-29 §4.3）：done 帧**逐帧累加**
@@ -477,11 +486,18 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	uc, ue, ce, pe := upClose, upErr, clientErr, pingErr
 	endMu.Unlock()
 	end, endErr := relayClassify(uc, ue, ce, pe, cur.completed())
-	// 收尾改判（spec-inband-error-truth §3-3）：上游"正常关闭"但本连接上见过
-	// 未清零的错误帧 ⇒ 失败。**两个都换**——正常关闭时 relayClassify 的 endErr 是
+	// 收尾改判（spec-inband-error-truth §3-3 + upstream-error-attribution §2 A2）：
+	// 上游"正常关闭"但本连接上见过未清零的错误帧 ⇒ 失败；上游**错误**关闭（1011
+	// 等）同办——流内载荷是上游对失败原因的明确表态，比关闭码更有信息量（429/4xx/
+	// 5xx 按既有码表归因）。**两个都换**——正常关闭时 relayClassify 的 endErr 是
 	// nil，只换 end 会让 wsCloseStatus(nil) 返 1011、客户端拿到虚构的内部错误码，
 	// 且 errors.AsType[*PayloadError](nil) 永不成立、"关闭码保持 1000"写不出来。
-	if end == relayEndUpstreamClosed && upPayloadErr != nil {
+	//
+	// `!cur.completed()` 是**已完成轮门**（A3，用户裁决）：本轮已到终态
+	// （completed/incomplete）之后到达的错误帧是轮外陈旧载荷，不得覆盖本轮归因
+	// （也就不会把已交付的一轮改成失败）。
+	if upPayloadErr != nil && !cur.completed() &&
+		(end == relayEndUpstreamClosed || end == relayEndUpstreamError) {
 		end, endErr = relayEndUpstreamError, upPayloadErr
 	}
 	p.relayWSPropagate(client, up, logCtx, sel, cur, groupID, reqModel, start, downstreamWriteFailed, end, endErr)
@@ -489,8 +505,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	return true, nil
 }
 
-// isResponsesCompleted 判定一帧是否是 response.completed（spec-inband-error-truth
-// 轮级清零用，6 行、零分配）。
+// isResponsesCompleted 判定一帧是否是 response.completed（6 行、零分配）。
 //
 // 生产热路径已改由 classifyResponsesData/classifyResponsesFrame 一次分类给出
 // （spec §4.10；本函数不再被生产代码调用），保留为**等价性 oracle** 与既有调用
@@ -500,8 +515,9 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 // "是终态帧**且**解析到 usage"——无 usage 的终态帧会返 false，挂它等于把清零条件
 // 收窄成"带 usage 的终态"。这里自己走 scanKeyValue 的两道守卫（ok/越界/首字节必须
 // 是引号），否则非字符串值时 data[start+1:end-1] 会越界。**本方向只管 completed**
-// （oracle 语义冻结）：`incomplete` 的清算口径是 usage 面（kind.usageTerminal），
-// 不是这个错误清零 oracle。
+// （oracle 语义冻结）：生产路径**不在任何帧分类处**清错误载荷（跨轮清零只在翻轮处
+// `cur.roll`，spec upstream-error-attribution §2 A3），故与这个只认 completed 的
+// oracle 无关。
 func isResponsesCompleted(data []byte) bool {
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
 	if !ok || start >= len(data) || data[start] != '"' {

@@ -67,14 +67,16 @@ type Codex struct {
 	// 一张显式的在飞表。
 	usageFlightMu sync.Mutex
 	usageFlights  map[usageFlightKey]*usageFlight
-	// warnGate 判死 WARN 的**实例级**限频表（spec siwc-expired-token-refresh §3.2.3）：
-	// 键 = account_id，值 = 上次 WARN 的 UnixNano，按账号 1/min。挂实例而不是包级
-	// （S8 纪律：不新增跨实例共享的可变包级状态，与 usageSem 同款）；只在判死路径
-	// （非热路径）读写，只 WARN、不加计数器、无锁分配，不跨实例。
-	warnGate sync.Map // map[int64]int64
-	// warnNow 限频表的时间源（构造期 = time.Now）：判死路径非热，测试按实例推进
-	// 时间而不是 sleep（门禁：不准用 sleep 掩盖竞态/限频）。
-	warnNow func() time.Time
+	// warnGate 日志面**限频门**（实例级、构造期注入；spec siwc-expired-token-refresh
+	// §3.2.3 + upstream-error-attribution B3）：按 `(account_id, reason)` 每窗口一条，
+	// reason 进键——`platform_generic_400`（判死观测）与 `dropped_*`（判决被丢弃）
+	// 是不同的事实，共用一个键会让先到的那条压掉另一条。
+	//
+	// 装配点（`cmd/server/wiring_codex.go`）把**同一个实例**也交给失效链
+	// （`FailureDeps.WarnGate`），于是两条路径共享同一份限频口径。nil = 空门
+	// （`Allow` 恒 true，不节流）；`NewCodex` 在未注入时默认构造一个实例级门，
+	// 因此既有未注入 Options 的调用点既不会 panic 也不会丢掉限频。
+	warnGate *WarnGate
 }
 
 // (SetTransport setter deleted by hygiene: transport is a construction-time
@@ -174,29 +176,26 @@ type codexEntry struct {
 	// 的身份写入（base_url/template_id/installation），内容既相同，资源归属就该按新
 	// K——故复用时**单调抬升**、从不回退（atomic：事件路径无表锁读它）。
 	srcRev atomic.Int64
-	// failureEpoch 构造**本条目**那版凭据时的判决代际 E（`AccountCredential.FailureEpoch`，
+	// failureEpoch **本条目**当前的判决代际 E（`AccountCredential.FailureEpoch`，
 	// 与凭据列同一次快照读）。
 	//
-	// **普通字段而非 atomic**（与紧邻的 srcRev 不同），理由是两者的并发形态不同：
-	//   - srcRev 会在**复用**路径上被后来的同签名请求单调抬升（clients.go 的
-	//     `old.srcRev.Store`）——那是对已发布条目的原地写，读者（事件回调、请求路径）
-	//     可能同时读，所以必须是 atomic。
-	//   - E 只有**一个写入点**：`ClientTable.Entry` 里新条目构造期一行
-	//     （`e.failureEpoch = sourceFailureEpoch`），发生在 `t.entries[accountID] = e`
-	//     之前、持表锁期间。条目一旦发布，E 就**只读**——复用路径刻意不更新它
-	//     （见下），也没有任何其它赋值。
+	// **atomic**（与紧邻的 srcRev 同纪律），因为读者与写者的并发形态相同：
+	//   - 写入是**复用**路径上对已发布条目的原地写（`clients.go` 的
+	//     `old.failureEpoch.Store`，条件 `sourceFailureEpoch > old.failureEpoch.Load()`）
+	//     ——recover 之后凭据内容没变（同签名）⇒ 条目复用，但判决环境已经换代；
+	//   - 读者是**凭据自身**的证据（Auth 判死回调，`codex.go` / `siwc_cred.go` 的
+	//     `WithOnAuthFatal`）与请求路径，可能在复用写入的同时读。
 	//
-	// 因此单写 + 发布前完成 + 发布后只读，构成普通的 happens-before（表锁是发布
-	// 屏障），不需要 atomic。若将来有人让复用路径也更新 E，必须先把它改成 atomic，
-	// 否则就是数据竞争。
+	// 语义是"该凭据内容上**观测到的最大** E"：同签名快照的 E 只可能来自 fail/recover，
+	// 内容既然相同，判决环境就该按新 E——故复用时**单调抬升**、从不回退。
+	// 不抬升的后果（本单 B2 的动因）：recover 之后仍复用旧条目 ⇒ Auth 回调带着
+	// recover 之前的旧 E 上报 ⇒ `FailAccountCAS` 的 E guard 恒假 ⇒ 该失效的账号
+	// 永远失效不了。
 	//
-	// **复用时为什么不更新 E**：判死回调要的是「这条活条目**此刻**的判决环境」。E 推进
-	// 只由 fail/recover 发生，而 recover 之后账号需重新选中、经由新的
-	// `ClientTable.Entry` 走新快照——那时若凭据内容没变（同签名）确实会复用旧条目并
-	// 保留旧 E。这条路的正确性由**持久化围栏**兜住：旧的 E 交给 FailAccountCAS 会
-	// 判 stale（fail-closed 的"该失效却没失效"方向被拒），而不会被误接受。快照侧
-	// 的 E 由 planKey 的 failureEpoch 维度保证会跟随推进（见 scheduler/static_key.go）。
-	failureEpoch int64
+	// **请求级证据不用它**：`Prepared.failureEpoch` 在准备时冻结，请求产生的判决
+	// （errors.As 补报、构造失败）用它，绝不回读条目当前值；只有凭据自身的证据读
+	// 条目当前值（`Load`）。
+	failureEpoch atomic.Int64
 	// owner 构造**本条目**那版凭据的稳定 owner（§3.2「凭据替换」的 ts 清空判据）。
 	// 它是条目的稳定字段：请求准备阶段（Prepare）从这里读，不再对请求里的凭据快照
 	// 重新散列——否则条目还没重建时，散列给出的是"更新的 owner + 旧的 auth"，owner
@@ -268,6 +267,11 @@ type Options struct {
 	// （codexWSConnCacheCapacity）。它只是**可测性**入口：上限是构造期参数，
 	// 而"空闲数不超过构造期上限"（G7）只有把小容量注入进去才能行为观测。
 	WSConnCache int
+	// WarnGate 日志面限频门（见 Codex.warnGate）。装配点必须传**同一个**实例给
+	// `FailureDeps.WarnGate`；nil ⇒ NewCodex 自建 `NewWarnGate(credentialWarnInterval,
+	// nil)`（实例级、无包级全局），保证未注入 Options 的既有调用点不 panic 且
+	// 限频行为不变。
+	WarnGate *WarnGate
 }
 
 // NewCodex 构造 codex 适配层。failure 为统一失效回调（适配层构造注册
@@ -283,13 +287,22 @@ func NewCodex(failure FailureHandler, egressPool *egress.Pool, clients *ClientTa
 		clients = NewClientTable()
 	}
 	wsCache := codexWSConnCacheCapacity
+	warnGate := (*WarnGate)(nil)
 	for _, o := range opts {
 		if o.WSConnCache > 0 {
 			wsCache = o.WSConnCache
 		}
+		if o.WarnGate != nil {
+			warnGate = o.WarnGate
+		}
+	}
+	if warnGate == nil {
+		// 未注入 ⇒ 实例级默认门（不新增包级可变状态）：判死 WARN 与丢弃 Warn 的
+		// 限频口径与生产一致，既有调用点不需要逐个改。
+		warnGate = NewWarnGate(credentialWarnInterval, nil)
 	}
 	return &Codex{
-		warnNow:       time.Now,
+		warnGate:      warnGate,
 		clients:       clients,
 		failure:       failure,
 		egress:        egressPool,
@@ -1288,6 +1301,9 @@ func (a *Codex) buildAuth(cred *domain.AccountCredential, e *codexEntry) (codexs
 	}
 	// 判死回调的**事件来源 K = 条目当前 K**（回调触发时才读，不捕获构造期的值）：
 	// 与轮转回写同一条规则——凭据自身的证据落在"这条活条目此刻被授权的那一代"上。
+	// **来源 E 同规则**（`e.failureEpoch.Load()`，B2）：recover 之后条目上的 E 被复用
+	// 路径单调抬升，回调必须读当前值，否则一个在 recover 之后才到达的凭据级终止会带着
+	// 旧 E 被 E guard 拒掉（R3 是这一口径的已知代价，用户已裁决）。
 	//
 	// 为什么必须用当前值（fail-open 的成因）：K 只在身份类字段变更时推进，凭据内容
 	// 可以不变 ⇒ 条目按签名复用、Auth 不重建 ⇒ 捕获的构造期 K 会永远停在旧代际。而
@@ -1301,7 +1317,7 @@ func (a *Codex) buildAuth(cred *domain.AccountCredential, e *codexEntry) (codexs
 		return codexsdk.PAT(cred.PATKey,
 			// 统一回调装配（与 OAuth 同源）：SDK 判死（PAT 401 致命体分类）→
 			// reportFatal 上报禁用（双源去重单次）
-			codexsdk.WithPATOnAuthFatal(func(fatal error) { a.reportFatal(e, e.srcRev.Load(), e.failureEpoch, fatal) }),
+			codexsdk.WithPATOnAuthFatal(func(fatal error) { a.reportFatal(e, e.srcRev.Load(), e.failureEpoch.Load(), fatal) }),
 			// 账号标识（DB 显式值——SDK 不派生；空 = 不发头，向后兼容）
 			codexsdk.WithPATAccountID(cred.CodexAccountID),
 		), nil
@@ -1315,7 +1331,7 @@ func (a *Codex) buildAuth(cred *domain.AccountCredential, e *codexEntry) (codexs
 	opts := []codexsdk.OAuthOption{
 		// 统一回调装配（§3）：SDK 判死（RT 判死码 / token 端点 401 / 账号
 		// 禁用 / AT 401 判死 / 回调连续失败）→ 双源去重单次上报
-		codexsdk.WithOnAuthFatal(func(fatal error) { a.reportFatal(e, e.srcRev.Load(), e.failureEpoch, fatal) }),
+		codexsdk.WithOnAuthFatal(func(fatal error) { a.reportFatal(e, e.srcRev.Load(), e.failureEpoch.Load(), fatal) }),
 		codexsdk.WithOnTokenRotated(func(at, rt string) { a.rotateWriteback(e, at, rt) }),
 	}
 	if atUsable(cred) {
@@ -1443,6 +1459,10 @@ func CredOwner(cred *domain.AccountCredential) [16]byte {
 //
 // 资源回收用 evictIfCurrent（锁内比较指针），同样是"只在仍是当前版本时生效"。
 //
+// **丢弃留痕**（B3）：CAS 去重败者（`dropped_duplicate`）与来源条目已被换掉
+// （`dropped_entry_superseded`）都会让这条判决**静默消失**——两条各留一条限频 Warn，
+// 控制流/返回值不变。
+//
 // 账号级禁用与单凭据撤销是两种事件：本函数处理后者（且只在来源版本仍当前时升级
 // 为账号级动作）；整账号不可用走 reportConfigFailure（同样带来源版本）。
 func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev, failureEpoch int64, fatal error, evict bool) {
@@ -1450,6 +1470,8 @@ func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev, failureEpoch int64,
 		return
 	}
 	if !e.reported.CompareAndSwap(false, true) {
+		// 同一条目的同一 fatal 已经上报过（回调路径与 errors.As 补报路径共享这个门）。
+		warnCredentialFailureDropped(a.log, a.warnGate, e.accountID, srcRev, failureEpoch, warnReasonDuplicate)
 		return
 	}
 	// 判死观测（spec siwc-expired-token-refresh §3.2.3）：CAS 胜者分支 = 判死路径
@@ -1457,7 +1479,11 @@ func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev, failureEpoch int64,
 	// 回调 / errors.As 补报 / WS 判死帧），判据按 Kind 枚举分流——401、RT 判死、
 	// 回调投递失败都不带 platform_generic_400 trigger。
 	a.warnPlatformGenericRevoked(e, fatal)
-	if a.clients.isCurrent(e) && a.failure != nil {
+	if !a.clients.isCurrent(e) {
+		// 来源条目已被换掉：这条事件属于旧版本，不发账号级动作。留痕而不是静默
+		// ——否则"判决为什么没落地"在日志里完全不可见。
+		warnCredentialFailureDropped(a.log, a.warnGate, e.accountID, srcRev, failureEpoch, warnReasonEntrySuperseded)
+	} else if a.failure != nil {
 		a.failure(CredentialFailure{AccountID: e.accountID, SourceRevision: srcRev, SourceFailureEpoch: failureEpoch, Cause: fatal})
 	}
 	if evict {
@@ -1486,8 +1512,9 @@ const (
 // null）、`refresh_attempted`、`expiry_unknown`、`trigger`。**不打**凭据/令牌
 // 文本、不打上游体（`Raw` 只走 err_logs 的 `rawJSONer` 渠道）。
 //
-// 限频按账号 1/min（实例级表，见 Codex.warnGate）：判死是终态，同账号重复上报
-// 没有新信息；不同账号各自计数。
+// 限频按账号 1/min（`WarnGate`，键 = `(account_id, platform_generic_400)`）：判死是
+// 终态，同账号重复上报没有新信息；不同账号各自计数，且与 `dropped_*` 的键互不干扰
+// （reason 进键）。
 func (a *Codex) warnPlatformGenericRevoked(e *codexEntry, fatal error) {
 	if a == nil || a.log == nil || e == nil || fatal == nil {
 		return
@@ -1496,7 +1523,7 @@ func (a *Codex) warnPlatformGenericRevoked(e *codexEntry, fatal error) {
 	if !errors.As(fatal, &revoked) || revoked == nil || revoked.Kind != codexsdk.PlatformGenericBadRequest {
 		return
 	}
-	if !a.credentialWarnAllowed(e.accountID) {
+	if !a.warnGate.Allow(e.accountID, platformGeneric400Trigger) {
 		return
 	}
 	expiresAt := e.expiresAt.Load()
@@ -1507,23 +1534,6 @@ func (a *Codex) warnPlatformGenericRevoked(e *codexEntry, fatal error) {
 		logx.Bool("refresh_attempted", revoked.RefreshAttempted),
 		logx.Bool("expiry_unknown", expiresAt == nil || expiresAt.IsZero()),
 		logx.String("trigger", platformGeneric400Trigger))
-}
-
-// credentialWarnAllowed 判死 WARN 的按账号限频门（1/min）。时间源走
-// `warnNow`（构造期 = time.Now；测试按实例推进时间，不用 sleep）。
-func (a *Codex) credentialWarnAllowed(accountID int64) bool {
-	now := time.Now
-	if a.warnNow != nil {
-		now = a.warnNow
-	}
-	ts := now().UnixNano()
-	if last, ok := a.warnGate.Load(accountID); ok {
-		if ts-last.(int64) < int64(credentialWarnInterval) {
-			return false
-		}
-	}
-	a.warnGate.Store(accountID, ts)
-	return true
 }
 
 // reportConfigFailure 构造失败的上报（如 oauth 缺 refresh_token）：这是**来源
@@ -1542,7 +1552,11 @@ func (a *Codex) reportConfigFailure(cred *domain.AccountCredential, fatal error)
 	}
 	sig := credSig(cred)
 	if supersededBy(a.clients.Get(cred.AccountID), cred.IdentityRevision, sig) {
-		return // 陈旧凭据快照的构造失败：当前条目保留，错误照常上抛给调用方
+		// 陈旧凭据快照的构造失败：当前条目保留，错误照常上抛给调用方——留一条
+		// 限频 Warn 让"这条判决被版本门丢掉"在日志里可见。
+		warnCredentialFailureDropped(a.log, a.warnGate, cred.AccountID,
+			cred.IdentityRevision, cred.FailureEpoch, warnReasonEntrySuperseded)
+		return
 	}
 	if a.failure != nil {
 		a.failure(CredentialFailure{AccountID: cred.AccountID, SourceRevision: cred.IdentityRevision, SourceFailureEpoch: cred.FailureEpoch, Cause: fatal})
@@ -1559,6 +1573,10 @@ func (a *Codex) reportConfigFailure(cred *domain.AccountCredential, fatal error)
 //   - SDK 判死回调（凭据自身的证据）取**条目当前** K——见 buildAuth；
 //   - errors.As 补报（请求级证据）取**请求句柄冻结**的 K（`Prepared.srcRev` 或凭据
 //     快照的版本），请求可能被旧出口/旧配置污染，不得升格成新身份的判决。
+//
+// failureEpoch 的取法**与之同构**（B2）：条目级回调读 `e.failureEpoch.Load()`，
+// 请求级证据读 `Prepared.failureEpoch`（准备时冻结）。形参因此仍是 int64——本函数
+// 只接受"已经取好的快照值"，不自己决定读哪一份。
 func (a *Codex) reportFatal(e *codexEntry, srcRev, failureEpoch int64, fatal error) {
 	a.reportCredentialEvent(e, srcRev, failureEpoch, fatal, true)
 }
@@ -1595,7 +1613,11 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 		return // 防御：无来源/无错误不上报
 	}
 	if !a.clients.isCurrent(e) {
-		return // 旧版本的判死帧：不毒化当前 Auth、不升级为账号级事件
+		// 旧版本的判死帧：不毒化当前 Auth、不升级为账号级事件。留痕（限频）而不是
+		// 静默——这条帧承载的是一次真实的判死观测。
+		warnCredentialFailureDropped(a.log, a.warnGate, e.accountID,
+			p.srcRev, p.failureEpoch, warnReasonEntrySuperseded)
+		return
 	}
 	// 跨代证据：照常以**请求自己的** K 上报（存储围栏会把它判成陈旧，fail-closed），
 	// 但**不毒化**共享 Auth——它是条目级动作，只属于当前那一代。随后摘掉这条条目，

@@ -54,8 +54,10 @@ func siwcTestCred() *domain.AccountCredential {
 
 // newSIWCEntry 构造一个只带签名的条目（不取表锁）：测试离线驱动 buildAuth。
 func newSIWCEntry(cred *domain.AccountCredential) *codexEntry {
-	e := &codexEntry{accountID: cred.AccountID, sig: credSig(cred), failureEpoch: cred.FailureEpoch}
+	e := &codexEntry{accountID: cred.AccountID, sig: credSig(cred)}
 	e.srcRev.Store(cred.IdentityRevision)
+	// E 是 atomic.Int64（B2：复用路径会单调抬升它）：条目字面量不再能直接赋值。
+	e.failureEpoch.Store(cred.FailureEpoch)
 	return e
 }
 

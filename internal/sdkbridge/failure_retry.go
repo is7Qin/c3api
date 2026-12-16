@@ -267,10 +267,15 @@ func handleRetryOnce(ctx context.Context, task failureRetryTask) bool {
 	}
 	// 围栏维度是 K（身份代际）：失效判决只在"身份未被授权变更"时仍有效。这里只是
 	// 早退优化——E 维度的权威判据在 FailAccountCAS 的 guard 里，且必须用**冻结**值。
+	//
+	// 丢弃留痕（B3）：K 不等 = 这条重试判决属于旧身份，静默 return 会让"判决为什么
+	// 没落库"完全不可见——留一条限频 Warn（控制流/返回值不变）。
 	if acct.IdentityRevision != task.identityRevision {
 		if acct.IdentityRevision > task.identityRevision && task.deps.Latch != nil {
 			task.deps.Latch.Clear(task.accountID)
 		}
+		warnCredentialFailureDropped(task.deps.Log, task.deps.WarnGate, task.accountID,
+			task.identityRevision, task.failureEpoch, warnReasonStaleRetry)
 		return false
 	}
 	err = cs.FailAccountCAS(ctx, task.accountID, task.identityRevision, task.failureEpoch, task.source, time.Now(), task.reason)

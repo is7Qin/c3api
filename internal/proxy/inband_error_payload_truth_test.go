@@ -604,7 +604,13 @@ func TestInbandS6InboundWSErrorFrameIs5xx(t *testing.T) {
 	}
 }
 
-// --- T-turnreset / T-turnreset2：轮级清零（只在 completed 处清） ---
+// --- T-turnreset / T-turnreset2：轮级载荷不跨轮生效 ---
+//
+// 口径演化（spec upstream-error-attribution §2 A3，r7）：轮级清零**只剩翻轮处**
+// （`cur.roll`）；终态帧处已不清零。终态（completed|incomplete）之后到达的错误帧
+// 由 A2 的 `!cur.completed()` 门压制——**不采用**它归因（本组用例的观感因此不变），
+// 但它会一直在位到翻轮为止。轮终态口径不变，仍是 `respFrameKind.usageTerminal()`
+// （completed **或** incomplete）。
 
 func TestInbandTurnResetOnCompleted(t *testing.T) {
 	testHealthSink.reset()
@@ -630,13 +636,21 @@ func TestInbandTurnResetOnCompleted(t *testing.T) {
 	require.Equal(t, domain.ErrNone, rows[0].ErrorType)
 
 	p.sched.FlushRules()
-	require.Empty(t, hr.statesFor(t, 1), "清零后不得冷却健康账号")
+	// 回归钉，**不是**鉴别面：本组用例的最终观感由两个门的**合取**决定——① A2 的
+	// `!cur.completed()` 门（陈旧载荷不改判 ⇒ 走上游关闭成功分支）；② `reportWSOutcome`
+	// 里 `rd.completed() && ResultFailed ⇒ health=nil` 的已完成轮门（防御性冗余，见
+	// internal/proxy/AGENTS.md）。删掉任一条，这里仍为空（另一条接住），故**单看本条
+	// 无法区分**是哪一层在生效；V7 ①② 的鉴别面在上游关闭传播（`closeCodeN`/`closeNow`），
+	// 见 `ws_error_payload_attribution_test.go` 的 completed-round-gate helper。
+	require.Empty(t, hr.statesFor(t, 1),
+		"终态轮之后的错误帧不采用归因 ⇒ 不得冷却健康账号（A2 的 `!cur.completed()` 门）")
 }
 
 func TestInbandTurnResetRequiresCompleted(t *testing.T) {
 	testHealthSink.reset()
 	hr := newHealthReadback(t)
-	// 错误帧 → **非 completed** 帧 → 1000：清零不得挂到任意上行帧。
+	// 错误帧 → **非终态**帧 → 1000：本轮未终态 ⇒ A2 的 `!cur.completed()` 门不生效，
+	// 载荷照旧归因（清零只发生在翻轮处，不是任意上行帧）。
 	up, _ := fakeResponsesWSScript(t,
 		`{"type":"error","code":"invalid_request_error","message":"x"}`,
 		`{"type":"response.output_item.done","item":{"type":"message"}}`)
@@ -650,15 +664,15 @@ func TestInbandTurnResetRequiresCompleted(t *testing.T) {
 
 	rows := drainLogs(t, p, store)
 	require.Equal(t, logTracks{usage: 1, errs: 1, abort: 0}, inbandTracks(rows),
-		"非 completed 帧不清零 ⇒ 仍记失败（5xx）+ 冷却；rows=%+v", rows)
+		"非终态轮 ⇒ 载荷照旧生效 ⇒ 仍记失败（5xx）+ 冷却；rows=%+v", rows)
 	require.Equal(t, domain.Err5xx, rows[0].ErrorType,
-		"轮级未清零 ⇒ 错误载荷仍归因为 5xx（不是 abort）")
+		"本轮未终态 ⇒ 错误载荷照旧归因为 5xx（不是 abort）")
 
 	p.sched.FlushRules()
 	states := hr.statesFor(t, 1)
 	require.Len(t, states, 1)
 	for _, st := range states {
-		require.Equal(t, scheduler.StateOPEN, st, "非 completed 帧不清零 ⇒ 仍冷却")
+		require.Equal(t, scheduler.StateOPEN, st, "非终态轮 ⇒ 载荷照旧生效 ⇒ 仍冷却")
 	}
 }
 
@@ -687,12 +701,13 @@ func gjsonString(body []byte, path string) string {
 	return ""
 }
 
-// --- isResponsesCompleted 单测（轮级清零判据；api 面见 ws_relay.go） ---
+// --- isResponsesCompleted 单测（等价性 oracle；生产路径已不在帧分类处清零，见 ws_relay.go） ---
 
 func TestIsResponsesCompleted(t *testing.T) {
 	// 无 usage 的 completed 必须 true：这正是不能复用 `responsesTerminalUsage`
 	// （ok = "是终态帧（completed|incomplete）**且**解析到 usage"）的理由——
-	// 轮级清零问的是「这一轮结束了吗」，与用量的存在性无关。
+	// 轮级清零问的是「这一轮结束了吗」，与用量的存在性无关（生产路径已不在帧分类处
+	// 清零，本函数只作等价性 oracle）。
 	require.True(t, isResponsesCompleted([]byte(`{"type":"response.completed","response":{"id":"r"}}`)),
 		"无 usage 的 completed 也是完成帧")
 	require.False(t, isResponsesCompleted(

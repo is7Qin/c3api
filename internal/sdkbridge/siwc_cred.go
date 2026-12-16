@@ -107,7 +107,7 @@ func (a *Codex) buildSIWCAuth(cred *domain.AccountCredential, e *codexEntry) (co
 	opts := []codexsdk.OAuthOption{
 		// 判死：与 codex 同一条回调（双源去重、来源 K = 条目当前 K）。
 		codexsdk.WithOnAuthFatal(func(fatal error) {
-			a.reportFatal(e, e.srcRev.Load(), e.failureEpoch, fatal)
+			a.reportFatal(e, e.srcRev.Load(), e.failureEpoch.Load(), fatal)
 		}),
 		// expiry：只写条目槽（上游未下发 expires_in 时 SDK 根本不调用本回调，因此
 		// 槽不会被零值覆盖）。
