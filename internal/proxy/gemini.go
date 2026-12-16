@@ -5,6 +5,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -168,8 +169,7 @@ func geminiStreamInterval(interval time.Duration, array bool) time.Duration {
 
 // geminiFrameWriter gemini 客户端帧的**唯一**编码点（spec §5.4）：
 //
-//   - `?alt=sse`：每帧一行 `data: <json>` + 空行（不加 `event:` 行——Gemini 的
-//     流没有事件名）；
+//   - `?alt=sse`：每个逻辑行带 `data: ` 前缀，帧末一个空行（无事件名）；
 //   - 缺省（官方 JSON 数组模式）：首帧前 `[`、帧间 `,`、末尾 `]`，**无** `: keepalive`
 //     注释帧（会破坏 JSON），Content-Type 由调用方设 `application/json`。
 //
@@ -201,10 +201,18 @@ func writeClientStreamHeaders(w http.ResponseWriter, r *http.Request, gw *gemini
 	return interval
 }
 
-// sseFrame `data: <obj>\n\n`（Gemini 的流无 event 名）。
+// sserelay 把多个 data 行合成 LF；写回 SSE 时空行也必须有前缀，否则会提前结束事件。
 func (g *geminiFrameWriter) sseFrame(obj []byte) []byte {
-	out := make([]byte, 0, len(obj)+8)
-	out = append(out, "data: "...)
+	const prefix = "data: "
+	breaks := bytes.Count(obj, []byte{'\n'})
+	out := make([]byte, 0, len(obj)+(breaks+1)*len(prefix)+2)
+	out = append(out, prefix...)
+	for range breaks {
+		end := bytes.IndexByte(obj, '\n') + 1
+		out = append(out, obj[:end]...)
+		out = append(out, prefix...)
+		obj = obj[end:]
+	}
 	out = append(out, obj...)
 	return append(out, '\n', '\n')
 }

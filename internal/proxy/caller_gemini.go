@@ -453,7 +453,7 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 
 	// failover 骨架（spec backlog-cleanup-2 §4 S1.2）：precheck=false ——
 	// countTokens **零用量零计费**，缺价预检在这里只会把「模型没配价」变成一次
-	// 与上游无关的 402（先例 `forward_search.go` 同款）。
+	// 与上游无关的 402。
 	//
 	// `attemptState` **必须**带 format：gemini 信封与 `writeGatewayTypeError`
 	// 完全靠 `st.format` 分派（`errors_envelope.go:88-89`、`pipeline.go` 的 4xx

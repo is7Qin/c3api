@@ -253,6 +253,30 @@ func TestGeminiNativeStreamArrayEncoding(t *testing.T) {
 	require.Equal(t, int64(6), store.logs[0].OutputTokens)
 }
 
+func TestGeminiNativeStreamMultilineEvent(t *testing.T) {
+	const data = "{\n  \"a\":1,\n\n  \"b\":2\n}"
+	const event = "data: {\ndata:   \"a\":1,\ndata: \ndata:   \"b\":2\ndata: }\n\n"
+	const next = "data: {\"c\":3}\n\n"
+	for _, tc := range []struct{ name, query, first, want string }{
+		{"sse_lf", "?alt=sse", event, event + next},
+		{"sse_crlf", "?alt=sse", strings.ReplaceAll(event, "\n", "\r\n"), event + next},
+		{"array", "", event, "[" + data + `,{"c":3}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := rawSSEUpstream(t, tc.first, next)
+			p := geminiNativeProxy(t, up.URL, nil)
+			rec := httptest.NewRecorder()
+			AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:streamGenerateContent"+tc.query, geminiBody))
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, tc.want, rec.Body.String())
+		})
+	}
+	var gw geminiFrameWriter
+	require.Equal(t, event, string(gw.frame([]byte(data))))
+	require.Equal(t, event, string(gw.close([]byte(data))))
+	require.Equal(t, event, string(gw.errFrame([]byte(data))))
+}
+
 func TestGeminiNativeStreamComments(t *testing.T) {
 	const comments = ": ping\n\n: keepalive\n\n"
 	const first = `{"a": 1}`
