@@ -696,16 +696,32 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   本仓唯一的手写 400，因为 `httpface` 是叶子包、不能 import service）。上限来自运行时设置
   `subscription.report_max_days`（缺省 365，脏值托底 Min=1；**禁复用 `StatsDaysError`**——
   那是另一个端点的机读契约）。
+- **上限的业务上界 = 36500 天**（`subscriptionReportMaxWindowDays`，100 年），在读取设置
+  后、窗口判断前夹一次：窗口判定用 `time.Duration(maxDays)*24*time.Hour`，而 time.Duration
+  是 int64 纳秒 ⇒ **~106752 天起回绕成负数**（任意窗口都会被判成超限，`max_days` 还会是
+  回绕值）。注册表只约束 HTTP 写入（Min 1、无 Max），库里的脏值仍可能极大；夹上界后
+  `window.max_days` 与 400 体里的 `max_days` 都是**生效值**（例：库里 200000 ⇒ 回显
+  36500，36501 天窗口 ⇒ 400 + `max_days:36500`）。**不要**把上界挪到 handler 或 httpface。
 - **`as_of` 恒 now**（MRR / 生命周期是时点量，与窗口 `to` 独立）；`s.statsClock()` 是唯一
   时钟源（测试注入固定时钟）。`window.from/to` 回显**实际生效**的窗口。
 - **六组口径**：现金流按付款时点日桶 / MRR 取未收口周期价（`mrrX10000` + `math/big.Int`：
   `months ⇒ price×120000/count`、`days ⇒ price×304375/count`，四舍五入 `(a + count/2)/count`，
   最后 ÷10⁴ 得「单位」；price 上界 1e16 ⇒ `×120000` 溢出 int64，**禁止**换 float64）/
   套餐分布含未收口周期 / 授信使用率**只统计已收口周期**且分母已含 proration 折算（**禁止
-  再乘**，分子负值按 0）/ 收口原因三组固定、升级组 granted 与 charged **分列** /
+  再乘**）/ 收口原因三组固定、升级组 granted 与 charged **分列** /
   活跃终止的终止数与期初分母是**近似**（`approximate` 恒 true）。
-  ⚠ months 与 days 的归一因子按 spec 逐字实现（两者对"月"的归一不同，跨周期类型的绝对值
-  不可直接比较）——改公式是 spec 级裁决，不是实现期自由。
+  ⚠ **MRR 的 months/days 档是两种口径，两者不可相加对账**：`months` 档乘的是 12 个月
+  （年化口径），`days` 档乘的是 30.4375 天/月（月化口径）⇒ 同一个价格在两种周期条款下
+  得到的 MRR 绝对值本就不同。这是 **spec 冻结的公式**（评审 A 已升级为裁决：不改公式），
+  实现逐字照抄并由单测钉住；报表把两个档的 MRR 相加只是"按各自口径折算后求和"，不是
+  可对账的收入总额。改公式是 spec 级裁决，不是实现期自由。
+- **授信使用率的分子是「先累加再相减」**：`分母 = Σ granted_amount`、
+  `分子 = max(Σ granted_amount − Σ unused_amount, 0)`（`subscriptionUsedAmount`），**不是**
+  逐 plan 行夹零后相加。逐 plan 列（`credit_usage.plans[].used_usd`）仍按行夹零 ⇒ **异常行
+  （`unused > granted`，只可能来自数据异常）存在时，总量与 Σ 逐 plan 已用会不一致**（总量
+  把该行的负值净额化，逐 plan 显示 0）。这是有意的两级语义：单元行夹零保护单行读数，
+  总量守恒保证卡片读数与分母同口径。**不要**为了"表格相加等于合计"把总量改回逐行夹零——
+  那会让异常行的负值被静默丢弃（评审 A `Info` 项）。
 - **`disclaimer` 恒四条**（服务端英文文案，前端原样渲染——单一事实源；它是报表读数的解释
   条件，不是可翻译的界面文案）。
 - **金额一律「单位」上抛**（int64），USD 换算只在 handler（`httpface.UnitsToUSD`）；

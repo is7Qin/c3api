@@ -17,7 +17,8 @@ package service
 //  3. **套餐分布**：`subscription_cycles` 按 `plan_id` + `period_end ∈ [from,to)`
 //     计数与 $\Sigma granted$（含未收口周期：问的是"这一窗卖出了什么"）。
 //  4. **授信使用率**：分母 = $\Sigma granted\_amount$（**已含 proration 折算，禁止
-//     再乘一次**）；分子 = 分母 − $\Sigma unused\_amount$（收口快照）。**只统计已收口
+//     再乘一次**）；分子 = $\max(\Sigma granted\_amount - \Sigma unused\_amount, 0)$
+//     （收口快照；**先累加两个总和再相减**，不是逐 plan 夹零后相加）。**只统计已收口
 //     周期**——未收口周期的 `unused_amount` 恒为 0，计入会把使用率假报成 100%。
 //  5. **未用/吊销/升级折抵**：按 `close_reason` 分组；`upgrade` 组把 `granted` 与
 //     `charged` **分列**（两者不等是折算/折抵的正常结果）。
@@ -88,6 +89,14 @@ const (
 	// subscriptionReportMinMaxDays 上限的托底（注册表 Min=1：库里的脏值不得把窗口
 	// 判成"永远 400"——照 sweep 的 `minSubscriptionSweepIntervalSeconds` 同款纪律）。
 	subscriptionReportMinMaxDays = 1
+	// subscriptionReportMaxWindowDays 上限的**业务上界**（36500 天 = 100 年）。
+	//
+	// 为什么需要它：窗口判定用 `time.Duration(maxDays) * 24 * time.Hour`，而
+	// time.Duration 是 int64 纳秒 ⇒ 约 106752 天起回绕成负数（`effTo.Sub(effFrom)
+	// > 负数` 恒真 ⇒ 任意窗口都被判成超限，且 `ReportWindowError.MaxDays` 会是那个
+	// 回绕值）。注册表只约束 HTTP 写入（Min 1，无 Max），库里的脏值仍可能极大 ⇒
+	// 在读取后夹一次上界（100 年已远大于任何真实运营窗口）。
+	subscriptionReportMaxWindowDays = 36500
 
 	// subscriptionMRRMonthsFactor months 周期的 MRR×10⁴ 归一因子（12 × 10⁴）。
 	subscriptionMRRMonthsFactor int64 = 120000
@@ -278,16 +287,20 @@ func (s *Service) GetSubscriptionReport(ctx context.Context, from, to *time.Time
 //
 // 脏值（<= 0）托底到注册表 Min=1：与 sweep 的动态间隔同款——注册表的 Min 只拦 HTTP
 // 写入，库里若有更小的历史脏值，不能让报表永远 400。
+//
+// 上界夹到 `subscriptionReportMaxWindowDays`（36500 天）：`time.Duration` 在
+// ~106752 天处回绕，脏值（例如 200000）会让窗口判定失真。夹在**读取之后、窗口判断
+// 之前**，因此响应回显的 `window.max_days` 与 400 体里的 `max_days` 都是生效值
+// （36500），前端据此收敛选择器。
 func (s *Service) subscriptionReportMaxDays() int {
 	days := s.settingIntOr(domain.SettingSubscriptionReportMaxDays, subscriptionReportFallbackMaxDays)
 	if days < subscriptionReportMinMaxDays {
-		return subscriptionReportMinMaxDays
+		days = subscriptionReportMinMaxDays
 	}
-	if days > math.MaxInt32 {
-		// 只有脏值才可能到这里；上限过大等于没有上限（窗口跨度本身受 time.Duration
-		// 约束），夹到 int32 只是为了避免 int 溢出。
-		return math.MaxInt32
+	if days > subscriptionReportMaxWindowDays {
+		days = subscriptionReportMaxWindowDays
 	}
+	// 到这里 days ∈ [1, 36500]：int 的宽度（哪怕 32 位）都装得下。
 	return int(days)
 }
 
@@ -297,6 +310,9 @@ func (s *Service) subscriptionReportMaxDays() int {
 //     但缺省值同样被夹到上限内——照 K17）；
 //   - `to` 必须**严格**晚于 `from`（相等也拒绝：空窗口没有口径意义）；
 //   - 跨度上限 `maxDays × 24h`（UTC 无夏令时，`AddDate(0,0,-days)` 与 24h 等价）；
+//     `maxDays` 已由 `subscriptionReportMaxDays` 夹到
+//     `[subscriptionReportMinMaxDays, subscriptionReportMaxWindowDays]` ⇒ 这里的
+//     `time.Duration` 乘法不存在回绕（int64 纳秒在 ~106752 天处溢出）；
 //   - 超限 ⇒ `*ReportWindowError`（handler 手写 400 + `max_days`）。
 func subscriptionReportWindow(from, to *time.Time, now time.Time, maxDays int) (time.Time, time.Time, error) {
 	effTo := now
@@ -449,20 +465,23 @@ func subscriptionMRRUnits(x *big.Int) int64 {
 // subscriptionCreditUsage 授信使用率段（推断口径）：
 //
 //	分母 = Σ granted_amount（已含 proration 折算）
-//	分子 = 分母 − Σ unused_amount（收口快照；负数按 0 处理——unused > granted 只可能是
-//	       数据异常，负的"已用"没有语义）
+//	分子 = max(Σ granted_amount − Σ unused_amount, 0)（收口快照；负数按 0 处理——
+//	       unused > granted 只可能是数据异常，负的"已用"没有语义）
 //	ratio_bp = 分母 > 0 ? 分子×10000/分母 : 0
+//
+// ⚠ 分子是**先累加两个总量再相减**，不是逐 plan 的 `granted−unused` 再相加：逐行
+// 夹零会把某一行异常的负值丢掉，使总量与"Σ granted − Σ unused"这个口径不一致
+// （逐 plan 列仍按行夹零，见下方 `plans`——两列口径不同是**有意的**：单元行夹零
+// 保护单行读数，总量守恒保护卡片读数；差异只在数据异常时出现，已在 AGENTS.md 记录）。
 func subscriptionCreditUsage(facts *repository.SubscriptionReportFacts) SubscriptionReportCreditUsage {
 	out := SubscriptionReportCreditUsage{Plans: make([]SubscriptionReportCreditPlan, 0, len(facts.CreditUsage))}
+	var totalUnused int64
 	for _, row := range facts.CreditUsage {
 		out.Granted = saturatingAddInt64(out.Granted, row.Granted)
-	}
-	for _, row := range facts.CreditUsage {
-		used := row.Granted - row.Unused
-		if used < 0 {
-			used = 0
-		}
-		out.Used = saturatingAddInt64(out.Used, used)
+		totalUnused = saturatingAddInt64(totalUnused, row.Unused)
+		// 逐 plan 行的"已用"保留行级夹零（单行读数；unused > granted 是异常行，
+		// 负金额没有语义）。总量在循环后按两个总和重算。
+		used := subscriptionUsedAmount(row.Granted, row.Unused)
 		out.Plans = append(out.Plans, SubscriptionReportCreditPlan{
 			PlanID:  row.PlanID,
 			Name:    subscriptionPlanName(row.PlanID, row.Name),
@@ -471,8 +490,20 @@ func subscriptionCreditUsage(facts *repository.SubscriptionReportFacts) Subscrip
 			RatioBP: subscriptionRatioBP(used, row.Granted),
 		})
 	}
+	out.Used = subscriptionUsedAmount(out.Granted, totalUnused)
 	out.RatioBP = subscriptionRatioBP(out.Used, out.Granted)
 	return out
+}
+
+// subscriptionUsedAmount 已用量 = `max(granted − unused, 0)`（负金额没有语义）。
+//
+// 两个入参都是非负的聚合量 ⇒ `unused >= granted` 时返回 0，否则差值为正、不会溢出
+// int64（两侧都在 int64 上界之内，差值只会更小）。
+func subscriptionUsedAmount(granted, unused int64) int64 {
+	if unused >= granted {
+		return 0
+	}
+	return granted - unused
 }
 
 // subscriptionCloseReasons 收口原因段：三个原因固定存在（缺数据 = 零值）。

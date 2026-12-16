@@ -162,6 +162,44 @@ func TestSubscriptionReportWindow(t *testing.T) {
 		require.True(t, errors.Is(err, ErrInvalidInput), "倒序窗口同样是 400")
 	})
 
+	t.Run("上限脏值（200000 天）被业务上界夹到 36500：缺省 30 天不 400", func(t *testing.T) {
+		// 注册表只约束 HTTP 写入（Min 1，无 Max）⇒ 库里的脏值可能极大。
+		// 没有上界时 `time.Duration(maxDays)*24*time.Hour` 在 ~106752 天处回绕成
+		// 负数，窗口判定随之失真（任意窗口都被判成超限）。
+		svc, _ := newSubReportService(t, 200000, nil)
+		require.Equal(t, 36500, svc.subscriptionReportMaxDays(), "读取后必须夹到业务上界")
+		rep, err := svc.GetSubscriptionReport(ctx, nil, nil)
+		require.NoError(t, err, "缺省请求（30 天）绝不 400")
+		require.Equal(t, subReportFixedNow.AddDate(0, 0, -subscriptionReportDefaultDays), rep.Window.From)
+		require.Equal(t, subscriptionReportMaxWindowDays, rep.Window.MaxDays, "回显的是生效上限，不是库里的脏值")
+	})
+
+	t.Run("上界 +1 天（36501）⇒ ReportWindowError 且 max_days=36500", func(t *testing.T) {
+		svc, _ := newSubReportService(t, 200000, nil)
+		from := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+		to := from.AddDate(0, 0, subscriptionReportMaxWindowDays+1)
+		_, err := svc.GetSubscriptionReport(ctx, &from, &to)
+		require.Error(t, err)
+		var werr *ReportWindowError
+		require.True(t, errors.As(err, &werr), "超上界必须落成可映射 400 的类型化错误")
+		require.Equal(t, subscriptionReportMaxWindowDays, werr.MaxDays,
+			"错误体里的上限是**生效值**（36500），前端据此收敛选择器")
+	})
+
+	t.Run("上界本身（36500 天）恰等 ⇒ 通过", func(t *testing.T) {
+		svc, _ := newSubReportService(t, 200000, nil)
+		from := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+		to := from.AddDate(0, 0, subscriptionReportMaxWindowDays)
+		rep, err := svc.GetSubscriptionReport(ctx, &from, &to)
+		require.NoError(t, err, "恰等上界是合法的最大窗口")
+		require.Equal(t, subscriptionReportMaxWindowDays, rep.Window.MaxDays)
+	})
+
+	t.Run("上界以下的自定义上限不受影响（90 天）", func(t *testing.T) {
+		svc, _ := newSubReportService(t, 90, nil)
+		require.Equal(t, 90, svc.subscriptionReportMaxDays(), "正常范围内的设置原样生效")
+	})
+
 	t.Run("自定义上限生效（运行时设置，不写死 365）", func(t *testing.T) {
 		svc, _ := newSubReportService(t, 90, nil)
 		from, to := at("2026-09-01T00:00:00Z"), at("2026-10-01T00:00:00Z")
@@ -274,7 +312,8 @@ func TestSubscriptionReportMRR(t *testing.T) {
 }
 
 // TestSubscriptionReportCreditUsage 使用率的推断口径：分母 = Σgranted（已折算），
-// 分子 = 分母 − Σunused；分母 0 ⇒ 0；unused > granted 按 0 处理（负数没有语义）。
+// 分子 = **max(Σgranted − Σunused, 0)**（先累加两个总和再相减）；分母 0 ⇒ 0；
+// 逐 plan 列的"已用"仍按行夹零（unused > granted 的异常行显示 0）。
 func TestSubscriptionReportCreditUsage(t *testing.T) {
 	ctx := context.Background()
 	const u = domain.MoneyUnitsPerUSD
@@ -287,23 +326,42 @@ func TestSubscriptionReportCreditUsage(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, int64(1000*u), rep.CreditUsage.Granted, "分母 = Σgranted（已含 proration 折算，不再乘）")
-	require.Equal(t, int64(800*u), rep.CreditUsage.Used, "分子 = 分母 − Σunused")
+	require.Equal(t, int64(800*u), rep.CreditUsage.Used, "分子 = Σgranted − Σunused")
 	require.Equal(t, 8000, rep.CreditUsage.RatioBP, "800/1000 = 8000 bp")
 	require.Len(t, rep.CreditUsage.Plans, 2)
 	require.Equal(t, 8000, rep.CreditUsage.Plans[0].RatioBP)
 	require.Equal(t, "#2", rep.CreditUsage.Plans[1].Name)
 	require.Zero(t, rep.CreditUsage.Plans[1].RatioBP, "分母 0 ⇒ 0（不是 100%）")
 
-	// 异常行（unused > granted）：已用按 0，不出现负金额与负比例。
+	// 异常行（unused > granted）：**逐 plan 列**的已用按 0（不出现负金额与负比例），
+	// 但总量按两个总和相减 ⇒ 异常行的负值不会把别的套餐的已用量"补"没。
 	facts = &repository.SubscriptionReportFacts{CreditUsage: []repository.SubscriptionReportCreditRow{
 		{PlanID: 3, Name: "anomaly", Granted: 100, Unused: 150},
 	}}
 	svc, _ = newSubReportService(t, 0, facts)
 	rep, err = svc.GetSubscriptionReport(ctx, nil, nil)
 	require.NoError(t, err)
-	require.Zero(t, rep.CreditUsage.Used, "unused > granted ⇒ 已用按 0（负数没有语义）")
+	require.Zero(t, rep.CreditUsage.Used, "Σunused > Σgranted ⇒ 总计已用按 0（负数没有语义）")
 	require.Zero(t, rep.CreditUsage.RatioBP)
 	require.Equal(t, int64(100), rep.CreditUsage.Granted, "分母仍如实回显")
+	require.Zero(t, rep.CreditUsage.Plans[0].Used, "逐 plan 列同样夹零")
+
+	// 总量口径的判据：一行异常 + 一行正常。逐行夹零再相加会得到 0 + 100 = 100
+	// （ratio 5000bp），而「Σgranted − Σunused」= 200 − 150 = 50（ratio 2500bp）。
+	// 后者才与分母同口径（分子/分母来自同一组总和）。
+	facts = &repository.SubscriptionReportFacts{CreditUsage: []repository.SubscriptionReportCreditRow{
+		{PlanID: 4, Name: "anomaly", Granted: 100, Unused: 150},
+		{PlanID: 5, Name: "healthy", Granted: 100, Unused: 0},
+	}}
+	svc, _ = newSubReportService(t, 0, facts)
+	rep, err = svc.GetSubscriptionReport(ctx, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(200), rep.CreditUsage.Granted)
+	require.Equal(t, int64(50), rep.CreditUsage.Used,
+		"先累加再相减：200 − 150 = 50（逐行夹零相加会得到 100）")
+	require.Equal(t, 2500, rep.CreditUsage.RatioBP)
+	require.Zero(t, rep.CreditUsage.Plans[0].Used, "异常行逐 plan 仍显示 0")
+	require.Equal(t, int64(100), rep.CreditUsage.Plans[1].Used)
 }
 
 // TestSubscriptionReportCloseReasons 收口原因分组：三个原因固定存在；升级组

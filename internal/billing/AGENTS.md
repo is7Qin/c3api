@@ -111,6 +111,14 @@
   - 跑法：`TEST_DATABASE_URL=… go test -tags perf ./internal/billing -run TestFefoBatchPerf -count=1 -v`
     （`C3API_FEFO_PERF_ROWS=1000,8000,64000`、`C3API_FEFO_PERF_REPEATS=n` 覆盖缺省 1000,8000 / 2）。
   - **不改 SQL/语义**：本切片只改批规模；结算正确性由既有 PG 用例全绿证明。
+- **报表读面的规模用例（同文件的 `TestSubscriptionReportScalePerf`，`//go:build perf`）**：
+  造 20k 订阅 / 200k 周期行 / 100k 订单 / 20 套餐（四张表各一条 `INSERT … SELECT
+  generate_series` + `ANALYZE`），一次 `Repository.SubscriptionReportFacts`（七条只读语句）
+  在 **365 天**窗口上必须 < 2 s（spec §11 的停手线）。断言同时校验夹具真的进了窗口（周期
+  行数 20 万、paid 订阅单 10 万），所以它量的确实是那套数据量。跑法：
+  `TEST_DATABASE_URL=… go test -tags perf ./internal/billing -run TestSubscriptionReportScalePerf -count=1 -v`
+  （本机复跑实测 ≈177 ms，与实现报告里的 ≈162 ms 同档；单次造数 ≈15 s，属 clone 建库税）。
+  它是**报表**的规模证据，与上面两条车道的 C-2 结论互不替代。
 
 ## 孤儿授信回收（temp-reclaim worker，spec temp-grant-reclaim 切片 C）
 
@@ -320,6 +328,7 @@ go test ./internal/billing/ -count=1
 go test ./internal/billing/ -run 'TestEffectiveMultiplier|TestReloadMultipliers' -count=1   # 专属倍率查表
 go test ./internal/billing/ -run 'Test_batchController|Test_newFlusher' -count=1             # 三车道封顶 + 接线
 # C-2（可选，需真库；不进默认门禁）：TEST_DATABASE_URL=… go test -tags perf ./internal/billing -run TestFefoBatchPerf -count=1 -v
+# 报表规模（可选，需真库；不进默认门禁）：TEST_DATABASE_URL=… go test -tags perf ./internal/billing -run TestSubscriptionReportScalePerf -count=1 -v
 ```
 ⚠ `balances_test.go` 用 `map[AssignmentKey]int{{1, 2}: 5000}` 这类**位置字面量**。`AssignmentKey`
 两个字段都是 `int64`，对调后**编译器不报错**，只有这些测试会红——它们是字段顺序的唯一守卫，
