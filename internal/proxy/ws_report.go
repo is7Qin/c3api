@@ -238,8 +238,9 @@ func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel
 			status, et, health = f.Status, f.ET, timeoutHealth(f, sent)
 		}
 		// 已完成轮门（spec upstream-error-attribution §2 A3）：**防御性冗余，
-		// unreachable-by-construction**。`ResultFailed` 只由 `relayWSPropagate` 的
-		// `relayEndUpstreamError` 分支构造（`wsOutcomeForUpstreamError`），而
+		// unreachable-by-construction**。在 `reportWSOutcome` 的三个调用点里
+		// （`relayWSPropagate` 的成功 / 客户端 abort / 上游错误三支），`ResultFailed`
+		// 只由 `relayEndUpstreamError` 分支构造（`wsOutcomeForUpstreamError`），而
 		// `relayEndUpstreamError` 只可能来自 `relayClassify` 的 completed==false 分支
 		// （或 A2 改判自带的 `!cur.completed()` 守卫）：`relayClassify` 的
 		// `case completed` 恒返回 `relayEndUpstreamClosed`，上游读者此时也已退出、

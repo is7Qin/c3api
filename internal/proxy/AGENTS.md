@@ -429,25 +429,25 @@
   不覆盖归因（上游仍走 closed 分支、客户端收真实关闭码、不 `CloseNow`）；② BASE 既有的
   `relayClassify` completed-first（`case completed` **恒**返回 `relayEndUpstreamClosed`
   ⇒ 终态轮一律按成功分类）。`reportWSOutcome` 里 `rd.completed() && ResultFailed ⇒
-  health=nil` 的那条门是**防御性冗余、unreachable-by-construction**（`ResultFailed` 只由
-  `relayEndUpstreamError` 分支产生，而该分支只有在 `relayClassify` 的 completed==false
-  分支 / A2 的 `!cur.completed()` 守卫下才可能出现；上游读者此时已退出、轮状态不再变），
-  保留为防御（将来若有新出口产出「终态轮 + 失败结果」，也不得冷却已交付的那一轮）。
-  `upPayloadErr` 的轮级清零**有三处、三件事**：① 终态帧处 `kind.usageTerminal()`
-  （completed **或** incomplete）——incomplete 是合法的一轮（截断），只认 completed 会让
-  它的陈旧载荷泄漏进下一轮；② **翻轮处同步清零**（终态之后的 `response.created` ⇒
-  `cur.roll`）——roll 只会在本轮终态后发生，此刻在位的载荷必是上一轮的陈旧载荷，不得跨轮
-  （否则「incomplete → 错误帧 → created」之后的干净 1011 会被改判成 429）；③ A2 改判的
-  `!cur.completed()`（不清零，只是不采用）。用例锚：
+  health=nil` 的那条门是**防御性冗余、unreachable-by-construction**（在 `reportWSOutcome`
+  的三个调用点里，`ResultFailed` 只由 `relayEndUpstreamError` 分支产生，而该分支只有在
+  `relayClassify` 的 completed==false 分支 / A2 的 `!cur.completed()` 守卫下才可能出现；
+  上游读者此时已退出、轮状态不再变），保留为防御（将来若有新出口产出「终态轮 + 失败结果」，
+  也不得冷却已交付的那一轮）。
+  `upPayloadErr` 的跨轮清零**只有一个机制**：**翻轮处清零**（终态之后的
+  `response.created` ⇒ `cur.roll`）——roll 只会在本轮终态后发生，此刻在位的载荷必是上一轮
+  的陈旧载荷，不得跨轮（否则「incomplete → 错误帧 → created」之后的干净 1011 会被改判成
+  429）。**终态帧处不清零**（A3，避免两套清零并存）：终态（completed/incomplete）之后、
+  翻轮之前到达的错误帧由 A2 的 `!cur.completed()` 门覆盖——不采用它归因，也不清零。用例锚：
   `ws_error_payload_attribution_test.go` 的 `TestWSErrorPayloadAttributionQuotaWithUpstreamErrorClose`
   （V6 载荷优先 ⇒ 429 + `StateRetryAfter` + ≥10m + err_logs 原文 + 客户端 1000；
   **BASE 对照 = network + 5s + 客户端 1011**）、
   `TestWSErrorPayloadAttributionCompletedRoundGate`（V7 ①completed/②incomplete 之后的
   陈旧载荷不覆盖归因也不冷却，观测面是上游关闭传播 `up.Close(1000)` vs `CloseNow`；
-  ③quota → incomplete（`usageTerminal` 清零）→ created 翻轮 → 1011 无载荷 ⇒
-  network/`StateOPEN`；④incomplete → **quota → created 翻轮** → 1011 无载荷 ⇒ 同 ③ 的
-  network/`StateOPEN`，钉**翻轮清零**；两个「无载荷 1011」臂的失败行都是 `network`、
-  健康 `KindNetwork`、`StateOPEN`）、`TestWSErrorPayloadAttributionNoPayload1011Truncation`
+  ③终态 → **quota 错误帧 → created 翻轮** → 1011 无载荷 ⇒ network/`KindNetwork`/
+  `StateOPEN`，复合钉**翻轮清零**：错误帧落在终态之后（无终态帧清零可用）且落在 created
+  之前，唯一能清掉它的是 roll——无 roll 清零时陈旧载荷跨轮把第 2 轮的干净 1011 归成
+  429/`StateRetryAfter`）、`TestWSErrorPayloadAttributionNoPayload1011Truncation`
   （V8 无载荷 1011 文案回归，与既有 `TestRelayWSUpstreamError` 同守分类路径③）。
 - `ConversationWorker`：`worker.Loop` 驱动节拍（默认 50ms，可注入）调 `book.Flush`，Flush
   串行（`flushMu`）。节拍 Flush 用 `context.WithoutCancel`（SDK 每批自带 2s 预算；失败批
