@@ -678,14 +678,6 @@ func (r *Repository) RecoverAccountCAS(ctx context.Context, id int64, expectedRe
 	return r.Accounts.RecoverAccountCAS(ctx, id, expectedRevision)
 }
 
-// UndeleteAccountCAS 软删账号复活（codex 凭据导入命中已软删账号的唯一入口）：
-// CAS expectedRevision 并推进 C，清 deleted_at。stale/越域 → ErrStaleRevision
-// （是 ErrConflict 的 %w 派生）。与 RecoverAccountCAS 是两条轴——它清删除标记，
-// 不碰 failed_at。
-func (r *Repository) UndeleteAccountCAS(ctx context.Context, id int64, expectedRevision int64) error {
-	return r.Accounts.UndeleteAccountCAS(ctx, id, expectedRevision)
-}
-
 func (r *Repository) DeleteAccount(ctx context.Context, id int64) error {
 	return r.Accounts.DeleteAccount(ctx, id)
 }
@@ -784,15 +776,8 @@ func (r *Repository) WriteOAuthRotation(ctx context.Context, accountID int64, ex
 	return r.AccountExts.WriteOAuthRotation(ctx, accountID, expectedIdentityRevision, at, rt, expiresAt)
 }
 
-// AdminWriteOAuthRotationCAS 管理员 OAuth 凭据轮转（fenced）：CAS
-// expectedRevision 并原子 +1，更新 ext 三列（at/rt/expires）；stale →
-// ErrStaleRevision。SDK 内部刷新走 WriteOAuthRotation（unfenced，不增代际）。
-func (r *Repository) AdminWriteOAuthRotationCAS(ctx context.Context, accountID int64, expectedRevision int64, at, rt string, expiresAt *time.Time) error {
-	return r.AccountExts.AdminWriteOAuthRotationCAS(ctx, accountID, expectedRevision, at, rt, expiresAt)
-}
-
-func (r *Repository) AdminWritePATKeyCAS(ctx context.Context, accountID int64, expectedRevision int64, patKey string) error {
-	return r.AccountExts.AdminWritePATKeyCAS(ctx, accountID, expectedRevision, patKey)
+func (r *Repository) AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error {
+	return r.AccountExts.AdminReimportAccountExtCAS(ctx, e, expectedRevision, deletedAt)
 }
 
 func (r *Repository) AdminUpsertAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64) (*domain.AccountExt, error) {

@@ -213,10 +213,9 @@ var ownerSites = []ownerSite{
 		kind: kindEntHelper, witness: "accountOwnerPred(", entry: "RecoverAccountCAS", want: wantUnchanged, singleRow: true,
 	},
 	{
-		// 软删复活：谓词与 DeleteAccount 同源、CAS 形态与 RecoverAccountCAS 同源。
-		// 越域 ⇒ 0 行 ⇒ ErrStaleRevision（与「不存在」单值合一，不泄漏他人行存在性）。
-		id: "account_repo.UndeleteAccountCAS/ent", file: "account_repo.go", method: "UndeleteAccountCAS",
-		kind: kindEntHelper, witness: "accountOwnerPred(", entry: "UndeleteAccountCAS", want: wantUnchanged, singleRow: true,
+		// 同键重导的软删面：锁内复核 owner，越域与缺失同为 stale，不改账号或 ext。
+		id: "ext_codex_repo.AdminReimportAccountExtCAS/lock", file: "ext_codex_repo.go", method: "AdminReimportAccountExtCAS",
+		kind: kindHelperFanout, witness: "lockOwnedAccountForUpdate(", entry: "AdminReimportAccountExtCAS", want: wantUnchanged, singleRow: true,
 	},
 	{
 		// 降级装配的唯一持久化出口：**无 K/E guard**（那是它的语义），但它仍是**写面**
@@ -279,7 +278,7 @@ var ownerSites = []ownerSite{
 	{
 		// helperFanout（entDirect 载体）：把 owner 谓词 AND 进调用方的 accounts UPDATE。
 		id: "ext_codex_repo.accountOwnerUpdate/ent", file: "ext_codex_repo.go", method: "accountOwnerUpdate",
-		kind: kindHelperFanout, witness: "account.SupplierUserID(", entry: "AdminWriteOAuthRotationCAS", want: wantUnchanged, singleRow: true,
+		kind: kindHelperFanout, witness: "account.SupplierUserID(", entry: "AdminReimportAccountExtCAS", want: wantUnchanged, singleRow: true,
 	},
 	{
 		id: "ext_codex_repo.lockOwnedAccountForUpdate/sql", file: "ext_codex_repo.go", method: "lockOwnedAccountForUpdate",
@@ -548,17 +547,18 @@ func fenceFuncDecl(sources []fenceSource, file, method string) (fenceSource, *as
 var fenceFragments = map[siteKind][]string{
 	kindEntHelper:    {"accountOwnerPred(", "proxyOwnerPred("},
 	kindEntDirect:    {"account.SupplierUserID(", "proxy.OwnerUID("},
-	kindHelperFanout: {"accountOwnerPred(", "proxyOwnerPred(", "account.SupplierUserID(", "proxy.OwnerUID("},
+	kindHelperFanout: {"accountOwnerPred(", "proxyOwnerPred(", "account.SupplierUserID(", "proxy.OwnerUID(", "lockOwnedAccountForUpdate("},
 }
 
 // fenceWitnessSymbols 把 witness 片段翻译成**语法身份**（规范包名 + 符号名）。
 // 门禁①因此不依赖书写名：`accountpkg.SupplierUserID(...)` 与点导入后的裸
 // `SupplierUserID(...)` 都还原到 {account, SupplierUserID}。
 var fenceWitnessSymbols = map[string]fenceSymbol{
-	"accountOwnerPred(":       {sel: "accountOwnerPred"},
-	"proxyOwnerPred(":         {sel: "proxyOwnerPred"},
-	"account.SupplierUserID(": {pkg: "account", sel: "SupplierUserID"},
-	"proxy.OwnerUID(":         {pkg: "proxy", sel: "OwnerUID"},
+	"lockOwnedAccountForUpdate(": {sel: "lockOwnedAccountForUpdate"},
+	"accountOwnerPred(":          {sel: "accountOwnerPred"},
+	"proxyOwnerPred(":            {sel: "proxyOwnerPred"},
+	"account.SupplierUserID(":    {pkg: "account", sel: "SupplierUserID"},
+	"proxy.OwnerUID(":            {pkg: "proxy", sel: "OwnerUID"},
 }
 
 // rawSQL 判据：同一条语句里既有 owner 列比较又有 accounts 表（见文件头的边界说明）。
@@ -680,7 +680,7 @@ func (f *fenceBodyFacts) noteCall(imports fenceImportTable, fun ast.Expr) {
 	switch fn := fun.(type) {
 	case *ast.Ident:
 		// 同包函数（谓词拼装点）没有包限定符。
-		if fn.Name == "accountOwnerPred" || fn.Name == "proxyOwnerPred" {
+		if fn.Name == "accountOwnerPred" || fn.Name == "proxyOwnerPred" || fn.Name == "lockOwnedAccountForUpdate" {
 			f.calls[fenceSymbol{sel: fn.Name}] = true
 			return
 		}
@@ -978,6 +978,43 @@ func (f *fenceFixture) accountWithExt(t *testing.T, ownerUID int64, label string
 	a := f.account(t, ownerUID, nil, label)
 	seedPATExtPG(t, f.repos, a.ID, "pat-"+a.Name)
 	return a
+}
+
+// reimport 两个写面（换凭据、清软删）都要验证账号与 ext 整行。
+func (f *fenceFixture) reimport(t *testing.T, ctx context.Context, acc *domain.Account, deleted bool) fenceOutcome {
+	t.Helper()
+	id, rev := fenceAbsentID, int64(1)
+	next := &domain.AccountExt{CredentialType: credential.TypeCodexOAuth, CodexEmail: new("fixture@example.com"),
+		CodexAccountID: new("absent"), CodexOAuthToken: new("first"), CodexOAuthRefreshToken: new("initial")}
+	if acc != nil {
+		id, rev = acc.ID, acc.LifecycleRevision
+		next.AccountID, next.CodexAccountID = id, &acc.Name
+		_, err := f.repos.AccountExts.UpsertAccountExt(t.Context(), next)
+		require.NoError(t, err)
+		if deleted {
+			require.NoError(t, f.repos.Accounts.DeleteAccount(t.Context(), id))
+		}
+	}
+	before, old := f.accountRow(t, id), f.extRow(t, id)
+	var seen *time.Time
+	if deleted {
+		seen = new(time.Date(2026, 8, 28, 0, 0, 0, 0, time.UTC))
+		if before != nil {
+			seen = before.DeletedAt
+			require.NotNil(t, seen)
+		}
+	}
+	next.AccountID, next.CodexOAuthToken, next.CodexOAuthRefreshToken = id, new("updated"), new("replacement")
+	err := f.repos.AccountExts.AdminReimportAccountExtCAS(ctx, next, rev, seen)
+	after, current := f.accountRow(t, id), f.extRow(t, id)
+	if err != nil {
+		return fenceOutcome{err: err, unchanged: fenceAllUnchanged(
+			fenceAccountUnchanged(t, before, after), fenceExtUnchanged(t, old, current))}
+	}
+	return fenceOutcome{present: before != nil && after != nil && after.DeletedAt == nil && after.LifecycleRevision == rev+1 &&
+		after.IdentityRevision == before.IdentityRevision+1 && after.FailureEpoch == before.FailureEpoch &&
+		current != nil && current.CodexOAuthToken != nil && *current.CodexOAuthToken == "updated" &&
+		current.CodexOAuthRefreshToken != nil && *current.CodexOAuthRefreshToken == "replacement"}
 }
 
 // proxy 建代理：uid > 0 = 该供应商的私池（归属由作用域钉死），0 = 平台代理。
@@ -1633,48 +1670,6 @@ func fenceRows() []fenceRow {
 			},
 		},
 
-		// ---------- UndeleteAccountCAS：清删除标记是写面（越域 ⇒ 0 行 ⇒ stale） ----------
-		{
-			label: "admin", site: "account_repo.UndeleteAccountCAS/ent", scope: asAdmin, want: wantVisible,
-			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
-				acc := f.account(t, 0, nil, "undel-admin")
-				require.NoError(t, f.repos.Accounts.DeleteAccount(context.Background(), acc.ID))
-				st := f.accountState(t, acc.ID)
-				err := f.repos.Accounts.UndeleteAccountCAS(ctx, acc.ID, st.lifecycle)
-				return fenceOutcome{err: err, present: err == nil && !f.accountState(t, acc.ID).deleted}
-			},
-		},
-		{
-			label: "owner", site: "account_repo.UndeleteAccountCAS/ent", scope: asOwner, want: wantVisible,
-			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
-				acc := f.account(t, f.owner.ID, nil, "undel-owner")
-				require.NoError(t, f.repos.Accounts.DeleteAccount(context.Background(), acc.ID))
-				st := f.accountState(t, acc.ID)
-				err := f.repos.Accounts.UndeleteAccountCAS(ctx, acc.ID, st.lifecycle)
-				return fenceOutcome{err: err, present: err == nil && !f.accountState(t, acc.ID).deleted}
-			},
-		},
-		{
-			label: "foreign", site: "account_repo.UndeleteAccountCAS/ent", scope: asForeign, want: wantUnchanged,
-			wantErr: repository.ErrStaleRevision,
-			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
-				acc := f.account(t, f.other.ID, nil, "undel-foreign")
-				require.NoError(t, f.repos.Accounts.DeleteAccount(context.Background(), acc.ID))
-				before := f.accountRow(t, acc.ID)
-				err := f.repos.Accounts.UndeleteAccountCAS(ctx, acc.ID, before.LifecycleRevision)
-				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, acc.ID))}
-			},
-		},
-		{
-			label: "nonexistent", site: "account_repo.UndeleteAccountCAS/ent", scope: asForeign, want: wantUnchanged,
-			wantErr: repository.ErrStaleRevision, compare: "foreign",
-			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
-				before := f.accountRow(t, fenceAbsentID)
-				err := f.repos.Accounts.UndeleteAccountCAS(ctx, fenceAbsentID, 1)
-				return fenceOutcome{err: err, unchanged: fenceAccountUnchanged(t, before, f.accountRow(t, fenceAbsentID))}
-			},
-		},
-
 		// ---------- SetAccountFailed：越域 ⇒ 0 行（不写他人行、不推他人代际） ----------
 		//
 		// 注意与上面两条 CAS 的差异：本方法**无 guard**，所以越域时也**不报错**
@@ -2082,54 +2077,57 @@ func fenceRows() []fenceRow {
 			},
 		},
 
-		// ---------- accountOwnerUpdate（helperFanout，入口 AdminWriteOAuthRotationCAS） ----------
+		// ---------- 同键重导：存活与软删各跑一遍完整作用域矩阵 ----------
 		{
 			label: "admin", site: "ext_codex_repo.accountOwnerUpdate/ent", scope: asAdmin, want: wantVisible,
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
-				acc := f.accountWithExt(t, 0, "rot-admin")
-				st := f.accountState(t, acc.ID)
-				err := f.repos.AccountExts.AdminWriteOAuthRotationCAS(ctx, acc.ID, st.lifecycle, "at", "rt", nil)
-				return fenceOutcome{err: err, present: err == nil && f.accountState(t, acc.ID).lifecycle == st.lifecycle+1}
+				return f.reimport(t, ctx, f.account(t, 0, nil, "rot-admin"), false)
 			},
 		},
 		{
 			label: "owner", site: "ext_codex_repo.accountOwnerUpdate/ent", scope: asOwner, want: wantVisible,
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
-				acc := f.accountWithExt(t, f.owner.ID, "rot-owner")
-				st := f.accountState(t, acc.ID)
-				err := f.repos.AccountExts.AdminWriteOAuthRotationCAS(ctx, acc.ID, st.lifecycle, "at", "rt", nil)
-				return fenceOutcome{err: err, present: err == nil && f.accountState(t, acc.ID).lifecycle == st.lifecycle+1}
+				return f.reimport(t, ctx, f.account(t, f.owner.ID, nil, "rot-owner"), false)
 			},
 		},
 		{
 			label: "foreign", site: "ext_codex_repo.accountOwnerUpdate/ent", scope: asForeign, want: wantUnchanged,
 			wantErr: repository.ErrStaleRevision,
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
-				acc := f.accountWithExt(t, f.other.ID, "rot-foreign")
-				beforeAcc, beforeExt := f.accountRow(t, acc.ID), f.extRow(t, acc.ID)
-				err := f.repos.AccountExts.AdminWriteOAuthRotationCAS(ctx, acc.ID, beforeAcc.LifecycleRevision, "at2", "rt2", nil)
-				return fenceOutcome{
-					err: err,
-					unchanged: fenceAllUnchanged(
-						fenceAccountUnchanged(t, beforeAcc, f.accountRow(t, acc.ID)),
-						fenceExtUnchanged(t, beforeExt, f.extRow(t, acc.ID)),
-					),
-				}
+				return f.reimport(t, ctx, f.account(t, f.other.ID, nil, "rot-foreign"), false)
 			},
 		},
 		{
 			label: "nonexistent", site: "ext_codex_repo.accountOwnerUpdate/ent", scope: asForeign, want: wantUnchanged,
 			wantErr: repository.ErrStaleRevision, compare: "foreign",
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
-				beforeAcc, beforeExt := f.accountRow(t, fenceAbsentID), f.extRow(t, fenceAbsentID)
-				err := f.repos.AccountExts.AdminWriteOAuthRotationCAS(ctx, fenceAbsentID, 1, "at2", "rt2", nil)
-				return fenceOutcome{
-					err: err,
-					unchanged: fenceAllUnchanged(
-						fenceAccountUnchanged(t, beforeAcc, f.accountRow(t, fenceAbsentID)),
-						fenceExtUnchanged(t, beforeExt, f.extRow(t, fenceAbsentID)),
-					),
-				}
+				return f.reimport(t, ctx, nil, false)
+			},
+		},
+		{
+			label: "admin", site: "ext_codex_repo.AdminReimportAccountExtCAS/lock", scope: asAdmin, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				return f.reimport(t, ctx, f.account(t, 0, nil, "undel-admin"), true)
+			},
+		},
+		{
+			label: "owner", site: "ext_codex_repo.AdminReimportAccountExtCAS/lock", scope: asOwner, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				return f.reimport(t, ctx, f.account(t, f.owner.ID, nil, "undel-owner"), true)
+			},
+		},
+		{
+			label: "foreign", site: "ext_codex_repo.AdminReimportAccountExtCAS/lock", scope: asForeign, want: wantUnchanged,
+			wantErr: repository.ErrStaleRevision,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				return f.reimport(t, ctx, f.account(t, f.other.ID, nil, "undel-foreign"), true)
+			},
+		},
+		{
+			label: "nonexistent", site: "ext_codex_repo.AdminReimportAccountExtCAS/lock", scope: asForeign, want: wantUnchanged,
+			wantErr: repository.ErrStaleRevision, compare: "foreign",
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				return f.reimport(t, ctx, nil, true)
 			},
 		},
 

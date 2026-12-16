@@ -24,12 +24,9 @@ import (
 //     UpdateAccountsBatch 批量（配置代际无条件推进，身份代际按值推进）；
 //     SetAccountGroups 分组归属边缘写（创建与导入事务经此归属）。
 //   - 运行时动词（豁免：不推进身份代际）：FailAccountCAS 与 RecoverAccountCAS
-//     是失效与恢复的围栏动词；SetAccountFailed 是旧简化路径，只写运行时拥有的
-//     三个字段，不推进任何代际。
-//   - 软删除 DeleteAccount 与 DeleteAccountsBatch 只写删除标记，不推进代际，
-//     不是配置或身份写入。
-//   - 软删复活 UndeleteAccountCAS 是**删除标记的撤销**（不是失效恢复：不碰
-//     failed_at/E），它推进 C 但与 RecoverAccountCAS 分属两条轴，故单列。
+//     是失效与恢复的围栏动词；SetAccountFailed 是降级路径，同样推进失效代际。
+//   - 软删除 DeleteAccount 与 DeleteAccountsBatch 只写删除标记，不推进代际；
+//     清标记只允许走 AccountExtRepo 的同键重导命令。
 //   - 其余四项是读。
 var allowedAccountRepoMethods = []string{
 	"CreateAccount",
@@ -44,7 +41,6 @@ var allowedAccountRepoMethods = []string{
 	"RecoverAccountCAS",
 	"SetAccountFailed",
 	"SetAccountGroups",
-	"UndeleteAccountCAS",
 	"UpdateAccountsBatch",
 }
 
@@ -53,9 +49,8 @@ var allowedAccountRepoMethods = []string{
 // 它们各有自己的归属）。此表读写全列，写子集与读子集另有两张分表钉住。
 var repositoryAccountSurface = []string{
 	"AccountConditionLabels",
+	"AdminReimportAccountExtCAS",
 	"AdminUpsertAccountExtCAS",
-	"AdminWriteOAuthRotationCAS",
-	"AdminWritePATKeyCAS",
 	"CreateAccount",
 	"CreatePaymentAccount",
 	"DeleteAccount",
@@ -78,7 +73,6 @@ var repositoryAccountSurface = []string{
 	"SetAccountGroups",
 	"SoftDeletePaymentAccount",
 	"TryInsertAccountExt",
-	"UndeleteAccountCAS",
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",
@@ -86,17 +80,11 @@ var repositoryAccountSurface = []string{
 }
 
 // allowedRepositoryAccountWrites 是门面上账号域写方法的显式允许集。
-// 收口：CreateAccount、UpdateAccountsBatch、三个围栏凭据动词
-// （AdminUpsertAccountExtCAS、AdminWriteOAuthRotationCAS、
-// AdminWritePATKeyCAS）、事务内导入动词（UpsertAccountExt、
-// TryInsertAccountExt）、分组归属（SetAccountGroups）、软删除（DeleteAccount、
-// DeleteAccountsBatch）。豁免：WriteOAuthRotation 是运行时凭据刷新，只写扩展
-// 表三列，不触账号行；FailAccountCAS 与 RecoverAccountCAS 是运行时失效动词；
-// UndeleteAccountCAS 只清删除标记（导入面复活），不碰失效三列。
+// 账号与凭据写入分别走配置入口、管理面全量 PUT、原子重导与建行入口。
+// SDK 轮转只写扩展表三列；失效/恢复仅走 FailAccountCAS 与 RecoverAccountCAS。
 var allowedRepositoryAccountWrites = []string{
+	"AdminReimportAccountExtCAS",
 	"AdminUpsertAccountExtCAS",
-	"AdminWriteOAuthRotationCAS",
-	"AdminWritePATKeyCAS",
 	"CreateAccount",
 	"CreatePaymentAccount",
 	"DeleteAccount",
@@ -106,7 +94,6 @@ var allowedRepositoryAccountWrites = []string{
 	"SetAccountGroups",
 	"SoftDeletePaymentAccount",
 	"TryInsertAccountExt",
-	"UndeleteAccountCAS",
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",
@@ -154,16 +141,14 @@ var downstreamStoreInterfaces = []struct {
 
 // managementWriteVerbs 是管理面写动词：下游持久化接口里一个都不许出现。
 var managementWriteVerbs = []string{
+	"AdminReimportAccountExtCAS",
 	"AdminUpsertAccountExtCAS",
-	"AdminWriteOAuthRotationCAS",
-	"AdminWritePATKeyCAS",
 	"CreateAccount",
 	"DeleteAccount",
 	"DeleteAccountsBatch",
 	"SetAccountGroups",
 	"SoftDeletePaymentAccount",
 	"TryInsertAccountExt",
-	"UndeleteAccountCAS",
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",
@@ -274,8 +259,7 @@ func interfaceMethods(t *testing.T, file *ast.File, name string) []string {
 	return nil
 }
 
-// funcDeclExists 报告包内是否存在精确同名的函数或方法声明（大小写敏感的整
-// 名匹配，AdminWritePATKeyCAS 这类长名不会把 WritePATKey 误判为存在）。
+// funcDeclExists 按声明整名匹配，不做子串匹配。
 func funcDeclExists(files []*ast.File, name string) bool {
 	for _, f := range files {
 		for _, decl := range f.Decls {
@@ -356,19 +340,17 @@ func TestRepositoryAccountWriteSurface(t *testing.T) {
 		"Repository account reads changed: register the new read deliberately or remove it")
 }
 
-// TestWritePATKeyRemoved 断言无围栏的旧凭据写点已不存在，而围栏三动词仍在。
+// TestWritePATKeyRemoved 重导只允许一个带围栏的命令，禁止把复活和写凭据拆开。
 func TestWritePATKeyRemoved(t *testing.T) {
 	files := parseGoFiles(t, repoPackageDir(t))
-	require.False(t, funcDeclExists(files, "WritePATKey"),
-		"unfenced WritePATKey must stay removed; credential writes go through the fenced CAS verbs")
-	for _, name := range []string{
-		"AdminUpsertAccountExtCAS",
-		"AdminWriteOAuthRotationCAS",
-		"AdminWritePATKeyCAS",
-		"WriteOAuthRotation",
-	} {
-		require.True(t, funcDeclExists(files, name), "%s must exist", name)
+	for _, name := range []string{"WritePATKey", "AdminWriteOAuthRotationCAS", "AdminWritePATKeyCAS", "UndeleteAccountCAS"} {
+		require.False(t, funcDeclExists(files, name), "%s must stay removed", name)
 	}
+	require.Equal(t, []string{
+		"AdminReimportAccountExtCAS", "AdminUpsertAccountExtCAS", "FindAccountExtByCodexKey",
+		"GetAccountExt", "GetOwnedAccountCredential", "GetOwnedAccountExt", "TryInsertAccountExt",
+		"UpsertAccountExt", "WriteOAuthRotation",
+	}, exportedMethodsOnReceiver(files, "AccountExtRepo"))
 }
 
 // TestDownstreamStoreInterfacesNarrowed 断言投给调度器与适配层的持久化接口已

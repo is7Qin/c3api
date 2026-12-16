@@ -60,10 +60,9 @@
 - SIWC（`siwc`）是 codex 通道的**能力反例**：`supportsContinuation=false`（OpenAI 平台
   面不允许落盘续接）+ `loginOnly=true`；它复用 oauth 列组（`oauthColumns=true`），协议
   材料在 `codex_identity.siwc` 子树，格式政策只有 Responses 两种（`domain.allowedFormats`）。
-- `oauthColumns` 只回答「凭据存在哪组列」，**不**回答「能不能刷新/怎么轮转写回」：codex-oauth
-  走 `AdminWriteOAuthRotationCAS`（只写三列），SIWC 必须走 `AdminUpsertAccountExtCAS`
-  （oauth 三列 + `siwc` 子树同源替换）。消费点是批量导入的凭据列分支
-  （`service/ext_codex_import.go`），别把它当成轮转判据。
+- `oauthColumns` 只回答「凭据存在哪组列」，**不**回答「能不能刷新/怎么轮转写回」。同键
+  重导都走 `AdminReimportAccountExtCAS`：codex-oauth 只写三列，SIWC 还要与 `siwc` 子树
+  同源替换。SDK 刷新仍走 `WriteOAuthRotation`，与重导无关。
 
 ## 最近变更
 

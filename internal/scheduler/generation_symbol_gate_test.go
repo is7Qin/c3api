@@ -104,8 +104,7 @@ var cReadWhitelist = map[string]string{
 	"internal/scheduler/compile_backstop.go#snapshotToProbeCounts":    "水位：编译兜底探针的 C 上界",
 	"internal/service/account.go#PatchAccount":                        "前置条件：If-Match 对 C（陈旧 → 412）",
 	"internal/service/ext_codex.go#UpsertAccountExt":                  "前置条件：凭据写乐观重试环以 C 作活性守卫（幂等 PUT 不推进 K，故守卫不能用 K）",
-	"internal/service/ext_codex_import.go#undeleteCodexAccount":       "前置条件：复活 CAS 用凭据写后重读的 C（凭据写无条件推进 C，进本函数时的旧 C 必 stale）",
-	"internal/service/ext_codex_import.go#updateCodexCredentials":     "前置条件：导入写对 C",
+	"internal/service/ext_codex_import.go#updateCodexCredentials":     "前置条件：重导凭据及清软删共用首次读取的 C",
 }
 
 // structFieldSpec 钉住承载身份/内容代际的结构体字段名：更名后的拼写必须在位，

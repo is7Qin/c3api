@@ -271,7 +271,8 @@ func TestPGCodexKeyScopeIsolation(t *testing.T) {
 	// **正确 revision** 轮转凭据 ⇒ 影响 0 行（ErrStaleRevision），他人 ext 不变。
 	accA, err := repos.Accounts.GetAccount(context.Background(), a.ID)
 	require.NoError(t, err)
-	err = repos.AccountExts.AdminWritePATKeyCAS(otherCtx, a.ID, accA.LifecycleRevision, "attacker-pat")
+	cur.CodexPATKey = new("other-pat")
+	err = repos.AccountExts.AdminReimportAccountExtCAS(otherCtx, cur, accA.LifecycleRevision, nil)
 	require.ErrorIs(t, err, repository.ErrStaleRevision, "越域 CAS 必须 0 行拒绝")
 	cur, err = repos.AccountExts.GetAccountExt(context.Background(), a.ID)
 	require.NoError(t, err)

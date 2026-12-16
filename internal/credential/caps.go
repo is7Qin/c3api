@@ -153,9 +153,8 @@ type typeCaps struct {
 	// 三元 OR 链（批量导入的凭据列分支），新增一个 oauth 列组类型时漏改会静默把 oauth
 	// 材料写进 pat 列。消费点读 `Type.UsesOAuthColumns()`。
 	//
-	// 注意它不是「能不能刷新」：轮转写回（SDK 面）只对 codex-oauth 走
-	// `AdminWriteOAuthRotationCAS`，SIWC 必须连 `codex_identity.siwc` 子树一起写
-	// （client_id 与 RT 同源）——那由 repository 的 CAS 入口区分，不读这一列。
+	// 注意它不是「能不能刷新」：SDK 回写与管理员重导是两个入口。重导时 SIWC
+	// 必须连 `codex_identity.siwc` 子树一起写（client_id 与 RT 同源）。
 	oauthColumns bool
 }
 

@@ -181,8 +181,8 @@ func TestServiceStaleImportNotUpdate(t *testing.T) {
 	ext2, _ := repos.AccountExts.FindAccountExtByCodexKey(ctx, "stale@example.com", "stale-1", credential.TypeCodexOAuth)
 	require.Equal(t, "tok2", *ext2.CodexOAuthToken)
 	// stale admin rotation with old revision should fail and not change ext nor revision
-	// test ext stale via AdminWriteOAuthRotationCAS
-	err := repos.AccountExts.AdminWriteOAuthRotationCAS(ctx, acc.ID, 1, "tok-stale", "rt-stale", nil)
+	ext2.CodexOAuthToken, ext2.CodexOAuthRefreshToken = new("tok-stale"), new("rt-stale")
+	err := repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext2, 1, nil)
 	require.ErrorIs(t, err, repository.ErrConflict)
 	afterStale, _ := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.Equal(t, int64(2), afterStale.LifecycleRevision, "stale must not increment")

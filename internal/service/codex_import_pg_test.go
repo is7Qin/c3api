@@ -6,10 +6,12 @@ package service
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 
@@ -27,8 +29,11 @@ import (
 // newCodexImportPG 测试私有 clone 上的服务（模板/组种子齐备）。
 func newCodexImportPG(t *testing.T) (*Service, *repository.Repository) {
 	t.Helper()
-	dsn := pgtest.Clone(t)
-	pool := pgtest.OpenPool(t, dsn)
+	return codexImportOnPool(t, pgtest.OpenPool(t, pgtest.Clone(t)))
+}
+
+func codexImportOnPool(t *testing.T, pool *pgxpool.Pool) (*Service, *repository.Repository) {
+	t.Helper()
 	db := stdlib.OpenDBFromPool(pool)
 	t.Cleanup(func() { _ = db.Close() })
 	repos, err := repository.NewWithPG(t.Context(), entsql.OpenDB(dialect.Postgres, db), false, pool)
@@ -234,7 +239,9 @@ func TestImportCodexSoftDeletedPG(t *testing.T) {
 	acc, err := repos.Accounts.GetAccount(ctx, ext.AccountID)
 	require.NoError(t, err)
 	require.Nil(t, acc.DeletedAt, "账号已复活（deleted_at 清空）")
-	require.Greater(t, acc.LifecycleRevision, gone.LifecycleRevision, "复活推进 C")
+	require.Equal(t, gone.LifecycleRevision+1, acc.LifecycleRevision)
+	require.Equal(t, gone.IdentityRevision+1, acc.IdentityRevision)
+	require.Equal(t, gone.FailureEpoch, acc.FailureEpoch)
 	require.Nil(t, acc.FailedAt, "复活不写失效字段")
 
 	ext2, err := repos.AccountExts.FindAccountExtByCodexKey(ctx, "sd@example.com", "sd", credential.TypeCodexOAuth)
@@ -247,6 +254,77 @@ func TestImportCodexSoftDeletedPG(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), total, "复活后重新出现在存活账号列表")
 	require.Len(t, accs, 1)
+}
+
+// 在首次读账号后同步插入另一条已提交命令，不用墙钟竞速。
+type reimportStore struct {
+	*repository.Repository
+	reads     int
+	afterRead func(*domain.Account)
+}
+
+func (s *reimportStore) GetAccount(ctx context.Context, id int64) (*domain.Account, error) {
+	acc, err := s.Repository.GetAccount(ctx, id)
+	s.reads++
+	if err == nil && s.reads == 1 {
+		s.afterRead(acc)
+	}
+	return acc, err
+}
+
+func TestImportCodexOriginalFencePG(t *testing.T) {
+	for _, tc := range []string{"restore rejected", "extension rejected", "delete after read", "recover after read"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := t.Context()
+			pool := pgtest.OpenPool(t, pgtest.Clone(t))
+			seed, repos := codexImportOnPool(t, pool)
+			tpl, _, gid := seedCodexImportTemplates(t, repos)
+			rows := []domain.CodexOAuthImportItem{{CodexEmail: "fence@example.com", CodexAccountID: "synthetic",
+				CodexOAuthToken: "fixture-a", CodexOAuthRefreshToken: "fixture-b", CodexOAuthExpiresAt: new("2026-08-30T00:00:00Z")}}
+			res, err := seed.ImportCodexOAuthAccounts(ctx, rows, &tpl, &gid, domain.CodexImportConfig{})
+			require.NoError(t, err)
+			require.Equal(t, 1, res.Imported)
+			ext, err := repos.AccountExts.FindAccountExtByCodexKey(ctx, rows[0].CodexEmail, rows[0].CodexAccountID, credential.TypeCodexOAuth)
+			require.NoError(t, err)
+			if tc == "restore rejected" || tc == "extension rejected" {
+				require.NoError(t, repos.Accounts.DeleteAccount(ctx, ext.AccountID))
+				// 分别让清删除标记或 ext 更新失败，两个方向都必须整体回滚。
+				constraint := `ALTER TABLE accounts ADD CONSTRAINT keep_deleted CHECK (deleted_at IS NOT NULL) NOT VALID`
+				if tc == "extension rejected" {
+					constraint = `ALTER TABLE account_exts ADD CONSTRAINT keep_ext CHECK (false) NOT VALID`
+				}
+				_, err = pool.Exec(ctx, constraint)
+				require.NoError(t, err)
+			}
+			var before *domain.Account
+			store := &reimportStore{Repository: repos, afterRead: func(acc *domain.Account) {
+				switch tc {
+				case "delete after read":
+					require.NoError(t, repos.Accounts.DeleteAccount(ctx, acc.ID))
+				case "recover after read":
+					require.NoError(t, repos.Accounts.RecoverAccountCAS(ctx, acc.ID, acc.LifecycleRevision))
+				}
+				before, err = repos.Accounts.GetAccount(ctx, acc.ID)
+				require.NoError(t, err)
+			}}
+			inv, pub := &invRecorder{}, &notifyRecorder{}
+			svc := New(Deps{Store: store, Invalidate: inv, Publisher: pub, EmailCodeStore: testEmailCodes})
+			rows[0].CodexOAuthToken, rows[0].CodexOAuthRefreshToken, rows[0].CodexOAuthExpiresAt = "fixture-c", "fixture-d", nil
+			res, err = svc.ImportCodexOAuthAccounts(ctx, rows, &tpl, nil, domain.CodexImportConfig{})
+			require.NoError(t, err)
+			require.Len(t, res.Failed, 1)
+			require.Zero(t, res.Updated)
+			after, err := repos.Accounts.GetAccount(ctx, ext.AccountID)
+			require.NoError(t, err)
+			post, err := repos.AccountExts.GetAccountExt(ctx, ext.AccountID)
+			require.NoError(t, err)
+			require.True(t, reflect.DeepEqual(ext, post), "失败行的凭据和身份必须全部回滚")
+			require.True(t, reflect.DeepEqual(before, after), "失败行不得再改账号、版本或失效状态")
+			require.Equal(t, 1, store.reads)
+			require.Zero(t, inv.total())
+			require.Empty(t, pub.changes)
+		})
+	}
 }
 
 // TestImportCodexTxRollbackPG 单行事务回滚（真实 PG）：group_id 不存在 →
@@ -366,6 +444,79 @@ func TestBPSImportCoexistsWithCodexAccountPG(t *testing.T) {
 	require.Equal(t, credential.TypeBPS, bpsExt.CredentialType)
 	require.Equal(t, "at-bps", *bpsExt.CodexOAuthToken)
 	require.NotEqual(t, codexExt.AccountID, bpsExt.AccountID, "两个 provider 各自独立账号行")
+}
+
+// 同键重登只换 profile 也要推进身份；清软删不是恢复失效或启用账号。
+func TestCodexImportLoginProfilePG(t *testing.T) {
+	for _, typ := range []credential.Type{credential.TypeBPS, credential.TypeSIWC} {
+		t.Run(string(typ), func(t *testing.T) {
+			ctx := t.Context()
+			svc, repos := newCodexImportPG(t)
+			tpl, err := repos.Templates.CreateTemplate(ctx, &domain.Template{
+				Name: string(typ), CredentialType: typ, SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses}, ModelMapping: domain.ModelMapping{},
+			})
+			require.NoError(t, err)
+			makeRow := newBPSOAuthRow
+			if typ == credential.TypeSIWC {
+				makeRow = newSIWCOAuthRow
+			}
+			login := func(profile, token string, cfg domain.CodexImportConfig) codexImportOutcome {
+				t.Helper()
+				row, err := makeRow(0, "profile@example.com", "synthetic", token, "refresh-"+token, nil, []byte(profile))
+				require.NoError(t, err)
+				out := svc.importCodexAccounts(ctx, []codexImportRow{row}, tpl.ID, nil, typ, cfg)
+				require.Len(t, out, 1)
+				require.NoError(t, out[0].Err)
+				return out[0]
+			}
+			first := login(`{"fixture":1}`, "first", domain.CodexImportConfig{Enabled: new(false)})
+			require.True(t, first.Imported)
+			id := first.AccountID
+			old, err := repos.AccountExts.GetAccountExt(ctx, id)
+			require.NoError(t, err)
+			acc, err := repos.Accounts.GetAccount(ctx, id)
+			require.NoError(t, err)
+			require.NoError(t, repos.Accounts.FailAccountCAS(ctx, id, acc.IdentityRevision, acc.FailureEpoch, "rule", getFixedTime(), "fixture"))
+			require.NoError(t, repos.Accounts.DeleteAccount(ctx, id))
+			gone, err := repos.Accounts.GetAccount(ctx, id)
+			require.NoError(t, err)
+			require.NotNil(t, gone.DeletedAt)
+			require.NotNil(t, gone.FailedAt)
+			const replacement = `{"fixture":2}`
+			// 只改 profile、原样重放、只改 OAuth 凭据。
+			for i, tc := range []struct {
+				token         string
+				identityDelta int64
+			}{{"first", 1}, {"first", 1}, {"next", 2}} {
+				out := login(replacement, tc.token, domain.CodexImportConfig{})
+				require.False(t, out.Imported)
+				require.Equal(t, id, out.AccountID)
+				acc, err = repos.Accounts.GetAccount(ctx, id)
+				require.NoError(t, err)
+				require.Nil(t, acc.DeletedAt)
+				require.False(t, acc.Enabled)
+				require.Equal(t, gone.FailedAt, acc.FailedAt)
+				require.Equal(t, gone.FailureSource, acc.FailureSource)
+				require.Equal(t, gone.LastError, acc.LastError)
+				require.Equal(t, gone.FailureEpoch, acc.FailureEpoch)
+				require.Equal(t, gone.LifecycleRevision+int64(i)+1, acc.LifecycleRevision)
+				require.Equal(t, gone.IdentityRevision+tc.identityDelta, acc.IdentityRevision)
+			}
+			updated, err := repos.AccountExts.GetAccountExt(ctx, id)
+			require.NoError(t, err)
+			require.True(t, updated.CodexOAuthToken != nil && *updated.CodexOAuthToken == "next")
+			require.True(t, updated.CodexOAuthRefreshToken != nil && *updated.CodexOAuthRefreshToken == "refresh-next")
+			require.Nil(t, updated.CodexPATKey)
+			require.True(t, reflect.DeepEqual(old.CodexIdentity, updated.CodexIdentity))
+			if typ == credential.TypeSIWC {
+				require.NotNil(t, updated.CodexIdentity)
+				require.True(t, domain.IdentityJSONEqual([]byte(replacement), updated.SIWCProfile))
+			} else {
+				require.Nil(t, updated.CodexIdentity)
+				require.True(t, domain.IdentityJSONEqual([]byte(replacement), updated.BPSProfile))
+			}
+		})
+	}
 }
 
 // TestCodexIdentityGroupStillExclusivePG 0002 拆索引后，Codex 组内部仍必须互斥：

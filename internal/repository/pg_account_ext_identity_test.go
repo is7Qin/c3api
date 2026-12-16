@@ -41,7 +41,7 @@ func seedCodexAccountWithExt(t *testing.T, repos *repository.Repository, name st
 func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 	repos := newPGRepos(t)
 	ctx := context.Background()
-	acc, _ := seedCodexAccountWithExt(t, repos, "ext-identity")
+	acc, ext := seedCodexAccountWithExt(t, repos, "ext-identity")
 
 	// 1) SDK 自动刷新：不触 accounts 行 ⇒ C/K 均不动。
 	require.NoError(t, repos.AccountExts.WriteOAuthRotation(ctx, acc.ID, 1, "tok-sdk", "rt-sdk", nil))
@@ -51,14 +51,16 @@ func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 	require.Equal(t, int64(1), afterSDK.IdentityRevision, "SDK refresh must not advance K")
 
 	// 2) 管理面 OAuth 轮转，凭据面**逐值相同**（幂等重写）：只推进 C。
-	require.NoError(t, repos.AccountExts.AdminWriteOAuthRotationCAS(ctx, acc.ID, 1, "tok-sdk", "rt-sdk", nil))
+	ext.CodexOAuthToken, ext.CodexOAuthRefreshToken = new("tok-sdk"), new("rt-sdk")
+	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, 1, nil))
 	idem, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), idem.LifecycleRevision, "admin write always advances C")
 	require.Equal(t, int64(1), idem.IdentityRevision, "idempotent credential rewrite must not advance K")
 
 	// 3) 管理面 OAuth 轮转，token 真的换了：C 与 K 同时推进。
-	require.NoError(t, repos.AccountExts.AdminWriteOAuthRotationCAS(ctx, acc.ID, 2, "tok-rotated", "rt-rotated", nil))
+	ext.CodexOAuthToken, ext.CodexOAuthRefreshToken = new("tok-rotated"), new("rt-rotated")
+	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, 2, nil))
 	rotated, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), rotated.LifecycleRevision)
@@ -91,25 +93,76 @@ func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 	require.Equal(t, int64(3), newIdentity.IdentityRevision, "installation change is an identity write")
 
 	// 6) PAT 轮转端点：值变 ⇒ K 推进；值不变 ⇒ 只推进 C。
-	require.NoError(t, repos.AccountExts.AdminWritePATKeyCAS(ctx, acc.ID, 5, "pat-1"))
-	afterPAT, err := repos.Accounts.GetAccount(ctx, acc.ID)
+	pat := seedOwnedAccount(t, repos, acc.TemplateID, 0, "pat-identity")
+	seedCodexKeyExtPG(t, repos, pat.ID, "pat@example.com", "pat-key", "pat-0")
+	patExt, err := repos.AccountExts.GetAccountExt(ctx, pat.ID)
 	require.NoError(t, err)
-	require.Equal(t, int64(6), afterPAT.LifecycleRevision)
-	require.Equal(t, int64(4), afterPAT.IdentityRevision)
-	require.NoError(t, repos.AccountExts.AdminWritePATKeyCAS(ctx, acc.ID, 6, "pat-1"))
-	afterPATSame, err := repos.Accounts.GetAccount(ctx, acc.ID)
+	patExt.CodexPATKey = new("pat-1")
+	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, patExt, 1, nil))
+	afterPAT, err := repos.Accounts.GetAccount(ctx, pat.ID)
 	require.NoError(t, err)
-	require.Equal(t, int64(7), afterPATSame.LifecycleRevision)
-	require.Equal(t, int64(4), afterPATSame.IdentityRevision, "rewriting the same PAT key must not advance K")
+	require.Equal(t, int64(2), afterPAT.LifecycleRevision)
+	require.Equal(t, int64(2), afterPAT.IdentityRevision)
+	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, patExt, 2, nil))
+	afterPATSame, err := repos.Accounts.GetAccount(ctx, pat.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), afterPATSame.LifecycleRevision)
+	require.Equal(t, int64(2), afterPATSame.IdentityRevision, "rewriting the same PAT key must not advance K")
+	updatedPAT, err := repos.AccountExts.GetAccountExt(ctx, pat.ID)
+	require.NoError(t, err)
+	require.True(t, updatedPAT.CodexPATKey != nil && *updatedPAT.CodexPATKey == "pat-1")
+	require.Nil(t, updatedPAT.CodexOAuthToken)
+	require.Equal(t, patExt.CodexIdentity, updatedPAT.CodexIdentity)
 
 	// 7) 只改过期时刻（token/refresh 未变）也是凭据面变更 ⇒ K 推进：过期时刻参与
 	//    上游鉴权有效性，不是"无消费者"的展示字段。
 	expires := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, repos.AccountExts.AdminWriteOAuthRotationCAS(ctx, acc.ID, 7, "tok-rotated", "rt-rotated", &expires))
+	ext.CodexOAuthExpiresAt = &expires
+	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, 5, nil))
 	afterExpiry, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
-	require.Equal(t, int64(8), afterExpiry.LifecycleRevision)
-	require.Equal(t, int64(5), afterExpiry.IdentityRevision, "expiry change is part of the credential face")
+	require.Equal(t, int64(6), afterExpiry.LifecycleRevision)
+	require.Equal(t, int64(4), afterExpiry.IdentityRevision, "expiry change is part of the credential face")
+	latest, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Equal(t, "i2", latest.CodexIdentity.InstallationID, "导入不能把安装位改回旧值")
+	require.True(t, expires.Equal(*latest.CodexOAuthExpiresAt))
+}
+
+// 重导只按实际能落库的过期时刻推进 K；同一微秒内的不同纳秒、时区不算变化。
+func TestPGReimportAccountCASExpiryPrecision(t *testing.T) {
+	ctx := t.Context()
+	repos := newPGRepos(t)
+	acc, ext := seedCodexAccountWithExt(t, repos, "ext-expiry")
+	base := time.Date(2026, 8, 25, 1, 20, 30, 123456000, time.UTC)
+	expires := base.Add(789 * time.Nanosecond)
+	for i, tc := range []struct {
+		input, stored *time.Time
+		delta         int64
+	}{
+		{&expires, &base, 1},
+		{&expires, &base, 0},
+		{new(base.Add(time.Nanosecond).In(time.FixedZone("+08", 8*60*60))), &base, 0},
+		{new(expires.Add(time.Microsecond)), new(base.Add(time.Microsecond)), 1},
+		{nil, nil, 1},
+		{nil, nil, 0},
+	} {
+		ext.CodexOAuthExpiresAt = tc.input
+		require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, acc.LifecycleRevision, nil))
+		got, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
+		require.NoError(t, err)
+		if tc.stored == nil {
+			require.Nil(t, got.CodexOAuthExpiresAt)
+		} else {
+			require.NotNil(t, got.CodexOAuthExpiresAt)
+			require.True(t, tc.stored.Equal(*got.CodexOAuthExpiresAt), "step %d", i)
+		}
+		after, err := repos.Accounts.GetAccount(ctx, acc.ID)
+		require.NoError(t, err)
+		require.Equal(t, acc.LifecycleRevision+1, after.LifecycleRevision, "step %d", i)
+		require.Equal(t, acc.IdentityRevision+tc.delta, after.IdentityRevision, "step %d", i)
+		acc = after
+	}
 }
 
 // TestPGAdminCredentialWriteVoidsOldIdentityVerdict 是上一条的**后果**用例：身份
@@ -118,9 +171,10 @@ func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 func TestPGAdminCredentialWriteVoidsOldIdentityVerdict(t *testing.T) {
 	repos := newPGRepos(t)
 	ctx := context.Background()
-	acc, _ := seedCodexAccountWithExt(t, repos, "ext-void")
+	acc, ext := seedCodexAccountWithExt(t, repos, "ext-void")
 
-	require.NoError(t, repos.AccountExts.AdminWriteOAuthRotationCAS(ctx, acc.ID, 1, "tok-2", "rt-2", nil))
+	ext.CodexOAuthToken, ext.CodexOAuthRefreshToken = new("tok-2"), new("rt-2")
+	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, 1, nil))
 	fresh, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), fresh.IdentityRevision)

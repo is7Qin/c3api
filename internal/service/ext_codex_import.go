@@ -28,10 +28,8 @@ import (
 //   - 不存在 → imported：**单行事务**（txRepo.CreateAccount + txRepo.
 //     UpsertAccountExt（NewCodexIdentity 生成 installation_id）+ txRepo.
 //     SetAccountGroups 可选——任一步失败整体回滚，无孤儿）；
-//   - 存在且类型匹配 → updated：**只更新凭据列**（oauth 三列 / pat 单列——
-//     identity/并发/权重/归属零触碰；全量 UpsertAccountExt 的 ClearX 清 NULL
-//     面禁用）；命中**已软删**账号时先换凭据、再复活它（清 deleted_at，见
-//     undeleteCodexAccount）——重新导入就是重新接管的意图，不再是行级 failed；
+//   - 存在且类型匹配 → updated：一次 CAS 更新对应凭据及登录资料，并且只清除
+//     本次读到的软删标记；安装位、失效状态、配置与分组不动；
 //   - 存在但类型不匹配 → 行级 failed（不跨类型混写；软删行同样不复活——凭据
 //     组都不同，复活一个装不上本次凭据的账号没有意义）。
 //
@@ -50,7 +48,7 @@ type codexImportRow struct {
 	oauthRT      string
 	oauthExpires *time.Time
 	patKey       string
-	bpsProfile   []byte // complete opaque profile, only used when creating BPS rows
+	bpsProfile   []byte // opaque profile, replaced together with the BPS OAuth columns
 	siwcProfile  []byte // `codex_identity.siwc` 子树（登录材料），仅 SIWC 行使用
 	maxConc      int    // 显式归一（缺省 25——导入面裁决覆盖账号表默认 8）
 }
@@ -348,7 +346,7 @@ func (e conflictErr) Error() string { return string(e) }
 func (e conflictErr) Unwrap() error { return ErrConflict }
 
 // importCodexAccounts 共享落库核心：逐行 查重 → imported（单行事务）/ updated
-// （仅凭据列，命中软删行时再复活）/ 跨类型行级 failed；返回**逐行结果**（成功行
+// （换凭据与清软删同事务）/ 跨类型行级 failed；返回**逐行结果**（成功行
 // 带账号定位）。批末一次 invalidate + publish；供应商面的财务视图换代（§4.6.3
 // 发布屏障）同属写核心——放在这里，新增入口（设备码登录）不可能漏掉；放在某个
 // 入口之后则必然漏。
@@ -397,8 +395,7 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 		return codexImportOutcome{}, err
 	}
 	if cur != nil {
-		// 存在：类型匹配 → updated（只更新凭据列）；不匹配 → 行级 failed
-		// （凭据列组不同，混写是脏——不跨类型 updated）
+		// 同一身份组内也不能跨类型写入。
 		if cur.CredentialType != credType {
 			return codexImportOutcome{}, conflictErr(fmt.Sprintf("凭据类型不匹配：已存在 %s 账号（codex_email=%q codex_account_id=%q）", cur.CredentialType, row.email, row.accountID))
 		}
@@ -406,17 +403,8 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 		if err != nil {
 			return codexImportOutcome{}, err
 		}
-		if err := s.updateCodexCredentials(ctx, cur.AccountID, row, credType); err != nil {
+		if err := s.updateCodexCredentials(ctx, acc, row, credType); err != nil {
 			return codexImportOutcome{}, err
-		}
-		// 软删账号：重新导入 = 明确的「重新接管」意图（凭据刚刚换新），所以是
-		// 更新 + 复活，不是整行 failed。顺序**先凭据、后复活**不是风格问题：
-		// 复活让删除标记不再否决这个账号，而凭据写失败时账号必须仍处于软删
-		// ——先复活后写就是"把一个还带着旧凭据的账号放回候选"。
-		if acc.DeletedAt != nil {
-			if err := s.undeleteCodexAccount(ctx, cur.AccountID); err != nil {
-				return codexImportOutcome{}, err
-			}
 		}
 		return codexImportOutcome{AccountID: cur.AccountID, AccountName: acc.Name}, nil
 	}
@@ -435,7 +423,7 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 		acc, err := tx.CreateAccount(ctx, &domain.Account{
 			Name: row.email, TemplateID: tplID, Enabled: codexImportEnabled(cfg),
 			MaxConcurrency: row.maxConc, // 显式写缺省（25）——不依赖表默认 8
-			// 配置面（body 级）只作用于新建行——updated 路径只更新凭据列。
+			// 配置面（body 级）只作用于新建行。
 			UpstreamCostMultiplierBp: codexImportMultiplierBp(cfg),
 			CacheDomain:              codexImportCacheDomain(cfg),
 			// 出口代理（同样仅新建行）：谓词已在批入口校验过（整批 404）。
@@ -446,25 +434,8 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 			return err
 		}
 		created = acc
-		ext := &domain.AccountExt{
-			AccountID: acc.ID, CredentialType: credType, CodexIdentity: identity,
-			CodexEmail: &row.email, CodexAccountID: &row.accountID,
-		}
-		if credType == credential.TypeBPS {
-			ext.BPSProfile = append([]byte(nil), row.bpsProfile...)
-		}
-		if credType == credential.TypeSIWC {
-			// `codex_identity.siwc` 子树（client_id/device_id/scope/… ）与 oauth
-			// 三列一起落库：两者必须同源（旧 client_id 配新 RT 刷新会 invalid_grant）。
-			ext.SIWCProfile = append([]byte(nil), row.siwcProfile...)
-		}
-		if credType.UsesOAuthColumns() {
-			ext.CodexOAuthToken = &row.oauthToken
-			ext.CodexOAuthRefreshToken = &row.oauthRT
-			ext.CodexOAuthExpiresAt = row.oauthExpires
-		} else {
-			ext.CodexPATKey = &row.patKey
-		}
+		ext := row.accountExt(acc.ID, credType)
+		ext.CodexIdentity = identity
 		if _, err := tx.UpsertAccountExt(ctx, ext); err != nil {
 			return err
 		}
@@ -484,86 +455,26 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 	return codexImportOutcome{AccountID: created.ID, AccountName: created.Name, Imported: true}, nil
 }
 
-// updateCodexCredentials updated 路径凭据列部分更新（oauth 三列 / pat 单列——
-// identity/email/并发/权重/归属零触碰），管理员 fenced：CAS expectedRevision +1。
-// SDK 内部刷新继续使用 WriteOAuthRotation（unfenced）。
-//
-// 三个写入口的选择是**列组 + 是否带 profile 子树**：
-//
-//   - codex-oauth → `AdminWriteOAuthRotationCAS`（只写三列，行为不变）；
-//   - BPS / SIWC → **共用一条** `AdminUpsertAccountExtCAS`（oauth 三列 + 各自的
-//     profile 子树，一次 CAS 整体替换）；
-//   - codex-pat → `AdminWritePATKeyCAS`。
-//
-// 为什么 SIWC 必须带子树：`client_id` 与 refresh_token 必须同源整体替换，
-// `AdminWriteOAuthRotationCAS` 只写三列、会把旧 client_id 留在 `siwc` 子树上
-// （下次刷新 invalid_grant 判死）。**绝不**走 `AdminWritePATKeyCAS`——SIWC/BPS
-// 都没有 pat 列语义。
-func (s *Service) updateCodexCredentials(ctx context.Context, accountID int64, row codexImportRow, credType credential.Type) error {
-	acc, err := s.store.GetAccount(ctx, accountID)
-	if err != nil {
-		return mapRepoErr(err)
+// accountExt 统一新建与重导的凭据列及登录资料。安装位只在新建时另填。
+func (row *codexImportRow) accountExt(accountID int64, credType credential.Type) *domain.AccountExt {
+	ext := &domain.AccountExt{
+		AccountID: accountID, CredentialType: credType,
+		CodexEmail: &row.email, CodexAccountID: &row.accountID,
+		BPSProfile: row.bpsProfile, SIWCProfile: row.siwcProfile,
 	}
-	expected := acc.LifecycleRevision
-	if credType == credential.TypeBPS || credType == credential.TypeSIWC {
-		// BPS 与 SIWC 共用一条 CAS 形状：oauth 三列 + **各自**的 profile 子树，一次
-		// `AdminUpsertAccountExtCAS` 整体替换。差别只在填哪棵树——所以合成一处，
-		// 避免两段近乎逐字相同的写面各自漂移（新增一个 oauth 列组类型时只有
-		// profile 的选择需要分支）。
-		//
-		// 为什么 SIWC 不能走 `AdminWriteOAuthRotationCAS`：它只写三列，会把旧
-		// `client_id` 留在 `codex_identity.siwc` 子树上 ⇒ 下次刷新 invalid_grant ⇒
-		// 判死。client_id 与新 RT 必须同源替换（spec §4.3）。
-		//
-		// CodexIdentity 留 nil：安装位不在本次写入的语义里，repository 的
-		// mergeIdentityForWrite 对 SIWC/BPS 免于「nil 即删除 installation_id」，
-		// 因此重登不会静默丢掉安装位。
-		ext := &domain.AccountExt{
-			AccountID: accountID, CredentialType: credType,
-			CodexEmail: &row.email, CodexAccountID: &row.accountID,
-			CodexOAuthToken: &row.oauthToken, CodexOAuthRefreshToken: &row.oauthRT,
-			CodexOAuthExpiresAt: row.oauthExpires,
-		}
-		if credType == credential.TypeBPS {
-			// profile 子树是**逐类型**的列数据，不是能力位：BPS 与 SIWC 各有一棵树，
-			// 这里只能按类型选。不要为这两行引入 `IsBPS()` 谓词调用——谓词预算只许
-			// 收小，且「写哪棵树」本来就不是可复用的能力问题。
-			ext.BPSProfile = append([]byte(nil), row.bpsProfile...)
-		} else {
-			ext.SIWCProfile = append([]byte(nil), row.siwcProfile...)
-		}
-		_, err := s.store.AdminUpsertAccountExtCAS(ctx, ext, expected)
-		return mapRepoErr(err)
+	if credType.UsesOAuthColumns() {
+		ext.CodexOAuthToken = &row.oauthToken
+		ext.CodexOAuthRefreshToken = &row.oauthRT
+		ext.CodexOAuthExpiresAt = row.oauthExpires
+	} else {
+		ext.CodexPATKey = &row.patKey
 	}
-	if credType == credential.TypeCodexOAuth {
-		return mapRepoErr(s.store.AdminWriteOAuthRotationCAS(ctx, accountID, expected, row.oauthToken, row.oauthRT, row.oauthExpires))
-	}
-	return mapRepoErr(s.store.AdminWritePATKeyCAS(ctx, accountID, expected, row.patKey))
+	return ext
 }
 
-// undeleteCodexAccount updated 路径的复活步骤（命中**已软删**账号时）：清掉删除
-// 标记，让刚换完凭据的账号重新成为存活账号（enabled/失效等其余门禁照旧）。软删
-// 判据由调用方从行内 deleted_at 取（accountExtQuery 不额外过滤软删，正是为了让
-// 这里能看见它）。
-//
-// 为什么先重读账号再 CAS：updateCodexCredentials 的三个分支都**无条件推进 C**
-// （写面水位），拿进入本行时那次读到的旧 C 去 CAS 必然 stale。重读与 CAS 之间
-// 夹进并发写（管理员改配置/另一行同键导入）时 CAS 失败 → 本行 failed、账号保持
-// 软删：宁可让操作者重试，也不复活"自己没见过的那一版"。对方已经复活时
-// deleted_at 为 nil ⇒ 幂等成功（不重复推进 C）。
-//
-// 只清删除标记：failed_at/last_error/failure_source 一律不动——失效恢复的唯一
-// 入口仍是 /accounts/{id}/recover（复活与恢复是两条轴，见 repository.
-// UndeleteAccountCAS 的注释）。
-func (s *Service) undeleteCodexAccount(ctx context.Context, accountID int64) error {
-	acc, err := s.store.GetAccount(ctx, accountID)
-	if err != nil {
-		return mapRepoErr(err)
-	}
-	if acc.DeletedAt == nil {
-		return nil
-	}
-	return mapRepoErr(s.store.UndeleteAccountCAS(ctx, accountID, acc.LifecycleRevision))
+// 删除本身不推进 C，所以 C 和删除标记必须都来自首次读取；冲突由调用方重试。
+func (s *Service) updateCodexCredentials(ctx context.Context, acc *domain.Account, row codexImportRow, credType credential.Type) error {
+	return mapRepoErr(s.store.AdminReimportAccountExtCAS(ctx, row.accountExt(acc.ID, credType), acc.LifecycleRevision, acc.DeletedAt))
 }
 
 // importKeyConflictErr 唯一索引冲突 → 行级 failed 文案（并发同键兜底面；

@@ -249,11 +249,6 @@ type AccountStore interface {
 	ListAccounts(ctx context.Context, q inputmodel.ListQuery) ([]*domain.Account, int64, error)
 	FailAccountCAS(ctx context.Context, id int64, expectedRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error
 	RecoverAccountCAS(ctx context.Context, id int64, expectedRevision int64) error
-	// UndeleteAccountCAS 软删复活（CAS 当前 C，清 deleted_at）：codex 凭据导入
-	// 命中已软删账号时的唯一复活入口。与 RecoverAccountCAS 是两条轴——它不碰
-	// failed_at/E（失效恢复仍只有 /accounts/{id}/recover 一条）。陈旧/越域 →
-	// repository.ErrStaleRevision（ErrConflict 的派生）。
-	UndeleteAccountCAS(ctx context.Context, id int64, expectedRevision int64) error
 	DeleteAccount(ctx context.Context, id int64) error
 	DeleteAccountsBatch(ctx context.Context, ids []int64) error
 	UpdateAccountsBatch(ctx context.Context, ids []int64, p inputmodel.AccountPatch) ([]repository.AccountWriteResult, error)
@@ -315,7 +310,7 @@ type TemplateExtReadStore interface {
 // 先写者胜）——并发双导入同一账号不覆盖不报错。
 //
 // 写入面只暴露**围栏动词**：管理面全量写走 AdminUpsertAccountExtCAS（CAS +
-// 推进 C，按值推进 K），凭据轮转走 AdminWrite*CAS；无围栏的 UpsertAccountExt
+// 推进 C，按值推进 K），同键重导走 AdminReimportAccountExtCAS；无围栏的 UpsertAccountExt
 // 只作为事务内动词存在（TxStore，批量导入在单事务里建行），不投给 service。
 type AccountExtStore interface {
 	AdminUpsertAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64) (*domain.AccountExt, error)
@@ -335,8 +330,8 @@ type AccountExtStore interface {
 	// WriteOAuthRotation oauth 凭据三列部分更新（SDK 轮转回写）：带来源身份代际
 	// 围栏（不增任何代际；K 已被管理面推进 ⇒ ErrStaleIdentityRevision）。
 	WriteOAuthRotation(ctx context.Context, accountID int64, expectedIdentityRevision int64, at, rt string, expiresAt *time.Time) error
-	AdminWriteOAuthRotationCAS(ctx context.Context, accountID int64, expectedRevision int64, at, rt string, expiresAt *time.Time) error
-	AdminWritePATKeyCAS(ctx context.Context, accountID int64, expectedRevision int64, patKey string) error
+	// 同键重导：按首次读取的 C 和删除标记，原子更新凭据并清软删，不恢复失效。
+	AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error
 }
 
 // EmailTemplateStore 邮件模板持久化。

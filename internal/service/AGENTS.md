@@ -185,14 +185,10 @@
 - **落库复用批量导入核心**：`siwcImportRow` → `newSIWCOAuthRow` → `importCodexAccounts
   (..., TypeSIWC, config)`；幂等键 `(codex_email, codex_account_id=id_token.sub)`。
   新建 = 导入缺省配置（凭据列组判据读能力位 `credType.UsesOAuthColumns()`）；已存在 =
-  `updateCodexCredentials` 的 **BPS/SIWC 共用**分支，**一次 `AdminUpsertAccountExtCAS`**
-  整体替换 oauth 三列 + 该类型自己的 profile 子树（`BPSProfile` / `SIWCProfile`）。
-  为什么不用 `AdminWriteOAuthRotationCAS`：它只写三列，会把**旧 `client_id` 留在
-  子树上** ⇒ 下次刷新 `invalid_grant` ⇒ 判死。`client_id` 与新 RT 必须同源替换。
-  codex-oauth 仍走 `AdminWriteOAuthRotationCAS`（行为不变）；"填哪棵 profile 树"用
-  **类型字面量**比较而不是 `IsBPS()`——谓词预算只许收小，且写哪棵树不是可复用的能力位。
-  `CodexIdentity` 传 nil（repository 的 `mergeIdentityForWrite` 对 SIWC 豁免 ⇒ 安装位
-  不被清掉）。
+  `updateCodexCredentials` → `AdminReimportAccountExtCAS`，凭据写和清软删同一事务、
+  共用首次读取的 C 和 `deleted_at`。只更新对应列组；SIWC/BPS 同时替换自己的 profile，
+  以免旧 `client_id` 配新 RT 下次刷新 `invalid_grant`。安装位由仓储自锁内信封沿用，
+  不改失效状态或 E。普通编辑与 SDK 轮转不清软删。
 - **创建面**：`CreateAccount` 对 `tpl.CredentialType.LoginOnly()`（BPS/SIWC）一律 400，
   判据读能力位而不是类型字面量（谓词预算因此收缩：`service/account.go` 5→4、全局 55→54）。
   **文案按类型分流**：BPS 那句 `use device login to create a BPS account` 是既有契约

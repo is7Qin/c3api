@@ -40,7 +40,9 @@
   `installation_id`——少了豁免，一次重登就静默删掉安装位（域不变量）。落盘判据是
   **合并后的 envelope**（`identity != nil` 才 Set，否则 Clear），不是
   `next.CodexIdentity`；两个写入口（`UpsertAccountExt` / `AdminUpsertAccountExtCAS`）
-  都把它交给 `upsertAccountExtRow`。门禁：`TestMergeIdentityForWriteSIWC*`。
+  都把它交给 `upsertAccountExtRow`。`AdminReimportAccountExtCAS` 只更新既有匹配行，
+  SIWC/BPS 同样按锁内信封合并 profile，其余类型不写信封。账号锁后比较 C 和原 `deleted_at`，
+  换凭据与清软删同事务；C 只推进一次、K 按值、失效状态与 E 不动。门禁：`TestMergeIdentityForWriteSIWC*`。
 - **`identityenv` 子树的投影是纯读**：`projectCodexIdentity` 把 `installation_id` 与
   `siwc` 子树一起投影到 `domain.AccountExt`（`SIWCProfile` 保留原始字节，结构校验留到
   `domain.CredentialFromExt`）。脏 `siwc` 值的表现是「登录材料缺失 ⇒ 凭据不完整」，

@@ -136,6 +136,7 @@ func roundBillingProxy(t *testing.T, logPath string) (*Proxy, *captureLogStore, 
 		var err error
 		logger, err = logx.New("warn", logPath)
 		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, logger.Close()) })
 	}
 	errlogW := usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 4096, FlushInterval: time.Hour}, errRows, nil)
 	p := New(cfg, sched, rec, clients, auth, logger, &BillingHooks{

@@ -375,7 +375,7 @@ func TestImportCodexSoftDeletedAccount(t *testing.T) {
 	acc, err := store.GetAccount(ctx, ext.AccountID)
 	require.NoError(t, err)
 	require.Nil(t, acc.DeletedAt, "账号已复活（deleted_at 清空）")
-	require.Equal(t, revBefore+2, acc.LifecycleRevision, "凭据写与复活各自推进一次 C")
+	require.Equal(t, revBefore+1, acc.LifecycleRevision, "凭据写与复活是一次命令")
 	ext2, err := store.FindAccountExtByCodexKey(ctx, "del@example.com", "del", credential.TypeCodexOAuth)
 	require.NoError(t, err)
 	require.Equal(t, "at-2", *ext2.CodexOAuthToken, "凭据已换新")
@@ -385,13 +385,12 @@ func TestImportCodexSoftDeletedAccount(t *testing.T) {
 // failCredentialWriteStore 凭据写入故障注入（其余方法沿用 fakeStore）。
 type failCredentialWriteStore struct{ *fakeStore }
 
-func (failCredentialWriteStore) AdminWriteOAuthRotationCAS(context.Context, int64, int64, string, string, *time.Time) error {
+func (failCredentialWriteStore) AdminReimportAccountExtCAS(context.Context, *domain.AccountExt, int64, *time.Time) error {
 	return errors.New("credentials write failed")
 }
 
 // TestImportCodexSoftDeletedAccountCredentialFailureKeepsDeleted 凭据写失败 ⇒
-// 账号**保持软删**：顺序契约（先凭据、后复活）要求账号绝不带着旧凭据回到选号面。
-// 行级 failed 可重试，重试收敛（下一次导入先写凭据、成功后才复活）。
+// 账号**保持软删**：未提交的重导不能让账号带着旧凭据回到选号面。
 func TestImportCodexSoftDeletedAccountCredentialFailureKeepsDeleted(t *testing.T) {
 	ctx := context.Background()
 	store := newFakeStore()

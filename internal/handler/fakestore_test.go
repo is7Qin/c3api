@@ -18,6 +18,7 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/inputmodel"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/repository/repotest"
 	"github.com/is7qin/c3api/internal/service"
 )
 
@@ -400,23 +401,6 @@ func (f *fakeStore) RecoverAccountCAS(ctx context.Context, id int64, expectedRev
 	return nil
 }
 
-// UndeleteAccountCAS 软删复活镜像（fenced）：CAS C 并置 expected+1，清 DeletedAt。
-// 只清删除标记——失效三列不动（与生产同语义：复活不是失效恢复）。
-func (f *fakeStore) UndeleteAccountCAS(ctx context.Context, id int64, expectedRevision int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	cur, ok := f.accs[id]
-	if !ok {
-		return missingErr(id)
-	}
-	if cur.LifecycleRevision != expectedRevision {
-		return fmt.Errorf("%w: id=%d expected revision %d stale", repository.ErrStaleRevision, id, expectedRevision)
-	}
-	cur.DeletedAt = nil
-	cur.LifecycleRevision = expectedRevision + 1
-	return nil
-}
-
 func (f *fakeStore) DeleteAccount(ctx context.Context, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -731,45 +715,10 @@ func (f *fakeStore) WriteOAuthRotation(ctx context.Context, accountID int64, exp
 	return nil
 }
 
-// AdminWriteOAuthRotationCAS 管理员 OAuth 轮转镜像（fenced + ext 行缺失 → ErrNotFound）。
-func (f *fakeStore) AdminWriteOAuthRotationCAS(ctx context.Context, accountID int64, expectedRevision int64, at, rt string, expiresAt *time.Time) error {
+func (f *fakeStore) AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	acc, ok := f.accs[accountID]
-	if !ok {
-		return missingErr(accountID)
-	}
-	if acc.LifecycleRevision != expectedRevision {
-		return fmt.Errorf("%w: account_id=%d expected revision %d stale", repository.ErrConflict, accountID, expectedRevision)
-	}
-	e, ok := f.accExts[accountID]
-	if !ok {
-		return fmt.Errorf("%w: account_id=%d ext row missing", repository.ErrNotFound, accountID)
-	}
-	e.CodexOAuthToken = &at
-	e.CodexOAuthRefreshToken = &rt
-	e.CodexOAuthExpiresAt = expiresAt
-	acc.LifecycleRevision = expectedRevision + 1
-	return nil
-}
-
-func (f *fakeStore) AdminWritePATKeyCAS(ctx context.Context, accountID int64, expectedRevision int64, patKey string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	acc, ok := f.accs[accountID]
-	if !ok {
-		return missingErr(accountID)
-	}
-	if acc.LifecycleRevision != expectedRevision {
-		return fmt.Errorf("%w: account_id=%d expected revision %d stale", repository.ErrConflict, accountID, expectedRevision)
-	}
-	e, ok := f.accExts[accountID]
-	if !ok {
-		return fmt.Errorf("%w: account_id=%d ext row missing", repository.ErrNotFound, accountID)
-	}
-	e.CodexPATKey = &patKey
-	acc.LifecycleRevision = expectedRevision + 1
-	return nil
+	return repotest.ReimportAccountExtCAS(ctx, f.accs, f.accExts, e, expectedRevision, deletedAt)
 }
 
 func (f *fakeStore) AdminUpsertAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64) (*domain.AccountExt, error) {

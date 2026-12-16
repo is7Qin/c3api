@@ -61,7 +61,7 @@ const (
 // 判定统一为"归一后按值"：指针 nil 与空值等价（该写面的 nil = 清空）。
 // cur == nil（无既有行 = 首次创建）视为变更。
 //
-// 这是 ext 侧唯一的身份变更判据：三个管理面凭据写点都调用它，不得各自重写
+// 这是 ext 侧唯一的身份变更判据：全量 PUT 和同键重导都调用它，不得各自重写
 // 一份字段清单。幂等重写（值未变）返回 false ⇒ 只推进 C、不推进 K（spec §3.5）。
 func extIdentityChanged(cur, next *domain.AccountExt, fields ...extIdentityField) bool {
 	if cur == nil {
@@ -150,9 +150,8 @@ func loadAccountExtInTx(ctx context.Context, tx *ent.Client, accountID int64) (*
 //
 // **作用域（§2.5）**：ctx 带作用域时 owner 谓词同样 AND 进本 UPDATE——越域账号
 // 影响 0 行，调用方按「stale/越域」同一分支拒绝（不写他人行、不推进他人代际）。
-func bumpAccountGeneration(ctx context.Context, tx *ent.Client, accountID, expectedRevision int64, advanceIdentity bool) (int, error) {
-	u := tx.Account.Update().
-		Where(account.IDEQ(accountID), account.LifecycleRevisionEQ(expectedRevision)).
+func bumpAccountGeneration(ctx context.Context, u *ent.AccountUpdate, accountID, expectedRevision int64, advanceIdentity bool) (int, error) {
+	u = u.Where(account.IDEQ(accountID), account.LifecycleRevisionEQ(expectedRevision)).
 		AddLifecycleRevision(1)
 	u = accountOwnerUpdate(ctx, u)
 	if advanceIdentity {
@@ -162,7 +161,7 @@ func bumpAccountGeneration(ctx context.Context, tx *ent.Client, accountID, expec
 }
 
 // UpsertAccountExt is the existing transaction import entry point. For BPS it
-// is insert-only and inside WithTx; replacement must use AdminUpsertAccountExtCAS.
+// is insert-only and inside WithTx; replacement requires a fenced write.
 func (r *AccountExtRepo) UpsertAccountExt(ctx context.Context, e *domain.AccountExt) (*domain.AccountExt, error) {
 	if e == nil {
 		return nil, ErrInvalidInput
@@ -803,74 +802,95 @@ WHERE e.account_id = $1`
 	return &cred, nil
 }
 
-// AdminWriteOAuthRotationCAS 管理员 OAuth 轮转（fenced）：CAS expectedRevision，
-// 无条件推进 C，并在凭据面**按值变更**时推进 K；ext 三列与计数器同事务。
-// SDK 内部刷新继续使用 WriteOAuthRotation（unfenced，不触 accounts 行、K 中性）。
-func (r *AccountExtRepo) AdminWriteOAuthRotationCAS(ctx context.Context, accountID int64, expectedRevision int64, at, rt string, expiresAt *time.Time) error {
-	tx, err := r.client.Tx(ctx)
-	if err != nil {
-		return err
+// AdminReimportAccountExtCAS 只更新同键同类型的既有行。删除不推进 C，故同时
+// 校验原 deleted_at（包括再次删除）；清标记不等于恢复失效，不触碰 E 或失效列。
+func (r *AccountExtRepo) AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error {
+	if e == nil || derefString(e.CodexEmail) == "" || derefString(e.CodexAccountID) == "" {
+		return ErrInvalidInput
 	}
-	defer tx.Rollback() // nolint:errcheck
-	cur, err := loadAccountExtInTx(ctx, tx.Client(), accountID)
-	if err != nil {
-		return err
-	}
-	advanceIdentity := extIdentityChanged(cur, &domain.AccountExt{
-		CodexOAuthToken:        &at,
-		CodexOAuthRefreshToken: &rt,
-		CodexOAuthExpiresAt:    expiresAt,
-	}, extOAuthToken, extOAuthRefresh, extOAuthExpires)
-	n, err := bumpAccountGeneration(ctx, tx.Client(), accountID, expectedRevision, advanceIdentity)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return fmt.Errorf("%w: account_id=%d expected revision %d stale or outside scope", ErrStaleRevision, accountID, expectedRevision)
-	}
-	u := tx.AccountExt.Update().Where(accountext.AccountIDEQ(accountID)).SetCodexOauthToken(at).SetCodexOauthRefreshToken(rt)
-	if expiresAt != nil {
-		u = u.SetCodexOauthExpiresAt(*expiresAt)
-	} else {
-		u = u.ClearCodexOauthExpiresAt()
-	}
-	n2, err := u.Save(ctx)
-	if err != nil {
-		return err
-	}
-	if n2 == 0 {
-		return fmt.Errorf("%w: account_id=%d ext row missing", ErrNotFound, accountID)
-	}
-	return tx.Commit()
-}
-
-// AdminWritePATKeyCAS 管理员 PAT 轮转（fenced）：同 AdminWriteOAuthRotationCAS。
-func (r *AccountExtRepo) AdminWritePATKeyCAS(ctx context.Context, accountID int64, expectedRevision int64, patKey string) error {
-	tx, err := r.client.Tx(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	cur, err := loadAccountExtInTx(ctx, tx.Client(), accountID)
-	if err != nil {
-		return err
-	}
-	advanceIdentity := extIdentityChanged(cur, &domain.AccountExt{CodexPATKey: &patKey}, extPATKey)
-	n, err := bumpAccountGeneration(ctx, tx.Client(), accountID, expectedRevision, advanceIdentity)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return fmt.Errorf("%w: account_id=%d expected revision %d stale or outside scope", ErrStaleRevision, accountID, expectedRevision)
-	}
-	n2, err := tx.AccountExt.Update().Where(accountext.AccountIDEQ(accountID)).SetCodexPatKey(patKey).Save(ctx)
-	if err != nil {
-		return err
-	}
-	if n2 == 0 {
-		return fmt.Errorf("%w: account_id=%d ext row missing", ErrNotFound, accountID)
-	}
-	return tx.Commit()
+	return withWriteTx(ctx, r.driver, func(client *ent.Client, driver dialect.Driver) error {
+		if err := lockOwnedAccountForUpdate(ctx, driver, e.AccountID); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return ErrStaleRevision
+			}
+			return err
+		}
+		if err := validateAccountExtTemplate(ctx, client, e); err != nil {
+			return err
+		}
+		// SDK 轮转只写 ext、不锁账号；按值判 K 要与本次改写看见同一版 ext。
+		cur, err := client.AccountExt.Query().Where(
+			accountext.AccountIDEQ(e.AccountID), accountext.CredentialTypeEQ(string(e.CredentialType)),
+			accountext.CodexEmailEQ(*e.CodexEmail), accountext.CodexAccountIDEQ(*e.CodexAccountID),
+			func(s *entsql.Selector) { s.ForUpdate() },
+		).Only(ctx)
+		if ent.IsNotFound(err) {
+			return ErrStaleRevision
+		}
+		if err != nil {
+			return err
+		}
+		old := accountExtColumns(cur)
+		next := *e
+		update := client.AccountExt.Update().Where(accountext.IDEQ(cur.ID))
+		var changed bool
+		switch {
+		case next.CredentialType.UsesOAuthColumns():
+			if next.CodexOAuthToken == nil || next.CodexOAuthRefreshToken == nil {
+				return ErrInvalidInput
+			}
+			update.SetCodexOauthToken(*next.CodexOAuthToken).SetCodexOauthRefreshToken(*next.CodexOAuthRefreshToken)
+			if next.CodexOAuthExpiresAt != nil {
+				// pgx 写 timestamptz 截至微秒；判 K 与写入用同一个可持久化值。
+				next.CodexOAuthExpiresAt = new(next.CodexOAuthExpiresAt.Truncate(time.Microsecond))
+				update.SetCodexOauthExpiresAt(*next.CodexOAuthExpiresAt)
+			} else {
+				update.ClearCodexOauthExpiresAt()
+			}
+			changed = extIdentityChanged(old, &next, extOAuthToken, extOAuthRefresh, extOAuthExpires)
+		case next.CredentialType == credential.TypeCodexPAT && next.CodexPATKey != nil:
+			changed = extIdentityChanged(old, &next, extPATKey)
+			update.SetCodexPatKey(*next.CodexPATKey)
+		default:
+			return ErrInvalidInput
+		}
+		// 登录资料与新 RT 同源替换；安装位及其它子树从锁内读到的信封沿用。
+		switch next.CredentialType {
+		case credential.TypeBPS, credential.TypeSIWC:
+			next.CodexIdentity = nil
+			identity, err := mergeIdentityForWrite(cur, &next)
+			if err != nil {
+				return err
+			}
+			profileChanged, err := identityEnvelopeChanged(cur, identity)
+			if err != nil {
+				return err
+			}
+			changed = changed || profileChanged
+			update.SetCodexIdentity(identity)
+		}
+		accountUpdate := client.Account.Update()
+		if deletedAt == nil {
+			accountUpdate.Where(account.DeletedAtIsNil())
+		} else {
+			accountUpdate.Where(account.DeletedAtEQ(*deletedAt)).ClearDeletedAt()
+		}
+		n, err := bumpAccountGeneration(ctx, accountUpdate, e.AccountID, expectedRevision, changed)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrStaleRevision
+		}
+		n, err = update.Save(ctx)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 // AdminUpsertAccountExtCAS 管理员 PUT /ext（fenced）：CAS revision，无条件推进 C，
@@ -908,7 +928,7 @@ func (r *AccountExtRepo) AdminUpsertAccountExtCAS(ctx context.Context, e *domain
 		}
 		advanceIdentity := identityChanged || extIdentityChanged(accountExtColumns(cur), e,
 			extCredentialType, extOAuthToken, extOAuthRefresh, extOAuthExpires, extPATKey, extEmail, extCodexAccountID)
-		n, err := bumpAccountGeneration(ctx, client, e.AccountID, expectedRevision, advanceIdentity)
+		n, err := bumpAccountGeneration(ctx, client.Account.Update(), e.AccountID, expectedRevision, advanceIdentity)
 		if err != nil {
 			return err
 		}
