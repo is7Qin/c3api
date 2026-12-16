@@ -16,6 +16,9 @@
 // 纯函数（无 React、无请求）：node --test 直接跑，见 subscription-visibility.test.ts。
 
 // 四条路由（管理面两页 + 用户面两页），与 App.tsx 的路由字面量、菜单项共用同一组值。
+//
+// ⚠ 这个数组是 D3（spec subscription-console）的**冻结契约**：`subscription-visibility.test.ts`
+// 逐项断言「恰四页」。切片 F 的运营报表页**不并进来**（见下一段），否则那个用例会红。
 export const SUBSCRIPTION_PATHS = [
   '/app/subscription-plans',
   '/app/subscriptions',
@@ -23,9 +26,20 @@ export const SUBSCRIPTION_PATHS = [
   '/user/subscription',
 ] as const
 
-// 订阅面路径：按段匹配，`/app/subscriptions-x`、`/user/plans2` 这类前缀相同的路径不算。
+// 切片 F 追加的**订阅面管理页**（运营报表，spec subscription-reports §4.5）。
+//
+// 它和上面四条路由在**同一个订阅开关闸门内**（路由挂进 `SubscriptionFeatureGate` 的
+// `RequireAdmin` 支，开关关闭 ⇒ 404；菜单项同样由 `subscriptionNavFor` 去掉），
+// 所以它必须参与 `isSubscriptionPath` 的路径域判定——但它不是 D3 的「四页」，
+// 因此单独成表（不动冻结数组）。
+export const SUBSCRIPTION_REPORT_PATHS = ['/app/subscription-reports'] as const
+
+// 订阅面路径（D3 四页 ∪ 切片 F 的报表页）：按段匹配，
+// `/app/subscriptions-x`、`/user/plans2` 这类前缀相同的路径不算。
 export function isSubscriptionPath(pathname: string): boolean {
-  return SUBSCRIPTION_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`))
+  return [...SUBSCRIPTION_PATHS, ...SUBSCRIPTION_REPORT_PATHS].some(
+    (p) => pathname === p || pathname.startsWith(`${p}/`),
+  )
 }
 
 // 菜单（管理组与用户组共用）：关闭时去掉订阅面四页，其余保序；开启时原样返回同一数组。

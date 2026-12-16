@@ -431,3 +431,82 @@ describe('D3 评审轮修复（读失败三态 / 开框 reset / 页面级错误�
     assert.equal(count(PLANS, 'subscriptions.plans.staleRow'), 1, '退回列表行必须在框内可见')
   })
 })
+
+// —— 切片 F：订阅运营报表页（spec subscription-reports §4.5 / F6）——
+//
+// 本页是**管理面第三个订阅页**，与 D3 四页共用同一个订阅开关闸门，但**不**加进
+// `SUBSCRIPTION_PATHS`（那个数组是 D3 的冻结契约，恰四页）：路由挂进既有
+// `RequireAdmin` 支，路径域判定由 `SUBSCRIPTION_REPORT_PATHS` 覆盖。
+const REPORTS = stripComments(read('../pages/subscription-reports.tsx'))
+const OPS = stripComments(read('../pages/ops.tsx'))
+
+describe('F 运营报表页（管理面第三页）', () => {
+  it('路由在既有 RequireAdmin 支内，且不新增角色门控实例（仍恰 4 个）', () => {
+    const gate = blockOf(APP, 'element: <SubscriptionFeatureGate />')
+    const admin = blockOf(gate, 'element: <RequireAdmin />')
+    assert.equal(count(admin, "path: 'app/subscription-reports'"), 1, '报表路由必须在订阅闸门的 RequireAdmin 支内')
+    assert.equal(count(APP_FLAT, "path: 'app/subscription-reports'"), 1, '路由恰一处')
+    assert.equal(countRe(APP_FLAT, /element: <RequireAdmin \/>/g), 4, '不得新增角色门控实例（复用既有块）')
+  })
+
+  it('菜单项恰一处，且开关关闭时由 subscriptionNavFor 去掉（路径域含报表页）', () => {
+    assert.equal(count(SHELL, "to: '/app/subscription-reports'"), 1)
+    const vis = read('./subscription-visibility.ts')
+    assert.ok(vis.includes("export const SUBSCRIPTION_REPORT_PATHS = ['/app/subscription-reports'] as const"))
+    assert.ok(
+      vis.includes('[...SUBSCRIPTION_PATHS, ...SUBSCRIPTION_REPORT_PATHS]'),
+      'isSubscriptionPath 必须同时覆盖 D3 四页与报表页（否则关掉开关后菜单仍露出 404 入口）',
+    )
+    // D3 的冻结数组不得被改动（它自己的用例逐项断言「恰四页」）。
+    assert.equal((vis.match(/SUBSCRIPTION_PATHS = \[/g) ?? []).length, 1)
+  })
+
+  it('窗口选择器来自 lib，上限取服务端回执（不写死天数）', () => {
+    assert.equal(count(REPORTS, 'reportWindowOptions('), 1, '候选值只来自 lib')
+    assert.ok(REPORTS.includes('window.max_days'), '上限必须取服务端窗口回执')
+    assert.ok(REPORTS.includes('REPORT_DEFAULT_DAYS'), '缺省窗口来自 lib 常量')
+    assert.equal(countRe(REPORTS, /\[\s*7\s*,\s*30\s*,\s*90\s*,\s*365\s*\]/), 0, '页面不得写死候选天数')
+  })
+
+  it('六组口径各一个卡片 + 现金流用既有 chart + disclaimer 原样渲染', () => {
+    for (const fn of ['CashFlowCard', 'MRRCard', 'PlanDistributionCard', 'CreditUsageCard', 'CloseReasonsCard', 'LifecycleCard']) {
+      assert.equal(count(REPORTS, `function ${fn}(`), 1, `缺少卡片 ${fn}`)
+    }
+    assert.ok(REPORTS.includes("from '@/components/ui/chart'"), '现金流必须用既有 chart 组件（零新依赖）')
+    assert.equal(countRe(REPORTS, /<ChartContainer/g), 1, '只有现金流一段用图表（其余是表格）')
+    assert.ok(REPORTS.includes('report.disclaimer.map('), 'disclaimer 由服务端下发，原样渲染')
+    assert.ok(REPORTS.includes('bpText('), '比例展示走 lib（分母 0 ⇒ 0）')
+    assert.ok(REPORTS.includes('fmtUSD('), '金额展示走 components/fmt（API 已是 USD）')
+    // 升级组 granted 与 charged 必须分列（两列都在表头里）。
+    for (const k of ['closeReasons.charged', 'closeReasons.granted', 'closeReasons.discount']) {
+      assert.ok(REPORTS.includes(k), `缺少分列字段 ${k}`)
+    }
+  })
+
+  it('空态/错误/加载三态齐备，且不渲染服务端原文', () => {
+    assert.ok(REPORTS.includes('<Skeleton'), '加载态')
+    assert.ok(REPORTS.includes('subscriptions.reports.loadFailed'), '错误态固定文案')
+    assert.ok(REPORTS.includes('subscriptions.reports.retry'), '错误态可重试')
+    assert.ok(REPORTS.includes('subscriptions.reports.cashFlow.empty'), '空态文案')
+    assert.ok(REPORTS.includes('.refetch()'), '错误态必须能重新拉取')
+    assert.equal(count(REPORTS, 'errMsg'), 0, '不得使用服务端原文')
+    assert.equal(count(REPORTS, 'Error)?.message'), 0, '不得渲染 error.message')
+    assert.equal(count(REPORTS, '.message}'), 0, '不得渲染 error.message')
+  })
+
+  it('ops 告警条：阈值与判据来自 lib，sweep 间隔从 getSettings 读', () => {
+    assert.equal(count(OPS, 'subscriptionSweepAlerts('), 1, '告警判据只允许一处')
+    assert.equal(count(OPS, 'sweepIntervalFromSettings('), 1)
+    assert.equal(count(OPS, 'api.getSettings()'), 1, '间隔必须来自运行时设置')
+    assert.ok(OPS.includes('ops.subscriptionAlerts.reclaim'))
+    assert.ok(OPS.includes('ops.subscriptionAlerts.issueLag'))
+    assert.equal(countRe(OPS, /RECLAIM_BACKLOG_ALERT_ROWS/g), 2, 'import + 渲染各一处')
+    assert.equal(countRe(OPS, /ISSUE_LAG_ALERT_FACTOR/g), 2, 'import + 渲染各一处')
+  })
+
+  it('client 新增 getSubscriptionReport 一个方法，页面文件存在', () => {
+    assert.equal(count(CLIENT, 'getSubscriptionReport = ('), 1)
+    assert.ok(CLIENT.includes("'/subscription-reports'"))
+    assert.equal(existsSync(new URL('../pages/subscription-reports.tsx', import.meta.url)), true)
+  })
+})

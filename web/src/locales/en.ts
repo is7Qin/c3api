@@ -236,6 +236,7 @@ export default {
     "redemptions": "Redemption codes",
     "subscriptionPlans": "Subscription plans",
     "subscriptions": "Subscriptions",
+    "subscriptionReports": "Subscription reports",
     "orders": "Payment orders",
     "paymentAccounts": "Payment accounts",
     "pricing": "Pricing",
@@ -2339,6 +2340,11 @@ export default {
     "loadFailedTitle": "Failed to load ops data",
     "loadFailedDesc": "Check backend service and admin access",
     "loadFailedWarning": "Refresh failed — showing the last data",
+    "subscriptionAlerts": {
+      "title": "Subscription sweep alert",
+      "reclaim": "Orphan credit reclaim backlog: {{rows}} rows (threshold {{threshold}})",
+      "issueLag": "Renewal issue lag: {{seconds}}s > {{threshold}}s (2 × the {{interval}}s sweep interval)"
+    },
     "noWorkers": "No worker observations",
     "noSnapshots": "No snapshots",
     "boolYes": "Yes",
@@ -2594,6 +2600,7 @@ export default {
       "reclaim_backlog_rows": "Reclaim backlog rows",
       "renewal_pending_orders": "Pending renewal orders",
       "wallet_credit_age_seconds": "Oldest in-use credit (s)",
+      "events_pruned": "Audit events pruned",
       "tracked_keys": "Slot session keys tracked",
       "missing": "Slot session keys missing"
     },
@@ -3615,6 +3622,83 @@ export default {
       "expire": "Expired",
       "revoke": "Revoked",
       "upgrade": "Upgraded"
+    },
+    "reports": {
+      "title": "Subscription reports",
+      "subtitle": "Cash flow, MRR, plan mix, inferred credit usage, close reasons and lifecycle — read-only over the operational tables (no request-level attribution).",
+      "window": "Window",
+      "windowDays": "Last {{days}} days",
+      "maxDays": "Server limit: {{days}} days",
+      "range": "{{from}} → {{to}} (UTC)",
+      "asOf": "as of {{time}}",
+      "refresh": "Refresh",
+      "loadFailed": "Failed to load the report",
+      "loadFailedDesc": "Check the backend and admin access; the last successful snapshot is kept while polling.",
+      "retry": "Retry",
+      "cashFlow": {
+        "title": "Cash flow",
+        "desc": "Paid subscription orders by payment date (UTC day buckets). A yearly plan spikes in its payment month — that is cash flow, not smoothed revenue.",
+        "total": "Total in window",
+        "date": "UTC day",
+        "amount": "Amount",
+        "empty": "No paid subscription orders in this window"
+      },
+      "mrr": {
+        "title": "MRR",
+        "desc": "Point-in-time: active/grace subscriptions at their current open-cycle price, normalized per month. Independent of the window.",
+        "total": "Normalized MRR",
+        "plan": "Plan",
+        "mrr": "MRR",
+        "active": "Active",
+        "empty": "No active subscriptions"
+      },
+      "planDistribution": {
+        "title": "Plan mix",
+        "desc": "Cycles whose period ends inside the window, grouped by plan (open cycles included).",
+        "plan": "Plan",
+        "cycles": "Cycles",
+        "granted": "Granted",
+        "empty": "No cycles ended in this window"
+      },
+      "creditUsage": {
+        "title": "Credit usage (inferred)",
+        "desc": "Inference, not attribution: granted minus unused at close, over settled cycles only (open cycles report unused = 0 and would read as 100% used).",
+        "granted": "Granted",
+        "used": "Used",
+        "ratio": "Used ratio",
+        "plan": "Plan",
+        "empty": "No settled cycles in this window"
+      },
+      "closeReasons": {
+        "title": "Unused / revoke / upgrade offset",
+        "desc": "Settled cycles grouped by close reason. An upgrade cycle's granted and charged differ by design (proration and credit offset), so they stay in separate columns.",
+        "reason": "Close reason",
+        "unused": "Unused",
+        "discount": "Credit offset",
+        "charged": "Charged",
+        "granted": "Granted",
+        "expire": "Expired",
+        "revoke": "Revoked",
+        "upgrade": "Upgraded",
+        "empty": "No settled cycles in this window"
+      },
+      "lifecycle": {
+        "title": "Active / terminated",
+        "desc": "Status counts are the current derived carrier (as of the timestamp above). Terminated and the opening base are approximations rebuilt from cycles and cancellation times.",
+        "active": "Active",
+        "grace": "Grace",
+        "pending": "Pending",
+        "canceled": "Canceled",
+        "terminated": "Terminated (window)",
+        "openingBase": "Opening base",
+        "churn": "Churn rate",
+        "approximate": "Approximate",
+        "empty": "No subscriptions yet"
+      },
+      "disclaimer": {
+        "title": "How to read these numbers",
+        "desc": "The statements below are part of the contract and are returned by the server verbatim."
+      }
     },
     "table": {
       "userId": "User",

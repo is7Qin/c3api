@@ -18,6 +18,12 @@ import { fmtTTFT } from '@/components/fmt'
 import { RetryCard } from '@/components/retry-card'
 import { fetchAllRoutingPlanRoutes } from '@/lib/routing-plan'
 import { formatStatValue, statTooltip } from '@/lib/ops-stats'
+import {
+  ISSUE_LAG_ALERT_FACTOR,
+  RECLAIM_BACKLOG_ALERT_ROWS,
+  subscriptionSweepAlerts,
+  sweepIntervalFromSettings,
+} from '@/lib/subscription-reports'
 import { isOpsStatVisible } from '@/lib/supplier-visibility'
 import { useFeatures } from '@/lib/use-features'
 
@@ -69,6 +75,17 @@ export default function Ops() {
 
   const workers = opsQ.data?.workers ?? []
   const snapshots = opsQ.data?.snapshots ?? []
+
+  // 订阅 sweep 告警（spec subscription-reports §1.4）：两条**固定**阈值——孤儿授信
+  // 积压 `>= 1000` 行、续费积压 `> 2 × sweep 间隔`。间隔从 `getSettings()` 读
+  // （`subscription.sweep_interval_seconds`；缺失/非法 ⇒ 60），**不是**写死的 60。
+  // 判据全在 `lib/subscription-reports.ts`（纯函数，node --test 钉住阈值边界）。
+  const settingsQ = useQuery({
+    queryKey: ['settings'],
+    queryFn: () => api.getSettings(),
+    refetchInterval: 60_000,
+  })
+  const sweepAlerts = subscriptionSweepAlerts(workers, sweepIntervalFromSettings(settingsQ.data ?? []))
   const planIncidents = (planQ.data?.routes ?? [])
     .filter(r => r.incident?.active)
     .map(r => ({
@@ -111,6 +128,34 @@ export default function Ops() {
         <Alert variant="destructive">
           <AlertTitle>{t('ops.loadFailedWarning')}</AlertTitle>
           <AlertDescription>{t('ops.loadFailedDesc')}</AlertDescription>
+        </Alert>
+      )}
+
+      {/* 订阅 sweep 告警条（切片 F）：只在命中阈值时出现；两条各自独立说明。 */}
+      {(sweepAlerts.reclaimBacklog || sweepAlerts.issueLag) && (
+        <Alert variant="destructive">
+          <AlertTitle>{t('ops.subscriptionAlerts.title')}</AlertTitle>
+          <AlertDescription>
+            <ul className="list-disc space-y-1 pl-4">
+              {sweepAlerts.reclaimBacklog && (
+                <li>
+                  {t('ops.subscriptionAlerts.reclaim', {
+                    rows: sweepAlerts.reclaimRows,
+                    threshold: RECLAIM_BACKLOG_ALERT_ROWS,
+                  })}
+                </li>
+              )}
+              {sweepAlerts.issueLag && (
+                <li>
+                  {t('ops.subscriptionAlerts.issueLag', {
+                    seconds: sweepAlerts.issueLagSeconds,
+                    threshold: ISSUE_LAG_ALERT_FACTOR * sweepAlerts.intervalSeconds,
+                    interval: sweepAlerts.intervalSeconds,
+                  })}
+                </li>
+              )}
+            </ul>
+          </AlertDescription>
         </Alert>
       )}
 

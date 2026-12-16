@@ -4,7 +4,7 @@
 
 import { Link, Outlet, useLocation } from 'react-router-dom'
 import { motion } from 'framer-motion'
-import { LayoutDashboard, Boxes, Users, UserCog, FolderOpen, FileText, BarChart3, ScrollText, Ticket, Coins, Settings, KeyRound, Cpu, Menu, Wallet, HandCoins, Network, CreditCard, Receipt, Landmark, Target, Building2, Package, CalendarClock, Repeat } from 'lucide-react'
+import { LayoutDashboard, Boxes, Users, UserCog, FolderOpen, FileText, BarChart3, ScrollText, Ticket, Coins, Settings, KeyRound, Cpu, Menu, Wallet, HandCoins, Network, CreditCard, Receipt, Landmark, Target, Building2, Package, CalendarClock, Repeat, TrendingUp } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { userApi } from '@/lib/api/client'
@@ -85,6 +85,10 @@ const adminNav: readonly StaticNavItem[] = [
   // 两项同属「商业域」且在支付订单之前；订阅总开关关闭时由 subscriptionNavFor 去掉。
   { to: '/app/subscription-plans', key: 'nav.subscriptionPlans', icon: Package },
   { to: '/app/subscriptions', key: 'nav.subscriptions', icon: CalendarClock },
+  // 运营报表（spec subscription-reports 切片 F）：订阅域的商业视图——放在订阅行之后、
+  // 支付订单之前（同属「卖出了什么/收了多少」域）。开关关闭时与四页一起被
+  // `subscriptionNavFor` 去掉（`isSubscriptionPath` 已含该路径）。
+  { to: '/app/subscription-reports', key: 'nav.subscriptionReports', icon: TrendingUp },
   // 支付订单运维面（spec 支付网关 §7-3）：紧跟兑换码（同属「钱的入口/出口」域）
   { to: '/app/orders', key: 'nav.orders', icon: Receipt },
   // 支付账户/渠道配置面（spec v2 §5-1b/§10-3）：订单的上游——账户行决定「钱落到哪」。

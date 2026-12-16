@@ -88,6 +88,9 @@ const DYNAMIC_SENTINELS = [
   'ops.stats.reclaim_backlog_rows',
   'ops.stats.renewal_pending_orders',
   'ops.stats.wallet_credit_age_seconds',
+  // 切片 F（spec subscription-reports §4.3）新增的订阅 sweep 计数键：`events_pruned`
+  // 由 `/ops/workers` 的 stats 运行时值拼出（`ops.stats.<键>`），抽取器看不见。
+  'ops.stats.events_pruned',
   // 槽位会话续期 worker（spec platform-session-sticky-slots §2.2）：同一套动态查表
   // （`ops.workers.slot-session-touch` 是 `SlotSessionWorker.Name()` 的返回值，
   // `ops.stats.tracked_keys/renewed/missing` 是 `slotSessionTouchStats` 的字段名）。

@@ -584,6 +584,12 @@ export class ApiClient {
   // 升级（仅升级：降级 / 余额不足 ⇒ 400；非 active 或不在期内 ⇒ 409）。
   changeSubscription = (id: number, b: components['schemas']['PostSubscriptionChangeRequest']) =>
     this.request<components['schemas']['Subscription']>(`/subscriptions/${id}/change`, { method: 'POST', body: JSON.stringify(b) })
+  // 运营报表（spec subscription-reports）：窗口 from/to 可选（RFC3339）；缺省由服务端
+  // 给（to = now、from = to − min(30d, max_days)）。**管理端点**：不因
+  // subscription.enabled=false 返回 404（只由前端隐藏入口）。
+  // 越限 ⇒ 400 且错误体带 `max_days`（本 op 唯一的机读字段）⇒ 页面据此收敛窗口选择器。
+  getSubscriptionReport = (p?: { from?: string; to?: string }) =>
+    this.request<components['schemas']['SubscriptionReport']>('/subscription-reports', { params: toQuery(p) })
   // —— 用户面订阅（userApi；base '/api/user'；tag=user，四个 op）——
   // 可售套餐（仅 enabled 且未软删；订阅总开关关闭 ⇒ 503）。
   listUserSubscriptionPlans = (p?: { page?: number; page_size?: number }) =>

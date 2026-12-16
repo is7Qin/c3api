@@ -236,6 +236,7 @@ export default {
     "redemptions": "兑换码",
     "subscriptionPlans": "订阅套餐",
     "subscriptions": "订阅管理",
+    "subscriptionReports": "订阅报表",
     "orders": "支付订单",
     "paymentAccounts": "支付账户",
     "pricing": "模型价格",
@@ -2339,6 +2340,11 @@ export default {
     "loadFailedTitle": "运维数据加载失败",
     "loadFailedDesc": "请检查后端服务与 admin 权限",
     "loadFailedWarning": "刷新失败，正在显示上一次数据",
+    "subscriptionAlerts": {
+      "title": "订阅 sweep 告警",
+      "reclaim": "孤儿授信回收积压：{{rows}} 行（阈值 {{threshold}}）",
+      "issueLag": "续费积压：{{seconds}} 秒 > {{threshold}} 秒（2 × sweep 间隔 {{interval}} 秒）"
+    },
     "noWorkers": "暂无 worker 观测项",
     "noSnapshots": "暂无快照",
     "boolYes": "是",
@@ -2594,6 +2600,7 @@ export default {
       "reclaim_backlog_rows": "回收积压行数",
       "renewal_pending_orders": "未决续费单",
       "wallet_credit_age_seconds": "最老在用授信（秒）",
+      "events_pruned": "清理的审计事件",
       "tracked_keys": "跟踪的槽位会话键数",
       "missing": "缺失的槽位会话键"
     },
@@ -3615,6 +3622,83 @@ export default {
       "expire": "到期收口",
       "revoke": "吊销收口",
       "upgrade": "升级收口"
+    },
+    "reports": {
+      "title": "订阅报表",
+      "subtitle": "现金流 / MRR / 套餐分布 / 授信使用率 / 收口原因 / 活跃与终止——全部只读运营表（与请求级用量没有归因关系）。",
+      "window": "窗口",
+      "windowDays": "最近 {{days}} 天",
+      "maxDays": "服务端上限：{{days}} 天",
+      "range": "{{from}} → {{to}}（UTC）",
+      "asOf": "时点 {{time}}",
+      "refresh": "刷新",
+      "loadFailed": "报表加载失败",
+      "loadFailedDesc": "请检查后端服务与管理权限；轮询失败时保留上一次成功的数据。",
+      "retry": "重试",
+      "cashFlow": {
+        "title": "现金流",
+        "desc": "已付订阅订单按付款日（UTC 日桶）求和。年付套餐会在付款月形成尖峰——那是现金流的定义，不是平滑后的收入。",
+        "total": "窗口合计",
+        "date": "UTC 日",
+        "amount": "金额",
+        "empty": "本窗口没有已付订阅订单"
+      },
+      "mrr": {
+        "title": "MRR",
+        "desc": "时点量：active/grace 订阅按当前未收口周期价归一成月。与窗口无关。",
+        "total": "归一化 MRR",
+        "plan": "套餐",
+        "mrr": "MRR",
+        "active": "在期订阅",
+        "empty": "没有在期订阅"
+      },
+      "planDistribution": {
+        "title": "套餐分布",
+        "desc": "期末落在窗口内的周期行，按套餐分组（含未收口周期）。",
+        "plan": "套餐",
+        "cycles": "周期数",
+        "granted": "发放额",
+        "empty": "本窗口没有周期到期"
+      },
+      "creditUsage": {
+        "title": "授信使用率（推断）",
+        "desc": "推断口径而非真实归因：发放额减去收口时未用额，只统计已收口周期（未收口周期的未用额恒为 0，计入会假报 100%）。",
+        "granted": "发放额",
+        "used": "已用",
+        "ratio": "使用率",
+        "plan": "套餐",
+        "empty": "本窗口没有已收口周期"
+      },
+      "closeReasons": {
+        "title": "未用 / 吊销 / 升级折抵",
+        "desc": "已收口周期按收口原因分组。升级周期的发放额与实收额本来就不相等（折算/折抵所致），因此分列展示。",
+        "reason": "收口原因",
+        "unused": "未用额",
+        "discount": "授信折抵",
+        "charged": "实收",
+        "granted": "发放额",
+        "expire": "到期",
+        "revoke": "吊销",
+        "upgrade": "升级",
+        "empty": "本窗口没有已收口周期"
+      },
+      "lifecycle": {
+        "title": "活跃 / 终止",
+        "desc": "状态计数是当前的派生载体（时点见上方）。终止数与期初分母是按周期行与取消时间重建的近似值。",
+        "active": "active",
+        "grace": "宽限",
+        "pending": "待生效",
+        "canceled": "已取消",
+        "terminated": "窗口内终止",
+        "openingBase": "期初分母",
+        "churn": "终止率",
+        "approximate": "近似",
+        "empty": "还没有订阅"
+      },
+      "disclaimer": {
+        "title": "如何读这些数字",
+        "desc": "下列声明是契约的一部分，由服务端原样返回。"
+      }
     },
     "table": {
       "userId": "用户",

@@ -50,8 +50,11 @@ import SupplierProxies from '@/pages/supplier/proxies'
 import Proxies from '@/pages/proxies'
 import SupplierAdmin from '@/pages/supplier-admin'
 // 订阅制四页（spec subscription-console D3）：管理面两页 + 用户面两页，同一开关闸门内。
+// 切片 F（spec subscription-reports）追加管理面第三页：运营报表（同一闸门、同一
+// RequireAdmin 支；端点本身不因开关关闭而 404，只隐藏入口）。
 import SubscriptionPlans from '@/pages/subscription-plans'
 import Subscriptions from '@/pages/subscriptions'
+import SubscriptionReports from '@/pages/subscription-reports'
 import UserPlans from '@/pages/user/plans'
 import UserSubscriptionPage from '@/pages/user/subscription'
 
@@ -143,6 +146,9 @@ const router = createBrowserRouter([
             { path: 'app/subscription-plans', element: <SubscriptionPlans /> },
             // 订阅运维面（管理面）：列表/详情/开通/补发/改条款/改本期/终止/升级。
             { path: 'app/subscriptions', element: <Subscriptions /> },
+            // 运营报表（管理面，切片 F）：现金流/MRR/套餐分布/授信使用率/收口/活跃终止。
+            // **在既有 RequireAdmin 块内**（不新增角色门控实例）。
+            { path: 'app/subscription-reports', element: <SubscriptionReports /> },
           ] },
           // 用户面：可售套餐（下单）与我的订阅。**没有升级入口**——`/change` 只在
           // /api/admin 前缀下，普通用户 403（设计 §13 用户面只有 4 op）。
