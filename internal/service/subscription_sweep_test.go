@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -395,18 +397,21 @@ func TestSweepRenewalPrice(t *testing.T) {
 		w, fs := newWorker(t)
 		plan := mkPlan(t, fs, "price-current", 9_000, true)
 		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 6_000}
-		price, err := w.renewalPrice(ctx, sub)
+		price, planName, err := w.renewalPrice(ctx, sub)
 		require.NoError(t, err)
 		require.EqualValues(t, 9_000, price, "D6：现价 9000 覆盖成交锁定价 6000")
+		require.Equal(t, "price-current", planName,
+			"提醒邮件的 {{plan_name}} 与价格同源（同一次 GetPlan）")
 	})
 
 	t.Run("RenewAtCurrentPrice=false ⇒ 锁定价", func(t *testing.T) {
 		w, fs := newWorker(t)
 		plan := mkPlan(t, fs, "price-locked", 9_000, false)
 		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 6_000}
-		price, err := w.renewalPrice(ctx, sub)
+		price, planName, err := w.renewalPrice(ctx, sub)
 		require.NoError(t, err)
 		require.EqualValues(t, 6_000, price, "关掉现价续费 ⇒ 按成交锁定价扣")
+		require.Equal(t, "price-locked", planName)
 	})
 
 	t.Run("套餐软删 ⇒ 回落锁定价", func(t *testing.T) {
@@ -414,28 +419,32 @@ func TestSweepRenewalPrice(t *testing.T) {
 		plan := mkPlan(t, fs, "price-deleted", 9_000, true)
 		require.NoError(t, fs.SoftDeletePlan(ctx, plan.ID))
 		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 6_000}
-		price, err := w.renewalPrice(ctx, sub)
+		price, planName, err := w.renewalPrice(ctx, sub)
 		require.NoError(t, err)
 		require.EqualValues(t, 6_000, price, "软删目录不得影响扣款")
+		require.Equal(t, "#"+strconv.FormatInt(plan.ID, 10), planName,
+			"软删目录不参与命名 ⇒ {{plan_name}} 回落 #<plan_id>")
 	})
 
 	t.Run("sub.Price=0 但现价可收费 ⇒ 按现价（不是跳过）", func(t *testing.T) {
 		w, fs := newWorker(t)
 		plan := mkPlan(t, fs, "price-zero-locked", 9_000, true)
 		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 0}
-		price, err := w.renewalPrice(ctx, sub)
+		price, planName, err := w.renewalPrice(ctx, sub)
 		require.NoError(t, err)
 		require.EqualValues(t, 9_000, price,
 			"判据必须落在**最终价**上：先按 D6 算价，再判能否收费")
+		require.Equal(t, "price-zero-locked", planName)
 	})
 
 	t.Run("最终价 0 ⇒ 跳过哨兵（不是 ErrInternal）", func(t *testing.T) {
 		w, fs := newWorker(t)
 		plan := mkPlan(t, fs, "price-zero", 0, false)
 		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 0}
-		price, err := w.renewalPrice(ctx, sub)
+		price, planName, err := w.renewalPrice(ctx, sub)
 		require.Error(t, err)
 		require.Zero(t, price)
+		require.Empty(t, planName, "跳过路径不带套餐名")
 		require.ErrorIs(t, err, errRenewalPriceSkipped)
 		require.NotErrorIs(t, err, domain.ErrInternal,
 			"每 tick 都会走到这里：报 ErrInternal 会让 /ops 的 failures 永远在涨")
@@ -444,9 +453,10 @@ func TestSweepRenewalPrice(t *testing.T) {
 	t.Run("套餐行消失 ⇒ 用锁定价继续续费", func(t *testing.T) {
 		w, _ := newWorker(t)
 		sub := &domain.Subscription{ID: 7, PlanID: 999, Price: 6_000}
-		price, err := w.renewalPrice(ctx, sub)
+		price, planName, err := w.renewalPrice(ctx, sub)
 		require.NoError(t, err)
 		require.EqualValues(t, 6_000, price, "目录缺失不得让自动续费面停摆")
+		require.Equal(t, "#999", planName, "目录缺失 ⇒ {{plan_name}} 回落 #<plan_id>")
 	})
 }
 
@@ -676,5 +686,352 @@ func TestPendingSlotConflictClassification(t *testing.T) {
 			require.NotErrorIs(t, err, errPendingSlotConflict)
 			require.ErrorIs(t, err, in)
 		}
+	})
+}
+
+// ---------- E3：续费失败/宽限提醒（邮件入队门 + 隐私形状门） ----------
+
+// sweepMailRecorder 邮件入队替身（记录任务、错误可注入）。
+type sweepMailRecorder struct {
+	mu    sync.Mutex
+	tasks []MailSendTask
+	err   error
+}
+
+func (r *sweepMailRecorder) Enqueue(task MailSendTask) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err != nil {
+		return r.err
+	}
+	r.tasks = append(r.tasks, task)
+	return nil
+}
+
+func (r *sweepMailRecorder) snapshot() []MailSendTask {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]MailSendTask(nil), r.tasks...)
+}
+
+// sweepMailUserErrStore 只覆盖 `GetUser`（提醒邮件的收件人解析），其余委托 fakeStore。
+type sweepMailUserErrStore struct {
+	*fakeStore
+	err error
+}
+
+func (s sweepMailUserErrStore) GetUser(context.Context, int64) (*domain.User, error) {
+	return nil, s.err
+}
+
+// sweepMailService 造一个带邮件面的 sweep 测试 Service：设置快照 + 可注入的
+// `mailEnqueue`（生产由组合根注入，测试直接写字段）。
+func sweepMailService(t *testing.T, overrides map[string]string) (*Service, *fakeStore) {
+	t.Helper()
+	svc, fs, _ := sweepTestService(t, "")
+	sweepMailSettings(t, svc, fs, overrides)
+	return svc, fs
+}
+
+// sweepMailDebugLogger 造一个 **debug** 级文件 logger（跳过路径必须留痕：Debug 是
+// 「预期内跳过」的唯一证据；info 级 logger 会把它们静默掉）。
+func sweepMailDebugLogger(t *testing.T) (*logx.Logger, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sweep-debug.json")
+	logger, err := logx.New("debug", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, logger.Close()) })
+	return logger, path
+}
+
+// sweepMailSettings 写 mail.* 设置并重载快照（enabled+host+from+port 四件套判据
+// 留在 `settingssnap.MailConfig()`，测试不复制它）。
+func sweepMailSettings(t *testing.T, svc *Service, fs *fakeStore, overrides map[string]string) {
+	t.Helper()
+	settings := map[string]string{
+		"mail.enabled":      "true",
+		"mail.smtp_host":    "127.0.0.1",
+		"mail.smtp_port":    "2525",
+		"mail.from_address": "from@example.com",
+		"mail.tls":          "none",
+	}
+	for k, v := range overrides {
+		settings[k] = v
+	}
+	setMailSettings(t, fs, svc, settings)
+}
+
+// sweepMailUser 种一个带邮箱的用户（提醒邮件的收件人来源）。
+func sweepMailUser(t *testing.T, fs *fakeStore, email string) *domain.User {
+	t.Helper()
+	u, err := fs.CreateUser(context.Background(), &domain.User{
+		Email: email, PasswordHash: "x", Role: domain.RoleUser, Status: domain.UserStatusActive,
+	})
+	require.NoError(t, err)
+	return u
+}
+
+// request 提醒载荷的构造（`renewWithBalanceTx` newOrder 分支的同一组字段）。
+func sweepMailPayload(userID int64, planName string, periodEnd time.Time, graceDays int, amount int64) *renewalFailedMail {
+	return &renewalFailedMail{
+		userID: userID, planName: planName, periodEnd: periodEnd,
+		graceDays: graceDays, amount: amount,
+	}
+}
+
+// TestSweepRenewalMailGate 入队门的真值表（E3-4/E3-5 的 service 面）：未装配 / 未配置 /
+// 无邮箱 / 读用户失败 / 队列满 ⇒ **至多一封且不报错**；成功 ⇒ 任务字段正确。
+//
+// 为什么这些判据在这里而不在 PG：它们全是**入队前的守卫**，与 SQL 无关；PG 侧只需钉住
+// 「新建 pending 单那一轮才产生载荷」（见 `subscription_sweep_pg_test.go` 的 E3 用例）。
+func TestSweepRenewalMailGate(t *testing.T) {
+	ctx := context.Background()
+	periodEnd := time.Date(2027, 1, 15, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("nil 载荷（复用/余额足/免单/已付单）⇒ 不入队", func(t *testing.T) {
+		svc, _ := sweepMailService(t, nil)
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		w.enqueueRenewalMail(ctx, 42, nil)
+		require.Empty(t, rec.snapshot())
+	})
+
+	t.Run("未装配 MailEnqueue ⇒ 静默跳过（不 panic、不入队）", func(t *testing.T) {
+		svc, fs := sweepMailService(t, nil)
+		require.Nil(t, svc.mailEnqueue, "测试替身刻意不装配")
+		u := sweepMailUser(t, fs, "sub@example.com")
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		w.enqueueRenewalMail(ctx, 42, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+	})
+
+	t.Run("邮件未配置完整 ⇒ 跳过（enabled 但缺 host）", func(t *testing.T) {
+		svc, fs := sweepMailService(t, map[string]string{"mail.smtp_host": ""})
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		u := sweepMailUser(t, fs, "sub@example.com")
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		w.enqueueRenewalMail(ctx, 42, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+		require.Empty(t, rec.snapshot(), "只判 mail.enabled 会把任务丢给一个永远失败的通道")
+	})
+
+	t.Run("mail.enabled=false ⇒ 跳过", func(t *testing.T) {
+		svc, fs := sweepMailService(t, map[string]string{"mail.enabled": "false"})
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		u := sweepMailUser(t, fs, "sub@example.com")
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		w.enqueueRenewalMail(ctx, 42, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+		require.Empty(t, rec.snapshot())
+	})
+
+	t.Run("用户没有邮箱 ⇒ 跳过", func(t *testing.T) {
+		svc, fs := sweepMailService(t, nil)
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		u := sweepMailUser(t, fs, "")
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		w.enqueueRenewalMail(ctx, 42, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+		require.Empty(t, rec.snapshot())
+	})
+
+	t.Run("GetUser 失败 ⇒ 跳过且不 panic", func(t *testing.T) {
+		svc, fs := sweepMailService(t, nil)
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		u := sweepMailUser(t, fs, "sub@example.com")
+		svc.store = sweepMailUserErrStore{fakeStore: fs, err: errors.New("db is down")}
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		w.enqueueRenewalMail(ctx, 42, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+		require.Empty(t, rec.snapshot())
+	})
+
+	t.Run("用户行缺失（GetUser 返回 nil）⇒ 跳过", func(t *testing.T) {
+		svc, _ := sweepMailService(t, nil)
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		w.enqueueRenewalMail(ctx, 42, sweepMailPayload(9999, "Pro 30d", periodEnd, 3, 1_000_000_000))
+		require.Empty(t, rec.snapshot())
+	})
+
+	t.Run("队列满（Enqueue 报错）⇒ 丢弃不补发、不上抛", func(t *testing.T) {
+		svc, fs := sweepMailService(t, nil)
+		rec := &sweepMailRecorder{err: ErrMailQueueFull}
+		svc.mailEnqueue = rec
+		u := sweepMailUser(t, fs, "sub@example.com")
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		require.NotPanics(t, func() {
+			w.enqueueRenewalMail(ctx, 42, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+		})
+		require.Empty(t, rec.snapshot(), "队列满 = 丢弃（至多一封，不重试、不补发）")
+	})
+
+	t.Run("成功 ⇒ 任务字段（purpose/收件人/变量/时区格式化）", func(t *testing.T) {
+		svc, fs := sweepMailService(t, nil)
+		// 锚点时区注入 +08:00：`{{period_end}}` 必须按订阅锚点格式化（UTC 会串日）。
+		loc := time.FixedZone("CST", 8*3600)
+		svc.subLoc = loc
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		u := sweepMailUser(t, fs, "sub@example.com")
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		w.enqueueRenewalMail(ctx, 42, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_500_000_000))
+
+		tasks := rec.snapshot()
+		require.Len(t, tasks, 1, "一轮至多一封")
+		task := tasks[0]
+		require.Equal(t, "sub@example.com", task.To)
+		require.Equal(t, domain.EmailTemplateSubscriptionRenewalFailed, task.Purpose)
+		require.Equal(t, "Pro 30d", task.PlanName)
+		require.Equal(t, periodEnd.In(loc).Format(time.RFC3339), task.PeriodEnd,
+			"period_end 由 sweep 侧按 subLocation() 预格式化（worker 不做时区推导）")
+		require.Equal(t, "2027-01-15T18:00:00+08:00", task.PeriodEnd)
+		require.Equal(t, 3, task.GraceDays)
+		require.EqualValues(t, 1_500_000_000, task.AmountMillis, "金额单位 = 1e-9 USD（原样交给 worker 定点格式化）")
+	})
+
+	t.Run("PeriodEnd 为 UTC 锚点时按 UTC 偏移格式化", func(t *testing.T) {
+		svc, fs := sweepMailService(t, nil)
+		require.Nil(t, svc.subLoc, "默认未注入 ⇒ subLocation() 回落 UTC")
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		u := sweepMailUser(t, fs, "sub@example.com")
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		w.enqueueRenewalMail(ctx, 42, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+		tasks := rec.snapshot()
+		require.Len(t, tasks, 1)
+		require.Equal(t, "2027-01-15T10:00:00Z", tasks[0].PeriodEnd)
+	})
+
+	_ = now
+}
+
+// TestSweepRenewalMailLogs 观测面：`lane=renew` + `mail=enqueued|skipped` +
+// `subscription_id`，且**永不出现收件人邮箱**（E3-8 的行为面）。
+//
+// 四个场景共用一个 debug 级文件 logger（每次 Close 都要 fsync；分文件会让这条用例
+// 白等几次磁盘同步），用不同的 `subscription_id` 区分来源。
+func TestSweepRenewalMailLogs(t *testing.T) {
+	ctx := context.Background()
+	periodEnd := time.Date(2027, 1, 15, 10, 0, 0, 0, time.UTC)
+	const recipient = "private-recipient@example.com"
+	logger, path := sweepMailDebugLogger(t)
+
+	t.Run("enqueued（Info）", func(t *testing.T) {
+		svc, fs := sweepMailService(t, nil)
+		svc.log = logger
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		u := sweepMailUser(t, fs, recipient)
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), logger)
+		w.enqueueRenewalMail(ctx, 77, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+		require.Len(t, rec.snapshot(), 1)
+	})
+
+	t.Run("skipped：邮件未配置（Debug）", func(t *testing.T) {
+		svc, fs := sweepMailService(t, map[string]string{"mail.smtp_host": ""})
+		svc.log = logger
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		u := sweepMailUser(t, fs, recipient)
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), logger)
+		w.enqueueRenewalMail(ctx, 78, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+		require.Empty(t, rec.snapshot())
+	})
+
+	t.Run("skipped：GetUser 失败（Warn）", func(t *testing.T) {
+		svc, fs := sweepMailService(t, nil)
+		svc.log = logger
+		rec := &sweepMailRecorder{}
+		svc.mailEnqueue = rec
+		u := sweepMailUser(t, fs, recipient)
+		svc.store = sweepMailUserErrStore{fakeStore: fs, err: errors.New("db is down")}
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), logger)
+		w.enqueueRenewalMail(ctx, 79, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+		require.Empty(t, rec.snapshot())
+	})
+
+	t.Run("skipped：Enqueue 报错（Warn，含队列满）", func(t *testing.T) {
+		svc, fs := sweepMailService(t, nil)
+		svc.log = logger
+		svc.mailEnqueue = &sweepMailRecorder{err: ErrMailQueueFull}
+		u := sweepMailUser(t, fs, recipient)
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), logger)
+		w.enqueueRenewalMail(ctx, 80, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
+	})
+
+	output := readMailWorkerLog(t, logger, path)
+	require.Contains(t, output, `"msg":"subscription sweep: renewal reminder enqueued"`)
+	require.Contains(t, output, `"mail":"enqueued"`)
+	require.Contains(t, output, `"subscription_id":77`)
+	require.Contains(t, output, `"msg":"subscription sweep: renewal reminder skipped"`)
+	require.Contains(t, output, `"reason":"mail_not_configured"`)
+	require.Contains(t, output, `"subscription_id":78`)
+	require.Contains(t, output, `"msg":"subscription sweep: renewal reminder skipped (load user failed)"`)
+	require.Contains(t, output, `"reason":"user_lookup_failed"`)
+	require.Contains(t, output, `"subscription_id":79`)
+	require.Contains(t, output, `"msg":"subscription sweep: renewal reminder enqueue failed"`)
+	require.Contains(t, output, `"reason":"enqueue_failed"`)
+	require.Contains(t, output, `"subscription_id":80`)
+	require.Contains(t, output, `"lane":"renew"`)
+	require.NotContains(t, output, recipient, "日志禁止出现收件人邮箱")
+	require.NotContains(t, output, "Pro 30d", "日志不落模板变量")
+	require.NotContains(t, output, "from@example.com", "SMTP 配置不进日志")
+}
+
+// TestSubscriptionSweepMailPrivacyShape 源码形状门（E3-8）：sweep 侧**永不**用
+// `logx.String("email", …)` 这类字段（`auth_email.go:68` 是反例先例），且入队只发生在
+// 事务之外、载荷只有一个构造点。
+//
+// 为什么必须钉源码：隐私是「没写」的性质，行为用例只能证明被测路径没写；这条门把
+// 「以后有人在 sweep 里顺手加一条带邮箱的日志」变成红灯。
+func TestSubscriptionSweepMailPrivacyShape(t *testing.T) {
+	src, err := os.ReadFile("subscription_sweep.go")
+	require.NoError(t, err)
+	text := string(src)
+
+	t.Run("禁止 email 字段（含反例写法）", func(t *testing.T) {
+		for _, forbidden := range []string{
+			`logx.String("email"`,
+			`logx.String("to"`,
+			`logx.String("recipient"`,
+			`logx.String("body"`,
+		} {
+			require.NotContains(t, text, forbidden,
+				"sweep 日志禁止 %s（邮箱/正文只属于投递面，不进日志）", forbidden)
+		}
+	})
+
+	t.Run("观测字段固定 lane=renew + mail=enqueued|skipped + subscription_id", func(t *testing.T) {
+		require.Contains(t, text, `logx.String("mail", "enqueued")`)
+		require.Contains(t, text, `logx.String("mail", "skipped")`)
+		require.Contains(t, text, `logx.String("lane", "renew")`)
+		require.Contains(t, text, `logx.Int64("subscription_id", subID)`)
+	})
+
+	t.Run("载荷只有一个构造点（新建 pending 单那一轮）", func(t *testing.T) {
+		require.Equal(t, 1, strings.Count(text, "&renewalFailedMail{"),
+			"提醒载荷只允许在 renewWithBalanceTx 的 newOrder 分支构造")
+		require.Equal(t, 1, strings.Count(text, "svc.mailEnqueue.Enqueue("),
+			"入队只有一个出口（enqueueRenewalMail）")
+		require.Equal(t, 1, strings.Count(text, "w.enqueueRenewalMail("),
+			"入队只有一个调用点（SweepOnce 的 err==nil 分支，事务提交之后）")
+	})
+
+	t.Run("renewOne 每次尝试重置载荷", func(t *testing.T) {
+		start := strings.Index(text, "func (w *SubscriptionSweepWorker) renewOne(")
+		require.GreaterOrEqual(t, start, 0)
+		end := strings.Index(text[start:], "\n}\n")
+		require.GreaterOrEqual(t, end, 0)
+		body := text[start : start+end]
+		reset := strings.Index(body, "mail = nil")
+		require.GreaterOrEqual(t, reset, 0, "重试必须重置载荷（上一次尝试的邮件不得带进重试）")
+		lock := strings.Index(body, "GetSubscriptionForUpdate")
+		require.GreaterOrEqual(t, lock, 0)
+		require.Less(t, reset, lock, "重置必须在事务闭包的**开头**（第一句 SQL 之前）")
+		require.Equal(t, 1, strings.Count(body, "mail = nil"),
+			"重置只写一次：多个重置点会让「哪一次尝试的载荷生效」变成不可读的事")
 	})
 }

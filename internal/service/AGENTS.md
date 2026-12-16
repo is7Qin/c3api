@@ -305,6 +305,15 @@
 
 ## 最近变更
 
+- 2026-12（`subscription-email` E3，续费失败/宽限邮件提醒）：新增邮件模板 purpose
+  `subscription_renewal_failed`（`domain.EmailTemplateSubscriptionRenewalFailed`，管理面
+  `ListMailTemplates` 的切片 4→5、openapi enum 两处、web 设置页第 5 张卡）。`MailSendTask`
+  加 `PlanName`/`PeriodEnd`/`GraceDays`/`AmountMillis`（金额单位 **1e-9 USD**），`deliver`
+  只在 purpose 匹配时填 vars（`{{amount}}` 走 `httpface.FormatUSDFromMilli` 的整数定点路径，
+  `{{period_end}}` 由 sweep 侧预格式化）。sweep 侧：`renewOne` 返回 `(outcome, *renewalFailedMail,
+  error)`，只有「余额不足且**新建** pending 单」那一轮非 nil，`SweepOnce` 在事务提交后
+  `enqueueRenewalMail`（守卫全部静默、不计 `Failures`、队列满丢弃不补发）。**不变量**：邮件
+  永不回滚续费、永不发第二封、日志永不出现邮箱（形状门见 sweep 节）。
 - 2026-12（`subscription-contract` 0024，契约步的业务清理，spec §1.1 / C24-8 / 复核 F1·L8）：
   三条生产行为改动，全部为了让 `orders` 的两条**部分唯一**在真实数据上可满足——
   1. **checkout 关旧未决订阅单**：`CancelAbandonedPurchasePendings` 的单条 SQL 变成
@@ -710,6 +719,24 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `JOIN subscriptions … status NOT IN ('expired','canceled')`）/ `wallet_credit_age_seconds`
   （无覆盖索引、整表回表；耗时**只记录不设门禁**，超过 100ms 必须停下来报告，见 repository
   的 `TestSweepMetrics_PG`）。
+- **续费失败/宽限提醒（切片 E3，设计 §7.5 的邮件提醒面）**：`renewWithBalanceTx` 只在
+  **余额不足且本次新建了 pending 续费单**那一轮返回载荷（`renewalFailedMail`，复用同一张单
+  的后续 tick 返回 nil），`renewOne` 把它原样带出事务、**每次尝试重置**（`withSubscriptionWriteRetry`
+  会重跑闭包），`SweepOnce` 只在 **`err == nil`（事务已提交）** 时调 `enqueueRenewalMail`。
+  三个点都是判据：事务内入队会留下「邮件发了、续费回滚了」的窗口；载荷在重试之间残留会让
+  一次失败带出两封；而复用 pending 单那一轮发信会把宽限期放大成 200 封/天的噪音。
+  **`enqueueRenewalMail` 的守卫全部静默**（Debug/Warn + 跳过，**不进 `res.Failures`**、不阻塞
+  sweep）：未装配 `mailEnqueue`、`mailConfig()` 不 ok（**enabled+host+from+port 四件套**，只判
+  `mail.enabled` 会让任务白占队列表位再在 `deliver` 里退化成 `ErrMailNotConfigured`）、用户
+  没有邮箱、`GetUser` 失败；`Enqueue` 报错（队列满 `ErrMailQueueFull`）**不回滚续费**——队列
+  语义是 auth 车道 cap 256 + 严格优先，续费提醒排在验证码之后，**丢弃不补发**（spec §1 已接受
+  并登记）。收件人（`users.email`）在事务提交后才解析（`renewalFailedMail` 刻意不是
+  `MailSendTask`）；`{{period_end}}` 由 sweep 侧按 `subLocation()` 预格式化成 RFC3339
+  （`renewalMailPeriodEndLayout`，UTC 会串日），`{{amount}}` 是 `FormatUSDFromMilli` 的整数
+  定点路径，`{{plan_name}}` 与续费价同一次 `GetPlan`（plan 软删/缺失 ⇒ `#<plan_id>`，**不新增
+  查询**）。**日志只有 `lane=renew` / `mail=enqueued|skipped` / `subscription_id` / `reason`**：
+  绝不落邮箱/正文/模板变量（`auth_email.go:68` 的 `logx.String("email", …)` 是反例），形状门在
+  `subscription_sweep_test.go` 的 `TestSubscriptionSweepMailPrivacyShape`。
 - **事件词表新增四个 worker 动作**：`scheduled_activated` / `renewed` / `renewal_failed` /
   `expired`（`actor_kind='worker'`）。它们与 HTTP 面的事件共用一张表，admin 页按开放词表
   原样展示（`subscriptions.tsx`），**不为它们建 i18n 叶子**。
@@ -726,7 +753,13 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   **两条 lag 终止**（`TestSweepLagTerminalReclaimsEntitlement_PG`，A/B 各一套夹具：
   `period_end <= now < period_end + grace` 的窗口内 ⇒ 两列成对 / 派生 canceled 不授予 /
   重跑无新增事件 / 付款回调不复活）；非 PG 面（生命周期/动态间隔/单趟有界/失效合并/
-  `renewalPrice` 的 D6 与跳过哨兵/慢轮谓词）在 `subscription_sweep_test.go`。
+  `renewalPrice` 的 D6 与跳过哨兵/慢轮谓词、E3 的入队门真值表
+  `TestSweepRenewalMailGate`/`TestSweepRenewalMailLogs` 与隐私形状门
+  `TestSubscriptionSweepMailPrivacyShape`）在 `subscription_sweep_test.go`；E3 的真库触发面
+  `TestSweepRenewalReminderMail_PG`（新建 pending 单恰一封 + 变量/时区、重跑不重复、余额足 /
+  admin 免单 / 邮件未配置 / 未装配 enqueuer ⇒ 0 封、`Enqueue` 报错不回滚）。续费提醒的
+  **worker 面**（purpose-scoped vars、`FormatUSDFromMilli` 定点金额、缺行回退默认模板）在
+  `mailer_renewal_test.go`；模板渲染/列表 4→5 在 `mailer_render_test.go`。
 
 ## 订阅运营报表与事件保留期清理（spec `subscription-reports` 切片 F）
 

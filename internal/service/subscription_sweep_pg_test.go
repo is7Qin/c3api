@@ -2051,3 +2051,193 @@ func pgSubEventDetail(t *testing.T, repos *repository.Repository, subID int64, a
 func isSweepExpectedRaceErr(err error) bool {
 	return pgretry.IsRetryableTxErr(err) || errors.Is(err, repository.ErrConflict)
 }
+
+// ---------- E3：续费失败/宽限提醒（真库的触发面与幂等） ----------
+
+// pgSweepSvcWithMail 与 `pgSweepSvc` 同款，但装配**邮件面**：
+//   - `mailSettings` 覆盖 `mail.*`（nil = `enabled+host+from+port` 四件套齐全）；
+//   - `loc` 是订阅锚点时区（`{{period_end}}` 的格式化判据）；
+//   - `rec` 是记录型 enqueuer（nil = 未装配 `MailEnqueue`，实现 `Enqueue` 的错误注入）。
+func pgSweepSvcWithMail(t *testing.T, mailSettings map[string]string, loc *time.Location, rec MailEnqueuer) (*Service, *repository.Repository) {
+	t.Helper()
+	repos := pgSubRepos(t)
+	ctx := context.Background()
+	_, err := repos.SetSetting(ctx, domain.SettingOrderTTLMinutes, domain.SettingTypeNumber, "30")
+	require.NoError(t, err)
+	defaults := map[string]string{
+		"mail.enabled":      "true",
+		"mail.smtp_host":    "127.0.0.1",
+		"mail.smtp_port":    "2525",
+		"mail.from_address": "from@example.com",
+		"mail.tls":          "none",
+	}
+	for k, v := range mailSettings {
+		defaults[k] = v
+	}
+	types := map[string]domain.SettingType{
+		"mail.enabled":      domain.SettingTypeSwitch,
+		"mail.smtp_host":    domain.SettingTypeString,
+		"mail.smtp_port":    domain.SettingTypeNumber,
+		"mail.from_address": domain.SettingTypeString,
+		"mail.tls":          domain.SettingTypeString,
+	}
+	for k, v := range defaults {
+		_, err := repos.SetSetting(ctx, k, types[k], v)
+		require.NoError(t, err)
+	}
+	snap := settingssnap.New(repos, nil)
+	require.NoError(t, snap.Load(ctx))
+	svc := New(Deps{
+		Store: repos, Invalidate: &invRecorder{}, EmailCodeStore: newFakeStore(),
+		SettingsSnapshot: snap, Publisher: &pubRecorder{}, MailEnqueue: rec,
+		SubscriptionLocation: loc,
+	})
+	return svc, repos
+}
+
+// pgSweepMailUser 种一个带邮箱的采购用户（余额不足：`plan.Price - 1`）。
+func pgSweepMailUser(t *testing.T, repos *repository.Repository, email string, balance int64) *domain.User {
+	t.Helper()
+	return pgSubUserRow(t, repos, email, balance)
+}
+
+// TestSweepRenewalReminderMail_PG 续费失败提醒的触发面（E3-3/E3-4/E3-5）：
+//
+//	新建 pending 单 ⇒ 恰一封（变量：plan/period_end/grace/amount/purpose/收件人）
+//	重跑（复用同一张 pending 单）⇒ 0 封
+//	余额足 / admin 免单 / 邮件未配置 / 未装配 enqueuer ⇒ 0 封
+//	Enqueue 报错 ⇒ 续费不回滚（订单仍 pending、事件仍在、不计 Failures）
+//
+// 提醒的**幂等**完全来自「只有新建 pending 单那一轮才产生载荷」，所以这里必须走真库
+// 的三个续费分支——fake 只能钉住入队门的真值表（见 `subscription_sweep_test.go`）。
+func TestSweepRenewalReminderMail_PG(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	// 锚点时区刻意不是 UTC：`{{period_end}}` 必须按 subLocation() 格式化（UTC 会串日）。
+	loc := time.FixedZone("CST", 8*3600)
+
+	t.Run("新建 pending 单 ⇒ 恰一封，变量正确", func(t *testing.T) {
+		rec := &sweepMailRecorder{}
+		svc, repos := pgSweepSvcWithMail(t, nil, loc, rec)
+		plan := pgSubPlanRow(t, repos, "sweep-mail-new", domain.PeriodKindDays, 30,
+			2_000_000_000, 1_000_000_000)
+		u := pgSweepMailUser(t, repos, "sweep-mail-new@example.com", plan.Price-1)
+		periodEnd := now.Add(-time.Hour).Truncate(time.Second)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 3, periodEnd, plan.Allowance)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Insufficient)
+		require.Zero(t, res.Failures, "邮件面不参与续费失败计数")
+
+		tasks := rec.snapshot()
+		require.Len(t, tasks, 1, "新建 pending 单那一次恰一封")
+		task := tasks[0]
+		require.Equal(t, u.Email, task.To, "收件人是订阅用户本人")
+		require.Equal(t, domain.EmailTemplateSubscriptionRenewalFailed, task.Purpose)
+		require.Equal(t, plan.Name, task.PlanName, "{{plan_name}} = 套餐名（与价格同一次 GetPlan）")
+		require.Equal(t, 3, task.GraceDays)
+		require.EqualValues(t, plan.Price, task.AmountMillis, "{{amount}} = 本次应收金额（1e-9 USD）")
+		require.Equal(t, periodEnd.In(loc).Format(time.RFC3339), task.PeriodEnd,
+			"{{period_end}} = 当前周期上界，按 subLocation() 格式化")
+		// 未决单与 `renewal_failed` 事件仍然照写（邮件不改变续费语义）。
+		pending, err := repos.GetPendingOrderForSlot(ctx, sub.ID, u.ID, 1, 0)
+		require.NoError(t, err)
+		require.NotNil(t, pending)
+		require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventRenewalFailed))
+
+		// 第二轮：复用同一张 pending 单 ⇒ 不再发（宽限期不得被邮件放大）。
+		res2, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res2.Insufficient)
+		require.Len(t, rec.snapshot(), 1, "复用 pending 单的 tick 不得重复发信")
+		require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventRenewalFailed), "事件同样只写一次")
+	})
+
+	t.Run("余额足续费成功 ⇒ 0 封", func(t *testing.T) {
+		rec := &sweepMailRecorder{}
+		svc, repos := pgSweepSvcWithMail(t, nil, loc, rec)
+		plan := pgSubPlanRow(t, repos, "sweep-mail-paid", domain.PeriodKindDays, 30,
+			2_000_000_000, 1_000_000_000)
+		u := pgSweepMailUser(t, repos, "sweep-mail-paid@example.com", plan.Price)
+		pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase, true, 3, now.Add(-time.Hour), plan.Allowance)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Renewed)
+		require.Empty(t, rec.snapshot(), "成功续费不是「续费失败」，不发提醒")
+	})
+
+	t.Run("admin 免单续发 ⇒ 0 封", func(t *testing.T) {
+		rec := &sweepMailRecorder{}
+		svc, repos := pgSweepSvcWithMail(t, nil, loc, rec)
+		plan := pgSubPlanRow(t, repos, "sweep-mail-admin", domain.PeriodKindDays, 30, 5_000, 1_000)
+		u := pgSweepMailUser(t, repos, "sweep-mail-admin@example.com", 0)
+		pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourceAdmin, true, 3, now.Add(-time.Hour), plan.Allowance)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Renewed)
+		require.Empty(t, rec.snapshot(), "免单续发不会余额不足")
+	})
+
+	t.Run("邮件未配置完整 ⇒ 0 封（不阻塞续费）", func(t *testing.T) {
+		rec := &sweepMailRecorder{}
+		svc, repos := pgSweepSvcWithMail(t, map[string]string{"mail.smtp_host": ""}, loc, rec)
+		plan := pgSubPlanRow(t, repos, "sweep-mail-nocfg", domain.PeriodKindDays, 30, 1_000, 500)
+		u := pgSweepMailUser(t, repos, "sweep-mail-nocfg@example.com", 0)
+		pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase, true, 3, now.Add(-time.Hour), plan.Allowance)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Insufficient, "续费照旧失败并留 pending 单")
+		require.Zero(t, res.Failures, "没配 SMTP 不是续费故障")
+		require.Empty(t, rec.snapshot())
+	})
+
+	t.Run("未装配 MailEnqueue ⇒ 0 封且不报错", func(t *testing.T) {
+		svc, repos := pgSweepSvcWithMail(t, nil, loc, nil)
+		plan := pgSubPlanRow(t, repos, "sweep-mail-nil", domain.PeriodKindDays, 30, 1_000, 500)
+		u := pgSweepMailUser(t, repos, "sweep-mail-nil@example.com", 0)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase, true, 3, now.Add(-time.Hour), plan.Allowance)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Insufficient)
+		require.Zero(t, res.Failures)
+		require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventRenewalFailed), "没装配邮件不影响事件与订单")
+	})
+
+	t.Run("Enqueue 报错（队列满）⇒ 不回滚续费", func(t *testing.T) {
+		rec := &sweepMailRecorder{err: ErrMailQueueFull}
+		svc, repos := pgSweepSvcWithMail(t, nil, loc, rec)
+		plan := pgSubPlanRow(t, repos, "sweep-mail-full", domain.PeriodKindDays, 30,
+			2_000_000_000, 1_000_000_000)
+		u := pgSweepMailUser(t, repos, "sweep-mail-full@example.com", plan.Price-1)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase, true, 3, now.Add(-time.Hour), plan.Allowance)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Insufficient)
+		require.Zero(t, res.Failures, "队列满不是续费故障：丢弃、不补发、不回滚")
+
+		// 续费结果一字不变：pending 单在、事件在、余额未动。
+		pending, err := repos.GetPendingOrderForSlot(ctx, sub.ID, u.ID, 1, 0)
+		require.NoError(t, err)
+		require.NotNil(t, pending)
+		require.EqualValues(t, plan.Price-1, pgSweepBalance(t, repos, u.ID))
+		require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventRenewalFailed))
+		require.Empty(t, rec.snapshot(), "注入错误时记录器不落任务（语义 = 队列满丢弃）")
+	})
+}

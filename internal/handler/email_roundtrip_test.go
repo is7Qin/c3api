@@ -93,7 +93,7 @@ func TestAdminMailTemplatesRoundTrip(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, "GET templates: %s", rec.Body.String())
 	var list []MailTemplate
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
-	require.Len(t, list, 4, "always 4 purposes (register_code, reset_code, balance_warning, invite)")
+	require.Len(t, list, 5, "always 5 purposes (register_code, reset_code, balance_warning, invite, subscription_renewal_failed)")
 	var reg *MailTemplate
 	for i := range list {
 		if list[i].Purpose == "register_code" {
@@ -121,6 +121,64 @@ func TestAdminMailTemplatesRoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &restored))
 	rec = do(http.MethodPut, "/api/admin/mail/templates/invalid", `{"subject":"x","body_text":"y"}`)
 	require.NotEqual(t, http.StatusOK, rec.Code, "invalid purpose should not 200")
+}
+
+// TestAdminMailTemplateRenewalFailedRoundTrip 切片 E3 的新 purpose：管理面必须能
+// 列出/编辑/还原 `subscription_renewal_failed`（默认模板由 domain 提供，缺行回退）。
+func TestAdminMailTemplateRenewalFailedRoundTrip(t *testing.T) {
+	_, _, do := newListTestRouter(t)
+
+	// 缺行 ⇒ 列表里是内置默认（subject/body 带五个占位符）。
+	rec := do(http.MethodGet, "/api/admin/mail/templates", "")
+	require.Equal(t, http.StatusOK, rec.Code, "GET: %s", rec.Body.String())
+	var list []MailTemplate
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
+	var tmpl *MailTemplate
+	for i := range list {
+		if list[i].Purpose == "subscription_renewal_failed" {
+			tmpl = &list[i]
+			break
+		}
+	}
+	require.NotNil(t, tmpl, "新 purpose 必须出现在列表里")
+	require.Equal(t, "Your subscription renewal failed", tmpl.Subject)
+	for _, ph := range []string{"{{app_name}}", "{{plan_name}}", "{{period_end}}", "{{grace_days}}", "{{amount}}"} {
+		require.Contains(t, tmpl.BodyText, ph, "默认正文必须含 %s", ph)
+	}
+
+	// update 往返（管理面可编辑）。
+	rec = do(http.MethodPut, "/api/admin/mail/templates/subscription_renewal_failed",
+		`{"subject":"renew failed","body_text":"{{plan_name}} {{amount}} {{period_end}} {{grace_days}}"}`)
+	require.Equal(t, http.StatusOK, rec.Code, "PUT: %s", rec.Body.String())
+	var updated MailTemplate
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &updated))
+	require.Equal(t, MailTemplatePurpose("subscription_renewal_failed"), updated.Purpose)
+	require.Equal(t, "renew failed", updated.Subject)
+
+	rec = do(http.MethodGet, "/api/admin/mail/templates", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
+	found := false
+	for _, it := range list {
+		if it.Purpose == "subscription_renewal_failed" {
+			found = true
+			require.Equal(t, "renew failed", it.Subject)
+		}
+	}
+	require.True(t, found)
+
+	// 空 body_text ⇒ 还原内置默认（删行）。
+	rec = do(http.MethodPut, "/api/admin/mail/templates/subscription_renewal_failed",
+		`{"subject":"","body_text":""}`)
+	require.Equal(t, http.StatusOK, rec.Code, "restore: %s", rec.Body.String())
+	var restored MailTemplate
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &restored))
+	require.Equal(t, "Your subscription renewal failed", restored.Subject)
+	require.Contains(t, restored.BodyText, "{{amount}}")
+
+	// 非法 purpose 仍然不是 200（enum 追加不放松校验）。
+	rec = do(http.MethodPut, "/api/admin/mail/templates/subscription_renewal", `{"subject":"x","body_text":"y"}`)
+	require.NotEqual(t, http.StatusOK, rec.Code, "illegal purpose should not 200")
 }
 
 func TestUserMailEndpointsRoundTrip(t *testing.T) {
