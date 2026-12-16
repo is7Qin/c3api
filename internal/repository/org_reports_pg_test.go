@@ -341,6 +341,96 @@ func TestPGUserKeyUsageBucketRead(t *testing.T) {
 	// 空集合 ⇒ 零事实（不查库、不报错）。
 	emptyDaily, emptyKeys, err := f.repos.UserKeyUsageByDayAndKey(ctx, nil, from, to, "")
 	require.NoError(t, err)
-	require.Empty(t, emptyDaily)
-	require.Empty(t, emptyKeys)
+	require.Nil(t, emptyDaily)
+	require.Nil(t, emptyKeys)
+}
+
+func TestPGOrgUsageAndKeyUsageSparse(t *testing.T) {
+	ctx := t.Context()
+	f := newPGOrgFunds(t)
+	from := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	to := from.AddDate(0, 0, 5)
+	require.NoError(t, f.repos.EnsureUsageEntityStatsPartitions(ctx, from, to))
+	_, err := f.conn.Exec(ctx, `INSERT INTO usage_entity_stats
+		(bucket_time,entity_type,entity_id,model,request_count,error_count,input_tokens,output_tokens,total_tokens,cost,updated_at)
+		SELECT $1::timestamptz + h*interval '1 hour', kind, CASE kind WHEN 'org' THEN $2::bigint ELSE id END, model,2,1,3,5,11,cost,now()
+		FROM (VALUES (0,9,'zz',10),(23,9,'zz',20),(24,2,'aa',30),(45,9,'zz',40),(97,4,'mm',50),
+		             (120,3,'outside',9223372036854775807),(121,3,'outside',1)) v(h,id,model,cost)
+		CROSS JOIN (VALUES ('org'),('key')) x(kind)`, from, f.org.ID)
+	require.NoError(t, err)
+	ids := []int64{4, 2, 9, 3}
+	days, models, err := f.repos.OrgUsageByDayAndModel(ctx, f.org.ID, from, to, "")
+	require.NoError(t, err)
+	keyDays, keys, err := f.repos.UserKeyUsageByDayAndKey(ctx, ids, from, to, "")
+	require.NoError(t, err)
+	require.Len(t, days, 3)
+	require.Len(t, keyDays, 3)
+	for i, d := range []int{0, 1, 4} {
+		require.Equal(t, from.AddDate(0, 0, d), days[i].Day)
+		require.Equal(t, days[i], domain.OrgUsageDay(keyDays[i]))
+		require.Equal(t, []int64{30, 70, 50}[i], days[i].Cost)
+		require.Equal(t, []int64{22, 22, 11}[i], days[i].TotalTokens)
+	}
+	// 模型按名排序；key 按首次出现顺序，不按传入顺序或全局 ID 排序。
+	require.Len(t, models, 3)
+	require.Len(t, keys, 3)
+	for i, name := range []string{"aa", "mm", "zz"} {
+		require.Equal(t, name, models[i].Model)
+		require.Equal(t, []int64{30, 50, 70}[i], models[i].Cost)
+		require.Equal(t, []int64{9, 2, 4}[i], keys[i].KeyID)
+		require.Equal(t, []int64{70, 30, 50}[i], keys[i].Cost)
+	}
+
+	days, models, err = f.repos.OrgUsageByDayAndModel(ctx, f.org.ID, from, to, "missing")
+	require.NoError(t, err)
+	require.Equal(t, []domain.OrgUsageDay{}, days)
+	require.Equal(t, []domain.OrgUsageModel{}, models)
+	keyDays, keys, err = f.repos.UserKeyUsageByDayAndKey(ctx, ids, from, to, "missing")
+	require.NoError(t, err)
+	require.Equal(t, []domain.UserKeyUsageDay{}, keyDays)
+	require.Equal(t, []domain.UserKeyUsage{}, keys)
+
+	// 包含原上界的两个小时桶时，PG 日合计转 bigint 溢出，不得把半份结果当成功返回。
+	days, models, err = f.repos.OrgUsageByDayAndModel(ctx, f.org.ID, from, to.Add(2*time.Hour), "")
+	require.Error(t, err)
+	require.Nil(t, days)
+	require.Nil(t, models)
+	keyDays, keys, err = f.repos.UserKeyUsageByDayAndKey(ctx, ids, from, to.Add(2*time.Hour), "")
+	require.Error(t, err)
+	require.Nil(t, keyDays)
+	require.Nil(t, keys)
+}
+
+func TestPGOrgUsageAndKeyUsageScanAllocations(t *testing.T) {
+	ctx := t.Context()
+	f := newPGOrgFunds(t)
+	from := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	to := from.AddDate(0, 0, 30)
+	require.NoError(t, f.repos.EnsureUsageEntityStatsPartitions(ctx, from, to))
+	_, err := f.conn.Exec(ctx, `INSERT INTO usage_entity_stats
+		(bucket_time,entity_type,entity_id,model,request_count,error_count,input_tokens,output_tokens,total_tokens,cost,updated_at)
+		SELECT $1::timestamptz + d*interval '24 hours', kind, CASE kind WHEN 'org' THEN $2::bigint ELSE id END,
+		       'm-'||lpad(id::text,3,'0'),2,1,3,5,8,id,now()
+		FROM generate_series(0,29) d CROSS JOIN generate_series(1,100) id CROSS JOIN (VALUES ('org'),('key')) x(kind)`, from, f.org.ID)
+	require.NoError(t, err)
+	ids := make([]int64, 100)
+	for i := range ids {
+		ids[i] = int64(100 - i)
+	}
+	// 包含驱动、连接池和两份输出，预算仍低于任一条查询每行分配一次的成本。
+	allocs := testing.AllocsPerRun(3, func() {
+		days, models, err := f.repos.OrgUsageByDayAndModel(ctx, f.org.ID, from, to, "")
+		require.NoError(t, err)
+		keyDays, keys, err := f.repos.UserKeyUsageByDayAndKey(ctx, ids, from, to, "")
+		require.NoError(t, err)
+		require.Len(t, days, 30)
+		require.Len(t, keyDays, 30)
+		require.Len(t, models, 100)
+		require.Len(t, keys, 100)
+		// 扫完多批后，首批的模型名和累计值仍然有效。
+		require.Equal(t, "m-001", models[0].Model)
+		require.Equal(t, int64(30), models[0].Cost)
+		require.Equal(t, models[0].OrgUsageMeasures, keys[0].OrgUsageMeasures)
+	})
+	require.Less(t, allocs, float64(30*100))
 }

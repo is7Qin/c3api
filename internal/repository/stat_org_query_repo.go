@@ -41,6 +41,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/is7qin/c3api/internal/domain"
 )
 
@@ -148,63 +150,53 @@ const userKeyUsageByDayFilteredSQL = userKeyUsageDaySelect + ` AND model = $5
 GROUP BY 1, 2
 ORDER BY 1, 2`
 
-// orgUsageRow 组织用量查询的一行（day × model，测量列已折成结构）。
+// 两条查询同列序。每次查询只构造一次 Scan 参数，避免每行都让参数切片和行逃逸。
+func usageScanDest(day *time.Time, dimension any, m *domain.OrgUsageMeasures) []any {
+	return []any{day, dimension, &m.Requests, &m.Errors, &m.InputTokens, &m.OutputTokens, &m.TotalTokens, &m.Cost}
+}
+
 type orgUsageRow struct {
 	day   time.Time
-	model string
+	model pgtype.DriverBytes
 	m     domain.OrgUsageMeasures
 }
 
-// scanOrgUsageRows 扫描「day, model, 六测量列」形态的行（org 与 key 两条查询同列序；
-// key 查询的第二列是 entity_id 数值，调用方另扫）。day 一律规范成 UTC 日历日
-// （pgx 把 date 解成 time.Time，这里再折一次防会话时区漂移）。
-func (r *StatRepo) scanOrgUsageRows(ctx context.Context, sql string, args ...any) ([]orgUsageRow, error) {
-	rows, err := r.pool.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]orgUsageRow, 0, 64)
-	for rows.Next() {
-		var row orgUsageRow
-		if err := rows.Scan(&row.day, &row.model,
-			&row.m.Requests, &row.m.Errors, &row.m.InputTokens, &row.m.OutputTokens,
-			&row.m.TotalTokens, &row.m.Cost); err != nil {
-			return nil, err
-		}
-		row.day = utcDay(row.day)
-		out = append(out, row)
-	}
-	return out, rows.Err()
+type orgUsageFold struct {
+	daily    []domain.OrgUsageDay
+	models   []domain.OrgUsageModel
+	modelIdx map[string]int
 }
 
-// foldOrgUsageRows 把 (day × model) 行折成两份视图：逐日合计（daily，按日升序）与
-// 按模型合计（models，按模型名升序；model 过滤时只剩一项）。折算是纯加法，与
-// 读时内容等价（日行由小时桶求和合成，折算次序无关）。
-func foldOrgUsageRows(rows []orgUsageRow) ([]domain.OrgUsageDay, []domain.OrgUsageModel) {
-	dayIdx := make(map[time.Time]int, len(rows))
-	modelIdx := make(map[string]int, len(rows))
-	daily := make([]domain.OrgUsageDay, 0, len(rows))
-	models := make([]domain.OrgUsageModel, 0, len(rows))
-	for _, row := range rows {
-		i, ok := dayIdx[row.day]
-		if !ok {
-			i = len(daily)
-			dayIdx[row.day] = i
-			daily = append(daily, domain.OrgUsageDay{Day: row.day})
-		}
-		daily[i].Add(row.m)
-		j, ok := modelIdx[row.model]
-		if !ok {
-			j = len(models)
-			modelIdx[row.model] = j
-			models = append(models, domain.OrgUsageModel{Model: row.model})
-		}
-		models[j].Add(row.m)
+func newOrgUsageFold() orgUsageFold {
+	return orgUsageFold{
+		daily:    []domain.OrgUsageDay{},
+		models:   []domain.OrgUsageModel{},
+		modelIdx: make(map[string]int),
 	}
-	// 行已按 (day, model) 升序 ⇒ daily 天然升序；models 显式按名排序（确定性输出）。
-	sort.Slice(models, func(a, b int) bool { return models[a].Model < models[b].Model })
-	return daily, models
+}
+
+func (f *orgUsageFold) add(row *orgUsageRow) {
+	// ORDER BY 1, 2 保证同日行连续，只需更新末行。
+	if len(f.daily) == 0 || f.daily[len(f.daily)-1].Day != row.day {
+		f.daily = append(f.daily, domain.OrgUsageDay{Day: row.day})
+	}
+	f.daily[len(f.daily)-1].Add(row.m)
+
+	// DriverBytes 只在本行有效；查表不保留它，仅首次遇到模型时拷贝成字符串。
+	i, ok := f.modelIdx[string(row.model)]
+	if !ok {
+		name := string(row.model)
+		i = len(f.models)
+		f.modelIdx[name] = i
+		f.models = append(f.models, domain.OrgUsageModel{Model: name})
+	}
+	f.models[i].Add(row.m)
+}
+
+func (f *orgUsageFold) result() ([]domain.OrgUsageDay, []domain.OrgUsageModel) {
+	// 跨日首次出现的顺序不一定是模型名字典序。
+	sort.Slice(f.models, func(a, b int) bool { return f.models[a].Model < f.models[b].Model })
+	return f.daily, f.models
 }
 
 // OrgUsageByDayAndModel 组织用量的读面（GET /organizations/{id}/usage 与
@@ -225,11 +217,25 @@ func (r *StatRepo) OrgUsageByDayAndModel(ctx context.Context, orgID int64, from,
 		sql = orgUsageByDayModelFilteredSQL
 		args = append(args, model)
 	}
-	rows, err := r.scanOrgUsageRows(ctx, sql, args...)
+	rows, err := r.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, nil, err
 	}
-	daily, models := foldOrgUsageRows(rows)
+	defer rows.Close()
+	var row orgUsageRow
+	dest := usageScanDest(&row.day, &row.model, &row.m)
+	fold := newOrgUsageFold()
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, nil, err
+		}
+		row.day = utcDay(row.day)
+		fold.add(&row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	daily, models := fold.result()
 	return daily, models, nil
 }
 
@@ -363,44 +369,34 @@ func (r *StatRepo) UserKeyUsageByDayAndKey(ctx context.Context, keyIDs []int64, 
 		return nil, nil, err
 	}
 	defer rows.Close()
-	type keyDayRow struct {
-		day   time.Time
-		keyID int64
-		m     domain.OrgUsageMeasures
-	}
-	scanned := make([]keyDayRow, 0, 64)
+	var day time.Time
+	var keyID int64
+	var m domain.OrgUsageMeasures
+	dest := usageScanDest(&day, &keyID, &m)
+	daily := []domain.UserKeyUsageDay{}
+	keys := []domain.UserKeyUsage{}
+	keyIdx := make(map[int64]int)
 	for rows.Next() {
-		var row keyDayRow
-		if err := rows.Scan(&row.day, &row.keyID,
-			&row.m.Requests, &row.m.Errors, &row.m.InputTokens, &row.m.OutputTokens,
-			&row.m.TotalTokens, &row.m.Cost); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, nil, err
 		}
-		row.day = utcDay(row.day)
-		scanned = append(scanned, row)
+		day = utcDay(day)
+		if len(daily) == 0 || daily[len(daily)-1].Day != day {
+			daily = append(daily, domain.UserKeyUsageDay{Day: day})
+		}
+		daily[len(daily)-1].Add(m)
+
+		// 保留 (day, keyID) 首次遇到的顺序，不对 keyID 做全局排序。
+		i, ok := keyIdx[keyID]
+		if !ok {
+			i = len(keys)
+			keyIdx[keyID] = i
+			keys = append(keys, domain.UserKeyUsage{KeyID: keyID})
+		}
+		keys[i].Add(m)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
-	}
-	dayIdx := make(map[time.Time]int, 16)
-	daily := make([]domain.UserKeyUsageDay, 0, 16)
-	keyIdx := make(map[int64]int, len(keyIDs))
-	keys := make([]domain.UserKeyUsage, 0, len(keyIDs))
-	for _, row := range scanned {
-		i, ok := dayIdx[row.day]
-		if !ok {
-			i = len(daily)
-			dayIdx[row.day] = i
-			daily = append(daily, domain.UserKeyUsageDay{Day: row.day})
-		}
-		daily[i].Add(row.m)
-		j, ok := keyIdx[row.keyID]
-		if !ok {
-			j = len(keys)
-			keyIdx[row.keyID] = j
-			keys = append(keys, domain.UserKeyUsage{KeyID: row.keyID})
-		}
-		keys[j].Add(row.m)
 	}
 	return daily, keys, nil
 }
