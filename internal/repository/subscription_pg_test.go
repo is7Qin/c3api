@@ -158,6 +158,30 @@ func TestSubscriptionPlanCRUD_PG(t *testing.T) {
 	})
 }
 
+func TestSubscriptionLookupMissing_PG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := t.Context()
+	u := pgSubUser(t, repos, "no-active-sub@example.invalid", 0)
+	const missingID int64 = 731
+
+	sub, err := repos.GetSubscription(ctx, missingID)
+	require.Nil(t, sub)
+	require.ErrorIs(t, err, repository.ErrNotFound)
+	active, err := repos.GetActiveSubscriptionByUser(ctx, u.ID)
+	require.NoError(t, err)
+	require.Nil(t, active)
+
+	err = repos.WithTx(ctx, func(tx repository.TxStore) error {
+		active, err := tx.GetActiveSubscriptionForUserForUpdate(ctx, u.ID)
+		require.NoError(t, err)
+		require.Nil(t, active)
+		sub, err := tx.GetSubscriptionForUpdate(ctx, missingID)
+		require.Nil(t, sub)
+		return err
+	})
+	require.ErrorIs(t, err, repository.ErrNotFound)
+}
+
 // TestSubscriptionRowLifecycle_PG 订阅行：一人一活跃（部分唯一）+ 各写原语。
 func TestSubscriptionRowLifecycle_PG(t *testing.T) {
 	repos := newPGReposShared(t)
@@ -233,8 +257,13 @@ func TestSubscriptionRowLifecycle_PG(t *testing.T) {
 			if locked == nil {
 				return fmt.Errorf("expected an active subscription")
 			}
-			_, err = tx.GetSubscriptionForUpdate(ctx, locked.ID)
-			return err
+			byID, err := tx.GetSubscriptionForUpdate(ctx, locked.ID)
+			if err != nil {
+				return err
+			}
+			require.NotNil(t, byID)
+			require.Equal(t, locked.ID, byID.ID)
+			return nil
 		}))
 		require.NotNil(t, locked)
 	})

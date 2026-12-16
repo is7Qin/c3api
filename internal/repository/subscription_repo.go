@@ -465,19 +465,25 @@ func subscriptionListWhere(q inputmodel.SubscriptionListQuery) (string, []any) {
 
 // GetSubscription 按 id 取订阅；缺失 → ErrNotFound。
 func (r *Repository) GetSubscription(ctx context.Context, id int64) (*domain.Subscription, error) {
-	rows, err := r.subQuery(ctx,
-		`SELECT `+subscriptionColumns+` FROM public.subscriptions s WHERE s.id = $1`, id)
-	if err != nil {
-		return nil, err
+	return r.subscriptionByID(ctx, id, false)
+}
+
+// GetSubscriptionForUpdate 事务内按 id 锁订阅行；缺失 → ErrNotFound。
+func (r *Repository) GetSubscriptionForUpdate(ctx context.Context, id int64) (*domain.Subscription, error) {
+	return r.subscriptionByID(ctx, id, true)
+}
+
+func (r *Repository) subscriptionByID(ctx context.Context, id int64, forUpdate bool) (*domain.Subscription, error) {
+	const byID = `SELECT ` + subscriptionColumns + ` FROM public.subscriptions s WHERE s.id = $1`
+	query := byID
+	if forUpdate {
+		query = byID + ` FOR UPDATE`
 	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
+	sub, err := r.scanOneNullable(ctx, query, id)
+	if err == nil && sub == nil {
 		return nil, fmt.Errorf("%w: subscription id=%d", ErrNotFound, id)
 	}
-	return scanSubscription(rows)
+	return sub, err
 }
 
 // GetActiveSubscriptionByUser 某用户当前的活跃订阅（`pending/active/grace`，即
@@ -500,12 +506,6 @@ func (r *Repository) GetActiveSubscriptionForUserForUpdate(ctx context.Context, 
 		 ORDER BY s.id DESC LIMIT 1 FOR UPDATE`, userID)
 }
 
-// GetSubscriptionForUpdate 事务内按 id 锁订阅行（支付履约的唯一入口）。
-func (r *Repository) GetSubscriptionForUpdate(ctx context.Context, id int64) (*domain.Subscription, error) {
-	return r.scanOneNullable(ctx,
-		`SELECT `+subscriptionColumns+` FROM public.subscriptions s WHERE s.id = $1 FOR UPDATE`, id)
-}
-
 // scanOneNullable 执行一条「可能有 0 行」的单行读并通过 scanSubscription 扫描。
 func (r *Repository) scanOneNullable(ctx context.Context, query string, args ...any) (*domain.Subscription, error) {
 	rows, err := r.subQuery(ctx, query, args...)
@@ -517,7 +517,7 @@ func (r *Repository) scanOneNullable(ctx context.Context, query string, args ...
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		return nil, nil // nolint:nilnil // 「没有活跃订阅」是正常状态，调用方按 nil 判
+		return nil, nil // nolint:nilnil // 空集由调用方按查询语义处理
 	}
 	return scanSubscription(rows)
 }
