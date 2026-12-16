@@ -369,7 +369,9 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   `DETAIL: Key (…) is duplicated`** 失败、整条事务回滚、库仍停在 23。
   **锁窗口**：`DROP/ADD CONSTRAINT FOREIGN KEY` 在 `temp_balances` 上取 AccessExclusive
   （并对 `users` 取 ShareRowExclusive，ADD 会全表扫描校验存量行）；三条非并发
-  `CREATE INDEX` 各取 Share（堵写不堵读）并各做一次全表构建。大库 runbook = 三条索引
+  `CREATE INDEX` 各取 `orders` 上的 Share（堵写不堵读：Share 与 AccessShare 兼容；
+  Share 与外键校验的 ShareRowExclusive **互斥**，但后者只落在 `temp_balances`/`users`、
+  与 `orders` **不同表** ⇒ 两段之间不争用）并各做一次全表构建。大库 runbook = 三条索引
   带外 `CONCURRENTLY`（只能写在 `--` 注释里：正文会被 `forbiddenSQLPattern` 拒）+ 择
   低峰跑本文件；本文件**不是幂等文本**（刻意不写 `IF NOT EXISTS`）⇒ 带外预建必须落在
   **新迁移**里。**down** = 先拆三条索引、再把外键动作改回 `NO ACTION`（同名约束

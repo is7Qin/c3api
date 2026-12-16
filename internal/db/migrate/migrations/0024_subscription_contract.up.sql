@@ -109,12 +109,13 @@
 --     **AccessExclusive**、被引用的 `users` 取 ShareRowExclusive；ADD 会**全表扫描**
 --     `temp_balances` 校验存量行（NO ACTION 外键已保证没有孤儿行，扫描不会失败，但它要跑）。
 --     量级锚：0018 实测 1.2 亿行 ≈28 s/条全表校验扫描；`temp_balances` 是逐周期一行的小表。
---   - 两条 `CREATE UNIQUE INDEX` + 一条 `CREATE INDEX`（**非并发**）：各取 Share 锁，
---     **堵写不堵读**（Share 与 AccessShare 兼容，也与外键校验取的
---     ShareRowExclusive 兼容）：`orders` 的 SELECT 照常并发，INSERT/UPDATE/DELETE 被排到
---     索引构建之后（并因锁持到 COMMIT 而排到本事务结束）。三条索引各做一次全表构建，
---     窗口 ≈ Σ(索引构建时长)；本事务取到的 **AccessExclusive 只在 `temp_balances`**
---     （① 的外键段），`orders` 上没有排它锁。
+--   - 两条 `CREATE UNIQUE INDEX` + 一条 `CREATE INDEX`（**非并发**）：各取 `orders` 上的
+--     Share 锁，**堵写不堵读**（Share 与 AccessShare 兼容）：`orders` 的 SELECT 照常并发，
+--     INSERT/UPDATE/DELETE 被排到索引构建之后（并因锁持到 COMMIT 而排到本事务结束）。
+--     Share 与 ShareRowExclusive **互斥**，但外键校验取的那把只落在 `temp_balances`/`users`，
+--     与 `orders` 上的 Share **不是同一张表** ⇒ ① 与 ②③ 之间无锁争用。
+--     三条索引各做一次全表构建，窗口 ≈ Σ(索引构建时长)；本事务取到的
+--     **AccessExclusive 只在 `temp_balances`**（① 的外键段），`orders` 上没有排它锁。
 -- 大库上更快的路线是**带外在线建索引**（`CONCURRENTLY` 不能出现在迁移正文里，
 -- `forbiddenSQLPattern` 会拒；只能在注释里写）：
 --
