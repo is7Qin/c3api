@@ -1041,6 +1041,28 @@ func TestSubscriptionSlotOrderReads_PG(t *testing.T) {
 	empty, err := repos.ListPaidOrdersForSlot(ctx, sub.ID, 4, 0)
 	require.NoError(t, err)
 	require.Empty(t, empty, "没有已付单 ⇒ 空切片，不是错误")
+
+	// 终止收口的关单口（整支评审 L9-2）：同槽同段**全部**未决单 → closed，
+	// 不按用户过滤；已付单/别的槽/别的段一律不动；重放命中 0 行不是错误。
+	require.NoError(t, repos.ClosePendingSubscriptionOrders(ctx, sub.ID, 3, 0))
+	for _, id := range []int64{foreignPending.ID, minePending.ID} {
+		row, getErr := repos.GetOrderByID(ctx, id)
+		require.NoError(t, getErr)
+		require.Equal(t, domain.OrderStatusClosed, row.Status,
+			"同槽未决单必须被关闭（不按用户过滤）")
+	}
+	require.NoError(t, repos.ClosePendingSubscriptionOrders(ctx, sub.ID, 3, 0),
+		"重放安全：已是 closed 的行不命中，不是错误")
+	untouched, err := repos.GetOrderByID(ctx, mine1.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, untouched.Status, "已付单不得被关闭（钱已收）")
+	pendingSlot4 := pgSweepOrder(t, repos, sub, "slot-4-pending", 4, 0,
+		domain.OrderStatusPending, 1_000, now.Add(time.Hour))
+	require.NoError(t, repos.ClosePendingSubscriptionOrders(ctx, sub.ID, 3, 0))
+	stillPending, err := repos.GetOrderByID(ctx, pendingSlot4.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPending, stillPending.Status,
+		"别的槽的未决单不受影响（按槽收口）")
 }
 
 // TestSweepMetrics_PG 四条 `/ops` 指标的口径（spec §1.8；含

@@ -4501,6 +4501,31 @@ func (t *fakeTx) ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, 
 	return subOrdersForSlotLocked(t.orders, subID, cycle, segment, domain.OrderStatusPaid), nil
 }
 
+// ClosePendingSubscriptionOrders 镜像仓储的 `subscriptionClosePendingOrdersSQL`：
+// 同槽同段**全部**未决订阅单 → `closed`（条件迁移，重放安全）。与仓储一样**不按
+// 用户过滤**：终止是订阅级事实，任何人的未决单都不该再被支付。
+//
+// 注意：必须直接遍历 `t.orders` 原地改（`subOrdersForSlotLocked` 返回的是副本，
+// 改副本不会落回 map）。
+func (t *fakeTx) ClosePendingSubscriptionOrders(ctx context.Context, subID int64, cycle, segment int) error {
+	for _, o := range t.orders {
+		if o.SubscriptionID == nil || *o.SubscriptionID != subID {
+			continue
+		}
+		if o.Kind != domain.OrderKindSubscription || o.Status != domain.OrderStatusPending {
+			continue
+		}
+		if o.CycleIndex == nil || *o.CycleIndex != cycle {
+			continue
+		}
+		if o.Segment == nil || *o.Segment != segment {
+			continue
+		}
+		o.Status = domain.OrderStatusClosed
+	}
+	return nil
+}
+
 func (t *fakeTx) InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error {
 	e.ID = t.seq
 	t.seq++

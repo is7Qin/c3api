@@ -360,6 +360,11 @@
 
 ## 最近变更
 
+- 2026-12（`subscription-sweep` E2，整支评审 L1/L2）：新增
+  `ClosePendingSubscriptionOrders`（进 `SubscriptionTxStore`，见上文 sweep 节）——
+  `sweep` 的终止收口把同槽未决续费单置 `closed`（条件迁移、不写 `fail_reason`、
+  `closed` 是终态）。锁序残留一节补上这条 UPDATE 与 `MarkOrderPaidNoCode` 同属
+  S→O 逆序（已由 `withSubscriptionWriteRetry` 兜住）。
 - 2026-12（`subscription-entitlement` E1）：`KeyRepo.LoadKeys` 的组资格折叠加**第三条**
   批量查询 `loadSubscriptionEntitlementRowsSQL`（`group_entitlement_sql.go`）+ 装载期
   状态派生（`domain.EffectiveSubscriptionStatus`）+ 授予面判定
@@ -653,6 +658,9 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 - **弃单谓词是单源常量** `subscriptionAbandonedPendingPredicate`：`CancelAbandonedPurchasePendings`
   与 `ListSweepAbandonedUserIDs` 共用。**禁止**再抄一份 `NOT EXISTS(orders …)`——
   两份谓词分叉时，sweep 会一直选中一个清理语句认为「不需要清理」的用户，形成空转。
+  谓词里的时钟是**库时钟** `o.expires_at > now()`（spec v6 口径）：`ListSweepAbandonedUserIDs`
+  的形参 `now` 只为接口一致而保留、**不使用**——拿 Go 侧时间比 `timestamptz` 会把
+  「谁的时间」变成第二个判据（多实例时钟漂移时两个实例对同一行给出不同答案）。
 - **`GetPendingOrderForSlot` / `ListPaidOrdersForSlot` 在事务面**（`SubscriptionTxStore`），
   两者的**用户过滤方向刻意相反**（评审 B 的 M2 / Low 2）：
   - `GetPendingOrderForSlot(subID, userID, cycle, segment)` **按用户过滤**
@@ -665,13 +673,27 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
     （同用户多余 ⇒ `double_pay`、跨用户 ⇒ `late_payment_manual(user_mismatch)`）。
     **不要**在仓储里加用户过滤，也**不要**在这里合并多张单的金额（那会把两张单的实收
     算到一张周期行上）。
+- **`ClosePendingSubscriptionOrders(subID, cycle, segment)` 是终止收口的关单口**（整支评审
+  L9-2，`SubscriptionTxStore`）：`UPDATE orders SET status='closed' WHERE subscription_id=$1
+  AND cycle_index=$2 AND segment=$3 AND kind='subscription' AND status='pending'`。
+  三条语义要点：
+  - **不按用户过滤**（与 `ListPaidOrdersForSlot` 同向、与 `GetPendingOrderForSlot` 反向）：
+    终止是订阅级事实，同槽里任何人的未决单都不该再被支付；
+  - `status='pending'` 是条件迁移 ⇒ 命中 0 行不是错误（已被付款回调置 paid 的单**不得**
+    被关闭：钱已收，归人工）；
+  - 只改 `status`，**不写** `fail_reason`——那是通知失败面的字段（付款回调对 closed 单走
+    fail+closed），终止是业务决定，混用会让对账把两类单算在一起。
+  `closed` 是 `domain.OrderStatus` 的终态：之后的通知一律 `ErrOrderClosed`（fail+closed，
+  不复活、不入账）。调用点全在 service 的显式终止路径（C / B-lag / proration / A-lag），
+  余额不足那一轮留下的 pending 单**不**关（宽限内用户还能外部渠道补付）。
 - **`orders` 没有 `subscription_id` 索引**（0024 之前）：上面两条查询各自是一次 `orders`
   顺序扫描，sweep 一轮最多 A 200 + B 200 个订阅 ⇒ `O(订阅数 × orders)`。**0024 待办**：
   加 `(subscription_id, cycle_index, segment, status)`（三个键之外的第四个维度是 status，
   超出原 0024 的两个唯一索引范围，已由用户批准）；落地后两条查询走索引，且
   `(subscription_id, cycle_index, segment) WHERE status='pending'` 的部分唯一把「同槽双
   pending 单」从「锁订阅行 + 事务内查重」升级为 DB 约束。**在那之前**，同槽双 pending 的
-  唯一闸门仍是「锁订阅行 + 事务内查重」（见下面那条）。
+  唯一闸门仍是「锁订阅行 + 事务内查重」（见下面那条）。关单语句同样吃这个索引：落地前它
+  也是 `orders` 顺序扫描，但只在**终止**那一次发生（不是每 tick）。
 - **四条指标**（`SubscriptionIssueLagSeconds` / `ReclaimBacklogRows` /
   `RenewalPendingOrderCount` / `WalletCreditAgeSeconds`）都是只读计数，每轮一次：
   - `issue_lag_seconds` 只统计 `auto_renew AND canceled_at IS NULL AND status IN
@@ -691,11 +713,15 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   它与履约分支同形——`repository.go` 的 `SubscriptionTxStore` 注释里登记的是
   「履约是唯一例外」，sweep 加入后应理解为**三处**（履约 / 升级 / sweep），
   全部遵守「先拿订阅行、之后不再反向重取既有行」的同一条约束。
-- **已接受的锁序残留（S→O 逆序）**：sweep 持订阅行锁时 `MarkOrderPaidNoCode` 更新
-  `orders`，与履约分支的「锁订单 → 锁订阅」构成 `(orders, subscriptions)` ABBA ⇒
-  偶发 40P01。处置是 `withSubscriptionWriteRetry`（40P01/55P03，总尝试 3 次）+
-  下一 tick 重试（所有动作幂等）；**不**为此改锁序（那会与履约的既有形态冲突）。
+- **已接受的锁序残留（S→O 逆序）**：sweep 持订阅行锁时更新 `orders`
+  （`MarkOrderPaidNoCode` 与终止收口的 `ClosePendingSubscriptionOrders`），与履约分支的
+  「锁订单 → 锁订阅」构成 `(orders, subscriptions)` ABBA ⇒ 偶发 40P01。处置是
+  `withSubscriptionWriteRetry`（40P01/55P03，总尝试 3 次）+ 下一 tick 重试（所有动作
+  幂等）；**不**为此改锁序（那会与履约的既有形态冲突）。
   0024 的 orders 部分唯一落地后，同槽双 pending 单的窗口也随之关闭。
 - **PG 用例**：`subscription_pg_test.go` 的 `TestSweep*Candidates_PG`（四条候选谓词与
   排序）/ `TestSweepMetrics_PG`（四条指标口径 + `wallet_credit_age_seconds` 耗时）/
-  `TestSweepMetricsEmpty_PG`（空库返回 0 而不是 NULL）。
+  `TestSweepMetricsEmpty_PG`（空库返回 0 而不是 NULL）；关单口的语义（不按用户过滤、
+  只命中 pending、`closed` 是终态）由 `internal/service` 的
+  `TestSweepTerminationClosesPendingOrders_PG` 从使用面钉住（四条终止路径 + 用户订单列表
+  + 付款回调 fail+closed）。

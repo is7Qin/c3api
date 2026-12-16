@@ -240,6 +240,20 @@ const (
 	 WHERE subscription_id = $1 AND cycle_index = $2 AND segment = $3
 	   AND kind = 'subscription' AND status = 'pending' AND user_id = $4
 	 ORDER BY id LIMIT 1`
+
+	// subscriptionClosePendingOrdersSQL 终止收口时**关闭同槽的全部未决订阅单**。
+	//
+	// 谓词只有「同订阅 + 同槽 + 同段 + `kind='subscription'` + `status='pending'`」：
+	//   - 不按用户过滤——终止是订阅级事实，同槽里**任何**未决单都不该再被支付
+	//     （跨用户脏单本来也发不出去，留着只会让「待支付」永远挂在两个用户的列表里）；
+	//   - 条件 `status='pending'` 就是幂等闸门：重放/并发下命中 0 行不是错误
+	//     （已被付款回调置 paid 的单**不得**被关闭——钱已收，归人工），
+	//   - 只改 `status`：`closed` 是终态（`domain.OrderStatus`），不写 `fail_reason`。
+	//     那是**通知**失败面的字段（`payment` 回调对 closed 单走 fail+closed），
+	//     终止是**业务**决定，不是网关通知失败，混用会让对账把两类单算在一起。
+	subscriptionClosePendingOrdersSQL = `UPDATE public.orders SET status = 'closed'
+	 WHERE subscription_id = $1 AND cycle_index = $2 AND segment = $3
+	   AND kind = 'subscription' AND status = 'pending'`
 )
 
 // scanSubscriptionOrders 扫一批订阅单（`ORDER BY id` ⇒ 调用方拿到的顺序稳定）。
@@ -299,4 +313,26 @@ func (r *Repository) GetPendingOrderForSlot(ctx context.Context, subID, userID i
 		return nil, nil // nolint:nilnil // 「该槽没有本用户的未决单」是正常状态（sweep 据此新建）
 	}
 	return scanSubscriptionOrder(rows)
+}
+
+// ClosePendingSubscriptionOrders 把「同订阅同槽同段」的全部**未决**订阅单置 `closed`
+// （spec subscription-sweep §1.3 的终止收口：验收 L9-2）。
+//
+// 为什么终止必须关单：`sweep` 的余额不足分支会留一张 pending 续费单给用户去外部渠道
+// 支付；订阅一旦被收口为终态（到期 / 宽限用尽 / 整周期滞后 / 折算为 0），那张单就
+// **永远不可能**再被发放（`fulfillSubscriptionTx` 的 ④ 分支对 `expired/canceled` 只
+// 记 `late_payment_manual`）。不关单的后果是用户订单列表里永久挂着一张「待支付」，
+// 用户付了钱却什么也拿不到，只剩一条人工事件。
+//
+// 幂等/并发：`status='pending'` 是条件迁移（0 行 = 已被付款回调置 paid 或已关过），
+// 因此重放安全——命中 0 行**不是**错误。
+//
+// 必须在**事务面**调用（与 `GetSubscriptionForUpdate` 同连接）：终止是
+// 「收口 + 状态 + 关单」三件事，任一件失败都要整体回滚。
+func (r *Repository) ClosePendingSubscriptionOrders(ctx context.Context, subID int64, cycle, segment int) error {
+	if _, err := r.subExec(ctx, subscriptionClosePendingOrdersSQL, subID, cycle, segment); err != nil {
+		return subscriptionWriteErr(
+			fmt.Sprintf("close pending orders for subscription %d slot %d/%d", subID, cycle, segment), err)
+	}
+	return nil
 }

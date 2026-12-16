@@ -528,6 +528,12 @@ type SubscriptionTxStore interface {
 	// 两者都必须是**事务面**方法（与锁订阅行同连接）。
 	GetPendingOrderForSlot(ctx context.Context, subID, userID int64, cycle, segment int) (*domain.Order, error)
 	ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, segment int) ([]*domain.Order, error)
+	// ClosePendingSubscriptionOrders 终止收口时关闭**同槽同段**的全部未决订阅单
+	// （`status='pending' → 'closed'`，条件迁移、重放安全）。语义与理由见
+	// `subscription_order_repo.go`：订阅落终态之后，那一槽的未决单永远不可能再被
+	// 发放（履约分支对 expired/canceled 只写 `late_payment_manual`），留着它只会让
+	// 用户订单列表永久挂着一张「待支付」而付了钱什么也拿不到。
+	ClosePendingSubscriptionOrders(ctx context.Context, subID int64, cycle, segment int) error
 
 	// --- 审计事件（同事务写：状态迁移与审计必须同生同灭） ---
 	InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error
