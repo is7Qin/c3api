@@ -274,7 +274,11 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			// 流内错误载荷记账（spec-inband-error-truth §3-3）：每读到上行帧就调
 			// **同一个**判据；命中 ⇒ 置位（帧照旧 1:1 转发，不阻断——入站 WS 已升级，
 			// 没有换号机会，只改记账与账号健康）。**轮级清零**：长连接可承载多轮，
-			// 只在 response.completed 处清（与 usage 的"最后一帧覆盖"记账同向）。
+			// 只在轮终态帧处清（与 usage 的"最后一帧覆盖"记账同向）。判据是
+			// `kind.usageTerminal()` = completed **或** incomplete（spec
+			// upstream-error-attribution §2 A3）：incomplete 是合法的一轮（截断），
+			// 与 completed 同口径——只认 completed 会让 incomplete 轮之后的陈旧载荷
+			// 泄漏到下一轮。
 			// 位置必须在续接闸门之前：闸门命中会把帧塞进 contPending 后 continue，
 			// 放在闸门之后会漏掉被缓冲的错误帧。
 			// frameErr 同时作为业务计数排除条件：上游错误帧是失败信号，不是业务交付。
@@ -286,7 +290,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			// 宿主工具计数三个消费者共享同一事实（旧实现每帧 3 次 scanKeyValue：
 			// isResponsesCompleted + isResponsesCreated + isResponsesItemDone）。
 			kind := classifyResponsesData(f)
-			if upPayloadErr != nil && kind == respFrameCompleted {
+			if upPayloadErr != nil && kind.usageTerminal() {
 				upPayloadErr = nil
 			}
 			// 终态帧事实（§6.1 轮状态机）：只认分类器给出的精确类别。
@@ -477,11 +481,18 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	uc, ue, ce, pe := upClose, upErr, clientErr, pingErr
 	endMu.Unlock()
 	end, endErr := relayClassify(uc, ue, ce, pe, cur.completed())
-	// 收尾改判（spec-inband-error-truth §3-3）：上游"正常关闭"但本连接上见过
-	// 未清零的错误帧 ⇒ 失败。**两个都换**——正常关闭时 relayClassify 的 endErr 是
+	// 收尾改判（spec-inband-error-truth §3-3 + upstream-error-attribution §2 A2）：
+	// 上游"正常关闭"但本连接上见过未清零的错误帧 ⇒ 失败；上游**错误**关闭（1011
+	// 等）同办——流内载荷是上游对失败原因的明确表态，比关闭码更有信息量（429/4xx/
+	// 5xx 按既有码表归因）。**两个都换**——正常关闭时 relayClassify 的 endErr 是
 	// nil，只换 end 会让 wsCloseStatus(nil) 返 1011、客户端拿到虚构的内部错误码，
 	// 且 errors.AsType[*PayloadError](nil) 永不成立、"关闭码保持 1000"写不出来。
-	if end == relayEndUpstreamClosed && upPayloadErr != nil {
+	//
+	// `!cur.completed()` 是**已完成轮门**（A3，用户裁决）：本轮已到终态
+	// （completed/incomplete）之后到达的错误帧是轮外陈旧载荷，不得覆盖本轮归因
+	// （也就不会把已交付的一轮改成失败）。
+	if upPayloadErr != nil && !cur.completed() &&
+		(end == relayEndUpstreamClosed || end == relayEndUpstreamError) {
 		end, endErr = relayEndUpstreamError, upPayloadErr
 	}
 	p.relayWSPropagate(client, up, logCtx, sel, cur, groupID, reqModel, start, downstreamWriteFailed, end, endErr)
@@ -500,8 +511,9 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 // "是终态帧**且**解析到 usage"——无 usage 的终态帧会返 false，挂它等于把清零条件
 // 收窄成"带 usage 的终态"。这里自己走 scanKeyValue 的两道守卫（ok/越界/首字节必须
 // 是引号），否则非字符串值时 data[start+1:end-1] 会越界。**本方向只管 completed**
-// （oracle 语义冻结）：`incomplete` 的清算口径是 usage 面（kind.usageTerminal），
-// 不是这个错误清零 oracle。
+// （oracle 语义冻结）：生产路径的错误载荷清零判据是 `kind.usageTerminal()`
+// （completed **或** incomplete，spec upstream-error-attribution §2 A3），不是这个
+// 只认 completed 的 oracle。
 func isResponsesCompleted(data []byte) bool {
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
 	if !ok || start >= len(data) || data[start] != '"' {

@@ -432,6 +432,19 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		},
 	})
 	_ = resp.Body.Close()
+	// 流内账号级终止的失效上报（spec upstream-error-attribution §2 A1）：SDK 的
+	// WS→SSE 适配层在读期把 error 帧翻成 `*AccountDisabledError` /
+	// `*AuthPermanentlyRevokedError`（如无 status 的
+	// `subscription_sharing_user_not_eligible`、带 `status:403` 的同码），这些
+	// 错误只经 Body 读出，**不**经过 `StreamBodyPrepared` 的 translateError，SDK
+	// 的 Auth 回调也不覆盖 `sseView` 读路径 ⇒ 判决会静默丢失（生产实证：
+	// SetAccountFailed 恒 0、账号被反复选中）。在终态/客户端取消改写 err **之前**
+	// 用原始 relay 错误上报一次；CAS 双源去重由 sdkbridge 保证，与
+	// StreamBody 返回路径的 translateError 不双报。prep 是本次请求的 Prepared
+	// 句柄（空句柄/未装配时 FatalPrepared 自带 no-op 防御，故这里不再另判 nil）。
+	if err != nil && sdkbridge.IsFatal(err) {
+		p.codex.FatalPrepared(prep, err)
+	}
 	// 客户端终态（§3.3）：直连车道由 isResponsesTerminal 观察上游帧；转换车道用
 	// plan.terminalDone（mapper.Done——客户端终态由 mapper 自产）。
 	clientTerminalSeen := terminalSeen

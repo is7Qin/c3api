@@ -397,6 +397,49 @@
   WS 回 `{"type":"error","status":400,"error":{…}}`，拨号/首帧落点随后关闭，后续帧落点丢弃
   该帧、会话继续、不写错误槽。识别只在错误分支做，热路径零开销；`sdkbridge` 必须保留
   错误链。
+- **流内账号级终止必须上报失效链**（spec `upstream-error-attribution` §2 A1）：
+  `streamCodexResponsesCore`（HTTP 入口 + codex 通道）在 `sserelay.Relay` 返回后、
+  `terminalCloseOut` 改写 `err` **之前**做一次
+  `err != nil && sdkbridge.IsFatal(err)` ⇒ `p.codex.FatalPrepared(prep, err)`。
+  为什么只能在这里：SDK 的 WS→SSE 适配层把**读期** error 帧翻成
+  `*AccountDisabledError`（无 status 的 `subscription_sharing_user_not_eligible` ⇒
+  `Kind: Ineligible`；带 `status:403` 的同码走 `businessHTTPError` ⇒ 同类型），这些错误
+  只经 `Body` 读出、**不**经过 `StreamBodyPrepared` 的 `translateError`，SDK 的 Auth 回调
+  也不覆盖 `sseView` 读路径 ⇒ 判决静默丢失（生产实证：`SetAccountFailed` 恒 0、账号被
+  反复选中）。幂等靠 `reportCredentialEvent` 的 CAS 双源去重（与 StreamBody 返回路径的
+  `translateError` 不双报；降级装配无 `Latch` 时走 `SetAccountFailed` + `FailAccount`）；
+  `prep` 是本次请求的 `Prepared` 句柄，空句柄时 `FatalPrepared` 自带 no-op 防御（调用点
+  不再另判 nil）；每流一次 `errors.As`（冷路径），不新增 goroutine/锁。**归因不变**：A1
+  只做上报，`err_logs.error_type` 维持现状（无 status 的 fatal 行仍 `network`、带 status
+  仍是 `4xx`——`statusOf` 反射读 `StatusCode`）。用例锚：`stream_fatal_report_test.go` 的
+  `TestStreamFatalIneligibleZeroContent`（V1 零内容）/ `...AfterContent`（V2 内容之后）/
+  `...WithStatus403`（V3 SDK `errors.As` 形状 + 上报 + err_logs 4xx）/
+  `TestStreamFatalQuotaFrameNotReported`（V4 配额帧不上报、仍 429+10m）/
+  `TestStreamFatalNoReportOnClose1011Only`（V5 仅 1011：零内容 ⇒ 5xx+10m，内容之后 ⇒
+  network + 无健康事件）。
+- **入站 WS 归因：流内载荷优先 + 已完成轮门**（spec `upstream-error-attribution` §2
+  A2/A3）：`relayWS` 收尾的改判条件由「只在 `end == relayEndUpstreamClosed`」扩到
+  `upPayloadErr != nil && end ∈ {relayEndUpstreamClosed, relayEndUpstreamError} &&
+  !cur.completed()`——上游**错误**关闭（1011 等）同办：流内载荷是上游对失败原因的明确
+  表态，比关闭码更有信息量（429/4xx/5xx 按既有码表归因）。**用户可见变化（已声明）**：
+  错误分支的客户端关闭码由 BASE 的「传播上游关闭码（1011）」变为 **1000**
+  （`relayWSPropagate` 的 `*sserelay.PayloadError` 分支——上游确实在带内声明失败，不
+  虚构 1011）。**已完成轮门**（用户裁决）落在两处：① 收尾改判的 `!cur.completed()` ⇒
+  终态（completed/incomplete）之后到达的错误帧是轮外陈旧载荷，不覆盖归因（上游仍走
+  closed 分支、客户端收真实关闭码、不 `CloseNow`）；② `reportWSOutcome` 在
+  `rd.completed() && ResultFailed` 时置 `health=nil` ⇒ 不冷却已交付的那一轮
+  （outcome 与连接级观测照旧投递；已完成轮本就不写失败行）。`upPayloadErr` 的轮级清零
+  判据由 `kind == respFrameCompleted` 改为 `kind.usageTerminal()`（completed **或**
+  incomplete）——incomplete 是合法的一轮（截断），只认 completed 会让它的陈旧载荷泄漏
+  进下一轮（无载荷 1011 会被误归成 429）。用例锚：
+  `ws_error_payload_attribution_test.go` 的 `TestWSErrorPayloadAttributionQuotaWithUpstreamErrorClose`
+  （V6 载荷优先 ⇒ 429 + `StateRetryAfter` + ≥10m + err_logs 原文 + 客户端 1000；
+  **BASE 对照 = network + 5s + 客户端 1011**）、
+  `TestWSErrorPayloadAttributionCompletedRoundGate`（V7 ①completed/②incomplete 之后的
+  陈旧载荷不覆盖归因也不冷却，观测面是上游关闭传播 `up.Close(1000)` vs `CloseNow`；
+  ③incomplete → created 翻轮 → 1011 无载荷 ⇒ network/`StateOPEN`，钉 `usageTerminal`
+  清零）、`TestWSErrorPayloadAttributionNoPayload1011Truncation`（V8 无载荷 1011 文案
+  回归，与既有 `TestRelayWSUpstreamError` 同守分类路径③）。
 - `ConversationWorker`：`worker.Loop` 驱动节拍（默认 50ms，可注入）调 `book.Flush`，Flush
   串行（`flushMu`）。节拍 Flush 用 `context.WithoutCancel`（SDK 每批自带 2s 预算；失败批
   不回队，取消即丢），循环只由 `Close` 停止、只在两次 Flush 之间检查退出（SIGTERM 后的
@@ -1081,6 +1124,8 @@ go test ./internal/proxy/ -run 'TestUpstreamRejectObserve' -count=1 -v
 TEST_DATABASE_URL=... go test ./internal/proxy/ -run TestSIWCPlatformGeneric400PG -count=1 -v
 # 上游失败面（spec upstream-failure-faces）：耗尽族 429 归因/冷却下限/两面连带 + 首帧守卫作用域
 go test ./internal/proxy/ -run 'TestStreamFailureQuotaCode|TestStreamFailureUncommittedQuotaStatus|TestStreamFailureExhaustionFace|TestSIWCFirstFrameGuardWiring|TestSIWCFirstFrameGuardCooldownFloor' -count=1
+# 流内 fatal 上报 + 入站 WS 载荷优先/完成轮门（spec upstream-error-attribution 切片 A）
+go test ./internal/proxy/ -run 'TestStreamFatal|TestWSErrorPayloadAttribution' -count=1
 # 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）
 go test ./internal/proxy/ -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' -count=1 -v
 ```

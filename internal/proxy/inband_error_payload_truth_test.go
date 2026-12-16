@@ -604,7 +604,8 @@ func TestInbandS6InboundWSErrorFrameIs5xx(t *testing.T) {
 	}
 }
 
-// --- T-turnreset / T-turnreset2：轮级清零（只在 completed 处清） ---
+// --- T-turnreset / T-turnreset2：轮级清零（只在 usage 口径的终态帧处清：
+// completed **或** incomplete，判据 `respFrameKind.usageTerminal()`） ---
 
 func TestInbandTurnResetOnCompleted(t *testing.T) {
 	testHealthSink.reset()

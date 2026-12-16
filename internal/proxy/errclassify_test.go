@@ -56,6 +56,11 @@ type recordedThrottle struct {
 	action    domain.ThrottleAction
 	kind      rule.Kind
 	status    *int
+	// floor 是事件携带的**相对冷却下限**（`rule.Event.CooldownFloor`，0 = 无下限）。
+	// 记录它的原因只有一条：耗尽族（额度用完）与普通限流码走同一条 seed-429，
+	// 唯一区别就是这格事实（10m vs 30s 兜底）——不记就无法在规则事件层断言
+	// 「同一档位、不同下限」（spec upstream-error-attribution §9 V4）。
+	floor time.Duration
 }
 
 var testHealthSink = &recordingHealthSink{}
@@ -63,7 +68,7 @@ var testHealthSink = &recordingHealthSink{}
 func (s *recordingHealthSink) Throttle(ev rule.Event, th domain.ThrottleAction) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.throttle = append(s.throttle, recordedThrottle{accountID: ev.AccountID, action: th, kind: ev.Kind, status: ev.HTTPStatus})
+	s.throttle = append(s.throttle, recordedThrottle{accountID: ev.AccountID, action: th, kind: ev.Kind, status: ev.HTTPStatus, floor: ev.CooldownFloor})
 	return nil
 }
 
