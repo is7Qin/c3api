@@ -6,15 +6,18 @@
 //
 // 六组口径一图直出（现金流/MRR/套餐分布/授信使用率/收口原因/活跃·终止），页面只做
 // 「搬运 + 渲染」：
-//   - 窗口选择器的候选值来自 `lib/subscription-reports.ts` 的 `reportWindowOptions`，
-//     上限取**服务端回执**的 `window.max_days`（运行时设置，前端禁写死天数；首帧才用
-//     365 兜底）；
+//   - 窗口的**唯一口径**在 `lib/subscription-reports.ts`：候选值来自
+//     `reportWindowOptions`，上限取服务端回执的 `window.max_days`（运行时设置，前端
+//     禁写死天数；首帧才用 365 兜底）；缺省 `defaultReportDays`（= min(30, maxDays)）；
+//     用户选择/上限变更由 `clampReportDays` 收敛；两端来自**单一锚点**
+//     `reportWindowAnchor`（同时下发 from 与 to）；发请求前用 `validateReportWindow`
+//     预检；400 体回带的 `max_days` 由 `reportErrorMaxDays` 解析并收敛选择器。
 //   - 金额与比例一律走 `components/fmt.ts` 的 `fmtUSD`（API 已是 USD）与
 //     `lib/subscription-reports.ts` 的 `bpText`/`usdText`（null 安全，图表轴/悬浮用）；
 //   - 错误面只按状态码映射固定文案，**不渲染服务端原文**（spec §6）；
 //   - `disclaimer` 四条由服务端下发（口径诚实声明），页面原样渲染——它是报表读数的
 //     解释条件，不是可翻译的界面文案（服务端是唯一事实源）。
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts'
@@ -22,11 +25,15 @@ import { RefreshCw } from 'lucide-react'
 import { api } from '@/App'
 import type { components } from '@/lib/api/schema'
 import {
-  REPORT_DEFAULT_DAYS,
   REPORT_MAX_DAYS_FALLBACK,
   bpText,
+  clampReportDays,
+  defaultReportDays,
+  reportErrorMaxDays,
+  reportWindowAnchor,
   reportWindowOptions,
   usdText,
+  validateReportWindow,
 } from '@/lib/subscription-reports'
 import { fmtUSD, formatDateTime } from '@/components/fmt'
 import { Badge } from '@/components/ui/badge'
@@ -44,7 +51,13 @@ type SubscriptionReport = components['schemas']['SubscriptionReport']
 // 的一半——报表是时点量 + 日桶，刷新更快没有额外信息量）。
 const REPORT_QUERY_KEY = 'subscription-reports'
 const REPORT_REFETCH_MS = 60_000
-const MS_PER_DAY = 86_400_000
+
+// REPORT_WINDOW_REJECTED 提交前预检拦下时的错误文案。
+//
+// 只用于 react-query 的错误载体——页面**不渲染**错误 message（spec §6：固定文案在
+// i18n 里，服务端/内部原文不上屏）。正常情况下不可达：`clampReportDays` 已把天数
+// 收敛到上限内，这里守的是「锚点/校验以后被改坏」的回归。
+const REPORT_WINDOW_REJECTED = 'subscription report window rejected by precheck'
 
 // 空态/加载/错误的统一渲染宽度（六段都按同一骨架，避免各段自己造壳）。
 function EmptyHint({ text }: { text: string }) {
@@ -76,25 +89,64 @@ function RatioCell({ bp }: { bp: number }) {
 
 export default function SubscriptionReports() {
   const { t } = useTranslation()
-  // null = 未手动选择（跟随服务端上限的缺省 30 天）；否则 = 用户选的天数。
+  // null = 未手动选择（跟随服务端上限的缺省 = min(30, max_days)）；否则 = 用户选的天数。
   const [pickedDays, setPickedDays] = useState<number | null>(null)
+  // 服务端上限的两个来源，都进 state（而不是只读 `q.data`/`q.error`）：
+  //   - `serverMaxDays`：成功响应回执的 `window.max_days`（运行时设置，权威值）；
+  //   - `errorMaxDays`：400 体回带的 `max_days`（错误路径闭环）。
+  // 为什么不直接读 `q.data`/`q.error`：窗口天数参与查询键 ⇒ 收敛后 key 变化、旧
+  // query 被换掉（data/error 都清空）⇒ 上限被忘掉又退回缺省 30 天 ⇒ 再 400（循环）。
+  const [serverMaxDays, setServerMaxDays] = useState<number | null>(null)
+  const [errorMaxDays, setErrorMaxDays] = useState<number | null>(null)
+
+  // 上限取两个来源里更紧的那个（缺省落到注册默认 365）。
+  const maxDays = Math.min(
+    serverMaxDays ?? REPORT_MAX_DAYS_FALLBACK,
+    errorMaxDays ?? REPORT_MAX_DAYS_FALLBACK,
+  )
+  // 实际窗口天数：用户选择（或 min(30, max_days)）再夹到上限内——**请求与选择器
+  // 用同一个值**，不会出现「UI 显示 7 天、请求发 30 天」。
+  const days = clampReportDays(pickedDays ?? defaultReportDays(maxDays), maxDays)
+  const options = reportWindowOptions(maxDays)
 
   const q = useQuery({
-    queryKey: [REPORT_QUERY_KEY, pickedDays],
+    // 天数参与查询键：窗口是报表的输入，切换窗口 = 新查询。
+    queryKey: [REPORT_QUERY_KEY, days],
     queryFn: () => {
-      const days = pickedDays ?? REPORT_DEFAULT_DAYS
-      const from = new Date(Date.now() - days * MS_PER_DAY)
-      // `to` 缺省 = 服务端 now（不要用浏览器时钟覆盖服务端时点，否则 as_of 与窗口会
-      // 来自两个时钟）。
-      return api.getSubscriptionReport({ from: from.toISOString() })
+      // 单一锚点：from 与 to 来自同一次 `new Date()`。用两个时钟读数会让跨度多出
+      // 这段往返的毫秒数——恰好选满 `max_days` 时必然越过服务端上限 ⇒ 400。
+      const window = reportWindowAnchor(new Date(), days)
+      // 提交前预检（窗口口径的唯一实现在 lib）：合法才发请求，不把注定 400 的窗口
+      // 发出去。正常恒为 null（days 已被 clampReportDays 收敛）。
+      if (validateReportWindow(window.from, window.to, maxDays) !== null) {
+        return Promise.reject(new Error(REPORT_WINDOW_REJECTED))
+      }
+      // **同时**下发 from 与 to：只发 from 时服务端用它的 now 当 to，跨度会多出
+      // 请求在路上的时间（选 max_days 必然越限）。
+      return api.getSubscriptionReport({
+        from: window.from.toISOString(),
+        to: window.to.toISOString(),
+      })
     },
     refetchInterval: REPORT_REFETCH_MS,
   })
 
+  // 成功回执是权威上限：同时清掉旧的 400 上限（管理员调大 `report_max_days` 后能
+  // 重新放开，而不是被历史错误永久钉死）。
+  useEffect(() => {
+    if (!q.data) return
+    setServerMaxDays(q.data.window.max_days)
+    setErrorMaxDays(null)
+  }, [q.data])
+
+  // 400 体回带 max_days ⇒ 收敛选择器（只收紧，不放大）。
+  useEffect(() => {
+    const fromError = reportErrorMaxDays(q.error)
+    if (fromError === undefined) return
+    setErrorMaxDays(prev => (prev === null ? fromError : Math.min(prev, fromError)))
+  }, [q.error])
+
   const report = q.data
-  const maxDays = report?.window.max_days ?? REPORT_MAX_DAYS_FALLBACK
-  const options = reportWindowOptions(maxDays)
-  const activeDays = pickedDays ?? Math.min(REPORT_DEFAULT_DAYS, maxDays)
 
   return (
     <div className="space-y-6">
@@ -110,7 +162,7 @@ export default function SubscriptionReports() {
                 value: String(d),
                 label: t('subscriptions.reports.windowDays', { days: d }),
               }))}
-              value={String(activeDays)}
+              value={String(days)}
               onValueChange={v => setPickedDays(Number(v))}
             >
               <SelectTrigger aria-label={t('subscriptions.reports.window')}>

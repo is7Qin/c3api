@@ -6,8 +6,14 @@
 // 无请求、无路径别名**（`node --test` 直接跑，见 subscription-reports.test.ts）。
 //
 // 这一层只放三类东西，页面不得各写一份：
-//   - **窗口选择器的口径**：候选天数 7/30/90/365 按服务端 `max_days` 截断（上限来自
-//     运行时设置 `subscription.report_max_days`，前端**禁止**写死天数——与 K17 同纪律）；
+//   - **窗口的唯一口径**：候选天数 7/30/90/365 按服务端 `max_days` 截断（上限来自
+//     运行时设置 `subscription.report_max_days`，前端**禁止**写死天数——与 K17 同
+//     纪律）；缺省 `min(30, max_days)`（`defaultReportDays`）；用户选择与上限变更
+//     的收敛（`clampReportDays`）；**单一锚点**的窗口两端（`reportWindowAnchor`，
+//     页面必须同时下发 from 与 to）；提交前预检（`validateReportWindow`）；以及
+//     400 体回带的 `max_days`（`reportErrorMaxDays`，错误路径闭环）。页面只做
+//     「调用 + 渲染」，这五个函数都在 `pages/subscription-reports.tsx` 里被真实调用
+//     （形状门见 `subscription-pages.test.ts`）。
 //   - **报表里的换算**：现金流合计、使用率/终止率 bp（分母 0 ⇒ 0，不是 100%/NaN）、
 //     USD 展示串（null 显示 —，0 显示 $0）；
 //   - **运维告警阈值**：`reclaim_backlog_rows >= 1000`、`issue_lag_seconds > 2 × sweep
@@ -37,13 +43,75 @@ export const ISSUE_LAG_ALERT_FACTOR = 2
 // `subscription.sweep_interval_seconds` 的注册默认值 60 同源。
 export const REPORT_SWEEP_INTERVAL_FALLBACK = 60
 
+// MS_PER_DAY 一天的毫秒数（窗口锚点与跨度校验共用**同一份**常量：两处各写一遍是
+// 「窗口差了 1 天」的经典来源）。
+export const MS_PER_DAY = 86_400_000
+
+// reportDayCap 把外部传入的上限收敛成可用的正整数天数。
+//
+// 非法值（NaN/0/负数）回落 `REPORT_MAX_DAYS_FALLBACK`：上限是**服务端运行时设置**，
+// 前端读到脏值时宁可用注册默认值，也不能把窗口判成 0 天（那会让选择器为空、页面永
+// 远 400）。
+function reportDayCap(maxDays: number): number {
+  return Number.isFinite(maxDays) && maxDays >= 1 ? Math.floor(maxDays) : REPORT_MAX_DAYS_FALLBACK
+}
+
+// defaultReportDays 缺省窗口天数 = `min(30, maxDays)`。
+//
+// 缺省请求必须**永不 400**：`report_max_days` 被配成比 30 小时，缺省窗口跟着缩小
+// （与后端 `from = to − min(30d, max_days)` 同一条口径）。
+export function defaultReportDays(maxDays: number): number {
+  return Math.min(REPORT_DEFAULT_DAYS, reportDayCap(maxDays))
+}
+
+// clampReportDays 把「用户选择 / 缺省值」收敛到 `[1, maxDays]`。
+//
+// 为什么页面必须过这一层：上限来自**运行时设置**（服务端响应回显），用户在下拉里
+// 选过的天数会跨越响应保留；上限被调小后旧选择必须被收敛，否则页面会拿一个服务端
+// 明确拒绝的窗口去发请求。非有限值（NaN）按缺省处理，不猜用户的意图。
+export function clampReportDays(days: number, maxDays: number): number {
+  const cap = reportDayCap(maxDays)
+  if (!Number.isFinite(days) || days < 1) return defaultReportDays(cap)
+  return Math.min(Math.floor(days), cap)
+}
+
+// ReportWindow 一次请求的窗口（两个边界都必给）。
+export type ReportWindow = { from: Date; to: Date }
+
+// reportWindowAnchor 由**单一锚点**算出窗口两端：`from = to − days 天`。
+//
+// ⚠ 唯一锚点：`to` 与 `from` 必须来自同一次时钟读取。若分别取 `new Date()`（to）
+// 与 `Date.now()`（from），跨度会比 days 多出这段往返的毫秒数——恰好选满
+// `max_days` 时必然越过服务端上限（`to - from > maxDays × 24h`）⇒ 400。这是页面
+// 「选最大窗口必 400」的根因，所以锚点计算只在这里做一次。
+//
+// `days` 非法时按缺省天数算（不产生 NaN 日期）。
+export function reportWindowAnchor(to: Date, days: number): ReportWindow {
+  const toMs = to.getTime()
+  const span = (Number.isFinite(days) && days >= 1 ? Math.floor(days) : REPORT_DEFAULT_DAYS) * MS_PER_DAY
+  return { from: new Date(toMs - span), to: new Date(toMs) }
+}
+
+// reportErrorMaxDays 从 400 错误体里取服务端回带的 `max_days`（K17 的**错误路径**
+// 闭环：服务端响应还没到 / 上限刚被调小时，用户仍可能发出超限请求；400 体的
+// `max_days` 是这一次请求的权威上限 ⇒ 页面据此收敛选择器）。
+//
+// 判据是**结构鸭子类型**（`{ maxDays?: unknown }`）而不是 import `ApiError`：本层要
+// 能在 `node --test` 下裸跑（client.ts 会拉进浏览器侧的 auth store），且只认可用的
+// 正整数——缺失/0/NaN/字符串一律 undefined（不猜上限、不隐藏错误）。
+export function reportErrorMaxDays(err: unknown): number | undefined {
+  if (err === null || typeof err !== 'object') return undefined
+  const v = (err as { maxDays?: unknown }).maxDays
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined
+}
+
 // reportWindowOptions 窗口选择器的候选值：只保留 `<= maxDays` 的项。
 //
 // 上限比最小候选（7）还小时返回 `[maxDays]`（否则下拉为空，用户无法发起任何查询）；
-// 上限不是候选值时追加 `maxDays` 本身（例如 maxDays=100 ⇒ 7/30/90/100）。返回值为
-// 升序、去重——选择器的 `Select` 依赖它保持稳定顺序。
+// 上限不是候选值时返回「候选 + 上限」——被截断的候选后面追加 `cap`（例如 maxDays=100
+// ⇒ 7/30/90/100）。返回值为升序、去重——选择器的 `Select` 依赖它保持稳定顺序。
 export function reportWindowOptions(maxDays: number): number[] {
-  const cap = Number.isFinite(maxDays) && maxDays >= 1 ? Math.floor(maxDays) : REPORT_MAX_DAYS_FALLBACK
+  const cap = reportDayCap(maxDays)
   const out: number[] = REPORT_WINDOW_CANDIDATES.filter(d => d <= cap)
   if (out.length === 0) return [cap]
   if (!out.includes(cap) && cap <= REPORT_WINDOW_CANDIDATES[REPORT_WINDOW_CANDIDATES.length - 1]) {
@@ -55,20 +123,23 @@ export function reportWindowOptions(maxDays: number): number[] {
 // ReportWindowReject 窗口校验的拒绝原因（null = 合法）。
 export type ReportWindowReject = 'order' | 'max_days'
 
-// validateReportWindow 前端窗口校验（与后端同口径，仅用于**提前提示**与禁用提交）：
+// validateReportWindow 前端窗口校验（与后端同口径，仅用于**提交前预检**）：
 //
 //   - `to` 必须严格晚于 `from`（相等也拒——空窗口没有口径意义）；
-//   - 跨度不得超过 `maxDays` 天（服务端上限来自运行时设置）。
+//   - 跨度不得超过 `maxDays` 天（服务端上限来自运行时设置；**恰等上限合法**，
+//     后端判据是严格的 `> maxDays`）。
 //
-// 服务端仍是权威：这里放行而服务端 400 时，页面按 400 + `max_days` 渲染错误
-// （不复制第二份天数常量）。
+// 服务端仍是权威：页面据此在发请求前拦一次，避免把注定 400 的窗口发出去；拦下时
+// 不发请求（页面显示固定错误文案，不渲染服务端原文）。`reportWindowAnchor` +
+// `clampReportDays` 已保证正常情况下这里恒为 null——它守的是「以后有人改动了锚点
+// 计算」这类回归。
 export function validateReportWindow(from: Date, to: Date, maxDays: number): ReportWindowReject | null {
   const fromMs = from.getTime()
   const toMs = to.getTime()
   if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return 'order'
   if (toMs <= fromMs) return 'order'
-  const cap = Number.isFinite(maxDays) && maxDays >= 1 ? Math.floor(maxDays) : REPORT_MAX_DAYS_FALLBACK
-  return toMs - fromMs > cap * 86_400_000 ? 'max_days' : null
+  const cap = reportDayCap(maxDays)
+  return toMs - fromMs > cap * MS_PER_DAY ? 'max_days' : null
 }
 
 // cashFlowTotal 现金流合计（= Σ 日桶；报表是只读快照，合计只用于卡片标题）。

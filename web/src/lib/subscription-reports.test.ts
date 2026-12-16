@@ -12,6 +12,7 @@ import assert from 'node:assert/strict'
 
 import {
   ISSUE_LAG_ALERT_FACTOR,
+  MS_PER_DAY,
   RECLAIM_BACKLOG_ALERT_ROWS,
   REPORT_DEFAULT_DAYS,
   REPORT_MAX_DAYS_FALLBACK,
@@ -21,6 +22,10 @@ import {
   bpText,
   cashFlowTotal,
   churnBP,
+  clampReportDays,
+  defaultReportDays,
+  reportErrorMaxDays,
+  reportWindowAnchor,
   reportWindowOptions,
   subscriptionSweepAlerts,
   sweepIntervalFromSettings,
@@ -84,6 +89,82 @@ describe('窗口校验（validate_report_window）', () => {
 
   it('非法日期 ⇒ order（不把 NaN 当合法窗口）', () => {
     assert.equal(validateReportWindow(new Date('not-a-date'), to, 365), 'order')
+  })
+})
+
+describe('窗口锚点与天数收敛（单一锚点 ⇒ 选 max_days 不 400）', () => {
+  const anchor = new Date('2026-12-16T12:00:00.000Z')
+
+  it('from 与 to 来自**同一锚点**：跨度恰为 days 天（不多出往返时间）', () => {
+    const w = reportWindowAnchor(anchor, 30)
+    assert.equal(w.to.getTime(), anchor.getTime(), 'to 就是锚点本身')
+    assert.equal(w.to.getTime() - w.from.getTime(), 30 * MS_PER_DAY)
+    assert.equal(w.from.toISOString(), '2026-11-16T12:00:00.000Z')
+  })
+
+  it('缺省/最大窗口都同时给出两端（页面据此同时下发 from+to）', () => {
+    const w = reportWindowAnchor(anchor, defaultReportDays(365))
+    assert.equal(w.from.toISOString(), '2026-11-16T12:00:00.000Z')
+    assert.equal(w.to.toISOString(), '2026-12-16T12:00:00.000Z')
+  })
+
+  it('选满 max_days ⇒ 窗口合法（预检不拒，服务端不会 400）', () => {
+    for (const cap of [1, 7, 30, 90, 365, 36500]) {
+      const w = reportWindowAnchor(anchor, cap)
+      assert.equal(validateReportWindow(w.from, w.to, cap), null, `max_days=${cap} 正好用满是合法窗口`)
+    }
+  })
+
+  it('两个时钟读数会多出往返时间——正是旧实现「选最大窗口必 400」的根因', () => {
+    // 旧实现：from = Date.now() − days，to 缺省由服务端用它的 now 补 ⇒ 实际跨度 =
+    // days + 请求在路上的时间。
+    const from = new Date(anchor.getTime() - 365 * MS_PER_DAY)
+    const serverTo = new Date(anchor.getTime() + 500) // 请求在路上 500ms
+    assert.equal(validateReportWindow(from, serverTo, 365), 'max_days', '多出的 500ms 恰好越限')
+    // 单一锚点不会越限（两端同一次时钟读数）。
+    const w = reportWindowAnchor(anchor, 365)
+    assert.equal(validateReportWindow(w.from, w.to, 365), null)
+  })
+
+  it('非法 days 回落缺省天数（不产生 NaN 日期 / 空窗口）', () => {
+    for (const bad of [Number.NaN, -5, 0]) {
+      const w = reportWindowAnchor(anchor, bad)
+      assert.equal(w.to.getTime() - w.from.getTime(), REPORT_DEFAULT_DAYS * MS_PER_DAY)
+      assert.equal(validateReportWindow(w.from, w.to, REPORT_MAX_DAYS_FALLBACK), null)
+    }
+  })
+
+  it('clampReportDays：上限内原样、超限收敛、脏值回落缺省', () => {
+    assert.equal(clampReportDays(30, 365), 30)
+    assert.equal(clampReportDays(365, 365), 365)
+    assert.equal(clampReportDays(90, 7), 7, '上限被调小后旧选择必须收敛')
+    assert.equal(clampReportDays(30, Number.NaN), 30, '脏上限回落 365')
+    assert.equal(clampReportDays(30, 0), 30)
+    assert.equal(clampReportDays(Number.NaN, 90), 30, 'NaN 选择按缺省')
+    assert.equal(clampReportDays(0, 90), 30, '非法选择不猜意图')
+    assert.equal(clampReportDays(90.7, 365), 90, '天数取整')
+  })
+
+  it('defaultReportDays = min(30, max_days)（缺省请求绝不 400）', () => {
+    assert.equal(defaultReportDays(365), 30)
+    assert.equal(defaultReportDays(30), 30)
+    assert.equal(defaultReportDays(7), 7, '上限小于 30 时缺省跟着缩小')
+    assert.equal(defaultReportDays(1), 1)
+    assert.equal(defaultReportDays(0), 30, '脏值回落 365 后仍是 30')
+    const w = reportWindowAnchor(anchor, defaultReportDays(7))
+    assert.equal(validateReportWindow(w.from, w.to, 7), null, '缺省窗口（上限 7）合法')
+  })
+
+  it('reportErrorMaxDays：400 体只认正整数 max_days', () => {
+    assert.equal(reportErrorMaxDays({ status: 400, maxDays: 7 }), 7)
+    assert.equal(reportErrorMaxDays({ maxDays: 36500 }), 36500)
+    assert.equal(reportErrorMaxDays(new Error('boom')), undefined)
+    assert.equal(reportErrorMaxDays(undefined), undefined)
+    assert.equal(reportErrorMaxDays(null), undefined)
+    assert.equal(reportErrorMaxDays({ maxDays: 0 }), undefined, 'max_days=0 不是上限')
+    assert.equal(reportErrorMaxDays({ maxDays: -1 }), undefined)
+    assert.equal(reportErrorMaxDays({ maxDays: Number.NaN }), undefined)
+    assert.equal(reportErrorMaxDays({ maxDays: '7' }), undefined, '不做字符串嗅探')
   })
 })
 

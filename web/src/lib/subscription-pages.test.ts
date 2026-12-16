@@ -439,6 +439,8 @@ describe('D3 评审轮修复（读失败三态 / 开框 reset / 页面级错误�
 // `RequireAdmin` 支，路径域判定由 `SUBSCRIPTION_REPORT_PATHS` 覆盖。
 const REPORTS = stripComments(read('../pages/subscription-reports.tsx'))
 const OPS = stripComments(read('../pages/ops.tsx'))
+// 报表窗口口径的**唯一定义处**（页面只调用，不重算）。
+const REPORT_LIB = stripComments(read('./subscription-reports.ts'))
 
 describe('F 运营报表页（管理面第三页）', () => {
   it('路由在既有 RequireAdmin 支内，且不新增角色门控实例（仍恰 4 个）', () => {
@@ -464,8 +466,39 @@ describe('F 运营报表页（管理面第三页）', () => {
   it('窗口选择器来自 lib，上限取服务端回执（不写死天数）', () => {
     assert.equal(count(REPORTS, 'reportWindowOptions('), 1, '候选值只来自 lib')
     assert.ok(REPORTS.includes('window.max_days'), '上限必须取服务端窗口回执')
-    assert.ok(REPORTS.includes('REPORT_DEFAULT_DAYS'), '缺省窗口来自 lib 常量')
+    assert.equal(count(REPORTS, 'defaultReportDays('), 1, '缺省窗口来自 lib（min(30, max_days)）')
     assert.equal(countRe(REPORTS, /\[\s*7\s*,\s*30\s*,\s*90\s*,\s*365\s*\]/), 0, '页面不得写死候选天数')
+    // 缺省天数常量只在 lib 里定义一次（页面不复制第二份天数知识）。
+    assert.equal(count(REPORT_LIB, 'REPORT_DEFAULT_DAYS = 30'), 1)
+    assert.equal(count(REPORTS, 'REPORT_DEFAULT_DAYS'), 0, '页面不得直接引用天数常量')
+  })
+
+  it('窗口：单一锚点 + 同时下发 from/to（否则选 max_days 必 400）', () => {
+    assert.equal(count(REPORTS, 'reportWindowAnchor('), 1, '窗口两端只能由单一锚点算出')
+    assert.equal(count(REPORTS, 'new Date()'), 1, '锚点只取一次时钟：两个读数会让跨度多出往返时间')
+    // 请求必须**同时**带 from 与 to：只发 from 时服务端用它的 now 补 to。
+    // 取调用点到闭合 `})` 的切片（blockOf 会命中它前面的 if 块，不适合这里）。
+    const callAt = REPORTS.indexOf('api.getSubscriptionReport(')
+    assert.notEqual(callAt, -1, '找不到报表请求调用点')
+    const call = REPORTS.slice(callAt, REPORTS.indexOf('})', callAt))
+    assert.equal(count(call, 'from:'), 1, '缺省请求必须带 from')
+    assert.equal(count(call, 'to:'), 1, '必须同时带 to（否则跨度多出请求在路上的时间）')
+    assert.ok(call.includes('window.from.toISOString()'), 'from 来自锚点窗口')
+    assert.ok(call.includes('window.to.toISOString()'), 'to 来自同一个锚点窗口')
+    // 天数统一收敛：请求与选择器用同一个值（不允许「UI 显示 7 天、请求发 30 天」）。
+    assert.equal(count(REPORTS, 'clampReportDays('), 1, '天数统一经 clampReportDays 收敛')
+    assert.ok(REPORTS.includes('const days = clampReportDays('), '请求与选择器共用同一个 days')
+    assert.equal(count(REPORTS, 'validateReportWindow('), 1, '提交前预检必须真实调用（lib 是唯一口径）')
+    assert.ok(REPORTS.includes('Promise.reject(new Error(REPORT_WINDOW_REJECTED))'), '预检不过就不发请求')
+  })
+
+  it('400 体回带的 max_days 被解析并收敛选择器（错误路径闭环）', () => {
+    assert.equal(count(REPORTS, 'reportErrorMaxDays('), 1, '400 体解析只允许一处')
+    assert.ok(REPORTS.includes('setErrorMaxDays('), '回带的上限必须记住（换查键后 error 会被清掉）')
+    assert.ok(REPORTS.includes('setServerMaxDays(q.data.window.max_days)'), '成功回执的上限是权威值')
+    assert.ok(REPORTS.includes('setErrorMaxDays(null)'), '成功回执必须清掉旧的错误上限（否则调大后无法放开）')
+    // 上限取两个来源里更紧的那个：任一来源缺失时回落注册默认值。
+    assert.ok(REPORTS.includes('REPORT_MAX_DAYS_FALLBACK'), '未知上限的兜底来自 lib')
   })
 
   it('六组口径各一个卡片 + 现金流用既有 chart + disclaimer 原样渲染', () => {
