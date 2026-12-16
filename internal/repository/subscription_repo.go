@@ -131,16 +131,45 @@ func (r *Repository) subExec(ctx context.Context, query string, args ...any) (in
 //
 // 不归一化会让 service 认不出、handler 落 500（既有 `orgWriteErr` 同款判据）。
 //
-// 归一化时**保留原始错误链**（第二个 `%w`）：23505 与 23503 都折成同一个
-// `ErrConflict`，调用方要区分「可预期的唯一冲突」与「外键竞态」只能靠 SQLSTATE
-// （`IsUniqueViolation`；0024 的 sweep 用它决定「Warn 并跳过」还是「计失败」，
-// 评审 B 的 L8）。只写 `%s` 会把 SQLSTATE 在归一化那一步丢掉，service 再也分不出来。
+// 归一化后的**文案只有 curated 的 what**（见 `conflictError`），原始 PG 错误走
+// `Unwrap() []error` 留在链上：23505 与 23503 都折成同一个 `ErrConflict`，调用方要
+// 区分「可预期的唯一冲突」与「外键竞态」只能靠 SQLSTATE（`IsUniqueViolation`；0024
+// 的 sweep 用它决定「Warn 并跳过」还是「计失败」，评审 B 的 L8）。丢链会把 SQLSTATE
+// 在归一化那一步丢掉，service 再也分不出来。
 func subscriptionWriteErr(what string, err error) error {
 	if isUniqueViolation(err) || isForeignKeyViolation(err) {
-		return fmt.Errorf("%w: %s: %w", ErrConflict, what, err)
+		return &conflictError{what: what, cause: err}
 	}
 	return fmt.Errorf("%s: %w", what, err)
 }
+
+// conflictError 是订阅写面对「与当前持久状态冲突」（409）的归一化错误：客户端文案
+// 与错误链**分开**。
+//
+// 为什么不能直接 `fmt.Errorf("%w: %s: %w", ErrConflict, what, err)`：这个错误会一路
+// 走到响应体——`httpface` 对 `ErrConflict` 直接 `WriteErr(w, 409, err.Error())`，
+// service 的 `mapRepoErrCore` 只剥掉哨兵前缀。把 PG 主消息与**约束名**带进去
+// （`duplicate key value violates unique constraint "orders_one_pending_segment"`）
+// 等于把库内命名泄漏给客户端，且客户端拿它做不了任何事（评审 B2）。所以 `Error()`
+// 只吐 curated 的 what —— 与 `org_repo.go` 的 `orgWriteErr` 同款口径。
+//
+// 原始 PG 错误仍以第二条 `Unwrap` 保留在链上：
+//   - 日志可以打完整链（`%v` 之外的 detail）；
+//   - `errors.As` 仍能取到 `*pgconn.PgError`，`IsUniqueViolation` 的 SQLSTATE 判据
+//     在归一化后依然成立（0024 的 sweep 依赖它）。
+//
+// `ErrConflict` 同时挂在链上（第一条）⇒ `errors.Is(err, ErrConflict)` 仍是 409 判据，
+// 且 service 的 `TrimPrefix(err.Error(), ErrConflict.Error()+": ")` 得到的正是 what。
+type conflictError struct {
+	what  string
+	cause error
+}
+
+func (e *conflictError) Error() string { return ErrConflict.Error() + ": " + e.what }
+
+// Unwrap 返回 `[]error{ErrConflict, cause}`：哨兵给出 409 分类，cause 给出 SQLSTATE
+// /约束名等运维细节。刻意不用单值 Unwrap——单值只能保一个，另一个必然丢失。
+func (e *conflictError) Unwrap() []error { return []error{ErrConflict, e.cause} }
 
 // IsUniqueViolation 报告 err（含其错误链）是否来自 PostgreSQL 的 23505
 // （`unique_violation`）。

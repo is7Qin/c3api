@@ -241,7 +241,7 @@ func TestUpMatchesHeadSnapshot(t *testing.T) {
 }
 
 // TestHeadSnapshotMatchesUpToHead 是「head 快照 == 空库跑到 head 的形状」的**显式**
-// 锚：tag 写死成当前 head 的 "0023"，而不是从 Head() 推导。
+// 锚：tag 写死成当前 head 的 "0024"，而不是从 Head() 推导。
 //
 // 为什么还要一条写死 tag 的：推导版（TestUpMatchesHeadSnapshot）在「有人加了 0025
 // 却忘了重新生成 head 快照」时也红，但那时红的是 0025 的事；这一条让「0024 快照本身

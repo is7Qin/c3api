@@ -38,9 +38,13 @@
 --      一段旧 pod 按旧契约写库的窗口；
 --   2. 用**新镜像**执行 `-migrate up -allow-contract`（DBContract 24 的显式承认）；
 --   3. 再 `helm upgrade` 起新副本。
---   新二进制在 head=23（契约未跑）的库上**照常 serve**：`RequiredVersion` 仍是 23、
---   `db_contract(23) < binary_contract(24)` ⇒ 非对称只朝一个方向（旧二进制遇到 24 库
---   readonly，新二进制遇到 23 库可服务）。顺序与三条后果见 `deploy/helm/README.md`。
+--   新二进制在 head=23 / contract=13（本契约未跑）的库上**静默 serve**，两条判据分开读：
+--   head 闸门是 `db_head < RequiredVersion`，而 `RequiredVersion` 仍是 23 ⇒
+--   `db_head(23) >= 23` 通过（`db_head(23) < binary_head(24)` 本身**不**判 readonly：
+--   head=22 才 readonly）；contract 闸门只拦反方向，`db_contract(13) <
+--   binary_contract(24)` 不触发收缩判定，且 `db_head` 也不超前 `binary_head` ⇒
+--   连 expand-only WARN 都不打。非对称只朝一个方向（旧二进制遇到 24 库 readonly，
+--   新二进制遇到 contract=13 的库可服务）。顺序与三条后果见 `deploy/helm/README.md`。
 --
 -- # 前置清理 SQL（**升级前必须执行**；本迁移**故意不做 preflight**）
 --

@@ -122,10 +122,23 @@ A later release carries `0024_subscription_contract` — the tree's **third**
 constraints: it serves a head-23 database normally), while **`DBContract` moves
 13 → 24**. The asymmetry therefore points one way only:
 
-| binary \ database | head 23, contract 23 | head 24, contract 24 |
+| binary \ database | head 23, contract 13 | head 24, contract 24 |
 |---|---|---|
 | old binary (contract 13) | serves | **readonly** after restart |
-| new binary (contract 24) | **serves** (plain serve: `db_contract(23) < binary_contract(24)`) | serves |
+| new binary (contract 24) | **serves** (plain serve: `db_head(23) >= required(23)`, `db_contract(13) < binary_contract(24)`) | serves |
+
+The two watermarks are judged separately, and only one of them can make this
+release readonly:
+
+- **head** — the gate is `db_head < RequiredVersion`, and `RequiredVersion` stays
+  **23**: a head-23 database is exactly *at* the required version, so it serves.
+  `db_head(23) < binary_head(24)` is **not** what decides this — head 22 (< 24,
+  and below the required version) would be readonly.
+- **contract** — only `db_contract > binary_contract` (a contraction this binary
+  does not know) is readonly. `db_contract(13) < binary_contract(24)` is the
+  normal "contract step not run yet" state ⇒ no readonly, and because `db_head`
+  is also not ahead of `binary_head` there is no expand-only WARN either:
+  **silent** serve.
 
 So the window is the same shape as the `0011` step below — scale the old
 replicas to 0, run the contract by hand with the **new** image, then

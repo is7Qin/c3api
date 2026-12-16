@@ -267,8 +267,12 @@ func Head() (version int64, phase string) {
 //   - 24 = `0024_subscription_contract`（契约步：`temp_balances → users` 外键改
 //     ON DELETE CASCADE + `orders` 的两条部分唯一 + 一条同槽部分索引）。
 //     **不抬 `RequiredVersion`**（仍 23）：0024 只收紧约束、不加表/列，新二进制在
-//     head=23 的库上照常 serve（`db_contract(23) < binary_contract(24)`，静默 serve，
-//     连 expand-only WARN 都不打）；反过来**旧二进制**（`BinaryContract` 停在 0013 = 13）
+//     head=23 / contract=13 的库上**静默** serve，两条判据分开读——head 闸门是
+//     `db_head < RequiredVersion`，`db_head(23) >= 23` 通过（`db_head(23) <
+//     binary_head(24)` 本身**不**判 readonly，head=22 才 readonly）；contract 闸门
+//     只拦 `db_contract > binary_contract`，`db_contract(13) < binary_contract(24)`
+//     不触发收缩判定，且 `db_head` 不超前 `binary_head` ⇒ **静默** serve，连
+//     expand-only WARN 都不打。反过来**旧二进制**（`BinaryContract` 停在 0013 = 13）
 //     在 24 库上会被判 readonly（`db_contract(24) > binary_contract(13)`）——
 //     非对称只朝一个方向，发布顺序见 `deploy/helm/README.md`。`DBContract` 因此
 //     **前进到 24**（第一条 0013 之后的 contract）：`DBContract` 与 `DBHead` 在这个

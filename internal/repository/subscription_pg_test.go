@@ -31,6 +31,7 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/inputmodel"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // pgSubUser 建一个可挂订阅的用户（`subscriptions.user_id` 有 ON DELETE CASCADE FK）。
@@ -98,6 +99,18 @@ func TestSubscriptionPlanCRUD_PG(t *testing.T) {
 			Price: 1, Allowance: 0, Enabled: true,
 		})
 		require.ErrorIs(t, err, repository.ErrConflict, "subscription_plans_name_key 必须归一成 ErrConflict")
+		// 真库证 409 文案（复核轮 B2）：`httpface` 把 err.Error() 原样写进 body，
+		// 所以 PG 的主消息与约束名一个字节都不能出现——只有 curated 的 what。
+		require.Contains(t, err.Error(), `create plan "pg-plan-basic"`,
+			"409 body 只带 curated detail")
+		require.NotContains(t, err.Error(), "duplicate key",
+			"PG 主消息不得进 409 响应体")
+		require.NotContains(t, err.Error(), "subscription_plans_name_key",
+			"库内约束名不得进 409 响应体（诊断走错误链，不走客户端文案）")
+		// 链上仍能拿到 PG 约束名 ⇒ 日志/诊断不受影响。
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr, "原始 PG 错误必须留在链上")
+		require.Equal(t, "subscription_plans_name_key", pgErr.ConstraintName)
 	})
 
 	t.Run("更新可变列", func(t *testing.T) {

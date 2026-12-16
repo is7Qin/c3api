@@ -366,7 +366,9 @@
   + **关掉挂在终态订阅上/无订阅的孤儿未决单**）；`ClosePendingSubscriptionOrders` 支持
   `-1` 全槽哨兵（接口注释写明语义，service 侧 fake 同步镜像），终止路径（吊销/到期/折算
   不足）全部改用全槽；`orders` 两条部分唯一与一条部分索引落地；23505 与 23503 的区分
-  由 `IsUniqueViolation` 提供（`subscriptionWriteErr` 归一化时保留原始错误链）。
+  由 `IsUniqueViolation` 提供（`subscriptionWriteErr` 归一化时保留原始错误链，且 409
+  文案只带 curated detail——`conflictError` 的 `Unwrap() []error` 把 PG 主消息/约束名
+  留在链上而不进响应体，复核轮 B2）。
   见上文「订阅制」与「sweep 候选集与指标」两节。
 - 2026-12（`subscription-sweep` E2，整支评审 L1/L2）：新增
   `ClosePendingSubscriptionOrders`（进 `SubscriptionTxStore`，见上文 sweep 节）——
@@ -603,6 +605,14 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   生产唯一入口是 `repository.NewWithoutMigrate`（不跑 ent 的 `Schema.Create`），ent 的
   DDL 只出现在测试里 ⇒ **DDL 真值在迁移文件**。不要为了「看起来一致」改 ent schema，也
   不要写测试专用 DDL 补丁。同类先例：`orders` 的四个订阅列（下面那条）。
+- **写面的冲突错误只带 curated detail（0024 复核轮 B2）**：`subscriptionWriteErr` 把
+  23505/23503 归一成 `*conflictError`，`Error()` 只有 `repository: conflict: <what>`——
+  **不带** PG 主消息与约束名。理由：`httpface` 对 `ErrConflict` 直接
+  `WriteErr(w, 409, err.Error())`，service 的 `mapRepoErrCore` 只剥哨兵前缀，PG 原文会
+  原样成为 409 响应体。原始 PG 错误以 `Unwrap() []error` 的第二项留在链上
+  （`[]error{ErrConflict, cause}`）：`errors.Is(…, ErrConflict)` 仍是 409 判据，
+  `IsUniqueViolation` 的 23505/23503 区分与 `pgconn.PgError` 的约束名仍可从链上取到
+  （日志/诊断）。**不要**改回 `fmt.Errorf("%w: %s: %w", …)`——那正是泄漏路径。
 - **四表 + `orders` 四列是 raw SQL 面，没有 ent 实体**（0023 是手写迁移）。方法**直接挂在
   `*Repository` 上**（不像 `OrgRepo` 那样拆子结构体）：这些表没有常驻状态，子结构体只会是
   一个只含 `driver` 的空壳 + 三十多个转发方法；而 `WithTx` 注入的 tx 版 `*Repository` 的

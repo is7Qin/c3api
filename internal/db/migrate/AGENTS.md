@@ -352,8 +352,11 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   **执行是一次性人工步骤**（不进 helm Job）：缩旧副本到 0 → 新镜像
   `-migrate up -allow-contract` → `helm upgrade`；裸 `-migrate up` 会被 contract 闸门
   拒绝并且**发生在任何写入之前**。`RequiredVersion` **仍是 23**（只收紧约束、不加
-  列/表：新二进制在 head=23 的库上照常 serve，`db_contract(23) < binary_contract(24)`
-  ⇒ **静默** serve，连 expand-only WARN 都不打），`DBContract` 从 13 **前进到 24**
+  列/表 ⇒ 新二进制在 **head=23 / contract=13** 的库上静默 serve：head 闸门是
+  `db_head < RequiredVersion`，`db_head(23) >= 23` 通过——`db_head(23) <
+  binary_head(24)` 本身**不**判 readonly，head=22 才 readonly；contract 闸门只拦
+  `db_contract > binary_contract`，`db_contract(13) < binary_contract(24)` 不触发收缩
+  判定 ⇒ **静默** serve，连 expand-only WARN 都不打），`DBContract` 从 13 **前进到 24**
   （**旧**二进制的 `BinaryContract` 停在 0013 = **13**，它在 24 库上重启后
   `db_contract(24) > binary_contract(13)` ⇒ readonly；非对称只朝一个方向，见
   `deploy/helm/README.md`）。
