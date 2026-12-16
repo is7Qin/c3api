@@ -126,3 +126,55 @@ func Test_batchController_slow_holds_timeout_shrinks_sawtooth(t *testing.T) {
 	c.observe(fast, nil, true)
 	require.Equal(t, maxBatchLimit, c.limit())
 }
+
+// Test_batchController_lane_caps 三条车道的**独立封顶**（spec subscription-reports §4.4）：
+//
+//	用户余额车道 = 64000（既有行为，逐字不变）
+//	org 车道     = 8000（K7）
+//	FEFO 车道    = 8000（本切片新增：FEFO 语句每行成本高于余额车道，64000 行批的
+//	               持锁时长会超过别的结算事务的 lock_timeout=5s）
+//
+// 同时钉住「构造器接线」：`NewFlusher` 必须把 `fefoCtl` 装成 FEFO 专用控制器——
+// 只加常量但忘了换构造器，封顶就是空的（而单测 `newFefoBatchController()` 恒绿）。
+func Test_batchController_lane_caps(t *testing.T) {
+	// 常量本身（数值是采容量算术 + C-2 实测定的，改动需要 spec 级裁决）。
+	require.Equal(t, 64000, maxBatchLimit)
+	require.Equal(t, 8000, orgMaxBatchLimit)
+	require.Equal(t, 8000, fefoMaxBatchLimit)
+
+	balance, fefo, org := newBatchController(), newFefoBatchController(), newOrgBatchController()
+	require.Equal(t, settleBatchLimit, balance.limit())
+	require.Equal(t, settleBatchLimit, fefo.limit())
+	require.Equal(t, settleBatchLimit, org.limit())
+	require.Equal(t, maxBatchLimit, balance.max)
+	require.Equal(t, fefoMaxBatchLimit, fefo.max)
+	require.Equal(t, orgMaxBatchLimit, org.max)
+
+	// FEFO：快且满批也不倍增（封顶 == 种子），超时减半仍然生效、clamp 保底不变。
+	for i := 0; i < 8; i++ {
+		fefo.observe(time.Millisecond, nil, true)
+	}
+	require.Equal(t, fefoMaxBatchLimit, fefo.limit(), "快+满批停在封顶（倍增路径对 FEFO 是 no-op）")
+	fefo.observe(time.Nanosecond, context.DeadlineExceeded, true)
+	require.Equal(t, settleBatchLimit/2, fefo.limit(), "超时减半从 8000 到 4000")
+	for i := 0; i < 10; i++ {
+		fefo.observe(time.Nanosecond, context.DeadlineExceeded, true)
+	}
+	require.Equal(t, minBatchLimit, fefo.limit(), "减半托底仍是 minBatchLimit=500")
+
+	// 余额车道保持既有 [500,64000] 行为（本切片不改它）。
+	for i := 0; i < 8; i++ {
+		balance.observe(time.Millisecond, nil, true)
+	}
+	require.Equal(t, maxBatchLimit, balance.limit(), "余额车道仍能倍增到 64000")
+}
+
+// Test_newFlusher_wires_fefo_cap 接线门：四条控制器字段各自装对（`fefoCtl` 若退回
+// `newBatchController()`，封顶 64000 会静默回来——那是本切片要消灭的生产形态）。
+func Test_newFlusher_wires_fefo_cap(t *testing.T) {
+	f := NewFlusher(FlushConfig{}, nil, nil, nil, nil)
+	require.NotNil(t, f)
+	require.Equal(t, maxBatchLimit, f.balanceCtl.max, "余额车道封顶 64000")
+	require.Equal(t, fefoMaxBatchLimit, f.fefoCtl.max, "FEFO 车道封顶 8000（独立构造器）")
+	require.Equal(t, orgMaxBatchLimit, f.orgCtl.max, "org 车道封顶 8000")
+}

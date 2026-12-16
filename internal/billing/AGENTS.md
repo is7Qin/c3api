@@ -84,6 +84,34 @@
 标记**同事务原子**（每窗口一次往返）。`runSettleStmt` 的 `marked == batch` 比对守卫 →
 `errConcurrentMark`，堵"锁丢失导致双扣"。计数不齐 ⇒ 整事务回滚重放。
 
+### 车道封顶（spec `subscription-reports` §4.4 / C-2 实测）
+
+三条车道各有**独立**的批上限常量（控制器仍按自身 deadline 在 `[500, 上限]` 内自适应）：
+
+| 车道 | 控制器构造 | 上限常量 | 值 |
+|---|---|---|---|
+| 用户余额（Balance） | `newBatchController()` | `maxBatchLimit` | 64000 |
+| FEFO（Temp） | `newFefoBatchController()` | `fefoMaxBatchLimit` | **8000** |
+| 组织（Org） | `newOrgBatchController()` | `orgMaxBatchLimit` | 8000 |
+
+- **为什么 FEFO 要独立封顶**：自适应控制器只对**自身** `settleTimeout=10s` 的
+  `DeadlineExceeded` 减半，对「别的结算事务的 `lock_timeout=5s`」结构性失明。FEFO 车道此前
+  与余额车道共用 `newBatchController()`（上限 64000），一旦膨胀即长时间持锁。
+  `newBatchController` 的**签名与既有调用点不改**（余额车道行为逐字不变）。
+- **C-2 实测（`subscription_report_perf_test.go`，`//go:build perf`，真库 + 每侧独立克隆 +
+  `ANALYZE`；单用户单行、单授信行、成本 100）**：
+  - 1000 行：balance ≈ 44–47 ms（≈45 µs/行）、FEFO ≈ 29–114 ms（均值 72 ms）⇒ ≈1.6×；
+  - 8000 行：balance ≈ 143–156 ms（≈19 µs/行）、FEFO ≈ 0.18–1.37 s（均值 0.80 s，
+    多次运行区间 0.18–1.37 s）⇒ 1.3–5.9×（本机负载方差大）；
+  - **8000 行的 FEFO 单批远低于 `lock_timeout=5s`**（最差观测 1.37 s）⇒ 封顶 8000 有实测依据；
+  - 64000 行：单批 3.9 s（FEFO，一次）/ 8.1 s（balance，一次）/ 另一次 FEFO 5.2 s
+    ⇒ **两条车道在 64000 都会跨越 5 s 线**，FEFO 不得继承 64000 的封顶。
+  - 控制器收敛点（把实测喂给真实控制器）：FEFO 停在 **8000**（倍增路径对它是 no-op，
+    只有减半生效）、余额车道可倍增到 16000（一次观测）→ 64000 上限不变。
+  - 跑法：`TEST_DATABASE_URL=… go test -tags perf ./internal/billing -run TestFefoBatchPerf -count=1 -v`
+    （`C3API_FEFO_PERF_ROWS=1000,8000,64000`、`C3API_FEFO_PERF_REPEATS=n` 覆盖缺省 1000,8000 / 2）。
+  - **不改 SQL/语义**：本切片只改批规模；结算正确性由既有 PG 用例全绿证明。
+
 ## 孤儿授信回收（temp-reclaim worker，spec temp-grant-reclaim 切片 C）
 
 - **谓词（只置 0，不删行）**：`temp_reclaim.go` 的 `TempReclaimWorker`（`Name()=="temp-reclaim"`；
@@ -290,6 +318,8 @@
 ```bash
 go test ./internal/billing/ -count=1
 go test ./internal/billing/ -run 'TestEffectiveMultiplier|TestReloadMultipliers' -count=1   # 专属倍率查表
+go test ./internal/billing/ -run 'Test_batchController|Test_newFlusher' -count=1             # 三车道封顶 + 接线
+# C-2（可选，需真库；不进默认门禁）：TEST_DATABASE_URL=… go test -tags perf ./internal/billing -run TestFefoBatchPerf -count=1 -v
 ```
 ⚠ `balances_test.go` 用 `map[AssignmentKey]int{{1, 2}: 5000}` 这类**位置字面量**。`AssignmentKey`
 两个字段都是 `int64`，对调后**编译器不报错**，只有这些测试会红——它们是字段顺序的唯一守卫，

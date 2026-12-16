@@ -36,6 +36,13 @@ const (
 	// 10–21s 持锁 > lock_timeout=5s ⇒ 热 org 转账确定性失败）。控制器仍在
 	// [500,8000] 内自适应，只是封顶比用户车道低一个数量级。
 	orgMaxBatchLimit = 8000
+	// fefoMaxBatchLimit FEFO 车道**独立批上限**（spec subscription-reports §4.4 /
+	// 设计 v14 §5.6 的容量算术：FEFO 语句含窗口函数 + 行级条件更新，每行成本系统性
+	// 高于余额车道；64000 行批 ≈ 10–21s **持锁** > 别的结算事务的 lock_timeout=5s）。
+	// 与 org 车道同值的理由不是"照抄"，是两条车道的持锁算术同级：8000 行 ≈
+	// 1.3–2.6s（flusher.go 的 settleBatchLimit 注释实测）。控制器仍在 [500,8000]
+	// 内自适应（倍增路径对 FEFO 因此是 no-op，只有减半生效——刻意的）。
+	fefoMaxBatchLimit = 8000
 	// minBatchLimit 减半托底（保底吞吐下限——防反复减半归零饿死游标）。
 	minBatchLimit = 500
 )
@@ -61,6 +68,18 @@ func newBatchController() *batchController {
 // org SQL 每行成本（钱包行锁 + 成员额度空探针）比用户车道高）。
 func newOrgBatchController() *batchController {
 	return &batchController{cur: settleBatchLimit, max: orgMaxBatchLimit}
+}
+
+// newFefoBatchController 构造 FEFO 车道控制器（同种子 8000，封顶 fefoMaxBatchLimit
+// = 8000）。与 `newOrgBatchController` 结构相同、常量**各是各的**：两条车道的每行
+// 成本来源不同（org = 钱包行锁 + 成员额度；FEFO = 窗口函数 + 行级条件更新），把上限
+// 合并成一个常量会让「改一条车道」静默改另一条。
+//
+// **不改** `newBatchController`：用户两条车道（Balance/FEFO）此前共用一个构造器，
+// 给 FEFO 独立封顶的最小改动是新增构造器 + 一个调用点（`flusher.go` 的 `fefoCtl`），
+// 余额车道的 [500,64000] 自适应行为逐字不变。
+func newFefoBatchController() *batchController {
+	return &batchController{cur: settleBatchLimit, max: fefoMaxBatchLimit}
 }
 
 // limit 当前批规模。

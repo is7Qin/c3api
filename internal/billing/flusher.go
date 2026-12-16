@@ -126,6 +126,12 @@ type Flusher struct {
 	// K 桶仍共享本车道控制器（桶谓词 COALESCE%K 不相交 → 成本画像同类）。各自
 	// settleLaneParallel 的桶 goroutine 观测语句时长/错误反馈调节（并发安全，
 	// 内含互斥量）。
+	//
+	// **封顶也分治**（spec subscription-reports §4.4）：`fefoCtl` 封顶
+	// `fefoMaxBatchLimit=8000`（不是 64000），`balanceCtl` 仍 64000——控制器的
+	// 自适应只对自身超时减半，对「别的结算事务的 lock_timeout」结构性失明，所以
+	// 慢车道的上界必须由**独立常量**给出（C-2 实测见
+	// `subscription_report_perf_test.go`，`//go:build perf`）。
 	balanceCtl *batchController
 	fefoCtl    *batchController
 	// orgCtl org 车道批控制器（K7：**独立**封顶 orgMaxBatchLimit=8000——64000 行
@@ -166,9 +172,12 @@ func NewFlusher(cfg FlushConfig, store LedgerStore, bal *Balances, log *logx.Log
 	f := &Flusher{
 		cfg: cfg, store: store, bal: bal, log: log, warningSink: sink,
 		balanceCtl: newBatchController(),
-		fefoCtl:    newBatchController(),
-		orgCtl:     newOrgBatchController(),
-		loopDone:   make(chan struct{}),
+		// FEFO 车道**独立封顶**（spec subscription-reports §4.4）：FEFO 语句每行成本
+		// 高于余额车道（窗口函数 + 行级条件更新），大队列批会超出别的结算事务的
+		// lock_timeout=5s。余额车道仍 [500,64000]，两条车道不再共享构造器。
+		fefoCtl:  newFefoBatchController(),
+		orgCtl:   newOrgBatchController(),
+		loopDone: make(chan struct{}),
 	}
 	f.baseCtx, f.baseCancel = context.WithCancel(context.Background())
 	return f
