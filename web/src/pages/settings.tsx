@@ -191,8 +191,9 @@ function SettingRow({ setting }: { setting: Setting }) {
   )
 }
 
-// 邮件模板卡的 purpose 联合：**第 5 项 `subscription_renewal_failed` 是续费失败/宽限
-// 提醒**（E3）。新增 purpose 必须同时登记下面的占位符表与 `locales/{en,zh}.ts` 的
+// 邮件模板卡的 purpose 联合：**`subscription_renewal_failed` 是续费失败/宽限提醒**
+// （E3，后端 5 个 purpose 里的第 5 个；`invite` 在 UI 侧仍是既有缺口、不在本联合里）。
+// 新增 purpose 必须同时登记下面的占位符表与 `locales/{en,zh}.ts` 的
 // `settings.mailTemplate.<purpose>`（动态 key，`locales.test.ts` 的 DYNAMIC_SENTINELS
 // 兜底）。
 type MailTemplatePurposeKey = 'register_code' | 'reset_code' | 'balance_warning' | 'subscription_renewal_failed'
