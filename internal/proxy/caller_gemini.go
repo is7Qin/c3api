@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
@@ -30,7 +29,7 @@ import (
 //   - 本文件只做「读后（已由 readGeminiFormatBody 完成）→ 出网 → 原样写出 →
 //     用量/日志/失败分类」，复用既有唯一实现；
 //   - 三条既有唯一实现的复用点（禁在这里复制）：
-//     1. 请求体后处理 `readGeminiFormatBody`（模型 URL 注入 + 重复顶层键硬门）；
+//     1. 请求体后处理 `readGeminiFormatBody`（URL 模型元数据 + 重复顶层键硬门）；
 //     2. 出网面 `geminiUpstreamPath` / `stripGeminiEnvelope` / `x-goog-api-key`
 //     （与 T3 的三个 gemini 上游方向同一份）；
 //     3. 用量 `geminiUsage`（唯一提取实现；净额 `prompt-cached`、输出含 thoughts）、
@@ -54,8 +53,8 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 			logx.String("gemini_lane", geminiLane(true)),
 			logx.String("gemini_action", geminiAction(stream)))
 	}
-	// 客户端请求模型：URL 的 `{model}` 已由 readGeminiFormatBody 注入 body（单键）。
-	reqModel := gjson.GetBytes(body, "model").String()
+	// 原生请求只信 URL 模型；sel.Model 是本次尝试映射后的出网模型。
+	reqModel := chi.URLParam(r, "model")
 
 	if stream {
 		ctx, cancel := p.streamBudgetCtx(ctx)
@@ -78,16 +77,9 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 			// 2xx-非-200 归一 502 再交 pipeline（attempt_outcome 拒绝 ResultFailed+2xx）。
 			return streamUpstreamStatus(resp.StatusCode), rb, false, nil
 		}
-		gw := geminiFrameWriter{array: !geminiAltSSE(r)}
-		if gw.array {
-			w.Header().Set("Content-Type", "application/json")
-		} else {
-			writeSSEHeaders(w)
-		}
-		// 数组模式必须关通用保活（`: keepalive` 会破坏 JSON），与转换车道的
-		// `geminiStreamInterval` 同一决议函数。
-		out := sserelay.NewOutput(w, geminiStreamInterval(p.cfg.StreamKeepaliveInterval, gw.array),
-			sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
+		var gw geminiFrameWriter
+		interval := writeClientStreamHeaders(w, r, &gw, p.cfg.StreamKeepaliveInterval)
+		out := sserelay.NewOutput(w, interval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
 		// gemini 的 usageMetadata 是**累计值快照**：逐字段 presence 覆盖（T3-0
 		// 冻结口径），缺失键保持——不能用"对象存在"当开关。
@@ -103,8 +95,16 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 			// 就是上游 EOF；数组模式的收尾 `]` 是**帧外框**，见下方显式补写。
 			// Mapper 是恒等的——payload 字节原样交给 geminiFrameWriter 编码
 			// （不改写 modelVersion：直通=字节级，A1/A2/A4）。
-			Mapper: func(ev sserelay.Event) ([]byte, bool) { return gw.frame(ev.Data), false },
+			Mapper: func(ev sserelay.Event) ([]byte, bool) {
+				if len(ev.Data) == 0 {
+					return nil, true // 纯注释不占数组元素，也不生成空 data 帧。
+				}
+				return gw.frame(ev.Data), false
+			},
 			OnEvent: func(ev sserelay.Event) {
+				if len(ev.Data) == 0 { // drop 帧仍触发 OnEvent，不记 TTFT。
+					return
+				}
 				if ttft == nil {
 					ms := time.Since(start).Milliseconds()
 					ttft = &ms
@@ -118,7 +118,7 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 			// 终态帧。没有 Terminal 钩子之后这一步归调用器自己补（spec §5.1.5 /
 			// 评审 R1）。`closeArrayIfNeeded` 自带写 + flush，并以 `g.open` 为门 ⇒
 			// 零帧流不产孤立括号；`closed` 位保证与错误出口不会各写一次。
-			gw.closeArrayIfNeeded(out)
+			err = gw.closeArrayIfNeeded(out)
 		}
 		it, ot, cr := gusage.tuple()
 		// gemini 上游没有缓存写（cc）/宿主工具（calls/tools）信号：显式零值。
@@ -459,7 +459,7 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 		writeGatewayTypeError(w, domain.FormatGemini, errBody)
 		return
 	}
-	body, ok = readGeminiCountTokensBody(body, model, w)
+	body, ok = readGeminiBody(body, model, w)
 	if !ok {
 		return
 	}

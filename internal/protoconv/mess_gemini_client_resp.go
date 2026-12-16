@@ -42,19 +42,9 @@ func geminiToMessResponse(body []byte) ([]byte, error) {
 		"stop_sequence": nil, // gemini 不下发停在哪条 stopSequence 上 ⇒ 不发明
 		// net 口径（Anthropic 语义，§11-3）：input = gross - cached - write；
 		// 输出含 thoughts；cache_creation 恒 0（gemini 无该概念）。
-		"usage": messUsageOf(geminiChatUsageOf(src), dir),
+		"usage": messUsageOf(src.chatTokenUsage(), dir),
 	}
 	return json.Marshal(out)
-}
-
-// geminiChatUsageOf 源投影 → chatUsage 四分量（gemini 的 gross/prompt + cached +
-// candidates+thoughts 输出）。
-//
-// **不是第二份 usage 换算**：`chatUsage` 是响应源的中性四分量，net 折算与客户端
-// 形状各自由 `messUsageOf`/`usage_extract.go` 承担（§4.6.2 的「字段集合必须与
-// messUsageOf 一致」就是靠复用同一个构造函数保证）。
-func geminiChatUsageOf(src geminiSource) chatUsage {
-	return chatUsage{gross: src.prompt, cached: src.cached, out: src.out + src.thoughts}
 }
 
 // geminiMessBlocks candidates[0] → mess 的 content[]，块序固定

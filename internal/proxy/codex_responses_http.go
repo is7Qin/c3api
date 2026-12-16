@@ -354,8 +354,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		_ = resp.Body.Close()
 		return streamUpstreamStatus(resp.StatusCode), rb, false, nil
 	}
-	writeSSEHeaders(w)
-	out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
+	interval := writeClientStreamHeaders(w, r, plan.gw, p.cfg.StreamKeepaliveInterval)
+	out := sserelay.NewOutput(w, interval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 	defer out.Release()
 	var (
 		it, ot, cr, cc int64
@@ -441,7 +441,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	// 终态之后尾块读错/多垃圾：客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态，
 	// 按成功收口（写失败是客户端侧事实，仍走失败出口）。
 	if terminalCloseOut(ctx, err, clientTerminalSeen, out.WriteFailed()) {
-		err = nil
+		err = plan.gw.closeArrayIfNeeded(out)
 	}
 	// 干净 EOF 但直连流整条没有终态事件（F1）⇒ 截断按失败收口；上游把这次
 	// 「过载/断流」表达成 WS 关闭（transport=ws）时同样收成截断（关闭码只进文案，
@@ -508,11 +508,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		if f.ET == domain.ErrAbort {
 			// 0c 客户端侧结束（下行写不进去）：abort 行 + 不投递健康事件。
 			// clientCancel 由归因派生（序 0c ⇒ abort）。
-			p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, ut, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), err)
+			p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, ut, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), err)
 			return 0, nil, true, nil
 		}
 		if out.Committed() {
-			writeClientStreamError(out, plan.logFormat, err, clientTerminalSeen)
+			writeConvertedStreamError(out, plan.gw, plan.logFormat, err, f, clientTerminalSeen)
 		}
 		o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
 		o.Result = ResultFailed
@@ -634,6 +634,8 @@ type codexStreamPlan struct {
 	// 收尾顺序）。判据是**plan 身份**而不是 `mapper == nil`：原生 Responses 车道
 	// 的 Mapper 可能非 nil（model_rewriter 的客户端模型回填）。
 	holdPrelude bool
+	// gw 与 mapper/finish 共用同一个 Gemini 客户端写出器，其余协议为 nil。
+	gw *geminiFrameWriter
 	// logFormat 日志 Format 口径。
 	logFormat domain.RequestFormat
 }
@@ -650,49 +652,22 @@ func codexDirectStreamPlan() codexStreamPlan {
 // sserelay seam（源协议 [DONE] 由适配层过滤），流末按目标终止帧条件补发。
 // Codex 不写续接绑定。
 func codexConvertedStreamPlan(dir domain.ProtocolConvert, clientModel string) codexStreamPlan {
-	a := &codexConvertedStreamMapper{
-		mapper:      protoconv.NewStreamMapper(dir),
-		clientModel: clientModel,
-	}
-	client, _ := clientAndTargetOf(dir)
+	a := convertedStreamMapper{StreamMapper: protoconv.NewStreamMapper(dir), client: dir.Client(), clientModel: clientModel}
 	return codexStreamPlan{
-		mapper:       a.mapEvent,
+		mapper:       a.mapCodexEvent,
 		finish:       a.finish,
-		terminalDone: a.mapper.Done,
-		logFormat:    client,
+		terminalDone: a.Done,
+		gw:           a.geminiWriter(),
+		logFormat:    a.client,
 	}
 }
 
-// codexConvertedStreamMapper 适配 codex converted 流式：先消费/过滤源协议
-// [DONE]，再经 protoconv.StreamMapper 映射，客户端模型回填；流末按「目标终止
-// 帧尚未产生」条件补发目标终止帧。过滤不搬进 StreamMapper.Map（它须保持纯
-// name→frame，被非 codex native converted 复用——本 wrapper 仅覆盖 codex）。
-type codexConvertedStreamMapper struct {
-	mapper      *protoconv.StreamMapper
-	clientModel string
-}
-
-// mapEvent sserelay.Mapper：源协议 [DONE] 丢弃（目标终止帧归目标 mapper / 适配层
-// 流末补发）；其余经 StreamMapper 映射 + 客户端模型回填。
-func (a *codexConvertedStreamMapper) mapEvent(ev sserelay.Event) ([]byte, bool) {
+// 仅 Codex 过滤源协议的 [DONE]；客户端终态和编码由转换车道统一处理。
+func (m *convertedStreamMapper) mapCodexEvent(ev sserelay.Event) ([]byte, bool) {
 	if isSourceSSEDone(ev) {
 		return nil, true
 	}
-	frame, drop := a.mapper.Map(string(ev.Event), ev.Data)
-	if drop {
-		return nil, true
-	}
-	if a.clientModel != "" {
-		frame = rewriteConvertedFrames(frame, a.clientModel)
-	}
-	return frame, false
-}
-
-// finish 流末补发（目标终止帧尚未产生时）：镜像目标 mapper 自产终止帧。
-// 幂等门唯一在 protoconv（FinishOnce：首调置位后恒 nil）——本适配层不再自带
-// 一版 `if Done() { return nil }`（与 FinishOnce 逐字等价，重复副本会随演进漂移）。
-func (a *codexConvertedStreamMapper) finish() []byte {
-	return a.mapper.FinishOnce()
+	return m.mapEvent(ev)
 }
 
 // isSourceSSEDone 判定帧是否为源协议 [DONE]（data 载荷命中；event 名无关）。

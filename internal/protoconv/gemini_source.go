@@ -73,21 +73,38 @@ type geminiSource struct {
 	responseID string
 	// blockReason promptFeedback.blockReason（内容被策略拦下、无候选时出现）。
 	blockReason string
-	prompt      int64 // promptTokenCount（gross）
-	out         int64 // candidatesTokenCount
-	thoughts    int64 // thoughtsTokenCount（并入 completion）
-	cached      int64 // cachedContentTokenCount
-	// usageMetadata 的**逐字段存在位**（不是"对象存在"一个布尔）：它是**累计值**
-	// 快照，早帧给了 prompt 而末帧只回 prompt（或整帧省略 cached）时，缺失的键
-	// 表示"本次未更新"，**不是**"归零"。用一个总布尔会把已见到输出/缓存抹掉：
-	// ① 帧1 {prompt:1000, out:500} + 帧2 {prompt:1000} ⇒ out 归零，少收 500；
-	// ② 帧1 有 cached:800、帧2 无该键 ⇒ 净额从 200 变 1000，多收 800；
-	// ③ 任一帧 `"usageMetadata":{}` ⇒ 三值全清零。
-	hasPrompt   bool
-	hasOutput   bool
-	hasCached   bool
-	hasThoughts bool
-	usageKnown  bool
+	GeminiUsage
+}
+
+// GeminiUsage 是协议投影和代理计费共用的累计快照。四个原始计数各自更新，
+// 缺键保留旧值，显式 0 才清零；prompt 含缓存，计费净额由代理另算。
+type GeminiUsage struct {
+	Prompt, Cached, Candidates, Thoughts                  int64
+	HasPrompt, HasCached, HasCandidateTokens, HasThoughts bool
+}
+
+// Merge 按字段覆盖而非累加，不能用本帧的部分输出覆盖整轮输出。
+func (g *GeminiUsage) Merge(next GeminiUsage) {
+	if next.HasPrompt {
+		g.Prompt, g.HasPrompt = next.Prompt, true
+	}
+	if next.HasCached {
+		g.Cached, g.HasCached = next.Cached, true
+	}
+	if next.HasCandidateTokens {
+		g.Candidates, g.HasCandidateTokens = next.Candidates, true
+	}
+	if next.HasThoughts {
+		g.Thoughts, g.HasThoughts = next.Thoughts, true
+	}
+}
+
+// Output 输出含思考 token；Responses 还需把思考分量单列。
+func (g GeminiUsage) Output() int64 { return g.Candidates + g.Thoughts }
+
+// BlockedGeminiUsage 无候选的拦截响应显式覆盖所有计数，即使没有 usageMetadata。
+func BlockedGeminiUsage() GeminiUsage {
+	return GeminiUsage{HasPrompt: true, HasCached: true, HasCandidateTokens: true, HasThoughts: true}
 }
 
 // parseGeminiSource 解析一个 GenerateContentResponse（gjson 直读字节；非流式与
@@ -109,23 +126,17 @@ func parseGeminiSource(body []byte, dir domain.ProtocolConvert) geminiSource {
 	}
 	s.blockReason = root.Get("promptFeedback.blockReason").String()
 	if u := root.Get("usageMetadata"); u.IsObject() {
-		s.usageKnown = true
 		if v := u.Get("promptTokenCount"); v.Exists() {
-			s.prompt, s.hasPrompt = v.Int(), true
+			s.Prompt, s.HasPrompt = v.Int(), true
 		}
 		if v := u.Get("candidatesTokenCount"); v.Exists() {
-			s.out, s.hasOutput = v.Int(), true
+			s.Candidates, s.HasCandidateTokens = v.Int(), true
 		}
 		if v := u.Get("thoughtsTokenCount"); v.Exists() {
-			s.thoughts, s.hasThoughts = v.Int(), true
+			s.Thoughts, s.HasThoughts = v.Int(), true
 		}
 		if v := u.Get("cachedContentTokenCount"); v.Exists() {
-			s.cached, s.hasCached = v.Int(), true
-		}
-		// 输出是 candidates + thoughts 两个键的**联合**存在位：任一出现即本次
-		// 更新了输出侧（thoughts 单列但计入 completion）。
-		if s.hasOutput || s.hasThoughts {
-			s.hasOutput = true
+			s.Cached, s.HasCached = v.Int(), true
 		}
 	}
 	cands := root.Get("candidates")
@@ -134,8 +145,7 @@ func parseGeminiSource(body []byte, dir domain.ProtocolConvert) geminiSource {
 			// 拦截响应：上游没有产出任何 token（spec §4.3/§4.5）⇒ 用量的
 			// 四个分量显式归零且保留存在位（"本帧明确声明零消耗"），否则
 			// 会把 `promptTokenCount` 当消耗报给客户端。
-			s.prompt, s.out, s.thoughts, s.cached = 0, 0, 0, 0
-			s.hasPrompt, s.hasOutput, s.hasCached = true, true, true
+			s.GeminiUsage = BlockedGeminiUsage()
 		}
 		return s
 	}
@@ -233,38 +243,8 @@ func geminiChatFinishOf(reason string, dir domain.ProtocolConvert, hasToolCall b
 //
 // promptTokenCount 官方即"含缓存的总额"（gross）；thoughtsTokenCount 是输出的一部分
 // （官方把它单列，但 completion 语义上包含它）⇒ completion = candidates + thoughts。
-//
-// 非流式响应没有"累计覆盖"语义（一个体就是全部），故这里恒返回已解析的全部值；
-// 流式的逐字段覆盖由 `mapGeminiSourceFrame` 依 `hasPrompt/hasOutput/hasCached`
-// 施加（见 `geminiChatUsageApply`）。
-func (s geminiSource) chatTokenUsage() chatUsage {
-	return chatUsage{gross: s.prompt, cached: s.cached, out: s.out + s.thoughts}
-}
-
-// geminiChatUsageApply 把一帧的 usageMetadata 按**字段存在位**叠加到流上
-// （spec chat-to-gemini §4.6：累计值 ⇒ 后到覆盖、缺失保持）。
-//
-// 唯一实现：`mapGeminiSourceFrame` 与 T3-1/T3-2 的客户端面都调它，禁止各自写一份
-// 三行覆盖（漏一个 hasX 就是少收/多收一笔）。
-func (m *StreamMapper) geminiChatUsageApply(src geminiSource) {
-	if !src.usageKnown {
-		return
-	}
-	if src.hasPrompt {
-		m.it = src.prompt
-	}
-	if src.hasOutput {
-		m.ot = src.out + src.thoughts
-	}
-	// thoughts 单列保存（resp 客户端的 output_tokens_details.reasoning_tokens）：
-	// `chatTokenUsage` 把 thoughts 并入 out 且 reasoning 恒 0 ⇒ 经它算
-	// reasoning_tokens 恒 0（spec §4.6.1，v4-I4）。零新增字段就无法回填。
-	if src.hasThoughts {
-		m.gemThoughts = src.thoughts
-	}
-	if src.hasCached {
-		m.cached = src.cached
-	}
+func (g GeminiUsage) chatTokenUsage() chatUsage {
+	return chatUsage{gross: g.Prompt, cached: g.Cached, out: g.Output()}
 }
 
 // geminiSourceToolSlot gemini 源方向的函数调用槽位分配（**本包新增单点**）。

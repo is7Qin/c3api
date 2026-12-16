@@ -115,6 +115,67 @@ func TestGeminiNativeNonStreamBytePassthrough(t *testing.T) {
 	require.Equal(t, http.StatusOK, lg.StatusCode)
 }
 
+func TestGeminiNativeNoEnvelopeRewrite(t *testing.T) {
+	body := []byte(`{ "contents": [{"parts":[{"text":"` + strings.Repeat("a", 1<<20) + `"}]}], "nested":{"model":"x","stream":true} }`)
+	fp := formatParams{Model: "client-model", Stream: geminiStreamParam(false)}
+	w := httptest.NewRecorder()
+	model, stream, raw, ok := (&Proxy{}).readGeminiFormatBody(body, fp, w)
+	require.True(t, ok)
+	require.Equal(t, fp.Model, model)
+	require.False(t, stream)
+	require.Same(t, &body[0], &raw[0], "原生请求不注入模型")
+	require.Same(t, &body[0], &stripGeminiEnvelope(raw)[0], "无顶层信封时不复制请求体")
+}
+
+func BenchmarkGeminiNativePrep1M(b *testing.B) {
+	body := []byte(`{"contents":[{"parts":[{"text":"` + strings.Repeat("a", 1<<20) + `"}]}]}`)
+	fp := formatParams{Model: "gemini", Stream: geminiStreamParam(false)}
+	w := httptest.NewRecorder()
+	p := &Proxy{}
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _, raw, ok := p.readGeminiFormatBody(body, fp, w)
+		if !ok || len(stripGeminiEnvelope(raw)) != len(body) {
+			b.Fatal("native body changed")
+		}
+	}
+}
+
+func TestGeminiConversionURLModelIsString(t *testing.T) {
+	up := &geminiUpstream{}
+	srv := up.srv(t)
+	p := newGeminiTestProxy(t, srv.URL)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/123:generateContent", `{"model":123,"contents":[{"parts":[{"text":"hi"}]}]}`))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	_, _, out := up.last(t)
+	require.Equal(t, `"123"`, gjson.GetBytes(out, "model").Raw)
+}
+
+func TestGeminiNativeURLMappingAndPatch(t *testing.T) {
+	up := &geminiNativeUpstream{reply: []byte(geminiNativeReply)}
+	srv := up.srv(t)
+	defer srv.Close()
+	tpl := customPatchTpl(t, 1, srv.URL, []domain.RequestFormat{domain.FormatGemini}, `{"formats":{"gemini":{"set":{"model":"from-patch","stream":true,"custom_flag":"on"}}}}`)
+	tpl.ModelMapping = map[string]domain.ModelMappingEntry{"gpt-4o": {MappedModel: "gemini-2.5-pro", Mode: domain.ModelMappingModeImplicit}}
+	store := &captureLogStore{}
+	p := newPatchProxy(t, tpl, nil, nil, store, "", nil)
+	rec := httptest.NewRecorder()
+	AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gpt-4o:generateContent", `{"model":"wrong","stream":true,"contents":[],"nested":{"model":"inner","stream":true}}`))
+	require.NoError(t, p.rec.Close(t.Context()))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	path, _, _, raw := up.captured(t)
+	require.Equal(t, "/v1beta/models/gemini-2.5-pro:generateContent", path)
+	require.JSONEq(t, `{"contents":[],"nested":{"model":"inner","stream":true},"custom_flag":"on"}`, string(raw))
+	require.Equal(t, geminiNativeReply, rec.Body.String(), "原生响应不得改写 modelVersion")
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.logs, 1)
+	require.Equal(t, "gpt-4o", store.logs[0].Model)
+}
+
 // A2（`?alt=sse`）+ A4（帧序列精确比对）+ A3（流式用量）：上游收到 `alt=sse`；
 // 客户端拿到**恰好**上游 payload 的 `data:` 帧序列（无合成终态帧、无 keepalive）。
 func TestGeminiNativeStreamSSEEncoding(t *testing.T) {
@@ -190,6 +251,43 @@ func TestGeminiNativeStreamArrayEncoding(t *testing.T) {
 	require.Len(t, store.logs, 1)
 	require.Equal(t, int64(7), store.logs[0].InputTokens)
 	require.Equal(t, int64(6), store.logs[0].OutputTokens)
+}
+
+func TestGeminiNativeStreamComments(t *testing.T) {
+	const comments = ": ping\n\n: keepalive\n\n"
+	const first = `{"a": 1}`
+	const interleaved = comments + "data: " + first + "\n\n" + comments + "data: " + geminiNativeReply + "\n\n" + comments
+	for _, tc := range []struct {
+		name, query, raw, want string
+	}{
+		{"array", "", interleaved, "[" + first + "," + geminiNativeReply + "]"},
+		{"sse", "?alt=sse", interleaved, geminiNativeUpstreamBody([]string{first, geminiNativeReply})},
+		{"comments_only", "", comments, ""},
+		{"comments_only_sse", "?alt=sse", comments, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up, calls := newCodexRawSSEUpstream(t, tc.raw)
+			store := &captureLogStore{}
+			p := geminiNativeProxy(t, up.URL, store)
+			_, fc := wireObserverHarness(t, p)
+			rec := httptest.NewRecorder()
+			AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gemini-2.5-pro:streamGenerateContent"+tc.query, geminiBody))
+			require.Equal(t, 1, calls.callsN())
+			require.Equal(t, http.StatusOK, rec.Code)
+			rows := drainLogs(t, p, store)
+			require.Len(t, rows, 1)
+			flow := fc.snapshot()
+			require.Len(t, flow, 1)
+			if tc.want == "" {
+				require.Nil(t, rows[0].TTFTMS, "注释不产生首帧时间")
+				require.Nil(t, flow[0].Timing.TTFTMS)
+			} else {
+				require.NotNil(t, rows[0].TTFTMS)
+				require.EqualValues(t, 16, rows[0].TotalTokens)
+			}
+			require.Equal(t, tc.want, rec.Body.String())
+		})
+	}
 }
 
 // A4 边界：**零帧**的干净 EOF 不得产出孤立括号（`[]` / 落单的 `[` 或 `]`）。

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/tidwall/sjson"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/logx"
@@ -23,7 +22,7 @@ import (
 // 本文件只负责**客户端面**的三件事，其余一律复用既有唯一编排
 // （`handleFormatWith` → `convertedRoute` → `convertedCaller`）：
 //  1. 鉴权归一（`normalizeGeminiAuth`）：Gemini 客户端用 `x-goog-api-key`/`?key=`；
-//  2. body 预处理（`readGeminiFormatBody`）：URL 的 `{model}` 注入 + 重复顶层键硬门；
+//  2. body 预处理（`readGeminiFormatBody`）：URL 模型与动作 + 重复顶层键硬门；
 //  3. 响应编码（`geminiFrameWriter`）：`?alt=sse` 的 `data:` 行 vs 无 `alt=sse` 的
 //     官方 **JSON 数组**（`[`/`,`/`]`）。
 //
@@ -133,50 +132,16 @@ func (p *Proxy) handleGemini(w http.ResponseWriter, r *http.Request, stream bool
 	}, w, r)
 }
 
-// readGeminiFormatBody gemini 请求体的读后处理（spec §4.2 第 1–4 步）：
-//
-//  1. `{model}` 来自 URL：先 `sjson.DeleteBytes` 再 `sjson.SetBytes`（URL 优先、
-//     保证单键——`ConvertRequest`/`convertedCaller` 都需要 `body.model`）；
-//  2. 重复顶层 `model`/`stream` 硬门与四格式共用（`duplicateTopLevelKey`）：
-//     防「URL 看首值 / 上游执行末值」的模型白名单绕过；
-//  3. **不跑 `scanKeys`**、不解析 `service_tier` ⇒ `rm.AffinityHash/HasAffinity/
-//     hasConv` 恒零：gemini 客户端面无亲和/会话标识（显式声明，禁顺手补扫描）。
+// readGeminiFormatBody 只取 URL 元数据，不扫描亲和/会话键。原生车道始终用原体；
+// 只有选号回退到协议转换时才把 URL 模型写进转换器输入。
 func (p *Proxy) readGeminiFormatBody(body []byte, fp formatParams, w http.ResponseWriter) (reqModel string, stream bool, out []byte, ok bool) {
-	if fp.Model == "" {
-		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: model is required")
-		return "", false, nil, false
-	}
-	if !json.Valid(body) {
-		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: invalid JSON")
-		return "", false, nil, false
-	}
-	if k := duplicateTopLevelKey(body, sensitiveBodyKeys); k != "" {
-		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: duplicate "+k+" key")
-		return "", false, nil, false
-	}
-	stripped, err := sjson.DeleteBytes(body, "model")
-	if err != nil {
-		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: "+err.Error())
-		return "", false, nil, false
-	}
-	injected, err := sjson.SetBytes(stripped, "model", fp.Model)
-	if err != nil {
-		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: "+err.Error())
-		return "", false, nil, false
-	}
-	return fp.Model, fp.Stream != nil && *fp.Stream, injected, true
+	out, ok = readGeminiBody(body, fp.Model, w)
+	return fp.Model, fp.Stream != nil && *fp.Stream, out, ok
 }
 
-// readGeminiCountTokensBody `:countTokens` 的读后处理（spec
-// gemini-native-passthrough §5.3.2）：URL 的 `{model}` 必填、body 只做
-// **JSON 合法性与重复顶层键硬门**，**不注入 model**。
-//
-// 与 `readGeminiFormatBody` 的唯一差别就是"不注入"：`CountTokensRequest` 没有
-// `model` 字段（模型在 URL 里），注入会往上游发一个它不认识的顶层键，且出网体的
-// 「除 model 外零改动」不再成立。重复键硬门仍然保留——`model`/`stream` 重复会
-// 让「网关看到的」与「上游执行的」分叉，虽然本端点不消费它们（防御一致性，
-// 判据与四条转发面同一份 `duplicateTopLevelKey`）。
-func readGeminiCountTokensBody(body []byte, model string, w http.ResponseWriter) ([]byte, bool) {
+// readGeminiBody 三个动作共享 URL 模型必填、合法 JSON 和重复顶层键硬门；
+// countTokens 直接使用返回的原始字节，不注入也不剥离 model/stream。
+func readGeminiBody(body []byte, model string, w http.ResponseWriter) ([]byte, bool) {
 	if model == "" {
 		writeMessageOnlyError(w, domain.FormatGemini, http.StatusBadRequest, "invalid request body: model is required")
 		return nil, false
@@ -219,6 +184,21 @@ type geminiFrameWriter struct {
 	// 已发 `data: [DONE]` 后非常规终止时 caller 补的收尾）——没有这一位就可能
 	// 写出两个 `]`（`json.Valid=false`），有它则两处都安全可调。
 	closed bool
+}
+
+// writeClientStreamHeaders 只设置头，不提前提交。非 Gemini 车道传 nil，仍走 SSE。
+// 数组不允许保活注释；上游用什么传输不影响客户端编码。
+func writeClientStreamHeaders(w http.ResponseWriter, r *http.Request, gw *geminiFrameWriter, interval time.Duration) time.Duration {
+	if gw != nil {
+		gw.array = !geminiAltSSE(r)
+		interval = geminiStreamInterval(interval, gw.array)
+		if gw.array {
+			w.Header().Set("Content-Type", "application/json")
+			return interval
+		}
+	}
+	writeSSEHeaders(w)
+	return interval
 }
 
 // sseFrame `data: <obj>\n\n`（Gemini 的流无 event 名）。
@@ -268,29 +248,17 @@ func (g *geminiFrameWriter) close(obj []byte) []byte {
 	return append(out, ']')
 }
 
-// closeArrayIfNeeded 已提交的数组流若还差收尾 `]` 就补写一次并 flush。
-//
-// 只服务**异常收尾**：【P6b】上游发了 `data: [DONE]`（`mapper.Done()` 已 true）
-// 之后连接非常规终止（RST/截断/挂到 `UpstreamStreamTimeout`）⇒
-// `sserelay.Relay` 内部 `err != nil`，而它的终止帧调用是 `if err == nil &&
-// cfg.Terminal != nil`，于是 `Terminal`（→ `gw.close`）被跳过；caller 又把该读错
-// 当「已见终态」吞掉 ⇒ 体成 `[{…},{…}` 无 `]` 却以 200 下发。这里补上。
-//
-// 不会二次写：`close` 由 `closed` 位保证幂等，且本函数只写 `]`（`obj` 恒 nil），
-// 不产终止帧内容——终态内容已由 `[DONE]` 那帧交付。
-func (g *geminiFrameWriter) closeArrayIfNeeded(out *sserelay.Output) bool {
-	if !g.array || g.closed || !g.open || out.WriteFailed() {
-		return false
+// closeArrayIfNeeded 只补已打开数组的 `]`，不合成终态帧。原生流干净 EOF 没装
+// Terminal；转换流发出终态后又遇读错，relay 会跳过 Terminal。两者都必须把
+// 收尾写错交回既有失败出口；其它协议（nil）、SSE、零帧或已闭合时无需补写。
+func (g *geminiFrameWriter) closeArrayIfNeeded(out *sserelay.Output) error {
+	if g == nil || !g.array || !g.open || g.closed {
+		return nil
 	}
-	b := g.close(nil)
-	if len(b) == 0 {
-		return false
+	if _, err := out.WriteFrame(g.close(nil)); err != nil {
+		return err
 	}
-	if _, err := out.WriteFrame(b); err != nil {
-		return false
-	}
-	_ = out.DrainFlush()
-	return true
+	return out.DrainFlush()
 }
 
 // errFrame 已提交流的错误帧：**经本实例编码**（spec §5.4「写出层唯一」）。

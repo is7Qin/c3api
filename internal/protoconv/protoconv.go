@@ -452,11 +452,8 @@ type StreamMapper struct {
 	gemCand     []int64
 	gemToolSlot geminiSourceToolSlot
 
-	// gemini 上游 + resp 客户端（RespToGemini）：上游 thoughtsTokenCount 的**最新
-	// 值**（覆盖语义，末帧为准）。`m.ot` 已含 thoughts（见 geminiChatUsageApply），
-	// 但 resp 客户端的 `output_tokens_details.reasoning_tokens` 需要单列 ⇒ 必须
-	// 单独存一份（spec §4.6.1）。其余方向零成本（int64 零值）。
-	gemThoughts int64
+	// Gemini 上游按四个原始累计值独立合并，仅在输出时合成总输出。
+	gemUsage GeminiUsage
 	// gemRespItems 已发过 `response.output_item.added` 的 resp 输出项（出现序）。
 	// Finish() 只回放这张表补 `response.output_item.done` —— 上游不发终态就 EOF
 	// 时客户端否则永远等不到项收尾（spec §4.6.1）。

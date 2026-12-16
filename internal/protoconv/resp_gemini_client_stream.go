@@ -74,9 +74,7 @@ func (m *StreamMapper) mapGeminiSourceFrameResp(data []byte) ([]byte, bool) {
 	if m.model == "" {
 		m.model = src.modelVersion
 	}
-	// usageMetadata 是累计值：逐字段存在才覆盖（唯一实现 `geminiChatUsageApply`，
-	// 本切片给它追加了 `m.gemThoughts`）。
-	m.geminiChatUsageApply(src)
+	m.gemUsage.Merge(src.GeminiUsage)
 	if !src.hasCandidates {
 		if src.blockReason != "" {
 			// 上游拦下这轮（0 候选）：resp 面是「未完成 + 内容过滤」，empty output。
@@ -297,9 +295,9 @@ func (m *StreamMapper) geminiRespClientTerminal() []byte {
 	resp := map[string]any{
 		"id": m.id, "object": "response", "created_at": 0, "status": status,
 		"model": m.model, "output": output,
-		// usage 与非流式同一个组合点（`geminiRespUsage`）：input 是 gross（含缓存），
+		// usage 与非流式同一个组合点（`geminiUsageToResp`）：input 是 gross（含缓存），
 		// output 含 thoughts，reasoning_tokens 单列（§4.6.1）。
-		"usage": geminiRespUsage(m.it, m.cached, m.ot, m.gemThoughts),
+		"usage": geminiUsageToResp(m.gemUsage),
 	}
 	if incomplete != "" {
 		resp["incomplete_details"] = map[string]any{"reason": incomplete}

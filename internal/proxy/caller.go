@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/billing"
@@ -208,7 +209,16 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 						}
 					}
 				}()
-				cb, cerr := convertRequest(body, conv)
+				// 只在转换前注入 URL 模型。重复键已拒绝；即使体内数字的文本相同，
+				// 也必须覆盖为字符串（转换器只读字符串 model）。
+				cb := body
+				var cerr error
+				if fp.Model != "" {
+					cb, cerr = sjson.SetBytes(cb, "model", fp.Model)
+				}
+				if cerr == nil {
+					cb, cerr = convertRequest(cb, conv)
+				}
 				if cerr != nil {
 					sel2.HandleOrDetached().Release()
 					sel2GuardActive = false

@@ -147,6 +147,36 @@ func TestRespToGeminiStreamUsageOnlyAtTerminal(t *testing.T) {
 	require.Equal(t, int64(16), gjson.Get(data[len(data)-1], "response.usage.total_tokens").Int())
 }
 
+func TestRespToGeminiStreamSplitUsage(t *testing.T) {
+	const both = `"candidatesTokenCount":4,"thoughtsTokenCount":20`
+	for _, tc := range []struct {
+		name, first, last string
+		output, thoughts  int64
+	}{
+		{"thoughts_first", `"thoughtsTokenCount":20`, `"candidatesTokenCount":4`, 24, 20},
+		{"candidates_first", `"candidatesTokenCount":4`, `"thoughtsTokenCount":20`, 24, 20},
+		{"candidates_updated", both, `"candidatesTokenCount":6`, 26, 20},
+		{"reset_candidates", both, `"candidatesTokenCount":0`, 20, 20},
+		{"reset_thoughts", both, `"thoughtsTokenCount":0`, 4, 0},
+		{"no_update", both, "", 24, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := gemRespStreamGeminiMapper()
+			gemStreamFrame(t, m, `{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":7,`+tc.first+`}}`)
+			frames := framesOf(t, gemStreamFrame(t, m, `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{`+tc.last+`}}`))
+			require.NotEmpty(t, frames)
+			last := gjson.Parse(frames[len(frames)-1])
+			require.Equal(t, "response.completed", last.Get("type").String())
+			u := last.Get("response.usage")
+			require.EqualValues(t, 100, u.Get("input_tokens").Int())
+			require.EqualValues(t, 7, u.Get("input_tokens_details.cached_tokens").Int())
+			require.Equal(t, tc.output, u.Get("output_tokens").Int())
+			require.Equal(t, tc.thoughts, u.Get("output_tokens_details.reasoning_tokens").Int())
+			require.Equal(t, 100+tc.output, u.Get("total_tokens").Int())
+		})
+	}
+}
+
 // TestRespToGeminiStreamThinking 思考片 → reasoning item + summary_text delta
 // （gemini 的 `thought:true` 是**纯文本**思考，没有加密签名通道）。
 func TestRespToGeminiStreamThinking(t *testing.T) {
@@ -185,9 +215,13 @@ func TestRespToGeminiStreamNoFinishEOF(t *testing.T) {
 func TestRespToGeminiStreamPromptFeedback(t *testing.T) {
 	ResetDropCounts()
 	m := gemRespStreamGeminiMapper()
+	gemStreamFrame(t, m, `{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":7,"candidatesTokenCount":4,"thoughtsTokenCount":20},"responseId":"r1"}`)
 	out := gemStreamFrame(t, m, `{"promptFeedback":{"blockReason":"SAFETY"},"responseId":"r1"}`)
 	data := framesOf(t, out)
 	last := data[len(data)-1]
+	require.Zero(t, gjson.Get(last, "response.usage.total_tokens").Int())
+	require.Zero(t, gjson.Get(last, "response.usage.input_tokens_details.cached_tokens").Int())
+	require.Zero(t, gjson.Get(last, "response.usage.output_tokens_details.reasoning_tokens").Int())
 	require.Equal(t, "response.completed", gjson.Get(last, "type").String())
 	require.Equal(t, "incomplete", gjson.Get(last, "response.status").String())
 	require.Equal(t, "content_filter", gjson.Get(last, "response.incomplete_details.reason").String())

@@ -162,7 +162,7 @@ func benchGeminiNativeUpstream() *httptest.Server {
 // `BenchmarkForwardChatStreaming` 同口径：完整 Proxy + fake 上游 + 固定 body，
 // 经 AIRouter 走生产分发路径；alloc/op 是回归口径）。
 //
-// 覆盖的是**新车道**最贵的一段：读后（URL 模型注入）→ `stripGeminiEnvelope` →
+// 覆盖读后校验（URL 模型不写体）→ `stripGeminiEnvelope` →
 // `p.clients.RawPost`（`alt=sse`）→ `sserelay.Relay` 逐帧 → `geminiFrameWriter`
 // 重编码（客户端缺省 JSON 数组模式）→ 收尾 `]` → 记录出口。
 func BenchmarkGeminiNativeStream(b *testing.B) {

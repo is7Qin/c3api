@@ -42,7 +42,7 @@ func geminiToRespResponse(body []byte) ([]byte, error) {
 		"status": status,
 		"model":  src.modelVersion,
 		"output": items,
-		"usage":  geminiUsageToResp(src),
+		"usage":  geminiUsageToResp(src.GeminiUsage),
 	}
 	if incomplete != "" {
 		out["incomplete_details"] = map[string]any{"reason": incomplete}
@@ -168,18 +168,13 @@ func geminiRespItems(src geminiSource, dir domain.ProtocolConvert) ([]any, bool)
 // **必须直读源字段**：`chatTokenUsage` 已把 thoughts 并入 out 且 reasoning 恒 0
 // ⇒ 经它算 reasoning_tokens 恒 0（§4.6.1 明令）。net 折算仍在落账侧
 // （`usage_extract.go`），本函数是**展示**口径。
-func geminiUsageToResp(src geminiSource) map[string]any {
-	return geminiRespUsage(src.prompt, src.cached, src.out+src.thoughts, src.thoughts)
-}
-
-// geminiRespUsage 流式与非流式共用的 usage 构造（见 `geminiUsageToResp` 的口径
-// 说明；流式的四个分量来自 `StreamMapper` 的累计字段）。
-func geminiRespUsage(gross, cached, out, thoughts int64) map[string]any {
+func geminiUsageToResp(u GeminiUsage) map[string]any {
+	out := u.Output()
 	return map[string]any{
-		"input_tokens":          gross,
+		"input_tokens":          u.Prompt,
 		"output_tokens":         out,
-		"total_tokens":          gross + out,
-		"input_tokens_details":  respInputDetails(cached, 0),
-		"output_tokens_details": map[string]any{"reasoning_tokens": thoughts},
+		"total_tokens":          u.Prompt + out,
+		"input_tokens_details":  respInputDetails(u.Cached, 0),
+		"output_tokens_details": map[string]any{"reasoning_tokens": u.Thoughts},
 	}
 }

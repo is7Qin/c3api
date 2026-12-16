@@ -23,16 +23,20 @@
   只剩一种写法的**第一道**；`relayDeny` 已收编该键（spec `backlog-behavior-fixes`
   F1：二道防线，且是**非 gemini 路由**上唯一的那道）→
   `handleFormatWith(format, formatParams{Model, Stream})`（`caller.go`，**唯一编排**；
-  四格式恒传零值 `formatParams{}`）。响应编码唯一在 `geminiFrameWriter`：
+  四格式恒传零值 `formatParams{}`）。`readGeminiBody` 共用 URL 模型、JSON 和顶层重复键校验；
+  原生车道用 URL 模型记账，`sel.Model` 生成上游路径，`bodyPatch` 后只剥离存在的顶层
+  `model`/`stream`。仅回退转换时在 `convertRequest` 前注入 URL 模型。
+  响应编码唯一在 `geminiFrameWriter`：普通与 Codex 转换共用 `convertedStreamMapper`，
+  逐帧和 `FinishOnce` 产物都先回填 `modelVersion`，再按客户端编码；直通不回填。
   `?alt=sse` → `data:` 行，缺省 → 官方 **JSON 数组**（`application/json` + `[`/`,`/`]`，
   保活必须关）。**流内错误帧也走同一个写出器**（`geminiFrameWriter.errFrame` +
   `geminiWriteStreamError`，由 `caller_converted.go` 的调用点分派）：`?alt=sse` → data-only
   google 信封；数组模式 → `,{…}]`，**`]` 必须在这一步闭合**（`sserelay.Terminal` 在
   `err != nil` 时不会被调用）。数组模式有**两个**收尾点、靠 `geminiFrameWriter.closed`
-  幂等：①正常 EOF 的 `Terminal` → `close`；②**已发 `[DONE]` 后的非常规终止**
+  幂等：①正常 EOF 的 `Terminal` → `close`；②**已发终态后的非常规终止**
   （RST/截断/`UpstreamStreamTimeout`）——relay 因 `err != nil` 跳过 `Terminal`，而
-  `caller_converted.go` 的 `terminalCloseOut` 又吞掉读错走成功出口，此时由
-  `gw.closeArrayIfNeeded(out)` 只补 `]`、不补终止帧内容（终态已由 `[DONE]` 交付）。
+  普通或 Codex 转换的 `terminalCloseOut` 又吞掉读错走成功出口，此时由
+  `gw.closeArrayIfNeeded(out)` 只补 `]`、不补终止帧内容。
   错误 `code` 由 `geminiErrorStatus` 归一
   （上游给过 4xx/5xx 原样用；`statusOf=0` 的传输层中断 → 超时 504 / 其余 502，
   **禁止 code:0**）。三个 gemini **客户端**方向（`gemini_to_chat` / `gemini_to_resp` /
@@ -124,13 +128,13 @@
   是**传输车道**，不是第二份映射层）。
 - **Gemini `:countTokens`**（spec `gemini-native-passthrough` §5.3 S2 +
   `backlog-cleanup-2` §4 S1，`caller_gemini.go` 的 `handleGeminiCountTokens`）：
-  **不走** `handleFormatWith`（那个编排要注 `model`、还要做转换兜底，countTokens 两者都
-  不要），但**走 `failoverLoopWithPlan` 共享骨架**——与其它格式同级的换号重试（早前
+  **不走** `handleFormatWith`（countTokens 不做转换兜底），但**走
+  `failoverLoopWithPlan` 共享骨架**——与其它格式同级的换号重试（早前
   「不走 handleFormatWith ⇒ 也不 failover」的裁决已被 `backlog-cleanup-2` §9 裁决 1
   反转：429/5xx 不重试会让一次上游抖动直接变成客户端失败）。固定顺序：
   `normalizeGeminiAuth` → `guardPipeline`（**准入面与转发请求完全一致**：鉴权/组资格/配额/余额/
   两级并发/限流——它打真上游，不许成为免费滥用面）→ 读体 → **只做** JSON 合法性与重复
-  顶层键硬门（`readGeminiCountTokensBody`，**不注入 model**：`CountTokensRequest` 无该字段）
+  顶层键硬门（`readGeminiBody`，**不注入 model**：`CountTokensRequest` 无该字段）
   → `selectWithPlan(FormatGemini)` → `failoverLoopWithPlan(..., attemptState{format:
   domain.FormatGemini}, &geminiCountTokensAttempt{p}, &geminiCountTokensSink{}, false)`。
   **`attemptState.format` 必须带**（gemini 信封完全靠它分派，零值 = chat 形状；search 的
@@ -243,7 +247,7 @@
   `isCommitted()` 唯一读点 / 前置交接错误包装 `preDeliveryFailure` / 已提交错误面写出
   `writeCommittedStreamError`；见下面「前置交接」条）。
 - `caller.go`：`handleFormat`（四种 REST 格式共享入口）→ `handleFormatWith`（+ `formatParams`，
-  唯一编排）→ `readAndParseFormatBody`（含 gemini 的 URL-model 注入分支）→ 选号 →
+  唯一编排）→ `readAndParseFormatBody`（含 gemini 的 URL 模型与动作读取）→ 选号 →
   `resolveFormatContinuation` → failover 循环；`caller_*.go` 一格式一 `UpstreamCaller`。
 - Codex 分流（按当轮 `credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex`）：
   `callCodexResponses`

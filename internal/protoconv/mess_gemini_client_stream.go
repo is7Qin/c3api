@@ -19,7 +19,7 @@ import (
 // 三处硬约束：
 //  1. `message_start.message.usage` 写 0：gemini 的 `promptTokenCount` 常只在末帧
 //     出现，首帧就写终值等于在流开始时告诉客户端「零消耗」；终值以
-//     `message_delta.usage` 为准（`messUsageOf(m.chatUsage(), m.dir)`）。
+//     `message_delta.usage` 为准（`messUsageOf(m.gemUsage.chatTokenUsage(), m.dir)`）。
 //  2. `message_stop` 必须在**干净 EOF** 也发 ⇒ 本文件的终态出口
 //     `geminiMessClientTerminal` 首行 `if m.done` 守卫 + 置位，`Finish()` 的 EOF
 //     收尾共用它（缺了它客户端只看到半截流）。
@@ -58,9 +58,7 @@ func (m *StreamMapper) mapGeminiSourceFrameMess(data []byte) ([]byte, bool) {
 	if m.model == "" {
 		m.model = src.modelVersion
 	}
-	// usageMetadata 是累计值：逐字段存在才覆盖（唯一实现 `geminiChatUsageApply`；
-	// `m.gemThoughts` 供 resp 面单列 reasoning_tokens，mess 面的输出已含 thoughts）。
-	m.geminiChatUsageApply(src)
+	m.gemUsage.Merge(src.GeminiUsage)
 	m.ensureBlocks()
 	// 块状态：`chatAlloc` 的单调 index 表 + 「当前开着哪一块」的两字段
 	// （`messBlockOpen`/`messBlockKind` 的零值即「没有块开着」，与 text/thinking/
@@ -254,8 +252,8 @@ func (m *StreamMapper) geminiMessClientTerminal() []byte {
 			"stop_sequence": nil,
 		},
 		// 终值口径：net input + cached + 输出含 thoughts（`messUsageOf` 是字段集合
-		// 的唯一实现；`m.chatUsage()` 的四分量由 `geminiChatUsageApply` 逐字段覆盖）。
-		"usage": messUsageOf(m.chatUsage(), m.dir),
+		// 的唯一实现；GeminiUsage 已逐字段覆盖）。
+		"usage": messUsageOf(m.gemUsage.chatTokenUsage(), m.dir),
 	})...)
 	return append(out, EncodeFrame("message_stop", map[string]any{"type": "message_stop"})...)
 }

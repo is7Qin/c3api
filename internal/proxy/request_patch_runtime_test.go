@@ -432,7 +432,7 @@ func TestRequestPatchStreamAbortWarnRedacted(t *testing.T) {
 		TemplateID: 1, AccountID: 1, UpstreamKey: "sk-upstream",
 		Format: domain.FormatOpenAIChat, Model: "gpt-4o",
 	}
-	p.recordStreamAbort(context.Background(), "req-warn-1", 10, time.Now(), sel, "gpt-4o", usageTuple{}, CommitNotSent,
+	p.recordStreamAbort(context.Background(), "req-warn-1", 10, time.Now(), sel, "gpt-4o", sel.Format, usageTuple{}, CommitNotSent,
 		&sserelay.PayloadError{Type: "server_error", Message: "invalid key sk-upstream"})
 
 	data, err := os.ReadFile(logOut)

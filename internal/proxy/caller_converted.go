@@ -38,6 +38,55 @@ type convertedCaller struct {
 	dir domain.ProtocolConvert
 }
 
+// convertedStreamMapper 普通转换与 Codex 转换共用的客户端编码层。Gemini 映射产物
+// 是裸 JSON 对象，其余方向已经是 SSE。逐帧与 EOF 补帧都先回填模型再编码。
+type convertedStreamMapper struct {
+	*protoconv.StreamMapper
+	client      domain.RequestFormat
+	clientModel string
+	gw          geminiFrameWriter
+}
+
+func (m *convertedStreamMapper) geminiWriter() *geminiFrameWriter {
+	if m.client == domain.FormatGemini {
+		return &m.gw
+	}
+	return nil
+}
+
+func (m *convertedStreamMapper) mapEvent(ev sserelay.Event) ([]byte, bool) {
+	frame, drop := m.Map(string(ev.Event), ev.Data)
+	if drop {
+		return nil, true
+	}
+	return m.encode(frame, false), false
+}
+
+func (m *convertedStreamMapper) finish() []byte {
+	// FinishOnce 是唯一终态门。已交付终态时返回 nil，数组仍须补上 ]。
+	return m.encode(m.FinishOnce(), true)
+}
+
+func (m *convertedStreamMapper) encode(frame []byte, terminal bool) []byte {
+	gw := m.geminiWriter()
+	if gw == nil {
+		return rewriteConvertedFrames(frame, m.clientModel)
+	}
+	frame = rewriteResponseModelJSON(frame, m.clientModel)
+	if terminal {
+		return gw.close(frame)
+	}
+	return gw.frame(frame)
+}
+
+func writeConvertedStreamError(out *sserelay.Output, gw *geminiFrameWriter, client domain.RequestFormat, err error, f streamFailure, terminalSeen bool) {
+	if gw != nil {
+		geminiWriteStreamError(out, gw, streamErrMessage(err), geminiErrorStatus(f))
+		return
+	}
+	writeClientStreamError(out, client, err, terminalSeen)
+}
+
 // streamSupported 流式能力查询的间接层（测试可替换）：未接线的方向必须在这里
 // fail-closed 成 400，而不是放行后给客户端一个 200 + 空流。
 var streamSupported = protoconv.StreamSupported
@@ -115,24 +164,11 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 2xx-非-200 归一 502 再交 pipeline（attempt_outcome 拒绝 ResultFailed+2xx）。
 			return streamUpstreamStatus(resp.StatusCode), rb, false, nil
 		}
-		// 客户端是 gemini 时两种编码（spec §5.4）：`?alt=sse` 走既有 SSE 车道；
-		// 缺省是官方 **JSON 数组**——Content-Type: application/json、无 keepalive
-		// 注释帧（`: keepalive` 会破坏 JSON）、首帧前 `[`、帧间 `,`、结束 `]`。
-		// 分隔符唯一归属本分支（mapper 只产裸 JSON 对象）。
-		gw := geminiFrameWriter{}
-		isGemini := client == domain.FormatGemini
-		if isGemini {
-			gw.array = !geminiAltSSE(r)
-		}
-		interval := geminiStreamInterval(p.cfg.StreamKeepaliveInterval, gw.array)
-		if gw.array {
-			w.Header().Set("Content-Type", "application/json")
-		} else {
-			writeSSEHeaders(w)
-		}
+		mapper := convertedStreamMapper{StreamMapper: protoconv.NewStreamMapper(c.dir), client: client, clientModel: sel.ClientResponseModel(reqModel)}
+		gw := mapper.geminiWriter()
+		interval := writeClientStreamHeaders(w, r, gw, p.cfg.StreamKeepaliveInterval)
 		out := sserelay.NewOutput(w, interval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
-		mapper := protoconv.NewStreamMapper(c.dir)
 		var it, ot, cr, cc, cc1h int64
 		// gemini 上游的累计用量状态（逐字段覆盖；其它目标不用它）。
 		var gusage geminiUsageFields
@@ -147,66 +183,17 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		var aTools domain.ToolCallCounts
 		// 首帧到达即记录 TTFT（写出前 seam）；用量仍按目标协议原始帧提取。
 		var ttft *int64
-		clientModel := sel.ClientResponseModel(reqModel)
 		// 异步续接（仅 resp→mess 方向）：首个可续接映射结果 id 出现时快照入队
 		// 一次。id 由 mapper 显式返回（BindableID），不从映射帧机械解析。
 		var contEnqueued bool
 		var lastDrop bool
-		// 正常 EOF 的终止帧：上游**可能不发**协议终态就关流（chat 不发
-		// `data: [DONE]`、resp 不发 response.completed、mess 不发 message_stop、
-		// gemini 末帧不带 finishReason）。不给客户端补的后果：客户端只能靠超时
-		// 判死（反应式的半截流）。
-		//
-		// **转换车道恒装** `sserelay.Config.Terminal`——「某方向有没有终态」只由
-		// `protoconv.StreamMapper.FinishOnce()` 的返回值回答（本就无所产的方向返回
-		// nil ⇒ 写出零字节），**没有第二张"安装规则"表**：新增方向不需要来这里裁决。
-		// 直通流式车道（responses / anthropic / gemini native）仍**不装**终态
-		// （终态 = 上游 EOF），两条不变量并存，别混。
-		//
-		// 幂等门唯一在 protoconv（FinishOnce）。**禁止**在这里再写
-		// `if mapper.Done()`：gemini 客户端的 JSON 数组模式收尾 `]` 只能由
-		// `gw.close(nil)` 写出，提前返回会把数组留在未闭合状态。
-		//
-		// I1：终态帧同样要过模型名改写——rewriteConvertedFrames 内部是
-		// `response.completed.response.model`，不过这里就会被写成**上游**模型名，
-		// 而同一流前面的帧（response.created 等）已是客户端模型名。
-		terminal := func() []byte {
-			fin := mapper.FinishOnce()
-			if client == domain.FormatGemini {
-				// gemini 客户端的终止帧是**裸 JSON 对象**（mapper 不写编码）：模型名
-				// 改写走 rewriteResponseModelJSON（`modelVersion` 路径），帧编码交给
-				// gw.close —— `fin` 为 nil 时它仍要闭合 `]`（既有不变量）。
-				if len(fin) > 0 && clientModel != "" {
-					fin = rewriteResponseModelJSON(fin, clientModel)
-				}
-				return gw.close(fin)
-			}
-			if len(fin) == 0 || clientModel == "" {
-				return fin
-			}
-			return rewriteConvertedFrames(fin, clientModel)
-		}
 		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
 			Output:   out,
-			Terminal: terminal,
+			Terminal: mapper.finish,
 			Mapper: func(ev sserelay.Event) ([]byte, bool) {
-				mapped, drop := mapper.Map(string(ev.Event), ev.Data)
+				mapped, drop := mapper.mapEvent(ev)
 				lastDrop = drop
-				if drop {
-					return nil, true
-				}
-				if client == domain.FormatGemini {
-					// 裸对象先改写 modelVersion，再按模式编码（SSE `data:` 行 /
-					// JSON 数组分隔符）。
-					if clientModel != "" {
-						mapped = rewriteResponseModelJSON(mapped, clientModel)
-					}
-					return gw.frame(mapped), false
-				}
-				if clientModel != "" {
-					mapped = rewriteConvertedFrames(mapped, clientModel)
-				}
-				return mapped, false
+				return mapped, drop
 			},
 			OnEvent: func(ev sserelay.Event) {
 				// 采样与续接入队统一到写出前 seam（含 drop 帧仍回调；用量走原始帧）。
@@ -266,7 +253,6 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					// promptTokenCount 会把已见到的输出清零（少收），缺
 					// cachedContentTokenCount 会把净额还原成 gross（多收）。
 					gusage.merge(geminiUsage(ev.Data))
-					it, ot, cr = gusage.tuple()
 				}
 				// 续接入队（W4）：Codex 凭据在上方已分流到 callConvertedCodexResponses，
 				// 此处只有 API key 账号；Codex 不绑定续接。
@@ -292,13 +278,13 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// （体成 `[{…},{…}` 且 200，`json.Valid=false`；A/B 各自实测复现）。
 			// 只补分隔符、不补终止帧内容（终态已由 `[DONE]` 那帧交付），
 			// `close` 的 `closed` 位保证与正常路径不会各写一次 `]`。
-			if isGemini {
-				gw.closeArrayIfNeeded(out)
-			}
-			err = nil
+			err = gw.closeArrayIfNeeded(out)
 		}
 		if ttft != nil {
 			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
+		}
+		if target == domain.FormatGemini {
+			it, ot, cr = gusage.tuple()
 		}
 		img := counts.imageCount()
 		tools := counts.toolCounts()
@@ -335,15 +321,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
 			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
 			if exit != streamExitClientCancel && out.Committed() {
-				if client == domain.FormatGemini {
-					// 编码（含数组模式闭合 `]`）必须在 gw 实例上做：Terminal 在
-					// err != nil 时不会被调用，闭合只能在这一步完成。
-					geminiWriteStreamError(out, &gw, streamErrMessage(err), geminiErrorStatus(f))
-				} else {
-					// 同上：Done() 是 bool 谓词（writeClientStreamError 形参
-					// clientTerminalSeen），不是幂等门。
-					writeClientStreamError(out, client, err, mapper.Done())
-				}
+				writeConvertedStreamError(out, gw, client, err, f, mapper.Done())
 			}
 			// 客户端取消与上游中断区分：取消不计健康惩罚，两者都仍需计费落账。
 			var outcome AttemptOutcome
@@ -598,20 +576,14 @@ func geminiUpstreamPath(ct credential.Type, up *domain.TemplateUpstream, model s
 // 都在**转换后**的体上读它们（spec §4.3 根因）；剥离点因此固定在两个 gemini 传输
 // case 内部、`bodyPatch` 之后、出站调用之前。
 func stripGeminiEnvelope(body []byte) []byte {
-	if len(body) == 0 {
-		return body
-	}
-	// 两次 `sjson.DeleteBytes` = 两次整 body 复制（大 image_url data URL 时会到 MB
-	// 级）。**为什么接受**：① sjson 没有多路径删除的公开 API，`{"a","b"}` / `|` 都不是
-	// 它的路径语法（手写顶层键过滤就是热路径上的 JSON 手术，比两次复制更容易出错）；
-	// ② 这份 body 本来就在内存里（转换产物），复制是 O(n) 常数因子的搬运，不是放大；
-	// ③ 第一次删除后的 body 更短，第二次复制更小。若将来出现超大请求的实测证据，
-	// 再在 domain 层抽一个「顶层键过滤器」单点（三向共用），不要在传输层就地手写。
-	if out, err := sjson.DeleteBytes(body, "model"); err == nil {
-		body = out
-	}
-	if out, err := sjson.DeleteBytes(body, "stream"); err == nil {
-		body = out
+	// 原生请求通常没有顶层信封；只对确实存在的键执行重写（含 patch 新增的键）。
+	for _, key := range [...]string{"model", "stream"} {
+		if !gjson.GetBytes(body, key).Exists() {
+			continue
+		}
+		if out, err := sjson.DeleteBytes(body, key); err == nil {
+			body = out
+		}
 	}
 	return body
 }

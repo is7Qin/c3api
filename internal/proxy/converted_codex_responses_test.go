@@ -7,9 +7,11 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/usage"
 	"github.com/is7qin/c3api/pkg/aiclient"
+	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
 // --- 协议转换 → codex 上游（chat/mess → resp）接线测试 ---
@@ -153,6 +156,233 @@ func postAnthropicConv(t *testing.T, p *Proxy, body string, hdr map[string]strin
 // codexOfficialRespPath SDK 官方 codex responses 端点路径（official-rewrite
 // transport 断言目标——上游 mock 收到的 r.URL.Path）。
 const codexOfficialRespPath = "/backend-api/codex/responses"
+
+// 不假设 relay 的分批边界：只拒绝最末的 ] 或它的 wire flush，业务帧都已交付。
+type geminiCloseFailWriter struct {
+	*httptest.ResponseRecorder
+	failFlush bool
+	failures  int
+}
+
+func (w *geminiCloseFailWriter) Write(b []byte) (int, error) {
+	if !w.failFlush && len(b) > 0 && b[len(b)-1] == ']' {
+		w.failures++
+		n, _ := w.ResponseRecorder.Write(b[:len(b)-1])
+		return n, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(b)
+}
+
+func (w *geminiCloseFailWriter) FlushError() error {
+	if w.failFlush && strings.HasSuffix(w.Body.String(), "]") {
+		w.failures++
+		return io.ErrClosedPipe
+	}
+	w.Flush()
+	return nil
+}
+
+// 1 字节阈值强制 ] 在 WriteFrame 内写错；默认阈值下则由 DrainFlush 触发。
+func TestGeminiArrayCloseWriteFrameFailure(t *testing.T) {
+	w := &geminiCloseFailWriter{ResponseRecorder: httptest.NewRecorder()}
+	out := sserelay.NewOutput(w, 0, sserelay.OutputOptions{FlushBytes: 1})
+	defer out.Release()
+	gw := geminiFrameWriter{array: true}
+	_, err := out.WriteFrame(gw.frame([]byte(`{}`)))
+	require.NoError(t, err)
+	require.ErrorIs(t, gw.closeArrayIfNeeded(out), io.ErrClosedPipe)
+	require.Equal(t, "[{}", w.Body.String())
+}
+
+func TestGeminiArrayCloseFailure(t *testing.T) {
+	for _, lane := range []string{"codex", "converted", "native"} {
+		for _, fail := range []string{"write", "flush"} {
+			t.Run(lane+"/"+fail, func(t *testing.T) {
+				// 转换两车道发完终态后截断；原生干净 EOF。三者都要在 relay 外补 ]。
+				format, total := domain.FormatOpenAIResponses, 30
+				frames := []string{convCodexRespCreated, convCodexRespDelta, convCodexRespItemEv, convCodexRespDone}
+				if lane == "native" {
+					frames = []string{geminiNativeReply}
+					format, total = domain.FormatGemini, 16
+				}
+				mock := &geminiUpstream{frames: frames, noDone: true, abortAfterDone: lane != "native"}
+				up := mock.srv(t)
+				store := &captureLogStore{}
+				pcs := []domain.ProtocolConvert{domain.ProtocolConvertGeminiToResp}
+				var p *Proxy
+				if lane == "codex" {
+					p, _ = newConvertedCodexTestProxy(t, credential.TypeCodexOAuth,
+						map[int64]*domain.AccountExt{10: codexOAuthExt(10, "at-10", "rt-10"), 11: codexOAuthExt(11, "at-11", "rt-11")},
+						up.URL, nil, pcs, store)
+				} else {
+					tpl := convTpl(1, up.URL)
+					tpl.SupportedFormats = []domain.RequestFormat{format}
+					accs := map[int64][]*domain.Account{10: {convAcc(10, tpl), convAcc(11, tpl)}}
+					p = newConvertedTestProxyAccsLogs(t, accs, pcs, store, 30*time.Second)
+				}
+				_, fc := wireObserverHarness(t, p)
+				w := &geminiCloseFailWriter{ResponseRecorder: httptest.NewRecorder(), failFlush: fail == "flush"}
+				AIRouter(p).ServeHTTP(w, geminiPost("/v1beta/models/gpt-4o:streamGenerateContent", geminiBody))
+				require.NoError(t, p.rec.Close(t.Context()))
+				rows := storeRows(store)
+				require.Equal(t, 1, mock.callCount(), "已交付不得换号")
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Equal(t, 1, w.failures, "只在收尾失败一次")
+				require.Equal(t, 1, strings.Count(w.Body.String(), `"finishReason":"STOP"`))
+				require.NotContains(t, w.Body.String(), `"error"`)
+				require.Equal(t, w.failFlush, json.Valid(w.Body.Bytes()))
+				require.Equal(t, logTracks{usage: 1, errs: 1, abort: 1}, inbandTracks(rows))
+				row := failureRow(t, rows)
+				requireCommitState(t, row, CommitSentAmbiguous)
+				require.EqualValues(t, total, row.TotalTokens)
+				require.NotNil(t, row.TTFTMS)
+				require.Zero(t, p.observationRejected.Load())
+				flow := fc.snapshot()
+				if lane == "codex" {
+					require.Empty(t, flow, "Codex 0c 只记 abort，不投递成功观测")
+				} else {
+					require.Len(t, flow, 1)
+					require.Equal(t, ResultFailed, flow[0].Result)
+					require.Equal(t, CommitSentAmbiguous, flow[0].Commit)
+					require.True(t, flow[0].BusinessFrameSent)
+				}
+				require.Equal(t, domain.FormatGemini, row.Format)
+			})
+		}
+	}
+}
+
+// 同一 Responses 上游，直连和转换的 0c 日志均取客户端协议；Gemini 见 TestGeminiArrayCloseFailure。
+func TestConvertedCodexAbortLogFormat(t *testing.T) {
+	const messages = `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"max_tokens":100,"stream":true}`
+	for _, tc := range []struct {
+		format             domain.RequestFormat
+		path, body, failOn string
+	}{
+		{domain.FormatOpenAIResponses, "/v1/responses", `{"model":"gpt-4o","input":"hi","stream":true}`, "[DONE]"},
+		{domain.FormatOpenAIChat, "/v1/chat/completions", messages, "[DONE]"},
+		{domain.FormatAnthropic, "/v1/messages", messages, "event: message_stop"},
+	} {
+		t.Run(string(tc.format), func(t *testing.T) {
+			up, mock := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{
+				convCodexRespCreated, convCodexRespDelta, convCodexRespItemEv, convCodexRespDone,
+			}})
+			store := &captureLogStore{}
+			p, _ := newConvertedCodexTestProxy(t, credential.TypeCodexOAuth,
+				map[int64]*domain.AccountExt{10: codexOAuthExt(10, "at-10", "rt-10")},
+				up.URL, nil, []domain.ProtocolConvert{domain.ProtocolConvertChatToResp, domain.ProtocolConvertMessToResp}, store)
+			w := &frameFailWriter{header: make(http.Header), failContains: []byte(tc.failOn)}
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer ck-1")
+			AIRouter(p).ServeHTTP(w, req)
+			require.NoError(t, p.rec.Close(t.Context()))
+			require.Equal(t, 1, mock.callsN())
+			require.Equal(t, http.StatusOK, w.status)
+			require.NotContains(t, w.body.String(), tc.failOn)
+			row := failureRow(t, storeRows(store))
+			require.Equal(t, domain.ErrAbort, row.ErrorType)
+			requireCommitState(t, row, CommitSentAmbiguous)
+			require.EqualValues(t, 30, row.TotalTokens)
+			require.Equal(t, tc.format, row.Format)
+		})
+	}
+}
+
+func TestConvertedCodexGeminiRetryBeforeDelivery(t *testing.T) {
+	for _, q := range []string{"", "?alt=sse"} {
+		up, calls := newCodexAbortUpstream(t, convCodexRespCreated)
+		p, _ := newConvertedCodexTestProxy(t, credential.TypeCodexOAuth,
+			map[int64]*domain.AccountExt{10: codexOAuthExt(10, "at-10", "rt-10"), 11: codexOAuthExt(11, "at-11", "rt-11")},
+			up.URL, nil, []domain.ProtocolConvert{domain.ProtocolConvertGeminiToResp}, &captureLogStore{})
+		rec := httptest.NewRecorder()
+		AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gpt-4o:streamGenerateContent"+q, geminiBody))
+		require.EqualValues(t, 2, atomic.LoadInt32(calls), "仅收到 created，没有交付客户端语义帧，应换号")
+		require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+		require.EqualValues(t, 502, gjson.GetBytes(rec.Body.Bytes(), "error.code").Int())
+	}
+}
+
+func TestConvertedCodexGeminiStream(t *testing.T) {
+	mapping := map[string]domain.ModelMappingEntry{
+		"gpt-4o": {MappedModel: "gpt-5.6", Mode: domain.ModelMappingModeImplicit},
+	}
+	for _, q := range []string{"", "?alt=sse"} {
+		for _, tc := range []struct {
+			name, terminal, reason string
+			interrupt              bool
+		}{
+			{"completed", convCodexRespDone, "STOP", false},
+			{"incomplete", convCodexRespIncomplete, "MAX_TOKENS", false},
+			{"eof", "", "OTHER", false},
+			{"after_delta", "", "", true},
+			{"after_terminal", convCodexRespDone, "STOP", true},
+		} {
+			t.Run(tc.name+q, func(t *testing.T) {
+				events := []string{convCodexRespCreated, convCodexRespDelta}
+				if tc.terminal != "" {
+					events = append(events, convCodexRespItemEv, tc.terminal)
+				}
+				var up *httptest.Server
+				var calls *int32
+				if tc.interrupt {
+					up, calls = newCodexAbortUpstream(t, strings.Join(events, "\n\ndata: "))
+				} else {
+					up, _ = newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: events})
+				}
+				store := &captureLogStore{}
+				p, _ := newConvertedCodexTestProxy(t, credential.TypeCodexOAuth,
+					map[int64]*domain.AccountExt{10: codexOAuthExt(10, "at-10", "rt-10"), 11: codexOAuthExt(11, "at-11", "rt-11")},
+					up.URL, mapping, []domain.ProtocolConvert{domain.ProtocolConvertGeminiToResp}, store)
+				rec := httptest.NewRecorder()
+				AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gpt-4o:streamGenerateContent"+q, geminiBody))
+				require.NoError(t, p.rec.Close(t.Context()))
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				if calls != nil {
+					require.EqualValues(t, 1, atomic.LoadInt32(calls), "已交付不得换号")
+				}
+				var frames []json.RawMessage
+				if q == "" {
+					require.True(t, json.Valid(rec.Body.Bytes()), rec.Body.String())
+					require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &frames))
+				} else {
+					require.True(t, strings.HasPrefix(rec.Body.String(), "data:"), rec.Body.String())
+					require.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
+					for _, block := range strings.Split(strings.TrimSuffix(rec.Body.String(), "\n\n"), "\n\n") {
+						data, ok := strings.CutPrefix(block, "data: ")
+						require.True(t, ok)
+						require.True(t, json.Valid([]byte(data)), data)
+						frames = append(frames, json.RawMessage(data))
+					}
+				}
+				require.Len(t, frames, 2)
+				require.Equal(t, "Hello", gjson.GetBytes(frames[0], "candidates.0.content.parts.0.text").String())
+				require.Equal(t, "gpt-4o", gjson.GetBytes(frames[0], "modelVersion").String())
+				last := gjson.ParseBytes(frames[1])
+				store.mu.Lock()
+				defer store.mu.Unlock()
+				require.Len(t, store.logs, 1)
+				row := store.logs[0]
+				require.Equal(t, domain.FormatGemini, row.Format)
+				require.NotNil(t, row.TTFTMS)
+				if tc.reason == "" {
+					require.EqualValues(t, 502, last.Get("error.code").Int())
+					require.NotEmpty(t, last.Get("error.message").String())
+					require.False(t, last.Get("candidates").Exists())
+					require.Equal(t, domain.ErrNetwork, row.ErrorType)
+					return
+				}
+				require.Equal(t, domain.ErrNone, row.ErrorType)
+				require.Equal(t, tc.reason, last.Get("candidates.0.finishReason").String())
+				require.Equal(t, "gpt-4o", last.Get("modelVersion").String())
+				if tc.terminal != "" {
+					require.EqualValues(t, 30, last.Get("usageMetadata.totalTokenCount").Int())
+					require.EqualValues(t, 30, row.TotalTokens)
+				}
+			})
+		}
+	}
+}
 
 // TestConvertedCodexChatToRespStreaming spec §5.1/§5.2：分组 chat_to_resp +
 // codex 账号，客户端发 chat 流式 → 200 + 客户端收 chat SSE；上游收官方

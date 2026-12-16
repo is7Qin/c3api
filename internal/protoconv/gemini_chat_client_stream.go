@@ -59,8 +59,8 @@ func (m *StreamMapper) mapGeminiSourceFrame(data []byte) ([]byte, bool) {
 	}
 	// usageMetadata 是**累计值**：逐字段存在才覆盖（早帧缺
 	// cachedContentTokenCount 不得把已见到命中清零，末帧只回 prompt 也不得把
-	// 已见到输出清零）——唯一实现见 `geminiChatUsageApply`。
-	m.geminiChatUsageApply(src)
+	// 已见到输出清零）。
+	m.gemUsage.Merge(src.GeminiUsage)
 	if !src.hasCandidates {
 		if src.blockReason != "" {
 			noteRespDrop(m.dir, geminiRespDropPromptFeedback)
@@ -159,7 +159,7 @@ func (m *StreamMapper) geminiChatClientTerminal() []byte {
 	for _, idx := range cands {
 		out = append(out, m.chatFrameAt(idx, map[string]any{}, reason, nil)...)
 	}
-	out = append(out, m.chatUsageOnlyFrameAt(geminiChatUsageMap(m.chatUsage()))...)
+	out = append(out, m.chatUsageOnlyFrameAt(geminiChatUsageMap(m.gemUsage.chatTokenUsage()))...)
 	return append(out, []byte("data: [DONE]\n\n")...)
 }
 

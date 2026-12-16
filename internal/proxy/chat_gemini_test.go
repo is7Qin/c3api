@@ -380,7 +380,7 @@ func TestGeminiUsageBlockedValueShape(t *testing.T) {
 			f := geminiUsage([]byte(tc.body))
 			it, ot, _ := f.tuple()
 			if tc.blocked {
-				require.True(t, f.hasPrompt && f.hasOutput && f.hasCached,
+				require.True(t, f.HasPrompt && f.HasCandidateTokens && f.HasThoughts && f.HasCached,
 					"拦截帧的存在位必须全真（本帧明确声明零消耗）")
 				require.Zero(t, it, "拦截响应必须归零")
 				require.Zero(t, ot, "拦截响应必须归零")
@@ -401,10 +401,40 @@ func TestGeminiUsageBlockedValueShape(t *testing.T) {
 // 两条都读 usage_logs 的落账值（不是客户端面字节）：这是计费事实。
 func TestChatToGeminiStreamUsagePerFrame(t *testing.T) {
 	cases := []struct {
-		name   string
-		frames []string
-		it, ot int64
+		name       string
+		frames     []string
+		it, ot, cr int64
 	}{
+		{name: "missing_usage_not_blocked",
+			frames: []string{
+				`{"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":4,"thoughtsTokenCount":20}}`,
+				`{"promptFeedback":{"blockReason":""}}`,
+				`{"candidates":[{"finishReason":"STOP"}]}`,
+			},
+			it: 100, ot: 24},
+		{name: "blocked_without_usage",
+			frames: []string{
+				`{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":7,"candidatesTokenCount":4,"thoughtsTokenCount":20}}`,
+				`{"promptFeedback":{"blockReason":"SAFETY"}}`,
+			}},
+		{name: "thoughts_then_candidates",
+			frames: []string{
+				`{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":7,"thoughtsTokenCount":20}}`,
+				`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":4}}`,
+			},
+			it: 93, ot: 24, cr: 7},
+		{name: "candidates_then_thoughts",
+			frames: []string{
+				`{"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":4}}`,
+				`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"thoughtsTokenCount":20}}`,
+			},
+			it: 100, ot: 24},
+		{name: "reset_thoughts_only",
+			frames: []string{
+				`{"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":4,"thoughtsTokenCount":20}}`,
+				`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"thoughtsTokenCount":0}}`,
+			},
+			it: 100, ot: 4},
 		{name: "output_survives_prompt_only_frame",
 			frames: []string{
 				`{"candidates":[{"content":{"parts":[{"text":"a"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":500}}`,
@@ -416,13 +446,13 @@ func TestChatToGeminiStreamUsagePerFrame(t *testing.T) {
 				`{"candidates":[{"content":{"parts":[{"text":"a"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":10,"cachedContentTokenCount":800}}`,
 				`{"candidates":[{"content":{"parts":[{"text":"b"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":1000}}`,
 			},
-			it: 200, ot: 10},
+			it: 200, ot: 10, cr: 800},
 		{name: "empty_usage_object_keeps_values",
 			frames: []string{
 				`{"candidates":[{"content":{"parts":[{"text":"a"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":70,"candidatesTokenCount":30,"cachedContentTokenCount":20}}`,
 				`{"candidates":[{"content":{"parts":[{"text":"b"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{}}`,
 			},
-			it: 50, ot: 30},
+			it: 50, ot: 30, cr: 20},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -446,6 +476,8 @@ func TestChatToGeminiStreamUsagePerFrame(t *testing.T) {
 			require.Len(t, store.logs, 1)
 			require.Equal(t, tc.it, store.logs[0].InputTokens, "净额输入")
 			require.Equal(t, tc.ot, store.logs[0].OutputTokens, "输出含 thoughts")
+			require.Equal(t, tc.cr, store.logs[0].CacheReadTokens)
+			require.Equal(t, tc.it+tc.cr+tc.ot, store.logs[0].TotalTokens)
 		})
 	}
 }
@@ -454,27 +486,28 @@ func TestChatToGeminiStreamUsagePerFrame(t *testing.T) {
 // 否则上层无法区分"缺失"与"归零"。
 func TestGeminiUsageFieldsPerKey(t *testing.T) {
 	g := geminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":40}}`))
-	require.True(t, g.hasPrompt)
-	require.True(t, g.hasCached)
-	require.False(t, g.hasOutput, "本帧没有输出键 ⇒ 不得凭空置位")
+	require.True(t, g.HasPrompt)
+	require.True(t, g.HasCached)
+	require.False(t, g.HasCandidateTokens || g.HasThoughts, "本帧没有输出键 ⇒ 不得凭空置位")
 	it, ot, cr := g.tuple()
 	require.Equal(t, int64(60), it, "净额 = 100 − 40")
 	require.Equal(t, int64(0), ot)
 	require.Equal(t, int64(40), cr)
 
-	// 无 usageMetadata 对象 ⇒ 三个存在位全假（上层保持旧值）。
-	require.False(t, geminiUsage([]byte(`{"candidates":[]}`)).any())
+	// 无 usageMetadata 对象 ⇒ 四个存在位全假（上层保持旧值）。
+	require.Zero(t, geminiUsage([]byte(`{"candidates":[]}`)))
 
-	// thoughtsTokenCount 单独出现也算输出更新（并入 completion）。
+	// thoughtsTokenCount 单独出现也算输出更新，但不更新 candidates。
 	g2 := geminiUsage([]byte(`{"usageMetadata":{"thoughtsTokenCount":7}}`))
-	require.True(t, g2.hasOutput)
+	require.True(t, g2.HasThoughts)
+	require.False(t, g2.HasCandidateTokens)
 	_, ot2, _ := g2.tuple()
 	require.Equal(t, int64(7), ot2)
 
 	// 拦截响应（blockReason + 无 candidates）⇒ 显式零（存在位为真、值为 0），
 	// 让流式累计状态也被清零。
 	g3 := geminiUsage([]byte(`{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":9}}`))
-	require.True(t, g3.any())
+	require.True(t, g3.HasPrompt && g3.HasCandidateTokens && g3.HasThoughts && g3.HasCached)
 	it3, ot3, cr3 := g3.tuple()
 	require.Zero(t, it3)
 	require.Zero(t, ot3)

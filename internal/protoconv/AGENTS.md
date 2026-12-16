@@ -372,11 +372,10 @@
   - usage 两套口径照旧：客户端面 `usage.prompt_tokens` 是 **gross**（`chatTokenUsage` 原样搬运
     `promptTokenCount`），落账面走 `internal/proxy/usage_extract.go` 的 `geminiUsage`
     （`deductCacheTokens` 折净额、输出含 `thoughtsTokenCount`、上游 `totalTokenCount` 不提取）。
-  - **`usageMetadata` 是累计值 ⇒ 逐字段存在才覆盖**（`geminiSource` 的
-    `hasPrompt/hasOutput/hasCached` + `StreamMapper.geminiChatUsageApply` 单点）。一个「对象存在」
-    开关是错的：末帧只回 `promptTokenCount` 会把已见输出清零（少收），缺
-    `cachedContentTokenCount` 会把净额还原成 gross（多收）。`promptFeedback.blockReason` 且无
-    candidates ⇒ 用量显式归零（上游没产出 token）。
+  - **`usageMetadata` 是累计值 ⇒ 逐字段存在才覆盖**。三条客户端投影与代理计费共用
+    `GeminiUsage.Merge`：prompt、cached、candidates、thoughts 独立更新，缺失保留、显式零覆盖。
+    `Output()` 在输出时才合成 candidates + thoughts，Responses 另报 reasoning = thoughts。
+    `promptFeedback.blockReason` 且无候选 ⇒ `BlockedGeminiUsage()` 显式清零所有分量，即便省略 usage。
   - **schema 白名单两份、方向不同**：出向 `geminiSchemaAllowed`（20 键）= 入向 `schemaKeepKeys`
     （16 键，T1 冻结）∪ `example/maxLength/minLength/pattern`；`TestGeminiSchemaWhitelistParity`
     钉 20/16/差集/不相交。出向是**单次 `ForEach` + 下标复位**（不是按白名单逐键 `Get`：20 键就是
