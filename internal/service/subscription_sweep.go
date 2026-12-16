@@ -907,7 +907,7 @@ const renewalMailPeriodEndLayout = time.RFC3339
 // renewOne 在一个订阅事务里执行动作 B（顺序照 spec §1.5 钉死：先判 lag，再进
 // paid 单 / 扣款 / grace 三分支）。
 //
-// 第三个返回值是**任务 B 的提醒邮件载荷**（E3）：只有「余额不足且**新建** pending 单」
+// 第二个返回值是**动作 B 的提醒邮件载荷**（E3）：只有「余额不足且**新建** pending 单」
 // 那一轮才是非 nil（复用 pending / 余额足 / 免单 / 已付单补发都返回 nil）。调用方
 // `SweepOnce` 在**事务提交成功后**（`err == nil`）才入队——事务里入队等于把「邮件已
 // 发出、续费却回滚」变成可能。
@@ -1024,8 +1024,9 @@ func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now
 //
 // # 队列满 = 至多一封
 //
-// `MailWorker.Enqueue` 在队列满时返回 `ErrMailQueueFull` 并丢任务（auth 车道 cap 256、
-// 严格优先，续费提醒排在验证码之后 ⇒ 200 封/轮会排在验证码前，spec §1 已接受并登记）。
+// `MailWorker.Enqueue` 在队列满时返回 `ErrMailQueueFull` 并丢任务：续费提醒与验证码
+// **共用**同一条 `ch`（cap 256），一轮最坏 200 封会占满它，之后到的验证码同样被拒
+// （spec §1 的「200 封/轮会排在验证码前」= 已知且已接受的取舍，不改队列语义）。
 // 这里**不重试、不补发**：丢了就是丢了，下一个周期会有新的一封。要「必达」得加新
 // 车道与重试策略——那是另一个切片（spec §11）。
 //
