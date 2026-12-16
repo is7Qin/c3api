@@ -3949,6 +3949,166 @@ type SubscriptionPlanList struct {
 	Total int64              `json:"total"`
 }
 
+// SubscriptionReport 订阅运营报表（spec `subscription-reports` §4.1；设计 v14 §12）。六组口径的 金额都是 USD `number`（handler 从内部单位换算），比例是万分数 `int`。 数组字段**恒为数组**（空数据 = `[]`，不是 null）。
+type SubscriptionReport struct {
+	// AsOf MRR 与生命周期计数的时点（恒 now；与窗口 `to` 独立）
+	AsOf time.Time `json:"as_of"`
+
+	// CashFlow 现金流 = `orders(kind='subscription', status='paid')` 按**付款时点**的 UTC 日桶 求和（升级单同样是 paid 订单；免单直开没有订单 ⇒ 不进现金流）。
+	CashFlow SubscriptionReportCashFlow `json:"cash_flow"`
+
+	// CloseReasons 未用 / 吊销收回 / 升级折抵（窗口内已收口周期，按 `close_reason` 分组）。 三个原因**固定存在**（缺数据 = 零值）；新增原因是一次契约变更。
+	CloseReasons SubscriptionReportCloseReasons `json:"close_reasons"`
+
+	// CreditUsage 授信使用率（**推断**口径）：分母 = Σgranted_amount（已含 proration 折算，禁止 再乘）；分子 = 分母 − Σunused_amount（收口快照）。只统计**已收口**周期—— 未收口周期的 unused 恒 0，计入会假报 100%。与用量明细无归因关系。
+	CreditUsage SubscriptionReportCreditUsage `json:"credit_usage"`
+
+	// Disclaimer 口径诚实声明（顺序固定；服务端文案，前端原样渲染）
+	Disclaimer []string `json:"disclaimer"`
+
+	// Lifecycle 活跃 / 终止：状态计数是**当前**派生载体（`as_of = now`）；终止数与期初分母是 **近似**（历史按周期行与取消时间重建，保留期外事件不可审计）⇒ `approximate` 恒 true。
+	Lifecycle SubscriptionReportLifecycle `json:"lifecycle"`
+
+	// Mrr MRR（时点量）：`status ∈ {active,grace}` 的订阅取当前**未收口周期价** （`subscription_cycles.price`，缺失回退 `subscriptions.price`），按周期条款 归一成月；整数换算（mrrX10000 + 大整数）在服务层，SQL 不做乘除。
+	Mrr SubscriptionReportMRR `json:"mrr"`
+
+	// PlanDistribution 窗口内周期行按套餐聚合（含未收口周期；plan_id 升序）
+	PlanDistribution []SubscriptionReportPlanShare `json:"plan_distribution"`
+	Window           SubscriptionReportWindow      `json:"window"`
+}
+
+// SubscriptionReportCashFlow 现金流 = `orders(kind='subscription', status='paid')` 按**付款时点**的 UTC 日桶 求和（升级单同样是 paid 订单；免单直开没有订单 ⇒ 不进现金流）。
+type SubscriptionReportCashFlow struct {
+	Buckets  []SubscriptionReportCashFlowBucket `json:"buckets"`
+	TotalUsd float64                            `json:"total_usd"`
+}
+
+// SubscriptionReportCashFlowBucket defines model for SubscriptionReportCashFlowBucket.
+type SubscriptionReportCashFlowBucket struct {
+	AmountUsd float64 `json:"amount_usd"`
+
+	// Date UTC 日历日（YYYY-MM-DD）
+	Date string `json:"date"`
+}
+
+// SubscriptionReportCloseGroup defines model for SubscriptionReportCloseGroup.
+type SubscriptionReportCloseGroup struct {
+	// UnusedUsd 收口时未用完的授信
+	UnusedUsd float64 `json:"unused_usd"`
+}
+
+// SubscriptionReportCloseReasons 未用 / 吊销收回 / 升级折抵（窗口内已收口周期，按 `close_reason` 分组）。 三个原因**固定存在**（缺数据 = 零值）；新增原因是一次契约变更。
+type SubscriptionReportCloseReasons struct {
+	Expire SubscriptionReportCloseGroup `json:"expire"`
+	Revoke SubscriptionReportCloseGroup `json:"revoke"`
+
+	// Upgrade 升级组：`granted_usd` 与 `charged_usd` **必须分列**——两者不等是折算/折抵的 正常结果（设计 §12 口径诚实声明 ③）。
+	Upgrade SubscriptionReportUpgradeGroup `json:"upgrade"`
+}
+
+// SubscriptionReportCreditPlan defines model for SubscriptionReportCreditPlan.
+type SubscriptionReportCreditPlan struct {
+	GrantedUsd float64 `json:"granted_usd"`
+
+	// Name 套餐名（软删仍可读；行缺失 = #<id>）
+	Name    string  `json:"name"`
+	PlanId  int64   `json:"plan_id"`
+	RatioBp int     `json:"ratio_bp"`
+	UsedUsd float64 `json:"used_usd"`
+}
+
+// SubscriptionReportCreditUsage 授信使用率（**推断**口径）：分母 = Σgranted_amount（已含 proration 折算，禁止 再乘）；分子 = 分母 − Σunused_amount（收口快照）。只统计**已收口**周期—— 未收口周期的 unused 恒 0，计入会假报 100%。与用量明细无归因关系。
+type SubscriptionReportCreditUsage struct {
+	GrantedUsd float64                        `json:"granted_usd"`
+	Plans      []SubscriptionReportCreditPlan `json:"plans"`
+
+	// RatioBp 万分数（10000 = 100%；分母 0 ⇒ 0）
+	RatioBp int     `json:"ratio_bp"`
+	UsedUsd float64 `json:"used_usd"`
+}
+
+// SubscriptionReportLifecycle 活跃 / 终止：状态计数是**当前**派生载体（`as_of = now`）；终止数与期初分母是 **近似**（历史按周期行与取消时间重建，保留期外事件不可审计）⇒ `approximate` 恒 true。
+type SubscriptionReportLifecycle struct {
+	Active int64 `json:"active"`
+
+	// Approximate 恒 true：终止率/期初分母是重建的近似值
+	Approximate bool  `json:"approximate"`
+	Canceled    int64 `json:"canceled"`
+
+	// ChurnBp 终止率万分数（分母 0 ⇒ 0）
+	ChurnBp int   `json:"churn_bp"`
+	Grace   int64 `json:"grace"`
+
+	// OpeningBase 期初分母（近似：`from` 时刻在期内的 distinct 订阅数）
+	OpeningBase int64 `json:"opening_base"`
+	Pending     int64 `json:"pending"`
+
+	// Terminated 窗口内终止数（近似：取消时间 ∪ expired 终态的期末，两条口径不保证互斥）
+	Terminated int64 `json:"terminated"`
+}
+
+// SubscriptionReportMRR MRR（时点量）：`status ∈ {active,grace}` 的订阅取当前**未收口周期价** （`subscription_cycles.price`，缺失回退 `subscriptions.price`），按周期条款 归一成月；整数换算（mrrX10000 + 大整数）在服务层，SQL 不做乘除。
+type SubscriptionReportMRR struct {
+	Plans    []SubscriptionReportMRRPlan `json:"plans"`
+	TotalUsd float64                     `json:"total_usd"`
+}
+
+// SubscriptionReportMRRPlan defines model for SubscriptionReportMRRPlan.
+type SubscriptionReportMRRPlan struct {
+	// Active 该套餐在期（active/grace）的订阅数
+	Active int64   `json:"active"`
+	MrrUsd float64 `json:"mrr_usd"`
+
+	// Name 套餐名（软删仍可读；套餐行缺失 = #<id>）
+	Name   string `json:"name"`
+	PlanId int64  `json:"plan_id"`
+}
+
+// SubscriptionReportPlanShare 套餐分布的一段（窗口内 `subscription_cycles` 的 `period_end` 落在窗口内的行）。
+type SubscriptionReportPlanShare struct {
+	Cycles int64 `json:"cycles"`
+
+	// GrantedUsd 窗口内该套餐发放额之和
+	GrantedUsd float64 `json:"granted_usd"`
+
+	// Name 套餐名（软删仍可读；行缺失 = #<id>）
+	Name   string `json:"name"`
+	PlanId int64  `json:"plan_id"`
+}
+
+// SubscriptionReportUpgradeGroup 升级组：`granted_usd` 与 `charged_usd` **必须分列**——两者不等是折算/折抵的 正常结果（设计 §12 口径诚实声明 ③）。
+type SubscriptionReportUpgradeGroup struct {
+	// ChargedUsd 本期实收（免单 = 0）
+	ChargedUsd float64 `json:"charged_usd"`
+
+	// CreditDiscountUsd 旧授信未用余额的抵扣
+	CreditDiscountUsd float64 `json:"credit_discount_usd"`
+
+	// GrantedUsd 本期发放额（已按 proration 折算）
+	GrantedUsd float64 `json:"granted_usd"`
+	UnusedUsd  float64 `json:"unused_usd"`
+}
+
+// SubscriptionReportWindow defines model for SubscriptionReportWindow.
+type SubscriptionReportWindow struct {
+	// From 生效下界（含）
+	From time.Time `json:"from"`
+
+	// MaxDays 本次判定使用的运行时上限（天）
+	MaxDays int `json:"max_days"`
+
+	// To 生效上界（不含）
+	To time.Time `json:"to"`
+}
+
+// SubscriptionReportWindowError 窗口跨度超限的 400 体（**手写**，本仓唯一例外：需要在错误体里附加 `max_days` 供前端收敛选择器；`to <= from` 与非法 RFC3339 走通用 ErrorResponse）。
+type SubscriptionReportWindowError struct {
+	Error string `json:"error"`
+
+	// MaxDays 运行时上限（= subscription.report_max_days）
+	MaxDays int `json:"max_days"`
+}
+
 // SupplierBalance defines model for SupplierBalance.
 type SupplierBalance struct {
 	Available         int64      `json:"available"`
@@ -4871,6 +5031,15 @@ type GetSubscriptionPlansParams struct {
 	Search *string `form:"search,omitempty" json:"search,omitempty"`
 }
 
+// GetSubscriptionReportsParams defines parameters for GetSubscriptionReports.
+type GetSubscriptionReportsParams struct {
+	// From 窗口下界（含，RFC3339）；缺省 = to − min(30d, max_days)
+	From *time.Time `form:"from,omitempty" json:"from,omitempty"`
+
+	// To 窗口上界（不含，RFC3339）；缺省 = now；允许未来时刻
+	To *time.Time `form:"to,omitempty" json:"to,omitempty"`
+}
+
 // GetSubscriptionsParams defines parameters for GetSubscriptions.
 type GetSubscriptionsParams struct {
 	Page     *int `form:"page,omitempty" json:"page,omitempty"`
@@ -5516,6 +5685,9 @@ type ServerInterface interface {
 	// 改套餐（整体替换可变列；软删行不许改 ⇒ 400；name 冲突 ⇒ 409）
 	// (PUT /subscription-plans/{id})
 	PutSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64)
+	// 订阅运营报表（platform_admin）：六组口径一图直出——现金流 / MRR / 套餐分布 / 授信使用率 / 未用·吊销·折抵 / 活跃·终止
+	// (GET /subscription-reports)
+	GetSubscriptionReports(w http.ResponseWriter, r *http.Request, params GetSubscriptionReportsParams)
 	// 订阅列表（用户/状态/创建时间窗；total 与行集同条件）
 	// (GET /subscriptions)
 	GetSubscriptions(w http.ResponseWriter, r *http.Request, params GetSubscriptionsParams)
@@ -6287,6 +6459,12 @@ func (_ Unimplemented) GetSubscriptionPlan(w http.ResponseWriter, r *http.Reques
 // 改套餐（整体替换可变列；软删行不许改 ⇒ 400；name 冲突 ⇒ 409）
 // (PUT /subscription-plans/{id})
 func (_ Unimplemented) PutSubscriptionPlan(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 订阅运营报表（platform_admin）：六组口径一图直出——现金流 / MRR / 套餐分布 / 授信使用率 / 未用·吊销·折抵 / 活跃·终止
+// (GET /subscription-reports)
+func (_ Unimplemented) GetSubscriptionReports(w http.ResponseWriter, r *http.Request, params GetSubscriptionReportsParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -10186,6 +10364,41 @@ func (siw *ServerInterfaceWrapper) PutSubscriptionPlan(w http.ResponseWriter, r 
 	handler.ServeHTTP(w, r)
 }
 
+// GetSubscriptionReports operation middleware
+func (siw *ServerInterfaceWrapper) GetSubscriptionReports(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetSubscriptionReportsParams
+
+	// ------------- Optional query parameter "from" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "from", r.URL.Query(), &params.From)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "from", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "to" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "to", r.URL.Query(), &params.To)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "to", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetSubscriptionReports(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetSubscriptions operation middleware
 func (siw *ServerInterfaceWrapper) GetSubscriptions(w http.ResponseWriter, r *http.Request) {
 
@@ -11834,6 +12047,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Put(options.BaseURL+"/subscription-plans/{id}", wrapper.PutSubscriptionPlan)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/subscription-reports", wrapper.GetSubscriptionReports)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/subscriptions", wrapper.GetSubscriptions)

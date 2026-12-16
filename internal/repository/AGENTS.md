@@ -725,3 +725,37 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   只命中 pending、`closed` 是终态）由 `internal/service` 的
   `TestSweepTerminationClosesPendingOrders_PG` 从使用面钉住（四条终止路径 + 用户订单列表
   + 付款回调 fail+closed）。
+
+## 订阅运营报表读面 + 事件保留期清理（spec `subscription-reports` 切片 F）
+
+- **入口**：`SubscriptionReportFacts(ctx, from, to)`（`subscription_report_repo.go`）一次装配
+  七段只读事实；SQL 文本**全部**在 `subscription_report_sql.go`（唯一文本，改谓词只改那里）。
+  服务层唯一消费者是 `service.GetSubscriptionReport`（窗口判定在服务层，repo 不取 now、
+  不夹窗口）。七段 = 现金流（`orders` 日桶）/ MRR（未收口周期价优先）/ 套餐分布 /
+  授信使用率（只算已收口）/ 收口原因 / 状态计数 / 终止+期初分母。
+- **只读运营表（K15/A15 的第四条）**：只碰 `orders` / `subscriptions` /
+  `subscription_cycles` / `subscription_plans`（仅名称列）；**不读用量明细、不读聚合桶、
+  不写任何表**。两个新文件已登记进 `pg_stats_org_buckets_internal_test.go` 的扫描面与
+  「必须覆盖」清单（`TestPGSubscriptionReportNoUsageLogs` 同时断言登记与洁净）——
+  **新增/改名报表文件必须同步登记**，否则 K15 的门禁对它静默失效。
+- **四段窗口谓词是半开区间**（`period_end ∈ [from, to)`）：`from` 侧含、`to` 侧不含。
+  期初分母是 `period_start <= from AND from < period_end`（`period_end == from` **不算**
+  覆盖）——两条边界都有真库用例（`TestPGSubscriptionReportWindowBoundaries`）。
+- **MRR 的价**：`LEFT JOIN LATERAL` 取该订阅**未收口周期**的 `price`（`settled_at IS NULL`，
+  `ORDER BY cycle_index DESC, segment DESC LIMIT 1` 只是脏数据兜底），缺失回退
+  `subscriptions.price`。整数换算（`mrrX10000` + `math/big.Int`）在 service，SQL 不做乘除。
+- **授信使用率只统计已收口周期**（`settled_at IS NOT NULL`）：未收口周期的 `unused_amount`
+  恒为 0，计入会把使用率假报成 100%（spec §5 的硬口径）。
+- **无新索引/迁移**：`orders (kind,status,created_at)` 与 `subscription_cycles
+  (plan_id,period_end)` 都是 0023 已建的；`period_end` 单列没有索引 ⇒ 两段窗口查询是
+  「周期表当日量级」的扫描。**>2s（365 天窗口）即停下来报告**（spec §11：加索引需要新迁移
+  slice）。实测（48 行夹具）毫秒级；量级结论写在实现报告里。
+- **套餐名软删可读**：`LEFT JOIN subscription_plans` **不过滤** `deleted_at`；行缺失时
+  service 回填 `#<id>`（repo 只给空串）。
+- **事件保留期清理**：`PruneSubscriptionEvents(ctx, cutoff, batch)`（`subscription_repo.go`）
+  是唯一语句——删 `created_at < cutoff` 的**最老 N 行**（`ORDER BY id LIMIT $2`，缺省 500 /
+  硬上限 5000），走 0023 的 `subscription_events_created_at`。**只删事件**（账本表永不按
+  保留期删）；返回 `batch` 即「还没删完」，下一轮继续。
+- **PG 用例**：`pg_subscription_report_test.go` 的 `TestPGSubscriptionReportFacts`（七段口径 +
+  空数据）/ `...WindowBoundaries`（半开区间四端 + 期初分母两侧严格）/ `...PruneEvents`
+  （保留期内不删、有界批、账本不动）/ `...NoUsageLogs`（A15）。

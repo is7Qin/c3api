@@ -365,6 +365,10 @@ var allowedServiceMethods = []string{
 	"DeleteSubscriptionPlan",
 	"GetSubscription",
 	"GetSubscriptionPlan",
+	// GetSubscriptionReport 是订阅**运营报表**的唯一读入口（spec subscription-reports
+	// §4.2）：纯只读（七段 SELECT，无写库路径），登记在此表是为了让方法面变更仍然
+	// 「有意为之」——本切片新增的唯一导出方法。
+	"GetSubscriptionReport",
 	"GetUserActiveSubscription",
 	"GrantSubscriptionCycle",
 	"ListAvailableSubscriptionPlans",

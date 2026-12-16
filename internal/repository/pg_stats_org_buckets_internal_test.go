@@ -137,8 +137,8 @@ var statsSurfaceUsageLogsGate = map[string]string{
 	"internal/repository/stat_ttft_exact.go": "exempt: exact TTFT (KindTTFTExact) P1-P4 contract reads detail rows by design",
 }
 
-// statsSurfaceGateFiles 收集统计面**查询**文件：repository 的 stat_* + org 报表 repo，
-// service 的 stat* + org 报表 service。
+// statsSurfaceGateFiles 收集统计面**查询**文件：repository 的 stat_* + org 报表 repo
+// + 订阅运营报表 repo/SQL，service 的 stat* + org 报表 service + 订阅报表 service。
 func statsSurfaceGateFiles(t *testing.T, repoRoot string) []string {
 	t.Helper()
 	var out []string
@@ -156,8 +156,11 @@ func statsSurfaceGateFiles(t *testing.T, repoRoot string) []string {
 			}
 		}
 	}
-	collect("internal/repository", "stat_", "org_reports_repo.go")
-	collect("internal/service", "stat", "org_reports.go")
+	collect("internal/repository", "stat_", "org_reports_repo.go",
+		// 订阅运营报表（spec subscription-reports §4.1/§4.2）：只读运营表的六段口径，
+		// 同样**不得**触达用量明细（K15 / A15）。SQL 文本单独成文件，故两个都要登记。
+		"subscription_report_repo.go", "subscription_report_sql.go")
+	collect("internal/service", "stat", "org_reports.go", "subscription_report.go")
 	require.NotEmpty(t, out)
 	return out
 }
@@ -226,6 +229,11 @@ func TestStatsSurfacesIgnoreUsageLogs(t *testing.T) {
 		"internal/repository/org_reports_repo.go",
 		"internal/service/stat.go",
 		"internal/service/org_reports.go",
+		// 订阅运营报表（spec subscription-reports 切片 F）：三个文件一个都不能漏，
+		// 漏登记 = 该文件不在扫描面里，K15 的门禁对它静默失效。
+		"internal/repository/subscription_report_repo.go",
+		"internal/repository/subscription_report_sql.go",
+		"internal/service/subscription_report.go",
 	} {
 		require.Contains(t, files, must, "统计面门禁必须覆盖 %s", must)
 		_, exempted := statsSurfaceUsageLogsGate[must]

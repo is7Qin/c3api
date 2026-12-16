@@ -108,6 +108,10 @@ type Store interface {
 	// 订单的订阅四列（kind/subscription_id/cycle_index/segment）也只能 raw SQL 读
 	// ——ent 的 `toDomainOrder` 不认识它们（`SubscriptionOrderMeta`）。
 	SubscriptionStore
+	// SubscriptionReportStore 订阅运营报表读面（任务 spec `subscription-reports`
+	// §4.2）：七段只读事实，**不含**任何写方法。与 SubscriptionStore 分开是因为
+	// 报表与订阅写面没有共享语义（让 handler 的替身只需实现这一个方法）。
+	SubscriptionReportStore
 	// EmailCodeStore 不在复合面：验证码已迁 Redis（spec 2026-08-25-emailcode-
 	// redis-migration §2.2/§2.3），经 New 的 Deps.EmailCodeStore 独立注入，
 	// repository 实现已随 PG 验证码表卸载。

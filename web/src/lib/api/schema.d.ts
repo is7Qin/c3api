@@ -1538,6 +1538,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/subscription-reports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 订阅运营报表（platform_admin）：六组口径一图直出——现金流 / MRR / 套餐分布 / 授信使用率 / 未用·吊销·折抵 / 活跃·终止
+         * @description **只读运营表**（orders / subscriptions / subscription_cycles / subscription_plans 的名称列）：不读用量明细、不读聚合桶、无缓存、无后台任务（spec 切片 F）。
+         *     窗口 = 半开 `[from, to)`（UTC）。`from`/`to` 都是 RFC3339 且可缺省：`to` 缺省 = now，`from` 缺省 = `to − min(30d, max_days)`。`to` 必须**严格晚于** `from` （否则 400 通用 ErrorResponse），跨度上限 = 运行时 `subscription.report_max_days` （默认 365，Min 1）。
+         *     六组口径互相不可反推：① 现金流按**付款时点**的 UTC 日桶（年付会在付款月形成 尖峰，那是现金流的定义）；② MRR 是**时点量**（`status ∈ {active,grace}` 的当前 未收口周期价归一，`as_of = now`，与窗口 `to` 独立）；③ 套餐分布按周期行的 `period_end` 窗口；④ 授信使用率是**推断**（Σgranted − Σunused，只统计**已收口** 周期——未收口周期的 unused 恒 0，计入会假报 100%）；⑤ 未用/吊销/升级折抵按 `close_reason` 分组，升级组的 granted 与 charged **分列**（两者不等是折算/折抵的 正常结果）；⑥ 活跃/终止：状态计数是当前派生载体，终止数与期初分母是**近似** （`approximate: true`，见 disclaimer 第 4 条）。
+         *     `disclaimer` 恒 4 条（口径诚实声明，服务端文案；前端原样渲染）。 管理端点**不因 subscription.enabled=false 返回 404**（运营保留能力；前端隐藏入口）。
+         */
+        get: operations["GetSubscriptionReports"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/subscriptions": {
         parameters: {
             query?: never;
@@ -8653,6 +8676,168 @@ export interface components {
             /** Format: date-time */
             created_at: string;
         };
+        /** @description 订阅运营报表（spec `subscription-reports` §4.1；设计 v14 §12）。六组口径的 金额都是 USD `number`（handler 从内部单位换算），比例是万分数 `int`。 数组字段**恒为数组**（空数据 = `[]`，不是 null）。 */
+        SubscriptionReport: {
+            window: components["schemas"]["SubscriptionReportWindow"];
+            /**
+             * Format: date-time
+             * @description MRR 与生命周期计数的时点（恒 now；与窗口 `to` 独立）
+             */
+            as_of: string;
+            cash_flow: components["schemas"]["SubscriptionReportCashFlow"];
+            mrr: components["schemas"]["SubscriptionReportMRR"];
+            /** @description 窗口内周期行按套餐聚合（含未收口周期；plan_id 升序） */
+            plan_distribution: components["schemas"]["SubscriptionReportPlanShare"][];
+            credit_usage: components["schemas"]["SubscriptionReportCreditUsage"];
+            close_reasons: components["schemas"]["SubscriptionReportCloseReasons"];
+            lifecycle: components["schemas"]["SubscriptionReportLifecycle"];
+            /** @description 口径诚实声明（顺序固定；服务端文案，前端原样渲染） */
+            disclaimer: string[];
+        };
+        /** @description 窗口跨度超限的 400 体（**手写**，本仓唯一例外：需要在错误体里附加 `max_days` 供前端收敛选择器；`to <= from` 与非法 RFC3339 走通用 ErrorResponse）。 */
+        SubscriptionReportWindowError: {
+            error: string;
+            /** @description 运行时上限（= subscription.report_max_days） */
+            max_days: number;
+        };
+        SubscriptionReportWindow: {
+            /**
+             * Format: date-time
+             * @description 生效下界（含）
+             */
+            from: string;
+            /**
+             * Format: date-time
+             * @description 生效上界（不含）
+             */
+            to: string;
+            /** @description 本次判定使用的运行时上限（天） */
+            max_days: number;
+        };
+        /** @description 现金流 = `orders(kind='subscription', status='paid')` 按**付款时点**的 UTC 日桶 求和（升级单同样是 paid 订单；免单直开没有订单 ⇒ 不进现金流）。 */
+        SubscriptionReportCashFlow: {
+            /** Format: double */
+            total_usd: number;
+            buckets: components["schemas"]["SubscriptionReportCashFlowBucket"][];
+        };
+        SubscriptionReportCashFlowBucket: {
+            /** @description UTC 日历日（YYYY-MM-DD） */
+            date: string;
+            /** Format: double */
+            amount_usd: number;
+        };
+        /** @description MRR（时点量）：`status ∈ {active,grace}` 的订阅取当前**未收口周期价** （`subscription_cycles.price`，缺失回退 `subscriptions.price`），按周期条款 归一成月；整数换算（mrrX10000 + 大整数）在服务层，SQL 不做乘除。 */
+        SubscriptionReportMRR: {
+            /** Format: double */
+            total_usd: number;
+            plans: components["schemas"]["SubscriptionReportMRRPlan"][];
+        };
+        SubscriptionReportMRRPlan: {
+            /** Format: int64 */
+            plan_id: number;
+            /** @description 套餐名（软删仍可读；套餐行缺失 = #<id>） */
+            name: string;
+            /** Format: double */
+            mrr_usd: number;
+            /**
+             * Format: int64
+             * @description 该套餐在期（active/grace）的订阅数
+             */
+            active: number;
+        };
+        /** @description 套餐分布的一段（窗口内 `subscription_cycles` 的 `period_end` 落在窗口内的行）。 */
+        SubscriptionReportPlanShare: {
+            /** Format: int64 */
+            plan_id: number;
+            /** @description 套餐名（软删仍可读；行缺失 = #<id>） */
+            name: string;
+            /** Format: int64 */
+            cycles: number;
+            /**
+             * Format: double
+             * @description 窗口内该套餐发放额之和
+             */
+            granted_usd: number;
+        };
+        /** @description 授信使用率（**推断**口径）：分母 = Σgranted_amount（已含 proration 折算，禁止 再乘）；分子 = 分母 − Σunused_amount（收口快照）。只统计**已收口**周期—— 未收口周期的 unused 恒 0，计入会假报 100%。与用量明细无归因关系。 */
+        SubscriptionReportCreditUsage: {
+            /** Format: double */
+            granted_usd: number;
+            /** Format: double */
+            used_usd: number;
+            /** @description 万分数（10000 = 100%；分母 0 ⇒ 0） */
+            ratio_bp: number;
+            plans: components["schemas"]["SubscriptionReportCreditPlan"][];
+        };
+        SubscriptionReportCreditPlan: {
+            /** Format: int64 */
+            plan_id: number;
+            /** @description 套餐名（软删仍可读；行缺失 = #<id>） */
+            name: string;
+            /** Format: double */
+            granted_usd: number;
+            /** Format: double */
+            used_usd: number;
+            ratio_bp: number;
+        };
+        /** @description 未用 / 吊销收回 / 升级折抵（窗口内已收口周期，按 `close_reason` 分组）。 三个原因**固定存在**（缺数据 = 零值）；新增原因是一次契约变更。 */
+        SubscriptionReportCloseReasons: {
+            expire: components["schemas"]["SubscriptionReportCloseGroup"];
+            revoke: components["schemas"]["SubscriptionReportCloseGroup"];
+            upgrade: components["schemas"]["SubscriptionReportUpgradeGroup"];
+        };
+        SubscriptionReportCloseGroup: {
+            /**
+             * Format: double
+             * @description 收口时未用完的授信
+             */
+            unused_usd: number;
+        };
+        /** @description 升级组：`granted_usd` 与 `charged_usd` **必须分列**——两者不等是折算/折抵的 正常结果（设计 §12 口径诚实声明 ③）。 */
+        SubscriptionReportUpgradeGroup: {
+            /** Format: double */
+            unused_usd: number;
+            /**
+             * Format: double
+             * @description 旧授信未用余额的抵扣
+             */
+            credit_discount_usd: number;
+            /**
+             * Format: double
+             * @description 本期实收（免单 = 0）
+             */
+            charged_usd: number;
+            /**
+             * Format: double
+             * @description 本期发放额（已按 proration 折算）
+             */
+            granted_usd: number;
+        };
+        /** @description 活跃 / 终止：状态计数是**当前**派生载体（`as_of = now`）；终止数与期初分母是 **近似**（历史按周期行与取消时间重建，保留期外事件不可审计）⇒ `approximate` 恒 true。 */
+        SubscriptionReportLifecycle: {
+            /** Format: int64 */
+            active: number;
+            /** Format: int64 */
+            grace: number;
+            /** Format: int64 */
+            pending: number;
+            /** Format: int64 */
+            canceled: number;
+            /**
+             * Format: int64
+             * @description 窗口内终止数（近似：取消时间 ∪ expired 终态的期末，两条口径不保证互斥）
+             */
+            terminated: number;
+            /**
+             * Format: int64
+             * @description 期初分母（近似：`from` 时刻在期内的 distinct 订阅数）
+             */
+            opening_base: number;
+            /** @description 终止率万分数（分母 0 ⇒ 0） */
+            churn_bp: number;
+            /** @description 恒 true：终止率/期初分母是重建的近似值 */
+            approximate: boolean;
+        };
         SubscriptionGrant: {
             /**
              * Format: int64
@@ -11737,6 +11922,41 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    GetSubscriptionReports: {
+        parameters: {
+            query?: {
+                /** @description 窗口下界（含，RFC3339）；缺省 = to − min(30d, max_days) */
+                from?: string;
+                /** @description 窗口上界（不含，RFC3339）；缺省 = now；允许未来时刻 */
+                to?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 六组口径 + 生效窗口 + as_of + disclaimer（金额 = USD number） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionReport"];
+                };
+            };
+            /** @description 窗口被拒。跨度超过 `subscription.report_max_days` 时是**唯一**的手写 400 体（`{"error":"subscription report window exceeds max days","max_days":N}`）； `to <= from` 与非法 RFC3339 走通用 ErrorResponse（无 max_days 字段）。 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionReportWindowError"];
+                };
             };
             default: components["responses"]["Error"];
         };

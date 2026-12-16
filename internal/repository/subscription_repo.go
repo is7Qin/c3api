@@ -1384,3 +1384,57 @@ func scanSingleCount(rows *entsql.Rows, what string) (int64, error) {
 	}
 	return n, nil
 }
+
+// --- 事件保留期清理（spec subscription-reports §4.3 / 设计 §12） ---
+
+// subscriptionEventsPruneBatchDefault 单批删除行数的缺省值（与 service 的 500 同源：
+// 「每轮有界」是保留期清理的关键不变量，批越大持锁/写放大越不可控）。
+const subscriptionEventsPruneBatchDefault = 500
+
+// subscriptionEventsPruneBatchMax 单批硬上限（防御：调用方传超大值时不得退化成
+// 「一条 DELETE 扫全表」——那是把低频维护变成一次长事务）。
+const subscriptionEventsPruneBatchMax = 5000
+
+// subscriptionEventsPruneSQL 保留期清理的唯一语句：删 `created_at < cutoff` 的
+// **最老** N 行。
+//
+// 为什么不是 `DELETE … WHERE created_at < $1`：无界删除在大表上是一条长事务，
+// 且一次删光后下一轮无活可做（失去「持续追上」的形态）。`ORDER BY id LIMIT $2`
+// 让每轮删除有界、可重放（下一轮继续删最老的），并且走
+// `subscription_events_created_at`（0023 已建）做范围扫 + 主键序。
+// 只删 `subscription_events`：订阅/周期/订单是账本，永不按保留期删除。
+const subscriptionEventsPruneSQL = `DELETE FROM public.subscription_events
+ WHERE id IN (SELECT e.id
+                FROM public.subscription_events e
+               WHERE e.created_at < $1
+               ORDER BY e.id
+               LIMIT $2)`
+
+// clampSubscriptionEventsPruneBatch 把批量夹到 (0, 5000]（<=0 ⇒ 500）。
+func clampSubscriptionEventsPruneBatch(batch int) int {
+	switch {
+	case batch <= 0:
+		return subscriptionEventsPruneBatchDefault
+	case batch > subscriptionEventsPruneBatchMax:
+		return subscriptionEventsPruneBatchMax
+	}
+	return batch
+}
+
+// PruneSubscriptionEvents 删除 `created_at < cutoff` 的**最多 batch 行**审计事件，
+// 返回实际删除行数（spec §4.3；调用方 = sweep 的低频 `pruneEvents` 动作）。
+//
+// 语义边界：
+//   - 只删 `subscription_events`（审计时间线）；账本表（订阅/周期/订单/授信）不受
+//     影响——「保留期外事件不可审计」是已声明的代价，不是数据丢失 bug。
+//   - 单批有界（默认 500、上限 5000）：返回 batch == 上限即表示「还没删完」，下一轮
+//     继续；返回 < batch 即表示保留期内已干净（调用方无需循环）。
+//   - 不取 now：cutoff 由 service 按 `subscription.events_retention_days` 算好传入
+//     （与「repo 不取 now」的既有纪律一致——业务判据在 service）。
+func (r *Repository) PruneSubscriptionEvents(ctx context.Context, cutoff time.Time, batch int) (int64, error) {
+	n, err := r.subExec(ctx, subscriptionEventsPruneSQL, cutoff.UTC(), clampSubscriptionEventsPruneBatch(batch))
+	if err != nil {
+		return 0, fmt.Errorf("prune subscription events: %w", err)
+	}
+	return n, nil
+}
