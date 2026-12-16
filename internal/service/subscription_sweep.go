@@ -83,6 +83,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -515,7 +516,7 @@ func (w *SubscriptionSweepWorker) SweepOnce(ctx context.Context, now time.Time) 
 			if ctx.Err() != nil {
 				return res, errors.Join(append(errs, ctx.Err())...)
 			}
-			outcome, renewErr := w.renewOne(ctx, id, now)
+			outcome, reminder, renewErr := w.renewOne(ctx, id, now)
 			switch {
 			case sweepIsGone(renewErr):
 			case renewErr != nil:
@@ -524,6 +525,10 @@ func (w *SubscriptionSweepWorker) SweepOnce(ctx context.Context, now time.Time) 
 				res.Failures++
 				errs = append(errs, fmt.Errorf("renew subscription %d: %w", id, renewErr))
 			default:
+				// 事务**已提交**（`renewErr == nil`）才把续费提醒交给邮件 worker：
+				// 事务内入队会留下「邮件发了、续费回滚了」的窗口。`reminder` 只在
+				// 「新建 pending 单」那一轮非 nil ⇒ 每周期至多一封（E3-3/E3-4）。
+				w.enqueueRenewalMail(ctx, id, reminder)
 				switch outcome {
 				case sweepRenewed:
 					res.Renewed++
@@ -875,12 +880,46 @@ const (
 	sweepRenewExpired
 )
 
+// renewalFailedMail 待入队的「续费失败/宽限」提醒载荷（E3，设计 §7.5 的邮件提醒）。
+//
+// 它**不是** `MailSendTask`：收件人（`users.email`）在**事务提交之后**才解析——
+// 事务里只做续费本身要做的读写，不为了一封提醒邮件多一次用户读取（也避免在持订阅
+// 行锁时打开第二条读路径）。`SweepOnce` 拿到非 nil 的载荷后走
+// `enqueueRenewalMail` 补齐 `To` 并入队。
+//
+// **只在 `renewWithBalanceTx` 的 newOrder 分支产生**（新建 pending 单那一次）：复用
+// 同一张 pending 单的后续 tick 不再命中，这就是「每周期至多一封、幂等」的全部来源。
+type renewalFailedMail struct {
+	userID    int64
+	planName  string
+	periodEnd time.Time
+	graceDays int
+	amount    int64
+}
+
+// renewalMailPeriodEndLayout 提醒邮件 `{{period_end}}` 的格式。
+//
+// RFC3339 **带时区偏移**：仓库没有既有的邮件日期格式先例（spec §11），而 `2006-01-02`
+// 这类日期格式在跨时区锚点下会串日。偏移由订阅锚点时区（`subLocation()`）决定，
+// 见 `enqueueRenewalMail`；worker 侧只做字符串替换，不再推导时区。
+const renewalMailPeriodEndLayout = time.RFC3339
+
 // renewOne 在一个订阅事务里执行动作 B（顺序照 spec §1.5 钉死：先判 lag，再进
 // paid 单 / 扣款 / grace 三分支）。
-func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now time.Time) (sweepRenewOutcome, error) {
+//
+// 第三个返回值是**任务 B 的提醒邮件载荷**（E3）：只有「余额不足且**新建** pending 单」
+// 那一轮才是非 nil（复用 pending / 余额足 / 免单 / 已付单补发都返回 nil）。调用方
+// `SweepOnce` 在**事务提交成功后**（`err == nil`）才入队——事务里入队等于把「邮件已
+// 发出、续费却回滚」变成可能。
+//
+// 每次尝试（重试）都重置载荷：`withSubscriptionWriteRetry` 会重跑整个闭包，上一次
+// 尝试攒下的载荷不能带进重试（否则一单失败可能带出两封提醒）。
+func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now time.Time) (sweepRenewOutcome, *renewalFailedMail, error) {
 	outcome := sweepRenewNone
+	var mail *renewalFailedMail
 	err := w.subTx(ctx, func(tx repository.TxStore) error {
 		outcome = sweepRenewNone
+		mail = nil
 		sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
 		if err != nil {
 			return err
@@ -927,6 +966,7 @@ func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now
 			return err
 		}
 		if paid != nil {
+			// 钱已经收了：这是补发，不是续费失败 ⇒ 不带提醒邮件。
 			outcome, err = w.renewFromPaidOrderTx(ctx, tx, sub, next, paid, now)
 			return err
 		}
@@ -936,10 +976,11 @@ func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now
 		}
 		// ④ 尝试续费：admin 免单，purchase 走余额条件扣款。
 		if sub.Source == domain.SubscriptionSourceAdmin {
+			// 免单续发不存在「余额不足」⇒ 不带提醒邮件。
 			outcome, err = w.renewFreeTx(ctx, tx, sub, next, now)
 			return err
 		}
-		outcome, err = w.renewWithBalanceTx(ctx, tx, sub, next, now)
+		outcome, mail, err = w.renewWithBalanceTx(ctx, tx, sub, next, now)
 		return err
 	})
 	// 0024 的槽级唯一冲突（见 `errPendingSlotConflict`）在这里翻译成可预期失败：
@@ -953,9 +994,100 @@ func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now
 		w.warn("subscription sweep: renewal order blocked by another pending order on the slot",
 			logx.String("lane", "renew"), logx.Int64("subscription_id", subID),
 			logx.String("reason", "pending_slot_conflict"), logx.Error(err))
-		return sweepRenewNone, nil
+		return sweepRenewNone, nil, nil
 	}
-	return outcome, err
+	return outcome, mail, err
+}
+
+// enqueueRenewalMail 把「续费失败/宽限」提醒交给邮件 worker（E3，设计 §7.5 的邮件
+// 提醒）。调用点只有一个：`SweepOnce` 动作 B 的 **`err == nil`** 分支，即续费事务
+// **提交之后**。
+//
+// # 幂等
+//
+// 幂等来自上游：`reminder` 只在 `renewWithBalanceTx` 的 **newOrder 分支**（本次真的
+// 新建了 pending 续费单）非 nil。复用同一张 pending 单的后续 tick、余额足、免单、
+// 已付单补发、事务失败一律是 nil ⇒ 每周期至多一封，重跑/多实例不会重复发。
+//
+// # 失败面一律静默跳过（不计 `Failures`）
+//
+//   - 未装配 `MailEnqueue`（降级构造 / 测试替身）⇒ Debug；
+//   - 邮件通道未配置完整（`enabled && host && from && port`，即
+//     `settingssnap.MailConfig().ok == false`）⇒ Debug。**不能只判 mail.enabled**：
+//     只开开关不填 SMTP 时 worker 侧 `deliver` 会退化成 `ErrMailNotConfigured`，
+//     于是每个续费失败都白占一次队列表位与三次重试；
+//   - 用户没有邮箱或用户行读不到 ⇒ Debug（`GetUser` 真实错误是 Warn）；
+//   - `Enqueue` 返回错误 ⇒ Warn（**不回滚续费**：钱/周期已经提交，邮件只是投递面）。
+//
+// 这些都不进 `res.Failures`：邮件是投递面，不是续费的前置。把「运营没配 SMTP」变成
+// `/ops` 的健康告警会让真正的续费故障被淹没（与 `errRenewalPriceSkipped` 同口径）。
+//
+// # 队列满 = 至多一封
+//
+// `MailWorker.Enqueue` 在队列满时返回 `ErrMailQueueFull` 并丢任务（auth 车道 cap 256、
+// 严格优先，续费提醒排在验证码之后 ⇒ 200 封/轮会排在验证码前，spec §1 已接受并登记）。
+// 这里**不重试、不补发**：丢了就是丢了，下一个周期会有新的一封。要「必达」得加新
+// 车道与重试策略——那是另一个切片（spec §11）。
+//
+// # 隐私
+//
+// 日志只有 `lane` / `mail` / `subscription_id` / `reason`（+ 错误对象）：**不落邮箱、
+// 不落正文、不落模板变量**。`mailer_worker_privacy_test.go` 是 worker 侧的先例，
+// sweep 侧的形状门在 `subscription_sweep_test.go`
+// （`TestSubscriptionSweepMailPrivacyShape`）。
+func (w *SubscriptionSweepWorker) enqueueRenewalMail(ctx context.Context, subID int64, reminder *renewalFailedMail) {
+	if reminder == nil || w == nil || w.svc == nil {
+		return
+	}
+	svc := w.svc
+	// Debug 是**预期内**的跳过（没配邮件 / 没邮箱），Warn 只留给真实错误。
+	skipDebug := func(reason string) {
+		if !w.log.DebugEnabled() {
+			return
+		}
+		w.log.Debug("subscription sweep: renewal reminder skipped",
+			logx.String("lane", "renew"), logx.String("mail", "skipped"),
+			logx.Int64("subscription_id", subID), logx.String("reason", reason))
+	}
+	if svc.mailEnqueue == nil {
+		skipDebug("mail_not_configured")
+		return
+	}
+	if _, _, _, _, _, _, ok := svc.mailConfig(); !ok {
+		skipDebug("mail_not_configured")
+		return
+	}
+	user, err := svc.store.GetUser(ctx, reminder.userID)
+	if err != nil {
+		w.warn("subscription sweep: renewal reminder skipped (load user failed)",
+			logx.String("lane", "renew"), logx.String("mail", "skipped"),
+			logx.Int64("subscription_id", subID), logx.String("reason", "user_lookup_failed"),
+			logx.Error(err))
+		return
+	}
+	if user == nil || user.Email == "" {
+		skipDebug("user_email_missing")
+		return
+	}
+	task := MailSendTask{
+		To:           user.Email,
+		Purpose:      domain.EmailTemplateSubscriptionRenewalFailed,
+		PlanName:     reminder.planName,
+		PeriodEnd:    reminder.periodEnd.In(svc.subLocation()).Format(renewalMailPeriodEndLayout),
+		GraceDays:    reminder.graceDays,
+		AmountMillis: reminder.amount,
+	}
+	if err := svc.mailEnqueue.Enqueue(task); err != nil {
+		// 队列满（`ErrMailQueueFull`）是既定语义：丢弃、不补发、不回滚续费。
+		w.warn("subscription sweep: renewal reminder enqueue failed",
+			logx.String("lane", "renew"), logx.String("mail", "skipped"),
+			logx.Int64("subscription_id", subID), logx.String("reason", "enqueue_failed"),
+			logx.Error(err))
+		return
+	}
+	w.log.Info("subscription sweep: renewal reminder enqueued",
+		logx.String("lane", "renew"), logx.String("mail", "enqueued"),
+		logx.Int64("subscription_id", subID))
 }
 
 // sweepRenewalCandidate 动作 B 的事务内复核（与 repository 的候选谓词同义）。
@@ -1044,23 +1176,39 @@ func (w *SubscriptionSweepWorker) renewFromPaidOrderTx(ctx context.Context, tx r
 // 最终价 `<= 0` ⇒ 返回 `errRenewalPriceSkipped`（**不是** `ErrInternal`）：跳过本轮、
 // 不计失败。判据落在最终价上而不是 `sub.Price` 上，是因为「有没有可收的钱」只由最终价
 // 决定。
-func (w *SubscriptionSweepWorker) renewalPrice(ctx context.Context, sub *domain.Subscription) (int64, error) {
+//
+// 第二个返回值是续费提醒邮件用的**套餐显示名**（E3）：它和价格出自**同一次**
+// `GetPlan`——`{{plan_name}}` 需要套餐名，但为了一封提醒邮件再查一次目录是不必要的
+// 往返（spec §4.2「不新增查询」）。plan 行软删/缺失 ⇒ `#<plan_id>`（见
+// `renewalPlanName`）。
+func (w *SubscriptionSweepWorker) renewalPrice(ctx context.Context, sub *domain.Subscription) (int64, string, error) {
 	price := sub.Price
 	plan, err := w.svc.store.GetPlan(ctx, sub.PlanID)
 	if err != nil {
 		if !sweepIsGone(err) {
-			return 0, err
+			return 0, "", err
 		}
 		// 套餐行已消失（历史脏数据）：用成交锁定价继续续费，绝不让续费因为目录缺失
 		// 而每 tick 失败（那会让整个自动续费面停摆）。
+		plan = nil
 	} else if plan.RenewAtCurrentPrice && plan.DeletedAt == nil {
 		price = plan.Price
 	}
 	if price <= 0 {
-		return 0, fmt.Errorf("%w: subscription %d plan %d price=%d",
+		return 0, "", fmt.Errorf("%w: subscription %d plan %d price=%d",
 			errRenewalPriceSkipped, sub.ID, sub.PlanID, price)
 	}
-	return price, nil
+	return price, renewalPlanName(plan, sub.PlanID), nil
+}
+
+// renewalPlanName 续费提醒模板的 `{{plan_name}}`：套餐行存在**且未软删**才用它的
+// 名字，否则回落 `#<plan_id>`（软删目录不参与命名，与 D6 对价格的处理同一口径；
+// 这里只做投影，不查库）。
+func renewalPlanName(plan *domain.SubscriptionPlan, planID int64) string {
+	if plan == nil || plan.DeletedAt != nil || plan.Name == "" {
+		return "#" + strconv.FormatInt(planID, 10)
+	}
+	return plan.Name
 }
 
 // errRenewalPriceSkipped 续费最终价 <= 0 ⇒ 本轮**跳过**续费尝试（不是故障）。
@@ -1121,7 +1269,12 @@ func (w *SubscriptionSweepWorker) renewFreeTx(ctx context.Context, tx repository
 //
 // 锁序（设计 §7.3/§7.5）：**先收口**（cycles→temp）**再扣款**（users），最后才
 // INSERT 新周期/新授信行（新行不构成反向锁）。
-func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int, now time.Time) (sweepRenewOutcome, error) {
+//
+// 第三个返回值是续费提醒的载荷（E3）：**只有「余额不足且本次新建 pending 单」**才非
+// nil（复用 pending 的 tick 返回 nil——否则宽限期每个 tick 都发一封）。载荷在事务里
+// 只做纯数据装配（plan 名与价格同源、period_end 是原始时刻），收件人由调用方在提交后
+// 解析。
+func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int, now time.Time) (sweepRenewOutcome, *renewalFailedMail, error) {
 	// ① 折算预判（评审 A 的 F3）：`issueTx` 在 `bp < 100` 或折算后为 0 时**不建**周期
 	// 行——若先扣款再判，就是「收了钱、这一期什么都没有」（宽限尾段最容易命中：例如
 	// 30 天套餐只剩 3 小时）。因此在取单/建单/扣款之前用**同一份** domain 判据
@@ -1132,15 +1285,17 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 	// `renewOne` 的 lag 判据同源，纯函数、无 DB）。
 	nextBoundary, err := w.svc.nextBoundary(sub)
 	if err != nil {
-		return sweepRenewNone, err
+		return sweepRenewNone, nil, err
 	}
 	bp := domain.ProrationBP(sub.PeriodEnd, nextBoundary, now, w.svc.subscriptionTolerance())
 	if domain.ShouldSkipCycle(bp, sub.Allowance) {
-		return w.skipProratedCycleTx(ctx, tx, sub, next, bp, now)
+		outcome, err := w.skipProratedCycleTx(ctx, tx, sub, next, bp, now)
+		return outcome, nil, err
 	}
 	// ② 续费价（D6）。最终价 <= 0 ⇒ 本轮跳过（评审 B 的 Low 1）：不建单、不扣款、
 	// 不写 `renewal_failed`、不计 Failures。这段每个 tick 都会走到 ⇒ 只记 Debug。
-	price, err := w.renewalPrice(ctx, sub)
+	// 套餐显示名与价格同源（同一个 `GetPlan` 的返回值）⇒ 提醒邮件不需要第二次查询。
+	price, planName, err := w.renewalPrice(ctx, sub)
 	if err != nil {
 		if errors.Is(err, errRenewalPriceSkipped) {
 			// 每 tick 都会走到这段 ⇒ 只记 Debug（字段构造由 DebugEnabled 短路；
@@ -1150,21 +1305,21 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 					logx.String("lane", "renew"), logx.Int64("subscription_id", sub.ID),
 					logx.Int64("plan_id", sub.PlanID), logx.Int64("locked_price_units", sub.Price))
 			}
-			return sweepRenewNone, nil
+			return sweepRenewNone, nil, nil
 		}
-		return sweepRenewNone, err
+		return sweepRenewNone, nil, err
 	}
 	// 先看有没有既存 pending 单：有则**以其金额为准**复用（不重算价格，F11）。
 	// 只复用**本用户**的单（`user_id` 是授权边界：别人的未决单不构成扣本用户余额的授权）。
 	ord, err := tx.GetPendingOrderForSlot(ctx, sub.ID, sub.UserID, next, 0)
 	if err != nil {
-		return sweepRenewNone, err
+		return sweepRenewNone, nil, err
 	}
 	newOrder := false
 	if ord == nil {
 		outTradeNo, err := randomOrderNo(now)
 		if err != nil {
-			return sweepRenewNone, fmt.Errorf("%w: generate out_trade_no: %w", domain.ErrInternal, err)
+			return sweepRenewNone, nil, fmt.Errorf("%w: generate out_trade_no: %w", domain.ErrInternal, err)
 		}
 		ttl := w.svc.settingIntOr(domain.SettingOrderTTLMinutes, 30)
 		if ttl <= 0 {
@@ -1194,7 +1349,7 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 			// `renewOne` 在**事务外**翻译成 Warn + 本轮无事可做（见那里的注释）。
 			// `pendingSlotConflictErr` **只**把 23505 打成哨兵：外键/其它 conflict 是真实
 			// 失败，必须原样交出去计入 `Failures`（评审 B 的 L8）。
-			return sweepRenewNone, pendingSlotConflictErr(sub.ID, next, err)
+			return sweepRenewNone, nil, pendingSlotConflictErr(sub.ID, next, err)
 		}
 		newOrder = true
 	}
@@ -1207,15 +1362,15 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 				logx.String("lane", "renew"), logx.Int64("subscription_id", sub.ID),
 				logx.Int64("order_id", ord.ID))
 		}
-		return sweepRenewNone, nil
+		return sweepRenewNone, nil, nil
 	}
 	// 收口上一期（锁序第一步）——扣款之前必须完成（设计 §7.5 第 3 条）。
 	if err := w.closeRenewalCycleTx(ctx, tx, sub); err != nil {
-		return sweepRenewNone, err
+		return sweepRenewNone, nil, err
 	}
 	balanceAfter, ok, err := tx.DebitUserBalanceIfEnough(ctx, sub.UserID, amount)
 	if err != nil {
-		return sweepRenewNone, err
+		return sweepRenewNone, nil, err
 	}
 	if !ok {
 		// 余额不足：订单留 pending（用户可用外部渠道支付），状态按派生规则落
@@ -1223,7 +1378,7 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 		before := sub.Status
 		after, err := w.svc.recomputeStatusTx(ctx, tx, sub, now)
 		if err != nil {
-			return sweepRenewNone, err
+			return sweepRenewNone, nil, err
 		}
 		// 终态收口必须留 `expired` 事件（评审 A 的 F2：F 的终止率只读事件表，缺了它
 		// 「因余额不足而终止」在报表里等于没发生）。判据是**写前/写后**状态，不是派生
@@ -1236,9 +1391,10 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 					"reason": "insufficient_balance", "order_id": ord.ID,
 					"amount_units": amount,
 				}); err != nil {
-				return sweepRenewNone, err
+				return sweepRenewNone, nil, err
 			}
 		}
+		var reminder *renewalFailedMail
 		if newOrder {
 			// `renewal_failed` **只在新建 pending 单时写一次**：复用单的每个 tick 都写
 			// 会让事件表被宽限期放大成噪音（spec §1.5）。
@@ -1248,23 +1404,35 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 					"reason": "insufficient_balance", "order_id": ord.ID,
 					"amount_units": amount,
 				}); err != nil {
-				return sweepRenewNone, err
+				return sweepRenewNone, nil, err
+			}
+			// 提醒邮件与 `renewal_failed` 事件**同一判据**（新建 pending 单那一次）：
+			// 复用同一张单的后续 tick 既不写事件也不发信，两者不会各自漂移。
+			// 收件人留到事务提交后解析（见 `renewalFailedMail` 的注释）。
+			reminder = &renewalFailedMail{
+				userID:    sub.UserID,
+				planName:  planName,
+				periodEnd: sub.PeriodEnd,
+				graceDays: sub.GraceDays,
+				amount:    amount,
 			}
 		}
-		return sweepInsufficient, nil
+		return sweepInsufficient, reminder, nil
 	}
 	// 成功：置 paid + 余额流水 + 发放（订单回填与结局事件在 `issueRenewalTx` 里）。
 	if err := tx.MarkOrderPaidNoCode(ctx, ord.ID, "", nil); err != nil {
-		return sweepRenewNone, err
+		return sweepRenewNone, nil, err
 	}
 	note := fmt.Sprintf("subscription #%d renewal", sub.ID)
 	if err := tx.CreateBalanceLog(ctx, &domain.BalanceLog{
 		UserID: sub.UserID, Amount: -amount, BalanceAfter: balanceAfter,
 		Source: domain.BalanceSourceSubscriptionCharge, OperatorID: 0, Note: &note,
 	}); err != nil {
-		return sweepRenewNone, err
+		return sweepRenewNone, nil, err
 	}
-	return w.issueRenewalTx(ctx, tx, sub, next, ord, "balance", renewalIssueAudit, now)
+	outcome, err := w.issueRenewalTx(ctx, tx, sub, next, ord, "balance", renewalIssueAudit, now)
+	// 成功续费不发「失败」提醒（载荷保持 nil）。
+	return outcome, nil, err
 }
 
 // ---------- 续费/发放的共享原语（评审 B 的 Low 3：三段收口/发放重复） ----------
