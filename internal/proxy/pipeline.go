@@ -406,22 +406,24 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			p.observeUpstreamReject(reqID, format, st.routeFormat,
 				sel.AccountID, sel.TemplateID, upstreamKeyOf(sel), attempt.Lane, code, body, respBody)
 		}
-		p.observeDispatchFailure(callCtx, dispatch, code)
+		// 只走一次 SDK 判据；观测用副本投影终态，不反向影响重试和分类。
+		failure := retryOutcomeForAttempt(attempt, code, callErr, callCtx)
+		p.observeDispatchFailure(dispatch, failure, st.hardContinuation)
 		openDispatch = nil
 		lastCode, lastErr, lastHdr, lastBody, lastOrdinal = code, callErr, hdr, respBody, attempt.Ordinal
 		var terminate bool
-		lastErrMsg, terminate = p.classifyFailoverAttempt(w, r, format, reqID, groupID, start, reqModel, mapped, sel, attempt, code, respBody, hdr, callErr, st, sink)
+		lastErrMsg, terminate = p.classifyFailoverAttempt(w, r, format, reqID, groupID, start, reqModel, mapped, sel, failure, respBody, hdr, callErr, st, sink)
 		// attempt_logs 写点（唯一）：classify 之后、terminate 之前——这样落库的
 		// error_message 就是 classify 写进 err_logs/耗尽行的同一条文本（单一来源），
 		// 而终止分支（取消/fatal/4xx）也照样留下尝试明细。
-		p.recordFailedDispatch(attempt, reqID, format, code, dispatchClientCancel(callCtx, code), callErr, lastErrMsg, latency, upstreamKeyOf(sel))
+		p.recordFailedDispatch(callCtx, failure, reqID, format, callErr, lastErrMsg, latency, upstreamKeyOf(sel))
 		if terminate {
 			return
 		}
 		// plan-aware retry gating: committed/ambiguous/client-cancel/hard-continuation
 		// do not migrate. The typed retry matrix consumes the canonical attempt
 		// identity; without a plan there is no failover lane at all.
-		if !p.shouldRetryWithPlan(r.Context(), code, callErr, attempt, st.hardContinuation) {
+		if !p.shouldRetryWithPlan(r.Context(), failure, st.hardContinuation) {
 			sel.HandleOrDetached().Release()
 			break
 		}
@@ -471,11 +473,12 @@ func (p *Proxy) failoverPrecheckPrice(w http.ResponseWriter, r *http.Request, fo
 // Classify/MarkResult 后 terminate。返回最后的错误文本与是否终止（terminate=true
 // 调用方直接 return）。错误分类/冷却/日志字段/时机逐字一致。
 //
-// attempt 是本跳的计划尝试身份：唯一用途是给 err_logs 的 attempt_ordinal 填值
+// failure 带本跳计划身份和 SDK 判定，Ordinal 给 err_logs 的 attempt_ordinal 填值
 // （S3 的 (request_id, attempt_ordinal) 去重锚）。**只有本函数里的三处产出点与
 // writeFailoverExhausted 填值**，其余（recordRejected / record / codex 本地拒绝 /
 // caller 侧 handled=true 终态）一律 NULL——它们没有 attempt 语义。
-func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, attempt api.Attempt, code int, respBody []byte, hdr http.Header, callErr error, st attemptState, sink pipelineSink) (lastErrMsg string, terminate bool) {
+func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, failure AttemptOutcome, respBody []byte, hdr http.Header, callErr error, st attemptState, sink pipelineSink) (lastErrMsg string, terminate bool) {
+	code := int(failure.HTTPStatus)
 	// 首字节前客户端断连（分类正确性，用户实证：模型思考期取消常见）：
 	// r.Context() 已取消 → SDK 返回 context.Canceled（statusOf=0）。这是
 	// 客户端行为，非上游错误——不 failover、不 MarkResult/冷却（否则
@@ -492,7 +495,7 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 		l := withCommit(logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, statusClientClosedRequest, domain.ErrAbort, usageTuple{}, start)), commitStateFor(false, false, true))
 		msg := "client closed request before upstream response"
 		l.ErrorMessage = &msg
-		l.AttemptOrdinal = attemptOrdinalPtr(attempt.Ordinal)
+		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
 		p.finish(sel, l)
 		// 返回同一文本：调用方的 attempt_logs 行必须与这行 err_logs 同文案
 		// （terminate=true 时这个返回值以前是空的，没有人读过它）。
@@ -513,7 +516,7 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 	// 这里只落**这一跳**的账，**不写客户端**：零业务字节 ⇒ 这条请求换个账号还能
 	// 成。旧实现把它当终态直接回错误帧，等于让一次账号侧死亡变成用户可见失败。
 	// 换不换由 typed retry matrix 裁决（hard continuation / 已交付字节仍然终态）。
-	if sdkbridge.IsFatal(callErr) || sdkbridge.IsBPSAccountFatal(callErr) {
+	if callErr != nil && failure.AccountFatal {
 		et := domain.ErrNetwork
 		commit := CommitNotSent
 		if code >= 400 && code < 500 {
@@ -525,7 +528,7 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 		if msg != "" {
 			l.ErrorMessage = &msg
 		}
-		l.AttemptOrdinal = attemptOrdinalPtr(attempt.Ordinal)
+		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
 		p.recordAttemptLog(sel, l) // 槽由循环释放（随后可能换号）
 		return msg, false
 	}
@@ -608,7 +611,7 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 		if em != "" {
 			l.ErrorMessage = &em
 		}
-		l.AttemptOrdinal = attemptOrdinalPtr(attempt.Ordinal)
+		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
 		p.finish(sel, l)
 		then, punish := p.sched.Classify(rule.Event{
 			AccountID: sel.AccountID, Kind: rule.Kind4xx, HTTPStatus: &code,

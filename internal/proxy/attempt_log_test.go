@@ -383,9 +383,9 @@ func TestAttemptLogLaneAndFormatProjection(t *testing.T) {
 			sink := &captureAttemptSink{}
 			p := &Proxy{}
 			p.SetAttemptLogs(sink)
-			p.recordFailedDispatch(
-				scheduler.Attempt{Ordinal: 3, AccountID: 7, Lane: tc.lane},
-				"req-proj", tc.format, http.StatusBadGateway, false, nil, "boom", 12*time.Millisecond, "")
+			attempt := scheduler.Attempt{Ordinal: 3, AccountID: 7, Lane: tc.lane}
+			p.recordFailedDispatch(t.Context(), retryOutcomeForAttempt(attempt, http.StatusBadGateway, nil, t.Context()),
+				"req-proj", tc.format, nil, "boom", 12*time.Millisecond, "")
 
 			rows := sink.snapshot()
 			require.Len(t, rows, 1)
@@ -407,8 +407,9 @@ func TestSetAttemptLogsRejectsTypedNil(t *testing.T) {
 	p.SetAttemptLogs((*usage.AttemptLogWorker)(nil))
 	require.Nil(t, p.attemptLogs, "typed nil 必须折成未装配（nil 接口）")
 	require.NotPanics(t, func() {
-		p.recordFailedDispatch(scheduler.Attempt{Ordinal: 1, AccountID: 1},
-			"req", domain.FormatOpenAIChat, http.StatusBadGateway, false, nil, "x", time.Millisecond, "")
+		attempt := scheduler.Attempt{Ordinal: 1, AccountID: 1}
+		p.recordFailedDispatch(t.Context(), retryOutcomeForAttempt(attempt, http.StatusBadGateway, nil, t.Context()),
+			"req", domain.FormatOpenAIChat, nil, "x", time.Millisecond, "")
 	}, "未装配/typed nil ⇒ 写点 no-op，不得 panic")
 }
 
@@ -444,6 +445,49 @@ func TestAttemptLogsFatal4xxExhaustedSameErrorType(t *testing.T) {
 		require.Equal(t, http.StatusUnauthorized, row.StatusCode)
 		require.NotNil(t, row.AttemptOrdinal)
 		require.EqualValues(t, rows[0].Ordinal, *row.AttemptOrdinal, "两表指向同一个 attempt")
+	}
+}
+
+// 重试门可以否决换号，但不能把非法终态传给观测器（普通 429 和 not_sent 必须非终态）。
+func TestAttemptLogsNoRetryObservations(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		code                  int
+		err                   error
+		hard, fatal, terminal bool
+	}{
+		{"ordinary 403", 403, nil, false, false, true},
+		{"hard fatal 403", 403, &codexsdk.RefreshOAuthError{}, true, true, true},
+		{"dispatched 403", 403, errBPSDispatched, false, false, true},
+		{"dispatched 0", 0, errBPSDispatched, false, false, false},
+		{"dispatched 429", 429, errBPSDispatched, false, false, false},
+		{"dispatched 503", 503, errBPSDispatched, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &captureAttemptSink{}
+			p, usageStore, errStore := attemptLogProxy(t, scriptedChatUpstream(t, 200).URL, 2, sink)
+			p.cfg.FailoverAttempts = 2
+			rec, tap := wireObserverHarness(t, p)
+			sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
+				scheduler.AttemptPlanIdentity{RequestID: "no-retry", UserID: 1})
+			require.NoError(t, err)
+			p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+				domain.FormatOpenAIChat, "no-retry", 10, time.Now(), "gpt-4o", nil, sel, plan, attempt,
+				attemptState{hardContinuation: tc.hard}, fatalPipelineAttempt{code: tc.code, err: tc.err}, &httpSink{}, false)
+			used, _ := drainSurface(t, p, usageStore, errStore)
+			require.Empty(t, used)
+			require.Len(t, sink.snapshot(), 1)
+			obs, rows := tap.snapshot(), collectFlowRows(rec)
+			require.Len(t, obs, 1)
+			require.NoError(t, obs[0].Validate())
+			require.EqualValues(t, tc.code, obs[0].HTTPStatus)
+			require.Equal(t, tc.terminal, obs[0].Terminal)
+			require.Equal(t, tc.fatal, obs[0].AccountFatal)
+			require.Len(t, rows, 1)
+			require.True(t, rows[0].IsTerminal)
+			require.Zero(t, rec.GlobalInflight())
+			require.Zero(t, rejectedOf(NewDispatchObserverStats(p)))
+		})
 	}
 }
 

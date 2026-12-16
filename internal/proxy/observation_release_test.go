@@ -240,7 +240,7 @@ func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 		callCtx, dispatch := p.beginDispatch(context.Background(), sel, attempt, nil)
 		require.NotNil(t, dispatch)
 		require.EqualValues(t, 1, rec.GlobalInflight(), "派发时 pin 已借出")
-		p.observeDispatchFailure(callCtx, dispatch, http.StatusNotModified)
+		p.observeDispatchFailure(dispatch, retryOutcomeForAttempt(attempt, http.StatusNotModified, nil, callCtx), false)
 		require.Equal(t, int64(1), rejectedOf(NewDispatchObserverStats(p)),
 			"分类缝的 Complete 拒收恰计数一次（上游 304 可达）")
 		requireRejectionIsNotAnObservation(t, p, flow, rec)

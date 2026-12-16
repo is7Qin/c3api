@@ -193,7 +193,8 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	// 在读响应头循环里直接丢弃（只剩 101 是终态，协议升级不在这条路上）⇒ Validate 的
 	// 1xx 半边是防御腿。（非流式 chat/responses 不走这条腿：rawJSON 把「非 200 且 <400」
 	// 归一 502。）
-	p.observeDispatchFailure(ctx, &dispatchObservation{observer: obs, base: base}, http.StatusNotModified)
+	p.observeDispatchFailure(&dispatchObservation{observer: obs, base: base},
+		dispatchFailureOutcome(base, http.StatusNotModified, false, true), false)
 	require.Equal(t, int64(4), rejectedOf(stats),
 		"分类缝的 Complete 拒收也必须计数（上游 3xx 会走到这里）")
 	require.Empty(t, flow, "拒收仍不落 flow（控制流不变：不向上传播）")
@@ -203,8 +204,8 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	// 非负 ⇒ 这条腿是防御腿，但仍不许静默）。
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	p.observeDispatchFailure(cancelled,
-		&dispatchObservation{observer: obs, base: base, carriedUsage: AttemptUsage{InputTokens: -1}}, 0)
+	p.observeDispatchFailure(&dispatchObservation{observer: obs, base: base, carriedUsage: AttemptUsage{InputTokens: -1}},
+		dispatchFailureOutcome(base, 0, dispatchClientCancel(cancelled, 0), true), false)
 	require.Equal(t, int64(5), rejectedOf(stats),
 		"分类缝的 Cancel 拒收也必须计数（不许再出现第二处 `_ =` 静默吞掉）")
 	require.Empty(t, flow, "拒收仍不落 flow")

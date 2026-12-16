@@ -502,19 +502,22 @@ func (p *Proxy) beginDispatch(ctx context.Context, sel *api.Selection, attempt a
 // 上游状态码原样进来——streamUpstreamStatus 只把 2xx-非-200 归一 502，其余
 // （含 1xx/3xx）原样透传，非流式 images 站点连归一都不做——而
 // AttemptOutcome.Validate 拒收 1xx/3xx/>599。
-func (p *Proxy) observeDispatchFailure(ctx context.Context, d *dispatchObservation, code int) {
+func (p *Proxy) observeDispatchFailure(d *dispatchObservation, outcome AttemptOutcome, hard bool) {
 	if d == nil || d.observer == nil {
 		return
 	}
-	if dispatchClientCancel(ctx, code) {
-		outcome := withCarriedUsage(dispatchFailureOutcome(d.base, 0, true, true), d)
+	outcome = withCarriedUsage(outcome, d)
+	if outcome.Result == ResultClientCancel {
 		if err := d.observer.Cancel(outcome); err != nil {
 			p.noteObservationRejected(outcome, err)
 		}
 		return
 	}
-	terminal := code != 0 && !retryableHTTPStatus(code)
-	outcome := withCarriedUsage(dispatchFailureOutcome(d.base, code, false, terminal), d)
+	// 禁止重试不等于已交付：0/429 即使被 BPS 否决，观测仍须非终态。
+	// 只有可换号的账号级 4xx 才例外于普通 4xx；耗尽时由 foldOwner 封最后一条边。
+	code := int(outcome.HTTPStatus)
+	retryFatal4xx := outcome.AccountFatal && !outcome.Terminal && !hard && code >= 400 && code < 500
+	outcome.Terminal = code != 0 && !retryableHTTPStatus(code) && !retryFatal4xx
 	if err := d.observer.Complete(outcome, nil); err != nil {
 		p.noteObservationRejected(outcome, err)
 	}

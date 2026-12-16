@@ -130,17 +130,20 @@ func TestSelectSessionParity_retryMatrixOnThreadedAttempts(t *testing.T) {
 	defer sel.HandleOrDetached().Release()
 	_ = plan
 
-	require.True(t, p.shouldRetryWithPlan(context.Background(), 0, errors.New("dial failed"), attempt, false))
-	require.True(t, p.shouldRetryWithPlan(context.Background(), http.StatusTooManyRequests, nil, attempt, false))
+	ctx := t.Context()
+	network := retryOutcomeForAttempt(attempt, 0, errors.New("dial failed"), ctx)
+	limited := retryOutcomeForAttempt(attempt, http.StatusTooManyRequests, nil, ctx)
+	require.True(t, p.shouldRetryWithPlan(ctx, network, false))
+	require.True(t, p.shouldRetryWithPlan(ctx, limited, false))
 	// 行为变更（spec-retry-5xx）：零字节 500 可换号；非白名单 501 仍然不可。
-	require.True(t, p.shouldRetryWithPlan(context.Background(), http.StatusInternalServerError, nil, attempt, false))
-	require.False(t, p.shouldRetryWithPlan(context.Background(), http.StatusNotImplemented, nil, attempt, false))
-	require.False(t, p.shouldRetryWithPlan(context.Background(), http.StatusBadRequest, nil, attempt, false))
+	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusInternalServerError, nil, ctx), false))
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusNotImplemented, nil, ctx), false))
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusBadRequest, nil, ctx), false))
 	// Hard continuation never migrates, even on 429.
-	require.False(t, p.shouldRetryWithPlan(context.Background(), http.StatusTooManyRequests, nil, attempt, true))
-	cancelled, cancel := context.WithCancel(context.Background())
+	require.False(t, p.shouldRetryWithPlan(ctx, limited, true))
+	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.False(t, p.shouldRetryWithPlan(cancelled, 0, errors.New("canceled"), attempt, false))
+	require.False(t, p.shouldRetryWithPlan(cancelled, network, false), "cancellation after observation must still veto retry")
 }
 
 func TestSelectSessionParity_unwiredContinuationFailsClosed(t *testing.T) {

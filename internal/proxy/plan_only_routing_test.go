@@ -124,8 +124,9 @@ func TestShouldRetryWithPlan_PlanlessNeverRetries(t *testing.T) {
 	p := newTestProxy(t, up.URL, 1)
 
 	// attempt identity threads by value — the zero attempt has no failover lane.
-	require.False(t, p.shouldRetryWithPlan(context.Background(), 0, errors.New("network"), scheduler.Attempt{}, false))
-	require.False(t, p.shouldRetryWithPlan(context.Background(), http.StatusTooManyRequests, nil, scheduler.Attempt{}, false))
+	ctx := t.Context()
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(scheduler.Attempt{}, 0, errors.New("network"), ctx), false))
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(scheduler.Attempt{}, http.StatusTooManyRequests, nil, ctx), false))
 }
 
 func TestShouldRetryWithPlan_UsesCanonicalAttemptVerdicts(t *testing.T) {
@@ -140,21 +141,22 @@ func TestShouldRetryWithPlan_UsesCanonicalAttemptVerdicts(t *testing.T) {
 	require.Equal(t, "req-retry", plan.Identity().RequestID)
 	defer sel.HandleOrDetached().Release()
 
-	require.True(t, p.shouldRetryWithPlan(context.Background(), 0, errors.New("dial failed"), attempt, false),
+	ctx := t.Context()
+	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, 0, errors.New("dial failed"), ctx), false),
 		"not-sent network failure is retryable")
-	require.True(t, p.shouldRetryWithPlan(context.Background(), http.StatusTooManyRequests, nil, attempt, false),
+	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusTooManyRequests, nil, ctx), false),
 		"ordinary 429 is retryable")
 	// 行为变更（spec-retry-5xx）：零业务字节的可重试 5xx 现在可以换号；
 	// 501/505 等非白名单 5xx 仍然不再派发。
-	require.True(t, p.shouldRetryWithPlan(context.Background(), http.StatusInternalServerError, nil, attempt, false),
+	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusInternalServerError, nil, ctx), false),
 		"zero-byte retryable 5xx replays")
-	require.False(t, p.shouldRetryWithPlan(context.Background(), http.StatusNotImplemented, nil, attempt, false),
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusNotImplemented, nil, ctx), false),
 		"501 is permanently incompatible")
-	require.False(t, p.shouldRetryWithPlan(context.Background(), http.StatusBadRequest, nil, attempt, false))
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusBadRequest, nil, ctx), false))
 
-	cancelled, cancel := context.WithCancel(context.Background())
+	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.False(t, p.shouldRetryWithPlan(cancelled, 0, errors.New("canceled"), attempt, false),
+	require.False(t, p.shouldRetryWithPlan(cancelled, retryOutcomeForAttempt(attempt, 0, errors.New("canceled"), cancelled), false),
 		"client cancel is never a failover")
 }
 

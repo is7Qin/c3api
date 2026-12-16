@@ -208,9 +208,10 @@ func TestRetryOutcomeForAttemptRetryable5xx(t *testing.T) {
 func TestShouldRetryWithPlanRetryable5xx(t *testing.T) {
 	p := &Proxy{}
 	ctx := context.Background()
-	require.True(t, p.shouldRetryWithPlan(ctx, 502, nil, attemptOpt(), false), "零字节 502 可换号")
-	require.False(t, p.shouldRetryWithPlan(ctx, 502, nil, attemptOpt(), true), "hard 502 不得换号")
-	require.False(t, p.shouldRetryWithPlan(ctx, 501, nil, attemptOpt(), false), "501 不得换号")
+	o := retryOutcomeForAttempt(attemptOpt(), 502, nil, ctx)
+	require.True(t, p.shouldRetryWithPlan(ctx, o, false), "零字节 502 可换号")
+	require.False(t, p.shouldRetryWithPlan(ctx, o, true), "hard 502 不得换号")
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attemptOpt(), 501, nil, ctx), false), "501 不得换号")
 }
 
 // --- 账号级终止（凭据作废 / 账号停用）换号 ---

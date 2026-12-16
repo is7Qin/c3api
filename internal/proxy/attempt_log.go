@@ -48,34 +48,32 @@ func (p *Proxy) SetAttemptLogs(s AttemptLogSink) {
 
 // recordFailedDispatch 落一行 attempt_logs（唯一投递点，见文件头）。
 //
-// 参数即循环里已有的实参：attempt 是本次 dispatch 的计划尝试身份（ordinal /
-// account / lane 的唯一来源，**不是** sel 或计数器的推导值），code/callErr 是
-// 上游结论，clientCancel 与观察面共用 `dispatchClientCancel`（同一判据，避免
-// outcome 与 error_type 在取消语义上分叉），msg 是 classify 落进 err_logs 的
-// 那条文本（空 = 无文本 → NULL）。
+// outcome 与分类、重试共用同一跳的计划身份和失败事实。msg 是 classify 落进 err_logs
+// 的那条文本（空 = 无文本 → NULL）。
 //
 // 无条件性：本函数不读 qualityRecorder/foldOwner —— 观测面未装配时 flow 边会
 // 丢弃，但尝试明细照写（它是审计事实，不是观测面的副产品）。
 //
 // redactKey 是当次 attempt 的账号上游 key：attempt_logs.error_message 与 err_logs
 // 同源（classify 文本），同样在上游回显时脱敏为 [redacted]（spec §8）。
-func (p *Proxy) recordFailedDispatch(attempt api.Attempt, reqID string, format domain.RequestFormat, code int, clientCancel bool, callErr error, msg string, latency time.Duration, redactKey string) {
+func (p *Proxy) recordFailedDispatch(ctx context.Context, outcome AttemptOutcome, reqID string, format domain.RequestFormat, callErr error, msg string, latency time.Duration, redactKey string) {
 	if p.attemptLogs == nil {
 		return
 	}
-	// outcome 投影复用既有单一来源（dispatchFailureOutcome + flowOutcomeToken）：
-	// terminal 判定与 observeDispatchFailure 逐字同式，否则同一次失败会在 flow
-	// 边与本表给出两种结局。
-	terminal := code != 0 && code != http.StatusTooManyRequests
-	outcome := dispatchFailureOutcome(pipelineBase(attempt), code, clientCancel, terminal)
+	code := int(outcome.HTTPStatus)
+	// 沿用分类之后的取消采样点，避免把这期间断开的请求记成 network。
+	clientCancel := dispatchClientCancel(ctx, code)
+	if clientCancel {
+		outcome.Result = ResultClientCancel
+	}
 	row := &domain.AttemptLog{
 		RequestID: reqID,
-		Ordinal:   int16(attempt.Ordinal),
-		AccountID: attempt.AccountID,
+		Ordinal:   int16(outcome.Ordinal),
+		AccountID: outcome.AccountID,
 		// 未知 lane（codebook 外）= 空串：**不发明**第四个值，也不落 "primary"
 		// 这种假值（foldLaneCodeOf 的 comma-ok 就是为这个陷阱写的）。
 		// 真出现时 S3 会显示空 lane，比错标成 primary 可查。
-		Lane:         foldLaneTokenOf(foldLaneCodeOf(attempt.Lane)),
+		Lane:         foldLaneTokenOf(foldLaneCodeOf(api.AttemptLane(outcome.Lane))),
 		Format:       string(format),
 		StatusCode:   code,
 		Outcome:      flowOutcomeToken(outcome),

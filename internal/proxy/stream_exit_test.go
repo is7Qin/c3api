@@ -44,7 +44,7 @@ func TestObserveDispatchFailureCarriesCallerUsage(t *testing.T) {
 	carryStreamUsage(ctx,
 		AttemptUsage{InputTokens: 5, OutputTokens: 7, CacheReadTokens: 3, CacheCreationTokens: 4, CallCount: 2},
 		new(int64(321)))
-	p.observeDispatchFailure(ctx, d, 502)
+	p.observeDispatchFailure(d, dispatchFailureOutcome(base, 502, false, false), false)
 
 	require.Equal(t, ResultFailed, got.Result)
 	require.Equal(t, int64(5), got.Usage.InputTokens)
@@ -67,9 +67,8 @@ func TestObserveDispatchFailureNoCarryStaysEmpty(t *testing.T) {
 	var got AttemptOutcome
 	obs := NewAttemptObserver(nil, nil, func(o AttemptOutcome) { got = o }, nil)
 	d := &dispatchObservation{observer: obs, base: base}
-	ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, d)
 
-	p.observeDispatchFailure(ctx, d, 502)
+	p.observeDispatchFailure(d, dispatchFailureOutcome(base, 502, false, false), false)
 
 	require.Zero(t, got.Usage.InputTokens)
 	require.Zero(t, got.Usage.OutputTokens)

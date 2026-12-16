@@ -89,19 +89,11 @@ func retryableHTTPStatus(code int) bool {
 func retryOutcomeForAttempt(attempt api.Attempt, code int, callErr error, ctx context.Context) AttemptOutcome {
 	clientCancel := dispatchClientCancel(ctx, code)
 	accountFatal := !clientCancel && callErr != nil && (sdkbridge.IsFatal(callErr) || sdkbridge.IsBPSAccountFatal(callErr))
-	terminal := true
-	var bpsErr *bpsAttemptError
-	noRetryBPS := errors.As(callErr, &bpsErr) && bpsErr.noRetry
-	switch {
-	case noRetryBPS:
-	case accountFatal:
-		// 账号级终止：账号已摘除，换个账号通常就能成（零交付前提由矩阵裁决）。
-		terminal = false
-	case clientCancel:
-	case code == 0 && callErr != nil:
-		terminal = false
-	case retryableHTTPStatus(code):
-		terminal = false
+	terminal := clientCancel || !(accountFatal || (code == 0 && callErr != nil) || retryableHTTPStatus(code))
+	if !terminal && callErr != nil {
+		if bpsErr, ok := errors.AsType[*bpsAttemptError](callErr); ok && bpsErr.noRetry {
+			terminal = true
+		}
 	}
 	o := dispatchFailureOutcome(pipelineBase(attempt), code, clientCancel, terminal)
 	o.AccountFatal = accountFatal
@@ -115,18 +107,18 @@ func retryOutcomeForAttempt(attempt api.Attempt, code int, callErr error, ctx co
 // only valid target, so the overlay sets HardContinuation (and the
 // terminal-429 shape the outcome contract demands) and the matrix never
 // migrates it.
-func (p *Proxy) shouldRetryWithPlan(ctx context.Context, code int, callErr error, attempt api.Attempt, hard bool) bool {
-	if attempt.AttemptID == "" || attempt.AccountID == 0 {
+func (p *Proxy) shouldRetryWithPlan(ctx context.Context, o AttemptOutcome, hard bool) bool {
+	// Classification and logging can race a disconnect. Check again at the migration gate.
+	if o.ID == "" || o.AccountID == 0 || dispatchClientCancel(ctx, int(o.HTTPStatus)) {
 		return false
 	}
-	o := retryOutcomeForAttempt(attempt, code, callErr, ctx)
 	if hard {
 		o.HardContinuation = true
 		if o.Result == ResultFailed && o.HTTPStatus == http.StatusTooManyRequests {
 			o.Terminal = true
 		}
 	}
-	return CanRetry(CallerCategory(attempt.CallerCategory), o)
+	return CanRetry(o.CallerCategory, o)
 }
 
 // selectNextWithPlan advances the request-local plan: a compiled plan's

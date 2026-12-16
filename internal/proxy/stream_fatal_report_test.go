@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -186,6 +187,73 @@ func TestStreamFatalIneligibleWithStatus403(t *testing.T) {
 		require.Equal(t, domain.Err4xx, row.ErrorType,
 			"err_logs 仍落 4xx（statusOf 反射读 StatusCode=403，A1 只做上报不重排归因）")
 		require.Equal(t, http.StatusForbidden, row.StatusCode)
+	}
+}
+
+// 账号级 403 终止的是本账号而非整个请求。即使下一跳也可重试，耗尽时也只封最后一条边。
+func TestStreamFatal4xxFoldCompletion(t *testing.T) {
+	const unavailable = `{"type":"error","status":503,"error":{"type":"server_error","code":"unavailable","message":"synthetic"}}`
+	for _, tc := range []struct {
+		name, second, last string
+		wire               int
+	}{
+		{"single", "", "4xx", http.StatusBadGateway},
+		{"success", responsesWSCompletedFrame, "success", http.StatusOK},
+		{"rate limited", wsErrFrame429, "429", http.StatusTooManyRequests},
+		{"unavailable", unavailable, "5xx", http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testHealthSink.reset()
+			first, _ := newCodexWSScriptUpstream(t, codexWSIneligible403Frame)
+			second, _ := newCodexWSScriptUpstream(t, tc.second)
+			var calls atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					first.Config.Handler.ServeHTTP(w, r)
+				} else {
+					second.Config.Handler.ServeHTTP(w, r)
+				}
+			}))
+			defer up.Close()
+			ids := []int64{10}
+			accounts := map[int64]*domain.AccountExt{10: codexPATExt(10, "first")}
+			if tc.second != "" {
+				ids = append(ids, 20)
+				accounts[20] = codexPATExt(20, "second")
+			}
+			p, failures := newWSErrProxy(t, up.URL, accounts, &captureLogStore{})
+			pinWSRoute(p, ids...)
+			rec, tap := wireObserverHarness(t, p)
+			srv := httptest.NewServer(AIRouter(p))
+			defer srv.Close()
+			resp, _ := postStreamResponses(t, srv)
+			require.NoError(t, p.rec.Close(t.Context()))
+			require.Equal(t, tc.wire, resp.StatusCode)
+			require.EqualValues(t, len(ids), calls.Load())
+			require.Equal(t, 1, recorderCalls(failures))
+			require.Zero(t, rec.GlobalInflight())
+			require.Zero(t, rejectedOf(NewDispatchObserverStats(p)))
+			rows, observed := collectFlowRows(rec), tap.snapshot()
+			require.Len(t, rows, len(ids))
+			require.Len(t, observed, len(ids))
+			require.Equal(t, "4xx", rows[0].Outcome)
+			require.Equal(t, tc.last, rows[len(ids)-1].Outcome)
+			for i, row := range rows {
+				require.EqualValues(t, i+1, row.Ordinal)
+				require.Equal(t, i == len(ids)-1, row.IsTerminal)
+				require.Equal(t, observed[i].AccountID, row.AccountID)
+				require.NoError(t, observed[i].Validate())
+			}
+			require.EqualValues(t, http.StatusForbidden, observed[0].HTTPStatus)
+			require.True(t, observed[0].AccountFatal)
+			require.False(t, observed[0].Terminal, "耗尽只在 fold 时提升末边")
+			if len(ids) == 2 {
+				require.NotEqual(t, rows[0].AccountID, rows[1].AccountID)
+				require.Equal(t, &rows[0].AccountID, rows[1].PreviousAccountID)
+				require.Equal(t, "4xx", rows[1].PreviousOutcome)
+				require.Equal(t, tc.wire == http.StatusOK, observed[1].Terminal)
+			}
+		})
 	}
 }
 
