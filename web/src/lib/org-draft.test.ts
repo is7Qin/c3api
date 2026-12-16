@@ -209,6 +209,42 @@ describe('保存前一次性校验整稿并生成最小写集', () => {
     ] }), {})
   })
 
+  it('授予按持久化 bp 比较，真正变化时仍提交原倍率，重试跳过已成功的步骤', () => {
+    const initial = { ...base(), assignments: [{ groupId: '10', multiplier: '0.5' }] }
+    const edit = (multiplier: string) => ({ ...initial, name: 'New', assignments: [{ groupId: '10', multiplier }] })
+    const patch = { name: 'New' }
+    assert.deepEqual(prepare(edit('0.50001'), initial), { patch })
+    assert.deepEqual(prepare(edit('0.50005'), initial), {
+      patch, assignments: { group_assignments: [{ group_id: 10, price_multiplier: 0.50005 }] },
+    })
+    assert.deepEqual(prepare(edit('0.50005'), edit('0.5001')), {})
+    assert.deepEqual(prepare(edit('0.12345'), edit('0.1235')), {})
+    assert.deepEqual(prepare(edit('0.00009'), edit('0.0001')), { code: 'multiplier', groupId: 10 })
+    assert.deepEqual(prepare({ ...edit('0.50001'), memberIds: [11] }, { ...initial, name: 'New' }), {
+      members: { owner_user_id: 11, user_ids: [11] },
+    })
+  })
+
+  it('免费、无覆盖、不同组的空倍率不能视作相同授权', () => {
+    const initial = { ...base(), assignments: [{ groupId: '10', multiplier: '' }] }
+    for (const [group_id, price_multiplier] of [[10, 0], [12, null]] as const) {
+      const rows = [{ group_id, price_multiplier }]
+      const draft = { ...initial, assignments: draftFromAssignments(rows) }
+      assert.deepEqual(prepare(draft, initial), { assignments: { group_assignments: rows } })
+      assert.deepEqual(prepare(initial, draft), { assignments: { group_assignments: [{ group_id: 10, price_multiplier: null }] } })
+    }
+  })
+
+  it('改名未完成时重读：等值的五位倍率不能覆盖新倍率或撤销新组', () => {
+    const initial = { ...base(), assignments: [{ groupId: '10', multiplier: '0.5' }] }
+    const edits = { name: '', assignments: setOrgAssignmentMultiplier(initial.assignments, 10, '0.50001') }
+    const refreshed = { ...initial, assignments: [{ groupId: '10', multiplier: '0.8' }, { groupId: '12', multiplier: '' }] }
+    const draft = { ...refreshed, ...pendingOrgEdits(edits, initial, refreshed) }
+    assert.deepEqual(draft.assignments, refreshed.assignments)
+    assert.deepEqual(prepare(draft, refreshed), { code: 'name' })
+    assert.deepEqual(prepare({ ...draft, name: 'New' }, refreshed), { patch: { name: 'New' } })
+  })
+
   it('组织 PATCH 只带变化字段；不改成员时不强求补选 owner', () => {
     assert.deepEqual(prepare({ ...base(), name: ' new ' }), { patch: { name: 'new' } })
     assert.deepEqual(prepare({ ...base(), status: 'disabled' }), { patch: { status: 'disabled' } })

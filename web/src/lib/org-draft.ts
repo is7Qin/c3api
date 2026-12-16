@@ -170,8 +170,10 @@ export function planOrgSave(draft: OrganizationDetailDraft, initial: Organizatio
 
   const rows = bodyFromAssignments(draft.assignments)
   if (!Array.isArray(rows)) return rows
-  const before = new Map(initial.assignments.map(row => [row.groupId, row.multiplier]))
-  if (rows.length !== before.size || rows.some(row => before.get(String(row.group_id)) !== String(row.price_multiplier ?? ''))) {
+  // 只在比较时按 NormalToMultBPChecked 舍入，提交仍用原值。缺组对应 undefined，区别于 null 和免费 0。
+  const bp = (value: number | null) => value === null ? null : Math.round(value * 10000)
+  const before = new Map(initial.assignments.map(row => [row.groupId, bp(parseMultiplierInput(row.multiplier))]))
+  if (rows.length !== before.size || rows.some(row => before.get(String(row.group_id)) !== bp(row.price_multiplier ?? null))) {
     if (rows.length > ORG_REPLACEMENT_LIMIT) return { code: 'assignments' }
     plan.assignments = { group_assignments: rows }
   }
