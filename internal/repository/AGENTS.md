@@ -682,10 +682,9 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 - **PG 用例**：`internal/repository/subscription_pg_test.go`（计划 CRUD / 一人一活跃 / 槽唯一
   （含 8 并发）/ 一单两周期 23505 / 收口幂等 / 授信原语与条件扣款 / orders raw 列与 ent 陷阱 /
   事件 jsonb 与 action 形状 CHECK）。
-- **「聚合根先锁」不违反上面那条全序**：service 的订阅写路径（开通 / 补发 / 改本期 /
-  改条款 / 吊销 / 升级 / 履约）第一句都是 `GetSubscriptionForUpdate`（一人一订阅 ⇒ 这是
-  天然的单写者闸门），之后才按 `cycles → temp_balances → users → subscriptions` 的序取
-  其余锁。全序约束的是**这些原语之间**的相对顺序（尤其 closeCycle 必须周期行先于授信行
+- **「聚合根先锁」不违反上面那条全序**：`GetSubscriptionForUpdate` 将同一订阅的写入
+  串行化（吊销、履约可先锁订单，见下文），之后才按 `cycles → temp_balances → users →
+  subscriptions` 的序取其余锁。全序约束的是**这些原语之间**的相对顺序（尤其 closeCycle 必须周期行先于授信行
   ——否则与 FEFO 结算语句的 `temp_balances → users` 成 ABBA），不是"事务第一句必须是
   周期行"。**禁止**在任一方向上的反向重取：锁过 users 之后不得回头**加锁既有** temp/cycles
   行（新行 `INSERT` 不算——见上面那条注记）。
@@ -728,10 +727,10 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   到期 / 折算不足）一律用 `-1, -1`——落终态之后**任何**槽的未决单都不可能再被发放，
   按槽关单会在用户列表里留下别的槽（续费槽的余额不足单、升级段的历史单）的永久
   「待支付」。签名不变（避免接口/fake 扩散），`0` 仍是真实槽号。
-  **锁序提醒**：`RevokeSubscription` 刻意把这条关单放在 `GetSubscriptionForUpdate`
-  **之前**——付款回调（`CompleteOrder`）先锁订单行再锁订阅行，吊销若反过来就是 ABBA；
-  其余终止路径必须**先读订阅**才能判定，仍是「订阅 → 订单」，由
-  `withSubscriptionWriteRetry`（sweep 的 `subTx` 也走它）的 40P01 有界重试兜底。
+  **锁序提醒**：`RevokeSubscription` 在 `GetSubscriptionForUpdate` 前关既有未决单（与
+  `CompleteOrder` 同向），拿锁后以新语句再关全槽，覆盖等待期间才提交的续费单。
+  新单与其余终止路径仍可能形成「订阅 → 订单」逆序，靠 `withSubscriptionWriteRetry`
+  （sweep 的 `subTx` 也走它）的 40P01/55P03 有界重试兜底。
   三条语义要点：
   - **不按用户过滤**（与 `ListPaidOrdersForSlot` 同向、与 `GetPendingOrderForSlot` 反向）：
     终止是订阅级事实，该订阅**任何槽**里、任何人的未决单都不该再被支付；
@@ -788,13 +787,10 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   3. **checkout 的 ④a 清理**（`CancelAbandonedPurchasePendings`）：同一条语句先
      `UPDATE subscriptions` 再 `UPDATE orders`（数据修改 CTE 的书写序；PG 不承诺 DML CTE
      的执行顺序，所以这里登记的是**逻辑方向**）⇒ `(subscriptions, orders)`；
-  4. **吊销**（`RevokeSubscription`）：刻意把 `ClosePendingSubscriptionOrders` 放在
-     `GetSubscriptionForUpdate` **之前**（与履约同向）⇒ `(orders, subscriptions)`。
-  成环的是 **1↔2、1↔3、4↔2、4↔3**（1 与 4 同向、2 与 3 同向，彼此不成环）。所以
-  「先订阅后订单」的三条路径（sweep 终止 / checkout 清理 / 升级）与「先订单后订阅」的
-  两条（履约 / 吊销）两两之间都可能偶发 40P01——这正是本仓接受这个残留的理由：改任何
-  一方都会把环挪到另一对上。0024 的 orders 部分唯一落地后，同槽双 pending 单的窗口
-  也随之关闭（`orders_one_pending_segment` 兜住 2 与 3 的重复建单）。
+  4. **吊销**（`RevokeSubscription`）：既有未决单 → 订阅 → 等锁期间新提交的未决单。
+     两次 `ClosePendingSubscriptionOrders` 均只关本订阅各槽的 pending 单。
+  吊销对既有订单与履约同向，但在订阅锁内补关新单时，仍可能与先锁新单的付款回调
+  成环。部分唯一索引限制未决单数量，不能消除这种争锁。
 - **PG 用例**：`subscription_pg_test.go` 的 `TestSweep*Candidates_PG`（四条候选谓词与
   排序）/ `TestSweepMetrics_PG`（四条指标口径 + `wallet_credit_age_seconds` 耗时）/
   `TestSweepMetricsEmpty_PG`（空库返回 0 而不是 NULL）；关单口的语义（不按用户过滤、

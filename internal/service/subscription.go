@@ -928,24 +928,17 @@ func (s *Service) RevokeSubscription(ctx context.Context, subID int64, actorID i
 	var out *domain.Subscription
 	err := s.withSubscriptionWriteRetry(ctx, func() error {
 		return s.store.WithTx(ctx, func(tx repository.TxStore) error {
-			// ① 先关该订阅的**全部**未决订阅单（0024 契约步，spec subscription-contract
-			// §1.1）：吊销之后任何槽的单都不可能再被发放（`fulfillSubscriptionTx` 的终态
-			// 分支只写 `late_payment_manual`），留着就是用户列表里永久的「待支付」。
-			//
-			// **锁序**：这一句刻意放在 `GetSubscriptionForUpdate` **之前**。付款回调
-			// （`CompleteOrder`）先锁订单行（`LockOrderByOutTradeNo`）再锁订阅行；若吊销
-			// 反过来（先订阅后订单）两者就构成 ABBA，40P01 由 PG 挑一方回滚。先锁订单
-			// 与回调同向，环消失。其余终止路径（sweep 的到期/折算不足）必须**先读订阅**
-			// 才能判定，仍走「订阅 → 订单」，靠 `withSubscriptionWriteRetry` 的 40P01
-			// 有界重试兜底（既有形态，见 `internal/repository/AGENTS.md`）。
-			//
-			// 已吊销的订阅也照做（幂等：`status='pending'` 是条件迁移，命中 0 行不是错误），
-			// 这样历史遗留的 pending 单会在下一次 `/revoke`/`/cancel` 时被收掉。
+			// 既有未决单先关，和付款回调保持「订单 → 订阅」的锁序。
 			if err := tx.ClosePendingSubscriptionOrders(ctx, subID, -1, -1); err != nil {
 				return err
 			}
 			sub, err := tx.GetSubscriptionForUpdate(ctx, subID)
 			if err != nil {
+				return err
+			}
+			// 拿到订阅锁后用新语句收掉等待期间提交的续费单，幂等重放也不能跳过。
+			// 只关 pending；新单仍可能与付款回调争锁，40P01/55P03 由外层整事务重试。
+			if err := tx.ClosePendingSubscriptionOrders(ctx, subID, -1, -1); err != nil {
 				return err
 			}
 			if _, err := s.recomputeStatusTx(ctx, tx, sub, now); err != nil {

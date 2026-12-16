@@ -26,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/testsupport/pgtest"
 )
 
 // execSubscriptionContractSQL 在**本用例的克隆库**上跑一条原生 SQL（改夹具状态用）。
@@ -44,6 +46,59 @@ func countPendingSubscriptionOrders(t *testing.T, userID int64) int64 {
 		  WHERE user_id = $1 AND kind = 'subscription' AND status = 'pending'`,
 		userID).Scan(&n))
 	return n
+}
+
+// 余额不足刚建的续费单尚未提交时，吊销第一次关单看不到它，必须等订阅锁后再收口。
+func TestRevokeSubscriptionWaitsForSweepPG(t *testing.T) {
+	svc, repos, _ := pgSweepSvc(t)
+	worker, monitor := pgSweepWorker(t, svc, repos), pgSweepConn(t)
+	now := time.Date(2026, 8, 20, 5, 0, 0, 0, time.UTC)
+	plan := pgSubPlanRow(t, repos, "sweep-revoke", domain.PeriodKindDays, 30, 2000, 1000)
+	u := pgSubUserRow(t, repos, "sweep-revoke@example.invalid", plan.Price-1)
+	sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase, true, 3, now.Add(-time.Hour), plan.Allowance)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	paid := pgSubSeedOrder(t, repos, sub.ID, u.ID, 0, 0, plan.Price)
+	require.NoError(t, repos.MarkOrderPaidNoCode(ctx, paid.ID, "initial", nil))
+	done := make(chan error, 1)
+	err := repos.WithTx(ctx, func(tx repository.TxStore) error {
+		locked, err := tx.GetSubscriptionForUpdate(ctx, sub.ID)
+		if err != nil {
+			return err
+		}
+		outcome, mail, err := worker.renewWithBalanceTx(ctx, tx, locked, 1, now)
+		require.NoError(t, err)
+		require.Equal(t, sweepInsufficient, outcome)
+		require.NotNil(t, mail)
+		go func() {
+			_, err := svc.RevokeSubscription(ctx, sub.ID, 0)
+			done <- err
+		}()
+		return pgtest.WaitForBlockedWriter(ctx, monitor)
+	})
+	require.NoError(t, err)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("revoke did not finish after commit")
+	}
+	after, err := repos.GetSubscription(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionStatusCanceled, after.Status)
+	require.NotNil(t, after.CanceledAt)
+	require.Zero(t, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPending))
+	require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusClosed))
+
+	_, err = svc.RevokeSubscription(ctx, sub.ID, 0)
+	require.NoError(t, err)
+	outcome, mail, err := worker.renewOne(ctx, sub.ID, now)
+	require.NoError(t, err)
+	require.Equal(t, sweepRenewNone, outcome)
+	require.Nil(t, mail)
+	require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID), domain.SubscriptionEventRevoked))
+	require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid))
+	require.Equal(t, plan.Price-1, pgSweepBalance(t, repos, u.ID))
 }
 
 // TestSubscriptionContractCleanup_PG 是 C24-8 的两条业务清理（checkout / revoke）。

@@ -336,10 +336,9 @@
      `terminateSkippedSlotTx` 与 `expireOne` 也从「按槽」改成全槽——终态订阅的任何未决单
      都不可能再被发放，按槽关单会让别的槽（续费槽的余额不足单、升级段历史单）永远挂在
      用户列表里。`terminateSkippedSlotTx` 的 `slot` 形参因此删除（五个调用点同步）。
-     **锁序**：吊销把这条关单放在 `GetSubscriptionForUpdate` **之前**（与付款回调
-     `CompleteOrder` 的「先订单后订阅」同向）；其余终止路径必须先读订阅，仍是「订阅 →
-     订单」，两条方向之间仍是 ABBA，靠 `withSubscriptionWriteRetry` 的 40P01 有界重试
-     兜底（登记在 `internal/repository/AGENTS.md`）。
+     **锁序**：吊销先关既有未决单（与付款回调同向），再取 `GetSubscriptionForUpdate`，
+     拿锁后用新语句再关全槽，覆盖等待期间提交的续费单；已吊销重放也先关单再返回。
+     新单仍可能与付款回调争锁，由 `withSubscriptionWriteRetry` 对 40P01/55P03 有界重试。
   3. **sweep 遇槽级唯一 ⇒ Warn 不失败**：`renewWithBalanceTx` 建续费单的 **23505** 打成
      哨兵 `errPendingSlotConflict`（事务仍必须回滚——PG 在语句报错后不能再 COMMIT），
      `renewOne` 在**事务外**翻成 `Warn(reason=pending_slot_conflict)` + `sweepRenewNone`：
@@ -524,8 +523,8 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   改条款 / 吊销 / 升级（含余额不足回滚、跨套餐二次升级=降级）/ 收口×FEFO 交错 / 下单（含并发双开、
   payURL 失败补偿）/ 履约**逐分支**（①/②/②′a/②′b/②′c/②′d/③/④/`meta.subID==nil`/跨用户脏数据）/
   周期快照）。A3 的并发缝用例**不用 time.Sleep**。
-- **每个订阅写事务的第一句是 `GetSubscriptionForUpdate`**（聚合根锁）：一人一活跃订阅意味着
-  它天然把同一订阅的并发写串行化（grant / patch / revoke / upgrade / fulfill 互斥）。
+- **`GetSubscriptionForUpdate` 是既有订阅的聚合根锁**（吊销、履约可先锁订单）：
+  它把同一订阅的并发写串行化（grant / patch / revoke / upgrade / fulfill 互斥）。
   之后的取锁顺序严格是 `cycles → temp_balances → users → subscriptions`（与 repository
   AGENTS.md 的全序一致）；**禁止**在锁过 users 之后回头**加锁既有** temp/cycles 行。升级路径
   在⑨扣完 users 之后还会 `INSERT` 一条**新**授信行（⑪）——新行不构成反向锁（提交前不可见，
@@ -653,8 +652,8 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   'closed'`，进 `SubscriptionTxStore`）。**为什么是全槽**（spec `subscription-contract`
   §1.1）：落终态之后**任何**槽的单都不可能再被发放，按槽关单会漏掉别的槽（余额不足分支
   留下的续费单、升级段的历史单）⇒ 用户列表里永久「待支付」。`RevokeSubscription` 同样
-  走全槽，并且把这条关单放在 `GetSubscriptionForUpdate` **之前**（与付款回调的
-  「先订单后订阅」同向，消掉 ABBA；见 `internal/repository/AGENTS.md` 的锁序残留一节）。
+  走全槽，在订阅锁前后各关一次（先锁既有订单，再收口并发新单；见
+  `internal/repository/AGENTS.md` 的锁序残留一节）。
   **落哪个终态**：三条「发不出授信 ⇒ 终止」的路径（A/B 两条 lag + 折算不足）走
   `terminateSkippedSlotTx` 落 `canceled` + `canceled_at`（权益回收，见上两条）；动作 C 的
   自然到期/宽限用尽落 `expired`（宽限窗口内 C 不跑，不存在权益残留窗口）——**别把两者合并**。
