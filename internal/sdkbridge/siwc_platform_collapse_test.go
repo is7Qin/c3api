@@ -125,7 +125,7 @@ func TestSIWCPlatformBodyDropsConfigurationUpdate(t *testing.T) {
 // 输入归一化（spec siwc-platform-input-normalization §2/§3.1、V1/V1b/V2/V3 的 c3api
 // 侧断言）：`input[]` 里平台白名单之外的 item 被删、白名单内逐字节保留；`tools[]`
 // 用**闭集白名单** `{function, custom, web_search, namespace}`（SDK `278e91e`）：闭集
-// 内逐字节保留、闭集外一律删；`tool_choice` 指向闭集外的工具时删键。
+// 内且成员全在白名单内 ⇒ 逐字节保留、闭集外一律删；`tool_choice` 指向闭集外的工具时删键。
 //
 // tools 从黑名单改白名单是**语义反转**，两种失败模式的成本不对称——删错=静默能力
 // 丢失（可观测、可回滚），留错=整请求 400（客户端每次都失败）——所以本用例同时钉
@@ -286,7 +286,8 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 // 白名单翻转带来的两处行为变化都在这里钉住：**未知类型也删**（旧「已实测拒收集」
 // 黑名单会保留）与**缺 `type` 的对象删键**（旧语义保留）。这两条只要回退一条，
 // 平台面就会重新整请求 400。`web_search` 的最终集合真值同理：官方客户端的
-// `web_search` 工具带非 `type` 成员、被**整工具删除**（N6，见上一个用例），悬空的
+// `web_search` 工具带非 `type` 成员、被**整工具删除**（N6；SDK 侧 `profile_test.go` 的
+// `TestPlatformBodyWebSearch` 钉住官方形状整工具删除），悬空的
 // `tool_choice` 必须一起删，否则平台面又是整请求 400——所以 kept / dropped 拆成两格，
 // 各自身后带着自己的 `tools`。
 func TestSIWCPlatformBodyToolChoiceWhitelist(t *testing.T) {
