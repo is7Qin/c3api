@@ -630,6 +630,17 @@ func (w *SubscriptionSweepWorker) activateOne(ctx context.Context, subID int64, 
 			case IssueOutcomeSkipped:
 				// 折算为 0 / 折算不足（`issueTx` 已写 `cycle_skipped`）：这一期没有东西
 				// 可发 ⇒ **不得**记成 `scheduled_activated`（那会让 /ops 的 activated 撒谎）。
+				// 与已付单分支同款（L9-1）：不终止的话这一行永远没有周期行、永远在 A 的
+				// 候选集里，每个 tick 再写一遍 `cycle_skipped`。
+				if err := w.terminateSkippedSlotTx(ctx, tx, sub, 0); err != nil {
+					return err
+				}
+				if err := w.svc.insertEventTx(ctx, tx, sub.ID, 0,
+					domain.SubscriptionEventExpired, domain.SubscriptionActorWorker, 0,
+					map[string]any{"reason": "proration_zero"}); err != nil {
+					return err
+				}
+				outcome = sweepActivateExpired
 				return nil
 			}
 			return nil
@@ -654,9 +665,17 @@ func (w *SubscriptionSweepWorker) activateOne(ctx context.Context, subID int64, 
 		if issueErr != nil {
 			return issueErr
 		}
-		if issued != sweepRenewed {
-			// already/skipped：钱已到账但这一期没有发（并发补发 / 折算为 0），
-			// `issueRenewalTx` 已写 `double_pay` / `late_payment_manual` 审计。
+		switch issued {
+		case sweepRenewed:
+			// 正常发放：成功事件由本动作写（`scheduled_activated`，不是 `renewed`）。
+		case sweepRenewExpired:
+			// 折算不足 ⇒ `issueRenewalTx` 已终止这一行（close + 关同槽未决单 +
+			// 显式 expired + `late_payment_manual` + `expired`，见其文档）。钱已收，
+			// 但这一期没有授信可发：计入 `expired`，且**不得**记 `scheduled_activated`。
+			outcome = sweepActivateExpired
+			return nil
+		default:
+			// already：并发补发（`issueRenewalTx` 已写 `double_pay` 审计）。
 			return nil
 		}
 		if err := w.svc.insertEventTx(ctx, tx, sub.ID, 0,
@@ -703,6 +722,11 @@ func (w *SubscriptionSweepWorker) activationLagTx(ctx context.Context, tx reposi
 		return err
 	}
 	sub.Status = domain.SubscriptionStatusExpired
+	// 终止收口必须关掉同槽未决单（L9-2）：这一行永远不会再发放，用户订单列表里的
+	// 「待支付」不能留着（付了钱也只会得到一条 `late_payment_manual`）。
+	if err := tx.ClosePendingSubscriptionOrders(ctx, sub.ID, 0, 0); err != nil {
+		return err
+	}
 	detail := map[string]any{"reason": "activation_lag"}
 	if err := w.svc.insertEventTx(ctx, tx, sub.ID, 0,
 		domain.SubscriptionEventCycleSkipped, domain.SubscriptionActorWorker, 0,
@@ -860,6 +884,10 @@ func (w *SubscriptionSweepWorker) renewalLagTx(ctx context.Context, tx repositor
 		return err
 	}
 	sub.Status = domain.SubscriptionStatusExpired
+	// 终止收口必须关掉同槽未决单（L9-2）：`next` 这一槽永远不会再发放。
+	if err := tx.ClosePendingSubscriptionOrders(ctx, sub.ID, next, 0); err != nil {
+		return err
+	}
 	if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
 		domain.SubscriptionEventCycleSkipped, domain.SubscriptionActorWorker, 0,
 		map[string]any{"reason": "renewal_lag"}); err != nil {
@@ -1092,20 +1120,16 @@ func (w *SubscriptionSweepWorker) closeRenewalCycleTx(ctx context.Context, tx re
 
 // skipProratedCycleTx 续费槽「折算为 0 ⇒ 不发放」的收口（评审 A 的 F3）。
 //
-// 语义与 lag 路径一致：**不建单、不扣款**，收口未收口周期 → 显式 expired →
-// `cycle_skipped(reason=proration_zero)` → `expired(reason=proration_zero)`。
+// 语义与 lag 路径一致：**不建单、不扣款**，收口未收口周期 → 关掉同槽未决单 →
+// 显式 expired → `cycle_skipped(reason=proration_zero)` → `expired(reason=proration_zero)`。
 //
 // 为什么用显式 `UpdateSubscriptionStatus` 而不是 `recomputeStatusTx`：`grace_days>0` 的
 // 派生式会把它留在 `grace`，于是下一个 tick 再次命中、事件被写爆（与 A/B 的 lag 路径
 // 同一条理由）。写 `expired` 事件是 F 终止率的来源（与 lag 路径同款）。
 func (w *SubscriptionSweepWorker) skipProratedCycleTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next, bp int) (sweepRenewOutcome, error) {
-	if err := w.closeRenewalCycleTx(ctx, tx, sub); err != nil {
+	if err := w.terminateSkippedSlotTx(ctx, tx, sub, next); err != nil {
 		return sweepRenewNone, err
 	}
-	if err := tx.UpdateSubscriptionStatus(ctx, sub.ID, domain.SubscriptionStatusExpired); err != nil {
-		return sweepRenewNone, err
-	}
-	sub.Status = domain.SubscriptionStatusExpired
 	detail := map[string]any{"reason": "proration_zero", "proration_bp": bp}
 	if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
 		domain.SubscriptionEventCycleSkipped, domain.SubscriptionActorWorker, 0,
@@ -1118,6 +1142,33 @@ func (w *SubscriptionSweepWorker) skipProratedCycleTx(ctx context.Context, tx re
 		return sweepRenewNone, err
 	}
 	return sweepRenewExpired, nil
+}
+
+// terminateSkippedSlotTx 「这一槽发不出授信 ⇒ 终止订阅」的统一收口（L9-1/L9-2）：
+//
+//	收口未收口周期（无周期行时是 no-op）→ 关闭同槽未决续费单 → 显式 expired
+//
+// 三个动作在**同一个事务**里，任何一步失败整体回滚（终止不能只做一半：状态没落
+// expired 会让 A/B 每个 tick 重新命中并再写一遍事件，也就是 L9-1 的放大）。
+//
+// 调用方负责写自己的结局事件（`cycle_skipped` 由 `issueTx` 写、`late_payment_manual`
+// 与 `expired` 由调用方写）：事件词表与 detail 措辞分属各条路径，收在这里会让
+// 「谁该写哪条」变成第五种约定。
+//
+// 为什么不 `recomputeStatusTx`：与两条 lag 路径同因——`grace_days>0` 的派生式会留在
+// `grace`，行继续被 B 选中；这里要的是「这一槽没有授信可发 ⇒ 这条订阅到此为止」。
+func (w *SubscriptionSweepWorker) terminateSkippedSlotTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, slot int) error {
+	if err := w.closeRenewalCycleTx(ctx, tx, sub); err != nil {
+		return err
+	}
+	if err := tx.ClosePendingSubscriptionOrders(ctx, sub.ID, slot, 0); err != nil {
+		return err
+	}
+	if err := tx.UpdateSubscriptionStatus(ctx, sub.ID, domain.SubscriptionStatusExpired); err != nil {
+		return err
+	}
+	sub.Status = domain.SubscriptionStatusExpired
+	return nil
 }
 
 // renewalIssueMode 决定 `issueRenewalTx` 自己写哪些事件。
@@ -1147,7 +1198,17 @@ const (
 //
 //	issued  ⇒ mode=audit: `renewed`；mode=silent: 调用方写自己的成功事件
 //	already ⇒ `double_pay`（同槽已有周期行：钱已收/免单，不二次发放，人工处置）
-//	skipped ⇒ `late_payment_manual`（reason=prorated_to_zero：这一期没有授信可发）
+//	skipped ⇒ **终止这一订阅**（L9-1）：关掉同槽未决单 + 显式 expired +
+//	           `late_payment_manual(prorated_to_zero)` + `expired(proration_zero)`。
+//	           折算不足的那条 `cycle_skipped(prorated_to_zero)` 已由 `issueTx` 写在
+//	           同一事务里 ⇒ 三件事各恰好一次。
+//
+// 为什么 skipped 必须终止（而不是只留一条人工事件）：`issueTx` 命中折算不足时**不建**
+// 周期行、也不改订阅状态 ⇒ 行仍然落在 A/B 的候选集里（A：`status NOT IN
+// (expired,canceled)` 且无周期行；B：`status IN (active,grace)`）⇒ 每一个 tick 都再写
+// 一遍 `cycle_skipped` + `late_payment_manual`。宽限越长放大的倍数越大，而这一期本来
+// 就永远发不出来（它的整周期边界已过或折算不足 1%）。终止之后 A/B 的候选谓词天然
+// 排除它，事件因此**只写一次**；已收的钱仍由 `late_payment_manual` 留痕供人工处置。
 func (w *SubscriptionSweepWorker) issueRenewalTx(
 	ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int,
 	ord *domain.Order, source string, mode renewalIssueMode, now time.Time,
@@ -1192,7 +1253,10 @@ func (w *SubscriptionSweepWorker) issueRenewalTx(
 			return sweepRenewNone, err
 		}
 		return sweepRenewNone, nil
-	default: // IssueOutcomeSkipped
+	default: // IssueOutcomeSkipped ⇒ 折算不足/为 0：终止（L9-1）
+		if err := w.terminateSkippedSlotTx(ctx, tx, sub, next); err != nil {
+			return sweepRenewNone, err
+		}
 		detail := renewalEventDetail("", charged, orderID)
 		detail["reason"] = "prorated_to_zero"
 		if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
@@ -1200,7 +1264,12 @@ func (w *SubscriptionSweepWorker) issueRenewalTx(
 			detail); err != nil {
 			return sweepRenewNone, err
 		}
-		return sweepRenewNone, nil
+		if err := w.svc.insertEventTx(ctx, tx, sub.ID, next,
+			domain.SubscriptionEventExpired, domain.SubscriptionActorWorker, 0,
+			map[string]any{"reason": "proration_zero"}); err != nil {
+			return sweepRenewNone, err
+		}
+		return sweepRenewExpired, nil
 	}
 }
 
@@ -1232,7 +1301,7 @@ func (w *SubscriptionSweepWorker) selectSlotPaidOrder(ctx context.Context, tx re
 	var mine *domain.Order
 	for _, ord := range orders {
 		if ord.UserID != sub.UserID {
-			if err := w.mismatchTx(ctx, tx, sub, ord, slot, lane, domain.SubscriptionActorWorker, 0); err != nil {
+			if err := w.mismatchTx(ctx, tx, sub, ord, slot, lane); err != nil {
 				return nil, err
 			}
 			continue
@@ -1286,6 +1355,16 @@ func (w *SubscriptionSweepWorker) expireOne(ctx context.Context, subID int64, no
 			return err
 		}
 		if _, err := w.svc.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); err != nil {
+			return err
+		}
+		// 终止收口必须关掉同槽未决单（L9-2）。槽号 = 下一个待发放槽：动作 B 的余额不足
+		// 分支正是在这一槽留 pending 续费单（`nextIssueSlot(cycles)`），订阅落终态之后
+		// 它永远不会再被发放 ⇒ 留着就是用户列表里永久的一张「待支付」。
+		cycles, err := tx.ListCycles(ctx, sub.ID)
+		if err != nil {
+			return err
+		}
+		if err := tx.ClosePendingSubscriptionOrders(ctx, sub.ID, nextIssueSlot(cycles), 0); err != nil {
 			return err
 		}
 		if _, err := w.svc.recomputeStatusTx(ctx, tx, sub, now); err != nil {
@@ -1361,13 +1440,17 @@ func (w *SubscriptionSweepWorker) cleanupAbandoned(ctx context.Context, userID i
 // `lane` 是调用方所在的动作（`issue` = 动作 A / `renew` = 动作 B）：设计 §12 的日志
 // 字段词表里 `lane` 只有 `issue|close|reclaim|renew|upgrade|expire|entitle`，
 // 这里不再硬编码 `sweep`（它不在词表里，面板/检索按词表过滤时会漏掉这些告警）。
-func (w *SubscriptionSweepWorker) mismatchTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, ord *domain.Order, slot int, lane string, actor domain.SubscriptionActorKind, actorID int64) error {
+//
+// actor 恒为 worker（本文件是唯一调用方）：此前留着 `actor/actorID` 两个形参，但五个
+// 调用点全部传 `(domain.SubscriptionActorWorker, 0)` ⇒ 删掉，避免「看起来可传别的
+// actor」的假灵活性（清理见修复轮 4）。
+func (w *SubscriptionSweepWorker) mismatchTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, ord *domain.Order, slot int, lane string) error {
 	w.warn("subscription sweep: order user does not own the subscription; skipped for manual handling",
 		logx.String("lane", lane), logx.Int64("subscription_id", sub.ID),
 		logx.Int64("order_id", ord.ID), logx.Int64("order_user_id", ord.UserID),
 		logx.Int64("subscription_user_id", sub.UserID))
 	return w.svc.insertEventTx(ctx, tx, sub.ID, slot,
-		domain.SubscriptionEventLatePaymentManual, actor, actorID,
+		domain.SubscriptionEventLatePaymentManual, domain.SubscriptionActorWorker, 0,
 		map[string]any{"reason": "user_mismatch", "order_id": ord.ID})
 }
 

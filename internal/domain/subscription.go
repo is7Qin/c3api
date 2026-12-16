@@ -507,7 +507,10 @@ const (
 	//	activation_lag       动作 A：首期整期已过，不发放 ⇒ 显式收口（只写一次）
 	//	renewal_lag          动作 B：下一整周期已过，续费不再有意义
 	//	insufficient_balance 动作 B：余额不足 ⇒ 派生落 expired，只写一次
-	//	proration_zero       动作 B：这一槽折算为 0（`ShouldSkipCycle`）⇒ 不扣款不发放
+	//	proration_zero       折算不足/为 0（`ShouldSkipCycle`）⇒ 不扣款不发放并**终止**：
+	//	                     动作 B 的折算预判、以及 A/B 的发放命中 `IssueOutcomeSkipped`
+	//	                     （已付单 / admin 免单）都写它——后者是整支评审 L9-1 的收口，
+	//	                     不终止会让同一行每个 tick 重写一遍 `cycle_skipped`。
 	SubscriptionEventExpired = "expired"
 )
 

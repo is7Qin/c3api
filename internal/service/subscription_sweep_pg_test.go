@@ -1266,6 +1266,283 @@ func TestSweepConcurrent_PG(t *testing.T) {
 	})
 }
 
+// ---------- L9-1：已付单 + 折算不足 ⇒ 终止（事件不放大） ----------
+
+// TestSweepProratedPaidOrderTerminal_PG 整支评审 L9-1：**已付单**挂在一条「折算不足
+// 1%」的槽上时，`issueTx` 只能返回 Skipped（不建周期行、不改状态）。
+//
+// 旧行为：每个 tick 写一遍 `cycle_skipped` + `late_payment_manual`，行永远留在 A/B 的
+// 候选集里 ⇒ 宽限越长放大越狠（事件表被同一笔付款写爆）。
+//
+// 新行为：命中 skipped 立刻终止——收口 + 关同槽未决单 + 显式 expired +
+// `late_payment_manual(prorated_to_zero)` + `expired(proration_zero)` **各恰好一次**，
+// 之后 A/B 的候选谓词天然排除该行；已收的钱仍留人工处置痕迹。
+func TestSweepProratedPaidOrderTerminal_PG(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	t.Run("动作 A 已付首单折算 <1% ⇒ 终止、事件各一次、两轮不增长", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-l91-a", domain.PeriodKindDays, 30, 9_000, 3_000)
+		u := pgSubUserRow(t, repos, "sweep-l91-a@example.com", 50_000)
+		// 首期只剩 3 小时（bp ≈ 42 < 100）：`issueTx` 不可能建行。
+		started := now.Add(-(29*24 + 21) * time.Hour)
+		periodEnd := now.Add(3 * time.Hour)
+		sub := pgSubSeed(t, repos, &domain.Subscription{
+			UserID: u.ID, PlanID: plan.ID,
+			PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance, GraceDays: 0,
+			Status: domain.SubscriptionStatusPending, Source: domain.SubscriptionSourcePurchase,
+			StartedAt: started, PeriodStart: started, PeriodEnd: periodEnd, AnchorDay: started.Day(),
+		})
+		ord := pgSubSeedOrder(t, repos, sub.ID, u.ID, 0, 0, plan.Price)
+		require.NoError(t, repos.MarkOrderPaidNoCode(ctx, ord.ID, "T-l91-a", nil))
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res.Activated, "折算不足不得记成已发放")
+		require.EqualValues(t, 1, res.Expired, "终止计入 ops 的 expired")
+
+		cycles, err := repos.ListCycles(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Empty(t, cycles, "折算不足不建周期行")
+
+		after, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusExpired, after.Status,
+			"必须显式终止（否则下个 tick 再命中并再写一遍事件）")
+
+		actions := pgSubEventActions(t, repos, sub.ID)
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, "prorated_to_zero", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventLatePaymentManual),
+			"已收的钱必须留恰好一条人工处置痕迹")
+		require.Equal(t, "prorated_to_zero", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventLatePaymentManual))
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventExpired),
+			"终止事件恰好一次（F 终止率来源）")
+		require.Equal(t, "proration_zero", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventExpired))
+		require.NotContains(t, actions, domain.SubscriptionEventScheduledActivated,
+			"折算不足不得记成已发放")
+		require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid),
+			"已付单保持 paid（钱已到账，人工处置）")
+
+		// 第二轮：候选谓词排除终态行 ⇒ 事件计数**不增长**。
+		res2, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res2.Expired)
+		again := pgSubEventActions(t, repos, sub.ID)
+		require.Equal(t, 1, countAction(again, domain.SubscriptionEventCycleSkipped),
+			"L9-1：重跑不得再写 cycle_skipped")
+		require.Equal(t, 1, countAction(again, domain.SubscriptionEventLatePaymentManual),
+			"L9-1：重跑不得再写 late_payment_manual")
+		require.Equal(t, 1, countAction(again, domain.SubscriptionEventExpired))
+	})
+
+	t.Run("动作 B 已付续费单折算 <1% ⇒ 终止、事件各一次、两轮不增长", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-l91-b", domain.PeriodKindDays, 30, 9_000, 3_000)
+		u := pgSubUserRow(t, repos, "sweep-l91-b@example.com", 50_000)
+		// 期末在 29d21h 前 ⇒ 下一槽边界 = period_end+30d = now+3h：整周期**没**过（不走 lag），
+		// 但折算只剩 3 小时（bp ≈ 42 < 100）。grace_days=30 让 ③「宽限用尽」不抢在前面。
+		periodEnd := now.Add(-(29*24 + 21) * time.Hour)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 30, periodEnd, plan.Allowance)
+		ord := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, plan.Price)
+		require.NoError(t, repos.MarkOrderPaidNoCode(ctx, ord.ID, "T-l91-b", nil))
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res.Renewed, "折算不足不得续发")
+		require.EqualValues(t, 1, res.Expired)
+
+		missed, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.Nil(t, missed, "折算不足不建周期行")
+		old, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+		require.NoError(t, err)
+		require.NotNil(t, old.SettledAt, "终止前必须收口上一期")
+
+		after, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusExpired, after.Status,
+			"必须显式落 expired（grace_days>0 的派生式会留在 grace ⇒ 每 tick 重写事件）")
+
+		actions := pgSubEventActions(t, repos, sub.ID)
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, "prorated_to_zero", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventLatePaymentManual),
+			"已收的续费款必须留恰好一条人工处置痕迹")
+		require.Equal(t, "prorated_to_zero", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventLatePaymentManual))
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventExpired))
+		require.Equal(t, "proration_zero", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventExpired))
+		require.NotContains(t, actions, domain.SubscriptionEventRenewed)
+		require.EqualValues(t, 50_000, pgSweepBalance(t, repos, u.ID), "补发分支不得扣款")
+		require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid))
+
+		res2, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res2.Expired)
+		again := pgSubEventActions(t, repos, sub.ID)
+		require.Equal(t, 1, countAction(again, domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, 1, countAction(again, domain.SubscriptionEventLatePaymentManual))
+		require.Equal(t, 1, countAction(again, domain.SubscriptionEventExpired))
+	})
+}
+
+// ---------- L9-2：终止收口关闭同槽未决续费单 ----------
+
+// TestSweepTerminationClosesPendingOrders_PG 整支评审 L9-2：四条终止路径（动作 C 到期、
+// 动作 B 整周期滞后、折算为 0、动作 A 排期滞后）都必须把**同槽未决续费单**置 `closed`。
+//
+// 不关单的后果是资损面：订阅已落终态 ⇒ 那一槽永远不会再发放（履约分支对
+// expired/canceled 只写 `late_payment_manual`），但用户订单列表里还挂着一张「待支付」，
+// 用户付了钱什么也拿不到。
+//
+// 最后一段顺带钉住「付款回调对 closed 单」的既有口径：`CompleteOrder` 返回
+// `ErrOrderClosed`（映射为 `fail_reason=closed` 的 200 fail），订单**保持 closed**。
+func TestSweepTerminationClosesPendingOrders_PG(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	pendingStatus := domain.OrderStatusPending
+
+	// pendingTotal 用户订单列表里「待支付」的行数（service.ListOrders 的用户面口径）。
+	pendingTotal := func(t *testing.T, repos *repository.Repository, userID int64) int64 {
+		t.Helper()
+		_, total, err := repos.ListOrders(ctx, inputmodel.OrderQuery{
+			UserID: userID, Status: &pendingStatus,
+		})
+		require.NoError(t, err)
+		return total
+	}
+	orderStatus := func(t *testing.T, repos *repository.Repository, orderID int64) domain.OrderStatus {
+		t.Helper()
+		o, err := repos.GetOrderByID(ctx, orderID)
+		require.NoError(t, err)
+		return o.Status
+	}
+
+	t.Run("动作 C 到期收口 ⇒ 同槽 pending 单 closed", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-l92-c", domain.PeriodKindDays, 30, 4_000, 2_000)
+		u := pgSubUserRow(t, repos, "sweep-l92-c@example.com", 0)
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			false, 0, now.Add(-time.Hour), plan.Allowance)
+		// 余额不足分支留下的续费单（槽 1 = nextIssueSlot）。
+		ord := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, plan.Price)
+		require.EqualValues(t, 1, pendingTotal(t, repos, u.ID))
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Expired)
+
+		require.Equal(t, domain.OrderStatusClosed, orderStatus(t, repos, ord.ID),
+			"终止后同槽未决单必须 closed")
+		require.Zero(t, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPending))
+		require.Zero(t, pendingTotal(t, repos, u.ID),
+			"用户订单列表不得再显示这张「待支付」")
+
+		// 付款回调（closed 是终态）：走既有 fail+closed 口径——返回 ErrOrderClosed，
+		// 订单**保持** closed（不复活、不入账）。
+		closedOrd, err := repos.GetOrderByID(ctx, ord.ID)
+		require.NoError(t, err)
+		_, payErr := svc.CompleteOrder(ctx, subPaidInput(closedOrd))
+		require.ErrorIs(t, payErr, ErrOrderClosed, "closed 单收到成功通知必须 fail")
+		require.Equal(t, domain.OrderFailReasonClosed, OrderFailReason(payErr),
+			"fail_reason=closed（handler 按 200 fail 落审计）")
+		require.Equal(t, domain.OrderStatusClosed, orderStatus(t, repos, ord.ID),
+			"closed 是终态：回调不得把它改回 paid")
+
+		// 幂等：再跑一轮不再动这张单、不再写事件。
+		res2, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res2.Expired)
+		require.Equal(t, domain.OrderStatusClosed, orderStatus(t, repos, ord.ID))
+		require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventExpired))
+	})
+
+	t.Run("动作 B 整周期滞后 ⇒ 同槽 pending 单 closed", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-l92-lag", domain.PeriodKindDays, 30, 4_000, 2_000)
+		u := pgSubUserRow(t, repos, "sweep-l92-lag@example.com", 0)
+		// 下一整周期（+30d）也已过去 ⇒ 走 renewal_lag。
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 7, now.AddDate(0, 0, -40), plan.Allowance)
+		ord := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, plan.Price)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Expired)
+
+		require.Equal(t, domain.OrderStatusClosed, orderStatus(t, repos, ord.ID),
+			"lag 终止后同槽未决单必须 closed")
+		require.Zero(t, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPending))
+		require.Zero(t, pendingTotal(t, repos, u.ID))
+		require.Equal(t, "renewal_lag", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventExpired))
+	})
+
+	t.Run("折算为 0 收口 ⇒ 同槽 pending 单 closed", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-l92-pro", domain.PeriodKindDays, 30, 4_000, 2_000)
+		u := pgSubUserRow(t, repos, "sweep-l92-pro@example.com", 100_000)
+		// grace_days=0：否则 ③「宽限用尽」先返回，走不到折算预判。
+		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
+			true, 0, now.Add(-(29*24+21)*time.Hour), plan.Allowance)
+		ord := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, plan.Price)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Expired)
+
+		require.Equal(t, domain.OrderStatusClosed, orderStatus(t, repos, ord.ID),
+			"折算为 0 收口后同槽未决单必须 closed")
+		require.Zero(t, pendingTotal(t, repos, u.ID))
+		require.Equal(t, "proration_zero", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventExpired))
+	})
+
+	t.Run("动作 A 排期滞后 ⇒ 槽 0 pending 单 closed", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-l92-alag", domain.PeriodKindDays, 30, 600, 300)
+		u := pgSubUserRow(t, repos, "sweep-l92-alag@example.com", 0)
+		// admin 行没有已付单（A 的候选只看 source='admin'）；这里挂一张历史遗留的未决单，
+		// 正是「订阅终止了、单还挂在用户列表上待支付」的形态。
+		started := now.AddDate(0, 0, -40)
+		sub := pgSubSeed(t, repos, &domain.Subscription{
+			UserID: u.ID, PlanID: plan.ID,
+			PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance,
+			Status: domain.SubscriptionStatusPending, Source: domain.SubscriptionSourceAdmin,
+			StartedAt: started, PeriodStart: started,
+			PeriodEnd: started.AddDate(0, 0, 30), AnchorDay: started.Day(),
+		})
+		ord := pgSubSeedOrder(t, repos, sub.ID, u.ID, 0, 0, plan.Price)
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.Expired)
+
+		require.Equal(t, domain.OrderStatusClosed, orderStatus(t, repos, ord.ID),
+			"activation_lag 终止后槽 0 未决单必须 closed")
+		require.Zero(t, pendingTotal(t, repos, u.ID))
+		require.Equal(t, "activation_lag", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventExpired))
+	})
+}
+
 // ---------- 辅助 ----------
 
 // ptrOf 取地址（断言周期行 order_id 用）。

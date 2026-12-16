@@ -305,6 +305,22 @@
 
 ## 最近变更
 
+- 2026-12（`subscription-sweep` E2，整支评审 L1/L2）：新增「折算不足 ⇒ **终止**」与
+  「终止 ⇒ **关闭同槽未决续费单**」两条钱/UX 收口（详见上文 sweep 节）：
+  `issueRenewalTx` 的 skipped 分支（以及动作 A 的 admin 免单 skipped 分支）改调
+  `terminateSkippedSlotTx` 并把结局映射为 `sweepRenewExpired` / `sweepActivateExpired`；
+  四条终止路径（C / B-lag / proration / A-lag）在落 expired 后调
+  `repository.ClosePendingSubscriptionOrders`；`mismatchTx` 删掉恒为 `(worker, 0)` 的
+  `actor/actorID` 两形参（五个调用点同款）。**生产行为改动仅限这四条终止路径**：
+  已付/免单却发不出授信的行不再每 tick 重写事件，订阅终止时那一槽的待支付单被关掉。
+  PG 面新增 `TestSweepProratedPaidOrderTerminal_PG`（两轮事件计数不增长）与
+  `TestSweepTerminationClosesPendingOrders_PG`（四条路径 + 用户列表 + 付款回调
+  fail+closed）；两条都用变异验证（撤掉终止/撤掉关单各自必红）。
+- 2026-12（`subscription-sweep` E2，spec v6 口径登记）：① 慢轮阈值是 **`>= 5s`**
+  （`sweepRoundIsSlow(threshold) == true`，单测钉住下界与阈值本身）；② 动作 D 的候选
+  查询**用库时钟**——`ListSweepAbandonedUserIDs` 的形参 `now` 仅为接口一致而保留，
+  谓词里的 `o.expires_at > now()` 是 PG 服务端时间（与 `CancelAbandonedPurchasePendings`
+  同一份谓词文本，单源）；③ `mismatchTx` 收敛为 `(sub, ord, slot, lane)` 四形参。
 - 2026-12（`subscription-sweep` E2，评审 B2 的 3 Low）：上文 sweep 节的 A24 口径修正为
   「动作 A 的**admin 免单分支**不改 `sub.Price`；**采购 paid 单分支**经 `issueRenewalTx`
   置 `sub.Price=charged`」，并新增一条**只登记不修**的残留（跨用户/多余 paid 单审计每
@@ -510,9 +526,36 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   三个调用点（已付单补发 / admin 免单 / 余额扣款）只写"各自不同的那一步"（建单/扣款），
   收口顺序与结局事件映射**只有一份**。`ord == nil ⇒ charged = 0`；`sub.Price = charged` 是
   全仓唯一的 A24 写点。结局映射：`issued` ⇒（`mode=audit` 时）`renewed`、`already` ⇒
-  `double_pay`、`skipped` ⇒ `late_payment_manual(reason=prorated_to_zero)`；
+  `double_pay`、`skipped` ⇒ **终止**（`terminateSkippedSlotTx` + `late_payment_manual
+  (reason=prorated_to_zero)` + `expired(reason=proration_zero)`，返回 `sweepRenewExpired`）；
   `mode=silent` 时成功事件由调用方写（动作 A 的成功事件是 `scheduled_activated`，不是
   `renewed`）。**新增续费分支必须复用这两个原语**，不要再抄一遍 close/issue/事件。
+- **「折算不足 ⇒ 终止」是钱路径的收口（整支评审 L9-1）**：`issueTx` 在 `bp < 100`（或折算
+  后授信为 0）时**不建周期行、也不改订阅状态**，只写一条 `cycle_skipped(prorated_to_zero)`。
+  如果命中 skipped 后只是补一条 `late_payment_manual`，行就永远留在 A/B 的候选集里
+  （A：`status NOT IN ('expired','canceled')` 且无周期行；B：`status IN ('active','grace')`）
+  ⇒ **每个 tick 再写一遍**同一对事件，宽限越长放大越狠（一笔付款把事件表写爆）。因此：
+  `issueRenewalTx` 的 skipped 分支与动作 A 的 admin 免单 skipped 分支都调
+  `terminateSkippedSlotTx`（收口未收口周期 → 关同槽未决单 → **显式**
+  `UpdateSubscriptionStatus(expired)`），并**恰好各写一次** `cycle_skipped`
+  （由 `issueTx` 写）/ `late_payment_manual` / `expired`。终止后候选谓词天然排除该行 ⇒
+  重跑不增长（PG `TestSweepProratedPaidOrderTerminal_PG` 连跑两轮钉住）。已收的钱仍留
+  `late_payment_manual` 供人工退款。动作 A 的 outcome 是 `sweepActivateExpired`（计入
+  `/ops` 的 `expired`，**不**记 `scheduled_activated`）；B 的三条分支返回
+  `sweepRenewExpired`。
+- **终止必须关闭同槽未决续费单（整支评审 L9-2）**：四条终止路径（动作 C 的 `expireOne`、
+  动作 B 的 `renewalLagTx`、折算为 0 的 `skipProratedCycleTx`/`terminateSkippedSlotTx`、
+  动作 A 的 `activationLagTx`）在收口/落 expired 之后都要调
+  `ClosePendingSubscriptionOrders(subID, slot, 0)`（`status='pending' → 'closed'`，
+  进 `SubscriptionTxStore`）。槽号取「**这一槽**」：C 用 `nextIssueSlot(cycles)`（余额不足
+  分支留下的续费单就在这一槽）、B 的 lag/proration 用 `next`、A 的 lag 用 `0`。
+  为什么：订阅落终态后那一槽永远不会再发放（履约分支对 expired/canceled 只写
+  `late_payment_manual`），不关单就是用户订单列表里永久挂着一张「待支付」，付了钱什么也
+  拿不到。`closed` 是终态：付款回调对 closed 单走既有 **fail + closed**（`CompleteOrder`
+  返回 `ErrOrderClosed` → `fail_reason=closed` 的 200 fail，订单不复活）。
+  **例外**：余额不足那一轮的 pending 单**不**关闭（`grace_days>0` 时订阅还在宽限，
+  用户还能外部渠道补付；`grace_days=0` 派生 expired 的那轮同样留给付款路径的
+  `late_payment` 分支）——关单只发生在**显式终止**路径上。
 - **`renewal_failed` 只在**新建 pending 单那一轮写一次**（复用单不再写）——否则宽限期的
   每个 tick 都会写一条，事件表被放大成噪音。
 - **折算预判在扣款之前（评审 A 的 F3）**：`renewWithBalanceTx` 的**第一句**是
@@ -576,6 +619,7 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   =1% 正常扣款）/ E2-4 余额不足（order pending + grace/expired + 不重复写
   `renewal_failed` + F2 的 `expired` 恰好一条）/ E2-5 整周期滞后 / E2-6 到期与宽限用尽
   （含 `unused_amount` 快照）/ E2-7 弃单 / E2-8 并发（双 worker / **先 sweep 后付款** /
-  **先付款后 sweep** / 真并发「白名单错误 + 不变式」三段））；非 PG 面（生命周期/动态
-  间隔/单趟有界/失效合并/`renewalPrice` 的 D6 与跳过哨兵/慢轮谓词）在
-  `subscription_sweep_test.go`。
+  **先付款后 sweep** / 真并发「白名单错误 + 不变式」三段）/ **L9-1 已付单折算 <1% 终止
+  且两轮不放大** / **L9-2 四条终止路径关同槽 pending 单 + 付款回调 fail+closed**）；
+  非 PG 面（生命周期/动态间隔/单趟有界/失效合并/`renewalPrice` 的 D6 与跳过哨兵/慢轮
+  谓词）在 `subscription_sweep_test.go`。
