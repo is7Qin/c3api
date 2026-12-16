@@ -34,9 +34,8 @@
 // 数据安全约束（X7 / O5-F1，纯逻辑在 `@/lib/org-draft.ts` + `org-draft.test.ts`）：
 //   - 详情加载失败 = **禁止编辑、禁止保存** + 显式错误（绝不用空数组兜底——那样
 //     保存一次就会清空该组织的全部授予/成员）；
-//   - 预填在 useEffect 里做（render 期 setState 已删），且只填一次：失败重试/后台
-//     刷新不会覆盖用户正在编辑的草稿；
-//   - 三个 mutation 合成**一次确认 + 顺序执行 + 失败即中止**：后端没有跨端点事务，
+//   - 编辑值覆盖在详情之上；部分成功后刷新读面，保留未成功编辑；
+//   - 只提交有变化的部分，**一次确认 + 顺序执行 + 失败即中止**：后端没有跨端点事务，
 //     前端不许「尽力而为」地继续下一步；每步失败都带步骤名渲染错误（不得 alert）。
 
 import { useEffect, useState } from 'react'
@@ -84,15 +83,17 @@ import { useDebounced } from '@/lib/use-debounced'
 import {
   addOrgAssignment,
   addOrgMemberId,
-  bodyFromAssignments,
   draftFromDetail,
   isOrgDraftReady,
-  orgDraftProblem,
+  pendingOrgEdits,
+  planOrgSave,
   removeOrgAssignment,
   removeOrgMemberId,
   runOrgSaveSequence,
   setOrgAssignmentMultiplier,
   type OrganizationDetailDraft,
+  type OrgSavePlan,
+  type OrgSaveStep,
 } from '@/lib/org-draft'
 import type { components } from '@/lib/api/schema'
 
@@ -301,9 +302,7 @@ export default function Organizations() {
         <OrganizationEditor
           org={editing}
           onClose={() => setEditing(null)}
-          onSaved={() => {
-            void qc.invalidateQueries({ queryKey: ['organizations'] })
-          }}
+          refresh={() => qc.invalidateQueries({ queryKey: ['organizations'] })}
         />
       )}
 
@@ -462,34 +461,36 @@ type IdNameCache = Map<number, string>
 function OrganizationEditor({
   org,
   onClose,
-  onSaved,
+  refresh,
 }: {
   org: Organization
   onClose: () => void
-  onSaved: () => void
+  refresh: () => Promise<void>
 }) {
   const { t } = useTranslation()
   const detail = useQuery({
     queryKey: ['organizations', org.ID],
     queryFn: () => api.getOrganization(org.ID),
+    select: draftFromDetail,
   })
 
-  const [draft, setDraft] = useState<OrganizationDetailDraft | null>(null)
+  // 每次成功重读（包括重连、分步失败后的刷新）先按旧基准筛选编辑，再换基准。
+  const refreshed = detail.isSuccess && detail.fetchStatus === 'idle' ? detail.data : null
+  const [initial, setInitial] = useState(refreshed)
+  const [edits, setEdits] = useState<Partial<OrganizationDetailDraft>>({})
   const [confirmOpen, setConfirmOpen] = useState(false)
+  if (refreshed && refreshed !== initial) {
+    setInitial(refreshed)
+    if (initial) setEdits(pendingOrgEdits(edits, initial, refreshed))
+  }
 
-  // 预填只做一次（useEffect，不在 render 期写状态）：详情到手 → 草稿；失败重试或
-  // 后台 revalidate 都不覆盖用户编辑。draft === null 是「未就绪」的唯一判据；
-  // 投影/加载失败判据在 @/lib/org-draft（node:test 覆盖，X7）。
-  useEffect(() => {
-    if (draft !== null) return
-    const next = draftFromDetail(detail.data)
-    if (next !== null) setDraft(next)
-  }, [detail.data, draft])
-
-  // 加载失败（或详情缺失）= 禁止编辑/保存：绝不用空数组兜底——那会在保存时把
-  // 该组织的成员与授予整体清空（数据丢失）。
-  const loadFailed = detail.isError
+  // 后台刷新时保持输入框挂载；未同步到最新成功读取的详情前禁止保存。
+  const draft = initial && { ...initial, ...edits }
+  const loadFailed = detail.isError || (detail.isSuccess && !detail.data)
   const ready = isOrgDraftReady(draft, loadFailed)
+  const plan = ready && draft && initial && initial === refreshed ? planOrgSave(draft, initial) : null
+  const problem = plan && 'code' in plan ? plan : null
+  const changes = plan && !('code' in plan) && (plan.patch || plan.members || plan.assignments) ? plan : null
 
   // —— 成员候选（服务端搜索；空搜索词不发请求；候选 20）——
   const [memberTerm, setMemberTerm] = useState('')
@@ -542,46 +543,50 @@ function OrganizationEditor({
   for (const c of groupCandidates.data ?? []) groupNames.set(c.id, c.label)
 
   const saveMut = useMutation({
-    // 一次确认 = 三次写，但**顺序执行、失败即中止**（后端无跨端点事务）：
-    // 每步失败都包上步骤名，让用户知道停在哪一步、哪些还没写。
-    mutationFn: async (d: OrganizationDetailDraft) => {
-      const owner = Number(d.ownerText)
-      // owner 必须在成员列表里（服务端要求）：正常路径下选中 owner 就自动入集合，
-      // 这里再兜一次——缺失即把 owner 并入（intent 明确的补全，不是猜）。
-      const uids = d.memberIds.includes(owner) ? d.memberIds : addOrgMemberId(d.memberIds, owner)
-      await runOrgSaveSequence([
-        {
-          label: t('organizations.stepOrganization'),
-          run: () => api.patchOrganization(org.ID, { name: d.name.trim(), status: d.status }),
+    mutationFn: async ({ patch, members, assignments }: OrgSavePlan) => {
+      const steps: OrgSaveStep[] = []
+      if (patch) steps.push({
+        label: t('organizations.stepOrganization'),
+        run: async () => {
+          await api.patchOrganization(org.ID, patch)
+          setEdits(({ name: _name, status: _status, ...pending }) => pending)
         },
-        {
-          label: t('organizations.stepMembers'),
-          run: () => api.setOrganizationMembers(org.ID, { owner_user_id: owner, user_ids: uids }),
+      })
+      if (members) steps.push({
+        label: t('organizations.stepMembers'),
+        run: async () => {
+          await api.setOrganizationMembers(org.ID, members)
+          setEdits(({ ownerText: _owner, memberIds: _ids, ...pending }) => pending)
         },
-        {
-          label: t('organizations.stepAssignments'),
-          run: () => api.setOrganizationGroupAssignments(org.ID, { group_assignments: bodyFromAssignments(d.assignments) }),
-        },
-      ])
+      })
+      if (assignments) steps.push({
+        label: t('organizations.stepAssignments'),
+        run: () => api.setOrganizationGroupAssignments(org.ID, assignments),
+      })
+      await runOrgSaveSequence(steps)
     },
     onSuccess: () => {
       toast.add({ title: t('organizations.saved'), type: 'success' })
       setConfirmOpen(false)
-      onSaved()
+      void refresh()
       onClose()
     },
     onError: (err: unknown) => {
       const message = err instanceof Error ? err.message : String(err)
       toast.add({ title: t('organizations.saveFailed'), description: message, type: 'error' })
+      return refresh()
     },
   })
 
   const update = (patch: Partial<OrganizationDetailDraft>) => {
-    setDraft(prev => (prev === null ? prev : { ...prev, ...patch }))
+    if (ready && !saveMut.isPending) setEdits(prev => ({ ...prev, ...patch }))
   }
-
-  // 保存阻断判据（唯一在 @/lib/org-draft，用例覆盖 name/owner/倍率三档）。
-  const problem = draft === null ? null : orgDraftProblem(draft)
+  const canSave = changes !== null && !saveMut.isPending
+  const saveError = saveMut.isError && (
+    <p className="text-destructive text-sm" role="alert">
+      {saveMut.error instanceof Error ? saveMut.error.message : String(saveMut.error)}
+    </p>
+  )
 
   return (
     <Dialog open onOpenChange={open => !open && onClose()}>
@@ -713,7 +718,7 @@ function OrganizationEditor({
                   {draft.assignments.map(row => {
                     const gid = Number(row.groupId)
                     const name = groupNames.get(gid)
-                    const invalidMult = row.multiplier.trim() !== '' && parseMultiplierInput(row.multiplier) === null
+                    const invalidMult = row.badInput || (row.multiplier.trim() !== '' && parseMultiplierInput(row.multiplier) === null)
                     return (
                       <div key={row.groupId} className="flex flex-wrap items-end gap-2 rounded-md border px-2 py-1.5">
                         <Badge
@@ -736,8 +741,8 @@ function OrganizationEditor({
                             placeholder={t('organizations.multiplierPlaceholder')}
                             aria-invalid={invalidMult}
                             className="h-8"
-                            onChange={e => update({
-                              assignments: setOrgAssignmentMultiplier(draft.assignments, gid, e.target.value),
+                            onInput={({ currentTarget }) => update({
+                              assignments: setOrgAssignmentMultiplier(draft.assignments, gid, currentTarget.value, currentTarget.validity.badInput),
                             })}
                           />
                         </div>
@@ -771,20 +776,19 @@ function OrganizationEditor({
         )}
 
         {/* 保存阻断的原因行内展示（不得 alert；与服务端 400 文案并列在同一位置） */}
-        {draft !== null && problem !== null && (
-          <p className="text-destructive text-sm">
-            {problem.code === 'name'
-              ? t('organizations.blockedName')
-              : problem.code === 'owner'
-                ? t('organizations.blockedOwner')
-                : t('organizations.blockedMultiplier', { group: `#${problem.groupId}` })}
+        {problem && (
+          <p className="text-destructive text-sm" role="alert">
+            {{
+              name: t('organizations.blockedName'),
+              status: t('organizations.blockedStatus'),
+              owner: t('organizations.blockedOwner'),
+              members: t('organizations.blockedMembers'),
+              assignments: t('organizations.blockedAssignments'),
+              multiplier: t('organizations.blockedMultiplier', { group: `#${problem.groupId}` }),
+            }[problem.code]}
           </p>
         )}
-        {saveMut.isError && (
-          <p className="text-destructive text-sm">
-            {saveMut.error instanceof Error ? saveMut.error.message : String(saveMut.error)}
-          </p>
-        )}
+        {!confirmOpen && saveError}
 
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>
@@ -792,25 +796,32 @@ function OrganizationEditor({
           </Button>
           <Button
             onClick={() => setConfirmOpen(true)}
-            disabled={draft === null || !ready || saveMut.isPending || problem !== null}
+            disabled={!canSave}
           >
             {saveMut.isPending ? t('common.saving') : t('common.saveChanges')}
           </Button>
         </DialogFooter>
       </DialogContent>
 
-      {/* 三连写合成一次确认：明确告知「顺序执行 + 失败即中止 + 替换式语义」。 */}
+      {/* 分步保存只确认一次；保留失败步骤，重试时只写仍有差异的部分。 */}
       <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t('organizations.saveConfirmTitle')}</DialogTitle>
             <DialogDescription>{t('organizations.saveConfirmHint')}</DialogDescription>
           </DialogHeader>
+          {saveError}
+          {loadFailed && <p className="text-destructive text-sm">{t('organizations.loadFailed')}</p>}
           <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmOpen(false)} disabled={saveMut.isPending}>
               {t('common.cancel')}
             </Button>
-            <Button onClick={() => draft && saveMut.mutate(draft)} disabled={saveMut.isPending}>
+            <Button
+              aria-label={t('common.save')}
+              aria-busy={saveMut.isPending}
+              onClick={() => changes && saveMut.mutate(changes)}
+              disabled={!canSave}
+            >
               {saveMut.isPending ? t('common.saving') : t('common.save')}
             </Button>
           </DialogFooter>

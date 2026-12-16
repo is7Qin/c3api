@@ -28,8 +28,8 @@ package repository
 //  2. `SELECT id FROM organizations WHERE id=$1 FOR KEY SHARE`（本文件的
 //     lockOrganizationKeyShare——**必须在 org_members 之前**：成员行锁先于组织行
 //     会与 P1 替换写 `organizations → org_members` 成环）；
-//  3. 幂等检查（org_balance_logs.request_key；钱包行已锁 ⇒ 同组织并发同 key 串行）；
-//  4. `SELECT role … FROM org_members … FOR UPDATE`（owner 复核，K9）；
+//  3. `SELECT … FROM org_members … FOR UPDATE`（active owner 复核，含重放，K9）；
+//  4. 核对资金流水和转账审计（钱包行已锁 ⇒ 同组织并发同 key 串行）；
 //  5. 条件 UPDATE users（**users 永远最后**；条件更新 = NO KEY UPDATE，与 FK 的
 //     KEY SHARE 兼容，禁止 FOR UPDATE users）。
 //
@@ -315,7 +315,7 @@ func (r *OrgRepo) LockOrgOwner(ctx context.Context, orgID, userID int64) error {
 	if err != nil {
 		return err
 	}
-	if m.Role != domain.OrgRoleOwner {
+	if m.Status != domain.OrgMembershipStatusActive || m.Role != domain.OrgRoleOwner {
 		return fmt.Errorf("%w: org owner required", ErrNotFound)
 	}
 	return nil
@@ -547,7 +547,7 @@ func (r *OrgRepo) AcceptOrgInviteMembership(ctx context.Context, orgID, inviteID
 // organizations——见文件头 K7′ 说明）。
 //
 // 语句序（不可交换）：钱包行 FOR UPDATE → organizations FOR KEY SHARE →
-// 幂等键检查 → owner 复核 → 成员行/目标校验 → 钱包写 → users 条件更新 →
+// owner 复核 → 幂等键检查 → 成员行/目标校验 → users 条件更新 → 钱包写 →
 // org 流水 → 用户流水 → 审计。任何一步失败整事务回滚。
 func (r *OrgRepo) TransferOrgFunds(ctx context.Context, req *domain.OrgTransferRequest) (*domain.OrgTransferResult, error) {
 	if req == nil || req.OrgID <= 0 || req.ActorID <= 0 ||
@@ -563,22 +563,25 @@ func (r *OrgRepo) TransferOrgFunds(ctx context.Context, req *domain.OrgTransferR
 	if err := r.lockOrganizationKeyShare(ctx, req.OrgID); err != nil {
 		return nil, err
 	}
-	// ③ 幂等：同组织同 request_key 已有流出 ⇒ 重放（返回当前快照，不动账）。
-	key := req.RequestKey
-	replay, err := r.orgFundReplay(ctx, req.OrgID, &key)
-	if err != nil {
-		return nil, err
-	}
-	if replay {
-		return r.orgTransferReplay(ctx, req)
-	}
-	// ④ 锁序第三项：owner 复核（K9，事务内二次校验；非 owner = 404）。
+	// ③ 锁序第三项：重放也必须是现任 owner（K9；非 owner = 404）。
 	if err := r.LockOrgOwner(ctx, req.OrgID, req.ActorID); err != nil {
 		return nil, err
 	}
 	target := req.TargetUserID
 	if target == 0 {
 		target = req.ActorID
+	}
+	// ④ 方向、金额、操作者和规范化目标都与原交易一致才可回执。
+	kind := domain.OrgBalanceKindTransferIn
+	if req.Direction == domain.OrgTransferDirectionOut {
+		kind = domain.OrgBalanceKindTransferOut
+	}
+	replay, err := r.orgFundReplay(ctx, req.OrgID, &req.RequestKey, kind, req.AmountMillis, &req.ActorID, &target)
+	if err != nil {
+		return nil, err
+	}
+	if replay {
+		return r.orgTransferReceipt(ctx, req, wallet, target, true)
 	}
 	if req.Direction == domain.OrgTransferDirectionIn && target != req.ActorID {
 		// in 的方向是「我 → 组织」：付款方只能是调用者本人。service 已校验，这里是
@@ -631,20 +634,13 @@ func (r *OrgRepo) transferIn(ctx context.Context, req *domain.OrgTransferRequest
 	}); err != nil {
 		return nil, err
 	}
-	targetFunds, err := r.getOrgMemberFunds(ctx, req.OrgID, target)
-	if err != nil {
-		return nil, err
-	}
-	return &domain.OrgTransferResult{
-		Direction: req.Direction, AmountMillis: req.AmountMillis, TargetUserID: target,
-		Wallet: next, TargetFunds: *targetFunds,
-	}, nil
+	return r.orgTransferReceipt(ctx, req, next, target, false)
 }
 
 // transferOut 组织余额 → 成员/自己（1:1，平台不增值；spec §19 用户裁决）。目标
 // 必须是本组织 active 成员（FOR UPDATE；缺失/removed 一律 404）。
 func (r *OrgRepo) transferOut(ctx context.Context, req *domain.OrgTransferRequest, wallet *domain.OrgWallet, target int64) (*domain.OrgTransferResult, error) {
-	// ⑤ 目标成员行锁（锁序第三项；owner 行已在 ④ 锁过，同 tx 重复锁同一行安全）。
+	// ⑤ 目标成员行锁（锁序第三项；owner 行已在 ③ 锁过，同 tx 重复锁同一行安全）。
 	m, err := r.LockOrgMember(ctx, req.OrgID, target)
 	if err != nil {
 		return nil, err
@@ -685,37 +681,20 @@ func (r *OrgRepo) transferOut(ctx context.Context, req *domain.OrgTransferReques
 	}); err != nil {
 		return nil, err
 	}
-	targetFunds, err := r.getOrgMemberFunds(ctx, req.OrgID, target)
-	if err != nil {
-		return nil, err
-	}
-	return &domain.OrgTransferResult{
-		Direction: req.Direction, AmountMillis: req.AmountMillis, TargetUserID: target,
-		Wallet: next, TargetFunds: *targetFunds,
-	}, nil
+	return r.orgTransferReceipt(ctx, req, next, target, false)
 }
 
-// orgTransferReplay 幂等重放的返回：**不动账**，读当前钱包与目标成员资金事实
-// （与 P3 credit/debit 的重放语义逐字一致：返回现状 + duplicated=true）。
-//
+// orgTransferReceipt 只回已提交或核对过的交易事实 + 锁内钱包和成员资金快照。
 // **不回显目标成员的 users.balance**（F6）：个人余额是跨用户钱包披露面，回执只给
 // 组织侧余额/应收 + 目标成员的额度与用量（roster 白名单同集合）。
-func (r *OrgRepo) orgTransferReplay(ctx context.Context, req *domain.OrgTransferRequest) (*domain.OrgTransferResult, error) {
-	target := req.TargetUserID
-	if target == 0 {
-		target = req.ActorID
-	}
-	cur, err := r.GetOrgWallet(ctx, req.OrgID)
-	if err != nil {
-		return nil, err
-	}
+func (r *OrgRepo) orgTransferReceipt(ctx context.Context, req *domain.OrgTransferRequest, wallet *domain.OrgWallet, target int64, duplicated bool) (*domain.OrgTransferResult, error) {
 	targetFunds, err := r.getOrgMemberFunds(ctx, req.OrgID, target)
 	if err != nil {
 		return nil, err
 	}
 	return &domain.OrgTransferResult{
 		Direction: req.Direction, AmountMillis: req.AmountMillis, TargetUserID: target,
-		Wallet: cur, TargetFunds: *targetFunds, Duplicated: true,
+		Wallet: wallet, TargetFunds: *targetFunds, Duplicated: duplicated,
 	}, nil
 }
 

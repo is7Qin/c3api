@@ -139,6 +139,14 @@ describe('A11 编辑窗口：搜索即添加（共享 filter-combobox，全仓�
     assert.match(SHARED, /t\('logs\.filter\.searching'\) : t\('logs\.filter\.noMatch'\)/)
   })
 
+  it('详情刷新暂停时不得用缓存生成提交计划，保存与确认重试都要等到读完', () => {
+    const src = stripComments(ADMIN)
+    assert.ok(/const refreshed = detail\.isSuccess && detail\.fetchStatus === 'idle' \? detail\.data : null/.test(src),
+      'paused 时缓存仍可为 isSuccess 且非 isFetching，不能视作刷新成功')
+    assert.match(src, /initial === refreshed \? planOrgSave\(draft, initial\) : null/)
+    assert.equal((src.match(/disabled=\{!canSave\}/g) ?? []).length, 2, '保存与确认共用同一判据')
+  })
+
   it('每行倍率输入走 parseMultiplierInput / MIN_MULTIPLIER_STEP（不得写 0.1）', () => {
     assert.match(ADMIN, /step=\{MIN_MULTIPLIER_STEP\}/)
     assert.match(ADMIN, /max=\{MAX_MULTIPLIER\}/)

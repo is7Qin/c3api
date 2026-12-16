@@ -448,7 +448,9 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   **转账锁序（K7′ 权威序）**：`TransferOrgFunds` 的前两条语句就是
   `org_wallets(FOR UPDATE) → organizations(FOR KEY SHARE)`（之后才 `org_members →
   users`）；**不预锁 organizations**（钱包类事务先锁组织行会与结算车道反向成环）。
-  `LockOrgOwner` 是写命令的事务内二次校验（非 owner = ErrNotFound ⇒ 404）；
+  `LockOrgOwner` 复核 active owner（含转账重放；非 owner = ErrNotFound ⇒ 404）。
+  `orgFundReplay` 在钱包锁内核对同一组织/键的动作、金额、可空 actor；转账还须同动作、
+  同 actor 的审计证明规范化目标，不符或缺失 ⇒ ErrConflict（409）。重放复用已锁钱包。
   `RemoveOrgMember` 软删 + 审计、`AcceptOrgInviteMembership` removed 行原地再激活。
   **成员自退是独立原语 `LeaveOrgMember`**（spec org-member-selfservice S2）：首语句
   `LockOrganization` → `LockOrgMember` → `role='owner' ⇒ ErrConflict`（409，**不需要**

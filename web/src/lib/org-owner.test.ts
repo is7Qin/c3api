@@ -6,7 +6,7 @@
 //
 // 最要紧的一组是**转账 `request_key` 换代规则**（A12 的断言）：
 //   - 同一载荷重试 ⇒ 复用同一 key（否则重试 = 双记账）；
-//   - 方向 / 金额 / 目标 / memo 任一变更 ⇒ 换新 key（否则显示成功但未动账）；
+//   - 方向 / 金额 / 目标 / memo 任一变更 ⇒ 换新 key；
 //   - 成功后基线复位 ⇒ 同一载荷再提交是新转账（新 key）。
 // 其余：金额/额度转换的拒绝面（前端不发必然 400 的请求）、窗口上限镜像、审计词表映射。
 import { describe, it } from 'node:test'
@@ -80,7 +80,7 @@ describe('转账幂等键换代（A12）', () => {
     assert.equal(same, first)
   })
 
-  it('目标变更 ⇒ 换新 key（out 的收款人换了还复用旧 key = 钱进错人却显示成功）', () => {
+  it('目标变更 ⇒ 换新 key（同键不同目标会冲突）', () => {
     const gen = seqGen()
     const inDraft = draft({ direction: 'out', targetUserId: 7 })
     const first = nextTransferKeyState(null, inDraft, gen)
@@ -94,7 +94,7 @@ describe('转账幂等键换代（A12）', () => {
     assert.equal(a, b)
   })
 
-  it('memo 变更 ⇒ 换新 key（重放语义忽略整份载荷，memo 变了复用旧 key 同样静默失败）', () => {
+  it('memo 变更 ⇒ 换新 key（重放不更新备注）', () => {
     const gen = seqGen()
     const first = nextTransferKeyState(null, draft({ memo: 'first' }), gen)
     const next = nextTransferKeyState(first, draft({ memo: 'second' }), gen)

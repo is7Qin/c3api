@@ -9,8 +9,8 @@ package service
 // 平台不增值——用户 2026-12-12 裁决「transfer out 是产品决定」）。
 //
 // 语义（全部在**同一事务**里，锁序由 repository.TransferOrgFunds 落地）：
-//   - `request_key` **必填**幂等（作用域 org_id；重放返回当前快照 + duplicated=true，
-//     与 P3 credit/debit 的重放语义逐字一致）；
+//   - `request_key` **必填**幂等（作用域 org_id；同交易重放返回当前快照 + duplicated=true，
+//     方向、金额、操作者或规范化目标不符则 409）；
 //   - 双分录：`org_balance_logs(kind=transfer_in|transfer_out)` +
 //     用户侧 `balance_logs(source=org_transfer)` + `org_audit_log`（actor/target/prev）；
 //   - `in` 先抵 receivables 再入 balance；`out` 需 `balance >= amount`（否则 409）；
@@ -46,7 +46,7 @@ import (
 )
 
 // TransferOrgFunds 转账（owner 资金命令）。orgID/actorID 来自 OrgScope（中间件已
-// 校验 owner；事务内再校验一次，见 repository.TransferOrgFunds 的 ④）。
+// 校验 owner；事务内重放检查前再校验一次）。
 func (s *Service) TransferOrgFunds(ctx context.Context, orgID, actorID int64, req domain.OrgTransferRequest) (*domain.OrgTransferResult, error) {
 	if orgID <= 0 || actorID <= 0 {
 		return nil, ErrNotFound

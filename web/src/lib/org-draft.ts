@@ -2,7 +2,7 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-// 组织编辑器（/app/organizations）的**纯逻辑**：草稿投影 + 预填 + 三连写编排 +
+// 组织编辑器（/app/organizations）的**纯逻辑**：草稿投影 + 预填 + 分步保存 +
 // 「搜索即添加」的已选集合增量（org-admin-completeness S5 起成员/分组改为搜索添加）。
 //
 // 从 pages/organizations.tsx 抽出（X7 的 P0 数据丢失修复只在页面组件里，node --test
@@ -13,9 +13,8 @@
 //     isOrgDraftReady(draft, loadFailed=true) 恒 false——绝不用空数组兜底，否则
 //     保存一次就会清空该组织的全部授予/成员；
 //   - nil 倍率（授予但不改价）↔ 空文本往返不丢失：'' → null → ''；
-//   - 非法授予行（group_id 非正整数）在提交前丢弃，重复 group_id 去重（权威校验仍在
-//     服务端：组必须存在且未软删、倍率 0..10）；
-//   - 三连写**顺序执行、失败即中止**：后端无跨端点事务，第 N 步失败后不得再执行
+//   - 先校验全部草稿，非法 ID 或倍率阻止所有写入；未变资源不提交；
+//   - 有变化的资源**顺序执行、失败即中止**：后端无跨端点事务，第 N 步失败后不得再执行
 //     第 N+1 步，且错误里带「停在哪一步」，UI 侧由 onError toast + 内联错误渲染。
 //   - 已选集合的增删是**纯函数**（去重、保序）：成员/分组 chip 的每一次点按都走它们，
 //     页面不自己拼数组（拼错一次就是静默丢成员/丢授予）。
@@ -30,7 +29,8 @@ export type OrganizationGroupAssignment = components['schemas']['OrganizationGro
 // AssignmentDraft 授予行草稿：group_id 与倍率都按文本编辑（前端只做拆分/拼接，
 // 业务校验在 service：组必须存在且未软删、倍率 0..10）。分组由搜索选出来（id 已知），
 // 但草稿仍存文本——与倍率输入的文本形态同构，提交体由 bodyFromAssignments 产出。
-export type AssignmentDraft = { groupId: string; multiplier: string }
+// 数字输入框的未完成值（如 1e）和主动清空都读到 ''，只有前者带 badInput。
+export type AssignmentDraft = { groupId: string; multiplier: string; badInput?: boolean }
 
 // OrganizationDetailDraft 编辑器状态：组织字段 + 成员/授予的**集合草稿**。
 // 只有详情加载成功后才存在（null = 未就绪 ⇒ 禁止编辑/保存）。
@@ -52,19 +52,37 @@ export const draftFromAssignments = (rows: OrganizationGroupAssignment[]): Assig
     multiplier: row.price_multiplier === null || row.price_multiplier === undefined ? '' : String(row.price_multiplier),
   }))
 
-// bodyFromAssignments 草稿 → 提交体：明显手误（空/非数字/≤0）的行直接丢弃（与后端
-// 「非法 group_id ⇒ 400」相比这里只是避免明显的手误）。**非整数值（如 "2.5"）有意
-// 透传给服务端**而不是前端丢弃：替换式语义下「静默丢一行」= 撤销该组对组织的授予，
-// 让服务端 400 把选择还给用户比静默撤销安全；权威校验仍在服务端。
-export const bodyFromAssignments = (drafts: AssignmentDraft[]): OrganizationGroupAssignment[] => {
+// 两个替换式 PUT 的上限分别由服务端 orgMaxMembers 和 OrgMaxGroups 校验。
+const ORG_REPLACEMENT_LIMIT = 100
+
+export type OrgDraftProblem = {
+  code: 'name' | 'status' | 'owner' | 'members' | 'assignments' | 'multiplier'
+  groupId?: number
+}
+
+export type OrgSavePlan = {
+  patch?: components['schemas']['OrganizationPatch']
+  members?: components['schemas']['OrganizationMembersBody']
+  assignments?: components['schemas']['OrganizationGroupAssignmentsBody']
+}
+
+const validId = (id: number) => Number.isSafeInteger(id) && id > 0
+const parseId = (text: string) => {
+  const id = Number(text)
+  return validId(id) && String(id) === text.trim() ? id : null
+}
+
+// PUT 替换整个集合。非法值不能静默丢行（撤销授予）或写入 NaN（JSON null）。
+export const bodyFromAssignments = (drafts: AssignmentDraft[]): OrganizationGroupAssignment[] | OrgDraftProblem => {
   const out: OrganizationGroupAssignment[] = []
   const seen = new Set<number>()
   for (const d of drafts) {
-    const id = Number(d.groupId)
-    if (!Number.isFinite(id) || id <= 0 || seen.has(id)) continue
+    const id = parseId(d.groupId)
+    if (id === null || seen.has(id)) return { code: 'assignments' }
     seen.add(id)
-    const trimmed = d.multiplier.trim()
-    out.push({ group_id: id, price_multiplier: trimmed === '' ? null : Number(trimmed) })
+    const multiplier = parseMultiplierInput(d.multiplier)
+    if (d.badInput || (multiplier === null && d.multiplier.trim() !== '')) return { code: 'multiplier', groupId: id }
+    out.push({ group_id: id, price_multiplier: multiplier })
   }
   return out
 }
@@ -99,10 +117,13 @@ export const setOrgAssignmentMultiplier = (
   rows: AssignmentDraft[],
   groupId: number,
   multiplier: string,
+  badInput = false,
 ): AssignmentDraft[] => {
   const key = String(groupId)
   if (!rows.some(r => r.groupId === key)) return rows
-  return rows.map(r => (r.groupId === key ? { ...r, multiplier } : r))
+  const updated: AssignmentDraft = { groupId: key, multiplier }
+  if (badInput) updated.badInput = true
+  return rows.map(r => (r.groupId === key ? updated : r))
 }
 
 // draftFromDetail 详情 → 草稿；**没有详情就没有草稿**（null）。
@@ -127,28 +148,54 @@ export const draftFromDetail = (detail: OrganizationDetail | undefined | null): 
 export const isOrgDraftReady = (draft: OrganizationDetailDraft | null, detailFailed: boolean): boolean =>
   draft !== null && !detailFailed
 
-// OrgDraftProblem 保存前的阻断原因（页面据此禁用保存按钮 + 行内显示原因；
-// **不得 alert**，也不许把非法值发给服务端换一个 400）。
-//   - `name`：trim 后为空（服务端 name 1..64，空名必然 400）；
-//   - `owner`：没有选 owner（org_members 的 owner 是必填且必须出现在 user_ids 里）；
-//   - `multiplier`：某行倍率文本非法（`parseMultiplierInput` 判据：0 / [0.0001, 10]，
-//     `0 < v < 0.0001` 拦下——与后端 `NormalToMultBPChecked` 同口径，不许舍入成 0）。
-export type OrgDraftProblem = { code: 'name' | 'owner' | 'multiplier'; groupId?: number } | null
+// 整份草稿先校验，再产生最多三个请求体。PUT 比集合而非行序；仅成员 PUT 要求 owner。
+export function planOrgSave(draft: OrganizationDetailDraft, initial: OrganizationDetailDraft): OrgSavePlan | OrgDraftProblem {
+  const plan: OrgSavePlan = {}
+  const name = draft.name.trim()
+  if (!name || [...name].length > 64) return { code: 'name' }
+  if (draft.status !== 'active' && draft.status !== 'disabled') return { code: 'status' }
+  const patch: components['schemas']['OrganizationPatch'] = {}
+  if (name !== initial.name.trim()) patch.name = name
+  if (draft.status !== initial.status) patch.status = draft.status
+  if (patch.name || patch.status) plan.patch = patch
 
-export const orgDraftProblem = (draft: OrganizationDetailDraft): OrgDraftProblem => {
-  if (draft.name.trim() === '') return { code: 'name' }
-  if (draft.ownerText.trim() === '') return { code: 'owner' }
-  for (const row of draft.assignments) {
-    if (row.multiplier.trim() === '') continue // 留空 = 授予但不改价（合法）
-    if (parseMultiplierInput(row.multiplier) === null) {
-      return { code: 'multiplier', groupId: Number(row.groupId) }
-    }
+  const ids = new Set(draft.memberIds)
+  if (ids.size !== draft.memberIds.length || !draft.memberIds.every(validId)) return { code: 'members' }
+  if (draft.ownerText !== initial.ownerText || ids.size !== initial.memberIds.length || initial.memberIds.some(id => !ids.has(id))) {
+    if (ids.size > ORG_REPLACEMENT_LIMIT) return { code: 'members' }
+    const owner = parseId(draft.ownerText)
+    if (owner === null || !ids.has(owner)) return { code: 'owner' }
+    plan.members = { owner_user_id: owner, user_ids: draft.memberIds }
   }
-  return null
+
+  const rows = bodyFromAssignments(draft.assignments)
+  if (!Array.isArray(rows)) return rows
+  const before = new Map(initial.assignments.map(row => [row.groupId, row.multiplier]))
+  if (rows.length !== before.size || rows.some(row => before.get(String(row.group_id)) !== String(row.price_multiplier ?? ''))) {
+    if (rows.length > ORG_REPLACEMENT_LIMIT) return { code: 'assignments' }
+    plan.assignments = { group_assignments: rows }
+  }
+  return plan
 }
 
+// 只在详情换基准时按旧值逐字段判断，避免一处非法输入掩盖其它字段的等值编辑。
+// 只有空计划才是等值；有写入或校验错误都保留原始输入。基准未变的字段不打断打字。
+export function pendingOrgEdits(
+  edits: Partial<OrganizationDetailDraft>,
+  initial: OrganizationDetailDraft,
+  refreshed: OrganizationDetailDraft,
+): Partial<OrganizationDetailDraft> {
+  const pending = { ...edits }
+  for (const key of Object.keys(edits) as (keyof OrganizationDetailDraft)[]) {
+    if (initial[key] === refreshed[key]) continue
+    const matches = (base: OrganizationDetailDraft) =>
+      Object.keys(planOrgSave({ ...base, [key]: edits[key] }, base)).length === 0
+    if (matches(initial) && !matches(refreshed)) delete pending[key]
+  }
+  return pending
+}
 
-// OrgSaveStep 三连写的一步：label 是渲染给用户的步骤名（i18n 后的文本）。
+// OrgSaveStep 分步保存的一步：label 是渲染给用户的步骤名（i18n 后的文本）。
 export type OrgSaveStep = { label: string; run: () => Promise<unknown> }
 
 // runOrgSaveStep 给每一步加步骤名：失败抛 `"<步骤名>: <原因>"`。

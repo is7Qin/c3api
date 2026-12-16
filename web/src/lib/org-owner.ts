@@ -4,11 +4,9 @@
 
 // 用户台组织页（/user/organization）owner 面的**纯逻辑**（spec org-admin-completeness S6）：
 //
-//   ① **转账幂等键的换代规则**（A12 的唯一断言面）——服务端对重复 `request_key` 是
-//      「忽略载荷、返回原结果」（`internal/service/org_transfer.go` 的重放语义），所以：
+//   ① **转账幂等键的换代规则**（A12 的唯一断言面）：
 //        - 同一份载荷的重试**必须复用**同一个 key（否则网络抖动重试 = 双记账）；
-//        - 方向/金额/目标（以及 memo，见下）任一变更**必须换新 key**——沿用旧 key 会
-//          「显示成功但未动账」。
+//        - 方向/金额/目标任一变更复用旧 key 会冲突（409）；前端对 memo 变更也换新 key。
 //      换代判据是**载荷指纹**（`transferFingerprint`），不是「点了几次按钮」：页面把
 //      `nextTransferKeyState` 的结果存进 state，成功后才重置基线（成功后同一载荷再提交
 //      是**新**转账，不是重试）。
@@ -63,9 +61,7 @@ export const transferProblem = (draft: TransferDraft): TransferProblem => {
 
 // transferFingerprint 载荷指纹：方向 + 金额（单位）+ 目标 + memo（trim）。
 //
-// 为什么 memo 也进指纹（spec 只点名「方向/金额/目标」）：服务端重放是**整份载荷忽略**，
-// 只认 key。若 memo 变了却复用旧 key，用户看到「成功」但备注没变、账也没动——与
-// 「金额变了复用旧 key」是同一种静默失败。指纹是载荷的**超集**，只会更安全。
+// memo 也进指纹：它不是服务端重放判据；只改备注却复用旧 key，交易会被视为重放，备注不更新。
 export const transferFingerprint = (draft: TransferDraft): string => {
   const units = transferAmountUnits(draft.amountText)
   const target = draft.direction === 'out' ? String(draft.targetUserId ?? '') : ''

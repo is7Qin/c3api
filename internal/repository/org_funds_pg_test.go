@@ -346,6 +346,175 @@ func TestPGOrgWalletIdempotentReplay(t *testing.T) {
 	require.Equal(t, int64(150), w3.Balance)
 }
 
+func TestPGOrgTransferReplayFacts(t *testing.T) {
+	f := newPGOrgFunds(t)
+	ctx := t.Context()
+	f.setPersonalBalance(t, f.owner.ID, 1000)
+	in := domain.OrgTransferRequest{OrgID: f.org.ID, ActorID: f.owner.ID,
+		Direction: domain.OrgTransferDirectionIn, AmountMillis: 300, RequestKey: "in"}
+	out := domain.OrgTransferRequest{OrgID: f.org.ID, ActorID: f.owner.ID, TargetUserID: f.member.ID,
+		Direction: domain.OrgTransferDirectionOut, AmountMillis: 120, RequestKey: "out"}
+	_, err := f.transfer(t, &in)
+	require.NoError(t, err)
+	_, err = f.transfer(t, &out)
+	require.NoError(t, err)
+
+	// 隐式本人和显式本人是同一交易；回执为原交易 + 当前快照。
+	in.TargetUserID = f.owner.ID
+	got, err := f.transfer(t, &in)
+	require.NoError(t, err)
+	require.True(t, got.Duplicated)
+	require.Equal(t, in.Direction, got.Direction)
+	require.Equal(t, in.AmountMillis, got.AmountMillis)
+	require.Equal(t, f.owner.ID, got.TargetUserID)
+	require.Equal(t, f.memberFunds(t, f.owner.ID), got.TargetFunds)
+	require.EqualValues(t, 180, got.Wallet.Balance)
+
+	check := func(name string, req domain.OrgTransferRequest, want error) {
+		t.Run(name, func(t *testing.T) {
+			_, err := f.transfer(t, &req)
+			require.ErrorIs(t, err, want)
+		})
+	}
+	changed := out
+	changed.RequestKey = in.RequestKey
+	check("in 300 then out 120", changed, repository.ErrConflict)
+	changed = in
+	changed.Direction = domain.OrgTransferDirectionOut
+	check("direction", changed, repository.ErrConflict)
+	changed = out
+	changed.AmountMillis++
+	check("amount", changed, repository.ErrConflict)
+	changed = out
+	changed.TargetUserID = 0
+	check("target", changed, repository.ErrConflict)
+
+	_, err = f.repos.ReplaceOrgMembers(ctx, f.org.ID, f.member.ID, []int64{f.owner.ID, f.member.ID})
+	require.NoError(t, err)
+	check("former owner", out, repository.ErrNotFound)
+	changed = out
+	changed.ActorID = f.member.ID
+	check("new owner same target", changed, repository.ErrConflict)
+	_, err = f.conn.Exec(ctx, `UPDATE org_members SET status = 'removed' WHERE org_id = $1 AND user_id = $2`, f.org.ID, f.member.ID)
+	require.NoError(t, err)
+	check("inactive owner", changed, repository.ErrNotFound)
+
+	require.EqualValues(t, 180, f.wallet(t).Balance)
+	require.EqualValues(t, 700, f.userBalance(t, f.owner.ID))
+	require.EqualValues(t, 120, f.userBalance(t, f.member.ID))
+	require.EqualValues(t, 2, f.orgAuditCount(t, ""))
+	require.EqualValues(t, 2, f.ledgerAgg(t).AllRows)
+	for _, id := range []int64{f.owner.ID, f.member.ID} {
+		n, _ := f.transferUserLogAgg(t, id)
+		require.EqualValues(t, 1, n)
+	}
+}
+
+func TestPGOrgTransferReplayRequiresMatchingAudit(t *testing.T) {
+	f := newPGOrgFunds(t)
+	req := domain.OrgTransferRequest{OrgID: f.org.ID, ActorID: f.owner.ID,
+		Direction: domain.OrgTransferDirectionIn, AmountMillis: 50, RequestKey: "audit"}
+	f.setPersonalBalance(t, f.owner.ID, 100)
+	_, err := f.transfer(t, &req)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, key string
+		action    domain.OrgAuditAction
+		actor     int64
+		target    *int64
+	}{
+		{"wrong actor", req.RequestKey, domain.OrgAuditActionTransferIn, f.member.ID, &f.owner.ID},
+		{"wrong action", req.RequestKey, domain.OrgAuditActionTransferOut, f.owner.ID, &f.owner.ID},
+		{"no target", req.RequestKey, domain.OrgAuditActionTransferIn, f.owner.ID, nil},
+		{"missing audit", "different-key", domain.OrgAuditActionTransferIn, f.owner.ID, &f.owner.ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := f.conn.Exec(t.Context(), `UPDATE org_audit_log SET request_key=$1, action=$2, actor_id=$3, target_user_id=$4 WHERE org_id=$5`,
+				tc.key, tc.action, tc.actor, tc.target, f.org.ID)
+			require.NoError(t, err)
+			_, err = f.transfer(t, &req)
+			require.ErrorIs(t, err, repository.ErrConflict)
+		})
+	}
+	require.EqualValues(t, 50, f.wallet(t).Balance)
+	require.EqualValues(t, 50, f.userBalance(t, f.owner.ID))
+	require.EqualValues(t, 1, f.ledgerAgg(t).AllRows)
+}
+
+func TestPGOrgWalletReplaySharedKey(t *testing.T) {
+	f := newPGOrgFunds(t)
+	ctx := t.Context()
+	key := "admin"
+	credit := func(key string, amount int64, actor *int64) error {
+		return f.repos.WithTx(ctx, func(tx repository.TxStore) error {
+			_, _, err := tx.CreditOrgWallet(ctx, f.org.ID, amount, domain.OrgBalanceKindAdminCredit, &key, actor, nil)
+			return err
+		})
+	}
+	require.NoError(t, credit(key, 50, &f.owner.ID))
+	require.NoError(t, credit(key, 50, &f.owner.ID))
+	t.Run("actor", func(t *testing.T) { require.ErrorIs(t, credit(key, 50, &f.member.ID), repository.ErrConflict) })
+	t.Run("no actor", func(t *testing.T) { require.ErrorIs(t, credit(key, 50, nil), repository.ErrConflict) })
+	t.Run("amount", func(t *testing.T) { require.ErrorIs(t, credit(key, 49, &f.owner.ID), repository.ErrConflict) })
+	req := domain.OrgTransferRequest{OrgID: f.org.ID, ActorID: f.owner.ID,
+		Direction: domain.OrgTransferDirectionIn, AmountMillis: 50, RequestKey: key}
+	f.setPersonalBalance(t, f.owner.ID, 50)
+	t.Run("admin to transfer", func(t *testing.T) {
+		_, err := f.transfer(t, &req)
+		require.ErrorIs(t, err, repository.ErrConflict)
+	})
+	req.RequestKey = "transfer"
+	_, err := f.transfer(t, &req)
+	require.NoError(t, err)
+	t.Run("transfer to admin", func(t *testing.T) {
+		require.ErrorIs(t, credit(req.RequestKey, 50, &f.owner.ID), repository.ErrConflict)
+	})
+	key = "debit"
+	_, created, err := f.debit(t, 50, &key)
+	require.NoError(t, err)
+	require.True(t, created)
+	t.Run("debit to credit", func(t *testing.T) { require.ErrorIs(t, credit(key, 50, nil), repository.ErrConflict) })
+	t.Run("nil actor to actor", func(t *testing.T) {
+		err := f.repos.WithTx(ctx, func(tx repository.TxStore) error {
+			_, _, err := tx.DebitOrgWallet(ctx, f.org.ID, 50, domain.OrgBalanceKindAdminDebit, &key, &f.owner.ID, nil)
+			return err
+		})
+		require.ErrorIs(t, err, repository.ErrConflict)
+	})
+	require.EqualValues(t, 50, f.wallet(t).Balance)
+	require.EqualValues(t, 3, f.ledgerAgg(t).AllRows)
+}
+
+func TestPGOrgWalletWriteOffReplay(t *testing.T) {
+	f := newPGOrgFunds(t)
+	ctx := t.Context()
+	f.seedOrgRows(t, 1, 150)
+	_, err := f.repos.SettleOrgBatch(ctx, 100, 1, 0)
+	require.NoError(t, err)
+	key := "write-off"
+	write := func(amount int64, actor *int64) (bool, error) {
+		var created bool
+		err := f.repos.WithTx(ctx, func(tx repository.TxStore) error {
+			var err error
+			_, created, err = tx.WriteOffOrgWallet(ctx, f.org.ID, amount, &key, actor, nil)
+			return err
+		})
+		return created, err
+	}
+	created, err := write(50, nil)
+	require.NoError(t, err)
+	require.True(t, created)
+	created, err = write(50, nil)
+	require.NoError(t, err)
+	require.False(t, created)
+	_, err = write(50, &f.owner.ID)
+	require.ErrorIs(t, err, repository.ErrConflict)
+	_, err = write(51, nil)
+	require.ErrorIs(t, err, repository.ErrConflict)
+	require.EqualValues(t, 100, f.wallet(t).Receivables)
+	require.EqualValues(t, 1, f.countOrgLedgerKind(t, domain.OrgBalanceKindWriteOff))
+}
+
 // TestPGOrgWalletCreditCoversReceivables 充值时**先抵应收**再入余额。
 func TestPGOrgWalletCreditCoversReceivables(t *testing.T) {
 	f := newPGOrgFunds(t)

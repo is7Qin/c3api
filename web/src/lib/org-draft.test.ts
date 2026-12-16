@@ -6,7 +6,7 @@
 // P0 数据丢失修复此前只活在页面组件里，node --test 完全测不到。五条判据各一组用例：
 //   - 读失败不得产出可保存草稿（空数组兜底 = 保存一次清空组织）；
 //   - nil 倍率（授予但不改价）↔ 空文本往返不丢；
-//   - 非法/重复授予行在提交前丢弃（权威校验仍在服务端）；
+//   - 非法/重复授予行阻止整份提交，未变资源不写；
 //   - 三连写顺序执行、失败即中止，错误带「停在哪一步」（后端无跨端点事务）；
 //   - 已选集合（成员 chips / 授予 chips）的增删去重保序（S5 的搜索即添加）。
 import { describe, it } from 'node:test'
@@ -18,7 +18,8 @@ import {
   draftFromAssignments,
   draftFromDetail,
   isOrgDraftReady,
-  orgDraftProblem,
+  pendingOrgEdits,
+  planOrgSave,
   removeOrgAssignment,
   removeOrgMemberId,
   runOrgSaveSequence,
@@ -124,25 +125,21 @@ describe('nil 倍率与空文本往返', () => {
   })
 })
 
-describe('非法行丢弃（权威校验在服务端）', () => {
-  it('bodyFromAssignments 丢弃空/非数字/非正 group_id，重复 group_id 去重', () => {
-    assert.deepEqual(
-      bodyFromAssignments([
-        { groupId: '', multiplier: '' },
-        { groupId: 'abc', multiplier: '1' },
-        { groupId: '0', multiplier: '1' },
-        { groupId: '-1', multiplier: '1' },
+describe('替换式授权：非法行阻止整份提交，只有显式移除才撤销', () => {
+  it('不丢行、不截断、不覆盖重复 id', () => {
+    for (const groupId of ['', 'abc', '0', '-1', '2.5', '20x', '1e2', '9007199254740993', '5']) {
+      assert.deepEqual(bodyFromAssignments([
         { groupId: '5', multiplier: '2' },
-        { groupId: '5', multiplier: '3' },
-      ]),
-      [{ group_id: 5, price_multiplier: 2 }],
-    )
+        { groupId, multiplier: '3' },
+      ]), { code: 'assignments' }, groupId)
+    }
   })
 
-  it('非整数 group_id 有意透传给服务端 400（静默丢一行 = 静默撤销，更危险）', () => {
-    assert.deepEqual(bodyFromAssignments([{ groupId: '2.5', multiplier: '1' }]), [
-      { group_id: 2.5, price_multiplier: 1 },
-    ])
+  it('非法倍率不能序列化成 null 或 0', () => {
+    for (const multiplier of ['0.7x', '0.00001', '-1', '11', 'NaN', 'Infinity']) {
+      assert.deepEqual(bodyFromAssignments([{ groupId: '3', multiplier }]),
+        { code: 'multiplier', groupId: 3 }, multiplier)
+    }
   })
 })
 
@@ -201,30 +198,127 @@ describe('搜索即添加：已选集合的增删（S5 / A11）', () => {
   })
 })
 
-describe('保存阻断判据（orgDraftProblem）', () => {
+describe('保存前一次性校验整稿并生成最小写集', () => {
   const base = () => draftFromDetail(detail())!
+  const prepare = (draft: ReturnType<typeof base>, initial = base()) => planOrgSave(draft, initial)
 
-  it('就绪草稿没有阻断原因', () => {
-    assert.equal(orgDraftProblem(base()), null)
+  it('不变、仅重排、等值倍率写法不发任何请求', () => {
+    assert.deepEqual(prepare(base()), {})
+    assert.deepEqual(prepare({ ...base(), name: 'acme', memberIds: [12, 11], assignments: [
+      { groupId: '4', multiplier: '1.50' }, { groupId: '3', multiplier: '  ' },
+    ] }), {})
   })
 
-  it('空名 / 只有空白的名字 ⇒ name', () => {
-    for (const name of ['', '   ']) {
-      assert.deepEqual(orgDraftProblem({ ...base(), name }), { code: 'name' })
+  it('组织 PATCH 只带变化字段；不改成员时不强求补选 owner', () => {
+    assert.deepEqual(prepare({ ...base(), name: ' new ' }), { patch: { name: 'new' } })
+    assert.deepEqual(prepare({ ...base(), status: 'disabled' }), { patch: { status: 'disabled' } })
+    const empty = { ...base(), ownerText: '', memberIds: [] }
+    assert.deepEqual(prepare({ ...empty, name: 'new' }, empty), { patch: { name: 'new' } })
+    assert.deepEqual(prepare({ ...empty, assignments: [] }, empty), { assignments: { group_assignments: [] } })
+    assert.deepEqual(prepare({ ...empty, memberIds: [11] }, empty), { code: 'owner' })
+  })
+
+  it('角色或成员变更只发整份成员，授权行变更只发整份授权', () => {
+    assert.deepEqual(prepare({ ...base(), ownerText: '12' }), { members: { owner_user_id: 12, user_ids: [11, 12] } })
+    assert.deepEqual(prepare({ ...base(), memberIds: [11, 12, 13] }), { members: { owner_user_id: 11, user_ids: [11, 12, 13] } })
+    for (const multiplier of ['0', '10', '0.0001']) {
+      assert.deepEqual(prepare({ ...base(), assignments: [{ groupId: '3', multiplier }] }), {
+        assignments: { group_assignments: [{ group_id: 3, price_multiplier: Number(multiplier) }] },
+      })
+    }
+    assert.deepEqual(prepare({ ...base(), assignments: [] }), { assignments: { group_assignments: [] } })
+  })
+
+  it('非法字段阻断整个计划，不能先改名后失败', () => {
+    const d = { ...base(), name: 'new' }
+    for (const name of ['', '   ', '名'.repeat(65)]) assert.deepEqual(prepare({ ...d, name }), { code: 'name' })
+    assert.deepEqual(prepare({ ...d, status: 'unknown' as never }), { code: 'status' })
+    for (const ownerText of ['', '0', '-1', '11.5', '11x', '11e0', '13']) {
+      assert.deepEqual(prepare({ ...d, ownerText }), { code: 'owner' }, ownerText)
+    }
+    for (const bad of [0, -1, 2.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 12]) {
+      assert.deepEqual(prepare({ ...d, memberIds: [...d.memberIds, bad] }), { code: 'members' })
+    }
+    assert.deepEqual(prepare({ ...d, assignments: [{ groupId: '20x', multiplier: '' }] }), { code: 'assignments' })
+    for (const multiplier of ['0.00001', '0.00004', '0.7x']) {
+      assert.deepEqual(prepare({ ...d, assignments: [{ groupId: '3', multiplier }] }), { code: 'multiplier', groupId: 3 })
     }
   })
 
-  it('没有 owner ⇒ owner（不猜第一个成员）', () => {
-    assert.deepEqual(orgDraftProblem({ ...base(), ownerText: '' }), { code: 'owner' })
+  it('数字框未输入完整时 value 也是空串；只能显式清空才发 null', () => {
+    const d = { ...base(), name: 'new' }
+    const incomplete = setOrgAssignmentMultiplier(d.assignments, 4, '', true)
+    assert.deepEqual(prepare({ ...d, assignments: incomplete }), { code: 'multiplier', groupId: 4 })
+    assert.deepEqual(prepare({ ...d, assignments: setOrgAssignmentMultiplier(incomplete, 4, '') }), {
+      patch: { name: 'new' },
+      assignments: { group_assignments: [{ group_id: 3, price_multiplier: null }, { group_id: 4, price_multiplier: null }] },
+    })
   })
 
-  it('倍率非法 ⇒ multiplier + 命中的 group id；留空合法（授予但不改价）', () => {
-    const rows = [{ groupId: '3', multiplier: '0.00004' }, { groupId: '4', multiplier: '' }]
-    assert.deepEqual(orgDraftProblem({ ...base(), assignments: rows }), { code: 'multiplier', groupId: 3 })
-    // 0 与 [0.0001, 10] 都合法（0 = 免费，不是「未设置」）
-    assert.equal(orgDraftProblem({ ...base(), assignments: [{ groupId: '3', multiplier: '0' }] }), null)
-    assert.equal(orgDraftProblem({ ...base(), assignments: [{ groupId: '3', multiplier: '10' }] }), null)
-    assert.equal(orgDraftProblem({ ...base(), assignments: [{ groupId: '3', multiplier: '0.0001' }] }), null)
+  it('成员和分组 PUT 均有 100 项上限，超限不能先改名', () => {
+    const d = { ...base(), name: 'new' }
+    const ids = Array.from({ length: 101 }, (_, i) => i + 1)
+    assert.deepEqual(prepare({ ...d, memberIds: ids }), { code: 'members' })
+    const assignments = ids.map(id => ({ groupId: String(id), multiplier: '' }))
+    assert.deepEqual(prepare({ ...d, assignments }), { code: 'assignments' })
+  })
+
+  it('首次保存前重读详情：0.5000 等值于旧倍率 0.5，采用新倍率 0.8，只提交改名', () => {
+    const initial = { ...base(), assignments: [{ groupId: '10', multiplier: '0.5' }] }
+    const edits = { name: 'Renamed', assignments: setOrgAssignmentMultiplier(initial.assignments, 10, '0.5000') }
+    const refreshed = { ...initial, assignments: setOrgAssignmentMultiplier(initial.assignments, 10, '0.8') }
+    const draft = { ...refreshed, ...pendingOrgEdits(edits, initial, refreshed) }
+    assert.equal(draft.assignments[0].multiplier, '0.8')
+    assert.deepEqual(prepare(draft, refreshed), { patch: { name: 'Renamed' } })
+  })
+
+  it('改名途中留空不应干扰等值倍率的刷新，补全名称后只提交改名', () => {
+    const initial = base()
+    const edits = { name: '', assignments: setOrgAssignmentMultiplier(initial.assignments, 4, '1.5000') }
+    const refreshed = { ...initial, name: 'server', assignments: setOrgAssignmentMultiplier(initial.assignments, 4, '0.8') }
+    const draft = { ...refreshed, ...pendingOrgEdits(edits, initial, refreshed) }
+    assert.deepEqual(prepare(draft, refreshed), { code: 'name' })
+    assert.deepEqual(prepare({ ...draft, name: 'fixed' }, refreshed), { patch: { name: 'fixed' } })
+  })
+
+  it('每次重读都按上次成功读取的基准判断，等值编辑不覆盖新事实', () => {
+    const initial = base()
+    const edits = { memberIds: [11], assignments: setOrgAssignmentMultiplier(initial.assignments, 4, '1.5000') }
+    const members = { owner_user_id: 11, user_ids: [11] }
+    assert.deepEqual(prepare({ ...initial, ...edits }, initial), { members })
+    const refreshed = { ...initial, assignments: setOrgAssignmentMultiplier(initial.assignments, 4, '0.8') }
+    const pending = pendingOrgEdits(edits, initial, refreshed)
+    assert.deepEqual(prepare({ ...refreshed, ...pending }, refreshed), { members })
+    const synced = { ...refreshed, memberIds: [11] }
+    const next = pendingOrgEdits(pending, refreshed, synced)
+    assert.deepEqual(pendingOrgEdits(next, synced, initial), {})
+  })
+
+  it('刷新无关字段不改输入格式；倍率真改动或未完成时仍能清除其它字段的等值编辑', () => {
+    const initial = base()
+    const formatted = { name: 'acme ', assignments: setOrgAssignmentMultiplier(initial.assignments, 4, '1.5000') }
+    const disabled = { ...base(), status: 'disabled' as const }
+    assert.deepEqual(pendingOrgEdits(formatted, initial, disabled), formatted)
+    const refreshed = { ...disabled, name: 'server', ownerText: '12', memberIds: [12], assignments: [] }
+    for (const multiplier of ['0.7500', '0.00001', '']) {
+      const assignments = setOrgAssignmentMultiplier(initial.assignments, 4, multiplier, multiplier === '')
+      const edits = { name: 'acme', status: initial.status, ownerText: '11', memberIds: [12, 11], assignments }
+      const pending = pendingOrgEdits(edits, initial, refreshed)
+      assert.deepEqual(pending, { assignments })
+      if (multiplier !== '0.7500') {
+        assert.deepEqual(prepare({ ...refreshed, ...pending }, refreshed), { code: 'multiplier', groupId: 4 })
+      }
+    }
+  })
+
+  it('刷新后只重试未成功的成员和授权；成功的资源不重复写', () => {
+    const d = { ...base(), name: 'new', memberIds: [11], assignments: [{ groupId: '4', multiplier: '' }] }
+    const members = { owner_user_id: 11, user_ids: [11] }
+    const assignments = { group_assignments: [{ group_id: 4, price_multiplier: null }] }
+    assert.deepEqual(prepare(d), { patch: { name: 'new' }, members, assignments })
+    const renamed = { ...base(), name: 'new' }
+    assert.deepEqual(prepare(d, renamed), { members, assignments })
+    assert.deepEqual(prepare(d, { ...renamed, memberIds: [11] }), { assignments })
   })
 })
 

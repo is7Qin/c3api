@@ -193,11 +193,10 @@ func (r *OrgRepo) CreditOrgWallet(ctx context.Context, orgID, amount int64, kind
 	if err != nil {
 		return nil, false, err
 	}
-	if replay, err := r.orgFundReplay(ctx, orgID, requestKey); err != nil {
+	if replay, err := r.orgFundReplay(ctx, orgID, requestKey, kind, amount, actorID, nil); err != nil {
 		return nil, false, err
 	} else if replay {
-		cur, err := r.GetOrgWallet(ctx, orgID)
-		return cur, false, err
+		return w, false, nil
 	}
 	toReceivables := min(w.Receivables, amount)
 	toBalance := amount - toReceivables
@@ -228,11 +227,10 @@ func (r *OrgRepo) DebitOrgWallet(ctx context.Context, orgID, amount int64, kind 
 	if err != nil {
 		return nil, false, err
 	}
-	if replay, err := r.orgFundReplay(ctx, orgID, requestKey); err != nil {
+	if replay, err := r.orgFundReplay(ctx, orgID, requestKey, kind, amount, actorID, nil); err != nil {
 		return nil, false, err
 	} else if replay {
-		cur, err := r.GetOrgWallet(ctx, orgID)
-		return cur, false, err
+		return w, false, nil
 	}
 	if w.Balance < amount {
 		return nil, false, fmt.Errorf("%w: organization balance insufficient", ErrConflict)
@@ -262,11 +260,10 @@ func (r *OrgRepo) WriteOffOrgWallet(ctx context.Context, orgID, amount int64, re
 	if err != nil {
 		return nil, false, err
 	}
-	if replay, err := r.orgFundReplay(ctx, orgID, requestKey); err != nil {
+	if replay, err := r.orgFundReplay(ctx, orgID, requestKey, domain.OrgBalanceKindWriteOff, amount, actorID, nil); err != nil {
 		return nil, false, err
 	} else if replay {
-		cur, err := r.GetOrgWallet(ctx, orgID)
-		return cur, false, err
+		return w, false, nil
 	}
 	if w.Receivables < amount {
 		return nil, false, fmt.Errorf("%w: write-off exceeds organization receivables", ErrConflict)
@@ -394,21 +391,35 @@ func (r *OrgRepo) lockOrgWallet(ctx context.Context, orgID int64) (*domain.OrgWa
 	return scanOrgWallet(rows)
 }
 
-// orgFundReplay 幂等键检查（`request_key` 非 nil 且已有同 key 流水 ⇒ 重复请求）。
-// 钱包行已 FOR UPDATE 锁住 ⇒ 同组织的并发同-key 请求串行，读后写无竞态；唯一索引
-// 仍是纵深防御。
-func (r *OrgRepo) orgFundReplay(ctx context.Context, orgID int64, requestKey *string) (bool, error) {
+// orgFundReplay 在钱包锁内区分新键、同交易重放、同键冲突。所有钱包写共用键空间；
+// 管理员 actor 可空，转账另须有同动作、同操作者的审计证明目标（缺失也算冲突）。
+func (r *OrgRepo) orgFundReplay(ctx context.Context, orgID int64, requestKey *string, kind string, amount int64, actorID, targetID *int64) (bool, error) {
 	if requestKey == nil {
 		return false, nil
 	}
 	rows, err := r.query(ctx,
-		`SELECT 1 FROM public.org_balance_logs WHERE org_id = $1 AND request_key = $2 LIMIT 1`,
-		[]any{orgID, *requestKey})
+		`SELECT l.kind = $3 AND l.amount = $4 AND l.actor_id IS NOT DISTINCT FROM $5
+		        AND ($6::bigint IS NULL OR EXISTS (
+		            SELECT 1 FROM public.org_audit_log a
+		            WHERE a.org_id = l.org_id AND a.request_key = l.request_key
+		              AND a.action = l.kind AND a.actor_id = l.actor_id AND a.target_user_id = $6))
+		 FROM public.org_balance_logs l WHERE l.org_id = $1 AND l.request_key = $2`,
+		[]any{orgID, *requestKey, kind, amount, anyInt64Ptr(actorID), anyInt64Ptr(targetID)})
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
-	return rows.Next(), rows.Err()
+	if !rows.Next() {
+		return false, rows.Err()
+	}
+	var matches bool
+	if err := rows.Scan(&matches); err != nil {
+		return false, err
+	}
+	if !matches {
+		return false, fmt.Errorf("%w: organization request key already used", ErrConflict)
+	}
+	return true, nil
 }
 
 // writeOrgWallet 写钱包绝对值（调用方已持钱包行锁），并把**写入后**的 `updated_at`
