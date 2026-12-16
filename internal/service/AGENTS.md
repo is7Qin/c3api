@@ -305,6 +305,20 @@
 
 ## 最近变更
 
+- 2026-12（`subscription-sweep` E2，同类残留收口「两条 lag 终止的权益回收」）：
+  `activationLagTx` / `renewalLagTx` 从 `UpdateSubscriptionStatus(expired)` 改为走
+  **`terminateSkippedSlotTx`**（`canceled_at` + `status='canceled'` 成对写 + 关同槽未决单；
+  `renewalLagTx` 因此多一个 `now` 形参）。为什么：lag 只保证「整期已过」，而
+  `grace_days` 与周期长度是两个独立条款 ⇒ `period_end <= now < period_end + grace`
+  （A 的迟到首期、B 的 `grace_days > period` 短周期套餐）时只写 `expired` 的行派生仍是
+  `grace` ⇒ 权益没回收、付款回调能把 grace 写回 `status` 让行重回候选（每笔付款一对事件）。
+  **事件词与 `late_payment_manual` / `ClosePendingSubscriptionOrders` 全不动**
+  （`cycle_skipped`/`expired` 仍是 `reason=*_lag`），`/ops` 的 `expired` 仍按终止数计。
+  动作 C 的自然到期**保留 `expired`**（宽限窗口内 C 不跑，`grace_days=0`/`auto_renew=false`
+  时派生即 expired ⇒ 没有权益残留窗口；「自然到期」与「发不出授信而终止」是两个报表事实）。
+  PG 新增 `TestSweepLagTerminalReclaimsEntitlement_PG`（A/B 各：两列成对 / 派生 canceled
+  不授予 / 重跑无新增事件 / 回调不复活），变异验证：改回 `UpdateSubscriptionStatus(expired)`
+  ⇒ ①/②/④ 红（② 实测 `effective=grace`，④ 实测回调后 `status=grace`）。
 - 2026-12（`subscription-sweep` E2，rebase 复核的 Low「权益回收」）：折算不足的终止从
   `UpdateSubscriptionStatus(expired)` 改为 **`SetCanceledAt`**（`canceled_at` +
   `status='canceled'` 成对写，照 `payment.go` 的「钱已收但发不出」先例）。
@@ -505,16 +519,29 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   Ticker——那是构造期常量，改设置必须重启进程才能生效。首轮立即执行，不等第一个 tick。
 - **lag 规则（A21，顺序钉死）**：
   - 动作 A：无周期行 ⇒ 边界就是 `subscriptions.period_end`（= `B_1`）；`now >= period_end`
-    ⇒ **不发放**：有 paid 单写 `late_payment_manual`、**显式** `UpdateSubscriptionStatus(expired)`、
-    `cycle_skipped(reason=activation_lag)` + `expired(reason=activation_lag)`（终态事件是 F 终止率的
-    来源；候选谓词 `status NOT IN ('expired','canceled')` 保证只写一次）；
+    ⇒ **不发放**：有 paid 单写 `late_payment_manual`，然后**终止**这一行
+    （`terminateSkippedSlotTx`：`canceled_at` + `status='canceled'` 成对写 + 关槽 0 未决单）+
+    `cycle_skipped(reason=activation_lag)` + `expired(reason=activation_lag)`（终态事件是 F
+    终止率的来源；候选谓词 `canceled_at IS NULL` / `status NOT IN ('expired','canceled')`
+    保证只写一次）；
   - 动作 B：`nextBoundary = AdvanceBoundary(period_end, 条款)`；`now >= nextBoundary`
     （整周期已过）⇒ **不续费、不扣款、不补发**：paid 单保持 paid + `late_payment_manual`，
-    然后 `closeCycle(open,'expire')` + **显式** `UpdateSubscriptionStatus(expired)` +
-    `cycle_skipped(reason=renewal_lag)` + `expired(reason=renewal_lag)`。
-  - **两处都必须是显式 `UpdateSubscriptionStatus`，不能借 `recomputeStatusTx`**：
-    `auto_renew=true && grace_days>0` 的派生式会落 `grace`，于是 A/B 每 tick 再次命中同一行、
-    事件被写爆。
+    然后**终止**这一行（同一个 `terminateSkippedSlotTx`：收口 → 关同槽未决单 →
+    `SetCanceledAt`）+ `cycle_skipped(reason=renewal_lag)` + `expired(reason=renewal_lag)`。
+  - **两处都必须是显式终止，不能借 `recomputeStatusTx`**：`auto_renew=true && grace_days>0`
+    的派生式会落 `grace`，于是 A/B 每 tick 再次命中同一行、事件被写爆。
+  - **落 `canceled`（不是 `expired`）是权益回收的硬要求**：lag 的触发条件只保证「整期已过」，
+    而 `grace_days` 与周期长度是两个独立条款——`period_end <= now < period_end + grace`
+    （A 的迟到首期、B 的 `grace_days > period` 短周期套餐）时，只写 `status='expired'` 的
+    行派生仍是 `grace` ⇒ 仍在授予面，且付款回调的 `recomputeStatusTx` 会把 grace 写回
+    `status` 让行重回候选（每笔付款一对事件）。与折算不足那条终止同因，见
+    `terminateSkippedSlotTx`；**事件词不变**（`expired(reason=*_lag)` 表达「到此为止」，
+    状态列表达「权益是否算数」）。PG 判据 `TestSweepLagTerminalReclaimsEntitlement_PG`
+    （A/B 两条路径各：两列成对 ②派生 canceled+不授予 ③重跑无新增事件 ④回调不复活）。
+  - **动作 C 的到期/宽限用尽仍落 `expired`**（`recomputeStatusTx` 的派生）：宽限窗口内 C
+    不会跑（候选是 `now >= period_end + grace`），`grace_days=0`/`auto_renew=false` 时派生
+    本身就是 `expired` ⇒ 不存在「宽限内仍授予」的窗口。**别把 C 也改成 `canceled`**：
+    那是「自然到期」，与「发不出授信而终止」是两个报表事实。
 - **动作 B 的分支顺序（spec §1.5 钉死）**：先判 lag → ① 同槽 **paid 未发放**单 ⇒ **无条件补发**
   （不扣款/不建单，`charged=订单 credit_milli`）→ ② `grace_days>0 && now >= period_end+grace`
   ⇒ 不尝试（由 C 收口）→ ③ 尝试续费：`source='admin'` 免单（`charged=0`、不建单）；`purchase`
@@ -573,12 +600,14 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   ⇒ ①/④ 必红）。
 - **终止必须关闭同槽未决续费单（整支评审 L9-2）**：四条终止路径（动作 C 的 `expireOne`、
   动作 B 的 `renewalLagTx`、折算为 0 的 `skipProratedCycleTx`/`terminateSkippedSlotTx`、
-  动作 A 的 `activationLagTx`）在收口/落终态（三条 lag 路径落 `expired`，折算不足那条落
-  `canceled` + `canceled_at`）之后都要调
+  动作 A 的 `activationLagTx`）在收口/落终态之后都要调
   `ClosePendingSubscriptionOrders(subID, slot, 0)`（`status='pending' → 'closed'`，
   进 `SubscriptionTxStore`）。槽号取「**这一槽**」：C 用 `nextIssueSlot(cycles)`（余额不足
   分支留下的续费单就在这一槽）、B 的 lag/proration 用 `next`、A 的 lag 用 `0`。
-  为什么：订阅落终态后那一槽永远不会再发放（履约分支对 expired/canceled 只写
+  **落哪个终态**：三条「发不出授信 ⇒ 终止」的路径（A/B 两条 lag + 折算不足）走
+  `terminateSkippedSlotTx` 落 `canceled` + `canceled_at`（权益回收，见上两条）；动作 C 的
+  自然到期/宽限用尽落 `expired`（宽限窗口内 C 不跑，不存在权益残留窗口）——**别把两者合并**。
+  为什么必须关单：订阅落终态后那一槽永远不会再发放（履约分支对 expired/canceled 只写
   `late_payment_manual`），不关单就是用户订单列表里永久挂着一张「待支付」，付了钱什么也
   拿不到。`closed` 是终态：付款回调对 closed 单走既有 **fail + closed**（`CompleteOrder`
   返回 `ErrOrderClosed` → `fail_reason=closed` 的 200 fail，订单不复活）。
@@ -650,6 +679,9 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `renewal_failed` + F2 的 `expired` 恰好一条）/ E2-5 整周期滞后 / E2-6 到期与宽限用尽
   （含 `unused_amount` 快照）/ E2-7 弃单 / E2-8 并发（双 worker / **先 sweep 后付款** /
   **先付款后 sweep** / 真并发「白名单错误 + 不变式」三段）/ **L9-1 已付单折算 <1% 终止
-  且两轮不放大** / **L9-2 四条终止路径关同槽 pending 单 + 付款回调 fail+closed**）；
-  非 PG 面（生命周期/动态间隔/单趟有界/失效合并/`renewalPrice` 的 D6 与跳过哨兵/慢轮
-  谓词）在 `subscription_sweep_test.go`。
+  且两轮不放大** / **L9-2 四条终止路径关同槽 pending 单 + 付款回调 fail+closed** /
+  **权益回收：折算不足终止**（`TestSweepProratedTerminalReclaimsEntitlement_PG`）与
+  **两条 lag 终止**（`TestSweepLagTerminalReclaimsEntitlement_PG`，A/B 各一套夹具：
+  `period_end <= now < period_end + grace` 的窗口内 ⇒ 两列成对 / 派生 canceled 不授予 /
+  重跑无新增事件 / 付款回调不复活）；非 PG 面（生命周期/动态间隔/单趟有界/失效合并/
+  `renewalPrice` 的 D6 与跳过哨兵/慢轮谓词）在 `subscription_sweep_test.go`。

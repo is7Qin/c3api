@@ -137,6 +137,15 @@
 
 ## 最近变更
 
+- 2026-12（`subscription-sweep` E2，两条 lag 终止的权益回收）：**只改注释**——
+  `SubscriptionEventExpired` 的词表说明从「`proration_zero` 是唯一一条终止后行落
+  `canceled`」改为「`proration_zero` / `activation_lag` / `renewal_lag` 三条是终止词（行落
+  `canceled`），`period_end` / `grace_exhausted` 是自然到期（行落 `expired`）」。原因：服务侧
+  `activationLagTx` / `renewalLagTx` 已从 `UpdateSubscriptionStatus(expired)` 改为
+  `SetCanceledAt`（`canceled_at` + `status='canceled'`）——lag 的触发只保证「整期已过」，
+  而 `grace_days` 与周期长度是两个独立条款，宽限窗口内 `status='expired'` 的行仍派生
+  `grace` ⇒ 权益没回收、付款回调能把 grace 写回 `status`。判据/词表**没有任何行为改动**
+  （事件词仍是 `expired(reason=*_lag)`）。
 - 2026-12（`subscription-sweep` E2，rebase 复核的 Low「权益回收」）：**只改注释**——
   `SubscriptionEventExpired` 的 `proration_zero` 条目补上「终止后行落 `canceled` +
   `canceled_at`」的说明。原因：`status` 单落 `expired` 时本包的
@@ -244,10 +253,12 @@ go test ./internal/probe/ ./internal/service/ -run TestProbe -count=1
   事件词表常量（`SubscriptionEvent*`，**必须**满足 0023 的 `^[a-z_]{1,24}$`，
   `TestSubscriptionEventActionVocabulary` 逐条钉住形状/唯一性/长度）。词表里「改本期」
   （`cycle_override`）与「改条款」（`terms_override`）是**两个**词：报表要能区分一次性覆盖与
-  后续每期的条款变更，禁止复用。`expired` 的 `proration_zero` 是**唯一一条**「终止后行落
-  `canceled`（`canceled_at` 成对写）」的事件：事件词表表达「这条订阅到此为止」，`status` 列
-  表达「权益此刻是否算数」（`EffectiveSubscriptionStatus` 的唯一真值），两者**不要求同名**
-  ——为对齐而改词表等于改报表口径（权益回收的实现见 `service.terminateSkippedSlotTx`）。
+  后续每期的条款变更，禁止复用。`expired` 里 **`proration_zero` / `activation_lag` /
+  `renewal_lag`** 三条是「发不出授信 ⇒ 终止」的词，落库时行是 `canceled`（`canceled_at`
+  成对写）；`period_end` / `grace_exhausted` 是动作 C 的**自然到期**，行落 `expired`。
+  事件词表表达「这条订阅到此为止」，`status` 列表达「权益此刻是否算数」
+  （`EffectiveSubscriptionStatus` 的唯一真值），两者**不要求同名**——为对齐而改词表等于改
+  报表口径（权益回收的实现见 `service.terminateSkippedSlotTx`）。
 - `domain.BalanceLogSource` 增 `subscription_charge`（订阅扣款流水），
   `internal/ent/schema/balance_log.go` 的枚举 Values 必须同步（`TestBalanceSourceSubscriptionCharge`
   断言两边逐字一致；`balance_logs.source` 是 varchar 无 CHECK，故 0001 零 diff）。

@@ -252,8 +252,12 @@ func TestSweepActivation_PG(t *testing.T) {
 
 		after, err := repos.GetSubscription(ctx, sub.ID)
 		require.NoError(t, err)
-		require.Equal(t, domain.SubscriptionStatusExpired, after.Status,
-			"必须**显式**落 expired（recompute 在 grace_days>0 时会落 grace，导致每 tick 重命中）")
+		// 终止落 `canceled` + `canceled_at`（权益回收）：`status` 单落 `expired` 时，
+		// `grace_days>0` 的行在宽限窗口内派生的仍是 `grace` ⇒ 权益没回收、付款回调能把
+		// 它写回 `status` 让行重回候选（见 `TestSweepLagTerminalReclaimsEntitlement_PG`）。
+		require.Equal(t, domain.SubscriptionStatusCanceled, after.Status,
+			"lag 必须显式终止（recompute 在 grace_days>0 时会落 grace，导致每 tick 重命中）")
+		require.NotNil(t, after.CanceledAt, "`canceled_at` 必须成对写（权益回收的唯一判据）")
 
 		actions := pgSubEventActions(t, repos, sub.ID)
 		require.Contains(t, actions, domain.SubscriptionEventCycleSkipped)
@@ -307,7 +311,9 @@ func TestSweepActivation_PG(t *testing.T) {
 
 		after, err := repos.GetSubscription(ctx, sub.ID)
 		require.NoError(t, err)
-		require.Equal(t, domain.SubscriptionStatusExpired, after.Status)
+		require.Equal(t, domain.SubscriptionStatusCanceled, after.Status,
+			"lag 终止落 canceled（权益回收，见 `terminateSkippedSlotTx`）")
+		require.NotNil(t, after.CanceledAt, "`canceled_at` 必须成对写")
 
 		actions := pgSubEventActions(t, repos, sub.ID)
 		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventCycleSkipped))
@@ -319,7 +325,7 @@ func TestSweepActivation_PG(t *testing.T) {
 		require.NotContains(t, actions, domain.SubscriptionEventScheduledActivated,
 			"整期已过不得记成已发放")
 
-		// 幂等：候选谓词排除已 expired 的行 ⇒ 重跑不再写事件。
+		// 幂等：候选谓词排除终态行（`canceled_at` 非空）⇒ 重跑不再写事件。
 		res2, err := w.SweepOnce(ctx, now)
 		require.NoError(t, err)
 		require.Zero(t, res2.Expired)
@@ -910,8 +916,9 @@ func TestSweepRenewLag_PG(t *testing.T) {
 
 		after, err := repos.GetSubscription(ctx, sub.ID)
 		require.NoError(t, err)
-		require.Equal(t, domain.SubscriptionStatusExpired, after.Status,
-			"lag 必须显式落 expired（不是 recompute 落 grace）")
+		require.Equal(t, domain.SubscriptionStatusCanceled, after.Status,
+			"lag 必须显式终止（不是 recompute 落 grace）；落 canceled 才是权益回收")
+		require.NotNil(t, after.CanceledAt, "`canceled_at` 必须成对写")
 
 		// 幂等：下一轮不再命中（状态已终态）。
 		res2, err := w.SweepOnce(ctx, now)
@@ -942,7 +949,8 @@ func TestSweepRenewLag_PG(t *testing.T) {
 			domain.SubscriptionEventLatePaymentManual))
 		after, err := repos.GetSubscription(ctx, sub.ID)
 		require.NoError(t, err)
-		require.Equal(t, domain.SubscriptionStatusExpired, after.Status)
+		require.Equal(t, domain.SubscriptionStatusCanceled, after.Status)
+		require.NotNil(t, after.CanceledAt, "`canceled_at` 必须成对写")
 	})
 }
 
@@ -1539,6 +1547,261 @@ func TestSweepProratedTerminalReclaimsEntitlement_PG(t *testing.T) {
 	require.Zero(t, res3.Expired)
 	require.Equal(t, afterPay, pgSubEventActions(t, repos, sub.ID),
 		"付款回调之后 B 候选仍不得命中该行")
+}
+
+// ---------- 权益回收：两条 lag 终止 ⇒ canceled + canceled_at ----------
+
+// TestSweepLagTerminalReclaimsEntitlement_PG 两条 **lag** 终止路径的「权益回收」面
+// （与 `TestSweepProratedTerminalReclaimsEntitlement_PG` 同形；上一轮登记的同类残留）。
+//
+// 旧行为：`activationLagTx` / `renewalLagTx` 只写 `UpdateSubscriptionStatus(expired)`。
+// lag 的触发条件是「整期已过」，但 `grace_days` 与周期长度是**两个独立条款**——下面两个
+// 夹具刻意落在 `period_end <= now < period_end + grace` 的窗口里（A：30 天套餐 + 30 天
+// 宽限、期末 1 天前；B：7 天套餐 + 30 天宽限、期末 8 天前 ⇒ 下一整周期也已过）：
+// `status='expired'` 且 `canceled_at IS NULL` 的行派生仍是 **`grace`** ⇒ 权益没回收，
+// 且付款回调的 `recomputeStatusTx` 把 grace 写回 `status` ⇒ 行重回 A/B 候选再终止一次
+// （每笔付款一对事件、`/ops` 的 `expired` 重复计数）。
+//
+// 现在两条路径都走 `terminateSkippedSlotTx`（`canceled_at` + `status='canceled'` 成对写，
+// 照 `payment.go` 的「钱已收但发不出」先例）：
+//
+//	① 两列成对落库（`status='canceled'` + 非空 `canceled_at`）；
+//	② 派生 `canceled` ⇒ `SubscriptionGrantsEntitlement` 为假（宽限窗口内也不授予）；
+//	③ 重跑 sweep 无新增事件（候选谓词排除终态行）；
+//	④ 付款回调不复活：置 paid + `late_payment_manual(subscription_canceled)`、不发放，
+//	   回调之后再跑一轮仍无新增事件。
+//
+// 事件词**不变**：`cycle_skipped(reason=*_lag)` 与 `expired(reason=*_lag)` 各恰好一次
+// （F 终止率的来源；状态列与事件词是两个面）。
+//
+// 变异：把两条路径改回 `UpdateSubscriptionStatus(expired)` ⇒ ①/②/④ 必红
+// （派生 `grace` ⇒ 仍在授予面、回调后 `status=grace`、随后 sweep 重写一对事件）。
+func TestSweepLagTerminalReclaimsEntitlement_PG(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	t.Run("动作 A 首期滞后 ⇒ canceled + canceled_at、不授予、回调不复活", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		plan := pgSubPlanRow(t, repos, "sweep-lag-ent-a", domain.PeriodKindDays, 30, 7_000, 3_000)
+		u := pgSubUserRow(t, repos, "sweep-lag-ent-a@example.com", 0)
+		g := seedSubEntitlementGroup(t, repos, "sweep-lag-ent-a-g", domain.GroupVisibilityPrivate)
+		gid := g.ID
+		// 锚点 31 天前 ⇒ 首期边界 B_1 = now − 1d：lag 命中（`now >= period_end`），而宽限
+		// 窗口（`period_end + 30d` = now + 29d）仍覆盖 now ⇒ 旧行为下终止后派生是 grace。
+		started := now.AddDate(0, 0, -31)
+		periodEnd := started.AddDate(0, 0, plan.PeriodCount)
+		sub := pgSubSeed(t, repos, &domain.Subscription{
+			UserID: u.ID, PlanID: plan.ID,
+			PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance, GraceDays: 30, GroupID: &gid,
+			Status: domain.SubscriptionStatusPending, Source: domain.SubscriptionSourcePurchase,
+			StartedAt: started, PeriodStart: started, PeriodEnd: periodEnd,
+			AnchorDay: started.Day(), AutoRenew: true,
+		})
+		// 已付首单（付款回调已置 paid、发放被停在边界上）⇒ 动作 A 的 lag 分支。
+		ord := pgSubSeedOrder(t, repos, sub.ID, u.ID, 0, 0, plan.Price)
+		require.NoError(t, repos.MarkOrderPaidNoCode(ctx, ord.ID, "T-lag-ent-a", nil))
+
+		// 前提：待支付行的派生是 `pending`（E1 的唯一例外）⇒ 终止前不在授予面。
+		require.Equal(t, domain.SubscriptionStatusPending,
+			domain.EffectiveSubscriptionStatus(sub.Status, sub.Source, sub.StartedAt,
+				sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt, now),
+			"前提：purchase+pending 派生 pending（不按 started_at 派生）")
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res.Activated, "整期已过不发放")
+		require.EqualValues(t, 1, res.Expired, "lag 终止计入 ops 的 expired")
+
+		// ① 两列成对落库。
+		after, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusCanceled, after.Status,
+			"lag 终止必须落 canceled（不是 expired：状态列要能表达「权益此刻不算数」）")
+		require.NotNil(t, after.CanceledAt, "`canceled_at` 必须成对写（权益回收的唯一判据）")
+
+		// ② 派生 canceled ⇒ 不授予（宽限窗口内也必须是 canceled）。
+		effective := domain.EffectiveSubscriptionStatus(after.Status, after.Source, after.StartedAt,
+			after.PeriodEnd, after.AutoRenew, after.GraceDays, after.CanceledAt, now)
+		require.Equal(t, domain.SubscriptionStatusCanceled, effective,
+			"`canceled_at` 优先于一切 ⇒ 宽限窗口内也必须是 canceled")
+		require.False(t, domain.SubscriptionGrantsEntitlement(effective),
+			"终止后不得再授予组资格/并发 floor")
+		_, _, err = svc.checkGroupEligible(ctx, u.ID, g.ID)
+		require.ErrorIs(t, err, ErrGroupNotEligible, "订阅授予必须随终止消失")
+
+		// 事件词不变：cycle_skipped / late_payment_manual / expired 各恰好一次。
+		actions := pgSubEventActions(t, repos, sub.ID)
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, "activation_lag", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventLatePaymentManual),
+			"已收的钱必须留恰好一条人工处置痕迹")
+		require.Equal(t, "activation_lag", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventLatePaymentManual))
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventExpired),
+			"终止事件恰好一次（F 终止率来源）")
+		require.Equal(t, "activation_lag", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventExpired))
+		require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid),
+			"已付单保持 paid（钱已到账，人工处置）")
+
+		// ③ 重跑：候选谓词（`canceled_at IS NULL`）不再命中 ⇒ 无新增事件。
+		res2, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res2.Expired)
+		require.Equal(t, actions, pgSubEventActions(t, repos, sub.ID),
+			"重跑 sweep 不得新增任何事件")
+
+		// ④ 付款回调不复活：新一张 pending 首单收成功通知 ⇒ ④ 终态分支（paid + 人工处置）。
+		late := pgSubSeedOrder(t, repos, sub.ID, u.ID, 0, 0, plan.Price)
+		_, err = svc.CompleteOrder(ctx, subPaidInput(late))
+		require.NoError(t, err)
+
+		revived, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusCanceled, revived.Status,
+			"付款回调不得把终止行写回 grace/active")
+		require.NotNil(t, revived.CanceledAt)
+		cycles, err := repos.ListCycles(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Empty(t, cycles, "终态订阅不得发放周期")
+		paidLate, err := repos.GetOrderByID(ctx, late.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.OrderStatusPaid, paidLate.Status, "钱已到账 ⇒ 置 paid 止损")
+		require.Equal(t, "subscription_canceled",
+			pgSubEventReason(t, repos, sub.ID, domain.SubscriptionEventLatePaymentManual),
+			"④ 的 reason 由派生状态决定（canceled，不是 expired）")
+
+		// 回调之后再跑一轮：旧实现把 grace 写回 status 后会在这一轮重新命中 A 并再写一对事件。
+		afterPay := pgSubEventActions(t, repos, sub.ID)
+		res3, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res3.Expired)
+		require.Equal(t, afterPay, pgSubEventActions(t, repos, sub.ID),
+			"付款回调之后 A 候选仍不得命中该行")
+	})
+
+	t.Run("动作 B 整周期滞后 ⇒ canceled + canceled_at、不授予、回调不复活", func(t *testing.T) {
+		svc, repos, _ := pgSweepSvc(t)
+		// 7 天周期 + 30 天宽限：下一整周期（期末 + 7d = now − 1d）已过 ⇒ 走 lag，而
+		// 「期末 + 30d」仍覆盖 now ⇒ 旧行为下终止后派生是 grace（`grace_days > period`）。
+		plan := pgSubPlanRow(t, repos, "sweep-lag-ent-b", domain.PeriodKindDays, 7, 4_000, 2_000)
+		u := pgSubUserRow(t, repos, "sweep-lag-ent-b@example.com", 50_000)
+		g := seedSubEntitlementGroup(t, repos, "sweep-lag-ent-b-g", domain.GroupVisibilityPrivate)
+		gid := g.ID
+		periodEnd := now.AddDate(0, 0, -8)
+		periodStart := periodEnd.AddDate(0, 0, -plan.PeriodCount)
+		sub := pgSubSeed(t, repos, &domain.Subscription{
+			UserID: u.ID, PlanID: plan.ID,
+			PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance, GraceDays: 30, GroupID: &gid,
+			Status: domain.SubscriptionStatusGrace, Source: domain.SubscriptionSourcePurchase,
+			StartedAt: periodStart, PeriodStart: periodStart, PeriodEnd: periodEnd,
+			AnchorDay: periodStart.Day(), AutoRenew: true,
+		})
+		pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
+			SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0,
+			PlanID: plan.ID, PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance, GraceDays: 30,
+			PeriodStart: periodStart, PeriodEnd: periodEnd,
+			GrantedAmount: plan.Allowance, ProrationBP: 10000, ChargedAmount: plan.Price,
+		}, plan.Allowance)
+		// 下一槽（1）的未决续费单：lag 终止必须关掉它（L9-2；同一原语 `terminateSkippedSlotTx`）。
+		missedOrder := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, plan.Price)
+
+		// 前提：终止前派生 grace ⇒ 订阅确实授予该私有组（权益在授予面）。
+		_, granted, err := svc.checkGroupEligible(ctx, u.ID, g.ID)
+		require.NoError(t, err, "终止前：订阅授予该私有组")
+		require.NotNil(t, granted)
+		require.Equal(t, domain.SubscriptionStatusGrace,
+			domain.EffectiveSubscriptionStatus(sub.Status, sub.Source, sub.StartedAt,
+				sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt, now),
+			"前提：终止前派生状态是 grace（权益授予面）")
+
+		w := pgSweepWorker(t, svc, repos)
+		res, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res.Renewed, "整周期已过不续费")
+		require.Zero(t, res.Insufficient, "整周期已过不尝试扣款")
+		require.EqualValues(t, 1, res.Expired)
+		require.EqualValues(t, 50_000, pgSweepBalance(t, repos, u.ID), "不得扣款")
+
+		// ① 两列成对落库 + 未收口周期已收口、同槽未决单已关。
+		after, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusCanceled, after.Status,
+			"lag 终止必须落 canceled（不是 expired：状态列要能表达「权益此刻不算数」）")
+		require.NotNil(t, after.CanceledAt, "`canceled_at` 必须成对写（权益回收的唯一判据）")
+		closedCycle, err := repos.GetCycle(ctx, sub.ID, 0, 0)
+		require.NoError(t, err)
+		require.NotNil(t, closedCycle.SettledAt, "lag 终止必须收口未收口周期")
+		missed, err := repos.GetCycle(ctx, sub.ID, 1, 0)
+		require.NoError(t, err)
+		require.Nil(t, missed, "漏掉的槽不补发")
+		closedOrder, err := repos.GetOrderByID(ctx, missedOrder.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.OrderStatusClosed, closedOrder.Status,
+			"lag 终止必须关闭同槽未决续费单（L9-2）")
+
+		// ② 派生 canceled ⇒ 不授予（宽限窗口内也必须是 canceled）。
+		effective := domain.EffectiveSubscriptionStatus(after.Status, after.Source, after.StartedAt,
+			after.PeriodEnd, after.AutoRenew, after.GraceDays, after.CanceledAt, now)
+		require.Equal(t, domain.SubscriptionStatusCanceled, effective,
+			"`canceled_at` 优先于一切 ⇒ 宽限窗口内也必须是 canceled")
+		require.False(t, domain.SubscriptionGrantsEntitlement(effective),
+			"终止后不得再授予组资格/并发 floor")
+		_, _, err = svc.checkGroupEligible(ctx, u.ID, g.ID)
+		require.ErrorIs(t, err, ErrGroupNotEligible, "订阅授予必须随终止消失")
+
+		// 事件词不变。
+		actions := pgSubEventActions(t, repos, sub.ID)
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, "renewal_lag", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventCycleSkipped))
+		require.Equal(t, 1, countAction(actions, domain.SubscriptionEventExpired))
+		require.Equal(t, "renewal_lag", pgSubEventReason(t, repos, sub.ID,
+			domain.SubscriptionEventExpired))
+		require.NotContains(t, actions, domain.SubscriptionEventRenewed)
+
+		// ③ 重跑：候选谓词（`canceled_at IS NULL`）不再命中 ⇒ 无新增事件。
+		res2, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res2.Expired)
+		require.Equal(t, actions, pgSubEventActions(t, repos, sub.ID),
+			"重跑 sweep 不得新增任何事件")
+
+		// ④ 付款回调不复活：下一槽之后的一张 pending 单收成功通知 ⇒ ④ 终态分支。
+		late := pgSubSeedOrder(t, repos, sub.ID, u.ID, 2, 0, plan.Price)
+		_, err = svc.CompleteOrder(ctx, subPaidInput(late))
+		require.NoError(t, err)
+
+		revived, err := repos.GetSubscription(ctx, sub.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.SubscriptionStatusCanceled, revived.Status,
+			"付款回调不得把终止行写回 grace/active")
+		require.NotNil(t, revived.CanceledAt)
+		lateCycle, err := repos.GetCycle(ctx, sub.ID, 2, 0)
+		require.NoError(t, err)
+		require.Nil(t, lateCycle, "终态订阅不得发放新周期")
+		paidLate, err := repos.GetOrderByID(ctx, late.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.OrderStatusPaid, paidLate.Status, "钱已到账 ⇒ 置 paid 止损")
+		require.Equal(t, "subscription_canceled",
+			pgSubEventReason(t, repos, sub.ID, domain.SubscriptionEventLatePaymentManual),
+			"④ 的 reason 由派生状态决定（canceled，不是 expired）")
+		require.NotContains(t, pgSubEventActions(t, repos, sub.ID),
+			domain.SubscriptionEventRenewed, "终态订阅不得续发")
+
+		// 回调之后再跑一轮：旧实现把 grace 写回 status 后会在这一轮重新命中 B 并再终止一次。
+		afterPay := pgSubEventActions(t, repos, sub.ID)
+		res3, err := w.SweepOnce(ctx, now)
+		require.NoError(t, err)
+		require.Zero(t, res3.Expired)
+		require.Equal(t, afterPay, pgSubEventActions(t, repos, sub.ID),
+			"付款回调之后 B 候选仍不得命中该行")
+	})
 }
 
 // ---------- L9-2：终止收口关闭同槽未决续费单 ----------

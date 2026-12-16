@@ -502,23 +502,25 @@ const (
 	// 整周期滞后 / 余额不足 / 折算为 0 四条终止路径）。detail 带 `reason`，取值是
 	// **封闭词表**（改词表 = 改报表口径）：
 	//
-	//	period_end           到期（auto_renew=false 或宽限用尽，由动作 C 写）
-	//	grace_exhausted      宽限用尽（`auto_renew && grace_days>0`，由动作 C 写）
-	//	activation_lag       动作 A：首期整期已过，不发放 ⇒ 显式收口（只写一次）
-	//	renewal_lag          动作 B：下一整周期已过，续费不再有意义
+	//	period_end           到期（auto_renew=false 或宽限用尽，由动作 C 写；行落 `expired`）
+	//	grace_exhausted      宽限用尽（`auto_renew && grace_days>0`，由动作 C 写；行落 `expired`）
+	//	activation_lag       动作 A：首期整期已过，不发放 ⇒ **终止**（只写一次）
+	//	renewal_lag          动作 B：下一整周期已过，续费不再有意义 ⇒ **终止**
 	//	insufficient_balance 动作 B：余额不足 ⇒ 派生落 expired，只写一次
 	//	proration_zero       折算不足/为 0（`ShouldSkipCycle`）⇒ 不扣款不发放并**终止**：
 	//	                     动作 B 的折算预判、以及 A/B 的发放命中 `IssueOutcomeSkipped`
 	//	                     （已付单 / admin 免单）都写它——后者是整支评审 L9-1 的收口，
 	//	                     不终止会让同一行每个 tick 重写一遍 `cycle_skipped`。
 	//
-	// **`proration_zero` 是唯一一条「行落 `canceled`」的 `expired` 事件**：终止走
-	// `SetCanceledAt`（`canceled_at` + `status='canceled'` 成对写），因为 `status`
-	// 单落 `expired` 时真值五元组在宽限窗口内仍派生出 `grace` ⇒ 权益（组资格/并发 floor）
-	// 没回收，且付款回调的 `recomputeStatusTx` 会把 grace 写回 `status` 让行重回候选
-	// （服务侧见 `service.terminateSkippedSlotTx`）。**事件词表表达「这条订阅到此为止」，
-	// 状态列表达「权益此刻是否算数」**——两者不要求同名，不要为对齐而改词表（改词表 =
-	// 改报表口径）。
+	// **`activation_lag` / `renewal_lag` / `proration_zero` 三条「发不出授信 ⇒ 终止」的
+	// 事件，落库时行是 `canceled` + `canceled_at`**：终止走 `SetCanceledAt`（`canceled_at`
+	// + `status='canceled'` 成对写），因为 `status` 单落 `expired` 时真值五元组在宽限窗口
+	// 内仍派生出 `grace` ⇒ 权益（组资格/并发 floor）没回收，且付款回调的
+	// `recomputeStatusTx` 会把 grace 写回 `status` 让行重回 sweep 候选（服务侧见
+	// `service.terminateSkippedSlotTx`）。动作 C 的 `period_end` / `grace_exhausted` 是
+	// **自然到期**，行仍落 `expired`（宽限窗口内 C 不跑 ⇒ 没有权益残留窗口）。
+	// **事件词表表达「这条订阅到此为止」，状态列表达「权益此刻是否算数」**——两者不要求
+	// 同名，不要为对齐而改词表（改词表 = 改报表口径）。
 	SubscriptionEventExpired = "expired"
 )
 
