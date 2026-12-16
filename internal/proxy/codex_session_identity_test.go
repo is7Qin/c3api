@@ -143,7 +143,7 @@ func isCodexWSUpgrade(r *http.Request) bool {
 func (u *sessionWSUpstream) serveWS(w http.ResponseWriter, r *http.Request) {
 	u.mu.Lock()
 	u.upgrades++
-	hs, gate := u.handshakeTS, u.gate
+	hs := u.handshakeTS
 	u.mu.Unlock()
 	if hs != "" {
 		// Accept 会把当前 w.Header() 写进 101 响应 ⇒ 这就是"握手响应头签发 ts"。
@@ -187,6 +187,7 @@ func (u *sessionWSUpstream) serveWS(w http.ResponseWriter, r *http.Request) {
 		}
 		u.mu.Lock()
 		u.reqs = append(u.reqs, req)
+		gate := u.gate // 按请求取门，复用连接也不能沿用上一轮已开的门。
 		step := u.nextStepLocked()
 		u.mu.Unlock()
 		select {
@@ -361,14 +362,6 @@ func (s *sessionStream) wait(t *testing.T, what string) {
 	}
 }
 
-// cancelAndRelease 取消请求并放行被卡住的上游，再等客户端收尾（取消路径标准收尾）。
-func (s *sessionStream) cancelAndRelease(t *testing.T, gate chan struct{}, what string) {
-	t.Helper()
-	s.cancel()
-	close(gate)
-	s.wait(t, what)
-}
-
 // waitArrived 等上游收到一个请求帧（租借已被占住的确定性同步点）。
 func waitArrived(t *testing.T, u *sessionWSUpstream, what string) {
 	t.Helper()
@@ -379,7 +372,7 @@ func waitArrived(t *testing.T, u *sessionWSUpstream, what string) {
 	}
 }
 
-// setGate 换掉上游的阻塞门（nil = 后续新连接不再阻塞）。
+// setGate 换掉上游的阻塞门（nil = 后续请求不再阻塞）。
 func (u *sessionWSUpstream) setGate(ch <-chan struct{}) {
 	u.mu.Lock()
 	u.gate = ch
@@ -511,43 +504,46 @@ func TestSessionG4IsolationAcrossSessions(t *testing.T) {
 // 服务端释放的同步点 = **handler 返回**（finish→Release 在 handler 内同步完成）：
 // 客户端 `Do` 的返回只代表首帧/取消，早于服务端收尾，拿它当屏障会偶发 429（N2）。
 func TestSessionG6LeaseExclusiveAndCancelDoesNotAdvance(t *testing.T) {
-	gate := make(chan struct{})
 	up, u := newSessionWSUpstream(t, "", sessionWSStep{id: "d1", usage: true})
-	u.gate = gate
 	p, _ := newSessionWSProxy(t, up.URL, 1, withCodexRotatePolicy(identitypool.Policy{Lo: 1, Hi: 1}))
 	srv, barrier := newBarrierServer(t, AIRouter(p))
 
-	// 1) 占住唯一租借：流式请求，上游被 gate 卡住（不回帧），客户端不读 body。
-	first := startSessionStream(t, srv, t.Context())
-	waitArrived(t, u, "首个请求")
-
-	// 2) 第 K+1 个请求：门禁满 ⇒ 不得进入 claim（失败即可，不是排队等待）。
-	second := postResponses(t, srv, `{"model":"gpt-4o","input":"hi"}`)
-	secondBody, _ := io.ReadAll(second.Body)
-	second.Body.Close()
-	require.NotEqual(t, http.StatusOK, second.StatusCode,
-		"占满后第 K+1 个请求必须失败（不得排队等待）：%s", string(secondBody))
-	require.Equal(t, 1, u.upgradeCount(), "失败请求不得新开会话连接")
-	first.cancelAndRelease(t, gate, "首个请求")
-	// 首个请求的取消与失败请求的 handler 都返回后，服务端租借才算真释放（finish→
-	// Release 在 handler 内）。等它们再进入第 3 步，否则下一轮会在 claim 前拿到
-	// 429 no available account——上游一帧都收不到（CI 双核下的 N2）。
-	barrier.waitHandlers(t, 2, "首个请求与失败请求")
-	u.setGate(nil)
-
-	// 3) 提前取消（未读到终态）⇒ 不推进、不退休。逐轮：占住 → 取消 → 等服务端收尾。
-	const cancels = 97 // > spanHi(96)：任何一次计数都会跨过窗口 ⇒ 退休换线程
-	for i := range cancels {
-		ch := make(chan struct{})
-		u.setGate(ch)
+	cancelRound := func(i int) {
+		t.Helper()
+		what := fmt.Sprintf("第 %d 个取消请求", i)
+		gate := make(chan struct{})
+		defer close(gate) // 每轮只开一次，提前失败也不把上游留在 gate 上。
+		u.setGate(gate)
 		s := startSessionStream(t, srv, t.Context())
-		waitArrived(t, u, fmt.Sprintf("第 %d 个取消请求", i))
-		s.cancelAndRelease(t, ch, fmt.Sprintf("第 %d 个取消请求", i))
-		barrier.waitHandlers(t, i+3, fmt.Sprintf("第 %d 个取消请求", i))
+		defer s.wait(t, what)
+		defer s.cancel()
+		waitArrived(t, u, what)
+
+		if i == 0 {
+			// 首轮占住唯一租借时，第 K+1 个请求必须失败，不得进入 claim。
+			client := &http.Client{Timeout: 5 * time.Second}
+			second, err := client.Do(mustPost(t, srv))
+			require.NoError(t, err, "必须收到拒绝响应，不能靠超时退出")
+			secondBody, err := io.ReadAll(second.Body)
+			second.Body.Close()
+			require.NoError(t, err)
+			require.NotEqual(t, http.StatusOK, second.StatusCode,
+				"占满后第 K+1 个请求必须失败（不得排队等待）：%s", string(secondBody))
+			require.Equal(t, 1, u.upgradeCount(), "失败请求不得新开会话连接")
+		}
+
+		// 客户端取消不会同步传到网关。等 handler 返回再开 gate，避免终态先到。
+		s.cancel()
+		barrier.waitHandlers(t, i+2, what) // i+1 个取消请求 + 首轮的失败请求
+	}
+	cancelRound(0)
+	const cancels = 97 // > spanHi(96)
+	for i := 1; i <= cancels; i++ {
+		cancelRound(i)
 	}
 	u.setGate(nil)
 
-	// 4) 一次成功请求：线程与 window 必须仍是首轮的（取消一次都没计数）。
+	// 一次成功请求：线程与 window 必须仍是首轮的（取消一次都没计数）。
 	postResponsesOK(t, srv, `{"model":"gpt-4o","input":"hi"}`)
 
 	reqs := u.requests()

@@ -28,6 +28,16 @@ import (
 	"github.com/is7qin/c3api/pkg/aiclient"
 )
 
+// slow-stream 首帧后只等取消，不用成功终态与客户端断开竞速。
+func waitStreamCancel(t *testing.T, r *http.Request) {
+	t.Helper()
+	select {
+	case <-r.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Errorf("%s：上游未在 deadline 内收到取消", r.URL.Path)
+	}
+}
+
 // --- 假上游：openai /v1/responses（Responses API） ---
 // failMode: "" = 正常；"429" = 非流式 429（测 failover）；"400" = 非流式 400（测透传）；
 // "400-stream" = 流式 400（测流式 4xx 透传）。
@@ -67,14 +77,13 @@ func fakeResponses(t *testing.T, failMode string) *httptest.Server {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(200)
 			fl := w.(http.Flusher)
-			// "slow-stream"：第二个事件前停 50ms，模拟上游长生成——客户端
-			// 可在流中途断开，代理 relay 写失败感知断开（断开记录测试用）。
 			// 真实 Responses API 的 SSE 带 event: 行（openai SDK 只按 data JSON
 			// 的 type 分发，event 行不影响 SDK 消费）；代理 relay 后原样保留。
 			fmt.Fprint(w, `event: response.output_text.delta`+"\n"+`data: {"type":"response.output_text.delta","delta":"hi"}`+"\n\n")
 			fl.Flush()
 			if failMode == "slow-stream" {
-				time.Sleep(50 * time.Millisecond)
+				waitStreamCancel(t, r)
+				return
 			}
 			fmt.Fprint(w, `event: response.completed`+"\n"+`data: {"type":"response.completed","response":{"id":"rsp_1","object":"response","created_at":1750000000,"status":"completed","model":"gpt-4o","output":[],"usage":{"input_tokens":3,"output_tokens":5,"total_tokens":8}}}`+"\n\n")
 			fl.Flush()
@@ -142,18 +151,14 @@ func fakeAnthropic(t *testing.T, failMode string) *httptest.Server {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(200)
 			fl := w.(http.Flusher)
-			// "slow-stream"：事件间隔 50ms，模拟上游长生成——客户端可在流
-			// 中途断开，代理 relay 写失败感知断开（客户端断开记录测试用）。
-			if failMode == "slow-stream" {
-				time.Sleep(50 * time.Millisecond)
-			}
 			// anthropic SSE 带 event: 行；SDK 按 event 类型分发事件（无 event 行的事件被跳过）。
 			// 用量按真实 API 分布：input_tokens 在 message_start.message.usage，
 			// output_tokens 在 message_delta.usage（message_delta 不带 input_tokens）。
 			fmt.Fprint(w, `event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"gpt-4o","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}`+"\n\n")
 			fl.Flush()
 			if failMode == "slow-stream" {
-				time.Sleep(50 * time.Millisecond)
+				waitStreamCancel(t, r)
+				return
 			}
 			fmt.Fprint(w, `event: content_block_delta`+"\n"+`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`+"\n\n")
 			fl.Flush()
@@ -369,39 +374,9 @@ func TestProxyStreamClientAbortStillLogs(t *testing.T) {
 	defer up.Close()
 	store := &captureLogStore{}
 	p := newTestProxyFormatLogs(t, up.URL, domain.FormatOpenAIResponses, store)
-	srv := httptest.NewServer(http.HandlerFunc(p.HandleResponses))
-	defer srv.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/responses",
-		strings.NewReader(`{"model":"gpt-4o","input":"hi","stream":true}`))
-	require.NoError(t, err)
-	req.Header.Set("Authorization", "Bearer ck-1")
-	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
-	// 读到第一个 SSE 事件后主动断开（模拟 SDK 迭代完/工具退出关闭连接）
-	buf := make([]byte, 512)
-	_, _ = resp.Body.Read(buf)
-	cancel()
-	_ = resp.Body.Close()
-
-	// relay 感知断开是异步的：先等记录进队列（Pending>0 或已自动 flush），再 Close 兜底 flush
-	require.Eventually(t, func() bool {
-		store.mu.Lock()
-		defer store.mu.Unlock()
-		return len(store.logs) == 1 || p.rec.Pending() > 0
-	}, 3*time.Second, 10*time.Millisecond, "relay 必须感知客户端断开并记录用量")
-	require.NoError(t, p.rec.Close(context.Background()))
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	require.Len(t, store.logs, 1, "客户端断开后上游已消费，必须记录一条用量")
-	require.Equal(t, domain.ErrAbort, store.logs[0].ErrorType)
-	require.Equal(t, http.StatusOK, store.logs[0].StatusCode)
-	require.Equal(t, "gpt-4o", store.logs[0].Model, "客户端断开：Model = 客户端请求模型")
-	require.Equal(t, "", store.logs[0].MappedModel, "无映射 → MappedModel 空")
-	ri, ok := p.sched.Runtime(1)
-	require.True(t, ok)
-	require.Zero(t, ri.Concurrency, "客户端断开后并发槽必须释放")
+	cancelAfterFirstSSE(t, p.HandleResponses, "/v1/responses",
+		`{"model":"gpt-4o","input":"hi","stream":true}`, "response.output_text.delta")
+	requireStreamAbortLog(t, p, store)
 }
 
 // anthropic 同款：流式 + 客户端提前断开也必须记录用量（此前 finish(nil) 同样丢日志）。
@@ -410,35 +385,37 @@ func TestProxyAnthropicStreamClientAbortStillLogs(t *testing.T) {
 	defer up.Close()
 	store := &captureLogStore{}
 	p := newTestProxyFormatLogs(t, up.URL, domain.FormatAnthropic, store)
-	srv := httptest.NewServer(http.HandlerFunc(p.HandleAnthropic))
-	defer srv.Close()
+	cancelAfterFirstSSE(t, p.HandleAnthropic, "/v1/messages",
+		`{"model":"gpt-4o","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, "message_start")
+	requireStreamAbortLog(t, p, store)
+}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/messages",
-		strings.NewReader(`{"model":"gpt-4o","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+func cancelAfterFirstSSE(t *testing.T, handler http.HandlerFunc, path, body, event string) {
+	t.Helper()
+	srv, barrier := newBarrierServer(t, handler)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+path, strings.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Authorization", "Bearer ck-1")
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
-	// 读到第一个 SSE 事件后主动断开
-	buf := make([]byte, 512)
-	_, _ = resp.Body.Read(buf)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Contains(t, readSSEFrames(t, resp.Body, 1)[0], `data: {"type":"`+event+`"`)
 	cancel()
-	_ = resp.Body.Close()
+	require.ErrorIs(t, ctx.Err(), context.Canceled, "必须主动取消，不能靠超时中止")
+	barrier.waitHandlers(t, 1, path)
+}
 
-	require.Eventually(t, func() bool {
-		store.mu.Lock()
-		defer store.mu.Unlock()
-		return len(store.logs) == 1 || p.rec.Pending() > 0
-	}, 3*time.Second, 10*time.Millisecond, "relay 必须感知客户端断开并记录用量")
-	require.NoError(t, p.rec.Close(context.Background()))
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	require.Len(t, store.logs, 1, "客户端断开后上游已消费，必须记录一条用量")
-	require.Equal(t, domain.ErrAbort, store.logs[0].ErrorType)
-	require.Equal(t, http.StatusOK, store.logs[0].StatusCode)
-	require.Equal(t, "gpt-4o", store.logs[0].Model, "客户端断开：Model = 客户端请求模型")
-	require.Equal(t, "", store.logs[0].MappedModel, "无映射 → MappedModel 空")
+func requireStreamAbortLog(t *testing.T, p *Proxy, store *captureLogStore) {
+	t.Helper()
+	rows := drainRows(t, p, store)
+	require.Len(t, rows, 1, "客户端断开后上游已消费，必须记录一条用量")
+	require.Equal(t, domain.ErrAbort, rows[0].ErrorType)
+	require.Equal(t, http.StatusOK, rows[0].StatusCode)
+	require.Equal(t, "gpt-4o", rows[0].Model, "客户端断开：Model = 客户端请求模型")
+	require.Equal(t, "", rows[0].MappedModel, "无映射 → MappedModel 空")
 	ri, ok := p.sched.Runtime(1)
 	require.True(t, ok)
 	require.Zero(t, ri.Concurrency, "客户端断开后并发槽必须释放")
