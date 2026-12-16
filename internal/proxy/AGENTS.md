@@ -1027,17 +1027,19 @@
   **付款主体出生快照**（`usage_logs.payer_kind/payer_id`，K2）：唯一写点是 `logWithCtx`
   （`forward.go`，全部日志构造的 ctx 盖章点，`routeLog` 之前）——`reqMeta.payerID > 0`
   才写 `'org'` + 拷贝 id，否则保持 nil（SQL 落 NULL）。`reqMeta.payerID` 的唯一写点是
-  `guardPipeline`（P3 起 `rm.payerID = ResolvePayer(...)`，每请求恰一次）。**预检判据**
-  （spec §5）也在 `guardPipeline`：`!ok`（组织拒付）**任何车道都判**（含 search 的
-  `precheckBalance=false`），个人余额不足只在 `precheckBalance` 时判；`payerID>0` 不参与
-  402 判定；免费优先（`EffectiveMultiplier==0` 放行）。判据抽成纯函数
-  `precheckNeedsMultiplier`/`precheckRejects`（矩阵门在 `payer_decision_test.go`）。
+  `guardPipeline`（每请求恰一次）。同处的 `precheckNeedsMultiplier`/`precheckError`
+  决定是否拒绝（矩阵门在 `payer_decision_test.go`）：`!ok`（组织拒付或两域成员错位）
+  **任何车道都判**（含 search 的 `precheckBalance=false`），个人可花不足只在
+  `precheckBalance` 时判；`payerID>0` 不参与 402 判定。只有上述本应拒绝的请求才在
+  准入时查倍率，零倍率放行并冻结 `rm.freeOnly`。`logWithCtx` 把它传给 `UsageLog.FreeOnly`
+  （仅内存）；`applyMultiplierLog` 保留实际 `RawCost`、`Cost=0`，覆盖 WS 各轮和失败交付，
+  不因在途调价转成个人扣费。其余请求仍用收尾时的倍率。
   **预检与低余额并发钳制读同一个派生值 =「可花」**（spec `wallet-spendable` §5，
-  `Balances.SpendableOf` = 余额 + 未过期授信）：`guardPipeline` 每请求**只读一次**
-  `SpendableOf(meta.UserID)`（`haveWallet`/`spendable`），喂给预检（`spendable <= 0` 判拒）
+  `Balances.SpendableOf` = 余额 + 未过期授信）：`guardPipeline` 每请求**至多读一次**
+  `SpendableOf(meta.UserID)`（`haveWallet`/`spendable`），喂给预检（钱包缺失或 `spendable <= 0` 判倍率）
   与钳制（`capConc > 0 && haveWallet && spendable < LowBalanceConcThresholdMilli` ⇒ 上限压到
-  `LowBalanceConcCap`）。**余额 0 + 授信 > 0 是可花 > 0**（不 402、不被钳），负可花
-  （透支 + 授信不抵）仍拒/仍钳。快照加载滞后 ≤10s（授信过期最多再被算 10s）是设计口径；
+  `LowBalanceConcCap`）。**余额 0 + 授信 > 0 是可花 > 0**（不因个人余额为 0 拒绝，钳制仍看可花阈值）。
+  快照加载滞后 ≤10s（授信过期最多再被算 10s）是设计口径；
   结算侧 FEFO 已排除过期行 ⇒ 落余额车道，余额不足 `forced` 透支（别在请求路径查过期或
   二次读快照）。
   结算侧**永不重解析**（K2）；用户两车道用 `payer_kind IS NULL` 正面白名单取批，org

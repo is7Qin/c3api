@@ -530,10 +530,14 @@ func singleToolPrice(t domain.ToolCallCounts, webP, fileP, fetchP *int64) (*int6
 
 // applyMultiplierLog 倍率施加单点（spec 2026-08-18 raw_cost 列）：raw 显式传
 // 参——三处倍率参数形态不同，读 l.Cost 作 raw 在 search 路径（该时刻 l.Cost
-// 恒 0——buildLog 不设 Cost）恒失真（gate Major 1 修订）。cost 语义零变化
-// （applyMultiplier 纯函数不动）。热路径一次 int64 赋值零额外开销。
+// 恒 0——buildLog 不设 Cost）恒失真。仅靠免费倍率放行时仍记实际消耗，但不再
+// 重读倍率：在途调价不能让原本无可用付款主体的请求产生应扣金额。
 func (p *Proxy) applyMultiplierLog(l *domain.UsageLog, raw int64) {
 	l.RawCost = raw
+	if l.FreeOnly {
+		l.Cost = 0
+		return
+	}
 	l.Cost = applyMultiplier(raw, p.bill.Balances.EffectiveMultiplier(l.UserID, l.GroupID))
 }
 
@@ -869,11 +873,12 @@ type reqMeta struct {
 	meta         domain.KeyMeta
 	tier         billing.Tier
 	hasTier      bool
+	freeOnly     bool // guardPipeline 仅靠免费倍率放行；与 payerID 一起冻结，含 WS 后续轮。
 	AffinityHash uint64
 	HasAffinity  bool
 	clientIP     string // 客户端 IP（guardPipeline 入口鉴权前提取；401 及全部拒绝路径带）
 	// payerID 付款主体决议结果（spec 2026-12-12-org-shared-balance §5，K4/K2）：
-	// 0 = 个人付款（使用个人余额）；> 0 = 组织 id（组织共享余额）。
+	// 0 = 非组织（个人付款或仅限免费）；> 0 = 组织 id（组织共享余额）。
 	// **唯一写点**是 guardPipeline 的 ResolvePayer（每请求恰一次）；出生盖章读它
 	// （logWithCtx 的 payer_kind/payer_id），结算侧永不重解析。
 	payerID int64
@@ -915,6 +920,7 @@ func logWithCtx(ctx context.Context, l *domain.UsageLog) *domain.UsageLog {
 		l.UserID = rm.meta.UserID
 		l.KeyID = rm.meta.KeyID
 		l.ClientIP = rm.clientIP
+		l.FreeOnly = rm.freeOnly
 		if rm.hasTier {
 			l.BillingTier = rm.tier.String()
 		}

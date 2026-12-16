@@ -13,13 +13,12 @@ package proxy
 //
 // 为什么用源码形状而不是行为断言：`EffectiveMultiplier` 是纯读（无副作用、无分配），
 // 「多调一次」在任何响应/状态码/AllocsPerRun 上都不可观测（P3 裁决实测：把调用放回
-// precheckRejects 实参位后，`go test ./internal/proxy/` 全包仍绿）。生产代码不许为
+// 无条件求值的实参位后，`go test ./internal/proxy/` 全包仍绿）。生产代码不许为
 // 测试加计数钩子（热路径零新增 + 不许造测试专用分支），所以判据只能是 AST 形状：
 // 调用点必须被包在 `if needMult` 的分支体内。
 //
-// 失败模式（本门要抓的回归）：把 `p.bill.Balances.EffectiveMultiplier(...)` 写回
-// `precheckRejects(...)` 的实参位——实参先于被调函数求值，内联不改变求值时机 ⇒
-// 即使 `precheckRejects` 内部短路，健康用户仍会白算一次。
+// 失败模式（本门要抓的回归）：把 `p.bill.Balances.EffectiveMultiplier(...)` 写到
+// `if needMult` 外面（即使是 helper 的实参，求值也先于 helper 内的短路）。
 
 import (
 	"go/ast"
@@ -107,5 +106,5 @@ func TestEffectiveMultiplierOnlyWhenNeeded(t *testing.T) {
 	require.Equal(t, 1, multCalls,
 		"EffectiveMultiplier 在 pipeline 恰一个调用点（K13），实际 %d", multCalls)
 	require.True(t, multInNeedBody,
-		"EffectiveMultiplier 必须在 `if needMult` 分支体内：放进 precheckRejects 实参位会让健康用户每请求白算一次（急切求值）")
+		"EffectiveMultiplier 必须在 `if needMult` 分支体内，避免健康用户每请求白算一次")
 }

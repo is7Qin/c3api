@@ -130,12 +130,13 @@ type Balances struct {
 	// 因装载忙而阻塞）。
 	fundKick chan struct{}
 	// writeMu 保护 multipliers 的「读当前视图 → 改自己那部分 → Store」三步。
-	// 写这个指针的 goroutine 有两个：flusher 的周期 Reload（余额刷新）与
-	// invalidate 去抖后的 ReloadMultipliers（倍率/政策变更）。没有这把锁，
+	// 写者是 flusher 的周期 Reload（余额刷新）与倍率装载（去抖后的失效及
+	// OrgFundLoader 的失败重试）。没有这把锁，
 	// Reload 会读到旧政策视图、装载完再 Store，把另一侧刚写进去的新政策覆盖掉
 	// ——丢更新窗 ≤ BalanceRefreshInterval（spec §10 单写者纪律的并发形态）。
 	// 读侧（EffectiveMultiplier/ResolvePayer）仍零锁：只有写侧串行。
-	writeMu sync.Mutex
+	writeMu     sync.Mutex
+	policyDirty bool // writeMu 保护：失效尚未成功刷新政策，下一次资金周期重试。
 }
 
 // NewBalances 构造余额快照（初始空表——未 Reload 前预检全部 402 拒绝，安全侧；
@@ -190,38 +191,39 @@ func (b *Balances) Reload(ctx context.Context) error {
 	return nil
 }
 
-// ReloadMultipliers 定向刷新倍率快照（接线矩阵：组倍率/assignment 专属倍率/
-// 组织政策变更 ≠ 余额变更，不走全量 Reload——避免 O(n) 用户余额重载）。组倍率 +
-// 用户专属倍率 + **组织政策域**三路都成功才整体换新（快照内自洽）；**运行期**政策
-// 域失败 fail-safe：WARN + 保留旧政策视图（旧视图是一份已知正确的快照），错误由
-// 下一次政策写/KindMultipliers 失效收敛。
-//
-// 首载**不**走这条：政策域首载失败必须 fail-fast（见 ReloadMultipliersStrict），
-// 因为「空政策视图」会被 ResolvePayer 读成「没有组织」⇒ 成员静默按个人扣费。
-//
-// 它是政策域的**唯一装载入口**（spec §10：政策 map 只在这里装）。
+// ReloadMultipliers 定向刷新倍率与组织政策（KindMultipliers 失效），不重读用户余额。
+// 政策两路任一失败只 WARN + 沿用旧政策，直到再次失效或资金周期重试成功。
+// 启动首载仍走 ReloadMultipliersStrict，政策失败即拒绝启动。
 func (b *Balances) ReloadMultipliers(ctx context.Context) error {
+	return b.reloadMultipliers(ctx, false)
+}
+
+// 仅周期重试时检查脏位；在同一把写锁下检查、装载、清位，避免并发失效被覆盖。
+func (b *Balances) reloadMultipliers(ctx context.Context, retryOnly bool) error {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
-	view, _, err := b.loadMultiplierView(ctx, true)
+	if retryOnly && !b.policyDirty {
+		return nil
+	}
+	view, policyErr, err := b.loadMultiplierView(ctx, true)
+	// 组或用户倍率查询若提前失败，政策同样未刷新。
+	b.policyDirty = err != nil || policyErr != nil
 	if err != nil {
 		return err
 	}
 	b.mult.Store(view)
-	// 政策写（KindMultipliers ≤200ms）同时是成员开关/额度变更的失效通路：
-	// 触发一次资金域异步重载（非阻塞单槽合并；真正的写者是 OrgFundLoader
-	// goroutine——资金域仍只有一个写者，见 K6）。
-	b.orgFundKick()
+	if !retryOnly {
+		// 成员开关/额度也走 KindMultipliers 失效；资金周期本身不能再触发自己。
+		b.orgFundKick()
+	}
 	return nil
 }
 
 // ReloadMultipliersStrict **政策域首载**（启动装配期）：与 ReloadMultipliers 同形态，
 // 但政策域装载失败 ⇒ 返回 error（调用方拒绝启动），而不是沿用（空的）旧视图。
 //
-// 为什么首载必须炸（AX4）：P3 之后政策域决定「谁付钱」——空视图会让 ResolvePayer
-// 第 1 行判「无组织 ⇒ 个人」，有个人余额的组织成员就被静默按个人扣费（S-N2 形态，
-// 且无任何报错）。运行期失败保留旧视图则不同：旧视图是上一轮**成功装载**的已知
-// 正确快照，最多陈旧一个周期。
+// 政策决定谁付款，首载没有可保留的旧快照。运行期失败沿用上一轮成功快照，
+// 等待健康周期重试。
 func (b *Balances) ReloadMultipliersStrict(ctx context.Context) error {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
@@ -242,8 +244,7 @@ func (b *Balances) ReloadMultipliersStrict(ctx context.Context) error {
 // 政策域：
 //   - false（Reload：10s 余额刷新 / KindUsers）：**不查 org SQL**，复用当前政策
 //     视图（spec §10 的单写者 + 零放大纪律）；调用方必须持 writeMu。
-//   - true（ReloadMultipliers：KindMultipliers ≤200ms；ReloadMultipliersStrict：
-//     启动首载）：装载政策域。
+//   - true（KindMultipliers 失效、资金周期的脏位重试或启动严格首载）：装载政策域。
 //
 // 返回值：view + policyErr（仅政策域失败）+ err（组/assignment 倍率失败）。把
 // policyErr 单独返回是 AX4 的收敛点：**运行期**失败只 WARN + 沿用旧政策视图，

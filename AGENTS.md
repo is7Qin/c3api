@@ -41,7 +41,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | 上游客户端/鉴权注入 | `pkg/aiclient`（Factory 双缓存；`rawPostCT` 收 `in http.Header` 走 `RelayHeaders`，唯一剔除清单在 `relay.go` 的 `relayDeny`） |
 | 出站请求修饰（custom `request_patch`） | `internal/domain/request_patch.go`(唯一解析/Canonical) + `request_patch_headers.go`(头/body 选择判据，三面唯一实现) + `request_patch_apply.go`(body 执行器) → `internal/proxy/request_patch.go`(Selection 投影/WS hook/WARN 单一实现+probe 注入构造) → `pkg/aiclient`(decorate 缝) → `internal/probe`(6 个工厂调用，经 domain 核心与注入的 `PatchWarn`) |
 | 新增管理端点 | `openapi/openapi.yaml` → 重生成 → `internal/handler/*.go` 实现 → `web` 跑 `pnpm gen:api` |
-| 扣费链路 | `internal/proxy/pipeline.go`(guardPipeline：`ResolvePayer` 入口决议 → `rm.payerID` 唯一写点) → `internal/proxy/forward.go`(logWithCtx 出生盖章：`payer_kind/payer_id` + `billed` 定态；routeLog 分表路由) → `internal/repository/billing_cursor.go`(游标消费) → `internal/billing`(Cost 纯函数 / Balances 双域快照) + `internal/repository/billing_settle.go`(三车道语句化结算 balance/fefo/org) |
+| 扣费链路 | `internal/proxy/pipeline.go`(guardPipeline：`ResolvePayer` 入口决议，`rm.payerID` / `rm.freeOnly` 唯一写点) → `internal/proxy/forward.go`(logWithCtx 盖章 `payer_kind/payer_id` + 内存 `FreeOnly`；applyMultiplierLog 对仅限免费请求保留 RawCost、Cost=0；routeLog 定态 `billed` 并分表) → `internal/repository/billing_cursor.go`(游标消费) → `internal/billing`(Cost 纯函数 / Balances 双域快照) + `internal/repository/billing_settle.go`(三车道语句化结算 balance/fefo/org) |
 | 组织 owner 面 | `openapi/openapi.yaml`(tag=org) → `internal/handler/org/`(第 6 个生成包，整组 `RequireOrgOwner`；`/api/user/me/*` 在 user tag) → `internal/service/org_owner.go`·`org_transfer.go`·`org_invites.go` → `internal/repository/org_*_repo.go`；成员资格是 `internal/auth` 的**独立快照**（不进 `UserSnapshot`），写命令在事务内二次校验 owner；新增入口：用户自建组织 `POST /api/user/me/org`（tag=user，identity-only）、**成员自退 `POST /api/user/me/org/leave`（tag=user，identity-only；owner ⇒ 409、软删 + 审计 `member_leave`）**、管理台组织列表 `GET /api/admin/organizations` 支持 `search`/`status`/`limit`/`offset` 且响应 `{items,total}`、owner 审计 `GET /api/user/org/audit` |
 | 定价 | `internal/pricing`（金额单位常量唯一在 `domain.MoneyUnitsPerUSD` = 1e-9 USD；`×1e15` 只属于价/1M 的存储精度，bp 换算是 `×1e4`——三套比例禁混用，见 `internal/pricing/AGENTS.md`） |
 | 用量/统计（写侧） | `internal/usage`：`usage_logs` 唯一写点 `InsertBatch` + 日分区 + watermark 离线聚合；stats-agg 每周期**同一事务**写三张桶 `usage_stats` / `usage_entity_stats` / `usage_org_group_hourly`（小时存、日读） |
@@ -53,7 +53,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 
 | 符号 | 类型 | 位置 | 职责 |
 |---|---|---|---|
-| `guardPipeline` | method | internal/proxy/pipeline.go:79 | auth→组资格→quota→可花预检→两级并发门→限流 骨架 |
+| `guardPipeline` | method | internal/proxy/pipeline.go:84 | auth→组资格→quota→付款决议与可花预检→两级并发门→限流 骨架 |
 | `handleFormat` | method | internal/proxy/caller.go:126 | 4 种 REST 格式共享入口（scanKeys 单遍提取） |
 | `UpstreamCaller` | iface | internal/proxy/caller.go:98 | 一格式一实现； owns 记录/failover 分类 |
 | `RequestPatch` / `TemplateUpstream` | struct | internal/domain/request_patch.go / request_patch_headers.go / template_upstream.go | custom 出站修饰值类型（头 + 八键 body 面）+ **数据面执行核心**（`RequestPatchHeaderLayers`/`ApplyRequestPatchHeaderLayers`/`RequestPatchHeaderDecorator`/`RequestPatchFormat`/`ApplyRequestPatch`，HTTP/WS/probe 三面唯一实现）；`ParseRequestPatch` 唯一 wire 入口；快照里只读共享指针 |
@@ -67,7 +67,7 @@ openapi/ deploy/ scripts/build.sh   # 无 Makefile
 | `Codex` | struct | internal/sdkbridge/codex.go:27 | codex SDK 适配：账号级缓存+fatal 回调+轮换；出站走 `egress.Client.Codex`（关自动 gzip）。有对话标识 → SDK 会话簿（`proxy.Deps.Conversations`，`codexRequestPrep`/`dialCodexWS`）合成身份，否则槽位身份（`Selection.IdentityFor`）；SDK 本地拒绝 `ErrInvalidRequestBody` → 客户端 400（`codex_local_reject.go`） |
 | `SettleBalanceBatch` / `SettleFefoBatch` | method | internal/repository/billing_settle.go:60/:67 | 双车道语句化结算：扣减+billed 标记同事务原子（每窗口一次往返）；`runSettleStmt` 的 marked==batch 比对守卫 → `errConcurrentMark` 堵锁丢失双扣 |
 | `SettleOrgBatch` | method | internal/repository/billing_settle.go:93 | org 车道结算（K7 第三个 phase，`settleOrgSQL` 唯一语句）：A′ 部分覆盖+应收、`budgeted` 成员额度累加、`settle_arrears` 欠款流水；**K7′ 锁序** `org_wallets → organizations(FOR KEY SHARE) → org_members`，`org_lock_anchor AS MATERIALIZED` 是 `settle × ReplaceOrgMembers` 无环的唯一锚（见 `internal/billing/AGENTS.md` 锁序段） |
-| `ResolvePayer` | method | internal/billing/payer.go:70 | 全仓唯一 payer 决议（政策域 `hasOrgPolicy` 闸门 + 慢体真值表）：`(0,true)` 个人 / `(orgID,true)` 组织 / `(0,false)` 组织不可用 ⇒ 402；行序「成员开关先于 kill switch」；两个视图未装载都 fail-closed（政策域首载失败另由启动期 `ReloadMultipliersStrict` fail-fast） |
+| `ResolvePayer` | method | internal/billing/payer.go:63 | 全仓唯一 payer 决议（政策、资金各取一次快照）：`(0,true)` 个人 / `(orgID,true)` 组织 / `(0,false)` 组织不可用或成员错位 ⇒ 付费 402、仅免费放行；成员开关先于 kill switch；政策严格首载，运行期刷新失败在资金周期重试 |
 
 ## CONVENTIONS
 

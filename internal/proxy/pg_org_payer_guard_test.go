@@ -7,16 +7,10 @@ package proxy
 // pg_org_payer_guard_test.go guardPipeline 的组织拒付/免费放行**接线**真库验收
 // （spec §13-P3 明写；P3 对抗复验缺测 §十-3）。
 //
-// 交付时这两格只有纯函数单测（TestPrecheckDecisionMatrix 断言
-// precheckNeedsMultiplier/precheckRejects 的返回值），没有任何用例经过
-// guardPipeline 的 402 分支：把 `if precheckRejects(...)` 改成
-// `if payerOK && precheckRejects(...)`（组织不可用时静默走个人付款 = S-N2 事故形态）
-// 在 ./internal/proxy/ 全包仍然全绿（M21 变异实测）。
-//
-// 本用例用**真库快照**（repository → billing.Balances 两域装载）+ **真 guardPipeline**：
-//   - kill switch：org disabled + 成员已开组织余额 + fallback_personal=false + 无个人余额
+// 用**真库快照**（repository → billing.Balances 两域装载）+ **真 guardPipeline**：
+//   - kill switch：org disabled + 成员已开组织余额 + fallback_personal=false + 有个人余额
 //     ⇒ 402 "organization balance unavailable"，**不写 usage 行、个人余额不动**；
-//   - 免费优先（K3）：同一组织不可用 + 该用户在该组的有效倍率 0 ⇒ 200 放行。
+//   - 免费优先：同一组织不可用 + 有效倍率 0 ⇒ 200 放行，在途调价后仍按免费落账。
 //
 // 两格都是「资金语义在 HTTP 面上的唯一可观测点」，纯函数矩阵无法替代。
 
@@ -24,7 +18,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +27,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/billing"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
@@ -118,25 +112,34 @@ func newOrgGuardFixture(t *testing.T, freeMultiplier bool) orgGuardFixture {
 	require.NoError(t, auth.Reload(ctx))
 	rec := usage.New(usage.UsageConfig{
 		BatchSize: 100, FlushInterval: time.Hour, QuotaFlushInterval: time.Hour,
-	}, noopLogStore{}, nil)
+	}, repos.Usages, nil)
 	cfg := Config{
 		MaxBodySize: 1 << 20, FailoverAttempts: 2,
 		UpstreamTimeout: 5 * time.Second, UpstreamStreamTimeout: 30 * time.Second,
-		BillingCapture: true, // 拒绝路径的 recordRejected 也要跑（生产形态）
+		BillingCapture: true, UsageCapture: true,
 	}
 	p := New(cfg, nil, rec, nil, auth, nil, &BillingHooks{Balances: bal}, nil, Deps{})
 	return orgGuardFixture{p: p, pool: pool, repos: repos, userID: user.ID, orgID: org.ID, group: g}
 }
 
 // guard 单次真 guardPipeline（Authorization: Bearer ck-1）。
-func (f orgGuardFixture) guard(t *testing.T) (int, string, *reqMeta, int, bool) {
+func (f orgGuardFixture) guard(t *testing.T, format domain.RequestFormat) (int, string, *reqMeta, *http.Request, bool) {
 	t.Helper()
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		strings.NewReader(`{"model":"gpt-4o"}`))
+	path := "/v1/chat/completions"
+	if format == domain.FormatOpenAISearch {
+		path = "/v1/alpha/search"
+	}
+	req := httptest.NewRequest(http.MethodPost, path, nil)
 	req.Header.Set("Authorization", "Bearer ck-1")
-	_, rm, level, ok := f.p.guardPipeline(w, req, domain.FormatOpenAIChat, "r", time.Now(), true)
-	return w.Code, w.Body.String(), rm, level, ok
+	r, rm, level, ok := f.p.guardPipeline(w, req, format, "r", time.Now(), format != domain.FormatOpenAISearch)
+	if ok {
+		t.Cleanup(func() {
+			f.p.auth.Release(rm.meta, level)
+			f.p.inflight.Add(-1)
+		})
+	}
+	return w.Code, w.Body.String(), rm, r, ok
 }
 
 // TestPGGuardPipelineOrgPayer402 组织拒付 ⇒ 402（不静默走个人付款）。
@@ -144,7 +147,7 @@ func TestPGGuardPipelineOrgPayer402(t *testing.T) {
 	f := newOrgGuardFixture(t, false)
 	ctx := context.Background()
 
-	code, body, _, _, ok := f.guard(t)
+	code, body, _, _, ok := f.guard(t, domain.FormatOpenAIChat)
 	require.False(t, ok, "组织不可用必须拒绝（M21 变异：payerOK && … 会让这里 ok=true）")
 	require.Equal(t, http.StatusPaymentRequired, code, "body=%s", body)
 	require.Contains(t, body, "organization balance unavailable",
@@ -157,6 +160,7 @@ func TestPGGuardPipelineOrgPayer402(t *testing.T) {
 	u, err := f.repos.GetUser(ctx, f.userID)
 	require.NoError(t, err)
 	require.Equal(t, int64(5000), u.Balance, "组织拒付不得扣个人余额（S-N2 事故形态）")
+	require.NoError(t, f.p.rec.Close(ctx))
 	var usageRows int
 	require.NoError(t, f.pool.QueryRow(ctx, `SELECT COUNT(*) FROM usage_logs`).Scan(&usageRows))
 	require.Zero(t, usageRows, "组织拒付的 402 不得产生 usage 行（没有任何扣费面动作）")
@@ -165,15 +169,52 @@ func TestPGGuardPipelineOrgPayer402(t *testing.T) {
 // TestPGGuardPipelineOrgPayerFreeMultiplier200 免费优先（K3）：
 // 组织不可用 + 该用户在该组有效倍率 0 ⇒ 200 放行（payer 照常按组织不可用盖章）。
 func TestPGGuardPipelineOrgPayerFreeMultiplier200(t *testing.T) {
-	f := newOrgGuardFixture(t, true)
-	// 先自证夹具：该用户在该组的有效倍率就是 0（免费）。
-	require.Zero(t, f.p.bill.Balances.EffectiveMultiplier(f.userID, f.group.ID),
-		"夹具：该用户在该组的有效倍率必须是 0（免费）")
+	for _, c := range []struct {
+		format domain.RequestFormat
+		model  string
+		usage  usageTuple
+	}{
+		{domain.FormatOpenAIChat, "gpt-4o", usageTuple{it: 123}},
+		{domain.FormatOpenAISearch, domain.CodexSearchModel, usageTuple{calls: 1}},
+	} {
+		t.Run(string(c.format), func(t *testing.T) {
+			f := newOrgGuardFixture(t, true)
+			// 先自证夹具：该用户在该组的有效倍率就是 0（免费）。
+			require.Zero(t, f.p.bill.Balances.EffectiveMultiplier(f.userID, f.group.ID),
+				"夹具：该用户在该组的有效倍率必须是 0（免费）")
 
-	code, body, rm, level, ok := f.guard(t)
-	require.True(t, ok, "倍率 0 ⇒ 免费放行（K3：无视组织拒付；code=%d body=%s）", code, body)
-	require.Equal(t, http.StatusOK, code, "未写出错误 ⇒ 默认 200（body=%s）", body)
-	require.NotNil(t, rm)
-	require.Zero(t, rm.payerID, "组织不可用 ⇒ payerID=0（免费行不归属不可用的组织）")
-	f.p.auth.Release(rm.meta, level)
+			code, body, rm, r, ok := f.guard(t, c.format)
+			require.True(t, ok, "倍率 0 ⇒ 免费放行（K3：无视组织拒付；code=%d body=%s）", code, body)
+			require.Equal(t, http.StatusOK, code, "未写出错误 ⇒ 默认 200（body=%s）", body)
+			require.NotNil(t, rm)
+			require.Zero(t, rm.payerID, "组织不可用 ⇒ payerID=0（免费行不归属不可用的组织）")
+
+			// 准入后倍率变为 ×1：收尾仍记实际消耗，但不能把组织拒付变成个人付款。
+			ctx, p := t.Context(), f.p
+			_, allowed := p.bill.Balances.ResolvePayer(f.userID)
+			require.False(t, allowed)
+			require.NoError(t, f.repos.SetAssignmentMultiplier(ctx, f.group.ID, f.userID, new(10000)))
+			require.NoError(t, p.bill.Balances.ReloadMultipliers(ctx))
+			require.Equal(t, 10000, p.bill.Balances.EffectiveMultiplier(f.userID, f.group.ID))
+			p.bill.Resolver = fixedToolPrices{
+				"gpt-4o":                {Mode: domain.PriceModeToken, InputPerM: new(int64(1_000_000))},
+				domain.CodexSearchModel: {Mode: domain.PriceModeCall, PricePerCall: new(int64(123))},
+			}
+			row := logWithCtx(r.Context(), p.buildLog("r", f.group.ID, 0, c.model, "", c.format,
+				http.StatusOK, domain.ErrNone, c.usage, time.Now()))
+			p.recordAttemptLog(&api.Selection{}, row)
+			require.NoError(t, p.rec.Close(ctx))
+			_, err := f.repos.SettleBalanceBatch(ctx, 100, 1, 0)
+			require.NoError(t, err)
+			u, err := f.repos.GetUser(ctx, f.userID)
+			require.NoError(t, err)
+			require.Equal(t, int64(123), row.RawCost)
+			require.Zero(t, row.Cost, "个人余额=%d", u.Balance)
+			require.Equal(t, int64(5000), u.Balance)
+			var raw, cost int64
+			require.NoError(t, f.pool.QueryRow(ctx, `SELECT raw_cost, cost FROM usage_logs WHERE request_id=$1`, row.RequestID).Scan(&raw, &cost))
+			require.Equal(t, row.RawCost, raw)
+			require.Equal(t, row.Cost, cost)
+		})
+	}
 }

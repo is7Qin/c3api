@@ -23,7 +23,7 @@ import (
 )
 
 // newPayerBalances 载入政策域 + 资金域（两域独立发布，P3 形状）。
-func newPayerBalances(t *testing.T, loader fakeBalLoader) *Balances {
+func newPayerBalances(t testing.TB, loader fakeBalLoader) *Balances {
 	t.Helper()
 	b := NewBalances(loader, nil)
 	require.NoError(t, b.Reload(context.Background()))
@@ -55,7 +55,26 @@ func TestResolvePayerTruthTable(t *testing.T) {
 	}{
 		{
 			name: "无组织部署_闸门短路", load: fakeBalLoader{m: map[int64]int64{userID: 5}},
-			want: 0, wantOK: true, why: "hasOrgPolicy=false ⇒ 个人（约 1ns 闸门）",
+			want: 0, wantOK: true, why: "两个域都没有成员 ⇒ 个人",
+		},
+		{
+			name: "仅政策域是成员", load: fakeBalLoader{om: member(true)},
+			want: 0, wantOK: false, why: "资金域已装载但缺成员 ⇒ 付款未定",
+		},
+		{
+			name: "仅资金域是成员_政策域真空", load: fakeBalLoader{ofm: fund(false, true, 0, 0)},
+			want: 0, wantOK: false, why: "缺政策成员时不可相信单侧的个人选择或回落",
+		},
+		{
+			name: "仅资金域是成员_政策域有其他人", load: fakeBalLoader{
+				om: domainOrgMemberships1(99, orgID, true), ofm: fund(true, false, 0, 0)},
+			want: 0, wantOK: false, why: "组织成员证据必须按用户核对",
+		},
+		{
+			name: "身份仅部分重合", load: fakeBalLoader{
+				om:  map[int64][]domain.OrgMembership{userID: {{OrgID: 7, OrgActive: true}, {OrgID: 8, OrgActive: true}}},
+				ofm: []domain.OrgFundMember{{UserID: userID, OrgID: 7}, {UserID: userID, OrgID: 9}}},
+			want: 0, wantOK: false, why: "两侧身份未全部一致时不能采用第一条的个人付款选择",
 		},
 		{
 			name: "非成员", load: fakeBalLoader{m: map[int64]int64{}, om: map[int64][]domain.OrgMembership{99: {{OrgID: orgID, OrgActive: true}}}},
@@ -120,6 +139,60 @@ func TestResolvePayerTruthTable(t *testing.T) {
 			got, ok := b.ResolvePayer(userID)
 			require.Equal(t, c.want, got, c.why)
 			require.Equal(t, c.wantOK, ok, c.why)
+		})
+	}
+}
+
+func TestResolvePayerOrganizationSwitch(t *testing.T) {
+	for _, order := range []string{"policy-first", "funds-first"} {
+		t.Run(order, func(t *testing.T) {
+			ctx := t.Context()
+			l := fakeBalLoader{
+				om:  domainOrgMemberships1(11, 7, true),
+				ofm: []domain.OrgFundMember{{UserID: 11, OrgID: 7, UseOrgBalance: true, FallbackPersonal: true}},
+				ow:  map[int64]int64{7: 200, 8: 500},
+			}
+			b := NewBalances(&l, nil)
+			require.NoError(t, b.ReloadMultipliersStrict(ctx))
+			require.NoError(t, b.ReloadOrgFunds(ctx))
+			id, ok := b.ResolvePayer(11)
+			require.True(t, ok)
+			require.Equal(t, int64(7), id)
+
+			l.om = domainOrgMemberships1(11, 8, true)
+			l.ofm[0].OrgID = 8
+			first, second := b.ReloadMultipliers, b.ReloadOrgFunds
+			if order == "funds-first" {
+				first, second = second, first
+			}
+			require.NoError(t, first(ctx))
+			id, ok = b.ResolvePayer(11)
+			require.Zero(t, id)
+			require.False(t, ok, "7→8 切换期间旧组织的回落许可不能跨组织生效")
+			require.NoError(t, second(ctx))
+			id, ok = b.ResolvePayer(11)
+			require.True(t, ok)
+			require.Equal(t, int64(8), id)
+		})
+	}
+}
+
+func BenchmarkResolvePayer(b *testing.B) {
+	for _, name := range []string{"no-org", "member"} {
+		b.Run(name, func(b *testing.B) {
+			var loader fakeBalLoader
+			if name == "member" {
+				loader.om = domainOrgMemberships1(11, 7, true)
+				loader.ofm = []domain.OrgFundMember{{UserID: 11, OrgID: 7, UseOrgBalance: true}}
+				loader.ow = map[int64]int64{7: 200}
+			}
+			bal := newPayerBalances(b, loader)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, ok := bal.ResolvePayer(11); !ok {
+					b.Fatal("expected payer")
+				}
+			}
 		})
 	}
 }

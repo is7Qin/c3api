@@ -99,6 +99,8 @@ func (l *OrgFundLoader) loop(ctx context.Context) {
 			return
 		case <-t.C:
 			l.reload(ctx)
+			// 只在周期上补偿失败的政策失效，独立于资金刷新结果；不消费也不产生 kick。
+			_ = l.bal.reloadMultipliers(ctx, true)
 		case <-l.bal.fundKick:
 			l.reload(ctx)
 		}

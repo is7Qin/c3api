@@ -7,7 +7,7 @@ package proxy
 // 预检决策矩阵（spec 2026-12-12-org-shared-balance §5；入参语义按 spec
 // wallet-spendable §5 改成**可花** = 余额 + 未过期授信）：payer 决议 → 402 判定的
 // 唯一实现在 guardPipeline，但真值矩阵本身是纯函数（precheckNeedsMultiplier /
-// precheckRejects）——这里穷举两侧边界：
+// precheckError）——这里穷举两侧边界：
 //   - 个人付款且可花不足（≤0）⇒ 402（precheckBalance 时）；可花 > 0 即使余额为 0
 //     也放行（授信可花），可花 ≤ 0 即使快照命中（透支 + 授信不抵）也拒；
 //   - **search 车道（precheckBalance=false）** 组织拒付也必须 402（S-N2：不得静默
@@ -19,10 +19,63 @@ package proxy
 // 9 格且每格都对应一条资金语义（错一格 = 静默扣错人的钱或该收的没判）。
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/billing"
+	"github.com/is7qin/c3api/internal/domain"
 )
+
+// 只有靠倍率 0 通过余额预检的请求冻结免费；健康请求和跳过个人预检的 search 仍按收尾倍率。
+func TestPayerPersonalPrecheckRepricing(t *testing.T) {
+	for _, c := range []struct {
+		name              string
+		format            domain.RequestFormat
+		balance, wantCost int64
+	}{
+		{"图片_仅限免费", domain.FormatOpenAIImages, 0, 0},
+		{"WS_每轮含失败交付", domain.FormatOpenAIResponsesWS, 0, 0},
+		{"search_跳过个人预检", domain.FormatOpenAISearch, 0, 123},
+		{"正常付费_不冻结倍率", domain.FormatOpenAIImages, 5000, 123},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			loader := &fakeBalanceLoader{m: map[int64]int64{1: c.balance}, gm: map[int64]int{10: 0}}
+			bal := billing.NewBalances(loader, nil)
+			require.NoError(t, bal.Reload(t.Context()))
+			p := guardProxy(t, 0, 0, 10, true, true, bal)
+			p.bill.Resolver = fixedToolPrices{
+				"model":                 {Mode: domain.PriceModeToken, InputPerM: new(int64(1_000_000)), PricePerImage: new(int64(123))},
+				domain.CodexSearchModel: {Mode: domain.PriceModeCall, PricePerCall: new(int64(123))},
+			}
+			start := time.Now()
+			r, rm, level, ok := p.guardPipeline(httptest.NewRecorder(), chatReq("ck-1"), c.format, "r", start, c.format != domain.FormatOpenAISearch)
+			require.True(t, ok)
+			defer p.inflight.Add(-1)
+			defer p.auth.Release(rm.meta, level)
+
+			loader.gm = map[int64]int{10: 10000}
+			require.NoError(t, bal.ReloadMultipliers(t.Context()))
+			check := func(l *domain.UsageLog) {
+				t.Helper()
+				p.applyBilling(logWithCtx(r.Context(), l))
+				require.Equal(t, int64(123), l.RawCost)
+				require.Equal(t, c.wantCost, l.Cost)
+			}
+			if c.format == domain.FormatOpenAIResponsesWS {
+				for i, et := range []domain.ErrorType{domain.ErrNone, domain.ErrAbort} {
+					rd := &round{base: "r", index: i + 1, StartedAt: start}
+					check(withCommit(p.buildRoundLog(rd, 10, 0, "model", "", c.format, http.StatusOK, et, usageTuple{it: 123}), CommitResponseStarted))
+				}
+				return
+			}
+			check(p.buildLog("r", 10, 0, "model", "", c.format, http.StatusOK, domain.ErrNone, usageTuple{calls: 1}, start))
+		})
+	}
+}
 
 func TestPrecheckDecisionMatrix(t *testing.T) {
 	for _, c := range []struct {
@@ -51,7 +104,7 @@ func TestPrecheckDecisionMatrix(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			need := precheckNeedsMultiplier(c.payerID, c.payerOK, c.precheck, c.haveWallet, c.spendable)
-			require.Equal(t, c.wantReject, precheckRejects(need, c.mult), c.why)
+			require.Equal(t, c.wantReject, need && precheckError(c.payerOK, c.mult) != nil, c.why)
 		})
 	}
 }

@@ -7,32 +7,17 @@ package billing
 // payer.go 付款主体决议（spec 2026-12-12-org-shared-balance §5 K4，P3）：
 // **全仓唯一实现**——proxy / service / handler 禁止复制这段真值表。
 //
-// 结构是性能与安全两件事的交叉点：
-//   - `ResolvePayer` 是一条**可内联的薄闸门**（一次 atomic load + nil/布尔判定）：
-//     无组织部署每请求约 1ns、零分配、零 DB（K13 实测）；
-//   - 慢体 `resolvePayerSlow` 才做 3 次 map 读（政策域 1 读 memberOrg + 资金域
-//     2 读 members/wallets），**必须 `//go:noinline`**（否则闸门的 inline cost
-//     会被慢体吃掉，两个热调用点退化成真实 CALL）。
-//
-// 真值表**顺序不可交换**（spec §5 逐行冻结）：
-//  1. 政策域已装载且 hasOrgPolicy==false（无任何 active 成员）⇒ (0,true) 个人；
-//  2. 非成员 / use_org_balance=false ⇒ (0,true) 个人；
+// 政策与资金独立发布。每次决议各取一次指针，两个域都无成员时不查 map。
+// 顺序不可交换：
+//  1. 该用户在两域均非成员 ⇒ (0,true)；单侧有成员（含另一侧未载）或组织不一致
+//     ⇒ (0,false)，不得把跨代的开关或回落许可当成个人付款授权；
+//  2. 成员明确选择 use_org_balance=false ⇒ (0,true) 个人；
 //  3. orgActive==false（kill switch，**政策域单一产出方**）/ 无钱包 / balance<=0 /
 //     !BudgetGate ⇒ (0, fallback_personal)；
 //  4. 其余 ⇒ (orgID,true)。
 //
-// 为什么政策域只来自政策指针：kill switch 与倍率权益必须同源（双源会在边界上
-// 分叉：一个说禁用、一个说可用），所以资金域装载 SQL 不装 status。
-//
-// 两个「视图未装载」的失败面（AX4 的同一事实、两种后果，都被这里收口）：
-//   - **政策域从未装载成功**（首载失败/未装配，`mult==nil` 或 `!policyLoaded`）：
-//     它是「谁付钱」的判据，绝不能把「政策域空」读成「没有组织」⇒ 成员被静默按
-//     个人扣费（S-N2 形态）。首载失败由启动装配期 `ReloadMultipliersStrict`
-//     fail-fast 拒绝启动；这里再加一道 fail-closed：政策域未装载 + 资金域已证明
-//     该用户是成员 ⇒ (0,false) ⇒ 402。
-//   - **资金域视图 nil**（首载失败/未完成）：成员用不用组织余额未知 ⇒ fail-closed
-//     (0,false)（fail-open 会静默扣成员个人余额）。非成员不走这条（第 1/2 行已
-//     返回个人）。
+// kill switch 与倍率权益必须同源，所以资金域装载 SQL 不装 status。
+// 政策首载失败仍由启动装配期 ReloadMultipliersStrict 拒绝启动。
 
 import (
 	"context"
@@ -74,103 +59,49 @@ type orgFundView struct {
 }
 
 // ResolvePayer 付款主体决议（每请求恰一次：guardPipeline → reqMeta.payerID）。
-// (0,true)=个人付款；(orgID,true)=组织付款；(*,false)=必须组织但不可用（402，
-// 免费倍率照常放行——那一路由调用方先判倍率）。
+// (0,true)=个人；(orgID,true)=组织；(0,false)=组织不可用或付款未定（仅免费倍率放行）。
 func (b *Balances) ResolvePayer(userID int64) (int64, bool) {
-	m := b.mult.Load()
-	if m == nil || !m.policyLoaded {
-		// 政策域**从未成功装载**：不能读成「没有组织」（见包注释）。
-		return b.resolvePayerPolicyUnloaded(userID)
+	m, v := b.mult.Load(), b.fund.Load()
+	if m == nil || !m.policyLoaded || !m.hasOrgPolicy {
+		// 政策域无成员不等于资金域也无成员（成员迁出时两域可能错位）。
+		return 0, v == nil || len(v.members) == 0 || len(v.members[userID]) == 0
 	}
-	if !m.hasOrgPolicy {
-		return 0, true
-	}
-	return b.resolvePayerSlow(userID)
-}
-
-// resolvePayerPolicyUnloaded 政策域未装载（nil 视图或 policyLoaded==false）时的
-// 保守决议。
-//
-// 资金域已装载且证明该用户是组织成员 ⇒ 政策域（倍率/kill switch/是否已开启组织
-// 余额）未知，**不可**按个人静默扣费 ⇒ (0,false) 402；两个域都未装载时没有任何
-// 组织证据（无组织部署的首个请求窗口）⇒ 保持个人付款（既有的 fail-open 语义）。
-//
-// 生产上首载失败已被 `ReloadMultipliersStrict` 的启动 fail-fast 拦住，这条是
-// 结构性兜底：任何绕过启动装配的构造（测试/未来热重载）都不会静默扣错主体。
-//
-//go:noinline
-func (b *Balances) resolvePayerPolicyUnloaded(userID int64) (int64, bool) {
-	v := b.fund.Load()
-	if v == nil {
-		return 0, true
-	}
-	if len(v.members[userID]) > 0 {
-		return 0, false
-	}
-	return 0, true
+	return resolvePayerSlow(m, v, userID)
 }
 
 //go:noinline
-func (b *Balances) resolvePayerSlow(userID int64) (int64, bool) {
-	m := b.mult.Load()
-	if m == nil || !m.policyLoaded {
-		// 与 ResolvePayer 的未装载分支同义（保留防御：慢体可被测试直接调用）。
-		return b.resolvePayerPolicyUnloaded(userID)
-	}
+func resolvePayerSlow(m *multipliers, v *orgFundView, userID int64) (int64, bool) {
 	ms := m.memberOrg[userID]
-	if len(ms) == 0 {
-		return 0, true // 非成员：个人付款（今天的行为）
-	}
-	v := b.fund.Load()
 	if v == nil {
-		// 首载失败/未完成：成员的组织付款可用性未知 ⇒ fail-closed（见包注释）。
-		return 0, false
+		return 0, len(ms) == 0
 	}
 	fm := v.members[userID]
-	if len(fm) == 0 {
-		return 0, true // 政策域说是成员但资金域没有（装载竞态/数据损坏）：按个人
+	if len(ms) != len(fm) {
+		return 0, false
 	}
-	// 逐条成员身份求值（V1 长度 ≤1；多组织放开后顺序即装载序）。
-	// **所有身份都不可用时的兜底也必须走 fallback_personal**：kill switch 的
-	// 回落语义与「无钱包/余额<=0/额度用尽」三种不可用同权（spec §5 第 3 行）。
-	var fallback bool
-	matched := false
+	if len(ms) == 0 {
+		return 0, true
+	}
+	// V1 每人至多一个组织；两路装载均按 org_id 升序，先核对全部身份再读开关。
 	for i := range ms {
-		for j := range fm {
-			if fm[j].orgID != ms[i].OrgID {
-				continue
-			}
-			matched = true
-			fallback = fm[j].fallbackPersonal
-			// 行序不可交换（spec §5 冻结：成员/开关 → orgActive → 钱包/余额/额度）：
-			// 「成员显式不用组织余额」必须在 kill switch **之前**判——它是成员的付款
-			// 选择权，与组织是否 disabled 无关。反序的后果：disabled 组织 + 成员从未开
-			// 过组织余额（默认 false）+ fallback_personal=false 会返回 (0,false) ⇒ 402，
-			// 而 spec 要求个人付款放行（kill switch 只该停组织付款，不该停这些成员的
-			// 个人付款；P3 真库裁决 P1-1）。
-			if !fm[j].useOrgBalance {
-				return 0, true // 成员显式不用组织余额 ⇒ 个人
-			}
-			if !ms[i].OrgActive {
-				continue // kill switch：政策域单一产出方，资金域不装 status
-			}
-			wal, ok := v.wallets[ms[i].OrgID]
-			if !ok {
-				continue // 无钱包（数据损坏）
-			}
-			if wal.Load() <= 0 {
-				continue
-			}
-			if !BudgetGate(fm[j].spendLimitMillis, fm[j].spendUsedMillis) {
-				continue
-			}
+		if ms[i].OrgID != fm[i].orgID {
+			return 0, false
+		}
+	}
+	var fallback bool
+	for i := range ms {
+		if !fm[i].useOrgBalance {
+			return 0, true // 成员的付款选择先于 kill switch，禁用组织不能禁掉个人付款。
+		}
+		fallback = fm[i].fallbackPersonal
+		if !ms[i].OrgActive {
+			continue
+		}
+		wallet := v.wallets[ms[i].OrgID]
+		if wallet != nil && wallet.Load() > 0 && BudgetGate(fm[i].spendLimitMillis, fm[i].spendUsedMillis) {
 			return ms[i].OrgID, true
 		}
 	}
-	if !matched {
-		return 0, true // 政策域与资金域没有同一组织（装载竞态）：按个人
-	}
-	// 组织存在但不可用（disabled / 无钱包 / balance<=0 / 额度用尽）⇒ 回落语义。
 	return 0, fallback
 }
 

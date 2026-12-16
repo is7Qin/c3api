@@ -222,9 +222,9 @@
 ## 付款主体决议、资金域快照与第三车道 phase（P3，spec 2026-12-12-org-shared-balance）
 
 - **`ResolvePayer` 是全仓唯一 payer 决议**（`payer.go`；proxy/service/handler 禁止复制这段
-  真值表）：政策域 `hasOrgPolicy` 闸门（一次 atomic load）→ 慢体 3 次 map 读（政策域成员 +
-  资金域成员 + 钱包）。**行序不可交换**（spec §5 冻结）：
-  ① 无组织 / 非成员 ⇒ `(0,true)` 个人；
+  真值表）：政策和资金各取一次快照；两域均无成员时不查 map。**行序不可交换**：
+  ① 该用户两域均非成员 ⇒ `(0,true)` 个人；单侧有成员或组织 ID 不一致 ⇒ `(0,false)`，
+  不得据单侧开关/回落许可扣个人；
   ② `use_org_balance==false` ⇒ `(0,true)` 个人——**这一行必须先于 kill switch**：它是成员的
   付款选择权，与组织是否 disabled 无关。反序会让「disabled 组织 + 成员从未开过组织余额 +
   fallback_personal=false」返回 `(0,false)` ⇒ 402，把个人付款打死（P3 裁决 P1-1，矩阵格
@@ -232,17 +232,15 @@
   ③ `orgActive==false`（kill switch，**政策域单一产出方**）/ 无钱包 / `balance<=0` /
   `!BudgetGate` ⇒ `(0, fallback_personal)`；
   ④ 其余 ⇒ `(orgID,true)`。
-  **两个视图未装载都 fail-closed**：资金视图 nil + 成员 ⇒ `(0,false)`（402，fail-open 会
-  静默扣成员个人余额）；**政策域从未成功装载**（`policyLoaded==false`）而资金域证明该用户是
-  成员 ⇒ 同样 `(0,false)`——空政策视图**不得**被读成「没有组织」（S-N2 的第二个入口）。
-  政策域首载失败更早一步：启动装配期 `ReloadMultipliersStrict` 返回 error ⇒ 组合根 fail-fast
-  拒绝启动（AX4）；运行期装载失败只 WARN + 保留上一份成功快照。
+  **仅一域证明成员时，即使另一域尚未装载也返回 `(0,false)`** ⇒ 付费请求 402，仅靠
+  零倍率放行的请求冻结免费（见 proxy 的 `freeOnly`）。政策域首载失败则由启动装配期
+  `ReloadMultipliersStrict` 返回 error ⇒ 组合根 fail-fast 拒绝启动（AX4）。
   命名对照（AX4）：政策域谓词 = `hasOrgPolicy`（有 active 成员），资金域谓词 = `HasOrgFunds`（有
   任何组织记录）——语义相反，**不得合并**（旧名 `hasOrgs`/`HasOrgs` 只差大小写）。
   `BudgetGate(limit,used)`=「0=不限 / used<limit」（两态，在途允许超额）。
-  `len(fm)==0`（两域快照竞态）按个人 fail-open，是已知观察项（spec 裁决记录）。
-- **两域两个指针、单写者**：政策域在既有 `multipliers` 快照里（唯一写者 =
-  `ReloadMultipliers`，在 `writeMu` 内整表换指针）；资金域是独立
+- **两域两个指针、独立发布**：政策域在既有 `multipliers` 快照里，运行期失效和重试均经
+  `reloadMultipliers` 在 `writeMu` 内发布。刷新失败时保留旧政策并标记 `policyDirty`；
+  `OrgFundLoader` 仅在周期 tick 上重试脏政策，成功清位，不自触发 kick。资金域是独立
   `atomic.Pointer[orgFundView]`（**第三指针**），唯一写者 = `OrgFundLoader` worker
   （`org_fund_loader.go`：10s 循环 + `ReloadMultipliers` 末尾 `orgFundKick` 单槽非阻塞触发 +
   管理面钱包写成功后的显式 `RequestOrgFundReload`（AX5：把「充值后 ≤10s 仍 402」收敛到一次

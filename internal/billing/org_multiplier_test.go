@@ -15,6 +15,8 @@ package billing
 import (
 	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -176,6 +178,59 @@ func TestOrgPolicyLoadFailureKeepsOldView(t *testing.T) {
 	}
 	require.NoError(t, b.ReloadMultipliers(context.Background()))
 	require.Equal(t, 5000, b.EffectiveMultiplier(userID, groupID), "授予集合仍沿用旧值")
+}
+
+// 组织停用只发一次失效；任何一路查询失败时，既有周期必须能独立恢复政策。
+func TestOrgPolicyRetriesOnPeriodicTick(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		failAt int
+	}{{"groups", 2}, {"assignments", 3}, {"members", 4}, {"grants", 5}} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				l := &countingBalLoader{fakeBalLoader: fakeBalLoader{
+					om:  domainOrgMemberships1(11, 7, true),
+					oam: []domain.OrgGroupGrant{{OrgID: 7, GroupID: 1, Mult: 5000}},
+					ofm: []domain.OrgFundMember{{OrgID: 7, UserID: 11, UseOrgBalance: true}},
+					ow:  map[int64]int64{7: 200},
+				}}
+				b := NewBalances(l, nil)
+				require.NoError(t, b.ReloadMultipliersStrict(ctx))
+				require.NoError(t, b.ReloadOrgFunds(ctx))
+				l.om = domainOrgMemberships1(11, 7, false)
+				l.failAt = c.failAt
+				err := b.ReloadMultipliers(ctx)
+				if c.failAt < 4 {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+				id, ok := b.ResolvePayer(11)
+				require.True(t, ok, "失败后仍保留上次成功的政策")
+				require.Equal(t, int64(7), id)
+				require.Equal(t, 5000, b.EffectiveMultiplier(11, 1))
+
+				// 耗掉首载和失效合并的 kick。虚拟时钟只推进周期，不再发事件。
+				<-b.fundKick
+				l.failAt = 0
+				before := l.orgPolicyCalls.Load()
+				worker := NewOrgFundLoader(b, time.Second, nil)
+				require.NoError(t, worker.Start(ctx))
+				<-time.After(1500 * time.Millisecond)
+				id, ok = b.ResolvePayer(11)
+				require.False(t, ok, "健康周期必须重读停用状态，不能等下一次写事件")
+				require.Zero(t, id)
+				require.Equal(t, 10000, b.EffectiveMultiplier(11, 1))
+				<-time.After(2 * time.Second)
+				cancel()
+				require.NoError(t, worker.Close(t.Context()))
+				require.Equal(t, before+1, l.orgPolicyCalls.Load(), "恢复后不再轮询政策")
+				require.Equal(t, uint64(4), worker.Stats().Attempts, "首载 + 三个周期，无自激 kick")
+			})
+		})
+	}
 }
 
 // TestEffectiveMultiplierNoAllocs 命中路径 0 alloc（A 层确定性判据）：无组织部署

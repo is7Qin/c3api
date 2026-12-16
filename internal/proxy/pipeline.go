@@ -55,17 +55,22 @@ func precheckNeedsMultiplier(payerID int64, payerOK, precheckBalance, haveWallet
 	return !payerOK || (precheckBalance && payerID == 0 && (!haveWallet || spendable <= 0))
 }
 
-// precheckRejects 预检拒绝判据（K3 免费优先）：需要判倍率**且**有效倍率非 0。
-// 组织拒付 + 倍率 0 ⇒ 免费放行（payer 照常盖章），这是 spec §5 ② 的固定语义。
-func precheckRejects(needMult bool, mult int) bool {
-	return needMult && mult != 0
+// precheckError 仅在需要判倍率时调用：免费放行，否则按付款决议返回对应的 402。
+func precheckError(payerOK bool, mult int) *formatError {
+	if mult == 0 {
+		return nil
+	}
+	if !payerOK {
+		return errOrgPayerUnavailable
+	}
+	return errInsufficientBalance
 }
 
 // guardPipeline 鉴权 → reqMeta ctx 注入 → **组资格** → quota → 余额预检/低余额钳制(可选) → 两级并发
 // 门禁 → 限流；任一失败已写响应并记录，返回 ok=false（失败路径 inflight 减量
 // 由内部完成——等价现状各失败分支 return 时 defer 已生效；401/403/429/402 无并发
-// 槽占用，限流失败已回滚门禁）。precheckBalance=false 仅跳过余额预检的 402
-// （search 无 402 语义）；cap>0 时 search 仍读快照做低余额钳制。成功返回
+// 槽占用，限流失败已回滚门禁）。precheckBalance=false 仅跳过个人可花预检
+// （search 仍判组织拒付）；cap>0 时 search 仍读快照做低余额钳制。成功返回
 // (r, rm, level, true)：
 //   - r 已注入 reqMeta ctx（user_id/key_id 日志归属；rm 指针直接返回——chat/WS
 //     后续 tier 注入用，免从 ctx 重取）
@@ -161,25 +166,16 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 			meta.UserMaxConc = capLowBalanceUserConc(meta.UserMaxConc, capConc)
 		}
 		needMult := precheckNeedsMultiplier(payerID, payerOK, precheckBalance, haveWallet, spendable)
-		// 短路不可破（spec §5/K13）：**先判条件再求值**。把 EffectiveMultiplier 放进
-		// precheckRejects 的实参位会让它在实参求值阶段就被调用（内联不改变实参求值
-		// 时机），健康用户（无组织 / 余额充足 ⇒ needMult=false）每计费请求白算一次
-		// ~15ns 热调用。健康路径必须零额外调用：EffectiveMultiplier 只出现在
-		// `if needMult` 分支体内（源码形状门 TestEffectiveMultiplierOnlyWhenNeeded）。
+		// 必须先判再查倍率（TestEffectiveMultiplierOnlyWhenNeeded）：健康路径零额外查询。
 		if needMult {
-			// 分支内仍走统一判据 precheckRejects（拒绝判定的唯一实现）。
-			if precheckRejects(needMult, p.bill.Balances.EffectiveMultiplier(meta.UserID, groupID)) {
+			if e := precheckError(payerOK, p.bill.Balances.EffectiveMultiplier(meta.UserID, groupID)); e != nil {
 				p.inflight.Add(-1)
-				if payerOK {
-					writeGatewayTypeError(w, format, errInsufficientBalance)
-					p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errInsufficientBalance.msg)
-				} else {
-					writeGatewayTypeError(w, format, errOrgPayerUnavailable)
-					p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errOrgPayerUnavailable.msg)
-				}
+				writeGatewayTypeError(w, format, e)
+				p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, e.status, domain.ErrBilling, 0, usageTuple{}, start, e.msg)
 				return nil, nil, 0, false
 			}
 		}
+		rm.freeOnly = needMult // 需要倍率且通过预检 ⇒ 仅限免费，不随收尾时的倍率改变。
 	}
 	// 两级并发门禁（user → key；两步回滚由 gate 内部完成；level 仅含已
 	// acquire 层级——defer 覆盖全部返回路径）
