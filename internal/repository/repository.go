@@ -474,6 +474,13 @@ type SubscriptionTxStore interface {
 	// CancelAbandonedPurchasePendings 弃单清理（spec §1.1 的**单条**`NOT EXISTS` SQL）：
 	// 把该用户「没有有效未决订阅单」的 `source='purchase'` pending 行置 canceled
 	// （`status`/`canceled_at` 成对），返回被取消的行 id 供调用方补写审计事件。
+	//
+	// 同一条语句还做第二件事（0024 复核轮 F1）：把该用户名下**挂在终态订阅上**
+	// （`subscriptions.status IN ('canceled','expired')`）以及 `subscription_id IS NULL`
+	// 的孤儿未决订阅单置 `closed`。它们不可能再被发放，却占着
+	// `orders_one_pending_subscription_per_user` 的唯一名额 ⇒ 不清掉就会让 checkout 永久
+	// 409。`active`/`grace`/`pending` 订阅名下的未决单**不动**（那是用户正在付的钱）。
+	// 实现与边界见 `subscription_repo.go`。
 	CancelAbandonedPurchasePendings(ctx context.Context, userID int64) ([]int64, error)
 	// UpdateSubscriptionTerms 只改当前条款七列（影响后续每期；不动当前周期/授信）。
 	UpdateSubscriptionTerms(ctx context.Context, s *domain.Subscription) error
@@ -528,11 +535,15 @@ type SubscriptionTxStore interface {
 	// 两者都必须是**事务面**方法（与锁订阅行同连接）。
 	GetPendingOrderForSlot(ctx context.Context, subID, userID int64, cycle, segment int) (*domain.Order, error)
 	ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, segment int) ([]*domain.Order, error)
-	// ClosePendingSubscriptionOrders 终止收口时关闭**同槽同段**的全部未决订阅单
-	// （`status='pending' → 'closed'`，条件迁移、重放安全）。语义与理由见
-	// `subscription_order_repo.go`：订阅落终态之后，那一槽的未决单永远不可能再被
-	// 发放（履约分支对 expired/canceled 只写 `late_payment_manual`），留着它只会让
-	// 用户订单列表永久挂着一张「待支付」而付了钱什么也拿不到。
+	// ClosePendingSubscriptionOrders 终止收口时关闭该订阅的未决订阅单
+	// （`status='pending' → 'closed'`，条件迁移、重放安全）。
+	//
+	// **`cycle`/`segment` 传负值 = 该维度不过滤（全槽）**（0024 契约步）：终止路径
+	// （吊销 / 到期 / 折算不足）一律用 `-1, -1`——落终态之后**任何**槽的未决单都不可能
+	// 再被发放（履约分支对 expired/canceled 只写 `late_payment_manual`），按槽关单会在
+	// 用户列表里留下别的槽（续费槽的余额不足单、升级段的历史单）的永久「待支付」。
+	// 签名不变（避免接口/fake 扩散），`0` 仍是真实槽号。
+	// 语义与理由见 `subscription_order_repo.go`。
 	ClosePendingSubscriptionOrders(ctx context.Context, subID int64, cycle, segment int) error
 
 	// --- 审计事件（同事务写：状态迁移与审计必须同生同灭） ---

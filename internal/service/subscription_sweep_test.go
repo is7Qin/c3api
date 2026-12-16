@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -635,5 +636,45 @@ func TestSubscriptionSweepPruneEvents(t *testing.T) {
 		require.False(t, nilWorker.pruneDue(base), "nil 接收者不清理（零值安全）")
 		var zero SubscriptionSweepWorker
 		require.True(t, zero.pruneDue(base), "零值 worker 的 lastPrune 是零时刻 ⇒ 首轮即到节拍")
+	})
+}
+
+// TestPendingSlotConflictClassification 是「只把唯一违规当可预期失败」的判据（评审 B
+// 的 L8）：仓储把 23505（唯一冲突）与 23503（外键竞态）**都**归一成 `ErrConflict`，
+// 但只有前者是 0024 的槽级唯一冲突——后者是真实的写入故障，若也被打上
+// `pending_slot_conflict` 就会被 `renewOne` 吞成 Warn（不计 `Failures`），`/ops`
+// 永远看不到它。
+func TestPendingSlotConflictClassification(t *testing.T) {
+	// 仓储的 `subscriptionWriteErr` 把原始 PG 错误包进 `ErrConflict` 的错误链
+	// （`%w`，见那里的注释），service 侧看到的就是这个形状。
+	normalized := func(code string) error {
+		return fmt.Errorf("%w: create subscription order: %w",
+			repository.ErrConflict, &pgconn.PgError{Code: code, Message: "boom"})
+	}
+
+	t.Run("23505 唯一违规 ⇒ 可预期失败的哨兵", func(t *testing.T) {
+		err := pendingSlotConflictErr(42, 3, normalized("23505"))
+		require.ErrorIs(t, err, errPendingSlotConflict)
+		require.ErrorIs(t, err, repository.ErrConflict, "错误链必须保留（调用方仍能判 409）")
+		require.Contains(t, err.Error(), "subscription 42 slot 3", "哨兵要带上定位信息")
+	})
+
+	t.Run("23503 外键违规 ⇒ 原样返回（计入 Failures）", func(t *testing.T) {
+		in := normalized("23503")
+		err := pendingSlotConflictErr(42, 3, in)
+		require.NotErrorIs(t, err, errPendingSlotConflict,
+			"外键竞态不得被标成 pending_slot_conflict（那会让 /ops 一直绿）")
+		require.ErrorIs(t, err, in, "真实失败必须原样交出去")
+	})
+
+	t.Run("没有 SQLSTATE 的冲突 ⇒ 原样返回", func(t *testing.T) {
+		for _, in := range []error{
+			errors.New("boom"),
+			fmt.Errorf("%w: conflict without a pg error", repository.ErrConflict),
+		} {
+			err := pendingSlotConflictErr(1, 0, in)
+			require.NotErrorIs(t, err, errPendingSlotConflict)
+			require.ErrorIs(t, err, in)
+		}
 	})
 }

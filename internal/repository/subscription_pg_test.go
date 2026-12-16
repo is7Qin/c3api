@@ -573,6 +573,58 @@ func TestCancelAbandonedPurchasePendings_PG(t *testing.T) {
 	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, scheduledUser.ID)
 	require.NoError(t, err)
 	require.Empty(t, canceled, "排期未开始的 admin 行由 E 的 sweep 开通，不是弃单")
+
+	// ⑥ 挂在**终态**订阅上的未决单（0024 复核轮 F1）：订阅早已 canceled，名下那张单
+	// 永远发不出授信，却占着 `orders_one_pending_subscription_per_user` 的名额 ⇒ 必须
+	// 同语句关掉，否则该用户下一次 checkout 永久 409。
+	terminalUser := pgSubUser(t, repos, "pg-abandon-terminal@example.com", 0)
+	terminalSub := pgSubFor(t, terminalUser, plan, now.AddDate(0, 0, -60))
+	terminalSub.Status = domain.SubscriptionStatusCanceled
+	canceledAt := now.AddDate(0, 0, -30)
+	terminalSub.CanceledAt = &canceledAt
+	terminalSub.Source = domain.SubscriptionSourcePurchase
+	terminalSub = pgSubInsert(t, repos, terminalSub)
+	terminalOrder := seedOrder(terminalSub, terminalUser.ID, now.Add(30*time.Minute))
+	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, terminalUser.ID)
+	require.NoError(t, err)
+	require.Empty(t, canceled, "终态订阅不是弃单：只关它名下的未决单，不动订阅行")
+	closed, err = repos.GetOrderByID(ctx, terminalOrder.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusClosed, closed.Status,
+		"F1：挂在 canceled 订阅上的未决单必须关掉（否则 user 级部分唯一把它变成永久 409）")
+
+	// ⑦ active/grace 订阅名下的未决单**不动**：那是用户正在付的钱。这是 ⑥ 的反向
+	// 判据——没有它，把谓词写成「关掉该用户全部 pending 单」也会全绿。
+	activeUser := pgSubUser(t, repos, "pg-abandon-active@example.com", 0)
+	activeSub := pgSubFor(t, activeUser, plan, now.Add(-time.Hour))
+	activeSub.Source = domain.SubscriptionSourcePurchase
+	activeSub = pgSubInsert(t, repos, activeSub)
+	activeOrder := seedOrder(activeSub, activeUser.ID, now.Add(30*time.Minute))
+	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, activeUser.ID)
+	require.NoError(t, err)
+	require.Empty(t, canceled)
+	kept, err := repos.GetOrderByID(ctx, activeOrder.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPending, kept.Status,
+		"active 订阅名下的未决单是用户正在付的钱，清理不得碰它")
+
+	// ⑧ 孤儿（`subscription_id IS NULL`）同样占名额（仓库写面造不出这种行，
+	// `CreateSubscriptionOrder` 要求非空 ⇒ 用原生 SQL 把已存在的单改成孤儿）。
+	orphanUser := pgSubUser(t, repos, "pg-abandon-orphan@example.com", 0)
+	orphanSub := pgSubFor(t, orphanUser, plan, now.Add(-time.Hour))
+	orphanSub.Source = domain.SubscriptionSourcePurchase
+	orphanSub = pgSubInsert(t, repos, orphanSub)
+	orphanOrder := seedOrder(orphanSub, orphanUser.ID, now.Add(30*time.Minute))
+	conn := pgSharedConn(t)
+	_, err = conn.Exec(ctx, `UPDATE public.orders SET subscription_id = NULL WHERE id = $1`, orphanOrder.ID)
+	require.NoError(t, err)
+	canceled, err = repos.CancelAbandonedPurchasePendings(ctx, orphanUser.ID)
+	require.NoError(t, err)
+	require.Empty(t, canceled, "孤儿单不挂在任何订阅上，不该牵连订阅行")
+	closed, err = repos.GetOrderByID(ctx, orphanOrder.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusClosed, closed.Status,
+		"F1：孤儿（subscription_id IS NULL）未决单也必须关掉")
 }
 
 // TestPGSubscriptionContractOrderCleanup 是 0024 契约步两条**仓储原语**的收口证据

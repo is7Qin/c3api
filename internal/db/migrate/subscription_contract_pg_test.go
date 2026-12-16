@@ -154,7 +154,9 @@ VALUES (1000, 'contract-cascade', now(), $1)`, userID)
 	require.NoError(t, err)
 	again, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	require.Equal(t, at0023.Static, afterDown.Static, "中间态不得被重放改写")
+	// 一次断言只问一件事：重升之后的 catalog 必须**逐字节**等于 0024 快照（down 里
+	// 三条 DROP INDEX + 同名外键换回 NO ACTION，重升必须把它们全部还回来，attnum 不漂移）。
+	// 不再复用上面「down 后 == at0023」那条（同一对变量比较两次不提供新信息）。
 	want, err := Snapshot("0024")
 	require.NoError(t, err)
 	require.Equal(t, want.Static, again.Static,

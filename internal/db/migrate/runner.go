@@ -383,7 +383,8 @@ func (r *runner) rollback(ctx context.Context, row AppliedMigration, downSQL str
 		return fmt.Errorf("migrate: rollback %04d_%s precondition: %w", row.Version, row.Name, lockTimeoutHint(err))
 	}
 	if _, err := tx.ExecContext(ctx, downSQL); err != nil {
-		return fmt.Errorf("migrate: rollback %04d_%s: %w", row.Version, row.Name, lockTimeoutHint(err))
+		return fmt.Errorf("migrate: rollback %04d_%s: %w", row.Version, row.Name,
+			lockTimeoutHint(pgDetailHint(err)))
 	}
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM public.`+catalog.ControlTable+` WHERE version = $1`, row.Version); err != nil {
@@ -458,6 +459,10 @@ func lockTimeoutHint(err error) error {
 // 「清哪一行」的是 DETAIL 的 `Key (user_id)=(1) is duplicated.`（0024 的前置清理 SQL
 // 就是照着这条信息写的）。而 `pgconn.PgError.Error()` 只回 primary message，DETAIL 挂在
 // 字段上 ⇒ 不并进来，`-migrate up` 的失败输出就只剩「建不出索引」。
+//
+// **up 与 down 两条路径都过它**（`apply` 与 `rollback` 的 ExecContext 失败分支）：
+// down 里的 `DROP INDEX` / 外键 `ADD CONSTRAINT` 同样会因为存量异常数据报出
+// `DETAIL:`（例如回滚时外键校验撞上孤儿行），失败文案必须一样可操作。
 //
 // 只加文本、不改错误链（`%w` 保留 `errors.As` 能取到 `*pgconn.PgError`）；
 // 没有 DETAIL（绝大多数错误）时原样返回，不动既有文案。

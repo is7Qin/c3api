@@ -172,4 +172,100 @@ func TestSubscriptionContractCleanup_PG(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, domain.OrderStatusPaid, kept.Status)
 	})
+
+	// —— ③ 终态订阅名下的遗留未决单：checkout 必须先清掉它再建单（0024 复核轮 F1）——
+	//
+	// 这是 0024 之后最容易被漏掉的死路：订阅早已 canceled（吊销/到期/旧版本弃单清理），
+	// 名下那张 pending 单还在 ⇒ `orders_one_pending_subscription_per_user` 把它算成
+	// 「这个用户已有未决订阅单」，④d 建新单 23505 ⇒ **永久 409**。
+	t.Run("checkout 关闭挂在 canceled 订阅上的遗留未决单", func(t *testing.T) {
+		svc, repos := pgSubCheckoutSvc(t)
+		plan := pgSubPlanRow(t, repos, "contract-terminal-plan", domain.PeriodKindDays, 30,
+			500_000_000, 250_000_000)
+		u := pgSubUserRow(t, repos, "contract-terminal@example.com", 0)
+		now := time.Now().UTC().Truncate(1e6)
+		canceledAt := now.Add(-time.Hour)
+		dead := pgSubSeed(t, repos, &domain.Subscription{
+			UserID: u.ID, PlanID: plan.ID,
+			PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance,
+			Status: domain.SubscriptionStatusCanceled, Source: domain.SubscriptionSourcePurchase,
+			StartedAt: now.AddDate(0, 0, -10), PeriodStart: now.AddDate(0, 0, -10),
+			PeriodEnd: now.AddDate(0, 0, -1), AnchorDay: now.Day(),
+			CanceledAt: &canceledAt,
+		})
+		// 遗留单：`expires_at` 还在将来（不是"弃单过期"那条路径），只是订阅已经终态。
+		stale := pgSubSeedOrder(t, repos, dead.ID, u.ID, 0, 0, plan.Price)
+		require.EqualValues(t, 1, countPendingSubscriptionOrders(t, u.ID))
+
+		res, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+			PlanID: plan.ID, PayType: "alipay",
+		})
+		require.NoError(t, err,
+			"F1：挂在 canceled 订阅上的遗留未决单必须同事务关掉，否则用户永久 409")
+		require.NotEqual(t, dead.ID, res.SubscriptionID)
+
+		old, err := repos.GetOrderByID(ctx, stale.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.OrderStatusClosed, old.Status,
+			"遗留单必须 closed（它的订阅永远发不出授信）")
+		require.EqualValues(t, 1, countPendingSubscriptionOrders(t, u.ID),
+			"该用户此刻只允许一张 pending 单，且是刚建的那张")
+		var pendingID int64
+		require.NoError(t, pgSweepConn(t).QueryRow(ctx,
+			`SELECT id FROM orders
+			  WHERE user_id = $1 AND kind = 'subscription' AND status = 'pending'`, u.ID).
+			Scan(&pendingID))
+		require.Equal(t, res.Order.ID, pendingID)
+	})
+
+	// —— ④ 反向判据：active / grace 订阅 + pending 单 ⇒ **仍然 409**，不得误放行 ——
+	//
+	// 这一条钉的是「清理不得把仍在授予的订阅当成终态」的**用户面后果**：用户带着一笔
+	// 正在付的续费单再来下单，必须还是 409，而不是"清掉旧单 + 建新单"。
+	// 注意它**不能**单独证明谓词足够窄：409 会让整个 checkout 事务回滚，所以即使谓词写得
+	// 过宽，这里也看不见订单被关。真正钉「active/grace 名下的单不得被清理」的是仓储用例
+	// `TestCancelAbandonedPurchasePendings_PG` 的 ⑦（那条语句独立提交）；变异验证：
+	// 把谓词放宽成 `s.status <> 'pending'` ⇒ ⑦ 红、本用例仍绿（回滚所致）。
+	base := time.Now().UTC().Truncate(1e6)
+	for _, tc := range []struct {
+		name      string
+		startedAt time.Time
+		periodEnd time.Time
+		// autoRenew 决定 `EffectiveEnd`：只有 autoRenew && graceDays>0 才会派生 grace。
+		autoRenew bool
+	}{
+		{"active", base.AddDate(0, 0, -10), base.AddDate(0, 0, 20), false},
+		// period_end 已过、宽限 2 天内且 auto_renew=true ⇒ 派生 grace（存储列仍是 active）。
+		{"grace", base.AddDate(0, 0, -31), base.Add(-time.Hour), true},
+	} {
+		t.Run("active/grace 订阅名下的未决单不动（"+tc.name+"）", func(t *testing.T) {
+			svc, repos := pgSubCheckoutSvc(t)
+			plan := pgSubPlanRow(t, repos, "contract-live-"+tc.name, domain.PeriodKindDays, 30,
+				500_000_000, 250_000_000)
+			u := pgSubUserRow(t, repos, "contract-live-"+tc.name+"@example.com", 0)
+			live := pgSubSeed(t, repos, &domain.Subscription{
+				UserID: u.ID, PlanID: plan.ID,
+				PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
+				Price: plan.Price, Allowance: plan.Allowance,
+				Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+				StartedAt: tc.startedAt, PeriodStart: tc.startedAt, PeriodEnd: tc.periodEnd,
+				AnchorDay: tc.startedAt.Day(), AutoRenew: tc.autoRenew, GraceDays: plan.GraceDays,
+			})
+			inFlight := pgSubSeedOrder(t, repos, live.ID, u.ID, 1, 0, plan.Price)
+
+			_, err := svc.CheckoutSubscription(ctx, u.ID, SubscriptionCheckoutInput{
+				PlanID: plan.ID, PayType: "alipay",
+			})
+			require.ErrorIs(t, err, ErrSubscriptionExists,
+				"%s 订阅仍算数 ⇒ checkout 仍是 409（既有行为，不得被清理逻辑误放行）", tc.name)
+
+			// 409 ⇒ 整个事务回滚 ⇒ 用户那张单原样还在（真正钉「谓词足够窄」的是仓储
+			// 用例 ⑦；这里钉的是 409 之后用户状态没有被这次尝试改坏）。
+			kept, err := repos.GetOrderByID(ctx, inFlight.ID)
+			require.NoError(t, err)
+			require.Equal(t, domain.OrderStatusPending, kept.Status,
+				"%s 订阅名下那张单必须原样保留（checkout 回滚，不得部分提交清理）", tc.name)
+		})
+	}
 }

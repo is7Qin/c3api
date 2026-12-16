@@ -708,7 +708,8 @@ func Test0024UpDownSQLPinned(t *testing.T) {
 	}, sqlStatements(t, up),
 		"0024 的 up 恰好六条语句：SET → 外键改写 → 两条部分唯一 → 一条部分索引（顺序即 up 顺序）")
 
-	// 外键必须**同一条语句里**既 DROP 又 ADD（否则回滚/重放语义会分裂成两个可观察状态）。
+	// 外键的 DROP 与 ADD 必须在**同一事务内**（迁移逐条单事务）——两步之间不得留下
+	// 「只 DROP 未 ADD」的可观察中间态（那会是一段没有外键约束的窗口）。
 	upSQL := commentLineRE.ReplaceAllString(up, "")
 	require.Contains(t, upSQL, `DROP CONSTRAINT IF EXISTS "temp_balances_users_temp_balances"`,
 		"外键名以 0001 的 catalog 为准（temp_balances_users_temp_balances）")
@@ -747,6 +748,10 @@ func Test0024UpDownSQLPinned(t *testing.T) {
 		"前置清理 SQL (a)：一人多张未决订阅单 ⇒ 关单（不删行）")
 	require.Contains(t, up, "AND n.subscription_id = o.subscription_id",
 		"前置清理 SQL (b)：同槽多张未决单 ⇒ 关单（不删行）")
+	require.Contains(t, up, "AND s.status IN ('canceled', 'expired')",
+		"前置清理 SQL (c)：挂在终态订阅上的未决单 ⇒ 关单（否则用户升级后永久 409）")
+	require.Contains(t, up, "**升级前必须执行**",
+		"三条清理 SQL 是升级前的人工步骤（不是可选建议）")
 	require.Contains(t, up, "DETAIL: Key (…) is duplicated",
 		"重复数据靠 PG 的 DETAIL 报错可操作，而不是写 RAISE")
 	require.Contains(t, up, "-migrate up -allow-contract",

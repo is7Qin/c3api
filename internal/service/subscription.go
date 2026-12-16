@@ -1139,6 +1139,12 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 			// 的 `CancelAbandonedPurchasePendings`）——不再"先读未决单、再在 Go 里比
 			// `expires_at`"（两趟往返之间订单可能刚被付款，且谓词会分叉）。
 			// 被取消的行在同一事务里补 `checkout_abandoned` 审计事件。
+			//
+			// 同一条语句还关掉该用户名下**挂在终态订阅上**（canceled/expired）与孤儿
+			// （`subscription_id IS NULL`）的未决订阅单（0024 复核轮 F1）：那些单永远
+			// 发不出授信，却占着 `orders_one_pending_subscription_per_user` 的唯一名额
+			// ⇒ 不在这里清掉，用户接下来的 checkout 会在 ④d 撞 23505 而永久 409。
+			// 清完才进 ④b/④c/④d，因此「旧终态单 + 新 pending 订阅」可以同事务落地。
 			canceled, err := tx.CancelAbandonedPurchasePendings(ctx, userID)
 			if err != nil {
 				return err

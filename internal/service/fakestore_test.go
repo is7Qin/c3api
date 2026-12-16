@@ -4179,6 +4179,28 @@ func (t *fakeTx) CancelAbandonedPurchasePendings(ctx context.Context, userID int
 		s.Status = domain.SubscriptionStatusCanceled
 		out = append(out, id)
 	}
+	// 镜像同一条语句的第三条 CTE（`stale`，0024 复核轮 F1）：该用户名下挂在**终态**
+	// 订阅上（canceled/expired）与 `subscription_id IS NULL` 的孤儿未决单也要关掉——
+	// 否则它们占着 user 级唯一名额，checkout 在 fake 面会永久 409（真库在 ④d 撞 23505）。
+	// `active`/`grace`/`pending` 订阅名下的未决单**不动**（那是用户正在付的钱）。
+	for _, o := range t.orders {
+		if o.UserID != userID || o.Kind != domain.OrderKindSubscription ||
+			o.Status != domain.OrderStatusPending {
+			continue
+		}
+		if o.SubscriptionID == nil {
+			o.Status = domain.OrderStatusClosed
+			continue
+		}
+		sub, ok := t.subs[*o.SubscriptionID]
+		if !ok {
+			continue
+		}
+		if sub.Status == domain.SubscriptionStatusCanceled ||
+			sub.Status == domain.SubscriptionStatusExpired {
+			o.Status = domain.OrderStatusClosed
+		}
+	}
 	slices.Sort(out)
 	return out, nil
 }
@@ -4502,8 +4524,12 @@ func (t *fakeTx) ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, 
 }
 
 // ClosePendingSubscriptionOrders 镜像仓储的 `subscriptionClosePendingOrdersSQL`：
-// 同槽同段**全部**未决订阅单 → `closed`（条件迁移，重放安全）。与仓储一样**不按
-// 用户过滤**：终止是订阅级事实，任何人的未决单都不该再被支付。
+// 该订阅**未决**订阅单 → `closed`（条件迁移，重放安全）。与仓储一样**不按用户过滤**：
+// 终止是订阅级事实，任何人的未决单都不该再被支付。
+//
+// **负值 = 该维度不过滤（全槽）**（0024 契约步）：终止路径传 `-1, -1`，因此 fake 必须
+// 与 SQL 的 `($2 < 0 OR cycle_index = $2)` 同义，否则 service 层的用例看不到全槽关单，
+// 会在「别的槽还挂着 pending」时给出一条与真库相反的绿灯。`0` 仍是真实槽号。
 //
 // 注意：必须直接遍历 `t.orders` 原地改（`subOrdersForSlotLocked` 返回的是副本，
 // 改副本不会落回 map）。
@@ -4515,10 +4541,10 @@ func (t *fakeTx) ClosePendingSubscriptionOrders(ctx context.Context, subID int64
 		if o.Kind != domain.OrderKindSubscription || o.Status != domain.OrderStatusPending {
 			continue
 		}
-		if o.CycleIndex == nil || *o.CycleIndex != cycle {
+		if cycle >= 0 && (o.CycleIndex == nil || *o.CycleIndex != cycle) {
 			continue
 		}
-		if o.Segment == nil || *o.Segment != segment {
+		if segment >= 0 && (o.Segment == nil || *o.Segment != segment) {
 			continue
 		}
 		o.Status = domain.OrderStatusClosed

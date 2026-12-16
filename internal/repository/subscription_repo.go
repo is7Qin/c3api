@@ -130,11 +130,32 @@ func (r *Repository) subExec(ctx context.Context, query string, args ...any) (in
 //   - 23503：外键（plan/user/group 在 service 校验后消失的竞态）。
 //
 // 不归一化会让 service 认不出、handler 落 500（既有 `orgWriteErr` 同款判据）。
+//
+// 归一化时**保留原始错误链**（第二个 `%w`）：23505 与 23503 都折成同一个
+// `ErrConflict`，调用方要区分「可预期的唯一冲突」与「外键竞态」只能靠 SQLSTATE
+// （`IsUniqueViolation`；0024 的 sweep 用它决定「Warn 并跳过」还是「计失败」，
+// 评审 B 的 L8）。只写 `%s` 会把 SQLSTATE 在归一化那一步丢掉，service 再也分不出来。
 func subscriptionWriteErr(what string, err error) error {
 	if isUniqueViolation(err) || isForeignKeyViolation(err) {
-		return fmt.Errorf("%w: %s", ErrConflict, what)
+		return fmt.Errorf("%w: %s: %w", ErrConflict, what, err)
 	}
 	return fmt.Errorf("%s: %w", what, err)
+}
+
+// IsUniqueViolation 报告 err（含其错误链）是否来自 PostgreSQL 的 23505
+// （`unique_violation`）。
+//
+// 为什么需要它：本包的写面把 23505（唯一冲突）与 23503（外键竞态）**都**归一成
+// `ErrConflict`——对用户面两者都是 409，但后台任务里它们的处置完全不同。0024 的
+// `orders_one_pending_subscription_per_user` / `orders_one_pending_segment` 让
+// 「同槽/同用户已有另一张未决单」成为**可预期失败**（Warn 一次、本轮跳过）；
+// 而外键违规意味着订阅/用户被并发删掉，是真实失败，必须计入 `Failures` 而不是被
+// 标成 `pending_slot_conflict` 静默吞掉（评审 B 的 L8）。
+//
+// 判定沿用本包既有的 `isUniqueViolation`（`supplier_business_repo.go`：`errors.As`
+// 到 `*pgconn.PgError` 后比 `Code == "23505"`），不另造一份 SQLSTATE 表。
+func IsUniqueViolation(err error) bool {
+	return isUniqueViolation(err)
 }
 
 // --- 套餐目录 ---
@@ -663,19 +684,54 @@ const subscriptionAbandonedPendingPredicate = `NOT EXISTS (
 // 谓词只挑「**没有**有效未决单」的行 ⇒ 被它取消的订阅名下必然挂着一张**已过期**的
 // pending 单（`expires_at <= now()`）。这张单不关掉的话，`orders_one_pending_subscription_per_user`
 // （`(user_id) WHERE kind='subscription' AND status='pending'`）会挡住紧接着的 checkout
-// 新单 ⇒ 用户永远 409。所以本条语句用**数据修改 CTE** 一次做完两件事：
+// 新单 ⇒ 用户永远 409。所以本条语句用**数据修改 CTE** 一次做完这些事：
 //
 //	abandoned := UPDATE subscriptions … RETURNING id   -- 判定 + 迁移（单条谓词）
 //	closed    := UPDATE orders SET status='closed' WHERE subscription_id IN (abandoned)
+//	stale     := UPDATE orders SET status='closed' WHERE 终态订阅/孤儿（见下一节）
 //	SELECT id FROM abandoned                           -- 返回值仍是「被取消的订阅 id」
 //
-// 数据修改 CTE 在 PG 里**一定执行且执行完**（不因未被外层引用而跳过），两半共享同一个
+// 数据修改 CTE 在 PG 里**一定执行且执行完**（不因未被外层引用而跳过），各半共享同一个
 // 语句快照 ⇒ 不需要第二条往返，也不存在「清理了订阅却没关单」的中间态。只改 `status`：
 // `closed` 是终态、不写 `fail_reason`（理由见 `ClosePendingSubscriptionOrders`）。
 // `o.subscription_id IS NOT NULL` 是给 0024 那条**部分**索引
 // `orders_subscription_slot (… WHERE subscription_id IS NOT NULL)` 的显式谓词——`IN` 在
 // 语义上已经蕴含它，但没有这句时 planner 不一定会用部分索引（清理是低频路径，仍然值得
 // 让谓词可索引）。
+//
+// # 已经落在终态的订阅名下的未决单，也要一起关掉（0024 复核轮 F1）
+//
+// 第二个洞不是「本语句取消的那一行」而是**上一轮/旧版本**留下的：一条订阅早已是
+// `canceled`/`expired`（吊销、到期、折算不足、或 0024 之前的弃单清理），但它名下仍挂着
+// 一张 pending 单。这条单永远不会被发放（履约对终态只写 `late_payment_manual`），却仍
+// 占着 `orders_one_pending_subscription_per_user` 的唯一名额 ⇒ checkout 在 ④c/④d 撞
+// 23505、用户**永久 409**（上面的 `closed` 半只覆盖本语句刚取消的行，救不了它）。
+// 因此第三条 CTE 把该用户名下「挂在终态订阅上」与「`subscription_id IS NULL` 的孤儿」
+// 未决单一起置 `closed`：
+//
+//	stale := UPDATE orders SET status='closed'
+//	         WHERE user_id = $1 AND kind='subscription' AND status='pending'
+//	           AND (subscription_id IS NULL
+//	                OR EXISTS (SELECT 1 FROM subscriptions s
+//	                           WHERE s.id = subscription_id
+//	                             AND s.status IN ('canceled','expired')))
+//
+// 三个边界都要守住：
+//   - **只认存储列 `status IN ('canceled','expired')`**：`pending` 是「待支付」的正常
+//     流程（当前这次 checkout 的单），`active`/`grace` 是**仍在授予**的订阅——它的未决单
+//     是用户正在付的续费单，关掉它等于替用户取消付款（checkout 的 ④b 会在这种用户上
+//     返回 409，根本走不到建单）。派生式（周期已过但 `status` 列还没被 sweep 重算的
+//     `active` 行）不在这里判：它由 sweep 的终态收口（全槽关单）收掉。
+//   - **孤儿（`subscription_id IS NULL`）**：`CreateSubscriptionOrder` 不接受空
+//     `subscription_id`，所以这类行只可能是历史/手工数据；它们同样占用户级唯一名额。
+//   - **按 `user_id = $1` 收窄**：命中 `orders (user_id, id)` 索引；跨用户脏单不归本次
+//     checkout 处置（那是订阅级清理 `ClosePendingSubscriptionOrders` 的职责）。
+//
+// 两条 orders UPDATE 的谓词**不相交**（`closed` 只碰本语句刚取消的 `pending` 订阅，
+// `stale` 只碰快照里已是终态的订阅与孤儿行），因此同一行不会被两条 CTE 各更新一次
+// ——PG 对「同语句两次更新同一行」的结果不做承诺，这个不相交是正确性前提。
+// 返回值仍只是**被取消的订阅 id**（service 据此写 `checkout_abandoned` 事件；被
+// `stale` 关掉的单没有事件——它不是订阅状态迁移，只是订单状态收敛）。
 func (r *Repository) CancelAbandonedPurchasePendings(ctx context.Context, userID int64) ([]int64, error) {
 	rows, err := r.subQuery(ctx,
 		`WITH abandoned AS (
@@ -689,6 +745,14 @@ func (r *Repository) CancelAbandonedPurchasePendings(ctx context.Context, userID
 		     WHERE o.kind = 'subscription' AND o.status = 'pending'
 		       AND o.subscription_id IS NOT NULL
 		       AND o.subscription_id IN (SELECT id FROM abandoned)
+		     RETURNING o.id
+		 ), stale AS (
+		     UPDATE public.orders o SET status = 'closed'
+		     WHERE o.user_id = $1 AND o.kind = 'subscription' AND o.status = 'pending'
+		       AND (o.subscription_id IS NULL
+		            OR EXISTS (SELECT 1 FROM public.subscriptions s
+		                        WHERE s.id = o.subscription_id
+		                          AND s.status IN ('canceled', 'expired')))
 		     RETURNING o.id
 		 )
 		 SELECT id FROM abandoned`, userID)

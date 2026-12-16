@@ -34,18 +34,21 @@
 -- 拒绝整批（`runner.go` 的 `blockedContracts`）。本迁移因此是一条**一次性人工步骤**：
 --
 --   1. 把旧副本缩到 0（旧二进制在 24 库上重启后会被判 readonly：`db_contract(24) >
---      binary_contract(23)`）；不缩就升级会有一段旧 pod 按旧契约写库的窗口；
+--      binary_contract(13)`——旧二进制的 `BinaryContract` 停在 0013）；不缩就升级会有
+--      一段旧 pod 按旧契约写库的窗口；
 --   2. 用**新镜像**执行 `-migrate up -allow-contract`（DBContract 24 的显式承认）；
 --   3. 再 `helm upgrade` 起新副本。
 --   新二进制在 head=23（契约未跑）的库上**照常 serve**：`RequiredVersion` 仍是 23、
---   `db_contract(23) == binary_contract(23)` ⇒ 非对称只朝一个方向（旧二进制遇到 24 库
+--   `db_contract(23) < binary_contract(24)` ⇒ 非对称只朝一个方向（旧二进制遇到 24 库
 --   readonly，新二进制遇到 23 库可服务）。顺序与三条后果见 `deploy/helm/README.md`。
 --
--- # 前置清理 SQL（运维在 ① 之前执行；本迁移**故意不做 preflight**）
+-- # 前置清理 SQL（**升级前必须执行**；本迁移**故意不做 preflight**）
 --
 -- `CREATE UNIQUE INDEX` 自带可操作的失败信息（`DETAIL: Key (…) is duplicated`），而
 -- 迁移正文不能写 `DO $$ … RAISE`（`migrate.go` 的 `forbiddenSQLPattern`）。重复数据只能
--- 由运维先清理——保留最早还是最新由运营裁决，SQL 只关单、**不删行**（订单是财务事实）：
+-- 由运维先清理——保留最早还是最新由运营裁决，SQL 只关单、**不删行**（订单是财务事实）。
+-- 三条都必须在跑本文件**之前**执行完（(a)/(b) 决定 up 能不能建出索引；(c) 决定升级后
+-- 用户会不会带着一张永远付不出去的单，见下）：
 --
 --   -- (a) 一人多张未决订阅单：保留最新一张，其余关单。
 --   UPDATE public.orders o SET status = 'closed'
@@ -65,11 +68,35 @@
 --                     AND n.segment IS NOT DISTINCT FROM o.segment
 --                     AND n.id > o.id);
 --
--- 两条都很轻（`orders` 上的 `(user_id, id)` 与订阅单是小集合）。有重复时 up 会以
--- **23505 + DETAIL** 失败、**整条迁移事务回滚**，库仍停在 23——不存在"部分收紧"的中间态。
--- 业务侧已同步收口（spec `subscription-contract` §1.1）：checkout 先关该用户的旧未决订阅单、
+--   -- (c) 挂在**终态**订阅上、或没有订阅的孤儿未决单：一律关单。
+--   --     这些单永远发不出授信（履约对 expired/canceled 只写 late_payment_manual），
+--   --     却占着「一人一未决订阅单」的名额 ⇒ 不关就是用户下一次 checkout 永久 409。
+--   UPDATE public.orders o SET status = 'closed'
+--    WHERE o.kind = 'subscription' AND o.status = 'pending'
+--      AND (o.subscription_id IS NULL
+--           OR EXISTS (SELECT 1 FROM public.subscriptions s
+--                       WHERE s.id = o.subscription_id
+--                         AND s.status IN ('canceled', 'expired')));
+--
+-- 三条都很轻（`orders` 上的 `(user_id, id)` 与订阅单是小集合；(c) 走 0023 的
+-- `orders_subscription_fk` 订阅分片）。有重复时 up 会以 **23505 + DETAIL** 失败、
+-- **整条迁移事务回滚**，库仍停在 23——不存在"部分收紧"的中间态。
+-- 业务侧已同步收口（spec `subscription-contract` §1.1）：checkout 先关该用户的旧未决订阅单
+-- **以及挂在终态订阅上的未决单**（`CancelAbandonedPurchasePendings` 的三条 CTE）、
 -- 吊销/终止关闭该订阅**全槽**的未决单、sweep 把 23505 当可预期失败 Warn 掉 ⇒ 正常运行期
 -- 不会再产生重复（本迁移是历史脏数据的最后一道闸门）。
+--
+-- (c) 在升级窗口里尤其重要：滚动期间仍可能有**旧二进制**在服务，而旧代码的 checkout
+-- 只有 (a)/(b) 那种「本语句取消的行」口径，不会清理终态订阅名下的历史未决单 ⇒ 那些用户
+-- 在升级完成前会一直 409。先跑 (c) 就没有这个窗口。
+--
+-- # 弃单的迟到付款：`closed` 单无账务行（口径登记）
+--
+-- 本迁移之后，checkout 会把该用户旧终态订阅名下的未决单关掉。用户若仍拿那张已 `closed`
+-- 的单去外部渠道付款，回调走既有「已关单收到成功通知」分支：订单置 `fail_reason='closed'`
+-- 的 fail 态、**不建周期行、不写授信、不写余额流水/账务行**（钱留在渠道侧，需人工退款）。
+-- 也就是说「关单」不是"这笔钱我们收下了但没发货"，而是**根本没有入账**——对账口径以
+-- `orders` 为准（`status='closed'` 永不进 `Σ paid.credit_milli` 的现金流快照）。
 --
 -- # 锁窗口（大库 runbook）
 --
@@ -79,8 +106,11 @@
 --     `temp_balances` 校验存量行（NO ACTION 外键已保证没有孤儿行，扫描不会失败，但它要跑）。
 --     量级锚：0018 实测 1.2 亿行 ≈28 s/条全表校验扫描；`temp_balances` 是逐周期一行的小表。
 --   - 两条 `CREATE UNIQUE INDEX` + 一条 `CREATE INDEX`（**非并发**）：各取 Share 锁，
---     堵写不堵读，但本事务已握着 `orders` 上的 AccessExclusive（如果先做了 FK 段）⇒
---     `orders` 的读写在本事务内都被压住。三条索引各做一次全表构建。
+--     **堵写不堵读**（Share 与 AccessShare 兼容，也与外键校验取的
+--     ShareRowExclusive 兼容）：`orders` 的 SELECT 照常并发，INSERT/UPDATE/DELETE 被排到
+--     索引构建之后（并因锁持到 COMMIT 而排到本事务结束）。三条索引各做一次全表构建，
+--     窗口 ≈ Σ(索引构建时长)；本事务取到的 **AccessExclusive 只在 `temp_balances`**
+--     （① 的外键段），`orders` 上没有排它锁。
 -- 大库上更快的路线是**带外在线建索引**（`CONCURRENTLY` 不能出现在迁移正文里，
 -- `forbiddenSQLPattern` 会拒；只能在注释里写）：
 --

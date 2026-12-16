@@ -14,6 +14,7 @@ package service
 //	B 自动续费（余额/已付单/免单）→ issue(下一槽) + `renewed`
 //	C 到期 / 宽限用尽收口     → close(open, expire) + 显式 expired + `expired`
 //	D 弃单 pending 清理       → `CancelAbandonedPurchasePendings` + `checkout_abandoned`
+//	                            （同一语句也关掉挂在终态订阅上/无订阅的孤儿未决单）
 //	E 事件保留期清理（每 ≥1h 一次，spec 切片 F）→ 有界 DELETE + `events_pruned`
 //
 // 下个 tick 继续上一批的剩余，因此单轮时长有界（≈ 4×200 个订阅事务），不会因为积压
@@ -945,6 +946,9 @@ func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now
 	// 事务已经整体回滚（PG 在 23505 之后无法继续），所以「吞掉并继续」只能在**事务外**
 	// 做。返回 nil 错误 ⇒ 调用方（`SweepOnce`）不计 `Failures`、不追加 errs；Warn 是
 	// 这件事唯一的可观测信号。
+	//
+	// 只有 `pendingSlotConflictErr` 打上的哨兵会走到这里（= 真正的 23505）；外键/其它
+	// conflict 原样落在下面那行 ⇒ 计 `Failures` + `last_error`（评审 B 的 L8）。
 	if errors.Is(err, errPendingSlotConflict) {
 		w.warn("subscription sweep: renewal order blocked by another pending order on the slot",
 			logx.String("lane", "renew"), logx.Int64("subscription_id", subID),
@@ -1003,7 +1007,7 @@ func (w *SubscriptionSweepWorker) renewalLagTx(ctx context.Context, tx repositor
 			return err
 		}
 	}
-	// 终止 = 收口未收口周期 → 关同槽未决单 → `SetCanceledAt`（权益回收，见函数注释）。
+	// 终止 = 收口未收口周期 → 关**全槽**未决单 → `SetCanceledAt`（权益回收，见函数注释）。
 	if err := w.terminateSkippedSlotTx(ctx, tx, sub, now); err != nil {
 		return err
 	}
@@ -1077,7 +1081,29 @@ var errRenewalPriceSkipped = errors.New("service: subscription renewal price is 
 // 整轮健康面拖红），也不计 money 错（事务整体回滚，一行都没写）。下一轮仍会命中并再
 // Warn 一次——这就是运维该看见的信号（人工清理，或等对方的单过期后被
 // `CancelAbandonedPurchasePendings` 收掉）。
+//
+// 计数（「每轮跳过了几次」）**没有**进 `Stats()`：新增统计键要同步 openapi + 两份
+// locales + `DYNAMIC_SENTINELS`，属另一个切片；登记在 backlog（见
+// `internal/service/AGENTS.md` 的 sweep 节）。
 var errPendingSlotConflict = errors.New("service: subscription renewal order blocked by a pending order on the same slot")
+
+// pendingSlotConflictErr 把建续费单的失败翻译成上面那枚哨兵——**只认唯一违规**
+// （评审 B 的 L8）。
+//
+// 仓储把 23505（唯一冲突）与 23503（外键竞态）都归一成 `ErrConflict`，两者对用户面
+// 都是 409，但这里必须分开：
+//   - **23505** 是 0024 的槽级唯一（或 `orders_out_trade_no_key` 撞号）⇒ 可预期失败，
+//     交给 `renewOne` 在事务外 Warn 并跳过；
+//   - **23503**（订阅/用户被并发删掉）与其它 conflict 是**真实失败**：标成
+//     `pending_slot_conflict` 会让 `/ops` 永远看不到它（不计 `Failures`），故障被
+//     一条「预期冲突」的 Warn 掩盖。所以原样返回，由调用方计入 `Failures`。
+func pendingSlotConflictErr(subID int64, cycle int, err error) error {
+	if repository.IsUniqueViolation(err) {
+		return fmt.Errorf("%w: subscription %d slot %d: %w",
+			errPendingSlotConflict, subID, cycle, err)
+	}
+	return err
+}
 
 // renewFreeTx 动作 B 的 admin 免单续发：不建订单、`charged_amount=0`。
 //
@@ -1166,11 +1192,9 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 			// aborted`）/ ent 的 "commit unexpectedly resulted in rollback" 报错——那是
 			// 500 形态的噪声，不是我们想要的「可预期失败」。所以用哨兵打包后交给
 			// `renewOne` 在**事务外**翻译成 Warn + 本轮无事可做（见那里的注释）。
-			if errors.Is(err, storeerr.ErrConflict) {
-				return sweepRenewNone, fmt.Errorf("%w: subscription %d slot %d: %w",
-					errPendingSlotConflict, sub.ID, next, err)
-			}
-			return sweepRenewNone, err
+			// `pendingSlotConflictErr` **只**把 23505 打成哨兵：外键/其它 conflict 是真实
+			// 失败，必须原样交出去计入 `Failures`（评审 B 的 L8）。
+			return sweepRenewNone, pendingSlotConflictErr(sub.ID, next, err)
 		}
 		newOrder = true
 	}
@@ -1264,7 +1288,7 @@ func (w *SubscriptionSweepWorker) closeRenewalCycleTx(ctx context.Context, tx re
 
 // skipProratedCycleTx 续费槽「折算为 0 ⇒ 不发放」的收口（评审 A 的 F3）。
 //
-// 语义与 lag 路径一致：**不建单、不扣款**，收口未收口周期 → 关掉同槽未决单 →
+// 语义与 lag 路径一致：**不建单、不扣款**，收口未收口周期 → 关掉**全槽**未决单 →
 // `SetCanceledAt`（`canceled_at` + `status='canceled'`）→
 // `cycle_skipped(reason=proration_zero)` → `expired(reason=proration_zero)`。
 //
@@ -1292,7 +1316,7 @@ func (w *SubscriptionSweepWorker) skipProratedCycleTx(ctx context.Context, tx re
 
 // terminateSkippedSlotTx 「这一槽发不出授信 ⇒ 终止订阅」的统一收口（L9-1/L9-2）：
 //
-//	收口未收口周期（无周期行时是 no-op）→ 关闭同槽未决续费单 → `SetCanceledAt`（终态）
+//	收口未收口周期（无周期行时是 no-op）→ 关闭**全槽**未决续费单 → `SetCanceledAt`（终态）
 //
 // 五个调用点都在本文件：两条 **lag** 路径（`activationLagTx` / `renewalLagTx`）与三条
 // **折算不足**入口（`skipProratedCycleTx` 的预判、`issueRenewalTx` 的 `IssueOutcomeSkipped`、
@@ -1371,7 +1395,7 @@ const (
 //
 //	issued  ⇒ mode=audit: `renewed`；mode=silent: 调用方写自己的成功事件
 //	already ⇒ `double_pay`（同槽已有周期行：钱已收/免单，不二次发放，人工处置）
-//	skipped ⇒ **终止这一订阅**（L9-1）：关掉同槽未决单 + `SetCanceledAt`（`canceled_at`
+//	skipped ⇒ **终止这一订阅**（L9-1）：关掉**全槽**未决单 + `SetCanceledAt`（`canceled_at`
 //	           + `status='canceled'`，权益回收见 `terminateSkippedSlotTx`）+
 //	           `late_payment_manual(prorated_to_zero)` + `expired(proration_zero)`。
 //	           折算不足的那条 `cycle_skipped(prorated_to_zero)` 已由 `issueTx` 写在
@@ -1582,6 +1606,11 @@ func sweepExpiryCandidate(sub *domain.Subscription, now time.Time) bool {
 
 // cleanupAbandoned 清理该用户的陈旧 purchase-pending 行（D2a 的单条 SQL），并补写
 // `checkout_abandoned` 事件（detail 标 `lane=sweep`，M7：不新增动作词）。
+//
+// 同一条语句还顺带收掉该用户名下「挂在终态订阅上/无订阅的孤儿」未决单（0024 复核轮 F1
+// 的 `stale` CTE）：候选集（`ListSweepAbandonedUserIDs`）只挑「有陈旧 purchase-pending
+// 行」的用户，所以这里覆盖的是那批用户里同时存在终态遗留单的情形——其余用户由下一次
+// checkout 的 ④a 清理收掉。事件只为**被取消的订阅行**写（`stale` 关单不是订阅状态迁移）。
 //
 // **不锁订阅行**（spec §4.2 的显式豁免）：清理语句是「按 userID 的单条 UPDATE …
 // NOT EXISTS」，它自己就是判据的全部，不需要聚合根锁；仍走
