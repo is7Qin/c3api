@@ -212,6 +212,27 @@
 
 ## 最近变更
 
+- 2026-12（`siwc-platform-normalization` 的 c3api 重钉片，SDK pin → `fcb18446`）：
+  - **平台体归一化全家桶落在 SDK**：`platformBody` 按冻结顺序做 N1 字符串 `input`
+    包装（用原 token 拼接，不解码重编码；空串同样包装）、N2 剥 item 顶层 `id`
+    （保留集 `item_reference`/`reasoning`/`compaction`/`compaction_summary`/
+    `web_search_call`）、N3 删 `metadata`、N4 `reasoning_effort` →
+    `reasoning.effort`（canonical 优先，`null` 视为已存在）、N7 平台面
+    `ultra` → `xhigh`（codex 面保持 `ultra`）、N5 工具成员白名单
+    （`function`/`custom`/`namespace` 各一份；**仅当存在越界成员时**按成员重建，
+    元素内空白/键序/重复键一律不动 ⇒ 幂等）、N6 带任意非 `type` 成员的
+    `web_search` **整工具删除**、对象形 `{"type":"web_search"}` 的 `tool_choice`
+    按**最终工具集合真值**清理（`tools[]` + `additional_tools[].tools[]` 里都没有
+    web_search 工具 ⇒ 删键；裸 `{"type":"web_search"}` 工具在 ⇒ 保留）。
+    `namespace.tools[]` **不递归**（残余，登记在 spec R3）；`max_output_tokens < 16`
+    按用户裁决不处理。
+  - c3api 侧仍然**无生产代码改动**（判据唯一在 SDK，适配层不得复制）：
+    `TestSIWCPlatformBodyToolChoiceWhitelist` 的 `web_search_kept` 拆成
+    `web_search_kept_with_bare_tool`（payload 带 `[{"type":"web_search"}]` ⇒ 保留）
+    与 `web_search_dropped_without_tool`（不带 `tools` ⇒ 删键），真值表 14 → 15 格，
+    注释改「最终工具集合真值」口径；`TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools`
+    **无需改动**（它的保留集里就是裸 `web_search`，`tool_choice` 指向闭集外类型）。
+  - `go.mod` 只动 SDK 一行、`go.sum` 只增两行、无 `replace`。
 - 2026-12（`upstream-error-attribution` 切片 B 修复，spec r10）：
   - **F1a 真实 Dial 面**：`clients_failure_epoch_test.go` 新增子用例
     `real_dial_reports_frozen_epoch`——httptest 上游对 `/backend-api/codex/responses`
@@ -413,11 +434,13 @@
 - 条目上的 E 与 K 一样**只单调抬升**（`ClientTable.Entry` 的同签名复用分支，
   `atomic.Load`/`Store`）：请求级证据仍用 `Prepared` 的冻结点，禁止在请求路径回读条目当前 E
   （机械门 `TestCodexPreparedRequestLevelEpochStaysFrozen` 钉住三条请求级入口的实参形态）。
-- **平台面 body 整形只有一份**：`input[]` 项白名单、`tools[]` 闭集白名单（`function`/
-  `custom`/`web_search`/`namespace`）与 `tool_choice` 清理全在 SDK 的 `platformBody`；
-  sdkbridge/proxy **不得**复制、枚举或缓存这三张表，也不得在适配层改写 body——
-  `boundary_gate_test.go` 钉住 import 边界。c3api 侧的职责只有「钉版 + 断言钉的这版
-  真的这么整形」（`TestSIWCPlatformBody*`）。
+- **平台面 body 整形只有一份**：字符串 `input` 包装、`input[]` 项白名单 / item `id`
+  剥除、`metadata` 删除、`reasoning_effort` 映射、`reasoning.effort` 的 `ultra`→`xhigh`、
+  `tools[]` 闭集白名单（`function`/`custom`/`web_search`/`namespace`）与成员白名单、
+  `web_search` 整工具删除与 `tool_choice` 清理（含**最终工具集合真值**）全在 SDK 的
+  `platformBody`；sdkbridge/proxy **不得**复制、枚举或缓存这些表，也不得在适配层改写
+  body——`boundary_gate_test.go` 钉住 import 边界。c3api 侧的职责只有「钉版 + 断言钉的
+  这版真的这么整形」（`TestSIWCPlatformBody*`）。
 
 ## 验证
 
