@@ -273,14 +273,22 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 }
 
 // TestSIWCPlatformBodyToolChoiceWhitelist 钉住平台面 `tool_choice` 的清理判据（与
-// `tools[]` 元素**同一份**判据，SDK `278e91e` 的 `isDisallowedToolElement`）：
-// 对象形 `type` 在闭集 `{function, custom, web_search, namespace}` 内 ⇒ 保留（与
-// 「本次是否真删过工具」无关）；闭集外 ⇒ 删键；对象形但没有字符串 `type` ⇒ 删键
-// （非法声明留着只会整请求 400）；字符串形态（`auto`/`none`/`required`）⇒ 保留。
+// `tools[]` 元素**同一份**闭集判据，SDK `278e91e` 的 `isDisallowedToolElement`，外加
+// N6 的**最终工具集合真值**）：
+//
+//   - 对象形 `type` 在闭集 `{function, custom, web_search, namespace}` 内 ⇒ 保留（与
+//     「本次是否真删过工具」无关）；唯一例外是 `web_search`：它还按归一化后的工具
+//     集合真值再判一次——`tools[]` + `additional_tools[].tools[]` 里**没有** web_search
+//     工具 ⇒ 删键（引用悬空），有裸 `{"type":"web_search"}` 工具 ⇒ 保留；
+//   - 闭集外 ⇒ 删键；对象形但没有字符串 `type` ⇒ 删键（非法声明留着只会整请求 400）；
+//   - 字符串形态（`auto`/`none`/`required`）⇒ 保留。
 //
 // 白名单翻转带来的两处行为变化都在这里钉住：**未知类型也删**（旧「已实测拒收集」
 // 黑名单会保留）与**缺 `type` 的对象删键**（旧语义保留）。这两条只要回退一条，
-// 平台面就会重新整请求 400。
+// 平台面就会重新整请求 400。`web_search` 的最终集合真值同理：官方客户端的
+// `web_search` 工具带非 `type` 成员、被**整工具删除**（N6，见上一个用例），悬空的
+// `tool_choice` 必须一起删，否则平台面又是整请求 400——所以 kept / dropped 拆成两格，
+// 各自身后带着自己的 `tools`。
 func TestSIWCPlatformBodyToolChoiceWhitelist(t *testing.T) {
 	var (
 		mu     sync.Mutex
@@ -296,15 +304,19 @@ func TestSIWCPlatformBodyToolChoiceWhitelist(t *testing.T) {
 	}))
 	defer up.Close()
 
-	// send 发一个只带 tool_choice 的平台面请求，返回该次出网 body。
-	send := func(t *testing.T, choice string) string {
+	// send 发一个平台面请求（`tools` 非空时带上 `tools[]`），返回该次出网 body。
+	send := func(t *testing.T, choice, tools string) string {
 		t.Helper()
 		mu.Lock()
 		before := len(bodies)
 		mu.Unlock()
 
 		a := NewCodex(nil, testEgressPool(newOfficialRewriteTransport(t, up.URL)), nil, RotationDeps{})
-		payload := `{"model":"gpt-5","stream":true,"tool_choice":` + choice + `}`
+		payload := `{"model":"gpt-5","stream":true,"tool_choice":` + choice
+		if tools != "" {
+			payload += `,"tools":` + tools
+		}
+		payload += `}`
 		resp, err := a.StreamBodyPrepared(context.Background(), mustPrepare(t, a, siwcTestCred()), a.DirectEgress(),
 			[]byte(payload), codexsdk.Identity{}, domain.CodexResponsesTransportDefault)
 		require.NoError(t, err)
@@ -318,29 +330,37 @@ func TestSIWCPlatformBodyToolChoiceWhitelist(t *testing.T) {
 		return string(bodies[before])
 	}
 
-	for _, c := range []struct{ name, choice, want string }{
-		// 闭集内 ⇒ 保留，逐字节不变。
-		{"function_kept", `{"type":"function","name":"f"}`, `{"type":"function","name":"f"}`},
-		{"custom_kept", `{"type":"custom","name":"c"}`, `{"type":"custom","name":"c"}`},
-		{"web_search_kept", `{"type":"web_search"}`, `{"type":"web_search"}`},
-		{"namespace_kept", `{"type":"namespace","name":"functions"}`, `{"type":"namespace","name":"functions"}`},
+	for _, c := range []struct {
+		name   string
+		choice string
+		tools  string
+		want   string
+	}{
+		// 最终工具集合真值：其它闭集内类型保留（与 tools[] 是否列出无关）。
+		{name: "function_kept", choice: `{"type":"function","name":"f"}`, want: `{"type":"function","name":"f"}`},
+		{name: "custom_kept", choice: `{"type":"custom","name":"c"}`, want: `{"type":"custom","name":"c"}`},
+		// web_search：有裸工具 ⇒ 保留；没有 web_search 工具 ⇒ 删键。
+		{name: "web_search_kept_with_bare_tool", choice: `{"type":"web_search"}`,
+			tools: `[{"type":"web_search"}]`, want: `{"type":"web_search"}`},
+		{name: "web_search_dropped_without_tool", choice: `{"type":"web_search"}`, want: ""},
+		{name: "namespace_kept", choice: `{"type":"namespace","name":"functions"}`, want: `{"type":"namespace","name":"functions"}`},
 		// 闭集外 ⇒ 删键（悬空引用同样删：与本次是否真删过工具无关）。
-		{"mcp_dropped", `{"type":"mcp"}`, ""},
-		{"tool_search_dropped", `{"type":"tool_search"}`, ""},
-		{"programmatic_tool_calling_dropped", `{"type":"programmatic_tool_calling"}`, ""},
-		{"image_generation_dropped", `{"type":"image_generation"}`, ""},
-		{"computer_dropped", `{"type":"computer"}`, ""},
-		{"shell_dropped", `{"type":"shell"}`, ""},
+		{name: "mcp_dropped", choice: `{"type":"mcp"}`, want: ""},
+		{name: "tool_search_dropped", choice: `{"type":"tool_search"}`, want: ""},
+		{name: "programmatic_tool_calling_dropped", choice: `{"type":"programmatic_tool_calling"}`, want: ""},
+		{name: "image_generation_dropped", choice: `{"type":"image_generation"}`, want: ""},
+		{name: "computer_dropped", choice: `{"type":"computer"}`, want: ""},
+		{name: "shell_dropped", choice: `{"type":"shell"}`, want: ""},
 		// 未知类型同样删（闭集是闭的）。
-		{"future_tool_dropped", `{"type":"future_tool"}`, ""},
+		{name: "future_tool_dropped", choice: `{"type":"future_tool"}`, want: ""},
 		// 对象形但没有字符串 type ⇒ 删键。
-		{"object_without_type_dropped", `{"name":"f"}`, ""},
+		{name: "object_without_type_dropped", choice: `{"name":"f"}`, want: ""},
 		// 字符串形态 ⇒ 保留（同一条判据里「非对象不命中」的那一支）。
-		{"auto_string_kept", `"auto"`, `"auto"`},
-		{"required_string_kept", `"required"`, `"required"`},
+		{name: "auto_string_kept", choice: `"auto"`, want: `"auto"`},
+		{name: "required_string_kept", choice: `"required"`, want: `"required"`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			body := send(t, c.choice)
+			body := send(t, c.choice, c.tools)
 			got := gjson.Get(body, "tool_choice")
 			if c.want == "" {
 				require.False(t, got.Exists(), "tool_choice 必须删键：%s", body)
