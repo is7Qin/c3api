@@ -158,10 +158,11 @@ const (
 
 // Defines values for MailTemplatePurpose.
 const (
-	BalanceWarning MailTemplatePurpose = "balance_warning"
-	Invite         MailTemplatePurpose = "invite"
-	RegisterCode   MailTemplatePurpose = "register_code"
-	ResetCode      MailTemplatePurpose = "reset_code"
+	BalanceWarning            MailTemplatePurpose = "balance_warning"
+	Invite                    MailTemplatePurpose = "invite"
+	RegisterCode              MailTemplatePurpose = "register_code"
+	ResetCode                 MailTemplatePurpose = "reset_code"
+	SubscriptionRenewalFailed MailTemplatePurpose = "subscription_renewal_failed"
 )
 
 // Defines values for ModelMappingEntryMode.

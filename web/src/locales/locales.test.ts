@@ -137,6 +137,14 @@ const DYNAMIC_SENTINELS = [
   'subscriptions.plans.nameConflict',
   'subscriptions.patchCycle.rejected',
   'subscriptions.user.plans.planUnavailable',
+  // 邮件模板卡片的标题由 purpose 动态拼接（`settings.mailTemplate.${purpose}`，
+  // pages/settings.tsx 的 `MailTemplateCard`）：register/reset/balance 三张卡在
+  // extract 之前就存在，但**新增的** `subscription_renewal_failed`（切片 E3 的续费
+  // 失败/宽限提醒）静态抽取器看不见——漏登记时页面直接显示
+  // `subscription_renewal_failed` 原文。占位符提示 `hint*` 同理（由变量传给
+  // `asPlainKey`），一并钉住。
+  'settings.mailTemplate.subscription_renewal_failed',
+  'settings.mailTemplate.hintSubscriptionRenewalFailed',
 ]
 
 describe('locales 资源完整性', () => {

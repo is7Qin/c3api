@@ -2212,10 +2212,12 @@ export default {
       "register_code": "注册验证码模板",
       "reset_code": "重置密码模板",
       "balance_warning": "余额预警模板",
+      "subscription_renewal_failed": "续费失败提醒模板",
       "subject": "主题",
       "body": "正文",
       "hint": "可用占位符：{{code}} {{ttl_minutes}} {{app_name}}",
       "hintBalanceWarning": "可用占位符：{{balance}} {{threshold}} {{app_name}}",
+      "hintSubscriptionRenewalFailed": "可用占位符：{{plan_name}} {{period_end}} {{grace_days}} {{amount}} {{app_name}}",
       "restored": "已恢复默认",
       "saved": "已保存"
     },

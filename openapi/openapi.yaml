@@ -1408,7 +1408,7 @@ paths:
           $ref: '#/components/responses/Error'
   /mail/templates/{purpose}:
     parameters:
-      - { name: purpose, in: path, required: true, schema: { type: string, enum: [register_code, reset_code, balance_warning, invite] } }
+      - { name: purpose, in: path, required: true, schema: { type: string, enum: [register_code, reset_code, balance_warning, invite, subscription_renewal_failed] } }
     put:
       operationId: PutMailTemplate
       tags: [templates]
@@ -6463,7 +6463,7 @@ components:
       type: object
       required: [purpose, subject, body_text]
       properties:
-        purpose: { type: string, enum: [register_code, reset_code, balance_warning, invite] }
+        purpose: { type: string, enum: [register_code, reset_code, balance_warning, invite, subscription_renewal_failed] }
         subject: { type: string }
         body_text: { type: string }
         updated_at: { type: string, format: date-time, nullable: true }

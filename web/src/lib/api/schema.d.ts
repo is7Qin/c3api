@@ -1014,7 +1014,7 @@ export interface paths {
             query?: never;
             header?: never;
             path: {
-                purpose: "register_code" | "reset_code" | "balance_warning" | "invite";
+                purpose: "register_code" | "reset_code" | "balance_warning" | "invite" | "subscription_renewal_failed";
             };
             cookie?: never;
         };
@@ -5141,7 +5141,7 @@ export interface components {
         };
         MailTemplate: {
             /** @enum {string} */
-            purpose: "register_code" | "reset_code" | "balance_warning" | "invite";
+            purpose: "register_code" | "reset_code" | "balance_warning" | "invite" | "subscription_renewal_failed";
             subject: string;
             body_text: string;
             /** Format: date-time */
@@ -10933,7 +10933,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                purpose: "register_code" | "reset_code" | "balance_warning" | "invite";
+                purpose: "register_code" | "reset_code" | "balance_warning" | "invite" | "subscription_renewal_failed";
             };
             cookie?: never;
         };

@@ -2212,10 +2212,12 @@ export default {
       "register_code": "Register code template",
       "reset_code": "Reset code template",
       "balance_warning": "Balance warning template",
+      "subscription_renewal_failed": "Renewal failed template",
       "subject": "Subject",
       "body": "Body",
       "hint": "Placeholders: {{code}} {{ttl_minutes}} {{app_name}}",
       "hintBalanceWarning": "Placeholders: {{balance}} {{threshold}} {{app_name}}",
+      "hintSubscriptionRenewalFailed": "Placeholders: {{plan_name}} {{period_end}} {{grace_days}} {{amount}} {{app_name}}",
       "restored": "Restored default",
       "saved": "Saved"
     },

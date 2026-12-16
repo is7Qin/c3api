@@ -191,7 +191,40 @@ function SettingRow({ setting }: { setting: Setting }) {
   )
 }
 
-function MailTemplateCard({ purpose }: { purpose: 'register_code' | 'reset_code' | 'balance_warning' }) {
+// 邮件模板卡的 purpose 联合：**第 5 项 `subscription_renewal_failed` 是续费失败/宽限
+// 提醒**（E3）。新增 purpose 必须同时登记下面的占位符表与 `locales/{en,zh}.ts` 的
+// `settings.mailTemplate.<purpose>`（动态 key，`locales.test.ts` 的 DYNAMIC_SENTINELS
+// 兜底）。
+type MailTemplatePurposeKey = 'register_code' | 'reset_code' | 'balance_warning' | 'subscription_renewal_failed'
+
+// 每个 purpose 的提示与 placeholder：**模板实际认得的变量**在这里的唯一来源。
+// 缺省的 `hint` 只写 register/reset 的 {{code}}/{{ttl_minutes}}，所以任何新 purpose
+// 必须显式登记——否则页面会告诉用户一组渲染不出来的占位符（E3 的续费提醒就是靠这一条
+// 才显示 {{plan_name}}/{{period_end}}/{{grace_days}}/{{amount}} 而不是验证码变量）。
+const MAIL_TEMPLATE_VARS: Record<MailTemplatePurposeKey, { hint: string; subject: string; body: string }> = {
+  register_code: {
+    hint: 'settings.mailTemplate.hint',
+    subject: '{{app_name}} {{code}}',
+    body: '{{code}} {{ttl_minutes}} {{app_name}}',
+  },
+  reset_code: {
+    hint: 'settings.mailTemplate.hint',
+    subject: '{{app_name}} {{code}}',
+    body: '{{code}} {{ttl_minutes}} {{app_name}}',
+  },
+  balance_warning: {
+    hint: 'settings.mailTemplate.hintBalanceWarning',
+    subject: '{{app_name}} {{balance}} {{threshold}}',
+    body: '{{balance}} {{threshold}} {{app_name}}',
+  },
+  subscription_renewal_failed: {
+    hint: 'settings.mailTemplate.hintSubscriptionRenewalFailed',
+    subject: '{{app_name}} {{plan_name}}',
+    body: '{{plan_name}} {{period_end}} {{grace_days}} {{amount}} {{app_name}}',
+  },
+}
+
+function MailTemplateCard({ purpose }: { purpose: MailTemplatePurposeKey }) {
   const { t } = useTranslation()
   const qc = useQueryClient()
   const { data } = useQuery({ queryKey: ['mail-templates'], queryFn: () => api.getMailTemplates() })
@@ -235,10 +268,10 @@ function MailTemplateCard({ purpose }: { purpose: 'register_code' | 'reset_code'
     onError: (e: Error) => toast.add({ title: e.message, type: 'error' }),
   })
   const busy = save.isPending || restore.isPending
-  const isBalance = purpose === 'balance_warning'
-  const hintKey = isBalance ? 'settings.mailTemplate.hintBalanceWarning' : 'settings.mailTemplate.hint'
-  const subjectPh = isBalance ? '{{app_name}} {{balance}} {{threshold}}' : '{{app_name}} {{code}}'
-  const bodyPh = isBalance ? '{{balance}} {{threshold}} {{app_name}}' : '{{code}} {{ttl_minutes}} {{app_name}}'
+  const vars = MAIL_TEMPLATE_VARS[purpose]
+  const hintKey = vars.hint
+  const subjectPh = vars.subject
+  const bodyPh = vars.body
   const subjectId = `mail-template-${purpose}-subject`
   const bodyId = `mail-template-${purpose}-body`
   const hintId = `mail-template-${purpose}-hint`
@@ -281,7 +314,7 @@ export default function SettingsPage() {
                 {g.id === 'mail' ? (
                   <div className="grid grid-cols-1 items-start gap-4 @[1400px]/page:grid-cols-2">
                     {smtpCard}
-                    <div className="space-y-4"><MailTemplateCard purpose="register_code" /><MailTemplateCard purpose="reset_code" /><MailTemplateCard purpose="balance_warning" /><MailChannelTestCard /></div>
+                    <div className="space-y-4"><MailTemplateCard purpose="register_code" /><MailTemplateCard purpose="reset_code" /><MailTemplateCard purpose="balance_warning" /><MailTemplateCard purpose="subscription_renewal_failed" /><MailChannelTestCard /></div>
                   </div>
                 ) : g.id === 'customPages' ? (
                   <CustomPagesEditor value={byKey.get('custom_pages')?.Value ?? ''} />
