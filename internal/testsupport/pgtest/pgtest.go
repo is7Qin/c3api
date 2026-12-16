@@ -60,6 +60,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	// Registers the "pgx" driver the maintenance connection and template build
@@ -320,6 +321,29 @@ func DSN(t testing.TB) string {
 	t.Helper()
 	skipOrFatal(t)
 	return os.Getenv("TEST_DATABASE_URL")
+}
+
+// WaitForBlockedWriter waits for a real lock conflict in a private two-writer
+// clone. Use an independent monitor connection while the first writer holds its
+// transaction open. The deadline is shorter than the fixture's lock_timeout.
+func WaitForBlockedWriter(ctx context.Context, monitor *pgx.Conn) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("pgtest: no blocked writer observed: %w", ctx.Err())
+		case <-tick.C:
+			var blocked bool
+			err := monitor.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+				WHERE datname=current_database() AND pid<>pg_backend_pid() AND cardinality(pg_blocking_pids(pid))>0)`).Scan(&blocked)
+			if err != nil || blocked {
+				return err
+			}
+		}
+	}
 }
 
 // OpenPool opens a pgx connection pool on dsn with MaxConns=dbPoolMax and a

@@ -11,6 +11,8 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/repository/repotest"
+	"github.com/is7qin/c3api/internal/testsupport/pgtest"
 )
 
 // seedCodexAccountWithExt 建一个 codex-oauth 账号 + ext 行（身份面齐备）。
@@ -129,11 +131,55 @@ func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 	require.True(t, expires.Equal(*latest.CodexOAuthExpiresAt))
 }
 
+// 管理写只改过期时刻。等 PG 确认旧 K 回写已阻塞，再提交管理写，不能用旧语句快照越过新 K。
+func TestWriteOAuthRotationWaitsForReimportPG(t *testing.T) {
+	r, monitor := newPGRepos(t), pgSharedConn(t)
+	acc, ext := seedCodexAccountWithExt(t, r, "rotation-order")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	expiry := time.Date(2026, 8, 20, 6, 0, 0, 0, time.UTC)
+	ext.CodexOAuthExpiresAt = &expiry
+	rotate := func(k int64) error {
+		return r.WriteOAuthRotation(ctx, acc.ID, k, *ext.CodexOAuthToken, *ext.CodexOAuthRefreshToken, nil)
+	}
+	done := make(chan error, 1)
+	err := r.WithTx(ctx, func(tx repository.TxStore) error {
+		if err := tx.(*repository.Repository).AdminReimportAccountExtCAS(ctx, ext, acc.LifecycleRevision, nil); err != nil {
+			return err
+		}
+		go func() { done <- rotate(acc.IdentityRevision) }()
+		return pgtest.WaitForBlockedWriter(ctx, monitor)
+	})
+	require.NoError(t, err)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, repository.ErrStaleIdentityRevision)
+	case <-ctx.Done():
+		t.Fatal("rotation did not finish after commit")
+	}
+	got, err := r.GetAccountExt(ctx, acc.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got.CodexOAuthExpiresAt)
+	require.True(t, got.CodexOAuthExpiresAt.Equal(expiry))
+	require.NoError(t, rotate(acc.IdentityRevision+1))
+	got, err = r.GetAccountExt(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Nil(t, got.CodexOAuthExpiresAt)
+	after, err := r.GetAccount(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Equal(t, acc.IdentityRevision+1, after.IdentityRevision)
+	require.Equal(t, acc.LifecycleRevision+1, after.LifecycleRevision)
+	require.Equal(t, acc.FailureEpoch, after.FailureEpoch)
+}
+
 // 重导只按实际能落库的过期时刻推进 K；同一微秒内的不同纳秒、时区不算变化。
 func TestPGReimportAccountCASExpiryPrecision(t *testing.T) {
 	ctx := t.Context()
 	repos := newPGRepos(t)
 	acc, ext := seedCodexAccountWithExt(t, repos, "ext-expiry")
+	// service/handler 的内存替身必须与真库逐次读回同一时刻和 K。
+	accs := map[int64]*domain.Account{acc.ID: new(*acc)}
+	exts := map[int64]*domain.AccountExt{acc.ID: new(*ext)}
 	base := time.Date(2026, 8, 25, 1, 20, 30, 123456000, time.UTC)
 	expires := base.Add(789 * time.Nanosecond)
 	for i, tc := range []struct {
@@ -161,6 +207,15 @@ func TestPGReimportAccountCASExpiryPrecision(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, acc.LifecycleRevision+1, after.LifecycleRevision, "step %d", i)
 		require.Equal(t, acc.IdentityRevision+tc.delta, after.IdentityRevision, "step %d", i)
+		require.NoError(t, repotest.ReimportAccountExtCAS(ctx, accs, exts, ext, acc.LifecycleRevision, nil))
+		require.Equal(t, after.IdentityRevision, accs[acc.ID].IdentityRevision, "step %d", i)
+		stored := exts[acc.ID].CodexOAuthExpiresAt
+		if tc.stored == nil {
+			require.Nil(t, stored)
+		} else {
+			require.NotNil(t, stored)
+			require.True(t, tc.stored.Equal(*stored), "fixture step %d", i)
+		}
 		acc = after
 	}
 }

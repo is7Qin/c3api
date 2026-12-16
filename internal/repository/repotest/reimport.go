@@ -41,6 +41,10 @@ func ReimportAccountExtCAS(ctx context.Context, accs map[int64]*domain.Account, 
 	if !reflect.DeepEqual(old, &next) {
 		acc.IdentityRevision++
 	}
+	// 判 K 后再模拟 pgx 落库精度，避免旧夹具同一微秒内的纳秒尾数导致误换代。
+	if at := next.CodexOAuthExpiresAt; at != nil && e.CredentialType.UsesOAuthColumns() {
+		next.CodexOAuthExpiresAt = new(at.Truncate(time.Microsecond))
+	}
 	exts[e.AccountID] = &next
 	acc.DeletedAt = nil
 	acc.LifecycleRevision++

@@ -43,7 +43,7 @@ type AccountExtRepo struct {
 //
 // 凭据值（token / refresh / expires）也在列，因为管理面写入是**凭据替换**：
 // 持久身份与 digest 之外的凭据材料同样只由这次写入决定。SDK 自动刷新走
-// WriteOAuthRotation（不触 accounts 行）——它天然 K 中性，"刷新同一账号的令牌"
+// WriteOAuthRotation（只锁不改 accounts 行）——它天然 K 中性，"刷新同一账号的令牌"
 // 不是身份写入。
 type extIdentityField uint8
 
@@ -359,9 +359,12 @@ func lockOwnedAccountForUpdate(ctx context.Context, driver dialect.Driver, accou
 // fatal，管理员重新导入后恢复）。不做 INSERT 路径——回调无身份/类型材料（缺行场景
 // = 配置损坏，应报错而非以空身份静默建行）。
 func (r *AccountExtRepo) WriteOAuthRotation(ctx context.Context, accountID int64, expectedIdentityRevision int64, at, rt string, expiresAt *time.Time) error {
+	// 与重导同序：只锁这个账号，等并发写提交后 PG 会在最新父行上复核 K，再写 ext。
 	u := r.client.AccountExt.Update().
-		Where(accountext.AccountIDEQ(accountID),
-			accountext.HasAccountWith(account.IdentityRevisionEQ(expectedIdentityRevision))).
+		Where(accountext.AccountIDEQ(accountID), accountext.HasAccountWith(
+			account.IDEQ(accountID), account.IdentityRevisionEQ(expectedIdentityRevision),
+			func(s *entsql.Selector) { s.ForUpdate() },
+		)).
 		SetCodexOauthToken(at).
 		SetCodexOauthRefreshToken(rt)
 	if expiresAt != nil {
@@ -374,13 +377,12 @@ func (r *AccountExtRepo) WriteOAuthRotation(ctx context.Context, accountID int64
 		return err
 	}
 	if n == 0 {
-		// 0 行回读区分（一次 PK 读，冷面）：ext 行仍在 ⇒ 围栏拒绝（K 已被推进）；
-		// 缺行 ⇒ 配置损坏（返回既有 ErrNotFound 语义）。
-		if _, gerr := r.GetAccountExt(ctx, accountID); gerr == nil {
-			return fmt.Errorf("%w: account_id=%d rotation from stale identity revision %d",
-				ErrStaleIdentityRevision, accountID, expectedIdentityRevision)
+		// 只有确认 ext 仍在才是旧 K；缺行返回 ErrNotFound，其他读取错误原样返回。
+		if _, err := r.GetAccountExt(ctx, accountID); err != nil {
+			return err
 		}
-		return fmt.Errorf("%w: account_id=%d ext row missing (codex account must have account_ext)", ErrNotFound, accountID)
+		return fmt.Errorf("%w: account_id=%d rotation from stale identity revision %d",
+			ErrStaleIdentityRevision, accountID, expectedIdentityRevision)
 	}
 	return nil
 }
@@ -818,7 +820,7 @@ func (r *AccountExtRepo) AdminReimportAccountExtCAS(ctx context.Context, e *doma
 		if err := validateAccountExtTemplate(ctx, client, e); err != nil {
 			return err
 		}
-		// SDK 轮转只写 ext、不锁账号；按值判 K 要与本次改写看见同一版 ext。
+		// 与轮转同为先锁账号再锁 ext，按值判 K 与本次改写使用同一版 ext。
 		cur, err := client.AccountExt.Query().Where(
 			accountext.AccountIDEQ(e.AccountID), accountext.CredentialTypeEQ(string(e.CredentialType)),
 			accountext.CodexEmailEQ(*e.CodexEmail), accountext.CodexAccountIDEQ(*e.CodexAccountID),
