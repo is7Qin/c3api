@@ -37,17 +37,17 @@ import (
 func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 	ctx := context.Background()
 
-	// 模板库是 head 形状（23）：先把 0023（订阅四表 + orders 四列，不改形状）、0022（钱包
-	// 部分索引，不改形状）与组织面五条 expand（0021…0017）回滚掉，再回滚 0016，得到
-	// 「0016 还没应用」的现场（数据为空，单位往返的正确性由 internal/db/migrate 的
-	// money_unit_scale_pg_test 证明）。
+	// 模板库是 head 形状（24）：先把 0024（契约步：orders 三条索引 + temp_balances 外键
+	// 动作，不改形状）、0023（订阅四表 + orders 四列）、0022（钱包部分索引）与组织面五条
+	// expand（0021…0017）回滚掉，再回滚 0016，得到「0016 还没应用」的现场（数据为空，
+	// 单位往返的正确性由 internal/db/migrate 的 money_unit_scale_pg_test 证明）。
 	newLegacyHeadDB := func(t *testing.T) (*sql.DB, string) {
 		t.Helper()
 		dsn := pgtest.Clone(t)
 		db, err := sql.Open("pgx", dsn)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		for _, want := range []int64{23, 22, 21, 20, 19, 18, 17} {
+		for _, want := range []int64{24, 23, 22, 21, 20, 19, 18, 17} {
 			rolled, err := migrate.Down(ctx, db, migrate.DownOptions{AllowDestructive: true})
 			require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 			require.Len(t, rolled.Rolled, 1)
@@ -90,9 +90,15 @@ func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 			DB:    config.DBConfig{DSN: dsn, MaxConns: 4},
 			Redis: config.RedisConfig{Addr: mr.Addr()},
 		}
-		require.Zero(t, runMigrate(cfg, migrateOptions{Command: migrateCmdUp, AllowLiveMembers: true}),
-			"-allow-live-members 是显式承认，闸门必须放行")
+		// 除 `-allow-live-members` 外还要 `-allow-contract`：从 15 升到 head 会跨过
+		// 0024 这条 contract（本用例不是 contract 闸门的判据，那条在
+		// TestMigrateUpBootstrapsEmptyDatabasePG 与 migrate 包里）。`-target` 不能只
+		// 升到 16——分区引导要求所有登记的分区父表都在（0021 建的那张正是被回滚掉的）。
+		require.Zero(t, runMigrate(cfg, migrateOptions{
+			Command: migrateCmdUp, AllowLiveMembers: true, AllowContract: true,
+		}), "-allow-live-members 是显式承认，闸门必须放行")
 		require.True(t, ledgerHasVersion(t, db, 16), "放行后 0016 必须真的应用")
+		require.True(t, ledgerHasVersion(t, db, 24), "一路升到 head（0024 也落地）")
 	})
 
 	t.Run("expired heartbeat does not block", func(t *testing.T) {

@@ -216,6 +216,11 @@ const (
 	// **抬水位到 23**：D2 起请求路径真的读写这四表/四列，raw SQL 面无 ent 自动迁移
 	// 兜底 ⇒ head<23 的库上就是 42P01/42703。
 	subscriptionCoreMigrationVersion int64 = 23
+	// subscriptionContractMigrationVersion 0024（契约步：temp_balances → users 外键改
+	// ON DELETE CASCADE + orders 的两条部分唯一 + 一条同槽部分索引；spec
+	// subscription-contract）。**不抬水位**（RequiredVersion 仍 23：只收紧约束、
+	// 不加表/列）；DBContract 从 13 前进到 24。
+	subscriptionContractMigrationVersion int64 = 24
 )
 
 // usageLogAddColumnsMigrations 是「给分区父表 usage_logs ADD COLUMN」的全部迁移
@@ -673,6 +678,91 @@ func Test0023UpDownSQLPinned(t *testing.T) {
 	}, downStmts,
 		"down 必须按 up 的逆序拆：索引 → orders 的四条约束 → orders 的四列 → 四张表（先子后父）")
 	requireRollbackMarker(t, down, "subscription_plans", "orders")
+}
+
+// Test0024UpDownSQLPinned 钉住 0024（契约步）的**结构不变量**与 down 的精确逆序。
+//
+// 为什么不像 0021/0022 那样只钉一条 DDL：0024 是 0013 之后的第一条 contract，它的
+// 三件事各自是一条独立判据——
+//   - 外键**动作**（catalog 的 constraint 行会变，但 up 文本里必须能看到 ON DELETE
+//     CASCADE；只有 catalog 快照会「看起来一样」）；
+//   - 两条部分唯一 + 一条部分索引的**谓词**（谓词写错 = 索引建了但拦不住双开）；
+//   - contract 阶段的合法收缩面（DROP CONSTRAINT / DROP INDEX 允许，但**不得**删表/
+//     删列/TRUNCATE——那是数据损失，本迁移零事实丢失）。
+//
+// 另加两条机械纪律：
+//   - 正文不得出现 `IF NOT EXISTS`（迁移账本保证只跑一次；加它会静默跳过类型/列不匹配
+//     的既有同名对象，把「索引没建成」变成绿）；
+//   - `CONCURRENTLY` 只能出现在 `--` 注释里（正文会被 forbiddenSQLPattern 拒）；
+//   - `DO $$`/RAISE 一律不得出现（同一个 lint），重复数据只能由运维用文件头的清理 SQL
+//     先处理——本用例钉住那两条 SQL 的确在文件头（C24 的可操作性证据）。
+func Test0024UpDownSQLPinned(t *testing.T) {
+	up := migrationBody(t, subscriptionContractMigrationVersion, true)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		`ALTER TABLE public.temp_balances DROP CONSTRAINT IF EXISTS "temp_balances_users_temp_balances";`,
+		`ALTER TABLE public.temp_balances ADD CONSTRAINT "temp_balances_users_temp_balances" FOREIGN KEY (user_id) REFERENCES public.users (id) ON DELETE CASCADE;`,
+		"CREATE UNIQUE INDEX orders_one_pending_subscription_per_user ON public.orders (user_id) WHERE kind = 'subscription' AND status = 'pending';",
+		"CREATE UNIQUE INDEX orders_one_pending_segment ON public.orders (subscription_id, cycle_index, segment) WHERE subscription_id IS NOT NULL AND status = 'pending';",
+		"CREATE INDEX orders_subscription_slot ON public.orders (subscription_id, cycle_index, segment, status) WHERE subscription_id IS NOT NULL;",
+	}, sqlStatements(t, up),
+		"0024 的 up 恰好六条语句：SET → 外键改写 → 两条部分唯一 → 一条部分索引（顺序即 up 顺序）")
+
+	// 外键必须**同一条语句里**既 DROP 又 ADD（否则回滚/重放语义会分裂成两个可观察状态）。
+	upSQL := commentLineRE.ReplaceAllString(up, "")
+	require.Contains(t, upSQL, `DROP CONSTRAINT IF EXISTS "temp_balances_users_temp_balances"`,
+		"外键名以 0001 的 catalog 为准（temp_balances_users_temp_balances）")
+	require.Contains(t, upSQL, "ON DELETE CASCADE", "D9：删用户级联清授信行")
+	require.Contains(t, upSQL, "REFERENCES public.users (id)")
+
+	// 两条部分唯一 + 一条部分索引：谓词逐字（写错谓词 = 索引建了但不拦人）。
+	require.Contains(t, upSQL,
+		"WHERE kind = 'subscription' AND status = 'pending'",
+		"一人一未决订阅单：谓词只覆盖 kind=subscription 的 pending 行（充值单/终态单不占名额）")
+	require.Contains(t, upSQL,
+		"WHERE subscription_id IS NOT NULL AND status = 'pending'",
+		"一订阅一槽一段一未决单：subscription_id 非空且 pending")
+	require.Contains(t, upSQL,
+		"WHERE subscription_id IS NOT NULL",
+		"第 ③ 条普通索引是部分索引（充值单的 NULL 不入索引）")
+	require.Contains(t, upSQL, "CREATE UNIQUE INDEX orders_one_pending_subscription_per_user")
+	require.Contains(t, upSQL, "CREATE UNIQUE INDEX orders_one_pending_segment")
+	require.Contains(t, upSQL, "CREATE INDEX orders_subscription_slot")
+
+	// contract 的收缩面**不得**越界：零事实丢失（不删表/列/数据）。
+	for _, banned := range []string{"DROP TABLE", "DROP COLUMN", "TRUNCATE", "DELETE FROM", "UPDATE "} {
+		require.NotContains(t, upSQL, banned,
+			"0024 是「加约束 + 改外键动作」的契约步：不得出现 %s（零事实丢失）", banned)
+	}
+	require.NotContains(t, upSQL, "IF NOT EXISTS",
+		"0024 不是幂等文本：IF NOT EXISTS 会把「索引没建成」静默变成绿（带外预建只能配新迁移）")
+	require.NotContains(t, upSQL, "CONCURRENTLY",
+		"正文不得出现 CONCURRENTLY（迁移事务里跑不了）")
+	require.NotContains(t, upSQL, "DO $", "不得写 DO $$ 块（forbiddenSQLPattern 会拒）")
+	require.NotContains(t, upSQL, "RAISE", "不得写 RAISE（只有 PL/pgSQL 才有；迁移正文禁 DO 块）")
+
+	// 大库 runbook 与前置清理 SQL 必须写在 `--` 注释里（正文出现会被 lint 拒）。
+	require.Contains(t, up, "CREATE INDEX CONCURRENTLY", "大库 runbook：三条索引的带外预建")
+	require.Contains(t, up, "UPDATE public.orders o SET status = 'closed'",
+		"前置清理 SQL (a)：一人多张未决订阅单 ⇒ 关单（不删行）")
+	require.Contains(t, up, "AND n.subscription_id = o.subscription_id",
+		"前置清理 SQL (b)：同槽多张未决单 ⇒ 关单（不删行）")
+	require.Contains(t, up, "DETAIL: Key (…) is duplicated",
+		"重复数据靠 PG 的 DETAIL 报错可操作，而不是写 RAISE")
+	require.Contains(t, up, "-migrate up -allow-contract",
+		"不进 helm Job：执行是一次性人工步骤（文档契约写进文件头）")
+
+	down := migrationBody(t, subscriptionContractMigrationVersion, false)
+	require.Equal(t, []string{
+		"SET search_path = public;",
+		"DROP INDEX IF EXISTS public.orders_subscription_slot;",
+		"DROP INDEX IF EXISTS public.orders_one_pending_segment;",
+		"DROP INDEX IF EXISTS public.orders_one_pending_subscription_per_user;",
+		`ALTER TABLE public.temp_balances DROP CONSTRAINT IF EXISTS "temp_balances_users_temp_balances";`,
+		`ALTER TABLE public.temp_balances ADD CONSTRAINT "temp_balances_users_temp_balances" FOREIGN KEY (user_id) REFERENCES public.users (id) ON DELETE NO ACTION;`,
+	}, sqlStatements(t, down),
+		"down 是 up 的精确逆序：三条索引（逆序）→ 外键动作改回 NO ACTION")
+	requireRollbackMarker(t, down, "orders_one_pending_subscription_per_user", "temp_balances")
 }
 
 // TestOrgGroupHourlyTableIsPartitioned 组织小时桶表**按天分区**（P5 fix round1 F1

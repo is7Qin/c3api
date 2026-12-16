@@ -189,8 +189,8 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
         '{"probe.quality":{"value":"degraded","when":{"min_consecutive_answer_failures":7}}}'::jsonb);
 `)
 
-	// up 段分步捕获（0013 是 contract，必须显式 AllowContract；0014…0023 是它之后的
-	// 连续 expand）：每个中间形状都是下一条迁移 down 的唯一可比的锚。
+	// up 段分步捕获（0013/0024 是 contract，必须显式 AllowContract；0014…0023 是它们
+	// 之后的连续 expand）：每个中间形状都是下一条迁移 down 的唯一可比的锚。
 	_, err = Up(ctx, db, UpOptions{Target: 13, AllowContract: true})
 	require.NoError(t, err)
 	atHead13, err := Inspect(ctx, db)
@@ -248,14 +248,32 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	at0022, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
-	_, err = Up(ctx, db, UpOptions{})
+	// 0023（订阅四表 + orders 四列）与 0024（契约步）分两步升：0024 是 contract，
+	// 默认 `UpOptions` 会拒；at0023 是 0024 的 down 锚，atHead 是 head（24）。
+	_, err = Up(ctx, db, UpOptions{Target: 23})
+	require.NoError(t, err)
+	at0023, err := Inspect(ctx, db)
+	require.NoError(t, err)
+
+	_, err = Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	require.NotEmpty(t, catalog.Missing(atExpand12, atHead), "前提：0013 真的删了对象")
 	require.NotEmpty(t, catalog.Missing(at0021, at0020), "前提：0021 真的加了一张表 + 两个索引")
 	require.NotEmpty(t, catalog.Missing(at0022, at0021), "前提：0022 真的加了一条部分索引")
-	require.NotEmpty(t, catalog.Missing(atHead, at0022), "前提：0023 真的加了四表 + orders 四列")
+	require.NotEmpty(t, catalog.Missing(at0023, at0022), "前提：0023 真的加了四表 + orders 四列")
+	require.NotEmpty(t, catalog.Missing(atHead, at0023), "前提：0024 真的加了三条索引")
+
+	// —— down 段（负八）：回滚 0024（契约步）⇒ 逐字节回到 at0023 ——
+	rolled24, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled24.Rolled, 1)
+	require.Equal(t, int64(24), rolled24.Rolled[0].Version, "回滚的是 0024")
+	after0024, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, at0023.Static, after0024.Static,
+		"0024 的 down 必须把 catalog 逐字节复原到 at0023（DROP 三条索引 + 外键动作改回 NO ACTION）")
 
 	// —— down 段（负七）：回滚 0023（订阅四表 + orders 四列，纯 expand）⇒ 逐字节回到
 	// at0022（down 只 DROP TABLE / DROP INDEX / DROP COLUMN，既有列不重建 ⇒ attnum 不漂移）——

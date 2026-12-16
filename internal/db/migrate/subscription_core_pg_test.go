@@ -42,11 +42,10 @@ func TestSubscriptionCoreUpDownPG(t *testing.T) {
 	require.Equal(t, 2, ordersUniqueBefore,
 		"前提：0001 在 orders 上已有两条唯一索引（out_trade_no / redemption_code_id）")
 
-	res, err := Up(ctx, db, UpOptions{})
+	// 只升到 23（0024 是 contract：默认 `UpOptions` 会拒，且本用例的形状断言是 0023 的）。
+	res, err := Up(ctx, db, UpOptions{Target: 23})
 	require.NoError(t, err)
-	head, _ := Head()
-	require.Equal(t, head, res.To, "0023 必须把库推到 head")
-	require.Equal(t, int64(23), res.To)
+	require.Equal(t, int64(23), res.To, "0023 必须把库推到 23")
 	require.Len(t, res.Applied, 1, "0023 是 0022 之后单独的一条 expand")
 	require.Equal(t, int64(23), res.Applied[0].Version)
 
@@ -220,7 +219,7 @@ VALUES ('sub-core-neg', 0, 'p', 'k', 'pending', 0, 0, 'USD', 1000000, 'alipay', 
 	// 只能做**归一化**比较：down 删掉了 orders 的 4 列，up 重加后它们拿到新 attnum
 	// （22–25 → 26–29），`orders_kind_status_created_at` 的 indkey 随之漂移；catalog 指纹
 	// 刻意含 attnum/indkey（`catalog.go` 的 Static），所以这里剥掉列位置字段按行集合比。
-	_, err = Up(ctx, db, UpOptions{})
+	_, err = Up(ctx, db, UpOptions{Target: 23})
 	require.NoError(t, err)
 	again, err := Inspect(ctx, db)
 	require.NoError(t, err)
@@ -250,8 +249,9 @@ VALUES ('sub-core-neg', 0, 'p', 'k', 'pending', 0, 0, 'USD', 1000000, 'alipay', 
 func TestSubscriptionCoreConstraintsRejectInvalidRows(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
-	// 空库 → head：直接升到 23（`AllowContract` 只放行 0001…0022 里既有的 contract 条目，
-	// 与本用例要验的 0023 无关）。
+	// 空库 → head（24）：`AllowContract` 放行 0001…0013 与 0024 三条 contract 条目
+	// （本用例只验 0023 建的表上的约束；0024 只收紧 orders 与 temp_balances 的外键，
+	// 不影响下面的夹具）。
 	_, err := Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 

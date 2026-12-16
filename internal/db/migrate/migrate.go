@@ -264,6 +264,17 @@ func Head() (version int64, phase string) {
 //     ⇒ `DBContract` 仍停在 13、`DBHead` 前进到 23；兼容判定
 //     `db_contract == binary_contract` 不变（见 Verify）。`needsZeroInstances()` 不变
 //     （`{16}`：0023 是纯 DDL、无数据回填、无需停机滚升）。
+//   - 24 = `0024_subscription_contract`（契约步：`temp_balances → users` 外键改
+//     ON DELETE CASCADE + `orders` 的两条部分唯一 + 一条同槽部分索引）。
+//     **不抬 `RequiredVersion`**（仍 23）：0024 只收紧约束、不加表/列，新二进制在
+//     head=23 的库上照常 serve（`db_contract(23) == binary_contract(23)`）；反过来
+//     旧二进制在 24 库上会被判 readonly（`db_contract(24) > binary_contract(23)`）——
+//     非对称只朝一个方向，发布顺序见 `deploy/helm/README.md`。`DBContract` 因此
+//     **前进到 24**（第一条 0013 之后的 contract）：`DBContract` 与 `DBHead` 在这个
+//     版本上恰好都是 24，那只是巧合——判据仍是 `db_contract == binary_contract`，
+//     下一个 expand 版本会让两者重新分叉。
+//     `needsZeroInstances()` 仍 `{16}`：0024 不是数据缩放（`decide_test.go` 要求停机
+//     清单里的版本必须是 **expand** 阶段，而 contract 的闸门是 `-allow-contract`）。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -308,11 +319,17 @@ const LegacyFixture = "aba8042e.sql"
 //   - "0022" 是上一版 head 的历史 shape（0001 … 0022：在 0021 之上只多一条
 //     temp_balances 未过期正额部分索引 tempbalance_active_grant =
 //     (user_id) INCLUDE (expires_at, amount) WHERE amount > 0）。
-//   - "0023" 是当前 head 的完整 shape（0001 … 0023：在 0022 之上多订阅制四表
+//   - "0023" 是上一版 head 的历史 shape（0001 … 0023：在 0022 之上多订阅制四表
 //     `subscription_plans` / `subscriptions` / `subscription_cycles` /
 //     `subscription_events`（含两条部分唯一索引与五个普通索引）与 `orders` 的
 //     kind/subscription_id/cycle_index/segment 四列 + 三条 CHECK + 一条 FK +
 //     一条 (kind, status, created_at) 索引）。
+//   - "0024" 是当前 head 的完整 shape（0001 … 0024：在 0023 之上把
+//     `temp_balances → users` 外键改成 ON DELETE CASCADE，并给 `orders` 加两条部分唯一
+//     （orders_one_pending_subscription_per_user / orders_one_pending_segment）与一条
+//     部分索引 orders_subscription_slot）。这是**第一份记录 contract 之后形状的 head
+//     快照**：它比 0023 快照少了旧外键定义、多了三条索引——逐字节比对因此是「契约真的
+//     落地」的机械证据。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -484,7 +501,7 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0022" 历史冻结、"0023" 当前 head；"0012"/"0014" 与
+	// "0003" … "0023" 历史冻结、"0024" 当前 head；"0012"/"0014" 与
 	// "0017"…"0020" 不冻结快照文件，中间形状由 runner_pg_test 的
 	// `Up(Target:…)` 捕获）：账本空 + 有 schema 时，当前 catalog
 	// 必须与该快照逐对象相等。

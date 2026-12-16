@@ -142,6 +142,10 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"orders 的 kind/subscription_id/cycle_index/segment 四列（D6 的订阅订单载体）"+
 			"（D2 起请求路径真的读写它们：套餐 CRUD、订阅管理面/用户面、发放与收口、sweep worker，"+
 			"head<23 的库上就是 42P01/42703；0023 是纯 DDL、无数据回填 ⇒ needsZeroInstances 不变）。"+
+			"0024 = 0024_subscription_contract（**contract**：temp_balances → users 外键改 CASCADE + "+
+			"orders 的两条部分唯一 + 一条同槽部分索引）**不抬水位**：它只收紧约束、不加表/列，"+
+			"新二进制在 head=23 的库上照常 serve（db_contract(23)==binary_contract(23)）；"+
+			"DBContract 前进到 24，旧二进制在 24 库上重启才 readonly（非对称只朝一个方向）。"+
 			"（迁移号全局串行：同一个 version 在 ledger 里只能对应一种 schema 变更，"+
 			"所以在多个分支并行加迁移时，后落地的一条必须让位到下一个号）")
 }

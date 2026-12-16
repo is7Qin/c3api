@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/is7qin/c3api/internal/db/migrate/catalog"
 )
 
@@ -284,7 +286,8 @@ func (r *runner) apply(ctx context.Context, m Migration) (AppliedMigration, erro
 	}
 	start := time.Now()
 	if _, err := tx.ExecContext(ctx, m.UpSQL); err != nil {
-		return AppliedMigration{}, fmt.Errorf("migrate: apply %04d_%s: %w", m.Version, m.Name, lockTimeoutHint(err))
+		return AppliedMigration{}, fmt.Errorf("migrate: apply %04d_%s: %w",
+			m.Version, m.Name, lockTimeoutHint(pgDetailHint(err)))
 	}
 	execMS := int(time.Since(start).Milliseconds())
 	appliedAt := time.Now().UTC()
@@ -446,6 +449,27 @@ func lockTimeoutHint(err error) error {
 	}
 	return fmt.Errorf("lock not acquired within lock_timeout=%s: another transaction holds a conflicting lock on this schema; retry later (%w)",
 		lockTimeoutBudget, err)
+}
+
+// pgDetailHint 把 PG 的 `DETAIL:` 行并进迁移错误的文案。
+//
+// 为什么需要它：DDL 失败时**可操作信息几乎都在 DETAIL 里**——`CREATE UNIQUE INDEX`
+// 撞上重复数据报的是 `ERROR: could not create unique index "…"`，唯一能告诉运维
+// 「清哪一行」的是 DETAIL 的 `Key (user_id)=(1) is duplicated.`（0024 的前置清理 SQL
+// 就是照着这条信息写的）。而 `pgconn.PgError.Error()` 只回 primary message，DETAIL 挂在
+// 字段上 ⇒ 不并进来，`-migrate up` 的失败输出就只剩「建不出索引」。
+//
+// 只加文本、不改错误链（`%w` 保留 `errors.As` 能取到 `*pgconn.PgError`）；
+// 没有 DETAIL（绝大多数错误）时原样返回，不动既有文案。
+func pgDetailHint(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Detail == "" {
+		return err
+	}
+	return fmt.Errorf("%w (DETAIL: %s)", err, strings.TrimSpace(pgErr.Detail))
 }
 
 func isLockNotAvailable(err error) bool {

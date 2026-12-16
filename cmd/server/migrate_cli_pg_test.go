@@ -99,11 +99,11 @@ func TestMigrateFlagGates(t *testing.T) {
 // 「**空库也会被拒**」在真实迁移集上唯一的 bearer（spec probe-facts-only §8.2 F5）：
 //
 //	① 空库 + 普通 up ⇒ 非 0 退出、错误含 -allow-contract、业务表 0、账本表不存在；
-//	② 空库 + 带 -allow-contract ⇒ 全部迁移落地 = 53 张业务表 + 账本 23 行 + 八张
+//	② 空库 + 带 -allow-contract ⇒ 全部迁移落地 = 53 张业务表 + 账本 24 行 + 八张
 //	   父表的当日/明日分区；再跑一次不产生任何变化。
 //
-// 为什么 ① 必须在前：head 里有本树两条 contract（0011、0013），contract 闸门在**任何
-// 写入之前**整批拒绝——全新安装同样要显式 -allow-contract（`--set
+// 为什么 ① 必须在前：head 里有本树三条 contract（0011、0013、0024），contract 闸门在
+// **任何写入之前**整批拒绝——全新安装同样要显式 -allow-contract（`--set
 // migrations.job.enabled=false` 不等于迁移，见 deploy/helm/README.md）。只说「能建」
 // 就漏掉了这条唯一的真实证据。
 //
@@ -117,7 +117,7 @@ func TestMigrateUpBootstrapsEmptyDatabasePG(t *testing.T) {
 
 	// ① 空库 + 普通 up 被 contract 闸门整批拒绝。
 	_, err := migrateUp(ctx, db, nil, migrate.UpOptions{})
-	require.Error(t, err, "空库 + 普通 up 必须被拒（head 含 contract 0011/0013）")
+	require.Error(t, err, "空库 + 普通 up 必须被拒（head 含 contract 0011/0013/0024）")
 	require.ErrorContains(t, err, "contract migration")
 	require.ErrorContains(t, err, "-allow-contract",
 		"拒绝文案必须指名真实的 flag：全新安装的运维照着抄就要能跑")
@@ -131,19 +131,19 @@ func TestMigrateUpBootstrapsEmptyDatabasePG(t *testing.T) {
 
 	head, _ := migrate.Head()
 	require.Equal(t, 53, countBusinessTables(t, db),
-		"全部迁移建 53 张业务表（27 ent + 8 分区父表（含 0021 的 usage_org_group_hourly 分区父表）+ 2 静态表 + 0007 的 probe_rules/probe_rule_state（+2）+ 0008 的 account_conditions（+1）+ 0009 的 group_price_overrides/group_price_override_rules（+2）+ 0017 的 organizations/org_members/org_group_assignments（+3）+ 0019 的 org_wallets/org_balance_logs（+2）+ 0020 的 org_invites/org_audit_log（+2）+ 0023 的 subscription_plans/subscriptions/subscription_cycles/subscription_events（+4）；0002 只拆索引、0004/0005/0006/0008/0010/0012/0014/0015/0018/0019/0020 的加列与 0011/0013 的删列都不改表数，0016 是纯数据迁移、0022 只加一条部分索引（不改表数）、分区实例不计入本数）")
-	require.Equal(t, 23, countRows(t, db, catalog.ControlTable),
-		"账本恰 23 行（0001/0002/0003/0004/0005/0006 tier-force/0007 probe_rules/0008 probe_observer/0009 group_price_overrides/0010 probe_rule_threshold/0011 probe_legacy_contract/0012 probe_rule_labels/0013 probe_threshold_contract/0014 price_cache_ttl/0015 usage_log_cache_ttl/0016 money_unit_scale/0017 org_policy/0018 usage_log_payer/0019 org_funds/0020 org_invites/0021 org_reports/0022 wallet_active_grant_index/0023 subscription_core）")
+		"全部迁移建 53 张业务表（27 ent + 8 分区父表（含 0021 的 usage_org_group_hourly 分区父表）+ 2 静态表 + 0007 的 probe_rules/probe_rule_state（+2）+ 0008 的 account_conditions（+1）+ 0009 的 group_price_overrides/group_price_override_rules（+2）+ 0017 的 organizations/org_members/org_group_assignments（+3）+ 0019 的 org_wallets/org_balance_logs（+2）+ 0020 的 org_invites/org_audit_log（+2）+ 0023 的 subscription_plans/subscriptions/subscription_cycles/subscription_events（+4，是最后一批新表）；0002 只拆索引、0004/0005/0006/0008/0010/0012/0014/0015/0018/0019/0020 的加列与 0011/0013 的删列都不改表数，0016 是纯数据迁移、0022/0024 只加索引与约束（不改表数）、分区实例不计入本数）")
+	require.Equal(t, 24, countRows(t, db, catalog.ControlTable),
+		"账本恰 24 行（0001/0002/0003/0004/0005/0006 tier-force/0007 probe_rules/0008 probe_observer/0009 group_price_overrides/0010 probe_rule_threshold/0011 probe_legacy_contract/0012 probe_rule_labels/0013 probe_threshold_contract/0014 price_cache_ttl/0015 usage_log_cache_ttl/0016 money_unit_scale/0017 org_policy/0018 usage_log_payer/0019 org_funds/0020 org_invites/0021 org_reports/0022 wallet_active_grant_index/0023 subscription_core/0024 subscription_contract）")
 	requirePartitionHorizon(t, db)
 
 	// 幂等：第二次 up 不应用任何版本，也不改变对象数（已应用的 contract 不再拦）。
 	require.Equal(t, 0, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp}))
 	require.Equal(t, 53, countBusinessTables(t, db))
-	require.Equal(t, 23, countRows(t, db, catalog.ControlTable))
+	require.Equal(t, 24, countRows(t, db, catalog.ControlTable))
 
 	ledger, err := migrate.Status(ctx, db)
 	require.NoError(t, err)
-	require.Len(t, ledger.Applied, 23, "账本必须覆盖全部嵌入迁移（版本号最高的那行就是 head）")
+	require.Len(t, ledger.Applied, 24, "账本必须覆盖全部嵌入迁移（版本号最高的那行就是 head）")
 	require.Equal(t, head, ledger.Applied[len(ledger.Applied)-1].Version, "最后一行就是 head")
 	require.Empty(t, ledger.Pending)
 	require.Empty(t, ledger.Mismatches)
