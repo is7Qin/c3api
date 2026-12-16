@@ -164,6 +164,14 @@ func (w *MailWorker) deliver(ctx context.Context, t MailSendTask) error {
 		vars["token"] = t.Token
 		vars["org_name"] = t.OrgName
 		vars["expires_days"] = strconv.Itoa(t.ExpiresDays)
+	case domain.EmailTemplateSubscriptionRenewalFailed:
+		// 续费提醒（E3）：period_end 是 sweep 侧已格式化的字符串（时区判据在
+		// `subLocation()`，worker 不做第二次推导）；amount 走 `FormatUSDFromMilli`
+		// 的整数定点路径（1e-9 USD 单位 ⇒ USD 两位小数，绝不经 float）。
+		vars["plan_name"] = t.PlanName
+		vars["period_end"] = t.PeriodEnd
+		vars["grace_days"] = strconv.Itoa(t.GraceDays)
+		vars["amount"] = httpface.FormatUSDFromMilli(t.AmountMillis)
 	}
 	var row *domain.EmailTemplate
 	if w.templates != nil {

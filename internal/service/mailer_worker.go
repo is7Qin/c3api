@@ -27,6 +27,17 @@ type MailSendTask struct {
 	Token       string
 	OrgName     string
 	ExpiresDays int
+	// PlanName / PeriodEnd / GraceDays / AmountMillis 仅
+	// EmailTemplateSubscriptionRenewalFailed 使用（E3 续费提醒）：plan_name 是套餐
+	// 显示名（目录缺失时 `#<plan_id>`），period_end 是**已按订阅锚点时区格式化**的
+	// 当前周期上界（时区在 sweep 侧用 `subLocation()` 定，worker 不做时区推导），
+	// grace_days 是宽限天数，amount 是本次续费金额——单位 **1e-9 USD**
+	// （`domain.MoneyUnitsPerUSD`；`deliver` 用 `httpface.FormatUSDFromMilli` 走整数
+	// 定点路径，绝不经 float）。
+	PlanName     string
+	PeriodEnd    string
+	GraceDays    int
+	AmountMillis int64
 }
 
 // BalanceWarningMailTask is the low-priority mail-worker envelope.

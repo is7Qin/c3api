@@ -27,7 +27,9 @@ type TemplateLoader interface {
 // 以及 balance_warning 专用的 {{balance}}/{{threshold}}（仅 balance_warning 目的生效，
 // 避免 register/reset 自定义模板中的字面量 {{balance}}/{{threshold}} 被意外清空）；
 // invite 目的额外替换 {{token}}/{{org_name}}/{{expires_days}}（同理由：只有邀请邮件
-// 认识这些占位符，别的目的里的同名字面量不被清空）。
+// 认识这些占位符，别的目的里的同名字面量不被清空）；
+// subscription_renewal_failed 目的额外替换 {{plan_name}}/{{period_end}}/{{grace_days}}/
+// {{amount}}（同上：purpose-scoped，别的目的里的同名字面量保持原样）。
 func RenderMailTemplate(row *domain.EmailTemplate, purpose domain.EmailTemplatePurpose, vars map[string]string) (string, string) {
 	var tmpl domain.EmailTemplate
 	if row != nil {
@@ -51,6 +53,14 @@ func RenderMailTemplate(row *domain.EmailTemplate, purpose domain.EmailTemplateP
 			"{{token}}", vars["token"],
 			"{{org_name}}", vars["org_name"],
 			"{{expires_days}}", vars["expires_days"],
+		)
+	case domain.EmailTemplateSubscriptionRenewalFailed:
+		repl = strings.NewReplacer(
+			"{{app_name}}", vars["app_name"],
+			"{{plan_name}}", vars["plan_name"],
+			"{{period_end}}", vars["period_end"],
+			"{{grace_days}}", vars["grace_days"],
+			"{{amount}}", vars["amount"],
 		)
 	default:
 		repl = strings.NewReplacer(
@@ -84,8 +94,12 @@ func (s *Service) ListMailTemplates(ctx context.Context) ([]*domain.EmailTemplat
 	for _, r := range rows {
 		byPurpose[string(r.Purpose)] = r
 	}
-	out := make([]*domain.EmailTemplate, 0, 3)
-	for _, p := range []domain.EmailTemplatePurpose{domain.EmailTemplateRegisterCode, domain.EmailTemplateResetCode, domain.EmailTemplateBalanceWarning, domain.EmailTemplateInvite} {
+	out := make([]*domain.EmailTemplate, 0, 5)
+	for _, p := range []domain.EmailTemplatePurpose{
+		domain.EmailTemplateRegisterCode, domain.EmailTemplateResetCode,
+		domain.EmailTemplateBalanceWarning, domain.EmailTemplateInvite,
+		domain.EmailTemplateSubscriptionRenewalFailed,
+	} {
 		if v, ok := byPurpose[string(p)]; ok {
 			out = append(out, v)
 		} else {
