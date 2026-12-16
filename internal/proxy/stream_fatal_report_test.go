@@ -98,7 +98,7 @@ func TestStreamFatalIneligibleZeroContent(t *testing.T) {
 	testHealthSink.reset()
 	up, mock := newCodexWSScriptUpstream(t, codexWSIneligibleFrame)
 	logs := &captureLogStore{}
-	p, failures, srv := wsFatalProxy(t, up.URL, logs)
+	_, failures, srv := wsFatalProxy(t, up.URL, logs)
 
 	resp, body := postStreamResponses(t, srv)
 	require.Equal(t, http.StatusBadGateway, resp.StatusCode,
@@ -112,8 +112,6 @@ func TestStreamFatalIneligibleZeroContent(t *testing.T) {
 	require.Contains(t, reason, "subscription_sharing_user_not_eligible",
 		"失效原因必须带上游判死码（AccountDisabledError.Detail）；reason=%q", reason)
 	require.Equal(t, 1, mock.upgradesN(), "fatal 不换号：单候选只拨一次")
-
-	_ = p
 }
 
 // TestStreamFatalIneligibleAfterContent（V2）：**内容之后**到达的资格类判死帧

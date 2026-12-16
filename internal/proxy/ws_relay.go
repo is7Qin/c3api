@@ -332,6 +332,12 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 					p.settleRound(relayCtx, cur, sel, reqModel, groupID)
 				}
 			} else if cur.completed() && kind == respFrameCreated {
+				// 翻轮 = 旧轮一切记账的终结，**A2 的载荷同理**：roll 只会在本轮
+				// 终态（completed/incomplete）之后发生，所以此刻仍在位上的
+				// upPayloadErr 必是**上一轮**的陈旧载荷——新轮的归因只能由新轮
+				// 自己的载荷/关闭码决定，陈旧载荷不得跨轮（否则「incomplete →
+				// 错误帧 → created」之后的干净 1011 会被改判成 429）。
+				upPayloadErr = nil
 				cur.roll(time.Now())
 			}
 			// 宿主工具/图片计数（spec 2026-11-29 §4.3）：done 帧**逐帧累加**

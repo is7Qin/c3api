@@ -237,11 +237,16 @@ func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel
 			// 快照的业务帧计数（businessN > 0），与 SSE 出口同一守卫。
 			status, et, health = f.Status, f.ET, timeoutHealth(f, sent)
 		}
-		// 已完成轮门（spec upstream-error-attribution §2 A3，用户裁决）：本轮已到
-		// 终态（completed/incomplete，`round.completed()`）⇒ 之后到达的错误载荷/
-		// 断流是**轮外**事实，不得冷却账号——已交付的一轮不该因为上游随后掉线被
-		// 罚。outcome 与连接级观测照旧投递（`observeDispatchOutcome` 在下方恒发生），
-		// 本轮也不写失败行（`completed` 是吸收态且已当场结算）。
+		// 已完成轮门（spec upstream-error-attribution §2 A3）：**防御性冗余，
+		// unreachable-by-construction**。`ResultFailed` 只由 `relayWSPropagate` 的
+		// `relayEndUpstreamError` 分支构造（`wsOutcomeForUpstreamError`），而
+		// `relayEndUpstreamError` 只可能来自 `relayClassify` 的 completed==false 分支
+		// （或 A2 改判自带的 `!cur.completed()` 守卫）：`relayClassify` 的
+		// `case completed` 恒返回 `relayEndUpstreamClosed`，上游读者此时也已退出、
+		// 轮状态不再变 ⇒ 走到这里时 `rd.completed()` 恒为 false。A3 的**实际生效点**
+		// 是两处更早的门：① `relayWS` 收尾改判的 `!cur.completed()`；② BASE 既有的
+		// `relayClassify` completed-first。保留这条门作为防御：将来若有新出口产出
+		// 「终态轮 + 失败结果」，也不得冷却已交付的那一轮。
 		if rd.completed() {
 			health = nil
 		}
