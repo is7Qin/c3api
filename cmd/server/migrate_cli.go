@@ -247,19 +247,15 @@ func runMigrate(cfg *config.Config, opt migrateOptions) int {
 
 // migrateUp 是 up 子命令的唯一执行点（fsys == nil ⇒ 内嵌迁移集，即生产路径）。
 //
-// 为什么留一个 fsys 参数：CLI 级的「contract 默认拒跑、且拒绝发生在任何写入之前」
-// 需要一条真的 contract 迁移才能演出来，而生产迁移集当前全是 expand。命令行恒传
-// nil；注入点只服务于证据。
+// 生产传 nil。测试注入可控的合成迁移集，验证未显式允许 contract 时在写入前拒绝。
 func migrateUp(ctx context.Context, db *sql.DB, fsys fs.FS, opts migrate.UpOptions) (migrate.Result, error) {
 	return migrate.UpFS(ctx, db, fsys, opts)
 }
 
 // runMigrateUp 是 up 子命令的完整执行体：应用迁移 → 打印 → 补齐分区。
 //
-// fsys 是**唯一**的注入点（nil = 内嵌迁移集，生产恒为 nil）：真实迁移集当前全是
-// expand，而「-allow-contract 真的接到了 UpOptions」这条 CLI 级契约需要一条真的
-// contract 迁移才能演出来（见 migrate_cli_pg_test.go）。注入集不是本仓 baseline，
-// 因此不补分区——分区是 0001 的语义，不是任意迁移集的。
+// 生产使用内嵌迁移集（fsys == nil）。测试注入的合成集用于验证 -allow-contract 接线，
+// 不含本仓 baseline 的分区约定，因此不补分区。
 func runMigrateUp(ctx context.Context, db *sql.DB, pool *pgxpool.Pool, fsys fs.FS, opt migrateOptions) int {
 	res, err := migrateUp(ctx, db, fsys, migrate.UpOptions{Target: opt.Target, AllowContract: opt.AllowContract})
 	if err != nil {
