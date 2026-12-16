@@ -336,26 +336,68 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   `repository.partPartitionedParents`（无日分区；`subscription_events` 的保留期是有界
   DELETE，不是 DROP 分区）。**down 是精确逆序**（先拆 orders 的索引/约束/四列，再按
   依赖倒序 DROP 四表）⇒ down 后 catalog **逐字节**回到 at0022。
+- 0024（`subscription_contract`，**第三条 contract、不动水位**）是订阅契约步
+  （spec `subscription-contract`；设计 `subscription-plans` v14 §16 + E2 修复轮）：
+  ① D9 的 `temp_balances → users` 外键动作 `NO ACTION` → **ON DELETE CASCADE**；
+  ② `orders` 的**两条部分唯一**（`orders_one_pending_subscription_per_user`
+  `(user_id) WHERE kind='subscription' AND status='pending'`、
+  `orders_one_pending_segment` `(subscription_id, cycle_index, segment) WHERE
+  subscription_id IS NOT NULL AND status='pending'`）；③ 一条**部分**普通索引
+  `orders_subscription_slot` `(subscription_id, cycle_index, segment, status) WHERE
+  subscription_id IS NOT NULL`（E2 批准的第 3 条：sweep 每轮对 A/B 各 200 个订阅查同槽
+  订单，0024 之前是 `O(订阅数 × orders)` 顺序扫描）。**为什么必须是 contract**：
+  `catalog.ExpandOnly` 把「既有表上新增 UNIQUE」与「既有对象定义变更（外键动作）」判成
+  tightening；三条新索引里两条唯一 + 外键 `def=` 行改写，都是 0022 → head 超集断言的
+  反向。**零事实丢失**：只建索引 + 换外键动作，不删表/列/行。
+  **执行是一次性人工步骤**（不进 helm Job）：缩旧副本到 0 → 新镜像
+  `-migrate up -allow-contract` → `helm upgrade`；裸 `-migrate up` 会被 contract 闸门
+  拒绝并且**发生在任何写入之前**。`RequiredVersion` **仍是 23**（只收紧约束、不加
+  列/表：新二进制在 head=23 的库上照常 serve），`DBContract` 从 13 **前进到 24**
+  （旧二进制在 24 库上重启后 readonly；非对称只朝一个方向，见 `deploy/helm/README.md`）。
+  `needsZeroInstances()` 仍 `{16}`——停机清单里的版本必须是 **expand** 阶段
+  （`decide_test.go` 的判据），contract 的闸门是 `-allow-contract`，不是停机。
+  **前置清理 SQL 写在 up 文件头**（运维执行，迁移正文刻意不做 preflight）：
+  一人多张未决订阅单、同槽多张未决单各一条 `UPDATE orders SET status='closed'`
+  （保留最新一张，**不删行**——订单是财务事实）；不清理则 up 以 **23505 +
+  `DETAIL: Key (…) is duplicated`** 失败、整条事务回滚、库仍停在 23。
+  **锁窗口**：`DROP/ADD CONSTRAINT FOREIGN KEY` 在 `temp_balances` 上取 AccessExclusive
+  （并对 `users` 取 ShareRowExclusive，ADD 会全表扫描校验存量行）；三条非并发
+  `CREATE INDEX` 各取 Share（堵写不堵读）并各做一次全表构建。大库 runbook = 三条索引
+  带外 `CONCURRENTLY`（只能写在 `--` 注释里：正文会被 `forbiddenSQLPattern` 拒）+ 择
+  低峰跑本文件；本文件**不是幂等文本**（刻意不写 `IF NOT EXISTS`）⇒ 带外预建必须落在
+  **新迁移**里。**down** = 先拆三条索引、再把外键动作改回 `NO ACTION`（同名约束
+  `DROP` + `ADD`，不重建列 ⇒ attnum/indkey 不漂移）⇒ catalog **逐字节**回到 at0023。
+  **业务侧已同步收口**（否则唯一索引在真实数据上就是「用户永久 409」）：checkout 用
+  `CancelAbandonedPurchasePendings` 的单条 CTE 关掉旧未决订阅单**与它的过期单**、吊销/
+  终止按**全槽**关单（`ClosePendingSubscriptionOrders(…, -1, -1)`）、sweep 把
+  `CreateSubscriptionOrder` 的 23505 当可预期失败 `Warn` 掉（不计 `Failures`、不计
+  money 错）。细节在 `internal/repository/AGENTS.md` 与 `internal/service/AGENTS.md`。
 - **`RequiredVersion` 已抬到 23**（0016 改了既有金额数据的**语义**——本二进制按 1e-9
   解读全部金额列，head<16 的库上读出来是 1/10000，资损级错误必须拦在启动门而不是运行期
   换算兜底；0017–0021 的组织面五条同样是请求路径/启动装配期真的读写的连续 expand；0022
   只加一条 `temp_balances` 部分索引、不改语义 ⇒ **不抬水位**；**0023 抬到 23**：订阅四表与
   orders 四列是 D2 起请求路径真的读写的结构，raw SQL 面无 ent 自动迁移兜底）。
   `head<23` 的库一律启动门判 readonly（安全态，`-migrate up` 重跑补齐）。
-  **`DBContract` 停在 13**：0014…0023 都是 0013 contract 之后的连续 expand ⇒
-  `DBContract=13 ≠ DBHead=23`，兼容判定 `db_contract == binary_contract` 不变。
-  `needsZeroInstances()` 仍 `{16}`（0023 是纯 DDL、无数据回填、不需要停机滚升）。
-  head 快照是 `testdata/0023.catalog.txt`（上一版 head 快照 `0022.catalog.txt` 与更早的
-  `0021.catalog.txt` 保留为历史冻结）。**快照文件保留判据**（见上文第 2 条不变量：
+  **`DBContract` 从 13 前进到 24**：0014…0023 都是 0013 contract 之后的连续 expand，
+  0024 是**第三条 contract**（`0024_subscription_contract`）⇒ `DBContract=24`、
+  `DBHead=24`（这个版本两者相等只是巧合，判据仍是 `db_contract == binary_contract`）。
+  `needsZeroInstances()` 仍 `{16}`（0023/0024 都是纯 DDL、无数据回填、不需要停机滚升；
+  0024 更是 contract，走 `-allow-contract` 而不是停机清单）。
+  head 快照是 `testdata/0024.catalog.txt`（上一版 head 快照 `0023.catalog.txt` 与更早的
+  `0022.catalog.txt` / `0021.catalog.txt` 保留为历史冻结）。**快照文件保留判据**（见上文第 2 条不变量：
   只有「当前 head」与「曾随发布冻结的历史版本」各留一份）：0015 快照是历史冻结，
   0016 是纯数据迁移、快照与 0015 **逐字节相同**（两个都留——「相同」本身就是它的判据）；
   组织五条 0017–0020 尚未随任何发布冻结 ⇒ **不生成中间快照文件**，中间形状由
   `runner_pg_test.go` 的 `Up(Target:17..20)` 运行期捕获、down 链按捕获的形状比对
-  （0014 的中间形状同理，由 `Up(Target:14)` 捕获；0021/0022 是历史 head，中间形状由
-  `runner_pg_test.go` 的 `Up(Target:21)`/`Up(Target:22)` 运行期捕获为 `at0021`/`at0022`，
-  down 链比对的是该运行期形状；`0021.catalog.txt`/`0022.catalog.txt` 不参与 down 链，
-  它们的逐字节锚是同段 `Snapshot("0021")`/`Snapshot("0022")` 的
-  `want0021.Static == at0021.Static` 断言）。
+  （0014 的中间形状同理，由 `Up(Target:14)` 捕获；0021/0022/0023 是历史 head，中间形状
+  由 `runner_pg_test.go` 的 `Up(Target:21)`/`Up(Target:22)`/`Up(Target:23)` 运行期捕获为
+  `at0021`/`at0022`/`at0023`，down 链比对的是该运行期形状；
+  `0021.catalog.txt`/`0022.catalog.txt`/`0023.catalog.txt` 不参与 down 链，它们的逐字节
+  锚是同段 `Snapshot("0021")`/`Snapshot("0022")`/`Snapshot("0023")` 的
+  `want00NN.Static == at00NN.Static` 断言）。**0024 是第一份记录 contract 之后形状的
+  head 快照**：它与 0023 快照的差异恰好是「旧外键定义消失 + 三条索引出现」，逐字节比对
+  因此是「契约真的落地」的机械证据（`runner_pg_test.go` 的 0024 段与
+  `subscription_contract_pg_test.go`）。
 
 ## 迁移文本禁用构造（`migrate.go` 的 `forbiddenSQLPattern`）
 

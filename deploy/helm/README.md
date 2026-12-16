@@ -105,6 +105,50 @@ Three consequences to plan for:
    *shape* only (and needs `-allow-destructive`), so do not plan a rollback to a
    pre-contract image.
 
+### One-time contract step (subscription contract release, `0024`)
+
+A later release carries `0024_subscription_contract` — the tree's **third**
+`*_contract` migration (after `0011` / `0013`), and the first one that only
+*adds* constraints to existing tables:
+
+- `temp_balances.user_id → users.id` changes from `ON DELETE NO ACTION` to
+  `ON DELETE CASCADE` (deleting a user must clear their credit rows);
+- two partial uniques on `orders`: one pending subscription order per user
+  (`orders_one_pending_subscription_per_user`) and one pending order per
+  (subscription, cycle, segment) (`orders_one_pending_segment`);
+- one partial index `orders_subscription_slot` used by the subscription sweep.
+
+**`migrate.RequiredVersion` stays 23** (the binary does not depend on the new
+constraints: it serves a head-23 database normally), while **`DBContract` moves
+13 → 24**. The asymmetry therefore points one way only:
+
+| binary \ database | head 23, contract 23 | head 24, contract 24 |
+|---|---|---|
+| old binary (contract 23) | serves | **readonly** after restart |
+| new binary (contract 24) | **serves** (expand-only WARN) | serves |
+
+So the window is the same shape as the `0011` step below — scale the old
+replicas to 0, run the contract by hand with the **new** image, then
+`helm upgrade` — but the *reason* is different: not "the old pod would read a
+dropped column" but "a restarted old pod is judged readonly by
+`db_contract(24) > binary_contract(23)`".
+
+**Clean the duplicate pending orders first.** Creating the two partial uniques
+fails with `23505` + `DETAIL: Key (…) is duplicated` if the database already
+holds more than one pending subscription order per user (or per slot); the
+migration is a single transaction, so it rolls back and the database stays at
+23. The operator-only cleanup statements (close the older rows, keep the newest
+— rows are never deleted) are in the header of
+`internal/db/migrate/migrations/0024_subscription_contract.up.sql` and in
+`internal/db/migrate/AGENTS.md`. The application side is already tightened in
+the same release (checkout closes the previous pending order, revocation closes
+every pending order of the subscription, the sweep treats the new unique as an
+expected `Warn`), so the cleanup is a **one-time historical** step.
+
+The Job still never passes `-allow-contract`, so a plain `-migrate up` against
+an empty database is refused (that includes brand-new installations: run the
+contract step by hand there too, exactly as for `0011`).
+
 ### One-time stop-the-world step (money unit 1e-9 release)
 
 `0016_money_unit_scale` changed the money unit at schema version 16.
