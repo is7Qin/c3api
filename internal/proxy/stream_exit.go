@@ -111,14 +111,13 @@ func responsesInputError(cause error, body []byte, status int, committed bool) c
 	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
 		code, message = pe.Code, pe.Message
 	} else {
-		// 只有 SDK 明确认出的事件才解释 type。普通 HTTP 400（含 WS 惰性回退）
-		// 未提交原样透传；前跳已提交只读当跳交给 sink 的 error.code。
-		// 车道内已提交时没有 HTTP body，不从判死等其它读错恢复输入码。
-		event := sdkbridge.IsResponsesEventError(cause)
-		if !event && (!committed || len(body) == 0) {
+		// 普通 HTTP 400 未提交时原样透传。已提交只取标准 error.code：前跳
+		// 提交时 body 来自 sink，当跳心跳提交时须有 SDK 的惰性回退标记。
+		event, fallback := sdkbridge.ResponsesErrorSource(cause)
+		if !event && !committed {
 			return clientStreamError{}
 		}
-		if len(body) == 0 {
+		if len(body) == 0 && (event || fallback) {
 			body = upstreamBody(cause)
 		}
 		if !gjson.ValidBytes(body) {

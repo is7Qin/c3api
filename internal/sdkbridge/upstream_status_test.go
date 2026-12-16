@@ -53,13 +53,17 @@ var upstreamQuotaCodes = []string{
 func TestResponsesWSReadMarker(t *testing.T) {
 	const raw = `{"type":"error","status":400,"error":{"code":"invalid_prompt"}}`
 	he := &codexsdk.HTTPError{StatusCode: 400, Raw: []byte(raw)}
-	require.False(t, IsResponsesEventError(he), "裸 HTTPError 不能证明来源")
+	event, fallback := ResponsesErrorSource(he)
+	require.False(t, event, "裸 HTTPError 不能证明来源")
+	require.False(t, fallback)
 	var marked error
 	allocs := testing.AllocsPerRun(100, func() { marked = MarkWSReadError(http.NoBody, he) })
 	require.Zero(t, allocs)
 	require.ErrorIs(t, marked, he)
 	require.Equal(t, he.Error(), marked.Error())
-	require.True(t, IsResponsesEventError(marked))
+	event, fallback = ResponsesErrorSource(marked)
+	require.True(t, event)
+	require.False(t, fallback)
 	require.Equal(t, 400, marked.(interface{ StatusCode() int }).StatusCode())
 	require.Equal(t, raw, marked.(interface{ RawJSON() string }).RawJSON())
 }

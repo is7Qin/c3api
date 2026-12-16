@@ -82,30 +82,35 @@ func IsQuotaExhaustion(code string) bool {
 	return codexsdk.IsQuotaExhaustion(code)
 }
 
-// wsFrameError 只在 WS 流读取处标记来源。单指针值保留原错误链、状态和 RawJSON。
-type wsFrameError struct{ *codexsdk.HTTPError }
+// 用类型标记 WS 读错的来源；单指针值保留原错误链、状态和 RawJSON。
+type wsReadError struct{ *codexsdk.HTTPError }
+type wsFrameError struct{ wsReadError }
+type wsFallbackError struct{ wsReadError }
 
-func (e wsFrameError) Unwrap() error   { return e.HTTPError }
-func (e wsFrameError) StatusCode() int { return e.HTTPError.StatusCode }
+func (e wsReadError) Unwrap() error   { return e.HTTPError }
+func (e wsReadError) StatusCode() int { return e.HTTPError.StatusCode }
 
-// MarkWSReadError 只接收 WS 臂 Body.Read 的错误。SDK 将带 status 的错误帧和
-// 首 text 前 1009 回退后的 HTTP 拒绝都交付为裸 *HTTPError。只查本次交换；
-// 老版 SDK 不报告回退，保留其 WS 帧行为。判死错误不是 *HTTPError。
+// MarkWSReadError 只接收 WS 臂 Body.Read 的错误。带 status 的错误帧和首 text 前
+// 1009 回退后的 HTTP 拒绝都是裸 *HTTPError，来源只查本次交换，不查线程粘性。
 func MarkWSReadError(body io.ReadCloser, err error) error {
 	he, ok := err.(*codexsdk.HTTPError)
 	if !ok {
 		return err
 	}
 	if origin, ok := body.(interface{ HTTPFallback() bool }); ok && origin.HTTPFallback() {
-		return err
+		return wsFallbackError{wsReadError{he}}
 	}
-	return wsFrameError{he}
+	return wsFrameError{wsReadError{he}}
 }
 
-// IsResponsesEventError 只有 WS 读期错误帧和 HTTP 首帧守卫能提供事件来源。
-func IsResponsesEventError(err error) bool {
+// ResponsesErrorSource 区分事件（WS 错误帧或 HTTP 首帧守卫）与惰性 HTTP 回退。
+// 其他读错（含判死）不能凭 RawJSON 推断来源。
+func ResponsesErrorSource(err error) (event, fallback bool) {
+	if _, ok := errors.AsType[wsFallbackError](err); ok {
+		return false, true
+	}
 	_, ws := errors.AsType[wsFrameError](err)
-	return ws || HTTPErrorCode(err) != ""
+	return ws || HTTPErrorCode(err) != "", false
 }
 
 // HTTPErrorCode 取 SDK `*HTTPError` 携带的上游错误码（**首帧守卫路径**的码回读口）。

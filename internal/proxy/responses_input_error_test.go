@@ -5,15 +5,18 @@
 package proxy
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
@@ -133,14 +136,10 @@ func TestResponsesInputErrorWS(t *testing.T) {
 	}
 }
 
-// 旧 pin 的 WS body 尚无该可选方法；真实回退的标记契约由 SDK 测试覆盖。
-type httpFallbackBody struct{ io.ReadCloser }
-
-func (httpFallbackBody) HTTPFallback() bool { return true }
-
-// 同一份 JSON：WS 事件必须重建，HTTP 错误信封必须原样透传（含 param、原始大小写）。
+// 同一份 JSON：WS 事件必须重建；HTTP 拒绝未提交原样透传，已提交只认 error.code。
 func TestResponsesInputErrorOrigin(t *testing.T) {
 	const raw = `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"Invalid_Prompt","message":"bad","param":"input"}}`
+	const fatal = `{"type":"error","status":400,"error":{"type":"deactivated_workspace","code":"invalid_prompt","message":"disabled"}}`
 	t.Run("WS event", func(t *testing.T) {
 		up, mock := newCodexWSScriptUpstream(t, raw)
 		_, _, srv := wsFatalProxy(t, up.URL, &captureLogStore{})
@@ -149,15 +148,93 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 		require.Len(t, mock.framesSnapshot(), 1)
 		require.JSONEq(t, `{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"bad"}}`, string(body))
 	})
-	st := attemptState{format: domain.FormatOpenAIResponses, routeFormat: domain.FormatOpenAIResponses, stream: true}
-	t.Run("lazy HTTP fallback", func(t *testing.T) {
-		err := codexReadHTTPError(httpFallbackBody{http.NoBody}, 400, raw)
-		require.Equal(t, http.StatusBadRequest, upstreamStatusOf(err))
-		w := httptest.NewRecorder()
-		(&httpSink{}).writeUpstreamRejection(w, st, 400, upstreamBody(err), 400, err)
-		require.Equal(t, raw, w.Body.String())
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		heartbeat  bool
+	}{
+		{"before commit", raw, 400, false},
+		{"after heartbeat", raw, 400, true},
+		{"flat only", `{"type":"error","code":"invalid_prompt","message":"outer"}`, 400, true},
+		{"nested event only", inputFailed, 400, true},
+		{"unknown", `{"error":{"code":"unknown","message":"bad"}}`, 400, true},
+		{"other status", raw, 422, true},
+		{"fatal", fatal, 400, true},
+	} {
+		t.Run("lazy HTTP fallback/"+tc.name, func(t *testing.T) {
+			ws, mock := newCodexWSCloseUpstream(t, websocket.StatusMessageTooBig)
+			heartbeat := make(chan struct{})
+			var posts atomic.Int32
+			mux := http.NewServeMux()
+			mux.Handle("GET /", ws.Config.Handler)
+			mux.HandleFunc("POST /backend-api/codex/responses", func(w http.ResponseWriter, r *http.Request) {
+				posts.Add(1)
+				_ = readFakeUpstreamBody(r)
+				if tc.heartbeat {
+					select {
+					case <-heartbeat:
+					case <-r.Context().Done():
+						return
+					case <-time.After(5 * time.Second):
+						t.Error("no downstream heartbeat")
+						return
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			up := httptest.NewServer(mux)
+			defer up.Close()
+			p, failures := newWSErrProxy(t, up.URL, map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-10")}, &captureLogStore{})
+			if tc.heartbeat {
+				p.cfg.StreamKeepaliveInterval = 10 * time.Millisecond
+			}
+			srv := httptest.NewServer(AIRouter(p))
+			defer srv.Close()
+			resp := postResponses(t, srv, siwcGuardPayload)
+			defer resp.Body.Close()
+			reader := bufio.NewReader(resp.Body)
+			if tc.heartbeat {
+				line, err := reader.ReadString('\n')
+				require.NoError(t, err)
+				require.Equal(t, ": keepalive\n", line)
+				close(heartbeat) // 客户端已读到心跳，才允许回退 POST 返回 HTTP 拒绝。
+			}
+			data, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			creates := mock.framesSnapshot()
+			require.Len(t, creates, 1, "首个业务 create，不含预热")
+			require.Equal(t, "response.create", gjson.Get(creates[0], "type").Str)
+			require.Equal(t, int32(1), posts.Load())
+			if !tc.heartbeat {
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+				require.Equal(t, raw, string(data))
+				return
+			}
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream")
+			if tc.body == raw && tc.status == 400 {
+				requireInputErrorFrames(t, string(data), "invalid_prompt", "bad")
+				return
+			}
+			frames := sseFrames(t, string(data))
+			require.Len(t, frames, 2)
+			require.False(t, frames[0].Get("error.code").Exists())
+			require.Equal(t, "upstream_error", frames[1].Get("response.error.code").Str)
+			if tc.body == fatal {
+				calls, _, reason := failures.snapshot()
+				require.Equal(t, 1, calls)
+				require.Contains(t, reason, "deactivated_workspace")
+			}
+		})
+	}
+	t.Run("unrelated read error", func(t *testing.T) {
+		err := &fakeEnvelope{status: 400, body: raw}
+		require.Empty(t, responsesInputError(err, nil, 400, true))
 	})
 	t.Run("BPS HTTP", func(t *testing.T) {
+		st := attemptState{format: domain.FormatOpenAIResponses, routeFormat: domain.FormatOpenAIResponses, stream: true}
 		w := httptest.NewRecorder()
 		code, body, handled, err := (&Proxy{}).bpsHTTPError(t.Context(), w, "req", 1, time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC),
 			&api.Selection{AccountID: 1}, "gpt-4o", bpsTestRawError{body: raw}, nil)
@@ -168,7 +245,7 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 	})
 	t.Run("fatal after delta", func(t *testing.T) {
 		testHealthSink.reset()
-		up, _ := newCodexWSScriptUpstream(t, codexWSContentDeltaFrame, `{"type":"error","status":400,"error":{"type":"deactivated_workspace","code":"invalid_prompt","message":"disabled"}}`)
+		up, _ := newCodexWSScriptUpstream(t, codexWSContentDeltaFrame, fatal)
 		_, failures, srv := wsFatalProxy(t, up.URL, &captureLogStore{})
 		resp, body := postStreamResponses(t, srv)
 		require.Equal(t, http.StatusOK, resp.StatusCode)

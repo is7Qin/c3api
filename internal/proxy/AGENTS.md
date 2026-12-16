@@ -708,9 +708,10 @@
     不二次分类。重建 HTTP 400 信封为 `error.{type:invalid_request_error,code,message}`，
     已提交则 `event: error`（顶层 `type:error` + 同一 `error`）与唯一 `response.failed`
     携带相同 code/message。只有载荷、首帧守卫或 SDK 明确标记的 WS 读错是事件；
-    `sdkbridge.MarkWSReadError` 用本次 Body 的可选 `HTTPFallback()` 区分首 text 前 1009
-    回退（不查线程粘性）。标准 HTTP 400 未提交原样透传，前跳已提交只取 `error.code`，
-    不从 `type` 猜来源；判死错误不投影，正常交付的 `response.failed` 不拦截。
+    `sdkbridge.MarkWSReadError` 用本次 Body 的 `HTTPFallback()` 区分首 text 前 1009
+    回退（不查线程粘性）。标准 HTTP 400 未提交原样透传；当跳心跳或前跳已提交时只取
+    `error.code` 和同层 `error.message`，不从 `type` 猜来源。判死及其他读错不投影，
+    正常交付的 `response.failed` 不拦截。
     转换、其他协议、其他错误仍用各自既有形状。见 `TestResponsesInputError*`。
     用例锚：`inband_input_code_test.go` 的 `TestInbandInputCodeNoFailover`（A10 已知码
     ⇒ 1 次尝试/4xx|400/不冷却/400+上游 message；A11 无码子用例 ⇒ 仍 5xx 且仍换号）、
