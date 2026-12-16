@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -393,13 +394,28 @@ func TestPGOrgUsageAndKeyUsageSparse(t *testing.T) {
 
 	// 包含原上界的两个小时桶时，PG 日合计转 bigint 溢出，不得把半份结果当成功返回。
 	days, models, err = f.repos.OrgUsageByDayAndModel(ctx, f.org.ID, from, to.Add(2*time.Hour), "")
-	require.Error(t, err)
+	requireSQLUsageOverflow(t, err)
 	require.Nil(t, days)
 	require.Nil(t, models)
 	keyDays, keys, err = f.repos.UserKeyUsageByDayAndKey(ctx, ids, from, to.Add(2*time.Hour), "")
-	require.Error(t, err)
+	requireSQLUsageOverflow(t, err)
 	require.Nil(t, keyDays)
 	require.Nil(t, keys)
+}
+
+func requireSQLUsageOverflow(t *testing.T, err error) {
+	t.Helper()
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "22003", pgErr.Code) // numeric_value_out_of_range
+}
+
+func requireFoldUsageOverflow(t *testing.T, err error) {
+	t.Helper()
+	m := domain.OrgUsageMeasures{Cost: math.MaxInt64}
+	overflow := m.Add(domain.OrgUsageMeasures{Cost: 1})
+	require.Error(t, overflow)
+	require.ErrorIs(t, err, overflow)
 }
 
 // SQL 的每个 (日,模型/key) 都能表示，只有 Go 合并同日两项或跨日同一项时才越界。
@@ -431,13 +447,13 @@ func TestPGOrgUsageAndKeyUsageFoldOverflow(t *testing.T) {
 	} {
 		t.Run("org/"+tc.name, func(t *testing.T) {
 			days, models, err := f.repos.OrgUsageByDayAndModel(ctx, f.org.ID, tc.from, tc.to, "")
-			require.Error(t, err)
+			requireFoldUsageOverflow(t, err)
 			require.Nil(t, days)
 			require.Nil(t, models)
 		})
 		t.Run("key/"+tc.name, func(t *testing.T) {
 			days, keys, err := f.repos.UserKeyUsageByDayAndKey(ctx, []int64{1, 2, 3}, tc.from, tc.to, "")
-			require.Error(t, err)
+			requireFoldUsageOverflow(t, err)
 			require.Nil(t, days)
 			require.Nil(t, keys)
 		})
@@ -454,7 +470,11 @@ func TestPGOrgUsageByGroupWindowOverflow(t *testing.T) {
 	// 默认 SQL 汇总和单组 Go 汇总都只能返回错误。
 	for _, id := range []int64{0, group} {
 		days, groups, window, err := f.repos.OrgUsageByGroup(ctx, f.org.ID, dayA, dayB.AddDate(0, 0, 1), id)
-		require.Error(t, err)
+		if id == 0 {
+			requireSQLUsageOverflow(t, err)
+		} else {
+			requireFoldUsageOverflow(t, err)
+		}
 		require.Nil(t, days)
 		require.Nil(t, groups)
 		require.Zero(t, window)
