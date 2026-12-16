@@ -593,18 +593,16 @@ func (a *chatAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.R
 	return code, respBody, nil, handled, callErr
 }
 
-// precheckPrice 缺价预检（统一 PriceEntry resolver，零 DB）。groupID 与计费同源：
-// 预检命中覆盖价才放行，计费随后用同一组覆盖价结算（spec group-price-override §6）。
-func (p *Proxy) precheckPrice(format domain.RequestFormat, groupID int64, model string) error {
+// precheckPrice 按组、已决议档位与本格式的用量边界预检。仅 search 有按次缺价兜底。
+func (p *Proxy) precheckPrice(format domain.RequestFormat, groupID int64, model, tier string) error {
 	if p.bill == nil || p.bill.Resolver == nil {
 		return nil
 	}
-	rp, ok := p.bill.Resolver.ResolvePricesForGroup(groupID, model, 0, "", time.Now())
-	if !ok {
-		return errNoPrice
-	}
-	if format == domain.FormatOpenAIImages {
-		if rp.ImgInTokPerM == nil && rp.ImgOutTokPerM == nil && rp.PricePerImage == nil {
+	switch p.bill.Resolver.PrecheckPricesForGroup(groupID, model, tier, time.Now(), format) {
+	case domain.PriceOverflow:
+		return errPriceOverflow
+	case domain.PriceMissing:
+		if format != domain.FormatOpenAISearch {
 			return errNoPrice
 		}
 	}

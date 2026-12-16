@@ -232,8 +232,7 @@ func buildGroupPriceSlot(snap *priceSnapshot, ov *domain.GroupPriceOverride, at 
 // 有变体模型走 BASE 原体；语义由 TestResolvePricesFastPathParity 逐字段对拍。
 //
 // 基底尾段**内联**（不抽 helper）：热路径调用帧本身在 A/B 里值 ~1.4ns（MissPath
-// +2.75%），抽 helper 会把「成本面零损耗」变成负数；尾段与 ResolvePricesForGroup
-// 的回落分支逐行相同，语义一致性由 parity 测试机械保证（两处同改否则红）。
+// +2.75%）。售价面另外复用 groupPrice 做预检与结算的快照查找。
 func (s *Service) ResolvePrices(model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
 	snap := s.priceSnapshot.Load()
 	if snap == nil {
@@ -251,58 +250,58 @@ func (s *Service) ResolvePrices(model string, promptTokens int64, tier string, a
 	return domain.ResolvedPrices{}, false
 }
 
-// ResolvePricesForGroup 组感知售价入口（spec §5.3；只允许 proxy 售价面调用）：
-//
-//	snap.overrides[groupID] 为 nil（特性未使用）→ 1 次 nil-map 读 + 分支短路后走
-//	  S1 快路（末尾内联基底尾段）——0 分配、0 DB、0 锁；
-//	本组本模型无覆盖 → 同样回落 S1 快路；
-//	有覆盖 → slot.resolved（S2 预计算）直接返回（0 分配/0 内核），否则 tz 归一后
-//	  委托 domain.ResolveEntryPricesForGroup 条件层。
-//
-// 注意与成本面隔离：组覆盖只影响本入口；ResolvePrices/ResolvedPricesByModel/
-// routing_frontier 对覆盖写入完全无感（A8）。
-func (s *Service) ResolvePricesForGroup(groupID int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
-	snap := s.priceSnapshot.Load()
+// groupPrice 结算和预检共享同一快照查找：S2 组预计算、无覆盖时 S1 基底预计算，
+// 否则返回两层原始规则。缺全局基底的组仍可自立价。每个入口只 Load 一次。
+func (snap *priceSnapshot) groupPrice(groupID int64, model string) (cached *domain.ResolvedPrices, entry *domain.PriceEntry, variants []*domain.PriceVariant, ov *domain.GroupPriceOverride) {
 	if snap == nil {
-		return domain.ResolvedPrices{}, false
+		return
 	}
-	// nil map 读（特性未使用）是 0 分配；申明用局部变量而非外层 helper，保证
-	// 「恰好一次 Load + 1 次 overrides 探测」的形态在代码评审里一眼可见。
 	if g := snap.overrides[groupID]; g != nil {
 		if slot := g[model]; slot != nil {
 			if slot.resolved != nil {
-				return *slot.resolved, true
+				return slot.resolved, nil, nil, nil
 			}
-			if s.tzLoc != nil {
-				at = at.In(s.tzLoc)
-			}
-			mp := snap.models[model]
-			var entry *domain.PriceEntry
-			var variants []*domain.PriceVariant
-			if mp != nil {
-				entry, variants = mp.entry, mp.variants
-			}
-			return domain.ResolveEntryPricesForGroup(entry, variants, slot.ov, tier, promptTokens, at)
+			ov = slot.ov
 		}
 	}
-	// 回落 S1 基底快路——与 ResolvePrices 的尾段逐行相同（内联，理由见彼处注释）。
 	if mp := snap.models[model]; mp != nil {
-		if mp.resolved != nil {
-			return *mp.resolved, true
+		if ov == nil && mp.resolved != nil {
+			return mp.resolved, nil, nil, nil
 		}
-		if s.tzLoc != nil {
-			at = at.In(s.tzLoc)
-		}
-		return domain.ResolveEntryPrices(mp.entry, mp.variants, tier, promptTokens, at)
+		entry, variants = mp.entry, mp.variants
 	}
-	return domain.ResolvedPrices{}, false
+	return
+}
+
+// ResolvePricesForGroup 售价面结算（组覆盖不影响成本面 ResolvePrices/ResolvedPricesByModel）。
+func (s *Service) ResolvePricesForGroup(groupID int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
+	cached, entry, variants, ov := s.priceSnapshot.Load().groupPrice(groupID, model)
+	if cached != nil {
+		return *cached, true
+	}
+	if s.tzLoc != nil {
+		at = at.In(s.tzLoc)
+	}
+	return domain.ResolveEntryPricesForGroup(entry, variants, ov, tier, promptTokens, at)
+}
+
+// PrecheckPricesForGroup 只返回可计价性；实际用量和结算时的快照仍由 ResolvePricesForGroup 决议。
+func (s *Service) PrecheckPricesForGroup(groupID int64, model, tier string, at time.Time, format domain.RequestFormat) domain.PriceStatus {
+	cached, entry, variants, ov := s.priceSnapshot.Load().groupPrice(groupID, model)
+	if cached != nil {
+		return cached.PriceStatus(format, true)
+	}
+	if s.tzLoc != nil {
+		at = at.In(s.tzLoc)
+	}
+	return domain.PrecheckEntryPricesForGroup(entry, variants, ov, tier, at, format)
 }
 
 // ResolvedPricesByModel 编译道价格源：整张定价快照 → 模型→生效单价映射
 // （routing compiler pricesFn 的装配面）。基底解析口径：tier 空、
 // promptTokens=0、at 由调用方给定（经 tzLoc 归一，与 ResolvePrices 同纪律）；
-// 解析失败（无 entry）的模型缺席——compiler 侧 costKnown=false 落 Explore，
-// 与缺价语义一致。快照未加载返回 nil（编译道按无价处理，不 panic）。
+// 缺价与溢出的模型都不进映射（compiler 侧 costKnown=false 落 Explore）。
+// 快照未加载返回 nil（编译道按无价处理，不 panic）。
 // 冷路径（compile lane 后台专用），O(模型数) 纯内存。
 func (s *Service) ResolvedPricesByModel(at time.Time) map[string]domain.ResolvedPrices {
 	snap := s.priceSnapshot.Load()

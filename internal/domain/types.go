@@ -944,7 +944,7 @@ var HostedToolItemTypes = []string{
 //
 // 只是计费中间态，纯值类型、零分配友好；**不加任何需要价格信息的 helper**
 // （解析/钳制/计价全在消费侧，见 proxy.buildLog 的 clampToolCounts 与
-// applyBilling 的 costOf）。
+// applyBilling 的 callComponent）。
 type ToolCallCounts struct {
 	WebSearch  int64 // Responses web_search_call / Anthropic server_tool_use.web_search_requests
 	FileSearch int64 // Responses file_search_call
@@ -956,7 +956,8 @@ func (c ToolCallCounts) Total() int64 { return c.WebSearch + c.FileSearch + c.We
 
 // UsageLog 用量日志：user_id/key_id 为鉴权归属（context 传递，0 = 无）。
 // 计费列：Cost 单位（1 USD = 1e9 单位）；BillingTier 请求
-// service_tier 归一化值（priority/flex/fast/ultrafast/auto，空 = 未计费路径）；AboveHit
+// service_tier 归一化值（priority/flex/fast/ultrafast/auto，空 = 未计费路径）；
+// 计价失败时改记 no_price（缺价）或 price_overflow（金额超界）。AboveHit
 // 任一分量超 above 阈值命中分段；Overdraft 本次扣费透支（负余额）。
 // ErrorMessage 错误文本（部署故障修复）：连接级 err.Error() / 4xx+ 上游 body，
 // 域内截断 500 字符（TruncateErrMsg）；nil = 无错误文本（成功路径恒空）。

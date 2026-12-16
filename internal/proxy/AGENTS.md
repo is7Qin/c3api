@@ -134,8 +134,8 @@
   → `selectWithPlan(FormatGemini)` → `failoverLoopWithPlan(..., attemptState{format:
   domain.FormatGemini}, &geminiCountTokensAttempt{p}, &geminiCountTokensSink{}, false)`。
   **`attemptState.format` 必须带**（gemini 信封完全靠它分派，零值 = chat 形状；search 的
-  `attemptState{}` 先例不可照搬）；**`precheck=false`**（零用量 ⇒ 不做缺价预检，同
-  `forward_search.go` 先例）。跳内（`geminiCountTokensAttempt.call`）：
+  `attemptState{}` 先例不可照搬）；**`precheck=false`**（零用量 ⇒ 不做价格预检）。
+  跳内（`geminiCountTokensAttempt.call`）：
   `domain.UpstreamPathExpandsAction` 判定**逐跳**能力 → `credentialFor` + `p.rawJSON(...,
   "x-goog-api-key", ...)`（凭据与 `{api_key}` 装饰**每跳重算**）→ 200 直接写出
   （`application/json`，字节原样）。
@@ -273,15 +273,13 @@
     basis points（10000 = ×1，`m == 10000` 恒等短路），语义 round-half-up。
     新单位下 `{600,400} → 24`（= $0.000000024，旧单位下会被舍成 0）、`{12,400} → 0`
     （真值不足半个单位，是**必然结果不是 bug**）。
-  - 溢出预算（与 `internal/billing/cost.go` 同一条账）：合法域价 p ≤ **1e11**
-    单位/1M tokens ⇒ 单段 `t×p ≤ 1e17`（t ≤ 1e6），5 分量合计 ≤ 5e17，**求和后**
-    才除 1e6 ⇒ cost ≤ 5e11 单位（$500/请求），再乘倍率（≤1e5 bp）⇒ **≤ 5e16**，
-    距 `MaxInt64 ≈ 9.22e18` 约 184 倍——**不是溢出**。（把「合计 5e17」直接乘倍率
-    得 5e22 是错的读法：倍率作用在已除过 1e6 的值上。这是机械 ×10⁴ 会踩的坑。）
-    越界只能来自价列被写坏 ⇒ 由 `cost.go` 的 `segBudget` + `clampToken` 兜住。
-  - `imageTotalCap = MaxInt64 / 100_000` 的**语义**天花板：单请求生图成本
-    ≤ **$92,233**（同一常量在旧 1e-5 USD 单位下是 $922M）——它只是溢出兜底，
-    不是业务限额；改单位必须重算。
+  - 单价倍率、token 成本、图片/工具按次合计、均价快照与整单倍率共用 `domain.PriceSum`
+    的非负宽乘加、最终一次 half-up；各倍率阶段仍独立取整。不得按中间乘积预算截断计数或价。
+    预检 `PrecheckPricesForGroup` 用结算同源的组、档位和首中规则，普通请求不把未知长度当 0；
+    **确定**单价溢出则派发前 402，审计记录 `billing price overflow`。search 以固定
+    `codex-search`、空档位、已知 0 token 检查；仅缺价回退按次默认值，仍不做个人余额预检。
+    已交付时单价或账单溢出保留用量与可表示的乘前成本，`Cost=0`、`BillingTier=price_overflow`
+    并 WARN；不改交付状态、不走 search 缺价默认值。
   - **测试期望值不写金额字面量**：凡是「从内置种子取值」的断言（模板库启动期种下的
     `web_search`/`file_search`/`web_fetch` 三行 + `codex-search` 一行，`source=manual`）
     一律引 `domain.DefaultWebSearchToolCallPriceMillis` / `DefaultCodexSearchPricePerCall`

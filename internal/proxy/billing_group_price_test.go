@@ -7,11 +7,11 @@ package proxy
 // billing_group_price_test.go：售价面分组级价格覆盖接线的单元验收（spec
 // group-price-override §6/§8.2/§12.1 proxy 行）：
 //
-//   - PriceResolver 只暴露 ResolvePricesForGroup，5 处调用点全量传 groupID
+//   - PriceResolver 只暴露组感知预检与结算，5 处调用点全量传 groupID
 //     （预检 = caller 的 groupID 参数（生产 meta.GroupID）；计费/图片/search/工具 = l.GroupID）；
 //   - 覆盖价在 token/图片/search/工具三键四面上生效；组倍率仍施加在覆盖价之上；
 //   - 无价 402 / 余额 402 语义不变；无覆盖组回归等价于全局价；
-//   - 解析调用次数与位置不变（预检 1 / 模型 1 / 工具 ≤3 / 图片 1 / search 1）。
+//   - 每个阶段的解析次数：每跳预检 1 / 模型 1 / 工具 ≤3 / 图片 1 / search 结算 1。
 //
 // 组覆盖的端到端语义（真实快照 + S1/S2）在 pg_group_price_override_test.go 的
 // PG 集成用例里用真实 service 验证；本文件只钉接线。
@@ -40,6 +40,11 @@ type fakeGroupPriceLookup struct {
 	base     map[string]domain.ResolvedPrices
 	byGroup  map[int64]map[string]domain.ResolvedPrices
 	groupIDs []int64
+}
+
+func (f *fakeGroupPriceLookup) PrecheckPricesForGroup(groupID int64, model, tier string, at time.Time, format domain.RequestFormat) domain.PriceStatus {
+	rp, ok := f.ResolvePricesForGroup(groupID, model, 0, tier, at)
+	return rp.PriceStatus(format, ok)
 }
 
 func (f *fakeGroupPriceLookup) ResolvePricesForGroup(groupID int64, model string, _ int64, _ string, _ time.Time) (domain.ResolvedPrices, bool) {
@@ -71,14 +76,14 @@ func TestPrecheckPricePassesGroupID(t *testing.T) {
 	}}
 	p := &Proxy{bill: &BillingHooks{Resolver: prices}}
 
-	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, 10, "gpt-4o"))
+	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, 10, "gpt-4o", ""))
 	prices.mu.Lock()
 	got := append([]int64(nil), prices.groupIDs...)
 	prices.mu.Unlock()
 	require.Equal(t, []int64{10}, got, "预检必须传调用方 groupID")
 
 	// 图片格式：entry 无 image 分量 → 402 语义不变（仍在价格层面判定）。
-	err := p.precheckPrice(domain.FormatOpenAIImages, 10, "gpt-4o")
+	err := p.precheckPrice(domain.FormatOpenAIImages, 10, "gpt-4o", "")
 	require.ErrorIs(t, err, errNoPrice)
 }
 
@@ -151,10 +156,7 @@ func TestGroupOverrideEffectiveOnAllBillingLanes(t *testing.T) {
 	l := &domain.UsageLog{Model: "gpt-4o", UserID: 1, GroupID: 10, Format: domain.FormatOpenAIChat,
 		InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
 	p.applyBilling(l)
-	wantRaw := billing.CostFromResolvedCacheTTL(domain.ResolvedPrices{
-		Mode:      domain.PriceModeToken,
-		InputPerM: new(int64(2e7)), OutputPerM: new(int64(4e7)),
-	}, 1000000, 1000000, 0, 0, 0)
+	const wantRaw = int64(2e7 + 4e7) // 1M each
 	require.Equal(t, wantRaw, l.RawCost, "覆盖价生效（RawCost = 覆盖价计算结果）")
 	require.Equal(t, wantRaw*2, l.Cost, "组倍率 ×2 仍施加在覆盖价之上")
 
@@ -181,7 +183,7 @@ func TestGroupOverrideEffectiveOnAllBillingLanes(t *testing.T) {
 	lg := &domain.UsageLog{Model: "gpt-4o", UserID: 1, GroupID: 11, Format: domain.FormatOpenAIChat,
 		InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
 	pNo.applyBilling(lg)
-	wantGlobal := billing.CostFromResolvedCacheTTL(*proxyPricingResolved(), 1000000, 1000000, 0, 0, 0)
+	const wantGlobal = int64(1e7 + 2e7)
 	require.Equal(t, wantGlobal, lg.RawCost, "无覆盖组与全局价逐值一致")
 	require.Equal(t, wantGlobal, lg.Cost, "无覆盖组倍率 ×1（无专属倍率）")
 }
@@ -197,9 +199,9 @@ func TestGroupOverridePrecheckUsesOverridePrice(t *testing.T) {
 		},
 	}
 	p := &Proxy{bill: &BillingHooks{Resolver: prices}}
-	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, 10, "only-override"),
+	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, 10, "only-override", ""),
 		"组覆盖独立成价：有覆盖即可预检通过")
-	err := p.precheckPrice(domain.FormatOpenAIChat, 11, "only-override")
+	err := p.precheckPrice(domain.FormatOpenAIChat, 11, "only-override", "")
 	require.ErrorIs(t, err, errNoPrice, "无覆盖组无全局价 ⇒ 402 语义不变")
 }
 

@@ -94,8 +94,10 @@ type PriceVariant struct {
 	UpdatedAt            time.Time
 }
 
-// ResolvedPrices 解析后生效单价组。
+// ResolvedPrices 解析后生效单价组。解析失败（ok=false）时只有 Overflow 有意义：
+// true 表示倍率后单价无法表示，不能按缺价回退默认值。
 type ResolvedPrices struct {
+	Overflow       bool
 	Mode           PriceMode
 	InputPerM      *int64
 	OutputPerM     *int64
@@ -149,6 +151,5 @@ const (
 
 // MaxToolCallCountPerAttempt 每个 attempt **每类**宿主工具计数的上限（R2.4）：
 // 恶意/异常上游可刷天文数字的 item 数，钳制在唯一汇聚点 buildLog 的
-// clampToolCounts（三类合计可达 3×10000）。选 10000 的理由与
-// billing.clampToken 同源——成本乘积必须留在 imageTotalCap 内。
+// clampToolCounts（三类合计可达 3×10000）。这是计数策略，不替代金额溢出检查。
 const MaxToolCallCountPerAttempt int64 = 10_000

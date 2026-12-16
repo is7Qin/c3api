@@ -201,6 +201,9 @@ var allowedServiceMethods = []string{
 	"PaymentMethods",
 	"PaymentProvider",
 	"PortalBaseURL",
+	// PrecheckPricesForGroup 与 ResolvePricesForGroup 同属售价读面：只读定价快照，
+	// 仅返回可计价性，不落库、不推进任何代际。
+	"PrecheckPricesForGroup",
 	// PriceDisplaysByGroup 是用户面目录的组感知展示投影（spec group-price-override
 	// §5.4/§10.1）：只读定价快照 + 复用 domain 解析核，不落库、不推进任何代际——
 	// 登记为读面（P4 取代 PriceDisplayForModels）。

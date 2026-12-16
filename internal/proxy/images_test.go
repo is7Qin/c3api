@@ -100,22 +100,7 @@ func newTestImagesProxy(t *testing.T, upstream string, bill *BillingHooks) (*Pro
 	return newTestProxyTplTimeoutLogs(t, tpl, 1, true, 30*time.Second, store, bill), store
 }
 
-// fakeImagePriceLookup 内存 image 价快照（PriceResolver 实现；缺失 → false）。
-type fakeImagePriceLookup struct {
-	mu       sync.Mutex
-	entries  map[string]*domain.PriceEntry
-	variants map[string][]*domain.PriceVariant
-}
-
-func (f *fakeImagePriceLookup) ResolvePricesForGroup(_ int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	e, ok := f.entries[model]
-	if !ok {
-		return domain.ResolvedPrices{}, false
-	}
-	return domain.ResolveEntryPrices(e, f.variants[model], tier, promptTokens, at)
-}
+type fakeImagePriceLookup = fakePriceLookup
 
 func perImagePriceRow(model string) *domain.PriceEntry {
 	return &domain.PriceEntry{

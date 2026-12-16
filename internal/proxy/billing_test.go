@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -69,31 +70,41 @@ func strPtr(s string) *string { return new(s) }
 func proxyPricing() *domain.PriceEntry { return proxyPricingEntry() }
 
 // fakePriceLookup 内存价格快照（proxy 计费测试用）。failFrom > 0 = 第 N 次
-// ResolvePricesForGroup 调用起恒失败（模拟预检后快照被删竞态）。entries/variants
-// 为统一 PriceEntry 快照，经 domain.ResolveEntryPrices 委托（与 service 同核）。
+// 价格查询起恒失败（模拟预检后快照被删竞态）。规则走与 service 相同的 domain 解析核。
 // groupIDs 记录每次调用收到的 groupID（预检/计费 groupID 传递断言面）。
 type fakePriceLookup struct {
 	mu       sync.Mutex
 	entries  map[string]*domain.PriceEntry
 	variants map[string][]*domain.PriceVariant
+	override *domain.GroupPriceOverride
 	call     int
 	failFrom int
 	groupIDs []int64
 }
 
-func (f *fakePriceLookup) ResolvePricesForGroup(groupID int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
+func (f *fakePriceLookup) lookup(groupID int64, model string) (*domain.PriceEntry, []*domain.PriceVariant, *domain.GroupPriceOverride) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.call++
 	f.groupIDs = append(f.groupIDs, groupID)
 	if f.failFrom > 0 && f.call >= f.failFrom {
-		return domain.ResolvedPrices{}, false
+		return nil, nil, nil
 	}
-	e, ok := f.entries[model]
-	if !ok {
-		return domain.ResolvedPrices{}, false
+	ov := f.override
+	if ov != nil && (ov.GroupID != groupID || ov.Model != model) {
+		ov = nil
 	}
-	return domain.ResolveEntryPrices(e, f.variants[model], tier, promptTokens, at)
+	return f.entries[model], f.variants[model], ov
+}
+
+func (f *fakePriceLookup) PrecheckPricesForGroup(groupID int64, model, tier string, at time.Time, format domain.RequestFormat) domain.PriceStatus {
+	entry, variants, ov := f.lookup(groupID, model)
+	return domain.PrecheckEntryPricesForGroup(entry, variants, ov, tier, at, format)
+}
+
+func (f *fakePriceLookup) ResolvePricesForGroup(groupID int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
+	entry, variants, ov := f.lookup(groupID, model)
+	return domain.ResolveEntryPricesForGroup(entry, variants, ov, tier, promptTokens, at)
 }
 
 // newTestProxyBillingLogs 构造注入计费钩子的测试代理（默认 gpt-4o 模板 + 捕获
@@ -143,6 +154,124 @@ func TestProxyBillingNoPrice402(t *testing.T) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	require.Empty(t, store.logs, "预用量拒绝不产生 usage_logs 明细")
+}
+
+func TestBillingWidePrice(t *testing.T) {
+	const unit = int64(domain.MoneyUnitsPerUSD)
+	t.Run("global and group multipliers", func(t *testing.T) {
+		v := &domain.PriceVariant{CtxMin: new(int64(1)), MultBP: new(100000)}
+		rp, ok := domain.ResolveEntryPricesForGroup(&domain.PriceEntry{
+			Mode: domain.PriceModeToken, InputPerM: new(20 * unit), OutputPerM: new(20 * unit),
+		}, []*domain.PriceVariant{v}, &domain.GroupPriceOverride{Rules: []*domain.PriceVariant{v}},
+			"", 1_000_000, time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC))
+		require.True(t, ok)
+		cost, ok := billing.CostFromResolvedCacheTTL(rp, 1000000, 0, 0, 0, 0)
+		require.True(t, ok)
+		require.Equal(t, 2000*unit, cost)
+	})
+	t.Run("two tools at 10x", func(t *testing.T) {
+		a, ok := billing.CallCostFromResolved(domain.ResolvedPrices{PricePerCall: new(50000 * unit)}, 1)
+		require.True(t, ok)
+		require.Equal(t, 50000*unit, a)
+		cost, ok := applyMultiplier(a+a, 100000)
+		require.True(t, ok)
+		require.Equal(t, 1000000*unit, cost)
+	})
+}
+
+func TestProxyBillingUnknownPromptPrice(t *testing.T) {
+	const high = int64(5_000_000_000_000_000_000)
+	short := &domain.PriceVariant{CtxMax: new(int64(1)), MultBP: new(20000)}
+	long := &domain.PriceVariant{CtxMin: new(int64(1)), SetInputPerM: new(int64(1_000_000))}
+	double := &domain.PriceVariant{MultBP: new(20000)}
+	for _, tc := range []struct {
+		name          string
+		global, group []*domain.PriceVariant
+		input, cost   int64
+	}{
+		{"unknown is not zero", []*domain.PriceVariant{short}, nil, high, 15_000_000_000_100},
+		{"earlier rule shadows overflow", []*domain.PriceVariant{long, double}, nil, 1_000_000, 103},
+		{"group unknown is not zero", nil, []*domain.PriceVariant{short}, high, 15_000_000_000_100},
+		{"earlier group rule shadows overflow", nil, []*domain.PriceVariant{long, double}, 1_000_000, 103},
+		{"global context changes group product", []*domain.PriceVariant{long}, []*domain.PriceVariant{double}, 2_000_000, 206},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := fakeOpenAI(t, "")
+			defer up.Close()
+			store := &captureLogStore{}
+			entry := proxyPricingEntry()
+			entry.InputPerM = new(high)
+			prices := &fakePriceLookup{entries: map[string]*domain.PriceEntry{entry.Model: entry},
+				variants: map[string][]*domain.PriceVariant{entry.Model: tc.global}}
+			if tc.group != nil {
+				prices.override = &domain.GroupPriceOverride{GroupID: 10, Model: entry.Model, Rules: tc.group}
+			}
+			p := newTestProxyBillingLogs(t, up.URL, prices, nil, store)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[]}`))
+			req.Header.Set("Authorization", "Bearer ck-1")
+			rec := httptest.NewRecorder()
+			p.HandleChat(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.NoError(t, p.rec.Close(t.Context()))
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			require.Len(t, store.logs, 1)
+			l := store.logs[0]
+			require.Equal(t, domain.ErrNone, l.ErrorType)
+			require.Equal(t, int64(3), l.InputTokens)
+			require.Equal(t, new(tc.input), l.PriceInputMillis)
+			require.Equal(t, tc.cost, l.RawCost)
+			require.Equal(t, tc.cost, l.Cost)
+		})
+	}
+}
+
+func TestProxyBillingPriceOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rule   *domain.PriceVariant
+		status int
+	}{
+		{"tier known before dispatch", &domain.PriceVariant{ServiceTier: new("fast"), MultBP: new(20000)}, 402},
+		{"prompt size known after dispatch", &domain.PriceVariant{CtxMin: new(int64(1)), MultBP: new(20000)}, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := fakeOpenAI(t, "")
+			defer up.Close()
+			store := &captureLogStore{}
+			entry := proxyPricingEntry()
+			entry.InputPerM = new(int64(math.MaxInt64))
+			prices := &fakePriceLookup{entries: map[string]*domain.PriceEntry{entry.Model: entry},
+				variants: map[string][]*domain.PriceVariant{entry.Model: {tc.rule}}}
+			p := newTestProxyBillingLogs(t, up.URL, prices, nil, store)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[],"service_tier":"fast"}`))
+			req.Header.Set("Authorization", "Bearer ck-1")
+			rec := httptest.NewRecorder()
+			p.HandleChat(rec, req)
+			require.NoError(t, p.rec.Close(context.Background()))
+			require.NoError(t, p.errlog.Close(context.Background()))
+			require.Equal(t, tc.status, rec.Code)
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			require.Len(t, store.logs, 1)
+			l := store.logs[0]
+			if tc.status == 402 {
+				require.Contains(t, rec.Body.String(), "no price configured for this model")
+				require.NotContains(t, rec.Body.String(), "overflow")
+				require.Equal(t, 1, prices.call)
+				require.Equal(t, domain.ErrBilling, l.ErrorType)
+				require.NotNil(t, l.ErrorMessage)
+				require.Equal(t, "billing price overflow", *l.ErrorMessage)
+				return
+			}
+			require.Equal(t, domain.ErrNone, l.ErrorType)
+			require.Equal(t, "price_overflow", l.BillingTier)
+			require.Equal(t, int64(3), l.InputTokens)
+			require.Equal(t, int64(5), l.OutputTokens)
+			require.Zero(t, l.Cost)
+			require.Zero(t, l.RawCost)
+		})
+	}
 }
 
 // TestProxyBillingAppliesCost finish applyBilling：成功请求按 tokens 计算毫分
@@ -1442,7 +1571,9 @@ func TestApplyMultiplier(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.want, applyMultiplier(c.cost, c.m))
+			cost, ok := applyMultiplier(c.cost, c.m)
+			require.True(t, ok)
+			require.Equal(t, c.want, cost)
 		})
 	}
 }
@@ -1471,7 +1602,9 @@ func TestApplyMultiplierMinimumUnit(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.want, applyMultiplier(c.cost, c.m))
+			cost, ok := applyMultiplier(c.cost, c.m)
+			require.True(t, ok)
+			require.Equal(t, c.want, cost)
 		})
 	}
 }

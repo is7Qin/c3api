@@ -12,6 +12,7 @@ package proxy
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -189,6 +190,72 @@ func TestApplyBillingToolMultiplier(t *testing.T) {
 	require.Equal(t, int64(22_500_130), lf.RawCost, "免费组 raw 仍为实际消耗")
 }
 
+func TestApplyBillingWideCallPrices(t *testing.T) {
+	const maxPrice = int64(math.MaxInt64)
+	const unit = domain.MoneyUnitsPerUSD
+	for _, tc := range []struct {
+		name                  string
+		price, second, tokens int64
+		bp                    int
+		raw, cost             int64
+		overflow              bool
+	}{
+		{"explicit free tools", 0, 0, 0, 10000, 0, 0, false},
+		{"wide multiplier", 50000 * unit, 50000 * unit, 0, 100000, 100000 * unit, 1000000 * unit, false},
+		{"average rounding carry", maxPrice - 1, 1, 0, 10000, maxPrice, maxPrice, false},
+		{"tool sum overflow", maxPrice, 1, 0, 10000, 0, 0, true},
+		{"tokens plus tools overflow", maxPrice - 1, 1, 1, 10000, 0, 0, true},
+		{"multiplier overflow", maxPrice - 1, 1, 0, 20000, maxPrice, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := toolBillingPrices(t)
+			entries["web_search"].PricePerCall = &tc.price
+			entries["file_search"].PricePerCall = &tc.second
+			p := toolTestProxy(t, entries, map[int64]int{10: tc.bp})
+			l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 1, FileSearch: 1})
+			l.InputTokens, l.OutputTokens = tc.tokens, 0
+			p.applyBilling(l)
+			require.Equal(t, tc.raw, l.RawCost)
+			require.Equal(t, tc.cost, l.Cost)
+			require.Equal(t, tc.overflow, l.BillingTier == "price_overflow")
+			require.Equal(t, int64(2), l.CallCount)
+			if !tc.overflow {
+				require.NotNil(t, l.PricePerCallMillis)
+				require.Equal(t, tc.raw/2+tc.raw%2, *l.PricePerCallMillis)
+			}
+		})
+	}
+}
+
+func TestApplyBillingOverflowIsNotMissingPrice(t *testing.T) {
+	const high = int64(math.MaxInt64)
+	entries := toolBillingPrices(t)
+	entries[domain.CodexSearchModel] = toolPriceRow(domain.CodexSearchModel, high)
+	entries["web_search"].PricePerCall = new(high)
+	entries["image"] = &domain.PriceEntry{Mode: domain.PriceModeImage, PricePerImage: new(high)}
+	bad := []*domain.PriceVariant{{MultBP: new(20000)}}
+	prices := &fakePriceLookup{entries: entries, variants: map[string][]*domain.PriceVariant{
+		domain.CodexSearchModel: bad, "web_search": bad, "image": bad,
+	}}
+	p := &Proxy{bill: &BillingHooks{Resolver: prices, Balances: gpUnitBalances(t, nil)}}
+	for _, l := range []*domain.UsageLog{
+		{Format: domain.FormatOpenAISearch, CallCount: 1},
+		{Format: domain.FormatOpenAIImages, Model: "image", ImageCalls: 1, CallCount: 1},
+		toolBillingLog(0, domain.ToolCallCounts{WebSearch: 1}),
+	} {
+		p.applyBilling(l)
+		require.Equal(t, "price_overflow", l.BillingTier, l.Format)
+		require.Zero(t, l.RawCost)
+		require.Zero(t, l.Cost)
+		require.Nil(t, l.PricePerCallMillis, "no search fallback on overflow")
+		require.Equal(t, int64(1), l.CallCount)
+	}
+	// All three prices are resolved but an unused tool must not invalidate a bill.
+	l := toolBillingLog(0, domain.ToolCallCounts{FileSearch: 1})
+	p.applyBilling(l)
+	require.Equal(t, 130+domain.DefaultFileSearchToolCallPriceMillis, l.Cost)
+}
+
 // --- #30 快照分支分配：纯图/纯工具单类 0，混合 1 ---
 
 func TestApplyBillingSnapshotAllocs(t *testing.T) {
@@ -230,6 +297,11 @@ func TestApplyBillingSnapshotAllocs(t *testing.T) {
 
 // fixedToolPrices 固定价快照解析器（零分配 map 读）。
 type fixedToolPrices map[string]domain.ResolvedPrices
+
+func (f fixedToolPrices) PrecheckPricesForGroup(_ int64, model, _ string, _ time.Time, format domain.RequestFormat) domain.PriceStatus {
+	rp, ok := f[model]
+	return rp.PriceStatus(format, ok)
+}
 
 func (f fixedToolPrices) ResolvePricesForGroup(_ int64, model string, _ int64, _ string, _ time.Time) (domain.ResolvedPrices, bool) {
 	rp, ok := f[model]

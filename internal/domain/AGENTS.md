@@ -69,10 +69,13 @@
 - `price_entry.go` / `price_resolve.go`：`PriceEntry.CacheWrite1hPerM` 与
   `ResolvedPrices.CacheWrite1hPerM` 是 Anthropic **1h 缓存写价**（单位（1e-9 USD）/1M tokens，
   `nil` = 未发布 → 成本回退 5m 价；`0` = 手工显式免费）。解析核只在
-  `ResolveEntryPrices` 的基座字面量复制它；**变体 `applyMult`/`set_*`、组覆盖
+  `ResolveEntryPrices` 的基座字面量复制它；**变体与组覆盖共用的
   `applyEffect`、组自立价都不扩 1h**（spec `2026-12-01-cache-ttl-billing` N4 的已知
   取舍：同一混合行可能「5m 折后价 + 1h 基础价」）。`PriceVariant` 不得新增任何 1h
-  `set_*` 字段。
+  `set_*` 字段。解析失败时 `ok=false`，`ResolvedPrices.Overflow` 区分倍率后单价溢出与缺价，
+  溢出不得按缺价回退、缓存为有效价或展示为基底价。`PrecheckEntryPricesForGroup` 与结算
+  共用首中、叠层和取整逻辑，只投影 `PriceStatus`；未知长度时只要一个可达区间能计价就
+  等待实际用量。`priceProbe` 仅预检期栈上复用，不能把临时价格指针写入快照或用量行。
 - **内置按次价的数值只有一个守卫**：`price_entry.go` 的
   `DefaultWebSearchToolCallPriceMillis`（10,000,000 单位 = $0.01/次 = $10/1K）/
   `DefaultFileSearchToolCallPriceMillis`（2,500,000 = $0.0025/次 = $2.50/1K）/

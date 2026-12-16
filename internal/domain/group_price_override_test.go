@@ -7,10 +7,8 @@ package domain
 // 分组级价格覆盖（spec 2026-11-30 group-price-override §4.2/§4.3 r4.5）的 domain 面：
 // 类型语义（无条件/条件规则视图）+ 售价面解析核 `ResolveEntryPricesForGroup` 的覆盖层语义。
 //
-// **S0 严格短路**（§0/§4.3）：成本面 `ResolveEntryPrices` 保持 BASE 签名与函数体逐字节
-// 不变；`override == nil` 时 `ForGroup` 在第一判断直接短路回 BASE 实现（0 分配）。
-// 本文件同时承载 BASE 行为对照：legacyResolveEntryPrices 是 BASE 实现的逐字副本，
-// `TestResolveEntryPricesExtractionParity` 用它钉住「成本面函数体不得漂移」。
+// S0：`override == nil` 时 `ForGroup` 在第一判断直接短路回成本面实现（0 分配）。
+// legacyResolveEntryPrices 保留 BASE 行为，对照未溢出时的取整、匹配与覆盖语义。
 
 import (
 	"testing"
@@ -70,12 +68,15 @@ func TestGroupPriceOverrideConditionalRules(t *testing.T) {
 	require.Same(t, uncond, o.Rules[0])
 }
 
-// --- 成本面：BASE 内联行为对照（S0 函数体不得漂移） -------------------------
+// --- 成本面：BASE 内联行为对照 --------------------------------------------
 
-// legacyResolveEntryPrices 是 BASE price_resolve.go 的逐字实现（内联基底字面量 +
-// 内联首中变体循环）。成本面 ResolveEntryPrices 按 spec §4.3 r4.5 必须与它逐值相等；
-// 谁改了 BASE 函数体（想抽 helper/改写语义），`TestResolveEntryPricesExtractionParity`
-// 当场变红——这是「成本面函数体 diff=0」之外的第二条行为锚。
+func setInt64Ptr(dst **int64, src *int64) {
+	if src != nil {
+		*dst = new(*src)
+	}
+}
+
+// legacyResolveEntryPrices 仅作小数值夹具的行为对照；宽乘积另见 price_resolve_test.go。
 func legacyResolveEntryPrices(entry *PriceEntry, variants []*PriceVariant, tier string, promptTokens int64, at time.Time) (ResolvedPrices, bool) {
 	if entry == nil {
 		return ResolvedPrices{}, false
@@ -619,7 +620,7 @@ func TestFirstMatchReusesVariantMatches(t *testing.T) {
 				break
 			}
 		}
-		require.Same(t, first, firstMatch(list, tc.tier, tc.tokens, at))
+		require.Same(t, first, firstMatch(list, nil, tc.tier, tc.tokens, at, nil))
 	}
-	require.Nil(t, firstMatch(nil, "auto", 0, at))
+	require.Nil(t, firstMatch(nil, nil, "auto", 0, at, nil))
 }

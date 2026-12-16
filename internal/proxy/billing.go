@@ -16,11 +16,12 @@ import (
 
 // PriceResolver 统一价格解析（零 DB 快照读，首中即停变体解析 + 分组级价格覆盖）。
 //
-// 售价面唯一入口：**只**暴露 ResolvePricesForGroup（spec group-price-override §6）。
+// 售价面只暴露组感知的结算价与预检（spec group-price-override §6）。
 // 成本面（编译道 ResolvedPricesByModel / routing_frontier 的 Service.ResolvePrices）
 // 不经本接口——售价/成本混用在这一层结构性隔离：组覆盖只影响售价面。groupID 由
 // 计费行/预检作用域携带，预检与计费同源同参。
 type PriceResolver interface {
+	PrecheckPricesForGroup(groupID int64, model, tier string, at time.Time, format domain.RequestFormat) domain.PriceStatus
 	ResolvePricesForGroup(groupID int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool)
 }
 
@@ -36,6 +37,8 @@ type BillingHooks struct {
 var (
 	// errNoPrice 402：模型缺价（计费启用后未设价/未同步；空价格表 = 全模型 402）。
 	errNoPrice = &formatError{status: http.StatusPaymentRequired, msg: "no price configured for this model"}
+	// 溢出按无法计价拒绝，内部审计保留精确原因。
+	errPriceOverflow = &formatError{status: http.StatusPaymentRequired, msg: "billing price overflow"}
 	// errInsufficientBalance 402：余额预检拒绝（快照缺失或 ≤0；免费放行路径
 	// 价格倍率扩展）。
 	errInsufficientBalance = &formatError{status: http.StatusPaymentRequired, msg: "insufficient balance"}
@@ -70,18 +73,10 @@ func forceServiceTier(body []byte, tier string) []byte {
 	return out
 }
 
-// applyMultiplier 价格倍率应用（用户拍板：整单 round-half-up）：
-// (cost×m + 5000)/10000。m==10000（×1 未设置/组默认）恒等短路——默认路径
-// 逐指令等价零 round 偏差（函数可内联）。m==0 → cost 0（免费，不扣费）。
-// 溢出安全：token/按次分量经 `billing/cost.go` 的钳制后 cost ≤ 5e11 单位（≈$500/请求），
-// ×倍率上限 1e5 ≤ 5e16，离 MaxInt64（9.2e18）还有 ~184× 余量。**唯一贴着边的是
-// 生图路径**：它的天花板是 cost.go 的 `imageTotalCap = MaxInt64/100_000`（= 92233720368547
-// 单位），×1e5 = 9223372036854700000，距 MaxInt64 只剩 75,807；再扣掉本函数 round-half-up
-// 的 +5000 后**余量 70,807**。那个 1e5 的除数就是为这条乘积留的 ⇒ 这里的「倍率余量」与
-// cost.go 是同一个不变量，别单独改任一侧：抬高倍率上限或抬高 imageTotalCap 都必须同步重算。
-func applyMultiplier(cost int64, m int) int64 {
+// applyMultiplier 整单倍率，默认 ×1 恒等短路。非默认档与变体价共用 half-up。
+func applyMultiplier(cost int64, m int) (int64, bool) {
 	if m == 10000 {
-		return cost
+		return max(cost, 0), true
 	}
-	return (cost*int64(m) + 5000) / 10000
+	return domain.MultiplyBP(cost, m)
 }

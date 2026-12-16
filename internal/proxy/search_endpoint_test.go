@@ -145,28 +145,8 @@ type searchTestAcct struct {
 	models  []string
 }
 
-// fakeFunctionPriceLookup 内存按单元价快照（search 计费测试用）。镜像生产
-// 兜底语义：命中返回行；查无 + codex-search → 默认价行（1000 毫分 = $0.01/次）；
-// 否则 false。统一 PriceResolver 经 domain.ResolveEntryPrices 委托。
-type fakeFunctionPriceLookup struct {
-	mu       sync.Mutex
-	entries  map[string]*domain.PriceEntry
-	variants map[string][]*domain.PriceVariant
-}
-
-func (f *fakeFunctionPriceLookup) ResolvePricesForGroup(_ int64, model string, promptTokens int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if e, ok := f.entries[model]; ok {
-		return domain.ResolveEntryPrices(e, f.variants[model], tier, promptTokens, at)
-	}
-	if model == domain.CodexSearchModel {
-		v := domain.DefaultCodexSearchPricePerCall
-		e := &domain.PriceEntry{Model: model, Mode: domain.PriceModeCall, PricePerCall: &v, Source: domain.PricingSourceManual}
-		return domain.ResolveEntryPrices(e, nil, tier, promptTokens, at)
-	}
-	return domain.ResolvedPrices{}, false
-}
+// search 缺价也要返回 false，由生产的 applyFunctionBilling 兜底，不能让替身遮蔽缺价预检。
+type fakeFunctionPriceLookup = fakePriceLookup
 
 // newTestSearchProxy 构造 search 测试代理：每账号独立模板（同组 10——
 // 声明 openai-search + openai-responses 两种格式 + gpt-4o；混合类型组 = 多模板多
@@ -332,25 +312,88 @@ func TestSearchStaticPassthroughBilling(t *testing.T) {
 	require.Zero(t, ri.Concurrency, "成功路径必须释放并发槽")
 }
 
-// TestSearchFunctionPriceDefaultFallback 表行缺失 → GetFunctionPrice 默认兜底
-// 行（1000 毫分 = $0.01/次）：cost=1000 非 0（静默 0 计费杜绝断言）。
-func TestSearchFunctionPriceDefaultFallback(t *testing.T) {
-	up, _ := newCodexSearchUpstream(t, codexSearchStep{status: 200, body: searchRespRaw})
-	defer up.Close()
+func TestSearchFunctionPriceOverflowBeforeDispatch(t *testing.T) {
+	up, calls := newCodexSearchUpstream(t, codexSearchStep{status: 200, body: searchRespRaw})
 	store := &captureLogStore{}
-	p, _ := newTestSearchProxy(t, []searchTestAcct{{id: 10, tplID: 1, credType: credential.TypeAPIKey, key: "sk-upstream"}},
-		up.URL, searchBillingHooks(nil), store) // 空表 → 默认行兜底
-
+	prices := &fakeFunctionPriceLookup{
+		entries: map[string]*domain.PriceEntry{domain.CodexSearchModel: {
+			Model: domain.CodexSearchModel, Mode: domain.PriceModeCall, PricePerCall: new(int64(5_000_000_000_000_000_000)),
+		}},
+		variants: map[string][]*domain.PriceVariant{domain.CodexSearchModel: {
+			{ServiceTier: new("auto"), SetPricePerCall: new(int64(1))},
+			{CtxMax: new(int64(1)), MultBP: new(20000)}, // search 的档位为空、prompt 确定为 0。
+		}},
+	}
+	p, _ := newTestSearchProxy(t, []searchTestAcct{{id: 10, tplID: 1, credType: credential.TypeAPIKey, key: "fixture"}},
+		up.URL, searchBillingHooks(prices), store)
+	attempts := &captureAttemptSink{}
+	p.SetAttemptLogs(attempts)
 	srv := httptest.NewServer(AIRouter(p))
 	defer srv.Close()
 	resp := postSearch(t, srv, searchReqBody, "")
 	defer resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.NoError(t, p.rec.Close(context.Background()))
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusPaymentRequired, resp.StatusCode, "upstream calls=%d", calls.callsN())
+	require.Zero(t, calls.callsN())
+	require.Zero(t, p.rec.Pending())
+	require.NoError(t, p.rec.Close(t.Context()))
+	waitStoreLogs(t, store, 1)
+	require.Contains(t, string(body), errNoPrice.msg)
+	require.NotContains(t, string(body), "overflow")
+	require.Equal(t, []int64{10}, prices.groupIDs)
+	ri, ok := p.sched.Runtime(10)
+	require.True(t, ok)
+	require.Zero(t, ri.Concurrency)
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	require.Len(t, store.logs, 1)
-	require.Equal(t, int64(10_000_000), store.logs[0].Cost, "默认兜底 1e7 单位（$0.01/次）——非 0 计费")
+	l := store.logs[0]
+	require.Equal(t, domain.FormatOpenAISearch, l.Format)
+	require.Equal(t, domain.ErrBilling, l.ErrorType)
+	require.Empty(t, attempts.snapshot())
+	require.Nil(t, l.AttemptOrdinal)
+	require.Equal(t, new(errPriceOverflow.msg), l.ErrorMessage)
+	require.Zero(t, l.CallCount)
+	require.Zero(t, l.Cost)
+}
+
+// TestSearchFunctionPriceDefaultFallback 仅缺价按次默认价兜底；显式 0 有效，均不做个人余额预检。
+func TestSearchFunctionPriceDefaultFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		entry *domain.PriceEntry
+		want  int64
+	}{
+		{"missing row", nil, domain.DefaultCodexSearchPricePerCall},
+		{"nil component", &domain.PriceEntry{Mode: domain.PriceModeCall}, domain.DefaultCodexSearchPricePerCall},
+		{"explicit zero", &domain.PriceEntry{Mode: domain.PriceModeCall, PricePerCall: new(int64(0))}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up, calls := newCodexSearchUpstream(t, codexSearchStep{status: 200, body: searchRespRaw})
+			store := &captureLogStore{}
+			prices := &fakeFunctionPriceLookup{entries: map[string]*domain.PriceEntry{}}
+			if tc.entry != nil {
+				prices.entries[domain.CodexSearchModel] = tc.entry
+			}
+			hooks := searchBillingHooks(prices)
+			hooks.Balances = gpUnitBalances(t, nil) // 用户无余额，search 仍按次计费。
+			p, _ := newTestSearchProxy(t, []searchTestAcct{{id: 10, tplID: 1, credType: credential.TypeAPIKey, key: "sk-upstream"}},
+				up.URL, hooks, store)
+			srv := httptest.NewServer(AIRouter(p))
+			defer srv.Close()
+			resp := postSearch(t, srv, searchReqBody, "")
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, 1, calls.callsN())
+			require.NoError(t, p.rec.Close(t.Context()))
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			require.Len(t, store.logs, 1)
+			require.Equal(t, new(tc.want), store.logs[0].PricePerCallMillis)
+			require.Equal(t, tc.want, store.logs[0].Cost)
+		})
+	}
 }
 
 // TestProxyQuotaDeductedBySearchDefaultPrice 跨路径回归：search 端点

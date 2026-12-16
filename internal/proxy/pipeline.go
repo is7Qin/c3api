@@ -304,8 +304,7 @@ func applyPassthroughHeader(w http.ResponseWriter, then domain.RuleThen, hdr htt
 // （最后一轮不预选——防并发槽泄漏）→ 耗尽记录（et 分类 + recordLog + 防呆释
 // 放）→ sink.writeExhausted{Body,Generic}。任一终态（handled/4xx/499/预检失败）已收尾，
 // 返回即请求结束。format 用于记录（客户端协议——WS 现状 sel.Format 与
-// format 恒等，统一用 format）。precheck=false 跳过缺价预检（search——现状
-// 无预检语义）。
+// format 恒等，统一用 format）。precheck=false 跳过价格预检（不计费的 countTokens）。
 // 记录（recordRejected/buildLog/finish/recordLog/MarkResult）参数逐字段与三份
 // 原内联管线一致（行为契约：状态码/错误帧/Retry-After/固定文案逐字节不变）。
 func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, body []byte, sel *api.Selection, plan scheduler.AttemptPlan, attempt api.Attempt, st attemptState, upstream upstreamAttempt, sink pipelineSink, precheck bool) {
@@ -509,9 +508,16 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 // recordRejected + sel.Release + sink.writePrecheckRejected，返回 true（调用方直接
 // return）；未命中返回 false。记录/释放/写出时机与现状逐字一致。
 func (p *Proxy) failoverPrecheckPrice(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, st attemptState, sink pipelineSink) bool {
-	priceModel := sel.PriceModel(reqModel)
-	if err := p.precheckPrice(format, groupID, priceModel); err != nil {
-		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, mapped, format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, errNoPrice.msg)
+	// search 不用请求模型或映射身份计价，与 applyFunctionBilling 同为固定键、空档位。
+	priceModel, tier := domain.CodexSearchModel, ""
+	if format != domain.FormatOpenAISearch {
+		priceModel = sel.PriceModel(reqModel)
+		if rm, ok := r.Context().Value(ctxKeyReqMeta{}).(*reqMeta); ok && rm.hasTier {
+			tier = rm.tier.String()
+		}
+	}
+	if err := p.precheckPrice(format, groupID, priceModel, tier); err != nil {
+		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, mapped, format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, err.Error())
 		sel.HandleOrDetached().Release()
 		sink.writePrecheckRejected(w, st)
 		return true

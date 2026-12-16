@@ -8,9 +8,9 @@ package service
 // §5.1–§5.3 / §8.1 / §16 / §12.1 service 行）：
 //
 //   - 快照三层装载 + S1 models 快表 / S2 slot.resolved 预计算（§16.1/§16.2）；
-//   - 两个解析入口：ResolvePrices（成本面 S1 快路）与 ResolvePricesForGroup
-//     （售价面：1 次 nil-map 读 + S2 命中 0 分配）；
-//   - alloc 机器门（未启用/其他组/规则未命中 0；命中 k / mult=pricedFields+k；
+//   - 三个解析入口：ResolvePrices（成本面 S1 快路）与 ResolvePricesForGroup
+//     （售价面：1 次 nil-map 读 + S2 命中 0 分配），以及同源的 PrecheckPricesForGroup；
+//   - alloc 机器门（未启用/其他组/规则未命中 0；命中 k / mult=未覆盖的已定价字段数+k；
 //     自立价 token=2 / call=1 / image=k）；
 //   - parity：S1 快路 ≡ domain.ResolveEntryPrices；S2 预计算 ≡ 强制慢路径；
 //   - 一次解析只读一份快照版本（AST 结构门 + nil 快照语义）；
@@ -25,6 +25,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"os"
 	"runtime"
 	"strings"
@@ -88,6 +89,39 @@ func gpReload(tb testing.TB, svc *Service) {
 // gpConditionalRule 构造一条条件规则（tier 匹配时命中）。
 func gpConditionalRule(seq int, tier string) *domain.PriceVariant {
 	return &domain.PriceVariant{Seq: seq, ServiceTier: new(tier), SetInputPerM: new(int64(123))}
+}
+
+func TestResolvedPricesByModelOverflow(t *testing.T) {
+	fs := gpFake(t)
+	fs.priceEntries["gp-base"].InputPerM = new(int64(math.MaxInt64))
+	_, err := fs.ReplacePriceVariants(t.Context(), "gp-base", []*domain.PriceVariant{{Model: "gp-base", Seq: 1, MultBP: new(20000)}})
+	require.NoError(t, err)
+	svc := gpSvc(t, fs, nil)
+	rp, ok := svc.ResolvePrices("gp-base", 0, "", gpAt())
+	require.False(t, ok)
+	require.True(t, rp.Overflow)
+	prices := svc.ResolvedPricesByModel(gpAt())
+	require.NotContains(t, prices, "gp-base", "a map entry would signal a known cost to the compiler")
+	require.Contains(t, prices, "gp-call")
+}
+
+func TestGroupPriceOverflowNotCachedOrDisplayed(t *testing.T) {
+	fs := gpFake(t)
+	fs.priceEntries["gp-call"].PricePerCall = new(int64(math.MaxInt64))
+	fs.setGroupPriceOverride(&domain.GroupPriceOverride{
+		GroupID: 7, Model: "gp-call", Rules: []*domain.PriceVariant{{MultBP: new(20000)}},
+	})
+	svc := gpSvc(t, fs, nil)
+	rp, ok := svc.ResolvePricesForGroup(7, "gp-call", 0, "", gpAt())
+	require.False(t, ok, "invalid S2 must neither look valid nor fall through to S1")
+	require.True(t, rp.Overflow)
+	require.Equal(t, domain.PriceOverflow, svc.PrecheckPricesForGroup(7, "gp-call", "", gpAt(), domain.FormatOpenAISearch))
+	require.Equal(t, domain.PriceAvailable, svc.PrecheckPricesForGroup(8, "gp-call", "", gpAt(), domain.FormatOpenAISearch))
+	base, ok := svc.ResolvePricesForGroup(8, "gp-call", 0, "", gpAt())
+	require.True(t, ok)
+	require.Equal(t, int64(math.MaxInt64), *base.PricePerCall)
+	displays := svc.PriceDisplaysByGroup([]PriceDisplayGroup{{GroupID: 7, Models: []string{"gp-call"}}})
+	require.Nil(t, displays[7]["gp-call"].Entry, "no synthetic zero or unscaled base price in catalog")
 }
 
 // --- alloc 机器门（spec §8.1） ---
@@ -183,9 +217,8 @@ func TestResolvePricesForGroupHitAllocs(t *testing.T) {
 	require.EqualValues(t, 2, allocs, "命中 2 个 set_* ⇒ 2 分配（实测 %v）", allocs)
 }
 
-// TestResolvePricesForGroupHitAllocsMult：命中规则带 mult_bp → AllocsPerRun ==
-// pricedFields + k（mult 经 setInt64Ptr 对**每个已定价分量**逐分量新指针，随后
-// set_* 再覆盖）。与全局变体命中同口径（§8.1 r3 修订）。
+// TestResolvePricesForGroupHitAllocsMult：命中规则带 mult_bp 时，每个已定价或显式
+// set 的分量只分配一次，不为被同层 set 覆盖的乘积再分配指针。
 func TestResolvePricesForGroupHitAllocsMult(t *testing.T) {
 	fs := gpFake(t)
 	// gp-base 有 3 个已定价分量（in/out/cacheRead）；规则 mult 8000 + setInput。
@@ -207,7 +240,7 @@ func TestResolvePricesForGroupHitAllocsMult(t *testing.T) {
 	allocs := testing.AllocsPerRun(200, func() {
 		_, _ = svc.ResolvePricesForGroup(7, "gp-base", 0, "auto", at)
 	})
-	require.EqualValues(t, 3+1, allocs, "mult 3 个分量 + set_* 1 = 4 分配（实测 %v）", allocs)
+	require.EqualValues(t, 2+1, allocs, "mult 2 个分量 + set_* 1 = 3 分配（实测 %v）", allocs)
 }
 
 // TestResolvePricesForGroupStandaloneAllocs：自立价（全局无 entry）的命中分配
@@ -396,10 +429,10 @@ func TestGroupOverridePrecomputedParity(t *testing.T) {
 //
 //	结构门（**包级 AST**：扫描 internal/service 全部非测试 .go）：任何 Service 方法
 //	  体内的 priceSnapshot.Load() 调用点都必须落在白名单内，且**每个方法恰好 1 次**
-//	  （两个解析入口 + 冷路径 observe 方法；helper 一律 0 次——抽一个自行 Load 的
+//	  （三个解析入口 + 冷路径 observe 方法；helper 一律 0 次——抽一个自行 Load 的
 //	  helper 会让一次解析读两个版本）。旧实现只扫 pricing.go，改 helper 所在文件即
 //	  可绕过；现在包级扫描无文件假设。
-//	语义门：nil 快照 → 两个入口都 false 不 panic；重载后两个入口都读到新版本。
+//	语义门：nil 快照 → 结算与预检均缺价；重载后三个入口都读到新版本。
 func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 	// --- 结构门：包级 AST 统计每方法 Load() 调用次数 ---
 	counts, strayLoads, files := countServicePriceSnapshotLoads(t)
@@ -408,7 +441,7 @@ func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 	// 允许读价格快照的方法白名单（P4 读面 PriceDisplaysByGroup 落地即受同一约束；
 	// 未落地时缺席不算违规，但一旦出现就必须恰好 1 次）。
 	allowed := map[string]bool{
-		"ResolvePrices": true, "ResolvePricesForGroup": true,
+		"ResolvePrices": true, "ResolvePricesForGroup": true, "PrecheckPricesForGroup": true,
 		"ResolvedPricesByModel": true, "PriceModels": true,
 		// PriceDisplaysByGroup 是用户面目录的组感知展示投影（spec §5.4/§10.1：
 		// 单次快照读 + 循环外 now，逐组逐模型投影）。
@@ -421,20 +454,21 @@ func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 		require.True(t, allowed[name], "%s 不得自行 Load 价格快照（一次解析只读一份版本）", name)
 		require.Equal(t, 1, n, "%s 恰好一次快照 Load（多读=可能撕裂版本，少读=未读快照）", name)
 	}
-	// 当前已知的读面 + 两个解析入口必须在包里被扫到（防扫描退化/改名后空心化）。
-	for _, name := range []string{"ResolvePrices", "ResolvePricesForGroup", "ResolvedPricesByModel", "PriceModels", "PriceDisplaysByGroup"} {
+	// 当前已知的读面 + 三个解析入口必须在包里被扫到（防扫描退化/改名后空心化）。
+	for _, name := range []string{"ResolvePrices", "ResolvePricesForGroup", "PrecheckPricesForGroup", "ResolvedPricesByModel", "PriceModels", "PriceDisplaysByGroup"} {
 		require.Contains(t, counts, name, "结构门必须覆盖 %s", name)
 	}
 
-	// --- 语义门：nil 快照两个入口都 false ---
+	// --- 语义门：nil 快照的三个入口都报告缺价 ---
 	bare := New(Deps{Store: newFakeStore(), Invalidate: NopInvalidator{}, EmailCodeStore: testEmailCodes})
 	at := gpAt()
 	_, ok := bare.ResolvePrices("gp-base", 0, "auto", at)
 	require.False(t, ok)
 	_, ok = bare.ResolvePricesForGroup(7, "gp-base", 0, "auto", at)
 	require.False(t, ok)
+	require.Equal(t, domain.PriceMissing, bare.PrecheckPricesForGroup(7, "gp-base", "auto", at, domain.FormatOpenAIChat))
 
-	// --- 语义门：重载后两个入口同时切到新版本（同一次 Store 换四张视图） ---
+	// --- 语义门：重载后三个入口同时切到新版本（同一次 Store 换四张视图） ---
 	fs := gpFake(t)
 	fs.setGroupPriceOverride(&domain.GroupPriceOverride{GroupID: 7, Model: "gp-base",
 		Rules: []*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(1000))}}})
@@ -442,13 +476,16 @@ func TestResolvePricesForGroupReadsOneSnapshotVersion(t *testing.T) {
 	rp, ok := svc.ResolvePricesForGroup(7, "gp-base", 0, "", at)
 	require.True(t, ok)
 	require.Equal(t, int64(1000), *rp.InputPerM)
+	require.Equal(t, domain.PriceMissing, svc.PrecheckPricesForGroup(7, "gp-base", "", at, domain.FormatOpenAIImages))
 
-	// 改基底 + 覆盖后重载：两个入口必须同时看到新版本。
+	// 改基底 + 覆盖后重载：三个入口必须同时看到新版本。
 	fs.priceEntries["gp-base"] = &domain.PriceEntry{Model: "gp-base", Mode: domain.PriceModeToken,
 		InputPerM: new(int64(111)), OutputPerM: new(int64(222)), Source: domain.PricingSourceManual}
 	fs.setGroupPriceOverride(&domain.GroupPriceOverride{GroupID: 7, Model: "gp-base",
-		Rules: []*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(2000))}}})
+		Rules: []*domain.PriceVariant{{Seq: 1, SetInputPerM: new(int64(2000)), SetPricePerImage: new(int64(0))}}})
 	gpReload(t, svc)
+	require.Equal(t, domain.PriceAvailable, svc.PrecheckPricesForGroup(7, "gp-base", "", at, domain.FormatOpenAIImages))
+	require.Equal(t, domain.PriceMissing, svc.PrecheckPricesForGroup(8, "gp-base", "", at, domain.FormatOpenAIImages))
 	base, ok := svc.ResolvePrices("gp-base", 0, "", at)
 	require.True(t, ok)
 	require.Equal(t, int64(111), *base.InputPerM)
@@ -629,7 +666,7 @@ func TestResolvePricesForGroupTimeZone(t *testing.T) {
 	fs := gpFake(t)
 	fs.setGroupPriceOverride(&domain.GroupPriceOverride{GroupID: 7, Model: "gp-base",
 		Rules: []*domain.PriceVariant{
-			{Seq: 1, TimeStart: new("07:00"), TimeEnd: new("09:00"), SetInputPerM: new(int64(777))},
+			{Seq: 1, TimeStart: new("07:00"), TimeEnd: new("09:00"), SetInputPerM: new(int64(777)), SetPricePerImage: new(int64(0))},
 			{Seq: 2, SetInputPerM: new(int64(555))},
 		}})
 	svc := gpSvc(t, fs, loc)
@@ -643,13 +680,20 @@ func TestResolvePricesForGroupTimeZone(t *testing.T) {
 	fs2 := gpFake(t)
 	fs2.setGroupPriceOverride(&domain.GroupPriceOverride{GroupID: 7, Model: "gp-base",
 		Rules: []*domain.PriceVariant{
-			{Seq: 1, TimeStart: new("07:00"), TimeEnd: new("09:00"), SetInputPerM: new(int64(777))},
+			{Seq: 1, TimeStart: new("07:00"), TimeEnd: new("09:00"), SetInputPerM: new(int64(777)), SetPricePerImage: new(int64(0))},
 			{Seq: 2, SetInputPerM: new(int64(555))},
 		}})
 	svc2 := gpSvc(t, fs2, nil)
 	rp, ok = svc2.ResolvePricesForGroup(7, "gp-base", 0, "", at)
 	require.True(t, ok)
 	require.Equal(t, int64(555), *rp.InputPerM)
+	require.Equal(t, domain.PriceMissing, svc2.PrecheckPricesForGroup(7, "gp-base", "", at, domain.FormatOpenAIImages))
+	var status domain.PriceStatus
+	allocs := testing.AllocsPerRun(200, func() {
+		status = svc.PrecheckPricesForGroup(7, "gp-base", "", at, domain.FormatOpenAIImages)
+	})
+	require.Equal(t, domain.PriceAvailable, status, "预检同样按 tzLoc 命中显式免费图片价")
+	require.Zero(t, allocs, "带时段条件的预检也不能为临时价格分配")
 }
 
 // TestResolvePricesForGroupS2FastPathNotAllocIndependence：S2 预计算命中时结果与

@@ -116,13 +116,18 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	p := &Proxy{bill: hooks}
 
 	// --- 预检：覆盖价与自立价 ---
-	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, g1.ID, "ov-token"),
+	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, g1.ID, "ov-token", ""),
 		"g1 有覆盖（基底存在 + 补丁型）⇒ 预检放行")
-	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, g2.ID, "ov-token"),
+	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, g2.ID, "ov-token", ""),
 		"g2 无覆盖 ⇒ 回落全局价放行")
-	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, g1.ID, "override-only"),
+	allocs := testing.AllocsPerRun(100, func() {
+		err = p.precheckPrice(domain.FormatOpenAIChat, g2.ID, "ov-token", "fast")
+	})
+	require.NoError(t, err)
+	require.Zero(t, allocs, "已知 tier 的无覆盖、无变体价格预检仍须 0 分配")
+	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, g1.ID, "override-only", ""),
 		"g1 自立价覆盖可独立成价 ⇒ 预检放行")
-	err = p.precheckPrice(domain.FormatOpenAIChat, g2.ID, "override-only")
+	err = p.precheckPrice(domain.FormatOpenAIChat, g2.ID, "override-only", "")
 	require.ErrorIs(t, err, errNoPrice, "g2 无全局价无覆盖 ⇒ 402 语义不变")
 
 	// --- token 价：g1 覆盖价 × 组倍率；g2 全局价 ---
@@ -142,23 +147,25 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	l1 := &domain.UsageLog{Model: "ov-token", UserID: 1, GroupID: g1.ID,
 		Format: domain.FormatOpenAIChat, InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
 	p.applyBilling(l1)
-	wantRaw := billing.CostFromResolvedCacheTTL(g1RP, 1000000, 1000000, 0, 0, 0)
+	const wantRaw = int64(2e7 + 4e7) // 1M each
 	require.Equal(t, wantRaw, l1.RawCost, "g1 token 计费按覆盖价")
 	require.Equal(t, wantRaw*2, l1.Cost, "g1 组倍率 ×2 施加在覆盖价之上")
 
 	l2 := &domain.UsageLog{Model: "ov-token", UserID: 1, GroupID: g2.ID,
 		Format: domain.FormatOpenAIChat, InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
 	p.applyBilling(l2)
-	wantGlobal := billing.CostFromResolvedCacheTTL(g2RP, 1000000, 1000000, 0, 0, 0)
+	const wantGlobal = int64(1e7 + 2e7)
 	require.Equal(t, wantGlobal, l2.RawCost, "g2 无覆盖 ⇒ 全局价（回归等价）")
 	require.Equal(t, wantGlobal, l2.Cost, "g2 无专属倍率 ×1")
 
 	// --- 工具价：g1 覆盖按次价，g2 内置种子价 ---
-	price, ok := p.toolCallPrice(g1.ID, domain.ToolPriceKeyWebSearch)
-	require.True(t, ok)
+	price, err := p.toolCallPrice(g1.ID, domain.ToolPriceKeyWebSearch)
+	require.NoError(t, err)
+	require.NotNil(t, price)
 	require.Equal(t, int64(700), *price, "g1 工具键覆盖价")
-	price, ok = p.toolCallPrice(g2.ID, domain.ToolPriceKeyWebSearch)
-	require.True(t, ok)
+	price, err = p.toolCallPrice(g2.ID, domain.ToolPriceKeyWebSearch)
+	require.NoError(t, err)
+	require.NotNil(t, price)
 	// g2 读的是模板库启动期种下的 manual 行（EnsureToolCallPriceSeeds），期望值直接
 	// 引常量（数值本身由 domain 的 TestToolPriceDefaultsPinUSD 钉住）：上面的 1000
 	// 覆盖被 litellm 同步守卫（`WHERE source != 'manual'`）整行跳过，写不进种子行。
@@ -202,4 +209,60 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	require.False(t, ok, "g2 无覆盖 ⇒ 402 语义")
 	_, ok = svc.ResolvePrices("override-only", 0, "", at)
 	require.False(t, ok, "成本面无 entry 仍不可解析（覆盖不污染成本面）")
+
+	// 真实快照：全局与组的两层 ×10，再乘结算组倍率 ×2。
+	const unit = domain.MoneyUnitsPerUSD
+	_, err = repos.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{{
+		Model: "wide", Mode: domain.PriceModeToken, InputPerM: new(20 * unit), OutputPerM: new(20 * unit),
+	}})
+	require.NoError(t, err)
+	rules := []*domain.PriceVariant{{Seq: 1, Model: "wide", CtxMin: new(int64(1)), MultBP: new(100000)}}
+	_, err = repos.ReplacePriceVariants(ctx, "wide", rules)
+	require.NoError(t, err)
+	replaceViaTx("wide", nil, rules)
+	require.NoError(t, svc.ReloadPricingCtx(ctx))
+	wide := &domain.UsageLog{Model: "wide", UserID: 1, GroupID: g1.ID,
+		Format: domain.FormatOpenAIChat, InputTokens: 1_000_000, BillingTier: "auto"}
+	p.applyBilling(wide)
+	require.Equal(t, 2000*unit, wide.RawCost)
+	require.Equal(t, 4000*unit, wide.Cost)
+
+	// 同一份真实快照：全局与组各有一条 fast 变体。miss / 单层命中 / 双层命中都不应构造结算价指针。
+	_, err = repos.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{{
+		Model: "priced", Mode: domain.PriceModeToken, InputPerM: new(int64(15000)),
+		OutputPerM: new(int64(30000)), CacheReadPerM: new(int64(20)),
+	}})
+	require.NoError(t, err)
+	tiers := []*domain.PriceVariant{{Seq: 1, Model: "priced", ServiceTier: new("fast"), MultBP: new(15000)}}
+	_, err = repos.ReplacePriceVariants(ctx, "priced", append(tiers, &domain.PriceVariant{
+		Seq: 2, Model: "priced", ServiceTier: new("priority"), SetInputPerM: new(int64(5_000_000_000_000_000_000)),
+	}))
+	require.NoError(t, err)
+	replaceViaTx("priced", nil, append(tiers, &domain.PriceVariant{
+		Seq: 2, Model: "priced", ServiceTier: new("priority"), MultBP: new(20000),
+	}))
+	require.NoError(t, svc.ReloadPricingCtx(ctx))
+	require.NoError(t, p.precheckPrice(domain.FormatOpenAIChat, g2.ID, "priced", "priority"))
+	require.ErrorIs(t, p.precheckPrice(domain.FormatOpenAIChat, g1.ID, "priced", "priority"), errPriceOverflow,
+		"仅在全局和组同时命中 priority 时溢出")
+	for _, tc := range []struct {
+		name  string
+		group int64
+		tier  string
+		want  int64
+	}{
+		{"global miss", g2.ID, "", 15000}, {"group miss", g1.ID, "", 15000},
+		{"global hit", g2.ID, "fast", 22500}, {"group hit", g1.ID, "fast", 33750},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rp, ok := svc.ResolvePricesForGroup(tc.group, "priced", 0, tc.tier, at)
+			require.True(t, ok)
+			require.Equal(t, new(tc.want), rp.InputPerM)
+			allocs := testing.AllocsPerRun(1000, func() {
+				err = p.precheckPrice(domain.FormatOpenAIChat, tc.group, "priced", tc.tier)
+			})
+			require.NoError(t, err)
+			require.Zero(t, allocs)
+		})
+	}
 }

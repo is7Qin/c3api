@@ -20,7 +20,8 @@
 ## 不变量
 
 - **`CostFromResolvedCacheTTL` / `CallCostFromResolved` / `ImageCostFromResolved` 是纯函数**：给定价格快照 + 用量，输出成本。无 DB、无时钟、无全局状态
-  ——这是它们能被单测穷举的前提。**不要**在里面读配置或打日志。
+  ——这是它们能被单测穷举的前提。返回 `(cost, ok)`：`ok=false` 是无法表示的成本，不能当作免费，
+  由调用方记录诊断。**不要**在里面读配置或打日志。
 - **`Balances` 是只读快照**：条目是 `*walletEntry`（两 `atomic.Int64`：`balance` 与
   `credit`）——`Set` 定向刷新只动**余额**分量（原地 `Store` 到 `balance`；`credit` 只在
   `Reload` 写），**不**整表拷贝换指针。读侧走 atomic，零锁。
@@ -65,7 +66,7 @@
   `internal/proxy/forward.go` `applyBilling` 的分支注释——改这里等于改对账口径。
 - **缓存写按 TTL 分价（spec `2026-12-01-cache-ttl-billing`）**：
   `CostFromResolvedCacheTTL(rp, pt, ct, cr, cc5m, cc1h)` 是唯一分价实现（五分量
-  各走自己的价，`clampToken` 防回绕，**全局末次一次取整**——逐分量 half-up 会把
+  各走自己的价，`domain.PriceSum` 宽乘加，**全局末次一次取整**——逐分量 half-up 会把
   0.5+0.5 攒成 2）。**1h 价 nil = 未发布 → 回退 5m 价（收费，不是免费）；非 nil 0 =
   手工显式免费，不触发回退**；两价皆 nil → 该分量 0。旧的无 TTL 包装入口
   （cc1h 恒 0）已在 spec `2026-12-03-cache-ttl-perf` L1 删除，

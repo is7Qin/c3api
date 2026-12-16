@@ -122,7 +122,10 @@ func BenchmarkAnthropicUsageFrameResponse(b *testing.B) {
 		f2.mergeCacheState(&st)
 		f2.mergeToolUse(&tools)
 		cc, cc1h := st.finalize()
-		cost := billing.CostFromResolvedCacheTTL(zzRPHead, 1203, 421, 2048, cc-cc1h, cc1h)
+		cost, ok := billing.CostFromResolvedCacheTTL(zzRPHead, 1203, 421, 2048, cc-cc1h, cc1h)
+		if !ok {
+			b.Fatal("billing cost overflow")
+		}
 		p5, p1 := snapshotCacheWritePrices(zzRPHead, cc, cc1h)
 		zzSink += cost + cc + cc1h + tools.WebSearch + f1.it + f1.cr + f2.ot
 		if p5 != nil {

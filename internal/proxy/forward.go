@@ -358,6 +358,10 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 		return
 	}
 	rp, ok := p.bill.Resolver.ResolvePricesForGroup(l.GroupID, model, l.InputTokens, l.BillingTier, time.Now())
+	if rp.Overflow {
+		p.billingOverflow(l)
+		return
+	}
 	if !ok {
 		p.log.Warn("billing price lookup failed", logx.String("model", model))
 		l.BillingTier = "no_price"
@@ -377,56 +381,69 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 	cc := max(l.CacheCreationTokens, 0)
 	cc1h := min(max(l.CacheCreation1hTokens, 0), cc)
 	l.PriceCacheCreationMillis, l.PriceCacheCreation1hMillis = snapshotCacheWritePrices(rp, cc, cc1h)
-	cost := billing.CostFromResolvedCacheTTL(rp, l.InputTokens, l.OutputTokens, l.CacheReadTokens, cc-cc1h, cc1h)
-	// 按单元分量的三分支计价（spec 2026-11-29 hosted-tool-call-billing §4.5）：
-	// 图片分量（每张价，互斥按张优先）+ 宿主工具分量（三类各自按次价）。
-	// **先模型价、后工具价**（R3.4）：工具价解析在模型解析之后——假价格夹具
-	// 按调用序号 failFrom 锚定，顺序不能反；且仅当有工具计数时才查表（纯 token
-	// 行零额外查表）。
-	var imageComp int64
-	if l.ImageCalls > 0 && rp.PricePerImage != nil {
-		imageComp = billing.ImageCostFromResolved(rp, 0, 0, l.ImageCalls)
+	cost, ok := billing.CostFromResolvedCacheTTL(rp, l.InputTokens, l.OutputTokens, l.CacheReadTokens, cc-cc1h, cc1h)
+	if !ok {
+		p.billingOverflow(l)
+		return
 	}
-	var toolComp int64
-	var webP, fileP, fetchP *int64
-	if l.ToolCalls.Total() > 0 {
-		webP, _ = p.toolCallPrice(l.GroupID, domain.ToolPriceKeyWebSearch)
-		fileP, _ = p.toolCallPrice(l.GroupID, domain.ToolPriceKeyFileSearch)
-		fetchP, _ = p.toolCallPrice(l.GroupID, domain.ToolPriceKeyWebFetch)
-		toolComp = costOf(webP, l.ToolCalls.WebSearch) +
-			costOf(fileP, l.ToolCalls.FileSearch) +
-			costOf(fetchP, l.ToolCalls.WebFetch)
+	// 先模型、后工具。纯 token 行零额外查表。
+	if l.ImageCalls > 0 || l.ToolCalls.Total() > 0 {
+		component, ok := p.callComponent(l, rp.PricePerImage)
+		if !ok || component > math.MaxInt64-cost {
+			p.billingOverflow(l)
+			return
+		}
+		cost += component
 	}
-	component := imageComp + toolComp
-	units := l.ImageCalls + l.ToolCalls.Total()
-	singlePrice, single := singleToolPrice(l.ToolCalls, webP, fileP, fetchP)
-	// 快照五分支（顺序即语义，R4.3）：
-	switch {
-	case units == 0:
-		// 无按单元分量：快照保持 nil（纯 token 行 / 无价模型）
-	case l.ToolCalls.Total() == 0:
-		// 纯图：别名 rp.PricePerImage（nil → NULL）。零分配。
-		l.PricePerCallMillis = rp.PricePerImage
-	case l.ImageCalls == 0 && single:
-		// 纯工具且恰好一类 count>0：该类价格指针（行缺失/错 mode → NULL；0 价 → 0）。
-		l.PricePerCallMillis = singlePrice
-	case component == 0:
-		// 纯工具多类但全部无价 ⇒ NULL（**不伪造 &0**——NULL 表示"无按单元价"，
-		// 0 表示"配置了免费"，二者不可混淆）。Q10/R4.3。
-	default:
-		// 其余（图片+工具混合 / 纯工具多类有价）：生效均价（1 alloc）。
-		avg := (component + units/2) / units
-		l.PricePerCallMillis = &avg
-	}
-	l.Cost = cost + component
 	l.AboveHit = false
-	p.applyMultiplierLog(l, l.Cost)
+	p.applyMultiplierLog(l, cost)
 }
 
-// snapshotSegBudget 混合缓存写均价乘积钳制上界：与 billing.segBudget 同值
-// （(MaxInt64 - 5e5)/8——该预算常量在 billing 包未导出，只能在此同式重写）。
-// 混合均价只乘 2 项再加 cc/2，乘积钳到 ≤ segBudget 后 (raw + cc/2) 不回绕。
-const snapshotSegBudget = (math.MaxInt64 - 500_000) / 8
+// callComponent 文本车道的按单元成本与快照：图片按张、各工具按次。
+// 单类直接别名单价；多类取加权均价；全无价为 NULL，显式免费为 0。
+func (p *Proxy) callComponent(l *domain.UsageLog, imagePrice *int64) (int64, bool) {
+	var sum domain.PriceSum
+	var price *int64
+	var units int64
+	var kinds int
+	add := func(n int64, unit *int64) {
+		if n <= 0 {
+			return
+		}
+		sum.Add(n, unit)
+		units += n
+		kinds++
+		if unit != nil {
+			price = unit
+		}
+	}
+	add(l.ImageCalls, imagePrice)
+	if tools := l.ToolCalls; tools.Total() > 0 {
+		for _, tool := range [...]struct {
+			key string
+			n   int64
+		}{
+			{domain.ToolPriceKeyWebSearch, tools.WebSearch},
+			{domain.ToolPriceKeyFileSearch, tools.FileSearch},
+			{domain.ToolPriceKeyWebFetch, tools.WebFetch},
+		} {
+			unit, err := p.toolCallPrice(l.GroupID, tool.key)
+			if tool.n > 0 && (err != nil || tool.n > math.MaxInt64-units) {
+				return 0, false
+			}
+			add(tool.n, unit)
+		}
+	}
+	if kinds > 1 && price != nil {
+		avg, ok := sum.Round(units)
+		if !ok {
+			return 0, false
+		}
+		price = &avg
+	}
+	l.PricePerCallMillis = price
+	return sum.Round(1)
+}
 
 // snapshotCacheWritePrices 缓存写价格快照（spec 2026-12-01-cache-ttl-billing
 // R3.5/I3；applyBilling 的纯 helper——无 DB/时钟，可单测 + AllocsPerRun）：
@@ -441,7 +458,7 @@ const snapshotSegBudget = (math.MaxInt64 - 500_000) / 8
 //     折后价 + 1h 基础价」，两列不支持逐分量复算 cost——Cost 权威。
 //
 // 两分支对「负价脏数据」的语义差异是**既有契约**、不新增运行时兜底：混合分支的
-// mul 把 `*p <= 0` 一律按 0 计（负价不产生负快照）；纯 5m 分支（cc1h==0 且
+// PriceSum 把 `*p <= 0` 一律按 0 计（负价不产生负快照）；纯 5m 分支（cc1h==0 且
 // cc>0）沿用既有「无价 NULL / 负价原样别名」行为（该列自 BASE 起就是价表指针
 // 别名，spec 要求逐字不变）。现实写路径双重校验 ≥0（service nonNeg + fetch
 // cacheCost），差异只在脏库可见。
@@ -454,22 +471,8 @@ func snapshotCacheWritePrices(rp domain.ResolvedPrices, cc, cc1h int64) (p5, p1 
 		if w5 == nil && w1 == nil {
 			return nil, nil // 无价 ≠ 免费（不伪造 &0）
 		}
-		effective1h := w1
-		if effective1h == nil {
-			effective1h = w5
-		}
-		mul := func(t int64, p *int64) int64 {
-			if p == nil || *p <= 0 {
-				return 0 // nil/0 价分量 0；负价（脏数据）不产生负快照
-			}
-			price := *p
-			if lim := snapshotSegBudget / price; t > lim {
-				t = lim
-			}
-			return t * price
-		}
-		raw := mul(cc-cc1h, w5) + mul(cc1h, effective1h)
-		avg := (raw + cc/2) / cc
+		// 两个非负权重之和恰为 cc > 0，均价必在 [0,max(w5,w1,0)]，不会溢出。
+		avg, _ := billing.CacheWritePriceSum(rp, cc-cc1h, cc1h).Round(cc)
 		return &avg, w1
 	}
 	if cc > 0 {
@@ -490,42 +493,24 @@ func clampToolCounts(t domain.ToolCallCounts) domain.ToolCallCounts {
 	}
 }
 
-// toolCallPrice 解析一个宿主工具价键的按次价（R3.1）：行缺失 / PricePerCall
-// nil / **Mode != call** → (nil,false) ⇒ 该分量 0、快照 NULL。无运行时兜底
-// （与 codex-search 的内联兜底刻意不同：工具价的唯一事实源是价表 manual 种子）。
-//
-// groupID 与模型价同源（l.GroupID）：组可对工具价键配覆盖（spec §4.4.7），按次
-// 判据（mode=call）在覆盖合成结果上继续成立。
-func (p *Proxy) toolCallPrice(groupID int64, key string) (*int64, bool) {
+// toolCallPrice 行缺失、非按次价或无单价返回 nil（分量 0、快照 NULL），无运行时兜底。
+// 单价溢出则显式失败，由调用方决定该工具是否有实际用量。
+func (p *Proxy) toolCallPrice(groupID int64, key string) (*int64, error) {
 	rp, ok := p.bill.Resolver.ResolvePricesForGroup(groupID, key, 0, "", time.Now())
-	if !ok || rp.Mode != domain.PriceModeCall || rp.PricePerCall == nil {
-		return nil, false
+	if rp.Overflow {
+		return nil, errPriceOverflow
 	}
-	return rp.PricePerCall, true
+	if !ok || rp.Mode != domain.PriceModeCall {
+		return nil, nil
+	}
+	return rp.PricePerCall, nil
 }
 
-// costOf 单类工具分量 = 计数 × 单价（纯函数，缺失价/非正计数 → 0）。逐项走
-// billing.CallCostFromResolved（溢出钳制与 /v1/alpha/search 同核，R4.1）。
-func costOf(price *int64, n int64) int64 {
-	if price == nil || n <= 0 {
-		return 0
-	}
-	return billing.CallCostFromResolved(domain.ResolvedPrices{PricePerCall: price}, n)
-}
-
-// singleToolPrice 「恰好一类工具 count>0」→ (该类价格指针, true)；否则 (nil,false)。
-// 纯工具单类的快照别名分支（R4.3 第 3 分支）专用：指针可能为 nil（行缺失），
-// 调用方据此落 NULL。
-func singleToolPrice(t domain.ToolCallCounts, webP, fileP, fetchP *int64) (*int64, bool) {
-	switch {
-	case t.WebSearch > 0 && t.FileSearch == 0 && t.WebFetch == 0:
-		return webP, true
-	case t.FileSearch > 0 && t.WebSearch == 0 && t.WebFetch == 0:
-		return fileP, true
-	case t.WebFetch > 0 && t.WebSearch == 0 && t.FileSearch == 0:
-		return fetchP, true
-	}
-	return nil, false
+// billingOverflow 与缺价一样不扣费；保留用量、可表示的快照和乘前成本，不改交付状态。
+func (p *Proxy) billingOverflow(l *domain.UsageLog) {
+	l.Cost = 0
+	l.BillingTier = "price_overflow"
+	p.log.Warn(errPriceOverflow.msg, logx.String("request_id", l.RequestID))
 }
 
 // applyMultiplierLog 倍率施加单点（spec 2026-08-18 raw_cost 列）：raw 显式传
@@ -538,7 +523,12 @@ func (p *Proxy) applyMultiplierLog(l *domain.UsageLog, raw int64) {
 		l.Cost = 0
 		return
 	}
-	l.Cost = applyMultiplier(raw, p.bill.Balances.EffectiveMultiplier(l.UserID, l.GroupID))
+	cost, ok := applyMultiplier(raw, p.bill.Balances.EffectiveMultiplier(l.UserID, l.GroupID))
+	if !ok {
+		p.billingOverflow(l)
+		return
+	}
+	l.Cost = cost
 }
 
 // applyImageBilling 生图计费（统一 PriceEntry image 分量）。
@@ -560,7 +550,11 @@ func (p *Proxy) applyImageBilling(l *domain.UsageLog) {
 		return
 	}
 	rp, ok := p.bill.Resolver.ResolvePricesForGroup(l.GroupID, model, l.InputTokens, l.BillingTier, time.Now())
-	if !ok || (rp.ImgInTokPerM == nil && rp.ImgOutTokPerM == nil && rp.PricePerImage == nil) {
+	if rp.Overflow {
+		p.billingOverflow(l)
+		return
+	}
+	if !ok || !rp.HasImagePrice() {
 		p.log.Warn("billing image price lookup failed", logx.String("model", model))
 		l.BillingTier = "no_price"
 		return
@@ -568,7 +562,11 @@ func (p *Proxy) applyImageBilling(l *domain.UsageLog) {
 	if l.ImageCalls > 0 && rp.PricePerImage != nil {
 		l.PricePerCallMillis = rp.PricePerImage
 	}
-	cost := billing.ImageCostFromResolved(rp, l.InputTokens, l.OutputTokens, l.ImageCalls)
+	cost, ok := billing.ImageCostFromResolved(rp, l.InputTokens, l.OutputTokens, l.ImageCalls)
+	if !ok {
+		p.billingOverflow(l)
+		return
+	}
 	p.applyMultiplierLog(l, cost)
 }
 
@@ -585,6 +583,10 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 	}
 	model := domain.CodexSearchModel
 	rp, ok := p.bill.Resolver.ResolvePricesForGroup(l.GroupID, model, 0, "", time.Now())
+	if rp.Overflow {
+		p.billingOverflow(l)
+		return
+	}
 	if !ok || rp.PricePerCall == nil {
 		// codex-search 查无价 → 默认按次价兜底（$0.01/次，契约同旧快照兜底）
 		v := domain.DefaultCodexSearchPricePerCall
@@ -593,7 +595,12 @@ func (p *Proxy) applyFunctionBilling(l *domain.UsageLog) {
 	if l.CallCount > 0 {
 		l.PricePerCallMillis = rp.PricePerCall
 	}
-	p.applyMultiplierLog(l, billing.CallCostFromResolved(rp, l.CallCount))
+	cost, ok := billing.CallCostFromResolved(rp, l.CallCount)
+	if !ok {
+		p.billingOverflow(l)
+		return
+	}
+	p.applyMultiplierLog(l, cost)
 }
 
 // buildLog 组装 UsageLog（record 与 finish 共用）。语义（mapping-mode

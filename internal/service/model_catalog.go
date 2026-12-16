@@ -107,9 +107,13 @@ func (s *Service) PriceDisplaysByGroup(groups []PriceDisplayGroup) map[int64]map
 					// 无条件规则恒命中：委托解析核（variants=nil + 单条无条件规则），
 					// 不重写第二套 mult/set 算术。mode 忽略（有基底时 Mode 不进内核），
 					// 与计费/读面同一不变量（§4.4.8）。
-					rp, _ := domain.ResolveEntryPricesForGroup(base, nil,
+					rp, ok := domain.ResolveEntryPricesForGroup(base, nil,
 						&domain.GroupPriceOverride{Rules: []*domain.PriceVariant{u}}, "", 0, now)
-					entry = projectPriceEntry(base, rp)
+					if ok {
+						entry = projectPriceEntry(base, rp)
+					} else {
+						entry = nil // 覆盖价溢出：不展示错误的零价或未覆盖的基底价。
+					}
 				}
 				variants := stored
 				if ov != nil {
