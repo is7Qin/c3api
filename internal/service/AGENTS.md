@@ -305,30 +305,47 @@
 
 ## 最近变更
 
-- 2026-12（`subscription-contract` 0024，契约步的业务清理，spec §1.1 / C24-8）：三条
-  生产行为改动，全部为了让 `orders` 的两条**部分唯一**在真实数据上可满足——
+- 2026-12（`subscription-contract` 0024，契约步的业务清理，spec §1.1 / C24-8 / 复核 F1·L8）：
+  三条生产行为改动，全部为了让 `orders` 的两条**部分唯一**在真实数据上可满足——
   1. **checkout 关旧未决订阅单**：`CancelAbandonedPurchasePendings` 的单条 SQL 变成
      数据修改 CTE（判定 + 取消订阅行 + 关掉那张过期单），service 侧代码不变。不关那张
      过期单的话，`orders_one_pending_subscription_per_user` 会挡住紧接着的 checkout 新单
      ⇒ 用户永久 409。PG：`TestSubscriptionContractCleanup_PG` 的 checkout 子用例。
+     **复核轮 F1 补的第三个洞**：订阅早已 `canceled`/`expired`（吊销、到期、旧版本的弃单
+     清理）时，它名下的 pending 单不会被「本语句刚取消的行」覆盖到，同样占名额 ⇒ 第三条
+     CTE（`stale`）把该用户名下「挂在终态订阅上」与 `subscription_id IS NULL` 的孤儿未决单
+     一起关掉；`active`/`grace`/`pending` 订阅名下的单**不动**（那是用户正在付的钱）。
+     PG 双向判据：`TestSubscriptionContractCleanup_PG` 的「canceled 遗留单 ⇒ checkout 成功、
+     旧单 closed」与「active/grace ⇒ 仍 409、单不动」；fake 镜像见
+     `TestSubscriptionOrderCleanupFakeMirror`。**迟到付款口径**：被关掉的单若仍收到成功
+     回调，走既有「已关单收到成功通知」分支（`fail_reason='closed'`）——不建周期、不发
+     授信、**不写账务行**，钱留在渠道侧等人工退款；`closed` 永不进
+     `Σ orders(kind='subscription', status='paid').credit_milli` 的现金流快照。
   2. **吊销/终止关全槽**：`RevokeSubscription` 现在调
      `ClosePendingSubscriptionOrders(subID, -1, -1)`（`-1` = 全槽哨兵，签名不变），
      `terminateSkippedSlotTx` 与 `expireOne` 也从「按槽」改成全槽——终态订阅的任何未决单
      都不可能再被发放，按槽关单会让别的槽（续费槽的余额不足单、升级段历史单）永远挂在
      用户列表里。`terminateSkippedSlotTx` 的 `slot` 形参因此删除（五个调用点同步）。
      **锁序**：吊销把这条关单放在 `GetSubscriptionForUpdate` **之前**（与付款回调
-     `CompleteOrder` 的「先订单后订阅」同向，消掉 ABBA）；其余终止路径必须先读订阅，
-     仍是「订阅 → 订单」，靠 `withSubscriptionWriteRetry` 的 40P01 有界重试兜底。
-  3. **sweep 遇槽级唯一 ⇒ Warn 不失败**：`renewWithBalanceTx` 建续费单的 23505 打成
+     `CompleteOrder` 的「先订单后订阅」同向）；其余终止路径必须先读订阅，仍是「订阅 →
+     订单」，两条方向之间仍是 ABBA，靠 `withSubscriptionWriteRetry` 的 40P01 有界重试
+     兜底（登记在 `internal/repository/AGENTS.md`）。
+  3. **sweep 遇槽级唯一 ⇒ Warn 不失败**：`renewWithBalanceTx` 建续费单的 **23505** 打成
      哨兵 `errPendingSlotConflict`（事务仍必须回滚——PG 在语句报错后不能再 COMMIT），
      `renewOne` 在**事务外**翻成 `Warn(reason=pending_slot_conflict)` + `sweepRenewNone`：
      不计 `Failures`、不污染 `/ops` 的 `last_error`、不计 money 错（一行都没写）、
      也不关别人的单（别人的未决单是别人的付款授权）。改动对应
      `internal/service/subscription_sweep_pg_test.go` 的同槽子用例（0024 之前的
      「2 张 pending」语义已不可能：DB 拒绝同槽第二张 pending），并新增 warn 日志断言。
-- - 2026-12（`subscription-sweep` E2，同类残留收口「两条 lag 终止的权益回收」）：
+     **复核轮 L8**：判定用 `repository.IsUniqueViolation`（SQLSTATE 23505），**不是**
+     `errors.Is(err, ErrConflict)`——仓储把 23505 与 23503 都归一成 `ErrConflict`，外键
+     竞态若被误标成 `pending_slot_conflict` 就会被吞成 Warn、`/ops` 永远绿。判据单测
+     `TestPendingSlotConflictClassification` + `TestIsUniqueViolation`。
+     **backlog（未做）**：`Stats()` 没有「本轮跳过几次预期冲突」的计数键（新增统计键要同步
+     openapi + 两份 locales + `DYNAMIC_SENTINELS`，属另一个切片）；当前唯一信号是日志。
+- 2026-12（`subscription-sweep` E2，同类残留收口「两条 lag 终止的权益回收」）：
   `activationLagTx` / `renewalLagTx` 从 `UpdateSubscriptionStatus(expired)` 改为走
-  **`terminateSkippedSlotTx`**（`canceled_at` + `status='canceled'` 成对写 + 关同槽未决单；
+  **`terminateSkippedSlotTx`**（`canceled_at` + `status='canceled'` 成对写 + 关全槽未决单；
   `renewalLagTx` 因此多一个 `now` 形参）。为什么：lag 只保证「整期已过」，而
   `grace_days` 与周期长度是两个独立条款 ⇒ `period_end <= now < period_end + grace`
   （A 的迟到首期、B 的 `grace_days > period` 短周期套餐）时只写 `expired` 的行派生仍是
@@ -355,7 +372,7 @@
   事件 ④付款回调不复活），变异验证：改回 `UpdateSubscriptionStatus(expired)` ⇒
   ①（派生仍是 `grace`）与 ④（回调把 status 写回 `grace`）红。
 - 2026-12（`subscription-sweep` E2，整支评审 L1/L2）：新增「折算不足 ⇒ **终止**」与
-  「终止 ⇒ **关闭同槽未决续费单**」两条钱/UX 收口（详见上文 sweep 节）：
+  「终止 ⇒ **关闭该订阅全槽的未决续费单**」（0024 起为全槽；详见上文 sweep 节）两条钱/UX 收口：
   `issueRenewalTx` 的 skipped 分支（以及动作 A 的 admin 免单 skipped 分支）改调
   `terminateSkippedSlotTx` 并把结局映射为 `sweepRenewExpired` / `sweepActivateExpired`；
   四条终止路径（C / B-lag / proration / A-lag）在落 expired 后调
@@ -704,7 +721,7 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `renewal_failed` + F2 的 `expired` 恰好一条）/ E2-5 整周期滞后 / E2-6 到期与宽限用尽
   （含 `unused_amount` 快照）/ E2-7 弃单 / E2-8 并发（双 worker / **先 sweep 后付款** /
   **先付款后 sweep** / 真并发「白名单错误 + 不变式」三段）/ **L9-1 已付单折算 <1% 终止
-  且两轮不放大** / **L9-2 四条终止路径关同槽 pending 单 + 付款回调 fail+closed** /
+  且两轮不放大** / **L9-2 四条终止路径关 pending 单（0024 起全槽）+ 付款回调 fail+closed** /
   **权益回收：折算不足终止**（`TestSweepProratedTerminalReclaimsEntitlement_PG`）与
   **两条 lag 终止**（`TestSweepLagTerminalReclaimsEntitlement_PG`，A/B 各一套夹具：
   `period_end <= now < period_end + grace` 的窗口内 ⇒ 两列成对 / 派生 canceled 不授予 /

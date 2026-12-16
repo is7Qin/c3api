@@ -361,15 +361,18 @@
 
 ## 最近变更
 
-- 2026-12（`subscription-contract` 0024，spec §1.1）：`CancelAbandonedPurchasePendings`
-  改数据修改 CTE（判定 + 取消订阅行 + **关掉那张过期单**）；`ClosePendingSubscriptionOrders`
-  支持 `-1` 全槽哨兵，终止路径（吊销/到期/折算不足）全部改用全槽；`orders` 两条部分唯一
-  与一条部分索引落地。见上文「订阅制」与「sweep 候选集与指标」两节。
+- 2026-12（`subscription-contract` 0024，spec §1.1 + 复核轮 F1/L1/L6/L8）：
+  `CancelAbandonedPurchasePendings` 改数据修改 CTE（判定 + 取消订阅行 + **关掉那张过期单**
+  + **关掉挂在终态订阅上/无订阅的孤儿未决单**）；`ClosePendingSubscriptionOrders` 支持
+  `-1` 全槽哨兵（接口注释写明语义，service 侧 fake 同步镜像），终止路径（吊销/到期/折算
+  不足）全部改用全槽；`orders` 两条部分唯一与一条部分索引落地；23505 与 23503 的区分
+  由 `IsUniqueViolation` 提供（`subscriptionWriteErr` 归一化时保留原始错误链）。
+  见上文「订阅制」与「sweep 候选集与指标」两节。
 - 2026-12（`subscription-sweep` E2，整支评审 L1/L2）：新增
   `ClosePendingSubscriptionOrders`（进 `SubscriptionTxStore`，见上文 sweep 节）——
-  `sweep` 的终止收口把同槽未决续费单置 `closed`（条件迁移、不写 `fail_reason`、
-  `closed` 是终态）。锁序残留一节补上这条 UPDATE 与 `MarkOrderPaidNoCode` 同属
-  S→O 逆序（已由 `withSubscriptionWriteRetry` 兜住）。
+  `sweep` 的终止收口把该订阅的未决续费单置 `closed`（0024 起**全槽**；条件迁移、
+  不写 `fail_reason`、`closed` 是终态）。锁序残留一节补上这条 UPDATE 与
+  `MarkOrderPaidNoCode` 同属 S→O 逆序（已由 `withSubscriptionWriteRetry` 兜住）。
 - 2026-12（`subscription-entitlement` E1）：`KeyRepo.LoadKeys` 的组资格折叠加**第三条**
   批量查询 `loadSubscriptionEntitlementRowsSQL`（`group_entitlement_sql.go`）+ 装载期
   状态派生（`domain.EffectiveSubscriptionStatus`）+ 授予面判定
@@ -634,13 +637,25 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   o.kind='subscription' AND o.status='pending' AND o.user_id=s.user_id AND
   o.expires_at > now()) RETURNING id), closed AS (UPDATE orders SET status='closed'
   WHERE kind='subscription' AND status='pending' AND subscription_id IN (SELECT id FROM
-  abandoned)) SELECT id FROM abandoned`——判定与迁移同语句（spec §1.1），
+  abandoned)), stale AS (UPDATE orders SET status='closed' WHERE user_id=$1 AND
+  kind='subscription' AND status='pending' AND (subscription_id IS NULL OR EXISTS
+  (SELECT 1 FROM subscriptions s WHERE s.id=o.subscription_id AND s.status IN
+  ('canceled','expired')))) SELECT id FROM abandoned`——判定与迁移同语句（spec §1.1），
   `status`/`canceled_at` 成对写（理由同 `SetCanceledAt`），`o.user_id` 让子查询命中
   `orders (user_id, id)` 索引并排除错绑订单。**第二半（`closed`）是 0024 的必需件**：
   被取消的订阅名下必然挂着一张**已过期**的 pending 单，不关掉它就会撞
-  `orders_one_pending_subscription_per_user`，用户再也下不了单。数据修改 CTE 在 PG 里
-  一定执行完（不因未被外层引用而跳过），两半共享同一语句快照 ⇒ 无「清了订阅没关单」的
-  中间态。被取消的 id 由 service 在同一事务里补 `checkout_abandoned` 事件。
+  `orders_one_pending_subscription_per_user`，用户再也下不了单。**第三半（`stale`，
+  0024 复核轮 F1）** 覆盖第二半够不到的那一类：订阅**早已** `canceled`/`expired`
+  （吊销、到期、旧版本的弃单清理），名下那张 pending 单同样占名额 ⇒ 该用户下一次
+  checkout 在 ④d 撞 23505、永久 409。谓词只认存储列 `status IN ('canceled','expired')`
+  与孤儿（`subscription_id IS NULL`）：`pending` 是当前这次 checkout 的单，
+  `active`/`grace` 是仍在授予的订阅、其未决单是用户正在付的钱（派生式 expired 的行由
+  sweep 的终态收口负责）。两条 orders UPDATE 的谓词**不相交**（`closed` 只碰本语句刚
+  取消的 `pending` 订阅，`stale` 只碰快照里的终态订阅）——PG 不承诺「同语句两次更新同一行」
+  的结果，不相交是正确性前提。数据修改 CTE 在 PG 里一定执行完（不因未被外层引用而跳过），
+  各半共享同一语句快照 ⇒ 无「清了订阅没关单」的中间态。返回值只有被取消的订阅 id
+  （service 据此补 `checkout_abandoned` 事件；`stale` 关掉的单没有事件——它不是订阅状态
+  迁移）。
 - **`InsertCycle` 返回 `(id, inserted)`**：`ON CONFLICT (subscription_id, cycle_index, segment)
   DO NOTHING RETURNING id` 的 0 行是**正常路径**（该槽已发放），不是错误。
 - **`SetCycleSettled` 是收口的唯一写**：`WHERE id=$1 AND settled_at IS NULL RETURNING …`；0 行 ⇒
@@ -707,7 +722,7 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   `withSubscriptionWriteRetry`（sweep 的 `subTx` 也走它）的 40P01 有界重试兜底。
   三条语义要点：
   - **不按用户过滤**（与 `ListPaidOrdersForSlot` 同向、与 `GetPendingOrderForSlot` 反向）：
-    终止是订阅级事实，同槽里任何人的未决单都不该再被支付；
+    终止是订阅级事实，该订阅**任何槽**里、任何人的未决单都不该再被支付；
   - `status='pending'` 是条件迁移 ⇒ 命中 0 行不是错误（已被付款回调置 paid 的单**不得**
     被关闭：钱已收，归人工）；
   - 只改 `status`，**不写** `fail_reason`——那是通知失败面的字段（付款回调对 closed 单走
@@ -750,15 +765,24 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   它与履约分支同形——`repository.go` 的 `SubscriptionTxStore` 注释里登记的是
   「履约是唯一例外」，sweep 加入后应理解为**三处**（履约 / 升级 / sweep），
   全部遵守「先拿订阅行、之后不再反向重取既有行」的同一条约束。
-- **已接受的锁序残留（S→O 逆序）**：sweep 持订阅行锁时更新 `orders`
-  （`MarkOrderPaidNoCode` 与终止收口的 `ClosePendingSubscriptionOrders`），与履约分支的
-  「锁订单 → 锁订阅」构成 `(orders, subscriptions)` ABBA ⇒ 偶发 40P01。处置是
-  `withSubscriptionWriteRetry`（40P01/55P03，总尝试 3 次）+ 下一 tick 重试（所有动作
-  幂等）；**不**为此改锁序（那会与履约的既有形态冲突）。
-  0024 的 orders 部分唯一落地后，同槽双 pending 单的窗口也随之关闭。
-  **吊销**（`RevokeSubscription`）刻意把 `ClosePendingSubscriptionOrders` 放在
-  `GetSubscriptionForUpdate` **之前**（与履约分支的「锁订单 → 锁订阅」同向）⇒ 这条路径
-  不参与上面的 ABBA；仍是「订阅 → 订单」的是 sweep 的终止路径（必须先读订阅）。
+- **已接受的锁序残留（thread 之间的 `orders ↔ subscriptions` 双向）**：这个环有四个
+  来源，必须全部登记（评审 B 的 L7）——处置统一是 `withSubscriptionWriteRetry`
+  （40P01/55P03，总尝试 3 次）+ 下一 tick / 下一次请求重试（所有动作幂等），
+  **不**为此改任何一条路径的锁序（那会与履约的既有形态冲突）：
+  1. **履约 / 收款**（`CompleteOrder`）：`LockOrderByOutTradeNo` → `GetSubscriptionForUpdate`
+     ⇒ `(orders, subscriptions)`；
+  2. **sweep 的终止收口**：持订阅行锁时 `MarkOrderPaidNoCode` /
+     `ClosePendingSubscriptionOrders`（全槽）更新 `orders` ⇒ `(subscriptions, orders)`；
+  3. **checkout 的 ④a 清理**（`CancelAbandonedPurchasePendings`）：同一条语句先
+     `UPDATE subscriptions` 再 `UPDATE orders`（数据修改 CTE 的书写序；PG 不承诺 DML CTE
+     的执行顺序，所以这里登记的是**逻辑方向**）⇒ `(subscriptions, orders)`；
+  4. **吊销**（`RevokeSubscription`）：刻意把 `ClosePendingSubscriptionOrders` 放在
+     `GetSubscriptionForUpdate` **之前**（与履约同向）⇒ `(orders, subscriptions)`。
+  成环的是 **1↔2、1↔3、4↔2、4↔3**（1 与 4 同向、2 与 3 同向，彼此不成环）。所以
+  「先订阅后订单」的三条路径（sweep 终止 / checkout 清理 / 升级）与「先订单后订阅」的
+  两条（履约 / 吊销）两两之间都可能偶发 40P01——这正是本仓接受这个残留的理由：改任何
+  一方都会把环挪到另一对上。0024 的 orders 部分唯一落地后，同槽双 pending 单的窗口
+  也随之关闭（`orders_one_pending_segment` 兜住 2 与 3 的重复建单）。
 - **PG 用例**：`subscription_pg_test.go` 的 `TestSweep*Candidates_PG`（四条候选谓词与
   排序）/ `TestSweepMetrics_PG`（四条指标口径 + `wallet_credit_age_seconds` 耗时）/
   `TestSweepMetricsEmpty_PG`（空库返回 0 而不是 NULL）；关单口的语义（不按用户过滤、

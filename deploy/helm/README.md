@@ -124,14 +124,15 @@ constraints: it serves a head-23 database normally), while **`DBContract` moves
 
 | binary \ database | head 23, contract 23 | head 24, contract 24 |
 |---|---|---|
-| old binary (contract 23) | serves | **readonly** after restart |
-| new binary (contract 24) | **serves** (expand-only WARN) | serves |
+| old binary (contract 13) | serves | **readonly** after restart |
+| new binary (contract 24) | **serves** (plain serve: `db_contract(23) < binary_contract(24)`) | serves |
 
 So the window is the same shape as the `0011` step below — scale the old
 replicas to 0, run the contract by hand with the **new** image, then
 `helm upgrade` — but the *reason* is different: not "the old pod would read a
 dropped column" but "a restarted old pod is judged readonly by
-`db_contract(24) > binary_contract(23)`".
+`db_contract(24) > binary_contract(13)`" (the previous release's binary derives
+its `BinaryContract` from its highest contract migration, `0013`).
 
 **Clean the duplicate pending orders first.** Creating the two partial uniques
 fails with `23505` + `DETAIL: Key (…) is duplicated` if the database already
@@ -140,10 +141,25 @@ migration is a single transaction, so it rolls back and the database stays at
 23. The operator-only cleanup statements (close the older rows, keep the newest
 — rows are never deleted) are in the header of
 `internal/db/migrate/migrations/0024_subscription_contract.up.sql` and in
-`internal/db/migrate/AGENTS.md`. The application side is already tightened in
-the same release (checkout closes the previous pending order, revocation closes
-every pending order of the subscription, the sweep treats the new unique as an
-expected `Warn`), so the cleanup is a **one-time historical** step.
+`internal/db/migrate/AGENTS.md`. They **must all three run before the migration**:
+(a) closes the extra pending order per user, (b) the extra pending order per
+(subscription, cycle, segment), and (c) every pending order left on a
+**terminal** subscription (`canceled` / `expired`) or with no subscription at
+all — those can never be fulfilled again and only occupy the new
+one-pending-order-per-user slot, which would leave the affected users with a
+permanent `409` checkout until the application cleans them up lazily. The
+application side is already tightened in the same release (checkout closes the
+previous pending order **and** the ones hanging on terminal subscriptions,
+revocation closes every pending order of the subscription, the sweep treats the
+new unique as an expected `Warn`), so the cleanup is a **one-time historical**
+step.
+
+A closed order that the user still pays gets the existing "success callback for
+a closed order" treatment: `fail_reason='closed'`, no cycle, no credit and **no
+ledger row** (the money stays at the payment provider and needs a manual
+refund). A `closed` order never enters the `Σ paid.credit_milli` cash-flow
+snapshot, so the reconciliation figure is "we never booked it", not "we booked
+it and delivered nothing".
 
 The Job still never passes `-allow-contract`, so a plain `-migrate up` against
 an empty database is refused (that includes brand-new installations: run the
@@ -216,8 +232,9 @@ rather than assuming silence means a stuck lock.
 
 **Prefer a forward fix or restore a verified backup**, especially after money,
 organization or subscription writes. `-migrate down -allow-destructive` removes
-**one** applied version. There is no `down -target`. From 0023 it reaches only
-0022; from 0021 it reaches only 0020. **Neither permits starting a head-15 image.**
+**one** applied version. There is no `down -target`. From 0024 it reaches only
+0023, from 0023 only 0022, and from 0021 only 0020. **None of them permits
+starting a head-15 image.**
 
 Before considering a step, check `-migrate status` with the current image, read
 that version's `ROLLBACK DROPS` and prerequisites, drain work, stop all replicas
@@ -225,6 +242,14 @@ and other writers, and verify a restorable backup including the ledger. `down`
 does not check Redis. Check the applied head again after the step; a successful
 exit is not proof that the intended image can serve. In particular:
 
+- **0024 → 0023** drops the two partial uniques and the slot index on `orders`
+  and restores `temp_balances → users` to `ON DELETE NO ACTION`. No row, table
+  or column changes, so no data is lost — but the database stops enforcing
+  "one pending subscription order per user" (the application-side cleanup still
+  closes the previous one) and deleting a user can fail again with `23503`
+  while credit rows exist. The current image keeps serving (head 23 is still at
+  `RequiredVersion`), and a later re-run of the contract meets the same
+  duplicate-row preconditions.
 - **0023 → 0022** drops subscription history and the subscription fields on
   orders. Export active subscriptions, plans, cycles and events first. The
   current image will start read-only on 0022.

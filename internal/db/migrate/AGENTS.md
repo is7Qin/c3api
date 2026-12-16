@@ -146,7 +146,7 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
      那一版二进制更不可能被将来的代码救。所以控制点是发布/回滚顺序本身
      （`deploy/helm/README.md` 的 Rollback prohibition + 本节），不是运行期检查。
      处置：停机并确认实际水位，优先向前修复或从已核验备份恢复。`down` 一次只退一版
-     （23→22、21→20 均未撤销 0016），禁止据此启动 15 的镜像。只有核实账本已到 15 且
+     （24→23、23→22、21→20 均未撤销 0016），禁止据此启动 15 的镜像。只有核实账本已到 15 且
      数据为旧单位，才可用对应旧镜像。
   8. **down** 同表同列 `/10000`：整数截断是**声明过的**损失（`ROLLBACK DROPS:` 行写明），
      只用于回滚到旧二进制且同样要求停机；执行前在同一事务内先锁 `keys`，若存在
@@ -352,12 +352,16 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   **执行是一次性人工步骤**（不进 helm Job）：缩旧副本到 0 → 新镜像
   `-migrate up -allow-contract` → `helm upgrade`；裸 `-migrate up` 会被 contract 闸门
   拒绝并且**发生在任何写入之前**。`RequiredVersion` **仍是 23**（只收紧约束、不加
-  列/表：新二进制在 head=23 的库上照常 serve），`DBContract` 从 13 **前进到 24**
-  （旧二进制在 24 库上重启后 readonly；非对称只朝一个方向，见 `deploy/helm/README.md`）。
+  列/表：新二进制在 head=23 的库上照常 serve，`db_contract(23) < binary_contract(24)`
+  ⇒ **静默** serve，连 expand-only WARN 都不打），`DBContract` 从 13 **前进到 24**
+  （**旧**二进制的 `BinaryContract` 停在 0013 = **13**，它在 24 库上重启后
+  `db_contract(24) > binary_contract(13)` ⇒ readonly；非对称只朝一个方向，见
+  `deploy/helm/README.md`）。
   `needsZeroInstances()` 仍 `{16}`——停机清单里的版本必须是 **expand** 阶段
   （`decide_test.go` 的判据），contract 的闸门是 `-allow-contract`，不是停机。
-  **前置清理 SQL 写在 up 文件头**（运维执行，迁移正文刻意不做 preflight）：
-  一人多张未决订阅单、同槽多张未决单各一条 `UPDATE orders SET status='closed'`
+  **前置清理 SQL 写在 up 文件头**（**升级前必须执行**，迁移正文刻意不做 preflight）：
+  一人多张未决订阅单、同槽多张未决单、**挂在终态订阅上/无订阅的孤儿未决单**各一条
+  `UPDATE orders SET status='closed'`
   （保留最新一张，**不删行**——订单是财务事实）；不清理则 up 以 **23505 +
   `DETAIL: Key (…) is duplicated`** 失败、整条事务回滚、库仍停在 23。
   **锁窗口**：`DROP/ADD CONSTRAINT FOREIGN KEY` 在 `temp_balances` 上取 AccessExclusive
@@ -368,10 +372,16 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   **新迁移**里。**down** = 先拆三条索引、再把外键动作改回 `NO ACTION`（同名约束
   `DROP` + `ADD`，不重建列 ⇒ attnum/indkey 不漂移）⇒ catalog **逐字节**回到 at0023。
   **业务侧已同步收口**（否则唯一索引在真实数据上就是「用户永久 409」）：checkout 用
-  `CancelAbandonedPurchasePendings` 的单条 CTE 关掉旧未决订阅单**与它的过期单**、吊销/
+  `CancelAbandonedPurchasePendings` 的单条三 CTE 语句关掉旧未决订阅单**与它的过期单**、
+  **以及该用户名下挂在终态订阅（canceled/expired）上/无订阅的孤儿未决单**、吊销/
   终止按**全槽**关单（`ClosePendingSubscriptionOrders(…, -1, -1)`）、sweep 把
   `CreateSubscriptionOrder` 的 23505 当可预期失败 `Warn` 掉（不计 `Failures`、不计
-  money 错）。细节在 `internal/repository/AGENTS.md` 与 `internal/service/AGENTS.md`。
+  money 错；外键 23503 与其它 conflict **不**误标成该 Warn，仍计 `Failures`）。
+  细节在 `internal/repository/AGENTS.md` 与 `internal/service/AGENTS.md`。
+  **弃单的迟到付款口径**：被关掉（`closed`）的单若仍收到成功回调，走既有
+  「已关单收到成功通知」分支（`fail_reason='closed'`）——**不建周期、不发授信、不写
+  余额流水/账务行**，钱留在渠道侧等人工退款；`closed` 永不进
+  `Σ orders(kind='subscription', status='paid').credit_milli` 的现金流快照。
 - **`RequiredVersion` 已抬到 23**（0016 改了既有金额数据的**语义**——本二进制按 1e-9
   解读全部金额列，head<16 的库上读出来是 1/10000，资损级错误必须拦在启动门而不是运行期
   换算兜底；0017–0021 的组织面五条同样是请求路径/启动装配期真的读写的连续 expand；0022
