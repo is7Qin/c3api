@@ -121,7 +121,7 @@
   {generate, stream, countTokens}`（第三值只由 `handleGeminiCountTokens` 写，常量
   `geminiActionCountTokens`；`geminiAction(stream bool)` 仍只映射前两值）+ `gemini_alt_sse`
   + `gemini_lane` + `gemini_drop`（`gemini_drop ∈ {count_tokens_unsupported}`——值域单值、
-  固定字面（常量 `geminiCountTokensUnsupportedKey`），**两条 fail-closed 入口各写一次**：
+  固定字面（常量 `geminiCountTokensDropValue`），**两条 fail-closed 入口各写一次**：
   唯一出口 `geminiCountTokensFailClosed`（计数 + 一行日志 + 404 信封同处），
   spec §14-E11 裁决）。**禁止**新增 `geminiCaller`/`geminiSink`/第二份
   字段映射或用例计算（历史禁令保留：唯一实现只在上面这几处；`geminiNativeCaller`
@@ -135,12 +135,12 @@
   `normalizeGeminiAuth` → `guardPipeline`（**准入面与转发请求完全一致**：鉴权/组资格/配额/余额/
   两级并发/限流——它打真上游，不许成为免费滥用面）→ 读体 → **只做** JSON 合法性与重复
   顶层键硬门（`readGeminiBody`，**不注入 model**：`CountTokensRequest` 无该字段）
-  → `selectWithPlan(FormatGemini)` → `failoverLoopWithPlan(..., attemptState{format:
+  → `selectWithPlan(FormatGemini, RequireGeminiAction=true)` → `failoverLoopWithPlan(..., attemptState{format:
   domain.FormatGemini}, &geminiCountTokensAttempt{p}, &geminiCountTokensSink{}, false)`。
   **`attemptState.format` 必须带**（gemini 信封完全靠它分派，零值 = chat 形状；search 的
   `attemptState{}` 先例不可照搬）；**`precheck=false`**（零用量 ⇒ 不做价格预检）。
   跳内（`geminiCountTokensAttempt.call`）：
-  `domain.UpstreamPathExpandsAction` 判定**逐跳**能力 → `credentialFor` + `p.rawJSON(...,
+  `credentialFor` + `p.rawJSON(...,
   "x-goog-api-key", ...)`（凭据与 `{api_key}` 装饰**每跳重算**）→ 200 直接写出
   （`application/json`，字节原样）。
   **三个与其它格式不同的例外**（都只在这两处）：① 上游 4xx **原样透传**——由
@@ -151,8 +151,7 @@
   network ⇒ 客户端丢 504、健康账号被误冷却）。**429/5xx 可重试**，耗尽面走
   `writeUpstreamMessage` / `writeExhaustedBody` / `writeExhaustedGeneric` ⇒ google 信封 +
   规则表裁定后的状态码（seed-5xx 归一 502、seed-429 透 429，与 chat 同一套规则）。
-  **新写点**：每跳失败落一行 `attempt_logs`（`format=gemini`）、终止跳与耗尽各落
-  `err_logs`——今日 countTokens 失败是零记录，这是本切片的观测增量。
+  每次交骨架分类的失败落一行 `attempt_logs`（`format=gemini`），终止或耗尽落 `err_logs`。
   **零 usage、零计费、零 `usage_logs`**（响应无 usageMetadata，任何
   一行都只能是造数）；准入拒绝仍按既有 `recordRejected` 落 `err_logs`（§5.5 的唯一例外，
   非本端点新行为）。
@@ -164,31 +163,18 @@
   + **零上游调用**，
   且**不落 err_logs / attempt_logs**——没有上游参与，端点能力边界不是上游故障）：
   ① 组里配了 `gemini_to_*` 方向但完全选不出 gemini 模板（`api.ErrFormatUnavailable`）；
-  ② **选中账号的 gemini 模板展开不出 `{action}`**（spec §14-E10）——custom 模板把动作
-  写死（`v1beta/models/{model}:generateContent`）或是静态值
-  （`models/fixed:generateContent`）时，第三个动作**无处可展开**，不拦就会把 countTokens
-  展开成写死的 `:generateContent` 打到上游（客户端以为在计数、上游在做生成）。入口②
-  **逐跳判定**（`geminiCountTokensAttempt.call` 返回 `errCountTokensUnsupported`）：
-  组里混装模板时下一跳可能支持 ⇒ 哨兵是**可重试**信号而非终态（终态会在下一跳本可成功
-  时给错误 404）；骨架对哨兵**逐跳 `dispatch.abandon()`**（跳过 `observeDispatchFailure`
-  这个「记一次失败分发」的动作，`openDispatch = nil`，两者**必须成对**——只置空不收尾会
-  泄漏 `AttemptContext`）、跳过 `recordFailedDispatch`，且**只有每一跳都是哨兵**（`attempted
-  && allSentinel`，不是「末跳是哨兵」）才改走 `geminiCountTokensFailClosed`（**不**走
-  `writeFailoverExhausted`/`recordLog`）——计数因此是「每次客户端请求恰 +1」而不是「每跳
-  +1」。混装组里「前跳真 5xx + 末跳哨兵」必须照旧走耗尽面（502 + 一条 `err_logs`）：真实
-  上游故障不许被改写成「配置不支持」，所以哨兵跳**不覆写** `lastCode/lastErr/lastErrMsg/
-  exhaustSel`（耗尽面用最后一跳**真失败**的事实；`exhaustSel` 专供 `writeFailoverExhausted`
-  归因，`lastSel` 仍每跳更新、服务 panic/兜底释放路径——两个语义不合并）。**`lastErrMsg`
-  同样在这族里**（`classifyFailoverAttempt` 对哨兵的返回值是哨兵自己的 `err.Error()`，
-  即 `count tokens unsupported by upstream template`）：它同时喂 `writeFailoverExhausted`
-  的 `error_message_contains` 规则匹配与落库的 `err_logs.error_message`，被顶掉就是
-  **排障面造假**（上游真实体 `upstream says INTERNAL` 被哨兵文案替换）。
-  `TestGeminiCountTokensMixedSentinelKeepsUpstreamFailure`（失败在前）钉文案与 404 面，
-  `TestGeminiCountTokensSentinelFirstKeepsUpstreamFailureAttribution`（哨兵在前）钉
-  account/ordinal 归因与「删掉 `exhaustSel = sel` 即红」的缺口。
-  判据是 `domain.UpstreamPathExpandsAction`（模板决议与唯一展开器**同源**，写面只校验
-  字符集/长度、不校验占位符）；两条入口共用同一个键与同一条出口，因为客户端面是同一
-  个事实。转换车道无法忠实计数 ⇒ 禁止本地估算。方向存在但当下无可用账号/计划未就绪
+  ② **首次选号时所有候选都不能展开 `{action}`**（`api.ErrFormatUnavailable` +
+  `plan.GeminiActionUnsupported()`）。`AttemptPlanIdentity.RequireGeminiAction` 只在本入口置位，
+  `scheduler.reserveOnView` 在当前静态叶通过 `planKey` 校验后、动态门与占槽前按
+  `domain.UpstreamPathExpandsAction` 过滤。custom 模板写死动作时，计数不能误发成生成；
+  普通生成仍可选这些模板。不另建路由桶，不改质量键、search 独立桶或失败分类。
+  不支持的候选**不是尝试**：不占槽、预算、ordinal，不进入 dispatch、健康、flow 或失败日志，
+  不记逐跳日志。混装组 `attempts=1` 仍能派发给有能力的账号，首个真实尝试序号为 1；
+  真实 429/5xx 的重试、耗尽归因（账号/序号/状态/文案）只取决于真实尝试。
+  `TestGeminiCountTokensStaticFirstKeepsAttemptBudget`、`TestGeminiCountTokensMixedKeepsUpstreamFailure`
+  与 `TestGeminiCountTokensTemporarilyUnavailable` 覆盖这些边界。
+  无路由且无转换方向仍为普通选号 404，不计数。转换车道无法忠实计数，禁止本地估算。
+  有动作能力但当下无可用账号/计划未就绪
   仍走 `handleSelectError`（429/503 是可重试事实，伪装成「协议不支持」会让客户端放弃
   正确请求）；`credentialFor` 失败也**不**复用 `handleSelectError`（那个分类器的
   default 分支会给 429 + 「group not found」：状态与文案双错），保持专用 502 +
@@ -209,15 +195,7 @@
   `gemini_drop=count_tokens_unsupported`（**统计键名与日志值故意不同名**：日志面是既有
   排障口径、告警按它检索，统计键名要服从 `ops.stats.*` 的前缀分区）——计数、**一行**
   日志与 404 信封同处**唯一出口** `geminiCountTokensFailClosed`，**两条入口各写一次**
-  （入口①不再只计数不记日志；入口②逐跳判定，全部跳失败也只由耗尽路径调用一次）。
-  **哨兵跳的观测缺口（有意，别"补上"）**：它**不落** `attempt_logs`/`err_logs`、不
-  `observeDispatchFailure`、不计数（计数在出口）——「模板承载不了这个动作」不是上游尝试，
-  写进那两张表就等于把配置事实记成故障。代价有两处**已知限制**：① attempt/err 面对这
-  一跳零痕迹（唯一观测是逐跳 debug 日志
-  `gemini countTokens unsupported hop` + `gemini_drop` 固定值 + `template_id`，配合出口
-  日志可算「每请求白烧几跳」）；② flow 面该跳 `foldOwner.arm` 了却不 append（`abandon`
-  不产 outcome），于是后续边的 `ordinal≥2`/`hasPrev` 指向一个没有前驱的边——已知失真，
-  要修得先给 flow 面定义「无结果边」的语义（跨 quality/看板，超出本切片）。
+  （均在首次选号失败时调用，混装组的过滤不算失败）。
   **准入/并发面（§14 复核）**：本端点**不新增**任何并发闸——`guardPipeline` 的既有两级
   并发门（key 级 + 用户级）与 `internal/server` 把 `/v1beta/*` 挂进同一个
   `inflightLimiter` 组就是全部；零 usage ⇒ **配额/余额不被消耗**（不扣费、不写

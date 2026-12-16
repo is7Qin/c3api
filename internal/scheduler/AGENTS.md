@@ -39,6 +39,12 @@
 - 预留分配上限：`conversation_selection_test.go` 的 `TestReserveConversationNoNewAllocs`
   钉住 `NewAttemptPlan + ReserveAttempt + Release` ≤ `reserveConversationBaseAllocs`
   （BASE 实测 5 次分配），带不带 `Conversation` 都不得超过（C3-15）。
+- `AttemptPlanIdentity.RequireGeminiAction` 只由 Gemini `:countTokens` 置位。`reserveOnView`
+  在**当前叶通过 planKey 围栏后、默认桶模型投影与动态门前**用 `domain.UpstreamPathExpandsAction`
+  过滤；不另建桶，不改质量键、普通生成或 search 独立桶。首次遍历非空且逐个确认不支持才回
+  `ErrFormatUnavailable` + `plan.GeminiActionUnsupported()`；过期叶、空计划、有能力但忙/冷却
+  不算缺动作。不支持的候选不写 LastUsedAt、不占尝试预算和 ordinal。只有成功预留才更新
+  `CurrentAttempt` 的定位；扫描被拒的尾部不覆盖上一次真实预留。
 - `AttemptPlanIdentity.Conversation=true` 时 `reserveOnView` **不认领** Codex 槽位：槽位池
   无占用、无推进，`IdentityFor` 返回零值。会话路径的身份由 SDK 会话簿合成，所以
   installation 只能从 `Selection.InstallationID` 取，不得复用 `IdentityFor`（零值语义是

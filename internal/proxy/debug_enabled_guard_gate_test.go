@@ -32,10 +32,7 @@ import (
 // 那一条失败即返回，不在每请求热路径上。`caller.go` 的 `service_tier forced` 不在
 // 本表（该文件不属 F2 授权面），本门禁只扫三个 gemini 面文件。
 //
-// **接收者链允许 `p.log` 与 `x.p.log` 两种拼写**（后者的代表是
-// `geminiCountTokensAttempt.call` 里的 `a.p.log.Debug`）：哨兵跳的逐跳日志
-// （A/B 次要 2）就在 attempt 里，必须同样受守卫约束——否则「热路径 debug 先判
-// `DebugEnabled()`」这条不变量会在 attempt 形态的站点上留一个洞。
+// 接收者链 `p.log` 与 `x.p.log` 两种拼写（包括 attempt 内的日志）同样受守卫约束。
 //
 // **新增/删除 debug 站点必须同步 `wantSites`**（多一条就红，逼你显式回答"它守不守"）。
 func TestHotPathDebugLogsAreGuarded(t *testing.T) {
@@ -45,10 +42,9 @@ func TestHotPathDebugLogsAreGuarded(t *testing.T) {
 			"gemini request": true,
 		},
 		"caller_gemini.go": {
-			"gemini native call":                 true,
-			"gemini request":                     true,
-			"gemini countTokens unsupported hop": true,  // 哨兵跳（逐跳，attempt 形态）
-			"gemini countTokens unsupported":     false, // 白名单：fail-closed 罕见路径，见上
+			"gemini native call":             true,
+			"gemini request":                 true,
+			"gemini countTokens unsupported": false, // 白名单：fail-closed 罕见路径，见上
 		},
 		"caller_converted.go": {
 			"gemini converted call": true,

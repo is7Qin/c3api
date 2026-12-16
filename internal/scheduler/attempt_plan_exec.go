@@ -85,6 +85,12 @@ type selectSession struct {
 	// 方向（详见 RouteDecision.ContinuationNativeOnly 的注释）；计划位保持调用方
 	// 读得懂的否定式（"有人可能不支持 ⇒ 要解析"）。两者只在这一处换向。
 	continuationIncompatible bool
+	geminiActionUnsupported  bool
+}
+
+// GeminiActionUnsupported 区分已绑定路由但所有模板都写死动作与根本没有该路由。
+func (p *selectSession) GeminiActionUnsupported() bool {
+	return p != nil && p.geminiActionUnsupported
 }
 
 // ContinuationIncompatible 报告续接解析是否必须执行。nil / 未绑定路由的计划按
@@ -243,11 +249,11 @@ func (p *selectSession) candidateAt(seg uint8, pos int) (CompiledCandidate, bool
 
 // next returns the next compiled candidate in virtual order, honouring the
 // affinity phases without allocation. Skips the sampled ID inside fallback.
-// Each yield records its route-array locator for the CurrentAttempt
-// derivation (no Attempt copy is carried in the session).
-func (p *selectSession) next() (CompiledCandidate, bool) {
+// Return the locator with the candidate; scanning alone must not change
+// CurrentAttempt, even when every remaining candidate is rejected.
+func (p *selectSession) next() (CompiledCandidate, uint8, int, bool) {
 	if p == nil || p.route == nil {
-		return CompiledCandidate{}, false
+		return CompiledCandidate{}, 0, 0, false
 	}
 	// borrow the preferred domain per next() call from the route-owned
 	// ring (string header only, zero heap) instead of a stored heap string.
@@ -255,21 +261,21 @@ func (p *selectSession) next() (CompiledCandidate, bool) {
 	if p.affinitySet {
 		dom, ok := p.route.CacheDomainRing.Lookup(p.affinityHash)
 		if !ok {
-			return CompiledCandidate{}, false
+			return CompiledCandidate{}, 0, 0, false
 		}
 		preferredDom = dom
 	}
 	for {
 		if p.affinitySet && p.affinPhase > 1 {
-			return CompiledCandidate{}, false
+			return CompiledCandidate{}, 0, 0, false
 		}
 		if !p.affinitySet && p.walkSeg > 3 {
-			return CompiledCandidate{}, false
+			return CompiledCandidate{}, 0, 0, false
 		}
 		if p.affinitySet && p.walkSeg > 3 {
 			p.affinPhase++
 			if p.affinPhase > 1 {
-				return CompiledCandidate{}, false
+				return CompiledCandidate{}, 0, 0, false
 			}
 			p.resetWalk()
 			continue
@@ -366,8 +372,7 @@ func (p *selectSession) next() (CompiledCandidate, bool) {
 			p.tried[p.triedCnt] = c.AccountID
 			p.triedCnt++
 		}
-		p.lastSeg, p.lastPos = seg, pos
-		return c, true
+		return c, seg, pos, true
 	}
 }
 
@@ -479,7 +484,12 @@ func (p *selectSession) AbandonLastAttempt() {
 }
 
 func (p *selectSession) Reserve(reserve AttemptReservation) (Attempt, error) {
-	attempt, _, err := p.reserve(func(c CompiledCandidate) bool { return reserve(c.AccountID) })
+	attempt, _, err := p.reserve(func(c CompiledCandidate) (CompiledCandidate, bool) {
+		if !reserve(c.AccountID) {
+			return c, false
+		}
+		return p.projectCandidate(c), true
+	})
 	return attempt, err
 }
 
@@ -532,7 +542,10 @@ func (p *selectSession) buildAttempt(c CompiledCandidate, ordinal uint8, attempt
 	}
 }
 
-func (p *selectSession) reserve(reserve func(CompiledCandidate) bool) (Attempt, CompiledCandidate, error) {
+// reserve settles only the projected candidate returned by a successful gate.
+// Pass it by value: the callback must not mutate the published route or retain
+// a pointer to a per-candidate scratch copy.
+func (p *selectSession) reserve(reserve func(CompiledCandidate) (CompiledCandidate, bool)) (Attempt, CompiledCandidate, error) {
 	if p.total == 0 {
 		return Attempt{}, CompiledCandidate{}, ErrNoAvailable
 	}
@@ -540,12 +553,12 @@ func (p *selectSession) reserve(reserve func(CompiledCandidate) bool) (Attempt, 
 		return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
 	}
 	for {
-		c, ok := p.next()
+		c, seg, pos, ok := p.next()
 		if !ok {
 			return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
 		}
-		c = p.projectCandidate(c)
-		if !reserve(c) {
+		c, ok = reserve(c)
+		if !ok {
 			continue
 		}
 		ordinal := p.ordinal + 1
@@ -560,7 +573,7 @@ func (p *selectSession) reserve(reserve func(CompiledCandidate) bool) (Attempt, 
 		p.attemptIDs[p.attemptedCnt] = attemptID
 		p.ordinal = ordinal
 		p.attemptedCnt++
-		p.lastValid = true
+		p.lastSeg, p.lastPos, p.lastValid = seg, pos, true
 		p.reservationStarted = true
 		return p.buildAttempt(c, ordinal, attemptID, prevID, prevAcc, hasPrev), c, nil
 	}

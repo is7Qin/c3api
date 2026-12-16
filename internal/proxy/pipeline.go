@@ -6,7 +6,6 @@ package proxy
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"time"
 
@@ -309,11 +308,6 @@ func applyPassthroughHeader(w http.ResponseWriter, then domain.RuleThen, hdr htt
 // 原内联管线一致（行为契约：状态码/错误帧/Retry-After/固定文案逐字节不变）。
 func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, body []byte, sel *api.Selection, plan scheduler.AttemptPlan, attempt api.Attempt, st attemptState, upstream upstreamAttempt, sink pipelineSink, precheck bool) {
 	lastSel := sel
-	// exhaustSel 是**耗尽面**要报的账号：最后一跳**真失败**的账号。哨兵跳（模板承载
-	// 不了这个动作）零上游、没有账号级事实，不许顶掉真实故障的归因——否则 err_logs
-	// 会把「A 账号上游 500」记到「B 账号模板写死」名下（`lastSel` 仍在每跳更新，
-	// 它服务 panic/兜底释放路径，语义不同，故不合并）。
-	exhaustSel := sel
 	var (
 		lastCode   int
 		lastErr    error  // 最后一次实际尝试的错误（耗尽路径类别/kind 判定用）
@@ -358,11 +352,6 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 	// 防呆（spec：failover_attempts=0 直构绕过 validate 下限）：循环零次执行时
 	// 首次 Select 已占并发槽，耗尽路径按此标志补 Release——N>=1 恒 true，不双释放。
 	attempted := false
-	// 能力边界跳（`errCountTokensUnsupported`）的**全跳**标记：只有每一跳都是哨兵
-	// 才把耗尽面换成 fail-closed（404）。任一跳真打过上游 ⇒ 那是上游故障，必须走
-	// 正常耗尽面（否则「前跳 5xx + 末跳哨兵」会被静默改写成「配置不支持」，客户端
-	// 拿 404、err_logs 零条）。零次尝试时它保持 true，故判据里带 `attempted`。
-	allSentinel := true
 	maxAttempts := p.normalizedAttempts()
 	dispatched := 0
 	if sel != nil {
@@ -417,52 +406,15 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			p.observeUpstreamReject(reqID, format, st.routeFormat,
 				sel.AccountID, sel.TemplateID, upstreamKeyOf(sel), attempt.Lane, code, body, respBody)
 		}
-		// 能力边界跳（`errCountTokensUnsupported`，spec backlog-cleanup-2 §4 S1.5）：
-		// 「这个模板承载不了这个动作」不是一次失败分发 —— 它零上游调用、零上游
-		// 字节，把 quality/flow 看板上的正常能力探测显示成「上游失败」是造事实。
-		// 因此**跳过** `observeDispatchFailure`（零记录语义）——但**必须**逐跳
-		// `dispatch.abandon()`：`openDispatch` 已在上面无条件指向本跳的
-		// dispatch，只把 openDispatch 置空而不收尾会让 AttemptContext 泄漏
-		// （`GlobalInflight` 永不归零 ⇒ 累积到 EffectiveMaxInflight 后 Begin 对
-		// 所有请求回零 ctx，quality/flow 观测与停机排空一起哑掉）。abandon 与
-		// complete 都是「恰好收尾一次」，差别只在它不产 outcome（flow 面因此
-		// 不 append——已知限制，见 `internal/proxy/AGENTS.md`）。
-		// 计数只在 `cap_count_tokens_unsupported` 与 debug 日志可见（每次客户端
-		// 请求最多 +1：这里逐跳不加计数，见 classify 的早退与耗尽分支）。
-		capabilityBoundary := errors.Is(callErr, errCountTokensUnsupported)
-		if capabilityBoundary {
-			dispatch.abandon()
-			openDispatch = nil
-		} else {
-			allSentinel = false
-			p.observeDispatchFailure(callCtx, dispatch, code)
-			openDispatch = nil
-			lastCode = code
-			lastErr = callErr
-			lastHdr = hdr
-			lastBody = respBody
-			lastOrdinal = attempt.Ordinal
-			exhaustSel = sel
-		}
-		// classify 的返回文本属于**本跳**：哨兵跳的文本是哨兵自己的 err.Error()
-		// （"count tokens unsupported by upstream template"），**不是**上游事实。
-		// 让它进 lastErrMsg 会污染耗尽面两处（A/B 三裁阻塞 1）：`writeFailoverExhausted`
-		// 的规则匹配（`error_message_contains` 类规则会按哨兵文本裁定）与落库的
-		// `err_logs.error_message`（实测把真 5xx 的上游体改成哨兵文案 ⇒ 排障面造假）。
-		// 故只有非哨兵跳才更新 lastErrMsg；terminate 仍取返回值（哨兵恒 false）。
-		hopErrMsg, terminate := p.classifyFailoverAttempt(w, r, format, reqID, groupID, start, reqModel, mapped, sel, attempt, code, respBody, hdr, callErr, st, sink)
-		if !capabilityBoundary {
-			lastErrMsg = hopErrMsg
-		}
+		p.observeDispatchFailure(callCtx, dispatch, code)
+		openDispatch = nil
+		lastCode, lastErr, lastHdr, lastBody, lastOrdinal = code, callErr, hdr, respBody, attempt.Ordinal
+		var terminate bool
+		lastErrMsg, terminate = p.classifyFailoverAttempt(w, r, format, reqID, groupID, start, reqModel, mapped, sel, attempt, code, respBody, hdr, callErr, st, sink)
 		// attempt_logs 写点（唯一）：classify 之后、terminate 之前——这样落库的
 		// error_message 就是 classify 写进 err_logs/耗尽行的同一条文本（单一来源），
 		// 而终止分支（取消/fatal/4xx）也照样留下尝试明细。
-		//
-		// 能力边界跳**不落明细**：没有上游参与，attempt_logs 里的一行只会把
-		// 「客户端选错了模板」记成一次上游尝试（spec §1 目标 2 的零新增面）。
-		if !capabilityBoundary {
-			p.recordFailedDispatch(attempt, reqID, format, code, dispatchClientCancel(callCtx, code), callErr, lastErrMsg, latency, upstreamKeyOf(sel))
-		}
+		p.recordFailedDispatch(attempt, reqID, format, code, dispatchClientCancel(callCtx, code), callErr, lastErrMsg, latency, upstreamKeyOf(sel))
 		if terminate {
 			return
 		}
@@ -489,19 +441,7 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 	if !attempted {
 		lastSel.HandleOrDetached().Release()
 	}
-	// 能力边界耗尽（spec §4 S1.5 ②）：**每一跳**都是「模板承载不了这个动作」⇒ 一次
-	// fail-closed，**不走** writeFailoverExhausted —— 后者会 recordLog 出一条
-	// err_logs（把「端点不支持」记成上游故障）并按规则引擎重写文案。计数与日志
-	// 唯一出口 `geminiCountTokensFailClosed`（每次客户端请求恰 +1，A5②）。
-	//
-	// 判据是「全跳」而不是「末跳」（A/B 双裁次要 1）：只要有任一跳真打过上游，
-	// lastCode/lastErr/exhaustSel 就是**那一跳**的事实（哨兵跳不再覆写），正常耗尽面
-	// 因此能把真实上游故障照旧交付给客户端 + 落 err_logs。
-	if attempted && allSentinel {
-		p.geminiCountTokensFailClosed(w)
-		return
-	}
-	p.writeFailoverExhausted(w, r, format, reqID, groupID, start, reqModel, exhaustSel, lastOrdinal, lastCode, lastErr, lastErrMsg, lastHdr, lastBody, st, sink)
+	p.writeFailoverExhausted(w, r, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, lastCode, lastErr, lastErrMsg, lastHdr, lastBody, st, sink)
 }
 
 // failoverPrecheckPrice 缺价预检阶段（failoverLoopWithPlan 提取）：命中即
@@ -627,17 +567,6 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 			lastErrMsg = domain.TruncateErrMsg(lastErrMsg)
 		} else if len(respBody) > 0 {
 			lastErrMsg = domain.TruncateErrMsg(string(respBody))
-		}
-		// 能力边界跳的早退（spec §4 S1.5）：`errCountTokensUnsupported` 是
-		// 「这个模板承载不了这个动作」的**可重试、零记录**信号，不是网络失败。
-		// 落到下面就是双重错误：`zeroStatusFailureClass(callErr)` 把它当
-		// 传输层断开 ⇒ Classify + MarkResult 给**健康账号**打 5s 冷却
-		// （seed-network），看板上一次正常的能力探测变成一次上游故障。
-		// 出口注解（withEgressNote）同样不适用：零上游调用，没有出口可标注。
-		// 返回 `lastErrMsg`（此分支上方的赋值块已跑过，它就是这跳的错误文本，
-		// 供 attempt_logs/耗尽路径复用——两者对哨兵都已短路，文本不再外流）。
-		if errors.Is(callErr, errCountTokensUnsupported) {
-			return lastErrMsg, false
 		}
 		if code == 0 {
 			// 出口注解（spec §5.1）：网络级失败已经在上面按既有写法归一，这里只

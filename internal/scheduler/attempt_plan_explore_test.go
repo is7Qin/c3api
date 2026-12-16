@@ -27,7 +27,7 @@ func planCandidates(p AttemptPlan) []int64 {
 	}
 	out := []int64{}
 	for {
-		c, ok := cp.next()
+		c, _, _, ok := cp.next()
 		if !ok {
 			break
 		}
@@ -53,7 +53,7 @@ func planLanes(p AttemptPlan) []AttemptLane {
 	cp.affinPhase = 0
 	out := []AttemptLane{}
 	for {
-		c, ok := cp.next()
+		c, _, _, ok := cp.next()
 		if !ok {
 			break
 		}

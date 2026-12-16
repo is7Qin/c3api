@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/api"
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 )
 
@@ -90,6 +91,119 @@ func TestSchedulerReserveAttemptUsesDynamicCandidateGates(t *testing.T) {
 	require.Equal(t, int64(4), sel.AccountID)
 	require.Equal(t, uint8(1), attempt.Ordinal)
 	sel.Handle.Release()
+}
+
+func TestReserveAttemptGeminiActionUsesCurrentPlanKey(t *testing.T) {
+	fixed := tpl(1, domain.FormatGemini, []string{"m"})
+	fixed.CredentialType = credential.TypeCustom
+	fixed.Upstream = domain.NewTemplateUpstream(map[string]string{"gemini": "models/{model}:generateContent"}, nil)
+	dynamic := tpl(2, domain.FormatGemini, []string{"m"})
+	s := newTestScheduler(t, []*domain.Account{acc(1, fixed, 1), acc(2, dynamic, 1)})
+	route := RouteRefFor(10, string(domain.FormatGemini), "m")
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
+	identity := AttemptPlanIdentity{RequestID: "count", MaxAttempts: 1, RequireGeminiAction: true}
+	plan, err := s.NewAttemptPlan(identity, route)
+	require.NoError(t, err)
+	stale := plan
+	leases := 0
+	s.reserveHook = func() { leases++ }
+	sel, got, err := s.ReserveAttempt(&plan)
+	require.NoError(t, err)
+	sel.Handle.Release()
+	require.Equal(t, 1, leases)
+	require.Equal(t, int64(2), got.AccountID)
+	require.Equal(t, uint8(1), got.Ordinal)
+	require.Nil(t, got.PreviousAttemptID)
+	require.Equal(t, qualityClassHexForWithOp(domain.FormatGemini, "m", domain.OpGeminiGenerate), got.QualityClassID)
+
+	// 账号 2 换为写死动作的模板。旧计划不得越过 planKey 围栏宣称「全部不支持」。
+	m := s.Loader().(*memLoader)
+	m.mu.Lock()
+	m.byGroup[10] = []*domain.Account{acc(1, fixed, 1), acc(2, fixed, 1)}
+	m.mu.Unlock()
+	s.InvalidateGroup(10)
+	s.compileOnce()
+	_, _, err = s.ReserveAttempt(&stale)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+	require.False(t, stale.GeminiActionUnsupported())
+	fresh, err := s.NewAttemptPlan(identity, route)
+	require.NoError(t, err)
+	_, _, err = s.ReserveAttempt(&fresh)
+	require.ErrorIs(t, err, api.ErrFormatUnavailable)
+	require.True(t, fresh.GeminiActionUnsupported())
+	require.Equal(t, 1, leases, "过期和无动作的候选都不占槽")
+}
+
+// Publish only the all-model bucket, in a fixed order. A zero capableID means
+// every account has a fixed action.
+func geminiDefaultPlan(t *testing.T, n, capableID int) (*Scheduler, AttemptPlan) {
+	t.Helper()
+	fixed := tpl(1, domain.FormatGemini, nil)
+	fixed.CredentialType = credential.TypeCustom
+	fixed.Upstream = domain.NewTemplateUpstream(map[string]string{"gemini": "models/{model}:generateContent"}, nil)
+	accounts := make([]*domain.Account, n)
+	ids := make([]int64, n)
+	for i := range accounts {
+		template := fixed
+		if i+1 == capableID {
+			template = tpl(2, domain.FormatGemini, nil)
+		}
+		ids[i] = int64(i + 1)
+		accounts[i] = acc(ids[i], template, 1)
+	}
+	s := newTestScheduler(t, accounts)
+	route := RouteRefFor(10, string(domain.FormatGemini), "")
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(ids...)})
+	route.Model = "request-model"
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{
+		RequestID: "count", MaxAttempts: 2, RequireGeminiAction: true, ApplyModelMapping: true,
+	}, route)
+	require.NoError(t, err)
+	return s, plan
+}
+
+func TestReserveAttemptGeminiActionSkipsDefaultProjection(t *testing.T) {
+	allocs := func(t *testing.T, n, capableID int) float64 {
+		t.Helper()
+		s, base := geminiDefaultPlan(t, n, capableID)
+		var got Attempt
+		var err error
+		cost := testing.AllocsPerRun(100, func() {
+			plan := base
+			var sel *Selection
+			sel, got, err = s.ReserveAttempt(&plan)
+			if sel != nil {
+				sel.Handle.Release()
+			}
+		})
+		if capableID == 0 {
+			require.ErrorIs(t, err, api.ErrFormatUnavailable)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, int64(capableID), got.AccountID)
+			require.Equal(t, qualityClassHexForWithOp(domain.FormatGemini, "request-model", domain.OpGeminiGenerate), got.QualityClassID)
+		}
+		return cost
+	}
+	t.Run("all-static", func(t *testing.T) {
+		require.Zero(t, allocs(t, 64, 0))
+	})
+	t.Run("capable-tail", func(t *testing.T) {
+		require.Equal(t, allocs(t, 1, 1), allocs(t, 64, 64))
+	})
+}
+
+func TestReserveAttemptGeminiActionKeepsCurrentAfterRejectedTail(t *testing.T) {
+	s, plan := geminiDefaultPlan(t, 5, 1)
+	sel, first, err := s.ReserveAttempt(&plan)
+	require.NoError(t, err)
+	sel.Handle.Release()
+	_, _, err = s.ReserveAttempt(&plan)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+	require.False(t, plan.GeminiActionUnsupported())
+	current, ok := plan.CurrentAttempt()
+	require.True(t, ok)
+	require.Equal(t, first, current)
 }
 
 func TestSchedulerReserveAttemptUsesClusterBorrowSnapshotOnce(t *testing.T) {

@@ -280,7 +280,7 @@ func GeminiCountTokensUnsupported() int64 { return geminiCountTokensUnsupported.
 const geminiCountTokensUnsupportedMsg = "countTokens is not supported for this protocol conversion"
 
 // geminiCountTokensFailClosed `:countTokens` fail-closed 的**唯一出口**：两条入口
-// （① 组里选不出 gemini 模板；② 选中模板展开不出 `{action}`，spec §14-E10）都只做
+// （① 组里只有转换车道；② 组内所有候选均展开不出 `{action}`，spec §14-E10）都只做
 // 判定，事实面全部收在这里——计数恰一次 + **一行** debug 日志 + 固定 404 信封。
 //
 // 对称性是刻意的：两条入口对客户端是同一个事实，观测面也必须同形（否则入口①在
@@ -296,51 +296,16 @@ func (p *Proxy) geminiCountTokensFailClosed(w http.ResponseWriter) {
 	writeGeminiEnvelope(w, http.StatusNotFound, geminiCountTokensUnsupportedMsg)
 }
 
-// errCountTokensUnsupported 「这个模板承载不了这个动作」的**可重试、零记录**信号
-// （spec backlog-cleanup-2 §4 S1.5）：attempt 返回它时 `code` 恒 0 且不带任何上游
-// 字节，骨架据此换下一跳；耗尽时改走 `geminiCountTokensFailClosed`（一次 404 +
-// 计数恰 +1），**不**落 attempt_logs / err_logs。
-//
-// 为什么不是 `handled=true` 的终态（spec §9 裁决 7）：组里可以混装模板——首个账号
-// 的 custom 模板把动作写死、第二个账号的模板带 `{action}`，真正的答案是**换一跳再
-// 试**。终态会在下一跳本可成功时给出错误 404，等于把配置问题变成用户可见失败。
-// 反过来也不能让它落进 5xx/0 分类：那会把「模板没有占位符」记成传输层断开，给
-// **健康账号**打冷却（`zeroStatusFailureClass` → seed-network）。
-var errCountTokensUnsupported = errors.New("count tokens unsupported by upstream template")
-
 // geminiCountTokensAttempt `:countTokens` 的单跳尝试（实现 `upstreamAttempt` 的
 // `call` 单方法；无状态单例）。把「逐跳重算 cred + 出网 + 结果交骨架」搬进 attempt：
 //   - `p.credentialFor(sel)` 与 `p.rawJSON(...)` 都在 attempt 内 ⇒ `{api_key}` 的
 //     headerDecorator 与凭据**每跳重算**（failover 换号换值，与其它格式同纪律）；
 //   - 上游非 200 **不写出**，交给骨架分类：4xx 终止（sink 原文透传）、429/5xx
 //     可重试（这一条就是 A1/A3/A4 的放大面：默认 3、上限 8 次上游调用）；
-//   - 模板展开不出 `{action}` ⇒ 哨兵（上面那条）；
 //   - 凭据面缺陷与传输层中断仍然是**终态**（见下方两处注释的理由）。
 type geminiCountTokensAttempt struct{ p *Proxy }
 
 func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Request, _ string, _ int64, _ time.Time, sel *api.Selection, _ string, body []byte, _ attemptState) (int, []byte, http.Header, bool, error) {
-	// 模板级能力判定**逐跳**（spec §14-E10 + backlog-cleanup-2 §4 S1.5）：只能看
-	// 当前这一跳选中的账号模板。custom 模板可以把动作写死
-	// （`v1beta/models/{model}:generateContent`、或静态 `models/fixed:generateContent`），
-	// 写面只校验字符集/长度、不校验占位符 ⇒ 不拦的话 countTokens 会被展开成**写死
-	// 的动作**打到上游：客户端以为在计数、上游收到的是生成请求（比拒绝更坏）。
-	if !domain.UpstreamPathExpandsAction(sel.CredentialType, sel.Upstream) {
-		// 逐跳留一行痕迹（A/B 次要 2）：哨兵跳**不落** attempt_logs/err_logs、
-		// 不加 `cap_count_tokens_unsupported`（那是「整个请求无跳可用」的计数），
-		// 于是「某个模板扛不住这个动作、每请求烧一跳」在运维面完全不可见。日志是
-		// 唯一观测点：字段沿用既有 gemini 面（`gemini_drop` 固定值），计数语义
-		// 不变（仍只在 `geminiCountTokensFailClosed` +1）。
-		if a.p.log.DebugEnabled() {
-			a.p.log.Debug("gemini countTokens unsupported hop",
-				logx.String("gemini_action", geminiActionCountTokens),
-				logx.String("gemini_drop", geminiCountTokensDropValue),
-				logx.String("gemini_lane", geminiLane(true)),
-				// 归因只到**模板**（哪个模板承载不了这个动作）——与 body sjson
-				// 残余失败的 WARN 同口径（`template_id` + 格式），不带账号/凭据。
-				logx.Int64("template_id", sel.TemplateID))
-		}
-		return 0, nil, nil, false, errCountTokensUnsupported
-	}
 	cred, err := a.p.credentialFor(sel)
 	if err != nil {
 		// 凭据面缺陷（账号配置错）：固定 502 + 固定文案，不回上游/内部原文。
@@ -416,14 +381,13 @@ func (s *geminiCountTokensSink) writeUpstreamRejection(w http.ResponseWriter, _ 
 // handleGeminiCountTokens `POST /v1beta/models/{model}:countTokens`（spec §5.3）。
 //
 // 与 `handleGemini`（generate/stream）的分工：**不走** `handleFormatWith` 编排
-// ——那个编排要注入 body.model、要做转换兜底，而 countTokens 两者都不要：
+// ——countTokens 不做转换兜底，也不改请求体：
 //   - 不注入 model（模型只在 URL，`CountTokensRequest` 无该字段）；
 //   - 不转换（转换车道无法忠实计数 ⇒ fail-closed，禁止本地估算造数，§2.2）。
 //
 // **failover 走共享骨架**（spec backlog-cleanup-2 §4 S1：与其它格式同级）：
-// `failoverLoopWithPlan` + 自建 attempt/sink。三个与其它格式不同的例外——都写在这
-// 两处的实现注释里：`precheck=false`（零用量 ⇒ 不做缺价预检）、「上游错误体原样
-// 透传」（sink 只覆盖 writeUpstreamRejection）、能力边界跳可重试零记录（哨兵）。
+// `failoverLoopWithPlan` + 自建 attempt/sink。动作资格在首次预留和换号时由同一计划
+// 判定，不支持的候选不占槽、尝试预算或序号；只有实际派发才进入共享骨架。
 //
 // 但**准入面与转发请求完全一致**：`guardPipeline` 的鉴权/配额/余额/两级并发/
 // 限流全过（它打真上游，不允许绕开准入成为免费滥用面，spec §5.3.2 `［v2］`）；
@@ -464,22 +428,15 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// 直连车道判定：能选出 gemini 模板账号 ⇒ 原生直通可用。**不**做 convertedRoute
-	// 兜底——转换车道下方 fail-closed。
+	// 生成可用写死动作的模板，计数则必须展开 {action}，否则会把计数发成生成。
 	sel, plan, attempt, err := p.selectWithPlan(groupID, domain.FormatGemini, model,
-		api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: true})
+		api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: true, RequireGeminiAction: true})
 	if err != nil {
-		// 集中失败（spec §5.3.3）：组里配了 gemini_to_* 方向但选不出 gemini 模板
-		// ⇒ 客户端本以为能计数，转换车道却无法忠实计数 ⇒ 固定 404 + 计数键 +
-		// **零上游调用**（编数字比拒绝更坏）。
-		//
-		// 只认 ErrFormatUnavailable（"没有任何模板支持 gemini"）：方向存在但这
-		// 一刻没有可用账号（ErrNoAvailable/ErrAttemptsExhausted）或计划未就绪是
-		// **可重试的准入事实**，按既有 handleSelectError 回 429/503 —— 伪装成
-		// 「协议不支持」会让客户端放弃一个本来正确的请求。
-		if _, _, converted := convertedRoute(rm.meta.ProtocolConverts, domain.FormatGemini); converted &&
-			errors.Is(err, api.ErrFormatUnavailable) {
-			p.geminiCountTokensFailClosed(w) // 与哨兵耗尽**同一个出口**（计数 + 日志 + 信封）
+		// 只有转换车道或所有模板均不支持动作才计数。无路由且无方向仍是普通
+		// 选号失败；忙/冷却、计划未就绪保留 429/503 和 Retry-After。
+		_, _, converted := convertedRoute(rm.meta.ProtocolConverts, domain.FormatGemini)
+		if errors.Is(err, api.ErrFormatUnavailable) && (converted || plan.GeminiActionUnsupported()) {
+			p.geminiCountTokensFailClosed(w)
 			return
 		}
 		p.handleSelectError(w, err, domain.FormatGemini)

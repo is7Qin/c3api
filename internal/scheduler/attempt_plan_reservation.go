@@ -186,19 +186,21 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 	facts := v.static.facts
 	// admittedFinance 捕获**本次放行候选**的财务上下文：与准入判定同一次视图
 	// 读取（§4.2/§4.6——归属随选中固定，收尾不再 Load/查 owner）。只在谓词真正
-	// 放行（最后一个 return true 前）写入，避免被后续 CAS 失败候选污染。
+	// 放行（占槽成功后）写入，避免被后续 CAS 失败候选污染。
 	var admittedFinance domain.SupplierFinance
-	attempt, candidate, err := plan.reserve(func(c CompiledCandidate) bool {
-		if c.Leaf == nil || c.Static == nil || c.Fingerprint == "" {
-			return false
+	var visited, missingAction int
+	attempt, candidate, err := plan.reserve(func(c CompiledCandidate) (CompiledCandidate, bool) {
+		visited++
+		if c.Leaf == nil || c.Static == nil {
+			return c, false
 		}
 		a := byID[c.AccountID]
 		if a == nil {
-			return false
+			return c, false
 		}
 		av := a.static.Load()
 		if av == nil {
-			return false
+			return c, false
 		}
 		// 计划判据取视图**发布时**按账号预计算的 planKey（与 baseURL/fingerprint
 		// 同源的那份逐账号事实），不在每次预留尝试里现算：planKeyOf 要做规范序
@@ -206,27 +208,36 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 		// （账号不在视图/静态面缺失）⇒ 拒绝，与旧指针比较的缺席语义等价。
 		fact, ok := facts[c.AccountID]
 		if !ok || fact.planKey != c.PlanKey {
-			return false
+			return c, false
 		}
 		if av.tpl == nil {
-			return false
+			return c, false
+		}
+		// 只在当前叶通过 planKey 围栏后判断动作；有能力但忙/冷却不是不支持。
+		if plan.identity.RequireGeminiAction && !domain.UpstreamPathExpandsAction(av.tpl.CredentialType, av.tpl.Upstream) {
+			missingAction++
+			return c, false
+		}
+		// 空地址等原因可使指纹缺失，影响预留但不影响模板的动作判定。
+		if c.Fingerprint == "" {
+			return c, false
 		}
 		if s.latch != nil && s.latch.IsLatched(av.acc.ID, c.Fingerprint, av.acc.IdentityRevision) {
-			return false
+			return c, false
 		}
-		q := c.Quality
-		if !applyMapping {
-			q = c.QualityRaw
-		}
+		// 默认桶的模型映射和质量键按请求生成；排除无动作候选后再投影，
+		// 健康门与预留结果共用同一份投影。
+		c = plan.projectCandidate(c)
+		q := c.QualityFor(applyMapping)
 		// 健康判决按身份指纹 + K 双维围栏：指纹不匹配的记录不参与判决。
 		// c.Fingerprint 在放行后恒等于当前身份指纹——放行前提是
 		// planKeyOf(当前) == c.PlanKey，而指纹的每个入参都落在 planKey 内。
 		if s.health != nil && s.health.EffectiveState(av.acc.ID, q, c.Fingerprint, c.IdentityRevision) != StateReady {
-			return false
+			return c, false
 		}
 		st := a.statePtr()
 		if st.status == domain.StatusDisabled {
-			return false
+			return c, false
 		}
 		// 供给准入门（spec 2026-10-09 §4.6，I1）：带供应商归属的账号在财务
 		// 快照未就绪（或该归属不在快照中）时暂不入调度——拒绝不耗 attempt，
@@ -234,15 +245,15 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 		// 放行时捕获**同一视图**的归属/分成/代数，随 Selection 携带。
 		admittedFin, admitted := s.admitSupplier(av.acc.ID, av.acc.SupplierUserID)
 		if !admitted {
-			return false
+			return c, false
 		}
 		cur := a.runtime.concurrency.Load()
 		limit := int64(av.acc.MaxConcurrency)
 		if cur >= int64(concShare(int(limit), instances)) && (cur >= limit || !concAllows(cluster, av.acc.ID, limit, cur+1)) {
-			return false
+			return c, false
 		}
 		if !a.runtime.concurrency.CompareAndSwap(cur, cur+1) {
-			return false
+			return c, false
 		}
 		if s.reserveHook != nil {
 			s.reserveHook()
@@ -252,9 +263,15 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 		// 每请求多一次堆分配，而这只是管理端展示用的观测值。
 		a.runtime.markUsed(s.timeNow())
 		admittedFinance = admittedFin
-		return true
+		return c, true
 	})
 	if err != nil {
+		// 只有首次遍历的每个候选都明确缺动作才算不支持。空计划、过期叶和
+		// 有能力但暂不可用的候选都不是证据；换号耗尽也不能覆盖真实失败。
+		if missingAction > 0 && missingAction == visited && !plan.reservationStarted {
+			plan.geminiActionUnsupported = true
+			return nil, Attempt{}, ErrFormatUnavailable
+		}
 		return nil, Attempt{}, err
 	}
 	mapped := candidate.MappedModel

@@ -49,6 +49,9 @@ type AttemptPlanIdentity struct {
 	// `Selection.Conversation` 可能比本字段更窄（siwc：带对话标识但会话簿不可用）。
 	// 为真的那条链上预留**不认领**槽位（身份由 SDK 会话簿按对话合成）。零值 = 槽位路径。
 	Conversation bool
+	// RequireGeminiAction 仅 countTokens 置位：预留前要求模板能展开 {action}。
+	// 请求局部约束，不改变路由桶、质量键或普通生成的模板资格。
+	RequireGeminiAction bool
 }
 
 type AttemptLane string

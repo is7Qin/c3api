@@ -6,7 +6,6 @@ package proxy
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -27,9 +26,9 @@ import (
 //
 // 与 gemini_count_tokens_test.go 的分工：那边钉「直通面与 fail-closed 面」（单账号、
 // 现状行为逐字节）；本文件钉**骨架语义**——重试到下一账号、不可重试即终止、耗尽
-// 面形状、调用次数上界、以及「能力边界跳」的双向行为（救回 200 / 耗尽只计一次）。
+// 面形状、调用次数上界、以及预留前的动作资格（不占尝试预算 / 全不支持只计一次）。
 //
-// 计数键是**进程级**原子量（无标签）：两个用例都要断言「+0/+1」，所以断言一律用
+// 计数键是**进程级**原子量（无标签）：多个用例都要断言「+0/+1」，所以断言一律用
 // `before := GeminiCountTokensUnsupported()` 的相对值，且不并发（全仓无 t.Parallel）。
 
 // geminiCountTokensUpstream 脚本化的 CountTokens 上游桩：按调用序返回 `steps` 里的
@@ -105,7 +104,7 @@ func geminiCountTokensErrBody(status int) string {
 }
 
 // geminiCountTokensTpl 一个 gemini 模板（原生直通车道；`actionPath` 非空时是 custom
-// 模板，用来构造「模板展开不出 {action}」的能力边界跳）。
+// 模板，可按需指定是否支持展开 {action}）。
 func geminiCountTokensTpl(id int64, baseURL, actionPath string) *domain.Template {
 	tpl := &domain.Template{
 		ID: id, Name: "tpl", BaseURL: baseURL,
@@ -172,7 +171,8 @@ func TestGeminiCountTokensFailoverRetriesNextAccount(t *testing.T) {
 	srv := up.srv(t)
 	accA := geminiCountTokensAcc(1, 1, geminiCountTokensTpl(1, srv.URL, ""), "sk-a")
 	accB := geminiCountTokensAcc(2, 2, geminiCountTokensTpl(2, srv.URL, ""), "sk-b")
-	p, sink, usageStore, _ := geminiCountTokensFailoverProxy(t, []*domain.Account{accA, accB}, 3)
+	accFixed := geminiCountTokensAcc(3, 3, geminiCountTokensTpl(3, srv.URL, "models/fixed:generateContent"), "sk-fixed")
+	p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{accA, accFixed, accB}, 2)
 
 	rec := httptest.NewRecorder()
 	AIRouter(p).ServeHTTP(rec, geminiCountTokensRequest(t, "goog", "", geminiCountTokensBody))
@@ -193,7 +193,13 @@ func TestGeminiCountTokensFailoverRetriesNextAccount(t *testing.T) {
 	require.Equal(t, string(domain.Err429), rows[0].ErrorType, "429 的分类与其它格式同源")
 	require.Equal(t, "429", rows[0].Outcome, "429 在 flow 词表里是独立 token（可重试、非终态）")
 
-	usageRows, _ := drainCountTokensSurface(t, p, usageStore, &captureLogStore{})
+	for _, id := range []int64{accA.ID, accB.ID} {
+		ri, ok := p.sched.Runtime(id)
+		require.True(t, ok)
+		require.Zero(t, ri.Concurrency, "重试成功后两个账号的槽都应释放")
+	}
+	usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
+	require.Empty(t, errRows, "已恢复的上游失败只记 attempt_logs")
 	require.Empty(t, usageRows, "countTokens 零用量：重试成功也不得产生 usage 行")
 	require.Zero(t, p.rec.Pending())
 }
@@ -322,61 +328,17 @@ func TestGeminiCountTokensAttemptsCappedByConfig(t *testing.T) {
 	require.ElementsMatch(t, []string{"sk-a", "sk-b", "sk-c"}, keys, "三个账号各一次：%v", keys)
 }
 
-// TestGeminiCountTokensUnsupportedHopIsZeroCost A5①（spec §4 S1.5）：组里混装
-// 「模板展开不出 `{action}`」的账号时，请求**照旧成功**且那一跳**零上游、零记录、
-// 不计数**——能力边界不是一次上游失败。
-//
-// 断言与选号顺序无关（探索表是加权随机）：静态模板的账号**永不出网**，所以「恰好
-// 一次上游调用 + 凭据恒为 sk-b + 计数 +0 + 三条记录面全空」在任何顺序下都成立；
-// 「静态账号确实会产出哨兵」由下面的直接单跳断言提供（这才是确定性证据）。
-//
-// A/B 双裁补丁钉住三件事：
-//  1. **dispatch 观察不泄漏**（阻塞 1）：哨兵跳必须 `dispatch.abandon()`——
-//     `rec.GlobalInflight()==0`，否则每救回一次泄漏一个 AttemptContext，累积到
-//     EffectiveMaxInflight 后 `Begin` 对所有请求回零 ctx（quality/flow 全哑、
-//     停机排空永远超时）；
-//  2. **并发槽不泄漏**（阻塞 2）：成功出口必须 `Release()`——两个账号的
-//     `Runtime().Concurrency` 都回 0（首跳靠 leaseGuard，第 ≥2 跳靠 attempt 自己）；
-//  3. **入站头照旧透传**（阻塞 3）：`rawJSON` 的 header 实参必须是 `r.Header`，
-//     `X-Client-Tenant` 在 `:countTokens` 也得到上游（default-allow + 唯一
-//     `relayDeny` 的不变量）。
-func TestGeminiCountTokensUnsupportedHopIsZeroCost(t *testing.T) {
+// 混装组的首个候选写死了动作。预算只有一次，必须留给真正支持计数的账号。
+func TestGeminiCountTokensStaticFirstKeepsAttemptBudget(t *testing.T) {
 	up := &geminiCountTokensUpstream{steps: []int{http.StatusOK}}
 	srv := up.srv(t)
-	staticTpl := geminiCountTokensTpl(1, srv.URL, "v1beta/models/{model}:generateContent")
-	okTpl := geminiCountTokensTpl(2, srv.URL, "")
-	accStatic := geminiCountTokensAcc(1, 1, staticTpl, "sk-a")
-	accOK := geminiCountTokensAcc(2, 2, okTpl, "sk-b")
-	p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{accStatic, accOK}, 3)
+	accStatic := geminiCountTokensAcc(1, 1, geminiCountTokensTpl(1, srv.URL, "v1beta/models/{model}:generateContent"), "sk-a")
+	accOK := geminiCountTokensAcc(2, 2, geminiCountTokensTpl(2, srv.URL, ""), "sk-b")
+	p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{accStatic, accOK}, 1)
 	obs, _ := wireObserverHarness(t, p)
 	readLog := captureGeminiLog(t, p)
 	before := GeminiCountTokensUnsupported()
 
-	// 确定性一半：静态模板的那一跳必须回哨兵（code=0、未 handled、零上游调用），
-	// 且入站 request 是**真 request**（header 实参要能读到它）。
-	{
-		hopRec := httptest.NewRecorder()
-		hopReq := geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody)
-		hopReq.Header.Set("X-Client-Tenant", "tenant-hop")
-		sel := &api.Selection{AccountID: 1, TemplateID: 1, UpstreamKey: "sk-a",
-			BaseURL: srv.URL, CredentialType: credential.TypeCustom, Upstream: staticTpl.Upstream}
-		code, body, hdr, handled, err := (&geminiCountTokensAttempt{p: p}).call(
-			context.Background(), hopRec, hopReq, "req", 10, time.Now(), sel, "gemini-2.5-pro",
-			[]byte(geminiCountTokensBody), attemptState{format: domain.FormatGemini})
-		require.True(t, errors.Is(err, errCountTokensUnsupported),
-			"模板展开不出 {action} ⇒ 能力边界哨兵（不是 network 错误）")
-		require.Zero(t, code, "哨兵跳不带上游状态码")
-		require.Nil(t, body)
-		require.Nil(t, hdr)
-		require.False(t, handled, "哨兵跳不得是终态（必须可重试到下一跳）")
-		require.Zero(t, hopRec.Body.Len(), "哨兵跳不写客户端响应")
-		require.Zero(t, up.count(), "哨兵跳零上游调用（不许发成写死的动作）")
-	}
-	// 逐跳日志：上面那一次直接调用已经写了**一行**（日志按跳、计数按请求）。
-	require.Equal(t, 1, countLogMsg(readLog(), geminiCountTokensHopLogMsg),
-		"哨兵跳逐跳留痕：单跳 = 一行")
-
-	// 端到端一半：混装组照旧成功，且能力边界跳不留痕（记录面），但**留一行日志**。
 	e2eReq := geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody)
 	e2eReq.Header.Set("X-Client-Tenant", "tenant-e2e")
 	rec := httptest.NewRecorder()
@@ -388,42 +350,71 @@ func TestGeminiCountTokensUnsupportedHopIsZeroCost(t *testing.T) {
 	require.Equal(t, []string{"sk-b"}, up.seenKeys(), "唯一出网的那一跳用的是健康账号凭据")
 	require.Equal(t, []string{"tenant-e2e"}, up.seenTenants(),
 		"入站头照旧透传（`rawJSON` 的 header 实参必须是 r.Header，传 nil 会静默丢全部客户端头）")
-	require.Empty(t, sink.snapshot(), "能力边界跳不落 attempt_logs（没有上游参与）")
-	require.Equal(t, before, GeminiCountTokensUnsupported(),
-		"救回的场景不得计数（否则运维面看到的是一次「不支持」事故）")
-	require.Zero(t, obs.GlobalInflight(),
-		"哨兵跳必须 dispatch.abandon()：泄漏的 AttemptContext 会一路累积到 EffectiveMaxInflight")
-	concurrencyOf := func(id int64) int64 {
-		ri, ok := p.sched.Runtime(id)
-		require.True(t, ok, "账号 %d 的运行时必须在快照里", id)
-		return ri.Concurrency
-	}
-	require.Zero(t, concurrencyOf(1), "静态模板账号：哨兵跳零上游 ⇒ 并发槽必须回 0")
-	require.Zero(t, concurrencyOf(2),
-		"救回的那一跳是第 2 跳：成功出口必须自己 Release（否则每救回一次永久吃一个槽）")
-	require.Equal(t, 2, countLogMsg(readLog(), geminiCountTokensHopLogMsg),
-		"端到端又添一行：救回场景里被跳过的那个账号必须留痕"+
-			"（否则「某模板扛不住这个动作、每请求白烧一跳」运维面不可见）")
-	require.Zero(t, countLogMsg(readLog(), geminiCountTokensDropLogMsg),
-		"救回场景不写 fail-closed 日志（没有 404）")
+	require.Empty(t, sink.snapshot())
+	require.Equal(t, before, GeminiCountTokensUnsupported())
+	require.Zero(t, obs.GlobalInflight(), "不能泄漏 AttemptContext")
+	static, ok := p.sched.Runtime(1)
+	require.True(t, ok)
+	require.Nil(t, static.LastUsedAt, "不能先占静态账号的槽再退回")
+	require.Zero(t, static.Concurrency)
+	dynamic, ok := p.sched.Runtime(2)
+	require.True(t, ok)
+	require.NotNil(t, dynamic.LastUsedAt)
+	require.Zero(t, dynamic.Concurrency)
+	require.Zero(t, countLogMsg(readLog(), geminiCountTokensHopLogMsg), "未派发的候选不是一次尝试")
+	require.Zero(t, countLogMsg(readLog(), geminiCountTokensDropLogMsg))
 	usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
 	require.Empty(t, usageRows)
-	require.Empty(t, errRows, "能力边界跳不落 err_logs（端点能力边界不是上游故障）")
+	require.Empty(t, errRows)
 }
 
-// TestGeminiCountTokensUnsupportedAllHopsCountOnce A5②（spec §4 S1.5 + A5）：全部
-// 跳都是能力边界 ⇒ **一次** 404 google 信封 + 计数**恰 +1**（不是每跳一次），
-// 且 attempt_logs/err_logs 零新增、上游零调用。
-//
-// A/B 补充：两跳的 dispatch 都必须收尾（`GlobalInflight()==0`），且两跳**各留一行**
-// 逐跳日志（计数仍只 +1 —— 日志按跳、计数按请求，这是有意的不对称）。
-func TestGeminiCountTokensUnsupportedAllHopsCountOnce(t *testing.T) {
+// 普通生成仍可预留写死生成动作的模板；只占住有能力的账号时，计数应返回可重试的 429。
+func TestGeminiCountTokensTemporarilyUnavailable(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			up := &geminiCountTokensUpstream{steps: []int{http.StatusOK}}
+			srv := up.srv(t)
+			a := geminiCountTokensAcc(1, 1, geminiCountTokensTpl(1, srv.URL, "v1beta/models/{model}:generateContent"), "sk-a")
+			b := geminiCountTokensAcc(2, 2, geminiCountTokensTpl(2, srv.URL, "v1beta/models/{model}:{action}"), "sk-b")
+			a.MaxConcurrency, b.MaxConcurrency = 1, 1
+			p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{a, b}, 1)
+			if status == http.StatusTooManyRequests {
+				reserve := func(id string) *api.Selection {
+					sel, _, _, err := p.selectWithPlan(10, domain.FormatGemini, "gemini-2.5-pro", api.AttemptPlanIdentity{RequestID: id, UserID: 1, ApplyModelMapping: true})
+					require.NoError(t, err)
+					return sel
+				}
+				first, second := reserve("gen-a"), reserve("gen-b")
+				require.Equal(t, a.ID, first.AccountID)
+				require.Equal(t, b.ID, second.AccountID)
+				first.HandleOrDetached().Release()
+				defer second.HandleOrDetached().Release()
+			} else {
+				p.sched = newTestSchedulerForPlan(t) // 只有组快照，尚未发布决策
+			}
+			before := GeminiCountTokensUnsupported()
+			rec := httptest.NewRecorder()
+			AIRouter(p).ServeHTTP(rec, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
+			usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
+			require.Equal(t, status, rec.Code, rec.Body.String())
+			require.Equal(t, "1", rec.Header().Get("Retry-After"))
+			require.Equal(t, before, GeminiCountTokensUnsupported())
+			require.Zero(t, up.count())
+			require.Empty(t, sink.snapshot())
+			require.Empty(t, usageRows)
+			require.Empty(t, errRows)
+		})
+	}
+}
+
+// 所有候选均不支持 {action}：一次 404，未预留、无派发、无失败记录。
+func TestGeminiCountTokensAllStaticCountOnce(t *testing.T) {
 	up := &geminiCountTokensUpstream{steps: []int{http.StatusOK}}
 	srv := up.srv(t)
 	accA := geminiCountTokensAcc(1, 1, geminiCountTokensTpl(1, srv.URL, "v1beta/models/{model}:generateContent"), "sk-a")
 	accB := geminiCountTokensAcc(2, 2, geminiCountTokensTpl(2, srv.URL, "models/fixed:generateContent"), "sk-b")
-	p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{accA, accB}, 3)
-	obs, _ := wireObserverHarness(t, p)
+	p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{accA, accB}, 1)
+	obs, flow := wireObserverHarness(t, p)
 	readLog := captureGeminiLog(t, p)
 	before := GeminiCountTokensUnsupported()
 
@@ -435,129 +426,150 @@ func TestGeminiCountTokensUnsupportedAllHopsCountOnce(t *testing.T) {
 	require.Equal(t, 404, int(gjson.Get(body, "error.code").Int()), body)
 	require.Equal(t, "NOT_FOUND", gjson.Get(body, "error.status").String(), body)
 	require.Equal(t, geminiCountTokensUnsupportedMsg, gjson.Get(body, "error.message").String(), body)
-	require.Zero(t, up.count(), "能力边界跳零上游调用（哪怕两跳都不支持）")
-	require.Equal(t, before+1, GeminiCountTokensUnsupported(),
-		"每次客户端请求**恰 +1**（不是每跳 +1：两跳都失败也只记一次）")
+	require.Zero(t, up.count())
+	require.Equal(t, before+1, GeminiCountTokensUnsupported())
 	require.Equal(t, 1, countLogMsg(readLog(), geminiCountTokensDropLogMsg), "fail-closed 日志恰一行")
-	require.Equal(t, 2, countLogMsg(readLog(), geminiCountTokensHopLogMsg),
-		"逐跳日志按跳计：两跳各一行（与计数的「每请求 +1」是两个口径）")
-	require.Zero(t, obs.GlobalInflight(),
-		"两层循环里每个哨兵跳都 abandon：两跳都不许留悬挂 AttemptContext")
-	require.Empty(t, sink.snapshot(), "能力边界跳不落 attempt_logs")
+	require.Zero(t, countLogMsg(readLog(), geminiCountTokensHopLogMsg))
+	for _, acc := range []*domain.Account{accA, accB} {
+		ri, ok := p.sched.Runtime(acc.ID)
+		require.True(t, ok)
+		require.Nil(t, ri.LastUsedAt)
+		require.Zero(t, ri.Concurrency)
+	}
+	require.Zero(t, obs.GlobalInflight())
+	require.Zero(t, snapshotQualityAttempts(obs))
+	require.Empty(t, flow.snapshot())
+	require.Empty(t, sink.snapshot())
 	usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
 	require.Empty(t, usageRows)
 	require.Empty(t, errRows, "fail-closed 不落 err_logs")
 }
 
-// TestGeminiCountTokensMixedSentinelKeepsUpstreamFailure A/B 次要 1：**前跳真上游
-// 故障 + 末跳哨兵** ⇒ 耗尽面必须是上游故障（502 google 信封 + err_logs 一条），
-// 不是 404。判据从「末跳是哨兵」收紧成「**全跳**都是哨兵」——否则一次真实的 5xx
-// 会被静默改写成「配置不支持」，客户端拿 404、`err_logs` 零条，排障面整段消失。
-//
-// 上游调用次数与顺序无关（静态模板的账号永不出网 ⇒ 恰 1 次）；但**跳序**不无关：
-// 候选按 AccountID 升序，故账号编号让 5xx 在前、哨兵在后——这正是旧实现（末跳哨兵
-// ⇒ 404）的可触发序，也是本用例的钉点。
-func TestGeminiCountTokensMixedSentinelKeepsUpstreamFailure(t *testing.T) {
-	up := &geminiCountTokensUpstream{steps: []int{http.StatusInternalServerError}}
-	srv := up.srv(t)
-	// 账号编号刻意让**哨兵跳在后**（候选按 AccountID 升序，见 `classifyRouteCandidates`）：
-	// 「前跳真 5xx + 末跳哨兵」正是旧实现把上游故障改写成 404 的那条路径，顺序反过来
-	// （哨兵在前、5xx 在后）旧实现也能过 ⇒ 钉不住。
-	okTpl := geminiCountTokensTpl(1, srv.URL, "")
-	staticTpl := geminiCountTokensTpl(2, srv.URL, "v1beta/models/{model}:generateContent")
-	accOK := geminiCountTokensAcc(1, 1, okTpl, "sk-a")
-	accStatic := geminiCountTokensAcc(2, 2, staticTpl, "sk-b")
-	p, _, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{accOK, accStatic}, 3)
-	obs, _ := wireObserverHarness(t, p)
-	readLog := captureGeminiLog(t, p)
-	before := GeminiCountTokensUnsupported()
+// 空地址使账号不可预留，但不影响当前模板是否能展开 {action}。
+func TestGeminiCountTokensEmptyOrigin(t *testing.T) {
+	const fixed = "v1beta/models/{model}:generateContent"
+	for _, tc := range []struct {
+		name, path string
+		status     int
+		delta      int64
+	}{
+		{"fixed", fixed, http.StatusNotFound, 1},
+		{"capable", "v1beta/models/{model}:{action}", http.StatusTooManyRequests, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &geminiCountTokensUpstream{steps: []int{http.StatusOK}}
+			accs := []*domain.Account{
+				geminiCountTokensAcc(1, 1, geminiCountTokensTpl(1, up.srv(t).URL, fixed), "sk-a"),
+				geminiCountTokensAcc(2, 2, geminiCountTokensTpl(2, "", tc.path), "sk-b"),
+			}
+			p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, accs, 1)
+			obs, flow := wireObserverHarness(t, p)
+			before := GeminiCountTokensUnsupported()
+			rec := httptest.NewRecorder()
+			AIRouter(p).ServeHTTP(rec, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
+			usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
 
-	rec2 := httptest.NewRecorder()
-	AIRouter(p).ServeHTTP(rec2, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
-
-	body := rec2.Body.String()
-	require.Equal(t, http.StatusBadGateway, rec2.Code,
-		"真实上游 5xx 必须照旧走耗尽面（seed-5xx 归一 502），不得变成 404：%s", body)
-	require.Equal(t, "UNAVAILABLE", gjson.Get(body, "error.status").String(), body)
-	require.Equal(t, "Upstream request failed", gjson.Get(body, "error.message").String(), body)
-	require.NotEqual(t, geminiCountTokensUnsupportedMsg, gjson.Get(body, "error.message").String(),
-		"断言的另一半：不是 fail-closed 的固定文案")
-	require.Equal(t, 1, up.count(), "只有真模板那一跳出网")
-	require.Equal(t, before, GeminiCountTokensUnsupported(),
-		"不是「全跳哨兵」⇒ 不得计 fail-closed（否则 404 与计数会一起说谎）")
-	require.Zero(t, countLogMsg(readLog(), geminiCountTokensDropLogMsg), "不写 fail-closed 日志")
-	require.Equal(t, 1, countLogMsg(readLog(), geminiCountTokensHopLogMsg), "哨兵那一跳仍留一行")
-	require.Zero(t, obs.GlobalInflight(), "混合耗尽：两跳的 dispatch 都必须收尾")
-
-	usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
-	require.Empty(t, usageRows)
-	require.Len(t, errRows, 1, "真实上游故障必须落一条 err_logs（这正是旧实现静默丢掉的那条）")
-	require.Equal(t, http.StatusInternalServerError, errRows[0].StatusCode,
-		"err_logs 记的是上游 500（不是 404/502）")
-	require.Equal(t, int64(1), errRows[0].AccountID,
-		"归因必须是**真失败**的账号（1），不是末跳那个模板写死的账号（2）——"+
-			"哨兵跳零上游、没有账号级事实，顶掉归因等于把故障记到无辜账号名下")
-	require.NotNil(t, errRows[0].AttemptOrdinal, "耗尽面的 err_logs 必须带尝试序号（S3 去重锚）")
-	require.Equal(t, int16(1), *errRows[0].AttemptOrdinal,
-		"尝试序号也取真失败那一跳（5xx 账号 1 是第 1 跳），不是哨兵跳的序号（第 2 跳）")
-	// 文案面（A/B 三裁阻塞 1）：`lastErrMsg` 与 lastCode/lastErr 同族——哨兵跳的
-	// `classifyFailoverAttempt` 返回值是**哨兵自己的 err.Error()**，不许顶掉上游
-	// 事实。它会同时污染两处：`writeFailoverExhausted` 的 `error_message_contains`
-	// 规则匹配，以及落库的 `err_logs.error_message`。
-	require.NotNil(t, errRows[0].ErrorMessage, "err_logs 必须带上游文案")
-	require.Equal(t, "upstream says INTERNAL", *errRows[0].ErrorMessage,
-		"落库文案必须是**上游那一跳**的（末跳哨兵的 \"count tokens unsupported …\" 不算）")
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			require.Equal(t, tc.delta, GeminiCountTokensUnsupported()-before)
+			for _, a := range accs {
+				ri, ok := p.sched.Runtime(a.ID)
+				require.True(t, ok)
+				require.Nil(t, ri.LastUsedAt)
+				require.Zero(t, ri.Concurrency)
+			}
+			require.Zero(t, up.count())
+			require.Zero(t, obs.GlobalInflight())
+			require.Zero(t, snapshotQualityAttempts(obs))
+			require.Empty(t, flow.snapshot())
+			require.Empty(t, sink.snapshot())
+			require.Empty(t, usageRows)
+			require.Empty(t, errRows)
+		})
+	}
 }
 
-// TestGeminiCountTokensSentinelFirstKeepsUpstreamFailureAttribution A/B 三裁覆盖缺口：
-// **哨兵在前、真失败在后**（`attempts` 用尽前 2 跳：哨兵 → 5xx）。
-//
-// 为什么必须补这一条：`exhaustSel` 的初值是**首跳的 sel**。上一个用例把真失败排在
-// 首跳，于是「删掉 `exhaustSel = sel`」这个变异照样绿（初值恰好就是真失败账号）——
-// 归因正确性没有被钉住。这里让真失败落在**第 2 跳**：只有那句赋值真的执行，
-// `err_logs` 的 account/ordinal 才是 2；赋值被删 ⇒ 归因退回哨兵账号 1 ⇒ 红。
-//
-// 顺带把「末跳是哨兵」的反向序也覆盖掉：旧实现（判据只看末跳）在这一序下不退化成
-// 404（末跳是真 5xx），所以它的红点是文案与归因，与上一个用例互补。
-func TestGeminiCountTokensSentinelFirstKeepsUpstreamFailureAttribution(t *testing.T) {
-	up := &geminiCountTokensUpstream{steps: []int{http.StatusInternalServerError}}
-	srv := up.srv(t)
-	// 账号编号让**哨兵在前**（候选按 AccountID 升序，见 `classifyRouteCandidates`）。
-	staticTpl := geminiCountTokensTpl(1, srv.URL, "v1beta/models/{model}:generateContent")
-	okTpl := geminiCountTokensTpl(2, srv.URL, "")
-	accStatic := geminiCountTokensAcc(1, 1, staticTpl, "sk-a")
-	accOK := geminiCountTokensAcc(2, 2, okTpl, "sk-b")
-	p, _, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{accStatic, accOK}, 3)
-	obs, _ := wireObserverHarness(t, p)
-	readLog := captureGeminiLog(t, p)
-	before := GeminiCountTokensUnsupported()
+// 静态候选在真实失败之前、之后、两次失败之间都不占 ordinal，不覆盖最后一次失败的归因。
+func TestGeminiCountTokensMixedKeepsUpstreamFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name                                  string
+		steps                                 []int
+		staticID                              int64
+		wantCode                              int
+		wantStatus, wantMessage, wantUpstream string
+	}{
+		{"static last", []int{500}, 2, 502, "UNAVAILABLE", "Upstream request failed", "upstream says INTERNAL"},
+		{"static first", []int{500}, 1, 502, "UNAVAILABLE", "Upstream request failed", "upstream says INTERNAL"},
+		{"static before 429", []int{429}, 1, 429, "RESOURCE_EXHAUSTED", "rate limited", "upstream says RESOURCE_EXHAUSTED"},
+		{"429 then 503", []int{429, 503}, 2, 502, "UNAVAILABLE", "Upstream request failed", "upstream says INTERNAL"},
+		{"503 then 429", []int{503, 429}, 2, 429, "RESOURCE_EXHAUSTED", "rate limited", "upstream says RESOURCE_EXHAUSTED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &geminiCountTokensUpstream{steps: tc.steps}
+			srv := up.srv(t)
+			var accs, capable []*domain.Account
+			for i := range len(tc.steps) + 1 {
+				id := int64(i + 1)
+				path := "v1beta/models/{model}:{action}"
+				if id == tc.staticID {
+					path = "v1beta/models/{model}:generateContent"
+				}
+				a := geminiCountTokensAcc(id, id, geminiCountTokensTpl(id, srv.URL, path), "sk-"+strconv.Itoa(i))
+				accs = append(accs, a)
+				if id != tc.staticID {
+					capable = append(capable, a)
+				}
+			}
+			p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, accs, 2)
+			obs, flow := wireObserverHarness(t, p)
+			readLog := captureGeminiLog(t, p)
+			before := GeminiCountTokensUnsupported()
+			rec := httptest.NewRecorder()
+			AIRouter(p).ServeHTTP(rec, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
+			usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
 
-	rec := httptest.NewRecorder()
-	AIRouter(p).ServeHTTP(rec, geminiCountTokensRequest(t, "bearer", "", geminiCountTokensBody))
+			body := rec.Body.String()
+			require.Equal(t, tc.wantCode, rec.Code, body)
+			require.Equal(t, tc.wantStatus, gjson.Get(body, "error.status").String(), body)
+			require.Equal(t, tc.wantMessage, gjson.Get(body, "error.message").String(), body)
+			require.Equal(t, before, GeminiCountTokensUnsupported())
+			require.Zero(t, countLogMsg(readLog(), geminiCountTokensDropLogMsg))
+			require.Zero(t, obs.GlobalInflight())
+			require.Empty(t, usageRows)
+			n := len(tc.steps)
+			require.Equal(t, n, up.count())
+			require.Len(t, errRows, 1)
+			last := errRows[0]
+			require.Equal(t, tc.steps[n-1], last.StatusCode)
+			require.Equal(t, capable[n-1].ID, last.AccountID)
+			require.NotNil(t, last.AttemptOrdinal)
+			require.Equal(t, int16(n), *last.AttemptOrdinal)
+			require.NotNil(t, last.ErrorMessage)
+			require.Equal(t, tc.wantUpstream, *last.ErrorMessage)
 
-	body := rec.Body.String()
-	require.Equal(t, http.StatusBadGateway, rec.Code,
-		"前跳哨兵 + 后跳真 5xx ⇒ 照旧耗尽的 502 面：%s", body)
-	require.Equal(t, "UNAVAILABLE", gjson.Get(body, "error.status").String(), body)
-	require.Equal(t, "Upstream request failed", gjson.Get(body, "error.message").String(), body)
-	require.Equal(t, 1, up.count(), "哨兵跳零上游：只有第 2 跳出网")
-	require.Equal(t, before, GeminiCountTokensUnsupported(), "不是「全跳哨兵」⇒ 不计数")
-	require.Equal(t, 1, countLogMsg(readLog(), geminiCountTokensHopLogMsg), "哨兵那一跳留一行")
-	require.Zero(t, countLogMsg(readLog(), geminiCountTokensDropLogMsg), "不写 fail-closed 日志")
-	require.Zero(t, obs.GlobalInflight(), "两跳的 dispatch 都必须收尾（哨兵那一跳靠 abandon）")
-
-	usageRows, errRows := drainCountTokensSurface(t, p, usageStore, errStore)
-	require.Empty(t, usageRows)
-	require.Len(t, errRows, 1, "真实上游故障必须落一条 err_logs")
-	require.Equal(t, http.StatusInternalServerError, errRows[0].StatusCode)
-	require.Equal(t, int64(2), errRows[0].AccountID,
-		"归因 = 第 2 跳那个**真失败**的账号；`exhaustSel = sel` 缺失时这里会退回哨兵账号 1")
-	require.NotNil(t, errRows[0].AttemptOrdinal)
-	require.Equal(t, int16(2), *errRows[0].AttemptOrdinal,
-		"序号同样是 2：耗尽面的事实成组取自同一跳（account/ordinal/code/message）")
-	require.NotNil(t, errRows[0].ErrorMessage)
-	require.Equal(t, "upstream says INTERNAL", *errRows[0].ErrorMessage,
-		"上游文案原样落库（前跳哨兵的文案不许冒名）")
+			rows, outcomes, keys := sink.snapshot(), flow.snapshot(), up.seenKeys()
+			require.Len(t, rows, n)
+			require.Len(t, outcomes, n)
+			require.Len(t, keys, n)
+			for i, status := range tc.steps {
+				require.Equal(t, capable[i].UpstreamKey, keys[i])
+				require.Equal(t, status, rows[i].StatusCode)
+				require.Equal(t, capable[i].ID, rows[i].AccountID)
+				require.Equal(t, int16(i+1), rows[i].Ordinal)
+				require.EqualValues(t, i+1, outcomes[i].Ordinal)
+				require.EqualValues(t, capable[i].ID, outcomes[i].AccountID)
+				if i == 0 {
+					require.Nil(t, outcomes[i].PreviousAttemptID)
+				} else {
+					require.NotNil(t, outcomes[i].PreviousAttemptID)
+					require.Equal(t, outcomes[i-1].ID, *outcomes[i].PreviousAttemptID)
+				}
+			}
+			ri, ok := p.sched.Runtime(tc.staticID)
+			require.True(t, ok)
+			require.Nil(t, ri.LastUsedAt)
+			require.Zero(t, countLogMsg(readLog(), geminiCountTokensHopLogMsg))
+		})
+	}
 }
 
 // TestCountTokensAttemptAndSinkInterfaces S1 结构断言（spec §10.1）：attempt 只要
