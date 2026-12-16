@@ -41,7 +41,7 @@ pnpm gen:api        # openapi/openapi.yaml 变更后必跑，重生成 src/lib/a
 - **401 全局拦截**：QueryCache/MutationCache onError 统一清 token 跳登录页，页面级不写 401 处理
 - **供应商功能开关**：供应商相关 UI 一律经 `useFeatures()`（`GET /api/user/features`，唯一 query key，会话内只请求一次）+ `lib/supplier-visibility.ts` 判定，页面不自行探测供应商端点；内容面 fail-closed（加载中 / 失败按关闭渲染）；供应商路由经 `SupplierFeatureGate`（未登录跳登录 → 加载中空 → 关闭 404 → 角色门控）。不得新增 `['user']` 整前缀的 `invalidateQueries`（会命中开关的缓存键）
 - **支付网关开关**：同一 `useFeatures()` 的 `payment`（运行时设置 `payment.enabled`）+ `lib/payment-visibility.ts` 判定支付订单/支付账户/钱包三页的菜单与面包屑；三页路由同在 `PaymentFeatureGate` 支内（分支序同供应商闸门，管理面两页再过 `RequireAdmin`）。开关可运行时改动：设置页保存该键后按 `FEATURES_QUERY_KEY` 定向失效，其余会话刷新后生效
-- **设置页的邮件模板卡片（切片 E3 起 5 张）**：`pages/settings.tsx` 的 `MailTemplateCard`
+- **设置页的邮件模板卡片（切片 E3 起 4 张卡；后端有 5 个 purpose，`invite` 无卡片）**：`pages/settings.tsx` 的 `MailTemplateCard`
   按 purpose 渲染，**占位符提示与 placeholder 的唯一来源是 `MAIL_TEMPLATE_VARS`**
   （`register_code`/`reset_code`/`balance_warning`/`subscription_renewal_failed`）：缺省
   `settings.mailTemplate.hint` 只写 `{{code}} {{ttl_minutes}}`，所以**任何新 purpose 都要显式

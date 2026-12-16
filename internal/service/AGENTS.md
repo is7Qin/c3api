@@ -307,13 +307,18 @@
 
 - 2026-12（`subscription-email` E3，续费失败/宽限邮件提醒）：新增邮件模板 purpose
   `subscription_renewal_failed`（`domain.EmailTemplateSubscriptionRenewalFailed`，管理面
-  `ListMailTemplates` 的切片 4→5、openapi enum 两处、web 设置页第 5 张卡）。`MailSendTask`
+  `ListMailTemplates` 的切片 4→5、openapi enum 两处、web 设置页第 **4** 张卡——后端 5 个
+  purpose 里 `invite` 在 UI 侧无卡片，是既有缺口）。`MailSendTask`
   加 `PlanName`/`PeriodEnd`/`GraceDays`/`AmountMillis`（金额单位 **1e-9 USD**），`deliver`
   只在 purpose 匹配时填 vars（`{{amount}}` 走 `httpface.FormatUSDFromMilli` 的整数定点路径，
   `{{period_end}}` 由 sweep 侧预格式化）。sweep 侧：`renewOne` 返回 `(outcome, *renewalFailedMail,
   error)`，只有「余额不足且**新建** pending 单」那一轮非 nil，`SweepOnce` 在事务提交后
   `enqueueRenewalMail`（守卫全部静默、不计 `Failures`、队列满丢弃不补发）。**不变量**：邮件
-  永不回滚续费、永不发第二封、日志永不出现邮箱（形状门见 sweep 节）。
+  永不回滚续费、永不发第二封、日志永不出现邮箱（形状门见 sweep 节：位置断言钉住入队点落在
+  `case renewErr != nil:` 之后的 `default:` 分支，`user.Email` 只许出现两处；行为面用 fake 的
+  40P01/55P03 事务失败证明「载荷已产生但事务没提交 ⇒ 0 封」）。模板 purpose 一致性
+  （`Valid()` / 默认模板 / `ListMailTemplates` 顺序）由 `TestMailTemplatePurposesConsistent`
+  从 `domain/email.go` 源码发现 purpose 后逐项断言，新增第 6 个 purpose 时三处漏改即红。
 - 2026-12（`subscription-contract` 0024，契约步的业务清理，spec §1.1 / C24-8 / 复核 F1·L8）：
   三条生产行为改动，全部为了让 `orders` 的两条**部分唯一**在真实数据上可满足——
   1. **checkout 关旧未决订阅单**：`CancelAbandonedPurchasePendings` 的单条 SQL 变成
@@ -736,7 +741,12 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   定点路径，`{{plan_name}}` 与续费价同一次 `GetPlan`（plan 软删/缺失 ⇒ `#<plan_id>`，**不新增
   查询**）。**日志只有 `lane=renew` / `mail=enqueued|skipped` / `subscription_id` / `reason`**：
   绝不落邮箱/正文/模板变量（`auth_email.go:68` 的 `logx.String("email", …)` 是反例），形状门在
-  `subscription_sweep_test.go` 的 `TestSubscriptionSweepMailPrivacyShape`。
+  `subscription_sweep_test.go` 的 `TestSubscriptionSweepMailPrivacyShape`：除了字段黑名单，
+  它还用**位置断言**钉住分支绑定（入队点必须在 `case renewErr != nil:` 之后、`switch outcome {`
+  之前、`renewOne` 函数体之外，且落在 `default:` 分支的第一段）与**邮箱值落点**
+  （`user.Email` 全文件只许出现两处：判空 + 任务字段）。行为面是
+  `TestSweepRenewalMailTxFailureSkipsEnqueue`（fake 注入 40P01/55P03；`runClosure` 形态让闭包
+  先跑完、提交再失败，证明「载荷已产生但事务没提交 ⇒ 0 封」，真库无法确定性造死锁）。
 - **事件词表新增四个 worker 动作**：`scheduled_activated` / `renewed` / `renewal_failed` /
   `expired`（`actor_kind='worker'`）。它们与 HTTP 面的事件共用一张表，admin 页按开放词表
   原样展示（`subscriptions.tsx`），**不为它们建 i18n 叶子**。
@@ -754,12 +764,14 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `period_end <= now < period_end + grace` 的窗口内 ⇒ 两列成对 / 派生 canceled 不授予 /
   重跑无新增事件 / 付款回调不复活）；非 PG 面（生命周期/动态间隔/单趟有界/失效合并/
   `renewalPrice` 的 D6 与跳过哨兵/慢轮谓词、E3 的入队门真值表
-  `TestSweepRenewalMailGate`/`TestSweepRenewalMailLogs` 与隐私形状门
-  `TestSubscriptionSweepMailPrivacyShape`）在 `subscription_sweep_test.go`；E3 的真库触发面
+  `TestSweepRenewalMailGate`/`TestSweepRenewalMailLogs`/`TestSweepRenewalMailTxFailureSkipsEnqueue`
+  与隐私形状门 `TestSubscriptionSweepMailPrivacyShape`）在 `subscription_sweep_test.go`；E3 的真库触发面
   `TestSweepRenewalReminderMail_PG`（新建 pending 单恰一封 + 变量/时区、重跑不重复、余额足 /
   admin 免单 / 邮件未配置 / 未装配 enqueuer ⇒ 0 封、`Enqueue` 报错不回滚）。续费提醒的
   **worker 面**（purpose-scoped vars、`FormatUSDFromMilli` 定点金额、缺行回退默认模板）在
-  `mailer_renewal_test.go`；模板渲染/列表 4→5 在 `mailer_render_test.go`。
+  `mailer_renewal_test.go`；模板渲染/列表 4→5 在 `mailer_render_test.go`，其中
+  `TestMailTemplatePurposesConsistent` 从 `domain/email.go` 源码发现**全部** purpose 再逐项断言
+  （`Valid()` / 默认模板非空 / `ListMailTemplates` 顺序），第 6 个 purpose 漏登记三处之一即红。
 
 ## 订阅运营报表与事件保留期清理（spec `subscription-reports` 切片 F）
 

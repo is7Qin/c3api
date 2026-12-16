@@ -5,6 +5,12 @@ package service
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -291,4 +297,95 @@ func TestListMailTemplatesIncludesRenewalFailed(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 5)
 	require.Equal(t, "custom", rows[4].Subject)
+}
+
+// declaredTemplatePurposes 从 `domain/email.go` 的源码里取出**所有**
+// `EmailTemplatePurpose` 常量的字面量（按声明顺序）。
+//
+// 为什么不手写清单：手写清单只能证明「我列的这几个都对」——第 6 个 purpose 加进
+// domain 后清单不会自动变长，漂移照样溜过去。扫源码让「新增 purpose」本身成为这条
+// 用例的输入（照 `internal/architecture` 的源码门先例）。
+func declaredTemplatePurposes(t *testing.T) []domain.EmailTemplatePurpose {
+	t.Helper()
+	_, self, _, ok := runtime.Caller(0)
+	require.True(t, ok, "runtime.Caller(0) 必须可用")
+	path := filepath.Join(filepath.Dir(self), "..", "domain", "email.go")
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+	require.NoError(t, err, "domain/email.go 必须可解析（它是 purpose 集合的唯一事实源）")
+
+	var out []domain.EmailTemplatePurpose
+	ast.Inspect(f, func(n ast.Node) bool {
+		decl, ok := n.(*ast.GenDecl)
+		if !ok || decl.Tok != token.CONST {
+			return true
+		}
+		for _, spec := range decl.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			// 只收显式标了 `EmailTemplatePurpose` 类型的常量：同一个文件的
+			// `EmailCodePurpose` 常量块必须被排除。
+			ident, ok := vs.Type.(*ast.Ident)
+			if !ok || ident.Name != "EmailTemplatePurpose" {
+				continue
+			}
+			for _, v := range vs.Values {
+				lit, ok := v.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				s, uerr := strconv.Unquote(lit.Value)
+				require.NoError(t, uerr)
+				out = append(out, domain.EmailTemplatePurpose(s))
+			}
+		}
+		return true
+	})
+	require.NotEmpty(t, out, "扫描面不得为空：0 个 purpose 会让本用例恒绿")
+	return out
+}
+
+// TestMailTemplatePurposesConsistent 每个 purpose 的三件事必须同时成立（评审 observation）：
+// `Valid()` 认它 / 默认模板非空且带 `{{app_name}}` / 出现在 `ListMailTemplates` 的同一
+// 顺序里。
+//
+// 为什么需要它：这三处是**三个独立的字面量清单**（domain 常量、`DefaultEmailTemplate`
+// 的 switch、`mailer.go` 的 purpose 切片），加第 6 个 purpose 时只改其中一两处不会被
+// 任何既有用例发现——`ListMailTemplates` 漏项会让管理面看不见模板却仍接受 PUT（handler
+// 只验 `Valid()`），`DefaultEmailTemplate` 漏项会让缺行回退落到 `default:` 的验证码模板
+// （用户收到一封带 `{{code}}` 的续费提醒）。
+func TestMailTemplatePurposesConsistent(t *testing.T) {
+	declared := declaredTemplatePurposes(t)
+	require.GreaterOrEqual(t, len(declared), 5,
+		"purpose 数量只增不减（当前 5 个：register_code/reset_code/balance_warning/invite/"+
+			"subscription_renewal_failed）；新增时下面的三处清单必须一起动")
+
+	seen := make(map[domain.EmailTemplatePurpose]bool, len(declared))
+	for _, p := range declared {
+		require.False(t, seen[p], "purpose 字面量重复：%s", p)
+		seen[p] = true
+		t.Run(string(p), func(t *testing.T) {
+			require.True(t, p.Valid(),
+				"domain 声明的 purpose 必须被 Valid() 认（否则管理面 list/update 一律 400）")
+			def := domain.DefaultEmailTemplate(p)
+			require.Equal(t, p, def.Purpose)
+			require.NotEmpty(t, def.Subject, "默认主题非空（缺行回退不能给空标题）")
+			require.NotEmpty(t, def.BodyText, "默认正文非空")
+			require.Contains(t, def.Subject+"\n"+def.BodyText, "{{app_name}}",
+				"默认模板（主题或正文）必须带品牌占位符：所有 purpose 的共同变量")
+		})
+	}
+
+	fs := newFakeStore()
+	svc := newMailService(t, fs)
+	rows, err := svc.ListMailTemplates(context.Background())
+	require.NoError(t, err)
+	got := make([]domain.EmailTemplatePurpose, 0, len(rows))
+	for _, r := range rows {
+		got = append(got, r.Purpose)
+	}
+	require.Equal(t, declared, got,
+		"ListMailTemplates 必须按 domain 的声明顺序覆盖**所有** purpose：新增第 6 个时两处"+
+			"一起改（顺序 = 管理面卡片顺序，也就是 openapi enum 的追加顺序）")
 }

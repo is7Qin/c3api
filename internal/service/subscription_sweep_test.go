@@ -787,7 +787,6 @@ func sweepMailPayload(userID int64, planName string, periodEnd time.Time, graceD
 func TestSweepRenewalMailGate(t *testing.T) {
 	ctx := context.Background()
 	periodEnd := time.Date(2027, 1, 15, 10, 0, 0, 0, time.UTC)
-	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 
 	t.Run("nil 载荷（复用/余额足/免单/已付单）⇒ 不入队", func(t *testing.T) {
 		svc, _ := sweepMailService(t, nil)
@@ -796,14 +795,6 @@ func TestSweepRenewalMailGate(t *testing.T) {
 		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
 		w.enqueueRenewalMail(ctx, 42, nil)
 		require.Empty(t, rec.snapshot())
-	})
-
-	t.Run("未装配 MailEnqueue ⇒ 静默跳过（不 panic、不入队）", func(t *testing.T) {
-		svc, fs := sweepMailService(t, nil)
-		require.Nil(t, svc.mailEnqueue, "测试替身刻意不装配")
-		u := sweepMailUser(t, fs, "sub@example.com")
-		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
-		w.enqueueRenewalMail(ctx, 42, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
 	})
 
 	t.Run("邮件未配置完整 ⇒ 跳过（enabled 但缺 host）", func(t *testing.T) {
@@ -904,14 +895,150 @@ func TestSweepRenewalMailGate(t *testing.T) {
 		require.Len(t, tasks, 1)
 		require.Equal(t, "2027-01-15T10:00:00Z", tasks[0].PeriodEnd)
 	})
+}
 
-	_ = now
+// sweepMailTxErrStore 只覆盖 `WithTx`（订阅写事务），其余读面委托 fakeStore：模拟 PG
+// 在 40P01（死锁）/55P03（锁不可用）下的事务失败。
+//
+// 两种形态：
+//   - `runClosure=false`：事务在第一条语句之前就失败（`renewOne` 的载荷恒为 nil）；
+//   - `runClosure=true`：闭包**先照常跑完**（余额不足分支把提醒载荷攒出来），随后让
+//     **提交**失败——这正是 E3-5 唯一真正危险的组合：`renewOne` 会带着**非 nil 的载荷**
+//     返回错误。只有第一次尝试跑闭包（后续重试在语句前就失败），所以最终返回值仍是
+//     「载荷 + error」，`SweepOnce` 若在错误分支入队就会当场发信。
+type sweepMailTxErrStore struct {
+	*fakeStore
+	plan       *domain.SubscriptionPlan
+	err        error
+	runClosure bool
+	attempts   int
+	closureErr error
+}
+
+func (s *sweepMailTxErrStore) WithTx(ctx context.Context, fn func(repository.TxStore) error) error {
+	s.attempts++
+	if s.runClosure && s.attempts == 1 {
+		s.closureErr = s.fakeStore.WithTx(ctx, fn)
+	}
+	return s.err
+}
+
+// GetPlan 直接返回种好的套餐，**不**碰 fakeStore：fake 的 `WithTx` 持锁贯穿整个闭包，
+// 闭包里再打 `fakeStore.GetPlan`（`renewalPrice` 会打）就是自死锁——Go 的 mutex 不可
+// 重入。生产里 `GetPlan` 走另一条连接，没有这个问题。
+func (s *sweepMailTxErrStore) GetPlan(context.Context, int64) (*domain.SubscriptionPlan, error) {
+	if s.plan == nil {
+		return nil, nil // nolint:nilnil // 「套餐行消失」是正常状态（与 fakeStore 的缺行语义同口径）
+	}
+	c := *s.plan
+	return &c, nil
+}
+
+// TestSweepRenewalMailTxFailureSkipsEnqueue E3-5 的**行为面**：续费事务没提交时
+// （40P01/55P03 重试耗尽）一封提醒都不许发。
+//
+// 形状门（`TestSubscriptionSweepMailPrivacyShape` 的位置断言）钉住「入队点在
+// `case renewErr != nil:` 之后的 `default:` 分支」；这条用例在 fake 上真的把事务打成
+// 死锁形态，让 `renewOne` 带着**非 nil 的载荷**返回错误，再断言 enqueuer 一次都没被
+// 调用。真库无法确定性制造死锁，故注入缝只在 fake（`sweepMailTxErrStore`，照
+// `sweepMailUserErrStore` 的写法）。
+func TestSweepRenewalMailTxFailureSkipsEnqueue(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	// seedRenewal 造一个「余额不足 ⇒ 新建 pending 单 + 提醒载荷」的续费现场：
+	// 用户余额 0 < 续费价 2e9、订阅到期 1 小时、auto_renew + grace 3 天。
+	seedRenewal := func(t *testing.T, fs *fakeStore) (*domain.Subscription, *domain.SubscriptionPlan) {
+		t.Helper()
+		plan := fs.seedPlan(domain.SubscriptionPlan{
+			Name: "Pro 30d", PeriodKind: domain.PeriodKindDays, PeriodCount: 30,
+			Price: 2_000_000_000, Allowance: 1_000_000_000, Enabled: true,
+		})
+		u := sweepMailUser(t, fs, "sub@example.com")
+		periodStart := now.Add(-30*24*time.Hour - time.Hour)
+		periodEnd := now.Add(-time.Hour)
+		sub := fs.seedSubscription(domain.Subscription{
+			UserID: u.ID, PlanID: plan.ID,
+			PeriodKind: string(plan.PeriodKind), PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance, GraceDays: 3,
+			Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourcePurchase,
+			StartedAt: periodStart, PeriodStart: periodStart, PeriodEnd: periodEnd,
+			AnchorDay: periodStart.Day(), AutoRenew: true,
+		})
+		fs.seedCycle(domain.SubscriptionCycle{
+			SubscriptionID: sub.ID, CycleIndex: 0, Segment: 0, PlanID: plan.ID,
+			PeriodKind: string(plan.PeriodKind), PeriodCount: plan.PeriodCount,
+			Price: plan.Price, Allowance: plan.Allowance,
+			PeriodStart: periodStart, PeriodEnd: periodEnd, IssuedAt: periodStart,
+		})
+		return sub, plan
+	}
+
+	t.Run("闭包已产生载荷、提交失败 ⇒ 整轮 0 封", func(t *testing.T) {
+		// ① 先证明「载荷 + error」这个组合真的会出现（否则下面的 0 封没有证明力）。
+		svc, fs := sweepMailService(t, nil)
+		svc.mailEnqueue = &sweepMailRecorder{}
+		sub, plan := seedRenewal(t, fs)
+		txStore := &sweepMailTxErrStore{fakeStore: fs, plan: plan, runClosure: true,
+			err: &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}}
+		svc.store = txStore
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+
+		outcome, reminder, err := w.renewOne(ctx, sub.ID, now)
+		require.NoError(t, txStore.closureErr, "事务闭包本身必须跑通（载荷在里面产生）")
+		require.Error(t, err)
+		require.Equal(t, sweepInsufficient, outcome)
+		require.NotNil(t, reminder, "余额不足且新建 pending 单 ⇒ 载荷非 nil")
+		require.Equal(t, subscriptionWriteRetryAttempts, txStore.attempts,
+			"40P01 必须走有界重试（总尝试 %d 次）", subscriptionWriteRetryAttempts)
+
+		// ② 同一形态下跑整轮：载荷存在但事务失败 ⇒ 一封都不发。
+		svc2, fs2 := sweepMailService(t, nil)
+		rec := &sweepMailRecorder{}
+		svc2.mailEnqueue = rec
+		sub2, plan2 := seedRenewal(t, fs2)
+		txStore2 := &sweepMailTxErrStore{fakeStore: fs2, plan: plan2, runClosure: true,
+			err: &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}}
+		svc2.store = txStore2
+		candidates := newSweepUnitStore()
+		candidates.renewal = [][]int64{{sub2.ID}}
+		w2 := NewSubscriptionSweepWorker(svc2, candidates, sweepTestLogger(t))
+
+		res, err := w2.SweepOnce(ctx, now)
+		require.Error(t, err, "事务失败必须上抛给调用方（整轮带错）")
+		require.EqualValues(t, 1, res.Failures, "续费事务失败计 failure（邮件不是失败面）")
+		require.Empty(t, rec.snapshot(), "载荷已产生但事务没提交 ⇒ 一封都不能发")
+	})
+
+	for _, code := range []string{"40P01", "55P03"} {
+		t.Run(code+"：第一条语句前失败（重试耗尽）⇒ 0 封 + failure", func(t *testing.T) {
+			svc, fs := sweepMailService(t, nil)
+			rec := &sweepMailRecorder{}
+			svc.mailEnqueue = rec
+			sweepMailUser(t, fs, "sub@example.com") // 收件人齐全：跳过只可能来自事务失败
+			txStore := &sweepMailTxErrStore{fakeStore: fs,
+				err: &pgconn.PgError{Code: code, Message: "concurrent update, retry"}}
+			svc.store = txStore
+
+			candidates := newSweepUnitStore()
+			candidates.renewal = [][]int64{{42}} // 动作 B 有一个候选订阅
+			w := NewSubscriptionSweepWorker(svc, candidates, sweepTestLogger(t))
+
+			res, err := w.SweepOnce(ctx, now)
+			require.Error(t, err, "事务失败必须上抛给调用方（整轮带错）")
+			require.EqualValues(t, 1, res.Failures, "续费事务失败计 failure（邮件不是失败面）")
+			require.Equal(t, subscriptionWriteRetryAttempts, txStore.attempts,
+				"40P01/55P03 必须走有界重试（总尝试 %d 次），不是一次就放弃",
+				subscriptionWriteRetryAttempts)
+			require.Empty(t, rec.snapshot(), "事务没提交 ⇒ 一封都不能发")
+		})
+	}
 }
 
 // TestSweepRenewalMailLogs 观测面：`lane=renew` + `mail=enqueued|skipped` +
 // `subscription_id`，且**永不出现收件人邮箱**（E3-8 的行为面）。
 //
-// 四个场景共用一个 debug 级文件 logger（每次 Close 都要 fsync；分文件会让这条用例
+// 五个场景共用一个 debug 级文件 logger（每次 Close 都要 fsync；分文件会让这条用例
 // 白等几次磁盘同步），用不同的 `subscription_id` 区分来源。
 func TestSweepRenewalMailLogs(t *testing.T) {
 	ctx := context.Background()
@@ -928,6 +1055,17 @@ func TestSweepRenewalMailLogs(t *testing.T) {
 		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), logger)
 		w.enqueueRenewalMail(ctx, 77, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
 		require.Len(t, rec.snapshot(), 1)
+	})
+
+	t.Run("skipped：未装配 MailEnqueue（Debug，mail_not_configured）", func(t *testing.T) {
+		// 降级构造（测试替身/未注入 MAIL 面）不能 panic，也不能悄悄什么都不留：
+		// 「没配邮件」是运维视角可查的事实，故与「邮件未配置完整」共用同一条 reason。
+		svc, fs := sweepMailService(t, nil)
+		svc.log = logger
+		require.Nil(t, svc.mailEnqueue, "测试替身刻意不装配（生产由组合根注入）")
+		u := sweepMailUser(t, fs, recipient)
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), logger)
+		w.enqueueRenewalMail(ctx, 81, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
 	})
 
 	t.Run("skipped：邮件未配置（Debug）", func(t *testing.T) {
@@ -967,7 +1105,9 @@ func TestSweepRenewalMailLogs(t *testing.T) {
 	require.Contains(t, output, `"mail":"enqueued"`)
 	require.Contains(t, output, `"subscription_id":77`)
 	require.Contains(t, output, `"msg":"subscription sweep: renewal reminder skipped"`)
-	require.Contains(t, output, `"reason":"mail_not_configured"`)
+	require.Equal(t, 2, strings.Count(output, `"reason":"mail_not_configured"`),
+		"两个跳过点（未装配 MailEnqueue / 邮件未配置完整）都必须留痕，共用同一 reason")
+	require.Contains(t, output, `"subscription_id":81`)
 	require.Contains(t, output, `"subscription_id":78`)
 	require.Contains(t, output, `"msg":"subscription sweep: renewal reminder skipped (load user failed)"`)
 	require.Contains(t, output, `"reason":"user_lookup_failed"`)
@@ -1011,6 +1151,16 @@ func TestSubscriptionSweepMailPrivacyShape(t *testing.T) {
 		require.Contains(t, text, `logx.Int64("subscription_id", subID)`)
 	})
 
+	t.Run("邮箱值只在两处出现（判空 + 任务字段）", func(t *testing.T) {
+		// 黑名单只挡「已知的坏写法」，绕过它的写法（`logx.String("to", user.Email)`、
+		// `logx.Any("addr", user.Email)`、事件载荷里的邮箱……）都会漏过去。这一条把
+		// **邮箱值本身**在 sweep 里的落点钉死：目前恰好两处——`user.Email == ""` 的
+		// 判空与 `To: user.Email` 的任务字段。新增第三处立刻让计数变 3 ⇒ 红灯，逼改动
+		// 者先回答「这里为什么需要读邮箱」。
+		require.Equal(t, 2, strings.Count(text, "user.Email"),
+			"sweep 只允许「判空 + 任务字段」两处出现邮箱值（日志/事件/审计都不许）")
+	})
+
 	t.Run("载荷只有一个构造点（新建 pending 单那一轮）", func(t *testing.T) {
 		require.Equal(t, 1, strings.Count(text, "&renewalFailedMail{"),
 			"提醒载荷只允许在 renewWithBalanceTx 的 newOrder 分支构造")
@@ -1018,6 +1168,59 @@ func TestSubscriptionSweepMailPrivacyShape(t *testing.T) {
 			"入队只有一个出口（enqueueRenewalMail）")
 		require.Equal(t, 1, strings.Count(text, "w.enqueueRenewalMail("),
 			"入队只有一个调用点（SweepOnce 的 err==nil 分支，事务提交之后）")
+	})
+
+	// E3-5 的**分支绑定**：只有「计数 == 1」并不说明那一次调用长在哪个分支上——把调用
+	// 挪进 `case renewErr != nil:`（事务失败也发提醒）或挪到 `switch outcome` 之后
+	// （只给 renew 成功的用户发）都不会改变计数。下面用**位置**把它钉回 `default:`
+	// 分支，并额外证明它不在 `renewOne` 的事务闭包里。
+	//
+	// 只做「`case renewErr != nil:` 在调用点之前 / `switch outcome {` 在调用点之后」
+	// 两条是不够的：把调用挪进失败分支的**函数体**里，两条依然成立。所以第三条断言
+	// 取 [失败分支标签, outcome 分派) 这一段，要求调用点之前出现 `default:` 且不再出现
+	// 别的 `case ` 标签——即调用点是 `default:` 分支的第一段代码。
+	t.Run("入队点在「事务已提交」的 default 分支（E3-5）", func(t *testing.T) {
+		idx := strings.Index(text, "w.enqueueRenewalMail(")
+		require.GreaterOrEqual(t, idx, 0)
+
+		// ① 在**续费车道**里（动作 B），而不是别的车道顺手发提醒。
+		renewLane := strings.Index(text, "// --- B 自动续费 ---")
+		require.GreaterOrEqual(t, renewLane, 0, "动作 B 的段落锚点必须存在")
+		require.Less(t, renewLane, idx, "入队点必须在动作 B（自动续费）的循环里")
+
+		// ② 在 `case renewErr != nil:` **之后**：事务失败分支在前，入队点只能落在它后面。
+		failBranch := strings.Index(text, "case renewErr != nil:")
+		require.GreaterOrEqual(t, failBranch, 0, "动作 B 的失败分支锚点必须存在")
+		require.Less(t, failBranch, idx,
+			"入队点必须在 `case renewErr != nil:` 之后：事务失败时一封都不能发")
+
+		// ③ 在 `switch outcome {` **之前**：入队发生在 outcome 分派前，与续费结果
+		// （renewed/insufficient/expired）无关——提醒是「新单已提交」的后果，不是
+		// 「续费成功」的奖励。
+		outcomeSwitch := strings.Index(text, "switch outcome {")
+		require.GreaterOrEqual(t, outcomeSwitch, 0, "outcome 分派锚点必须存在")
+		require.Less(t, idx, outcomeSwitch,
+			"入队点必须在 `switch outcome {` 之前（default 分支内），否则只有部分续费结果会发提醒")
+
+		// ④ 落在 `default:` 分支（= `renewErr == nil` = 事务已提交），且是它的第一段代码。
+		seg := text[failBranch:outcomeSwitch]
+		callRel := strings.Index(seg, "w.enqueueRenewalMail(")
+		require.GreaterOrEqual(t, callRel, 0,
+			"入队点必须夹在 `case renewErr != nil:` 与 `switch outcome {` 之间")
+		head := strings.TrimPrefix(seg[:callRel], "case renewErr != nil:")
+		require.Contains(t, head, "default:",
+			"入队点必须在 `default:` 分支里（事务已提交才发提醒）")
+		require.NotContains(t, strings.ReplaceAll(head, "default:", ""), "case ",
+			"入队点前面不得再有别的 `case ` 标签：否则它是某个（失败的）分支里的代码")
+
+		// ⑤ 不在 `renewOne` 的**事务闭包**里：入队点落在 `renewOne` 函数体之外
+		// （文件顺序上 `SweepOnce` 在前，故这里判「不在 [start, end] 区间内」）。
+		renewOneStart := strings.Index(text, "func (w *SubscriptionSweepWorker) renewOne(")
+		require.GreaterOrEqual(t, renewOneStart, 0)
+		renewOneEnd := renewOneStart + strings.Index(text[renewOneStart:], "\n}\n")
+		require.GreaterOrEqual(t, renewOneEnd, renewOneStart)
+		require.True(t, idx < renewOneStart || idx > renewOneEnd,
+			"入队点不在 renewOne（事务闭包）内：事务里入队会留下「邮件发了、续费回滚了」的窗口")
 	})
 
 	t.Run("renewOne 每次尝试重置载荷", func(t *testing.T) {
