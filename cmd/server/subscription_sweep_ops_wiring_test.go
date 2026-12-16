@@ -53,6 +53,9 @@ func (sweepOpsFakeStore) RenewalPendingOrderCount(context.Context) (int64, error
 func (sweepOpsFakeStore) WalletCreditAgeSeconds(context.Context, time.Time) (int64, error) {
 	return 0, nil
 }
+func (sweepOpsFakeStore) PruneSubscriptionEvents(context.Context, time.Time, int) (int64, error) {
+	return 0, nil
+}
 
 // TestOpsWorkersIncludesSubscriptionSweep 钉住「subscription-sweep 在 ops 面板里且字段齐全」。
 func TestOpsWorkersIncludesSubscriptionSweep(t *testing.T) {
@@ -75,6 +78,8 @@ func TestOpsWorkersIncludesSubscriptionSweep(t *testing.T) {
 		"runs", "failures", "renewed", "expired", "activated", "insufficient", "abandoned",
 		"last_success_unix_ms", "issue_lag_seconds", "reclaim_backlog_rows",
 		"renewal_pending_orders", "wallet_credit_age_seconds",
+		// 切片 F（spec subscription-reports §4.3）：事件保留期清理的累计行数。
+		"events_pruned",
 	}
 	raw, err := json.Marshal(providers[0].Stats())
 	require.NoError(t, err)
@@ -84,16 +89,16 @@ func TestOpsWorkersIncludesSubscriptionSweep(t *testing.T) {
 		_, present := stats[key]
 		require.True(t, present, "subscription-sweep stats 必须暴露 %q（清单见 openapi WorkerStatus.stats）", key)
 	}
-	require.Len(t, stats, len(keys), "空状态恰好十二个计数（last_error 因 omitempty 缺席）")
+	require.Len(t, stats, len(keys), "空状态恰好十三个计数（last_error 因 omitempty 缺席）")
 	_, hasLastError := stats["last_error"]
 	require.False(t, hasLastError, "空 LastError 不得出现 last_error 键")
 
-	// last_error 非空时出现第十三键（失败轮之后 /ops 上能看到最后错误文本）。
+	// last_error 非空时多出一个键（失败轮之后 /ops 上能看到最后错误文本）。
 	rawErr, err := json.Marshal(service.SubscriptionSweepStats{LastError: "list sweep renewal ids: boom"})
 	require.NoError(t, err)
 	var statsWithErr map[string]any
 	require.NoError(t, json.Unmarshal(rawErr, &statsWithErr))
-	require.Len(t, statsWithErr, len(keys)+1, "LastError 非空时恰好十三键")
+	require.Len(t, statsWithErr, len(keys)+1, "LastError 非空时恰好十四键")
 	require.Contains(t, statsWithErr, "last_error")
 
 	// openapi 契约同步义务：字段清单注释块必须列出 subscription-sweep 与全部键名。

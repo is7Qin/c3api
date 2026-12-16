@@ -34,6 +34,12 @@ type sweepUnitStore struct {
 	expiry     [][]int64
 	abandoned  [][]int64
 	metricErr  error
+	// 事件保留期清理（spec 切片 F §4.3）：cutoff/batch 记录 + 可注入删除行数/错误。
+	pruneCalls   int
+	pruneCutoffs []time.Time
+	pruneBatches []int
+	pruned       int64
+	pruneErr     error
 }
 
 func newSweepUnitStore() *sweepUnitStore {
@@ -83,6 +89,26 @@ func (s *sweepUnitStore) RenewalPendingOrderCount(context.Context) (int64, error
 }
 func (s *sweepUnitStore) WalletCreditAgeSeconds(context.Context, time.Time) (int64, error) {
 	return 0, s.metricErr
+}
+
+// PruneSubscriptionEvents 事件保留期清理的替身：记录 cutoff/batch，返回注入的行数。
+func (s *sweepUnitStore) PruneSubscriptionEvents(_ context.Context, cutoff time.Time, batch int) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneCalls++
+	s.pruneCutoffs = append(s.pruneCutoffs, cutoff)
+	s.pruneBatches = append(s.pruneBatches, batch)
+	if s.pruneErr != nil {
+		return 0, s.pruneErr
+	}
+	return s.pruned, nil
+}
+
+// pruneSnapshot 读一次清理调用记录（并发安全；轮循环单线程写，读侧可能在测试 goroutine）。
+func (s *sweepUnitStore) pruneSnapshot() (calls int, cutoffs []time.Time, batches []int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pruneCalls, append([]time.Time(nil), s.pruneCutoffs...), append([]int(nil), s.pruneBatches...)
 }
 
 // sweepTestService 造「fakeStore + settings 快照」的最小 Service（sweep 只读
@@ -465,4 +491,129 @@ func TestSweepIsGone(t *testing.T) {
 	require.False(t, sweepIsGone(nil))
 	require.True(t, sweepIsGone(fmt.Errorf("wrapped: %w", repository.ErrNotFound)))
 	require.False(t, sweepIsGone(errors.New("boom")))
+}
+
+// --- 事件保留期清理（spec subscription-reports §4.3 / F4） ---
+
+// sweepTestServiceWith 造带指定设置的 sweep Service（设置在快照 Load 之前写入，
+// 因此 `settingIntOr` 读到的是注入值）。
+func sweepTestServiceWith(t *testing.T, settings map[string]string) (*Service, *fakeStore) {
+	t.Helper()
+	ctx := context.Background()
+	fs := newFakeStore()
+	for k, v := range settings {
+		_, err := fs.SetSetting(ctx, k, domain.SettingTypeNumber, v)
+		require.NoError(t, err)
+	}
+	snap := settingssnap.New(fs, nil)
+	require.NoError(t, snap.Load(ctx))
+	return &Service{store: fs, inv: &invRecorder{}, settings: snap}, fs
+}
+
+// TestSubscriptionSweepPruneEvents 事件保留期清理的四条不变量（F4）：
+//
+//   - **墙钟节拍**：首轮清理，之后 `<1h` 跳过、`>=1h` 再清理（不是按轮数）；
+//   - **cutoff 有界批**：`now − events_retention_days`，batch = 500；
+//   - **计数**：删除行数进 `SweepResult.EventsPruned` 与累计 `Stats().EventsPruned`；
+//   - **失败不阻塞**：清理失败只 Warn，本轮不记失败、不写 `last_error`、不推进计数。
+func TestSubscriptionSweepPruneEvents(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	newWorker := func(t *testing.T, settings map[string]string, store *sweepUnitStore) *SubscriptionSweepWorker {
+		t.Helper()
+		svc, _ := sweepTestServiceWith(t, settings)
+		return NewSubscriptionSweepWorker(svc, store, sweepTestLogger(t))
+	}
+
+	t.Run("首轮清理 + 墙钟节拍", func(t *testing.T) {
+		store := newSweepUnitStore()
+		store.pruned = 7
+		w := newWorker(t, nil, store)
+
+		res, err := w.SweepOnce(ctx, base)
+		require.NoError(t, err)
+		require.Equal(t, int64(7), res.EventsPruned)
+		calls, cutoffs, batches := store.pruneSnapshot()
+		require.Equal(t, 1, calls)
+		require.Equal(t, base.AddDate(0, 0, -365), cutoffs[0], "cutoff = now − 保留期（缺省 365 天）")
+		require.Equal(t, []int{500}, batches, "单批有界 500 行")
+
+		// 30 分钟后：未到 1h ⇒ 不清理（墙钟判据，不是轮数）。
+		res, err = w.SweepOnce(ctx, base.Add(30*time.Minute))
+		require.NoError(t, err)
+		require.Zero(t, res.EventsPruned)
+		calls, _, _ = store.pruneSnapshot()
+		require.Equal(t, 1, calls, "不足 1h 不得清理")
+
+		// 61 分钟后：再清理一次，cutoff 跟着前进。
+		store.pruned = 3
+		res, err = w.SweepOnce(ctx, base.Add(61*time.Minute))
+		require.NoError(t, err)
+		require.Equal(t, int64(3), res.EventsPruned)
+		calls, cutoffs, _ = store.pruneSnapshot()
+		require.Equal(t, 2, calls)
+		require.Equal(t, base.Add(61*time.Minute).AddDate(0, 0, -365), cutoffs[1])
+
+	})
+
+	t.Run("sweep() 把删除行数累计进 Stats（/ops 的 events_pruned）", func(t *testing.T) {
+		store := newSweepUnitStore()
+		store.pruned = 7
+		w := newWorker(t, nil, store)
+		w.now = func() time.Time { return base }
+		w.sweep(ctx) // 轮循环的生产路径：SweepOnce + 指标 + 累计
+		stats, ok := w.Stats().(SubscriptionSweepStats)
+		require.True(t, ok)
+		require.Equal(t, int64(7), stats.EventsPruned)
+		require.Equal(t, int64(1), stats.Runs)
+
+		// 未到节拍的第二轮不改变计数（也不清零）。
+		w.now = func() time.Time { return base.Add(30 * time.Minute) }
+		w.sweep(ctx)
+		stats, ok = w.Stats().(SubscriptionSweepStats)
+		require.True(t, ok)
+		require.Equal(t, int64(7), stats.EventsPruned)
+		require.Equal(t, int64(2), stats.Runs)
+	})
+
+	t.Run("保留期来自运行时设置", func(t *testing.T) {
+		store := newSweepUnitStore()
+		w := newWorker(t, map[string]string{domain.SettingSubscriptionEventsRetentionDays: "90"}, store)
+		_, err := w.SweepOnce(ctx, base)
+		require.NoError(t, err)
+		_, cutoffs, _ := store.pruneSnapshot()
+		require.Equal(t, base.AddDate(0, 0, -90), cutoffs[0], "cutoff 跟随 subscription.events_retention_days")
+	})
+
+	t.Run("脏值（< Min 30）夹到下限", func(t *testing.T) {
+		store := newSweepUnitStore()
+		w := newWorker(t, map[string]string{domain.SettingSubscriptionEventsRetentionDays: "5"}, store)
+		_, err := w.SweepOnce(ctx, base)
+		require.NoError(t, err)
+		_, cutoffs, _ := store.pruneSnapshot()
+		require.Equal(t, base.AddDate(0, 0, -30), cutoffs[0], "保留期脏值不得把审计事件删到只剩 5 天")
+	})
+
+	t.Run("清理失败只 Warn：本轮不记失败、不写 last_error、不推进计数", func(t *testing.T) {
+		store := newSweepUnitStore()
+		store.pruneErr = errors.New("delete boom")
+		w := newWorker(t, nil, store)
+		res, err := w.SweepOnce(ctx, base)
+		require.NoError(t, err, "维护动作失败不得让整轮变成失败轮")
+		require.Zero(t, res.EventsPruned)
+		require.Zero(t, res.Failures, "维护失败不进 failures（业务轮的口径）")
+
+		stats, ok := w.Stats().(SubscriptionSweepStats)
+		require.True(t, ok)
+		require.Zero(t, stats.EventsPruned)
+		require.Empty(t, stats.LastError, "维护失败不写 last_error")
+	})
+
+	t.Run("零值/nil worker 安全", func(t *testing.T) {
+		var nilWorker *SubscriptionSweepWorker
+		require.False(t, nilWorker.pruneDue(base), "nil 接收者不清理（零值安全）")
+		var zero SubscriptionSweepWorker
+		require.True(t, zero.pruneDue(base), "零值 worker 的 lastPrune 是零时刻 ⇒ 首轮即到节拍")
+	})
 }

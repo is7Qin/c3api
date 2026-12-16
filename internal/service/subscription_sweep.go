@@ -7,12 +7,14 @@ package service
 // subscription_sweep.go 是订阅制的**生命周期 sweep worker**（任务 spec
 // `subscription-sweep` 切片 E2；设计 `subscription-plans` v14 §7.5/§9/§12）。
 //
-// 它每 tick 跑**一趟有界批**（`limit=200`，不循环到 0）的四个动作：
+// 它每 tick 跑**一趟有界批**（`limit=200`，不循环到 0）的四个动作，外加一个**墙钟
+// 低频**维护动作：
 //
 //	A 排期/已付首单到点开通   → issue(首槽) + `scheduled_activated`
 //	B 自动续费（余额/已付单/免单）→ issue(下一槽) + `renewed`
 //	C 到期 / 宽限用尽收口     → close(open, expire) + 显式 expired + `expired`
 //	D 弃单 pending 清理       → `CancelAbandonedPurchasePendings` + `checkout_abandoned`
+//	E 事件保留期清理（每 ≥1h 一次，spec 切片 F）→ 有界 DELETE + `events_pruned`
 //
 // 下个 tick 继续上一批的剩余，因此单轮时长有界（≈ 4×200 个订阅事务），不会因为积压
 // 而无限拉长一轮（那会让 /ops 的 `last_success_unix_ms` 变成谎言，也让停机预算失效）。
@@ -68,7 +70,7 @@ package service
 //
 // # 可观测性
 //
-// `Stats()` 返回 `SubscriptionSweepStats`（13 个 json 键，见 `openapi.yaml` 的
+// `Stats()` 返回 `SubscriptionSweepStats`（14 个 json 键，见 `openapi.yaml` 的
 // `WorkerStatus.stats` 字段清单）。**同步义务**：增删改字段必须同步
 // openapi 注释 + `web/src/locales/{en,zh}.ts` 的 `ops.stats.<键>` +
 // `locales.test.ts` 的 DYNAMIC_SENTINELS。
@@ -108,6 +110,23 @@ const (
 	// 各自失败，把 200 条错误全部塞进 /ops 的 JSON 会让面板不可读（也放大响应体）。
 	subscriptionSweepErrorMaxChars = 300
 
+	// subscriptionSweepPruneEvery 事件保留期清理的最小节拍（**墙钟**，不是轮数：
+	// 间隔 60s 时按轮数算等于每 60 轮一次，改配置后语义会漂）。
+	subscriptionSweepPruneEvery = time.Hour
+	// subscriptionSweepPruneBatch 单轮删除的事件行数上限（有界：一条 DELETE 扫全表
+	// 会把低频维护变成一次长事务；删不完的下一轮继续）。
+	subscriptionSweepPruneBatch = 500
+	// subscriptionSweepEventRetentionDefaultDays 保留天数缺省（与 settings 注册表的
+	// `subscription.events_retention_days` 默认值 365 同源）。
+	subscriptionSweepEventRetentionDefaultDays int64 = 365
+	// subscriptionSweepEventRetentionMinDays 保留天数下限（注册表 Min=30；库里的脏值
+	// 不得让保留期退化到「几乎删光」）。
+	subscriptionSweepEventRetentionMinDays int64 = 30
+	// subscriptionSweepEventRetentionMaxDays 保留天数**溢出安全**上界（100 年）：
+	// 不是保留期口径，只保证 `now − N 天` 在 time/timestamptz 里可表示（脏值不得
+	// 让 AddDate 溢出成荒谬的 cutoff）。
+	subscriptionSweepEventRetentionMaxDays int64 = 36500
+
 	// subscriptionSweepSlowRoundThreshold 单轮耗时的告警阈值（spec §5 的行为项：慢轮必须
 	// 在日志里看得见）。**不是配置键**——它只决定「是否 Warn」，不改变任何行为；
 	// 调它不该需要重启进程才知道效果，所以是常量。
@@ -139,6 +158,9 @@ type SubscriptionSweepStore interface {
 	RenewalPendingOrderCount(ctx context.Context) (int64, error)
 	// WalletCreditAgeSeconds 在用授信的最大账龄秒数。
 	WalletCreditAgeSeconds(ctx context.Context, now time.Time) (int64, error)
+	// PruneSubscriptionEvents 删除 `created_at < cutoff` 的最多 batch 行审计事件，
+	// 返回实际删除行数（spec 切片 F §4.3）。只删 `subscription_events`。
+	PruneSubscriptionEvents(ctx context.Context, cutoff time.Time, batch int) (int64, error)
 }
 
 // SweepResult 单轮四动作的计数（`SweepOnce` 的返回值；Stats 的累计源）。
@@ -156,6 +178,8 @@ type SweepResult struct {
 	Insufficient int64
 	// Abandoned 动作 D 被置 canceled 的陈旧 pending 行数（行数，不是用户数）。
 	Abandoned int64
+	// EventsPruned 本次保留期清理删除的审计事件行数（0 = 本轮没到清理节拍/无可删）。
+	EventsPruned int64
 	// Failures 本次失败的订阅动作数（每条已单独 Warn；不含被 ctx 取消的轮）。
 	Failures int64
 }
@@ -202,6 +226,9 @@ type SubscriptionSweepStats struct {
 	RenewalPendingOrders int64 `json:"renewal_pending_orders"`
 	// WalletCreditAgeSeconds 在用授信的最大账龄秒数（0 = 没有在用授信）。
 	WalletCreditAgeSeconds int64 `json:"wallet_credit_age_seconds"`
+	// EventsPruned 累计按保留期删除的审计事件行数（`subscription_events`；
+	// 清理是墙钟 ≥1h 的低频动作，单轮最多 500 行）。
+	EventsPruned int64 `json:"events_pruned"`
 }
 
 // SubscriptionSweepWorker 订阅生命周期 sweep 循环（Name="subscription-sweep"）。
@@ -225,6 +252,9 @@ type SubscriptionSweepWorker struct {
 	// atomic 多连击，避免「计数与 last_success 不同帧」的撕裂观测）。
 	statsMu sync.Mutex
 	stats   SubscriptionSweepStats
+	// lastPrune 上次事件保留期清理的（业务）时刻；零值 = 从未清理 ⇒ 首轮即清理。
+	// **只由轮循环单线程访问**（SweepOnce 不并发调用；Close 等循环退出），故不加锁。
+	lastPrune time.Time
 }
 
 // NewSubscriptionSweepWorker 构造 sweep worker。
@@ -328,6 +358,7 @@ func (w *SubscriptionSweepWorker) sweep(ctx context.Context) {
 	w.stats.Activated += res.Activated
 	w.stats.Insufficient += res.Insufficient
 	w.stats.Abandoned += res.Abandoned
+	w.stats.EventsPruned += res.EventsPruned
 	if metrics.issueLagOK {
 		w.stats.IssueLagSeconds = metrics.issueLag
 	}
@@ -350,7 +381,7 @@ func (w *SubscriptionSweepWorker) sweep(ctx context.Context) {
 
 	// 慢轮告警（spec §5 的行为项）：超过阈值就 Warn 一次，带上 took_ms 与本轮计数，
 	// 便于和候选积压/订阅总数对照。**不**带 lane（这是轮级日志，不是某个订阅的动作），
-	// **不**新增 Stats 键（/ops 的 13 键是前端与 openapi 的契约）。
+	// **不**新增 Stats 键（/ops 的 14 键是前端与 openapi 的契约）。
 	if took := time.Since(started); sweepRoundIsSlow(took) {
 		w.warn("subscription sweep round exceeded the slow-round threshold",
 			logx.Int64("took_ms", took.Milliseconds()),
@@ -420,12 +451,15 @@ func (w *SubscriptionSweepWorker) readMetrics(ctx context.Context, now time.Time
 	return m
 }
 
-// SweepOnce 执行**一趟**四动作有界批（A→B→C→D，各 `limit=200`），返回计数与合并错误。
+// SweepOnce 执行**一趟**四动作有界批（A→B→C→D，各 `limit=200`）+ 低频事件清理，
+// 返回计数与合并错误。
 //
-// 语义（spec §1.3/§4.2）：
+// 语义（spec §1.3/§4.2；E 见 spec 切片 F §4.3）：
 //   - 每一步只查一次候选集、只处理这一批，**不循环到 0**（下个 tick 继续）；
 //   - 某一步的候选查询失败 ⇒ Warn + 继续下一步（`returned error` 里带上）；
 //   - 单个订阅失败 ⇒ Warn + `Failures++` + 继续同批的下一个；
+//   - **E（事件保留期清理）不参与错误合并**：它是维护动作，失败只 Warn + 保留旧计数，
+//     绝不让一轮业务动作因为清理失败被记成失败轮（`last_success` 不被维护动作污染）；
 //   - 返回值只在「整轮无错」时为 nil（被 ctx 取消时返回 `context.Canceled`）。
 func (w *SubscriptionSweepWorker) SweepOnce(ctx context.Context, now time.Time) (SweepResult, error) {
 	var res SweepResult
@@ -561,10 +595,64 @@ func (w *SubscriptionSweepWorker) SweepOnce(ctx context.Context, now time.Time) 
 		w.publishBatch(ctx, changed)
 	}
 
+	// --- E 事件保留期清理（墙钟 ≥1h 的低频维护；spec 切片 F §4.3） ---
+	//
+	// 与 A–D 的两点不同：① 节拍是**墙钟**（不是轮数——间隔可配，按轮数会漂）；
+	// ② 失败只 Warn，不写 `Failures`/`last_error`（维护动作失败不该把业务轮标记成
+	// 失败，否则 /ops 的 `last_success_unix_ms` 会被一次清理故障拖住）。
+	if ctx.Err() == nil && w.pruneDue(now) {
+		// 尝试即计节拍：失败也等下个 1h，不逐轮重试（保留期是 365 天量级的表，
+		// 少删一小时无业务影响；逐轮重试会在 DB 抖动时刷 Warn）。
+		w.lastPrune = now
+		pruned, pruneErr := w.pruneEvents(ctx, now)
+		switch {
+		case pruneErr != nil:
+			w.warn("subscription sweep: event retention prune failed; retrying next hour",
+				logx.Error(pruneErr))
+		default:
+			res.EventsPruned = pruned
+		}
+	}
+
 	if len(errs) == 0 {
 		return res, nil
 	}
 	return res, errors.Join(errs...)
+}
+
+// pruneDue 本轮是否到事件清理节拍（墙钟判据：距上次清理 ≥1h；零值 = 从未清理）。
+//
+// 独立成谓词是为了让「首轮清理 / 未到节拍 / 到节拍」三种边界能被单测直接钉住
+// （`TestSubscriptionSweepPruneEvery`），不必读 worker 内部状态。
+func (w *SubscriptionSweepWorker) pruneDue(now time.Time) bool {
+	if w == nil {
+		return false
+	}
+	if w.lastPrune.IsZero() {
+		return true
+	}
+	return now.Sub(w.lastPrune) >= subscriptionSweepPruneEvery
+}
+
+// pruneEvents 按 `subscription.events_retention_days` 算 cutoff 并删除一批过期事件。
+//
+// cutoff = `now − retention_days`（**业务时钟**：与 sweep 的其余判定同源，测试注入
+// 固定时间即可确定性断言）。保留天数走 `settingIntOr`（缺省 365），并夹到注册表
+// Min=30——脏值不得把保留期缩到「几乎删光」。
+//
+// 单批有界（500 行）：删不完的下一小时继续。**只删 `subscription_events`**——
+// 「保留期外事件不可审计」是已声明的代价（disclaimer 第 4 条），账本表不动。
+func (w *SubscriptionSweepWorker) pruneEvents(ctx context.Context, now time.Time) (int64, error) {
+	days := w.svc.settingIntOr(domain.SettingSubscriptionEventsRetentionDays,
+		subscriptionSweepEventRetentionDefaultDays)
+	if days < subscriptionSweepEventRetentionMinDays {
+		days = subscriptionSweepEventRetentionMinDays
+	}
+	if days > subscriptionSweepEventRetentionMaxDays {
+		days = subscriptionSweepEventRetentionMaxDays
+	}
+	cutoff := now.UTC().AddDate(0, 0, -int(days))
+	return w.store.PruneSubscriptionEvents(ctx, cutoff, subscriptionSweepPruneBatch)
 }
 
 // ---------- 动作 A：排期 / 已付首单开通 ----------

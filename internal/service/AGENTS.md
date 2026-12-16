@@ -640,7 +640,8 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
 - **单轮耗时告警（评审 A 的 F1，spec §5）**：`sweep` 用**真实时钟**（`time.Now`，不是可注入的
   业务时间基准 `w.now`）量一轮耗时，超 `subscriptionSweepSlowRoundThreshold`（5s）Warn 一条，
   带 `took_ms` + 本轮五个计数 + `failures`。**不带 lane**（轮级日志，不是某个订阅的动作）、
-  **不新增 Stats 键**（`/ops` 的 13 键是前端与 openapi 的契约）。边界判据是纯谓词
+  **不新增 Stats 键**（`/ops` 的 14 键是前端与 openapi 的契约；第 14 个 `events_pruned`
+  由切片 F 的事件保留期清理贡献）。边界判据是纯谓词
   `sweepRoundIsSlow`（单测直接钉阈值，不需要造慢轮）。
 - **`issueTx` 前的 `sub.Price` 口径（A24）**：续费三条分支都在调用前把 `sub.Price` 置为
   **本次实收**（`cycles.price` 由 `issueTx` 用它写，**不落库** `subscriptions.price`）：
@@ -685,3 +686,36 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `period_end <= now < period_end + grace` 的窗口内 ⇒ 两列成对 / 派生 canceled 不授予 /
   重跑无新增事件 / 付款回调不复活）；非 PG 面（生命周期/动态间隔/单趟有界/失效合并/
   `renewalPrice` 的 D6 与跳过哨兵/慢轮谓词）在 `subscription_sweep_test.go`。
+
+## 订阅运营报表与事件保留期清理（spec `subscription-reports` 切片 F）
+
+- **入口**：`GetSubscriptionReport(ctx, from, to *time.Time)`（`subscription_report.go`）是
+  报表窗口的**唯一**入口：`to` 缺省 = now、`from` 缺省 = `to − min(30d, max_days)`、
+  `to` 必须严格晚于 `from`（`ErrInvalidInput` ⇒ 400）、跨度 > `maxDays` ⇒
+  **`*ReportWindowError{MaxDays}`**（handler `errors.As` 后**手写 400** 回带 `max_days`——
+  本仓唯一的手写 400，因为 `httpface` 是叶子包、不能 import service）。上限来自运行时设置
+  `subscription.report_max_days`（缺省 365，脏值托底 Min=1；**禁复用 `StatsDaysError`**——
+  那是另一个端点的机读契约）。
+- **`as_of` 恒 now**（MRR / 生命周期是时点量，与窗口 `to` 独立）；`s.statsClock()` 是唯一
+  时钟源（测试注入固定时钟）。`window.from/to` 回显**实际生效**的窗口。
+- **六组口径**：现金流按付款时点日桶 / MRR 取未收口周期价（`mrrX10000` + `math/big.Int`：
+  `months ⇒ price×120000/count`、`days ⇒ price×304375/count`，四舍五入 `(a + count/2)/count`，
+  最后 ÷10⁴ 得「单位」；price 上界 1e16 ⇒ `×120000` 溢出 int64，**禁止**换 float64）/
+  套餐分布含未收口周期 / 授信使用率**只统计已收口周期**且分母已含 proration 折算（**禁止
+  再乘**，分子负值按 0）/ 收口原因三组固定、升级组 granted 与 charged **分列** /
+  活跃终止的终止数与期初分母是**近似**（`approximate` 恒 true）。
+  ⚠ months 与 days 的归一因子按 spec 逐字实现（两者对"月"的归一不同，跨周期类型的绝对值
+  不可直接比较）——改公式是 spec 级裁决，不是实现期自由。
+- **`disclaimer` 恒四条**（服务端英文文案，前端原样渲染——单一事实源；它是报表读数的解释
+  条件，不是可翻译的界面文案）。
+- **金额一律「单位」上抛**（int64），USD 换算只在 handler（`httpface.UnitsToUSD`）；
+  `saturatingAddInt64` / `subscriptionRatioBP`（big.Int 乘法）保证聚合与 bp 不回绕成负数。
+- **事件保留期清理在 sweep 内**（`subscription_sweep.go` 的动作 E）：**墙钟**节拍
+  `pruneDue`（`now − lastPrune >= 1h`，零值 = 首轮清理）、单批 500、
+  `cutoff = now − subscription.events_retention_days`（缺省 365，夹 [30, 36500]）、
+  `events_pruned` 累计进 `Stats`（第 14 个键，openapi + locales + DYNAMIC_SENTINELS 同步）。
+  **失败只 Warn**：不写 `Failures`/`last_error`、不阻塞其它动作（维护动作不污染业务轮的
+  `last_success`）；尝试即计节拍（不逐轮重试、不刷日志）。
+- **验证**：`go test ./internal/service -run 'TestSubscriptionReport|TestSubscriptionSweep'`
+  （窗口门/MRR 整数公式/使用率/收口/生命周期/迟到 prune 节拍）+
+  `TEST_DATABASE_URL=… go test ./internal/repository -run 'TestPGSubscriptionReport'`（真库口径）。
