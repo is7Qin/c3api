@@ -7,6 +7,7 @@ package sdkbridge
 import (
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"path/filepath"
 	"reflect"
@@ -122,6 +123,122 @@ func TestCodexCredentialMethodsDoNotBypassPrepare(t *testing.T) {
 				method, why)
 		}
 	}
+}
+
+// requestLevelEpochCallSites 是三个**请求级**错误翻译点（spec §9 V11 ⑤）：它们交给
+// `translateError` 的判决代际 E 必须是 `Prepared` 句柄上**准备时冻结**的
+// `p.failureEpoch`。键 = `(*Codex)` 方法名，注释 = 该入口所在的调用点。
+//
+// 为什么要在源码层再钉一遍（行为钉已有一条：`clients_failure_epoch_test.go` 的
+// `request_level_evidence_stays_frozen` 与 `real_dial_reports_frozen_epoch`）：行为钉
+// 只覆盖它**驱动的那条路径**，而三条入口里任何一处顺手回读条目当前值，都只在"该入口
+// + 恰好跨过一次 `/recover`"的组合下才可见。冻结语义是三条入口共同的契约，就该由一条
+// 覆盖三处调用点的机械门来保证。
+var requestLevelEpochCallSites = map[string]string{
+	"ResponsesPrepared":  "codex.go:440 一带（client.Responses 的错误翻译）",
+	"StreamBodyPrepared": "codex.go:485 一带（client.StreamBody 的错误翻译）",
+	"translateDialError": "codex.go:1273 一带（WS 升级/拨号错误的请求级翻译）",
+}
+
+// TestCodexPreparedRequestLevelEpochStaysFrozen 源码门：三条请求级入口的 E 实参必须是
+// 冻结值 `p.failureEpoch`。
+//
+// 判据两条（都对 `(*Codex)` 的这三个函数体生效）：
+//  1. 体内**不得**出现 `*.failureEpoch.Load(...)`——条目当前值那条读法属于**凭据自身**
+//     的证据（Auth 判死回调 / 轮转回写），出现在请求路径上就是把旧判决升格成新代际；
+//  2. 每个 `translateError` 调用（形参序 `(entry, srcRev, failureEpoch, err)`）的第 3
+//     实参必须是选择器 `p.failureEpoch`，且每个函数恰有一个调用点。
+//
+// 变异自测：把 `codex.go:1273`（或 `:440`/`:485`）的 `p.failureEpoch` 改成
+// `e.failureEpoch.Load()` / `p.entry.failureEpoch.Load()` ⇒ 本条红（形态不是选择器，
+// 且命中第 1 条）。
+func TestCodexPreparedRequestLevelEpochStaysFrozen(t *testing.T) {
+	root := moduleRoot(t)
+	path := filepath.Join(root, selfPkgDir, "codex.go")
+	fset := token.NewFileSet()
+	af, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+	require.NoError(t, err, "解析 %s 失败", relSlash(root, path))
+
+	seen := map[string]bool{}
+	for _, decl := range af.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || !isCodexMethod(fd) {
+			continue
+		}
+		if _, want := requestLevelEpochCallSites[fd.Name.Name]; !want {
+			continue
+		}
+		seen[fd.Name.Name] = true
+
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || !isFailureEpochLoad(call.Fun) {
+				return true
+			}
+			t.Errorf("(*Codex).%s 回读了条目**当前** E（`%s`）：请求级证据必须用 Prepared 句柄"+
+				"冻结的 `p.failureEpoch`；条目当前值只属于凭据自身的证据（Auth 回调）",
+				fd.Name.Name, exprText(fset, call))
+			return true
+		})
+
+		calls := 0
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "translateError" {
+				return true
+			}
+			calls++
+			require.GreaterOrEqual(t, len(call.Args), 3,
+				"(*Codex).%s 的 translateError 调用实参不足（形参序 entry/srcRev/failureEpoch/err）", fd.Name.Name)
+			arg := call.Args[2]
+			require.True(t, isFrozenEpochSelector(arg),
+				"(*Codex).%s 的 translateError 第 3 实参必须是 `p.failureEpoch`（Prepare 时冻结），"+
+					"现场是 `%s`：回读条目当前 E 会让 recover 之后的在飞判决顶上新代际",
+				fd.Name.Name, exprText(fset, arg))
+			return true
+		})
+		require.Equal(t, 1, calls,
+			"(*Codex).%s 必须恰有一个 translateError 调用点（调用点搬家 ⇒ 本门失效，请同步更新）", fd.Name.Name)
+	}
+
+	for name, site := range requestLevelEpochCallSites {
+		require.True(t, seen[name],
+			"(*Codex).%s 未找到（%s）：三个入口是本门的前提，改名/删除入口必须同步本门", name, site)
+	}
+}
+
+// isFailureEpochLoad 报告 fun 是否为 `<x>.failureEpoch.Load`（条目当前 E 的读法）。
+func isFailureEpochLoad(fun ast.Expr) bool {
+	sel, ok := fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Load" {
+		return false
+	}
+	inner, ok := sel.X.(*ast.SelectorExpr)
+	return ok && inner.Sel.Name == "failureEpoch"
+}
+
+// isFrozenEpochSelector 报告 e 是否恰为 `p.failureEpoch`（请求句柄的冻结值）。
+func isFrozenEpochSelector(e ast.Expr) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "failureEpoch" {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == "p"
+}
+
+// exprText 把表达式渲染回源码文本：门禁失败的报文要给出"现场写的是什么"，
+// 否则只报"不是 p.failureEpoch"还得自己去翻行号。
+func exprText(fset *token.FileSet, e ast.Expr) string {
+	var b strings.Builder
+	if err := printer.Fprint(&b, fset, e); err != nil {
+		return "<表达式无法渲染>"
+	}
+	return b.String()
 }
 
 // isCodexMethod 报告 fd 是否声明在 `*Codex`（或 Codex）上。

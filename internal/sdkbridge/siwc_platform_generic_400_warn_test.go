@@ -48,10 +48,13 @@ func platformGenericFatal(refreshAttempted bool) error {
 
 // newGeneric400WarnCodex 构造带 logger 的适配层实例 + 一条 SIWC 条目（凭据类型与
 // 过期时刻由调用方决定；条目不进表——WARN 判据不依赖 isCurrent）。
-func newGeneric400WarnCodex(t *testing.T, accountID int64, expiresAt *time.Time) (*Codex, *codexEntry, string) {
+//
+// opts 透传给 NewCodex：限频门的时钟注入走 `Options{WarnGate: NewWarnGate(interval,
+// 注入的 now)}`（B3——时间源是门的构造期依赖，实例上不再有 `warnNow` 字段）。
+func newGeneric400WarnCodex(t *testing.T, accountID int64, expiresAt *time.Time, opts ...Options) (*Codex, *codexEntry, string) {
 	t.Helper()
 	logger, path := newEpochTestLogger(t)
-	a := NewCodex(nil, testEgressPool(nil), nil, RotationDeps{Log: logger})
+	a := NewCodex(nil, testEgressPool(nil), nil, RotationDeps{Log: logger}, opts...)
 	cred := siwcTestCred()
 	cred.AccountID = accountID
 	e := newSIWCEntry(cred)
@@ -91,7 +94,7 @@ func TestWarnPlatformGenericRevokedFields(t *testing.T) {
 
 	// `refresh_attempted` 是实测值，不硬编码：SDK 报 false（被拒凭据已被别的请求
 	// 替换、本次跳过刷新）时必须照样写 false。
-	a.warnGate.Delete(int64(7)) // 放开限频（同账号在 1 分钟内）
+	a.warnGate.Reset(7, platformGeneric400Trigger) // 放开限频（同账号在 1 分钟内）
 	a.warnPlatformGenericRevoked(e, platformGenericFatal(false))
 	recs = parseWarnLines(t, readEpochLog(t, path))
 	require.Len(t, recs, 2)
@@ -133,13 +136,14 @@ func TestWarnPlatformGenericRevokedOnlyForPlatformKind(t *testing.T) {
 		"只有 Kind == PlatformGenericBadRequest 才打 platform_generic_400 trigger")
 }
 
-// TestWarnPlatformGenericRevokedRateLimit 限频按账号 1/min（实例级表）：同账号
-// 1 分钟内 1 条、不同账号各自计数、时间推进后可再打（不用 sleep）。
+// TestWarnPlatformGenericRevokedRateLimit 限频按 `(账号, reason)` 1/min（共享
+// `WarnGate`）：同账号 1 分钟内 1 条、不同账号各自计数、时间推进后可再打（不用 sleep
+// ——时间源是门的构造期依赖，测试把可推进的时钟注入门实例）。
 func TestWarnPlatformGenericRevokedRateLimit(t *testing.T) {
 	base := time.Date(2026, 8, 18, 15, 30, 0, 0, time.UTC)
-	a, e, path := newGeneric400WarnCodex(t, 21, new(base.Add(time.Hour)))
 	now := base
-	a.warnNow = func() time.Time { return now }
+	gate := NewWarnGate(credentialWarnInterval, func() time.Time { return now })
+	a, e, path := newGeneric400WarnCodex(t, 21, new(base.Add(time.Hour)), Options{WarnGate: gate})
 
 	a.warnPlatformGenericRevoked(e, platformGenericFatal(true))
 	a.warnPlatformGenericRevoked(e, platformGenericFatal(true)) // 同账号 1 分钟内：抑制
@@ -162,16 +166,26 @@ func TestWarnPlatformGenericRevokedRateLimit(t *testing.T) {
 
 // TestReportCredentialEventWarnOnlyOnCASWinner 判死 WARN 挂在 CAS 胜者分支上：
 // 同一凭据版本重复上报（回调路径 + errors.As 路径双源）只留一条。
+//
+// 只数 `trigger=platform_generic_400` 的那条：B3 之后同一路径还会留下**判决丢弃**的
+// Warn（胜者分支的 `dropped_entry_superseded`——本条目的条目不进表；败者的
+// `dropped_duplicate`），它们各有独立 reason 键（V12 的
+// `TestCredentialFailureDroppedWarns` 覆盖），不得让本用例的"只上报一次"判据失效。
 func TestReportCredentialEventWarnOnlyOnCASWinner(t *testing.T) {
 	a, e, path := newGeneric400WarnCodex(t, 31, new(time.Now().Add(time.Hour)))
 	fatal := platformGenericFatal(true)
 
 	a.reportCredentialEvent(e, 1, 1, fatal, false)
-	a.reportCredentialEvent(e, 1, 1, fatal, false) // CAS 败者：静默
+	a.reportCredentialEvent(e, 1, 1, fatal, false) // CAS 败者：判死 WARN 不再打
 
-	recs := parseWarnLines(t, readEpochLog(t, path))
-	require.Len(t, recs, 1, "同一条目同一 fatal 只上报一次 ⇒ 只一条 WARN")
-	require.Equal(t, wantGeneric400WarnMessage, recs[0]["msg"])
+	var platform []map[string]any
+	for _, rec := range parseWarnLines(t, readEpochLog(t, path)) {
+		if rec["trigger"] == wantGeneric400Trigger {
+			platform = append(platform, rec)
+		}
+	}
+	require.Len(t, platform, 1, "同一条目同一 fatal 只上报一次 ⇒ 只一条判死 WARN")
+	require.Equal(t, wantGeneric400WarnMessage, platform[0]["msg"])
 }
 
 // parseWarnLines 把日志文件按 JSON 行解析（键集/字段契约断言用）。

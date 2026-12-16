@@ -426,7 +426,9 @@
   （`relayWSPropagate` 的 `*sserelay.PayloadError` 分支——上游确实在带内声明失败，不
   虚构 1011）。**已完成轮门**（用户裁决）的**实际生效点是两处更早的门**：① A2 收尾改判
   里的 `!cur.completed()` ⇒ 终态（completed/incomplete）之后到达的错误帧是轮外陈旧载荷，
-  不覆盖归因（上游仍走 closed 分支、客户端收真实关闭码、不 `CloseNow`）；② BASE 既有的
+  不覆盖归因（客户端在两支都是 **1000**——陈旧载荷被压制 ⇒ `relayEndUpstreamClosed` 的
+  `client.Close(1000)`；载荷优先 ⇒ `PayloadError` 分支把码钉成 1000。唯一可见差别在**上游
+  侧**：`up.Close(1000)` vs `up.CloseNow()`）；② BASE 既有的
   `relayClassify` completed-first（`case completed` **恒**返回 `relayEndUpstreamClosed`
   ⇒ 终态轮一律按成功分类）。`reportWSOutcome` 里 `rd.completed() && ResultFailed ⇒
   health=nil` 的那条门是**防御性冗余、unreachable-by-construction**（在 `reportWSOutcome`

@@ -636,6 +636,12 @@ func TestInbandTurnResetOnCompleted(t *testing.T) {
 	require.Equal(t, domain.ErrNone, rows[0].ErrorType)
 
 	p.sched.FlushRules()
+	// 回归钉，**不是**鉴别面：本组用例的最终观感由两个门的**合取**决定——① A2 的
+	// `!cur.completed()` 门（陈旧载荷不改判 ⇒ 走上游关闭成功分支）；② `reportWSOutcome`
+	// 里 `rd.completed() && ResultFailed ⇒ health=nil` 的已完成轮门（防御性冗余，见
+	// internal/proxy/AGENTS.md）。删掉任一条，这里仍为空（另一条接住），故**单看本条
+	// 无法区分**是哪一层在生效；V7 ①② 的鉴别面在上游关闭传播（`closeCodeN`/`closeNow`），
+	// 见 `ws_error_payload_attribution_test.go` 的 completed-round-gate helper。
 	require.Empty(t, hr.statesFor(t, 1),
 		"终态轮之后的错误帧不采用归因 ⇒ 不得冷却健康账号（A2 的 `!cur.completed()` 门）")
 }

@@ -70,6 +70,62 @@
 - **条目换代判据只有 `credSig`**（oauth refresh / pat key / codex account id）：
   `siwc` 子树变化或 K 前进都**不**换代（Auth 的 at 缓存/单飞/轮转状态必须连续），
   重登靠 oauth refresh 列换代。门禁：`TestCodexSIWCEntryReuseFollowsCredSigOnly`。
+- **条目复用同时抬 K 与 E**（spec `upstream-error-attribution` B2，用户裁决）：
+  `ClientTable.Entry` 在**同签名复用**分支按 `>` 单调抬升 `codexEntry.srcRev`（来源身份
+  代际 K）与 `codexEntry.failureEpoch`（判决代际 E，`atomic.Int64`）。两者的语义都是
+  "该凭据内容上**观测到的最大值**"：
+  - 只有 K 前进 = 不动凭据内容的身份写入（base_url/template_id/installation），资源归属
+    按新 K 才对；
+  - 只有 E 前进 = `/recover`（凭据内容不变 ⇒ 条目复用），**必须**让条目看见新判决环境，
+    否则 Auth 回调级判决永远带着 recover 之前的 E 撞 `FailAccountCAS` 的 E guard，
+    该失效的账号永远失效不了（fail-closed 方向的漏判）。
+  **请求级证据仍用冻结值**：`Prepared.srcRev` / `Prepared.failureEpoch` 在准备时定格，
+  `errors.As` 补报与构造失败走它们；只有**凭据自身**的证据（Auth 判死回调、轮转回写）
+  读条目当前值（`atomic.Load`）。两条方向相反的读法各有回归钉，都在门禁
+  `TestClientTableRaisesFailureEpochOnReuse` 里：
+  - `auth_callback_reads_current_entry_epoch`——条目当前值（Auth 回调读复用抬升后的 E）；
+  - `request_level_evidence_stays_frozen`——**刷新派生** fatal 的请求级冻结值（条目 E 被
+    抬到 2 之后，请求句柄的 fatal 仍上报 1）；该形状只能直接调翻译层观测，因为 SDK 在
+    交回 fatal 前已触发 Auth 回调并独占 CAS（R3）；
+  - `real_dial_reports_frozen_epoch`——**升级响应**判死（402 +
+    `deactivated_workspace`，走 `dialUpgradeError → upstreamTerminalVerdict`）**不**触发
+    Auth 回调 ⇒ 冻结 E 在真实 `DialPrepared` 上可观测（恰一次上报 `SourceFailureEpoch=1`）。
+  三条入口的覆盖由源码门 `TestCodexPreparedRequestLevelEpochStaysFrozen` 负责：
+  `ResponsesPrepared`/`StreamBodyPrepared`/`translateDialError` 的 `translateError` 第 3
+  实参必须是 `p.failureEpoch`，出现任何 `*.failureEpoch.Load(...)` 即红。
+- **失效链的两个可选当面**（`failure.go` / `warngate.go`）：
+  - `FailureDeps.Invalidator AccountInvalidator`：K 陈旧或 `FailAccountCAS` 命中 0 行时
+    **先失效调度快照再上抛** `ErrStaleFailureRevision`，让下一轮选号读到库里的真值；
+    **不重试当前判决、不写库**。它与 `RotationDeps.InvalidateSnapshot func(int64)` 是
+    **同一接缝的两个消费者**（都接 `sched.InvalidateAccount`），各自持一份形态而**不合并**
+    （合并会把 RotationDeps 的构造期依赖拖进 FailureDeps）。nil = 旧行为。
+  - `WarnGate`（`warngate.go`，唯一实现）：日志面限频门，按 `(accountID, reason)` 每窗口
+    一条；`NewWarnGate(interval, now)`（now nil ⇒ `time.Now`）、`Allow`、`Reset`
+    （测试复位，不用 sleep）。**实例字段、无包级可变全局**；**nil 接收者 ⇒ `Allow` 恒
+    true**（空门 = 不节流，未装配的失效链不会 panic）。装配点（`cmd/server/wiring_codex.go`）
+    构造**一个**实例，同时注入 `FailureDeps.WarnGate` 与 `NewCodex(..., Options{WarnGate})`；
+    `NewCodex` 在未注入时自建 `NewWarnGate(credentialWarnInterval, nil)`，既有调用点
+    行为不变。判死观测（`platform_generic_400`）与丢弃留痕（`dropped_*`）共用这门，
+    **reason 进键**所以互不抑制。
+- **判决丢弃点的日志契约**（B3，七个落点各一条 Warn，文案固定 `credential failure dropped`）：
+  字段集固定 `account_id` / `source_identity_revision` / `source_failure_epoch` / `reason`
+  ——K 与 E 都要打（它们合起来才是这条判决的身份），不打上游原文/凭据文本。reason 取值
+  与落点：
+
+  | reason | 落点 | 含义 |
+  |---|---|---|
+  | `dropped_already_failed` | `failure.go` | 账号已失效（性能短路，失效是终态） |
+  | `dropped_not_responses_provider` | `failure.go` | 凭据类型不是 responses provider（无账号级动作可用） |
+  | `dropped_duplicate` | `codex.go` `reportCredentialEvent` | 同一条目的同一 fatal 已上报（CAS 去重败者） |
+  | `dropped_entry_superseded` | `codex.go` `reportCredentialEvent` | 来源条目已不是当前条目（`isCurrent` 门） |
+  | `dropped_entry_superseded` | `codex.go` `FatalPrepared` | 判死帧来自旧条目（`isCurrent` 门） |
+  | `dropped_entry_superseded` | `codex.go` `reportConfigFailure` | 表里已有更新的身份/另一份构造成功凭据（`supersededBy`） |
+  | `dropped_stale_retry` | `failure_retry.go` | 重试车道的冻结 K 与库里当前 K 不等 |
+
+  统一实现是 `warnCredentialFailureDropped`（限频 + 字段 + 文案唯一），
+  **不改变控制流/返回值**；日志走 `logger.Warn(...)`（`logx` nil 接收者本就静默），
+  **不得**新增任何小写 log 判空守卫（`cmd/server` 的 `TestLogGuardManifest` 会打红）。
+  门禁：`TestCredentialFailureDroppedWarns`（七落点/五 reason + 限频与 reason 键隔离）。
 - 诊断/探测 seam（`stream_body_once.go` / `one_shot.go`）——全部只做一次临时
   **静态凭据** client + `WithTransport`（不传 `WithTimeout`；期限只由 ctx 决定），
   **不取** ClientTable/Auth 缓存、**不装** fatal 回调、**不轮转**、**不写日志**；
@@ -156,6 +212,60 @@
 
 ## 最近变更
 
+- 2026-12（`upstream-error-attribution` 切片 B 修复，spec r10）：
+  - **F1a 真实 Dial 面**：`clients_failure_epoch_test.go` 新增子用例
+    `real_dial_reports_frozen_epoch`——httptest 上游对 `/backend-api/codex/responses`
+    的 WS 升级回 402 + `deactivated_workspace`（`dialUpgradeError →
+    upstreamTerminalVerdict`，**不**触发 Auth 回调）；`Prepare` 冻结 E=1 → 同签名复用
+    把条目 E 抬到 2 → `DialPrepared` 判死恰一次上报 `SourceFailureEpoch=1`。同时把
+    `request_level_evidence_stays_frozen` 里的理由改成事实版本：**刷新派生** fatal 才走
+    Auth 回调独占 CAS（冻结 E 不可观测），升级响应判死不在此列。
+  - **F1b 源码门**：`codex_prepared_gate_test.go` 新增
+    `TestCodexPreparedRequestLevelEpochStaysFrozen`——AST 解析 `codex.go`，钉住
+    `ResponsesPrepared`/`StreamBodyPrepared`/`translateDialError` 三处 `translateError`
+    的第 3 实参是 `p.failureEpoch`，且三个函数体内不得出现 `*.failureEpoch.Load(...)`。
+  - **F2 装配相邻性**：`cmd/server` 的 `TestCodexFailureChainWiring` 增加
+    `Publisher` 序号断言（`pubIdx == latchIdx+1`）。相邻性只能由本字面量序号断言负责
+    ——`internal/proxy` 的整包子串门会被 `wiring_billing.go` 的 BPS handler 满足，
+    对调 `Latch`/`Publisher` 时它仍绿。
+  - 变异自测：`codex.go:1273` 回读 `e.failureEpoch.Load()` ⇒ V11 ③④ 红；
+    `codex.go:440` 或 `:485` 回读 `p.entry.failureEpoch.Load()` ⇒ 源码门红（两处各自
+    单独验过）；`wiring_codex.go` 对调 `Latch`/`Publisher` ⇒ 相邻性断言红、proxy 子串门绿。
+- 2026-12（`upstream-error-attribution` 切片 B，spec r8）：
+  - **陈旧围栏 → 失效快照（B1）**：`FailureDeps` 新增可选 `Invalidator AccountInvalidator`
+    （`InvalidateAccount(int64)`）。`HandleFailure` 的两条拒绝路径——来源 K 与库里当前 K
+    不等、`FailAccountCAS` 命中 0 行（E 被 `/recover` 推进）——在返回
+    `ErrStaleFailureRevision` **之前**调用它（nil-safe），让调度快照与请求级 E 收敛。
+    **不重试当前判决、不写库、不摘内存**（判决本身没变，只是已不属于当前代际）。
+    新字段在 `cmd/server` 的 `FailureDeps` 字面量里放在 `Latch` **之前**：装配门
+    `internal/proxy` 的 `TestProductionWiresFailureFenceDeps` 钉的是
+    `, Latch: latchStore, Publisher: schedGroupPub{pub}, }` 这段相邻序列。
+  - **条目复用单调抬 E（B2，用户裁决）**：`codexEntry.failureEpoch` 改 `atomic.Int64`；
+    `ClientTable.Entry` 同签名复用时在抬 `srcRev` 之旁按 `>` 抬 E；Auth 回调（`codex.go`
+    的两条 `WithOnAuthFatal`/`WithPATOnAuthFatal`、`siwc_cred.go` 的一条）读
+    `e.failureEpoch.Load()`——**条目当前**值，`reportFatal` 形参仍是 `int64`，
+    请求级传 `Prepared.failureEpoch` 冻结值。`siwc_cred_test.go` 的条目字面量因此改为
+    原子初始化（`newSIWCEntry`）。
+  - **WarnGate + 丢弃留痕（B3）**：新增 `warngate.go`（`WarnGate` + 五个 drop reason
+    + 唯一 Warn 实现 `warnCredentialFailureDropped`）；`Codex` 删除内部的
+    `warnGate sync.Map` 与 `warnNow`，改由 `Options.WarnGate` 接收**同一实例**
+    （nil ⇒ 自建 `NewWarnGate(credentialWarnInterval, nil)`），
+    `credentialWarnAllowed` 退役（改走 `WarnGate.Allow`，reason `platform_generic_400`）。
+    七个丢弃落点见「职责 / 入口」的 reason 表。
+  - **装配（B4）**：`cmd/server/wiring_codex.go` 构造一次 `warnGate :=
+    sdkbridge.NewWarnGate(time.Minute, nil)`，`Invalidator: sched` + `WarnGate: warnGate`
+    进 `FailureDeps`，同一 `warnGate` 进 `NewCodex(..., Options{WarnGate: warnGate})`。
+  - 门禁：`TestHandleFailureStaleRevisionInvalidatesSnapshot`（V9）/
+    `TestHandleFailureStaleFailureEpochInvalidatesSnapshot`（V10）/
+    `TestClientTableRaisesFailureEpochOnReuse`（V11，三个子用例）/
+    `TestCredentialFailureDroppedWarns`（V12）/
+    `cmd/server` 的 `TestCodexFailureChainWiring`（V13，`Invalidator` 与共享门实例 +
+    `Invalidator`/`WarnGate` 的字段序号必须小于 `Latch` 的顺序断言——`internal/proxy` 的
+    整包子串门同样会被 `wiring_billing.go` 的 BPS handler 命中，字段漂到 `Publisher`
+    之后时那条门只会在**另一个消费者**上继续绿）。
+    既有用例的适配面：`TestWarnPlatformGenericRevokedRateLimit`（时钟注入门）、
+    `TestReportCredentialEventWarnOnlyOnCASWinner`（只数 `trigger=platform_generic_400`
+    那条，丢弃 Warn 各有 reason 键）。
 - 2026-12（`platform-session-sticky-slots`，SDK pin → `a956b14`）：
   - **槽位会话端口**（`slots.go`，新）：`SlotKey`/`SlotSession`/`SlotSessionStore` 三个
     别名 + `NewSlotSessionStore(rdb)`（`redisstore.NewSlotSessionStore` 且 TTL 钉在 SDK 的
@@ -225,13 +335,15 @@
     `trigger=platform_generic_400`。字段：`account_id`、`credential_type`
     （`codexEntry.credType`，由 `entryFor` 构造闭包与 auth 同版定型）、`expires_at`
     （条目槽；未知写 `null`）、`refresh_attempted`（SDK 的**实测值**
-    `RefreshAttempted`，不硬编码）、`expiry_unknown`、`trigger`。限频**按账号 1/min**，
-    表挂 `Codex` **实例**（`warnGate`，S8：不新增包级可变状态），时间源 `warnNow`
-    （构造期 `time.Now`，测试按实例推进时间、不用 sleep）。只 WARN、不加计数器、
-    不改响应/计费。**WARN 数可大于失效数**：WARN 在 CAS 胜者分支、`isCurrent` 门
+    `RefreshAttempted`，不硬编码）、`expiry_unknown`、`trigger`。限频**按
+    `(account_id, platform_generic_400)` 1/min**：表是 `WarnGate`（`warngate.go`）的
+    **实例**字段（无包级可变全局），装配点把**同一实例**交给失效链与适配层；时间源是
+    门的构造期依赖（`NewWarnGate(interval, now)`，测试注入时钟、不用 sleep）。只 WARN、
+    不加计数器、不改响应/计费。**WARN 数可大于失效数**：WARN 在 CAS 胜者分支、`isCurrent` 门
     **之前**打，判决若被来源/身份围栏拒绝（`isCurrent` 假、`HandleFailure` 的
     `ErrMissingExpectedRevision`/`ErrStaleFailureRevision`、或存储 CAS 未命中）就
     **只剩 WARN**、账号不落 `failed_at` ⇒ 拿 WARN 条数当失效计数会高估。
+    （这些被丢弃的判决如今另有 `dropped_*` 留痕，见上「判决丢弃点的日志契约」。）
   - 门禁：`TestWarnPlatformGenericRevokedFields` /
     `TestWarnPlatformGenericRevokedExpiryUnknown` /
     `TestWarnPlatformGenericRevokedOnlyForPlatformKind` /
@@ -291,7 +403,16 @@
   `failureSourceOf`、`asFatal` 或任何状态折算；`failure_source` 取值仍只有
   `sdk`/`rule`/`ineligible` 三值（平台面判死 ⇒ `sdk`）。
 - 判死 WARN 的字段是日志面契约：固定文案 + `trigger` 值由测试**字面量**断言（不从
-  常量取）；限频表挂实例，绝不跨实例共享。
+  常量取）；限频门是**一个** `WarnGate` 实例（组装点注入同一实例给失效链与适配层），
+  键含 reason，绝不跨实例共享、也绝不退化成包级可变全局。
+- 判决丢弃留痕：七个落点各一条 `credential failure dropped`，reason 取值只有
+  `dropped_already_failed` / `dropped_not_responses_provider` / `dropped_duplicate` /
+  `dropped_entry_superseded` / `dropped_stale_retry` 五个；字段集固定（含来源 K **与** E）。
+  实现只有 `warnCredentialFailureDropped` 一处，日志只走 `logger.Warn`——新增落点必须
+  复用它，不得复制文案/限频口径，也不得为此新增 log 判空守卫。
+- 条目上的 E 与 K 一样**只单调抬升**（`ClientTable.Entry` 的同签名复用分支，
+  `atomic.Load`/`Store`）：请求级证据仍用 `Prepared` 的冻结点，禁止在请求路径回读条目当前 E
+  （机械门 `TestCodexPreparedRequestLevelEpochStaysFrozen` 钉住三条请求级入口的实参形态）。
 - **平台面 body 整形只有一份**：`input[]` 项白名单、`tools[]` 闭集白名单（`function`/
   `custom`/`web_search`/`namespace`）与 `tool_choice` 清理全在 SDK 的 `platformBody`；
   sdkbridge/proxy **不得**复制、枚举或缓存这三张表，也不得在适配层改写 body——
@@ -309,6 +430,10 @@ go test ./internal/sdkbridge/ -run 'TestGenerateImageOnce|TestSearchOnce|TestOne
 go test ./internal/sdkbridge/ -run TestCodexEgressTransportNoAutoGzip -count=1
 go test ./internal/sdkbridge/ -run 'TestUpstreamCodeStatus|TestUpstreamStatusFrom|TestQuotaExhaustionCodes' -count=1
 go test ./internal/sdkbridge/ -run 'TestWarnPlatformGeneric|TestSIWCPlatformBody' -count=1 -v
+go test ./internal/sdkbridge/ -run 'TestHandleFailureStale|TestClientTableRaisesFailureEpochOnReuse|TestCredentialFailureDroppedWarns' -count=1 -v
+go test ./internal/sdkbridge/ -run 'TestCodexUnprepared|TestCodexCredentialMethodsDoNotBypassPrepare|TestCodexPrepared' -count=1 -v
+go test ./cmd/server/ -run 'TestCodexFailureChainWiring|TestLogGuardManifest' -count=1 -v
+go test ./internal/proxy/ -run 'TestProductionWiresFailureFenceDeps' -count=1 -v
 TEST_DATABASE_URL=... go test ./internal/proxy/ -run TestSIWCPlatformGeneric400PG -count=1 -v
 go test ./internal/sdkbridge/ -run 'TestFailureRetryFreezesFailureSource|TestFailureSourceOf|TestFailureRetryWorker' -count=1
 ```

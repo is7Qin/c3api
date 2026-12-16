@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
@@ -158,18 +159,27 @@ func newCodexFace(d codexDeps) *codexFace {
 	// Latch/Publisher 必须装配：SDK 失效链据此走**围栏路径**（先锁存 → 以身份
 	// 代际 K 为 guard 的 CAS 落库 → 组级 NOTIFY）；缺任一项即退化为只写 failed_at
 	// 的简化路径——判决不再与"身份是否被授权变更"对齐，且对端只能靠周期兜底收敛。
+	// 失效链的两个可选当面在**同一处**构造一次、按需共享：
+	//   - Invalidator 接调度器快照（陈旧判决 ⇒ 失效快照，下一轮选号按库里真值重载）；
+	//   - WarnGate 是日志面限频门，**同一个实例**同时交给失效链与适配层（Options），
+	//     于是"同账号同类事件 1/min"在两条路径上是同一个判定。
+	// 新字段放在 Latch 之前：装配门 `TestProductionWiresFailureFenceDeps` 钉的是
+	// `, Latch: latchStore, Publisher: schedGroupPub{pub}, }` 这段相邻序列。
+	warnGate := sdkbridge.NewWarnGate(time.Minute, nil)
 	failureHandler := sdkbridge.NewFailureHandler(sdkbridge.FailureDeps{
-		Store:     repos.Accounts,
-		Failer:    sched,
-		Log:       log,
-		Latch:     latchStore,
-		Publisher: schedGroupPub{pub},
+		Store:       repos.Accounts,
+		Failer:      sched,
+		Log:         log,
+		Invalidator: sched,
+		WarnGate:    warnGate,
+		Latch:       latchStore,
+		Publisher:   schedGroupPub{pub},
 	})
 	codexAdapter := sdkbridge.NewCodex(failureHandler, egressPool, codexClients, sdkbridge.RotationDeps{
 		Store:              repos.AccountExts,
 		InvalidateSnapshot: sched.InvalidateAccount,
 		Log:                log,
-	})
+	}, sdkbridge.Options{WarnGate: warnGate})
 	f.codex = codexAdapter
 	// quality-sync lane（intelligent-routing）：500ms Redis 当前分钟绝对
 	// 快照发布 + 5s PG quality/flow UPSERT。单实例一个串行 loop（worker.GoLoop

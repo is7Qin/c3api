@@ -146,8 +146,9 @@ func TestWSErrorPayloadAttributionCompletedRoundGate(t *testing.T) {
 		// `relayEndUpstreamClosed` 成功分支（`wsOutcomeForSuccess` ⇒ `KindOK`），
 		// 而无 ok 规则时 `MarkResultWithCooldownFloor` 直接不投递——即便删掉
 		// `reportWSOutcome` 的已完成轮门，这里也照样为空（那条门本就是
-		// unreachable-by-construction 的防御）。V7 ①② 真正的鉴别面在上一行：
-		// **上游关闭传播** `up.Close(1000)` vs 错误分支的 `CloseNow`。
+		// unreachable-by-construction 的防御）。V7 ①② 真正的鉴别面在本 helper 开头的
+		// 关闭传播断言（`closeCodeN`/`closeNow`）：**上游关闭传播** `up.Close(1000)`
+		// vs 错误分支的 `CloseNow`。
 		require.Empty(t, testHealthSink.eventsFor(1), "已完成轮之后的错误帧不得冷却账号")
 	}
 

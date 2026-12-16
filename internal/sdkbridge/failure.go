@@ -120,22 +120,54 @@ type AccountFailer interface {
 	FailAccount(accountID int64)
 }
 
+// AccountInvalidator 调度快照失效面（*scheduler.Scheduler 满足；接口化供测试
+// 注入与装配侧解耦）。
+//
+// 与 `RotationDeps.InvalidateSnapshot func(accountID int64)` 是**同一接缝的两个
+// 消费者**（轮转回写后失效快照 / 陈旧判决后失效快照），各自持有一份形态而**不合并**：
+// 合并会把 RotationDeps 的构造期依赖拖进 FailureDeps，让失效链被迫知道轮转面。
+type AccountInvalidator interface {
+	// InvalidateAccount 失效该账号在调度快照里的条目（下个会话按库里真值重载）。
+	InvalidateAccount(accountID int64)
+}
+
 // FailureDeps 失效处理链依赖（main 装配：repository.Accounts + scheduler）。
 type FailureDeps struct {
 	Store  FailureStore
 	Failer AccountFailer
 	// Log 处理错误日志（同一失败只记一条——记在回调侧
 	// NewFailureHandler，HandleFailure 不重复记）；nil = no-op。
-	Log       *logx.Logger
+	Log *logx.Logger
+	// Invalidator 陈旧判决的收敛动作：K 已推进（或 CAS 命中 0 行）时失效调度快照，
+	// 让下一轮选号看见库里真正的 (K, E) 而不是陈旧视图。nil = 旧行为（只返回错误）。
+	Invalidator AccountInvalidator
+	// WarnGate 丢弃类 Warn（B3）的限频门；**nil = 空门**（Allow 恒 true、不节流）
+	// ——既有无门夹具与 BPS 失效链都走这个语义，不会 panic。
+	WarnGate  *WarnGate
 	Latch     Latcher
 	Publisher GroupPublisher
+}
+
+// invalidateSnapshot 陈旧判决的收敛动作（B1）：把账号从调度快照里失效，使 K 与
+// 请求级 E 收敛到库里的真值。nil 装配 = 旧行为（只把错误上抛）。
+//
+// 刻意**不重试**当前判决：判决本身没变，只是它属于旧身份/旧判决环境——
+// 失效快照换来的是"下一次请求按新代际重新得出结论"，不是把旧结论再投一次。
+func (d FailureDeps) invalidateSnapshot(accountID int64) {
+	if d.Invalidator != nil {
+		d.Invalidator.InvalidateAccount(accountID)
+	}
 }
 
 // HandleFailure 网关侧失效处理链（§3——统一回调装配；适配层在
 // FailureHandler 回调中调用；冷面——失败上报低频）：
 //
 //  1. **围栏校验**：事件的 `SourceRevision`（来源 K）必须仍等于存储里的当前 K；
-//     读当前账号只用于这一步校验与"是否已失效"的判定，**不得覆盖来源 K**
+//     读当前账号只用于这一步校验与"是否已失效"的判定，**不得覆盖来源 K**。
+//     被拒（K 不等，或 CAS 命中 0 行）时先做**收敛动作**——
+//     `FailureDeps.Invalidator.InvalidateAccount`（可选，nil = 旧行为）失效调度器
+//     快照，让下一轮选号看见库里的真值——再返回 `ErrStaleFailureRevision`；
+//     **不重试当前判决**（判决本身没变，只是它已不属于当前代际）。
 //  2. DB 写 failed_at + last_error（失效原因文本，复用既有 last_error——用户
 //     裁决 2026-08-13：两原因字段并存会漂移；幂等：重复上报不重复写，首次
 //     失效时刻保持），**以来源 (K, E) 作 CAS guard**——E 是判决代际，recover 会
@@ -156,8 +188,10 @@ type FailureDeps struct {
 // 非 CAS 存储（未装配围栏能力的简化实现）：保持 fail-closed——写失败字段 +
 // 内存摘除，无围栏可用（该形态下不存在"来源 K"的判据）。
 //
-// 本函数不记日志——处理错误统一由回调侧（NewFailureHandler）记一条（
-// 评审：同一失败不得双条 Warn）。
+// 本函数不记**处理错误**日志——处理错误统一由回调侧（NewFailureHandler）记一条
+// （评审：同一失败不得双条 Warn）。它只记**判决被丢弃**的限频 Warn
+// （`warnCredentialFailureDropped`，B3）：那一条不是"处理失败"，而是"判决没落地"
+// （已失效早退 / 非 responses provider 凭据），两种事实不得混为一谈。
 var (
 	ErrMissingCredentialDiscriminator = errors.New("sdkbridge: missing credential discriminator")
 	// 三枚身份围栏哨兵是 internal/identityfence canonical 的**变量别名**：同一 error 值，
@@ -224,6 +258,8 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 			// 新鲜度围栏在 FailAccountCAS 的 (K, E, failed_at IS NULL)。两处轴不同，
 			// 不得以为这条早退挡住了「recover 之后到达的旧事件」。
 			if acct != nil && acct.FailedAt != nil {
+				warnCredentialFailureDropped(deps.Log, deps.WarnGate, accountID,
+					event.SourceRevision, event.SourceFailureEpoch, warnReasonAlreadyFailed)
 				return nil
 			}
 			acct, err = ensureTemplate(ctx, cs, acct, accountID)
@@ -235,6 +271,8 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 				return ErrMissingCredentialDiscriminator
 			}
 			if !ct.IsResponsesProvider() {
+				warnCredentialFailureDropped(deps.Log, deps.WarnGate, accountID,
+					event.SourceRevision, event.SourceFailureEpoch, warnReasonNotResponsesProvider)
 				return nil
 			}
 			fp, ferr := canonicalFingerprint(acct)
@@ -249,6 +287,9 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 			expectedRev := event.SourceRevision
 			expectedEpoch := event.SourceFailureEpoch
 			if acct != nil && acct.IdentityRevision != expectedRev {
+				// 陈旧 K：这条判决属于旧身份。先失效调度快照（下一轮选号按库里真值
+				// 重载），再上抛——**不重试、不写库**：判决没变，变的只是它属于哪一代。
+				deps.invalidateSnapshot(accountID)
 				return fmt.Errorf("%w: account_id=%d source=%d current=%d",
 					ErrStaleFailureRevision, accountID, expectedRev, acct.IdentityRevision)
 			}
@@ -257,7 +298,9 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 				if errors.Is(err, storeerr.ErrStaleIdentityRevision) {
 					// CAS 被拒 = 身份已授权变更（旧判决作废）。此时**什么都没做**：
 					// 内存/锁存动作尚未执行，无需回滚，也不得反过来清掉新身份的
-					// 锁存（新身份本来就该可选）。
+					// 锁存（新身份本来就该可选）。同样先失效快照再上抛——判决被判
+					// 陈旧时若快照仍停在旧视图，后续请求会继续拿旧代际重复撞围栏。
+					deps.invalidateSnapshot(accountID)
 					return fmt.Errorf("%w: %v", ErrStaleFailureRevision, err)
 				}
 				// fencing for fingerprint mismatch is handled via ErrCandidateFingerprintMismatch at retry time;

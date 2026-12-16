@@ -100,7 +100,8 @@ func (t *ClientTable) Get(accountID int64) *codexEntry {
 //
 // sourceFailureEpoch 是同一份快照里的判决代际 E（`AccountCredential.FailureEpoch`）：
 // 与 K **同批**落到条目上，凭据自身的事件以它作判决围栏（否则 recover 之后到达的
-// 判死帧围不住）。只在重建时定型——E 改变不触发重建（凭据内容没变）。
+// 判死帧围不住）。E 改变不触发重建（凭据内容没变），但复用时会**单调抬升**条目上的
+// 值——recover 之后同签名快照必须让条目看见新判决环境（见下方复用分支，B2）。
 //
 // 重建即整条目弃用旧资源：旧条目的 client 桶全部摘除并在**锁外**关闭——它们载着旧
 // auth，留着就是"新凭据的请求被旧 client 送出去"。旧桶随死条目一起变得不可达，
@@ -123,12 +124,21 @@ func (t *ClientTable) Entry(accountID int64, sig credKey, sourceRevision, source
 		if sourceRevision > old.srcRev.Load() {
 			old.srcRev.Store(sourceRevision)
 		}
+		// E 与 K **同纪律**单调抬升（upstream-error-attribution B2，用户裁决）：recover
+		// 之后凭据内容没变（同签名）⇒ 条目照旧复用，但判决环境已经换代；不抬 E 的话
+		// 条目会一直带着 recover 之前的 E，Auth 回调级判决（凭据自身的证据，读条目当前
+		// E）全被 `FailAccountCAS` 的 E guard 拒掉——该失效的账号永远失效不了。
+		//
+		// 与 K 一样只看"更大"：小 E 快照不得把条目上的观测值回退。
+		if sourceFailureEpoch > old.failureEpoch.Load() {
+			old.failureEpoch.Store(sourceFailureEpoch)
+		}
 		t.mu.Unlock()
 		return old, nil
 	}
 	e := &codexEntry{accountID: accountID, sig: sig, clients: make(map[clientKey]*codexsdk.HTTPClient)}
 	e.srcRev.Store(sourceRevision)
-	e.failureEpoch = sourceFailureEpoch
+	e.failureEpoch.Store(sourceFailureEpoch)
 	auth, err := build(e)
 	var dropped []*codexsdk.HTTPClient
 	if err == nil {
