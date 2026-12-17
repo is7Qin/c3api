@@ -399,8 +399,33 @@ describe('D3 评审轮修复（读失败三态 / 开框 reset / 页面级错误�
     assert.ok(USER_PLANS.includes('const mineLoaded = mineQ.isSuccess'), 'canBuy 仍以读成功为前提')
   })
 
-  it('m7：渠道列表加载中不判 noPayTypes（不闪现「没有可用支付方式」）', () => {
-    assert.ok(USER_PLANS.includes('!methodsQ.isPending && methods.length === 0'))
+  it('m7：只有渠道查询成功且为空才判 noPayTypes；失败单独重试，关闭支付时不显示', () => {
+    const flat = USER_PLANS.replace(/\s+/g, ' ')
+    assert.ok(flat.includes("methodsQ.isSuccess && methods.length === 0 ? 'subscriptions.user.plans.noPayTypes'"))
+    assert.equal(count(USER_PLANS, 'subscriptions.user.plans.noPayTypes'), 1)
+    assert.ok(flat.includes('{payment && methodsQ.isError && ( <LoadFailed onRetry={() => methodsQ.refetch()} /> )}'))
+    assert.equal(count(USER_PLANS, 'methodsQ.refetch()'), 1)
+    assert.ok(flat.includes('nativeButton={false} render={<Link to="/user/subscription" />}'))
+  })
+
+  it('渠道刷新失败时隐藏旧选项，认购仍须通过支付、我的订阅和渠道检查', () => {
+    assert.match(USER_PLANS, /const methodsReady = payment && methodsQ\.isSuccess\s*$/m)
+    assert.ok(USER_PLANS.includes('const methods = methodsReady ? methodsQ.data ?? [] : []'))
+    assert.match(USER_PLANS, /const canBuy = methodsReady && blockedKey == null && mineLoaded && effectivePayType !== ''\s*$/m)
+  })
+
+  it('认购点击时同步核对同一渠道快照：失败或换代拦截，成功且数据未变的后台刷新不拦', () => {
+    assert.ok(USER_PLANS.includes("const PAYMENT_METHODS_QUERY_KEY = ['user', 'payment-methods']"))
+    const query = blockOf(USER_PLANS, 'userApi.listPaymentMethods()')
+    assert.ok(query.includes('queryKey: PAYMENT_METHODS_QUERY_KEY') && query.includes('enabled: payment'))
+    assert.equal(count(USER_PLANS, 'checkout.mutate('), 1)
+    const buy = blockOf(USER_PLANS, 'checkout.mutate(plan.id)')
+    assert.ok(USER_PLANS.includes(`onBuy={() => ${buy}}`))
+    const gate = buy.slice(0, buy.indexOf('checkout.mutate('))
+    assert.ok(gate.includes('if (!canBuy || checkout.isPending) return'))
+    assert.ok(gate.includes('const entry = qc.getQueryState(PAYMENT_METHODS_QUERY_KEY)'))
+    assert.ok(gate.includes("if (entry?.status !== 'success' || entry.data !== methods) return"))
+    assert.doesNotMatch(gate, /fetchStatus/)
   })
 
   it('m1：管理面套餐候选三态（读取失败 ≠ 空列表）', () => {
@@ -522,8 +547,22 @@ describe('F 运营报表页（管理面第三页）', () => {
     assert.ok(REPORTS.includes('setErrorMaxDays('), '回带的上限必须记住（换查键后 error 会被清掉）')
     assert.ok(REPORTS.includes('setServerMaxDays(q.data.window.max_days)'), '成功回执的上限是权威值')
     assert.ok(REPORTS.includes('setErrorMaxDays(null)'), '成功回执必须清掉旧的错误上限（否则调大后无法放开）')
-    // 上限取两个来源里更紧的那个：任一来源缺失时回落注册默认值。
-    assert.ok(REPORTS.includes('REPORT_MAX_DAYS_FALLBACK'), '未知上限的兜底来自 lib')
+    assert.ok(
+      REPORTS.includes('const maxDays = tighterReportCap(serverMaxDays, errorMaxDays) ?? REPORT_MAX_DAYS_FALLBACK'),
+      '只有两个来源都未知才用兜底，不能把 730 天截成 365 天',
+    )
+    assert.ok(REPORTS.includes('setErrorMaxDays(prev => tighterReportCap(prev, fromError))'), '连续 400 只能收紧上限')
+  })
+
+  it('切换窗口不采纳缓存的成功或错误；同一数据重试成功也要清掉旧上限', () => {
+    const effect = blockOf(REPORTS, 'if (!q.isFetchedAfterMount || q.isFetching) return')
+    assert.ok(REPORTS.includes(`useEffect(() => ${effect}, [q.isFetchedAfterMount, q.isFetching, q.status, q.data, q.error])`))
+    const flat = effect.replace(/\s+/g, ' ')
+    assert.ok(flat.startsWith("{ if (!q.isFetchedAfterMount || q.isFetching) return if (q.status === 'success' && q.data) {"))
+    assert.ok(flat.includes("setServerMaxDays(q.data.window.max_days) setErrorMaxDays(null) } else if (q.status === 'error') {"))
+    assert.ok(flat.includes('const fromError = reportErrorMaxDays(q.error) if (fromError !== undefined) setErrorMaxDays('))
+    assert.equal(count(REPORTS, 'setServerMaxDays('), 1)
+    assert.equal(count(REPORTS, 'setErrorMaxDays('), 2)
   })
 
   it('六组口径各一个卡片 + 现金流用既有 chart + disclaimer 原样渲染', () => {

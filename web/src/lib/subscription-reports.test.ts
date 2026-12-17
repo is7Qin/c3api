@@ -29,12 +29,25 @@ import {
   reportWindowOptions,
   subscriptionSweepAlerts,
   sweepIntervalFromSettings,
+  tighterReportCap,
   usageRatioBP,
   usdText,
   validateReportWindow,
 } from './subscription-reports.ts'
 
 describe('窗口候选（report_window_options）', () => {
+  it('仅在上限都未知时兜底，成功和错误回带的上限不受最大候选限制', () => {
+    assert.equal(tighterReportCap(null, null), null)
+    assert.equal(tighterReportCap(null, 730), 730)
+    assert.equal(tighterReportCap(730, null), 730)
+    assert.equal(tighterReportCap(730, 500), 500)
+    assert.equal(tighterReportCap(7, 730), 7)
+    const cap = tighterReportCap(730, 7) ?? REPORT_MAX_DAYS_FALLBACK
+    assert.equal(defaultReportDays(cap), 7)
+    assert.deepEqual(reportWindowOptions(cap), [7])
+    assert.deepEqual(reportWindowOptions(730), [7, 30, 90, 365])
+  })
+
   it('上限 365 ⇒ 全四个候选', () => {
     assert.deepEqual(reportWindowOptions(365), [7, 30, 90, 365])
     assert.deepEqual(reportWindowOptions(REPORT_MAX_DAYS_FALLBACK), [7, 30, 90, 365])

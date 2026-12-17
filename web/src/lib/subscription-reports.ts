@@ -11,9 +11,8 @@
 //     纪律）；缺省 `min(30, max_days)`（`defaultReportDays`）；用户选择与上限变更
 //     的收敛（`clampReportDays`）；**单一锚点**的窗口两端（`reportWindowAnchor`，
 //     页面必须同时下发 from 与 to）；提交前预检（`validateReportWindow`）；以及
-//     400 体回带的 `max_days`（`reportErrorMaxDays`，错误路径闭环）。页面只做
-//     「调用 + 渲染」，这五个函数都在 `pages/subscription-reports.tsx` 里被真实调用
-//     （形状门见 `subscription-pages.test.ts`）。
+//     400 体回带的 `max_days`（`reportErrorMaxDays`）与上限合并（`tighterReportCap`）。
+//     页面只做「调用 + 渲染」（形状门见 `subscription-pages.test.ts`）。
 //   - **报表里的换算**：现金流合计、使用率/终止率 bp（分母 0 ⇒ 0，不是 100%/NaN）、
 //     USD 展示串（null 显示 —，0 显示 $0）；
 //   - **运维告警阈值**：`reclaim_backlog_rows >= 1000`、`issue_lag_seconds > 2 × sweep
@@ -46,6 +45,11 @@ export const REPORT_SWEEP_INTERVAL_FALLBACK = 60
 // MS_PER_DAY 一天的毫秒数（窗口锚点与跨度校验共用**同一份**常量：两处各写一遍是
 // 「窗口差了 1 天」的经典来源）。
 export const MS_PER_DAY = 86_400_000
+
+// 只比较已知上限；两者都未知才由页面兜底，避免把注册默认值当成硬上限。
+export function tighterReportCap(a: number | null, b: number | null): number | null {
+  return a === null || b === null ? a ?? b : Math.min(a, b)
+}
 
 // reportDayCap 把外部传入的上限收敛成可用的正整数天数。
 //

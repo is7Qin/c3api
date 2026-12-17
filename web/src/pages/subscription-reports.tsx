@@ -32,6 +32,7 @@ import {
   reportErrorMaxDays,
   reportWindowAnchor,
   reportWindowOptions,
+  tighterReportCap,
   usdText,
   validateReportWindow,
 } from '@/lib/subscription-reports'
@@ -99,11 +100,7 @@ export default function SubscriptionReports() {
   const [serverMaxDays, setServerMaxDays] = useState<number | null>(null)
   const [errorMaxDays, setErrorMaxDays] = useState<number | null>(null)
 
-  // 上限取两个来源里更紧的那个（缺省落到注册默认 365）。
-  const maxDays = Math.min(
-    serverMaxDays ?? REPORT_MAX_DAYS_FALLBACK,
-    errorMaxDays ?? REPORT_MAX_DAYS_FALLBACK,
-  )
+  const maxDays = tighterReportCap(serverMaxDays, errorMaxDays) ?? REPORT_MAX_DAYS_FALLBACK
   // 实际窗口天数：用户选择（或 min(30, max_days)）再夹到上限内——**请求与选择器
   // 用同一个值**，不会出现「UI 显示 7 天、请求发 30 天」。
   const days = clampReportDays(pickedDays ?? defaultReportDays(maxDays), maxDays)
@@ -131,20 +128,17 @@ export default function SubscriptionReports() {
     refetchInterval: REPORT_REFETCH_MS,
   })
 
-  // 成功回执是权威上限：同时清掉旧的 400 上限（管理员调大 `report_max_days` 后能
-  // 重新放开，而不是被历史错误永久钉死）。
+  // 切换天数时不能重放缓存里的旧成功或旧 400；重试成功即使复用同一份 data，也要解除旧限制。
   useEffect(() => {
-    if (!q.data) return
-    setServerMaxDays(q.data.window.max_days)
-    setErrorMaxDays(null)
-  }, [q.data])
-
-  // 400 体回带 max_days ⇒ 收敛选择器（只收紧，不放大）。
-  useEffect(() => {
-    const fromError = reportErrorMaxDays(q.error)
-    if (fromError === undefined) return
-    setErrorMaxDays(prev => (prev === null ? fromError : Math.min(prev, fromError)))
-  }, [q.error])
+    if (!q.isFetchedAfterMount || q.isFetching) return
+    if (q.status === 'success' && q.data) {
+      setServerMaxDays(q.data.window.max_days)
+      setErrorMaxDays(null)
+    } else if (q.status === 'error') {
+      const fromError = reportErrorMaxDays(q.error)
+      if (fromError !== undefined) setErrorMaxDays(prev => tighterReportCap(prev, fromError))
+    }
+  }, [q.isFetchedAfterMount, q.isFetching, q.status, q.data, q.error])
 
   const report = q.data
 

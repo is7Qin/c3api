@@ -14,7 +14,7 @@
 //  - **没有升级入口**：`/change` 只挂在 /api/admin 前缀下（普通用户 403；设计 §13 用户面 4 op）。
 //  - 金额只经 `fmtUSD`（API 边界已是 USD），周期按 `(kind,count)` 渲染。
 import { useState } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { ArrowRight, CreditCard, Package } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -39,11 +39,23 @@ import type { components } from '@/lib/api/schema'
 type SubscriptionPlan = components['schemas']['SubscriptionPlan']
 
 const USER_PLANS_QUERY_KEY = ['user', 'subscription-plans'] as const
+const PAYMENT_METHODS_QUERY_KEY = ['user', 'payment-methods'] as const
 // 用户面套餐列表：单页足够（服务端 page_size 上限 100），不做翻页。
 const USER_PLANS_PAGE = { page: 1, page_size: 100 } as const
 
+function LoadFailed({ onRetry }: { onRetry: () => void }) {
+  const { t } = useTranslation()
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <p className="text-sm text-destructive">{t('subscriptions.errors.loadFailed')}</p>
+      <Button variant="outline" size="sm" onClick={onRetry}>{t('subscriptions.errors.retry')}</Button>
+    </div>
+  )
+}
+
 export default function UserPlans() {
   const { t } = useTranslation()
+  const qc = useQueryClient()
   // 支付开关决定「能不能买」；订阅开关由路由闸门管（到这里它一定是开着的）。
   const { payment } = useFeatures()
 
@@ -55,11 +67,12 @@ export default function UserPlans() {
 
   // 支付渠道：支付关闭时 `enabled: false`（请求根本不发），与钱包页同款开关纪律。
   const methodsQ = useQuery({
-    queryKey: ['user', 'payment-methods'],
+    queryKey: PAYMENT_METHODS_QUERY_KEY,
     queryFn: () => userApi.listPaymentMethods(),
     enabled: payment,
   })
-  const methods = methodsQ.data ?? []
+  const methodsReady = payment && methodsQ.isSuccess
+  const methods = methodsReady ? methodsQ.data ?? [] : []
 
   // 已有活跃订阅 ⇒ 禁买（服务端 409 兜底；前端只是提前把话说清楚）。
   const mineParams = userSubscriptionListParams(1, 20)
@@ -89,15 +102,14 @@ export default function UserPlans() {
 
   const methodItems = Object.fromEntries(methods.map((m) => [m.pay_type, `${m.pay_type} · ${m.currency}`]))
   // 禁用原因按优先级：支付未启用 > 无渠道 > 已有活跃订阅（三者互斥地给一条说明）。
-  // 渠道列表仍在加载时**不判** noPayTypes：否则每次进页都先闪一句「没有可用支付方式」。
   const blockedKey = !payment
     ? 'subscriptions.user.plans.paymentDisabled'
-    : !methodsQ.isPending && methods.length === 0
+    : methodsQ.isSuccess && methods.length === 0
       ? 'subscriptions.user.plans.noPayTypes'
       : hasActive
         ? 'subscriptions.user.plans.alreadySubscribed'
         : null
-  const canBuy = blockedKey == null && mineLoaded && effectivePayType !== ''
+  const canBuy = methodsReady && blockedKey == null && mineLoaded && effectivePayType !== ''
 
   return (
     <div className="space-y-6">
@@ -106,7 +118,7 @@ export default function UserPlans() {
           <h1 className="text-2xl font-semibold tracking-tight">{t('subscriptions.user.plans.title')}</h1>
           <p className="text-sm text-muted-foreground">{t('subscriptions.user.plans.subtitle')}</p>
         </div>
-        <Button variant="outline" render={<Link to="/user/subscription" />}>
+        <Button variant="outline" nativeButton={false} render={<Link to="/user/subscription" />}>
           {t('subscriptions.user.plans.mySubscription')} <ArrowRight />
         </Button>
       </div>
@@ -117,20 +129,15 @@ export default function UserPlans() {
         </p>
       )}
 
-      {/* 我的订阅读失败 ⇒ 判不出「已有活跃订阅」，`canBuy` 会保持 false：必须说明原因并
-          给重试入口，否则用户只看到一排灰按钮（与 plansQ 同款 loadFailed 错误态）。 */}
+      {payment && methodsQ.isError && (
+        <LoadFailed onRetry={() => methodsQ.refetch()} />
+      )}
       {mineQ.isError && (
-        <div className="flex flex-wrap items-center gap-2">
-          <p className="text-sm text-destructive">{t('subscriptions.errors.loadFailed')}</p>
-          <Button variant="outline" size="sm" onClick={() => mineQ.refetch()}>{t('subscriptions.errors.retry')}</Button>
-        </div>
+        <LoadFailed onRetry={() => mineQ.refetch()} />
       )}
 
       {plansQ.isError ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <p className="text-sm text-destructive">{t('subscriptions.errors.loadFailed')}</p>
-          <Button variant="outline" size="sm" onClick={() => plansQ.refetch()}>{t('subscriptions.errors.retry')}</Button>
-        </div>
+        <LoadFailed onRetry={() => plansQ.refetch()} />
       ) : plansQ.isLoading ? (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-44" />)}
@@ -174,7 +181,14 @@ export default function UserPlans() {
                 plan={plan}
                 disabled={!canBuy || checkout.isPending}
                 pending={checkout.isPending}
-                onBuy={() => { setPayUrlMissing(false); checkout.mutate(plan.id) }}
+                onBuy={() => {
+                  if (!canBuy || checkout.isPending) return
+                  // 渠道可能在按钮重渲染前已失败或换代；仅后台刷新、数据未变时仍可下单。
+                  const entry = qc.getQueryState(PAYMENT_METHODS_QUERY_KEY)
+                  if (entry?.status !== 'success' || entry.data !== methods) return
+                  setPayUrlMissing(false)
+                  checkout.mutate(plan.id)
+                }}
               />
             ))}
           </div>
