@@ -137,10 +137,10 @@ func TestRoutingCompilerHealthLatchFencing(t *testing.T) {
 	h := NewRuntimeHealth(nil, "self", nil, nil)
 	hkGood := compilerHealthKeyFor(accs[1], domain.FormatOpenAIChat, "m")
 	hkStale := HealthKey{AccountID: 1, Quality: compilerHealthKeyFor(accs[0], domain.FormatOpenAIChat, "m").Quality, IdentityRevision: 99}
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{
 		hkGood:  {Key: hkGood, State: StateOPEN},
 		hkStale: {Key: hkStale, State: StateOPEN},
-	}})
+	}))
 	s.health = h
 	view, err := c.Compile(CompilerInputs{Static: s.View().StaticView(), Quality: q, Prices: prices})
 	require.NoError(t, err)

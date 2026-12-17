@@ -240,9 +240,9 @@ func TestReserveAttempt_fencesHealthByQualityClassAndRevision(t *testing.T) {
 	fpAv := s.view.Load().static.byID[1].static.Load()
 	fp1, fpErr := candidateFingerprint(&fpAv.acc)
 	require.NoError(t, fpErr)
-	s.health.view.Store(&healthView{entries: map[HealthKey]healthEntry{
+	s.health.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{
 		{AccountID: 1, Quality: qc, Identity: fp1, IdentityRevision: 1}: {State: StateOPEN},
-	}})
+	}))
 
 	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-h"}, route)
 	require.NoError(t, err)

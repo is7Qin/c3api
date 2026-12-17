@@ -56,7 +56,7 @@ func (s *Scheduler) Stats() any {
 }
 
 // RuntimeHealthStats 健康投影道观测（ops 可见性）：records=当前视图
-// 条目数（按态分桶）；generation=已同步的全局健康世代；last_sync_ok_unix_ms=
+// 条目数（按态分桶）；generation=最近完整同步的起始水位；last_sync_ok_unix_ms=
 // 最近一次成功 Sync 时刻（0=从未，freshness 锚）；sync_errors=Sync 失败累计
 // （视图冻结的可见痕迹）；last_tick_ok=最近 tick 成败。
 type RuntimeHealthStats struct {
@@ -74,14 +74,14 @@ type RuntimeHealthStats struct {
 // Stats 满足 handler.StatsProvider：视图原子读 + 状态计数（冷路径，O(视图)）。
 func (h *RuntimeHealth) Stats() any {
 	st := RuntimeHealthStats{
-		Generation:       h.curGen.Load(),
 		LastSyncOKUnixMs: h.lastSyncOkMs.Load(),
 		SyncErrors:       h.syncErrors.Load(),
 		LastTickOK:       h.lastTickOk.Load(),
 	}
 	if v := h.view.Load(); v != nil {
-		st.Records = len(v.entries)
+		st.Generation = v.gen
 		for _, e := range v.entries {
+			st.Records++
 			switch e.State {
 			case StateOPEN:
 				st.Open++

@@ -26,11 +26,10 @@ func TestRuntimeHealthStats(t *testing.T) {
 
 	hkOpen := HealthKey{AccountID: 1, Quality: "*", IdentityRevision: 1}
 	hkProbe := HealthKey{AccountID: 2, Quality: "*", IdentityRevision: 1}
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{
+	h.view.Store(fixtureHealthView(7, map[HealthKey]healthEntry{
 		hkOpen:  {Key: hkOpen, State: StateOPEN},
 		hkProbe: {Key: hkProbe, State: StateProbing},
-	}})
-	h.curGen.Store(7)
+	}))
 	h.lastSyncOkMs.Store(1234)
 	h.syncErrors.Add(2)
 	h.lastTickOk.Store(true)
@@ -62,7 +61,7 @@ func TestRuntimeHealthCloseJoinsProbeLoop(t *testing.T) {
 	}
 	hk := HealthKey{AccountID: 1, Quality: "*", IdentityRevision: 1}
 	// 探针只服务 PROBING（窗口 honored）——以 PROBING 构造在飞探测夹具。
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hk: {Key: hk, State: StateProbing}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hk: {Key: hk, State: StateProbing}}))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	require.NoError(t, h.Start(ctx, probe))
@@ -114,7 +113,7 @@ func blockingProbeHealth(t *testing.T) (*RuntimeHealth, chan struct{}, chan stru
 	}
 	hk := HealthKey{AccountID: 1, Quality: "*", IdentityRevision: 1}
 	// 探针只服务 PROBING（窗口 honored）——以 PROBING 构造在飞探测夹具。
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hk: {Key: hk, State: StateProbing}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hk: {Key: hk, State: StateProbing}}))
 	require.NoError(t, h.Start(context.Background(), probe))
 	<-entered
 	return h, entered, release

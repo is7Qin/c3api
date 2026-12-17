@@ -485,7 +485,7 @@ if oldUntil > 0 and oldUntil <= nowMs then return 0 end
 `
 
 // TestCooldownScriptsShareVerbatimCore 机械证明「共享核心逐字相同」：从 ARGV 契约
-// 行开始（含 KEYS/ARGV 绑定、31d 双夹、until 规范化、只延长、六步写入、return gen），
+// 行开始（含 KEYS/ARGV 绑定、31d 双夹、until 规范化、只延长、六步写入、回执），
 // 把 extend 侧那一段三闸摘掉之后，必须与 latch 侧全文一个字都不差。
 //
 // 为什么这条必须是文本断言：momus Q3 的清单里，「ARGV 绑定顺序」「注释里的口径」
@@ -520,7 +520,7 @@ func TestCooldownScriptsWriteStepOrder(t *testing.T) {
 		"redis.call('ZADD', activeKey, gen, field)",
 		"redis.call('HDEL', tombHash, field)",
 		"redis.call('DEL', tombPrefix .. field)",
-		"return gen",
+		"return {gen, run, epoch, state, untilMs, eff}",
 	}
 	scripts := []struct {
 		name string
