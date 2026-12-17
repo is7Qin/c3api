@@ -80,12 +80,19 @@
   （任一侧为零 ⇒ 不判"不同"，来源门不得把零摘要判成更新）。成因：额度快照/健康探测/
   管理台这些**没有租借**的调用面摘要恒零，若当成"另一个签名"，同账号会在两个面之间
   反复重建条目，且旧条目上的轮转回写会被 `isCurrent` 静默丢弃（DB 停在旧 AT 上）。
+  **性能**（`BenchmarkCodexOwnerPrepare`，A/B 裁的实测口径）：BASE ~20.2–21.9ns →
+  HEAD ~22.3–23.7ns，两侧都是 **0 B/op、0 allocs/op**；本轮同机复测（BASE
+  16.8–17.0ns → HEAD 22.2–22.5ns）结论一致。**32B 摘要比较本身≈免费**（定长数组按
+  值比较，无分配），增量来自函数层多出的字段写入/传参，不是摘要算法——所以"摘要入键"
+  不构成热路径预算变化，别为它引入指针/原子或惰性计算。
   门禁：`TestATOnlyRotationRebuildsCodexEntry`（换条目 + 换 client 桶）、
   `TestATOnlyRotationWithoutDigestKeepsEntry`、`TestIdentityMatrixATRotationReusesEntry`
   （同为零摘要 ⇒ 复用）、`TestZeroDigestSurfaceReusesDataPlaneEntry`（两向：复用 /
   一次升级后稳定）、`TestRotationWritebackSurvivesZeroDigestSurface`（零摘要面调用后
-  旧条目轮转仍落库）、`TestZeroDigestSurfaceDoesNotShieldConfigFailure`（零摘要不
-  shield 数据面真失败）、`TestCredentialDigestChangesOnATOnlyRotation`（调度器侧）。
+  旧条目轮转仍落库）、`TestZeroDigestSurfaceDoesNotShieldConfigFailure`（**双向**：
+  零摘要条目不放行数据面真失败 / 数据面条目不放行零摘要面构造失败——只钉单向时
+  `credSigDistinct` 的单边实现仍全绿）、`TestCredentialDigestChangesOnATOnlyRotation`
+  （调度器侧）。
 - **条目复用同时抬 K 与 E**（spec `upstream-error-attribution` B2，用户裁决）：
   `ClientTable.Entry` 在**同签名复用**分支按 `>` 单调抬升 `codexEntry.srcRev`（来源身份
   代际 K）与 `codexEntry.failureEpoch`（判决代际 E，`atomic.Int64`）。两者的语义都是
@@ -114,18 +121,25 @@
   - `RotationStore.WriteOAuthRotationCAS(ctx, domain.RotationWrite)`：谓词
     `account_id AND identity_revision = K AND COALESCE(codex_oauth_token,'') = 旧 AT`。
     CAS **用旧 AT、不用旧 RT**（RT 每轮都换，用它作谓词会把合法轮转判陈旧）；命中
-    0 行 ⇒ 仓储侧**窄读**（`AccountExtRepo.readRotationState`：只取 `identity_revision`
-    + 两列令牌，**不 JOIN templates**，§D6）区分 `ErrStaleIdentityRevision`（管理面
-    推进了 K）与 `storeerr.ErrStaleCredential`（同身份下别的实例已轮转）。窄读是硬
+    0 行 ⇒ 仓储侧**窄读**（`AccountExtRepo.readRotationState`：**只取
+    `identity_revision`**——AT/RT 在分类上没有读者，取来只会变成第二个真相来源；
+    **不 JOIN templates**，§D6）区分 `ErrStaleIdentityRevision`（管理面推进了 K）与
+    `storeerr.ErrStaleCredential`（同身份下别的实例已轮转）。窄读是硬
     要求：`GetOwnedAccountCredential` 依赖模板行，模板缺失时会把"陈旧轮转"升级成
-    SDK 侧的 panic/重试/判死。两枚都是**陈旧事件**：不 panic、不判死、不广播，只做
+    SDK 侧的 panic/重试/判死。**语句字面量必须留在 `readRotationState` 函数体内**
+    （外提成包级 const ⇒ `repository` 的 `pg_scope_fence_test` 扫不到谓词，删谓词也
+    不红）：站点 `ext_codex_repo.readRotationState/sql` 已登记，行为行经导出面
+    `WriteOAuthRotationCAS` 驱动（越域/不存在 ⇒ `ErrNotFound`，**不是**任何一枚
+    陈旧哨兵）。两枚都是**陈旧事件**：不 panic、不判死、不广播，只做
     本地失效采纳（reason `rotation_superseded_identity` /
     `rotation_superseded_credential`）。
   - 成功后**两条动作按序**：更新条目轮转材料槽（`rotation atomic.Pointer[rotationMaterial]`，
     AT+RT **一起**换代——它是 §N4 的判据另一半）→ `InvalidateSnapshot` →
-    `GroupSource.GetAccountGroups` + `Publisher.PublishGroups`（上下文预算与回写**共用
-    同一个 3s ctx**——回调在 SDK 单飞内阻塞所有并发等待者，两段各自计时会把最坏阻塞
-    叠成 6s；空组静默、组查询错误在本层 Warn、发布错误由 `notify.Publisher` **内部**
+    `GroupSource.GetAccountGroups` + `Publisher.PublishGroups`（**两段独立预算**：
+    回写 2s、广播 1s，各自 `context.Background()+WithTimeout`，单飞内最坏阻塞 3s。
+    共用一份 ctx 时慢回写把广播压到只剩余量 ⇒ 组查询超时 ⇒ 广播被饿死，其他实例
+    继续用旧 AT 出网（V18 的回归面 `TestRotateWritebackSlowWriteStillBroadcasts`）；
+    空组静默、组查询错误在本层 Warn、发布错误由 `notify.Publisher` **内部**
     Warn（`GroupPublisher` 无返回值，本层没有第二处日志）；两者都不回滚已落库的轮转）。
     接收端**没有新代码路径**：`cmd/server` 现有 `Change{Groups}` →
     `Accounts(gids,false)` → `Debouncer` → `InvalidateGroups`。

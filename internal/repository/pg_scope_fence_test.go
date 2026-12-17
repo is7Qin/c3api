@@ -294,6 +294,15 @@ var ownerSites = []ownerSite{
 		id: "ext_codex_repo.GetOwnedAccountCredential/sql", file: "ext_codex_repo.go", method: "GetOwnedAccountCredential",
 		kind: kindRawSQL, witness: "supplier_user_id = $", entry: "GetOwnedAccountCredential", want: wantNotFound, singleRow: true,
 	},
+	{
+		// rawSQL：轮转 CAS 命中 0 行时的**窄读**（`account_exts JOIN accounts`，不 JOIN
+		// templates）。作用域谓词与上一条逐字同源，但**语句字面量必须留在函数体内**
+		// ——门禁只扫 FuncDecl 体内的字符串字面量，外提到包级 const 会让这条站点
+		// 静默失明（删掉谓词也不红）。入口是导出面 `WriteOAuthRotationCAS`：窄读只从
+		// 它的 0 行分支可达（见行为表的驱动说明）。
+		id: "ext_codex_repo.readRotationState/sql", file: "ext_codex_repo.go", method: "readRotationState",
+		kind: kindRawSQL, witness: "supplier_user_id = $", entry: "WriteOAuthRotationCAS", want: wantNotFound, singleRow: true,
+	},
 
 	// --- usage_repo.go：聚合 SQL 的 EXISTS owner 过滤 ---
 	{
@@ -978,6 +987,44 @@ func (f *fenceFixture) accountWithExt(t *testing.T, ownerUID int64, label string
 	a := f.account(t, ownerUID, nil, label)
 	seedPATExtPG(t, f.repos, a.ID, "pat-"+a.Name)
 	return a
+}
+
+// accountWithOAuthExt 建账号并写 **oauth** ext 行（轮转回写站点用）：CAS 的谓词是
+// 旧 AT，所以夹具必须让库里那一版 AT 是**已知值**（pat 行的 oauth 列是 NULL，空期望
+// 也能命中，但读不出"写的是哪一版"，无法断言落库值）。
+func (f *fenceFixture) accountWithOAuthExt(t *testing.T, ownerUID int64, label, at, rt string) *domain.Account {
+	t.Helper()
+	a := f.account(t, ownerUID, nil, label)
+	_, err := f.repos.AccountExts.UpsertAccountExt(context.Background(), &domain.AccountExt{
+		AccountID: a.ID, CredentialType: credential.TypeCodexOAuth,
+		CodexIdentity:          &domain.CodexIdentity{InstallationID: "11111111-2222-3333-4444-555555555555"},
+		CodexOAuthToken:        new(at),
+		CodexOAuthRefreshToken: new(rt),
+	})
+	require.NoError(t, err)
+	return a
+}
+
+// rotation 用**导出面** `WriteOAuthRotationCAS` 驱动一次轮转回写，返回该站点
+// （`ext_codex_repo.readRotationState/sql`，窄读只从 CAS 的 0 行分支可达）的可观测
+// 结论：
+//   - CAS 命中 ⇒ 写落地（`present` = ext 行两列令牌等于本次入参）；
+//   - CAS 落空 ⇒ 分类哨兵（窄读的作用域谓词决定它是 ErrNotFound 还是 ErrStale*），
+//     并核对目标行**整行未被写**（拒绝路径上不许有副作用）。
+func (f *fenceFixture) rotation(t *testing.T, ctx context.Context, accountID, k int64, expectedAT, at, rt string) fenceOutcome {
+	t.Helper()
+	beforeAcc, beforeExt := f.accountRow(t, accountID), f.extRow(t, accountID)
+	err := f.repos.AccountExts.WriteOAuthRotationCAS(ctx, domain.RotationWrite{
+		AccountID: accountID, ExpectedIdentityRevision: k,
+		ExpectedAccessToken: expectedAT, AccessToken: at, RefreshToken: rt,
+	})
+	afterAcc, afterExt := f.accountRow(t, accountID), f.extRow(t, accountID)
+	if err != nil {
+		return fenceOutcome{err: err, unchanged: fenceAllUnchanged(
+			fenceAccountUnchanged(t, beforeAcc, afterAcc), fenceExtUnchanged(t, beforeExt, afterExt))}
+	}
+	return fenceOutcome{present: afterExt != nil && afterExt.CodexOAuthToken != nil && *afterExt.CodexOAuthToken == at &&
+		afterExt.CodexOAuthRefreshToken != nil && *afterExt.CodexOAuthRefreshToken == rt}
 }
 
 // reimport 两个写面（换凭据、清软删）都要验证账号与 ext 整行。
@@ -2270,6 +2317,50 @@ func fenceRows() []fenceRow {
 						fenceExtUnchanged(t, beforeExt, f.extRow(t, f.theirs.ID)),
 					),
 				}
+			},
+		},
+
+		// ---------- readRotationState：CAS 0 行窄读 ⇒ 越域/缺失 ErrNotFound ----------
+		// 驱动面是**导出方法** `WriteOAuthRotationCAS`（窄读只从它的 0 行分支可达，没有
+		// 第二个调用口）。admin/owner 行让 CAS **命中**（K 与库内一致 + 期望 AT 命中），
+		// 于是那条窄读根本不执行——它们证明"入口可达、写真的落地"；foreign/nonexistent
+		// 行让 CAS 落空（期望 AT 给一个不可能命中的值）⇒ 分类落到窄读，而窄读带作用域
+		// 谓词，所以越域行与不存在行同码 **ErrNotFound**（不是 ErrStaleCredential——那会
+		// 把"这行不属于你"暴露成一枚能区分存在性的哨兵）。
+		//
+		// 注意写体本身是**数据面**操作（SDK 自刷新回写用 background ctx，§8 没有供应商
+		// scope），所以越域行的 CAS 谓词必须落空——本条钉的是 0 行分类不得泄漏存在性，
+		// 不是"写面按作用域拒绝"。
+		{
+			label: "admin", site: "ext_codex_repo.readRotationState/sql", scope: asAdmin, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				a := f.accountWithOAuthExt(t, f.other.ID, "rot-admin", "at-admin-old", "rt-admin-old")
+				return f.rotation(t, ctx, a.ID, f.accountState(t, a.ID).identity,
+					"at-admin-old", "at-admin-new", "rt-admin-new")
+			},
+		},
+		{
+			label: "owner", site: "ext_codex_repo.readRotationState/sql", scope: asOwner, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				a := f.accountWithOAuthExt(t, f.owner.ID, "rot-owner", "at-owner-old", "rt-owner-old")
+				return f.rotation(t, ctx, a.ID, f.accountState(t, a.ID).identity,
+					"at-owner-old", "at-owner-new", "rt-owner-new")
+			},
+		},
+		{
+			label: "foreign", site: "ext_codex_repo.readRotationState/sql", scope: asForeign, want: wantNotFound,
+			wantErr: repository.ErrNotFound,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				a := f.accountWithOAuthExt(t, f.other.ID, "rot-foreign", "at-foreign-old", "rt-foreign-old")
+				return f.rotation(t, ctx, a.ID, f.accountState(t, a.ID).identity,
+					"at-not-the-current-version", "at-x", "rt-x")
+			},
+		},
+		{
+			label: "nonexistent", site: "ext_codex_repo.readRotationState/sql", scope: asForeign, want: wantNotFound,
+			wantErr: repository.ErrNotFound, compare: "foreign",
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				return f.rotation(t, ctx, fenceAbsentID, 1, "at-not-the-current-version", "at-x", "rt-x")
 			},
 		},
 

@@ -145,25 +145,58 @@ func TestRotationWritebackSurvivesZeroDigestSurface(t *testing.T) {
 	require.Equal(t, 1, r.invalCalls(), "轮转成功后照常本地失效")
 }
 
-// TestZeroDigestSurfaceDoesNotShieldConfigFailure V16：表里存在**零摘要**条目时，
-// 数据面的构造失败仍必须走 failure（`supersededBy` 不把零摘要判成"更新的身份"）。
+// TestZeroDigestSurfaceDoesNotShieldConfigFailure V16（**双向**）：构造失败的证据
+// 不能被"另一侧的摘要语义"吞掉。
 //
-// 被 shield 的后果是 fail-open：这条失败是"账号凭据不完整"（oauth 缺 refresh_token）
-// 之类必须让账号失效的证据，丢掉它等于让账号永远带病在池里。
+// 为什么要两个方向：`credSigDistinct` 的零值判据必须**对称**。只钉一个方向时，
+// "条目非零 + 入参零 ⇒ 判不同"这种单向实现仍然全绿——它会让数据面刚建好的条目把
+// 零摘要面（额度/健康/管理台）的构造失败判成"陈旧快照"，于是这条失败永远到不了
+// failure 链，账号带病留在池里（fail-open）。
+//
+// 两个方向都直接驱动 `reportConfigFailure`（判据本体）：真实 `entryFor` 路径上
+// **材料相同 + 入参零摘要**的凭据会走 `ClientTable.Entry` 的复用分支（§D4 的复用
+// 半边），构造根本不会发生；材料不同时被 `credSigSameMaterial` 判不同——那是**材料**
+// 维度（Auth 构造输入真的变了），与摘要维度无关。所以 V16 能观测到的差异面只有这里：
+// 同一份材料（RT/PAT/上游账号逐字相同）、只有摘要分零/非零。
 func TestZeroDigestSurfaceDoesNotShieldConfigFailure(t *testing.T) {
-	failures := &recordingHandler{}
-	a := NewCodex(failures.add, testEgressPool(nil), nil, RotationDeps{})
-	zero := oauthCredWithRev(7, "at-old", "rt-old", 1)
-	e0, err := a.entryFor(zero)
-	require.NoError(t, err)
-	require.Equal(t, [32]byte{}, e0.sig.credentialDigest)
+	// 正方向：表里是**零摘要**条目，数据面带冻结摘要的构造失败仍必须上报。
+	t.Run("zero_digest_entry_then_data_plane_failure", func(t *testing.T) {
+		failures := &recordingHandler{}
+		a := NewCodex(failures.add, testEgressPool(nil), nil, RotationDeps{})
+		zero := oauthCredWithRev(7, "at-old", "rt-old", 1)
+		e0, err := a.entryFor(zero)
+		require.NoError(t, err)
+		require.Equal(t, [32]byte{}, e0.sig.credentialDigest)
 
-	// 数据面同一份快照构造失败：来源门必须放行（零摘要不构成"已被超越"的证据）。
-	a.reportConfigFailure(dataPlaneCred(zero, digestRotateOld), errCredentialIncomplete)
+		// 数据面同一份快照构造失败：来源门必须放行（零摘要不构成"已被超越"的证据）。
+		a.reportConfigFailure(dataPlaneCred(zero, digestRotateOld), errCredentialIncomplete)
 
-	calls := failures.snapshot()
-	require.Len(t, calls, 1, "零摘要条目不得 shield 数据面的真失败（fail-closed 方向）")
-	require.Equal(t, int64(7), calls[0].accountID)
-	require.ErrorIs(t, calls[0].fatal, errCredentialIncomplete, "上报的是数据面那条失败本身")
-	require.Same(t, e0, a.clients.Get(7), "来源门放行不等于摘条目（invalidateOlder 只看更旧的身份）")
+		calls := failures.snapshot()
+		require.Len(t, calls, 1, "零摘要条目不得 shield 数据面的真失败（fail-closed 方向）")
+		require.Equal(t, int64(7), calls[0].accountID)
+		require.ErrorIs(t, calls[0].fatal, errCredentialIncomplete, "上报的是数据面那条失败本身")
+		require.Same(t, e0, a.clients.Get(7), "来源门放行不等于摘条目（invalidateOlder 只看更旧的身份）")
+	})
+
+	// 反方向：条目由**数据面**建（非零摘要），随后零摘要面的构造失败仍必须上报。
+	t.Run("data_plane_entry_then_zero_digest_failure", func(t *testing.T) {
+		failures := &recordingHandler{}
+		a := NewCodex(failures.add, testEgressPool(nil), nil, RotationDeps{})
+		zero := oauthCredWithRev(7, "at-old", "rt-old", 1)
+		p, err := a.Prepare(dataPlaneCred(zero, digestRotateOld))
+		require.NoError(t, err)
+		require.Equal(t, digestRotateOld, p.entry.sig.credentialDigest,
+			"条目由数据面建出（非零摘要），零摘要面因此天然落在【未知维度】的比较压力下")
+
+		// 零摘要面（额度/健康/管理台投影）的同一条失败证据：不得因为"入参摘要为零"
+		// 被当成陈旧快照丢掉。fatal 用 oauth 缺 refresh_token 的那条既有证据。
+		a.reportConfigFailure(zero, errCredentialIncomplete)
+
+		calls := failures.snapshot()
+		require.Len(t, calls, 1, "数据面条目不得 shield 零摘要面构造失败（V16 的反方向）")
+		require.Equal(t, int64(7), calls[0].accountID)
+		require.ErrorIs(t, calls[0].fatal, errCredentialIncomplete, "上报的是零摘要面那条失败本身")
+		require.Same(t, p.entry, a.clients.Get(7),
+			"来源门放行不等于摘条目（同代身份下 invalidateOlder 不动手）")
+	})
 }

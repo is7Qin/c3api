@@ -1919,6 +1919,11 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 //
 // 回调在 SDK 单飞内阻塞并发等待者——必须快速返回（本地 upsert 毫秒级）；
 // 用固定短超时兜底 PG 故障（超时 → 重试链接管）。
+//
+// **两段独立预算**（§N1 / V18）：回写 2s、广播 1s（各自 `context.Background()` +
+// `WithTimeout`），最坏 3s。早前两段共用一个 ctx，慢回写会把广播的余量吃光——广播
+// 是"其他实例别再拿旧 AT 出网"的唯一手段，不能被回写的抖动饿死；分开之后单飞内的
+// 最坏阻塞仍是"2s + 1s"，与共用一份 3s 预算同量级。
 func (a *Codex) rotateWriteback(e *codexEntry, at, rt string) {
 	if a.rotate == nil {
 		return // 未装配（测试形态）：no-op
@@ -1935,8 +1940,9 @@ func (a *Codex) rotateWriteback(e *codexEntry, at, rt string) {
 	// 围栏取**条目当前** K（不是构造这条 Auth 时的 K）：见上方"为什么这里可以用
 	// 当前 K"。isCurrent 之后读，拿到的是这条活条目此刻被授权的那一代。
 	srcRev := e.srcRev.Load()
-	ctx, cancel := context.WithTimeout(context.Background(), rotateWritebackTimeout)
-	defer cancel()
+	// 回写预算（2s）：**只覆盖这次 CAS**。写完之后立刻 cancel——广播要用自己的
+	// 预算（见函数尾），共用一份 ctx 会让慢回写把广播的余量吃光。
+	writeCtx, cancelWrite := context.WithTimeout(context.Background(), rotateWritebackTimeout)
 	// expiry 从条目槽读（**不是**构造期捕获的局部变量）：SIWC 每次轮转的
 	// expires_in 经 WithOnTokenRotatedExpiry 先写进槽，这里才能把真实值落库；
 	// codex 面槽恒为构造期旧值（回写保旧）。nil 只可能出现在"从未有过过期信息"
@@ -1947,7 +1953,7 @@ func (a *Codex) rotateWriteback(e *codexEntry, at, rt string) {
 	// ——库里若已被别的实例换成新 AT，这次写必须落空（0 行 ⇒ ErrStaleCredential），
 	// 否则后到者会把先写者刚落地的新 RT 覆盖成自己那一版。
 	prev, _ := e.rotationTokens()
-	err := a.rotate.WriteOAuthRotationCAS(ctx, domain.RotationWrite{
+	err := a.rotate.WriteOAuthRotationCAS(writeCtx, domain.RotationWrite{
 		AccountID:                e.accountID,
 		ExpectedIdentityRevision: srcRev,
 		ExpectedAccessToken:      prev,
@@ -1955,6 +1961,7 @@ func (a *Codex) rotateWriteback(e *codexEntry, at, rt string) {
 		RefreshToken:             rt,
 		ExpiresAt:                expiresAt,
 	})
+	cancelWrite() // 释放回写计时器：广播的预算是**独立**的一份
 	if err != nil {
 		if errors.Is(err, storeerr.ErrStaleIdentityRevision) || errors.Is(err, storeerr.ErrStaleCredential) {
 			// 存储围栏拒绝（两枚陈旧哨兵）：**不 panic、不判死、不广播**。
@@ -1987,9 +1994,12 @@ func (a *Codex) rotateWriteback(e *codexEntry, at, rt string) {
 	}
 	// 组级广播（§N1）：轮转是账号变更，必须让其他实例也重载（否则它们的快照一直
 	// 拿着旧 AT 出网，上游 403 不会自愈）。空组静默、错误只 Warn——都已落库，不回滚。
-	// **与回写共用一个 3s 预算**：回调在 SDK 单飞内阻塞所有并发等待者，两段各自计时
-	// 会把最坏阻塞叠成 6s；共用一份 ctx 时"回写 + 组解析 + 发布"整体不超一个预算。
-	a.publishRotationGroups(ctx, e.accountID)
+	// **独立 1s 预算**（不是回写 ctx 的余量）：回写慢到接近 2s 时，共用预算会让广播
+	// 拿着一个即将到期的 ctx 去查组——查询直接失败、广播被饿死，其他实例永远停在旧
+	// AT 上（V18 的回归面）。两段各自计时，最坏阻塞 = 2s + 1s = 3s。
+	broadcastCtx, cancelBroadcast := context.WithTimeout(context.Background(), rotateBroadcastTimeout)
+	defer cancelBroadcast()
+	a.publishRotationGroups(broadcastCtx, e.accountID)
 }
 
 // publishRotationGroups 轮转成功后把受影响组经既有的 `Change{Groups}` 链广播出去
@@ -1998,7 +2008,8 @@ func (a *Codex) rotateWriteback(e *codexEntry, at, rt string) {
 //
 // 边界：
 //   - GroupSource/Publisher 任一未装配 ⇒ no-op（测试/旧装配形态）；
-//   - ctx 由**回写方**给（共用同一个有界 background 预算，见 rotateWriteback）；
+//   - ctx 由**回写方**给：一份**独立于回写**的有界 background 预算（见
+//     `rotateWriteback`，`rotateBroadcastTimeout`），不是回写 ctx 的余量；
 //   - 空组（账号不在本地快照/无组）⇒ 静默返回（`GetAccountGroups` 的既有语义是空集
 //     而非错误）；只有查询错误才 Warn。发布错误由 `notify.Publisher` **内部** Warn
 //     （`GroupPublisher` 无返回值，本层也没有第二处日志）；
@@ -2019,13 +2030,20 @@ func (a *Codex) publishRotationGroups(ctx context.Context, accountID int64) {
 	a.publisher.PublishGroups(ctx, gids)
 }
 
-// rotateWritebackTimeout 轮转回写预算（回调在 SDK 单飞内阻塞并发等待者——本地
-// upsert 毫秒级，3s 兜底 PG 故障；超时 → 重试链接管）。**同一份 ctx 也覆盖随后的
-// 组解析与广播**（§N1）：两段共享一个上限，最坏阻塞不叠加。
-const rotateWritebackTimeout = 3 * time.Second
+// rotateWritebackTimeout 轮转**回写**预算（回调在 SDK 单飞内阻塞并发等待者——本地
+// upsert 毫秒级，2s 兜底 PG 故障；超时 → 重试链接管）。**只覆盖 CAS 本身**：组解析与
+// 广播走下面那份独立预算（§N1 / V18）。
+const rotateWritebackTimeout = 2 * time.Second
 
-// rotationVerdictReadTimeout 陈旧凭据裁决的 DB 读预算（§N4）：每条目一次、单语句，
-// 3s 与回写同口径；超时按"读失败"走 fail-closed（判死链）。
+// rotateBroadcastTimeout 轮转**广播**预算（§N1 / V18）：回写成功后独立计时 1s，覆盖
+// `GetAccountGroups` + `PublishGroups`。刻意不与回写共用 ctx——共用时慢回写会把它压到
+// 只剩余量，组查询超时 ⇒ 广播被饿死 ⇒ 其他实例继续用旧 AT 出网（生产 403 不收敛的
+// 形状）。两段各自计时，单飞内最坏阻塞 = 2s + 1s = 3s。
+const rotateBroadcastTimeout = 1 * time.Second
+
+// rotationVerdictReadTimeout 陈旧凭据裁决的 DB 读预算（§N4）：每条目一次、单语句；
+// 超时按"读失败"走 fail-closed（判死链）。**与轮转回写预算分开计**（回写 2s、广播
+// 1s）：裁决走的是判死路径、不进 SDK 单飞，不需要与回写共享同一个上限。
 const rotationVerdictReadTimeout = 3 * time.Second
 
 // translateError SDK 错误 → 网关侧错误翻译（错误契约）：

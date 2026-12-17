@@ -366,7 +366,7 @@ var ErrStaleCredential = storeerr.ErrStaleCredential
 //     （见下方"为什么围栏维度不是旧 RT"）。
 //
 // 命中 0 行 ⇒ **作用域内窄读** `readRotationState`（spec credential-rotation-propagation
-// §D6：只取 `accounts.identity_revision` + ext 行的两列令牌，**不 JOIN templates**）区分：
+// §D6：只取 `accounts.identity_revision`，**不 JOIN templates**）区分：
 //   - 行缺失/越域 ⇒ ErrNotFound（配置损坏：codex 账号必有 ext 行，选号前提；
 //     fail-closed——错误 → SDK 回调重试 → 连续达阈值 CallbackDeliveryError fatal，
 //     管理员重新导入后恢复。不做 INSERT 路径：回调无身份/类型材料）；
@@ -376,8 +376,8 @@ var ErrStaleCredential = storeerr.ErrStaleCredential
 // **为什么回读面必须窄**：`GetOwnedAccountCredential` 为投影凭据类型会 `LEFT JOIN
 // templates`（模板行缺失即报错）。把它放在 0 行分支上，就把"模板配置损坏"翻译成
 // "轮转回写失败" ——SDK 侧会 panic/重试并把账号判死，而真相只是"这次轮转已陈旧"。
-// 轮转分类只依赖轮转自己写的三列（K/AT/RT），所以窄读既够用也免疫模板面（N4 的
-// 采纳读面另走 `GetOwnedAccountCredential`，两条读面刻意分开）。
+// 轮转分类只依赖**身份代际 K**（CAS 谓词的另一半，与写面同源），所以窄读既够用也
+// 免疫模板面（N4 的采纳读面另走 `GetOwnedAccountCredential`，两条读面刻意分开）。
 //
 // 两枚陈旧哨兵对调用方的行为一致（丢弃陈旧事件、不判死、不改账号状态），但语义
 // 必须分开：一个说"身份被管理面替换"，另一个说"同一身份下凭据被别的实例换代"——
@@ -422,9 +422,11 @@ func (r *AccountExtRepo) WriteOAuthRotationCAS(ctx context.Context, w domain.Rot
 		return err
 	}
 	if n == 0 {
-		// 0 行 ⇒ 单次**窄读**区分"身份被换"与"凭据被换"（§D6：只取 K/AT/RT，
-		// 不 JOIN templates——模板行缺失不得把陈旧分类升级成 DB 故障）。缺行/越域 ⇒
-		// ErrNotFound；其它读取错误原样返回（fail-closed，由调用方按 DB 故障处理）。
+		// 0 行 ⇒ 单次**窄读**区分"身份被换"与"凭据被换"（§D6：只取
+		// `identity_revision`，不 JOIN templates——模板行缺失不得把陈旧分类升级成
+		// DB 故障）。缺行/越域 ⇒ ErrNotFound（**不是**任何一枚陈旧哨兵：作用域外
+		// 的行对供应商面不可见）；其它读取错误原样返回（fail-closed，由调用方按
+		// DB 故障处理）。
 		st, rerr := r.readRotationState(ctx, w.AccountID)
 		if rerr != nil {
 			return rerr
@@ -440,32 +442,33 @@ func (r *AccountExtRepo) WriteOAuthRotationCAS(ctx context.Context, w domain.Rot
 }
 
 // rotationState 是轮转 CAS 命中 0 行时**唯一**需要的回读事实（spec
-// credential-rotation-propagation §D6）：父行身份代际 K + ext 行的两列令牌。
+// credential-rotation-propagation §D6）：父行身份代际 K。
 //
-// 三列都是**轮转自己写的面**：分类只看 K（`identity_revision` 与 CAS 谓词同源），
-// AT/RT 是同一判定面的事实（诊断用，**值即凭据材料，绝不进日志/错误文案**）。
-// 刻意不含模板/凭据类型的任何字段——那条依赖会让"模板行缺失"变成"轮转回写失败"、
-// 从而把一次陈旧轮转升级成 SDK 侧的 panic/重试/判死链。
+// 分类判据**只有 K**（`identity_revision`，与 CAS 谓词同源）。回读面刻意不取
+// AT/RT（CAS 已经用旧 AT 作谓词，两列在分类上没有读者——取了也没人用，反而会被
+// 后来者当成"可以据此判陈旧"的第二个真相来源），也不取模板/凭据类型的任何字段
+// ——那条依赖会让"模板行缺失"变成"轮转回写失败"、从而把一次陈旧轮转升级成 SDK
+// 侧的 panic/重试/判死链。
 type rotationState struct {
 	identityRevision int64
-	accessToken      string // COALESCE(codex_oauth_token,'')：与调度器 derefString 的 nil→"" 同口径
-	refreshToken     string
 }
-
-// rotationStateSQL 窄读语句：`account_exts JOIN accounts`，**不 JOIN templates**。
-// 作用域（供应商面）与 `GetOwnedAccountCredential` 逐字同谓词（owner + 软删），
-// 所以越域/已删账号在这里同样落 ErrNotFound，分类语义与旧实现一致。
-const rotationStateSQL = `SELECT a.identity_revision,
-       COALESCE(e.codex_oauth_token, ''), COALESCE(e.codex_oauth_refresh_token, '')
-FROM account_exts e JOIN accounts a ON a.id = e.account_id
-WHERE e.account_id = $1`
 
 // readRotationState 读取轮转分类需要的最小事实（0 行回读；缺行/越域 ⇒ ErrNotFound）。
 //
 // 与 `GetOwnedAccountCredential`（N4 的采纳读面）**刻意分开**：那条读面为投影凭据
 // 类型必须带模板，这条读面只回答"这一版凭据还在不在、K 有没有前进"。
+//
+// **窄读语句的字面量必须留在函数体内**（不得提到包级 const）：本包的作用域门禁
+// （`pg_scope_fence_test.go` 的 rawSQL 站点判据）只扫 FuncDecl 体内的字符串字面量，
+// 语句一旦外提，owner 谓词就脱离了门禁的见证面——站点登记会静默失明，删掉作用域
+// 谓词也不会红。对应站点：`ext_codex_repo.readRotationState/sql`。
 func (r *AccountExtRepo) readRotationState(ctx context.Context, accountID int64) (rotationState, error) {
-	query := rotationStateSQL
+	// 语句形状：`account_exts JOIN accounts`，**不 JOIN templates**。作用域（供应商面）
+	// 与 `GetOwnedAccountCredential` 逐字同谓词（owner + 软删），所以越域/已删账号在
+	// 这里同样落 ErrNotFound，分类语义与旧实现一致。
+	query := `SELECT a.identity_revision
+FROM account_exts e JOIN accounts a ON a.id = e.account_id
+WHERE e.account_id = $1`
 	args := []any{accountID}
 	if s := domain.AccountScopeFrom(ctx); s.Set {
 		args = append(args, s.OwnerUID)
@@ -483,7 +486,7 @@ func (r *AccountExtRepo) readRotationState(ctx context.Context, accountID int64)
 		return rotationState{}, fmt.Errorf("%w: account_id=%d missing or outside scope", ErrNotFound, accountID)
 	}
 	var st rotationState
-	if err := rows.Scan(&st.identityRevision, &st.accessToken, &st.refreshToken); err != nil {
+	if err := rows.Scan(&st.identityRevision); err != nil {
 		return rotationState{}, err
 	}
 	return st, nil

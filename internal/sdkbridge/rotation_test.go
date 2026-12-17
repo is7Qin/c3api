@@ -26,11 +26,13 @@ import (
 // ---------------------------------------------------------------------------
 
 // fakeRotationStore 轮转回写替身：记录 (accountID, at, rt, expiresAt) 调用序
-// 列；err 注入失败（链接管测试）。
+// 列；err 注入失败（链接管测试）；delay 模拟一次**慢回写**（V18：写耗时接近/超过
+// 回写预算，用来证明广播不吃回写的余量）。
 type fakeRotationStore struct {
 	mu    sync.Mutex
 	calls []rotationCall
 	err   error
+	delay time.Duration
 }
 
 type rotationCall struct {
@@ -44,6 +46,11 @@ type rotationCall struct {
 }
 
 func (f *fakeRotationStore) WriteOAuthRotationCAS(ctx context.Context, w domain.RotationWrite) error {
+	// 慢回写**在锁外**睡：模拟"语句已经发出去了，本地只是等结果"——ctx 到期也不
+	// 中断（真实 PG 连接会返回超时，但那份差异与本用例要钉的预算隔离无关）。
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, rotationCall{

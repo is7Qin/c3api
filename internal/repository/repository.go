@@ -66,12 +66,19 @@ type Repository struct {
 	// AccountConditions 账号级条件投影（spec probe-conditions §5.3：唯一聚合语句的
 	// 载体，raw SQL 面）。与上面两个子仓库同批构造。
 	AccountConditions *AccountConditionsRepo
-	Partitions        *PartitionRepo     // 分区表 bootstrap/retention（usage_logs + err_logs + attempt_logs + usage_stats + usage_entity_stats）
-	TemplateExts      *TemplateExtRepo   // 模板类型化扩展（template_ext 1:1； 数据层，消费接线）
-	AccountExts       *AccountExtRepo    // 账号类型化鉴权扩展（account_ext 1:1； 数据层，消费接线）
-	EmailTemplates    *EmailTemplateRepo // 邮件模板（email_template；邮件服务）
-	BalanceLogs       *BalanceLogRepo    // 余额变动记录（balance_logs；管理面留痕 + 分页查看）
-	Client            *ent.Client
+	Partitions        *PartitionRepo   // 分区表 bootstrap/retention（usage_logs + err_logs + attempt_logs + usage_stats + usage_entity_stats）
+	TemplateExts      *TemplateExtRepo // 模板类型化扩展（template_ext 1:1； 数据层，消费接线）
+	// AccountExts 账号类型化鉴权扩展（account_ext 1:1； 数据层，消费接线）。
+	//
+	// 它**直接满足** `sdkbridge.RotationStore`（唯一方法 `WriteOAuthRotationCAS`，
+	// K + 旧 AT 双围栏）：装配点把 `repos.AccountExts` 原样投给
+	// `cmd/server/wiring_codex.go` 的 `RotationDeps.Store`，**没有**适配层。门面
+	// （本类型）与 `service.AccountExtStore` 都**不**持有轮转写方法——轮转写面在
+	// 全仓只有这一个名字，不存在更宽的第二道门。
+	AccountExts    *AccountExtRepo
+	EmailTemplates *EmailTemplateRepo // 邮件模板（email_template；邮件服务）
+	BalanceLogs    *BalanceLogRepo    // 余额变动记录（balance_logs；管理面留痕 + 分页查看）
+	Client         *ent.Client
 	// driver 为原始 dialect.Driver：原子资源方法/条件递增等 raw SQL 走它
 	//（ent v0.14 生成代码无 ExecContext/QueryContext，raw SQL 无客户端入口）；
 	// WithTx 内为事务驱动（txDriver），保证 raw SQL 与 ent 构建器同连接。
@@ -767,12 +774,6 @@ func (r *Repository) GetOwnedAccountCredential(ctx context.Context, accountID in
 func (r *Repository) FindAccountExtByCodexKey(ctx context.Context, codexEmail, codexAccountID string, credType credential.Type) (*domain.AccountExt, error) {
 	return r.AccountExts.FindAccountExtByCodexKey(ctx, codexEmail, codexAccountID, credType)
 }
-
-// 注：门面上**没有**轮转回写方法（既没有带旧 AT 围栏的，也没有不带围栏的历史变体）。
-// 仓储类型**直接满足** `sdkbridge.RotationStore`（唯一方法 `WriteOAuthRotationCAS`，
-// `domain.RotationWrite` 值对象，K + 旧 AT 双围栏）：装配点把 `repos.AccountExts` 原样
-// 投给 `cmd/server/wiring_codex.go` 的 `RotationDeps.Store`，**没有**任何适配层。
-// 服务门面（`service.AccountExtStore`）也不持有轮转写方法，故门面同样无需转发。
 
 func (r *Repository) AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error {
 	return r.AccountExts.AdminReimportAccountExtCAS(ctx, e, expectedRevision, deletedAt)

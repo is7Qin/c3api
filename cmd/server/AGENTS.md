@@ -61,15 +61,19 @@ go test ./cmd/server/ -run 'TestDispatcherAppliesRotationGroups|TestTwoCodexInst
   都已就绪），经 `codexDeps.bps` 复用给数据面与探测；`bpsProber` 也在 `wiring_billing.go`
   内，**不得使用 `defer`**（关停链测试统计该文件的 defer）。
 - **codex 轮转面装配**（`wiring_codex.go`，spec `credential-rotation-propagation`
-  §N1/§N3/§N4）：`RotationDeps` 一次给齐五件——`Store: repos.AccountExts`（满足
-  `sdkbridge.RotationStore` 的 `WriteOAuthRotationCAS`）、`InvalidateSnapshot:
-  sched.InvalidateAccount`、`GroupSource: repos.Accounts`、`Publisher:
-  schedGroupPub{pub}`（**与失效链同一个 notify.Publisher**）、
-  `ReadPersistedCredential: repos.AccountExts.GetOwnedAccountCredential`。轮转成功后
-  的传播链是**既有**的：`Change{Groups}` → 本包 `dispatcher.Apply` →
-  `Accounts(gids,false)` → `Debouncer` → `InvalidateGroups`；本层**不新增**接收端
-  接口/字段。缺任一项都没有编译错误（该字段 nil = 回到旧的"只失效本实例"语义），
-  症状是别的实例拿着旧 AT 出网直到重启。门禁：
+  §N1/§N3/§N4）：`RotationDeps` 一次给齐**六件（五个业务依赖 + `Log`）**——
+  `Store: repos.AccountExts`（满足 `sdkbridge.RotationStore` 的
+  `WriteOAuthRotationCAS`）、`InvalidateSnapshot: sched.InvalidateAccount`、
+  `GroupSource: repos.Accounts`、`Publisher: schedGroupPub{pub}`（**与失效链同一个
+  notify.Publisher**）、`ReadPersistedCredential:
+  repos.AccountExts.GetOwnedAccountCredential`、`Log: logger`。轮转成功后的传播链是
+  **既有**的：`Change{Groups}` → 本包 `dispatcher.Apply` → `Accounts(gids,false)` →
+  `Debouncer` → `InvalidateGroups`；本层**不新增**接收端接口/字段。
+  **nil 语义按面分开**（缺任一项都没有编译错误，各自退化成不同的旧行为）：
+  `Store` nil = **不回写**（轮转不落库）；`GroupSource`/`Publisher` 任一 nil =
+  **不广播**（只失效本实例，别的实例拿着旧 AT 出网直到重启）；`Log` nil = 不记
+  回写/组查询失败。两段预算也是装配契约：回写 2s、广播**独立** 1s（`rotateWriteback`
+  里各自 `context.Background()+WithTimeout`，最坏 3s）。门禁：
   `TestTwoCodexInstancesConvergeAfterRotation`（两实例 + 真实 dispatcher/Debouncer +
   共享 fake store/upstream：A 轮转 → 广播 → B 组重载后用新 AT，且 B 零 refresh）、
   `TestDispatcherAppliesRotationGroups`（`notify.Change` 上无按账号的新字段）。

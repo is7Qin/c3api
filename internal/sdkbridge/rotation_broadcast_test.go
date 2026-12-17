@@ -15,6 +15,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -22,6 +23,10 @@ import (
 )
 
 // fakeGroupSource 组解析替身：记录被查询的账号，返回可注入的组集/错误。
+//
+// **ctx 语义与生产实现一致**（`repository.AccountRepo.GetAccountGroups` 把 ctx 交给
+// PG）：ctx 已到期就返回 `ctx.Err()`，不再"假装查到了组"。V18 的慢回写用例正是靠
+// 这一点区分"广播拿到了自己的预算"与"广播只拿到回写 ctx 的余量"。
 type fakeGroupSource struct {
 	mu         sync.Mutex
 	gids       []int64
@@ -31,6 +36,13 @@ type fakeGroupSource struct {
 }
 
 func (f *fakeGroupSource) GetAccountGroups(ctx context.Context, accountID int64) ([]int64, error) {
+	if err := ctx.Err(); err != nil {
+		f.mu.Lock()
+		f.calls++
+		f.accountIDs = append(f.accountIDs, accountID)
+		f.mu.Unlock()
+		return nil, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -218,6 +230,30 @@ func TestRotateWritebackStaleAdopts(t *testing.T) {
 			requireDroppedWarn(t, r.logPath, 7, 1, 1, tc.reason)
 		})
 	}
+}
+
+// TestRotateWritebackSlowWriteStillBroadcasts V18：**慢回写不得饿死广播**。
+//
+// 场景：CAS 花了整个回写预算（甚至略超）才成功返回。若广播共用回写的那份 ctx，它
+// 拿到的是一个**已到期**的 ctx——组解析立刻失败（fake 与生产实现都尊重 ctx），广播
+// 被静默吞掉，其他实例继续拿旧 AT 出网：正是生产 2026-12-17 403 长尾的收敛失败形状。
+// 独立 1s 预算下，广播照常发生。
+func TestRotateWritebackSlowWriteStillBroadcasts(t *testing.T) {
+	r := newRotationRig(t, nil, []int64{20}, nil)
+	// 写耗时**略超**回写预算：fake store 不因 ctx 到期而中断（锁外 sleep，模拟"语句
+	// 已经发出去了，本地只是等结果"），于是走的是**成功**路径——差别只在广播拿到
+	// 哪一份 ctx。取 +100ms 而不是刚好等于预算，避免落在计时边界上抖动。
+	r.store.delay = rotateWritebackTimeout + 100*time.Millisecond
+
+	require.NotPanics(t, func() { r.codex.rotateWriteback(r.entry, "at-new", "rt-new") })
+
+	require.Equal(t, [][]int64{{20}}, r.publisher.snapshot(),
+		"慢回写之后广播仍必须发生一次（广播预算独立于回写，不是它的余量）")
+	gotCalls, _, accountIDs := r.groups.snapshot()
+	require.Equal(t, 1, gotCalls, "组解析恰一次")
+	require.Equal(t, []int64{7}, accountIDs)
+	require.Equal(t, 1, r.invalCalls(), "本地失效照常发生")
+	require.Empty(t, droppedWarns(t, r.logPath), "慢回写不是丢弃事件，不得留 Warn")
 }
 
 // TestRotateWritebackOtherStoreErrorStillPanics 非围栏错误保持 fail-closed：

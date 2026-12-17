@@ -367,7 +367,8 @@
   - **轮转回写只有一个入口**：`AccountExtRepo.WriteOAuthRotationCAS(ctx,
     domain.RotationWrite)`（K + **旧 AT** 双围栏，`COALESCE(codex_oauth_token,'')`
     与调度器 `derefString` 的 nil→"" 投影逐字对齐；0 行**窄读** `readRotationState`
-    ——只取 `identity_revision` + 两列令牌、**不 JOIN templates**——区分身份陈旧/凭据
+    ——**只取 `identity_revision`**、**不 JOIN templates**（AT/RT 在分类上没有读者：
+    CAS 已用旧 AT 作谓词，回读再取令牌只会变成第二个真相来源）——区分身份陈旧/凭据
     陈旧）。结构性收口时删掉了**不带旧 AT
     谓词**的历史变体、以及 `Repository` 与 `service.AccountExtStore` 上的门面转发——
     轮转写面不再有第二条更宽的门可走；`write_surface_gate_test.go` 的 `AccountExtRepo`
@@ -376,9 +377,14 @@
   - **0 行分类不依赖模板行**（spec §D6）：`GetOwnedAccountCredential` 为投影凭据类型
     必须 `LEFT JOIN templates`，模板行缺失时它会报错——把它放在 0 行分支上就把一次
     **陈旧轮转**翻译成 DB 故障（SDK panic → 重试 → 判死摘账号）。故 CAS 的回读面是
-    窄读（K/AT/RT 三列），N4 的采纳读面（`ReadPersistedCredential`）另走宽读，
-    两条读面刻意分开。门禁：`TestWriteOAuthRotationCASWithoutTemplateRow`（真 PG，
-    关掉 RI 触发器构造模板行缺失）。
+    窄读（只取 K），N4 的采纳读面（`ReadPersistedCredential`）另走宽读，
+    两条读面刻意分开。**窄读语句的字面量必须留在 `readRotationState` 函数体内**：
+    `pg_scope_fence_test.go` 的 rawSQL 站点判据只扫 FuncDecl 体内的字符串字面量，语句
+    外提成包级 const 会让作用域谓词脱离门禁见证面（删谓词也不红）。门禁：
+    `TestWriteOAuthRotationCASWithoutTemplateRow`（真 PG，关掉 RI 触发器构造模板行
+    缺失）+ `TestScopeFence*`（站点 `ext_codex_repo.readRotationState/sql` 已登记：
+    admin/owner/foreign/nonexistent 四行经导出面 `WriteOAuthRotationCAS` 驱动，越域/
+    不存在 ⇒ `ErrNotFound` 而非任何一枚陈旧哨兵）。
   - **新哨兵 `storeerr.ErrStaleCredential`**（`%w: stale oauth credential`，`ErrConflict`
     派生）+ 本包同值别名 `repository.ErrStaleCredential`（登记在
     `storeerr_alias_gate_test.go` 的名字表、canonical 形状表与文案/`errors.Is` 链）。
