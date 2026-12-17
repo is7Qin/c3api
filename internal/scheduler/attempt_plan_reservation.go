@@ -347,6 +347,8 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 		// §N2）：SDK 侧据此判"凭据材料换代了"（AT 换代也换条目）。绝不在 Credential()
 		// 里再读快照——认领之后叶可能被替换，那会让内容与版本分属两代。
 		payloadDigest: curAv.payload.payloadDigest,
+		// 旧计划可能预留到新叶；只发布决策又不会更换静态视图。
+		credentialGeneration: v.static.Generation(),
 	}
 	// 认领会话（reserve 并发 CAS 已通过、Selection 装配点——**不在 predicate
 	// 内**，避免后置校验异常路径泄漏会话）。仅 codex 凭据认领（claimCodexSession

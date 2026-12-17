@@ -162,8 +162,7 @@ func TestCredentialFailureDroppedWarns(t *testing.T) {
 		a, path := newDropWarnCodex(t)
 		stale := &domain.AccountCredential{AccountID: 44, PATKey: "pat-stale", IdentityRevision: 1, FailureEpoch: 8}
 		current := &domain.AccountCredential{AccountID: 44, PATKey: "pat-current", IdentityRevision: 9, FailureEpoch: 1}
-		_, err := a.clients.Entry(current.AccountID, credSig(current), current.IdentityRevision, current.FailureEpoch,
-			func(*codexEntry) (codexsdk.Auth, error) { return codexsdk.PAT(current.PATKey), nil })
+		_, err := a.entryFor(current)
 		require.NoError(t, err)
 
 		a.reportConfigFailure(stale, errors.New("credentials incomplete"))

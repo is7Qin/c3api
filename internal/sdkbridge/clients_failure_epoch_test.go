@@ -42,31 +42,34 @@ func TestClientTableRaisesFailureEpochOnReuse(t *testing.T) {
 		table := NewClientTable()
 		cred := &domain.AccountCredential{AccountID: 9, PATKey: "pat-epoch", IdentityRevision: 3, FailureEpoch: 1}
 		builds := 0
-		build := func(*codexEntry) (codexsdk.Auth, error) {
+		build := func(*codexEntry, *codexEntry) (codexsdk.Auth, error) {
 			builds++
 			return codexsdk.PAT(cred.PATKey), nil
 		}
 
-		e1, err := table.Entry(cred.AccountID, credSig(cred), cred.IdentityRevision, cred.FailureEpoch, build)
+		e1, err := table.Entry(cred, build)
 		require.NoError(t, err)
 		require.Equal(t, int64(1), e1.failureEpoch.Load(), "新条目按快照初始化 E")
 		require.Equal(t, 1, builds)
 
 		// recover 推进 E，凭据内容不变（同签名）⇒ 复用同一条目并单调抬升 E。
-		e2, err := table.Entry(cred.AccountID, credSig(cred), cred.IdentityRevision, 2, build)
+		cred.FailureEpoch = 2
+		e2, err := table.Entry(cred, build)
 		require.NoError(t, err)
 		require.Same(t, e1, e2, "同签名复用同一条目（Auth 不重建）")
 		require.Equal(t, int64(2), e2.failureEpoch.Load(), "复用必须抬 E")
 		require.Equal(t, 1, builds, "抬 E 不是重建")
 
 		// 更旧的 E 快照（迟到请求/旧出口）不得把条目上的观测值回退。
-		e3, err := table.Entry(cred.AccountID, credSig(cred), cred.IdentityRevision, 1, build)
+		cred.FailureEpoch = 1
+		e3, err := table.Entry(cred, build)
 		require.NoError(t, err)
 		require.Same(t, e1, e3)
 		require.Equal(t, int64(2), e3.failureEpoch.Load(), "E 单调：小 E 快照不得回退")
 
 		// K 与 E 同一纪律：更大的 K 也仍然抬升（不重建）。
-		e4, err := table.Entry(cred.AccountID, credSig(cred), 4, 3, build)
+		cred.IdentityRevision, cred.FailureEpoch = 4, 3
+		e4, err := table.Entry(cred, build)
 		require.NoError(t, err)
 		require.Same(t, e1, e4)
 		require.Equal(t, int64(4), e4.srcRev.Load(), "K 单调抬升")

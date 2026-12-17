@@ -60,12 +60,13 @@
   凭据**填，非 Codex 为空；预留只做字段拷贝（私有域拼接放进预留会每次分配）。源字段已在
   静态键里，换值即换叶子。
 - `MaxConcurrency=0`（无池）时预留不 panic，按现状零身份。
-- **`selection.payloadDigest` 随租借冻结**（spec `credential-rotation-propagation` §N2）：
-  预留装配点从当前叶取 `curAv.payload.payloadDigest` 存进 `selection` 包装，
-  `Handle.Credential()` **只读那份冻结值**（`domain.AccountCredential.CredentialDigest`），
+- **载荷摘要与静态代际随租借冻结**：预留时从当前叶取 `curAv.payload.payloadDigest`，
+  并取同一视图 `v.static.Generation()`（不是计划代际，也不是可单独刷新的决策代际）。
+  `Handle.Credential()` **只读冻结的 `CredentialDigest` 和 `CredentialGeneration`**，
   绝不再读 `accountSnapshot.static`——认领之后组重载可能把叶换掉，现读会让"凭据内容"
   与"这份内容属于哪一版"分属两代（SDK 会按旧摘要复用条目、旧 AT 继续出网）。
-  amd64 上公开契约 264B、私有包装 344B，稳态 `Select` 为 2 allocs/op、368 B/op。
+  代际只在本实例同一正 K 内比较；零代际或零摘要表示无序。
+  amd64 上公开契约 264B、私有包装 352B，稳态 `Select` 为 2 allocs/op、368 B/op。
   `selection_contract_test.go` 按相等断言守住尺寸和分配预算，`-race` 仅豁免精确 B/op。
   空 OAuth 三元组也会在建快照时计算摘要。零值或分离句柄返回零值摘要。
   静态读闭包门把该读点登记为

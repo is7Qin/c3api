@@ -21,8 +21,8 @@ func TestSelectionWrapperSize(t *testing.T) {
 		t.Skip("64 位布局门禁")
 	}
 	require.Equal(t, uintptr(264), unsafe.Sizeof(Selection{}), "契约结构尺寸（见 internal/api 的尺寸门禁）")
-	require.Equal(t, uintptr(344), unsafe.Sizeof(selection{}),
-		"包装尺寸漂移：264(契约) + 32(租约) + 32(冻结的载荷摘要) + 16(session/pool) = 344")
+	require.Equal(t, uintptr(352), unsafe.Sizeof(selection{}),
+		"包装尺寸漂移：264(契约) + 32(租约) + 32(冻结的载荷摘要) + 8(静态代际) + 16(session/pool) = 352")
 }
 
 // TestSelectAllocationBudget 钉住稳态 Select + 两个纯投影 + Release 的分配预算。

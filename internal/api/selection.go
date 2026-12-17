@@ -18,9 +18,8 @@ import (
 //     访问器还会扩大冻结面），不采纳。
 //   - 控制面私有的租约/会话/池状态收进唯一的 Handle 字段（一个接口 = 16B）。
 //     释放归还、会话推进、凭据投影只能经 SelectionHandle 的 4 个方法。
-//   - 尺寸预算：unsafe.Sizeof(Selection{}) == 264 ≤ 288。三个私有指针（24B）收成
-//     一个接口（16B），272→264 仍落在同一个 288B 分配档 ⇒ 每次预留 **0 额外堆字节**
-//     （门禁：internal/api 的 TestSelectionSizeBudget 与 scheduler 的 3 allocs/328 B 基准）。
+//   - 尺寸与分配预算见本包 TestSelectionSizeBudget 和 scheduler 的
+//     TestSelectionWrapperSize、TestSelectAllocationBudget。
 //
 // 数据面**不得**写字段，句柄一律经 HandleOrDetached 取（nil / 零值 Selection ⇒
 // 分离句柄，四方法 no-op/零值），不得直接对 Handle 调方法。Selection 的唯一生产

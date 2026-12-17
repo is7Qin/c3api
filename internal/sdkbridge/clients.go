@@ -64,7 +64,7 @@ func credSigSameMaterial(a, b credKey) bool {
 	return a.oauthRefresh == b.oauthRefresh && a.patKey == b.patKey && a.codexAccountID == b.codexAccountID
 }
 
-// credSigReusable 报告既有条目能否**复用**（不重建 Auth/连接池）。
+// credSigReusable 只判签名兼容性；是否复用还取决于类型、K 与快照顺序（reuseCredential）。
 //
 // 摘要（`credentialDigest`）的三种形态（spec credential-rotation-propagation §D4）：
 //   - 条目非零 + 入参零 ⇒ **复用**：入参来自没有租借的调用面（额度/健康/管理台），
@@ -133,80 +133,72 @@ func (t *ClientTable) Get(accountID int64) *codexEntry {
 	return t.entries[accountID]
 }
 
-// Entry 取账号条目；凭据签名**不兼容**时重建（判据 `credSigReusable`：摘要零值 =
-// 未知维度，不与数据面互相重建——spec §D4）。构造在**锁内**，与表操作原子——同账号
-// 并发请求单飞构造。build 为条目构造函数（适配层注入，保持表对 auth 语义零知识）。
-//
-// sourceRevision 是这版凭据的**来源身份代际 K**（`AccountCredential.IdentityRevision`，
-// 与凭据列同一次快照读）。条目把它记下来供资源归属判断（`supersededBy` /
-// `invalidateOlder`），但**事件不以它为来源**：请求产生的事件用它自己准备时冻结的
-// K（`Prepared.srcRev`），Auth 内部回调用构造那份 Auth 的凭据版本。0 = 来源未知
-// （无 Selection 调用面）。
-//
-// sourceFailureEpoch 是同一份快照里的判决代际 E（`AccountCredential.FailureEpoch`）：
-// 与 K **同批**落到条目上，凭据自身的事件以它作判决围栏（否则 recover 之后到达的
-// 判死帧围不住）。E 改变不触发重建（凭据内容没变），但复用时会**单调抬升**条目上的
-// 值——recover 之后同签名快照必须让条目看见新判决环境（`promoteEntryVersion`，B2）。
-//
-// 重建即整条目弃用旧资源：旧条目的 client 桶全部摘除并在**锁外**关闭——它们载着旧
-// auth，留着就是"新凭据的请求被旧 client 送出去"。旧桶随死条目一起变得不可达，
-// 所以即使在飞请求随后往旧句柄里写，也进不了任何活路径。构造失败时旧条目保留
-// （不覆盖），错误由调用方锁外上报。
-func (t *ClientTable) Entry(accountID int64, sig credKey, sourceRevision, sourceFailureEpoch int64, build func(*codexEntry) (codexsdk.Auth, error)) (*codexEntry, error) {
+// Entry 在同一表锁内判定复用、构造、换桶。build 只在未命中时读取旧条目的
+// 轮转证据，不做 I/O。构造失败由调用方在锁外上报，旧桶也只在锁外关闭。
+func (t *ClientTable) Entry(c *domain.AccountCredential, build func(e, prior *codexEntry) (codexsdk.Auth, error)) (*codexEntry, error) {
+	sig := credSig(c)
+	gen := c.CredentialGeneration
+	if gen != 0 && (c.IdentityRevision <= 0 || sig.credentialDigest == ([32]byte{})) {
+		gen = 0 // 没有同代摘要就不能比较先后
+	}
 	t.mu.Lock()
-	// 复用条件只有**凭据签名兼容**（`credSigReusable`：同一份凭据内容 ⇒ 同一个
-	// Auth/连接池）。摘要零值 = 未知维度（§D4）：额度/健康/管理台这些**没有租借**的
-	// 调用面拿不到摘要，它们与数据面必须复用同一个条目——否则同一条目在两个面之间
-	// 反复重建（连接池/单飞/Auth 轮转状态全部作废），更糟的是旧条目上的轮转回写会被
-	// `isCurrent` 判成陈旧而永久丢弃（DB 停在旧 AT 上，正是生产 403 不收敛的形状）。
-	// 来源 K 随之**单调抬升**而不是触发重建：
-	//   - 同签名 + 更大的 K = 不动凭据内容的身份写入（base_url/template_id/installation）
-	//     ⇒ 内容没变，资源归属按新 K 才正确（否则该条目会被同代的构造失败当成更旧）；
-	//   - 无版本调用面（K=0）先建出条目时，首个带 K 的请求把它抬上来即可——不必为
-	//     "补一个标量"重建 Auth/关连接池。
-	if old := t.entries[accountID]; old != nil && credSigReusable(old.sig, sig) {
-		promoteEntryVersion(old, sourceRevision, sourceFailureEpoch)
+	old := t.entries[c.AccountID]
+	if old != nil && old.reuseCredential(c, sig, gen) {
 		t.mu.Unlock()
 		return old, nil
 	}
-	e := &codexEntry{accountID: accountID, sig: sig, clients: make(map[clientKey]*codexsdk.HTTPClient)}
-	e.srcRev.Store(sourceRevision)
-	e.failureEpoch.Store(sourceFailureEpoch)
-	auth, err := build(e)
+	e := &codexEntry{
+		accountID: c.AccountID, sig: sig, credType: c.CredentialType,
+		initialAT: c.OAuthToken, credentialGeneration: gen,
+		clients: make(map[clientKey]*codexsdk.HTTPClient),
+	}
+	e.srcRev.Store(c.IdentityRevision)
+	e.failureEpoch.Store(c.FailureEpoch)
+	auth, err := build(e, old)
 	var dropped []*codexsdk.HTTPClient
 	if err == nil {
 		e.auth = auth
-		dropped = takeBucketsLocked(t.entries[accountID])
-		t.entries[accountID] = e
+		// 迟到的旧身份只拿自己的分离句柄，不能借用或摘掉当前身份的桶。
+		if old == nil || c.IdentityRevision >= old.srcRev.Load() {
+			dropped = takeBucketsLocked(old)
+			t.entries[c.AccountID] = e
+		}
 	}
 	t.mu.Unlock()
 	closeWSIdleConns(dropped)
 	return e, err
 }
 
-// promoteEntryVersion 复用分支的**单调抬升**：K 与 E 同纪律，只写更大的值。
-//
-//   - K（来源身份代际）：复用分支的两个来源（同签名快照、零摘要调用面）都可能带来
-//     更新的 K。抬升**只改资源归属与条目自身的轮转回写**：在飞请求的判死仍是那一版
-//     请求自己的事实（`Prepared.srcRev`，不随抬升变化），所以抬升不会把旧判决升格成
-//     新身份。轮转变的是条目自己的令牌，按抬升后的 K 落库才是对的（否则 K 前进一次
-//     就让该条目的轮转永久被判陈旧）。
-//   - E（判决代际，upstream-error-attribution B2，用户裁决）：recover 之后凭据内容没变
-//     ⇒ 条目照旧复用，但判决环境已经换代；不抬 E 的话条目会一直带着 recover 之前的 E，
-//     Auth 回调级判决（凭据自身的证据，读条目当前 E）全被 `FailAccountCAS` 的 E guard
-//     拒掉——该失效的账号永远失效不了。
-//
-// 与 K 一样只看"更大"：小 E 快照不得把条目上的观测值回退。调用方持表锁。
-func promoteEntryVersion(e *codexEntry, sourceRevision, sourceFailureEpoch int64) {
-	if e == nil {
-		return
+// reuseCredential 持表锁。条目代表凭据自身，Prepared 的请求 K/E 始终另行冻结。
+func (e *codexEntry) reuseCredential(c *domain.AccountCredential, sig credKey, gen uint64) bool {
+	if e.credType != c.CredentialType {
+		return false
 	}
-	if sourceRevision > e.srcRev.Load() {
-		e.srcRev.Store(sourceRevision)
+	k := e.srcRev.Load()
+	if !credSigReusable(e.sig, sig) {
+		// 同一身份已有有序快照：较旧或无序的冲突材料不能顶掉它，也不抬 E。
+		return k == c.IdentityRevision && e.credentialGeneration != 0 && gen <= e.credentialGeneration && e.sameOAuth(c)
 	}
-	if sourceFailureEpoch > e.failureEpoch.Load() {
-		e.failureEpoch.Store(sourceFailureEpoch)
+	if c.IdentityRevision < k {
+		return true // 仅复用，不让旧身份推进当前身份的任何水位
 	}
+	if c.IdentityRevision > k {
+		// 零摘要不证明材料未变；授权旧 Auth 在新 K 回写前必须核对当前材料。
+		if e.sameOAuth(c) {
+			at, rt := e.rotationTokens()
+			if c.OAuthToken != at || c.OAuthRefreshToken != rt || !e.sameExpiry(c) {
+				return false
+			}
+		}
+		e.srcRev.Store(c.IdentityRevision)
+		e.credentialGeneration = gen // 代际不可跨 K 比较
+	} else if gen > e.credentialGeneration {
+		e.credentialGeneration = gen
+	}
+	if c.FailureEpoch > e.failureEpoch.Load() {
+		e.failureEpoch.Store(c.FailureEpoch)
+	}
+	return true
 }
 
 // Client 取 (条目 × 出口 × responses 传输) 的 HTTPClient，缺失则用 build 懒构造。

@@ -27,8 +27,7 @@ type AccountCredential struct {
 	// 空 = 不发头，向后兼容）。落库点定值（导入行/单账号保存派生），热路径只读。
 	CodexAccountID string
 	// InstallationID 账号安装级稳定标识（codex_identity.installation_id 的投影）。
-	// 它与会话的 installation 同源，是"这份凭据还是不是同一版账号身份"的判据之一
-	// （sdkbridge.CredOwner）；不属于凭据本身，故不参与重建签名（credKey）。
+	// 它属于会话身份，不参与凭据 owner（sdkbridge.CredOwner）或重建签名（credKey）。
 	InstallationID string
 	// BPSProfile is an opaque, cloned profile JSON projection; BPS does not use
 	// Codex installation identity semantics. Its canonical digest remains an
@@ -59,14 +58,12 @@ type AccountCredential struct {
 	// SHA-256）。它回答的问题只有一个——"这份凭据材料还是不是同一版"——因此被
 	// sdkbridge 的 credSig 吸收（`credKey.credentialDigest`）：
 	//
-	//   - AT 换代（哪怕 RT 不变）⇒ 摘要变 ⇒ codexEntry 重建，新 Auth 用 DB 新 AT 起步
-	//     （改前 AT 不入键，刷新后的新 AT 会被旧条目复用）；
-	//   - 摘要只在**快照重载**时变化，所以它不会退化成"每个请求重建一次"；
-	//   - 零值 = 未由租借填充（无 Selection 的调用面，如同步额度快照 / 测试）：这些路径
-	//     不参与换代判定，语义与改动前一致。
-	//
-	// **不得**把它写进 DB/HTTP 响应/日志：它只是内存缓存键的一维。
-	CredentialDigest [32]byte
+	//   - 新快照的 AT 换代（哪怕 RT 不变）⇒ 摘要变 ⇒ 重建 codexEntry；
+	//   - 零值 = 未知（如同步额度快照），本身不证明换代。
+	CredentialDigest [32]byte `json:"-"`
+	// CredentialGeneration 是预留时与摘要同源的静态视图代际，非缓存键。
+	// 仅在同实例、同一正 K 内有序；代际或摘要为零均无序。二者都不得落库或写日志。
+	CredentialGeneration uint64 `json:"-"`
 }
 
 // RotationWrite 是一次 OAuth 轮转回写（SDK 自刷新成功后落库）的**值对象**。
@@ -81,8 +78,8 @@ type AccountCredential struct {
 //     为空串时谓词退化为"AT 为空或 NULL"，即 legacy 行也算命中）；落库面只有
 //     `AccountExtRepo.WriteOAuthRotationCAS` 这一个入口，**没有**不带旧 AT 谓词的
 //     变体可以给它喂空期望值以外的语义；
-//   - 命中 0 行 ⇒ 仓储侧**窄读**（只取 `identity_revision` + 两列令牌，不 JOIN
-//     模板行）区分 `ErrStaleIdentityRevision`（K 已被管理面推进）与
+//   - 命中 0 行 ⇒ 仓储侧**窄读**（只取 `identity_revision`，不 JOIN 模板行）
+//     区分 `ErrStaleIdentityRevision`（K 已被管理面推进）与
 //     `storeerr.ErrStaleCredential`（同身份 AT 已被别的实例轮转）——两者都是**陈旧
 //     事件**，调用方丢弃即可，不得禁用账号；
 //   - `ExpiresAt == nil` ⇒ 写 NULL（"未知过期"），不得发明新值。

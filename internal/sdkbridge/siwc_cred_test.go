@@ -91,7 +91,7 @@ func TestCodexSIWCUsesPlatformProfile(t *testing.T) {
 	a := NewCodex(nil, testEgressPool(nil), nil, RotationDeps{})
 
 	cred := siwcTestCred()
-	auth, err := a.buildAuth(cred, newSIWCEntry(cred))
+	auth, err := a.buildAuth(cred, newSIWCEntry(cred), nil)
 	require.NoError(t, err)
 
 	client := codexsdk.NewHTTPClient(auth, codexsdk.WithTransport(rt))
@@ -116,7 +116,7 @@ func TestCodexSIWCUsesPlatformProfile(t *testing.T) {
 		AccountID: 7, CredentialType: credential.TypeCodexOAuth,
 		OAuthToken: "codex-at", OAuthRefreshToken: "rt-1",
 	}
-	auth2, err := a.buildAuth(oauth, newSIWCEntry(oauth))
+	auth2, err := a.buildAuth(oauth, newSIWCEntry(oauth), nil)
 	require.NoError(t, err)
 	client2 := codexsdk.NewHTTPClient(auth2, codexsdk.WithTransport(rt))
 	resp2, err := client2.StreamBody(context.Background(),
@@ -136,17 +136,17 @@ func TestCodexSIWCIncompleteCredentialFails(t *testing.T) {
 
 	noSubtree := siwcTestCred()
 	noSubtree.SIWC = nil
-	_, err := a.buildAuth(noSubtree, newSIWCEntry(noSubtree))
+	_, err := a.buildAuth(noSubtree, newSIWCEntry(noSubtree), nil)
 	require.ErrorIs(t, err, errCredentialIncomplete, "缺 siwc 子树 ⇒ 凭据不完整")
 
 	noRT := siwcTestCred()
 	noRT.OAuthRefreshToken = ""
-	_, err = a.buildAuth(noRT, newSIWCEntry(noRT))
+	_, err = a.buildAuth(noRT, newSIWCEntry(noRT), nil)
 	require.ErrorIs(t, err, errCredentialIncomplete, "空 refresh_token ⇒ 凭据不完整")
 
 	// 反向对照：材料齐全 ⇒ 成功（证明上面两条不是"恒失败"）。
 	ok := siwcTestCred()
-	_, err = a.buildAuth(ok, newSIWCEntry(ok))
+	_, err = a.buildAuth(ok, newSIWCEntry(ok), nil)
 	require.NoError(t, err)
 }
 
@@ -159,27 +159,26 @@ func TestCodexSIWCEntryReuseFollowsCredSigOnly(t *testing.T) {
 	a := NewCodex(nil, testEgressPool(nil), nil, RotationDeps{})
 	cred := siwcTestCred()
 
-	e1, err := a.clients.Entry(cred.AccountID, credSig(cred), cred.IdentityRevision, cred.FailureEpoch,
-		func(e *codexEntry) (codexsdk.Auth, error) { return a.buildAuth(cred, e) })
+	e1, err := a.entryFor(cred)
 	require.NoError(t, err)
 
 	// K 前进 + 子树变化（device_id/client_id 换新）但 rt 未变：同一份凭据内容。
 	rotated := siwcTestCred()
 	rotated.IdentityRevision = 11
 	rotated.SIWC.ClientID = "oaiapp_rotated"
-	e2, err := a.clients.Entry(rotated.AccountID, credSig(rotated), rotated.IdentityRevision, rotated.FailureEpoch,
-		func(e *codexEntry) (codexsdk.Auth, error) { return a.buildAuth(rotated, e) })
+	e2, err := a.entryFor(rotated)
 	require.NoError(t, err)
 	require.Same(t, e1, e2, "同签名（rt 未变）必须复用条目——K 前进不等于换代")
 	require.Equal(t, int64(11), e2.srcRev.Load(), "复用时来源 K 必须单调抬升（轮转回写按新 K 落库）")
 
 	// 重登：rt 换新 ⇒ 签名变化 ⇒ 换代。
 	relogin := siwcTestCred()
+	relogin.IdentityRevision = rotated.IdentityRevision + 1
 	relogin.OAuthRefreshToken = "rt-2"
-	e3, err := a.clients.Entry(relogin.AccountID, credSig(relogin), relogin.IdentityRevision, relogin.FailureEpoch,
-		func(e *codexEntry) (codexsdk.Auth, error) { return a.buildAuth(relogin, e) })
+	e3, err := a.entryFor(relogin)
 	require.NoError(t, err)
 	require.NotSame(t, e1, e3, "重登换 rt ⇒ 必须换代（新 Auth/新轮转状态）")
+	require.True(t, a.clients.isCurrent(e3), "重登不是迟到旧身份，必须真正替换表项")
 }
 
 // TestSIWCRotateWritebackReadsExpirySlot 评审坑 #3 的回归锚点：过期时刻是**条目槽**
@@ -196,8 +195,7 @@ func TestSIWCRotateWritebackReadsExpirySlot(t *testing.T) {
 
 	// 必须经表取条目：rotateWriteback 只对**表内当前条目**落库（isCurrent 守卫），
 	// 离线构造的条目会被静默丢弃——那样测的就不是生产的回写路径。
-	e, err := a.clients.Entry(cred.AccountID, credSig(cred), cred.IdentityRevision, cred.FailureEpoch,
-		func(e *codexEntry) (codexsdk.Auth, error) { return a.buildAuth(cred, e) })
+	e, err := a.entryFor(cred)
 	require.NoError(t, err)
 	require.NotNil(t, e.expiresAt.Load(), "构造期必须初始化过期槽")
 	require.True(t, e.expiresAt.Load().Equal(*cred.OAuthExpiresAt), "槽初值 = 凭据携带的过期时刻")
@@ -293,8 +291,7 @@ func TestSIWCRotateWritebackRealRefreshOrdering(t *testing.T) {
 	cred.OAuthExpiresAt = &past
 	cred.IdentityRevision = 7
 
-	e, err := a.clients.Entry(cred.AccountID, credSig(cred), cred.IdentityRevision, cred.FailureEpoch,
-		func(e *codexEntry) (codexsdk.Auth, error) { return a.buildAuth(cred, e) })
+	e, err := a.entryFor(cred)
 	require.NoError(t, err)
 	// ① 条目槽构造后 == 凭据携带的旧过期时刻（回写保旧的基线）。
 	require.NotNil(t, e.expiresAt.Load())

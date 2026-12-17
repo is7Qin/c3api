@@ -33,7 +33,9 @@ func TestSelectionCredentialUsesFrozenPayloadDigest(t *testing.T) {
 	frozen := oldStatic.payload.payloadDigest
 	require.NotEqual(t, [32]byte{}, frozen, "夹具必须带非零载荷摘要（否则冻结断言恒真）")
 
+	before := s.View().StaticView().Generation()
 	plan := bindStalePlan(t, s, route, "req-frozen-digest")
+	pending := bindStalePlan(t, s, route, "req-before-reload")
 	sel, _, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
 	t.Cleanup(func() { sel.Handle.Release() })
@@ -54,7 +56,18 @@ func TestSelectionCredentialUsesFrozenPayloadDigest(t *testing.T) {
 	require.NotNil(t, curStatic)
 	require.NotEqual(t, frozen, curStatic.payload.payloadDigest, "当前叶的摘要已经变了（否则本用例测不到冻结）")
 
+	// 同 K 轮转不让旧计划过期；新租约必须拿到预留视图而非编译视图的代际。
+	s.PublishDecisionForTest(route, &RouteDecision{Primary: ccPrimary(1)})
+	current := s.View().StaticView().Generation()
+	require.True(t, before != 0 && before < current && current < s.View().Generation())
+	fresh, _, err := s.ReserveAttempt(&pending)
+	require.NoError(t, err)
+	t.Cleanup(fresh.Handle.Release)
+	next := fresh.Handle.Credential()
+	require.True(t, next.CredentialGeneration == current && next.CredentialDigest == curStatic.payload.payloadDigest)
+
 	after := sel.Handle.Credential()
+	require.True(t, cred.CredentialGeneration == before && after.CredentialGeneration == before)
 	require.Equal(t, frozen, after.CredentialDigest,
 		"摘要随租借冻结：认领之后的快照替换不得改写它（Credential() 不回读 accountSnapshot.static）")
 	require.Equal(t, "at-old", after.OAuthToken, "凭据内容同样冻结在认领时那一版（内容与版本必须同代）")

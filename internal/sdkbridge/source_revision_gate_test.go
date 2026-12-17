@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -24,11 +25,11 @@ import (
 
 // oauthCredWithRev 带来源 K 的 oauth 凭据（生产里由 Selection.Credential 给出）。
 func oauthCredWithRev(accountID int64, at, rt string, revision int64) *domain.AccountCredential {
-	c := oauthCred(accountID, at, rt)
-	c.IdentityRevision = revision
-	// E 与 K 同源（同一份快照读）：测试夹具里新账号的 E 就是列默认 1。
-	c.FailureEpoch = 1
-	return c
+	// 仅推进 K 的用例必须重读同一到期时刻，不能每次 time.Now() 制造材料变化。
+	return &domain.AccountCredential{
+		AccountID: accountID, CredentialType: credential.TypeCodexOAuth, IdentityRevision: revision, FailureEpoch: 1,
+		OAuthToken: at, OAuthRefreshToken: rt, OAuthExpiresAt: new(time.Date(2126, 8, 1, 0, 0, 0, 0, time.UTC)),
+	}
 }
 
 // patCredWithRev 带来源 K 的 PAT 凭据。
