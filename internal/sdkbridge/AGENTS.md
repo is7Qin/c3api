@@ -165,7 +165,7 @@
     `NewCodex` 在未注入时自建 `NewWarnGate(credentialWarnInterval, nil)`，既有调用点
     行为不变。判死观测（`platform_generic_400`）与丢弃留痕（`dropped_*`）共用这门，
     **reason 进键**所以互不抑制。
-- **判决丢弃点的日志契约**（B3，七个落点各一条 Warn，文案固定 `credential failure dropped`）：
+- **判决丢弃点的日志契约**（B3，每个丢弃落点一条 Warn，文案固定 `credential failure dropped`）：
   字段集固定 `account_id` / `source_identity_revision` / `source_failure_epoch` / `reason`
   ——K 与 E 都要打（它们合起来才是这条判决的身份），不打上游原文/凭据文本。reason 取值
   与落点：
@@ -179,11 +179,16 @@
   | `dropped_entry_superseded` | `codex.go` `FatalPrepared` | 判死帧来自旧条目（`isCurrent` 门） |
   | `dropped_entry_superseded` | `codex.go` `reportConfigFailure` | 表里已有更新的身份/另一份构造成功凭据（`supersededBy`） |
   | `dropped_stale_retry` | `failure_retry.go` | 重试车道的冻结 K 与库里当前 K 不等 |
+  | `rotation_superseded_identity` | `codex.go` `rotateWriteback` | 回写被**身份**围栏拒（`storeerr.ErrStaleIdentityRevision`：K 已被管理面推进）——陈旧事件，采纳 DB 真值 |
+  | `rotation_superseded_credential` | `codex.go` `rotateWriteback` | 回写被**凭据**围栏拒（`storeerr.ErrStaleCredential`：同身份下别的实例已轮转出新的 AT）——同上 |
+  | `credential_superseded` | `codex.go` `decideCredentialVerdict` | 刷新终态裁决发现 DB 凭据已换代 ⇒ 采纳 DB、不判死（不消耗 `reported`） |
+  | `credential_verdict_unavailable` | `codex.go` `decideCredentialVerdict` | 裁决读不到 DB 凭据 ⇒ fail-closed 走判死链 |
 
   统一实现是 `warnCredentialFailureDropped`（限频 + 字段 + 文案唯一），
   **不改变控制流/返回值**；日志走 `logger.Warn(...)`（`logx` nil 接收者本就静默），
   **不得**新增任何小写 log 判空守卫（`cmd/server` 的 `TestLogGuardManifest` 会打红）。
-  门禁：`TestCredentialFailureDroppedWarns`（七落点/五 reason + 限频与 reason 键隔离）。
+  门禁：`TestCredentialFailureDroppedWarns`（逐落点/逐 reason 驱动子用例 + 限频与 reason
+  键隔离；新增丢弃落点必须补子用例）。
 - 诊断/探测 seam（`stream_body_once.go` / `one_shot.go`）——全部只做一次临时
   **静态凭据** client + `WithTransport`（不传 `WithTimeout`；期限只由 ctx 决定），
   **不取** ClientTable/Auth 缓存、**不装** fatal 回调、**不轮转**、**不写日志**；
@@ -342,12 +347,12 @@
     `e.failureEpoch.Load()`——**条目当前**值，`reportFatal` 形参仍是 `int64`，
     请求级传 `Prepared.failureEpoch` 冻结值。`siwc_cred_test.go` 的条目字面量因此改为
     原子初始化（`newSIWCEntry`）。
-  - **WarnGate + 丢弃留痕（B3）**：新增 `warngate.go`（`WarnGate` + 五个 drop reason
+  - **WarnGate + 丢弃留痕（B3）**：新增 `warngate.go`（`WarnGate` + drop reason 常量
     + 唯一 Warn 实现 `warnCredentialFailureDropped`）；`Codex` 删除内部的
     `warnGate sync.Map` 与 `warnNow`，改由 `Options.WarnGate` 接收**同一实例**
     （nil ⇒ 自建 `NewWarnGate(credentialWarnInterval, nil)`），
     `credentialWarnAllowed` 退役（改走 `WarnGate.Allow`，reason `platform_generic_400`）。
-    七个丢弃落点见「职责 / 入口」的 reason 表。
+    各丢弃落点见「职责 / 入口」的 reason 表。
   - **装配（B4）**：`cmd/server/wiring_codex.go` 构造一次 `warnGate :=
     sdkbridge.NewWarnGate(time.Minute, nil)`，`Invalidator: sched` + `WarnGate: warnGate`
     进 `FailureDeps`，同一 `warnGate` 进 `NewCodex(..., Options{WarnGate: warnGate})`。
@@ -501,9 +506,10 @@
 - 判死 WARN 的字段是日志面契约：固定文案 + `trigger` 值由测试**字面量**断言（不从
   常量取）；限频门是**一个** `WarnGate` 实例（组装点注入同一实例给失效链与适配层），
   键含 reason，绝不跨实例共享、也绝不退化成包级可变全局。
-- 判决丢弃留痕：七个落点各一条 `credential failure dropped`，reason 取值只有
-  `dropped_already_failed` / `dropped_not_responses_provider` / `dropped_duplicate` /
-  `dropped_entry_superseded` / `dropped_stale_retry` 五个；字段集固定（含来源 K **与** E）。
+- 判决丢弃留痕：每个丢弃落点一条 `credential failure dropped`，reason 取值以
+  `warngate.go` 的 `warnReason*` 常量表为唯一权威，落点见「职责 / 入口」的 reason 表
+  （`dropped_*` 与 `rotation_superseded_*` / `credential_superseded` /
+  `credential_verdict_unavailable`）；字段集固定（含来源 K **与** E）。
   实现只有 `warnCredentialFailureDropped` 一处，日志只走 `logger.Warn`——新增落点必须
   复用它，不得复制文案/限频口径，也不得为此新增 log 判空守卫。
 - 条目上的 E 与 K 一样**只单调抬升**（`ClientTable.Entry` 的同签名复用分支，
