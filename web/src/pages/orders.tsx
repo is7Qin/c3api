@@ -101,10 +101,9 @@ export default function Orders() {
   const { t } = useTranslation()
   const qc = useQueryClient()
 
-  // —— 过滤（草稿 + 已应用：只有点查询/回车才落条件，避免输入过程中打服务端）——
+  // —— 过滤（状态选择立即生效，用户 ID 和订单号只在点查询或按回车时提交）——
   const [userIdDraft, setUserIdDraft] = useState('')
   const [outTradeNoDraft, setOutTradeNoDraft] = useState('')
-  const [statusDraft, setStatusDraft] = useState<'all' | OrderStatus>('all')
   const [userId, setUserId] = useState<number | undefined>(undefined)
   const [outTradeNo, setOutTradeNo] = useState('')
   const [status, setStatus] = useState<'all' | OrderStatus>('all')
@@ -115,13 +114,11 @@ export default function Orders() {
     const uid = userIdDraft.trim() === '' ? undefined : Number(userIdDraft)
     setUserId(uid != null && Number.isFinite(uid) ? uid : undefined)
     setOutTradeNo(outTradeNoDraft.trim())
-    setStatus(statusDraft)
     setOffset(0)
   }
   const resetFilters = () => {
     setUserIdDraft('')
     setOutTradeNoDraft('')
-    setStatusDraft('all')
     setUserId(undefined)
     setOutTradeNo('')
     setStatus('all')
@@ -251,7 +248,11 @@ export default function Orders() {
         </div>
         <div className="space-y-1">
           <Label className="text-xs">{t('orders.filterStatus')}</Label>
-          <Select items={statusItems} value={statusDraft} onValueChange={v => setStatusDraft(v as 'all' | OrderStatus)}>
+          <Select
+            items={statusItems}
+            value={status}
+            onValueChange={v => { setStatus(v as 'all' | OrderStatus); setOffset(0) }}
+          >
             <SelectTrigger size="default" className="w-40" aria-label={t('orders.filterStatus')}>
               <SelectValue placeholder={t('orders.filterStatus')} />
             </SelectTrigger>

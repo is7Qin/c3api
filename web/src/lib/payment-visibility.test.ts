@@ -201,6 +201,15 @@ describe('接线：开关取值与失效', () => {
   })
 })
 
+it('支付订单：选择状态立即筛选并回到第一页', () => {
+  const select = read('pages/orders.tsx').match(/<Select\b[^<]*\bitems=\{statusItems\}[^<]*>/)?.[0]
+  assert.ok(select, '找不到订单状态选择器')
+  assert.match(select, /value=\{status\}/)
+  assert.match(select, /onValueChange=\{[^}]*\bsetStatus\(/)
+  assert.match(select, /onValueChange=\{[^}]*\bsetOffset\(0\)/)
+  assert.doesNotMatch(select, /\bapplyFilters\b/)
+})
+
 describe('支付账户新建/编辑弹窗', () => {
   it('视口居中：不再覆盖默认居中定位为右侧整高抽屉', () => {
     const tags = paymentAccounts.match(/<DialogContent className="[^"]*"/g) ?? []
