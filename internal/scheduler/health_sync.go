@@ -339,9 +339,7 @@ func (h *RuntimeHealth) finishSweep(ctx context.Context, s *healthSweep, base *h
 			for _, f := range s.facts {
 				e.merge(f, s.now)
 			}
-			for id, stamp := range s.clears {
-				e.merge(healthFact{entry: healthEntry{Key: HealthKey{AccountID: id}}, clear: true, tomb: stamp}, s.now)
-			}
+			e.clearAccounts(s.clears)
 			e.prune()
 			h.view.Store(&e.healthView)
 			h.publishMu.Unlock()

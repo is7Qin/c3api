@@ -65,6 +65,122 @@ func TestHealthBatchUnchangedShard(t *testing.T) {
 	require.Same(t, old.shards[1], h.view.Load().shards[1])
 }
 
+func TestHealthBatchClearAccounts(t *testing.T) {
+	ctx := t.Context()
+	_, c := newHealthTestRedis(t)
+	h, _ := newFixedClockHealth(t, c, "local")
+	current, prior := healthEpoch{"", "current"}, healthEpoch{"A", "old"}
+	require.NoError(t, c.MSet(ctx, healthEpochKey, current.token, healthGenKey, 10).Err())
+
+	covered, newer := healthKeyFor(7, "covered", 1), healthKeyFor(7, "newer", 2)
+	retained, foreign := healthKeyFor(263, "retained", 1), healthKeyFor(263, "foreign", 1)
+	neighbor, other := healthKeyFor(519, "q", 1), healthKeyFor(8, "q", 1)
+	old := healthKeyFor(10, "q", 1)
+	base := &healthView{epoch: current, gen: 3, high: 3}
+	base.shards[7] = &healthShard{entries: map[HealthKey]healthRow{
+		retained: {healthEntry{Key: retained, Generation: 1}, prior},
+		foreign:  {healthEntry{Key: foreign, Generation: 1}, healthEpoch{"B", "old"}},
+		neighbor: {healthEntry{Key: neighbor, Generation: 2}, current},
+	}}
+	base.shards[8] = &healthShard{entries: map[HealthKey]healthRow{
+		other: {healthEntry{Key: other, Generation: 1}, current},
+	}}
+	base.shards[10] = &healthShard{entries: map[HealthKey]healthRow{
+		old: {healthEntry{Key: old, Generation: 20}, prior},
+	}}
+	h.view.Store(base)
+	s := healthSweep{
+		start: healthStamp{current, 5}, cursor: healthStamp{current, 10},
+		index:  map[HealthKey]int{covered: 0, newer: 1},
+		fields: []string{covered.String(), newer.String()}, activeCount: 2,
+		facts: []healthFact{
+			{entry: healthEntry{Key: covered, State: StateOPEN, Generation: 3}},
+			{entry: healthEntry{Key: newer, State: StateRetryAfter, Generation: 6}},
+		},
+		clears: map[int64]healthStamp{
+			7: {current, 4}, 263: {prior, 12}, // no new fences, but both markers resolve rows
+			9: {current, 10}, 265: {current, 8}, // distinct fences on an empty shard
+			10: {current, 5}, // covered marker, retained row, no earlier edit to this shard
+		},
+	}
+	require.NoError(t, h.finishSweep(ctx, &s, base))
+	after := h.view.Load()
+	require.NotContains(t, after.shards[7].entries, covered)
+	require.NotContains(t, after.shards[7].entries, retained)
+	for _, key := range []HealthKey{newer, foreign, neighbor} {
+		require.Contains(t, after.shards[7].entries, key)
+	}
+	require.Empty(t, after.shards[7].cleared)
+	require.Same(t, base.shards[8], after.shards[8])
+	require.Contains(t, base.shards[7].entries, retained)
+	require.NotContains(t, base.shards[7].entries, newer)
+	require.Contains(t, base.shards[10].entries, old)
+	require.NotContains(t, after.shards[10].entries, old)
+	require.Nil(t, base.shards[9])
+	require.NotNil(t, after.shards[9])
+	require.Equal(t, map[int64]int64{9: 10, 265: 8}, after.shards[9].cleared)
+
+	// Repeated markers and a weaker fence must not copy the shard or let a
+	// pre-clear write through, even though no row was visible at clear time.
+	s = healthSweep{start: s.start, cursor: s.cursor, clears: s.clears}
+	s.clears[9] = healthStamp{current, 7}
+	require.NoError(t, h.finishSweep(ctx, &s, after))
+	require.Same(t, after.shards[7], h.view.Load().shards[7])
+	require.Same(t, after.shards[9], h.view.Load().shards[9])
+	late := healthKeyFor(9, "q", 1)
+	require.NoError(t, h.publishReceipt(ctx, healthStamp{current, 9}, healthFact{entry: healthEntry{Key: late, Generation: 9}}, nil))
+	require.NotContains(t, h.View(), late)
+}
+
+func BenchmarkHealthClearBatch(b *testing.B) {
+	for _, n := range []int{256, 1024, 4096} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			epoch := healthEpoch{"a", "b"}
+			stamp := healthStamp{epoch, 2}
+			v := &healthView{epoch: epoch, gen: 2, high: 2}
+			shard := &healthShard{entries: make(map[HealthKey]healthRow, n), fenceEpoch: epoch}
+			v.shards[7] = shard
+			s := healthSweep{clears: make(map[int64]healthStamp, n), start: stamp, cursor: stamp}
+			// Covered markers and unrelated live rows all share shard 7.
+			for i := range n {
+				k := healthKeyFor(7+int64(i)*256, "q", 1)
+				shard.entries[k] = healthRow{healthEntry{Key: k, State: StateOPEN, Generation: 1}, epoch}
+				s.clears[k.AccountID+int64(n)*256] = stamp
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				e := v.edit(stamp)
+				e.clearAccounts(s.clears)
+				e.prune()
+				if e.shards[7] != shard || len(shard.entries) != n {
+					b.Fatal("covered markers copied the shard or lost unrelated rows")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkHealthClearReceipt(b *testing.B) {
+	epoch := healthEpoch{"a", "b"}
+	stamp := healthStamp{epoch, 2}
+	v := &healthView{epoch: epoch, gen: 2, high: 2}
+	neighbor := healthKeyFor(263, "q", 1)
+	v.shards[7] = &healthShard{fenceEpoch: epoch, entries: map[HealthKey]healthRow{
+		neighbor: {healthEntry{Key: neighbor, Generation: 1}, epoch},
+	}}
+	fact := healthFact{entry: healthEntry{Key: HealthKey{AccountID: 7}}, clear: true, tomb: stamp}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		e := v.edit(stamp)
+		e.merge(fact, 0)
+		if e.shards[7] != v.shards[7] || len(e.shards[7].entries) != 1 {
+			b.Fatal("covered receipt disturbed a same-shard neighbor")
+		}
+	}
+}
+
 func TestHealthBatchRollbackInvalidatesEpoch(t *testing.T) {
 	for _, stage := range []string{"beforeCleanup", "beforePublish"} {
 		t.Run(stage, func(t *testing.T) {

@@ -106,31 +106,44 @@ func (t healthStamp) resolves(row healthRow, current healthEpoch) bool {
 	}
 }
 
+func (e *healthEdit) clearAccounts(clears map[int64]healthStamp) {
+	var visited [256]bool
+	for accountID, stamp := range clears {
+		id := uint8(accountID)
+		s := e.shards[id]
+		if stamp.healthEpoch == e.epoch && stamp.gen > e.gen &&
+			(s == nil || s.fenceEpoch != e.epoch || stamp.gen > s.cleared[accountID]) {
+			s = e.touch(id)
+			if s.cleared == nil {
+				s.cleared = make(map[int64]int64)
+			}
+			s.cleared[accountID] = stamp.gen
+		}
+		// Fences are per account, but the first visit can resolve the entire
+		// shard, including covered or restored markers that need no new fence.
+		if s == nil || visited[id] {
+			continue
+		}
+		visited[id] = true
+		for key, row := range s.entries {
+			if stamp, ok := clears[key.AccountID]; ok && stamp.resolves(row, e.epoch) {
+				delete(e.touch(id).entries, key)
+			}
+		}
+	}
+}
+
 func (e *healthEdit) merge(f healthFact, now int64) {
 	k := f.entry.Key
+	if f.clear {
+		e.clearAccounts(map[int64]healthStamp{k.AccountID: f.tomb})
+		return
+	}
 	id := uint8(k.AccountID)
 	s := e.shards[id]
 	var deleted, cleared int64
 	if s != nil && s.fenceEpoch == e.epoch {
 		deleted, cleared = s.deleted[k], s.cleared[k.AccountID]
-	}
-	if f.clear {
-		if f.tomb.healthEpoch == e.epoch && f.tomb.gen > max(cleared, e.gen) {
-			s = e.touch(id)
-			if s.cleared == nil {
-				s.cleared = make(map[int64]int64)
-			}
-			s.cleared[k.AccountID] = f.tomb.gen
-		}
-		if s == nil {
-			return
-		}
-		for key, row := range s.entries {
-			if key.AccountID == k.AccountID && f.tomb.resolves(row, e.epoch) {
-				delete(e.touch(id).entries, key)
-			}
-		}
-		return
 	}
 	old, found := e.lookup(k)
 	if gen := f.entry.Generation; gen > 0 {
