@@ -150,9 +150,8 @@ var (
 	// 变成提前/延后过期。now_ms 由调用方传入。
 	//
 	// 四个既有不变量保持原顺序：gen 递增 → 记录 HASH → 活动 ZSET → tombstone 清理。
-	cooldownStartLua = healthEpochLua + `
+	cooldownStartLua = healthRecordLua + `
 -- ARGV[1]=field ARGV[2]=state ARGV[3]=rev ARGV[4]=untilMs ARGV[5]=epochSeed ARGV[6]=testRun ARGV[7]=nowMs
-local field = ARGV[1]
 local state = ARGV[2]
 local rev = ARGV[3]
 local untilMs = tonumber(ARGV[4])
@@ -165,10 +164,9 @@ local nowPlusMax = nowMs + maxTTL
 -- 不做下夹——调用方/测试用它模拟快速到期，抬到 1s 会改变既有语义。
 if untilMs <= nowMs then untilMs = nowMs + minTTL end
 if untilMs > nowPlusMax then untilMs = nowPlusMax end    -- 超长按 31d 上界截
-local recKey = recPrefix .. field
-local oldTTL = redis.call('PTTL', recKey)                -- -1 无过期 / -2 不存在
+local oldTTL = cleared and 0 or redis.call('PTTL', recKey)
 if oldTTL > maxTTL then oldTTL = maxTTL end              -- 旧坏值不得突破硬上界
-local raw = redis.call('HGET', recKey, 'until')
+local raw = not cleared and prior[2]
 local oldUntil
 -- 与读面一致：只接受正的规范十进制 int64，先判界再转 Lua number。
 if raw and not less('9223372036854775807', raw) and string.match(raw, '^[1-9]%d*$') then
@@ -203,7 +201,7 @@ if not oldUntil or oldUntil <= nowMs then return 0 end
 ` + healthPrepareLua + cooldownFinishLua
 
 	// A zero-count clear must still resolve old-run keys absent from the index.
-	clearAccountLua = healthEpochLua + healthPrepareLua + healthAdvanceLua + `
+	clearAccountLua = healthWriteLua + healthPrepareLua + healthAdvanceLua + `
 local accId = ARGV[1]
 local ttl = ARGV[4]
 redis.call('SET', tombPrefix .. 'account:' .. accId, run .. ':' .. epoch .. ':' .. gen, 'PX', ttl)
@@ -225,12 +223,11 @@ return {gen, run, epoch, cleared}
 `
 	// Public MarkReady accepts any live state. Probes additionally require
 	// their original epoch and PROBING, for both deletion and reopen.
-	readyStartLua = healthEpochLua + `
-local field, ttl = ARGV[1], ARGV[4]
-local recKey = recPrefix .. field
+	readyStartLua = healthRecordLua + `
+local ttl = ARGV[4]
 `
 	recordGuardLua = `
-if redis.call('HGET', recKey, 'gen') ~= expectedGen or redis.call('HGET', recKey, 'rev') ~= ARGV[3] then return 0 end
+if cleared or prior[1] ~= expectedGen or redis.call('HGET', recKey, 'rev') ~= ARGV[3] then return 0 end
 `
 	readyFinishLua = healthAdvanceLua + `redis.call('DEL', recKey)
 redis.call('ZREM', activeKey, field)
@@ -239,18 +236,14 @@ redis.call('SET', tombPrefix .. field, run .. ':' .. epoch .. ':' .. gen, 'PX', 
 return {gen, run, epoch}
 `
 	readyLua = readyStartLua + `local expectedGen = ARGV[2]` + recordGuardLua + `
-local global = generation()
 if less(global, expectedGen) then return 0 end
-local run = serverRun(ARGV[6])
-ensureEpoch(ARGV[5], global, run)
-` + readyFinishLua
+` + healthPrepareLua + readyFinishLua
 
 	// ARGV[5] replaces the epoch seed with the observed record gen. A newer
 	// global counter is fine; a rewind may reuse this gen and must not write.
 	probeGuardLua = `
 local expectedGen = ARGV[5]
-local run = serverRun(ARGV[6])
-if epoch ~= ARGV[8] or run ~= ARGV[9] or less(generation(), ARGV[10]) then return 0 end
+if epoch ~= ARGV[8] or run ~= ARGV[9] or less(global, ARGV[10]) then return 0 end
 if redis.call('HGET', recKey, 'state') ~= 'PROBING' then return 0 end
 ` + recordGuardLua
 	probeReadyLua = readyStartLua + probeGuardLua + readyFinishLua
@@ -554,10 +547,8 @@ func (h *RuntimeHealth) markReady(ctx context.Context, key HealthKey, expectedGe
 	return stamp.gen, nil
 }
 
-// ClearAccount 原子清掉该账号**全部**健康记录（所有 quality / 所有代际），返回
-// 清掉的字段数。用于**身份代际 K 推进**之后：旧 K 下的记录对新 K 不可达，但
-// Sync 会按活动 ZSET 把它们重新装回视图，
-// 故必须连 Redis 侧一并清（见 clearAccountLua 的 4 段纪律）。
+// ClearAccount 原子清掉该账号活动索引里的健康记录（所有 quality / 所有代际），
+// 返回清掉的字段数。即使为零也写账号墓碑；已知但缺索引的旧 HASH 由 Sync 复核清理。
 //
 // client 未装配（测试/降级）时 no-op 返回 0：健康面本就不可用，无记录可清。
 func (h *RuntimeHealth) ClearAccount(ctx context.Context, accountID int64) (int64, error) {

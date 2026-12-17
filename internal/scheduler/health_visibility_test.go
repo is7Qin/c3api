@@ -386,6 +386,51 @@ func TestHealthReceiptOrderMidPass(t *testing.T) {
 	require.EqualValues(t, 2, h.Stats().(RuntimeHealthStats).Generation)
 }
 
+func TestHealthOrphanClearGuards(t *testing.T) {
+	for _, op := range []string{"extend", "ready", "new"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := t.Context()
+			mr, c := newHealthTestRedis(t)
+			h, now := newFixedClockHealth(t, c, "writer")
+			cold, _ := newFixedClockHealth(t, c, "cold")
+			key := healthKeyFor(177, "q", 1)
+			rec := healthRecordPrefix + key.String()
+			// The old generation and clear are indistinguishable as Lua numbers.
+			require.NoError(t, c.Set(ctx, healthGenKey, "9007199254740995", 0).Err())
+			gen, err := h.Throttle(ctx, key, StateOPEN, time.Hour)
+			require.NoError(t, err)
+			require.NoError(t, c.ZRem(ctx, healthActiveZSet, key.String()).Err())
+			n, err := cold.ClearAccount(ctx, key.AccountID)
+			require.NoError(t, err)
+			require.Zero(t, n)
+			require.Equal(t, time.Hour, mr.TTL(rec))
+			before, view := mr.Dump(), h.view.Load()
+			switch op {
+			case "extend":
+				n, err = h.ExtendCooldown(ctx, key, StateOPEN, now.Add(2*time.Hour))
+				require.NoError(t, err)
+			case "ready":
+				n, err = h.MarkReady(ctx, key, gen, time.Minute)
+				require.Error(t, err)
+			case "new":
+				n, err = h.Throttle(ctx, key, StateRetryAfter, time.Minute)
+				require.NoError(t, err)
+				require.Equal(t, gen+2, n)
+				require.Equal(t, time.Minute, mr.TTL(rec))
+				require.Equal(t, now.Add(time.Minute).UnixMilli(), h.View()[key].ExpiresAt)
+				require.NoError(t, c.ZRem(ctx, healthActiveZSet, key.String()).Err())
+				require.NoError(t, h.Sync(ctx))
+				require.Equal(t, n, h.View()[key].Generation, "the same clear cannot erase a later decision")
+				return
+			}
+			require.Zero(t, n)
+			require.Equal(t, before, mr.Dump())
+			require.Equal(t, time.Hour, mr.TTL(rec))
+			require.Same(t, view, h.view.Load())
+		})
+	}
+}
+
 func TestHealthReadyRejectsRewoundCounterBeforeDelete(t *testing.T) {
 	for _, gen := range []int64{2, 9007199254740993} {
 		t.Run(strconv.FormatInt(gen, 10), func(t *testing.T) {

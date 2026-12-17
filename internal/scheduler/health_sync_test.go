@@ -385,6 +385,251 @@ func TestHealthBatchExpiry(t *testing.T) {
 	require.EqualValues(t, 1, h.Stats().(RuntimeHealthStats).Generation)
 }
 
+func TestHealthOrphanMarkerScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, account, marker string
+		invalid               bool
+	}{
+		{"none", "", "", false},
+		{"prefix", "17", ":current:3", false},
+		{"old", "177", ":current:1", false},
+		{"equal", "177", ":current:2", false},
+		{"equal with missing sibling", "177", ":current:2", true},
+		{"indexed with missing sibling", "177", ":current:2", true},
+		{"run", "177", "other:current:3", false},
+		{"token", "177", ":other:3", false},
+		{"malformed", "177", ":current:03", true},
+		{"future", "177", ":current:4", true},
+		{"overflow", "177", ":current:9223372036854775808", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			mr, c := newHealthTestRedis(t)
+			h, now := newFixedClockHealth(t, c, "local")
+			require.NoError(t, c.Set(ctx, healthEpochKey, "current", 0).Err())
+			missing, live := healthKeyFor(177, "a", 1), healthKeyFor(177, "b", 1)
+			if tc.name == "equal with missing sibling" || tc.name == "indexed with missing sibling" {
+				_, err := h.Throttle(ctx, missing, StateProbing, time.Hour)
+				require.NoError(t, err)
+				require.NoError(t, c.Del(ctx, healthRecordPrefix+missing.String()).Err())
+			} else {
+				require.NoError(t, c.Set(ctx, healthGenKey, "1", 0).Err())
+			}
+			_, err := h.Throttle(ctx, live, StateOPEN, time.Hour)
+			require.NoError(t, err)
+			if tc.name == "indexed with missing sibling" {
+				require.NoError(t, c.ZRem(ctx, healthActiveZSet, missing.String()).Err())
+			} else {
+				require.NoError(t, c.Del(ctx, healthActiveZSet).Err())
+			}
+			require.NoError(t, c.Set(ctx, healthGenKey, "3", 0).Err())
+			if tc.marker != "" {
+				require.NoError(t, c.Set(ctx, healthTombstonePrefix+"account:"+tc.account, tc.marker, time.Minute).Err())
+			}
+			before, view := mr.Dump(), h.view.Load()
+			err = h.Sync(ctx)
+			if tc.invalid {
+				require.Error(t, err)
+				require.Same(t, view, h.view.Load())
+			} else {
+				require.NoError(t, err)
+				require.NotContains(t, h.View(), missing)
+			}
+			require.Equal(t, StateOPEN, h.EffectiveState(177, "b", testIdentity, 1))
+			require.Same(t, view.shards[177], h.view.Load().shards[177], "a non-covering marker must not dirty the shard")
+			require.Equal(t, before, mr.Dump())
+			require.Equal(t, time.Hour, mr.TTL(healthRecordPrefix+live.String()))
+			_, err = h.Throttle(ctx, live, StateRetryAfter, time.Minute)
+			require.NoError(t, err)
+			require.Equal(t, now.Add(time.Hour).UnixMilli(), h.View()[live].ExpiresAt)
+			require.Equal(t, time.Hour, mr.TTL(healthRecordPrefix+live.String()))
+		})
+	}
+}
+
+func TestHealthOrphanCrossBatchClear(t *testing.T) {
+	ctx := t.Context()
+	mr, c := newHealthTestRedis(t)
+	h, now := newFixedClockHealth(t, c, "reader")
+	cold, _ := newFixedClockHealth(t, c, "cold")
+	const n = 513
+	p := c.Pipeline()
+	p.Set(ctx, healthGenKey, n, 0)
+	keys := make([]string, n)
+	for i := range n {
+		field := healthKeyFor(7, strconv.Itoa(i), 1).String()
+		keys[i] = healthRecordPrefix + field
+		p.HSet(ctx, keys[i], "state", "OPEN", "gen", i+1, "rev", 1, "ttl", 3600000, "until", now.Add(time.Hour).UnixMilli())
+		p.PExpire(ctx, keys[i], time.Hour)
+		p.ZAdd(ctx, healthActiveZSet, redis.Z{Member: field, Score: float64(i + 1)})
+	}
+	_, err := p.Exec(ctx)
+	require.NoError(t, err)
+	require.NoError(t, h.Sync(ctx))
+	require.Len(t, h.View(), n)
+	require.NoError(t, c.Del(ctx, healthActiveZSet).Err())
+	// Only the middle batch can see the marker. Its evidence covers all three.
+	batches, calls := 0, 0
+	c.AddHook(healthRedisHook(func(next redis.ProcessHook) redis.ProcessHook {
+		return func(ctx context.Context, cmd redis.Cmder) error {
+			calls++
+			err := next(ctx, cmd)
+			if err == nil && cmd.Name() == "eval" && cmd.Args()[1] == healthBatchLua {
+				batches++
+				switch batches {
+				case 1:
+					n, err := cold.ClearAccount(ctx, 7)
+					require.NoError(t, err)
+					require.Zero(t, n)
+				case 2:
+					mr.FastForward(31 * time.Second)
+				}
+			}
+			return err
+		}
+	}))
+	require.NoError(t, h.Sync(ctx))
+	require.Equal(t, 3, batches)
+	require.Equal(t, 15, calls, "eight normal calls, one clear and six bounded cleanups")
+	require.Empty(t, h.View())
+	require.EqualValues(t, n, h.view.Load().gen)
+	require.EqualValues(t, n+1, h.view.Load().high)
+	remaining, err := c.Exists(ctx, keys...).Result()
+	require.NoError(t, err)
+	require.Zero(t, remaining)
+	gen, err := h.ExtendCooldown(ctx, healthKeyFor(7, "0", 1), StateOPEN, now.Add(2*time.Hour))
+	require.NoError(t, err)
+	require.Zero(t, gen)
+}
+
+func TestHealthOrphanCatchupClear(t *testing.T) {
+	for _, proof := range []string{"clear", "equal on catch-up", "equal before catch-up"} {
+		t.Run(proof, func(t *testing.T) {
+			ctx := t.Context()
+			mr, c := newHealthTestRedis(t)
+			h, _ := newFixedClockHealth(t, c, "reader")
+			w, _ := newFixedClockHealth(t, c, "writer")
+			older, newer := healthKeyFor(7, "early", 1), healthKeyFor(7, "late", 1)
+			_, err := h.Throttle(ctx, older, StateOPEN, time.Hour)
+			require.NoError(t, err)
+			gen, err := w.Throttle(ctx, newer, StateRetryAfter, time.Hour)
+			require.NoError(t, err)
+			require.NoError(t, c.Del(ctx, healthActiveZSet).Err())
+			epoch, winner := w.view.Load().epoch, w.View()[newer]
+			putEqual := func() {
+				marker := epoch.runID + ":" + epoch.token + ":" + strconv.FormatInt(gen, 10)
+				require.NoError(t, c.Set(ctx, healthTombstonePrefix+"account:7", marker, 30*time.Second).Err())
+			}
+			late := winner
+			if proof == "equal before catch-up" {
+				// The initially isolated equal row sees the marker; its older sibling won't.
+				putEqual()
+				late, h = h.View()[older], w
+			}
+			var before *healthView
+			var records string
+			h.syncHook = func(stage string) {
+				if stage != "beforePublish" {
+					return
+				}
+				switch proof {
+				case "clear":
+					cold, _ := newFixedClockHealth(t, c, "cold")
+					n, err := cold.ClearAccount(ctx, 7)
+					require.NoError(t, err)
+					require.Zero(t, n)
+				case "equal on catch-up":
+					putEqual()
+				case "equal before catch-up":
+					mr.FastForward(31 * time.Second)
+				}
+				require.NoError(t, h.publishReceipt(ctx, healthStamp{epoch, late.Generation}, healthFact{entry: late}, nil))
+				require.Len(t, h.View(), 2)
+				before, records = h.view.Load(), mr.Dump()
+			}
+			err = h.Sync(ctx)
+			require.NotNil(t, before)
+			if proof != "clear" {
+				require.Error(t, err)
+				require.Same(t, before, h.view.Load())
+				require.Equal(t, winner, h.View()[newer])
+				require.Equal(t, records, mr.Dump())
+				return
+			}
+			require.NoError(t, err)
+			require.Empty(t, h.View())
+			remaining, err := c.Exists(ctx, healthRecordPrefix+older.String(), healthRecordPrefix+newer.String()).Result()
+			require.NoError(t, err)
+			require.Zero(t, remaining)
+			require.Equal(t, gen, h.view.Load().gen)
+			require.Equal(t, gen+1, h.view.Load().high)
+		})
+	}
+}
+
+func TestHealthOrphanCleanupRechecks(t *testing.T) {
+	for _, change := range []string{"rewrite", "reindex", "state", "gen", "rev", "ttl", "until", "epoch", "run", "rollback", "malformed", "unrelated"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			mr, c := newHealthTestRedis(t)
+			h, _ := newFixedClockHealth(t, c, "reader")
+			cold, _ := newFixedClockHealth(t, c, "cold")
+			key := healthKeyFor(7, "q", 1)
+			rec := healthRecordPrefix + key.String()
+			_, err := h.Throttle(ctx, key, StateOPEN, time.Hour)
+			require.NoError(t, err)
+			require.NoError(t, c.Del(ctx, healthActiveZSet).Err())
+			cleared, err := cold.ClearAccount(ctx, 7)
+			require.NoError(t, err)
+			require.Zero(t, cleared)
+			before := h.view.Load()
+			if change == "malformed" {
+				require.NoError(t, c.HSet(ctx, rec, "ttl", "01").Err())
+			}
+			h.syncHook = func(stage string) {
+				if stage != "beforePublish" {
+					return
+				}
+				switch change {
+				case "rewrite":
+					_, err := cold.Throttle(ctx, key, StateRetryAfter, time.Minute)
+					require.NoError(t, err)
+				case "unrelated":
+					_, err := cold.Throttle(ctx, healthKeyFor(77, "q", 1), StateOPEN, time.Hour)
+					require.NoError(t, err)
+				case "reindex":
+					require.NoError(t, c.ZAdd(ctx, healthActiveZSet, redis.Z{Member: key.String(), Score: 1}).Err())
+				case "epoch":
+					require.NoError(t, c.Set(ctx, healthEpochKey, "other", 0).Err())
+				case "run":
+					h.runIDHook = func(context.Context) (string, error) { return "other", nil }
+				case "rollback":
+					require.NoError(t, c.Set(ctx, healthGenKey, "1", 0).Err())
+				default:
+					values := map[string]string{"state": "RETRY_AFTER", "gen": "2", "rev": "2", "ttl": "60000", "until": "1"}
+					require.NoError(t, c.HSet(ctx, rec, change, values[change]).Err())
+				}
+			}
+			err = h.Sync(ctx)
+			if change == "unrelated" {
+				require.NoError(t, err)
+				require.Empty(t, h.View())
+				require.False(t, mr.Exists(rec))
+				return
+			}
+			require.Error(t, err)
+			require.Same(t, before, h.view.Load())
+			require.True(t, mr.Exists(rec))
+			if change == "rewrite" {
+				h.syncHook = nil
+				require.NoError(t, h.Sync(ctx))
+				require.Equal(t, StateRetryAfter, h.View()[key].State)
+				require.Equal(t, time.Minute, mr.TTL(rec))
+			}
+		})
+	}
+}
+
 func TestHealthBatchSkipsUnroutableMembers(t *testing.T) {
 	ctx := t.Context()
 	mr, c := newHealthTestRedis(t)

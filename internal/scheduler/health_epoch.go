@@ -46,6 +46,9 @@ end
 local function less(a, b)
   return #a < #b or (#a == #b and a < b)
 end
+local function accountMarker(field)
+  return redis.call('GET', tombPrefix .. 'account:' .. string.match(field, '^(%d+):'))
+end
 -- Compare against the snapshot from BEFORE the call, never against the
 -- order of replies. A new run may have restored this scalar at a lower gen.
 local function ensureEpoch(seed, gen, run)
@@ -57,11 +60,32 @@ local function ensureEpoch(seed, gen, run)
 end
 `
 
+const healthWriteLua = healthEpochLua + `
+local run = serverRun(ARGV[6])
+local global = generation()
+`
+
+// All record mutations see the same logical predecessor. Both positive
+// decimal generations are bounded by global, already validated as int64.
+const healthRecordLua = healthWriteLua + `
+local field = ARGV[1]
+local recKey = recPrefix .. field
+local prior = redis.call('HMGET', recKey, 'gen', 'until')
+local function accountCleared()
+  if not prior[1] or not epoch then return false end
+  local marker = accountMarker(field)
+  if not marker then return false end
+  local r, token, gen = string.match(marker, '^([^:]*):([^:]+):([1-9]%d*)$')
+  return r == run and token == epoch and string.match(prior[1], '^[1-9]%d*$')
+    and less(prior[1], gen) and not less(global, gen)
+end
+local cleared = accountCleared()
+`
+
 // Regular writes can establish an epoch. A probe must instead validate the
 // epoch it observed, without bootstrapping or rotating it on rejection.
 const healthPrepareLua = `
-local run = serverRun(ARGV[6])
-ensureEpoch(ARGV[5], generation(), run)
+ensureEpoch(ARGV[5], global, run)
 `
 
 // After all guards only. INCR's Lua number loses precision above 2^53.

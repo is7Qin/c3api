@@ -168,7 +168,7 @@ func TestHealthProbeVersionCAS(t *testing.T) {
 
 	// The callback is the interleaving barrier: change Redis after the probe
 	// observed a specific record, but before either result can be applied.
-	for _, change := range []string{"cooldown", "probing", "clear", "expire", "flush", "restart", "flush-unsynced", "restart-unsynced", "empty", "rewind", "state", "revision", "generation"} {
+	for _, change := range []string{"cooldown", "probing", "clear", "unindexed clear", "expire", "flush", "restart", "flush-unsynced", "restart-unsynced", "empty", "rewind", "state", "revision", "generation"} {
 		for _, result := range []string{"success", "failure"} {
 			t.Run("delayed/"+change+"/"+result, func(t *testing.T) {
 				mr, c := newHealthTestRedis(t)
@@ -196,6 +196,11 @@ func TestHealthProbeVersionCAS(t *testing.T) {
 						_, err = peer.Throttle(ctx, key, StateProbing, time.Hour)
 					case "clear":
 						_, err = peer.ClearAccount(ctx, key.AccountID)
+					case "unindexed clear":
+						require.NoError(t, c.ZRem(ctx, healthActiveZSet, key.String()).Err())
+						n, err := peer.ClearAccount(ctx, key.AccountID)
+						require.NoError(t, err)
+						require.Zero(t, n)
 					case "expire":
 						mr.FastForward(time.Minute)
 					case "flush", "restart", "flush-unsynced", "restart-unsynced":

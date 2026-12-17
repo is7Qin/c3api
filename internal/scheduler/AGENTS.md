@@ -79,6 +79,7 @@
   `TestCredentialDigestChangesOnATOnlyRotation`、`TestStaticReadClosureCoversEveryConsumerPath`。
 - **健康判决由 Redis 原子确认，唯一读面是 `RuntimeHealth.view`**。写成功返回前按记录版本发布（已被更新判决覆盖除外），不能按调用参数推算 Redis 实际截止/TTL；按账号分片 copy-modify-Store，发布锁内不做 IO。`Sync` 每 500ms 分批复核活动、墓碑和本地键，观察到缺失用批读代际排序，活记录只用自己的代际。`Stats.generation` 是完整成功一轮的**起始**水位，非最后写入版本；无关写入不阻断发布。`run_id` 与 `c3api:health:epoch` 一起区分重启和同进程重置，旧回执不能反向切换世代。
 - **探针只处理当前 epoch 的 `PROBING`**。同一运行期的 OPEN/RETRY_AFTER 经 Redis 确认自然过期即清除，不靠本地墙钟提前放行；**重启丢失**的键才按原截止保留，到期由 Sync 转 PROBING，直至观察到新记录或明确清除。`ClearAccount` 即使命中零条也写 30s 账号墓碑；漏掉全部清除证据的旧运行期保留键仍需再次清除。
+  活动 ZSET 缺项本身不能清除仍在的 HASH；同账号、当前完整 epoch 且 `记录代际 < 账号墓碑代际 ≤ 全局代际` 才能覆盖它。写入时视其为缺失；Sync 用整轮证据（含补读），在发布锁外每批最多 100 条复核并删除仍未入索引且五字段未变的记录，不截断总数。
   选主前和拨号前都要核对发布视图的完整 epoch（`run_id` + token），在途写回仍走 Lua CAS。旧 epoch 的保留键不探测、不放行。
   选号门要求 `EffectiveState == StateReady`。任何同步写面都不得直接创建 PROBING：
   探针环是**可选组件**（可能没 `Start`、`rendezvous` 没选到本实例、`permit` 饥饿、或返回
