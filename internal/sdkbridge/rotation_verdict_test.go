@@ -23,7 +23,9 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	codexsdk "github.com/is7Qin/codex-sdk"
 	"github.com/stretchr/testify/require"
@@ -95,11 +97,9 @@ func (r *verdictRig) invalCalls() int {
 // refreshFatal 一次"刷新被拒"终态（SDK 分类后的类型，errors.As 可命中）。
 func refreshFatal() error { return &codexsdk.RefreshOAuthError{Code: "invalid_grant"} }
 
-// report 走生产入口（reportCredentialEvent），evict=false（与 FatalPrepared 的帧
-// 路径同参数；判死链自身的 evict 语义另行覆盖）。
 func (r *verdictRig) report(fatal error) {
 	e := r.entry
-	r.codex.reportCredentialEvent(e, e.srcRev.Load(), e.failureEpoch.Load(), fatal, true)
+	r.codex.reportCredentialEvent(e, e.srcRev.Load(), e.failureEpoch.Load(), fatal)
 }
 
 // TestFatalVerdictAdoptsSupersededCredential V7 主判据：DB 三值任一异于本地 ⇒
@@ -229,6 +229,113 @@ func TestFatalVerdictCheckingStateDropsEvent(t *testing.T) {
 	require.Empty(t, r.failures.snapshot(), "非 owner 不上报")
 	require.Equal(t, credentialVerdictChecking, r.entry.rotationVerdict.Load(),
 		"非 owner 不得改写裁决位（否则会把 owner 的 DB 读结果覆盖掉）")
+}
+
+// 两个请求共用条目。第一个在读库时，第二个必须直接返回，不能让裁决者误以为条目已被替换。
+func TestFatalVerdictConcurrentFatalPrepared(t *testing.T) {
+	cred := oauthCredWithRev(7, "at-fixture", "rt-fixture", 1)
+	current := *cred
+	current.IdentityRevision, current.FailureEpoch = 2, 3 // 复用时抬 K/E，首请求仍须上报冻结的 1/1。
+	changed := current
+	changed.OAuthToken = "different"
+	for _, tc := range []struct {
+		name       string
+		persisted  *domain.AccountCredential
+		readErr    error
+		superseded bool
+		replace    bool
+	}{
+		{name: "current", persisted: &current},
+		{name: "read_error", readErr: errors.New("test-only read failure")},
+		{name: "missing"},
+		{name: "superseded", persisted: &changed, superseded: true},
+		{name: "replacement", persisted: &current, replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			var reads atomic.Int32
+			read := func(ctx context.Context, _ int64) (*domain.AccountCredential, error) {
+				if reads.Add(1) == 1 {
+					close(entered)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return tc.persisted, tc.readErr
+			}
+			reports := make(chan CredentialFailure, 2)
+			invalidated := make(chan int64, 2)
+			a := NewCodex(func(ev CredentialFailure) { reports <- ev }, testEgressPool(nil), nil, RotationDeps{
+				ReadPersistedCredential: read,
+				InvalidateSnapshot:      func(id int64) { invalidated <- id },
+			})
+			first, err := a.Prepare(cred)
+			require.NoError(t, err)
+			second, err := a.Prepare(&current)
+			require.NoError(t, err)
+			e := first.entry
+			require.Same(t, e, second.entry)
+
+			fatal := &codexsdk.AuthPermanentlyRevokedError{Code: "token_invalidated"}
+			start := func(p Prepared) <-chan struct{} {
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					a.FatalPrepared(p, fatal)
+				}()
+				return done
+			}
+			wait := func(done <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("等待判死事件超时")
+				}
+			}
+			ownerDone := start(first)
+			wait(entered)
+			wait(start(second))
+			require.True(t, a.clients.isCurrent(e), "非 owner 不得在读库期间摘除条目")
+			require.Equal(t, credentialVerdictChecking, e.rotationVerdict.Load())
+			require.False(t, e.reported.Load())
+			require.Empty(t, reports)
+			require.Empty(t, invalidated)
+
+			var replacement Prepared
+			if tc.replace {
+				replacement, err = a.Prepare(oauthCredWithRev(7, "at-new", "rt-new", 3))
+				require.NoError(t, err)
+				require.NotSame(t, e, replacement.entry)
+			}
+			release()
+			wait(ownerDone)
+			require.EqualValues(t, 1, reads.Load())
+			require.Same(t, replacement.entry, a.clients.Get(7), "只摘来源条目，保留真正的替换条目")
+			if tc.superseded {
+				require.Equal(t, credentialVerdictSuperseded, e.rotationVerdict.Load())
+				require.False(t, e.reported.Load())
+				require.Empty(t, reports)
+				require.Len(t, invalidated, 1)
+				require.Equal(t, int64(7), <-invalidated)
+				return
+			}
+			require.Equal(t, credentialVerdictTerminal, e.rotationVerdict.Load())
+			require.Empty(t, invalidated)
+			if tc.replace {
+				require.Empty(t, reports)
+				require.False(t, replacement.entry.reported.Load())
+				require.Equal(t, credentialVerdictUnknown, replacement.entry.rotationVerdict.Load())
+				return
+			}
+			require.Len(t, reports, 1)
+			require.Equal(t, CredentialFailure{AccountID: 7, SourceRevision: 1, SourceFailureEpoch: 1, Cause: fatal}, <-reports)
+		})
+	}
 }
 
 // TestFatalVerdictIgnoresNonRefreshTerminals 只有刷新/鉴权终态类错误才裁决：

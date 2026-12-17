@@ -175,8 +175,8 @@ func TestReportCredentialEventWarnOnlyOnCASWinner(t *testing.T) {
 	a, e, path := newGeneric400WarnCodex(t, 31, new(time.Now().Add(time.Hour)))
 	fatal := platformGenericFatal(true)
 
-	a.reportCredentialEvent(e, 1, 1, fatal, false)
-	a.reportCredentialEvent(e, 1, 1, fatal, false) // CAS 败者：判死 WARN 不再打
+	a.reportCredentialEvent(e, 1, 1, fatal)
+	a.reportCredentialEvent(e, 1, 1, fatal) // CAS 败者：判死 WARN 不再打
 
 	var platform []map[string]any
 	for _, rec := range parseWarnLines(t, readEpochLog(t, path)) {

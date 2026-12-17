@@ -960,12 +960,10 @@ type usageFlight struct {
 // 那一代（换代立即允许补拉一次）；拉取期间 K 前进 ⇒ 结果丢弃并返回
 // ErrUsageStale（见函数内注释）。
 //
-// 错误分类**纯判定零副作用**（gate Major 3——不复用 translateError：其 fatal
-// 分支 reportFatal → evictIfCurrent 删 entry，冷却随 entry 消失）：IsFatal（fatal 五类
-// 穿透信封链——SDK 说凭据死才是凭据死，鉴权面真相唯一来源）→ ErrAuthExpired；
-// 其余（*HTTPError/网络/RefreshError，含非致命 401——无判死标记的拒绝属上游
-// 面，不从状态码反推鉴权结论）保守归 ErrUpstream。usage 是查询面不是会话面——凭据失效
-// 由会话路径上报（防循环），entry 恒保留（fatal 后后续调用仍命中冷却）。
+// 错误分类**纯判定零副作用**（gate Major 3）：IsFatal（穿透信封链，判据归 SDK）
+// → ErrAuthExpired；其余（*HTTPError/网络/RefreshError，含非致命 401）保守归
+// ErrUpstream。这里不走 translateError 补报；SDK 自身的判死回调仍可经
+// reportCredentialEvent 摘除条目，冷却随条目消失。
 //
 // **错误面的形状**（消费方判定依据，见文件上方「usage 错误面」）：分类结果 =
 // `fmt.Errorf("%w: %w", &codexproto.Error{Kind, Err}, 旧哨兵)`。用 errors.As 取
@@ -1435,9 +1433,9 @@ func (a *Codex) buildAuth(cred *domain.AccountCredential, e *codexEntry) (codexs
 	// 句柄**冻结**的 K（请求可能被旧出口/旧配置污染，那条保护不能丢）。
 	if cred.PATKey != "" {
 		return codexsdk.PAT(cred.PATKey,
-			// 统一回调装配（与 OAuth 同源）：SDK 判死（PAT 401 致命体分类）→
-			// reportFatal 上报禁用（双源去重单次）
-			codexsdk.WithPATOnAuthFatal(func(fatal error) { a.reportFatal(e, e.srcRev.Load(), e.failureEpoch.Load(), fatal) }),
+			codexsdk.WithPATOnAuthFatal(func(fatal error) {
+				a.reportCredentialEvent(e, e.srcRev.Load(), e.failureEpoch.Load(), fatal)
+			}),
 			// 账号标识（DB 显式值——SDK 不派生；空 = 不发头，向后兼容）
 			codexsdk.WithPATAccountID(cred.CodexAccountID),
 		), nil
@@ -1449,9 +1447,9 @@ func (a *Codex) buildAuth(cred *domain.AccountCredential, e *codexEntry) (codexs
 	// 旧值；rotateWriteback 读槽，绝不传 nil 清列。
 	e.expiresAt.Store(cred.OAuthExpiresAt)
 	opts := []codexsdk.OAuthOption{
-		// 统一回调装配（§3）：SDK 判死（RT 判死码 / token 端点 401 / 账号
-		// 禁用 / AT 401 判死 / 回调连续失败）→ 双源去重单次上报
-		codexsdk.WithOnAuthFatal(func(fatal error) { a.reportFatal(e, e.srcRev.Load(), e.failureEpoch.Load(), fatal) }),
+		codexsdk.WithOnAuthFatal(func(fatal error) {
+			a.reportCredentialEvent(e, e.srcRev.Load(), e.failureEpoch.Load(), fatal)
+		}),
 		codexsdk.WithOnTokenRotated(func(at, rt string) { a.rotateWriteback(e, at, rt) }),
 	}
 	if atUsable(cred) {
@@ -1600,33 +1598,13 @@ func CredOwner(cred *domain.AccountCredential) [16]byte {
 	return out
 }
 
-// reportCredentialEvent 单条**凭据版本**事件的上报与资源回收（fatal / WS 判死帧
-// 共用）：CAS 去重 —— 同一条目的同一 fatal 只上报一次（回调路径与 errors.As 路径
-// 双源去重）。
+// reportCredentialEvent 统一处理 SDK 判死回调、errors.As 补报和显式判死帧。
+// 回调传条目当前 (K, E)，请求级证据传准备时冻结的 (K, E)。isCurrent 只能识别
+// 条目替换；同签名复用或管理面写入尚未被观测时，仍靠来源 (K, E) 做持久化围栏。
 //
-// 关键约束（§3.3b-2）：事件在产生时绑定了**来源条目**与**来源 K**。两道门：
-//  1. 本地门 `isCurrent(e)`（表锁内指针比较）——条目已被换掉 ⇒ 这条事件属于旧
-//     版本，不发账号级动作也不回收资源；
-//  2. 持久化门：上报携带 `SourceRevision = srcRev` 与 `SourceFailureEpoch = failureEpoch`
-//     （来源 (K, E)，由调用方按句柄/构造版本传入），由 failure 链以它们作 CAS guard。第 1 道门挡不住
-//     "管理面已换凭据、还没有任何请求重建条目"这段窗口——指针仍是旧的，只有 K 才能
-//     揭穿；而"同签名身份写入把条目 K 抬到更大"的窗口里，指针也仍是旧的，所以 K
-//     只能来自事件自己的来源，**不能回读条目当前值**。
-//
-// 资源回收用 evictIfCurrent（锁内比较指针），同样是"只在仍是当前版本时生效"。
-//
-// **丢弃留痕**（B3）：CAS 去重败者（`dropped_duplicate`）与来源条目已被换掉
-// （`dropped_entry_superseded`）都会让这条判决**静默消失**——两条各留一条限频 Warn，
-// 控制流/返回值不变。
-//
-// 账号级禁用与单凭据撤销是两种事件：本函数处理后者（且只在来源版本仍当前时升级
-// 为账号级动作）；整账号不可用走 reportConfigFailure（同样带来源版本）。
-//
-// **刷新终态前的陈旧凭据采纳（§N4）**：在多源去重 CAS **之前**先做一次每条目一次的
-// DB 裁决（`decideCredentialVerdict`）。判为"已被别的实例换代"时本函数直接返回：
-// 不调 failure（不判死）、不消耗 `reported`（那条去重位留给真正的终止事件）、
-// 只摘掉本地过期条目并失效快照——下一次请求按库里新凭据重建。
-func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev, failureEpoch int64, fatal error, evict bool) {
+// 只有 reported CAS 胜者负责上报后摘除来源条目；已换代的凭据由裁决者直接摘除，
+// 不消耗 reported。败者不得在调用处摘条目，否则读库中的胜者会误判条目已被替换。
+func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev, failureEpoch int64, fatal error) {
 	if e == nil || fatal == nil {
 		return
 	}
@@ -1650,9 +1628,7 @@ func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev, failureEpoch int64,
 	} else if a.failure != nil {
 		a.failure(CredentialFailure{AccountID: e.accountID, SourceRevision: srcRev, SourceFailureEpoch: failureEpoch, Cause: fatal})
 	}
-	if evict {
-		a.clients.evictIfCurrent(e)
-	}
+	a.clients.evictIfCurrent(e)
 }
 
 // decideCredentialVerdict 是刷新终态的**每条目一次**陈旧凭据裁决（§N4）。
@@ -1812,49 +1788,10 @@ func (a *Codex) reportConfigFailure(cred *domain.AccountCredential, fatal error)
 	a.clients.invalidateOlder(cred.AccountID, cred.IdentityRevision)
 }
 
-// reportFatal fatal 统一上报（双源去重核心）：rotationAuth 路径同一 fatal 既
-// 触发 WithOnAuthFatal 又随返回错误 errors.As 命中——**以回调为准去重、单次
-// 上报**（CAS 胜者上报；败者并发调用/errors.As 补报路径跳过）。上报后失效
-// 剔除（联动——账号已判死，缓存条目随弃，管理面恢复后重建）。
-//
-// srcRev 是这一 fatal 的**来源 K**，两条路径的取法不同（这是刻意的）：
-//   - SDK 判死回调（凭据自身的证据）取**条目当前** K——见 buildAuth；
-//   - errors.As 补报（请求级证据）取**请求句柄冻结**的 K（`Prepared.srcRev` 或凭据
-//     快照的版本），请求可能被旧出口/旧配置污染，不得升格成新身份的判决。
-//
-// failureEpoch 的取法**与之同构**（B2）：条目级回调读 `e.failureEpoch.Load()`，
-// 请求级证据读 `Prepared.failureEpoch`（准备时冻结）。形参因此仍是 int64——本函数
-// 只接受"已经取好的快照值"，不自己决定读哪一份。
-func (a *Codex) reportFatal(e *codexEntry, srcRev, failureEpoch int64, fatal error) {
-	a.reportCredentialEvent(e, srcRev, failureEpoch, fatal, true)
-}
-
-// FatalPrepared 显式终止 + 单次上报（§3——WS 业务判死事件帧接线，relay 解析
-// 帧后调用；唯一跨边界点）：
-//   - 来源版本门：只对**本连接 Prepare 得到的条目**生效。条目已被替换（管理面换
-//     凭据）⇒ 这条帧属于旧凭据，直接 no-op——旧连接的错误不得毒化新凭据的 Auth。
-//   - 上报走 reportCredentialEvent(e, p.srcRev, p.failureEpoch, fatal, false)：来源 (K, E)
-//     来自**这个句柄**（准备时冻结），与 errors.As 路径共享 CAS 双源去重。
-//   - **判据拆成两句**：**是否毒化**看"有没有请求观测到新代"（`e.srcRev`）；
-//     **是否保留条目不看它**——两条分支都摘条目。
-//   - `e.srcRev.Load() == p.srcRev`（观测上同代）：毒化 `e.auth` + 上报。毒化是在飞
-//     请求的快速失败面，只保留给这一档。
-//   - 不相等（条目已被同签名身份写入抬到更新的代）：**不毒化**共享 Auth（毒化它是
-//     条目级动作，旧代证据毒化它会让新身份带着旧判决跑），照常以 `p.srcRev` 上报。
-//   - 为什么"观测同代"不足以保留条目：`e.srcRev` 是**被请求观测到**的 K，不是库里
-//     当前的 K——它只在同签名 Prepare 命中复用且 K 更大时才抬升。管理面把库里的 K
-//     推进之后若没有请求 Prepare，旧句柄看到的仍是旧值，于是陈旧证据会走"同代"档：
-//     毒化 + 上报 + 围栏按 K 不等拒（CAS 已消费、毒化态落不了库）⇒ 条目若留着就是
-//     永久黑洞（poisoned=true、failed_at=nil、evicted=false），账号在库里一直"启用"。
-//     判决被拒后**没有第二次机会**：唯一的第二次机会来自条目重建（下一条请求按库里
-//     当前 K 重建、重新得出结论并上报）。所以无论哪一档都摘条目。
-//   - 代价（有意接受）：不再"毒化态保留"——毒化过的条目会被摘掉，同凭据的下一条
-//     请求重建一份新 Auth 再判一次。用一次重建换"不留黑洞"。
-//   - 为什么不能"两边都改用条目当前 K"：这条证据是**某一次请求**产生的（可能来自旧
-//     出口/旧配置的伪 401），按当前 K 上报就会把旧判决升格成新身份的事实（B1 倒退）。
-//     K 必须来自 `p.srcRev`，只在**是否毒化**上参考观测到的代际。
-//
-// 空句柄（未 Prepare / 未装配）→ no-op：没有来源版本就没有可施加的事件。
+// FatalPrepared 处理请求的显式判死帧。只在观测到的 K 与句柄相同时毒化共享 Auth，
+// 让同代在飞请求快速失败；跨代的旧证据不能毒化新身份。两者都按句柄冻结的 (K, E)
+// 上报，由事件胜者摘除来源条目。观测同代不保证库里同代，存储围栏拒绝后仍须让
+// 下一次请求重建条目，不能留下已毒化且再也无法上报的 Auth。
 func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 	e := p.entry
 	if e == nil || fatal == nil {
@@ -1867,20 +1804,10 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 			p.srcRev, p.failureEpoch, warnReasonEntrySuperseded)
 		return
 	}
-	// 跨代证据：照常以**请求自己的** K 上报（存储围栏会把它判成陈旧，fail-closed），
-	// 但**不毒化**共享 Auth——它是条目级动作，只属于当前那一代。随后摘掉这条条目，
-	// 让下一条请求按当前代重建并重新得出结论。
-	if e.srcRev.Load() != p.srcRev {
-		a.reportCredentialEvent(e, p.srcRev, p.failureEpoch, fatal, false)
-		a.clients.evictIfCurrent(e)
-		return
+	if e.srcRev.Load() == p.srcRev {
+		e.auth.Fatal(fatal)
 	}
-	// 观测同代：毒化这条共享 Auth（在飞请求快速失败），上报后**同样摘条目**——
-	// "观测同代"证明不了"库里同代"，留着毒化态就是一个判决落不了库、又没人会再判的
-	// 黑洞（见函数注释）。
-	e.auth.Fatal(fatal)
-	a.reportCredentialEvent(e, p.srcRev, p.failureEpoch, fatal, false)
-	a.clients.evictIfCurrent(e)
+	a.reportCredentialEvent(e, p.srcRev, p.failureEpoch, fatal)
 }
 
 // rotateWriteback 轮转回写（§1——SDK OnTokenRotated 回调；在 SDK 单飞内
@@ -2069,9 +1996,7 @@ func (a *Codex) translateError(e *codexEntry, srcRev, failureEpoch int64, err er
 		return fmt.Errorf("%w: %w", domain.ErrUpstreamBackpressure, err)
 	}
 	if f := asFatal(err); f != nil {
-		// 双源去重（与 reportFatal 同语义，直接复用）：
-		// CAS 在回调路径已胜出则此处跳过（单次上报）；PAT/无回调路径此处补报
-		a.reportFatal(e, srcRev, failureEpoch, f)
+		a.reportCredentialEvent(e, srcRev, failureEpoch, f)
 		return err
 	}
 	if he, ok := errors.AsType[*codexsdk.HTTPError](err); ok {

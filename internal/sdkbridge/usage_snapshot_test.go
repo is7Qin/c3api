@@ -403,17 +403,12 @@ func TestCodexUsageSnapshotEntryErrAuthExpired(t *testing.T) {
 	require.ErrorIs(t, err, ErrAuthExpired, "oauth 缺 rt 凭据 → ErrAuthExpired（入口错误分类）")
 }
 
-// TestCodexUsageSnapshotFatalEntryLifecycle fatal 的两件事必须分开钉住（混在一条
-// 用例里会互相掩盖——`FatalPrepared` 改成两档都摘条目之后，旧用例的"毒化态保留"
-// 前提已经不存在）：
+// TestCodexUsageSnapshotFatalEntryLifecycle 分别验证两条判死路径：
 //
 //	① 额度面遇到凭据失效类响应：`classifyUsageErr` 只做纯判定（ErrAuthExpired），
-//	   账号级动作与条目摘除都来自 **SDK 的判死回调**（buildAuth 的
-//	   WithOnAuthFatal → reportFatal → reportCredentialEvent 的 evict 分支），
-//	   不是额度面自己做的。
-//	② FatalPrepared（WS 判死帧）两档都摘条目：条目消失、库存量不变
-//	   （围栏拒，fail-closed）；随后额度面按库里当前 K **重建**条目再拉一次——
-//	   第二次机会只能来自重建。
+//	   SDK 判死回调（WithOnAuthFatal → reportCredentialEvent）上报并摘除来源条目。
+//	② FatalPrepared 提交判死帧后，纵使存储围栏拒绝，事件胜者仍摘除来源条目；
+//	   随后额度面按库里当前 K 重建条目再拉一次。
 func TestCodexUsageSnapshotFatalEntryLifecycle(t *testing.T) {
 	// ① 额度面的凭据失效面。
 	t.Run("usage_face_fatal_401", func(t *testing.T) {
@@ -434,10 +429,7 @@ func TestCodexUsageSnapshotFatalEntryLifecycle(t *testing.T) {
 		require.Equal(t, []int64{1}, store.gotExpect, "回调带条目当前 K（不是凭据快照以外的值）")
 		require.NotNil(t, store.acct.FailedAt, "判死回调是账号级的：库里落禁用")
 
-		// 条目也被**同一条回调**摘掉（reportFatal 的 evict=true）。实测确认：额度面
-		// 走不通"零副作用"——摘除站点唯一，就在 reportCredentialEvent 的 evict 分支，
-		// 触发者是 SDK 的 notifyAuthFatal，不是 classifyUsageErr。
-		require.Nil(t, a.clients.Get(1), "摘除来自判死回调（SDK notifyAuthFatal → reportFatal）")
+		require.Nil(t, a.clients.Get(1), "SDK 判死回调经 reportCredentialEvent 摘除来源条目")
 
 		// 分类层是纯函数：再喂同一 fatal 走一遍分类，不产生任何状态变化。
 		require.ErrorIs(t, classifyUsageErr(&codexsdk.AuthPermanentlyRevokedError{Code: "token_invalidated"}),
@@ -453,7 +445,7 @@ func TestCodexUsageSnapshotFatalEntryLifecycle(t *testing.T) {
 		require.Equal(t, 2, c.callsN(), "条目已摘 ⇒ 冷却态随之消失，下一次调用重新打上游")
 	})
 
-	// ② FatalPrepared 的摘除语义 + 额度面重建。
+	// ② 显式判死事件的胜者摘除条目，额度面重建。
 	t.Run("fatal_prepared_evicts_then_rebuild", func(t *testing.T) {
 		srv, c := newUsageUpstream(t, codexUpstreamStep{status: 200, body: usageOKBody})
 		store := &configRevisionStore{acct: newCodexAccountForRetry(1, 1)}
@@ -478,7 +470,7 @@ func TestCodexUsageSnapshotFatalEntryLifecycle(t *testing.T) {
 		// 毒化面留在那一版 Auth 上（在飞请求快速失败），但条目不再被路由到。
 		_, aerr := poisoned.Authorization(ctx)
 		require.Error(t, aerr, "同代档毒化它自己那一版 Auth")
-		require.Nil(t, a.clients.Get(1), "FatalPrepared 两档都摘条目（毒化态不独占账号）")
+		require.Nil(t, a.clients.Get(1), "存储围栏拒绝后，事件胜者仍须摘除已毒化的来源条目")
 
 		// 第二次机会：额度面按库里当前 K 重建条目、重新拉一次上游（不再命中毒化态）。
 		snap, err := a.GetUsageSnapshot(ctx, oauthCredWithRev(1, "at-ok", "rt-ok", 2))

@@ -137,15 +137,15 @@ func TestCredentialFailureDroppedWarns(t *testing.T) {
 		// ③ codex.go：同一条目的同一 fatal 已上报 ⇒ CAS 去重败者。
 		a, path := newDropWarnCodex(t)
 		e := dropWarnEntry(41)
-		a.reportCredentialEvent(e, 2, 3, fatal, false)
-		a.reportCredentialEvent(e, 2, 3, fatal, false) // 败者：dropped_duplicate
+		a.reportCredentialEvent(e, 2, 3, fatal)
+		a.reportCredentialEvent(e, 2, 3, fatal) // 败者：dropped_duplicate
 		requireDroppedWarn(t, path, 41, 2, 3, "dropped_duplicate")
 	})
 
 	t.Run("report_credential_event_superseded", func(t *testing.T) {
 		// ④ codex.go：来源条目已不是当前条目（表里没有它）⇒ 不发账号级动作。
 		a, path := newDropWarnCodex(t)
-		a.reportCredentialEvent(dropWarnEntry(42), 4, 5, fatal, false)
+		a.reportCredentialEvent(dropWarnEntry(42), 4, 5, fatal)
 		requireDroppedWarn(t, path, 42, 4, 5, "dropped_entry_superseded")
 		require.Empty(t, droppedWarnsForReason(t, path, "dropped_duplicate"), "胜者分支不得报重复")
 	})

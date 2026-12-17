@@ -150,7 +150,9 @@
     全同 ⇒ 置 3 走现有判死链；读失败/缺失 ⇒ 置 3 + reason `credential_verdict_unavailable`
     （fail-closed）。`ReadPersistedCredential == nil` ⇒ 不触碰裁决位（旧行为）。
     并发约束：state=1 的 owner 用 `defer` 兜底推进到 2/3，**不得**留下永久 1（那会让
-    该条目此后所有 fatal 被静默丢弃 = fail-open）。
+    该条目此后所有 fatal 被静默丢弃 = fail-open）。SDK 回调、错误补报和 `FatalPrepared`
+    共用 `reportCredentialEvent`：只有上报胜者或采纳换代的裁决者能摘除来源条目。
+    败者直接返回，不能在裁决者读库期间抢先摘除，导致唯一一次上报被 `isCurrent` 拒绝。
 - **失效链的两个可选当面**（`failure.go` / `warngate.go`）：
   - `FailureDeps.Invalidator AccountInvalidator`：K 陈旧或 `FailAccountCAS` 命中 0 行时
     **先失效调度快照再上抛** `ErrStaleFailureRevision`，让下一轮选号读到库里的真值；
@@ -344,7 +346,7 @@
   - **条目复用单调抬 E（B2，用户裁决）**：`codexEntry.failureEpoch` 改 `atomic.Int64`；
     `ClientTable.Entry` 同签名复用时在抬 `srcRev` 之旁按 `>` 抬 E；Auth 回调（`codex.go`
     的两条 `WithOnAuthFatal`/`WithPATOnAuthFatal`、`siwc_cred.go` 的一条）读
-    `e.failureEpoch.Load()`——**条目当前**值，`reportFatal` 形参仍是 `int64`，
+    `e.failureEpoch.Load()`——**条目当前**值，`reportCredentialEvent` 形参仍是 `int64`，
     请求级传 `Prepared.failureEpoch` 冻结值。`siwc_cred_test.go` 的条目字面量因此改为
     原子初始化（`newSIWCEntry`）。
   - **WarnGate + 丢弃留痕（B3）**：新增 `warngate.go`（`WarnGate` + drop reason 常量

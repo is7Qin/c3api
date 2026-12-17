@@ -167,7 +167,7 @@ func TestClientTableRaisesFailureEpochOnReuse(t *testing.T) {
 			"条目当前 E 已是 2 —— 请求级证据若回读它就会变成 2（本用例的鉴别前提）")
 
 		// 请求级 fatal：`translateDialError` 是 `Prepared` 句柄（冻结 K/E）的翻译面
-		// （非 `*DialError` 的 fatal 走 translateError → reportFatal）。
+		// （非 `*DialError` 的 fatal 走 translateError → reportCredentialEvent）。
 		//
 		// 为什么直接调这一层而不是驱动一条真实 Dial：本用例喂的是**刷新派生**的 fatal，
 		// SDK 在把它交回调用方之前**已经**先触发 Auth 判死回调（`refreshWithRetry` →
