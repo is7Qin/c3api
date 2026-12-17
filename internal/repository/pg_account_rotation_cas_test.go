@@ -41,6 +41,27 @@ func rotationWrite(accountID, k int64, expectedAT, at, rt string, expiresAt *tim
 	}
 }
 
+// currentAccessToken 读库中那一版 AT（nil 列按 "" 投影，与调度器 `derefString` 的
+// nil→"" 口径一致）。轮转写面只剩 K + 旧 AT 双围栏的 CAS 之后，任何调用点都必须先
+// 持有"产生这次轮转的那一版 AT"，测试也不例外。
+func currentAccessToken(t *testing.T, repos *repository.Repository, accountID int64) string {
+	t.Helper()
+	ext, err := repos.AccountExts.GetAccountExt(context.Background(), accountID)
+	require.NoError(t, err)
+	if ext.CodexOAuthToken == nil {
+		return ""
+	}
+	return *ext.CodexOAuthToken
+}
+
+// rotateFromCurrent 以库里当前 AT 为 CAS 谓词做一次轮转回写。生产调用方拿的是租借
+// 快照里的旧 AT，测试没有快照，故先读一次再写——语义相同：谓词永远是"我这一版凭据"。
+func rotateFromCurrent(t *testing.T, repos *repository.Repository, accountID, k int64, at, rt string, expiresAt *time.Time) {
+	t.Helper()
+	require.NoError(t, repos.AccountExts.WriteOAuthRotationCAS(context.Background(),
+		rotationWrite(accountID, k, currentAccessToken(t, repos, accountID), at, rt, expiresAt)))
+}
+
 // TestWriteOAuthRotationCAS V5 主判据：成功 / 陈旧凭据 / 同 AT 无害重复 / K 变化 /
 // NULL AT legacy 行 / 行缺失。
 func TestWriteOAuthRotationCAS(t *testing.T) {

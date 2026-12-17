@@ -364,13 +364,14 @@
 ## 最近变更
 
 - 2026-12（`credential-rotation-propagation`，spec §N3）：
-  - **轮转回写有了两个入口，一个实现**：`AccountExtRepo.WriteOAuthRotationCAS(ctx,
-    domain.RotationWrite)` 是数据面（K + **旧 AT** 双围栏，`COALESCE(codex_oauth_token,'')`
+  - **轮转回写只有一个入口**：`AccountExtRepo.WriteOAuthRotationCAS(ctx,
+    domain.RotationWrite)`（K + **旧 AT** 双围栏，`COALESCE(codex_oauth_token,'')`
     与调度器 `derefString` 的 nil→"" 投影逐字对齐；0 行回读
-    `GetOwnedAccountCredential` 区分身份陈旧/凭据陈旧）；`WriteOAuthRotation` 保留旧
-    签名的**无 AT 围栏**入口，只服务 `service.AccountExtStore` 门面与既有测试，新调用点
-    禁止使用。两者共用 `writeOAuthRotation`，差别只有一枚谓词。`write_surface_gate_test`
-    的 `AccountExtRepo` 方法面登记已同步（两个名字都在）。
+    `GetOwnedAccountCredential` 区分身份陈旧/凭据陈旧）。结构性收口时删掉了**不带旧 AT
+    谓词**的历史变体、以及 `Repository` 与 `service.AccountExtStore` 上的门面转发——
+    轮转写面不再有第二条更宽的门可走；`write_surface_gate_test.go` 的 `AccountExtRepo`
+    方法面只登记这一个名字，`TestWritePATKeyRemoved` 的"必须保持删除"名单钉住那条旧
+    签名不复活。私有实现层也一并删除：CAS 方法自身就是唯一实现。
   - **新哨兵 `storeerr.ErrStaleCredential`**（`%w: stale oauth credential`，`ErrConflict`
     派生）+ 本包同值别名 `repository.ErrStaleCredential`（登记在
     `storeerr_alias_gate_test.go` 的名字表、canonical 形状表与文案/`errors.Is` 链）。

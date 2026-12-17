@@ -62,7 +62,7 @@
   材料在 `codex_identity.siwc` 子树，格式政策只有 Responses 两种（`domain.allowedFormats`）。
 - `oauthColumns` 只回答「凭据存在哪组列」，**不**回答「能不能刷新/怎么轮转写回」。同键
   重导都走 `AdminReimportAccountExtCAS`：codex-oauth 只写三列，SIWC 还要与 `siwc` 子树
-  同源替换。SDK 刷新仍走 `WriteOAuthRotation`，与重导无关。
+  同源替换。SDK 刷新仍走 `WriteOAuthRotationCAS`（K + 旧 AT 双围栏），与重导无关。
 
 ## 最近变更
 

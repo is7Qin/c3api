@@ -13,6 +13,26 @@ import (
 	"github.com/is7qin/c3api/internal/repository"
 )
 
+// rotateFromCurrentPG 以库中当前 AT 为 CAS 谓词回写一次轮转：轮转写面只剩 K + 旧 AT
+// 双围栏的 `WriteOAuthRotationCAS`，任何调用点都必须先持有"产生这次轮转的那一版 AT"
+// （生产调用方拿的是租借快照里的旧 AT，测试没有快照，故先读一次再写）。
+func rotateFromCurrentPG(t *testing.T, repos *repository.Repository, accountID, k int64, at, rt string) {
+	t.Helper()
+	ext, err := repos.AccountExts.GetAccountExt(context.Background(), accountID)
+	require.NoError(t, err)
+	oldAT := ""
+	if ext.CodexOAuthToken != nil {
+		oldAT = *ext.CodexOAuthToken
+	}
+	require.NoError(t, repos.AccountExts.WriteOAuthRotationCAS(context.Background(), domain.RotationWrite{
+		AccountID:                accountID,
+		ExpectedIdentityRevision: k,
+		ExpectedAccessToken:      oldAT,
+		AccessToken:              at,
+		RefreshToken:             rt,
+	}))
+}
+
 // TestServiceImportFencing verifies admin re-import increments revision exactly once.
 func TestServiceImportFencing(t *testing.T) {
 	svc, repos := newCodexImportPG(t)
@@ -53,8 +73,8 @@ func TestServiceSDKRefreshNotFenced(t *testing.T) {
 	ext, _ := repos.AccountExts.FindAccountExtByCodexKey(ctx, "sdk@example.com", "sdk-1", credential.TypeCodexOAuth)
 	acc, _ := repos.Accounts.GetAccount(ctx, ext.AccountID)
 	require.Equal(t, int64(1), acc.LifecycleRevision)
-	// SDK rotation via unfenced method
-	require.NoError(t, repos.AccountExts.WriteOAuthRotation(ctx, acc.ID, 1, "tok-sdk", "rt-sdk", nil))
+	// SDK rotation via the single CAS entry (K + 库里当前 AT)；服务门面不再有轮转写方法
+	rotateFromCurrentPG(t, repos, acc.ID, 1, "tok-sdk", "rt-sdk")
 	acc2, _ := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.Equal(t, int64(1), acc2.LifecycleRevision, "SDK refresh must not increment")
 	ext2, _ := repos.AccountExts.FindAccountExtByCodexKey(ctx, "sdk@example.com", "sdk-1", credential.TypeCodexOAuth)
@@ -188,8 +208,8 @@ func TestServiceStaleImportNotUpdate(t *testing.T) {
 	require.Equal(t, int64(2), afterStale.LifecycleRevision, "stale must not increment")
 	ext3, _ := repos.AccountExts.FindAccountExtByCodexKey(ctx, "stale@example.com", "stale-1", credential.TypeCodexOAuth)
 	require.Equal(t, "tok2", *ext3.CodexOAuthToken, "stale must not update ext")
-	// SDK refresh should still update ext without increment
-	require.NoError(t, repos.AccountExts.WriteOAuthRotation(ctx, acc.ID, 2, "tok-sdk2", "rt-sdk2", nil))
+	// SDK refresh should still update ext without increment (CAS: K + 库里当前 AT)
+	rotateFromCurrentPG(t, repos, acc.ID, 2, "tok-sdk2", "rt-sdk2")
 	afterSDK, _ := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.Equal(t, int64(2), afterSDK.LifecycleRevision, "SDK refresh must not increment after admin")
 	extSDK, _ := repos.AccountExts.FindAccountExtByCodexKey(ctx, "stale@example.com", "stale-1", credential.TypeCodexOAuth)

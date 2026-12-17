@@ -78,8 +78,9 @@ type AccountCredential struct {
 // 语义（与仓储实现的谓词逐字对应）：
 //   - 谓词 = `account_id = AccountID AND identity_revision = ExpectedIdentityRevision
 //     AND COALESCE(codex_oauth_token,”) = ExpectedAccessToken`（ExpectedAccessToken
-//     为空串时谓词退化为"AT 为空或 NULL"，即 legacy 行也算命中；legacy 无围栏入口
-//     见 AccountExtRepo.WriteOAuthRotation）；
+//     为空串时谓词退化为"AT 为空或 NULL"，即 legacy 行也算命中）；落库面只有
+//     `AccountExtRepo.WriteOAuthRotationCAS` 这一个入口，**没有**不带旧 AT 谓词的
+//     变体可以给它喂空期望值以外的语义；
 //   - 命中 0 行 ⇒ 回读一次凭据区分 `ErrStaleIdentityRevision`（K 已被管理面推进）
 //     与 `storeerr.ErrStaleCredential`（同身份 AT 已被别的实例轮转）——两者都是**陈旧
 //     事件**，调用方丢弃即可，不得禁用账号；

@@ -77,7 +77,7 @@ func siwcSDKCredential(cred *domain.AccountCredential) (codexsdk.SIWCCredential,
 // **expiry 槽**：构造期先以 `cred.OAuthExpiresAt` 初始化条目槽，expiry 回调再在每次
 // 轮转时覆盖它。槽是 `atomic.Pointer[time.Time]`（见 codexEntry），因此
 // rotateWriteback 与 SDK 回调并发安全；**绝不**在回写时传 nil 去清列——
-// `WriteOAuthRotation` 的 nil 语义是 `ClearCodexOauthExpiresAt()`，而探测面把本地
+// `WriteOAuthRotationCAS` 的 nil 语义是 `ClearCodexOauthExpiresAt()`，而探测面把本地
 // 过期列当唯一过期判据，清列等于让账号立刻被判定过期。
 func (a *Codex) buildSIWCAuth(cred *domain.AccountCredential, e *codexEntry) (codexsdk.Auth, error) {
 	// 构造期初始化槽（必须在可能失败的映射之前：账号级凭据的旧过期时刻是"回写保旧"

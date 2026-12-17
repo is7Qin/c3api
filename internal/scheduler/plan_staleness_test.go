@@ -34,7 +34,7 @@ func oauthRotationFixture(t *testing.T, token, refresh string) (*Scheduler, *mem
 	return s, m, route
 }
 
-// rotateTokenKNeutral 模拟 SDK 自动刷新的落库语义（WriteOAuthRotation）：只写
+// rotateTokenKNeutral 模拟 SDK 自动刷新的落库语义（WriteOAuthRotationCAS）：只写
 // account_ext 行的令牌三元组，不触 accounts 行，K（IdentityRevision）不变。
 // 重载读到的是全新 Ext 对象（DB 行重映射）：整体替换 Ext 指针，旧对象保持
 // 不动——旧快照叶的不可变性正依赖这一点。

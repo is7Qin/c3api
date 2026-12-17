@@ -76,7 +76,6 @@ var repositoryAccountSurface = []string{
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",
-	"WriteOAuthRotation",
 }
 
 // allowedRepositoryAccountWrites 是门面上账号域写方法的显式允许集。
@@ -97,7 +96,6 @@ var allowedRepositoryAccountWrites = []string{
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",
-	"WriteOAuthRotation",
 }
 
 // allowedRepositoryAccountReads 是门面上账号域读方法的显式允许集。
@@ -343,19 +341,20 @@ func TestRepositoryAccountWriteSurface(t *testing.T) {
 // TestWritePATKeyRemoved 重导只允许一个带围栏的命令，禁止把复活和写凭据拆开。
 func TestWritePATKeyRemoved(t *testing.T) {
 	files := parseGoFiles(t, repoPackageDir(t))
-	for _, name := range []string{"WritePATKey", "AdminWriteOAuthRotationCAS", "AdminWritePATKeyCAS", "UndeleteAccountCAS"} {
+	// WriteOAuthRotation 也是**必须保持删除**的名字：它是收口前那条不带旧 AT 谓词的
+	// 更宽写面（多实例并发轮转时后到者会覆盖先到者刚落地的 RT）。轮转写面只允许
+	// 唯一入口 WriteOAuthRotationCAS（K + 旧 AT 双围栏，spec
+	// credential-rotation-propagation §N3）；门面（Repository）与服务接口
+	// （service.AccountExtStore）都不得再暴露任何轮转变体。
+	for _, name := range []string{"WritePATKey", "WriteOAuthRotation", "AdminWriteOAuthRotationCAS", "AdminWritePATKeyCAS", "UndeleteAccountCAS"} {
 		require.False(t, funcDeclExists(files, name), "%s must stay removed", name)
 	}
-	// 轮转写面**恰有两个入口**，且它们共用同一实现（`writeOAuthRotation`），差别只有
-	// 一枚旧 AT 谓词（spec credential-rotation-propagation §N3）：
-	//   - WriteOAuthRotationCAS：数据面（K + 旧 AT 双围栏，`domain.RotationWrite`）；
-	//   - WriteOAuthRotation：历史签名（仅 K 围栏），服务门面 `AccountExtStore` 与既有
-	//     测试仍在用，新调用点禁止再加。
 	require.Equal(t, []string{
 		"AdminReimportAccountExtCAS", "AdminUpsertAccountExtCAS", "FindAccountExtByCodexKey",
 		"GetAccountExt", "GetOwnedAccountCredential", "GetOwnedAccountExt", "TryInsertAccountExt",
-		"UpsertAccountExt", "WriteOAuthRotation", "WriteOAuthRotationCAS",
-	}, exportedMethodsOnReceiver(files, "AccountExtRepo"))
+		"UpsertAccountExt", "WriteOAuthRotationCAS",
+	}, exportedMethodsOnReceiver(files, "AccountExtRepo"),
+		"轮转回写只有一个入口：K + 旧 AT 双围栏的 CAS")
 }
 
 // TestDownstreamStoreInterfacesNarrowed 断言投给调度器与适配层的持久化接口已

@@ -265,7 +265,8 @@ func TestPGAccountOrdinaryWritesKeepDeleted(t *testing.T) {
 	gone, err := repos.Accounts.GetAccount(ctx, a.ID)
 	require.NoError(t, err)
 	require.NotNil(t, gone.DeletedAt)
-	require.NoError(t, repos.AccountExts.WriteOAuthRotation(ctx, a.ID, gone.IdentityRevision, "sdk-a", "sdk-b", nil))
+	// 轮转回写只锁父行不改 accounts 行（CAS 谓词 = 软删行里那一版 AT）
+	rotateFromCurrent(t, repos, a.ID, gone.IdentityRevision, "sdk-a", "sdk-b", nil)
 	_, err = repos.AccountExts.AdminUpsertAccountExtCAS(ctx, ext, gone.LifecycleRevision)
 	require.NoError(t, err)
 	after, err := repos.Accounts.GetAccount(ctx, a.ID)

@@ -301,6 +301,12 @@
 
 ## 最近变更
 
+- 2026-12（`credential-rotation-propagation` 结构性收口）：`AccountExtStore` 移除轮转写方法
+  （不带旧 AT 谓词的历史签名）——service 侧从来没有生产调用点：SDK 自刷新的落库面由组合根
+  直接投 `repos.AccountExts` 给 `sdkbridge.RotationDeps.Store`，写面只剩仓储的
+  `WriteOAuthRotationCAS`（K + 旧 AT 双围栏）。**行为零变更**，只是少了一条更宽的路；
+  `pg_account_fencing_service_test.go` 的 SDK 刷新用例改为先读当前 AT 再 CAS。
+
 - 2026-12（`subscription-email` E3，续费失败/宽限邮件提醒）：新增邮件模板 purpose
   `subscription_renewal_failed`（`domain.EmailTemplateSubscriptionRenewalFailed`，管理面
   `ListMailTemplates` 的切片 4→5、openapi enum 两处、web 设置页第 **4** 张卡——后端 5 个

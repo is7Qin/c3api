@@ -63,7 +63,7 @@
   **上游 Body 逐字段丢弃**（它会带 code/verifier 等凭据材料）。未知状态字符串 = 错误
   （绝不默认成某个终态）。pending 逐字段显式翻译，不做结构体转换——SDK 加字段时
   漏翻译是编译期可见的。
-- **expiry 槽不许传 nil**：`RotationStore.WriteOAuthRotation` 的 nil 语义是
+- **expiry 槽不许传 nil**：`RotationStore.WriteOAuthRotationCAS` 的 nil 语义是
   `ClearCodexOauthExpiresAt()`，而探测面把本地过期列当唯一过期判据 ⇒ 传 nil = 让账号
   立刻被判过期。槽只在"从未有过过期信息"时才为 nil；
   `storeRotatedExpiry`（零值 = 不覆盖）。
@@ -249,7 +249,9 @@
     `cmd/server` 的现成 dispatcher 链收敛。`group_repo.go` 的探针注释同步改真：
     SDK 轮转**不**推进 C/K，探针看不见轮转，凭据收敛只走 NOTIFY。
   - **回写 CAS 加旧 AT 维**（`WriteOAuthRotationCAS` + `domain.RotationWrite`）与
-    新哨兵 `storeerr.ErrStaleCredential`；仓储保留旧签名的无 AT 围栏入口给服务门面。
+    新哨兵 `storeerr.ErrStaleCredential`；**轮转写面只有一个入口**——收口时删除了不带
+    旧 AT 谓词的历史变体与 `Repository`/`service.AccountExtStore` 门面转发（行为未变，
+    契约面只是少了一条更宽的路）。
   - **AT 换代入重建签名**：`credKey.credentialDigest` ← `domain.AccountCredential.CredentialDigest`
     （调度器 `selection.payloadDigest` 随租借冻结）。
   - **刷新终态陈旧凭据采纳**：每条目一次 DB 裁决（见上方不变量）；新增丢弃 reason

@@ -98,8 +98,8 @@ type Codex struct {
 // spec-proxy-pool §4.6.)
 
 // RotationStore 轮转回写落库面（`repository.AccountExtRepo` 直接满足，装配点传的就是
-// 它；接口化供测试注入与装配侧解耦——注意接口方法名与仓储同名
-// `WriteOAuthRotationCAS`，仓储侧另有一个无 AT 围栏的历史签名入口）。部分更新
+// 它；接口化供测试注入与装配侧解耦——接口方法名与仓储同名 `WriteOAuthRotationCAS`，
+// 仓储侧也只有这一个写入口，没有更宽的变体可以绕行）。部分更新
 // upsert——仅 codex_oauth_token / codex_oauth_refresh_token /
 // codex_oauth_expires_at（expiresAt 为调用方携带的旧值，保旧语义），其余列不动。
 //
@@ -122,12 +122,10 @@ type Codex struct {
 type RotationStore interface {
 	// WriteOAuthRotationCAS 落库一次轮转（值对象 `domain.RotationWrite`）。
 	//
-	// 名字带 CAS 后缀的原因：仓储侧**同时**保留了一个无 AT 围栏的历史入口
-	// `WriteOAuthRotation`（旧签名，服务门面的 `AccountExtStore` 与既有测试仍在用），
-	// Go 里同名方法不能重载，而仓储类型必须能直接满足本接口（装配点传的就是
-	// `*repository.AccountExtRepo`，proxy 的端到端用例同样直接传它）。故数据面入口在
-	// 仓储与接口两侧同名 `WriteOAuthRotationCAS`，语义与 spec credential-rotation-
-	// propagation §N3 的"改值对象 + 旧 AT 围栏"完全一致。
+	// 名字带 CAS 后缀是**语义**（K + 旧 AT 双围栏），不是因为仓储另有一个同名变体：
+	// 轮转写面在仓储与接口两侧都只有这一个名字。Go 不允许同名重载，所以接口与
+	// `*repository.AccountExtRepo` 必须逐字同名——装配点直接传仓库实现（proxy 的
+	// 端到端用例同样直接传它）。
 	WriteOAuthRotationCAS(ctx context.Context, w domain.RotationWrite) error
 }
 
