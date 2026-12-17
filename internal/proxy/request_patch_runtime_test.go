@@ -135,6 +135,7 @@ func TestRequestPatchFailoverRecomputesAPIKey(t *testing.T) {
 //   - 请求不中止、body 裸透传（上游收到 = 既有变换后的原文）；
 //   - 固定文案限频 WARN 恰好一次（按 template_id+format），且不含 path/value/body。
 func TestRequestPatchResidualFailureWarnOnce(t *testing.T) {
+	t.Cleanup(bodyPatchWarnGate.Clear)
 	dir, err := os.MkdirTemp("", "c3api-patch-residual-*")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
@@ -223,6 +224,7 @@ const wantPatchWarnMessage = "request patch body apply failed; forwarding unmodi
 //   - 限频键 = template_id+format：同键 1 分钟内只 1 条，不同 template/format 各自计数；
 //   - nil logger ⇒ nil 回调（probe 侧 nil = 不告警）。
 func TestPatchWarnFuncFixedMessageAndRateLimit(t *testing.T) {
+	t.Cleanup(bodyPatchWarnGate.Clear)
 	logger, out := newPatchWarnLogger(t)
 	warn := PatchWarnFunc(logger)
 	require.NotNil(t, warn, "非 nil logger 必须返回可调用回调")
@@ -261,6 +263,7 @@ func TestPatchWarnFuncFixedMessageAndRateLimit(t *testing.T) {
 // 注入的回调先命中 (template_id, format) 键后，HTTP 面同一键的残余失败必须被
 // **同一张** bodyPatchWarnGate 抑制——否则就是两份实现/两张表。
 func TestPatchWarnFuncSharedGateWithProxyFace(t *testing.T) {
+	t.Cleanup(bodyPatchWarnGate.Clear)
 	const templateID = 990203
 	up, _ := newPatchUpstream(t, http.StatusOK, `{"id":"c1"}`)
 	tpl := customPatchTpl(t, templateID, up.URL, []domain.RequestFormat{domain.FormatOpenAIChat}, "")

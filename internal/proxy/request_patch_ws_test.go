@@ -600,6 +600,7 @@ func TestRequestPatchWSFailoverRecomputesAPIKey(t *testing.T) {
 //   - 握手头装饰与 body 失败相互独立（头照常生效）；
 //   - 固定文案限频 WARN 恰好一次（按 template_id+format），且不含 path/value/body。
 func TestRequestPatchWSResidualFailureWarnOnce(t *testing.T) {
+	t.Cleanup(bodyPatchWarnGate.Clear)
 	dir, err := os.MkdirTemp("", "c3api-patch-ws-residual-*")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })

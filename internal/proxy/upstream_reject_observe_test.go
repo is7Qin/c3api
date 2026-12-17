@@ -36,6 +36,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -157,6 +158,64 @@ func TestUpstreamRejectObserveLogContract(t *testing.T) {
 	require.NoError(t, err)
 	for _, leak := range []string{"secret_marker", "user-private", "patient_id", "p-42"} {
 		require.NotContains(t, string(raw), leak, "WARN 不得打印客户端内容（%s）", leak)
+	}
+}
+
+func TestUpstreamRejectObserveGateConcurrent(t *testing.T) {
+	var gate sync.Map
+	startTime := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	const minute = int64(time.Minute)
+	for i := range 32 {
+		key := upstreamRejectGateKey{templateID: int64(i + 1), format: domain.FormatOpenAIResponses, upCode: "test"}
+		for _, now := range []int64{startTime, startTime + minute} {
+			start := make(chan struct{})
+			var ready, done sync.WaitGroup
+			var wins atomic.Int32
+			ready.Add(24)
+			for range 24 {
+				done.Go(func() {
+					ready.Done()
+					<-start
+					if claimWarn(&gate, key, now, int64(upstreamRejectWarnInterval)) {
+						wins.Add(1)
+					}
+				})
+			}
+			ready.Wait()
+			close(start)
+			done.Wait()
+			require.Equal(t, int32(1), wins.Load(), "template=%d, now=%d", key.templateID, now)
+			require.False(t, claimWarn(&gate, key, now+minute-1, int64(upstreamRejectWarnInterval)))
+		}
+	}
+}
+
+func TestUpstreamRejectObserveWarnSuppressionAllocs(t *testing.T) {
+	var rejects, patches sync.Map
+	reject := upstreamRejectGateKey{templateID: 1, format: domain.FormatOpenAIResponses, upCode: "test"}
+	patch := bodyPatchWarnKey{templateID: 1, format: domain.UpstreamPathResponses}
+	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	require.True(t, claimWarn(&rejects, reject, now, int64(upstreamRejectWarnInterval)))
+	require.True(t, claimWarn(&patches, patch, now, int64(bodyPatchWarnInterval)))
+	require.Zero(t, testing.AllocsPerRun(1000, func() {
+		claimWarn(&rejects, reject, now+1, int64(upstreamRejectWarnInterval))
+		claimWarn(&patches, patch, now+1, int64(bodyPatchWarnInterval))
+	}))
+}
+
+func BenchmarkUpstreamRejectGateSuppressed(b *testing.B) {
+	b.Cleanup(upstreamRejectGate.Clear)
+	upstreamRejectGateAllow(1, domain.FormatOpenAIResponses, "test")
+	for b.Loop() {
+		upstreamRejectGateAllow(1, domain.FormatOpenAIResponses, "test")
+	}
+}
+
+func BenchmarkUpstreamRejectFingerprint(b *testing.B) {
+	body := []byte(`{"type":"message"}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		upstreamRejectFingerprint(body)
 	}
 }
 
@@ -601,6 +660,119 @@ func TestUpstreamRejectObserveFingerprintBounds(t *testing.T) {
 	})
 }
 
+func TestUpstreamRejectObserveNodeBudget(t *testing.T) {
+	// 根 + 5 层容器，最后一个深度 6 的标量恰好是第 n 个节点。
+	for _, n := range []int{19999, 20000, 20001} {
+		t.Run("array/"+strconv.Itoa(n), func(t *testing.T) {
+			body := `{"a":[[[[[` + strings.Repeat(`0,`, n-7) + `0]]]]]}`
+			_, _, _, trunc := upstreamRejectFingerprint([]byte(body))
+			require.Equal(t, n > 20000, trunc)
+		})
+		t.Run("object/"+strconv.Itoa(n), func(t *testing.T) {
+			body := `{"a":{"b":{"c":{"d":{"e":{` + strings.Repeat(`"x":0,`, n-7) + `"type":"item"}}}}}}`
+			_, types, _, trunc := upstreamRejectFingerprint([]byte(body))
+			require.Equal(t, n > 20000, trunc)
+			if trunc {
+				require.Empty(t, types)
+			} else {
+				require.Equal(t, "item=1", types)
+			}
+		})
+	}
+	t.Run("排除子树不挤掉预算内最后一个成员", func(t *testing.T) {
+		body := `{"headers":{"type":"private"},"input":[` + strings.Repeat(`0,`, 19996) + `0],"type":"last"}`
+		top, types, keys, trunc := upstreamRejectFingerprint([]byte(body))
+		require.False(t, trunc)
+		require.Equal(t, "headers,input,type", top)
+		require.Equal(t, "last=1", types)
+		require.Equal(t, "input=1,type=1", keys)
+	})
+	t.Run("内层超预算后不再采集顶层排除容器名", func(t *testing.T) {
+		// 根和 input 各占一个节点；仅用尽预算时，metadata 名仍应可见。
+		for _, tc := range []struct {
+			children int
+			top      string
+			trunc    bool
+		}{
+			{19998, "input,metadata", false},
+			{19999, "input", true},
+		} {
+			body := `{"input":[` + strings.Repeat(`0,`, tc.children-1) + `0],"metadata":{"type":"private"}}`
+			top, types, keys, trunc := upstreamRejectFingerprint([]byte(body))
+			require.Equal(t, tc.trunc, trunc)
+			require.Equal(t, tc.top, top)
+			require.Empty(t, types)
+			require.Equal(t, "input=1", keys)
+		}
+	})
+	t.Run("达到预算后排除容器名仍可见，首个超预算节点起全部停止", func(t *testing.T) {
+		prefix := `{"input":[` + strings.Repeat(`0,`, 19997) + `0],"headers":{"type":"private"}`
+		for _, rest := range []string{"", `,"type":"late","model":0,"metadata":{}`} {
+			top, types, keys, trunc := upstreamRejectFingerprint([]byte(prefix + rest + `}`))
+			require.Equal(t, rest != "", trunc)
+			require.Equal(t, "headers,input", top)
+			require.Empty(t, types)
+			require.Equal(t, "input=1", keys)
+		}
+	})
+}
+
+func TestUpstreamRejectObserveDepthCutKeepsSiblings(t *testing.T) {
+	for _, deep := range []string{
+		`{"b":{"c":{"d":{"e":{"f":{"type":"deep"}}}}}}`,
+		`[[[[[{"type":"deep"}]]]]]`,
+	} {
+		body := `{"a":` + deep + `,"input":[{"type":"later"}],"metadata":{}}`
+		top, types, keys, trunc := upstreamRejectFingerprint([]byte(body))
+		require.True(t, trunc)
+		require.Equal(t, "a,input,metadata", top)
+		require.Equal(t, "later=1", types)
+		require.Contains(t, keys, "type=1")
+	}
+}
+
+func TestUpstreamRejectObserveTopKeyClipping(t *testing.T) {
+	for _, tc := range []struct{ prefix, want string }{
+		{`"bad-name":0,`, "input"},
+		{`"schema":{},"properties":{},"headers":{},"arguments":{},"z":0,"y":0,"x":0,"w":0,"v":0,"u":0,"t":0,"s":0,"r":0,"q":0,"p":0,"o":0,`,
+			"arguments,headers,o,p,properties,q,r,s,schema,t,u,v,w,x,y,z"},
+	} {
+		top, types, keys, trunc := upstreamRejectFingerprint([]byte(`{` + tc.prefix + `"input":[{"type":"item"}]}`))
+		require.True(t, trunc)
+		require.Equal(t, tc.want, top, "取前 16 个合法键，再排序")
+		require.Equal(t, "item=1", types)
+		require.Contains(t, keys, "input=1")
+	}
+}
+
+func TestUpstreamRejectObserveFieldClipping(t *testing.T) {
+	// 各字段独立到达 300 / 301 字符：9 × 29 + 末项 30 / 31 + 9 个逗号。
+	for _, n := range []int{300, 301} {
+		var top, types, keys []string
+		for i := range 10 {
+			width := 21
+			if i == 9 {
+				width = 22 + (n - 300)
+			}
+			prefix := strings.Repeat(string(rune('a'+i)), width)
+			top = append(top, `"`+prefix+`metadata":0`) // 只进顶层键
+			types = append(types, `{"type":"`+prefix+`_value"}`)
+			keys = append(keys, `"`+prefix+`_field":0`)
+		}
+		for _, tc := range []struct{ field, body string }{
+			{"top", `{` + strings.Join(top, ",") + `}`},
+			{"types", `{"input":[` + strings.Join(types, ",") + `]}`},
+			{"keys", `{` + strings.Join(keys, ",") + `}`},
+		} {
+			t.Run(tc.field+"/"+strconv.Itoa(n), func(t *testing.T) {
+				top, types, keys, trunc := upstreamRejectFingerprint([]byte(tc.body))
+				require.Len(t, map[string]string{"top": top, "types": types, "keys": keys}[tc.field], 300)
+				require.Equal(t, n > 300, trunc)
+			})
+		}
+	}
+}
+
 // TestUpstreamRejectObserveTriggerPredicate 触发判据：只 4xx、且两侧体都非空。
 func TestUpstreamRejectObserveTriggerPredicate(t *testing.T) {
 	resetUpstreamRejectGate()
@@ -626,15 +798,16 @@ func TestUpstreamRejectObserveLanes(t *testing.T) {
 	t.Run("① responses 直连", func(t *testing.T) {
 		resetUpstreamRejectGate()
 		fx := newRejectWarnFixture(t)
-		// 上游 20ms 延时：在 **httptest handler 里**停（模拟上游耗时，不是被测代码
-		// 里的睡眠；同 `attempt_log_test.go` 的 `scriptedChatUpstreamDelayed`），
-		// 用来让 `attempt_logs.latency_ms` 可断言——否则只能断言 `>= 0`，量纲永远
-		// 绿。
+		// 模拟可取消的上游耗时，让 attempt_logs.latency_ms 的量纲可断言。
 		const upstreamLatency = 20 * time.Millisecond
 		const upstreamBody = `{"error":{"code":"lane_responses","message":"lane one rejected",` +
 			`"param":"input","type":"invalid_request_error"}}`
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			time.Sleep(upstreamLatency) // 允许：httptest handler（模拟上游耗时），不是被测代码
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(upstreamLatency):
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(upstreamBody))

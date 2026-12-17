@@ -209,6 +209,16 @@ func PatchWarnFunc(log *logx.Logger) func(templateID int64, format domain.Upstre
 	}
 }
 
+// claimWarn 原子领取单键的 WARN 窗口；先 Load，抑制路径不为写表装箱分配。
+func claimWarn[K comparable](gate *sync.Map, key K, now, interval int64) bool {
+	last, ok := gate.Load(key)
+	if !ok {
+		_, loaded := gate.LoadOrStore(key, now)
+		return !loaded
+	}
+	return now-last.(int64) >= interval && gate.CompareAndSwap(key, last, now)
+}
+
 // emitBodyPatchWarn 是限频 WARN 的**唯一实现**（HTTP/WS 的 warnBodyPatchFailure 与
 // 注入 probe 的 PatchWarnFunc 都落到这里）：固定文案 + template_id/format 两个
 // 结构化字段，绝不打印 path/value/body。
@@ -217,13 +227,9 @@ func emitBodyPatchWarn(log *logx.Logger, templateID int64, format domain.Upstrea
 		return
 	}
 	k := bodyPatchWarnKey{templateID: templateID, format: format}
-	now := time.Now().UnixNano()
-	if last, ok := bodyPatchWarnGate.Load(k); ok {
-		if now-last.(int64) < int64(bodyPatchWarnInterval) {
-			return
-		}
+	if !claimWarn(&bodyPatchWarnGate, k, time.Now().UnixNano(), int64(bodyPatchWarnInterval)) {
+		return
 	}
-	bodyPatchWarnGate.Store(k, now)
 	log.Warn(bodyPatchWarnMessage,
 		logx.Int64("template_id", templateID),
 		logx.String("format", string(format)))

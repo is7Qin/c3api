@@ -221,14 +221,7 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 // upstreamRejectGateAllow 限频门（唯一实现）：同键 1 分钟内只放行一次。
 func upstreamRejectGateAllow(templateID int64, format domain.RequestFormat, upCode string) bool {
 	k := upstreamRejectGateKey{templateID: templateID, format: format, upCode: upCode}
-	now := time.Now().UnixNano()
-	if last, ok := upstreamRejectGate.Load(k); ok {
-		if now-last.(int64) < int64(upstreamRejectWarnInterval) {
-			return false
-		}
-	}
-	upstreamRejectGate.Store(k, now)
-	return true
+	return claimWarn(&upstreamRejectGate, k, time.Now().UnixNano(), int64(upstreamRejectWarnInterval))
 }
 
 // upstreamRejectCode 取上游拒绝码：`error.code` → `detail.code`（首个非空）。
@@ -350,114 +343,83 @@ func upstreamRejectFingerprint(body []byte) (topKeys, typeHist, keyHist string, 
 		return "", "", "", false
 	}
 	scan := upstreamRejectScan{
+		topKeys:  make([]string, 0, upstreamRejectTopKeysLimit),
 		typeHits: make(map[string]int, 8),
 		keyHits:  make(map[string]int, 8),
+		nodes:    1, // 根对象
 	}
 	scan.walk(root, 0)
 
-	keys := make([]string, 0, upstreamRejectTopKeysLimit+1)
-	root.ForEach(func(k, _ gjson.Result) bool {
-		keys = append(keys, k.Str)
-		return true
-	})
-	topKeys, topTrunc := upstreamRejectTopKeys(keys)
+	sort.Strings(scan.topKeys)
+	topKeys, topTrunc := upstreamRejectShapeField(strings.Join(scan.topKeys, ","), scan.topClipped)
 	typeHist, typeTrunc := upstreamRejectHistogram(scan.typeHits, upstreamRejectTypeDistinctMax)
 	keyHist, keyTrunc := upstreamRejectHistogram(scan.keyHits, upstreamRejectKeyDistinctMax)
-	return topKeys, typeHist, keyHist, truncated || scan.trunc || topTrunc || typeTrunc || keyTrunc
+	return topKeys, typeHist, keyHist, scan.overBudget || scan.depthClipped || topTrunc || typeTrunc || keyTrunc
 }
 
 // upstreamRejectScan 一次有界结构遍历的状态。depth 是**当前值**的嵌套深度
 // （根对象 = 0）：成员名与 type 值都在「成员」层级判定，故成员深度 = depth+1。
 type upstreamRejectScan struct {
-	typeHits map[string]int
-	keyHits  map[string]int
-	nodes    int
-	trunc    bool
+	topKeys      []string
+	typeHits     map[string]int
+	keyHits      map[string]int
+	nodes        int
+	topClipped   bool
+	depthClipped bool
+	overBudget   bool
 }
 
-// walk 有界遍历：深度 ≤6 采 `type` 成员字符串值、深度 ≤3 采成员名；
-// 节点上限 20000。深度上限处**停止下探**，且只有被跳过的值仍是容器
-// （对象/数组——里面还有不可观测的成员名与 `type` 值）才置 `trunc`：标量叶在
-// 上限处没有可观测内容，不虚报截断。对象成员与数组元素两条路径**同一条判据**
-// （见两个分支的注释）。
-//
-// 客户端自定义键容器（见 `upstreamRejectNameExcluded`）的元素**整棵不下探**：
-// 既不占节点/深度预算，也不置 `trunc`——那里是客户端内容面，既不该进日志，也不该
-// 用它的体量把真正要观测的协议键挤出预算（一个带 2 万成员 `metadata` 的请求不得
-// 让 `input[].type` 消失）。
+// walk 只下探已计入预算的容器。对象成员和数组元素（含深度 6 的标量叶）
+// 共用准入判据。深度上限只剪当前分支；首个超预算节点才停止整个遍历。
 func (s *upstreamRejectScan) walk(v gjson.Result, depth int) {
-	if s.trunc {
+	object := v.IsObject()
+	if !object && !v.IsArray() {
 		return
 	}
-	s.nodes++
-	if s.nodes > upstreamRejectNodeMax {
-		s.trunc = true
+	if depth >= upstreamRejectTypeDepthMax {
+		s.depthClipped = true
 		return
 	}
-	switch {
-	case v.IsObject():
-		v.ForEach(func(k, val gjson.Result) bool {
-			if s.trunc {
-				return false
+	memberDepth := depth + 1
+	v.ForEach(func(k, val gjson.Result) bool {
+		name := k.Str
+		excluded := object && upstreamRejectNameExcluded(name)
+		if !excluded && s.nodes >= upstreamRejectNodeMax {
+			s.overBudget = true
+			return false
+		}
+		validKey := object && memberDepth <= upstreamRejectKeyDepthMax && isKeyName(name)
+		if depth == 0 {
+			// 顶层保留 metadata 等协议容器名；只收前 16 个合法键，不影响直方图。
+			if i := len(s.topKeys); validKey && i < cap(s.topKeys) {
+				// 在预分配容量内扩展；这里用 append 会让底层数组和两个直方图逃逸到堆。
+				s.topKeys = s.topKeys[:i+1]
+				s.topKeys[i] = name
+			} else {
+				s.topClipped = true
 			}
-			name := k.Str // 对象迭代时 key.Str 是成员名
-			if upstreamRejectNameExcluded(name) {
-				return true // 客户端内容容器：整棵子树不进观测面
-			}
-			memberDepth := depth + 1
-			if memberDepth <= upstreamRejectKeyDepthMax && isKeyName(name) {
-				s.keyHits[name]++
-			}
-			if memberDepth <= upstreamRejectTypeDepthMax &&
-				name == "type" && val.Type == gjson.String && isLowerTypeName(val.Str) {
-				s.typeHits[val.Str]++
-			}
-			if memberDepth < upstreamRejectTypeDepthMax {
-				s.walk(val, memberDepth)
-			} else if val.IsObject() || val.IsArray() {
-				// 深度上限：更深的成员名/type 值不可观测 ⇒ 显式回传截断。
-				s.trunc = true
-			}
-			return !s.trunc
-		})
-	case v.IsArray():
-		v.ForEach(func(_, val gjson.Result) bool {
-			// 数组分支的深度上限：元素落在 depth+1，与对象分支的**同一条判据**
-			// （对象分支只在 memberDepth < 上限时下探）。用 `>=` 而不是 `>`：
-			// 元素在 depth+1 == 上限时不可再下探，否则数组会比对象多探一层
-			// （`{"a":[[[[[{"type":"x"}]]]]]}` 的 `type` 会被采到）。**且只在值仍是
-			// 容器时置 `trunc`**——镜像对象分支：标量叶在深度上限处没有不可观测的
-			// 成员，无条件过报会让「数组套标量」永远显示形状截断。
-			if depth+1 >= upstreamRejectTypeDepthMax {
-				if val.IsObject() || val.IsArray() {
-					s.trunc = true
-				}
-				return !s.trunc
-			}
-			s.walk(val, depth+1)
-			return !s.trunc
-		})
-	}
+		}
+		if excluded {
+			return true // 客户端内容整棵不下探，不占节点/深度预算
+		}
+		s.nodes++
+		if validKey {
+			s.keyHits[name]++
+		}
+		if name == "type" && val.Type == gjson.String && isLowerTypeName(val.Str) {
+			s.typeHits[val.Str]++
+		}
+		s.walk(val, memberDepth)
+		return !s.overBudget
+	})
 }
 
-// upstreamRejectTopKeys 顶层键名集合：排序、≤16、字符集 `[a-zA-Z0-9_]{0,32}`、
-// 截断 300。超出 16 个或丢弃非规范键名 ⇒ 有界截断（`trunc`）。
-func upstreamRejectTopKeys(keys []string) (string, bool) {
-	kept := make([]string, 0, upstreamRejectTopKeysLimit)
-	trunc := false
-	for _, k := range keys {
-		if !isKeyName(k) {
-			trunc = true // 非规范键名（客户端内容/自定义头名）不进日志
-			continue
-		}
-		kept = append(kept, k)
+// 指纹只含 ASCII；恰好 300 字符不算截断。
+func upstreamRejectShapeField(s string, truncated bool) (string, bool) {
+	if len(s) > upstreamRejectFieldMaxLen {
+		return s[:upstreamRejectFieldMaxLen], true
 	}
-	if len(kept) > upstreamRejectTopKeysLimit {
-		kept = kept[:upstreamRejectTopKeysLimit]
-		trunc = true
-	}
-	sort.Strings(kept)
-	return truncateRunes(strings.Join(kept, ","), upstreamRejectFieldMaxLen), trunc
+	return s, truncated
 }
 
 // upstreamRejectHistogram 把命中表格式化成**有界**直方图字符串：
@@ -489,7 +451,6 @@ func upstreamRejectHistogram(hits map[string]int, max int) (string, bool) {
 		}
 		buckets = buckets[:max]
 	}
-	truncated := other > 0
 	if other > 0 {
 		buckets = append(buckets, bucket{name: upstreamRejectOtherBucket, count: other})
 	}
@@ -503,7 +464,7 @@ func upstreamRejectHistogram(hits map[string]int, max int) (string, bool) {
 		b.WriteByte('=')
 		b.WriteString(strconv.Itoa(bk.count))
 	}
-	return truncateRunes(b.String(), upstreamRejectFieldMaxLen), truncated
+	return upstreamRejectShapeField(b.String(), other > 0)
 }
 
 // isKeyName 键名字符集 `[a-zA-Z0-9_]{1,32}`（顶层键与成员名共用）。
