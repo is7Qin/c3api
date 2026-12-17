@@ -62,11 +62,12 @@ const (
 
 // Defines values for BalanceLogSource.
 const (
-	AdminAdjust   BalanceLogSource = "admin_adjust"
-	AdminCreate   BalanceLogSource = "admin_create"
-	OrgTransfer   BalanceLogSource = "org_transfer"
-	Redemption    BalanceLogSource = "redemption"
-	SignupDefault BalanceLogSource = "signup_default"
+	AdminAdjust        BalanceLogSource = "admin_adjust"
+	AdminCreate        BalanceLogSource = "admin_create"
+	OrgTransfer        BalanceLogSource = "org_transfer"
+	Redemption         BalanceLogSource = "redemption"
+	SignupDefault      BalanceLogSource = "signup_default"
+	SubscriptionCharge BalanceLogSource = "subscription_charge"
 )
 
 // Defines values for CodexDeviceLoginResultStatus.

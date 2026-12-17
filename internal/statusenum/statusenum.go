@@ -2,7 +2,7 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-// Package statusenum 实体状态枚举的唯一权威定义（active / disabled）。
+// Package statusenum 定义 Ent schema 与领域层共享的实体状态和余额变动来源枚举。
 //
 // 为什么单独一个包：这些值必须有两类消费者，而它们**不能**互相依赖——
 //
@@ -17,7 +17,7 @@
 // 与 `internal/modelmap` / `internal/identityenv` / `internal/codexproto` 同范式。
 //
 // ⚠ 本包**零内部依赖**（只 import stdlib）。加任何 `internal/*` 或 `pkg/*` 之前先问：
-// 这个值还需要知道别的什么吗？不需要，它就是两个字符串。
+// 这些枚举值还需要知道别的什么吗？
 package statusenum
 
 // UserStatus 用户状态。
@@ -115,3 +115,26 @@ const (
 	OrgMembershipStatusActive  OrgMembershipStatus = "active"
 	OrgMembershipStatusRemoved OrgMembershipStatus = "removed"
 )
+
+// BalanceLogSource 永久余额变动来源（balance_logs.source）。
+type BalanceLogSource string
+
+const (
+	BalanceSourceSignupDefault      BalanceLogSource = "signup_default"
+	BalanceSourceAdminCreate        BalanceLogSource = "admin_create"
+	BalanceSourceAdminAdjust        BalanceLogSource = "admin_adjust"
+	BalanceSourceRedemption         BalanceLogSource = "redemption"
+	BalanceSourceOrgTransfer        BalanceLogSource = "org_transfer"
+	BalanceSourceSubscriptionCharge BalanceLogSource = "subscription_charge"
+)
+
+// Valid 报告 s 是否是已知的余额变动来源。
+func (s BalanceLogSource) Valid() bool {
+	switch s {
+	case BalanceSourceSignupDefault, BalanceSourceAdminCreate,
+		BalanceSourceAdminAdjust, BalanceSourceRedemption, BalanceSourceOrgTransfer,
+		BalanceSourceSubscriptionCharge:
+		return true
+	}
+	return false
+}

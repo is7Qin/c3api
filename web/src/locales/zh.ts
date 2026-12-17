@@ -1145,7 +1145,8 @@ export default {
         "admin_create": "管理面创建",
         "admin_adjust": "管理面调整",
         "redemption": "兑换码",
-        "org_transfer": "组织转账"
+        "org_transfer": "组织转账",
+        "subscription_charge": "订阅扣款"
       }
     },
     "new": "新建用户",

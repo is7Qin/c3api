@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/httpface"
@@ -105,6 +107,31 @@ func TestGetUsersIdBalanceLogs(t *testing.T) {
 	// 非法 query 绑定（limit 非整数）→ 400。
 	rec = do(http.MethodGet, "/api/admin/users/"+itoa(u.ID)+"/balance-logs?limit=abc", "admin-tok")
 	require.Equal(t, 400, rec.Code, "非法参数格式 → 400: %s", rec.Body.String())
+}
+
+func TestBalanceLogSourcesMatchOpenAPI(t *testing.T) {
+	raw, err := os.ReadFile("../../openapi/openapi.yaml")
+	require.NoError(t, err)
+	var doc struct {
+		Components struct {
+			Schemas struct {
+				BalanceLogSource struct {
+					Enum []domain.BalanceLogSource `yaml:"enum"`
+				} `yaml:"BalanceLogSource"`
+			} `yaml:"schemas"`
+		} `yaml:"components"`
+	}
+	require.NoError(t, yaml.Unmarshal(raw, &doc))
+	sources := []domain.BalanceLogSource{
+		domain.BalanceSourceSignupDefault, domain.BalanceSourceAdminCreate, domain.BalanceSourceAdminAdjust,
+		domain.BalanceSourceRedemption, domain.BalanceSourceOrgTransfer, domain.BalanceSourceSubscriptionCharge,
+	}
+	require.Equal(t, sources, doc.Components.Schemas.BalanceLogSource.Enum)
+	for _, source := range sources {
+		require.True(t, source.Valid(), "unknown balance source %q", source)
+		api := toAPIBalanceLog(&domain.BalanceLog{Source: source})
+		require.Equal(t, string(source), string(api.Source))
+	}
 }
 
 // TestToAPIBalanceLog 换算：有符号单位 → USD；Source/Note/OperatorID 透传。

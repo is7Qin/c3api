@@ -5693,7 +5693,7 @@ export interface components {
             rows: components["schemas"]["AdminTempBalanceRow"][];
         };
         /** @enum {string} */
-        BalanceLogSource: "signup_default" | "admin_create" | "admin_adjust" | "redemption" | "org_transfer";
+        BalanceLogSource: "signup_default" | "admin_create" | "admin_adjust" | "redemption" | "org_transfer" | "subscription_charge";
         BalanceLog: {
             /** Format: int64 */
             ID: number;

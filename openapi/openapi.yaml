@@ -7098,11 +7098,11 @@ components:
           type: array
           items: { $ref: '#/components/schemas/AdminTempBalanceRow' }
     # --- 余额变动记录（/api/admin/users/{id}/balance-logs） ---
-    # 永久余额的非 usage 变动留痕（注册默认/管理面创建/管理面调整/兑换码）；
+    # 永久余额的非 usage 变动留痕；
     # Amount/BalanceAfter = 单位 ÷1e9 → USD（API 边界换算，内部存储恒单位，1e-9 USD）。
     BalanceLogSource:
       type: string
-      enum: [signup_default, admin_create, admin_adjust, redemption, org_transfer]
+      enum: [signup_default, admin_create, admin_adjust, redemption, org_transfer, subscription_charge]
     BalanceLog:
       type: object
       required: [ID, UserID, Amount, BalanceAfter, Source, OperatorID, CreatedAt]

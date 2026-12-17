@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,16 +24,8 @@ import (
 	"github.com/is7qin/c3api/internal/statusenum"
 )
 
-// 本文件是 U3 的双门禁：status 枚举只允许有一个权威（internal/domain），
-// schema 枚举与 DDL 默认值都只是它的引用方。
-//
-// 为什么需要两道：
-//   - (a) 抓 schema 再写 `"active"`/`"disabled"` 字面量。否则改 domain 常量值
-//     后非 PG 测试全绿，运行期才炸；
-//   - (b) 抓 DDL 默认值漂移。ent 生成物不读 0001_baseline.up.sql，只改 domain
-//     或只改迁移都不会被 (a) 发现。
-//
-// 门禁 (b) 的期望值从 domain 常量现算；本文件不保存第三份值副本。
+// 双门禁：(a) schema 中的状态和余额变动来源必须引用 internal/statusenum 常量；
+// (b) DDL 的状态默认值必须与常量一致，避免只改迁移或只改常量造成漂移。
 
 // gateSchemaDir 返回本包源码目录。
 func gateSchemaDir(t *testing.T) string {
@@ -42,16 +35,15 @@ func gateSchemaDir(t *testing.T) string {
 	return filepath.Dir(file)
 }
 
-// gateForbiddenStatusLiterals 是门禁 (a) 的拼写黑名单：schema 里这些枚举取值
-// 只许经 domain 常量引用。它是“禁止出现的拼写”清单，不是值的权威副本；值等价
-// （DDL 默认值 vs domain 常量）由门禁 (b) 现算比对。
-//
-// 不用“从 domain 取值现算”的黑名单：domain 值一旦改成 enabled 这类词，会与表里
-// 已有的列名（field.Bool("enabled") 等）撞车，现算集合会把无关列名误判为红。
+// 门禁 (a) 只列禁止的拼写，不从常量现算，避免改成 enabled 等值后误伤同名列。
 var gateForbiddenStatusLiterals = []string{"active", "disabled"}
 
-// TestSchemaStatusValuesLiveInDomain 门禁 (a)：internal/ent/schema 的非测试源
-// 不许出现 4 组 status 枚举的取值字面量，枚举值只能来自 domain 常量。
+// 余额变动来源只在 balance_log.go 禁用，避免误伤其他 schema 的 redemption 等值。
+var gateForbiddenBalanceSourceLiterals = []string{
+	"signup_default", "admin_create", "admin_adjust", "redemption", "org_transfer", "subscription_charge",
+}
+
+// TestSchemaStatusValuesLiveInDomain 门禁 (a)：非测试源禁写上述状态和余额变动来源字面量。
 // 命中按 file:line 全量列出（不做首个短路）；注释不算字面量（AST 里注释不是
 // BasicLit），故 management_key.go 的 status 说明注释不触发本门。
 func TestSchemaStatusValuesLiveInDomain(t *testing.T) {
@@ -74,6 +66,7 @@ func TestSchemaStatusValuesLiveInDomain(t *testing.T) {
 		file, err := parser.ParseFile(fset, path, nil, 0)
 		require.NoError(t, err, "parse %s", path)
 		scanned++
+		balanceLog := filepath.Base(path) == "balance_log.go"
 		ast.Inspect(file, func(node ast.Node) bool {
 			literal, ok := node.(*ast.BasicLit)
 			if !ok || literal.Kind != token.STRING {
@@ -83,7 +76,7 @@ func TestSchemaStatusValuesLiveInDomain(t *testing.T) {
 			if err != nil {
 				return true
 			}
-			if _, banned := forbidden[value]; banned {
+			if _, banned := forbidden[value]; banned || (balanceLog && slices.Contains(gateForbiddenBalanceSourceLiterals, value)) {
 				position := fset.Position(literal.Pos())
 				hits = append(hits, fmt.Sprintf("%s:%d", filepath.Base(position.Filename), position.Line))
 			}
@@ -92,7 +85,7 @@ func TestSchemaStatusValuesLiveInDomain(t *testing.T) {
 	}
 	require.NotZero(t, scanned, "gate must parse at least one non-test schema source")
 	sort.Strings(hits)
-	require.Empty(t, hits, "status enum values must come from internal/domain constants; literal copies at %s", strings.Join(hits, ", "))
+	require.Empty(t, hits, "status and balance source values must come from internal/statusenum constants; literal copies at %s", strings.Join(hits, ", "))
 }
 
 // gateStatusDefaultRe 匹配 CREATE TABLE 块内 status 列的默认值。`[^,]*?` 把

@@ -55,6 +55,7 @@ const DYNAMIC_SENTINELS = [
   // pages/users.tsx）。P4 的 `org_transfer` 来源曾漏登记 → 页面上直接显示 key 原文；
   // 这里显式钉住（新增 domain.BalanceLogSource 值必须同步两个语言的叶子 + 本清单）。
   'users.balanceLogs.source.org_transfer',
+  'users.balanceLogs.source.subscription_charge',
   // ops 页 worker stats 的动态 key：新增 worker 计数字段必须同步 ops.stats 叶子，
   // 否则页面显示英文蛇形字段名。P5 新增的 retention 计数（usage_org_group_hourly
   // 分区 DROP）曾漏登记——这里显式钉住（与 P4 org_transfer 同型先例）。

@@ -1145,7 +1145,8 @@ export default {
         "admin_create": "Admin create",
         "admin_adjust": "Admin adjust",
         "redemption": "Redemption",
-        "org_transfer": "Organization transfer"
+        "org_transfer": "Organization transfer",
+        "subscription_charge": "Subscription charge"
       }
     },
     "new": "New user",
