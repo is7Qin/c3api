@@ -62,7 +62,7 @@ func TestHealthClearAccountMustClearRedisNotJustMemory(t *testing.T) {
 	require.Equal(t, StateOPEN, h.EffectiveState(8, "q", testIdentity, 1))
 
 	// —— 天真做法：只清内存视图。Redis 侧记录仍在活动 ZSET 中 ——
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{}))
 	require.NoError(t, h.Sync(ctx))
 	require.Equal(t, StateOPEN, h.EffectiveState(7, "q", testIdentity, 1),
 		"只清内存视图不足以清理：Sync 会按活动 ZSET 把未过期的 OPEN 记录装回视图")

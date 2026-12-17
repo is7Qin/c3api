@@ -26,12 +26,12 @@ func TestRuntimeHealthAccountHealthAggregatesWorstTier(t *testing.T) {
 	retrySoon := HealthKey{AccountID: 7, Quality: "*", Identity: "*", IdentityRevision: 3}
 	probeOther := HealthKey{AccountID: 8, Quality: "*", Identity: "*", IdentityRevision: 1}
 
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{
 		openEarly:  {Key: openEarly, State: StateOPEN, ExpiresAt: base.Add(30 * time.Minute).UnixMilli()},
 		openLate:   {Key: openLate, State: StateOPEN, ExpiresAt: base.Add(90 * time.Minute).UnixMilli()},
 		retrySoon:  {Key: retrySoon, State: StateRetryAfter, ExpiresAt: base.Add(5 * time.Minute).UnixMilli()},
 		probeOther: {Key: probeOther, State: StateProbing, ExpiresAt: base.Add(time.Minute).UnixMilli()},
-	}})
+	}))
 
 	got, ok := h.AccountHealth(7)
 	require.True(t, ok)
@@ -72,9 +72,9 @@ func TestSchedulerAccountHealthForwarding(t *testing.T) {
 	h := NewRuntimeHealth(nil, "self", nil, nil)
 	hk := HealthKey{AccountID: 5, Quality: "*", Identity: "*", IdentityRevision: 1}
 	exp := time.Date(2026, 11, 14, 13, 0, 0, 0, time.UTC)
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{
 		hk: {Key: hk, State: StateRetryAfter, ExpiresAt: exp.UnixMilli()},
-	}})
+	}))
 	s.health = h
 	got, ok := s.AccountHealth(5)
 	require.True(t, ok)

@@ -96,7 +96,7 @@ func TestRed_Blocker2_HealthResolvedMappedModel(t *testing.T) {
 	require.NotEqual(t, domain.QualityClassIDHex(qcResolved), domain.QualityClassIDHex(qcRequested))
 	hkResolved := HealthKey{AccountID: 1, Quality: domain.QualityClassIDHex(qcResolved), IdentityRevision: 1}
 	h := NewRuntimeHealth(nil, "self", nil, nil)
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hkResolved: {Key: hkResolved, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hkResolved: {Key: hkResolved, State: StateOPEN}}))
 	s.health = h
 	view, err := c.Compile(CompilerInputs{Static: s.View().StaticView(), Quality: q, Prices: prices})
 	require.NoError(t, err)
@@ -108,7 +108,7 @@ func TestRed_Blocker2_HealthResolvedMappedModel(t *testing.T) {
 	require.Contains(t, all, int64(1), "resolved-model OPEN health must not exclude post-v5")
 	// Requested-quality OPEN likewise inert.
 	hkRequested := HealthKey{AccountID: 1, Quality: domain.QualityClassIDHex(qcRequested), IdentityRevision: 1}
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hkRequested: {Key: hkRequested, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hkRequested: {Key: hkRequested, State: StateOPEN}}))
 	view2, err := c.Compile(CompilerInputs{Static: s.View().StaticView(), Quality: q, Prices: prices})
 	require.NoError(t, err)
 	rd2, ok := view2.Routes()[rr]
@@ -146,7 +146,7 @@ func TestRed_Blocker3_UnrelatedQualityNotExclude(t *testing.T) {
 	// inclusion holds with or without the live entry.
 	hkOther := HealthKey{AccountID: 1, Quality: domain.QualityClassIDHex(qcM2), IdentityRevision: 1}
 	h := NewRuntimeHealth(nil, "self", nil, nil)
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hkOther: {Key: hkOther, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hkOther: {Key: hkOther, State: StateOPEN}}))
 	s.health = h
 	view, err := c.Compile(CompilerInputs{Static: s.View().StaticView(), Quality: q, Prices: prices})
 	require.NoError(t, err)

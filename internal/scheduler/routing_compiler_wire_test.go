@@ -453,7 +453,7 @@ func TestRoutingCompilerWireHealthLatchExclusion(t *testing.T) {
 	// Account 2 OPEN via live RuntimeHealth view; account 3 latched.
 	h := NewRuntimeHealth(nil, "self", nil, nil)
 	hk := compilerHealthKeyFor(accs[1], domain.FormatOpenAIChat, "m")
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}))
 	s.health = h
 	require.True(t, s.TryLatch(accs[2].ID, compilerLatchKeyFor(accs[2]).Fingerprint, accs[2].IdentityRevision))
 
@@ -487,7 +487,7 @@ func TestRoutingCompilerWireResolvedModelQualityIdentity(t *testing.T) {
 	qcResolved, _ := domain.QualityClassID(callerKindForFormat(domain.FormatOpenAIChat), domain.FormatOpenAIChat, "resolved", op)
 	h := NewRuntimeHealth(nil, "self", nil, nil)
 	hk := HealthKey{AccountID: 1, Quality: domain.QualityClassIDHex(qcResolved), IdentityRevision: 1}
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}))
 	s.health = h
 
 	s.compileOnce()
