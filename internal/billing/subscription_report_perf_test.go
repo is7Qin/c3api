@@ -351,7 +351,7 @@ func seedSubscriptionReportScale(t *testing.T, pool *pgxpool.Pool) {
 		anchor, subReportScaleDays, price, subReportScaleCyclesPer)
 	require.NoError(t, err)
 
-	// ⑤ 订单（10 万张 paid 订阅单，`created_at` 铺满 365 天 ⇒ 现金流 365 个日桶）。
+	// ⑤ 订单（10 万张 paid 订阅单，`paid_at` 铺满 365 天 ⇒ 现金流 365 个日桶）。
 	//    日偏移取 `g % 365 + 1`：窗口是半开 `[from, to)`，落在 `to` 当天的单不计入，
 	//    夹具必须全部落在 `[from, to)` 内（否则计数断言与计时不在同一数据量上）。
 	_, err = pool.Exec(ctx, `

@@ -1124,9 +1124,25 @@ func TestPatchSubscriptionTerms_PG(t *testing.T) {
 		}
 		require.Equal(t, want.UTC(), next.UTC(),
 			"B_{n+1} 之后按新条款 advance（anchor_day 钳制，不迭代 started_at）")
-		_ = cycle
 		return nil
 	}))
+
+	// 另一订阅保持原条款：本期同价同周期，MRR 仍须合并；无未收口周期时才整组回退。
+	peer := pgSubUserRow(t, repos, "peer@example.com", 0)
+	pgSweepDueSubscription(t, repos, peer, plan, domain.SubscriptionSourcePurchase, false, 0, sub.PeriodEnd, 0)
+	facts, err := repos.SubscriptionReportFacts(ctx, sub.PeriodStart, sub.PeriodEnd)
+	require.NoError(t, err)
+	require.Equal(t, []repository.SubscriptionReportMRRRow{
+		{PlanID: plan.ID, Name: plan.Name, PeriodKind: domain.PeriodKindDays, PeriodCount: 30, Price: 100, Active: 2},
+	}, facts.MRR)
+	_, err = repos.SetCycleSettled(ctx, cycle.ID, domain.SubscriptionCloseReasonExpire, 1_000)
+	require.NoError(t, err)
+	facts, err = repos.SubscriptionReportFacts(ctx, sub.PeriodStart, sub.PeriodEnd)
+	require.NoError(t, err)
+	require.Equal(t, []repository.SubscriptionReportMRRRow{
+		{PlanID: plan.ID, Name: plan.Name, PeriodKind: domain.PeriodKindDays, PeriodCount: 30, Price: 100, Active: 1},
+		{PlanID: plan.ID, Name: plan.Name, PeriodKind: domain.PeriodKindMonths, PeriodCount: 3, Price: 5_000, Active: 1},
+	}, facts.MRR)
 }
 
 // TestRevokeSubscription_PG S7：吊销 = 收口 + 零化授信 + canceled；不扣余额。
@@ -1317,6 +1333,52 @@ func TestChangeSubscriptionUpgrade_PG(t *testing.T) {
 		_, err := svc.ChangeSubscription(ctx, sub.ID, newPlan.ID, 0)
 		require.ErrorIs(t, err, ErrDowngradeNotAllowed, "newRate <= oldRate 是降级判据")
 	})
+}
+
+func TestSubscriptionReportUpgradeSegments_PG(t *testing.T) {
+	ctx := t.Context()
+	svc, repos := pgSubSvc(t)
+	u := pgSubUserRow(t, repos, "segments@example.com", 5_000)
+	base := pgSubPlanRow(t, repos, "base", domain.PeriodKindDays, 30, 100, 1_000)
+	end := svc.subscriptionNow().Truncate(time.Microsecond).AddDate(0, 0, 20)
+	sub := pgSweepDueSubscription(t, repos, u, base, domain.SubscriptionSourcePurchase, false, 0, end, 300)
+	read := func() []repository.SubscriptionReportCloseReasonRow {
+		t.Helper()
+		// 窗口含期末，不含实际操作时间。
+		facts, err := repos.SubscriptionReportFacts(ctx, end, end.AddDate(0, 0, 1))
+		require.NoError(t, err)
+		return facts.CloseReasons
+	}
+	change := func(segment int, target *domain.SubscriptionPlan) *domain.SubscriptionCycle {
+		t.Helper()
+		_, err := svc.ChangeSubscription(ctx, sub.ID, target.ID, 0)
+		require.NoError(t, err)
+		cycle, err := repos.GetCycle(ctx, sub.ID, 0, segment)
+		require.NoError(t, err)
+		return cycle
+	}
+
+	first := change(1, pgSubPlanRow(t, repos, "first", domain.PeriodKindDays, 30, 500, 2_000))
+	upgrade := repository.SubscriptionReportCloseReasonRow{
+		Reason: "upgrade", Unused: 300, CreditDiscount: first.CreditDiscount,
+		Charged: first.ChargedAmount, Granted: first.GrantedAmount,
+	}
+	require.Equal(t, []repository.SubscriptionReportCloseReasonRow{upgrade}, read())
+
+	second := change(2, pgSubPlanRow(t, repos, "second", domain.PeriodKindDays, 30, 1_000, 4_000))
+	upgrade.Unused += first.GrantedAmount // 首次升级后没有消费；未用额大于本次折抵。
+	upgrade.CreditDiscount += second.CreditDiscount
+	upgrade.Charged += second.ChargedAmount
+	upgrade.Granted += second.GrantedAmount
+	require.Equal(t, []repository.SubscriptionReportCloseReasonRow{upgrade}, read())
+
+	_, err := svc.RevokeSubscription(ctx, sub.ID, 0)
+	require.NoError(t, err)
+	require.Equal(t, []repository.SubscriptionReportCloseReasonRow{
+		{Reason: "revoke", Unused: second.GrantedAmount, CreditDiscount: second.CreditDiscount,
+			Charged: second.ChargedAmount, Granted: second.GrantedAmount},
+		upgrade,
+	}, read(), "后继段收口不改写先前两次升级的金额")
 }
 
 // TestChangeSubscriptionInsufficientBalance_PG 余额不足 ⇒ 400 且**整事务回滚**。

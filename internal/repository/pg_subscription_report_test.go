@@ -126,21 +126,76 @@ func subReportCycle(t *testing.T, repos *Repository, sub *domain.Subscription, p
 // subReportOrder 直插一张订阅订单（`kind`/`subscription_id` 是 raw 列，ent 写不进去；
 // 报表只读这些列，所以用 raw SQL 造夹具是**测量对象本身**，不是绕过被测代码）。
 func subReportOrder(t *testing.T, pool *pgxpool.Pool, outTradeNo string, userID int64,
-	credit int64, at time.Time, status, kind string, subID *int64,
+	credit int64, paidAt time.Time, status, kind string, subID *int64,
 ) {
 	t.Helper()
 	_, err := pool.Exec(context.Background(), `
 		INSERT INTO public.orders
 			(out_trade_no, user_id, provider, account_key, status, credit_milli, pay_minor,
 			 currency, rate_micro, pay_type, created_at, paid_at, expires_at, kind, subscription_id)
-		VALUES ($1, $2, 'epay', 'acc', $3, $4, 1, 'CNY', 1000000, 'alipay', $5, $5, $6, $7, $8)`,
-		outTradeNo, userID, status, credit, at.UTC(), at.UTC().Add(time.Hour), kind, subID)
+		VALUES ($1, $2, 'epay', 'acc', $3, $4, 1, 'CNY', 1000000, 'alipay', $5, $6, $7, $8, $9)`,
+		outTradeNo, userID, status, credit, paidAt.Add(-time.Minute), paidAt, paidAt.Add(time.Hour), kind, subID)
 	require.NoError(t, err)
+}
+
+func TestPGSubscriptionReportPaymentWindows(t *testing.T) {
+	ctx := t.Context()
+	repos, pool := subReportDB(t)
+	plan := subReportPlan(t, repos, "cash", 100)
+	sub := subReportSub(t, repos, subReportUser(t, repos, "cash@example.com"), plan,
+		domain.SubscriptionStatusActive, plan.Price, subReportFrom, subReportTo)
+	// 两单都在付款前一天的 23:59 创建；恰于 UTC 零点付款，只进右侧窗口。
+	from, to := subReportFrom, subReportFrom.AddDate(0, 0, 1)
+	subReportOrder(t, pool, "from", sub.UserID, 11, from, "paid", "subscription", &sub.ID)
+	subReportOrder(t, pool, "to", sub.UserID, 22, to, "paid", "subscription", &sub.ID)
+	subReportOrder(t, pool, "pending", sub.UserID, 33, from, "pending", "subscription", &sub.ID)
+	subReportOrder(t, pool, "topup", sub.UserID, 44, from, "paid", "topup", nil)
+	subReportOrder(t, pool, "undated", sub.UserID, 55, to, "paid", "subscription", &sub.ID)
+	_, err := pool.Exec(ctx, `UPDATE public.orders SET paid_at = NULL WHERE out_trade_no = 'undated'`)
+	require.NoError(t, err)
+
+	before, err := repos.SubscriptionReportFacts(ctx, from.AddDate(0, 0, -1), from)
+	require.NoError(t, err)
+	require.Empty(t, before.CashFlow)
+	day, err := repos.SubscriptionReportFacts(ctx, from, to)
+	require.NoError(t, err)
+	require.Equal(t, []SubscriptionReportCashFlowDay{{Day: "2026-11-01", Amount: 11}}, day.CashFlow)
+	next, err := repos.SubscriptionReportFacts(ctx, to, to.AddDate(0, 0, 1))
+	require.NoError(t, err)
+	require.Equal(t, []SubscriptionReportCashFlowDay{{Day: "2026-11-02", Amount: 22}}, next.CashFlow)
+}
+
+func TestPGSubscriptionReportMissingUpgradeSegment(t *testing.T) {
+	ctx := t.Context()
+	repos, pool := subReportDB(t)
+	plan := subReportPlan(t, repos, "gap", 100)
+	sub := subReportSub(t, repos, subReportUser(t, repos, "gap@example.com"), plan,
+		domain.SubscriptionStatusActive, plan.Price, subReportFrom, subReportTo)
+	other := subReportSub(t, repos, subReportUser(t, repos, "other@example.com"), plan,
+		domain.SubscriptionStatusActive, plan.Price, subReportFrom, subReportTo)
+	// 缺 (sub,0,1)：同槽隔段、同订阅异槽、异订阅同槽都不能借用。最大段号也没有后继。
+	_, err := pool.Exec(ctx, `INSERT INTO public.subscription_cycles
+		(subscription_id, cycle_index, segment, plan_id, period_kind, period_count, price, allowance,
+		 period_start, period_end, unused_amount, settled_at, close_reason, credit_discount, charged_amount, granted_amount)
+		VALUES
+		($1, 0, 0,          $3, 'days', 30, 100, 1000, $4, $5, 31, $5, 'upgrade', 10, 20, 100),
+		($1, 0, 2,          $3, 'days', 30, 100, 1000, $4, $5, 42, $5, 'expire',  11, 21, 101),
+		($1, 1, 2147483647, $3, 'days', 30, 100, 1000, $4, $5, 70, $5, 'upgrade', 12, 22, 102),
+		($1, 2, 1,          $3, 'days', 30, 100, 1000, $4, $5,  0, NULL, NULL,    13, 23, 103),
+		($2, 0, 1,          $3, 'days', 30, 100, 1000, $4, $5,  0, NULL, NULL,    14, 24, 104)`,
+		sub.ID, other.ID, plan.ID, subReportFrom.AddDate(0, 0, -30), subReportFrom)
+	require.NoError(t, err)
+	facts, err := repos.SubscriptionReportFacts(ctx, subReportFrom, subReportTo)
+	require.NoError(t, err)
+	require.Equal(t, []SubscriptionReportCloseReasonRow{
+		{Reason: "expire", Unused: 42, CreditDiscount: 11, Charged: 21, Granted: 101},
+		{Reason: "upgrade", Unused: 101},
+	}, facts.CloseReasons)
 }
 
 // TestPGSubscriptionReportFacts 七段只读事实的**真库**口径（F1）：
 //
-//   - 现金流：只算 `kind='subscription' AND status='paid'`，按 `created_at` 的 UTC 日桶；
+//   - 现金流：只算 `kind='subscription' AND status='paid'`，按 `paid_at` 的 UTC 日桶；
 //   - MRR：`active/grace` 优先取未收口周期价、无未收口周期回退订阅价；pending 不计；
 //   - 套餐分布：`period_end ∈ [from,to)`（含未收口周期）；
 //   - 授信使用率：**只统计已收口周期**（未收口周期的 unused 恒 0，计入会假报 100%）；
@@ -152,9 +207,9 @@ func TestPGSubscriptionReportFacts(t *testing.T) {
 	ctx := context.Background()
 	const u = domain.MoneyUnitsPerUSD
 
-	// 套餐：A（在期订阅多）、B（日周期/升级）、D（软删，只验名称可读）。
+	// 套餐：A（在期订阅多）、B（升级目标）、D（软删，只验名称可读）。
 	planA := subReportPlan(t, repos, "plan-A", 10*u)
-	planB := subReportPlan(t, repos, "plan-B", 5*u)
+	planB := subReportPlan(t, repos, "plan-B", 100*u)
 	planD := subReportPlan(t, repos, "plan-D", 7*u)
 	require.NoError(t, repos.SoftDeletePlan(ctx, planD.ID))
 
@@ -162,7 +217,7 @@ func TestPGSubscriptionReportFacts(t *testing.T) {
 	actA := subReportSub(t, repos, subReportUser(t, repos, "a@example.com"), planA,
 		domain.SubscriptionStatusActive, 10*u, subReportFrom.AddDate(0, 0, -40), subReportFrom.AddDate(0, 0, 20))
 	graceB := subReportSub(t, repos, subReportUser(t, repos, "b@example.com"), planB,
-		domain.SubscriptionStatusGrace, 5*u, subReportFrom.AddDate(0, 0, -1), subReportFrom.AddDate(0, 0, 5))
+		domain.SubscriptionStatusGrace, planB.Price, subReportFrom.AddDate(0, 0, -3), subReportFrom.AddDate(0, 0, 27))
 	noOpen := subReportSub(t, repos, subReportUser(t, repos, "c@example.com"), planA,
 		domain.SubscriptionStatusActive, 10*u, subReportFrom.AddDate(0, 0, -60), subReportFrom.AddDate(0, 0, -30))
 	_ = subReportSub(t, repos, subReportUser(t, repos, "d@example.com"), planA,
@@ -177,8 +232,8 @@ func TestPGSubscriptionReportFacts(t *testing.T) {
 	// 周期行：
 	//   c1 计划 A：已收口（expire，unused 20u）——使用率与收口原因都计；
 	//   c2 计划 A：未收口（period_end 在窗口内）——分布计、使用率**不**计；
-	//   c3 计划 B：升级段（granted 60u / discount 40u / charged 50u，收口 unused 30u）；
-	//   c4 计划 A：revoke（unused 10u）；
+	//   c3 计划 A 升 B：旧段收口 unused 4u，新段 granted 90u / discount 4u / charged 86u；
+	//   c4 计划 D：revoke（unused 10u）；
 	//   c5 计划 B：expire（unused 0）；
 	//   c6 计划 A：period_end 在窗口外——分布/使用率都不计。
 	expire := domain.SubscriptionCloseReasonExpire
@@ -190,12 +245,17 @@ func TestPGSubscriptionReportFacts(t *testing.T) {
 		subReportFrom.AddDate(0, 0, -30), subReportFrom.AddDate(0, 0, 1), 100*u, &expire, 20*u, nil)
 	subReportCycle(t, repos, actA, planA, 1,
 		subReportFrom.AddDate(0, 0, -10), subReportFrom.AddDate(0, 0, 10), 100*u, nil, 0, &openPrice)
-	upgradeID := subReportCycle(t, repos, graceB, planB, 0,
-		subReportFrom.AddDate(0, 0, -1), subReportFrom.AddDate(0, 0, 5), 60*u, nil, 0, nil)
-	require.NoError(t, repos.UpdateCycleUpgrade(ctx, upgradeID, string(domain.SubscriptionChangeUpgrade),
-		10000, 60*u, 40*u, 50*u, nil, nil))
-	_, err := repos.SetCycleSettled(ctx, upgradeID, upgrade, 30*u)
+	subReportCycle(t, repos, graceB, planA, 0,
+		graceB.PeriodStart, graceB.PeriodEnd, 10*u, &upgrade, 4*u, nil)
+	upgradeID, inserted, err := repos.InsertCycle(ctx, &domain.SubscriptionCycle{
+		SubscriptionID: graceB.ID, CycleIndex: 0, Segment: 1, PlanID: planB.ID,
+		PeriodKind: planB.PeriodKind, PeriodCount: planB.PeriodCount,
+		Price: planB.Price, Allowance: planB.Allowance, PeriodStart: subReportFrom, PeriodEnd: graceB.PeriodEnd,
+	})
 	require.NoError(t, err)
+	require.True(t, inserted)
+	require.NoError(t, repos.UpdateCycleUpgrade(ctx, upgradeID, string(domain.SubscriptionChangeUpgrade),
+		9000, 90*u, 4*u, 86*u, nil, nil))
 	subReportCycle(t, repos, canceled, planD, 0,
 		subReportFrom.AddDate(0, 0, 1), subReportFrom.AddDate(0, 0, 2), 100*u, &revoke, 10*u, nil)
 	subReportCycle(t, repos, expiredIn, planB, 0,
@@ -230,28 +290,28 @@ func TestPGSubscriptionReportFacts(t *testing.T) {
 
 	// ② MRR：active/grace 三行，价按「当前未收口周期价优先、否则订阅价」：
 	//    actA 的未收口周期实际价 12u（≠ 订阅价 10u）⇒ 走 12u；noOpen 没有未收口周期
-	//    ⇒ 回退订阅价 10u；graceB 的未收口周期价 5u。pending/canceled/expired 全不计。
+	//    ⇒ 回退订阅价 10u；graceB 的未收口周期价 100u。pending/canceled/expired 全不计。
 	require.Equal(t, []SubscriptionReportMRRRow{
 		{PlanID: planA.ID, Name: "plan-A", PeriodKind: domain.PeriodKindMonths, PeriodCount: 1,
 			Price: 10 * u, Active: 1},
 		{PlanID: planA.ID, Name: "plan-A", PeriodKind: domain.PeriodKindMonths, PeriodCount: 1,
 			Price: 12 * u, Active: 1},
 		{PlanID: planB.ID, Name: "plan-B", PeriodKind: domain.PeriodKindMonths, PeriodCount: 1,
-			Price: 5 * u, Active: 1},
+			Price: 100 * u, Active: 1},
 	}, facts.MRR)
 
-	// ③ 套餐分布：period_end 在窗口内的周期行（含未收口 c2；c6 在窗口外不计）。
+	// ③ 套餐分布：period_end 在窗口内的周期行（含未收口 c2 和 c3 新段；c6 在窗口外不计）。
 	//    planD 已软删，名称仍必须可读（LEFT JOIN 不过滤 deleted_at）。
 	require.Equal(t, []SubscriptionReportPlanRow{
-		{PlanID: planA.ID, Name: "plan-A", Cycles: 2, Granted: 200 * u},
-		{PlanID: planB.ID, Name: "plan-B", Cycles: 2, Granted: 110 * u},
+		{PlanID: planA.ID, Name: "plan-A", Cycles: 3, Granted: 210 * u},
+		{PlanID: planB.ID, Name: "plan-B", Cycles: 2, Granted: 140 * u},
 		{PlanID: planD.ID, Name: "plan-D", Cycles: 1, Granted: 100 * u},
 	}, facts.PlanDistribution)
 
-	// ④ 授信使用率：只统计**已收口**周期（c2 未收口 ⇒ 不在 planA 的分母里）。
+	// ④ 授信使用率：只统计**已收口**周期（排除 c2 和 c3 新段）。
 	require.Equal(t, []SubscriptionReportCreditRow{
-		{PlanID: planA.ID, Name: "plan-A", Granted: 100 * u, Unused: 20 * u},
-		{PlanID: planB.ID, Name: "plan-B", Granted: 110 * u, Unused: 30 * u},
+		{PlanID: planA.ID, Name: "plan-A", Granted: 110 * u, Unused: 24 * u},
+		{PlanID: planB.ID, Name: "plan-B", Granted: 50 * u, Unused: 0},
 		{PlanID: planD.ID, Name: "plan-D", Granted: 100 * u, Unused: 10 * u},
 	}, facts.CreditUsage)
 
@@ -259,7 +319,7 @@ func TestPGSubscriptionReportFacts(t *testing.T) {
 	require.Equal(t, []SubscriptionReportCloseReasonRow{
 		{Reason: "expire", Unused: 20 * u, Granted: 150 * u, Charged: 150 * u},
 		{Reason: "revoke", Unused: 10 * u, Granted: 100 * u, Charged: 100 * u},
-		{Reason: "upgrade", Unused: 30 * u, CreditDiscount: 40 * u, Charged: 50 * u, Granted: 60 * u},
+		{Reason: "upgrade", Unused: 4 * u, CreditDiscount: 4 * u, Charged: 86 * u, Granted: 90 * u},
 	}, facts.CloseReasons)
 
 	// ⑥ 状态计数（当前派生载体；status 列原样分组）。

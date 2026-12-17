@@ -9,10 +9,10 @@ package service
 //
 // # 六组口径（设计 §12 逐字，口径不可互相反推）
 //
-//  1. **现金流**：`orders(kind='subscription', status='paid')` 按 `created_at` 的 UTC
+//  1. **现金流**：`orders(kind='subscription', status='paid')` 按 `paid_at` 的 UTC
 //     日桶求和。年付会在付款月形成尖峰——那是现金流的定义，不是"收入平滑"。
-//  2. **MRR**：`status ∈ {active,grace}` 的订阅取**当前未收口周期价**
-//     （`cycles.price`，缺失回退 `subscriptions.price`），按月/日两种周期条款归一。
+//  2. **MRR**：`status ∈ {active,grace}` 的订阅取**同一未收口周期的价格与周期条款**
+//     （无未收口周期时整组回退到 `subscriptions`），按月/日两种周期条款归一。
 //     时点量、**与窗口无关**（`as_of = now`）。
 //  3. **套餐分布**：`subscription_cycles` 按 `plan_id` + `period_end ∈ [from,to)`
 //     计数与 $\Sigma granted$（含未收口周期：问的是"这一窗卖出了什么"）。
@@ -20,8 +20,8 @@ package service
 //     再乘一次**）；分子 = $\max(\Sigma granted\_amount - \Sigma unused\_amount, 0)$
 //     （收口快照；**先累加两个总和再相减**，不是逐 plan 夹零后相加）。**只统计已收口
 //     周期**——未收口周期的 `unused_amount` 恒为 0，计入会把使用率假报成 100%。
-//  5. **未用/吊销/升级折抵**：按 `close_reason` 分组；`upgrade` 组把 `granted` 与
-//     `charged` **分列**（两者不等是折算/折抵的正常结果）。
+//  5. **未用/吊销/升级折抵**：按 `close_reason` 分组；`upgrade` 组取旧段未用额与同槽
+//     下一段的折抵、实收、授信，`granted` 与 `charged` **分列**（折算/折抵后可不等）。
 //  6. **活跃/终止**：当前状态计数（时点）+ 终止数/期初分母（**近似**，见
 //     `subscriptionReportLifecycle` 与 disclaimer 第 4 条）。
 //

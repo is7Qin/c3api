@@ -17,10 +17,9 @@ package repository
 //     已把本文件与 `subscription_report_repo.go` 登记进扫描面）。
 //  2. **不复用 `stat_*` 命名面**（设计 §16 的报表行）：命名面混用会让「桶读」与
 //     「运营表读」的边界在文件名上消失，K15 的豁免/门禁也随之失焦。
-//  3. **不新增索引/迁移**：`orders (kind,status,created_at)`、`subscription_cycles
-//     (plan_id,period_end)`、`subscription_events (created_at)` 都是 0023 已建的。
-//     `period_end` 单列没有索引 ⇒ 窗口段是「周期表当日量级」的扫描（见 spec §11 的
-//     >2s 停手线；实测见报告）。
+//  3. **不新增索引/迁移**：0023 的 `orders (kind,status,created_at)` 最多可用于
+//     `kind,status` 等值前缀，不能按 `paid_at` 定位窗口。`subscription_cycles` 有
+//     `(plan_id,period_end)`，无 `period_end` 单列索引（规模门见 TestSubscriptionReportScalePerf）。
 //  4. **每段 ≤1 条语句**：七段（现金流 / MRR / 套餐分布 / 授信使用率 / 收口原因 /
 //     状态计数 / 终止+期初分母）各自一条，无逐行查询、无 N+1。
 //
@@ -36,22 +35,22 @@ package repository
 //
 // `kind='subscription' AND status='paid'`：升级单同样是一张 paid 订单（§7.5），
 // 因此不需要第二套口径；免单直开（D7）没有订单，因此不进现金流（正确：没收到钱）。
-// 日桶 = UTC 日历日（`created_at AT TIME ZONE 'UTC'`），`to_char` 直接出
+// 窗口和 UTC 日桶都按 `paid_at`，缺失时不回退到下单时间。`to_char` 直接出
 // `YYYY-MM-DD`，避免 timestamptz→date 在不同会话时区下的漂移。
-const subscriptionReportCashFlowSQL = `SELECT to_char((o.created_at AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'),
+const subscriptionReportCashFlowSQL = `SELECT to_char((o.paid_at AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'),
        COALESCE(SUM(o.credit_milli), 0)::bigint
   FROM public.orders o
  WHERE o.kind = 'subscription'
    AND o.status = 'paid'
-   AND o.created_at >= $1
-   AND o.created_at < $2
+   AND o.paid_at >= $1
+   AND o.paid_at < $2
  GROUP BY 1
  ORDER BY 1`
 
 // MRR（设计 §12：逐订阅取**当前周期条款**；时点量、无窗口）。
 //
-// 价格取 `subscription_cycles.price`（**实收**：续费按锁定/现价、升级按新条款），
-// 没有未收口周期时回退 `subscriptions.price`（成交锁定价）。「未收口」判据是
+// 价格、周期种类和数量取同一未收口周期（均为 NOT NULL）。没有未收口周期时才整组
+// 回退 `subscriptions`，避免把将来生效的周期条款套在本期价格上。「未收口」判据是
 // `settled_at IS NULL`——与 `closeCycleTx` 的幂等谓词同一份语义。
 // 每订阅最多一行未收口周期（D2 的收口不变式），`ORDER BY cycle_index DESC, segment
 // DESC LIMIT 1` 只是对脏数据的确定性兜底（不制造第二套判据）。
@@ -60,13 +59,13 @@ const subscriptionReportCashFlowSQL = `SELECT to_char((o.created_at AT TIME ZONE
 // 套餐名 LEFT JOIN：软删仍可读（`deleted_at` 不过滤），缺失时 service 显示 `#<id>`。
 const subscriptionReportMRRSQL = `SELECT s.plan_id,
        COALESCE(p.name, ''),
-       s.period_kind,
-       s.period_count,
+       COALESCE(c.period_kind, s.period_kind) AS period_kind,
+       COALESCE(c.period_count, s.period_count) AS period_count,
        COALESCE(c.price, s.price) AS price,
        count(*)::bigint AS active
   FROM public.subscriptions s
   LEFT JOIN LATERAL (
-        SELECT cy.price
+        SELECT cy.price, cy.period_kind, cy.period_count
           FROM public.subscription_cycles cy
          WHERE cy.subscription_id = s.id
            AND cy.settled_at IS NULL
@@ -74,8 +73,8 @@ const subscriptionReportMRRSQL = `SELECT s.plan_id,
          LIMIT 1) c ON TRUE
   LEFT JOIN public.subscription_plans p ON p.id = s.plan_id
  WHERE s.status IN ('active', 'grace')
- GROUP BY s.plan_id, p.name, s.period_kind, s.period_count, COALESCE(c.price, s.price)
- ORDER BY s.plan_id, s.period_kind, s.period_count, price`
+ GROUP BY 1, 2, 3, 4, 5
+ ORDER BY s.plan_id, period_kind, period_count, price`
 
 // 套餐分布（设计 §12：`subscription_cycles` 按 plan_id + period_end 窗口计数/求和；
 // **不用 orders.plan_id**——该列不存在）。窗口内**所有**周期行（含未收口）：分布问的是
@@ -113,13 +112,18 @@ const subscriptionReportCreditUsageSQL = `SELECT c.plan_id,
 // 四个求和一起取回：`expire`/`revoke` 只展示 `unused`，`upgrade` 另外展示
 // `credit_discount`（旧授信抵扣）与 `charged_amount`（实收），并**分列** `granted`
 // （设计 §12 口径诚实声明 ③：升级周期 granted 与 charged 不等是正常的折算结果）。
-// 词表由 `domain.SubscriptionCloseReason` 收敛，SQL 里不重复枚举。
+// ChangeSubscription 在旧段 c 收口，把升级金额写在同槽下一段 n（之后也可能已收口）。
+// 缺后继只保留 c 的未用额，不能把原购金额当升级款；段号先拓宽再加一，避免 int4 溢出。
 const subscriptionReportCloseReasonsSQL = `SELECT c.close_reason,
        COALESCE(SUM(c.unused_amount), 0)::bigint,
-       COALESCE(SUM(c.credit_discount), 0)::bigint,
-       COALESCE(SUM(c.charged_amount), 0)::bigint,
-       COALESCE(SUM(c.granted_amount), 0)::bigint
+       COALESCE(SUM(CASE WHEN c.close_reason = 'upgrade' THEN n.credit_discount ELSE c.credit_discount END), 0)::bigint,
+       COALESCE(SUM(CASE WHEN c.close_reason = 'upgrade' THEN n.charged_amount ELSE c.charged_amount END), 0)::bigint,
+       COALESCE(SUM(CASE WHEN c.close_reason = 'upgrade' THEN n.granted_amount ELSE c.granted_amount END), 0)::bigint
   FROM public.subscription_cycles c
+  LEFT JOIN public.subscription_cycles n ON c.close_reason = 'upgrade'
+       AND n.subscription_id = c.subscription_id
+       AND n.cycle_index = c.cycle_index
+       AND n.segment = c.segment::bigint + 1
  WHERE c.period_end >= $1
    AND c.period_end < $2
    AND c.close_reason IS NOT NULL
