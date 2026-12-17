@@ -1005,9 +1005,8 @@ func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now
 //
 // # 幂等
 //
-// 幂等来自上游：`reminder` 只在 `renewWithBalanceTx` 的 **newOrder 分支**（本次真的
-// 新建了 pending 续费单）非 nil。复用同一张 pending 单的后续 tick、余额足、免单、
-// 已付单补发、事务失败一律是 nil ⇒ 每周期至多一封，重跑/多实例不会重复发。
+// `reminder` 只在余额不足且新建 pending 续费单时非 nil。复用单不再提醒；
+// 提交失败时即使已有载荷，`SweepOnce` 也不会调用这里。
 //
 // # 失败面一律静默跳过（不计 `Failures`）
 //
@@ -1032,8 +1031,8 @@ func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now
 //
 // # 隐私
 //
-// 日志只有 `lane` / `mail` / `subscription_id` / `reason`（+ 错误对象）：**不落邮箱、
-// 不落正文、不落模板变量**。`mailer_worker_privacy_test.go` 是 worker 侧的先例，
+// 日志只有 `lane` / `mail` / `subscription_id` / `reason`，不记录可能携带邮箱、正文或
+// 模板变量的原始错误。`mailer_worker_privacy_test.go` 是 worker 侧的先例，
 // sweep 侧的形状门在 `subscription_sweep_test.go`
 // （`TestSubscriptionSweepMailPrivacyShape`）。
 func (w *SubscriptionSweepWorker) enqueueRenewalMail(ctx context.Context, subID int64, reminder *renewalFailedMail) {
@@ -1062,8 +1061,7 @@ func (w *SubscriptionSweepWorker) enqueueRenewalMail(ctx context.Context, subID 
 	if err != nil {
 		w.warn("subscription sweep: renewal reminder skipped (load user failed)",
 			logx.String("lane", "renew"), logx.String("mail", "skipped"),
-			logx.Int64("subscription_id", subID), logx.String("reason", "user_lookup_failed"),
-			logx.Error(err))
+			logx.Int64("subscription_id", subID), logx.String("reason", "user_lookup_failed"))
 		return
 	}
 	if user == nil || user.Email == "" {
@@ -1082,8 +1080,7 @@ func (w *SubscriptionSweepWorker) enqueueRenewalMail(ctx context.Context, subID 
 		// 队列满（`ErrMailQueueFull`）是既定语义：丢弃、不补发、不回滚续费。
 		w.warn("subscription sweep: renewal reminder enqueue failed",
 			logx.String("lane", "renew"), logx.String("mail", "skipped"),
-			logx.Int64("subscription_id", subID), logx.String("reason", "enqueue_failed"),
-			logx.Error(err))
+			logx.Int64("subscription_id", subID), logx.String("reason", "enqueue_failed"))
 		return
 	}
 	w.log.Info("subscription sweep: renewal reminder enqueued",
@@ -1178,21 +1175,10 @@ func (w *SubscriptionSweepWorker) renewFromPaidOrderTx(ctx context.Context, tx r
 // 不计失败。判据落在最终价上而不是 `sub.Price` 上，是因为「有没有可收的钱」只由最终价
 // 决定。
 //
-// 第二个返回值是续费提醒邮件用的**套餐显示名**（E3）：它和价格出自**同一次**
-// `GetPlan`——`{{plan_name}}` 需要套餐名，但为了一封提醒邮件再查一次目录是不必要的
-// 往返（spec §4.2「不新增查询」）。plan 行软删/缺失 ⇒ `#<plan_id>`（见
-// `renewalPlanName`）。
-func (w *SubscriptionSweepWorker) renewalPrice(ctx context.Context, sub *domain.Subscription) (int64, string, error) {
+// 提醒用的显示名与价格取自同一行；套餐缺失或软删时使用锁定价和 `#<plan_id>`。
+func renewalPrice(sub *domain.Subscription, plan *domain.SubscriptionPlan) (int64, string, error) {
 	price := sub.Price
-	plan, err := w.svc.store.GetPlan(ctx, sub.PlanID)
-	if err != nil {
-		if !sweepIsGone(err) {
-			return 0, "", err
-		}
-		// 套餐行已消失（历史脏数据）：用成交锁定价继续续费，绝不让续费因为目录缺失
-		// 而每 tick 失败（那会让整个自动续费面停摆）。
-		plan = nil
-	} else if plan.RenewAtCurrentPrice && plan.DeletedAt == nil {
+	if plan != nil && plan.RenewAtCurrentPrice && plan.DeletedAt == nil {
 		price = plan.Price
 	}
 	if price <= 0 {
@@ -1271,7 +1257,7 @@ func (w *SubscriptionSweepWorker) renewFreeTx(ctx context.Context, tx repository
 // 锁序（设计 §7.3/§7.5）：**先收口**（cycles→temp）**再扣款**（users），最后才
 // INSERT 新周期/新授信行（新行不构成反向锁）。
 //
-// 第三个返回值是续费提醒的载荷（E3）：**只有「余额不足且本次新建 pending 单」**才非
+// 第二个返回值是续费提醒的载荷（E3）：**只有「余额不足且本次新建 pending 单」**才非
 // nil（复用 pending 的 tick 返回 nil——否则宽限期每个 tick 都发一封）。载荷在事务里
 // 只做纯数据装配（plan 名与价格同源、period_end 是原始时刻），收件人由调用方在提交后
 // 解析。
@@ -1295,8 +1281,14 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 	}
 	// ② 续费价（D6）。最终价 <= 0 ⇒ 本轮跳过（评审 B 的 Low 1）：不建单、不扣款、
 	// 不写 `renewal_failed`、不计 Failures。这段每个 tick 都会走到 ⇒ 只记 Debug。
-	// 套餐显示名与价格同源（同一个 `GetPlan` 的返回值）⇒ 提醒邮件不需要第二次查询。
-	price, planName, err := w.renewalPrice(ctx, sub)
+	// 在已持有的事务连接上一次取价和显示名；回到池面会在单连接池里自锁。
+	plan, err := tx.GetPlan(ctx, sub.PlanID)
+	if sweepIsGone(err) {
+		plan = nil
+	} else if err != nil {
+		return sweepRenewNone, nil, err
+	}
+	price, planName, err := renewalPrice(sub, plan)
 	if err != nil {
 		if errors.Is(err, errRenewalPriceSkipped) {
 			// 每 tick 都会走到这段 ⇒ 只记 Debug（字段构造由 DebugEnabled 短路；

@@ -471,6 +471,9 @@ type TxStore interface {
 // 要求先 `FOR UPDATE` 该订阅行再判分支），随后才进 cycles → temp → users。这与
 // 升级/收口路径不构成环——那两条路径都不持有 subscriptions 行锁去等 cycles 行锁。
 type SubscriptionTxStore interface {
+	// GetPlan 续费价与提醒用的套餐名共用一次事务内读取（含软删行）。
+	GetPlan(ctx context.Context, id int64) (*domain.SubscriptionPlan, error)
+
 	// --- 订阅行 ---
 	CreateSubscription(ctx context.Context, s *domain.Subscription) (*domain.Subscription, error)
 	// GetSubscriptionForUpdate 按 id 锁订阅行；缺失 → ErrNotFound。

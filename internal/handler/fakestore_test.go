@@ -3724,7 +3724,11 @@ func (f *fakeStore) ListPlans(ctx context.Context, q inputmodel.PlanListQuery) (
 func (f *fakeStore) GetPlan(ctx context.Context, id int64) (*domain.SubscriptionPlan, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	p, ok := f.plans[id]
+	return f.fakeSubState.GetPlan(ctx, id)
+}
+
+func (s *fakeSubState) GetPlan(ctx context.Context, id int64) (*domain.SubscriptionPlan, error) {
+	p, ok := s.plans[id]
 	if !ok {
 		return nil, missingErr(id)
 	}

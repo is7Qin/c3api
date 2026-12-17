@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -377,71 +376,34 @@ func TestSweepCandidatePredicates(t *testing.T) {
 // 这两条是**唯一**决定扣款金额与 `cycles.price` 的判据，此前零覆盖：现价优先 / 软删
 // 回落 / 最终价 0 时不能报 `ErrInternal`（每 tick 一次会让 /ops 的 failures 变成噪音）。
 func TestSweepRenewalPrice(t *testing.T) {
-	ctx := context.Background()
-	newWorker := func(t *testing.T) (*SubscriptionSweepWorker, *fakeStore) {
-		t.Helper()
-		svc, fs, _ := sweepTestService(t, "")
-		return NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t)), fs
-	}
-	mkPlan := func(t *testing.T, fs *fakeStore, name string, price int64, atCurrent bool) *domain.SubscriptionPlan {
-		t.Helper()
-		p, err := fs.CreatePlan(ctx, &domain.SubscriptionPlan{
-			Name: name, PeriodKind: domain.PeriodKindDays, PeriodCount: 30,
-			Price: price, Enabled: true, RenewAtCurrentPrice: atCurrent,
+	now := time.Date(2026, 8, 15, 9, 0, 0, 0, time.UTC)
+	current := &domain.SubscriptionPlan{Name: "price-current", Price: 9_000, RenewAtCurrentPrice: true}
+	locked := &domain.SubscriptionPlan{Name: "price-locked", Price: 9_000}
+	deleted := &domain.SubscriptionPlan{Name: "price-deleted", Price: 9_000, RenewAtCurrentPrice: true, DeletedAt: &now}
+	for _, tc := range []struct {
+		name      string
+		plan      *domain.SubscriptionPlan
+		locked    int64
+		wantPrice int64
+		wantName  string
+	}{
+		{"RenewAtCurrentPrice=true ⇒ 现价覆盖锁定价", current, 6_000, 9_000, "price-current"},
+		{"RenewAtCurrentPrice=false ⇒ 锁定价", locked, 6_000, 6_000, "price-locked"},
+		{"套餐软删 ⇒ 回落锁定价", deleted, 6_000, 6_000, "#999"},
+		{"sub.Price=0 但现价可收费 ⇒ 按现价（不是跳过）", current, 0, 9_000, "price-current"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := &domain.Subscription{ID: 7, PlanID: 999, Price: tc.locked}
+			price, planName, err := renewalPrice(sub, tc.plan)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPrice, price)
+			require.Equal(t, tc.wantName, planName)
 		})
-		require.NoError(t, err)
-		return p
 	}
-
-	t.Run("RenewAtCurrentPrice=true ⇒ 现价覆盖锁定价", func(t *testing.T) {
-		w, fs := newWorker(t)
-		plan := mkPlan(t, fs, "price-current", 9_000, true)
-		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 6_000}
-		price, planName, err := w.renewalPrice(ctx, sub)
-		require.NoError(t, err)
-		require.EqualValues(t, 9_000, price, "D6：现价 9000 覆盖成交锁定价 6000")
-		require.Equal(t, "price-current", planName,
-			"提醒邮件的 {{plan_name}} 与价格同源（同一次 GetPlan）")
-	})
-
-	t.Run("RenewAtCurrentPrice=false ⇒ 锁定价", func(t *testing.T) {
-		w, fs := newWorker(t)
-		plan := mkPlan(t, fs, "price-locked", 9_000, false)
-		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 6_000}
-		price, planName, err := w.renewalPrice(ctx, sub)
-		require.NoError(t, err)
-		require.EqualValues(t, 6_000, price, "关掉现价续费 ⇒ 按成交锁定价扣")
-		require.Equal(t, "price-locked", planName)
-	})
-
-	t.Run("套餐软删 ⇒ 回落锁定价", func(t *testing.T) {
-		w, fs := newWorker(t)
-		plan := mkPlan(t, fs, "price-deleted", 9_000, true)
-		require.NoError(t, fs.SoftDeletePlan(ctx, plan.ID))
-		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 6_000}
-		price, planName, err := w.renewalPrice(ctx, sub)
-		require.NoError(t, err)
-		require.EqualValues(t, 6_000, price, "软删目录不得影响扣款")
-		require.Equal(t, "#"+strconv.FormatInt(plan.ID, 10), planName,
-			"软删目录不参与命名 ⇒ {{plan_name}} 回落 #<plan_id>")
-	})
-
-	t.Run("sub.Price=0 但现价可收费 ⇒ 按现价（不是跳过）", func(t *testing.T) {
-		w, fs := newWorker(t)
-		plan := mkPlan(t, fs, "price-zero-locked", 9_000, true)
-		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 0}
-		price, planName, err := w.renewalPrice(ctx, sub)
-		require.NoError(t, err)
-		require.EqualValues(t, 9_000, price,
-			"判据必须落在**最终价**上：先按 D6 算价，再判能否收费")
-		require.Equal(t, "price-zero-locked", planName)
-	})
 
 	t.Run("最终价 0 ⇒ 跳过哨兵（不是 ErrInternal）", func(t *testing.T) {
-		w, fs := newWorker(t)
-		plan := mkPlan(t, fs, "price-zero", 0, false)
-		sub := &domain.Subscription{ID: 7, PlanID: plan.ID, Price: 0}
-		price, planName, err := w.renewalPrice(ctx, sub)
+		plan := &domain.SubscriptionPlan{Name: "price-zero"}
+		price, planName, err := renewalPrice(&domain.Subscription{ID: 7, PlanID: 999}, plan)
 		require.Error(t, err)
 		require.Zero(t, price)
 		require.Empty(t, planName, "跳过路径不带套餐名")
@@ -451,12 +413,23 @@ func TestSweepRenewalPrice(t *testing.T) {
 	})
 
 	t.Run("套餐行消失 ⇒ 用锁定价继续续费", func(t *testing.T) {
-		w, _ := newWorker(t)
-		sub := &domain.Subscription{ID: 7, PlanID: 999, Price: 6_000}
-		price, planName, err := w.renewalPrice(ctx, sub)
+		svc, fs, _ := sweepTestService(t, "")
+		u := sweepMailUser(t, fs, "missing@example.com")
+		start := now.AddDate(0, 0, -30)
+		sub := fs.seedSubscription(domain.Subscription{
+			UserID: u.ID, PlanID: 999, Price: 6_000, Allowance: 1_000, AutoRenew: true,
+			Source: domain.SubscriptionSourcePurchase, Status: domain.SubscriptionStatusActive,
+			PeriodKind: domain.PeriodKindDays, PeriodCount: 30, AnchorDay: start.Day(),
+			StartedAt: start, PeriodStart: start, PeriodEnd: now,
+		})
+		fs.seedCycle(domain.SubscriptionCycle{SubscriptionID: sub.ID, PlanID: sub.PlanID, PeriodStart: start, PeriodEnd: now})
+		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
+		outcome, reminder, err := w.renewOne(t.Context(), sub.ID, now)
 		require.NoError(t, err)
-		require.EqualValues(t, 6_000, price, "目录缺失不得让自动续费面停摆")
-		require.Equal(t, "#999", planName, "目录缺失 ⇒ {{plan_name}} 回落 #<plan_id>")
+		require.Equal(t, sweepInsufficient, outcome)
+		require.NotNil(t, reminder)
+		require.EqualValues(t, 6_000, reminder.amount)
+		require.Equal(t, "#999", reminder.planName)
 	})
 }
 
@@ -908,7 +881,6 @@ func TestSweepRenewalMailGate(t *testing.T) {
 //     「载荷 + error」，`SweepOnce` 若在错误分支入队就会当场发信。
 type sweepMailTxErrStore struct {
 	*fakeStore
-	plan       *domain.SubscriptionPlan
 	err        error
 	runClosure bool
 	attempts   int
@@ -921,17 +893,6 @@ func (s *sweepMailTxErrStore) WithTx(ctx context.Context, fn func(repository.TxS
 		s.closureErr = s.fakeStore.WithTx(ctx, fn)
 	}
 	return s.err
-}
-
-// GetPlan 直接返回种好的套餐，**不**碰 fakeStore：fake 的 `WithTx` 持锁贯穿整个闭包，
-// 闭包里再打 `fakeStore.GetPlan`（`renewalPrice` 会打）就是自死锁——Go 的 mutex 不可
-// 重入。生产里 `GetPlan` 走另一条连接，没有这个问题。
-func (s *sweepMailTxErrStore) GetPlan(context.Context, int64) (*domain.SubscriptionPlan, error) {
-	if s.plan == nil {
-		return nil, nil // nolint:nilnil // 「套餐行消失」是正常状态（与 fakeStore 的缺行语义同口径）
-	}
-	c := *s.plan
-	return &c, nil
 }
 
 // TestSweepRenewalMailTxFailureSkipsEnqueue E3-5 的**行为面**：续费事务没提交时
@@ -948,7 +909,7 @@ func TestSweepRenewalMailTxFailureSkipsEnqueue(t *testing.T) {
 
 	// seedRenewal 造一个「余额不足 ⇒ 新建 pending 单 + 提醒载荷」的续费现场：
 	// 用户余额 0 < 续费价 2e9、订阅到期 1 小时、auto_renew + grace 3 天。
-	seedRenewal := func(t *testing.T, fs *fakeStore) (*domain.Subscription, *domain.SubscriptionPlan) {
+	seedRenewal := func(t *testing.T, fs *fakeStore) *domain.Subscription {
 		t.Helper()
 		plan := fs.seedPlan(domain.SubscriptionPlan{
 			Name: "Pro 30d", PeriodKind: domain.PeriodKindDays, PeriodCount: 30,
@@ -971,15 +932,15 @@ func TestSweepRenewalMailTxFailureSkipsEnqueue(t *testing.T) {
 			Price: plan.Price, Allowance: plan.Allowance,
 			PeriodStart: periodStart, PeriodEnd: periodEnd, IssuedAt: periodStart,
 		})
-		return sub, plan
+		return sub
 	}
 
 	t.Run("闭包已产生载荷、提交失败 ⇒ 整轮 0 封", func(t *testing.T) {
 		// ① 先证明「载荷 + error」这个组合真的会出现（否则下面的 0 封没有证明力）。
 		svc, fs := sweepMailService(t, nil)
 		svc.mailEnqueue = &sweepMailRecorder{}
-		sub, plan := seedRenewal(t, fs)
-		txStore := &sweepMailTxErrStore{fakeStore: fs, plan: plan, runClosure: true,
+		sub := seedRenewal(t, fs)
+		txStore := &sweepMailTxErrStore{fakeStore: fs, runClosure: true,
 			err: &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}}
 		svc.store = txStore
 		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), sweepTestLogger(t))
@@ -989,6 +950,7 @@ func TestSweepRenewalMailTxFailureSkipsEnqueue(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, sweepInsufficient, outcome)
 		require.NotNil(t, reminder, "余额不足且新建 pending 单 ⇒ 载荷非 nil")
+		require.Equal(t, "Pro 30d", reminder.planName, "事务读取种好的套餐名")
 		require.Equal(t, subscriptionWriteRetryAttempts, txStore.attempts,
 			"40P01 必须走有界重试（总尝试 %d 次）", subscriptionWriteRetryAttempts)
 
@@ -996,8 +958,8 @@ func TestSweepRenewalMailTxFailureSkipsEnqueue(t *testing.T) {
 		svc2, fs2 := sweepMailService(t, nil)
 		rec := &sweepMailRecorder{}
 		svc2.mailEnqueue = rec
-		sub2, plan2 := seedRenewal(t, fs2)
-		txStore2 := &sweepMailTxErrStore{fakeStore: fs2, plan: plan2, runClosure: true,
+		sub2 := seedRenewal(t, fs2)
+		txStore2 := &sweepMailTxErrStore{fakeStore: fs2, runClosure: true,
 			err: &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}}
 		svc2.store = txStore2
 		candidates := newSweepUnitStore()
@@ -1044,6 +1006,7 @@ func TestSweepRenewalMailLogs(t *testing.T) {
 	ctx := context.Background()
 	periodEnd := time.Date(2027, 1, 15, 10, 0, 0, 0, time.UTC)
 	const recipient = "private-recipient@example.com"
+	const lookupDetail, queueDetail = "synthetic lookup detail", "synthetic queue detail"
 	logger, path := sweepMailDebugLogger(t)
 
 	t.Run("enqueued（Info）", func(t *testing.T) {
@@ -1085,7 +1048,7 @@ func TestSweepRenewalMailLogs(t *testing.T) {
 		rec := &sweepMailRecorder{}
 		svc.mailEnqueue = rec
 		u := sweepMailUser(t, fs, recipient)
-		svc.store = sweepMailUserErrStore{fakeStore: fs, err: errors.New("db is down")}
+		svc.store = sweepMailUserErrStore{fakeStore: fs, err: errors.New(lookupDetail)}
 		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), logger)
 		w.enqueueRenewalMail(ctx, 79, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
 		require.Empty(t, rec.snapshot())
@@ -1094,7 +1057,7 @@ func TestSweepRenewalMailLogs(t *testing.T) {
 	t.Run("skipped：Enqueue 报错（Warn，含队列满）", func(t *testing.T) {
 		svc, fs := sweepMailService(t, nil)
 		svc.log = logger
-		svc.mailEnqueue = &sweepMailRecorder{err: ErrMailQueueFull}
+		svc.mailEnqueue = &sweepMailRecorder{err: fmt.Errorf("%s: %w", queueDetail, ErrMailQueueFull)}
 		u := sweepMailUser(t, fs, recipient)
 		w := NewSubscriptionSweepWorker(svc, newSweepUnitStore(), logger)
 		w.enqueueRenewalMail(ctx, 80, sweepMailPayload(u.ID, "Pro 30d", periodEnd, 3, 1_000_000_000))
@@ -1116,6 +1079,11 @@ func TestSweepRenewalMailLogs(t *testing.T) {
 	require.Contains(t, output, `"reason":"enqueue_failed"`)
 	require.Contains(t, output, `"subscription_id":80`)
 	require.Contains(t, output, `"lane":"renew"`)
+	require.Equal(t, 2, strings.Count(output, `"level":"warn"`))
+	require.Equal(t, 4, strings.Count(output, `"mail":"skipped"`))
+	require.NotContains(t, output, `"error":`)
+	require.NotContains(t, output, lookupDetail)
+	require.NotContains(t, output, queueDetail)
 	require.NotContains(t, output, recipient, "日志禁止出现收件人邮箱")
 	require.NotContains(t, output, "Pro 30d", "日志不落模板变量")
 	require.NotContains(t, output, "from@example.com", "SMTP 配置不进日志")

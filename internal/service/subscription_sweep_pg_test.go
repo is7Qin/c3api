@@ -25,7 +25,11 @@ import (
 	"testing"
 	"time"
 
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -365,6 +369,47 @@ func TestSweepActivation_PG(t *testing.T) {
 }
 
 // ---------- E2-2 采购续费成功（grace_days 两档）/ admin 免单 ----------
+
+func TestSweepRenewOneConnection_PG(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 8, 15, 9, 0, 0, 0, time.UTC)
+	svc, repos, _ := pgSweepSvc(t)
+	plan := pgSubPlanRow(t, repos, "one", domain.PeriodKindDays, 30, 150, 2_000)
+	u := pgSubUserRow(t, repos, "one@example.com", 1_000)
+	sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase, true, 0, now, 1_000)
+
+	// 事务占住唯一连接，任何绕回池面的查询都会等到 watchdog 取消。
+	cfg, err := pgxpool.ParseConfig(pgtest.Clone(t))
+	require.NoError(t, err)
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer pool.Close()
+	db := stdlib.OpenDBFromPool(pool)
+	defer db.Close()
+	one, err := repository.NewWithPG(ctx, entsql.OpenDB(dialect.Postgres, db), false, pool)
+	require.NoError(t, err)
+	svc.store = one
+	w := pgSweepWorker(t, svc, one)
+	guard, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	outcome, _, err := w.renewOne(guard, sub.ID, now)
+	require.NoError(t, err, "canceled acquires=%d", pool.Stat().CanceledAcquireCount())
+	require.Zero(t, pool.Stat().CanceledAcquireCount())
+	require.Equal(t, sweepRenewed, outcome)
+
+	require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid))
+	require.EqualValues(t, 850, pgSweepBalance(t, repos, u.ID))
+	logs := pgSweepChartLogs(t, repos, u.ID)
+	require.Len(t, logs, 1)
+	require.EqualValues(t, -150, logs[0].Amount)
+	cycles, err := repos.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 2)
+	require.NotNil(t, cycles[0].SettledAt)
+	require.Equal(t, 1, cycles[1].CycleIndex)
+	require.EqualValues(t, 150, cycles[1].ChargedAmount)
+}
 
 func TestSweepRenewSuccess_PG(t *testing.T) {
 	ctx := context.Background()
