@@ -438,6 +438,23 @@ func TestAccConcReleaseShapeAndBorrowCapRace(t *testing.T) {
 	require.Zero(t, concCur(s, 1), "Release 净零")
 	require.Zero(t, mr.CommandCount()-base, "Select/Release 路径零 Redis 命令")
 
+	var held [4]*Selection
+	for i := range held {
+		held[i], err = concSelect(s)
+		require.NoError(t, err)
+	}
+	require.Equal(t, int64(4), concCur(s, 1))
+	_, err = concSelect(s)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "已持有 4 笔租约，第 5 笔必须拒绝")
+	held[0].Handle.Release()
+	held[0], err = concSelect(s)
+	require.NoError(t, err, "释放一笔后可立即补位")
+	require.Equal(t, int64(4), concCur(s, 1))
+	for _, lease := range held {
+		lease.Handle.Release()
+	}
+	require.Zero(t, concCur(s, 1), "补位后全部释放")
+
 	// 并发双借封顶竞态（A8 -race 家族载体）：无视图 fail-open 下并发争抢，
 	// 在途峰值恒 ≤ 真上限 4——借用放行落入既有 CAS(cur, cur+1)，双借同时过
 	// limit−1 时第二个 CAS 必败（换下一候选/重扫，不拒流不超限）。
@@ -450,15 +467,16 @@ func TestAccConcReleaseShapeAndBorrowCapRace(t *testing.T) {
 				if err != nil {
 					continue // 满载拒绝：合法形态（保守多拒）
 				}
-				cur := inflight.Add(1)
+				cur := max(inflight.Add(1), concCur(s, 1))
 				for {
 					p := peak.Load()
 					if cur <= p || peak.CompareAndSwap(p, cur) {
 						break
 					}
 				}
-				sel.Handle.Release()
+				// 先减影子计数，避免槽位一归还就被补位时重复计数。
 				inflight.Add(-1)
+				sel.Handle.Release()
 			}
 		})
 	}
@@ -466,6 +484,7 @@ func TestAccConcReleaseShapeAndBorrowCapRace(t *testing.T) {
 	require.LessOrEqual(t, peak.Load(), int64(4), "CAS 封顶：并发双借不过真上限")
 	require.Zero(t, inflight.Load(), "风暴后全部释放")
 	require.Zero(t, concCur(s, 1), "计数器净零（Select 成功数 == Release 数）")
+	require.Zero(t, mr.CommandCount()-base, "并发借用与释放全程零 Redis 命令")
 }
 
 // A7 继承回归：reload/rebuild 计数继承不影响上报与判定——继承后
