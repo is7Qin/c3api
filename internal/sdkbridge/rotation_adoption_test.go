@@ -5,7 +5,9 @@
 package sdkbridge
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -199,6 +201,64 @@ func TestOAuthPromotionKeepsCASButResetsOrder(t *testing.T) {
 	require.True(t, calls[1].expectedAT == "committed" && calls[1].sourceRevision == 2)
 	c.OAuthToken, c.CredentialDigest, c.CredentialGeneration = "next", digestRotateNew, 1
 	require.True(t, prepareSnapshot(t, a, c).entry != first.entry)
+}
+
+func TestOAuthPromotionDuringRotationPreservesCommitAndOrder(t *testing.T) {
+	entered, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	store := &fakeRotationStore{beforeWrite: func(ctx context.Context) {
+		close(entered)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			t.Error("rotation write timed out before promotion")
+		}
+	}}
+	a := NewCodex(nil, nil, nil, RotationDeps{Store: store})
+	c := expiredOAuthSnapshot(t)
+	c.CredentialGeneration = 99
+	first := prepareSnapshot(t, a, c)
+	go func() {
+		defer close(done)
+		a.rotateWriteback(first.entry, "committed", c.OAuthRefreshToken)
+	}()
+	finish := sync.OnceFunc(func() {
+		close(resume)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("rotation callback did not finish")
+		}
+	})
+	defer finish()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("rotation write did not start")
+	}
+
+	promoted := c
+	promoted.IdentityRevision++
+	promoted.CredentialGeneration = 7
+	current := prepareSnapshot(t, a, promoted)
+	require.True(t, current.entry == first.entry)
+	require.Equal(t, promoted.IdentityRevision, current.entry.srcRev.Load())
+	finish()
+
+	calls := store.snapshot()
+	require.Equal(t, 1, len(calls))
+	require.Equal(t, c.IdentityRevision, calls[0].sourceRevision)
+	receipt := current.entry.rotation.Load()
+	require.NotNil(t, receipt)
+	require.Equal(t, calls[0].sourceRevision, receipt.revision)
+
+	// Conflicting material is ordered against 7, not the prior revision's 99.
+	conflict := promoted
+	conflict.OAuthRefreshToken, conflict.CredentialDigest = "different", digestRotateNew
+	conflict.CredentialGeneration = 6
+	require.True(t, prepareSnapshot(t, a, conflict).entry == current.entry)
+	conflict.CredentialGeneration = 8
+	next := prepareSnapshot(t, a, conflict)
+	require.True(t, next.entry != current.entry && a.clients.isCurrent(next.entry))
 }
 
 func TestOAuthExpiryEvidence(t *testing.T) {

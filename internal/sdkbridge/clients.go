@@ -136,19 +136,18 @@ func (t *ClientTable) Get(accountID int64) *codexEntry {
 // Entry 在同一表锁内判定复用、构造、换桶。build 只在未命中时读取旧条目的
 // 轮转证据，不做 I/O。构造失败由调用方在锁外上报，旧桶也只在锁外关闭。
 func (t *ClientTable) Entry(c *domain.AccountCredential, build func(e, prior *codexEntry) (codexsdk.Auth, error)) (*codexEntry, error) {
-	sig := credSig(c)
 	gen := c.CredentialGeneration
-	if gen != 0 && (c.IdentityRevision <= 0 || sig.credentialDigest == ([32]byte{})) {
+	if gen != 0 && (c.IdentityRevision <= 0 || c.CredentialDigest == ([32]byte{})) {
 		gen = 0 // 没有同代摘要就不能比较先后
 	}
 	t.mu.Lock()
 	old := t.entries[c.AccountID]
-	if old != nil && old.reuseCredential(c, sig, gen) {
+	if old != nil && old.reuseCredential(c, gen) {
 		t.mu.Unlock()
 		return old, nil
 	}
 	e := &codexEntry{
-		accountID: c.AccountID, sig: sig, credType: c.CredentialType,
+		accountID: c.AccountID, sig: credSig(c), credType: c.CredentialType,
 		initialAT: c.OAuthToken, credentialGeneration: gen,
 		clients: make(map[clientKey]*codexsdk.HTTPClient),
 	}
@@ -170,12 +169,12 @@ func (t *ClientTable) Entry(c *domain.AccountCredential, build func(e, prior *co
 }
 
 // reuseCredential 持表锁。条目代表凭据自身，Prepared 的请求 K/E 始终另行冻结。
-func (e *codexEntry) reuseCredential(c *domain.AccountCredential, sig credKey, gen uint64) bool {
+func (e *codexEntry) reuseCredential(c *domain.AccountCredential, gen uint64) bool {
 	if e.credType != c.CredentialType {
 		return false
 	}
 	k := e.srcRev.Load()
-	if !credSigReusable(e.sig, sig) {
+	if !credSigReusable(e.sig, credSig(c)) {
 		// 同一身份已有有序快照：较旧或无序的冲突材料不能顶掉它，也不抬 E。
 		return k == c.IdentityRevision && e.credentialGeneration != 0 && gen <= e.credentialGeneration && e.sameOAuth(c)
 	}

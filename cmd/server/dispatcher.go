@@ -21,7 +21,7 @@ import (
 type schedGroupPub struct{ p *notify.Publisher }
 
 func (a schedGroupPub) PublishGroups(ctx context.Context, gids []int64) {
-	_ = a.p.Publish(ctx, notify.Change{Groups: gids}) // 失败 Publisher 内部已 Warn，60s 兜底收敛
+	_ = a.p.Publish(ctx, notify.Change{Groups: gids}) // 失败由 Publisher 记 Warn，SDK 轮转无定时收敛保证
 }
 
 // svcReloader dispatcher 的配置类直连面（不经去抖器）：settings 同步重载
@@ -53,8 +53,8 @@ type dispatcher struct {
 	// ReloadAll（单实例健康启动下第二遍纯冗余：大表启动 DB 负载/就绪延迟约
 	// 翻倍），仅补 ReloadSettings（svc 不在注册表内，保持既有语义）。未置位
 	// （首刷部分失败 → 首连仍全量，兜底收敛不破坏）或已消费（断线重连 → 恒
-	// 全量刷新）均走全量路径。多实例 pre-LISTEN 漏窗 ≤30s sched 同步 / 60s
-	// auth-sync 兜底收敛，可接受。
+	// 全量刷新）均走全量路径。首连前漏掉的 SDK 轮转不在周期同步覆盖范围内，
+	// 见 FullRefresh。
 	bootLoaded atomic.Bool
 }
 
@@ -77,8 +77,7 @@ type dispatcher struct {
 // 合并语义：Templates + Groups 同窗（载荷守卫降级 full）→ 去抖器 merge 后
 // 组级被全量包含跳过，语义仍正确。除 settings 分支（同步 ReloadSettings 一
 // 次 DB 读——低频路径，时序见上）外 Mark 路径零锁零 DB。无返回值：内部失败
-// 独立 Warn 消化，不透传（NOTIFY 是事件提示，调用方无任何可执行动
-// 作，透传只会造成 listener 侧双 Warn；模块周期 ticker / 60s 兜底已存在）。
+// 独立 Warn 消化，不透传（NOTIFY 是事件提示，透传只会造成 listener 侧双 Warn）。
 func (d *dispatcher) Apply(ctx context.Context, ch notify.Change) {
 	if ch.Users {
 		d.inv.Users()
@@ -130,7 +129,7 @@ func (d *dispatcher) Apply(ctx context.Context, ch notify.Change) {
 }
 
 // reloadScopes 注册表按 scope 精确重载（nil 注册表 = 未装配，no-op）。错误
-// 独立 Warn——NOTIFY 是事件提示，失败由各模块周期 ticker / 60s 兜底收敛。
+// 独立 Warn；周期同步只覆盖各模块自身能感知的变更。
 func (d *dispatcher) reloadScopes(ctx context.Context, scopes ...string) {
 	if d.snapshots == nil {
 		return
@@ -147,9 +146,9 @@ func (d *dispatcher) reloadScopes(ctx context.Context, scopes ...string) {
 // 调用方无需区分首连/重连——是否跳过由本方法裁决（启动双刷）：main 启动
 // 首刷全成功置位 bootLoaded 后，首个调用（= 首连）CAS 消费即跳过五路
 // ReloadAll、仅补 ReloadSettings——单实例健康启动下第二遍纯冗余（大表启动
-// DB 负载/就绪延迟约翻倍）；多实例 pre-LISTEN 漏窗 ≤30s sched 同步 / 60s
-// auth-sync 兜底收敛，可接受。标志未置（首刷部分失败）或已消费（断线重连）
-// → 恒全量刷新不变。
+// DB 负载/就绪延迟约翻倍）。标志未置（首刷部分失败）或已消费（断线重连）
+// → 恒全量刷新。多实例 pre-LISTEN 漏窗内的 SDK 轮转不推进 C/K，调度探针
+// 看不到，auth-sync 也不读调度快照；后续相关组重载或重连全量刷新可补齐。
 func (d *dispatcher) FullRefresh(ctx context.Context) error {
 	if d.bootLoaded.CompareAndSwap(true, false) {
 		// 首连 + 启动首刷全成功：五路 ReloadAll 已在 main 启动序全部成功执行，
