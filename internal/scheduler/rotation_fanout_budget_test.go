@@ -32,14 +32,24 @@ func TestRotationFanoutBudget(t *testing.T) {
 
 	publishes := 0
 	prevView := s.View()
+	// 两段分开计时：**组重载段**（LoadGroupAccounts → 折叠成新视图）与**编译段**
+	// （RoutingCompiler.Compile → 发布新计划）。它们的预算口径不同：组重载随组大小
+	// 线性增长（生产组 ~60 账号量级，见 BenchmarkInvalidateGroupsStage/M1_A60），
+	// 编译段随账号/模型规模增长，单账号组是下界。
+	var reloadElapsed, compileElapsed time.Duration
 	start := time.Now()
 	for i := 1; i <= rotations; i++ {
 		// SDK 自刷新落库后的形态：K 中性、只换令牌（AT/RT 都变）。
 		rotateTokenKNeutral(m, fmt.Sprintf("at-%d", i), fmt.Sprintf("rt-%d", i))
+		tReload := time.Now()
 		s.InvalidateGroups(ids)
+		tCompile := time.Now()
 		// 生产上编译由 RequestCompile 触发的编译车道异步执行；这里同步执行
 		// （与既有 plan_staleness 用例同款的确定性做法），成本口径不变。
 		s.compileOnce()
+		tDone := time.Now()
+		reloadElapsed += tCompile.Sub(tReload)
+		compileElapsed += tDone.Sub(tCompile)
 		if cur := s.View(); cur != prevView {
 			publishes++
 			prevView = cur
@@ -57,6 +67,8 @@ func TestRotationFanoutBudget(t *testing.T) {
 	perRotation := elapsed / rotations
 	t.Logf("V11 扇出预算：%d 次轮转（单账号/单组）总耗时 %s，平均 %s/次，编译发布 %d 次（每次轮转一次）",
 		rotations, elapsed, perRotation, publishes)
+	t.Logf("V11 段口径（两行）：组重载段 %s/组（组内 1 账号，下界）| 编译段 %s/次",
+		reloadElapsed/rotations, compileElapsed/rotations)
 	t.Logf("V11 频率对照：5000 账号/小时级寿命 ≈ 1.4 次/s ⇒ 每秒扇出成本 ≈ %.2fms",
 		float64(perRotation.Microseconds())/1000*1.4)
 }

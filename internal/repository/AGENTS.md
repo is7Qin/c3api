@@ -366,12 +366,19 @@
 - 2026-12（`credential-rotation-propagation`，spec §N3）：
   - **轮转回写只有一个入口**：`AccountExtRepo.WriteOAuthRotationCAS(ctx,
     domain.RotationWrite)`（K + **旧 AT** 双围栏，`COALESCE(codex_oauth_token,'')`
-    与调度器 `derefString` 的 nil→"" 投影逐字对齐；0 行回读
-    `GetOwnedAccountCredential` 区分身份陈旧/凭据陈旧）。结构性收口时删掉了**不带旧 AT
+    与调度器 `derefString` 的 nil→"" 投影逐字对齐；0 行**窄读** `readRotationState`
+    ——只取 `identity_revision` + 两列令牌、**不 JOIN templates**——区分身份陈旧/凭据
+    陈旧）。结构性收口时删掉了**不带旧 AT
     谓词**的历史变体、以及 `Repository` 与 `service.AccountExtStore` 上的门面转发——
     轮转写面不再有第二条更宽的门可走；`write_surface_gate_test.go` 的 `AccountExtRepo`
     方法面只登记这一个名字，`TestWritePATKeyRemoved` 的"必须保持删除"名单钉住那条旧
     签名不复活。私有实现层也一并删除：CAS 方法自身就是唯一实现。
+  - **0 行分类不依赖模板行**（spec §D6）：`GetOwnedAccountCredential` 为投影凭据类型
+    必须 `LEFT JOIN templates`，模板行缺失时它会报错——把它放在 0 行分支上就把一次
+    **陈旧轮转**翻译成 DB 故障（SDK panic → 重试 → 判死摘账号）。故 CAS 的回读面是
+    窄读（K/AT/RT 三列），N4 的采纳读面（`ReadPersistedCredential`）另走宽读，
+    两条读面刻意分开。门禁：`TestWriteOAuthRotationCASWithoutTemplateRow`（真 PG，
+    关掉 RI 触发器构造模板行缺失）。
   - **新哨兵 `storeerr.ErrStaleCredential`**（`%w: stale oauth credential`，`ErrConflict`
     派生）+ 本包同值别名 `repository.ErrStaleCredential`（登记在
     `storeerr_alias_gate_test.go` 的名字表、canonical 形状表与文案/`errors.Is` 链）。
@@ -382,7 +389,8 @@
     `Change{Groups}`，接收端组重载），丢通知由监听器重连 FullRefresh 兜底，**不是**这个
     探针。不要再声称"每次 ext 写都 co-bump 父行 lifecycle_revision"。
   - 门禁：`TestWriteOAuthRotationCAS` / `TestWriteOAuthRotationCASLegacyNullAT` /
-    `TestWriteOAuthRotationCASMissingRow`（真 PG）、`TestRepositoryAliasesStoreerrSentinels`、
+    `TestWriteOAuthRotationCASMissingRow` / `TestWriteOAuthRotationCASWithoutTemplateRow`
+    （真 PG）、`TestRepositoryAliasesStoreerrSentinels`、
     `TestStoreerrHoldsCanonicalSentinels`、`TestWritePATKeyRemoved`。
 - 2026-12（`subscription-contract` 0024，spec §1.1 + 复核轮 F1/L1/L6/L8）：
   `CancelAbandonedPurchasePendings` 改数据修改 CTE（判定 + 取消订阅行 + **关掉那张过期单**

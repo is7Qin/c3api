@@ -114,7 +114,7 @@ const (
 	storeerrConsumerRoots = "internal cmd pkg demo"
 )
 
-// TestRepositoryAliasesStoreerrSentinels 断言 (1)(2)(3)：本包的 4 个哨兵是 storeerr 的
+// TestRepositoryAliasesStoreerrSentinels 断言 (1)(2)(3)：本包的 5 个哨兵是 storeerr 的
 // 同值别名，不是本包自建的第二份。
 func TestRepositoryAliasesStoreerrSentinels(t *testing.T) {
 	root := storeerrGateModuleRoot(t)
@@ -188,11 +188,11 @@ func TestRepositoryAliasesStoreerrSentinels(t *testing.T) {
 		}
 	}
 	require.True(t, imported,
-		"%s 必须 import %s：4 个别名的值只能来自那里（没有 import 就没有同一 error 值）",
+		"%s 必须 import %s：5 个别名的值只能来自那里（没有 import 就没有同一 error 值）",
 		storeerrAliasScanDir, storeerrImportPath)
 }
 
-// TestStoreerrHoldsCanonicalSentinels 断言 (4)：storeerr 是这 4 枚的 canonical 所在地，
+// TestStoreerrHoldsCanonicalSentinels 断言 (4)：storeerr 是这 5 枚的 canonical 所在地，
 // 且**逐名强制 RHS 形状**。
 func TestStoreerrHoldsCanonicalSentinels(t *testing.T) {
 	root := storeerrGateModuleRoot(t)
@@ -275,8 +275,8 @@ func TestStoreerrHoldsCanonicalSentinels(t *testing.T) {
 		"ErrStaleIdentityRevision": "fmt.Errorf",
 		"ErrStaleCredential":       "fmt.Errorf",
 	}, shapes,
-		"%s 必须持有这 4 枚 canonical 哨兵且形状逐名固定：NotFound/Conflict = errors.New，"+
-			"两枚 stale = fmt.Errorf(%%w: ...)。stale 写成 errors.New 会静默打断 errors.Is 链",
+		"%s 必须持有这 5 枚 canonical 哨兵且形状逐名固定：NotFound/Conflict = errors.New，"+
+			"三枚 stale = fmt.Errorf(%%w: ...)。stale 写成 errors.New 会静默打断 errors.Is 链",
 		storeerrCanonicalDir)
 
 	// 文案与 spec §1.4 的实测值逐字节相同（这也是"搬家没改语义"的唯一直接证据）。

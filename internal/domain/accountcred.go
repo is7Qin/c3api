@@ -81,8 +81,9 @@ type AccountCredential struct {
 //     为空串时谓词退化为"AT 为空或 NULL"，即 legacy 行也算命中）；落库面只有
 //     `AccountExtRepo.WriteOAuthRotationCAS` 这一个入口，**没有**不带旧 AT 谓词的
 //     变体可以给它喂空期望值以外的语义；
-//   - 命中 0 行 ⇒ 回读一次凭据区分 `ErrStaleIdentityRevision`（K 已被管理面推进）
-//     与 `storeerr.ErrStaleCredential`（同身份 AT 已被别的实例轮转）——两者都是**陈旧
+//   - 命中 0 行 ⇒ 仓储侧**窄读**（只取 `identity_revision` + 两列令牌，不 JOIN
+//     模板行）区分 `ErrStaleIdentityRevision`（K 已被管理面推进）与
+//     `storeerr.ErrStaleCredential`（同身份 AT 已被别的实例轮转）——两者都是**陈旧
 //     事件**，调用方丢弃即可，不得禁用账号；
 //   - `ExpiresAt == nil` ⇒ 写 NULL（"未知过期"），不得发明新值。
 type RotationWrite struct {

@@ -48,12 +48,12 @@ func seedPGOAuthExt(t *testing.T, repos *repository.Repository, name string, at,
 	return acc, ext
 }
 
-// TestWriteOAuthRotationPG 轮转回写 roundtrip：部分更新 upsert 仅动
+// TestWriteOAuthRotationCASRoundtripPG 轮转回写 roundtrip：部分更新 upsert 仅动
 // codex_oauth_* 三列（codex_oauth_token/codex_oauth_refresh_token/
 // codex_oauth_expires_at 保旧），其余列（codex_identity/codex_pat_key/
 // codex_email）原样保留（防 UpsertAccountExt 全量 upsert 的 ClearX 清空
 // 回归——expiry 保旧断言）；幂等（重复回调收敛）；行缺失 → 报错。
-func TestWriteOAuthRotationPG(t *testing.T) {
+func TestWriteOAuthRotationCASRoundtripPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
 	expires := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
@@ -82,9 +82,9 @@ func TestWriteOAuthRotationPG(t *testing.T) {
 	require.True(t, got2.CodexOAuthExpiresAt.Equal(expires))
 }
 
-// TestWriteOAuthRotationNilExpiryPG 保旧语义的 nil 形态：携带 nil expiry 回写
+// TestWriteOAuthRotationCASNilExpiryPG 保旧语义的 nil 形态：携带 nil expiry 回写
 // → codex_oauth_expires_at 写 NULL（与"未知过期"语义一致）。
-func TestWriteOAuthRotationNilExpiryPG(t *testing.T) {
+func TestWriteOAuthRotationCASNilExpiryPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
 	expires := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
@@ -97,9 +97,9 @@ func TestWriteOAuthRotationNilExpiryPG(t *testing.T) {
 	require.Equal(t, "at-new", *got.CodexOAuthToken)
 }
 
-// TestWriteOAuthRotationMissingRowPG 行缺失（配置损坏——codex 账号必有 ext
+// TestWriteOAuthRotationCASMissingExtPG 行缺失（配置损坏——codex 账号必有 ext
 // 行）→ 报错（INSERT 路径缺必填列）——回调重试链接管（fail-closed）。
-func TestWriteOAuthRotationMissingRowPG(t *testing.T) {
+func TestWriteOAuthRotationCASMissingExtPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
 	tpl, err := repos.Templates.CreateTemplate(ctx, &domain.Template{

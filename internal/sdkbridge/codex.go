@@ -273,8 +273,11 @@ type codexEntry struct {
 	expiresAt atomic.Pointer[time.Time]
 	reported  atomic.Bool
 	// rotation 是**当前轮转材料**槽（spec credential-rotation-propagation §N3）：
-	// 构造期以凭据携带的 AT/RT 初始化，此后只被"轮转成功回写"与"DB 凭据采纳"两条
-	// 路径整体替换（`rotationMaterial` 是不可变值，atomically swapped）。
+	// 构造期以凭据携带的 AT/RT 初始化，此后**只有**"轮转成功回写"一条路径整体替换它
+	// （`rotationMaterial` 是不可变值，atomically swapped）。DB 凭据采纳（§N4）**不写**
+	// 这个槽：它只摘条目 + 本地失效，由**重建出来的条目**从 DB 重新初始化槽——采纳等于
+	// "相信库里的那一版"，任何"就地改槽"都会让条目同时持有两代材料（Auth 里的是旧 AT，
+	// 槽里是新 AT）。
 	//
 	// 为什么必须是 atomic.Pointer 而不是两个裸字符串：SDK 回调（Auth 单飞内）写完
 	// 材料后，请求路径与 fatal 裁决路径会并发读它；两个裸字段的"AT 已换、RT 还是旧的"
@@ -1479,7 +1482,7 @@ func atUsable(cred *domain.AccountCredential) bool {
 //
 //	字段                  | 条目/Auth 重建 | 会话 ts（owner） | 会话/线程       | 说明
 //	--------------------- | ------------- | ---------------- | --------------- | ----
-//	AT 换代（SDK 刷新）    | 是（凭摘要）   | 否               | 否              | 载荷摘要 credentialDigest 承载；零摘要调用面不判定
+//	AT 换代（SDK 刷新）    | 是（凭摘要）   | 否               | 否              | 载荷摘要 credentialDigest 承载；零摘要 = **未知维度**（不触发重建，也不 shield 来源门，见 credSigReusable）
 //	RT 轮转（SDK / 管理面） | 是            | 否               | 否              | Auth 构造输入变了；上游对话身份未变
 //	PAT 变更              | 是            | 是               | 否              | PAT 既是秘密也是身份
 //	上游账号 ID 改绑       | 是            | 是               | 否              | 跨账号串台风险
@@ -1496,8 +1499,12 @@ func atUsable(cred *domain.AccountCredential) bool {
 //     请求读的凭据快照**；
 //   - 摘要由**快照重载**决定（同一版快照内恒定），所以它只在"库里的凭据材料真的换了"
 //     时变化，不产生请求级 churn；
-//   - 零摘要（无 Selection 的调用面：同步额度快照、测试直连）等于"没有这一维"，
-//     语义与改动前一致。
+//   - 零摘要（无 Selection 的调用面：同步额度快照、健康探测、管理台预览、测试直连）
+//     **不是"另一个摘要"，而是"未知维度"**（spec credential-rotation-propagation §D4）：
+//     它既不触发重建（否则同账号会在数据面与额度面之间反复重建条目，并让旧条目上的
+//     轮转回写被 `isCurrent` 吞掉），也不构成"这份快照已被超越"的证据（否则零摘要条目
+//     会 shield 掉数据面的真失败）。判据唯一在 `clients.go` 的 `credSigReusable` /
+//     `credSigDistinct`。
 //
 // 改前只有 RT/PAT/上游账号入键：刷新返回**同一个 RT**（上游不下发新 RT）而只换 AT 时，
 // 条目被复用、旧 Auth 继续用内存里的旧 AT 出网——DB 已经被别的实例写成新 AT，本实例
@@ -1513,9 +1520,14 @@ type credKey struct {
 	oauthRefresh   string
 	patKey         string
 	codexAccountID string
-	// credentialDigest 调度器随租借冻结的 OAuth 载荷摘要（`[32]byte`，零值 = 未填充）。
-	// 它是"这份凭据材料是哪一版"的唯一判据：AT 换代（无论 RT 是否跟着换）都会让它变。
-	// 可比较（数组），所以 credSig 仍是纯值比较、零分配。
+	// credentialDigest 调度器随租借冻结的 OAuth 载荷摘要（`[32]byte`，**零值 = 未知
+	// 维度**：调用面没有租借，无从知道"这份材料是哪一版"）。它是数据面"这份凭据材料
+	// 是哪一版"的唯一判据：AT 换代（无论 RT 是否跟着换）都会让它变。可比较（数组），
+	// 所以 credSig 仍是纯值比较、零分配。
+	//
+	// 零值的比较语义（§D4）不在 `==` 里，而在 `clients.go` 的 `credSigReusable` /
+	// `credSigDistinct`：零值不判"换代"、也不判"不同"——不能直接拿 `credKey ==` 当
+	// 复用判据，否则零摘要面会与数据面互相重建。
 	credentialDigest [32]byte
 }
 
@@ -1523,6 +1535,10 @@ type credKey struct {
 // 账号、**库里的凭据材料换代**）→ 重建。AT 本身不入键（见矩阵）：入键的是随快照冻结
 // 的摘要 `credentialDigest`，所以"token 轮转"不会退化成"每轮重建"，但"同一 RT 下的
 // AT 换代"能被判出来——这正是 spec credential-rotation-propagation §N2 要的语义。
+//
+// credSig 只负责**取值**；"两个签名能否复用同一条目"不是 `==`，而是 `clients.go` 的
+// `credSigReusable`（摘要零值 = 未知维度，§D4）。入口（`entryFor`）与来源门
+// （`reportConfigFailure`）都必须走那两个判据，别在这里或调用点手写字段比较。
 //
 // 过期时刻不参与：构造时的初始 at 预置决策已经生效，过期 at 由 SDK 主动刷新（到期
 // 时刻 + 余量）覆盖，401 与平台面 generic-400 只是兜底（两者都会在 SDK 内单飞刷新后
@@ -1971,7 +1987,9 @@ func (a *Codex) rotateWriteback(e *codexEntry, at, rt string) {
 	}
 	// 组级广播（§N1）：轮转是账号变更，必须让其他实例也重载（否则它们的快照一直
 	// 拿着旧 AT 出网，上游 403 不会自愈）。空组静默、错误只 Warn——都已落库，不回滚。
-	a.publishRotationGroups(e.accountID)
+	// **与回写共用一个 3s 预算**：回调在 SDK 单飞内阻塞所有并发等待者，两段各自计时
+	// 会把最坏阻塞叠成 6s；共用一份 ctx 时"回写 + 组解析 + 发布"整体不超一个预算。
+	a.publishRotationGroups(ctx, e.accountID)
 }
 
 // publishRotationGroups 轮转成功后把受影响组经既有的 `Change{Groups}` 链广播出去
@@ -1980,16 +1998,15 @@ func (a *Codex) rotateWriteback(e *codexEntry, at, rt string) {
 //
 // 边界：
 //   - GroupSource/Publisher 任一未装配 ⇒ no-op（测试/旧装配形态）；
-//   - 有界 background ctx（回调在 SDK 单飞内阻塞并发等待者，查询必须有自己的上限）；
+//   - ctx 由**回写方**给（共用同一个有界 background 预算，见 rotateWriteback）；
 //   - 空组（账号不在本地快照/无组）⇒ 静默返回（`GetAccountGroups` 的既有语义是空集
-//     而非错误）；只有查询错误才 Warn。发布错误由 Publisher 内部 Warn（接口无返回值）；
+//     而非错误）；只有查询错误才 Warn。发布错误由 `notify.Publisher` **内部** Warn
+//     （`GroupPublisher` 无返回值，本层也没有第二处日志）；
 //   - 失败**不回滚**已落库的轮转：令牌已经生效，组广播只是收敛加速。
-func (a *Codex) publishRotationGroups(accountID int64) {
+func (a *Codex) publishRotationGroups(ctx context.Context, accountID int64) {
 	if a.groups == nil || a.publisher == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), rotationBroadcastTimeout)
-	defer cancel()
 	gids, err := a.groups.GetAccountGroups(ctx, accountID)
 	if err != nil {
 		a.log.Warn("codex rotation group lookup failed",
@@ -2002,14 +2019,10 @@ func (a *Codex) publishRotationGroups(accountID int64) {
 	a.publisher.PublishGroups(ctx, gids)
 }
 
-// rotateWritebackTimeout 轮转回写固定超时（回调在 SDK 单飞内阻塞并发等待
-// 者——本地 upsert 毫秒级，3s 兜底 PG 故障；超时 → 重试链接管）。
+// rotateWritebackTimeout 轮转回写预算（回调在 SDK 单飞内阻塞并发等待者——本地
+// upsert 毫秒级，3s 兜底 PG 故障；超时 → 重试链接管）。**同一份 ctx 也覆盖随后的
+// 组解析与广播**（§N1）：两段共享一个上限，最坏阻塞不叠加。
 const rotateWritebackTimeout = 3 * time.Second
-
-// rotationBroadcastTimeout 轮转广播的组解析预算（§N1）：与回写同一个量级——它只是
-// 一次按账号的组 id 查询 + 一条 NOTIFY，慢到这个程度就已经是故障，不该继续占着
-// SDK 单飞里的回调位置。
-const rotationBroadcastTimeout = 3 * time.Second
 
 // rotationVerdictReadTimeout 陈旧凭据裁决的 DB 读预算（§N4）：每条目一次、单语句，
 // 3s 与回写同口径；超时按"读失败"走 fail-closed（判死链）。

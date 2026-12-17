@@ -71,13 +71,21 @@
   **`credentialDigest`**）：`siwc` 子树变化或 K 前进都**不**换代（Auth 的 at 缓存/
   单飞/轮转状态必须连续），重登靠 oauth refresh 列换代。门禁：
   `TestCodexSIWCEntryReuseFollowsCredSigOnly`。
-  `credentialDigest` 是调度器随租借冻结的载荷摘要（`CredentialDigest`；零值 = 无
-  Selection 的调用面 ⇒ 不参与判定）。它的唯一职责是让**AT 换代**（哪怕 RT 逐字不变）
-  也换条目——改前只看 RT，一旦上游不下发新 RT，库里的新 AT 就会被旧 Auth 的 at 缓存
-  永久盖住（生产 2026-12-17 的 403 长尾）。门禁：
-  `TestATOnlyRotationRebuildsCodexEntry`（换条目 + 换 client 桶）、
-  `TestATOnlyRotationWithoutDigestKeepsEntry`（零摘要边界）、
-  `TestCredentialDigestChangesOnATOnlyRotation`（调度器侧）。
+  `credentialDigest` 是调度器随租借冻结的载荷摘要（`CredentialDigest`）。它的唯一
+  职责是让**AT 换代**（哪怕 RT 逐字不变）也换条目——改前只看 RT，一旦上游不下发新
+  RT，库里的新 AT 就会被旧 Auth 的 at 缓存永久盖住（生产 2026-12-17 的 403 长尾）。
+  **零值 = 未知维度**（spec `credential-rotation-propagation` §D4），比较语义不在
+  `credKey ==` 而在 `clients.go` 的两个判据：`credSigReusable`（条目非零 + 入参零 ⇒
+  复用，保留权威摘要；条目零 + 入参非零 ⇒ 允许**一次**升级重建）与 `credSigDistinct`
+  （任一侧为零 ⇒ 不判"不同"，来源门不得把零摘要判成更新）。成因：额度快照/健康探测/
+  管理台这些**没有租借**的调用面摘要恒零，若当成"另一个签名"，同账号会在两个面之间
+  反复重建条目，且旧条目上的轮转回写会被 `isCurrent` 静默丢弃（DB 停在旧 AT 上）。
+  门禁：`TestATOnlyRotationRebuildsCodexEntry`（换条目 + 换 client 桶）、
+  `TestATOnlyRotationWithoutDigestKeepsEntry`、`TestIdentityMatrixATRotationReusesEntry`
+  （同为零摘要 ⇒ 复用）、`TestZeroDigestSurfaceReusesDataPlaneEntry`（两向：复用 /
+  一次升级后稳定）、`TestRotationWritebackSurvivesZeroDigestSurface`（零摘要面调用后
+  旧条目轮转仍落库）、`TestZeroDigestSurfaceDoesNotShieldConfigFailure`（零摘要不
+  shield 数据面真失败）、`TestCredentialDigestChangesOnATOnlyRotation`（调度器侧）。
 - **条目复用同时抬 K 与 E**（spec `upstream-error-attribution` B2，用户裁决）：
   `ClientTable.Entry` 在**同签名复用**分支按 `>` 单调抬升 `codexEntry.srcRev`（来源身份
   代际 K）与 `codexEntry.failureEpoch`（判决代际 E，`atomic.Int64`）。两者的语义都是
@@ -106,16 +114,21 @@
   - `RotationStore.WriteOAuthRotationCAS(ctx, domain.RotationWrite)`：谓词
     `account_id AND identity_revision = K AND COALESCE(codex_oauth_token,'') = 旧 AT`。
     CAS **用旧 AT、不用旧 RT**（RT 每轮都换，用它作谓词会把合法轮转判陈旧）；命中
-    0 行 ⇒ 回读 `GetOwnedAccountCredential` 区分 `ErrStaleIdentityRevision`（管理面
-    推进了 K）与 `storeerr.ErrStaleCredential`（同身份下别的实例已轮转）。两枚都是
-    **陈旧事件**：不 panic、不判死、不广播，只做本地失效采纳（reason
-    `rotation_superseded_identity` / `rotation_superseded_credential`）。
+    0 行 ⇒ 仓储侧**窄读**（`AccountExtRepo.readRotationState`：只取 `identity_revision`
+    + 两列令牌，**不 JOIN templates**，§D6）区分 `ErrStaleIdentityRevision`（管理面
+    推进了 K）与 `storeerr.ErrStaleCredential`（同身份下别的实例已轮转）。窄读是硬
+    要求：`GetOwnedAccountCredential` 依赖模板行，模板缺失时会把"陈旧轮转"升级成
+    SDK 侧的 panic/重试/判死。两枚都是**陈旧事件**：不 panic、不判死、不广播，只做
+    本地失效采纳（reason `rotation_superseded_identity` /
+    `rotation_superseded_credential`）。
   - 成功后**两条动作按序**：更新条目轮转材料槽（`rotation atomic.Pointer[rotationMaterial]`，
     AT+RT **一起**换代——它是 §N4 的判据另一半）→ `InvalidateSnapshot` →
-    `GroupSource.GetAccountGroups` + `Publisher.PublishGroups`（有界 background ctx；
-    空组静默、查询失败只 Warn、发布失败不回滚已落库的轮转）。接收端**没有新代码
-    路径**：`cmd/server` 现有 `Change{Groups}` → `Accounts(gids,false)` → `Debouncer`
-    → `InvalidateGroups`。
+    `GroupSource.GetAccountGroups` + `Publisher.PublishGroups`（上下文预算与回写**共用
+    同一个 3s ctx**——回调在 SDK 单飞内阻塞所有并发等待者，两段各自计时会把最坏阻塞
+    叠成 6s；空组静默、组查询错误在本层 Warn、发布错误由 `notify.Publisher` **内部**
+    Warn（`GroupPublisher` 无返回值，本层没有第二处日志）；两者都不回滚已落库的轮转）。
+    接收端**没有新代码路径**：`cmd/server` 现有 `Change{Groups}` →
+    `Accounts(gids,false)` → `Debouncer` → `InvalidateGroups`。
   - **刷新终态每条目一次裁决**（`decideCredentialVerdict`，在 `reported` CAS **之前**）：
     只对 `*codexsdk.RefreshOAuthError` / `*codexsdk.AuthPermanentlyRevokedError` 生效；
     `rotationVerdict` 0/1/2/3 原子单飞，DB 的 (K, AT, RT) 任一异于本地 ⇒ 置 2 + evict

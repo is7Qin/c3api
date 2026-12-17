@@ -70,10 +70,13 @@ func TestATOnlyRotationRebuildsCodexEntry(t *testing.T) {
 }
 
 // TestATOnlyRotationWithoutDigestKeepsEntry 零摘要调用面（无 Selection：同步额度
-// 快照、测试直连）保持改动前的行为：AT 换代**不**重建条目。
+// 快照、健康探测、测试直连）之间 AT 换代**不**重建条目：零摘要 = **未知维度**
+// （spec credential-rotation-propagation §D4），不是"另一个签名"。
 //
-// 这条不是"旧的错误语义被保留"，而是把责任划清：摘要必须由调度器随租借填充；
-// 没有租借就没有"这份材料属于哪一版"的事实，退回按 RT/PAT/上游账号判重建。
+// 责任划分：摘要必须由调度器随租借填充；没有租借就没有"这份材料属于哪一版"的事实，
+// 于是两个零摘要调用之间只能按 RT/PAT/上游账号判重建。**跨面**语义（数据面 ↔ 零摘要
+// 面）见 zero_digest_surface_test.go：条目非零 + 入参零 ⇒ 复用；条目零 + 入参非零 ⇒
+// 允许一次升级重建。
 func TestATOnlyRotationWithoutDigestKeepsEntry(t *testing.T) {
 	a := NewCodex(nil, testEgressPool(nil), nil, RotationDeps{})
 	base := &domain.AccountCredential{AccountID: 7, OAuthToken: "at-1", OAuthRefreshToken: "rt-1"}

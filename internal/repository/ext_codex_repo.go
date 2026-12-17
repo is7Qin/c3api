@@ -365,13 +365,19 @@ var ErrStaleCredential = storeerr.ErrStaleCredential
 //     自己那一版。AT 是"这一版凭据是否已被换掉"的证据；RT 每轮都换，不能作谓词
 //     （见下方"为什么围栏维度不是旧 RT"）。
 //
-// 命中 0 行 ⇒ 回读**单条**语句 `GetOwnedAccountCredential`（凭据列与父行
-// `identity_revision` 同一次快照）区分：
+// 命中 0 行 ⇒ **作用域内窄读** `readRotationState`（spec credential-rotation-propagation
+// §D6：只取 `accounts.identity_revision` + ext 行的两列令牌，**不 JOIN templates**）区分：
 //   - 行缺失/越域 ⇒ ErrNotFound（配置损坏：codex 账号必有 ext 行，选号前提；
 //     fail-closed——错误 → SDK 回调重试 → 连续达阈值 CallbackDeliveryError fatal，
 //     管理员重新导入后恢复。不做 INSERT 路径：回调无身份/类型材料）；
-//   - `cred.IdentityRevision != ExpectedIdentityRevision` ⇒ ErrStaleIdentityRevision；
+//   - `identity_revision != ExpectedIdentityRevision` ⇒ ErrStaleIdentityRevision；
 //   - 否则 ⇒ ErrStaleCredential（新的同族哨兵；K 没变，凭据被别的实例换代）。
+//
+// **为什么回读面必须窄**：`GetOwnedAccountCredential` 为投影凭据类型会 `LEFT JOIN
+// templates`（模板行缺失即报错）。把它放在 0 行分支上，就把"模板配置损坏"翻译成
+// "轮转回写失败" ——SDK 侧会 panic/重试并把账号判死，而真相只是"这次轮转已陈旧"。
+// 轮转分类只依赖轮转自己写的三列（K/AT/RT），所以窄读既够用也免疫模板面（N4 的
+// 采纳读面另走 `GetOwnedAccountCredential`，两条读面刻意分开）。
 //
 // 两枚陈旧哨兵对调用方的行为一致（丢弃陈旧事件、不判死、不改账号状态），但语义
 // 必须分开：一个说"身份被管理面替换"，另一个说"同一身份下凭据被别的实例换代"——
@@ -416,13 +422,14 @@ func (r *AccountExtRepo) WriteOAuthRotationCAS(ctx context.Context, w domain.Rot
 		return err
 	}
 	if n == 0 {
-		// 0 行 ⇒ 单次回读区分"身份被换"与"凭据被换"。缺行/越域 ⇒ ErrNotFound；
-		// 其它读取错误原样返回（fail-closed，由调用方按 DB 故障处理）。
-		cred, rerr := r.GetOwnedAccountCredential(ctx, w.AccountID)
+		// 0 行 ⇒ 单次**窄读**区分"身份被换"与"凭据被换"（§D6：只取 K/AT/RT，
+		// 不 JOIN templates——模板行缺失不得把陈旧分类升级成 DB 故障）。缺行/越域 ⇒
+		// ErrNotFound；其它读取错误原样返回（fail-closed，由调用方按 DB 故障处理）。
+		st, rerr := r.readRotationState(ctx, w.AccountID)
 		if rerr != nil {
 			return rerr
 		}
-		if cred == nil || cred.IdentityRevision != w.ExpectedIdentityRevision {
+		if st.identityRevision != w.ExpectedIdentityRevision {
 			return fmt.Errorf("%w: account_id=%d rotation from stale identity revision %d",
 				ErrStaleIdentityRevision, w.AccountID, w.ExpectedIdentityRevision)
 		}
@@ -430,6 +437,56 @@ func (r *AccountExtRepo) WriteOAuthRotationCAS(ctx context.Context, w domain.Rot
 			ErrStaleCredential, w.AccountID, w.ExpectedIdentityRevision)
 	}
 	return nil
+}
+
+// rotationState 是轮转 CAS 命中 0 行时**唯一**需要的回读事实（spec
+// credential-rotation-propagation §D6）：父行身份代际 K + ext 行的两列令牌。
+//
+// 三列都是**轮转自己写的面**：分类只看 K（`identity_revision` 与 CAS 谓词同源），
+// AT/RT 是同一判定面的事实（诊断用，**值即凭据材料，绝不进日志/错误文案**）。
+// 刻意不含模板/凭据类型的任何字段——那条依赖会让"模板行缺失"变成"轮转回写失败"、
+// 从而把一次陈旧轮转升级成 SDK 侧的 panic/重试/判死链。
+type rotationState struct {
+	identityRevision int64
+	accessToken      string // COALESCE(codex_oauth_token,'')：与调度器 derefString 的 nil→"" 同口径
+	refreshToken     string
+}
+
+// rotationStateSQL 窄读语句：`account_exts JOIN accounts`，**不 JOIN templates**。
+// 作用域（供应商面）与 `GetOwnedAccountCredential` 逐字同谓词（owner + 软删），
+// 所以越域/已删账号在这里同样落 ErrNotFound，分类语义与旧实现一致。
+const rotationStateSQL = `SELECT a.identity_revision,
+       COALESCE(e.codex_oauth_token, ''), COALESCE(e.codex_oauth_refresh_token, '')
+FROM account_exts e JOIN accounts a ON a.id = e.account_id
+WHERE e.account_id = $1`
+
+// readRotationState 读取轮转分类需要的最小事实（0 行回读；缺行/越域 ⇒ ErrNotFound）。
+//
+// 与 `GetOwnedAccountCredential`（N4 的采纳读面）**刻意分开**：那条读面为投影凭据
+// 类型必须带模板，这条读面只回答"这一版凭据还在不在、K 有没有前进"。
+func (r *AccountExtRepo) readRotationState(ctx context.Context, accountID int64) (rotationState, error) {
+	query := rotationStateSQL
+	args := []any{accountID}
+	if s := domain.AccountScopeFrom(ctx); s.Set {
+		args = append(args, s.OwnerUID)
+		query += fmt.Sprintf(" AND a.supplier_user_id = $%d AND a.deleted_at IS NULL", len(args))
+	}
+	rows := &entsql.Rows{}
+	if err := r.driver.Query(ctx, query, args, rows); err != nil {
+		return rotationState{}, err
+	}
+	defer rows.Close() // nolint:errcheck // Rows.Err reports iteration failures.
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return rotationState{}, err
+		}
+		return rotationState{}, fmt.Errorf("%w: account_id=%d missing or outside scope", ErrNotFound, accountID)
+	}
+	var st rotationState
+	if err := rows.Scan(&st.identityRevision, &st.accessToken, &st.refreshToken); err != nil {
+		return rotationState{}, err
+	}
+	return st, nil
 }
 
 // FindAccountExtByCodexKey 组合幂等键查重（批量导入专用——(codex_email,

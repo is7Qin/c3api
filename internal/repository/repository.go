@@ -769,10 +769,10 @@ func (r *Repository) FindAccountExtByCodexKey(ctx context.Context, codexEmail, c
 }
 
 // 注：门面上**没有**轮转回写方法（既没有带旧 AT 围栏的，也没有不带围栏的历史变体）。
-// 轮转写面只有 `AccountExtRepo.WriteOAuthRotationCAS`（`domain.RotationWrite` 值对象，
-// K + 旧 AT 双围栏），SDK 数据面经装配点直接拿 `repos.AccountExts`
-// （`cmd/server/wiring_codex.go` 的 `RotationDeps.Store`）；服务门面
-// （`service.AccountExtStore`）不再持有轮转写方法，故也不需要门面转发。
+// 仓储类型**直接满足** `sdkbridge.RotationStore`（唯一方法 `WriteOAuthRotationCAS`，
+// `domain.RotationWrite` 值对象，K + 旧 AT 双围栏）：装配点把 `repos.AccountExts` 原样
+// 投给 `cmd/server/wiring_codex.go` 的 `RotationDeps.Store`，**没有**任何适配层。
+// 服务门面（`service.AccountExtStore`）也不持有轮转写方法，故门面同样无需转发。
 
 func (r *Repository) AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error {
 	return r.AccountExts.AdminReimportAccountExtCAS(ctx, e, expectedRevision, deletedAt)

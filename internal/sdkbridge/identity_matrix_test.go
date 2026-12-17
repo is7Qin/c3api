@@ -12,7 +12,7 @@ package sdkbridge
 //	字段                  | 条目/Auth 重建 | 会话 ts（owner） | 说明
 //	--------------------- | ------------- | ---------------- | ----
 //	AT 换代（凭摘要）      | 是            | 否               | 载荷摘要 credentialDigest 承载（spec credential-rotation-propagation §N2）
-//	AT 换代（零摘要）      | 否            | 否               | 无 Selection 的调用面没有版本事实 ⇒ 旧行为
+//	AT 换代（零摘要）      | 否            | 否               | 零值 = **未知维度**（§D4）：不触发重建，也不 shield 来源门
 //	RT 轮转               | 是            | 否               | Auth 构造输入变了
 //	PAT 变更              | 是            | 是               | PAT 是秘密也是身份
 //	上游账号 ID 改绑       | 是            | 是               | 跨账号串台风险
@@ -34,9 +34,11 @@ import (
 )
 
 // TestIdentityMatrixATRotationReusesEntry 零摘要调用面（无 Selection）下 AT 换代
-// 不重建条目/Auth，owner 也不变（不清 ts）——这是**旧语义的保留边界**，不是本切片
-// 的目标语义：没有租借就没有"这份材料属于哪一版"的事实。数据面走的
-// `CredentialDigest` 版本见 TestIdentityMatrixATRotationRebuildsEntryByDigest。
+// 不重建条目/Auth，owner 也不变（不清 ts）——零摘要是**未知维度**（§D4），不是
+// "另一个签名"：没有租借就没有"这份材料属于哪一版"的事实，两个零摘要调用之间只能
+// 复用。数据面走的 `CredentialDigest` 版本见
+// TestIdentityMatrixATRotationRebuildsEntryByDigest；数据面 ↔ 零摘要面**跨面**复用
+// 见 TestZeroDigestSurfaceReusesDataPlaneEntry。
 func TestIdentityMatrixATRotationReusesEntry(t *testing.T) {
 	a := NewCodex(nil, testEgressPool(nil), nil, RotationDeps{})
 	base := &domain.AccountCredential{AccountID: 7, InstallationID: "inst-1", CodexAccountID: "acc-1",
@@ -49,7 +51,7 @@ func TestIdentityMatrixATRotationReusesEntry(t *testing.T) {
 	p2, err := a.Prepare(&rotated)
 	require.NoError(t, err)
 
-	require.Same(t, p1.entry, p2.entry, "零摘要 ⇒ 不重建条目（无版本事实，旧语义）")
+	require.Same(t, p1.entry, p2.entry, "零摘要 ⇒ 不重建条目（未知维度，不是另一份内容）")
 	require.Equal(t, p1.Owner(), p2.Owner(), "AT 换代不换 owner（会话 ts 不清）")
 }
 

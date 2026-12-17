@@ -167,3 +167,52 @@ func TestWriteOAuthRotationCASMissingRow(t *testing.T) {
 	require.ErrorIs(t, err, repository.ErrNotFound,
 		"缺 ext 行 ⇒ ErrNotFound（不做以空身份建行的 INSERT 路径）")
 }
+
+// TestWriteOAuthRotationCASWithoutTemplateRow 轮转 CAS 的 0 行分类**不得依赖模板行**
+// （spec credential-rotation-propagation §D6）。
+//
+// 判别力：旧实现回读 `GetOwnedAccountCredential`，而它为了投影凭据类型必须
+// `LEFT JOIN templates`——模板行缺失时返回 "account_ext has no template"，于是
+// 一次**陈旧轮转**会被翻译成 DB 故障：SDK 回调 panic → pending 重试 → 达阈值
+// CallbackDeliveryError fatal，账号被摘掉。窄读（只取 K/AT/RT）把这条依赖切干净。
+//
+// 夹具：私有 clone 库里删掉被引用的模板行。生产里 `accounts.template_id` 的外键
+// （ON DELETE NO ACTION）保证这个形状不会出现，所以本用例先关掉本次会话的 RI 触发器
+// 构造它——目标是钉住"分类不依赖它"，不是声称生产会缺模板行。
+func TestWriteOAuthRotationCASWithoutTemplateRow(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	acc, _ := seedPGOAuthExt(t, repos, "rotnotpl", "at-old", "rt-old", nil)
+
+	conn := pgSharedConn(t)
+	_, err := conn.Exec(ctx, "SET session_replication_role = replica")
+	require.NoError(t, err, "关闭本次会话的 RI 触发器（仅本测试私有 clone）")
+	_, err = conn.Exec(ctx, "DELETE FROM templates WHERE id = $1", acc.TemplateID)
+	require.NoError(t, err, "删掉被 accounts.template_id 引用的模板行")
+
+	// 宽读面（N4 的采纳读面，带模板 JOIN）在这个夹具上必失败——这正是 CAS 0 行分类
+	// 不能复用它的原因，也是本用例的判别力所在（去掉窄读 ⇒ 下面的断言全红）。
+	_, err = repos.AccountExts.GetOwnedAccountCredential(ctx, acc.ID)
+	require.Error(t, err, "GetOwnedAccountCredential 依赖模板行（LEFT JOIN 为 NULL ⇒ 显式错误）")
+	require.NotErrorIs(t, err, repository.ErrStaleCredential,
+		"宽读面的模板错误**不是**陈旧凭据哨兵：把它塞进 0 行分支就会让 SDK 判死账号")
+
+	// 旧 AT 落空（0 行）+ K 被管理面推进 ⇒ 身份陈旧；模板缺失不影响分类。
+	err = repos.AccountExts.WriteOAuthRotationCAS(ctx,
+		rotationWrite(acc.ID, 99, "at-gone", "at-x", "rt-x", nil))
+	require.ErrorIs(t, err, repository.ErrStaleIdentityRevision,
+		"窄读只取 K：模板行缺失时身份陈旧仍必须分类正确")
+
+	// 同一夹具、K 未变 ⇒ 凭据陈旧（另一枚哨兵）。
+	err = repos.AccountExts.WriteOAuthRotationCAS(ctx,
+		rotationWrite(acc.ID, 1, "at-gone", "at-x", "rt-x", nil))
+	require.ErrorIs(t, err, repository.ErrStaleCredential,
+		"K 没变 ⇒ ErrStaleCredential（不是 DB 故障，更不是 panic 面）")
+	require.NotErrorIs(t, err, repository.ErrStaleIdentityRevision)
+
+	// 被拒的写没有落库（走 raw SQL：ext 单读面同样依赖模板行）。
+	var at string
+	require.NoError(t, conn.QueryRow(ctx,
+		"SELECT COALESCE(codex_oauth_token,'') FROM account_exts WHERE account_id = $1", acc.ID).Scan(&at))
+	require.Equal(t, "at-old", at, "被围栏拒绝的写不得覆盖令牌")
+}

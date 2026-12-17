@@ -132,7 +132,7 @@ func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 }
 
 // 管理写只改过期时刻。等 PG 确认旧 K 回写已阻塞，再提交管理写，不能用旧语句快照越过新 K。
-func TestWriteOAuthRotationWaitsForReimportPG(t *testing.T) {
+func TestWriteOAuthRotationCASWaitsForReimportPG(t *testing.T) {
 	r, monitor := newPGRepos(t), pgSharedConn(t)
 	acc, ext := seedCodexAccountWithExt(t, r, "rotation-order")
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
